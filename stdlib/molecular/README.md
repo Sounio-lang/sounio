@@ -51,3 +51,14 @@ The driver `examples/molecular/brine_widom.sio` prints the format of the project
 |---|---|---|
 | One frame, exact sums and pair counts | `tests/stdlib/molecular/test_brine_oracle.sio` | `oracles/brine_widom_oracle.cpp`, long double, same random points |
 | k_s(CaCl2), mu_ex(water), per-species split on four replicas each | `examples/molecular/brine_widom.sio` | the project's C++ program on the same frames; outcomes in `examples/molecular/BRINE_PARITY.md` |
+
+## molecular::forcefield
+
+`forcefield.sio` — the Lennard-Jones parameters of TIP4P/2005 water, the Madrid-2019 ions, the Madrid-2019-Extended ions (Rb, Cs), Sr and Ba (Blazquez, Bourg and Vega 2024) and one-site H2 (Buch). Each pair comes with its source and with how it was obtained: a published diagonal, a fitted pair published explicitly, Lorentz–Berthelot declared by the source model (H2 with every site; Rb and Cs with the Madrid-2019 cations), or Lorentz–Berthelot accepted by the caller for a pair no source fixes. Without that acceptance such a pair is refused, never mixed silently, and accepting the rule never overrides a fitted pair. `molecular::brine` takes its solute parameters from here.
+
+| Check | File | Reference |
+|---|---|---|
+| Every diagonal and fitted pair, value for value; the H2 rows within the documented 8.1265e-6 rounding of the topology | `tests/stdlib/molecular/test_forcefield_itp.sio` | the GROMACS topology of the project's runs P15-P16 (sha256 00ee57433f22...; the P14 topology predates the Rb and Cs rows) |
+| Refusals (Na-Ca, Sr-Li), the declared rule (Rb-Na), the caller's acceptance, no override of a fitted pair | `tests/stdlib/molecular/test_forcefield_refusal.sio` | the source tables named in the module header |
+
+Open: whether Zeron, Abascal and Vega 2019 declare Lorentz–Berthelot for pairs of Madrid-2019 cations. Until that is read in the paper, those pairs are refused.

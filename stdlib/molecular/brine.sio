@@ -26,12 +26,11 @@
 // directly, never as U - U_t (that difference cancels catastrophically on
 // overlaps).
 //
-// DIAGONALS (sigma in A, eps in kJ/mol): O_w TIP4P/2005 (Abascal & Vega 2005);
-// Na, Ca, Mg, Cl, Li, K: Madrid-2019 (Zeron, Abascal & Vega 2019); Sr, Ba:
-// Blazquez, Bourg & Vega 2024; Rb, Cs: Madrid-2019-Extended (Blazquez et al.
-// 2022). They enter only the solute cross terms. The ion-water and ion-ion
-// pairs of those force fields are explicit, not Lorentz-Berthelot, but they act
-// only through the recorded configurations.
+// PARAMETERS come from molecular::forcefield: the solute-site pairs are the
+// Lorentz-Berthelot rule that the solute model declares, built from diagonals
+// that carry their sources (TIP4P/2005, Madrid-2019, Madrid-2019-Extended,
+// Blazquez-Bourg-Vega 2024, Buch). A site type whose pair with the solute no
+// source fixes stops the insertion with error 8 instead of being mixed.
 //
 // OUTPUT, the format of the project's C++ program h2_shell5 so the same
 // aggregators read both: SYSTEM, TOTAL (sums of V, of V e^{-beta U}, of the
@@ -46,6 +45,7 @@ module molecular::brine
 
 use math::pure::{exp, sqrt}
 use molecular::lj::{mol_uniform}
+use molecular::forcefield::{ff_pair_angstrom, ff_h2}
 
 // ============================================================================
 // 0. CONSTANTS, SITE TYPES AND CAPACITIES
@@ -63,34 +63,6 @@ pub fn br_nr() -> i64 { 200 }
 
 // Site types. 0 O_w, 1 Na, 2 Ca, 3 Mg, 4 Cl, 5 Li, 6 K, 7 Sr, 8 Ba, 9 Rb, 10 Cs.
 pub fn br_ntypes() -> i64 { 11 }
-
-pub fn br_sig_diag(t: i64) -> f64 {
-    if t == 0 { return 3.15890 }
-    if t == 1 { return 2.21737 }
-    if t == 2 { return 2.66560 }
-    if t == 3 { return 1.16290 }
-    if t == 4 { return 4.69906 }
-    if t == 5 { return 1.43970 }
-    if t == 6 { return 2.30140 }
-    if t == 7 { return 3.05000 }
-    if t == 8 { return 3.26560 }
-    if t == 9 { return 2.99498 }
-    3.521013
-}
-
-pub fn br_eps_diag(t: i64) -> f64 {
-    if t == 0 { return 0.774908 }
-    if t == 1 { return 1.472356 }
-    if t == 2 { return 0.507200 }
-    if t == 3 { return 3.651900 }
-    if t == 4 { return 0.076923 }
-    if t == 5 { return 0.435090 }
-    if t == 6 { return 1.985740 }
-    if t == 7 { return 0.455000 }
-    if t == 8 { return 0.405000 }
-    if t == 9 { return 1.862314 }
-    0.3759596
-}
 
 // Species class of a site type: 0 water, 1 chloride, 2 cation.
 pub fn br_species(t: i64) -> i64 {
@@ -269,7 +241,8 @@ fn br_round(v: f64) -> f64 {
 // V e^{-beta U_{-t}} for t = O_w, Cl, cation, [6] insertions, [7] frames; then
 // for bin i (0..=120) at 8 + 7 i: count, sum V, sum w, sum w_rep, sum w_{-O},
 // sum w_{-Cl}, sum w_{-cat}. g holds the cation-O_w counts in [0, 200) and the
-// cation-Cl counts in [200, 400). Returns 0, or 7 if L < 2 rc.
+// cation-Cl counts in [200, 400). Returns 0, 7 if L < 2 rc, or 8 if
+// molecular::forcefield refuses the pair of the solute with a site type present.
 pub fn br_widom_frame(x: &[f64; 3072], ty: &[i64; 1024], n: i64, l: f64, nins: i64,
                       acc: &![f64; 1024], g: &![f64; 400]) -> i64 with Mut, Div, Panic {
     let rc = br_rc()
@@ -280,19 +253,19 @@ pub fn br_widom_frame(x: &[f64; 3072], ty: &[i64; 1024], n: i64, l: f64, nins: i
     let c3 = rc * rc * rc
     let c9 = c3 * c3 * c3
     let pi = 3.14159265358979323846
-    let sh = 2.96
-    let eh = 34.2 * br_rgas()
     var sg: [f64; 16] = [0.0; 16]
     var ep: [f64; 16] = [0.0; 16]
     var ct: [f64; 16] = [0.0; 16]
     var t: i64 = 0
-    while t < br_ntypes() {
-        sg[t as usize] = 0.5 * (sh + br_sig_diag(t))
-        ep[t as usize] = sqrt(eh * br_eps_diag(t))
-        t = t + 1
-    }
     var j: i64 = 0
     while j < n { ct[ty[j as usize] as usize] = ct[ty[j as usize] as usize] + 1.0; j = j + 1 }
+    while t < br_ntypes() {
+        let (sp_, ep_, src_, how_) = ff_pair_angstrom(ff_h2(), t)
+        if how_ < 0 && ct[t as usize] > 0.0 { return 8 }
+        sg[t as usize] = sp_
+        ep[t as usize] = ep_
+        t = t + 1
+    }
     // tails of a uniform density of each type beyond rc
     var trep = 0.0
     var tatt = 0.0
