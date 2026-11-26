@@ -35,3 +35,19 @@ The two tests under `tests/` pass on Madaros and on lean_single. The NIST driver
 ## What is not here
 
 One site per particle, one species, a cubic box, an O(N) energy sum per trial move. `lj.sio` itself has no cell list, no Ewald sum, no rigid molecule, no host framework, no quantum correction and no molecular dynamics integrator (the host framework, the quantum correction and the Ewald sum live in `host_guest.sio` and `ewald.sio`). Measured cost on Madaros v0.80.0: about 80 ns per pair distance, so a 500-particle liquid sweep takes about 40 ms.
+
+## molecular::brine
+
+`brine.sio` — a one-site dissolved gas (Buch H2) in recorded frames of an aqueous electrolyte (TIP4P/2005 with Madrid-2019, Madrid-2019-Extended and Blazquez–Bourg–Vega 2024 ions), read from GRO files.
+
+- Frame reader with fail-closed checks: unknown atom names, incomplete waters, non-cubic box, truncated frames.
+- Widom insertion with the isobaric weight V e^{-beta U}, Lorentz–Berthelot solute cross terms, rc = 10 A plus the uniform-density tail per site type.
+- The insertion cost split by species added last (water, chloride, cation), and all sums binned by distance to the nearest cation.
+- Cation–O_w and cation–Cl pair counts.
+
+The driver `examples/molecular/brine_widom.sio` prints the format of the project's C++ program, so the same aggregators give mu_ex, the Sechenov coefficient and the per-species split from either.
+
+| Check | File | Reference |
+|---|---|---|
+| One frame, exact sums and pair counts | `tests/stdlib/molecular/test_brine_oracle.sio` | `oracles/brine_widom_oracle.cpp`, long double, same random points |
+| k_s(CaCl2), mu_ex(water), per-species split on four replicas each | `examples/molecular/brine_widom.sio` | the project's C++ program on the same frames; outcomes in `examples/molecular/BRINE_PARITY.md` |
