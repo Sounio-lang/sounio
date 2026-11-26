@@ -14,11 +14,13 @@ Measured 2026-11-26 on r770 (Madaros v0.80.0, the prebuilt in `bin/`). The rules
 
 ## 2. Statistical parity on full trajectories
 
-`examples/molecular/brine_widom.sio` on the four water and four 2 m CaCl2 replicas of the project's P9 runs (500 frames each, 20000 insertions per frame, seeds 6101-6108), against the C++ program h2_shell3 on the same frames with its own random numbers. Aggregated with the project's `ks_frames` and `agg_shell3`; errors are replica jackknife.
+`examples/molecular/brine_widom.sio` on the four water, four 2 m CaCl2, four 2 m MgCl2 and four 2 m NaCl replicas of the project's P9 runs (500 frames each, 20000 insertions per frame, seeds 6101-6116), against the C++ programs h2_shell3 (CaCl2, MgCl2) and h2_shell4 (NaCl) on the same frames with their own random numbers. Aggregated with the project's `ks_frames` and `agg_shell3`; errors are replica jackknife.
 
 | quantity | Sounio | C++ | rule (2 combined sigma) |
 |---|---|---|---|
 | k_s(CaCl2), kg/mol | 0.1758 +- 0.0045 | 0.1757 +- 0.0044 | pass |
+| k_s(MgCl2), kg/mol | 0.1175 +- 0.0041 | 0.1188 +- 0.0041 | pass |
+| k_s(NaCl), kg/mol | 0.0778 +- 0.0045 | 0.0808 +- 0.0045 | pass |
 | mu_ex(H2, water), kJ/mol, mean of 4 | 10.593 | 10.584 | pass |
 | per-species cost in the 3.7-5 A shell, Sounio - C++: water / Cl / cation (kT) | 0.0021 +- 0.0155 / 0.0009 +- 0.0141 / -0.00002 +- 0.0003 | — | pass |
 | first-shell structure (peak, CN1, Cl within 5 A) | 2.375 A, 7.376, 1.163 | identical | equal |
