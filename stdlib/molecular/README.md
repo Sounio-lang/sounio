@@ -59,6 +59,6 @@ The driver `examples/molecular/brine_widom.sio` prints the format of the project
 | Check | File | Reference |
 |---|---|---|
 | Every diagonal and fitted pair, value for value; the H2 rows within the documented 8.1265e-6 rounding of the topology | `tests/stdlib/molecular/test_forcefield_itp.sio` | the GROMACS topology of the project's runs P15-P16 (sha256 00ee57433f22...; the P14 topology predates the Rb and Cs rows) |
-| Refusals (Na-Ca, Sr-Li), the declared rule (Rb-Na), the caller's acceptance, no override of a fitted pair | `tests/stdlib/molecular/test_forcefield_refusal.sio` | the source tables named in the module header |
+| Refusals (Sr-Na, Ba-Rb, Sr-Li), the declared rule (Rb-Na; Mg-Ca; Na-Ca checked in a mixture; Sr-Ba to the printed digits), the caller's acceptance, no override of a fitted pair | `tests/stdlib/molecular/test_forcefield_refusal.sio` | the source tables named in the module header |
 
-Open: whether Zeron, Abascal and Vega 2019 declare Lorentz–Berthelot for pairs of Madrid-2019 cations. Until that is read in the paper, those pairs are refused.
+Zeron, Abascal and Vega 2019 (Tables III-IV) declare Lorentz-Berthelot for every pair of Madrid-2019 cations and mark the pairs with Na as checked in a mixture (how = 5); Blazquez, Bourg and Vega 2024 (Table I) declare it for Sr-Ba. No table fixes Sr or Ba with the other cations: those pairs are refused.

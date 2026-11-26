@@ -10,8 +10,8 @@
 // replaced by the combining rule without anyone noticing: a reviewer of the
 // project's cation-shell work (record h2-salmoura-v1, P13) argued from
 // Lorentz-Berthelot cation-water parameters for Madrid-2019, which fits those
-// pairs explicitly. Second, a pair no publication fixes (Na-Ca in a mixed brine,
-// Sr with anything but water and chloride) is silently given a value nobody
+// pairs explicitly. Second, a pair no publication fixes (Sr or Ba with any
+// cation but each other, in a mixed brine) is silently given a value nobody
 // chose. Here every pair answers three questions: which source, how obtained
 // (fitted and published, combining rule declared by the model, combining rule
 // accepted by the caller), and, when no source fixes it, a refusal.
@@ -19,12 +19,15 @@
 // SOURCES (codes returned by ff_pair and ff_diag):
 //   1  TIP4P/2005 water: Abascal & Vega, J. Chem. Phys. 123, 234505 (2005).
 //   2  Madrid-2019: Zeron, Abascal & Vega, J. Chem. Phys. 151, 134504 (2019)
-//      (Li+, Na+, K+, Mg2+, Ca2+, Cl-; ion-water and ion-chloride pairs fitted).
+//      (Li+, Na+, K+, Mg2+, Ca2+, Cl-; ion-water and ion-chloride pairs fitted;
+//      Tables III-IV mark every cation-cation pair "LB", and Li-Na, Na-K, Na-Mg,
+//      Na-Ca "LB(+)": the rule checked against at least one mixture).
 //   3  Madrid-2019-Extended: Blazquez, Conde, Abascal & Vega, J. Chem. Phys.
 //      156, 044505 (2022), Tables II-III (Rb+, Cs+; pairs with the Madrid-2019
 //      cations declared Lorentz-Berthelot in the table itself).
 //   4  Sr2+, Ba2+: Blazquez, Bourg & Vega, J. Chem. Phys. 160, 046101 (2024),
-//      Table I (ion-water and ion-chloride pairs only).
+//      Table I (ion-water and ion-chloride pairs fitted; Sr-Ba in bold, "LB").
+//      No table fixes Sr or Ba with Li, Na, K, Mg, Ca, Rb or Cs.
 //   5  H2, one site: Buch, J. Chem. Phys. 100, 7610 (1994), eps/k = 34.2 K,
 //      sigma = 2.96 A; combined with every site by Lorentz-Berthelot, the
 //      convention of the project's solubility work (record h2-salmoura-v1).
@@ -36,6 +39,8 @@
 //   3  Lorentz-Berthelot, declared for this pair by the source model;
 //   4  Lorentz-Berthelot accepted by the caller through ff_pair_lb_accepted,
 //      for a pair no source fixes; the result says so;
+//   5  Lorentz-Berthelot, declared by the source model and checked by it
+//      against at least one mixture ("LB(+)" in Zeron et al. 2019);
 //  -1  refused: no source fixes the pair and the caller did not accept a rule.
 //
 // UNITS: sigma in nm, epsilon in kJ/mol, as in a GROMACS topology, so that a
@@ -152,18 +157,27 @@ fn ff_explicit(a0: i64, b0: i64) -> (bool, f64, f64, i64) {
     (false, 0.0, 0.0, 0)
 }
 
-// Pairs whose source declares Lorentz-Berthelot: (declared, source).
-fn ff_declared_lb(a: i64, b: i64) -> (bool, i64) {
+// Pairs whose source declares Lorentz-Berthelot: (declared, source, checked in
+// a mixture by the source).
+fn ff_declared_lb(a: i64, b: i64) -> (bool, i64, bool) {
     // the solute model is used with Lorentz-Berthelot against every site
-    if a == 11 || b == 11 { return (true, 5) }
+    if a == 11 || b == 11 { return (true, 5, false) }
     // Madrid-2019-Extended Table II: Rb and Cs with Li, Na, K, Mg, Ca and with
     // each other are "LB"
     let ext_a = a == 9 || a == 10
     let ext_b = b == 9 || b == 10
     let m19_a = a == 1 || a == 2 || a == 3 || a == 5 || a == 6
     let m19_b = b == 1 || b == 2 || b == 3 || b == 5 || b == 6
-    if (ext_a && (m19_b || ext_b)) || (ext_b && m19_a) { return (true, 3) }
-    (false, 0)
+    if (ext_a && (m19_b || ext_b)) || (ext_b && m19_a) { return (true, 3, false) }
+    // Madrid-2019 Tables III-IV: every pair of its cations is "LB"; the pairs
+    // with Na and Li-Na are "LB(+)"
+    if m19_a && m19_b {
+        let na = a == 1 || b == 1
+        return (true, 2, na)
+    }
+    // Blazquez, Bourg & Vega 2024 Table I: Sr-Ba in bold, "LB"
+    if (a == 7 && b == 8) || (a == 8 && b == 7) { return (true, 4, false) }
+    (false, 0, false)
 }
 
 fn ff_lb(a: i64, b: i64) -> (f64, f64) with Mut, Div, Panic {
@@ -184,9 +198,10 @@ pub fn ff_pair(a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {
     }
     let (found, s, e, src) = ff_explicit(a, b)
     if found { return (s, e, src, 2) }
-    let (decl, dsrc) = ff_declared_lb(a, b)
+    let (decl, dsrc, checked) = ff_declared_lb(a, b)
     if decl {
         let (sl, el) = ff_lb(a, b)
+        if checked { return (sl, el, dsrc, 5) }
         return (sl, el, dsrc, 3)
     }
     (0.0, 0.0, 0, 0 - 1)
