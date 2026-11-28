@@ -62,3 +62,10 @@ The driver `examples/molecular/brine_widom.sio` prints the format of the project
 | Refusals (Sr-Na, Ba-Rb, Sr-Li), the declared rule (Rb-Na; Mg-Ca; Na-Ca checked in a mixture; Sr-Ba to the printed digits), the caller's acceptance, no override of a fitted pair | `tests/stdlib/molecular/test_forcefield_refusal.sio` | the source tables named in the module header |
 
 Zeron, Abascal and Vega 2019 (Tables III-IV) declare Lorentz-Berthelot for every pair of Madrid-2019 cations and mark the pairs with Na as checked in a mixture (how = 5); Blazquez, Bourg and Vega 2024 (Table I) declare it for Sr-Ba. No table fixes Sr or Ba with the other cations: those pairs are refused.
+
+## forcefield_typed (layer 4)
+
+`molecular::forcefield_typed` gives one struct and constructor per pair that a
+source fixes (64 of 78 unordered pairs). The 14 pairs no source fixes (Sr or Ba
+with Li, Na, K, Mg, Ca, Rb, Cs) have no type, so asking for one does not
+compile. Values are read from `ff_pair`, never copied. The file is generated.
