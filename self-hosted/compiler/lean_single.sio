@@ -31627,6 +31627,20 @@ fn compile_deref_field_field_array_store_x86() with IO, Mut, Panic, Div {
     }
 }
 
+fn compile_store_operand(arm64: bool) with IO, Mut, Panic, Div {
+    if arm64 { compile_or_a64() } else { compile_or() }
+}
+
+fn emit_store_field_offset(offset: i64, arm64: bool) with Mut, Panic, Div {
+    if offset == 0 { return }
+    if arm64 {
+        emit_imm64_reg_a64(11, offset)
+        em32(0x8B0B0000)  // add x0, x0, x11
+    } else {
+        em(0x48); em(0x8d); em(0x80); em32(offset)  // lea rax, [rax+offset]
+    }
+}
+
 // (*name)<chain>.field = expr where <chain> crosses at least one index — see
 // stmt_is_deref_indexed_elem_field_store. Walks the lvalue chain, materialising a real
 // element ADDRESS instead of a value-copy:
@@ -31635,7 +31649,7 @@ fn compile_deref_field_field_array_store_x86() with IO, Mut, Panic, Div {
 // and stores the RHS at the final address + accumulated offset. Because it returns before
 // the expression-statement fall-through, the statement is also correctly typed as a unit
 // (LAST_STMT_HAS_VALUE stays 0), which is what makes it legal as a tail-if arm.
-fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
+fn compile_chained_field_store(arm64: bool) with IO, Mut, Panic, Div {
     // Serves BOTH root spellings, which differ only in where the name sits and how many
     // tokens precede the chain: `(*name)<chain>` and the auto-deref `name<chain>`. The
     // pointee is loaded identically for both, so the chain walk below is shared verbatim.
@@ -31697,7 +31711,7 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if lslot < 0 || lvi < 0 {
         tc_error_hard(name_tok, "field access through deref requires ref or pointer binding")
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
     // Base address: emit_load_var(lslot) below, identical to the read path for BOTH a
@@ -31717,7 +31731,7 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
         if TK[EP as usize] == 6 && root_inner == 0 {
             tc_error_hard(name_tok, "field access through deref requires ref or pointer binding")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
     }
@@ -31729,11 +31743,11 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if cur_ty != 6 && cur_ty != 8 {
         tc_error_hard(name_tok, "field access through pointer/ref requires struct or array pointee")
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
     EP = chain_start  // past `( * name … )` or past the bare `name`
-    emit_load_var(lslot)  // rax = base pointer
+    if arm64 { emit_load_var_a64(lslot) } else { emit_load_var(lslot) }
     var pending_off: i64 = 0
     // `(*name.field…)` root: walk the INNER field chain inside the parens, accumulating inline
     // offsets, then LOAD the pointer stored in the final inner field. That load is the deref
@@ -31780,23 +31794,23 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
         }
         if inner_bad == 1 {
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
         if type_is_pointer_like(cur_ty, cur_hash) == false {
             tc_error_hard(name_tok, "deref of a struct field requires a pointer-typed field")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
-        if inner_off != 0 { em(0x48); em(0x8d); em(0x80); em32(inner_off) }  // lea rax,[rax+off]
-        em(0x48); em(0x8b); em(0x00)  // mov rax,[rax] — the pointer held in the field
+        emit_store_field_offset(inner_off, arm64)
+        if arm64 { em32(0xF9400000) } else { em(0x48); em(0x8b); em(0x00) }  // load the pointer field
         cur_ty = ptr_hash_inner_ty(cur_hash)
         cur_hash = ptr_hash_inner_hash(cur_hash)
         if cur_ty != 6 && cur_ty != 8 {
             tc_error_hard(name_tok, "field access through pointer/ref requires struct or array pointee")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
     }
@@ -31874,30 +31888,38 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
                 let esiz_t = arr_hash_esiz(cur_hash)
                 let elem_ty_t = arr_hash_elem_ty(cur_hash)
                 let elem_hash_t = arr_hash_elem_hash(cur_hash)
-                if pending_off != 0 { em(0x48); em(0x8d); em(0x80); em32(pending_off) }
+                emit_store_field_offset(pending_off, arm64)
                 let arr_slot = NEXT_SLOT
                 NEXT_SLOT = NEXT_SLOT + 1
-                emit_store_var(arr_slot)  // save the array base address
+                if arm64 { emit_store_var_a64(arr_slot) } else { emit_store_var(arr_slot) }
                 EP = EP + 1               // skip [
-                compile_or()              // index in rax
+                compile_store_operand(arm64)              // evaluate the index
                 if TK[EP as usize] == 37 { EP = EP + 1; EP = EP + 1 }  // 'as usize'
                 if TK[EP as usize] == 42 { EP = EP + 1 }  // ]
                 if TK[EP as usize] == 16 { EP = EP + 1 }  // =
-                em(0x50)                  // push index
-                compile_or()              // rhs in rax
+                if arm64 { emit_push_a64() } else { em(0x50) }  // push index
+                compile_store_operand(arm64)              // evaluate the right-hand side
                 let rhs_ty_t = EXPR_TY
                 let rhs_hash_t = EXPR_TY_HASH
                 if ty_eq(elem_ty_t, elem_hash_t, rhs_ty_t, rhs_hash_t) == false {
                     tc_error(EP - 1, "assignment type mismatch")
                 }
-                materialize_aggregate_array_element_x86(cur_hash)
-                em(0x48); em(0x89); em(0xc2)  // mov rdx, rax (value or fresh element ptr)
-                em(0x59)                      // pop rcx (index)
-                emit_load_var(arr_slot)       // rax = array base
-                if esiz_t == 8 {
-                    em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
+                if arm64 {
+                    materialize_aggregate_array_element_a64(cur_hash)
+                    em32(0xAA0003EA)  // mov x10, x0 (value)
+                    emit_pop_x1_a64() // index
+                    emit_load_var_a64(arr_slot)
+                    if esiz_t == 8 { em32(0xF821780A) } else { em32(0x3821680A) }
                 } else {
-                    em(0x88); em(0x14); em(0x08)            // mov [rax + rcx], dl
+                    materialize_aggregate_array_element_x86(cur_hash)
+                    em(0x48); em(0x89); em(0xc2)  // mov rdx, rax (value or fresh element ptr)
+                    em(0x59)                      // pop rcx (index)
+                    emit_load_var(arr_slot)       // rax = array base
+                    if esiz_t == 8 {
+                        em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
+                    } else {
+                        em(0x88); em(0x14); em(0x08)            // mov [rax + rcx], dl
+                    }
                 }
                 return
             }
@@ -31915,16 +31937,21 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
                 done = 1
                 continue
             }
-            if pending_off != 0 { em(0x48); em(0x8d); em(0x80); em32(pending_off) }  // lea rax,[rax+off]
+            emit_store_field_offset(pending_off, arm64)
             pending_off = 0
-            em(0x50)      // push array base
+            if arm64 { emit_push_a64() } else { em(0x50) }  // push array base
             EP = EP + 1   // skip [
-            compile_or()  // index in rax
+            compile_store_operand(arm64)  // evaluate the index
             if TK[EP as usize] == 37 { EP = EP + 1; EP = EP + 1 }  // 'as usize'
             if TK[EP as usize] == 42 { EP = EP + 1 }  // ]
-            em(0x48); em(0x89); em(0xc2)            // mov rdx, rax (index)
-            em(0x59)                                // pop rcx (array base)
-            em(0x48); em(0x8b); em(0x04); em(0xd1)  // mov rax, [rcx + rdx*8] (element ptr)
+            if arm64 {
+                emit_pop_x1_a64()
+                em32(0xF8607820)  // ldr x0, [x1, x0, lsl #3] (element pointer)
+            } else {
+                em(0x48); em(0x89); em(0xc2)            // mov rdx, rax (index)
+                em(0x59)                                // pop rcx (array base)
+                em(0x48); em(0x8b); em(0x04); em(0xd1)  // mov rax, [rcx + rdx*8] (element ptr)
+            }
             cur_ty = elem_ty
             cur_hash = elem_hash
             continue
@@ -31935,15 +31962,15 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     }
     if failed == 1 {
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
-    // rax = pointer to the object that owns the final field.
+    // Save the address of the object that owns the final field before evaluating the RHS.
     let addr_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
-    emit_store_var(addr_slot)
+    if arm64 { emit_store_var_a64(addr_slot) } else { emit_store_var(addr_slot) }
     if TK[EP as usize] == 16 { EP = EP + 1 }  // skip =
-    compile_or()  // rhs in rax
+    compile_store_operand(arm64)  // evaluate the right-hand side
     let rhs_ty = EXPR_TY
     let rhs_ty_hash = EXPR_TY_HASH
     // Severity note: soft, matching every other deref-store handler in this file
@@ -31955,7 +31982,11 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if ty_eq(target_ty, target_hash, rhs_ty, rhs_ty_hash) == false {
         tc_error(EP - 1, "assignment type mismatch")
     }
-    emit_store_to_pointer_offset_x86(addr_slot, pending_off, target_ty, target_hash)
+    if arm64 {
+        emit_store_to_pointer_offset_a64(addr_slot, pending_off, target_ty, target_hash)
+    } else {
+        emit_store_to_pointer_offset_x86(addr_slot, pending_off, target_ty, target_hash)
+    }
 }
 
 // The zero is in rax / x0; describe it the way compile_or() would describe the
@@ -33523,7 +33554,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // expression-statement fall-through, which silently wrote into a discarded value-copy
     // of the element AND typed the assignment as a value.
     if stmt_is_deref_indexed_elem_field_store(EP) {
-        compile_deref_indexed_elem_field_store_x86()
+        compile_chained_field_store(false)
         return
     }
 
@@ -33535,7 +33566,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // field hop before the index; this catches the deeper chains they miss.
     if stmt_is_ident_indexed_elem_field_store(EP) {
         if ident_chain_root_supported(EP) {
-            compile_deref_indexed_elem_field_store_x86()
+            compile_chained_field_store(false)
             return
         }
     }
@@ -33545,7 +33576,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // the simple name, or a parenthesised inner base), so no dispatch ordering hazard: this
     // accepts the full chain grammar because nothing else ever accepted this root at all.
     if stmt_is_deref_inner_root_store(EP) {
-        compile_deref_indexed_elem_field_store_x86()
+        compile_chained_field_store(false)
         return
     }
 
@@ -49258,7 +49289,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
     }
 
     // x.field = expr
-    if k == 3 && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 16 {
+    if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 16 {
         let name_tok = EP
         if current_fn_allows_mutation() == false {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
@@ -49318,7 +49349,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
         return
     }
     // x = expr
-    if k == 3 && TK[(EP + 1) as usize] == 16 {
+    if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 16 {
         let name_tok = EP
         if current_fn_allows_mutation() == false {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
@@ -49818,6 +49849,14 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
         } else {
             tc_undefined_var(name_tok)
         }
+        return
+    }
+    if stmt_is_deref_indexed_elem_field_store(EP) || stmt_is_deref_inner_root_store(EP) {
+        compile_chained_field_store(true)
+        return
+    }
+    if stmt_is_ident_indexed_elem_field_store(EP) && ident_chain_root_supported(EP) {
+        compile_chained_field_store(true)
         return
     }
     // return

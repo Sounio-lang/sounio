@@ -1,0 +1,1 @@
+The ARM64 bootstrap compiler now lowers chained field and index assignments and accepts contextual kernel bindings in assignments. The bulk ELF writer reads symbol names from the native compiler's full string table.
