@@ -1066,6 +1066,65 @@ fn tb_type_implements(trait_name: Name, ty: TypeEntry) -> bool with Mut, Panic, 
     false
 }
 
+// The IR names an impl method <base struct name>_<method>. Two impls of the
+// same method on different instances of one generic struct (`impl Lj for
+// Pair<Na, Cl>` and `impl Lj for Pair<Sr, Na>`) would therefore share one
+// symbol, and the later body would silently answer for both. Each impl method
+// claims its (base name, method) here with the instance it belongs to; a claim
+// by a different instance is refused (E319). Repeated collection passes of one
+// impl claim the same instance and are accepted.
+pub struct TbMethodSymTable {
+    pub base_names: [Name; 4096],
+    pub method_names: [Name; 4096],
+    pub inst_names: [Name; 4096],
+    pub count: i64,
+}
+
+var TB_METHOD_SYMS_PTR: i64 = 0
+
+fn tb_method_syms() -> *mut TbMethodSymTable with Mut, Panic, Div, Alloc {
+    if TB_METHOD_SYMS_PTR == 0 {
+        let t = heap_alloc(4194304) as *mut TbMethodSymTable
+        if t == 0 as *mut TbMethodSymTable {
+            return t
+        }
+        (*t).count = 0
+        TB_METHOD_SYMS_PTR = t as i64
+    }
+    TB_METHOD_SYMS_PTR as *mut TbMethodSymTable
+}
+
+// true when the claim is accepted, false when another instance already holds
+// this (base, method). A refused claim is NOT recorded: every collection pass
+// over the refused impl must refuse it again. Recording it made the second pass
+// (the real compile after the preflight) accept it, and the program was built
+// after E319 had been printed. The price is one repeated report per pass, as
+// for E317 and E320. Past 4096 claims the claim is not recorded.
+fn tb_method_sym_claim(base: Name, method: Name, inst: Name) -> bool with Mut, Panic, Div, Alloc {
+    let t = tb_method_syms()
+    if t == 0 as *mut TbMethodSymTable {
+        return true
+    }
+    var other = false
+    var i: i64 = 0
+    while i < (*t).count {
+        if name_eq((*t).base_names[i as usize], base) && name_eq((*t).method_names[i as usize], method) {
+            if name_eq((*t).inst_names[i as usize], inst) {
+                return true
+            }
+            other = true
+        }
+        i = i + 1
+    }
+    if !other && (*t).count < 4096 {
+        (*t).base_names[(*t).count as usize] = base
+        (*t).method_names[(*t).count as usize] = method
+        (*t).inst_names[(*t).count as usize] = inst
+        (*t).count = (*t).count + 1
+    }
+    !other
+}
+
 // The declared type parameters of the function being checked.
 fn tb_cur_fn_type_params() -> Option<Box<TypeParamDefList> > with Mut, Panic, Div {
     if TB_CUR_FNDEF == 0 {
@@ -7915,6 +7974,21 @@ fn checker_check_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) w
     match opt {
         Some(id) => {
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            // An impl whose target names no declared type (no struct, enum,
+            // primitive or type parameter) lowers to a TyNamed that no table knows. It
+            // used to be accepted without a word, and a call that reached its
+            // methods then ended in a trap at run time.
+            if impl_ty.kind == TypeKind::TyNamed {
+                let tseg = (*id).target_type.path
+                if tseg.seg_count > 0 {
+                    let tbase = checker_string_list_nth_name(tseg.segments, tseg.seg_count - 1)
+                    if struct_table_find((*c).structs, tbase) < 0
+                        && enum_table_find((*c).enums, tbase) < 0
+                        && !checker_name_is_type_param_in_scope(c, tbase) {
+                        checker_report_error_at_inplace(c, (*id).span, 320, 0, 0, 0)
+                    }
+                }
+            }
             (*c).current_impl_type = impl_ty
             checker_check_impl_methods_inplace(c, (*id).methods)
             (*c).current_impl_type = ty_error()
@@ -8124,11 +8198,36 @@ fn checker_collect_trait_def_inplace(c: *mut Checker, name: Name, opt: Option<Bo
     }
 }
 
+// E319: each method of this impl claims its symbol (see TbMethodSymTable).
+fn checker_claim_impl_method_symbols_inplace(c: *mut Checker, id: Box<ImplDef>, impl_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let tpath = (*id).target_type.path
+    if tpath.seg_count <= 0 {
+        return
+    }
+    let base = checker_string_list_nth_name(tpath.segments, tpath.seg_count - 1)
+    var cur = (*id).methods
+    while true {
+        match cur {
+            Some(list) => {
+                let head = (*list).head
+                if head.kind == ItemKind::ItemFn {
+                    if !tb_method_sym_claim(base, head.name, impl_ty.name) {
+                        checker_report_error_at_inplace(c, head.span, 319, 0, 0, 0)
+                    }
+                }
+                cur = (*list).tail
+            }
+            None => { break }
+        }
+    }
+}
+
 fn checker_collect_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
             tb_impl_note((*id).trait_name, impl_ty)
+            checker_claim_impl_method_symbols_inplace(c, id, impl_ty)
             (*c).current_impl_type = impl_ty
             checker_collect_impl_methods_inplace(c, (*id).methods, impl_ty.name)
             (*c).current_impl_type = ty_error()
@@ -24207,6 +24306,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 316 { print("no trait bound of this type parameter declares the method") }
     else if code == 317 { print("a type parameter of this generic struct literal is determined by no field and no turbofish") }
     else if code == 318 { print("the turbofish of this struct literal has the wrong number of type arguments, or names a type its fields contradict") }
+    else if code == 320 { print("impl target names no declared type (no struct, enum, primitive or type parameter of that name)") }
+    else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
     else if code == 270 { print("`as string` does not convert a number, bool or char to text: no engine formats the value, so the cast is refused") }

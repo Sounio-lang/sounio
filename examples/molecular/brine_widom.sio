@@ -1,0 +1,128 @@
+// examples/molecular/brine_widom.sio -- Widom insertion of Buch H2 into every
+// frame of a GROMACS trajectory written as GRO (gmx trjconv -o fr.gro), with
+// molecular::brine. Reads ./brine_widom.cfg (two integers: seed, insertions per
+// frame) and ./fr.gro from the working directory; prints the SYSTEM, TOTAL,
+// SPECIES, HC and G lines of the project's C++ program h2_shell5, so the same
+// aggregators (ks_frames, agg_shell3, cnstruct) read both.
+//
+// CHECK. On the four water and four 2 m CaCl2 replicas of the project's P9 runs
+// (brine-gmx2), the Sechenov coefficient from this program must agree with the
+// C++ value 0.1769 +- 0.0032 within the combined replica error, and mu_ex(water)
+// with 10.567 +- 0.027 kJ/mol. Prediction and rule written before the first run
+// (project record h2-salmoura-v1, M0 of the stdlib-molecular roadmap).
+use math::pure::{ln}
+use molecular::lj::{mol_seed}
+use molecular::brine::*
+use io::sci_print::{print_f64_sci}
+
+fn name_of(t: i64) -> i64 with IO {
+    if t == 1 { print("Na"); return 0 }
+    if t == 2 { print("Ca"); return 0 }
+    if t == 3 { print("Mg"); return 0 }
+    if t == 5 { print("Li"); return 0 }
+    if t == 6 { print("K"); return 0 }
+    if t == 7 { print("Sr"); return 0 }
+    if t == 8 { print("Ba"); return 0 }
+    if t == 9 { print("Rb"); return 0 }
+    if t == 10 { print("Cs"); return 0 }
+    print("none")
+    0
+}
+
+fn pf(x: f64) with IO, Mut { print_f64_sci(x, 15) }
+
+// Two non-negative integers separated by blanks or a newline.
+fn read_cfg(b: &[u8]) -> (i64, i64) {
+    var vals: [i64; 2] = [0; 2]
+    var k: i64 = 0
+    var i: i64 = 0
+    let n = b.len() as i64
+    while i < n && k < 2 {
+        var c = b[i as usize] as i64
+        if c < 0 { c = c + 256 }
+        if c >= 48 && c <= 57 {
+            var v: i64 = 0
+            while i < n {
+                var d = b[i as usize] as i64
+                if d < 0 { d = d + 256 }
+                if d < 48 || d > 57 { break }
+                v = 10 * v + (d - 48)
+                i = i + 1
+            }
+            vals[k as usize] = v
+            k = k + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if k != 2 { return (0 - 1, 0 - 1) }
+    (vals[0], vals[1])
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let cfg = read_file("brine_widom.cfg")
+    let cb = cfg.as_bytes()
+    let (seed, nins) = read_cfg(&cb)
+    if seed <= 0 || nins <= 0 { print("FAIL: brine_widom.cfg must hold two positive integers (seed nins)\n"); return 2 }
+    let raw = read_file("fr.gro")
+    let b = raw.as_bytes()
+    let total = b.len() as i64
+    if total == 0 { print("FAIL: fr.gro missing or empty\n"); return 2 }
+    mol_seed(seed)
+    var x: [f64; 3072] = [0.0; 3072]
+    var ty: [i64; 1024] = [0; 1024]
+    var cnt: [i64; 8] = [0; 8]
+    var cnt0: [i64; 8] = [0; 8]
+    var acc: [f64; 1024] = [0.0; 1024]
+    var g: [f64; 400] = [0.0; 400]
+    var off: i64 = 0
+    var nfr: i64 = 0
+    var cat_type: i64 = 0 - 1
+    while off < total {
+        let (n, l, next, err) = br_read_frame(&b, off, &!x, &!ty, &!cnt)
+        if err != 0 { print("FAIL: frame "); print(nfr); print(" read error "); println(err); return 3 }
+        if nfr == 0 {
+            var k: i64 = 0
+            while k < 8 { cnt0[k as usize] = cnt[k as usize]; k = k + 1 }
+            var j: i64 = 0
+            while j < n {
+                let t = ty[j as usize]
+                if t != 0 && t != 4 { cat_type = t }
+                j = j + 1
+            }
+        } else {
+            var k: i64 = 0
+            while k < 5 {
+                if cnt[k as usize] != cnt0[k as usize] { print("FAIL: composition changed between frames\n"); return 3 }
+                k = k + 1
+            }
+        }
+        let rc = br_widom_frame(&x, &ty, n, l, nins, &!acc, &!g)
+        if rc != 0 { print("FAIL: L < 2 rc\n"); return 3 }
+        nfr = nfr + 1
+        off = next
+    }
+    if nfr == 0 { print("FAIL: no frames\n"); return 3 }
+    let beta = 1.0 / (br_rgas() * br_temp())
+    print("SYSTEM cation "); name_of(cat_type)
+    print(" ncat "); print(cnt0[3]); print(" ncl "); print(cnt0[4]); print(" nw "); print(cnt0[0])
+    print(" frames "); print(nfr); print(" nins "); print(acc[6] as i64); print("\n")
+    print("TOTAL sV "); pf(acc[0]); print(" sw "); pf(acc[1]); print(" swr "); pf(acc[2])
+    print(" Vmean_A3 "); pf(acc[0] / acc[6]); print(" mu "); pf(0.0 - ln(acc[1] / acc[0]) / beta); print("\n")
+    print("SPECIES smO "); pf(acc[3]); print(" smCl "); pf(acc[4]); print(" smCat "); pf(acc[5]); print("\n")
+    var i: i64 = 0
+    while i <= br_nbin() {
+        let base = 8 + 7 * i
+        print("HC "); print(i); print(" "); print(acc[base as usize] as i64)
+        var m: i64 = 1
+        while m < 7 { print(" "); pf(acc[(base + m) as usize]); m = m + 1 }
+        print("\n")
+        i = i + 1
+    }
+    i = 0
+    while i < br_nr() {
+        print("G "); print(i); print(" "); print(g[i as usize] as i64); print(" "); print(g[(200 + i) as usize] as i64); print("\n")
+        i = i + 1
+    }
+    return 0
+}
