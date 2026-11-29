@@ -21,6 +21,8 @@ Also: `ice_rules.sio` — module `molecular::ice_rules`: bonds of a periodic wat
 
 Also: `langmuir.sio` — module `molecular::langmuir`: the Langmuir constant of a light guest beyond the classical one-site picture. Feynman–Kac paths (Lévy bridges on molecular::lj's generator) give the exact quantum centre-of-mass ratio C_q/C_cl and the quantum pair and triple ratios R₂, R₃ of a multiply occupied cage; the charged (three-site) guest's orientationally averaged constant in the Ewald potential of an ice-rule host gives ln R_c. Checked by `tests/stdlib/molecular/test_langmuir_oracle.sio` against `oracles/langmuir_oracle.cpp` (same algorithms and random stream, 1e-9) and against large independent runs (within 4 standard errors; `oracles/langmuir_predictions.txt`, sha256 19fd4e0a…, written before the library). Results: `examples/molecular/H2_SII_GCMC.md`.
 
+Also: `promoter.sio` — module `molecular::promoter`: a light guest in the small cages of a hydrate whose large cages hold a rigid promoter (THF in sII). The promoter sits at its cage centre with uniform orientations independent of the guest, so the orientation average factorises per molecule; one quadrature over the small cage gives the Langmuir constant with and without the promoter and d ln C / d(ε_H, σ_H), averaged over a deterministic orientation set (Shoemake quaternions from the Halton sequence). A factor ξ scales every guest–promoter well depth. Checked by `tests/stdlib/molecular/test_promoter_oracle.sio` against `oracles/promoter_oracle.cpp` (same quadrature and orientations, 1e-9; `oracles/promoter_predictions.txt`, sha256 2d1f6fd6…, written before the library). For H₂ next to TraPPE-UA THF at 250 K the promoter raises C of the 5¹² by 34 %, the same in SPC/E, TIP4P/Ice and TIP5P to 0.002 in ln C.
+
 | Check | File | Reference |
 |---|---|---|
 | Analytic values, energy bookkeeping, near-ideal limit of the exchange move | `tests/stdlib/molecular/test_lj_core.sio` | closed forms; second virial coefficient |
@@ -33,3 +35,37 @@ The two tests under `tests/` pass on Madaros and on lean_single. The NIST driver
 ## What is not here
 
 One site per particle, one species, a cubic box, an O(N) energy sum per trial move. `lj.sio` itself has no cell list, no Ewald sum, no rigid molecule, no host framework, no quantum correction and no molecular dynamics integrator (the host framework, the quantum correction and the Ewald sum live in `host_guest.sio` and `ewald.sio`). Measured cost on Madaros v0.80.0: about 80 ns per pair distance, so a 500-particle liquid sweep takes about 40 ms.
+
+## molecular::brine
+
+`brine.sio` — a one-site dissolved gas (Buch H2) in recorded frames of an aqueous electrolyte (TIP4P/2005 with Madrid-2019, Madrid-2019-Extended and Blazquez–Bourg–Vega 2024 ions), read from GRO files.
+
+- Frame reader with fail-closed checks: unknown atom names, incomplete waters, non-cubic box, truncated frames.
+- Widom insertion with the isobaric weight V e^{-beta U}, Lorentz–Berthelot solute cross terms, rc = 10 A plus the uniform-density tail per site type.
+- The insertion cost split by species added last (water, chloride, cation), and all sums binned by distance to the nearest cation.
+- Cation–O_w and cation–Cl pair counts.
+
+The driver `examples/molecular/brine_widom.sio` prints the format of the project's C++ program, so the same aggregators give mu_ex, the Sechenov coefficient and the per-species split from either.
+
+| Check | File | Reference |
+|---|---|---|
+| One frame, exact sums and pair counts | `tests/stdlib/molecular/test_brine_oracle.sio` | `oracles/brine_widom_oracle.cpp`, long double, same random points |
+| k_s(CaCl2), mu_ex(water), per-species split on four replicas each | `examples/molecular/brine_widom.sio` | the project's C++ program on the same frames; outcomes in `examples/molecular/BRINE_PARITY.md` |
+
+## molecular::forcefield
+
+`forcefield.sio` — the Lennard-Jones parameters of TIP4P/2005 water, the Madrid-2019 ions, the Madrid-2019-Extended ions (Rb, Cs), Sr and Ba (Blazquez, Bourg and Vega 2024) and one-site H2 (Buch). Each pair comes with its source and with how it was obtained: a published diagonal, a fitted pair published explicitly, Lorentz–Berthelot declared by the source model (H2 with every site; Rb and Cs with the Madrid-2019 cations), or Lorentz–Berthelot accepted by the caller for a pair no source fixes. Without that acceptance such a pair is refused, never mixed silently, and accepting the rule never overrides a fitted pair. `molecular::brine` takes its solute parameters from here.
+
+| Check | File | Reference |
+|---|---|---|
+| Every diagonal and fitted pair, value for value; the H2 rows within the documented 8.1265e-6 rounding of the topology | `tests/stdlib/molecular/test_forcefield_itp.sio` | the GROMACS topology of the project's runs P15-P16 (sha256 00ee57433f22...; the P14 topology predates the Rb and Cs rows) |
+| Refusals (Sr-Na, Ba-Rb, Sr-Li), the declared rule (Rb-Na; Mg-Ca; Na-Ca checked in a mixture; Sr-Ba to the printed digits), the caller's acceptance, no override of a fitted pair | `tests/stdlib/molecular/test_forcefield_refusal.sio` | the source tables named in the module header |
+
+Zeron, Abascal and Vega 2019 (Tables III-IV) declare Lorentz-Berthelot for every pair of Madrid-2019 cations and mark the pairs with Na as checked in a mixture (how = 5); Blazquez, Bourg and Vega 2024 (Table I) declare it for Sr-Ba. No table fixes Sr or Ba with the other cations: those pairs are refused.
+
+## forcefield_typed (layer 4)
+
+`molecular::forcefield_typed` gives one struct and constructor per pair that a
+source fixes (64 of 78 unordered pairs). The 14 pairs no source fixes (Sr or Ba
+with Li, Na, K, Mg, Ca, Rb, Cs) have no type, so asking for one does not
+compile. Values are read from `ff_pair`, never copied. The file is generated.
