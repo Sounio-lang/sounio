@@ -1,10 +1,10 @@
 <!-- docs:meta
-topic_id: llm.granite-pin2-manifest
+topic_id: repo.docs.llm.receipts.2026-11-29-granite-pin2-manifest
 authority: repo_only
-audience: contributors
+audience: users
 last_validated: 2026-11-29
 validated_by: sha256sum against the Slurm r-… step names recorded in the receipt
-source_of_truth: docs/llm/receipts/2026-11-29-granite-pin2-manifest.md
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.llm.receipts.2026-11-29-granite-pin2-manifest
 -->
 
 # Granite-3.1-8B pin `6fb4dc18fe`: provenance manifest (2026-11-29)
