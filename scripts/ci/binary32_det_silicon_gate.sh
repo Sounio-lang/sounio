@@ -11,7 +11,7 @@
 # Acceptance (written before the gate was first scored):
 #   1. Tininess.afterRounding: 0 value and 0 NaN-class mismatches on every op.
 #   0. The checker selftest passes: a model NaN other than 0x7FC00000 and an
-#      output-only boundary match are both rejected (5 controls).
+#      output-only boundary match are both rejected, and an unmodelled op name is refused (6 controls).
 #   2. Negative control: Tininess.beforeRounding must FAIL (rc=1) with >0
 #      mismatches, every one in the tininess-boundary class (silicon gave the
 #      signed minimum normal, the model the zero, and the exact value is
@@ -48,6 +48,10 @@ echo "== vectors: $(wc -l < "$WORK/vectors.txt") lines, sha256 $(sha256sum "$WOR
   || { cat "$WORK/build.log" >&2; fail "lake build det-binary32-check"; }
 CHECK="$REPO_ROOT/formal/lean4/.lake/build/bin/det-binary32-check"
 "$CHECK" selftest || fail "checker selftest: a contract-violating model or a misclassified boundary would pass"
+printf 'div 3f800000 3f800000 00000000 3f800000\n' > "$WORK/unsupported.txt"
+if "$CHECK" after "$WORK/unsupported.txt" > "$WORK/unsupported.out" 2>&1; then
+  fail "negative control: an unmodelled op (div) was accepted by the checker"
+fi
 
 set +e
 "$CHECK" after "$WORK/vectors.txt" > "$WORK/after.txt"; rc_after=$?

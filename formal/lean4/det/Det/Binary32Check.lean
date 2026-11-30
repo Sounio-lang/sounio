@@ -92,6 +92,9 @@ partial def loop (h : IO.FS.Handle) (after before : Array Tally)
   let ws := (line.trimAscii.toString.splitOn " ").filter (· ≠ "")
   match ws with
   | [op, sa, sb, sc, sr] =>
+    -- Only the four modelled operations are accepted: an unknown name must not be
+    -- evaluated as fma and tallied as a certified match.
+    if !ops.contains op then throw (IO.userError s!"unsupported op '{op}': {line}")
     match parseHex sa, parseHex sb, parseHex sc, parseHex sr with
     | some a, some b, some c, some r =>
       let i := opIdx op
@@ -144,7 +147,10 @@ def selftest : IO UInt32 := do
   -- C5: the model itself emits the contract literal for an invalid operation.
   if add .afterRounding 0x7F800000 0xFF800000 != 0x7FC00000 then
     IO.println "SELFTEST_FAIL C5 model NaN literal"; fails := fails + 1
-  if fails == 0 then IO.println "BINARY32_CHECK_SELFTEST_PASS controls=5"
+  -- C6: an unmodelled operation name is not one of the accepted ops.
+  if ops.contains "div" || !(ops.contains "fma") then
+    IO.println "SELFTEST_FAIL C6 op whitelist"; fails := fails + 1
+  if fails == 0 then IO.println "BINARY32_CHECK_SELFTEST_PASS controls=6"
   return (if fails == 0 then 0 else 1)
 
 end Det.Binary32Check
