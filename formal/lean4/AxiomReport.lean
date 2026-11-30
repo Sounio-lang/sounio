@@ -9,6 +9,7 @@ points here instead of restating a result it cannot regenerate.
 import SounioHydrogenPbox
 import SounioGradedModal
 import Det.Binary32
+import Det.Binary32Exact
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -27,3 +28,6 @@ import Det.Binary32
 #print axioms Det.Binary32.fma_comm_ab
 #print axioms Det.Binary32.roundV_decode_normal
 #print axioms Det.Binary32.det_agree_binary32
+#print axioms Det.Binary32.sumV_exact
+#print axioms Det.Binary32.prodV_exact
+#print axioms Det.Binary32.fma_operand_exact
