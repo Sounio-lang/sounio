@@ -12,7 +12,7 @@ const w=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8');
 const JOBS=[
  {id:'lean-proofs',next:'\n  bootstrap-proofs:',prefix:'lean-build-v1-',trees:'            formal/.lake\n            formal/lean4/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','scripts/ci/*lean*.sh','scripts/ci/epistemic_measure_correspondence_gate.sh','.github/workflows/ci.yml'],
-  hash:'4c56ad1e2e147aa433f54586ecfb97354131c485275b2792b0a928a1b6846189'},
+  hash:'d9aa6621650ad650009dd3464ebe580f9dff350103c3f8e6e5fe42cb54c721d8'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
   hash:'5a42b7a0a599bfdc698c9e5ab9278bfd89aed202ab1e68fa3d06928182d59ed6'},
@@ -55,6 +55,7 @@ if(process.argv.includes('--selftest')) {
   s=>s.replace('run: bash scripts/ci/lean_axiom_report.sh\n','run: echo skipped\n'),
   s=>s.replace('      - name: Build all default-target proof modules\n','      - name: Build all default-target proof modules\n        if: false\n'),
   s=>s.replace('run: bash scripts/ci/antigarbling_fusion_lean_gate.sh','run: echo skipped'),
+  s=>s.replace('run: bash scripts/ci/binary32_det_silicon_gate.sh','run: echo skipped'),
   s=>s.replace('          lake build\n','          true\n'),
   s=>s.replace('          lake build Bootstrap x86run\n','          true\n'),
   s=>s.replace('          lake build Bootstrap x86run\n','          lake build Bootstrap\n'),
