@@ -91,7 +91,9 @@ it and the program does not compile.
 |---|---|---|
 | 28, 45, 10, 36, 55, 15 methods; their union is exactly the 64 sourced pairs | `oracles/forcefield_models.txt` (sha256 in `.sha256`) | `oracles/twin_models.cpp`, written from the set list; `oracles/forcefield_pairs.txt` |
 | Values through a model equal `ff_pair` | `tests/run-pass/forcefield_model_pairs_match_table.sio` | `molecular::forcefield` |
-| Na-Sr in Madrid-2019, Na-Cl in SrBa2024, Cl-Rb in Madrid-2019 do not compile | `tests/compile-fail/forcefield_model_*` | each has a positive control in the run-pass test |
+| Na-Cl in SrBa2024 and Cl-Rb in Madrid-2019 do not compile | `tests/compile-fail/forcefield_model_srba2024_has_no_na_cl.sio`, `..._madrid2019_has_no_cl_rb.sio` | model-specific refusals: the same method exists on another model, called in the run-pass test (`na_cl` on Madrid-2019, `cl_rb` on Madrid2019Ext) |
+| Na-Sr in Madrid-2019 does not compile | `tests/compile-fail/forcefield_model_madrid2019_has_no_na_sr.sio` | globally unsourced: no model has `na_sr` and `forcefield_typed` has no Na-Sr type, so there is no positive control; the refusal rests on the set list and the twin |
+| A model cannot be built with a provenance of the caller's choosing | `tests/compile-fail/forcefield_model_provenance_cannot_be_forged.sio` | the only field is private (E259); `paper()` and `h2_by_project()` are constants of each type, checked for all six models in the run-pass test |
 
 Limit: two models can still be built and their pairs mixed in one hand-written
 energy function. The check belongs in a typed effect scope for one model; this
