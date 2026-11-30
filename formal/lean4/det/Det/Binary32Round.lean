@@ -12,9 +12,11 @@
   * `n > 24` (`roundFin_large`): with `k = n - 24`, the result decodes to a
     24-bit significand `q` and exponent `e2 ≥ E + k` with
     `q · 2^(e2 - (E+k)) = rne M k`; a carry to `2^24` renormalizes to
-    `2^23 · 2^(E+k+1)`. By `rne_spec`, `rne_tie_even` and `rne_nearest`, `rne M k`
-    is the multiple of `2^k` nearest to `M`, ties to even: the result is the
-    binary32 grid point nearest to `M · 2^E` in its binade, ties to even.
+    `2^23 · 2^(E+k+1)`. By `rne_spec`, `rne_tie_even` and `rne_nearest`,
+    `rne M k · 2^k` is the multiple of `2^k` nearest to `M`, with `rne M k` even on
+    a tie: the result is the point of the grid of spacing `2^(E+k)` nearest to
+    `M · 2^E`, ties to even. (A carry can move it into the next binade; nearest
+    among all binary32 values across binades is not stated here.)
 
   Mathlib-free, no `sorry`, no custom axioms.
 -/
