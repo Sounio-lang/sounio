@@ -1,9 +1,11 @@
 /**
  * English search-appearance gate.
  *
- * Warns when an English page's <title> is longer than 60 characters or its
- * meta description is longer than 155. Warnings do not fail the run.
- * The six pages in src/lib/search-appearance.mjs must match that copy.
+ * An indexable English page fails when its <title> is outside 30–60
+ * characters or its meta description is outside 70–160. A non-indexable
+ * English page still only warns when the title is longer than 60 or the
+ * description is longer than 155. Non-English pages are not length-checked.
+ * Pages listed in src/lib/search-appearance.mjs must match that copy.
  * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
@@ -28,11 +30,25 @@ import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
 // already start there. This command is also run from the repo root.
 const website = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 chdir(website);
-const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname } = await import('../src/lib/seo-locales.mjs');
+const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname, isIndexableUrl } = await import('../src/lib/seo-locales.mjs');
 
 const dist = path.join(website, 'dist');
+const TITLE_MIN = 30;
 const TITLE_MAX = 60;
-const DESCRIPTION_MAX = 155;
+const DESCRIPTION_MIN = 70;
+const DESCRIPTION_MAX = 160;
+const DESCRIPTION_WARN_MAX = 155;
+
+function englishSnippetErrors(title, description) {
+  const found = [];
+  if (title.length < TITLE_MIN || title.length > TITLE_MAX) {
+    found.push(`title ${title.length} outside ${TITLE_MIN}\u2013${TITLE_MAX}: ${title}`);
+  }
+  if (description.length < DESCRIPTION_MIN || description.length > DESCRIPTION_MAX) {
+    found.push(`description ${description.length} outside ${DESCRIPTION_MIN}\u2013${DESCRIPTION_MAX}`);
+  }
+  return found;
+}
 
 function decodeEntity(entity) {
   if (entity === '&amp;') return '&';
@@ -336,6 +352,13 @@ function selfTest() {
   const aligned = 'Uncertainty propagation types in the Sounio language';
   assert.equal(aligned.length >= 50 && aligned.length <= 60, true);
   assert.equal(ENGLISH_SEARCH['/learn/epistemic/'].title, aligned);
+  const ioDescription = 'Console and filesystem I/O, tracked with the IO effect. Console output in public examples belongs under with IO.';
+  assert.deepEqual(
+    englishSnippetErrors('IO \u2014 Sounio', ioDescription),
+    ['title 11 outside 30\u201360: IO \u2014 Sounio'],
+  );
+  assert.deepEqual(englishSnippetErrors('Sounio IO effect: console and filesystem I/O', 'x'.repeat(80)), []);
+  assert.equal(englishSnippetErrors('Sounio IO effect: console and filesystem I/O', 'x'.repeat(69)).some((error) => error.startsWith('description')), true);
 }
 
 function uncertaintyAppearanceErrors(route, html, blocks, page) {
@@ -619,8 +642,14 @@ for await (const file of walk(dist)) {
   englishPages += 1;
   const title = titleOf(html);
   const description = descriptionOf(html);
-  if (title.length > TITLE_MAX) warnings.push(`${route}: title ${title.length} > ${TITLE_MAX}: ${title}`);
-  if (description.length > DESCRIPTION_MAX) warnings.push(`${route}: description ${description.length} > ${DESCRIPTION_MAX}`);
+  const robotsTag = html.match(/<meta\b[^>]*name="robots"[^>]*>/i)?.[0] ?? '';
+  const indexableEnglish = isIndexableUrl(route) && !/noindex/i.test(attr(robotsTag, 'content'));
+  if (indexableEnglish) {
+    for (const problem of englishSnippetErrors(title, description)) errors.push(`${route}: ${problem}`);
+  } else {
+    if (title.length > TITLE_MAX) warnings.push(`${route}: title ${title.length} > ${TITLE_MAX}: ${title}`);
+    if (description.length > DESCRIPTION_WARN_MAX) warnings.push(`${route}: description ${description.length} > ${DESCRIPTION_WARN_MAX}`);
+  }
 
   const expected = ENGLISH_SEARCH[bare];
   if (!expected) continue;
@@ -648,7 +677,9 @@ for await (const file of walk(dist)) {
     }
   }
     const article = articles[0];
-    if (article) {
+    // Learn pages derive the TechArticle headline from the document title.
+    // Other English pages keep a headline taken from the visible title.
+    if (article && bare.startsWith('/learn/')) {
       const isSelfHostedPage = bare === '/learn/compiler/self-hosted/';
       const isEffectsPage = bare === '/learn/effects/';
       const isEffectCheckerPage = bare === '/learn/compiler/effect-system/';
