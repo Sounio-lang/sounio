@@ -11,3 +11,4 @@ import Det.Values
 import Det.Checks
 import Det.Binary32
 import Det.Binary32Exact
+import Det.Binary32Round

@@ -10,6 +10,7 @@ import SounioHydrogenPbox
 import SounioGradedModal
 import Det.Binary32
 import Det.Binary32Exact
+import Det.Binary32Round
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -31,3 +32,6 @@ import Det.Binary32Exact
 #print axioms Det.Binary32.sumV_exact
 #print axioms Det.Binary32.prodV_exact
 #print axioms Det.Binary32.fma_operand_exact
+#print axioms Det.Binary32.roundFin_small
+#print axioms Det.Binary32.roundFin_large
+#print axioms Det.Binary32.roundFin_large_rne
