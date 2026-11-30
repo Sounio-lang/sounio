@@ -12,6 +12,7 @@ import Det.Binary32
 import Det.Binary32Exact
 import Det.Binary32Round
 import Det.Binary32Nearest
+import Det.Binary32Thresholds
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -38,3 +39,7 @@ import Det.Binary32Nearest
 #print axioms Det.Binary32.roundFin_large_rne
 #print axioms Det.Binary32.rne_scale
 #print axioms Det.Binary32.roundFin_nearest_binary32
+#print axioms Det.Binary32.roundFin_overflow
+#print axioms Det.Binary32.roundFin_after_ftz
+#print axioms Det.Binary32.roundFin_after_normal
+#print axioms Det.Binary32.roundFin_before_ftz

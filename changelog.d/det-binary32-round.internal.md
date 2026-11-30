@@ -10,3 +10,11 @@ least as close to the exact value as every finite binary32 magnitude
 `q' · 2^e'` with `q' < 2^24` (normal, subnormal or zero), compared exactly
 in Nat at a common scale (`roundFin_nearest_binary32`, via `rne_scale` and
 `rne_nearest_all`).
+`Det.Binary32Thresholds` states the overflow and flush-to-zero branches
+against values: overflow returns the signed infinity when the rounded value
+is at least 2^128 (`roundFin_overflow`); under `afterRounding` the result is
+the signed zero exactly when the rounded value is below 2^-126
+(`roundFin_after_ftz`, `roundFin_after_normal`); under `beforeRounding` it is
+the signed zero whenever the exact value is below 2^-126
+(`roundFin_before_ftz`). Kernel-checked witnesses cover the tininess
+boundary (the gate's negative-control class) and the overflow edge.
