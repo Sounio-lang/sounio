@@ -72,13 +72,16 @@ done
 
 # check_inventory <root> -> rc 0 iff every witness exists, requires madaros,
 # runs rather than only checks, and asserts its marker on stdout.
+# A third argument "col0" compares the line as written: the harness extracts
+# expect-stdout only at column zero (run_sio_test_suite.sh), so an indented
+# assertion is not an assertion. run-pass is substring-matched there, so it is not.
 header_has_annotation() {
-  local file="$1" wanted="$2"
-  awk -v wanted="$wanted" '
+  local file="$1" wanted="$2" col0="${3:-}"
+  awk -v wanted="$wanted" -v col0="$col0" '
     /^[[:space:]]*$/ || /^[[:space:]]*\/\/([[:space:]]|$)/ { next }
     /^[[:space:]]*\/\/@ / {
       line=$0
-      sub(/^[[:space:]]*/, "", line)
+      if (col0 != "col0") sub(/^[[:space:]]*/, "", line)
       sub(/\r$/, "", line)
       if (line == wanted) found=1
       next
@@ -120,7 +123,7 @@ check_inventory() {
     fi
     grep -Fq "\"$marker\"" "$root/$path" \
       || { echo "LLM_CPU_WITNESS_MARKER_ABSENT $path marker=$marker"; bad=1; }
-    header_has_annotation "$root/$path" "//@ expect-stdout: $marker" \
+    header_has_annotation "$root/$path" "//@ expect-stdout: $marker" col0 \
       || { echo "LLM_CPU_WITNESS_STDOUT_ASSERTION_ABSENT $path marker=$marker"; bad=1; }
     # A GPU requirement would make the harness skip it on a runner without one.
     if grep -Eq '^//@ requires:.*\bgpu\b' "$root/$path"; then
@@ -178,12 +181,23 @@ run_selftest() {
   sed -i '2a //@ requires: gpu' "$repo/tests/llm/llm_raw_memory_contract.sio"
   if out="$(check_inventory "$repo")"; then echo "selftest: gpu witness accepted" >&2; exit 1; fi
   grep -Fq 'LLM_CPU_WITNESS_REQUIRES_GPU tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
+  sed -i '/^\/\/@ requires: gpu$/d' "$repo/tests/llm/llm_raw_memory_contract.sio"
+  out="$(check_inventory "$repo")" || { echo "$out" >&2; echo "selftest: inventory not clean after control 4" >&2; exit 1; }
 
   # Control 5: each witness must assert its matching stdout marker.
   sed -i '/^\/\/@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS$/d' "$repo/tests/llm/llm_raw_memory_contract.sio"
   if out="$(check_inventory "$repo")"; then echo "selftest: missing stdout assertion accepted" >&2; exit 1; fi
   grep -Fq 'LLM_CPU_WITNESS_STDOUT_ASSERTION_ABSENT tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
   sed -i '2a //@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS' "$repo/tests/llm/llm_raw_memory_contract.sio"
+
+  # Control 5b: an indented stdout assertion is not extracted by the harness, so it
+  # must not satisfy the inventory either.
+  sed -i 's/^\/\/@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS$/  &/' "$repo/tests/llm/llm_raw_memory_contract.sio"
+  grep -q '^  //@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS$' "$repo/tests/llm/llm_raw_memory_contract.sio" \
+    || { echo "selftest: indentation mutation did not apply" >&2; exit 1; }
+  if out="$(check_inventory "$repo")"; then echo "selftest: indented stdout assertion accepted" >&2; exit 1; fi
+  grep -Fq 'LLM_CPU_WITNESS_STDOUT_ASSERTION_ABSENT tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
+  sed -i 's/^  \(\/\/@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS\)$/\1/' "$repo/tests/llm/llm_raw_memory_contract.sio"
 
   # Control 6: check-only takes precedence over run-pass in the test harness.
   sed -i '2a //@ check-only' "$repo/tests/llm/llm_raw_memory_contract.sio"
@@ -220,7 +234,7 @@ EOF
   printf 'no summary at all\n' >"$tmp/none.log"
   if check_counts "$tmp/none.log" >/dev/null; then echo "selftest: summary-less run accepted" >&2; exit 1; fi
 
-  echo "LLM_CPU_WITNESS_SELFTEST_PASS controls=8"
+  echo "LLM_CPU_WITNESS_SELFTEST_PASS controls=9"
 }
 
 if ((SELFTEST)); then
