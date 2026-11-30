@@ -808,3 +808,9 @@ lean_lib «SounioDischargeTrichotomy» where
 @[default_target]
 lean_lib «Det» where
   srcDir := "det"
+
+-- Differential checker for Det.Binary32 against silicon vectors
+-- (tests/oracles/binary32_det). Run by scripts/ci/binary32_det_silicon_gate.sh.
+lean_exe «det-binary32-check» where
+  srcDir := "det"
+  root := `Det.Binary32Check

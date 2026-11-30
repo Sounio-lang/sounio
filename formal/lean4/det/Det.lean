@@ -9,3 +9,5 @@ import Det.Theorems
 import Det.Counterexample
 import Det.Values
 import Det.Checks
+import Det.Binary32
+import Det.Binary32Exact
