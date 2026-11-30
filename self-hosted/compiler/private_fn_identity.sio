@@ -230,6 +230,11 @@ var PFI_T_USER: [i64; 512]
 // cannot be renamed safely keeps its shared name, as before; it is never escalated
 // to a refusal (pfi_record_skipped), because main's behaviour for it was sharing.
 var PFI_T_GLOBAL: [i64; 512]
+// Pub phase: the facade module an importer names when the entry's definer is
+// reached through a `pub use` re-export (pfi_resolve_import), else -1. The
+// importer's use item naming that facade is rewritten like a direct import.
+var PFI_T_VIA: [i64; 512]
+var PFI_RI_VIA: i64 = 0 - 1
 // Whether the `use` map was valid when this compile's pass began. The pub phase
 // consumes PFI_UM_VALID before the private phase runs, so the glob-importer test
 // for private globals reads this snapshot instead.
@@ -1023,6 +1028,7 @@ fn pfi_table_add_pub(n: Name, tgt: i64, is_def: i64, user: i64) with Mut, Panic,
     PFI_T_TGT[idx as usize] = tgt
     PFI_T_DEF[idx as usize] = is_def
     PFI_T_USER[idx as usize] = user
+    PFI_T_VIA[idx as usize] = 0 - 1
     let base = idx * 384
     var k: i64 = 0
     while k < n.len {
@@ -1774,7 +1780,7 @@ fn pfi_rewrite_use(node: *mut ItemList, ord: i64) with Mut, Panic, Div, Alloc {
     if ip != 0 as *mut ImportItemList {
         while ip != 0 as *mut ImportItemList {
             let idx = pfi_table_find_name((*ip).head)
-            if idx >= 0 && PFI_T_UNSAFE[idx as usize] == 0 && PFI_T_DEF[idx as usize] == 0 && PFI_T_TGT[idx as usize] == tgt {
+            if idx >= 0 && PFI_T_UNSAFE[idx as usize] == 0 && PFI_T_DEF[idx as usize] == 0 && (PFI_T_TGT[idx as usize] == tgt || PFI_T_VIA[idx as usize] == tgt) {
                 let m = pfi_mangle_entry(idx)
                 if m.len > 0 { (*ip).head = m }
             }
@@ -1785,7 +1791,7 @@ fn pfi_rewrite_use(node: *mut ItemList, ord: i64) with Mut, Panic, Div, Alloc {
     if pfi_use_named(PFI_CUR_MOD, ord) && (*node).head.use_path.seg_count >= 2 {
         let last = ir_path_last_name((*node).head.use_path)
         let idx2 = pfi_table_find_name(last)
-        if idx2 >= 0 && PFI_T_UNSAFE[idx2 as usize] == 0 && PFI_T_DEF[idx2 as usize] == 0 && PFI_T_TGT[idx2 as usize] == tgt {
+        if idx2 >= 0 && PFI_T_UNSAFE[idx2 as usize] == 0 && PFI_T_DEF[idx2 as usize] == 0 && (PFI_T_TGT[idx2 as usize] == tgt || PFI_T_VIA[idx2 as usize] == tgt) {
             let m2 = pfi_mangle_entry(idx2)
             if m2.len > 0 {
                 pfi_sl_set_last_box((*node).head.use_path.segments.tail, m2)
@@ -2187,12 +2193,55 @@ fn pfi_pub_err_head(programs: &! [Program; 256], n: Name, x: i64) with IO, Mut, 
 // Which definer does module x's unqualified `n` (pub-collision name k) mean,
 // through x's own `use` items? -1 = x imports it from no definer (left bare);
 // -2 = REFUSED (diagnostic printed).
-fn pfi_resolve_import(programs: &! [Program; 256], items: Option<Box<ItemList> >, x: i64, k: i64, n: Name) -> i64 with IO, Mut, Panic, Div, Alloc {
+// The module that actually defines pub-collision entry k's name `n` when module
+// m only re-exports it: follow m's `pub use` items that name n (braced entry,
+// path-form last segment, or glob) to a definer, through at most 8 facades.
+// -1 when no chain reaches one. Review of #3773: a consumer importing a renamed
+// homonym through a facade's `pub use B::{G}` kept the bare G and bound to the
+// first definer's.
+fn pfi_reexport_definer(programs: &! [Program; 256], count: i64, m: i64, k: i64, n: Name, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if depth > 8 || m < 0 || m >= count || m >= 256 { return 0 - 1 }
+    var prog = (*programs)[m as usize]
+    var ord: i64 = 0
+    var cur = prog.items
+    var going = true
+    while going {
+        match cur {
+            None => { going = false }
+            Some(list) => {
+                if (*list).head.kind == ItemKind::ItemUse {
+                    if visibility_to_bool((*list).head.visibility) {
+                        var names_n = (*list).head.use_glob || pfi_import_list_has((*list).head.use_items, n)
+                        if !names_n && pfi_use_named(m, ord) && name_eq(ir_path_last_name((*list).head.use_path), n) { names_n = true }
+                        if names_n {
+                            let t = pfi_use_target(m, ord)
+                            if t >= 0 && t != m {
+                                if pfi_pc_defines(k, t) { return t }
+                                let r = pfi_reexport_definer(programs, count, t, k, n, depth + 1)
+                                if r >= 0 { return r }
+                            }
+                        }
+                    }
+                    ord = ord + 1
+                }
+                cur = (*list).tail
+            }
+        }
+    }
+    0 - 1
+}
+
+// Sets PFI_RI_VIA: the facade module the chosen import names when the definer
+// is reached through a `pub use` re-export, else -1.
+fn pfi_resolve_import(programs: &! [Program; 256], count: i64, items: Option<Box<ItemList> >, x: i64, k: i64, n: Name) -> i64 with IO, Mut, Panic, Div, Alloc {
     var explicit: i64 = 0 - 1
+    var explicit_via: i64 = 0 - 1
     var glob1: i64 = 0 - 1
+    var glob1_via: i64 = 0 - 1
     var glob2: i64 = 0 - 1
     var glob_has_d1 = false
     let d1 = PFI_PC_D1[k as usize]
+    PFI_RI_VIA = 0 - 1
     var ord: i64 = 0
     var cur = items
     var going = true
@@ -2201,19 +2250,25 @@ fn pfi_resolve_import(programs: &! [Program; 256], items: Option<Box<ItemList> >
             None => { going = false }
             Some(list) => {
                 if (*list).head.kind == ItemKind::ItemUse {
-                    let t = pfi_use_target(x, ord)
-                    if t >= 0 && pfi_pc_defines(k, t) {
-                        var is_explicit = false
-                        var is_glob = false
-                        if (*list).head.use_glob {
-                            is_glob = true
-                        } else if pfi_import_list_has((*list).head.use_items, n) {
+                    let t0 = pfi_use_target(x, ord)
+                    var is_explicit = false
+                    var is_glob = false
+                    if (*list).head.use_glob {
+                        is_glob = true
+                    } else if pfi_import_list_has((*list).head.use_items, n) {
+                        is_explicit = true
+                    } else if pfi_use_named(x, ord) {
+                        if name_eq(ir_path_last_name((*list).head.use_path), n) {
                             is_explicit = true
-                        } else if pfi_use_named(x, ord) {
-                            if name_eq(ir_path_last_name((*list).head.use_path), n) {
-                                is_explicit = true
-                            }
                         }
+                    }
+                    var t = t0
+                    var via: i64 = 0 - 1
+                    if t0 >= 0 && !pfi_pc_defines(k, t0) && (is_explicit || is_glob) {
+                        t = pfi_reexport_definer(programs, count, t0, k, n, 0)
+                        if t >= 0 { via = t0 }
+                    }
+                    if t >= 0 && pfi_pc_defines(k, t) {
                         if is_explicit {
                             if explicit >= 0 && explicit != t {
                                 pfi_pub_err_head(programs, n, x)
@@ -2225,10 +2280,12 @@ fn pfi_resolve_import(programs: &! [Program; 256], items: Option<Box<ItemList> >
                                 return 0 - 2
                             }
                             explicit = t
+                            explicit_via = via
                         } else if is_glob {
                             if t == d1 { glob_has_d1 = true }
                             if glob1 < 0 {
                                 glob1 = t
+                                glob1_via = via
                             } else if glob1 != t && glob2 < 0 {
                                 glob2 = t
                             }
@@ -2240,9 +2297,15 @@ fn pfi_resolve_import(programs: &! [Program; 256], items: Option<Box<ItemList> >
             }
         }
     }
-    if explicit >= 0 { return explicit }
+    if explicit >= 0 {
+        PFI_RI_VIA = explicit_via
+        return explicit
+    }
     if glob1 < 0 { return 0 - 1 }
-    if glob2 < 0 { return glob1 }
+    if glob2 < 0 {
+        PFI_RI_VIA = glob1_via
+        return glob1
+    }
     if glob_has_d1 {
         print("warning[module_name_resolution]: `")
         pfi_print_name(n)
@@ -2305,10 +2368,12 @@ fn pfi_pub_module(programs: &! [Program; 256], count: i64, x: i64) -> bool with 
                 pfi_table_add_pub(n, x, 1, 0)
             }
         } else if !pfi_items_define_name(prog.items, n) {
-            let t = pfi_resolve_import(programs, prog.items, x, k, n)
+            let t = pfi_resolve_import(programs, count, prog.items, x, k, n)
             if t == 0 - 2 { return false }
             if t >= 0 && t != d1 {
                 pfi_table_add_pub(n, t, 0, 0)
+                let vi = pfi_table_find_name(n)
+                if vi >= 0 { PFI_T_VIA[vi as usize] = PFI_RI_VIA }
             }
         }
         var qi: i64 = 0
@@ -2404,6 +2469,7 @@ fn pfi_pub_module(programs: &! [Program; 256], count: i64, x: i64) -> bool with 
 
     PFI_MODE = 0
     pfi_items(prog.items)
+    pfi_deferred_global_exprs(x)
     PFI_SC_DEPTH = 0
     var bad = false
     var i: i64 = 0
@@ -2433,6 +2499,7 @@ fn pfi_pub_module(programs: &! [Program; 256], count: i64, x: i64) -> bool with 
 
     PFI_MODE = 1
     pfi_items(prog.items)
+    pfi_deferred_global_exprs(x)
     PFI_MODE = 0
     PFI_SC_DEPTH = 0
     if PFI_SC_OVERFLOW != 0 {
