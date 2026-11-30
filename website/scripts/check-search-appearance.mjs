@@ -19,7 +19,7 @@ import path from 'node:path';
 import { chdir } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
-import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE } from '../src/lib/search-appearance.mjs';
+import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
@@ -684,6 +684,7 @@ for await (const file of walk(dist)) {
       const isEffectsPage = bare === '/learn/effects/';
       const isEffectCheckerPage = bare === '/learn/compiler/effect-system/';
       const isUncertaintyPage = bare === '/learn/epistemic/uncertainty/';
+      const isUnitsPage = bare === '/learn/language/units-and-uncertainty/';
       const headline = isSelfHostedPage
         ? SELF_HOSTED_PAGE.h1
         : isEffectsPage
@@ -692,7 +693,9 @@ for await (const file of walk(dist)) {
             ? EFFECT_CHECKER_PAGE.h1
             : isUncertaintyPage
               ? UNCERTAINTY_EN.h1
-              : expected.title;
+              : isUnitsPage
+                ? UNITS_PAGE.h1
+                : expected.title;
       if (article.headline !== headline) errors.push(`${route}: TechArticle headline does not match ${JSON.stringify(headline)}`);
       if (article.description !== expected.description) errors.push(`${route}: TechArticle description does not match the meta description`);
       if (article.inLanguage !== 'en') errors.push(`${route}: TechArticle inLanguage`);
@@ -811,6 +814,43 @@ for await (const file of walk(dist)) {
   }
   if (bare === '/learn/epistemic/uncertainty/') {
     for (const error of uncertaintyAppearanceErrors(route, html, blocks, UNCERTAINTY_EN)) errors.push(error);
+  }
+  if (bare === '/learn/language/units-and-uncertainty/') {
+    if (headings[0] !== UNITS_PAGE.h1) {
+      errors.push(`${route}: H1 is ${JSON.stringify(headings[0])}, expected ${JSON.stringify(UNITS_PAGE.h1)}`);
+    }
+    const lede = firstParagraphAfterH1(html);
+    if (lede !== UNITS_PAGE.lede) errors.push(`${route}: first paragraph after H1 does not match the answer`);
+    const visible = visibleProse(html);
+    if (!visible.includes('Status: Sounio 3.0 (pre-release).')) {
+      errors.push(`${route}: status line is missing`);
+    }
+    for (const href of [
+      UNITS_PAGE.fsharpDoc,
+      UNITS_PAGE.numbatDoc,
+      UNITS_PAGE.frinkDoc,
+      UNITS_PAGE.apsiUnitsDoc,
+      UNITS_PAGE.apsiUncertaintyDoc,
+      UNITS_PAGE.unitsReference,
+      UNITS_PAGE.toolsCompared,
+      '/learn/epistemic/sounio-vs-mp-units-vs-physure/',
+    ]) {
+      if (!html.includes(`href="${href}"`)) errors.push(`${route}: missing link ${href}`);
+    }
+    for (const token of ['tests/run-pass/gum_correlated.sio', 'error[E041]', 'tests/compile-fail/diagnostic_e041_unit_meaning.sio', 'check: OK']) {
+      if (!visible.includes(token)) errors.push(`${route}: missing witness ${token}`);
+    }
+    if (/\bonly\b/i.test(visible) || /the only language/i.test(visible) || /first language/i.test(visible)) {
+      errors.push(`${route}: uniqueness claim in the visible text`);
+    }
+    const versionHit = html.match(/v0\.80|v0\.99|v0\.100|v1\.0/);
+    if (versionHit) errors.push(`${route}: compiler version ${versionHit[0]} appears in the HTML`);
+    if (/\bphysician\b|\bPhD\b|\bDr\.|\bMD\b|honorificPrefix/.test(html)) {
+      errors.push(`${route}: forbidden credential or honorificPrefix in the HTML`);
+    }
+    if (article?.headline === expected.title) {
+      errors.push(`${route}: TechArticle headline repeats the search title`);
+    }
   }
   if (bare === '/') {
     const app = software[0];
