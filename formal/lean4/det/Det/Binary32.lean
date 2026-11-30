@@ -96,7 +96,7 @@ def sgn (neg : Bool) (m : Nat) : Int := if neg then -(m : Int) else (m : Int)
 
 /-- Exact sum. Opposite infinities give NaN; an exact zero from two
     nonzero finite operands is `+0` (round-to-nearest rule). -/
-def sumV : V → V → V
+def sumV0 : V → V → V
   | .nan, _ => .nan
   | _, .nan => .nan
   | .inf p, .inf q => if p == q then .inf p else .nan
@@ -111,7 +111,7 @@ def sumV : V → V → V
     if t = 0 then .zero false else .fin (decide (t < 0)) t.natAbs e
 
 /-- Exact product. `0 · ∞` is NaN; signs combine by exclusive or. -/
-def prodV : V → V → V
+def prodV0 : V → V → V
   | .nan, _ => .nan
   | _, .nan => .nan
   | .inf _, .zero _ => .nan
@@ -123,6 +123,24 @@ def prodV : V → V → V
   | .zero p, .fin q _ _ => .zero (p != q)
   | .fin p _ _, .zero q => .zero (p != q)
   | .fin p m1 e1, .fin q m2 e2 => .fin (p != q) (m1 * m2) (e1 + e2)
+
+/-- A finite value with significand 0 is a zero of that sign. `decode` never builds
+    one, but `V` admits it, so both exact operations normalize their operands first
+    (otherwise `0 · ∞` written as `.fin _ 0 _` would give ∞ instead of NaN). -/
+def V.norm : V → V
+  | .fin s 0 _ => .zero s
+  | v => v
+
+def sumV (x y : V) : V := sumV0 x.norm y.norm
+
+def prodV (x y : V) : V := prodV0 x.norm y.norm
+
+-- Regressions for zero-significand operands (review, PR #3767).
+example : prodV (.fin false 0 0) (.inf false) = .nan := by decide
+example : prodV (.inf true) (.fin true 0 7) = .nan := by decide
+example : sumV (.fin true 0 5) (.zero false) = .zero false := by decide
+example : sumV (.fin true 0 5) (.fin true 0 (-3)) = .zero true := by decide
+example : sumV (.fin true 0 5) (.fin false 3 1) = .fin false 3 1 := by decide
 
 /-! ## Rounding -/
 
@@ -243,21 +261,27 @@ theorem rne_nearest (M k q' : Nat) :
 
 theorem bne_comm' (a b : Bool) : (a != b) = (b != a) := by cases a <;> cases b <;> rfl
 
-theorem sumV_comm (x y : V) : sumV x y = sumV y x := by
-  cases x <;> cases y <;> simp only [sumV]
+theorem sumV0_comm (x y : V) : sumV0 x y = sumV0 y x := by
+  cases x <;> cases y <;> simp only [sumV0]
   all_goals first
     | rfl
     | (rename_i s1 m1 e1 s2 m2 e2; rw [Int.min_comm e1 e2, Int.add_comm (sgn s1 _)])
     | (rename_i p q; cases p <;> cases q <;> rfl)
 
-theorem prodV_comm (x y : V) : prodV x y = prodV y x := by
-  cases x <;> cases y <;> simp only [prodV]
+theorem prodV0_comm (x y : V) : prodV0 x y = prodV0 y x := by
+  cases x <;> cases y <;> simp only [prodV0]
   all_goals first
     | rfl
     | (rename_i p m1 e1 q m2 e2; rw [bne_comm' p q, Nat.mul_comm m1 m2, Int.add_comm e1 e2])
     | (rename_i p _ _ q; rw [bne_comm' p q])
     | (rename_i p q _ _; rw [bne_comm' p q])
     | (rename_i p q; rw [bne_comm' p q])
+
+theorem sumV_comm (x y : V) : sumV x y = sumV y x := by
+  simp only [sumV, sumV0_comm]
+
+theorem prodV_comm (x y : V) : prodV x y = prodV y x := by
+  simp only [prodV, prodV0_comm]
 
 theorem add_comm (t : Tininess) (a b : UInt32) : add t a b = add t b a := by
   simp only [add, sumV_comm]
