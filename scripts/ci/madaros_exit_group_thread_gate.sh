@@ -9,6 +9,9 @@ mkdir -p "$work"
 cd "$root"
 "${CXX:-c++}" -std=c++23 -Wall -Wextra -Werror -O2 -shared -fPIC -pthread \
   tests/native-v2/exit_group_thread_probe.cpp -o "$work/libexit_group_probe.so"
+# bin/souc gives these overrides precedence over SOUNIO_MADAROS_BIN; clear them so
+# the check and the build use the one compiler recorded in SHA256SUMS.
+unset SOUNIO_SOUC_BIN MADAROS_RAW_BIN SOUNIO_SOUC_ENGINE
 export SOUNIO_STDLIB_PATH="$root/stdlib" SOUNIO_MADAROS_BIN="$compiler"
 ./bin/souc check tests/native-v2/exit_group_thread_return.sio > "$work/check.log" 2>&1
 "$compiler" build tests/native-v2/exit_group_thread_return.sio -o "$work/probe" > "$work/build.log" 2>&1
