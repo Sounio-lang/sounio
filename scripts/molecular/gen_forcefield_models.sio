@@ -75,6 +75,83 @@ fn model_paper(m: i64) -> i64 {
     4
 }
 
+fn model_mask(m: i64) -> i64 {
+    var mask: i64 = 0
+    var t: i64 = 0
+    while t < 12 { if in_model(m, t) { mask = mask | (1 << t) }; t = t + 1 }
+    mask
+}
+
+// One method per model builds the System of that model: every pair inside the set
+// is copied from its typed constructor into a 12 x 12 table (both orders); every
+// other entry keeps how = -1, the refusal code of molecular::forcefield.
+fn emit_system_method(m: i64) with IO, Mut, Div, Panic {
+    print("    fn system(self) -> System with Mut, Div, Panic {"); println("")
+    print("        var s = sys_empty("); print(m); print(", "); print(model_mask(m)); println(")")
+    var a: i64 = 0
+    while a < 12 {
+        var b: i64 = a
+        while b < 12 {
+            if in_model(m, a) && in_model(m, b) {
+                print("        let p_"); lo(a); print("_"); lo(b); print(" = self."); lo(a); print("_"); lo(b); println("()")
+                emit_put(a, b)
+                if a != b { emit_put(b, a) }
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    println("        s")
+    println("    }")
+}
+
+fn emit_put(i: i64, j: i64) with IO {
+    let k = 12 * i + j
+    var a = i
+    var b = j
+    if j < i { a = j; b = i }
+    print("        s.sg["); print(k); print("] = p_"); lo(a); print("_"); lo(b); println(".sigma()")
+    print("        s.ep["); print(k); print("] = p_"); lo(a); print("_"); lo(b); println(".epsilon()")
+    print("        s.src["); print(k); print("] = p_"); lo(a); print("_"); lo(b); println(".source()")
+    print("        s.how["); print(k); print("] = p_"); lo(a); print("_"); lo(b); println(".how()")
+}
+
+fn emit_system_decl() with IO {
+    println("// A System is the one value the simulations of the molecular stdlib accept")
+    println("// (molecular::brine::br_widom_frame takes &System). It is built only by")
+    println("// model_X().system(), so its whole parameter set lies inside one declared set.")
+    println("// Its fields are private (E259 elsewhere): no program can assemble a System")
+    println("// from the pairs of two models or from numbers of its own. sigma in nm,")
+    println("// epsilon in kJ/mol, source and how as molecular::forcefield::ff_pair.")
+    println("pub struct System { model: i64, mask: i64, sg: [f64; 144], ep: [f64; 144], src: [i64; 144], how: [i64; 144] }")
+    println("")
+    println("fn sys_empty(model: i64, mask: i64) -> System with Mut, Div, Panic {")
+    println("    var s = System { model: model, mask: mask, sg: [0.0; 144], ep: [0.0; 144], src: [0; 144], how: [0; 144] }")
+    println("    var k: i64 = 0")
+    println("    while k < 144 { s.how[k as usize] = 0 - 1; k = k + 1 }")
+    println("    s")
+    println("}")
+    println("")
+    println("// 0..5 = Madrid2019, Madrid2019Ext, SrBa2024, then the same + H2.")
+    println("pub fn system_model(s: &System) -> i64 { s.model }")
+    println("pub fn system_h2_by_project(s: &System) -> bool { s.model >= 3 }")
+    println("pub fn system_has(s: &System, t: i64) -> bool {")
+    println("    if t < 0 || t >= 12 { return false }")
+    println("    (s.mask & (1 << t)) != 0")
+    println("}")
+    println("// (sigma nm, epsilon kJ/mol, source, how); how = -1 for a pair outside the model.")
+    println("pub fn system_pair(s: &System, a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {")
+    println("    if a < 0 || a >= 12 || b < 0 || b >= 12 { return (0.0, 0.0, 0, 0 - 1) }")
+    println("    let k = (12 * a + b) as usize")
+    println("    (s.sg[k], s.ep[k], s.src[k], s.how[k])")
+    println("}")
+    println("pub fn system_pair_angstrom(s: &System, a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {")
+    println("    let (sg, ep, src, how) = system_pair(s, a, b)")
+    println("    (10.0 * sg, ep, src, how)")
+    println("}")
+    println("")
+}
+
 fn emit_model(m: i64) with IO, Mut, Div, Panic {
     // The only field is private (E259 outside this module), so a model can only come
     // from its constructor, and its provenance is a constant of the type, never a
@@ -97,6 +174,7 @@ fn emit_model(m: i64) with IO, Mut, Div, Panic {
         }
         a = a + 1
     }
+    emit_system_method(m)
     println("}")
     println("")
 }
@@ -122,8 +200,10 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     println("//                  every site: a convention of this project (record h2-salmoura-v1),")
     println("//                  not a joint validation by a paper; h2_by_project() says so.")
     println("//")
-    println("// What this does not catch: a program can still build two models and mix their")
-    println("// pairs in one hand-written energy function. The target is a typed effect scope")
+    println("// The simulations of this stdlib take a System, which only model_X().system()")
+    println("// builds, so their parameter set lies inside one declared set. What this does")
+    println("// not catch: a program can still take pairs from two models into a")
+    println("// hand-written energy function of its own. The target is a typed effect scope")
     println("// for one model (claude/novelty N-14); this module is the constructor-level step.")
     println("//")
     println("// GENERATED by scripts/molecular/gen_forcefield_models.sio; do not edit by hand.")
@@ -132,6 +212,7 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     println("")
     println("use molecular::forcefield_typed::*")
     println("")
+    emit_system_decl()
     var m: i64 = 0
     while m < 6 {
         emit_model(m)
