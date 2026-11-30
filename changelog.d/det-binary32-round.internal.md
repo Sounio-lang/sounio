@@ -18,3 +18,12 @@ the signed zero exactly when the rounded value is below 2^-126
 the signed zero whenever the exact value is below 2^-126
 (`roundFin_before_ftz`). Kernel-checked witnesses cover the tininess
 boundary (the gate's negative-control class) and the overflow edge.
+
+`Det.Binary32Correct` composes the layers into statements over raw bit
+patterns. For finite or zero operands, `add`, `sub`, `mul` and `fma` return
+the signed zero of an exact zero, or the binary32 value nearest to the
+exact result among all finite binary32 values of either sign (ties to even),
+flushed to zero below 2^-126 and overflowing to infinity at 2^128 under
+`afterRounding` (`add_after_rounding` and siblings). Also proved: the FTZ
+rule as an iff (`roundFin_after_zero_iff`) and that flipping bit 31 negates
+the decoded value (`decode_negBits`), which carries `sub` to `add`.
