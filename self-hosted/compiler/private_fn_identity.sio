@@ -1836,9 +1836,19 @@ fn pfi_args(opt: Option<Box<ExprList> >) with IO, Mut, Panic, Div, Alloc {
 // that constant would silently turn the arm into a test of the other definer's
 // constant, or a catch-all. Refuse it instead (review of #3773).
 fn pfi_const_pattern_note(p: Pattern) with Mut, Panic, Div, Alloc {
-    if p.kind == PatternKind::PatBinding && ast_is_global_const_name(p.name) {
-        let ci = pfi_table_find_name(p.name)
-        if ci >= 0 && !pfi_scope_shadowed(ci) && PFI_T_UNSAFE[ci as usize] == 0 {
+    if p.kind != PatternKind::PatBinding { return }
+    let ci = pfi_table_find_name(p.name)
+    if ci < 0 { return }
+    // The definer processed earlier in this phase may already have moved its
+    // constant-name entry to the generated spelling, and the first-loaded homonym
+    // may be a `var`: test both spellings.
+    var is_const = ast_is_global_const_name(p.name)
+    if !is_const {
+        let g = pfi_mangle_entry(ci)
+        if g.len > 0 && ast_is_global_const_name(g) { is_const = true }
+    }
+    if is_const {
+        if !pfi_scope_shadowed(ci) && PFI_T_UNSAFE[ci as usize] == 0 {
             PFI_T_UNSAFE[ci as usize] = 1
             PFI_T_REASON[ci as usize] = PFI_R_CONST_PATTERN
         }
@@ -2284,6 +2294,8 @@ fn pfi_reexport_walk(programs: &! [Program; 256], count: i64, m: i64, k: i64, n:
     if PFI_RX_MARK[m as usize] == PFI_RX_STAMP { return 0 - 1 }
     PFI_RX_MARK[m as usize] = PFI_RX_STAMP
     var prog = (*programs)[m as usize]
+    var g_d1 = false
+    var g_first: i64 = 0 - 1
     var pass: i64 = 0
     while pass < 2 {
         var ord: i64 = 0
@@ -2306,7 +2318,17 @@ fn pfi_reexport_walk(programs: &! [Program; 256], count: i64, m: i64, k: i64, n:
                                 }
                             }
                             if hit >= 0 { return hit }
-                            if hit == 0 - 2 {
+                            if hit == 0 - 2 && pass == 1 {
+                                // A glob re-export counts only when its target defines n
+                                // itself, and several glob definers resolve as the facade's
+                                // own import does (pfi_resolve_import): the first-loaded
+                                // definer when it is among them, else the first (the
+                                // facade itself refuses that ambiguity).
+                                if pfi_pc_defines(k, t) {
+                                    if t == PFI_PC_D1[k as usize] { g_d1 = true }
+                                    if g_first < 0 { g_first = t }
+                                }
+                            } else if hit == 0 - 2 {
                                 if pfi_pc_defines(k, t) { return t }
                                 let r = pfi_reexport_walk(programs, count, t, k, n)
                                 if r >= 0 { return r }
@@ -2317,6 +2339,10 @@ fn pfi_reexport_walk(programs: &! [Program; 256], count: i64, m: i64, k: i64, n:
                     cur = (*list).tail
                 }
             }
+        }
+        if pass == 1 {
+            if g_d1 { return PFI_PC_D1[k as usize] }
+            if g_first >= 0 { return g_first }
         }
         pass = pass + 1
     }
