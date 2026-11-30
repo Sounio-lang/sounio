@@ -929,8 +929,13 @@ fn pfi_global_imported_elsewhere(programs: &! [Program; 256], count: i64, not_mo
                             let tgt = PFI_UM_TGT[(PFI_UM_START[j as usize] + use_ord) as usize]
                             if tgt == not_mod || tgt < 0 { return true }
                         }
-                        if (*list).head.kind == ItemKind::ItemUse { use_ord = use_ord + 1 }
                         if (*list).head.kind == ItemKind::ItemUse && !(*list).head.use_glob {
+                            // A named import reaches not_mod's global only if its
+                            // `use` resolves to not_mod, or to a module that does not
+                            // define n itself (it may re-export it). An import that
+                            // resolves to another module defining n names THAT
+                            // module's global (named-import homonyms, backlog row 16).
+                            var names_n = false
                             var ic = (*list).head.use_items
                             var any_items = false
                             var igo = true
@@ -939,15 +944,24 @@ fn pfi_global_imported_elsewhere(programs: &! [Program; 256], count: i64, not_mo
                                     None => { igo = false }
                                     Some(il) => {
                                         any_items = true
-                                        if name_eq((*il).head, n) { return true }
+                                        if name_eq((*il).head, n) { names_n = true }
                                         ic = (*il).tail
                                     }
                                 }
                             }
                             if !any_items && (*list).head.use_path.seg_count > 0 {
-                                if name_eq(ir_path_last_name((*list).head.use_path), n) { return true }
+                                if name_eq(ir_path_last_name((*list).head.use_path), n) { names_n = true }
+                            }
+                            if names_n {
+                                if PFI_GLOB_MAP_OK != 1 { return true }
+                                if use_ord >= PFI_UM_LEN[j as usize] { return true }
+                                let ntgt = PFI_UM_TGT[(PFI_UM_START[j as usize] + use_ord) as usize]
+                                if ntgt == not_mod || ntgt < 0 || ntgt >= count || ntgt >= 256 { return true }
+                                var tprog = (*programs)[ntgt as usize]
+                                if !pfi_items_define_name(tprog.items, n) { return true }
                             }
                         }
+                        if (*list).head.kind == ItemKind::ItemUse { use_ord = use_ord + 1 }
                         cur = (*list).tail
                     }
                 }
@@ -979,10 +993,6 @@ fn pfi_build_table(programs: &! [Program; 256], count: i64, items: Option<Box<It
                         if pfi_table_find_name((*list).head.name) < 0 {
                             if pfi_defined_elsewhere(programs, count, mod_idx, (*list).head.name) >= 0 {
                                 pfi_table_add(programs, count, (*list).head.name, mod_idx, (*list).head.visibility.kind)
-                                if is_priv_global && !pfi_item_real_fn((*list).head) {
-                                    let gi = pfi_table_find_name((*list).head.name)
-                                    if gi >= 0 { PFI_T_GLOBAL[gi as usize] = 1 }
-                                }
                                 if is_priv_global && !pfi_item_real_fn((*list).head) {
                                     let gi = pfi_table_find_name((*list).head.name)
                                     if gi >= 0 { PFI_T_GLOBAL[gi as usize] = 1 }
@@ -1311,6 +1321,33 @@ fn pfi_items_define_pub_real(items: Option<Box<ItemList> >, n: Name) -> bool wit
     false
 }
 
+// A plain-`pub` symbol the pub phase keeps apart across modules: a real fn or a
+// module-level global. Two modules' `pub var COUNT` used to share one BSS slot
+// (backlog row 16, tests/run-pass/global_homonym_pub_pub.sio).
+fn pfi_item_pub_symbol(it: Item) -> bool with Mut, Panic, Div {
+    if it.visibility.kind != 1 { return false }
+    pfi_item_real_fn(it) || pfi_item_global(it)
+}
+
+// A top-level plain-`pub` real fn or global named `n` in this item list (exact).
+// Import hygiene keeps using pfi_items_define_pub_real (bare calls only).
+fn pfi_items_define_pub_symbol(items: Option<Box<ItemList> >, n: Name) -> bool with Mut, Panic, Div {
+    var cur = items
+    var going = true
+    while going {
+        match cur {
+            None => { going = false }
+            Some(list) => {
+                if pfi_item_pub_symbol((*list).head) {
+                    if name_eq((*list).head.name, n) { return true }
+                }
+                cur = (*list).tail
+            }
+        }
+    }
+    false
+}
+
 // Record `n` (first seen as a plain-pub real fn of module d1, the lowest index
 // that defines it, because modules are scanned in load order) with the set of
 // its plain-pub real definers. Returns false on capacity exhaustion.
@@ -1335,7 +1372,7 @@ fn pfi_pc_add(programs: &! [Program; 256], count: i64, n: Name, d1: i64) -> bool
     j = 0
     while j < count && j < 256 {
         var prog = (*programs)[j as usize]
-        if pfi_items_define_pub_real(prog.items, n) {
+        if pfi_items_define_pub_symbol(prog.items, n) {
             PFI_PC_DEFBY[(k * 256 + j) as usize] = 1 as i8
         }
         j = j + 1
@@ -1350,7 +1387,7 @@ fn pfi_pub_defined_elsewhere(programs: &! [Program; 256], count: i64, not_mod: i
     while j < count && j < 256 {
         if j != not_mod {
             var prog = (*programs)[j as usize]
-            if pfi_items_define_pub_real(prog.items, n) { return true }
+            if pfi_items_define_pub_symbol(prog.items, n) { return true }
         }
         j = j + 1
     }
@@ -1368,7 +1405,7 @@ fn pfi_pc_collect(programs: &! [Program; 256], count: i64) -> bool with Mut, Pan
             match cur {
                 None => { going = false }
                 Some(list) => {
-                    if pfi_item_real_fn((*list).head) && (*list).head.visibility.kind == 1 {
+                    if pfi_item_pub_symbol((*list).head) {
                         if pfi_census_mods(ast_name_hash((*list).head.name)) >= 2 {
                             if pfi_pc_find((*list).head.name) < 0 {
                                 if pfi_pub_defined_elsewhere(programs, count, d, (*list).head.name) {
@@ -1697,7 +1734,9 @@ fn pfi_rename_item_def(node: *mut ItemList) with IO, Mut, Panic, Div, Alloc {
         if (*node).head.visibility.kind != 0 { return }
     }
     let is_global = pfi_item_global((*node).head)
-    if !pfi_item_real_fn((*node).head) && !(is_global && PFI_PHASE == 0 && (*node).head.visibility.kind == 0) { return }
+    let priv_global_def = is_global && PFI_PHASE == 0 && (*node).head.visibility.kind == 0
+    let pub_global_def = is_global && PFI_PHASE == 1 && (*node).head.visibility.kind == 1
+    if !pfi_item_real_fn((*node).head) && !priv_global_def && !pub_global_def { return }
     let idx = pfi_table_find_name((*node).head.name)
     if idx < 0 { return }
     if PFI_T_UNSAFE[idx as usize] != 0 { return }
