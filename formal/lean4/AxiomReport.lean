@@ -8,9 +8,22 @@ points here instead of restating a result it cannot regenerate.
 -/
 import SounioHydrogenPbox
 import SounioGradedModal
+import Det.Binary32
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
 
 -- EGC graded soundness.
 #print axioms SounioGradedModal.egc_graded_soundness
+
+-- Bit-level binary32 model (RNE, DAZ, FTZ, canonical NaN) behind f32@Det.
+#print axioms Det.Binary32.pack_unpack
+#print axioms Det.Binary32.unpack_pack
+#print axioms Det.Binary32.rne_spec
+#print axioms Det.Binary32.rne_tie_even
+#print axioms Det.Binary32.rne_nearest
+#print axioms Det.Binary32.add_comm
+#print axioms Det.Binary32.mul_comm
+#print axioms Det.Binary32.fma_comm_ab
+#print axioms Det.Binary32.roundV_decode_normal
+#print axioms Det.Binary32.det_agree_binary32
