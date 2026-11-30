@@ -79,7 +79,7 @@ export const ENGLISH_SEARCH = {
 export const UNITS_PAGE = {
   h1: 'Units and uncertainty: compile-time unit checking in Sounio',
   lede:
-    'Yes. Several languages check physical units before a program runs: F# (units of measure, erased at run time), Numbat (dimensions as types) and Apsi. Frink tracks units at run time. Sounio checks units at compile time, so m + s fails with error[E041], and it carries standard uncertainty through Knowledge<T> (first-order, JCGM 100:2008).',
+    'Yes. F# checks units of measure at compile time (erased at run time). Numbat checks dimensions before the program starts. Apsi checks a unit error before running when it can be proved, and at run time otherwise, with first-order correlated uncertainty on the measured value. Frink tracks units at run time. Sounio refuses m + s at compile time with error[E041]. Knowledge<T> carries first-order standard uncertainty (JCGM 100:2008): on the committed prebuilt, variance_of after .value; arithmetic on two Knowledge values is refused.',
   fsharpDoc: 'https://fsharp.github.io/fslang-spec/units-of-measure/',
   numbatDoc: 'https://numbat.dev/docs/advanced/type-system/',
   frinkDoc: 'https://frinklang.org/',
