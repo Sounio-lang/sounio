@@ -70,8 +70,39 @@ while (($#)); do
   esac
 done
 
-# check_inventory <root> -> rc 0 iff every witness exists, requires madaros and
-# names its marker in its own source. Prints one diagnostic per defect.
+# check_inventory <root> -> rc 0 iff every witness exists, requires madaros,
+# runs rather than only checks, and asserts its marker on stdout.
+header_has_annotation() {
+  local file="$1" wanted="$2"
+  awk -v wanted="$wanted" '
+    /^[[:space:]]*$/ || /^[[:space:]]*\/\/([[:space:]]|$)/ { next }
+    /^[[:space:]]*\/\/@ / {
+      line=$0
+      sub(/^[[:space:]]*/, "", line)
+      sub(/\r$/, "", line)
+      if (line == wanted) found=1
+      next
+    }
+    { exit }
+    END { exit !found }
+  ' "$file"
+}
+
+header_has_check_only() {
+  awk '
+    /^[[:space:]]*$/ || /^[[:space:]]*\/\/([[:space:]]|$)/ { next }
+    /^[[:space:]]*\/\/@ / {
+      line=$0
+      sub(/^[[:space:]]*/, "", line)
+      sub(/\r$/, "", line)
+      if (line ~ /^\/\/@ check-only([[:space:]]|$)/) found=1
+      next
+    }
+    { exit }
+    END { exit !found }
+  ' "$1"
+}
+
 check_inventory() {
   local root="$1" entry path marker bad=0
   for entry in "${WITNESSES[@]}"; do
@@ -82,8 +113,15 @@ check_inventory() {
     fi
     grep -Fq '//@ requires: madaros' "$root/$path" \
       || { echo "LLM_CPU_WITNESS_NOT_MADAROS $path"; bad=1; }
+    header_has_annotation "$root/$path" '//@ run-pass' \
+      || { echo "LLM_CPU_WITNESS_NOT_RUN_PASS $path"; bad=1; }
+    if header_has_check_only "$root/$path"; then
+      echo "LLM_CPU_WITNESS_CHECK_ONLY $path"; bad=1
+    fi
     grep -Fq "\"$marker\"" "$root/$path" \
       || { echo "LLM_CPU_WITNESS_MARKER_ABSENT $path marker=$marker"; bad=1; }
+    header_has_annotation "$root/$path" "//@ expect-stdout: $marker" \
+      || { echo "LLM_CPU_WITNESS_STDOUT_ASSERTION_ABSENT $path marker=$marker"; bad=1; }
     # A GPU requirement would make the harness skip it on a runner without one.
     if grep -Eq '^//@ requires:.*\bgpu\b' "$root/$path"; then
       echo "LLM_CPU_WITNESS_REQUIRES_GPU $path"; bad=1
@@ -114,7 +152,7 @@ run_selftest() {
   local entry path marker
   for entry in "${WITNESSES[@]}"; do
     path="${entry%% *}"; marker="${entry##* }"
-    printf '//@ run-pass\n//@ requires: madaros\nfn main() -> i64 with IO { println("%s"); 0 }\n' "$marker" >"$repo/$path"
+    printf '//@ run-pass\n//@ requires: madaros\n//@ expect-stdout: %s\nfn main() -> i64 with IO { println("%s"); 0 }\n' "$marker" "$marker" >"$repo/$path"
   done
   out="$(check_inventory "$repo")" || { echo "$out" >&2; echo "selftest: clean inventory rejected" >&2; exit 1; }
 
@@ -128,7 +166,7 @@ run_selftest() {
   sed -i '/requires: madaros/d' "$repo/tests/llm/llm_v2_provenance.sio"
   if out="$(check_inventory "$repo")"; then echo "selftest: non-madaros witness accepted" >&2; exit 1; fi
   grep -Fq 'LLM_CPU_WITNESS_NOT_MADAROS tests/llm/llm_v2_provenance.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
-  printf '//@ run-pass\n//@ requires: madaros\nfn main() -> i64 with IO { println("LLM_V2_PROVENANCE_PASS"); 0 }\n' >"$repo/tests/llm/llm_v2_provenance.sio"
+  printf '//@ run-pass\n//@ requires: madaros\n//@ expect-stdout: LLM_V2_PROVENANCE_PASS\nfn main() -> i64 with IO { println("LLM_V2_PROVENANCE_PASS"); 0 }\n' >"$repo/tests/llm/llm_v2_provenance.sio"
 
   # Control 3: a witness that no longer prints its marker fails.
   sed -i 's/GRANITE_ARGMAX_TAIL_CPU_PASS/SOMETHING_ELSE/' "$repo/tests/llm/llm_granite_argmax_tail_cpu.sio"
@@ -141,7 +179,39 @@ run_selftest() {
   if out="$(check_inventory "$repo")"; then echo "selftest: gpu witness accepted" >&2; exit 1; fi
   grep -Fq 'LLM_CPU_WITNESS_REQUIRES_GPU tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
 
-  # Control 5: a harness run that skipped witnesses (rc 0) fails the counts.
+  # Control 5: each witness must assert its matching stdout marker.
+  sed -i '/^\/\/@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS$/d' "$repo/tests/llm/llm_raw_memory_contract.sio"
+  if out="$(check_inventory "$repo")"; then echo "selftest: missing stdout assertion accepted" >&2; exit 1; fi
+  grep -Fq 'LLM_CPU_WITNESS_STDOUT_ASSERTION_ABSENT tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
+  sed -i '2a //@ expect-stdout: LLM_RAW_MEMORY_CONTRACT_PASS' "$repo/tests/llm/llm_raw_memory_contract.sio"
+
+  # Control 6: check-only takes precedence over run-pass in the test harness.
+  sed -i '2a //@ check-only' "$repo/tests/llm/llm_raw_memory_contract.sio"
+  if out="$(check_inventory "$repo")"; then echo "selftest: check-only witness accepted" >&2; exit 1; fi
+  grep -Fq 'LLM_CPU_WITNESS_CHECK_ONLY tests/llm/llm_raw_memory_contract.sio' <<<"$out" || { echo "$out" >&2; exit 1; }
+  sed -i '/^\/\/@ check-only$/d' "$repo/tests/llm/llm_raw_memory_contract.sio"
+
+  # Control 7: the real harness rejects a zero-exit run that omits its marker.
+  cp "$ROOT_DIR/tests/llm/llm_raw_memory_contract.sio" "$tmp/no-marker.sio"
+  sed -i 's/^    println("LLM_RAW_MEMORY_CONTRACT_PASS")/    \/\/ println("LLM_RAW_MEMORY_CONTRACT_PASS")/' "$tmp/no-marker.sio"
+  cat >"$tmp/fake-souc" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  run|check) exit 0 ;;
+  *) exit 2 ;;
+esac
+EOF
+  chmod +x "$tmp/fake-souc"
+  printf '%s\n' "$tmp/no-marker.sio" >"$tmp/no-marker-tests.txt"
+  if env SOUNIO_TEST_SOUC_BIN="$tmp/fake-souc" SOUNIO_MADAROS_AVAILABLE=1 \
+    bash "$ROOT_DIR/scripts/dev/run_sio_test_suite_v2.sh" \
+      --test-list "$tmp/no-marker-tests.txt" --jobs 1 >"$tmp/no-marker.log" 2>&1; then
+    echo "selftest: zero-exit run without marker accepted" >&2; exit 1
+  fi
+  grep -Fq 'missing stdout: LLM_RAW_MEMORY_CONTRACT_PASS' "$tmp/no-marker.log" \
+    || { cat "$tmp/no-marker.log" >&2; echo "selftest: harness did not enforce marker" >&2; exit 1; }
+
+  # Control 8: a harness run that skipped witnesses (rc 0) fails the counts.
   printf '=== Results ===\n  Pass: %s\n  Fail: 0\n  Skip: 0\n' "${#WITNESSES[@]}" >"$tmp/ok.log"
   out="$(check_counts "$tmp/ok.log")" || { echo "$out" >&2; echo "selftest: full pass rejected" >&2; exit 1; }
   printf '=== Results ===\n  Pass: 0\n  Fail: 0\n  Skip: %s\n' "${#WITNESSES[@]}" >"$tmp/skip.log"
@@ -150,7 +220,7 @@ run_selftest() {
   printf 'no summary at all\n' >"$tmp/none.log"
   if check_counts "$tmp/none.log" >/dev/null; then echo "selftest: summary-less run accepted" >&2; exit 1; fi
 
-  echo "LLM_CPU_WITNESS_SELFTEST_PASS controls=5"
+  echo "LLM_CPU_WITNESS_SELFTEST_PASS controls=8"
 }
 
 if ((SELFTEST)); then
