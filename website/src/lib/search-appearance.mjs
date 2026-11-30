@@ -63,6 +63,30 @@ export const ENGLISH_SEARCH = {
     description:
       'Sounio 3.0 (pre-release) examples the compiler checks: a Knowledge COVID kernel, vancomycin uncertainty, and a compile-fail that rejects low confidence.',
   },
+  '/learn/language/units-and-uncertainty/': {
+    title: 'Units checking in a programming language: Sounio, F#, Numbat',
+    description:
+      'Sounio checks units at compile time and propagates GUM uncertainty with Knowledge<T>. Short table: what F#, Numbat, Frink and Apsi check, and when.',
+  },
+};
+
+/**
+ * English units-and-uncertainty page.
+ * The search title stays in ENGLISH_SEARCH. The visible H1 and the
+ * TechArticle headline stay on this H1. The lede is the first paragraph
+ * under that H1.
+ */
+export const UNITS_PAGE = {
+  h1: 'Units and uncertainty: compile-time unit checking in Sounio',
+  lede:
+    'Yes. Several languages check physical units before a program runs: F# (units of measure, erased at run time), Numbat (dimensions as types) and Apsi. Frink tracks units at run time. Sounio checks units at compile time, so m + s fails with error[E041], and it carries standard uncertainty through Knowledge<T> (first-order, JCGM 100:2008).',
+  fsharpDoc: 'https://fsharp.github.io/fslang-spec/units-of-measure/',
+  numbatDoc: 'https://numbat.dev/docs/advanced/type-system/',
+  frinkDoc: 'https://frinklang.org/',
+  apsiUnitsDoc: 'https://apsi.dev/docs/language#10-physical-units',
+  apsiUncertaintyDoc: 'https://apsi.dev/docs/language#11-measurement-uncertainty',
+  unitsReference: '/learn/units/',
+  toolsCompared: '/learn/epistemic/uncertainty-tools-compared/',
 };
 
 /** Approved S1 copy for the English self-hosted compiler page. */
