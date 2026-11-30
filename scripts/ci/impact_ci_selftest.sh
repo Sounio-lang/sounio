@@ -42,6 +42,14 @@ lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true
 expect "$lean" bootstrap false
 
+# The Det.Binary32 silicon driver lives under tests/ but is run by the Lean Proofs job.
+b32="$(classify_pr tests/oracles/binary32_det/x86_ftz_daz_vectors.cpp)"
+expect "$b32" lean true
+expect "$b32" full false
+b32gate="$(classify_pr scripts/ci/binary32_det_silicon_gate.sh)"
+expect "$b32gate" lean true
+expect "$b32gate" full false
+
 # The bootstrap Lean model and the Sporos semantics are Bootstrap Proofs only; the rest of
 # formal/ is Lean Proofs only; the package files and the toolchain select both.
 boot_lean="$(classify_pr formal/Bootstrap/X86Vm.lean formal/Sporos/DagRun.lean formal/Bootstrap/AxiomReport.lean)"

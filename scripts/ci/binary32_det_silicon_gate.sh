@@ -10,8 +10,12 @@
 #
 # Acceptance (written before the gate was first scored):
 #   1. Tininess.afterRounding: 0 value and 0 NaN-class mismatches on every op.
+#   0. The checker selftest passes: a model NaN other than 0x7FC00000 and an
+#      output-only boundary match are both rejected (5 controls).
 #   2. Negative control: Tininess.beforeRounding must FAIL (rc=1) with >0
-#      mismatches, every one in the tininess-boundary class. A checker that
+#      mismatches, every one in the tininess-boundary class (silicon gave the
+#      signed minimum normal, the model the zero, and the exact value is
+#      nonzero and strictly below 2^-126). A checker that
 #      cannot fail here is not measuring.
 #   3. NaN payload differences are reported, not failed: the contract
 #      canonicalizes NaN to 0x7FC00000 and x86 does not.
@@ -43,6 +47,7 @@ echo "== vectors: $(wc -l < "$WORK/vectors.txt") lines, sha256 $(sha256sum "$WOR
 (cd "$REPO_ROOT/formal/lean4" && lake build det-binary32-check) >"$WORK/build.log" 2>&1 \
   || { cat "$WORK/build.log" >&2; fail "lake build det-binary32-check"; }
 CHECK="$REPO_ROOT/formal/lean4/.lake/build/bin/det-binary32-check"
+"$CHECK" selftest || fail "checker selftest: a contract-violating model or a misclassified boundary would pass"
 
 set +e
 "$CHECK" after "$WORK/vectors.txt" > "$WORK/after.txt"; rc_after=$?
@@ -56,10 +61,11 @@ grep -q '^summary after: mismatches=0 ' "$WORK/after.txt" || fail "afterRounding
 [[ $rc_before -eq 1 ]] || fail "negative control: beforeRounding did not fail (rc=$rc_before)"
 bad_before="$(sed -n 's/^summary before: mismatches=\([0-9]*\) .*/\1/p' "$WORK/before.txt")"
 [[ "${bad_before:-0}" -gt 0 ]] || fail "negative control: beforeRounding found no mismatch"
-boundary="$(grep '^before ' "$WORK/before.txt" | sed -n 's/.* boundary=\([0-9]*\)$/\1/p' | paste -sd+ | bc)"
+boundary="$(grep '^before ' "$WORK/before.txt" | sed -n 's/.* boundary=\([0-9]*\) badnan=.*/\1/p' | paste -sd+ | bc)"
+badnan="$(grep '^before ' "$WORK/before.txt" | sed -n 's/.* badnan=\([0-9]*\)$/\1/p' | paste -sd+ | bc)"
 value="$(grep '^before ' "$WORK/before.txt" | sed -n 's/.* value=\([0-9]*\) boundary=.*/\1/p' | paste -sd+ | bc)"
 nanclass="$(grep '^before ' "$WORK/before.txt" | sed -n 's/.* nanclass=\([0-9]*\) value=.*/\1/p' | paste -sd+ | bc)"
-[[ "$nanclass" -eq 0 && "$value" -eq "$boundary" ]] \
+[[ "$nanclass" -eq 0 && "$badnan" -eq 0 && "$value" -eq "$boundary" ]] \
   || fail "negative control: beforeRounding mismatches outside the tininess boundary (value=$value boundary=$boundary nanclass=$nanclass)"
 
 echo "PASS: Det.Binary32 (afterRounding) = silicon on all vectors; beforeRounding control failed with $bad_before boundary-only mismatches"
