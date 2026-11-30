@@ -1,0 +1,258 @@
+// self-hosted/gpu/amdgpu_gfx1201_encode.sio
+// gfx1201 (AMD RDNA4) instruction encoder — the Sounio emitter of the ROCm leg.
+//
+// Specification: formal/lean4/det/Det/Gfx1201.lean (Lean 4; `decode_encode`
+// proves the round trip for every well-formed instruction of this subset).
+// Independent twin: tests/oracles/gfx1201/encode_twin.cpp (C++23).
+// Oracles (measurement only, never a source): llvm-mc -mcpu=gfx1201, and AMD's
+// machine-readable amdgpu_isa_rdna4.xml.
+//
+// Field layout: AMD "RDNA4" ISA Reference Guide (7-Apr-2025), Chapter 15,
+// Tables 82 (SOPP), 84 (SMEM), 86 (VOP2), 93 (VOP3), 117 (GLOBAL), with the GLOBAL
+// OP field at [21:14] (erratum to Table 117; AMD's XML and llvm-mc agree).
+//
+// Each word is the weighted sum of its fields, exactly as in the Lean `encode`.
+// A field that does not fit its bit range is refused (exit 1), never truncated.
+//
+// Usage: souc amdgpu_gfx1201_encode.sio /tmp/gfx1201_encode.elf
+//        /tmp/gfx1201_encode.elf corpus.tsv
+// corpus.tsv: "asm<TAB>format<TAB>opcode<TAB>f1 f2 ..." (field order as in the
+// Lean constructors). Output: one line per instruction, dwords as 8 hex digits.
+
+// ---------------------------------------------------------------- opcodes
+
+fn sopp_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "nop") { return 0 }
+    if str_eq(op, "roundMode") { return 17 }
+    if str_eq(op, "denormMode") { return 18 }
+    if str_eq(op, "endpgm") { return 48 }
+    if str_eq(op, "waitLoadcnt") { return 64 }
+    if str_eq(op, "waitStorecnt") { return 65 }
+    if str_eq(op, "waitKmcnt") { return 71 }
+    0 - 1
+}
+
+fn smem_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "loadB32") { return 0 }
+    if str_eq(op, "loadB64") { return 1 }
+    if str_eq(op, "loadB128") { return 2 }
+    if str_eq(op, "loadB256") { return 3 }
+    if str_eq(op, "loadB512") { return 4 }
+    0 - 1
+}
+
+fn vop2_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "addF32") { return 3 }
+    if str_eq(op, "subF32") { return 4 }
+    if str_eq(op, "mulF32") { return 8 }
+    if str_eq(op, "lshlrevB32") { return 24 }
+    if str_eq(op, "addNcU32") { return 37 }
+    0 - 1
+}
+
+fn vop3_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "addF32") { return 259 }
+    if str_eq(op, "subF32") { return 260 }
+    if str_eq(op, "mulF32") { return 264 }
+    if str_eq(op, "fmaF32") { return 531 }
+    0 - 1
+}
+
+fn global_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "loadB32") { return 20 }
+    if str_eq(op, "loadB64") { return 21 }
+    if str_eq(op, "storeB32") { return 26 }
+    if str_eq(op, "storeB64") { return 27 }
+    0 - 1
+}
+
+// ---------------------------------------------------------------- output
+
+fn hex_digit(d: i64) -> string {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" }
+    else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" }
+    else if d == 8 { "8" } else if d == 9 { "9" } else if d == 10 { "A" } else if d == 11 { "B" }
+    else if d == 12 { "C" } else if d == 13 { "D" } else if d == 14 { "E" } else { "F" }
+}
+
+fn print_word(w: i64) with IO, Mut, Panic, Div {
+    var shift: i64 = 268435456
+    while shift >= 1 {
+        print(hex_digit((w / shift) % 16))
+        shift = shift / 16
+    }
+}
+
+// ---------------------------------------------------------------- parsing
+
+fn field_at(line: string, delim: i64, idx: i64) -> string with Mut, Panic, Div {
+    let n = str_len(line)
+    var k: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str_char_at(line, i) == delim {
+            if k == idx {
+                return str_slice(line, start, i)
+            }
+            k = k + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn count_fields(line: string, delim: i64) -> i64 with Mut, Panic, Div {
+    if str_len(line) == 0 { return 0 }
+    var k: i64 = 1
+    var i: i64 = 0
+    while i < str_len(line) {
+        if str_char_at(line, i) == delim { k = k + 1 }
+        i = i + 1
+    }
+    k
+}
+
+fn parse_nat(s: string) -> i64 with Mut, Panic, Div {
+    var v: i64 = 0
+    var i: i64 = 0
+    if str_len(s) == 0 { return 0 - 1 }
+    while i < str_len(s) {
+        let ch = str_char_at(s, i) as i64
+        if ch < 48 || ch > 57 { return 0 - 1 }
+        v = v * 10 + (ch - 48)
+        i = i + 1
+    }
+    v
+}
+
+// field `k` of the space-separated list, refusing values outside [0, limit)
+fn fld(fs: string, k: i64, limit: i64, ok: &!bool) -> i64 with Mut, Panic, Div {
+    let v = parse_nat(field_at(fs, 32, k))
+    if v < 0 || v >= limit {
+        *ok = false
+        return 0
+    }
+    v
+}
+
+// ---------------------------------------------------------------- encoder
+
+// Source codes a single-instruction encoding may carry (Det.Gfx1201.srcOk):
+// no reserved code, no aperture register, no DPP marker, no literal constant.
+fn src_ok(c: i64) -> bool {
+    c <= 208 || (c >= 240 && c <= 248) || c == 253 || (c >= 256 && c < 512)
+}
+
+// Returns the number of dwords written to out[0..], or 0 if the line is refused.
+fn encode_line(fmt: string, op: string, fs: string, out: &![i64; 3]) -> i64 with Mut, Panic, Div {
+    var ok = true
+    let nf = count_fields(fs, 32)
+    if str_eq(fmt, "sopp") {
+        let c = sopp_code(op)
+        if c < 0 || nf != 1 { return 0 }
+        let simm16 = fld(fs, 0, 65536, &!ok)
+        if !ok { return 0 }
+        (*out)[0] = simm16 + c * 65536 + 383 * 8388608
+        return 1
+    }
+    if str_eq(fmt, "smem") {
+        let c = smem_code(op)
+        if c < 0 || nf != 6 { return 0 }
+        let sdata = fld(fs, 0, 128, &!ok)
+        let sbase = fld(fs, 1, 64, &!ok)
+        let scope = fld(fs, 2, 4, &!ok)
+        let th = fld(fs, 3, 4, &!ok)
+        let ioffset = fld(fs, 4, 16777216, &!ok)
+        let soffset = fld(fs, 5, 128, &!ok)
+        if !ok { return 0 }
+        (*out)[0] = sbase + sdata * 64 + c * 8192 + scope * 2097152 + th * 8388608 + 61 * 67108864
+        (*out)[1] = ioffset + soffset * 33554432
+        return 2
+    }
+    if str_eq(fmt, "vop2") {
+        let c = vop2_code(op)
+        if c < 0 || nf != 3 { return 0 }
+        let vdst = fld(fs, 0, 256, &!ok)
+        let src0 = fld(fs, 1, 512, &!ok)
+        let vsrc1 = fld(fs, 2, 256, &!ok)
+        if !ok || !src_ok(src0) { return 0 }
+        (*out)[0] = src0 + vsrc1 * 512 + vdst * 131072 + c * 33554432
+        return 1
+    }
+    if str_eq(fmt, "vop3") {
+        let c = vop3_code(op)
+        if c < 0 || nf != 9 { return 0 }
+        let vdst = fld(fs, 0, 256, &!ok)
+        let abs = fld(fs, 1, 8, &!ok)
+        let opsel = fld(fs, 2, 16, &!ok)
+        let clamp = fld(fs, 3, 2, &!ok)
+        let src0 = fld(fs, 4, 512, &!ok)
+        let src1 = fld(fs, 5, 512, &!ok)
+        let src2 = fld(fs, 6, 512, &!ok)
+        let omod = fld(fs, 7, 4, &!ok)
+        let neg = fld(fs, 8, 8, &!ok)
+        if !ok || !src_ok(src0) || !src_ok(src1) || !src_ok(src2) { return 0 }
+        (*out)[0] = vdst + abs * 256 + opsel * 2048 + clamp * 32768 + c * 65536 + 53 * 67108864
+        (*out)[1] = src0 + src1 * 512 + src2 * 262144 + omod * 134217728 + neg * 536870912
+        return 2
+    }
+    if str_eq(fmt, "global") {
+        let c = global_code(op)
+        if c < 0 || nf != 8 { return 0 }
+        let vdst = fld(fs, 0, 256, &!ok)
+        let vaddr = fld(fs, 1, 256, &!ok)
+        let vsrc = fld(fs, 2, 256, &!ok)
+        let saddr = fld(fs, 3, 128, &!ok)
+        let sve = fld(fs, 4, 2, &!ok)
+        let scope = fld(fs, 5, 4, &!ok)
+        let th = fld(fs, 6, 8, &!ok)
+        let ioffset = fld(fs, 7, 16777216, &!ok)
+        if !ok { return 0 }
+        (*out)[0] = saddr + c * 16384 + 238 * 16777216
+        (*out)[1] = vdst + sve * 131072 + scope * 262144 + th * 1048576 + vsrc * 8388608
+        (*out)[2] = vaddr + ioffset * 256
+        return 3
+    }
+    0
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    if arg_count() < 1 {
+        println("amdgpu_gfx1201_encode: expected <corpus.tsv>")
+        return 2
+    }
+    let content = read_file(get_arg(0))
+    let n = str_len(content)
+    var bad: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    var out: [i64; 3] = [0, 0, 0]
+    while i <= n {
+        if i == n || str_char_at(content, i) == 10 {
+            let line = str_slice(content, start, i)
+            if str_len(line) > 0 {
+                let k = encode_line(field_at(line, 9, 1), field_at(line, 9, 2),
+                    field_at(line, 9, 3), &!out)
+                if k == 0 || count_fields(line, 9) != 4 {
+                    print("ERROR ")
+                    println(line)
+                    bad = bad + 1
+                } else {
+                    var j: i64 = 0
+                    while j < k {
+                        if j > 0 { print(" ") }
+                        print_word(out[j as usize])
+                        j = j + 1
+                    }
+                    println("")
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if bad > 0 { return 1 }
+    0
+}

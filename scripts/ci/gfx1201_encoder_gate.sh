@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# scripts/ci/gfx1201_encoder_gate.sh
+#
+# gfx1201 (AMD RDNA4) encoder gate, diversity rule: the Sounio emitter
+# (self-hosted/gpu/amdgpu_gfx1201_encode.sio, compiled by Madaros) and the
+# independent C++23 twin (tests/oracles/gfx1201/encode_twin.cpp) must both
+# reproduce, byte for byte, the words LLVM 20 llvm-mc -mcpu=gfx1201 emits for
+# tests/oracles/gfx1201/corpus.tsv (expected_llvm20.txt), and both must refuse
+# every line of negative.tsv. The Lean specification (Det.Gfx1201) is held to the
+# same words by `oracle_corpus_words` in the Lean Proofs job.
+#
+#   --selftest   mutate the Sounio emitter (GLOBAL OP back to [20:13], the PDF
+#                erratum) and require the gate to catch it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+D="$ROOT/tests/oracles/gfx1201"
+SOUC="${SOUC:-$ROOT/bin/souc}"
+SIO="$ROOT/self-hosted/gpu/amdgpu_gfx1201_encode.sio"
+W="$(mktemp -d)"
+trap 'rm -rf "$W"' EXIT
+
+selftest=0
+[[ "${1:-}" == "--selftest" ]] && selftest=1
+if (( selftest )); then
+  sed 's/c \* 16384 + 238/c * 8192 + 238/' "$SIO" >"$W/mutant.sio"
+  grep -q 'c \* 8192 + 238' "$W/mutant.sio" || { echo "gfx1201 selftest: mutation not applied" >&2; exit 1; }
+  SIO="$W/mutant.sio"
+fi
+
+g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$W/twin" "$D/encode_twin.cpp"
+if ! "$SOUC" "$SIO" "$W/enc.elf" >"$W/souc.log" 2>&1; then
+  tail -20 "$W/souc.log" >&2
+  echo "FAIL: Madaros could not compile the gfx1201 emitter" >&2
+  exit 1
+fi
+chmod +x "$W/enc.elf"
+
+fail=0
+"$W/twin" "$D/corpus.tsv" >"$W/twin.txt" || true
+"$W/enc.elf" "$D/corpus.tsv" >"$W/sio.txt" || true
+for who in twin sio; do
+  if ! cmp -s "$W/$who.txt" "$D/expected_llvm20.txt"; then
+    echo "FAIL: $who words differ from the llvm-mc oracle:" >&2
+    diff "$D/expected_llvm20.txt" "$W/$who.txt" | head -10 >&2 || true
+    fail=1
+  fi
+done
+
+refused=0
+total=0
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  total=$((total + 1))
+  printf '%s\n' "$line" >"$W/one.tsv"
+  t=0; s=0
+  "$W/twin" "$W/one.tsv" >/dev/null 2>&1 || t=$?
+  "$W/enc.elf" "$W/one.tsv" >/dev/null 2>&1 || s=$?
+  if [[ $t -eq 1 && $s -eq 1 ]]; then
+    refused=$((refused + 1))
+  else
+    echo "FAIL: not refused (twin=$t sio=$s): $line" >&2
+    fail=1
+  fi
+done <"$D/negative.tsv"
+
+n=$(wc -l <"$D/expected_llvm20.txt")
+if (( selftest )); then
+  if (( fail )); then
+    echo "PASS (selftest): the GLOBAL OP mutant of the Sounio emitter is caught"
+    exit 0
+  fi
+  echo "FAIL (selftest): the GLOBAL OP mutant survived the gate" >&2
+  exit 1
+fi
+if (( fail )); then exit 1; fi
+echo "PASS: Sounio emitter == C++23 twin == llvm-mc on $n instructions; $refused/$total refusals"
