@@ -1826,13 +1826,16 @@ fn pfi_args(opt: Option<Box<ExprList> >) with IO, Mut, Panic, Div, Alloc {
     }
 }
 
-// Pub phase, before an arm's binders are scoped: a binding pattern spelled like a
+// Pub phase, before an arm's binders are scoped: an arm pattern spelled like a
 // colliding pub global that is a module-level constant is a CONSTANT TEST to the
-// checker (checker_pattern_names_global_const_inplace), not a binder. Patterns are
-// held by value and are not rewritten, so renaming that global would silently turn
-// the arm into a test of the other definer's constant, or a catch-all. Refuse it
-// instead (review of #3773).
-fn pfi_const_pattern_scan(p: Pattern) with Mut, Panic, Div, Alloc {
+// checker (checker_pattern_names_global_const_inplace), not a binder -- but only
+// as the bare arm pattern or a direct alternative of an or-pattern (#2377). A name
+// inside a tuple or payload is a fresh local in the checker and the lowering
+// (checker_bind_pattern_inplace, lower_tuple_subpattern) and stays with the
+// binder scoping. Patterns are held by value and are not rewritten, so renaming
+// that constant would silently turn the arm into a test of the other definer's
+// constant, or a catch-all. Refuse it instead (review of #3773).
+fn pfi_const_pattern_note(p: Pattern) with Mut, Panic, Div, Alloc {
     if p.kind == PatternKind::PatBinding && ast_is_global_const_name(p.name) {
         let ci = pfi_table_find_name(p.name)
         if ci >= 0 && !pfi_scope_shadowed(ci) && PFI_T_UNSAFE[ci as usize] == 0 {
@@ -1840,28 +1843,24 @@ fn pfi_const_pattern_scan(p: Pattern) with Mut, Panic, Div, Alloc {
             PFI_T_REASON[ci as usize] = PFI_R_CONST_PATTERN
         }
     }
-    var sub = p.sub_patterns
-    var sgo = true
-    while sgo {
-        match sub {
-            None => { sgo = false }
-            Some(l) => {
-                pfi_const_pattern_scan((*l).head)
-                sub = (*l).tail
+}
+
+fn pfi_const_pattern_scan(p: Pattern) with Mut, Panic, Div, Alloc {
+    if p.kind == PatternKind::PatOr {
+        var alt = p.sub_patterns
+        var going = true
+        while going {
+            match alt {
+                None => { going = false }
+                Some(l) => {
+                    pfi_const_pattern_note((*l).head)
+                    alt = (*l).tail
+                }
             }
         }
+        return
     }
-    var pf = p.pat_fields
-    var fgo = true
-    while fgo {
-        match pf {
-            None => { fgo = false }
-            Some(l) => {
-                pfi_const_pattern_scan((*l).head.pattern)
-                pf = (*l).tail
-            }
-        }
-    }
+    pfi_const_pattern_note(p)
 }
 
 fn pfi_arms(opt: Option<Box<MatchArmList> >) with IO, Mut, Panic, Div, Alloc {
