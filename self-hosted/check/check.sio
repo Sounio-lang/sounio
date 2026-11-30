@@ -993,6 +993,181 @@ fn type_is_unresolved_type_param_in_tables(structs: *mut StructTable, enums: *mu
     true
 }
 
+// ============================================================
+// Trait bounds. `impl Trait for Type` pairs are recorded here, and the
+// FnDef whose body is being checked is remembered so that a method call on a
+// receiver of type parameter T resolves against T's declared bounds. Both live
+// outside the ~8MB Checker (copied by value on the legacy spine), as
+// CHECKER_USE_MODULE_* does.
+// ============================================================
+
+pub struct TbImplTable {
+    pub trait_names: [Name; 4096],
+    pub type_names: [Name; 4096],
+    pub type_kinds: [TypeKind; 4096],
+    pub count: i64,
+}
+
+var TB_IMPLS_PTR: i64 = 0
+// The FnDef whose body is being checked; 0 outside any function body.
+var TB_CUR_FNDEF: i64 = 0
+
+fn tb_impls() -> *mut TbImplTable with Mut, Panic, Div, Alloc {
+    if TB_IMPLS_PTR == 0 {
+        let t = heap_alloc(4194304) as *mut TbImplTable
+        if t == 0 as *mut TbImplTable {
+            return t
+        }
+        (*t).count = 0
+        TB_IMPLS_PTR = t as i64
+    }
+    TB_IMPLS_PTR as *mut TbImplTable
+}
+
+// Record `impl trait_name for ty`. Repeated collection passes record once.
+// Past 4096 pairs a pair is not recorded: the bound check then refuses it
+// (fail closed) rather than accepting an instantiation it cannot verify.
+fn tb_impl_note(trait_name: Name, ty: TypeEntry) with Mut, Panic, Div, Alloc {
+    if name_is_empty(trait_name) {
+        return
+    }
+    let t = tb_impls()
+    if t == 0 as *mut TbImplTable {
+        return
+    }
+    var i: i64 = 0
+    while i < (*t).count {
+        if name_eq((*t).trait_names[i as usize], trait_name) && (*t).type_kinds[i as usize] == ty.kind && name_eq((*t).type_names[i as usize], ty.name) {
+            return
+        }
+        i = i + 1
+    }
+    if (*t).count >= 4096 {
+        return
+    }
+    (*t).trait_names[(*t).count as usize] = trait_name
+    (*t).type_names[(*t).count as usize] = ty.name
+    (*t).type_kinds[(*t).count as usize] = ty.kind
+    (*t).count = (*t).count + 1
+}
+
+fn tb_type_implements(trait_name: Name, ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    let t = tb_impls()
+    if t == 0 as *mut TbImplTable {
+        return false
+    }
+    var i: i64 = 0
+    while i < (*t).count {
+        if name_eq((*t).trait_names[i as usize], trait_name) && (*t).type_kinds[i as usize] == ty.kind && name_eq((*t).type_names[i as usize], ty.name) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// The IR names an impl method <base struct name>_<method>. Two impls of the
+// same method on different instances of one generic struct (`impl Lj for
+// Pair<Na, Cl>` and `impl Lj for Pair<Sr, Na>`) would therefore share one
+// symbol, and the later body would silently answer for both. Each impl method
+// claims its (base name, method) here with the instance it belongs to; a claim
+// by a different instance is refused (E319). Repeated collection passes of one
+// impl claim the same instance and are accepted.
+pub struct TbMethodSymTable {
+    pub base_names: [Name; 4096],
+    pub method_names: [Name; 4096],
+    pub inst_names: [Name; 4096],
+    pub count: i64,
+}
+
+var TB_METHOD_SYMS_PTR: i64 = 0
+
+fn tb_method_syms() -> *mut TbMethodSymTable with Mut, Panic, Div, Alloc {
+    if TB_METHOD_SYMS_PTR == 0 {
+        let t = heap_alloc(4194304) as *mut TbMethodSymTable
+        if t == 0 as *mut TbMethodSymTable {
+            return t
+        }
+        (*t).count = 0
+        TB_METHOD_SYMS_PTR = t as i64
+    }
+    TB_METHOD_SYMS_PTR as *mut TbMethodSymTable
+}
+
+// true when the claim is accepted, false when another instance already holds
+// this (base, method). A refused claim is NOT recorded: every collection pass
+// over the refused impl must refuse it again. Recording it made the second pass
+// (the real compile after the preflight) accept it, and the program was built
+// after E319 had been printed. The price is one repeated report per pass, as
+// for E317 and E320. Past 4096 claims the claim is not recorded.
+fn tb_method_sym_claim(base: Name, method: Name, inst: Name) -> bool with Mut, Panic, Div, Alloc {
+    let t = tb_method_syms()
+    if t == 0 as *mut TbMethodSymTable {
+        return true
+    }
+    var other = false
+    var i: i64 = 0
+    while i < (*t).count {
+        if name_eq((*t).base_names[i as usize], base) && name_eq((*t).method_names[i as usize], method) {
+            if name_eq((*t).inst_names[i as usize], inst) {
+                return true
+            }
+            other = true
+        }
+        i = i + 1
+    }
+    if !other && (*t).count < 4096 {
+        (*t).base_names[(*t).count as usize] = base
+        (*t).method_names[(*t).count as usize] = method
+        (*t).inst_names[(*t).count as usize] = inst
+        (*t).count = (*t).count + 1
+    }
+    !other
+}
+
+// The declared type parameters of the function being checked.
+fn tb_cur_fn_type_params() -> Option<Box<TypeParamDefList> > with Mut, Panic, Div {
+    if TB_CUR_FNDEF == 0 {
+        return None
+    }
+    let fdp = TB_CUR_FNDEF as *mut FnDef
+    (*fdp).type_params
+}
+
+// (declared, bounds) of type parameter `tname` in `opt`.
+fn tb_lookup_type_param(opt: Option<Box<TypeParamDefList> >, tname: Name) -> (bool, Option<Box<TypeExprList> >) with Mut, Panic, Div {
+    var found = false
+    var res: Option<Box<TypeExprList> > = None
+    var cur = opt
+    var done = false
+    while !done {
+        match cur {
+            None => { done = true }
+            Some(node) => {
+                if name_eq((*node).head.name, tname) {
+                    found = true
+                    res = (*node).head.bounds
+                    done = true
+                } else {
+                    cur = (*node).tail
+                }
+            }
+        }
+    }
+    (found, res)
+}
+
+fn tb_type_param_buf_index(buf: TypeParamBuf, name: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < buf.count {
+        if name_eq(buf.names[i], name) {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
 fn collect_fn_generic_names_from_type_in_tables(structs: *mut StructTable, enums: *mut EnumTable, ty: TypeEntry, buf: TypeParamBuf) -> TypeParamBuf with Mut, Panic, Div, Alloc {
     var result = buf
     if type_is_unresolved_type_param_in_tables(structs, enums, ty) {
@@ -1111,7 +1286,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1156,7 +1331,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1199,7 +1374,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1251,7 +1426,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1291,7 +1466,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1337,7 +1512,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1371,7 +1546,7 @@ fn setup_intrinsics(tbl: *mut FnSigTable) with Mut, Panic, Div, Alloc {
         effect_count: 0,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -1716,6 +1891,7 @@ fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
         span: Span { file_id: 0, start: 0, end: 0 },
         is_kernel: false,
         is_extern: false,
+        type_params: None,
     }
     var found = false
     var cur = NS_FN_DEF_HEAD
@@ -2207,7 +2383,10 @@ fn checker_lower_named_type_mut(c: *mut Checker, path: AstPath) -> TypeEntry wit
         ty_named(name)
     } else {
         // ONE registry lookup, bound to a local, mirroring the by-value spine.
-        let uidx = checker_unit_index_for(c, name)
+        // A user-declared struct or enum shadows a unit of the same spelling
+        // where that type is visible in the module being checked
+        // (ast_user_type_visible): `enum K` is the enum there, not kelvin.
+        let uidx = if ast_user_type_visible(name, (*c).current_module_id) { 0 - 1 } else { checker_unit_index_for(c, name) }
         if uidx >= 0 {
         // UNITS OF MEASURE, ported here 2026-09-09 from the by-value spine
         // (lower_named_type), which has had this branch all along.
@@ -3045,7 +3224,7 @@ fn checker_lower_fn_type_expr_mut(c: *mut Checker, te: TypeExpr) -> TypeEntry wi
         effect_count: eff_pair.count,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: false,
         linear_capture_count: 0,
         epistemic_epsilon: 0.0 - 1.0,
@@ -5195,7 +5374,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 effect_count: kernel_effect_count,
                 is_kernel: is_kernel_fn,
                 is_epistemic_kernel: has_epistemic_param,
-                is_extern: (*fd).is_extern,
+                is_extern: (*fd).is_extern, type_params: (*fd).type_params,
                 is_linear_closure: false,
                 linear_capture_count: 0,
                 epistemic_epsilon: 0.0 - 1.0,
@@ -5245,21 +5424,42 @@ fn checker_collect_global_item_inplace(
     declared_ty: Option<Box<TypeExpr>>
 ) with Mut, Panic, Div, Alloc, IO {
     checker_defined_name_note(name)
-    match declared_ty {
-        Some(te) => {
-            // Validate the annotation at the checker boundary, but preserve the
-            // legacy TyUnknown binding until global typing has its own milestone.
-            let _validated_global_ty = checker_lower_type_expr_mut(c, *te)
+    // A module-level global is bound with its declared type. Before, every
+    // global was bound as unknown (and mutable) inside function bodies, so
+    // `let b: bool = SCALE` with `SCALE: f64` checked OK, and so did
+    // assigning to a module-level `let`. An unannotated global stays unknown:
+    // its initialiser is not typed at collection time.
+    //
+    // The environment holds ONE binding per name for every loaded module, and
+    // the last module collected wins. So a declared type is published only when
+    // exactly one module declares the name: with homonyms (a root `var SCALE:
+    // f64` beside a leaf's private `let SCALE: i64`) the binding stays unknown,
+    // as before typed globals, instead of giving the root the leaf's type (false
+    // E002/E001/E009, review of #3743, witness
+    // tests/run-pass/global_homonym_keeps_local_type.sio).
+    var global_ty = ty_unknown()
+    if ast_global_decl_count(name) == 1 {
+        match declared_ty {
+            Some(te) => {
+                global_ty = checker_lower_type_expr_mut(c, *te)
+            }
+            None => {}
         }
-        None => {}
     }
+    // `let` and `const` globals are immutable; `var` globals stay assignable.
+    // The const-name table is keyed by name hash across every loaded module,
+    // so it decides only when the name is declared once. When two modules
+    // declare the same name it cannot tell which one this is, and the binding
+    // stays mutable: a missed E003 rather than a false one (a `var SCALE`
+    // beside another module's `let SCALE` was refused, measured).
+    let global_mutable = ast_global_decl_count(name) != 1 || !ast_is_global_const_name(name)
     let benv_idx = (*c).env.count
     type_env_reset_conf_at(benv_idx)
     if benv_idx < TYPE_ENV_CAPACITY {
         type_env_set_binding_mut(&!(*c).env, benv_idx, TypeBinding {
             name: name,
-            ty: ty_unknown(),
-            is_mutable: true,
+            ty: global_ty,
+            is_mutable: global_mutable,
             scope_depth: (*c).env.scope_depth,
         })
         (*c).env.count = benv_idx + 1
@@ -6389,6 +6589,36 @@ fn checker_name_is_type_param_in_scope(c: *mut Checker, name: Name) -> bool with
     false
 }
 
+// `a` is `base` or an instance name of it (`base__...`).
+fn lit_name_is_own_instance(a: Name, base: Name) -> bool with Mut, Panic, Div {
+    if a.len < base.len {
+        return false
+    }
+    var i: i64 = 0
+    while i < base.len {
+        if a.buf[i as usize] != base.buf[i as usize] {
+            return false
+        }
+        i = i + 1
+    }
+    if a.len == base.len {
+        return true
+    }
+    if a.len >= base.len + 2 && a.buf[base.len as usize] == 95 && a.buf[(base.len + 1) as usize] == 95 {
+        return true
+    }
+    false
+}
+
+// A struct literal's parameter `pname` is the in-scope parameter of the same name when the literal sits in
+// the struct's own impl (`impl HeapVec<T> { .. HeapVec { .. } }`) or in a fn that declares `pname`.
+fn lit_param_in_scope(c: *mut Checker, struct_name: Name, pname: Name) -> bool with Mut, Panic, Div, Alloc {
+    if (*c).current_impl_type.kind == TypeKind::TyNamed && lit_name_is_own_instance((*c).current_impl_type.name, struct_name) {
+        return true
+    }
+    tb_lookup_type_param(tb_cur_fn_type_params(), pname).0
+}
+
 fn checker_unit_index_for(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc {
     (*c).units.find(name)
 }
@@ -7049,6 +7279,8 @@ fn checker_collect_item_inplace(c: *mut Checker, item: Item) with Mut, Panic, Di
         // Bridged to the by-value collect_impl_def (mirrors checker_check_impl_item_bridge);
         // its ~8MB SRET frame stays isolated in the bridge leaf.
         checker_collect_impl_item_bridge(c, item.impl_def)
+    } else if item.kind == ItemKind::ItemTrait {
+        checker_collect_trait_def_inplace(c, item.name, item.trait_def)
     } else if item.kind == ItemKind::ItemTypeAlias {
         checker_collect_type_alias_inplace(c, item.name, item.type_alias_ty)
     } else if item.kind == ItemKind::ItemUnit {
@@ -7667,6 +7899,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             // lane. The semantic lookup disambiguates by TypeKind (TyUnknown vs TyI64),
             // so each impl body sees ITS OWN declared effects.
             (*c).current_fn_name = (*fd).name
+            TB_CUR_FNDEF = (fd as *mut FnDef) as i64
             e035_note_fn((*fd).name)
             let sig_id = fn_sig_table_find_method_semantic((*c).fn_sigs, (*c).current_impl_type, (*fd).name)
             if sig_id >= 0 {
@@ -7741,6 +7974,21 @@ fn checker_check_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) w
     match opt {
         Some(id) => {
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            // An impl whose target names no declared type (no struct, enum,
+            // primitive or type parameter) lowers to a TyNamed that no table knows. It
+            // used to be accepted without a word, and a call that reached its
+            // methods then ended in a trap at run time.
+            if impl_ty.kind == TypeKind::TyNamed {
+                let tseg = (*id).target_type.path
+                if tseg.seg_count > 0 {
+                    let tbase = checker_string_list_nth_name(tseg.segments, tseg.seg_count - 1)
+                    if struct_table_find((*c).structs, tbase) < 0
+                        && enum_table_find((*c).enums, tbase) < 0
+                        && !checker_name_is_type_param_in_scope(c, tbase) {
+                        checker_report_error_at_inplace(c, (*id).span, 320, 0, 0, 0)
+                    }
+                }
+            }
             (*c).current_impl_type = impl_ty
             checker_check_impl_methods_inplace(c, (*id).methods)
             (*c).current_impl_type = ty_error()
@@ -7804,7 +8052,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 effect_count: fn_effect_count,
                 is_kernel: false,
                 is_epistemic_kernel: false,
-                is_extern: false,
+                is_extern: false, type_params: None,
                 is_linear_closure: false,
                 linear_capture_count: 0,
                 epistemic_epsilon: 0.0 - 1.0,
@@ -7834,10 +8082,152 @@ fn checker_collect_impl_methods_inplace(c: *mut Checker, opt: Option<Box<ItemLis
     }
 }
 
+
+// Does `arg` satisfy the bound named `trait_name`? An impl was recorded for
+// it, or it is a type parameter of the calling function that declares the
+// same bound (fn g<U: Lj>(u: U) { f::<U>(u) }). An erroneous argument has
+// already been reported and is not refused twice.
+fn checker_tb_arg_satisfies_inplace(c: *mut Checker, trait_name: Name, arg: TypeEntry) -> bool with Mut, Panic, Div, Alloc, IO {
+    if is_error_or_unknown(arg) {
+        return true
+    }
+    if tb_type_implements(trait_name, arg) {
+        return true
+    }
+    let lk = tb_lookup_type_param(tb_cur_fn_type_params(), arg.name)
+    if !lk.0 {
+        return false
+    }
+    var b = lk.1
+    while true {
+        match b {
+            None => { break }
+            Some(bn) => {
+                let bound_ty = checker_lower_type_expr_mut(c, (*bn).head)
+                if name_eq(bound_ty.name, trait_name) {
+                    return true
+                }
+                b = (*bn).tail
+            }
+        }
+    }
+    false
+}
+
+// E315 at the call site for every bound of the callee's type parameters that
+// its type argument does not satisfy. `generic_names` is the order in which
+// the turbofish was bound to names (the substitution's own order), so each
+// declared parameter finds its argument by name.
+fn checker_check_instantiation_bounds_inplace(c: *mut Checker, span: Span, tps: Option<Box<TypeParamDefList> >, generic_names: TypeParamBuf, args: TypeEntryList) with Mut, Panic, Div, Alloc, IO {
+    let n_args = type_entry_list_count_value(&args)
+    var cur = tps
+    while true {
+        match cur {
+            None => { break }
+            Some(node) => {
+                let idx = tb_type_param_buf_index(generic_names, (*node).head.name)
+                if idx >= 0 && idx < n_args {
+                    let arg = type_entry_list_nth(type_entry_list_clone(&args), idx)
+                    var b = (*node).head.bounds
+                    while true {
+                        match b {
+                            None => { break }
+                            Some(bn) => {
+                                let trait_ty = checker_lower_type_expr_mut(c, (*bn).head)
+                                if !checker_tb_arg_satisfies_inplace(c, trait_ty.name, arg) {
+                                    checker_report_error_at_inplace(c, span, 315, 0, 0, 0)
+                                }
+                                b = (*bn).tail
+                            }
+                        }
+                    }
+                }
+                cur = (*node).tail
+            }
+        }
+    }
+}
+
+// A method call whose receiver has the type of a declared type parameter T
+// of the function being checked: the method is the one some bound of T
+// declares, with Self (lowered as the trait's own named type when the trait
+// was collected) replaced by T. No bound declaring it is E316.
+fn checker_check_bounded_type_param_method_call_inplace(c: *mut Checker, e: Expr, base_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let lk = tb_lookup_type_param(tb_cur_fn_type_params(), base_ty.name)
+    var b = lk.1
+    while true {
+        match b {
+            None => { break }
+            Some(bn) => {
+                let trait_ty = checker_lower_type_expr_mut(c, (*bn).head)
+                let sig_id = fn_sig_table_find_method((*c).fn_sigs, trait_ty.name, e.name)
+                if sig_id >= 0 {
+                    let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+                    var self_buf = empty_type_param_buf()
+                    self_buf = type_param_buf_push_unique(self_buf, trait_ty.name)
+                    let self_args = TypeEntryList { head: base_ty, tail: None }
+                    let effective_params = checker_substitute_fn_params(fn_param_list_clone(&sig.params), self_buf, type_entry_list_clone(&self_args))
+                    let effective_return_type = substitute_type_param(sig.return_type, self_buf, type_entry_list_clone(&self_args))
+                    checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
+                    checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
+                    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+                    return effective_return_type
+                }
+                b = (*bn).tail
+            }
+        }
+    }
+    checker_report_error_at_inplace(c, e.span, 316, 0, 0, 0)
+    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+    checker_release_call_arg_borrows_inplace(c, e.args, None)
+    ty_error()
+}
+
+// `trait Name { fn m(self, ..) -> Self; .. }`: each method signature is
+// registered as a method of the trait's own named type, with Self lowering
+// to it, so that a bound `T: Name` resolves `x.m(..)` for `x: T`.
+fn checker_collect_trait_def_inplace(c: *mut Checker, name: Name, opt: Option<Box<TraitItemDef> >) with Mut, Panic, Div, Alloc, IO {
+    match opt {
+        Some(td) => {
+            let saved_impl_type = (*c).current_impl_type
+            (*c).current_impl_type = ty_named(name)
+            checker_collect_impl_methods_inplace(c, (*td).methods, name)
+            (*c).current_impl_type = saved_impl_type
+        }
+        None => {}
+    }
+}
+
+// E319: each method of this impl claims its symbol (see TbMethodSymTable).
+fn checker_claim_impl_method_symbols_inplace(c: *mut Checker, id: Box<ImplDef>, impl_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let tpath = (*id).target_type.path
+    if tpath.seg_count <= 0 {
+        return
+    }
+    let base = checker_string_list_nth_name(tpath.segments, tpath.seg_count - 1)
+    var cur = (*id).methods
+    while true {
+        match cur {
+            Some(list) => {
+                let head = (*list).head
+                if head.kind == ItemKind::ItemFn {
+                    if !tb_method_sym_claim(base, head.name, impl_ty.name) {
+                        checker_report_error_at_inplace(c, head.span, 319, 0, 0, 0)
+                    }
+                }
+                cur = (*list).tail
+            }
+            None => { break }
+        }
+    }
+}
+
 fn checker_collect_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            tb_impl_note((*id).trait_name, impl_ty)
+            checker_claim_impl_method_symbols_inplace(c, id, impl_ty)
             (*c).current_impl_type = impl_ty
             checker_collect_impl_methods_inplace(c, (*id).methods, impl_ty.name)
             (*c).current_impl_type = ty_error()
@@ -8032,6 +8422,7 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             // proven path ships. Revisit direct-read with a real return-mismatch
             // gate once `return <expr>` no longer crashes the check spine.
             (*c).current_fn_name = (*fd).name
+            TB_CUR_FNDEF = (fd as *mut FnDef) as i64
             e035_note_fn((*fd).name)
             // Defect B (docs/audit/MADAROS_PBPK28_NN_TENSOR_COMPILE_RUNTIME_DIVERGENCE_2026-08-17.md):
             // a bare-name fn_sig_table_find here is the exact same disease the
@@ -12284,6 +12675,7 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
             // Pass 1: infer type params from field initializers (infer_type_params_from_fields
             // 16642). Walk the field list via the *mut spine, recording each inferred type into
             // a per-template-param slot, exactly as the by-value original.
+            let lit_err0 = (*c).error_count
             var inferred = InferBuf { args: [ty_error(); 8] }
             var cur_inf = e.fields
             var done_inf = false
@@ -12302,6 +12694,65 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                         done_inf = true
                     }
                 }
+            }
+
+            // A parameter no field mentions has no source in the fields. It takes its type from
+            // the literal's own turbofish (`Pair::<Na, Cl> { .. }`). With neither, the literal
+            // does not say what it is: E317 (unless a parameter of the same name is in scope), instead of naming an instance after a placeholder
+            // (`Pair__T__T`) that no declaration can match. A turbofish that disagrees with
+            // what the fields give, or has the wrong count, is E318.
+            var lit_targ_n: i64 = 0
+            var lit_tf_count = e.type_args
+            var lit_tf_done = false
+            while !lit_tf_done {
+                match lit_tf_count {
+                    Some(tl) => {
+                        lit_targ_n = lit_targ_n + 1
+                        lit_tf_count = (*tl).tail
+                    }
+                    None => {
+                        lit_tf_done = true
+                    }
+                }
+            }
+            var lit_bad = false
+            if lit_targ_n > 0 && lit_targ_n != si.type_param_count {
+                checker_report_error_at_inplace(c, e.span, 318, 0, 0, 0)
+                lit_bad = true
+            } else {
+                var lit_tf_cur = e.type_args
+                var lit_pi: i64 = 0
+                while lit_pi < si.type_param_count {
+                    var lit_tf_ty = ty_error()
+                    match lit_tf_cur {
+                        Some(tl) => {
+                            lit_tf_ty = checker_lower_type_expr_mut(c, (*tl).head)
+                            lit_tf_cur = (*tl).tail
+                        }
+                        None => {}
+                    }
+                    let lit_cur_arg: TypeEntry = inferred.args[lit_pi]
+                    if lit_cur_arg.kind == TypeKind::TyError {
+                        if lit_targ_n > 0 {
+                            inferred.args[lit_pi] = lit_tf_ty
+                        } else if lit_param_in_scope(c, si.name, si.type_param_names[lit_pi]) {
+                            // Inside a generic body the struct's parameter is the in-scope parameter of
+                            // the same name (`impl HeapVec<T> { .. HeapVec { .. } }`), the convention the
+                            // specializer already uses. Only outside one is the literal sourceless.
+                            inferred.args[lit_pi] = ty_named(si.type_param_names[lit_pi])
+                        } else if (*c).error_count == lit_err0 {
+                            checker_report_error_at_inplace(c, e.span, 317, 0, 0, 0)
+                            lit_bad = true
+                        }
+                    } else if lit_targ_n > 0 && lit_tf_ty.kind != TypeKind::TyError && !types_equal(inferred.args[lit_pi], lit_tf_ty) {
+                        checker_report_error_at_inplace(c, e.span, 318, 0, 0, 0)
+                        lit_bad = true
+                    }
+                    lit_pi = lit_pi + 1
+                }
+            }
+            if lit_bad {
+                return ty_error()
             }
 
             // Build the TypeEntryList from inferred args, in reverse (finalize 16671-16677).
@@ -13024,7 +13475,7 @@ fn checker_check_closure_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         effect_count: inferred_effect_count,
         is_kernel: false,
         is_epistemic_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
         is_linear_closure: capture_linear,
         linear_capture_count: capture_linear_count,
         epistemic_epsilon: capture_epsilon,
@@ -13250,6 +13701,7 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                         }
                         effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
                         effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                        checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                     }
                 }
                 None => {}
@@ -13258,6 +13710,8 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
             checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
             effective_return_type
+        } else if tb_lookup_type_param(tb_cur_fn_type_params(), base_ty.name).0 {
+            checker_check_bounded_type_param_method_call_inplace(c, e, base_ty)
         } else {
             checker_report_error_at_inplace(c, e.span, 11, 0, 0, 0)
             checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
@@ -13300,6 +13754,7 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                         }
                         effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
                         effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                        checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                     }
                 }
                 None => {}
@@ -15525,6 +15980,7 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
                 }
                 effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
                 effective_return_type = substitute_type_param(direct_sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                checker_check_instantiation_bounds_inplace(c, e.span, direct_sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
             }
         }
         None => {}
@@ -15841,6 +16297,7 @@ fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local
                     }
                     effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
                     effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                    checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                 }
             }
             None => {}
@@ -23845,6 +24302,12 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 302 { print("`break` with a value is only allowed inside `loop`") }
     else if code == 308 { print("the `break` values of this `loop` have different types") }
     else if code == 310 { print("printing a Knowledge value would show its nominal value without its uncertainty and confidence; print a field instead (`k.value`, `k.variance`, `k.confidence`)") }
+    else if code == 315 { print("type argument does not implement a trait bound of the generic function's type parameter") }
+    else if code == 316 { print("no trait bound of this type parameter declares the method") }
+    else if code == 317 { print("a type parameter of this generic struct literal is determined by no field and no turbofish") }
+    else if code == 318 { print("the turbofish of this struct literal has the wrong number of type arguments, or names a type its fields contradict") }
+    else if code == 320 { print("impl target names no declared type (no struct, enum, primitive or type parameter of that name)") }
+    else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
     else if code == 270 { print("`as string` does not convert a number, bool or char to text: no engine formats the value, so the cast is refused") }
@@ -28256,7 +28719,7 @@ impl Checker {
             (self, ty_wide_int(name_wide_int_bits(name), (name.buf[0] as i64) == 105))
         } else {
             // Check if it's a registered unit name (mg, kg, m, s, etc.)
-            let unit_idx = self.units.find(name)
+            let unit_idx = if ast_user_type_visible(name, self.current_module_id) { 0 - 1 } else { self.units.find(name) }
             if unit_idx >= 0 {
                 // Units resolve to f64 with a unit_id annotation
                 (self, ty_with_unit(ty_f64(), unit_idx))
@@ -28407,7 +28870,7 @@ impl Checker {
             effect_count: effect_count,
             is_kernel: false,
             is_epistemic_kernel: false,
-            is_extern: false,
+            is_extern: false, type_params: None,
             is_linear_closure: false,
             linear_capture_count: 0,
             epistemic_epsilon: 0.0 - 1.0,
@@ -30557,7 +31020,7 @@ impl Checker {
                     effect_count: kernel_effect_count,
                     is_kernel: is_kernel_fn,
                     is_epistemic_kernel: has_epistemic_param,
-                    is_extern: (*fd).is_extern,
+                    is_extern: (*fd).is_extern, type_params: (*fd).type_params,
                     is_linear_closure: false,
                     linear_capture_count: 0,
                     epistemic_epsilon: 0.0 - 1.0,
@@ -31558,6 +32021,7 @@ impl Checker {
                 let pair = self.lower_type_expr((*id).target_type)
                 var c = pair.0
                 let impl_ty = pair.1
+                tb_impl_note((*id).trait_name, impl_ty)
                 c.current_impl_type = impl_ty
                 c = c.collect_impl_methods((*id).methods, impl_ty.name)
                 c.current_impl_type = ty_error()
@@ -31607,7 +32071,7 @@ impl Checker {
                     effect_count: fn_effect_count,
                     is_kernel: false,
                     is_epistemic_kernel: false,
-                    is_extern: false,
+                    is_extern: false, type_params: None,
                     is_linear_closure: false,
                     linear_capture_count: 0,
                     epistemic_epsilon: 0.0 - 1.0,
@@ -31879,6 +32343,7 @@ impl Checker {
                 let pair = self.lower_type_expr((*id).target_type)
                 var c = pair.0
                 let impl_ty = pair.1
+                tb_impl_note((*id).trait_name, impl_ty)
                 c.current_impl_type = impl_ty
                 c = c.check_impl_methods((*id).methods)
                 c.current_impl_type = ty_error()
@@ -37543,7 +38008,7 @@ impl Checker {
             effect_count: inferred_effect_count,
             is_kernel: false,
             is_epistemic_kernel: false,
-            is_extern: false,
+            is_extern: false, type_params: None,
             is_linear_closure: capture_linear,
             linear_capture_count: capture_linear_count,
             epistemic_epsilon: capture_epsilon,

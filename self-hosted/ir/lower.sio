@@ -734,7 +734,7 @@ fn tg_def_at(idx: i64) -> FnDef with Mut, Panic, Div {
         body: Block { stmts: None, span: Span { file_id: 0, start: 0, end: 0 } },
         span: Span { file_id: 0, start: 0, end: 0 },
         is_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
     }
     var found = false
     var cur = TG_HEAD
@@ -17285,7 +17285,7 @@ fn fo_sl_empty_def() -> FnDef {
     FnDef {
         name: ir_empty_name(), params: None, return_type: None, effects: None,
         body: Block { stmts: None, span: Span { file_id: 0, start: 0, end: 0 } },
-        span: Span { file_id: 0, start: 0, end: 0 }, is_kernel: false, is_extern: false,
+        span: Span { file_id: 0, start: 0, end: 0 }, is_kernel: false, is_extern: false, type_params: None,
     }
 }
 
@@ -30074,7 +30074,7 @@ impl Lowerer {
             body: Block { stmts: None, span: Span { file_id: 0, start: 0, end: 0 } },
             span: Span { file_id: 0, start: 0, end: 0 },
             is_kernel: false,
-            is_extern: false,
+            is_extern: false, type_params: None,
         }
         var cur = FO_INLINE_HEAD
         while !found {
@@ -37927,6 +37927,24 @@ impl Lowerer {
         // path. Mirrors the array-mask arm's lookup exactly.
         if (*e).kind == ExprKind::ExprIdent {
             return self.lookup_local_tuple_float_mask((*e).name)
+        }
+        // A method call resolves like expr_result_tuple_int_mask_ref and
+        // expr_result_tuple_arr_mask_ref do: the receiver type plus the method
+        // name, mangled the way the impl method was lowered. Without this arm a
+        // method returning a tuple that mixes f64 and integers produced mask 0
+        // here, so the f64 slots of `let (s, n) = p.pair()` took the integer
+        // path and read as 0 (free functions were not affected).
+        if (*e).kind == ExprKind::ExprMethodCall {
+            let recv_type = self.lower_method_recv_type(&(*e).left)
+            if recv_type.len <= 0 { return 0 }
+            let mfn_id = lowerer_lookup_fn_id_by_name_ref(&self, ir_mangle_method_name(recv_type, (*e).name))
+            if mfn_id >= 0 && mfn_id < self.module.fn_count {
+                let mcode = ir_fn_get(&(*self.module), mfn_id as usize).returns_float
+                if mcode >= 1024 {
+                    return mcode - 1024
+                }
+            }
+            return 0
         }
         if (*e).kind != ExprKind::ExprCall {
             return 0
