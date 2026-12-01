@@ -1,0 +1,53 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: MOLECULAR_BRINE_ORACLE_OK
+
+// molecular::brine::br_read_frame and br_widom_frame against the independent
+// long-double C++ reference stdlib/molecular/oracles/brine_widom_oracle.cpp on
+// one frame of 2 m NaCl (TIP4P/2005 + Madrid-2019, 500 waters, 18 Na, 18 Cl;
+// GROMACS production frame, tests/fixtures/molecular/nacl2_frame.gro), 4000
+// insertions with molecular::lj's generator seeded 20261126. The constants
+// below are that program's output, pasted, not values this code produced.
+use molecular::lj::{mol_seed}
+use molecular::brine::*
+use io::sci_print::{print_f64_sci}
+
+fn ae(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+fn rel(a: f64, b: f64) -> f64 { ae(a, b) / ae(b, 0.0) }
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let raw = read_file("tests/fixtures/molecular/nacl2_frame.gro")
+    let b = raw.as_bytes()
+    var x: [f64; 3072] = [0.0; 3072]
+    var ty: [i64; 1024] = [0; 1024]
+    var cnt: [i64; 8] = [0; 8]
+    let (n, l, next, err) = br_read_frame(&b, 0, &!x, &!ty, &!cnt)
+    print("sites "); println(n)
+    if err != 0 { print("FAIL read error "); println(err); return 1 }
+    if n != 536 || cnt[0] != 500 || cnt[3] != 18 || cnt[4] != 18 { print("FAIL counts\n"); return 2 }
+    if ae(l, 24.9454) > 1.0e-12 { print("FAIL box\n"); return 3 }
+    var acc: [f64; 1024] = [0.0; 1024]
+    var g: [f64; 400] = [0.0; 400]
+    mol_seed(20261126)
+    let rc = br_widom_frame(&x, &ty, n, l, 4000, &!acc, &!g)
+    if rc != 0 { print("FAIL widom rc\n"); return 4 }
+    var go = 0.0
+    var gc = 0.0
+    var k: i64 = 0
+    while k < 200 { go = go + g[k as usize]; gc = gc + g[(200 + k) as usize]; k = k + 1 }
+    print("sw    sounio = "); print_f64_sci(acc[1], 15); print("\n")
+    print("sw    oracle = "); print_f64_sci(310642.06743225898, 15); print("\n")
+    // f64 sums of 4000 exponentials against long double, coordinates parsed by two
+    // different decimal readers: agreement to 1e-10 relative.
+    if rel(acc[0], 62091393.696914673) > 1.0e-12 { print("FAIL sV\n"); return 5 }
+    if rel(acc[1], 310642.06743225898) > 1.0e-10 { print("FAIL sw\n"); return 6 }
+    if rel(acc[2], 467.40335179058944) > 1.0e-10 { print("FAIL swr\n"); return 7 }
+    if rel(acc[3], 52557803.213471733) > 1.0e-10 { print("FAIL smO\n"); return 8 }
+    if rel(acc[4], 1876029.6377155606) > 1.0e-10 { print("FAIL smCl\n"); return 9 }
+    if rel(acc[5], 283808.84574406952) > 1.0e-10 { print("FAIL smCat\n"); return 10 }
+    if go != 2451.0 || gc != 87.0 { print("FAIL pair counts\n"); return 11 }
+    if acc[8 + 7 * 120] != 0.0 { print("FAIL overflow bin\n"); return 12 }
+    print("MOLECULAR_BRINE_ORACLE_OK\n")
+    return 0
+}

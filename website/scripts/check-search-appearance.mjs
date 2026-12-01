@@ -1,9 +1,11 @@
 /**
  * English search-appearance gate.
  *
- * Warns when an English page's <title> is longer than 60 characters or its
- * meta description is longer than 155. Warnings do not fail the run.
- * The six pages in src/lib/search-appearance.mjs must match that copy.
+ * An indexable English page fails when its <title> is outside 30–60
+ * characters or its meta description is outside 70–160. A non-indexable
+ * English page still only warns when the title is longer than 60 or the
+ * description is longer than 155. Non-English pages are not length-checked.
+ * Pages listed in src/lib/search-appearance.mjs must match that copy.
  * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
@@ -17,7 +19,7 @@ import path from 'node:path';
 import { chdir } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
-import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE } from '../src/lib/search-appearance.mjs';
+import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
@@ -28,11 +30,25 @@ import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
 // already start there. This command is also run from the repo root.
 const website = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 chdir(website);
-const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname } = await import('../src/lib/seo-locales.mjs');
+const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname, isIndexableUrl } = await import('../src/lib/seo-locales.mjs');
 
 const dist = path.join(website, 'dist');
+const TITLE_MIN = 30;
 const TITLE_MAX = 60;
-const DESCRIPTION_MAX = 155;
+const DESCRIPTION_MIN = 70;
+const DESCRIPTION_MAX = 160;
+const DESCRIPTION_WARN_MAX = 155;
+
+function englishSnippetErrors(title, description) {
+  const found = [];
+  if (title.length < TITLE_MIN || title.length > TITLE_MAX) {
+    found.push(`title ${title.length} outside ${TITLE_MIN}\u2013${TITLE_MAX}: ${title}`);
+  }
+  if (description.length < DESCRIPTION_MIN || description.length > DESCRIPTION_MAX) {
+    found.push(`description ${description.length} outside ${DESCRIPTION_MIN}\u2013${DESCRIPTION_MAX}`);
+  }
+  return found;
+}
 
 function decodeEntity(entity) {
   if (entity === '&amp;') return '&';
@@ -336,6 +352,13 @@ function selfTest() {
   const aligned = 'Uncertainty propagation types in the Sounio language';
   assert.equal(aligned.length >= 50 && aligned.length <= 60, true);
   assert.equal(ENGLISH_SEARCH['/learn/epistemic/'].title, aligned);
+  const ioDescription = 'Console and filesystem I/O, tracked with the IO effect. Console output in public examples belongs under with IO.';
+  assert.deepEqual(
+    englishSnippetErrors('IO \u2014 Sounio', ioDescription),
+    ['title 11 outside 30\u201360: IO \u2014 Sounio'],
+  );
+  assert.deepEqual(englishSnippetErrors('Sounio IO effect: console and filesystem I/O', 'x'.repeat(80)), []);
+  assert.equal(englishSnippetErrors('Sounio IO effect: console and filesystem I/O', 'x'.repeat(69)).some((error) => error.startsWith('description')), true);
 }
 
 function uncertaintyAppearanceErrors(route, html, blocks, page) {
@@ -619,8 +642,14 @@ for await (const file of walk(dist)) {
   englishPages += 1;
   const title = titleOf(html);
   const description = descriptionOf(html);
-  if (title.length > TITLE_MAX) warnings.push(`${route}: title ${title.length} > ${TITLE_MAX}: ${title}`);
-  if (description.length > DESCRIPTION_MAX) warnings.push(`${route}: description ${description.length} > ${DESCRIPTION_MAX}`);
+  const robotsTag = html.match(/<meta\b[^>]*name="robots"[^>]*>/i)?.[0] ?? '';
+  const indexableEnglish = isIndexableUrl(route) && !/noindex/i.test(attr(robotsTag, 'content'));
+  if (indexableEnglish) {
+    for (const problem of englishSnippetErrors(title, description)) errors.push(`${route}: ${problem}`);
+  } else {
+    if (title.length > TITLE_MAX) warnings.push(`${route}: title ${title.length} > ${TITLE_MAX}: ${title}`);
+    if (description.length > DESCRIPTION_WARN_MAX) warnings.push(`${route}: description ${description.length} > ${DESCRIPTION_WARN_MAX}`);
+  }
 
   const expected = ENGLISH_SEARCH[bare];
   if (!expected) continue;
@@ -648,11 +677,14 @@ for await (const file of walk(dist)) {
     }
   }
     const article = articles[0];
-    if (article) {
+    // Learn pages derive the TechArticle headline from the document title.
+    // Other English pages keep a headline taken from the visible title.
+    if (article && bare.startsWith('/learn/')) {
       const isSelfHostedPage = bare === '/learn/compiler/self-hosted/';
       const isEffectsPage = bare === '/learn/effects/';
       const isEffectCheckerPage = bare === '/learn/compiler/effect-system/';
       const isUncertaintyPage = bare === '/learn/epistemic/uncertainty/';
+      const isUnitsPage = bare === '/learn/language/units-and-uncertainty/';
       const headline = isSelfHostedPage
         ? SELF_HOSTED_PAGE.h1
         : isEffectsPage
@@ -661,7 +693,9 @@ for await (const file of walk(dist)) {
             ? EFFECT_CHECKER_PAGE.h1
             : isUncertaintyPage
               ? UNCERTAINTY_EN.h1
-              : expected.title;
+              : isUnitsPage
+                ? UNITS_PAGE.h1
+                : expected.title;
       if (article.headline !== headline) errors.push(`${route}: TechArticle headline does not match ${JSON.stringify(headline)}`);
       if (article.description !== expected.description) errors.push(`${route}: TechArticle description does not match the meta description`);
       if (article.inLanguage !== 'en') errors.push(`${route}: TechArticle inLanguage`);
@@ -780,6 +814,43 @@ for await (const file of walk(dist)) {
   }
   if (bare === '/learn/epistemic/uncertainty/') {
     for (const error of uncertaintyAppearanceErrors(route, html, blocks, UNCERTAINTY_EN)) errors.push(error);
+  }
+  if (bare === '/learn/language/units-and-uncertainty/') {
+    if (headings[0] !== UNITS_PAGE.h1) {
+      errors.push(`${route}: H1 is ${JSON.stringify(headings[0])}, expected ${JSON.stringify(UNITS_PAGE.h1)}`);
+    }
+    const lede = firstParagraphAfterH1(html);
+    if (lede !== UNITS_PAGE.lede) errors.push(`${route}: first paragraph after H1 does not match the answer`);
+    const visible = visibleProse(html);
+    if (!visible.includes('Status: Sounio 3.0 (pre-release).')) {
+      errors.push(`${route}: status line is missing`);
+    }
+    for (const href of [
+      UNITS_PAGE.fsharpDoc,
+      UNITS_PAGE.numbatDoc,
+      UNITS_PAGE.frinkDoc,
+      UNITS_PAGE.apsiUnitsDoc,
+      UNITS_PAGE.apsiUncertaintyDoc,
+      UNITS_PAGE.unitsReference,
+      UNITS_PAGE.toolsCompared,
+      '/learn/epistemic/sounio-vs-mp-units-vs-physure/',
+    ]) {
+      if (!html.includes(`href="${href}"`)) errors.push(`${route}: missing link ${href}`);
+    }
+    for (const token of ['tests/run-pass/gum_correlated.sio', 'error[E041]', 'tests/compile-fail/diagnostic_e041_unit_meaning.sio', 'check: OK']) {
+      if (!visible.includes(token)) errors.push(`${route}: missing witness ${token}`);
+    }
+    if (/\bonly\b/i.test(visible) || /the only language/i.test(visible) || /first language/i.test(visible)) {
+      errors.push(`${route}: uniqueness claim in the visible text`);
+    }
+    const versionHit = html.match(/v0\.80|v0\.99|v0\.100|v1\.0/);
+    if (versionHit) errors.push(`${route}: compiler version ${versionHit[0]} appears in the HTML`);
+    if (/\bphysician\b|\bPhD\b|\bDr\.|\bMD\b|honorificPrefix/.test(html)) {
+      errors.push(`${route}: forbidden credential or honorificPrefix in the HTML`);
+    }
+    if (article?.headline === expected.title) {
+      errors.push(`${route}: TechArticle headline repeats the search title`);
+    }
   }
   if (bare === '/') {
     const app = software[0];
