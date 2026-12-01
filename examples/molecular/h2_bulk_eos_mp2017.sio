@@ -1,0 +1,226 @@
+//@ run-pass
+//@ requires: madaros
+//@ requires: slow
+//@ timeout: 14400
+//@ expect-stdout: H2_BULK_EOS_MP2017_DONE
+// examples/molecular/h2_bulk_eos_mp2017.sio
+//
+// Bulk H2 by canonical Monte Carlo with Widom insertion: the pressure and the
+// chemical potential of one-site H2, reproducing section 3.1 of
+//   N. I. Papadimitriou, I. N. Tsimpanogiannis, I. G. Economou, A. K. Stubos,
+//   "Storage of H2 in clathrate hydrates: evaluation of different force-fields
+//   used in Monte Carlo simulations", Mol. Phys. 115 (2017) 1274-1285,
+//   doi:10.1080/00268976.2016.1277590 (Figs. 1 and 2, Feynman-Hibbs curves).
+//
+// MODEL (the paper's Table 3): H2 as one Lennard-Jones site whose parameters
+// already carry the Feynman-Hibbs correction at each temperature,
+//   200 K: sigma 3.0110 A, eps 0.2896 kJ/mol
+//   250 K: sigma 3.0013 A, eps 0.2922 kJ/mol
+//   300 K: sigma 2.9945 A, eps 0.2940 kJ/mol
+// cutoff 15 A (paper section 2.4). Differences from the paper, stated: the
+// standard long-range tail is added to the pressure and to the Widom energy
+// (the paper does not say; below 0.5 % of P at 500 MPa); our box is 30.6 A at
+// fixed side with N set by the density (the paper keeps 500 molecules and
+// sizes the box). Pressure from the virial, chemical potential from Widom:
+// with m the Widom mean, the activity is z = (N+1)/(V m) (molecular::lj), the
+// fugacity is f = kT z, mu_ex = kT ln(z / rho), and the total chemical potential
+// of the quantum ideal-gas convention is mu = kT ln(z Lambda^3).
+//
+// ONE TEMPERATURE PER BUILD: TIDX below (0, 1, 2 = 200, 250, 300 K); the job
+// that runs this file builds it three times.
+//
+// PREDICTIONS (written 2026-12-01 before the first run; digitised from the
+// paper's PDF at 300 dpi, reading error about 0.03 in z, 3 MPa in P and
+// 0.4 kJ/mol in mu):
+//   E1  z(P) of this model, interpolated at the paper's Feynman-Hibbs points,
+//       within max(0.05, 2 %) of every point (same model, same method; MC error
+//       and the tail term are well below that):
+//         200 K: (100, 1.95) (200, 2.88) (270, 3.45) (335, 4.03) (405, 4.58) (478, 5.12)
+//         250 K: (100, 1.80) (200, 2.52) (268, 2.98) (335, 3.43) (405, 3.87) (475, 4.30)
+//         300 K: (100, 1.65) (200, 2.28) (268, 2.67) (335, 3.04) (402, 3.40) (475, 3.78)
+//   E2  The quantity plotted in the paper's Fig. 2 as "excess chemical
+//       potential" is the TOTAL chemical potential kT ln(z Lambda^3) (it goes to
+//       -14..-23 kJ/mol as P -> 0, which an excess cannot). Our total mu matches
+//       the dashed Feynman-Hibbs curves within 0.6 kJ/mol at
+//         200 K: (100, -4.5) (300, 0.6) (500, 3.9)
+//         250 K: (100, -6.5) (300, -1.5) (500, 1.6)
+//         300 K: (100, -9.5) (300, -3.9) (500, -0.5)
+//       and our mu_ex does NOT (it is positive above ~50 MPa).
+//   E3  At 200 K, the state whose fugacity is 300 MPa (the f used by
+//       examples/molecular/h2_sii_gcmc.sio and h2_sii_epistemic.sio, reported
+//       there as "300 MPa") has a pressure between 95 and 125 MPa.
+
+use molecular::lj::*
+use math::pure::{ln, sqrt, exp}
+
+fn tidx() -> i64 { 0 }
+
+fn ae(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+fn temp_k(t: i64) -> f64 { if t == 0 { 200.0 } else if t == 1 { 250.0 } else { 300.0 } }
+fn sigma_a(t: i64) -> f64 { if t == 0 { 3.0110 } else if t == 1 { 3.0013 } else { 2.9945 } }
+fn eps_kjmol(t: i64) -> f64 { if t == 0 { 0.2896 } else if t == 1 { 0.2922 } else { 0.2940 } }
+
+fn r_gas() -> f64 { 8.314462618 }
+fn k_b() -> f64 { 1.380649e-23 }
+fn n_avo() -> f64 { 6.02214076e23 }
+fn h_planck() -> f64 { 6.62607015e-34 }
+
+fn n_of(k: i64) -> i64 {
+    if k == 0 { 25 } else if k == 1 { 60 } else if k == 2 { 120 } else if k == 3 { 200 }
+    else if k == 4 { 300 } else if k == 5 { 420 } else if k == 6 { 560 } else if k == 7 { 720 }
+    else if k == 8 { 880 } else { 1000 }
+}
+
+// One canonical run: mean reduced pressure and the Widom mean.
+fn run_state(seed: i64, n: i64, ls: f64, rcs: f64, ts: f64, equil: i64, prod: i64,
+             every: i64, trials: i64, pos: &![f64; 3072]) -> (f64, f64) with Mut, Div, Panic {
+    mol_seed(seed)
+    let beta = 1.0 / ts
+    let v = ls * ls * ls
+    let rho = (n as f64) / v
+    var delta = 0.25 + 0.5 * (1.0 - rho / 0.9)
+    if delta < 0.15 { delta = 0.15 }
+    let _k = mol_init_grid(pos, n, ls)
+    var s: i64 = 0
+    while s < equil {
+        let (_d, _a) = mol_sweep_nvt(pos, n, ls, rcs, beta, delta)
+        s = s + 1
+    }
+    var sp = 0.0
+    var sw = 0.0
+    var np: i64 = 0
+    var nw: i64 = 0
+    s = 0
+    while s < prod {
+        let (_d, _a) = mol_sweep_nvt(pos, n, ls, rcs, beta, delta)
+        if s % every == 0 {
+            let (_u, w) = mol_total_energy_virial(pos, n, ls, rcs)
+            sp = sp + rho * ts + w / (3.0 * v) + lj_tail_pressure(rho, rcs)
+            np = np + 1
+            sw = sw + mol_widom_sum(pos, n, ls, rcs, beta, trials)
+            nw = nw + trials
+        }
+        s = s + 1
+    }
+    (sp / (np as f64), sw / (nw as f64))
+}
+
+// Linear interpolation of ys at x over xs (increasing), k points.
+fn interp(xs: &[f64; 16], ys: &[f64; 16], k: i64, x: f64) -> f64 with Mut, Div, Panic {
+    if x <= xs[0] { return ys[0] }
+    var i: i64 = 1
+    while i < k {
+        if x <= xs[i as usize] {
+            let x0 = xs[(i - 1) as usize]
+            let x1 = xs[i as usize]
+            let t = (x - x0) / (x1 - x0)
+            return ys[(i - 1) as usize] + t * (ys[i as usize] - ys[(i - 1) as usize])
+        }
+        i = i + 1
+    }
+    ys[(k - 1) as usize]
+}
+
+fn check_z(pv: &[f64; 16], zv: &[f64; 16], k: i64, p: f64, zp: f64) -> i64 with IO, Mut, Div, Panic {
+    let zm = interp(pv, zv, k, p)
+    var tol = 0.02 * zp
+    if tol < 0.05 { tol = 0.05 }
+    print("  E1 P = "); print(p); print(" MPa  paper z = "); print(zp); print("  ours = "); print(zm)
+    if ae(zm, zp) <= tol { println("  HOLDS"); return 1 }
+    println("  FAILS")
+    0
+}
+
+fn check_mu(pv: &[f64; 16], mv: &[f64; 16], k: i64, p: f64, mp: f64) -> i64 with IO, Mut, Div, Panic {
+    let mm = interp(pv, mv, k, p)
+    print("  E2 P = "); print(p); print(" MPa  paper mu = "); print(mp); print("  ours (total) = "); print(mm)
+    if ae(mm, mp) <= 0.6 { println("  HOLDS"); return 1 }
+    println("  FAILS")
+    0
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let t = tidx()
+    let tk = temp_k(t)
+    let sig = sigma_a(t)
+    let epsk = eps_kjmol(t) * 1000.0 / r_gas()
+    let ts = tk / epsk
+    let sig_m = sig * 1.0e-10
+    let punit = epsk * k_b() / (sig_m * sig_m * sig_m) / 1.0e6
+    let l_a = 30.6
+    let ls = l_a / sig
+    let rcs = 15.0 / sig
+    let m_h2 = 2.01588e-3 / n_avo()
+    let lam = h_planck() / sqrt(2.0 * 3.14159265358979323846 * m_h2 * k_b() * tk)
+    let ln_lam3 = 3.0 * ln(lam / sig_m)
+    let rt = r_gas() * tk / 1000.0
+    var pos: [f64; 3072] = [0.0; 3072]
+    var pv: [f64; 16] = [0.0; 16]
+    var zv: [f64; 16] = [0.0; 16]
+    var mtot: [f64; 16] = [0.0; 16]
+    var mex: [f64; 16] = [0.0; 16]
+    var lnf: [f64; 16] = [0.0; 16]
+    let kst: i64 = 10
+    print("H2 bulk, Feynman-Hibbs one-site (Mol. Phys. 2017 Table 3), T = "); println(tk)
+    println("  N  rho(1/A^3)  P(MPa)  z  mu_ex(kJ/mol)  mu_total(kJ/mol)  f(MPa)")
+    var k: i64 = 0
+    while k < kst {
+        let n = n_of(k)
+        let v = ls * ls * ls
+        let rho = (n as f64) / v
+        var psum = 0.0
+        var lzsum = 0.0
+        var r: i64 = 0
+        while r < 2 {
+            let (ps, wm) = run_state(9100 + 31 * k + 7 * r + 1000 * t, n, ls, rcs, ts, 800, 2400, 8, 1000, &!pos)
+            psum = psum + ps
+            lzsum = lzsum + mol_ln_activity(n, ls, wm)
+            r = r + 1
+        }
+        let ps = psum / 2.0
+        let lz = lzsum / 2.0
+        let p = ps * punit
+        let z = ps / (rho * ts)
+        let mu_ex = rt * (lz - ln(rho))
+        let mu_t = rt * (lz + ln_lam3)
+        let ff = ts * punit * exp(lz)
+        pv[k as usize] = p
+        zv[k as usize] = z
+        mex[k as usize] = mu_ex
+        mtot[k as usize] = mu_t
+        lnf[k as usize] = ln(ff)
+        print("  "); print(n); print("  "); print(rho / (sig * sig * sig)); print("  "); print(p); print("  "); print(z)
+        print("  "); print(mu_ex); print("  "); print(mu_t); print("  "); println(ff)
+        k = k + 1
+    }
+    var held: i64 = 0
+    var asked: i64 = 0
+    if t == 0 {
+        held = held + check_z(&pv, &zv, kst, 100.0, 1.95) + check_z(&pv, &zv, kst, 200.0, 2.88) + check_z(&pv, &zv, kst, 270.0, 3.45)
+            + check_z(&pv, &zv, kst, 335.0, 4.03) + check_z(&pv, &zv, kst, 405.0, 4.58) + check_z(&pv, &zv, kst, 478.0, 5.12)
+        held = held + check_mu(&pv, &mtot, kst, 100.0, 0.0 - 4.5) + check_mu(&pv, &mtot, kst, 300.0, 0.6) + check_mu(&pv, &mtot, kst, 500.0, 3.9)
+        asked = 9
+        // E3: pressure at f = 300 MPa, by interpolating P over ln f
+        let pf = interp(&lnf, &pv, kst, ln(300.0))
+        print("  E3 pressure at f = 300 MPa: "); print(pf); print(" MPa")
+        asked = asked + 1
+        if pf >= 95.0 && pf <= 125.0 { println("  HOLDS"); held = held + 1 } else { println("  FAILS") }
+    } else if t == 1 {
+        held = held + check_z(&pv, &zv, kst, 100.0, 1.80) + check_z(&pv, &zv, kst, 200.0, 2.52) + check_z(&pv, &zv, kst, 268.0, 2.98)
+            + check_z(&pv, &zv, kst, 335.0, 3.43) + check_z(&pv, &zv, kst, 405.0, 3.87) + check_z(&pv, &zv, kst, 475.0, 4.30)
+        held = held + check_mu(&pv, &mtot, kst, 100.0, 0.0 - 6.5) + check_mu(&pv, &mtot, kst, 300.0, 0.0 - 1.5) + check_mu(&pv, &mtot, kst, 500.0, 1.6)
+        asked = 9
+    } else {
+        held = held + check_z(&pv, &zv, kst, 100.0, 1.65) + check_z(&pv, &zv, kst, 200.0, 2.28) + check_z(&pv, &zv, kst, 268.0, 2.67)
+            + check_z(&pv, &zv, kst, 335.0, 3.04) + check_z(&pv, &zv, kst, 402.0, 3.40) + check_z(&pv, &zv, kst, 475.0, 3.78)
+        held = held + check_mu(&pv, &mtot, kst, 100.0, 0.0 - 9.5) + check_mu(&pv, &mtot, kst, 300.0, 0.0 - 3.9) + check_mu(&pv, &mtot, kst, 500.0, 0.0 - 0.5)
+        asked = 9
+    }
+    // E2, second half: mu_ex is not the plotted quantity (positive at 300 MPa)
+    let mex300 = interp(&pv, &mex, kst, 300.0)
+    print("  E2b mu_ex at 300 MPa (should not match the figure): "); println(mex300)
+    print("predictions held: "); print(held); print(" of "); println(asked)
+    println("H2_BULK_EOS_MP2017_DONE")
+    0
+}
