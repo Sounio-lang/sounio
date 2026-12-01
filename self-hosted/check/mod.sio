@@ -12,7 +12,7 @@ use ir::ir::*
 use parser::ast::*
 use check::check::*
 use check::defs::*
-use check::specializer::{spec_item_module_lookup, spec_item_module_populated}
+use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_take_dropped_templates}
 use check::types::{TypeEntry, TypeEntryList, TypeKind}
 use check::ontology_side_table_cache::{
     ontology_side_table_cache_disjoint_verdict,
@@ -502,7 +502,36 @@ pub fn check_items_verdict_boot4_with_module_path(items: Option<Box<ItemList>>, 
     if check_items_ontology_verdict(items) != 0 {
         return 1
     }
+    if check_dropped_generic_templates(items, module_path) != 0 {
+        return 1
+    }
     0
+}
+
+// ADR check-generic-then-specialize, S2. The specializer drops a generic fn
+// that nothing instantiates, so its body was never type-checked: an ill-typed
+// body was accepted until the first caller instantiated it. Check those bodies
+// here, once, with their type parameters as named types, in a fresh Checker
+// that also collects the program's items so every name they use resolves.
+// Returns 1 when a body has a type error (the diagnostics are already printed),
+// 0 otherwise. The item list that lowering sees is not touched.
+pub fn check_dropped_generic_templates(items: Option<Box<ItemList>>, module_path: AstPath) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let parked = spec_take_dropped_templates()
+    match parked {
+        None => { return 0 }
+        Some(_) => {}
+    }
+    let checker_ptr = check_mod_alloc_checker()
+    checker_init_in_place(checker_ptr)
+    (*checker_ptr).current_module = module_path
+    e035_note_module(module_path)
+    (*checker_ptr).crate_root = module_path
+    checker_collect_items_mut(checker_ptr, items)
+    checker_collect_items_mut(checker_ptr, parked)
+    let had_error = checker_check_items_inner_store_return_had_error_mut(checker_ptr, parked)
+    let bad = had_error == 1 || checker_had_error_scalar(checker_ptr) == 1
+    heap_free(checker_ptr as i64)
+    if bad { 1 } else { 0 }
 }
 
 // Wraps one Item in a singleton ItemList so it can be fed through
@@ -711,7 +740,79 @@ pub fn check_items_verdict_boot4_with_module_map(items: Option<Box<ItemList>>, m
     if check_items_ontology_verdict(items) != 0 {
         return 1
     }
+    if check_dropped_generic_templates_with_module_map(items, module_path, programs, program_count) != 0 {
+        return 1
+    }
     0
+}
+
+// S2, multi-module twin of check_dropped_generic_templates: the templates the
+// specializer dropped from the merged list are checked in the module that
+// declared them, with the same per-item module stamping as the verdict above.
+// Only the parked bodies are checked; the program's items are collected so
+// every name the bodies use resolves.
+fn check_mod_stamp_owner(c: *mut Checker, it: Item, module_path: AstPath, programs: &! [Program; 256], program_count: i64) with Mut, Panic, Div, Alloc, IO {
+    let owner = check_mod_item_module_owner(it)
+    (*c).current_module_id = owner
+    if owner >= 0 && owner < program_count {
+        (*c).current_module = (*programs)[owner as usize].module_path
+        e035_note_module((*programs)[owner as usize].module_path)
+    } else {
+        (*c).current_module = module_path
+        e035_note_module(module_path)
+    }
+}
+
+fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>, module_path: AstPath, programs: &! [Program; 256], program_count: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let parked = spec_take_dropped_templates()
+    match parked {
+        None => { return 0 }
+        Some(_) => {}
+    }
+    let checker_ptr = check_mod_alloc_checker()
+    checker_init_in_place(checker_ptr)
+    (*checker_ptr).current_module = module_path
+    e035_note_module(module_path)
+    (*checker_ptr).crate_root = module_path
+    checker_collect_runtime_builtins_once_mut(checker_ptr)
+    var cur = items
+    while true {
+        match cur {
+            Some(list) => {
+                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
+                checker_collect_item_only_mut(checker_ptr, (*list).head)
+                cur = (*list).tail
+            }
+            None => break
+        }
+    }
+    var pc = parked
+    while true {
+        match pc {
+            Some(list) => {
+                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
+                checker_collect_item_only_mut(checker_ptr, (*list).head)
+                pc = (*list).tail
+            }
+            None => break
+        }
+    }
+    (*checker_ptr).ontology_items = items
+    var chk = parked
+    while true {
+        match chk {
+            Some(list) => {
+                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
+                checker_check_items_mut(checker_ptr, check_mod_singleton_item_list((*list).head))
+                chk = (*list).tail
+            }
+            None => break
+        }
+    }
+    checker_flush_unemitted_type_errors_mut(checker_ptr)
+    let bad = checker_had_error_scalar(checker_ptr) == 1
+    heap_free(checker_ptr as i64)
+    if bad { 1 } else { 0 }
 }
 
 // Multi-module typecheck verdict: load all programs into a single checker so
