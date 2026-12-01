@@ -806,6 +806,9 @@ lean_lib «SounioDischargeTrichotomy» where
 -- bit-identity (det_agree), non-forgeability (no_forge), and necessity of
 -- the implicit-flow rule. Mathlib-free, no `sorry`, no custom axioms.
 @[default_target]
+lean_lib «SounioForceFieldComplex» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 
