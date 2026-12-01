@@ -1,0 +1,1 @@
+A compiler pull request no longer waits for its gen2 fixed-point receipt before CI runs its tests. A compiler state with no receipt passes Fast Checks as PENDING, and the gen2 fixed-point job runs once on main for each batch of merged compiler changes; a receipt that exists must still be valid.
