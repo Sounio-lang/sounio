@@ -75,6 +75,12 @@ check_errors 1 $T/mm_main.sio '^error\[E001\].*mm_helper::broken '
 compile_run 0 $T/mm_valid_main.sio GBC_MM_VALID_RAN
 compile_run 1 $T/mm_valid_main.sio GBC_MM_VALID_RAN
 
+# An instantiation that replaces a generic callee by its concrete clone must not
+# make an unused generic body calling that callee look ill-typed.
+compile_run 0 $T/instantiated_struct.sio GBC_INSTANTIATED_STRUCT_RAN
+compile_run 1 $T/instantiated_struct.sio GBC_INSTANTIATED_STRUCT_RAN
+check_errors 1 $T/instantiated_struct.sio none
+
 # Ontology: a subclass value passed to a parent-class parameter inside an
 # unused generic body is valid (ontology declarations stay visible).
 check_errors 1 $T/onto_bridge.sio none

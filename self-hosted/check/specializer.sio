@@ -139,6 +139,10 @@ struct SpecItemsStage { items: Option<Box<ItemList>> }
 // SpecItemsStage, 0 when none) so the checker can still check their bodies.
 // The returned item list is unchanged, so lowering never sees them.
 var SPEC_DROPPED_TEMPLATES: i64 = 0
+// The specializer's INPUT list (a *mut SpecItemsStage), parked with the
+// templates: their bodies are checked against the generic signatures, not
+// against the concrete clones that replaced single-instance templates.
+var SPEC_DROPPED_SOURCE: i64 = 0
 var SPEC_FN_INST_PTRS: [i64; 1024] = [0; 1024]
 var SPEC_FN_INST_COUNT: i64 = 0
 var SPEC_FN_MULTI: bool = false
@@ -311,6 +315,7 @@ fn spec_reset_state() with Mut {
     SPEC_TB_COUNT = 0
     SPEC_BOUND_UNSATISFIED = false
     SPEC_DROPPED_TEMPLATES = 0
+    SPEC_DROPPED_SOURCE = 0
 }
 
 // True when this pass poisoned a template whose instantiations cannot survive
@@ -4306,6 +4311,7 @@ pub fn specialize_generics_multi(items: Option<Box<ItemList>>, programs: &! [Pro
     // per-module programs, which still hold the templates. Nothing to hand over.
     if spec_mono_marker_count() == 0 {
         SPEC_DROPPED_TEMPLATES = 0
+        SPEC_DROPPED_SOURCE = 0
     }
     out
 }
@@ -4362,6 +4368,9 @@ fn spec_park_dropped_template(it: Item) with Mut, Panic, Div, Alloc {
 // growing its frame overflowed the default 8 MiB stack on the circ28_* tests
 // (main itself faults there at 7 MiB).
 fn spec_park_dropped_templates(items: Option<Box<ItemList>>) with Mut, Panic, Div, Alloc {
+    let src = heap_alloc(4096) as *mut SpecItemsStage
+    (*src).items = items
+    SPEC_DROPPED_SOURCE = src as i64
     var cur = items
     var done = false
     while !done {
@@ -4391,6 +4400,16 @@ pub fn spec_take_dropped_templates() -> Option<Box<ItemList>> with Mut, Panic, D
     }
     let p = SPEC_DROPPED_TEMPLATES as *mut SpecItemsStage
     SPEC_DROPPED_TEMPLATES = 0
+    (*p).items
+}
+
+// The unspecialized item list the parked templates came from (None when
+// nothing is parked). Read it before spec_take_dropped_templates.
+pub fn spec_dropped_templates_source() -> Option<Box<ItemList>> with Mut, Panic, Div {
+    if SPEC_DROPPED_SOURCE == 0 || SPEC_DROPPED_TEMPLATES == 0 {
+        return None
+    }
+    let p = SPEC_DROPPED_SOURCE as *mut SpecItemsStage
     (*p).items
 }
 
