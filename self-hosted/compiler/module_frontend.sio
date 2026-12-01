@@ -3039,7 +3039,7 @@ fn ir_module_promote_canonical_into_stub_slots(module: &! IrModule) -> bool with
 // returns_float=1 and stamp IR_FLOAT_REG_MARKER_FLAG on call sites. Otherwise
 // bare float intrinsics look correct under print_f64/f64_to_bits (integer ABI
 // on bits) but subsequent f64 arithmetic cvtsi2sd's the bit pattern.
-fn ir_module_ensure_builtin_call_targets(module: &! IrModule) with Mut, Div, Panic {
+fn ir_module_ensure_builtin_call_targets(module: &! IrModule) with Mut, Div, Panic, Alloc {
     var fi: i64 = 0
     while fi < (*module).fn_count {
         // A14: whole-function copy/writeback — do not reintroduce IrInstr by-value.
@@ -3096,6 +3096,11 @@ fn ir_module_ensure_builtin_call_targets(module: &! IrModule) with Mut, Div, Pan
                             if native_v2_builtin_returns_float(bid) {
                                 stub.returns_float = 1
                             }
+                            // The stub is an append: grow the table first. Without it
+                            // a stub at a 512 boundary (12800 when #3773 grew Madaros)
+                            // was dropped, fn_count still advanced, and the call was
+                            // bound to a nameless ud2 slot.
+                            ir_fn_pool_ensure(&(*module), (*module).fn_count)
                             ir_fn_set(&! (*module), (*module).fn_count as usize, stub)
                             target = (*module).fn_count
                             (*module).fn_count = (*module).fn_count + 1
@@ -3143,7 +3148,7 @@ fn ir_module_ensure_builtin_call_targets(module: &! IrModule) with Mut, Div, Pan
 // Finalize merged multi-mod call targets in place. Memory wall P0: take &! IrModule
 // only — never copy full IrModule through promote/compact/ensure/resolve chain.
 // A14 invariant preserved: rebinds use whole-function writeback (not IrInstr by-value).
-fn ir_module_finalize_merged_calls(module: &! IrModule) -> bool with Mut, Div, Panic, IO {
+fn ir_module_finalize_merged_calls(module: &! IrModule) -> bool with Mut, Div, Panic, IO, Alloc {
     ir_module_resolve_named_calls(module)
     // Promote before compaction so import stubs at low fn_id gain bodies while
     // seed main still references those indices. Ambiguous Type_method fill
@@ -5354,6 +5359,7 @@ fn module_frontend_lower_source_file_summary(path: string, module_index: i64, tr
             var func = ir_empty_function()
             func.name = module_frontend_source_fn_name(data, module_frontend_source_fn_name_start(data, i, size), size)
             func = module_frontend_lower_source_fn_body(path, data, i, size, func)
+            ir_fn_pool_ensure(&module, module.fn_count)
             ir_fn_set(&! module, module.fn_count as usize, func)
             module.fn_count = module.fn_count + 1
         }

@@ -6265,9 +6265,18 @@ pub fn ir_fn_region(m: &IrModule, i: i64) -> IrInstrRegion with Mut, Panic, Div 
 }
 
 // Growth is explicit so ordinary updates retain their pre-existing effect set.
+// A write into a chunk nobody grew is latched, never dropped: an append whose
+// caller forgot ir_fn_pool_ensure used to vanish while fn_count still advanced,
+// leaving a nameless, bodiless slot that every later call resolved to. That is
+// how #3773's gen2 died with SIGILL: Madaros crossed 12800 functions (25 * 512),
+// the trailing `str_slice.3` builtin stub landed in unallocated chunk 25, and the
+// str_slice call in module_frontend_path_directory_slice reached a ud2 stub.
 pub fn ir_fn_set(m: &! IrModule, i: i64, f: IrFunction) with Mut, Panic, Div {
     let chunk = ir_fn_table_chunk_at((*m).functions, i)
-    if chunk == (0 as *mut IrFunctionChunk) { return }
+    if chunk == (0 as *mut IrFunctionChunk) {
+        ir_fn_table_latch((*m).functions, IR_FN_TABLE_ERR_INDEX, i)
+        return
+    }
     (*chunk).entries[(i % 512) as usize] = f
 }
 
