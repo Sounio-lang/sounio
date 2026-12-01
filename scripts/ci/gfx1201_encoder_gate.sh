@@ -29,9 +29,16 @@ if (( selftest )); then
 fi
 
 g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$W/twin" "$D/encode_twin.cpp"
-if ! "$SOUC" "$SIO" "$W/enc.elf" >"$W/souc.log" 2>&1; then
+# The verb form selects Madaros; the positional `souc SRC OUT` form would route to
+# the lean_single bootstrap engine (bin/souc), which is not the production compiler.
+if ! SOUNIO_SOUC_ENGINE=madaros "$SOUC" compile "$SIO" -o "$W/enc.elf" >"$W/souc.log" 2>&1; then
   tail -20 "$W/souc.log" >&2
   echo "FAIL: Madaros could not compile the gfx1201 emitter" >&2
+  exit 1
+fi
+if ! grep -q '^Madaros v' "$W/souc.log"; then
+  tail -20 "$W/souc.log" >&2
+  echo "FAIL: the gfx1201 emitter was not compiled by Madaros" >&2
   exit 1
 fi
 chmod +x "$W/enc.elf"

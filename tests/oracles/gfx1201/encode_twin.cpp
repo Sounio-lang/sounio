@@ -79,6 +79,8 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
     need(9);
     if (!src_ok(f[4]) || !src_ok(f[5]) || !src_ok(f[6])) throw std::runtime_error("source code");
     std::vector<u32> w(2, 0);
+    // OPSEL must be 0: llvm-mc -mcpu=gfx1201 admits no op_sel on these f32 opcodes.
+    if (f[2] != 0) throw std::runtime_error("opsel must be 0");
     put(w, {0, 8}, f[0]); put(w, {8, 3}, f[1]); put(w, {11, 4}, f[2]); put(w, {15, 1}, f[3]);
     put(w, {16, 10}, kVop3.at(op)); put(w, {26, 6}, 0b110101);
     put(w, {32, 9}, f[4]); put(w, {41, 9}, f[5]); put(w, {50, 9}, f[6]);
@@ -89,6 +91,8 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
     need(8);
     std::vector<u32> w(3, 0);
     put(w, {0, 7}, f[3]); put(w, {14, 8}, kGlobal.at(op)); put(w, {24, 8}, 0b11101110);
+    // SVE must be 0: it is a SCRATCH field; llvm-mc admits no sve on GLOBAL.
+    if (f[4] != 0) throw std::runtime_error("sve must be 0");
     put(w, {32, 8}, f[0]); put(w, {49, 1}, f[4]); put(w, {50, 2}, f[5]); put(w, {52, 3}, f[6]);
     put(w, {55, 8}, f[2]); put(w, {64, 8}, f[1]); put(w, {72, 24}, f[7]);
     return w;
@@ -112,7 +116,12 @@ int main(int argc, char** argv) {
       if (col.size() != 4) throw std::runtime_error("columns");
       std::vector<u64> f;
       std::stringstream fs(col[3]);
-      for (u64 v; fs >> v;) f.push_back(v);
+      for (std::string tok; fs >> tok;) {
+        // Whole-token decimal only: "5junk", "-1", "" and overflow are refused.
+        if (tok.empty() || tok.size() > 18 || tok.find_first_not_of("0123456789") != std::string::npos)
+          throw std::runtime_error("field token '" + tok + "'");
+        f.push_back(std::stoull(tok));
+      }
       auto w = encode(col[1], col[2], f);
       for (std::size_t i = 0; i < w.size(); ++i) std::printf(i ? " %08X" : "%08X", w[i]);
       std::printf("\n");

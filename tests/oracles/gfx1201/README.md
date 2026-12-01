@@ -19,12 +19,20 @@ the oracles. The silicon run of the witness kernel is the final arbiter.
 Files:
 
 - `corpus.tsv` — 29 instructions, `asm<TAB>format<TAB>opcode<TAB>fields`; every
-  field of the subset is nonzero in at least one line.
+  field the subset admits is nonzero in at least one line. VOP3 `OPSEL` and
+  GLOBAL `SVE` are not admitted (they must be 0): llvm-mc for gfx1201 accepts
+  neither `op_sel` on these f32 opcodes nor `sve` on GLOBAL, so no oracle could
+  check a nonzero value.
 - `expected_llvm20.txt` — the words llvm-mc emits for the asm column (one line
   per instruction, little-endian dwords as 8 hex digits).
-- `negative.tsv` — 12 lines every implementation must refuse: out-of-range
-  fields, unknown opcodes, wrong arity, literal constants, DPP markers, reserved
-  and aperture source codes.
+- `negative.tsv` — 17 lines every implementation must refuse: out-of-range
+  fields, malformed or oversized field tokens, extra tokens, unknown opcodes,
+  wrong arity, literal constants, DPP markers, reserved and aperture source
+  codes, and nonzero `OPSEL` / `SVE`.
+
+The emitter is compiled with `souc compile … -o …` and the gate checks the log
+names Madaros: the positional `souc SRC OUT` form routes to the lean_single
+bootstrap engine, which is not the production compiler.
 
 `scripts/ci/gfx1201_encoder_gate.sh` holds the Sounio emitter and the twin to
 `expected_llvm20.txt` and to the refusals; `--selftest` reverts the emitter's

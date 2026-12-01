@@ -137,18 +137,20 @@ inductive Instr where
   deriving Repr, DecidableEq
 
 /-- Every field fits its bit range, and every source operand is a code a
-    single-instruction encoding may carry (`srcOk`). -/
+    single-instruction encoding may carry (`srcOk`). VOP3 `OPSEL` and GLOBAL `SVE`
+    must be 0: `llvm-mc -mcpu=gfx1201` accepts neither on these opcodes, so no
+    oracle could check a nonzero value; the subset does not admit one. -/
 def Instr.WF : Instr → Prop
   | .sopp _ simm16 => simm16 < 65536
   | .smem _ sdata sbase scope th ioffset soffset =>
       sdata < 128 ∧ sbase < 64 ∧ scope < 4 ∧ th < 4 ∧ ioffset < 16777216 ∧ soffset < 128
   | .vop2 _ vdst src0 vsrc1 => vdst < 256 ∧ src0 < 512 ∧ srcOk src0 = true ∧ vsrc1 < 256
   | .vop3 _ vdst abs opsel clamp src0 src1 src2 omod neg =>
-      vdst < 256 ∧ abs < 8 ∧ opsel < 16 ∧ clamp < 2 ∧ src0 < 512 ∧ src1 < 512 ∧
+      vdst < 256 ∧ abs < 8 ∧ opsel = 0 ∧ clamp < 2 ∧ src0 < 512 ∧ src1 < 512 ∧
       src2 < 512 ∧ omod < 4 ∧ neg < 8 ∧
       srcOk src0 = true ∧ srcOk src1 = true ∧ srcOk src2 = true
   | .vglobal _ vdst vaddr vsrc saddr sve scope th ioffset =>
-      vdst < 256 ∧ vaddr < 256 ∧ vsrc < 256 ∧ saddr < 128 ∧ sve < 2 ∧ scope < 4 ∧
+      vdst < 256 ∧ vaddr < 256 ∧ vsrc < 256 ∧ saddr < 128 ∧ sve = 0 ∧ scope < 4 ∧
       th < 8 ∧ ioffset < 16777216
 
 /-! ## Encoder -/
@@ -357,10 +359,10 @@ theorem decode_encode (i : Instr) (hi : i.WF) (rest : List UInt32) :
     exact rt_vop2 op vdst src0 vsrc1 h1 h2 h4 rest
   | vop3 op vdst abs opsel clamp src0 src1 src2 omod neg =>
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, _, _, _⟩ := hi
-    exact rt_vop3 op vdst abs opsel clamp src0 src1 src2 omod neg h1 h2 h3 h4 h5 h6 h7 h8 h9 rest
+    exact rt_vop3 op vdst abs opsel clamp src0 src1 src2 omod neg h1 h2 (by omega) h4 h5 h6 h7 h8 h9 rest
   | vglobal op vdst vaddr vsrc saddr sve scope th ioffset =>
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := hi
-    exact rt_global op vdst vaddr vsrc saddr sve scope th ioffset h1 h2 h3 h4 h5 h6 h7 h8 rest
+    exact rt_global op vdst vaddr vsrc saddr sve scope th ioffset h1 h2 h3 h4 (by omega) h6 h7 h8 rest
 
 /-- Encoding is injective on well-formed instructions (a corollary of the round trip). -/
 theorem encode_injective (i j : Instr) (hi : i.WF) (hj : j.WF) (h : encode i = encode j) :
@@ -470,7 +472,7 @@ theorem witness_roundtrip : disassemble 20 (assemble witness) = some witness :=
 
 /-! ## Oracle corpus
 
-29 instructions, every field of the subset nonzero somewhere, generated from
+29 instructions, every field the subset admits nonzero somewhere, generated from
 `tests/oracles/gfx1201/corpus.tsv`. The expected words are the bytes LLVM 20
 `llvm-mc -mcpu=gfx1201` emits (`tests/oracles/gfx1201/expected_llvm20.txt`); the
 C++23 twin and the Sounio emitter are held to the same file by
@@ -523,5 +525,7 @@ theorem oracle_corpus_words : assemble oracleCorpus =
 example : ¬ (Instr.vop2 .addF32 1 255 3).WF := by simp [Instr.WF, srcOk]
 example : ¬ (Instr.vop3 .fmaF32 1 0 0 0 257 254 259 0 0).WF := by simp [Instr.WF, srcOk]
 example : ¬ (Instr.vop2 .addF32 1 233 3).WF := by simp [Instr.WF, srcOk]
+example : ¬ (Instr.vop3 .fmaF32 5 0 1 0 257 258 259 0 0).WF := by simp [Instr.WF, srcOk]
+example : ¬ (Instr.vglobal .loadB32 1 2 0 4 1 0 0 0).WF := by simp [Instr.WF]
 
 end Det.Gfx1201
