@@ -18401,6 +18401,42 @@ fn checker_unobserved_cast_allowed(src: TypeEntry, dst: TypeEntry, observe: bool
     true
 }
 
+// Raw (ADR draft 2026-12-01). Which cast forms make or reinterpret a raw capability:
+// 0 none; 1 non-pointer -> raw pointer (the literal 0, null, is exempt); 2 raw pointer
+// or reference -> integer; 3 raw pointer -> raw pointer of another pointee.
+fn raw_cast_form(src_ty: TypeEntry, target_ty: TypeEntry, operand_is_zero: bool) -> i64 with Mut, Panic, Div {
+    if target_ty.kind == TypeKind::TyRawPtr {
+        if src_ty.kind != TypeKind::TyRawPtr {
+            if operand_is_zero { return 0 }
+            return 1
+        }
+        match src_ty.inner {
+            Some(si) => {
+                match target_ty.inner {
+                    Some(ti) => {
+                        if types_equal(*si, *ti) { return 0 }
+                        return 3
+                    }
+                    None => { return 3 }
+                }
+            }
+            None => { return 3 }
+        }
+    }
+    if (src_ty.kind == TypeKind::TyRawPtr || src_ty.kind == TypeKind::TyRef || src_ty.kind == TypeKind::TyRefMut)
+        && is_integer_type(target_ty) {
+        return 2
+    }
+    0
+}
+
+fn raw_cast_operand_is_zero(e: Expr) -> bool {
+    match e.left {
+        Some(l) => (*l).kind == ExprKind::ExprIntLit && (*l).int_val == 0,
+        None => false
+    }
+}
+
 // *mut ExprCast — transcription of check_cast_expr: operand via the spine, target type via
 // the *mut type-lowering, epistemic + unit-dimension checks in place.
 fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -18408,6 +18444,10 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     match e.cast_type {
         Some(ty) => {
             let target_ty = checker_lower_type_expr_mut(c, *ty)
+            let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+            if raw_form > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 30) {
+                checker_report_warning_at_inplace(c, e.span, 9030 + raw_form, 0, 0, 0)
+            }
             if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                 && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id((*c).current_effects, (*c).current_effect_count, 13)) {
                 checker_report_error_at_inplace(c, e.span, 36, 0, 0, 0)
@@ -37790,6 +37830,10 @@ impl Checker {
                 let ty_pair = c.lower_type_expr(*ty)
                 c = ty_pair.0
                 let target_ty = ty_pair.1
+                let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+                if raw_form > 0 && !has_effect_id(c.current_effects, c.current_effect_count, 30) {
+                    c = c.report_warning_at(e.span, 9030 + raw_form, 0, 0, 0)
+                }
                 if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                     && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id(c.current_effects, c.current_effect_count, 13)) {
                     c = c.report_error_at(e.span, 36, 0, 0, 0)
