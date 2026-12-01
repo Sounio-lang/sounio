@@ -106,12 +106,18 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
 
 int main(int argc, char** argv) {
   if (argc != 2) { std::fprintf(stderr, "usage: encode_twin corpus.tsv\n"); return 2; }
-  std::ifstream in(argv[1]);
-  // Same refusal set as the emitter: missing path, not a regular file, no read
-  // permission, or an empty file (an empty corpus encodes nothing).
+  // Same refusal set as the emitter: missing path, not a regular file (a FIFO
+  // or device is checked before opening, since opening a FIFO with no writer
+  // blocks), an empty file (an empty corpus encodes nothing), or no read
+  // permission (the open fails).
   std::error_code ec;
-  if (!std::filesystem::is_regular_file(argv[1], ec) || !in ||
+  if (!std::filesystem::is_regular_file(argv[1], ec) || ec ||
       std::filesystem::file_size(argv[1], ec) == 0 || ec) {
+    std::fprintf(stderr, "encode_twin: cannot read %s\n", argv[1]);
+    return 2;
+  }
+  std::ifstream in(argv[1]);
+  if (!in) {
     std::fprintf(stderr, "encode_twin: cannot read %s\n", argv[1]);
     return 2;
   }
