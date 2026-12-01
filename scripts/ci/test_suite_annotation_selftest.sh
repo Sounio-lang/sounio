@@ -31,9 +31,9 @@ bash -n "$HARNESS_CASE"
 if grep -nE '\[\[ "\$line" =~ "//@ expect-stdout-contains:\\ ' "$HARNESS" >/dev/null; then
     fail "expect-stdout-contains extraction uses quoted =~ (vacuous-regex shape)"
 fi
-grep -Fq 'expect-stdout-contains: "*' "$HARNESS_CASE" \
+grep -Fq 'expect-stdout-contains: "*' "$HARNESS" \
     || fail "harness does not prefix-match //@ expect-stdout-contains:"
-grep -Fq 'unknown annotation:' "$HARNESS_CASE" \
+grep -Fq 'unknown annotation:' "$HARNESS" \
     || fail "harness does not fail closed on unknown expect-* keys"
 
 TMP="$(mktemp -d /tmp/sounio-ann-selftest.XXXXXX)"
@@ -45,6 +45,30 @@ run_list() {
     # known-failure manifest (that path is junit + no filter only, but be explicit).
     SOUNIO_TEST_KNOWN_FAILURES_FILE="" \
         bash "$HARNESS" --test-list "$list" --jobs 1 --verbose
+}
+
+run_job_probe() {
+    local expected="$1" log="$2"
+    shift 2
+    local -a env_args=() harness_args=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do
+        env_args+=("$1")
+        shift
+    done
+    if [[ "${1:-}" == "--" ]]; then
+        shift
+        harness_args=("$@")
+    fi
+    expect_rc 0 "$log" env \
+        SOUNIO_TEST_KNOWN_FAILURES_FILE="" \
+        SOUNIO_TEST_CPU_COUNT=8 \
+        SOUNIO_TEST_JOBS= \
+        SOUNIO_TEST_SOUC_BIN="$TMP/mock-souc" \
+        "${env_args[@]}" \
+        CI=1 \
+        bash "$HARNESS" --test-list "$TMP/list_jobs.txt" "${harness_args[@]}"
+    grep -Fxq "Parallel jobs: $expected" "$log" \
+        || fail "expected Parallel jobs: $expected; got $(grep -F 'Parallel jobs:' "$log" | tail -1)"
 }
 
 # Like run_list, but loads the given scratch manifest instead of disabling it --
@@ -69,6 +93,42 @@ expect_rc() {
         fail "expected exit $want, got $rc"
     }
 }
+
+# --- 0. CI job scaling follows CPU and memory, remains capped and honors overrides ---
+cat > "$TMP/mock-souc" <<'MOCK'
+#!/usr/bin/env bash
+case "$1" in
+    run) echo 'Hello, Sounio!' ;;
+    check) echo 'check: OK' ;;
+esac
+MOCK
+chmod +x "$TMP/mock-souc"
+printf '%s\n' "$HELLO" > "$TMP/list_jobs.txt"
+run_job_probe 1 "$TMP/jobs_low_memory.log" \
+    SOUNIO_TEST_CPU_COUNT=4 \
+    SOUNIO_TEST_JOBS=4 \
+    SOUNIO_TEST_MEMORY_BYTES=$((2 * 1024 * 1024 * 1024))
+run_job_probe 4 "$TMP/jobs_low_cpu.log" \
+    SOUNIO_TEST_CPU_COUNT=2 \
+    SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024))
+run_job_probe 8 "$TMP/jobs_four_cpu.log" \
+    SOUNIO_TEST_CPU_COUNT=4 \
+    SOUNIO_TEST_JOBS=4 \
+    SOUNIO_TEST_MEMORY_BYTES=$((16 * 1024 * 1024 * 1024))
+run_job_probe 4 "$TMP/jobs_implicit_default.log" \
+    SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024))
+run_job_probe 8 "$TMP/jobs_default_cap.log" \
+    SOUNIO_TEST_CPU_COUNT=32 \
+    SOUNIO_TEST_MEMORY_BYTES=$((64 * 1024 * 1024 * 1024))
+run_job_probe 2 "$TMP/jobs_cap.log" \
+    SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024)) \
+    SOUNIO_TEST_JOBS_CAP=2
+run_job_probe 3 "$TMP/jobs_dynamic_disabled.log" \
+    SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024)) \
+    SOUNIO_TEST_JOBS_DYNAMIC=0 -- --jobs 3
+run_job_probe 12 "$TMP/jobs_explicit_high.log" \
+    SOUNIO_TEST_MEMORY_BYTES=$((8 * 1024 * 1024 * 1024)) \
+    SOUNIO_TEST_JOBS_CAP=2 -- --jobs 12
 
 # --- 1. Live contains: hello prints "Hello, Sounio!" ---
 cp "$HELLO" "$TMP/hello_contains.sio"
@@ -195,14 +255,14 @@ grep -Fq "requires: vendor-material but no .args sidecar" "$TMP/vendor_nosidecar
 
 # --- 10. CI job scaling is bounded and reversible ---
 printf '%s\n' "$HELLO" > "$TMP/list_ci_jobs.txt"
-CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CI_CPUS=4 SOUNIO_TEST_CI_MEM_KB=4194304 SOUNIO_TEST_JOBS_CAP=2 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" --jobs 1 >"$TMP/ci-capped.log" 2>&1
+CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=4 SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=2 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" --jobs 1 >"$TMP/ci-capped.log" 2>&1
 grep -Fq 'Parallel jobs: 2' "$TMP/ci-capped.log" \
     || fail "CI job cap was not applied"
 CI=true SOUNIO_TEST_JOBS_DYNAMIC=0 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" --jobs 1 >"$TMP/ci-fixed.log" 2>&1
 grep -Fq 'Parallel jobs: 1' "$TMP/ci-fixed.log" \
     || fail "dynamic job opt-out did not restore exact --jobs"
 # An implicit host-CPU default must still obey the memory bound.
-CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CI_CPUS=16 SOUNIO_TEST_CI_MEM_KB=2097152 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" >"$TMP/ci-implicit.log" 2>&1
+env -u SOUNIO_TEST_JOBS -u SOUNIO_TEST_JOBS_CAP CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=16 SOUNIO_TEST_MEMORY_BYTES=8589934592 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" >"$TMP/ci-implicit.log" 2>&1
 grep -Fq 'Parallel jobs: 4' "$TMP/ci-implicit.log" \
     || fail "implicit job count bypassed the memory bound"
 

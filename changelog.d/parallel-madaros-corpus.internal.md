@@ -1,0 +1,1 @@
+CI runs the Madaros regression corpus across eight runners and checks for a completed knowledge-runtime failure before starting the post-merge self-compile. Stdlib tests also cover additional comparison, hexadecimal encoding and geometry cases.

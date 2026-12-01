@@ -6,6 +6,21 @@ const distDir = path.join(root, 'dist');
 
 const localeSet = new Set(['pt', 'el', 'zh', 'ja', 'es', 'zh-hk']);
 
+// Vercel serves vercel.json routes before the filesystem, so a legacy path
+// whose route answers 308 never reaches its meta-refresh stub in dist/.
+const vercelRoutes = JSON.parse(await readFile(path.join(root, 'vercel.json'), 'utf8')).routes ?? [];
+
+function vercelLocationFor(webPath) {
+  for (const route of vercelRoutes) {
+    const match = webPath.match(new RegExp(route.src));
+    if (!match) continue;
+    const location = route.headers?.Location;
+    if (!location) return null;
+    return { status: route.status, location: location.replace(/\$(\d)/g, (_, n) => match[Number(n)] ?? '') };
+  }
+  return null;
+}
+
 function normalizeWebPathFromFile(relFile) {
   const clean = relFile.split(path.sep).join('/');
   if (clean.endsWith('/index.html')) {
@@ -55,6 +70,10 @@ function mapLegacyPathToTarget(webPath) {
       map: () => '/about/roadmap',
     },
     {
+      test: /^\/platform$/,
+      map: () => '/language',
+    },
+    {
       test: /^\/changelog$/,
       map: () => '/releases',
     },
@@ -63,7 +82,9 @@ function mapLegacyPathToTarget(webPath) {
   for (const matcher of matchers) {
     const match = basePath.match(matcher.test);
     if (!match) continue;
-    return `${localePrefix}${matcher.map(match)}`;
+    const target = `${localePrefix}${matcher.map(match)}`;
+    if (target === '/' || target.endsWith('/')) return target;
+    return `${target}/`;
   }
 
   return null;
@@ -93,6 +114,11 @@ async function run() {
     const webPath = normalizeWebPathFromFile(rel);
     if (!webPath) continue;
 
+    if (/^\/(?:(?:pt|el|zh-hk|zh|ja|es)\/)?showcases\/[^/]+$/.test(webPath)) {
+      errors.push(`showcase meta-refresh stub must not be built: ${webPath}`);
+      continue;
+    }
+
     const expected = mapLegacyPathToTarget(webPath);
     if (!expected) continue;
 
@@ -106,6 +132,17 @@ async function run() {
 
     if (html.includes(`url=${webPath}`)) {
       errors.push(`Redirect loop detected at ${webPath}`);
+    }
+
+    // The legacy path, with and without its trailing slash, must get one
+    // 308 hop from vercel.json to the same target as the stub.
+    for (const requestPath of [`${webPath}/`, webPath]) {
+      const route = vercelLocationFor(requestPath);
+      if (!route || route.status !== 308 || route.location !== expected) {
+        errors.push(
+          `vercel.json does not 308 ${requestPath} to ${expected} (got ${route ? `${route.status} ${route.location}` : 'no redirect'})`,
+        );
+      }
     }
   }
 

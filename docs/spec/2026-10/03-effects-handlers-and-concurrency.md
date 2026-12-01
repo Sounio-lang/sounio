@@ -174,16 +174,20 @@ stale relative to `checker_emit_e246` and the current negative fixtures.
 **`EFF-005` — `source-observed`.** Unresolved names recognized by
 `effect_name_is_held` are deliberately exempted from that unknown-name
 diagnostic and contribute no identity. Its current transition spellings are
-`Mod`, `Compute`, `Foo`, `Exp`, `Log`, `NomeQueNaoExiste`, `Choice`, `Counter`,
-`Fetch`, `Fail`, `NoSuchEffectX`, and `Sampling`. This is a compatibility valve,
-not a definition of those effects. Built-in or already registered user names
-are resolved before the held-name test.
+`Mod`, `Compute`, `Exp`, `Log`, `Choice`, `Counter`, `Fetch`, `Fail`, and
+`Sampling`. This is a compatibility valve, not a definition of those effects.
+Built-in or already registered user names are resolved before the held-name
+test. `Foo`, `NomeQueNaoExiste` and `NoSuchEffectX` were removed from the
+valve on 2026-11-22 (founder decision): they were refusal witnesses, and
+holding them kept the witnesses silent. They now draw E246 face 0;
+`tests/compile-fail/effect_unknown_name_witness_unheld.sio` pins that.
 
 The distinction matters for tests: a program declaring `with Choice` can
 appear to enforce a user effect while its annotation is actually dropped if
-the user registry was not populated. `tests/effects/archaeology/nosuch_drop.sio`
-and `mod_pass.sio` expose historical compatibility behavior. They must not be
-used to infer that arbitrary invented names are legal. The held set's
+the user registry was not populated. `tests/effects/archaeology/mod_pass.sio`
+exposes historical compatibility behavior; `nosuch_drop.sio` did until
+2026-11-22 and is now refused with E246. Neither may be used to infer that
+arbitrary invented names are legal. The held set's
 retirement and the intended interpretation of each name remain decisions.
 
 ### 2.5 Annotation syntax and payloads
@@ -781,17 +785,12 @@ These are record/state APIs, not an automatically installed runtime for
 E2E fixtures need execution and interpretation at this library scope.
 
 **`ASYNC-012` — `library-contract`.**
-`stdlib/async/channel.sio` supplies `AsyncChannelState` and an ordinary
-64-word ring buffer. `channel_ring_push` leaves a full buffer unchanged;
-`channel_ring_pop` leaves an empty buffer unchanged; `channel_ring_peek`
-returns zero for an empty buffer. They do not suspend a producer or receiver.
-
-`stdlib/sync/channel.sio::IntChannel` is a separate 1024-word ring API.
+`stdlib/sync/channel.sio::IntChannel` is a 1024-word ring API.
 Its send operation returns false when full or closed; receive returns zero
 when empty, which is indistinguishable from a stored zero without another
 state check. Closing prevents further send and does not itself erase queued
-values. Neither API's ordinary field accesses supply atomic synchronization
-or a cross-thread memory model. Their capacity constants are separate from
+values. Its ordinary field accesses do not supply atomic synchronization
+or a cross-thread memory model. Its capacity constant is separate from
 the pipe interface in `ASYNC-009`.
 
 ### 6.5 Claims that the fixtures do not establish
