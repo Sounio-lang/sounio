@@ -806,5 +806,14 @@ lean_lib «SounioDischargeTrichotomy» where
 -- bit-identity (det_agree), non-forgeability (no_forge), and necessity of
 -- the implicit-flow rule. Mathlib-free, no `sorry`, no custom axioms.
 @[default_target]
+lean_lib «SounioForceFieldComplex» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
+
+-- Differential checker for Det.Binary32 against silicon vectors
+-- (tests/oracles/binary32_det). Run by scripts/ci/binary32_det_silicon_gate.sh.
+lean_exe «det-binary32-check» where
+  srcDir := "det"
+  root := `Det.Binary32Check
