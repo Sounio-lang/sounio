@@ -254,16 +254,14 @@ grep -Fq "requires: vendor-material but no .args sidecar" "$TMP/vendor_nosidecar
     || fail "vendor-material test without a sidecar did not fail"
 
 # --- 10. CI job scaling is bounded and reversible ---
-printf '%s\n' "$HELLO" > "$TMP/list_ci_jobs.txt"
-CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=4 SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=2 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" --jobs 1 >"$TMP/ci-capped.log" 2>&1
-grep -Fq 'Parallel jobs: 2' "$TMP/ci-capped.log" \
-    || fail "CI job cap was not applied"
-CI=true SOUNIO_TEST_JOBS_DYNAMIC=0 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" --jobs 1 >"$TMP/ci-fixed.log" 2>&1
-grep -Fq 'Parallel jobs: 1' "$TMP/ci-fixed.log" \
-    || fail "dynamic job opt-out did not restore exact --jobs"
+run_job_probe 2 "$TMP/ci-capped.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=4 \
+    SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=2 -- --jobs 1
+run_job_probe 1 "$TMP/ci-fixed.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=0 -- --jobs 1
 # An implicit host-CPU default must still obey the memory bound.
-env -u SOUNIO_TEST_JOBS -u SOUNIO_TEST_JOBS_CAP CI=true SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=16 SOUNIO_TEST_MEMORY_BYTES=8589934592 bash "$HARNESS" --test-list "$TMP/list_ci_jobs.txt" >"$TMP/ci-implicit.log" 2>&1
-grep -Fq 'Parallel jobs: 4' "$TMP/ci-implicit.log" \
-    || fail "implicit job count bypassed the memory bound"
+run_job_probe 4 "$TMP/ci-implicit.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=16 \
+    SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=8
 
 echo "TEST_SUITE_ANNOTATION_SELFTEST_PASS"
