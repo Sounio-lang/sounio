@@ -25,10 +25,11 @@ Files:
   check a nonzero value.
 - `expected_llvm20.txt` — the words llvm-mc emits for the asm column (one line
   per instruction, little-endian dwords as 8 hex digits).
-- `negative.tsv` — 17 lines every implementation must refuse: out-of-range
+- `negative.tsv` — 18 lines every implementation must refuse (exit 1): out-of-range
   fields, malformed or oversized field tokens, extra tokens, unknown opcodes,
-  wrong arity, literal constants, DPP markers, reserved and aperture source
-  codes, and nonzero `OPSEL` / `SVE`.
+  wrong arity, a trailing tab, literal constants, DPP markers, reserved and aperture source
+  codes, and nonzero `OPSEL` / `SVE`. An unreadable input (missing path or
+  directory) is exit 2 in both encoders, and the positive corpus must exit 0.
 
 The emitter is compiled with `souc compile … -o …` and the gate checks the log
 names Madaros: the positional `souc SRC OUT` form routes to the lean_single

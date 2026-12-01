@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <filesystem>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -105,6 +106,7 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
 int main(int argc, char** argv) {
   if (argc != 2) { std::fprintf(stderr, "usage: encode_twin corpus.tsv\n"); return 2; }
   std::ifstream in(argv[1]);
+  if (!std::filesystem::is_regular_file(argv[1]) || !in) { std::fprintf(stderr, "encode_twin: cannot read %s\n", argv[1]); return 2; }
   std::string line;
   int bad = 0;
   while (std::getline(in, line)) {
@@ -113,7 +115,8 @@ int main(int argc, char** argv) {
     std::stringstream ss(line);
     for (std::string c; std::getline(ss, c, '\t');) col.push_back(c);
     try {
-      if (col.size() != 4) throw std::runtime_error("columns");
+      // getline drops an empty token after a final tab; count that column too.
+      if (col.size() != 4 || line.back() == '\t') throw std::runtime_error("columns");
       std::vector<u64> f;
       std::stringstream fs(col[3]);
       for (std::string tok; fs >> tok;) {

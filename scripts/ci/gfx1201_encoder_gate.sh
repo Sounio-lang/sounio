@@ -44,8 +44,27 @@ fi
 chmod +x "$W/enc.elf"
 
 fail=0
-"$W/twin" "$D/corpus.tsv" >"$W/twin.txt" || true
-"$W/enc.elf" "$D/corpus.tsv" >"$W/sio.txt" || true
+hard=0
+# Both encoders must exit 0 on the positive corpus: words printed before a
+# nonzero exit do not count as a successful encoding (also in --selftest).
+rt=0; rs=0
+"$W/twin" "$D/corpus.tsv" >"$W/twin.txt" || rt=$?
+"$W/enc.elf" "$D/corpus.tsv" >"$W/sio.txt" || rs=$?
+if [[ $rt -ne 0 || $rs -ne 0 ]]; then
+  echo "FAIL: positive corpus did not exit 0 (twin=$rt sio=$rs)" >&2
+  hard=1
+fi
+# An unreadable input (missing path, directory) is an I/O failure, exit 2,
+# never a successful empty encoding.
+for bad_in in "$W/does-not-exist.tsv" "$W"; do
+  mt=0; ms=0
+  "$W/twin" "$bad_in" >/dev/null 2>&1 || mt=$?
+  "$W/enc.elf" "$bad_in" >/dev/null 2>&1 || ms=$?
+  if [[ $mt -ne 2 || $ms -ne 2 ]]; then
+    echo "FAIL: unreadable input $bad_in not refused with exit 2 (twin=$mt sio=$ms)" >&2
+    hard=1
+  fi
+done
 for who in twin sio; do
   if ! cmp -s "$W/$who.txt" "$D/expected_llvm20.txt"; then
     echo "FAIL: $who words differ from the llvm-mc oracle:" >&2
@@ -71,6 +90,8 @@ while IFS= read -r line; do
   fi
 done <"$D/negative.tsv"
 
+# Runtime and I/O failures fail the gate in every mode, --selftest included.
+if (( hard )); then exit 1; fi
 n=$(wc -l <"$D/expected_llvm20.txt")
 if (( selftest )); then
   if (( fail )); then
