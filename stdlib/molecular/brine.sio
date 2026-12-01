@@ -26,11 +26,14 @@
 // directly, never as U - U_t (that difference cancels catastrophically on
 // overlaps).
 //
-// PARAMETERS come from molecular::forcefield: the solute-site pairs are the
-// Lorentz-Berthelot rule that the solute model declares, built from diagonals
-// that carry their sources (TIP4P/2005, Madrid-2019, Madrid-2019-Extended,
-// Blazquez-Bourg-Vega 2024, Buch). A site type whose pair with the solute no
-// source fixes stops the insertion with error 8 instead of being mixed.
+// PARAMETERS come from a molecular::forcefield_models::System, the only form
+// br_widom_frame accepts. A System is built only by model_X().system(), so every
+// solute-site pair used here lies inside one set of types that a source declares
+// (Madrid-2019, Madrid-2019-Extended or Blazquez-Bourg-Vega 2024, with TIP4P/2005
+// and the project's Buch H2 convention); no program can hand this function
+// parameters assembled from two models. A site type outside the System's set
+// (its pair with the solute answers how = -1) stops the insertion with error 8
+// instead of being mixed.
 //
 // OUTPUT, the format of the project's C++ program h2_shell5 so the same
 // aggregators read both: SYSTEM, TOTAL (sums of V, of V e^{-beta U}, of the
@@ -45,7 +48,8 @@ module molecular::brine
 
 use math::pure::{exp, sqrt}
 use molecular::lj::{mol_uniform}
-use molecular::forcefield::{ff_pair_angstrom, ff_h2}
+use molecular::forcefield::{ff_h2}
+use molecular::forcefield_models::{System, system_pair_angstrom}
 
 // ============================================================================
 // 0. CONSTANTS, SITE TYPES AND CAPACITIES
@@ -241,9 +245,11 @@ fn br_round(v: f64) -> f64 {
 // V e^{-beta U_{-t}} for t = O_w, Cl, cation, [6] insertions, [7] frames; then
 // for bin i (0..=120) at 8 + 7 i: count, sum V, sum w, sum w_rep, sum w_{-O},
 // sum w_{-Cl}, sum w_{-cat}. g holds the cation-O_w counts in [0, 200) and the
-// cation-Cl counts in [200, 400). Returns 0, 7 if L < 2 rc, or 8 if
-// molecular::forcefield refuses the pair of the solute with a site type present.
-pub fn br_widom_frame(x: &[f64; 3072], ty: &[i64; 1024], n: i64, l: f64, nins: i64,
+// cation-Cl counts in [200, 400). Returns 0, 7 if L < 2 rc, or 8 if a site type
+// is outside 0..br_ntypes() or, present in the frame, has no pair with the
+// solute inside the System's set. Every refusal happens before anything is
+// accumulated.
+pub fn br_widom_frame(sys: &System, x: &[f64; 3072], ty: &[i64; 1024], n: i64, l: f64, nins: i64,
                       acc: &![f64; 1024], g: &![f64; 400]) -> i64 with Mut, Div, Panic {
     let rc = br_rc()
     if l < 2.0 * rc { return 7 }
@@ -258,9 +264,14 @@ pub fn br_widom_frame(x: &[f64; 3072], ty: &[i64; 1024], n: i64, l: f64, nins: i
     var ct: [f64; 16] = [0.0; 16]
     var t: i64 = 0
     var j: i64 = 0
-    while j < n { ct[ty[j as usize] as usize] = ct[ty[j as usize] as usize] + 1.0; j = j + 1 }
+    while j < n {
+        let tj = ty[j as usize]
+        if tj < 0 || tj >= br_ntypes() { return 8 }
+        ct[tj as usize] = ct[tj as usize] + 1.0
+        j = j + 1
+    }
     while t < br_ntypes() {
-        let (sp_, ep_, src_, how_) = ff_pair_angstrom(ff_h2(), t)
+        let (sp_, ep_, src_, how_) = system_pair_angstrom(sys, ff_h2(), t)
         if how_ < 0 && ct[t as usize] > 0.0 { return 8 }
         sg[t as usize] = sp_
         ep[t as usize] = ep_

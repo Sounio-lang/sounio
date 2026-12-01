@@ -13,6 +13,7 @@
 use math::pure::{ln}
 use molecular::lj::{mol_seed}
 use molecular::brine::*
+use molecular::forcefield_models::*
 use io::sci_print::{print_f64_sci}
 
 fn name_of(t: i64) -> i64 with IO {
@@ -76,6 +77,9 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     var acc: [f64; 1024] = [0.0; 1024]
     var g: [f64; 400] = [0.0; 400]
     var off: i64 = 0
+    // The System of the trajectory, set from the first frame (see below).
+    var sys = model_madrid2019_h2().system()
+    var mask0: i64 = 0
     var nfr: i64 = 0
     var cat_type: i64 = 0 - 1
     while off < total {
@@ -97,8 +101,25 @@ fn main() -> i32 with IO, Mut, Div, Panic {
                 k = k + 1
             }
         }
-        let rc = br_widom_frame(&x, &ty, n, l, nins, &!acc, &!g)
-        if rc != 0 { print("FAIL: L < 2 rc\n"); return 3 }
+        // The model is chosen once, from the first frame: the first declared set that
+        // holds every site type of that frame plus the solute (H2, type 11), whatever
+        // their order. Every later frame must have the same set of site types (a
+        // CaCl2 frame followed by an SrCl2 frame has the same counts but not the same
+        // model); and br_widom_frame refuses (8) any site type outside the System.
+        var mask: i64 = 1 << 11
+        var q: i64 = 0
+        while q < n { mask = mask | (1 << ty[q as usize]); q = q + 1 }
+        if nfr == 0 {
+            let (s0, covered) = system_covering(mask)
+            if !covered { print("FAIL: no declared model holds every site type of this frame\n"); return 3 }
+            sys = s0
+            mask0 = mask
+        } else {
+            if mask != mask0 { print("FAIL: site types changed between frames\n"); return 3 }
+        }
+        let rc = br_widom_frame(&sys, &x, &ty, n, l, nins, &!acc, &!g)
+        if rc == 7 { print("FAIL: L < 2 rc\n"); return 3 }
+        if rc != 0 { print("FAIL: a site type has no pair with H2 in the model (8)\n"); return 3 }
         nfr = nfr + 1
         off = next
     }
