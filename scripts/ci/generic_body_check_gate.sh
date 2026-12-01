@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# S2 (ADR draft "check generics before specializing them"): with
+# SOUNIO_CHECK_GENERIC_BODIES=1 the bodies of generic fns that nothing
+# instantiates are type-checked, in the single-module lane, the specialized
+# multi-module lane and the ontology side-table-cache verdict; with it unset
+# the compiler behaves as before. Fixtures: tests/generic_body_check/.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+export SOUNIO_STDLIB_PATH="$ROOT/stdlib"
+unset SOUNIO_SOUC_ENGINE SOUNIO_CHECK_GENERIC_BODIES || true
+SOUC="${SOUC:-$ROOT/bin/souc}"
+T=tests/generic_body_check
+OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
+fail() { echo "FAIL: $*"; exit 1; }
+
+echo "== generic_body_check_gate =="
+
+# compile_run <gate 0|1> <src> <sentinel>: compiles, runs, sentinel printed.
+compile_run() {
+  local g="$1" src="$2" sentinel="$3" name; name="$(basename "$src" .sio).g$1"
+  if ! SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" compile "$src" -o "$OUT/$name.elf" >"$OUT/$name.log" 2>&1; then
+    tail -30 "$OUT/$name.log"; fail "gate=$g: $src was refused"
+  fi
+  chmod +x "$OUT/$name.elf"
+  "$OUT/$name.elf" >"$OUT/$name.run" 2>&1 || { cat "$OUT/$name.run"; fail "gate=$g: $src did not run"; }
+  grep -qF "$sentinel" "$OUT/$name.run" || { cat "$OUT/$name.run"; fail "gate=$g: $src lost $sentinel"; }
+}
+
+# refused <gate> <src> <pattern...>: compile refused, each pattern in the log.
+refused() {
+  local g="$1" src="$2"; shift 2
+  local name; name="$(basename "$src" .sio).refused.g$g"
+  local rc=0
+  SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" compile "$src" -o "$OUT/$name.elf" >"$OUT/$name.log" 2>&1 || rc=$?
+  if [[ $rc -eq 0 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: $src was accepted"; fi
+  # A signal exit is a crash, not a refusal: it cannot witness a diagnostic.
+  if [[ $rc -ge 128 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: $src crashed (rc=$rc)"; fi
+  local p
+  for p in "$@"; do
+    grep -qE "$p" "$OUT/$name.log" || { tail -30 "$OUT/$name.log"; fail "gate=$g: $src refused without /$p/"; }
+  done
+}
+
+# check_errors <gate> <src> <expect: none|pattern>: `souc check`. none: exit 0 and no
+# diagnostic. pattern: a non-signal failure exit and the diagnostic in the output.
+check_errors() {
+  local g="$1" src="$2" want="$3" name rc=0; name="$(basename "$src" .sio).check.g$1"
+  SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" check "$src" >"$OUT/$name.log" 2>&1 || rc=$?
+  if [[ "$want" == none ]]; then
+    if [[ $rc -ne 0 ]] || grep -qE '^error\[' "$OUT/$name.log"; then
+      tail -30 "$OUT/$name.log"; fail "gate=$g: check $src failed (rc=$rc)"
+    fi
+  else
+    if [[ $rc -eq 0 || $rc -ge 128 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: check $src exited rc=$rc"; fi
+    grep -qE "$want" "$OUT/$name.log" || { tail -30 "$OUT/$name.log"; fail "gate=$g: check $src missed /$want/"; }
+  fi
+}
+
+# Single module. `souc compile` already refuses this body (its lane checks the
+# unspecialized program); `souc check` accepted it, so check and compile
+# disagreed. With the gate, check reports it too.
+refused 0 $T/unused_broken.sio '^error\[E001\].*::broken '
+refused 1 $T/unused_broken.sio '^error\[E001\].*::broken ' '^error\[E008\].*::broken '
+check_errors 1 $T/unused_broken.sio '^error\[E001\].*::broken '
+
+# Specialized multi-module lane: an instantiation of `wrap` elsewhere routes the
+# program there, and both check and compile accepted the unused body. With the
+# gate it is reported, in its declaring module.
+compile_run 0 $T/mm_main.sio GBC_MM_BROKEN_RAN
+refused 1 $T/mm_main.sio '^error\[E001\].*mm_helper::broken '
+check_errors 1 $T/mm_main.sio '^error\[E001\].*mm_helper::broken '
+
+# Valid control: an unused body calling a private fn of its own module.
+compile_run 0 $T/mm_valid_main.sio GBC_MM_VALID_RAN
+compile_run 1 $T/mm_valid_main.sio GBC_MM_VALID_RAN
+
+# Ontology: a subclass value passed to a parent-class parameter inside an
+# unused generic body is valid (ontology declarations stay visible).
+check_errors 1 $T/onto_bridge.sio none
+compile_run 1 $T/onto_bridge.sio S2_ONTO_BRIDGE_OK
+
+# Ontology side-table-cache verdict also checks the unused bodies.
+check_errors 1 $T/sidecar_broken.sio '^error\[E001\].*::broken '
+
+echo "GENERIC_BODY_CHECK_GATE_OK"
