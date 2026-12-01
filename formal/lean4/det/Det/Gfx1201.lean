@@ -472,7 +472,7 @@ theorem witness_roundtrip : disassemble 20 (assemble witness) = some witness :=
 
 /-! ## Oracle corpus
 
-29 instructions, every field the subset admits nonzero somewhere, generated from
+30 instructions, every field the subset admits nonzero somewhere, generated from
 `tests/oracles/gfx1201/corpus.tsv`. The expected words are the bytes LLVM 20
 `llvm-mc -mcpu=gfx1201` emits (`tests/oracles/gfx1201/expected_llvm20.txt`); the
 C++23 twin and the Sounio emitter are held to the same file by
@@ -490,6 +490,7 @@ def oracleCorpus : List Instr :=
     Instr.smem SmemOp.loadB64 8 2 0 0 16777208 124,  -- s_load_b64 s[8:9], s[4:5], -0x8
     Instr.smem SmemOp.loadB128 12 0 0 0 0 124,  -- s_load_b128 s[12:15], s[0:1], 0x0
     Instr.smem SmemOp.loadB512 16 3 0 0 64 124,  -- s_load_b512 s[16:31], s[6:7], 0x40
+    Instr.smem SmemOp.loadB256 4 0 0 0 0 124,  -- s_load_b256 s[4:11], s[0:1], 0x0
     Instr.smem SmemOp.loadB32 7 1 0 0 4 5,  -- s_load_b32 s7, s[2:3], s5 offset:0x4
     Instr.smem SmemOp.loadB32 7 1 3 1 0 124,  -- s_load_b32 s7, s[2:3], 0x0 scope:SCOPE_SYS th:TH_LOAD_NT
     Instr.vop2 Vop2Op.addF32 1 258 3,  -- v_add_f32 v1, v2, v3
@@ -513,7 +514,7 @@ def oracleCorpus : List Instr :=
 theorem oracle_corpus_words : assemble oracleCorpus =
     [0xBF800005, 0xBFC0003F, 0xBFC10001, 0xBFC70002, 0xBF920003, 0xBF910005, 0xBFB00000,
      0xF40001C1, 0xF8000010, 0xF4002202, 0xF8FFFFF8, 0xF4004300, 0xF8000000, 0xF4008403,
-     0xF8000040, 0xF40001C1, 0x0A000004, 0xF4E001C1, 0xF8000000, 0x06020702, 0x09FE000A,
+     0xF8000040, 0xF4006100, 0xF8000000, 0xF40001C1, 0x0A000004, 0xF4E001C1, 0xF8000000, 0x06020702, 0x09FE000A,
      0x10080AF2, 0x300E10C0, 0x4A1214D0, 0x0602066A, 0xD6138505, 0x2C0E0501, 0xD6130000,
      0x1FFDE801, 0xD5030001, 0x70020702, 0xD5080106, 0x00020E03, 0xD5040008, 0x0001E109,
      0xEE050004, 0x00000001, 0x00001002, 0xEE05407C, 0x0000000A, 0xFFFFFC02, 0xEE068006,

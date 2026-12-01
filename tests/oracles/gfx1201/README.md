@@ -18,7 +18,7 @@ the oracles. The silicon run of the witness kernel is the final arbiter.
 
 Files:
 
-- `corpus.tsv` — 29 instructions, `asm<TAB>format<TAB>opcode<TAB>fields`; every
+- `corpus.tsv` — 30 instructions (including the witness kernel-argument load `s_load_b256`), `asm<TAB>format<TAB>opcode<TAB>fields`; every
   field the subset admits is nonzero in at least one line. VOP3 `OPSEL` and
   GLOBAL `SVE` are not admitted (they must be 0): llvm-mc for gfx1201 accepts
   neither `op_sel` on these f32 opcodes nor `sve` on GLOBAL, so no oracle could
@@ -28,8 +28,10 @@ Files:
 - `negative.tsv` — 18 lines every implementation must refuse (exit 1): out-of-range
   fields, malformed or oversized field tokens, extra tokens, unknown opcodes,
   wrong arity, a trailing tab, literal constants, DPP markers, reserved and aperture source
-  codes, and nonzero `OPSEL` / `SVE`. An unreadable input (missing path or
-  directory) is exit 2 in both encoders, and the positive corpus must exit 0.
+  codes, and nonzero `OPSEL` / `SVE`. An unreadable input (missing path,
+  directory, empty file, or regular file without read permission) is exit 2 in
+  both encoders, and the positive corpus must exit 0. Native `read_file` reports
+  no errors, so the emitter compares the bytes read with `file_size`.
 
 The emitter is compiled with `souc compile … -o …` and the gate checks the log
 names Madaros: the positional `souc SRC OUT` form routes to the lean_single

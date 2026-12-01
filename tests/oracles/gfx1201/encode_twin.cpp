@@ -19,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -106,7 +107,14 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
 int main(int argc, char** argv) {
   if (argc != 2) { std::fprintf(stderr, "usage: encode_twin corpus.tsv\n"); return 2; }
   std::ifstream in(argv[1]);
-  if (!std::filesystem::is_regular_file(argv[1]) || !in) { std::fprintf(stderr, "encode_twin: cannot read %s\n", argv[1]); return 2; }
+  // Same refusal set as the emitter: missing path, not a regular file, no read
+  // permission, or an empty file (an empty corpus encodes nothing).
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(argv[1], ec) || !in ||
+      std::filesystem::file_size(argv[1], ec) == 0 || ec) {
+    std::fprintf(stderr, "encode_twin: cannot read %s\n", argv[1]);
+    return 2;
+  }
   std::string line;
   int bad = 0;
   while (std::getline(in, line)) {

@@ -54,12 +54,22 @@ if [[ $rt -ne 0 || $rs -ne 0 ]]; then
   echo "FAIL: positive corpus did not exit 0 (twin=$rt sio=$rs)" >&2
   hard=1
 fi
-# An unreadable input (missing path, directory) is an I/O failure, exit 2,
-# never a successful empty encoding.
-for bad_in in "$W/does-not-exist.tsv" "$W"; do
+# An input that cannot be read is an I/O failure, exit 2, never a successful
+# empty encoding: a missing path, a directory, an empty file, and a regular file
+# without read permission (stat succeeds on it; native read_file then returns
+# nothing). The last case must run unprivileged, since root reads any file.
+: >"$W/empty.tsv"
+cp "$D/corpus.tsv" "$W/noread.tsv"
+chmod 000 "$W/noread.tsv"
+runas=()
+if [[ $(id -u) -eq 0 ]]; then
+  runas=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+  chmod 755 "$W"
+fi
+for bad_in in "$W/does-not-exist.tsv" "$W" "$W/empty.tsv" "$W/noread.tsv"; do
   mt=0; ms=0
-  "$W/twin" "$bad_in" >/dev/null 2>&1 || mt=$?
-  "$W/enc.elf" "$bad_in" >/dev/null 2>&1 || ms=$?
+  ${runas[@]+"${runas[@]}"} "$W/twin" "$bad_in" >/dev/null 2>&1 || mt=$?
+  ${runas[@]+"${runas[@]}"} "$W/enc.elf" "$bad_in" >/dev/null 2>&1 || ms=$?
   if [[ $mt -ne 2 || $ms -ne 2 ]]; then
     echo "FAIL: unreadable input $bad_in not refused with exit 2 (twin=$mt sio=$ms)" >&2
     hard=1
