@@ -31,22 +31,28 @@ compile_run() {
 refused() {
   local g="$1" src="$2"; shift 2
   local name; name="$(basename "$src" .sio).refused.g$g"
-  if SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" compile "$src" -o "$OUT/$name.elf" >"$OUT/$name.log" 2>&1; then
-    tail -30 "$OUT/$name.log"; fail "gate=$g: $src was accepted"
-  fi
+  local rc=0
+  SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" compile "$src" -o "$OUT/$name.elf" >"$OUT/$name.log" 2>&1 || rc=$?
+  if [[ $rc -eq 0 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: $src was accepted"; fi
+  # A signal exit is a crash, not a refusal: it cannot witness a diagnostic.
+  if [[ $rc -ge 128 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: $src crashed (rc=$rc)"; fi
   local p
   for p in "$@"; do
     grep -qE "$p" "$OUT/$name.log" || { tail -30 "$OUT/$name.log"; fail "gate=$g: $src refused without /$p/"; }
   done
 }
 
-# check_errors <gate> <src> <expect: none|pattern>: `souc check`, diagnostics read from the output.
+# check_errors <gate> <src> <expect: none|pattern>: `souc check`. none: exit 0 and no
+# diagnostic. pattern: a non-signal failure exit and the diagnostic in the output.
 check_errors() {
-  local g="$1" src="$2" want="$3" name; name="$(basename "$src" .sio).check.g$1"
-  SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" check "$src" >"$OUT/$name.log" 2>&1 || true
+  local g="$1" src="$2" want="$3" name rc=0; name="$(basename "$src" .sio).check.g$1"
+  SOUNIO_CHECK_GENERIC_BODIES="$g" "$SOUC" check "$src" >"$OUT/$name.log" 2>&1 || rc=$?
   if [[ "$want" == none ]]; then
-    if grep -qE '^error\[' "$OUT/$name.log"; then tail -30 "$OUT/$name.log"; fail "gate=$g: check $src reported an error"; fi
+    if [[ $rc -ne 0 ]] || grep -qE '^error\[' "$OUT/$name.log"; then
+      tail -30 "$OUT/$name.log"; fail "gate=$g: check $src failed (rc=$rc)"
+    fi
   else
+    if [[ $rc -eq 0 || $rc -ge 128 ]]; then tail -30 "$OUT/$name.log"; fail "gate=$g: check $src exited rc=$rc"; fi
     grep -qE "$want" "$OUT/$name.log" || { tail -30 "$OUT/$name.log"; fail "gate=$g: check $src missed /$want/"; }
   fi
 }
