@@ -10,8 +10,10 @@
 # that transcription to `Model.mask`. This gate ties the transcription to the
 # .sio: same masks, same models, same order. Grep correspondence, not a compile.
 #
-# Positive control: before checking the real files, a copy of the .sio with one
-# mask changed and a copy with two models swapped must both be refused.
+# Positive control: before checking the real files, three copies of the .sio
+# must be refused: one mask changed, two models swapped, and one branch commented
+# out (a commented branch is not code: both extractors anchor at the start of
+# the line, so `//` and `--` lines never count).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,11 +27,11 @@ fail() { echo "FF_COMPLEX_LEAN_CORRESPONDENCE_FAIL $*" >&2; exit 1; }
 # (mask model) pairs, in the order system_covering tries them.
 sio_rows() {
   sed -n '/^pub fn system_covering/,/^}/p' "$1" \
-    | sed -n 's/.*if (mask & \([0-9][0-9]*\)) == mask { return (model_\([a-z0-9_]*\)()\.system(), true) }.*/\1 \2/p'
+    | sed -n 's/^[[:space:]]*if (mask & \([0-9][0-9]*\)) == mask { return (model_\([a-z0-9_]*\)()\.system(), true) }[[:space:]]*$/\1 \2/p'
 }
 lean_rows() {
   sed -n '/^def covering/,/^  else none/p' "$1" \
-    | sed -n 's/.*if fits x \([0-9][0-9]*\) then some \.\([A-Za-z0-9]*\).*/\1 \2/p' \
+    | sed -n 's/^[[:space:]]*\(else \)\{0,1\}if fits x \([0-9][0-9]*\) then some \.\([A-Za-z0-9]*\)[[:space:]]*$/\2 \3/p' \
     | while read -r mask name; do
         # Lean constructor -> Sounio model function suffix.
         snake="$(printf '%s' "$name" | sed -e 's/H2$/_h2/' -e 's/Ext/_ext/' | tr 'A-Z' 'a-z')"
@@ -41,7 +43,6 @@ check() {
   a="$(sio_rows "$sio_file")"
   b="$(lean_rows "$LEAN")"
   [[ -n "$a" ]] || return 2
-  [[ "$(printf '%s\n' "$a" | wc -l)" == 6 ]] || return 3
   [[ "$a" == "$b" ]] || { diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") >&2 || true; return 1; }
 }
 
@@ -52,8 +53,12 @@ rc=0; check "$work/mask.sio" 2>/dev/null || rc=$?; [[ "$rc" == 1 ]] || fail "con
 awk '/if \(mask & 127\) == mask/ {held=$0; next} {print} /if \(mask & 1663\) == mask/ && held {print held; held=""}' "$SIO" > "$work/order.sio"
 cmp -s "$SIO" "$work/order.sio" && fail "control_mutant_order_not_applied"
 rc=0; check "$work/order.sio" 2>/dev/null || rc=$?; [[ "$rc" == 1 ]] || fail "control_mutant_order rc=$rc (want 1: rows differ)"
-echo "FF_COMPLEX_LEAN_CORRESPONDENCE_CONTROLS_OK mutants_refused=2"
+sed 's|^\([[:space:]]*\)if (mask & 2449) == mask|\1// if (mask \& 2449) == mask|' "$SIO" > "$work/comment.sio"
+cmp -s "$SIO" "$work/comment.sio" && fail "control_mutant_comment_not_applied"
+rc=0; check "$work/comment.sio" 2>/dev/null || rc=$?; [[ "$rc" == 1 ]] || fail "control_mutant_comment rc=$rc (want 1: rows differ)"
+echo "FF_COMPLEX_LEAN_CORRESPONDENCE_CONTROLS_OK mutants_refused=3"
 
 check "$SIO" || fail "lean_transcription_differs_from_sio rc=$?"
 sio_rows "$SIO" | sed 's/^/  /'
+[[ "$(sio_rows "$SIO" | wc -l)" == 6 ]] || fail "expected_6_rows"
 echo "FF_COMPLEX_LEAN_CORRESPONDENCE_OK rows=6"
