@@ -271,7 +271,7 @@ var PFI_UM_OVERFLOW: i64 = 0
 
 // Pub-collision names: plain-pub real fns defined in >= 2 loaded modules.
 // D1 = the lowest-index definer (keeps the bare name). DEFBY[k*256+j] = 1 when
-// module j defines name k as a plain-pub real fn.
+// module j defines name k as a plain-pub real fn, 2 when as a plain-pub global.
 let PFI_PC_MAX: i64 = 512
 var PFI_PC_BUF: [i8; 196608]
 var PFI_PC_LEN: [i64; 512]
@@ -279,6 +279,9 @@ var PFI_PC_HASH: [i64; 512]
 var PFI_PC_D1: [i64; 512]
 var PFI_PC_DEFBY: [i8; 131072]
 var PFI_PC_COUNT: i64 = 0
+// MOD_CANON[j] = the lowest-index loaded module with the same module path as j
+// (j itself when none): one source module loaded twice, through two paths.
+var PFI_MOD_CANON: [i64; 256]
 
 // Per-module qualifier table (pub phase): every resolved `use` of the module
 // being processed, as the full joined path text and its last segment, with the
@@ -775,7 +778,7 @@ fn pfi_mangle(n: Name, mod_idx: i64) -> Name with Mut, Panic, Div, Alloc {
 fn pfi_mangle_entry(idx: i64) -> Name with Mut, Panic, Div, Alloc {
     let saved = PFI_MANGLE_USER
     if PFI_T_USER[idx as usize] == 1 || PFI_T_USER[idx as usize] == 2 { PFI_MANGLE_USER = 1 }
-    var m = pfi_mangle(pfi_table_name(idx), PFI_T_TGT[idx as usize])
+    var m = pfi_mangle(pfi_table_name(idx), pfi_spell_tgt(idx))
     PFI_MANGLE_USER = saved
     // 2: a builtin-shadow definer that the same-name pub phase renamed apart,
     // `<base>__user__m<idx>`.
@@ -833,7 +836,7 @@ fn pfi_table_find_generated_name(n: Name) -> i64 with Mut, Panic, Div, Alloc {
     if n.len <= 0 { return 0 - 1 }
     var i: i64 = 0
     while i < PFI_T_COUNT {
-        let gen = pfi_mangle(pfi_table_name(i), PFI_T_TGT[i as usize])
+        let gen = pfi_mangle(pfi_table_name(i), pfi_spell_tgt(i))
         if gen.len > 0 && name_eq(gen, n) { return i }
         i = i + 1
     }
@@ -1307,7 +1310,38 @@ fn pfi_pc_name(k: i64) -> Name with Mut, Panic, Div {
 
 fn pfi_pc_defines(k: i64, mod_idx: i64) -> bool with Mut, Panic {
     if k < 0 || mod_idx < 0 || mod_idx >= 256 { return false }
-    PFI_PC_DEFBY[(k * 256 + mod_idx) as usize] == (1 as i8)
+    PFI_PC_DEFBY[(k * 256 + mod_idx) as usize] != (0 as i8)
+}
+
+fn pfi_pc_defines_global(k: i64, mod_idx: i64) -> bool with Mut, Panic {
+    if k < 0 || mod_idx < 0 || mod_idx >= 256 { return false }
+    PFI_PC_DEFBY[(k * 256 + mod_idx) as usize] == (2 as i8)
+}
+
+// The definer whose spelling module `m` uses for pub-collision name k. A pub
+// GLOBAL of a second load of one source module (same module path) is that
+// module's own state: every load of it shares the slot of its first load, so the
+// loads stay one module even when an unrelated module also defines the name
+// (Copilot r4756179175 on #3773). Real fns and distinct modules: m itself.
+fn pfi_pc_canon(k: i64, m: i64) -> i64 with Mut, Panic {
+    if m < 0 || m >= 256 { return m }
+    let c = PFI_MOD_CANON[m as usize]
+    if c < 0 || c == m { return m }
+    if pfi_pc_defines_global(k, c) && pfi_pc_defines_global(k, m) { return c }
+    m
+}
+
+// The module whose `__m<idx>` suffix table entry idx spells: its target, or in
+// the pub phase that target's first load (pfi_pc_canon).
+fn pfi_spell_of(idx: i64, t: i64) -> i64 with Mut, Panic, Div {
+    if PFI_PHASE != 1 || PFI_T_USER[idx as usize] != 0 { return t }
+    let k = pfi_pc_find(pfi_table_name(idx))
+    if k < 0 { return t }
+    pfi_pc_canon(k, t)
+}
+
+fn pfi_spell_tgt(idx: i64) -> i64 with Mut, Panic, Div {
+    pfi_spell_of(idx, PFI_T_TGT[idx as usize])
 }
 
 // A top-level plain-`pub` real fn named `n` in this item list (exact).
@@ -1380,7 +1414,11 @@ fn pfi_pc_add(programs: &! [Program; 256], count: i64, n: Name, d1: i64) -> bool
     while j < count && j < 256 {
         var prog = (*programs)[j as usize]
         if pfi_items_define_pub_symbol(prog.items, n) {
-            PFI_PC_DEFBY[(k * 256 + j) as usize] = 1 as i8
+            if pfi_items_define_pub_real(prog.items, n) {
+                PFI_PC_DEFBY[(k * 256 + j) as usize] = 1 as i8
+            } else {
+                PFI_PC_DEFBY[(k * 256 + j) as usize] = 2 as i8
+            }
         }
         j = j + 1
     }
@@ -1456,6 +1494,25 @@ fn pfi_pub_defined_elsewhere(programs: &! [Program; 256], count: i64, not_mod: i
 
 fn pfi_pc_collect(programs: &! [Program; 256], count: i64) -> bool with Mut, Panic, Div, Alloc {
     PFI_PC_COUNT = 0
+    var cm: i64 = 0
+    while cm < 256 {
+        PFI_MOD_CANON[cm as usize] = cm
+        if cm < count {
+            var pm = (*programs)[cm as usize]
+            var cj: i64 = 0
+            while cj < cm {
+                if PFI_MOD_CANON[cj as usize] == cj {
+                    var pj = (*programs)[cj as usize]
+                    if pfi_module_path_eq(pj.module_path, pm.module_path) {
+                        PFI_MOD_CANON[cm as usize] = cj
+                        cj = cm
+                    }
+                }
+                cj = cj + 1
+            }
+        }
+        cm = cm + 1
+    }
     var d: i64 = 0
     while d < count && d < 256 {
         var prog = (*programs)[d as usize]
@@ -1566,7 +1623,7 @@ fn pfi_qual_target(path: AstPath) -> i64 with Mut, Panic, Div, Alloc {
                 hit = pfi_bytes_eq_name(2, qi, PFI_Q_LAST_LEN[qi as usize], q)
             }
             if hit {
-                let t = PFI_Q_TGT[qi as usize]
+                let t = pfi_pc_canon(k, PFI_Q_TGT[qi as usize])
                 if found >= 0 && found != t {
                     PFI_QUAL_AMBIG = 1
                     return 0 - 1
@@ -1834,7 +1891,7 @@ fn pfi_rewrite_use(node: *mut ItemList, ord: i64) with Mut, Panic, Div, Alloc {
     if ip != 0 as *mut ImportItemList {
         while ip != 0 as *mut ImportItemList {
             let idx = pfi_table_find_name((*ip).head)
-            if idx >= 0 && PFI_T_UNSAFE[idx as usize] == 0 && PFI_T_DEF[idx as usize] == 0 && (PFI_T_TGT[idx as usize] == tgt || PFI_T_VIA[idx as usize] == tgt) {
+            if idx >= 0 && PFI_T_UNSAFE[idx as usize] == 0 && PFI_T_DEF[idx as usize] == 0 && (pfi_spell_tgt(idx) == pfi_spell_of(idx, tgt) || PFI_T_VIA[idx as usize] == tgt) {
                 let m = pfi_mangle_entry(idx)
                 if m.len > 0 { (*ip).head = m }
             }
@@ -1845,7 +1902,7 @@ fn pfi_rewrite_use(node: *mut ItemList, ord: i64) with Mut, Panic, Div, Alloc {
     if pfi_use_named(PFI_CUR_MOD, ord) && (*node).head.use_path.seg_count >= 2 {
         let last = ir_path_last_name((*node).head.use_path)
         let idx2 = pfi_table_find_name(last)
-        if idx2 >= 0 && PFI_T_UNSAFE[idx2 as usize] == 0 && PFI_T_DEF[idx2 as usize] == 0 && (PFI_T_TGT[idx2 as usize] == tgt || PFI_T_VIA[idx2 as usize] == tgt) {
+        if idx2 >= 0 && PFI_T_UNSAFE[idx2 as usize] == 0 && PFI_T_DEF[idx2 as usize] == 0 && (pfi_spell_tgt(idx2) == pfi_spell_of(idx2, tgt) || PFI_T_VIA[idx2 as usize] == tgt) {
             let m2 = pfi_mangle_entry(idx2)
             if m2.len > 0 {
                 pfi_sl_set_last_box((*node).head.use_path.segments.tail, m2)
@@ -2378,7 +2435,7 @@ fn pfi_reexport_walk(programs: &! [Program; 256], count: i64, m: i64, k: i64, n:
                                 // definer when it is among them, else the first (the
                                 // facade itself refuses that ambiguity).
                                 if pfi_pc_defines(k, t) {
-                                    if t == PFI_PC_D1[k as usize] { g_d1 = true }
+                                    if pfi_pc_canon(k, t) == PFI_PC_D1[k as usize] { g_d1 = true }
                                     if g_first < 0 { g_first = t }
                                 }
                             } else if hit == 0 - 2 {
@@ -2451,7 +2508,7 @@ fn pfi_resolve_import(programs: &! [Program; 256], count: i64, items: Option<Box
                     }
                     if t >= 0 && pfi_pc_defines(k, t) {
                         if is_explicit {
-                            if explicit >= 0 && explicit != t {
+                            if explicit >= 0 && pfi_pc_canon(k, explicit) != pfi_pc_canon(k, t) {
                                 pfi_pub_err_head(programs, n, x)
                                 print("  is imported by name from two modules that each define it:\n  ")
                                 pfi_print_module(programs, explicit)
@@ -2463,11 +2520,11 @@ fn pfi_resolve_import(programs: &! [Program; 256], count: i64, items: Option<Box
                             explicit = t
                             explicit_via = via
                         } else if is_glob {
-                            if t == d1 { glob_has_d1 = true }
+                            if pfi_pc_canon(k, t) == d1 { glob_has_d1 = true }
                             if glob1 < 0 {
                                 glob1 = t
                                 glob1_via = via
-                            } else if glob1 != t && glob2 < 0 {
+                            } else if pfi_pc_canon(k, glob1) != pfi_pc_canon(k, t) && glob2 < 0 {
                                 glob2 = t
                             }
                         }
@@ -2535,9 +2592,13 @@ fn pfi_pub_module(programs: &! [Program; 256], count: i64, x: i64) -> bool with 
         let n = pfi_pc_name(k)
         let d1 = PFI_PC_D1[k as usize]
         if pfi_pc_defines(k, x) {
-            if x != d1 {
-                let m = pfi_mangle(n, x)
-                if m.len <= 0 || pfi_defined_elsewhere(programs, count, 0 - 1, m) >= 0 {
+            // A second load of a module spells its pub global like the first load
+            // (pfi_pc_canon): the bare name when that is d1, else the first
+            // load's `__m<c>`, already checked free when the first load was done.
+            let cx = pfi_pc_canon(k, x)
+            if cx != d1 {
+                let m = pfi_mangle(n, cx)
+                if m.len <= 0 || (cx == x && pfi_defined_elsewhere(programs, count, 0 - 1, m) >= 0) {
                     pfi_pub_err_head(programs, n, x)
                     print("  must be renamed apart from the same-named pub fn of ")
                     pfi_print_module(programs, d1)
@@ -2551,7 +2612,7 @@ fn pfi_pub_module(programs: &! [Program; 256], count: i64, x: i64) -> bool with 
         } else if !pfi_items_define_name(prog.items, n) {
             let t = pfi_resolve_import(programs, count, prog.items, x, k, n)
             if t == 0 - 2 { return false }
-            if t >= 0 && t != d1 {
+            if t >= 0 && pfi_pc_canon(k, t) != d1 {
                 pfi_table_add_pub(n, t, 0, 0)
                 let vi = pfi_table_find_name(n)
                 if vi >= 0 { PFI_T_VIA[vi as usize] = PFI_RI_VIA }
