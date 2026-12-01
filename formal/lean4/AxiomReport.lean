@@ -10,6 +10,7 @@ import SounioHydrogenPbox
 import SounioGradedModal
 import Det.Binary32
 import Det.Binary32Exact
+import SounioForceFieldComplex
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -31,3 +32,12 @@ import Det.Binary32Exact
 #print axioms Det.Binary32.sumV_exact
 #print axioms Det.Binary32.prodV_exact
 #print axioms Det.Binary32.fma_operand_exact
+
+-- N-14 step 1: the declared force-field complex and system_covering.
+#print axioms Sounio.ForceFieldComplex.covering_sound
+#print axioms Sounio.ForceFieldComplex.covering_complete
+#print axioms Sounio.ForceFieldComplex.covering_none_iff
+#print axioms Sounio.ForceFieldComplex.covering_refuses_negative
+#print axioms Sounio.ForceFieldComplex.no_join
+#print axioms Sounio.ForceFieldComplex.pairwise_faces_are_faces
+#print axioms Sounio.ForceFieldComplex.cite_first_on_intersection
