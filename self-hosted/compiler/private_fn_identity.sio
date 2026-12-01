@@ -1388,13 +1388,66 @@ fn pfi_pc_add(programs: &! [Program; 256], count: i64, n: Name, d1: i64) -> bool
     true
 }
 
-// Does any module other than `not_mod` define `n` as a plain-pub real fn?
+// Exact equality of two module paths (every segment, in order).
+fn pfi_module_path_eq(a: AstPath, b: AstPath) -> bool with Mut, Panic, Div {
+    if a.seg_count != b.seg_count || a.seg_count <= 0 { return false }
+    var x = a.segments
+    var y = b.segments
+    var going = true
+    while going {
+        if x.head_len != y.head_len { return false }
+        var k: i64 = 0
+        while k < x.head_len {
+            if x.head_buf[k as usize] != y.head_buf[k as usize] { return false }
+            k = k + 1
+        }
+        var nx = false
+        var ny = false
+        match x.tail {
+            None => {}
+            Some(xt) => {
+                nx = true
+                match y.tail {
+                    None => { return false }
+                    Some(yt) => {
+                        x = *xt
+                        y = *yt
+                        ny = true
+                    }
+                }
+            }
+        }
+        if !nx {
+            match y.tail {
+                None => {}
+                Some(_) => { return false }
+            }
+            going = false
+        } else if !ny {
+            return false
+        }
+    }
+    true
+}
+
+// Does any module other than `not_mod` define `n` as a plain-pub symbol (real fn
+// or module-level global)? A GLOBAL defined by a second load of the SAME module
+// (one file reached through two paths -- the SCO decoder probe copies ir/ and
+// symlinks parser/, so parser/ast.sio loads twice) is that module's own symbol,
+// not a homonym: main kept one slot for it, and splitting it would divide one
+// module's state between its two loads (and refuse `CLAIM_VALUE_NONE` used as a
+// match-arm value). Real fns keep their pub-phase treatment, as on main.
 fn pfi_pub_defined_elsewhere(programs: &! [Program; 256], count: i64, not_mod: i64, n: Name) -> bool with Mut, Panic, Div {
+    if not_mod < 0 || not_mod >= count || not_mod >= 256 { return false }
+    var here = (*programs)[not_mod as usize]
     var j: i64 = 0
     while j < count && j < 256 {
         if j != not_mod {
             var prog = (*programs)[j as usize]
-            if pfi_items_define_pub_symbol(prog.items, n) { return true }
+            if pfi_items_define_pub_symbol(prog.items, n) {
+                if pfi_items_define_pub_real(prog.items, n) { return true }
+                if !pfi_module_path_eq(here.module_path, prog.module_path) { return true }
+            }
         }
         j = j + 1
     }
