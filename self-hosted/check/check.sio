@@ -18701,6 +18701,99 @@ fn d1_classify(op: Option<Box<Expr> >, at: Span) -> i64 with Mut, Panic, Div, Al
     0
 }
 
+// Name of the last segment of a type path.
+fn d1_path_last(l: StringList) -> Name with Mut, Panic, Div, Alloc {
+    match l.tail {
+        Some(rest) => d1_path_last(*rest),
+        None => Name { buf: l.head_buf, len: l.head_len }
+    }
+}
+
+// D1' (ADR decision 4): a struct with at least one private field, declared in the
+// module being checked.
+fn d1_private_struct_here(structs: *mut StructTable, module_id: i64, n: Name) -> bool with Mut, Panic, Div, Alloc {
+    let idx = struct_table_find(structs, n)
+    if idx < 0 { return false }
+    let si = struct_table_get(structs, idx)
+    if si.defining_module_id != module_id { return false }
+    var cur = si.fields
+    while true {
+        match cur {
+            Some(l) => {
+                if !(*l).head.is_pub { return true }
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn d1_int_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "i64") || name_eq_lit(n, "i32") || name_eq_lit(n, "u64") || name_eq_lit(n, "u32")
+        || name_eq_lit(n, "usize") || name_eq_lit(n, "isize") || name_eq_lit(n, "i16") || name_eq_lit(n, "u16")
+        || name_eq_lit(n, "i8") || name_eq_lit(n, "u8")
+}
+
+// Parameter kind: 0 other; 1 private-field struct of this module (or a reference to
+// one, or self of such an impl); 2 plain integer.
+fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if p.is_self {
+        if impl_ty.kind == TypeKind::TyNamed && d1_private_struct_here(structs, module_id, impl_ty.name) { return 1 }
+        return 0
+    }
+    var t = p.ty
+    if t.kind == TypeExprKind::TypeReference || t.kind == TypeExprKind::TypeRefMut {
+        match t.inner {
+            Some(b) => { t = *b }
+            None => { return 0 }
+        }
+    }
+    if t.kind != TypeExprKind::TypeNamed || t.path.seg_count <= 0 { return 0 }
+    let n = d1_path_last(t.path.segments)
+    if d1_private_struct_here(structs, module_id, n) { return 1 }
+    if t.path.seg_count == 1 && d1_int_name(n) { return 2 }
+    0
+}
+
+// One verdict under a mode: 0 conservative D1 (every parameter tainted); 1 D1'
+// (private-field structs of this module exempt); 2 D1' plus plain-integer parameters
+// exempt (upper bound of what opaque handle types could clear). 0 own, 1 param.
+fn d1_verdict(op: Option<Box<Expr> >, fd: *mut FnDef, mode: i64, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    D1_TAINT_N = 0
+    var pc = (*fd).params
+    while true {
+        match pc {
+            Some(pl) => {
+                let k = if mode == 0 { 0 } else { d1_param_kind((*pl).head, structs, module_id, impl_ty) }
+                if !(k == 1 || (mode == 2 && k == 2)) { d1_taint_add((*pl).head.name) }
+                pc = (*pl).tail
+            }
+            None => break
+        }
+    }
+    var rounds: i64 = 0
+    D1_CHANGED = 1
+    while D1_CHANGED == 1 && rounds < 16 {
+        D1_CHANGED = 0
+        d1_stmts_prop((*fd).body.stmts)
+        rounds = rounds + 1
+    }
+    if d1_opt_mentions(op) { return 1 }
+    0
+}
+
+// Packed: 100*D1 + 10*D1' + D1'int, each 0 own / 1 param; 999 unknown.
+fn d1_classify3(op: Option<Box<Expr> >, at: Span, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if D1_FNDEF == 0 { return 999 }
+    let fd = D1_FNDEF as *mut FnDef
+    if at.start < (*fd).span.start || at.end > (*fd).span.end || at.file_id != (*fd).span.file_id { return 999 }
+    let a = d1_verdict(op, fd, 0, structs, module_id, impl_ty)
+    let b = d1_verdict(op, fd, 1, structs, module_id, impl_ty)
+    let d = d1_verdict(op, fd, 2, structs, module_id, impl_ty)
+    a * 100 + b * 10 + d
+}
+
 // R0 measurement only: one line per site, attributed like an error line.
 fn raw_report_site(code: i64, span: Span, d1: i64) with IO, Mut, Panic, Div, Alloc {
     print("RAWSITE ")
@@ -18713,7 +18806,15 @@ fn raw_report_site(code: i64, span: Span, d1: i64) with IO, Mut, Panic, Div, All
     print_int(span.start)
     print("..")
     print_int(span.end)
-    if code == 9032 { print(" D1=na") } else if d1 == 1 { print(" D1=param") } else if d1 == 0 { print(" D1=own") } else { print(" D1=unknown") }
+    if code == 9032 {
+        print(" D1=na D1P=na D1PI=na")
+    } else if d1 == 999 || d1 < 0 {
+        print(" D1=unknown D1P=unknown D1PI=unknown")
+    } else {
+        if d1 / 100 == 1 { print(" D1=param") } else { print(" D1=own") }
+        if (d1 / 10) % 10 == 1 { print(" D1P=param") } else { print(" D1P=own") }
+        if d1 % 10 == 1 { print(" D1PI=param") } else { print(" D1PI=own") }
+    }
     print("\n")
 }
 
@@ -18733,8 +18834,8 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
             let target_ty = checker_lower_type_expr_mut(c, *ty)
             let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
             if raw_form > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 30) {
-                var d1_class: i64 = 2
-                if raw_form != 2 { d1_class = d1_classify(e.left, e.span) }
+                var d1_class: i64 = 999
+                if raw_form != 2 { d1_class = d1_classify3(e.left, e.span, (*c).structs, (*c).current_module_id, (*c).current_impl_type) }
                 raw_report_site(9030 + raw_form, e.span, d1_class)
             }
             if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
@@ -38122,8 +38223,8 @@ impl Checker {
                 let target_ty = ty_pair.1
                 let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
                 if raw_form > 0 && !has_effect_id(c.current_effects, c.current_effect_count, 30) {
-                    var d1_class: i64 = 2
-                    if raw_form != 2 { d1_class = d1_classify(e.left, e.span) }
+                    var d1_class: i64 = 999
+                    if raw_form != 2 { d1_class = d1_classify3(e.left, e.span, c.structs, c.current_module_id, c.current_impl_type) }
                     raw_report_site(9030 + raw_form, e.span, d1_class)
                 }
                 if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
