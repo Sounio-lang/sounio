@@ -180,6 +180,8 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
   }
   if (fmt == "ds") {  // offset0 offset1 addr data0 data1 vdst
     need(6);
+    // DATA1 must be 0: ds_bpermute_b32 reads one data operand; no oracle checks a nonzero value.
+    if (f[4] != 0) throw std::runtime_error("data1 must be 0");
     std::vector<u32> w(2, 0);
     put(w, {0, 8}, f[0]); put(w, {8, 8}, f[1]); put(w, {18, 8}, kDs.at(op));
     put(w, {26, 6}, 0b110110);

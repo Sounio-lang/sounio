@@ -43,7 +43,7 @@ queue's ring must be mapped EXECUTABLE or the CP never fetches it, and
 
 Files:
 
-- `corpus.tsv` — 88 instructions, `asm<TAB>format<TAB>opcode<TAB>fields`: the
+- `corpus.tsv` — 93 instructions, `asm<TAB>format<TAB>opcode<TAB>fields`: the
   witness subset plus the rmsnorm slice of the N-15 decode (SOP1, SOP2, SOPC,
   branches, VOP1, VOPC, VOP3SD, the `v_div_*`/`v_rcp`/`v_rsq`/`v_sqrt` opcodes of the
   f32 division and square root, `ds_bpermute_b32`, `global_load_u16`). Every field
@@ -55,8 +55,8 @@ Files:
   these opcodes nor `sve` on GLOBAL, so no oracle could check a nonzero value.
 - `expected_llvm20.txt` — the words llvm-mc emits for the asm column (one line
   per instruction, little-endian dwords as 8 hex digits).
-- `negative.tsv` — 29 lines every implementation must refuse (exit 1): out-of-range
-  fields (including scalar destinations ≥ 128 and DS offsets ≥ 256), malformed or
+- `negative.tsv` — 30 lines every implementation must refuse (exit 1): out-of-range
+  fields (including scalar destinations ≥ 128, DS offsets ≥ 256 and a nonzero DS `DATA1`), malformed or
   oversized field tokens, extra tokens, unknown opcodes, wrong arity, a trailing
   tab, 64-bit literals (254), a literal set without a 255 source, a literal wider
   than 32 bits, DPP markers, reserved and aperture source codes, and nonzero

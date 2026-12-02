@@ -292,7 +292,7 @@ inductive Instr where
     carry, and the literal is present exactly when announced. VOP3 `OPSEL` and
     GLOBAL `SVE` must be 0: `llvm-mc -mcpu=gfx1201` accepts neither on these
     opcodes, so no oracle could check a nonzero value; the subset does not admit one.
-    Scalar destinations are below 128 (Tables 74, 78, 95). -/
+    Scalar destinations are below 128 (Tables 74, 78, 95). DS `DATA1` must be 0: `ds_bpermute_b32` reads one data operand, and no oracle can check a nonzero value. -/
 def Instr.WF : Instr → Prop
   | .sopp _ simm16 => simm16 < 65536
   | .sop1 _ sdst ssrc0 lit =>
@@ -321,7 +321,7 @@ def Instr.WF : Instr → Prop
       omod < 4 ∧ neg < 8 ∧ vsrcOk src0 = true ∧ vsrcOk src1 = true ∧ vsrcOk src2 = true ∧
       LitOk (src0 == 255 || src1 == 255 || src2 == 255) lit
   | .ds _ offset0 offset1 addr data0 data1 vdst =>
-      offset0 < 256 ∧ offset1 < 256 ∧ addr < 256 ∧ data0 < 256 ∧ data1 < 256 ∧ vdst < 256
+      offset0 < 256 ∧ offset1 < 256 ∧ addr < 256 ∧ data0 < 256 ∧ data1 = 0 ∧ vdst < 256
   | .vglobal _ vdst vaddr vsrc saddr sve scope th ioffset =>
       vdst < 256 ∧ vaddr < 256 ∧ vsrc < 256 ∧ saddr < 128 ∧ sve = 0 ∧ scope < 4 ∧
       th < 8 ∧ ioffset < 16777216
@@ -829,7 +829,7 @@ theorem decode_encode (i : Instr) (hi : i.WF) (rest : List UInt32) :
     exact rt_vop3sd op vdst sdst clamp src0 src1 src2 omod neg lit h1 h2 h4 h5 h6 h7 h8 h9 hl rest
   | ds op offset0 offset1 addr data0 data1 vdst =>
     obtain ⟨h1, h2, h3, h4, h5, h6⟩ := hi
-    exact rt_ds op offset0 offset1 addr data0 data1 vdst h1 h2 h3 h4 h5 h6 rest
+    exact rt_ds op offset0 offset1 addr data0 data1 vdst h1 h2 h3 h4 (by omega) h6 rest
   | vglobal op vdst vaddr vsrc saddr sve scope th ioffset =>
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := hi
     exact rt_global op vdst vaddr vsrc saddr sve scope th ioffset h1 h2 h3 h4 (by omega) h6 h7 h8 rest
@@ -947,7 +947,7 @@ theorem witness_roundtrip : disassemble 20 (assemble witness) = some witness :=
 /-! ## Oracle corpus
 
 Every format, opcode and field the subset admits, nonzero somewhere, and the literal
-constant on every format that takes one: `tests/oracles/gfx1201/corpus.tsv` (88
+constant on every format that takes one: `tests/oracles/gfx1201/corpus.tsv` (93
 instructions). The expected words are the bytes LLVM 20.1.2
 `llvm-mc -mcpu=gfx1201` emits (`tests/oracles/gfx1201/expected_llvm20.txt`); the C++23
 twin and the Sounio emitter are held to the same file by
@@ -1041,13 +1041,18 @@ def oracleCorpus : List Instr :=
     Instr.vop3sd Vop3sdOp.divScaleF32 12 124 0 266 266 242 0 0 0,  -- v_div_scale_f32 v12, null, v10, v10, 1.0
     Instr.ds DsOp.bpermuteB32 0 0 5 2 0 6,  -- ds_bpermute_b32 v6, v5, v2
     Instr.ds DsOp.bpermuteB32 16 0 5 2 0 6,  -- ds_bpermute_b32 v6, v5, v2 offset:16
-    Instr.vglobal GlobalOp.loadU16 5 6 0 6 0 0 0 0   -- global_load_u16 v5, v6, s[6:7]
+    Instr.vglobal GlobalOp.loadU16 5 6 0 6 0 0 0 0,  -- global_load_u16 v5, v6, s[6:7]
+    Instr.vop3sd Vop3sdOp.divScaleF32 12 5 0 255 258 259 0 0 1069547520,  -- v_div_scale_f32 v12, s5, 0x3fc00000, v2, v3
+    Instr.vop3sd Vop3sdOp.divScaleF32 12 5 0 257 255 259 0 0 1069547520,  -- v_div_scale_f32 v12, s5, v1, 0x3fc00000, v3
+    Instr.vop3sd Vop3sdOp.divScaleF32 12 7 1 257 258 259 2 7 0,  -- v_div_scale_f32 v12, s7, -v1, -v2, -v3 clamp mul:4
+    Instr.vop3sd Vop3sdOp.divScaleF32 12 106 1 257 258 259 3 0 0,  -- v_div_scale_f32 v12, vcc_lo, v1, v2, v3 clamp div:2
+    Instr.ds DsOp.bpermuteB32 52 18 2 3 0 1  -- ds_bpermute_b32 v1, v2, v3 offset:4660
   ]
 
 theorem oracle_corpus_wf : ∀ i ∈ oracleCorpus, i.WF := by decide
 
 theorem oracle_corpus_words : assemble oracleCorpus =
-    [0xBF800005, 0xBFC0003F, 0xBFC10001, 0xBFC70002, 0xBF920003, 0xBF910005, 0xBFB00000, 0xF40001C1, 0xF8000010, 0xF4002202, 0xF8FFFFF8, 0xF4004300, 0xF8000000, 0xF4008403, 0xF8000040, 0xF4006100, 0xF8000000, 0xF40001C1, 0x0A000004, 0xF4E001C1, 0xF8000000, 0x06020702, 0x09FE000A, 0x10080AF2, 0x300E10C0, 0x4A1214D0, 0x0602066A, 0xD6138505, 0x2C0E0501, 0xD6130000, 0x1FFDE801, 0xD5030001, 0x70020702, 0xD5080106, 0x00020E03, 0xD5040008, 0x0001E109, 0xEE050004, 0x00000001, 0x00001002, 0xEE05407C, 0x0000000A, 0xFFFFFC02, 0xEE068006, 0x02000000, 0x0007FF03, 0xEE06C07C, 0x03000000, 0x00000000, 0xEE050004, 0x001C0001, 0x00000002, 0xBFA0FFFE, 0xBFA10003, 0xBFA20010, 0xBFA30001, 0xBFA40002, 0xBFA50007, 0xBFA60008, 0xBFC60000, 0xBE9A007E, 0xBEFE001A, 0xBE8500FF, 0x00000260, 0xBE8500C1, 0xBE83206A, 0x80161404, 0x82171505, 0x80818502, 0x84038203, 0x84948214, 0x8B01FF02, 0x000003FF, 0x8C010302, 0x96140C02, 0x96950C02, 0xBF06800C, 0xBF07800B, 0xBF080201, 0xBF090A02, 0xBF0AFF01, 0x00001000, 0xBF118010, 0x7E040280, 0x7E020300, 0x7E0602FF, 0x12345678, 0x7E0E0C0C, 0x7E1A550C, 0x7E185D09, 0x7E026702, 0x02121909, 0x3A0A0090, 0x360200FF, 0x000003FF, 0x56040904, 0x101812FF, 0x4F800000, 0x7C2812FF, 0x0F800000, 0x7C98020C, 0x7CFC0501, 0x7D98020C, 0xD4CC007E, 0x0002020C, 0xD47E006A, 0x0001FF09, 0x00000260, 0xD44C0005, 0x00000701, 0xD4140204, 0x20020501, 0xD637000C, 0x043E1B0C, 0xD6270008, 0x040A0F0C, 0xD613000F, 0x23CA1B0C, 0xD6130001, 0x040DFF02, 0x40490FDB, 0xD6FC7C0C, 0x040A0F07, 0xD6FC6A0E, 0x040A0F02, 0xD6FC7C0C, 0x03CA150A, 0xDACC0000, 0x06000205, 0xDACC0010, 0x06000205, 0xEE048006, 0x00000005, 0x00000006] := by
+    [0xBF800005, 0xBFC0003F, 0xBFC10001, 0xBFC70002, 0xBF920003, 0xBF910005, 0xBFB00000, 0xF40001C1, 0xF8000010, 0xF4002202, 0xF8FFFFF8, 0xF4004300, 0xF8000000, 0xF4008403, 0xF8000040, 0xF4006100, 0xF8000000, 0xF40001C1, 0x0A000004, 0xF4E001C1, 0xF8000000, 0x06020702, 0x09FE000A, 0x10080AF2, 0x300E10C0, 0x4A1214D0, 0x0602066A, 0xD6138505, 0x2C0E0501, 0xD6130000, 0x1FFDE801, 0xD5030001, 0x70020702, 0xD5080106, 0x00020E03, 0xD5040008, 0x0001E109, 0xEE050004, 0x00000001, 0x00001002, 0xEE05407C, 0x0000000A, 0xFFFFFC02, 0xEE068006, 0x02000000, 0x0007FF03, 0xEE06C07C, 0x03000000, 0x00000000, 0xEE050004, 0x001C0001, 0x00000002, 0xBFA0FFFE, 0xBFA10003, 0xBFA20010, 0xBFA30001, 0xBFA40002, 0xBFA50007, 0xBFA60008, 0xBFC60000, 0xBE9A007E, 0xBEFE001A, 0xBE8500FF, 0x00000260, 0xBE8500C1, 0xBE83206A, 0x80161404, 0x82171505, 0x80818502, 0x84038203, 0x84948214, 0x8B01FF02, 0x000003FF, 0x8C010302, 0x96140C02, 0x96950C02, 0xBF06800C, 0xBF07800B, 0xBF080201, 0xBF090A02, 0xBF0AFF01, 0x00001000, 0xBF118010, 0x7E040280, 0x7E020300, 0x7E0602FF, 0x12345678, 0x7E0E0C0C, 0x7E1A550C, 0x7E185D09, 0x7E026702, 0x02121909, 0x3A0A0090, 0x360200FF, 0x000003FF, 0x56040904, 0x101812FF, 0x4F800000, 0x7C2812FF, 0x0F800000, 0x7C98020C, 0x7CFC0501, 0x7D98020C, 0xD4CC007E, 0x0002020C, 0xD47E006A, 0x0001FF09, 0x00000260, 0xD44C0005, 0x00000701, 0xD4140204, 0x20020501, 0xD637000C, 0x043E1B0C, 0xD6270008, 0x040A0F0C, 0xD613000F, 0x23CA1B0C, 0xD6130001, 0x040DFF02, 0x40490FDB, 0xD6FC7C0C, 0x040A0F07, 0xD6FC6A0E, 0x040A0F02, 0xD6FC7C0C, 0x03CA150A, 0xDACC0000, 0x06000205, 0xDACC0010, 0x06000205, 0xEE048006, 0x00000005, 0x00000006, 0xD6FC050C, 0x040E04FF, 0x3FC00000, 0xD6FC050C, 0x040DFF01, 0x3FC00000, 0xD6FC870C, 0xF40E0501, 0xD6FCEA0C, 0x1C0E0501, 0xDACC1234, 0x01000302] := by
   decide
 
 -- Refusals: codes that need a further dword the subset does not read, reserved
@@ -1063,6 +1068,7 @@ example : ¬ (Instr.vop2 .mulF32 1 255 3 4294967296).WF := by decide
 example : ¬ (Instr.sop1 .movB32 128 1 0).WF := by decide
 example : ¬ (Instr.sop2 .addCoU32 1 2 254 0).WF := by decide
 example : ¬ (Instr.vop3sd .divScaleF32 12 128 0 263 263 258 0 0 0).WF := by decide
+example : ¬ (Instr.ds .bpermuteB32 0 0 5 2 1 6).WF := by decide
 example : (Instr.vop2 .mulF32 12 255 9 1333788672).WF := by decide
 
 end Det.Gfx1201
