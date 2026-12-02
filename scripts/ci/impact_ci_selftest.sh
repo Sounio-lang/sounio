@@ -50,6 +50,12 @@ b32gate="$(classify_pr scripts/ci/binary32_det_silicon_gate.sh)"
 expect "$b32gate" lean true
 expect "$b32gate" full false
 
+# The gfx1201 encoder gate needs the Madaros prebuilt: Native Linux Regressions (compiler, tests).
+gfx="$(classify_pr scripts/ci/gfx1201_encoder_gate.sh tests/oracles/gfx1201/corpus.tsv)"
+expect "$gfx" compiler true
+expect "$gfx" tests true
+expect "$gfx" full false
+
 # The bootstrap Lean model and the Sporos semantics are Bootstrap Proofs only; the rest of
 # formal/ is Lean Proofs only; the package files and the toolchain select both.
 boot_lean="$(classify_pr formal/Bootstrap/X86Vm.lean formal/Sporos/DagRun.lean formal/Bootstrap/AxiomReport.lean)"
