@@ -6,10 +6,10 @@
 # Chain under test, all Sounio compiled by Madaros:
 #   self-hosted/gpu/kir/rmsnorm.kir
 #     --kir0_gfx1201.sio-->  encoder lines  --amdgpu_gfx1201_encode.sio-->  dwords
-# Independent twin (diversity rule): tests/oracles/kir0/rmsnorm_target_r1.s, the gfx1201
+# Independent twin (diversity rule): tests/oracles/kir0/rmsnorm_target_r2.s, the gfx1201
 # program written by hand from the PTX kernel cuda_rmsnorm, assembled by LLVM
 # (llvm-mc -mcpu=gfx1201, labels resolved by LLVM). Its words are committed in
-# rmsnorm_target_r1.words; the lowering must reproduce them exactly, and the encoder
+# rmsnorm_target_r2.words; the lowering must reproduce them exactly, and the encoder
 # must accept every line the lowering emits (exit 0).
 #
 # The reader must also refuse (exit 1) every mutant in this script: non-canonical text,
@@ -62,13 +62,13 @@ if [[ $rl -ne 0 || $re -ne 0 ]]; then
   exit 1
 fi
 tr ' ' '\n' <"$W/rms.words" >"$W/rms.flat"
-if ! cmp -s "$W/rms.flat" "$D/rmsnorm_target_r1.words"; then
+if ! cmp -s "$W/rms.flat" "$D/rmsnorm_target_r2.words"; then
   echo "FAIL: lowered words differ from the hand target assembled by llvm-mc:" >&2
-  diff "$D/rmsnorm_target_r1.words" "$W/rms.flat" | head -10 >&2 || true
+  diff "$D/rmsnorm_target_r2.words" "$W/rms.flat" | head -10 >&2 || true
   fail=1
 fi
 meta="$("$W/kir0.elf" --meta "$K/rmsnorm.kir")"
-expect_meta=$'vgprs 17\nsgprs 27\nwords 179\nlanes 32\nkernarg_bytes 64'
+expect_meta=$'vgprs 17\nsgprs 27\nwords 181\nlanes 32\nkernarg_bytes 64'
 if [[ "$meta" != "$expect_meta" ]]; then
   echo "FAIL: kernel facts differ: $meta" >&2
   fail=1
@@ -104,7 +104,7 @@ mutant store-read-buf    's/simt.store out/simt.store x/'
 mutant load-write-buf    's/%xm f32 = simt.load x/%xm f32 = simt.load out/'
 mutant index-swapped     's/simt.store out \[row,i\]/simt.store out [i,row]/'
 mutant shape-mismatch    's/param w buf<wfmt> \[dim\]/param w buf<wfmt> [ng]/'
-mutant missing-requires  's/  requires dim < 0x100000000\n//'
+mutant missing-requires  's/  requires dim < 0x40000000\n//'
 mutant type-mismatch     's/%wv f32 = det.widen<wfmt,f32> %wr/%wv f32 = det.widen<wfmt,f32> %xm/'
 mutant redefinition      's/%t f32 = det.mul<f32> %xm %inv/%xm f32 = det.mul<f32> %xm %inv/'
 mutant out-of-scope      's/%t f32 = det.mul<f32> %xm %inv/%t f32 = det.mul<f32> %xv %inv/'
@@ -116,6 +116,21 @@ mutant abi-twice         's/ pad$/ x/m'
 mutant claim-unknown     's/claim=det/claim=exact/'
 mutant no-yield          's/      yield %xv %xv\n//'
 mutant literal-short     's/0x3f800000 %r/0x3f8 %r/'
+# review of #3793: every lowering limit is a refusal, never a silent miscompile
+mutant rank2-variant      's/param w buf<wfmt> \[dim\]/param w buf<wfmt> [ng,dim]/; s/simt.load w \[i\]/simt.load w [row,i]/'
+mutant abi-7-slots        's/ pad\n/\n/'
+mutant rank1-write        's/param out buf<f32> \[ng,dim\]/param out buf<f32> [dim]/; s/simt.store out \[row,i\]/simt.store out [i]/'
+mutant variant-store      's/param out buf<f32> \[ng,dim\] write/param out buf<wfmt> [dim] write/; s/simt.store out \[row,i\] %o/simt.store out [i] %wr/'
+mutant inner-extents      's/param x buf<f32> \[ng,dim\]/param x buf<f32> [ng,ng]/'
+mutant div-literal        's/det.div<f32> 0x3f800000 %r/det.div<f32> 0x3f800001 %r/'
+mutant map-no-ssa         's/%t f32 = det.mul<f32> %xm %inv/%t f32 = det.mul<f32> eps eps/'
+mutant widen-twice        's/(      %t f32 = det.mul<f32> %xm %inv\n)/      %wv2 f32 = det.widen<wfmt,f32> %wr\n$1/'
+mutant loop-bound-2p32    's/requires dim < 0x40000000/requires dim < 0x100000000/'
+mutant yield-param        's/yield %xv %xv/yield eps eps/'
+mutant sqrt-param         's/det.sqrt<f32> %a/det.sqrt<f32> eps/'
+mutant store-literal      's/simt.store out \[row,i\] %o/simt.store out [row,i] 0x3f800000/'
+mutant reduce-load-token  's/%xv f32 = simt.load/%xv f32 := simt.load/'
+mutant sqrt-operand-live  's/%inv f32 = det.div<f32> 0x3f800000 %r/%inv f32 = det.div<f32> %a %r/'
 
 if (( selftest )); then
   if (( fail )); then echo "PASS (selftest): the butterfly mutant of the lowering is caught"; exit 0; fi
@@ -123,4 +138,4 @@ if (( selftest )); then
   exit 1
 fi
 if (( fail )); then exit 1; fi
-echo "PASS: kir rmsnorm -> gfx1201 == hand target r1 via llvm-mc ($(wc -l <"$D/rmsnorm_target_r1.words") words); $refused/$total refusals"
+echo "PASS: kir rmsnorm -> gfx1201 == hand target r2 via llvm-mc ($(wc -l <"$D/rmsnorm_target_r2.words") words); $refused/$total refusals"

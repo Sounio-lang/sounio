@@ -9,7 +9,7 @@
 //
 // Reference semantics, written from SPEC.md, not from the lowering:
 //   for each grid row r < rows:
-//     no write if ng >= 2^32 or dim >= 2^32 (requires) or r >= ng (grid) or dim == 0 (guard)
+//     no write if ng >= 2^32 or dim >= 2^30 (requires) or r >= ng (grid) or dim == 0 (guard)
 //     acc[l] = +0 for the 32 logical lanes; for i < dim: acc[i % 32] = fma(x, x, acc[i % 32])
 //     for d = 16, 8, 4, 2, 1: acc[l] = acc[l] + acc[l ^ d] (all lanes at once)
 //     ms = acc[0] / f32(dim); a = ms + eps; r = sqrt(a); inv = 1 / r
@@ -147,6 +147,8 @@ int gen(u64 seed) {
     // requires: high words of ng / dim nonzero -> nothing written
     emit_case(stdout, r, id++, 0x100000003ull, 64, 3, 64, 0x3727C5ACull, 0, 0, 0);
     emit_case(stdout, r, id++, 3, 0x100000040ull, 3, 64, 0x3727C5ACull, 0, 0, 0);
+    // requires dim < 2^30: the low word alone at 2^30 -> nothing written
+    emit_case(stdout, r, id++, 3, 0x40000000ull, 3, 64, 0x3727C5ACull, 0, 0, 0);
     return 0;
 }
 
@@ -198,6 +200,8 @@ bool read_cases(const char* path, std::vector<Case>& cs) {
             }
         } else if (t == "end") {
             if (!open || c.x.size() != static_cast<size_t>(c.rows) * c.alloc_dim || c.w.size() != c.alloc_dim) return false;
+            // a case that can write must lay its rows out with its real dim
+            if ((c.ng >> 32) == 0 && c.dim < 0x40000000ull && c.dim != 0 && c.dim != c.alloc_dim) return false;
             cs.push_back(c);
             open = false;
         } else if (!t.empty()) {
@@ -215,7 +219,7 @@ int ref(const char* path) {
         std::printf("case %d\n", c.id);
         const u64 total = static_cast<u64>(c.rows) * c.alloc_dim + 32;
         std::vector<std::string> out(total, "U");
-        const bool req_ok = (c.ng >> 32) == 0 && (c.dim >> 32) == 0;
+        const bool req_ok = (c.ng >> 32) == 0 && c.dim < 0x40000000ull;
         const bool bf16 = c.wfmt != 0;
         for (u32 row = 0; row < c.rows && req_ok; ++row) {
             if (row >= c.ng || c.dim == 0) continue;

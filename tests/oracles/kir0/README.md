@@ -2,8 +2,8 @@
 
 | File | Role |
 |---|---|
-| `rmsnorm_target_r1.s` | Independent twin of the lowering: the gfx1201 program written by hand from the PTX `cuda_rmsnorm` before `kir0_gfx1201.sio` existed (r1: NaN canonicalisation added). |
-| `rmsnorm_target_r1.words` | Its words as assembled by llvm-mc (LLVM 19.1.7 and 20.1.2 agree). `scripts/ci/kir0_gfx1201_gate.sh` holds the Sounio lowering + encoder to them. |
+| `rmsnorm_target_r2.s` | Independent twin of the lowering: the gfx1201 program written by hand from the PTX `cuda_rmsnorm` before `kir0_gfx1201.sio` existed (r1: NaN canonicalisation; r2: the `requires dim < 0x40000000` exit). |
+| `rmsnorm_target_r2.words` | Its words as assembled by llvm-mc (LLVM 19.1.7 and 20.1.2 agree). `scripts/ci/kir0_gfx1201_gate.sh` holds the Sounio lowering + encoder to them. |
 | `rmsnorm_cases.cpp` | Test-case generator and CPU reference (C++23, x86 FTZ\|DAZ) of the kir semantics of `rmsnorm.kir`, written from `self-hosted/gpu/kir/SPEC.md`. |
 | `kfd_rmsnorm.cpp` | Runs the lowered words on a gfx1201 GPU through `/dev/kfd` alone (KFD layer of `../gfx1201/kfd_dispatch.cpp`), two passes per case, untouched elements reported as `U`. |
 

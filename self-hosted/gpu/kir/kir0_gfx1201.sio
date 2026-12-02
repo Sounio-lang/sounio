@@ -8,9 +8,12 @@
 //
 // Slice limits (refused with a message, never guessed): one kernel; dialects det@0 (f32)
 // and simt@0; the order `strided 32 init=0x00000000 then bfly 16 8 4 2 1`; a grid over rows
-// with the grid bound and every loop bound required < 2^32; one block_reduce with step
-// det.fma<f32> and combine det.add<f32>; scalar det ops cvt<u64,f32>, add, mul, div, sqrt;
-// one final simt.map; a variant {f32, bf16}; at most 8 ABI slots.
+// with the grid bound required < 2^32 and every loop bound required <= 2^30 (32-bit byte
+// offsets, no index wrap); one block_reduce with step det.fma<f32> and combine det.add<f32>;
+// scalar det ops cvt<u64,f32>, add, mul, div (inline-constant literals only), sqrt; one final
+// simt.map storing f32 SSA values into rank-2 [grid bound, n] buffers that share n; a variant
+// {f32, bf16} on rank-1 read buffers; exactly 8 ABI slots (one 64-byte s_load_b512). Every
+// limit is a refusal with a message, never a silent lowering.
 //
 // Lowering model (fixed, so the output is a function of the text alone):
 //   s[0:1] kernarg pointer, s2 workgroup id = grid row, v0 lane; slot k of the ABI in
@@ -19,7 +22,8 @@
 //   Reduction: v1 element index, v2 accumulator, v3 byte offset, loads from v4, then two
 //   butterfly registers. Scalar SSA values get fresh VGPRs after those; div/sqrt scratch
 //   follows the scalars. Map: v1 index, v3 4-byte offset, loads from v4, then the 2-byte
-//   offset; a map value reuses the register of an operand that dies on that line.
+//   offset (all below the grid scalars); a map value reuses the register of a map-local
+//   operand that dies on that line, else gets a fresh VGPR above the div/sqrt scratch.
 //   det.div and det.sqrt lower to the sequences LLVM 19 emits for fdiv/sqrt under f32 flush
 //   (div_scale / rcp / Newton fma / div_fmas / div_fixup; rsq with 2^32 scaling and
 //   class fix-up); their agreement with x86 FTZ|DAZ is measured on silicon, not proved.
@@ -42,7 +46,7 @@ var p_d1: [i64; 16] = [0; 16]
 var p_role: [i64; 16] = [0; 16]      // 0 read, 1 write
 var p_slot: [i64; 16] = [0; 16]      // ABI slot, -1 none
 var p_lo32: [i64; 16] = [0; 16]
-var p_lt32: [i64; 16] = [0; 16]      // a `requires p < 0x100000000` exists
+var p_lt32: [i64; 16] = [0; 16]      // tightest `requires p < B` bound, 0 if none
 var g_np: i64 = 0
 var g_var_line: i64 = 0 - 1          // line of `variant`
 var g_var_slot: i64 = 0 - 1          // ABI slot of the variant flag
@@ -71,6 +75,9 @@ var g_lab: [i64; 64] = [0; 64]       // label -> word position (from pass 1)
 var g_nlab: i64 = 0
 var g_maxv: i64 = 0
 var g_maxs: i64 = 0
+var g_vscal0: i64 = 0                // first VGPR of the grid scalars
+var g_vfree0: i64 = 0                // first VGPR above the div/sqrt scratch
+var g_lerr: i64 = 0                  // the lowering refused (message already printed)
 
 // ---------------------------------------------------------------- strings
 
@@ -422,7 +429,7 @@ fn check_decls(src: string, k0: i64) with IO, Mut, Panic, Alloc, Div {
     // abi: every parameter and the variant exactly once
     if abi_line < 0 { fail(k0, "no abi"); return }
     g_nslot = nt(src, abi_line) - 1
-    if g_nslot > 8 { fail(abi_line, "gfx1201 slice: at most 8 ABI slots (one s_load_b512)"); return }
+    if g_nslot != 8 { fail(abi_line, "gfx1201 slice: exactly 8 ABI slots (one s_load_b512 of 64 bytes); fill with pad"); return }
     var s: i64 = 0
     while s < g_nslot {
         let t = tk(src, abi_line, s + 1)
@@ -460,13 +467,19 @@ fn check_decls(src: string, k0: i64) with IO, Mut, Panic, Alloc, Div {
             if nt(src, r) == 4 && str_eq(tk(src, r, 2), "<") {
                 let pi = param_index(src, tk(src, r, 1))
                 if pi < 0 || p_kind[pi as usize] != 1 { fail(r, "requires: u64 parameter expected"); return }
-                if parse_hex(tk(src, r, 3)) != 4294967296 {
-                    fail(r, "gfx1201 slice: only `requires P < 0x100000000` is lowered")
+                let bnd = parse_hex(tk(src, r, 3))
+                if bnd < 1 || bnd > 4294967296 {
+                    fail(r, "gfx1201 slice: `requires P < B` with 0 < B <= 0x100000000")
                     return
                 }
-                p_lt32[pi as usize] = 1
-                g_req_lt[g_nreq_lt as usize] = pi
-                g_nreq_lt = g_nreq_lt + 1
+                // one entry per parameter (the tightest bound), in order of first appearance
+                if p_lt32[pi as usize] == 0 {
+                    g_req_lt[g_nreq_lt as usize] = pi
+                    g_nreq_lt = g_nreq_lt + 1
+                    p_lt32[pi as usize] = bnd
+                } else if bnd < p_lt32[pi as usize] {
+                    p_lt32[pi as usize] = bnd
+                }
             } else if nt(src, r) == 4 && str_eq(tk(src, r, 1), "disjoint") {
                 let a = param_index(src, tk(src, r, 2))
                 let b = param_index(src, tk(src, r, 3))
@@ -551,6 +564,19 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
     g_grid_bound = param_index(src, tk(src, gl, 3))
     if g_grid_bound < 0 || p_kind[g_grid_bound as usize] != 1 { fail(gl, "grid bound: u64 parameter"); return }
     if p_lt32[g_grid_bound as usize] == 0 { fail(gl, "gfx1201 slice: the grid bound needs `requires B < 0x100000000`"); return }
+    // rank-2 buffers: shape [grid bound, n] with one shared n (one row stride), f32 elements
+    var d1: i64 = 0 - 1
+    var q2: i64 = 0
+    while q2 < g_np {
+        let i = q2 as usize
+        if p_kind[i] == 0 && p_ndim[i] == 2 {
+            if p_d0[i] != g_grid_bound { fail(p_line[i], "gfx1201 slice: a rank-2 buffer has shape [grid bound, n]"); return }
+            if d1 >= 0 && p_d1[i] != d1 { fail(p_line[i], "gfx1201 slice: rank-2 buffers share one inner extent"); return }
+            if p_elem[i] != 0 { fail(p_line[i], "gfx1201 slice: rank-2 buffers of variant elements are not lowered"); return }
+            d1 = p_d1[i]
+        }
+        q2 = q2 + 1
+    }
     g_body0 = gl + 1
     var k = gl + 1
     var nreduce: i64 = 0
@@ -577,8 +603,8 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
             let iv = tk(src, k, 1)
             let n = tk(src, k, 3)
             let np = param_index(src, n)
-            if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 {
-                fail(k, "gfx1201 slice: map bound is a u64 parameter with `requires < 0x100000000`")
+            if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 || p_lt32[np as usize] > 1073741824 {
+                fail(k, "gfx1201 slice: map bound is a u64 parameter with `requires N < B`, B <= 0x40000000 (32-bit byte offsets)")
                 return
             }
             k = k + 1
@@ -589,6 +615,9 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                     let pi = check_index(src, k, tk(src, k, 1), tk(src, k, 2), rowv, iv, n)
                     if pi < 0 { return }
                     if p_role[pi as usize] != 1 { fail(k, "store into a read buffer"); return }
+                    if p_ndim[pi as usize] != 2 { fail(k, "gfx1201 slice: a row grid stores into rank-2 [grid bound, loop bound] buffers (injective writes)"); return }
+                    if p_elem[pi as usize] != 0 { fail(k, "gfx1201 slice: stores of variant elements are not lowered"); return }
+                    if !starts_with(tk(src, k, 3), "%") { fail(k, "gfx1201 slice: a store writes an SSA value"); return }
                     use_operand(src, k, tk(src, k, 3), p_elem[pi as usize] * 2, 2)
                     nstore = nstore + 1
                 } else {
@@ -608,6 +637,10 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                         if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.mul<f32> a b`"); return }
                         use_operand(src, k, tk(src, k, 4), 0, 2)
                         use_operand(src, k, tk(src, k, 5), 0, 2)
+                        if !starts_with(tk(src, k, 4), "%") && !starts_with(tk(src, k, 5), "%") {
+                            fail(k, "gfx1201 slice: at least one operand of add/mul is an SSA value")
+                            return
+                        }
                     } else {
                         fail(k, str_concat("gfx1201 slice: op not lowered inside map: ", op))
                         return
@@ -642,8 +675,8 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                 let iv = tk(src, k, 6)
                 let n = tk(src, k, 8)
                 let np = param_index(src, n)
-                if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 {
-                    fail(k, "gfx1201 slice: reduce bound is a u64 parameter with `requires < 0x100000000`")
+                if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 || p_lt32[np as usize] > 1073741824 {
+                    fail(k, "gfx1201 slice: reduce bound is a u64 parameter with `requires N < B`, B <= 0x40000000 (32-bit byte offsets)")
                     return
                 }
                 let head = k
@@ -653,11 +686,12 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                     if yielded { fail(k, "yield ends the region"); return }
                     if str_eq(tk(src, k, 0), "yield") {
                         if nt(src, k) != 3 { fail(k, "fma step yields two f32 values"); return }
+                        if !starts_with(tk(src, k, 1), "%") || !starts_with(tk(src, k, 2), "%") { fail(k, "gfx1201 slice: yield region values"); return }
                         use_operand(src, k, tk(src, k, 1), 0, 1)
                         use_operand(src, k, tk(src, k, 2), 0, 1)
                         yielded = true
                     } else {
-                        if nt(src, k) != 6 || !str_eq(tk(src, k, 3), "simt.load") || ty_code(tk(src, k, 1)) != 0 {
+                        if nt(src, k) != 6 || !str_eq(tk(src, k, 2), "=") || !str_eq(tk(src, k, 3), "simt.load") || ty_code(tk(src, k, 1)) != 0 {
                             fail(k, "gfx1201 slice: a reduce body is f32 loads then yield")
                             return
                         }
@@ -685,9 +719,21 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                 use_operand(src, k, tk(src, k, 4), 0, 0)
                 use_operand(src, k, tk(src, k, 5), 0, 0)
                 if g_err != 0 { return }
+                if str_eq(op, "det.div<f32>") {
+                    let la = starts_with(tk(src, k, 4), "0x") && f32_code(parse_hex(tk(src, k, 4))) == 255
+                    let lb = starts_with(tk(src, k, 5), "0x") && f32_code(parse_hex(tk(src, k, 5))) == 255
+                    if la || lb {
+                        fail(k, "gfx1201 slice: a div literal must be an inline constant (0, +-0.5, +-1, +-2, +-4)")
+                        return
+                    }
+                } else if !starts_with(tk(src, k, 4), "%") && !starts_with(tk(src, k, 5), "%") {
+                    fail(k, "gfx1201 slice: at least one operand of add/mul is an SSA value")
+                    return
+                }
                 define(src, k, 0, 0)
             } else if str_eq(op, "det.sqrt<f32>") {
                 if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.sqrt<f32> a`"); return }
+                if !starts_with(tk(src, k, 4), "%") { fail(k, "gfx1201 slice: sqrt of an SSA value"); return }
                 use_operand(src, k, tk(src, k, 4), 0, 0)
                 if g_err != 0 { return }
                 define(src, k, 0, 0)
@@ -701,6 +747,19 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
     if g_err != 0 { return }
     g_body1 = k
     if nreduce != 1 || !seen_map { fail(k, "gfx1201 slice: one block_reduce and one final map"); return }
+    // in-place lowerings: the operand of sqrt and of widen must die on that line
+    var j = g_body0
+    while j < g_body1 {
+        let op = tk(src, j, 3)
+        if str_eq(op, "det.sqrt<f32>") || str_eq(op, "det.widen<wfmt,f32>") {
+            let si = sym_index(src, tk(src, j, 4))
+            if si < 0 || s_last[si as usize] != j {
+                fail(j, "gfx1201 slice: the operand of sqrt / widen is rewritten in place and must not be used later")
+                return
+            }
+        }
+        j = j + 1
+    }
     if k + 2 != g_nl || !str_eq(ln(src, k + 1), "}") { fail(k, "the kernel ends after the grid") }
 }
 
@@ -961,7 +1020,7 @@ fn buf_base(p: i64) -> i64 with Mut {
     slot_lo(p_slot[p as usize])
 }
 
-fn lower(src: string) -> string with Mut, Panic, Alloc, Div {
+fn lower(src: string) -> string with IO, Mut, Panic, Alloc, Div {
     g_pc = 0
     g_nlab = 0
     g_maxv = 1
@@ -975,9 +1034,25 @@ fn lower(src: string) -> string with Mut, Panic, Alloc, Div {
     // requires P < 2^32: high word zero, else exit with no write
     var q: i64 = 0
     while q < g_nreq_lt {
-        let hi = slot_lo(p_slot[g_req_lt[q as usize] as usize]) + 1
+        let rp = g_req_lt[q as usize]
+        let hi = slot_lo(p_slot[rp as usize]) + 1
         o = sopc(o, "s_cmp_lg_u32", "cmpLgU32", opnd(sg(hi), 0), "0", hi, 128)
         o = branch(o, "s_cbranch_scc1", "cbranchScc1", lexit)
+        let bnd = p_lt32[rp as usize]
+        if bnd < 4294967296 {
+            // low word >= B: exit. B as an inline constant when one has its 32 bits (an integer
+            // 0..64, or the bit pattern of an inline float, which is what a b32 operand reads:
+            // 0x40000000 = 2.0 = code 244, LLVM's choice too), else a 32-bit literal.
+            var bc: i64 = 255
+            var bl = bnd
+            if bnd <= 64 { bc = 128 + bnd; bl = 0 } else if f32_code(bnd) != 255 { bc = f32_code(bnd); bl = 0 }
+            var w: i64 = 1
+            if bc == 255 { w = 2 }
+            let lo = hi - 1
+            o = emit(o, cat3(cat3("s_cmp_ge_u32 ", opnd(sg(lo), 0), ", "), hex_of(bnd), ""), "sopc", "cmpGeU32",
+                cat3(f2(lo, bc), " ", i64_to_string(bl)), w)
+            o = branch(o, "s_cbranch_scc1", "cbranchScc1", lexit)
+        }
         q = q + 1
     }
     // grid: row = s2 < bound
@@ -1035,6 +1110,8 @@ fn lower(src: string) -> string with Mut, Panic, Alloc, Div {
     // the reduce accumulator is v2; the other scalars start after the reduce registers
     var vnext = 4 + nload + 2
     let scratch = vnext + nscal - 1
+    g_vscal0 = vnext
+    g_vfree0 = scratch + 5
     while k < g_body1 {
         let op = tk(src, k, 3)
         if starts_with(op, "simt.block_reduce<") {
@@ -1134,7 +1211,7 @@ fn lower(src: string) -> string with Mut, Panic, Alloc, Div {
 }
 
 // the map, one loop per variant alternative behind the ABI flag (f32 first, flag != 0 -> bf16)
-fn lower_map(src: string, out: string, k: i64, lexit: i64) -> string with Mut, Panic, Alloc, Div {
+fn lower_map(src: string, out: string, k: i64, lexit: i64) -> string with IO, Mut, Panic, Alloc, Div {
     var o = out
     o = vop1(o, "v_mov_b32_e32", "movB32", 1, vg(0), 0)
     var lbf = 0 - 1
@@ -1153,7 +1230,7 @@ fn lower_map(src: string, out: string, k: i64, lexit: i64) -> string with Mut, P
     o
 }
 
-fn lower_map_body(src: string, out: string, k: i64, lexit: i64, alt: i64) -> string with Mut, Panic, Alloc, Div {
+fn lower_map_body(src: string, out: string, k: i64, lexit: i64, alt: i64) -> string with IO, Mut, Panic, Alloc, Div {
     var o = out
     let n = param_lo(src, tk(src, k, 3))
     let lloop = new_label()
@@ -1178,7 +1255,11 @@ fn lower_map_body(src: string, out: string, k: i64, lexit: i64, alt: i64) -> str
     }
     if need2 { o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", off2, 129, 1, 0, "") }
     var lr: i64 = 4
-    var vfree = off2 + 1
+    if off2 >= g_vscal0 {
+        if g_lerr == 0 { println("kir0: gfx1201 slice: too many map loads for the register model (they would overwrite grid scalars)") }
+        g_lerr = 1
+    }
+    var vfree = g_vfree0
     j = k + 1
     while !str_eq(ln(src, j), "}") {
         if str_eq(tk(src, j, 3), "simt.load") {
@@ -1267,7 +1348,8 @@ fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
     if g_err != 0 { return 1 }
     g_pass = 1
     let o1 = lower(src)
-    if starts_with(o1, "ERROR") { print(o1) return 1 }
+    if starts_with(o1, "ERROR") { print(o1); return 1 }
+    if g_lerr != 0 { return 1 }
     g_pass = 2
     let o2 = lower(src)
     if meta {

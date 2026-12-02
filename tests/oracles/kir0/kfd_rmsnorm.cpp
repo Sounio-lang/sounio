@@ -250,6 +250,8 @@ bool read_cases(const std::string& text, std::vector<Case>& cs) {
             }
         } else if (t == "end") {
             if (!open || c.x.size() != static_cast<std::size_t>(c.rows) * c.alloc_dim || c.w.size() != c.alloc_dim) return false;
+            // a case that can write must lay its rows out with its real dim (buffers are alloc_dim wide)
+            if ((c.ng >> 32) == 0 && c.dim < 0x40000000ull && c.dim != 0 && c.dim != c.alloc_dim) return false;
             cs.push_back(c);
             open = false;
         } else if (!t.empty()) {

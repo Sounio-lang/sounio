@@ -9,7 +9,7 @@
 # network. Submit it with the radeon gres; it never uses srun --overlap.
 #
 # P0 is checked here, before the job exists: the Madaros-compiled lowering + encoder turn
-# self-hosted/gpu/kir/rmsnorm.kir into exactly tests/oracles/kir0/rmsnorm_target_r1.words
+# self-hosted/gpu/kir/rmsnorm.kir into exactly tests/oracles/kir0/rmsnorm_target_r2.words
 # (the hand target assembled by llvm-mc), and --meta reports 17 VGPRs.
 set -euo pipefail
 
@@ -31,7 +31,7 @@ mc "$ROOT/self-hosted/gpu/amdgpu_gfx1201_encode.sio" "$W/enc"
 mkdir "$W/p"
 "$W/kir0" "$ROOT/self-hosted/gpu/kir/rmsnorm.kir" >"$W/rms.tsv"
 "$W/enc" "$W/rms.tsv" | tr ' ' '\n' >"$W/p/words.txt"
-cmp -s "$W/p/words.txt" "$ROOT/tests/oracles/kir0/rmsnorm_target_r1.words" || fail "P0: lowered words differ from the hand target"
+cmp -s "$W/p/words.txt" "$ROOT/tests/oracles/kir0/rmsnorm_target_r2.words" || fail "P0: lowered words differ from the hand target"
 VGPRS="$("$W/kir0" --meta "$ROOT/self-hosted/gpu/kir/rmsnorm.kir" | sed -n 's/^vgprs //p')"
 [[ "$VGPRS" == 17 ]] || fail "P0: vgprs $VGPRS"
 g++ -std=c++23 -O2 -static -Wall -Wextra -Werror -o "$W/p/kfd_rmsnorm" "$ROOT/tests/oracles/kir0/kfd_rmsnorm.cpp"
@@ -63,7 +63,7 @@ cat <<EOF
 # P0 (held before this file was written): lowered words == hand target via llvm-mc, 17 VGPRs.
 #
 # PREDICTION (written before submission, 2026-12-02)
-#  P1  All 89 cases dispatch and complete (one wave32 per grid row, rsrc1 VGPR granule 2,
+#  P1  All 90 cases dispatch and complete (one wave32 per grid row, rsrc1 VGPR granule 2,
 #      FP32 flush, no LDS allocated); each case run twice with different sentinels gives
 #      the same bits (differ 0).
 #  P2  gpu.txt == ref.txt byte for byte: every output element equal to the x86 FTZ|DAZ
