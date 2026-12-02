@@ -33,6 +33,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -247,15 +248,24 @@ int main(int argc, char** argv) {
     {
         std::istringstream in(slurp(argv[2]));
         std::string line;
+        // Every field is validated before conversion: exactly five tokens, and
+        // the four operands/reference are 8-digit hex (no partial tokens, no
+        // values wider than 32 bits), so the output never normalizes bad input.
+        auto hex8 = [](const std::string& s, std::uint32_t& v) {
+            if (s.size() != 8 || s.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+            v = static_cast<std::uint32_t>(std::stoul(s, nullptr, 16));
+            return true;
+        };
         while (std::getline(in, line)) {
-            if (line.empty()) continue;
             std::istringstream ls(line);
             Row r;
-            std::string sa, sb, sc, sref;
-            if (!(ls >> r.op >> sa >> sb >> sc >> sref)) { std::fprintf(stderr, "kfd_dispatch: bad line '%s'\n", line.c_str()); return 2; }
-            r.a = static_cast<std::uint32_t>(std::stoul(sa, nullptr, 16));
-            r.b = static_cast<std::uint32_t>(std::stoul(sb, nullptr, 16));
-            r.c = static_cast<std::uint32_t>(std::stoul(sc, nullptr, 16));
+            std::string sa, sb, sc, sref, extra;
+            std::uint32_t ref = 0;
+            if (!(ls >> r.op >> sa >> sb >> sc >> sref) || (ls >> extra) || !hex8(sa, r.a) || !hex8(sb, r.b) ||
+                !hex8(sc, r.c) || !hex8(sref, ref)) {
+                std::fprintf(stderr, "kfd_dispatch: bad vector line %zu '%s'\n", rows.size() + 1, line.c_str());
+                return 2;
+            }
             if (r.op == "fma") { r.ka = r.a; r.kb = r.b; r.kc = r.c; }
             else if (r.op == "mul") { r.ka = r.a; r.kb = r.b; r.kc = 0x80000000u; }
             else if (r.op == "add") { r.ka = r.a; r.kb = 0x3F800000u; r.kc = r.b; }
@@ -391,7 +401,8 @@ int main(int argc, char** argv) {
     put32(180, 1u << 1);               // queue_properties = IS_PTR64
     auto* wptr = reinterpret_cast<std::uint64_t*>(aq + 56);    // write_dispatch_id
     auto* rptr = reinterpret_cast<std::uint64_t*>(aq + 128);   // read_dispatch_id
-    Bo eop = alloc(d, 4096, kfd::kMemVram | kfd::kMemWritable | kfd::kMemExecutable | kfd::kMemNoSubstitute, false);
+    // Mapped at least as large as the size advertised to CREATE_QUEUE.
+    Bo eop = alloc(d, std::max<std::uint64_t>(eop_size, 4096), kfd::kMemVram | kfd::kMemWritable | kfd::kMemExecutable | kfd::kMemNoSubstitute, false);
     Bo cwsr = alloc(d, align_up(cwsr_size + debug_mem, 4096), kfd::kMemGtt | kfd::kMemWritable | kfd::kMemNoSubstitute, true);
     {
         // HsaUserContextSaveAreaHeader: the debugger fields libhsakmt fills.
