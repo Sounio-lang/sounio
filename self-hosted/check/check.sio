@@ -2905,7 +2905,7 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
                         return ty_named(mangled)
                     }
                     s3b_origin_record(mangled, tmpl_name, type_entry_list_clone(&lowered_args))
-                    let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &lowered_args)
+                    let mono_fields = s3b_mono_fields_inplace((*c).structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
                     let mono_info = StructInfo {
                         name: mangled,
                         fields: mono_fields.0,
@@ -12770,7 +12770,14 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                             // Inside a generic body the struct's parameter is the in-scope parameter of
                             // the same name (`impl HeapVec<T> { .. HeapVec { .. } }`), the convention the
                             // specializer already uses. Only outside one is the literal sourceless.
-                            inferred.args[lit_pi] = ty_named(si.type_param_names[lit_pi])
+                            // S3b: inside a generic fn the parameter is that fn's scoped TyParam;
+                            // an impl-level parameter (not declared by the fn) stays named.
+                            let lit_tp = s3b_lower_fn_type_param(si.type_param_names[lit_pi])
+                            if lit_tp.kind == TypeKind::TyParam {
+                                inferred.args[lit_pi] = lit_tp
+                            } else {
+                                inferred.args[lit_pi] = ty_named(si.type_param_names[lit_pi])
+                            }
                         } else if (*c).error_count == lit_err0 {
                             checker_report_error_at_inplace(c, e.span, 317, 0, 0, 0)
                             lit_bad = true
@@ -12812,9 +12819,13 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                     let mangled = mangle_generic_name(&si_name, &args)
                     // Monomorphize if not already present (finalize 16687-16702).
                     let existing_idx = struct_table_find((*c).structs, mangled)
+                    if existing_idx >= 0 && s3b_origin_find(mangled) == 0 {
+                        s3b_origin_record(mangled, si_name, type_entry_list_clone(&args))
+                    }
                     if existing_idx < 0 {
                     let si_tp_buf = TypeParamBuf { names: si.type_param_names, count: si.type_param_count }
-                    let mono_fields = monomorphize_fields(si_fields, si_tp_buf, &args)
+                    s3b_origin_record(mangled, si_name, type_entry_list_clone(&args))
+                    let mono_fields = s3b_mono_fields_inplace((*c).structs, si_fields, si_tp_buf, type_entry_list_clone(&args))
                         let mono_info = StructInfo {
                             name: mangled,
                             fields: mono_fields.0,
@@ -28698,7 +28709,7 @@ impl Checker {
                             (c, ty_named(mangled))
                         } else {
                             // Monomorphize: substitute type params in fields
-                            let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &lowered_args)
+                            let mono_fields = s3b_mono_fields_inplace(c.structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
                             let mono_info = StructInfo {
                                 name: mangled,
                                 fields: mono_fields.0,
@@ -37600,7 +37611,7 @@ impl Checker {
                 let existing_idx = struct_table_find(c.structs, mangled)
                 if existing_idx < 0 {
                     // Monomorphize
-                    let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &args)
+                    let mono_fields = s3b_mono_fields_inplace(c.structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&args))
                     let mono_info = StructInfo {
                         name: mangled,
                         fields: mono_fields.0,
@@ -38427,15 +38438,68 @@ fn s3b_mangle_append_decimal(result: &! Name, v: i64) with Mut, Panic, Div {
 }
 
 // The nominal monomorph of template `tmpl_idx` at `args` (registered if new).
+// S3b: monomorphs under construction (a recursive template field such as
+// `next: Option<Box<Node<T>>>` must not rebuild the monomorph being built).
+struct S3bBuilding {
+    name: Name,
+    next: i64,
+}
+
+var S3B_BUILDING_HEAD: i64 = 0
+
+fn s3b_building(name: Name) -> bool with Mut, Panic, Div {
+    var p = S3B_BUILDING_HEAD
+    while p != 0 {
+        let b = p as *mut S3bBuilding
+        if name_eq((*b).name, name) {
+            return true
+        }
+        p = (*b).next
+    }
+    false
+}
+
+// S3b: field types of a monomorph, substituted origin-aware, so a field typed
+// by another generic instance (`inner: Inner<T>`) is rebuilt for the arguments
+// (`Inner__i64`), not left as the template's `Inner__T`.
+fn s3b_mono_fields_inplace(st: *mut StructTable, fields: Option<Box<FieldInfoList> >, tp_buf: TypeParamBuf, args: TypeEntryList) -> (Option<Box<FieldInfoList> >, i64) with IO, Mut, Panic, Div, Alloc {
+    match fields {
+        None => {
+            let empty_fields: Option<Box<FieldInfoList> > = None
+            return (empty_fields, 0)
+        }
+        Some(fl) => {
+            let head = (*fl).head
+            let new_ty = s3b_subst_inplace(st, head.ty, tp_buf, type_entry_list_clone(&args))
+            let new_head = FieldInfo { name: head.name, ty: new_ty, is_pub: head.is_pub }
+            let rest = s3b_mono_fields_inplace(st, (*fl).tail, tp_buf, args)
+            return (Some(Box::new(FieldInfoList { head: new_head, tail: rest.0 })), 1 + rest.1)
+        }
+    }
+    let empty_fields: Option<Box<FieldInfoList> > = None
+    (empty_fields, 0)
+}
+
 fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
     let tmpl = struct_table_get(st, tmpl_idx)
     let mangled = mangle_generic_name(&tmpl.name, &args)
     if struct_table_find(st, mangled) >= 0 {
+        if s3b_origin_find(mangled) == 0 {
+            s3b_origin_record(mangled, tmpl.name, type_entry_list_clone(&args))
+        }
         return ty_named(mangled)
     }
     let tmpl_tp_buf = TypeParamBuf { names: tmpl.type_param_names, count: tmpl.type_param_count }
     s3b_origin_record(mangled, tmpl.name, type_entry_list_clone(&args))
-    let mono_fields = monomorphize_fields(field_info_list_clone(&tmpl.fields), tmpl_tp_buf, &args)
+    if s3b_building(mangled) {
+        return ty_named(mangled)
+    }
+    let guard = heap_alloc(512) as *mut S3bBuilding
+    (*guard).name = mangled
+    (*guard).next = S3B_BUILDING_HEAD
+    S3B_BUILDING_HEAD = guard as i64
+    let mono_fields = s3b_mono_fields_inplace(st, field_info_list_clone(&tmpl.fields), tmpl_tp_buf, type_entry_list_clone(&args))
+    S3B_BUILDING_HEAD = (*guard).next
     let mono_info = StructInfo {
         name: mangled,
         fields: mono_fields.0,
