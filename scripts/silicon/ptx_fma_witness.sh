@@ -38,6 +38,12 @@
 #  0 NaN class); det-binary32-check on the ftz output: afterRounding 0,
 #  beforeRounding 904 (the R9700 and x86 counts). Every NVIDIA NaN is 0x7FFFFFFF
 #  (19,726 rows); NaN payloads differ from the R9700 on 14,926 flush rows.
+#
+# REVIEW 1 (prediction before rerun): P5 now checks the ieee-mode NaNs too.
+#  The stored outputs of 9a2d60821 and 3fafe8c92 show only 0x7FFFFFFF in
+#  cross_ieee.txt, and the model (NVIDIA fma always writes its canonical
+#  NaN, independent of FTZ) predicts the rerun keeps P0-P5 and the same
+#  output hashes.
 # From that run on, the script enforces the measured outcome (exit 1 otherwise).
 set -euo pipefail
 
@@ -118,5 +124,7 @@ grep -qx 'same_ftz=0' "$OUT/p2.txt" && grep -qx 'same_ieee=0' "$OUT/p2.txt" || f
 [[ $rc_triple -eq 0 ]] && grep -q '^triple: n=[0-9]* vs_x86ftz up=0 down=0 other=0 nanclass=0;' "$OUT/triple.txt" \
   || fail "P4: NVIDIA ftz differs from x86 FTZ|DAZ"
 [[ $rc_xf -eq 0 ]] || fail "P4: NVIDIA ftz differs from the R9700 flush run"
-[[ "$(grep '^nanB ' "$OUT/cross_ftz.txt" | cut -d' ' -f2 | sort -u)" == 7fffffff ]] || fail "P5: an NVIDIA NaN other than 0x7FFFFFFF"
+for x in ieee ftz; do
+  [[ "$(grep '^nanB ' "$OUT/cross_$x.txt" | cut -d' ' -f2 | sort -u)" == 7fffffff ]] || fail "P5: an NVIDIA $x-mode NaN other than 0x7FFFFFFF"
+done
 echo "PASS: NVIDIA (two GPUs) = AMD R9700 = x86 on every non-NaN row in both modes. Run det-binary32-check after/before on $OUT/rtx8000/out_ftz.txt for the Lean model."
