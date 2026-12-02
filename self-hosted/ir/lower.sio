@@ -1976,6 +1976,10 @@ let LOWER_GLOBAL_SCALAR_I64: i64 = 1
 // load path and IndexGet treated the init word as a pointer → SEGV.
 let LOWER_GLOBAL_ARRAY: i64 = 4
 let LOWER_GLOBAL_SCALAR_STRING: i64 = 5
+// Fixed array global whose element is a word scalar (i16..u64, not packed
+// i8/u8, not f64 which is LOWER_GLOBAL_ELEM_F64): an address base like
+// LOWER_GLOBAL_ARRAY, and also value-copyable (emit_global_array_value_copy).
+let LOWER_GLOBAL_ARRAY_WORD: i64 = 6
 
 // Inter-procedural FO transfer table (module-global so it survives Lowerer
 // by-value churn). Reset at each program-items lower start.
@@ -12832,7 +12836,7 @@ fn lower_type_expr_is_array(te: &TypeExpr) -> bool with Mut, Panic, Div {
 
 fn lower_global_kind_is_array_base(kind: i64) -> bool {
     // Bases that IndexGet must address via BSS_BASE+off (not load the init word).
-    kind == LOWER_GLOBAL_ELEM_F64 || kind == LOWER_GLOBAL_ARRAY
+    kind == LOWER_GLOBAL_ELEM_F64 || kind == LOWER_GLOBAL_ARRAY || kind == LOWER_GLOBAL_ARRAY_WORD
 }
 
 fn lower_global_elem_kind(ty_opt: &Option<Box<TypeExpr>>) -> i64 with Mut, Panic, Div {
@@ -12842,6 +12846,7 @@ fn lower_global_elem_kind(ty_opt: &Option<Box<TypeExpr>>) -> i64 with Mut, Panic
             if lower_type_expr_is_array_of_f64(&(*ty)) { return LOWER_GLOBAL_ELEM_F64 }
             // Any fixed array (incl. [i64; 1], [i8; N], …) needs address form.
             // Must precede the integer-scalar check: TypeArray is not TypeNamed.
+            if lower_type_expr_fixed_array_word_scalar_ref(&(*ty)) { return LOWER_GLOBAL_ARRAY_WORD }
             if lower_type_expr_is_array(&(*ty)) { return LOWER_GLOBAL_ARRAY }
             // Scalar integers: needed so print/println of `var G: i64` routes to
             // print_int (same SEGV class as untyped f64 → char*).
@@ -20814,6 +20819,83 @@ impl Lowerer {
         (lo, wide_reg)
     }
 
+    // A module-level `[T; N]` with T a word scalar lives flat in BSS with no
+    // object header: its rvalue is the data address (see the BSS_GLOBAL arm of
+    // ident lowering), which IrIndexGet label_id=2 reads directly. A BY-VALUE use
+    // -- a call argument, a let/var initializer, an assignment -- must instead
+    // receive a fresh array object holding a copy. Handed the address itself,
+    // the receiver aliased the global and, taking the address for an object base,
+    // read and wrote every element one 32-byte header (4 slots) late; the
+    // ADR-023 bounds probe caught it in lower.sio's own tg_corr_in(TG_CR_M, ..).
+    // Packed byte globals (hyper kind 1/17) and arrays of non-word elements are
+    // left alone. Returns `reg` unchanged when `name` is not such a global.
+    fn emit_global_array_value_copy(self, name: Name, reg: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if self.lookup_local(name) >= 0 { return (self, reg) }
+        let fn_id = lowerer_lookup_fn_id_by_name_ref(&self, name)
+        if fn_id < 0 || fn_id >= self.module.fn_count { return (self, reg) }
+        if ir_fn_get(&(*self.module), fn_id as usize).compile_strategy != IR_STRATEGY_BSS_GLOBAL { return (self, reg) }
+        let g_kind = lower_global_type_table_lookup(&(*self.global_types), fn_id)
+        if g_kind != LOWER_GLOBAL_ARRAY_WORD && g_kind != LOWER_GLOBAL_ELEM_F64 { return (self, reg) }
+        let hyper_kind = ir_fn_get(&(*self.module), fn_id as usize).hyper_algebra_kind
+        if hyper_kind == 1 || hyper_kind == 17 { return (self, reg) }
+        let elem_count = ir_fn_get(&(*self.module), fn_id as usize).bss_size / 8
+        if elem_count <= 0 { return (self, reg) }
+        let elem_is_float = g_kind == LOWER_GLOBAL_ELEM_F64
+
+        let pair_dst = self.fresh_reg()
+        var lo = pair_dst.0
+        let dst_reg = pair_dst.1
+        lo = lo.emit(ir_alloc_array(dst_reg, lo.aggregate_storage_bytes(elem_count), elem_count))
+        if elem_is_float {
+            lo = lo.emit(ir_mark_float_reg(dst_reg))
+            lo = lo.bind_reg_array_elem_float(dst_reg)
+        }
+
+        let pair_idx = lo.emit_i64_const(0)
+        lo = pair_idx.0
+        let idx_reg = pair_idx.1
+        let pair_limit = lo.emit_i64_const(elem_count)
+        lo = pair_limit.0
+        let limit_reg = pair_limit.1
+        let pair_one = lo.emit_i64_const(1)
+        lo = pair_one.0
+        let one_reg = pair_one.1
+        let pair_top = lo.fresh_label()
+        lo = pair_top.0
+        let top_label = pair_top.1
+        let pair_end = lo.fresh_label()
+        lo = pair_end.0
+        let end_label = pair_end.1
+
+        lo = lo.emit(ir_label(top_label))
+        let pair_cond = lo.fresh_reg()
+        lo = pair_cond.0
+        let cond_reg = pair_cond.1
+        lo = lo.emit(ir_binop(cond_reg, idx_reg, BinaryOp::OpLt, limit_reg))
+        lo = lo.emit(ir_branch_false(cond_reg, end_label))
+
+        let pair_elem = lo.fresh_reg()
+        lo = pair_elem.0
+        let elem_reg = pair_elem.1
+        // label_id 2: raw word load from the BSS data address, as `G[i]` does.
+        var load_instr = ir_index_get(elem_reg, reg, idx_reg)
+        load_instr.label_id = 2
+        if elem_is_float {
+            load_instr.imm_flags = IR_FLOAT_REG_MARKER_FLAG
+        }
+        lo = lo.emit(load_instr)
+        lo = lo.emit(ir_index_set(dst_reg, idx_reg, elem_reg))
+
+        let pair_next = lo.fresh_reg()
+        lo = pair_next.0
+        let next_reg = pair_next.1
+        lo = lo.emit(ir_binop(next_reg, idx_reg, BinaryOp::OpAdd, one_reg))
+        lo = lo.emit(ir_copy(idx_reg, next_reg))
+        lo = lo.emit(ir_jump(top_label))
+        lo = lo.emit(ir_label(end_label))
+        (lo, dst_reg)
+    }
+
     fn emit_fixed_array_value_copy(self, src_reg: i64, elem_count: i64, elem_is_float: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if self.fo_array_has_base(src_reg) {
             return (self.fo_container_refuse(), src_reg)
@@ -21372,6 +21454,8 @@ impl Lowerer {
     // keep the handle.
     fn emit_ident_aggregate_value_copy(self, name: Name, reg: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if self.lookup_local(name) < 0 {
+            let global_arr = self.emit_global_array_value_copy(name, reg)
+            if global_arr.1 != reg { return global_arr }
             // #2355: `x = G` / `G2 = G` from a struct-typed module global copies
             // too, as lean_single does; storing the handle aliased the global.
             let global_st = self.global_struct_type_name(name)
@@ -38679,7 +38763,11 @@ impl Lowerer {
         match s.expr {
             Some(rhs_ident) => {
                 if (*rhs_ident).kind == ExprKind::ExprIdent {
-                    if fixed_array_len >= 0 && fixed_array_word_scalar {
+                    let global_arr_pair = lo.emit_global_array_value_copy((*rhs_ident).name, reg)
+                    if global_arr_pair.1 != reg {
+                        lo = global_arr_pair.0
+                        bind_reg = global_arr_pair.1
+                    } else if fixed_array_len >= 0 && fixed_array_word_scalar {
                         let array_copy_pair = lo.emit_fixed_array_value_copy(reg, fixed_array_len, rhs_array_elem_is_float)
                         lo = array_copy_pair.0
                         bind_reg = array_copy_pair.1
@@ -41262,6 +41350,13 @@ impl Lowerer {
                     f128_bit = f128_bit * 2
                     lo = pair_head.0
                     var arg_reg = pair_head.1
+                    // A module-level word array passed by value gets its own copy;
+                    // its bare rvalue is a header-less BSS address.
+                    if !borrow && (*list).head.kind == ExprKind::ExprIdent {
+                        let global_arr = lo.emit_global_array_value_copy((*list).head.name, arg_reg)
+                        lo = global_arr.0
+                        arg_reg = global_arr.1
+                    }
                     // Wide-integer param: pass the address of a limb array.
                     let param_limbs = lower_wide_param_limbs_at(wide_limbs, arg_idx)
                     if param_limbs > 1 {
