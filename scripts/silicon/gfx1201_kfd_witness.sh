@@ -35,6 +35,15 @@
 #      afterRounding like x86 (P3 falsified); "down" > 0 = beforeRounding.
 #  P4  NaN: 0 NaN-class mismatches in both modes; payloads differ from x86
 #      (x86 default NaN 0xFFC00000; GPU predicted to generate 0x7FC00000).
+#
+# OUTCOME (2026-12-02, commit dbc10b13c5, dl380 gfx1201, 106,992 rows, seed 20261202)
+#  P0, P1, P2 held. P3 FALSIFIED: flush differs from x86 FTZ|DAZ on 0 rows
+#  (up = down = other = 0) and rule D fails on 378 rows, all of them the window
+#  above: RDNA4 detects tininess after rounding with an unbounded exponent, as
+#  x86 does, not by masking the gradual-underflow result. det-binary32-check:
+#  afterRounding 0 mismatches, beforeRounding 904 (all boundary). P4: NaN class
+#  held; the generated NaN is 0xFFC00000, not the predicted 0x7FC00000.
+# From that run on, the script enforces the measured outcome (exit 1 otherwise).
 set -euo pipefail
 
 COMMIT="${1:?commit}"
@@ -96,4 +105,7 @@ set -e
 grep -v '^diff' "$OUT/ieee_vs_x86.txt"
 tail -1 "$OUT/triple.txt"
 sha256sum "$OUT"/out_*.txt "$OUT/vectors.txt"
-echo "ieee rc=$rc_ieee (scoring of P2-P4 against the prediction is done in the receipt)"
+[[ $rc_ieee -eq 0 ]] || fail "no-flush run differs from x86 IEEE"
+grep -q '^triple: n=[0-9]* vs_x86ftz up=0 down=0 other=0 nanclass=0;' "$OUT/triple.txt" \
+  || fail "flush run differs from x86 FTZ|DAZ (tininess after rounding)"
+echo "PASS: gfx1201 no-flush = x86 IEEE; gfx1201 flush = x86 FTZ|DAZ (afterRounding). Run det-binary32-check after/before on $OUT/out_flush.txt for the Lean model."
