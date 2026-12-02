@@ -436,9 +436,20 @@ int main(int argc, char** argv) {
     auto* doorbell = reinterpret_cast<volatile std::uint64_t*>(static_cast<char*>(dbm) + (q.doorbell_offset & 0x1FFF));
     std::printf("# queue %u, doorbell offset 0x%llx\n", q.queue_id, static_cast<unsigned long long>(q.doorbell_offset));
 
+    // Two complete passes over every row, each with the output pre-filled with
+    // a different sentinel. Any sentinel is also a valid binary32 result
+    // (0xDEADBEEF is a normal number), so a row counts as unwritten only when
+    // it still holds its pass's sentinel in BOTH passes; a row whose two
+    // results differ otherwise is a determinism failure. The output file is
+    // the second pass.
+    const std::uint32_t sentinel[2] = {0xDEADBEEFu, 0x21524110u};
+    std::vector<std::uint32_t> first(n);
+    std::uint64_t write_index = 0;
+    double secs = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+    for (std::uint64_t i = 0; i < padded; ++i) po[i] = sentinel[pass];
     // Submit in batches of at most slots/2 packets; one completion signal per batch.
     const auto t0 = std::chrono::steady_clock::now();
-    std::uint64_t write_index = 0;
     for (std::uint64_t k0 = 0; k0 < dispatches; k0 += slots / 2) {
         const std::uint64_t kn = std::min<std::uint64_t>(slots / 2, dispatches - k0);
         __atomic_store_n(&signal->value, static_cast<std::int64_t>(kn), __ATOMIC_RELEASE);
@@ -479,9 +490,14 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::uint64_t untouched = 0;
-    for (std::uint64_t i = 0; i < n; ++i) untouched += po[i] == 0xDEADBEEFu;
+    secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (pass == 0) std::memcpy(first.data(), po, n * 4);
+    }
+    std::uint64_t untouched = 0, differ = 0;
+    for (std::uint64_t i = 0; i < n; ++i) {
+        if (first[i] == sentinel[0] && po[i] == sentinel[1]) ++untouched;
+        else if (first[i] != po[i]) ++differ;
+    }
 
     std::FILE* out = std::fopen(argv[4], "w");
     if (!out) die("open output");
@@ -491,9 +507,10 @@ int main(int argc, char** argv) {
 
     kfd::DestroyQueue dq{q.queue_id, 0};
     if (ioctl(d.kfd, kfd::kDestroyQueue, &dq) != 0) die("AMDKFD_IOC_DESTROY_QUEUE");
-    std::printf("# mode %s rsrc1 0x%08x rows %llu dispatches %llu rptr %llu wall %.3f s sentinel-left %llu\n",
+    std::printf("# mode %s rsrc1 0x%08x rows %llu dispatches %llu x 2 passes rptr %llu wall %.3f s differ %llu sentinel-left %llu\n",
                 mode.c_str(), (denorm32 << 16) | (3u << 18) | (1u << 29) | (1u << 30) | (1u << 31),
                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(dispatches),
-                static_cast<unsigned long long>(*rptr), secs, static_cast<unsigned long long>(untouched));
+                static_cast<unsigned long long>(*rptr), secs, static_cast<unsigned long long>(differ),
+                static_cast<unsigned long long>(untouched));
     return 0;
 }

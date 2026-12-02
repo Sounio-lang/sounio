@@ -96,7 +96,7 @@ base64 -d < "$W/back.b64" | tar -C "$OUT" -xz
 cat "$OUT/run.log"
 grep -q '^rc_' "$OUT/run.log" && fail "P1: a dispatch run failed"
 for m in flush ieee; do
-  grep -q "^# mode $m .* sentinel-left 0$" "$OUT/run.log" || fail "P1: mode $m did not complete every output"
+  grep -q "^# mode $m .* differ 0 sentinel-left 0$" "$OUT/run.log" || fail "P1: mode $m left an output unwritten or gave different results in its two passes"
 done
 echo "P1 held: KFD-only dispatch completed in both modes"
 
