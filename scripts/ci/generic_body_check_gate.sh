@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# S2 (ADR draft "check generics before specializing them"): with
-# SOUNIO_CHECK_GENERIC_BODIES=1 the bodies of generic fns that nothing
-# instantiates are type-checked, in the single-module lane, the specialized
-# multi-module lane and the ontology side-table-cache verdict; with it unset
-# the compiler behaves as before. Fixtures: tests/generic_body_check/.
+# ADR draft "check generics before specializing them" (S2, S3a, default-on):
+# the bodies of generic fns that nothing instantiates are type-checked, in the
+# single-module lane, the specialized multi-module lane and the ontology
+# side-table-cache verdict. On by default (the last case below checks the unset
+# variable); SOUNIO_CHECK_GENERIC_BODIES=0 restores the old acceptance. Fixtures: tests/generic_body_check/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
@@ -88,5 +88,14 @@ compile_run 1 $T/onto_bridge.sio S2_ONTO_BRIDGE_OK
 
 # Ontology side-table-cache verdict also checks the unused bodies.
 check_errors 1 $T/sidecar_broken.sio '^error\[E001\].*::broken '
+
+# Default: with the variable unset the check runs.
+unset SOUNIO_CHECK_GENERIC_BODIES
+rc=0
+"$SOUC" check $T/unused_broken.sio >"$OUT/default.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 || $rc -ge 128 ]]; then
+  tail -30 "$OUT/default.log"; fail "unset: check exited rc=$rc (expected a non-signal failure: on by default)"
+fi
+grep -qE '^error\[E001\].*::broken ' "$OUT/default.log" || { tail -30 "$OUT/default.log"; fail "unset: missed E001 in broken"; }
 
 echo "GENERIC_BODY_CHECK_GATE_OK"
