@@ -237,6 +237,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             words.push_back(static_cast<std::uint32_t>(std::stoul(t, nullptr, 16)));
+            if (words.size() > (1u << 20)) { std::fprintf(stderr, "kfd_dispatch: kernel longer than 2^20 words\n"); return 2; }
         }
         if (words.empty() || words.back() != 0xBFB00000u) { std::fprintf(stderr, "kfd_dispatch: kernel must end in s_endpgm\n"); return 2; }
     }
@@ -263,6 +264,7 @@ int main(int argc, char** argv) {
             rows.push_back(r);
         }
     }
+    if (rows.empty()) { std::fprintf(stderr, "kfd_dispatch: no vector rows\n"); return 2; }
     const std::uint32_t wg = 256;
     const std::uint64_t n = rows.size();
     const std::uint64_t dispatches = (n + wg - 1) / wg;
@@ -326,7 +328,8 @@ int main(int argc, char** argv) {
     const std::uint32_t host = kfd::kMemGtt | kfd::kMemWritable | kfd::kMemNoSubstitute | kfd::kMemCoherent | kfd::kMemUncached;
 
     // Code object: descriptor at +0, code at +256.
-    Bo code = alloc(d, 4096, host | kfd::kMemExecutable, true);
+    // Sized from the parsed kernel, so any accepted word count fits after +256.
+    Bo code = alloc(d, 256 + words.size() * 4, host | kfd::kMemExecutable, true);
     {
         KernelDescriptor kd{};
         kd.kernarg_size = 32;

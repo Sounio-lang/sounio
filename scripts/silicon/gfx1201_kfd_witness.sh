@@ -85,10 +85,12 @@ echo "== kfd_dispatch sha256 $(sha256sum "$W/kfd_dispatch" | cut -d' ' -f1)"
 
 # GPU step: ship the three files, run both modes, bring the outputs back.
 tar -C "$W" -cz kfd_dispatch words.txt -C "$OUT" vectors.txt | base64 -w0 > "$W/payload.b64"
-REMOTE='set -e; R=/tmp/kfdw-$SLURM_JOB_ID-$SLURM_STEP_ID; mkdir -p $R; cd $R; base64 -d | tar -xz;
+# A private work directory created atomically: a predictable /tmp path could be
+# pre-created by another user of the node and its dispatcher swapped.
+REMOTE='set -e; R=$(mktemp -d /tmp/kfdw.XXXXXXXX); cd "$R"; base64 -d | tar -xz;
   echo "node $(hostname) kernel $(uname -r)" > run.log;
   for m in flush ieee; do sg render-host -c "./kfd_dispatch words.txt vectors.txt $m out_$m.txt" >> run.log 2>&1 || echo "rc_$m=$?" >> run.log; done;
-  tar -cz run.log out_*.txt 2>/dev/null | base64 -w0; cd /; rm -rf $R'
+  tar -cz run.log out_*.txt 2>/dev/null | base64 -w0; cd /; rm -rf "$R"'
 slurm-live srun --jobid="$JOBID" --overlap -n 1 -c 1 --mem=4G -t 10 bash -c "$REMOTE" < "$W/payload.b64" > "$W/back.b64"
 base64 -d < "$W/back.b64" | tar -C "$OUT" -xz
 cat "$OUT/run.log"
@@ -100,8 +102,9 @@ echo "P1 held: KFD-only dispatch completed in both modes"
 
 set +e
 "$W/cmp" "$OUT/out_ieee.txt" > "$OUT/ieee_vs_x86.txt"; rc_ieee=$?
-"$W/cmp" --triple "$OUT/vectors.txt" "$OUT/out_flush.txt" "$OUT/out_ieee.txt" > "$OUT/triple.txt"
+"$W/cmp" --triple "$OUT/vectors.txt" "$OUT/out_flush.txt" "$OUT/out_ieee.txt" > "$OUT/triple.txt"; rc_triple=$?
 set -e
+[[ $rc_ieee -le 1 && $rc_triple -eq 0 ]] || fail "a scorer refused its input (malformed, truncated, misaligned or empty)"
 grep -v '^diff' "$OUT/ieee_vs_x86.txt"
 tail -1 "$OUT/triple.txt"
 sha256sum "$OUT"/out_*.txt "$OUT/vectors.txt"
