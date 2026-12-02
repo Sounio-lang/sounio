@@ -29,6 +29,16 @@
 #  P5  NaN: every NaN result on NVIDIA is 0x7FFFFFFF (its canonical NaN), so
 #      NaN payloads differ from the R9700 (which propagates payloads and
 #      generates 0xFFC00000) on most NaN rows; the NaN class never differs.
+#
+# OUTCOME (2026-12-02, commit 9a2d60821, R740 Quadro RTX 8000 sm_75 + RTX A5000
+# sm_86, driver 13020; R9700 run 4bb7c6dc6; 106,992 rows, seed 20261202):
+#  all of P0-P5 held. RTX 8000 = A5000 byte for byte (ftz a1870ca9..., ieee
+#  3a653a58...). ieee = x86 IEEE (0 mismatches) = R9700 no-flush (0 value, 0
+#  NaN class). ftz = x86 FTZ|DAZ (up = down = other = 0) = R9700 flush (0 value,
+#  0 NaN class); det-binary32-check on the ftz output: afterRounding 0,
+#  beforeRounding 904 (the R9700 and x86 counts). Every NVIDIA NaN is 0x7FFFFFFF
+#  (19,726 rows); NaN payloads differ from the R9700 on 14,926 flush rows.
+# From that run on, the script enforces the measured outcome (exit 1 otherwise).
 set -euo pipefail
 
 COMMIT="${1:?commit}"
@@ -101,4 +111,12 @@ tail -1 "$OUT/triple.txt"
 echo "-- R9700 no-flush (A) vs NVIDIA ieee (B)"; grep -v '^diff' "$OUT/cross_ieee.txt"
 echo "-- R9700 flush (A) vs NVIDIA ftz (B)"; grep -v '^diff' "$OUT/cross_ftz.txt"
 sha256sum "$OUT"/rtx8000/out_*.txt "$OUT"/a5000/out_*.txt "$AMD"/out_flush.txt "$AMD"/out_ieee.txt
-echo "rc: ieee_vs_x86=$rc_ieee triple=$rc_triple cross_ieee=$rc_xi cross_ftz=$rc_xf (scored against the prediction in the receipt)"
+echo "rc: ieee_vs_x86=$rc_ieee triple=$rc_triple cross_ieee=$rc_xi cross_ftz=$rc_xf"
+grep -qx 'same_ftz=0' "$OUT/p2.txt" && grep -qx 'same_ieee=0' "$OUT/p2.txt" || fail "P2: the two NVIDIA GPUs disagree"
+[[ $rc_ieee -eq 0 ]] || fail "P3: NVIDIA ieee differs from x86 IEEE"
+[[ $rc_xi -eq 0 ]] || fail "P3: NVIDIA ieee differs from the R9700 no-flush run"
+[[ $rc_triple -eq 0 ]] && grep -q '^triple: n=[0-9]* vs_x86ftz up=0 down=0 other=0 nanclass=0;' "$OUT/triple.txt" \
+  || fail "P4: NVIDIA ftz differs from x86 FTZ|DAZ"
+[[ $rc_xf -eq 0 ]] || fail "P4: NVIDIA ftz differs from the R9700 flush run"
+[[ "$(grep '^nanB ' "$OUT/cross_ftz.txt" | cut -d' ' -f2 | sort -u)" == 7fffffff ]] || fail "P5: an NVIDIA NaN other than 0x7FFFFFFF"
+echo "PASS: NVIDIA (two GPUs) = AMD R9700 = x86 on every non-NaN row in both modes. Run det-binary32-check after/before on $OUT/rtx8000/out_ftz.txt for the Lean model."
