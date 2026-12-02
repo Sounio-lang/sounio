@@ -109,6 +109,40 @@ fn unit_dim_length_per_time() -> UnitDim with Mut, Panic, Div {
 // Dimension arithmetic
 // ============================================================
 
+// Greatest common divisor of two scale components (sign ignored; 0 maps to 1
+// so that a malformed scale never divides by zero).
+fn unit_scale_gcd(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    var x = a
+    if x < 0 { x = 0 - x }
+    var y = b
+    if y < 0 { y = 0 - y }
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0 { return 1 }
+    x
+}
+
+// Scales are fractions num/den. Multiplication and division build them as
+// unreduced products, so the same scale can arrive with different spellings:
+// mg * (umol / (mg * L)) yields 1000000/1000 while umol / L is 1000/1. Equal
+// scales must compare equal whatever their spelling, otherwise a correct
+// conversion chain (the creatinine bridge mg/dL -> umol/L) is refused.
+// Reduce after every operation and compare by cross-multiplication.
+pub fn unit_dim_reduce_scale(d: UnitDim) -> UnitDim with Mut, Panic, Div {
+    var r = d
+    let g = unit_scale_gcd(d.scale_num, d.scale_den)
+    r.scale_num = d.scale_num / g
+    r.scale_den = d.scale_den / g
+    r
+}
+
+pub fn unit_scale_eq(a: UnitDim, b: UnitDim) -> bool with Mut, Panic, Div {
+    a.scale_num * b.scale_den == b.scale_num * a.scale_den
+}
+
 // Multiply: add exponents
 pub fn unit_dim_mul(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
     var result = a
@@ -119,7 +153,7 @@ pub fn unit_dim_mul(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
     }
     result.scale_num = a.scale_num * b.scale_num
     result.scale_den = a.scale_den * b.scale_den
-    result
+    unit_dim_reduce_scale(result)
 }
 
 // Divide: subtract exponents
@@ -133,7 +167,7 @@ pub fn unit_dim_div(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
     // Scale: a/b
     result.scale_num = a.scale_num * b.scale_den
     result.scale_den = a.scale_den * b.scale_num
-    result
+    unit_dim_reduce_scale(result)
 }
 
 // Check if two dimensions are compatible (same exponents, scale may differ)
@@ -160,7 +194,7 @@ pub fn unit_registry_find_dim(reg: UnitRegistry, d: UnitDim) -> i64 with Mut, Pa
     var i: i64 = 0
     while i < reg.count {
         let e = reg.entries[i as usize].dim
-        if unit_dim_compatible(e, d) && e.scale_num == d.scale_num && e.scale_den == d.scale_den {
+        if unit_dim_compatible(e, d) && unit_scale_eq(e, d) {
             return i
         }
         i = i + 1
