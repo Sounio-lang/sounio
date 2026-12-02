@@ -17,7 +17,9 @@
   field at [20:13]. Both oracles disagree, independently: AMD's machine-readable
   `amdgpu_isa_rdna4.xml` (sha256 f8a290c8…) gives `OP` at offset 14, 8 bits, and
   LLVM 20 `llvm-mc -mcpu=gfx1201` encodes `global_load_b32` as `EE050004`. This
-  file uses [21:14]. The silicon run of the witness is the final arbiter. The XML
+  file uses [21:14], and silicon agrees: on a gfx1201 GPU (2026-12-02,
+  `scripts/silicon/gfx1201_kfd_witness.sh`) the witness's three GLOBAL
+  instructions, encoded this way, loaded and stored 106,992 rows correctly. The XML
   also lists an `NV` bit (SMEM [20], GLOBAL [7]) that the PDF omits; it is 0 here.
 
   The f32 VALU opcodes take their meaning from `Det.Binary32` (`valu2F32`, `valu3F32`), the same
