@@ -136,6 +136,8 @@ else
       formal/lean4/*|formal/*.lean) mark lean; recognized=true ;;
       # The Det.Binary32 silicon witness: its driver and gate belong to the Lean Proofs job.
       tests/oracles/binary32_det/*|scripts/ci/binary32_det_silicon_gate.sh) mark lean; recognized=true ;;
+      # The gfx1201 encoder oracle: corpus, twin and gate run in Native Linux Regressions.
+      tests/oracles/gfx1201/*|scripts/ci/gfx1201_encoder_gate.sh) mark compiler; mark tests; recognized=true ;;
     esac
     case "$path" in
       formal/lean4/*|scripts/ci/sedenion_*|scripts/ci/cd_tower_*|scripts/ci/gresnigt_*|scripts/ci/furey_*|scripts/ci/octonion_probes_gate.sh|scripts/research/sedenion_*|scripts/research/cd_tower_*|scripts/research/oct_*|scripts/research/ossm_*|scripts/ci/ade_wildgen_*|scripts/research/ade_wildgen_*)
