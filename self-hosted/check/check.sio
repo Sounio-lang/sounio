@@ -18442,6 +18442,7 @@ var D1_FNDEF: i64 = 0
 var D1_TAINT_PTR: i64 = 0
 var D1_TAINT_N: i64 = 0
 var D1_CHANGED: i64 = 0
+var D1_FRESH: i64 = 0
 
 pub fn d1_note_fndef(fd: *mut FnDef) with Mut, Panic, Div, Alloc {
     D1_FNDEF = fd as i64
@@ -18552,6 +18553,15 @@ fn d1_arms_mentions(o: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div,
 }
 
 fn d1_expr_mentions(e: Expr) -> bool with Mut, Panic, Div, Alloc {
+    // decision 5: heap_alloc(n) is fresh memory whatever n is
+    if D1_FRESH == 1 && e.kind == ExprKind::ExprCall {
+        match e.left {
+            Some(cb) => {
+                if (*cb).kind == ExprKind::ExprIdent && name_eq_lit((*cb).name, "heap_alloc") { return false }
+            }
+            None => {}
+        }
+    }
     if e.kind == ExprKind::ExprIdent { return d1_taint_has(d1_hash(e.name)) }
     if d1_opt_mentions(e.left) { return true }
     if d1_opt_mentions(e.right) { return true }
@@ -18711,11 +18721,11 @@ fn d1_path_last(l: StringList) -> Name with Mut, Panic, Div, Alloc {
 
 // D1' (ADR decision 4): a struct with at least one private field, declared in the
 // module being checked.
-fn d1_private_struct_here(structs: *mut StructTable, module_id: i64, n: Name) -> bool with Mut, Panic, Div, Alloc {
+fn d1_private_struct_here(structs: *mut StructTable, module_id: i64, n: Name, any: bool) -> bool with Mut, Panic, Div, Alloc {
     let idx = struct_table_find(structs, n)
     if idx < 0 { return false }
     let si = struct_table_get(structs, idx)
-    if si.defining_module_id != module_id { return false }
+    if !any && si.defining_module_id != module_id { return false }
     var cur = si.fields
     while true {
         match cur {
@@ -18737,9 +18747,9 @@ fn d1_int_name(n: Name) -> bool with Mut, Panic, Div {
 
 // Parameter kind: 0 other; 1 private-field struct of this module (or a reference to
 // one, or self of such an impl); 2 plain integer.
-fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry, any: bool) -> i64 with Mut, Panic, Div, Alloc {
     if p.is_self {
-        if impl_ty.kind == TypeKind::TyNamed && d1_private_struct_here(structs, module_id, impl_ty.name) { return 1 }
+        if impl_ty.kind == TypeKind::TyNamed && d1_private_struct_here(structs, module_id, impl_ty.name, any) { return 1 }
         return 0
     }
     var t = p.ty
@@ -18751,7 +18761,7 @@ fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: T
     }
     if t.kind != TypeExprKind::TypeNamed || t.path.seg_count <= 0 { return 0 }
     let n = d1_path_last(t.path.segments)
-    if d1_private_struct_here(structs, module_id, n) { return 1 }
+    if d1_private_struct_here(structs, module_id, n, any) { return 1 }
     if t.path.seg_count == 1 && d1_int_name(n) { return 2 }
     0
 }
@@ -18761,11 +18771,12 @@ fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: T
 // exempt (upper bound of what opaque handle types could clear). 0 own, 1 param.
 fn d1_verdict(op: Option<Box<Expr> >, fd: *mut FnDef, mode: i64, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
     D1_TAINT_N = 0
+    if mode == 4 { D1_FRESH = 1 } else { D1_FRESH = 0 }
     var pc = (*fd).params
     while true {
         match pc {
             Some(pl) => {
-                let k = if mode == 0 { 0 } else { d1_param_kind((*pl).head, structs, module_id, impl_ty) }
+                let k = if mode == 0 { 0 } else { d1_param_kind((*pl).head, structs, module_id, impl_ty, mode >= 3) }
                 if !(k == 1 || (mode == 2 && k == 2)) { d1_taint_add((*pl).head.name) }
                 pc = (*pl).tail
             }
@@ -18779,7 +18790,9 @@ fn d1_verdict(op: Option<Box<Expr> >, fd: *mut FnDef, mode: i64, structs: *mut S
         d1_stmts_prop((*fd).body.stmts)
         rounds = rounds + 1
     }
-    if d1_opt_mentions(op) { return 1 }
+    let hit = d1_opt_mentions(op)
+    D1_FRESH = 0
+    if hit { return 1 }
     0
 }
 
@@ -18790,8 +18803,9 @@ fn d1_classify3(op: Option<Box<Expr> >, at: Span, structs: *mut StructTable, mod
     if at.start < (*fd).span.start || at.end > (*fd).span.end || at.file_id != (*fd).span.file_id { return 999 }
     let a = d1_verdict(op, fd, 0, structs, module_id, impl_ty)
     let b = d1_verdict(op, fd, 1, structs, module_id, impl_ty)
-    let d = d1_verdict(op, fd, 2, structs, module_id, impl_ty)
-    a * 100 + b * 10 + d
+    let q3 = d1_verdict(op, fd, 3, structs, module_id, impl_ty)
+    let q4 = d1_verdict(op, fd, 4, structs, module_id, impl_ty)
+    a * 1000 + b * 100 + q3 * 10 + q4
 }
 
 // R0 measurement only: one line per site, attributed like an error line.
@@ -18807,13 +18821,14 @@ fn raw_report_site(code: i64, span: Span, d1: i64) with IO, Mut, Panic, Div, All
     print("..")
     print_int(span.end)
     if code == 9032 {
-        print(" D1=na D1P=na D1PI=na")
-    } else if d1 == 999 || d1 < 0 {
-        print(" D1=unknown D1P=unknown D1PI=unknown")
+        print(" D1=na D1P=na D1A=na D1Q=na")
+    } else if d1 == 999 || d1 < 0 || d1 > 1111 {
+        print(" D1=unknown D1P=unknown D1A=unknown D1Q=unknown")
     } else {
-        if d1 / 100 == 1 { print(" D1=param") } else { print(" D1=own") }
-        if (d1 / 10) % 10 == 1 { print(" D1P=param") } else { print(" D1P=own") }
-        if d1 % 10 == 1 { print(" D1PI=param") } else { print(" D1PI=own") }
+        if d1 / 1000 == 1 { print(" D1=param") } else { print(" D1=own") }
+        if (d1 / 100) % 10 == 1 { print(" D1P=param") } else { print(" D1P=own") }
+        if (d1 / 10) % 10 == 1 { print(" D1A=param") } else { print(" D1A=own") }
+        if d1 % 10 == 1 { print(" D1Q=param") } else { print(" D1Q=own") }
     }
     print("\n")
 }
