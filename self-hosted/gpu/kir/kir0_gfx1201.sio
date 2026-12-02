@@ -1,0 +1,1287 @@
+// self-hosted/gpu/kir/kir0_gfx1201.sio
+// kir 0-draft reader, checker and gfx1201 (RDNA4, wave32) lowering — first slice.
+//
+// Spec: self-hosted/gpu/kir/SPEC.md. Input: one canonical kir file. Output: the lowered
+// program as encoder lines "asm<TAB>format<TAB>opcode<TAB>fields", the input of
+// self-hosted/gpu/amdgpu_gfx1201_encode.sio (whose subset is specified and proved in
+// formal/lean4/det/Det/Gfx1201.lean). With --meta, the kernel-descriptor facts instead.
+//
+// Slice limits (refused with a message, never guessed): one kernel; dialects det@0 (f32)
+// and simt@0; the order `strided 32 init=0x00000000 then bfly 16 8 4 2 1`; a grid over rows
+// with the grid bound and every loop bound required < 2^32; one block_reduce with step
+// det.fma<f32> and combine det.add<f32>; scalar det ops cvt<u64,f32>, add, mul, div, sqrt;
+// one final simt.map; a variant {f32, bf16}; at most 8 ABI slots.
+//
+// Lowering model (fixed, so the output is a function of the text alone):
+//   s[0:1] kernarg pointer, s2 workgroup id = grid row, v0 lane; slot k of the ABI in
+//   s[4+2k : 5+2k] (one s_load_b512). The row byte offset is s[20:21]; 2-D buffers get row
+//   bases s[22:23], s[24:25], ... in parameter order; the saved exec mask follows.
+//   Reduction: v1 element index, v2 accumulator, v3 byte offset, loads from v4, then two
+//   butterfly registers. Scalar SSA values get fresh VGPRs after those; div/sqrt scratch
+//   follows the scalars. Map: v1 index, v3 4-byte offset, loads from v4, then the 2-byte
+//   offset; a map value reuses the register of an operand that dies on that line.
+//   det.div and det.sqrt lower to the sequences LLVM 19 emits for fdiv/sqrt under f32 flush
+//   (div_scale / rcp / Newton fma / div_fmas / div_fixup; rsq with 2^32 scaling and
+//   class fix-up); their agreement with x86 FTZ|DAZ is measured on silicon, not proved.
+//   Every f32 store is preceded by NaN canonicalisation to 0x7FC00000 (the det@0 contract).
+
+// ---------------------------------------------------------------- state (numbers only)
+
+var g_err: i64 = 0
+var g_ls: [i64; 512] = [0; 512]
+var g_le: [i64; 512] = [0; 512]
+var g_nl: i64 = 0
+
+// parameters
+var p_line: [i64; 16] = [0; 16]      // line of the `param` statement (name = token 1)
+var p_kind: [i64; 16] = [0; 16]      // 0 buf, 1 u64, 2 f32
+var p_elem: [i64; 16] = [0; 16]      // buf element: 0 f32, 1 variant
+var p_ndim: [i64; 16] = [0; 16]
+var p_d0: [i64; 16] = [0; 16]        // extent parameter index
+var p_d1: [i64; 16] = [0; 16]
+var p_role: [i64; 16] = [0; 16]      // 0 read, 1 write
+var p_slot: [i64; 16] = [0; 16]      // ABI slot, -1 none
+var p_lo32: [i64; 16] = [0; 16]
+var p_lt32: [i64; 16] = [0; 16]      // a `requires p < 0x100000000` exists
+var g_np: i64 = 0
+var g_var_line: i64 = 0 - 1          // line of `variant`
+var g_var_slot: i64 = 0 - 1          // ABI slot of the variant flag
+var g_nslot: i64 = 0
+
+// structure
+var g_grid_line: i64 = 0 - 1
+var g_grid_bound: i64 = 0 - 1        // parameter index
+var g_body0: i64 = 0                 // first line inside the grid
+var g_body1: i64 = 0                 // the grid's closing line
+var g_nreq_lt: i64 = 0
+var g_req_lt: [i64; 16] = [0; 16]    // parameter indices with `< 0x100000000`, in order
+
+// SSA symbols: name = token 0 of line sym_line (without '%' it is token 0 itself)
+var s_line: [i64; 128] = [0; 128]
+var s_ty: [i64; 128] = [0; 128]      // 0 f32, 1 u64, 2 variant
+var s_scope: [i64; 128] = [0; 128]   // 0 grid, 1 reduce region, 2 map region
+var s_reg: [i64; 128] = [0; 128]
+var s_last: [i64; 128] = [0; 128]    // last line that uses it
+var g_ns: i64 = 0
+
+// lowering
+var g_pass: i64 = 0
+var g_pc: i64 = 0                    // words emitted so far
+var g_lab: [i64; 64] = [0; 64]       // label -> word position (from pass 1)
+var g_nlab: i64 = 0
+var g_maxv: i64 = 0
+var g_maxs: i64 = 0
+
+// ---------------------------------------------------------------- strings
+
+fn i64_to_string(n: i64) -> string with Mut, Panic, Div, Alloc {
+    if n == 0 { return "0" }
+    if n < 0 { return str_concat("-", i64_to_string(0 - n)) }
+    var digits = ""
+    var x = n
+    while x > 0 {
+        let d = x - (x / 10) * 10
+        digits = str_concat(str_slice("0123456789abcdef", d, d + 1), digits)
+        x = x / 10
+    }
+    digits
+}
+
+fn hex_of(n: i64) -> string with Mut, Panic, Div, Alloc {
+    if n == 0 { return "0x0" }
+    var digits = ""
+    var x = n
+    while x > 0 {
+        let d = x % 16
+        digits = str_concat(str_slice("0123456789abcdef", d, d + 1), digits)
+        x = x / 16
+    }
+    str_concat("0x", digits)
+}
+
+fn cat3(a: string, b: string, c: string) -> string with Mut, Panic, Alloc {
+    str_concat(str_concat(a, b), c)
+}
+
+fn field_at(line: string, delim: i64, idx: i64) -> string with Mut, Panic, Div {
+    let n = str_len(line)
+    var k: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str_char_at(line, i) == delim {
+            if k == idx { return str_slice(line, start, i) }
+            k = k + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn count_fields(line: string, delim: i64) -> i64 with Mut, Panic, Div {
+    if str_len(line) == 0 { return 0 }
+    var k: i64 = 1
+    var i: i64 = 0
+    while i < str_len(line) {
+        if str_char_at(line, i) == delim { k = k + 1 }
+        i = i + 1
+    }
+    k
+}
+
+fn starts_with(s: string, p: string) -> bool with Mut, Panic {
+    if str_len(s) < str_len(p) { return false }
+    str_eq(str_slice(s, 0, str_len(p)), p)
+}
+
+// "0x" followed by 1..8 lower-case hex digits (or exactly 0x100000000), else -1
+fn parse_hex(s: string) -> i64 with Mut, Panic, Div {
+    if str_eq(s, "0x100000000") { return 4294967296 }
+    let n = str_len(s)
+    if n < 3 || n > 10 || !starts_with(s, "0x") { return 0 - 1 }
+    var v: i64 = 0
+    var i: i64 = 2
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        var d: i64 = 0 - 1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        if c >= 97 && c <= 102 { d = c - 87 }
+        if d < 0 { return 0 - 1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+fn parse_dec(s: string) -> i64 with Mut, Panic, Div {
+    let n = str_len(s)
+    if n == 0 || n > 9 { return 0 - 1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        if c < 48 || c > 57 { return 0 - 1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+// ---------------------------------------------------------------- lines and tokens
+
+fn line_raw(src: string, k: i64) -> string with Mut, Panic {
+    str_slice(src, g_ls[k as usize], g_le[k as usize])
+}
+
+fn indent_of(s: string) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    while i < str_len(s) && str_char_at(s, i) == 32 { i = i + 1 }
+    i
+}
+
+// the line without its indentation
+fn ln(src: string, k: i64) -> string with Mut, Panic {
+    let s = line_raw(src, k)
+    str_slice(s, indent_of(s), str_len(s))
+}
+
+fn tk(src: string, k: i64, t: i64) -> string with Mut, Panic, Div {
+    field_at(ln(src, k), 32, t)
+}
+
+fn nt(src: string, k: i64) -> i64 with Mut, Panic, Div {
+    count_fields(ln(src, k), 32)
+}
+
+fn fail(k: i64, msg: string) with IO, Mut, Panic, Alloc, Div {
+    if g_err == 0 {
+        print("kir0: line ")
+        print(i64_to_string(k + 1))
+        print(": ")
+        println(msg)
+    }
+    g_err = 1
+}
+
+// Split into lines and check the canonical form: LF only, final LF, no blank line, no tab,
+// no trailing space, single spaces between tokens, indentation = 2 x block depth.
+fn split_canonical(src: string) with IO, Mut, Panic, Alloc, Div {
+    let n = str_len(src)
+    if n == 0 || str_char_at(src, n - 1) != 10 {
+        fail(0, "not canonical: the file must end with one LF")
+        return
+    }
+    var start: i64 = 0
+    var i: i64 = 0
+    var depth: i64 = 0
+    while i < n {
+        let c = str_char_at(src, i) as i64
+        if c == 9 || c == 13 { fail(g_nl, "not canonical: tab or CR"); return }
+        if c == 10 {
+            if g_nl >= 512 { fail(g_nl, "slice limit: more than 512 lines"); return }
+            g_ls[g_nl as usize] = start
+            g_le[g_nl as usize] = i
+            let s = str_slice(src, start, i)
+            let m = str_len(s)
+            if m == 0 { fail(g_nl, "not canonical: blank line"); return }
+            if str_char_at(s, m - 1) == 32 { fail(g_nl, "not canonical: trailing space"); return }
+            let ind = indent_of(s)
+            var j: i64 = ind
+            while j + 1 < m {
+                if str_char_at(s, j) == 32 && str_char_at(s, j + 1) == 32 {
+                    fail(g_nl, "not canonical: two spaces between tokens")
+                    return
+                }
+                j = j + 1
+            }
+            let body = str_slice(s, ind, m)
+            var d = depth
+            if str_eq(body, "}") { d = depth - 1 }
+            if d < 0 { fail(g_nl, "unbalanced }"); return }
+            if ind != 2 * d { fail(g_nl, "not canonical: indentation must be 2 x depth"); return }
+            if str_eq(body, "}") { depth = depth - 1 }
+            if str_len(body) >= 2 && str_eq(str_slice(body, str_len(body) - 2, str_len(body)), " {") {
+                depth = depth + 1
+            }
+            g_nl = g_nl + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if depth != 0 { fail(g_nl - 1, "unbalanced {") }
+}
+
+// ---------------------------------------------------------------- symbols
+
+fn param_index(src: string, name: string) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < g_np {
+        if str_eq(tk(src, p_line[k as usize], 1), name) { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+fn sym_index(src: string, name: string) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < g_ns {
+        if str_eq(tk(src, s_line[k as usize], 0), name) { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+fn ty_code(t: string) -> i64 with Mut, Panic {
+    if str_eq(t, "f32") { return 0 }
+    if str_eq(t, "u64") { return 1 }
+    if str_eq(t, "wfmt") { return 2 }
+    0 - 1
+}
+
+// ---------------------------------------------------------------- header and declarations
+
+fn check_header(src: string) -> i64 with IO, Mut, Panic, Alloc, Div {
+    if g_nl < 5 { fail(0, "too short"); return 0 - 1 }
+    if !str_eq(ln(src, 0), "kir 0-draft") { fail(0, "expected `kir 0-draft`"); return 0 - 1 }
+    if !str_eq(ln(src, 1), "use det 0 f32=rne,daz,ftz_after_round nan=0x7fc00000") {
+        fail(1, "the det@0 contract line must read `use det 0 f32=rne,daz,ftz_after_round nan=0x7fc00000`")
+        return 0 - 1
+    }
+    if !str_eq(ln(src, 2), "use simt 0") { fail(2, "expected `use simt 0`"); return 0 - 1 }
+    // order lines: order NAME = strided L init=BITS then bfly d1 .. dk
+    var k: i64 = 3
+    while k < g_nl && str_eq(tk(src, k, 0), "order") {
+        let m = nt(src, k)
+        if m < 8 || !str_eq(tk(src, k, 2), "=") || !str_eq(tk(src, k, 3), "strided") || !str_eq(tk(src, k, 6), "then") || !str_eq(tk(src, k, 7), "bfly") {
+            fail(k, "order: expected `order NAME = strided L init=BITS then bfly d1 .. dk`")
+            return 0 - 1
+        }
+        let lanes = parse_dec(tk(src, k, 4))
+        let it = tk(src, k, 5)
+        if !starts_with(it, "init=") || parse_hex(str_slice(it, 5, str_len(it))) < 0 {
+            fail(k, "order: init=<hex bits>")
+            return 0 - 1
+        }
+        // distances: the powers of two below L, decreasing
+        var expect = lanes / 2
+        var t: i64 = 8
+        while t < m {
+            if parse_dec(tk(src, k, t)) != expect || expect < 1 {
+                fail(k, "order: butterfly distances must be the powers of two below L, decreasing")
+                return 0 - 1
+            }
+            expect = expect / 2
+            t = t + 1
+        }
+        if expect != 0 || lanes < 2 { fail(k, "order: incomplete butterfly"); return 0 - 1 }
+        if lanes != 32 || parse_hex(str_slice(it, 5, str_len(it))) != 0 {
+            fail(k, "gfx1201 slice: only L = 32 with init=0x00000000 is lowered")
+            return 0 - 1
+        }
+        k = k + 1
+    }
+    k
+}
+
+fn check_decls(src: string, k0: i64) with IO, Mut, Panic, Alloc, Div {
+    var k = k0
+    if nt(src, k) != 4 || !str_eq(tk(src, k, 0), "kernel") || !str_eq(tk(src, k, 3), "{") || !(str_eq(tk(src, k, 2), "claim=det") || str_eq(tk(src, k, 2), "claim=plain")) {
+        fail(k, "expected `kernel NAME claim=det|plain {`")
+        return
+    }
+    k = k + 1
+    var abi_line: i64 = 0 - 1
+    while k < g_nl && g_err == 0 && !starts_with(ln(src, k), "grid ") {
+        let h = tk(src, k, 0)
+        if str_eq(h, "variant") {
+            if !str_eq(ln(src, k), "variant wfmt f32 bf16") {
+                fail(k, "gfx1201 slice: only `variant wfmt f32 bf16` is lowered")
+                return
+            }
+            g_var_line = k
+        } else if str_eq(h, "param") {
+            if g_np >= 16 { fail(k, "slice limit: 16 params"); return }
+            let i = g_np as usize
+            p_line[i] = k
+            p_slot[i] = 0 - 1
+            p_lo32[i] = 0
+            p_lt32[i] = 0
+            if param_index(src, tk(src, k, 1)) >= 0 { fail(k, "duplicate parameter"); return }
+            let t = tk(src, k, 2)
+            if str_eq(t, "u64") && nt(src, k) == 3 { p_kind[i] = 1 }
+            else if str_eq(t, "f32") && nt(src, k) == 3 { p_kind[i] = 2 }
+            else if (str_eq(t, "buf<f32>") || str_eq(t, "buf<wfmt>")) && nt(src, k) == 5 {
+                p_kind[i] = 0
+                p_elem[i] = 0
+                if str_eq(t, "buf<wfmt>") {
+                    if g_var_line < 0 { fail(k, "buf<wfmt> before `variant wfmt`"); return }
+                    p_elem[i] = 1
+                }
+                let r = tk(src, k, 4)
+                if str_eq(r, "read") { p_role[i] = 0 }
+                else if str_eq(r, "write") { p_role[i] = 1 }
+                else { fail(k, "buffer role must be read or write"); return }
+            } else {
+                fail(k, "param: expected `param NAME u64|f32` or `param NAME buf<T> [extents] read|write`")
+                return
+            }
+            g_np = g_np + 1
+        } else if str_eq(h, "abi") {
+            abi_line = k
+        } else if str_eq(h, "requires") {
+            // checked after all params are known
+        } else if str_eq(h, "result") {
+            var t: i64 = 2
+            if !str_eq(tk(src, k, 1), "counters") { fail(k, "expected `result counters ...`"); return }
+            while t < nt(src, k) {
+                let c = tk(src, k, t)
+                if !(str_eq(c, "nan") || str_eq(c, "oob") || str_eq(c, "det_uncovered")) {
+                    fail(k, "unknown counter")
+                    return
+                }
+                t = t + 1
+            }
+        } else {
+            fail(k, "unknown declaration")
+            return
+        }
+        k = k + 1
+    }
+    if g_err != 0 { return }
+    if k >= g_nl { fail(k0, "no grid"); return }
+    g_grid_line = k
+    // shapes: [a,b] or [a], extents are u64 params
+    var q: i64 = 0
+    while q < g_np {
+        let i = q as usize
+        if p_kind[i] == 0 {
+            let sh = tk(src, p_line[i], 3)
+            let m = str_len(sh)
+            if m < 3 || str_char_at(sh, 0) != 91 || str_char_at(sh, m - 1) != 93 {
+                fail(p_line[i], "shape must be [e] or [e1,e2]")
+                return
+            }
+            let inner = str_slice(sh, 1, m - 1)
+            p_ndim[i] = count_fields(inner, 44)
+            if p_ndim[i] > 2 { fail(p_line[i], "slice limit: rank <= 2"); return }
+            p_d0[i] = param_index(src, field_at(inner, 44, 0))
+            p_d1[i] = 0 - 1
+            if p_ndim[i] == 2 { p_d1[i] = param_index(src, field_at(inner, 44, 1)) }
+            if p_d0[i] < 0 || (p_ndim[i] == 2 && p_d1[i] < 0) {
+                fail(p_line[i], "extent is not a parameter")
+                return
+            }
+            if p_kind[p_d0[i] as usize] != 1 || (p_ndim[i] == 2 && p_kind[p_d1[i] as usize] != 1) {
+                fail(p_line[i], "extent must be a u64 parameter")
+                return
+            }
+        }
+        q = q + 1
+    }
+    // abi: every parameter and the variant exactly once
+    if abi_line < 0 { fail(k0, "no abi"); return }
+    g_nslot = nt(src, abi_line) - 1
+    if g_nslot > 8 { fail(abi_line, "gfx1201 slice: at most 8 ABI slots (one s_load_b512)"); return }
+    var s: i64 = 0
+    while s < g_nslot {
+        let t = tk(src, abi_line, s + 1)
+        if str_eq(t, "pad") {
+        } else if str_eq(t, "wfmt:nonzero=bf16") {
+            if g_var_line < 0 || g_var_slot >= 0 { fail(abi_line, "variant slot"); return }
+            g_var_slot = s
+        } else {
+            var name = t
+            var lo = 0
+            if str_len(t) > 5 && str_eq(str_slice(t, str_len(t) - 5, str_len(t)), ":lo32") {
+                name = str_slice(t, 0, str_len(t) - 5)
+                lo = 1
+            }
+            let pi = param_index(src, name)
+            if pi < 0 { fail(abi_line, str_concat("abi: unknown slot ", t)); return }
+            if p_slot[pi as usize] >= 0 { fail(abi_line, "abi: parameter twice"); return }
+            if lo == 1 && p_kind[pi as usize] != 2 { fail(abi_line, "abi: :lo32 is for f32 parameters"); return }
+            if lo == 0 && p_kind[pi as usize] == 2 { fail(abi_line, "abi: an f32 parameter needs :lo32"); return }
+            p_slot[pi as usize] = s
+            p_lo32[pi as usize] = lo
+        }
+        s = s + 1
+    }
+    q = 0
+    while q < g_np {
+        if p_slot[q as usize] < 0 { fail(abi_line, "abi: a parameter has no slot"); return }
+        q = q + 1
+    }
+    if g_var_line >= 0 && g_var_slot < 0 { fail(abi_line, "abi: the variant has no slot"); return }
+    // requires
+    var r = k0 + 1
+    while r < g_grid_line {
+        if str_eq(tk(src, r, 0), "requires") {
+            if nt(src, r) == 4 && str_eq(tk(src, r, 2), "<") {
+                let pi = param_index(src, tk(src, r, 1))
+                if pi < 0 || p_kind[pi as usize] != 1 { fail(r, "requires: u64 parameter expected"); return }
+                if parse_hex(tk(src, r, 3)) != 4294967296 {
+                    fail(r, "gfx1201 slice: only `requires P < 0x100000000` is lowered")
+                    return
+                }
+                p_lt32[pi as usize] = 1
+                g_req_lt[g_nreq_lt as usize] = pi
+                g_nreq_lt = g_nreq_lt + 1
+            } else if nt(src, r) == 4 && str_eq(tk(src, r, 1), "disjoint") {
+                let a = param_index(src, tk(src, r, 2))
+                let b = param_index(src, tk(src, r, 3))
+                if a < 0 || b < 0 || p_kind[a as usize] != 0 || p_kind[b as usize] != 0 {
+                    fail(r, "requires disjoint: two buffers expected")
+                    return
+                }
+            } else {
+                fail(r, "requires: `P < 0x...` or `disjoint A B`")
+                return
+            }
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------- body check
+
+// operand: SSA value of the given type visible in scope, or a parameter of that type, or
+// (for f32) an 8-digit hex literal. Records the use.
+fn use_operand(src: string, k: i64, t: string, want: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
+    if starts_with(t, "%") {
+        let si = sym_index(src, t)
+        if si < 0 { fail(k, str_concat("undefined value ", t)); return }
+        let sc = s_scope[si as usize]
+        if sc != 0 && sc != scope { fail(k, str_concat("value out of scope: ", t)); return }
+        if s_ty[si as usize] != want { fail(k, str_concat("type mismatch: ", t)); return }
+        s_last[si as usize] = k
+        return
+    }
+    if starts_with(t, "0x") {
+        if want != 0 || str_len(t) != 10 || parse_hex(t) < 0 { fail(k, "f32 literal: 0x + 8 hex digits") }
+        return
+    }
+    let pi = param_index(src, t)
+    if pi < 0 { fail(k, str_concat("unknown operand ", t)); return }
+    let kd = p_kind[pi as usize]
+    if (want == 0 && kd != 2) || (want == 1 && kd != 1) || want == 2 {
+        fail(k, str_concat("type mismatch: ", t))
+    }
+}
+
+fn define(src: string, k: i64, ty: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
+    let name = tk(src, k, 0)
+    if !starts_with(name, "%") || str_len(name) < 2 { fail(k, "SSA names start with %"); return }
+    if sym_index(src, name) >= 0 { fail(k, str_concat("redefinition of ", name)); return }
+    if g_ns >= 128 { fail(k, "slice limit: 128 values"); return }
+    s_line[g_ns as usize] = k
+    s_ty[g_ns as usize] = ty
+    s_scope[g_ns as usize] = scope
+    s_last[g_ns as usize] = k
+    g_ns = g_ns + 1
+}
+
+// `buf [idx]`: returns the buffer index, checking shape agreement with (row var, loop var)
+fn check_index(src: string, k: i64, b: string, idx: string, rowv: string, iv: string, n: string) -> i64 with IO, Mut, Panic, Alloc, Div {
+    let pi = param_index(src, b)
+    if pi < 0 || p_kind[pi as usize] != 0 { fail(k, str_concat("not a buffer: ", b)); return 0 - 1 }
+    let i = pi as usize
+    let np = param_index(src, n)
+    if p_ndim[i] == 2 {
+        if !str_eq(idx, cat3("[", rowv, cat3(",", iv, "]"))) || p_d0[i] != g_grid_bound || p_d1[i] != np {
+            fail(k, "a rank-2 buffer is indexed [row,i] with shape [grid bound, loop bound]")
+            return 0 - 1
+        }
+    } else {
+        if !str_eq(idx, cat3("[", iv, "]")) || p_d0[i] != np {
+            fail(k, "a rank-1 buffer is indexed [i] with shape [loop bound]")
+            return 0 - 1
+        }
+    }
+    pi
+}
+
+fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
+    let gl = g_grid_line
+    if nt(src, gl) != 5 || !str_eq(tk(src, gl, 2), "<") || !str_eq(tk(src, gl, 4), "{") {
+        fail(gl, "expected `grid ROW < BOUND {`")
+        return
+    }
+    let rowv = tk(src, gl, 1)
+    g_grid_bound = param_index(src, tk(src, gl, 3))
+    if g_grid_bound < 0 || p_kind[g_grid_bound as usize] != 1 { fail(gl, "grid bound: u64 parameter"); return }
+    if p_lt32[g_grid_bound as usize] == 0 { fail(gl, "gfx1201 slice: the grid bound needs `requires B < 0x100000000`"); return }
+    g_body0 = gl + 1
+    var k = gl + 1
+    var nreduce: i64 = 0
+    var seen_map = false
+    var seen_op = false
+    while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+        let h = tk(src, k, 0)
+        if seen_map { fail(k, "gfx1201 slice: simt.map must be the last statement of the grid"); return }
+        if str_eq(h, "guard") {
+            if seen_op { fail(k, "gfx1201 slice: guards come first"); return }
+            let pi = param_index(src, tk(src, k, 1))
+            if nt(src, k) != 4 || pi < 0 || p_kind[pi as usize] != 1 || !str_eq(tk(src, k, 2), "!=") || !str_eq(tk(src, k, 3), "0") {
+                fail(k, "gfx1201 slice: only `guard P != 0` (P u64)")
+                return
+            }
+            if p_lt32[pi as usize] == 0 { fail(k, "gfx1201 slice: guard parameter needs `requires P < 0x100000000`"); return }
+        } else if str_eq(h, "simt.map") {
+            seen_op = true
+            seen_map = true
+            if nt(src, k) != 5 || !str_eq(tk(src, k, 2), "<") || !str_eq(tk(src, k, 4), "{") {
+                fail(k, "expected `simt.map I < N {`")
+                return
+            }
+            let iv = tk(src, k, 1)
+            let n = tk(src, k, 3)
+            let np = param_index(src, n)
+            if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 {
+                fail(k, "gfx1201 slice: map bound is a u64 parameter with `requires < 0x100000000`")
+                return
+            }
+            k = k + 1
+            var nstore: i64 = 0
+            while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+                if str_eq(tk(src, k, 0), "simt.store") {
+                    if nt(src, k) != 4 { fail(k, "expected `simt.store BUF [idx] %v`"); return }
+                    let pi = check_index(src, k, tk(src, k, 1), tk(src, k, 2), rowv, iv, n)
+                    if pi < 0 { return }
+                    if p_role[pi as usize] != 1 { fail(k, "store into a read buffer"); return }
+                    use_operand(src, k, tk(src, k, 3), p_elem[pi as usize] * 2, 2)
+                    nstore = nstore + 1
+                } else {
+                    if nt(src, k) < 5 || !str_eq(tk(src, k, 2), "=") { fail(k, "expected `%v T = op ...`"); return }
+                    let ty = ty_code(tk(src, k, 1))
+                    let op = tk(src, k, 3)
+                    if str_eq(op, "simt.load") {
+                        if nt(src, k) != 6 { fail(k, "expected `%v T = simt.load BUF [idx]`"); return }
+                        let pi = check_index(src, k, tk(src, k, 4), tk(src, k, 5), rowv, iv, n)
+                        if pi < 0 { return }
+                        if p_role[pi as usize] != 0 { fail(k, "gfx1201 slice: loads only from read buffers"); return }
+                        if ty != p_elem[pi as usize] * 2 { fail(k, "load type differs from the element type"); return }
+                    } else if str_eq(op, "det.widen<wfmt,f32>") {
+                        if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.widen<wfmt,f32> %w`"); return }
+                        use_operand(src, k, tk(src, k, 4), 2, 2)
+                    } else if str_eq(op, "det.mul<f32>") || str_eq(op, "det.add<f32>") {
+                        if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.mul<f32> a b`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                    } else {
+                        fail(k, str_concat("gfx1201 slice: op not lowered inside map: ", op))
+                        return
+                    }
+                    if g_err != 0 { return }
+                    define(src, k, ty, 2)
+                }
+                k = k + 1
+            }
+            if nstore == 0 { fail(k, "a map without a store has no effect"); return }
+        } else {
+            // %v T = op ...
+            seen_op = true
+            if nt(src, k) < 5 || !str_eq(tk(src, k, 2), "=") { fail(k, "expected `%v T = op ...`"); return }
+            let ty = ty_code(tk(src, k, 1))
+            let op = tk(src, k, 3)
+            if starts_with(op, "simt.block_reduce<") {
+                if nreduce > 0 { fail(k, "gfx1201 slice: one block_reduce"); return }
+                nreduce = 1
+                let ord = str_slice(op, 18, str_len(op) - 1)
+                var found = false
+                var q: i64 = 3
+                while q < g_grid_line {
+                    if str_eq(tk(src, q, 0), "order") && str_eq(tk(src, q, 1), ord) { found = true }
+                    q = q + 1
+                }
+                if !found { fail(k, str_concat("unknown order ", ord)); return }
+                if nt(src, k) != 10 || !str_eq(tk(src, k, 4), "step=det.fma<f32>") || !str_eq(tk(src, k, 5), "combine=det.add<f32>") || !str_eq(tk(src, k, 7), "<") || !str_eq(tk(src, k, 9), "{") || ty != 0 {
+                    fail(k, "gfx1201 slice: `%v f32 = simt.block_reduce<ORD> step=det.fma<f32> combine=det.add<f32> I < N {`")
+                    return
+                }
+                let iv = tk(src, k, 6)
+                let n = tk(src, k, 8)
+                let np = param_index(src, n)
+                if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 {
+                    fail(k, "gfx1201 slice: reduce bound is a u64 parameter with `requires < 0x100000000`")
+                    return
+                }
+                let head = k
+                k = k + 1
+                var yielded = false
+                while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+                    if yielded { fail(k, "yield ends the region"); return }
+                    if str_eq(tk(src, k, 0), "yield") {
+                        if nt(src, k) != 3 { fail(k, "fma step yields two f32 values"); return }
+                        use_operand(src, k, tk(src, k, 1), 0, 1)
+                        use_operand(src, k, tk(src, k, 2), 0, 1)
+                        yielded = true
+                    } else {
+                        if nt(src, k) != 6 || !str_eq(tk(src, k, 3), "simt.load") || ty_code(tk(src, k, 1)) != 0 {
+                            fail(k, "gfx1201 slice: a reduce body is f32 loads then yield")
+                            return
+                        }
+                        let pi = check_index(src, k, tk(src, k, 4), tk(src, k, 5), rowv, iv, n)
+                        if pi < 0 { return }
+                        if p_role[pi as usize] != 0 || p_elem[pi as usize] != 0 { fail(k, "reduce loads an f32 read buffer"); return }
+                        define(src, k, 0, 1)
+                    }
+                    k = k + 1
+                }
+                if !yielded { fail(k, "reduce region without yield"); return }
+                if g_err != 0 { return }
+                // the reduce result is defined by the head line
+                define(src, head, 0, 0)
+            } else if str_eq(op, "det.cvt<u64,f32>") {
+                if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.cvt<u64,f32> P`"); return }
+                let pi = param_index(src, tk(src, k, 4))
+                if pi < 0 || p_kind[pi as usize] != 1 || p_lt32[pi as usize] == 0 {
+                    fail(k, "gfx1201 slice: cvt<u64,f32> of a parameter with `requires < 0x100000000`")
+                    return
+                }
+                define(src, k, 0, 0)
+            } else if str_eq(op, "det.div<f32>") || str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") {
+                if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.OP<f32> a b`"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                use_operand(src, k, tk(src, k, 5), 0, 0)
+                if g_err != 0 { return }
+                define(src, k, 0, 0)
+            } else if str_eq(op, "det.sqrt<f32>") {
+                if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.sqrt<f32> a`"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                if g_err != 0 { return }
+                define(src, k, 0, 0)
+            } else {
+                fail(k, str_concat("unknown op ", op))
+                return
+            }
+        }
+        k = k + 1
+    }
+    if g_err != 0 { return }
+    g_body1 = k
+    if nreduce != 1 || !seen_map { fail(k, "gfx1201 slice: one block_reduce and one final map"); return }
+    if k + 2 != g_nl || !str_eq(ln(src, k + 1), "}") { fail(k, "the kernel ends after the grid") }
+}
+
+// ---------------------------------------------------------------- emission
+
+fn note_v(r: i64) with Mut {
+    if r + 1 > g_maxv { g_maxv = r + 1 }
+}
+
+fn note_s(r: i64) with Mut {
+    if r + 1 > g_maxs { g_maxs = r + 1 }
+}
+
+fn emit(out: string, asm: string, fmt: string, op: string, fields: string, words: i64) -> string with Mut, Panic, Alloc {
+    g_pc = g_pc + words
+    var o = str_concat(out, asm)
+    o = cat3(o, "\t", fmt)
+    o = cat3(o, "\t", op)
+    o = cat3(o, "\t", fields)
+    str_concat(o, "\n")
+}
+
+fn new_label() -> i64 with Mut {
+    let l = g_nlab
+    g_nlab = g_nlab + 1
+    l
+}
+
+fn place(l: i64) with Mut {
+    if g_pass == 1 { g_lab[l as usize] = g_pc }
+}
+
+fn branch(out: string, mnem: string, op: string, l: i64) -> string with Mut, Panic, Alloc, Div {
+    var off: i64 = 0
+    if g_pass == 2 { off = g_lab[l as usize] - (g_pc + 1) }
+    if off < 0 { off = off + 65536 }
+    emit(out, cat3(mnem, " ", hex_of(off)), "sopp", op, i64_to_string(off), 1)
+}
+
+fn sopp(out: string, mnem: string, op: string, v: i64) -> string with Mut, Panic, Alloc, Div {
+    emit(out, cat3(mnem, " ", i64_to_string(v)), "sopp", op, i64_to_string(v), 1)
+}
+
+// operand codes (Table 86): VGPR n = 256+n, SGPR n = n, inline integer k = 128+k
+fn vg(n: i64) -> i64 with Mut {
+    note_v(n)
+    256 + n
+}
+fn sg(n: i64) -> i64 with Mut {
+    note_s(n)
+    n
+}
+
+fn opnd(c: i64, lit: i64) -> string with Mut, Panic, Alloc, Div {
+    if c >= 256 { return str_concat("v", i64_to_string(c - 256)) }
+    if c == 106 { return "vcc_lo" }
+    if c == 124 { return "null" }
+    if c == 126 { return "exec_lo" }
+    if c < 106 { return str_concat("s", i64_to_string(c)) }
+    if c >= 128 && c <= 192 { return i64_to_string(c - 128) }
+    if c == 240 { return "0.5" }
+    if c == 241 { return "-0.5" }
+    if c == 242 { return "1.0" }
+    if c == 243 { return "-1.0" }
+    if c == 244 { return "2.0" }
+    if c == 245 { return "-2.0" }
+    if c == 246 { return "4.0" }
+    if c == 247 { return "-4.0" }
+    hex_of(lit)
+}
+
+// f32 bit pattern -> operand code (inline when possible, else 255 + literal)
+fn f32_code(bits: i64) -> i64 {
+    if bits == 0 { return 128 }
+    if bits == 1056964608 { return 240 }
+    if bits == 3204448256 { return 241 }
+    if bits == 1065353216 { return 242 }
+    if bits == 3212836864 { return 243 }
+    if bits == 1073741824 { return 244 }
+    if bits == 3221225472 { return 245 }
+    if bits == 1082130432 { return 246 }
+    if bits == 3229614080 { return 247 }
+    255
+}
+
+fn f2(a: i64, b: i64) -> string with Mut, Panic, Alloc, Div {
+    cat3(i64_to_string(a), " ", i64_to_string(b))
+}
+
+fn sop1(out: string, d: i64, s: i64) -> string with Mut, Panic, Alloc, Div {
+    emit(out, cat3(cat3("s_mov_b32 ", opnd(d, 0), ", "), opnd(s, 0), ""), "sop1", "movB32",
+        str_concat(f2(d, s), " 0"), 1)
+}
+
+fn sop2(out: string, mnem: string, op: string, d: string, a: string, b: string, fd: i64, fa: i64, fb: i64) -> string with Mut, Panic, Alloc, Div {
+    let asm = cat3(cat3(mnem, " ", d), ", ", cat3(a, ", ", b))
+    emit(out, asm, "sop2", op, cat3(f2(fd, fa), " ", str_concat(i64_to_string(fb), " 0")), 1)
+}
+
+fn sopc(out: string, mnem: string, op: string, a: string, b: string, fa: i64, fb: i64) -> string with Mut, Panic, Alloc, Div {
+    emit(out, cat3(cat3(mnem, " ", a), ", ", b), "sopc", op, str_concat(f2(fa, fb), " 0"), 1)
+}
+
+fn vop1(out: string, mnem: string, op: string, d: i64, s: i64, lit: i64) -> string with Mut, Panic, Alloc, Div {
+    var w: i64 = 1
+    var l: i64 = 0
+    if s == 255 { w = 2; l = lit }
+    emit(out, cat3(cat3(mnem, " ", opnd(vg(d), 0)), ", ", opnd(s, lit)), "vop1", op,
+        cat3(f2(d, s), " ", i64_to_string(l)), w)
+}
+
+// VOP2: d = op(src0, vsrc1); src0 may be anything, vsrc1 a VGPR number
+fn vop2(out: string, mnem: string, op: string, d: i64, s0: i64, v1: i64, lit: i64, tail: string) -> string with Mut, Panic, Alloc, Div {
+    var w: i64 = 1
+    var l: i64 = 0
+    if s0 == 255 { w = 2; l = lit }
+    let asm = cat3(cat3(mnem, " ", opnd(vg(d), 0)), ", ", cat3(opnd(s0, lit), ", ", str_concat(opnd(vg(v1), 0), tail)))
+    emit(out, asm, "vop2", op, cat3(f2(d, s0), " ", f2(v1, l)), w)
+}
+
+fn vopc(out: string, mnem: string, op: string, s0: i64, v1: i64, lit: i64) -> string with Mut, Panic, Alloc, Div {
+    var w: i64 = 1
+    var l: i64 = 0
+    if s0 == 255 { w = 2; l = lit }
+    let asm = cat3(cat3(mnem, " vcc_lo, ", opnd(s0, lit)), ", ", opnd(vg(v1), 0))
+    emit(out, asm, "vopc", op, cat3(f2(s0, v1), " ", i64_to_string(l)), w)
+}
+
+// VOP3 with up to three sources; neg is the NEG bit mask; dst text given (may be empty)
+fn vop3(out: string, mnem: string, op: string, dtxt: string, d: i64, a: i64, b: i64, c: i64, nsrc: i64, neg: i64, lit: i64) -> string with Mut, Panic, Alloc, Div {
+    var l: i64 = 0
+    var w: i64 = 2
+    if a == 255 || b == 255 || c == 255 { w = 3; l = lit }
+    var asm = mnem
+    var first = true
+    if str_len(dtxt) > 0 { asm = cat3(asm, " ", dtxt); first = false }
+    var srcs: [i64; 3] = [a, b, c]
+    var j: i64 = 0
+    while j < nsrc {
+        var t = opnd(srcs[j as usize], lit)
+        if ((neg / (1 << j)) % 2) == 1 { t = str_concat("-", t) }
+        if first { asm = cat3(asm, " ", t); first = false } else { asm = cat3(asm, ", ", t) }
+        j = j + 1
+    }
+    var f = cat3(i64_to_string(d), " 0 0 0 ", cat3(i64_to_string(a), " ", i64_to_string(b)))
+    f = cat3(f, " ", cat3(i64_to_string(c), " 0 ", i64_to_string(neg)))
+    emit(out, asm, "vop3", op, cat3(f, " ", i64_to_string(l)), w)
+}
+
+fn div_scale(out: string, d: i64, sd: i64, a: i64, b: i64, c: i64) -> string with Mut, Panic, Alloc, Div {
+    let asm = cat3(cat3("v_div_scale_f32 ", opnd(vg(d), 0), ", "), opnd(sd, 0),
+        cat3(", ", opnd(a, 0), cat3(", ", opnd(b, 0), cat3(", ", opnd(c, 0), ""))))
+    let f = cat3(cat3(i64_to_string(d), " ", i64_to_string(sd)), " 0 ", cat3(f2(a, b), " ", str_concat(i64_to_string(c), " 0 0 0")))
+    emit(out, asm, "vop3sd", "divScaleF32", f, 2)
+}
+
+fn gload(out: string, mnem: string, op: string, d: i64, addr: i64, sbase: i64) -> string with Mut, Panic, Alloc, Div {
+    note_v(d); note_v(addr); note_s(sbase + 1)
+    let asm = cat3(cat3(mnem, " v", i64_to_string(d)), ", v", cat3(i64_to_string(addr), ", s[",
+        cat3(i64_to_string(sbase), ":", str_concat(i64_to_string(sbase + 1), "]"))))
+    emit(out, asm, "global", op, cat3(f2(d, addr), " 0 ", str_concat(i64_to_string(sbase), " 0 0 0 0")), 3)
+}
+
+fn gstore(out: string, addr: i64, v: i64, sbase: i64) -> string with Mut, Panic, Alloc, Div {
+    note_v(v); note_v(addr); note_s(sbase + 1)
+    let asm = cat3(cat3("global_store_b32 v", i64_to_string(addr), ", v"), i64_to_string(v), cat3(", s[",
+        i64_to_string(sbase), cat3(":", i64_to_string(sbase + 1), "]")))
+    emit(out, asm, "global", "storeB32", cat3("0 ", f2(addr, v), str_concat(" ", str_concat(i64_to_string(sbase), " 0 0 0 0"))), 3)
+}
+
+// ---------------------------------------------------------------- lowering
+
+fn slot_lo(s: i64) -> i64 { 4 + 2 * s }
+
+fn param_lo(src: string, name: string) -> i64 with Mut, Panic, Div {
+    slot_lo(p_slot[param_index(src, name) as usize])
+}
+
+// operand code of a scalar-section f32 operand (SSA value, f32 parameter or literal)
+fn f32_operand(src: string, t: string) -> i64 with Mut, Panic, Div {
+    if starts_with(t, "%") { return vg(s_reg[sym_index(src, t) as usize]) }
+    if starts_with(t, "0x") { return f32_code(parse_hex(t)) }
+    sg(param_lo(src, t))
+}
+
+fn lit_of(t: string) -> i64 with Mut, Panic, Div {
+    if starts_with(t, "0x") { return parse_hex(t) }
+    0
+}
+
+// div.rn under f32 flush (LLVM 19 sequence). Scratch t..t+4.
+fn lower_div(out: string, dst: i64, nc: i64, dc: i64, t: i64) -> string with Mut, Panic, Alloc, Div {
+    var o = out
+    o = div_scale(o, t, 124, dc, dc, nc)
+    o = div_scale(o, t + 2, 106, nc, dc, nc)
+    o = vop1(o, "v_rcp_f32_e32", "rcpF32", t + 1, vg(t), 0)
+    o = sopp(o, "s_denorm_mode", "denormMode", 15)
+    o = vop3(o, "v_fma_f32", "fmaF32", opnd(vg(t + 3), 0), t + 3, vg(t), vg(t + 1), 242, 3, 1, 0)
+    o = vop2(o, "v_fmac_f32_e32", "fmacF32", t + 1, vg(t + 3), t + 1, 0, "")
+    o = vop2(o, "v_mul_f32_e32", "mulF32", t + 3, vg(t + 2), t + 1, 0, "")
+    o = vop3(o, "v_fma_f32", "fmaF32", opnd(vg(t + 4), 0), t + 4, vg(t), vg(t + 3), vg(t + 2), 3, 1, 0)
+    o = vop2(o, "v_fmac_f32_e32", "fmacF32", t + 3, vg(t + 4), t + 1, 0, "")
+    o = vop3(o, "v_fma_f32", "fmaF32", opnd(vg(t), 0), t, vg(t), vg(t + 3), vg(t + 2), 3, 1, 0)
+    o = sopp(o, "s_denorm_mode", "denormMode", 12)
+    o = vop3(o, "v_div_fmas_f32", "divFmasF32", opnd(vg(t), 0), t, vg(t), vg(t + 1), vg(t + 3), 3, 0, 0)
+    o = vop3(o, "v_div_fixup_f32", "divFixupF32", opnd(vg(dst), 0), dst, vg(t), dc, nc, 3, 0, 0)
+    o
+}
+
+// sqrt.rn under f32 flush (LLVM 19 sequence) of the VGPR s (scaled in place: s must die here
+// or be a scratch copy). Scratch t..t+3.
+fn lower_sqrt(out: string, dst: i64, s: i64, t: i64) -> string with Mut, Panic, Alloc, Div {
+    var o = out
+    o = vop2(o, "v_mul_f32_e32", "mulF32", t, 255, s, 1333788672, "")
+    o = vopc(o, "v_cmp_gt_f32_e32", "cmpGtF32", 255, s, 260046848)
+    o = vop2(o, "v_cndmask_b32_e32", "cndmaskB32", s, vg(s), t, 0, ", vcc_lo")
+    o = vop1(o, "v_rsq_f32_e32", "rsqF32", t, vg(s), 0)
+    o = vop2(o, "v_mul_f32_e32", "mulF32", t + 1, vg(s), t, 0, "")
+    o = vop2(o, "v_mul_f32_e32", "mulF32", t, 240, t, 0, "")
+    o = vop3(o, "v_fma_f32", "fmaF32", opnd(vg(t + 2), 0), t + 2, vg(t), vg(t + 1), 240, 3, 1, 0)
+    o = vop2(o, "v_fmac_f32_e32", "fmacF32", t + 1, vg(t + 1), t + 2, 0, "")
+    o = vop2(o, "v_fmac_f32_e32", "fmacF32", t, vg(t), t + 2, 0, "")
+    o = vop3(o, "v_fma_f32", "fmaF32", opnd(vg(t + 3), 0), t + 3, vg(t + 1), vg(t + 1), vg(s), 3, 1, 0)
+    o = vop2(o, "v_fmac_f32_e32", "fmacF32", t + 1, vg(t + 3), t, 0, "")
+    o = vop2(o, "v_mul_f32_e32", "mulF32", t, 255, t + 1, 931135488, "")
+    o = vop2(o, "v_cndmask_b32_e32", "cndmaskB32", t, vg(t + 1), t, 0, ", vcc_lo")
+    o = vop3(o, "v_cmp_class_f32_e64", "cmpClassF32", "vcc_lo", 106, vg(s), 255, 0, 2, 0, 608)
+    o = vop2(o, "v_cndmask_b32_e32", "cndmaskB32", dst, vg(t), s, 0, ", vcc_lo")
+    o
+}
+
+// NaN -> 0x7FC00000 in place: vcc = not NaN (class mask 0x3fc), v = vcc ? v : canon
+fn canon_nan(out: string, v: i64) -> string with Mut, Panic, Alloc, Div {
+    var o = vop3(out, "v_cmp_class_f32_e64", "cmpClassF32", "vcc_lo", 106, vg(v), 255, 0, 2, 0, 1020)
+    vop2(o, "v_cndmask_b32_e32", "cndmaskB32", v, 255, v, 2143289344, ", vcc_lo")
+}
+
+// index of the k-th rank-2 buffer among params, -1 if p is not rank 2
+fn rank2_ordinal(p: i64) -> i64 with Mut {
+    if p_kind[p as usize] != 0 || p_ndim[p as usize] != 2 { return 0 - 1 }
+    var n: i64 = 0
+    var q: i64 = 0
+    while q < p { if p_kind[q as usize] == 0 && p_ndim[q as usize] == 2 { n = n + 1 }; q = q + 1 }
+    n
+}
+
+fn count_rank2() -> i64 with Mut {
+    var n: i64 = 0
+    var q: i64 = 0
+    while q < g_np { if p_kind[q as usize] == 0 && p_ndim[q as usize] == 2 { n = n + 1 }; q = q + 1 }
+    n
+}
+
+// scalar base register of buffer p in the current row
+fn buf_base(p: i64) -> i64 with Mut {
+    let r = rank2_ordinal(p)
+    if r >= 0 { return 22 + 2 * r }
+    slot_lo(p_slot[p as usize])
+}
+
+fn lower(src: string) -> string with Mut, Panic, Alloc, Div {
+    g_pc = 0
+    g_nlab = 0
+    g_maxv = 1
+    g_maxs = 3
+    var o = ""
+    let lexit = new_label()
+    // kernarg: one s_load_b512 into s[4:19]
+    note_s(19)
+    o = emit(o, "s_load_b512 s[4:19], s[0:1], 0x0", "smem", "loadB512", "4 0 0 0 0 124", 2)
+    o = sopp(o, "s_wait_kmcnt", "waitKmcnt", 0)
+    // requires P < 2^32: high word zero, else exit with no write
+    var q: i64 = 0
+    while q < g_nreq_lt {
+        let hi = slot_lo(p_slot[g_req_lt[q as usize] as usize]) + 1
+        o = sopc(o, "s_cmp_lg_u32", "cmpLgU32", opnd(sg(hi), 0), "0", hi, 128)
+        o = branch(o, "s_cbranch_scc1", "cbranchScc1", lexit)
+        q = q + 1
+    }
+    // grid: row = s2 < bound
+    let gb = slot_lo(p_slot[g_grid_bound as usize])
+    o = sopc(o, "s_cmp_ge_u32", "cmpGeU32", "s2", opnd(sg(gb), 0), 2, gb)
+    o = branch(o, "s_cbranch_scc1", "cbranchScc1", lexit)
+    var k = g_body0
+    while str_eq(tk(src, k, 0), "guard") {
+        let p = param_lo(src, tk(src, k, 1))
+        o = sopc(o, "s_cmp_eq_u32", "cmpEqU32", opnd(sg(p), 0), "0", p, 128)
+        o = branch(o, "s_cbranch_scc1", "cbranchScc1", lexit)
+        k = k + 1
+    }
+    // row byte offset s[20:21] = row * extent1 * 4 (all rank-2 buffers share [grid bound, n])
+    let nr2 = count_rank2()
+    var ext: i64 = 0 - 1
+    q = 0
+    while q < g_np { if p_kind[q as usize] == 0 && p_ndim[q as usize] == 2 { ext = p_d1[q as usize] }; q = q + 1 }
+    if nr2 > 0 {
+        let e = slot_lo(p_slot[ext as usize])
+        note_s(21)
+        o = sop2(o, "s_mul_i32", "mulI32", "s20", "s2", opnd(e, 0), 20, 2, e)
+        o = sop2(o, "s_mul_hi_u32", "mulHiU32", "s21", "s2", opnd(e, 0), 21, 2, e)
+        o = sop2(o, "s_lshl_b64", "lshlB64", "s[20:21]", "s[20:21]", "2", 20, 20, 130)
+        q = 0
+        while q < g_np {
+            let r = rank2_ordinal(q)
+            if r >= 0 {
+                let b = 22 + 2 * r
+                let lo = slot_lo(p_slot[q as usize])
+                note_s(b + 1)
+                o = sop2(o, "s_add_co_u32", "addCoU32", opnd(b, 0), opnd(lo, 0), "s20", b, lo, 20)
+                o = sop2(o, "s_add_co_ci_u32", "addCoCiU32", opnd(b + 1, 0), opnd(lo + 1, 0), "s21", b + 1, lo + 1, 21)
+            }
+            q = q + 1
+        }
+    }
+    let sexec = 22 + 2 * nr2
+    // scalar registers: reduce uses v1..v(3+nload+2); scalars follow; scratch after scalars
+    var nload: i64 = 0
+    var nscal: i64 = 0
+    var j = k
+    while j < g_body1 {
+        let s = ln(src, j)
+        if starts_with(tk(src, j, 3), "simt.block_reduce<") {
+            j = j + 1
+            while !str_eq(ln(src, j), "}") { if str_eq(tk(src, j, 3), "simt.load") { nload = nload + 1 }; j = j + 1 }
+            nscal = nscal + 1
+        } else if str_eq(tk(src, j, 0), "simt.map") {
+            j = j + 1
+            while !str_eq(ln(src, j), "}") { j = j + 1 }
+        } else if starts_with(s, "%") { nscal = nscal + 1 }
+        j = j + 1
+    }
+    // the reduce accumulator is v2; the other scalars start after the reduce registers
+    var vnext = 4 + nload + 2
+    let scratch = vnext + nscal - 1
+    while k < g_body1 {
+        let op = tk(src, k, 3)
+        if starts_with(op, "simt.block_reduce<") {
+            let si = sym_index(src, tk(src, k, 0))
+            s_reg[si as usize] = 2
+            let n = param_lo(src, tk(src, k, 8))
+            note_s(sexec)
+            o = sop1(o, sexec, 126)
+            o = vop1(o, "v_mov_b32_e32", "movB32", 2, 128, 0)
+            o = vop1(o, "v_mov_b32_e32", "movB32", 1, vg(0), 0)
+            let lloop = new_label()
+            let ldone = new_label()
+            place(lloop)
+            o = vop3(o, "v_cmpx_gt_u32_e64", "cmpxGtU32", "", 126, sg(n), vg(1), 0, 2, 0, 0)
+            o = branch(o, "s_cbranch_execz", "cbranchExecz", ldone)
+            o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", 3, 130, 1, 0, "")
+            var r = k + 1
+            var lr: i64 = 4
+            while !str_eq(tk(src, r, 0), "yield") {
+                let b = param_index(src, tk(src, r, 4))
+                s_reg[sym_index(src, tk(src, r, 0)) as usize] = lr
+                o = gload(o, "global_load_b32", "loadB32", lr, 3, buf_base(b))
+                lr = lr + 1
+                r = r + 1
+            }
+            o = vop2(o, "v_add_nc_u32_e32", "addNcU32", 1, 160, 1, 0, "")
+            o = sopp(o, "s_wait_loadcnt", "waitLoadcnt", 0)
+            let ya = s_reg[sym_index(src, tk(src, r, 1)) as usize]
+            let yb = s_reg[sym_index(src, tk(src, r, 2)) as usize]
+            o = vop2(o, "v_fmac_f32_e32", "fmacF32", 2, vg(ya), yb, 0, "")
+            o = branch(o, "s_branch", "branch", lloop)
+            place(ldone)
+            o = sop1(o, 126, sexec)
+            // butterfly 16, 8, 4, 2, 1: acc = acc + acc[lane xor d]
+            let ba = 4 + nload
+            let bp = ba + 1
+            var d: i64 = 16
+            while d >= 1 {
+                o = vop2(o, "v_xor_b32_e32", "xorB32", ba, 128 + d, 0, 0, "")
+                o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", ba, 130, ba, 0, "")
+                o = emit(o, cat3(cat3("ds_bpermute_b32 v", i64_to_string(bp), ", v"), i64_to_string(ba), ", v2"),
+                    "ds", "bpermuteB32", cat3("0 0 ", f2(ba, 2), str_concat(" 0 ", i64_to_string(bp))), 2)
+                o = sopp(o, "s_wait_dscnt", "waitDscnt", 0)
+                o = vop2(o, "v_add_f32_e32", "addF32", 2, vg(2), bp, 0, "")
+                d = d / 2
+            }
+            k = r + 2
+        } else if str_eq(op, "det.cvt<u64,f32>") {
+            let si = sym_index(src, tk(src, k, 0))
+            s_reg[si as usize] = vnext
+            vnext = vnext + 1
+            o = vop1(o, "v_cvt_f32_u32_e32", "cvtF32U32", s_reg[si as usize], sg(param_lo(src, tk(src, k, 4))), 0)
+            k = k + 1
+        } else if str_eq(op, "det.div<f32>") {
+            let si = sym_index(src, tk(src, k, 0))
+            s_reg[si as usize] = vnext
+            vnext = vnext + 1
+            let nc = f32_operand(src, tk(src, k, 4))
+            let dc = f32_operand(src, tk(src, k, 5))
+            o = lower_div(o, s_reg[si as usize], nc, dc, scratch)
+            k = k + 1
+        } else if str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") {
+            let si = sym_index(src, tk(src, k, 0))
+            s_reg[si as usize] = vnext
+            vnext = vnext + 1
+            var a = f32_operand(src, tk(src, k, 4))
+            var b = f32_operand(src, tk(src, k, 5))
+            var la = lit_of(tk(src, k, 4))
+            var lb = lit_of(tk(src, k, 5))
+            // VOP2 needs a VGPR in vsrc1: commute (add and mul commute under the contract)
+            if b < 256 { let t = a; a = b; b = t; let tl = la; la = lb; lb = tl }
+            if b < 256 { return "ERROR: both operands of a scalar add/mul are non-VGPR (not lowered in this slice)\n" }
+            if str_eq(op, "det.add<f32>") {
+                o = vop2(o, "v_add_f32_e32", "addF32", s_reg[si as usize], a, b - 256, la, "")
+            } else {
+                o = vop2(o, "v_mul_f32_e32", "mulF32", s_reg[si as usize], a, b - 256, la, "")
+            }
+            k = k + 1
+        } else if str_eq(op, "det.sqrt<f32>") {
+            let si = sym_index(src, tk(src, k, 0))
+            s_reg[si as usize] = vnext
+            vnext = vnext + 1
+            let ai = sym_index(src, tk(src, k, 4))
+            if s_last[ai as usize] != k { return "ERROR: sqrt operand used later (in-place scaling not lowered in this slice)\n" }
+            o = lower_sqrt(o, s_reg[si as usize], s_reg[ai as usize], scratch)
+            k = k + 1
+        } else if str_eq(tk(src, k, 0), "simt.map") {
+            o = lower_map(src, o, k, lexit)
+            k = g_body1
+        } else {
+            k = k + 1
+        }
+    }
+    place(lexit)
+    o = emit(o, "s_endpgm", "sopp", "endpgm", "0", 1)
+    o
+}
+
+// the map, one loop per variant alternative behind the ABI flag (f32 first, flag != 0 -> bf16)
+fn lower_map(src: string, out: string, k: i64, lexit: i64) -> string with Mut, Panic, Alloc, Div {
+    var o = out
+    o = vop1(o, "v_mov_b32_e32", "movB32", 1, vg(0), 0)
+    var lbf = 0 - 1
+    if g_var_line >= 0 {
+        let fl = slot_lo(g_var_slot)
+        note_s(fl + 1)
+        lbf = new_label()
+        o = sopc(o, "s_cmp_lg_u64", "cmpLgU64", cat3(cat3("s[", i64_to_string(fl), ":"), i64_to_string(fl + 1), "]"), "0", fl, 128)
+        o = branch(o, "s_cbranch_scc1", "cbranchScc1", lbf)
+    }
+    o = lower_map_body(src, o, k, lexit, 0)
+    if g_var_line >= 0 {
+        place(lbf)
+        o = lower_map_body(src, o, k, lexit, 1)
+    }
+    o
+}
+
+fn lower_map_body(src: string, out: string, k: i64, lexit: i64, alt: i64) -> string with Mut, Panic, Alloc, Div {
+    var o = out
+    let n = param_lo(src, tk(src, k, 3))
+    let lloop = new_label()
+    place(lloop)
+    o = vop3(o, "v_cmpx_gt_u32_e64", "cmpxGtU32", "", 126, sg(n), vg(1), 0, 2, 0, 0)
+    o = branch(o, "s_cbranch_execz", "cbranchExecz", lexit)
+    o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", 3, 130, 1, 0, "")
+    // loads: registers from v4; a 2-byte element (bf16 variant) uses the offset register
+    // after the loads
+    var nl: i64 = 0
+    var j = k + 1
+    while !str_eq(ln(src, j), "}") { if str_eq(tk(src, j, 3), "simt.load") { nl = nl + 1 }; j = j + 1 }
+    let off2 = 4 + nl
+    var need2 = false
+    j = k + 1
+    while !str_eq(ln(src, j), "}") {
+        if str_eq(tk(src, j, 3), "simt.load") {
+            let b = param_index(src, tk(src, j, 4))
+            if p_elem[b as usize] == 1 && alt == 1 { need2 = true }
+        }
+        j = j + 1
+    }
+    if need2 { o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", off2, 129, 1, 0, "") }
+    var lr: i64 = 4
+    var vfree = off2 + 1
+    j = k + 1
+    while !str_eq(ln(src, j), "}") {
+        if str_eq(tk(src, j, 3), "simt.load") {
+            let b = param_index(src, tk(src, j, 4))
+            s_reg[sym_index(src, tk(src, j, 0)) as usize] = lr
+            if p_elem[b as usize] == 1 && alt == 1 {
+                o = gload(o, "global_load_u16", "loadU16", lr, off2, buf_base(b))
+            } else {
+                o = gload(o, "global_load_b32", "loadB32", lr, 3, buf_base(b))
+            }
+            lr = lr + 1
+        }
+        j = j + 1
+    }
+    o = vop2(o, "v_add_nc_u32_e32", "addNcU32", 1, 160, 1, 0, "")
+    o = sopp(o, "s_wait_loadcnt", "waitLoadcnt", 0)
+    j = k + 1
+    while !str_eq(ln(src, j), "}") {
+        let op = tk(src, j, 3)
+        if str_eq(op, "det.widen<wfmt,f32>") {
+            let a = s_reg[sym_index(src, tk(src, j, 4)) as usize]
+            s_reg[sym_index(src, tk(src, j, 0)) as usize] = a
+            if alt == 1 { o = vop2(o, "v_lshlrev_b32_e32", "lshlrevB32", a, 144, a, 0, "") }
+        } else if str_eq(op, "det.mul<f32>") || str_eq(op, "det.add<f32>") {
+            let ta = tk(src, j, 4)
+            let tb = tk(src, j, 5)
+            let ai = sym_index(src, ta)
+            let bi = sym_index(src, tb)
+            // destination: the register of a map-local operand that dies here, else fresh
+            var dst: i64 = 0 - 1
+            if ai >= 0 && s_scope[ai as usize] == 2 && s_last[ai as usize] == j { dst = s_reg[ai as usize] }
+            else if bi >= 0 && s_scope[bi as usize] == 2 && s_last[bi as usize] == j { dst = s_reg[bi as usize] }
+            else { dst = vfree; vfree = vfree + 1 }
+            s_reg[sym_index(src, tk(src, j, 0)) as usize] = dst
+            let a = f32_operand(src, ta)
+            let b = f32_operand(src, tb)
+            var s0 = a
+            var v1 = b
+            var l0 = lit_of(ta)
+            if v1 < 256 { s0 = b; v1 = a; l0 = lit_of(tb) }
+            if str_eq(op, "det.mul<f32>") {
+                o = vop2(o, "v_mul_f32_e32", "mulF32", dst, s0, v1 - 256, l0, "")
+            } else {
+                o = vop2(o, "v_add_f32_e32", "addF32", dst, s0, v1 - 256, l0, "")
+            }
+        } else if str_eq(tk(src, j, 0), "simt.store") {
+            let b = param_index(src, tk(src, j, 1))
+            let v = s_reg[sym_index(src, tk(src, j, 3)) as usize]
+            o = canon_nan(o, v)
+            o = gstore(o, 3, v, buf_base(b))
+        }
+        j = j + 1
+    }
+    o = branch(o, "s_branch", "branch", lloop)
+    o
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    var meta = false
+    var path = ""
+    if arg_count() == 1 { path = get_arg(0) }
+    else if arg_count() == 2 && str_eq(get_arg(0), "--meta") { meta = true; path = get_arg(1) }
+    else {
+        println("usage: kir0_gfx1201 [--meta] file.kir")
+        return 2
+    }
+    let fsz = file_size(path)
+    if fsz <= 0 {
+        println("kir0: cannot read input (missing, not a regular file, or empty)")
+        return 2
+    }
+    let src = read_file(path)
+    if str_len(src) != fsz {
+        println("kir0: cannot read input (read returned fewer bytes than its size)")
+        return 2
+    }
+    split_canonical(src)
+    if g_err != 0 { return 1 }
+    let k = check_header(src)
+    if g_err != 0 { return 1 }
+    check_decls(src, k)
+    if g_err != 0 { return 1 }
+    check_body(src)
+    if g_err != 0 { return 1 }
+    g_pass = 1
+    let o1 = lower(src)
+    if starts_with(o1, "ERROR") { print(o1) return 1 }
+    g_pass = 2
+    let o2 = lower(src)
+    if meta {
+        print("vgprs ")
+        println(i64_to_string(g_maxv))
+        print("sgprs ")
+        println(i64_to_string(g_maxs))
+        print("words ")
+        println(i64_to_string(g_pc))
+        println("lanes 32")
+        print("kernarg_bytes ")
+        println(i64_to_string(8 * g_nslot))
+        return 0
+    }
+    print(o2)
+    0
+}
