@@ -10,6 +10,10 @@ import SounioHydrogenPbox
 import SounioGradedModal
 import Det.Binary32
 import Det.Binary32Exact
+import Det.Binary32Round
+import Det.Binary32Nearest
+import Det.Binary32Thresholds
+import Det.Binary32Correct
 import Det.Gfx1201
 import SounioForceFieldComplex
 
@@ -33,6 +37,23 @@ import SounioForceFieldComplex
 #print axioms Det.Binary32.sumV_exact
 #print axioms Det.Binary32.prodV_exact
 #print axioms Det.Binary32.fma_operand_exact
+#print axioms Det.Binary32.roundFin_small
+#print axioms Det.Binary32.roundFin_large
+#print axioms Det.Binary32.roundFin_large_rne
+#print axioms Det.Binary32.rne_scale
+#print axioms Det.Binary32.roundFin_nearest_binary32
+#print axioms Det.Binary32.roundFin_overflow
+#print axioms Det.Binary32.roundFin_after_ftz
+#print axioms Det.Binary32.roundFin_after_normal
+#print axioms Det.Binary32.roundFin_before_ftz
+#print axioms Det.Binary32.round_nearest_signed
+#print axioms Det.Binary32.roundFin_after_zero_iff
+#print axioms Det.Binary32.after_outcome
+#print axioms Det.Binary32.decode_negBits
+#print axioms Det.Binary32.add_after_rounding
+#print axioms Det.Binary32.sub_after_rounding
+#print axioms Det.Binary32.mul_after_rounding
+#print axioms Det.Binary32.fma_after_rounding
 #print axioms Det.Gfx1201.decode_encode
 #print axioms Det.Gfx1201.disassemble_assemble
 #print axioms Det.Gfx1201.witness_words
