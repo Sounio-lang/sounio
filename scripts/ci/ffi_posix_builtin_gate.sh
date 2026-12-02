@@ -129,8 +129,11 @@ KOUT="$("$TMPDIR/skg_refuse.elf" 2>&1)"; KRC=$?
 # bf_set_nrows outside [0, cap_rows] -> panic, status 1 (stdlib/data/bigframe.sio; n_rows was
 # a pub field any module could set past the allocation, PR #3787).
 for nv in neg over; do
-  compile "$W/bigframe_set_nrows_$nv.sio" "$TMPDIR/bf_nrows_$nv.elf" >/dev/null 2>&1
-  chmod +x "$TMPDIR/bf_nrows_$nv.elf" 2>/dev/null || true
+  rm -f "$TMPDIR/bf_nrows_$nv.elf"
+  if ! compile "$W/bigframe_set_nrows_$nv.sio" "$TMPDIR/bf_nrows_$nv.elf" >/dev/null 2>&1 || [[ ! -s "$TMPDIR/bf_nrows_$nv.elf" ]]; then
+    fail "bf_set_nrows $nv witness did not compile"; continue
+  fi
+  chmod +x "$TMPDIR/bf_nrows_$nv.elf"
   NOUT="$("$TMPDIR/bf_nrows_$nv.elf" 2>&1)"; NRC=$?
   { [[ "$NRC" -eq 1 ]] && echo "$NOUT" | grep -q "NROWS before" && ! echo "$NOUT" | grep -q "UNREACHABLE"; } \
     && pass "bf_set_nrows($nv) -> panic (status 1, UNREACHABLE absent)" \
