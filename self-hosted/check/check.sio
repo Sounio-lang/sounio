@@ -15,6 +15,7 @@ use check::units::*
 use check::traits::*
 use check::ownership::*
 use check::hyper::{check_hyper_binary}
+use check::specializer::{spec_infer_call_type_args}
 use check::compat::*
 use check::invariance::*
 use check::epistemic::*
@@ -7999,7 +8000,12 @@ fn checker_check_impl_methods_inplace(c: *mut Checker, opt: Option<Box<ItemList>
 fn checker_check_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
+            // still names the last body checked).
+            let s3b_saved_fndef = TB_CUR_FNDEF
+            TB_CUR_FNDEF = 0
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            TB_CUR_FNDEF = s3b_saved_fndef
             // An impl whose target names no declared type (no struct, enum,
             // primitive or type parameter) lowers to a TyNamed that no table knows. It
             // used to be accepted without a word, and a call that reached its
@@ -8256,7 +8262,12 @@ fn checker_claim_impl_method_symbols_inplace(c: *mut Checker, id: Box<ImplDef>, 
 fn checker_collect_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
+            // still names the last body checked).
+            let s3b_saved_fndef = TB_CUR_FNDEF
+            TB_CUR_FNDEF = 0
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            TB_CUR_FNDEF = s3b_saved_fndef
             tb_impl_note((*id).trait_name, impl_ty)
             checker_claim_impl_method_symbols_inplace(c, id, impl_ty)
             (*c).current_impl_type = impl_ty
@@ -16047,7 +16058,25 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
                 checker_check_instantiation_bounds_inplace(c, e.span, direct_sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
             }
         }
-        None => {}
+        None => {
+            // No turbofish: use the specializer's own inference (scalar literal
+            // arguments). It does not write what it infers into the AST, so the
+            // check lane must infer the same way; a call it cannot infer keeps the
+            // callee's rigid type parameters, and the specializer refuses it too.
+            let gnames = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
+            if gnames.count > 0 {
+                match spec_infer_call_type_args(e) {
+                    Some(inferred_exprs) => {
+                        let inferred_args = checker_lower_type_expr_list_mut(c, *inferred_exprs)
+                        if type_entry_list_count_value(&inferred_args) == gnames.count {
+                            effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, gnames, type_entry_list_clone(&inferred_args))
+                            effective_return_type = s3b_subst_inplace((*c).structs, direct_sig.return_type, gnames, inferred_args)
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
     }
     (effective_params, effective_return_type)
 }
@@ -38673,6 +38702,19 @@ fn s3b_instance_method_sig_id(c: *mut Checker, base_ty: TypeEntry, name: Name) -
     s3b_find_template_method((*c).fn_sigs, (*o).tmpl_name, name)
 }
 
+// S3b: the declared type params of a callee, as bare names in declaration
+// order: the typing a call without a turbofish keeps (the specializer infers
+// its arguments but does not write them into the AST).
+fn s3b_bare_param_args(buf: TypeParamBuf) -> TypeEntryList with Mut, Panic, Div, Alloc {
+    var out = TypeEntryList { head: ty_named(buf.names[(buf.count - 1) as usize]), tail: None }
+    var i = buf.count - 2
+    while i >= 0 {
+        out = TypeEntryList { head: ty_named(buf.names[i as usize]), tail: Some(Box::new(out)) }
+        i = i - 1
+    }
+    out
+}
+
 fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, base_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let sig_id = s3b_instance_method_sig_id(c, base_ty, e.name)
     let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
@@ -38683,8 +38725,26 @@ fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, bas
         Some(a) => { recv_args = type_entry_list_clone(&(*a)) }
         None => {}
     }
-    let effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), names, type_entry_list_clone(&recv_args))
-    let effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, names, type_entry_list_clone(&recv_args))
+    var effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), names, type_entry_list_clone(&recv_args))
+    var effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, names, type_entry_list_clone(&recv_args))
+    // The method's own type parameters: explicit turbofish arguments, else bare names.
+    let mnames = s3b_prefer_declared_type_params(sig.type_params, empty_type_param_buf())
+    if mnames.count > 0 {
+        var margs = s3b_bare_param_args(mnames)
+        match call_expr_type_args(e) {
+            Some(texprs) => {
+                let lowered = checker_lower_type_expr_list_mut(c, *texprs)
+                if type_entry_list_count_value(&lowered) != mnames.count {
+                    checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+                } else {
+                    margs = lowered
+                }
+            }
+            None => {}
+        }
+        effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, mnames, type_entry_list_clone(&margs))
+        effective_return_type = s3b_subst_inplace((*c).structs, effective_return_type, mnames, margs)
+    }
     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
