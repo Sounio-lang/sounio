@@ -14,6 +14,8 @@ import Det.Binary32Round
 import Det.Binary32Nearest
 import Det.Binary32Thresholds
 import Det.Binary32Correct
+import Det.Gfx1201
+import SounioForceFieldComplex
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -52,3 +54,17 @@ import Det.Binary32Correct
 #print axioms Det.Binary32.sub_after_rounding
 #print axioms Det.Binary32.mul_after_rounding
 #print axioms Det.Binary32.fma_after_rounding
+#print axioms Det.Gfx1201.decode_encode
+#print axioms Det.Gfx1201.disassemble_assemble
+#print axioms Det.Gfx1201.witness_words
+#print axioms Det.Gfx1201.oracle_corpus_words
+#print axioms Det.Gfx1201.valu_refSem
+
+-- N-14 step 1: the declared force-field complex and system_covering.
+#print axioms Sounio.ForceFieldComplex.covering_sound
+#print axioms Sounio.ForceFieldComplex.covering_complete
+#print axioms Sounio.ForceFieldComplex.covering_none_iff
+#print axioms Sounio.ForceFieldComplex.covering_refuses_negative
+#print axioms Sounio.ForceFieldComplex.no_join
+#print axioms Sounio.ForceFieldComplex.pairwise_faces_are_faces
+#print axioms Sounio.ForceFieldComplex.cite_first_on_intersection

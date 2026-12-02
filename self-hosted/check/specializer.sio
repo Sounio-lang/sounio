@@ -134,6 +134,11 @@ struct SpecFnInstance {
     clone_ptr: i64,
 }
 struct SpecItemsStage { items: Option<Box<ItemList>> }
+// ADR check-generic-then-specialize, S2: the never-referenced generic fn
+// templates that spec_finalize_items drops are parked here (a *mut
+// SpecItemsStage, 0 when none) so the checker can still check their bodies.
+// The returned item list is unchanged, so lowering never sees them.
+var SPEC_DROPPED_TEMPLATES: i64 = 0
 var SPEC_FN_INST_PTRS: [i64; 1024] = [0; 1024]
 var SPEC_FN_INST_COUNT: i64 = 0
 var SPEC_FN_MULTI: bool = false
@@ -305,6 +310,7 @@ fn spec_reset_state() with Mut {
     SPEC_METHOD_TARG_UNSUPPORTED = false
     SPEC_TB_COUNT = 0
     SPEC_BOUND_UNSATISFIED = false
+    SPEC_DROPPED_TEMPLATES = 0
 }
 
 // True when this pass poisoned a template whose instantiations cannot survive
@@ -4164,6 +4170,9 @@ fn spec_finish_generics_after_scan(items: Option<Box<ItemList>>) -> Option<Box<I
         }
         slot = slot + 1
     }
+    if spec_generic_body_check_enabled() {
+        spec_park_dropped_templates(items)
+    }
     let finalized = spec_finalize_items(items)
     // Instance impls go after the emitted struct instances they target.
     let with_structs = spec_append_items(finalized, spec_extra_items_to_list())
@@ -4292,7 +4301,13 @@ pub fn specialize_generics_multi(items: Option<Box<ItemList>>, programs: &! [Pro
         i = i + 1
     }
     SPEC_CURRENT_MODULE_ID = 0 - 1
-    spec_finish_generics_after_scan(items)
+    let out = spec_finish_generics_after_scan(items)
+    // No instantiation: every driver discards this merged list and checks the
+    // per-module programs, which still hold the templates. Nothing to hand over.
+    if spec_mono_marker_count() == 0 {
+        SPEC_DROPPED_TEMPLATES = 0
+    }
+    out
 }
 
 // ============================================================
@@ -4313,6 +4328,71 @@ pub fn specialize_generics_multi(items: Option<Box<ItemList>>, programs: &! [Pro
 //      programs untouched (plain multi-module code stays byte-identical).
 //   2. spec_append_item_lists() — a public wrapper over the proven internal
 //      concat, used to build the merged list without duplicating the pattern.
+
+// S2 instrument gate: off unless SOUNIO_CHECK_GENERIC_BODIES=1. Off parks
+// nothing, so the compiler behaves exactly as before. Memoised: read_env
+// allocates and the allocator never reclaims.
+var SPEC_GENERIC_BODIES_ON: i64 = 0
+var SPEC_GENERIC_BODIES_CHECKED: i64 = 0
+
+pub fn spec_generic_body_check_enabled() -> bool with IO, Mut, Panic, Div {
+    if SPEC_GENERIC_BODIES_CHECKED == 0 {
+        SPEC_GENERIC_BODIES_CHECKED = 1
+        if str_eq(read_env("SOUNIO_CHECK_GENERIC_BODIES"), "1") {
+            SPEC_GENERIC_BODIES_ON = 1
+        }
+    }
+    SPEC_GENERIC_BODIES_ON == 1
+}
+
+fn spec_park_dropped_template(it: Item) with Mut, Panic, Div, Alloc {
+    if SPEC_DROPPED_TEMPLATES == 0 {
+        let fresh = heap_alloc(4096) as *mut SpecItemsStage
+        (*fresh).items = None
+        SPEC_DROPPED_TEMPLATES = fresh as i64
+    }
+    let p = SPEC_DROPPED_TEMPLATES as *mut SpecItemsStage
+    let prev = (*p).items
+    (*p).items = Some(Box::new(ItemList { head: it, tail: prev }))
+}
+
+// The top-level generic fns spec_finalize_items is about to drop: registered
+// templates with no instance that are neither poisoned nor still needed. A
+// loop, not recursion: spec_finalize_items already recurses once per item, and
+// growing its frame overflowed the default 8 MiB stack on the circ28_* tests
+// (main itself faults there at 7 MiB).
+fn spec_park_dropped_templates(items: Option<Box<ItemList>>) with Mut, Panic, Div, Alloc {
+    var cur = items
+    var done = false
+    while !done {
+        match cur {
+            None => { done = true }
+            Some(list) => {
+                let it = (*list).head
+                if it.kind == ItemKind::ItemFn {
+                    let gt_idx = spec_method_template_slot(it.name, 0)
+                    if gt_idx >= 0 {
+                        if !SPEC_GF_POISONED[gt_idx as usize] && !SPEC_GF_NEEDED[gt_idx as usize] && SPEC_GF_INST_COUNT[gt_idx as usize] == 0 {
+                            spec_park_dropped_template(it)
+                        }
+                    }
+                }
+                cur = (*list).tail
+            }
+        }
+    }
+}
+
+// Hand the parked templates to the checker once and forget them. None when
+// the last specialize_generics call dropped no top-level generic fn.
+pub fn spec_take_dropped_templates() -> Option<Box<ItemList>> with Mut, Panic, Div {
+    if SPEC_DROPPED_TEMPLATES == 0 {
+        return None
+    }
+    let p = SPEC_DROPPED_TEMPLATES as *mut SpecItemsStage
+    SPEC_DROPPED_TEMPLATES = 0
+    (*p).items
+}
 
 pub fn spec_last_instantiated() -> bool with Mut, Panic, Div {
     spec_mono_marker_count() > 0

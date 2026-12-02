@@ -65,6 +65,11 @@ export const ENGLISH_SEARCH = {
     description:
       'Sounio 3.0 (pre-release) examples the compiler checks: a Knowledge COVID kernel, vancomycin uncertainty, and a compile-fail that rejects low confidence.',
   },
+  '/learn/language/units-and-uncertainty/': {
+    title: 'Units checking in a programming language: Sounio, F#, Numbat',
+    description:
+      'Sounio checks units at compile time and propagates GUM uncertainty with Knowledge<T>. Short table: what F#, Numbat, Frink and Apsi check, and when.',
+  },
 
   // Snippet copy for English pages whose rendered title or description was
   // outside 30–60 / 70–160. BaseLayout applies this only for locale en, so
@@ -304,6 +309,25 @@ export const ENGLISH_SEARCH = {
   },
 };
 
+/**
+ * English units-and-uncertainty page.
+ * The search title stays in ENGLISH_SEARCH. The visible H1 and the
+ * TechArticle headline stay on this H1. The lede is the first paragraph
+ * under that H1.
+ */
+export const UNITS_PAGE = {
+  h1: 'Units and uncertainty: compile-time unit checking in Sounio',
+  lede:
+    'Yes. F# checks units of measure at compile time (erased at run time). Numbat checks dimensions before the program starts. Apsi checks a unit error before running when it can be proved, and at run time otherwise, with first-order correlated uncertainty on the measured value. Frink tracks units at run time. Sounio refuses m + s at compile time with error[E041]. Knowledge<T> carries first-order standard uncertainty (JCGM 100:2008): on the committed prebuilt, variance_of after .value; arithmetic on two Knowledge values is refused.',
+  fsharpDoc: 'https://fsharp.github.io/fslang-spec/units-of-measure/',
+  numbatDoc: 'https://numbat.dev/docs/advanced/type-system/',
+  frinkDoc: 'https://frinklang.org/',
+  apsiUnitsDoc: 'https://apsi.dev/docs/language#10-physical-units',
+  apsiUncertaintyDoc: 'https://apsi.dev/docs/language#11-measurement-uncertainty',
+  unitsReference: '/learn/units/',
+  toolsCompared: '/learn/epistemic/uncertainty-tools-compared/',
+};
+
 /** Approved S1 copy for the English self-hosted compiler page. */
 export const SELF_HOSTED_PAGE = {
   h1: 'Sounio self-hosted compiler',
@@ -404,6 +428,7 @@ const PRIORITY_ENGLISH = new Set([
   '/learn/compiler/effect-system/',
   '/learn/epistemic/uncertainty/',
   '/learn/examples/',
+  '/learn/language/units-and-uncertainty/',
 ]);
 
 for (const [page, copy] of SEARCH_COPY) {
