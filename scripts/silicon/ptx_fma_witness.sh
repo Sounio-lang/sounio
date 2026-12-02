@@ -11,9 +11,11 @@
 # PREDICTION (written 2026-12-02, before the first run)
 #  P0  The Madaros-compiled ptx_fma_witness.sio prints exactly witness_ftz.ptx
 #      and witness_ieee.ptx.
-#  P1  On the L4 (sm_89, R770) and the Quadro RTX 8000 (sm_75, R740) every row
-#      is written in both passes (differ 0, sentinel-left 0), both modes.
-#  P2  The L4 and RTX 8000 output files are byte-identical, both modes (NaNs too).
+#  P1  On the Quadro RTX 8000 (sm_75) and the RTX A5000 (sm_86), both on the R740,
+#      every row is written in both passes (differ 0, sentinel-left 0), both
+#      modes. (Amended before the first scored run: the L4 was the planned
+#      second card, but job 34031 held all of the R770 memory at 07:11.)
+#  P2  The RTX 8000 and A5000 output files are byte-identical, both modes (NaNs too).
 #  P3  ieee (fma.rn.f32): equal to x86 IEEE on every non-NaN row, and to the
 #      R9700 no-flush run: 0 value and 0 NaN-class mismatches.
 #  P4  ftz (fma.rn.ftz.f32): equal to x86 FTZ|DAZ on every non-NaN row (triple:
@@ -74,7 +76,7 @@ REMOTE='set -e; R=$(mktemp -d /tmp/ptxw.XXXXXXXX); cd "$R"; base64 -d | tar -xz;
   echo "node $(hostname)" > run.log;
   for m in ftz ieee; do ./cuda_dispatch witness_$m.ptx vectors.txt out_$m.txt >> run.log 2>&1 || echo "rc_$m=$?" >> run.log; done;
   tar -cz run.log out_*.txt 2>/dev/null | base64 -w0; cd /; rm -rf "$R"'
-for gpu in l4:gpuorangefs-r770-proxmox:gpu:l4:1 rtx8000:gpuorangefs-multi-r740-proxmox:gpu:quadro_rtx_8000:1; do
+for gpu in ${PTX_GPUS:-rtx8000:gpuorangefs-multi-r740-proxmox:gpu:quadro_rtx_8000:1 a5000:gpuorangefs-multi-r740-proxmox:gpu:a5000:1}; do
   tag=${gpu%%:*}; rest=${gpu#*:}; node=${rest%%:*}; gres=${rest#*:}
   mkdir -p "$OUT/$tag"
   slurm-live srun -p gpu-orangefs --nodelist="$node" --gres="$gres" -n 1 -c 1 --mem=4G -t 10 bash -c "$REMOTE" \
@@ -87,16 +89,16 @@ done
 echo "P1 held: both NVIDIA GPUs wrote every row twice, identically"
 
 set +e
-for m in ftz ieee; do cmp -s "$OUT/l4/out_$m.txt" "$OUT/rtx8000/out_$m.txt"; echo "same_$m=$?"; done > "$OUT/p2.txt"
-"$W/cmp" "$OUT/l4/out_ieee.txt" > "$OUT/ieee_vs_x86.txt"; rc_ieee=$?
-"$W/cmp" --triple "$OUT/vectors.txt" "$OUT/l4/out_ftz.txt" "$OUT/l4/out_ieee.txt" > "$OUT/triple.txt"; rc_triple=$?
-"$W/xcmp" "$AMD/out_ieee.txt" "$OUT/l4/out_ieee.txt" > "$OUT/cross_ieee.txt"; rc_xi=$?
-"$W/xcmp" "$AMD/out_flush.txt" "$OUT/l4/out_ftz.txt" > "$OUT/cross_ftz.txt"; rc_xf=$?
+for m in ftz ieee; do cmp -s "$OUT/rtx8000/out_$m.txt" "$OUT/a5000/out_$m.txt"; echo "same_$m=$?"; done > "$OUT/p2.txt"
+"$W/cmp" "$OUT/rtx8000/out_ieee.txt" > "$OUT/ieee_vs_x86.txt"; rc_ieee=$?
+"$W/cmp" --triple "$OUT/vectors.txt" "$OUT/rtx8000/out_ftz.txt" "$OUT/rtx8000/out_ieee.txt" > "$OUT/triple.txt"; rc_triple=$?
+"$W/xcmp" "$AMD/out_ieee.txt" "$OUT/rtx8000/out_ieee.txt" > "$OUT/cross_ieee.txt"; rc_xi=$?
+"$W/xcmp" "$AMD/out_flush.txt" "$OUT/rtx8000/out_ftz.txt" > "$OUT/cross_ftz.txt"; rc_xf=$?
 set -e
 cat "$OUT/p2.txt"
 grep -v '^diff' "$OUT/ieee_vs_x86.txt"
 tail -1 "$OUT/triple.txt"
 echo "-- R9700 no-flush (A) vs NVIDIA ieee (B)"; grep -v '^diff' "$OUT/cross_ieee.txt"
 echo "-- R9700 flush (A) vs NVIDIA ftz (B)"; grep -v '^diff' "$OUT/cross_ftz.txt"
-sha256sum "$OUT"/l4/out_*.txt "$OUT"/rtx8000/out_*.txt "$AMD"/out_flush.txt "$AMD"/out_ieee.txt
+sha256sum "$OUT"/rtx8000/out_*.txt "$OUT"/a5000/out_*.txt "$AMD"/out_flush.txt "$AMD"/out_ieee.txt
 echo "rc: ieee_vs_x86=$rc_ieee triple=$rc_triple cross_ieee=$rc_xi cross_ftz=$rc_xf (scored against the prediction in the receipt)"
