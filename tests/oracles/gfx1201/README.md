@@ -14,7 +14,32 @@ The field layout is written by hand from the AMD "RDNA4" ISA Reference Guide
 (7 April 2025, PDF sha256 `96dc97df3468a4e63a13095e2540ba13aaa75cf4635a29516b59760695e25e0c`),
 Chapter 15. One erratum: Table 117 places the FLAT/GLOBAL/SCRATCH `OP` field at
 [20:13]; both oracles place it at [21:14], and every implementation here follows
-the oracles. The silicon run of the witness kernel is the final arbiter.
+the oracles. Silicon agrees: the witness kernel, encoded this way, ran correctly
+on a gfx1201 GPU (below).
+
+## Silicon run (`scripts/silicon/gfx1201_kfd_witness.sh`)
+
+`kfd_dispatch.cpp` runs the witness on a gfx1201 GPU through `/dev/kfd` and the
+DRM render node only (open/ioctl/mmap: no HIP, ROCr, libhsakmt, comgr or LLVM,
+and no ELF: a 64-byte AMDHSA kernel descriptor with the code at +256). The
+kernel words are the Madaros-compiled emitter's output for `witness.tsv`,
+checked first against `witness_words.txt` (= `Det.Gfx1201.witness_words`) and
+the twin. add/sub/mul go through the same fma kernel by exact identities
+(`mul = fma(a,b,-0)`, `add = fma(a,1,b)`, `sub = fma(a,1,-b)`).
+
+Two FP32 denorm modes (`COMPUTE_PGM_RSRC1.FLOAT_DENORM_MODE_32`): 0 (flush, the
+f32@Det contract) and 3 (no flush). `x86_ieee_compare.cpp` scores the no-flush
+run against the x86 host and the flush run against x86 FTZ|DAZ; the flush run is
+also the input of `det-binary32-check` (`Det.Binary32`, afterRounding and
+beforeRounding). Results (2026-12-02, 106,992 rows, seed 20261202): no-flush =
+x86 IEEE on every non-NaN row; flush = x86 FTZ|DAZ on every row and = the Lean
+model under `Tininess.afterRounding` (0 mismatches), while `beforeRounding`
+fails on 904 boundary rows. RDNA4's FP32 flush detects tininess after rounding.
+A generated NaN is `0xFFC00000`; payloads propagate (the contract canonicalizes).
+
+Two protocol facts measured on this card (KFD ioctl 1.22, kernel 7.0): the
+queue's ring must be mapped EXECUTABLE or the CP never fetches it, and
+`CREATE_QUEUE` wants a 4096-byte EOP buffer (2048 is refused).
 
 Files:
 
