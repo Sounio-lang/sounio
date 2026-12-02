@@ -43,17 +43,24 @@ queue's ring must be mapped EXECUTABLE or the CP never fetches it, and
 
 Files:
 
-- `corpus.tsv` — 30 instructions (including the witness kernel-argument load `s_load_b256`), `asm<TAB>format<TAB>opcode<TAB>fields`; every
-  field the subset admits is nonzero in at least one line. VOP3 `OPSEL` and
-  GLOBAL `SVE` are not admitted (they must be 0): llvm-mc for gfx1201 accepts
-  neither `op_sel` on these f32 opcodes nor `sve` on GLOBAL, so no oracle could
-  check a nonzero value.
+- `corpus.tsv` — 93 instructions, `asm<TAB>format<TAB>opcode<TAB>fields`: the
+  witness subset plus the rmsnorm slice of the N-15 decode (SOP1, SOP2, SOPC,
+  branches, VOP1, VOPC, VOP3SD, the `v_div_*`/`v_rcp`/`v_rsq`/`v_sqrt` opcodes of the
+  f32 division and square root, `ds_bpermute_b32`, `global_load_u16`). Every field
+  the subset admits is nonzero in at least one line. Field order follows the Lean
+  constructors; the formats that may carry a 32-bit literal constant (SOP1, SOP2,
+  SOPC, VOP1, VOP2, VOPC, VOP3, VOP3SD) end with a `lit` field, which is the literal
+  when a source is 255 and must be 0 otherwise. VOP3 `OPSEL` and GLOBAL `SVE` are
+  not admitted (they must be 0): llvm-mc for gfx1201 accepts neither `op_sel` on
+  these opcodes nor `sve` on GLOBAL, so no oracle could check a nonzero value.
 - `expected_llvm20.txt` — the words llvm-mc emits for the asm column (one line
   per instruction, little-endian dwords as 8 hex digits).
-- `negative.tsv` — 18 lines every implementation must refuse (exit 1): out-of-range
-  fields, malformed or oversized field tokens, extra tokens, unknown opcodes,
-  wrong arity, a trailing tab, literal constants, DPP markers, reserved and aperture source
-  codes, and nonzero `OPSEL` / `SVE`. An unreadable input (missing path,
+- `negative.tsv` — 30 lines every implementation must refuse (exit 1): out-of-range
+  fields (including scalar destinations ≥ 128, DS offsets ≥ 256 and a nonzero DS `DATA1`), malformed or
+  oversized field tokens, extra tokens, unknown opcodes, wrong arity, a trailing
+  tab, 64-bit literals (254), a literal set without a 255 source, a literal wider
+  than 32 bits, DPP markers, reserved and aperture source codes, and nonzero
+  `OPSEL` / `SVE`. An unreadable input (missing path,
   directory, empty file, or regular file without read permission) is exit 2 in
   both encoders, and the positive corpus must exit 0. Native `read_file` reports
   no errors, so the emitter compares the bytes read with `file_size`.

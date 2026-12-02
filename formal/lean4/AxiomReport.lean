@@ -58,6 +58,8 @@ import SounioForceFieldComplex
 #print axioms Det.Gfx1201.disassemble_assemble
 #print axioms Det.Gfx1201.witness_words
 #print axioms Det.Gfx1201.oracle_corpus_words
+#print axioms Det.Gfx1201.oracle_corpus_wf
+#print axioms Det.Gfx1201.encode_injective
 #print axioms Det.Gfx1201.valu_refSem
 
 -- N-14 step 1: the declared force-field complex and system_covering.
