@@ -24,7 +24,7 @@ echo 'PASS negative: missing timeout refused before compiler build'
 "${CXX:-/usr/bin/clang++}" -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror \
     scripts/ci/knowledge_measure_variance_oracle.cpp -o "$WORK/variance-oracle"
 "$WORK/variance-oracle" > "$WORK/variance-oracle.log"
-for test in a64_tuple_call_snapshot a64_box_large_field_table \
+for test in a64_string_content_equality a64_tuple_call_snapshot a64_box_large_field_table \
     a64_int_overflow_in_range \
     a64_array_element_borrow madaros_nested_float_array_rank \
     madaros_generic_hof_scalar_inference madaros_generic_bool_literal_inference \
