@@ -91,8 +91,10 @@ check_errors 1 $T/sidecar_broken.sio '^error\[E001\].*::broken '
 
 # Default: with the variable unset the check runs.
 unset SOUNIO_CHECK_GENERIC_BODIES
-if "$SOUC" check $T/unused_broken.sio >"$OUT/default.log" 2>&1; then
-  tail -30 "$OUT/default.log"; fail "unset: the unused ill-typed body was accepted (check should be on by default)"
+rc=0
+"$SOUC" check $T/unused_broken.sio >"$OUT/default.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 || $rc -ge 128 ]]; then
+  tail -30 "$OUT/default.log"; fail "unset: check exited rc=$rc (expected a non-signal failure: on by default)"
 fi
 grep -qE '^error\[E001\].*::broken ' "$OUT/default.log" || { tail -30 "$OUT/default.log"; fail "unset: missed E001 in broken"; }
 
