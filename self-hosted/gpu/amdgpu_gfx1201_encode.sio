@@ -8,14 +8,18 @@
 // machine-readable amdgpu_isa_rdna4.xml.
 //
 // Field layout: AMD "RDNA4" ISA Reference Guide (7-Apr-2025), Chapter 15,
-// Tables 82 (SOPP), 84 (SMEM), 86 (VOP2), 93 (VOP3), 117 (GLOBAL), with the GLOBAL
-// OP field at [21:14] (erratum to Table 117; AMD's XML and llvm-mc agree).
+// Tables 74 (SOP2), 78 (SOP1), 80 (SOPC), 82 (SOPP), 84 (SMEM), 86 (VOP2),
+// 88 (VOP1), 91 (VOPC), 93 (VOP3), 95 (VOP3SD), 109 (DS), 117 (GLOBAL), with the
+// GLOBAL OP field at [21:14] (erratum to Table 117; AMD's XML and llvm-mc agree).
 //
 // Each word is the weighted sum of its fields, exactly as in the Lean `encode`.
 // A field that does not fit its bit range is refused (exit 1), never truncated.
+// A 32-bit literal constant follows the instruction words exactly when a source
+// field is 255 (SOP1, SOP2, SOPC, VOP1, VOP2, VOPC, VOP3, VOP3SD); the `lit` field
+// must then fit 32 bits, and must be 0 otherwise.
 //
-// Usage: souc amdgpu_gfx1201_encode.sio /tmp/gfx1201_encode.elf
-//        /tmp/gfx1201_encode.elf corpus.tsv
+// Usage: SOUNIO_SOUC_ENGINE=madaros souc compile amdgpu_gfx1201_encode.sio -o enc.elf
+//        enc.elf corpus.tsv
 // corpus.tsv: "asm<TAB>format<TAB>opcode<TAB>f1 f2 ..." (field order as in the
 // Lean constructors). Output: one line per instruction, dwords as 8 hex digits.
 
@@ -25,10 +29,47 @@ fn sopp_code(op: string) -> i64 with Mut, Panic {
     if str_eq(op, "nop") { return 0 }
     if str_eq(op, "roundMode") { return 17 }
     if str_eq(op, "denormMode") { return 18 }
+    if str_eq(op, "branch") { return 32 }
+    if str_eq(op, "cbranchScc0") { return 33 }
+    if str_eq(op, "cbranchScc1") { return 34 }
+    if str_eq(op, "cbranchVccz") { return 35 }
+    if str_eq(op, "cbranchVccnz") { return 36 }
+    if str_eq(op, "cbranchExecz") { return 37 }
+    if str_eq(op, "cbranchExecnz") { return 38 }
     if str_eq(op, "endpgm") { return 48 }
     if str_eq(op, "waitLoadcnt") { return 64 }
     if str_eq(op, "waitStorecnt") { return 65 }
+    if str_eq(op, "waitDscnt") { return 70 }
     if str_eq(op, "waitKmcnt") { return 71 }
+    0 - 1
+}
+
+fn sop1_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "movB32") { return 0 }
+    if str_eq(op, "andSaveexecB32") { return 32 }
+    0 - 1
+}
+
+fn sop2_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "addCoU32") { return 0 }
+    if str_eq(op, "subCoU32") { return 1 }
+    if str_eq(op, "addCoCiU32") { return 4 }
+    if str_eq(op, "lshlB32") { return 8 }
+    if str_eq(op, "lshlB64") { return 9 }
+    if str_eq(op, "andB32") { return 22 }
+    if str_eq(op, "orB32") { return 24 }
+    if str_eq(op, "mulI32") { return 44 }
+    if str_eq(op, "mulHiU32") { return 45 }
+    0 - 1
+}
+
+fn sopc_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "cmpEqU32") { return 6 }
+    if str_eq(op, "cmpLgU32") { return 7 }
+    if str_eq(op, "cmpGtU32") { return 8 }
+    if str_eq(op, "cmpGeU32") { return 9 }
+    if str_eq(op, "cmpLtU32") { return 10 }
+    if str_eq(op, "cmpLgU64") { return 17 }
     0 - 1
 }
 
@@ -41,24 +82,62 @@ fn smem_code(op: string) -> i64 with Mut, Panic {
     0 - 1
 }
 
+fn vop1_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "movB32") { return 1 }
+    if str_eq(op, "cvtF32U32") { return 6 }
+    if str_eq(op, "rcpF32") { return 42 }
+    if str_eq(op, "rsqF32") { return 46 }
+    if str_eq(op, "sqrtF32") { return 51 }
+    0 - 1
+}
+
 fn vop2_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "cndmaskB32") { return 1 }
     if str_eq(op, "addF32") { return 3 }
     if str_eq(op, "subF32") { return 4 }
     if str_eq(op, "mulF32") { return 8 }
     if str_eq(op, "lshlrevB32") { return 24 }
+    if str_eq(op, "andB32") { return 27 }
+    if str_eq(op, "xorB32") { return 29 }
     if str_eq(op, "addNcU32") { return 37 }
+    if str_eq(op, "fmacF32") { return 43 }
+    0 - 1
+}
+
+fn vopc_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "cmpGtF32") { return 20 }
+    if str_eq(op, "cmpGtU32") { return 76 }
+    if str_eq(op, "cmpClassF32") { return 126 }
+    if str_eq(op, "cmpxGtU32") { return 204 }
     0 - 1
 }
 
 fn vop3_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "cmpGtF32") { return 20 }
+    if str_eq(op, "cmpGtU32") { return 76 }
+    if str_eq(op, "cmpClassF32") { return 126 }
+    if str_eq(op, "cmpxGtU32") { return 204 }
     if str_eq(op, "addF32") { return 259 }
     if str_eq(op, "subF32") { return 260 }
     if str_eq(op, "mulF32") { return 264 }
     if str_eq(op, "fmaF32") { return 531 }
+    if str_eq(op, "divFixupF32") { return 551 }
+    if str_eq(op, "divFmasF32") { return 567 }
+    0 - 1
+}
+
+fn vop3sd_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "divScaleF32") { return 764 }
+    0 - 1
+}
+
+fn ds_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "bpermuteB32") { return 179 }
     0 - 1
 }
 
 fn global_code(op: string) -> i64 with Mut, Panic {
+    if str_eq(op, "loadU16") { return 18 }
     if str_eq(op, "loadB32") { return 20 }
     if str_eq(op, "loadB64") { return 21 }
     if str_eq(op, "storeB32") { return 26 }
@@ -141,10 +220,37 @@ fn fld(fs: string, k: i64, limit: i64, ok: &!bool) -> i64 with Mut, Panic, Div {
 
 // ---------------------------------------------------------------- encoder
 
-// Source codes a single-instruction encoding may carry (Det.Gfx1201.srcOk):
-// no reserved code, no aperture register, no DPP marker, no literal constant.
+
+// Source codes a single-instruction encoding may carry with no further dword
+// (Det.Gfx1201.srcOk): no reserved code, no aperture register, no DPP marker, no
+// literal constant.
 fn src_ok(c: i64) -> bool {
     c <= 208 || (c >= 240 && c <= 248) || c == 253 || (c >= 256 && c < 512)
+}
+
+// A vector source that may announce a 32-bit literal (Det.Gfx1201.vsrcOk).
+fn vsrc_ok(c: i64) -> bool {
+    src_ok(c) || c == 255
+}
+
+// An 8-bit scalar source (Det.Gfx1201.ssrcOk).
+fn ssrc_ok(c: i64) -> bool {
+    c <= 208 || (c >= 240 && c <= 248) || c == 253 || c == 255
+}
+
+// The literal is present exactly when announced (Det.Gfx1201.LitOk); fld has
+// already bounded it below 2^32.
+fn lit_ok(used: bool, lit: i64) -> bool {
+    if used { true } else { lit == 0 }
+}
+
+// Writes the literal after `k` instruction words when announced; returns the total.
+fn put_lit(used: bool, lit: i64, k: i64, out: &![i64; 3]) -> i64 with Mut, Panic {
+    if used {
+        (*out)[k as usize] = lit
+        return k + 1
+    }
+    k
 }
 
 // Returns the number of dwords written to out[0..], or 0 if the line is refused.
@@ -158,6 +264,39 @@ fn encode_line(fmt: string, op: string, fs: string, out: &![i64; 3]) -> i64 with
         if !ok { return 0 }
         (*out)[0] = simm16 + c * 65536 + 383 * 8388608
         return 1
+    }
+    if str_eq(fmt, "sop1") {
+        let c = sop1_code(op)
+        if c < 0 || nf != 3 { return 0 }
+        let sdst = fld(fs, 0, 128, &!ok)
+        let ssrc0 = fld(fs, 1, 256, &!ok)
+        let lit = fld(fs, 2, 4294967296, &!ok)
+        if !ok || !ssrc_ok(ssrc0) || !lit_ok(ssrc0 == 255, lit) { return 0 }
+        (*out)[0] = ssrc0 + c * 256 + sdst * 65536 + 381 * 8388608
+        return put_lit(ssrc0 == 255, lit, 1, out)
+    }
+    if str_eq(fmt, "sop2") {
+        let c = sop2_code(op)
+        if c < 0 || nf != 4 { return 0 }
+        let sdst = fld(fs, 0, 128, &!ok)
+        let ssrc0 = fld(fs, 1, 256, &!ok)
+        let ssrc1 = fld(fs, 2, 256, &!ok)
+        let lit = fld(fs, 3, 4294967296, &!ok)
+        let used = ssrc0 == 255 || ssrc1 == 255
+        if !ok || !ssrc_ok(ssrc0) || !ssrc_ok(ssrc1) || !lit_ok(used, lit) { return 0 }
+        (*out)[0] = ssrc0 + ssrc1 * 256 + sdst * 65536 + c * 8388608 + 2 * 1073741824
+        return put_lit(used, lit, 1, out)
+    }
+    if str_eq(fmt, "sopc") {
+        let c = sopc_code(op)
+        if c < 0 || nf != 3 { return 0 }
+        let ssrc0 = fld(fs, 0, 256, &!ok)
+        let ssrc1 = fld(fs, 1, 256, &!ok)
+        let lit = fld(fs, 2, 4294967296, &!ok)
+        let used = ssrc0 == 255 || ssrc1 == 255
+        if !ok || !ssrc_ok(ssrc0) || !ssrc_ok(ssrc1) || !lit_ok(used, lit) { return 0 }
+        (*out)[0] = ssrc0 + ssrc1 * 256 + c * 65536 + 382 * 8388608
+        return put_lit(used, lit, 1, out)
     }
     if str_eq(fmt, "smem") {
         let c = smem_code(op)
@@ -173,19 +312,40 @@ fn encode_line(fmt: string, op: string, fs: string, out: &![i64; 3]) -> i64 with
         (*out)[1] = ioffset + soffset * 33554432
         return 2
     }
-    if str_eq(fmt, "vop2") {
-        let c = vop2_code(op)
+    if str_eq(fmt, "vop1") {
+        let c = vop1_code(op)
         if c < 0 || nf != 3 { return 0 }
         let vdst = fld(fs, 0, 256, &!ok)
         let src0 = fld(fs, 1, 512, &!ok)
+        let lit = fld(fs, 2, 4294967296, &!ok)
+        if !ok || !vsrc_ok(src0) || !lit_ok(src0 == 255, lit) { return 0 }
+        (*out)[0] = src0 + c * 512 + vdst * 131072 + 63 * 33554432
+        return put_lit(src0 == 255, lit, 1, out)
+    }
+    if str_eq(fmt, "vop2") {
+        let c = vop2_code(op)
+        if c < 0 || nf != 4 { return 0 }
+        let vdst = fld(fs, 0, 256, &!ok)
+        let src0 = fld(fs, 1, 512, &!ok)
         let vsrc1 = fld(fs, 2, 256, &!ok)
-        if !ok || !src_ok(src0) { return 0 }
+        let lit = fld(fs, 3, 4294967296, &!ok)
+        if !ok || !vsrc_ok(src0) || !lit_ok(src0 == 255, lit) { return 0 }
         (*out)[0] = src0 + vsrc1 * 512 + vdst * 131072 + c * 33554432
-        return 1
+        return put_lit(src0 == 255, lit, 1, out)
+    }
+    if str_eq(fmt, "vopc") {
+        let c = vopc_code(op)
+        if c < 0 || nf != 3 { return 0 }
+        let src0 = fld(fs, 0, 512, &!ok)
+        let vsrc1 = fld(fs, 1, 256, &!ok)
+        let lit = fld(fs, 2, 4294967296, &!ok)
+        if !ok || !vsrc_ok(src0) || !lit_ok(src0 == 255, lit) { return 0 }
+        (*out)[0] = src0 + vsrc1 * 512 + c * 131072 + 62 * 33554432
+        return put_lit(src0 == 255, lit, 1, out)
     }
     if str_eq(fmt, "vop3") {
         let c = vop3_code(op)
-        if c < 0 || nf != 9 { return 0 }
+        if c < 0 || nf != 10 { return 0 }
         let vdst = fld(fs, 0, 256, &!ok)
         let abs = fld(fs, 1, 8, &!ok)
         let opsel = fld(fs, 2, 1, &!ok)   // OPSEL must be 0 (no oracle admits it)
@@ -195,9 +355,43 @@ fn encode_line(fmt: string, op: string, fs: string, out: &![i64; 3]) -> i64 with
         let src2 = fld(fs, 6, 512, &!ok)
         let omod = fld(fs, 7, 4, &!ok)
         let neg = fld(fs, 8, 8, &!ok)
-        if !ok || !src_ok(src0) || !src_ok(src1) || !src_ok(src2) { return 0 }
+        let lit = fld(fs, 9, 4294967296, &!ok)
+        let used = src0 == 255 || src1 == 255 || src2 == 255
+        if !ok || !vsrc_ok(src0) || !vsrc_ok(src1) || !vsrc_ok(src2) || !lit_ok(used, lit) { return 0 }
         (*out)[0] = vdst + abs * 256 + opsel * 2048 + clamp * 32768 + c * 65536 + 53 * 67108864
         (*out)[1] = src0 + src1 * 512 + src2 * 262144 + omod * 134217728 + neg * 536870912
+        return put_lit(used, lit, 2, out)
+    }
+    if str_eq(fmt, "vop3sd") {
+        let c = vop3sd_code(op)
+        if c < 0 || nf != 9 { return 0 }
+        let vdst = fld(fs, 0, 256, &!ok)
+        let sdst = fld(fs, 1, 128, &!ok)
+        let clamp = fld(fs, 2, 2, &!ok)
+        let src0 = fld(fs, 3, 512, &!ok)
+        let src1 = fld(fs, 4, 512, &!ok)
+        let src2 = fld(fs, 5, 512, &!ok)
+        let omod = fld(fs, 6, 4, &!ok)
+        let neg = fld(fs, 7, 8, &!ok)
+        let lit = fld(fs, 8, 4294967296, &!ok)
+        let used = src0 == 255 || src1 == 255 || src2 == 255
+        if !ok || !vsrc_ok(src0) || !vsrc_ok(src1) || !vsrc_ok(src2) || !lit_ok(used, lit) { return 0 }
+        (*out)[0] = vdst + sdst * 256 + clamp * 32768 + c * 65536 + 53 * 67108864
+        (*out)[1] = src0 + src1 * 512 + src2 * 262144 + omod * 134217728 + neg * 536870912
+        return put_lit(used, lit, 2, out)
+    }
+    if str_eq(fmt, "ds") {
+        let c = ds_code(op)
+        if c < 0 || nf != 6 { return 0 }
+        let offset0 = fld(fs, 0, 256, &!ok)
+        let offset1 = fld(fs, 1, 256, &!ok)
+        let addr = fld(fs, 2, 256, &!ok)
+        let data0 = fld(fs, 3, 256, &!ok)
+        let data1 = fld(fs, 4, 256, &!ok)
+        let vdst = fld(fs, 5, 256, &!ok)
+        if !ok { return 0 }
+        (*out)[0] = offset0 + offset1 * 256 + c * 262144 + 54 * 67108864
+        (*out)[1] = addr + data0 * 256 + data1 * 65536 + vdst * 16777216
         return 2
     }
     if str_eq(fmt, "global") {

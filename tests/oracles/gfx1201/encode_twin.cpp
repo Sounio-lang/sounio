@@ -6,7 +6,7 @@
 // measurement oracles only).
 //
 // Field layout: AMD "RDNA4" ISA Reference Guide, 7-Apr-2025, Chapter 15
-// (Tables 82, 84, 86, 93, 117), with the GLOBAL OP field at [21:14]
+// (Tables 74, 78, 80, 82, 84, 86, 88, 91, 93, 95, 109, 117), with the GLOBAL OP field at [21:14]
 // (erratum to Table 117: AMD amdgpu_isa_rdna4.xml and llvm-mc agree).
 //
 // Input: corpus.tsv lines "asm<TAB>format<TAB>opcode<TAB>f1 f2 ...".
@@ -38,19 +38,50 @@ void put(std::vector<u32>& w, Field f, u64 v) {
 }
 
 const std::map<std::string, u64> kSopp = {{"nop", 0}, {"roundMode", 17}, {"denormMode", 18},
-    {"endpgm", 48}, {"waitLoadcnt", 64}, {"waitStorecnt", 65}, {"waitKmcnt", 71}};
+    {"branch", 32}, {"cbranchScc0", 33}, {"cbranchScc1", 34}, {"cbranchVccz", 35},
+    {"cbranchVccnz", 36}, {"cbranchExecz", 37}, {"cbranchExecnz", 38}, {"endpgm", 48},
+    {"waitLoadcnt", 64}, {"waitStorecnt", 65}, {"waitDscnt", 70}, {"waitKmcnt", 71}};
+const std::map<std::string, u64> kSop1 = {{"movB32", 0}, {"andSaveexecB32", 32}};
+const std::map<std::string, u64> kSop2 = {{"addCoU32", 0}, {"subCoU32", 1}, {"addCoCiU32", 4},
+    {"lshlB32", 8}, {"lshlB64", 9}, {"andB32", 22}, {"orB32", 24}, {"mulI32", 44},
+    {"mulHiU32", 45}};
+const std::map<std::string, u64> kSopc = {{"cmpEqU32", 6}, {"cmpLgU32", 7}, {"cmpGtU32", 8},
+    {"cmpGeU32", 9}, {"cmpLtU32", 10}, {"cmpLgU64", 17}};
 const std::map<std::string, u64> kSmem = {{"loadB32", 0}, {"loadB64", 1}, {"loadB128", 2},
     {"loadB256", 3}, {"loadB512", 4}};
-const std::map<std::string, u64> kVop2 = {{"addF32", 3}, {"subF32", 4}, {"mulF32", 8},
-    {"lshlrevB32", 24}, {"addNcU32", 37}};
-const std::map<std::string, u64> kVop3 = {{"addF32", 259}, {"subF32", 260}, {"mulF32", 264},
-    {"fmaF32", 531}};
-const std::map<std::string, u64> kGlobal = {{"loadB32", 20}, {"loadB64", 21}, {"storeB32", 26},
-    {"storeB64", 27}};
+const std::map<std::string, u64> kVop1 = {{"movB32", 1}, {"cvtF32U32", 6}, {"rcpF32", 42},
+    {"rsqF32", 46}, {"sqrtF32", 51}};
+const std::map<std::string, u64> kVop2 = {{"cndmaskB32", 1}, {"addF32", 3}, {"subF32", 4},
+    {"mulF32", 8}, {"lshlrevB32", 24}, {"andB32", 27}, {"xorB32", 29}, {"addNcU32", 37},
+    {"fmacF32", 43}};
+const std::map<std::string, u64> kVopc = {{"cmpGtF32", 20}, {"cmpGtU32", 76},
+    {"cmpClassF32", 126}, {"cmpxGtU32", 204}};
+const std::map<std::string, u64> kVop3 = {{"cmpGtF32", 20}, {"cmpGtU32", 76},
+    {"cmpClassF32", 126}, {"cmpxGtU32", 204}, {"addF32", 259}, {"subF32", 260}, {"mulF32", 264},
+    {"fmaF32", 531}, {"divFixupF32", 551}, {"divFmasF32", 567}};
+const std::map<std::string, u64> kVop3sd = {{"divScaleF32", 764}};
+const std::map<std::string, u64> kDs = {{"bpermuteB32", 179}};
+const std::map<std::string, u64> kGlobal = {{"loadU16", 18}, {"loadB32", 20}, {"loadB64", 21},
+    {"storeB32", 26}, {"storeB64", 27}};
 
 // Source codes a single-instruction encoding may carry (Det.Gfx1201.srcOk).
 bool src_ok(u64 c) {
   return c <= 208 || (c >= 240 && c <= 248) || c == 253 || (c >= 256 && c < 512);
+}
+// A vector source that may announce a 32-bit literal (Det.Gfx1201.vsrcOk).
+bool vsrc_ok(u64 c) { return src_ok(c) || c == 255; }
+// An 8-bit scalar source (Det.Gfx1201.ssrcOk).
+bool ssrc_ok(u64 c) { return c <= 208 || (c >= 240 && c <= 248) || c == 253 || c == 255; }
+
+// Append the 32-bit literal dword when announced; refuse a literal that is set but
+// not announced, or announced but wider than 32 bits (Det.Gfx1201.LitOk).
+void lit(std::vector<u32>& w, bool used, u64 v) {
+  if (!used) {
+    if (v != 0) throw std::runtime_error("literal without a 255 source");
+    return;
+  }
+  if (v >> 32) throw std::runtime_error("literal wider than 32 bits");
+  w.push_back(static_cast<u32>(v));
 }
 
 std::vector<u32> encode(const std::string& fmt, const std::string& op, const std::vector<u64>& f) {
@@ -61,6 +92,33 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
     put(w, {0, 16}, f[0]); put(w, {16, 7}, kSopp.at(op)); put(w, {23, 9}, 0b101111111);
     return w;
   }
+  if (fmt == "sop1") {  // sdst ssrc0 lit
+    need(3);
+    if (!ssrc_ok(f[1])) throw std::runtime_error("source code");
+    std::vector<u32> w(1, 0);
+    put(w, {0, 8}, f[1]); put(w, {8, 8}, kSop1.at(op)); put(w, {16, 7}, f[0]);
+    put(w, {23, 9}, 0b101111101);
+    lit(w, f[1] == 255, f[2]);
+    return w;
+  }
+  if (fmt == "sop2") {  // sdst ssrc0 ssrc1 lit
+    need(4);
+    if (!ssrc_ok(f[1]) || !ssrc_ok(f[2])) throw std::runtime_error("source code");
+    std::vector<u32> w(1, 0);
+    put(w, {0, 8}, f[1]); put(w, {8, 8}, f[2]); put(w, {16, 7}, f[0]);
+    put(w, {23, 7}, kSop2.at(op)); put(w, {30, 2}, 0b10);
+    lit(w, f[1] == 255 || f[2] == 255, f[3]);
+    return w;
+  }
+  if (fmt == "sopc") {  // ssrc0 ssrc1 lit
+    need(3);
+    if (!ssrc_ok(f[0]) || !ssrc_ok(f[1])) throw std::runtime_error("source code");
+    std::vector<u32> w(1, 0);
+    put(w, {0, 8}, f[0]); put(w, {8, 8}, f[1]); put(w, {16, 7}, kSopc.at(op));
+    put(w, {23, 9}, 0b101111110);
+    lit(w, f[0] == 255 || f[1] == 255, f[2]);
+    return w;
+  }
   if (fmt == "smem") {  // sdata sbase scope th ioffset soffset
     need(6);
     std::vector<u32> w(2, 0);
@@ -69,24 +127,63 @@ std::vector<u32> encode(const std::string& fmt, const std::string& op, const std
     put(w, {32, 24}, f[4]); put(w, {57, 7}, f[5]);
     return w;
   }
-  if (fmt == "vop2") {  // vdst src0 vsrc1
+  if (fmt == "vop1") {  // vdst src0 lit
     need(3);
-    if (!src_ok(f[1])) throw std::runtime_error("source code");
+    if (!vsrc_ok(f[1])) throw std::runtime_error("source code");
+    std::vector<u32> w(1, 0);
+    put(w, {0, 9}, f[1]); put(w, {9, 8}, kVop1.at(op)); put(w, {17, 8}, f[0]);
+    put(w, {25, 7}, 0b0111111);
+    lit(w, f[1] == 255, f[2]);
+    return w;
+  }
+  if (fmt == "vop2") {  // vdst src0 vsrc1 lit
+    need(4);
+    if (!vsrc_ok(f[1])) throw std::runtime_error("source code");
     std::vector<u32> w(1, 0);
     put(w, {0, 9}, f[1]); put(w, {9, 8}, f[2]); put(w, {17, 8}, f[0]);
     put(w, {25, 6}, kVop2.at(op)); put(w, {31, 1}, 0);
+    lit(w, f[1] == 255, f[3]);
     return w;
   }
-  if (fmt == "vop3") {  // vdst abs opsel clamp src0 src1 src2 omod neg
-    need(9);
-    if (!src_ok(f[4]) || !src_ok(f[5]) || !src_ok(f[6])) throw std::runtime_error("source code");
+  if (fmt == "vopc") {  // src0 vsrc1 lit
+    need(3);
+    if (!vsrc_ok(f[0])) throw std::runtime_error("source code");
+    std::vector<u32> w(1, 0);
+    put(w, {0, 9}, f[0]); put(w, {9, 8}, f[1]); put(w, {17, 8}, kVopc.at(op));
+    put(w, {25, 7}, 0b0111110);
+    lit(w, f[0] == 255, f[2]);
+    return w;
+  }
+  if (fmt == "vop3") {  // vdst abs opsel clamp src0 src1 src2 omod neg lit
+    need(10);
+    if (!vsrc_ok(f[4]) || !vsrc_ok(f[5]) || !vsrc_ok(f[6])) throw std::runtime_error("source code");
     std::vector<u32> w(2, 0);
-    // OPSEL must be 0: llvm-mc -mcpu=gfx1201 admits no op_sel on these f32 opcodes.
+    // OPSEL must be 0: llvm-mc -mcpu=gfx1201 admits no op_sel on these opcodes.
     if (f[2] != 0) throw std::runtime_error("opsel must be 0");
     put(w, {0, 8}, f[0]); put(w, {8, 3}, f[1]); put(w, {11, 4}, f[2]); put(w, {15, 1}, f[3]);
     put(w, {16, 10}, kVop3.at(op)); put(w, {26, 6}, 0b110101);
     put(w, {32, 9}, f[4]); put(w, {41, 9}, f[5]); put(w, {50, 9}, f[6]);
     put(w, {59, 2}, f[7]); put(w, {61, 3}, f[8]);
+    lit(w, f[4] == 255 || f[5] == 255 || f[6] == 255, f[9]);
+    return w;
+  }
+  if (fmt == "vop3sd") {  // vdst sdst clamp src0 src1 src2 omod neg lit
+    need(9);
+    if (!vsrc_ok(f[3]) || !vsrc_ok(f[4]) || !vsrc_ok(f[5])) throw std::runtime_error("source code");
+    std::vector<u32> w(2, 0);
+    put(w, {0, 8}, f[0]); put(w, {8, 7}, f[1]); put(w, {15, 1}, f[2]);
+    put(w, {16, 10}, kVop3sd.at(op)); put(w, {26, 6}, 0b110101);
+    put(w, {32, 9}, f[3]); put(w, {41, 9}, f[4]); put(w, {50, 9}, f[5]);
+    put(w, {59, 2}, f[6]); put(w, {61, 3}, f[7]);
+    lit(w, f[3] == 255 || f[4] == 255 || f[5] == 255, f[8]);
+    return w;
+  }
+  if (fmt == "ds") {  // offset0 offset1 addr data0 data1 vdst
+    need(6);
+    std::vector<u32> w(2, 0);
+    put(w, {0, 8}, f[0]); put(w, {8, 8}, f[1]); put(w, {18, 8}, kDs.at(op));
+    put(w, {26, 6}, 0b110110);
+    put(w, {32, 8}, f[2]); put(w, {40, 8}, f[3]); put(w, {48, 8}, f[4]); put(w, {56, 8}, f[5]);
     return w;
   }
   if (fmt == "global") {  // vdst vaddr vsrc saddr sve scope th ioffset
