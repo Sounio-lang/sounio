@@ -30,9 +30,12 @@ def line (bs : List Nat) (c : String) : String :=
   let h := hexBytes bs
   h ++ String.ofList (List.replicate (36 - min 35 h.length) ' ') ++ "# " ++ c ++ "\n"
 
-def chunks (bs : List Nat) (k : Nat) : List (List Nat) :=
-  if k = 0 then [bs] else
-  (List.range ((bs.length + k - 1) / k)).map fun i => (bs.drop (i * k)).take k
+/-- `bs` in pieces of 16 bytes, carrying the rest forward (linear in its length). -/
+def chunks16 : List Nat → List (List Nat)
+  | [] => []
+  | bs@(_ :: _) => bs.take 16 :: chunks16 (bs.drop 16)
+termination_by bs => bs.length
+decreasing_by simp_all; omega
 
 /-- Printable ASCII of a name or string, other bytes as `.`, for comments. -/
 def ascii (bs : List Nat) : String :=
@@ -67,14 +70,14 @@ def wordListing (i : Nat) (name : String) (w : Word) : String :=
 /-- The listing of `p`; `names` are the user's word names, in index order. -/
 def listing (title : String) (p : Prog) (names : List String) : String :=
   let head :=
-    s!"# {title}\n# Prog.enc (asm source), written by sporos-asm --listing; {(Prog.enc p).length} bytes.\n\n" ++
+    s!"# {ascii (title.toList.map Char.toNat)}\n# Prog.enc (asm source), written by sporos-asm --listing; {progLen p} bytes.\n\n" ++
     line [0x53, 0x50, 0x52, 0x31] "SPR1" ++ line (leBytes p.main 4) s!"main = word {p.main} (the entry word)" ++
     line (leBytes p.words.length 4) s!"{p.words.length} words" ++
     line (leBytes p.data.length 4) s!"{p.data.length} data items"
   let data := (p.data.zipIdx).foldl (fun acc (d, k) =>
     acc ++ s!"\n# ---------------------------------------------------------------- data item {k}\n" ++
       line (leBytes d.length 4) s!"{d.length} bytes" ++
-      (chunks d 16).foldl (fun a c => a ++ line c (ascii c)) "") ""
+      (chunks16 d).foldl (fun a c => a ++ line c (ascii c)) "") ""
   let words := (p.words.zipIdx).foldl (fun acc (w, k) =>
     acc ++ wordListing k (names.getD k "entry: allocate the arena, call main") w) ""
   head ++ data ++ words

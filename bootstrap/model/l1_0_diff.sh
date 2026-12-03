@@ -38,11 +38,10 @@ trap 'rm -rf "$work"' EXIT
 say() { printf 'l1_0_diff: %s\n' "$*"; }
 fail() { printf 'l1_0_diff: FAIL: %s\n' "$*" >&2; exit 1; }
 
+# always rebuild (incremental): a stale oracle would test the old specification
 oracle="$root/formal/.lake/build/bin/sporos-asm"
-if [ ! -x "$oracle" ]; then
-  LAKE="${LAKE:-lake}"
-  (cd "$root/formal" && "$LAKE" build sporos-asm) || fail "cannot build sporos-asm"
-fi
+LAKE="${LAKE:-lake}"
+(cd "$root/formal" && "$LAKE" build sporos-asm >/dev/null) || fail "cannot build sporos-asm"
 
 "$oracle" < "$src" > "$work/spec.spb" || fail "the specification refuses the L1₀ source"
 "$oracle" --listing "$title" < "$src" > "$work/l1-0.hex" || fail "sporos-asm --listing failed"
