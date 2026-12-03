@@ -15,6 +15,7 @@ use check::units::*
 use check::traits::*
 use check::ownership::*
 use check::hyper::{check_hyper_binary}
+use check::specializer::{spec_infer_call_type_args}
 use check::compat::*
 use check::invariance::*
 use check::epistemic::*
@@ -784,6 +785,20 @@ fn mangle_append_type_name(result: &! Name, ty: &TypeEntry) with Mut, Panic, Div
         mangle_append_literal(result, 102, 50, 53, 54, 4)  // "f256"
     } else if (*ty).kind == TypeKind::TyBool {
         mangle_append_literal(result, 98, 111, 111, 108, 4)  // "bool"
+    } else if (*ty).kind == TypeKind::TyParam {
+        // S3b: binder-scoped type parameter -- name, then k<id>. Injective per
+        // binder: two templates' `F` give two monomorphs, never one.
+        var j: i64 = 0
+        while j < (*ty).name.len && (*result).len < 384 {
+            (*result).buf[(*result).len as usize] = (*ty).name.buf[j as usize]
+            (*result).len = (*result).len + 1
+            j = j + 1
+        }
+        if (*result).len < 384 {
+            (*result).buf[(*result).len as usize] = 107
+            (*result).len = (*result).len + 1
+        }
+        s3b_mangle_append_decimal(result, (*ty).array_size)
     } else if (*ty).kind == TypeKind::TyNamed {
         // Copy the type's name
         var j: i64 = 0
@@ -1011,6 +1026,12 @@ pub struct TbImplTable {
 var TB_IMPLS_PTR: i64 = 0
 // The FnDef whose body is being checked; 0 outside any function body.
 var TB_CUR_FNDEF: i64 = 0
+
+// S3b (ADR draft check-generic-then-specialize): the FnDef whose signature is being
+// lowered at collect time. A fn-level type parameter in scope (this one while
+// collecting, TB_CUR_FNDEF while checking a body) lowers to TyParam with an id
+// that identifies its binder, so two binders' `T` are different types.
+var S3B_SIG_FNDEF: i64 = 0
 
 fn tb_impls() -> *mut TbImplTable with Mut, Panic, Div, Alloc {
     if TB_IMPLS_PTR == 0 {
@@ -1911,10 +1932,18 @@ fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     fd
 }
 
+// S3b: the current checker's fn-signature table, so that every S3b
+// substitution (call sites, monomorphized struct fields, methods) can rebuild
+// a function type's referenced signature. Set wherever a checker receives its
+// table; the two call-site helpers also set and restore it.
+var S3B_FN_SIGS: i64 = 0
+
 pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
     ns_summary_reset()
     ns_call_args_reset()
     ns_field_reset()
+    let new_fn_sigs = fn_sig_table_alloc()
+    S3B_FN_SIGS = new_fn_sigs as i64
     let c = Checker {
         env: type_env_new(),
         borrows: borrow_env_new(),
@@ -1922,7 +1951,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         refinements: refinement_table_new(),
         structs: struct_table_alloc(),
         enums: enum_table_alloc(),
-        fn_sigs: fn_sig_table_alloc(),
+        fn_sigs: new_fn_sigs,
         algebras: empty_algebra_table(),
         studies: empty_study_table(),
         ontologies: empty_ontology_table(),
@@ -2058,6 +2087,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).structs = struct_table_alloc()
     (*raw).enums = enum_table_alloc()
     (*raw).fn_sigs = fn_sig_table_alloc()
+    S3B_FN_SIGS = (*raw).fn_sigs as i64
     let _ = setup_intrinsics((*raw).fn_sigs)
     (*raw).algebras = empty_algebra_table()
     (*raw).studies = empty_study_table()
@@ -2183,6 +2213,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).structs = src.structs
     (*dst).enums = src.enums
     (*dst).fn_sigs = src.fn_sigs
+    S3B_FN_SIGS = (*dst).fn_sigs as i64
     (*dst).algebras = src.algebras
     (*dst).studies = src.studies
     (*dst).ontologies = src.ontologies
@@ -2381,6 +2412,8 @@ fn checker_lower_named_type_mut(c: *mut Checker, path: AstPath) -> TypeEntry wit
         // from passing to "expected f64, found i64", the single regression in
         // a 1928-fixture sweep.
         ty_named(name)
+    } else if s3b_lower_fn_type_param(name).kind == TypeKind::TyParam {
+        s3b_lower_fn_type_param(name)
     } else {
         // ONE registry lookup, bound to a local, mirroring the by-value spine.
         // A user-declared struct or enum shadows a unit of the same spelling
@@ -2882,7 +2915,8 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
                     if existing_idx >= 0 {
                         return ty_named(mangled)
                     }
-                    let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &lowered_args)
+                    s3b_origin_record(mangled, tmpl_name, type_entry_list_clone(&lowered_args))
+                    let mono_fields = s3b_mono_fields_inplace((*c).structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
                     let mono_info = StructInfo {
                         name: mangled,
                         fields: mono_fields.0,
@@ -5290,6 +5324,8 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             let eff_pair = checker_extract_effects_mut(c, (*fd).effects)
             (*c).current_effects = eff_pair.effects
             (*c).current_effect_count = eff_pair.count
+            let saved_sig_fndef = S3B_SIG_FNDEF
+            S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
             let params_pair = checker_collect_fn_params_mut(c, (*fd).params)
             let params = params_pair.params
             let param_count = params_pair.count
@@ -5297,6 +5333,7 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
                 Some(te) => checker_lower_type_expr_mut(c, *te)
                 None => ty_unknown()
             }
+            S3B_SIG_FNDEF = saved_sig_fndef
             (*c).current_effects = saved_effects
             (*c).current_effect_count = saved_effect_count
             (*c).current_fn_name = saved_fn_name
@@ -7973,7 +8010,12 @@ fn checker_check_impl_methods_inplace(c: *mut Checker, opt: Option<Box<ItemList>
 fn checker_check_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
+            // still names the last body checked).
+            let s3b_saved_fndef = TB_CUR_FNDEF
+            TB_CUR_FNDEF = 0
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            TB_CUR_FNDEF = s3b_saved_fndef
             // An impl whose target names no declared type (no struct, enum,
             // primitive or type parameter) lowers to a TyNamed that no table knows. It
             // used to be accepted without a word, and a call that reached its
@@ -8019,6 +8061,10 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
             let eff_pair_early = checker_extract_effects_mut(c, (*fd).effects)
             (*c).current_effects = eff_pair_early.effects
             (*c).current_effect_count = eff_pair_early.count
+            // S3b: the method's own type parameters lower as TyParam under its binder,
+            // exactly as free fns do in checker_collect_fn_def_inplace.
+            let saved_sig_fndef = S3B_SIG_FNDEF
+            S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
             let params_pair = match (*fd).params {
                 Some(pl) => {
                     if (*pl).head.is_self {
@@ -8035,6 +8081,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 Some(te) => checker_lower_type_expr_mut(c, *te)
                 None => ty_unknown()
             }
+            S3B_SIG_FNDEF = saved_sig_fndef
             (*c).current_effects = saved_effects
             (*c).current_effect_count = saved_effect_count
             let fn_effects = eff_pair_early.effects
@@ -8052,7 +8099,7 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
                 effect_count: fn_effect_count,
                 is_kernel: false,
                 is_epistemic_kernel: false,
-                is_extern: false, type_params: None,
+                is_extern: false, type_params: (*fd).type_params,
                 is_linear_closure: false,
                 linear_capture_count: 0,
                 epistemic_epsilon: 0.0 - 1.0,
@@ -8225,7 +8272,12 @@ fn checker_claim_impl_method_symbols_inplace(c: *mut Checker, id: Box<ImplDef>, 
 fn checker_collect_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
+            // still names the last body checked).
+            let s3b_saved_fndef = TB_CUR_FNDEF
+            TB_CUR_FNDEF = 0
             let impl_ty = checker_lower_type_expr_mut(c, (*id).target_type)
+            TB_CUR_FNDEF = s3b_saved_fndef
             tb_impl_note((*id).trait_name, impl_ty)
             checker_claim_impl_method_symbols_inplace(c, id, impl_ty)
             (*c).current_impl_type = impl_ty
@@ -12739,7 +12791,14 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                             // Inside a generic body the struct's parameter is the in-scope parameter of
                             // the same name (`impl HeapVec<T> { .. HeapVec { .. } }`), the convention the
                             // specializer already uses. Only outside one is the literal sourceless.
-                            inferred.args[lit_pi] = ty_named(si.type_param_names[lit_pi])
+                            // S3b: inside a generic fn the parameter is that fn's scoped TyParam;
+                            // an impl-level parameter (not declared by the fn) stays named.
+                            let lit_tp = s3b_lower_fn_type_param(si.type_param_names[lit_pi])
+                            if lit_tp.kind == TypeKind::TyParam {
+                                inferred.args[lit_pi] = lit_tp
+                            } else {
+                                inferred.args[lit_pi] = ty_named(si.type_param_names[lit_pi])
+                            }
                         } else if (*c).error_count == lit_err0 {
                             checker_report_error_at_inplace(c, e.span, 317, 0, 0, 0)
                             lit_bad = true
@@ -12781,9 +12840,13 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                     let mangled = mangle_generic_name(&si_name, &args)
                     // Monomorphize if not already present (finalize 16687-16702).
                     let existing_idx = struct_table_find((*c).structs, mangled)
+                    if existing_idx >= 0 && s3b_origin_find(mangled) == 0 {
+                        s3b_origin_record(mangled, si_name, type_entry_list_clone(&args))
+                    }
                     if existing_idx < 0 {
                     let si_tp_buf = TypeParamBuf { names: si.type_param_names, count: si.type_param_count }
-                    let mono_fields = monomorphize_fields(si_fields, si_tp_buf, &args)
+                    s3b_origin_record(mangled, si_name, type_entry_list_clone(&args))
+                    let mono_fields = s3b_mono_fields_inplace((*c).structs, si_fields, si_tp_buf, type_entry_list_clone(&args))
                         let mono_info = StructInfo {
                             name: mangled,
                             fields: mono_fields.0,
@@ -13504,14 +13567,16 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
     // holding `s: &S` writing `s.get()` is the ordinary shape for a function
     // that does not own its argument -- it used to fall through every branch
     // below and report E019 ("method calls are not supported for this type").
-    // Only TyNamed pointees are unwrapped: references to arrays, slices and
+    // Only TyNamed and TyParam pointees are unwrapped (a TyParam pointee is a
+    // function type parameter, whose methods come from its declared bounds):
+    // references to arrays, slices and
     // strings keep their existing paths, including len_method_supported, which
     // does its own unwrapping and never matches a TyNamed pointee anyway.
     if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         match base_ty.inner {
             None => {}
             Some(inner_ty) => {
-                if (*inner_ty).kind == TypeKind::TyNamed {
+                if (*inner_ty).kind == TypeKind::TyNamed || (*inner_ty).kind == TypeKind::TyParam {
                     return checker_check_method_call_with_base_ty_inplace(c, e, *inner_ty)
                 }
             }
@@ -13694,13 +13759,14 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                     let lowered_type_args = checker_lower_type_expr_list_mut(c, *type_arg_exprs)
                     var generic_names = collect_fn_generic_names_from_params_in_tables((*c).structs, (*c).enums, fn_param_list_clone(&sig.params), empty_type_param_buf())
                     generic_names = collect_fn_generic_names_from_type_in_tables((*c).structs, (*c).enums, sig.return_type, generic_names)
+                    generic_names = s3b_prefer_declared_type_params(sig.type_params, generic_names)
                     let provided_type_arg_count = type_entry_list_count_value(&lowered_type_args)
                     if generic_names.count > 0 {
                         if provided_type_arg_count != generic_names.count {
                             checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
                         }
-                        effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
-                        effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
                         checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                     }
                 }
@@ -13710,7 +13776,18 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
             checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
             checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
             effective_return_type
+        } else if s3b_instance_method_sig_id(c, base_ty, e.name) >= 0 {
+            s3b_check_template_instance_method_call_inplace(c, e, base_ty)
         } else if tb_lookup_type_param(tb_cur_fn_type_params(), base_ty.name).0 {
+            checker_check_bounded_type_param_method_call_inplace(c, e, base_ty)
+        } else {
+            checker_report_error_at_inplace(c, e.span, 11, 0, 0, 0)
+            checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+            checker_release_call_arg_borrows_inplace(c, e.args, None)
+            ty_error()
+        }
+    } else if base_ty.kind == TypeKind::TyParam {
+        if tb_lookup_type_param(tb_cur_fn_type_params(), base_ty.name).0 {
             checker_check_bounded_type_param_method_call_inplace(c, e, base_ty)
         } else {
             checker_report_error_at_inplace(c, e.span, 11, 0, 0, 0)
@@ -13747,13 +13824,14 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
                     let lowered_type_args = checker_lower_type_expr_list_mut(c, *type_arg_exprs)
                     var generic_names = collect_fn_generic_names_from_params_in_tables((*c).structs, (*c).enums, fn_param_list_clone(&sig.params), empty_type_param_buf())
                     generic_names = collect_fn_generic_names_from_type_in_tables((*c).structs, (*c).enums, sig.return_type, generic_names)
+                    generic_names = s3b_prefer_declared_type_params(sig.type_params, generic_names)
                     let provided_type_arg_count = type_entry_list_count_value(&lowered_type_args)
                     if generic_names.count > 0 {
                         if provided_type_arg_count != generic_names.count {
                             checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
                         }
-                        effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
-                        effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
                         checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                     }
                 }
@@ -15973,6 +16051,8 @@ fn checker_check_call_shadow_forms_inplace(c: *mut Checker, e: Expr, direct_sig_
 // so its substitution temporaries no longer inflate the direct-sig frame
 // that stays live across the nested-call recursion.
 fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, direct_sig: FnSig) -> (Option<Box<FnParamList>>, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let saved_fn_sigs = S3B_FN_SIGS
+    S3B_FN_SIGS = (*c).fn_sigs as i64
     var effective_params = fn_param_list_clone(&direct_sig.params)
     var effective_return_type = direct_sig.return_type
     match call_expr_type_args(e) {
@@ -15980,18 +16060,52 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
             let lowered_type_args = checker_lower_type_expr_list_mut(c, *type_arg_exprs)
             var generic_names = collect_fn_generic_names_from_params_in_tables((*c).structs, (*c).enums, fn_param_list_clone(&direct_sig.params), empty_type_param_buf())
             generic_names = collect_fn_generic_names_from_type_in_tables((*c).structs, (*c).enums, direct_sig.return_type, generic_names)
+                    // Declared method parameters win; otherwise the impl's parameters in
+                    // the self type's declaration order (the turbofish of `Pair::<A, B>::make`),
+                    // not the heuristic's order of appearance in the parameter list.
+                    let declared_names = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
+                    let impl_names = s3b_impl_type_params(direct_sig, empty_type_param_buf())
+                    if declared_names.count > 0 {
+                        generic_names = declared_names
+                    } else if impl_names.count > 0 {
+                        generic_names = impl_names
+                    }
             if generic_names.count > 0 {
                 let provided_type_arg_count = type_entry_list_count_value(&lowered_type_args)
                 if provided_type_arg_count != generic_names.count {
                     checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
                 }
-                effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
-                effective_return_type = substitute_type_param(direct_sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
+                effective_return_type = s3b_subst_inplace((*c).structs, direct_sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
                 checker_check_instantiation_bounds_inplace(c, e.span, direct_sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
             }
         }
-        None => {}
+        None => {
+            // No turbofish: use the specializer's own inference rule (scalar
+            // literal arguments). It does not write what it infers into the AST,
+            // so the check lane must infer the same way; a call it cannot infer keeps the
+            // callee's rigid type parameters, and the specializer refuses it too.
+            // An associated function of `impl S<T>` (`S::of(7)`) declares no
+            // parameters of its own: its generic names are the impl's, as in the
+            // turbofish branch above.
+            var gnames = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
+            gnames = s3b_impl_type_params(direct_sig, gnames)
+            if gnames.count > 0 {
+                match s3b_infer_scalar_args_inplace(c, e, fn_param_list_clone(&direct_sig.params), gnames) {
+                    Some(inferred_box) => {
+                        let inferred_args = *inferred_box
+                        if type_entry_list_count_value(&inferred_args) == gnames.count {
+                            effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, gnames, type_entry_list_clone(&inferred_args))
+                            effective_return_type = s3b_subst_inplace((*c).structs, direct_sig.return_type, gnames, type_entry_list_clone(&inferred_args))
+                            checker_check_instantiation_bounds_inplace(c, e.span, direct_sig.type_params, gnames, inferred_args)
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
     }
+    S3B_FN_SIGS = saved_fn_sigs
     (effective_params, effective_return_type)
 }
 
@@ -16297,13 +16411,14 @@ fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local
                 let lowered_type_args = checker_lower_type_expr_list_mut(c, *type_arg_exprs)
                 var generic_names = collect_fn_generic_names_from_params_in_tables((*c).structs, (*c).enums, fn_param_list_clone(&sig.params), empty_type_param_buf())
                 generic_names = collect_fn_generic_names_from_type_in_tables((*c).structs, (*c).enums, sig.return_type, generic_names)
+                    generic_names = s3b_prefer_declared_type_params(sig.type_params, generic_names)
                 if generic_names.count > 0 {
                     let provided_type_arg_count = type_entry_list_count_value(&lowered_type_args)
                     if provided_type_arg_count != generic_names.count {
                         checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
                     }
-                    effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
-                    effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                    effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
+                    effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
                     checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, generic_names, type_entry_list_clone(&lowered_type_args))
                 }
             }
@@ -17125,6 +17240,9 @@ fn checker_resolve_call_direct_sig_id_inplace(c: *mut Checker, e: Expr) -> i64 w
                     -1
                 } else {
                     colliding_semantic_sig_id
+                }
+                if direct_sig_id < 0 && !path_type_name_is_used_module {
+                    direct_sig_id = s3b_find_template_method((*c).fn_sigs, path_type_name, path_method_name)
                 }
                 // Round 10 (review comment 4099548863): for a path LONGER than
                 // 2 segments (e.g. `bogus::AfNum::quad(..)`), the match above
@@ -28648,7 +28766,7 @@ impl Checker {
                             (c, ty_named(mangled))
                         } else {
                             // Monomorphize: substitute type params in fields
-                            let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &lowered_args)
+                            let mono_fields = s3b_mono_fields_inplace(c.structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
                             let mono_info = StructInfo {
                                 name: mangled,
                                 fields: mono_fields.0,
@@ -34408,13 +34526,14 @@ impl Checker {
                     let lowered_type_args = lowered_type_args_pair.1
                     var generic_names = collect_fn_generic_names_from_params_in_tables(c.structs, c.enums, fn_param_list_clone(&sig.params), empty_type_param_buf())
                     generic_names = collect_fn_generic_names_from_type_in_tables(c.structs, c.enums, sig.return_type, generic_names)
+                    generic_names = s3b_prefer_declared_type_params(sig.type_params, generic_names)
                     if generic_names.count > 0 {
                         let provided_type_arg_count = type_entry_list_count_value(&lowered_type_args)
                         if provided_type_arg_count != generic_names.count {
                             c = c.report_error_at(e.span, 10, 0, 0, 0)
                         }
-                        effective_params = checker_substitute_fn_params(effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
-                        effective_return_type = substitute_type_param(sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_params = s3b_subst_fn_params_inplace(c.structs, effective_params, generic_names, type_entry_list_clone(&lowered_type_args))
+                        effective_return_type = s3b_subst_inplace(c.structs, sig.return_type, generic_names, type_entry_list_clone(&lowered_type_args))
                     }
                 }
                 None => {}
@@ -37549,7 +37668,7 @@ impl Checker {
                 let existing_idx = struct_table_find(c.structs, mangled)
                 if existing_idx < 0 {
                     // Monomorphize
-                    let mono_fields = monomorphize_fields(tmpl_fields, tmpl_tp_buf, &args)
+                    let mono_fields = s3b_mono_fields_inplace(c.structs, tmpl_fields, tmpl_tp_buf, type_entry_list_clone(&args))
                     let mono_info = StructInfo {
                         name: mangled,
                         fields: mono_fields.0,
@@ -38264,4 +38383,637 @@ fn checker_algebra_def_mul_alt(ops: Option<Box<AlgebraOpDeclList> >) -> bool wit
             checker_algebra_def_mul_alt((*list).tail)
         }
     }
+}
+
+// S3b: binder id of a FnDef -- deterministic (hash of the declaring file, its
+// source offset and the name), so the signature
+// lowered at collect time and the body checked later agree, and nothing
+// depends on allocation order (gen2 byte identity; ids never reach codegen).
+fn s3b_binder_id(fdp: i64) -> i64 with Mut, Panic, Div {
+    let fd = fdp as *mut FnDef
+    var h: i64 = 1469598103
+    h = (h * 16777619 + ((*fd).span.file_id as i64) + 7) % 1000000007
+    h = (h * 16777619 + (*fd).span.start) % 1000000007
+    var i: i64 = 0
+    while i < (*fd).name.len {
+        h = (h * 16777619 + ((*fd).name.buf[i as usize] as i64)) % 1000000007
+        i = i + 1
+    }
+    h
+}
+
+// Index of `name` among the type parameters of the FnDef at `fdp` (-1 if not one).
+fn s3b_type_param_index(fdp: i64, name: Name) -> i64 with Mut, Panic, Div {
+    if fdp == 0 {
+        return 0 - 1
+    }
+    let fd = fdp as *mut FnDef
+    var cur = (*fd).type_params
+    var idx: i64 = 0
+    while true {
+        match cur {
+            None => { return 0 - 1 }
+            Some(node) => {
+                if name_eq((*node).head.name, name) {
+                    return idx
+                }
+                idx = idx + 1
+                cur = (*node).tail
+            }
+        }
+    }
+    0 - 1
+}
+
+// TyParam for a fn-level type parameter in scope, or TyUnknown-kind sentinel
+// (kind TyUnknown) when `name` is not one.
+fn s3b_lower_fn_type_param(name: Name) -> TypeEntry with Mut, Panic, Div {
+    let binder = if S3B_SIG_FNDEF != 0 { S3B_SIG_FNDEF } else { TB_CUR_FNDEF }
+    let idx = s3b_type_param_index(binder, name)
+    if idx < 0 {
+        return ty_unknown()
+    }
+    ty_param(name, s3b_binder_id(binder) * 8 + idx)
+}
+
+// ---------------------------------------------------------------------------
+// S3b bridge: origin of nominal monomorphs and substitution through them.
+// A monomorph `S__A` built from type arguments keeps (template index, args).
+// substitute_type_param cannot see inside the mangled name; the in-place form
+// below substitutes the recorded arguments and rebuilds the monomorph, so
+// `GBig<F#k>` with `F#k := i64` becomes `GBig__i64`.
+// ---------------------------------------------------------------------------
+struct S3bOrigin {
+    mono_name: Name,
+    tmpl_name: Name,
+    args: Option<Box<TypeEntryList>>,
+    next: i64,
+}
+
+var S3B_ORIGIN_HEAD: i64 = 0
+
+fn s3b_origin_record(mono_name: Name, tmpl_name: Name, args: TypeEntryList) with Mut, Panic, Div, Alloc {
+    if s3b_origin_find(mono_name) != 0 {
+        return
+    }
+    let p = heap_alloc(4096) as *mut S3bOrigin
+    (*p).mono_name = mono_name
+    (*p).tmpl_name = tmpl_name
+    (*p).args = Some(Box::new(args))
+    (*p).next = S3B_ORIGIN_HEAD
+    S3B_ORIGIN_HEAD = p as i64
+}
+
+fn s3b_origin_find(mono_name: Name) -> i64 with Mut, Panic, Div {
+    var cur = S3B_ORIGIN_HEAD
+    while cur != 0 {
+        let p = cur as *mut S3bOrigin
+        if name_eq((*p).mono_name, mono_name) {
+            return cur
+        }
+        cur = (*p).next
+    }
+    0
+}
+
+fn s3b_mangle_append_decimal(result: &! Name, v: i64) with Mut, Panic, Div {
+    var digits: [i64; 24] = [0; 24]
+    var n: i64 = if v < 0 { 0 - v } else { v }
+    var count: i64 = 0
+    if n == 0 {
+        digits[0] = 0
+        count = 1
+    }
+    while n > 0 && count < 24 {
+        digits[count as usize] = n % 10
+        n = n / 10
+        count = count + 1
+    }
+    while count > 0 && (*result).len < 384 {
+        count = count - 1
+        (*result).buf[(*result).len as usize] = (48 + digits[count as usize]) as i8
+        (*result).len = (*result).len + 1
+    }
+}
+
+// The nominal monomorph of template `tmpl_idx` at `args` (registered if new).
+// S3b: monomorphs under construction (a recursive template field such as
+// `next: Option<Box<Node<T>>>` must not rebuild the monomorph being built).
+struct S3bBuilding {
+    name: Name,
+    next: i64,
+}
+
+var S3B_BUILDING_HEAD: i64 = 0
+
+fn s3b_building(name: Name) -> bool with Mut, Panic, Div {
+    var p = S3B_BUILDING_HEAD
+    while p != 0 {
+        let b = p as *mut S3bBuilding
+        if name_eq((*b).name, name) {
+            return true
+        }
+        p = (*b).next
+    }
+    false
+}
+
+// S3b: field types of a monomorph, substituted origin-aware, so a field typed
+// by another generic instance (`inner: Inner<T>`) is rebuilt for the arguments
+// (`Inner__i64`), not left as the template's `Inner__T`.
+fn s3b_mono_fields_inplace(st: *mut StructTable, fields: Option<Box<FieldInfoList> >, tp_buf: TypeParamBuf, args: TypeEntryList) -> (Option<Box<FieldInfoList> >, i64) with IO, Mut, Panic, Div, Alloc {
+    match fields {
+        None => {
+            let empty_fields: Option<Box<FieldInfoList> > = None
+            return (empty_fields, 0)
+        }
+        Some(fl) => {
+            let head = (*fl).head
+            let new_ty = s3b_subst_inplace(st, head.ty, tp_buf, type_entry_list_clone(&args))
+            let new_head = FieldInfo { name: head.name, ty: new_ty, is_pub: head.is_pub }
+            let rest = s3b_mono_fields_inplace(st, (*fl).tail, tp_buf, args)
+            return (Some(Box::new(FieldInfoList { head: new_head, tail: rest.0 })), 1 + rest.1)
+        }
+    }
+    let empty_fields: Option<Box<FieldInfoList> > = None
+    (empty_fields, 0)
+}
+
+fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
+    let tmpl = struct_table_get(st, tmpl_idx)
+    let mangled = mangle_generic_name(&tmpl.name, &args)
+    if struct_table_find(st, mangled) >= 0 {
+        if s3b_origin_find(mangled) == 0 {
+            s3b_origin_record(mangled, tmpl.name, type_entry_list_clone(&args))
+        }
+        return ty_named(mangled)
+    }
+    let tmpl_tp_buf = TypeParamBuf { names: tmpl.type_param_names, count: tmpl.type_param_count }
+    s3b_origin_record(mangled, tmpl.name, type_entry_list_clone(&args))
+    if s3b_building(mangled) {
+        return ty_named(mangled)
+    }
+    let guard = heap_alloc(512) as *mut S3bBuilding
+    (*guard).name = mangled
+    (*guard).next = S3B_BUILDING_HEAD
+    S3B_BUILDING_HEAD = guard as i64
+    let mono_fields = s3b_mono_fields_inplace(st, field_info_list_clone(&tmpl.fields), tmpl_tp_buf, type_entry_list_clone(&args))
+    S3B_BUILDING_HEAD = (*guard).next
+    let mono_info = StructInfo {
+        name: mangled,
+        fields: mono_fields.0,
+        field_count: mono_fields.1,
+        is_linear: tmpl.is_linear,
+        is_affine: tmpl.is_affine,
+        type_param_count: 0,
+        type_param_names: [Name { buf: [0; 384], len: 0 }; 8],
+        is_generic_template: false,
+        visibility_kind: tmpl.visibility_kind,
+        defining_module_id: tmpl.defining_module_id,
+        visibility: tmpl.visibility,
+        defining_module: tmpl.defining_module,
+    }
+    struct_table_add(st, mono_info)
+    ty_named(mangled)
+}
+
+// substitute_type_param, then rebuild every monomorph whose recorded
+// arguments the substitution changes.
+// S3b: the checker's fn-signature table while a callee's type parameters are
+// substituted (set and restored by the call sites that substitute), so that a
+// function type `fn(T) -> T` gets its referenced signature rebuilt: TyFn
+// carries its parameters and return type behind fn_sig_id, which a name
+// substitution on the TypeEntry alone leaves untouched.
+
+// S3b: whether a substitution changed a type, structurally. types_equal
+// compares kind, name and the inner type but not tuple elements nor a function
+// type's signature id, so `fn() -> (T, T)` and `fn(fn(T) -> T) -> i64` looked
+// unchanged after T := i64 and kept the callee's rigid T.
+fn s3b_type_changed(a: TypeEntry, b: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    if !types_equal(a, b) || a.fn_sig_id != b.fn_sig_id {
+        return true
+    }
+    match a.inner {
+        Some(ai) => {
+            match b.inner {
+                Some(bi) => {
+                    if s3b_type_changed(*ai, *bi) {
+                        return true
+                    }
+                }
+                None => { return true }
+            }
+        }
+        None => {
+            match b.inner {
+                Some(_) => { return true }
+                None => {}
+            }
+        }
+    }
+    var ca = a.tuple_elems
+    var cb = b.tuple_elems
+    while true {
+        match ca {
+            None => {
+                match cb {
+                    Some(_) => { return true }
+                    None => { return false }
+                }
+            }
+            Some(na) => {
+                match cb {
+                    None => { return true }
+                    Some(nb) => {
+                        if s3b_type_changed((*na).head, (*nb).head) {
+                            return true
+                        }
+                        ca = (*na).tail
+                        cb = (*nb).tail
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn s3b_subst_fn_type_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
+    if S3B_FN_SIGS == 0 || ty.fn_sig_id < 0 {
+        return ty
+    }
+    let tbl = S3B_FN_SIGS as *mut FnSigTable
+    if ty.fn_sig_id >= (*tbl).count {
+        return ty
+    }
+    let sig = fn_sig_table_get(tbl, ty.fn_sig_id)
+    let new_params = s3b_subst_fn_params_inplace(st, fn_param_list_clone(&sig.params), tp_buf, type_entry_list_clone(&args))
+    let new_ret = s3b_subst_inplace(st, sig.return_type, tp_buf, args)
+    var changed = s3b_type_changed(new_ret, sig.return_type)
+    let oh = fn_param_list_handle(fn_param_list_clone(&sig.params))
+    let nh = fn_param_list_handle(fn_param_list_clone(&new_params))
+    var i: i64 = 0
+    while i < sig.param_count {
+        if s3b_type_changed(fn_param_list_handle_get(oh, i).ty, fn_param_list_handle_get(nh, i).ty) {
+            changed = true
+        }
+        i = i + 1
+    }
+    if !changed {
+        return ty
+    }
+    var ns = sig
+    ns.params = new_params
+    ns.return_type = new_ret
+    let id = fn_sig_table_add(tbl, ns)
+    if id < 0 {
+        return ty
+    }
+    var r = ty
+    r.fn_sig_id = id
+    r
+}
+
+fn s3b_subst_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
+    if ty.kind == TypeKind::TyNamed {
+        let op = s3b_origin_find(ty.name)
+        if op != 0 {
+            let o = op as *mut S3bOrigin
+            let tidx = struct_table_find(st, (*o).tmpl_name)
+            if tidx >= 0 {
+                match (*o).args {
+                    Some(oargs) => {
+                        let new_args = s3b_subst_list_inplace(st, *oargs, tp_buf, args)
+                        return s3b_mono_struct_inplace(st, tidx, new_args)
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    var result = substitute_type_param(ty, tp_buf, type_entry_list_clone(&args))
+    match ty.inner {
+        Some(inner_ty) => {
+            let new_inner = s3b_subst_inplace(st, *inner_ty, tp_buf, type_entry_list_clone(&args))
+            result.inner = Some(Box::new(new_inner))
+        }
+        None => {}
+    }
+    match ty.tuple_elems {
+        Some(elems) => {
+            result.tuple_elems = Some(Box::new(s3b_subst_list_inplace(st, *elems, tp_buf, type_entry_list_clone(&args))))
+        }
+        None => {}
+    }
+    if ty.kind == TypeKind::TyFn && result.kind == TypeKind::TyFn {
+        result = s3b_subst_fn_type_inplace(st, result, tp_buf, args)
+    }
+    result
+}
+
+fn s3b_subst_list_inplace(st: *mut StructTable, list: TypeEntryList, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntryList with IO, Mut, Panic, Div, Alloc {
+    let new_head = s3b_subst_inplace(st, list.head, tp_buf, type_entry_list_clone(&args))
+    match list.tail {
+        None => TypeEntryList { head: new_head, tail: None }
+        Some(rest) => TypeEntryList { head: new_head, tail: Some(Box::new(s3b_subst_list_inplace(st, *rest, tp_buf, args))) }
+    }
+}
+
+fn s3b_subst_fn_params_inplace(st: *mut StructTable, opt: Option<Box<FnParamList> >, tp_buf: TypeParamBuf, args: TypeEntryList) -> Option<Box<FnParamList> > with IO, Mut, Panic, Div, Alloc {
+    match opt {
+        None => None
+        Some(list) => {
+            let head = (*list).head
+            let args_for_tail = type_entry_list_clone(&args)
+            let new_head = FnParamInfo {
+                name: head.name,
+                ty: s3b_subst_inplace(st, head.ty, tp_buf, args),
+            }
+            let new_tail = s3b_subst_fn_params_inplace(st, (*list).tail, tp_buf, args_for_tail)
+            Some(Box::new(FnParamList { head: new_head, tail: new_tail }))
+        }
+    }
+}
+
+// S3b: the generic names of a call come from the callee's DECLARED type
+// parameters, in declaration order (the order of the turbofish), when it has
+// them. The heuristic (names that resolve to no struct/enum, collected from
+// params then return) misses a parameter that occurs only inside a generic
+// struct argument -- `fn f<F>(a: S<F>) -> bool` -- and can order them
+// differently from the turbofish. Kept as the fallback (impl-level params).
+fn s3b_prefer_declared_type_params(opt: Option<Box<TypeParamDefList> >, heuristic: TypeParamBuf) -> TypeParamBuf with Mut, Panic, Div {
+    var out = TypeParamBuf { names: heuristic.names, count: 0 }
+    var cur = opt
+    var any = false
+    while true {
+        match cur {
+            None => { break }
+            Some(node) => {
+                out = type_param_buf_push_unique(out, (*node).head.name)
+                any = true
+                cur = (*node).tail
+            }
+        }
+    }
+    if any {
+        return out
+    }
+    heuristic
+}
+
+// S3b: the method `m` of `impl S<T>` is registered on the monomorph S__T built
+// while collecting the impl; `S::m` / `S::<A>::m` names the template. Find the
+// method whose self type is a monomorph of template `tmpl`.
+fn s3b_find_template_method(t: *mut FnSigTable, tmpl: Name, method_name: Name) -> i64 with Mut, Panic, Div {
+    var gi: i64 = 0
+    var cur = (*t).head
+    while gi < (*t).count {
+        if cur == (0 as *mut FnSigChunk) { return 0 - 1 }
+        var local: i64 = 0
+        while local < 512 && gi < (*t).count {
+            if (*cur).entries[local as usize].is_method && name_eq((*cur).entries[local as usize].name, method_name) {
+                let op = s3b_origin_find((*cur).entries[local as usize].self_type_entry.name)
+                if op != 0 {
+                    let o = op as *mut S3bOrigin
+                    if name_eq((*o).tmpl_name, tmpl) {
+                        return gi
+                    }
+                }
+            }
+            local = local + 1
+            gi = gi + 1
+        }
+        cur = (*cur).next
+    }
+    0 - 1
+}
+
+// S3b: when a method has no generic names of its own, its impl's parameters
+// (the recorded arguments of its self-type monomorph) are the ones a turbofish
+// on `S::<A>::m` instantiates.
+fn s3b_impl_type_params(sig: FnSig, current: TypeParamBuf) -> TypeParamBuf with Mut, Panic, Div {
+    if current.count > 0 || !sig.is_method {
+        return current
+    }
+    let op = s3b_origin_find(sig.self_type_entry.name)
+    if op == 0 {
+        return current
+    }
+    let o = op as *mut S3bOrigin
+    var out = current
+    match (*o).args {
+        Some(a) => {
+            var cur: Option<Box<TypeEntryList>> = Some(a)
+            while true {
+                match cur {
+                    None => { break }
+                    Some(node) => {
+                        let h = (*node).head
+                        if h.kind == TypeKind::TyNamed || h.kind == TypeKind::TyParam {
+                            out = type_param_buf_push_unique(out, h.name)
+                        }
+                        cur = (*node).tail
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+// S3b: an instance method on a monomorph S__A whose own impl clone does not
+// exist (unspecialized program): the method of `impl S<T>` (registered on S__T)
+// with T := A taken from the receiver's recorded arguments.
+fn s3b_instance_method_sig_id(c: *mut Checker, base_ty: TypeEntry, name: Name) -> i64 with Mut, Panic, Div {
+    let op = s3b_origin_find(base_ty.name)
+    if op == 0 {
+        return 0 - 1
+    }
+    let o = op as *mut S3bOrigin
+    s3b_find_template_method((*c).fn_sigs, (*o).tmpl_name, name)
+}
+
+// S3b: `first` followed by the names of `second` that `first` does not
+// already bind (a name in `first` shadows the same name in `second`).
+fn s3b_buf_concat_shadow(first: TypeParamBuf, second: TypeParamBuf) -> TypeParamBuf with Mut, Panic, Div {
+    var out = first
+    var j: i64 = 0
+    while j < second.count {
+        if !type_param_buf_has(first, second.names[j]) && out.count < 8 {
+            out.names[out.count] = second.names[j]
+            out.count = out.count + 1
+        }
+        j = j + 1
+    }
+    out
+}
+
+// S3b: the argument list aligned with s3b_buf_concat_shadow(first, second).
+fn s3b_args_concat_shadow(first: TypeParamBuf, first_args: TypeEntryList, second: TypeParamBuf, second_args: TypeEntryList) -> TypeEntryList with Mut, Panic, Div, Alloc {
+    var out = first_args
+    var count = first.count
+    var cur: Option<Box<TypeEntryList> > = Some(Box::new(second_args))
+    var j: i64 = 0
+    while j < second.count {
+        match cur {
+            None => { break }
+            Some(node) => {
+                if !type_param_buf_has(first, second.names[j]) && count < 8 {
+                    out = type_entry_list_append(out, TypeEntryList { head: (*node).head, tail: None })
+                    count = count + 1
+                }
+                cur = (*node).tail
+            }
+        }
+        j = j + 1
+    }
+    out
+}
+
+fn s3b_buf_index(buf: TypeParamBuf, name: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < buf.count {
+        if name_eq(buf.names[i], name) {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// S3b: the specializer's inference rule for a call without a turbofish (a
+// callee parameter declared as a bare type parameter takes the type of a
+// scalar literal argument; disagreeing literals infer nothing; at most four
+// parameters), applied to the signature the checker has already resolved.
+// Resolving the callee again through the specializer's tables would depend on
+// its module cursor, which the check lane does not drive (a qualified callee
+// imported only by the module being checked was not found).
+fn s3b_infer_scalar_args_inplace(c: *mut Checker, e: Expr, params: Option<Box<FnParamList> >, gnames: TypeParamBuf) -> Option<Box<TypeEntryList> > with Mut, Panic, Div, Alloc, IO {
+    if gnames.count <= 0 || gnames.count > 4 {
+        return None
+    }
+    var f0 = false
+    var f1 = false
+    var f2 = false
+    var f3 = false
+    var t0 = ty_unknown()
+    var t1 = ty_unknown()
+    var t2 = ty_unknown()
+    var t3 = ty_unknown()
+    var p = params
+    var a = e.args
+    while true {
+        match p {
+            None => { break }
+            Some(pn) => {
+                match a {
+                    None => { break }
+                    Some(an) => {
+                        let formal = (*pn).head.ty
+                        if formal.kind == TypeKind::TyParam || formal.kind == TypeKind::TyNamed {
+                            let idx = s3b_buf_index(gnames, formal.name)
+                            if idx >= 0 {
+                                let actual = spec_literal_scalar_type(&(*an).head)
+                                if spec_type_arg_is_scalar(actual) {
+                                    let ty = checker_lower_type_expr_mut(c, actual)
+                                    if idx == 0 {
+                                        if f0 && !types_equal(t0, ty) { return None }
+                                        f0 = true
+                                        t0 = ty
+                                    }
+                                    if idx == 1 {
+                                        if f1 && !types_equal(t1, ty) { return None }
+                                        f1 = true
+                                        t1 = ty
+                                    }
+                                    if idx == 2 {
+                                        if f2 && !types_equal(t2, ty) { return None }
+                                        f2 = true
+                                        t2 = ty
+                                    }
+                                    if idx == 3 {
+                                        if f3 && !types_equal(t3, ty) { return None }
+                                        f3 = true
+                                        t3 = ty
+                                    }
+                                }
+                            }
+                        }
+                        a = (*an).tail
+                    }
+                }
+                p = (*pn).tail
+            }
+        }
+    }
+    let n = gnames.count
+    if !f0 || (n > 1 && !f1) || (n > 2 && !f2) || (n > 3 && !f3) {
+        return None
+    }
+    var out = TypeEntryList { head: t0, tail: None }
+    if n > 1 { out = type_entry_list_append(out, TypeEntryList { head: t1, tail: None }) }
+    if n > 2 { out = type_entry_list_append(out, TypeEntryList { head: t2, tail: None }) }
+    if n > 3 { out = type_entry_list_append(out, TypeEntryList { head: t3, tail: None }) }
+    Some(Box::new(out))
+}
+
+// S3b: the declared type params of a callee, as bare names in declaration
+// order: the typing a call without a turbofish keeps (the specializer infers
+// its arguments but does not write them into the AST).
+fn s3b_bare_param_args(buf: TypeParamBuf) -> TypeEntryList with Mut, Panic, Div, Alloc {
+    var out = TypeEntryList { head: ty_named(buf.names[(buf.count - 1) as usize]), tail: None }
+    var i = buf.count - 2
+    while i >= 0 {
+        out = TypeEntryList { head: ty_named(buf.names[i as usize]), tail: Some(Box::new(out)) }
+        i = i - 1
+    }
+    out
+}
+
+fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, base_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let sig_id = s3b_instance_method_sig_id(c, base_ty, e.name)
+    let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+    let saved_fn_sigs = S3B_FN_SIGS
+    S3B_FN_SIGS = (*c).fn_sigs as i64
+    let names = s3b_impl_type_params(sig, empty_type_param_buf())
+    let o = s3b_origin_find(base_ty.name) as *mut S3bOrigin
+    var recv_args = TypeEntryList { head: ty_unknown(), tail: None }
+    match (*o).args {
+        Some(a) => { recv_args = type_entry_list_clone(&(*a)) }
+        None => {}
+    }
+    var effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), names, type_entry_list_clone(&recv_args))
+    var effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, names, type_entry_list_clone(&recv_args))
+    // The method's own type parameters: explicit turbofish arguments, else bare names.
+    let mnames = s3b_prefer_declared_type_params(sig.type_params, empty_type_param_buf())
+    if mnames.count > 0 {
+        var margs = s3b_bare_param_args(mnames)
+        match call_expr_type_args(e) {
+            Some(texprs) => {
+                let lowered = checker_lower_type_expr_list_mut(c, *texprs)
+                if type_entry_list_count_value(&lowered) != mnames.count {
+                    checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+                } else {
+                    checker_check_instantiation_bounds_inplace(c, e.span, sig.type_params, mnames, type_entry_list_clone(&lowered))
+                    margs = lowered
+                }
+            }
+            None => {}
+        }
+        // One simultaneous substitution over the impl's and the method's own
+        // parameters. Substituting the receiver first and the method second, by
+        // name, captures a caller parameter that the receiver brought in under
+        // the name of a method parameter. The method's own names come first, so
+        // they shadow an impl parameter of the same name.
+        let all_names = s3b_buf_concat_shadow(mnames, names)
+        let all_args = s3b_args_concat_shadow(mnames, margs, names, type_entry_list_clone(&recv_args))
+        effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), all_names, type_entry_list_clone(&all_args))
+        effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, all_names, all_args)
+    }
+    S3B_FN_SIGS = saved_fn_sigs
+    checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
+    checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
+    checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
+    effective_return_type
 }

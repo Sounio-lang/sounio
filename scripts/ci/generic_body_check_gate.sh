@@ -89,6 +89,33 @@ compile_run 1 $T/onto_bridge.sio S2_ONTO_BRIDGE_OK
 # Ontology side-table-cache verdict also checks the unused bodies.
 check_errors 1 $T/sidecar_broken.sio '^error\[E001\].*::broken '
 
+# S3b review witnesses (PR #3792). Each was refused, or wrongly accepted, by a
+# previous head of the branch; main accepts the valid ones.
+compile_run 1 $T/s3b_nested_main.sio W4_NESTED_GENERIC_FIELD_OK
+check_errors 1 $T/s3b_nested_main.sio none
+compile_run 1 $T/s3b_infer_main.sio W5_INFERRED_CALL_OK
+check_errors 1 $T/s3b_infer_main.sio none
+compile_run 1 $T/s3b_phantom.sio S3B_PHANTOM_OK
+check_errors 1 $T/s3b_phantom.sio none
+compile_run 1 $T/s3b_method_own_param.sio S3B_METHOD_OWN_PARAM_OK
+check_errors 1 $T/s3b_method_own_param.sio none
+check_errors 1 $T/s3b_bound_broken.sio '^error\[E315\].*s3b_bound_broken::user '
+compile_run 1 $T/s3b_bound_valid.sio GBC_BOUND_VALID_RAN
+compile_run 1 $T/s3b_method_capture.sio S3B_METHOD_CAPTURE_OK
+check_errors 1 $T/s3b_method_capture.sio none
+check_errors 1 $T/s3b_method_capture_broken.sio '^error\[E008\].*s3b_method_capture_broken::user '
+compile_run 1 $T/s3b_borrowed_bound.sio S3B_BORROWED_BOUND_OK
+check_errors 1 $T/s3b_borrowed_bound.sio none
+compile_run 1 $T/s3b_qual_main.sio S3B_QUALIFIED_INFER_OK
+check_errors 1 $T/s3b_qual_main.sio none
+compile_run 1 $T/s3b_fnarg_main.sio S3B_FNARG_INFER_OK
+check_errors 1 $T/s3b_fnarg_main.sio none
+check_errors 1 $T/s3b_fnarg_broken.sio '^error\[E009\].*s3b_fnarg_broken::main '
+compile_run 1 $T/s3b_assoc_main.sio S3B_ASSOC_INFER_OK
+check_errors 1 $T/s3b_assoc_main.sio none
+compile_run 1 $T/s3b_pair_main.sio S3B_PAIR_ORDER_OK
+check_errors 1 $T/s3b_pair_main.sio none
+
 # Default: with the variable unset the check runs.
 unset SOUNIO_CHECK_GENERIC_BODIES
 rc=0
