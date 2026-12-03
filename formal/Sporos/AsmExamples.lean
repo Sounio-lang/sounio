@@ -137,4 +137,32 @@ theorem examples_fit :
       (fun s => ((asm (b s)).map progFits) == some true) = true := by
   decide +kernel
 
+/-! Nesting depth. Predicted before the build of 2026-12-03: `read` accepts 1024
+nested lists and refuses 1025. -/
+
+theorem depth_boundary :
+    (read (List.replicate 1024 Tok.lp ++ List.replicate 1024 Tok.rp)).isSome = true ∧
+    (read (List.replicate 1025 Tok.lp ++ List.replicate 1025 Tok.rp)).isNone = true := by
+  decide +kernel
+
+/-! Capacities (review of #3796). `limitsOk` is exactly its four bounds, with the
+output size read through `progLen` (`progLen_eq`), so each bound refuses at its
+cap and accepts below it whatever the size of the program; texts that reach the
+caps are too large for kernel evaluation, and the cap texts for locals and code
+length are in the L1₀ differential corpus instead. Predicted before the build of
+2026-12-03: a word with 1024 locals passes, 1025 does not. -/
+
+theorem limitsOk_iff (e : Env) (p : Prog) :
+    limitsOk e p = true ↔
+      p.words.length < WORDS_CAP ∧ e.wdata.length + e.rdata.length < ITEMS_CAP ∧
+      (∀ w ∈ p.words, w.locals ≤ LOCALS_CAP ∧ w.code.length < CODE_CAP ∧ w.ann.length < CODE_CAP) ∧
+      p.enc.length < OUT_CAP := by
+  simp [limitsOk, ← progLen_eq, List.all_eq_true, and_assoc]
+
+def localsProg (n : Nat) : Prog := ⟨[⟨0, 0, n, [.ret], []⟩], [], 0⟩
+
+theorem locals_boundary :
+    limitsOk Env.empty (localsProg 1024) = true ∧ limitsOk Env.empty (localsProg 1025) = false := by
+  decide
+
 end Sporos.Asm.Examples
