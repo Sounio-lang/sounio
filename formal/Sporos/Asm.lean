@@ -653,12 +653,11 @@ def limitsOk (e : Env) (p : Prog) : Bool :=
 
 /-! ## The assembler -/
 
-/-- The program a text denotes, or `none` when L1₀ must refuse it. -/
-def asm (t : Bytes) : Option Prog := do
-  if CAP ≤ t.length then none else
-  let ts ← lex t
-  let forms ← read ts
-  let e ← forms.foldlM (topForm (ts.length + 1)) Env.empty
+/-- The program of a list of top-level forms read from a text of `n` tokens (the
+fuel bound). Split out of `asm` so that L1 (`Sporos.Asm1`) can assemble the forms
+it has stripped of their type annotations. -/
+def asmForms (n : Nat) (forms : List SE) : Option Prog := do
+  let e ← forms.foldlM (topForm (n + 1)) Env.empty
   let ws ← e.words.mapM (·.body)
   let (mi, mw) ← e.word? kMain
   if mw.ins = 1 ∧ mw.outs = 0 then
@@ -666,6 +665,13 @@ def asm (t : Bytes) : Option Prog := do
     let p : Prog := ⟨ws ++ [entry], e.data, ws.length⟩
     if progFits p ∧ limitsOk e p then pure p else none
   else none
+
+/-- The program a text denotes, or `none` when L1₀ must refuse it. -/
+def asm (t : Bytes) : Option Prog := do
+  if CAP ≤ t.length then none else
+  let ts ← lex t
+  let forms ← read ts
+  asmForms ts.length forms
 
 /-! ## Sanity of the constants -/
 
