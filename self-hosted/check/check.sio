@@ -1932,10 +1932,18 @@ fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     fd
 }
 
+// S3b: the current checker's fn-signature table, so that every S3b
+// substitution (call sites, monomorphized struct fields, methods) can rebuild
+// a function type's referenced signature. Set wherever a checker receives its
+// table; the two call-site helpers also set and restore it.
+var S3B_FN_SIGS: i64 = 0
+
 pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
     ns_summary_reset()
     ns_call_args_reset()
     ns_field_reset()
+    let new_fn_sigs = fn_sig_table_alloc()
+    S3B_FN_SIGS = new_fn_sigs as i64
     let c = Checker {
         env: type_env_new(),
         borrows: borrow_env_new(),
@@ -1943,7 +1951,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
         refinements: refinement_table_new(),
         structs: struct_table_alloc(),
         enums: enum_table_alloc(),
-        fn_sigs: fn_sig_table_alloc(),
+        fn_sigs: new_fn_sigs,
         algebras: empty_algebra_table(),
         studies: empty_study_table(),
         ontologies: empty_ontology_table(),
@@ -2079,6 +2087,7 @@ pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     (*raw).structs = struct_table_alloc()
     (*raw).enums = enum_table_alloc()
     (*raw).fn_sigs = fn_sig_table_alloc()
+    S3B_FN_SIGS = (*raw).fn_sigs as i64
     let _ = setup_intrinsics((*raw).fn_sigs)
     (*raw).algebras = empty_algebra_table()
     (*raw).studies = empty_study_table()
@@ -2204,6 +2213,7 @@ fn checker_store_from_value(dst: *mut Checker, src: Checker) with Mut, Panic, Di
     (*dst).structs = src.structs
     (*dst).enums = src.enums
     (*dst).fn_sigs = src.fn_sigs
+    S3B_FN_SIGS = (*dst).fn_sigs as i64
     (*dst).algebras = src.algebras
     (*dst).studies = src.studies
     (*dst).ontologies = src.ontologies
@@ -16067,7 +16077,11 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
             // literal arguments). It does not write what it infers into the AST,
             // so the check lane must infer the same way; a call it cannot infer keeps the
             // callee's rigid type parameters, and the specializer refuses it too.
-            let gnames = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
+            // An associated function of `impl S<T>` (`S::of(7)`) declares no
+            // parameters of its own: its generic names are the impl's, as in the
+            // turbofish branch above.
+            var gnames = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
+            gnames = s3b_impl_type_params(direct_sig, gnames)
             if gnames.count > 0 {
                 match s3b_infer_scalar_args_inplace(c, e, fn_param_list_clone(&direct_sig.params), gnames) {
                     Some(inferred_box) => {
@@ -38562,7 +38576,6 @@ fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryL
 // function type `fn(T) -> T` gets its referenced signature rebuilt: TyFn
 // carries its parameters and return type behind fn_sig_id, which a name
 // substitution on the TypeEntry alone leaves untouched.
-var S3B_FN_SIGS: i64 = 0
 
 // S3b: whether a substitution changed a type, structurally. types_equal
 // compares kind, name and the inner type but not tuple elements nor a function
