@@ -115,4 +115,26 @@ def accepted : List String :=
 
 theorem accepted_all : accepted.all (fun s => (asm (b s)).isSome) = true := by decide
 
+/-! Field widths (second review of #3795). Predicted before the build of 2026-12-03:
+the guard accepts a `pick` operand, an annotation height and an annotation index
+of 2^32 - 1 and refuses each at 2^32, and every example program above fits. The
+end-to-end text that reaches these heights (about 65,538 calls of a word with
+65,535 results, some 400 KB) is beyond what kernel `decide` can evaluate, so the
+guard is checked at the boundary instead. -/
+
+def fitsWord (pk : Nat) (a : Nat × Height) : Prog :=
+  ⟨[⟨0, 0, 0, [.pick pk, .ret], [a]⟩], [], 0⟩
+
+theorem fits_boundary :
+    progFits (fitsWord (U32 - 1) (0, ⟨U32 - 1, U32 - 1⟩)) = true ∧
+    progFits (fitsWord U32 (0, ⟨0, 0⟩)) = false ∧
+    progFits (fitsWord 0 (0, ⟨U32, 0⟩)) = false ∧
+    progFits (fitsWord 0 (0, ⟨0, U32⟩)) = false ∧
+    progFits (fitsWord 0 (U32, ⟨0, 0⟩)) = false := by decide
+
+theorem examples_fit :
+    [tiny, hello, evenOdd, implicitArg, mixedArgs].all
+      (fun s => ((asm (b s)).map progFits) == some true) = true := by
+  decide +kernel
+
 end Sporos.Asm.Examples

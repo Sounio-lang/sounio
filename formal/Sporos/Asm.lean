@@ -573,6 +573,32 @@ def topForm (fuel : Nat) (e : Env) : SE → Option Env
     else none
   | _ => none
 
+/-! ## Field widths
+
+Every immediate and count of the bytecode has a fixed width (`Bytecode.lean`).
+These are the bounds `decode_enc` requires (`InstrBound`, `AnnBound`,
+`WordBound` and `ProgBound` in `Bootstrap.SporosX1FinalParser` and
+`Bootstrap.SporosX1FinalRefuse`), as booleans. The text cap does not imply them:
+stack heights grow with every call's results, so a few hundred kilobytes of
+text can push a height or a `pick` operand past 2^32. -/
+
+def U32 : Nat := 256 ^ 4
+
+def instrFits : Instr → Bool
+  | .lit n => decide (n < 256 ^ 8)
+  | .str i | .pick i | .locget i | .locset i | .jmp i | .jz i | .jnz i | .call i => decide (i < U32)
+  | _ => true
+
+def annFits (x : Nat × Height) : Bool := decide (x.1 < U32 ∧ x.2.d < U32 ∧ x.2.a < U32)
+
+def wordFits (w : Word) : Bool :=
+  decide (w.ins < U32 ∧ w.outs < U32 ∧ w.locals < U32 ∧ w.code.length < U32 ∧ w.ann.length < U32) &&
+    w.code.all instrFits && w.ann.all annFits
+
+def progFits (p : Prog) : Bool :=
+  decide (p.main < U32 ∧ p.words.length < U32 ∧ p.data.length < U32) &&
+    p.data.all (fun d => decide (d.length < U32)) && p.words.all wordFits
+
 /-! ## The assembler -/
 
 /-- The program a text denotes, or `none` when L1₀ must refuse it. -/
@@ -585,7 +611,8 @@ def asm (t : Bytes) : Option Prog := do
   let (mi, mw) ← e.word? kMain
   if mw.ins = 1 ∧ mw.outs = 0 then
     let entry : Word := ⟨0, 0, 0, [.lit e.arena, .prim .alloc, .call mi, .ret], []⟩
-    pure ⟨ws ++ [entry], e.data, ws.length⟩
+    let p : Prog := ⟨ws ++ [entry], e.data, ws.length⟩
+    if progFits p then pure p else none
   else none
 
 /-! ## Sanity of the constants -/
