@@ -19,6 +19,13 @@ witness below:
 * W7. A loop keeping `x` measured (`(set x (add x 1))`) is accepted with result
   `measured`; a loop overwriting it with a literal (`(set x 3)`) is refused.
 * W8. A forward declaration with types and a definition without them: refused.
+
+Added with the bytecode label checker (decision 23), predicted before its first
+build (2026-12-03): W0–W8 still hold with `asm1` requiring `Labels.labelsOk`; and
+* W9. `Labels.labelsOk` alone on the bytecode agrees with the text checker on
+  every label witness (W1 accepted; W3, the W4, W5 and W7 refusals refused; their
+  positive controls accepted), and accepts the unit refusals of W2 and W6, whose
+  defect has no run-time counterpart.
 -/
 import Sporos.Asm1
 -- Also imported so that lake builds the two example modules one after the other
@@ -83,6 +90,23 @@ theorem w7 :
   decide +kernel
 
 theorem w8 : no "(forward f ((x (u m 1))) 0) (word f (x) 0) (word main () 0)" = true := by
+  decide +kernel
+
+/-! W9: the bytecode label checker alone. -/
+
+def bc (s : String) : Option Bool := bytecodeLabelsOk (b s)
+
+theorem w9 :
+    bc "(word r () (((u) measured literal)) (add (sensor 0) 1)) (word main () 0 (drop (r)))" = some true ∧
+    bc "(word r () (((u) measured)) 7) (word main () 0)" = some false ∧
+    bc "(word r (c) (((u) measured)) (if c (sensor 0) 5)) (word main () 0)" = some false ∧
+    bc "(word r (c) (((u) measured)) (if c (sensor 0) (sensor 1))) (word main () 0)" = some true ∧
+    bc "(word f ((x (u) measured)) 0) (word main () 0 (f 5))" = some false ∧
+    bc "(word f ((x (u) measured)) 0) (word main () 0 (f (sensor 0)))" = some true ∧
+    bc "(word r () (((u) measured)) (local x) (set x (sensor 0)) (while (ltu x 10) (set x (add x 1))) x) (word main () 0)" = some true ∧
+    bc "(word r () (((u) measured)) (local x) (set x (sensor 0)) (while (ltu x 10) (set x 3)) x) (word main () 0)" = some false ∧
+    bc "(word speed ((d (u m 1)) (t (u s 1))) (((u m 1 s -1))) (add d t)) (word main () 0)" = some true ∧
+    bc "(data pos i64 1 (u m 1)) (word put ((x (u s 1))) 0 (st64 x pos)) (word main () 0)" = some true := by
   decide +kernel
 
 end Sporos.Asm1.Examples

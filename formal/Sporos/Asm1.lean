@@ -28,6 +28,7 @@ This file is the specification. The soundness theorem of the labels against
 `Sporos.run` and the L1 program come after it.
 -/
 import Sporos.Asm
+import Sporos.Labels
 
 namespace Sporos.Asm1
 
@@ -63,10 +64,10 @@ inductive UT where
 deriving DecidableEq, Repr
 
 /-- Labels as a bit set. -/
-def L_MEASURED : Nat := 1
-def L_INPUT : Nat := 2
-def L_CLOCK : Nat := 4
-def L_LITERAL : Nat := 8
+def L_MEASURED : Nat := Labels.L_MEASURED
+def L_INPUT : Nat := Labels.L_INPUT
+def L_CLOCK : Nat := Labels.L_CLOCK
+def L_LITERAL : Nat := Labels.L_LITERAL
 
 structure Ty where
   u : UT
@@ -478,15 +479,45 @@ def checkTop (fuel : Nat) (e : TEnv) : SE → Option TEnv
     else none
   | _ => none
 
-/-- The typing judgement of L1: every word's annotations hold. -/
-def check1 (n : Nat) (forms : List SE) : Bool :=
-  (forms.foldlM (checkTop (n + 1)) TEnv.empty).isSome
+/-- The typing judgement of L1 on the text: every word's annotations hold. Its
+environment carries the declared signatures, in word-index order. -/
+def checkEnv (n : Nat) (forms : List SE) : Option TEnv :=
+  forms.foldlM (checkTop (n + 1)) TEnv.empty
 
+def check1 (n : Nat) (forms : List SE) : Bool := (checkEnv n forms).isSome
+
+/-- The declared label masks of each word, for the bytecode checker. -/
+def sigsOf (e : TEnv) : List Labels.Sig :=
+  e.words.map fun (_, ps, os) => (ps.map (·.m), os.map (·.m))
+
+/-- L1: the stripped text assembled by L1₀'s rules, when the annotations hold on
+the text (`check1`: units and labels) and the labels hold on the bytecode
+(`Labels.labelsOk`, the authority for labels, decision 23). -/
 def asm1 (t : Bytes) : Option Prog := do
   if CAP ≤ t.length then none else
   let ts ← lex t
   let forms ← read ts
   let p ← asmForms ts.length (forms.map strip)
-  if check1 ts.length forms then pure p else none
+  let e ← checkEnv ts.length forms
+  if Labels.labelsOk (sigsOf e) p then pure p else none
+
+/-- The declared signatures only, in word-index order, without typing any body. -/
+def checkTopSigs (e : TEnv) : SE → Option TEnv
+  | .list (.atom k :: .atom n :: .list ps :: o :: _) =>
+    if k = kWord ∨ k = kForward then do
+      let (pt, ot) ← sigOf ps o
+      match lookup n e.words with
+      | some _ => pure e
+      | none => pure { e with words := e.words ++ [(n, pt, ot)] }
+    else pure e
+  | _ => pure e
+
+/-- The bytecode label checker alone on a text: for comparing it with `check1`. -/
+def bytecodeLabelsOk (t : Bytes) : Option Bool := do
+  let ts ← lex t
+  let forms ← read ts
+  let p ← asmForms ts.length (forms.map strip)
+  let e ← (forms.foldlM (checkTopSigs) TEnv.empty)
+  pure (Labels.labelsOk (sigsOf e) p)
 
 end Sporos.Asm1
