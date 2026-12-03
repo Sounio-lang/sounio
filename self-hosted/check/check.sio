@@ -16041,6 +16041,8 @@ fn checker_check_call_shadow_forms_inplace(c: *mut Checker, e: Expr, direct_sig_
 // so its substitution temporaries no longer inflate the direct-sig frame
 // that stays live across the nested-call recursion.
 fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, direct_sig: FnSig) -> (Option<Box<FnParamList>>, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let saved_fn_sigs = S3B_FN_SIGS
+    S3B_FN_SIGS = (*c).fn_sigs as i64
     var effective_params = fn_param_list_clone(&direct_sig.params)
     var effective_return_type = direct_sig.return_type
     match call_expr_type_args(e) {
@@ -16081,6 +16083,7 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
             }
         }
     }
+    S3B_FN_SIGS = saved_fn_sigs
     (effective_params, effective_return_type)
 }
 
@@ -38554,6 +38557,49 @@ fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryL
 
 // substitute_type_param, then rebuild every monomorph whose recorded
 // arguments the substitution changes.
+// S3b: the checker's fn-signature table while a callee's type parameters are
+// substituted (set and restored by the call sites that substitute), so that a
+// function type `fn(T) -> T` gets its referenced signature rebuilt: TyFn
+// carries its parameters and return type behind fn_sig_id, which a name
+// substitution on the TypeEntry alone leaves untouched.
+var S3B_FN_SIGS: i64 = 0
+
+fn s3b_subst_fn_type_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
+    if S3B_FN_SIGS == 0 || ty.fn_sig_id < 0 {
+        return ty
+    }
+    let tbl = S3B_FN_SIGS as *mut FnSigTable
+    if ty.fn_sig_id >= (*tbl).count {
+        return ty
+    }
+    let sig = fn_sig_table_get(tbl, ty.fn_sig_id)
+    let new_params = s3b_subst_fn_params_inplace(st, fn_param_list_clone(&sig.params), tp_buf, type_entry_list_clone(&args))
+    let new_ret = s3b_subst_inplace(st, sig.return_type, tp_buf, args)
+    var changed = !types_equal(new_ret, sig.return_type)
+    let oh = fn_param_list_handle(fn_param_list_clone(&sig.params))
+    let nh = fn_param_list_handle(fn_param_list_clone(&new_params))
+    var i: i64 = 0
+    while i < sig.param_count {
+        if !types_equal(fn_param_list_handle_get(oh, i).ty, fn_param_list_handle_get(nh, i).ty) {
+            changed = true
+        }
+        i = i + 1
+    }
+    if !changed {
+        return ty
+    }
+    var ns = sig
+    ns.params = new_params
+    ns.return_type = new_ret
+    let id = fn_sig_table_add(tbl, ns)
+    if id < 0 {
+        return ty
+    }
+    var r = ty
+    r.fn_sig_id = id
+    r
+}
+
 fn s3b_subst_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
     if ty.kind == TypeKind::TyNamed {
         let op = s3b_origin_find(ty.name)
@@ -38578,6 +38624,9 @@ fn s3b_subst_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, 
             result.inner = Some(Box::new(new_inner))
         }
         None => {}
+    }
+    if ty.kind == TypeKind::TyFn && result.kind == TypeKind::TyFn {
+        result = s3b_subst_fn_type_inplace(st, result, tp_buf, args)
     }
     result
 }
@@ -38845,6 +38894,8 @@ fn s3b_bare_param_args(buf: TypeParamBuf) -> TypeEntryList with Mut, Panic, Div,
 fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, base_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let sig_id = s3b_instance_method_sig_id(c, base_ty, e.name)
     let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+    let saved_fn_sigs = S3B_FN_SIGS
+    S3B_FN_SIGS = (*c).fn_sigs as i64
     let names = s3b_impl_type_params(sig, empty_type_param_buf())
     let o = s3b_origin_find(base_ty.name) as *mut S3bOrigin
     var recv_args = TypeEntryList { head: ty_unknown(), tail: None }
@@ -38880,6 +38931,7 @@ fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, bas
         effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), all_names, type_entry_list_clone(&all_args))
         effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, all_names, all_args)
     }
+    S3B_FN_SIGS = saved_fn_sigs
     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
