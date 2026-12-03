@@ -38564,6 +38564,59 @@ fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryL
 // substitution on the TypeEntry alone leaves untouched.
 var S3B_FN_SIGS: i64 = 0
 
+// S3b: whether a substitution changed a type, structurally. types_equal
+// compares kind, name and the inner type but not tuple elements nor a function
+// type's signature id, so `fn() -> (T, T)` and `fn(fn(T) -> T) -> i64` looked
+// unchanged after T := i64 and kept the callee's rigid T.
+fn s3b_type_changed(a: TypeEntry, b: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    if !types_equal(a, b) || a.fn_sig_id != b.fn_sig_id {
+        return true
+    }
+    match a.inner {
+        Some(ai) => {
+            match b.inner {
+                Some(bi) => {
+                    if s3b_type_changed(*ai, *bi) {
+                        return true
+                    }
+                }
+                None => { return true }
+            }
+        }
+        None => {
+            match b.inner {
+                Some(_) => { return true }
+                None => {}
+            }
+        }
+    }
+    var ca = a.tuple_elems
+    var cb = b.tuple_elems
+    while true {
+        match ca {
+            None => {
+                match cb {
+                    Some(_) => { return true }
+                    None => { return false }
+                }
+            }
+            Some(na) => {
+                match cb {
+                    None => { return true }
+                    Some(nb) => {
+                        if s3b_type_changed((*na).head, (*nb).head) {
+                            return true
+                        }
+                        ca = (*na).tail
+                        cb = (*nb).tail
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn s3b_subst_fn_type_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, args: TypeEntryList) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
     if S3B_FN_SIGS == 0 || ty.fn_sig_id < 0 {
         return ty
@@ -38575,12 +38628,12 @@ fn s3b_subst_fn_type_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypePa
     let sig = fn_sig_table_get(tbl, ty.fn_sig_id)
     let new_params = s3b_subst_fn_params_inplace(st, fn_param_list_clone(&sig.params), tp_buf, type_entry_list_clone(&args))
     let new_ret = s3b_subst_inplace(st, sig.return_type, tp_buf, args)
-    var changed = !types_equal(new_ret, sig.return_type)
+    var changed = s3b_type_changed(new_ret, sig.return_type)
     let oh = fn_param_list_handle(fn_param_list_clone(&sig.params))
     let nh = fn_param_list_handle(fn_param_list_clone(&new_params))
     var i: i64 = 0
     while i < sig.param_count {
-        if !types_equal(fn_param_list_handle_get(oh, i).ty, fn_param_list_handle_get(nh, i).ty) {
+        if s3b_type_changed(fn_param_list_handle_get(oh, i).ty, fn_param_list_handle_get(nh, i).ty) {
             changed = true
         }
         i = i + 1
@@ -38622,6 +38675,12 @@ fn s3b_subst_inplace(st: *mut StructTable, ty: TypeEntry, tp_buf: TypeParamBuf, 
         Some(inner_ty) => {
             let new_inner = s3b_subst_inplace(st, *inner_ty, tp_buf, type_entry_list_clone(&args))
             result.inner = Some(Box::new(new_inner))
+        }
+        None => {}
+    }
+    match ty.tuple_elems {
+        Some(elems) => {
+            result.tuple_elems = Some(Box::new(s3b_subst_list_inplace(st, *elems, tp_buf, type_entry_list_clone(&args))))
         }
         None => {}
     }
