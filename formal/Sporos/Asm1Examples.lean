@@ -19,6 +19,21 @@ witness below:
 * W7. A loop keeping `x` measured (`(set x (add x 1))`) is accepted with result
   `measured`; a loop overwriting it with a literal (`(set x 3)`) is refused.
 * W8. A forward declaration with types and a definition without them: refused.
+
+Added with the bytecode label checker (decision 23), predicted before its first
+build (2026-12-03): W0–W8 still hold with `asm1` requiring `Labels.labelsOk`; and
+* W9. `Labels.labelsOk` alone on the bytecode agrees with the text checker on
+  every label witness (W1 accepted; W3, the W4, W5 and W7 refusals refused; their
+  positive controls accepted), and accepts the unit refusals of W2 and W6, whose
+  defect has no run-time counterpart.
+
+Added with the signature/word agreement (`Labels.sigOk`, review of #3800), predicted
+before its first build (2026-12-03): W0–W9 still hold; and
+* W10. On raw bytecode whose word 0 declares no parameters (so `ins` should be 1)
+  but has `ins = 0`, a call to it pops nothing at run time while the old checker
+  popped one value; the literal 7 then reaches a parameter declared `measured`.
+  `labelsOk` refuses it (`sigOk` fails). The aligned twin, word 0 with `ins = 1`,
+  is accepted: the call pops the 7 and the sensor reading reaches the parameter.
 -/
 import Sporos.Asm1
 -- Also imported so that lake builds the two example modules one after the other
@@ -83,6 +98,41 @@ theorem w7 :
   decide +kernel
 
 theorem w8 : no "(forward f ((x (u m 1))) 0) (word f (x) 0) (word main () 0)" = true := by
+  decide +kernel
+
+/-! W9: the bytecode label checker alone. -/
+
+def bc (s : String) : Option Bool := bytecodeLabelsOk (b s)
+
+theorem w9 :
+    bc "(word r () (((u) measured literal)) (add (sensor 0) 1)) (word main () 0 (drop (r)))" = some true ∧
+    bc "(word r () (((u) measured)) 7) (word main () 0)" = some false ∧
+    bc "(word r (c) (((u) measured)) (if c (sensor 0) 5)) (word main () 0)" = some false ∧
+    bc "(word r (c) (((u) measured)) (if c (sensor 0) (sensor 1))) (word main () 0)" = some true ∧
+    bc "(word f ((x (u) measured)) 0) (word main () 0 (f 5))" = some false ∧
+    bc "(word f ((x (u) measured)) 0) (word main () 0 (f (sensor 0)))" = some true ∧
+    bc "(word r () (((u) measured)) (local x) (set x (sensor 0)) (while (ltu x 10) (set x (add x 1))) x) (word main () 0)" = some true ∧
+    bc "(word r () (((u) measured)) (local x) (set x (sensor 0)) (while (ltu x 10) (set x 3)) x) (word main () 0)" = some false ∧
+    bc "(word speed ((d (u m 1)) (t (u s 1))) (((u m 1 s -1))) (add d t)) (word main () 0)" = some true ∧
+    bc "(data pos i64 1 (u m 1)) (word put ((x (u s 1))) 0 (st64 x pos)) (word main () 0)" = some true := by
+  decide +kernel
+
+/-! W10: signatures must agree with the words they describe. -/
+
+/-- The review's program: word 1 declares one `measured` parameter; word 0 declares
+none but takes no inputs at all. -/
+def abiProg (ins0 : Nat) (code0 : List Instr) : Prog :=
+  { words :=
+      [ ⟨ins0, 0, 0, code0, []⟩,
+        ⟨2, 0, 0, [.prim .drop, .prim .putn, .ret], []⟩,
+        ⟨1, 0, 0, [.lit 0, .prim .sensor, .lit 7, .call 0, .lit 0, .call 1, .lit 0, .prim .exit], []⟩ ],
+    data := [], main := 2 }
+
+def abiSigs : List Labels.Sig := [([], []), ([Labels.L_MEASURED], [])]
+
+theorem w10 :
+    Labels.labelsOk abiSigs (abiProg 0 [.ret]) = false ∧
+    Labels.labelsOk abiSigs (abiProg 1 [.prim .drop, .ret]) = true := by
   decide +kernel
 
 end Sporos.Asm1.Examples
