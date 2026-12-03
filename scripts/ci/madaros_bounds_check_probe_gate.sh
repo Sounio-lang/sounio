@@ -47,4 +47,16 @@ for flag in 1 0; do
   run "$WORK/in_bounds.$flag"
   [[ "$RC" -eq 0 && "$OUT" == "BOUNDS_IN_RANGE_OK" ]] || fail "in_bounds (probe=$flag): rc=$RC output=$(tr '\n' ' ' <<<"$OUT")"
 done
-echo "[madaros-bounds-probe] PASS: out-of-range local, parameter and struct-field indices exit 101; in-range code is unchanged"
+
+# Global arrays reached through a reference have no object header: the probe
+# must skip them, not read the previous global (false 101) or the gap below
+# BSS (SIGSEGV).
+for pair in global_first_by_ref:GLOBAL_FIRST_BY_REF_OK global_by_ref:GLOBAL_BY_REF_OK; do
+  name="${pair%%:*}"; want="${pair#*:}"
+  for flag in 1 0; do
+    build "$DIR/$name.sio" "$WORK/$name.$flag" "$flag"
+    run "$WORK/$name.$flag"
+    [[ "$RC" -eq 0 && "$OUT" == "$want" ]] || fail "$name (probe=$flag): rc=$RC output=$(tr '\n' ' ' <<<"$OUT")"
+  done
+done
+echo "[madaros-bounds-probe] PASS: out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged"
