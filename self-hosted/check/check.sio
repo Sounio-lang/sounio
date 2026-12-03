@@ -13557,14 +13557,16 @@ fn checker_check_method_call_with_base_ty_inplace(c: *mut Checker, e: Expr, base
     // holding `s: &S` writing `s.get()` is the ordinary shape for a function
     // that does not own its argument -- it used to fall through every branch
     // below and report E019 ("method calls are not supported for this type").
-    // Only TyNamed pointees are unwrapped: references to arrays, slices and
+    // Only TyNamed and TyParam pointees are unwrapped (a TyParam pointee is a
+    // function type parameter, whose methods come from its declared bounds):
+    // references to arrays, slices and
     // strings keep their existing paths, including len_method_supported, which
     // does its own unwrapping and never matches a TyNamed pointee anyway.
     if base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TyRefMut {
         match base_ty.inner {
             None => {}
             Some(inner_ty) => {
-                if (*inner_ty).kind == TypeKind::TyNamed {
+                if (*inner_ty).kind == TypeKind::TyNamed || (*inner_ty).kind == TypeKind::TyParam {
                     return checker_check_method_call_with_base_ty_inplace(c, e, *inner_ty)
                 }
             }
@@ -16059,15 +16061,15 @@ fn checker_check_call_direct_sig_generics_inplace(c: *mut Checker, e: Expr, dire
             }
         }
         None => {
-            // No turbofish: use the specializer's own inference (scalar literal
-            // arguments). It does not write what it infers into the AST, so the
-            // check lane must infer the same way; a call it cannot infer keeps the
+            // No turbofish: use the specializer's own inference rule (scalar
+            // literal arguments). It does not write what it infers into the AST,
+            // so the check lane must infer the same way; a call it cannot infer keeps the
             // callee's rigid type parameters, and the specializer refuses it too.
             let gnames = s3b_prefer_declared_type_params(direct_sig.type_params, empty_type_param_buf())
             if gnames.count > 0 {
-                match spec_infer_call_type_args(e) {
-                    Some(inferred_exprs) => {
-                        let inferred_args = checker_lower_type_expr_list_mut(c, *inferred_exprs)
+                match s3b_infer_scalar_args_inplace(c, e, fn_param_list_clone(&direct_sig.params), gnames) {
+                    Some(inferred_box) => {
+                        let inferred_args = *inferred_box
                         if type_entry_list_count_value(&inferred_args) == gnames.count {
                             effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, gnames, type_entry_list_clone(&inferred_args))
                             effective_return_type = s3b_subst_inplace((*c).structs, direct_sig.return_type, gnames, type_entry_list_clone(&inferred_args))
@@ -38703,6 +38705,130 @@ fn s3b_instance_method_sig_id(c: *mut Checker, base_ty: TypeEntry, name: Name) -
     s3b_find_template_method((*c).fn_sigs, (*o).tmpl_name, name)
 }
 
+// S3b: `first` followed by the names of `second` that `first` does not
+// already bind (a name in `first` shadows the same name in `second`).
+fn s3b_buf_concat_shadow(first: TypeParamBuf, second: TypeParamBuf) -> TypeParamBuf with Mut, Panic, Div {
+    var out = first
+    var j: i64 = 0
+    while j < second.count {
+        if !type_param_buf_has(first, second.names[j]) && out.count < 8 {
+            out.names[out.count] = second.names[j]
+            out.count = out.count + 1
+        }
+        j = j + 1
+    }
+    out
+}
+
+// S3b: the argument list aligned with s3b_buf_concat_shadow(first, second).
+fn s3b_args_concat_shadow(first: TypeParamBuf, first_args: TypeEntryList, second: TypeParamBuf, second_args: TypeEntryList) -> TypeEntryList with Mut, Panic, Div, Alloc {
+    var out = first_args
+    var count = first.count
+    var cur: Option<Box<TypeEntryList> > = Some(Box::new(second_args))
+    var j: i64 = 0
+    while j < second.count {
+        match cur {
+            None => { break }
+            Some(node) => {
+                if !type_param_buf_has(first, second.names[j]) && count < 8 {
+                    out = type_entry_list_append(out, TypeEntryList { head: (*node).head, tail: None })
+                    count = count + 1
+                }
+                cur = (*node).tail
+            }
+        }
+        j = j + 1
+    }
+    out
+}
+
+fn s3b_buf_index(buf: TypeParamBuf, name: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < buf.count {
+        if name_eq(buf.names[i], name) {
+            return i
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// S3b: the specializer's inference rule for a call without a turbofish (a
+// callee parameter declared as a bare type parameter takes the type of a
+// scalar literal argument; disagreeing literals infer nothing; at most four
+// parameters), applied to the signature the checker has already resolved.
+// Resolving the callee again through the specializer's tables would depend on
+// its module cursor, which the check lane does not drive (a qualified callee
+// imported only by the module being checked was not found).
+fn s3b_infer_scalar_args_inplace(c: *mut Checker, e: Expr, params: Option<Box<FnParamList> >, gnames: TypeParamBuf) -> Option<Box<TypeEntryList> > with Mut, Panic, Div, Alloc, IO {
+    if gnames.count <= 0 || gnames.count > 4 {
+        return None
+    }
+    var f0 = false
+    var f1 = false
+    var f2 = false
+    var f3 = false
+    var t0 = ty_unknown()
+    var t1 = ty_unknown()
+    var t2 = ty_unknown()
+    var t3 = ty_unknown()
+    var p = params
+    var a = e.args
+    while true {
+        match p {
+            None => { break }
+            Some(pn) => {
+                match a {
+                    None => { break }
+                    Some(an) => {
+                        let formal = (*pn).head.ty
+                        if formal.kind == TypeKind::TyParam || formal.kind == TypeKind::TyNamed {
+                            let idx = s3b_buf_index(gnames, formal.name)
+                            if idx >= 0 {
+                                let actual = spec_literal_scalar_type(&(*an).head)
+                                if spec_type_arg_is_scalar(actual) {
+                                    let ty = checker_lower_type_expr_mut(c, actual)
+                                    if idx == 0 {
+                                        if f0 && !types_equal(t0, ty) { return None }
+                                        f0 = true
+                                        t0 = ty
+                                    }
+                                    if idx == 1 {
+                                        if f1 && !types_equal(t1, ty) { return None }
+                                        f1 = true
+                                        t1 = ty
+                                    }
+                                    if idx == 2 {
+                                        if f2 && !types_equal(t2, ty) { return None }
+                                        f2 = true
+                                        t2 = ty
+                                    }
+                                    if idx == 3 {
+                                        if f3 && !types_equal(t3, ty) { return None }
+                                        f3 = true
+                                        t3 = ty
+                                    }
+                                }
+                            }
+                        }
+                        a = (*an).tail
+                    }
+                }
+                p = (*pn).tail
+            }
+        }
+    }
+    let n = gnames.count
+    if !f0 || (n > 1 && !f1) || (n > 2 && !f2) || (n > 3 && !f3) {
+        return None
+    }
+    var out = TypeEntryList { head: t0, tail: None }
+    if n > 1 { out = type_entry_list_append(out, TypeEntryList { head: t1, tail: None }) }
+    if n > 2 { out = type_entry_list_append(out, TypeEntryList { head: t2, tail: None }) }
+    if n > 3 { out = type_entry_list_append(out, TypeEntryList { head: t3, tail: None }) }
+    Some(Box::new(out))
+}
+
 // S3b: the declared type params of a callee, as bare names in declaration
 // order: the typing a call without a turbofish keeps (the specializer infers
 // its arguments but does not write them into the AST).
@@ -38744,8 +38870,15 @@ fn s3b_check_template_instance_method_call_inplace(c: *mut Checker, e: Expr, bas
             }
             None => {}
         }
-        effective_params = s3b_subst_fn_params_inplace((*c).structs, effective_params, mnames, type_entry_list_clone(&margs))
-        effective_return_type = s3b_subst_inplace((*c).structs, effective_return_type, mnames, margs)
+        // One simultaneous substitution over the impl's and the method's own
+        // parameters. Substituting the receiver first and the method second, by
+        // name, captures a caller parameter that the receiver brought in under
+        // the name of a method parameter. The method's own names come first, so
+        // they shadow an impl parameter of the same name.
+        let all_names = s3b_buf_concat_shadow(mnames, names)
+        let all_args = s3b_args_concat_shadow(mnames, margs, names, type_entry_list_clone(&recv_args))
+        effective_params = s3b_subst_fn_params_inplace((*c).structs, fn_param_list_clone(&sig.params), all_names, type_entry_list_clone(&all_args))
+        effective_return_type = s3b_subst_inplace((*c).structs, sig.return_type, all_names, all_args)
     }
     checker_check_call_args_inplace(c, expr_list_handle(e.args), fn_param_list_handle(effective_params), sig.param_count, e.span, 0 - 1)
     checker_check_callee_effects_named_inplace(c, e.span, sig.effects, sig.effect_count, sig.name)
