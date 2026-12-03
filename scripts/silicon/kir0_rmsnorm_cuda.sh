@@ -103,7 +103,9 @@ rc=0
 rec "r-run-rc\$rc"
 while read -r l; do rec "r-run-\$(echo "\$l" | tr -c 'A-Za-z0-9_.:=-' '_' | cut -c1-110)"; done < <(tail -n 4 run.log)
 rec "r-sha-gpu-\$(sha256sum gpu.txt | cut -c1-16)"
+p2=0
 if cmp -s gpu.txt ref.txt; then
+  p2=1
   rec "r-p2-identical"
 else
   tok() { awk '/^case/ { c = \$2; k = 0; next } { for (i = 1; i <= NF; i++) print c, k++, \$i }' "\$1"; }
@@ -113,7 +115,9 @@ else
   awk '\$3 != \$6 || \$1 != \$4 { print "case" \$1 "-el" \$2 "-gpu" \$3 "-ref" \$6 }' pairs.txt | head -5 | while read -r l; do rec "r-p2-first-\$l"; done
 fi
 rec "r-done"
-exit 0
+# the job succeeds only if the runner exited 0 and the output equals the reference
+if [[ \$rc -eq 0 && \$p2 -eq 1 ]]; then exit 0; fi
+exit 1
 __PAYLOAD__
 EOF
 tar -C "$W/p" -cz module.ptx cuda_rmsnorm_runner rmsnorm_cases | base64 -w 120
