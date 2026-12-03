@@ -132,6 +132,10 @@ mutant store-literal      's/simt.store out \[row,i\] %o/simt.store out [row,i] 
 mutant reduce-load-token  's/%xv f32 = simt.load/%xv f32 := simt.load/'
 mutant sqrt-operand-live  's/%inv f32 = det.div<f32> 0x3f800000 %r/%inv f32 = det.div<f32> %a %r/'
 mutant reduce-delimiter   's/block_reduce<canonical32>/block_reduce<canonical32!/'
+mutant name-byte-ff      's/kernel rmsnorm /kernel rmsnorm\xff /'
+mutant name-utf8-accent  's/kernel rmsnorm /kernel rmsnorm\xc3\xa9 /'
+mutant bom               's/\Akir/\xef\xbb\xbfkir/'
+mutant control-byte      's/param ng u64/param ng\x01 u64/'
 # 3 header lines + 509 order lines = the 512-line table, and no kernel
 mutant no-kernel-512      's/(order canonical32 = [^\n]*\n).*\z/$1 x 509/se'
 

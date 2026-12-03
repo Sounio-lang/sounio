@@ -14,7 +14,10 @@ Before the format is frozen, each of those gets a stub that the parser must acce
 A file is valid only in canonical form, so the sha256 of the file is the identity of the kernel that
 receipts and proofs cite (no separate pretty-printer, no normalisation step):
 
-- UTF-8 without BOM, LF line ends, final LF, no blank lines, no tabs, no trailing spaces.
+- Printable ASCII only (bytes 0x20-0x7E) plus LF: no BOM, no other control byte, no byte above 0x7E.
+  UTF-8 beyond ASCII is refused because Unicode admits several spellings of one name
+  (normalisation forms, confusables), and the sha256 of the text must name exactly one kernel.
+- LF line ends, final LF, no blank lines, no tabs, no trailing spaces.
 - Tokens are separated by exactly one space.
 - Indentation is two spaces per open `{`; a line that closes a block is `}` alone at the outer depth.
 - No comments.
