@@ -15,7 +15,7 @@ const JOBS=[
   hash:'d9aa6621650ad650009dd3464ebe580f9dff350103c3f8e6e5fe42cb54c721d8'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
-  hash:'5a42b7a0a599bfdc698c9e5ab9278bfd89aed202ab1e68fa3d06928182d59ed6'},
+  hash:'adb56be0c256d8435914cbd47dce4ed8b08e3623205a9e08dd66f019086787aa'},
 ];
 function checkJob(w,j) {
  const start=w.indexOf('  '+j.id+':\n'),end=w.indexOf(j.next,start);
@@ -67,6 +67,8 @@ if(process.argv.includes('--selftest')) {
   s=>s.replace('run: bash bootstrap/model/x86dec_fuzz_gate.sh 5000 100000 1','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/tmr_fault_gate.sh 20000 1','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/spr1_check_gate.sh 2000 0','run: echo skipped'),
+  s=>s.replace('          sh bootstrap/model/l1_0_diff.sh 1 400 1500\n','          true\n'),
+  s=>s.replace('          sh bootstrap/model/l1_0_diff.sh --selftest\n','          true\n'),
   s=>s.replace('run: bash bootstrap/model/x86uni_diff_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/x86vm_diff_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/aarch64_phys_gate.sh --selftest','run: echo skipped'),
