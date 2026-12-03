@@ -16,6 +16,9 @@ lean_lib «SounioTyping» where
 lean_lib «SounioUnits» where
 
 @[default_target]
+lean_lib «SounioMeaningfulOrdinal» where
+
+@[default_target]
 lean_lib «SounioRowPoly» where
 
 @[default_target]
