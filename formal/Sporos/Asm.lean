@@ -617,11 +617,39 @@ def LOCALS_CAP : Nat := 2 ^ 10
 def CODE_CAP : Nat := 2 ^ 20
 def OUT_CAP : Nat := 2 ^ 26
 
+/-- The length of `Instr.enc`, `Word.enc` and `Prog.enc`, without building the bytes. -/
+def instrLen : Instr → Nat
+  | .prim _ | .tor | .fromr | .rfetch | .ret => 1
+  | .lit _ => 9
+  | _ => 5
+
+def wordLen (w : Word) : Nat := 20 + (w.code.map instrLen).sum + 12 * w.ann.length
+
+def progLen (p : Prog) : Nat :=
+  16 + (p.data.map (fun d => 4 + d.length)).sum + (p.words.map wordLen).sum
+
+theorem instrLen_eq (i : Instr) : instrLen i = i.enc.length := by
+  cases i <;> simp [instrLen, Instr.enc, leBytes]
+
+theorem wordLen_eq (w : Word) : wordLen w = w.enc.length := by
+  simp only [wordLen, Word.enc, List.length_append, List.length_flatMap, leBytes, List.length_map,
+    List.length_range]
+  rw [show w.code.map instrLen = w.code.map (fun i => i.enc.length) from
+    List.map_congr_left (fun i _ => instrLen_eq i)]
+  simp [List.map_const', List.sum_replicate_nat]
+  omega
+
+theorem progLen_eq (p : Prog) : progLen p = p.enc.length := by
+  simp only [progLen, Prog.enc, List.length_append, List.length_flatMap, leBytes, List.length_map,
+    List.length_range, List.length_cons, List.length_nil]
+  rw [show p.words.map wordLen = p.words.map (fun w => w.enc.length) from
+    List.map_congr_left (fun w _ => wordLen_eq w)]
+
 def limitsOk (e : Env) (p : Prog) : Bool :=
   decide (p.words.length < WORDS_CAP) &&
   decide (e.wdata.length + e.rdata.length < ITEMS_CAP) &&
   p.words.all (fun w => decide (w.locals ≤ LOCALS_CAP ∧ w.code.length < CODE_CAP ∧ w.ann.length < CODE_CAP)) &&
-  decide (p.enc.length < OUT_CAP)
+  decide (progLen p < OUT_CAP)
 
 /-! ## The assembler -/
 

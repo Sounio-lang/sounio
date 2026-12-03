@@ -316,6 +316,28 @@ void fixed() {
   }
 }
 
+// texts at the capacities of locals per word (1024 with the base) and
+// instructions per word (fewer than 2^20)
+void caps() {
+  for (int n : {1023, 1024}) {
+    std::string s = "(word main () 0 (local";
+    for (int i = 0; i < n; ++i) s += " x" + std::to_string(i);
+    emit(s + "))");
+  }
+  // (word f (x) 0 ...): prologue 2, each `1 (drop)` 2, `ret` 1 -> 2k + 3
+  // (word main () 0 ...): prologue 1, `ret` 1 -> 2k + 2
+  for (int code : {(1 << 20) - 1, 1 << 20}) {
+    bool odd = code % 2 == 1;
+    int k = odd ? (code - 3) / 2 : (code - 2) / 2;
+    std::string s = odd ? "(word f (x) 0" : "(word main () 0";
+    s.reserve(static_cast<std::size_t>(k) * 9 + 64);
+    for (int i = 0; i < k; ++i) s += " 1 (drop)";
+    s += ")";
+    if (odd) s += " (word main () 0 (f 1))";
+    emit(s);
+  }
+}
+
 void primitives() {
   for (const char* p : kPrims)
     for (int push = 0; push <= 4; ++push)
@@ -341,6 +363,7 @@ int main(int argc, char** argv) {
   int nGen = std::stoi(argv[3]);
   int nMut = std::stoi(argv[4]);
   fixed();
+  caps();
   primitives();
   std::vector<std::string> pool;
   for (int i = 0; i < nGen; ++i) {
