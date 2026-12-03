@@ -59,23 +59,31 @@ function expectedCardHrefs(sections, extras, locale) {
   return hrefs;
 }
 
-function stripNonMarkup(html) {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
-}
-
-/** Raw markup, not the HTML parser: a parser would close the outer <a> and hide the nest. */
+/**
+ * Raw markup, not the HTML parser: a parser would close the outer anchor and hide the nest.
+ * Comments and raw text elements are skipped by the tag walk. Nothing is rewritten.
+ */
 export function nestedAnchorTags(html) {
-  const source = stripNonMarkup(html);
-  const re = /<\/?a\b[^>]*>/gi;
+  const re = /<!--[\s\S]*?-->|<\/?([A-Za-z][\w:-]*)\b[^>]*>/g;
+  let inRaw = null;
   let depth = 0;
   const nested = [];
   let match;
-  while ((match = re.exec(source)) !== null) {
+  while ((match = re.exec(html)) !== null) {
     const tag = match[0];
-    if (/^<\/a/i.test(tag)) {
+    if (tag.startsWith('<!--')) continue;
+    const name = match[1].toLowerCase();
+    const closing = tag.startsWith('</');
+    if (inRaw) {
+      if (closing && name === inRaw) inRaw = null;
+      continue;
+    }
+    if (!closing && (name === 'script' || name === 'style')) {
+      inRaw = name;
+      continue;
+    }
+    if (name !== 'a') continue;
+    if (closing) {
       depth = Math.max(0, depth - 1);
       continue;
     }
@@ -110,6 +118,8 @@ function assertDetector() {
   if (clean.length !== 0) throw new Error(`nested-anchor detector flagged a flat card: ${JSON.stringify(clean)}`);
   const commented = nestedAnchorTags('<!-- <a href="/a"><a href="/b"> --> <a href="/c">C</a>');
   if (commented.length !== 0) throw new Error('nested-anchor detector read an HTML comment as markup');
+  const inScript = nestedAnchorTags('<script>var s = "<a href=\\"/nested\\">";</script ><a href="/ok">ok</a>');
+  if (inScript.length !== 0) throw new Error(`nested-anchor detector read an anchor inside a script: ${JSON.stringify(inScript)}`);
 }
 
 function hubFile(locale) {
