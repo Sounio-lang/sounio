@@ -115,9 +115,13 @@ inductive SE where
   | list (xs : List SE)
 deriving Repr
 
-/-- A stack of open lists, each kept in reverse; the bottom one is the file. -/
+/-- Lists nest at most this deep. -/
+def DEPTH_CAP : Nat := 2 ^ 10
+
+/-- A stack of open lists, each kept in reverse; the bottom one is the file, so a
+stack of length `n` has `n - 1` lists open. -/
 def readStep (st : List (List SE)) : Tok → Option (List (List SE))
-  | .lp => some ([] :: st)
+  | .lp => if DEPTH_CAP < st.length then none else some ([] :: st)
   | .rp =>
     match st with
     | cur :: par :: rest => some ((SE.list cur.reverse :: par) :: rest)
@@ -599,6 +603,26 @@ def progFits (p : Prog) : Bool :=
   decide (p.main < U32 ∧ p.words.length < U32 ∧ p.data.length < U32) &&
     p.data.all (fun d => decide (d.length < U32)) && p.words.all wordFits
 
+/-! ## Capacities
+
+Fixed capacities let the L1₀ bytecode allocate every buffer once, at start, so
+its proof never reasons about allocation (the decision of 2026-11-22 for L1). A
+text beyond any of them is refused here, and so by L1₀. The nesting depth is
+bounded in `readStep` (`DEPTH_CAP`). Each bound is far above what the L1 and L2
+texts need. -/
+
+def WORDS_CAP : Nat := 2 ^ 16
+def ITEMS_CAP : Nat := 2 ^ 16
+def LOCALS_CAP : Nat := 2 ^ 10
+def CODE_CAP : Nat := 2 ^ 20
+def OUT_CAP : Nat := 2 ^ 26
+
+def limitsOk (e : Env) (p : Prog) : Bool :=
+  decide (p.words.length < WORDS_CAP) &&
+  decide (e.wdata.length + e.rdata.length < ITEMS_CAP) &&
+  p.words.all (fun w => decide (w.locals ≤ LOCALS_CAP ∧ w.code.length < CODE_CAP ∧ w.ann.length < CODE_CAP)) &&
+  decide (p.enc.length < OUT_CAP)
+
 /-! ## The assembler -/
 
 /-- The program a text denotes, or `none` when L1₀ must refuse it. -/
@@ -612,7 +636,7 @@ def asm (t : Bytes) : Option Prog := do
   if mw.ins = 1 ∧ mw.outs = 0 then
     let entry : Word := ⟨0, 0, 0, [.lit e.arena, .prim .alloc, .call mi, .ret], []⟩
     let p : Prog := ⟨ws ++ [entry], e.data, ws.length⟩
-    if progFits p then pure p else none
+    if progFits p ∧ limitsOk e p then pure p else none
   else none
 
 /-! ## Sanity of the constants -/

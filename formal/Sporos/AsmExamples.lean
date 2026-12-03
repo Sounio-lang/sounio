@@ -137,4 +137,12 @@ theorem examples_fit :
       (fun s => ((asm (b s)).map progFits) == some true) = true := by
   decide +kernel
 
+/-! Nesting depth. Predicted before the build of 2026-12-03: `read` accepts 1024
+nested lists and refuses 1025. -/
+
+theorem depth_boundary :
+    (read (List.replicate 1024 Tok.lp ++ List.replicate 1024 Tok.rp)).isSome = true ∧
+    (read (List.replicate 1025 Tok.lp ++ List.replicate 1025 Tok.rp)).isNone = true := by
+  decide +kernel
+
 end Sporos.Asm.Examples
