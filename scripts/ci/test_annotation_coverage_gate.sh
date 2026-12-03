@@ -54,7 +54,10 @@ scan_dir() {
   local dir="$1" fail=0 f
   shopt -s nullglob
   for f in "$dir"/*.sio; do
-    if ! head -n "$HEADER_LINES" "$f" | grep -qE "$ANNOT_RE"; then
+    # no -q: grep -q exits at the first match, head then dies of SIGPIPE while writing a long
+    # header (tests/run-pass/builtin_trig_double_precision.sio: 74,970 bytes in 20 lines), and
+    # under pipefail the file was reported as unannotated about 3% of the time.
+    if ! head -n "$HEADER_LINES" "$f" | grep -E "$ANNOT_RE" >/dev/null; then
       echo "$f: no //@ annotation in the first $HEADER_LINES lines." >&2
       echo "  The suite will skip this file and report it as \"no-annotation\"," >&2
       echo "  so it looks like coverage and runs nothing. Add the mode it needs" >&2
@@ -143,6 +146,21 @@ selftest() {
   fi
   rm -f "$tmp/bare.sio" "$tmp/bare_crlf.sio"
 
+  # 7. a long header must not turn a valid file into a refusal. Measured
+  #    2026-12-03: with `head | grep -q` under pipefail, grep exits at the first
+  #    match, head dies of SIGPIPE writing the rest, and a correctly annotated
+  #    file was reported as unannotated (CI run 47220699454, core-b). A header
+  #    far larger than a pipe buffer makes that race certain rather than rare.
+  { printf '//@ run-pass\n'; for _ in $(seq 1 19); do printf '// %065536d\n' 0; done; printf 'fn main() -> i64 { 0 }\n'; } > "$tmp/long_header.sio"
+  local k
+  for k in 1 2 3; do
+    if ! scan_dir "$tmp" 2>/dev/null; then
+      echo "selftest FAILED: an annotated file with a long header was refused" >&2
+      return 1
+    fi
+  done
+  rm -f "$tmp/long_header.sio"
+
   # 6. null control -- an empty directory must pass, so the refusals above are
   #    attributable to the files rather than to scan_dir failing generically
   if ! scan_dir "$tmp" 2>/dev/null || ! scan_late "$tmp" 2>/dev/null; then
@@ -150,7 +168,7 @@ selftest() {
     return 1
   fi
 
-  echo "test annotation selftest passed (3 refusals + 7 accepted forms + null control)."
+  echo "test annotation selftest passed (3 refusals + 8 accepted forms + null control)."
 }
 
 selftest
