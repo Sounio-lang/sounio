@@ -85,10 +85,11 @@ cat <<EOF
 set -uo pipefail
 SELF="\$0"
 JOB="\${SLURM_JOB_ID:-manual}"
-WORK="/tmp/kir0-rmsnorm-\$JOB"
 rec() { srun --ntasks=1 --cpus-per-task=1 --mem=0 --job-name="\$1" true < /dev/null > /dev/null 2>&1 || true; }
 die() { rec "r-abort-\$(echo "\$*" | tr -c 'A-Za-z0-9_.-' '_' | cut -c1-60)"; exit 2; }
-mkdir -p "\$WORK" && cd "\$WORK" || die mkdir
+# a private directory created atomically: a predictable /tmp path could be pre-created
+# (or be a symlink) by another user of the node, who could then swap the executables
+WORK="\$(mktemp -d "/tmp/kir0-rmsnorm-\$JOB.XXXXXXXX")" && cd "\$WORK" || die mktemp
 rec "r-node-\$(hostname | cut -c1-30)"
 awk 'f { print } /^__PAYLOAD__\$/ { f = 1 }' "\$SELF" | base64 -d | tar -xz || die payload
 [[ "\$(sha256sum words.txt | cut -c1-64)" == "$S_W" ]] || die sha-words

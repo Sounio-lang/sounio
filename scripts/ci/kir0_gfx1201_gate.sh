@@ -131,6 +131,9 @@ mutant sqrt-param         's/det.sqrt<f32> %a/det.sqrt<f32> eps/'
 mutant store-literal      's/simt.store out \[row,i\] %o/simt.store out [row,i] 0x3f800000/'
 mutant reduce-load-token  's/%xv f32 = simt.load/%xv f32 := simt.load/'
 mutant sqrt-operand-live  's/%inv f32 = det.div<f32> 0x3f800000 %r/%inv f32 = det.div<f32> %a %r/'
+mutant reduce-delimiter   's/block_reduce<canonical32>/block_reduce<canonical32!/'
+# 3 header lines + 509 order lines = the 512-line table, and no kernel
+mutant no-kernel-512      's/(order canonical32 = [^\n]*\n).*\z/$1 x 509/se'
 
 if (( selftest )); then
   if (( fail )); then echo "PASS (selftest): the butterfly mutant of the lowering is caught"; exit 0; fi
