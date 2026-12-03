@@ -14,6 +14,7 @@ COMMIT="${1:?commit}"
 SM="${2:?sm}"
 GRES="${3:?gres}"
 SEED="${4:-20261202}"
+PREDICTED=0; [[ "$SEED" == 20261202 ]] && PREDICTED=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$COMMIT" ]] || fail "checkout is not $COMMIT"
@@ -83,7 +84,7 @@ cat <<EOF
 #  (count != 734 while P2 still holds); a JIT difference between drivers (none expected
 #  for .rn ops).
 #
-# Results as Slurm step names: r-node-*, r-run-rc*, r-run-*, r-p2-*, r-sha-*, r-done.
+# Results as Slurm step names: r-node-*, r-sha-*, r-run-rc*, r-run-*, r-p2-*, r-pred-*, r-done.
 set -uo pipefail
 SELF="\$0"
 JOB="\${SLURM_JOB_ID:-manual}"
@@ -97,12 +98,13 @@ awk 'f { print } /^__PAYLOAD__\$/ { f = 1 }' "\$SELF" | base64 -d | tar -xz || d
 [[ "\$(sha256sum rmsnorm_cases | cut -c1-64)" == "$S_C" ]] || die sha-cases
 ./rmsnorm_cases gen $SEED > cases.txt || die gen
 ./rmsnorm_cases ref cases.txt > ref.txt || die ref
-rec "r-sha-cases-\$(sha256sum cases.txt | cut -c1-16)-ref-\$(sha256sum ref.txt | cut -c1-16)"
+rec "r-sha-cases-\$(sha256sum cases.txt | cut -c1-64)"
+rec "r-sha-ref-\$(sha256sum ref.txt | cut -c1-64)"
 rc=0
 ./cuda_rmsnorm_runner module.ptx $SM cases.txt > gpu.txt 2> run.log || rc=\$?
 rec "r-run-rc\$rc"
 while read -r l; do rec "r-run-\$(echo "\$l" | tr -c 'A-Za-z0-9_.:=-' '_' | cut -c1-110)"; done < <(tail -n 4 run.log)
-rec "r-sha-gpu-\$(sha256sum gpu.txt | cut -c1-16)"
+rec "r-sha-gpu-\$(sha256sum gpu.txt | cut -c1-64)"
 p2=0
 if cmp -s gpu.txt ref.txt; then
   p2=1
@@ -113,6 +115,21 @@ else
   n=\$(awk '\$3 != \$6 || \$1 != \$4 { n++ } END { print n + 0 }' pairs.txt)
   rec "r-p2-mismatch-elements-\$n-of-\$(wc -l < pairs.txt)"
   awk '\$3 != \$6 || \$1 != \$4 { print "case" \$1 "-el" \$2 "-gpu" \$3 "-ref" \$6 }' pairs.txt | head -5 | while read -r l; do rec "r-p2-first-\$l"; done
+fi
+# Component verdicts of P1/P2. The counts are predicted only for the default seed; they are
+# recorded, not gated: success stays rc 0 and cmp-identical (normalised equality). Raw bit
+# identity holds everywhere except the NaN elements counted by nan_canonicalised.
+cnt() { sed -n "s/.* \$1 \\([0-9]*\\).*/\\1/p" run.log | tail -n 1; }
+verdict() { if [[ "\$1" == "\$2" ]]; then echo held; else echo failed; fi; }
+if [[ $PREDICTED -eq 1 ]]; then
+  for kv in launches:174 host_refused:3 differ:0 untouched:3542 nan_canonicalised:734; do
+    k=\${kv%%:*}; want=\${kv#*:}; got=\$(cnt \$k)
+    rec "r-pred-\$k-want\$want-got\${got:-none}-\$(verdict "\$got" "\$want")"
+  done
+  rec "r-pred-ref-sha-\$(verdict "\$(sha256sum ref.txt | cut -c1-64)" 6ca8244bbb77942d40e472556cf76b71e46ec335ff8db97d4fa83181ba126429)"
+  rec "r-pred-p2-identical-\$(verdict \$p2 1)"
+else
+  rec "r-pred-none-seed-$SEED"
 fi
 rec "r-done"
 # the job succeeds only if the runner exited 0 and the output equals the reference
