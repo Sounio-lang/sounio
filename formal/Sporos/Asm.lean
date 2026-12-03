@@ -29,14 +29,17 @@ and the forms of a word body:
     (set LOCAL FORM*)       `locset`
     (pick N) (tor FORM*) (fromr) (rfetch)
     (PRIM FORM*)            the forms, then the primitive (`Prim` names)
-    (WORD FORM*)            the arena base, the forms, then `call`
+    (WORD FORM*)            the forms, the arena base, then `call`
 
 A form leaves values on the data stack; L1₀ counts the heights and writes the
 annotations the checker requires, so a counting error can only make
-`checkProg` refuse. Writable data live in one arena whose base is a hidden first
-parameter of every word (local 0), allocated by an entry word that L1₀ appends
-after the user's words and makes `Prog.main`; it calls the user's `main`, which
-must be `(word main () 0 …)`.
+`checkProg` refuse. Writable data live in one arena whose base is a hidden
+parameter of every word, stored in local 0, allocated by an entry word that L1₀
+appends after the user's words and makes `Prog.main`; it calls the user's
+`main`, which must be `(word main () 0 …)`. A call pushes the base on top of the
+arguments, after they are evaluated, and the callee's prologue stores it first:
+the explicit inputs are always the values the program itself left on the stack,
+however they got there, and no argument form can see the base.
 -/
 import Sporos.Check
 import Sporos.Bytecode
@@ -444,9 +447,12 @@ def cForm (cx : Ctx) : Nat → Nat → Height → SE → Option Out
       | none =>
         match cx.env.word? k with
         | some (i, w) => do
-          let os ← cSeq cx f (pos + 1) ⟨h.d + 1, h.a⟩ args
-          let o ← emit1 os (.call i) w.ins fun hs => some ⟨hs.d - w.ins + w.outs, hs.a⟩
-          pure ⟨.locget 0 :: o.code, o.h, o.ann⟩
+          let os ← cSeq cx f pos h args
+          let hs ← os.h
+          let hb : Height := ⟨hs.d + 1, hs.a⟩
+          if w.ins ≤ hb.d then
+            pure ⟨os.code ++ [.locget 0, .call i], some ⟨hb.d - w.ins + w.outs, hb.a⟩, os.ann⟩
+          else none
         | none => none
   | _ + 1, _, _, .list (_ :: _) => none
 
@@ -557,7 +563,9 @@ def topForm (fuel : Nat) (e : Env) : SE → Option Env
           let tail ← match ob.h with
             | some h => if h = ⟨outs, 0⟩ then some [Instr.ret] else none
             | none => some []
-          let prologue := (List.range ins).reverse.map Instr.locset
+          -- the base arrives on top: store it in local 0, then the explicit
+          -- inputs, last first, in locals `pn.length` down to 1
+          let prologue := Instr.locset 0 :: (List.range' 1 pn.length).reverse.map Instr.locset
           let wd : Word := ⟨ins, outs, locs.length + 1, prologue ++ ob.code ++ tail, ob.ann⟩
           pure { e1 with words := e1.words.set i { name := n, ins := ins, outs := outs, body := some wd } }
         else none

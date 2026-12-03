@@ -88,9 +88,26 @@ def refused : List String :=
     "(word main () 0 (ret) (putb 1))",                   -- code after `ret`
     "(word main () 0 (local x x))",                      -- duplicate local
     "(word main () 1 7)",                                -- main returns a value
-    "(word f () 0) (word f () 0) (word main () 0)" ]     -- defined twice
+    "(word f () 0) (word f () 0) (word main () 0)",      -- defined twice
+    "(word f (x) 0) (word main () 0 (f (dup)))" ]        -- an argument may not see the base
 
 theorem refused_all : refused.all (fun s => (asm (b s)).isNone) = true := by decide
+
+/-! Arguments already on the stack (review of #3795). Predicted before the build
+of 2026-12-03: `implicitArg` prints `A`, `mixedArgs` prints `BC`, and `(f (dup))`
+on an empty stack is refused (in `refused`). Before the fix the base was pushed
+below the arguments, so `65 (f)` bound `x` to the base and printed NUL (traced in
+the old code, not run). -/
+
+def implicitArg : String := "(word f (x) 0 (putb x)) (word main () 0 65 (f))"
+
+theorem implicitArg_runs : (asm (b implicitArg)).bind (fun p => runOut p [] 500) = some (0, b "A") := by
+  decide +kernel
+
+def mixedArgs : String := "(word g (a b) 0 (putb a) (putb b)) (word main () 0 66 (g 67))"
+
+theorem mixedArgs_runs : (asm (b mixedArgs)).bind (fun p => runOut p [] 500) = some (0, b "BC") := by
+  decide +kernel
 
 def accepted : List String :=
   [ "(word main () 0 (drop 18446744073709551615))",
