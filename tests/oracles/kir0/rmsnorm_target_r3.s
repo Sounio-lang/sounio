@@ -1,15 +1,19 @@
-// rmsnorm_target_r2.s -- gfx1201 program for cuda_rmsnorm (block 32, wave32), written by hand
+// rmsnorm_target_r3.s -- gfx1201 program for cuda_rmsnorm (block 32, wave32), written by hand
 // from the PTX kernel (stdlib/llm/ptx_kernels_sm80.sio on feat/llm-backend-v2) before the kir
 // lowering existed: independent twin of self-hosted/gpu/kir/kir0_gfx1201.sio on rmsnorm.kir.
-// kernarg (64 B): x w out ng dim eps bf16 dmy, each u64. s[0:1] kernarg ptr, s2 workgroup id x, v0 tid.
+// kernarg (64 B): x w out ng dim eps bf16 dmy, each u64. s[0:1] kernarg ptr, ttmp9 workgroup id x, v0 tid.
 // div/sqrt: the sequences llc 19 emits for gfx1201 fdiv/sqrt under f32 flush.
 // r1 (2026-12-02): NaN canonicalisation to 0x7FC00000 before each store (the det@0 contract
 // chosen after review); nothing else changed. The ng/dim high-word exits are the kir
 // `requires ... < 0x100000000`.
 // r2 (2026-12-02, review of #3793): `requires dim < 0x40000000` (32-bit byte offsets and the
 // index increment cannot wrap below 2^30), so dim also exits when its low word is >= 2^30.
+// r3 (2026-12-03, silicon jobs 34064 and 34066): the workgroup id is ttmp9, not s2. On gfx12
+// the ids are architected (TTMP9 = X; LLVM 19 reads ttmp9 for llvm.amdgcn.workgroup.id.x);
+// s2 held no row index, every row exited before the map and nothing was written. r1 and r2
+// shared the error with the lowering: the twin was written from the same wrong assumption.
 // Assembled by: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj; .text as
-// little-endian dwords = rmsnorm_target_r2.words (LLVM 19.1.7 and 20.1.2 agree).
+// little-endian dwords = rmsnorm_target_r3.words (LLVM 19.1.7 and 20.1.2 agree).
 	s_load_b512 s[4:19], s[0:1], 0x0
 	s_wait_kmcnt 0x0
 	s_cmp_lg_u32 s11, 0
@@ -18,12 +22,12 @@
 	s_cbranch_scc1 .Lexit
 	s_cmp_ge_u32 s12, 0x40000000
 	s_cbranch_scc1 .Lexit
-	s_cmp_ge_u32 s2, s10
+	s_cmp_ge_u32 ttmp9, s10
 	s_cbranch_scc1 .Lexit
 	s_cmp_eq_u32 s12, 0
 	s_cbranch_scc1 .Lexit
-	s_mul_i32 s20, s2, s12
-	s_mul_hi_u32 s21, s2, s12
+	s_mul_i32 s20, ttmp9, s12
+	s_mul_hi_u32 s21, ttmp9, s12
 	s_lshl_b64 s[20:21], s[20:21], 2
 	s_add_co_u32 s22, s4, s20
 	s_add_co_ci_u32 s23, s5, s21

@@ -6,10 +6,10 @@
 # Chain under test, all Sounio compiled by Madaros:
 #   self-hosted/gpu/kir/rmsnorm.kir
 #     --kir0_gfx1201.sio-->  encoder lines  --amdgpu_gfx1201_encode.sio-->  dwords
-# Independent twin (diversity rule): tests/oracles/kir0/rmsnorm_target_r2.s, the gfx1201
+# Independent twin (diversity rule): tests/oracles/kir0/rmsnorm_target_r3.s, the gfx1201
 # program written by hand from the PTX kernel cuda_rmsnorm, assembled by LLVM
 # (llvm-mc -mcpu=gfx1201, labels resolved by LLVM). Its words are committed in
-# rmsnorm_target_r2.words; the lowering must reproduce them exactly, and the encoder
+# rmsnorm_target_r3.words; the lowering must reproduce them exactly, and the encoder
 # must accept every line the lowering emits (exit 0).
 #
 # The reader must also refuse (exit 1) every mutant in this script: non-canonical text,
@@ -62,9 +62,9 @@ if [[ $rl -ne 0 || $re -ne 0 ]]; then
   exit 1
 fi
 tr ' ' '\n' <"$W/rms.words" >"$W/rms.flat"
-if ! cmp -s "$W/rms.flat" "$D/rmsnorm_target_r2.words"; then
+if ! cmp -s "$W/rms.flat" "$D/rmsnorm_target_r3.words"; then
   echo "FAIL: lowered words differ from the hand target assembled by llvm-mc:" >&2
-  diff "$D/rmsnorm_target_r2.words" "$W/rms.flat" | head -10 >&2 || true
+  diff "$D/rmsnorm_target_r3.words" "$W/rms.flat" | head -10 >&2 || true
   fail=1
 fi
 meta="$("$W/kir0.elf" --meta "$K/rmsnorm.kir")"
@@ -141,4 +141,4 @@ if (( selftest )); then
   exit 1
 fi
 if (( fail )); then exit 1; fi
-echo "PASS: kir rmsnorm -> gfx1201 == hand target r2 via llvm-mc ($(wc -l <"$D/rmsnorm_target_r2.words") words); $refused/$total refusals"
+echo "PASS: kir rmsnorm -> gfx1201 == hand target r3 via llvm-mc ($(wc -l <"$D/rmsnorm_target_r3.words") words); $refused/$total refusals"

@@ -338,7 +338,8 @@ int main(int argc, char** argv) {
         // (FLOAT_DENORM_MODE_32 = 0, the det@0 contract), FP16/64 no flush, WGP_MODE,
         // MEM_ORDERED, FWD_PROGRESS.
         kd.compute_pgm_rsrc1 = rsrc1;
-        // RSRC2: USER_SGPR_COUNT = 2 (kernarg pointer s[0:1]), workgroup id X (s2), no LDS.
+        // RSRC2: USER_SGPR_COUNT = 2 (kernarg pointer s[0:1]), workgroup id X enabled (read from
+        // ttmp9: gfx12 architected SGPRs), no LDS.
         kd.compute_pgm_rsrc2 = (2u << 1) | (1u << 7);
         kd.compute_pgm_rsrc3 = 0;
         kd.kernel_code_properties = (1u << 3) | (1u << 10);

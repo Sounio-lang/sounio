@@ -9,7 +9,7 @@
 # network. Submit it with the radeon gres; it never uses srun --overlap.
 #
 # P0 is checked here, before the job exists: the Madaros-compiled lowering + encoder turn
-# self-hosted/gpu/kir/rmsnorm.kir into exactly tests/oracles/kir0/rmsnorm_target_r2.words
+# self-hosted/gpu/kir/rmsnorm.kir into exactly tests/oracles/kir0/rmsnorm_target_r3.words
 # (the hand target assembled by llvm-mc), and --meta reports 17 VGPRs.
 set -euo pipefail
 
@@ -31,7 +31,7 @@ mc "$ROOT/self-hosted/gpu/amdgpu_gfx1201_encode.sio" "$W/enc"
 mkdir "$W/p"
 "$W/kir0" "$ROOT/self-hosted/gpu/kir/rmsnorm.kir" >"$W/rms.tsv"
 "$W/enc" "$W/rms.tsv" | tr ' ' '\n' >"$W/p/words.txt"
-cmp -s "$W/p/words.txt" "$ROOT/tests/oracles/kir0/rmsnorm_target_r2.words" || fail "P0: lowered words differ from the hand target"
+cmp -s "$W/p/words.txt" "$ROOT/tests/oracles/kir0/rmsnorm_target_r3.words" || fail "P0: lowered words differ from the hand target"
 VGPRS="$("$W/kir0" --meta "$ROOT/self-hosted/gpu/kir/rmsnorm.kir" | sed -n 's/^vgprs //p')"
 [[ "$VGPRS" == 17 ]] || fail "P0: vgprs $VGPRS"
 g++ -std=c++23 -O2 -static -Wall -Wextra -Werror -o "$W/p/kfd_rmsnorm" "$ROOT/tests/oracles/kir0/kfd_rmsnorm.cpp"
@@ -75,11 +75,14 @@ cat <<EOF
 #  equal x86 FTZ|DAZ (E-08, 106,992 rows, 0 mismatches); the LLVM div/sqrt sequences agreed
 #  with x86 FTZ|DAZ on 212,405 / 140,050 sampled inputs; the butterfly order is the
 #  reference's; bf16 widening is a shift; s_cmp_lg_u64 tests the whole 64-bit variant flag;
-#  eps is read from the low word only.
+#  eps is read from the low word only; the grid row is read from ttmp9 (gfx12 architected
+#  workgroup ids; jobs 34064 and 34066 read s2, which is not the row, and wrote nothing).
 #  Risks named in advance: ds_bpermute_b32 with LDS_SIZE 0 (that it needs no LDS allocation
 #  is NOT ESTABLISHED on this card): if it does, every written element differs; a div/sqrt
 #  input outside the sampled set: a few elements differ in the last bit; a wrong VGPR
-#  granule: garbage or a hang (TIMEOUT, exit 4).
+#  granule: garbage or a hang (TIMEOUT, exit 4); the bound 0x40000000 is encoded with the
+#  inline constant 244 (2.0), untested on silicon because 34064/34066 exited earlier: if
+#  SOPC does not read it as 0x40000000, every row exits again (no writes).
 #
 # Results as Slurm step names: r-node-*, r-run-rc*, r-run-*, r-p2-*, r-sha-*, r-done.
 set -uo pipefail
