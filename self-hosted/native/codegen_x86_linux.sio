@@ -86,6 +86,13 @@ var NC_RGN_SABOTAGE: i64 = 0
 // ADR-023 §1 probe: SOUNIO_NV2_BOUNDS_CHECK=1 at compile time checks local and
 // param array indices against the object header's logical length.
 var NC_BOUNDS_CHECK: i64 = 0
+// ADR-023: forward `jae` sites of the bounds checks emitted in the current
+// function. nc_emit_bounds_stubs gives them one shared `exit(101)` after the
+// function body, as nc_emit_overflow_stubs does for the overflow traps; a site
+// past the cap keeps the inline exit.
+let NC_BC_PATCH_CAP: i64 = 65536
+var NC_BC_PATCH_POS: [i64; 65536] = [0; 65536]
+var NC_BC_PATCH_N: i64 = 0
 // Cached SOUNIO_WIDE_MUL_SABOTAGE. i64 (0/1) rather than bool: module-global
 // bool init is not exercised elsewhere in this backend. Refreshed from the
 // IO compile entry so nc_wide_mul_into does not take IO — its emit-loop
@@ -3056,6 +3063,22 @@ fn nc_emit_located_overflow_stub(nc: &! NativeCompiler, kind: i64, site: i64) ->
     true
 }
 
+// One `exit(101)` after the function body for every bounds check emitted in
+// it. Reached only through a check's `jae`; the body above ends in its own
+// epilogue.
+fn nc_emit_bounds_stubs(nc: &! NativeCompiler) with Mut, Panic, Div {
+    if NC_BC_PATCH_N == 0 { return }
+    let stub = (*nc).code.len
+    nc_emit_exit_code(nc, 101)
+    var i: i64 = 0
+    while i < NC_BC_PATCH_N {
+        let pos = NC_BC_PATCH_POS[i as usize]
+        nc_patch_u32_le(nc, pos, stub - (pos + 4))
+        i = i + 1
+    }
+    NC_BC_PATCH_N = 0
+}
+
 fn nc_emit_overflow_stubs(nc: &! NativeCompiler) with Mut, Panic, Div {
     if NC_OVF_PATCH_N == 0 { return }
     var stub_at: [i64; 16] = [-1; 16]
@@ -3272,6 +3295,7 @@ fn nc_v2_reset_label_state() with Mut, Panic {
     NC_V2_LABEL_PATCH_COUNT = 0
     NC_V2_NEXT_CMP_LABEL = 210
     NC_V2_OVERFLOW_GUARD_USED = 0
+    NC_BC_PATCH_N = 0
     NC_OVF_PATCH_N = 0
 }
 
@@ -14264,6 +14288,7 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
         nc_emit_exit_code(nc, 1)
     }
     nc_emit_overflow_stubs(nc)
+    nc_emit_bounds_stubs(nc)
 
     patch_label_forwards_mut(nc)
     if native_v2_capacity_trace_enabled() {
@@ -15348,6 +15373,7 @@ pub fn native_v2_core_patch_labels_into(nc: &! NativeCompiler) with IO, Mut, Pan
         nc_emit_exit_code(nc, 1)
     }
     nc_emit_overflow_stubs(nc)
+    nc_emit_bounds_stubs(nc)
     patch_label_forwards_mut(nc)
 }
 
@@ -15447,13 +15473,23 @@ fn nc_emit_index_bounds_check(nc: &! NativeCompiler) with Mut, Panic, Div {
     let unknown_jz = (*nc).code.len
     nc_emit_jz_rel32(nc)
     nc_emit_cmp_rbx_rax(nc)
-    let in_bounds_patch = (*nc).code.len + 2
-    nc_emit_byte(nc, 0x0f)
-    nc_emit_byte(nc, 0x82) // jb in_bounds
-    nc_emit_u32_le(nc, 0)
-    nc_emit_exit_code(nc, 101)
+    if NC_BC_PATCH_N < NC_BC_PATCH_CAP {
+        // jae <shared stub>: the 16-byte exit sequence is emitted once per
+        // function (nc_emit_bounds_stubs), not at every access.
+        nc_emit_byte(nc, 0x0f)
+        nc_emit_byte(nc, 0x83)
+        NC_BC_PATCH_POS[NC_BC_PATCH_N as usize] = (*nc).code.len
+        NC_BC_PATCH_N = NC_BC_PATCH_N + 1
+        nc_emit_u32_le(nc, 0)
+    } else {
+        let in_bounds_patch = (*nc).code.len + 2
+        nc_emit_byte(nc, 0x0f)
+        nc_emit_byte(nc, 0x82) // jb in_bounds
+        nc_emit_u32_le(nc, 0)
+        nc_emit_exit_code(nc, 101)
+        nc_patch_u32_le(nc, in_bounds_patch, (*nc).code.len - (in_bounds_patch + 4))
+    }
     let in_bounds_offset = (*nc).code.len
-    nc_patch_u32_le(nc, in_bounds_patch, in_bounds_offset - (in_bounds_patch + 4))
     nc_patch_u32_le(nc, unknown_jz + 2, in_bounds_offset - (unknown_jz + 6))
 }
 
