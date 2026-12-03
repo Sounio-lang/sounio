@@ -16,8 +16,11 @@ The analysis, word by word, is a forward data flow over instruction indices:
   `locget`/`locset` move a value with its own mask; `lit` pushes `L_LITERAL`;
   `str` pushes two values with mask 0;
 * at a jump target the masks of the incoming states are intersected;
-* a `call` requires the callee's declared parameter masks of its explicit inputs
-  and pushes its declared result masks; a `ret` requires the word's own.
+* a `call` moves the callee word's own `ins` and `outs`, as `Sporos.step` does;
+  a signed callee requires its declared parameter masks of its explicit inputs
+  and pushes its declared result masks; a `ret` requires the word's own;
+* the signatures must agree with the words (`sigOk`): the analysis never
+  assumes an arity the VM does not use.
 Every rule mirrors `Sporos.execPrim` and `Sporos.step` (provenance only grows:
 a result's provenance contains its operands'), which is what the soundness
 theorem will use. The fixed point is reached by sweeps; masks only lose bits.
@@ -79,10 +82,23 @@ def primMasks (p : Prim) (args : List Nat) : Option (List Nat) :=
 def meets (vs req : List Nat) : Bool :=
   vs.length == req.length && (vs.zip req).all fun (v, r) => r &&& v == r
 
+/-- The signatures describe the words they sit beside: signature `k` belongs to
+word `k`, whose `ins` is its parameters plus the arena base and whose `outs` is
+its results, and every mask names only the four classes. Words past the
+signatures (such as the entry word) declare nothing. Without this, a call would
+be analysed with the declared arity while `Sporos.step` moves `Word.ins` values,
+and a value the analysis never saw could reach a declared parameter. -/
+def sigOk (sigs : List Sig) (p : Prog) : Bool :=
+  sigs.length ≤ p.words.length &&
+  (sigs.zip p.words).all fun ((ps, os), w) =>
+    w.ins == ps.length + 1 && w.outs == os.length && (ps ++ os).all (· < 16)
+
 /-- Successor states of instruction `i` at index `pc` from state `s`: the
 target indices with their states. `none` is a malformed step (excluded for
-programs `checkProg` accepts). -/
-def succs (sigs : List Sig) (pc : Nat) (s : LS) : Instr → Option (List (Nat × LS))
+programs `checkProg` accepts). A call moves the callee word's own `ins` and
+`outs`, as `Sporos.step` does; a signed callee's results carry its declared
+masks (`sigOk` makes their number `outs`), an unsigned one's carry none. -/
+def succs (sigs : List Sig) (words : List Word) (pc : Nat) (s : LS) : Instr → Option (List (Nat × LS))
   | .prim p => do
     let k := p.eff.1
     if s.ds.length < k then none else
@@ -104,28 +120,31 @@ def succs (sigs : List Sig) (pc : Nat) (s : LS) : Instr → Option (List (Nat ×
     let s' := { s with ds := s.ds.drop 1 }
     pure [(t, s'), (pc + 1, s')]
   | .call w => do
-    let (ps, os) ← sigs[w]?
-    let n := ps.length + 1
-    if s.ds.length < n then none else
-    pure [(pc + 1, { s with ds := os.reverse ++ s.ds.drop n })]
+    let wd ← words[w]?
+    if s.ds.length < wd.ins then none else
+    let res := match sigs[w]? with
+      | some (_, os) => os.reverse
+      | none => List.replicate wd.outs 0
+    pure [(pc + 1, { s with ds := res ++ s.ds.drop wd.ins })]
   | .ret => some []
 
-/-- The obligations of instruction `i` in state `s`: a call gives its callee's
-explicit inputs the declared masks; a `ret` gives the results the word's own. -/
+/-- The obligations of instruction `i` in state `s`: a call gives a signed
+callee's explicit inputs the declared masks (an unsigned callee requires
+nothing); a `ret` gives the results the word's own. -/
 def obliged (sigs : List Sig) (outs : List Nat) (s : LS) : Instr → Bool
   | .call w =>
     match sigs[w]? with
     | some (ps, _) => meets ((s.ds.drop 1).take ps.length).reverse ps
-    | none => false
+    | none => true
   | .ret => meets (s.ds.take outs.length).reverse outs
   | _ => true
 
 /-- One sweep over the code: every reachable state flows to its successors. -/
-def sweep (sigs : List Sig) (code : List Instr) (st : List (Option LS)) : Option (List (Option LS)) :=
+def sweep (sigs : List Sig) (words : List Word) (code : List Instr) (st : List (Option LS)) : Option (List (Option LS)) :=
   (List.range code.length).foldlM (fun acc pc => do
     match acc[pc]?, code[pc]? with
     | some (some s), some i => do
-      let ss ← succs sigs pc s i
+      let ss ← succs sigs words pc s i
       ss.foldlM (fun acc2 (t, s') => do
         if t < acc2.length then
           match acc2[t]? with
@@ -135,12 +154,15 @@ def sweep (sigs : List Sig) (code : List Instr) (st : List (Option LS)) : Option
     | _, _ => pure acc) st
 
 /-- Sweep until nothing changes; masks only lose bits, so this ends. -/
-def fixpoint (sigs : List Sig) (code : List Instr) : List (Option LS) → Nat → Option (List (Option LS))
+def fixpoint (sigs : List Sig) (words : List Word) (code : List Instr) : List (Option LS) → Nat → Option (List (Option LS))
   | _, 0 => none
   | st, k + 1 => do
-    let st' ← sweep sigs code st
-    if st' = st then pure st else fixpoint sigs code st' k
+    let st' ← sweep sigs words code st
+    if st' = st then pure st else fixpoint sigs words code st' k
 
+/-- The entry state of word `w` under its signature: the arena base on top, then
+the declared parameter masks, last parameter first. Under `sigOk` a signed word's
+`ins` always matches; the other branch is an unsigned word (all masks 0). -/
 def entryState (sig : Sig) (w : Word) : LS :=
   let ds := if w.ins = sig.1.length + 1 then 0 :: sig.1.reverse else List.replicate w.ins 0
   ⟨ds, [], List.replicate w.locals 0⟩
@@ -150,12 +172,12 @@ programs within the capacities of `Sporos.Asm`. -/
 def SWEEPS : Nat := 2 ^ 20
 
 /-- The analysis of word `w` with signature `sig`; its states at the fixed point. -/
-def wordStates (sigs : List Sig) (sig : Sig) (w : Word) : Option (List (Option LS)) :=
+def wordStates (sigs : List Sig) (words : List Word) (sig : Sig) (w : Word) : Option (List (Option LS)) :=
   let init := (List.replicate w.code.length (none : Option LS)).set 0 (some (entryState sig w))
-  fixpoint sigs w.code init SWEEPS
+  fixpoint sigs words w.code init SWEEPS
 
-def wordOk (sigs : List Sig) (sig : Sig) (w : Word) : Bool :=
-  match wordStates sigs sig w with
+def wordOk (sigs : List Sig) (words : List Word) (sig : Sig) (w : Word) : Bool :=
+  match wordStates sigs words sig w with
   | none => false
   | some st =>
     (List.range w.code.length).all fun pc =>
@@ -163,9 +185,11 @@ def wordOk (sigs : List Sig) (sig : Sig) (w : Word) : Bool :=
       | some (some s), some i => obliged sigs sig.2 s i
       | _, _ => true
 
-/-- The labels of a program hold: every word, with the signature at its index
-(words beyond the signatures, such as the entry word, declare nothing). -/
+/-- The labels of a program hold: the signatures describe their words (`sigOk`),
+and every word checks with the signature at its index (words beyond the
+signatures, such as the entry word, declare nothing). -/
 def labelsOk (sigs : List Sig) (p : Prog) : Bool :=
-  (p.words.zipIdx).all fun (w, k) => wordOk sigs (sigs.getD k ([], [])) w
+  sigOk sigs p &&
+  (p.words.zipIdx).all fun (w, k) => wordOk sigs p.words (sigs.getD k ([], [])) w
 
 end Sporos.Labels

@@ -8,3 +8,10 @@ adds W9, predicted before the build: the bytecode checker agrees with the text
 checker on every label witness and accepts the unit-only refusals, whose
 defect has no run-time counterpart. The soundness theorem against
 `Sporos.step` is the next change.
+
+Calls are analysed with the callee word's own `ins` and `outs`, as the VM moves
+them, and `labelsOk` requires `sigOk`: every signature agrees with its word
+(`ins` = parameters + 1, `outs` = results, masks within the four classes).
+Without it, raw bytecode whose signature disagreed with its word could pass a
+literal into a parameter declared `measured`; W10 is that program (refused) and
+its aligned twin (accepted). The program was accepted before this change.
