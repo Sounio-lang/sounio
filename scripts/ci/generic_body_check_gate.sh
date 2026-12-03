@@ -113,6 +113,8 @@ check_errors 1 $T/s3b_fnarg_main.sio none
 check_errors 1 $T/s3b_fnarg_broken.sio '^error\[E009\].*s3b_fnarg_broken::main '
 compile_run 1 $T/s3b_assoc_main.sio S3B_ASSOC_INFER_OK
 check_errors 1 $T/s3b_assoc_main.sio none
+compile_run 1 $T/s3b_pair_main.sio S3B_PAIR_ORDER_OK
+check_errors 1 $T/s3b_pair_main.sio none
 
 # Default: with the variable unset the check runs.
 unset SOUNIO_CHECK_GENERIC_BODIES
