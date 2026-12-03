@@ -42,6 +42,15 @@ void emit(const std::string& text) {
   f << text;
 }
 
+// The verdict the specification must give the text just emitted, checked by the
+// gate on its own, apart from the agreement of the two sides: OUTDIR/expect.tsv.
+void expect(const char* verdict) {
+  std::ofstream f(outdir / "expect.tsv", std::ios::app);
+  char name[32];
+  std::snprintf(name, sizeof name, "%05d.txt", counter - 1);
+  f << name << '\t' << verdict << '\n';
+}
+
 const char* kPrims[] = {
     "dup", "drop", "swap", "over", "rot", "nip", "tuck", "add", "sub", "mul", "divu", "modu",
     "divs", "mods", "neg", "band", "bor", "bxor", "bnot", "shl", "shr", "sar", "eq", "ne",
@@ -313,6 +322,7 @@ void fixed() {
     for (int i = 0; i < d - 1; ++i) s += ")";
     s += ")";
     emit(s);
+    expect(d <= 1024 ? "accept" : "refuse");
   }
 }
 
@@ -323,6 +333,7 @@ void caps() {
     std::string s = "(word main () 0 (local";
     for (int i = 0; i < n; ++i) s += " x" + std::to_string(i);
     emit(s + "))");
+    expect(n == 1023 ? "accept" : "refuse");  // with the base: 1024 or 1025 locals
   }
   // (word f (x) 0 ...): prologue 2, each `1 (drop)` 2, `ret` 1 -> 2k + 3
   // (word main () 0 ...): prologue 1, `ret` 1 -> 2k + 2
@@ -335,6 +346,7 @@ void caps() {
     s += ")";
     if (odd) s += " (word main () 0 (f 1))";
     emit(s);
+    expect(odd ? "accept" : "refuse");
   }
 }
 
@@ -359,6 +371,7 @@ int main(int argc, char** argv) {
   }
   outdir = argv[1];
   std::filesystem::create_directories(outdir);
+  std::filesystem::remove(outdir / "expect.tsv");
   rng.seed(std::stoull(argv[2]));
   int nGen = std::stoi(argv[3]);
   int nMut = std::stoi(argv[4]);
