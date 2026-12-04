@@ -31,10 +31,18 @@ Every runtime that reaches silicon is C++23: `kfd_rmsnorm.cpp` (AMD KFD), `cuda_
 Implemented with the existing checker, which already supports what slice 0 needs:
 
 - `linear struct Fd<D> { raw: i64 }` with a phantom `D`; instances are built with a turbofish (`Fd::<NvCtl> { raw: 3 }`) because no field names `D` (without it the literal is E317).
-- Tests: `tests/run-pass/membrane_fd_phantom_open_ioctl_close.sio` (open → ioctl as a performed effect → close), `tests/run-pass/membrane_fd_phantom_effect_signature.sio` (check-only: an ioctl wrapper typed `Fd<NvCtl> -> (Fd<NvCtl>, i64) with NvIoctl`), and three refusals: used twice (E039), wrong device class (E009), never closed (E040).
-- A perform with a live linear binding is refused (E298): the fd is consumed before the perform and rebuilt after, so a non-resuming handler cannot drop it.
+- Tests: `tests/run-pass/membrane_fd_phantom_open_ioctl_close.sio` (open → ioctl as a performed effect → close), `tests/run-pass/membrane_fd_phantom_effect_signature.sio` (check-only, no `fn main`, because the cross-function perform does not lower yet: an ioctl wrapper typed `Fd<NvCtl> -> (Fd<NvCtl>, i64) with NvIoctl`), and three refusals: used twice (E039), wrong device class (E009), never closed (E040).
+- A perform with a live linear binding is refused (E298): the wrapper is consumed before the perform and rebuilt after, so no live linear binding crosses it. This is a statement about the **wrapper**, not about the OS resource (see "Wrapper vs resource").
 
 Found and fixed on the way: an effect named with seven or more bytes (`NvIoctl`) aborted the compiler with `integer overflow (i64 *)`, because `fx_op_key` in `self-hosted/ir/lower.sio` used a checked multiply on the name hash. Test: `tests/run-pass/fx_effect_name_seven_bytes.sio`.
+
+## Wrapper vs resource (slice 0 scope)
+
+What slice 0 establishes is the absence of a live **linear binding** across a perform. It does **not** establish that the underlying OS resource is closed exactly once. The slice-0 witnesses convert the fd to a copyable `i64` (`raw`), pass it to `perform`, and rebuild a new `Fd` from the same integer; `close_ctl` only returns the integer. So, today, nothing stops two wrappers being built from one raw handle, a raw handle being re-tagged with another device class, or a non-resuming handler leaving a live OS fd behind: decision 3 ("closed exactly once") holds for the wrapper only.
+
+Obligations on the real membrane (the slice that performs actual syscalls), each with a negative control and an actual close/ownership witness before the claim is made:
+- raw handles do not leave the trusted boundary: no public constructor of `Fd<D>` from an integer, so two wrappers cannot be built from one handle and a handle cannot be re-tagged with another `D`;
+- on a non-resuming or failing handler path, the resource is closed or its ownership is explicitly transferred, never dropped.
 
 ## Not yet done
 
