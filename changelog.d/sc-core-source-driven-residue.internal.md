@@ -1,0 +1,1 @@
+formal: the SC fragment's bilinear residue is source-driven. `mulV` creates the residue term only when an operand carries a term, and `tyMul` adds it to the aleatory set only when some input set is non-empty. Theorems (a) and (b) re-checked, axioms unchanged ([propext, Quot.sound]).
