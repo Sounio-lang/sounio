@@ -1336,90 +1336,125 @@ fn spec_type_args_nth(opt: Option<Box<TypeExprList>>, n: i64) -> TypeExpr with M
     }
 }
 
-// Render a type argument as a mangle fragment.
+// Render a type as its instance-name component N(T), in the encoding the
+// checker's mangle_generic_name uses (check.sio; the full statement of the
+// scheme and its injectivity argument is there):
 //
-// Returns "" for any shape this scheme cannot render *injectively*; every
-// caller treats "" as "cannot mangle" and falls back to unspecialized
-// behaviour. Rendering a shape we cannot distinguish is not an option.
+//   N(name)          = name (primitive spelling or nominal type name)
+//   N(B<a1..an>)     = "_Mg" L(B) L(N(a1)) ... L(N(an))
+//   N(())            = "_Mu"
+//   N(&T) / N(&!T)   = "_Mr" L(N(T)) / "_Mw" L(N(T))
+//   L(s)             = decimal(len(s)) "_" s
 //
-// What this replaces: the previous version returned the head name of any
-// single-segment named type and DROPPED its type arguments, falling back to
-// the literal "T" for everything else. So `pick::<Cell<i64>>` and
-// `pick::<Cell<f64>>` both mangled to `pick__Cell`, hashed equal, and the
-// second instantiation silently reused the first one's clone — and
-// `Cell<Cell<i64>>` / `Cell<Cell<f64>>` both emitted one struct named
-// `Cell__Cell`. Witnessed on Madaros v0.80.0.
+// Returns "" for any shape not rendered here (tuples, fn types, arrays whose
+// size lives in an Expr, Knowledge/refinement types, qualified paths) and for
+// a name past 380 bytes; every caller treats "" as "cannot mangle" and emits
+// no instance. The checker then names the same type itself, with the same
+// string and the same bound, and refuses past it (E324): one refusal, not a
+// truncated name here and a different one there.
 //
-// Nesting is encoded with `_Lb_` / `_Rb_` / `_Cm_` so the result stays in
-// [A-Za-z0-9_] for the backend. Residual: a source identifier that literally
-// contains one of those markers could still alias. That is a far narrower
-// surface than the previous collapse-everything-to-T behaviour, and it is
-// documented in docs/compiler/KNOWN_LIMITATIONS.md rather than hidden.
+// History: the first version dropped type arguments (`Cell<i64>` and
+// `Cell<f64>` both `Cell`), the second used `_Lb_/_Cm_/_Rb_` brackets, which
+// a user identifier could spell (review 7425011036 on #3824). User type names
+// beginning with `_M` are refused by the parser (E325).
+fn spec_mg_decimal(n: i64) -> string with Mut, Panic, Div {
+    var b: [i8; 384] = [0; 384]
+    var k: i64 = 0
+    if n >= 100 {
+        b[k as usize] = (48 + n / 100) as i8
+        k = k + 1
+    }
+    if n >= 10 {
+        b[k as usize] = (48 + (n / 10) % 10) as i8
+        k = k + 1
+    }
+    b[k as usize] = (48 + n % 10) as i8
+    k = k + 1
+    // str_from_bytes borrows this scratch buffer; copy before returning.
+    let view = str_from_bytes(b, k)
+    str_concat(view, "")
+}
+
+// L(s). "" stays "" (unrenderable), and so does anything past the bound.
+fn spec_mg_lp(s: string) -> string with Mut, Panic, Div, Alloc {
+    let n = str_len(s)
+    if n == 0 || n > 380 { return "" }
+    str_concat(str_concat(spec_mg_decimal(n), "_"), s)
+}
+
 fn spec_render_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
     if te.kind == TypeExprKind::TypeUnit {
-        return "Unit"
+        return "_Mu"
     }
-    if te.kind == TypeExprKind::TypeReference {
+    if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
         match te.inner {
             None => { return "" }
             Some(b) => {
-                let s = spec_render_type_string(*b)
+                let s = spec_mg_lp(spec_render_type_string(*b))
                 if str_len(s) == 0 { return "" }
-                return str_concat("Ref_", s)
-            }
-        }
-    }
-    if te.kind == TypeExprKind::TypeRefMut {
-        match te.inner {
-            None => { return "" }
-            Some(b) => {
-                let s = spec_render_type_string(*b)
-                if str_len(s) == 0 { return "" }
-                return str_concat("RefMut_", s)
+                let tag = if te.kind == TypeExprKind::TypeReference { "_Mr" } else { "_Mw" }
+                let out = str_concat(tag, s)
+                if str_len(out) > 380 { return "" }
+                return out
             }
         }
     }
     if te.kind != TypeExprKind::TypeNamed {
-        // Tuples, fn types, arrays (whose size lives in an Expr we cannot
-        // render), Knowledge/refinement types and the ZD wrappers: no
-        // injective spelling here.
         return ""
     }
     if te.path.seg_count != 1 {
-        // Qualified paths would need a segment walk and a separator that
-        // cannot alias `_`; not attempted.
         return ""
     }
-
-    var s = spec_name_to_string(spec_path_single_name(te.path))
-    if str_len(s) == 0 { return "" }
-
+    let base = spec_path_single_name(te.path)
     match te.type_args {
-        None => { return s }
+        None => {
+            let s = spec_name_to_string(base)
+            if str_len(s) > 380 { return "" }
+            return s
+        }
         Some(_args) => {
-            var out = str_concat(s, "_Lb_")
-            var cur = te.type_args
-            var first = true
-            var going = true
-            while going {
-                match cur {
-                    None => { going = false }
-                    Some(list) => {
-                        let arg = spec_render_type_string((*list).head)
-                        if str_len(arg) == 0 { return "" }
-                        if first {
-                            out = str_concat(out, arg)
-                            first = false
-                        } else {
-                            out = str_concat(str_concat(out, "_Cm_"), arg)
-                        }
-                        cur = (*list).tail
-                    }
-                }
-            }
-            return str_concat(out, "_Rb_")
+            let m = spec_mangle_name(base, te.type_args)
+            if spec_name_is_empty(m) { return "" }
+            return spec_name_to_string(m)
         }
     }
+}
+
+// Source spelling of a type for diagnostics (`()`, `&T`, `&!T`, `B<a, b>`);
+// the instance-name component N(T) is for identity, not for people.
+fn spec_display_type_string(te: TypeExpr) -> string with Mut, Panic, Div, Alloc {
+    if te.kind == TypeExprKind::TypeUnit { return "()" }
+    if te.kind == TypeExprKind::TypeReference || te.kind == TypeExprKind::TypeRefMut {
+        match te.inner {
+            None => { return "?" }
+            Some(b) => {
+                let tag = if te.kind == TypeExprKind::TypeReference { "&" } else { "&!" }
+                return str_concat(tag, spec_display_type_string(*b))
+            }
+        }
+    }
+    if te.kind != TypeExprKind::TypeNamed || te.path.seg_count != 1 { return "?" }
+    var s = spec_name_to_string(spec_path_single_name(te.path))
+    match te.type_args {
+        None => { return s }
+        Some(_) => {}
+    }
+    s = str_concat(s, "<")
+    var cur = te.type_args
+    var first = true
+    var going = true
+    while going {
+        match cur {
+            None => { going = false }
+            Some(list) => {
+                if !first { s = str_concat(s, ", ") }
+                s = str_concat(s, spec_display_type_string((*list).head))
+                first = false
+                cur = (*list).tail
+            }
+        }
+    }
+    str_concat(s, ">")
 }
 
 // Thin Name wrapper. `empty_name()` is the "unrenderable" sentinel.
@@ -1429,48 +1464,35 @@ fn spec_render_type_name(te: TypeExpr) -> Name with Mut, Panic, Div, Alloc {
     make_name(s)
 }
 
-// Mangle `base` with its turbofish args. Returns `empty_name()` when the
-// instantiation cannot be named injectively (unrenderable argument, or a
-// name that would overrun Name.buf). Callers must check.
+// Mangle `base` with its turbofish args: "_Mg" L(base) L(N(a1)) ...; `base`
+// itself when there are no args. Returns `empty_name()` when the instance
+// cannot be named (an unrenderable argument, or past 380 bytes; Name.buf is
+// 384 and make_name would otherwise produce a Name whose `len` runs past its
+// buffer). Callers must check.
 fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
-    var s = spec_name_to_string(base)
+    let b = spec_name_to_string(base)
+    if str_len(b) == 0 { return empty_name() }
+    match targs {
+        None => { return base }
+        Some(_) => {}
+    }
+    var s = spec_mg_lp(b)
     if str_len(s) == 0 { return empty_name() }
-    // One spelling with the checker's mangle_generic_name (ADR-034 decision 10):
-    // `base_Lb_a1_Cm_a2_Rb_`, the same text spec_render_type_string gives the
-    // whole type, so an instance named here and a turbofish argument rendered
-    // there are the same identifier.
+    s = str_concat("_Mg", s)
     var cur = targs
     var going = true
-    var first = true
-    var any = false
     while going {
         match cur {
             None => { going = false }
             Some(list) => {
-                let arg = spec_render_type_string((*list).head)
+                let arg = spec_mg_lp(spec_render_type_string((*list).head))
                 if str_len(arg) == 0 { return empty_name() }
-                if first {
-                    s = str_concat(str_concat(s, "_Lb_"), arg)
-                    first = false
-                } else {
-                    s = str_concat(str_concat(s, "_Cm_"), arg)
-                }
-                any = true
+                s = str_concat(s, arg)
+                if str_len(s) > 380 { return empty_name() }
                 cur = (*list).tail
             }
         }
     }
-    if any { s = str_concat(s, "_Rb_") }
-    // Name.buf is [i8; 384] and make_name sets `len` from the *string*
-    // length while copying only the first 384 bytes, so a longer string
-    // yields a Name whose `len` runs past its own buffer and name_eq /
-    // ast_name_hash then read out of bounds. Fail closed rather than
-    // truncate: truncation would reintroduce the very collision this guard
-    // exists to prevent. The bound was 120 when the separator was `__`; the
-    // `_Lb_/_Cm_/_Rb_` spelling is longer, and 120 would make nested
-    // instances that named fine before unnameable. (Literal, not a
-    // module-level const — D6.)
-    if str_len(s) > 380 { return empty_name() }
     make_name(s)
 }
 
@@ -2136,7 +2158,7 @@ fn spec_check_instance_bounds(base_name: Name, gt_idx: i64, targs: Option<Box<Ty
                                         let tr = spec_path_single_name((*bn).head.path)
                                         if !spec_tb_known(ast_name_hash(tr), arg_h) {
                                             print("error[E315]: type argument `")
-                                            print(spec_render_type_string(arg))
+                                            print(spec_display_type_string(arg))
                                             print("` does not implement trait `")
                                             print(spec_name_to_string(tr))
                                             print("`, a bound of type parameter `")
