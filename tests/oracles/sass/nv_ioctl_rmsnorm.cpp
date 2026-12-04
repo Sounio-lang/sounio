@@ -16,8 +16,9 @@
 // (block and grid sizes at 0x0..0x14, windows at 0x18..0x2c, descriptor 0 at 0x118, the eight u64
 // parameters at 0x160); the words read only the parameters and 0x118.
 //
-// Supported: sm_89 (ADA_COMPUTE_A, AMPERE_CHANNEL_GPFIFO_A, QMD V03_00). sm_75 is refused (exit 6)
-// until its QMD V02_02 path exists. Exit: 0 ok, 2 usage/input, 3 driver object, 4 timeout, 5 differ,
+// Supported: sm_89 (ADA_COMPUTE_A, AMPERE_CHANNEL_GPFIFO_A, QMD V03_00 of clc9c0qmd.h,
+// SEND_SIGNALING_PCAS2_B) and sm_75 (TURING_COMPUTE_A, TURING_CHANNEL_GPFIFO_A, QMD V02_03 of
+// clc5c0qmd.h, SEND_SIGNALING_PCAS_B). Exit: 0 ok, 2 usage/input, 3 driver object, 4 timeout, 5 differ,
 // 6 wrong device, 7 libcuda mapped.
 #include "nv_rm_abi.hpp"
 
@@ -221,7 +222,10 @@ int main(int argc, char** argv) {
   if (words.empty()) return 2;
   std::vector<Case> cases;
   if (!read_cases(argv[3], cases)) { std::fprintf(stderr, "nv_ioctl_rmsnorm: malformed cases\n"); return 2; }
-  if (want_sm != 89) { std::fprintf(stderr, "nv_ioctl_rmsnorm: sm_%d not supported yet (QMD V02_02 path missing)\n", want_sm); return 6; }
+  if (want_sm != 89 && want_sm != 75) { std::fprintf(stderr, "nv_ioctl_rmsnorm: sm_%d not supported\n", want_sm); return 6; }
+  const bool ada = want_sm == 89;
+  const u32 compute_class = ada ? ADA_COMPUTE_A : TURING_COMPUTE_A;
+  const u32 gpfifo_class = ada ? AMPERE_CHANNEL_GPFIFO_A : TURING_CHANNEL_GPFIFO_A;
 
   Rm rm;
   rm.ctl = open("/dev/nvidiactl", O_RDWR | O_CLOEXEC);
@@ -235,7 +239,8 @@ int main(int argc, char** argv) {
   std::memset(cards, 0, sizeof cards);
   if (ioctl(rm.ctl, iowr(ESC_CARD_INFO, sizeof cards), cards) != 0) die(3, "CARD_INFO", errno);
 
-  // the first valid card this job may open (the Slurm cgroup hides the others) that has ADA_COMPUTE_A
+  // the first valid card this job may open (the Slurm cgroup hides the others) whose newest compute
+  // class is the one of <sm>: ADA_COMPUTE_A for 89, TURING_COMPUTE_A for 75 (compute classes end in C0)
   bool found = false;
   for (auto& ci : cards) {
     if (!ci.valid) continue;
@@ -252,16 +257,16 @@ int main(int argc, char** argv) {
     std::vector<u32> classes(cl.numClasses);
     cl.classList = reinterpret_cast<u64>(classes.data());
     rm.control(rm.device, NV0080_CTRL_CMD_GPU_GET_CLASSLIST, &cl, sizeof cl);
-    bool ada = false;
-    for (u32 c : classes) ada |= c == ADA_COMPUTE_A;
-    std::fprintf(stderr, "# card minor %u pci %04x:%02x:%02x.%x device_id 0x%04x classes %u ada_compute %d\n", ci.minor_number,
-                 ci.domain, ci.bus, ci.slot, ci.function, ci.device_id, cl.numClasses, ada ? 1 : 0);
-    if (ada) { found = true; break; }
+    u32 newest = 0;
+    for (u32 c : classes) if ((c & 0xFFu) == 0xC0u && c >= 0xC000u && c > newest) newest = c;
+    std::fprintf(stderr, "# card minor %u pci %04x:%02x:%02x.%x device_id 0x%04x classes %u compute 0x%x\n", ci.minor_number,
+                 ci.domain, ci.bus, ci.slot, ci.function, ci.device_id, cl.numClasses, newest);
+    if (newest == compute_class) { found = true; break; }
     NVOS00 fr{}; fr.hRoot = rm.root; fr.hObjectParent = rm.root; fr.hObjectOld = rm.device;
     rm.esc(rm.ctl, ESC_RM_FREE, fr, "RM_FREE");
     close(fd); rm.dev = -1;
   }
-  if (!found) { std::fprintf(stderr, "nv_ioctl_rmsnorm: no accessible sm_89 GPU\n"); return 6; }
+  if (!found) { std::fprintf(stderr, "nv_ioctl_rmsnorm: no accessible sm_%d GPU\n", want_sm); return 6; }
 
   NV2080_ALLOC sp{}; rm.subdevice = rm.alloc(rm.device, NV20_SUBDEVICE_0, &sp);
   MEMORY_VIRTUAL_ALLOC vm{}; vm.limit = 0x1ffffffffffffull; rm.virtmem = rm.alloc(rm.device, NV01_MEMORY_VIRTUAL, &vm);
@@ -287,8 +292,8 @@ int main(int argc, char** argv) {
   std::memset(&ch, 0, sizeof ch);
   ch.gpFifoOffset = fifo.va; ch.gpFifoEntries = ENTRIES; ch.hObjectError = notifier.h; ch.hObjectBuffer = fifo.h;
   ch.hUserdMemory[0] = fifo.h; ch.userdOffset[0] = ENTRIES * 8; ch.engineType = 0; ch.hContextShare = ctxshare;
-  const u32 gpfifo = rm.alloc(group, AMPERE_CHANNEL_GPFIFO_A, &ch);
-  (void)rm.alloc(gpfifo, ADA_COMPUTE_A);
+  const u32 gpfifo = rm.alloc(group, gpfifo_class, &ch);
+  (void)rm.alloc(gpfifo, compute_class);
   WORK_SUBMIT_TOKEN tok{0xFFFFFFFFu};
   rm.control(gpfifo, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tok, sizeof tok);
   { UVM_REG_CHANNEL p{}; p.gpuUuid = rm.gpu; p.rmCtrlFd = rm.ctl; p.hClient = rm.root; p.hChannel = gpfifo;
@@ -334,10 +339,10 @@ int main(int argc, char** argv) {
   // local memory: the words use none; sized for 0x240 bytes per thread on at most 64 TPCs of 2 SMs x 48 warps
   const u64 slm = 0x240, lmem_per_tpc = Rm::up(Rm::up(slm * 32, 0x200) * 48 * 2, 0x8000), lmem_size = lmem_per_tpc * 64;
   const auto lmem = rm.rm_mem(lmem_size, false, false, false, 0);
-  submit({method(1, 0x0, 1), ADA_COMPUTE_A,
+  submit({method(1, 0x0, 1), compute_class,
           method(1, 0x7b0, 2), static_cast<u32>(LOCAL_WINDOW >> 32), static_cast<u32>(LOCAL_WINDOW),
           method(1, 0x2a0, 2), static_cast<u32>(SHARED_WINDOW >> 32), static_cast<u32>(SHARED_WINDOW)});
-  std::fprintf(stderr, "# channel up: SET_OBJECT 0x%x released semaphore %llu\n", ADA_COMPUTE_A, static_cast<unsigned long long>(*sem));
+  std::fprintf(stderr, "# channel up: SET_OBJECT 0x%x released semaphore %llu\n", compute_class, static_cast<unsigned long long>(*sem));
 
   u8* code = rm.host(words.size() * 8 + 0x1000);
   std::memcpy(code, words.data(), words.size() * 8);
@@ -353,25 +358,39 @@ int main(int argc, char** argv) {
     c32[6] = static_cast<u32>(SHARED_WINDOW); c32[7] = static_cast<u32>(SHARED_WINDOW >> 32);
     c32[8] = static_cast<u32>(LOCAL_WINDOW); c32[9] = static_cast<u32>(LOCAL_WINDOW >> 32); c32[10] = 0xfffdc0;
     std::memcpy(cb + 0x160, a, 64);  // 0x118 (descriptor) stays 0, as measured
+    // fields common to QMD V03_00 (clc9c0qmd.h) and V02_03 (clc5c0qmd.h), same bit positions in both
     Qmd q;
-    q.set(133, 128, 0x3f); q.set(134, 134, 1);
-    q.set(186, 186, 1); q.set(187, 187, 1); q.set(188, 188, 1); q.set(189, 189, 1);
-    q.set(369, 368, 1); q.set(378, 378, 1); q.set(382, 382, 1);
-    q.set(415, 384, rows); q.set(431, 416, 1); q.set(463, 448, 1);
-    q.set(561, 544, 0x400); q.set(567, 562, 9); q.set(574, 569, 0x1a);
-    q.set(579, 576, 0); q.set(583, 580, 3);
-    q.set(607, 592, 32); q.set(623, 608, 1); q.set(639, 624, 1);
-    q.set(640, 640, 1); q.set(656, 648, REGS); q.set(662, 657, 9); q.set(767, 763, 1);
-    q.set(1055, 1024, cb_va & 0xffffffffu); q.set(1072, 1056, cb_va >> 32); q.set(1074, 1074, 1); q.set(1087, 1075, 0x200);
-    q.set(1567, 1536, code_va & 0xffffffffu); q.set(1584, 1568, code_va >> 32);
-    q.set(1623, 1600, slm);
-    q.set(287, 256, (code_va >> 8) & 0xffffffffu); q.set(1640, 1632, code_va >> 40);
-    q.set(1649, 1641, std::min<u64>(prog_sz >> 8, 0x1ff)); q.set(1663, 1656, 0x89);
+    q.set(133, 128, 0x3f); q.set(134, 134, 1);                    // QMD_GROUP_ID, SM_GLOBAL_CACHING_ENABLE
+    q.set(186, 186, 1); q.set(187, 187, 1); q.set(188, 188, 1); q.set(189, 189, 1);  // INVALIDATE_TEXTURE_*, SHADER_DATA
+    q.set(369, 368, 1); q.set(378, 378, 1); q.set(382, 382, 1);   // CWD_MEMBAR_TYPE L1_SYSMEMBAR, CALL_LIMIT, SAMPLER_INDEX
+    q.set(415, 384, rows); q.set(431, 416, 1); q.set(463, 448, 1);  // CTA_RASTER_WIDTH/HEIGHT/DEPTH
+    q.set(561, 544, 0x400);                                         // SHARED_MEMORY_SIZE
+    q.set(607, 592, 32); q.set(623, 608, 1); q.set(639, 624, 1);   // CTA_THREAD_DIMENSION0..2
+    q.set(640, 640, 1); q.set(656, 648, REGS);                      // CONSTANT_BUFFER_VALID(0), REGISTER_COUNT_V
+    q.set(1055, 1024, cb_va & 0xffffffffu); q.set(1072, 1056, cb_va >> 32);  // CONSTANT_BUFFER_ADDR(0)
+    q.set(1074, 1074, 1); q.set(1087, 1075, 0x200);                 // CONSTANT_BUFFER_INVALIDATE(0), SIZE_SHIFTED4(0)
+    q.set(1567, 1536, code_va & 0xffffffffu); q.set(1584, 1568, code_va >> 32);  // PROGRAM_ADDRESS
+    q.set(287, 256, (code_va >> 8) & 0xffffffffu);                  // PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED
+    if (ada) {  // V03_00
+      q.set(567, 562, 9); q.set(574, 569, 0x1a); q.set(662, 657, 9);  // MIN / MAX / TARGET_SM_CONFIG_SHARED_MEM_SIZE
+      q.set(579, 576, 0); q.set(583, 580, 3);                         // QMD_VERSION 0, QMD_MAJOR_VERSION 3
+      q.set(767, 763, 1); q.set(1623, 1600, slm);                     // BARRIER_COUNT, SHADER_LOCAL_MEMORY_HIGH_SIZE
+      q.set(1640, 1632, code_va >> 40); q.set(1649, 1641, std::min<u64>(prog_sz >> 8, 0x1ff));  // PREFETCH upper, size
+      q.set(1663, 1656, 0x89);                                        // SASS_VERSION
+    } else {    // V02_03 (Turing: shared memory up to 64 KiB, so MAX = 64 KiB / 4 KiB + 1)
+      q.set(568, 562, 9); q.set(575, 569, 0x11); q.set(663, 657, 9);
+      q.set(579, 576, 3); q.set(583, 580, 2);                         // QMD_VERSION 3, QMD_MAJOR_VERSION 2
+      q.set(959, 955, 1); q.set(983, 960, slm);
+      q.set(1000, 992, code_va >> 40); q.set(1009, 1001, std::min<u64>(prog_sz >> 8, 0x1ff));
+      q.set(1023, 1016, 0x75);
+    }
     std::memcpy(qmdbuf, q.w, sizeof q.w);
-    submit({method(1, 0x790, 2), static_cast<u32>(lmem.va >> 32), static_cast<u32>(lmem.va),
-            method(1, 0x2e4, 3), static_cast<u32>(lmem_per_tpc >> 32), static_cast<u32>(lmem_per_tpc), 0xff,
-            method(1, 0x2b4, 1), static_cast<u32>(qmd_va >> 8),
-            method(1, 0x2c0, 1), 9u /* PCAS_ACTION_PREFETCH_SCHEDULE */});
+    std::vector<u32> cmds = {method(1, 0x790, 2), static_cast<u32>(lmem.va >> 32), static_cast<u32>(lmem.va),
+                             method(1, 0x2e4, 3), static_cast<u32>(lmem_per_tpc >> 32), static_cast<u32>(lmem_per_tpc), 0xff,
+                             method(1, 0x2b4, 1), static_cast<u32>(qmd_va >> 8)};
+    if (ada) { cmds.push_back(method(1, 0x2c0, 1)); cmds.push_back(9u); }   // SEND_SIGNALING_PCAS2_B PREFETCH_SCHEDULE
+    else     { cmds.push_back(method(1, 0x2bc, 1)); cmds.push_back(3u); }   // SEND_SIGNALING_PCAS_B INVALIDATE | SCHEDULE
+    submit(std::move(cmds));
   };
 
   const auto t0 = std::chrono::steady_clock::now();
