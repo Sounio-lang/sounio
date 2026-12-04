@@ -9,7 +9,7 @@ use llm::gguf::{GgufTensor, gguf_dtype_q4_k, gguf_dtype_q5_k, gguf_row_quant_byt
 use llm::safetensors::{st_read_all}
 use hetero::cuda_exec::{CudaExec, ce_function, ce_module_log}
 use hetero::probe_cuda::{pb_cstr}
-use hetero::runtime::{Runtime, rt_mul_mat_id_q4k, rt_mul_mat_id_q5k}
+use hetero::runtime::{Runtime, rt_exec, rt_mmid_func, rt_mmid_q5k_func, rt_mul_mat_id_q4k, rt_mul_mat_id_q5k, rt_ready}
 use hetero::cublas_bench::{gb_host_f32, gb_host_get, gb_host_set}
 use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_empty, ck_get, ck_len, ck_max_abs_diff, ck_ptr, ck_set, ck_truncate}
 use math::pure::{exp, sqrt}
@@ -217,21 +217,21 @@ pub fn attn_kernels_empty() -> AttnKernels {
 
 pub fn attn_load_kernels(rt: &Runtime, rope_ptx: string, softmax_ptx: string, av_ptx: string) -> AttnKernels with Alloc, Mut, Panic, Div, IO {
     var ks = attn_kernels_empty()
-    if !rt.exec.ok { return ks }
+    if !rt_exec(rt).ok { return ks }
     let rp = read_file(rope_ptx)
     if str_len(rp) > 0 {
-        let mod = ce_module_log(&rt.exec, pb_cstr(rp))
-        if mod != 0 { ks.rope = ce_function(&rt.exec, mod, "attn_rope_f32") }
+        let mod = ce_module_log(rt_exec(rt), pb_cstr(rp))
+        if mod != 0 { ks.rope = ce_function(rt_exec(rt), mod, "attn_rope_f32") }
     }
     let sp = read_file(softmax_ptx)
     if str_len(sp) > 0 {
-        let mod = ce_module_log(&rt.exec, pb_cstr(sp))
-        if mod != 0 { ks.softmax = ce_function(&rt.exec, mod, "attn_softmax_causal_f32") }
+        let mod = ce_module_log(rt_exec(rt), pb_cstr(sp))
+        if mod != 0 { ks.softmax = ce_function(rt_exec(rt), mod, "attn_softmax_causal_f32") }
     }
     let ap = read_file(av_ptx)
     if str_len(ap) > 0 {
-        let mod = ce_module_log(&rt.exec, pb_cstr(ap))
-        if mod != 0 { ks.av = ce_function(&rt.exec, mod, "attn_av_f32") }
+        let mod = ce_module_log(rt_exec(rt), pb_cstr(ap))
+        if mod != 0 { ks.av = ce_function(rt_exec(rt), mod, "attn_av_f32") }
     }
     ks.ok = ks.rope != 0 && ks.softmax != 0 && ks.av != 0
     ks
@@ -240,10 +240,10 @@ pub fn attn_load_kernels(rt: &Runtime, rope_ptx: string, softmax_ptx: string, av
 // 0 = CPU, 1 = dense runtime projections, 2 = quant attn + kernels ready.
 pub fn attn_gpu_status(rt: &Runtime, p: &AttnPacks, ks: &AttnKernels, layers: i64) -> i64 {
     if attn_packs_ready(p, layers) && ks.ok {
-        if p.quant == 1 && rt.mmid_q5k_func != 0 { return 2 }
-        if p.quant == 0 && rt.mmid_func != 0 { return 2 }
+        if p.quant == 1 && rt_mmid_q5k_func(rt) != 0 { return 2 }
+        if p.quant == 0 && rt_mmid_func(rt) != 0 { return 2 }
     }
-    if rt.ready { return 1 }
+    if rt_ready(rt) { return 1 }
     0
 }
 
@@ -379,7 +379,7 @@ pub fn llama_generate_from_ids(
     while n_out < cfg.max_new {
         var logits = attn_empty()
         if !prompt_done {
-            if use_gpu && rt.ready {
+            if use_gpu && rt_ready(rt) {
                 logits = llama_forward_rt(m, kv, ids, nids, rt)
             } else {
                 logits = llama_forward(m, kv, ids, nids)
@@ -388,7 +388,7 @@ pub fn llama_generate_from_ids(
         } else {
             var one = ck_alloc(1)
             ck_set(&!one, 0, cur as f64)
-            if use_gpu && rt.ready {
+            if use_gpu && rt_ready(rt) {
                 logits = llama_forward_rt(m, kv, &one, 1, rt)
             } else {
                 logits = llama_forward(m, kv, &one, 1)
@@ -460,7 +460,7 @@ pub fn llama_generate_spec_from_ids(
     var out = ck_alloc(cfg.max_new)
     var n_out: i64 = 0
     var logits = attn_empty()
-    if use_gpu && rt.ready {
+    if use_gpu && rt_ready(rt) {
         logits = llama_forward_rt(m, kv, ids, nids, rt)
     } else {
         logits = llama_forward(m, kv, ids, nids)
@@ -514,7 +514,7 @@ pub fn llama_generate_spec_from_ids(
                 n_out = n_out + 1
                 var one = ck_alloc(1)
                 ck_set(&!one, 0, cur as f64)
-                if use_gpu && rt.ready {
+                if use_gpu && rt_ready(rt) {
                     logits = llama_forward_rt(m, kv, &one, 1, rt)
                 } else {
                     logits = llama_forward(m, kv, &one, 1)
@@ -524,7 +524,7 @@ pub fn llama_generate_spec_from_ids(
         } else {
             let l0 = kv.len
             var rows = attn_empty()
-            if use_gpu && rt.ready {
+            if use_gpu && rt_ready(rt) {
                 rows = llama_forward_rows_rt(m, kv, &d, kk, rt)
             } else {
                 rows = llama_forward_rows(m, kv, &d, kk)
@@ -569,7 +569,7 @@ pub fn llama_generate_spec_from_ids(
                 } else {
                     var one = ck_alloc(1)
                     ck_set(&!one, 0, bonus as f64)
-                    if use_gpu && rt.ready {
+                    if use_gpu && rt_ready(rt) {
                         logits = llama_forward_rt(m, kv, &one, 1, rt)
                     } else {
                         logits = llama_forward(m, kv, &one, 1)
