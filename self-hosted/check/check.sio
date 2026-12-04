@@ -5327,6 +5327,11 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             if effect_decide_discard_conflict(eff_pair.effects, eff_pair.count) {
                 checker_report_error_at_inplace(c, (*fd).span, 321, 0, 0, 0)
             }
+            // E323: the decision kernel may be defined only in metrology::judgement;
+            // a user `__sounio_decide` would answer the `decide` blocks in scope.
+            if name_eq_lit(name, "__sounio_decide") && !checker_in_judgement_kernel_module(c) {
+                checker_report_error_at_inplace(c, (*fd).span, 323, 0, 0, 0)
+            }
             let saved_sig_fndef = S3B_SIG_FNDEF
             S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
             let params_pair = checker_collect_fn_params_mut(c, (*fd).params)
@@ -12151,7 +12156,9 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
             // "value" = [118, 97, 108, 117, 101]
             // Epistemic enforcement: .value requires `with Epistemic` effect
             let epistemic_id: i64 = 8
-            if !has_effect_id((*c).current_effects, (*c).current_effect_count, epistemic_id) {
+            let in_kernel = has_effect_id((*c).current_effects, (*c).current_effect_count, 30)
+                && checker_in_judgement_kernel_module(c)
+            if !in_kernel && !has_effect_id((*c).current_effects, (*c).current_effect_count, epistemic_id) {
                 checker_report_error_at_inplace(c, e.span, 170, 0, 0, 0)
             }
             knowledge_inner(base_ty)
@@ -12175,6 +12182,11 @@ fn checker_check_field_access_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         } else if name_eq_lit(e.name, "iv") {
             // Certified Knightian interval enclosure `(lo, hi): (f64, f64)` (EPI-006 step 3b).
             // Ungated like `.variance`/`.confidence`: reads the uncertainty channel itself.
+            // Inside a decision it is refused (E321): the midpoint of a symmetric
+            // enclosure is the point estimate, a nominal decision by another road.
+            if has_effect_id((*c).current_effects, (*c).current_effect_count, 30) && !checker_in_judgement_kernel_module(c) {
+                checker_report_error_at_inplace(c, e.span, 321, 0, 0, 0)
+            }
             ty_tuple(TypeEntryList {
                 head: ty_f64(),
                 tail: Some(Box::new(TypeEntryList { head: ty_f64(), tail: None })),
@@ -17403,8 +17415,82 @@ fn checker_reject_acknowledge_in_decide_inplace(c: *mut Checker, e: Expr) with M
     }
 }
 
+// The decision kernel lives in exactly one module, metrology::judgement. It is
+// the only code that may read `.value` under `Decide`; its result is not
+// trusted, because the judgement's certificate is re-checked outside the
+// compiler (certified judgement ADR, S3).
+fn checker_in_judgement_kernel_module(c: *mut Checker) -> bool with Mut, Panic, Div, Alloc {
+    judgement_kernel_module_path((*c).current_module)
+}
+
+fn judgement_kernel_module_path(p: AstPath) -> bool with Mut, Panic, Div, Alloc {
+    if p.seg_count != 2 { return false }
+    let s0 = p.segments
+    if !(s0.head_len == 9 && s0.head_buf[0] == (109 as i8) && s0.head_buf[1] == (101 as i8) && s0.head_buf[2] == (116 as i8)
+        && s0.head_buf[3] == (114 as i8) && s0.head_buf[4] == (111 as i8) && s0.head_buf[5] == (108 as i8)
+        && s0.head_buf[6] == (111 as i8) && s0.head_buf[7] == (103 as i8) && s0.head_buf[8] == (121 as i8)) {
+        return false  // "metrology"
+    }
+    match s0.tail {
+        Some(t1) => {
+            let s1 = *t1
+            s1.head_len == 9 && s1.head_buf[0] == (106 as i8) && s1.head_buf[1] == (117 as i8) && s1.head_buf[2] == (100 as i8)
+                && s1.head_buf[3] == (103 as i8) && s1.head_buf[4] == (101 as i8) && s1.head_buf[5] == (109 as i8)
+                && s1.head_buf[6] == (101 as i8) && s1.head_buf[7] == (110 as i8) && s1.head_buf[8] == (116 as i8)  // "judgement"
+        }
+        None => false
+    }
+}
+
+// Certified judgement S1b. A `decide` block desugars (parser) to a call of
+// `__sounio_decide` that carries decide_mark(). Written by hand, the call would
+// reach the kernel around the admissibility check: E323. With the mark, the
+// item's class must be entailed by the ontology to be the target class: E322.
+fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(callee) => {
+            if !((*callee).kind == ExprKind::ExprIdent && name_eq_lit((*callee).name, "__sounio_decide")) {
+                return true
+            }
+        }
+        None => return true
+    }
+    if e.int_val != decide_mark() {
+        checker_report_error_at_inplace(c, e.span, 323, 0, 0, 0)
+        return false
+    }
+    // args: subject, lo, hi, w, rule, "A", "B"
+    var cur = e.args
+    var idx: i64 = 0
+    var a_name = empty_name()
+    var b_name = empty_name()
+    while idx < 8 {
+        match cur {
+            Some(node) => {
+                if idx == 5 { a_name = (*node).head.name }
+                if idx == 6 { b_name = (*node).head.name }
+                cur = (*node).tail
+            }
+            None => { idx = 8 }
+        }
+        idx = idx + 1
+    }
+    if !checker_onto_name_subclass_walk((*c).ontology_items, a_name, b_name, 0) {
+        checker_report_error_at_inplace(c, e.span, 322, 0, 0, 0)
+        print("   = not entailed: ")
+        e035_print_ident(a_name)
+        print(" ⊑ ")
+        e035_print_ident(b_name)
+        print("\n")
+    }
+    true
+}
+
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     checker_reject_acknowledge_in_decide_inplace(c, e)
+    if !checker_check_decide_call_inplace(c, e) {
+        return ty_error()
+    }
     if checker_reject_invalid_implicit_native_builtin_arity_inplace(c, e) {
         return ty_error()
     }
@@ -24464,6 +24550,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 318 { print("the turbofish of this struct literal has the wrong number of type arguments, or names a type its fields contradict") }
     else if code == 320 { print("impl target names no declared type (no struct, enum, primitive or type parameter of that name)") }
     else if code == 321 { print("a conformity decision cannot discard the measurement budget: Epistemic, acknowledge and require_confidence are refused inside `with Decide`") }
+    else if code == 322 { print("the item is not admissible for this decision: the ontology does not entail its class under the target class") }
+    else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
@@ -33713,7 +33801,9 @@ impl Checker {
                 // "value" = [118, 97, 108, 117, 101]
                 // Epistemic enforcement: .value requires `with Epistemic` effect
                 let epistemic_id: i64 = 8
-                if !has_effect_id(c.current_effects, c.current_effect_count, epistemic_id) {
+                let in_kernel = has_effect_id(c.current_effects, c.current_effect_count, 30)
+                    && judgement_kernel_module_path(c.current_module)
+                if !in_kernel && !has_effect_id(c.current_effects, c.current_effect_count, epistemic_id) {
                     c = c.report_error_at(e.span, 170, 0, 0, 0)
                 }
                 (c, knowledge_inner(base_ty))
@@ -33727,6 +33817,10 @@ impl Checker {
                 // "confidence" — IR field 2.
                 (c, ty_f64())
             } else if name_eq_lit(e.name, "iv") {
+                // E321 inside a decision: see the *mut twin above.
+                if has_effect_id(c.current_effects, c.current_effect_count, 30) && !judgement_kernel_module_path(c.current_module) {
+                    c = c.report_error_at(e.span, 321, 0, 0, 0)
+                }
                 (c, ty_tuple(TypeEntryList {
                     head: ty_f64(),
                     tail: Some(Box::new(TypeEntryList { head: ty_f64(), tail: None })),
