@@ -10,11 +10,51 @@
 # line (nothing may follow the payload), sha256 of each in the header. The node needs libcuda.
 set -euo pipefail
 
+# The default-seed reference check that ends the job. Kept in one function so --selftest runs
+# the exact text the job runs: a reference sha256 other than REF_SHA must lower ok and make the
+# job exit 1 even when both modes match ref.txt and every count holds (the reference itself
+# would then have moved, and the stated prediction failed).
+ref_tail() {
+cat <<TAIL
+if [[ $PREDICTED -eq 1 ]]; then
+  rs=\$(verdict "\$(sha256sum ref.txt | cut -c1-64)" $REF_SHA)
+  rec "r-pred-ref-sha-\$rs"
+  [[ "\$rs" == held ]] || ok=0
+else
+  rec "r-pred-none-seed-$SEED"
+fi
+rec "r-done-ok\$ok"
+# the job succeeds only if both modes exited 0, matched the reference and (default seed) every
+# predicted count and the reference sha256 held
+[[ \$ok -eq 1 ]] && exit 0
+exit 1
+TAIL
+}
+
+if [[ "${1:-}" == --selftest ]]; then
+  T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+  printf 'ref\n' > "$T/ref.txt"
+  good="$(sha256sum "$T/ref.txt" | cut -c1-64)"
+  run_tail() {  # ok_in, predicted, expected sha -> exit status of the tail
+    local PREDICTED=$2 SEED=20261202 REF_SHA=$3
+    ( cd "$T" && bash -c "rec() { :; }; verdict() { if [[ \"\$1\" == \"\$2\" ]]; then echo held; else echo failed; fi; }; ok=$1
+$(ref_tail)" ) >/dev/null 2>&1
+  }
+  st=0
+  run_tail 1 1 "$good" || { echo "selftest FAILED: matching reference sha refused" >&2; st=1; }
+  run_tail 1 1 "$(printf %064d 0)" && { echo "selftest FAILED: changed reference sha accepted" >&2; st=1; }
+  run_tail 0 1 "$good" && { echo "selftest FAILED: ok=0 from the modes ignored" >&2; st=1; }
+  run_tail 1 0 "$(printf %064d 0)" || { echo "selftest FAILED: non-default seed held to the reference sha" >&2; st=1; }
+  [[ $st -eq 0 ]] && echo "kir0_rmsnorm_ptx selftest passed (2 accepted, 2 refused)."
+  exit $st
+fi
+
 COMMIT="${1:?commit}"
 SM="${2:?sm}"
 GRES="${3:?gres}"
 SEED="${4:-20261202}"
 PREDICTED=0; [[ "$SEED" == 20261202 ]] && PREDICTED=1
+REF_SHA=6ca8244bbb77942d40e472556cf76b71e46ec335ff8db97d4fa83181ba126429
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$COMMIT" ]] || fail "checkout is not $COMMIT"
@@ -120,16 +160,7 @@ run_mode() {  # tag, extra flag, predicted counts
 }
 run_mode a "" "launches:174 host_refused:3 differ:0 untouched:3542 nan_canonicalised:0"
 run_mode b --force-requires "launches:180 host_refused:0 differ:0 untouched:3542 nan_canonicalised:0"
-if [[ $PREDICTED -eq 1 ]]; then
-  rec "r-pred-ref-sha-\$(verdict "\$(sha256sum ref.txt | cut -c1-64)" 6ca8244bbb77942d40e472556cf76b71e46ec335ff8db97d4fa83181ba126429)"
-else
-  rec "r-pred-none-seed-$SEED"
-fi
-rec "r-done-ok\$ok"
-# the job succeeds only if both modes exited 0, matched the reference and (default seed) every
-# predicted count held
-[[ \$ok -eq 1 ]] && exit 0
-exit 1
+$(ref_tail)
 __PAYLOAD__
 EOF
 tar -C "$W/p" -cz module.ptx cuda_rmsnorm_runner rmsnorm_cases | base64 -w 120

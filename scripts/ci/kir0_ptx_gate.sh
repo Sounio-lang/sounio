@@ -10,13 +10,19 @@
 #   * every f32 arithmetic instruction carries .rn.ftz (no .approx, no .full, no default
 #     rounding), cvt to f32 is .rn;
 #   * the reduction butterfly is shfl.sync.bfly 16 8 4 2 1, in that order;
-#   * every st.global stores a value that went through selp to 0x7FC00000 (2143289344).
+#   * there are as many selp to 0x7FC00000 (2143289344) as st.global.
+# The lint is textual (instruction counts and order), not a dataflow check: it does not prove
+# that the selp result is the register each store writes. That correspondence is held only by
+# the golden equality, i.e. by review of the golden. The selftest mutants are caught by the gate
+# as a whole (golden mismatch included), not necessarily by the lint line that targets them.
 # The reader/checker is shared with kir0_gfx1201.sio: the two copies (state marker to
 # emission marker) must be byte-identical, and every refusal mutant of kir0_gfx1201_gate.sh
 # must be refused (exit 1) by the PTX lowering too.
 #
 #   --selftest   mutate the lowering (div.rn.ftz -> div.approx.ftz, then butterfly 16 -> 8)
 #                and require the gate to catch each mutant.
+#   (always) scripts/silicon/kir0_rmsnorm_ptx.sh --selftest: the job's reference-sha check
+#                must fail the job on a mismatch.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -111,5 +117,7 @@ grep -E '^mutant ' "$ROOT/scripts/ci/kir0_gfx1201_gate.sh" >"$W/mutants.sh"
 [[ "$(wc -l <"$W/mutants.sh")" -ge 50 ]] || { echo "FAIL: fewer than 50 mutants found" >&2; fail=1; }
 # shellcheck disable=SC1090
 source "$W/mutants.sh"
+# the silicon job generator: its final reference-sha check must fail the job on a mismatch
+bash "$ROOT/scripts/silicon/kir0_rmsnorm_ptx.sh" --selftest || fail=1
 if (( fail )); then exit 1; fi
 echo "PASS: kir rmsnorm -> PTX == golden ($(sha256sum "$D/rmsnorm_kir0.ptx" | cut -c1-16)), det@0 lint clean; $refused/$total refusals"
