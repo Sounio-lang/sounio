@@ -5551,6 +5551,7 @@ fn checker_bind_import_unknown_with_mutability_inplace(c: *mut Checker, name: Na
 }
 
 fn checker_bind_import_unknown_inplace(c: *mut Checker, name: Name) with Mut, Panic, Div, Alloc {
+    if D1_BI_ON == 1 { d1_builtin_add(name) }
     checker_bind_import_unknown_with_mutability_inplace(c, name, false)
 }
 
@@ -7629,7 +7630,9 @@ fn checker_collect_type_alias_inplace(c: *mut Checker, name: Name, ty_opt: Optio
 // once before the loop, then collect each item directly through this
 // wrapper instead of round-tripping through checker_collect_items_inplace.
 pub fn checker_collect_runtime_builtins_once_mut(c: *mut Checker) with Mut, Panic, Div, Alloc {
+    D1_BI_ON = 1
     checker_collect_runtime_builtins_inplace(c)
+    D1_BI_ON = 0
 }
 
 pub fn checker_collect_item_only_mut(c: *mut Checker, item: Item) with Mut, Panic, Div, Alloc, IO {
@@ -7641,7 +7644,9 @@ pub fn checker_collect_items_inplace(c: *mut Checker, items: Option<Box<ItemList
     // ontology subclass relations by name (E009 subsumption). Single shallow
     // pointer write — persists where deep ontology_kernel mutation does not.
     (*c).ontology_items = items
+    D1_BI_ON = 1
     checker_collect_runtime_builtins_inplace(c)
+    D1_BI_ON = 0
     // Effects first: a `with X` in a signature is resolved while that
     // signature is collected, so X must already be registered even when its
     // `effect X { .. }` comes later in the file. The multi-module driver
@@ -19044,11 +19049,44 @@ fn d1_summary_of_slot(b: i64) -> i64 with Mut, Panic, Div, Alloc {
     mask
 }
 
+// R1d v2: runtime builtins (bound by checker_collect_runtime_builtins_inplace) have no
+// body here, so a user fn that shares the name (io/binary::read_i64 vs the read_i64
+// builtin) must not lend its summary. Their calls stay conservative.
+var D1_BI_ON: i64 = 0
+var D1_BI_PTR: i64 = 0
+var D1_BI_N: i64 = 0
+
+fn d1_is_builtin(h: i64) -> bool with Mut, Panic, Div {
+    if D1_BI_PTR == 0 { return false }
+    var i: i64 = 0
+    while i < D1_BI_N {
+        let p = (D1_BI_PTR + i * 8) as *mut i64
+        if *p == h { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn d1_builtin_add(n: Name) with Mut, Panic, Div, Alloc {
+    let h = d1_hash(n)
+    if d1_is_builtin(h) { return }
+    if D1_BI_PTR == 0 {
+        let st = heap_alloc(16384) as *mut i64
+        if st == 0 as *mut i64 { return }
+        D1_BI_PTR = st as i64
+    }
+    if D1_BI_N >= 2048 { return }
+    let p = (D1_BI_PTR + D1_BI_N * 8) as *mut i64
+    *p = h
+    D1_BI_N = D1_BI_N + 1
+}
+
 // Union of the summaries of every registered fn with this name; -1 when none is
 // registered (builtin, method or unknown: conservative).
 fn d1_call_mask(n: Name) -> i64 with Mut, Panic, Div, Alloc {
     if D1_FN_PTR == 0 { return -1 }
     let h = d1_hash(n)
+    if d1_is_builtin(h) { return -1 }
     var i: i64 = h % D1_FN_SLOTS
     if i < 0 { i = 0 - i }
     var found: i64 = 0
@@ -19075,7 +19113,9 @@ fn d1_call_mask(n: Name) -> i64 with Mut, Panic, Div, Alloc {
         i = (i + 1) % D1_FN_SLOTS
         probes = probes + 1
     }
-    if found == 0 { return -1 }
+    // v2 (strict): a name with more than one body is ambiguous -- the call may
+    // resolve to any of them or to none -- so it is conservative.
+    if found != 1 { return -1 }
     mask
 }
 
