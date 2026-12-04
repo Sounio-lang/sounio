@@ -177,6 +177,9 @@ def mulV (node : Nat) (p : List Nat) : Val → Val → Except Err Val
   | .num a, .kn c ts => .ok (.kn (a * c) (ts.map (Term.scale a)))
   | .kn c ts, .num b => .ok (.kn (b * c) (ts.map (Term.scale b)))
   | .kn c ts, .kn d us =>
+      -- Source-driven residue (2026-12-04): a product of two term-free
+      -- Knowledge values is exact and creates no residue term.
+      if ts = [] ∧ us = [] then .ok (.kn (c * d) []) else
       let r := rad ts * rad us
       mkKn (c * d) (ts.map (Term.scale d) ++ us.map (Term.scale c)
                      ++ [{ src := .fresh node p, lo := -r, hi := r, c := 1,
@@ -283,14 +286,22 @@ def tyScale : Ty → Option Ty
   | .kn a k => some (.kn a k)
   | .pair _ _ => none
 
-/-- The residue of a bilinear node always enters the A set. It enters the K set
-    too unless both K sets are provably empty, in which case no Knightian term
-    can reach the product and the residue is aleatory. -/
+/-- Source-driven residue (2026-12-04). The residue of a bilinear node enters
+    the A set unless all four input sets are provably empty: then no source can
+    reach the product, no residue term is created at run time, and the product
+    is exact. It enters the K set too unless both K sets are provably empty, in
+    which case no Knightian term can reach the product and the residue is
+    aleatory. The rule depends only on which sources reach the operands, never
+    on the type's shape, so one source summary serves every instantiation of a
+    generic (ADR-033 decision 10). -/
 def tyMul (node : Nat) (p : List Nat) : Ty → Ty → Option Ty
   | .num, .num => some .num
   | .num, .kn a k => some (.kn a k)
   | .kn a k, .num => some (.kn a k)
   | .kn a k, .kn a' k' =>
+      if a = .known [] ∧ a' = .known [] ∧ k = .known [] ∧ k' = .known [] then
+        some (.kn (.known []) (.known []))
+      else
       let fr : SSet := .known [.fresh node p]
       some (.kn ((a.join a').join fr)
         (if k = .known [] ∧ k' = .known [] then k.join k' else (k.join k').join fr))
@@ -565,6 +576,16 @@ theorem no_kn_of_empty {c : Int} {ts : List Term} {a : SSet}
   have := h t ht
   simp [hk, inSet] at this
 
+/-- A Knowledge value typed with two empty static sets carries no term. -/
+theorem nil_of_hasTy_empty {c : Int} {ts : List Term}
+    (h : HasTy (.kn c ts) (.kn (.known []) (.known []))) : ts = [] := by
+  cases ts with
+  | nil => rfl
+  | cons t ts =>
+    exfalso
+    have := h t (List.mem_cons_self ..)
+    cases t.kn <;> simp [inSet] at this
+
 theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : Nat) (p : List Nat)
     {va vb : Val} {ta tb t : Ty}
     (ha : HasTy va ta) (hna : NamedOK occ va)
@@ -624,8 +645,25 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
         | num => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
         | kn a' k' =>
-          simp only [tyMul, Option.some.injEq] at ht
+          by_cases hall : a = .known [] ∧ a' = .known [] ∧ k = .known [] ∧ k' = .known []
+          · obtain ⟨h1, h2, h3, h4⟩ := hall
+            subst h1; subst h2; subst h3; subst h4
+            have e1 := nil_of_hasTy_empty ha
+            have e2 := nil_of_hasTy_empty hb
+            subst e1; subst e2
+            simp [tyMul] at ht
+            subst ht
+            refine ⟨.kn (c * d) [], by simp [mulV], ?_, ?_⟩
+            · intro t ht; simp at ht
+            · intro t ht; simp [terms] at ht
+          rw [tyMul, if_neg hall, Option.some.injEq] at ht
           subst ht
+          by_cases hnil : ts = [] ∧ us = []
+          · obtain ⟨e1, e2⟩ := hnil
+            subst e1; subst e2
+            refine ⟨.kn (c * d) [], by simp [mulV], ?_, ?_⟩
+            · intro t ht; simp at ht
+            · intro t ht; simp [terms] at ht
           let r := rad ts * rad us
           let fr : Term := { src := .fresh node p, lo := -r, hi := r, c := 1,
                              kn := (ts ++ us).any (·.kn) }
@@ -639,6 +677,7 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
             · simp at h
               subst h
               simp [fr] at hs
+          rw [mulV, if_neg hnil]
           refine ⟨_, mkKn_ok hc _ _ hn, ?_, hn⟩
           -- Both K sets of the product dominate k and k'.
           have hKl : ∀ s, inSet k s → inSet (if k = .known [] ∧ k' = .known [] then k.join k'
@@ -1113,5 +1152,16 @@ example : consistentB [(3, 0, 1), (3, 2, 3)] = false := by decide
 
 /-- Reversed bounds are refused by the checker. -/
 example : typeOf wFns 10 [] [] (.knight 3 2 1) = none := by rfl
+
+
+/-! Source-driven residue (2026-12-04): a product of two term-free Knowledge
+    values is exact in the type and creates no residue at run time. -/
+example : typeOf wFns 10 [(0, .kn (.known []) (.known []))] [] (.mulk 5 (.var 0) (.var 0)) =
+    some (.kn (.known []) (.known [])) := by rfl
+example : eval oracle wFns 10 [(0, .kn 3 [])] [] (.mulk 5 (.var 0) (.var 0)) =
+    .ok (.kn 9 []) := by rfl
+/-- Any source reaching an operand still produces the residue in A. -/
+example : typeOf wFns 10 [(0, .kn (.known [.named 2]) (.known []))] [] (.mulk 5 (.var 0) (.var 0)) =
+    some (.kn (.known [.named 2, .named 2, .fresh 5 []]) (.known [])) := by rfl
 
 end SCCore
