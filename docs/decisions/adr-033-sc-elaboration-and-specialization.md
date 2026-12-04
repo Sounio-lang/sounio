@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 
 # ADR-033: One elaborator infers implicit arguments; specialization is a pass over Sounio Core
 
-- Status: **Proposed** (2026-12-03)
+- Status: **Proposed** (2026-12-03; decision 9 added 2026-12-04)
 - Deciders: Demetrios Chiuratto Agourakis
 - Refines: ADR-032 migration step 2 (node ids; elaboration to SC alongside today's path). Interacts with ADR-030 (generation chain) and ADR-026 (phase arenas).
 
@@ -61,8 +61,8 @@ Decision 3 says solved metavariables are checked by Core Lint and its two twins 
 3. **The parser has no node ids** (ADR-032 step 2's first item).
 
 Consequences for sequencing:
-- The shadow comparison (decisions 5–6) does not depend on the lint: layers (a)–(c) compare two pipelines, not a pipeline with a checker. Slice PRs are gated by the shadow comparison.
-- Lint/twin agreement on generic SC is gated separately, by ADR-032's step-2 exit criterion (gen2 holds and the elaborated SC of the corpus passes Core Lint) and by the N-12 DEMONSTRATED criterion (Sounio lint and both twins agree on the whole corpus). It needs (1) and (2) first.
+- **Order (decision 9 below): generic SC is completed before any slice.** The shadow comparison (decisions 5–6) does not itself need the lint, since layers (a)–(c) compare two pipelines; the founder chose to have every slice born checked by Core Lint and its twins rather than validated by the shadow alone.
+- Lint/twin agreement on generic SC is also ADR-032's step-2 exit criterion (gen2 holds and the elaborated SC of the corpus passes Core Lint) and the N-12 DEMONSTRATED criterion (Sounio lint and both twins agree on the whole corpus).
 - **Grammar and Lean extension:** SC gains item-level type abstraction over types, explicit type application at use sites, and bounds as obligations the lint re-checks on every explicit type argument (the elaborator's E315 refusals must coincide with the lint's).
 
 ## Proof obligation added to ADR-032
@@ -89,6 +89,11 @@ Consequences for sequencing:
 - Per slice: every witness of `tests/generic_body_check` in the slice passes the gate under the new pipeline; full-corpus shadow comparison with zero disagreement inside the slice on (a), (b) and (c); coverage reported as a number; gen2 fixed point.
 - For the switch (retiring the pre-pass): coverage 100 % (no Undecided-u), zero disagreement on (c) over the whole corpus, gen2 fixed point; inside the step-3 window.
 
-## Open
+## Decision 9 (founder, 2026-12-04): generic SC first, complete
 
-- Order between the SC grammar/Lean extension (prerequisite 1) and slice 1 of the elaborator.
+Before slice 1 of the elaborator, all three land:
+1. the generic extension of `docs/compiler/SC_GRAMMAR_AND_TYPING.md` (type abstraction, explicit type application, bounds as obligations);
+2. the same extension in `formal/SCCore.lean`, with `typeOf` covering it and theorems (a)/(b) re-proved over it; `#print axioms` on each;
+3. Core Lint, in Sounio and its OCaml twin, covering the extended fragment, with the agreement of both (and of the Lean `typeOf`) measured on hand-written generic SC witnesses.
+
+Rejected: starting slice 1 now (risk of fixing an SC shape before the grammar exists) and grammar-only first with Lean and lint in parallel (slices would be validated by the shadow comparison alone until the lint arrives). Cost accepted: the elaborator starts later.
