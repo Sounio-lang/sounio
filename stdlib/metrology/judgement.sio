@@ -1,0 +1,93 @@
+// stdlib/metrology/judgement.sio — the certified conformity judgement (kernel)
+//
+// A `decide` block (compiler syntax) desugars to a call of `__sounio_decide`
+// below. Three rules around it live in the checker, not here:
+//   E321  a `with Decide` body may not discard the measurement budget
+//         (`.value`, `acknowledge`, `require_confidence`, `.iv`, or any
+//         discarding callee);
+//   E322  the item's class must be entailed by the ontology to be under the
+//         target class (admissibility, checked at compile time);
+//   E323  `__sounio_decide` is reachable only through a `decide` block and
+//         may be defined only in this module.
+// This module is the only code that reads `.value` under `Decide`. It is not
+// trusted: the certificate it prints carries the decided value, its standard
+// uncertainty, the limits, the guard band, the rule and the outcome, and an
+// independent checker recomputes the decision from them (certified judgement
+// ADR, S3). `Judgement` has private fields, so only this module builds one.
+//
+// Decision rules (JCGM 106:2012, §8):
+//   simple acceptance   (rule 0): accept iff  lo <= y <= hi
+//   guarded acceptance  (rule 1): acceptance interval [lo + w, hi - w];
+//                                 accept iff y lies in it
+// Outcome: 1 conform (accepted); 0 nonconform (y outside the tolerance
+// interval); 2 indeterminate (rejected by the guard band while y lies inside
+// the tolerance interval). Under simple acceptance outcome 2 does not occur.
+// Expanded uncertainty in the certificate: U = 2 u (coverage factor k = 2).
+
+pub struct Judgement {
+    outcome: i64,
+    y: f64,
+    u: f64,
+    lo: f64,
+    hi: f64,
+    w: f64,
+    rule: i64,
+    item: string,
+    target: string,
+}
+
+pub fn __sounio_decide(k: Knowledge<f64>, lo: f64, hi: f64, w: f64, rule: i64, item: string, target: string) -> Judgement with Decide {
+    let y = k.value
+    let u = sqrt(k.variance)
+    var acc_lo = lo
+    var acc_hi = hi
+    if rule == 1 {
+        acc_lo = lo + w
+        acc_hi = hi - w
+    }
+    var outcome: i64 = 0
+    if y >= acc_lo && y <= acc_hi {
+        outcome = 1
+    } else if y >= lo && y <= hi {
+        outcome = 2
+    }
+    Judgement { outcome: outcome, y: y, u: u, lo: lo, hi: hi, w: w, rule: rule, item: item, target: target }
+}
+
+// The outcome of the judgement. Reading it is not a discard of the measurement
+// budget: the decision was taken with the budget, by the kernel above, and a
+// Judgement cannot be built from a bool or a confidence (private fields). So
+// the outcome is readable inside a decision, and an action can branch on it.
+pub fn judgement_conforms(j: Judgement) -> bool {
+    j.outcome == 1
+}
+
+pub fn judgement_outcome(j: Judgement) -> i64 {
+    j.outcome
+}
+
+// The certificate, one `key value` per line, for the independent checker.
+pub fn judgement_certificate(j: Judgement) with IO {
+    print("sounio-judgement v0\n")
+    print("rule ")
+    if j.rule == 1 { print("guarded-acceptance\n") } else { print("simple-acceptance\n") }
+    print("item ")
+    print(j.item)
+    print("\ntarget ")
+    print(j.target)
+    print("\nadmissibility entailed-at-compile-time\n")
+    print("y ")
+    print_f64(j.y)
+    print("\nu ")
+    print_f64(j.u)
+    print("\nU_k2 ")
+    print_f64(2.0 * j.u)
+    print("\nlo ")
+    print_f64(j.lo)
+    print("\nhi ")
+    print_f64(j.hi)
+    print("\nw ")
+    print_f64(j.w)
+    print("\noutcome ")
+    if j.outcome == 1 { print("conform\n") } else if j.outcome == 2 { print("indeterminate\n") } else { print("nonconform\n") }
+}
