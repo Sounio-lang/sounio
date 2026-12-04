@@ -15464,7 +15464,29 @@ pub fn native_v2_core_emit_driver_global_store_into(nc: &! NativeCompiler, globa
 // unsigned, so a negative index and an index at or above the length both fail.
 // Exit status 101 marks an index out of bounds. rax is clobbered; rdx and rbx
 // are preserved.
+//
+// A global array lives in BSS without an object header. The by-reference
+// paths hand it over as base = V - header (native_v2_ref_array_resolve_base),
+// so the flags slot of that base is not a length: for the first global it is
+// below BSS, in the unmapped gap after the image (SIGSEGV), and for any other
+// global it is an element of the previous one (a false 101 on an in-range
+// index, or a missed out-of-range one). A base in the ref-array BSS window,
+// [BSS_BASE_LINUX - header, window end - header), has no known length and
+// skips the check, like flags = 0. Measured on E2 paired (Slurm 34103) and
+// tests/madaros-bounds/global_by_ref.sio, global_first_by_ref.sio.
+fn nc_bounds_check_bss_low() -> i64 { BSS_BASE_LINUX - native_v2_object_header_size() }
+fn nc_bounds_check_bss_span() -> i64 { native_v2_ref_array_bss_window_end() - BSS_BASE_LINUX }
+
 fn nc_emit_index_bounds_check(nc: &! NativeCompiler) with Mut, Panic, Div {
+    // rax = base - bss_low; unsigned rax < span means the base is a BSS global.
+    nc_emit_mov_reg_reg(nc, 0, 2)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x2d)   // sub rax, imm32
+    nc_emit_u32_le(nc, nc_bounds_check_bss_low() & 0xFFFFFFFF)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x3d)   // cmp rax, imm32
+    nc_emit_u32_le(nc, nc_bounds_check_bss_span() & 0xFFFFFFFF)
+    let bss_jb = (*nc).code.len
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x82)   // jb unknown
+    nc_emit_u32_le(nc, 0)
     nc_emit_mov_reg_reg(nc, 0, 2)
     nc_emit_load_rax_mem_rax_disp32(nc, native_v2_object_header_field_flags())
     // flags = 0 is every non-array object (tuples are index-addressed through
@@ -15491,6 +15513,7 @@ fn nc_emit_index_bounds_check(nc: &! NativeCompiler) with Mut, Panic, Div {
     }
     let in_bounds_offset = (*nc).code.len
     nc_patch_u32_le(nc, unknown_jz + 2, in_bounds_offset - (unknown_jz + 6))
+    nc_patch_u32_le(nc, bss_jb + 2, in_bounds_offset - (bss_jb + 6))
 }
 
 pub fn native_v2_core_emit_local_array_load_into(nc: &! NativeCompiler, dst: i64, base_reg: i64, idx_reg: i64) with Mut, Panic, Div {
