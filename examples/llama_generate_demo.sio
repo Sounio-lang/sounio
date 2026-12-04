@@ -10,7 +10,7 @@ use llm::bpe::{Bpe, bpe_decode_token, bpe_encode, bpe_load}
 use llm::llama::{kv_new, llama_forward, llama_load}
 use llm::safetensors::{st_byte_at}
 use hetero::runtime::{Runtime, rt_open}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_len, ck_set}
 
 fn putb(buf: *mut u8, i: i64, v: i64) {
     let w = read_i64(buf as *mut i64, i / 8)
@@ -51,11 +51,11 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         i = i + 1
     }
     let enc = bpe_encode(&bp, pbuf, plen)
-    let nseq = enc.len + 1
+    let nseq = ck_len(enc) + 1
     var ids = ck_alloc(nseq + 8)
     ck_set(&!ids, 0, 0.0)
     i = 0
-    while i < enc.len {
+    while i < ck_len(enc) {
         ck_set(&!ids, 1 + i, ck_get(&enc, i))
         i = i + 1
     }
@@ -76,9 +76,9 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     var kv2 = kv_new(&m, 512)
     ck_set(&!seed, 0, 12345.0)
     let o2 = llama_generate_from_ids(&!m, &!kv2, &rt, use_gpu, &ids, nseq, g, &!seed)
-    var same = o1.len == o2.len
+    var same = ck_len(o1) == ck_len(o2)
     i = 0
-    while i < o1.len {
+    while i < ck_len(o1) {
         if ck_get(&o1, i) != ck_get(&o2, i) { same = false }
         if ck_get(&o1, i) < 0.0 || ck_get(&o1, i) >= (m.cfg.vocab as f64) { ok = false }
         i = i + 1
@@ -87,12 +87,12 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     let dbuf = heap_alloc(8192)
     print("greedy [")
     i = 0
-    while i < o1.len {
+    while i < ck_len(o1) {
         print_tok(&bp, ck_get(&o1, i) as i64, dbuf)
         i = i + 1
     }
     print("] n=")
-    print_int(o1.len)
+    print_int(ck_len(o1))
     print("\n")
 
     // temp/top-p: finite, in-vocab, and greedy single-step agrees with argmax
@@ -101,20 +101,20 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     let gt = GenCfg { max_new: max_new, eos: 2, temp: 0.8, top_p: 0.9, greedy: false }
     let o3 = llama_generate_from_ids(&!m, &!kv3, &rt, use_gpu, &ids, nseq, gt, &!seed)
     i = 0
-    while i < o3.len {
+    while i < ck_len(o3) {
         if ck_get(&o3, i) < 0.0 || ck_get(&o3, i) >= (m.cfg.vocab as f64) { ok = false }
         i = i + 1
     }
     print("temp/top-p [")
     i = 0
-    while i < o3.len {
+    while i < ck_len(o3) {
         print_tok(&bp, ck_get(&o3, i) as i64, dbuf)
         i = i + 1
     }
     print("] n=")
-    print_int(o3.len)
+    print_int(ck_len(o3))
     print("\n")
-    if o3.len <= 0 { ok = false; print("FAIL empty sample\n") }
+    if ck_len(o3) <= 0 { ok = false; print("FAIL empty sample\n") }
 
     var kv4 = kv_new(&m, 512)
     let l1 = llama_forward(&!m, &!kv4, &ids, nseq)

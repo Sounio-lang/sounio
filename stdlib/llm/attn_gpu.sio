@@ -11,11 +11,11 @@ use hetero::cuda_exec::{CudaExec, ce_function, ce_module_log}
 use hetero::probe_cuda::{pb_cstr}
 use hetero::runtime::{Runtime, rt_mul_mat_id_q4k, rt_mul_mat_id_q5k}
 use hetero::cublas_bench::{gb_host_f32, gb_host_get, gb_host_set}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set, ck_max_abs_diff}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_empty, ck_get, ck_len, ck_max_abs_diff, ck_ptr, ck_set, ck_truncate}
 use math::pure::{exp, sqrt}
 
 fn attn_empty() -> CpuBuf {
-    CpuBuf { data: 0 as *mut f64, len: 0 }
+    ck_empty()
 }
 
 fn attn_num(i: i64) -> string with Alloc {
@@ -264,7 +264,7 @@ fn attn_lcg_next(seed: &!CpuBuf) -> f64 with Mut, Panic {
 pub fn llama_sample_temp_top_p(logits: &CpuBuf, temp: f64, top_p: f64, seed: &!CpuBuf) -> i64 with Alloc, Mut, Panic, Div, IO {
     if temp <= 0.0 { attn_fail("llama_sample_temp_top_p: temp must be > 0\n") }
     if top_p <= 0.0 || top_p > 1.0 { attn_fail("llama_sample_temp_top_p: top_p must be in (0, 1]\n") }
-    let n = logits.len
+    let n = ck_len(logits)
     if n <= 0 { attn_fail("llama_sample_temp_top_p: empty logits\n") }
     var mx = ck_get(logits, 0)
     var i: i64 = 1
@@ -403,7 +403,7 @@ pub fn llama_generate_from_ids(
         ck_set(&!out, n_out, cur as f64)
         n_out = n_out + 1
     }
-    out.len = n_out
+    ck_truncate(&!out, n_out)
     out
 }
 // M1 lookup drafter (prompt-lookup decoding): h holds prompt +
@@ -467,7 +467,7 @@ pub fn llama_generate_spec_from_ids(
     }
     var cur = llama_argmax(&logits)
     if cur == cfg.eos {
-        out.len = 0
+        ck_truncate(&!out, 0)
         return out
     }
     while n_out < cfg.max_new {
@@ -535,7 +535,7 @@ pub fn llama_generate_spec_from_ids(
                 var lr = ck_alloc(m.cfg.vocab)
                 var v: i64 = 0
                 while v < m.cfg.vocab {
-                    write_f64(lr.data, v, read_f64(rows.data, (na - 1) * m.cfg.vocab + v))
+                    write_f64(ck_ptr(lr), v, read_f64(ck_ptr(rows), (na - 1) * m.cfg.vocab + v))
                     v = v + 1
                 }
                 if llama_argmax(&lr) != ck_get(&d, na) as i64 { break }
@@ -560,7 +560,7 @@ pub fn llama_generate_spec_from_ids(
                 var br = ck_alloc(m.cfg.vocab)
                 var v2: i64 = 0
                 while v2 < m.cfg.vocab {
-                    write_f64(br.data, v2, read_f64(rows.data, (na - 1) * m.cfg.vocab + v2))
+                    write_f64(ck_ptr(br), v2, read_f64(ck_ptr(rows), (na - 1) * m.cfg.vocab + v2))
                     v2 = v2 + 1
                 }
                 let bonus = llama_argmax(&br)
@@ -582,6 +582,6 @@ pub fn llama_generate_spec_from_ids(
             }
         }
     }
-    out.len = n_out
+    ck_truncate(&!out, n_out)
     out
 }
