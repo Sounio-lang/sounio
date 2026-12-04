@@ -1,0 +1,296 @@
+// self-hosted/gpu/sass_encode.sio
+// NVIDIA SASS encoder, sm_75 (Turing) and sm_89 (Ada) — first subset (milestone 1 of the
+// NVIDIA own-SASS + ioctl front; claude/backlog/2026-12-04-nvidia-sass-ioctl-front-decision.md).
+//
+// An instruction is 128 bits. It is the bitwise OR of a per-form template and its fields,
+// each placed at a fixed bit range (bit 0 = least significant bit of the low 64-bit word):
+//   g    guard predicate      [12:14]   (7 = PT)     gn   guard negate      [15]
+//   d    destination          [16:23]   (255 = RZ)   a    first source      [24:31]
+//   b    second source reg    [32:39]                c    third source reg  [64:71]
+//   i    32-bit immediate     [32:63]                k    constant-bank word offset [40:53] (bank 0)
+//   pd   predicate dest       [81:83]                pp   predicate source  [87:89]
+//   ppn  predicate negate     [90]                   lut  LOP3 truth table  [72:79]
+//   sr   special register     [72:79]                lane SHFL lane mask    [53:57]
+//   off  signed memory offset [40:63]                rel  signed branch displacement [32:81]
+//   ctrl scheduling control   [105:127] (stall, yield, write/read barriers, wait mask, reuse)
+// Templates and field ranges were derived from ptxas 12.9 output (opcode bits = the words with
+// the fields cleared, consistent across every sample) and checked by round trip through
+// nvdisasm 13.2 on sm_75 and sm_89: both are measurement tools only, never part of a build.
+// The receipt is claude/research/2026-12-04-sass-encoder-m1-receipt.md (Project).
+// Independent twin: tests/oracles/sass/encode_twin.cpp (C++23). Gate: scripts/ci/sass_encoder_gate.sh.
+//
+// Memory forms differ by arch: sm_89 LDG.E / STG.E address through the descriptor in UR4
+// (ULDC.64 UR4, c[0x0][0x118] first); sm_75 uses LDG.E.SYS and STG.E.SYS [R.64+UR4].
+// A field outside its range is refused (exit 1), never truncated.
+//
+// Usage: SOUNIO_SOUC_ENGINE=madaros souc compile sass_encode.sio -o enc.elf; enc.elf corpus.tsv
+// corpus.tsv: "<arch>\t<FORM>\t<fields in the form's order, space separated>"; values are
+// decimal or 0x-prefixed lower-case hex, with an optional leading '-' for off and rel.
+// Output: one line per instruction, "<low 64 bits> <high 64 bits>" as 16 hex digits each.
+
+fn hex_digit(d: i64) -> string {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" }
+    else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" }
+    else if d == 8 { "8" } else if d == 9 { "9" } else if d == 10 { "a" } else if d == 11 { "b" }
+    else if d == 12 { "c" } else if d == 13 { "d" } else if d == 14 { "e" } else { "f" }
+}
+
+fn print_word(w: i64) with IO, Mut, Panic, Div {
+    var shift: i64 = 268435456
+    while shift >= 1 {
+        print(hex_digit((w / shift) % 16))
+        shift = shift / 16
+    }
+}
+
+fn field_at(line: string, delim: i64, idx: i64) -> string with Mut, Panic, Div {
+    let n = str_len(line)
+    var k: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str_char_at(line, i) == delim {
+            if k == idx {
+                return str_slice(line, start, i)
+            }
+            k = k + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn count_fields(line: string, delim: i64) -> i64 with Mut, Panic, Div {
+    if str_len(line) == 0 { return 0 }
+    var k: i64 = 1
+    var i: i64 = 0
+    while i < str_len(line) {
+        if str_char_at(line, i) == delim { k = k + 1 }
+        i = i + 1
+    }
+    k
+}
+
+fn hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    0 - 1
+}
+
+// Whole-token decimal or 0x hex, optional '-', at most 15 digits (no i64 overflow);
+// `g_parse_ok` is cleared on any malformed token.
+var g_parse_ok: bool = true
+
+fn parse_int(s: string) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    var neg = false
+    if str_len(s) > 0 && str_char_at(s, 0) == 45 { neg = true; i = 1 }
+    var base: i64 = 10
+    if str_len(s) > i + 2 && str_char_at(s, i) == 48 && str_char_at(s, i + 1) == 120 { base = 16; i = i + 2 }
+    if str_len(s) - i < 1 || str_len(s) - i > 15 { g_parse_ok = false; return 0 }
+    var v: i64 = 0
+    while i < str_len(s) {
+        let d = hex_val(str_char_at(s, i) as i64)
+        if d < 0 || d >= base { g_parse_ok = false; return 0 }
+        v = v * base + d
+        i = i + 1
+    }
+    if neg { return 0 - v }
+    v
+}
+
+// a 64-bit word given as 16 hex digits, into two 32-bit halves of t at index j, j+1
+fn put_hex64(s: string, t: &![i64; 4], j: i64) with Mut, Panic, Div {
+    var hi: i64 = 0
+    var lo: i64 = 0
+    var i: i64 = 0
+    while i < 16 {
+        let d = hex_val(str_char_at(s, i) as i64)
+        if i < 8 { hi = hi * 16 + d } else { lo = lo * 16 + d }
+        i = i + 1
+    }
+    (*t)[j as usize] = lo
+    (*t)[(j + 1) as usize] = hi
+}
+
+fn tmpl(t: &![i64; 4], lo: string, hi: string, fields: string) -> string with Mut, Panic, Div {
+    put_hex64(lo, t, 0)
+    put_hex64(hi, t, 2)
+    fields
+}
+
+// ---------------------------------------------------------------- forms
+
+// Writes the form's template into t and returns its field list, "" for an unknown form.
+fn form(name: string, arch: i64, t: &![i64; 4]) -> string with Mut, Panic, Div {
+    if arch != 75 && arch != 89 { return "" }
+    if str_eq(name, "FADD_FTZ_RRR") { return tmpl(t, "0000000000000221", "0000000000010000", "g gn d a b ctrl") }
+    if str_eq(name, "FMUL_FTZ_RRR") { return tmpl(t, "0000000000000220", "0000000000410000", "g gn d a b ctrl") }
+    if str_eq(name, "FFMA_FTZ_RRRR") { return tmpl(t, "0000000000000223", "0000000000010000", "g gn d a b c ctrl") }
+    if str_eq(name, "IADD3_RIR") { return tmpl(t, "0000000000000810", "0000000007ffe000", "g gn d a i c ctrl") }
+    if str_eq(name, "LOP3_RIR") { return tmpl(t, "0000000000000812", "00000000078e0000", "g gn d a i c lut ctrl") }
+    if str_eq(name, "ISETP_GE_U32_RR") { return tmpl(t, "000000000000020c", "0000000003f06070", "g gn pd a b ctrl") }
+    if str_eq(name, "ISETP_GE_U32_RI") { return tmpl(t, "000000000000080c", "0000000003f06070", "g gn pd a i ctrl") }
+    if str_eq(name, "ISETP_GE_U32_RK") { return tmpl(t, "0000000000000a0c", "0000000003f06070", "g gn pd a k ctrl") }
+    if str_eq(name, "SEL_RRR") { return tmpl(t, "0000000000000207", "0000000000000000", "g gn d a b pp ppn ctrl") }
+    if str_eq(name, "SEL_RIR") { return tmpl(t, "0000000000000807", "0000000000000000", "g gn d a i pp ppn ctrl") }
+    if str_eq(name, "SHF_R_U32_HI") { return tmpl(t, "0000000000000819", "0000000000011600", "g gn d a i c ctrl") }
+    if str_eq(name, "MOV_I") { return tmpl(t, "0000000000000802", "0000000000000f00", "g gn d i ctrl") }
+    if str_eq(name, "MOVK") { return tmpl(t, "00000000ff000624", "00000000078e00ff", "g gn d k ctrl") }
+    if str_eq(name, "S2R") { return tmpl(t, "0000000000000919", "0000000000000000", "g gn d sr ctrl") }
+    if str_eq(name, "SHFL_BFLY") { return tmpl(t, "0c001f0000000f89", "00000000000e0000", "g gn d a lane ctrl") }
+    if str_eq(name, "BRA") { return tmpl(t, "0000000000000947", "0000000000000000", "g gn rel pp ppn ctrl") }
+    if str_eq(name, "EXIT") { return tmpl(t, "000000000000094d", "0000000000000000", "g gn pp ppn ctrl") }
+    if str_eq(name, "NOP") { return tmpl(t, "0000000000000918", "0000000000000000", "g gn ctrl") }
+    if str_eq(name, "ULDC64") { return tmpl(t, "0000000000000ab9", "0000000000000a00", "g gn d k ctrl") }
+    if str_eq(name, "LDG_E") && arch == 89 { return tmpl(t, "0000000400000981", "000000000c1e1900", "g gn d a off ctrl") }
+    if str_eq(name, "STG_E") && arch == 89 { return tmpl(t, "0000000000000986", "000000000c101904", "g gn a b off ctrl") }
+    if str_eq(name, "LDG_E_SYS") && arch == 75 { return tmpl(t, "0000000000000381", "00000000001ee900", "g gn d a off ctrl") }
+    if str_eq(name, "STG_E_SYS_UR") && arch == 75 { return tmpl(t, "0000000000000986", "000000000c10e904", "g gn a b off ctrl") }
+    ""
+}
+
+// bit position and width of a field; signed fields wrap negative values into two's complement
+fn fpos(f: string) -> i64 with Mut, Panic {
+    if str_eq(f, "g") { return 12 }
+    if str_eq(f, "gn") { return 15 }
+    if str_eq(f, "d") { return 16 }
+    if str_eq(f, "a") { return 24 }
+    if str_eq(f, "b") { return 32 }
+    if str_eq(f, "c") { return 64 }
+    if str_eq(f, "i") { return 32 }
+    if str_eq(f, "k") { return 40 }
+    if str_eq(f, "pd") { return 81 }
+    if str_eq(f, "pp") { return 87 }
+    if str_eq(f, "ppn") { return 90 }
+    if str_eq(f, "lut") { return 72 }
+    if str_eq(f, "sr") { return 72 }
+    if str_eq(f, "lane") { return 53 }
+    if str_eq(f, "off") { return 40 }
+    if str_eq(f, "rel") { return 32 }
+    if str_eq(f, "ctrl") { return 105 }
+    0 - 1
+}
+
+fn fwidth(f: string) -> i64 with Mut, Panic {
+    if str_eq(f, "g") || str_eq(f, "pd") || str_eq(f, "pp") { return 3 }
+    if str_eq(f, "gn") || str_eq(f, "ppn") { return 1 }
+    if str_eq(f, "d") || str_eq(f, "a") || str_eq(f, "b") || str_eq(f, "c") { return 8 }
+    if str_eq(f, "lut") || str_eq(f, "sr") { return 8 }
+    if str_eq(f, "i") { return 32 }
+    if str_eq(f, "k") { return 14 }
+    if str_eq(f, "lane") { return 5 }
+    if str_eq(f, "off") { return 24 }
+    if str_eq(f, "rel") { return 50 }
+    if str_eq(f, "ctrl") { return 23 }
+    0
+}
+
+fn fsigned(f: string) -> bool with Mut, Panic {
+    str_eq(f, "off") || str_eq(f, "rel")
+}
+
+fn pow2(n: i64) -> i64 with Mut {
+    var p: i64 = 1
+    var i: i64 = 0
+    while i < n { p = p * 2; i = i + 1 }
+    p
+}
+
+// ORs `v` (already in [0, 2^w)) into bits [pos, pos+w) of the 4 x 32-bit word t
+fn place(t: &![i64; 4], pos: i64, w: i64, v: i64) with Mut, Panic, Div {
+    var i: i64 = 0
+    var x = v
+    while i < w {
+        if x % 2 == 1 {
+            let b = pos + i
+            let j = b / 32
+            let bit = pow2(b % 32)
+            if ((*t)[j as usize] / bit) % 2 == 0 {
+                (*t)[j as usize] = (*t)[j as usize] + bit
+            }
+        }
+        x = x / 2
+        i = i + 1
+    }
+}
+
+// Returns false on an unknown form or a field out of range.
+fn encode_line(arch_s: string, name: string, vals: string, t: &![i64; 4]) -> bool with Mut, Panic, Div {
+    g_parse_ok = true
+    let arch = parse_int(arch_s)
+    let fl = form(name, arch, t)
+    if !g_parse_ok || str_len(fl) == 0 { return false }
+    let nf = count_fields(fl, 32)
+    if count_fields(vals, 32) != nf { return false }
+    var k: i64 = 0
+    while k < nf {
+        let f = field_at(fl, 32, k)
+        var v = parse_int(field_at(vals, 32, k))
+        if !g_parse_ok { return false }
+        let w = fwidth(f)
+        let lim = pow2(w)
+        if fsigned(f) {
+            if v < 0 - lim / 2 || v >= lim / 2 { return false }
+            if v < 0 { v = v + lim }
+        } else {
+            if v < 0 || v >= lim { return false }
+        }
+        place(t, fpos(f), w, v)
+        k = k + 1
+    }
+    true
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    if arg_count() < 1 {
+        println("sass_encode: expected <corpus.tsv>")
+        return 2
+    }
+    // An unreadable input must never look like an empty corpus (same rule as the gfx1201
+    // encoder): the size from stat must be positive and equal to the bytes read.
+    let fsz = file_size(get_arg(0))
+    if fsz <= 0 {
+        println("sass_encode: cannot read input (missing, not a regular file, or empty)")
+        return 2
+    }
+    let content = read_file(get_arg(0))
+    let n = str_len(content)
+    if n != fsz {
+        println("sass_encode: cannot read input (read returned fewer bytes than its size)")
+        return 2
+    }
+    var bad: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    var t: [i64; 4] = [0, 0, 0, 0]
+    while i <= n {
+        if i == n || str_char_at(content, i) == 10 {
+            let line = str_slice(content, start, i)
+            if str_len(line) > 0 && str_char_at(line, 0) != 35 {
+                t[0] = 0
+                t[1] = 0
+                t[2] = 0
+                t[3] = 0
+                let ok = encode_line(field_at(line, 9, 0), field_at(line, 9, 1), field_at(line, 9, 2), &!t)
+                if !ok || count_fields(line, 9) != 3 {
+                    print("ERROR ")
+                    println(line)
+                    bad = bad + 1
+                } else {
+                    print_word(t[1])
+                    print_word(t[0])
+                    print(" ")
+                    print_word(t[3])
+                    print_word(t[2])
+                    println("")
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if bad > 0 { return 1 }
+    0
+}
