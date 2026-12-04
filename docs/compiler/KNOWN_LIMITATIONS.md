@@ -750,6 +750,49 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   keeps the first-loaded binding; `pub use` is not followed); a bare fn value
   is rebound only in a module that declares no local of that name.
 
+### KL-23 — generic instance names (ADR-034 decision 10)
+
+- **Madaros — one injective name per struct instance.** The checker
+  (`mangle_generic_name`, `self-hosted/check/check.sio`) and the specializer
+  (`spec_mangle_name`, `self-hosted/check/specializer.sio`) name the instance
+  of `B<a1..an>` `_Mg` L(B) L(N(a1)) … L(N(an)), where L(s) is the decimal
+  length of s, `_`, then s. Type names beginning with `_M` are refused by the
+  parser (E331). Pins: `tests/run-pass/mangle_injective_peano_turbofish.sio`,
+  `tests/run-pass/mangle_injective_delimiter_pairs_distinct.sio`,
+  `tests/compile-fail/mangle_injective_user_struct_alias.sio`,
+  `tests/compile-fail/mangle_injective_delimiter_pairs.sio`,
+  `tests/compile-fail/mangle_reserved_type_name.sio`.
+- **Bound — refused, not truncated.** Past 380 bytes (`Name.buf` is 384) the
+  instance is refused with E330. Pins: `tests/run-pass/mangle_name_at_limit.sio`
+  (exactly 380), `tests/compile-fail/mangle_name_over_limit.sio` (381).
+- **Domain.** A type argument is named when it is a primitive, a nominal type
+  (an instance included), `()`, `&T`, `&!T`, a slice, an array, a tuple, a type
+  parameter or `!`. Every other form (fn types, `Knowledge<T>`, the epistemic
+  and causal wrappers) is refused with E330
+  (`tests/compile-fail/mangle_unsupported_type_argument.sio`). An error type is
+  named `_Mx`; it occurs only in a program that has already failed.
+  An unresolved type (`TyUnknown`: the checker has no type for the argument,
+  e.g. the result of a cross-module turbofish call `identity::<i64>(5)`) is
+  named `_Mq`. All unresolved arguments share that one spelling, as all error
+  types share `_Mx`; the specializer reads only written types and never sees
+  one. So injectivity holds over the types the checker knows; an instance made
+  from an argument it cannot type is one instance, as it was before (`T`).
+  Refusing it instead (the first version of this PR) rejected a valid program
+  and stacked E330 on the E176 gate fixture. Pins:
+  `tests/multimodule/mangle_unresolved_arg_main.sio` (via
+  `scripts/ci/madaros_visibility_context_gate.sh`, case
+  `unresolved-arg-instance`) and the exactly-one-diagnostic case
+  `private-struct-specialized-generic` in the same gate.
+- **Residual — a type alias as a turbofish argument.** `mk::<Num>()` with
+  `type Num = i64` names the instance from the alias spelling in the
+  specializer (`_Mg1_W3_Num`) and from the resolved type in the checker
+  (`_Mg1_W3_i64`), so the result is not accepted where a `W<i64>` is required
+  (E009). Two names for one type: a false refusal, never two types under one
+  name. Measured on the bracket spelling as well; not introduced here.
+- **Not covered.** Function instances made by the specializer (`__sp_…`) use
+  their own length-prefixed key and their own refusal ("generic
+  specialization cannot be represented safely").
+
 ## Registry-governed, not rungs
 
 These are maturity statements, owned by

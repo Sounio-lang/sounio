@@ -70,7 +70,7 @@ fn string_list_eq_sl(a: StringList, b: StringList) -> bool with Mut, Panic, Div 
     // `*a.tail` unwraps the Option and stops at the Box, so it types as Box and
     // not StringList. The tree's working idiom for a boxed tail is to match the
     // Option and deref the Box the match binds — see substitute_type_param_list
-    // (check.sio:770) and mangle_append_args (:593).
+    // (check.sio:770) and mangle_push_args.
     match a.tail {
         None => {
             match b.tail {
@@ -729,111 +729,237 @@ fn collect_type_params_rec(opt: Option<Box<TypeParamDefList> >, acc: TypeParamBu
     }
 }
 
-// Build a mangled name for a monomorphized generic struct.
-// e.g. Pair + [i64] => Pair__i64, Map + [i64, f64] => Map__i64__f64
-fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Panic, Div {
-    var result = Name { buf: [0; 384], len: 0 }
-    // Copy base name
-    var i: i64 = 0
-    while i < (*base).len && i < 120 {
-        result.buf[i as usize] = (*base).buf[i as usize]
-        i = i + 1
+// Monomorph names (ADR-034 decision 10, review 7425011036 on #3824).
+//
+// One encoding, shared byte for byte with the specializer
+// (spec_render_type_string / spec_mangle_name, specializer.sio):
+//
+//   mono(B, [a1..an]) = "_Mg" L(B) L(N(a1)) ... L(N(an))
+//   L(s)              = decimal(len(s)) "_" s
+//
+// N(a) is the name of an argument type: a primitive's spelling (`i64`,
+// `bool`, `string`, ...), a nominal type's name (which, for an instance, is
+// itself a mono name), or a tagged constructor: `_Mu` unit, `_Mr` L(N(T)) for
+// &T, `_Mw` L(N(T)) for &!T, `_Ms` / `_Mt` slice / mutable slice,
+// `_Ma` L(size) L(N(T)) array, `_Mp` L(N(e1))... tuple, `_Mk` L(name) L(id)
+// type parameter, `_Mn` never, `_Mx` an error type (only on a program that
+// already failed), `_Mq` an unresolved type (TyUnknown: the checker has no type
+// for the argument, e.g. the result of a cross-module turbofish call; every
+// such argument shares the one spelling, exactly as every error type shares
+// `_Mx`, and the specializer, which reads only written types, never sees it).
+// Every other form (fn types, Knowledge, ...) is refused.
+//
+// Injectivity. L is a prefix code, so "_Mg" L(B) L(x1)...L(xn) decodes to
+// exactly one (B, x1..xn). The N spellings are pairwise distinct: primitive
+// spellings are keywords, the tags start with `_M`, and the parser refuses a
+// user type name beginning with `_M` (E331), so no user type name is a mono
+// name or a tag. The former bracket spelling `B_Lb_a_Cm_b_Rb_` was not: a
+// user struct named `A_Lb_B_Rb_` was `A<B>`, and `Pair<A_Cm_B, C>` was
+// `Pair<A, B_Cm_C>`.
+//
+// Bound. Name.buf is 384 bytes; both manglers refuse past MANGLE_NAME_MAX
+// (380) instead of truncating. The specializer then emits no instance and the
+// checker reaches this function with the same arguments, the same string and
+// the same bound, and reports E330. A truncated name is never an identity.
+var MANGLE_REFUSALS: i64 = 0
+var MANGLE_REFUSAL_KIND: i64 = 0
+var MANGLE_REFUSAL_LEN: i64 = 0
+var MANGLE_REFUSAL_BUF: [i8; 384] = [0; 384]
+
+fn mangle_push(r: &! Name, ch: i8) with Mut, Panic, Div {
+    if (*r).len < 0 { return }
+    if (*r).len >= 380 {
+        (*r).len = 0 - 1
+        return
     }
-    result.len = i
-    // Append type argument names
-    mangle_append_args(&! result, args)
-    result
+    (*r).buf[(*r).len as usize] = ch
+    (*r).len = (*r).len + 1
 }
 
-fn mangle_append_args(result: &! Name, args: &TypeEntryList) with Mut, Panic, Div {
-    // Append "__"
-    if (*result).len < 126 {
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
+fn mangle_push_name(r: &! Name, n: &Name) with Mut, Panic, Div {
+    var j: i64 = 0
+    while j < (*n).len && (*r).len >= 0 {
+        mangle_push(r, (*n).buf[j as usize])
+        j = j + 1
     }
-    // Append the type name for head
-    mangle_append_type_name(result, &(*args).head)
-    // Recurse for tail
-    match (*args).tail {
+}
+
+fn mangle_push_decimal(r: &! Name, v: i64) with Mut, Panic, Div {
+    var digits: [i64; 24] = [0; 24]
+    var n: i64 = if v < 0 { 0 - v } else { v }
+    if v < 0 { mangle_push(r, 110) }  // 'n'
+    var count: i64 = 0
+    if n == 0 {
+        digits[0] = 0
+        count = 1
+    }
+    while n > 0 && count < 24 {
+        digits[count as usize] = n % 10
+        n = n / 10
+        count = count + 1
+    }
+    while count > 0 {
+        count = count - 1
+        mangle_push(r, (48 + digits[count as usize]) as i8)
+    }
+}
+
+// L(s): decimal length, `_`, s. A refused s (len < 0) refuses r.
+fn mangle_push_lp(r: &! Name, s: &Name) with Mut, Panic, Div {
+    if (*r).len < 0 { return }
+    if (*s).len < 0 {
+        (*r).len = (*s).len
+        return
+    }
+    mangle_push_decimal(r, (*s).len)
+    mangle_push(r, 95)  // '_'
+    mangle_push_name(r, s)
+}
+
+fn mangle_push_tag(r: &! Name, t: i8) with Mut, Panic, Div {
+    mangle_push(r, 95)  // '_'
+    mangle_push(r, 77)  // 'M'
+    mangle_push(r, t)
+}
+
+fn mangle_push_lit(r: &! Name, c0: i8, c1: i8, c2: i8, c3: i8, c4: i8, c5: i8, len: i64) with Mut, Panic, Div {
+    if len >= 1 { mangle_push(r, c0) }
+    if len >= 2 { mangle_push(r, c1) }
+    if len >= 3 { mangle_push(r, c2) }
+    if len >= 4 { mangle_push(r, c3) }
+    if len >= 5 { mangle_push(r, c4) }
+    if len >= 6 { mangle_push(r, c5) }
+}
+
+fn mangle_inner_component(ty: &TypeEntry) -> Name with Mut, Panic, Div {
+    match (*ty).inner {
+        None => {
+            var bad = Name { buf: [0; 384], len: 0 }
+            bad.len = 0 - 2
+            bad
+        }
+        Some(b) => mangle_type_component(&(*b))
+    }
+}
+
+fn mangle_push_tuple_elems(r: &! Name, elems: &TypeEntryList) with Mut, Panic, Div {
+    let e = mangle_type_component(&(*elems).head)
+    mangle_push_lp(r, &e)
+    match (*elems).tail {
         None => {}
-        Some(rest) => mangle_append_args(result, &(*rest))
+        Some(rest) => mangle_push_tuple_elems(r, &(*rest))
     }
 }
 
-fn mangle_append_type_name(result: &! Name, ty: &TypeEntry) with Mut, Panic, Div {
-    // For named types, copy the name; for primitives, use canonical short names
-    if (*ty).kind == TypeKind::TyI8 {
-        mangle_append_literal(result, 105, 56, 0, 0, 2)  // "i8"
-    } else if (*ty).kind == TypeKind::TyI32 {
-        mangle_append_literal(result, 105, 51, 50, 0, 3)  // "i32"
-    } else if (*ty).kind == TypeKind::TyI64 {
-        mangle_append_literal(result, 105, 54, 52, 0, 3)  // "i64"
-    } else if (*ty).kind == TypeKind::TyU8 {
-        mangle_append_literal(result, 117, 56, 0, 0, 2)  // "u8"
-    } else if (*ty).kind == TypeKind::TyU32 {
-        mangle_append_literal(result, 117, 51, 50, 0, 3)  // "u32"
-    } else if (*ty).kind == TypeKind::TyU64 {
-        mangle_append_literal(result, 117, 54, 52, 0, 3)  // "u64"
-    } else if (*ty).kind == TypeKind::TyF32 {
-        mangle_append_literal(result, 102, 51, 50, 0, 3)  // "f32"
-    } else if (*ty).kind == TypeKind::TyF64 {
-        mangle_append_literal(result, 102, 54, 52, 0, 3)  // "f64"
-    } else if (*ty).kind == TypeKind::TyF128 {
-        mangle_append_literal(result, 102, 49, 50, 56, 4)  // "f128"
-    } else if (*ty).kind == TypeKind::TyF256 {
-        mangle_append_literal(result, 102, 50, 53, 54, 4)  // "f256"
-    } else if (*ty).kind == TypeKind::TyBool {
-        mangle_append_literal(result, 98, 111, 111, 108, 4)  // "bool"
-    } else if (*ty).kind == TypeKind::TyParam {
-        // S3b: binder-scoped type parameter -- name, then k<id>. Injective per
-        // binder: two templates' `F` give two monomorphs, never one.
-        var j: i64 = 0
-        while j < (*ty).name.len && (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = (*ty).name.buf[j as usize]
-            (*result).len = (*result).len + 1
-            j = j + 1
-        }
-        if (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = 107
-            (*result).len = (*result).len + 1
-        }
-        s3b_mangle_append_decimal(result, (*ty).array_size)
-    } else if (*ty).kind == TypeKind::TyNamed {
-        // Copy the type's name
-        var j: i64 = 0
-        while j < (*ty).name.len && (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = (*ty).name.buf[j as usize]
-            (*result).len = (*result).len + 1
-            j = j + 1
+// N(ty). len == -1: past the bound; len == -2: a form with no injective name.
+fn mangle_type_component(ty: &TypeEntry) -> Name with Mut, Panic, Div {
+    var r = Name { buf: [0; 384], len: 0 }
+    let k = (*ty).kind
+    if k == TypeKind::TyI8 { mangle_push_lit(&! r, 105, 56, 0, 0, 0, 0, 2) }
+    else if k == TypeKind::TyI32 { mangle_push_lit(&! r, 105, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyI64 { mangle_push_lit(&! r, 105, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyU8 { mangle_push_lit(&! r, 117, 56, 0, 0, 0, 0, 2) }
+    else if k == TypeKind::TyU32 { mangle_push_lit(&! r, 117, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyU64 { mangle_push_lit(&! r, 117, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF32 { mangle_push_lit(&! r, 102, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF64 { mangle_push_lit(&! r, 102, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF128 { mangle_push_lit(&! r, 102, 49, 50, 56, 0, 0, 4) }
+    else if k == TypeKind::TyF256 { mangle_push_lit(&! r, 102, 50, 53, 54, 0, 0, 4) }
+    else if k == TypeKind::TyBool { mangle_push_lit(&! r, 98, 111, 111, 108, 0, 0, 4) }
+    else if k == TypeKind::TyChar { mangle_push_lit(&! r, 99, 104, 97, 114, 0, 0, 4) }
+    else if k == TypeKind::TyString { mangle_push_lit(&! r, 115, 116, 114, 105, 110, 103, 6) }
+    else if k == TypeKind::TyNamed { mangle_push_name(&! r, &(*ty).name) }
+    else if k == TypeKind::TyUnit { mangle_push_tag(&! r, 117) }
+    else if k == TypeKind::TyNever { mangle_push_tag(&! r, 110) }
+    else if k == TypeKind::TyError { mangle_push_tag(&! r, 120) }
+    else if k == TypeKind::TyUnknown { mangle_push_tag(&! r, 113) }  // "_Mq"
+    else if k == TypeKind::TyParam {
+        // Binder-scoped type parameter: name and binder id, so two templates'
+        // `F` give two monomorphs, never one.
+        mangle_push_tag(&! r, 107)
+        mangle_push_lp(&! r, &(*ty).name)
+        var id = Name { buf: [0; 384], len: 0 }
+        mangle_push_decimal(&! id, (*ty).array_size)
+        mangle_push_lp(&! r, &id)
+    } else if k == TypeKind::TyRef || k == TypeKind::TyRefMut || k == TypeKind::TySlice || k == TypeKind::TySliceMut {
+        var t: i8 = 114  // 'r'
+        if k == TypeKind::TyRefMut { t = 119 }  // 'w'
+        if k == TypeKind::TySlice { t = 115 }  // 's'
+        if k == TypeKind::TySliceMut { t = 116 }  // 't'
+        mangle_push_tag(&! r, t)
+        let inner = mangle_inner_component(ty)
+        mangle_push_lp(&! r, &inner)
+    } else if k == TypeKind::TyArray {
+        mangle_push_tag(&! r, 97)  // 'a'
+        var size = Name { buf: [0; 384], len: 0 }
+        mangle_push_decimal(&! size, (*ty).array_size)
+        mangle_push_lp(&! r, &size)
+        let inner = mangle_inner_component(ty)
+        mangle_push_lp(&! r, &inner)
+    } else if k == TypeKind::TyTuple {
+        mangle_push_tag(&! r, 112)  // 'p'
+        match (*ty).tuple_elems {
+            None => {}
+            Some(el) => mangle_push_tuple_elems(&! r, &(*el))
         }
     } else {
-        // Fallback: append "T"
-        if (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = 84  // 'T'
-            (*result).len = (*result).len + 1
-        }
+        r.len = 0 - 2
+    }
+    r
+}
+
+fn mangle_push_args(r: &! Name, args: &TypeEntryList) with Mut, Panic, Div {
+    let a = mangle_type_component(&(*args).head)
+    mangle_push_lp(r, &a)
+    match (*args).tail {
+        None => {}
+        Some(rest) => mangle_push_args(r, &(*rest))
     }
 }
 
-fn mangle_append_literal(result: &! Name, c0: i8, c1: i8, c2: i8, c3: i8, len: i64) with Mut, Panic, Div {
-    if len >= 1 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c0
-        (*result).len = (*result).len + 1
+// Name of the monomorph of `base` at `args`. A refused name is recorded in
+// MANGLE_REFUSALS (the first one's base and reason kept for the message),
+// reported as E330 and folded into had_error by
+// checker_flush_unemitted_type_errors_mut, and the fixed `_Mz` is returned,
+// which no successful mangle produces.
+fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Panic, Div {
+    var result = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! result, 103)  // "_Mg"
+    mangle_push_lp(&! result, base)
+    mangle_push_args(&! result, args)
+    if result.len >= 0 { return result }
+    if MANGLE_REFUSALS == 0 {
+        MANGLE_REFUSAL_KIND = result.len
+        var j: i64 = 0
+        while j < (*base).len && j < 384 {
+            MANGLE_REFUSAL_BUF[j as usize] = (*base).buf[j as usize]
+            j = j + 1
+        }
+        MANGLE_REFUSAL_LEN = j
     }
-    if len >= 2 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c1
-        (*result).len = (*result).len + 1
+    MANGLE_REFUSALS = MANGLE_REFUSALS + 1
+    var z = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! z, 122)  // "_Mz"
+    z
+}
+
+fn mangle_report_refusals_mut(c: *mut Checker) with Mut, IO {
+    if MANGLE_REFUSALS == 0 { return }
+    print("error[E330]: a generic instance has no injective name: the instance of `")
+    var j: i64 = 0
+    while j < MANGLE_REFUSAL_LEN {
+        print_char(MANGLE_REFUSAL_BUF[j as usize] as i64)
+        j = j + 1
     }
-    if len >= 3 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c2
-        (*result).len = (*result).len + 1
+    if MANGLE_REFUSAL_KIND == 0 - 1 {
+        print("` would pass 380 bytes; a truncated name would let two instances share one type, so it is refused\n")
+    } else {
+        print("` has a type argument of a form with no instance spelling (fn type, Knowledge or similar), so it is refused\n")
     }
-    if len >= 4 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c3
-        (*result).len = (*result).len + 1
-    }
+    MANGLE_REFUSALS = 0
+    (*c).error_count = (*c).error_count + 1
+    (*c).had_error = true
+    (*c).diag_emitted = true
 }
 
 // Bind direct (`v: F`) and one-level array (`values: [F; N]`) generic struct
@@ -2337,6 +2463,7 @@ fn checker_note_type_error_mut(c: *mut Checker) with Mut {
 // Boot4/modular path uses checker_check_items_inplace which notes errors via
 // checker_note_type_error_mut without emitting; this closes the silent gap.
 pub fn checker_flush_unemitted_type_errors_mut(c: *mut Checker) with Mut, IO {
+    mangle_report_refusals_mut(c)
     if (*c).had_error && !(*c).diag_emitted {
         print("error[E000]: type checking failed\n")
         (*c).diag_emitted = true
@@ -6635,25 +6762,25 @@ fn checker_name_is_type_param_in_scope(c: *mut Checker, name: Name) -> bool with
     false
 }
 
-// `a` is `base` or an instance name of it (`base__...`).
+// `a` is `base` or an instance name of it (`_Mg` L(base) ..., mangle_generic_name).
 fn lit_name_is_own_instance(a: Name, base: Name) -> bool with Mut, Panic, Div {
-    if a.len < base.len {
+    if name_eq(a, base) {
+        return true
+    }
+    var prefix = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! prefix, 103)  // "_Mg"
+    mangle_push_lp(&! prefix, &base)
+    if prefix.len < 0 || a.len < prefix.len {
         return false
     }
     var i: i64 = 0
-    while i < base.len {
-        if a.buf[i as usize] != base.buf[i as usize] {
+    while i < prefix.len {
+        if a.buf[i as usize] != prefix.buf[i as usize] {
             return false
         }
         i = i + 1
     }
-    if a.len == base.len {
-        return true
-    }
-    if a.len >= base.len + 2 && a.buf[base.len as usize] == 95 && a.buf[(base.len + 1) as usize] == 95 {
-        return true
-    }
-    false
+    true
 }
 
 // A struct literal's parameter `pname` is the in-scope parameter of the same name when the literal sits in
@@ -24631,6 +24758,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 322 { print("the item is not admissible for this decision: the ontology does not entail its class under the target class") }
     else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
+    else if code == 330 { print("a generic instance has no injective name: the name would pass 380 bytes, or a type argument has a form with no instance spelling; a truncated or shared name would let two instances share one type") }
+    else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
@@ -38674,26 +38803,6 @@ fn s3b_origin_find(mono_name: Name) -> i64 with Mut, Panic, Div {
         cur = (*p).next
     }
     0
-}
-
-fn s3b_mangle_append_decimal(result: &! Name, v: i64) with Mut, Panic, Div {
-    var digits: [i64; 24] = [0; 24]
-    var n: i64 = if v < 0 { 0 - v } else { v }
-    var count: i64 = 0
-    if n == 0 {
-        digits[0] = 0
-        count = 1
-    }
-    while n > 0 && count < 24 {
-        digits[count as usize] = n % 10
-        n = n / 10
-        count = count + 1
-    }
-    while count > 0 && (*result).len < 384 {
-        count = count - 1
-        (*result).buf[(*result).len as usize] = (48 + digits[count as usize]) as i8
-        (*result).len = (*result).len + 1
-    }
 }
 
 // The nominal monomorph of template `tmpl_idx` at `args` (registered if new).
