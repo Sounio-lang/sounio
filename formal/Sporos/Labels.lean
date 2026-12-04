@@ -23,7 +23,8 @@ The analysis, word by word, is a forward data flow over instruction indices:
   assumes an arity the VM does not use.
 Every rule mirrors `Sporos.execPrim` and `Sporos.step` (provenance only grows:
 a result's provenance contains its operands'), which is what the soundness
-theorem will use. The fixed point is reached by sweeps; masks only lose bits.
+theorem uses (`Sporos.LabelsSound`, `labels_sound`). The fixed point is reached
+by sweeps (masks only lose bits) and is trusted only through `postFix`.
 -/
 import Sporos.Core
 
@@ -176,10 +177,42 @@ def wordStates (sigs : List Sig) (words : List Word) (sig : Sig) (w : Word) : Op
   let init := (List.replicate w.code.length (none : Option LS)).set 0 (some (entryState sig w))
   fixpoint sigs words w.code init SWEEPS
 
+/-- `a` claims no more than `b`: same length, and every bit of each mask of `a`
+is set in the mask of `b` at the same position. -/
+def leL : List Nat → List Nat → Bool
+  | [], [] => true
+  | a :: as, b :: bs => (a &&& b == a) && leL as bs
+  | _, _ => false
+
+def leS (a b : LS) : Bool := leL a.ds b.ds && leL a.rs b.rs && leL a.locs b.locs
+
+/-- The states are a post-fixed point of the analysis of word `w`: one per
+instruction, the entry state claims no more than `entryState`, and every
+successor of a reachable state lands on a state that claims no more than what
+flows into it. This is what the soundness theorem uses (`Sporos.LabelsSound`);
+`fixpoint` only proposes the states, as `infer` proposes heights to
+`checkWord`. A fixed point of `sweep` always passes this check. -/
+def postFix (sigs : List Sig) (words : List Word) (sig : Sig) (w : Word) (st : List (Option LS)) : Bool :=
+  st.length == w.code.length &&
+  (match st[0]? with
+   | some (some s0) => leS s0 (entryState sig w)
+   | _ => w.code.isEmpty) &&
+  (List.range w.code.length).all fun pc =>
+    match st[pc]?, w.code[pc]? with
+    | some (some s), some i =>
+      match succs sigs words pc s i with
+      | none => false
+      | some ss => ss.all fun (t, s') =>
+        match st[t]? with
+        | some (some s'') => leS s'' s'
+        | _ => false
+    | _, _ => true
+
 def wordOk (sigs : List Sig) (words : List Word) (sig : Sig) (w : Word) : Bool :=
   match wordStates sigs words sig w with
   | none => false
   | some st =>
+    postFix sigs words sig w st &&
     (List.range w.code.length).all fun pc =>
       match st[pc]?, w.code[pc]? with
       | some (some s), some i => obliged sigs sig.2 s i

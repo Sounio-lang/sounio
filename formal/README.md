@@ -65,6 +65,11 @@ matching:
 | `axiom` declarations | 61, in 10 files |
 | `native_decide` uses | 741, in 110 files |
 
+On 2026-12-04 the tree briefly held 2 `sorry` (open goals for binary32 `div` / `sqrt` in
+`lean4/det/Det/Binary32DivSqrtOpen.lean`); the same day they were proved in
+`lean4/det/Det/Binary32DivSqrtNearest.lean` and the open file was removed, so the count is
+back to 0 (`scripts/dev/gen_axiom_inventory.sh` reports the live numbers).
+
 The 61 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (15),
 `HessianAD.lean` (6), `lean4/SounioIEEE754Spec.lean` (6),
 `SecondOrderGUM.lean` (4), `lean4/SounioFloatInstance.lean` (4),
