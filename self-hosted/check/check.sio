@@ -17423,23 +17423,63 @@ fn checker_in_judgement_kernel_module(c: *mut Checker) -> bool with Mut, Panic, 
     judgement_kernel_module_path((*c).current_module)
 }
 
+// Module identity of the decision kernel. The checker names a stdlib module
+// either by segments (`metrology`, `judgement`) or by one segment holding the
+// relative file path (`metrology/judgement`), depending on the lane; both are
+// flattened to "metrology/judgement" with '/' between segments.
 fn judgement_kernel_module_path(p: AstPath) -> bool with Mut, Panic, Div, Alloc {
-    if p.seg_count != 2 { return false }
-    let s0 = p.segments
-    if !(s0.head_len == 9 && s0.head_buf[0] == (109 as i8) && s0.head_buf[1] == (101 as i8) && s0.head_buf[2] == (116 as i8)
-        && s0.head_buf[3] == (114 as i8) && s0.head_buf[4] == (111 as i8) && s0.head_buf[5] == (108 as i8)
-        && s0.head_buf[6] == (111 as i8) && s0.head_buf[7] == (103 as i8) && s0.head_buf[8] == (121 as i8)) {
-        return false  // "metrology"
-    }
-    match s0.tail {
-        Some(t1) => {
-            let s1 = *t1
-            s1.head_len == 9 && s1.head_buf[0] == (106 as i8) && s1.head_buf[1] == (117 as i8) && s1.head_buf[2] == (100 as i8)
-                && s1.head_buf[3] == (103 as i8) && s1.head_buf[4] == (101 as i8) && s1.head_buf[5] == (109 as i8)
-                && s1.head_buf[6] == (101 as i8) && s1.head_buf[7] == (110 as i8) && s1.head_buf[8] == (116 as i8)  // "judgement"
+    // "metrology/judgement"
+    var wb: [i8; 19] = [0; 19]
+    wb[0] = 109 as i8
+    wb[1] = 101 as i8
+    wb[2] = 116 as i8
+    wb[3] = 114 as i8
+    wb[4] = 111 as i8
+    wb[5] = 108 as i8
+    wb[6] = 111 as i8
+    wb[7] = 103 as i8
+    wb[8] = 121 as i8
+    wb[9] = 47 as i8
+    wb[10] = 106 as i8
+    wb[11] = 117 as i8
+    wb[12] = 100 as i8
+    wb[13] = 103 as i8
+    wb[14] = 101 as i8
+    wb[15] = 109 as i8
+    wb[16] = 101 as i8
+    wb[17] = 110 as i8
+    wb[18] = 116 as i8
+    var buf: [i8; 64] = [0; 64]
+    var n: i64 = 0
+    var seg = p.segments
+    var idx: i64 = 0
+    var more = p.seg_count > 0
+    while more && idx < p.seg_count && idx < 8 {
+        if idx > 0 {
+            if n >= 64 { return false }
+            buf[n as usize] = 47 as i8
+            n = n + 1
         }
-        None => false
+        var j: i64 = 0
+        while j < seg.head_len {
+            if n >= 64 { return false }
+            buf[n as usize] = seg.head_buf[j as usize]
+            n = n + 1
+            j = j + 1
+        }
+        match seg.tail {
+            Some(t) => { seg = *t }
+            None => { more = false }
+        }
+        idx = idx + 1
     }
+    if n != 19 { return false }
+    var k: i64 = 0
+    while k < 19 {
+        if buf[k as usize] != wb[k as usize] { return false }
+        k = k + 1
+    }
+    true
 }
 
 // Certified judgement S1b. A `decide` block desugars (parser) to a call of
@@ -17475,7 +17515,14 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
         }
         idx = idx + 1
     }
-    if !checker_onto_name_subclass_walk((*c).ontology_items, a_name, b_name, 0) {
+    // The closed ontology table (all_ancestor_indices) answers across modules;
+    // the item walk is the single-module path E009 already uses.
+    let ot = (*c).ontologies
+    let a_idx = ontology_table_find(ot, a_name)
+    let b_idx = ontology_table_find(ot, b_name)
+    let entailed = (a_idx >= 0 && b_idx >= 0 && ontology_table_is_subclass(ot, a_idx, b_idx))
+        || checker_onto_name_subclass_walk((*c).ontology_items, a_name, b_name, 0)
+    if !entailed {
         checker_report_error_at_inplace(c, e.span, 322, 0, 0, 0)
         print("   = not entailed: ")
         e035_print_ident(a_name)
