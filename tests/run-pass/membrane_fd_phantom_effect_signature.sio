@@ -1,0 +1,44 @@
+//@ run-pass
+//@ requires: madaros
+//@ check-only
+//@ description: typed syscall membrane slice 0 -- an ioctl wrapper typed `Fd<NvCtl> -> (Fd<NvCtl>, i64) with NvIoctl` checks: the fd is consumed before the perform and rebuilt after, so no linear binding is live across it (E298)
+// check-only: the SIO-417 v1 handler backend runs a perform only in the function
+// that holds the handle; the cross-function form is a type-level contract here.
+
+struct NvCtl { tag: i64 }
+
+effect NvIoctl { fn ioctl(fd: i64, code: i64) -> i64 }
+
+linear struct Fd<D> {
+    raw: i64,
+}
+
+fn open_ctl() -> Fd<NvCtl> {
+    Fd::<NvCtl> { raw: 3 }
+}
+
+fn sys_ioctl(raw: i64, code: i64) -> i64 with NvIoctl {
+    perform NvIoctl.ioctl(raw, code)
+}
+
+fn ioctl_ctl(fd: Fd<NvCtl>, code: i64) -> (Fd<NvCtl>, i64) with NvIoctl {
+    let Fd { raw } = fd
+    let r = sys_ioctl(raw, code)
+    (Fd::<NvCtl> { raw: raw }, r)
+}
+
+fn close_ctl(fd: Fd<NvCtl>) -> i64 {
+    let Fd { raw } = fd
+    raw
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<NvIoctl> {
+        let a = open_ctl()
+        let b = ioctl_ctl(a, 7)
+        let (f, v) = b
+        close_ctl(f) + v
+    } with { on ioctl(fd, code) -> resume(fd * 100 + code) return(x) -> x }
+    println(r)
+    0
+}
