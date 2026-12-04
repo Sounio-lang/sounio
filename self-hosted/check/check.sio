@@ -7292,6 +7292,12 @@ fn checker_collect_unit_decl_inplace(c: *mut Checker, name: Name, conv: Option<B
 }
 
 fn checker_collect_item_inplace(c: *mut Checker, item: Item) with Mut, Panic, Div, Alloc, IO {
+    if item.kind == ItemKind::ItemFn {
+        match item.fn_def {
+            Some(rfd) => d1_register_fn(rfd as *mut FnDef),
+            None => {}
+        }
+    }
     // Dispatch via explicit `if item.kind == ItemKind::X`, NOT `match item.kind`: bin/souc
     // miscompiles a `match <enum-field>` inside a *mut fn (discriminant-0 → wildcard;
     // root-caused 0afad182c). ItemEnum is WIRED: the collector body returns a small
@@ -7938,6 +7944,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             (*c).current_fn_name = (*fd).name
             TB_CUR_FNDEF = (fd as *mut FnDef) as i64
             e035_note_fn((*fd).name)
+            d1_note_fndef(fd as *mut FnDef)
             let sig_id = fn_sig_table_find_method_semantic((*c).fn_sigs, (*c).current_impl_type, (*fd).name)
             if sig_id >= 0 {
                 let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
@@ -8476,6 +8483,8 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             (*c).current_fn_name = (*fd).name
             TB_CUR_FNDEF = (fd as *mut FnDef) as i64
             e035_note_fn((*fd).name)
+            d1_note_fndef(fd as *mut FnDef)
+            d1_register_fn(fd as *mut FnDef)
             // Defect B (docs/audit/MADAROS_PBPK28_NN_TENSOR_COMPILE_RUNTIME_DIVERGENCE_2026-08-17.md):
             // a bare-name fn_sig_table_find here is the exact same disease the
             // fn_sig_table_find_prefer_module doc comment describes for E175 --
@@ -18519,6 +18528,736 @@ fn checker_unobserved_cast_allowed(src: TypeEntry, dst: TypeEntry, observe: bool
     true
 }
 
+// Raw (ADR draft 2026-12-01). Which cast forms make or reinterpret a raw capability:
+// 0 none; 1 non-pointer -> raw pointer (the literal 0, null, is exempt); 2 raw pointer
+// or reference -> integer; 3 raw pointer -> raw pointer of another pointee.
+fn raw_cast_form(src_ty: TypeEntry, target_ty: TypeEntry, operand_is_zero: bool) -> i64 with Mut, Panic, Div {
+    if target_ty.kind == TypeKind::TyRawPtr {
+        if src_ty.kind != TypeKind::TyRawPtr {
+            if operand_is_zero { return 0 }
+            return 1
+        }
+        match src_ty.inner {
+            Some(si) => {
+                match target_ty.inner {
+                    Some(ti) => {
+                        if types_equal(*si, *ti) { return 0 }
+                        return 3
+                    }
+                    None => { return 3 }
+                }
+            }
+            None => { return 3 }
+        }
+    }
+    if (src_ty.kind == TypeKind::TyRawPtr || src_ty.kind == TypeKind::TyRef || src_ty.kind == TypeKind::TyRefMut)
+        && is_integer_type(target_ty) {
+        return 2
+    }
+    0
+}
+
+// R1a measurement only (ADR draft rule D1): is the operand of an R1/R3 cast derived
+// from a parameter of the enclosing function? Flow-insensitive and conservative:
+// parameters (self included) are tainted; a let/var whose initialiser mentions a
+// tainted name, an assignment target whose right side does, a for-in binding over a
+// tainted iterator and every binding of a match arm over a tainted scrutinee become
+// tainted; iterate to a fixpoint. Names are compared by a hash of their bytes.
+var D1_FNDEF: i64 = 0
+var D1_TAINT_PTR: i64 = 0
+var D1_TAINT_N: i64 = 0
+var D1_CHANGED: i64 = 0
+var D1_FRESH: i64 = 0
+
+pub fn d1_note_fndef(fd: *mut FnDef) with Mut, Panic, Div, Alloc {
+    D1_FNDEF = fd as i64
+}
+
+fn d1_hash(n: Name) -> i64 with Mut, Panic, Div {
+    var h: i64 = 7
+    var i: i64 = 0
+    while i < n.len {
+        h = (h * 31 + (n.buf[i] as i64) + 256) % 1000000007
+        i = i + 1
+    }
+    h * 1000 + n.len
+}
+
+fn d1_taint_has(h: i64) -> bool with Mut, Panic, Div {
+    if D1_TAINT_PTR == 0 { return false }
+    var i: i64 = D1_TAINT_BASE
+    while i < D1_TAINT_N {
+        let p = (D1_TAINT_PTR + i * 8) as *mut i64
+        if *p == h { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn d1_taint_add(n: Name) with Mut, Panic, Div, Alloc {
+    let h = d1_hash(n)
+    if d1_taint_has(h) { return }
+    if D1_TAINT_PTR == 0 {
+        let stage = heap_alloc(524288) as *mut i64
+        if stage == 0 as *mut i64 { return }
+        D1_TAINT_PTR = stage as i64
+    }
+    if D1_TAINT_N >= 65536 { return }
+    let p = (D1_TAINT_PTR + D1_TAINT_N * 8) as *mut i64
+    *p = h
+    D1_TAINT_N = D1_TAINT_N + 1
+    D1_CHANGED = 1
+}
+
+fn d1_opt_mentions(o: Option<Box<Expr> >) -> bool with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => d1_expr_mentions(*b),
+        None => false
+    }
+}
+
+fn d1_list_mentions(o: Option<Box<ExprList> >) -> bool with Mut, Panic, Div, Alloc {
+    var cur = o
+    while true {
+        match cur {
+            Some(l) => {
+                if d1_expr_mentions((*l).head) { return true }
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn d1_fields_mentions(o: Option<Box<StructFieldList> >) -> bool with Mut, Panic, Div, Alloc {
+    var cur = o
+    while true {
+        match cur {
+            Some(l) => {
+                if d1_expr_mentions((*l).head.value) { return true }
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn d1_block_mentions(o: Option<Box<Block> >) -> bool with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => {
+            var cur = (*b).stmts
+            while true {
+                match cur {
+                    Some(sl) => {
+                        if d1_opt_mentions((*sl).head.expr) { return true }
+                        cur = (*sl).tail
+                    }
+                    None => break
+                }
+            }
+            false
+        }
+        None => false
+    }
+}
+
+fn d1_arms_mentions(o: Option<Box<MatchArmList> >) -> bool with Mut, Panic, Div, Alloc {
+    var cur = o
+    while true {
+        match cur {
+            Some(l) => {
+                if d1_expr_mentions((*l).head.body) { return true }
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn d1_expr_mentions(e: Expr) -> bool with Mut, Panic, Div, Alloc {
+    // decision 5: heap_alloc(n) is fresh memory whatever n is
+    if D1_FRESH == 1 && e.kind == ExprKind::ExprCall {
+        match e.left {
+            Some(cb) => {
+                if (*cb).kind == ExprKind::ExprIdent && name_eq_lit((*cb).name, "heap_alloc") { return false }
+            }
+            None => {}
+        }
+    }
+    if D1_IDX == 1 && e.kind == ExprKind::ExprIndex { return d1_opt_mentions(e.left) }
+    if D1_SUM == 1 && e.kind == ExprKind::ExprCall {
+        match e.left {
+            Some(cb) => {
+                if (*cb).kind == ExprKind::ExprIdent {
+                    let m = d1_call_mask((*cb).name)
+                    if m != -1 {
+                        var pos: i64 = 0
+                        var al = e.args
+                        while true {
+                            match al {
+                                Some(l) => {
+                                    if d1_has_bit(m, pos) && d1_expr_mentions((*l).head) { return true }
+                                    pos = pos + 1
+                                    al = (*l).tail
+                                }
+                                None => break
+                            }
+                        }
+                        return false
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if e.kind == ExprKind::ExprIdent { return d1_taint_has(d1_hash(e.name)) }
+    if d1_opt_mentions(e.left) { return true }
+    if d1_opt_mentions(e.right) { return true }
+    if d1_opt_mentions(e.else_expr) { return true }
+    if d1_list_mentions(e.args) { return true }
+    if d1_fields_mentions(e.fields) { return true }
+    if d1_block_mentions(e.block) { return true }
+    if d1_arms_mentions(e.arms) { return true }
+    false
+}
+
+fn d1_taint_pattern(p: Pattern) with Mut, Panic, Div, Alloc {
+    if p.kind == PatternKind::PatBinding { d1_taint_add(p.name) }
+    var cur = p.sub_patterns
+    while true {
+        match cur {
+            Some(l) => {
+                d1_taint_pattern((*l).head)
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    var fc = p.pat_fields
+    while true {
+        match fc {
+            Some(l) => {
+                d1_taint_pattern((*l).head.pattern)
+                fc = (*l).tail
+            }
+            None => break
+        }
+    }
+}
+
+fn d1_taint_lhs(t: Expr) with Mut, Panic, Div, Alloc {
+    if t.kind == ExprKind::ExprIdent {
+        d1_taint_add(t.name)
+        return
+    }
+    match t.left {
+        Some(b) => d1_taint_lhs(*b),
+        None => {}
+    }
+}
+
+fn d1_opt_prop(o: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => d1_expr_prop(*b),
+        None => {}
+    }
+}
+
+fn d1_block_prop(o: Option<Box<Block> >) with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => d1_stmts_prop((*b).stmts),
+        None => {}
+    }
+}
+
+fn d1_stmts_prop(o: Option<Box<StmtList> >) with Mut, Panic, Div, Alloc {
+    var cur = o
+    while true {
+        match cur {
+            Some(sl) => {
+                let s = (*sl).head
+                if s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar {
+                    if d1_opt_mentions(s.expr) { d1_taint_add(s.name) }
+                }
+                if s.kind == StmtKind::StmtAssign {
+                    if d1_opt_mentions(s.expr) {
+                        match s.target {
+                            Some(t) => d1_taint_lhs(*t),
+                            None => {}
+                        }
+                    }
+                }
+                d1_opt_prop(s.expr)
+                cur = (*sl).tail
+            }
+            None => break
+        }
+    }
+}
+
+fn d1_expr_prop(e: Expr) with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprForIn {
+        if d1_opt_mentions(e.left) { d1_taint_add(e.name) }
+    }
+    if e.kind == ExprKind::ExprMatch {
+        let scrut_tainted = d1_opt_mentions(e.left)
+        var cur = e.arms
+        while true {
+            match cur {
+                Some(l) => {
+                    if scrut_tainted { d1_taint_pattern((*l).head.pattern) }
+                    d1_expr_prop((*l).head.body)
+                    cur = (*l).tail
+                }
+                None => break
+            }
+        }
+    }
+    d1_opt_prop(e.left)
+    d1_opt_prop(e.right)
+    d1_opt_prop(e.else_expr)
+    d1_block_prop(e.block)
+    d1_block_prop(e.handler_block)
+    d1_opt_prop(e.closure_body)
+    var al = e.args
+    while true {
+        match al {
+            Some(l) => {
+                d1_expr_prop((*l).head)
+                al = (*l).tail
+            }
+            None => break
+        }
+    }
+}
+
+// R1d measurement only (Raw ADR decision 6): the two refinements decided to
+// follow ADR-023, as extra verdicts next to D1Q.
+//   D1_IDX: index does not taint -- in a[i] only a contributes (sound only under
+//           checked indexing, on by default since #3806; by-reference global arrays
+//           are still skipped by the check, a gap the receipt records).
+//   D1_SUM: interprocedural return summaries -- a call f(args) to a function with
+//           a body is tainted only through the argument positions its return value
+//           derives from. The summary is computed in the callee's own body, one
+//           parameter at a time, with the same taint rules; memoised per callee and
+//           per D1_IDX; recursion, extern fns, more than 62 params and depth > 24 are
+//           conservative (every position). A unit-returning fn derives from nothing.
+var D1_IDX: i64 = 0
+var D1_SUM: i64 = 0
+var D1_TAINT_BASE: i64 = 0
+var D1_DEPTH: i64 = 0
+// Open-addressed table of fn bodies by name hash: 131072 slots x 4 words
+// [name hash, FnDef ptr, summary(idx=0), summary(idx=1)]; summary -2 = not yet,
+// -3 = in progress, -1 = every position, else a bitmask of positions.
+var D1_FN_PTR: i64 = 0
+let D1_FN_SLOTS: i64 = 131072
+
+fn d1_fn_slot_base(i: i64) -> i64 with Mut, Panic, Div { D1_FN_PTR + i * 32 }
+
+pub fn d1_register_fn(fd: *mut FnDef) with Mut, Panic, Div, Alloc {
+    if D1_FN_PTR == 0 {
+        let st = heap_alloc(131072 * 32) as *mut i64
+        if st == 0 as *mut i64 { return }
+        D1_FN_PTR = st as i64
+        var k: i64 = 0
+        while k < D1_FN_SLOTS {
+            let p = d1_fn_slot_base(k) as *mut i64
+            *p = 0
+            k = k + 1
+        }
+    }
+    let h = d1_hash((*fd).name)
+    let fp = fd as i64
+    var i: i64 = h % D1_FN_SLOTS
+    if i < 0 { i = 0 - i }
+    var probes: i64 = 0
+    while probes < D1_FN_SLOTS {
+        let b = d1_fn_slot_base(i)
+        let ph = b as *mut i64
+        let pf = (b + 8) as *mut i64
+        if *ph == 0 {
+            *ph = h
+            *pf = fp
+            *((b + 16) as *mut i64) = -2
+            *((b + 24) as *mut i64) = -2
+            return
+        }
+        if *ph == h && *pf == fp { return }
+        i = (i + 1) % D1_FN_SLOTS
+        probes = probes + 1
+    }
+}
+
+fn d1_bit(i: i64) -> i64 with Mut, Panic, Div {
+    var b: i64 = 1
+    var k: i64 = 0
+    while k < i {
+        b = b * 2
+        k = k + 1
+    }
+    b
+}
+
+fn d1_has_bit(mask: i64, i: i64) -> bool with Mut, Panic, Div {
+    if mask == -1 { return true }
+    (mask / d1_bit(i)) % 2 == 1
+}
+
+fn d1_ret_in_opt(o: Option<Box<Expr> >) -> bool with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => d1_ret_in_expr(*b),
+        None => false
+    }
+}
+
+fn d1_ret_in_block(o: Option<Box<Block> >) -> bool with Mut, Panic, Div, Alloc {
+    match o {
+        Some(b) => d1_ret_in_stmts((*b).stmts),
+        None => false
+    }
+}
+
+fn d1_ret_in_stmts(o: Option<Box<StmtList> >) -> bool with Mut, Panic, Div, Alloc {
+    var cur = o
+    while true {
+        match cur {
+            Some(sl) => {
+                if d1_ret_in_opt((*sl).head.expr) { return true }
+                cur = (*sl).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+// Does any `return e` inside e (closures excluded) return a tainted value?
+fn d1_ret_in_expr(e: Expr) -> bool with Mut, Panic, Div, Alloc {
+    if e.kind == ExprKind::ExprReturn { return d1_opt_mentions(e.left) }
+    if d1_ret_in_opt(e.left) { return true }
+    if d1_ret_in_opt(e.right) { return true }
+    if d1_ret_in_opt(e.else_expr) { return true }
+    if d1_ret_in_block(e.block) { return true }
+    if d1_ret_in_block(e.handler_block) { return true }
+    var al = e.args
+    while true {
+        match al {
+            Some(l) => {
+                if d1_ret_in_expr((*l).head) { return true }
+                al = (*l).tail
+            }
+            None => break
+        }
+    }
+    var ar = e.arms
+    while true {
+        match ar {
+            Some(l) => {
+                if d1_ret_in_expr((*l).head.body) { return true }
+                ar = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+// The value a body yields: every `return e`, and the last statement's expression.
+fn d1_return_mentions(fd: *mut FnDef) -> bool with Mut, Panic, Div, Alloc {
+    if d1_ret_in_stmts((*fd).body.stmts) { return true }
+    var last: Option<Box<Expr> > = None
+    var cur = (*fd).body.stmts
+    while true {
+        match cur {
+            Some(sl) => {
+                if (*sl).head.kind == StmtKind::StmtExpr { last = (*sl).head.expr } else { last = None }
+                cur = (*sl).tail
+            }
+            None => break
+        }
+    }
+    d1_opt_mentions(last)
+}
+
+fn d1_summary_of_slot(b: i64) -> i64 with Mut, Panic, Div, Alloc {
+    let off = if D1_IDX == 1 { 24 } else { 16 }
+    let ps = (b + off) as *mut i64
+    let cur = *ps
+    if cur == -3 { return -1 }
+    if cur != -2 { return cur }
+    let fd = (*((b + 8) as *mut i64)) as *mut FnDef
+    if (*fd).is_extern {
+        *ps = -1
+        return -1
+    }
+    match (*fd).return_type {
+        None => {
+            *ps = 0
+            return 0
+        }
+        Some(_) => {}
+    }
+    if D1_DEPTH >= 24 { return -1 }
+    *ps = -3
+    let saved_base = D1_TAINT_BASE
+    let saved_n = D1_TAINT_N
+    let saved_changed = D1_CHANGED
+    D1_DEPTH = D1_DEPTH + 1
+    var mask: i64 = 0
+    var i: i64 = 0
+    var pc = (*fd).params
+    while true {
+        match pc {
+            Some(pl) => {
+                if i >= 62 {
+                    mask = -1
+                    break
+                }
+                D1_TAINT_BASE = saved_n
+                D1_TAINT_N = saved_n
+                d1_taint_add((*pl).head.name)
+                var rounds: i64 = 0
+                D1_CHANGED = 1
+                while D1_CHANGED == 1 && rounds < 16 {
+                    D1_CHANGED = 0
+                    d1_stmts_prop((*fd).body.stmts)
+                    rounds = rounds + 1
+                }
+                if d1_return_mentions(fd) { mask = mask + d1_bit(i) }
+                i = i + 1
+                pc = (*pl).tail
+            }
+            None => break
+        }
+    }
+    D1_DEPTH = D1_DEPTH - 1
+    D1_TAINT_BASE = saved_base
+    D1_TAINT_N = saved_n
+    D1_CHANGED = saved_changed
+    *ps = mask
+    mask
+}
+
+// Union of the summaries of every registered fn with this name; -1 when none is
+// registered (builtin, method or unknown: conservative).
+fn d1_call_mask(n: Name) -> i64 with Mut, Panic, Div, Alloc {
+    if D1_FN_PTR == 0 { return -1 }
+    let h = d1_hash(n)
+    var i: i64 = h % D1_FN_SLOTS
+    if i < 0 { i = 0 - i }
+    var found: i64 = 0
+    var mask: i64 = 0
+    var probes: i64 = 0
+    while probes < D1_FN_SLOTS {
+        let b = d1_fn_slot_base(i)
+        let ph = *(b as *mut i64)
+        if ph == 0 { break }
+        if ph == h {
+            found = found + 1
+            let m = d1_summary_of_slot(b)
+            if m == -1 { return -1 }
+            // union of two bitmasks over positions 0..61
+            var k: i64 = 0
+            var u: i64 = 0
+            while k < 62 {
+                if d1_has_bit(mask, k) || d1_has_bit(m, k) { u = u + d1_bit(k) }
+                k = k + 1
+            }
+            mask = u
+        }
+        i = (i + 1) % D1_FN_SLOTS
+        probes = probes + 1
+    }
+    if found == 0 { return -1 }
+    mask
+}
+
+// Packed R1d verdicts: 1000*D1Q + 100*D1I + 10*D1S + D1R, each 0 own / 1 param.
+fn d1_classify_r1d(op: Option<Box<Expr> >, at: Span, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if D1_FNDEF == 0 { return 9999 }
+    let fd = D1_FNDEF as *mut FnDef
+    if at.start < (*fd).span.start || at.end > (*fd).span.end || at.file_id != (*fd).span.file_id { return 9999 }
+    let q = d1_verdict(op, fd, 4, structs, module_id, impl_ty)
+    let ix = d1_verdict(op, fd, 5, structs, module_id, impl_ty)
+    let sm = d1_verdict(op, fd, 6, structs, module_id, impl_ty)
+    let r = d1_verdict(op, fd, 7, structs, module_id, impl_ty)
+    q * 1000 + ix * 100 + sm * 10 + r
+}
+
+// 0 operand not parameter-derived; 1 parameter-derived; 2 unknown (no enclosing fn
+// recorded, or the cast lies outside the recorded fn's span).
+fn d1_classify(op: Option<Box<Expr> >, at: Span) -> i64 with Mut, Panic, Div, Alloc {
+    if D1_FNDEF == 0 { return 2 }
+    let fd = D1_FNDEF as *mut FnDef
+    if at.start < (*fd).span.start || at.end > (*fd).span.end || at.file_id != (*fd).span.file_id { return 2 }
+    D1_TAINT_N = 0
+    var pc = (*fd).params
+    while true {
+        match pc {
+            Some(pl) => {
+                d1_taint_add((*pl).head.name)
+                pc = (*pl).tail
+            }
+            None => break
+        }
+    }
+    var rounds: i64 = 0
+    D1_CHANGED = 1
+    while D1_CHANGED == 1 && rounds < 16 {
+        D1_CHANGED = 0
+        d1_stmts_prop((*fd).body.stmts)
+        rounds = rounds + 1
+    }
+    if d1_opt_mentions(op) { return 1 }
+    0
+}
+
+// Name of the last segment of a type path.
+fn d1_path_last(l: StringList) -> Name with Mut, Panic, Div, Alloc {
+    match l.tail {
+        Some(rest) => d1_path_last(*rest),
+        None => Name { buf: l.head_buf, len: l.head_len }
+    }
+}
+
+// D1' (ADR decision 4): a struct with at least one private field, declared in the
+// module being checked.
+fn d1_private_struct_here(structs: *mut StructTable, module_id: i64, n: Name, any: bool) -> bool with Mut, Panic, Div, Alloc {
+    let idx = struct_table_find(structs, n)
+    if idx < 0 { return false }
+    let si = struct_table_get(structs, idx)
+    if !any && si.defining_module_id != module_id { return false }
+    var cur = si.fields
+    while true {
+        match cur {
+            Some(l) => {
+                if !(*l).head.is_pub { return true }
+                cur = (*l).tail
+            }
+            None => break
+        }
+    }
+    false
+}
+
+fn d1_int_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "i64") || name_eq_lit(n, "i32") || name_eq_lit(n, "u64") || name_eq_lit(n, "u32")
+        || name_eq_lit(n, "usize") || name_eq_lit(n, "isize") || name_eq_lit(n, "i16") || name_eq_lit(n, "u16")
+        || name_eq_lit(n, "i8") || name_eq_lit(n, "u8")
+}
+
+// Parameter kind: 0 other; 1 private-field struct of this module (or a reference to
+// one, or self of such an impl); 2 plain integer.
+fn d1_param_kind(p: Param, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry, any: bool) -> i64 with Mut, Panic, Div, Alloc {
+    if p.is_self {
+        if impl_ty.kind == TypeKind::TyNamed && d1_private_struct_here(structs, module_id, impl_ty.name, any) { return 1 }
+        return 0
+    }
+    var t = p.ty
+    if t.kind == TypeExprKind::TypeReference || t.kind == TypeExprKind::TypeRefMut {
+        match t.inner {
+            Some(b) => { t = *b }
+            None => { return 0 }
+        }
+    }
+    if t.kind != TypeExprKind::TypeNamed || t.path.seg_count <= 0 { return 0 }
+    let n = d1_path_last(t.path.segments)
+    if d1_private_struct_here(structs, module_id, n, any) { return 1 }
+    if t.path.seg_count == 1 && d1_int_name(n) { return 2 }
+    0
+}
+
+// One verdict under a mode: 0 conservative D1 (every parameter tainted); 1 D1'
+// (private-field structs of this module exempt); 2 D1' plus plain-integer parameters
+// exempt (upper bound of what opaque handle types could clear). 0 own, 1 param.
+fn d1_verdict(op: Option<Box<Expr> >, fd: *mut FnDef, mode: i64, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    D1_TAINT_BASE = 0
+    D1_TAINT_N = 0
+    if mode >= 4 { D1_FRESH = 1 } else { D1_FRESH = 0 }
+    if mode == 5 || mode == 7 { D1_IDX = 1 } else { D1_IDX = 0 }
+    if mode >= 6 { D1_SUM = 1 } else { D1_SUM = 0 }
+    var pc = (*fd).params
+    while true {
+        match pc {
+            Some(pl) => {
+                let k = if mode == 0 { 0 } else { d1_param_kind((*pl).head, structs, module_id, impl_ty, mode >= 3) }
+                if !(k == 1 || (mode == 2 && k == 2)) { d1_taint_add((*pl).head.name) }
+                pc = (*pl).tail
+            }
+            None => break
+        }
+    }
+    var rounds: i64 = 0
+    D1_CHANGED = 1
+    while D1_CHANGED == 1 && rounds < 16 {
+        D1_CHANGED = 0
+        d1_stmts_prop((*fd).body.stmts)
+        rounds = rounds + 1
+    }
+    let hit = d1_opt_mentions(op)
+    D1_FRESH = 0
+    D1_IDX = 0
+    D1_SUM = 0
+    if hit { return 1 }
+    0
+}
+
+// Packed: 100*D1 + 10*D1' + D1'int, each 0 own / 1 param; 999 unknown.
+fn d1_classify3(op: Option<Box<Expr> >, at: Span, structs: *mut StructTable, module_id: i64, impl_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc {
+    if D1_FNDEF == 0 { return 999 }
+    let fd = D1_FNDEF as *mut FnDef
+    if at.start < (*fd).span.start || at.end > (*fd).span.end || at.file_id != (*fd).span.file_id { return 999 }
+    let a = d1_verdict(op, fd, 0, structs, module_id, impl_ty)
+    let b = d1_verdict(op, fd, 1, structs, module_id, impl_ty)
+    let q3 = d1_verdict(op, fd, 3, structs, module_id, impl_ty)
+    let q4 = d1_verdict(op, fd, 4, structs, module_id, impl_ty)
+    a * 1000 + b * 100 + q3 * 10 + q4
+}
+
+// R0 measurement only: one line per site, attributed like an error line.
+fn raw_report_site(code: i64, span: Span, d1: i64, r1d: i64) with IO, Mut, Panic, Div, Alloc {
+    print("RAWSITE ")
+    print_int(code)
+    print(" in ")
+    e035_print_noted_module()
+    print("::")
+    e035_print_noted_fn()
+    print(" at ")
+    print_int(span.start)
+    print("..")
+    print_int(span.end)
+    if code == 9032 {
+        print(" D1=na D1P=na D1A=na D1Q=na")
+    } else if d1 == 999 || d1 < 0 || d1 > 1111 {
+        print(" D1=unknown D1P=unknown D1A=unknown D1Q=unknown")
+    } else {
+        if d1 / 1000 == 1 { print(" D1=param") } else { print(" D1=own") }
+        if (d1 / 100) % 10 == 1 { print(" D1P=param") } else { print(" D1P=own") }
+        if (d1 / 10) % 10 == 1 { print(" D1A=param") } else { print(" D1A=own") }
+        if d1 % 10 == 1 { print(" D1Q=param") } else { print(" D1Q=own") }
+    }
+    if code == 9032 {
+        print(" D1I=na D1S=na D1R=na")
+    } else if r1d == 9999 || r1d < 0 || r1d > 1111 {
+        print(" D1I=unknown D1S=unknown D1R=unknown")
+    } else {
+        if (r1d / 100) % 10 == 1 { print(" D1I=param") } else { print(" D1I=own") }
+        if (r1d / 10) % 10 == 1 { print(" D1S=param") } else { print(" D1S=own") }
+        if r1d % 10 == 1 { print(" D1R=param") } else { print(" D1R=own") }
+    }
+    print("\n")
+}
+
+fn raw_cast_operand_is_zero(e: Expr) -> bool {
+    match e.left {
+        Some(l) => (*l).kind == ExprKind::ExprIntLit && (*l).int_val == 0,
+        None => false
+    }
+}
+
 // *mut ExprCast — transcription of check_cast_expr: operand via the spine, target type via
 // the *mut type-lowering, epistemic + unit-dimension checks in place.
 fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -18526,6 +19265,16 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     match e.cast_type {
         Some(ty) => {
             let target_ty = checker_lower_type_expr_mut(c, *ty)
+            let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+            if raw_form > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 30) {
+                var d1_class: i64 = 999
+                var r1d_class: i64 = 9999
+                if raw_form != 2 {
+                    d1_class = d1_classify3(e.left, e.span, (*c).structs, (*c).current_module_id, (*c).current_impl_type)
+                    r1d_class = d1_classify_r1d(e.left, e.span, (*c).structs, (*c).current_module_id, (*c).current_impl_type)
+                }
+                raw_report_site(9030 + raw_form, e.span, d1_class, r1d_class)
+            }
             if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                 && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id((*c).current_effects, (*c).current_effect_count, 13)) {
                 checker_report_error_at_inplace(c, e.span, 36, 0, 0, 0)
@@ -32354,6 +33103,7 @@ impl Checker {
                 // `report_error_at` would have named its caller `<unnamed>`.
                 c.current_fn_name = (*fd).name
                 e035_note_fn((*fd).name)
+                d1_note_fndef(fd as *mut FnDef)
                 // Save outer effects context
                 let saved_effects = c.current_effects
                 let saved_effect_count = c.current_effect_count
@@ -37909,6 +38659,16 @@ impl Checker {
                 let ty_pair = c.lower_type_expr(*ty)
                 c = ty_pair.0
                 let target_ty = ty_pair.1
+                let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+                if raw_form > 0 && !has_effect_id(c.current_effects, c.current_effect_count, 30) {
+                    var d1_class: i64 = 999
+                    var r1d_class: i64 = 9999
+                    if raw_form != 2 {
+                        d1_class = d1_classify3(e.left, e.span, c.structs, c.current_module_id, c.current_impl_type)
+                        r1d_class = d1_classify_r1d(e.left, e.span, c.structs, c.current_module_id, c.current_impl_type)
+                    }
+                    raw_report_site(9030 + raw_form, e.span, d1_class, r1d_class)
+                }
                 if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                     && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id(c.current_effects, c.current_effect_count, 13)) {
                     c = c.report_error_at(e.span, 36, 0, 0, 0)
