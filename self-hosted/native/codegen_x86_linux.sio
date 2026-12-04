@@ -83,9 +83,10 @@ var NC_RGN_BARRIER_SLOT: i64 = -1
 // 8 rawwrite (write_i64/write_f64), 9 syscall (syscall6 mark-all),
 // 10 extern (dynlink stub mark-all). Never set outside that gate.
 var NC_RGN_SABOTAGE: i64 = 0
-// ADR-023 §1 probe: SOUNIO_NV2_BOUNDS_CHECK=1 at compile time checks local and
-// param array indices against the object header's logical length.
-var NC_BOUNDS_CHECK: i64 = 0
+// ADR-023 §1: local, by-value parameter and struct-field array indices are
+// checked against the object header's logical length by default; an index out
+// of range exits 101. SOUNIO_NV2_BOUNDS_CHECK=0 at compile time turns it off.
+var NC_BOUNDS_CHECK: i64 = 1
 // ADR-023: forward `jae` sites of the bounds checks emitted in the current
 // function. nc_emit_bounds_stubs gives them one shared `exit(101)` after the
 // function body, as nc_emit_overflow_stubs does for the overflow traps; a site
@@ -3658,16 +3659,16 @@ fn nc_emit_bt_rax_imm8(nc: &! NativeCompiler, bit_pos: i64) with Mut, Panic, Div
     nc_emit_byte(nc, low8(bit_pos))
 }
 
-// ADR-023 §1 probe flag. Kept out of nc_refresh_rgn_sabotage, whose reads
-// native_env_refresh_gate.sh counts.
+// ADR-023 §1 flag: on unless SOUNIO_NV2_BOUNDS_CHECK=0. Kept out of
+// nc_refresh_rgn_sabotage, whose reads native_env_refresh_gate.sh counts.
 fn nc_refresh_bounds_check() with IO, Mut, Panic, Div {
     if NC_BOUNDS_ENV_CHECKED == 1 { return }
     NC_BOUNDS_ENV_CHECKED = 1
     let bounds_flag = read_env("SOUNIO_NV2_BOUNDS_CHECK")
-    if str_eq(bounds_flag, "1") {
-        NC_BOUNDS_CHECK = 1
-    } else {
+    if str_eq(bounds_flag, "0") {
         NC_BOUNDS_CHECK = 0
+    } else {
+        NC_BOUNDS_CHECK = 1
     }
 }
 
@@ -15458,7 +15459,7 @@ pub fn native_v2_core_emit_driver_global_store_into(nc: &! NativeCompiler, globa
     }
 }
 
-// ADR-023 §1 (probe, behind SOUNIO_NV2_BOUNDS_CHECK=1). On entry rdx holds the
+// ADR-023 §1 (on by default; SOUNIO_NV2_BOUNDS_CHECK=0 turns it off). On entry rdx holds the
 // array's object base and rbx the index. The alloc emitter stamps the logical
 // element count into the header's flags slot (see IrArrayLen). The compare is
 // unsigned, so a negative index and an index at or above the length both fail.

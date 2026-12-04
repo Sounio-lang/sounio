@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# ADR-023 §1 bounds-check probe. Building with SOUNIO_NV2_BOUNDS_CHECK=1 makes
-# local, by-value parameter and struct-field array indexing compare the index
-# (unsigned) with the logical length in the object header, and exit 101 when
-# it is out of range. The probe is off by default; this gate keeps it honest
-# until it is turned on.
+# ADR-023 §1 bounds check. Local, by-value parameter and struct-field array
+# indexing compares the index (unsigned) with the logical length in the object
+# header and exits 101 when it is out of range. It is on by default;
+# SOUNIO_NV2_BOUNDS_CHECK=0 at compile time turns it off.
 #
-# Checks, with the compiler under test:
+# Checks, with the compiler under test (probe=1 / probe=0 set the variable,
+# "default" builds with it unset):
+#   - with the variable unset, an out-of-range local index exits 101 (the
+#     default is on);
 #   - each out-of-range fixture exits 101 with the probe on and never prints
 #     NOT_REACHED;
 #   - the in-range control prints BOUNDS_IN_RANGE_OK with the probe on and off;
@@ -28,9 +30,20 @@ build() { # build <src> <out> <flag>
     || { tail -n 20 "$WORK/build.log" >&2; fail "build failed: $1 (probe=$3)"; }
   chmod +x "$2"
 }
+build_default() { # build_default <src> <out>: SOUNIO_NV2_BOUNDS_CHECK unset
+  ( ulimit -s 1572864 2>/dev/null || true
+    env -u SOUNIO_NV2_BOUNDS_CHECK "$MADAROS" build "$1" "$2" ) >"$WORK/build.log" 2>&1 \
+    || { tail -n 20 "$WORK/build.log" >&2; fail "build failed: $1 (default)"; }
+  chmod +x "$2"
+}
 run() { # run <elf> -> sets RC and OUT
   set +e; OUT="$("$1" 2>&1)"; RC=$?; set -e
 }
+
+build_default "$DIR/local_oob.sio" "$WORK/local_oob.default"
+run "$WORK/local_oob.default"
+[[ "$RC" -eq 101 ]] || fail "local_oob built with the variable unset: rc=$RC (want 101; the check is on by default)"
+[[ "$OUT" != *NOT_REACHED* ]] || fail "local_oob (default) ran past the out-of-range index"
 
 for name in local_oob param_negative struct_field_store; do
   build "$DIR/$name.sio" "$WORK/$name.on" 1
@@ -59,4 +72,4 @@ for pair in global_first_by_ref:GLOBAL_FIRST_BY_REF_OK global_by_ref:GLOBAL_BY_R
     [[ "$RC" -eq 0 && "$OUT" == "$want" ]] || fail "$name (probe=$flag): rc=$RC output=$(tr '\n' ' ' <<<"$OUT")"
   done
 done
-echo "[madaros-bounds-probe] PASS: out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged"
+echo "[madaros-bounds-probe] PASS: the check is on by default; out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged"
