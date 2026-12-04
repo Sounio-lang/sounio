@@ -15,6 +15,7 @@ import Det.Binary32Nearest
 import Det.Binary32Thresholds
 import Det.Binary32Correct
 import Det.Gfx1201
+import Det.Binary32DivSqrt
 import SounioForceFieldComplex
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
@@ -60,6 +61,15 @@ import SounioForceFieldComplex
 #print axioms Det.Gfx1201.oracle_corpus_words
 #print axioms Det.Gfx1201.oracle_corpus_wf
 #print axioms Det.Gfx1201.encode_injective
+-- div / sqrt by integer digit recurrence: round-to-odd collapse to RNE (Det.Binary32DivSqrt).
+#print axioms Det.Binary32.ro_div_nearest
+#print axioms Det.Binary32.ro_div_tie
+#print axioms Det.Binary32.ro_sqrt_nearest
+#print axioms Det.Binary32.ro_sqrt_tie
+#print axioms Det.Binary32.divSig_window
+#print axioms Det.Binary32.sqrtSig_window
+#print axioms Det.Binary32.round_pos_ge_two
+#print axioms Det.Binary32.sqrt_eq_of_bounds
 #print axioms Det.Gfx1201.valu_refSem
 
 -- N-14 step 1: the declared force-field complex and system_covering.
