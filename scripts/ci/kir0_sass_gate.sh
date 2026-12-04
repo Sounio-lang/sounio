@@ -138,7 +138,7 @@ fi
 if grep -E 'dlopen|#include *<cuda' "$D/nv_ioctl_rmsnorm.cpp" | grep -q .; then echo "FAIL: the ioctl runtime opens or includes CUDA" >&2; fail=1; fi
 if [[ -x "$W/nvio" ]]; then
   r=0; "$W/nvio" "$D/rmsnorm_sm89.words" 80 /dev/null >/dev/null 2>&1 || r=$?
-  [[ $r -eq 2 || $r -eq 6 ]] || { echo "FAIL: nv_ioctl_rmsnorm did not refuse sm_80 (exit $r)" >&2; fail=1; }
+  [[ $r -eq 2 || $r -eq 6 ]] || { echo "FAIL: nv_ioctl_rmsnorm did not refuse sm_80 (exit $r)" >&2; fail=1; }  # refusal-classifier-exempt: not a compiler; the runtime must exit exactly 2 or 6, so a crash (139) or timeout cannot pass
 fi
 bash "$ROOT/scripts/silicon/kir0_rmsnorm_ioctl.sh" --selftest >/dev/null || { echo "FAIL: kir0_rmsnorm_ioctl.sh --selftest" >&2; fail=1; }
 
