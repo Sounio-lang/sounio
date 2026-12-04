@@ -771,6 +771,18 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   and causal wrappers) is refused with E324
   (`tests/compile-fail/mangle_unsupported_type_argument.sio`). An error type is
   named `_Mx`; it occurs only in a program that has already failed.
+  An unresolved type (`TyUnknown`: the checker has no type for the argument,
+  e.g. the result of a cross-module turbofish call `identity::<i64>(5)`) is
+  named `_Mq`. All unresolved arguments share that one spelling, as all error
+  types share `_Mx`; the specializer reads only written types and never sees
+  one. So injectivity holds over the types the checker knows; an instance made
+  from an argument it cannot type is one instance, as it was before (`T`).
+  Refusing it instead (the first version of this PR) rejected a valid program
+  and stacked E324 on the E176 gate fixture. Pins:
+  `tests/multimodule/mangle_unresolved_arg_main.sio` (via
+  `scripts/ci/madaros_visibility_context_gate.sh`, case
+  `unresolved-arg-instance`) and the exactly-one-diagnostic case
+  `private-struct-specialized-generic` in the same gate.
 - **Residual — a type alias as a turbofish argument.** `mk::<Num>()` with
   `type Num = i64` names the instance from the alias spelling in the
   specializer (`_Mg1_W3_Num`) and from the resolved type in the checker

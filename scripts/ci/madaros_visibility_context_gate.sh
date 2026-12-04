@@ -162,6 +162,35 @@ expect_private_rejection() {
   }
 }
 
+expect_clean_check() {
+  local label="$1"
+  local source="$2"
+  local log="$WORK/$label.log"
+  local rc=0
+
+  set +e
+  MADAROS_RAW_BIN="$RAW_MADAROS" "$MADAROS" check "$source" >"$log" 2>&1
+  rc=$?
+  set -e
+
+  is_fatal_log "$log" && {
+    cat "$log" >&2
+    fail "$label produced a fatal compiler log"
+  }
+  [[ "$rc" -eq 0 ]] || {
+    cat "$log" >&2
+    fail "$label is a valid program and must check clean, got rc=$rc"
+  }
+  [[ "$(count_marker 'error[E' "$log")" -eq 0 ]] || {
+    cat "$log" >&2
+    fail "$label must emit no compiler diagnostic"
+  }
+  grep -Fq 'check: OK' "$log" || {
+    cat "$log" >&2
+    fail "$label returned 0 without the check success marker"
+  }
+}
+
 FIXTURES="$ROOT_DIR/tests/compiler/madaros_visibility_context"
 classify_context_check single "$FIXTURES/duplicate_private_single_main.sio" 1
 single_state="$CASE_STATE"
@@ -214,6 +243,13 @@ expect_private_rejection private-struct \
 expect_private_rejection private-struct-specialized-generic \
   "$ROOT_DIR/tests/multimodule/visibility_struct_private_specialized_generic_main.sio" E176 \
   'struct constructor is private in its defining module'
+# ADR-034 decision 10 (PR #3824), CI run 47433330158: the checker types the
+# result of a cross-module turbofish call as TyUnknown, so `Big { x: n }` is an
+# instance at an unresolved argument. The injective name spells it `_Mq`; a
+# refusal here (E324) rejected this VALID program, and on the fixture above it
+# stacked a second diagnostic on the one E176 this gate requires.
+expect_clean_check unresolved-arg-instance \
+  "$ROOT_DIR/tests/multimodule/mangle_unresolved_arg_main.sio"
 expect_private_rejection private-enum \
   "$ROOT_DIR/tests/multimodule/visibility_enum_private_main.sio" E177 \
   'enum constructor is private in its defining module'
