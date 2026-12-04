@@ -16,3 +16,4 @@ import Det.Binary32Nearest
 import Det.Binary32Thresholds
 import Det.Binary32Correct
 import Det.Gfx1201
+import Det.Binary32DivSqrt
