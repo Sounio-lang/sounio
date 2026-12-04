@@ -1,0 +1,40 @@
+# SASS encoder oracle (sm_75, sm_89) — first subset
+
+Gate: `scripts/ci/sass_encoder_gate.sh` (Native Linux Regressions). The Sounio encoder
+`self-hosted/gpu/sass_encode.sio` (compiled by Madaros) and the C++23 twin `encode_twin.cpp`
+must both print `expected_words.txt` for `corpus.tsv` and refuse every line of `negative.tsv`.
+
+| File | Role |
+|---|---|
+| `corpus.tsv` | 252 instructions, 23 forms, both arches (`measure gen`, deterministic LCG) |
+| `expected_words.txt` | the words; accepted only after the nvdisasm round trip below |
+| `nvdisasm_sm75.txt`, `nvdisasm_sm89.txt` | what NVIDIA nvdisasm 13.2.86 printed for those words, `-b SM75` / `-b SM89`, address and trailing `;` stripped |
+| `negative.tsv` | 25 lines both encoders must refuse (arch-only forms, out-of-range fields, unknown form or arch, field count, malformed token, and 12 for the shared grammar: exact TAB columns, single-SPACE values, lowercase `0x` hex, no `+`, at most 15 digits) |
+| `grammar_equiv.tsv` | Lines that spell one value differently and must encode alike in both encoders (010 == 10 and 09 == 9: decimal, never octal; 0x10 == 16; arch 089 == 0x59) |
+| `encode_twin.cpp` | independent C++23 encoder |
+| `samples.txt`, `derive.cpp`, `fields.hpp` | measurement: the template of each form = ptxas 12.9 words with the fields cleared |
+| `measure.cpp`, `tobin.cpp` | measurement: corpus generator, renderer of the intended assembly, raw-stream writer |
+
+## How the table was derived (measurement only; nvdisasm and ptxas never enter a build)
+
+1. `ptxas 12.9.86 -arch=sm_75|sm_89 -O3 tests/oracles/kir0/rmsnorm_kir0.ptx`, disassembled with
+   `nvdisasm -hex`: 312 instructions per arch, words beside the text.
+2. `samples.txt` lists, per form and arch, observed words with the field values read off the
+   assembly. `derive < samples.txt` clears the fields at the positions in `fields.hpp`; it fails if
+   any field value in the words differs from the assembly, or if two samples of a form give
+   different templates. Result: every sample consistent; the shared forms have the same template on
+   sm_75 and sm_89; the memory forms differ (sm_89 `LDG.E`/`STG.E` through the descriptor in UR4,
+   sm_75 `LDG.E.SYS`/`STG.E.SYS`).
+3. `measure gen > corpus.tsv`; `encode_twin corpus.tsv` → words; `tobin` → raw stream;
+   `nvdisasm -b SM75|SM89`; `measure render <arch>` prints the instruction each line's fields are
+   meant to denote. Both arches: 126 of 126 lines identical (2026-12-04). The first run differed
+   only in the renderer's spelling (MOV/SEL immediates printed unsigned; uniform-datapath guards
+   are `UP`, not `P`), fixed in `measure.cpp`, not in the encoder; a first corpus with stall 0 on
+   S2R/SHFL was rejected by nvdisasm (`undefined value 0x10 for table 'TABLES_opex_0'`), so the
+   control field is not free: the corpus uses control values observed in ptxas output.
+
+## What this does not establish
+
+- That the silicon executes these words as nvdisasm prints them (no launch yet: that needs the
+  ioctl runtime of the same milestone).
+- Anything about forms outside the 23 listed, or about the control field beyond the values used.
