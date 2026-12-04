@@ -86,3 +86,17 @@ on the RTX 8000 and the L4, libcuda never mapped).
 Constant bank 0 was measured first with `cbank_dump.cpp` (`cbank_dump_sm{75,89}.tsv`,
 `scripts/silicon/cbank_dump.sh`, jobs 34139/34140): the descriptor at 0x118 that `ULDC.64 UR4` reads
 on sm_89 is 0 as the CUDA driver writes it.
+
+## div / sqrt sweep (measurement kernel)
+
+| File | What |
+|---|---|
+| `divsqrt_sm75.tsv`, `divsqrt_sm89.tsv` | `kir0_sass --divsqrt <arch>`: one element per thread, `out_div[i] = div(a[i], b[i])`, `out_sqrt[i] = sqrt(a[i])` by the same `emit_div` / `emit_sqrt` sequences as the rmsnorm program (478 / 479 instructions) |
+| `divsqrt_sm75.words`, `divsqrt_sm89.words` | its instruction words (Sounio encoder == C++23 encoder twin); `kir0_sass_gate.sh` holds program and words to these goldens and the control words to the allowlist |
+| `divsqrt_nvdisasm_sm75.txt`, `divsqrt_nvdisasm_sm89.txt` | NVIDIA nvdisasm 13.5.37 (`-b SM75` / `-b SM89`, measurement only) on those words: every line equals what `measure render` says the fields denote; no MUFU, FCHK or CALL |
+| `nv_ioctl_divsqrt.cpp` | the sweep runner: the RM / UVM / GPFIFO / QMD code of `nv_ioctl_rmsnorm.cpp` unchanged, 832 chunks of 2^24 elements (sqrt exhaustive, reciprocal exhaustive, random pairs, FTZ/overflow edges), each compared with x86 `divss` / `sqrtss` under FTZ\|DAZ, NaN canonicalised |
+
+The kernel is not a kir program: its ABI is fixed (`a`, `b`, `out_div`, `out_sqrt`, `n` in slots 0..4)
+and it exists only so the integer-recurrence routines can be measured element by element on silicon.
+No C++23 twin of the sweep program: the independent check of what it computes is the x86 reference.
+Job generator: `scripts/silicon/kir0_divsqrt_ioctl.sh`.
