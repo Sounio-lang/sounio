@@ -65,6 +65,10 @@ matching:
 | `axiom` declarations | 61, in 10 files |
 | `native_decide` uses | 741, in 110 files |
 
+Since 2026-12-04 the tree has 2 `sorry`, both in
+`lean4/det/Det/Binary32DivSqrtOpen.lean`: open goals for binary32 `div` / `sqrt`, stated
+with `sorry` on purpose and imported by no library target or `AxiomReport.lean`.
+
 The 61 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (15),
 `HessianAD.lean` (6), `lean4/SounioIEEE754Spec.lean` (6),
 `SecondOrderGUM.lean` (4), `lean4/SounioFloatInstance.lean` (4),
