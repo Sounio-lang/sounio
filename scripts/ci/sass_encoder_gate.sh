@@ -5,7 +5,8 @@
 # Sounio encoder (self-hosted/gpu/sass_encode.sio, compiled by Madaros) and the independent
 # C++23 twin (tests/oracles/sass/encode_twin.cpp) must both reproduce, word for word,
 # tests/oracles/sass/expected_words.txt for tests/oracles/sass/corpus.tsv, and both must
-# refuse every line of negative.tsv.
+# refuse every line of negative.tsv, and agree on grammar_equiv.tsv (one input grammar: exact TAB
+# columns, single-SPACE values, optional -, decimal or lowercase 0x hex, a leading 0 is decimal).
 #
 # Where expected_words.txt comes from: the twin's output on the corpus, accepted only after
 # NVIDIA nvdisasm 13.2 disassembled every word back to the instruction the fields denote
@@ -98,6 +99,26 @@ while IFS= read -r line; do
     fail=1
   fi
 done <"$D/negative.tsv"
+
+# Shared numeric grammar: both encoders must give the same words on grammar_equiv.tsv, and
+# the lines that spell one value differently must encode alike (010 == 10, 09 == 9: decimal,
+# never octal; 0x10 == 16; arch 089 == 0x59 == 89).
+t=0; s=0
+"$W/twin" "$D/grammar_equiv.tsv" >"$W/eq_twin.txt" 2>/dev/null || t=$?
+"$W/enc.elf" "$D/grammar_equiv.tsv" >"$W/eq_sio.txt" 2>/dev/null || s=$?
+if [[ $t -ne 0 || $s -ne 0 ]] || ! cmp -s "$W/eq_twin.txt" "$W/eq_sio.txt"; then
+  echo "FAIL: grammar_equiv.tsv: encoders disagree (twin=$t sio=$s)" >&2
+  diff "$W/eq_twin.txt" "$W/eq_sio.txt" | head -10 >&2 || true
+  fail=1
+else
+  mapfile -t eq <"$W/eq_sio.txt"
+  if [[ ${#eq[@]} -ne 8 || "${eq[0]}" != "${eq[1]}" || "${eq[2]}" != "${eq[3]}" \
+        || "${eq[4]}" != "${eq[5]}" || "${eq[5]}" != "${eq[6]}" || "${eq[6]}" != "${eq[7]}" \
+        || "${eq[0]}" == "${eq[2]}" || "${eq[0]}" == "${eq[4]}" ]]; then
+    echo "FAIL: grammar_equiv.tsv: spellings of one value encode differently" >&2
+    fail=1
+  fi
+fi
 
 if (( hard )); then exit 1; fi
 n=$(wc -l <"$D/expected_words.txt")

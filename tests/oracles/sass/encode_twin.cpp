@@ -1,6 +1,6 @@
 // tests/oracles/sass/encode_twin.cpp -- independent C++23 twin of self-hosted/gpu/sass_encode.sio
 // Usage: encode_twin <corpus.tsv>. Lines: "<arch>\t<FORM>\t<v1> <v2> ..." (arch 75 or 89;
-// values decimal or 0x hex; off and rel may be negative). Output: "<lo> <hi>" as 16 hex digits
+// values decimal or 0x lowercase hex, leading 0 decimal; off and rel may be negative). Output: "<lo> <hi>" as 16 hex digits
 // each. Exit 1 on a refused line, 2 when the input cannot be read (same rule as the Sounio
 // encoder: missing, not a regular file, empty, or fewer bytes read than its size).
 #include <cstdint>
@@ -43,6 +43,36 @@ static const Form FORMS[] = {
 {"LDG_E_SYS",     75, 0x0000000000000381ull, 0x00000000001ee900ull, "g gn d a off ctrl"},
 {"STG_E_SYS_UR",  75, 0x0000000000000986ull, 0x000000000c10e904ull, "g gn a b off ctrl"},
 };
+// The shared input grammar, written out independently of the Sounio encoder: both must accept
+// and refuse exactly the same lines. A line is exactly three TAB-separated columns; the values
+// column is single-SPACE-separated (an empty token is malformed); an integer is an optional
+// '-', then either "0x" and 1..15 lowercase hex digits, or 1..15 decimal digits. A leading 0
+// is still decimal (010 == 10), never octal.
+static std::vector<std::string> split_exact(const std::string& s, char d) {
+  std::vector<std::string> out; size_t st = 0;
+  for (size_t i = 0; i <= s.size(); ++i)
+    if (i == s.size() || s[i] == d) { out.push_back(s.substr(st, i - st)); st = i + 1; }
+  return out;
+}
+static bool parse_int(const std::string& s, long long& out) {
+  size_t i = 0; bool neg = false;
+  if (!s.empty() && s[0] == '-') { neg = true; i = 1; }
+  int base = 10;
+  if (s.size() > i + 2 && s[i] == '0' && s[i + 1] == 'x') { base = 16; i += 2; }
+  size_t nd = s.size() - i;
+  if (nd < 1 || nd > 15) return false;
+  long long v = 0;
+  for (; i < s.size(); ++i) {
+    char c = s[i]; int dv;
+    if (c >= '0' && c <= '9') dv = c - '0';
+    else if (c >= 'a' && c <= 'f') dv = c - 'a' + 10;
+    else return false;
+    if (dv >= base) return false;
+    v = v * base + dv;
+  }
+  out = neg ? -v : v;
+  return true;
+}
 int main(int argc, char** argv) {
   if (argc < 2) { std::fprintf(stderr, "encode_twin: expected <corpus.tsv>\n"); return 2; }
   std::error_code ec;
@@ -57,17 +87,21 @@ int main(int argc, char** argv) {
   std::string line; int ln = 0;
   while (std::getline(input, line)) {
     ++ln; if (line.empty() || line[0] == '#') continue;
-    std::istringstream s(line); int arch; std::string name; s >> arch >> name;
+    auto cols = split_exact(line, '\t');
+    long long arch = 0;
+    if (cols.size() != 3 || !parse_int(cols[0], arch)) { std::fprintf(stderr, "line %d: malformed line\n", ln); return 1; }
+    const std::string& name = cols[1];
+    auto vals = split_exact(cols[2], ' ');
     const Form* f = nullptr;
     for (auto& x : FORMS) if (name == x.name && (x.arch == 0 || x.arch == arch)) f = &x;
     if (!f || (arch != 75 && arch != 89)) { std::fprintf(stderr, "line %d: unknown form/arch\n", ln); return 1; }
     uint64_t lo = f->lo, hi = f->hi;
-    std::istringstream fs(f->fields); std::string fn;
-    while (fs >> fn) {
-      std::string tok; if (!(s >> tok)) { std::fprintf(stderr, "line %d: missing %s\n", ln, fn.c_str()); return 1; }
-      long long v = 0; size_t used = 0;
-      try { v = std::stoll(tok, &used, 0); } catch (...) { used = 0; }
-      if (used == 0 || used != tok.size()) { std::fprintf(stderr, "line %d: malformed %s\n", ln, fn.c_str()); return 1; }
+    auto fns = split_exact(f->fields, ' ');
+    if (vals.size() != fns.size()) { std::fprintf(stderr, "line %d: wrong number of fields\n", ln); return 1; }
+    for (size_t k = 0; k < fns.size(); ++k) {
+      const std::string& fn = fns[k];
+      long long v = 0;
+      if (!parse_int(vals[k], v)) { std::fprintf(stderr, "line %d: malformed %s\n", ln, fn.c_str()); return 1; }
       const Pos* p = nullptr; for (auto& q : POS) if (fn == q.n) p = &q;
       long long lim = 1ll << p->w;
       if (p->sgn) { if (v < -(lim / 2) || v >= lim / 2) { std::fprintf(stderr, "line %d: %s out of range\n", ln, fn.c_str()); return 1; } if (v < 0) v += lim; }
@@ -75,7 +109,6 @@ int main(int argc, char** argv) {
       for (int i = 0; i < p->w; ++i) { uint64_t bit = (uint64_t(v) >> i) & 1; int b = p->lo + i;
         if (b < 64) lo |= bit << b; else hi |= bit << (b - 64); }
     }
-    std::string extra; if (s >> extra) { std::fprintf(stderr, "line %d: extra field\n", ln); return 1; }
     std::printf("%016llx %016llx\n", (unsigned long long)lo, (unsigned long long)hi);
   }
   return 0;

@@ -9,7 +9,8 @@ must both print `expected_words.txt` for `corpus.tsv` and refuse every line of `
 | `corpus.tsv` | 252 instructions, 23 forms, both arches (`measure gen`, deterministic LCG) |
 | `expected_words.txt` | the words; accepted only after the nvdisasm round trip below |
 | `nvdisasm_sm75.txt`, `nvdisasm_sm89.txt` | what NVIDIA nvdisasm 13.2.86 printed for those words, `-b SM75` / `-b SM89`, address and trailing `;` stripped |
-| `negative.tsv` | 13 lines both encoders must refuse (arch-only forms, out-of-range fields, unknown form or arch, field count, malformed token) |
+| `negative.tsv` | 25 lines both encoders must refuse (arch-only forms, out-of-range fields, unknown form or arch, field count, malformed token, and 12 for the shared grammar: exact TAB columns, single-SPACE values, lowercase `0x` hex, no `+`, at most 15 digits) |
+| `grammar_equiv.tsv` | Lines that spell one value differently and must encode alike in both encoders (010 == 10 and 09 == 9: decimal, never octal; 0x10 == 16; arch 089 == 0x59) |
 | `encode_twin.cpp` | independent C++23 encoder |
 | `samples.txt`, `derive.cpp`, `fields.hpp` | measurement: the template of each form = ptxas 12.9 words with the fields cleared |
 | `measure.cpp`, `tobin.cpp` | measurement: corpus generator, renderer of the intended assembly, raw-stream writer |
