@@ -88,6 +88,19 @@ int main(int argc, char** argv) {
       else if (n == "STG_E") a = "STG.E [" + R(x[2]) + ".64" + (x[3 + 1] ? "+" + shx(x[4]) : "") + "], " + R(x[3]);
       else if (n == "LDG_E_SYS") a = "LDG.E.SYS " + R(x[2]) + ", [" + R(x[3]) + (x[4] ? "+" + shx(x[4]) : "") + "]";
       else if (n == "STG_E_SYS_UR") a = "STG.E.SYS [" + R(x[2]) + ".64+UR4" + (x[4] ? "+" + shx(x[4]) : "") + "], " + R(x[3]);
+      else if (n == "IADD3_RRR") a = "IADD3 " + R(x[2]) + ", " + R(x[3]) + ", " + R(x[4]) + ", " + R(x[5]);
+      else if (n == "IADD3_RRR_NC") a = "IADD3 " + R(x[2]) + ", " + R(x[3]) + ", " + R(x[4]) + ", -" + R(x[5]);
+      else if (n == "IADD3_RIR_NC") a = "IADD3 " + R(x[2]) + ", " + R(x[3]) + ", " + s32(x[4]) + ", -" + R(x[5]);
+      else if (n == "LOP3_RRR") a = "LOP3.LUT " + R(x[2]) + ", " + R(x[3]) + ", " + R(x[4]) + ", " + R(x[5]) + ", " + hx(x[6]) + ", !PT";
+      else if (n == "IMAD_SHL_U32") a = "IMAD.SHL.U32 " + R(x[2]) + ", " + R(x[3]) + ", " + hx(x[4]) + ", RZ";
+      else if (n == "MOV_R") a = "IMAD.MOV.U32 " + R(x[2]) + ", RZ, RZ, " + R(x[3]);
+      else if (n == "IMAD_WIDE_U32_RRR") a = "IMAD.WIDE.U32 " + R(x[2]) + ", " + R(x[3]) + ", " + R(x[4]) + ", " + R(x[5]);
+      else if (n == "FSETP_NAN") a = "FSETP.NAN.AND " + P(x[2], 0) + ", PT, " + R(x[3]) + ", " + R(x[4]) + ", PT";
+      else if (n == "I2FP_F32_U32") a = "I2FP.F32.U32 " + R(x[2]) + ", " + R(x[3]);
+      else if (n == "I2F_U32") a = "I2F.U32 " + R(x[2]) + ", " + R(x[3]);
+      else if (n == "LDG_E_U16") a = "LDG.E.U16 " + R(x[2]) + ", [" + R(x[3]) + ".64" + (x[4] ? "+" + shx(x[4]) : "") + "]";
+      else if (n == "LDG_E_U16_SYS") a = "LDG.E.U16.SYS " + R(x[2]) + ", [" + R(x[3]) + (x[4] ? "+" + shx(x[4]) : "") + "]";
+      else if (n == "STG_E_SYS") a = "STG.E.SYS [" + R(x[2]) + (x[4] ? "+" + shx(x[4]) : "") + "], " + R(x[3]);
       std::printf("%s%s\n", pre.c_str(), a.c_str());
       ++idx;
     }

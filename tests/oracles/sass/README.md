@@ -38,3 +38,22 @@ must both print `expected_words.txt` for `corpus.tsv` and refuse every line of `
 - That the silicon executes these words as nvdisasm prints them (no launch yet: that needs the
   ioctl runtime of the same milestone).
 - Anything about forms outside the 23 listed, or about the control field beyond the values used.
+
+## rmsnorm program (third kir0 backend, `self-hosted/gpu/kir/kir0_sass.sio`)
+
+Gate: `scripts/ci/kir0_sass_gate.sh`.
+
+| File | Role |
+|---|---|
+| `rmsnorm_sm75.tsv`, `rmsnorm_sm89.tsv` | the program `kir0_sass.sio` prints for `rmsnorm.kir` (732 instructions each), encoder input |
+| `rmsnorm_sm75.words`, `rmsnorm_sm89.words` | its instruction words (Sounio encoder == C++23 encoder twin) |
+| `rmsnorm_nvdisasm_sm75.txt`, `rmsnorm_nvdisasm_sm89.txt` | nvdisasm 13.2.86 `-b SM75/SM89` on those words; equal, line for line, to `measure render` of the program, except that nvdisasm spells one `IMAD.SHL.U32 R37, R37, 0x10000, RZ` as `IMAD.U32` (same opcode, display alias) |
+| `rmsnorm_sass_twin.cpp` | independent C++23 program (hand-written, not a kir reader) and an interpreter of the div/sqrt routines |
+| `ctrl_allowlist.txt` | the five control words a program may carry, each with the ptxas line where it was observed |
+
+Measured 2026-12-04 (workspace): the twin's interpreter running the emitted div and sqrt
+routines equals a transliteration of `Det/Binary32DivSqrt.lean` (`div`, `sqrt`, afterRounding)
+on 3,000,000 pseudo-random and edge inputs each; that transliteration equals x86 `divss` on the
+same 3,000,000 pairs and `sqrtss` on all 2^32 inputs, FTZ|DAZ, NaN compared after
+canonicalisation (`rmsnorm_sass_twin check-full 3000000`). Not established: execution on the
+silicon (no launch yet).

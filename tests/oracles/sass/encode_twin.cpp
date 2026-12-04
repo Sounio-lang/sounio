@@ -42,6 +42,19 @@ static const Form FORMS[] = {
 {"STG_E",         89, 0x0000000000000986ull, 0x000000000c101904ull, "g gn a b off ctrl"},
 {"LDG_E_SYS",     75, 0x0000000000000381ull, 0x00000000001ee900ull, "g gn d a off ctrl"},
 {"STG_E_SYS_UR",  75, 0x0000000000000986ull, 0x000000000c10e904ull, "g gn a b off ctrl"},
+{"IADD3_RRR", 0, 0x0000000000000210ull, 0x0000000007ffe000ull, "g gn d a b c ctrl"},
+{"IADD3_RRR_NC", 0, 0x0000000000000210ull, 0x0000000007ffe800ull, "g gn d a b c ctrl"},
+{"IADD3_RIR_NC", 0, 0x0000000000000810ull, 0x0000000007ffe800ull, "g gn d a i c ctrl"},
+{"LOP3_RRR", 0, 0x0000000000000212ull, 0x00000000078e0000ull, "g gn d a b c lut ctrl"},
+{"IMAD_SHL_U32", 0, 0x0000000000000824ull, 0x00000000078e00ffull, "g gn d a i ctrl"},
+{"MOV_R", 0, 0x000000ffff000224ull, 0x00000000078e0000ull, "g gn d c ctrl"},
+{"IMAD_WIDE_U32_RRR", 0, 0x0000000000000225ull, 0x00000000078e0000ull, "g gn d a b c ctrl"},
+{"FSETP_NAN", 0, 0x000000000000020bull, 0x0000000003f08000ull, "g gn pd a b ctrl"},
+{"I2FP_F32_U32", 89, 0x0000000000000245ull, 0x0000000000201000ull, "g gn d b ctrl"},
+{"I2F_U32", 75, 0x0000000000000306ull, 0x0000000000201000ull, "g gn d b ctrl"},
+{"LDG_E_U16", 89, 0x0000000400000981ull, 0x000000000c1e1500ull, "g gn d a off ctrl"},
+{"LDG_E_U16_SYS", 75, 0x0000000000000381ull, 0x00000000001ee500ull, "g gn d a off ctrl"},
+{"STG_E_SYS", 75, 0x0000000000000386ull, 0x000000000010e900ull, "g gn a b off ctrl"},
 };
 // The shared input grammar, written out independently of the Sounio encoder: both must accept
 // and refuse exactly the same lines. A line is exactly three TAB-separated columns; the values
