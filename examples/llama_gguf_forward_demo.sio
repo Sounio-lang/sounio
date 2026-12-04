@@ -5,14 +5,14 @@
 // Usage: llama_gguf_forward_demo [fixture.gguf] [gemm-ptx] [mmid-ptx] [gus-ptx] [mega-ptx] [real.gguf]
 // gus-ptx is used for Q4_K fallback only; mmid/mega defaults follow fixture moe_quant.
 
-use hetero::runtime::{
+use hetero::runtime::{rt_ready, 
     Runtime, rt_load_mmid, rt_load_mmid_q5k, rt_load_mmid_q8_0,
     rt_load_moe_ffn_mega, rt_load_moe_ffn_mega_q5k, rt_load_moe_ffn_mega_q8_0,
     rt_load_moe_gate_up_silu, rt_open
 }
 use llm::gguf::{gguf_ok, gguf_open}
 use llm::llama::{Llama, kv_new, llama_forward_rt, llama_load_gguf}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_len, ck_set}
 
 fn any_moe_pack(m: &Llama) -> bool {
     var i: i64 = 0
@@ -30,7 +30,7 @@ fn any_moe_pack(m: &Llama) -> bool {
 fn logits_nonfinite_count(logits: &CpuBuf) -> i64 {
     var bad: i64 = 0
     var i: i64 = 0
-    while i < logits.len {
+    while i < ck_len(logits) {
         let v = ck_get(logits, i)
         if v != v || v > 1.0e30 || v < 0.0 - 1.0e30 { bad = bad + 1 }
         i = i + 1
@@ -118,7 +118,7 @@ fn run_forward(m: &!Llama, rt: &Runtime, ntok: i64, layers: i64, gpu_ready: bool
     print_int(if bad == 0 { 1 } else { 0 })
     print("\n")
     if bad != 0 { return 1 }
-    if gpu_ready && logits.len == 0 { return 1 }
+    if gpu_ready && ck_len(logits) == 0 { return 1 }
     if packs && gpu_ready {
         if m.last_moe_layers_ok != layers || m.last_moe_status != 0 {
             return 1
@@ -178,7 +178,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     let packs = any_moe_pack(&m)
 
     var rt = rt_open(gemm_ptx, "gemm_naive_f32")
-    let gpu_ready = rt.ready
+    let gpu_ready = rt_ready(&rt)
     if gpu_ready {
         if !load_gpu_kernels(&!rt, mq, mmid_ptx, gus_ptx, mega_ptx) {
             print("LLAMA GGUF FORWARD FAIL\n")

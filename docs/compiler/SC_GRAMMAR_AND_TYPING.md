@@ -81,7 +81,7 @@ The judgement is `Γ; π ⊢ e : τ`. The call path `π` enters the judgement be
 | Let | `Γ; π ⊢ e₁ : τ₁`, `Γ,x:τ₁; π ⊢ e₂ : τ` | `Γ; π ⊢ let x = e₁ in e₂ : τ` |
 | Add/Sub | `τ₁, τ₂` | `num ⊕ num = num`; `num ⊕ K[a;k] = K[a;k]`; `K[a;k] ⊕ K[a';k'] = K[a ⊔ a'; k ⊔ k']` |
 | Scale | `Γ; π ⊢ e : τ`, `τ` not a pair | `Γ; π ⊢ c * e : τ` |
-| Mul | `τ₁, τ₂` | as Add, except `K[a;k] ⊗ₙ K[a';k'] = K[a ⊔ a' ⊔ r; k ⊔ k' ⊔ r]` with `r = {fresh(n,π)}`. The `⊔ r` on K is dropped when `k = k' = Known(∅)`, because then no Knightian term reaches the product. |
+| Mul | `τ₁, τ₂` | as Add, except `K[a;k] ⊗ₙ K[a';k'] = K[a ⊔ a' ⊔ r; k ⊔ k' ⊔ r]` with `r = {fresh(n,π)}`. The `⊔ r` on A is dropped when all four sets are `Known(∅)`: no source reaches the product, so no residue is created and the product is exact. The `⊔ r` on K is dropped when `k = k' = Known(∅)`, because then no Knightian term reaches the product. Both conditions depend only on which sources reach the operands, never on the shape of the type (source-driven residue, 2026-12-04). |
 | Pair | `Γ; π ⊢ e₁ : τ₁`, `Γ; π ⊢ e₂ : τ₂` | `Γ; π ⊢ (e₁, e₂) : (τ₁, τ₂)` |
 | Proj | `Γ; π ⊢ e : (τ₁, τ₂)` | `Γ; π ⊢ e.0 : τ₁`, `Γ; π ⊢ e.1 : τ₂` |
 | Call | `Γ; π ⊢ e : τₐ`, `x:τₐ; s::π ⊢ body_f : τ` | `Γ; π ⊢ f@ₛ(e) : τ` |
@@ -107,7 +107,7 @@ The judgement is `Γ; π ⊢ e : τ`. The call path `π` enters the judgement be
 
 Runtime values are affine forms: a centre plus terms `(src, lo, hi, coefficient, kind)`, where kind is aleatory or Knightian, plus pairs of values. The types carry two sets per Knowledge value, A and K. A runtime term must lie in the static set of its own kind.
 
-The residue of a bilinear node always enters A. It enters K as well, unless both operands' K sets are `Known(∅)`, in which case no Knightian term can reach the product. Evaluation is big-step with fuel. A runtime `conflict` check refuses a term list that holds two Knightian terms of one named source with different bounds.
+The residue of a bilinear node is **source-driven** (2026-12-04). At run time it is created only when at least one operand carries a term; a product of two term-free values is exact. Statically it enters A unless all four input sets are `Known(∅)`, and it enters K as well unless both operands' K sets are `Known(∅)`, in which case no Knightian term can reach the product. Until 2026-12-04 the rule was shape-driven: any product of two Knowledge values created a zero-width residue and typed it in A. The change makes one source summary serve every instantiation of a generic, whether a type parameter becomes `num` or `Knowledge` (ADR-033, decision 10). In closed programs of this fragment it is invisible, because no expression produces a `K[∅; ∅]` value; it shows on open terms, which the examples at the end of `SCCore.lean` exercise. Evaluation is big-step with fuel. A runtime `conflict` check refuses a term list that holds two Knightian terms of one named source with different bounds.
 
 **Not covered** (each stated, none hidden):
 - **Summaries as data.** The fragment types a call by instantiating the callee's body under the call path. A summary is a memoised form of that rule, but the bilinear rule branches on whether the argument's K set is empty. A summary therefore has to carry that condition symbolically. Proving it equal to body instantiation is open: NOT ESTABLISHED.
