@@ -18,7 +18,7 @@ use llm::hal::{hal_self_binary_sha256_hex}
 use llm::llama::{Llama, KvCache, kv_new, llama_forward, llama_forward_batch, llama_forward_batch_rt, llama_forward_batch_runs, llama_forward_batch_runs_rt, llama_forward_rt, paged_kv_new_batch}
 use llm::paged_kv::{PagedKv, paged_truncate}
 use llm::safetensors::{st_byte_at}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_empty, ck_get, ck_len, ck_ptr, ck_set}
 
 pub const SV_MAX_SESS: i64 = 8
 // M3 pump wiring: 1 takes every GEN slot through sv_pump_turn
@@ -471,8 +471,8 @@ pub fn sv_sse_token_provenance(
 
 fn kv_empty() -> KvCache {
     KvCache {
-        k: [CpuBuf { data: 0 as *mut f64, len: 0 }; 64],
-        v: [CpuBuf { data: 0 as *mut f64, len: 0 }; 64],
+        k: [ck_empty(); 64],
+        v: [ck_empty(); 64],
         len: 0, cap: 0,
     }
 }
@@ -517,7 +517,7 @@ fn sv_parse_ids(buf: *mut u8, n: i64, boff: i64, bp: &Bpe, ids: &!CpuBuf) -> i64
         ck_set(ids, 0, 0.0)
         nids = 1
         var e: i64 = 0
-        while e < enc.len && nids < 4000 {
+        while e < ck_len(enc) && nids < 4000 {
             ck_set(ids, nids, ck_get(&enc, e))
             nids = nids + 1
             e = e + 1
@@ -545,7 +545,7 @@ fn sv_parse_ids(buf: *mut u8, n: i64, boff: i64, bp: &Bpe, ids: &!CpuBuf) -> i64
 
 fn sv_copy(dst: &!CpuBuf, src: &CpuBuf) with Mut {
     var i: i64 = 0
-    while i < src.len && i < dst.len {
+    while i < ck_len(src) && i < ck_len(dst) {
         ck_set(dst, i, ck_get(src, i))
         i = i + 1
     }
@@ -700,7 +700,7 @@ fn sv_begin(
             return 0 - 1
         }
         let enc = bpe_encode(bp, prbuf, plen)
-        if enc.len <= 0 {
+        if ck_len(enc) <= 0 {
             let p = sv_err_body(body, "empty prompt")
             sv_reply(lib, fd, "400 Bad Request", body, p)
             return 0 - 1
@@ -708,7 +708,7 @@ fn sv_begin(
         ck_set(ids, 0, 0.0)
         ni = 1
         var e: i64 = 0
-        while e < enc.len && ni < 4000 {
+        while e < ck_len(enc) && ni < 4000 {
             ck_set(ids, ni, ck_get(&enc, e))
             ni = ni + 1
             e = e + 1
@@ -911,10 +911,10 @@ pub fn llm_serve(m: &!Llama, bp: &Bpe, port: i64, model_name: string, rt: &Runti
     var st: [i64; 8] = [0; 8]
     var rlen: [i64; 8] = [0; 8]
     var rbuf: [*mut u8; 8] = [0 as *mut u8; 8]
-    var ids: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var prm: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var seed: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var logi: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
+    var ids: [CpuBuf; 8] = [ck_empty(); 8]
+    var prm: [CpuBuf; 8] = [ck_empty(); 8]
+    var seed: [CpuBuf; 8] = [ck_empty(); 8]
+    var logi: [CpuBuf; 8] = [ck_empty(); 8]
     var kvs: [KvCache; 8] = [kv_empty(); 8]
     var nids: [i64; 8] = [0; 8]
     var gen: [i64; 8] = [0; 8]
@@ -1160,7 +1160,7 @@ fn sv_turn_batch(
             let si = live[r as usize]
             var v: i64 = 0
             while v < vocab {
-                write_f64(logis[si as usize].data, v, read_f64(batched.data, r * vocab + v))
+                write_f64(ck_ptr(&logis[si as usize]), v, read_f64(ck_ptr(batched), r * vocab + v))
                 v = v + 1
             }
             r = r + 1
@@ -1266,7 +1266,7 @@ fn sv_pump_turn(
             var row = ck_alloc(vocab)
             var v: i64 = 0
             while v < vocab {
-                write_f64(row.data, v, read_f64(out.data, r * vocab + v))
+                write_f64(ck_ptr(row), v, read_f64(ck_ptr(out), r * vocab + v))
                 v = v + 1
             }
             let temp = ck_get(&prms[se as usize], 0)
@@ -1890,7 +1890,7 @@ fn svb_sample_rows(out: &CpuBuf, rslot: &[i64; 16], kind: &[i64; 16], rowtok: &!
         var row = ck_alloc(vocab)
         var v: i64 = 0
         while v < vocab {
-            write_f64(row.data, v, read_f64(out.data, r * vocab + v))
+            write_f64(ck_ptr(row), v, read_f64(ck_ptr(out), r * vocab + v))
             v = v + 1
         }
         if kind[r as usize] == 0 {

@@ -8,7 +8,7 @@
 use llm::bpe::{Bpe, bpe_encode, bpe_load}
 use llm::llama::{KvCache, kv_new, llama_forward, llama_forward_batch, llama_forward_batch_rt, llama_forward_rt, llama_load}
 use hetero::runtime::{rt_ready, Runtime, rt_open}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_len, ck_ptr, ck_set}
 
 fn putb(buf: *mut u8, i: i64, v: i64) {
     let w = read_i64(buf as *mut i64, i / 8)
@@ -26,11 +26,11 @@ fn enc_ids(bp: &Bpe, prompt: string) -> CpuBuf with Alloc, Mut, Panic, Div {
         i = i + 1
     }
     let enc = bpe_encode(bp, pbuf, plen)
-    let nseq = enc.len + 1
+    let nseq = ck_len(enc) + 1
     var ids = ck_alloc(nseq)
     ck_set(&!ids, 0, 0.0)
     i = 0
-    while i < enc.len {
+    while i < ck_len(enc) {
         ck_set(&!ids, 1 + i, ck_get(&enc, i))
         i = i + 1
     }
@@ -42,7 +42,7 @@ fn ll_argmax(v: &CpuBuf, n: i64) -> i64 {
     var bv: f64 = 0.0 - 1000000000.0
     var i: i64 = 0
     while i < n {
-        let x = read_f64(v.data, i)
+        let x = read_f64(ck_ptr(v), i)
         if x > bv { bv = x; best = i }
         i = i + 1
     }
@@ -52,7 +52,7 @@ fn ll_argmax(v: &CpuBuf, n: i64) -> i64 {
 fn cmp_logits(a: &CpuBuf, b: &CpuBuf, n: i64) -> bool {
     var i: i64 = 0
     while i < n {
-        if read_f64(a.data, i) != read_f64(b.data, i) { return false }
+        if read_f64(ck_ptr(a), i) != read_f64(ck_ptr(b), i) { return false }
         i = i + 1
     }
     true
@@ -79,10 +79,10 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     kvs[2] = kv_new(&m, 512)
     kvs[3] = kv_new(&m, 512)
     // identical prefills: single path on 0/1, batch path on 2/3
-    let pa = llama_forward(&!m, &!kvs[0], &ids_a, ids_a.len)
-    let pb = llama_forward(&!m, &!kvs[1], &ids_b, ids_b.len)
-    let pc = llama_forward(&!m, &!kvs[2], &ids_a, ids_a.len)
-    let pd = llama_forward(&!m, &!kvs[3], &ids_b, ids_b.len)
+    let pa = llama_forward(&!m, &!kvs[0], &ids_a, ck_len(ids_a))
+    let pb = llama_forward(&!m, &!kvs[1], &ids_b, ck_len(ids_b))
+    let pc = llama_forward(&!m, &!kvs[2], &ids_a, ck_len(ids_a))
+    let pd = llama_forward(&!m, &!kvs[3], &ids_b, ck_len(ids_b))
     if !cmp_logits(&pa, &pc, vocab) { ok = false }
     if !cmp_logits(&pb, &pd, vocab) { ok = false }
     var slots: [i64; 4] = [0; 4]
@@ -106,8 +106,8 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         var rb = ck_alloc(vocab)
         var v: i64 = 0
         while v < vocab {
-            write_f64(ra.data, v, read_f64(batched.data, v))
-            write_f64(rb.data, v, read_f64(batched.data, vocab + v))
+            write_f64(ck_ptr(ra), v, read_f64(ck_ptr(batched), v))
+            write_f64(ck_ptr(rb), v, read_f64(ck_ptr(batched), vocab + v))
             v = v + 1
         }
         if !cmp_logits(&la, &ra, vocab) { ok = false }
@@ -130,10 +130,10 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         gkvs[1] = kv_new(&m, 512)
         gkvs[2] = kv_new(&m, 512)
         gkvs[3] = kv_new(&m, 512)
-        let ga = llama_forward_rt(&!m, &!gkvs[0], &ids_a, ids_a.len, &rt)
-        let gb = llama_forward_rt(&!m, &!gkvs[1], &ids_b, ids_b.len, &rt)
-        let gc = llama_forward_rt(&!m, &!gkvs[2], &ids_a, ids_a.len, &rt)
-        let gd = llama_forward_rt(&!m, &!gkvs[3], &ids_b, ids_b.len, &rt)
+        let ga = llama_forward_rt(&!m, &!gkvs[0], &ids_a, ck_len(ids_a), &rt)
+        let gb = llama_forward_rt(&!m, &!gkvs[1], &ids_b, ck_len(ids_b), &rt)
+        let gc = llama_forward_rt(&!m, &!gkvs[2], &ids_a, ck_len(ids_a), &rt)
+        let gd = llama_forward_rt(&!m, &!gkvs[3], &ids_b, ck_len(ids_b), &rt)
         if !cmp_logits(&ga, &gc, vocab) { gok = false }
         if !cmp_logits(&gb, &gd, vocab) { gok = false }
         var gta = ll_argmax(&ga, vocab)
@@ -153,8 +153,8 @@ fn main() with IO, Mut, Panic, Div, Alloc {
             var grb = ck_alloc(vocab)
             var v: i64 = 0
             while v < vocab {
-                write_f64(gra.data, v, read_f64(gbatched.data, v))
-                write_f64(grb.data, v, read_f64(gbatched.data, vocab + v))
+                write_f64(ck_ptr(gra), v, read_f64(ck_ptr(gbatched), v))
+                write_f64(ck_ptr(grb), v, read_f64(ck_ptr(gbatched), vocab + v))
                 v = v + 1
             }
             if !cmp_logits(&gla, &gra, vocab) { gok = false }

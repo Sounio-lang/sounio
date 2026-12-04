@@ -9,7 +9,7 @@ use llm::attn_gpu::{GenCfg, llama_generate_from_ids, llama_generate_spec_from_id
 use llm::bpe::{Bpe, bpe_encode, bpe_load}
 use llm::llama::{KvCache, kv_new, llama_load}
 use hetero::runtime::{rt_ready, Runtime, rt_open}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_len, ck_set}
 
 fn putb(buf: *mut u8, i: i64, v: i64) {
     let w = read_i64(buf as *mut i64, i / 8)
@@ -27,11 +27,11 @@ fn enc_ids(bp: &Bpe, prompt: string) -> CpuBuf with Alloc, Mut, Panic, Div {
         i = i + 1
     }
     let enc = bpe_encode(bp, pbuf, plen)
-    let nseq = enc.len + 1
+    let nseq = ck_len(enc) + 1
     var ids = ck_alloc(nseq)
     ck_set(&!ids, 0, 0.0)
     i = 0
-    while i < enc.len {
+    while i < ck_len(enc) {
         ck_set(&!ids, 1 + i, ck_get(&enc, i))
         i = i + 1
     }
@@ -39,9 +39,9 @@ fn enc_ids(bp: &Bpe, prompt: string) -> CpuBuf with Alloc, Mut, Panic, Div {
 }
 
 fn same_ids(a: &CpuBuf, b: &CpuBuf) -> bool {
-    if a.len != b.len { return false }
+    if ck_len(a) != ck_len(b) { return false }
     var i: i64 = 0
-    while i < a.len {
+    while i < ck_len(a) {
         if ck_get(a, i) != ck_get(b, i) { return false }
         i = i + 1
     }
@@ -63,7 +63,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     let rt = rt_open("stdlib/hetero/kernels/gemm_tiled_f32.ptx", "gemm_tiled_f32")
     let use_gpu = rt_ready(&rt)
     let ids = enc_ids(&bp, prompt)
-    let nseq = ids.len
+    let nseq = ck_len(ids)
     let g = GenCfg { max_new: 16, eos: 2, temp: 1.0, top_p: 1.0, greedy: true }
     var kvs: [KvCache; 4] = [kv_new(&m, 512); 4]
     kvs[0] = kv_new(&m, 512)
@@ -78,17 +78,17 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     if !same_ids(&base, &se) { ok = false }
     var st_or: [i64; 4] = [0; 4]
     ck_set(&!seed, 0, 7.0)
-    let so = llama_generate_spec_from_ids(&!m, &!kvs[2], &rt, use_gpu, &ids, nseq, g, &!seed, 4, 1, &base, base.len, &!st_or)
+    let so = llama_generate_spec_from_ids(&!m, &!kvs[2], &rt, use_gpu, &ids, nseq, g, &!seed, 4, 1, &base, ck_len(base), &!st_or)
     if !same_ids(&base, &so) { ok = false }
     var st_lk: [i64; 4] = [0; 4]
     ck_set(&!seed, 0, 7.0)
     let sl = llama_generate_spec_from_ids(&!m, &!kvs[3], &rt, use_gpu, &ids, nseq, g, &!seed, 4, 2, &ids, 0, &!st_lk)
     if !same_ids(&base, &sl) { ok = false }
     print("tokens=")
-    print_int(base.len)
+    print_int(ck_len(base))
     print("\n")
     print("base_singles=")
-    print_int(base.len)
+    print_int(ck_len(base))
     print("\n")
     print("echo_singles=")
     print_int(st_echo[0])
