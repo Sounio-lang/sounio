@@ -728,8 +728,14 @@ fn collect_type_params_rec(opt: Option<Box<TypeParamDefList> >, acc: TypeParamBu
     }
 }
 
-// Build a mangled name for a monomorphized generic struct.
-// e.g. Pair + [i64] => Pair__i64, Map + [i64, f64] => Map__i64__f64
+// Build a mangled name for a monomorphized generic struct, in the one injective
+// spelling the specializer also uses (spec_render_type_string / spec_mangle_name,
+// specializer.sio): base, `_Lb_`, the arguments separated by `_Cm_`, `_Rb_`.
+// e.g. Pair + [i64] => Pair_Lb_i64_Rb_, Map + [i64, f64] => Map_Lb_i64_Cm_f64_Rb_,
+// Rm + [Group, S<Z>] => Rm_Lb_Group_Cm_S_Lb_Z_Rb__Rb_.
+// ADR-034 decision 10: the former `__`-joined spelling gave `S<Z>` two names
+// (`S__Z` here, `S_Lb_Z_Rb_` from a turbofish substitution in the specializer)
+// and aliased `P<A<B>,C>` with `P<A,B<C>>` (both `P__A__B__C`).
 fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Panic, Div {
     var result = Name { buf: [0; 384], len: 0 }
     // Copy base name
@@ -739,25 +745,29 @@ fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Pani
         i = i + 1
     }
     result.len = i
-    // Append type argument names
+    mangle_append_sep(&! result, 76)  // "_Lb_"
     mangle_append_args(&! result, args)
+    mangle_append_sep(&! result, 82)  // "_Rb_"
     result
 }
 
+// Appends `_` c `b_` (c = 'L' -> `_Lb_`, 'R' -> `_Rb_`, 'C' with b='m' -> `_Cm_`).
+fn mangle_append_sep(result: &! Name, c: i8) with Mut, Panic, Div {
+    var second: i8 = 98  // 'b'
+    if c == 67 { second = 109 }  // 'C' -> 'm'
+    mangle_append_literal(result, 95, c, second, 95, 4)
+}
+
 fn mangle_append_args(result: &! Name, args: &TypeEntryList) with Mut, Panic, Div {
-    // Append "__"
-    if (*result).len < 126 {
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
-    }
     // Append the type name for head
     mangle_append_type_name(result, &(*args).head)
-    // Recurse for tail
+    // Recurse for tail, separated by "_Cm_"
     match (*args).tail {
         None => {}
-        Some(rest) => mangle_append_args(result, &(*rest))
+        Some(rest) => {
+            mangle_append_sep(result, 67)  // "_Cm_"
+            mangle_append_args(result, &(*rest))
+        }
     }
 }
 
@@ -6634,7 +6644,7 @@ fn checker_name_is_type_param_in_scope(c: *mut Checker, name: Name) -> bool with
     false
 }
 
-// `a` is `base` or an instance name of it (`base__...`).
+// `a` is `base` or an instance name of it (`base_Lb_..._Rb_`, mangle_generic_name).
 fn lit_name_is_own_instance(a: Name, base: Name) -> bool with Mut, Panic, Div {
     if a.len < base.len {
         return false
@@ -6649,7 +6659,8 @@ fn lit_name_is_own_instance(a: Name, base: Name) -> bool with Mut, Panic, Div {
     if a.len == base.len {
         return true
     }
-    if a.len >= base.len + 2 && a.buf[base.len as usize] == 95 && a.buf[(base.len + 1) as usize] == 95 {
+    if a.len >= base.len + 4 && a.buf[base.len as usize] == 95 && a.buf[(base.len + 1) as usize] == 76
+        && a.buf[(base.len + 2) as usize] == 98 && a.buf[(base.len + 3) as usize] == 95 {
         return true
     }
     false

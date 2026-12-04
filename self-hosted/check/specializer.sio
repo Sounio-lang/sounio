@@ -1435,26 +1435,42 @@ fn spec_render_type_name(te: TypeExpr) -> Name with Mut, Panic, Div, Alloc {
 fn spec_mangle_name(base: Name, targs: Option<Box<TypeExprList>>) -> Name with Mut, Panic, Div, Alloc {
     var s = spec_name_to_string(base)
     if str_len(s) == 0 { return empty_name() }
+    // One spelling with the checker's mangle_generic_name (ADR-034 decision 10):
+    // `base_Lb_a1_Cm_a2_Rb_`, the same text spec_render_type_string gives the
+    // whole type, so an instance named here and a turbofish argument rendered
+    // there are the same identifier.
     var cur = targs
     var going = true
+    var first = true
+    var any = false
     while going {
         match cur {
             None => { going = false }
             Some(list) => {
                 let arg = spec_render_type_string((*list).head)
                 if str_len(arg) == 0 { return empty_name() }
-                s = str_concat(str_concat(s, "__"), arg)
+                if first {
+                    s = str_concat(str_concat(s, "_Lb_"), arg)
+                    first = false
+                } else {
+                    s = str_concat(str_concat(s, "_Cm_"), arg)
+                }
+                any = true
                 cur = (*list).tail
             }
         }
     }
-    // Name.buf is [i8; 128] but make_name sets `len` from the *string*
-    // length while copying only the first 128 bytes, so a longer string
+    if any { s = str_concat(s, "_Rb_") }
+    // Name.buf is [i8; 384] and make_name sets `len` from the *string*
+    // length while copying only the first 384 bytes, so a longer string
     // yields a Name whose `len` runs past its own buffer and name_eq /
     // ast_name_hash then read out of bounds. Fail closed rather than
     // truncate: truncation would reintroduce the very collision this guard
-    // exists to prevent. (Literal, not a module-level const — D6.)
-    if str_len(s) > 120 { return empty_name() }
+    // exists to prevent. The bound was 120 when the separator was `__`; the
+    // `_Lb_/_Cm_/_Rb_` spelling is longer, and 120 would make nested
+    // instances that named fine before unnameable. (Literal, not a
+    // module-level const — D6.)
+    if str_len(s) > 380 { return empty_name() }
     make_name(s)
 }
 
