@@ -5324,6 +5324,9 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             let eff_pair = checker_extract_effects_mut(c, (*fd).effects)
             (*c).current_effects = eff_pair.effects
             (*c).current_effect_count = eff_pair.count
+            if effect_decide_discard_conflict(eff_pair.effects, eff_pair.count) {
+                checker_report_error_at_inplace(c, (*fd).span, 321, 0, 0, 0)
+            }
             let saved_sig_fndef = S3B_SIG_FNDEF
             S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
             let params_pair = checker_collect_fn_params_mut(c, (*fd).params)
@@ -8061,6 +8064,9 @@ fn checker_collect_impl_method_inplace(c: *mut Checker, item: Item, type_name: N
             let eff_pair_early = checker_extract_effects_mut(c, (*fd).effects)
             (*c).current_effects = eff_pair_early.effects
             (*c).current_effect_count = eff_pair_early.count
+            if effect_decide_discard_conflict(eff_pair_early.effects, eff_pair_early.count) {
+                checker_report_error_at_inplace(c, (*fd).span, 321, 0, 0, 0)
+            }
             // S3b: the method's own type parameters lower as TyParam under its binder,
             // exactly as free fns do in checker_collect_fn_def_inplace.
             let saved_sig_fndef = S3B_SIG_FNDEF
@@ -17380,7 +17386,25 @@ fn checker_check_call_expr_preflight_inplace(c: *mut Checker, e: Expr) -> (i64, 
     (direct_sig_id, callee_is_local_fn)
 }
 
+// E321, the other doors. `acknowledge(k, reason)` and `require_confidence(k, p)`
+// return the bare value of a Knowledge without performing Epistemic (by design:
+// the reason, or the met confidence, is the acknowledgement). Inside a
+// conformity decision that is the same discard `.value` is, so a `with Decide`
+// body may call neither.
+fn checker_reject_acknowledge_in_decide_inplace(c: *mut Checker, e: Expr) with Mut, Panic, Div, Alloc, IO {
+    if !has_effect_id((*c).current_effects, (*c).current_effect_count, 30) { return }
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent && (name_eq_lit((*callee).name, "acknowledge") || name_eq_lit((*callee).name, "require_confidence")) {
+                checker_report_error_at_inplace(c, e.span, 321, 0, 0, 0)
+            }
+        }
+        None => {}
+    }
+}
+
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_reject_acknowledge_in_decide_inplace(c, e)
     if checker_reject_invalid_implicit_native_builtin_arity_inplace(c, e) {
         return ty_error()
     }
@@ -24439,6 +24463,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 317 { print("a type parameter of this generic struct literal is determined by no field and no turbofish") }
     else if code == 318 { print("the turbofish of this struct literal has the wrong number of type arguments, or names a type its fields contradict") }
     else if code == 320 { print("impl target names no declared type (no struct, enum, primitive or type parameter of that name)") }
+    else if code == 321 { print("a conformity decision cannot discard the measurement budget: Epistemic, acknowledge and require_confidence are refused inside `with Decide`") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
@@ -31010,6 +31035,7 @@ impl Checker {
                 c = eff_pair.checker
                 let fn_effects = eff_pair.effects
                 let fn_effect_count = eff_pair.count
+                if effect_decide_discard_conflict(fn_effects, fn_effect_count) { c = c.report_error_at((*fd).span, 321, 0, 0, 0) }
                 let epistemic_min_confidence = epistemic_min_confidence_from_effects((*fd).effects)
 
                 // Kernel function enforcement
@@ -32189,6 +32215,7 @@ impl Checker {
                 c = eff_pair.checker
                 let fn_effects = eff_pair.effects
                 let fn_effect_count = eff_pair.count
+                if effect_decide_discard_conflict(fn_effects, fn_effect_count) { c = c.report_error_at((*fd).span, 321, 0, 0, 0) }
                 let epistemic_min_confidence = epistemic_min_confidence_from_effects((*fd).effects)
 
                 let sig = FnSig {
