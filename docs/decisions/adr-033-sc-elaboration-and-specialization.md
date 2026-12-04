@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 
 # ADR-033: One elaborator infers implicit arguments; specialization is a pass over Sounio Core
 
-- Status: **Proposed** (2026-12-03; decision 9 added 2026-12-04)
+- Status: **Proposed** (2026-12-03; decisions 9 and 10 added 2026-12-04)
 - Deciders: Demetrios Chiuratto Agourakis
 - Refines: ADR-032 migration step 2 (node ids; elaboration to SC alongside today's path). Interacts with ADR-030 (generation chain) and ADR-026 (phase arenas).
 
@@ -97,3 +97,21 @@ Before slice 1 of the elaborator, all three land:
 3. Core Lint, in Sounio and its OCaml twin, covering the extended fragment, with the agreement of both (and of the Lean `typeOf`) measured on hand-written generic SC witnesses.
 
 Rejected: starting slice 1 now (risk of fixing an SC shape before the grammar exists) and grammar-only first with Lean and lint in parallel (slices would be validated by the shadow comparison alone until the lint arrives). Cost accepted: the elaborator starts later.
+
+## Decision 10 (founder, 2026-12-04): bounds carry epistemic contracts
+
+In a generic SC template, an operation through a bound (`x * y` with `T: Mul`) calls the instance's method, whose source summary is unknown while `T` is abstract. The template's summary therefore has one hole per bound method, filled at instantiation.
+
+**Decided: a bound may carry an epistemic contract on its methods' source summaries** (for example `T: Mul + PreservesNoK`: if no operand carries a Knightian source, neither does the result).
+- The template is typed against the contract. A `require` fed through a hole types if and only if the contract guarantees it.
+- Each `impl` is checked against the contract of every bound it satisfies. An impl that injects a hidden Knightian source is refused at the impl, not at a distant `require`.
+
+Rejected alternatives:
+- refusing every hole-dependent `require` in the template (fail closed, no mechanism);
+- deferring the check to instantiation (C++-template style). Deferring would empty decision 4 at exactly the epistemic point, and its errors would point inside the library.
+
+**Not novelty (K-16, KILLED).** The mechanism is typeclass refinements (Liu, Parker, Redmond, Kuper, Hicks, Vazou, OOPSLA 2020) combined with associated effects (Lutze & Madsen, PLDI 2024), over sets-in-types with polymorphism as in polymorphic reachability types (Wei, Bračevac, Jia et al., POPL 2024). Classified as engineering. Record: `claude/novelty/2026-12-04-K-16-epistemic-bound-contracts.md` (project).
+
+**Proposed with it, not yet decided:**
+- **Summary representation.** Represent source summaries as relations, in IFDS form (Reps, Horwitz, Sagiv 1995). The SC residue rule is distributive, so this needs no conditional set types.
+- **Source-driven residue.** Make the Mul residue source-driven: create it, type it and flag it only when some source reaches an operand. Today `tyMul` adds it whenever both operands are Knowledge, and `mulV` creates a zero-width term. With this change the relation summary is the same for `num` and `Knowledge` instantiations.
