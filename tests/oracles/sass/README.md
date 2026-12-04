@@ -57,3 +57,13 @@ on 3,000,000 pseudo-random and edge inputs each; that transliteration equals x86
 same 3,000,000 pairs and `sqrtss` on all 2^32 inputs, FTZ|DAZ, NaN compared after
 canonicalisation (`rmsnorm_sass_twin check-full 3000000`). Not established: execution on the
 silicon (no launch yet).
+
+## Silicon before the runtime (measurement path)
+
+`scripts/silicon/kir0_rmsnorm_sass.sh` writes the Slurm job. Until the Sounio ioctl runtime
+exists, the words are loaded by libcuda from a carrier cubin: ptxas 12.9.86 of
+`carrier_rmsnorm.ptx` (same entry and parameters, 80-89 registers, long `.text`, no attribute
+naming instruction offsets other than EXIT), whose whole `.text` `cubin_splice.cpp` replaces
+with our words and NOPs. Carrier sha256s: `carrier.sha256` (ptxas output is deterministic:
+two runs, identical bytes). This isolates encoder/lowering defects from runtime defects; it is
+not the no-libcuda claim.
