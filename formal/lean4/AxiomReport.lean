@@ -16,6 +16,7 @@ import Det.Binary32Thresholds
 import Det.Binary32Correct
 import Det.Gfx1201
 import Det.Binary32DivSqrt
+import Det.Binary32DivSqrtNearest
 import SounioForceFieldComplex
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
@@ -70,6 +71,11 @@ import SounioForceFieldComplex
 #print axioms Det.Binary32.sqrtSig_window
 #print axioms Det.Binary32.round_pos_ge_two
 #print axioms Det.Binary32.sqrt_eq_of_bounds
+-- div / sqrt nearest across binades and ties to even (Det.Binary32DivSqrtNearest).
+#print axioms Det.Binary32.div_rn_nearest
+#print axioms Det.Binary32.div_rn_tie
+#print axioms Det.Binary32.sqrt_rn_nearest
+#print axioms Det.Binary32.sqrt_rn_tie
 #print axioms Det.Gfx1201.valu_refSem
 
 -- N-14 step 1: the declared force-field complex and system_covering.
