@@ -34,6 +34,10 @@ before its first build (2026-12-03): W0–W9 still hold; and
   popped one value; the literal 7 then reaches a parameter declared `measured`.
   `labelsOk` refuses it (`sigOk` fails). The aligned twin, word 0 with `ins = 1`,
   is accepted: the call pops the 7 and the sensor reading reaches the parameter.
+
+Added with the post-fixed-point certificate (`Labels.postFix`, the hypothesis of
+`Sporos.LabelsSound`), predicted before its first build (2026-12-04): W0–W10 still
+hold unchanged, because every fixed point of `Labels.sweep` passes `postFix`.
 -/
 import Sporos.Asm1
 -- Also imported so that lake builds the two example modules one after the other

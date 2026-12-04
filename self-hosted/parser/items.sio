@@ -4,12 +4,12 @@
 
 use parser::ast::*
 use lexer::token::*
-use parser::parser::{parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
+use parser::parser::{parser_report_owl, parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
 use parser::types::*
 use parser::exprs::*
 use parser::stmts::*
 
-// E325: user type names beginning with `_M` are reserved for generic instance
+// E331: user type names beginning with `_M` are reserved for generic instance
 // names (mangle_generic_name in check.sio, spec_mangle_name in
 // specializer.sio). Without the reservation a user struct could spell an
 // instance (`struct _Mg1_A1_B` is `A<B>`) and the two would be one type.
@@ -2338,7 +2338,7 @@ impl Parser {
         if items_type_name_is_reserved(name) {
             p.had_error = true
             p.error_count = p.error_count + 1
-            print("error[E325]: a type name beginning with `_M` is reserved for generic instance names: `")
+            print("error[E331]: a type name beginning with `_M` is reserved for generic instance names: `")
             items_print_name(name)
             print("`\n")
         }
@@ -2502,7 +2502,7 @@ impl Parser {
         if items_type_name_is_reserved(name) {
             p.had_error = true
             p.error_count = p.error_count + 1
-            print("error[E325]: a type name beginning with `_M` is reserved for generic instance names: `")
+            print("error[E331]: a type name beginning with `_M` is reserved for generic instance names: `")
             items_print_name(name)
             print("`\n")
         }
@@ -2905,7 +2905,7 @@ impl Parser {
         if items_type_name_is_reserved(name) {
             p.had_error = true
             p.error_count = p.error_count + 1
-            print("error[E325]: a type name beginning with `_M` is reserved for generic instance names: `")
+            print("error[E331]: a type name beginning with `_M` is reserved for generic instance names: `")
             items_print_name(name)
             print("`\n")
         }
@@ -6316,6 +6316,336 @@ pub fn parser_cg_name_hash(n: Name) -> i64 with Mut, Panic, Div {
 // ============================================================
 // Parses: ontology Name { class A; class B subclass_of A; disjoint X, Y }
 
+// ============================================================
+// OWL 2 EL axioms in Functional-Style Syntax (certified judgement S2)
+// ============================================================
+// Inside an `ontology` block, an identifier followed by `(` starts an OWL 2
+// Functional-Style axiom. The constructors of the OWL 2 EL profile are parsed
+// into the block's OwlTable; a constructor outside the profile, or one of the
+// profile that this slice does not classify yet (the data constructors and
+// keys), is a parse error, never a silent skip.
+
+// Report, then skip to the closing `}` of the ontology block so that one bad
+// axiom yields one diagnostic.
+fn owl_error(p0: Parser, what: string) -> Parser with Mut, IO, Panic, Div, Alloc {
+    var p = p0
+    p.had_error = true
+    p.error_count = p.error_count + 1
+    if p.error_count <= 20 {
+        parser_report_owl(p.pos, what)
+    }
+    while parser_peek(p) != TokenKind::RBrace && parser_peek(p) != TokenKind::Eof {
+        p = p.advance()
+    }
+    p
+}
+
+fn owl_join_prefixed(prefix: Name, local: Name) -> Name with Mut, Panic, Div {
+    var out = prefix
+    var len = prefix.len
+    if len < 383 {
+        out.buf[len as usize] = 58 as i8  // ':'
+        len = len + 1
+    }
+    var i: i64 = 0
+    while i < local.len && len < 384 {
+        out.buf[len as usize] = local.buf[i as usize]
+        len = len + 1
+        i = i + 1
+    }
+    out.len = len
+    out
+}
+
+// An entity name: `Name` or `prefix:Name`. Returns ok = false if the current
+// token is not an identifier.
+fn owl_entity(pa: Parser) -> (Parser, Name) with Mut, IO, Panic, Div, Alloc {
+    if parser_peek(pa) != TokenKind::Ident {
+        return (pa, empty_name())
+    }
+    var n = pa.current_name()
+    var p = pa.advance()
+    if parser_peek(p) == TokenKind::Colon && parser_peek_ahead(p, 1) == TokenKind::Ident {
+        p = p.advance()
+        let local = p.current_name()
+        p = p.advance()
+        n = owl_join_prefixed(n, local)
+    }
+    (p, n)
+}
+
+fn owl_parse_property(pa: Parser, t: &!OwlTable) -> (Parser, i64) with Mut, IO, Panic, Div, Alloc {
+    if parser_peek(pa) == TokenKind::Ident && parser_peek_ahead(pa, 1) == TokenKind::LParen {
+        let head = pa.current_name()
+        if name_eq_lit(head, "ObjectInverseOf") {
+            return (owl_error(pa, "ObjectInverseOf is outside the OWL 2 EL profile"), -1)
+        }
+        return (owl_error(pa, "an object property name"), -1)
+    }
+    let r = owl_entity(pa)
+    if r.1.len == 0 {
+        return (owl_error(pa, "an object property name"), -1)
+    }
+    let idx = owl_intern(&!(*t), r.1)
+    (r.0, owl_node(&!(*t), 20, idx, -1))
+}
+
+fn owl_parse_individual(pa: Parser, t: &!OwlTable) -> (Parser, i64) with Mut, IO, Panic, Div, Alloc {
+    let r = owl_entity(pa)
+    if r.1.len == 0 || parser_peek(r.0) == TokenKind::LParen {
+        return (owl_error(pa, "a named individual"), -1)
+    }
+    let idx = owl_intern(&!(*t), r.1)
+    (r.0, owl_node(&!(*t), 22, idx, -1))
+}
+
+fn owl_parse_class(pa: Parser, t: &!OwlTable) -> (Parser, i64) with Mut, IO, Panic, Div, Alloc {
+    if parser_peek(pa) != TokenKind::Ident {
+        return (owl_error(pa, "a class expression"), -1)
+    }
+    let head = pa.current_name()
+    if parser_peek_ahead(pa, 1) == TokenKind::LParen {
+        var p = pa.advance()
+        p = p.advance()  // `(`
+        if name_eq_lit(head, "ObjectIntersectionOf") {
+            var first: i64 = -1
+            var prev: i64 = -1
+            var n: i64 = 0
+            while parser_peek(p) != TokenKind::RParen && parser_peek(p) != TokenKind::Eof && parser_peek(p) != TokenKind::RBrace {
+                let r = owl_parse_class(p, &!(*t))
+                p = r.0
+                if r.1 < 0 {
+                    return (p, -1)
+                }
+                if first < 0 {
+                    first = r.1
+                } else {
+                    owl_link(&!(*t), prev, r.1)
+                }
+                prev = r.1
+                n = n + 1
+            }
+            if n < 2 {
+                return (owl_error(p, "ObjectIntersectionOf needs at least two operands"), -1)
+            }
+            p = p.expect(TokenKind::RParen)
+            return (p, owl_node(&!(*t), 4, first, -1))
+        }
+        if name_eq_lit(head, "ObjectSomeValuesFrom") {
+            let rp = owl_parse_property(p, &!(*t))
+            if rp.1 < 0 {
+                return (rp.0, -1)
+            }
+            let rc = owl_parse_class(rp.0, &!(*t))
+            if rc.1 < 0 {
+                return (rc.0, -1)
+            }
+            let p2 = rc.0.expect(TokenKind::RParen)
+            return (p2, owl_node(&!(*t), 5, (*t).na[rp.1 as usize], rc.1))
+        }
+        if name_eq_lit(head, "ObjectHasValue") {
+            let rp = owl_parse_property(p, &!(*t))
+            if rp.1 < 0 {
+                return (rp.0, -1)
+            }
+            let ri = owl_parse_individual(rp.0, &!(*t))
+            if ri.1 < 0 {
+                return (ri.0, -1)
+            }
+            let p2 = ri.0.expect(TokenKind::RParen)
+            return (p2, owl_node(&!(*t), 6, (*t).na[rp.1 as usize], (*t).na[ri.1 as usize]))
+        }
+        if name_eq_lit(head, "ObjectOneOf") {
+            let ri = owl_parse_individual(p, &!(*t))
+            if ri.1 < 0 {
+                return (ri.0, -1)
+            }
+            if parser_peek(ri.0) != TokenKind::RParen {
+                return (owl_error(ri.0, "OWL 2 EL allows ObjectOneOf with exactly one individual"), -1)
+            }
+            let p2 = ri.0.expect(TokenKind::RParen)
+            return (p2, owl_node(&!(*t), 7, (*t).na[ri.1 as usize], -1))
+        }
+        if name_eq_lit(head, "ObjectHasSelf") {
+            let rp = owl_parse_property(p, &!(*t))
+            if rp.1 < 0 {
+                return (rp.0, -1)
+            }
+            let p2 = rp.0.expect(TokenKind::RParen)
+            return (p2, owl_node(&!(*t), 8, (*t).na[rp.1 as usize], -1))
+        }
+        if name_eq_lit(head, "ObjectUnionOf") || name_eq_lit(head, "ObjectComplementOf") || name_eq_lit(head, "ObjectAllValuesFrom") || name_eq_lit(head, "ObjectMinCardinality") || name_eq_lit(head, "ObjectMaxCardinality") || name_eq_lit(head, "ObjectExactCardinality") {
+            return (owl_error(pa, "this class constructor is outside the OWL 2 EL profile"), -1)
+        }
+        if name_eq_lit(head, "DataSomeValuesFrom") || name_eq_lit(head, "DataHasValue") || name_eq_lit(head, "DataIntersectionOf") || name_eq_lit(head, "DataOneOf") {
+            return (owl_error(pa, "data class expressions are not classified in this slice (S2a)"), -1)
+        }
+        return (owl_error(pa, "an OWL 2 EL class expression"), -1)
+    }
+    let r = owl_entity(pa)
+    if name_eq_lit(r.1, "owl:Thing") {
+        return (r.0, owl_node(&!(*t), 2, -1, -1))
+    }
+    if name_eq_lit(r.1, "owl:Nothing") {
+        return (r.0, owl_node(&!(*t), 3, -1, -1))
+    }
+    let idx = owl_intern(&!(*t), r.1)
+    (r.0, owl_node(&!(*t), 1, idx, -1))
+}
+
+// Parse `n` or more arguments of one sort (0 class, 1 property, 2 individual)
+// up to the closing parenthesis; returns the first node, linked by nnext.
+fn owl_parse_args(pa: Parser, t: &!OwlTable, sort: i64, min_n: i64, max_n: i64) -> (Parser, i64) with Mut, IO, Panic, Div, Alloc {
+    var p = pa
+    var first: i64 = -1
+    var prev: i64 = -1
+    var n: i64 = 0
+    while parser_peek(p) != TokenKind::RParen && parser_peek(p) != TokenKind::Eof && parser_peek(p) != TokenKind::RBrace {
+        var r = (p, -1)
+        if sort == 0 {
+            r = owl_parse_class(p, &!(*t))
+        } else if sort == 1 {
+            r = owl_parse_property(p, &!(*t))
+        } else {
+            r = owl_parse_individual(p, &!(*t))
+        }
+        p = r.0
+        if r.1 < 0 {
+            return (p, -1)
+        }
+        if first < 0 {
+            first = r.1
+        } else {
+            owl_link(&!(*t), prev, r.1)
+        }
+        prev = r.1
+        n = n + 1
+    }
+    if n < min_n || (max_n > 0 && n > max_n) {
+        return (owl_error(p, "the axiom has the wrong number of arguments"), -1)
+    }
+    (p.expect(TokenKind::RParen), first)
+}
+
+fn owl_parse_axiom(pa: Parser, t: &!OwlTable) -> Parser with Mut, IO, Panic, Div, Alloc {
+    let head = pa.current_name()
+    let pos = pa.pos
+    var p = pa.advance()
+    p = p.advance()  // `(`
+    var kind: i64 = 0
+    var r = (p, -1)
+    if name_eq_lit(head, "SubClassOf") {
+        kind = 1
+        let c1 = owl_parse_class(p, &!(*t))
+        if c1.1 < 0 { return c1.0 }
+        let c2 = owl_parse_class(c1.0, &!(*t))
+        if c2.1 < 0 { return c2.0 }
+        owl_link(&!(*t), c1.1, c2.1)
+        r = (c2.0.expect(TokenKind::RParen), c1.1)
+    } else if name_eq_lit(head, "EquivalentClasses") {
+        kind = 2
+        r = owl_parse_args(p, &!(*t), 0, 2, 0)
+    } else if name_eq_lit(head, "DisjointClasses") {
+        kind = 3
+        r = owl_parse_args(p, &!(*t), 0, 2, 0)
+    } else if name_eq_lit(head, "SubObjectPropertyOf") {
+        kind = 4
+        var sub: i64 = -1
+        var q = p
+        if parser_peek(q) == TokenKind::Ident && parser_peek_ahead(q, 1) == TokenKind::LParen && name_eq_lit(q.current_name(), "ObjectPropertyChain") {
+            q = q.advance()
+            q = q.advance()
+            let ch = owl_parse_args(q, &!(*t), 1, 2, 0)
+            if ch.1 < 0 { return ch.0 }
+            q = ch.0
+            sub = owl_node(&!(*t), 21, ch.1, -1)
+        } else {
+            let rp = owl_parse_property(q, &!(*t))
+            if rp.1 < 0 { return rp.0 }
+            q = rp.0
+            sub = rp.1
+        }
+        let sp = owl_parse_property(q, &!(*t))
+        if sp.1 < 0 { return sp.0 }
+        owl_link(&!(*t), sub, sp.1)
+        r = (sp.0.expect(TokenKind::RParen), sub)
+    } else if name_eq_lit(head, "EquivalentObjectProperties") {
+        kind = 5
+        r = owl_parse_args(p, &!(*t), 1, 2, 0)
+    } else if name_eq_lit(head, "TransitiveObjectProperty") {
+        kind = 6
+        r = owl_parse_args(p, &!(*t), 1, 1, 1)
+    } else if name_eq_lit(head, "ReflexiveObjectProperty") {
+        kind = 7
+        r = owl_parse_args(p, &!(*t), 1, 1, 1)
+    } else if name_eq_lit(head, "ObjectPropertyDomain") || name_eq_lit(head, "ObjectPropertyRange") {
+        kind = 8
+        if name_eq_lit(head, "ObjectPropertyRange") { kind = 9 }
+        let rp = owl_parse_property(p, &!(*t))
+        if rp.1 < 0 { return rp.0 }
+        let c = owl_parse_class(rp.0, &!(*t))
+        if c.1 < 0 { return c.0 }
+        owl_link(&!(*t), rp.1, c.1)
+        r = (c.0.expect(TokenKind::RParen), rp.1)
+    } else if name_eq_lit(head, "ClassAssertion") {
+        kind = 10
+        let c = owl_parse_class(p, &!(*t))
+        if c.1 < 0 { return c.0 }
+        let i = owl_parse_individual(c.0, &!(*t))
+        if i.1 < 0 { return i.0 }
+        owl_link(&!(*t), c.1, i.1)
+        r = (i.0.expect(TokenKind::RParen), c.1)
+    } else if name_eq_lit(head, "ObjectPropertyAssertion") {
+        kind = 11
+        let rp = owl_parse_property(p, &!(*t))
+        if rp.1 < 0 { return rp.0 }
+        let a = owl_parse_individual(rp.0, &!(*t))
+        if a.1 < 0 { return a.0 }
+        let b = owl_parse_individual(a.0, &!(*t))
+        if b.1 < 0 { return b.0 }
+        owl_link(&!(*t), rp.1, a.1)
+        owl_link(&!(*t), a.1, b.1)
+        r = (b.0.expect(TokenKind::RParen), rp.1)
+    } else if name_eq_lit(head, "SameIndividual") {
+        kind = 12
+        r = owl_parse_args(p, &!(*t), 2, 2, 0)
+    } else if name_eq_lit(head, "DifferentIndividuals") {
+        kind = 13
+        r = owl_parse_args(p, &!(*t), 2, 2, 0)
+    } else if name_eq_lit(head, "Declaration") {
+        // Declaration(Class(A)) and the like: the entity is interned, nothing
+        // is asserted.
+        kind = 14
+        var q = p
+        if !(parser_peek(q) == TokenKind::Ident && parser_peek_ahead(q, 1) == TokenKind::LParen) {
+            return owl_error(q, "Declaration(<EntityType>(<name>))")
+        }
+        let etype = q.current_name()
+        q = q.advance()
+        q = q.advance()
+        let e = owl_entity(q)
+        if e.1.len == 0 { return owl_error(q, "an entity name") }
+        let idx = owl_intern(&!(*t), e.1)
+        var dk: i64 = 22
+        if name_eq_lit(etype, "Class") { dk = 1 }
+        if name_eq_lit(etype, "ObjectProperty") { dk = 20 }
+        let d = owl_node(&!(*t), dk, idx, -1)
+        q = e.0.expect(TokenKind::RParen)
+        r = (q.expect(TokenKind::RParen), d)
+    } else if name_eq_lit(head, "InverseObjectProperties") || name_eq_lit(head, "FunctionalObjectProperty") || name_eq_lit(head, "InverseFunctionalObjectProperty") || name_eq_lit(head, "SymmetricObjectProperty") || name_eq_lit(head, "AsymmetricObjectProperty") || name_eq_lit(head, "IrreflexiveObjectProperty") || name_eq_lit(head, "DisjointObjectProperties") || name_eq_lit(head, "DisjointUnion") {
+        return owl_error(pa, "this axiom is outside the OWL 2 EL profile")
+    } else if name_eq_lit(head, "HasKey") || name_eq_lit(head, "NegativeObjectPropertyAssertion") || name_eq_lit(head, "SubDataPropertyOf") || name_eq_lit(head, "EquivalentDataProperties") || name_eq_lit(head, "DataPropertyDomain") || name_eq_lit(head, "DataPropertyRange") || name_eq_lit(head, "FunctionalDataProperty") || name_eq_lit(head, "DataPropertyAssertion") || name_eq_lit(head, "NegativeDataPropertyAssertion") || name_eq_lit(head, "DatatypeDefinition") {
+        return owl_error(pa, "this OWL 2 EL axiom is not classified in this slice (S2a: data properties and keys come next)")
+    } else {
+        return owl_error(pa, "an OWL 2 EL axiom name")
+    }
+    if r.1 < 0 {
+        return r.0
+    }
+    owl_add_axiom(&!(*t), kind, r.1, pos)
+    r.0
+}
+
 fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
     let start = p.current_span()
     var pa = p.advance()  // skip 'ontology'
@@ -6330,6 +6660,7 @@ fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with
     var rev_classes: Option<Box<OntologyClassDeclList>> = None
     var rev_roles: Option<Box<OntologyRoleDeclList>> = None
     var rev_disjoints: Option<Box<OntologyDisjointDeclList>> = None
+    var owl = empty_owl_table()
 
     while pa.peek() != TokenKind::RBrace && pa.peek() != TokenKind::Eof {
         // Skip whitespace/newlines/semicolons
@@ -6343,6 +6674,9 @@ fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with
         let entry_name = pa.current_name()
         let entry_start = pa.current_span()
 
+        if pa.peek() == TokenKind::Ident && parser_peek_ahead(pa, 1) == TokenKind::LParen {
+            pa = owl_parse_axiom(pa, &!owl)
+        } else
         // "class" = 5 chars: c=99, l=108, a=97, s=115, s=115
         if entry_name.len == 5 && entry_name.buf[0] == 99 as i8 && entry_name.buf[1] == 108 as i8 && entry_name.buf[2] == 97 as i8 && entry_name.buf[3] == 115 as i8 && entry_name.buf[4] == 115 as i8 {
             pa = pa.advance()  // consume "class"
@@ -6372,6 +6706,10 @@ fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with
                     if superclass_count < 8 {
                         superclass_names[superclass_count as usize] = next_sc
                         superclass_count = superclass_count + 1
+                    } else {
+                        // A ninth superclass used to be dropped in silence; the
+                        // classifier would then answer for a weaker ontology.
+                        pa = owl_error(pa, "a class may name at most 8 superclasses after subclass_of; write the rest as SubClassOf axioms")
                     }
                 }
             }
@@ -6611,6 +6949,13 @@ fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with
         }
     }
 
+    if owl.overflow {
+        pa = owl_error(pa, "the ontology exceeds the S2a capacity (96 names, 512 expression nodes, 256 axioms)")
+    }
+    var owl_opt: Option<Box<OwlTable> > = None
+    if owl.acount > 0 {
+        owl_opt = Some(Box::new(owl))
+    }
     pa = pa.expect(TokenKind::RBrace)
     let span = pa.span_from(start)
 
@@ -6619,6 +6964,7 @@ fn parse_ontology_item(p: Parser, visibility: Visibility) -> (Parser, Item) with
         classes: rev_classes,
         disjoints: rev_disjoints,
         roles: rev_roles,
+        owl: owl_opt,
         span: span,
     }
 

@@ -757,18 +757,18 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   (`spec_mangle_name`, `self-hosted/check/specializer.sio`) name the instance
   of `B<a1..an>` `_Mg` L(B) L(N(a1)) … L(N(an)), where L(s) is the decimal
   length of s, `_`, then s. Type names beginning with `_M` are refused by the
-  parser (E325). Pins: `tests/run-pass/mangle_injective_peano_turbofish.sio`,
+  parser (E331). Pins: `tests/run-pass/mangle_injective_peano_turbofish.sio`,
   `tests/run-pass/mangle_injective_delimiter_pairs_distinct.sio`,
   `tests/compile-fail/mangle_injective_user_struct_alias.sio`,
   `tests/compile-fail/mangle_injective_delimiter_pairs.sio`,
   `tests/compile-fail/mangle_reserved_type_name.sio`.
 - **Bound — refused, not truncated.** Past 380 bytes (`Name.buf` is 384) the
-  instance is refused with E324. Pins: `tests/run-pass/mangle_name_at_limit.sio`
+  instance is refused with E330. Pins: `tests/run-pass/mangle_name_at_limit.sio`
   (exactly 380), `tests/compile-fail/mangle_name_over_limit.sio` (381).
 - **Domain.** A type argument is named when it is a primitive, a nominal type
   (an instance included), `()`, `&T`, `&!T`, a slice, an array, a tuple, a type
   parameter or `!`. Every other form (fn types, `Knowledge<T>`, the epistemic
-  and causal wrappers) is refused with E324
+  and causal wrappers) is refused with E330
   (`tests/compile-fail/mangle_unsupported_type_argument.sio`). An error type is
   named `_Mx`; it occurs only in a program that has already failed.
   An unresolved type (`TyUnknown`: the checker has no type for the argument,
@@ -778,7 +778,7 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   one. So injectivity holds over the types the checker knows; an instance made
   from an argument it cannot type is one instance, as it was before (`T`).
   Refusing it instead (the first version of this PR) rejected a valid program
-  and stacked E324 on the E176 gate fixture. Pins:
+  and stacked E330 on the E176 gate fixture. Pins:
   `tests/multimodule/mangle_unresolved_arg_main.sio` (via
   `scripts/ci/madaros_visibility_context_gate.sh`, case
   `unresolved-arg-instance`) and the exactly-one-diagnostic case

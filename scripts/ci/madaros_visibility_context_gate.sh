@@ -246,7 +246,7 @@ expect_private_rejection private-struct-specialized-generic \
 # ADR-034 decision 10 (PR #3824), CI run 47433330158: the checker types the
 # result of a cross-module turbofish call as TyUnknown, so `Big { x: n }` is an
 # instance at an unresolved argument. The injective name spells it `_Mq`; a
-# refusal here (E324) rejected this VALID program, and on the fixture above it
+# refusal here (E330) rejected this VALID program, and on the fixture above it
 # stacked a second diagnostic on the one E176 this gate requires.
 expect_clean_check unresolved-arg-instance \
   "$ROOT_DIR/tests/multimodule/mangle_unresolved_arg_main.sio"
