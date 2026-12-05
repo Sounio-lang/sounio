@@ -129,6 +129,19 @@ if ctrl_check "$W/badctl.tsv" 2>/dev/null; then echo "FAIL: ctrl_check accepted 
 if grep -qE '\b(MUFU|FCHK|CALL)' "$D"/rmsnorm_nvdisasm_sm*.txt; then echo "FAIL: vendor-sequence instruction in the program listing" >&2; fail=1; fi
 "$W/twin" check 200000 >"$W/check.txt" || { cat "$W/check.txt" >&2; echo "FAIL: div/sqrt interpreter check" >&2; fail=1; }
 
+# the ioctl runtime: builds (its struct layouts are static_assert-ed in nv_rm_abi.hpp), includes no
+# NVIDIA header and loads no NVIDIA library, and refuses an unsupported arch before touching a device
+g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$W/nvio" "$D/nv_ioctl_rmsnorm.cpp" || { echo "FAIL: nv_ioctl_rmsnorm does not build" >&2; fail=1; }
+if grep -hE '^\s*#\s*include' "$D/nv_ioctl_rmsnorm.cpp" "$D/nv_rm_abi.hpp" | grep -vE '<[a-z_/]+(\.h)?>|"nv_rm_abi\.hpp"' | grep -q .; then
+  echo "FAIL: the ioctl runtime includes a header other than the C/C++ library and nv_rm_abi.hpp" >&2; fail=1
+fi
+if grep -E 'dlopen|#include *<cuda' "$D/nv_ioctl_rmsnorm.cpp" | grep -q .; then echo "FAIL: the ioctl runtime opens or includes CUDA" >&2; fail=1; fi
+if [[ -x "$W/nvio" ]]; then
+  r=0; "$W/nvio" "$D/rmsnorm_sm89.words" 80 /dev/null >/dev/null 2>&1 || r=$?
+  [[ $r -eq 2 || $r -eq 6 ]] || { echo "FAIL: nv_ioctl_rmsnorm did not refuse sm_80 (exit $r)" >&2; fail=1; }  # refusal-classifier-exempt: not a compiler; the runtime must exit exactly 2 or 6, so a crash (139) or timeout cannot pass
+fi
+bash "$ROOT/scripts/silicon/kir0_rmsnorm_ioctl.sh" --selftest >/dev/null || { echo "FAIL: kir0_rmsnorm_ioctl.sh --selftest" >&2; fail=1; }
+
 # refusals: the mutants of the gfx1201 gate, refused by the SASS lowering too
 refused=0; total=0
 mutant() {

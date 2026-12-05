@@ -67,3 +67,22 @@ naming instruction offsets other than EXIT), whose whole `.text` `cubin_splice.c
 with our words and NOPs. Carrier sha256s: `carrier.sha256` (ptxas output is deterministic:
 two runs, identical bytes). This isolates encoder/lowering defects from runtime defects; it is
 not the no-libcuda claim.
+
+## The ioctl runtime (no NVIDIA userspace)
+
+`nv_ioctl_rmsnorm.cpp` (C++23) launches the words with no libcuda, no ptxas and no CUDA toolkit:
+RM objects by ioctl on `/dev/nvidiactl` (root client, device, subdevice, VA space, channel group,
+context share, GPFIFO channel, compute object), GPU mappings through `/dev/nvidia-uvm`, its own QMD
+(V03_00 on sm_89, V02_03 on sm_75), push buffer, GPFIFO entry, USERD GPPut and usermode doorbell,
+and a WFI semaphore release per launch. Case loop, sentinels, output and counters are those of
+`tests/oracles/kir0/cuda_rmsnorm_runner.cpp`. `nv_rm_abi.hpp` is the hand-transcribed slice of the
+driver ABI (open-gpu-kernel-modules 595.71.05, open-gpu-doc class headers), size-checked by
+`static_assert`; `nv_rm_abi_check.cpp` (measurement only) compares every field offset with the NVIDIA
+declarations. `scripts/ci/kir0_sass_gate.sh` builds the runtime, refuses an NVIDIA header include or a
+CUDA dlopen in it, and checks that it refuses an unsupported arch. `scripts/silicon/kir0_rmsnorm_ioctl.sh`
+writes the Slurm job; receipt `receipts/2026-12-04-kir0-ioctl-34144-34145.md` (gpu sha256 == reference
+on the RTX 8000 and the L4, libcuda never mapped).
+
+Constant bank 0 was measured first with `cbank_dump.cpp` (`cbank_dump_sm{75,89}.tsv`,
+`scripts/silicon/cbank_dump.sh`, jobs 34139/34140): the descriptor at 0x118 that `ULDC.64 UR4` reads
+on sm_89 is 0 as the CUDA driver writes it.
