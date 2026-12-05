@@ -147,14 +147,18 @@ struct Cert {
     const int want = decide(v[0], v[1], v[2], v[3], v[4], rule);
     if (c.outcome != outcome_text(want))
         return "outcome `" + c.outcome + "` but the recomputed decision is `" + outcome_text(want) + "`";
-    // The decimal lines are printed to 6 places: they must agree with the exact bits.
+    // The decimal lines are printed to 6 places: they must agree with the exact bits
+    // (a finite reference requires a finite decimal within tolerance).
     // (Order in dec[]: y u U_k2 lo hi w; bits[]: y u lo hi w.)
     const double ref[6] = {v[0], v[1], 2.0 * v[1], v[2], v[3], v[4]};
     const char* names[6] = {"y", "u", "U_k2", "lo", "hi", "w"};
     for (int k = 0; k < 6; ++k) {
         if (!std::isfinite(ref[k])) continue;  // text form of non-finite values is not specified
+        // Contract: |decimal - exact| <= 1e-6 + 1e-9*|exact| (the kernel prints 6 places;
+        // the relative term absorbs rounding at large magnitude). Written as a negated <=
+        // so that a NaN decimal (strtod accepts "nan") fails instead of slipping through.
         const double tol = 1.0e-6 + 1.0e-9 * std::fabs(ref[k]);
-        if (std::fabs(c.dec[k] - ref[k]) > tol)
+        if (!(std::fabs(c.dec[k] - ref[k]) <= tol))
             return std::string("decimal line `") + names[k] + "` disagrees with its exact bits";
     }
     if (want == 3 && c.deriv_n != 0) return "refused decision must carry an empty derivation";

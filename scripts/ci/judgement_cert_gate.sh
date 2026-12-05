@@ -21,14 +21,25 @@ fail=0
 g++ -std=c++23 -O2 -Wall -Wextra -o "$W/check" tests/oracles/judgement/check_cert.cpp || { echo "JUDGEMENT_CERT_GATE: checker does not build"; exit 1; }
 
 run() { ./bin/souc run "$1" 2>&1; }
-run tests/run-pass/decide_cert_grid.sio > "$W/grid.out"
-run tests/run-pass/decide_el_inferred.sio > "$W/inf.out"
+# produce SRC OUT [SENTINEL]: run the producer, require exit 0 and the completion sentinel.
+produce() {
+  run "$1" > "$2"; local rc=$?
+  [[ $rc -eq 0 ]] || { echo "FAIL: producer $1 exited $rc"; return 1; }
+  if [[ -n "${3:-}" ]] && ! grep -qx "$3" "$2"; then echo "FAIL: producer $1 did not print '$3'"; return 1; fi
+  return 0
+}
+# Control 0: a failing producer / empty stream must be detected (else the gate proves nothing).
+if produce "$W/does_not_exist.sio" "$W/ctl0.out" "decide_cert_grid: DONE" >/dev/null 2>&1; then echo "FAIL: control0: broken producer not detected"; fail=1; fi
+if "$W/check" --extract "$W/ctl0.out" >/dev/null 2>&1; then rc0=0; else rc0=$?; fi
+[[ $rc0 -eq 2 ]] || { echo "FAIL: control0: empty stream must exit 2, got $rc0"; fail=1; }
+produce tests/run-pass/decide_cert_grid.sio "$W/grid.out" "decide_cert_grid: DONE" || fail=1
+produce tests/run-pass/decide_el_inferred.sio "$W/inf.out" || fail=1
 for f in grid inf; do
   if ! "$W/check" --extract "$W/$f.out" > "$W/$f.res"; then echo "FAIL: $f certificates rejected"; grep -m5 '^REJECT' "$W/$f.res"; fail=1; fi
 done
 ng=$(grep -c '^sounio-judgement' "$W/grid.out")
 echo "grid certificates: $ng"
-[[ "$ng" -ge 1300 ]] || { echo "FAIL: grid produced $ng certificates (< 1300)"; fail=1; }
+[[ "$ng" -eq 1314 ]] || { echo "FAIL: grid produced $ng certificates (want exactly 1314)"; fail=1; }
 
 sed -n '/^sounio-judgement/,/^outcome/p' "$W/inf.out" > "$W/cert.txt"
 mut() { # sed-script name expect(reject|accept)
@@ -48,6 +59,9 @@ mut 's/^target ReleasableSerum/target Specimen/' target-changed reject
 mut '/^lo /d' missing-key reject
 mut 's/^sounio-judgement v1/sounio-judgement v2/' version reject
 mut 's/^y 4.600000/y 4.700000/' decimal-vs-bits reject
+mut 's/^y 4.600000/y nan/' decimal-nan-y reject
+mut 's/^U_k2 .*/U_k2 nan/' decimal-nan-Uk2 reject
+mut 's/^y 4.600000/y inf/' decimal-inf-y reject
 mut '$a\
 extra' trailing reject
 mut 's/^admissibility .*/admissibility asserted/' admissibility reject
@@ -57,8 +71,15 @@ mut 's/^rule simple-acceptance/rule guarded-acceptance/' rule-swap-with-w0 accep
 cp -r stdlib "$W/stdlib_mut"
 sed -i 's/if y >= acc_lo \&\& y <= acc_hi {/if y > acc_lo \&\& y <= acc_hi {/' "$W/stdlib_mut/metrology/judgement.sio"
 if ! grep -q 'y > acc_lo' "$W/stdlib_mut/metrology/judgement.sio"; then echo "FAIL: control mutation did not apply"; fail=1; fi
-SOUNIO_STDLIB_PATH="$W/stdlib_mut" run tests/run-pass/decide_cert_grid.sio > "$W/grid_mut.out"
-if "$W/check" --extract "$W/grid_mut.out" > "$W/grid_mut.res"; then echo "FAIL: control: mutated kernel accepted"; fail=1
-else echo "control: mutated kernel rejected in $(grep -c '^REJECT' "$W/grid_mut.res") of $ng certificates"; fi
+SOUNIO_STDLIB_PATH="$W/stdlib_mut" produce tests/run-pass/decide_cert_grid.sio "$W/grid_mut.out" "decide_cert_grid: DONE" || fail=1
+ngm=$(grep -c '^sounio-judgement' "$W/grid_mut.out")
+[[ "$ngm" -eq "$ng" ]] || { echo "FAIL: control: mutant produced $ngm certificates, baseline $ng"; fail=1; }
+"$W/check" --extract "$W/grid_mut.out" > "$W/grid_mut.res"; rcm=$?
+nrej=$(grep -c '^REJECT' "$W/grid_mut.res")
+nout=$(grep -c '^REJECT.*but the recomputed decision' "$W/grid_mut.res")
+echo "control: mutated kernel rejected in $nrej of $ng certificates (exit $rcm)"
+[[ $rcm -eq 1 ]] || { echo "FAIL: control: checker exit $rcm (want exactly 1)"; fail=1; }
+# Expected set: the boundary certificates with y == lo + w under guarded acceptance (observed 18).
+[[ "$nrej" -eq 18 && "$nout" -eq 18 ]] || { echo "FAIL: control: expected 18 outcome-mismatch rejects, got $nrej ($nout outcome)"; fail=1; }
 
 if [[ $fail -eq 0 ]]; then echo "JUDGEMENT_CERT_GATE: PASS"; else echo "JUDGEMENT_CERT_GATE: FAIL"; exit 1; fi
