@@ -25,6 +25,16 @@
 // a non-finite value, lo > hi, or a negative guard band). Under simple
 // acceptance outcome 2 does not occur.
 // Expanded uncertainty in the certificate: U = 2 u (coverage factor k = 2).
+//
+// Theory (S3b): the certificate also carries the source axioms the admissibility
+// derivation cites (OWL 2 Functional-Style Syntax) and the definition of every
+// fresh name its steps mention, followed by `digest sha256 <hex>` over the exact
+// bytes of those lines (each followed by LF). The digest lets a reader see that
+// the printed theory is the one the steps were taken in; it authenticates
+// nothing (no key, no signature). Hashing needs Mut, Panic and Div, so printing
+// a certificate declares them.
+
+use crypto::sha256::{sha256_init, sha256_update_string, sha256_finalize, sha256_digest_byte}
 
 pub struct Judgement {
     outcome: i64,
@@ -38,9 +48,11 @@ pub struct Judgement {
     target: string,
     deriv: [string; 48],
     deriv_n: i64,
+    theory: [string; 96],
+    theory_n: i64,
 }
 
-pub fn __sounio_decide(k: Knowledge<f64>, lo: f64, hi: f64, w: f64, rule: i64, item: string, target: string, deriv: [string; 48], deriv_n: i64) -> Judgement with Decide {
+pub fn __sounio_decide(k: Knowledge<f64>, lo: f64, hi: f64, w: f64, rule: i64, item: string, target: string, deriv: [string; 48], deriv_n: i64, theory: [string; 96], theory_n: i64) -> Judgement with Decide {
     let y = k.value
     let u = sqrt(k.variance)
     // Input domain of the three-way rule (review of #3814): finite y, u, lo, hi,
@@ -54,7 +66,7 @@ pub fn __sounio_decide(k: Knowledge<f64>, lo: f64, hi: f64, w: f64, rule: i64, i
         valid = false
     }
     if !valid {
-        return Judgement { outcome: 3, y: y, u: u, lo: lo, hi: hi, w: w, rule: rule, item: item, target: target, deriv: deriv, deriv_n: 0 }
+        return Judgement { outcome: 3, y: y, u: u, lo: lo, hi: hi, w: w, rule: rule, item: item, target: target, deriv: deriv, deriv_n: 0, theory: theory, theory_n: 0 }
     }
     var acc_lo = lo
     var acc_hi = hi
@@ -68,7 +80,7 @@ pub fn __sounio_decide(k: Knowledge<f64>, lo: f64, hi: f64, w: f64, rule: i64, i
     } else if y >= lo && y <= hi {
         outcome = 2
     }
-    Judgement { outcome: outcome, y: y, u: u, lo: lo, hi: hi, w: w, rule: rule, item: item, target: target, deriv: deriv, deriv_n: deriv_n }
+    Judgement { outcome: outcome, y: y, u: u, lo: lo, hi: hi, w: w, rule: rule, item: item, target: target, deriv: deriv, deriv_n: deriv_n, theory: theory, theory_n: theory_n }
 }
 
 // The outcome of the judgement. Reading it is not a discard of the measurement
@@ -84,7 +96,25 @@ pub fn judgement_outcome(j: Judgement) -> i64 {
 }
 
 // The certificate, one `key value` per line, for the independent checker.
-pub fn judgement_certificate(j: Judgement) with IO {
+fn jc_hex_digit(n: i64) with IO {
+    if n < 10 {
+        print_int(n)
+    } else if n == 10 {
+        print("a")
+    } else if n == 11 {
+        print("b")
+    } else if n == 12 {
+        print("c")
+    } else if n == 13 {
+        print("d")
+    } else if n == 14 {
+        print("e")
+    } else {
+        print("f")
+    }
+}
+
+pub fn judgement_certificate(j: Judgement) with IO, Mut, Panic, Div {
     print("sounio-judgement v1\n")
     print("rule ")
     if j.rule == 1 { print("guarded-acceptance\n") } else { print("simple-acceptance\n") }
@@ -93,6 +123,28 @@ pub fn judgement_certificate(j: Judgement) with IO {
     print("\ntarget ")
     print(j.target)
     print("\nadmissibility entailed-at-compile-time\n")
+    print("theory ")
+    print_int(j.theory_n)
+    print("\n")
+    var hs = sha256_init()
+    var t: i64 = 0
+    while t < j.theory_n && t < 96 {
+        print(j.theory[t as usize])
+        print("\n")
+        sha256_update_string(&!hs, j.theory[t as usize])
+        sha256_update_string(&!hs, "\n")
+        t = t + 1
+    }
+    let dg = sha256_finalize(hs)
+    print("digest sha256 ")
+    var db: i32 = 0
+    while db < 32 {
+        let byte = sha256_digest_byte(&dg, db)
+        jc_hex_digit(byte / 16)
+        jc_hex_digit(byte % 16)
+        db = db + 1
+    }
+    print("\n")
     print("derivation ")
     print_int(j.deriv_n)
     print("\n")
