@@ -21,10 +21,10 @@
     lemmas above apply to `div` and `sqrt` as defined;
   * kernel-checked readings: 1/3 = 0x3EAAAAAB, 1/0, 0/(-0), -6/3, √4 = 2, √2 = 0x3FB504F3.
 
-  NOT proved here (stated in `Binary32DivSqrtOpen.lean` with `sorry`, outside the `Det`
-  library): the composition over raw bit patterns — that `div t a b` and `sqrt t a`, when
-  the result is normal, are nearest among *all* binary32 magnitudes across binades (the
-  analogue of `roundFin_nearest_binary32` for a rational / irrational target).
+  The composition over raw bit patterns — that `div t a b` and `sqrt t a`, when the result
+  is normal, are nearest among *all* binary32 magnitudes across binades, ties to even — is
+  proved in `Binary32DivSqrtNearest.lean` (`div_rn_nearest`, `div_rn_tie`,
+  `sqrt_rn_nearest`, `sqrt_rn_tie`).
 -/
 import Det.Binary32Round
 
