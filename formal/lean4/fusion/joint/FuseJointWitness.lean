@@ -51,6 +51,23 @@ theorem adr034_laminar :
     (cov b a, cov b b, cov b c) = (1,3,1) ∧
     (cov c a, cov c b, cov c c) = (0,1,1) := by decide +kernel
 
+/-- A second unit-noise realization of the very same covariance. The first
+and third rows have intersecting supports and each has private coordinates. -/
+def overlapRows : List (List Rat) :=
+  [[1/2,1/2,1/2,1/2,0,0,0], [1,0,1/2,1/2,1/2,1/2,1], [1/2,-1/2,0,0,1/2,1/2,0]]
+
+private def supportOf (row : List Rat) : List Nat :=
+  (List.range row.length).filter fun i => row[i]! != 0
+
+theorem adr034_partial_overlap :
+    let rows := overlapRows
+    let left := supportOf rows[0]!
+    let right := supportOf rows[2]!
+    0 ∈ left ∧ 0 ∈ right ∧ ¬ left ⊆ right ∧ ¬ right ⊆ left ∧
+      rows.map (fun x => rows.map fun y => (List.zipWith (· * ·) x y).sum) =
+        [[1,1,0],[1,3,1],[0,1,1]] := by decide +kernel
+
+#print axioms adr034_partial_overlap
 #print axioms adr034_binary
 #print axioms adr034_joint
 #print axioms adr034_laminar
