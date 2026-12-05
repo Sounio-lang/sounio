@@ -37,3 +37,11 @@ The before/after local witness evaluates ck_ptr to the supplied pointer while th
 The raw observation rule resolves a concrete heap lookup. Heap contents and private operands must be drawn from earlier observations; those history obligations are an explicit abstraction of typed storage and evaluation. Issuance of the returned handle follows by induction. operands_and_heap_issued extends the conclusion to private suboperands and live typed cells (propext). The model still takes each heap snapshot as input and does not derive these obligations from general store transitions.
 
 public_update_reachable constructs a two-observation trace that issues a handle and then writes its public pointer payload. The updated handle retains its issued origin and violates the original zero-payload invariant. d1pp_sound covers that transition without condition (i). The witness is axiom-free.
+
+## Bounds, field visibility and coverage
+
+uniform_read_iff_untainted proves necessity and sufficiency for a *uniform* issuance guarantee under revised H2 for a successful read with arbitrary observed origin. This event-level characterization is more precise than requiring every entry to be pure.
+
+The flat slot model defines checked and unchecked indexing of an array extent. A checked out-of-range index exits with status 101. For every successful checked update, all heap cells outside the array extent are unchanged. One two-cell witness shows an unchecked index changing an adjacent private payload while retaining its issued label. Together with the public-update trace this distinguishes necessity for payload preservation from necessity for issuance.
+
+Resolved-field judgments refuse foreign private reads, writes, nested projections, references, dereferences, literals and patterns, while allowing a call to an accessor whose body and owner come from a fixed declaration table. The theorem checks these classes; numbering individual historical probes requires their source receipt. These projected judgments do not connect the read-event table to a single full-program typing derivation.

@@ -176,4 +176,133 @@ theorem pure_entry_system_face (p : Program) (h : FunctionsOK p)
   exact ⟨m, Sounio.ForceFieldComplex.covering_sound hm⟩
 
 #print axioms pure_entry_system_face
+
+/-- With no restriction on the value returned by a successful raw read beyond
+H2, an untainted operand is exactly what guarantees issuance uniformly. -/
+theorem uniform_read_iff_untainted (e : ReadEvent) (effect : EffectCovered e) :
+    (∀ o : Origin, BaseReadOK {e with observed := o} → o = .issued) ↔
+    e.parameterDerived = false := by
+  have trusted : e.moduleContainsHandler = true := by
+    rcases effect.2.1 with h | h
+    · exact effect.2.2 h
+    · exact effect.1 h
+  constructor
+  · intro uniform
+    cases taint : e.parameterDerived with
+    | false => rfl
+    | true =>
+      have bad := uniform .forged (by simp [BaseReadOK, taint])
+      cases bad
+  · intro taint o base
+    exact base trusted taint
+#print axioms uniform_read_iff_untainted
+
+
+inductive Slot where
+  | ordinary (payload : Nat)
+  | privateValue (o : Origin) (payload : Nat)
+  deriving DecidableEq
+
+def Slot.write (payload : Nat) : Slot → Slot
+  | .ordinary _ => .ordinary payload
+  | .privateValue o _ => .privateValue o payload
+
+inductive IndexResult where
+  | exit (status : Nat)
+  | live (heap : List Slot)
+  deriving DecidableEq
+
+/-- An array owns its designated extent in a flat model. A memory fault is
+distinguished from failure of the index check. -/
+def writeIndex (checked : Bool) (heap : List Slot) (base extent index payload : Nat) :
+    IndexResult :=
+  if checked && decide (extent ≤ index) then .exit 101
+  else match heap[base + index]? with
+    | none => .exit 1
+    | some slot => .live (heap.set (base + index) (slot.write payload))
+
+theorem checked_index_exits (heap : List Slot) (base extent index payload : Nat)
+    (oob : extent ≤ index) :
+    writeIndex true heap base extent index payload = .exit 101 := by
+  simp [writeIndex, oob]
+
+theorem checked_write_frames_other_cells {heap next : List Slot} {base extent index payload : Nat}
+    (live : writeIndex true heap base extent index payload = .live next)
+    (address : Nat) (outside : address < base ∨ base + extent ≤ address) :
+    next[address]? = heap[address]? := by
+  unfold writeIndex at live
+  split at live
+  · cases live
+  · rename_i inside
+    simp at inside
+    split at live
+    · cases live
+    · cases live
+      apply List.getElem?_set_ne
+      omega
+
+/-- A checked and an unchecked policy applied to the identical state and
+index. The source program is a single pure array update. -/
+theorem neighboring_index_witness :
+    let initial := [Slot.ordinary 0, .privateValue .issued 0]
+    writeIndex true initial 0 1 1 1 = .exit 101 ∧
+    writeIndex false initial 0 1 1 1 = .live [.ordinary 0, .privateValue .issued 1] := by
+  decide
+#print axioms checked_write_frames_other_cells
+#print axioms checked_index_exits
+#print axioms neighboring_index_witness
+
+
+/-- Elaborated field metadata from the declaring module layout. -/
+structure Field where
+  owner : Fin 4
+  exported : Bool
+
+inductive Place where
+  | root
+  | field (base : Place) (f : Field)
+  | borrowMut (base : Place)
+  | deref (base : Place)
+
+def fieldVisible (current : Fin 4) (f : Field) : Bool :=
+  f.exported || decide (current = f.owner)
+
+def placeVisible (current : Fin 4) : Place → Bool
+  | .root => true
+  | .field base f => placeVisible current base && fieldVisible current f
+  | .borrowMut base | .deref base => placeVisible current base
+
+inductive Operation where
+  | read (p : Place)
+  | write (p : Place)
+  | literal (fields : List Field)
+  | pattern (fields : List Field)
+  | call (callee : Nat)
+
+/-- Callee ownership and bodies come from a loaded declaration table. -/
+structure Declaration where
+  owner : Fin 4
+  body : Place
+
+def permitted (env : Nat → Declaration) (current : Fin 4) : Operation → Bool
+  | .read p | .write p => placeVisible current p
+  | .literal fs | .pattern fs => fs.all (fieldVisible current)
+  | .call callee => placeVisible (env callee).owner (env callee).body
+
+theorem foreign_private_refused (current owner : Fin 4) (different : current ≠ owner) :
+    let f : Field := ⟨owner, false⟩
+    let p := Place.field .root f
+    let env : Nat → Declaration := fun _ => ⟨owner, p⟩
+    permitted env current (.literal [f]) = false ∧
+    permitted env current (.pattern [f]) = false ∧
+    permitted env current (.read p) = false ∧
+    permitted env current (.write p) = false ∧
+    permitted env current (.read (.borrowMut p)) = false ∧
+    permitted env current (.write (.field (.deref (.borrowMut .root)) f)) = false ∧
+    permitted env current (.read (.field p ⟨current, true⟩)) = false ∧
+    permitted env current (.read (.field (.deref .root) f)) = false ∧
+    permitted env current (.call 0) = true := by
+  simp [permitted, placeVisible, fieldVisible, different]
+#print axioms foreign_private_refused
+
 end Sounio.ModulePrivacy

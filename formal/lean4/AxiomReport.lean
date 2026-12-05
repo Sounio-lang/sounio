@@ -109,3 +109,8 @@ import SounioPrivateOperands
 #print axioms Sounio.ModulePrivacy.Revision2.local_ck_ptr_before_after
 #print axioms Sounio.ModulePrivacy.Revision2.operands_and_heap_issued
 #print axioms Sounio.ModulePrivacy.Revision2.public_update_reachable
+#print axioms Sounio.ModulePrivacy.uniform_read_iff_untainted
+#print axioms Sounio.ModulePrivacy.checked_write_frames_other_cells
+#print axioms Sounio.ModulePrivacy.checked_index_exits
+#print axioms Sounio.ModulePrivacy.neighboring_index_witness
+#print axioms Sounio.ModulePrivacy.foreign_private_refused
