@@ -4,6 +4,8 @@
 
 module geo::pure::types
 
+use math::dd64::{two_prod, dd_add, dd_sqrt, dd_to_f64}
+
 pub struct Point2D {
     pub x: f64,
     pub y: f64,
@@ -34,17 +36,54 @@ pub fn point3d_new(x: f64, y: f64, z: f64) -> Point3D {
     Point3D { x: x, y: y, z: z }
 }
 
-pub fn point2d_distance(p1: &Point2D, p2: &Point2D) -> f64 with Div {
-    let dx = p2.x - p1.x
-    let dy = p2.y - p1.y
-    sqrt(dx * dx + dy * dy)
+// Distances are scaled norms: with m = max(|delta|) the squared intermediates
+// stay within [0, 3], so a representable distance neither overflows its
+// squares ((0,0)-(1e200,0) squares to +inf) nor underflows to zero
+// ((0,0)-(1e-200,0) squares to 0). The zero and infinite shortcuts return
+// the sum of the absolute deltas: identical for coincident and +inf inputs,
+// but NaN is not discarded by the maximum selection and propagates.
+pub fn point2d_distance(p1: &Point2D, p2: &Point2D) -> f64 with Mut, Div {
+    let dx = abs(p2.x - p1.x)
+    let dy = abs(p2.y - p1.y)
+    let m = if dx > dy { dx } else { dy }
+    if m <= 0.0 { return dx + dy }
+    if m / 2.0 == m { return dx + dy }
+    if m > 1.0e307 { return large_distance(dx, dy, 0.0) }
+    let sx = dx / m
+    let sy = dy / m
+    m * sqrt(sx * sx + sy * sy)
 }
 
-pub fn point3d_distance(p1: &Point3D, p2: &Point3D) -> f64 with Div {
-    let dx = p2.x - p1.x
-    let dy = p2.y - p1.y
-    let dz = p2.z - p1.z
-    sqrt(dx * dx + dy * dy + dz * dz)
+pub fn point3d_distance(p1: &Point3D, p2: &Point3D) -> f64 with Mut, Div {
+    let dx = abs(p2.x - p1.x)
+    let dy = abs(p2.y - p1.y)
+    let dz = abs(p2.z - p1.z)
+    let mxy = if dx > dy { dx } else { dy }
+    let m = if mxy > dz { mxy } else { dz }
+    if m <= 0.0 { return dx + dy + dz }
+    if m / 2.0 == m { return dx + dy + dz }
+    if m > 1.0e307 { return large_distance(dx, dy, dz) }
+    let sx = dx / m
+    let sy = dy / m
+    let sz = dz / m
+    m * sqrt(sx * sx + sy * sy + sz * sz)
+}
+
+// At the top of the f64 range, rounding the normalized root before
+// multiplication by an arbitrary maximum can turn a finite norm into infinity.
+// Scale by 2^512 twice, retain the square and root residuals until rounding,
+// then restore the exponent exactly (unless the rounded result overflows).
+fn large_distance(dx: f64, dy: f64, dz: f64) -> f64 with Mut, Div {
+    let p64 = 4294967296.0 * 4294967296.0
+    let p128 = p64 * p64
+    let p256 = p128 * p128
+    let scale = p256 * p256
+    let x = (dx / scale) / scale
+    let y = (dy / scale) / scale
+    let z = (dz / scale) / scale
+    let xy = dd_add(two_prod(x, x), two_prod(y, y))
+    let root = dd_sqrt(dd_add(xy, two_prod(z, z)))
+    (dd_to_f64(root) * scale) * scale
 }
 
 pub fn triangle_area_2d(t: &Triangle2D) -> f64 with Div {
@@ -56,7 +95,7 @@ pub fn triangle_area_2d(t: &Triangle2D) -> f64 with Div {
     abs(cross) / 2.0
 }
 
-pub fn line_segment_contains_point_2d(seg: &LineSegment2D, p: &Point2D) -> bool with Div {
+pub fn line_segment_contains_point_2d(seg: &LineSegment2D, p: &Point2D) -> bool with Mut, Div {
     let d1 = point2d_distance(&seg.p1, p)
     let d2 = point2d_distance(&seg.p2, p)
     let seg_len = point2d_distance(&seg.p1, &seg.p2)
@@ -78,4 +117,39 @@ pub fn point2d_cross(p1: &Point2D, p2: &Point2D) -> f64 {
 
 fn abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
 
-fn sqrt(x: f64) -> f64 with Div { x }
+// Square root by Newton iteration on a range-reduced argument. Heron's
+// iteration converges quadratically only near the root, so x is first scaled
+// by powers of 4 into [1, 4) and the result scaled back by the matching power
+// of 2. The loop guards are load-bearing, not decoration: no finite f64
+// reaches the bounds (4^1100 is past the f64 range).
+fn sqrt(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    // +inf is the one positive input the reduction loops cannot reduce
+    // (inf * 0.25 is inf, so the second loop would exit only at its guard)
+    // and the Heron steps would then evaluate inf / inf = NaN, while
+    // sqrt(+inf) is +inf. The test uses ordered compares only, so NaN fails
+    // it and propagates through the iteration as before.
+    if x / 2.0 == x { return x }
+    var scaled = x
+    var scale_back = 1.0
+    var guard = 0
+    while scaled < 1.0 && guard < 1100 {
+        scaled = scaled * 4.0
+        scale_back = scale_back * 2.0
+        guard = guard + 1
+    }
+    while scaled > 4.0 && guard < 2200 {
+        scaled = scaled * 0.25
+        scale_back = scale_back * 0.5
+        guard = guard + 1
+    }
+    // From y = 1.5 on [1, 4) Newton reaches f64 accuracy in about five steps;
+    // ten is slack, and cheap.
+    var y = 1.5
+    var k = 0
+    while k < 10 {
+        y = 0.5 * (y + scaled / y)
+        k = k + 1
+    }
+    y / scale_back
+}
