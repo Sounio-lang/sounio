@@ -77,6 +77,16 @@ check_lowering() {  # lowering source; 0 = all checks pass
       fail=1
     fi
     ctrl_check "$W/sio$a.tsv" || fail=1
+    # the div/sqrt sweep kernel: the same emit_div / emit_sqrt, one element per thread
+    r=0
+    "$W/kir0sass.elf" --divsqrt "$a" >"$W/ds$a.tsv" || r=$?
+    if [[ $r -ne 0 ]]; then echo "FAIL: --divsqrt exited $r (sm_$a)" >&2; return 1; fi
+    if ! cmp -s "$W/ds$a.tsv" "$D/divsqrt_sm$a.tsv"; then
+      echo "FAIL: sm_$a divsqrt program differs from tests/oracles/sass/divsqrt_sm$a.tsv:" >&2
+      diff "$D/divsqrt_sm$a.tsv" "$W/ds$a.tsv" | head -6 >&2 || true
+      fail=1
+    fi
+    ctrl_check "$W/ds$a.tsv" || fail=1
   done
   return $fail
 }
@@ -122,11 +132,19 @@ for a in 75 89; do
       fail=1
     fi
   done
+  "$W/enctwin" "$D/divsqrt_sm$a.tsv" >"$W/dtw$a.words" || { echo "FAIL: C++ encoder refused the sm_$a divsqrt program" >&2; fail=1; }
+  "$W/enc.elf" "$D/divsqrt_sm$a.tsv" >"$W/dsw$a.words" || { echo "FAIL: Sounio encoder refused the sm_$a divsqrt program" >&2; fail=1; }
+  for who in dtw dsw; do
+    if ! cmp -s "$W/$who$a.words" "$D/divsqrt_sm$a.words"; then
+      echo "FAIL: $who sm_$a words differ from tests/oracles/sass/divsqrt_sm$a.words" >&2
+      fail=1
+    fi
+  done
 done
 # the allowlist check itself must refuse a value outside the list (control: 0x7f1 is not listed)
 sed '1s/ 0x7ed$/ 0x7f1/' "$D/rmsnorm_sm89.tsv" >"$W/badctl.tsv"
 if ctrl_check "$W/badctl.tsv" 2>/dev/null; then echo "FAIL: ctrl_check accepted an unlisted control word" >&2; fail=1; fi
-if grep -qE '\b(MUFU|FCHK|CALL)' "$D"/rmsnorm_nvdisasm_sm*.txt; then echo "FAIL: vendor-sequence instruction in the program listing" >&2; fail=1; fi
+if grep -qE '\b(MUFU|FCHK|CALL)' "$D"/rmsnorm_nvdisasm_sm*.txt "$D"/divsqrt_nvdisasm_sm*.txt; then echo "FAIL: vendor-sequence instruction in the program listing" >&2; fail=1; fi
 "$W/twin" check 200000 >"$W/check.txt" || { cat "$W/check.txt" >&2; echo "FAIL: div/sqrt interpreter check" >&2; fail=1; }
 
 # the ioctl runtime: builds (its struct layouts are static_assert-ed in nv_rm_abi.hpp), includes no
@@ -141,6 +159,18 @@ if [[ -x "$W/nvio" ]]; then
   [[ $r -eq 2 || $r -eq 6 ]] || { echo "FAIL: nv_ioctl_rmsnorm did not refuse sm_80 (exit $r)" >&2; fail=1; }  # refusal-classifier-exempt: not a compiler; the runtime must exit exactly 2 or 6, so a crash (139) or timeout cannot pass
 fi
 bash "$ROOT/scripts/silicon/kir0_rmsnorm_ioctl.sh" --selftest >/dev/null || { echo "FAIL: kir0_rmsnorm_ioctl.sh --selftest" >&2; fail=1; }
+# the div/sqrt sweep runner: same runtime rules (no NVIDIA header, no CUDA library), refuses an
+# unsupported arch, and its job generator's summary check fails the job on any mismatch
+g++ -std=c++23 -O2 -Wall -Wextra -Werror -o "$W/nvds" "$D/nv_ioctl_divsqrt.cpp" || { echo "FAIL: nv_ioctl_divsqrt does not build" >&2; fail=1; }
+if grep -hE '^\s*#\s*include' "$D/nv_ioctl_divsqrt.cpp" | grep -vE '<[a-z_/]+(\.h)?>|"nv_rm_abi\.hpp"' | grep -q .; then
+  echo "FAIL: nv_ioctl_divsqrt includes a header other than the C/C++ library and nv_rm_abi.hpp" >&2; fail=1
+fi
+if grep -E 'dlopen|#include *<cuda' "$D/nv_ioctl_divsqrt.cpp" | grep -q .; then echo "FAIL: nv_ioctl_divsqrt opens or includes CUDA" >&2; fail=1; fi
+if [[ -x "$W/nvds" ]]; then
+  r=0; "$W/nvds" "$D/divsqrt_sm89.words" 80 >/dev/null 2>&1 || r=$?
+  [[ $r -eq 2 || $r -eq 6 ]] || { echo "FAIL: nv_ioctl_divsqrt accepted sm_80 (exit $r)" >&2; fail=1; }  # refusal-classifier-exempt: not a compiler; the runtime must exit exactly 2 or 6, so a crash (139) or timeout cannot pass
+fi
+bash "$ROOT/scripts/silicon/kir0_divsqrt_ioctl.sh" --selftest >/dev/null || { echo "FAIL: kir0_divsqrt_ioctl.sh --selftest" >&2; fail=1; }
 
 # refusals: the mutants of the gfx1201 gate, refused by the SASS lowering too
 refused=0; total=0
