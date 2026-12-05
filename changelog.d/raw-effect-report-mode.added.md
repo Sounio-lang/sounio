@@ -1,4 +1,4 @@
-`Raw` is now a known effect (id 32): `with Raw` in a signature and `handle<Raw>`
+`Raw` is now a known effect (id 31): `with Raw` in a signature and `handle<Raw>`
 blocks are accepted. With `SOUNIO_RAW_REPORT=1`, `madaros --check` prints one
 `RAWSITE` line for each cast that makes or reinterprets a raw pointer
 (integer to pointer, pointer or reference to integer, pointer to a pointer of
