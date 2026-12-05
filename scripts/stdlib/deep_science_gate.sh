@@ -595,6 +595,12 @@ record focused-gate prepared-contour "$rc"
 rc=0
 MADAROS_RAW_BIN="$MADAROS_RAW_BIN" bash scripts/stdlib/canonical_palette_gate.sh "$out/canonical-palettes" > "$out/canonical-palettes.gate.stdout" 2> "$out/canonical-palettes.gate.stderr" || rc=$?
 record focused-gate canonical-palettes "$rc"
+
+# Genuine NCT tails, power and minimum-n: own generated native/strict-seed
+# fixtures plus independent C++23 actual-output oracles and rejected mutants.
+rc=0
+timeout 900 bash scripts/stdlib/noncentral_t_power_gate.sh "$out/noncentral_t_power" > "$out/noncentral_t_power.focused.stdout" 2> "$out/noncentral_t_power.focused.stderr" || rc=$?
+record focused-gate noncentral_t_power "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.
