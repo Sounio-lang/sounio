@@ -31,10 +31,57 @@
 
 namespace {
 
+// SHA-256 (FIPS 180-4), written here independently of stdlib/crypto/sha256.sio.
+[[nodiscard]] std::string sha256_hex(const std::string& m) {
+    static const std::uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    std::uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    std::string d = m;
+    d.push_back(static_cast<char>(0x80));
+    while (d.size() % 64 != 56) d.push_back('\0');
+    const std::uint64_t bits = static_cast<std::uint64_t>(m.size()) * 8;
+    for (int i = 7; i >= 0; --i) d.push_back(static_cast<char>((bits >> (8 * i)) & 0xff));
+    auto rotr = [](std::uint32_t x, int n) { return std::rotr(x, n); };
+    for (std::size_t off = 0; off < d.size(); off += 64) {
+        std::uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (std::uint32_t(std::uint8_t(d[off + 4 * i])) << 24) | (std::uint32_t(std::uint8_t(d[off + 4 * i + 1])) << 16) |
+                   (std::uint32_t(std::uint8_t(d[off + 4 * i + 2])) << 8) | std::uint32_t(std::uint8_t(d[off + 4 * i + 3]));
+        for (int i = 16; i < 64; ++i) {
+            const std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        std::uint32_t a = h[0], b = h[1], c = h[2], dd = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const std::uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const std::uint32_t ch = (e & f) ^ (~e & g);
+            const std::uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            const std::uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const std::uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const std::uint32_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = dd + t1; dd = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += dd; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    char buf[65];
+    for (int i = 0; i < 8; ++i) std::snprintf(buf + 8 * i, 9, "%08x", h[i]);
+    return std::string(buf, 64);
+}
+
 struct Cert {
     std::string rule, item, target, admissibility, outcome;
     long deriv_n = -1;
     std::vector<std::string> steps;
+    std::vector<std::string> theory;  // ontology / axiom / fresh lines (S3b)
+    std::string digest;               // hex SHA-256 of the theory lines, each + LF
     double dec[6]{};  // y u U_k2 lo hi w (decimal lines, for people)
     std::int64_t bits[5]{};  // y u lo hi w
 };
@@ -111,6 +158,16 @@ struct Cert {
     if (c.item.empty() || c.target.empty()) return "empty item or target";
     if (auto e = expect_key("admissibility", c.admissibility)) return e;
     if (c.admissibility != "entailed-at-compile-time") return "unknown admissibility `" + c.admissibility + "`";
+    std::string tn;
+    if (auto e = expect_key("theory", tn)) return e;
+    std::int64_t tcount = 0;
+    if (!parse_i64(tn, tcount) || tcount < 0 || tcount > 96) return "bad theory count `" + tn + "`";
+    for (std::int64_t k = 0; k < tcount; ++k) {
+        const std::string* l = next();
+        if (!l) return "theory declares " + tn + " lines: certificate ends early";
+        c.theory.push_back(*l);
+    }
+    if (auto e = expect_key("digest", c.digest)) return e;
     std::string dn;
     if (auto e = expect_key("derivation", dn)) return e;
     std::int64_t n = 0;
@@ -162,6 +219,22 @@ struct Cert {
             return std::string("decimal line `") + names[k] + "` disagrees with its exact bits";
     }
     if (want == 3 && c.deriv_n != 0) return "refused decision must carry an empty derivation";
+    if (want == 3 && !c.theory.empty()) return "refused decision must carry an empty theory";
+    // Theory block (S3b): line grammar and the digest over the exact bytes.
+    std::string pre;
+    for (const std::string& t : c.theory) {
+        if (!(starts_with(t, "ontology ") || starts_with(t, "axiom ") || starts_with(t, "fresh ")))
+            return "malformed theory line `" + t + "`";
+        pre += t;
+        pre.push_back('\n');
+    }
+    if (c.digest != "sha256 " + sha256_hex(pre))
+        return "theory digest does not match the theory lines (want sha256 " + sha256_hex(pre) + ")";
+    if (c.deriv_n > 0 && c.theory.empty() && c.steps.size() > 0) {
+        bool needs = false;
+        for (const std::string& s : c.steps) if (s.find("  by INIT") == std::string::npos) needs = true;
+        if (needs) return "derivation cites source axioms but the theory is empty";
+    }
     if (c.deriv_n > 0) {
         for (const std::string& s : c.steps) {
             if (!(starts_with(s, "S(") || starts_with(s, "R("))) return "malformed derivation step `" + s + "`";
@@ -182,7 +255,7 @@ struct Cert {
         if (!starts_with(c.steps.back(), concl + " "))
             return "last derivation step does not conclude `" + concl + "`";
         note = "derivation shape-checked only (" + std::to_string(c.deriv_n) +
-               " steps; entailment needs source axioms in the certificate, slice S3b)";
+               " steps; theory carried and digest checked; replay of the steps is slice S3b-2)";
     } else {
         note = "derivation not carried (direct admissibility); entailment not checked (slice S3b)";
     }

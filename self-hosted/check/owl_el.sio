@@ -239,6 +239,26 @@ pub struct ElState {
     pub lines: [Name; 48],
     pub line_count: i64,
     pub line_overflow: bool,
+    // Definitions of fresh names (certified judgement S3b), recorded where the
+    // normaliser introduces them, so the certificate can say what `_:cK` and
+    // `_:rK` stand for. fd_kind: 0 none, 4 equals a ⊓ b (fd_a, fd_b), 5 equals
+    // ∃r.a, 6 equals ∃r.{a}, 8 equals ∃r.Self, 9 below a ⊓ ranges(r).
+    pub fd_kind: [i64; 192],
+    pub fd_a: [i64; 192],
+    pub fd_b: [i64; 192],
+    pub fd_r: [i64; 192],
+    pub rfd_a: [i64; 48],
+    pub rfd_b: [i64; 48],
+    // What the printed derivation cites: source axioms (onto * 256 + axiom) and
+    // fresh names, then the closure of the fresh names over their definitions.
+    pub cit: [bool; 4096],
+    pub fm_c: [bool; 192],
+    pub fm_cx: [bool; 192],
+    pub fm_r: [bool; 48],
+    pub fm_rx: [bool; 48],
+    pub tlines: [Name; 96],
+    pub tline_count: i64,
+    pub tline_overflow: bool,
 }
 
 var EL_STATE_PTR: i64 = 0
@@ -290,6 +310,16 @@ fn el_fresh(st: *mut ElState) -> i64 with Mut, Panic, Div {
     n.len = 0
     let c = el_new_concept(st, 4, n)
     c
+}
+
+fn el_define(st: *mut ElState, x: i64, kind: i64, a: i64, b: i64, r: i64) with Mut, Panic, Div {
+    if x < 0 || x >= 192 {
+        return
+    }
+    (*st).fd_kind[x as usize] = kind
+    (*st).fd_a[x as usize] = a
+    (*st).fd_b[x as usize] = b
+    (*st).fd_r[x as usize] = r
 }
 
 fn el_role(st: *mut ElState, n: Name) -> i64 with Mut, Panic, Div {
@@ -372,9 +402,11 @@ fn el_expr(st: *mut ElState, t: &OwlTable, n: i64, src: i64) -> i64 with Mut, Pa
                 acc = ci
             } else if nxt < 0 {
                 el_ax(st, 2, acc, ci, -1, x, src)
+                el_define(st, x, 4, acc, ci, -1)
             } else {
                 let y = el_fresh(st)
                 el_ax(st, 2, acc, ci, -1, y, src)
+                el_define(st, y, 4, acc, ci, -1)
                 acc = y
             }
             cur = nxt
@@ -392,6 +424,11 @@ fn el_expr(st: *mut ElState, t: &OwlTable, n: i64, src: i64) -> i64 with Mut, Pa
         let x = el_fresh(st)
         el_ax(st, 3, x, -1, r, filler, src)
         el_ax(st, 4, filler, -1, r, x, src)
+        if k == 5 {
+            el_define(st, x, 5, filler, -1, r)
+        } else {
+            el_define(st, x, 6, filler, -1, r)
+        }
         return x
     }
     if k == 8 {
@@ -399,6 +436,7 @@ fn el_expr(st: *mut ElState, t: &OwlTable, n: i64, src: i64) -> i64 with Mut, Pa
         let x = el_fresh(st)
         el_ax(st, 5, x, -1, r, -1, src)
         el_ax(st, 6, -1, -1, r, x, src)
+        el_define(st, x, 8, -1, -1, r)
         return x
     }
     el_fail(st, 2)
@@ -490,6 +528,8 @@ fn el_add_axiom(st: *mut ElState, t: &OwlTable, onto: i64, ax: i64) with Mut, Pa
             var target = sup
             if nxt >= 0 {
                 target = el_fresh_role(st)
+                (*st).rfd_a[target as usize] = acc
+                (*st).rfd_b[target as usize] = ri
             }
             el_chain(st, acc, ri, target, src)
             acc = target
@@ -654,6 +694,7 @@ fn el_apply_ranges(st: *mut ElState) with Mut, Panic, Div {
                         if x < 0 {
                             x = el_fresh(st)
                             el_ax(st, 1, x, -1, -1, (*st).n3[k as usize], (*st).nsrc[k as usize])
+                            el_define(st, x, 9, (*st).n3[k as usize], -1, r)
                         }
                         el_ax(st, 1, x, -1, -1, c, (*st).rg_src[g as usize])
                     }
@@ -979,6 +1020,20 @@ fn el_reset(st: *mut ElState) with Mut, Panic, Div {
     (*st).src_count = 0
     (*st).fresh_count = 0
     (*st).fail = 0
+    var z: i64 = 0
+    while z < 192 {
+        (*st).fd_kind[z as usize] = 0
+        (*st).fd_a[z as usize] = -1
+        (*st).fd_b[z as usize] = -1
+        (*st).fd_r[z as usize] = -1
+        z = z + 1
+    }
+    z = 0
+    while z < 48 {
+        (*st).rfd_a[z as usize] = -1
+        (*st).rfd_b[z as usize] = -1
+        z = z + 1
+    }
     var top = empty_name()
     el_new_concept(st, 0, top)
     el_new_concept(st, 1, top)
@@ -1122,6 +1177,7 @@ fn el_print_concept(st: *mut ElState, c: i64) with IO, Mut, Panic, Div, Alloc {
         el_print_name((*st).cname[c as usize])
         el_out("}")
     } else {
+        (*st).fm_c[c as usize] = true
         el_out("_:c")
         el_out_int(c)
     }
@@ -1133,6 +1189,7 @@ fn el_print_role(st: *mut ElState, r: i64) with IO, Mut, Panic, Div, Alloc {
         return
     }
     if (*st).rname[r as usize].len == 0 {
+        (*st).fm_r[r as usize] = true
         el_out("_:r")
         el_out_int(r)
     } else {
@@ -1182,6 +1239,10 @@ fn el_print_src(st: *mut ElState, src: i64) with IO, Mut, Panic, Div, Alloc {
     }
     let s = el_src()
     let onto = (*st).src_onto[src as usize]
+    let cix = onto * 256 + (*st).src_ax[src as usize]
+    if cix >= 0 && cix < 4096 {
+        (*st).cit[cix as usize] = true
+    }
     el_out(" from ")
     el_print_name((*s).onto_names[onto as usize])
     el_out(" axiom ")
@@ -1291,6 +1352,373 @@ fn el_print_step(st: *mut ElState, f: i64) with IO, Mut, Panic, Div, Alloc {
     el_newline()
 }
 
+// ── Theory lines (certified judgement S3b) ──────────────────────────────
+// The certificate carries the source axioms its derivation cites, written in
+// OWL 2 Functional-Style Syntax from the same OwlTable the classifier read, and
+// the definition of every fresh name the steps mention. A checker normalises the
+// axioms itself and matches the cited normalised axioms up to these definitions.
+
+fn el_fss_name(t: &OwlTable, i: i64) with IO, Mut, Panic, Div, Alloc {
+    if i < 0 || i >= (*t).name_count {
+        el_out("?")
+        return
+    }
+    el_print_name((*t).names[i as usize])
+}
+
+fn el_fss_class(t: &OwlTable, n: i64) with IO, Mut, Panic, Div, Alloc {
+    if n < 0 || n >= (*t).ncount {
+        el_out("?")
+        return
+    }
+    let k = (*t).nkind[n as usize]
+    if k == 1 {
+        el_fss_name(t, (*t).na[n as usize])
+    } else if k == 2 {
+        el_out("owl:Thing")
+    } else if k == 3 {
+        el_out("owl:Nothing")
+    } else if k == 4 {
+        el_out("ObjectIntersectionOf(")
+        var cur = (*t).na[n as usize]
+        var first = true
+        while cur >= 0 {
+            if !first {
+                el_out(" ")
+            }
+            first = false
+            el_fss_class(t, cur)
+            cur = (*t).nnext[cur as usize]
+        }
+        el_out(")")
+    } else if k == 5 {
+        el_out("ObjectSomeValuesFrom(")
+        el_fss_name(t, (*t).na[n as usize])
+        el_out(" ")
+        el_fss_class(t, (*t).nb[n as usize])
+        el_out(")")
+    } else if k == 6 {
+        el_out("ObjectHasValue(")
+        el_fss_name(t, (*t).na[n as usize])
+        el_out(" ")
+        el_fss_name(t, (*t).nb[n as usize])
+        el_out(")")
+    } else if k == 7 {
+        el_out("ObjectOneOf(")
+        el_fss_name(t, (*t).na[n as usize])
+        el_out(")")
+    } else if k == 8 {
+        el_out("ObjectHasSelf(")
+        el_fss_name(t, (*t).na[n as usize])
+        el_out(")")
+    } else {
+        el_out("?")
+    }
+}
+
+fn el_fss_prop(t: &OwlTable, n: i64) with IO, Mut, Panic, Div, Alloc {
+    if n < 0 || n >= (*t).ncount {
+        el_out("?")
+        return
+    }
+    if (*t).nkind[n as usize] == 21 {
+        el_out("ObjectPropertyChain(")
+        var cur = (*t).na[n as usize]
+        var first = true
+        while cur >= 0 {
+            if !first {
+                el_out(" ")
+            }
+            first = false
+            el_fss_name(t, (*t).na[cur as usize])
+            cur = (*t).nnext[cur as usize]
+        }
+        el_out(")")
+    } else {
+        el_fss_name(t, (*t).na[n as usize])
+    }
+}
+
+// The argument list of an axiom: kind 0 class expressions, 1 properties,
+// 2 individuals; separated by single spaces.
+fn el_fss_args(t: &OwlTable, first: i64, sort: i64) with IO, Mut, Panic, Div, Alloc {
+    var cur = first
+    var f = true
+    while cur >= 0 {
+        if !f {
+            el_out(" ")
+        }
+        f = false
+        if sort == 0 {
+            el_fss_class(t, cur)
+        } else if sort == 1 {
+            el_fss_prop(t, cur)
+        } else {
+            el_fss_name(t, (*t).na[cur as usize])
+        }
+        cur = (*t).nnext[cur as usize]
+    }
+}
+
+fn el_fss_axiom(t: &OwlTable, ax: i64) with IO, Mut, Panic, Div, Alloc {
+    let kind = (*t).akind[ax as usize]
+    let first = (*t).afirst[ax as usize]
+    if first < 0 {
+        el_out("?")
+        return
+    }
+    if kind == 1 {
+        el_out("SubClassOf(")
+        el_fss_args(t, first, 0)
+    } else if kind == 2 {
+        el_out("EquivalentClasses(")
+        el_fss_args(t, first, 0)
+    } else if kind == 3 {
+        el_out("DisjointClasses(")
+        el_fss_args(t, first, 0)
+    } else if kind == 4 {
+        el_out("SubObjectPropertyOf(")
+        el_fss_args(t, first, 1)
+    } else if kind == 5 {
+        el_out("EquivalentObjectProperties(")
+        el_fss_args(t, first, 1)
+    } else if kind == 6 {
+        el_out("TransitiveObjectProperty(")
+        el_fss_args(t, first, 1)
+    } else if kind == 7 {
+        el_out("ReflexiveObjectProperty(")
+        el_fss_args(t, first, 1)
+    } else if kind == 8 {
+        el_out("ObjectPropertyDomain(")
+        el_fss_prop(t, first)
+        el_out(" ")
+        el_fss_class(t, (*t).nnext[first as usize])
+    } else if kind == 9 {
+        el_out("ObjectPropertyRange(")
+        el_fss_prop(t, first)
+        el_out(" ")
+        el_fss_class(t, (*t).nnext[first as usize])
+    } else if kind == 10 {
+        el_out("ClassAssertion(")
+        el_fss_class(t, first)
+        el_out(" ")
+        el_fss_name(t, (*t).na[(*t).nnext[first as usize] as usize])
+    } else if kind == 11 {
+        el_out("ObjectPropertyAssertion(")
+        el_fss_prop(t, first)
+        let an = (*t).nnext[first as usize]
+        el_out(" ")
+        el_fss_name(t, (*t).na[an as usize])
+        el_out(" ")
+        el_fss_name(t, (*t).na[(*t).nnext[an as usize] as usize])
+    } else if kind == 12 {
+        el_out("SameIndividual(")
+        el_fss_args(t, first, 2)
+    } else if kind == 13 {
+        el_out("DifferentIndividuals(")
+        el_fss_args(t, first, 2)
+    } else if kind == 14 {
+        el_out("Declaration(")
+        let dk = (*t).nkind[first as usize]
+        if dk == 1 {
+            el_out("Class(")
+        } else if dk == 20 {
+            el_out("ObjectProperty(")
+        } else {
+            el_out("NamedIndividual(")
+        }
+        el_fss_name(t, (*t).na[first as usize])
+        el_out(")")
+    } else {
+        el_out("?")
+        return
+    }
+    el_out(")")
+}
+
+// A basic concept of the classifier in Functional-Style Syntax (fresh names
+// print as `_:cK` and are defined by their own `fresh` line).
+fn el_fss_basic(st: *mut ElState, c: i64) with IO, Mut, Panic, Div, Alloc {
+    if c < 0 {
+        el_out("?")
+        return
+    }
+    let k = (*st).ckind[c as usize]
+    if k == 3 {
+        el_out("ObjectOneOf(")
+        el_print_name((*st).cname[c as usize])
+        el_out(")")
+    } else {
+        el_print_concept(st, c)
+    }
+}
+
+fn el_mark_c(st: *mut ElState, c: i64) with Mut, Panic, Div {
+    if c >= 2 && c < 192 && (*st).ckind[c as usize] == 4 {
+        (*st).fm_c[c as usize] = true
+    }
+}
+
+fn el_mark_r(st: *mut ElState, r: i64) with Mut, Panic, Div {
+    if r >= 0 && r < 48 && (*st).rname[r as usize].len == 0 {
+        (*st).fm_r[r as usize] = true
+    }
+}
+
+fn el_close_fresh(st: *mut ElState) with Mut, Panic, Div {
+    var changed = true
+    while changed {
+        changed = false
+        var c: i64 = 2
+        while c < (*st).ccount {
+            if (*st).fm_c[c as usize] && !(*st).fm_cx[c as usize] {
+                (*st).fm_cx[c as usize] = true
+                changed = true
+                let k = (*st).fd_kind[c as usize]
+                if k == 4 {
+                    el_mark_c(st, (*st).fd_a[c as usize])
+                    el_mark_c(st, (*st).fd_b[c as usize])
+                } else if k == 5 {
+                    el_mark_c(st, (*st).fd_a[c as usize])
+                    el_mark_r(st, (*st).fd_r[c as usize])
+                } else if k == 6 || k == 8 {
+                    el_mark_r(st, (*st).fd_r[c as usize])
+                } else if k == 9 {
+                    el_mark_c(st, (*st).fd_a[c as usize])
+                    let r = (*st).fd_r[c as usize]
+                    var g: i64 = 0
+                    while g < (*st).rg_count {
+                        if (*st).rstar[(r * 48 + (*st).rg_r[g as usize]) as usize] {
+                            el_mark_c(st, (*st).rg_c[g as usize])
+                        }
+                        g = g + 1
+                    }
+                }
+            }
+            c = c + 1
+        }
+        var r: i64 = 0
+        while r < (*st).rcount {
+            if (*st).fm_r[r as usize] && !(*st).fm_rx[r as usize] {
+                (*st).fm_rx[r as usize] = true
+                changed = true
+                el_mark_r(st, (*st).rfd_a[r as usize])
+                el_mark_r(st, (*st).rfd_b[r as usize])
+            }
+            r = r + 1
+        }
+    }
+}
+
+fn el_emit_fresh_concept(st: *mut ElState, c: i64) with IO, Mut, Panic, Div, Alloc {
+    let k = (*st).fd_kind[c as usize]
+    el_out("fresh _:c")
+    el_out_int(c)
+    if k == 4 {
+        el_out(" equals ObjectIntersectionOf(")
+        el_fss_basic(st, (*st).fd_a[c as usize])
+        el_out(" ")
+        el_fss_basic(st, (*st).fd_b[c as usize])
+        el_out(")")
+    } else if k == 5 {
+        el_out(" equals ObjectSomeValuesFrom(")
+        el_print_role(st, (*st).fd_r[c as usize])
+        el_out(" ")
+        el_fss_basic(st, (*st).fd_a[c as usize])
+        el_out(")")
+    } else if k == 6 {
+        el_out(" equals ObjectHasValue(")
+        el_print_role(st, (*st).fd_r[c as usize])
+        el_out(" ")
+        el_print_name((*st).cname[(*st).fd_a[c as usize] as usize])
+        el_out(")")
+    } else if k == 8 {
+        el_out(" equals ObjectHasSelf(")
+        el_print_role(st, (*st).fd_r[c as usize])
+        el_out(")")
+    } else if k == 9 {
+        el_out(" below ObjectIntersectionOf(")
+        el_fss_basic(st, (*st).fd_a[c as usize])
+        let r = (*st).fd_r[c as usize]
+        var g: i64 = 0
+        while g < (*st).rg_count {
+            if (*st).rstar[(r * 48 + (*st).rg_r[g as usize]) as usize] {
+                el_out(" ")
+                el_fss_basic(st, (*st).rg_c[g as usize])
+            }
+            g = g + 1
+        }
+        el_out(")")
+    } else {
+        // A fresh name without a recorded definition cannot be certified.
+        (*st).tline_overflow = true
+        el_out(" ?")
+    }
+    el_newline()
+}
+
+fn el_emit_theory(st: *mut ElState) with IO, Mut, Panic, Div, Alloc {
+    el_close_fresh(st)
+    let s = el_src()
+    var o: i64 = 0
+    while o < (*s).count {
+        let t = (*s).tables[o as usize]
+        var any = false
+        var a: i64 = 0
+        while a < t.acount && a < 256 {
+            if (*st).cit[(o * 256 + a) as usize] {
+                any = true
+            }
+            a = a + 1
+        }
+        if any {
+            el_out("ontology ")
+            el_print_name((*s).onto_names[o as usize])
+            el_out(" axioms ")
+            el_out_int(t.acount)
+            el_newline()
+            a = 0
+            while a < t.acount && a < 256 {
+                if (*st).cit[(o * 256 + a) as usize] {
+                    el_out("axiom ")
+                    el_out_int(a + 1)
+                    el_out(" ")
+                    el_fss_axiom(&t, a)
+                    el_newline()
+                }
+                a = a + 1
+            }
+        }
+        o = o + 1
+    }
+    var c: i64 = 2
+    while c < (*st).ccount {
+        if (*st).fm_c[c as usize] {
+            el_emit_fresh_concept(st, c)
+        }
+        c = c + 1
+    }
+    var r: i64 = 0
+    while r < (*st).rcount {
+        if (*st).fm_r[r as usize] {
+            el_out("fresh _:r")
+            el_out_int(r)
+            if (*st).rfd_a[r as usize] >= 0 {
+                el_out(" above ObjectPropertyChain(")
+                el_print_role(st, (*st).rfd_a[r as usize])
+                el_out(" ")
+                el_print_role(st, (*st).rfd_b[r as usize])
+                el_out(")")
+            } else {
+                (*st).tline_overflow = true
+                el_out(" ?")
+            }
+            el_newline()
+        }
+        r = r + 1
+    }
+}
+
 // The derivation of `a ⊑ b` (only after el_decide_admissible answered
 // entailed), one rule application per line, premises first. Written to stdout
 // (SOUNIO_DECIDE_EXPLAIN=1) or collected as lines for the certificate.
@@ -1343,13 +1771,62 @@ pub fn el_derivation_lines(a: Name, b: Name) -> i64 with IO, Mut, Panic, Div, Al
     (*st).line_count = 0
     (*st).line_overflow = false
     (*st).line = empty_name()
+    var z: i64 = 0
+    while z < 4096 {
+        (*st).cit[z as usize] = false
+        z = z + 1
+    }
+    z = 0
+    while z < 192 {
+        (*st).fm_c[z as usize] = false
+        (*st).fm_cx[z as usize] = false
+        z = z + 1
+    }
+    z = 0
+    while z < 48 {
+        (*st).fm_r[z as usize] = false
+        (*st).fm_rx[z as usize] = false
+        z = z + 1
+    }
     EL_SINK = 1
     el_emit_derivation(st, ai, bi)
     EL_SINK = 0
     if (*st).line_overflow {
         return -1
     }
-    (*st).line_count
+    let nlines = (*st).line_count
+    // The theory the derivation was taken in (S3b).
+    (*st).tline_count = 0
+    (*st).tline_overflow = false
+    (*st).line_overflow = false
+    (*st).line = empty_name()
+    EL_SINK = 2
+    el_emit_theory(st)
+    EL_SINK = 0
+    if (*st).line_overflow {
+        (*st).tline_overflow = true
+    }
+    nlines
+}
+
+// The theory lines of the last el_derivation_lines call: their number, or -1
+// if they do not fit (more than 96 lines, or a line over 383 bytes, or a fresh
+// name without a recorded definition). The certificate is refused (E324),
+// never truncated.
+pub fn el_theory_count() -> i64 with Mut, Panic, Div, Alloc {
+    let st = el_state()
+    if st == 0 as *mut ElState || (*st).tline_overflow {
+        return -1
+    }
+    (*st).tline_count
+}
+
+pub fn el_theory_line(i: i64) -> Name with Mut, Panic, Div, Alloc {
+    let st = el_state()
+    if st == 0 as *mut ElState || i < 0 || i >= (*st).tline_count {
+        return empty_name()
+    }
+    (*st).tlines[i as usize]
 }
 
 pub fn el_derivation_line(i: i64) -> Name with Mut, Panic, Div, Alloc {
@@ -1439,6 +1916,16 @@ fn el_newline() with IO, Mut, Panic, Div, Alloc {
         return
     }
     let st = el_state()
+    if EL_SINK == 2 {
+        if (*st).tline_count >= 96 {
+            (*st).tline_overflow = true
+        } else {
+            (*st).tlines[(*st).tline_count as usize] = (*st).line
+            (*st).tline_count = (*st).tline_count + 1
+        }
+        (*st).line = empty_name()
+        return
+    }
     if (*st).line_count >= 48 {
         (*st).line_overflow = true
     } else {
