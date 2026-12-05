@@ -9,7 +9,7 @@ use io::env::{read_env}
 use check::refinement::*
 use check::types::*
 use check::defs::*
-use check::owl_el::{el_ingest_ontology, el_decide_admissible, el_print_derivation, el_explain_enabled, el_derivation_lines, el_derivation_line}
+use check::owl_el::{el_ingest_ontology, el_decide_admissible, el_print_derivation, el_explain_enabled, el_derivation_lines, el_derivation_line, el_theory_count, el_theory_line}
 use check::env::*
 use check::borrow::*
 use check::units::*
@@ -17539,11 +17539,34 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
             print("   = the derivation does not fit the certificate (more than 48 steps, or a step over 383 bytes)\n")
             return true
         }
+        let ntheory = el_theory_count()
+        if ntheory < 0 {
+            checker_report_error_at_inplace(c, e.span, 324, 0, 0, 0)
+            print("   = the ontology theory does not fit the certificate (more than 96 lines, or a line over 383 bytes)\n")
+            return true
+        }
         var acur = e.args
         var aidx: i64 = 0
-        while aidx < 9 {
+        while aidx < 11 {
             match acur {
                 Some(anode) => {
+                    if aidx == 9 {
+                        var tcur = (*anode).head.args
+                        var ti: i64 = 0
+                        while ti < 96 {
+                            match tcur {
+                                Some(tnode) => {
+                                    (*tnode).head.name = el_theory_line(ti)
+                                    tcur = (*tnode).tail
+                                }
+                                None => { ti = 96 }
+                            }
+                            ti = ti + 1
+                        }
+                    }
+                    if aidx == 10 {
+                        (*anode).head.int_val = ntheory
+                    }
                     if aidx == 7 {
                         var lcur = (*anode).head.args
                         var li: i64 = 0
@@ -17563,7 +17586,7 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
                     }
                     acur = (*anode).tail
                 }
-                None => { aidx = 9 }
+                None => { aidx = 11 }
             }
             aidx = aidx + 1
         }
@@ -17601,6 +17624,12 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
 }
 
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if raw_report_enabled() {
+        let raw_call = raw_call_form(e)
+        if raw_call > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 31) {
+            raw_report_site(9030 + raw_call, e.span)
+        }
+    }
     checker_reject_acknowledge_in_decide_inplace(c, e)
     if !checker_check_decide_call_inplace(c, e) {
         return ty_error()
@@ -18743,6 +18772,87 @@ fn checker_unobserved_cast_allowed(src: TypeEntry, dst: TypeEntry, observe: bool
     true
 }
 
+// Raw effect, report mode (ADR draft 2026-12-01, decision 9, R1-1). With
+// SOUNIO_RAW_REPORT=1 the checker prints one RAWSITE line for every site that
+// will require Raw once R2 enforces it, when the enclosing effects do not
+// already include Raw (id 31). Nothing is refused; without the variable the
+// checker's behaviour is unchanged. Codes: 9031 non-pointer -> raw pointer
+// (the literal 0 is exempt), 9032 raw pointer or reference -> integer,
+// 9033 raw pointer -> raw pointer of another pointee, 9034 heap_free,
+// 9035 heap_realloc.
+var RAW_REPORT_CHECKED: i64 = 0
+var RAW_REPORT_ON: i64 = 0
+
+fn raw_report_enabled() -> bool with IO, Mut, Panic, Div {
+    if RAW_REPORT_CHECKED == 0 {
+        RAW_REPORT_CHECKED = 1
+        let flag = read_env("SOUNIO_RAW_REPORT")
+        if str_eq(flag, "1") { RAW_REPORT_ON = 1 }
+    }
+    RAW_REPORT_ON == 1
+}
+
+fn raw_cast_form(src_ty: TypeEntry, target_ty: TypeEntry, operand_is_zero: bool) -> i64 with Mut, Panic, Div {
+    if target_ty.kind == TypeKind::TyRawPtr {
+        if src_ty.kind != TypeKind::TyRawPtr {
+            if operand_is_zero { return 0 }
+            return 1
+        }
+        match src_ty.inner {
+            Some(si) => {
+                match target_ty.inner {
+                    Some(ti) => {
+                        if types_equal(*si, *ti) { return 0 }
+                        return 3
+                    }
+                    None => { return 3 }
+                }
+            }
+            None => { return 3 }
+        }
+    }
+    if (src_ty.kind == TypeKind::TyRawPtr || src_ty.kind == TypeKind::TyRef || src_ty.kind == TypeKind::TyRefMut)
+        && is_integer_type(target_ty) {
+        return 2
+    }
+    0
+}
+
+fn raw_cast_operand_is_zero(e: Expr) -> bool {
+    match e.left {
+        Some(l) => (*l).kind == ExprKind::ExprIntLit && (*l).int_val == 0,
+        None => false
+    }
+}
+
+// 4 heap_free, 5 heap_realloc, 0 any other call.
+fn raw_call_form(e: Expr) -> i64 with Mut, Panic, Div, Alloc {
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent {
+                if name_eq((*callee).name, make_name("heap_free")) { return 4 }
+                if name_eq((*callee).name, make_name("heap_realloc")) { return 5 }
+            }
+            0
+        }
+        None => 0
+    }
+}
+
+fn raw_report_site(code: i64, span: Span) with IO, Mut, Panic, Div, Alloc {
+    print("RAWSITE ")
+    print_int(code)
+    print(" in ")
+    e035_print_noted_module()
+    print("::")
+    e035_print_noted_fn()
+    print(" at ")
+    print_int(span.start)
+    print("..")
+    print_int(span.end)
+    print("\n")
+}
+
 // *mut ExprCast — transcription of check_cast_expr: operand via the spine, target type via
 // the *mut type-lowering, epistemic + unit-dimension checks in place.
 fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -18750,6 +18860,12 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     match e.cast_type {
         Some(ty) => {
             let target_ty = checker_lower_type_expr_mut(c, *ty)
+            if raw_report_enabled() {
+                let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+                if raw_form > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 31) {
+                    raw_report_site(9030 + raw_form, e.span)
+                }
+            }
             if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                 && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id((*c).current_effects, (*c).current_effect_count, 13)) {
                 checker_report_error_at_inplace(c, e.span, 36, 0, 0, 0)
@@ -34533,6 +34649,12 @@ impl Checker {
             Some(_) => return self.check_index_expr(e)
             None => {}
         }
+        if raw_report_enabled() {
+            let raw_call = raw_call_form(e)
+            if raw_call > 0 && !has_effect_id(self.current_effects, self.current_effect_count, 31) {
+                raw_report_site(9030 + raw_call, e.span)
+            }
+        }
         if checker_expr_is_gpu_launch_invocation_call(e) {
             var c_launch = self
             match e.left {
@@ -38145,6 +38267,12 @@ impl Checker {
                 let ty_pair = c.lower_type_expr(*ty)
                 c = ty_pair.0
                 let target_ty = ty_pair.1
+                if raw_report_enabled() {
+                    let raw_form = raw_cast_form(src_ty, target_ty, raw_cast_operand_is_zero(e))
+                    if raw_form > 0 && !has_effect_id(c.current_effects, c.current_effect_count, 31) {
+                        raw_report_site(9030 + raw_form, e.span)
+                    }
+                }
                 if (src_ty.kind == TypeKind::TyUnobserved || target_ty.kind == TypeKind::TyUnobserved)
                     && !checker_unobserved_cast_allowed(src_ty, target_ty, has_effect_id(c.current_effects, c.current_effect_count, 13)) {
                     c = c.report_error_at(e.span, 36, 0, 0, 0)
