@@ -635,6 +635,9 @@ record focused-gate genomics-named-stream "$rc"
 rc=0
 TRUST_GATE_OUT="$out/ontology-trust" bash scripts/stdlib/ontology_trust_gate.sh > "$out/ontology-trust.stdout" 2> "$out/ontology-trust.stderr" || rc=$?
 record focused-gate ontology-trust "$rc"
+rc=0
+INTERVAL_CONTRACT_OUT="$out/interval-contract" timeout 240 bash scripts/stdlib/interval_contract_gate.sh > "$out/interval-contract.gate.stdout" 2> "$out/interval-contract.gate.stderr" || rc=$?
+record focused-gate interval-contract "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.

@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.decisions.adr-019-certified-intervals
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-019-certified-intervals
+-->
+
 # ADR-019: Certified interval arithmetic and separate statistical uncertainty
 
 - Status: accepted design; implementation and qualification in progress
@@ -25,7 +34,8 @@ compiler or library operation is certified.
    without externally visible effects and returns an interval hull in Marco 0.
    It does not invent probabilities or statistical uncertainty for the branches.
 5. Marco 0 includes x86 EVEX scalar/ZMM, RISC-V F/D static rounding and RVV in
-   Spike, and PTX. No EVEX YMM embedded-rounding path. AMD is Marco 0b; Metal,
+   Spike, PTX, and AArch64 per ADR-028 (FPCR.RMode and FPCR.FZ are effects).
+   No EVEX YMM embedded-rounding path. AMD is Marco 0b; Metal,
    AMX and U250 are outside this certified scope.
 
 ## Representation and arithmetic contract
