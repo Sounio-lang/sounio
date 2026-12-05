@@ -22,6 +22,12 @@ inductive Operand where
   | ordinaryProjection (base : Operand)
   | combine (lhs rhs : Operand)
 
+def privateInputs : Operand → List Handle
+  | .parameter | .fresh => []
+  | .privateValue h rest | .ownProjection h rest => h :: privateInputs rest
+  | .ordinaryProjection rest => privateInputs rest
+  | .combine lhs rhs => privateInputs lhs ++ privateInputs rhs
+
 def tainted : Operand → Bool
   | .parameter => true
   | .fresh | .privateValue .. | .ownProjection .. => false
@@ -70,19 +76,21 @@ theorem transport_origin {before after : Handle} (t : Transport before after) :
 inductive Observation where
   | constructed (owner typ ptr len : Nat)
   | transported (before after : Handle)
-  | raw (op : Operand) (handler : Bool) (h : Handle)
+  | raw (op : Operand) (handler : Bool) (addr : Nat) (heap : Nat → Option Handle) (h : Handle)
 
 def observed : Observation → Handle
   | .constructed m t p n => ⟨m, t, .issued, p, n⟩
-  | .transported _ h | .raw _ _ h => h
+  | .transported _ h | .raw _ _ _ _ h => h
 
 def Admitted (history : List Handle) : Observation → Prop
   | .constructed .. => True
   | .transported a b => a ∈ history ∧ Transport a b
-  | .raw op handler h =>
+  | .raw op handler addr heap h =>
       (handler = true → tainted op = false) ∧
       (handler = false → tainted op = false) ∧
-      (tainted op = false → h.origin = .issued)
+      (tainted op = false → heap addr = some h) ∧
+      (∀ address stored, heap address = some stored → stored ∈ history) ∧
+      (∀ input ∈ privateInputs op, input ∈ history)
 
 inductive Trace (initial : List Handle) : List Handle → Prop where
   | start : Trace initial initial
@@ -91,7 +99,8 @@ inductive Trace (initial : List Handle) : List Handle → Prop where
 
 /-- Simultaneous across all owners and types. The measure is trace length.
 The second raw premise supplies the extra entry/call coverage obligation;
-the third is H2 after declassification. -/
+the remaining premises locate the value in a concrete cell and require that
+its content was previously observed. Issuance is obtained from induction. -/
 theorem d1pp_sound {initial history : List Handle}
     (seed : ∀ h ∈ initial, h.origin = .issued) (trace : Trace initial history) :
     ∀ h ∈ history, h.origin = .issued := by
@@ -104,12 +113,25 @@ theorem d1pp_sound {initial history : List Handle}
       cases obs with
       | constructed => rfl
       | transported a b => exact (transport_origin ok.2).symm.trans (ih a ok.1)
-      | raw op handler h =>
-        apply ok.2.2
+      | raw op handler addr heap h =>
+        apply ih h
+        apply ok.2.2.2.1 addr
+        apply ok.2.2.1
         cases handler with
         | true => exact ok.1 rfl
         | false => exact ok.2.1 rfl
     · exact ih h old
+
+/-- Every private value contained inside the operand (even a declassified
+projection) and every live typed heap cell has prior provenance. -/
+theorem operands_and_heap_issued {initial history : List Handle}
+    (seed : ∀ h ∈ initial, h.origin = .issued) (trace : Trace initial history)
+    {op handler addr heap h} (admit : Admitted history (.raw op handler addr heap h)) :
+    (∀ input ∈ privateInputs op, input.origin = .issued) ∧
+    (∀ address stored, heap address = some stored → stored.origin = .issued) := by
+  have previous := d1pp_sound seed trace
+  exact ⟨fun input mem => previous input (admit.2.2.2.2 input mem),
+         fun address stored cell => previous stored (admit.2.2.2.1 address stored cell)⟩
 
 /-- A mutable public payload can break an invariant without changing origin. -/
 theorem public_payload_counterexample :
@@ -164,6 +186,7 @@ theorem additional_pointer_roots :
 
 #print axioms additional_pointer_roots
 #print axioms local_ck_ptr_before_after
+#print axioms operands_and_heap_issued
 #print axioms d1pp_sound
 #print axioms local_cpuBuf
 #print axioms transport_origin
