@@ -1420,12 +1420,78 @@ pub struct OntologyRoleDeclList {
     pub tail: Option<Box<OntologyRoleDeclList> >,
 }
 
+// OWL 2 EL axioms written in OWL 2 Functional-Style Syntax inside an
+// `ontology` block (certified judgement S2). The parser stores them as a flat
+// node table: class expressions, property expressions and individuals are
+// nodes, argument lists are linked through `nnext`, and entity names are
+// interned in `names`. The checker (check/owl_el.sio) normalises the axioms and
+// classifies them with derivations; the table is never interpreted elsewhere.
+//
+// Node kinds (nkind):
+//   1 class name            na = name
+//   2 owl:Thing
+//   3 owl:Nothing
+//   4 ObjectIntersectionOf  na = first operand node (operands linked by nnext)
+//   5 ObjectSomeValuesFrom  na = property name, nb = filler node
+//   6 ObjectHasValue        na = property name, nb = individual name
+//   7 ObjectOneOf           na = individual name (EL: exactly one individual)
+//   8 ObjectHasSelf         na = property name
+//  20 object property name  na = name
+//  21 ObjectPropertyChain   na = first property node (linked by nnext)
+//  22 individual name       na = name
+// Axiom kinds (akind), arguments from afirst linked by nnext:
+//   1 SubClassOf(C D)                 2 EquivalentClasses(C1 .. Cn)
+//   3 DisjointClasses(C1 .. Cn)       4 SubObjectPropertyOf(R|Chain S)
+//   5 EquivalentObjectProperties(R1 .. Rn)
+//   6 TransitiveObjectProperty(R)     7 ReflexiveObjectProperty(R)
+//   8 ObjectPropertyDomain(R C)       9 ObjectPropertyRange(R C)
+//  10 ClassAssertion(C a)            11 ObjectPropertyAssertion(R a b)
+//  12 SameIndividual(a1 .. an)       13 DifferentIndividuals(a1 .. an)
+//  14 Declaration(...)  (kept only so that it is not silently dropped)
+pub struct OwlTable {
+    pub nkind: [i64; 512],
+    pub na: [i64; 512],
+    pub nb: [i64; 512],
+    pub nnext: [i64; 512],
+    pub ncount: i64,
+    pub names: [Name; 96],
+    pub name_count: i64,
+    pub akind: [i64; 256],
+    pub afirst: [i64; 256],
+    pub apos: [i64; 256],
+    pub acount: i64,
+    pub overflow: bool,
+}
+
+pub fn empty_owl_table() -> OwlTable {
+    OwlTable {
+        nkind: [0; 512],
+        na: [-1; 512],
+        nb: [-1; 512],
+        nnext: [-1; 512],
+        ncount: 0,
+        names: [Name { buf: [0; 384], len: 0 }; 96],
+        name_count: 0,
+        akind: [0; 256],
+        afirst: [-1; 256],
+        apos: [-1; 256],
+        acount: 0,
+        overflow: false,
+    }
+}
+
 pub struct OntologyDef {
     pub name: Name,
     pub classes: Option<Box<OntologyClassDeclList> >,
     pub disjoints: Option<Box<OntologyDisjointDeclList> >,
     pub roles: Option<Box<OntologyRoleDeclList> >,
+    pub owl: Option<Box<OwlTable> >,
     pub span: Span,
+}
+
+pub struct OntologyDefList {
+    pub head: Option<Box<OntologyDef> >,
+    pub tail: Option<Box<OntologyDefList> >,
 }
 
 // ============================================================
@@ -1479,6 +1545,14 @@ pub fn name_eq(a: Name, b: Name) -> bool with Mut, Panic, Div {
 
 // `name_eq(a, make_name("lit"))` without building the 384-byte Name, which in a
 // Madaros-compiled compiler takes a handle for the life of the process (#2966).
+// Marker carried in `int_val` by the call node a `decide` block desugars to
+// (`__sounio_decide`). Only the parser sets it; the checker refuses the callee
+// without it (E323), so the kernel cannot be reached around the admissibility
+// check.
+pub fn decide_mark() -> i64 {
+    97764830
+}
+
 pub fn name_eq_lit(a: Name, s: string) -> bool with Mut, Panic, Div {
     let len = str_len(s)
     let n = if len < 384 { len } else { 384 }
@@ -3448,3 +3522,53 @@ pub fn ast_global_rename_in_module(old: Name, m: i64, new_name: Name) with Mut, 
         i = i + 1
     }
 }
+pub fn owl_intern(t: &!OwlTable, n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < (*t).name_count {
+        if name_eq((*t).names[i as usize], n) {
+            return i
+        }
+        i = i + 1
+    }
+    if (*t).name_count >= 96 {
+        (*t).overflow = true
+        return -1
+    }
+    let k = (*t).name_count
+    (*t).names[k as usize] = n
+    (*t).name_count = k + 1
+    k
+}
+
+pub fn owl_node(t: &!OwlTable, kind: i64, a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if (*t).ncount >= 512 {
+        (*t).overflow = true
+        return -1
+    }
+    let k = (*t).ncount
+    (*t).nkind[k as usize] = kind
+    (*t).na[k as usize] = a
+    (*t).nb[k as usize] = b
+    (*t).nnext[k as usize] = -1
+    (*t).ncount = k + 1
+    k
+}
+
+pub fn owl_link(t: &!OwlTable, prev: i64, next: i64) with Mut, Panic, Div {
+    if prev >= 0 && next >= 0 {
+        (*t).nnext[prev as usize] = next
+    }
+}
+
+pub fn owl_add_axiom(t: &!OwlTable, kind: i64, first: i64, pos: i64) with Mut, Panic, Div {
+    if (*t).acount >= 256 {
+        (*t).overflow = true
+        return
+    }
+    let k = (*t).acount
+    (*t).akind[k as usize] = kind
+    (*t).afirst[k as usize] = first
+    (*t).apos[k as usize] = pos
+    (*t).acount = k + 1
+}
+

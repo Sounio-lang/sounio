@@ -1,0 +1,1449 @@
+//! check/owl_el.sio — OWL 2 EL classification with derivations (certified
+//! judgement S2a).
+//!
+//! The `decide` block requires `Item ⊑ Target` in the declared ontology. This
+//! module answers that question for the OWL 2 EL axioms of every `ontology`
+//! block in the program (written in OWL 2 Functional-Style Syntax, plus the
+//! older `class X subclass_of Y` / `disjoint` / `role` keywords, which are
+//! translated into the same axioms) and keeps, for every derived fact, the rule
+//! and the premises that produced it, so the derivation can be printed and,
+//! later, emitted into the judgement certificate.
+//!
+//! Method: normalisation into the EL++ normal forms and saturation with the
+//! completion rules of Baader, Brandt and Lutz, "Pushing the EL Envelope"
+//! (IJCAI 2005), with range restrictions handled as in Baader, Brandt and Lutz,
+//! "Pushing the EL Envelope Further" (OWLED 2008), and local reflexivity
+//! (ObjectHasSelf) by the two Self rules. Fresh concept names introduced by
+//! normalisation are definitional, so the extension is conservative.
+//!
+//! Facts: S(x, d) "x ⊑ d" over basic concepts (named classes, owl:Thing,
+//! owl:Nothing, nominals {a}, fresh names); R(r, x, y) "x ⊑ ∃r.y". Rules:
+//!   0 INIT  S(x, x)                    1 TOP   S(x, owl:Thing)
+//!   2 CR1   S(x,a), a ⊑ b → S(x,b)     3 CR2   S(x,a1), S(x,a2), a1 ⊓ a2 ⊑ b → S(x,b)
+//!   4 CR3   S(x,a), a ⊑ ∃r.b → R(r,x,b)
+//!   5 CR4   R(r,x,y), S(y,a), ∃r.a ⊑ b → S(x,b)
+//!   6 CR5   R(r,x,y), S(y,⊥) → S(x,⊥)
+//!   7 CR6   S(x,{o}), S(y,{o}), x ⇝ y, S(y,d) → S(x,d)
+//!   8 CR10  R(r,x,y), r ⊑ s → R(s,x,y)
+//!   9 CR11  R(r1,x,y), R(r2,y,z), r1 ∘ r2 ⊑ s → R(s,x,z)
+//!  10 SELF1 S(x,a), a ⊑ ∃r.Self → R(r,x,x)
+//!  11 SELF2 R(r,x,x), ∃r.Self ⊑ b → S(x,b)
+//!  12 REFL  r reflexive → R(r,x,x)
+//!
+//! Scope of this slice (stated, not hidden): the object-property part of the
+//! OWL 2 EL profile. Data properties, datatypes and keys are refused by the
+//! parser. The range restriction on property chains is checked syntactically
+//! (a range of the chain's super-property must be a declared range of the last
+//! property of the chain), which is stricter than the profile's entailment
+//! condition and refuses rather than answers.
+
+use parser::ast::*
+use io::env::{read_env}
+
+pub fn el_explain_enabled() -> bool with IO, Mut, Div, Panic {
+    str_eq(read_env("SOUNIO_DECIDE_EXPLAIN"), "1")
+}
+
+pub fn el_maxc() -> i64 { 192 }
+fn el_maxr() -> i64 { 48 }
+fn el_maxn() -> i64 { 768 }
+fn el_maxe() -> i64 { 6144 }
+
+pub struct ElSrc {
+    pub tables: [OwlTable; 16],
+    pub onto_names: [Name; 16],
+    pub legacy_outside: [bool; 16],
+    pub count: i64,
+    pub overflow: bool,
+    pub generation: i64,
+}
+
+var EL_SRC_PTR: i64 = 0
+
+fn el_src() -> *mut ElSrc with Mut, Panic, Div, Alloc {
+    if EL_SRC_PTR == 0 {
+        let s = heap_alloc(2097152) as *mut ElSrc
+        if s == 0 as *mut ElSrc {
+            return s
+        }
+        (*s).count = 0
+        (*s).overflow = false
+        (*s).generation = 1
+        EL_SRC_PTR = s as i64
+    }
+    EL_SRC_PTR as *mut ElSrc
+}
+
+fn el_legacy_class(t: &!OwlTable, n: Name) -> i64 with Mut, Panic, Div {
+    let idx = owl_intern(&!(*t), n)
+    owl_node(&!(*t), 1, idx, -1)
+}
+
+// Record one ontology block. Repeated collection passes see the same block
+// several times; it is recorded once (keyed by the ontology's name). The
+// older keyword declarations are translated into OWL axioms here, so the
+// classifier has one input language.
+pub fn el_ingest_ontology(def: OntologyDef) with Mut, Panic, Div, Alloc {
+    let s = el_src()
+    if s == 0 as *mut ElSrc {
+        return
+    }
+    var i: i64 = 0
+    while i < (*s).count {
+        if name_eq((*s).onto_names[i as usize], def.name) {
+            return
+        }
+        i = i + 1
+    }
+    if (*s).count >= 16 {
+        (*s).overflow = true
+        return
+    }
+    var t = empty_owl_table()
+    match def.owl {
+        Some(b) => { t = (*b) }
+        None => {}
+    }
+    var outside = false
+    var cl = def.classes
+    while true {
+        match cl {
+            Some(node) => {
+                let d = (*node).head
+                let x = el_legacy_class(&!t, d.name)
+                owl_add_axiom(&!t, 14, x, -1)
+                var k: i64 = 0
+                while k < d.superclass_count && k < 8 {
+                    let a = el_legacy_class(&!t, d.name)
+                    let b = el_legacy_class(&!t, d.superclass_names[k as usize])
+                    owl_link(&!t, a, b)
+                    owl_add_axiom(&!t, 1, a, -1)
+                    k = k + 1
+                }
+                cl = (*node).tail
+            }
+            None => break
+        }
+    }
+    var dj = def.disjoints
+    while true {
+        match dj {
+            Some(node) => {
+                let d = (*node).head
+                let a = el_legacy_class(&!t, d.name_a)
+                let b = el_legacy_class(&!t, d.name_b)
+                owl_link(&!t, a, b)
+                owl_add_axiom(&!t, 3, a, -1)
+                dj = (*node).tail
+            }
+            None => break
+        }
+    }
+    var rl = def.roles
+    while true {
+        match rl {
+            Some(node) => {
+                let d = (*node).head
+                let ridx = owl_intern(&!t, d.name)
+                if d.has_domain {
+                    let rn = owl_node(&!t, 20, ridx, -1)
+                    let c = el_legacy_class(&!t, d.domain_name)
+                    owl_link(&!t, rn, c)
+                    owl_add_axiom(&!t, 8, rn, -1)
+                }
+                if d.has_range {
+                    let rn = owl_node(&!t, 20, ridx, -1)
+                    let c = el_legacy_class(&!t, d.range_name)
+                    owl_link(&!t, rn, c)
+                    owl_add_axiom(&!t, 9, rn, -1)
+                }
+                if d.is_transitive {
+                    let rn = owl_node(&!t, 20, ridx, -1)
+                    owl_add_axiom(&!t, 6, rn, -1)
+                }
+                if d.has_inverse || d.is_functional || d.is_symmetric {
+                    outside = true
+                }
+                rl = (*node).tail
+            }
+            None => break
+        }
+    }
+    let k = (*s).count
+    (*s).tables[k as usize] = t
+    (*s).onto_names[k as usize] = def.name
+    (*s).legacy_outside[k as usize] = outside || t.overflow
+    (*s).count = k + 1
+    (*s).generation = (*s).generation + 1
+}
+
+// ── Classifier state ─────────────────────────────────────────────────────
+
+pub struct ElState {
+    pub ckind: [i64; 192],
+    pub cname: [Name; 192],
+    pub ccount: i64,
+    pub rname: [Name; 48],
+    pub rrefl: [bool; 48],
+    pub rrefl_src: [i64; 48],
+    pub rcount: i64,
+    pub rs_a: [i64; 128],
+    pub rs_b: [i64; 128],
+    pub rs_src: [i64; 128],
+    pub rs_count: i64,
+    pub ch_a: [i64; 64],
+    pub ch_b: [i64; 64],
+    pub ch_s: [i64; 64],
+    pub ch_src: [i64; 64],
+    pub ch_count: i64,
+    pub rg_r: [i64; 64],
+    pub rg_c: [i64; 64],
+    pub rg_src: [i64; 64],
+    pub rg_count: i64,
+    pub rstar: [bool; 2304],
+    // normalised concept axioms: kind 1 a⊑b, 2 a1⊓a2⊑b, 3 a⊑∃r.b, 4 ∃r.a⊑b,
+    // 5 a⊑∃r.Self, 6 ∃r.Self⊑b
+    pub nk: [i64; 768],
+    pub n1: [i64; 768],
+    pub n2: [i64; 768],
+    pub nr: [i64; 768],
+    pub n3: [i64; 768],
+    pub nsrc: [i64; 768],
+    pub ncount: i64,
+    pub sm: [bool; 36864],
+    pub sj_rule: [i64; 36864],
+    pub sj_p1: [i64; 36864],
+    pub sj_p2: [i64; 36864],
+    pub sj_p3: [i64; 36864],
+    pub sj_ax: [i64; 36864],
+    pub em: [bool; 1769472],
+    pub er: [i64; 6144],
+    pub ex: [i64; 6144],
+    pub ey: [i64; 6144],
+    pub ej_rule: [i64; 6144],
+    pub ej_p1: [i64; 6144],
+    pub ej_p2: [i64; 6144],
+    pub ej_ax: [i64; 6144],
+    pub ecount: i64,
+    pub reach: [bool; 36864],
+    pub visited: [bool; 43008],
+    pub src_onto: [i64; 1024],
+    pub src_ax: [i64; 1024],
+    pub src_kind: [i64; 1024],
+    pub src_count: i64,
+    pub fresh_count: i64,
+    pub fail: i64,
+    pub classified_gen: i64,
+    pub step_no: i64,
+    pub line: Name,
+    pub lines: [Name; 48],
+    pub line_count: i64,
+    pub line_overflow: bool,
+}
+
+var EL_STATE_PTR: i64 = 0
+
+fn el_state() -> *mut ElState with Mut, Panic, Div, Alloc {
+    if EL_STATE_PTR == 0 {
+        let st = heap_alloc(33554432) as *mut ElState
+        if st == 0 as *mut ElState {
+            return st
+        }
+        (*st).classified_gen = 0
+        EL_STATE_PTR = st as i64
+    }
+    EL_STATE_PTR as *mut ElState
+}
+
+fn el_fail(st: *mut ElState, why: i64) with Mut, Panic, Div {
+    if (*st).fail == 0 {
+        (*st).fail = why
+    }
+}
+
+fn el_new_concept(st: *mut ElState, kind: i64, n: Name) -> i64 with Mut, Panic, Div {
+    if (*st).ccount >= 192 {
+        el_fail(st, 1)
+        return 0
+    }
+    let c = (*st).ccount
+    (*st).ckind[c as usize] = kind
+    (*st).cname[c as usize] = n
+    (*st).ccount = c + 1
+    c
+}
+
+fn el_named(st: *mut ElState, kind: i64, n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 2
+    while i < (*st).ccount {
+        if (*st).ckind[i as usize] == kind && name_eq((*st).cname[i as usize], n) {
+            return i
+        }
+        i = i + 1
+    }
+    el_new_concept(st, kind, n)
+}
+
+fn el_fresh(st: *mut ElState) -> i64 with Mut, Panic, Div {
+    (*st).fresh_count = (*st).fresh_count + 1
+    var n = empty_name()
+    n.len = 0
+    let c = el_new_concept(st, 4, n)
+    c
+}
+
+fn el_role(st: *mut ElState, n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < (*st).rcount {
+        if name_eq((*st).rname[i as usize], n) {
+            return i
+        }
+        i = i + 1
+    }
+    if (*st).rcount >= 48 {
+        el_fail(st, 1)
+        return 0
+    }
+    let r = (*st).rcount
+    (*st).rname[r as usize] = n
+    (*st).rrefl[r as usize] = false
+    (*st).rrefl_src[r as usize] = -1
+    (*st).rcount = r + 1
+    r
+}
+
+fn el_fresh_role(st: *mut ElState) -> i64 with Mut, Panic, Div {
+    if (*st).rcount >= 48 {
+        el_fail(st, 1)
+        return 0
+    }
+    let r = (*st).rcount
+    (*st).rname[r as usize] = empty_name()
+    (*st).rrefl[r as usize] = false
+    (*st).rrefl_src[r as usize] = -1
+    (*st).rcount = r + 1
+    r
+}
+
+fn el_ax(st: *mut ElState, kind: i64, a1: i64, a2: i64, r: i64, b: i64, src: i64) with Mut, Panic, Div {
+    if (*st).ncount >= 768 {
+        el_fail(st, 1)
+        return
+    }
+    let k = (*st).ncount
+    (*st).nk[k as usize] = kind
+    (*st).n1[k as usize] = a1
+    (*st).n2[k as usize] = a2
+    (*st).nr[k as usize] = r
+    (*st).n3[k as usize] = b
+    (*st).nsrc[k as usize] = src
+    (*st).ncount = k + 1
+}
+
+// Normalise a class expression node into a basic concept, adding the
+// definitional axioms of any fresh name it needs.
+fn el_expr(st: *mut ElState, t: &OwlTable, n: i64, src: i64) -> i64 with Mut, Panic, Div {
+    if n < 0 || n >= (*t).ncount {
+        el_fail(st, 2)
+        return 0
+    }
+    let k = (*t).nkind[n as usize]
+    if k == 1 {
+        return el_named(st, 2, (*t).names[(*t).na[n as usize] as usize])
+    }
+    if k == 2 {
+        return 0
+    }
+    if k == 3 {
+        return 1
+    }
+    if k == 7 {
+        return el_named(st, 3, (*t).names[(*t).na[n as usize] as usize])
+    }
+    if k == 4 {
+        let x = el_fresh(st)
+        var cur = (*t).na[n as usize]
+        var acc: i64 = -1
+        while cur >= 0 {
+            let ci = el_expr(st, t, cur, src)
+            el_ax(st, 1, x, -1, -1, ci, src)
+            let nxt = (*t).nnext[cur as usize]
+            if acc < 0 {
+                acc = ci
+            } else if nxt < 0 {
+                el_ax(st, 2, acc, ci, -1, x, src)
+            } else {
+                let y = el_fresh(st)
+                el_ax(st, 2, acc, ci, -1, y, src)
+                acc = y
+            }
+            cur = nxt
+        }
+        return x
+    }
+    if k == 5 || k == 6 {
+        let r = el_role(st, (*t).names[(*t).na[n as usize] as usize])
+        var filler: i64 = 0
+        if k == 5 {
+            filler = el_expr(st, t, (*t).nb[n as usize], src)
+        } else {
+            filler = el_named(st, 3, (*t).names[(*t).nb[n as usize] as usize])
+        }
+        let x = el_fresh(st)
+        el_ax(st, 3, x, -1, r, filler, src)
+        el_ax(st, 4, filler, -1, r, x, src)
+        return x
+    }
+    if k == 8 {
+        let r = el_role(st, (*t).names[(*t).na[n as usize] as usize])
+        let x = el_fresh(st)
+        el_ax(st, 5, x, -1, r, -1, src)
+        el_ax(st, 6, -1, -1, r, x, src)
+        return x
+    }
+    el_fail(st, 2)
+    0
+}
+
+fn el_role_node(st: *mut ElState, t: &OwlTable, n: i64) -> i64 with Mut, Panic, Div {
+    if n < 0 || (*t).nkind[n as usize] != 20 {
+        el_fail(st, 2)
+        return 0
+    }
+    el_role(st, (*t).names[(*t).na[n as usize] as usize])
+}
+
+fn el_src_label(st: *mut ElState, onto: i64, ax: i64, kind: i64) -> i64 with Mut, Panic, Div {
+    if (*st).src_count >= 1024 {
+        el_fail(st, 1)
+        return -1
+    }
+    let k = (*st).src_count
+    (*st).src_onto[k as usize] = onto
+    (*st).src_ax[k as usize] = ax
+    (*st).src_kind[k as usize] = kind
+    (*st).src_count = k + 1
+    k
+}
+
+fn el_add_axiom(st: *mut ElState, t: &OwlTable, onto: i64, ax: i64) with Mut, Panic, Div {
+    let kind = (*t).akind[ax as usize]
+    let first = (*t).afirst[ax as usize]
+    let src = el_src_label(st, onto, ax, kind)
+    if kind == 1 {
+        let a = el_expr(st, t, first, src)
+        let b = el_expr(st, t, (*t).nnext[first as usize], src)
+        el_ax(st, 1, a, -1, -1, b, src)
+        return
+    }
+    if kind == 2 || kind == 3 || kind == 12 || kind == 13 {
+        var ids: [i64; 32] = [0; 32]
+        var n: i64 = 0
+        var cur = first
+        while cur >= 0 {
+            if n >= 32 {
+                el_fail(st, 1)
+                return
+            }
+            if kind == 12 || kind == 13 {
+                ids[n as usize] = el_named(st, 3, (*t).names[(*t).na[cur as usize] as usize])
+            } else {
+                ids[n as usize] = el_expr(st, t, cur, src)
+            }
+            n = n + 1
+            cur = (*t).nnext[cur as usize]
+        }
+        if kind == 2 || kind == 12 {
+            var i: i64 = 0
+            while i < n {
+                let j = (i + 1) % n
+                el_ax(st, 1, ids[i as usize], -1, -1, ids[j as usize], src)
+                i = i + 1
+            }
+        } else {
+            var i: i64 = 0
+            while i < n {
+                var j = i + 1
+                while j < n {
+                    el_ax(st, 2, ids[i as usize], ids[j as usize], -1, 1, src)
+                    j = j + 1
+                }
+                i = i + 1
+            }
+        }
+        return
+    }
+    if kind == 4 {
+        let sup = el_role_node(st, t, (*t).nnext[first as usize])
+        if (*t).nkind[first as usize] == 20 {
+            let sub = el_role_node(st, t, first)
+            el_role_sub(st, sub, sup, src)
+            return
+        }
+        // ObjectPropertyChain(r1 .. rn) ⊑ s, binarised with fresh roles
+        var cur = (*t).na[first as usize]
+        var acc = el_role_node(st, t, cur)
+        cur = (*t).nnext[cur as usize]
+        while cur >= 0 {
+            let ri = el_role_node(st, t, cur)
+            let nxt = (*t).nnext[cur as usize]
+            var target = sup
+            if nxt >= 0 {
+                target = el_fresh_role(st)
+            }
+            el_chain(st, acc, ri, target, src)
+            acc = target
+            cur = nxt
+        }
+        return
+    }
+    if kind == 5 {
+        // r1 ⊑ r2 ⊑ … ⊑ rn ⊑ r1, over the whole argument list (no fixed-size
+        // buffer: a buffer that stopped early would drop roles in silence).
+        let r0 = el_role_node(st, t, first)
+        var prev = r0
+        var cur = (*t).nnext[first as usize]
+        while cur >= 0 {
+            let ri = el_role_node(st, t, cur)
+            el_role_sub(st, prev, ri, src)
+            prev = ri
+            cur = (*t).nnext[cur as usize]
+        }
+        el_role_sub(st, prev, r0, src)
+        return
+    }
+    if kind == 6 {
+        let r = el_role_node(st, t, first)
+        el_chain(st, r, r, r, src)
+        return
+    }
+    if kind == 7 {
+        let r = el_role_node(st, t, first)
+        (*st).rrefl[r as usize] = true
+        (*st).rrefl_src[r as usize] = src
+        return
+    }
+    if kind == 8 {
+        let r = el_role_node(st, t, first)
+        let c = el_expr(st, t, (*t).nnext[first as usize], src)
+        el_ax(st, 4, 0, -1, r, c, src)
+        return
+    }
+    if kind == 9 {
+        let r = el_role_node(st, t, first)
+        let c = el_expr(st, t, (*t).nnext[first as usize], src)
+        if (*st).rg_count >= 64 {
+            el_fail(st, 1)
+            return
+        }
+        let k = (*st).rg_count
+        (*st).rg_r[k as usize] = r
+        (*st).rg_c[k as usize] = c
+        (*st).rg_src[k as usize] = src
+        (*st).rg_count = k + 1
+        return
+    }
+    if kind == 10 {
+        let c = el_expr(st, t, first, src)
+        let a = el_named(st, 3, (*t).names[(*t).na[(*t).nnext[first as usize] as usize] as usize])
+        el_ax(st, 1, a, -1, -1, c, src)
+        return
+    }
+    if kind == 11 {
+        let r = el_role_node(st, t, first)
+        let an = (*t).nnext[first as usize]
+        let bn = (*t).nnext[an as usize]
+        let a = el_named(st, 3, (*t).names[(*t).na[an as usize] as usize])
+        let b = el_named(st, 3, (*t).names[(*t).na[bn as usize] as usize])
+        el_ax(st, 3, a, -1, r, b, src)
+        return
+    }
+    if kind == 14 {
+        let dk = (*t).nkind[first as usize]
+        let nm = (*t).names[(*t).na[first as usize] as usize]
+        if dk == 1 {
+            el_named(st, 2, nm)
+        } else if dk == 20 {
+            el_role(st, nm)
+        } else {
+            el_named(st, 3, nm)
+        }
+        return
+    }
+    el_fail(st, 2)
+}
+
+fn el_role_sub(st: *mut ElState, r: i64, s: i64, src: i64) with Mut, Panic, Div {
+    if (*st).rs_count >= 128 {
+        el_fail(st, 1)
+        return
+    }
+    let k = (*st).rs_count
+    (*st).rs_a[k as usize] = r
+    (*st).rs_b[k as usize] = s
+    (*st).rs_src[k as usize] = src
+    (*st).rs_count = k + 1
+}
+
+fn el_chain(st: *mut ElState, a: i64, b: i64, s: i64, src: i64) with Mut, Panic, Div {
+    if (*st).ch_count >= 64 {
+        el_fail(st, 1)
+        return
+    }
+    let k = (*st).ch_count
+    (*st).ch_a[k as usize] = a
+    (*st).ch_b[k as usize] = b
+    (*st).ch_s[k as usize] = s
+    (*st).ch_src[k as usize] = src
+    (*st).ch_count = k + 1
+}
+
+fn el_role_closure(st: *mut ElState) with Mut, Panic, Div {
+    let nrl = (*st).rcount
+    var i: i64 = 0
+    while i < 2304 {
+        (*st).rstar[i as usize] = false
+        i = i + 1
+    }
+    var r: i64 = 0
+    while r < nrl {
+        (*st).rstar[(r * 48 + r) as usize] = true
+        r = r + 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var k: i64 = 0
+        while k < (*st).rs_count {
+            let a = (*st).rs_a[k as usize]
+            let b = (*st).rs_b[k as usize]
+            var x: i64 = 0
+            while x < nrl {
+                if (*st).rstar[(x * 48 + a) as usize] && !(*st).rstar[(x * 48 + b) as usize] {
+                    (*st).rstar[(x * 48 + b) as usize] = true
+                    changed = true
+                }
+                x = x + 1
+            }
+            k = k + 1
+        }
+    }
+}
+
+// Ranges (BBL 2008): every a ⊑ ∃r.b gets the filler b ⊓ ranges(r↑) through a
+// fresh name; reflexive and Self edges put the ranges on the concept itself.
+fn el_apply_ranges(st: *mut ElState) with Mut, Panic, Div {
+    if (*st).rg_count == 0 {
+        return
+    }
+    let n0 = (*st).ncount
+    var k: i64 = 0
+    while k < n0 {
+        let kind = (*st).nk[k as usize]
+        if kind == 3 || kind == 5 {
+            let r = (*st).nr[k as usize]
+            var x: i64 = -1
+            var g: i64 = 0
+            while g < (*st).rg_count {
+                let s = (*st).rg_r[g as usize]
+                if (*st).rstar[(r * 48 + s) as usize] {
+                    let c = (*st).rg_c[g as usize]
+                    if kind == 5 {
+                        el_ax(st, 1, (*st).n1[k as usize], -1, -1, c, (*st).rg_src[g as usize])
+                    } else {
+                        if x < 0 {
+                            x = el_fresh(st)
+                            el_ax(st, 1, x, -1, -1, (*st).n3[k as usize], (*st).nsrc[k as usize])
+                        }
+                        el_ax(st, 1, x, -1, -1, c, (*st).rg_src[g as usize])
+                    }
+                }
+                g = g + 1
+            }
+            if x >= 0 {
+                (*st).n3[k as usize] = x
+            }
+        }
+        k = k + 1
+    }
+    var r: i64 = 0
+    while r < (*st).rcount {
+        if (*st).rrefl[r as usize] {
+            var g: i64 = 0
+            while g < (*st).rg_count {
+                if (*st).rstar[(r * 48 + (*st).rg_r[g as usize]) as usize] {
+                    el_ax(st, 1, 0, -1, -1, (*st).rg_c[g as usize], (*st).rg_src[g as usize])
+                }
+                g = g + 1
+            }
+        }
+        r = r + 1
+    }
+    // OWL 2 EL range restriction on chains, checked syntactically.
+    var c: i64 = 0
+    while c < (*st).ch_count {
+        let s = (*st).ch_s[c as usize]
+        let last = (*st).ch_b[c as usize]
+        var g: i64 = 0
+        while g < (*st).rg_count {
+            if (*st).rstar[(s * 48 + (*st).rg_r[g as usize]) as usize] {
+                var ok = false
+                var h: i64 = 0
+                while h < (*st).rg_count {
+                    if (*st).rg_c[h as usize] == (*st).rg_c[g as usize] && (*st).rstar[(last * 48 + (*st).rg_r[h as usize]) as usize] {
+                        ok = true
+                    }
+                    h = h + 1
+                }
+                if !ok {
+                    el_fail(st, 3)
+                }
+            }
+            g = g + 1
+        }
+        c = c + 1
+    }
+}
+
+fn el_sid(x: i64, d: i64) -> i64 {
+    x * 192 + d
+}
+
+fn el_has_s(st: *mut ElState, x: i64, d: i64) -> bool with Mut, Panic, Div {
+    (*st).sm[(x * 192 + d) as usize]
+}
+
+fn el_add_s(st: *mut ElState, x: i64, d: i64, rule: i64, p1: i64, p2: i64, p3: i64, ax: i64) -> bool with Mut, Panic, Div {
+    let i = x * 192 + d
+    if (*st).sm[i as usize] {
+        return false
+    }
+    (*st).sm[i as usize] = true
+    (*st).sj_rule[i as usize] = rule
+    (*st).sj_p1[i as usize] = p1
+    (*st).sj_p2[i as usize] = p2
+    (*st).sj_p3[i as usize] = p3
+    (*st).sj_ax[i as usize] = ax
+    true
+}
+
+fn el_has_e(st: *mut ElState, r: i64, x: i64, y: i64) -> bool with Mut, Panic, Div {
+    (*st).em[((r * 192 + x) * 192 + y) as usize]
+}
+
+fn el_add_e(st: *mut ElState, r: i64, x: i64, y: i64, rule: i64, p1: i64, p2: i64, ax: i64) -> bool with Mut, Panic, Div {
+    let i = (r * 192 + x) * 192 + y
+    if (*st).em[i as usize] {
+        return false
+    }
+    if (*st).ecount >= 6144 {
+        el_fail(st, 1)
+        return false
+    }
+    (*st).em[i as usize] = true
+    let e = (*st).ecount
+    (*st).er[e as usize] = r
+    (*st).ex[e as usize] = x
+    (*st).ey[e as usize] = y
+    (*st).ej_rule[e as usize] = rule
+    (*st).ej_p1[e as usize] = p1
+    (*st).ej_p2[e as usize] = p2
+    (*st).ej_ax[e as usize] = ax
+    (*st).ecount = e + 1
+    true
+}
+
+fn el_efid(e: i64) -> i64 {
+    36864 + e
+}
+
+fn el_compute_reach(st: *mut ElState) with Mut, Panic, Div {
+    let nc = (*st).ccount
+    var i: i64 = 0
+    while i < 36864 {
+        (*st).reach[i as usize] = false
+        i = i + 1
+    }
+    var x: i64 = 0
+    while x < nc {
+        (*st).reach[(x * 192 + x) as usize] = true
+        x = x + 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var e: i64 = 0
+        while e < (*st).ecount {
+            let a = (*st).ex[e as usize]
+            let b = (*st).ey[e as usize]
+            var s: i64 = 0
+            while s < nc {
+                if (*st).reach[(s * 192 + a) as usize] && !(*st).reach[(s * 192 + b) as usize] {
+                    (*st).reach[(s * 192 + b) as usize] = true
+                    changed = true
+                }
+                s = s + 1
+            }
+            e = e + 1
+        }
+    }
+}
+
+// x ⇝ y: y is reachable from x, or from some nominal (BBL 2005, CR6).
+fn el_leadsto(st: *mut ElState, x: i64, y: i64) -> bool with Mut, Panic, Div {
+    if (*st).reach[(x * 192 + y) as usize] {
+        return true
+    }
+    var o: i64 = 2
+    while o < (*st).ccount {
+        if (*st).ckind[o as usize] == 3 && (*st).reach[(o * 192 + y) as usize] {
+            return true
+        }
+        o = o + 1
+    }
+    false
+}
+
+fn el_saturate(st: *mut ElState) with Mut, Panic, Div {
+    let nc = (*st).ccount
+    var x: i64 = 0
+    while x < nc {
+        el_add_s(st, x, x, 0, -1, -1, -1, -1)
+        el_add_s(st, x, 0, 1, -1, -1, -1, -1)
+        x = x + 1
+    }
+    var changed = true
+    var passes: i64 = 0
+    while changed && (*st).fail == 0 {
+        changed = false
+        passes = passes + 1
+        if passes > 100000 {
+            el_fail(st, 1)
+            return
+        }
+        var k: i64 = 0
+        while k < (*st).ncount {
+            let kind = (*st).nk[k as usize]
+            let a = (*st).n1[k as usize]
+            let b = (*st).n3[k as usize]
+            let r = (*st).nr[k as usize]
+            var y: i64 = 0
+            while y < nc {
+                if kind == 1 {
+                    if el_has_s(st, y, a) && !el_has_s(st, y, b) {
+                        el_add_s(st, y, b, 2, el_sid(y, a), -1, -1, k)
+                        changed = true
+                    }
+                } else if kind == 2 {
+                    let a2 = (*st).n2[k as usize]
+                    if el_has_s(st, y, a) && el_has_s(st, y, a2) && !el_has_s(st, y, b) {
+                        el_add_s(st, y, b, 3, el_sid(y, a), el_sid(y, a2), -1, k)
+                        changed = true
+                    }
+                } else if kind == 3 {
+                    if el_has_s(st, y, a) && !el_has_e(st, r, y, b) {
+                        if el_add_e(st, r, y, b, 4, el_sid(y, a), -1, k) {
+                            changed = true
+                        }
+                    }
+                } else if kind == 5 {
+                    if el_has_s(st, y, a) && !el_has_e(st, r, y, y) {
+                        if el_add_e(st, r, y, y, 10, el_sid(y, a), -1, k) {
+                            changed = true
+                        }
+                    }
+                }
+                y = y + 1
+            }
+            k = k + 1
+        }
+        var e: i64 = 0
+        while e < (*st).ecount {
+            let r = (*st).er[e as usize]
+            let ex = (*st).ex[e as usize]
+            let ey = (*st).ey[e as usize]
+            var k2: i64 = 0
+            while k2 < (*st).ncount {
+                if (*st).nr[k2 as usize] == r {
+                    let kind = (*st).nk[k2 as usize]
+                    let b = (*st).n3[k2 as usize]
+                    if kind == 4 {
+                        let a = (*st).n1[k2 as usize]
+                        if el_has_s(st, ey, a) && !el_has_s(st, ex, b) {
+                            el_add_s(st, ex, b, 5, el_efid(e), el_sid(ey, a), -1, k2)
+                            changed = true
+                        }
+                    } else if kind == 6 && ex == ey {
+                        if !el_has_s(st, ex, b) {
+                            el_add_s(st, ex, b, 11, el_efid(e), -1, -1, k2)
+                            changed = true
+                        }
+                    }
+                }
+                k2 = k2 + 1
+            }
+            if el_has_s(st, ey, 1) && !el_has_s(st, ex, 1) {
+                el_add_s(st, ex, 1, 6, el_efid(e), el_sid(ey, 1), -1, -1)
+                changed = true
+            }
+            var i: i64 = 0
+            while i < (*st).rs_count {
+                if (*st).rs_a[i as usize] == r {
+                    if el_add_e(st, (*st).rs_b[i as usize], ex, ey, 8, el_efid(e), -1, i) {
+                        changed = true
+                    }
+                }
+                i = i + 1
+            }
+            var c: i64 = 0
+            while c < (*st).ch_count {
+                if (*st).ch_a[c as usize] == r {
+                    let r2 = (*st).ch_b[c as usize]
+                    let s = (*st).ch_s[c as usize]
+                    var e2: i64 = 0
+                    while e2 < (*st).ecount {
+                        if (*st).er[e2 as usize] == r2 && (*st).ex[e2 as usize] == ey {
+                            if el_add_e(st, s, ex, (*st).ey[e2 as usize], 9, el_efid(e), el_efid(e2), c) {
+                                changed = true
+                            }
+                        }
+                        e2 = e2 + 1
+                    }
+                }
+                c = c + 1
+            }
+            e = e + 1
+        }
+        var r: i64 = 0
+        while r < (*st).rcount {
+            if (*st).rrefl[r as usize] {
+                var y: i64 = 0
+                while y < nc {
+                    if el_add_e(st, r, y, y, 12, -1, -1, r) {
+                        changed = true
+                    }
+                    y = y + 1
+                }
+            }
+            r = r + 1
+        }
+        // CR6 (nominals)
+        var has_nominal = false
+        var o: i64 = 2
+        while o < nc {
+            if (*st).ckind[o as usize] == 3 {
+                has_nominal = true
+            }
+            o = o + 1
+        }
+        if has_nominal {
+            el_compute_reach(st)
+            o = 2
+            while o < nc {
+                if (*st).ckind[o as usize] == 3 {
+                    var x1: i64 = 0
+                    while x1 < nc {
+                        if el_has_s(st, x1, o) {
+                            var y1: i64 = 0
+                            while y1 < nc {
+                                if y1 != x1 && el_has_s(st, y1, o) && el_leadsto(st, x1, y1) {
+                                    var d: i64 = 0
+                                    while d < nc {
+                                        if el_has_s(st, y1, d) && !el_has_s(st, x1, d) {
+                                            el_add_s(st, x1, d, 7, el_sid(y1, d), el_sid(x1, o), el_sid(y1, o), -1)
+                                            changed = true
+                                        }
+                                        d = d + 1
+                                    }
+                                }
+                                y1 = y1 + 1
+                            }
+                        }
+                        x1 = x1 + 1
+                    }
+                }
+                o = o + 1
+            }
+        }
+    }
+}
+
+fn el_reset(st: *mut ElState) with Mut, Panic, Div {
+    (*st).ccount = 0
+    (*st).rcount = 0
+    (*st).rs_count = 0
+    (*st).ch_count = 0
+    (*st).rg_count = 0
+    (*st).ncount = 0
+    (*st).ecount = 0
+    (*st).src_count = 0
+    (*st).fresh_count = 0
+    (*st).fail = 0
+    var top = empty_name()
+    el_new_concept(st, 0, top)
+    el_new_concept(st, 1, top)
+}
+
+fn el_clear_matrices(st: *mut ElState) with Mut, Panic, Div {
+    let nc = (*st).ccount
+    var i: i64 = 0
+    while i < nc * 192 {
+        (*st).sm[i as usize] = false
+        i = i + 1
+    }
+    let nrl = (*st).rcount
+    i = 0
+    while i < nrl * 192 * 192 {
+        (*st).em[i as usize] = false
+        i = i + 1
+    }
+}
+
+// Classify every ingested ontology (once per set of ontologies).
+fn el_classify() -> *mut ElState with Mut, Panic, Div, Alloc {
+    let s = el_src()
+    let st = el_state()
+    if s == 0 as *mut ElSrc || st == 0 as *mut ElState {
+        return st
+    }
+    if (*st).classified_gen == (*s).generation {
+        return st
+    }
+    el_reset(st)
+    if (*s).overflow {
+        el_fail(st, 1)
+    }
+    var o: i64 = 0
+    while o < (*s).count {
+        if (*s).legacy_outside[o as usize] {
+            el_fail(st, 2)
+        }
+        let t = (*s).tables[o as usize]
+        var a: i64 = 0
+        while a < t.acount {
+            el_add_axiom(st, &t, o, a)
+            a = a + 1
+        }
+        o = o + 1
+    }
+    el_role_closure(st)
+    el_apply_ranges(st)
+    el_clear_matrices(st)
+    if (*st).fail == 0 {
+        el_saturate(st)
+    }
+    (*st).classified_gen = (*s).generation
+    st
+}
+
+// Verdicts of el_decide_admissible.
+pub fn el_v_entailed() -> i64 { 1 }
+pub fn el_v_not_entailed() -> i64 { 0 }
+pub fn el_v_unsat_item() -> i64 { 2 }
+pub fn el_v_inconsistent() -> i64 { 3 }
+pub fn el_v_unknown_class() -> i64 { 4 }
+pub fn el_v_capacity() -> i64 { 5 }
+pub fn el_v_outside() -> i64 { 6 }
+pub fn el_v_range_chain() -> i64 { 7 }
+
+fn el_find_class(st: *mut ElState, n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 2
+    while i < (*st).ccount {
+        if (*st).ckind[i as usize] == 2 && name_eq((*st).cname[i as usize], n) {
+            return i
+        }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn el_decide_admissible(a: Name, b: Name) -> i64 with Mut, Panic, Div, Alloc {
+    let st = el_classify()
+    if st == 0 as *mut ElState {
+        return el_v_capacity()
+    }
+    if (*st).fail == 1 {
+        return el_v_capacity()
+    }
+    if (*st).fail == 2 {
+        return el_v_outside()
+    }
+    if (*st).fail == 3 {
+        return el_v_range_chain()
+    }
+    let ai = el_find_class(st, a)
+    let bi = el_find_class(st, b)
+    if ai < 0 || bi < 0 {
+        return el_v_unknown_class()
+    }
+    if el_has_s(st, 0, 1) {
+        return el_v_inconsistent()
+    }
+    var o: i64 = 2
+    while o < (*st).ccount {
+        if (*st).ckind[o as usize] == 3 && el_has_s(st, o, 1) {
+            return el_v_inconsistent()
+        }
+        o = o + 1
+    }
+    if el_has_s(st, ai, 1) {
+        return el_v_unsat_item()
+    }
+    if el_has_s(st, ai, bi) {
+        return el_v_entailed()
+    }
+    el_v_not_entailed()
+}
+
+// ── Printing ─────────────────────────────────────────────────────────────
+
+fn el_print_name(n: Name) with IO, Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < n.len && i < 384 {
+        el_out_char(n.buf[i as usize] as i64)
+        i = i + 1
+    }
+}
+
+fn el_print_concept(st: *mut ElState, c: i64) with IO, Mut, Panic, Div, Alloc {
+    if c < 0 {
+        el_out("?")
+        return
+    }
+    let k = (*st).ckind[c as usize]
+    if k == 0 {
+        el_out("owl:Thing")
+    } else if k == 1 {
+        el_out("owl:Nothing")
+    } else if k == 2 {
+        el_print_name((*st).cname[c as usize])
+    } else if k == 3 {
+        el_out("{")
+        el_print_name((*st).cname[c as usize])
+        el_out("}")
+    } else {
+        el_out("_:c")
+        el_out_int(c)
+    }
+}
+
+fn el_print_role(st: *mut ElState, r: i64) with IO, Mut, Panic, Div, Alloc {
+    if r < 0 {
+        el_out("?")
+        return
+    }
+    if (*st).rname[r as usize].len == 0 {
+        el_out("_:r")
+        el_out_int(r)
+    } else {
+        el_print_name((*st).rname[r as usize])
+    }
+}
+
+fn el_rule_name(rule: i64) -> string {
+    if rule == 0 { return "INIT" }
+    if rule == 1 { return "TOP" }
+    if rule == 2 { return "CR1" }
+    if rule == 3 { return "CR2" }
+    if rule == 4 { return "CR3" }
+    if rule == 5 { return "CR4" }
+    if rule == 6 { return "CR5" }
+    if rule == 7 { return "CR6" }
+    if rule == 8 { return "CR10" }
+    if rule == 9 { return "CR11" }
+    if rule == 10 { return "SELF1" }
+    if rule == 11 { return "SELF2" }
+    if rule == 12 { return "REFL" }
+    "?"
+}
+
+fn el_print_fact(st: *mut ElState, f: i64) with IO, Mut, Panic, Div, Alloc {
+    if f < 36864 {
+        el_out("S(")
+        el_print_concept(st, f / 192)
+        el_out(" ⊑ ")
+        el_print_concept(st, f % 192)
+        el_out(")")
+    } else {
+        let e = f - 36864
+        el_out("R(")
+        el_print_role(st, (*st).er[e as usize])
+        el_out(": ")
+        el_print_concept(st, (*st).ex[e as usize])
+        el_out(" → ")
+        el_print_concept(st, (*st).ey[e as usize])
+        el_out(")")
+    }
+}
+
+fn el_print_src(st: *mut ElState, src: i64) with IO, Mut, Panic, Div, Alloc {
+    if src < 0 {
+        return
+    }
+    let s = el_src()
+    let onto = (*st).src_onto[src as usize]
+    el_out(" from ")
+    el_print_name((*s).onto_names[onto as usize])
+    el_out(" axiom ")
+    el_out_int((*st).src_ax[src as usize] + 1)
+}
+
+fn el_print_naxiom(st: *mut ElState, k: i64) with IO, Mut, Panic, Div, Alloc {
+    let kind = (*st).nk[k as usize]
+    el_out(" [")
+    if kind == 1 {
+        el_print_concept(st, (*st).n1[k as usize])
+        el_out(" ⊑ ")
+        el_print_concept(st, (*st).n3[k as usize])
+    } else if kind == 2 {
+        el_print_concept(st, (*st).n1[k as usize])
+        el_out(" ⊓ ")
+        el_print_concept(st, (*st).n2[k as usize])
+        el_out(" ⊑ ")
+        el_print_concept(st, (*st).n3[k as usize])
+    } else if kind == 3 {
+        el_print_concept(st, (*st).n1[k as usize])
+        el_out(" ⊑ ∃")
+        el_print_role(st, (*st).nr[k as usize])
+        el_out(".")
+        el_print_concept(st, (*st).n3[k as usize])
+    } else if kind == 4 {
+        el_out("∃")
+        el_print_role(st, (*st).nr[k as usize])
+        el_out(".")
+        el_print_concept(st, (*st).n1[k as usize])
+        el_out(" ⊑ ")
+        el_print_concept(st, (*st).n3[k as usize])
+    } else if kind == 5 {
+        el_print_concept(st, (*st).n1[k as usize])
+        el_out(" ⊑ ∃")
+        el_print_role(st, (*st).nr[k as usize])
+        el_out(".Self")
+    } else {
+        el_out("∃")
+        el_print_role(st, (*st).nr[k as usize])
+        el_out(".Self ⊑ ")
+        el_print_concept(st, (*st).n3[k as usize])
+    }
+    el_out("]")
+    el_print_src(st, (*st).nsrc[k as usize])
+}
+
+fn el_print_step(st: *mut ElState, f: i64) with IO, Mut, Panic, Div, Alloc {
+    if f < 0 || f >= 43008 {
+        return
+    }
+    if (*st).visited[f as usize] {
+        return
+    }
+    (*st).visited[f as usize] = true
+    var rule: i64 = 0
+    var p1: i64 = -1
+    var p2: i64 = -1
+    var p3: i64 = -1
+    var ax: i64 = -1
+    if f < 36864 {
+        rule = (*st).sj_rule[f as usize]
+        p1 = (*st).sj_p1[f as usize]
+        p2 = (*st).sj_p2[f as usize]
+        p3 = (*st).sj_p3[f as usize]
+        ax = (*st).sj_ax[f as usize]
+    } else {
+        let e = f - 36864
+        rule = (*st).ej_rule[e as usize]
+        p1 = (*st).ej_p1[e as usize]
+        p2 = (*st).ej_p2[e as usize]
+        ax = (*st).ej_ax[e as usize]
+    }
+    el_print_step(st, p1)
+    el_print_step(st, p2)
+    el_print_step(st, p3)
+    if rule == 0 || rule == 1 {
+        return
+    }
+    el_indent()
+    el_print_fact(st, f)
+    el_out("  by ")
+    el_out(el_rule_name(rule))
+    if rule == 2 || rule == 3 || rule == 4 || rule == 5 || rule == 10 || rule == 11 {
+        if ax >= 0 {
+            el_print_naxiom(st, ax)
+        }
+    } else if rule == 8 && ax >= 0 {
+        el_out(" [")
+        el_print_role(st, (*st).rs_a[ax as usize])
+        el_out(" ⊑ ")
+        el_print_role(st, (*st).rs_b[ax as usize])
+        el_out("]")
+        el_print_src(st, (*st).rs_src[ax as usize])
+    } else if rule == 9 && ax >= 0 {
+        el_out(" [")
+        el_print_role(st, (*st).ch_a[ax as usize])
+        el_out(" ∘ ")
+        el_print_role(st, (*st).ch_b[ax as usize])
+        el_out(" ⊑ ")
+        el_print_role(st, (*st).ch_s[ax as usize])
+        el_out("]")
+        el_print_src(st, (*st).ch_src[ax as usize])
+    } else if rule == 12 && ax >= 0 {
+        el_print_src(st, (*st).rrefl_src[ax as usize])
+    }
+    el_newline()
+}
+
+// The derivation of `a ⊑ b` (only after el_decide_admissible answered
+// entailed), one rule application per line, premises first. Written to stdout
+// (SOUNIO_DECIDE_EXPLAIN=1) or collected as lines for the certificate.
+fn el_emit_derivation(st: *mut ElState, ai: i64, bi: i64) with IO, Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < 43008 {
+        (*st).visited[i as usize] = false
+        i = i + 1
+    }
+    if ai == bi {
+        el_indent()
+        el_out("S(")
+        el_print_concept(st, ai)
+        el_out(" ⊑ ")
+        el_print_concept(st, bi)
+        el_out(")  by INIT")
+        el_newline()
+        return
+    }
+    el_print_step(st, el_sid(ai, bi))
+}
+
+pub fn el_print_derivation(a: Name, b: Name) with IO, Mut, Panic, Div, Alloc {
+    let st = el_classify()
+    if st == 0 as *mut ElState {
+        return
+    }
+    let ai = el_find_class(st, a)
+    let bi = el_find_class(st, b)
+    if ai < 0 || bi < 0 || !el_has_s(st, ai, bi) {
+        return
+    }
+    print("   = derivation (OWL 2 EL completion):\n")
+    EL_SINK = 0
+    el_emit_derivation(st, ai, bi)
+}
+
+// Collect the derivation as certificate lines. Returns the number of lines,
+// or -1 if it does not fit (more than 48 lines, or a line over 383 bytes).
+pub fn el_derivation_lines(a: Name, b: Name) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let st = el_classify()
+    if st == 0 as *mut ElState {
+        return -1
+    }
+    let ai = el_find_class(st, a)
+    let bi = el_find_class(st, b)
+    if ai < 0 || bi < 0 || !el_has_s(st, ai, bi) {
+        return -1
+    }
+    (*st).line_count = 0
+    (*st).line_overflow = false
+    (*st).line = empty_name()
+    EL_SINK = 1
+    el_emit_derivation(st, ai, bi)
+    EL_SINK = 0
+    if (*st).line_overflow {
+        return -1
+    }
+    (*st).line_count
+}
+
+pub fn el_derivation_line(i: i64) -> Name with Mut, Panic, Div, Alloc {
+    let st = el_state()
+    if st == 0 as *mut ElState || i < 0 || i >= (*st).line_count {
+        return empty_name()
+    }
+    (*st).lines[i as usize]
+}
+
+// ── Output sink ──────────────────────────────────────────────────────────
+
+var EL_SINK: i64 = 0
+
+fn el_append(n: Name) with Mut, Panic, Div, Alloc {
+    let st = el_state()
+    var line = (*st).line
+    var i: i64 = 0
+    while i < n.len {
+        if line.len >= 383 {
+            (*st).line_overflow = true
+            (*st).line = line
+            return
+        }
+        line.buf[line.len as usize] = n.buf[i as usize]
+        line.len = line.len + 1
+        i = i + 1
+    }
+    (*st).line = line
+}
+
+fn el_out(s: string) with IO, Mut, Panic, Div, Alloc {
+    if EL_SINK == 0 {
+        print(s)
+        return
+    }
+    el_append(make_name(s))
+}
+
+fn el_out_char(c: i64) with IO, Mut, Panic, Div, Alloc {
+    if EL_SINK == 0 {
+        print_char(c)
+        return
+    }
+    var n = empty_name()
+    n.buf[0] = c as i8
+    n.len = 1
+    el_append(n)
+}
+
+fn el_out_int(v: i64) with IO, Mut, Panic, Div, Alloc {
+    if EL_SINK == 0 {
+        print_int(v)
+        return
+    }
+    var digits: [i64; 20] = [0; 20]
+    var nd: i64 = 0
+    var x = v
+    if x < 0 {
+        el_out_char(45)
+        x = 0 - x
+    }
+    if x == 0 {
+        el_out_char(48)
+        return
+    }
+    while x > 0 && nd < 20 {
+        digits[nd as usize] = x % 10
+        x = x / 10
+        nd = nd + 1
+    }
+    while nd > 0 {
+        nd = nd - 1
+        el_out_char(48 + digits[nd as usize])
+    }
+}
+
+fn el_indent() with IO, Mut, Panic, Div, Alloc {
+    if EL_SINK == 0 {
+        print("     ")
+    }
+}
+
+fn el_newline() with IO, Mut, Panic, Div, Alloc {
+    if EL_SINK == 0 {
+        print("\n")
+        return
+    }
+    let st = el_state()
+    if (*st).line_count >= 48 {
+        (*st).line_overflow = true
+    } else {
+        (*st).lines[(*st).line_count as usize] = (*st).line
+        (*st).line_count = (*st).line_count + 1
+    }
+    (*st).line = empty_name()
+}

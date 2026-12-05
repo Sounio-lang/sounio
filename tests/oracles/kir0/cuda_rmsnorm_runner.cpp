@@ -5,7 +5,14 @@
 // cases of `rmsnorm_cases gen`, and prints its results in the format of `rmsnorm_cases ref`
 // so that the two files can be compared byte for byte.
 //
-//   cuda_rmsnorm_runner <module.ptx> <sm> <cases.txt>   (results on stdout, log on stderr)
+//   cuda_rmsnorm_runner <module.ptx> <sm> <cases.txt> [entry] [--force-requires]
+//                                                       (results on stdout, log on stderr)
+//
+// <entry> defaults to cuda_rmsnorm. The kir PTX lowering (self-hosted/gpu/kir/kir0_ptx.sio)
+// emits entry `rmsnorm` with the same 8 x u64 ABI and the same launch shape (grid = rows,
+// block = 32). --force-requires launches the cases that violate `requires` too (the kernel
+// must check the precondition itself and exit with no write: every element U); without it
+// they are refused on the host as below.
 //
 // The module is the one the Sounio LLM runtime loads for compute capability <sm> on a
 // driver >= 12.0 (emit_qwen3_cuda_runner_ptx_for_sm(sm, 12000)); the runner refuses a
@@ -138,9 +145,15 @@ bool is_nan(u32 v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x7FFFFFu);
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: cuda_rmsnorm_runner <module.ptx> <sm> <cases.txt>\n");
+    if (argc < 4 || argc > 6) {
+        std::fprintf(stderr, "usage: cuda_rmsnorm_runner <module.ptx> <sm> <cases.txt> [entry] [--force-requires]\n");
         return 2;
+    }
+    const char* entry = argc >= 5 ? argv[4] : "cuda_rmsnorm";
+    bool force = false;
+    if (argc == 6) {
+        if (std::strcmp(argv[5], "--force-requires") != 0) { std::fprintf(stderr, "cuda_rmsnorm_runner: unknown flag %s\n", argv[5]); return 2; }
+        force = true;
     }
     std::string ptx;
     {
@@ -198,7 +211,8 @@ int main(int argc, char** argv) {
         return 4;
     }
     CUfunction fn = nullptr;
-    check(cu.ModuleGetFunction(&fn, mod, "cuda_rmsnorm"), "cuModuleGetFunction cuda_rmsnorm");
+    check(cu.ModuleGetFunction(&fn, mod, entry), "cuModuleGetFunction");
+    std::fprintf(stderr, "# entry %s force_requires %d\n", entry, force ? 1 : 0);
 
     const auto t0 = std::chrono::steady_clock::now();
     u64 untouched = 0, differ = 0, nan_canon = 0, launches = 0, refused = 0;
@@ -207,7 +221,7 @@ int main(int argc, char** argv) {
         const u64 nx = static_cast<u64>(c.rows) * c.alloc_dim;
         const u64 total = nx + 32;
         const bool bf16 = c.wfmt != 0;
-        const bool req_ok = (c.ng >> 32) == 0 && c.dim < 0x40000000ull;
+        const bool req_ok = force || ((c.ng >> 32) == 0 && c.dim < 0x40000000ull);
         std::vector<u32> first(total), po(total);
         if (req_ok) {
             std::vector<std::uint16_t> wh;
