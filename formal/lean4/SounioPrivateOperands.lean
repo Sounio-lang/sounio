@@ -35,6 +35,23 @@ theorem local_cpuBuf (n ptr : Nat) :
     tainted (.ownProjection (cpuBuf n ptr) .parameter) = false ∧
     (cpuBuf n ptr).origin = .issued := ⟨rfl, rfl, rfl⟩
 
+def projectedAddress : Operand → Option Nat
+  | .ownProjection h _ => some h.ckPtr
+  | _ => none
+
+/-- Comparison with conservative propagation through the local constructor. -/
+def localTaintBefore : Operand → Bool
+  | .parameter => true
+  | .fresh => false
+  | .privateValue _ source | .ownProjection _ source | .ordinaryProjection source =>
+      localTaintBefore source
+  | .combine a b => localTaintBefore a || localTaintBefore b
+
+theorem local_ck_ptr_before_after (length ptr : Nat) :
+    let op := Operand.ownProjection (cpuBuf length ptr) .parameter
+    localTaintBefore op = true ∧ tainted op = false ∧ projectedAddress op = some ptr :=
+  ⟨rfl, rfl, rfl⟩
+
 /-- Provenance relation for observation-preserving operations. A typed load
 requires an actual stored value, including after allocation movement. -/
 inductive Transport : Handle → Handle → Prop where
@@ -106,7 +123,7 @@ inductive Source where
 
 inductive Pointer where
   | alloc | fromInt | retype (p : Pointer) | payload (h : Handle)
-  | copy (p : Pointer) | entry | null | addressOf
+  | copy (p : Pointer) | offset (base : Pointer) | entry | null | addressOf
   | realloc (retained : Bool) (old : Pointer)
 
 def source : Pointer → Source
@@ -114,7 +131,7 @@ def source : Pointer → Source
   | .fromInt => .castR1
   | .retype _ => .castR3
   | .payload h => .privatePayload h
-  | .copy p | .realloc true p => source p
+  | .copy p | .offset p | .realloc true p => source p
   | .entry => .entry
   | .null => .null
   | .addressOf => .place
@@ -122,7 +139,7 @@ def source : Pointer → Source
 def PointerInputOK : Pointer → Prop
   | .entry | .null | .addressOf => False
   | .payload h => h.origin = .issued
-  | .copy p | .realloc true p => PointerInputOK p
+  | .copy p | .offset p | .realloc true p => PointerInputOK p
   | _ => True
 
 theorem pointer_sources_closed (p : Pointer) (ok : PointerInputOK p) :
@@ -134,13 +151,19 @@ theorem pointer_sources_closed (p : Pointer) (ok : PointerInputOK p) :
   | fromInt => exact Or.inr (Or.inl rfl)
   | retype => exact Or.inr (Or.inr (Or.inl rfl))
   | payload h => exact Or.inr (Or.inr (Or.inr ⟨h, ok, rfl⟩))
-  | copy p ih => exact ih ok
+  | copy p ih | offset p ih => exact ih ok
   | entry | null | addressOf => exact False.elim ok
   | realloc keep p ih =>
     cases keep with
     | true => exact ih ok
     | false => exact Or.inl rfl
 
+theorem additional_pointer_roots :
+    source .entry = .entry ∧ source .null = .null ∧ source .addressOf = .place :=
+  ⟨rfl, rfl, rfl⟩
+
+#print axioms additional_pointer_roots
+#print axioms local_ck_ptr_before_after
 #print axioms d1pp_sound
 #print axioms local_cpuBuf
 #print axioms transport_origin
