@@ -269,9 +269,3 @@ To be filled by CI. **Last known (2026-10-05), reported, not regenerated:**
 
 Every other entry in the table above has no recorded result yet; read it
 from the CI log.
-
-The lean4 report audits every theorem in SounioModulePrivacy, SounioPrivateOperands, SounioPrivateExecution and SounioRawCallStack. The shared call-stack preservation and pointer-source results depend on propext and Quot.sound. The Review 1 receipt classifies all declarations by proof scope. Full-calculus and Madaros correspondence are open.
-The report also audits every theorem in SounioExportPermissions. The export-to-boundary implication and conditional issuance theorem use propext and Quot.sound.
-The report audits all SounioHeapWT theorems. The option-A issuance results use propext, Classical.choice and Quot.sound.
-
-The Review 2 WT module adds mode-independent issuance, module views and ghost-extent lemmas. The audit reports only propext, Classical.choice and Quot.sound across the module-privacy family. Whole-program static Formation remains open.
