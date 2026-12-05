@@ -72,4 +72,13 @@ for pair in global_first_by_ref:GLOBAL_FIRST_BY_REF_OK global_by_ref:GLOBAL_BY_R
     [[ "$RC" -eq 0 && "$OUT" == "$want" ]] || fail "$name (probe=$flag): rc=$RC output=$(tr '\n' ' ' <<<"$OUT")"
   done
 done
-echo "[madaros-bounds-probe] PASS: the check is on by default; out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged"
+# CpuBuf accessors (stdlib/tensor2/cpu_kernel) check their index themselves: the
+# out-of-range ck_get exits 101 whatever the compiler probe is set to.
+for flag in 1 0; do
+  build "$DIR/cpubuf_get_oob.sio" "$WORK/cpubuf_get_oob.$flag" "$flag"
+  run "$WORK/cpubuf_get_oob.$flag"
+  [[ "$RC" -eq 101 ]] || fail "cpubuf_get_oob (probe=$flag): rc=$RC (want 101)"
+  [[ "$OUT" == 7* ]] || fail "cpubuf_get_oob (probe=$flag): in-range read did not print 7: $(tr "\n" " " <<<"$OUT")"
+  [[ "$OUT" != *NOT_REACHED* ]] || fail "cpubuf_get_oob (probe=$flag) ran past the out-of-range ck_get"
+done
+echo "[madaros-bounds-probe] PASS: the check is on by default; out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged; ck_get past the end of a CpuBuf exits 101 with the probe on or off"
