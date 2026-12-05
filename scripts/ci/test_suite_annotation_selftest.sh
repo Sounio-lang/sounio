@@ -60,6 +60,7 @@ run_job_probe() {
         harness_args=("$@")
     fi
     expect_rc 0 "$log" env \
+        -u SOUNIO_TEST_JOBS_DYNAMIC -u SOUNIO_TEST_JOBS_CAP \
         SOUNIO_TEST_KNOWN_FAILURES_FILE="" \
         SOUNIO_TEST_CPU_COUNT=8 \
         SOUNIO_TEST_JOBS= \
