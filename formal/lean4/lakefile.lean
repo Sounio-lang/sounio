@@ -830,6 +830,7 @@ lean_lib «SounioHeapWT» where
 
 @[default_target]
 lean_lib «SounioModuleWTReview» where
+  roots := #[`SounioModuleWTReview, `FirstClassRegions, `RegionCertificates, `CpuBufRegions]
 
 @[default_target]
 lean_lib «Det» where
