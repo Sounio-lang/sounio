@@ -1,0 +1,83 @@
+//@ run-pass
+//@ expect-stdout: STDLIB_DEEP_GEO_DISTANCE_PASS
+// Discovered regression for geo::pure::types distances, wired into both the
+// suite harness (tests/run-pass/*.sio) and the deep-science gate
+// (tests/run-pass/stdlib_deep_*.sio). It fails if the private sqrt regresses
+// to the identity stub (d2_345 sees 25), or if the norm loses its scaling
+// (d2_overflow sees NaN, d2_underflow sees 0), and if a NaN coordinate is
+// discarded by the maximum selection instead of propagating. Temporaries are
+// bound before borrowing so the lean_single leg accepts the file as well.
+use geo::pure::types::*
+fn abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+fn near(a: f64, b: f64) -> bool with Div {
+    let d = abs(a - b)
+    let s = abs(b)
+    if s > 1.0 { d / s < 1.0e-12 } else { d < 1.0e-12 }
+}
+fn nan() -> f64 with Div { 0.0 / 0.0 }
+fn main() -> i32 with IO, Mut, Div {
+    let o2 = point2d_new(0.0, 0.0)
+    // 3-4-5 right triangle: 5 (the identity stub returned 25)
+    let a = point2d_new(3.0, 4.0)
+    if !near(point2d_distance(&o2, &a), 5.0) { print("FAIL d2_345\n"); return 1 }
+    // 3D (1,2,2): 3
+    let o3 = point3d_new(0.0, 0.0, 0.0)
+    let b = point3d_new(1.0, 2.0, 2.0)
+    if !near(point3d_distance(&o3, &b), 3.0) { print("FAIL d3_122\n"); return 2 }
+    // coincident points
+    if point2d_distance(&o2, &o2) != 0.0 { print("FAIL d2_zero\n"); return 3 }
+    // large arguments: a y = x seeded Newton fails these
+    let c = point2d_new(3.0e6, 4.0e6)
+    if !near(point2d_distance(&o2, &c), 5.0e6) { print("FAIL d2_large\n"); return 4 }
+    let c3 = point3d_new(1.0e6, 2.0e6, 2.0e6)
+    if !near(point3d_distance(&o3, &c3), 3.0e6) { print("FAIL d3_large\n"); return 5 }
+    // small arguments
+    let e = point2d_new(3.0e-6, 4.0e-6)
+    if !near(point2d_distance(&o2, &e), 5.0e-6) { print("FAIL d2_small\n"); return 6 }
+    // the squared intermediate overflows without the scaled norm; a ratio
+    // check, since an absolute tolerance is meaningless at this magnitude
+    let g = point2d_new(1.0e200, 0.0)
+    if !near(point2d_distance(&o2, &g) / 1.0e200, 1.0) { print("FAIL d2_overflow\n"); return 7 }
+    // the squared intermediate underflows to zero without the scaled norm; a
+    // ratio check, because any absolute tolerance above 1e-200 is blind here
+    let h = point2d_new(1.0e-200, 0.0)
+    if !near(point2d_distance(&o2, &h) / 1.0e-200, 1.0) { print("FAIL d2_underflow\n"); return 8 }
+    // an infinite coordinate gives distance +inf, never NaN
+    let infp = point2d_new(1.0 / 0.0, 0.0)
+    let dinf = point2d_distance(&o2, &infp)
+    if !(dinf > 0.0 && dinf / 2.0 == dinf) { print("FAIL d2_inf\n"); return 9 }
+    // a NaN coordinate propagates: the max-selection shortcuts must not drop it
+    let bad = nan()
+    let nx2 = point2d_new(bad, 0.0)
+    let dnx2 = point2d_distance(&o2, &nx2)
+    if dnx2 == dnx2 { print("FAIL d2_nan_x\n"); return 12 }
+    let ny2 = point2d_new(0.0, bad)
+    let dny2 = point2d_distance(&o2, &ny2)
+    if dny2 == dny2 { print("FAIL d2_nan_y\n"); return 13 }
+    let nx3 = point3d_new(bad, 0.0, 0.0)
+    let dnx3 = point3d_distance(&o3, &nx3)
+    if dnx3 == dnx3 { print("FAIL d3_nan_x\n"); return 14 }
+    let ny3 = point3d_new(0.0, bad, 0.0)
+    let dny3 = point3d_distance(&o3, &ny3)
+    if dny3 == dny3 { print("FAIL d3_nan_y\n"); return 15 }
+    let nz3 = point3d_new(0.0, 0.0, bad)
+    let dnz3 = point3d_distance(&o3, &nz3)
+    if dnz3 == dnz3 { print("FAIL d3_nan_z\n"); return 16 }
+    // NaN wins over an infinite coordinate too
+    let ninf2 = point2d_new(bad, 1.0 / 0.0)
+    let dninf2 = point2d_distance(&o2, &ninf2)
+    if dninf2 == dninf2 { print("FAIL d2_nan_inf\n"); return 17 }
+    let ninf3 = point3d_new(1.0 / 0.0, bad, 0.0)
+    let dninf3 = point3d_distance(&o3, &ninf3)
+    if dninf3 == dninf3 { print("FAIL d3_nan_inf\n"); return 18 }
+    // segment membership through the same distance path
+    let seg = LineSegment2D { p1: o2, p2: point2d_new(4.0, 0.0) }
+    let mid = point2d_new(2.0, 0.0)
+    let off = point2d_new(2.0, 1.0)
+    if !line_segment_contains_point_2d(&seg, &mid) { print("FAIL seg_mid\n"); return 10 }
+    if line_segment_contains_point_2d(&seg, &off) { print("FAIL seg_off\n"); return 11 }
+    let nanp = point2d_new(bad, 0.0)
+    if line_segment_contains_point_2d(&seg, &nanp) { print("FAIL seg_nan\n"); return 19 }
+    print("STDLIB_DEEP_GEO_DISTANCE_PASS\n")
+    return 0
+}
