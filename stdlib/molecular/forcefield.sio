@@ -1,0 +1,225 @@
+// stdlib/molecular/forcefield.sio -- the Lennard-Jones parameters of water, ions
+// and a dissolved gas as values that carry where they come from and how each
+// pair was obtained, with pairs that no source fixes refused instead of mixed.
+//
+// WHY THIS EXISTS. A molecular simulation reads a table of site diagonals and a
+// list of explicitly fitted pairs; every pair missing from the list is filled by
+// a combining rule chosen once for the whole file (GROMACS: [ defaults ], comb-
+// rule 2, Lorentz-Berthelot). Two faults hide in that design and both occurred
+// in this project. First, a pair the force field fitted explicitly can be
+// replaced by the combining rule without anyone noticing: a reviewer of the
+// project's cation-shell work (record h2-salmoura-v1, P13) argued from
+// Lorentz-Berthelot cation-water parameters for Madrid-2019, which fits those
+// pairs explicitly. Second, a pair no publication fixes (Sr or Ba with any
+// cation but each other, in a mixed brine) is silently given a value nobody
+// chose. Here every pair answers three questions: which source, how obtained
+// (fitted and published, combining rule declared by the model, combining rule
+// accepted by the caller), and, when no source fixes it, a refusal.
+//
+// SOURCES (codes returned by ff_pair and ff_diag):
+//   1  TIP4P/2005 water: Abascal & Vega, J. Chem. Phys. 123, 234505 (2005).
+//   2  Madrid-2019: Zeron, Abascal & Vega, J. Chem. Phys. 151, 134504 (2019)
+//      (Li+, Na+, K+, Mg2+, Ca2+, Cl-; ion-water and ion-chloride pairs fitted;
+//      Tables III-IV mark every cation-cation pair "LB", and Li-Na, Na-K, Na-Mg,
+//      Na-Ca "LB(+)": the rule checked against at least one mixture).
+//   3  Madrid-2019-Extended: Blazquez, Conde, Abascal & Vega, J. Chem. Phys.
+//      156, 044505 (2022), Tables II-III (Rb+, Cs+; pairs with the Madrid-2019
+//      cations declared Lorentz-Berthelot in the table itself).
+//   4  Sr2+, Ba2+: Blazquez, Bourg & Vega, J. Chem. Phys. 160, 046101 (2024),
+//      Table I (ion-water and ion-chloride pairs fitted; Sr-Ba in bold, "LB").
+//      No table fixes Sr or Ba with Li, Na, K, Mg, Ca, Rb or Cs.
+//   5  H2, one site: Buch, J. Chem. Phys. 100, 7610 (1994), eps/k = 34.2 K,
+//      sigma = 2.96 A; combined with every site by Lorentz-Berthelot, the
+//      convention of the project's solubility work (record h2-salmoura-v1).
+//   0  none: a refusal.
+//
+// HOW (fourth value returned by ff_pair):
+//   1  diagonal of a site type with itself, as published;
+//   2  pair fitted and published explicitly;
+//   3  Lorentz-Berthelot, declared for this pair by the source model;
+//   4  Lorentz-Berthelot accepted by the caller through ff_pair_lb_accepted,
+//      for a pair no source fixes; the result says so;
+//   5  Lorentz-Berthelot, declared by the source model and checked by it
+//      against at least one mixture ("LB(+)" in Zeron et al. 2019);
+//  -1  refused: no source fixes the pair and the caller did not accept a rule.
+//
+// UNITS: sigma in nm, epsilon in kJ/mol, as in a GROMACS topology, so that a
+// value here and the line of the topology it came from compare exactly.
+//
+// LANGUAGE CONSTRAINTS as in molecular::lj: helpers precede callers, functions
+// return scalars or tuples.
+
+module molecular::forcefield
+
+use math::pure::{sqrt}
+
+// ============================================================================
+// 0. SITE TYPES AND SOURCES
+// ============================================================================
+
+// 0 O_w, 1 Na, 2 Ca, 3 Mg, 4 Cl, 5 Li, 6 K, 7 Sr, 8 Ba, 9 Rb, 10 Cs, 11 H2.
+// The numbering of molecular::brine, plus the solute.
+pub fn ff_ntypes() -> i64 { 12 }
+pub fn ff_h2() -> i64 { 11 }
+
+pub fn ff_is_cation(t: i64) -> bool { t != 0 && t != 4 && t != 11 && t >= 0 && t < 12 }
+
+// Source of a site type's own parameters.
+pub fn ff_type_source(t: i64) -> i64 {
+    if t == 0 { return 1 }
+    if t == 9 || t == 10 { return 3 }
+    if t == 7 || t == 8 { return 4 }
+    if t == 11 { return 5 }
+    2
+}
+
+pub fn ff_cite(src: i64) with IO {
+    if src == 1 { print("Abascal & Vega, J. Chem. Phys. 123, 234505 (2005) [TIP4P/2005]"); return }
+    if src == 2 { print("Zeron, Abascal & Vega, J. Chem. Phys. 151, 134504 (2019) [Madrid-2019]"); return }
+    if src == 3 { print("Blazquez, Conde, Abascal & Vega, J. Chem. Phys. 156, 044505 (2022) [Madrid-2019-Extended, Tables II-III]"); return }
+    if src == 4 { print("Blazquez, Bourg & Vega, J. Chem. Phys. 160, 046101 (2024) [Table I]"); return }
+    if src == 5 { print("Buch, J. Chem. Phys. 100, 7610 (1994) [H2 one site, 34.2 K, 2.96 A]"); return }
+    print("no source")
+}
+
+pub fn ff_name(t: i64) with IO {
+    if t == 0 { print("OW"); return }
+    if t == 1 { print("NA"); return }
+    if t == 2 { print("CA"); return }
+    if t == 3 { print("MG"); return }
+    if t == 4 { print("CL"); return }
+    if t == 5 { print("LI"); return }
+    if t == 6 { print("K"); return }
+    if t == 7 { print("SR"); return }
+    if t == 8 { print("BA"); return }
+    if t == 9 { print("RB"); return }
+    if t == 10 { print("CS"); return }
+    if t == 11 { print("H2"); return }
+    print("??")
+}
+
+// ============================================================================
+// 1. DIAGONALS
+// ============================================================================
+
+// Molar gas constant, kJ/(mol K), to put Buch's eps/k into kJ/mol.
+pub fn ff_rgas() -> f64 { 0.00831446261815324 }
+
+// (sigma nm, epsilon kJ/mol, source). Unknown type: (0, 0, 0).
+pub fn ff_diag(t: i64) -> (f64, f64, i64) {
+    if t == 0 { return (0.315890, 0.774908, 1) }
+    if t == 1 { return (0.221737, 1.472356, 2) }
+    if t == 2 { return (0.266560, 0.507200, 2) }
+    if t == 3 { return (0.116290, 3.651900, 2) }
+    if t == 4 { return (0.469906, 0.076923, 2) }
+    if t == 5 { return (0.143970, 0.435090, 2) }
+    if t == 6 { return (0.230140, 1.985740, 2) }
+    if t == 7 { return (0.305000, 0.455000, 4) }
+    if t == 8 { return (0.326560, 0.405000, 4) }
+    if t == 9 { return (0.299498, 1.862314, 3) }
+    if t == 10 { return (0.3521013, 0.3759596, 3) }
+    if t == 11 { return (0.296, 34.2 * ff_rgas(), 5) }
+    (0.0, 0.0, 0)
+}
+
+// ============================================================================
+// 2. PAIRS
+// ============================================================================
+
+// Pairs fitted and published explicitly: (found, sigma, epsilon, source).
+// Order-independent.
+fn ff_explicit(a0: i64, b0: i64) -> (bool, f64, f64, i64) {
+    var a = a0
+    var b = b0
+    if a > b { a = b0; b = a0 }
+    // water-chloride and the Madrid-2019 ion pairs
+    if a == 0 && b == 4 { return (true, 0.423867, 0.061983, 2) }
+    if a == 0 && b == 1 { return (true, 0.260838, 0.793388, 2) }
+    if a == 1 && b == 4 { return (true, 0.300512, 1.438894, 2) }
+    if a == 0 && b == 2 { return (true, 0.240000, 7.250000, 2) }
+    if a == 2 && b == 4 { return (true, 0.315000, 1.000000, 2) }
+    if a == 0 && b == 3 { return (true, 0.181000, 12.00000, 2) }
+    if a == 3 && b == 4 { return (true, 0.300000, 3.000000, 2) }
+    if a == 0 && b == 5 { return (true, 0.212000, 0.700650, 2) }
+    if a == 4 && b == 5 { return (true, 0.270000, 1.282944, 2) }
+    if a == 0 && b == 6 { return (true, 0.289040, 1.400430, 2) }
+    if a == 4 && b == 6 { return (true, 0.339700, 1.400000, 2) }
+    // Blazquez, Bourg & Vega 2024
+    if a == 0 && b == 7 { return (true, 0.268000, 4.500000, 4) }
+    if a == 4 && b == 7 { return (true, 0.330000, 0.800000, 4) }
+    if a == 0 && b == 8 { return (true, 0.296800, 3.400000, 4) }
+    if a == 4 && b == 8 { return (true, 0.380000, 0.500000, 4) }
+    // Madrid-2019-Extended
+    if a == 0 && b == 9 { return (true, 0.354350, 0.100000, 3) }
+    if a == 4 && b == 9 { return (true, 0.399642, 0.340641, 3) }
+    if a == 0 && b == 10 { return (true, 0.366290, 0.100000, 3) }
+    if a == 4 && b == 10 { return (true, 0.431854, 0.1615558, 3) }
+    (false, 0.0, 0.0, 0)
+}
+
+// Pairs whose source declares Lorentz-Berthelot: (declared, source, checked in
+// a mixture by the source).
+fn ff_declared_lb(a: i64, b: i64) -> (bool, i64, bool) {
+    // the solute model is used with Lorentz-Berthelot against every site
+    if a == 11 || b == 11 { return (true, 5, false) }
+    // Madrid-2019-Extended Table II: Rb and Cs with Li, Na, K, Mg, Ca and with
+    // each other are "LB"
+    let ext_a = a == 9 || a == 10
+    let ext_b = b == 9 || b == 10
+    let m19_a = a == 1 || a == 2 || a == 3 || a == 5 || a == 6
+    let m19_b = b == 1 || b == 2 || b == 3 || b == 5 || b == 6
+    if (ext_a && (m19_b || ext_b)) || (ext_b && m19_a) { return (true, 3, false) }
+    // Madrid-2019 Tables III-IV: every pair of its cations is "LB"; the pairs
+    // with Na and Li-Na are "LB(+)"
+    if m19_a && m19_b {
+        let na = a == 1 || b == 1
+        return (true, 2, na)
+    }
+    // Blazquez, Bourg & Vega 2024 Table I: Sr-Ba in bold, "LB"
+    if (a == 7 && b == 8) || (a == 8 && b == 7) { return (true, 4, false) }
+    (false, 0, false)
+}
+
+fn ff_lb(a: i64, b: i64) -> (f64, f64) with Mut, Div, Panic {
+    let (sa, ea, s1) = ff_diag(a)
+    let (sb, eb, s2) = ff_diag(b)
+    (0.5 * (sa + sb), sqrt(ea * eb))
+}
+
+// The pair (a, b): (sigma nm, epsilon kJ/mol, source, how). how = -1 is a
+// refusal and comes with sigma = epsilon = 0: no source fixes the pair. The
+// caller who wants Lorentz-Berthelot for such a pair must say so through
+// ff_pair_lb_accepted, and the answer is marked how = 4.
+pub fn ff_pair(a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {
+    if a < 0 || b < 0 || a >= ff_ntypes() || b >= ff_ntypes() { return (0.0, 0.0, 0, 0 - 1) }
+    if a == b {
+        let (s, e, src) = ff_diag(a)
+        return (s, e, src, 1)
+    }
+    let (found, s, e, src) = ff_explicit(a, b)
+    if found { return (s, e, src, 2) }
+    let (decl, dsrc, checked) = ff_declared_lb(a, b)
+    if decl {
+        let (sl, el) = ff_lb(a, b)
+        if checked { return (sl, el, dsrc, 5) }
+        return (sl, el, dsrc, 3)
+    }
+    (0.0, 0.0, 0, 0 - 1)
+}
+
+// Lorentz-Berthelot for a pair no source fixes, by the caller's decision. A pair
+// that a source does fix is returned as that source gives it: accepting the
+// rule never overrides a published or declared value.
+pub fn ff_pair_lb_accepted(a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {
+    let (s, e, src, how) = ff_pair(a, b)
+    if how != 0 - 1 { return (s, e, src, how) }
+    if a < 0 || b < 0 || a >= ff_ntypes() || b >= ff_ntypes() { return (0.0, 0.0, 0, 0 - 1) }
+    let (sl, el) = ff_lb(a, b)
+    (sl, el, 0, 4)
+}
+
+// The same pair in A and kJ/mol, for code that works in Angstrom.
+pub fn ff_pair_angstrom(a: i64, b: i64) -> (f64, f64, i64, i64) with Mut, Div, Panic {
+    let (s, e, src, how) = ff_pair(a, b)
+    (10.0 * s, e, src, how)
+}
