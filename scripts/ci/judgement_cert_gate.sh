@@ -34,7 +34,10 @@ if "$W/check" --extract "$W/ctl0.out" >/dev/null 2>&1; then rc0=0; else rc0=$?; 
 [[ $rc0 -eq 2 ]] || { echo "FAIL: control0: empty stream must exit 2, got $rc0"; fail=1; }
 produce tests/run-pass/decide_cert_grid.sio "$W/grid.out" "decide_cert_grid: DONE" || fail=1
 produce tests/run-pass/decide_el_inferred.sio "$W/inf.out" || fail=1
-for f in grid inf; do
+produce tests/run-pass/decide_theory_certs.sio "$W/th.out" "decide_theory_certs: DONE" || fail=1
+nth=$(grep -c '^sounio-judgement' "$W/th.out")
+[[ "$nth" -eq 6 ]] || { echo "FAIL: theory test produced $nth certificates (want exactly 6)"; fail=1; }
+for f in grid inf th; do
   if ! "$W/check" --extract "$W/$f.out" > "$W/$f.res"; then echo "FAIL: $f certificates rejected"; grep -m5 '^REJECT' "$W/$f.res"; fail=1; fi
 done
 ng=$(grep -c '^sounio-judgement' "$W/grid.out")
@@ -66,6 +69,29 @@ mut '$a\
 extra' trailing reject
 mut 's/^admissibility .*/admissibility asserted/' admissibility reject
 mut 's/^rule simple-acceptance/rule guarded-acceptance/' rule-swap-with-w0 accept
+
+# Theory block (S3b-1): mutations of a certificate that carries a fresh role and
+# three source axioms (item Deep).
+awk '/^sounio-judgement/{buf=""} {buf=buf $0 "\n"} /^outcome/{ if (buf ~ /\nitem Deep\n/) printf "%s", buf }' "$W/th.out" > "$W/cert.txt"
+grep -q '^fresh _:r' "$W/cert.txt" || { echo "FAIL: theory base certificate has no fresh role"; fail=1; }
+mut 's/^theory 9/theory 8/' theory-count-low reject
+mut 's/^theory 9/theory 10/' theory-count-high reject
+mut '/^fresh _:r/d' drop-fresh-role reject
+mut '/^axiom 11 /d' drop-axiom reject
+mut 's/^axiom 12 SubClassOf(Deep /axiom 12 SubClassOf(Other /' change-axiom reject
+mut 's/^digest sha256 ./digest sha256 0/' digest-first-char reject
+mut 's/^digest sha256 /digest md5 /' digest-algorithm reject
+mut '/^digest /d' missing-digest reject
+# Documented exception: edit a theory line AND recompute the digest consistently.
+# S3b-1 binds the theory to the digest, not to the derivation; S3b-2 closes this.
+python_free_rehash() {
+  sed 's/^axiom 12 SubClassOf(Deep /axiom 12 SubClassOf(Other /' "$W/cert.txt" > "$W/rh.txt"
+  n=$(sed -n 's/^theory //p' "$W/rh.txt")
+  d=$(sed -n '/^theory /,/^digest /{/^theory /d;/^digest /d;p}' "$W/rh.txt" | sha256sum | cut -d' ' -f1)
+  sed -i "s/^digest sha256 .*/digest sha256 $d/" "$W/rh.txt"
+  if "$W/check" "$W/rh.txt" > /dev/null; then echo accept; else echo reject; fi
+}
+[[ "$(python_free_rehash)" == "accept" ]] || { echo "FAIL: rehashed theory edit expected accept (documented S3b-1 limit)"; fail=1; }
 
 # Control: a kernel whose guarded acceptance is strict at the lower bound.
 cp -r stdlib "$W/stdlib_mut"
