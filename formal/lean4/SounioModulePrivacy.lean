@@ -77,4 +77,86 @@ theorem parameter_read_fails_discharge :
 #print axioms parameter_read_fails_discharge
 #print axioms listed_rules_allow_unhandled_entry
 #print axioms issued_read_of_covered_operands
+/-- Tail calls preserve the ambient Raw effect. The read event records
+the callee's lexical handler context. This projection omits returns and heap. -/
+inductive Body where
+  | call (target : Nat)
+  | read (event : ReadEvent)
+
+structure Function where
+  raw : Bool
+  body : Body
+
+abbrev Program := Nat → Function
+
+inductive State where
+  | running (function : Nat)
+  | value (origin : Origin)
+  deriving DecidableEq
+
+def step (p : Program) : State → State
+  | .running f => match (p f).body with
+    | .call target => .running target
+    | .read e => .value e.observed
+  | .value o => .value o
+
+def FunctionsOK (p : Program) : Prop := ∀ f, match (p f).body with
+  | .call target => (p target).raw = true → (p f).raw = true
+  | .read e => (p f).raw = e.declaresRaw ∧ EffectCovered e ∧ DischargeOK e ∧ BaseReadOK e
+
+def readViaCall : Program
+  | 0 => ⟨true, .call 1⟩
+  | _ + 1 => ⟨true, .read rawEntry⟩
+
+theorem raw_entry_reaches_forged :
+    FunctionsOK readViaCall ∧
+    step readViaCall (step readViaCall (.running 0)) = .value .forged := by
+  refine ⟨?_, rfl⟩
+  intro f
+  cases f with
+  | zero => simp [readViaCall]
+  | succ => exact ⟨rfl, listed_rules_allow_unhandled_entry.1,
+      listed_rules_allow_unhandled_entry.2.1, listed_rules_allow_unhandled_entry.2.2.1⟩
+
+/-- In this tail-call fragment a pure root stays pure. All successful reads
+along such a run are issued because effect coverage puts them under discharge. -/
+def PureOrIssued (p : Program) : State → Prop
+  | .running f => (p f).raw = false
+  | .value o => o = .issued
+
+theorem pure_step (p : Program) (h : FunctionsOK p) (s : State)
+    (hs : PureOrIssued p s) : PureOrIssued p (step p s) := by
+  cases s with
+  | value o => exact hs
+  | running f =>
+    have hf := h f
+    change (p f).raw = false at hs
+    cases hb : (p f).body with
+    | call target =>
+      simp only [hb] at hf
+      simp only [step, hb, PureOrIssued]
+      cases hr : (p target).raw with
+      | false => rfl
+      | true => have bad := hf hr; simp [hs] at bad
+    | read e =>
+      simp only [hb] at hf
+      obtain ⟨row, effect, discharge, base⟩ := hf
+      have pureRow : e.declaresRaw = false := row.symm.trans hs
+      have handled : e.inHandler = true := effect.2.1.resolve_right (by simp [pureRow])
+      exact (show PureOrIssued p (step p (.running f)) from by
+        simpa [step, hb, PureOrIssued] using base (effect.2.2 handled) (discharge handled))
+
+def run (p : Program) (s : State) : Nat → State
+  | 0 => s
+  | n + 1 => step p (run p s n)
+
+theorem pure_entry_issued (p : Program) (h : FunctionsOK p)
+    (entry : Nat) (he : (p entry).raw = false) (n : Nat) :
+    PureOrIssued p (run p (.running entry) n) := by
+  induction n with
+  | zero => exact he
+  | succ n ih => exact pure_step p h _ ih
+
+#print axioms raw_entry_reaches_forged
+#print axioms pure_entry_issued
 end Sounio.ModulePrivacy

@@ -13,3 +13,9 @@ The original and handled P12 effect projections and the tainted handler projecti
 ## Kernel audit
 
 The four event witnesses use propext. The sufficient local coverage lemma is axiom-free.
+
+## Entry and calls
+
+A deterministic tail-call projection now derives the forged event from a Raw entry in two steps. For this projection, a pure entry is sufficient: ordinary calls preserve purity, and effect coverage forces a successful read in a pure function through discharge. Induction over the number of steps establishes issuance of every observed value. This sufficiency result does not establish necessity for individual programs or cover general calls, returns and heap evolution. Both new theorems use only propext.
+
+At head 1dcfe002b the Impact job failed its changelog fragment check, skipping Lean Proofs. This revision adds the internal changelog fragment required by the job.
