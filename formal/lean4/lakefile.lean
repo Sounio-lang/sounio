@@ -823,6 +823,9 @@ lean_lib «SounioPrivateExecution» where
 lean_lib «SounioRawCallStack» where
 
 @[default_target]
+lean_lib «SounioExportPermissions» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 

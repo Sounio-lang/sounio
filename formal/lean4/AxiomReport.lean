@@ -22,6 +22,7 @@ import SounioModulePrivacy
 import SounioPrivateOperands
 import SounioPrivateExecution
 import SounioRawCallStack
+import SounioExportPermissions
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -162,3 +163,36 @@ import SounioRawCallStack
 #print axioms Sounio.ModulePrivacy.Calls.pointer_sources_across_calls
 #print axioms Sounio.ModulePrivacy.Calls.borrowed_pointer_returns
 #print axioms Sounio.ModulePrivacy.Calls.public_bound_forge_conflicts_h2
+
+-- N-14 export and alias correction.
+#print axioms Sounio.ModulePrivacy.Calls.Exports.one_cell_valid
+#print axioms Sounio.ModulePrivacy.Calls.Exports.first_bad_export_rejected
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_export_first_valid
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_export_return_valid
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_invalidates_handoff
+#print axioms Sounio.ModulePrivacy.Calls.Exports.local_heap_exact
+#print axioms Sounio.ModulePrivacy.Calls.Exports.step_heap_exact
+#print axioms Sounio.ModulePrivacy.Calls.Exports.mutation_preserves_ledger
+#print axioms Sounio.ModulePrivacy.Calls.Exports.write_condition_exact
+#print axioms Sounio.ModulePrivacy.Calls.Exports.recovered_match
+#print axioms Sounio.ModulePrivacy.Calls.Exports.extend_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.empty_ptr_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.untyped_ptr_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.param_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.shift_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.no_client_raw
+#print axioms Sounio.ModulePrivacy.Calls.Exports.local_client_cert
+#print axioms Sounio.ModulePrivacy.Calls.Exports.saved_cons
+#print axioms Sounio.ModulePrivacy.Calls.Exports.extend_saved
+#print axioms Sounio.ModulePrivacy.Calls.Exports.tracked_step
+#print axioms Sounio.ModulePrivacy.Calls.Exports.account_reach
+#print axioms Sounio.ModulePrivacy.Calls.Exports.forget_ledger
+#print axioms Sounio.ModulePrivacy.Calls.Exports.initial_tracked
+#print axioms Sounio.ModulePrivacy.Calls.Exports.live_grants
+#print axioms Sounio.ModulePrivacy.Calls.Exports.boundary_from_exports
+#print axioms Sounio.ModulePrivacy.Calls.Exports.issued_with_export_correction
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_writer_rejected
+#print axioms Sounio.ModulePrivacy.Calls.Exports.dropping_grant_leaves_saved_alias
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_only_two_exports
+#print axioms Sounio.ModulePrivacy.Calls.Exports.alias_other_checks
+#print axioms Sounio.ModulePrivacy.Calls.Exports.same_tag_alias_write_allowed
