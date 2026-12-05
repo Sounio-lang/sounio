@@ -85,6 +85,14 @@ printf 'docs/training/rosetta/sample.md\t0\t%s\tcontextual\t-\t-\tnone\tRequires
 reject_contract
 grep -Fq 'no measured checks' "$WORK/contract.log"
 echo DOC_SNIPPET_CONTRACT_SELFTEST_PASS
+# The full audit must discover a failing tutorial outside the selected docs root.
+mkdir -p "$SAMPLE/website/src/content/tutorials"
+cp "$WORK/diagnostic/unique.md" "$SAMPLE/website/src/content/tutorials/bad.mdx"
+if SOUC="$WORK/checker" bash "$SAMPLE/scripts/ci/check_doc_snippets.sh" --audit-all > "$WORK/audit.log" 2>&1; then
+  echo 'SELFTEST_FAIL: full audit missed failing website tutorial' >&2
+  exit 1
+fi
+grep -Fq "FAIL kind=standalone exit=1: $SAMPLE/website/src/content/tutorials/bad.mdx:0" "$WORK/audit.log"
 # Intentional-negative contracts require an exact diagnostic and refusal status.
 cat > "$WORK/refusal-checker" <<'CHECKER'
 #!/usr/bin/env bash
