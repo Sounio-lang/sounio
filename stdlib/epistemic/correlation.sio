@@ -83,12 +83,9 @@ fn var_id_new(id: i64, sensitivity: f64, uncertainty: f64) -> VarID {
 // Maximum number of tracked correlation sources per value
 // (In a real implementation, this would be a Vec)
 //
-// W4 capacity audit: 4 tracked sources, and the 5th is absorbed into
-// residual_u2 SILENTLY -- the value keeps a correct total uncertainty but loses
-// the identity it would need to detect correlation with anything else, and
-// nothing says so. Unlike the checker's noise-source cap (now E178), this one
-// has no diagnostic channel at all: it is a runtime stdlib struct, not a
-// checker.
+// A fifth surviving source contributes variance to residual_u2. Its identity
+// is lost to downstream covariance. The dropped count records each such loss
+// and travels with the value so callers can check for complete identity.
 //
 // Widening it is field-unrolling, not a constant: the slots are s1..s4 spelled
 // out here and re-spelled in correlated_empty, correlated_from_source,
@@ -126,6 +123,11 @@ pub struct CorrelatedValue {
 
     // Residual uncertainty (from sources not tracked)
     residual_u2: f64,   // variance
+    pub dropped: i64,   // Number of source identities absorbed into residual_u2
+}
+
+pub fn correlated_identity_complete(cv: CorrelatedValue) -> bool {
+    return cv.dropped == 0
 }
 
 fn correlated_empty() -> CorrelatedValue {
@@ -139,6 +141,7 @@ fn correlated_empty() -> CorrelatedValue {
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
+        dropped: 0,
     }
 }
 
@@ -156,6 +159,7 @@ pub fn correlated_from_source(value: f64, var_id: i64, uncertainty: f64, conf: f
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
+        dropped: 0,
     }
 }
 
@@ -171,6 +175,7 @@ pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> Correl
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: uncertainty * uncertainty,
+        dropped: 0,     // Fresh-draw variance has no lost identity
     }
 }
 
@@ -381,6 +386,11 @@ fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, 
     result.conf = min_f64(a.conf, b.conf)
     result.source_count = n_tracked
     result.residual_u2 = residual
+    let newly_dropped = n - n_tracked
+    if a.dropped > 9223372036854775807 - b.dropped - newly_dropped {
+        panic("combine_correlated: dropped source count exceeds i64")
+    }
+    result.dropped = a.dropped + b.dropped + newly_dropped
 
     if n_tracked > 0 {
         result.s1_id = ids[0]
@@ -417,7 +427,7 @@ pub fn sub_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue
 }
 
 // Multiply (first-order GUM): y = a·b   (∂y/∂a = b, ∂y/∂b = a)
-fn mul_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
+pub fn mul_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
     return combine_correlated(a, b, b.value, a.value, a.value * b.value)
 }
 
@@ -444,6 +454,7 @@ pub fn scale_correlated(a: CorrelatedValue, k: f64) -> CorrelatedValue with Mut,
         s4_sens: k * a.s4_sens,
         s4_u: a.s4_u,
         residual_u2: k * k * a.residual_u2,
+        dropped: a.dropped,
     }
 }
 
