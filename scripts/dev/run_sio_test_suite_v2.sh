@@ -843,6 +843,7 @@ _run_test_case() {
             local run_args=()
             if [[ -f "${file}.args" ]]; then
                 mapfile -t run_args < "${file}.args"
+                run_args=(-- "${run_args[@]}")
             fi
             output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
             raw_exit=$exit_code

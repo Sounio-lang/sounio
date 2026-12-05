@@ -10,7 +10,7 @@
 # `scripts/ci/*.sh` invoke a higher-level subcommand interface:
 #
 #   <souc> check <file>             typecheck only, no execute
-#   <souc> run   <file> [args...]   typecheck + compile + execute
+#   <souc> run   <file> [--] [args...]   typecheck + compile + execute
 #   <souc> compile <file> -o <out>  typecheck + compile to <out>
 #   <souc> info                     print this wrapper's resolution path
 #   <souc> <file> <out>             raw positional passthrough
@@ -151,7 +151,7 @@ souc-native-wrapper.sh — subcommand wrapper around $RAW_SOUC
 
 Usage:
   $(basename "$0") check <file.sio>             typecheck only
-  $(basename "$0") run   <file.sio> [args...]   compile + execute
+  $(basename "$0") run   <file.sio> [--] [args...]   compile + execute
   $(basename "$0") compile <file.sio> -o <out>  compile to <out>
   $(basename "$0") info                          print resolution path
   $(basename "$0") <file.sio> <out>              raw positional passthrough
@@ -271,6 +271,7 @@ case "${1:-}" in
     chmod +x "$tmp"
     set +e
     shift
+    if [[ "${1:-}" == -- ]]; then shift; fi
     "$tmp" "$@"
     rc=$?
     set -e

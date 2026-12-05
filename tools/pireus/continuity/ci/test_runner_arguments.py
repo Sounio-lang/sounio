@@ -30,17 +30,19 @@ class RunnerArguments(unittest.TestCase):
             fixture = tests / "argv.sio"
             fixture.write_text('''//@ run-pass
 fn main() -> i32 with IO {
-    if arg_count() != 5 { return 31 }
+    if arg_count() != 7 { return 31 }
     if get_arg(0) != "with spaces" { return 32 }
     if get_arg(1) != "" { return 33 }
     if get_arg(2) != "*.sio" { return 34 }
     if get_arg(3) != "$(touch SHOULD_NOT_EXIST)" { return 35 }
     if get_arg(4) != "--flag" { return 36 }
+    if get_arg(5) != "--science-boundary=off" { return 37 }
+    if get_arg(6) != "--" { return 38 }
     0
 }
 ''')
             sidecar = fixture.with_suffix(".sio.args")
-            sidecar.write_text("with spaces\n\n*.sio\n$(touch SHOULD_NOT_EXIST)\n--flag\n")
+            sidecar.write_text("with spaces\n\n*.sio\n$(touch SHOULD_NOT_EXIST)\n--flag\n--science-boundary=off\n--\n")
             command = ["bash", str(root / "scripts/dev/run_sio_test_suite.sh"),
                        "--filter-exact", "argv.sio", "--jobs", "1"]
             run = subprocess.run(command, env=env, cwd=root, capture_output=True,
@@ -48,7 +50,15 @@ fn main() -> i32 with IO {
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("Pass: 1", run.stdout)
             self.assertFalse((root / "SHOULD_NOT_EXIST").exists())
-            sidecar.write_text("wrong\n\n*.sio\n$(touch SHOULD_NOT_EXIST)\n--flag\n")
+            selected = root / "selected.list"
+            selected.write_text(str(fixture) + "\n")
+            default_run = subprocess.run(
+                ["bash", str(ROOT / "scripts/dev/run_sio_test_suite_v2.sh"),
+                 "--test-list", str(selected), "--jobs", "1"], cwd=root,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(default_run.returncode, 0, default_run.stdout + default_run.stderr)
+            self.assertIn("Pass: 1", default_run.stdout)
+            sidecar.write_text("wrong\n\n*.sio\n$(touch SHOULD_NOT_EXIST)\n--flag\n--science-boundary=off\n--\n")
             run = subprocess.run(command, env=env, cwd=root, capture_output=True,
                                  text=True, timeout=60)
             self.assertNotEqual(run.returncode, 0)
