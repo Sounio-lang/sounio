@@ -10,20 +10,61 @@
 // Layout: row-major, C[m][n] = A[m][k] * B[k][n].
 
 pub struct CpuBuf {
-    pub data: *mut f64,
-    pub len: i64,
+    data: *mut f64,
+    len: i64,
+}
+
+// Every element access through ck_get/ck_set
+// is checked against len and exits with status 101 when out of range, the same status as
+// ADR-023 checked indexing; the GEMM kernel checks its whole access window once at entry.
+// CpuBuf's fields are private to this module. Callers read them through
+// ck_ptr/ck_len and change the length only through ck_truncate; ck_empty,
+// ck_view and ck_adopt are the only ways to build one besides ck_alloc.
+pub fn ck_empty() -> CpuBuf {
+    CpuBuf { data: 0 as *mut f64, len: 0 }
+}
+
+pub fn ck_ptr(b: &CpuBuf) -> *mut f64 {
+    b.data
+}
+
+pub fn ck_len(b: &CpuBuf) -> i64 {
+    b.len
+}
+
+// Shrink the logical length; growing past the length the buffer was built with is refused.
+pub fn ck_truncate(b: &!CpuBuf, n: i64) with Mut, Panic {
+    if n < 0 || n > b.len { panic("ck_truncate: length outside [0, len]") }
+    b.len = n
+}
+
+// A view of `base` starting at element `elem_off`, sharing its storage.
+pub fn ck_view(base: &CpuBuf, elem_off: i64) -> CpuBuf with Panic {
+    if elem_off < 0 || elem_off > base.len { panic("ck_view: offset outside [0, len]") }
+    CpuBuf { data: ((base.data as i64) + elem_off * 8) as *mut f64, len: base.len - elem_off }
+}
+
+// Adopt `n` f64 slots at `p` that were allocated outside this module (pinned host
+// memory from the CUDA driver). This is the one place that turns a raw pointer into
+// a CpuBuf; under the Raw effect it carries `with Raw`.
+pub fn ck_adopt(p: *mut f64, n: i64) -> CpuBuf {
+    if n < 0 { exit(101) }
+    CpuBuf { data: p, len: n }
 }
 
 pub fn ck_alloc(n: i64) -> CpuBuf with Alloc {
+    if n < 0 { exit(101) }
     let p = heap_alloc((n * 8) as usize) as *mut f64
     CpuBuf { data: p, len: n }
 }
 
 pub fn ck_set(b: &!CpuBuf, i: i64, v: f64) {
+    if i < 0 || i >= b.len { exit(101) }
     write_f64(b.data, i, v)
 }
 
 pub fn ck_get(b: &CpuBuf, i: i64) -> f64 {
+    if i < 0 || i >= b.len { exit(101) }
     read_f64(b.data, i)
 }
 
@@ -56,6 +97,8 @@ pub fn ck_gemm(a: &CpuBuf, b: &CpuBuf, c: &!CpuBuf, m: i64, n: i64, k: i64) {
 // (0.11 vs 0.16 GFLOP/s, job 16336): strided B column reads lose to
 // streaming despite fewer C accesses - recorded, not repeated.
 pub fn ck_gemm_rows(a: &CpuBuf, b: &CpuBuf, c: &!CpuBuf, r0: i64, r1: i64, n: i64, k: i64) {
+    // One O(1) check covers every access of the loops below (rows r0..r1 of A and C, all of B).
+    if r0 < 0 || r1 < r0 || n < 0 || k < 0 || r1 * k > a.len || k * n > b.len || r1 * n > c.len { exit(101) }
     var i: i64 = r0
     let n4 = (n / 4) * 4
     while i < r1 {
@@ -90,6 +133,7 @@ pub fn ck_gemm_rows(a: &CpuBuf, b: &CpuBuf, c: &!CpuBuf, r0: i64, r1: i64, n: i6
 }
 
 pub fn ck_max_abs_diff(a: &CpuBuf, b: &CpuBuf) -> f64 {
+    if b.len < a.len { exit(101) }
     var m: f64 = 0.0
     var i: i64 = 0
     while i < a.len {

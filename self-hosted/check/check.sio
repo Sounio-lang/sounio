@@ -9,6 +9,7 @@ use io::env::{read_env}
 use check::refinement::*
 use check::types::*
 use check::defs::*
+use check::owl_el::{el_ingest_ontology, el_decide_admissible, el_print_derivation, el_explain_enabled, el_derivation_lines, el_derivation_line}
 use check::env::*
 use check::borrow::*
 use check::units::*
@@ -7277,6 +7278,7 @@ fn checker_collect_ontology_def_inplace(c: *mut Checker, opt: Option<Box<Ontolog
         None => {}
         Some(odef) => {
             let ont_name = (*odef).name
+            el_ingest_ontology((*odef))
             checker_collect_ontology_classes_inplace(c, (*odef).classes, ont_name)
             checker_collect_ontology_disjoints_inplace(c, (*odef).disjoints)
             (*c).ontologies = ontology_table_compute_closure((*c).ontologies)
@@ -17515,21 +17517,86 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
         }
         idx = idx + 1
     }
-    // The closed ontology table (all_ancestor_indices) answers across modules;
-    // the item walk is the single-module path E009 already uses.
-    let ot = (*c).ontologies
-    let a_idx = ontology_table_find(ot, a_name)
-    let b_idx = ontology_table_find(ot, b_name)
-    let entailed = (a_idx >= 0 && b_idx >= 0 && ontology_table_is_subclass(ot, a_idx, b_idx))
-        || checker_onto_name_subclass_walk((*c).ontology_items, a_name, b_name, 0)
-    if !entailed {
+    // Admissibility is OWL 2 EL entailment over every ontology block of the
+    // program (S2a: check/owl_el.sio). An unsatisfiable item class, an
+    // inconsistent ontology, or an ontology the classifier cannot answer for is
+    // refused (E324): admissibility by vacuity is not admissibility.
+    let verdict = el_decide_admissible(a_name, b_name)
+    if verdict == 1 {
+        if el_explain_enabled() {
+            print("note: admissible: ")
+            e035_print_ident(a_name)
+            print(" ⊑ ")
+            e035_print_ident(b_name)
+            print("\n")
+            el_print_derivation(a_name, b_name)
+        }
+        // S2b: write the derivation into arguments 7 (lines) and 8 (count) of
+        // the desugared call, so the binary carries it into the certificate.
+        let nlines = el_derivation_lines(a_name, b_name)
+        if nlines < 0 {
+            checker_report_error_at_inplace(c, e.span, 324, 0, 0, 0)
+            print("   = the derivation does not fit the certificate (more than 48 steps, or a step over 383 bytes)\n")
+            return true
+        }
+        var acur = e.args
+        var aidx: i64 = 0
+        while aidx < 9 {
+            match acur {
+                Some(anode) => {
+                    if aidx == 7 {
+                        var lcur = (*anode).head.args
+                        var li: i64 = 0
+                        while li < 48 {
+                            match lcur {
+                                Some(lnode) => {
+                                    (*lnode).head.name = el_derivation_line(li)
+                                    lcur = (*lnode).tail
+                                }
+                                None => { li = 48 }
+                            }
+                            li = li + 1
+                        }
+                    }
+                    if aidx == 8 {
+                        (*anode).head.int_val = nlines
+                    }
+                    acur = (*anode).tail
+                }
+                None => { aidx = 9 }
+            }
+            aidx = aidx + 1
+        }
+        return true
+    }
+    if verdict == 0 || verdict == 4 {
         checker_report_error_at_inplace(c, e.span, 322, 0, 0, 0)
         print("   = not entailed: ")
         e035_print_ident(a_name)
         print(" ⊑ ")
         e035_print_ident(b_name)
+        if verdict == 4 {
+            print(" (a class is not declared in any ontology)")
+        }
         print("\n")
+        return true
     }
+    checker_report_error_at_inplace(c, e.span, 324, 0, 0, 0)
+    print("   = ")
+    if verdict == 2 {
+        print("the item class is unsatisfiable: ")
+        e035_print_ident(a_name)
+        print(" ⊑ owl:Nothing")
+    } else if verdict == 3 {
+        print("the ontology is inconsistent")
+    } else if verdict == 5 {
+        print("the ontologies exceed the classifier's capacity (S2a)")
+    } else if verdict == 6 {
+        print("an ontology is outside the OWL 2 EL profile (inverse, functional or symmetric roles)")
+    } else {
+        print("a property chain violates the OWL 2 EL range restriction")
+    }
+    print("\n")
     true
 }
 
@@ -24599,6 +24666,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 321 { print("a conformity decision cannot discard the measurement budget: Epistemic, acknowledge and require_confidence are refused inside `with Decide`") }
     else if code == 322 { print("the item is not admissible for this decision: the ontology does not entail its class under the target class") }
     else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
+    else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
