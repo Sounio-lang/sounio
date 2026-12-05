@@ -1,0 +1,281 @@
+// experiments/fusion_moufang/fusion_moufang.sio
+// Numerical test of Moufang identities for evidence fusion F_id (diversity run: N=2000, share in {0, 0.1})
+
+fn abs_f(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn max_f(a: f64, b: f64) -> f64 {
+    if a > b { return a }
+    return b
+}
+
+fn rng_step(s0: u64) -> u64 {
+    var s: u64 = s0
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    return s
+}
+
+fn draw_u01(st: &![u64; 1]) -> f64 with Mut, Div, Panic {
+    let nxt: u64 = rng_step(st[0])
+    st[0] = nxt
+    let top53: u64 = nxt >> 11
+    return (top53 as f64) / 9007199254740992.0
+}
+
+// Value layout: [mu, c0, c1, c2, c3, c4, c5]
+fn make_val(st: &![u64; 1], priv_idx: i64, share: f64) -> [f64; 7] with Mut, Div, Panic {
+    var v: [f64; 7] = [0.0; 7]
+    v[0] = 2.0 * draw_u01(st) - 1.0
+    v[(1 + priv_idx) as usize] = 0.5 + draw_u01(st)
+    var k: i64 = 3
+    while k < 6 {
+        v[(1 + k) as usize] = share * (2.0 * draw_u01(st) - 1.0)
+        k = k + 1
+    }
+    return v
+}
+
+fn cov(a: &[f64; 7], b: &[f64; 7], u2: &[f64; 6]) -> f64 with Mut, Panic {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < 6 {
+        let idx = (1 + i) as usize
+        s = s + (a[idx] * b[idx]) * u2[i as usize]
+        i = i + 1
+    }
+    return s
+}
+
+fn fuse(x: &[f64; 7], y: &[f64; 7], u2: &[f64; 6]) -> [f64; 7] with Mut, Div, Panic {
+    let va: f64 = cov(x, x, u2)
+    let vb: f64 = cov(y, y, u2)
+    let cab: f64 = cov(x, y, u2)
+    let d: f64 = va + vb - 2.0 * cab
+    var r: [f64; 7] = [0.0; 7]
+    if d <= 1.0e-14 * (va + vb) {
+        var i: i64 = 0
+        while i < 7 {
+            r[i as usize] = x[i as usize]
+            i = i + 1
+        }
+        return r
+    }
+    let w: f64 = (vb - cab) / d
+    let omw: f64 = 1.0 - w
+    var i: i64 = 0
+    while i < 7 {
+        r[i as usize] = w * x[i as usize] + omw * y[i as usize]
+        i = i + 1
+    }
+    return r
+}
+
+fn dist(a: &[f64; 7], b: &[f64; 7]) -> f64 with Mut, Panic {
+    var m: f64 = 0.0
+    var i: i64 = 0
+    while i < 7 {
+        m = max_f(m, abs_f(a[i as usize] - b[i as usize]))
+        i = i + 1
+    }
+    return m
+}
+
+fn sort_2000(arr: &![f64; 2000]) with Mut, Div, Panic {
+    var gap: i64 = 1000
+    while gap > 0 {
+        var i: i64 = gap
+        while i < 2000 {
+            let temp: f64 = arr[i as usize]
+            var j: i64 = i
+            while j >= gap {
+                let prev_idx = (j - gap) as usize
+                if arr[prev_idx] > temp {
+                    arr[j as usize] = arr[prev_idx]
+                    j = j - gap
+                } else {
+                    break
+                }
+            }
+            arr[j as usize] = temp
+            i = i + 1
+        }
+        gap = gap / 2
+    }
+}
+
+fn print_sci(x: f64) with IO, Mut, Div, Panic {
+    if x == 0.0 {
+        print("0.000000000000e+00")
+        return
+    }
+    var v: f64 = x
+    if v < 0.0 {
+        print("-")
+        v = 0.0 - v
+    }
+    var exp10: i64 = 0
+    while v >= 10.0 {
+        v = v / 10.0
+        exp10 = exp10 + 1
+    }
+    while v < 1.0 {
+        v = v * 10.0
+        exp10 = exp10 - 1
+    }
+    var digits: i64 = (v * 1000000000000.0 + 0.5) as i64
+    if digits >= 10000000000000 {
+        digits = digits / 10
+        exp10 = exp10 + 1
+    }
+    let lead: i64 = digits / 1000000000000
+    print_int(lead)
+    print(".")
+    var rem: i64 = digits % 1000000000000
+    var divp: i64 = 100000000000
+    while divp >= 1 {
+        let d: i64 = rem / divp
+        print_int(d)
+        rem = rem % divp
+        divp = divp / 10
+    }
+    print("e")
+    if exp10 >= 0 {
+        print("+")
+        if exp10 < 10 {
+            print("0")
+        }
+        print_int(exp10)
+    } else {
+        print("-")
+        let ae: i64 = 0 - exp10
+        if ae < 10 {
+            print("0")
+        }
+        print_int(ae)
+    }
+}
+
+fn report_id(name: string, arr: &![f64; 2000]) with IO, Mut, Div, Panic {
+    sort_2000(arr)
+    let med: f64 = 0.5 * (arr[999] + arr[1000])
+    let mx: f64 = arr[1999]
+    print("  ")
+    print(name)
+    print("  median=")
+    print_sci(med)
+    print("  max=")
+    print_sci(mx)
+    if mx <= 1.0e-12 {
+        print("  HOLD(<=1e-12)\n")
+    } else {
+        print("  FAIL(>1e-12)\n")
+    }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var st: [u64; 1] = [0x9E3779B97F4A7C15]
+    var u2: [f64; 6] = [0.0; 6]
+    var i: i64 = 0
+    while i < 6 {
+        u2[i as usize] = 0.5 + draw_u01(&!st)
+        i = i + 1
+    }
+
+    print("=== SUITE: DIVERSITY_SOUNIO_MADAROS (N=2000, seed=0x9E3779B97F4A7C15) ===\n")
+    print("u2:")
+    i = 0
+    while i < 6 {
+        print(" ")
+        print_sci(u2[i as usize])
+        i = i + 1
+    }
+    print("\n")
+
+    var shares: [f64; 2] = [0.0, 0.1]
+    var si: i64 = 0
+    while si < 2 {
+        let share: f64 = shares[si as usize]
+        var g_assoc: [f64; 2000] = [0.0; 2000]
+        var g_m1: [f64; 2000] = [0.0; 2000]
+        var g_m2: [f64; 2000] = [0.0; 2000]
+        var g_m3: [f64; 2000] = [0.0; 2000]
+        var g_m4: [f64; 2000] = [0.0; 2000]
+        var g_comm: [f64; 2000] = [0.0; 2000]
+        var g_alt: [f64; 2000] = [0.0; 2000]
+
+        var inst: i64 = 0
+        while inst < 2000 {
+            let x = make_val(&!st, 0, share)
+            let y = make_val(&!st, 1, share)
+            let z = make_val(&!st, 2, share)
+
+            let xy = fuse(&x, &y, &u2)
+            let yz = fuse(&y, &z, &u2)
+            let zx = fuse(&z, &x, &u2)
+            let zy = fuse(&z, &y, &u2)
+            let yx = fuse(&y, &x, &u2)
+            let xx = fuse(&x, &x, &u2)
+
+            // ASSOC: (x*y)*z vs x*(y*z)
+            let assoc_l = fuse(&xy, &z, &u2)
+            let assoc_r = fuse(&x, &yz, &u2)
+            g_assoc[inst as usize] = dist(&assoc_l, &assoc_r)
+
+            // M1: z*(x*(z*y)) vs ((z*x)*z)*y
+            let m1_l1 = fuse(&x, &zy, &u2)
+            let m1_l = fuse(&z, &m1_l1, &u2)
+            let m1_r1 = fuse(&zx, &z, &u2)
+            let m1_r = fuse(&m1_r1, &y, &u2)
+            g_m1[inst as usize] = dist(&m1_l, &m1_r)
+
+            // M2: x*(z*(y*z)) vs ((x*y)*z)*z
+            let m2_l1 = fuse(&z, &yz, &u2)
+            let m2_l = fuse(&x, &m2_l1, &u2)
+            let m2_r1 = fuse(&xy, &z, &u2)
+            let m2_r = fuse(&m2_r1, &z, &u2)
+            g_m2[inst as usize] = dist(&m2_l, &m2_r)
+
+            // M3: (z*x)*(y*z) vs (z*(x*y))*z
+            let m3_l = fuse(&zx, &yz, &u2)
+            let m3_r1 = fuse(&z, &xy, &u2)
+            let m3_r = fuse(&m3_r1, &z, &u2)
+            g_m3[inst as usize] = dist(&m3_l, &m3_r)
+
+            // M4: (z*x)*(y*z) vs z*((x*y)*z)
+            let m4_r1 = fuse(&xy, &z, &u2)
+            let m4_r = fuse(&z, &m4_r1, &u2)
+            g_m4[inst as usize] = dist(&m3_l, &m4_r)
+
+            // COMM: x*y vs y*x
+            g_comm[inst as usize] = dist(&xy, &yx)
+
+            // ALT: (x*x)*y vs x*(x*y)
+            let alt_l = fuse(&xx, &y, &u2)
+            let alt_r = fuse(&x, &xy, &u2)
+            g_alt[inst as usize] = dist(&alt_l, &alt_r)
+
+            inst = inst + 1
+        }
+
+        if si == 0 {
+            print("\nshare=0\n")
+        } else {
+            print("\nshare=0.1\n")
+        }
+        report_id("ASSOC", &!g_assoc)
+        report_id("M1   ", &!g_m1)
+        report_id("M2   ", &!g_m2)
+        report_id("M3   ", &!g_m3)
+        report_id("M4   ", &!g_m4)
+        report_id("COMM ", &!g_comm)
+        report_id("ALT  ", &!g_alt)
+
+        si = si + 1
+    }
+
+    return 0
+}
