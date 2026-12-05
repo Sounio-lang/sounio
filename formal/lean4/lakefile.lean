@@ -845,4 +845,4 @@ lean_exe «det-binary32-check» where
 -- ADR-034 proofs over the ordered fields supported by Lean core.
 @[default_target]
 lean_lib Fusion where
-  roots := #[`fusion.Binary]
+  roots := #[`fusion.Binary, `fusion.GLS, `fusion.Reassociation, `fusion.Witness]
