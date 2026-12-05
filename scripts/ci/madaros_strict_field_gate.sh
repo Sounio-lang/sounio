@@ -7,8 +7,8 @@
 #              strict compiles and prints exactly "11 12 2": typed tuple slots
 #              produce no E311
 #   refusal    tests/strict_field/three_struct_slots.sio (a struct in a third
-#              tuple slot, whose `x` sits at different indices in A and B) is
-#              refused with E311 and a nonzero exit, standalone and through an
+#              tuple slot, whose `x` sits at index 0 in A and C but 1 in B, so
+#              the untyped vote picks the wrong word) is refused with E311 and a nonzero exit, standalone and through an
 #              import (tests/strict_field/imported/)
 #   opt-in     the same two refusal programs compile (rc 0) without the switch,
 #              so the refusal is the switch and not a new default
