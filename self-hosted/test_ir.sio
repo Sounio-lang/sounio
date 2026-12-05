@@ -588,7 +588,7 @@ fn irt_fn_item(name: Name, params: Option<Box<ParamList>>, body: Block) -> Item 
         body: body,
         span: Span::dummy(),
         is_kernel: false,
-        is_extern: false,
+        is_extern: false, type_params: None,
     }
     Item {
         kind: ItemKind::ItemFn,
@@ -1755,6 +1755,34 @@ fn ir_test_35_deserialize_refuses_unknown_opcode() -> bool with Mut, Panic, Div,
     restored.fn_count == 0 && SOIR_DESER_REFUSAL_COUNT == before + 1
 }
 
+// T36: an APPEND into a chunk nobody grew is latched, not dropped. #3773's gen2
+// died with SIGILL because ir_module_ensure_builtin_call_targets appended the
+// `str_slice.3` stub with ir_fn_set at fn 12800 (chunk 25, never grown): the
+// write vanished, fn_count advanced, and the call was bound to a nameless,
+// bodiless slot that the backend emitted as ud2. ir_fn_set must latch
+// IR_FN_TABLE_ERR_INDEX there, and the grown path must keep the name.
+fn ir_test_36_append_into_ungrown_chunk_latches() -> bool with Mut, Panic, Div, Alloc {
+    var stub = ir_empty_function()
+    stub.name = ir_name_from_bytes(115, 116, 114, 95, 4)   // "str_"
+
+    // Ungrown chunk: index 1024 is chunk 2; a fresh module has only chunk 0.
+    var module = ir_empty_module()
+    module.fn_count = 1024
+    ir_fn_set(&! module, 1024, stub)
+    module.fn_count = 1025
+    if ir_module_fn_storage_status(&module) != IR_FN_TABLE_ERR_INDEX { return false }
+    if ir_fn_get(&module, 1024).name.len != 0 { return false }
+
+    // Grown first (what the stub site now does): the append keeps its name.
+    var grown = ir_empty_module()
+    grown.fn_count = 1024
+    ir_fn_pool_ensure(&grown, 1024)
+    ir_fn_set(&! grown, 1024, stub)
+    grown.fn_count = 1025
+    ir_module_fn_storage_status(&grown) == IR_FN_TABLE_OK &&
+        ir_fn_get(&grown, 1024).name.len == 4
+}
+
 fn run_ir_tests() -> i32 with IO, Mut, Panic, Div, Alloc {
     var passed: i64 = 0
     var total: i64 = 0
@@ -1835,6 +1863,8 @@ fn run_ir_tests() -> i32 with IO, Mut, Panic, Div, Alloc {
     if ir_test_34_serialize_refuses_long_name() { passed = passed + 1; print("  T34 OK\n") } else { print("  FAIL T34\n") }
     total = total + 1
     if ir_test_35_deserialize_refuses_unknown_opcode() { passed = passed + 1; print("  T35 OK\n") } else { print("  FAIL T35\n") }
+    total = total + 1
+    if ir_test_36_append_into_ungrown_chunk_latches() { passed = passed + 1; print("  T36 OK\n") } else { print("  FAIL T36\n") }
 
     if passed == total { print("\n✅ IR tests: all passed\n") } else { print("\n❌ IR tests: suite fail\n") }
 

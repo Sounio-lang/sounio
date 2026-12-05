@@ -6,7 +6,7 @@
 # invented slot 51 for `.span` and slot 37 for `epsilon` (#1499). This gate
 # measures SOURCE: no live return of that hash may remain, and the field-index
 # lookups must reach `lower_refuse_untyped_field_hash`, which raises hard-error
-# reason 10. Behaviour of a binary needs a from-source Madaros build.
+# reason 11. Behaviour of a binary needs a from-source Madaros build.
 #
 # Negative control: the same check run on a copy of lower.sio with one hash
 # return restored must fail, so a check that cannot see the hash is red.
@@ -31,8 +31,8 @@ check_source() {
     return 1
   fi
   grep -q '^fn lower_refuse_untyped_field_hash(fn_name: Name, field_name: Name) -> i64' "$f" || return 2
-  grep -q 'IR_LOWER_HARD_ERROR_REASON = 10' "$f" || return 3
-  grep -q 'IR_LOWER_HARD_ERROR_REASON == 10' "$f" || return 4
+  grep -q 'IR_LOWER_HARD_ERROR_REASON = 11' "$f" || return 3
+  grep -q 'IR_LOWER_HARD_ERROR_REASON == 11' "$f" || return 4
   grep -qF 'return lower_refuse_untyped_field_hash((*self.current_func).name, field_name)' "$f" || return 5
   grep -qF 'lower_refuse_untyped_field_hash((*self.current_func).name, n)' "$f" || return 6
   return 0
@@ -46,8 +46,8 @@ case "$rc" in
   0) ;;
   1) gate_fail "a live name[0] % 64 field-index hash is back in lower.sio" ;;
   2) gate_fail "lower_refuse_untyped_field_hash is missing" ;;
-  3) gate_fail "the refusal does not set hard-error reason 10" ;;
-  4) gate_fail "hard-error reason 10 has no diagnostic in lower_hard_error_report" ;;
+  3) gate_fail "the refusal does not set hard-error reason 11" ;;
+  4) gate_fail "hard-error reason 11 has no diagnostic in lower_hard_error_report" ;;
   5) gate_fail "field_idx_from_name does not reach the refusal" ;;
   6) gate_fail "field_idx_from_name_simple does not reach the refusal" ;;
   *) gate_fail "unexpected check status $rc" ;;
@@ -62,6 +62,6 @@ neg=$?
 set -e
 [[ "$neg" -ne 0 ]] || gate_fail "negative control: a restored hash return was not detected"
 
-gate_pass "no name-hash field index in lower.sio; refusal reason 10 wired (negative control red: status $neg)"
+gate_pass "no name-hash field index in lower.sio; refusal reason 11 wired (negative control red: status $neg)"
 echo "measured=yes"
 exit 0

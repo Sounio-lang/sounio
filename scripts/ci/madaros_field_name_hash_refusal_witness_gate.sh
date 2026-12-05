@@ -65,7 +65,7 @@ for c in array_elem tuple_elem; do
   grep -qF -e '- `.codec` in function `main`' "$WORK/$c.log" \
     || { sed -n '1,40p' "$WORK/$c.log" >&2; gate_fail "$c: the diagnostic does not name \`.codec\` in \`main\`"; }
   [[ ! -s "$WORK/$c.elf" ]] || gate_fail "$c: an output ELF was written despite the refusal"
-  echo "$c: refused rc=$rc, reason 10 names .codec in main, no ELF"
+  echo "$c: refused rc=$rc, reason 11 names .codec in main, no ELF"
 done
 
 POS="$ROOT/tests/run-pass/field_name_collision_typed_receivers.sio"
@@ -79,6 +79,6 @@ want="20 7 7 5 20"
 got="$(grep -E '^-?[0-9]+$' "$WORK/pos.log" | tr '\n' ' ' | sed 's/ $//')"
 [[ "$got" == "$want" ]] || gate_fail "positive witness printed '$got', want '$want'"
 
-gate_pass "array/tuple-element collisions refused with reason 10 and no ELF; typed collisions print $want"
+gate_pass "array/tuple-element collisions refused with reason 11 and no ELF; typed collisions print $want"
 echo "measured=yes"
 exit 0

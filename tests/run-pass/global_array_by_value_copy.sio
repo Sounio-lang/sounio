@@ -1,0 +1,71 @@
+//@ run-pass
+// A module-level `[T; N]` lives flat in BSS with no object header; its bare
+// rvalue is the data address. Used by value it must be copied. Pre-fix every
+// by-value use was wrong: a call argument read 4 elements late (one 32-byte
+// header) and aliased the global (`bump(G)` wrote G[7]), `var l = G` aliased
+// and shifted, `x = G` stored garbage, `var y: [i64; 64] = G` read G[i+4], and
+// an f64 global summed F[4..7] plus whatever followed it in BSS.
+// Found by the ADR-023 bounds probe in lower.sio's own tg_corr_in(TG_CR_M, ..).
+//@ expect-stdout: 180 local-copy
+//@ expect-stdout: 180 global-after-local-write
+//@ expect-stdout: 1 at-local
+//@ expect-stdout: 180 at-global
+//@ expect-stdout: 99 bump
+//@ expect-stdout: 30 global-after-bump
+//@ expect-stdout: 630 assign-copy
+//@ expect-stdout: 630 global-after-assign-write
+//@ expect-stdout: 180 annotated-let
+//@ expect-stdout: 140 sumf-x10
+
+var G: [i64; 64] = [0; 64]
+var F: [f64; 8] = [0.0; 8]
+
+fn at(arr: [i64; 64], i: i64) -> i64 with Mut, Panic, Div {
+    arr[i as usize]
+}
+
+fn bump(arr: [i64; 64]) -> i64 with Mut, Panic, Div {
+    var a = arr
+    a[3] = 99
+    a[3]
+}
+
+fn sumf(arr: [f64; 8]) -> f64 with Mut, Panic, Div {
+    var s = 0.0
+    var i: i64 = 0
+    while i < 8 { s = s + arr[i as usize]; i = i + 1 }
+    s
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 64 { G[k as usize] = k * 10; k = k + 1 }
+    var j: i64 = 0
+    while j < 8 { F[j as usize] = 0.5 * (j as f64); j = j + 1 }
+
+    var l = G
+    print_int(l[18]); print(" local-copy\n")
+    l[18] = 1
+    print_int(G[18]); print(" global-after-local-write\n")
+    print_int(at(l, 18)); print(" at-local\n")
+    print_int(at(G, 18)); print(" at-global\n")
+    print_int(bump(G)); print(" bump\n")
+    print_int(G[3]); print(" global-after-bump\n")
+
+    var x: [i64; 64] = [0; 64]
+    x = G
+    print_int(x[63]); print(" assign-copy\n")
+    x[63] = 7
+    print_int(G[63]); print(" global-after-assign-write\n")
+    var y: [i64; 64] = G
+    print_int(y[0] + y[18]); print(" annotated-let\n")
+    let s10 = (sumf(F) * 10.0) as i64
+    print_int(s10); print(" sumf-x10\n")
+
+    if at(G, 18) != 180 { return 1 }
+    if G[3] != 30 || G[7] != 70 { return 2 }
+    if G[18] != 180 || G[63] != 630 { return 3 }
+    if x[0] != 0 || x[62] != 620 { return 4 }
+    if s10 != 140 { return 5 }
+    0
+}
