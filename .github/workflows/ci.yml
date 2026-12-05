@@ -1359,6 +1359,10 @@ jobs:
         run: bash scripts/ci/kir0_ptx_gate.sh --selftest
       - name: kir 0-draft rmsnorm -> PTX (Sounio lowering == golden, det@0 lint, shared checker)
         run: bash scripts/ci/kir0_ptx_gate.sh
+      - name: kir 0-draft SASS gate self-test (lowering mutants must be caught)
+        run: bash scripts/ci/kir0_sass_gate.sh --selftest
+      - name: kir 0-draft rmsnorm -> SASS sm_75/sm_89 (Sounio lowering + encoder == C++23 twins == golden, allowlisted control words)
+        run: bash scripts/ci/kir0_sass_gate.sh
       - name: Feature gate (11 tests)
         run: |
           cp /tmp/sounio-selfhost-linux-x86_64/artifacts/souc-stage2 /tmp/final_boot4.elf
@@ -3320,12 +3324,30 @@ jobs:
       # proofs are too heavy for CI and run on the lab cluster through
       # bootstrap/model/seed_proofs.sh; the CPU differential is
       # bootstrap/model/x86diff_gate.sh.
+      # Measured 2026-12-05: step 7 builds in 554 s cold on a 4-core cluster node (Slurm
+      # 34232, peak RSS ~16 GiB) and in 594..744 s on hosted runners, but ran past the job
+      # timeout and was cancelled on three heads of #3813, and a cancelled job's log is lost.
+      # The sampler below and the step timeout make a hang fail this one step, with its
+      # memory trace in the log. The proof command itself is unchanged.
+      - name: Sample runner memory while the Bootstrap model builds
+        run: |
+          cat > "$RUNNER_TEMP/bootstrap-watch.sh" <<'EOF'
+          while sleep 60; do
+            echo "[watch $(date -u +%T)] $(free -m | awk 'NR==2{print "used_mb=" $3 " avail_mb=" $7}') load=$(cut -d' ' -f1-3 /proc/loadavg)"
+            ps -eo pid,etimes,rss,comm --sort=-rss | head -4
+          done
+          EOF
+          nohup bash "$RUNNER_TEMP/bootstrap-watch.sh" > "$RUNNER_TEMP/bootstrap-watch.log" 2>&1 &
       - name: Bootstrap x86 model and short seed runs
+        timeout-minutes: 25
         run: |
           bash bootstrap/model/gen_seed_data.sh /tmp/SeedData.fresh.lean
           cmp /tmp/SeedData.fresh.lean formal/Bootstrap/SeedData.lean
           cd formal
           lake build Bootstrap x86run
+      - name: Runner memory trace of the Bootstrap model build
+        if: always()
+        run: tail -n 60 "$RUNNER_TEMP/bootstrap-watch.log" || true
       # The two Sporos interpreters must agree: the Lean reference (`sporos`,
       # correct by the DAG simulation theorems) and the C++23 one
       # (`bootstrap/model/sporos_fast.cpp`, trusted only through this check).

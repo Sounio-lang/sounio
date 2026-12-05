@@ -1,0 +1,1361 @@
+// self-hosted/gpu/kir/kir0_sass.sio
+// kir 0-draft reader, checker and NVIDIA SASS lowering -- third backend of kir0 (rmsnorm slice),
+// sm_75 (Turing) and sm_89 (Ada). Milestone 1 of the NVIDIA own-SASS + ioctl front
+// (claude/backlog/2026-12-04-nvidia-sass-ioctl-front-decision.md, Project).
+//
+// Spec: self-hosted/gpu/kir/SPEC.md. Input: one canonical kir file and the arch (75 or 89).
+// Output: the kernel as encoder input on stdout, one instruction per line in the grammar of
+// tests/oracles/sass/corpus.tsv ("<arch>\t<FORM>\t<fields>"); self-hosted/gpu/sass_encode.sio
+// turns it into instruction words. No vendor compiler is involved: no PTX, no ptxas.
+//
+// The reader and checker (from the `state` marker to the `emission` marker) are a verbatim
+// copy of kir0_gfx1201.sio; scripts/ci/kir0_sass_gate.sh refuses any drift.
+//
+// Lowering model (fixed, so the program is a function of the text and the arch alone):
+//   one CTA of 32 threads per grid row (ctaid.x = row); ABI slot s is the 64-bit word at
+//   c[0x0][0x160 + 8s]. `requires P < B` exits with no write (hi word nonzero, then low word
+//   >= B when B < 2^32). Loops are warp-uniform: the trip count ceil(dim/32) is the same in
+//   every lane and lane i = lane + 32k is active iff i < dim (predicated loads, FMA, stores),
+//   so no divergent branch and no reconvergence barrier is ever needed; the reduction order is
+//   the declared one (per lane increasing k from +0, then SHFL.BFLY 16 8 4 2 1 with FADD).
+//   Arithmetic: FFMA/FADD/FMUL .FTZ (round to nearest even), I2F/I2FP u32 -> f32 (dim < 2^30).
+//   det.div and det.sqrt are NOT the vendor sequences: they are the integer digit recurrence
+//   of formal/lean4/det/Det/Binary32DivSqrt.lean (restoring division of ma*2^26 by mb, bit-pair
+//   square root of m*2^26, a sticky bit, one round to nearest even, FTZ after rounding,
+//   canonical NaN), unrolled, integer instructions only: no MUFU, no FCHK, no NVIDIA
+//   subroutine. Every stored value is NaN-canonicalised to 0x7FC00000.
+//   Scheduling is conservative: every control word is one of five values observed in ptxas
+//   12.9 output (tests/oracles/sass/ctrl_allowlist.txt): fixed-latency ops stall 13 cycles;
+//   each variable-latency op (S2R, LDG, SHFL, I2F on sm_75) sets barriers and is followed by a
+//   NOP that waits on them; a store sets a read barrier, drained the same way.
+
+// ---------------------------------------------------------------- state (numbers only)
+
+var g_err: i64 = 0
+var g_ls: [i64; 512] = [0; 512]
+var g_le: [i64; 512] = [0; 512]
+var g_nl: i64 = 0
+
+// parameters
+var p_line: [i64; 16] = [0; 16]      // line of the `param` statement (name = token 1)
+var p_kind: [i64; 16] = [0; 16]      // 0 buf, 1 u64, 2 f32
+var p_elem: [i64; 16] = [0; 16]      // buf element: 0 f32, 1 variant
+var p_ndim: [i64; 16] = [0; 16]
+var p_d0: [i64; 16] = [0; 16]        // extent parameter index
+var p_d1: [i64; 16] = [0; 16]
+var p_role: [i64; 16] = [0; 16]      // 0 read, 1 write
+var p_slot: [i64; 16] = [0; 16]      // ABI slot, -1 none
+var p_lo32: [i64; 16] = [0; 16]
+var p_lt32: [i64; 16] = [0; 16]      // tightest `requires p < B` bound, 0 if none
+var g_np: i64 = 0
+var g_var_line: i64 = 0 - 1          // line of `variant`
+var g_var_slot: i64 = 0 - 1          // ABI slot of the variant flag
+var g_nslot: i64 = 0
+
+// structure
+var g_grid_line: i64 = 0 - 1
+var g_grid_bound: i64 = 0 - 1        // parameter index
+var g_body0: i64 = 0                 // first line inside the grid
+var g_body1: i64 = 0                 // the grid's closing line
+var g_nreq_lt: i64 = 0
+var g_req_lt: [i64; 16] = [0; 16]    // parameter indices with `< 0x100000000`, in order
+
+// SSA symbols: name = token 0 of line sym_line (without '%' it is token 0 itself)
+var s_line: [i64; 128] = [0; 128]
+var s_ty: [i64; 128] = [0; 128]      // 0 f32, 1 u64, 2 variant
+var s_scope: [i64; 128] = [0; 128]   // 0 grid, 1 reduce region, 2 map region
+var s_reg: [i64; 128] = [0; 128]
+var s_last: [i64; 128] = [0; 128]    // last line that uses it
+var g_ns: i64 = 0
+
+// lowering
+var g_pass: i64 = 0
+var g_pc: i64 = 0                    // words emitted so far
+var g_lab: [i64; 64] = [0; 64]       // label -> word position (from pass 1)
+var g_nlab: i64 = 0
+var g_maxv: i64 = 0
+var g_maxs: i64 = 0
+var g_vscal0: i64 = 0                // first VGPR of the grid scalars
+var g_vfree0: i64 = 0                // first VGPR above the div/sqrt scratch
+var g_lerr: i64 = 0                  // the lowering refused (message already printed)
+
+// ---------------------------------------------------------------- strings
+
+fn i64_to_string(n: i64) -> string with Mut, Panic, Div, Alloc {
+    if n == 0 { return "0" }
+    if n < 0 { return str_concat("-", i64_to_string(0 - n)) }
+    var digits = ""
+    var x = n
+    while x > 0 {
+        let d = x - (x / 10) * 10
+        digits = str_concat(str_slice("0123456789abcdef", d, d + 1), digits)
+        x = x / 10
+    }
+    digits
+}
+
+fn hex_of(n: i64) -> string with Mut, Panic, Div, Alloc {
+    if n == 0 { return "0x0" }
+    var digits = ""
+    var x = n
+    while x > 0 {
+        let d = x % 16
+        digits = str_concat(str_slice("0123456789abcdef", d, d + 1), digits)
+        x = x / 16
+    }
+    str_concat("0x", digits)
+}
+
+fn cat3(a: string, b: string, c: string) -> string with Mut, Panic, Alloc {
+    str_concat(str_concat(a, b), c)
+}
+
+fn field_at(line: string, delim: i64, idx: i64) -> string with Mut, Panic, Div {
+    let n = str_len(line)
+    var k: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        if i == n || str_char_at(line, i) == delim {
+            if k == idx { return str_slice(line, start, i) }
+            k = k + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+fn count_fields(line: string, delim: i64) -> i64 with Mut, Panic, Div {
+    if str_len(line) == 0 { return 0 }
+    var k: i64 = 1
+    var i: i64 = 0
+    while i < str_len(line) {
+        if str_char_at(line, i) == delim { k = k + 1 }
+        i = i + 1
+    }
+    k
+}
+
+fn starts_with(s: string, p: string) -> bool with Mut, Panic {
+    if str_len(s) < str_len(p) { return false }
+    str_eq(str_slice(s, 0, str_len(p)), p)
+}
+
+// "0x" followed by 1..8 lower-case hex digits (or exactly 0x100000000), else -1
+fn parse_hex(s: string) -> i64 with Mut, Panic, Div {
+    if str_eq(s, "0x100000000") { return 4294967296 }
+    let n = str_len(s)
+    if n < 3 || n > 10 || !starts_with(s, "0x") { return 0 - 1 }
+    var v: i64 = 0
+    var i: i64 = 2
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        var d: i64 = 0 - 1
+        if c >= 48 && c <= 57 { d = c - 48 }
+        if c >= 97 && c <= 102 { d = c - 87 }
+        if d < 0 { return 0 - 1 }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+fn parse_dec(s: string) -> i64 with Mut, Panic, Div {
+    let n = str_len(s)
+    if n == 0 || n > 9 { return 0 - 1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        if c < 48 || c > 57 { return 0 - 1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+// ---------------------------------------------------------------- lines and tokens
+
+fn line_raw(src: string, k: i64) -> string with Mut, Panic {
+    str_slice(src, g_ls[k as usize], g_le[k as usize])
+}
+
+fn indent_of(s: string) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    while i < str_len(s) && str_char_at(s, i) == 32 { i = i + 1 }
+    i
+}
+
+// the line without its indentation
+fn ln(src: string, k: i64) -> string with Mut, Panic {
+    let s = line_raw(src, k)
+    str_slice(s, indent_of(s), str_len(s))
+}
+
+fn tk(src: string, k: i64, t: i64) -> string with Mut, Panic, Div {
+    field_at(ln(src, k), 32, t)
+}
+
+fn nt(src: string, k: i64) -> i64 with Mut, Panic, Div {
+    count_fields(ln(src, k), 32)
+}
+
+fn fail(k: i64, msg: string) with IO, Mut, Panic, Alloc, Div {
+    if g_err == 0 {
+        print("kir0: line ")
+        print(i64_to_string(k + 1))
+        print(": ")
+        println(msg)
+    }
+    g_err = 1
+}
+
+// Split into lines and check the canonical form: LF only, final LF, no blank line, no tab,
+// no trailing space, single spaces between tokens, indentation = 2 x block depth.
+fn split_canonical(src: string) with IO, Mut, Panic, Alloc, Div {
+    let n = str_len(src)
+    if n == 0 || str_char_at(src, n - 1) != 10 {
+        fail(0, "not canonical: the file must end with one LF")
+        return
+    }
+    var start: i64 = 0
+    var i: i64 = 0
+    var depth: i64 = 0
+    while i < n {
+        let c = str_char_at(src, i) as i64
+        if c == 9 || c == 13 { fail(g_nl, "not canonical: tab or CR"); return }
+        // ASCII only: one spelling per kernel (no Unicode normalisation forms, no BOM, no
+        // invalid UTF-8), so the sha256 of the text stays the identity of the kernel
+        if c < 0 || c > 126 { fail(g_nl, "not canonical: byte outside printable ASCII"); return }
+        if c < 32 && c != 10 { fail(g_nl, "not canonical: control byte"); return }
+        if c == 10 {
+            if g_nl >= 512 { fail(g_nl, "slice limit: more than 512 lines"); return }
+            g_ls[g_nl as usize] = start
+            g_le[g_nl as usize] = i
+            let s = str_slice(src, start, i)
+            let m = str_len(s)
+            if m == 0 { fail(g_nl, "not canonical: blank line"); return }
+            if str_char_at(s, m - 1) == 32 { fail(g_nl, "not canonical: trailing space"); return }
+            let ind = indent_of(s)
+            var j: i64 = ind
+            while j + 1 < m {
+                if str_char_at(s, j) == 32 && str_char_at(s, j + 1) == 32 {
+                    fail(g_nl, "not canonical: two spaces between tokens")
+                    return
+                }
+                j = j + 1
+            }
+            let body = str_slice(s, ind, m)
+            var d = depth
+            if str_eq(body, "}") { d = depth - 1 }
+            if d < 0 { fail(g_nl, "unbalanced }"); return }
+            if ind != 2 * d { fail(g_nl, "not canonical: indentation must be 2 x depth"); return }
+            if str_eq(body, "}") { depth = depth - 1 }
+            if str_len(body) >= 2 && str_eq(str_slice(body, str_len(body) - 2, str_len(body)), " {") {
+                depth = depth + 1
+            }
+            g_nl = g_nl + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if depth != 0 { fail(g_nl - 1, "unbalanced {") }
+}
+
+// ---------------------------------------------------------------- symbols
+
+fn param_index(src: string, name: string) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < g_np {
+        if str_eq(tk(src, p_line[k as usize], 1), name) { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+fn sym_index(src: string, name: string) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < g_ns {
+        if str_eq(tk(src, s_line[k as usize], 0), name) { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+fn ty_code(t: string) -> i64 with Mut, Panic {
+    if str_eq(t, "f32") { return 0 }
+    if str_eq(t, "u64") { return 1 }
+    if str_eq(t, "wfmt") { return 2 }
+    0 - 1
+}
+
+// ---------------------------------------------------------------- header and declarations
+
+fn check_header(src: string) -> i64 with IO, Mut, Panic, Alloc, Div {
+    if g_nl < 5 { fail(0, "too short"); return 0 - 1 }
+    if !str_eq(ln(src, 0), "kir 0-draft") { fail(0, "expected `kir 0-draft`"); return 0 - 1 }
+    if !str_eq(ln(src, 1), "use det 0 f32=rne,daz,ftz_after_round nan=0x7fc00000") {
+        fail(1, "the det@0 contract line must read `use det 0 f32=rne,daz,ftz_after_round nan=0x7fc00000`")
+        return 0 - 1
+    }
+    if !str_eq(ln(src, 2), "use simt 0") { fail(2, "expected `use simt 0`"); return 0 - 1 }
+    // order lines: order NAME = strided L init=BITS then bfly d1 .. dk
+    var k: i64 = 3
+    while k < g_nl && str_eq(tk(src, k, 0), "order") {
+        let m = nt(src, k)
+        if m < 8 || !str_eq(tk(src, k, 2), "=") || !str_eq(tk(src, k, 3), "strided") || !str_eq(tk(src, k, 6), "then") || !str_eq(tk(src, k, 7), "bfly") {
+            fail(k, "order: expected `order NAME = strided L init=BITS then bfly d1 .. dk`")
+            return 0 - 1
+        }
+        let lanes = parse_dec(tk(src, k, 4))
+        let it = tk(src, k, 5)
+        if !starts_with(it, "init=") || parse_hex(str_slice(it, 5, str_len(it))) < 0 {
+            fail(k, "order: init=<hex bits>")
+            return 0 - 1
+        }
+        // distances: the powers of two below L, decreasing
+        var expect = lanes / 2
+        var t: i64 = 8
+        while t < m {
+            if parse_dec(tk(src, k, t)) != expect || expect < 1 {
+                fail(k, "order: butterfly distances must be the powers of two below L, decreasing")
+                return 0 - 1
+            }
+            expect = expect / 2
+            t = t + 1
+        }
+        if expect != 0 || lanes < 2 { fail(k, "order: incomplete butterfly"); return 0 - 1 }
+        if lanes != 32 || parse_hex(str_slice(it, 5, str_len(it))) != 0 {
+            fail(k, "gfx1201 slice: only L = 32 with init=0x00000000 is lowered")
+            return 0 - 1
+        }
+        k = k + 1
+    }
+    k
+}
+
+fn check_decls(src: string, k0: i64) with IO, Mut, Panic, Alloc, Div {
+    var k = k0
+    if k >= g_nl { fail(g_nl - 1, "no kernel after the header"); return }
+    if nt(src, k) != 4 || !str_eq(tk(src, k, 0), "kernel") || !str_eq(tk(src, k, 3), "{") || !(str_eq(tk(src, k, 2), "claim=det") || str_eq(tk(src, k, 2), "claim=plain")) {
+        fail(k, "expected `kernel NAME claim=det|plain {`")
+        return
+    }
+    k = k + 1
+    var abi_line: i64 = 0 - 1
+    while k < g_nl && g_err == 0 && !starts_with(ln(src, k), "grid ") {
+        let h = tk(src, k, 0)
+        if str_eq(h, "variant") {
+            if !str_eq(ln(src, k), "variant wfmt f32 bf16") {
+                fail(k, "gfx1201 slice: only `variant wfmt f32 bf16` is lowered")
+                return
+            }
+            g_var_line = k
+        } else if str_eq(h, "param") {
+            if g_np >= 16 { fail(k, "slice limit: 16 params"); return }
+            let i = g_np as usize
+            p_line[i] = k
+            p_slot[i] = 0 - 1
+            p_lo32[i] = 0
+            p_lt32[i] = 0
+            if param_index(src, tk(src, k, 1)) >= 0 { fail(k, "duplicate parameter"); return }
+            let t = tk(src, k, 2)
+            if str_eq(t, "u64") && nt(src, k) == 3 { p_kind[i] = 1 }
+            else if str_eq(t, "f32") && nt(src, k) == 3 { p_kind[i] = 2 }
+            else if (str_eq(t, "buf<f32>") || str_eq(t, "buf<wfmt>")) && nt(src, k) == 5 {
+                p_kind[i] = 0
+                p_elem[i] = 0
+                if str_eq(t, "buf<wfmt>") {
+                    if g_var_line < 0 { fail(k, "buf<wfmt> before `variant wfmt`"); return }
+                    p_elem[i] = 1
+                }
+                let r = tk(src, k, 4)
+                if str_eq(r, "read") { p_role[i] = 0 }
+                else if str_eq(r, "write") { p_role[i] = 1 }
+                else { fail(k, "buffer role must be read or write"); return }
+            } else {
+                fail(k, "param: expected `param NAME u64|f32` or `param NAME buf<T> [extents] read|write`")
+                return
+            }
+            g_np = g_np + 1
+        } else if str_eq(h, "abi") {
+            abi_line = k
+        } else if str_eq(h, "requires") {
+            // checked after all params are known
+        } else if str_eq(h, "result") {
+            var t: i64 = 2
+            if !str_eq(tk(src, k, 1), "counters") { fail(k, "expected `result counters ...`"); return }
+            while t < nt(src, k) {
+                let c = tk(src, k, t)
+                if !(str_eq(c, "nan") || str_eq(c, "oob") || str_eq(c, "det_uncovered")) {
+                    fail(k, "unknown counter")
+                    return
+                }
+                t = t + 1
+            }
+        } else {
+            fail(k, "unknown declaration")
+            return
+        }
+        k = k + 1
+    }
+    if g_err != 0 { return }
+    if k >= g_nl { fail(k0, "no grid"); return }
+    g_grid_line = k
+    // shapes: [a,b] or [a], extents are u64 params
+    var q: i64 = 0
+    while q < g_np {
+        let i = q as usize
+        if p_kind[i] == 0 {
+            let sh = tk(src, p_line[i], 3)
+            let m = str_len(sh)
+            if m < 3 || str_char_at(sh, 0) != 91 || str_char_at(sh, m - 1) != 93 {
+                fail(p_line[i], "shape must be [e] or [e1,e2]")
+                return
+            }
+            let inner = str_slice(sh, 1, m - 1)
+            p_ndim[i] = count_fields(inner, 44)
+            if p_ndim[i] > 2 { fail(p_line[i], "slice limit: rank <= 2"); return }
+            p_d0[i] = param_index(src, field_at(inner, 44, 0))
+            p_d1[i] = 0 - 1
+            if p_ndim[i] == 2 { p_d1[i] = param_index(src, field_at(inner, 44, 1)) }
+            if p_d0[i] < 0 || (p_ndim[i] == 2 && p_d1[i] < 0) {
+                fail(p_line[i], "extent is not a parameter")
+                return
+            }
+            if p_kind[p_d0[i] as usize] != 1 || (p_ndim[i] == 2 && p_kind[p_d1[i] as usize] != 1) {
+                fail(p_line[i], "extent must be a u64 parameter")
+                return
+            }
+        }
+        q = q + 1
+    }
+    // abi: every parameter and the variant exactly once
+    if abi_line < 0 { fail(k0, "no abi"); return }
+    g_nslot = nt(src, abi_line) - 1
+    if g_nslot != 8 { fail(abi_line, "gfx1201 slice: exactly 8 ABI slots (one s_load_b512 of 64 bytes); fill with pad"); return }
+    var s: i64 = 0
+    while s < g_nslot {
+        let t = tk(src, abi_line, s + 1)
+        if str_eq(t, "pad") {
+        } else if str_eq(t, "wfmt:nonzero=bf16") {
+            if g_var_line < 0 || g_var_slot >= 0 { fail(abi_line, "variant slot"); return }
+            g_var_slot = s
+        } else {
+            var name = t
+            var lo = 0
+            if str_len(t) > 5 && str_eq(str_slice(t, str_len(t) - 5, str_len(t)), ":lo32") {
+                name = str_slice(t, 0, str_len(t) - 5)
+                lo = 1
+            }
+            let pi = param_index(src, name)
+            if pi < 0 { fail(abi_line, str_concat("abi: unknown slot ", t)); return }
+            if p_slot[pi as usize] >= 0 { fail(abi_line, "abi: parameter twice"); return }
+            if lo == 1 && p_kind[pi as usize] != 2 { fail(abi_line, "abi: :lo32 is for f32 parameters"); return }
+            if lo == 0 && p_kind[pi as usize] == 2 { fail(abi_line, "abi: an f32 parameter needs :lo32"); return }
+            p_slot[pi as usize] = s
+            p_lo32[pi as usize] = lo
+        }
+        s = s + 1
+    }
+    q = 0
+    while q < g_np {
+        if p_slot[q as usize] < 0 { fail(abi_line, "abi: a parameter has no slot"); return }
+        q = q + 1
+    }
+    if g_var_line >= 0 && g_var_slot < 0 { fail(abi_line, "abi: the variant has no slot"); return }
+    // requires
+    var r = k0 + 1
+    while r < g_grid_line {
+        if str_eq(tk(src, r, 0), "requires") {
+            if nt(src, r) == 4 && str_eq(tk(src, r, 2), "<") {
+                let pi = param_index(src, tk(src, r, 1))
+                if pi < 0 || p_kind[pi as usize] != 1 { fail(r, "requires: u64 parameter expected"); return }
+                let bnd = parse_hex(tk(src, r, 3))
+                if bnd < 1 || bnd > 4294967296 {
+                    fail(r, "gfx1201 slice: `requires P < B` with 0 < B <= 0x100000000")
+                    return
+                }
+                // one entry per parameter (the tightest bound), in order of first appearance
+                if p_lt32[pi as usize] == 0 {
+                    g_req_lt[g_nreq_lt as usize] = pi
+                    g_nreq_lt = g_nreq_lt + 1
+                    p_lt32[pi as usize] = bnd
+                } else if bnd < p_lt32[pi as usize] {
+                    p_lt32[pi as usize] = bnd
+                }
+            } else if nt(src, r) == 4 && str_eq(tk(src, r, 1), "disjoint") {
+                let a = param_index(src, tk(src, r, 2))
+                let b = param_index(src, tk(src, r, 3))
+                if a < 0 || b < 0 || p_kind[a as usize] != 0 || p_kind[b as usize] != 0 {
+                    fail(r, "requires disjoint: two buffers expected")
+                    return
+                }
+            } else {
+                fail(r, "requires: `P < 0x...` or `disjoint A B`")
+                return
+            }
+        }
+        r = r + 1
+    }
+}
+
+// ---------------------------------------------------------------- body check
+
+// operand: SSA value of the given type visible in scope, or a parameter of that type, or
+// (for f32) an 8-digit hex literal. Records the use.
+fn use_operand(src: string, k: i64, t: string, want: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
+    if starts_with(t, "%") {
+        let si = sym_index(src, t)
+        if si < 0 { fail(k, str_concat("undefined value ", t)); return }
+        let sc = s_scope[si as usize]
+        if sc != 0 && sc != scope { fail(k, str_concat("value out of scope: ", t)); return }
+        if s_ty[si as usize] != want { fail(k, str_concat("type mismatch: ", t)); return }
+        s_last[si as usize] = k
+        return
+    }
+    if starts_with(t, "0x") {
+        if want != 0 || str_len(t) != 10 || parse_hex(t) < 0 { fail(k, "f32 literal: 0x + 8 hex digits") }
+        return
+    }
+    let pi = param_index(src, t)
+    if pi < 0 { fail(k, str_concat("unknown operand ", t)); return }
+    let kd = p_kind[pi as usize]
+    if (want == 0 && kd != 2) || (want == 1 && kd != 1) || want == 2 {
+        fail(k, str_concat("type mismatch: ", t))
+    }
+}
+
+fn define(src: string, k: i64, ty: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
+    let name = tk(src, k, 0)
+    if !starts_with(name, "%") || str_len(name) < 2 { fail(k, "SSA names start with %"); return }
+    if sym_index(src, name) >= 0 { fail(k, str_concat("redefinition of ", name)); return }
+    if g_ns >= 128 { fail(k, "slice limit: 128 values"); return }
+    s_line[g_ns as usize] = k
+    s_ty[g_ns as usize] = ty
+    s_scope[g_ns as usize] = scope
+    s_last[g_ns as usize] = k
+    g_ns = g_ns + 1
+}
+
+// `buf [idx]`: returns the buffer index, checking shape agreement with (row var, loop var)
+fn check_index(src: string, k: i64, b: string, idx: string, rowv: string, iv: string, n: string) -> i64 with IO, Mut, Panic, Alloc, Div {
+    let pi = param_index(src, b)
+    if pi < 0 || p_kind[pi as usize] != 0 { fail(k, str_concat("not a buffer: ", b)); return 0 - 1 }
+    let i = pi as usize
+    let np = param_index(src, n)
+    if p_ndim[i] == 2 {
+        if !str_eq(idx, cat3("[", rowv, cat3(",", iv, "]"))) || p_d0[i] != g_grid_bound || p_d1[i] != np {
+            fail(k, "a rank-2 buffer is indexed [row,i] with shape [grid bound, loop bound]")
+            return 0 - 1
+        }
+    } else {
+        if !str_eq(idx, cat3("[", iv, "]")) || p_d0[i] != np {
+            fail(k, "a rank-1 buffer is indexed [i] with shape [loop bound]")
+            return 0 - 1
+        }
+    }
+    pi
+}
+
+fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
+    let gl = g_grid_line
+    if nt(src, gl) != 5 || !str_eq(tk(src, gl, 2), "<") || !str_eq(tk(src, gl, 4), "{") {
+        fail(gl, "expected `grid ROW < BOUND {`")
+        return
+    }
+    let rowv = tk(src, gl, 1)
+    g_grid_bound = param_index(src, tk(src, gl, 3))
+    if g_grid_bound < 0 || p_kind[g_grid_bound as usize] != 1 { fail(gl, "grid bound: u64 parameter"); return }
+    if p_lt32[g_grid_bound as usize] == 0 { fail(gl, "gfx1201 slice: the grid bound needs `requires B < 0x100000000`"); return }
+    // rank-2 buffers: shape [grid bound, n] with one shared n (one row stride), f32 elements
+    var d1: i64 = 0 - 1
+    var q2: i64 = 0
+    while q2 < g_np {
+        let i = q2 as usize
+        if p_kind[i] == 0 && p_ndim[i] == 2 {
+            if p_d0[i] != g_grid_bound { fail(p_line[i], "gfx1201 slice: a rank-2 buffer has shape [grid bound, n]"); return }
+            if d1 >= 0 && p_d1[i] != d1 { fail(p_line[i], "gfx1201 slice: rank-2 buffers share one inner extent"); return }
+            if p_elem[i] != 0 { fail(p_line[i], "gfx1201 slice: rank-2 buffers of variant elements are not lowered"); return }
+            d1 = p_d1[i]
+        }
+        q2 = q2 + 1
+    }
+    g_body0 = gl + 1
+    var k = gl + 1
+    var nreduce: i64 = 0
+    var seen_map = false
+    var seen_op = false
+    while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+        let h = tk(src, k, 0)
+        if seen_map { fail(k, "gfx1201 slice: simt.map must be the last statement of the grid"); return }
+        if str_eq(h, "guard") {
+            if seen_op { fail(k, "gfx1201 slice: guards come first"); return }
+            let pi = param_index(src, tk(src, k, 1))
+            if nt(src, k) != 4 || pi < 0 || p_kind[pi as usize] != 1 || !str_eq(tk(src, k, 2), "!=") || !str_eq(tk(src, k, 3), "0") {
+                fail(k, "gfx1201 slice: only `guard P != 0` (P u64)")
+                return
+            }
+            if p_lt32[pi as usize] == 0 { fail(k, "gfx1201 slice: guard parameter needs `requires P < 0x100000000`"); return }
+        } else if str_eq(h, "simt.map") {
+            seen_op = true
+            seen_map = true
+            if nt(src, k) != 5 || !str_eq(tk(src, k, 2), "<") || !str_eq(tk(src, k, 4), "{") {
+                fail(k, "expected `simt.map I < N {`")
+                return
+            }
+            let iv = tk(src, k, 1)
+            let n = tk(src, k, 3)
+            let np = param_index(src, n)
+            if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 || p_lt32[np as usize] > 1073741824 {
+                fail(k, "gfx1201 slice: map bound is a u64 parameter with `requires N < B`, B <= 0x40000000 (32-bit byte offsets)")
+                return
+            }
+            k = k + 1
+            var nstore: i64 = 0
+            while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+                if str_eq(tk(src, k, 0), "simt.store") {
+                    if nt(src, k) != 4 { fail(k, "expected `simt.store BUF [idx] %v`"); return }
+                    let pi = check_index(src, k, tk(src, k, 1), tk(src, k, 2), rowv, iv, n)
+                    if pi < 0 { return }
+                    if p_role[pi as usize] != 1 { fail(k, "store into a read buffer"); return }
+                    if p_ndim[pi as usize] != 2 { fail(k, "gfx1201 slice: a row grid stores into rank-2 [grid bound, loop bound] buffers (injective writes)"); return }
+                    if p_elem[pi as usize] != 0 { fail(k, "gfx1201 slice: stores of variant elements are not lowered"); return }
+                    if !starts_with(tk(src, k, 3), "%") { fail(k, "gfx1201 slice: a store writes an SSA value"); return }
+                    use_operand(src, k, tk(src, k, 3), p_elem[pi as usize] * 2, 2)
+                    nstore = nstore + 1
+                } else {
+                    if nt(src, k) < 5 || !str_eq(tk(src, k, 2), "=") { fail(k, "expected `%v T = op ...`"); return }
+                    let ty = ty_code(tk(src, k, 1))
+                    let op = tk(src, k, 3)
+                    if str_eq(op, "simt.load") {
+                        if nt(src, k) != 6 { fail(k, "expected `%v T = simt.load BUF [idx]`"); return }
+                        let pi = check_index(src, k, tk(src, k, 4), tk(src, k, 5), rowv, iv, n)
+                        if pi < 0 { return }
+                        if p_role[pi as usize] != 0 { fail(k, "gfx1201 slice: loads only from read buffers"); return }
+                        if ty != p_elem[pi as usize] * 2 { fail(k, "load type differs from the element type"); return }
+                    } else if str_eq(op, "det.widen<wfmt,f32>") {
+                        if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.widen<wfmt,f32> %w`"); return }
+                        use_operand(src, k, tk(src, k, 4), 2, 2)
+                    } else if str_eq(op, "det.mul<f32>") || str_eq(op, "det.add<f32>") {
+                        if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.mul<f32> a b`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                        if !starts_with(tk(src, k, 4), "%") && !starts_with(tk(src, k, 5), "%") {
+                            fail(k, "gfx1201 slice: at least one operand of add/mul is an SSA value")
+                            return
+                        }
+                    } else {
+                        fail(k, str_concat("gfx1201 slice: op not lowered inside map: ", op))
+                        return
+                    }
+                    if g_err != 0 { return }
+                    define(src, k, ty, 2)
+                }
+                k = k + 1
+            }
+            if nstore == 0 { fail(k, "a map without a store has no effect"); return }
+        } else {
+            // %v T = op ...
+            seen_op = true
+            if nt(src, k) < 5 || !str_eq(tk(src, k, 2), "=") { fail(k, "expected `%v T = op ...`"); return }
+            let ty = ty_code(tk(src, k, 1))
+            let op = tk(src, k, 3)
+            if starts_with(op, "simt.block_reduce<") {
+                if nreduce > 0 { fail(k, "gfx1201 slice: one block_reduce"); return }
+                nreduce = 1
+                if str_len(op) < 20 || str_char_at(op, str_len(op) - 1) != 62 {
+                    fail(k, "expected `simt.block_reduce<ORDER>`")
+                    return
+                }
+                let ord = str_slice(op, 18, str_len(op) - 1)
+                var found = false
+                var q: i64 = 3
+                while q < g_grid_line {
+                    if str_eq(tk(src, q, 0), "order") && str_eq(tk(src, q, 1), ord) { found = true }
+                    q = q + 1
+                }
+                if !found { fail(k, str_concat("unknown order ", ord)); return }
+                if nt(src, k) != 10 || !str_eq(tk(src, k, 4), "step=det.fma<f32>") || !str_eq(tk(src, k, 5), "combine=det.add<f32>") || !str_eq(tk(src, k, 7), "<") || !str_eq(tk(src, k, 9), "{") || ty != 0 {
+                    fail(k, "gfx1201 slice: `%v f32 = simt.block_reduce<ORD> step=det.fma<f32> combine=det.add<f32> I < N {`")
+                    return
+                }
+                let iv = tk(src, k, 6)
+                let n = tk(src, k, 8)
+                let np = param_index(src, n)
+                if np < 0 || p_kind[np as usize] != 1 || p_lt32[np as usize] == 0 || p_lt32[np as usize] > 1073741824 {
+                    fail(k, "gfx1201 slice: reduce bound is a u64 parameter with `requires N < B`, B <= 0x40000000 (32-bit byte offsets)")
+                    return
+                }
+                let head = k
+                k = k + 1
+                var yielded = false
+                while k < g_nl && g_err == 0 && !str_eq(ln(src, k), "}") {
+                    if yielded { fail(k, "yield ends the region"); return }
+                    if str_eq(tk(src, k, 0), "yield") {
+                        if nt(src, k) != 3 { fail(k, "fma step yields two f32 values"); return }
+                        if !starts_with(tk(src, k, 1), "%") || !starts_with(tk(src, k, 2), "%") { fail(k, "gfx1201 slice: yield region values"); return }
+                        use_operand(src, k, tk(src, k, 1), 0, 1)
+                        use_operand(src, k, tk(src, k, 2), 0, 1)
+                        yielded = true
+                    } else {
+                        if nt(src, k) != 6 || !str_eq(tk(src, k, 2), "=") || !str_eq(tk(src, k, 3), "simt.load") || ty_code(tk(src, k, 1)) != 0 {
+                            fail(k, "gfx1201 slice: a reduce body is f32 loads then yield")
+                            return
+                        }
+                        let pi = check_index(src, k, tk(src, k, 4), tk(src, k, 5), rowv, iv, n)
+                        if pi < 0 { return }
+                        if p_role[pi as usize] != 0 || p_elem[pi as usize] != 0 { fail(k, "reduce loads an f32 read buffer"); return }
+                        define(src, k, 0, 1)
+                    }
+                    k = k + 1
+                }
+                if !yielded { fail(k, "reduce region without yield"); return }
+                if g_err != 0 { return }
+                // the reduce result is defined by the head line
+                define(src, head, 0, 0)
+            } else if str_eq(op, "det.cvt<u64,f32>") {
+                if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.cvt<u64,f32> P`"); return }
+                let pi = param_index(src, tk(src, k, 4))
+                if pi < 0 || p_kind[pi as usize] != 1 || p_lt32[pi as usize] == 0 {
+                    fail(k, "gfx1201 slice: cvt<u64,f32> of a parameter with `requires < 0x100000000`")
+                    return
+                }
+                define(src, k, 0, 0)
+            } else if str_eq(op, "det.div<f32>") || str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") {
+                if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.OP<f32> a b`"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                use_operand(src, k, tk(src, k, 5), 0, 0)
+                if g_err != 0 { return }
+                if str_eq(op, "det.div<f32>") {
+                    let la = starts_with(tk(src, k, 4), "0x") && f32_code(parse_hex(tk(src, k, 4))) == 255
+                    let lb = starts_with(tk(src, k, 5), "0x") && f32_code(parse_hex(tk(src, k, 5))) == 255
+                    if la || lb {
+                        fail(k, "gfx1201 slice: a div literal must be an inline constant (0, +-0.5, +-1, +-2, +-4)")
+                        return
+                    }
+                } else if !starts_with(tk(src, k, 4), "%") && !starts_with(tk(src, k, 5), "%") {
+                    fail(k, "gfx1201 slice: at least one operand of add/mul is an SSA value")
+                    return
+                }
+                define(src, k, 0, 0)
+            } else if str_eq(op, "det.sqrt<f32>") {
+                if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.sqrt<f32> a`"); return }
+                if !starts_with(tk(src, k, 4), "%") { fail(k, "gfx1201 slice: sqrt of an SSA value"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                if g_err != 0 { return }
+                define(src, k, 0, 0)
+            } else {
+                fail(k, str_concat("unknown op ", op))
+                return
+            }
+        }
+        k = k + 1
+    }
+    if g_err != 0 { return }
+    g_body1 = k
+    if nreduce != 1 || !seen_map { fail(k, "gfx1201 slice: one block_reduce and one final map"); return }
+    // in-place lowerings: the operand of sqrt and of widen must die on that line
+    var j = g_body0
+    while j < g_body1 {
+        let op = tk(src, j, 3)
+        if str_eq(op, "det.sqrt<f32>") || str_eq(op, "det.widen<wfmt,f32>") {
+            let si = sym_index(src, tk(src, j, 4))
+            if si < 0 || s_last[si as usize] != j {
+                fail(j, "gfx1201 slice: the operand of sqrt / widen is rewritten in place and must not be used later")
+                return
+            }
+        }
+        j = j + 1
+    }
+    if k + 2 != g_nl || !str_eq(ln(src, k + 1), "}") { fail(k, "the kernel ends after the grid") }
+}
+
+// ---------------------------------------------------------------- emission
+
+// f32 bit pattern -> gfx1201 operand code; the shared checker uses it for the div-literal
+// limit (kept identical to kir0_gfx1201.sio)
+fn f32_code(bits: i64) -> i64 {
+    if bits == 0 { return 128 }
+    if bits == 1056964608 { return 240 }
+    if bits == 3204448256 { return 241 }
+    if bits == 1065353216 { return 242 }
+    if bits == 3212836864 { return 243 }
+    if bits == 1073741824 { return 244 }
+    if bits == 3221225472 { return 245 }
+    if bits == 1082130432 { return 246 }
+    if bits == 3229614080 { return 247 }
+    255
+}
+
+
+// ---------------------------------------------------------------- SASS program text
+//
+// Control words: the only five values this lowering ever writes (all observed in ptxas 12.9
+// output; tests/oracles/sass/ctrl_allowlist.txt). Field layout: stall[0:3] yield[4]
+// write-barrier[5:7] read-barrier[8:10] wait-mask[11:16] reuse[17:20].
+fn c_alu() -> i64 { 2029 }      // 0x7ed  stall 13: every fixed-latency op
+fn c_var() -> i64 { 51 }        // 0x033  stall 3, yield, write barrier 1, read barrier 0
+fn c_stg() -> i64 { 242 }       // 0x0f2  stall 2, yield, read barrier 0
+fn c_drain() -> i64 { 8178 }    // 0x1ff2 stall 2, yield, wait on barriers 0 and 1
+fn c_br() -> i64 { 2037 }       // 0x7f5  stall 5, yield: BRA, EXIT
+
+fn pt() -> i64 { 7 }
+fn rz() -> i64 { 255 }
+
+var x_arch: i64 = 89
+var x_pass: i64 = 0                  // 0: count and place labels, 1: print
+var x_pc: i64 = 0
+var x_lab: [i64; 8] = [0; 8]         // 0 red, 1 map1, 2 m0, 3 m1
+var x_fv: [i64; 16] = [0; 16]       // fields of the instruction being built
+var x_nf: i64 = 0
+
+// a field as the encoder grammar writes it: decimal up to 9, lower-case 0x hex above,
+// a leading '-' for a negative branch displacement
+fn fv(v: i64) -> string with Mut, Panic, Div, Alloc {
+    if v < 0 { return str_concat("-", i64_to_string(0 - v)) }
+    if v > 9 { return hex_of(v) }
+    i64_to_string(v)
+}
+
+fn fb(v: i64) with Mut, Panic {
+    x_fv[x_nf as usize] = v
+    x_nf = x_nf + 1
+}
+
+fn u32(v: i64) -> i64 {
+    if v < 0 { return v + 4294967296 }
+    v
+}
+
+fn put(form: string) with IO, Mut, Panic, Div, Alloc {
+    if x_pass == 1 {
+        print(i64_to_string(x_arch))
+        print("\t")
+        print(form)
+        print("\t")
+        var i: i64 = 0
+        while i < x_nf {
+            if i > 0 { print(" ") }
+            print(fv(x_fv[i as usize]))
+            i = i + 1
+        }
+        println("")
+    }
+    x_nf = 0
+    x_pc = x_pc + 1
+}
+
+fn label(id: i64) with Mut, Panic { x_lab[id as usize] = x_pc }
+
+// g, gn: guard predicate and its negation (7, 0 = always)
+fn e_rrr(form: string, g: i64, gn: i64, d: i64, a: i64, b: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(b); fb(c_alu()); put(form)
+}
+fn e_rrrr(form: string, g: i64, gn: i64, d: i64, a: i64, b: i64, c: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(b); fb(c); fb(c_alu()); put(form)
+}
+fn iadd3(g: i64, gn: i64, d: i64, a: i64, b: i64, c: i64) with IO, Mut, Panic, Div, Alloc { e_rrrr("IADD3_RRR", g, gn, d, a, b, c) }
+fn isub(g: i64, gn: i64, d: i64, a: i64, c: i64) with IO, Mut, Panic, Div, Alloc { e_rrrr("IADD3_RRR_NC", g, gn, d, a, rz(), c) }
+fn addi(g: i64, gn: i64, d: i64, a: i64, i: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(u32(i)); fb(rz()); fb(c_alu()); put("IADD3_RIR")
+}
+fn lop_i(g: i64, gn: i64, d: i64, a: i64, i: i64, lut: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(u32(i)); fb(rz()); fb(lut); fb(c_alu()); put("LOP3_RIR")
+}
+fn lop_r(g: i64, gn: i64, d: i64, a: i64, b: i64, lut: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(b); fb(rz()); fb(lut); fb(c_alu()); put("LOP3_RRR")
+}
+fn shr(g: i64, gn: i64, d: i64, a: i64, s: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(rz()); fb(s); fb(a); fb(c_alu()); put("SHF_R_U32_HI")
+}
+fn pow2(n: i64) -> i64 with Mut {
+    var p: i64 = 1
+    var i: i64 = 0
+    while i < n { p = p * 2; i = i + 1 }
+    p
+}
+fn shl(g: i64, gn: i64, d: i64, a: i64, s: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(pow2(s)); fb(c_alu()); put("IMAD_SHL_U32")
+}
+fn geu_r(g: i64, gn: i64, p: i64, a: i64, b: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(p); fb(a); fb(b); fb(c_alu()); put("ISETP_GE_U32_RR")
+}
+fn geu_i(g: i64, gn: i64, p: i64, a: i64, i: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(p); fb(a); fb(u32(i)); fb(c_alu()); put("ISETP_GE_U32_RI")
+}
+// SEL d = (P xor pn) ? a : b
+fn sel_r(d: i64, a: i64, b: i64, p: i64, pn: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(pt()); fb(0); fb(d); fb(a); fb(b); fb(p); fb(pn); fb(c_alu()); put("SEL_RRR")
+}
+fn sel_i(d: i64, a: i64, i: i64, p: i64, pn: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(pt()); fb(0); fb(d); fb(a); fb(u32(i)); fb(p); fb(pn); fb(c_alu()); put("SEL_RIR")
+}
+fn movi(g: i64, gn: i64, d: i64, i: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(u32(i)); fb(c_alu()); put("MOV_I")
+}
+fn movr(d: i64, c: i64) with IO, Mut, Panic, Div, Alloc { fb(pt()); fb(0); fb(d); fb(c); fb(c_alu()); put("MOV_R") }
+fn movk(d: i64, k: i64) with IO, Mut, Panic, Div, Alloc { fb(pt()); fb(0); fb(d); fb(k); fb(c_alu()); put("MOVK") }
+fn drain() with IO, Mut, Panic, Div, Alloc { fb(pt()); fb(0); fb(c_drain()); put("NOP") }
+fn exit_if(g: i64, gn: i64) with IO, Mut, Panic, Div, Alloc { fb(g); fb(gn); fb(pt()); fb(0); fb(c_br()); put("EXIT") }
+fn bra(g: i64, gn: i64, id: i64) with IO, Mut, Panic, Div, Alloc {
+    var rel: i64 = 0
+    if x_pass == 1 { rel = (x_lab[id as usize] - (x_pc + 1)) * 16 }
+    fb(g); fb(gn); fb(rel); fb(pt()); fb(0); fb(c_br()); put("BRA")
+}
+fn s2r(d: i64, sr: i64) with IO, Mut, Panic, Div, Alloc { fb(pt()); fb(0); fb(d); fb(sr); fb(c_var()); put("S2R"); drain() }
+fn wide(d: i64, a: i64, b: i64, c: i64) with IO, Mut, Panic, Div, Alloc { e_rrrr("IMAD_WIDE_U32_RRR", pt(), 0, d, a, b, c) }
+fn ldg(g: i64, gn: i64, d: i64, a: i64, u16: bool) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(d); fb(a); fb(0); fb(c_var())
+    if x_arch == 89 {
+        if u16 { put("LDG_E_U16") } else { put("LDG_E") }
+    } else {
+        if u16 { put("LDG_E_U16_SYS") } else { put("LDG_E_SYS") }
+    }
+    drain()
+}
+fn stg(g: i64, gn: i64, a: i64, b: i64) with IO, Mut, Panic, Div, Alloc {
+    fb(g); fb(gn); fb(a); fb(b); fb(0); fb(c_stg())
+    if x_arch == 89 { put("STG_E") } else { put("STG_E_SYS") }
+    drain()
+}
+
+// ---------------------------------------------------------------- det.div / det.sqrt
+// Det/Binary32DivSqrt.lean `div` and `sqrt` (afterRounding), unrolled. Scratch registers from
+// `base`, predicates P4 and P5. The interpreter in tests/oracles/sass/rmsnorm_sass_twin.cpp
+// runs the same instruction sequence against a transliteration of the Lean definitions.
+
+fn nan_bits() -> i64 { 2143289344 }
+
+// q = rne(M, k), k = k0 + [pk]: up iff (M & (2^k - 1)) + (q & 1) >= 2^(k-1) + 1
+fn rne2(q: i64, m: i64, k0: i64, pk: i64, t0: i64, t1: i64, t2: i64, t3: i64, pp: i64) with IO, Mut, Panic, Div, Alloc {
+    var v: i64 = 0
+    while v < 2 {
+        let k = k0 + v
+        var qq = t0
+        var low = t1
+        if v == 1 { qq = t2; low = t3 }
+        shr(pt(), 0, qq, m, k)
+        lop_i(pt(), 0, low, m, pow2(k) - 1, 192)
+        lop_i(pt(), 0, q, qq, 1, 192)
+        iadd3(pt(), 0, low, low, q, rz())
+        geu_i(pt(), 0, pp, low, pow2(k - 1) + 1)
+        addi(pp, 0, qq, qq, 1)
+        v = v + 1
+    }
+    sel_r(q, t2, t0, pk, 0)
+}
+
+fn emit_div(dd: i64, a: i64, b: i64, base: i64) with IO, Mut, Panic, Div, Alloc {
+    let xx = base
+    let yy = base + 1
+    let ss = base + 2
+    let ex = base + 3
+    let ey = base + 4
+    let mx = base + 5
+    let my = base + 6
+    let r = base + 7
+    let q = base + 8
+    let m = base + 9
+    let be = base + 10
+    let t = base + 11
+    let inf = base + 12
+    let res = base + 17
+    let p0: i64 = 4
+    let p1: i64 = 5
+    lop_i(pt(), 0, xx, a, 2147483647, 192)
+    lop_i(pt(), 0, yy, b, 2147483647, 192)
+    lop_r(pt(), 0, t, a, b, 60)
+    lop_i(pt(), 0, ss, t, 2147483648, 192)
+    geu_i(pt(), 0, p0, xx, 8388608)
+    sel_i(xx, xx, 0, p0, 0)
+    geu_i(pt(), 0, p0, yy, 8388608)
+    sel_i(yy, yy, 0, p0, 0)
+    shr(pt(), 0, ex, xx, 23)
+    shr(pt(), 0, ey, yy, 23)
+    lop_i(pt(), 0, mx, xx, 8388607, 192)
+    lop_i(pt(), 0, mx, mx, 8388608, 252)
+    lop_i(pt(), 0, my, yy, 8388607, 192)
+    lop_i(pt(), 0, my, my, 8388608, 252)
+    movr(r, mx)
+    movi(pt(), 0, q, 0)
+    var bit: i64 = 26
+    while bit >= 0 {
+        geu_r(pt(), 0, p0, r, my)
+        isub(p0, 0, r, r, my)
+        lop_i(p0, 0, q, q, pow2(bit), 252)
+        if bit > 0 { iadd3(pt(), 0, r, r, r, rz()) }
+        bit = bit - 1
+    }
+    geu_i(pt(), 0, p0, r, 1)
+    iadd3(pt(), 0, m, q, q, rz())
+    addi(p0, 0, m, m, 1)
+    geu_i(pt(), 0, p1, m, 134217728)
+    rne2(q, m, 3, p1, base + 13, base + 14, base + 15, base + 16, p0)
+    fb(pt()); fb(0); fb(be); fb(ex); fb(382); fb(ey); fb(c_alu()); put("IADD3_RIR_NC")
+    addi(p1, 0, be, be, 1)
+    geu_i(pt(), 0, p0, q, 16777216)
+    movi(p0, 0, q, 8388608)
+    addi(p0, 0, be, be, 1)
+    lop_i(pt(), 0, base + 13, q, 8388607, 192)
+    addi(pt(), 0, base + 14, be, 0 - 256)
+    shl(pt(), 0, base + 14, base + 14, 23)
+    iadd3(pt(), 0, res, base + 13, base + 14, ss)
+    lop_i(pt(), 0, inf, ss, 2139095040, 252)
+    geu_i(pt(), 0, p0, be, 511)
+    sel_r(res, inf, res, p0, 0)
+    geu_i(pt(), 0, p0, be, 257)
+    sel_r(res, res, ss, p0, 0)
+    geu_i(pt(), 0, p0, yy, 8388608)
+    sel_r(res, res, inf, p0, 0)
+    geu_i(pt(), 0, p0, xx, 8388608)
+    sel_r(res, res, ss, p0, 0)
+    geu_i(pt(), 0, p0, yy, 2139095040)
+    sel_r(res, ss, res, p0, 0)
+    geu_i(pt(), 0, p0, xx, 2139095040)
+    sel_r(res, inf, res, p0, 0)
+    lop_r(pt(), 0, t, xx, yy, 252)
+    geu_i(pt(), 0, p0, t, 8388608)
+    sel_i(res, res, nan_bits(), p0, 0)
+    lop_r(pt(), 0, t, xx, yy, 192)
+    geu_i(pt(), 0, p0, t, 2139095040)
+    sel_i(res, res, nan_bits(), p0, 1)
+    geu_i(pt(), 0, p0, yy, 2139095041)
+    sel_i(res, res, nan_bits(), p0, 1)
+    geu_i(pt(), 0, p0, xx, 2139095041)
+    sel_i(res, res, nan_bits(), p0, 1)
+    movr(dd, res)
+}
+
+fn emit_sqrt(dd: i64, a: i64, base: i64) with IO, Mut, Panic, Div, Alloc {
+    let xx = base
+    let ss = base + 1
+    let ee = base + 2
+    let m = base + 3
+    let odd = base + 4
+    let mp = base + 5
+    let bb = base + 6
+    let r = base + 7
+    let root = base + 8
+    let t = base + 9
+    let u = base + 10
+    let ms = base + 11
+    let q = base + 12
+    let be = base + 13
+    let res = base + 18
+    let p0: i64 = 4
+    let p1: i64 = 5
+    lop_i(pt(), 0, xx, a, 2147483647, 192)
+    lop_i(pt(), 0, ss, a, 2147483648, 192)
+    geu_i(pt(), 0, p0, xx, 8388608)
+    sel_i(xx, xx, 0, p0, 0)
+    shr(pt(), 0, ee, xx, 23)
+    lop_i(pt(), 0, m, xx, 8388607, 192)
+    lop_i(pt(), 0, m, m, 8388608, 252)
+    lop_i(pt(), 0, odd, ee, 1, 192)
+    iadd3(pt(), 0, t, m, m, rz())
+    geu_i(pt(), 0, p0, odd, 1)
+    sel_r(mp, t, m, p0, 0)
+    isub(pt(), 0, bb, ee, odd)
+    shr(pt(), 0, bb, bb, 1)
+    movi(pt(), 0, r, 0)
+    movi(pt(), 0, root, 0)
+    var i: i64 = 0
+    while i < 26 {
+        shl(pt(), 0, r, r, 2)
+        if i < 13 {
+            shr(pt(), 0, t, mp, 24 - 2 * i)
+            lop_i(pt(), 0, t, t, 3, 192)
+            iadd3(pt(), 0, r, r, t, rz())
+        }
+        shl(pt(), 0, u, root, 2)
+        addi(pt(), 0, u, u, 1)
+        geu_r(pt(), 0, p0, r, u)
+        isub(p0, 0, r, r, u)
+        iadd3(pt(), 0, root, root, root, rz())
+        addi(p0, 0, root, root, 1)
+        i = i + 1
+    }
+    geu_i(pt(), 0, p0, r, 1)
+    iadd3(pt(), 0, ms, root, root, rz())
+    addi(p0, 0, ms, ms, 1)
+    geu_i(pt(), 0, p1, ms, 67108864)
+    rne2(q, ms, 2, p1, base + 14, base + 15, base + 16, base + 17, p0)
+    addi(pt(), 0, be, bb, 319)
+    addi(p1, 0, be, be, 1)
+    geu_i(pt(), 0, p0, q, 16777216)
+    movi(p0, 0, q, 8388608)
+    addi(p0, 0, be, be, 1)
+    lop_i(pt(), 0, base + 14, q, 8388607, 192)
+    addi(pt(), 0, base + 15, be, 0 - 256)
+    shl(pt(), 0, base + 15, base + 15, 23)
+    iadd3(pt(), 0, res, base + 14, base + 15, rz())
+    geu_i(pt(), 0, p0, be, 511)
+    movi(p0, 0, res, 2139095040)
+    geu_i(pt(), 0, p0, be, 257)
+    movi(p0, 1, res, 0)
+    geu_i(pt(), 0, p0, xx, 2139095040)
+    movi(p0, 0, res, 2139095040)
+    geu_i(pt(), 0, p0, a, 2147483648)
+    movi(p0, 0, res, nan_bits())
+    geu_i(pt(), 0, p0, xx, 8388608)
+    sel_r(res, res, ss, p0, 0)
+    geu_i(pt(), 0, p0, xx, 2139095041)
+    movi(p0, 0, res, nan_bits())
+    movr(dd, res)
+}
+
+// ---------------------------------------------------------------- lowering
+//
+// Registers by role (the slice has one shape; the checker above refuses anything else):
+//   2, 3 requires hi words; 4 dim; 5 row; 6 ng; 7 lane; 8 dim*4; 10:11 pointer scratch;
+//   12:13 x row; 14:15 out row; 16:17 w; 18 trip count; 19, 20 the constants 4 and 2;
+//   21 accumulator; 22 index; 23 trip counter; 24:25 address; 26 first load; 27 shuffle;
+//   28.. scalar SSA values in order; 33, 34 operand a / b when it is a parameter or literal;
+//   35, 36 variant flag; 37 second load (widened in place); 38.. map SSA values; 40.. div/sqrt.
+
+var y_val: [i64; 128] = [0; 128]     // symbol -> register
+var y_nscal: i64 = 28
+var y_nmap: i64 = 38
+
+fn kword(slot: i64) -> i64 { 88 + 2 * slot }     // c[0x0][0x160 + 8 slot] as a word index
+
+fn y_kernel_line(src: string) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < g_nl {
+        if str_eq(tk(src, k, 0), "kernel") { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+// an f32 operand into a register: SSA value, parameter (:lo32), or literal; tmp = 33 or 34
+fn operand(src: string, t: string, tmp: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
+    if starts_with(t, "%") { return y_val[sym_index(src, t) as usize] }
+    if starts_with(t, "0x") { movi(pt(), 0, tmp, parse_hex(t)); return tmp }
+    movk(tmp, kword(p_slot[param_index(src, t) as usize]))
+    tmp
+}
+
+fn lower_map(src: string, k: i64, alt: i64) with IO, Mut, Panic, Div, Alloc {
+    movr(22, 7)
+    movi(pt(), 0, 23, 0)
+    label(2 + alt)
+    geu_r(pt(), 0, 1, 22, 4)
+    var nload: i64 = 0
+    y_nmap = 38
+    var j = k + 1
+    while !str_eq(ln(src, j), "}") {
+        let op = tk(src, j, 3)
+        if str_eq(op, "simt.load") {
+            let b = param_index(src, tk(src, j, 4))
+            var dst: i64 = 26
+            if nload == 1 { dst = 37 }
+            nload = nload + 1
+            y_val[sym_index(src, tk(src, j, 0)) as usize] = dst
+            if p_ndim[b as usize] == 2 {
+                wide(24, 22, 19, 12)
+                ldg(1, 1, dst, 24, false)
+            } else if p_elem[b as usize] == 1 && alt == 1 {
+                wide(24, 22, 20, 16)
+                ldg(1, 1, dst, 24, true)
+            } else {
+                wide(24, 22, 19, 16)
+                ldg(1, 1, dst, 24, false)
+            }
+        } else if str_eq(op, "det.widen<wfmt,f32>") {
+            let ai = sym_index(src, tk(src, j, 4))
+            let r = y_val[ai as usize]
+            if alt == 1 { shl(1, 1, r, r, 16) }
+            y_val[sym_index(src, tk(src, j, 0)) as usize] = r
+        } else if str_eq(op, "det.mul<f32>") {
+            let a = operand(src, tk(src, j, 4), 33)
+            let b = operand(src, tk(src, j, 5), 34)
+            let d = y_nmap
+            y_nmap = y_nmap + 1
+            y_val[sym_index(src, tk(src, j, 0)) as usize] = d
+            e_rrr("FMUL_FTZ_RRR", 1, 1, d, a, b)
+        } else if str_eq(tk(src, j, 0), "simt.store") {
+            let v = operand(src, tk(src, j, 3), 34)
+            fb(pt()); fb(0); fb(3); fb(v); fb(v); fb(c_alu()); put("FSETP_NAN")
+            sel_i(v, v, nan_bits(), 3, 1)
+            wide(24, 22, 19, 14)
+            stg(1, 1, 24, v)
+        }
+        j = j + 1
+    }
+    addi(pt(), 0, 22, 22, 32)
+    addi(pt(), 0, 23, 23, 1)
+    geu_r(pt(), 0, 2, 23, 18)
+    bra(2, 1, 2 + alt)
+    exit_if(pt(), 0)
+}
+
+fn lower_sass(src: string) with IO, Mut, Panic, Div, Alloc {
+    x_pc = 0
+    y_nscal = 28
+    if x_arch == 89 { fb(pt()); fb(0); fb(4); fb(70); fb(c_alu()); put("ULDC64") }  // UR4 = c[0x0][0x118]
+    // requires P < B: exit with no write
+    var q: i64 = 0
+    while q < g_nreq_lt {
+        let rp = g_req_lt[q as usize]
+        let s = p_slot[rp as usize]
+        movk(2 + q, kword(s) + 1)
+        geu_i(pt(), 0, 0, 2 + q, 1)
+        exit_if(0, 0)
+        if p_lt32[rp as usize] < 4294967296 {
+            movk(4, kword(s))
+            geu_i(pt(), 0, 0, 4, p_lt32[rp as usize])
+            exit_if(0, 0)
+        }
+        q = q + 1
+    }
+    // grid: row = ctaid.x < bound
+    s2r(5, 37)
+    movk(6, kword(p_slot[g_grid_bound as usize]))
+    geu_r(pt(), 0, 0, 5, 6)
+    exit_if(0, 0)
+    var k = g_body0
+    while str_eq(tk(src, k, 0), "guard") {
+        geu_i(pt(), 0, 0, 4, 1)
+        exit_if(0, 1)
+        k = k + 1
+    }
+    s2r(7, 33)
+    shl(pt(), 0, 8, 4, 2)
+    var nrow: i64 = 0
+    var p: i64 = 0
+    while p < g_np {
+        if p_kind[p as usize] == 0 && p_ndim[p as usize] == 2 {
+            movk(10, kword(p_slot[p as usize]))
+            movk(11, kword(p_slot[p as usize]) + 1)
+            wide(12 + 2 * nrow, 5, 8, 10)
+            nrow = nrow + 1
+        }
+        p = p + 1
+    }
+    p = 0
+    while p < g_np {
+        if p_kind[p as usize] == 0 && p_ndim[p as usize] == 1 {
+            movk(16, kword(p_slot[p as usize]))
+            movk(17, kword(p_slot[p as usize]) + 1)
+        }
+        p = p + 1
+    }
+    addi(pt(), 0, 18, 4, 31)
+    shr(pt(), 0, 18, 18, 5)
+    movi(pt(), 0, 19, 4)
+    movi(pt(), 0, 20, 2)
+    while k < g_body1 {
+        let op = tk(src, k, 3)
+        if starts_with(op, "simt.block_reduce<") {
+            y_val[sym_index(src, tk(src, k, 0)) as usize] = 21
+            movi(pt(), 0, 21, 0)
+            movr(22, 7)
+            movi(pt(), 0, 23, 0)
+            label(0)
+            geu_r(pt(), 0, 1, 22, 4)
+            var r = k + 1
+            while !str_eq(tk(src, r, 0), "yield") {
+                y_val[sym_index(src, tk(src, r, 0)) as usize] = 26
+                wide(24, 22, 19, 12)
+                ldg(1, 1, 26, 24, false)
+                r = r + 1
+            }
+            let ya = y_val[sym_index(src, tk(src, r, 1)) as usize]
+            let yb = y_val[sym_index(src, tk(src, r, 2)) as usize]
+            e_rrrr("FFMA_FTZ_RRRR", 1, 1, 21, ya, yb, 21)
+            addi(pt(), 0, 22, 22, 32)
+            addi(pt(), 0, 23, 23, 1)
+            geu_r(pt(), 0, 2, 23, 18)
+            bra(2, 1, 0)
+            var d: i64 = 16
+            while d >= 1 {
+                fb(pt()); fb(0); fb(27); fb(21); fb(d); fb(c_var()); put("SHFL_BFLY")
+                drain()
+                e_rrr("FADD_FTZ_RRR", pt(), 0, 21, 21, 27)
+                d = d / 2
+            }
+            k = r + 2
+        } else if str_eq(op, "det.cvt<u64,f32>") {
+            let dd = y_nscal
+            y_nscal = y_nscal + 1
+            y_val[sym_index(src, tk(src, k, 0)) as usize] = dd
+            if x_arch == 89 {
+                fb(pt()); fb(0); fb(dd); fb(4); fb(c_alu()); put("I2FP_F32_U32")
+            } else {
+                fb(pt()); fb(0); fb(dd); fb(4); fb(c_var()); put("I2F_U32")
+                drain()
+            }
+            k = k + 1
+        } else if str_eq(op, "det.div<f32>") || str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") {
+            let a = operand(src, tk(src, k, 4), 33)
+            let b = operand(src, tk(src, k, 5), 34)
+            let dd = y_nscal
+            y_nscal = y_nscal + 1
+            y_val[sym_index(src, tk(src, k, 0)) as usize] = dd
+            if str_eq(op, "det.div<f32>") { emit_div(dd, a, b, 40) }
+            else if str_eq(op, "det.add<f32>") { e_rrr("FADD_FTZ_RRR", pt(), 0, dd, a, b) }
+            else { e_rrr("FMUL_FTZ_RRR", pt(), 0, dd, a, b) }
+            k = k + 1
+        } else if str_eq(op, "det.sqrt<f32>") {
+            let a = operand(src, tk(src, k, 4), 33)
+            let dd = y_nscal
+            y_nscal = y_nscal + 1
+            y_val[sym_index(src, tk(src, k, 0)) as usize] = dd
+            emit_sqrt(dd, a, 40)
+            k = k + 1
+        } else if str_eq(tk(src, k, 0), "simt.map") {
+            if g_var_line >= 0 {
+                movk(35, kword(g_var_slot))
+                movk(36, kword(g_var_slot) + 1)
+                lop_r(pt(), 0, 35, 35, 36, 252)
+                geu_i(pt(), 0, 0, 35, 1)
+                bra(0, 0, 1)
+            }
+            lower_map(src, k, 0)
+            if g_var_line >= 0 {
+                label(1)
+                lower_map(src, k, 1)
+            }
+            k = g_body1
+        } else {
+            k = k + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    if arg_count() != 2 || (!str_eq(get_arg(1), "75") && !str_eq(get_arg(1), "89")) {
+        println("usage: kir0_sass file.kir <75|89>")
+        return 2
+    }
+    let path = get_arg(0)
+    if str_eq(get_arg(1), "75") { x_arch = 75 } else { x_arch = 89 }
+    let fsz = file_size(path)
+    if fsz <= 0 {
+        println("kir0: cannot read input (missing, not a regular file, or empty)")
+        return 2
+    }
+    let src = read_file(path)
+    if str_len(src) != fsz {
+        println("kir0: cannot read input (read returned fewer bytes than its size)")
+        return 2
+    }
+    split_canonical(src)
+    if g_err != 0 { return 1 }
+    let k = check_header(src)
+    if g_err != 0 { return 1 }
+    check_decls(src, k)
+    if g_err != 0 { return 1 }
+    check_body(src)
+    if g_err != 0 { return 1 }
+    x_pass = 0
+    lower_sass(src)
+    x_pass = 1
+    lower_sass(src)
+    0
+}
