@@ -1681,7 +1681,8 @@ impl Parser {
         if parser_peek(p) == TokenKind::Const && parser_peek_ahead(p, 1) == TokenKind::Fn {
             p = p.advance()
         }
-        if parser_peek(p) == TokenKind::Async && parser_peek_ahead(p, 1) == TokenKind::Fn {
+        let is_async = parser_peek(p) == TokenKind::Async && parser_peek_ahead(p, 1) == TokenKind::Fn
+        if is_async {
             p = p.advance()
         }
 
@@ -1731,7 +1732,7 @@ impl Parser {
         } else if is_claim_decl {
             parse_claim_item(p, visibility)
         } else if item_kind == TokenKind::Fn {
-            p.parse_fn_item(visibility, is_kernel)
+            p.parse_fn_item(visibility, is_kernel, is_async)
         } else if item_kind == TokenKind::Struct {
             p.parse_struct_item(is_linear, is_affine, visibility)
         } else if item_kind == TokenKind::Enum {
@@ -2094,7 +2095,7 @@ impl Parser {
     // Function: fn name(params) -> RetType with Effects { body }
     // ============================================================
 
-    fn parse_fn_item(self, visibility: Visibility, is_kernel: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
+    fn parse_fn_item(self, visibility: Visibility, is_kernel: bool, is_async: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
         let pfi_k = self.peek()
         if pfi_k != TokenKind::Fn {
             // Recovery: consume one token so callers never stall.
@@ -2157,7 +2158,7 @@ impl Parser {
         // Return type
         let pair2 = p.parse_optional_return_type()
         p = pair2.0
-        let ret_ty = pair2.1
+        var ret_ty = pair2.1
         // Effects
         // p came from pair2.0 (SIZE_HINT type) — use parser_peek free fn
         var effects_opt: Option<Box<EffectList>> = None
@@ -2169,7 +2170,7 @@ impl Parser {
         // Body
         let pair4 = p.parse_block()
         p = pair4.0
-        let body = pair4.1
+        var body = pair4.1
         if parser_peek(p) == TokenKind::With {
             let pair5 = p.parse_effect_list()
             p = pair5.0
@@ -2189,6 +2190,23 @@ impl Parser {
             GLOBAL_VAR_INIT_CUR_PUB = 1
         } else {
             GLOBAL_VAR_INIT_CUR_PUB = 0
+        }
+        if is_async {
+            var block_expr = mk_expr(ExprKind::ExprBlock, span)
+            block_expr.block = Some(Box::new(body))
+            var thunk = mk_expr(ExprKind::ExprClosure, span)
+            thunk.closure_body = Some(Box::new(block_expr))
+            thunk.closure_return = ret_ty
+            thunk.closure_effects = effects_opt
+            let result = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None,
+                expr: Some(Box::new(thunk)), target: None, assign_op: AssignOp::AssignEq }
+            body = Block { stmts: Some(Box::new(StmtList { head: result, tail: None })), span: span }
+            var future_ty = dummy_type_expr()
+            future_ty.kind = TypeExprKind::TypeFn
+            future_ty.span = span
+            future_ty.inner = ret_ty
+            future_ty.effects = effects_opt
+            ret_ty = Some(Box::new(future_ty))
         }
         items_maybe_record_pure_fn_const(name, &params_opt, &effects_opt, &body)
         GLOBAL_VAR_INIT_CUR_PUB = 1
@@ -2645,7 +2663,7 @@ impl Parser {
                     // corrupted the call and SIGSEGV'd on every impl method; it built only
                     // because the type error is a non-fatal warning. Methods default private.
                     ITEMS_IN_IMPL = 1
-                    let pair2 = p.parse_fn_item(method_visibility, false)
+                    let pair2 = p.parse_fn_item(method_visibility, false, false)
                     ITEMS_IN_IMPL = 0
                     p = pair2.0
                     let method = pair2.1
@@ -5067,7 +5085,7 @@ impl Parser {
                 return p.parse_extern_fn_item(visibility)
             }
         }
-        p.parse_fn_item(visibility, false)
+        p.parse_fn_item(visibility, false, false)
     }
 
 }
@@ -5837,6 +5855,7 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
     pa = pa.expect(TokenKind::LBrace)
 
     // Parse body: op declarations and reassociate strategy
+    var basis_fields: Option<Box<FieldDefList>> = None
     var rev_ops: Option<Box<AlgebraOpDeclList>> = None
     // -1 = `reassociate:` OMITTED. The checker derives a fail-closed strategy from the
     // declared multiplication laws (collect_algebra_def); an omitted clause is NOT a claim of
@@ -5868,6 +5887,26 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
                 reassoc = 0  // free -- an EXPLICIT claim, distinct from the omitted -1
             }
             pa = pa.advance()  // consume strategy name
+        } else if name_eq_lit(entry_name, "basis") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            var scalar = dummy_type_expr()
+            match over_ty {
+                Some(t) => { scalar = *t }
+                None => {
+                    let n = make_name("i64")
+                    scalar.kind = TypeExprKind::TypeNamed
+                    scalar.path = AstPath { segments: StringList { head_buf: n.buf, head_len: n.len, tail: None }, seg_count: 1 }
+                }
+            }
+            var more = true
+            while more {
+                let field = FieldDef { name: pa.current_name(), ty: scalar, is_pub: true, span: pa.current_span() }
+                pa = pa.expect_ident()
+                basis_fields = Some(Box::new(FieldDefList { head: field, tail: basis_fields }))
+                more = parser_peek(pa) == TokenKind::Comma
+                if more { pa = pa.advance() }
+            }
         } else {
             // Parse op declaration (add: ..., mul: ...)
             let op_pair = parse_algebra_op_decl(pa)
@@ -5890,13 +5929,23 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
         span: span,
     }
 
+    var layout: Option<Box<StructDef>> = None
+    var kind = ItemKind::ItemAlgebra
+    match basis_fields {
+        Some(fields) => {
+            layout = Some(Box::new(StructDef { name: name, type_params: None,
+                fields: reverse_field_def_list_opt(Some(fields)), is_linear: false, is_affine: false, span: span }))
+            kind = ItemKind::ItemStruct
+        }
+        None => {}
+    }
     (pa, Item {
-        kind: ItemKind::ItemAlgebra,
+        kind: kind,
         span: span,
         visibility: visibility,
         name: name,
         fn_def: None,
-        struct_def: None,
+        struct_def: layout,
         enum_def: None,
         impl_def: None,
         type_alias_ty: None,
@@ -5960,7 +6009,7 @@ fn parse_study_item(p: Parser, visibility: Visibility) -> (Parser, Item) with Mu
 
         if parser_peek(pa) == TokenKind::Fn {
             // visibility param is a Visibility struct, not a bool (see parse_impl_item).
-            let fn_pair = pa.parse_fn_item(visibility_private(), false)
+            let fn_pair = pa.parse_fn_item(visibility_private(), false, false)
             pa = fn_pair.0
         } else if entry_name.len == 10 && entry_name.buf[0] == 104 as i8 && entry_name.buf[9] == 115 as i8 {
             let hyp_pair = parse_study_hypothesis(pa)
