@@ -1326,11 +1326,61 @@ fn lower_sass(src: string) with IO, Mut, Panic, Div, Alloc {
     }
 }
 
+// ---------------------------------------------------------------- div / sqrt sweep kernel
+//
+// `kir0_sass --divsqrt <75|89>`: a measurement kernel, not a kir program. It runs the very
+// emit_div / emit_sqrt sequences the rmsnorm lowering uses, one element per thread, so the
+// integer-recurrence div and sqrt can be compared on silicon against x86 divss / sqrtss.
+// ABI (u64 parameters at c[0x0][0x160 + 8s]): slot 0 a[], 1 b[], 2 out_div[], 3 out_sqrt[],
+// 4 n (< 2^32). One CTA of 32 threads per 32 elements: i = ctaid.x * 32 + lane, lanes with
+// i >= n load and store nothing. out_div[i] = div(a[i], b[i]), out_sqrt[i] = sqrt(a[i]).
+// Registers: 5 ctaid, 7 lane, 8 ctaid*32, 6 n, 19 the constant 4, 10:11..16:17 pointers,
+// 22 i, 24:25 address, 26 a, 37 b, 28 div, 29 sqrt, 40.. div/sqrt scratch.
+
+fn lower_divsqrt() with IO, Mut, Panic, Div, Alloc {
+    x_pc = 0
+    if x_arch == 89 { fb(pt()); fb(0); fb(4); fb(70); fb(c_alu()); put("ULDC64") }  // UR4 = c[0x0][0x118]
+    s2r(5, 37)
+    s2r(7, 33)
+    shl(pt(), 0, 8, 5, 5)
+    iadd3(pt(), 0, 22, 8, 7, rz())
+    movk(6, kword(4))
+    geu_r(pt(), 0, 1, 22, 6)
+    movi(pt(), 0, 19, 4)
+    movk(10, kword(0))
+    movk(11, kword(0) + 1)
+    wide(24, 22, 19, 10)
+    ldg(1, 1, 26, 24, false)
+    movk(12, kword(1))
+    movk(13, kword(1) + 1)
+    wide(24, 22, 19, 12)
+    ldg(1, 1, 37, 24, false)
+    emit_div(28, 26, 37, 40)
+    emit_sqrt(29, 26, 40)
+    movk(14, kword(2))
+    movk(15, kword(2) + 1)
+    wide(24, 22, 19, 14)
+    stg(1, 1, 24, 28)
+    movk(16, kword(3))
+    movk(17, kword(3) + 1)
+    wide(24, 22, 19, 16)
+    stg(1, 1, 24, 29)
+    exit_if(pt(), 0)
+}
+
 // ---------------------------------------------------------------- main
 
 fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    if arg_count() == 2 && str_eq(get_arg(0), "--divsqrt") && (str_eq(get_arg(1), "75") || str_eq(get_arg(1), "89")) {
+        if str_eq(get_arg(1), "75") { x_arch = 75 } else { x_arch = 89 }
+        x_pass = 0
+        lower_divsqrt()
+        x_pass = 1
+        lower_divsqrt()
+        return 0
+    }
     if arg_count() != 2 || (!str_eq(get_arg(1), "75") && !str_eq(get_arg(1), "89")) {
-        println("usage: kir0_sass file.kir <75|89>")
+        println("usage: kir0_sass file.kir <75|89>  |  kir0_sass --divsqrt <75|89>")
         return 2
     }
     let path = get_arg(0)
