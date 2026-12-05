@@ -1,5 +1,9 @@
 //@ run-pass
 //@ requires: madaros
+//@ timeout: 120
+// The compiled program runs 24 s on one core (measured 2026-11-17, identical on
+// a Madaros built from main and from this branch); under 4 parallel CI jobs
+// that crosses the 30 s default, so the bound is stated here.
 // M11 priority classes: 5 sequences over 4 slots force one
 // victim spill; the victim is requeued, its spill log re-admitted,
 // and its rows are recomputed bit-exact against sequential single
@@ -12,10 +16,10 @@
 // slot's preempt bit fires (free-slot admission sets no bit,
 // so pre-M12 code fails this mode).
 use llm::attn_gpu::llama_sample_greedy
-use llm::llama::{Llama, llama_forward, llama_load, paged_kv_new_batch}
+use llm::llama::{Llama, kv_new, llama_forward, llama_load, paged_kv_new_batch}
 use llm::serve::{svb_pump, svb_qpush, SvQueue, SvSlot}
-use hetero::runtime::{Runtime, rt_open}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use hetero::runtime::{rt_ready, Runtime, rt_open}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_empty, ck_get, ck_set}
 
 fn cmp_rows(a: &CpuBuf, b: &CpuBuf, n: i64) -> bool with Mut, Panic {
     var i: i64 = 0
@@ -108,7 +112,7 @@ fn scenario(m: &!Llama, rt: &Runtime, use_gpu: bool, pagedev: bool, mode: i64) -
         rmax[3] = 60
         rmax[4] = 60
     }
-    var t_ids: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
+    var t_ids: [CpuBuf; 8] = [ck_empty(); 8]
     var fe: i64 = 0
     t_ids[0] = ck_alloc(4)
     while fe < 4 { ck_set(&!t_ids[0], fe, bank[fe] as f64); fe = fe + 1 }
@@ -309,7 +313,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
     if !scenario(&!m, &rt, false, false, 1) { ok = false }
     if !scenario(&!m, &rt, false, false, 2) { ok = false }
     if !scenario(&!m, &rt, false, false, 3) { ok = false }
-    if rt.ready {
+    if rt_ready(&rt) {
         var m2 = llama_load("tests/fixtures/tiny-random-Llama")
         if !m2.loaded { ok = false }
         if !scenario(&!m2, &rt, true, false, 0) { ok = false }

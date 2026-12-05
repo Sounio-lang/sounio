@@ -22,6 +22,7 @@
 // Unit dimension vector (7 base SI dimensions)
 // ============================================================
 
+use parser::ast::{name_eq}
 pub struct UnitDim {
     pub exponents: [i64; 7],   // [mass, length, time, temp, amount, current, luminosity]
     pub scale_num: i64,        // Scale factor numerator (for unit conversions)
@@ -108,6 +109,61 @@ fn unit_dim_length_per_time() -> UnitDim with Mut, Panic, Div {
 // Dimension arithmetic
 // ============================================================
 
+// Greatest common divisor of two scale components (sign ignored; 0 maps to 1
+// so that a malformed scale never divides by zero).
+fn unit_scale_gcd(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    var x = a
+    if x < 0 { x = 0 - x }
+    var y = b
+    if y < 0 { y = 0 - y }
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    if x == 0 { return 1 }
+    x
+}
+
+// Scales are fractions num/den. Multiplication and division build them as
+// unreduced products, so the same scale can arrive with different spellings:
+// mg * (umol / (mg * L)) yields 1000000/1000 while umol / L is 1000/1. Equal
+// scales must compare equal whatever their spelling, otherwise a correct
+// conversion chain (the creatinine bridge mg/dL -> umol/L) is refused.
+// Reduce after every operation, and compare the REDUCED components: a reduced
+// fraction with a positive denominator is unique, so equal scales have equal
+// components. Cross-multiplication is avoided on purpose: it overflows i64 for
+// valid scales such as cal^4 = 74818113841/244140625, and the x86 overflow
+// guards would then trap during type checking.
+pub fn unit_dim_reduce_scale(d: UnitDim) -> UnitDim with Mut, Panic, Div {
+    var r = d
+    let g = unit_scale_gcd(d.scale_num, d.scale_den)
+    r.scale_num = d.scale_num / g
+    r.scale_den = d.scale_den / g
+    if r.scale_den < 0 {
+        r.scale_num = 0 - r.scale_num
+        r.scale_den = 0 - r.scale_den
+    }
+    r
+}
+
+pub fn unit_scale_eq(a: UnitDim, b: UnitDim) -> bool with Mut, Panic, Div {
+    let ra = unit_dim_reduce_scale(a)
+    let rb = unit_dim_reduce_scale(b)
+    ra.scale_num == rb.scale_num && ra.scale_den == rb.scale_den
+}
+
+// num_a/den_a * num_b/den_b with cross-reduction BEFORE the products, so the
+// intermediate values stay as small as the reduced result allows.
+fn unit_scale_mul_into(r: UnitDim, num_a: i64, den_a: i64, num_b: i64, den_b: i64) -> UnitDim with Mut, Panic, Div {
+    let g1 = unit_scale_gcd(num_a, den_b)
+    let g2 = unit_scale_gcd(num_b, den_a)
+    var out = r
+    out.scale_num = (num_a / g1) * (num_b / g2)
+    out.scale_den = (den_a / g2) * (den_b / g1)
+    unit_dim_reduce_scale(out)
+}
+
 // Multiply: add exponents
 pub fn unit_dim_mul(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
     var result = a
@@ -116,9 +172,7 @@ pub fn unit_dim_mul(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
         result.exponents[i as usize] = a.exponents[i as usize] + b.exponents[i as usize]
         i = i + 1
     }
-    result.scale_num = a.scale_num * b.scale_num
-    result.scale_den = a.scale_den * b.scale_den
-    result
+    unit_scale_mul_into(result, a.scale_num, a.scale_den, b.scale_num, b.scale_den)
 }
 
 // Divide: subtract exponents
@@ -130,9 +184,8 @@ pub fn unit_dim_div(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
         i = i + 1
     }
     // Scale: a/b
-    result.scale_num = a.scale_num * b.scale_den
-    result.scale_den = a.scale_den * b.scale_num
-    result
+    // a / b = a * (den_b / num_b)
+    unit_scale_mul_into(result, a.scale_num, a.scale_den, b.scale_den, b.scale_num)
 }
 
 // Check if two dimensions are compatible (same exponents, scale may differ)
@@ -159,7 +212,7 @@ pub fn unit_registry_find_dim(reg: UnitRegistry, d: UnitDim) -> i64 with Mut, Pa
     var i: i64 = 0
     while i < reg.count {
         let e = reg.entries[i as usize].dim
-        if unit_dim_compatible(e, d) && e.scale_num == d.scale_num && e.scale_den == d.scale_den {
+        if unit_dim_compatible(e, d) && unit_scale_eq(e, d) {
             return i
         }
         i = i + 1
