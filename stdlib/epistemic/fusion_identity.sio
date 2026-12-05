@@ -7,7 +7,7 @@
 // R4 = invalid covariance/domain, R5 = unrepresentable identity or capacity,
 // R6 = unusable numerical solution. Only status 0 carries a fusion result.
 // No reassociation of a sequential subtree is performed here.
-use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated}
+use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated}
 
 pub struct FusionObservation {
     pub id: i64,
@@ -773,13 +773,47 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         return refusal(union, sol.status, x.ob0.id, y.ob0.id)
     }
     var out = union
-    var cv = correlated_independent(0.0, 0.0, 1.0)
+    // Each axis has at most four source IDs. Accumulate all signed amplitudes
+    // before enforcing the four surviving slots of the observed joint value.
+    var ids: [i64; 16] = [0; 16]
+    var amplitudes: [f64; 16] = [0.0; 16]
+    var units: [f64; 16] = [0.0; 16]
+    var sources = 0
+    var mean = 0.0
+    var confidence = correlated_confidence(union.axis0.cv)
     i = 0
     while i < union.axes {
         let operand = unpack_axis(union, joint_axis_at(union, i))
         out = append_pedigree(out, operand, sol.weights[i])
-        cv = linear_cv(cv, operand.cv, 1.0, sol.weights[i])
-        if !correlated_identity_complete(cv) { return refusal(out, 5, operand.ob0.id, out.ob0.id) }
+        if out.status != 0 { return out }
+        mean = mean + sol.weights[i] * operand.cv.value
+        let conf = correlated_confidence(operand.cv)
+        if conf < confidence { confidence = conf }
+        var j = 0
+        while j < operand.cv.source_count {
+            let id = get_source_id(operand.cv, j)
+            var k = 0
+            while k < sources && ids[k] != id { k = k + 1 }
+            if k == sources {
+                if sources == 16 { return refusal(out, 5, id, operand.ob0.id) }
+                ids[k] = id
+                sources = sources + 1
+            }
+            let u = get_source_u(operand.cv, j)
+            if fusion_abs(u) > units[k] { units[k] = fusion_abs(u) }
+            amplitudes[k] = amplitudes[k] + sol.weights[i] * (get_source_sens(operand.cv, j) * u)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var cv = correlated_independent(mean, 0.0, confidence)
+    i = 0
+    while i < sources {
+        if amplitudes[i] != 0.0 {
+            if cv.source_count == 4 { return refusal(out, 5, ids[i], out.ob0.id) }
+            let source = correlated_from_source(0.0, ids[i], units[i], confidence)
+            cv = combine_correlated(cv, source, 1.0, amplitudes[i] / units[i], mean)
+        }
         i = i + 1
     }
     set_fused_value(out, cv)
