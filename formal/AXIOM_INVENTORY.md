@@ -270,6 +270,4 @@ To be filled by CI. **Last known (2026-10-05), reported, not regenerated:**
 Every other entry in the table above has no recorded result yet; read it
 from the CI log.
 
-The N-14 entry/call fragment in `formal/lean4/SounioModulePrivacy.lean` reports its read witnesses, pure-entry induction and conditional force-field bridge through the lean4 package report.
-The Revision 2 projection in `SounioPrivateOperands` adds `d1pp_sound` and `pointer_sources_closed` (propext), plus three axiom-free auxiliary checks.
-The operational refinement `SounioPrivateExecution` registers eight additional claims, including `d1pp_execution_sound` and `reachable_pointer_sources` (propext and Quot.sound).
+The lean4 report audits every theorem in SounioModulePrivacy, SounioPrivateOperands, SounioPrivateExecution and SounioRawCallStack. The shared call-stack preservation and pointer-source results depend on propext and Quot.sound. The Review 1 receipt classifies all declarations by proof scope. Full-calculus and Madaros correspondence are open.

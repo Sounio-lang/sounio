@@ -21,6 +21,7 @@ import SounioForceFieldComplex
 import SounioModulePrivacy
 import SounioPrivateOperands
 import SounioPrivateExecution
+import SounioRawCallStack
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -90,38 +91,74 @@ import SounioPrivateExecution
 #print axioms Sounio.ForceFieldComplex.pairwise_faces_are_faces
 #print axioms Sounio.ForceFieldComplex.cite_first_on_intersection
 
--- N-14 step 2, entry/call fragment.
+-- N-14: SounioModulePrivacy
+#print axioms Sounio.ModulePrivacy.listed_rules_allow_unhandled_entry
+#print axioms Sounio.ModulePrivacy.issued_read_of_covered_operands
 #print axioms Sounio.ModulePrivacy.outside_p12_needs_raw
 #print axioms Sounio.ModulePrivacy.handled_p12_fails_h2
 #print axioms Sounio.ModulePrivacy.parameter_read_fails_discharge
-#print axioms Sounio.ModulePrivacy.listed_rules_allow_unhandled_entry
-#print axioms Sounio.ModulePrivacy.issued_read_of_covered_operands
 #print axioms Sounio.ModulePrivacy.raw_entry_reaches_forged
+#print axioms Sounio.ModulePrivacy.pure_step
 #print axioms Sounio.ModulePrivacy.pure_entry_issued
 #print axioms Sounio.ModulePrivacy.pure_entry_system_face
-
--- N-14 Revision 2 projections.
-#print axioms Sounio.ModulePrivacy.Revision2.d1pp_sound
-#print axioms Sounio.ModulePrivacy.Revision2.local_cpuBuf
-#print axioms Sounio.ModulePrivacy.Revision2.transport_origin
-#print axioms Sounio.ModulePrivacy.Revision2.public_payload_counterexample
-#print axioms Sounio.ModulePrivacy.Revision2.pointer_sources_closed
-#print axioms Sounio.ModulePrivacy.Revision2.additional_pointer_roots
-#print axioms Sounio.ModulePrivacy.Revision2.local_ck_ptr_before_after
-#print axioms Sounio.ModulePrivacy.Revision2.operands_and_heap_issued
-#print axioms Sounio.ModulePrivacy.Revision2.public_update_reachable
 #print axioms Sounio.ModulePrivacy.uniform_read_iff_untainted
-#print axioms Sounio.ModulePrivacy.checked_write_frames_other_cells
 #print axioms Sounio.ModulePrivacy.checked_index_exits
+#print axioms Sounio.ModulePrivacy.checked_write_frames_other_cells
 #print axioms Sounio.ModulePrivacy.neighboring_index_witness
 #print axioms Sounio.ModulePrivacy.foreign_private_refused
 
--- Operational refinement of N-14 Revision 2.
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.original_roots_incomplete
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_pointer_sources
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_place_pointer
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_null_pointer
+-- N-14: SounioPrivateOperands
+#print axioms Sounio.ModulePrivacy.Revision2.local_cpuBuf
+#print axioms Sounio.ModulePrivacy.Revision2.local_ck_ptr_before_after
+#print axioms Sounio.ModulePrivacy.Revision2.transport_origin
+#print axioms Sounio.ModulePrivacy.Revision2.d1pp_sound
+#print axioms Sounio.ModulePrivacy.Revision2.operands_and_heap_issued
+#print axioms Sounio.ModulePrivacy.Revision2.public_payload_counterexample
+#print axioms Sounio.ModulePrivacy.Revision2.public_update_reachable
+#print axioms Sounio.ModulePrivacy.Revision2.pointer_sources_closed
+#print axioms Sounio.ModulePrivacy.Revision2.additional_pointer_roots
+
+-- N-14: SounioPrivateExecution
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.empty_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.record_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.write_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.pure_read_coverage
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.step_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.execution_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.d1pp_execution_sound
 #print axioms Sounio.ModulePrivacy.Revision2.Execution.typed_fresh_requires_h2
 #print axioms Sounio.ModulePrivacy.Revision2.Execution.issued_local_roundtrip
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.d1pp_execution_sound
-#print axioms Sounio.ModulePrivacy.Revision2.Execution.pure_read_coverage
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_place_pointer
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_null_pointer
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.original_roots_incomplete
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.ptr_step_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.prun_consistent
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_pointer_sources
+
+-- N-14: SounioRawCallStack
+#print axioms Sounio.ModulePrivacy.Calls.checked_match
+#print axioms Sounio.ModulePrivacy.Calls.put_ok
+#print axioms Sounio.ModulePrivacy.Calls.resolved_data
+#print axioms Sounio.ModulePrivacy.Calls.decode_ok
+#print axioms Sounio.ModulePrivacy.Calls.ptr_at_ok
+#print axioms Sounio.ModulePrivacy.Calls.param_ok
+#print axioms Sounio.ModulePrivacy.Calls.local_preserves
+#print axioms Sounio.ModulePrivacy.Calls.stack_cons
+#print axioms Sounio.ModulePrivacy.Calls.step_preserves
+#print axioms Sounio.ModulePrivacy.Calls.emptyOK
+#print axioms Sounio.ModulePrivacy.Calls.enter_ok
+#print axioms Sounio.ModulePrivacy.Calls.shared_issued
+#print axioms Sounio.ModulePrivacy.Calls.t1_issued_only
+#print axioms Sounio.ModulePrivacy.Calls.t5_d1pp_sound
+#print axioms Sounio.ModulePrivacy.Calls.t6_reachable_sources
+#print axioms Sounio.ModulePrivacy.Calls.iterate_reaches
+#print axioms Sounio.ModulePrivacy.Calls.boundary_run
+#print axioms Sounio.ModulePrivacy.Calls.boundary_forged_reachable
+#print axioms Sounio.ModulePrivacy.Calls.boundary_all_other_checks
+#print axioms Sounio.ModulePrivacy.Calls.mismatched_decode_is_forged
+#print axioms Sounio.ModulePrivacy.Calls.h2_excludes_mismatched_load
+#print axioms Sounio.ModulePrivacy.Calls.null_load_store_fault
+#print axioms Sounio.ModulePrivacy.Calls.enumerate
+#print axioms Sounio.ModulePrivacy.Calls.pointer_sources_across_calls
+#print axioms Sounio.ModulePrivacy.Calls.borrowed_pointer_returns
+#print axioms Sounio.ModulePrivacy.Calls.public_bound_forge_conflicts_h2
