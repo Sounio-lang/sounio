@@ -38,6 +38,11 @@ chmod +x "$BUILD_DIR/stack-probe"
 codesign -s - -f "$BUILD_DIR/stack-probe"
 "$BUILD_DIR/stack-probe" >"$BUILD_DIR/stack.stdout.log"
 test "$(<"$BUILD_DIR/stack.stdout.log")" = 20000
+# Exercise the effect checker's nested pointer store with the exact ARM64 seed.
+"$SEED_BIN" tests/run-pass/nested_pointer_field_store.sio "$BUILD_DIR/store-probe" --target aarch64-macos >"$BUILD_DIR/store-build.log" 2>&1
+chmod +x "$BUILD_DIR/store-probe"
+codesign -s - -f "$BUILD_DIR/store-probe"
+"$BUILD_DIR/store-probe"
 node "$ROOT_DIR/scripts/ci/source_marker_index_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
 node "$ROOT_DIR/scripts/ci/function_lookup_index_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
 node "$ROOT_DIR/scripts/ci/epistemic_pass_profile_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
