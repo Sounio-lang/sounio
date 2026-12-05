@@ -39,6 +39,7 @@ use check::ontology_side_table_cache::{
 }
 use check::mod::{check_policy_requirements_to_ir}
 use parser::ast::*
+use parser::parser::parser_span_int_literal_u64_band
 use ir::ir::*
 use check::hyper::{resolve_algebra_name}
 
@@ -2619,6 +2620,10 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
             Some(args) => {
                 match (*args).tail {
                     None => {
+                        if checker_unit_expr_has_unknown_name((*c).units, (*args).head) {
+                            checker_report_error_at_inplace(c, span, 325, 0, 0, 0)
+                            return ty_error()
+                        }
                         let dim = checker_unit_dim_from_type_expr((*c).units, (*args).head)
                         return checker_ty_from_unit_dim(c, dim)
                     }
@@ -3134,7 +3139,7 @@ fn checker_lower_array_type_mut(c: *mut Checker, inner_opt: Option<Box<TypeExpr>
     match inner_opt {
         Some(inner_te) => {
             let elem_ty = checker_lower_type_expr_mut(c, *inner_te)
-            let size = lower_array_size(size_opt)
+            let size = checker_lower_array_size_mut(c, size_opt)
             ty_array(elem_ty, size)
         }
         None => ty_error()
@@ -3799,6 +3804,8 @@ fn checker_unit_dim_from_type_expr(reg: UnitRegistry, ty: TypeExpr) -> UnitDim w
     var base_dim = unit_dim_dimensionless()
     if base_idx >= 0 {
         base_dim = reg.get_dim(base_idx)
+    } else if unit_lazy_builtin_id(base_name) > 0 {
+        base_dim = unit_lazy_builtin_dim(unit_lazy_builtin_id(base_name))
     }
     match ty.type_args {
         Some(args) => {
@@ -3819,6 +3826,27 @@ fn checker_unit_dim_from_type_expr(reg: UnitRegistry, ty: TypeExpr) -> UnitDim w
     } else {
         base_dim
     }
+}
+
+// True when some leaf name of a f64<UnitExpr> annotation is neither registered nor a
+// lazily registered builtin. Mirrors the traversal of checker_unit_dim_from_type_expr.
+fn checker_unit_expr_has_unknown_name(reg: UnitRegistry, ty: TypeExpr) -> bool with Mut, Panic, Div, Alloc {
+    var unknown = false
+    match ty.type_args {
+        Some(args) => { unknown = checker_unit_expr_has_unknown_name(reg, (*args).head) }
+        None => {
+            let nm = checker_unit_path_first_name(ty.path)
+            if reg.find(nm) < 0 && unit_lazy_builtin_id(nm) == 0 { unknown = true }
+        }
+    }
+    if unknown { return true }
+    if ty.kind == TypeExprKind::TypeReference || ty.kind == TypeExprKind::TypeRefMut {
+        match ty.inner {
+            Some(inner) => { return checker_unit_expr_has_unknown_name(reg, *inner) }
+            None => {}
+        }
+    }
+    false
 }
 
 fn checker_ty_from_unit_dim(c: *mut Checker, dim: UnitDim) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -6231,6 +6259,7 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("read_f64"))
     checker_bind_import_unknown_inplace(c, make_name("write_f64"))
     checker_bind_import_unknown_inplace(c, make_name("write_file"))
+    checker_bind_import_unknown_inplace(c, make_name("append_file"))
     checker_bind_import_unknown_inplace(c, make_name("print"))
     checker_bind_import_unknown_inplace(c, make_name("print_int"))
     checker_bind_import_unknown_inplace(c, make_name("print_u64"))
@@ -6666,7 +6695,15 @@ fn lit_param_in_scope(c: *mut Checker, struct_name: Name, pname: Name) -> bool w
 }
 
 fn checker_unit_index_for(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc {
-    (*c).units.find(name)
+    let found = (*c).units.find(name)
+    if found >= 0 { return found }
+    let lazy = unit_lazy_builtin_id(name)
+    if lazy > 0 {
+        let before = (*c).units.count
+        (*c).units = (*c).units.register(name, unit_lazy_builtin_dim(lazy))
+        if (*c).units.count > before { return before }
+    }
+    0 - 1
 }
 
 
@@ -6701,6 +6738,9 @@ fn unit_dim_from_type_expr(reg: UnitRegistry, te: TypeExpr, depth: i64) -> UnitD
         let idx = reg.find(nm)
         if idx >= 0 {
             return reg.get_dim(idx)
+        }
+        if unit_lazy_builtin_id(nm) > 0 {
+            return unit_lazy_builtin_dim(unit_lazy_builtin_id(nm))
         }
         return unit_dim_dimensionless()
     }
@@ -7974,7 +8014,10 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
-                if !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
+                let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
+                if tail_unit_verdict == 2 {
+                    checker_report_unit_return_mismatch_inplace(c, (*fd).span, body_ty.unit_id, sig2.return_type.unit_id)
+                } else if tail_unit_verdict != 1 && !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
                     checker_report_mismatch_inplace(c, (*fd).span, 8, sig2.return_type, body_ty)
                 }
                 // The implicit tail return carries the same obligation as an
@@ -8542,7 +8585,10 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
-                if !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
+                let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
+                if tail_unit_verdict == 2 {
+                    checker_report_unit_return_mismatch_inplace(c, (*fd).span, body_ty.unit_id, sig2.return_type.unit_id)
+                } else if tail_unit_verdict != 1 && !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
                     checker_report_mismatch_inplace(c, (*fd).span, 8, sig2.return_type, body_ty)
                 }
                 // Free-function implicit tail return. Same obligation and same
@@ -9194,6 +9240,43 @@ fn checker_check_opt_expr_inplace(c: *mut Checker, opt: Option<Box<Expr> >) -> T
     }
 }
 
+// Unit check at a return position (spec UNIT-006: declared returns).
+// 0 = not a unit question, defer to the ordinary type check.
+// 1 = units agree (dimension and scale), accept even if registry indexes differ.
+// 2 = mismatch: a bare number or another dimension/scale into a unit-typed
+//     return. A unit-typed value returned as bare f64 stays accepted
+//     (tests/run-pass/unit_energy_explicit_conversion.sio).
+fn checker_return_unit_verdict(c: *mut Checker, val_ty: TypeEntry, ret_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if val_ty.kind != TypeKind::TyF64 || ret_ty.kind != TypeKind::TyF64 {
+        return 0
+    }
+    if ret_ty.unit_id < 0 {
+        return 0
+    }
+    if val_ty.unit_id < 0 {
+        return 2
+    }
+    if checker_units_addable(c, val_ty.unit_id, ret_ty.unit_id) {
+        return 1
+    }
+    2
+}
+
+fn checker_report_unit_return_mismatch_inplace(c: *mut Checker, span: Span, val_uid: i64, ret_uid: i64) with Mut, Panic, Div, Alloc, IO {
+    (*c).had_error = true
+    (*c).error_count = (*c).error_count + 1
+    print("error[E041]: unit mismatch in return value\n")
+    print("  returned unit: ")
+    if val_uid >= 0 {
+        print_unit_dim(checker_unit_dim_at(c, val_uid))
+    } else {
+        print("(dimensionless)")
+    }
+    print("\n  declared return unit: ")
+    print_unit_dim(checker_unit_dim_at(c, ret_uid))
+    print("\n")
+}
+
 fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     (*c).last_literal_kind = 0  // so the flag reflects ONLY this return value expr
     let val_ty = checker_check_opt_expr_inplace(c, e.left)
@@ -9211,7 +9294,10 @@ fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
             if is_epistemic_type((*c).current_return_type) && is_epistemic_type(val_ty) {
                 ret_expr_ok = checker_knowledge_subsumes(c, val_ty, (*c).current_return_type)
             }
-            if !ret_expr_ok {
+            let ret_unit_verdict = checker_return_unit_verdict(c, val_ty, (*c).current_return_type)
+            if ret_unit_verdict == 2 {
+                checker_report_unit_return_mismatch_inplace(c, e.span, val_ty.unit_id, (*c).current_return_type.unit_id)
+            } else if !ret_expr_ok && ret_unit_verdict != 1 {
                 checker_report_mismatch_inplace(c, e.span, 8, (*c).current_return_type, val_ty)
             }
             // A refinement must hold at the RETURN too, not only at a binding.
@@ -9275,6 +9361,17 @@ fn checker_check_expr_group_a_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else if e.kind == ExprKind::ExprFloatLit {
         (*c).last_literal_float = e.float_val
         (*c).last_literal_kind = 2
+        if e.path.seg_count == 1 {
+            // `10.0<m>`: brand the literal with its unit (spec UNIT-003).
+            let lit_unit_name = checker_unit_path_first_name(e.path)
+            let lit_uid = checker_unit_index_for(c, lit_unit_name)
+            if lit_uid < 0 {
+                checker_report_error_at_inplace(c, e.span, 325, 0, 0, 0)
+                return (true, ty_error())
+            }
+            (*c).last_literal_kind = 0
+            return (true, ty_with_unit(ty_f64(), lit_uid))
+        }
         return (true, checker_float_literal_type(e))
     } else if e.kind == ExprKind::ExprBoolTrue {
         return (true, ty_bool())
@@ -10302,6 +10399,13 @@ fn checker_report_unit_mismatch_inplace(c: *mut Checker, span: Span, left_uid: i
         print("(dimensionless)")
     }
     print("\n")
+    if left_uid >= 0 && right_uid >= 0 {
+        if unit_dim_compatible(checker_unit_dim_at(c, left_uid), checker_unit_dim_at(c, right_uid)) {
+            print("  note: same dimension, different scale; convert explicitly with `as`\n")
+        } else {
+            print("  note: unit dimension mismatch\n")
+        }
+    }
 }
 
 // A REAL *mut transcription of check_binary_units, replacing a bridge that
@@ -10957,7 +11061,63 @@ fn checker_record_hyper_expr_inplace(c: *mut Checker, span: Span, algebra_tag: i
     (*c).hyper_exprs = add_result.0
 }
 
+// One warning per call site, however many times the checker walks the body.
+// A single `madaros build` checks the same function body three times with
+// three separate Checker instances: compiler_visibility_preflight
+// (compiler/main.sio), the verdict pass inside
+// bridge_lower_single_module_box_scoped (compiler/module_frontend.sio), and
+// check_program_epistemic_into (check/mod.sio). Each walk reached
+// checker_check_hessian_metric_expr_inplace, so one hessian_of call site
+// printed W047 three times (9 blocks for the 3 sites in
+// tests/run-pass/epistemic_hessian_of.sio). The per-instance w046_* span
+// table cannot dedup across those instances, so the emitted set lives in
+// process globals, keyed by (code, fn-name hash, start, end): distinct
+// call sites have distinct spans and still warn; a replay of the same site
+// does not. Span.file_id cannot be part of the key: each walk re-loads and
+// re-parses the source, so the same site arrives with a different file_id
+// (a file_id-keyed table measured 6 W047 for 3 sites, not 3). The current
+// function name is stable across the walks and keeps two same-offset sites
+// in different functions apart. Synthetic spans (start == end == 0) carry
+// no site identity and always print. Overflow past 512 distinct sites
+// means later ones may repeat; that is a capacity limit, stated, not a
+// silent cap.
+var CHECKER_WARN_EMITTED_COUNT: i64 = 0
+var CHECKER_WARN_EMITTED_CODE: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_FN: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_START: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_END: [i64; 512] = [0; 512]
+
+fn checker_warning_already_emitted(c: *mut Checker, code: i64, span: Span) -> bool with Mut {
+    if span.start <= 0 && span.end <= 0 { return false }
+    var fn_hash: i64 = 0
+    var fi: i64 = 0
+    while fi < (*c).current_fn_name.len && fi < 384 {
+        fn_hash = fn_hash * 31 + (*c).current_fn_name.buf[fi as usize] as i64
+        fi = fi + 1
+    }
+    var i: i64 = 0
+    while i < CHECKER_WARN_EMITTED_COUNT && i < 512 {
+        if CHECKER_WARN_EMITTED_CODE[i as usize] == code
+            && CHECKER_WARN_EMITTED_FN[i as usize] == fn_hash
+            && CHECKER_WARN_EMITTED_START[i as usize] == span.start
+            && CHECKER_WARN_EMITTED_END[i as usize] == span.end {
+            return true
+        }
+        i = i + 1
+    }
+    if CHECKER_WARN_EMITTED_COUNT < 512 {
+        let n = CHECKER_WARN_EMITTED_COUNT
+        CHECKER_WARN_EMITTED_CODE[n as usize] = code
+        CHECKER_WARN_EMITTED_FN[n as usize] = fn_hash
+        CHECKER_WARN_EMITTED_START[n as usize] = span.start
+        CHECKER_WARN_EMITTED_END[n as usize] = span.end
+        CHECKER_WARN_EMITTED_COUNT = n + 1
+    }
+    false
+}
+
 fn checker_report_warning_at_inplace(c: *mut Checker, span: Span, code: i64, msg_a: i64, msg_b: i64, msg_c: i64) with Mut, IO, Panic, Div {
+    if checker_warning_already_emitted(c, code, span) { return }
     (*c).warning_count = (*c).warning_count + 1
     print("warning[W")
     if code < 100 { print("0") }
@@ -14198,6 +14358,15 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
 // calls this helper, so the loop frame no longer keeps its temporaries live
 // across the nested call -- it can release them before recursing.
 fn checker_check_call_arg_post_inplace(c: *mut Checker, call_span: Span, arg_expr: Expr, arg_ty: TypeEntry, param_ty: TypeEntry, has_param_info: bool, primitive_exact: bool, implicit_borrow: bool) with Mut, Panic, Div, Alloc, IO {
+    // SIO-428: refuse a decimal literal whose true value exceeds i64 MAX when
+    // it is passed to a signed parameter — it would silently run as the wrapped
+    // negative (the print_int(9223372036854775809) repro). Checked before every
+    // fast path in this helper; a u64 parameter is not signed and keeps
+    // accepting the bit pattern. An unknown-import parameter (TyUnknown) is
+    // refused too: the callee reads the born-i64 word and declares no u64.
+    if has_param_info && checker_expr_is_decimal_band_literal(arg_expr) && checker_is_signed_or_unknown_int_target(param_ty) {
+        checker_report_error_at_inplace(c, arg_expr.span, 326, 0, 0, 0)
+    }
     if has_param_info && !primitive_exact {
         if !checker_call_arg_types_compatible_inplace(c, arg_expr, arg_ty, param_ty) {
             checker_report_mismatch_inplace(c, call_span, 9, param_ty, arg_ty)
@@ -15673,6 +15842,18 @@ fn checker_check_print_i64_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry w
         Some(_) => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         None => {}
     }
+    // SIO-428: print_int/print_char read the argument as an i64 word. A decimal
+    // literal whose true value exceeds i64 MAX has no i64 value and would
+    // silently print the wrapped negative (the card repro). Refuse; spell the
+    // bit pattern in hex or bind it u64 and print_u64 it.
+    match first_arg {
+        Some(arg) => {
+            if checker_expr_is_decimal_band_literal(*arg) {
+                checker_report_error_at_inplace(c, (*arg).span, 326, 0, 0, 0)
+            }
+        }
+        None => {}
+    }
     let arg_ty = checker_check_opt_expr_inplace(c, first_arg)
     if checker_type_is_unobserved_like(arg_ty) {
         if !has_effect_id((*c).current_effects, (*c).current_effect_count, 13) {
@@ -16043,6 +16224,12 @@ fn checker_check_call_shadow_forms_inplace(c: *mut Checker, e: Expr, direct_sig_
         Some(shadow_callee) => {
             if (*shadow_callee).kind == ExprKind::ExprIdent && checker_invisible_native_builtin_sig(c, (*shadow_callee).name) {
                 checker_check_implicit_call_args_inplace(c, e)
+                // SIO-428: these builtins read their arguments as raw i64 words.
+                // A decimal literal whose true value exceeds i64 MAX has no i64
+                // value — it would silently print/run as the wrapped negative —
+                // and this arm declares no u64 to adopt the bit pattern. Refuse;
+                // the accepted spellings are hex or a declared u64.
+                if !checker_callee_is_bare_ident(e.left, make_name("print_u64")) { checker_refuse_decimal_band_args_inplace(c, e.args) }
                 return (true, checker_shadowed_builtin_result((*shadow_callee).name))
             }
         }
@@ -16470,6 +16657,12 @@ fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local
     } else if is_error_or_unknown(callee_ty) {
         checker_check_implicit_call_args_inplace(c, e)
         checker_release_call_arg_borrows_inplace(c, e.args, None)
+        // SIO-428: an unknown callee (print_int and friends are bound
+        // import-unknown, so this is their path) reads its arguments as raw
+        // i64 words and declares no u64 to adopt a band literal. Refuse a
+        // decimal literal whose true value exceeds i64 MAX here; the accepted
+        // spellings for the u64 bit pattern are hex or a declared u64.
+        if !checker_callee_is_bare_ident(e.left, make_name("print_u64")) { checker_refuse_decimal_band_args_inplace(c, e.args) }
         // The runtime `read_file` is bound import-unknown, so its result reached
         // method calls with an unknown type (`read_file(p).as_bytes()`, `.len()`
         // were E011). It returns the file's contents as a string; a user
@@ -19304,6 +19497,19 @@ fn checker_const_int_bind_value_inplace(c: *mut Checker, name: Name, value: i64)
     checker_const_int_bind_raw_inplace(c, name, 1, value)
 }
 
+// #1495: a top-level `const NAME: i64 = <int>` is recorded by the parser in the
+// GLOBAL_VAR_INIT_* side table, not in the checker's const-int table. Resolve it
+// here so an array bound (`[T; NAME]`) or a repeat-literal count (`[v; NAME]`)
+// sees the value regardless of the order items are collected or lowered in.
+// Only a single word (a scalar integer init) is a valid array length.
+fn checker_global_const_int(name: Name) -> (bool, i64) with Div {
+    if !ast_is_global_const_name(name) { return (false, 0) }
+    let m = ast_gvi_first_mod(name)
+    if m < 0 { return (false, 0) }
+    if ast_gvi_count_in(name, m) != 1 { return (false, 0) }
+    (true, ast_gvi_nth_in(name, m, 0))
+}
+
 // *mut transcription of const_int_lookup (6390) — reads the const-int table
 // through (*c) instead of copying the whole Checker by value.
 fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with Mut, Panic, Div {
@@ -19313,11 +19519,11 @@ fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with
             if (*(*c).const_ints).known[i as usize] == 1 {
                 return (true, (*(*c).const_ints).values[i as usize])
             }
-            return (false, 0)
+            return checker_global_const_int(name)
         }
         i = i - 1
     }
-    (false, 0)
+    checker_global_const_int(name)
 }
 
 // ADR-031 R1: does `lv op rv` stay inside i64? Written so that the test
@@ -19639,6 +19845,17 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         if !init_context_ok && !int_lit_narrow && !enum_int_ok {
             checker_report_mismatch_inplace(c, s.span, 1, ann_ty, init_ty)
         }
+        // SIO-428: a signed annotation on a decimal band literal is the silent
+        // wrap itself (9223372036854775809 as i64 runs as -9223372036854775807).
+        // u64 annotations are unsigned and keep the bit pattern; they skip this.
+        match s.expr {
+            Some(init_expr) => {
+                if checker_expr_is_decimal_band_literal(*init_expr) && checker_is_signed_narrow_int_type(ann_ty) {
+                    checker_report_error_at_inplace(c, (*init_expr).span, 326, 0, 0, 0)
+                }
+            }
+            None => {}
+        }
         if ann_ty.kind == init_ty.kind
             && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                 || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
@@ -19668,6 +19885,20 @@ fn checker_check_let_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
                 bind_ty.noise_set_id = init_ty.noise_set_id
                 bind_ty.knight_set_id = if init_ty.knight_set_id != ns_empty() { init_ty.knight_set_id } else { ann_ty.knight_set_id }
             }
+        }
+    }
+    // SIO-428: with no annotation the binding is born i64, so a decimal band
+    // literal here is the silent wrap with nothing to adopt it. Refuse; the
+    // accepted spellings are hex, an explicit u64 annotation, or a value that
+    // fits i64 (same rule as checker_check_var_stmt_inplace).
+    if ann_ty.kind == TypeKind::TyUnknown {
+        match s.expr {
+            Some(init_expr) => {
+                if checker_expr_is_decimal_band_literal(*init_expr) {
+                    checker_report_error_at_inplace(c, (*init_expr).span, 326, 0, 0, 0)
+                }
+            }
+            None => {}
         }
     }
     // Validate refinement predicate on literal initializers
@@ -19772,6 +20003,17 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
         if !init_context_ok && !int_lit_narrow {
             checker_report_mismatch_inplace(c, s.span, 1, ann_ty, init_ty)
         }
+        // SIO-428: a signed annotation on a decimal band literal is the silent
+        // wrap itself. u64 annotations are unsigned and keep the bit pattern;
+        // they skip this (same rule as checker_check_let_stmt_inplace).
+        match s.expr {
+            Some(init_expr) => {
+                if checker_expr_is_decimal_band_literal(*init_expr) && checker_is_signed_narrow_int_type(ann_ty) {
+                    checker_report_error_at_inplace(c, (*init_expr).span, 326, 0, 0, 0)
+                }
+            }
+            None => {}
+        }
         if ann_ty.kind == init_ty.kind
             && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                 || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
@@ -19795,6 +20037,20 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
                 bind_ty.noise_set_id = init_ty.noise_set_id
                 bind_ty.knight_set_id = if init_ty.knight_set_id != ns_empty() { init_ty.knight_set_id } else { ann_ty.knight_set_id }
             }
+        }
+    }
+    // SIO-428: with no annotation the binding is born i64, so a decimal band
+    // literal here is the silent wrap with nothing to adopt it. Refuse; the
+    // accepted spellings are hex, an explicit u64 annotation, or a value that
+    // fits i64.
+    if ann_ty.kind == TypeKind::TyUnknown {
+        match s.expr {
+            Some(init_expr) => {
+                if checker_expr_is_decimal_band_literal(*init_expr) {
+                    checker_report_error_at_inplace(c, (*init_expr).span, 326, 0, 0, 0)
+                }
+            }
+            None => {}
         }
     }
     checker_check_refinement_literal_inplace(c, s.span, bind_ty)
@@ -24513,15 +24769,16 @@ impl Checker {
                 if (*t).known[i as usize] == 1 {
                     return (true, (*t).values[i as usize])
                 }
-                return (false, 0)
+                return checker_global_const_int(name)
             }
             i = i - 1
         }
-        (false, 0)
+        checker_global_const_int(name)
     }
 }
 
 fn checker_report_warning_at_mut(c: *mut Checker, span: Span, code: i64, msg_a: i64, msg_b: i64, msg_c: i64) with Mut, IO, Panic, Div {
+    if checker_warning_already_emitted(c, code, span) { return }
     (*c).warning_count = (*c).warning_count + 1
     print("warning[W")
     if code < 100 { print("0") }
@@ -24785,9 +25042,11 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
+    else if code == 325 { print("unknown unit in f64<UnitExpr> annotation or numeric literal suffix: the name is not a builtin or declared unit") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
     else if code == 270 { print("`as string` does not convert a number, bool or char to text: no engine formats the value, so the cast is refused") }
     else if code == 263 { print("qualified call is ambiguous: this qualifier names a module you `use`d, but also collides with an unrelated struct/enum method of the same name, and the compiler cannot yet guarantee which one runs") }
+    else if code == 326 { print("decimal integer literal does not fit a signed 64-bit type: its true value is a u64 bit pattern and would silently wrap negative as i64") }
     else { print("unknown error") }
 }
 
@@ -25182,6 +25441,9 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     else if code == 263 {
         print("   |\n   = help: rename the struct/enum, the method, or the module import so the qualifier is no longer ambiguous\n")
     }
+    else if code == 326 {
+        print("   |\n   = help: spell the bit pattern in hex (0x8000000000000001), give the binding or parameter a u64 type, or use a value that fits i64\n")
+    }
     else {
         // No help available for unknown errors
     }
@@ -25523,6 +25785,9 @@ fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 245 {
         print("   = note: the checker types this as Knowledge<T>, but lower_binary_expr_ref has no Knowledge arm, so both operands would lower as scalars and the result handle would be arithmetic on two pointers\n")
+    }
+    else if code == 326 {
+        print("   = note: ADR-015 row 1 leaves the (i64 MAX, u64 MAX] band to the checker; read as i64 the literal would silently wrap negative (SIO-428). Decimal 2^63 itself keeps its documented wrapped value; -9223372036854775808 stays the i64 MIN idiom; a u64 annotation keeps adopting the bit pattern\n")
     }
     else {
         // No note available for unknown errors
@@ -26164,6 +26429,7 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "str_concat") { return true }       // id 10
     if name_eq_lit(n, "read_file") { return true }        // id 11
     if name_eq_lit(n, "write_file") { return true }       // id 12
+    if name_eq_lit(n, "append_file") { return true }       // id 92
     if name_eq_lit(n, "file_size") { return true }        // id 13
     if name_eq_lit(n, "sqrt") { return true }             // id 14
     if name_eq_lit(n, "print_f64") { return true }        // id 15
@@ -26305,6 +26571,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
     }
     if argc == 3 {
         return name_eq_lit(n, "write_file")
+            || name_eq_lit(n, "append_file")
             || name_eq_lit(n, "write_i64")
             || name_eq_lit(n, "write_f64")
             || name_eq_lit(n, "__sounio_seq_set")
@@ -28315,6 +28582,76 @@ fn checker_expr_is_int_literal_like(e: Expr) -> bool {
     }
 }
 
+// SIO-428: the literal's true (unsigned) value lies in (2^63, 2^64-1], the band
+// ADR-015 row 1 leaves to the checker. As an i64 value it silently wraps
+// negative (9223372036854775809 prints as -9223372036854775807, rc 0); it is
+// only meaningful as a u64 bit pattern (hex spelling, or a u64 annotation —
+// the six annotated corpus sites). Spelling-based, like the parser's width
+// test: the accumulated int_val has already wrapped by the time the AST exists.
+fn checker_expr_is_decimal_band_literal(e: Expr) -> bool with Mut, Panic {
+    if e.kind != ExprKind::ExprIntLit { return false }
+    parser_span_int_literal_u64_band(e.span.start, e.span.end)
+}
+
+// Signed narrow machine integers: the targets into which a decimal band literal
+// would silently wrap. u64/u32/u8 are NOT here — a band literal adopted by an
+// unsigned annotation keeps its bit pattern and is the accepted spelling.
+fn checker_is_signed_narrow_int_type(t: TypeEntry) -> bool {
+    t.kind == TypeKind::TyI64 || t.kind == TypeKind::TyI32 || t.kind == TypeKind::TyI8
+}
+
+// A target whose runtime read of the argument is the born-i64 interpretation:
+// a signed narrow type, or no type at all — an unknown-import callee (print_int
+// and friends are bound without a signature) reads the raw i64 word, which is
+// exactly the wrapped negative for a band literal. The ADR-015-accepted
+// spellings for a u64 bit pattern are hex or a DECLARED u64; an unknown import
+// declares nothing, so the band decimal is refused there too.
+fn checker_is_signed_or_unknown_int_target(t: TypeEntry) -> bool {
+    checker_is_signed_narrow_int_type(t) || t.kind == TypeKind::TyUnknown
+}
+
+// SIO-428: report E282 for every bare decimal band literal in an argument list
+// whose callee reads raw i64 words (the invisible-native-builtin shadow forms).
+// The accepted spellings for the bit pattern are hex or a declared u64.
+fn checker_refuse_decimal_band_args_inplace(c: *mut Checker, opt: Option<Box<ExprList> >) with Mut, Panic, Div, Alloc, IO {
+    var cur = opt
+    var done = false
+    while !done {
+        match cur {
+            Some(list) => {
+                if checker_expr_is_decimal_band_literal((*list).head) {
+                    checker_report_error_at_inplace(c, (*list).head.span, 326, 0, 0, 0)
+                }
+                cur = (*list).tail
+            }
+            None => {
+                done = true
+            }
+        }
+    }
+}
+
+// By-value spine twin of checker_refuse_decimal_band_args_inplace.
+fn checker_refuse_decimal_band_args(self: Checker, opt: Option<Box<ExprList> >) -> Checker with Mut, Panic, Div, Alloc, IO {
+    var c = self
+    var cur = opt
+    var done = false
+    while !done {
+        match cur {
+            Some(list) => {
+                if checker_expr_is_decimal_band_literal((*list).head) {
+                    c = c.report_error_at((*list).head.span, 326, 0, 0, 0)
+                }
+                cur = (*list).tail
+            }
+            None => {
+                done = true
+            }
+        }
+    }
+    c
+}
+
 fn checker_expr_list_all_int_literals(opt: Option<Box<ExprList> >) -> bool with Mut {
     var cur = opt
     var done = false
@@ -28692,6 +29029,13 @@ fn checker_expr_list_all_float_literals_accepted(opt: Option<Box<ExprList> >, ac
 }
 
 fn checker_contextual_expr_compatible(expr: Expr, actual_ty: TypeEntry, expected_ty: TypeEntry) -> bool with Mut, Panic, Div, Alloc {
+    // SIO-428: a decimal literal whose true value exceeds i64 MAX has no defined
+    // signed value — it would silently run as the wrapped negative. Refuse it
+    // for signed targets up front; unsigned targets (u64 annotations) and hex
+    // spellings fall through to the normal rules below.
+    if checker_expr_is_decimal_band_literal(expr) && checker_is_signed_narrow_int_type(expected_ty) {
+        return false
+    }
     if types_compatible(actual_ty, expected_ty) {
         return true
     }
@@ -29263,7 +29607,7 @@ impl Checker {
                 let pair = self.lower_type_expr(*inner_te)
                 let c = pair.0
                 let elem_ty = pair.1
-                let size = lower_array_size(size_opt)
+                let size = lower_array_size_resolved(c, size_opt)
                 (c, ty_array(elem_ty, size))
             }
             None => (self, ty_error())
@@ -30040,6 +30384,34 @@ impl Checker {
             }
             None => (self, ty_error())
         }
+    }
+}
+
+// Resolve an array type's length (#1495). A literal keeps its parsed value; a
+// named const resolves through the const-int table (an identifier in the bound
+// used to be read as its zero `int_val`, so `const N: i64 = 4096; [bool; N]`
+// became a length-0 array and tripped a spurious E020 "array elements must all
+// have the same type"). Anything that is not a constant falls back to the old
+// `int_val` read, so no existing non-const bound changes meaning.
+fn checker_lower_array_size_mut(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(e) => {
+            let fallback = (*e).int_val
+            let pair = checker_eval_const_int_opt_expr_mut(c, Some(e))
+            if pair.0 != 0 { pair.1 } else { fallback }
+        }
+        None => -1
+    }
+}
+
+fn lower_array_size_resolved(c: Checker, opt: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(e) => {
+            let fallback = (*e).int_val
+            let pair = eval_const_int_opt_expr(c, Some(e))
+            if pair.0 != 0 { pair.1 } else { fallback }
+        }
+        None => -1
     }
 }
 
@@ -32987,6 +33359,17 @@ impl Checker {
             if !init_ok && !int_lit_narrow {
                 c = c.report_mismatch(s.span, 1, ann_ty, init_ty)
             }
+            // SIO-428: a signed annotation on a decimal band literal is the
+            // silent wrap itself. u64 annotations are unsigned and keep the
+            // bit pattern; they skip this (mirrors the *mut spine).
+            match s.expr {
+                Some(init_expr) => {
+                    if checker_expr_is_decimal_band_literal(*init_expr) && checker_is_signed_narrow_int_type(ann_ty) {
+                        c = c.report_error_at((*init_expr).span, 326, 0, 0, 0)
+                    }
+                }
+                None => {}
+            }
             if ann_ty.kind == init_ty.kind
                 && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                     || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
@@ -33010,6 +33393,19 @@ impl Checker {
                     bind_ty.noise_set_id = init_ty.noise_set_id
                     bind_ty.knight_set_id = if init_ty.knight_set_id != ns_empty() { init_ty.knight_set_id } else { ann_ty.knight_set_id }
                 }
+            }
+        }
+        // SIO-428: with no annotation the binding is born i64, so a decimal band
+        // literal here is the silent wrap with nothing to adopt it (same rule as
+        // the *mut spine).
+        if ann_ty.kind == TypeKind::TyUnknown {
+            match s.expr {
+                Some(init_expr) => {
+                    if checker_expr_is_decimal_band_literal(*init_expr) {
+                        c = c.report_error_at((*init_expr).span, 326, 0, 0, 0)
+                    }
+                }
+                None => {}
             }
         }
         // Validate refinement predicate on literal initializers
@@ -33059,6 +33455,17 @@ impl Checker {
             if !init_ok && !int_lit_narrow {
                 c = c.report_mismatch(s.span, 1, ann_ty, init_ty)
             }
+            // SIO-428: a signed annotation on a decimal band literal is the
+            // silent wrap itself. u64 annotations are unsigned and keep the
+            // bit pattern; they skip this (mirrors the *mut spine).
+            match s.expr {
+                Some(init_expr) => {
+                    if checker_expr_is_decimal_band_literal(*init_expr) && checker_is_signed_narrow_int_type(ann_ty) {
+                        c = c.report_error_at((*init_expr).span, 326, 0, 0, 0)
+                    }
+                }
+                None => {}
+            }
             if ann_ty.kind == init_ty.kind
                 && (((ann_ty.kind == TypeKind::TyContest) && ann_ty.epistemic_meta_id >= 0)
                     || ((ann_ty.kind == TypeKind::TyRobust) && ann_ty.robustness_level_id >= 0 && ann_ty.robustness_scope_id >= 0)
@@ -33082,6 +33489,19 @@ impl Checker {
                     bind_ty.noise_set_id = init_ty.noise_set_id
                     bind_ty.knight_set_id = if init_ty.knight_set_id != ns_empty() { init_ty.knight_set_id } else { ann_ty.knight_set_id }
                 }
+            }
+        }
+        // SIO-428: with no annotation the binding is born i64, so a decimal band
+        // literal here is the silent wrap with nothing to adopt it (same rule as
+        // the *mut spine).
+        if ann_ty.kind == TypeKind::TyUnknown {
+            match s.expr {
+                Some(init_expr) => {
+                    if checker_expr_is_decimal_band_literal(*init_expr) {
+                        c = c.report_error_at((*init_expr).span, 326, 0, 0, 0)
+                    }
+                }
+                None => {}
             }
         }
         // Validate refinement predicate on literal initializers
@@ -34911,6 +35331,9 @@ impl Checker {
             let call_start_borrows = c.borrows
             c = c.check_expr_list_no_type_no_linear_consume(e.args)
             c = c.release_call_arg_borrows(e.args, None, call_start_borrows)
+            // SIO-428: an unknown callee reads raw i64 words and declares no
+            // u64; refuse a decimal band literal here (mirrors the *mut spine).
+            if !checker_callee_is_bare_ident(e.left, make_name("print_u64")) { c = checker_refuse_decimal_band_args(c, e.args) }
             (c, callee_ty)
         } else {
             c = c.report_error_at(e.span, 17, 0, 0, 0)
@@ -37387,6 +37810,14 @@ impl Checker {
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError
+                // SIO-428: a decimal band literal to a signed parameter is the
+                // silent wrap; refuse with the targeted diagnostic (mirrors the
+                // *mut spine's checker_check_call_arg_post_inplace). An
+                // unknown-import parameter (TyUnknown) is refused too — the
+                // callee reads the born-i64 word and declares no u64.
+                if has_param_info && checker_expr_is_decimal_band_literal(arg_expr) && checker_is_signed_or_unknown_int_target(param_info.ty) {
+                    c = c.report_error_at(arg_expr.span, 326, 0, 0, 0)
+                }
                 if has_param_info {
                     if !c.call_arg_types_compatible_structural(arg_expr, arg_ty, param_info.ty) {
                         c = c.report_mismatch(call_span, 9, param_info.ty, arg_ty)
