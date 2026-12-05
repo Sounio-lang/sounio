@@ -3329,7 +3329,21 @@ jobs:
           bash bootstrap/model/gen_seed_data.sh /tmp/SeedData.fresh.lean
           cmp /tmp/SeedData.fresh.lean formal/Bootstrap/SeedData.lean
           cd formal
-          lake build Bootstrap x86run
+          # Measured 2026-12-05: this build takes 554 s cold on a 4-core cluster node
+          # (Slurm 34232, peak RSS ~16 GiB) and 594..744 s on hosted runners, but ran past
+          # 35 and then 40 min and was cancelled on three heads of #3813 (the cancelled
+          # job's log is lost). Bound it below the job timeout and sample memory, so a
+          # hang fails this step with its evidence in the log instead of being cancelled.
+          ( while sleep 60; do
+              echo "[watch $(date -u +%T)] $(free -m | awk 'NR==2{print "used_mb=" $3 " avail_mb=" $7}') load=$(cut -d' ' -f1-3 /proc/loadavg)"
+              ps -eo pid,etimes,rss,comm --sort=-rss | head -4
+            done ) &
+          watch_pid=$!
+          rc=0
+          timeout 1500 lake build Bootstrap x86run || rc=$?
+          kill "$watch_pid" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then echo "lake build rc=$rc"; free -m; ps -eo pid,etimes,rss,args --sort=-rss | head -8; fi
+          exit "$rc"
       # The two Sporos interpreters must agree: the Lean reference (`sporos`,
       # correct by the DAG simulation theorems) and the C++23 one
       # (`bootstrap/model/sporos_fast.cpp`, trusted only through this check).
