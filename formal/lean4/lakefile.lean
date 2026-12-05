@@ -848,3 +848,16 @@ lean_lib «SounioIntervalFinite» where
 
 @[default_target]
 lean_lib «SounioIntervalFiniteAxiomAudit» where
+-- Exact rational intervals with infinite endpoints: additive set increment.
+@[default_target]
+lean_lib «SounioIntervalExtended» where
+
+@[default_target]
+lean_lib «SounioIntervalExtendedAxiomAudit» where
+
+-- Exact unbounded rational multiplication/division and fresh axiom audit.
+@[default_target]
+lean_lib «SounioIntervalExtendedMulDiv» where
+
+@[default_target]
+lean_lib «SounioIntervalExtendedMulDivAxiomAudit» where
