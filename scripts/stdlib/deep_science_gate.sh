@@ -585,6 +585,9 @@ record focused-gate metrology-type-a "$rc"
 rc=0
 MADAROS_RAW_BIN="$MADAROS_RAW_BIN" SEED_RAW_BIN="${SEED_RAW_BIN:-$repo/bin/souc-lean-single-x86_64}" timeout 1200 bash scripts/stdlib/genomics_count_identity_gate.sh "$out/genomics-count-identities" > "$out/genomics-count-identities.gate.stdout" 2> "$out/genomics-count-identities.gate.stderr" || rc=$?
 record focused-gate genomics-count-identities "$rc"
+rc=0
+INTERVAL_CONTRACT_OUT="$out/interval-contract" timeout 240 bash scripts/stdlib/interval_contract_gate.sh > "$out/interval-contract.gate.stdout" 2> "$out/interval-contract.gate.stderr" || rc=$?
+record focused-gate interval-contract "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.

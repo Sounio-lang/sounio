@@ -841,3 +841,10 @@ lean_lib «Det» where
 lean_exe «det-binary32-check» where
   srcDir := "det"
   root := `Det.Binary32Check
+
+-- SIO-178 finite exact-rational frame; hardware RD/RU binding remains unproved.
+@[default_target]
+lean_lib «SounioIntervalFinite» where
+
+@[default_target]
+lean_lib «SounioIntervalFiniteAxiomAudit» where
