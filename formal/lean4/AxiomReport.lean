@@ -108,3 +108,4 @@ import SounioPrivateOperands
 #print axioms Sounio.ModulePrivacy.Revision2.additional_pointer_roots
 #print axioms Sounio.ModulePrivacy.Revision2.local_ck_ptr_before_after
 #print axioms Sounio.ModulePrivacy.Revision2.operands_and_heap_issued
+#print axioms Sounio.ModulePrivacy.Revision2.public_update_reachable

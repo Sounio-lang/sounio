@@ -75,15 +75,18 @@ theorem transport_origin {before after : Handle} (t : Transport before after) :
 
 inductive Observation where
   | constructed (owner typ ptr len : Nat)
+  | publicWrite (before : Handle) (newPayload : Nat)
   | transported (before after : Handle)
   | raw (op : Operand) (handler : Bool) (addr : Nat) (heap : Nat → Option Handle) (h : Handle)
 
 def observed : Observation → Handle
   | .constructed m t p n => ⟨m, t, .issued, p, n⟩
+  | .publicWrite before payload => {before with ckPtr := payload}
   | .transported _ h | .raw _ _ _ _ h => h
 
 def Admitted (history : List Handle) : Observation → Prop
   | .constructed .. => True
+  | .publicWrite before _ => before ∈ history
   | .transported a b => a ∈ history ∧ Transport a b
   | .raw op handler addr heap h =>
       (handler = true → tainted op = false) ∧
@@ -112,6 +115,7 @@ theorem d1pp_sound {initial history : List Handle}
     · subst h
       cases obs with
       | constructed => rfl
+      | publicWrite before _ => exact ih before ok
       | transported a b => exact (transport_origin ok.2).symm.trans (ih a ok.1)
       | raw op handler addr heap h =>
         apply ih h
@@ -138,6 +142,16 @@ theorem public_payload_counterexample :
     let initial := cpuBuf 0 0
     let updated := {initial with ckPtr := 1}
     updated.origin = initial.origin ∧ initial.ckPtr = 0 ∧ updated.ckPtr ≠ 0 := by decide
+
+theorem public_update_reachable :
+    let issued := cpuBuf 0 0
+    let updated := {issued with ckPtr := 1}
+    Trace [] [updated, issued] ∧ updated.origin = .issued ∧ updated.ckPtr ≠ issued.ckPtr := by
+  constructor
+  · apply Trace.append (obs := .publicWrite (cpuBuf 0 0) 1)
+    · exact Trace.append (obs := .constructed 0 0 0 0) Trace.start trivial
+    · exact List.Mem.head _
+  · exact ⟨rfl, by decide⟩
 
 inductive Source where
   | allocation | castR1 | castR3 | privatePayload (h : Handle) | entry | null | place
@@ -191,5 +205,6 @@ theorem additional_pointer_roots :
 #print axioms local_cpuBuf
 #print axioms transport_origin
 #print axioms public_payload_counterexample
+#print axioms public_update_reachable
 #print axioms pointer_sources_closed
 end Sounio.ModulePrivacy.Revision2
