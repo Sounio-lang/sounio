@@ -812,6 +812,27 @@ lean_lib «SounioDischargeTrichotomy» where
 lean_lib «SounioForceFieldComplex» where
 
 @[default_target]
+lean_lib «SounioModulePrivacy» where
+@[default_target]
+lean_lib «SounioPrivateOperands» where
+
+@[default_target]
+lean_lib «SounioPrivateExecution» where
+
+@[default_target]
+lean_lib «SounioRawCallStack» where
+
+@[default_target]
+lean_lib «SounioExportPermissions» where
+
+@[default_target]
+lean_lib «SounioHeapWT» where
+
+@[default_target]
+lean_lib «SounioModuleWTReview» where
+  roots := #[`SounioModuleWTReview, `FirstClassRegions, `RegionCertificates, `CpuBufRegions]
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 
