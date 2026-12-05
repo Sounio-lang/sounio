@@ -1,0 +1,76 @@
+// tests/oracles/ptx_fma/ptx_fma_witness.sio
+//
+// The PTX leg of the cross-vendor fma witness: prints the PTX of
+// out[i] = fma(a[i], b[i], c[i]) for one f32 mode. It is the NVIDIA twin of the
+// Det.Gfx1201 witness that kfd_dispatch runs on RDNA4.
+//
+//   ptx_fma_witness ftz   -> fma.rn.ftz.f32 (the f32@Det contract: RNE, FTZ, DAZ)
+//   ptx_fma_witness ieee  -> fma.rn.f32     (RNE with gradual underflow)
+//
+// Compiled by Madaros; scripts/silicon/ptx_fma_witness.sh checks the output
+// against the hand-written references witness_ftz.ptx / witness_ieee.ptx
+// byte for byte before any GPU sees it. The NVIDIA driver JIT-compiles the PTX:
+// the vendor lock of the NVIDIA leg, as in N-10 (no CUDA toolkit, no nvcc).
+
+fn emit_kernel(op: string) with IO, Mut, Panic {
+    println(".version 7.0")
+    println(".target sm_75")
+    println(".address_size 64")
+    println("")
+    println(".visible .entry fma_witness(")
+    println("    .param .u64 pa,")
+    println("    .param .u64 pb,")
+    println("    .param .u64 pc,")
+    println("    .param .u64 po,")
+    println("    .param .u32 pn")
+    println(")")
+    println("{")
+    println("    .reg .pred %p<2>;")
+    println("    .reg .b32 %r<6>;")
+    println("    .reg .f32 %f<5>;")
+    println("    .reg .b64 %rd<10>;")
+    println("    ld.param.u64 %rd1, [pa];")
+    println("    ld.param.u64 %rd2, [pb];")
+    println("    ld.param.u64 %rd3, [pc];")
+    println("    ld.param.u64 %rd4, [po];")
+    println("    ld.param.u32 %r1, [pn];")
+    println("    mov.u32 %r2, %ctaid.x;")
+    println("    mov.u32 %r3, %ntid.x;")
+    println("    mov.u32 %r4, %tid.x;")
+    println("    mad.lo.u32 %r5, %r2, %r3, %r4;")
+    println("    setp.ge.u32 %p1, %r5, %r1;")
+    println("    @%p1 bra DONE;")
+    println("    mul.wide.u32 %rd5, %r5, 4;")
+    println("    add.u64 %rd6, %rd1, %rd5;")
+    println("    ld.global.f32 %f1, [%rd6];")
+    println("    add.u64 %rd7, %rd2, %rd5;")
+    println("    ld.global.f32 %f2, [%rd7];")
+    println("    add.u64 %rd8, %rd3, %rd5;")
+    println("    ld.global.f32 %f3, [%rd8];")
+    print("    ")
+    print(op)
+    println(" %f4, %f1, %f2, %f3;")
+    println("    add.u64 %rd9, %rd4, %rd5;")
+    println("    st.global.f32 [%rd9], %f4;")
+    println("DONE:")
+    println("    ret;")
+    println("}")
+}
+
+fn main() -> i32 with IO, Mut, Panic {
+    if arg_count() != 1 {
+        println("ptx_fma_witness: expected exactly one argument, ftz or ieee")
+        return 2
+    }
+    let mode = get_arg(0)
+    if str_eq(mode, "ftz") {
+        emit_kernel("fma.rn.ftz.f32")
+        return 0
+    }
+    if str_eq(mode, "ieee") {
+        emit_kernel("fma.rn.f32")
+        return 0
+    }
+    println("ptx_fma_witness: mode must be ftz or ieee")
+    2
+}

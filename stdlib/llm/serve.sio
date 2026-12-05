@@ -3,19 +3,22 @@
 //! SSE streaming, temperature/top-p params. Overlap is an interleaved
 //! event loop (no thread primitives exist): at most one token per
 //! active session per pump turn, so GPU calls never overlap.
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u8}
+
 extern "C" {
     fn dlsym(handle: *mut u8, symbol: *mut u8) -> *mut u8
 }
 use hetero::net_worker::{NwLib, nw_accept, nw_close, nw_listen, nw_open, nw_send_all}
 use hetero::probe_cuda::{pb_cstr}
-use hetero::runtime::{Runtime}
+use hetero::runtime::{Runtime, rt_ready}
 use llm::attn_gpu::{llama_sample_greedy, llama_sample_temp_top_p}
 use llm::bpe::{Bpe, bpe_decode_token, bpe_encode}
 use llm::chat::{chat_default_tpl, chat_find_toolcall, chat_render}
-use llm::llama::{Llama, KvCache, kv_new, llama_forward, llama_forward_batch_runs, llama_forward_batch_runs_rt, llama_forward_rt, paged_kv_new_batch}
+use llm::hal::{hal_self_binary_sha256_hex}
+use llm::llama::{Llama, KvCache, kv_new, llama_forward, llama_forward_batch, llama_forward_batch_rt, llama_forward_batch_runs, llama_forward_batch_runs_rt, llama_forward_rt, paged_kv_new_batch}
 use llm::paged_kv::{PagedKv, paged_truncate}
 use llm::safetensors::{st_byte_at}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_empty, ck_get, ck_len, ck_ptr, ck_set}
 
 pub const SV_MAX_SESS: i64 = 8
 // M3 pump wiring: 1 takes every GEN slot through sv_pump_turn
@@ -77,11 +80,14 @@ fn sv_app_escaped(out: *mut u8, pos: i64, src: *mut u8, off: i64, len: i64) -> i
     var i: i64 = 0
     while i < len {
         let c = sv_byte(src, off + i)
+        // JSON escapes are emitted byte-wise: a Sounio "\n" / "\t" literal
+        // decodes to the raw control byte (LEX-012), which is exactly what
+        // must not reach the wire (#3484).
         if c == 34 { p = sv_app_str(out, p, "\\\"") }
         else if c == 92 { p = sv_app_str(out, p, "\\\\") }
-        else if c == 10 { p = sv_app_str(out, p, "\n") }
+        else if c == 10 { sv_putb(out, p, 92); p = p + 1; sv_putb(out, p, 110); p = p + 1 }
         else if c == 13 { sv_putb(out, p, 92); p = p + 1; sv_putb(out, p, 114); p = p + 1 }
-        else if c == 9 { p = sv_app_str(out, p, "\t") }
+        else if c == 9 { sv_putb(out, p, 92); p = p + 1; sv_putb(out, p, 116); p = p + 1 }
         else if c < 32 {
             sv_putb(out, p, 92); p = p + 1
             p = sv_app_str(out, p, "u00")
@@ -303,8 +309,8 @@ fn sv_recv_some(lib: &NwLib, fd: i64, buf: *mut u8, cap: i64) -> i64 with Alloc,
     let f = raw as fn(i64, *mut u8, i64, i32) -> i64
     f(fd, buf, cap, 0)
 }
-// params from a completions JSON body. out len 5: temp, top_p, seed,
-// max_tokens, stream. 0 ok; 1 bad temperature; 2 bad top_p.
+// params from a completions JSON body. out len 6: temp, top_p, seed,
+// max_tokens, stream, priority. 0 ok; 1 bad temperature; 2 bad top_p.
 pub fn sv_parse_params(buf: *mut u8, n: i64, boff: i64, out: &!CpuBuf) -> i64 with Mut, Div, Panic {
     ck_set(out, 0, 0.0)
     ck_set(out, 1, 1.0)
@@ -368,10 +374,105 @@ pub fn sv_sse_token(out: *mut u8, pos: i64, req: i64, model: string, text: *mut 
 pub fn sv_sse_done(out: *mut u8, pos: i64) -> i64 with Mut {
     sv_app_str(out, pos, "data: [DONE]\n\n")
 }
+
+pub const SV_PROVENANCE_UNCERTIFIED: i64 = 0
+pub const SV_PROVENANCE_VERIFIED_EXACT: i64 = 1
+
+pub const SV_EXACTNESS_UNCERTIFIED: i64 = 0
+pub const SV_EXACTNESS_VERIFIED_EXACT: i64 = 1
+pub const SV_HISTORY_UNCOMPARED: i64 = 0
+pub const SV_HISTORY_VENDOR_PREFILL: i64 = 1
+pub const SV_HISTORY_CROSS_BACKEND_IDENTICAL: i64 = 2
+pub const SV_HISTORY_CROSS_BACKEND_DIVERGENT: i64 = 3
+
+pub fn sv_float_model_contract() -> string {
+    "binary32, round-to-nearest-even, FTZ+DAZ, fixed op order"
+}
+
+pub fn sv_provenance_label(code: i64) -> string {
+    if code == SV_PROVENANCE_VERIFIED_EXACT { "VERIFIED_EXACT" } else { "UNCERTIFIED" }
+}
+
+pub fn sv_exactness_label(code: i64) -> string {
+    if code == SV_EXACTNESS_VERIFIED_EXACT { "VERIFIED_EXACT" } else { "UNCERTIFIED" }
+}
+
+pub fn sv_history_label(code: i64) -> string {
+    if code == SV_HISTORY_VENDOR_PREFILL {
+        "VENDOR_PREFILL"
+    } else if code == SV_HISTORY_CROSS_BACKEND_IDENTICAL {
+        "CROSS_BACKEND_IDENTICAL"
+    } else if code == SV_HISTORY_CROSS_BACKEND_DIVERGENT {
+        "CROSS_BACKEND_DIVERGENT"
+    } else {
+        "UNCOMPARED"
+    }
+}
+
+pub fn sv_pack_provenance(exactness: i64, history: i64) -> i64 {
+    (exactness & 1) | ((history & 3) << 1)
+}
+
+pub fn sv_unpack_exactness(code: i64) -> i64 {
+    code & 1
+}
+
+pub fn sv_unpack_history(code: i64) -> i64 {
+    (code >> 1) & 3
+}
+
+fn sv_app_binary_sha256(out: *mut u8, pos: i64) -> i64 with Alloc, Mut, Panic, Div {
+    var p = pos
+    let hex = heap_alloc(80) as i64
+    let ok = if hex != 0 { hal_self_binary_sha256_hex(hex) } else { false }
+    if ok {
+        var i: i64 = 0
+        while i < 64 {
+            let b = ptr_read_u8(hex, i)
+            if b == 0 { break }
+            sv_putb(out, p, b)
+            p = p + 1
+            i = i + 1
+        }
+    } else {
+        p = sv_app_str(out, p, "unavailable")
+    }
+    if hex != 0 { heap_free(hex as *mut u8) }
+    p
+}
+
+pub fn sv_sse_token_provenance(
+    out: *mut u8,
+    pos: i64,
+    req: i64,
+    model: string,
+    text: *mut u8,
+    tlen: i64,
+    tok_id: i64,
+    prov: i64
+) -> i64 with Mut {
+    var p = sv_app_str(out, pos, "data: {\"id\":\"cmpl-sounio-")
+    p = sv_app_int(out, p, req)
+    p = sv_app_str(out, p, "\",\"object\":\"text_completion.chunk\",\"created\":")
+    p = sv_app_int(out, p, req)
+    p = sv_app_str(out, p, ",\"model\":\"")
+    p = sv_app_str(out, p, model)
+    p = sv_app_str(out, p, "\",\"choices\":[{\"text\":\"")
+    p = sv_app_escaped(out, p, text, 0, tlen)
+    p = sv_app_str(out, p, "\",\"token_id\":")
+    p = sv_app_int(out, p, tok_id)
+    p = sv_app_str(out, p, ",\"exactness\":\"")
+    p = sv_app_str(out, p, sv_exactness_label(sv_unpack_exactness(prov)))
+    p = sv_app_str(out, p, "\",\"history\":\"")
+    p = sv_app_str(out, p, sv_history_label(sv_unpack_history(prov)))
+    p = sv_app_str(out, p, "\",\"index\":0,\"finish_reason\":null}]}\n\n")
+    p
+}
+
 fn kv_empty() -> KvCache {
     KvCache {
-        k: [CpuBuf { data: 0 as *mut f64, len: 0 }; 64],
-        v: [CpuBuf { data: 0 as *mut f64, len: 0 }; 64],
+        k: [ck_empty(); 64],
+        v: [ck_empty(); 64],
         len: 0, cap: 0,
     }
 }
@@ -416,7 +517,7 @@ fn sv_parse_ids(buf: *mut u8, n: i64, boff: i64, bp: &Bpe, ids: &!CpuBuf) -> i64
         ck_set(ids, 0, 0.0)
         nids = 1
         var e: i64 = 0
-        while e < enc.len && nids < 4000 {
+        while e < ck_len(enc) && nids < 4000 {
             ck_set(ids, nids, ck_get(&enc, e))
             nids = nids + 1
             e = e + 1
@@ -444,7 +545,7 @@ fn sv_parse_ids(buf: *mut u8, n: i64, boff: i64, bp: &Bpe, ids: &!CpuBuf) -> i64
 
 fn sv_copy(dst: &!CpuBuf, src: &CpuBuf) with Mut {
     var i: i64 = 0
-    while i < src.len && i < dst.len {
+    while i < ck_len(src) && i < ck_len(dst) {
         ck_set(dst, i, ck_get(src, i))
         i = i + 1
     }
@@ -472,6 +573,58 @@ pub fn sv_completion_body(body: *mut u8, req: i64, model: string, text: *mut u8,
     p = sv_app_str(body, p, "}}")
     p
 }
+
+pub fn sv_completion_body_provenance(
+    body: *mut u8,
+    req: i64,
+    model: string,
+    text: *mut u8,
+    tlen: i64,
+    finish: string,
+    nids: i64,
+    gen: i64,
+    tok_ids_ptr: i64,
+    prov_ptr: i64
+) -> i64 with Alloc, Mut, Panic, Div {
+    var p: i64 = 0
+    p = sv_app_str(body, p, "{\"id\":\"cmpl-sounio-")
+    p = sv_app_int(body, p, req)
+    p = sv_app_str(body, p, "\",\"object\":\"text_completion\",\"created\":")
+    p = sv_app_int(body, p, req)
+    p = sv_app_str(body, p, ",\"model\":\"")
+    p = sv_app_str(body, p, model)
+    p = sv_app_str(body, p, "\",\"binary_sha256\":\"")
+    p = sv_app_binary_sha256(body, p)
+    p = sv_app_str(body, p, "\",\"float_model\":\"")
+    p = sv_app_str(body, p, sv_float_model_contract())
+    p = sv_app_str(body, p, "\",\"choices\":[{\"text\":\"")
+    p = sv_app_escaped(body, p, text, 0, tlen)
+    p = sv_app_str(body, p, "\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"")
+    p = sv_app_str(body, p, finish)
+    p = sv_app_str(body, p, "\",\"token_provenance\":[")
+    var i: i64 = 0
+    while i < gen {
+        if i > 0 { p = sv_app_str(body, p, ",") }
+        let tid = if tok_ids_ptr != 0 { ptr_read_i64_le(tok_ids_ptr, i * 8) } else { -1 }
+        let pr = if prov_ptr != 0 { ptr_read_i64_le(prov_ptr, i * 8) } else { 0 }
+        p = sv_app_str(body, p, "{\"token_id\":")
+        p = sv_app_int(body, p, tid)
+        p = sv_app_str(body, p, ",\"exactness\":\"")
+        p = sv_app_str(body, p, sv_exactness_label(sv_unpack_exactness(pr)))
+        p = sv_app_str(body, p, "\",\"history\":\"")
+        p = sv_app_str(body, p, sv_history_label(sv_unpack_history(pr)))
+        p = sv_app_str(body, p, "\"}")
+        i = i + 1
+    }
+    p = sv_app_str(body, p, "]}],\"usage\":{\"prompt_tokens\":")
+    p = sv_app_int(body, p, nids)
+    p = sv_app_str(body, p, ",\"completion_tokens\":")
+    p = sv_app_int(body, p, gen)
+    p = sv_app_str(body, p, ",\"total_tokens\":")
+    p = sv_app_int(body, p, nids + gen)
+    p = sv_app_str(body, p, "}}")
+    p
+}
 // begin a session from a complete request head. returns 2 GEN,
 // -1 close. fills ids/prm/seed/logi/kvs/nids/gen/t0 + headers.
 // In pump mode (SV_PUMP) the prompt goes to the bank lane and the
@@ -488,7 +641,11 @@ fn sv_begin(
         var p: i64 = 0
         p = sv_app_str(body, p, "{\"status\":\"ok\",\"model\":\"")
         p = sv_app_str(body, p, model)
-        p = sv_app_str(body, p, "\",\"engine\":\"sounio-llm\"}")
+        p = sv_app_str(body, p, "\",\"engine\":\"sounio-llm\",\"binary_sha256\":\"")
+        p = sv_app_binary_sha256(body, p)
+        p = sv_app_str(body, p, "\",\"float_model\":\"")
+        p = sv_app_str(body, p, sv_float_model_contract())
+        p = sv_app_str(body, p, "\"}")
         sv_reply(lib, fd, "200 OK", body, p)
         return 0 - 1
     }
@@ -543,7 +700,7 @@ fn sv_begin(
             return 0 - 1
         }
         let enc = bpe_encode(bp, prbuf, plen)
-        if enc.len <= 0 {
+        if ck_len(enc) <= 0 {
             let p = sv_err_body(body, "empty prompt")
             sv_reply(lib, fd, "400 Bad Request", body, p)
             return 0 - 1
@@ -551,7 +708,7 @@ fn sv_begin(
         ck_set(ids, 0, 0.0)
         ni = 1
         var e: i64 = 0
-        while e < enc.len && ni < 4000 {
+        while e < ck_len(enc) && ni < 4000 {
             ck_set(ids, ni, ck_get(&enc, e))
             ni = ni + 1
             e = e + 1
@@ -596,7 +753,7 @@ fn sv_begin(
     if SV_PUMP == 0 {
         kvs[si as usize] = kv_new(m, cap)
         var lg = ck_alloc(1)
-        if use_gpu && rt.ready {
+        if use_gpu && rt_ready(rt) {
             lg = llama_forward_rt(m, &!kvs[si as usize], ids, ni, rt)
         } else {
             lg = llama_forward(m, &!kvs[si as usize], ids, ni)
@@ -666,7 +823,7 @@ fn sv_turn(
         var one = ck_alloc(1)
         ck_set(&!one, 0, cur as f64)
         var lg = ck_alloc(1)
-        if use_gpu && rt.ready {
+        if use_gpu && rt_ready(rt) {
             lg = llama_forward_rt(m, &!kvs[si as usize], &one, 1, rt)
         } else {
             lg = llama_forward(m, &!kvs[si as usize], &one, 1)
@@ -701,7 +858,7 @@ fn sv_turn(
     print(" ttfb_us=")
     print_int(ttfb[si as usize] / 1000)
     print(" gpu=")
-    print_int(if use_gpu && rt.ready { 1 } else { 0 })
+    print_int(if use_gpu && rt_ready(rt) { 1 } else { 0 })
     print("\n")
     0
 }
@@ -748,16 +905,16 @@ pub fn llm_serve(m: &!Llama, bp: &Bpe, port: i64, model_name: string, rt: &Runti
     print(" model=")
     print(model_name)
     print(" gpu=")
-    print_int(if use_gpu && rt.ready { 1 } else { 0 })
+    print_int(if use_gpu && rt_ready(rt) { 1 } else { 0 })
     print("\n")
     var fd: [i64; 8] = [0 - 1; 8]
     var st: [i64; 8] = [0; 8]
     var rlen: [i64; 8] = [0; 8]
     var rbuf: [*mut u8; 8] = [0 as *mut u8; 8]
-    var ids: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var prm: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var seed: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
-    var logi: [CpuBuf; 8] = [CpuBuf { data: 0 as *mut f64, len: 0 }; 8]
+    var ids: [CpuBuf; 8] = [ck_empty(); 8]
+    var prm: [CpuBuf; 8] = [ck_empty(); 8]
+    var seed: [CpuBuf; 8] = [ck_empty(); 8]
+    var logi: [CpuBuf; 8] = [ck_empty(); 8]
     var kvs: [KvCache; 8] = [kv_empty(); 8]
     var nids: [i64; 8] = [0; 8]
     var gen: [i64; 8] = [0; 8]
@@ -992,7 +1149,7 @@ fn sv_turn_batch(
         k4[2] = kvs[2]
         k4[3] = kvs[3]
         var batched = ck_alloc(1)
-        if use_gpu && rt.ready {
+        if use_gpu && rt_ready(rt) {
             batched = llama_forward_batch_rt(m, &!k4, &live, &ltoks, nl, rt)
         } else {
             batched = llama_forward_batch(m, &!k4, &live, &ltoks, nl)
@@ -1003,7 +1160,7 @@ fn sv_turn_batch(
             let si = live[r as usize]
             var v: i64 = 0
             while v < vocab {
-                write_f64(logis[si as usize].data, v, read_f64(batched.data, r * vocab + v))
+                write_f64(ck_ptr(&logis[si as usize]), v, read_f64(ck_ptr(batched), r * vocab + v))
                 v = v + 1
             }
             r = r + 1
@@ -1054,7 +1211,7 @@ fn sv_turn_batch(
             print(" ttfb_us=")
             print_int(ttfbs[si as usize] / 1000)
             print(" gpu=")
-            print_int(if use_gpu && rt.ready { 1 } else { 0 })
+            print_int(if use_gpu && rt_ready(rt) { 1 } else { 0 })
             print("\n")
         }
         b = b + 1
@@ -1109,7 +1266,7 @@ fn sv_pump_turn(
             var row = ck_alloc(vocab)
             var v: i64 = 0
             while v < vocab {
-                write_f64(row.data, v, read_f64(out.data, r * vocab + v))
+                write_f64(ck_ptr(row), v, read_f64(ck_ptr(out), r * vocab + v))
                 v = v + 1
             }
             let temp = ck_get(&prms[se as usize], 0)
@@ -1208,7 +1365,7 @@ fn sv_pump_turn(
             print(" ttfb_us=")
             print_int(ttfbs[se as usize] / 1000)
             print(" gpu=")
-            print_int(if use_gpu && rt.ready { 1 } else { 0 })
+            print_int(if use_gpu && rt_ready(rt) { 1 } else { 0 })
             print("\n")
         }
         b = b + 1
@@ -1733,7 +1890,7 @@ fn svb_sample_rows(out: &CpuBuf, rslot: &[i64; 16], kind: &[i64; 16], rowtok: &!
         var row = ck_alloc(vocab)
         var v: i64 = 0
         while v < vocab {
-            write_f64(row.data, v, read_f64(out.data, r * vocab + v))
+            write_f64(ck_ptr(row), v, read_f64(ck_ptr(out), r * vocab + v))
             v = v + 1
         }
         if kind[r as usize] == 0 {
@@ -1781,7 +1938,7 @@ pub fn svb_pump_fwd(m: &!Llama, pks_k: &![PagedKv; 256], pks_v: &![PagedKv; 256]
         return ck_alloc(1)
     }
     var out = ck_alloc(1)
-    if use_gpu && rt.ready {
+    if use_gpu && rt_ready(rt) {
         out = llama_forward_batch_runs_rt(m, pks_k, pks_v, rslot, rpos, toks, n, rt, pagedev)
     } else {
         out = llama_forward_batch_runs(m, pks_k, pks_v, rslot, rpos, toks, n)
