@@ -237,3 +237,64 @@ pub fn bf_free(bf: &!BigFrame) with Alloc, Mut {
     bf.n_rows = 0
     bf.cap_rows = 0
 }
+
+// ============================================================================
+// CHECKED COLUMN VIEWS (Raw decision 11)
+// ============================================================================
+//
+// Typed access to one column's storage for the sibling modules (bigframe_ops, _ml, _np, _pd,
+// _pd_ext, _sp), which used to take `bf_col_ptr(bf, c) as *mut f64` and read/write it at
+// unchecked indices: 562 Raw sites in the 2026-12-05 corpus report (Slurm 34296). The fields
+// are private, so outside this module a view can only come from a BigFrame; every element
+// access is checked against the column capacity and exits 101 outside [0, len), the status of
+// ADR-023 checked indexing. len is cap_rows, the allocation, not n_rows: callers that build a
+// frame write rows before bf_set_nrows, as they did through the raw pointer.
+//
+// A view does not keep the frame alive or fixed: a view taken before a call that grows the
+// frame (bf_push_row, bf_try_reserve_rows) points at the old buffer, as the raw pointer did.
+// Take views after growing.
+//
+// BfCol reads; BfColMut reads and writes and can only be had from &!BigFrame.
+
+pub struct BfCol {
+    data: *mut f64,
+    len: i64,
+}
+
+pub struct BfColMut {
+    data: *mut f64,
+    len: i64,
+}
+
+pub fn bf_col(bf: &BigFrame, c: i64) -> BfCol {
+    if c < 0 || c >= bf.n_cols { exit(101) }
+    BfCol { data: bf.col_ptrs[c] as *mut f64, len: bf.cap_rows }
+}
+
+pub fn bf_col_mut(bf: &!BigFrame, c: i64) -> BfColMut with Mut {
+    if c < 0 || c >= bf.n_cols { exit(101) }
+    BfColMut { data: bf.col_ptrs[c] as *mut f64, len: bf.cap_rows }
+}
+
+pub fn bfc_len(col: &BfCol) -> i64 {
+    col.len
+}
+
+pub fn bfc_get(col: &BfCol, i: i64) -> f64 {
+    if i < 0 || i >= col.len { exit(101) }
+    read_f64(col.data, i)
+}
+
+pub fn bfcm_len(col: &BfColMut) -> i64 {
+    col.len
+}
+
+pub fn bfcm_get(col: &BfColMut, i: i64) -> f64 {
+    if i < 0 || i >= col.len { exit(101) }
+    read_f64(col.data, i)
+}
+
+pub fn bfcm_set(col: &BfColMut, i: i64, v: f64) with Mut {
+    if i < 0 || i >= col.len { exit(101) }
+    write_f64(col.data, i, v)
+}
