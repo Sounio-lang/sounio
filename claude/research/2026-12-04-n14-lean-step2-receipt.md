@@ -19,3 +19,15 @@ The four event witnesses use propext. The sufficient local coverage lemma is axi
 A deterministic tail-call projection now derives the forged event from a Raw entry in two steps. For this projection, a pure entry is sufficient: ordinary calls preserve purity, and effect coverage forces a successful read in a pure function through discharge. Induction over the number of steps establishes issuance of every observed value. This sufficiency result does not establish necessity for individual programs or cover general calls, returns and heap evolution. Both new theorems use only propext.
 
 At head 1dcfe002b the Impact job failed its changelog fragment check, skipping Lean Proofs. This revision adds the internal changelog fragment required by the job.
+
+## Conditional bridge and Revision 2
+
+The step-1 import supplies covering_sound. For a pure root in the tail-call projection, pure_entry_system_face proves existence of a covering simplex assuming issued observations have accepted payloads. Preservation of that assumption through constructors and updates is open. The axiom report records propext and Quot.sound.
+
+Revision 2 lives in a separate module importing Revision 1. In the typed-observation projection, d1pp_sound is simultaneous over all handles and proceeds by induction on the observation trace. Its seed hypothesis requires initial issuance. Its raw-read rule explicitly assumes discharge for handled operations, coverage of unhandled operations, and H2 applied after declassification. This proof establishes conditional sufficiency of the projected rules. D1″ adoption and Madaros correspondence are open.
+
+The CpuBuf example declassifies an own projection from a locally issued handle with arbitrary parameter-derived length. The transport lemma checks copies, moves, returns, aggregates, references and reads of an actual stored handle. These constructors project value identity; they do not establish the compiler's lowering behavior. The public-field example preserves issuance while breaking the payload invariant. Under post-declassification H2 a forge through that projection cannot demonstrate independent necessity of condition (i) for issuance.
+
+pointer_sources_closed uses structural induction over pointer derivations. Its entry, null and address-of exclusions are explicit. It classifies moved reallocation as fresh and retained reallocation by the original source. An earlier handle can survive reallocation only when the typed load finds the issued handle at its new address. Dynamic stale-reference detection remains outside this projection. In the checkout, self-hosted/check/check.sio registers heap_realloc and self-hosted/ir/lower.sio documents addresses of caller slots, so a correspondence proof must account for both.
+
+Kernel results: d1pp_sound and pointer_sources_closed use propext. local_cpuBuf, transport_origin and public_payload_counterexample are axiom-free.

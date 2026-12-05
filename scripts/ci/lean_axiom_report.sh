@@ -42,7 +42,7 @@ case "${1:-}" in
     ;;
   "")
     run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore
-    run_report "$REPO_ROOT/formal/lean4" AxiomReport.lean SounioHydrogenPbox SounioGradedModal Det SounioForceFieldComplex
+    run_report "$REPO_ROOT/formal/lean4" AxiomReport.lean SounioHydrogenPbox SounioGradedModal Det SounioForceFieldComplex SounioModulePrivacy SounioPrivateOperands
     ;;
   *) fail "usage: $0 [--bootstrap]" ;;
 esac

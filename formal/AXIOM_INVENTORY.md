@@ -269,3 +269,6 @@ To be filled by CI. **Last known (2026-10-05), reported, not regenerated:**
 
 Every other entry in the table above has no recorded result yet; read it
 from the CI log.
+
+The N-14 entry/call fragment in `formal/lean4/SounioModulePrivacy.lean` reports its read witnesses, pure-entry induction and conditional force-field bridge through the lean4 package report.
+The Revision 2 projection in `SounioPrivateOperands` adds `d1pp_sound` and `pointer_sources_closed` (propext), plus three axiom-free auxiliary checks.

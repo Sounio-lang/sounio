@@ -18,6 +18,8 @@ import Det.Gfx1201
 import Det.Binary32DivSqrt
 import Det.Binary32DivSqrtNearest
 import SounioForceFieldComplex
+import SounioModulePrivacy
+import SounioPrivateOperands
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -86,3 +88,20 @@ import SounioForceFieldComplex
 #print axioms Sounio.ForceFieldComplex.no_join
 #print axioms Sounio.ForceFieldComplex.pairwise_faces_are_faces
 #print axioms Sounio.ForceFieldComplex.cite_first_on_intersection
+
+-- N-14 step 2, entry/call fragment.
+#print axioms Sounio.ModulePrivacy.outside_p12_needs_raw
+#print axioms Sounio.ModulePrivacy.handled_p12_fails_h2
+#print axioms Sounio.ModulePrivacy.parameter_read_fails_discharge
+#print axioms Sounio.ModulePrivacy.listed_rules_allow_unhandled_entry
+#print axioms Sounio.ModulePrivacy.issued_read_of_covered_operands
+#print axioms Sounio.ModulePrivacy.raw_entry_reaches_forged
+#print axioms Sounio.ModulePrivacy.pure_entry_issued
+#print axioms Sounio.ModulePrivacy.pure_entry_system_face
+
+-- N-14 Revision 2 projections.
+#print axioms Sounio.ModulePrivacy.Revision2.d1pp_sound
+#print axioms Sounio.ModulePrivacy.Revision2.local_cpuBuf
+#print axioms Sounio.ModulePrivacy.Revision2.transport_origin
+#print axioms Sounio.ModulePrivacy.Revision2.public_payload_counterexample
+#print axioms Sounio.ModulePrivacy.Revision2.pointer_sources_closed

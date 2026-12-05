@@ -1,3 +1,5 @@
+import SounioForceFieldComplex
+
 /-!
 N-14 Revision 1. This fragment checks the scope of the effect assumptions.
 The full calculus claim and Madaros correspondence are both NOT ESTABLISHED.
@@ -159,4 +161,19 @@ theorem pure_entry_issued (p : Program) (h : FunctionsOK p)
 
 #print axioms raw_entry_reaches_forged
 #print axioms pure_entry_issued
+/-- Bridge assumption for this origin-only projection: every issued payload
+at the point of observation has a successful step-1 covering result.
+This leaves the constructor and mutation preservation obligations explicit. -/
+theorem pure_entry_system_face (p : Program) (h : FunctionsOK p)
+    (entry : Nat) (he : (p entry).raw = false) (n : Nat) (o : Origin)
+    (observed : run p (.running entry) n = .value o)
+    (payload : Sounio.ForceFieldComplex.I64)
+    (issuedPayload : o = .issued → ∃ m, Sounio.ForceFieldComplex.covering payload = some m) :
+    Sounio.ForceFieldComplex.Face payload.toNat := by
+  have issued := pure_entry_issued p h entry he n
+  rw [observed] at issued
+  obtain ⟨m, hm⟩ := issuedPayload issued
+  exact ⟨m, Sounio.ForceFieldComplex.covering_sound hm⟩
+
+#print axioms pure_entry_system_face
 end Sounio.ModulePrivacy
