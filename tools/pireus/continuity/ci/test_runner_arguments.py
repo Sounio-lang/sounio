@@ -14,6 +14,7 @@ class RunnerArguments(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pireus-argv-") as directory:
             root = Path(directory)
             for name in ("scripts/dev/run_sio_test_suite.sh",
+                         "scripts/dev/sio_test_case.sh",
                          "scripts/ci/souc-native-wrapper.sh",
                          "scripts/lib/resolve_souc.sh"):
                 target = root / name
