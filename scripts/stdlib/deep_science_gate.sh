@@ -601,6 +601,12 @@ record focused-gate canonical-palettes "$rc"
 rc=0
 timeout 900 bash scripts/stdlib/noncentral_t_power_gate.sh "$out/noncentral_t_power" > "$out/noncentral_t_power.focused.stdout" 2> "$out/noncentral_t_power.focused.stderr" || rc=$?
 record focused-gate noncentral_t_power "$rc"
+
+# Conditional exact signed ranks, explicit approximation, counted scratch
+# and independent C++ integer/tail controls execute in both compiler engines.
+rc=0
+timeout 1200 bash scripts/stdlib/wilcoxon_checked_gate.sh "$out/wilcoxon_checked" > "$out/wilcoxon_checked.focused.stdout" 2> "$out/wilcoxon_checked.focused.stderr" || rc=$?
+record focused-gate wilcoxon_checked "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.
