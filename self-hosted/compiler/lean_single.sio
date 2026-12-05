@@ -33735,7 +33735,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
 
         // ── Phase 1.3: if let <pattern> = <expr> { ... } ──
         // Syntax: if let <pat> = <scrutinee> { <then> } [else { <alt> }]
-        // Supported patterns: Some(v), None, Ok(v), Err(e), Enum::Variant, Enum::Variant(v), _
+        // Supported patterns: Some(v), None, Ok(v), Err(e), Enum::Variant, Enum::Variant(v), integer, _
         if TK[EP as usize] == 11 {
             EP = EP + 1  // skip 'let'
             // Determine pattern kind and binding info
@@ -33747,6 +33747,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var il_bind_ns: i64 = 0
             var il_bind_ne: i64 = 0
             var il_has_binding: i64 = 0
+            if pat_tk == 4 {
+                il_disc = TV[EP as usize]
+                EP = EP + 1
+            }
             // Some(v)
             if pat_tk == 57 {
                 EP = EP + 1; il_disc = 1; il_is_tagged = 1
@@ -33822,12 +33826,14 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             if il_is_wildcard == 1 {
                 // Always matches — no comparison, no jump
                 il_je_off = 0
-            } else if il_is_tagged == 1 || il_is_enum_variant == 1 {
-                // Load tag word and compare to discriminant
+            } else if pat_tk == 4 || il_is_tagged == 1 || il_is_enum_variant == 1 {
                 emit_load_var(il_slot)
-                em(0x48); em(0x8b); em(0x00)   // mov rax, [rax]   — load tag
+                // Unit enum variants and integer literals are scalar discriminants.
+                if il_is_tagged == 1 || il_has_binding == 1 {
+                    em(0x48); em(0x8b); em(0x00) // mov rax, [rax] — load variant tag
+                }
                 em(0x50)                        // push rax
-                em(0x48); em(0xb8); em64(il_disc) // mov rax, disc
+                emit_imm64(il_disc)
                 em(0x59)                        // pop rcx
                 em(0x48); em(0x39); em(0xc1)   // cmp rcx, rax
                 em(0x0f); em(0x85)              // jne fail
@@ -33847,17 +33853,6 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                             }
                         }
                     }
-                }
-            } else {
-                // Numeric/bool: compare scrutinee to disc if disc is valid
-                if il_disc >= 0 {
-                    emit_load_var(il_slot)
-                    em(0x50)
-                    em(0x48); em(0xb8); em64(il_disc)
-                    em(0x59)
-                    em(0x48); em(0x39); em(0xc1)
-                    em(0x0f); em(0x85)
-                    il_je_off = CL; em32(0)
                 }
             }
             // #1386: the pre-branch snapshot lives on a per-nesting-level stack. One
