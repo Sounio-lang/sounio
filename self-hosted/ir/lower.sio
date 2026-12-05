@@ -3842,6 +3842,11 @@ var LOWER_OPTION_RETURN_PAYLOAD_NAME: [i64; 262145] = [0; 262145]
 // (0 otherwise). `let p = f(...)` binds S from it, as a `p: *mut S` parameter
 // and `let p = e as *mut S` already do, so `*p` and `(*p).f` resolve against S.
 var LOWER_RAW_PTR_RETURN_PTE: [i64; 262145] = [0; 262145]
+// Pointee struct of a `-> &S` / `-> &!S` return, by the function's name id.
+// return_struct_name stays empty for a reference return (the call yields a
+// pointer, not a by-value struct), so `f(..).field` read through it had no
+// receiver type and resolved `field` by name (stdlib/llm `rt_exec(rt).ok`).
+var LOWER_REF_RETURN_PTE: [i64; 262145] = [0; 262145]
 
 // The LAST named-struct slot of a function's tuple return type when it is not
 // also the first (the first is IrFunction.return_struct_name's tuple sentinel),
@@ -4004,6 +4009,17 @@ fn lower_record_option_box_return(name: Name, rt: &Option<Box<TypeExpr>>) with M
         None => {}
     }
     LOWER_RAW_PTR_RETURN_PTE[nid as usize] = raw_pte
+    var ref_pte: i64 = 0
+    match *rt {
+        Some(ty) => {
+            if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+                let pte = lower_opt_type_named_name(&(*ty).inner)
+                if pte.len > 0 { ref_pte = ir_intern_name(pte) }
+            }
+        }
+        None => {}
+    }
+    LOWER_REF_RETURN_PTE[nid as usize] = ref_pte
     var scalar_kind: i64 = 0
     var payload_name_id: i64 = 0
     match *rt {
@@ -4162,6 +4178,7 @@ pub fn lower_fn_tuple_arr_reset() with Mut {
         LOWER_TUPLE_BOX_INNER[oi as usize] = 0
         LOWER_TUPLE_BOX_KIND[oi as usize] = 0
         LOWER_RAW_PTR_RETURN_PTE[oi as usize] = 0
+        LOWER_REF_RETURN_PTE[oi as usize] = 0
         LOWER_OPTION_RETURN_SCALAR_KIND[oi as usize] = 0
         LOWER_OPTION_RETURN_PAYLOAD_NAME[oi as usize] = 0
         LOWER_FN_TUPLE_INT_MASK_BY_NID[oi as usize] = 0
@@ -33740,6 +33757,22 @@ impl Lowerer {
         found
     }
 
+    // A plain call to a function declared `-> &S` / `-> &!S` (LOWER_REF_RETURN_PTE).
+    fn expr_is_ref_returning_call(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*e).kind != ExprKind::ExprCall { return false }
+        match (*e).left {
+            Some(callee) => {
+                let callee_name = self.expr_to_callee_name_ref(&(*callee))
+                if callee_name.len <= 0 || self.lookup_local(callee_name) >= 0 { return false }
+                let fn_id = lowerer_lookup_fn_id_by_name_ref(&self, callee_name)
+                if fn_id < 0 || fn_id >= self.module.fn_count { return false }
+                let nid = ir_intern_name(ir_fn_get(&(*self.module), fn_id as usize).name)
+                nid > 0 && nid <= 262144 && LOWER_REF_RETURN_PTE[nid as usize] > 0
+            }
+            None => false,
+        }
+    }
+
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
         if (*expr).kind == ExprKind::ExprIdent {
             let local_st = self.lookup_local_struct_type((*expr).name)
@@ -33844,6 +33877,22 @@ impl Lowerer {
             let rn = self.expr_call_return_struct_name_ref(expr)
             if rn.len > 0 {
                 return rn
+            }
+            // `-> &S`: the field is read through the returned reference.
+            match (*expr).left {
+                Some(ref_callee) => {
+                    let ref_callee_name = self.expr_to_callee_name_ref(&(*ref_callee))
+                    if ref_callee_name.len > 0 && self.lookup_local(ref_callee_name) < 0 {
+                        let ref_fn_id = lowerer_lookup_fn_id_by_name_ref(&self, ref_callee_name)
+                        if ref_fn_id >= 0 && ref_fn_id < self.module.fn_count {
+                            let ref_nid = ir_intern_name(ir_fn_get(&(*self.module), ref_fn_id as usize).name)
+                            if ref_nid > 0 && ref_nid <= 262144 && LOWER_REF_RETURN_PTE[ref_nid as usize] > 0 {
+                                return ir_name_at(LOWER_REF_RETURN_PTE[ref_nid as usize])
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
         }
         if (*expr).kind == ExprKind::ExprMethodCall {
@@ -49002,7 +49051,11 @@ impl Lowerer {
                 if (*base_expr_ref).kind == ExprKind::ExprIdent {
                     lo1.lookup_local_is_ref((*base_expr_ref).name)
                 } else {
-                    false
+                    // `f(..).field` with `f -> &S`: the call yields a reference,
+                    // read through it exactly as through a `&S` local. Without
+                    // this the field was read at the reference's own address
+                    // (`same(&x).n` printed a stack address).
+                    lo1.expr_is_ref_returning_call(&(*base_expr_ref))
                 }
             }
             _ => false,
