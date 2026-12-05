@@ -5,16 +5,18 @@
 # Madaros (MADAROS_RAW_BIN). field_name_hash_refused_gate.sh only measures the
 # source; this one compiles programs.
 #
-# Negative witnesses: `codec` has a different index in A, B and C, and the
-# receiver is an element of a local array literal or of a local tuple, whose
-# struct type the lowerer does not know. Measured 2026-11-09 with the
-# committed prebuilt Madaros v0.80.0 (name-hash fallback): both build, and both
-# print 0 where the program says 30 and 20 — the hash read an unrelated slot.
-# A current-source compiler must refuse each one: nonzero exit, the reason-10
-# diagnostic naming `.codec` in `main`, and no output ELF.
+# Negative witness: `codec` has a different index in A, B and C (1, 0, 2), and
+# the receiver is the third struct slot of a local tuple, whose struct type the
+# lowerer does not record, so the untyped vote ties. Measured 2026-12-05: the
+# committed prebuilt Madaros (bin/madaros-linux-x86_64) builds it and prints 0
+# where the program says 40. A current-source compiler must refuse it: nonzero
+# exit, the reason-11 diagnostic naming `.codec` in `main`, and no output ELF.
 #
-# Positive witness: tests/run-pass/field_name_collision_typed_receivers.sio,
-# whose receivers are typed, must still print 20 7 7 5 20.
+# Positive witnesses: an element of a local array literal (30) and the first
+# slot of a local tuple (20). Both were refused on 2026-11-09; main has since
+# typed those receivers, so they must now compile and print the right field.
+# tests/run-pass/field_name_collision_typed_receivers.sio must still print
+# 20 7 7 5 20.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
@@ -44,28 +46,43 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
 SIO
 }
 
+write_case tuple_slot2 'let t = (A { x: 1, codec: 20 }, B { codec: 30, y: 2, z: 3 }, C { w: 4, v: 5, codec: 40 })
+    println(t.2.codec)'
 write_case array_elem 'let arr = [A { x: 1, codec: 20 }, A { x: 2, codec: 30 }]
     println(arr[1].codec)'
 write_case tuple_elem 'let t = (A { x: 1, codec: 20 }, 5)
     println(t.0.codec)'
 
-for c in array_elem tuple_elem; do
-  rm -f "$WORK/$c.elf"
+build_case() {
+  rm -f "$WORK/$1.elf"
   set +e
   ( ulimit -s unlimited 2>/dev/null || true
-    MADAROS_RAW_BIN="$RAW" "$SOUC" compile "$WORK/$c.sio" -o "$WORK/$c.elf" ) >"$WORK/$c.log" 2>&1
+    MADAROS_RAW_BIN="$RAW" "$SOUC" compile "$WORK/$1.sio" -o "$WORK/$1.elf" ) >"$WORK/$1.log" 2>&1
   rc=$?
   set -e
-  if [[ "$rc" -eq 0 ]]; then
-    sed -n '1,30p' "$WORK/$c.log" >&2
-    gate_fail "$c: compile succeeded; a field index invented from the name was accepted"
-  fi
-  grep -q "field access(es) whose index is not in the layout table" "$WORK/$c.log" \
-    || { sed -n '1,40p' "$WORK/$c.log" >&2; gate_fail "$c: refused (rc=$rc) but not with the reason-10 diagnostic"; }
-  grep -qF -e '- `.codec` in function `main`' "$WORK/$c.log" \
-    || { sed -n '1,40p' "$WORK/$c.log" >&2; gate_fail "$c: the diagnostic does not name \`.codec\` in \`main\`"; }
-  [[ ! -s "$WORK/$c.elf" ]] || gate_fail "$c: an output ELF was written despite the refusal"
-  echo "$c: refused rc=$rc, reason 11 names .codec in main, no ELF"
+}
+
+c=tuple_slot2
+build_case "$c"
+if [[ "$rc" -eq 0 ]]; then
+  sed -n '1,30p' "$WORK/$c.log" >&2
+  gate_fail "$c: compile succeeded; a field index invented from the name was accepted"
+fi
+grep -q "field access(es) whose index is not in the layout table" "$WORK/$c.log" \
+  || { sed -n '1,40p' "$WORK/$c.log" >&2; gate_fail "$c: refused (rc=$rc) but not with the reason-11 diagnostic"; }
+grep -qF -e '- `.codec` in function `main`' "$WORK/$c.log" \
+  || { sed -n '1,40p' "$WORK/$c.log" >&2; gate_fail "$c: the diagnostic does not name \`.codec\` in \`main\`"; }
+[[ ! -s "$WORK/$c.elf" ]] || gate_fail "$c: an output ELF was written despite the refusal"
+echo "$c: refused rc=$rc, reason 11 names .codec in main, no ELF"
+
+for pair in array_elem:30 tuple_elem:20; do
+  c="${pair%%:*}"; want_c="${pair#*:}"
+  build_case "$c"
+  [[ "$rc" -eq 0 ]] || { sed -n '1,30p' "$WORK/$c.log" >&2; gate_fail "$c: typed receiver refused (rc=$rc)"; }
+  chmod +x "$WORK/$c.elf"
+  got_c="$("$WORK/$c.elf")" || gate_fail "$c: exited nonzero"
+  [[ "$got_c" == "$want_c" ]] || gate_fail "$c: printed '$got_c', want '$want_c'"
+  echo "$c: typed, prints $got_c"
 done
 
 POS="$ROOT/tests/run-pass/field_name_collision_typed_receivers.sio"
@@ -79,6 +96,6 @@ want="20 7 7 5 20"
 got="$(grep -E '^-?[0-9]+$' "$WORK/pos.log" | tr '\n' ' ' | sed 's/ $//')"
 [[ "$got" == "$want" ]] || gate_fail "positive witness printed '$got', want '$want'"
 
-gate_pass "array/tuple-element collisions refused with reason 11 and no ELF; typed collisions print $want"
+gate_pass "untyped tuple-slot collision refused with reason 11 and no ELF; typed array/tuple elements print 30 and 20; typed collisions print $want"
 echo "measured=yes"
 exit 0
