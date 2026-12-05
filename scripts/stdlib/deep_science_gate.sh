@@ -630,6 +630,11 @@ record focused-gate dp54-dense-events "$rc"
 rc=0
 MADAROS_RAW_BIN="$MADAROS_RAW_BIN" SEED_RAW_BIN="${SEED_RAW_BIN:-$repo/bin/souc-lean-single-x86_64}" timeout 600 bash scripts/stdlib/genomics_named_stream_gate.sh "$out/genomics-named-stream" > "$out/genomics-named-stream.gate.stdout" 2> "$out/genomics-named-stream.gate.stderr" || rc=$?
 record focused-gate genomics-named-stream "$rc"
+
+# ADR-016 tropical trust and annotated dense EL+ exact-reference gate.
+rc=0
+TRUST_GATE_OUT="$out/ontology-trust" bash scripts/stdlib/ontology_trust_gate.sh > "$out/ontology-trust.stdout" 2> "$out/ontology-trust.stderr" || rc=$?
+record focused-gate ontology-trust "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.
