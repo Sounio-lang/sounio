@@ -1,0 +1,83 @@
+//@ run-pass
+//@ requires: lean_single
+//@ expect-stdout: deep=7 11
+//@ expect-stdout: indexed=9 5 13
+//@ expect-stdout: inner=17 19
+//@ expect-stdout: whole=23 29 31 37
+//@ expect-stdout: widths=41 43 47
+//@ expect-stdout: kernel=53
+//@ expect-stdout: strings=PASS
+//@ description: Generic lvalue chains retain their addresses on both x86 and aarch64, including inner pointer roots, aggregate elements, byte arrays and f64 fields.
+
+struct ChainLeaf { pad: i64, x: i64, y: i64, real: f64 }
+struct ChainMid { pad: i64, leaf: ChainLeaf, items: [ChainLeaf; 3], bytes: [i8; 4] }
+struct ChainTop { pad: i64, mid: ChainMid, f: [ChainMid; 2], matrix: [[i64; 3]; 2] }
+struct ChainOwner { pad: i64, field: &!ChainLeaf }
+
+fn chain_string_equal(a: string, b: string) -> bool {
+    str_eq(a, b)
+}
+
+fn set_ident(s: &!ChainTop, i: i64, j: i64) with Mut {
+    s.mid.items[i as usize].y = 5
+    s.matrix[i as usize][j as usize] = 13
+}
+
+fn set_deref(m: &!ChainTop, i: i64, j: i64) with Mut {
+    (*m).mid.leaf.y = 11
+    (*m).f[i as usize].items[j as usize] = ChainLeaf { pad: 0, x: 23, y: 29, real: 0.0 }
+    (*m).f[0].items[0] = ChainLeaf { pad: 0, x: 31, y: 37, real: 0.0 }
+    (*m).mid.bytes[1] = 41 as i8
+    (*m).mid.bytes[2] = 43 as i8
+    (*m).mid.leaf.real = 47.0
+}
+
+fn set_inner(name: &!ChainOwner) with Mut {
+    (*name.field).x = 17
+    (*(*name).field).y = 19
+}
+
+fn main() -> i32 with IO, Mut {
+    var t = ChainTop {
+        pad: 0,
+        mid: ChainMid { pad: 0, leaf: ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }, items: [ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }; 3], bytes: [0; 4] },
+        f: [ChainMid { pad: 0, leaf: ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }, items: [ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }; 3], bytes: [0; 4] }; 2],
+        matrix: [[0; 3]; 2],
+    }
+    // `kernel` is a contextual name token, also used by the GPU lowerer.
+    var kernel = ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }
+    kernel = ChainLeaf { pad: 0, x: 51, y: 0, real: 0.0 }
+    kernel.x = 53
+    // Value root, ref root, and explicit-deref root all need the generic walker.
+    t.mid.leaf.x = 7
+    t.mid.items[2].x = 9
+    set_ident(&!t, 1, 2)
+    set_deref(&!t, 1, 2)
+    var leaf = ChainLeaf { pad: 0, x: 0, y: 0, real: 0.0 }
+    var owner = ChainOwner { pad: 0, field: &!leaf }
+    set_inner(&!owner)
+    println("deep={} {}", t.mid.leaf.x, t.mid.leaf.y)
+    println("indexed={} {} {}", t.mid.items[2].x, t.mid.items[1].y, t.matrix[1][2])
+    println("inner={} {}", leaf.x, leaf.y)
+    println("whole={} {} {} {}", t.f[1].items[2].x, t.f[1].items[2].y, t.f[0].items[0].x, t.f[0].items[0].y)
+    println("widths={} {} {}", t.mid.bytes[1], t.mid.bytes[2], t.mid.leaf.real as i64)
+    println("kernel={}", kernel.x)
+    // The Madaros macOS emitter must resolve content equality too: Knowledge
+    // addition links the affine helper that uses this bodyless builtin.
+    if !chain_string_equal("same", "same") { return 9 }
+    if chain_string_equal("same", "sand") { return 10 }
+    if chain_string_equal("same", "same suffix") { return 11 }
+    if chain_string_equal("same suffix", "same") { return 12 }
+    if !chain_string_equal("", "") { return 13 }
+    if chain_string_equal("", "s") || chain_string_equal("s", "") { return 14 }
+    println("strings=PASS")
+    if kernel.x != 53 { return 8 }
+    if t.mid.leaf.x != 7 || t.mid.leaf.y != 11 { return 1 }
+    if t.mid.items[2].x != 9 || t.mid.items[1].y != 5 || t.matrix[1][2] != 13 { return 2 }
+    if leaf.x != 17 || leaf.y != 19 { return 3 }
+    if t.f[1].items[2].x != 23 || t.f[1].items[2].y != 29 { return 4 }
+    if t.f[0].items[0].x != 31 || t.f[0].items[0].y != 37 { return 5 }
+    if t.mid.bytes[0] != 0 || t.mid.bytes[1] != 41 || t.mid.bytes[2] != 43 || t.mid.bytes[3] != 0 { return 6 }
+    if t.mid.leaf.real != 47.0 { return 7 }
+    return 0
+}

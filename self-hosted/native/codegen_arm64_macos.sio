@@ -292,6 +292,33 @@ fn a64m_string_length() with Mut, Panic, Div {
     a64m_branch(back, loop_pos, 0)
     a64m_branch(done, A64M_LEN, 2)
 }
+fn a64m_string_equal() with Mut, Panic, Div {
+    // Internal string ABI: x0/x1 point to NUL-terminated bytes. Compare
+    // content, as the x86 str_eq builtin does; distinct literals need not alias.
+    a64m_word(0xAA0003E9) // mov x9,x0
+    a64m_word(0xAA0103EA) // mov x10,x1
+    let loop_pos = A64M_LEN
+    a64m_word(0x3940012B) // ldrb w11,[x9]
+    a64m_word(0x3940014C) // ldrb w12,[x10]
+    a64m_word(0x6B0C017F) // cmp w11,w12
+    let different = A64M_LEN
+    a64m_word(0x54000001)
+    a64m_word(0x7100017F) // cmp w11,#0
+    let equal = A64M_LEN
+    a64m_word(0x54000000)
+    a64m_word(0x91000529) // add x9,x9,#1
+    a64m_word(0x9100054A) // add x10,x10,#1
+    let back = A64M_LEN
+    a64m_word(0x14000000)
+    a64m_branch(back, loop_pos, 0)
+    a64m_branch(equal, A64M_LEN, 2)
+    a64m_imm(0, 1)
+    let done = A64M_LEN
+    a64m_word(0x14000000)
+    a64m_branch(different, A64M_LEN, 3)
+    a64m_imm(0, 0)
+    a64m_branch(done, A64M_LEN, 0)
+}
 fn a64m_open_file_info() with Mut, Panic, Div {
     // Return x0=fd, x1=length; -1/-1 on an open/stat error or a directory.
     a64m_word(0xD10303FF) // sub sp,sp,#192
@@ -330,6 +357,60 @@ fn a64m_open_file_info() with Mut, Panic, Div {
     a64m_branch(okay, A64M_LEN, 0)
     a64m_branch(failed, A64M_LEN, 0)
     a64m_word(0x910303FF)
+}
+// Raw heap ABI (rescued macOS lowering): the payload begins 16 bytes after
+// the mapping base; header words hold logical size and mapped length.
+// Darwin rounds to its 16 KiB pages; the x86 ABI's alignment and failure
+// semantics are otherwise unchanged.
+fn a64m_heap_alloc() with Mut, Panic, Div {
+    a64m_word(0xD10043FF) // sub sp,sp,#16
+    a64m_word(0xF100001F) // cmp x0,#0
+    let bad_sz = A64M_LEN
+    a64m_word(0x54000000)
+    a64m_word(0xF90003E0) // save logical size
+    a64m_imm(9, 16399) // 16 + 16383
+    a64m_imm(10, -16384)
+    a64m_word(0x8B090001) // add x1,x0,x9
+    a64m_word(0xF100003F) // cmp x1,#0 (signed overflow)
+    let ovf_sz = A64M_LEN
+    a64m_word(0x54000000)
+    a64m_word(0x8A0A0021) // and x1,x1,x10
+    a64m_word(0xF90007E1) // save mapped length
+    a64m_imm(0, 0)
+    a64m_imm(2, 3) // PROT_READ | PROT_WRITE
+    a64m_imm(3, 0x1002) // MAP_PRIVATE | MAP_ANON (Darwin)
+    a64m_imm(4, -1)
+    a64m_imm(5, 0)
+    a64m_imm(16, 197) // SYS_mmap
+    a64m_word(0xD4001001)
+    let ok = A64M_LEN
+    a64m_word(0x54000000)
+    a64m_word(0xF94003E9) // ldr x9,[sp]
+    a64m_word(0xF94007EA) // ldr x10,[sp,#8]
+    a64m_word(0xF9000009) // str x9,[x0]
+    a64m_word(0xF900040A) // str x10,[x0,#8]
+    a64m_word(0x91004000) // add x0,x0,#16
+    let done = A64M_LEN
+    a64m_word(0x14000000)
+    let fail = A64M_LEN
+    a64m_imm(0, 0)
+    a64m_branch(bad_sz, fail, 15) // <= 0
+    a64m_branch(ovf_sz, fail, 15)
+    a64m_branch(ok, fail, 4) // Darwin syscall error: carry set
+    a64m_branch(done, A64M_LEN, 0)
+    a64m_word(0x910043FF) // add sp,sp,#16
+}
+fn a64m_heap_free() with Mut, Panic, Div {
+    a64m_word(0xF100001F) // cmp x0,#0
+    let null_ptr = A64M_LEN
+    a64m_word(0x54000000)
+    a64m_word(0xD1004000) // sub x0,x0,#16 (mapping base)
+    a64m_word(0xF9400401) // ldr x1,[x0,#8] (mapped length)
+    a64m_imm(16, 73) // SYS_munmap
+    a64m_word(0xD4001001)
+    let done = A64M_LEN
+    a64m_imm(0, 0)
+    a64m_branch(null_ptr, done, 2)
 }
 fn a64m_file_size() with Mut, Panic, Div {
     a64m_word(0xD10043FF)
@@ -548,17 +629,33 @@ fn a64m_array_index(base: i64, index: i64, label: i64) with Mut, Panic {
     if label == 3 || label == 4 { a64m_word(0x8B0A0129) }
     else { a64m_word(0x8B0A0D29) }
 }
-fn a64m_data_addr(reg: i64, offset: i64) with Mut, Panic, Div {
-    // Reserve the import and linkedit pages below the same dyld boundary used
-    // by the Mach-O writer. The old 128 MiB ceiling rejected valid arena globals.
-    if offset < -32 || offset > 6442450944 - 4429185024 - 32768 - 8 { A64M_ERROR = true; return }
-    if offset + 8 > A64M_BSS { A64M_BSS = offset + 8 }
-    let target = 4429185024 + 16384 + offset // first DATA page is the import table
+fn a64m_vm_addr(reg: i64, target: i64) with Mut, Panic, Div {
     let pc = 4294967296 + 16384 + A64M_LEN
     let delta = target / 4096 - pc / 4096
     if delta < -1048576 || delta > 1048575 { A64M_ERROR = true; return }
     a64m_word(0x90000000 | ((delta & 3) << 29) | (((delta >> 2) & 524287) << 5) | reg)
     a64m_word(0x91000000 | ((target & 4095) << 10) | (reg << 5) | reg)
+}
+fn a64m_data_addr(reg: i64, offset: i64) with Mut, Panic, Div {
+    // Reserve the import and linkedit pages below the same dyld boundary used
+    // by the Mach-O writer. The old 128 MiB ceiling rejected valid arena globals.
+    if offset < -32 || offset > 6442450944 - 4429185024 - 32768 - 8 { A64M_ERROR = true; return }
+    if offset + 8 > A64M_BSS { A64M_BSS = offset + 8 }
+    a64m_vm_addr(reg, 4429185024 + 16384 + offset)
+}
+fn a64m_argv_addr(reg: i64) with Mut, Panic, Div {
+    // The first DATA page has at most 64 eight-byte dyld import slots.
+    // Reserve the next two words for argc/argv, outside both the fixup chain
+    // and the BSS used by program globals (including object headers).
+    a64m_vm_addr(reg, 4429185024 + 64 * 8)
+}
+fn a64m_capture_argv() with Mut, Panic, Div {
+    // LC_MAIN enters with x0 = argc, x1 = argv. Match Linux: omit argv[0]
+    // (the executable name) and preserve the live process-lifetime pointers.
+    a64m_argv_addr(9)
+    a64m_word(0xD100040A) // sub x10,x0,#1
+    a64m_word(0x9100202B) // add x11,x1,#8
+    a64m_word(0xA9002D2A) // stp x10,x11,[x9]
 }
 fn a64m_system_math(name: string, argc: i64) -> bool with Mut, Panic, Div {
     var symbol = name
@@ -596,6 +693,15 @@ fn a64m_import_call(symbol: string) -> bool with Mut, Panic, Div {
     a64m_word(0xF94001CE | ((id * 8 / 8) << 10)) // ldr x14,[x14,#id*8]
     a64m_word(0xD63F01C0)
     true
+}
+// The Linux backend resolves these three C ABI symbols via libdl/GOT.
+// Darwin exports them from libSystem: use the existing checked dyld import
+// table and keep integer/pointer arguments and results in GPRs.
+fn a64m_system_dl(name: string, argc: i64) -> bool with Mut, Panic, Div {
+    if name == "dlopen" && argc == 2 { return a64m_import_call("dlopen") }
+    if name == "dlsym" && argc == 2 { return a64m_import_call("dlsym") }
+    if name == "dlclose" && argc == 1 { return a64m_import_call("dlclose") }
+    false
 }
 fn a64m_string_address(reg: i64, text: string) with Mut, Panic, Div {
     a64m_word(0x10000040 | reg) // adr reg,+8
@@ -1178,7 +1284,13 @@ fn a64m_emit_instr(module: &IrModule, func: &IrFunction, ii: i64) -> bool with I
         if instr.arg_count > 8 { return false }
         let cleanup = a64m_args(at, instr.arg_count)
         let external_name = ir_name_at(instr.name_id)
-        if !a64m_system_math(str_from_bytes(external_name.buf, external_name.len), instr.arg_count) { return false }
+        let ext_symbol = str_from_bytes(external_name.buf, external_name.len)
+        if a64m_system_dl(ext_symbol, instr.arg_count) {
+            if cleanup > 0 { a64m_word(0x910003FF | (cleanup << 10)) }
+            a64m_store(0, instr.dst)
+            return !A64M_ERROR
+        }
+        if !a64m_system_math(ext_symbol, instr.arg_count) { return false }
         if cleanup > 0 { a64m_word(0x910003FF | (cleanup << 10)) }
         a64m_store(0, instr.dst)
         if instr.dst >= 0 { A64M_FLOAT[instr.dst as usize] = true; A64M_INT[instr.dst as usize] = false }
@@ -1254,8 +1366,17 @@ fn a64m_emit_instr(module: &IrModule, func: &IrFunction, ii: i64) -> bool with I
         } else if target.instr_count == 0 && (name == "getpid" || name == "ffi_getpid") {
             a64m_imm(16, 20)
             a64m_word(0xD4001001)
+        } else if target.instr_count == 0 && instr.arg_count == 0 && (name == "arg_count" || name == "get_arg_count") {
+            a64m_argv_addr(9)
+            a64m_word(0xF9400120) // ldr x0,[x9]
+        } else if target.instr_count == 0 && instr.arg_count == 1 && name == "get_arg" {
+            a64m_argv_addr(9)
+            a64m_word(0xF9400529) // ldr x9,[x9,#8]
+            a64m_word(0xF8607920) // ldr x0,[x9,x0,lsl #3]
         } else if target.instr_count == 0 && name == "str_len" {
             a64m_string_length()
+        } else if target.instr_count == 0 && name == "str_eq" {
+            a64m_string_equal()
         } else if target.instr_count == 0 && name == "str_char_at" {
             a64m_word(0x8B010009)
             a64m_word(0x39400120)
@@ -1263,6 +1384,12 @@ fn a64m_emit_instr(module: &IrModule, func: &IrFunction, ii: i64) -> bool with I
             a64m_file_size()
         } else if target.instr_count == 0 && name == "read_file" {
             a64m_read_file()
+        } else if target.instr_count == 0 && instr.arg_count == 1 && name == "heap_alloc" {
+            a64m_heap_alloc()
+        } else if target.instr_count == 0 && instr.arg_count == 1 && name == "heap_free" {
+            a64m_heap_free()
+        } else if target.instr_count == 0 && a64m_system_dl(name, instr.arg_count) {
+            // Rescued C ABI dynamic-loader lowering; no float conversion.
         } else if target.instr_count == 0 && (name == "floor" || name == "ffi_floor" || name == "ceil" || name == "ffi_ceil") {
             a64m_word(0x9E670000)
             if name == "floor" || name == "ffi_floor" { a64m_word(0x1E654000) }
@@ -1741,6 +1868,7 @@ pub fn compile_arm64_macos_to_file(module: &IrModule, output: string) -> i32 wit
         return 1
     }
     A64M_ENTRY = A64M_LEN
+    a64m_capture_argv()
     a64m_global_inits(module)
     a64m_call(main_fn)
     a64m_imm(16, 1)
