@@ -812,6 +812,9 @@ lean_lib «SounioDischargeTrichotomy» where
 lean_lib «SounioForceFieldComplex» where
 
 @[default_target]
+lean_lib «SounioModulePrivacy» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 
