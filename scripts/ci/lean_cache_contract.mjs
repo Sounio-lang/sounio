@@ -15,7 +15,7 @@ const JOBS=[
   hash:'d9aa6621650ad650009dd3464ebe580f9dff350103c3f8e6e5fe42cb54c721d8'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
-  hash:'adb56be0c256d8435914cbd47dce4ed8b08e3623205a9e08dd66f019086787aa'},
+  hash:'1a66fd921802e9f5ece755160676010cc204f4b08828e01fc8e68b56fca8f860'},
 ];
 function checkJob(w,j) {
  const start=w.indexOf('  '+j.id+':\n'),end=w.indexOf(j.next,start);

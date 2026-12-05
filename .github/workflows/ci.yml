@@ -1359,6 +1359,10 @@ jobs:
         run: bash scripts/ci/kir0_ptx_gate.sh --selftest
       - name: kir 0-draft rmsnorm -> PTX (Sounio lowering == golden, det@0 lint, shared checker)
         run: bash scripts/ci/kir0_ptx_gate.sh
+      - name: kir 0-draft SASS gate self-test (lowering mutants must be caught)
+        run: bash scripts/ci/kir0_sass_gate.sh --selftest
+      - name: kir 0-draft rmsnorm -> SASS sm_75/sm_89 (Sounio lowering + encoder == C++23 twins == golden, allowlisted control words)
+        run: bash scripts/ci/kir0_sass_gate.sh
       - name: Feature gate (11 tests)
         run: |
           cp /tmp/sounio-selfhost-linux-x86_64/artifacts/souc-stage2 /tmp/final_boot4.elf
@@ -2064,6 +2068,29 @@ jobs:
           SOUNIO_MADAROS_SELF_PARSE_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
           SOUNIO_MADAROS_SELF_PARSE_REPORT_DIR: /tmp/sounio-madaros-current-source-f64-lowering/self-parse
         run: bash scripts/ci/madaros_self_parse_gate.sh
+      # Advisory (decision 2026-12-04): Madaros typechecks its own entry point,
+      # the same command as the fixed-point gate's `check` rung. lean_single,
+      # which most PR gates use, enforces neither import closure nor
+      # cross-module privacy, and the rung runs post-merge only, so #3792
+      # merged with 3 E-NOT-IMPORTED + 4 E175 on the compiler's own source,
+      # found after the merge by the cluster gen2 job 34104 (fixed by #3805).
+      # Placed here, before the knowledge-runtime poll, because a failure of
+      # that poll skips every later step, the post-merge rung included.
+      # continue-on-error: a red result annotates the run; it never blocks a
+      # merge. Reuses the ELF above; no build.
+      - name: Madaros typechecks its own entry point (advisory)
+        continue-on-error: true
+        env:
+          SOUNIO_MADAROS_SELF_CHECK_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+          SOUNIO_MADAROS_SELF_CHECK_LOG: /tmp/sounio-madaros-current-source-f64-lowering/self-check.log
+        run: bash scripts/ci/madaros_self_check_gate.sh
+      # Certified judgement S3a: an independent C++23 checker recomputes every
+      # decision printed by the Sounio kernel from the certificate's exact bits.
+      # Reuses the ELF above through MADAROS_RAW_BIN; no build of Madaros.
+      - name: Judgement certificates are re-checked by the independent C++23 checker
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/judgement_cert_gate.sh
       # Parsing its own tree is the first property; compiling it is the one
       # that ends in a fixed point. These two size the remaining distance, and
       # both reuse the ELF above rather than building anything.
@@ -3304,8 +3331,35 @@ jobs:
       # proofs are too heavy for CI and run on the lab cluster through
       # bootstrap/model/seed_proofs.sh; the CPU differential is
       # bootstrap/model/x86diff_gate.sh.
-      - name: Bootstrap x86 model and short seed runs
+      # Measured 2026-12-05: this step builds in 554 s cold on a 4-core cluster node (Slurm
+      # 34232, peak RSS ~16 GiB) and in 583 s on a hosted runner (peak 14.1 GB used of 16 GB),
+      # but it ran past both its 25-minute step timeout and the 35-minute job timeout on four
+      # heads of #3813 and #3816 and was cancelled (40 min); the log of a cancelled job is lost
+      # and the end-of-job trace step never ran. The sampler therefore prints into this step's
+      # own stdout, so the live log shows the last memory, swap, pressure and load figures
+      # before a hang. The proof command itself is unchanged.
+      # Prediction (2026-12-05, before any run of this step): the build's resident peak is
+      # one `lean` process at 9 to 10 GB plus one or two others (13.6 to 14.7 GB used of
+      # 15.98 GB on the passing hosted runs; the one hung run with a trace stopped at 13.4 GB
+      # used, 2.3 GB available, swap 0). Lake 4.33 has no job-count flag, so the peak cannot
+      # be lowered from here without touching the pinned proof line. This step only adds
+      # 8 GB of swap so that an allocation burst past the ceiling pages instead of wedging
+      # the VM. Falsifier: a cold-cache run of this job that hangs with swap_used_mb well
+      # below the added swap in the last sampler lines means swap is not the lever.
+      - name: Add swap headroom for the Lean build
         run: |
+          sudo fallocate -l 8G /swapfile.ci
+          sudo chmod 600 /swapfile.ci
+          sudo mkswap /swapfile.ci
+          sudo swapon /swapfile.ci
+          free -m
+      - name: Bootstrap x86 model and short seed runs
+        timeout-minutes: 25
+        run: |
+          (while sleep 30; do
+            echo "[watch $(date -u +%T)] $(free -m | awk 'NR==2{u=$3;a=$7} NR==3{s=$3} END{print "used_mb=" u " avail_mb=" a " swap_used_mb=" s}') load=$(cut -d' ' -f1-3 /proc/loadavg) psi_mem=$(head -1 /proc/pressure/memory 2>/dev/null)"
+            ps -eo pid,etimes,rss,comm --sort=-rss | head -3
+          done) &
           bash bootstrap/model/gen_seed_data.sh /tmp/SeedData.fresh.lean
           cmp /tmp/SeedData.fresh.lean formal/Bootstrap/SeedData.lean
           cd formal
