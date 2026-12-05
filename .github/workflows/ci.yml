@@ -1604,10 +1604,8 @@ jobs:
     needs: [impact, fast-checks, current-source-madaros]
     outputs:
       rung_outcome: ${{ steps.rung.outcome }}
-      # 'true' once the compiler build step has started. A job that fails
-      # before it (Set up job, action download, toolchain/cache setup) has
-      # measured nothing about the compiler; see fixed-point-regression-alert.
-      compiler_reached: ${{ steps.compiler-reached.outputs.reached }}
+      # A failed download or receipt verification leaves this output false.
+      compiler_reached: ${{ steps.prepared-compiler.outcome == 'success' }}
     # `stdlib` is here for a measured reason: 7 files in main.sio's own import
     # closure live under stdlib/compiler/ontology/ and classify as stdlib, not
     # compiler. A PR that makes stdlib/compiler/ontology/store.sio unparseable
@@ -1724,15 +1722,13 @@ jobs:
           sudo mkswap /mnt/swapfile-gen2
           sudo swapon /mnt/swapfile-gen2
           echo "--- after"; free -m; swapon --show
-      - name: Mark that the compiler build was reached
-        id: compiler-reached
-        run: echo "reached=true" >> "$GITHUB_OUTPUT"
       - name: Explicit AST expression-kind consumers reference real variants
         run: |
           c++ -std=c++23 -O2 -Wall -Wextra -Werror scripts/ci/ast_expr_kind_surface.cpp -o /tmp/madaros-ast-expr-surface
           /tmp/madaros-ast-expr-surface "$PWD"
       - uses: ./.github/actions/current-source-madaros
       - name: Prepare verified compiler for current-source f64 gates
+        id: prepared-compiler
         run: |
           mkdir /tmp/sounio-madaros-f64-shared
           cp "$RUNNER_TEMP/stdlib-deep-compiler/madaros.elf" /tmp/sounio-madaros-f64-shared/madaros
@@ -3558,14 +3554,9 @@ jobs:
   # and a red R6 could not fail CI: evaluate_ci_decision.py only judges jobs it
   # is given. "Required gate skipped" had been traded for "required gate not
   # counted".
-  # The self-compile rung runs post-merge only (see its step). When it goes red
-  # on main -- or the job fails after reaching the compiler build, e.g. the
-  # build itself or a gate before the rung breaks, so the rung never ran --
-  # open (or bump) one issue so the regression is visible without anyone
-  # watching the Actions tab. A job that fails BEFORE the build step (Set up
-  # job, action download, toolchain/cache setup; run 36848177901 opened #2742
-  # that way) has measured nothing about the compiler: it still fails the
-  # normal CI decision, but it is not reported as a self-compile regression.
+  # On main, alert when the rung fails or a later compiler gate fails after
+  # this job has prepared the receipt-verified current-source ELF. Setup and
+  # receipt failures still fail CI and leave compiler_reached false.
   # `cancelled` is deliberately NOT an alert: the concurrency group cancels a
   # superseded main run whenever the next merge lands, and the newer run
   # carries the verdict.
