@@ -331,8 +331,9 @@ theorem param_ok {r : Regs} (ok : RegOK r) : RegOK (paramRegs r) := by
     subst q
     exact ok.2 ptr hp
 
-theorem local_preserves {p mode w f c next} (world : WorldOK w) (arg : RegOK f.arg)
-    (checks : Checks p mode w f c) (ev : localOp w f c.op = .ok next) : WorldOK next := by
+theorem local_preserves_tags {w f c next} (world : WorldOK w) (arg : RegOK f.arg)
+    (field : FieldOK f c.op) (matched : RuntimeMatch w c)
+    (ev : localOp w f c.op = .ok next) : WorldOK next := by
   obtain ⟨reg,heap⟩ := world
   obtain ⟨op,masked⟩ := c
   cases op with
@@ -343,7 +344,7 @@ theorem local_preserves {p mode w f c next} (world : WorldOK w) (arg : RegOK f.a
     cases ev
     exact ⟨param_ok arg,heap⟩
   | construct m t =>
-    have owner : m = f.fn.owner := checks.field
+    have owner : m = f.fn.owner := field
     cases ev
     exact ⟨⟨by simp [DataOK,owner],reg.2⟩,heap⟩
   | publicBound n =>
@@ -433,8 +434,12 @@ theorem local_preserves {p mode w f c next} (world : WorldOK w) (arg : RegOK f.a
       obtain ⟨q,d⟩ := pair
       simp [localOp,cell,Bind.bind,Except.bind,pure,Except.pure] at ev
       subst next
-      exact ⟨⟨decode_ok (resolved_data heap cell) (checked_match checks _ cell),reg.2⟩,heap⟩
+      exact ⟨⟨decode_ok (resolved_data heap cell) (matched _ cell),reg.2⟩,heap⟩
   | call => cases ev
+
+theorem local_preserves {p mode w f c next} (world : WorldOK w) (arg : RegOK f.arg)
+    (checks : Checks p mode w f c) (ev : localOp w f c.op = .ok next) : WorldOK next :=
+  local_preserves_tags world arg checks.field (checked_match checks) ev
 
 def AtStep (p : Program) (mode : Mode) (s : State) : Prop :=
   match s.stack with
@@ -450,7 +455,9 @@ theorem stack_cons {f : Frame} {tail : List Frame} (a : RegOK f.arg) (t : StackO
   · exact eq ▸ a
   · exact t x rest
 
-theorem step_preserves {p mode s next} (ok : StateOK s) (checked : AtStep p mode s)
+theorem step_preserves_tags {p s next} (ok : StateOK s)
+    (checked : ∀ f tail c rest, s.stack = f :: tail → f.rest = c :: rest →
+      FieldOK f c.op ∧ RuntimeMatch s.world c)
     (ev : step p s = .running next) : StateOK next := by
   obtain ⟨w,stk⟩ := s
   cases stk with
@@ -464,7 +471,7 @@ theorem step_preserves {p mode s next} (ok : StateOK s) (checked : AtStep p mode
       subst next
       exact ⟨ok.1,tailOK⟩
     | cons c rest =>
-      have check : Checks p mode w f c := by simpa [AtStep,code] using checked
+      obtain ⟨field,matched⟩ := checked f tail c rest rfl code
       have kont : StackOK ({f with rest := rest} :: tail) := stack_cons arg tailOK
       simp only [step,code] at ev
       split at ev
@@ -476,7 +483,14 @@ theorem step_preserves {p mode s next} (ok : StateOK s) (checked : AtStep p mode
         · cases ev
         · rename_i w' evaluated
           cases ev
-          exact ⟨local_preserves ok.1 arg check evaluated,kont⟩
+          exact ⟨local_preserves_tags ok.1 arg field matched evaluated,kont⟩
+
+theorem step_preserves {p mode s next} (ok : StateOK s) (checked : AtStep p mode s)
+    (ev : step p s = .running next) : StateOK next := by
+  apply step_preserves_tags ok _ ev
+  intro f tail c rest stk code
+  have allChecks : Checks p mode s.world f c := by simpa [AtStep,stk,code] using checked
+  exact ⟨allChecks.field,checked_match allChecks⟩
 
 theorem emptyOK : RegOK emptyRegs := ⟨trivial,by intro q eq; cases eq⟩
 

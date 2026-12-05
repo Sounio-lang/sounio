@@ -24,6 +24,7 @@ import SounioPrivateExecution
 import SounioRawCallStack
 import SounioExportPermissions
 import SounioHeapWT
+import SounioModuleWTReview
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -246,3 +247,28 @@ import SounioHeapWT
 #print axioms Sounio.ModulePrivacy.Calls.WT.numeric_bound_alone_insufficient
 #print axioms Sounio.ModulePrivacy.Calls.WT.protected_realloc_execution
 #print axioms Sounio.ModulePrivacy.Calls.WT.safe_move_no_alias
+
+#print axioms Sounio.ModulePrivacy.Calls.local_preserves_tags
+#print axioms Sounio.ModulePrivacy.Calls.step_preserves_tags
+#print axioms Sounio.ModulePrivacy.Calls.WT.estep_origin_tags
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.drop_checks
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.issued_without_discharge
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.t1a_wt_nodischarge
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.t5_wt_nodischarge
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.trustedWT_iff_modules
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.wt_iff_all_views
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.moduleWT_of_owner_and_frame
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.mrun_reaches
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.before_cast_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.foreign_projection_witness
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.only_raw_at_cast
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.constant_clear_both
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.caller_input_d1double_clear
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.caller_input_d1prime_rejects
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.d1double_module_claim_fails
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.d1prime_module_claim_fails
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.caller_word_store_rejected
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.formation_of_extent
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.formation_public_of_extent
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.extent_is_ghost
+#print axioms Sounio.ModulePrivacy.Calls.WT.Review2.reachable_bound_without_extent

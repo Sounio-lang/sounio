@@ -809,8 +809,8 @@ theorem live_supplies_read {s c} (wt : WellTyped s) (types : OperandTypes s.core
   simp only [RuntimeMatch,op] at shadowMatch
   exact shadowMatch pair (resolved_shadow s.blank mapped)
 
-theorem estep_origin {p imports mode s next} (old : StateOK s.core) (wt : WellTyped s)
-    (typed : CommandsAt s.core (fun f c => Typing p mode s.core.world f c))
+theorem estep_origin_tags {p imports s next} (old : StateOK s.core) (wt : WellTyped s)
+    (typed : CommandsAt s.core (fun f c => OperandTypes s.core.world c.op ∧ FieldOK f c.op))
     (ev : estep p imports s = .running next) : StateOK next.core := by
   cases dis : dispatch p imports s.core with
   | none =>
@@ -819,17 +819,10 @@ theorem estep_origin {p imports mode s next} (old : StateOK s.core) (wt : WellTy
     | true =>
       cases coreEv : step p s.core <;> simp [estep,dis,ready,coreEv] at ev
       subst next
-      apply step_preserves old (mode:=mode) _ coreEv
-      unfold AtStep
-      split
-      · trivial
-      · rename_i f tail stk
-        split
-        · trivial
-        · rename_i c rest code
-          obtain ⟨ty,field,effects,d⟩ := typed f tail c rest stk code
-          have m := live_supplies_read wt ty
-          exact ⟨ty,field,effects,d,fun _ _ => m,fun _ _ _ => m,fun _ => m⟩
+      apply step_preserves_tags old _ coreEv
+      intro f tail c rest stk code
+      obtain ⟨ty,field⟩ := typed f tail c rest stk code
+      exact ⟨field,live_supplies_read wt ty⟩
   | some pair =>
     obtain ⟨prim,kont⟩ := pair
     cases changed : evalPrim s prim with
@@ -843,6 +836,14 @@ theorem estep_origin {p imports mode s next} (old : StateOK s.core) (wt : WellTy
       rcases List.mem_cons.mp mem with eq|prior
       · cases eq; exact old.2 f (by simp [stk])
       · exact old.2 _ (by simp [stk,prior])
+
+theorem estep_origin {p imports mode s next} (old : StateOK s.core) (wt : WellTyped s)
+    (typed : CommandsAt s.core (fun f c => Typing p mode s.core.world f c))
+    (ev : estep p imports s = .running next) : StateOK next.core := by
+  apply estep_origin_tags old wt _ ev
+  intro f tail c rest stk code
+  have localTypes := typed f tail c rest stk code
+  exact ⟨localTypes.1,localTypes.2.1⟩
 
 inductive MReach (p : Program) (imports : Imports) (start : Memory) : Memory → Prop where
   | zero : MReach p imports start start

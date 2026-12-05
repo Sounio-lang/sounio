@@ -829,6 +829,9 @@ lean_lib «SounioExportPermissions» where
 lean_lib «SounioHeapWT» where
 
 @[default_target]
+lean_lib «SounioModuleWTReview» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 
