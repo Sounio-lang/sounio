@@ -817,6 +817,9 @@ lean_lib «SounioModulePrivacy» where
 lean_lib «SounioPrivateOperands» where
 
 @[default_target]
+lean_lib «SounioPrivateExecution» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 

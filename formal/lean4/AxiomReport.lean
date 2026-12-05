@@ -20,6 +20,7 @@ import Det.Binary32DivSqrtNearest
 import SounioForceFieldComplex
 import SounioModulePrivacy
 import SounioPrivateOperands
+import SounioPrivateExecution
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -114,3 +115,13 @@ import SounioPrivateOperands
 #print axioms Sounio.ModulePrivacy.checked_index_exits
 #print axioms Sounio.ModulePrivacy.neighboring_index_witness
 #print axioms Sounio.ModulePrivacy.foreign_private_refused
+
+-- Operational refinement of N-14 Revision 2.
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.original_roots_incomplete
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_pointer_sources
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_place_pointer
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.reachable_null_pointer
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.typed_fresh_requires_h2
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.issued_local_roundtrip
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.d1pp_execution_sound
+#print axioms Sounio.ModulePrivacy.Revision2.Execution.pure_read_coverage
