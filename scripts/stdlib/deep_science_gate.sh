@@ -607,6 +607,12 @@ record focused-gate noncentral_t_power "$rc"
 rc=0
 timeout 1200 bash scripts/stdlib/wilcoxon_checked_gate.sh "$out/wilcoxon_checked" > "$out/wilcoxon_checked.focused.stdout" 2> "$out/wilcoxon_checked.focused.stderr" || rc=$?
 record focused-gate wilcoxon_checked "$rc"
+
+# Full pooled/group right-censored risk curves, checked logrank tails,
+# and independently qualified median boundaries execute in both engines.
+rc=0
+timeout 1200 bash scripts/stdlib/survival_checked_gate.sh "$out/survival_checked" > "$out/survival_checked.focused.stdout" 2> "$out/survival_checked.focused.stderr" || rc=$?
+record focused-gate survival_checked "$rc"
 }
 
 # Both partitions remain mandatory in CI; standalone all preserves the original order.
