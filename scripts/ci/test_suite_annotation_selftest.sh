@@ -11,16 +11,19 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 HARNESS="$ROOT_DIR/scripts/dev/run_sio_test_suite_v2.sh"
+HARNESS_CASE="$ROOT_DIR/scripts/dev/sio_test_case.sh"
 HELLO="$ROOT_DIR/tests/run-pass/hello.sio"
 REAL_ONE="$ROOT_DIR/tests/run-pass/struct_array_elem_method_dispatch.sio"
 
 fail() { echo "TEST_SUITE_ANNOTATION_SELFTEST_FAIL: $*" >&2; exit 1; }
 
 [[ -f "$HARNESS" ]] || fail "harness missing: $HARNESS"
+[[ -f "$HARNESS_CASE" ]] || fail "test-case module missing: $HARNESS_CASE"
 [[ -f "$HELLO" ]] || fail "hello fixture missing"
 [[ -f "$REAL_ONE" ]] || fail "control fixture missing: $REAL_ONE"
 
 bash -n "$HARNESS"
+bash -n "$HARNESS_CASE"
 
 # Shape check: payload extraction must stay parameter-expansion, not quoted =~.
 # The previous vacuous-regex bug made every expect-stdout assertion match
@@ -249,5 +252,16 @@ printf '%s\n' "$TMP/vendor_nosidecar.sio" > "$TMP/list_vendor_nosidecar.txt"
 expect_rc 1 "$TMP/vendor_nosidecar.log" run_list "$TMP/list_vendor_nosidecar.txt"
 grep -Fq "requires: vendor-material but no .args sidecar" "$TMP/vendor_nosidecar.log" \
     || fail "vendor-material test without a sidecar did not fail"
+
+# --- 10. CI job scaling is bounded and reversible ---
+run_job_probe 2 "$TMP/ci-capped.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=4 \
+    SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=2 -- --jobs 1
+run_job_probe 1 "$TMP/ci-fixed.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=0 -- --jobs 1
+# An implicit host-CPU default must still obey the memory bound.
+run_job_probe 4 "$TMP/ci-implicit.log" \
+    SOUNIO_TEST_JOBS_DYNAMIC=1 SOUNIO_TEST_CPU_COUNT=16 \
+    SOUNIO_TEST_MEMORY_BYTES=8589934592 SOUNIO_TEST_JOBS_CAP=8
 
 echo "TEST_SUITE_ANNOTATION_SELFTEST_PASS"
