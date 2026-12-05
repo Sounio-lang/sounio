@@ -22,16 +22,10 @@
 //! 3. Common sources: If x and y share a VarID with the same sensitivity,
 //!    their correlation is +1 for that component.
 
-// Newton sqrt (house idiom, cf. ep_sqrt in epistemic/knowledge.sio).
-// Replaces the original `extern "C" { fn sqrt }` declaration, which the
-// self-hosted checker parses as a GPU kernel declaration (E072/E035) — one of
-// the latent issues that kept this module unimportable.
-fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+// Native square root is scale-independent, including subnormal variances.
+fn sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
-    var y = x
-    var i = 0
-    while i < 40 { y = 0.5 * (y + x / y); i = i + 1 }
-    return y
+    sqrt(x)
 }
 
 fn abs_f64(x: f64) -> f64 {
@@ -196,7 +190,7 @@ pub fn get_source_id(cv: CorrelatedValue, idx: i64) -> i64 {
     return 0
 }
 
-fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
+pub fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
     if idx == 0 { return cv.s1_sens }
     if idx == 1 { return cv.s2_sens }
     if idx == 2 { return cv.s3_sens }
@@ -204,7 +198,7 @@ fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
     return 0.0
 }
 
-fn get_source_u(cv: CorrelatedValue, idx: i64) -> f64 {
+pub fn get_source_u(cv: CorrelatedValue, idx: i64) -> f64 {
     if idx == 0 { return cv.s1_u }
     if idx == 1 { return cv.s2_u }
     if idx == 2 { return cv.s3_u }
@@ -233,11 +227,9 @@ pub fn covariance(a: CorrelatedValue, b: CorrelatedValue) -> f64 with Mut, Div, 
 
             // If same source ID, they're correlated through this source
             if id_a == id_b && id_a != 0 {
-                // Covariance contribution = c_a · c_b · u²
-                // Since both have same source, u_a and u_b should be equal
-                // We use the geometric mean just in case
-                let u_shared = sqrt_f64(u_a * u_b)
-                cov = cov + sens_a * sens_b * u_shared * u_shared
+                // Dot product of signed amplitudes. A sqrt/square round trip
+                // perturbs singular covariance matrices.
+                cov = cov + (sens_a * u_a) * (sens_b * u_b)
             }
             j = j + 1
         }
@@ -277,7 +269,7 @@ fn correlation_coefficient(a: CorrelatedValue, b: CorrelatedValue) -> f64 with M
 //
 // Invariant restored and maintained: total_u² = Σ tracked (sens·u)² + residual_u2
 // — total_u is recomputed FROM the merged representation, which provably equals
-// the GUM Eq 14 value when nothing overflows. Cancelled sources (|sens·u|<1e-12,
+// the GUM Eq 14 value when nothing overflows. Cancelled sources (sens·u = 0,
 // e.g. x−x) are dropped, freeing slots. Beyond 4 distinct surviving sources, the
 // overflow contributes (sens·u)² to residual_u2: the total stays exactly right,
 // but downstream covariance THROUGH an overflowed source is no longer tracked
@@ -343,7 +335,7 @@ pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f
     var wp: i64 = 0
     while rp < n {
         let contrib = abs_f64(sens[rp] * us[rp])
-        if contrib >= 1.0e-12 {
+        if contrib != 0.0 {
             if wp != rp {
                 ids[wp] = ids[rp]
                 sens[wp] = sens[rp]
@@ -689,6 +681,7 @@ pub fn correlated_residual_variance(cv: CorrelatedValue) -> f64 { cv.residual_u2
 pub fn correlated_variance(cv: CorrelatedValue) -> f64 { cv.total_u * cv.total_u }
 
 pub fn correlated_set_residual(cv: CorrelatedValue, residual: f64) -> CorrelatedValue with Mut, Div, Panic {
+    assert(residual >= 0.0 && residual - residual == 0.0)
     var out = cv
     var v = residual
     var i = 0
