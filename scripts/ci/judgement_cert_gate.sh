@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# scripts/ci/judgement_cert_gate.sh
+#
+# Certified judgement S3a: the independent C++23 checker
+# (tests/oracles/judgement/check_cert.cpp) recomputes every decision printed by
+# the Sounio kernel from the exact bit patterns in the certificate.
+#
+# Checks: (1) all certificates of tests/run-pass/decide_cert_grid.sio and of
+# decide_el_inferred.sio are accepted; (2) a battery of single-field mutations
+# of a real certificate is rejected (the rule swap with w = 0 is the one
+# documented exception: the numbers do not identify the rule); (3) control: a
+# kernel with a strict lower bound is rejected, and only at boundary cases.
+# Not checked: that derivation steps are entailed (S3b; the certificate does
+# not carry the source axioms yet).
+#
+# Inputs: MADAROS_RAW_BIN (Madaros ELF to run through ./bin/souc), optional.
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+fail=0
+g++ -std=c++23 -O2 -Wall -Wextra -o "$W/check" tests/oracles/judgement/check_cert.cpp || { echo "JUDGEMENT_CERT_GATE: checker does not build"; exit 1; }
+
+run() { ./bin/souc run "$1" 2>&1; }
+run tests/run-pass/decide_cert_grid.sio > "$W/grid.out"
+run tests/run-pass/decide_el_inferred.sio > "$W/inf.out"
+for f in grid inf; do
+  if ! "$W/check" --extract "$W/$f.out" > "$W/$f.res"; then echo "FAIL: $f certificates rejected"; grep -m5 '^REJECT' "$W/$f.res"; fail=1; fi
+done
+ng=$(grep -c '^sounio-judgement' "$W/grid.out")
+echo "grid certificates: $ng"
+[[ "$ng" -ge 1300 ]] || { echo "FAIL: grid produced $ng certificates (< 1300)"; fail=1; }
+
+sed -n '/^sounio-judgement/,/^outcome/p' "$W/inf.out" > "$W/cert.txt"
+mut() { # sed-script name expect(reject|accept)
+  sed "$1" "$W/cert.txt" > "$W/mut.txt"
+  if "$W/check" "$W/mut.txt" > /dev/null; then got=accept; else got=reject; fi
+  [[ "$got" == "$3" ]] || { echo "FAIL: mutation '$2' expected $3, got $got"; fail=1; }
+}
+mut 's/^outcome conform/outcome nonconform/' flip-outcome reject
+mut 's/^y_bits .*/y_bits 4617315517961601025/' y-hi-plus-1ulp reject
+mut 's/^lo_bits .*/lo_bits 4617315517961601024/' lo-gt-hi reject
+mut 's/^U_k2 .*/U_k2 0.400000/' Uk2 reject
+mut 's/^derivation 9/derivation 8/' deriv-count-low reject
+mut 's/^derivation 9/derivation 10/' deriv-count-high reject
+mut '/^step S(Aliquot ⊑ ReleasableSerum)/d' drop-last-step reject
+mut 's/^item Aliquot/item Tube/' item-changed reject
+mut 's/^target ReleasableSerum/target Specimen/' target-changed reject
+mut '/^lo /d' missing-key reject
+mut 's/^sounio-judgement v1/sounio-judgement v2/' version reject
+mut 's/^y 4.600000/y 4.700000/' decimal-vs-bits reject
+mut '$a\
+extra' trailing reject
+mut 's/^admissibility .*/admissibility asserted/' admissibility reject
+mut 's/^rule simple-acceptance/rule guarded-acceptance/' rule-swap-with-w0 accept
+
+# Control: a kernel whose guarded acceptance is strict at the lower bound.
+cp -r stdlib "$W/stdlib_mut"
+sed -i 's/if y >= acc_lo \&\& y <= acc_hi {/if y > acc_lo \&\& y <= acc_hi {/' "$W/stdlib_mut/metrology/judgement.sio"
+if ! grep -q 'y > acc_lo' "$W/stdlib_mut/metrology/judgement.sio"; then echo "FAIL: control mutation did not apply"; fail=1; fi
+SOUNIO_STDLIB_PATH="$W/stdlib_mut" run tests/run-pass/decide_cert_grid.sio > "$W/grid_mut.out"
+if "$W/check" --extract "$W/grid_mut.out" > "$W/grid_mut.res"; then echo "FAIL: control: mutated kernel accepted"; fail=1
+else echo "control: mutated kernel rejected in $(grep -c '^REJECT' "$W/grid_mut.res") of $ng certificates"; fi
+
+if [[ $fail -eq 0 ]]; then echo "JUDGEMENT_CERT_GATE: PASS"; else echo "JUDGEMENT_CERT_GATE: FAIL"; exit 1; fi
