@@ -12,7 +12,7 @@ use ir::ir::*
 use parser::ast::*
 use check::check::*
 use check::defs::*
-use check::specializer::{spec_item_module_lookup, spec_item_module_populated}
+use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_take_dropped_templates, spec_dropped_templates_source}
 use check::types::{TypeEntry, TypeEntryList, TypeKind}
 use check::ontology_side_table_cache::{
     ontology_side_table_cache_disjoint_verdict,
@@ -61,10 +61,9 @@ var CHECK_MOD_ONTOCACHE_SIDECAR_SUBCLASS: [bool; 36] = [false; 36]
 var CHECK_MOD_ONTOCACHE_SIDECAR_DISJOINT: [bool; 36] = [false; 36]
 
 fn check_mod_alloc_checker() -> *mut Checker with Alloc {
-    // The checker grew with the wider FnSigTable and TypeEnv capacities.
-    // Keep boot4/probe heap allocations ahead of the struct size so in-place
-    // checker paths cannot scribble past a stale literal allocation.
-    heap_alloc(134217728) as *mut Checker
+    // TypeEnv is chunked on demand (~3.6 MiB Checker); 32 MiB keeps generous
+    // headroom while staying well inside 8 GiB virtual-memory gates.
+    heap_alloc(33554432) as *mut Checker
 }
 
 pub fn check_policy_requirements_to_ir(
@@ -503,7 +502,42 @@ pub fn check_items_verdict_boot4_with_module_path(items: Option<Box<ItemList>>, 
     if check_items_ontology_verdict(items) != 0 {
         return 1
     }
+    if check_dropped_generic_templates(items, module_path) != 0 {
+        return 1
+    }
     0
+}
+
+// ADR check-generic-then-specialize, S2. The specializer drops a generic fn
+// that nothing instantiates, so its body was never type-checked: an ill-typed
+// body was accepted until the first caller instantiated it. Check those bodies
+// here, once, with their type parameters as named types, in a fresh Checker
+// that also collects the program's items so every name they use resolves.
+// Returns 1 when a body has a type error (the diagnostics are already printed),
+// 0 otherwise. The item list that lowering sees is not touched.
+pub fn check_dropped_generic_templates(items: Option<Box<ItemList>>, module_path: AstPath) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let source = spec_dropped_templates_source()
+    let parked = spec_take_dropped_templates()
+    match parked {
+        None => { return 0 }
+        Some(_) => {}
+    }
+    let checker_ptr = check_mod_alloc_checker()
+    checker_init_in_place(checker_ptr)
+    (*checker_ptr).current_module = module_path
+    e035_note_module(module_path)
+    (*checker_ptr).crate_root = module_path
+    // The unspecialized program: generic callees keep their generic
+    // signatures (a single-instance template is replaced by its concrete clone
+    // in `items`), and the parked templates are already in it.
+    checker_collect_items_mut(checker_ptr, source)
+    // Collecting assigns its argument to ontology_items; restate it, as the
+    // subclass lookup (E009) reads the program's ontology declarations there.
+    (*checker_ptr).ontology_items = source
+    let had_error = checker_check_items_inner_store_return_had_error_mut(checker_ptr, parked)
+    let bad = had_error == 1 || checker_had_error_scalar(checker_ptr) == 1
+    heap_free(checker_ptr as i64)
+    if bad { 1 } else { 0 }
 }
 
 // Wraps one Item in a singleton ItemList so it can be fed through
@@ -712,7 +746,71 @@ pub fn check_items_verdict_boot4_with_module_map(items: Option<Box<ItemList>>, m
     if check_items_ontology_verdict(items) != 0 {
         return 1
     }
+    if check_dropped_generic_templates_with_module_map(items, module_path, programs, program_count) != 0 {
+        return 1
+    }
     0
+}
+
+// S2, multi-module twin of check_dropped_generic_templates: the templates the
+// specializer dropped from the merged list are checked in the module that
+// declared them, with the same per-item module stamping as the verdict above.
+// Only the parked bodies are checked; the program's items are collected so
+// every name the bodies use resolves.
+fn check_mod_stamp_owner(c: *mut Checker, it: Item, module_path: AstPath, programs: &! [Program; 256], program_count: i64) with Mut, Panic, Div, Alloc, IO {
+    let owner = check_mod_item_module_owner(it)
+    (*c).current_module_id = owner
+    if owner >= 0 && owner < program_count {
+        (*c).current_module = (*programs)[owner as usize].module_path
+        e035_note_module((*programs)[owner as usize].module_path)
+    } else {
+        (*c).current_module = module_path
+        e035_note_module(module_path)
+    }
+}
+
+fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>, module_path: AstPath, programs: &! [Program; 256], program_count: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let source = spec_dropped_templates_source()
+    let parked = spec_take_dropped_templates()
+    match parked {
+        None => { return 0 }
+        Some(_) => {}
+    }
+    let checker_ptr = check_mod_alloc_checker()
+    checker_init_in_place(checker_ptr)
+    (*checker_ptr).current_module = module_path
+    e035_note_module(module_path)
+    (*checker_ptr).crate_root = module_path
+    checker_collect_runtime_builtins_once_mut(checker_ptr)
+    // The unspecialized merged list, which already holds the parked templates;
+    // see check_dropped_generic_templates.
+    var cur = source
+    while true {
+        match cur {
+            Some(list) => {
+                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
+                checker_collect_item_only_mut(checker_ptr, (*list).head)
+                cur = (*list).tail
+            }
+            None => break
+        }
+    }
+    (*checker_ptr).ontology_items = source
+    var chk = parked
+    while true {
+        match chk {
+            Some(list) => {
+                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
+                checker_check_items_mut(checker_ptr, check_mod_singleton_item_list((*list).head))
+                chk = (*list).tail
+            }
+            None => break
+        }
+    }
+    checker_flush_unemitted_type_errors_mut(checker_ptr)
+    let bad = checker_had_error_scalar(checker_ptr) == 1
+    heap_free(checker_ptr as i64)
+    if bad { 1 } else { 0 }
 }
 
 // Multi-module typecheck verdict: load all programs into a single checker so
@@ -727,7 +825,26 @@ pub fn check_items_verdict_boot4_with_module_map(items: Option<Box<ItemList>>, m
 // Instead validate axioms in place over the parsed AST via
 // checker_validate_ontology_items_inplace (no large copies). Returns 1 on any
 // ontology axiom error, 0 when clean.
+fn check_mod_items_has_ontology(items: Option<Box<ItemList>>) -> bool with Mut, Panic, Div {
+    var cur = items
+    while true {
+        match cur {
+            Some(list) => {
+                if (*list).head.kind == ItemKind::ItemOntology {
+                    return true
+                }
+                cur = (*list).tail
+            }
+            None => { return false }
+        }
+    }
+    false
+}
+
 pub fn check_items_ontology_verdict(items: Option<Box<ItemList>>) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if !check_mod_items_has_ontology(items) {
+        return 0
+    }
     let checker_ptr = check_mod_alloc_checker()
     checker_init_in_place(checker_ptr)
     checker_validate_ontology_items_inplace(checker_ptr, items)
@@ -754,6 +871,16 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     // E176/E177 on the (legitimately imported) cross-module private functions that the
     // single-crate compiler relies on. Defer visibility to the frontend.
     (*checker_ptr).enforce_visibility = enforce_visibility
+
+    // Pass 0: register every declared effect of every module, so a signature
+    // `with X` resolves X even when X is declared in a module collected later
+    // (an importer is collected before the module it imports).
+    var e: i64 = 0
+    while e < count && e < 256 {
+        (*checker_ptr).current_module = (*programs)[e as usize].module_path
+        checker_collect_effect_items_inplace(checker_ptr, (*programs)[e as usize].items)
+        e = e + 1
+    }
 
     // Pass 1: collect signatures/definitions from every module into one shared
     // set of tables.  Each item is stamped with its real defining_module so
@@ -1619,12 +1746,12 @@ fn check_mod_ontocache_knowledge_suffix_id(name: Name) -> i64 {
 }
 
 fn check_mod_ontocache_knowledge_name_to_id(name: Name) -> i64 with Mut, Panic, Div {
-    if ir_name_eq(name, make_name("cache_slot0")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[0] }
-    if ir_name_eq(name, make_name("cache_slot1")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[1] }
-    if ir_name_eq(name, make_name("cache_slot2")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[2] }
-    if ir_name_eq(name, make_name("cache_slot3")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[3] }
-    if ir_name_eq(name, make_name("cache_slot4")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[4] }
-    if ir_name_eq(name, make_name("cache_slot5")) { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[5] }
+    if ir_name_eq_lit(name, "cache_slot0") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[0] }
+    if ir_name_eq_lit(name, "cache_slot1") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[1] }
+    if ir_name_eq_lit(name, "cache_slot2") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[2] }
+    if ir_name_eq_lit(name, "cache_slot3") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[3] }
+    if ir_name_eq_lit(name, "cache_slot4") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[4] }
+    if ir_name_eq_lit(name, "cache_slot5") { return CHECK_MOD_ONTOCACHE_SIDECAR_SLOTS[5] }
     check_mod_ontocache_knowledge_suffix_id(name)
 }
 
@@ -1794,7 +1921,7 @@ pub fn check_items_verdict_boot4_with_ontocache_sidecar(items: Option<Box<ItemLi
     }
     if !ontology_side_table_cache_source_plan_valid(source_path) {
         heap_free(checker_ptr as i64)
-        return 0
+        return check_dropped_generic_templates(items, module_path)
     }
     check_mod_ontocache_sidecar_hydrate_from_source(source_path)
     if check_mod_ontocache_knowledge_validate_from(items, items) != 0 {
@@ -1802,7 +1929,7 @@ pub fn check_items_verdict_boot4_with_ontocache_sidecar(items: Option<Box<ItemLi
         return 1
     }
     heap_free(checker_ptr as i64)
-    0
+    check_dropped_generic_templates(items, module_path)
 }
 
 pub fn check_ontology_side_table_cache_sourcecheck_disjoint_verdict_probe(items: Option<Box<ItemList>>, source_path: string, left_id: i64, right_id: i64) -> i64 with IO, Mut, Panic, Div, Alloc {

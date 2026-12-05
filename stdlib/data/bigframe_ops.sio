@@ -119,7 +119,7 @@ pub fn bf_filter_gt(src: &BigFrame, col: i64, thresh: f64) -> BigFrame with Allo
             while j < cnt { write_f64(op, j, read_f64(sp, first + j)); j = j + 1 }
             c = c + 1
         }
-        out.n_rows = cnt
+        bf_set_nrows(&!out, cnt)
         return out
     }
     // Scattered survivors: adaptive gather (index-array wide / column-major narrow).
@@ -140,7 +140,7 @@ pub fn bf_filter_gt(src: &BigFrame, col: i64, thresh: f64) -> BigFrame with Allo
             c = c + 1
         }
         heap_free(idx as *mut i8)
-        out.n_rows = w
+        bf_set_nrows(&!out, w)
     } else {
         var c: i64 = 0
         while c < nc {
@@ -154,7 +154,7 @@ pub fn bf_filter_gt(src: &BigFrame, col: i64, thresh: f64) -> BigFrame with Allo
             }
             c = c + 1
         }
-        out.n_rows = cnt
+        bf_set_nrows(&!out, cnt)
     }
     out
 }
@@ -224,7 +224,7 @@ pub fn bf_groupby_sum(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame wi
 // Fibonacci hash of an f64 key (via its bits) into [0, mask].
 fn bf_ghash(key: f64, mask: i64) -> i64 with Mut, Div, Panic {
     var h = f64_to_bits(key)
-    h = h * (0 - 7046029254386353131)   // 0x9E3779B97F4A7C15 (signed) -- multiplicative/Fibonacci mix
+    h = wrapping_mul(h, 0 - 7046029254386353131)   // 0x9E3779B97F4A7C15 (signed) -- multiplicative/Fibonacci mix (wrapping by design, SIO-207)
     h = h ^ (h >> 29)
     h & mask
 }
@@ -277,9 +277,9 @@ pub fn bf_groupby_sum_hash(src: &BigFrame, key_col: i64, val_col: i64) -> BigFra
     if cap < 1 { cap = 1 }
     var out = bf_new(2, cap)
     var s: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while s < size {
         if read_f64(occ, s) == 1.0 {
-            var row: [f64; 64] = [0.0; 64]
             row[0] = read_f64(hk, s)
             row[1] = read_f64(hs, s)
             bf_push_row(&!out, &row, 2)
@@ -373,7 +373,7 @@ pub fn bf_join_inner(left: &BigFrame, lkey: i64, right: &BigFrame, rkey: i64) ->
     var cap = nmatch
     if cap < 1 { cap = 1 }
     var out = bf_new(outc, cap)
-    out.n_rows = nmatch                         // fill the columns directly below
+    bf_set_nrows(&!out, nmatch)                         // fill the columns directly below
 
     // Left columns: gather by the matched left-row index.
     var c: i64 = 0
@@ -511,7 +511,7 @@ fn bf_join_lo(left: &BigFrame, lkey: i64, right: &BigFrame, rkey: i64, fill: f64
     var cap = total
     if cap < 1 { cap = 1 }
     var out = bf_new(outc, cap)
-    out.n_rows = total
+    bf_set_nrows(&!out, total)
 
     // Left columns: left rows in order; right-only rows get `fill` (key col coalesced).
     var c: i64 = 0
@@ -681,7 +681,7 @@ pub fn bf_sort_by(src: &BigFrame, col: i64, ascending: bool) -> BigFrame with Al
 
     // ci holds the original-row indices in sorted order. Gather each column.
     var out = bf_new(nc, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     var c: i64 = 0
     while c < nc {
         let sp = bf_col_ptr(src, c) as *mut f64
@@ -794,7 +794,7 @@ pub fn bf_sort_radix(src: &BigFrame, col: i64, ascending: bool) -> BigFrame with
     // ci holds the original-row indices in ascending-key order. Gather each column
     // (read the index list backwards for a descending sort).
     var out = bf_new(nc, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     var c: i64 = 0
     while c < nc {
         let sp = bf_col_ptr(src, c) as *mut f64
@@ -831,6 +831,7 @@ pub fn bf_unique(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pan
     let kp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, 16)
     var r: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while r < nr {
         let v = read_f64(kp, r)
         var slot = bf_ghash(v, mask)
@@ -839,7 +840,6 @@ pub fn bf_unique(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pan
             if read_f64(occ, slot) == 0.0 {
                 write_f64(occ, slot, 1.0)
                 write_f64(hk, slot, v)
-                var row: [f64; 64] = [0.0; 64]
                 row[0] = v
                 bf_push_row(&!out, &row, 1)      // emit on first sight -> first-seen order
                 done = true
@@ -872,6 +872,7 @@ pub fn bf_drop_duplicates(src: &BigFrame, key_col: i64) -> BigFrame with Alloc, 
     let kp = bf_col_ptr(src, key_col) as *mut f64
     var out = bf_new(nc, 16)
     var r: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while r < nr {
         let k = read_f64(kp, r)
         var slot = bf_ghash(k, mask)
@@ -880,7 +881,6 @@ pub fn bf_drop_duplicates(src: &BigFrame, key_col: i64) -> BigFrame with Alloc, 
             if read_f64(occ, slot) == 0.0 {
                 write_f64(occ, slot, 1.0)
                 write_f64(hk, slot, k)
-                var row: [f64; 64] = [0.0; 64]
                 var c: i64 = 0
                 while c < nc { row[c] = bf_get(src, r, c); c = c + 1 }
                 bf_push_row(&!out, &row, nc)
@@ -942,9 +942,9 @@ pub fn bf_value_counts(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Di
     if cap < 1 { cap = 1 }
     var tmp = bf_new(2, cap)
     var j: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while j < nd {
         let s = read_i64(ord, j)
-        var row: [f64; 64] = [0.0; 64]
         row[0] = read_f64(hk, s)
         row[1] = read_f64(hc, s)
         bf_push_row(&!tmp, &row, 2)
@@ -968,7 +968,7 @@ pub fn bf_cumsum(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pan
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = 0.0
@@ -993,7 +993,7 @@ pub fn bf_cumcount_by(src: &BigFrame, key_col: i64) -> BigFrame with Alloc, Mut,
     if key_col < 0 || key_col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1020,7 +1020,7 @@ pub fn bf_cumcount_by_hash(src: &BigFrame, key_col: i64) -> BigFrame with Alloc,
     let hc  = heap_alloc(size * 8) as *mut f64   // count-so-far per key
     let kp = bf_col_ptr(src, key_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1068,7 +1068,7 @@ pub fn bf_cumsum_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1099,7 +1099,7 @@ pub fn bf_cumsum_by_hash(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1140,7 +1140,7 @@ pub fn bf_cummax(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pan
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = read_f64(sp, 0)
@@ -1161,7 +1161,7 @@ pub fn bf_cummin(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pan
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = read_f64(sp, 0)
@@ -1193,7 +1193,7 @@ pub fn bf_cummax_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1245,7 +1245,7 @@ pub fn bf_cummin_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -1291,7 +1291,7 @@ pub fn bf_rolling_sum(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigFr
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = 0.0
@@ -1312,7 +1312,7 @@ pub fn bf_rolling_mean(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigF
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     let wf = window as f64
@@ -1336,7 +1336,7 @@ pub fn bf_rolling_max(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigFr
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     let dq = heap_alloc(n * 8) as *mut i64   // indices; values decreasing front->back
@@ -1368,7 +1368,7 @@ pub fn bf_rolling_min(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigFr
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     let dq = heap_alloc(n * 8) as *mut i64
@@ -1402,7 +1402,7 @@ pub fn bf_shift(src: &BigFrame, col: i64, periods: i64, fill: f64) -> BigFrame w
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
@@ -1423,7 +1423,7 @@ pub fn bf_diff(src: &BigFrame, col: i64, periods: i64, fill: f64) -> BigFrame wi
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
@@ -1443,7 +1443,7 @@ pub fn bf_pct_change(src: &BigFrame, col: i64, fill: f64) -> BigFrame with Alloc
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
@@ -1471,7 +1471,7 @@ pub fn bf_ewm_mean(src: &BigFrame, col: i64, alpha: f64, adjust: bool) -> BigFra
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     let beta = 1.0 - alpha
@@ -1506,7 +1506,7 @@ pub fn bf_expanding_mean(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, 
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = 0.0
@@ -1528,7 +1528,7 @@ pub fn bf_expanding_var(src: &BigFrame, col: i64, fill: f64) -> BigFrame with Al
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var mean = 0.0
@@ -1556,7 +1556,7 @@ pub fn bf_expanding_std(src: &BigFrame, col: i64, fill: f64) -> BigFrame with Al
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     // NB: the builtin `sqrt` is silently WRONG for arguments > ~1e6 (compiler bug, dispatched to
@@ -1660,7 +1660,7 @@ pub fn bf_rank(src: &BigFrame, col: i64, method: i64) -> BigFrame with Alloc, Mu
     }
     // ck = sorted values, ci = sorted original indices. Walk equal-value runs.
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var p: i64 = 0
     var dense: f64 = 0.0
@@ -1783,7 +1783,7 @@ pub fn bf_median(src: &BigFrame, col: i64) -> f64 with Alloc, Mut, Div, Panic {
 fn bf_sqrt(x: f64, sc: *mut i64) -> f64 with Mut, Div, Panic {
     if x <= 0.0 { return 0.0 }
     let b = f64_to_bits(x)
-    let seed = (b + 4607182418800017408) >> 1     // (bits + (1023<<52)) >> 1: classic sqrt seed
+    let seed = wrapping_add(b, 4607182418800017408) >> 1     // (bits + (1023<<52)) >> 1: classic sqrt seed (wrapping: bit-pattern math, SIO-207)
     write_i64(sc, 0, seed)
     var y = read_f64(sc as *mut f64, 0)
     if y < 0.0 { y = 0.0 - y }                     // seed add can overflow into the sign bit; sqrt >= 0
@@ -1871,7 +1871,7 @@ pub fn bf_rolling_var(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigFr
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 1 { return bf_new(1, 1) }
     let sp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var mean = 0.0
     var m2 = 0.0
@@ -1917,7 +1917,7 @@ pub fn bf_rolling_std(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigFr
     var vv = bf_rolling_var(src, col, window, fill)
     let vp = bf_col_ptr(&vv, 0) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let sc = heap_alloc(8) as *mut i64
     var i: i64 = 0
@@ -1955,7 +1955,7 @@ pub fn bf_rolling_median(src: &BigFrame, col: i64, window: i64, fill: f64) -> Bi
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 0 { return bf_new(1, 1) }
     let sp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let win = heap_alloc(window * 8) as *mut f64      // the current window, kept sorted
     let half = window / 2
@@ -1998,7 +1998,7 @@ pub fn bf_cumprod(src: &BigFrame, col: i64) -> BigFrame with Alloc, Mut, Div, Pa
     let n = bf_nrows(src)
     if col < 0 || col >= bf_ncols(src) || n <= 0 { return bf_new(1, 1) }
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let sp = bf_col_ptr(src, col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
     var acc = 1.0
@@ -2029,7 +2029,7 @@ pub fn bf_cumprod_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame wit
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var i: i64 = 0
     while i < n {
@@ -2065,8 +2065,8 @@ pub fn bf_cumprod_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame wit
 
 // Combined hash of a (key, val) pair -> [0, mask].
 fn bf_pairhash(k: f64, v: f64, mask: i64) -> i64 with Mut, Div, Panic {
-    var h = f64_to_bits(k) * (0 - 7046029254386353131)
-    h = h ^ (f64_to_bits(v) * (0 - 4417766517339476365))
+    var h = wrapping_mul(f64_to_bits(k), 0 - 7046029254386353131)
+    h = h ^ wrapping_mul(f64_to_bits(v), 0 - 4417766517339476365)
     h = h ^ (h >> 29)
     h & mask
 }
@@ -2137,9 +2137,9 @@ pub fn bf_nunique_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame wit
     if cap < 1 { cap = 1 }
     var out = bf_new(2, cap)
     var s: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while s < size {
         if read_f64(ko, s) == 1.0 {
-            var row: [f64; 64] = [0.0; 64]
             row[0] = read_f64(kk, s)
             row[1] = read_f64(kc, s)
             bf_push_row(&!out, &row, 2)
@@ -2207,9 +2207,9 @@ pub fn bf_idxmax_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with
     if cap < 1 { cap = 1 }
     var out = bf_new(2, cap)
     var s: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while s < size {
         if read_f64(occ, s) == 1.0 {
-            var row: [f64; 64] = [0.0; 64]
             row[0] = read_f64(hk, s)
             row[1] = read_f64(hi, s)
             bf_push_row(&!out, &row, 2)
@@ -2273,9 +2273,9 @@ pub fn bf_idxmin_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with
     if cap < 1 { cap = 1 }
     var out = bf_new(2, cap)
     var s: i64 = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while s < size {
         if read_f64(occ, s) == 1.0 {
-            var row: [f64; 64] = [0.0; 64]
             row[0] = read_f64(hk, s)
             row[1] = read_f64(hi, s)
             bf_push_row(&!out, &row, 2)
@@ -2375,9 +2375,9 @@ pub fn bf_mode_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with A
     if cap < 1 { cap = 1 }
     var out = bf_new(2, cap)
     s = 0
+    var row: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while s < size {
         if read_f64(ko, s) == 1.0 {
-            var row: [f64; 64] = [0.0; 64]
             row[0] = read_f64(kk, s)
             row[1] = read_f64(kbv, s)
             bf_push_row(&!out, &row, 2)
@@ -2410,7 +2410,7 @@ pub fn bf_rolling_corr(src: &BigFrame, xcol: i64, ycol: i64, window: i64, fill: 
     let xp = bf_col_ptr(src, xcol) as *mut f64
     let yp = bf_col_ptr(src, ycol) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let sc = heap_alloc(8) as *mut i64                 // scratch for bf_sqrt
     var mx = 0.0
@@ -2475,7 +2475,7 @@ pub fn bf_rolling_cov(src: &BigFrame, xcol: i64, ycol: i64, window: i64, fill: f
     let xp = bf_col_ptr(src, xcol) as *mut f64
     let yp = bf_col_ptr(src, ycol) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var mx = 0.0
     var my = 0.0
@@ -2525,7 +2525,7 @@ pub fn bf_rolling_skew(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigF
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 2 { return bf_new(1, 1) }
     let sp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var gs = 0.0
     var g: i64 = 0
@@ -2581,7 +2581,7 @@ pub fn bf_rolling_kurt(src: &BigFrame, col: i64, window: i64, fill: f64) -> BigF
     if col < 0 || col >= bf_ncols(src) || n <= 0 || window <= 3 { return bf_new(1, 1) }
     let sp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     var gs = 0.0
     var g: i64 = 0
@@ -2644,7 +2644,7 @@ pub fn bf_rolling_quantile(src: &BigFrame, col: i64, window: i64, q: f64, fill: 
     if qq > 1.0 { qq = 1.0 }
     let sp = bf_col_ptr(src, col) as *mut f64
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let win = heap_alloc(window * 8) as *mut f64       // the current window, kept sorted
     let pos = qq * ((window - 1) as f64)
@@ -2751,7 +2751,7 @@ pub fn bf_rolling_sum_by(src: &BigFrame, key_col: i64, val_col: i64, window: i64
         r = r + 1
     }
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     // per-group sliding sum over the (order-preserved) region.
     g = 0
@@ -2849,7 +2849,7 @@ pub fn bf_rolling_mean_by(src: &BigFrame, key_col: i64, val_col: i64, window: i6
         r = r + 1
     }
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let wf = window as f64
     g = 0
@@ -2945,7 +2945,7 @@ fn bf_rext_by(src: &BigFrame, key_col: i64, val_col: i64, window: i64, fill: f64
     }
     let dq = heap_alloc(nr * 8) as *mut i64            // deque of region-local indices
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     g = 0
     while g < gcount {
@@ -3068,7 +3068,7 @@ fn bf_rvarstd_by(src: &BigFrame, key_col: i64, val_col: i64, window: i64, fill: 
     }
     let sc = heap_alloc(8) as *mut i64
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     g = 0
     while g < gcount {
@@ -3204,7 +3204,7 @@ pub fn bf_rolling_median_by(src: &BigFrame, key_col: i64, val_col: i64, window: 
         r = r + 1
     }
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let win = heap_alloc(window * 8) as *mut f64      // per-region sorted window buffer
     let half = window / 2
@@ -3327,7 +3327,7 @@ pub fn bf_rolling_quantile_by(src: &BigFrame, key_col: i64, val_col: i64, window
         r = r + 1
     }
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     let win = heap_alloc(window * 8) as *mut f64      // per-region sorted window buffer
     let posf = qq * ((window - 1) as f64)
@@ -3449,6 +3449,7 @@ fn bf_ntop_by(src: &BigFrame, key_col: i64, val_col: i64, n: i64, sgn: f64) -> B
     let br = heap_alloc(n * 8) as *mut i64     // parallel original row index
     var out = bf_new(3, gcount * n)
     g = 0
+    var rw: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while g < gcount {
         let base = read_i64(offsets, g)
         let sz = read_i64(sizes, g)
@@ -3477,7 +3478,6 @@ fn bf_ntop_by(src: &BigFrame, key_col: i64, val_col: i64, n: i64, sgn: f64) -> B
         }
         var e = cnt - 1                                 // emit descending cmpval (largest cmpval first)
         while e >= 0 {
-            var rw: [f64; 64] = [0.0; 64]
             rw[0] = gkey
             rw[1] = read_i64(br, e) as f64
             rw[2] = sgn * read_f64(bc, e)
@@ -3632,6 +3632,7 @@ pub fn bf_nth_by(src: &BigFrame, key_col: i64, val_col: i64, k: i64) -> BigFrame
     }
     var out = bf_new(2, gcount)
     g = 0
+    var rw: [f64; 64] = [0.0; 64]   // hoisted out of the row loop: one buffer, not one Madaros arena block per row
     while g < gcount {
         let base = read_i64(offsets, g)
         let sz = read_i64(sizes, g)
@@ -3639,7 +3640,6 @@ pub fn bf_nth_by(src: &BigFrame, key_col: i64, val_col: i64, k: i64) -> BigFrame
         if k < 0 { target = sz + k }
         if target >= 0 && target < sz {
             let row = read_i64(flat, base + target)
-            var rw: [f64; 64] = [0.0; 64]
             rw[0] = read_f64(kp, row)
             rw[1] = read_f64(vp, row)
             bf_push_row(&!out, &rw, 2)
@@ -3675,7 +3675,7 @@ fn bf_transform_by(src: &BigFrame, key_col: i64, val_col: i64, op: i64) -> BigFr
     let nr = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || nr <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -3851,7 +3851,7 @@ pub fn bf_rank_by(src: &BigFrame, key_col: i64, val_col: i64, method: i64) -> Bi
     let ia = heap_alloc(nr * 8) as *mut i64
     let ib = heap_alloc(nr * 8) as *mut i64
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     g = 0
     while g < gcount {
@@ -3935,7 +3935,7 @@ pub fn bf_ngroup_by(src: &BigFrame, key_col: i64) -> BigFrame with Alloc, Mut, D
     var gnum: [f64; 1024] = [0.0; 1024]
     let n = bf_nrows(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= bf_ncols(src) || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
@@ -3964,7 +3964,7 @@ pub fn bf_cumcount_desc_by(src: &BigFrame, key_col: i64) -> BigFrame with Alloc,
     var cur: [f64; 1024] = [0.0; 1024]
     let n = bf_nrows(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= bf_ncols(src) || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
@@ -3993,7 +3993,7 @@ pub fn bf_pct_change_by(src: &BigFrame, key_col: i64, val_col: i64, fill: f64) -
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4026,7 +4026,7 @@ pub fn bf_diff_by(src: &BigFrame, key_col: i64, val_col: i64, periods: i64, fill
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     var p = periods
     if p < 1 { p = 1 }
@@ -4084,7 +4084,7 @@ pub fn bf_shift_by(src: &BigFrame, key_col: i64, val_col: i64, periods: i64, fil
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4174,7 +4174,7 @@ pub fn bf_ffill_by(src: &BigFrame, key_col: i64, val_col: i64, na: f64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4206,7 +4206,7 @@ pub fn bf_bfill_by(src: &BigFrame, key_col: i64, val_col: i64, na: f64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4302,7 +4302,7 @@ pub fn bf_winsorize_by(src: &BigFrame, key_col: i64, val_col: i64, q_lo: f64, q_
     }
     let sc = heap_alloc(nr * 8) as *mut f64     // per-group base-0 scratch for quickselect, reused
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     let op = bf_col_ptr(&out, 0) as *mut f64
     g = 0
     while g < gcount {
@@ -4356,8 +4356,8 @@ pub fn bf_winsorize_by(src: &BigFrame, key_col: i64, val_col: i64, q_lo: f64, q_
 /// two rounds), keyed by `seed`. Used by bf_sample_n_by to induce a uniform ordering.
 fn bf_sample_pri(i: i64, seed: i64) -> f64 with Mut, Div, Panic {
     var h = i ^ seed
-    h = h * (0 - 7046029254386353131); h = h ^ (h >> 29)
-    h = h * (0 - 7046029254386353131); h = h ^ (h >> 33)
+    h = wrapping_mul(h, 0 - 7046029254386353131); h = h ^ (h >> 29)
+    h = wrapping_mul(h, 0 - 7046029254386353131); h = h ^ (h >> 33)
     (h & 4503599627370495) as f64
 }
 
@@ -4375,7 +4375,7 @@ pub fn bf_sample_n_by(src: &BigFrame, key_col: i64, n: i64, seed: i64) -> BigFra
     let nr = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, nr)
-    out.n_rows = nr
+    bf_set_nrows(&!out, nr)
     if key_col < 0 || key_col >= nc || nr <= 0 || n <= 0 { return out }
     let op = bf_col_ptr(&out, 0) as *mut f64
     var z: i64 = 0
@@ -4489,7 +4489,7 @@ pub fn bf_cumsum_rev_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4520,7 +4520,7 @@ fn bf_expanding_by(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> Big
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4614,7 +4614,7 @@ fn bf_group_stat_bcast(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) ->
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4699,7 +4699,7 @@ fn bf_headtail_mask(src: &BigFrame, key_col: i64, nn: i64, istail: i64) -> BigFr
     var cnt: [i64; 1024] = [0; 1024]
     let n = bf_nrows(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= bf_ncols(src) || n <= 0 || nn <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let op = bf_col_ptr(&out, 0) as *mut f64
@@ -4756,7 +4756,7 @@ fn bf_group_moment(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> Big
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4837,7 +4837,7 @@ fn bf_group_value_bcast(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4914,7 +4914,7 @@ fn bf_cumbool_by(src: &BigFrame, key_col: i64, val_col: i64, istany: i64) -> Big
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -4962,7 +4962,7 @@ fn bf_cumrev_by(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigFra
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5008,7 +5008,7 @@ fn bf_group_ratio(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigF
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5071,7 +5071,7 @@ fn bf_group_corrcov(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let xp = bf_col_ptr(src, x_col) as *mut f64
@@ -5121,7 +5121,7 @@ pub fn bf_fillmean_by(src: &BigFrame, key_col: i64, val_col: i64, na: f64) -> Bi
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5167,7 +5167,7 @@ fn bf_group_stat2(src: &BigFrame, key_col: i64, val_col: i64, mode: i64, kparam:
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5270,7 +5270,7 @@ fn bf_group_stat3(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigF
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5341,7 +5341,7 @@ pub fn bf_cummean_rev_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5367,7 +5367,7 @@ fn bf_group_weighted(src: &BigFrame, key_col: i64, val_col: i64, weight_col: i64
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || weight_col < 0 || weight_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5415,7 +5415,7 @@ fn bf_group_regression(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mod
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let xp = bf_col_ptr(src, x_col) as *mut f64
@@ -5480,7 +5480,7 @@ fn bf_cumabs_by(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigFra
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5523,7 +5523,7 @@ pub fn bf_zscore_pop_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5556,7 +5556,7 @@ fn bf_group_wvar(src: &BigFrame, key_col: i64, val_col: i64, weight_col: i64, mo
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || weight_col < 0 || weight_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5594,7 +5594,7 @@ fn bf_group_ols_rss(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let xp = bf_col_ptr(src, x_col) as *mut f64
@@ -5633,7 +5633,7 @@ fn bf_group_moment_pop(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) ->
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5666,7 +5666,7 @@ pub fn bf_midrange_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame wi
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5688,7 +5688,7 @@ pub fn bf_running_range_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFra
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5719,7 +5719,7 @@ pub fn bf_ewm_by(src: &BigFrame, key_col: i64, val_col: i64, alpha: f64) -> BigF
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5749,7 +5749,7 @@ pub fn bf_last_over_first_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigF
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5776,7 +5776,7 @@ fn bf_cumabs_transform(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) ->
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5814,7 +5814,7 @@ pub fn bf_cumsum_centered_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigF
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5845,7 +5845,7 @@ fn bf_group_signstat(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> B
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5901,7 +5901,7 @@ pub fn bf_count_above_mean_by(src: &BigFrame, key_col: i64, val_col: i64) -> Big
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5931,7 +5931,7 @@ fn bf_group_dispersion(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) ->
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -5973,7 +5973,7 @@ fn bf_group_drawdown(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> B
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6007,7 +6007,7 @@ pub fn bf_runup_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6038,7 +6038,7 @@ pub fn bf_running_argmax_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6067,7 +6067,7 @@ fn bf_cumbool2(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigFram
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6098,7 +6098,7 @@ pub fn bf_count_negative_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6122,7 +6122,7 @@ fn bf_group_runcount(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> B
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6177,7 +6177,7 @@ fn bf_group_reduce(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> Big
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6240,7 +6240,7 @@ pub fn bf_normalize_mean_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6273,7 +6273,7 @@ fn bf_group_dist2(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: i6
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let xp = bf_col_ptr(src, x_col) as *mut f64
@@ -6336,7 +6336,7 @@ fn bf_group_ratio_run(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6378,7 +6378,7 @@ pub fn bf_cumsum_centered_sq_by(src: &BigFrame, key_col: i64, val_col: i64) -> B
 /// NATIVE + lean_single only.
 fn bf_group_change(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var prev: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var ni: [f64;1024]=[0.0;1024]; var nd: [f64;1024]=[0.0;1024]; var tv: [f64;1024]=[0.0;1024]; var np: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6405,7 +6405,7 @@ pub fn bf_mean_abs_change_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigF
 /// DENSE keys 0..1023 (no hashing). O(n). NATIVE + lean_single only.
 pub fn bf_autocorr1_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var prev: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var sp: [f64;1024]=[0.0;1024]; var scu: [f64;1024]=[0.0;1024]; var spc: [f64;1024]=[0.0;1024]; var sp2: [f64;1024]=[0.0;1024]; var sc2: [f64;1024]=[0.0;1024]; var np: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if key_col<0||key_col>=bf_ncols(src)||val_col<0||val_col>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,key_col) as *mut f64; let vp=bf_col_ptr(src,val_col) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64; let sc=heap_alloc(8) as *mut i64
     var i: i64=0
@@ -6426,7 +6426,7 @@ pub fn bf_autocorr1_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame w
 /// 0..1023 (running max+min per group; one pass). O(n). NATIVE + lean_single only.
 fn bf_group_runx(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var rmx: [f64;1024]=[0.0;1024]; var rmn: [f64;1024]=[0.0;1024]; var mdd: [f64;1024]=[0.0;1024]; var mru: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     if mode==2 || mode==3 {
@@ -6455,7 +6455,7 @@ pub fn bf_max_runup_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame w
 /// (group mean, then count). DENSE keys 0..1023 (no hashing). O(n). NATIVE + lean_single.
 pub fn bf_count_ge_mean_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var sum: [f64;1024]=[0.0;1024]; var cnt: [f64;1024]=[0.0;1024]; var mean: [f64;1024]=[0.0;1024]; var c: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if key_col<0||key_col>=bf_ncols(src)||val_col<0||val_col>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,key_col) as *mut f64; let vp=bf_col_ptr(src,val_col) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6473,7 +6473,7 @@ pub fn bf_count_ge_mean_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFra
 /// (no hashing). O(n). NATIVE + lean_single only.
 fn bf_group_thr(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var sum: [f64;1024]=[0.0;1024]; var ssq: [f64;1024]=[0.0;1024]; var cnt: [f64;1024]=[0.0;1024]; var mean: [f64;1024]=[0.0;1024]; var sd: [f64;1024]=[0.0;1024]; var c: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64; let sc=heap_alloc(8) as *mut i64
     var i: i64=0
@@ -6501,7 +6501,7 @@ pub fn bf_count_outlier_2std_by(src: &BigFrame, key_col: i64, val_col: i64) -> B
 /// NATIVE + lean_single only.
 fn bf_group_rpct(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var gmx: [f64;1024]=[0.0;1024]; var gmn: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var rmx: [f64;1024]=[0.0;1024]; var rmn: [f64;1024]=[0.0;1024]; var rseen: [i64;1024]=[0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6521,7 +6521,7 @@ pub fn bf_cummin_pct_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame 
 /// 2 running Σ sign(val). DENSE keys 0..1023 (no hashing). O(n). NATIVE + lean_single only.
 fn bf_group_rec(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var a: [f64;1024]=[0.0;1024]; var run: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     if mode==0 { var i: i64=0; while i<n { let k=read_f64(kp,i) as i64; if k>=0&&k<1024 { let v=read_f64(vp,i); if v!=0.0 {a[k]=a[k]+1.0/v} } i=i+1 }
@@ -6541,7 +6541,7 @@ pub fn bf_cumsum_sign_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame
 /// DENSE keys 0..1023 (previous-value tracker; one pass). O(n). NATIVE + lean_single only.
 pub fn bf_cumcount_ge_prev_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var prev: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var c: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if key_col<0||key_col>=bf_ncols(src)||val_col<0||val_col>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,key_col) as *mut f64; let vp=bf_col_ptr(src,val_col) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6558,7 +6558,7 @@ pub fn bf_cumcount_ge_prev_by(src: &BigFrame, key_col: i64, val_col: i64) -> Big
 fn bf_group_signred(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var sum: [f64;1024]=[0.0;1024]; var sab: [f64;1024]=[0.0;1024]; var sp: [f64;1024]=[0.0;1024]; var np: [f64;1024]=[0.0;1024]; var sn: [f64;1024]=[0.0;1024]; var nn: [f64;1024]=[0.0;1024]
     var prev: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var ch: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6586,7 +6586,7 @@ pub fn bf_count_changes_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFra
 /// 0..1023 (two-pass: group mean, then deviations). O(n). NATIVE + lean_single only.
 fn bf_group_dev(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var sum: [f64;1024]=[0.0;1024]; var cnt: [f64;1024]=[0.0;1024]; var mean: [f64;1024]=[0.0;1024]; var mad: [f64;1024]=[0.0;1024]; var ssd: [f64;1024]=[0.0;1024]; var run: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6611,7 +6611,7 @@ pub fn bf_cumsum_dev_abs_by(src: &BigFrame, key_col: i64, val_col: i64) -> BigFr
 /// lean_single only.
 fn bf_group_run2(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var prev: [f64;1024]=[0.0;1024]; var seen: [i64;1024]=[0;1024]; var c: [f64;1024]=[0.0;1024]; var cp: [f64;1024]=[0.0;1024]; var cnt: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6633,7 +6633,7 @@ pub fn bf_cumcount_positive_frac_by(src: &BigFrame, key_col: i64, val_col: i64) 
 fn bf_group_wmom(src: &BigFrame, kc: i64, vc: i64, wc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var sw: [f64;1024]=[0.0;1024]; var swv: [f64;1024]=[0.0;1024]; var wm: [f64;1024]=[0.0;1024]
     var m2: [f64;1024]=[0.0;1024]; var m3: [f64;1024]=[0.0;1024]; var m4: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||vc<0||vc>=bf_ncols(src)||wc<0||wc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let vp=bf_col_ptr(src,vc) as *mut f64; let wp=bf_col_ptr(src,wc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64; let sc=heap_alloc(8) as *mut i64
     var i: i64=0
@@ -6657,7 +6657,7 @@ pub fn bf_weighted_kurt_by(src: &BigFrame, key_col: i64, val_col: i64, weight_co
 /// NATIVE + lean_single only.
 pub fn bf_lagk_autocorr_by(src: &BigFrame, key_col: i64, val_col: i64, k: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var occ: [i64;1024]=[0;1024]; var sp: [f64;1024]=[0.0;1024]; var scu: [f64;1024]=[0.0;1024]; var spc: [f64;1024]=[0.0;1024]; var sp2: [f64;1024]=[0.0;1024]; var sc2: [f64;1024]=[0.0;1024]; var np: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if key_col<0||key_col>=bf_ncols(src)||val_col<0||val_col>=bf_ncols(src)||n<=0||k<1 { return out }
     let kp=bf_col_ptr(src,key_col) as *mut f64; let vp=bf_col_ptr(src,val_col) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64; let sc=heap_alloc(8) as *mut i64
     let hist=heap_alloc(1024*k*8) as *mut f64
@@ -6676,7 +6676,7 @@ pub fn bf_lagk_autocorr_by(src: &BigFrame, key_col: i64, val_col: i64, k: i64) -
 /// NATIVE + lean_single only.
 fn bf_group_ratio2(src: &BigFrame, kc: i64, xc: i64, yc: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     var s: [f64;1024]=[0.0;1024]; var cnt: [f64;1024]=[0.0;1024]; var res: [f64;1024]=[0.0;1024]
-    let n=bf_nrows(src); var out=bf_new(1,n); out.n_rows=n
+    let n=bf_nrows(src); var out=bf_new(1,n); bf_set_nrows(&!out, n)
     if kc<0||kc>=bf_ncols(src)||xc<0||xc>=bf_ncols(src)||yc<0||yc>=bf_ncols(src)||n<=0 { return out }
     let kp=bf_col_ptr(src,kc) as *mut f64; let xp=bf_col_ptr(src,xc) as *mut f64; let yp=bf_col_ptr(src,yc) as *mut f64; let op=bf_col_ptr(&out,0) as *mut f64
     var i: i64=0
@@ -6733,7 +6733,7 @@ fn bf_group_quantile(src: &BigFrame, kc: i64, vc: i64, mode: i64) -> BigFrame wi
         else { if mode==3 { let q1=bf_qat(scr,sz,0.25,sc); j=0; while j<sz { write_f64(scr,j,read_f64(fval,base+j)); j=j+1 } let q3=bf_qat(scr,sz,0.75,sc); write_f64(res,g,q3-q1) }
         else { let med=bf_qat(scr,sz,0.5,sc); j=0; while j<sz { let d=read_f64(fval,base+j)-med; if d<0.0 {write_f64(scr,j,0.0-d)} else {write_f64(scr,j,d)} j=j+1 } write_f64(res,g,bf_qat(scr,sz,0.5,sc)) } } } }
         g=g+1 }
-    var out=bf_new(1,nr); out.n_rows=nr; let op=bf_col_ptr(&out,0) as *mut f64
+    var out=bf_new(1,nr); bf_set_nrows(&!out, nr); let op=bf_col_ptr(&out,0) as *mut f64
     r=0; while r<nr { write_f64(op,r,read_f64(res,read_i64(id,r))); r=r+1 }
     heap_free(occ as *mut i8); heap_free(hk as *mut i8); heap_free(hid as *mut i8); heap_free(id as *mut i8); heap_free(sizes as *mut i8); heap_free(offsets as *mut i8); heap_free(cursor as *mut i8); heap_free(flat as *mut i8); heap_free(fval as *mut i8); heap_free(scr as *mut i8); heap_free(sc as *mut i8); heap_free(res as *mut i8)
     out
@@ -6786,7 +6786,7 @@ fn bf_group_quantile_dense(src: &BigFrame, kc: i64, vc: i64, vmax: i64, mode: i6
     let n = bf_nrows(src)
     let ncol = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if kc < 0 || kc >= ncol || vc < 0 || vc >= ncol || n <= 0 || vmax < 0 { return out }
     let kp = bf_col_ptr(src, kc) as *mut f64
     let vp = bf_col_ptr(src, vc) as *mut f64
@@ -6846,7 +6846,7 @@ fn bf_group_dist_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64, mo
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -6926,7 +6926,7 @@ fn bf_group_boolpos(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> Bi
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -6958,7 +6958,7 @@ fn bf_cumboolpos(src: &BigFrame, key_col: i64, val_col: i64, mode: i64) -> BigFr
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let vp = bf_col_ptr(src, val_col) as *mut f64
@@ -7014,7 +7014,7 @@ fn bf_group_entropy_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64,
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7095,7 +7095,7 @@ fn bf_group_logstat_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64,
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7182,7 +7182,7 @@ fn bf_group_expstat_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64,
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7247,7 +7247,7 @@ fn bf_group_geostat_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64,
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7301,7 +7301,7 @@ fn bf_group_inequality_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7388,7 +7388,7 @@ fn bf_group_powermean_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i6
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7441,7 +7441,7 @@ fn bf_group_diversity_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i6
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7510,7 +7510,7 @@ fn bf_group_qratio_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64, 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7564,7 +7564,7 @@ fn bf_group_robustloc_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i6
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7627,7 +7627,7 @@ fn bf_group_trimstat_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7699,7 +7699,7 @@ fn bf_group_quantile_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_m
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7727,7 +7727,7 @@ fn bf_group_quantile_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_m
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
     heap_free(hist as *mut i8)
     out
 }
@@ -7755,7 +7755,7 @@ fn bf_group_robustloc_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7786,7 +7786,7 @@ fn bf_group_robustloc_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
     heap_free(hist as *mut i8)
     out
 }
@@ -7815,7 +7815,7 @@ fn bf_group_trimstat_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_m
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7863,7 +7863,7 @@ fn bf_group_trimstat_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_m
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
     heap_free(hist as *mut i8)
     out
 }
@@ -7884,7 +7884,7 @@ fn bf_group_geostat_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_ma
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7916,7 +7916,7 @@ fn bf_group_geostat_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_ma
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(lut as *mut i8)
     heap_free(sc as *mut i8)
     out
@@ -7937,7 +7937,7 @@ fn bf_group_inequality_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -7990,7 +7990,7 @@ fn bf_group_inequality_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(hist as *mut i8)
     heap_free(lut as *mut i8)
     heap_free(sc as *mut i8)
@@ -8016,7 +8016,7 @@ fn bf_group_diversity_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8052,7 +8052,7 @@ fn bf_group_diversity_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
     heap_free(hist as *mut i8)
     heap_free(sc as *mut i8)
     out
@@ -8078,7 +8078,7 @@ fn bf_group_mad(src: &BigFrame, key_col: i64, val_col: i64, scaled_max: i64, sca
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let dvm1 = 2 * scaled_max + 1
@@ -8115,7 +8115,7 @@ fn bf_group_mad(src: &BigFrame, key_col: i64, val_col: i64, scaled_max: i64, sca
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(hist as *mut i8)
     heap_free(devh as *mut i8)
     out
@@ -8138,7 +8138,7 @@ fn bf_group_gini_mean_diff(src: &BigFrame, key_col: i64, val_col: i64, scaled_ma
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8170,7 +8170,7 @@ fn bf_group_gini_mean_diff(src: &BigFrame, key_col: i64, val_col: i64, scaled_ma
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(hist as *mut i8)
     out
 }
@@ -8192,7 +8192,7 @@ fn bf_group_powermean_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8220,7 +8220,7 @@ fn bf_group_powermean_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(lvp as *mut i8)
     heap_free(lvq as *mut i8)
     heap_free(sc as *mut i8)
@@ -8257,7 +8257,7 @@ fn bf_group_wquantile_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || wt_col < 0 || wt_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8294,7 +8294,7 @@ fn bf_group_wquantile_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: 
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, read_f64(vp, i)) } i = i + 1 }
     heap_free(wh as *mut i8)
     out
 }
@@ -8326,7 +8326,7 @@ fn bf_group_wstat_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: i64,
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || wt_col < 0 || wt_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8371,7 +8371,7 @@ fn bf_group_wstat_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: i64,
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(lut as *mut i8)
     heap_free(wh as *mut i8)
     heap_free(sc as *mut i8)
@@ -8400,7 +8400,7 @@ fn bf_group_joint2d(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, xmax: 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || xmax < 0 || xmax > 255 || ymax < 0 || ymax > 255 { return out }
     let yp1 = ymax + 1
     let xym = (xmax + 1) * yp1
@@ -8468,7 +8468,7 @@ fn bf_group_joint2d(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, xmax: 
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(joint as *mut i8)
     heap_free(sc as *mut i8)
     out
@@ -8515,7 +8515,7 @@ fn bf_group_winequality_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || wt_col < 0 || wt_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8566,7 +8566,7 @@ fn bf_group_winequality_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(wh as *mut i8)
     heap_free(lut as *mut i8)
     heap_free(sc as *mut i8)
@@ -8591,7 +8591,7 @@ fn bf_group_wpowermean_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col:
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || wt_col < 0 || wt_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8616,7 +8616,7 @@ fn bf_group_wpowermean_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col:
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(lut as *mut i8)
     heap_free(sc as *mut i8)
     out
@@ -8654,7 +8654,7 @@ fn bf_group_wmad_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: i64, 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || wt_col < 0 || wt_col >= nc || n <= 0 || scaled_max < 0 || scale <= 0.0 { return out }
     let vm1 = scaled_max + 1
     let dvm1 = 2 * scaled_max + 1
@@ -8693,7 +8693,7 @@ fn bf_group_wmad_dense(src: &BigFrame, key_col: i64, val_col: i64, wt_col: i64, 
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(wh as *mut i8)
     heap_free(dwh as *mut i8)
     out
@@ -8720,7 +8720,7 @@ fn bf_group_twosample_moment(src: &BigFrame, key_col: i64, grp_col: i64, val_col
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || grp_col < 0 || grp_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
     let kp = bf_col_ptr(src, key_col) as *mut f64
     let gp = bf_col_ptr(src, grp_col) as *mut f64
@@ -8756,7 +8756,7 @@ fn bf_group_twosample_moment(src: &BigFrame, key_col: i64, grp_col: i64, val_col
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(sc as *mut i8)
     out
 }
@@ -8786,7 +8786,7 @@ fn bf_group_twosample_rank(src: &BigFrame, key_col: i64, grp_col: i64, val_col: 
     let n = bf_nrows(src)
     let nc = bf_ncols(src)
     var out = bf_new(1, n)
-    out.n_rows = n
+    bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || grp_col < 0 || grp_col >= nc || val_col < 0 || val_col >= nc || n <= 0 || vmax < 0 { return out }
     let vm1 = vmax + 1
     let kp = bf_col_ptr(src, key_col) as *mut f64
@@ -8836,7 +8836,7 @@ fn bf_group_twosample_rank(src: &BigFrame, key_col: i64, grp_col: i64, val_col: 
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, read_f64(res as *mut f64, k)) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
     heap_free(h0 as *mut i8)
     heap_free(h1 as *mut i8)
     out

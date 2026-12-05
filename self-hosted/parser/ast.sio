@@ -55,6 +55,10 @@ pub struct ClosureParamList {
 pub struct TypeParamDef {
     pub name: Name,
     pub span: Span,
+    // `T: A + B`: the trait bounds, in source order; None when unbounded.
+    // The checker resolves a method call on a receiver of type T against these
+    // traits and refuses an instantiation whose type argument lacks an impl.
+    pub bounds: Option<Box<TypeExprList> >,
 }
 
 pub struct TypeParamDefList {
@@ -217,6 +221,12 @@ pub enum ExprKind {
 
     // Error placeholder
     ExprError,
+
+    // Effect operation: perform E.op(args) (SIO-417)
+    ExprPerform,
+
+    // Resume the captured continuation inside an on-clause: resume(value) (SIO-417)
+    ExprResume,
 }
 
 pub enum UnaryOp {
@@ -258,6 +268,41 @@ pub enum BinaryOp {
     OpUDiv,
     OpURem,
     OpUShr,
+    // Unsigned add/sub/mul variants: chosen by the lowerer for u8/u16/u32/u64
+    // operands (SIO-588). On x86_64 add/sub/imul set OF on the SIGNED
+    // overflow bit pattern, and SIO-207 arms a `jo` trap after every signed
+    // +,-,*. The unsigned variants emit the same bit-producing instruction
+    // with no trap: unsigned arithmetic wraps by definition. x86 add/sub/imul
+    // bit patterns are signedness-agnostic, so unlike UDiv/URem/UShr these
+    // need no distinct encoding -- only the missing guard.
+    OpUAdd,
+    OpUSub,
+    OpUMul,
+    // i32 add/sub/mul with the 32-bit range guard fused in (ADR-031 R1). The
+    // lowerer chooses them for a dynamic i32 result instead of the 64-bit op
+    // followed by a shl/sar/cmp/branch window (5 IR ops, about 30 machine
+    // instructions per site): x86 emits the 32-bit instruction and `jo`.
+    OpAddI32,
+    OpSubI32,
+    OpMulI32,
+}
+
+// One `on op(params) -> body` clause of a handle with-block (SIO-417).
+// is_return marks the `return(x) -> body` clause (op_name empty, one param).
+// is_catchall marks `on _ -> body`. Body is a block or a single expression.
+pub struct HandlerClause {
+    pub op_name: Name,
+    pub is_catchall: bool,
+    pub is_return: bool,
+    pub params: Option<Box<ClosureParamList> >,
+    pub body_block: Option<Box<Block> >,
+    pub body_expr: Option<Box<Expr> >,
+    pub span: Span,
+}
+
+pub struct HandlerClauseList {
+    pub head: HandlerClause,
+    pub tail: Option<Box<HandlerClauseList> >,
 }
 
 pub struct Expr {
@@ -320,6 +365,12 @@ pub struct Expr {
 
     // For Handle: handler implementation block (with { ... })
     pub handler_block: Option<Box<Block> >,
+
+    // For Handle: parsed on/return clauses of the with-block (SIO-417)
+    pub handler_clauses: Option<Box<HandlerClauseList> >,
+
+    // For Perform: operation name in E.op (effect name stays in `name`) (SIO-417)
+    pub op_name: Name,
 
     // For Closure:
     pub closure_params: Option<Box<ClosureParamList> >,
@@ -1135,6 +1186,9 @@ pub struct FnDef {
     // instr_count == 0 stub so builtin dispatch applies). Distinct from
     // is_kernel, which the checker treats as a GPU kernel (E070/E253).
     pub is_extern: bool,
+    // `fn f<T: A, U>(..)`: the declared type parameters with their bounds;
+    // None for a non-generic function.
+    pub type_params: Option<Box<TypeParamDefList> >,
 }
 
 pub struct Param {
@@ -1366,12 +1420,78 @@ pub struct OntologyRoleDeclList {
     pub tail: Option<Box<OntologyRoleDeclList> >,
 }
 
+// OWL 2 EL axioms written in OWL 2 Functional-Style Syntax inside an
+// `ontology` block (certified judgement S2). The parser stores them as a flat
+// node table: class expressions, property expressions and individuals are
+// nodes, argument lists are linked through `nnext`, and entity names are
+// interned in `names`. The checker (check/owl_el.sio) normalises the axioms and
+// classifies them with derivations; the table is never interpreted elsewhere.
+//
+// Node kinds (nkind):
+//   1 class name            na = name
+//   2 owl:Thing
+//   3 owl:Nothing
+//   4 ObjectIntersectionOf  na = first operand node (operands linked by nnext)
+//   5 ObjectSomeValuesFrom  na = property name, nb = filler node
+//   6 ObjectHasValue        na = property name, nb = individual name
+//   7 ObjectOneOf           na = individual name (EL: exactly one individual)
+//   8 ObjectHasSelf         na = property name
+//  20 object property name  na = name
+//  21 ObjectPropertyChain   na = first property node (linked by nnext)
+//  22 individual name       na = name
+// Axiom kinds (akind), arguments from afirst linked by nnext:
+//   1 SubClassOf(C D)                 2 EquivalentClasses(C1 .. Cn)
+//   3 DisjointClasses(C1 .. Cn)       4 SubObjectPropertyOf(R|Chain S)
+//   5 EquivalentObjectProperties(R1 .. Rn)
+//   6 TransitiveObjectProperty(R)     7 ReflexiveObjectProperty(R)
+//   8 ObjectPropertyDomain(R C)       9 ObjectPropertyRange(R C)
+//  10 ClassAssertion(C a)            11 ObjectPropertyAssertion(R a b)
+//  12 SameIndividual(a1 .. an)       13 DifferentIndividuals(a1 .. an)
+//  14 Declaration(...)  (kept only so that it is not silently dropped)
+pub struct OwlTable {
+    pub nkind: [i64; 512],
+    pub na: [i64; 512],
+    pub nb: [i64; 512],
+    pub nnext: [i64; 512],
+    pub ncount: i64,
+    pub names: [Name; 96],
+    pub name_count: i64,
+    pub akind: [i64; 256],
+    pub afirst: [i64; 256],
+    pub apos: [i64; 256],
+    pub acount: i64,
+    pub overflow: bool,
+}
+
+pub fn empty_owl_table() -> OwlTable {
+    OwlTable {
+        nkind: [0; 512],
+        na: [-1; 512],
+        nb: [-1; 512],
+        nnext: [-1; 512],
+        ncount: 0,
+        names: [Name { buf: [0; 384], len: 0 }; 96],
+        name_count: 0,
+        akind: [0; 256],
+        afirst: [-1; 256],
+        apos: [-1; 256],
+        acount: 0,
+        overflow: false,
+    }
+}
+
 pub struct OntologyDef {
     pub name: Name,
     pub classes: Option<Box<OntologyClassDeclList> >,
     pub disjoints: Option<Box<OntologyDisjointDeclList> >,
     pub roles: Option<Box<OntologyRoleDeclList> >,
+    pub owl: Option<Box<OwlTable> >,
     pub span: Span,
+}
+
+pub struct OntologyDefList {
+    pub head: Option<Box<OntologyDef> >,
+    pub tail: Option<Box<OntologyDefList> >,
 }
 
 // ============================================================
@@ -1418,6 +1538,28 @@ pub fn name_eq(a: Name, b: Name) -> bool with Mut, Panic, Div {
     var i: i64 = 0
     while i < a.len {
         if a.buf[i as usize] != b.buf[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// `name_eq(a, make_name("lit"))` without building the 384-byte Name, which in a
+// Madaros-compiled compiler takes a handle for the life of the process (#2966).
+// Marker carried in `int_val` by the call node a `decide` block desugars to
+// (`__sounio_decide`). Only the parser sets it; the checker refuses the callee
+// without it (E323), so the kernel cannot be reached around the admissibility
+// check.
+pub fn decide_mark() -> i64 {
+    97764830
+}
+
+pub fn name_eq_lit(a: Name, s: string) -> bool with Mut, Panic, Div {
+    let len = str_len(s)
+    let n = if len < 384 { len } else { 384 }
+    if a.len != n { return false }
+    var i: i64 = 0
+    while i < n {
+        if a.buf[i as usize] != (str_char_at(s, i) as i8) { return false }
         i = i + 1
     }
     true
@@ -1489,10 +1631,10 @@ pub fn ast_name_hash(n: Name) -> i64 with Div {
     var hash: i64 = 5381
     var i = 0
     while i < n.len {
-        hash = hash * 33 + (n.buf[i as usize] as i64)
+        hash = wrapping_add(wrapping_mul(hash, 33), n.buf[i as usize] as i64)
         i = i + 1
     }
-    if hash < 0 { 0 - hash } else { hash }
+    if hash < 0 { wrapping_sub(0, hash) } else { hash }
 }
 
 // Segment k of `sl`, by recursion (mirrors the identical nth-segment helper
@@ -1852,13 +1994,246 @@ pub fn lower_named_item_terminal_note(n: Name) with Mut, Panic, Div {
 // `var` globals are not recorded; lean_single's constant table (CONST_*) holds
 // `let`/`const` only, and the two engines must agree.
 pub var GLOBAL_CONST_NAME_HASHES: [i64; 8192] = [0; 8192]
+pub var GLOBAL_CONST_NAME_MODS: [i64; 8192] = [0; 8192]
 pub var GLOBAL_CONST_NAME_COUNT: i64 = 0
 
 pub fn ast_record_global_const_name(name: Name) with Mut, Div {
     if GLOBAL_CONST_NAME_COUNT < 8192 {
         GLOBAL_CONST_NAME_HASHES[GLOBAL_CONST_NAME_COUNT as usize] = ast_name_hash(name)
+        GLOBAL_CONST_NAME_MODS[GLOBAL_CONST_NAME_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
         GLOBAL_CONST_NAME_COUNT = GLOBAL_CONST_NAME_COUNT + 1
     }
+}
+
+// Exact f64 module constants for Knowledge (op) constant (E313). The table
+// above is keyed by bare name hash across every loaded module and records a
+// name whatever its initialiser, so it cannot prove that an identifier is an
+// exact constant: a `var` of one module can share its name with a `let` of
+// another, and a deferred initialiser runs at main entry. A name counts as
+// exact only when (1) one `let`/`const` declares it with a float literal or
+// its negation as initialiser, and (2) no other module-level declaration of
+// any kind (let, const, var, any module) has the same name hash. An overflow
+// of either table makes every name non-exact (fail closed).
+pub var GLOBAL_EXACT_F64_HASHES: [i64; 4096] = [0; 4096]
+pub var GLOBAL_EXACT_F64_MODS: [i64; 4096] = [0; 4096]
+pub var GLOBAL_EXACT_F64_COUNT: i64 = 0
+pub var GLOBAL_ANY_DECL_HASHES: [i64; 8192] = [0; 8192]
+pub var GLOBAL_ANY_DECL_MODS: [i64; 8192] = [0; 8192]
+pub var GLOBAL_ANY_DECL_COUNT: i64 = 0
+pub var GLOBAL_EXACT_F64_OVERFLOW: i64 = 0
+
+// User-declared structs and enums, accumulated across every loaded module like
+// the global tables above, each with the parse serial of its module
+// (GLOBAL_VAR_INIT_CUR_MOD: main 0, then imports in load order, the same
+// numbering as the checker's current_module_id) and whether it is `pub`.
+//
+// A user type shadows a unit of measure of the same spelling in type position,
+// but only where the type is VISIBLE: declared in the module being checked, or
+// imported into it by name (`use m::{K}`), or -- conservatively -- a `pub` type
+// in a module that does a glob import. `enum K` is then the enum, not kelvin.
+// A private `enum K` in another loaded module does not change what `K` means
+// here (review of #3743: closure-wide shadowing turned kelvin into the enum in
+// an unrelated module). Filled at parse time, so the rule does not depend on
+// declaration order. On overflow the tables stop growing and
+// AST_USER_TYPE_OVERFLOW is set; a name past the cap then resolves as before
+// this rule (the unit wins), never silently as some other module's type.
+pub var AST_USER_TYPE_NAME_HASHES: [i64; 8192] = [0; 8192]
+pub var AST_USER_TYPE_NAME_MODS: [i64; 8192] = [0; 8192]
+pub var AST_USER_TYPE_NAME_PUB: [i64; 8192] = [0; 8192]
+pub var AST_USER_TYPE_NAME_COUNT: i64 = 0
+pub var AST_IMPORTED_NAME_HASHES: [i64; 8192] = [0; 8192]
+pub var AST_IMPORTED_NAME_MODS: [i64; 8192] = [0; 8192]
+pub var AST_IMPORTED_NAME_COUNT: i64 = 0
+pub var AST_GLOB_IMPORT_MODS: [i64; 1024] = [0; 1024]
+pub var AST_GLOB_IMPORT_COUNT: i64 = 0
+pub var AST_USER_TYPE_OVERFLOW: i64 = 0
+
+pub fn ast_record_user_type_name(name: Name, is_pub: bool) with Mut, Div {
+    if AST_USER_TYPE_NAME_COUNT < 8192 {
+        AST_USER_TYPE_NAME_HASHES[AST_USER_TYPE_NAME_COUNT as usize] = ast_name_hash(name)
+        AST_USER_TYPE_NAME_MODS[AST_USER_TYPE_NAME_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        AST_USER_TYPE_NAME_PUB[AST_USER_TYPE_NAME_COUNT as usize] = if is_pub { 1 } else { 0 }
+        AST_USER_TYPE_NAME_COUNT = AST_USER_TYPE_NAME_COUNT + 1
+    } else {
+        AST_USER_TYPE_OVERFLOW = 1
+    }
+}
+
+pub fn ast_record_imported_name(name: Name) with Mut, Div {
+    if AST_IMPORTED_NAME_COUNT < 8192 {
+        AST_IMPORTED_NAME_HASHES[AST_IMPORTED_NAME_COUNT as usize] = ast_name_hash(name)
+        AST_IMPORTED_NAME_MODS[AST_IMPORTED_NAME_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        AST_IMPORTED_NAME_COUNT = AST_IMPORTED_NAME_COUNT + 1
+    } else {
+        AST_USER_TYPE_OVERFLOW = 1
+    }
+}
+
+pub fn ast_record_glob_import() with Mut {
+    if AST_GLOB_IMPORT_COUNT < 1024 {
+        AST_GLOB_IMPORT_MODS[AST_GLOB_IMPORT_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        AST_GLOB_IMPORT_COUNT = AST_GLOB_IMPORT_COUNT + 1
+    } else {
+        AST_USER_TYPE_OVERFLOW = 1
+    }
+}
+
+// Resolved `use` edges, filled after module loading by private_fn_identity
+// (ast_type_reach_note), once every `use` has its loaded target module. One edge
+// per imported name (its hash), or hash 0 for a glob or whole-module import
+// (every name of the target). REACH_PUB marks a `pub use`, which re-exports what
+// it imports. While AST_TYPE_REACH_READY is 0 (single-module compile, no use
+// map, or overflow), visibility falls back to the exporter-blind rule below.
+pub var AST_TYPE_REACH_FROM: [i64; 16384] = [0; 16384]
+pub var AST_TYPE_REACH_TO: [i64; 16384] = [0; 16384]
+pub var AST_TYPE_REACH_HASH: [i64; 16384] = [0; 16384]
+pub var AST_TYPE_REACH_PUB: [i64; 16384] = [0; 16384]
+pub var AST_TYPE_REACH_COUNT: i64 = 0
+pub var AST_TYPE_REACH_READY: i64 = 0
+
+pub fn ast_type_reach_reset() with Mut {
+    AST_TYPE_REACH_COUNT = 0
+    AST_TYPE_REACH_READY = 0
+}
+
+// Module `from` imports the name with hash `name_hash` (0 = every name) from
+// module `to`. False on overflow; the caller then leaves the table not ready.
+pub fn ast_type_reach_note(from: i64, to: i64, name_hash: i64, is_pub: bool) -> bool with Mut {
+    if AST_TYPE_REACH_COUNT >= 16384 { return false }
+    AST_TYPE_REACH_FROM[AST_TYPE_REACH_COUNT as usize] = from
+    AST_TYPE_REACH_TO[AST_TYPE_REACH_COUNT as usize] = to
+    AST_TYPE_REACH_HASH[AST_TYPE_REACH_COUNT as usize] = name_hash
+    AST_TYPE_REACH_PUB[AST_TYPE_REACH_COUNT as usize] = if is_pub { 1 } else { 0 }
+    AST_TYPE_REACH_COUNT = AST_TYPE_REACH_COUNT + 1
+    true
+}
+
+// Does module `m` pass on the name with hash `h` declared in module `def`?
+// With pub_only, only its `pub use` edges count (a re-export); `depth` bounds
+// the chain.
+pub fn ast_type_reaches(m: i64, def: i64, h: i64, pub_only: bool, depth: i64) -> bool with Div {
+    if depth > 8 { return false }
+    var e: i64 = 0
+    while e < AST_TYPE_REACH_COUNT {
+        if AST_TYPE_REACH_FROM[e as usize] == m && (!pub_only || AST_TYPE_REACH_PUB[e as usize] == 1) {
+            let eh = AST_TYPE_REACH_HASH[e as usize]
+            if eh == 0 || eh == h {
+                let to = AST_TYPE_REACH_TO[e as usize]
+                if to == def { return true }
+                if to >= 0 && to != m && ast_type_reaches(to, def, h, true, depth + 1) { return true }
+            }
+        }
+        e = e + 1
+    }
+    false
+}
+
+// Is a user struct/enum named `name` visible in module `module` (the checker's
+// current_module_id)? See the table comment above for the rule. With resolved
+// `use` edges (AST_TYPE_REACH_READY), a public type declared in module d is
+// visible only when an import of `module` reaches d, directly or through a
+// `pub use` re-export. A glob import of an unrelated module, or a public K
+// loaded for another symbol, no longer turns the kelvin unit K into the enum
+// (review of #3743; tests/run-pass/unit_kelvin_beside_pub_enum_k_unrelated_glob.sio).
+pub fn ast_user_type_visible(name: Name, module: i64) -> bool with Div {
+    let h = ast_name_hash(name)
+    if AST_TYPE_REACH_READY == 1 {
+        var r: i64 = 0
+        while r < AST_USER_TYPE_NAME_COUNT {
+            if AST_USER_TYPE_NAME_HASHES[r as usize] == h {
+                let d = AST_USER_TYPE_NAME_MODS[r as usize]
+                if d == module { return true }
+                if AST_USER_TYPE_NAME_PUB[r as usize] == 1 && ast_type_reaches(module, d, h, false, 0) { return true }
+            }
+            r = r + 1
+        }
+        return false
+    }
+    var any_pub = false
+    var i: i64 = 0
+    while i < AST_USER_TYPE_NAME_COUNT {
+        if AST_USER_TYPE_NAME_HASHES[i as usize] == h {
+            if AST_USER_TYPE_NAME_MODS[i as usize] == module { return true }
+            if AST_USER_TYPE_NAME_PUB[i as usize] == 1 { any_pub = true }
+        }
+        i = i + 1
+    }
+    if !any_pub { return false }
+    var j: i64 = 0
+    while j < AST_IMPORTED_NAME_COUNT {
+        if AST_IMPORTED_NAME_HASHES[j as usize] == h && AST_IMPORTED_NAME_MODS[j as usize] == module { return true }
+        j = j + 1
+    }
+    var g: i64 = 0
+    while g < AST_GLOB_IMPORT_COUNT {
+        if AST_GLOB_IMPORT_MODS[g as usize] == module { return true }
+        g = g + 1
+    }
+    false
+}
+
+pub fn ast_expr_is_float_literal_shape(e: &Expr) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprFloatLit { return true }
+    if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => { return (*inner).kind == ExprKind::ExprFloatLit }
+            None => { return false }
+        }
+    }
+    false
+}
+
+pub fn ast_record_global_any_decl(name: Name) with Mut, Div {
+    if GLOBAL_ANY_DECL_COUNT < 8192 {
+        GLOBAL_ANY_DECL_HASHES[GLOBAL_ANY_DECL_COUNT as usize] = ast_name_hash(name)
+        GLOBAL_ANY_DECL_MODS[GLOBAL_ANY_DECL_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        GLOBAL_ANY_DECL_COUNT = GLOBAL_ANY_DECL_COUNT + 1
+    } else {
+        GLOBAL_EXACT_F64_OVERFLOW = 1
+    }
+}
+
+pub fn ast_record_global_exact_f64(name: Name) with Mut, Div {
+    if GLOBAL_EXACT_F64_COUNT < 4096 {
+        GLOBAL_EXACT_F64_HASHES[GLOBAL_EXACT_F64_COUNT as usize] = ast_name_hash(name)
+        GLOBAL_EXACT_F64_MODS[GLOBAL_EXACT_F64_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        GLOBAL_EXACT_F64_COUNT = GLOBAL_EXACT_F64_COUNT + 1
+    } else {
+        GLOBAL_EXACT_F64_OVERFLOW = 1
+    }
+}
+
+// Number of module-level declarations (let, const, var; every loaded module)
+// whose name hash matches. -1 when the table overflowed.
+pub fn ast_global_decl_count(name: Name) -> i64 with Div {
+    if GLOBAL_EXACT_F64_OVERFLOW != 0 { return 0 - 1 }
+    let h = ast_name_hash(name)
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < GLOBAL_ANY_DECL_COUNT {
+        if GLOBAL_ANY_DECL_HASHES[i as usize] == h { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+pub fn ast_global_is_exact_f64_literal(name: Name) -> bool with Div {
+    if GLOBAL_EXACT_F64_OVERFLOW != 0 { return false }
+    let h = ast_name_hash(name)
+    var exact = false
+    var i: i64 = 0
+    while i < GLOBAL_EXACT_F64_COUNT {
+        if GLOBAL_EXACT_F64_HASHES[i as usize] == h { exact = true }
+        i = i + 1
+    }
+    if !exact { return false }
+    var decls: i64 = 0
+    i = 0
+    while i < GLOBAL_ANY_DECL_COUNT {
+        if GLOBAL_ANY_DECL_HASHES[i as usize] == h { decls = decls + 1 }
+        i = i + 1
+    }
+    decls == 1
 }
 
 pub fn ast_is_global_const_name(name: Name) -> bool with Div {
@@ -1926,6 +2301,156 @@ pub fn ast_record_global_deferred_init(name: Name, init: Box<Expr>) with Mut, Di
     GLOBAL_DEFERRED_INIT_COUNT = GLOBAL_DEFERRED_INIT_COUNT + 1
 }
 
+// ADR-031 R1: a module-level `let`/`var` whose i64 initializer is a constant
+// expression that does not fit i64 is refused at compile time with E300, as a
+// local `let` already is. Globals are not type-checked expressions (the checker
+// sees only the declaration item), so the parser finds the first overflowing
+// `+ - *` while it still holds the initializer and records it here, keyed by
+// the declaration's name hash and item span; the checker reports it when it
+// reaches that item (check/check.sio checker_check_items_inplace). The table is
+// not cleared by ast_reset_global_var_inits: a module parsed twice replaces its
+// own entry. A full table drops the entry, and the run-time R1 guard still
+// stops the program at the same operation.
+pub var GLOBAL_INIT_OVF_HASH: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_MOD: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_FILE: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_ISTART: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_IEND: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_SSTART: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_SEND: [i64; 4096] = [0; 4096]
+pub var GLOBAL_INIT_OVF_COUNT: i64 = 0
+// What the entry refuses: 300 (an i64 constant that does not fit) or 309 (an
+// initializer this compiler can neither fold nor evaluate at run time, which
+// used to leave the global zero-filled without a word).
+pub var GLOBAL_INIT_OVF_CODE: [i64; 4096] = [0; 4096]
+
+pub fn ast_record_global_init_refusal(name: Name, item_span: Span, site_start: i64, site_end: i64, code: i64) with Mut, Div {
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_INIT_OVF_COUNT {
+        if GLOBAL_INIT_OVF_HASH[k as usize] == h && GLOBAL_INIT_OVF_FILE[k as usize] == item_span.file_id as i64
+            && GLOBAL_INIT_OVF_ISTART[k as usize] == item_span.start && GLOBAL_INIT_OVF_IEND[k as usize] == item_span.end {
+            GLOBAL_INIT_OVF_SSTART[k as usize] = site_start
+            GLOBAL_INIT_OVF_SEND[k as usize] = site_end
+            GLOBAL_INIT_OVF_CODE[k as usize] = code
+            return
+        }
+        k = k + 1
+    }
+    if GLOBAL_INIT_OVF_COUNT >= 4096 { return }
+    let n = GLOBAL_INIT_OVF_COUNT as usize
+    GLOBAL_INIT_OVF_HASH[n] = h
+    GLOBAL_INIT_OVF_MOD[n] = GLOBAL_VAR_INIT_CUR_MOD
+    GLOBAL_INIT_OVF_FILE[n] = item_span.file_id as i64
+    GLOBAL_INIT_OVF_ISTART[n] = item_span.start
+    GLOBAL_INIT_OVF_IEND[n] = item_span.end
+    GLOBAL_INIT_OVF_SSTART[n] = site_start
+    GLOBAL_INIT_OVF_SEND[n] = site_end
+    GLOBAL_INIT_OVF_CODE[n] = code
+    GLOBAL_INIT_OVF_COUNT = GLOBAL_INIT_OVF_COUNT + 1
+}
+
+pub fn ast_record_global_init_overflow(name: Name, item_span: Span, site_start: i64, site_end: i64) with Mut, Div {
+    ast_record_global_init_refusal(name, item_span, site_start, site_end, 300)
+}
+
+pub fn ast_global_init_refusal_code(k: i64) -> i64 with Panic { GLOBAL_INIT_OVF_CODE[k as usize] }
+pub fn ast_global_init_refusal_count() -> i64 { GLOBAL_INIT_OVF_COUNT }
+pub fn ast_global_init_refusal_hash(k: i64) -> i64 with Panic { GLOBAL_INIT_OVF_HASH[k as usize] }
+
+// E309 drop table: one entry per (name, module) whose initializer a parse
+// neither folded nor deferred. Reset with the other init tables at each parse
+// session (ast_reset_global_var_inits), so what lower reads is the last
+// session's state, keyed by the same module serials as the fold and defer
+// tables. A full table latches GLOBAL_DROP_OVERFLOW and lower refuses the
+// compile: an unrecorded drop would otherwise start its global at zero.
+pub var GLOBAL_DROP_HASH: [i64; 4096] = [0; 4096]
+pub var GLOBAL_DROP_MOD: [i64; 4096] = [0; 4096]
+pub var GLOBAL_DROP_COUNT: i64 = 0
+pub var GLOBAL_DROP_OVERFLOW: i64 = 0
+
+pub fn ast_record_global_init_drop(name: Name) with Mut, Div {
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_DROP_COUNT {
+        if GLOBAL_DROP_HASH[k as usize] == h && GLOBAL_DROP_MOD[k as usize] == GLOBAL_VAR_INIT_CUR_MOD { return }
+        k = k + 1
+    }
+    if GLOBAL_DROP_COUNT >= 4096 {
+        GLOBAL_DROP_OVERFLOW = 1
+        return
+    }
+    GLOBAL_DROP_HASH[GLOBAL_DROP_COUNT as usize] = h
+    GLOBAL_DROP_MOD[GLOBAL_DROP_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+    GLOBAL_DROP_COUNT = GLOBAL_DROP_COUNT + 1
+}
+
+pub fn ast_global_init_drop_overflowed() -> bool { GLOBAL_DROP_OVERFLOW != 0 }
+
+// True at lower time when some module dropped the initializer of a global of
+// this name and no parse of that SAME module folded or deferred it since. A
+// same-named global folded in another module does not cancel it.
+pub fn ast_global_init_dropped(name: Name) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_DROP_COUNT {
+        if GLOBAL_DROP_HASH[k as usize] == h {
+            let m = GLOBAL_DROP_MOD[k as usize]
+            var kept = ast_gvi_count_in(name, m) > 0
+            var d: i64 = 0
+            while !kept && d < GLOBAL_DEFERRED_INIT_COUNT {
+                if GLOBAL_DEFERRED_INIT_HASHES[d as usize] == h && GLOBAL_DEFERRED_INIT_MODS[d as usize] == m { kept = true }
+                d = d + 1
+            }
+            var b: i64 = 0
+            while !kept && b < GLOBAL_DEFERRED_BLOCK_COUNT {
+                if GLOBAL_DEFERRED_BLOCK_HASHES[b as usize] == h && GLOBAL_DEFERRED_BLOCK_MODS[b as usize] == m { kept = true }
+                b = b + 1
+            }
+            if !kept { return true }
+        }
+        k = k + 1
+    }
+    false
+}
+
+// True when closed array initializers for this name were deferred by two
+// different modules. Each block writes the bare name at `main`'s entry, so the
+// last one would overwrite the other's global; lower refuses instead.
+pub fn ast_global_deferred_block_ambiguous(name: Name) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var first_mod: i64 = 0 - 1
+    var b: i64 = 0
+    while b < GLOBAL_DEFERRED_BLOCK_COUNT {
+        if GLOBAL_DEFERRED_BLOCK_HASHES[b as usize] == h {
+            if first_mod < 0 {
+                first_mod = GLOBAL_DEFERRED_BLOCK_MODS[b as usize]
+            } else if GLOBAL_DEFERRED_BLOCK_MODS[b as usize] != first_mod {
+                return true
+            }
+        }
+        b = b + 1
+    }
+    false
+}
+
+// Index of the recorded overflow for this declaration, or -1.
+pub fn ast_global_init_overflow_index(name: Name, item_span: Span) -> i64 with Div {
+    if GLOBAL_INIT_OVF_COUNT == 0 { return 0 - 1 }
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_INIT_OVF_COUNT {
+        if GLOBAL_INIT_OVF_HASH[k as usize] == h && GLOBAL_INIT_OVF_FILE[k as usize] == item_span.file_id as i64
+            && GLOBAL_INIT_OVF_ISTART[k as usize] == item_span.start && GLOBAL_INIT_OVF_IEND[k as usize] == item_span.end {
+            return k
+        }
+        k = k + 1
+    }
+    0 - 1
+}
+pub fn ast_global_init_overflow_site_start(k: i64) -> i64 with Panic { GLOBAL_INIT_OVF_SSTART[k as usize] }
+pub fn ast_global_init_overflow_site_end(k: i64) -> i64 with Panic { GLOBAL_INIT_OVF_SEND[k as usize] }
+
 pub fn ast_global_deferred_init_count() -> i64 { GLOBAL_DEFERRED_INIT_COUNT }
 pub fn ast_global_deferred_init_overflowed() -> bool { GLOBAL_DEFERRED_INIT_OVERFLOW != 0 }
 pub fn ast_global_deferred_init_hash(i: i64) -> i64 with Panic {
@@ -1956,6 +2481,45 @@ pub var GLOBAL_DECL_TYPE_TYPES: [i64; 4096] = [0; 4096]
 pub var GLOBAL_DECL_TYPE_COUNT: i64 = 0
 pub var GLOBAL_DECL_TYPE_OVERFLOW: i64 = 0
 
+// #2966: for `var G: Option<Box<T>>` the recorded type above is `Option`, which
+// names no layout, so `var cur = G; match cur { Some(n) => (*n).next }` left
+// `n` untyped and `next` went to the untyped field vote (FO_INLINE_HEAD:
+// FoInlineNode.next read as `def`). The payload T is kept here, parallel to
+// GLOBAL_DECL_TYPE_HASHES (0 = none, -1 = ambiguous across modules).
+pub var GLOBAL_DECL_OPT_INNER: [i64; 4096] = [0; 4096]
+
+fn ast_name_is_ascii(n: Name, s0: i64, s1: i64, s2: i64, len: i64) -> bool {
+    n.len == len && (n.buf[0] as i64) == s0 && (n.buf[1] as i64) == s1 && (n.buf[2] as i64) == s2
+}
+
+// Hash of T for `Option<Box<T>>` (T a capitalised named type), else 0.
+fn ast_option_box_inner_hash(t: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count <= 0 { return 0 }
+    // "Option": O=79 p=112 t=116, length 6
+    if !ast_name_is_ascii(ast_path_prefix_name((*t).path, 0), 79, 112, 116, 6) { return 0 }
+    match (*t).type_args {
+        Some(a) => {
+            let bx = &(*a).head
+            if (*bx).kind != TypeExprKind::TypeNamed || (*bx).path.seg_count <= 0 { return 0 }
+            // "Box": B=66 o=111 x=120, length 3
+            if !ast_name_is_ascii(ast_path_prefix_name((*bx).path, 0), 66, 111, 120, 3) { return 0 }
+            match (*bx).type_args {
+                Some(b) => {
+                    let inner = &(*b).head
+                    if (*inner).kind != TypeExprKind::TypeNamed || (*inner).path.seg_count != 1 { return 0 }
+                    let n = ast_path_prefix_name((*inner).path, 0)
+                    if n.len <= 0 { return 0 }
+                    let c0 = n.buf[0] as i64
+                    if c0 < 65 || c0 > 90 { return 0 }
+                    ast_name_hash(n)
+                }
+                None => 0,
+            }
+        }
+        None => 0,
+    }
+}
+
 pub fn ast_record_global_decl_type(name: Name, ty: &Option<Box<TypeExpr>>) with Mut, Panic, Div {
     match *ty {
         Some(t) => {
@@ -1967,11 +2531,15 @@ pub fn ast_record_global_decl_type(name: Name, ty: &Option<Box<TypeExpr>>) with 
             if c0 < 65 || c0 > 90 { return }
             let h = ast_name_hash(name)
             let th = ast_name_hash(tn)
+            let ih = ast_option_box_inner_hash(&(*t))
             var k: i64 = 0
             while k < GLOBAL_DECL_TYPE_COUNT {
                 if GLOBAL_DECL_TYPE_HASHES[k as usize] == h {
                     if GLOBAL_DECL_TYPE_TYPES[k as usize] != th {
                         GLOBAL_DECL_TYPE_TYPES[k as usize] = 0 - 1
+                    }
+                    if GLOBAL_DECL_OPT_INNER[k as usize] != ih {
+                        GLOBAL_DECL_OPT_INNER[k as usize] = 0 - 1
                     }
                     return
                 }
@@ -1983,6 +2551,7 @@ pub fn ast_record_global_decl_type(name: Name, ty: &Option<Box<TypeExpr>>) with 
             }
             GLOBAL_DECL_TYPE_HASHES[GLOBAL_DECL_TYPE_COUNT as usize] = h
             GLOBAL_DECL_TYPE_TYPES[GLOBAL_DECL_TYPE_COUNT as usize] = th
+            GLOBAL_DECL_OPT_INNER[GLOBAL_DECL_TYPE_COUNT as usize] = ih
             GLOBAL_DECL_TYPE_COUNT = GLOBAL_DECL_TYPE_COUNT + 1
         }
         None => {}
@@ -2007,12 +2576,39 @@ pub fn ast_global_decl_type_hash_of(name: Name) -> i64 with Div {
     0
 }
 
+// Hash of T recorded for `var name: Option<Box<T>>`, or 0 (none / ambiguous).
+pub fn ast_global_decl_opt_inner_hash_of(name: Name) -> i64 with Div {
+    if GLOBAL_DECL_TYPE_COUNT <= 0 { return 0 }
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_DECL_TYPE_COUNT {
+        if GLOBAL_DECL_TYPE_HASHES[k as usize] == h {
+            let ih = GLOBAL_DECL_OPT_INNER[k as usize]
+            if ih < 0 { return 0 }
+            return ih
+        }
+        k = k + 1
+    }
+    0
+}
+
 pub fn ast_reset_global_var_inits() with Mut {
+    GLOBAL_DEFERRED_BLOCK_COUNT = 0
+    GLOBAL_DEFERRED_BLOCK_OVERFLOW = 0
+    GLOBAL_DROP_COUNT = 0
+    GLOBAL_DROP_OVERFLOW = 0
     GLOBAL_DECL_TYPE_COUNT = 0
     GLOBAL_DECL_TYPE_OVERFLOW = 0
     GLOBAL_DEFERRED_INIT_COUNT = 0
     GLOBAL_DEFERRED_INIT_OVERFLOW = 0
     GLOBAL_CONST_NAME_COUNT = 0
+    GLOBAL_EXACT_F64_COUNT = 0
+    AST_USER_TYPE_NAME_COUNT = 0
+    AST_IMPORTED_NAME_COUNT = 0
+    AST_GLOB_IMPORT_COUNT = 0
+    AST_USER_TYPE_OVERFLOW = 0
+    GLOBAL_ANY_DECL_COUNT = 0
+    GLOBAL_EXACT_F64_OVERFLOW = 0
     GLOBAL_VAR_INIT_COUNT = 0
     // The dump notes are per parse session too (a printed note is never repeated).
     GVI_DUMP_N = 0
@@ -2076,7 +2672,7 @@ fn ast_gvi_dump_note(name: Name, value: i64, slot: i64) with Mut, Div {
             let ci = w * 8 + b
             var ch: i64 = 0
             if ci < name.len { ch = (name.buf[ci as usize] as i64) & 255 }
-            word = word * 256 + ch
+            word = wrapping_add(wrapping_mul(word, 256), ch)   // a non-ASCII top byte reaches the sign bit
             b = b - 1
         }
         GVI_DUMP_NAME_W[(e * 4 + w) as usize] = word
@@ -2184,12 +2780,11 @@ pub fn ast_record_global_str_init(name: Name, lit: Name) with Mut, Div {
         while b < 8 && off + b < payload.len {
             let byte = payload.buf[(off + b) as usize] as i64
             // little-endian pack without relying on variable shift amounts
-            if byte < 0 {
-                word = word + ((byte + 256) * place)
-            } else {
-                word = word + (byte * place)
-            }
-            place = place * 256
+            // The top byte lands in the sign bit, so the pack wraps by design
+            // (ADR-031 R1); 256^8 is never needed, so the weight stops at 256^7.
+            let ubyte = if byte < 0 { byte + 256 } else { byte }
+            word = wrapping_add(word, wrapping_mul(ubyte, place))
+            if b < 7 { place = place * 256 }
             b = b + 1
         }
         ast_record_global_var_init(name, word)
@@ -2819,3 +3414,161 @@ pub fn ast_claim_slot_value_end(slot: i64, field_idx: i64) -> i64 {
     }
     CLAIM_FIELD_VALUE_END[(slot * 16 + field_idx) as usize]
 }
+
+// Fixed-array globals whose closed initializer is run at `main`'s entry as the
+// statements that write it (parser/items.sio items_defer_global_array_init).
+// The block is lowered as written, after the one-word deferred stores.
+pub var GLOBAL_DEFERRED_BLOCK_HASHES: [i64; 4096] = [0; 4096]
+pub var GLOBAL_DEFERRED_BLOCK_PTRS: [i64; 4096] = [0; 4096]
+pub var GLOBAL_DEFERRED_BLOCK_MODS: [i64; 4096] = [0; 4096]
+pub var GLOBAL_DEFERRED_BLOCK_COUNT: i64 = 0
+pub var GLOBAL_DEFERRED_BLOCK_OVERFLOW: i64 = 0
+
+pub fn ast_record_global_deferred_block(name: Name, blk: Box<Expr>) with Mut, Div {
+    let p = blk as *mut Expr
+    let h = ast_name_hash(name)
+    var k: i64 = 0
+    while k < GLOBAL_DEFERRED_BLOCK_COUNT {
+        if GLOBAL_DEFERRED_BLOCK_HASHES[k as usize] == h && GLOBAL_DEFERRED_BLOCK_MODS[k as usize] == GLOBAL_VAR_INIT_CUR_MOD {
+            GLOBAL_DEFERRED_BLOCK_PTRS[k as usize] = p as i64
+            return
+        }
+        k = k + 1
+    }
+    if GLOBAL_DEFERRED_BLOCK_COUNT >= 4096 {
+        GLOBAL_DEFERRED_BLOCK_OVERFLOW = 1
+        return
+    }
+    GLOBAL_DEFERRED_BLOCK_HASHES[GLOBAL_DEFERRED_BLOCK_COUNT as usize] = h
+    GLOBAL_DEFERRED_BLOCK_PTRS[GLOBAL_DEFERRED_BLOCK_COUNT as usize] = p as i64
+    GLOBAL_DEFERRED_BLOCK_MODS[GLOBAL_DEFERRED_BLOCK_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+    GLOBAL_DEFERRED_BLOCK_COUNT = GLOBAL_DEFERRED_BLOCK_COUNT + 1
+}
+
+pub fn ast_global_deferred_block_count() -> i64 { GLOBAL_DEFERRED_BLOCK_COUNT }
+pub fn ast_global_deferred_block_overflowed() -> bool { GLOBAL_DEFERRED_BLOCK_OVERFLOW != 0 }
+pub fn ast_global_deferred_block_ptr(i: i64) -> i64 with Panic { GLOBAL_DEFERRED_BLOCK_PTRS[i as usize] }
+pub fn ast_global_deferred_block_mod(i: i64) -> i64 with Panic {
+    if i < 0 || i >= GLOBAL_DEFERRED_BLOCK_COUNT { return 0 - 1 }
+    GLOBAL_DEFERRED_BLOCK_MODS[i as usize]
+}
+
+// Module-qualified identity for a PRIVATE module global (review of #3743).
+// compiler/private_fn_identity renames a private global `G` of module `m` that
+// shares its name with another loaded module's symbol to `G__m<m>` in the AST,
+// before the checker and lowering run. Every parse-time side table keyed by the
+// bare name hash must follow, or the renamed global would lose its initializer,
+// its const/exact-f64 facts or its E300/E309 refusal. Entries are moved only
+// when they were recorded by module `m` (the parse serial, which equals the
+// program index the pass uses: main 0, then imports in load order). The
+// declared-type table has no module field and merges homonyms (ambiguous = -1),
+// so its entry is copied to the new name rather than moved.
+pub fn ast_global_rename_in_module(old: Name, m: i64, new_name: Name) with Mut, Panic, Div {
+    let oh = ast_name_hash(old)
+    let nh = ast_name_hash(new_name)
+    var i: i64 = 0
+    while i < GLOBAL_VAR_INIT_COUNT {
+        if GLOBAL_VAR_INIT_HASHES[i as usize] == oh && GLOBAL_VAR_INIT_MODS[i as usize] == m { GLOBAL_VAR_INIT_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_DEFERRED_INIT_COUNT {
+        if GLOBAL_DEFERRED_INIT_HASHES[i as usize] == oh && GLOBAL_DEFERRED_INIT_MODS[i as usize] == m { GLOBAL_DEFERRED_INIT_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_DROP_COUNT {
+        if GLOBAL_DROP_HASH[i as usize] == oh && GLOBAL_DROP_MOD[i as usize] == m { GLOBAL_DROP_HASH[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_DEFERRED_BLOCK_COUNT {
+        if GLOBAL_DEFERRED_BLOCK_HASHES[i as usize] == oh && GLOBAL_DEFERRED_BLOCK_MODS[i as usize] == m { GLOBAL_DEFERRED_BLOCK_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_CONST_NAME_COUNT {
+        if GLOBAL_CONST_NAME_HASHES[i as usize] == oh && GLOBAL_CONST_NAME_MODS[i as usize] == m { GLOBAL_CONST_NAME_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_ANY_DECL_COUNT {
+        if GLOBAL_ANY_DECL_HASHES[i as usize] == oh && GLOBAL_ANY_DECL_MODS[i as usize] == m { GLOBAL_ANY_DECL_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_EXACT_F64_COUNT {
+        if GLOBAL_EXACT_F64_HASHES[i as usize] == oh && GLOBAL_EXACT_F64_MODS[i as usize] == m { GLOBAL_EXACT_F64_HASHES[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_INIT_OVF_COUNT {
+        if GLOBAL_INIT_OVF_HASH[i as usize] == oh && GLOBAL_INIT_OVF_MOD[i as usize] == m { GLOBAL_INIT_OVF_HASH[i as usize] = nh }
+        i = i + 1
+    }
+    i = 0
+    while i < GLOBAL_DECL_TYPE_COUNT {
+        if GLOBAL_DECL_TYPE_HASHES[i as usize] == oh {
+            if GLOBAL_DECL_TYPE_COUNT < 4096 {
+                GLOBAL_DECL_TYPE_HASHES[GLOBAL_DECL_TYPE_COUNT as usize] = nh
+                GLOBAL_DECL_TYPE_TYPES[GLOBAL_DECL_TYPE_COUNT as usize] = GLOBAL_DECL_TYPE_TYPES[i as usize]
+                GLOBAL_DECL_OPT_INNER[GLOBAL_DECL_TYPE_COUNT as usize] = GLOBAL_DECL_OPT_INNER[i as usize]
+                GLOBAL_DECL_TYPE_COUNT = GLOBAL_DECL_TYPE_COUNT + 1
+            } else {
+                GLOBAL_DECL_TYPE_OVERFLOW = 1
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+pub fn owl_intern(t: &!OwlTable, n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < (*t).name_count {
+        if name_eq((*t).names[i as usize], n) {
+            return i
+        }
+        i = i + 1
+    }
+    if (*t).name_count >= 96 {
+        (*t).overflow = true
+        return -1
+    }
+    let k = (*t).name_count
+    (*t).names[k as usize] = n
+    (*t).name_count = k + 1
+    k
+}
+
+pub fn owl_node(t: &!OwlTable, kind: i64, a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if (*t).ncount >= 512 {
+        (*t).overflow = true
+        return -1
+    }
+    let k = (*t).ncount
+    (*t).nkind[k as usize] = kind
+    (*t).na[k as usize] = a
+    (*t).nb[k as usize] = b
+    (*t).nnext[k as usize] = -1
+    (*t).ncount = k + 1
+    k
+}
+
+pub fn owl_link(t: &!OwlTable, prev: i64, next: i64) with Mut, Panic, Div {
+    if prev >= 0 && next >= 0 {
+        (*t).nnext[prev as usize] = next
+    }
+}
+
+pub fn owl_add_axiom(t: &!OwlTable, kind: i64, first: i64, pos: i64) with Mut, Panic, Div {
+    if (*t).acount >= 256 {
+        (*t).overflow = true
+        return
+    }
+    let k = (*t).acount
+    (*t).akind[k as usize] = kind
+    (*t).afirst[k as usize] = first
+    (*t).apos[k as usize] = pos
+    (*t).acount = k + 1
+}
+

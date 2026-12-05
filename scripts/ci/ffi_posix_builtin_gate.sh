@@ -126,6 +126,20 @@ KOUT="$("$TMPDIR/skg_refuse.elf" 2>&1)"; KRC=$?
   && pass "sed_ker_lz_gen(99) -> process_exit(1) (status 1, UNREACHABLE absent)" \
   || fail "sed_ker_lz_gen refuse (status=$KRC)"
 
+# bf_set_nrows outside [0, cap_rows] -> panic, status 1 (stdlib/data/bigframe.sio; n_rows was
+# a pub field any module could set past the allocation, PR #3787).
+for nv in neg over; do
+  rm -f "$TMPDIR/bf_nrows_$nv.elf"
+  if ! compile "$W/bigframe_set_nrows_$nv.sio" "$TMPDIR/bf_nrows_$nv.elf" >/dev/null 2>&1 || [[ ! -s "$TMPDIR/bf_nrows_$nv.elf" ]]; then
+    fail "bf_set_nrows $nv witness did not compile"; continue
+  fi
+  chmod +x "$TMPDIR/bf_nrows_$nv.elf"
+  NOUT="$("$TMPDIR/bf_nrows_$nv.elf" 2>&1)"; NRC=$?
+  { [[ "$NRC" -eq 1 ]] && echo "$NOUT" | grep -q "NROWS before" && ! echo "$NOUT" | grep -q "UNREACHABLE"; } \
+    && pass "bf_set_nrows($nv) -> panic (status 1, UNREACHABLE absent)" \
+    || fail "bf_set_nrows $nv refuse (status=$NRC)"
+done
+
 # system(): observable side effect (sentinel file) AND real wait status (768).
 rm -f "$TMPDIR/p0f_system_sentinel"
 SOUT="$(run "$W/wf_system.sio")"

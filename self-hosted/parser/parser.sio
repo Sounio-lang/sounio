@@ -6,6 +6,7 @@ use parser::ast::*
 use lexer::token::*
 use lexer::cursor::*
 use lexer::tables::{keyword_lookup}
+use lexer::span::{srcmap_current}
 
 // Token storage lives in the parallel scalar arrays below, outside Parser state.
 // (A `[Token; 2097152]` global, PARSER_TOKENS, used to sit here unread: nothing
@@ -311,6 +312,216 @@ pub fn parser_last_error_count() -> i64 {
     PARSER_LAST_ERROR_COUNT
 }
 
+// ADR-015 row 1: an integer literal that fits no integer type must be refused,
+// never silently wrapped. The lexer accumulates into i64 and has no notion of
+// width, so `99999999999999999999` became 7766279631452241919 and
+// `0x1FFFFFFFFFFFFFFFF` became -1 with rc=0 (probes int_huge / int_hex_over in
+// docs/audit/S01_LEXICAL_PROBES_2026-10-22). This is the width-independent half
+// of the ruling: a literal wider than 64 bits fits no type, so it is refused at
+// the token. The band (i64 MAX, u64 MAX] is deliberately NOT refused here — the
+// corpus uses it as a type-independent bit pattern (`0xBF31A9BDE18F45C7` in the
+// codegen emitters, 51 sites) and as annotated `u64` literals (6 sites), and
+// deciding it needs the declared type, which is the checker's half.
+//
+// Reads the token's own source bytes: the accumulated value is already wrapped
+// by the time the parser sees it, so only the spelling tells the truth.
+pub fn parser_span_int_literal_overflow(start: i64, end: i64) -> bool with Mut, Panic {
+    if end <= start + 1 { return false }
+    var base: i64 = 10
+    var digits_from = start
+    let b0 = cursor_source_byte(start)
+    let b1 = cursor_source_byte(start + 1)
+    if b0 == (48 as i8) {
+        if b1 == (120 as i8) || b1 == (88 as i8) { base = 16; digits_from = start + 2 }
+        else if b1 == (98 as i8) || b1 == (66 as i8) { base = 2; digits_from = start + 2 }
+        else if b1 == (111 as i8) || b1 == (79 as i8) { base = 8; digits_from = start + 2 }
+    }
+    // Count significant digits (separators and leading zeros carry no width),
+    // and remember where they start: the boundary tests below read at most 18
+    // digits at a time so no accumulation can wrap. No hand-copied ASCII table
+    // of 2^63 or 2^64 anywhere — a [i8; 20] of the latter silently drifted from
+    // the constant it claimed to encode and refused u64 MAX, and a 19-digit
+    // accumulator overflows i64 and came back negative, which made an earlier
+    // version accept 99999999999999999999.
+    var seen = false
+    var count: i64 = 0
+    var first_sig = digits_from   // position of the first significant digit
+    var i = digits_from
+    while i < end {
+        let c = cursor_source_byte(i)
+        if c == (95 as i8) {
+            i = i + 1
+            continue
+        }
+        // Hex digits are hex: the first version tested '0'..'9' for every base,
+        // so 0x1FFFFFFFFFFFFFFFF stopped at the first 'F' and counted one digit.
+        var d: i64 = 0
+        var is_digit = true
+        if c >= (48 as i8) && c <= (57 as i8) { d = (c - (48 as i8)) as i64 }
+        else if base == 16 && c >= (97 as i8) && c <= (102 as i8) { d = (c - (87 as i8)) as i64 }
+        else if base == 16 && c >= (65 as i8) && c <= (70 as i8) { d = (c - (55 as i8)) as i64 }
+        else { is_digit = false }
+        if !is_digit { break }   // a suffix (`5u8`) ends the number
+        if !seen {
+            if d == 0 {
+                i = i + 1
+                continue
+            }
+            seen = true
+            first_sig = i
+        }
+        count = count + 1
+        i = i + 1
+    }
+    if !seen { return false }
+    // Hex and binary decide on digit count alone: 16 hex digits and 64 binary
+    // digits are exactly u64 MAX. Octal does not: 64 bits is 21 digits and one
+    // more bit, so a 22-digit octal literal fits only when it leads with 1
+    // (0o1777777777777777777777 is u64 MAX; 0o2000000000000000000000 is 2^65).
+    if base == 16 { return count > 16 }
+    if base == 2 { return count > 64 }
+    if base == 8 {
+        if count > 22 { return true }
+        if count < 22 { return false }
+        return cursor_source_byte(first_sig) > (49 as i8)
+    }
+    if count > 20 { return true }
+    if count < 19 { return false }
+    // (19 and 20 significant digits are the only bands where the width alone
+    // cannot decide: i64 MAX is 19 digits and u64 MAX is 20.)
+    // Decimal, 19 or 20 significant digits. Accumulating 19 digits in i64 is NOT
+    // safe — 9999999999999999999 exceeds i64 MAX and wraps negative, which made
+    // an earlier version of this test accept 99999999999999999999. So: the first
+    // significant digit branches, the next 18 are accumulated (always < 10^18,
+    // exact), and any digit past the 19th is read separately. 1844674407370955161
+    // is 2^64/10 and 922337203685477580 is 2^63/10, both exactly 18 digits.
+    // value = first digit * 10^k + the rest. Comparing the whole run at once
+    // would need 19 or 20 digits in an i64, which overflows; split this way each
+    // part stays below 2^63 and every comparison is exact.
+    // Both remaining cases split the value as <two digits> * 10^18 + <18 digits>,
+    // because 18 digits never overflow i64 (999999999999999999 < 2^63-1) while 19
+    // of them can: 19999999999999999999 was the case an earlier cut of this test
+    // accumulated straight past i64 MIN.
+    let d0 = cursor_source_byte(first_sig)
+    var i2 = first_sig + 1
+    var d1 = d0
+    var skip = true
+    while i2 < end && skip {          // `_` inside the literal is not a digit
+        let c1 = cursor_source_byte(i2)
+        if c1 == (95 as i8) { i2 = i2 + 1; continue }
+        d1 = c1
+        skip = false
+    }
+    i2 = i2 + 1
+    var acc: i64 = 0
+    var got: i64 = 0
+    while i2 < end && got < 18 {
+        let cc = cursor_source_byte(i2)
+        if cc == (95 as i8) { i2 = i2 + 1; continue }
+        if cc < (48 as i8) || cc > (57 as i8) { break }
+        acc = acc * 10 + ((cc - (48 as i8)) as i64)
+        got = got + 1
+        i2 = i2 + 1
+    }
+    let lead2 = ((d0 - (48 as i8)) as i64) * 10 + ((d1 - (48 as i8)) as i64)
+    if count == 20 {
+        // 2^64 = 18 * 10^18 + 446744073709551616.
+        if lead2 > 18 { return true }
+        if lead2 < 18 { return false }
+        return acc >= 446744073709551616
+    }
+    // 19 digits. 2^63 = 92 * 10^18 + 23372036854775808, and i64 MAX is one
+    // below. 2^63 is still inside the documented u64 band; the parser's job here
+    // is only width, not signedness. Let the checker decide how a value in
+    // (i64 MAX, u64 MAX] is used.
+    if lead2 != 92 { return false }
+    if acc != 23372036854775808 { return false }
+    false
+}
+
+// ADR-015 row 6: extracts numeric type suffix (e.g. "u8", "i32", "f64") from the token's span.
+// Returns an empty Name if the literal has no suffix.
+pub fn parse_suffix_name_from_source(start: i64, end: i64) -> Name with Mut, Panic {
+    var name = Name { buf: [0; 384], len: 0 }
+    if end <= start + 1 { return name }
+    let l = end - start
+    if l >= 4 {
+        let b0 = cursor_source_byte(end - 4)
+        let b1 = cursor_source_byte(end - 3)
+        let b2 = cursor_source_byte(end - 2)
+        let b3 = cursor_source_byte(end - 1)
+        if b0 == (102 as i8) && b1 == (49 as i8) && b2 == (50 as i8) && b3 == (56 as i8) {  // f128
+            name.buf[0] = b0; name.buf[1] = b1; name.buf[2] = b2; name.buf[3] = b3; name.len = 4
+            return name
+        }
+        if b0 == (102 as i8) && b1 == (50 as i8) && b2 == (53 as i8) && b3 == (54 as i8) {  // f256
+            name.buf[0] = b0; name.buf[1] = b1; name.buf[2] = b2; name.buf[3] = b3; name.len = 4
+            return name
+        }
+    }
+    if l >= 3 {
+        let b0 = cursor_source_byte(end - 3)
+        let b1 = cursor_source_byte(end - 2)
+        let b2 = cursor_source_byte(end - 1)
+        if (b0 == (117 as i8) || b0 == (105 as i8)) && ((b1 == (49 as i8) && b2 == (54 as i8)) || (b1 == (51 as i8) && b2 == (50 as i8)) || (b1 == (54 as i8) && b2 == (52 as i8))) {
+            // u16, u32, u64, i16, i32, i64
+            name.buf[0] = b0; name.buf[1] = b1; name.buf[2] = b2; name.len = 3
+            return name
+        }
+        if b0 == (102 as i8) && ((b1 == (51 as i8) && b2 == (50 as i8)) || (b1 == (54 as i8) && b2 == (52 as i8))) {
+            // f32, f64
+            name.buf[0] = b0; name.buf[1] = b1; name.buf[2] = b2; name.len = 3
+            return name
+        }
+    }
+    if l >= 2 {
+        let b0 = cursor_source_byte(end - 2)
+        let b1 = cursor_source_byte(end - 1)
+        if (b0 == (117 as i8) || b0 == (105 as i8)) && b1 == (56 as i8) {
+            // u8, i8
+            name.buf[0] = b0; name.buf[1] = b1; name.len = 2
+            return name
+        }
+    }
+    name
+}
+
+// Is the byte before `start` a minus acting as a prefix operator on this
+// literal? A `-` is binary subtraction when the token before it can already end
+// a value (`x - 1`, `f() - 1`, `a[0] - 1`), and prefix otherwise (`-1`, `f(-1)`,
+// `(-1)`, `x == -1`). Read from the source rather than from a token-kind list so
+// the test cannot go stale when the lexer's kind numbers move.
+fn parser_prefix_minus_before(start: i64) -> bool with Mut, Panic {
+    var i = start - 1
+    while i >= 0 {
+        let c = cursor_source_byte(i)
+        if c == (32 as i8) || c == (9 as i8) || c == (10 as i8) || c == (13 as i8) {
+            i = i - 1
+            continue
+        }
+        if c != (45 as i8) { return false }
+        break
+    }
+    if i < 0 { return false }
+    i = i - 1
+    while i >= 0 {
+        let c2 = cursor_source_byte(i)
+        if c2 == (32 as i8) || c2 == (9 as i8) || c2 == (10 as i8) || c2 == (13 as i8) {
+            i = i - 1
+            continue
+        }
+        break
+    }
+    if i < 0 { return true }
+    let before = cursor_source_byte(i)
+    let ends_value = (before >= (48 as i8) && before <= (57 as i8)) ||
+        (before >= (65 as i8) && before <= (90 as i8)) ||
+        (before >= (97 as i8) && before <= (122 as i8)) || before == (95 as i8) ||
+        before == (41 as i8) || before == (93 as i8)
+    !ends_value
+}
+
+
 pub fn parser_reset_truncated_literals() with Mut {
     PARSER_TRUNCATED_LITERALS = 0
     PARSER_TRUNCATED_FIRST_LINE = 0
@@ -522,6 +733,39 @@ pub fn parser_report_expected_expression(pos: i64, error_count: i64) with Mut, I
         return
     }
     print("parse error: expected expression at line ")
+    if pos >= 0 && pos < 2097152 {
+        print_int(PT_LINE[pos as usize])
+        print(":")
+        print_int(PT_COL[pos as usize])
+        print(": found ")
+        print(tk_display_name(pt_read_kind(pos)))
+        print("\n")
+    } else {
+        print("unknown\n")
+    }
+}
+
+// A malformed `decide` block names what it needs next.
+pub fn parser_report_decide_expected(pos: i64, what: string) with Mut, IO, Panic, Div {
+    print("parse error: `decide` needs ")
+    print(what)
+    print(" at line ")
+    if pos >= 0 && pos < 2097152 {
+        print_int(PT_LINE[pos as usize])
+        print(":")
+        print_int(PT_COL[pos as usize])
+        print(": found ")
+        print(tk_display_name(pt_read_kind(pos)))
+        print("\n")
+    } else {
+        print("unknown\n")
+    }
+}
+
+pub fn parser_report_owl(pos: i64, what: string) with Mut, IO, Panic, Div {
+    print("parse error: OWL 2 EL axiom: ")
+    print(what)
+    print(" at line ")
     if pos >= 0 && pos < 2097152 {
         print_int(PT_LINE[pos as usize])
         print(":")
@@ -2243,7 +2487,7 @@ impl Parser {
     fn current_span(self: Parser) -> Span with Panic, Div {
         if self.pos < self.token_count {
             Span::new(
-                0,
+                srcmap_current() as i32,
                 PT_START[self.pos as usize],
                 PT_END[self.pos as usize]
             )
@@ -2267,9 +2511,9 @@ impl Parser {
     // main.sio. Token tables are already live at that point.
     fn span_from_off(self: Parser, start_off: i64) -> Span with Panic, Div {
         if self.pos < self.token_count {
-            Span::new(0, start_off, PT_END[self.pos as usize])
+            Span::new(srcmap_current() as i32, start_off, PT_END[self.pos as usize])
         } else {
-            Span::new(0, start_off, start_off)
+            Span::new(srcmap_current() as i32, start_off, start_off)
         }
     }
 
@@ -2332,6 +2576,13 @@ impl Parser {
     fn at_expr_start(self: Parser) -> bool with Mut, Panic, Div {
         let k = self.peek()
         k == TokenKind::IntLit
+            // Hex, binary and octal integers are their own token kinds, and the
+            // primary parser accepts all three. Missing here, `return 0x10`
+            // parsed as a bare return followed by a dropped statement `0x10`,
+            // and the checker reported "expected i64, found ()" at `return`.
+            || k == TokenKind::HexLit
+            || k == TokenKind::BinLit
+            || k == TokenKind::OctLit
             || k == TokenKind::FloatLit
             || k == TokenKind::StringLit
             || k == TokenKind::CharLit
@@ -2434,6 +2685,8 @@ pub fn error_expr(span: Span) -> Expr {
         fields: None,
         cast_type: None,
         handler_block: None,
+        handler_clauses: None,
+        op_name: empty_name(),
         closure_params: None,
         closure_return: None,
         closure_effects: None,
@@ -2464,10 +2717,28 @@ pub fn mk_expr(kind: ExprKind, span: Span) -> Expr {
         fields: None,
         cast_type: None,
         handler_block: None,
+        handler_clauses: None,
+        op_name: empty_name(),
         closure_params: None,
         closure_return: None,
         closure_effects: None,
         closure_body: None,
         type_args: None,
     }
+}
+
+// Read-only views of the token arrays, for tools that print tokens (--emit-docs).
+pub fn parser_pt_start(i: i64) -> i64 {
+    if i >= 0 && i < 2097152 { return PT_START[i as usize] }
+    return 0 - 1
+}
+
+pub fn parser_pt_end(i: i64) -> i64 {
+    if i >= 0 && i < 2097152 { return PT_END[i as usize] }
+    return 0 - 1
+}
+
+pub fn parser_pt_line(i: i64) -> i64 {
+    if i >= 0 && i < 2097152 { return PT_LINE[i as usize] }
+    return 0 - 1
 }

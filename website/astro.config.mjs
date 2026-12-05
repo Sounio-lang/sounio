@@ -9,6 +9,11 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import githubDarkTheme from '@shikijs/themes/github-dark';
 import { HREFLANG, isIndexableSitemapUrl, sitemapLinks } from './src/lib/seo-locales.mjs';
+import { assertFullGitHistory, lastmodForUrl, omitLastmodWhenMissing } from './src/lib/sitemap-lastmod.mjs';
+
+// Before pages or the sitemap integration run. The integration swallows
+// serialize() errors, so a shallow Actions checkout has to fail here.
+assertFullGitHistory();
 import { rehypeDemoteH1 } from './src/lib/rehype-demote-h1.mjs';
 
 // Real Shiki grammar for Sounio (`sio` code fences). Previously ```sio blocks
@@ -55,9 +60,10 @@ const sounioSiteTheme = {
 export default defineConfig({
   site: 'https://www.souniolang.org',
   // Directory URLs are the indexable form. Vercel mirrors this in vercel.json
-  // (docs redirects first, then the same trailing-slash routes `trailingSlash:
-  // true` would emit). A bare `trailingSlash: true` runs before user redirects
-  // and would turn /docs into /docs/ instead of /learn/.
+  // (docs redirects first, then /sitemap.xml → /sitemap-index.xml, then the
+  // same trailing-slash routes `trailingSlash: true` would emit). A bare
+  // `trailingSlash: true` runs before user redirects and would turn /docs
+  // into /docs/ instead of /learn/.
   trailingSlash: 'always',
 
   integrations: [
@@ -65,7 +71,16 @@ export default defineConfig({
     sitemap({
       filter: (page) => isIndexableSitemapUrl(page),
       serialize(item) {
-        return { ...item, links: sitemapLinks(item.url) };
+        const lastmod = lastmodForUrl(item.url);
+        if (!lastmod) {
+          // A full history with no content date and no commit day is a bug.
+          // A shallow checkout outside Actions has already ignored git dates.
+          if (!omitLastmodWhenMissing()) throw new Error(`sitemap lastmod missing for ${item.url}`);
+          const rest = { ...item, links: sitemapLinks(item.url) };
+          delete rest.lastmod;
+          return rest;
+        }
+        return { ...item, lastmod, links: sitemapLinks(item.url) };
       },
       i18n: {
         defaultLocale: 'en',

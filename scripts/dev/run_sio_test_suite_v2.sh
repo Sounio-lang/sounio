@@ -42,6 +42,16 @@
 #   bash scripts/dev/run_sio_test_suite_v2.sh --filter-exact BASENAME [--verbose] [--format junit] [--jobs N]
 #   bash scripts/dev/run_sio_test_suite_v2.sh [--filter PATTERN] --list-tests
 #   bash scripts/dev/run_sio_test_suite_v2.sh --test-list FILE [--verbose] [--format junit] [--jobs N]
+#
+# Environment:
+#   SOUNIO_TEST_TARGET=<triple>  cross-compile target forwarded to the compiler,
+#     e.g. aarch64-macos for running the suite on a Mac with a multi-target
+#     Madaros (the raw positional interface ignores --target; the wrapper
+#     switches to the `build` verb and ad-hoc signs Mach-O outputs on Darwin).
+#     Unset keeps the historical default-target behavior.
+#   SOUNIO_TEST_SOUC_BIN=<path>  override the compiler binary (a raw ELF is
+#     routed through scripts/ci/souc-native-wrapper.sh).
+#   SOUNIO_STDLIB_PATH=<dir>     forwarded to the compiler.
 
 set -uo pipefail
 
@@ -52,6 +62,18 @@ else
     ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 fi
 cd "$ROOT_DIR"
+
+# Cross-compile target knob (lie01d harness acceptance). SOUNIO_TEST_TARGET
+# (e.g. aarch64-macos) is forwarded to the compiler wrapper, which switches
+# to the `build` verb (the raw positional interface ignores --target) and
+# ad-hoc signs Mach-O outputs on Darwin. Fail fast on a malformed value: a
+# typo here would silently build for the wrong architecture.
+if [[ -n "${SOUNIO_TEST_TARGET:-}" ]]; then
+  case "$SOUNIO_TEST_TARGET" in
+    *-*) export SOUNIO_TEST_TARGET ;;
+    *) echo "error: SOUNIO_TEST_TARGET must be a target triple (e.g. aarch64-macos), got '$SOUNIO_TEST_TARGET'" >&2; exit 2 ;;
+  esac
+fi
 
 # Harness-local override. SOUNIO_TEST_SOUC_BIN may point at one of two
 # distinct interfaces:
@@ -104,16 +126,96 @@ sounio_require_souc
 _sounio_engine_md5() {
     if [[ -r "$1" ]]; then md5sum "$1" 2>/dev/null | cut -c1-8; else echo "absent"; fi
 }
-SOUNIO_ENGINE_KIND="madaros"
-SOUNIO_ENGINE_ELF="$ROOT_DIR/artifacts/self-hosted/madaros"
-if [[ "${SOUNIO_SOUC_ENGINE:-}" == "lean_single" ]] || [[ ! -x "$ROOT_DIR/artifacts/self-hosted/madaros" ]]; then
-    SOUNIO_ENGINE_KIND="lean_single"
-    SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
-fi
+# Resolve the engine the way the dispatcher actually will, not by inference
+# from one path. With no override, $SOUC_BIN is bin/souc, whose default engine
+# is Madaros whenever a Madaros ELF resolves -- the committed prebuilt
+# bin/madaros-linux-x86_64 included (bin/souc auto-materializes it from the
+# tracked .gz) -- and which falls back to lean_single only when none resolves.
+# The previous heuristic reported lean_single whenever artifacts/self-hosted/
+# madaros was absent, so a run the committed Madaros prebuilt produced was
+# bannered "engine=lean_single elf=bin/souc-lean-single-x86_64", md5 of a
+# compiler that ran nothing. Measured 2026-10-29 on main 439b42c5: prebuilt
+# materialized, no env set, no artifacts build -- the banner named lean_single
+# (md5 2640b5b1) while every test executed on Madaros v0.80.0.
 if [[ -n "${SOUNIO_TEST_SOUC_BIN:-}" ]]; then
     SOUNIO_ENGINE_KIND="explicit"
     SOUNIO_ENGINE_ELF="$SOUNIO_TEST_SOUC_BIN"
+elif [[ -n "${SOUNIO_SOUC_BIN:-}" && -x "${SOUNIO_SOUC_BIN}" \
+       && "$(head -c 2 "${SOUNIO_SOUC_BIN}" 2>/dev/null)" != '#!' ]]; then
+    # bin/souc execs an explicit ELF override directly (raw lean_single CLI).
+    SOUNIO_ENGINE_KIND="explicit"
+    SOUNIO_ENGINE_ELF="$SOUNIO_SOUC_BIN"
+elif [[ "${SOUNIO_SOUC_ENGINE:-}" == "lean_single" \
+        || "${SOUNIO_SOUC_ENGINE:-}" == "lean-single" \
+        || "${SOUNIO_SOUC_ENGINE:-}" == "leansingle" ]]; then
+    # bin/souc's forced-legacy case accepts all three spellings
+    # (lean_single|lean-single|leansingle). Matching only the first here
+    # banners Madaros for a run that executes lean_single -- and bypasses the
+    # lean_single staleness refusal below.
+    SOUNIO_ENGINE_KIND="lean_single"
+    SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
+    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
+else
+    # Mirror bin/souc's Madaros resolution order: MADAROS_RAW_BIN,
+    # SOUNIO_MADAROS_BIN, host raw, the local artifacts build, then the
+    # committed prebuilt. And, like bin/souc, attempt materialization of the
+    # committed prebuilt BEFORE selecting, not only when nothing else
+    # resolves: a checkout can refresh the tracked .gz/.sha256 while leaving
+    # an older materialized ELF beside them, and bin/souc replaces that ELF
+    # before dispatch. Selecting it here without materializing would hash the
+    # compiler that is about to be replaced, not the one that runs. (The
+    # materializer is a no-op when this tree has no compressed prebuilt.)
+    _engine_banner_madaros=""
+    source "$ROOT_DIR/scripts/lib/resolve_madaros.sh"
+    if [[ -f "$ROOT_DIR/scripts/lib/materialize_madaros_prebuilt.sh" ]]; then
+        # This script sets -uo pipefail, not -e: propagate a materialization
+        # failure explicitly. bin/souc tolerates it only when a higher-
+        # priority override resolves (that run never uses the prebuilt ELF);
+        # with none, bin/souc stops before dispatch -- it means to exit with
+        # the materializer's rc, though today the negated test in
+        # `if ! bash ...; then _mat_rc=$?` turns that into exit 0 (measured
+        # 2026-10-30). Exiting here matches that intent; continuing would
+        # select the missing path and banner engine=madaros md5=absent for a
+        # run that cannot start.
+        _engine_banner_mat_rc=0
+        bash "$ROOT_DIR/scripts/lib/materialize_madaros_prebuilt.sh" || _engine_banner_mat_rc=$?
+        if [[ "$_engine_banner_mat_rc" -ne 0 ]]; then
+            _engine_banner_override=""
+            for _engine_banner_cand in "${MADAROS_RAW_BIN:-}" "${SOUNIO_MADAROS_BIN:-}" \
+                    "$(sounio_madaros_host_raw || true)" \
+                    "$ROOT_DIR/artifacts/self-hosted/madaros"; do
+                if [[ -n "$_engine_banner_cand" && -x "$_engine_banner_cand" \
+                      && "$(head -c 2 "$_engine_banner_cand" 2>/dev/null)" != '#!' ]]; then
+                    _engine_banner_override="$_engine_banner_cand"
+                    break
+                fi
+            done
+            if [[ -z "$_engine_banner_override" ]]; then
+                echo "harness: committed Madaros prebuilt failed to materialize (rc=$_engine_banner_mat_rc)" >&2
+                echo "         and no higher-priority Madaros override resolves; bin/souc would exit the same way." >&2
+                exit "$_engine_banner_mat_rc"
+            fi
+        fi
+    fi
+    for _engine_banner_cand in "${MADAROS_RAW_BIN:-}" "${SOUNIO_MADAROS_BIN:-}" \
+            "$(sounio_madaros_host_raw || true)" \
+            "$ROOT_DIR/artifacts/self-hosted/madaros" \
+            "$ROOT_DIR/bin/madaros-linux-x86_64"; do
+        if [[ -n "$_engine_banner_cand" && -x "$_engine_banner_cand" \
+              && "$(head -c 2 "$_engine_banner_cand" 2>/dev/null)" != '#!' ]]; then
+            _engine_banner_madaros="$_engine_banner_cand"
+            break
+        fi
+    done
+    if [[ -n "$_engine_banner_madaros" ]]; then
+        SOUNIO_ENGINE_KIND="madaros"
+        SOUNIO_ENGINE_ELF="$_engine_banner_madaros"
+    else
+        SOUNIO_ENGINE_KIND="lean_single"
+        SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
+        [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
+    fi
+    unset _engine_banner_madaros _engine_banner_cand _engine_banner_mat_rc _engine_banner_override
 fi
 
 # Refuse to guess: a newer local build of the engine that is NOT the one about
@@ -392,6 +494,28 @@ test_matches_filter() {
             return 2
             ;;
     esac
+}
+
+# Does a manifest pin (path|reason) cover this failure?
+#   known_failure_reason_matches <reason> <test_output> <first_diag>
+# A reason that starts with "error" pins a diagnostic. It must occur in the
+# first `^error` line the compiler printed, and must not end in the middle of a
+# number there: a pin "at lib.sio:61" does not match "at lib.sio:614". Matching
+# it anywhere in test_output let the 160-character tail of a run failure keep
+# the old diagnostic while a new, earlier error came first, so a regression
+# read as the known failure. Any other reason (a timeout, a program's own
+# output marker) is still looked for in the whole test_output.
+known_failure_reason_matches() {
+    local reason="$1" out="$2" diag="$3"
+    if [[ "$reason" == error* ]]; then
+        local rest="$diag"
+        while [[ "$rest" == *"$reason"* ]]; do
+            rest="${rest#*"$reason"}"
+            [[ "$rest" =~ ^[0-9] ]] || return 0
+        done
+        return 1
+    fi
+    grep -qF -- "$reason" <<<"$out"
 }
 
 # Function to run a single test
@@ -678,10 +802,23 @@ _run_test_case() {
         fi
     done < "$file"
     
+    # Keep byte-frozen historical sources intact while declaring their bounded
+    # execution budget. A malformed sidecar is a failure, never a skip.
+    if [[ -f "${file}.timeout" ]]; then
+        local configured_timeout
+        configured_timeout=$(cat "${file}.timeout")
+        if [[ ! "$configured_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || (( configured_timeout > 3600 )); then
+            echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"output\":\"invalid timeout sidecar (expected 1..3600 seconds)\",\"idx\":$idx}" > "$output_file"
+            return
+        fi
+        timeout_val="$configured_timeout"
+    fi
+
     # Execute test
     local output=""
     local exit_code=0
     local test_output=""
+    local first_diag=""
     local start_time end_time
     
     start_time=$(date +%s)
@@ -694,9 +831,21 @@ _run_test_case() {
                 test_output="check timed out after ${timeout_val}s"
             elif [[ $exit_code -ne 0 ]]; then
                 test_output="check exited $exit_code"
+                # Keep the first diagnostic line too (bounded): "check exited 1"
+                # alone let a manifest pin accept ANY rc=1 refusal, not the one
+                # it was audited for.
+                first_diag="$(grep -m1 -E "^error" <<<"$output" || true)"
+                if [[ -n "$first_diag" ]]; then
+                    test_output="$test_output | ${first_diag:0:200}"
+                fi
             fi
         else
-            output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" 2>&1) || exit_code=$?
+            local run_args=()
+            if [[ -f "${file}.args" ]]; then
+                mapfile -t run_args < "${file}.args"
+                run_args=(-- "${run_args[@]}")
+            fi
+            output=$(timeout "$timeout_val" "$SOUC_BIN" run "$file" "${run_args[@]}" 2>&1) || exit_code=$?
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="run timed out after ${timeout_val}s"
@@ -711,6 +860,12 @@ _run_test_case() {
                     snippet="$raw"
                 fi
                 test_output="run exited $exit_code"
+                # First diagnostic line (bounded), as for check-only above: the
+                # 160-character tail can end on a later error or a warning.
+                first_diag="$(grep -m1 -E "^error" <<<"$output" || true)"
+                if [[ -n "$first_diag" ]]; then
+                    test_output="$test_output | ${first_diag:0:200}"
+                fi
                 if [[ -n "$snippet" ]]; then
                     test_output="$test_output | $snippet"
                 fi
@@ -751,7 +906,7 @@ _run_test_case() {
         local tmp_out
         local compile_exit_code=0
         local check_error_patterns=false
-        tmp_out="$(mktemp /tmp/sounio-cf-XXXXXX.elf)"
+        tmp_out="$(mktemp "$TEST_TMP/sounio-cf-XXXXXX")"
         output=$(timeout "$timeout_val" "$SOUC_BIN" compile "$file" -o "$tmp_out" 2>&1) || compile_exit_code=$?
         raw_exit=$compile_exit_code
         rm -f "$tmp_out"
@@ -842,7 +997,7 @@ _run_test_case() {
     # so unmatched entries fall straight through to the ordinary fail path.
     if $is_known_failure && [[ $exit_code -ne 0 ]]; then
         expected_reason="${KNOWN_FAILURE_REASON_MAP[$rel_file]:-}"
-        if [[ -n "$expected_reason" ]] && ! grep -qF -- "$expected_reason" <<<"$test_output"; then
+        if [[ -n "$expected_reason" ]] && ! known_failure_reason_matches "$expected_reason" "$test_output" "$first_diag"; then
             is_known_failure=false
             test_output="known-failure reason mismatch: expected '$expected_reason', got: $test_output"
         fi
@@ -973,7 +1128,7 @@ else
     for f in "$ROOT_DIR"/tests/compile-fail/*.sio; do
         [[ -f "$f" ]] && TEST_FILES+=("$f")
     done
-    for f in "$ROOT_DIR"/tests/ui/type/*.sio "$ROOT_DIR"/tests/ui/effect/*.sio "$ROOT_DIR"/tests/ui/ownership/*.sio "$ROOT_DIR"/tests/ui/resolve/*.sio "$ROOT_DIR"/tests/ui/pattern/*.sio; do
+    for f in "$ROOT_DIR"/tests/ui/type/*.sio "$ROOT_DIR"/tests/ui/effect/*.sio "$ROOT_DIR"/tests/ui/ownership/*.sio "$ROOT_DIR"/tests/ui/resolve/*.sio "$ROOT_DIR"/tests/ui/module/*.sio "$ROOT_DIR"/tests/ui/pattern/*.sio; do
         [[ -f "$f" ]] && TEST_FILES+=("$f")
     done
     for f in "$ROOT_DIR"/tests/stdlib/*/test_*.sio; do

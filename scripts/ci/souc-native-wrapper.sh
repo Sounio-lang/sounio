@@ -10,7 +10,7 @@
 # `scripts/ci/*.sh` invoke a higher-level subcommand interface:
 #
 #   <souc> check <file>             typecheck only, no execute
-#   <souc> run   <file>             typecheck + compile + execute
+#   <souc> run   <file> [--] [args...]   typecheck + compile + execute
 #   <souc> compile <file> -o <out>  typecheck + compile to <out>
 #   <souc> info                     print this wrapper's resolution path
 #   <souc> <file> <out>             raw positional passthrough
@@ -97,6 +97,12 @@ fi
 # harness invoke the raw ELF directly through it, bypassing bin/madaros
 # entirely.
 MADAROS_STACK_KB="${MADAROS_STACK_KB:-524288}"
+# SIO-573: export the reservation so the raw compiler can size its
+# expression-nesting depth budget from it (see bin/madaros).
+export MADAROS_STACK_KB
+# SIO-568: report the host OS so the raw ELF can self-elevate its stack
+# address-space limit on Linux when invoked directly.
+export SOUNIO_HOST_OS="$(uname -s)"
 if [[ "$MADAROS_STACK_KB" == "0" ]]; then
   ulimit -s unlimited 2>/dev/null || true
 else
@@ -145,7 +151,7 @@ souc-native-wrapper.sh — subcommand wrapper around $RAW_SOUC
 
 Usage:
   $(basename "$0") check <file.sio>             typecheck only
-  $(basename "$0") run   <file.sio>             compile + execute
+  $(basename "$0") run   <file.sio> [--] [args...]   compile + execute
   $(basename "$0") compile <file.sio> -o <out>  compile to <out>
   $(basename "$0") info                          print resolution path
   $(basename "$0") <file.sio> <out>              raw positional passthrough
@@ -154,6 +160,12 @@ Environment:
   SOUNIO_STDLIB_PATH=<dir>   forwarded to raw ELF
   SOUNIO_SOUC_BIN=<path>     override raw ELF
   SOUC_NATIVE_BIN=<path>     override raw ELF (alias)
+  SOUNIO_TEST_TARGET=<triple>
+                         e.g. aarch64-macos: compile via the `build` verb
+                         with --target (the raw positional interface
+                         ignores --target); Mach-O outputs on Darwin are
+                         ad-hoc signed so they execute without a prior
+                         codesign step
 USAGE
 }
 
@@ -178,10 +190,22 @@ souc_compile() {
   local out="$2"
   local log
   if [[ "$RAW_MODE" == "modular" ]]; then
-    log="$("$RAW_SOUC" "$src" -o "$out" 2>&1)" || true
+    # SOUNIO_TEST_TARGET (e.g. aarch64-macos): the raw positional interface
+    # ignores --target, so a set target switches to the `build` verb, which
+    # honors it. Unset target keeps the historical positional invocation.
+    if [[ -n "${SOUNIO_TEST_TARGET:-}" ]]; then
+      log="$("$RAW_SOUC" build "$src" --target "$SOUNIO_TEST_TARGET" -o "$out" 2>&1)" || true
+    else
+      log="$("$RAW_SOUC" "$src" -o "$out" 2>&1)" || true
+    fi
     if [[ ! -s "$out" ]]; then
       printf '%s\ntypecheck: failed\n' "$log"
       return 1
+    fi
+    # Ad-hoc sign Mach-O outputs on Darwin so the harness (and `run` below)
+    # can execute them without a prior codesign step.
+    if [[ "$(uname -s)" == "Darwin" ]] && file "$out" 2>/dev/null | grep -q 'Mach-O'; then
+      codesign -s - -f "$out" 2>/dev/null || true
     fi
     printf '%s' "$log"
     return 0
@@ -212,39 +236,46 @@ case "${1:-}" in
       set -e
       exit "$rc"
     fi
-    tmp="$(mktemp /tmp/sounio-check-XXXXXX.elf)"
-    trap 'rm -f "$tmp"' EXIT
+    # Private temp dir per invocation: a fixed mktemp template in shared /tmp
+    # collides under parallel harness jobs (leftover files from killed runs
+    # exhaust mktemp's namespace). Same below in `run`.
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/sounio-check.XXXXXX")"
+    tmp="$tmpdir/out.elf"
+    trap 'rm -rf "$tmpdir"' EXIT
     souc_compile "$1" "$tmp"
     rc=$?
-    rm -f "$tmp"
+    rm -rf "$tmpdir"
     trap - EXIT
     exit "$rc"
     ;;
 
   run)
     shift
-    if [[ $# -ne 1 ]]; then
-      echo "error: run takes exactly 1 argument (file.sio)" >&2
+    if [[ $# -lt 1 ]]; then
+      echo "error: run requires a source file followed by optional program arguments" >&2
       usage >&2
       exit 2
     fi
-    tmp="$(mktemp /tmp/sounio-run-XXXXXX.elf)"
-    trap 'rm -f "$tmp"' EXIT
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/sounio-run.XXXXXX")"
+    tmp="$tmpdir/out.elf"
+    trap 'rm -rf "$tmpdir"' EXIT
     set +e
     souc_compile "$1" "$tmp"
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
-      rm -f "$tmp"
+      rm -rf "$tmpdir"
       trap - EXIT
       exit "$rc"
     fi
     chmod +x "$tmp"
     set +e
-    "$tmp"
+    shift
+    if [[ "${1:-}" == -- ]]; then shift; fi
+    "$tmp" "$@"
     rc=$?
     set -e
-    rm -f "$tmp"
+    rm -rf "$tmpdir"
     trap - EXIT
     exit "$rc"
     ;;

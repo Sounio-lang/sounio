@@ -24,10 +24,72 @@ expect "$docs" docs true
 expect "$docs" compiler false
 expect "$docs" lean false
 
+# llms.txt is model context, the same class as the README. Leaving it
+# unrecognized used to mark `full`, and the changelog gate then demanded a
+# fragment for a docs-only edit.
+llms_only="$(classify_pr llms.txt)"
+expect "$llms_only" docs true
+expect "$llms_only" website false
+expect "$llms_only" compiler false
+expect "$llms_only" full false
+llms_with_site="$(classify_pr llms.txt README.md .github/copilot-instructions.md website/src/pages/about/index.astro)"
+expect "$llms_with_site" docs true
+expect "$llms_with_site" website true
+expect "$llms_with_site" compiler false
+expect "$llms_with_site" full false
+
 lean="$(classify_pr formal/lean4/SounioGradedModal.lean)"
 expect "$lean" lean true
+expect "$lean" bootstrap false
+
+# The Det.Binary32 silicon driver lives under tests/ but is run by the Lean Proofs job.
+b32="$(classify_pr tests/oracles/binary32_det/x86_ftz_daz_vectors.cpp)"
+expect "$b32" lean true
+expect "$b32" full false
+b32gate="$(classify_pr scripts/ci/binary32_det_silicon_gate.sh)"
+expect "$b32gate" lean true
+expect "$b32gate" full false
+
+# The gfx1201 encoder gate needs the Madaros prebuilt: Native Linux Regressions (compiler, tests).
+gfx="$(classify_pr scripts/ci/gfx1201_encoder_gate.sh tests/oracles/gfx1201/corpus.tsv)"
+expect "$gfx" compiler true
+expect "$gfx" tests true
+expect "$gfx" full false
+
+# The bootstrap Lean model and the Sporos semantics are Bootstrap Proofs only; the rest of
+# formal/ is Lean Proofs only; the package files and the toolchain select both.
+boot_lean="$(classify_pr formal/Bootstrap/X86Vm.lean formal/Sporos/DagRun.lean formal/Bootstrap/AxiomReport.lean)"
+expect "$boot_lean" bootstrap true
+expect "$boot_lean" lean false
+expect "$boot_lean" full false
+formal_top="$(classify_pr formal/ElfLinker.lean formal/AxiomReport.lean)"
+expect "$formal_top" lean true
+expect "$formal_top" bootstrap false
+for shared in formal/lakefile.lean formal/lean-toolchain scripts/ci/lean_axiom_report.sh; do
+  both="$(classify_pr "$shared")"
+  expect "$both" lean true
+  expect "$both" bootstrap true
+done
 expect "$lean" math true
 expect "$lean" compiler false
+
+# The Sporos C++ interpreter and its differential belong to the Bootstrap Proofs job.
+sporos="$(classify_pr bootstrap/model/sporos_fast.cpp)"
+expect "$sporos" bootstrap true
+expect "$sporos" lean false
+expect "$sporos" full false
+
+# The x86 CPU differential harness belongs to the Bootstrap Proofs job.
+x86diff="$(classify_pr bootstrap/model/x86diff_cpu.cpp bootstrap/model/x86int_diff_gate.sh)"
+expect "$x86diff" bootstrap true
+expect "$x86diff" lean false
+expect "$x86diff" full false
+
+# The bootstrap model gates belong to the Bootstrap Proofs job, not to Lean Proofs.
+boot_gates="$(classify_pr bootstrap/model/tmr_fault_gate.sh bootstrap/model/x86env_diff_gate.sh bootstrap/model/x86dec_fuzz_gate.sh bootstrap/model/x86uni_diff_gate.sh bootstrap/model/x86vm_diff_gate.sh bootstrap/model/aarch64_phys_gate.sh bootstrap/model/sporos_provlen_gate.sh bootstrap/model/sporos_vm_gate.sh bootstrap/model/sporos_vm_proofs.sh bootstrap/model/tmr_burst_straddle_gate.sh bootstrap/model/root_c_seed_gate.sh)"
+expect "$boot_gates" bootstrap true
+expect "$boot_gates" lean false
+expect "$boot_gates" full false
 
 compiler="$(classify_pr self-hosted/compiler/main.sio)"
 expect "$compiler" compiler true
@@ -62,12 +124,13 @@ done
 expect "$unknown" full true
 expect "$unknown" compiler true
 expect "$unknown" lean true
+expect "$unknown" bootstrap true
 
 root_build="$(classify_pr Makefile)"
 expect "$root_build" full true
 
 workflow="$(classify_pr .github/workflows/ci.yml)"
-for key in docs website compiler runtime stdlib tests lean math ontology clinical sio full; do
+for key in docs website compiler runtime stdlib tests lean bootstrap math ontology clinical sio full; do
   expect "$workflow" "$key" true
 done
 
@@ -147,7 +210,7 @@ json_sub() {
   printf '%s' "$out"
 }
 
-good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"madaros-corpus-regression":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 # Both nightly signals pinned, like every other check below: a skipped
 # r6-corpus-sweep is only correct off the nightly cadence, and
 # is_nightly() (evaluate_ci_decision.py) treats GITHUB_EVENT_NAME=schedule and
@@ -167,7 +230,22 @@ if NEEDS_JSON="$bad_needs" python3 "$DECISION" >/dev/null 2>&1; then
   exit 1
 fi
 
-compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+# Bootstrap Proofs is selected by the bootstrap key alone: it must pass when selected,
+# and a failure of it must fail the decision even when Lean Proofs is not selected.
+boot_sel="$(json_sub "$good_needs" '"lean":"false"' '"lean":"false","bootstrap":"true"')"
+boot_ok="$(json_sub "$boot_sel" '"bootstrap-proofs":{"result":"skipped"}' '"bootstrap-proofs":{"result":"success"}')"
+NEEDS_JSON="$boot_ok" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" | grep -Fq CI_DECISION_PASS
+boot_bad="$(json_sub "$boot_sel" '"bootstrap-proofs":{"result":"skipped"}' '"bootstrap-proofs":{"result":"failure"}')"
+if NEEDS_JSON="$boot_bad" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+  echo "impact-ci-selftest: decision accepted a failed Bootstrap Proofs job" >&2
+  exit 1
+fi
+if NEEDS_JSON="$boot_sel" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+  echo "impact-ci-selftest: decision accepted a selected Bootstrap Proofs job that was skipped" >&2
+  exit 1
+fi
+
+compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"native-linux-regressions":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-regressions":{"result":"success"},"scientific-reference-controls":{"result":"success"},"current-source-madaros":{"result":"success"},"sco-current-source":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$compiler_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted failed current-source Madaros gate" >&2
   exit 1
@@ -176,9 +254,31 @@ compiler_green_needs="${compiler_needs/\"failure\"/\"success\"}"
 # Same unpinned-event hazard as good_needs above (r6-corpus-sweep is skipped
 # here too) -- both nightly signals pinned, not just GITHUB_EVENT_NAME.
 NEEDS_JSON="$compiler_green_needs" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" | grep -Fq CI_DECISION_PASS
+# ADR-027 §1: fast-checks is selected on every event; a red one fails the verdict.
+fast_failed_needs="$(json_sub "$good_needs" '"fast-checks":{"result":"success"}' '"fast-checks":{"result":"failure"}')"
+if NEEDS_JSON="$fast_failed_needs" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+  echo "impact-ci-selftest: decision accepted failed fast-checks" >&2
+  exit 1
+fi
+# ADR-027 §3: macOS arm64 is event-selected. On a pull request `skipped` is
+# the correct outcome even when the compiler changed; in the merge group and
+# on main the same `skipped` is a failure, because the lane was selected.
+mac_skipped_needs="$(json_sub "$compiler_green_needs" '"native-selfhost-macos-arm64":{"result":"success"}' '"native-selfhost-macos-arm64":{"result":"skipped"}')"
+NEEDS_JSON="$mac_skipped_needs" GITHUB_EVENT_NAME=pull_request NIGHTLY_INPUT=false python3 "$DECISION" | grep -Fq CI_DECISION_PASS
+for mac_event in merge_group push; do
+  if NEEDS_JSON="$mac_skipped_needs" GITHUB_EVENT_NAME="$mac_event" NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+    echo "impact-ci-selftest: decision accepted skipped macOS arm64 lane on $mac_event" >&2
+    exit 1
+  fi
+done
 witness_failed_needs="$(json_sub "$compiler_green_needs" '"madaros-witness-gate":{"result":"success"}' '"madaros-witness-gate":{"result":"failure"}')"
 if NEEDS_JSON="$witness_failed_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted failed selected Madaros witness gate" >&2
+  exit 1
+fi
+corpus_failed_needs="$(json_sub "$compiler_green_needs" '"madaros-corpus-regression":{"result":"success"}' '"madaros-corpus-regression":{"result":"failure"}')"
+if NEEDS_JSON="$corpus_failed_needs" python3 "$DECISION" >/dev/null 2>&1; then
+  echo "impact-ci-selftest: decision accepted failed selected Madaros corpus regression" >&2
   exit 1
 fi
 
@@ -259,10 +359,227 @@ NEEDS_JSON="$slow_skipped" GITHUB_EVENT_NAME=workflow_dispatch NIGHTLY_INPUT=fal
 
 node "$ROOT_DIR/scripts/ci/ci_decision_contract.mjs" "$ROOT_DIR" --selftest
 
-stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$stdlib_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted stdlib suite without native compiler/full suite" >&2
   exit 1
 fi
 
 echo 'IMPACT_CI_SELFTEST_PASS'
+
+# Newly selected producer and SCO controls must fail closed independently.
+for new_job in current-source-madaros sco-current-source scientific-reference-controls native-linux-regressions source-bootstrap-regressions; do
+  for state in failure cancelled skipped missing; do
+    bad=$(jq --arg job "$new_job" --arg state "$state" '.[$job].result=$state' <<< "$compiler_needs")
+    # Clear the original f64 negative so only the new job can cause rejection.
+    bad=$(jq '.["madaros-current-source-deref-f64"].result="success"' <<< "$bad")
+    if NEEDS_JSON="$bad" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+      echo "decision accepted selected $new_job as $state" >&2; exit 1
+    fi
+  done
+done
+node "$ROOT_DIR/scripts/ci/current_source_ci_contract.mjs" "$ROOT_DIR" --selftest
+# Fail before a fixed-point alert can turn an artifact setup failure into a
+# compiler regression. The output must observe the receipt action itself.
+if ! awk '
+  /^  madaros-current-source-deref-f64:$/ { in_job=1; next }
+  /^  [^ ]/ { in_job=0 }
+  in_job && /^      compiler_reached: / { output=($0 == "      compiler_reached: ${{ steps.verified-compiler.outcome == \047success\047 }}") }
+  in_job && $0 == "      - uses: ./.github/actions/current-source-madaros" {
+    if (getline > 0 && $0 == "        id: verified-compiler") receipt=1
+  }
+  END { exit !(output && receipt) }
+' "$ROOT_DIR/.github/workflows/ci.yml"; then
+  echo 'fixed-point alert must observe the verified compiler receipt action' >&2
+  exit 1
+fi
+
+# Positive stdlib-only control prevents unrelated missing jobs masking a failure.
+stdlib_green=$(jq '.impact.outputs.compiler="false"|.impact.outputs.stdlib="true"' <<< "$compiler_green_needs")
+NEEDS_JSON="$stdlib_green" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" | grep -Fq CI_DECISION_PASS
+for job in current-source-madaros sco-current-source madaros-current-source-deref-f64; do
+  bad=$(jq --arg job "$job" '.[$job].result="skipped"' <<< "$stdlib_green")
+  if NEEDS_JSON="$bad" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$DECISION" >/dev/null 2>&1; then
+    echo "decision accepted skipped stdlib-selected $job" >&2; exit 1
+  fi
+done
+
+node "$ROOT_DIR/scripts/ci/deep_science_partition_contract.mjs" "$ROOT_DIR" --selftest
+
+# Reuse of an earlier green head (ci_reuse_green_ancestor.sh, decision
+# 2026-11-26). A scratch repository reproduces the livelock: H0 changes the
+# compiler and is green; main then gains website and changelog commits that are
+# merged in. CI_REUSE_GREEN_SHAS stands in for the GitHub API.
+reuse_dir="$(mktemp -d)"
+trap 'rm -rf "$reuse_dir"' EXIT
+(
+  set -e
+  cd "$reuse_dir"
+  G=(-c user.name=t -c user.email=t@t)
+  git init -q -b main .
+  mkdir -p self-hosted website stdlib changelog.d
+  echo a >self-hosted/c.sio; echo w >website/i.html; echo s >stdlib/s.sio
+  git add -A; git "${G[@]}" commit -q -m base
+  base=$(git rev-parse HEAD)
+  git checkout -q -b pr
+  echo b >self-hosted/c.sio; echo f >changelog.d/pr.fixed.md
+  git add -A; git "${G[@]}" commit -q -m h0
+  h0=$(git rev-parse HEAD)
+  git checkout -q main
+  mkdir -p changelog.d; echo w2 >website/i.html; echo m >changelog.d/site.internal.md
+  git add -A; git "${G[@]}" commit -q -m site1
+  git checkout -q pr; git "${G[@]}" merge -q --no-edit main
+  h1=$(git rev-parse HEAD)
+  git checkout -q main
+  echo w3 >website/i.html; git "${G[@]}" commit -q -am site2
+  git checkout -q pr; git "${G[@]}" merge -q --no-edit main
+  h2=$(git rev-parse HEAD)
+  main2=$(git rev-parse main)
+  run() { CI_EVENT_NAME=pull_request CI_BASE_SHA="$main2" CI_HEAD_SHA="$1" CI_TESTED_SHA="$1" "$CLASSIFIER" 2>/dev/null; }
+  ALL="docs,website,compiler,runtime,stdlib,tests,lean,bootstrap,math,ontology,clinical,sio,full"
+  # 1. H1 green, HEAD = H1 + website: reuse H1, compiler not selected.
+  out="$(CI_REUSE_GREEN_SHAS="$h1:$ALL" run "$h2")"
+  expect "$out" reused_from "$h1"; expect "$out" compiler false; expect "$out" website true
+  # 2. H1's run was cancelled, H0 green: the search continues to H0.
+  out="$(CI_REUSE_GREEN_SHAS="$h0:$ALL" run "$h2")"
+  expect "$out" reused_from "$h0"; expect "$out" compiler false; expect "$out" website true
+  # 3. Nothing green: full classification, compiler selected.
+  out="$(CI_REUSE_GREEN_SHAS="" run "$h2")"
+  expect "$out" reused_from ""; expect "$out" compiler true
+  # 4. Disabled: full classification even with a green ancestor.
+  out="$(CI_REUSE_DISABLE=1 CI_REUSE_GREEN_SHAS="$h1:$ALL" run "$h2")"
+  expect "$out" reused_from ""; expect "$out" compiler true
+  # 5. A stdlib change in the delta disqualifies every candidate.
+  echo s2 >stdlib/s.sio; git "${G[@]}" commit -q -am stdlib
+  h3=$(git rev-parse HEAD)
+  out="$(CI_REUSE_GREEN_SHAS="$h1:$ALL $h2:$ALL" run "$h3")"
+  expect "$out" reused_from ""; expect "$out" compiler true; expect "$out" stdlib true
+  # 6. Deleting the PR's own changelog fragment in the delta disqualifies it.
+  git reset -q --hard "$h2"; git rm -q changelog.d/pr.fixed.md; git "${G[@]}" commit -q -m drop
+  h4=$(git rev-parse HEAD)
+  out="$(CI_REUSE_GREEN_SHAS="$h2:$ALL" run "$h4")"
+  expect "$out" reused_from ""; expect "$out" compiler true
+  # 7. A workflow change in the delta disqualifies it.
+  git reset -q --hard "$h2"; mkdir -p .github/workflows; echo x >.github/workflows/ci.yml
+  git add -A; git "${G[@]}" commit -q -m wf
+  h5=$(git rev-parse HEAD)
+  out="$(CI_REUSE_GREEN_SHAS="$h2:$ALL" run "$h5")"
+  expect "$out" reused_from ""; expect "$out" full true
+  # 1b. Policy outputs keep the full classification under reuse.
+  out="$(CI_REUSE_GREEN_SHAS="$h1:$ALL" run "$h2")"
+  expect "$out" policy_compiler true; expect "$out" compiler false
+  # 8. Coverage: H1 green but its own run selected only docs/website (a stacked
+  #    base already held the compiler change): it cannot cover HEAD.
+  out="$(CI_REUSE_GREEN_SHAS="$h1:docs,website" run "$h2")"
+  expect "$out" reused_from ""; expect "$out" compiler true
+  # 9. A hand edit of CHANGELOG.md in the delta never qualifies, and the policy
+  #    flags still see the compiler change.
+  git reset -q --hard "$h2"; echo hand >CHANGELOG.md; git add -A; git "${G[@]}" commit -q -m hand
+  h6=$(git rev-parse HEAD)
+  out="$(CI_REUSE_GREEN_SHAS="$h2:$ALL" run "$h6")"
+  expect "$out" reused_from ""; expect "$out" policy_compiler true
+  echo "IMPACT_REUSE_SELFTEST_PASS controls=10"
+)
+
+# Effective tested inputs (review of #3751). R's run tested the synthetic merge of
+# R into the base of that moment. A compiler change B on that base, which main
+# later reverts, is absent from raw R..HEAD but present in what R's run tested.
+reuse_dir2="$(mktemp -d)"
+trap 'rm -rf "$reuse_dir" "$reuse_dir2"' EXIT
+(
+  set -e
+  cd "$reuse_dir2"
+  G=(-c user.name=t -c user.email=t@t)
+  ALL="docs,website,compiler,runtime,stdlib,tests,lean,bootstrap,math,ontology,clinical,sio,full"
+  git init -q -b main .
+  mkdir -p self-hosted website
+  echo a >self-hosted/a.sio; echo w >website/i.html
+  git add -A; git "${G[@]}" commit -q -m base
+  git checkout -q -b pr
+  echo a2 >self-hosted/a.sio; git "${G[@]}" commit -q -am "R: change A"
+  r=$(git rev-parse HEAD)
+  git checkout -q main
+  echo b >self-hosted/b.sio; git add -A; git "${G[@]}" commit -q -m "main: add B"
+  main_b=$(git rev-parse HEAD)
+  git rm -q self-hosted/b.sio; git "${G[@]}" commit -q -m "main: revert B"
+  echo w2 >website/i.html; git "${G[@]}" commit -q -am "main: website"
+  git checkout -q pr; git "${G[@]}" merge -q --no-edit main
+  h=$(git rev-parse HEAD); main_now=$(git rev-parse main)
+  run() { CI_EVENT_NAME=pull_request CI_BASE_SHA="$main_now" CI_HEAD_SHA="$h" CI_TESTED_SHA="$h" "$CLASSIFIER" 2>/dev/null; }
+  # The raw delta R..H is website-only, as the counterexample says.
+  [[ "$(git diff --name-only "$r" "$h")" == "website/i.html" ]] || { echo "impact-ci-selftest: counterexample setup" >&2; exit 1; }
+  # 11. R's run tested merge(R, main_b), which held B: refused.
+  out="$(CI_REUSE_GREEN_SHAS="$r:$ALL@$main_b" run)"
+  expect "$out" reused_from ""; expect "$out" compiler true
+  # 12. R's run tested R on the original base (no B): reused.
+  out="$(CI_REUSE_GREEN_SHAS="$r:$ALL@$(git rev-parse main~3)" run)"
+  expect "$out" reused_from "$r"; expect "$out" compiler false; expect "$out" policy_compiler true
+  # 13. A refused candidate says why on stderr, which the Impact log keeps.
+  why="$(CI_REUSE_GREEN_SHAS="$r:$ALL@$main_b" CI_EVENT_NAME=pull_request CI_BASE_SHA="$main_now" \
+      CI_HEAD_SHA="$h" CI_TESTED_SHA="$h" "$CLASSIFIER" 2>&1 >/dev/null)"
+  [[ "$why" == *"ci-reuse: skip ${r:0:10}: its tested tree differs"* ]] \
+    || { echo "impact-ci-selftest: control 13: no skip reason for ${r:0:10}: $why" >&2; exit 1; }
+  echo "IMPACT_REUSE_TESTED_TREE_SELFTEST_PASS controls=3"
+)
+
+# The API leg itself (review of #3753), through a stub `gh` on PATH. The stub
+# ignores --jq and answers each endpoint with what the real filter would print.
+# STUB_RUNS is the runs-query output ("<id> <prs>" lines); STUB_FAIL=runs makes
+# that call exit 1. Every refusal must say why, and none may reuse a verdict.
+reuse_dir3="$(mktemp -d)"
+trap 'rm -rf "$reuse_dir" "$reuse_dir2" "$reuse_dir3"' EXIT
+(
+  set -e
+  cd "$reuse_dir3"
+  G=(-c user.name=t -c user.email=t@t)
+  mkdir -p bin repo
+  cat >bin/gh <<'STUB'
+#!/usr/bin/env bash
+url="$2"
+case "$url" in
+  *"/actions/runs?"*)
+    [[ "${STUB_FAIL:-}" == runs ]] && { echo "HTTP 403: Resource not accessible by integration" >&2; exit 1; }
+    printf '%s\n' "${STUB_RUNS:-}" | sed '/^$/d' ;;
+  *"/jobs?"*) echo 77 ;;
+  *"/actions/jobs/77/logs") cat "$STUB_LOG" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x bin/gh
+  cd repo
+  git init -q -b main .
+  mkdir -p self-hosted docs; echo a >self-hosted/a.sio
+  git add -A; git "${G[@]}" commit -q -m base
+  base=$(git rev-parse HEAD)
+  git checkout -q -b pr
+  echo a2 >self-hosted/a.sio; git "${G[@]}" commit -q -am "R"
+  r=$(git rev-parse HEAD)
+  echo d >docs/n.md; git add -A; git "${G[@]}" commit -q -m "H: docs only"
+  h=$(git rev-parse HEAD)
+  log="$reuse_dir3/impact.log"
+  { echo "2026-11-27T00:00:00.0Z HEAD is now at 1234567 Merge $r into $base"
+    for k in docs website compiler runtime stdlib tests lean bootstrap math ontology clinical sio full; do
+      echo "2026-11-27T00:00:00.0Z $k=true"; done
+    echo "2026-11-27T00:00:00.0Z reused_from="; } >"$log"
+  sel() {  # sel -> "<stdout>|<stderr>"
+    local o e
+    e="$( { o="$(PATH="$reuse_dir3/bin:$PATH" GITHUB_REPOSITORY=o/r CI_PR_NUMBER=42 STUB_LOG="$log" \
+        CI_HEAD_SHA="$h" CI_REUSE_REQUIRED="compiler docs" \
+        bash "$ROOT_DIR/scripts/ci/ci_reuse_green_ancestor.sh")"; printf '%s' "$o" >"$reuse_dir3/out"; } 2>&1 )"
+    printf '%s|%s' "$(cat "$reuse_dir3/out")" "$e"
+  }
+  want() {  # want <control> <stdout> <stderr substring>
+    local got; got="$(STUB_RUNS="$STUB_RUNS" STUB_FAIL="${STUB_FAIL:-}" sel)"
+    [[ "${got%%|*}" == "$2" && "${got#*|}" == *"$3"* ]] \
+      || { echo "impact-ci-selftest: control $1: got stdout='${got%%|*}' stderr='${got#*|}'" >&2; exit 1; }
+  }
+  # 14. A green run exists but does not list this PR: refused, and named so.
+  STUB_RUNS="900 " want 14 "" "green run(s) 900[prs=none] do not list PR 42"
+  # 15. The runs call fails: refused, with the API's own error text.
+  STUB_RUNS="" STUB_FAIL=runs want 15 "" "runs query failed: HTTP 403"
+  # 16. No green run at all: refused, with a different reason than 14.
+  STUB_RUNS="" want 16 "" "no successful pull_request run of ci.yml for this head"
+  # 17. Every predicate holds through the API leg: R is reused.
+  STUB_RUNS="$(printf '900 7\n901 42')" want 17 "$r" ""
+  echo "IMPACT_REUSE_API_SELFTEST_PASS controls=4"
+)

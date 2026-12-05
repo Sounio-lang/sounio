@@ -1,1 +1,1 @@
-Current-source Madaros gates reuse the Witness Gate compiler after receipt verification, instead of building another ELF in each job.
+The fixed-point regression alert now waits for the f64 job to receive and verify the current-source Madaros executable. A failed download or receipt check still fails CI.
