@@ -10,8 +10,9 @@
 #SBATCH --output=/tmp/gen2-gate-3487-%j.log
 #
 # Fixed-point gate for PR #3487 (fix/stage0-refuse-field-name-hash: Stage 0 refuses a field index
-# invented from the field name, hard-error reason 11; ADR-026 amendment 2026-11-09) at 3caac3198d,
-# = #3487 + merge of main (2026-12-05). Inputs key ce6dd88eddb0910f5083801dcbc63b13558cf611d0388872404cc9e8437c32b9, self-hosted tree 00607c09a01ac9fd1d0b77465607c340f4baa3e0.
+# invented from the field name, hard-error reason 11; ADR-026 amendment 2026-11-09) at e023b1afe4,
+# = #3487 + merge of main (2026-12-05) + the ref-return field fix (e023b1afe). Inputs key 45b80a66fe9a61c97ed3d25bd3928d60726b7841e48825f5dbd94c49ae08d7c3, self-hosted tree a57fe435a6584cd8ad5eda4683d51dddda72a55f.
+# Supersedes the never-run preregistration for key ce6dd88e (the fix changed lower.sio).
 # Built from template ed21b756...sbatch (#3752) without its Q1 LLM step, which is specific to that PR.
 # Prediction, registered before submission (2026-12-05):
 #   Q1 rung fixpoint, gen2 == gen3, gate rc 0, gen1/gen2 IR parity PASS, into_acc_done >= 122.
@@ -22,12 +23,12 @@
 # Model: the refusal fires only where the lowerer would otherwise hash a field name. Main's 1599 commits
 #   since 802942224 may add untyped receivers; each would surface as a Q2 failure naming the function.
 # Falsifier: a reason-11 refusal in the gate log (Q2) and so gen2 not emitted; gen2 != gen3; rc != 0;
-#   IR parity FAIL; OOM; key at node != ce6dd88e.
+#   IR parity FAIL; OOM; key at node != 45b80a66.
 # Results: r-head-tree-, r-head-key-, r-head-<c>-gen1-, r-head-gate-rc, r-head-gen2-, r-head-gen3-, r-head-log-...
 # Submit from t560: cat this file /etc/ssl/certs/ca-certificates.crt | slurm-live sbatch -
 set -uo pipefail
-HEAD_FULL="3caac3198d2aaef49b08cf773ef2fdc3659474ff"
-HEAD_TREE="00607c09a01ac9fd1d0b77465607c340f4baa3e0"
+HEAD_FULL="e023b1afe4a1dc39f95b42ecf203cae0e16dd055"
+HEAD_TREE="a57fe435a6584cd8ad5eda4683d51dddda72a55f"
 SELF="$0"
 REMOTE="https://github.com/Sounio-lang/sounio.git"
 JOB="${SLURM_JOB_ID:-manual}"
