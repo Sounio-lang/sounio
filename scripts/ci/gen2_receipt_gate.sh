@@ -53,7 +53,21 @@
 # Slurm accounting (sacct -j <slurm_job>) is the record anyone can check it
 # against.
 #
-# Usage: gen2_receipt_gate.sh [--selftest]
+# PENDING (--pending-ok, 2026-12-01)
+#
+# A missing receipt no longer blocks a PR. Waiting ~3 h of cluster time per
+# compiler push before any functional CI job could run kept compiler PRs open
+# for days, and a red Fast Checks skipped every test the PR needed. With
+# --pending-ok a key with NO receipt passes as GEN2_RECEIPT_PENDING; the gen2
+# job then runs once on main for the batch of merged compiler changes, and its
+# receipt is committed to main. A receipt that EXISTS must still be valid: a
+# malformed, non-fixpoint or wrong-commit receipt fails in every mode, since
+# it is a false statement, not a missing one. The closure check also stays.
+# If the batch gen2 on main fails, the compiler merges since the last receipted
+# key are reverted. Process: claude/coordination/2026-12-01-gen2-post-merge.md
+# in the SOUNIO LANGUAGE project.
+#
+# Usage: gen2_receipt_gate.sh [--selftest | --pending-ok]
 set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT_DIR/scripts/lib/gate_assert.sh"
@@ -183,6 +197,20 @@ check_receipt() {
   return 0
 }
 
+# decide <repo> <key> <mode> -> diagnostics, rc 0 iff the gate passes. mode is
+# strict or pending-ok; pending-ok accepts only a MISSING receipt.
+decide() {
+  local out rc
+  out=$(check_receipt "$1" "$2"); rc=$?
+  echo "$out"
+  [[ $rc -eq 0 ]] && return 0
+  if [[ "$3" == pending-ok ]] && grep -q '^GEN2_RECEIPT_MISSING' <<<"$out"; then
+    echo "GEN2_RECEIPT_PENDING inputs_key=$2 (no receipt yet: owed by the batch gen2 on main)"
+    return 0
+  fi
+  return 1
+}
+
 selftest() {
   local t; t=$(mktemp -d); trap 'rm -rf "$t"' RETURN
   local G=(-c user.name=t -c user.email=t@t)
@@ -268,13 +296,33 @@ selftest() {
   printf 'tests/run-pass/p_one.sio\n' >>"$t/$INPUTS_REL"; git -C "$t" "${G[@]}" commit -q -am list-prog
   closure_check "$t" HEAD >/dev/null || gate_fail "selftest: a complete list failed the closure check: $(closure_check "$t" HEAD)"
   pass=$((pass + 1))
-  require_min_count "$pass" 19 "selftest controls"
+  # Pending mode: a missing receipt passes as PENDING, strict refuses it, and
+  # an existing but false receipt is refused in both modes.
+  pend() { # pend <ok|fail> <mode> <pattern> <label> <key>
+    local want="$1" mode="$2" pat="$3" label="$4" key="$5" rc
+    out=$(decide "$t" "$key" "$mode"); rc=$?
+    if [[ "$want" == ok && $rc -ne 0 ]] || [[ "$want" == fail && $rc -eq 0 ]] || ! grep -q -- "$pat" <<<"$out"; then
+      gate_fail "selftest control '$label': want=$want rc=$rc out=$out"
+    fi
+    pass=$((pass + 1))
+  }
+  pend ok   pending-ok GEN2_RECEIPT_PENDING    pending-accepts-missing "$key2"
+  pend fail strict     GEN2_RECEIPT_MISSING    strict-refuses-missing "$key2"
+  pend fail pending-ok GEN2_RECEIPT_WRONG_COMMIT pending-refuses-false-receipt "$key3"
+  pend ok   pending-ok "commit_inputs=verified" pending-accepts-valid "$key1"
+  require_min_count "$pass" 23 "selftest controls"
   echo "GEN2_RECEIPT_GATE_SELFTEST_PASS controls=$pass"
 }
 
 if [[ "${1:-}" == "--selftest" ]]; then
   selftest
   exit $?
+fi
+MODE=strict
+if [[ "${1:-}" == "--pending-ok" ]]; then
+  MODE=pending-ok
+elif [[ -n "${1:-}" ]]; then
+  gate_fail "unknown argument: $1 (use --selftest or --pending-ok)"
 fi
 
 cd "$ROOT_DIR" || gate_fail "cannot cd to $ROOT_DIR"
@@ -286,7 +334,7 @@ fi
 KEY="$(inputs_key "$ROOT_DIR" HEAD || true)"
 require_nonempty "$KEY" "inputs key of HEAD ($INPUTS_REL missing at HEAD?)"
 echo "gen2 inputs key at HEAD: $KEY"
-out=$(check_receipt "$ROOT_DIR" "$KEY"); rc=$?
+out=$(decide "$ROOT_DIR" "$KEY" "$MODE"); rc=$?
 echo "$out"
 if [[ $rc -ne 0 ]]; then
   cat <<EOF
@@ -296,5 +344,12 @@ fixed-point receipt. Run the Slurm gen2 gate on a commit with these inputs
 commit $RECEIPT_DIR_REL/$KEY.receipt with the job's result.
 EOF
   gate_fail "no valid gen2 fixed-point receipt for inputs key $KEY"
+fi
+if grep -q '^GEN2_RECEIPT_PENDING' <<<"$out"; then
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '### gen2 fixed-point receipt PENDING\n\nInputs key `%s` has no receipt yet. It is owed by the batch gen2 run on main; a failed batch reverts the compiler merges since the last receipted key.\n' "$KEY" >>"$GITHUB_STEP_SUMMARY"
+  fi
+  gate_pass "gen2 fixed-point receipt PENDING for inputs key $KEY (accepted with --pending-ok; owed by the batch gen2 on main)"
+  exit 0
 fi
 gate_pass "gen2 fixed-point receipt present and consistent for inputs key $KEY"

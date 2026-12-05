@@ -22,13 +22,26 @@ for witness in \
   'ir_module_fn_set(&! module, 511' \
   'ir_module_fn_set(&! module, 512' \
   'ir_module_fn_set(&! module, IR_MAX_FUNCS - 1' \
-  'ir_module_fn_set(&! module, IR_MAX_FUNCS,'; do
+  'ir_module_fn_set(&! module, IR_MAX_FUNCS,' \
+  'ir_test_36_append_into_ungrown_chunk_latches'; do
   if ! grep -Fq "$witness" "$ROOT_DIR/self-hosted/test_ir.sio"; then
     echo "FAIL: missing function-table witness: $witness" >&2
     exit 1
   fi
 done
 
+# The builtin-target stub is an append into the merged module. Without growing
+# the table first it vanished at a 512 boundary while fn_count advanced (#3773:
+# gen2 SIGILL at 12800 functions, str_slice bound to a nameless ud2 slot).
+if ! grep -B1 -F 'ir_fn_set(&! (*module), (*module).fn_count as usize, stub)' \
+    "$ROOT_DIR/self-hosted/compiler/module_frontend.sio" | grep -Fq 'ir_fn_pool_ensure(&(*module), (*module).fn_count)'; then
+  echo "FAIL: builtin-target stub append is not preceded by ir_fn_pool_ensure" >&2
+  exit 1
+fi
+if ! grep -A3 -E '^pub fn ir_fn_set\(' "$ROOT_DIR/self-hosted/ir/ir.sio" | grep -Fq 'ir_fn_table_latch((*m).functions, IR_FN_TABLE_ERR_INDEX, i)'; then
+  echo "FAIL: ir_fn_set no longer latches a write into an ungrown chunk" >&2
+  exit 1
+fi
 if [[ -z "${MADAROS_RAW_BIN:-}" ]]; then
   echo "gate: building current-source Madaros at $RAW_BIN"
   (

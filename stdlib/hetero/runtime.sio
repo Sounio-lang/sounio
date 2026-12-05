@@ -44,32 +44,55 @@ use hetero::cost::{ChainPlan, LinkMatrix, plan_chain}
 use hetero::caps::{DevicePool, pool_add, pool_new}
 use hetero::types::{DeviceCaps, op_matmul, op_mul_mat_id}
 use hetero::net_worker::{NwLib, nw_gemm_rows_remote}
-use tensor2::cpu_kernel::{CpuBuf, ck_alloc, ck_gemm, ck_gemm_rows, ck_get, ck_set}
+use tensor2::cpu_kernel::{CpuBuf, ck_adopt, ck_alloc, ck_gemm, ck_gemm_rows, ck_get, ck_ptr, ck_set, ck_view}
 use tensor2::convert::{f32_bits_to_f64, f64_to_f32_bits}
 
 pub struct Runtime {
-    pub exec: CudaExec,
-    pub func: i64,
-    pub ready: bool,
+    exec: CudaExec,
+    func: i64,
+    ready: bool,
     // Device-side dtype conversion kernels (kernels/cvt_f64_f32.ptx);
     // 0 = unavailable, rt_gemm_split then uses packed host staging.
-    pub cvt_down: i64,
-    pub cvt_up: i64,
+    cvt_down: i64,
+    cvt_up: i64,
     // Q4_K mul_mat_id F32 kernels (same PTX module); 0 = not loaded.
-    pub mmid_func: i64,
-    pub mmid_vec_func: i64,
+    mmid_func: i64,
+    mmid_vec_func: i64,
     // Q5_K and Q8_0 mul_mat_id F32 kernels; 0 = not loaded.
-    pub mmid_q5k_func: i64,
-    pub mmid_q5k_vec_func: i64,
-    pub mmid_q8_0_func: i64,
-    pub mmid_q8_0_vec_func: i64,
+    mmid_q5k_func: i64,
+    mmid_q5k_vec_func: i64,
+    mmid_q8_0_func: i64,
+    mmid_q8_0_vec_func: i64,
     // Fused MoE gate+up SiLU Q4_K kernel; 0 = not loaded.
-    pub gus_q4k_func: i64,
+    gus_q4k_func: i64,
     // Fused MoE FFN mega-kernels; 0 = not loaded.
-    pub mega_q4k_func: i64,
-    pub mega_q5k_func: i64,
-    pub mega_q8_0_func: i64,
+    mega_q4k_func: i64,
+    mega_q5k_func: i64,
+    mega_q8_0_func: i64,
 }
+
+// Runtime's fields are private to this module: only rt_open/rt_open_full and the
+// rt_load_* functions fill in the driver handle and the kernel handles. Callers read
+// them through the accessors below. A not-ready Runtime (no driver, no kernels) comes
+// from rt_none().
+pub fn rt_none() -> Runtime {
+    Runtime { exec: CudaExec { cuda: 0 as *mut u8, ok: false }, func: 0, ready: false, cvt_down: 0, cvt_up: 0, mmid_func: 0, mmid_vec_func: 0, mmid_q5k_func: 0, mmid_q5k_vec_func: 0, mmid_q8_0_func: 0, mmid_q8_0_vec_func: 0, gus_q4k_func: 0, mega_q4k_func: 0, mega_q5k_func: 0, mega_q8_0_func: 0 }
+}
+
+pub fn rt_exec(rt: &Runtime) -> &CudaExec {
+    &rt.exec
+}
+
+pub fn rt_ready(rt: &Runtime) -> bool {
+    rt.ready
+}
+
+pub fn rt_mmid_func(rt: &Runtime) -> i64 { rt.mmid_func }
+pub fn rt_mmid_vec_func(rt: &Runtime) -> i64 { rt.mmid_vec_func }
+pub fn rt_mmid_q5k_func(rt: &Runtime) -> i64 { rt.mmid_q5k_func }
+pub fn rt_mmid_q5k_vec_func(rt: &Runtime) -> i64 { rt.mmid_q5k_vec_func }
+pub fn rt_mmid_q8_0_func(rt: &Runtime) -> i64 { rt.mmid_q8_0_func }
+pub fn rt_mmid_q8_0_vec_func(rt: &Runtime) -> i64 { rt.mmid_q8_0_vec_func }
 
 pub struct SplitResult {
     pub status: i64,
@@ -200,8 +223,8 @@ pub fn rt_gemm_rect(rt: &Runtime, a: &CpuBuf, b: &CpuBuf, c: &!CpuBuf, m: i64, n
         let fev0 = ce_event_create(&rt.exec)
         let fev1 = ce_event_create(&rt.exec)
         var fst = ce_event_record(&rt.exec, fev0)
-        fst = ce_h2d(&rt.exec, da64, a.data as *mut u8, gr * k * 8)
-        fst = ce_h2d(&rt.exec, db64, b.data as *mut u8, k * n * 8)
+        fst = ce_h2d(&rt.exec, da64, ck_ptr(a) as *mut u8, gr * k * 8)
+        fst = ce_h2d(&rt.exec, db64, ck_ptr(b) as *mut u8, k * n * 8)
         fst = rt_launch_cvt(rt, rt.cvt_down, da64, da32, gr * k)
         fst = rt_launch_cvt(rt, rt.cvt_down, db64, db32, k * n)
         fst = ce_launch_gemm(&rt.exec, rt.func, da32, db32, dc32, gr, n, k)
@@ -212,7 +235,7 @@ pub fn rt_gemm_rect(rt: &Runtime, a: &CpuBuf, b: &CpuBuf, c: &!CpuBuf, m: i64, n
         fst = rt_launch_cvt(rt, rt.cvt_up, dc32, dc64, gr * n)
         // CPU shard overlaps the in-flight GPU work.
         ck_gemm_rows(a, b, c, gr, m, n, k)
-        fst = ce_d2h(&rt.exec, c.data as *mut u8, dc64, gr * n * 8)
+        fst = ce_d2h(&rt.exec, ck_ptr(c) as *mut u8, dc64, gr * n * 8)
         fst = ce_event_record(&rt.exec, fev1)
         res.ms = ce_event_elapsed_ms(&rt.exec, fev0, fev1)
         return res
@@ -259,7 +282,7 @@ pub fn rt_master(rt: &Runtime, count: i64) -> CpuBuf with Alloc, Mut, Panic {
     if rt.ready {
         let p = ce_host_alloc(&rt.exec, count * 8)
         if (p as i64) != 0 {
-            return CpuBuf { data: p as *mut f64, len: count }
+            return ck_adopt(p as *mut f64, count)
         }
     }
     ck_alloc(count)
@@ -289,8 +312,8 @@ struct RtNodeRun {
 
 // A view into a concatenated weight buffer: node i's n x n matrix starts
 // at element i*n*n. Pointer offset through the i64 view of the address.
-fn rt_view(base: &CpuBuf, elem_off: i64) -> CpuBuf {
-    CpuBuf { data: ((base.data as i64) + elem_off * 8) as *mut f64, len: base.len - elem_off }
+fn rt_view(base: &CpuBuf, elem_off: i64) -> CpuBuf with Panic {
+    ck_view(base, elem_off)
 }
 
 fn rt_pool_clone(pool: &DevicePool) -> DevicePool with Mut {
@@ -409,8 +432,8 @@ pub fn rt_exec_chain(rt: &Runtime, lib: &NwLib, conn: i64, kinds: [i32; 16], g: 
             let rev1 = ce_event_create(&rt.exec)
             var rst = ce_event_record(&rt.exec, rev0)
             if rok {
-                rst = ce_h2d(&rt.exec, dx64, x.data as *mut u8, n * n * 8)
-                rst = ce_h2d(&rt.exec, dw64, w_all.data as *mut u8, (nn as i64) * n * n * 8)
+                rst = ce_h2d(&rt.exec, dx64, ck_ptr(x) as *mut u8, n * n * 8)
+                rst = ce_h2d(&rt.exec, dw64, ck_ptr(w_all) as *mut u8, (nn as i64) * n * n * 8)
                 rst = rt_launch_cvt(rt, rt.cvt_down, dx64, dx32, n * n)
                 rst = rt_launch_cvt(rt, rt.cvt_down, dw64, dw32, (nn as i64) * n * n)
                 var dcur = dx32
@@ -432,7 +455,7 @@ pub fn rt_exec_chain(rt: &Runtime, lib: &NwLib, conn: i64, kinds: [i32; 16], g: 
                 }
                 if rok {
                     rst = rt_launch_cvt(rt, rt.cvt_up, dcur, dout64, n * n)
-                    rst = ce_d2h(&rt.exec, out.data as *mut u8, dout64, n * n * 8)
+                    rst = ce_d2h(&rt.exec, ck_ptr(out) as *mut u8, dout64, n * n * 8)
                     rst = ce_event_record(&rt.exec, rev1)
                     res.ms_total = ce_event_elapsed_ms(&rt.exec, rev0, rev1)
                     res.n_done = nn

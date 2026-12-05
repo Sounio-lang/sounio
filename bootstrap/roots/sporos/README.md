@@ -9,6 +9,8 @@ a static Linux x86-64 ELF, written by hand byte by byte in format A, like
 | `sporos-stage0.hex` | Source of record: the annotated listing, in format A. Stage 0 is the loader: `open(argv[1])`, `mmap`, read-all with `mremap` growth, write to stdout. Exit 0/1/2. |
 | `sporos-stage0` | The committed binary: exactly the bytes the listing describes (assembled by `seed-a` on the Linux gate; see below). |
 | `sporos.hex` | Later slices: checker, dispatch table, handlers. One file per slice, same discipline. |
+| `l1-0.sexp` | Source of record of L1₀, the seed assembler of stage 2, written in its own S-expression language (spec: `formal/Sporos/Asm.lean`). |
+| `l1-0.hex` | Its bytecode, `Prog.enc (asm l1-0.sexp)`, as an annotated format-A listing written by `sporos-asm --listing`; `seed-a` turns it into the `SPR1` file. Gate: `bootstrap/model/l1_0_diff.sh`. |
 
 ## Decisions → bytes
 

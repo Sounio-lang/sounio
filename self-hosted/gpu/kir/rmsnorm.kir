@@ -1,0 +1,39 @@
+kir 0-draft
+use det 0 f32=rne,daz,ftz_after_round nan=0x7fc00000
+use simt 0
+order canonical32 = strided 32 init=0x00000000 then bfly 16 8 4 2 1
+kernel rmsnorm claim=det {
+  variant wfmt f32 bf16
+  param x buf<f32> [ng,dim] read
+  param w buf<wfmt> [dim] read
+  param out buf<f32> [ng,dim] write
+  param ng u64
+  param dim u64
+  param eps f32
+  abi x w out ng dim eps:lo32 wfmt:nonzero=bf16 pad
+  requires ng < 0x100000000
+  requires dim < 0x40000000
+  requires disjoint x out
+  requires disjoint w out
+  result counters det_uncovered
+  grid row < ng {
+    guard dim != 0
+    %ss f32 = simt.block_reduce<canonical32> step=det.fma<f32> combine=det.add<f32> i < dim {
+      %xv f32 = simt.load x [row,i]
+      yield %xv %xv
+    }
+    %n f32 = det.cvt<u64,f32> dim
+    %ms f32 = det.div<f32> %ss %n
+    %a f32 = det.add<f32> %ms eps
+    %r f32 = det.sqrt<f32> %a
+    %inv f32 = det.div<f32> 0x3f800000 %r
+    simt.map i < dim {
+      %xm f32 = simt.load x [row,i]
+      %wr wfmt = simt.load w [i]
+      %wv f32 = det.widen<wfmt,f32> %wr
+      %t f32 = det.mul<f32> %xm %inv
+      %o f32 = det.mul<f32> %t %wv
+      simt.store out [row,i] %o
+    }
+  }
+}
