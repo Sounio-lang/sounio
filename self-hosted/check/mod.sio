@@ -12,7 +12,7 @@ use ir::ir::*
 use parser::ast::*
 use check::check::*
 use check::defs::*
-use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_take_dropped_templates}
+use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_take_dropped_templates, spec_dropped_templates_source}
 use check::types::{TypeEntry, TypeEntryList, TypeKind}
 use check::ontology_side_table_cache::{
     ontology_side_table_cache_disjoint_verdict,
@@ -516,6 +516,7 @@ pub fn check_items_verdict_boot4_with_module_path(items: Option<Box<ItemList>>, 
 // Returns 1 when a body has a type error (the diagnostics are already printed),
 // 0 otherwise. The item list that lowering sees is not touched.
 pub fn check_dropped_generic_templates(items: Option<Box<ItemList>>, module_path: AstPath) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let source = spec_dropped_templates_source()
     let parked = spec_take_dropped_templates()
     match parked {
         None => { return 0 }
@@ -526,11 +527,13 @@ pub fn check_dropped_generic_templates(items: Option<Box<ItemList>>, module_path
     (*checker_ptr).current_module = module_path
     e035_note_module(module_path)
     (*checker_ptr).crate_root = module_path
-    checker_collect_items_mut(checker_ptr, items)
-    checker_collect_items_mut(checker_ptr, parked)
-    // Collecting assigns its argument to ontology_items; the subclass lookup
-    // (E009) needs the program's ontology declarations, not the parked fns.
-    (*checker_ptr).ontology_items = items
+    // The unspecialized program: generic callees keep their generic
+    // signatures (a single-instance template is replaced by its concrete clone
+    // in `items`), and the parked templates are already in it.
+    checker_collect_items_mut(checker_ptr, source)
+    // Collecting assigns its argument to ontology_items; restate it, as the
+    // subclass lookup (E009) reads the program's ontology declarations there.
+    (*checker_ptr).ontology_items = source
     let had_error = checker_check_items_inner_store_return_had_error_mut(checker_ptr, parked)
     let bad = had_error == 1 || checker_had_error_scalar(checker_ptr) == 1
     heap_free(checker_ptr as i64)
@@ -767,6 +770,7 @@ fn check_mod_stamp_owner(c: *mut Checker, it: Item, module_path: AstPath, progra
 }
 
 fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>, module_path: AstPath, programs: &! [Program; 256], program_count: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let source = spec_dropped_templates_source()
     let parked = spec_take_dropped_templates()
     match parked {
         None => { return 0 }
@@ -778,7 +782,9 @@ fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>,
     e035_note_module(module_path)
     (*checker_ptr).crate_root = module_path
     checker_collect_runtime_builtins_once_mut(checker_ptr)
-    var cur = items
+    // The unspecialized merged list, which already holds the parked templates;
+    // see check_dropped_generic_templates.
+    var cur = source
     while true {
         match cur {
             Some(list) => {
@@ -789,18 +795,7 @@ fn check_dropped_generic_templates_with_module_map(items: Option<Box<ItemList>>,
             None => break
         }
     }
-    var pc = parked
-    while true {
-        match pc {
-            Some(list) => {
-                check_mod_stamp_owner(checker_ptr, (*list).head, module_path, programs, program_count)
-                checker_collect_item_only_mut(checker_ptr, (*list).head)
-                pc = (*list).tail
-            }
-            None => break
-        }
-    }
-    (*checker_ptr).ontology_items = items
+    (*checker_ptr).ontology_items = source
     var chk = parked
     while true {
         match chk {

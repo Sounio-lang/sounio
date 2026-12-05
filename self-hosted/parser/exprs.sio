@@ -10,7 +10,7 @@
 
 use parser::ast::*
 use lexer::token::*
-use parser::parser::{parser_report_expected_expression, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, parser_peek_ahead, parser_ahead_is_p_ident, parser_ahead_is_hex_frac_p_ident, parser_ahead_fused_exp_ident, parser_assign_op_code, parser_advance, parser_prev_token_end, mk_expr, error_expr, dummy_type_expr, parser_store_expr_box, parser_take_expr_box, f64_hex_literal_from_source, parse_suffix_name_from_source}
+use parser::parser::{parser_report_expected_expression, parser_report_decide_expected, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, parser_peek_ahead, parser_ahead_is_p_ident, parser_ahead_is_hex_frac_p_ident, parser_ahead_fused_exp_ident, parser_assign_op_code, parser_advance, parser_prev_token_end, mk_expr, error_expr, dummy_type_expr, parser_store_expr_box, parser_take_expr_box, f64_hex_literal_from_source, parse_suffix_name_from_source}
 use parser::f128_literal::*
 use parser::types::*
 use parser::stmts::*
@@ -394,6 +394,12 @@ impl Parser {
             self.parse_closure_expr()
         } else if k == TokenKind::PipePipe {
             self.parse_closure_no_params()
+        } else if k == TokenKind::Ident && name_eq_lit(self.current_name(), "decide") && parser_peek_ahead(self, 1) == TokenKind::Ident {
+            // `decide <expr> for A as B within [lo, hi] under simple|guarded(w)`.
+            // Contextual: `decide` followed by an identifier is never otherwise
+            // well-formed, so `decide(x)`, `let decide = ..` and `fn decide` are
+            // untouched (38 such uses in the tree).
+            self.parse_decide_expr()
         } else if k == TokenKind::ContestLower && parser_peek_ahead(self, 1) != TokenKind::LParen {
             // `contest [M1, M2] on x` is the model contest. `contest(a, b)` is the
             // ADR-016 builtin over measured values, an ordinary call.
@@ -591,6 +597,98 @@ impl Parser {
         e.args = reverse_expr_list_opt(rev_models_opt)
         e.left = Some(subject_box)
         parser_store_expr_box(Box::new(e))
+        p
+    }
+
+    // ============================================================
+    // Conformity decision (certified judgement S1b):
+    //   decide <expr> for A as B within [lo, hi] under simple
+    //   decide <expr> for A as B within [lo, hi] under guarded(w)
+    // Desugars to `__sounio_decide(expr, lo, hi, w, rule, "A", "B")`, a call
+    // node carrying DECIDE_MARK in int_val. The checker accepts that callee
+    // only with the mark (E323 otherwise), requires `with Decide`, and checks
+    // that the ontology entails A ⊑ B (E322). rule: 0 simple, 1 guarded.
+    // ============================================================
+
+    fn parse_decide_expr(self) -> Parser with Mut, IO, Panic, Div, Alloc {
+        let start = self.current_span()
+        var p = self.advance()  // skip `decide`
+        p = p.parse_expr()
+        let subject_box = parser_take_expr_box()
+        p = p.expect(TokenKind::For)
+        let a_span = p.current_span()
+        let a_name = p.current_name()
+        p = p.expect_ident()
+        p = p.expect(TokenKind::As)
+        let b_span = p.current_span()
+        let b_name = p.current_name()
+        p = p.expect_ident()
+        if !(parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "within")) {
+            return parser_decide_syntax_error(p, "`within [lo, hi]`")
+        }
+        p = p.advance()
+        p = p.expect(TokenKind::LBracket)
+        p = p.parse_expr()
+        let lo_box = parser_take_expr_box()
+        p = p.expect(TokenKind::Comma)
+        p = p.parse_expr()
+        let hi_box = parser_take_expr_box()
+        p = p.expect(TokenKind::RBracket)
+        if !(parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "under")) {
+            return parser_decide_syntax_error(p, "`under simple` or `under guarded(w)`")
+        }
+        p = p.advance()
+        var rule: i64 = 0
+        var w_expr = mk_expr(ExprKind::ExprFloatLit, p.current_span())
+        w_expr.float_val = 0.0
+        if parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "simple") {
+            p = p.advance()
+        } else if parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "guarded") {
+            p = p.advance()
+            p = p.expect(TokenKind::LParen)
+            p = p.parse_expr()
+            let w_box = parser_take_expr_box()
+            w_expr = *w_box
+            p = p.expect(TokenKind::RParen)
+            rule = 1
+        } else {
+            return parser_decide_syntax_error(p, "`simple` or `guarded(w)` after `under`")
+        }
+        let span = p.span_from(start)
+        var a_lit = mk_expr(ExprKind::ExprStringLit, a_span)
+        a_lit.name = a_name
+        var b_lit = mk_expr(ExprKind::ExprStringLit, b_span)
+        b_lit.name = b_name
+        let rule_lit = expr_int_lit(span, rule)
+        // Arguments 7 and 8 are filled by the checker (S2b): the lines of the
+        // admissibility derivation and their count, carried into the binary.
+        var deriv_list: Option<Box<ExprList>> = None
+        var di: i64 = 0
+        while di < 48 {
+            var empty_lit = mk_expr(ExprKind::ExprStringLit, span)
+            empty_lit.name = empty_name()
+            deriv_list = Some(Box::new(ExprList { label: empty_name(), head: empty_lit, tail: deriv_list }))
+            di = di + 1
+        }
+        var deriv_arr = mk_expr(ExprKind::ExprArrayLit, span)
+        deriv_arr.args = deriv_list
+        let deriv_n = expr_int_lit(span, 0)
+        let l9 = ExprList { label: empty_name(), head: deriv_n, tail: None }
+        let l8 = ExprList { label: empty_name(), head: deriv_arr, tail: Some(Box::new(l9)) }
+        let l7 = ExprList { label: empty_name(), head: b_lit, tail: Some(Box::new(l8)) }
+        let l6 = ExprList { label: empty_name(), head: a_lit, tail: Some(Box::new(l7)) }
+        let l5 = ExprList { label: empty_name(), head: rule_lit, tail: Some(Box::new(l6)) }
+        let l4 = ExprList { label: empty_name(), head: w_expr, tail: Some(Box::new(l5)) }
+        let l3 = ExprList { label: empty_name(), head: *hi_box, tail: Some(Box::new(l4)) }
+        let l2 = ExprList { label: empty_name(), head: *lo_box, tail: Some(Box::new(l3)) }
+        let l1 = ExprList { label: empty_name(), head: *subject_box, tail: Some(Box::new(l2)) }
+        var callee = mk_expr(ExprKind::ExprIdent, start)
+        callee.name = make_name("__sounio_decide")
+        var call = mk_expr(ExprKind::ExprCall, span)
+        call.left = Some(Box::new(callee))
+        call.args = Some(Box::new(l1))
+        call.int_val = decide_mark()
+        parser_store_expr_box(Box::new(call))
         p
     }
 
@@ -2609,4 +2707,18 @@ fn reverse_struct_field_list_loop(
             reverse_struct_field_list_loop(next, Some(Box::new(rev_node)))
         },
     }
+}
+
+// `decide` was recognised but its clauses are malformed: report what is missing
+// and yield an error expression, as the generic recovery path does.
+fn parser_decide_syntax_error(p0: Parser, what: string) -> Parser with Mut, IO, Panic, Div, Alloc {
+    var p = p0
+    p.had_error = true
+    p.error_count = p.error_count + 1
+    if p.error_count <= 20 {
+        parser_report_decide_expected(p.pos, what)
+    }
+    let span = p.current_span()
+    parser_store_expr_box(Box::new(error_expr(span)))
+    p
 }

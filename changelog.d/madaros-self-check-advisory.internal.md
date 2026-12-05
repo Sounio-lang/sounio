@@ -1,0 +1,1 @@
+CI: an advisory step, "Madaros typechecks its own entry point", runs `madaros check self-hosted/compiler/main.sio` with the current-source Madaros on every compiler or stdlib PR (`scripts/ci/madaros_self_check_gate.sh`). It catches the import-closure and privacy errors that lean_single does not enforce and that #3792 merged with. It annotates the run and never blocks a merge.

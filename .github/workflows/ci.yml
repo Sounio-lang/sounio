@@ -188,6 +188,8 @@ jobs:
         run: bash scripts/ci/heap_limit_source_gate.sh
       - name: EISA origin — R7 origin acceptance
         run: bash scripts/ci/eisa_origin_gate.sh
+      - name: Field index by type, never by name hash (ADR-026 amendment)
+        run: bash scripts/ci/field_name_hash_refused_gate.sh
       - name: EISA origin — negative control (RSS-only eadd must fail the gate)
         run: |
           set -euo pipefail
@@ -1347,6 +1349,22 @@ jobs:
         run: bash scripts/ci/gfx1201_encoder_gate.sh --selftest
       - name: gfx1201 encoder (Sounio emitter == C++23 twin == llvm-mc oracle)
         run: bash scripts/ci/gfx1201_encoder_gate.sh
+      - name: SASS encoder gate self-test (mutant must be caught)
+        run: bash scripts/ci/sass_encoder_gate.sh --selftest
+      - name: SASS encoder sm_75/sm_89 (Sounio encoder == C++23 twin == nvdisasm-checked words)
+        run: bash scripts/ci/sass_encoder_gate.sh
+      - name: kir 0-draft gate self-test (lowering mutant must be caught)
+        run: bash scripts/ci/kir0_gfx1201_gate.sh --selftest
+      - name: kir 0-draft rmsnorm -> gfx1201 (Sounio lowering + encoder == hand target via llvm-mc)
+        run: bash scripts/ci/kir0_gfx1201_gate.sh
+      - name: kir 0-draft PTX gate self-test (lowering mutants must be caught)
+        run: bash scripts/ci/kir0_ptx_gate.sh --selftest
+      - name: kir 0-draft rmsnorm -> PTX (Sounio lowering == golden, det@0 lint, shared checker)
+        run: bash scripts/ci/kir0_ptx_gate.sh
+      - name: kir 0-draft SASS gate self-test (lowering mutants must be caught)
+        run: bash scripts/ci/kir0_sass_gate.sh --selftest
+      - name: kir 0-draft rmsnorm -> SASS sm_75/sm_89 (Sounio lowering + encoder == C++23 twins == golden, allowlisted control words)
+        run: bash scripts/ci/kir0_sass_gate.sh
       - name: Feature gate (11 tests)
         run: |
           cp /tmp/sounio-selfhost-linux-x86_64/artifacts/souc-stage2 /tmp/final_boot4.elf
@@ -1895,11 +1913,11 @@ jobs:
         env:
           SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/madaros_kl3_specializer_gate.sh
-      # S2 (ADR draft check-generic-then-specialize): with
-      # SOUNIO_CHECK_GENERIC_BODIES=1, unused generic bodies are checked in the
-      # single-module, specialized multi-module and ontology-cache verdicts; a
-      # valid control and an ontology subclass case stay accepted.
-      - name: Opt-in check of never-instantiated generic bodies (S2)
+      # ADR draft check-generic-then-specialize (S2, S3a, default-on): unused
+      # generic bodies are checked in the single-module, specialized multi-module
+      # and ontology-cache verdicts, on by default (SOUNIO_CHECK_GENERIC_BODIES=0
+      # turns it off); a valid control and an ontology subclass case stay accepted.
+      - name: Check of never-instantiated generic bodies (default on)
         env:
           SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/generic_body_check_gate.sh
@@ -2052,6 +2070,29 @@ jobs:
           SOUNIO_MADAROS_SELF_PARSE_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
           SOUNIO_MADAROS_SELF_PARSE_REPORT_DIR: /tmp/sounio-madaros-current-source-f64-lowering/self-parse
         run: bash scripts/ci/madaros_self_parse_gate.sh
+      # Advisory (decision 2026-12-04): Madaros typechecks its own entry point,
+      # the same command as the fixed-point gate's `check` rung. lean_single,
+      # which most PR gates use, enforces neither import closure nor
+      # cross-module privacy, and the rung runs post-merge only, so #3792
+      # merged with 3 E-NOT-IMPORTED + 4 E175 on the compiler's own source,
+      # found after the merge by the cluster gen2 job 34104 (fixed by #3805).
+      # Placed here, before the knowledge-runtime poll, because a failure of
+      # that poll skips every later step, the post-merge rung included.
+      # continue-on-error: a red result annotates the run; it never blocks a
+      # merge. Reuses the ELF above; no build.
+      - name: Madaros typechecks its own entry point (advisory)
+        continue-on-error: true
+        env:
+          SOUNIO_MADAROS_SELF_CHECK_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+          SOUNIO_MADAROS_SELF_CHECK_LOG: /tmp/sounio-madaros-current-source-f64-lowering/self-check.log
+        run: bash scripts/ci/madaros_self_check_gate.sh
+      # Certified judgement S3a: an independent C++23 checker recomputes every
+      # decision printed by the Sounio kernel from the certificate's exact bits.
+      # Reuses the ELF above through MADAROS_RAW_BIN; no build of Madaros.
+      - name: Judgement certificates are re-checked by the independent C++23 checker
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/judgement_cert_gate.sh
       # Parsing its own tree is the first property; compiling it is the one
       # that ends in a fixed point. These two size the remaining distance, and
       # both reuse the ELF above rather than building anything.
@@ -2758,6 +2799,10 @@ jobs:
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
         run: bash scripts/ci/madaros_heap_reserve_gate.sh
+      - name: Field index never invented from a name (ADR-026 amendment) against the fresh build
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+        run: bash scripts/ci/madaros_field_name_hash_refusal_witness_gate.sh
       - name: KL-7 wide integer safety against the fresh build
         env:
           MADAROS_BIN: /tmp/madaros-ci.elf
@@ -3292,8 +3337,35 @@ jobs:
       # proofs are too heavy for CI and run on the lab cluster through
       # bootstrap/model/seed_proofs.sh; the CPU differential is
       # bootstrap/model/x86diff_gate.sh.
-      - name: Bootstrap x86 model and short seed runs
+      # Measured 2026-12-05: this step builds in 554 s cold on a 4-core cluster node (Slurm
+      # 34232, peak RSS ~16 GiB) and in 583 s on a hosted runner (peak 14.1 GB used of 16 GB),
+      # but it ran past both its 25-minute step timeout and the 35-minute job timeout on four
+      # heads of #3813 and #3816 and was cancelled (40 min); the log of a cancelled job is lost
+      # and the end-of-job trace step never ran. The sampler therefore prints into this step's
+      # own stdout, so the live log shows the last memory, swap, pressure and load figures
+      # before a hang. The proof command itself is unchanged.
+      # Prediction (2026-12-05, before any run of this step): the build's resident peak is
+      # one `lean` process at 9 to 10 GB plus one or two others (13.6 to 14.7 GB used of
+      # 15.98 GB on the passing hosted runs; the one hung run with a trace stopped at 13.4 GB
+      # used, 2.3 GB available, swap 0). Lake 4.33 has no job-count flag, so the peak cannot
+      # be lowered from here without touching the pinned proof line. This step only adds
+      # 8 GB of swap so that an allocation burst past the ceiling pages instead of wedging
+      # the VM. Falsifier: a cold-cache run of this job that hangs with swap_used_mb well
+      # below the added swap in the last sampler lines means swap is not the lever.
+      - name: Add swap headroom for the Lean build
         run: |
+          sudo fallocate -l 8G /swapfile.ci
+          sudo chmod 600 /swapfile.ci
+          sudo mkswap /swapfile.ci
+          sudo swapon /swapfile.ci
+          free -m
+      - name: Bootstrap x86 model and short seed runs
+        timeout-minutes: 25
+        run: |
+          (while sleep 30; do
+            echo "[watch $(date -u +%T)] $(free -m | awk 'NR==2{u=$3;a=$7} NR==3{s=$3} END{print "used_mb=" u " avail_mb=" a " swap_used_mb=" s}') load=$(cut -d' ' -f1-3 /proc/loadavg) psi_mem=$(head -1 /proc/pressure/memory 2>/dev/null)"
+            ps -eo pid,etimes,rss,comm --sort=-rss | head -3
+          done) &
           bash bootstrap/model/gen_seed_data.sh /tmp/SeedData.fresh.lean
           cmp /tmp/SeedData.fresh.lean formal/Bootstrap/SeedData.lean
           cd formal
@@ -3341,6 +3413,17 @@ jobs:
       # negative controls. Fault injection (INJECT=1) runs by hand.
       - name: Bootstrap spr1_check differential (second stage-1 checker)
         run: bash bootstrap/model/spr1_check_gate.sh 2000 0
+      # L1₀, the seed assembler of root A, written in its own language: the
+      # committed listing l1-0.hex is sporos-asm --listing of l1-0.sexp and
+      # seed-a rebuilds Prog.enc (asm l1-0.sexp) from it; spr1_check accepts it;
+      # on sporos_vm it reproduces itself from its source; and on ~3,000 texts
+      # (boundaries, every primitive, generated programs, mutations) it agrees
+      # with sporos-asm, the specification compiled, in exit code and bytes.
+      - name: Bootstrap L1₀ self-reproduction and differential against the spec
+        run: |
+          (cd formal && lake build sporos-asm)
+          sh bootstrap/model/l1_0_diff.sh --selftest
+          sh bootstrap/model/l1_0_diff.sh 1 400 1500
       # X86Uni (X86Int plus the seeds' narrow forms) against the CPU, 60,000 cases
       # over every form; the narrow forms at least 1,200 cases each.
       - name: Bootstrap X86Uni CPU differential

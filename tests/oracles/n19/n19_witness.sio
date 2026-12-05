@@ -1,0 +1,253 @@
+// N-19 witnesses W1-W3: the Sounio invariance instrument (phase 1).
+// Claim: claude/novelty/2026-12-02-N-19-erlangen-ontology.md
+// Predictions (written before this file): claude/backlog/2026-12-02-N-19-witnesses-prediction.md
+//
+// A statement is meaningful for a consumer's question iff its verdict is
+// invariant under the group of transformations that do not matter for that
+// question (Luce-Narens meaningfulness). This instrument decides invariance
+// by enumeration; it is not the type checker (phase 2).
+//
+// Twins (diversity rule): tests/oracles/n19/n19_twin.cpp (C++23, numeric),
+// tests/oracles/n19/N19Oracle.hs (Haskell, exact), tests/oracles/n19/n19_twin.fsx (F#).
+// All four print the same lines; the receipt is their agreement.
+//
+// Shared pseudo-random stream: Park-Miller minstd, seed 20261202,
+// restarted at the start of each witness.
+
+fn minstd_next(x: i64) -> i64 {
+    (x * 48271) % 2147483647
+}
+
+// ---------------------------------------------------------------- W1
+// Instants enumerated at minute resolution over 2020-01-01 .. 2025-12-31.
+// Day numbers count from 1970-01-01 (a Thursday); weekday 0 = Sunday.
+
+fn weekday(z: i64) -> i64 {
+    (z + 4) % 7
+}
+
+fn business(z: i64) -> i64 {
+    let w = weekday(z)
+    if w >= 1 && w <= 5 { return 1 }
+    0
+}
+
+// Local calendar day of UTC minute m of day z, seen from an offset of h hours.
+fn local_day(z: i64, m: i64, h: i64) -> i64 {
+    let t = m + 60 * h
+    if t < 0 { return z - 1 }
+    if t >= 1440 { return z + 1 }
+    z
+}
+
+// Program A: business-day label computed in the SERVER's zone.
+fn label_a(z: i64, m: i64, server_h: i64) -> i64 {
+    business(local_day(z, m, server_h))
+}
+
+// Program B: label computed in the CUSTOMER's declared zone (-3 h);
+// the server zone is an argument it receives and does not read.
+fn label_b(z: i64, m: i64, server_h: i64) -> i64 {
+    business(local_day(z, m, 0 - 3))
+}
+
+fn w1_line(h: i64) with IO, Mut {
+    var fa = 0
+    var fb = 0
+    var z = 18262
+    while z < 18262 + 2192 {
+        var m = 0
+        while m < 1440 {
+            if label_a(z, m, h) != label_a(z, m, 0) { fa = fa + 1 }
+            if label_b(z, m, h) != label_b(z, m, 0) { fb = fb + 1 }
+            m = m + 1
+        }
+        z = z + 1
+    }
+    print("W1 h="); print_int(h)
+    print(" A="); print_int(fa)
+    print(" B="); print_int(fb)
+    print("\n")
+}
+
+// ---------------------------------------------------------------- W2
+// Cockcroft-Gault (male), SCr in mg/dL; path 2 goes through umol/L with the
+// creatinine bridge factor 88.4 (molar mass 113.12 g/mol) and back.
+
+fn band(x: f64) -> i64 {
+    if x >= 50.0 { return 0 }
+    if x >= 30.0 { return 1 }
+    if x >= 15.0 { return 2 }
+    3
+}
+
+fn w2(n: i64, seed: i64) with IO, Mut {
+    var x = seed
+    var i = 0
+    var eq = 0
+    var flips = 0
+    var ck1 = 0
+    var ck2 = 0
+    while i < n {
+        x = minstd_next(x)
+        let age = 18 + x % 73
+        x = minstd_next(x)
+        let w = 40.0 + 110.0 * ((x as f64) / 2147483647.0)
+        x = minstd_next(x)
+        let scr = 0.4 + 7.6 * ((x as f64) / 2147483647.0)
+        let num = (140.0 - (age as f64)) * w
+        let c1 = num / (72.0 * scr)
+        let su = scr * 88.4
+        let c2 = num / (72.0 * (su / 88.4))
+        if c1 == c2 { eq = eq + 1 }
+        if band(c1) != band(c2) { flips = flips + 1 }
+        ck1 = (ck1 + f64_to_bits(c1) % 1000003) % 1000000007
+        ck2 = (ck2 + f64_to_bits(c2) % 1000003) % 1000000007
+        i = i + 1
+    }
+    print("W2 n="); print_int(n)
+    print(" eq="); print_int(eq)
+    print(" flips="); print_int(flips)
+    print(" ck1="); print_int(ck1)
+    print(" ck2="); print_int(ck2)
+    print("\n")
+}
+
+// ---------------------------------------------------------------- W3
+// PHQ-9: nine items coded 0..3. A recoding g maps item i's code c to g[4i+c].
+// Q-count: >= 5 items at category >= 2, including item 0 or item 1.
+// Q-sum:   total >= 10.
+// qsum_repr counts recodings for which SOME single recoded threshold
+// reproduces the original Q-sum verdict on all 4^9 patterns.
+
+fn pow4(k: i64) -> i64 with Mut {
+    var r = 1
+    var i = 0
+    while i < k { r = r * 4; i = i + 1 }
+    r
+}
+
+// mode 0: per-item strictly increasing (ordinal group)
+// mode 1: common affine a*c + b (interval group, one map for all items)
+// mode 2: per-item affine a_i*c + b_i
+fn w3(mode: i64, recodings: i64, seed: i64) with IO, Mut {
+    var g: [i64; 36] = [0; 36]
+    var x = seed
+    var k = 0
+    var qcount_flips = 0
+    var qsum_flips = 0
+    var qsum_tflips = 0
+    var repr = 0
+    let npat = pow4(9)
+    while k < recodings {
+        var a_common = 0
+        var b_common = 0
+        if mode == 1 {
+            x = minstd_next(x)
+            a_common = x % 5 + 1
+            x = minstd_next(x)
+            b_common = x % 6
+        }
+        var i = 0
+        while i < 9 {
+            if mode == 0 {
+                var c = 0
+                var acc = 0
+                while c < 4 {
+                    x = minstd_next(x)
+                    acc = acc + x % 10 + 1
+                    g[i * 4 + c] = acc
+                    c = c + 1
+                }
+            }
+            if mode == 1 {
+                var c = 0
+                while c < 4 { g[i * 4 + c] = a_common * c + b_common; c = c + 1 }
+            }
+            if mode == 2 {
+                x = minstd_next(x)
+                let ai = x % 5 + 1
+                x = minstd_next(x)
+                let bi = x % 6
+                var c = 0
+                while c < 4 { g[i * 4 + c] = ai * c + bi; c = c + 1 }
+            }
+            i = i + 1
+        }
+        // Transformed threshold for the common affine case: a*10 + 9b.
+        let t_affine = a_common * 10 + 9 * b_common
+        var max_below = 0 - 1
+        var min_above = 1000000
+        var p = 0
+        while p < npat {
+            var q = p
+            var s = 0
+            var sr = 0
+            var cnt = 0
+            var cntr = 0
+            var core = 0
+            var corer = 0
+            var j = 0
+            while j < 9 {
+                let d = q % 4
+                q = q / 4
+                s = s + d
+                let v = g[j * 4 + d]
+                sr = sr + v
+                if d >= 2 {
+                    cnt = cnt + 1
+                    if j <= 1 { core = 1 }
+                }
+                if v >= g[j * 4 + 2] {
+                    cntr = cntr + 1
+                    if j <= 1 { corer = 1 }
+                }
+                j = j + 1
+            }
+            var qc = 0
+            if cnt >= 5 && core == 1 { qc = 1 }
+            var qcr = 0
+            if cntr >= 5 && corer == 1 { qcr = 1 }
+            if qc != qcr { qcount_flips = qcount_flips + 1 }
+            var qs = 0
+            if s >= 10 { qs = 1 }
+            var qsr = 0
+            if sr >= 10 { qsr = 1 }
+            if qs != qsr { qsum_flips = qsum_flips + 1 }
+            if mode == 1 {
+                var qst = 0
+                if sr >= t_affine { qst = 1 }
+                if qs != qst { qsum_tflips = qsum_tflips + 1 }
+            }
+            if s < 10 {
+                if sr > max_below { max_below = sr }
+            } else {
+                if sr < min_above { min_above = sr }
+            }
+            p = p + 1
+        }
+        if max_below < min_above { repr = repr + 1 }
+        k = k + 1
+    }
+    print("W3 mode="); print_int(mode)
+    print(" recodings="); print_int(recodings)
+    print(" qcount_flips="); print_int(qcount_flips)
+    print(" qsum_flips="); print_int(qsum_flips)
+    print(" qsum_tflips="); print_int(qsum_tflips)
+    print(" qsum_repr="); print_int(repr)
+    print("\n")
+}
+
+fn main() -> i64 with IO, Mut {
+    print("N19 instrument=sounio\n")
+    var h = 0 - 12
+    while h <= 14 {
+        w1_line(h)
+        h = h + 1
+    }
+    w2(1000000, 20261202)
+    w3(0, 200, 20261202)
+    w3(1, 200, 20261202)
+    w3(2, 200, 20261202)
+    0
+}
