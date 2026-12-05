@@ -23,6 +23,7 @@ import SounioPrivateOperands
 import SounioPrivateExecution
 import SounioRawCallStack
 import SounioExportPermissions
+import SounioHeapWT
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -196,3 +197,52 @@ import SounioExportPermissions
 #print axioms Sounio.ModulePrivacy.Calls.Exports.alias_only_two_exports
 #print axioms Sounio.ModulePrivacy.Calls.Exports.alias_other_checks
 #print axioms Sounio.ModulePrivacy.Calls.Exports.same_tag_alias_write_allowed
+
+-- N-14 option A: lifetime and heap type preservation.
+#print axioms Sounio.ModulePrivacy.Calls.WT.lift_at
+#print axioms Sounio.ModulePrivacy.Calls.WT.lift_reg
+#print axioms Sounio.ModulePrivacy.Calls.WT.fresh_extends
+#print axioms Sounio.ModulePrivacy.Calls.WT.overwrite_extends
+#print axioms Sounio.ModulePrivacy.Calls.WT.whole_value_write
+#print axioms Sounio.ModulePrivacy.Calls.WT.assign_ptr
+#print axioms Sounio.ModulePrivacy.Calls.WT.parameter_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.untrusted_local
+#print axioms Sounio.ModulePrivacy.Calls.WT.wt_step
+#print axioms Sounio.ModulePrivacy.Calls.WT.wt_supplies_read
+#print axioms Sounio.ModulePrivacy.Calls.WT.arbitrary_fresh_aliases_fail
+#print axioms Sounio.ModulePrivacy.Calls.WT.initialize_reserved
+#print axioms Sounio.ModulePrivacy.Calls.WT.four_step_stale_read
+#print axioms Sounio.ModulePrivacy.Calls.WT.trusted_cast_fails_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.resolved_shadow
+#print axioms Sounio.ModulePrivacy.Calls.WT.local_shadow
+#print axioms Sounio.ModulePrivacy.Calls.WT.step_shadow
+#print axioms Sounio.ModulePrivacy.Calls.WT.stale_has_live_saved_alias
+#print axioms Sounio.ModulePrivacy.Calls.WT.dispatch_stack
+#print axioms Sounio.ModulePrivacy.Calls.WT.next_stack_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.observe_saved
+#print axioms Sounio.ModulePrivacy.Calls.WT.release_preserves
+#print axioms Sounio.ModulePrivacy.Calls.WT.choose_vacant
+#print axioms Sounio.ModulePrivacy.Calls.WT.allocated_nonzero
+#print axioms Sounio.ModulePrivacy.Calls.WT.moving_preserves
+#print axioms Sounio.ModulePrivacy.Calls.WT.kept_preserves
+#print axioms Sounio.ModulePrivacy.Calls.WT.allocation_preserves
+#print axioms Sounio.ModulePrivacy.Calls.WT.first_write_preserves
+#print axioms Sounio.ModulePrivacy.Calls.WT.dispatch_has_command
+#print axioms Sounio.ModulePrivacy.Calls.WT.lifetime_gate_excludes_untrusted
+#print axioms Sounio.ModulePrivacy.Calls.WT.prim_keeps_stack
+#print axioms Sounio.ModulePrivacy.Calls.WT.estep_untrusted
+#print axioms Sounio.ModulePrivacy.Calls.WT.set_option_ok
+#print axioms Sounio.ModulePrivacy.Calls.WT.allocate_origin
+#print axioms Sounio.ModulePrivacy.Calls.WT.prim_origin
+#print axioms Sounio.ModulePrivacy.Calls.WT.protected_primitive_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.live_supplies_read
+#print axioms Sounio.ModulePrivacy.Calls.WT.estep_origin
+#print axioms Sounio.ModulePrivacy.Calls.WT.empty_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.issued_under_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.t1a_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.t5_wt
+#print axioms Sounio.ModulePrivacy.Calls.WT.protected_lifetime_step
+#print axioms Sounio.ModulePrivacy.Calls.WT.stale_release_refused_by_gate
+#print axioms Sounio.ModulePrivacy.Calls.WT.numeric_bound_alone_insufficient
+#print axioms Sounio.ModulePrivacy.Calls.WT.protected_realloc_execution
+#print axioms Sounio.ModulePrivacy.Calls.WT.safe_move_no_alias

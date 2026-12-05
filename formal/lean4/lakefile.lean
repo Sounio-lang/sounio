@@ -826,6 +826,9 @@ lean_lib «SounioRawCallStack» where
 lean_lib «SounioExportPermissions» where
 
 @[default_target]
+lean_lib «SounioHeapWT» where
+
+@[default_target]
 lean_lib «Det» where
   srcDir := "det"
 

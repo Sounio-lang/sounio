@@ -683,6 +683,11 @@ theorem lifetime_gate_excludes_untrusted {p imports s prim kont}
   · have bad := effects.2.2 mask; simp [out] at bad
   · have bad := effects.2.1 row; simp [out] at bad
 
+theorem prim_keeps_stack {s mid} (prim : Prim) (changed : evalPrim s prim = some mid) :
+    mid.core.stack = s.core.stack := by
+  cases prim <;> simp only [evalPrim,allocation,runPrim,Bind.bind,Option.bind,pure] at changed
+  all_goals repeat' first | (split at changed <;> try dsimp only at changed) | contradiction | cases changed <;> rfl
+
 theorem estep_untrusted {p imports s next} (old : WellTyped s)
     (outside : NonTrusted p s.core) (gate : Gate p imports s.core)
     (ordinary : CommandsAt s.core fun f c =>
@@ -717,11 +722,8 @@ theorem estep_untrusted {p imports s next} (old : WellTyped s)
         | release | resizeMove | resizeStay =>
           exact False.elim (lifetime_gate_excludes_untrusted outside gate
             (fun f tail c rest stk code => (ordinary f tail c rest stk code).1) dis rfl)
-      have stackSame : mid.core.stack = s.core.stack := by
-        cases prim <;> simp only [evalPrim,allocation,runPrim,Bind.bind,Option.bind,pure,Option.pure] at changed
-        all_goals repeat' first | (split at changed <;> try dsimp only at changed) | contradiction | cases changed <;> rfl
       refine ⟨good.1,next_stack_wt dis ?_⟩
-      rw [← stackSame]
+      rw [← prim_keeps_stack prim changed]
       exact good.2
 
 
@@ -799,8 +801,9 @@ theorem protected_primitive_wt {s next prim} (old : WellTyped s)
 
 theorem live_supplies_read {s c} (wt : WellTyped s) (types : OperandTypes s.core.world c.op) :
     RuntimeMatch s.core.world c := by
-  have shadowMatch := wt_supplies_read (c:=c) wt.1 (show OperandTypes (shadow s).world c.op from by
-    cases op : c.op <;> simpa [op,OperandTypes,shadow] using types)
+  have liftedTypes : OperandTypes (shadow s).world c.op := by
+    cases op : c.op <;> simp_all [OperandTypes,shadow]
+  have shadowMatch := wt_supplies_read (c:=c) wt.1 liftedTypes
   cases op : c.op <;> simp only [RuntimeMatch,op] <;> try trivial
   intro pair mapped
   simp only [RuntimeMatch,op] at shadowMatch
@@ -852,10 +855,15 @@ def TrustedWT (p : Program) (imports : Imports) (start : Memory) : Prop :=
   ∀ s t, MReach p imports start s → TrustedAt p s → WellTyped s →
     estep p imports s = .running t → WellTyped t
 
+def LifetimeDischarge (mode : Mode) (p : Program) (imports : Imports) (s : State) : Prop :=
+  CommandsAt s fun _ c => ∀ prim kont, dispatch p imports s = some (prim,kont) →
+    requiresRaw prim = true → c.handler = true →
+      mark mode ((s.world.reg.pointer.map Ptr.marks).getD clean) = false
+
 def CheckedProgram (p : Program) (imports : Imports) (mode : Mode) (start : Memory) : Prop :=
   ∀ s, MReach p imports start s →
     CommandsAt s.core (fun f c => Typing p mode s.core.world f c) ∧
-    Gate p imports s.core ∧
+    Gate p imports s.core ∧ LifetimeDischarge mode p imports s.core ∧
     CommandsAt s.core (fun f c => trusted p f.fn.owner = false → Formation (shadow s).world c.op)
 
 theorem empty_wt (f : Fn) : WellTyped (minitial f) := by
@@ -876,7 +884,7 @@ theorem issued_under_wt {p : Program} {imports mode f last} {entry : Nat}
     have init : enter p entry = some (initial f) := by simp [enter,initial,launch]
     exact ⟨empty_wt f,enter_ok init⟩
   | @snoc s t past ev ih =>
-    obtain ⟨localTypes,gate,formation⟩ := typed s past
+    obtain ⟨localTypes,gate,_,formation⟩ := typed s past
     refine ⟨?_,estep_origin ih.2 ih.1 localTypes ev⟩
     by_cases trustedNow : TrustedAt p s
     · exact trustedPreserves s t past trustedNow ih.1 ev
@@ -904,4 +912,101 @@ theorem t5_wt {p : Program} {imports f last} {entry : Nat} (launch : p[entry]? =
 #print axioms protected_primitive_wt
 #print axioms t1a_wt
 #print axioms t5_wt
+
+/-- Moving copies the old payload. A self-reference inside the moved cell
+survives at its new address unless relocation rewrites that field. -/
+def ReleaseSafe (prim : Prim) (s : Memory) : Prop :=
+  (prim = .release ∨ prim = .resizeMove) →
+    ∀ q, s.core.world.reg.pointer = some q → NoLiveAlias s q.addr ∧
+      (prim = .resizeMove → ∀ h, s.core.world.heap q.addr = some (.privateVal h) →
+        (h.ckPtr : Int) ≠ q.addr)
+
+theorem protected_lifetime_step {p imports s next prim kont}
+    (old : WellTyped s) (dispatches : dispatch p imports s.core = some (prim,kont))
+    (required : requiresRaw prim = true) (gate : Gate p imports s.core)
+    (effects : CommandsAt s.core fun f c => Effects p f c)
+    (aliases : ReleaseSafe prim s) (ev : estep p imports s = .running next) :
+    TrustedAt p s ∧ WellTyped next := by
+  obtain ⟨f,tail,c,rest,stk,code⟩ := dispatch_has_command dispatches
+  have fx := effects f tail c rest stk code
+  refine ⟨⟨f,tail,stk,?_⟩,?_⟩
+  · rcases gate f tail c rest stk code prim kont dispatches required with handled|row
+    · exact fx.2.2 handled
+    · exact fx.2.1 row
+  · cases pc : evalPrim s prim with
+    | none => simp [estep,dispatches,pc] at ev
+    | some mid =>
+      simp [estep,dispatches,pc] at ev; subst next
+      have good := protected_primitive_wt old (fun change q hp => (aliases change q hp).1) pc
+      refine ⟨good.1,next_stack_wt dispatches ?_⟩
+      rw [← prim_keeps_stack prim pc]
+      exact good.2
+
+theorem stale_release_refused_by_gate : ¬ Gate reuseProgram primitiveTable stale.core := by
+  intro gate
+  let f := stale.core.stack[0]'(by decide)
+  have bad := gate f _ ⟨.call 11,false⟩ _ (by rfl) (by rfl) .release _ (by rfl) rfl
+  cases bad <;> contradiction
+
+def badIndexFn : Fn := ⟨0,false,[⟨.index 2 1,false⟩]⟩
+def twoCells : Heap := put (put (fun _ => none) 1 (.privateVal ⟨0,1,.issued,0,0⟩))
+  2 (.privateVal ⟨0,2,.issued,0,0⟩)
+def indexInitial : State :=
+  ⟨⟨ptrAt emptyRegs 1 .allocation clean (some (0,1)),twoCells,3⟩,
+    [⟨badIndexFn,badIndexFn.code,emptyRegs⟩]⟩
+
+theorem numeric_bound_alone_insufficient :
+    let after := match step [badIndexFn] indexInitial with | .running s => s | _ => indexInitial
+    NonTrusted [badIndexFn] indexInitial ∧ HeapWT indexInitial ∧ ¬ HeapWT after := by
+  refine ⟨?_,?_,?_⟩
+  · intro f tail eq; cases eq; rfl
+  · refine ⟨assign_ptr (.inr ⟨_,rfl,rfl⟩),?_⟩
+    intro x mem
+    change x ∈ [_] at mem
+    cases List.mem_singleton.mp mem
+    intro q eq; cases eq
+  · intro ok
+    obtain zero|⟨d,found,ty⟩ := ok.1 _ rfl
+    · contradiction
+    · change some (.privateVal ⟨0,2,.issued,0,0⟩ : Data) = some d at found
+      cases found; cases ty
+
+def safeOwner : Fn := ⟨0,false,[⟨.integer 7,false⟩,⟨.call 10,false⟩,
+  ⟨.call 13,true⟩,⟨.call 12,true⟩,⟨.call 11,true⟩,⟨.call 10,false⟩]⟩
+def safeAt (n : Nat) : Memory :=
+  match mrun [safeOwner] primitiveTable (minitial safeOwner) n with
+  | .running s => s
+  | _ => minitial safeOwner
+
+theorem protected_realloc_execution :
+    trusted [safeOwner] 0 = true ∧
+    ((safeAt 3).core.world.reg.pointer.map Ptr.addr) = some 1 ∧
+    (safeAt 4).core.world.heap 1 = none ∧ (safeAt 4).core.world.heap 2 = some (.word 7) ∧
+    (safeAt 5).core.world.heap 2 = none ∧ (safeAt 6).core.world.heap 2 = some (.word 7) :=
+  ⟨rfl,rfl,rfl,rfl,rfl,rfl⟩
+
+theorem safe_move_no_alias : ReleaseSafe .resizeMove (safeAt 3) := by
+  intro change q hp
+  change some _ = some q at hp
+  cases Option.some.inj hp
+  refine ⟨⟨?_,?_,?_,?_⟩,?_⟩
+  · intro f mem ptr has
+    change f ∈ [_] at mem
+    cases List.mem_singleton.mp mem
+    cases has
+  · exact ⟨by decide,by intro h eq; cases eq⟩
+  · intro f mem
+    change f ∈ [_] at mem
+    cases List.mem_singleton.mp mem
+    exact ⟨by decide,by intro h eq; cases eq⟩
+  · intro k h other cell
+    change (if k = 1 then some (Data.word 7) else none) = _ at cell
+    split at cell <;> contradiction
+  · intro moved h cell; cases cell
+
+#print axioms protected_lifetime_step
+#print axioms stale_release_refused_by_gate
+#print axioms numeric_bound_alone_insufficient
+#print axioms protected_realloc_execution
+#print axioms safe_move_no_alias
 end Sounio.ModulePrivacy.Calls.WT
