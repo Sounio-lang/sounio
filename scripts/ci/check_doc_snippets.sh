@@ -18,7 +18,9 @@ for arg in "$@"; do
   if [[ "$arg" == --verbose ]]; then VERBOSE=1; elif [[ "$arg" == --audit-all ]]; then AUDIT_ALL=1; else TARGET_DIR="$arg"; fi
 done
 if [[ -z "$TARGET_DIR" ]]; then
-  TARGET_DIRS=("$REPO_ROOT/docs/training/rosetta" "$REPO_ROOT/website/src/content/docs")
+  website_root="$REPO_ROOT/website/src/content/docs"
+  if [[ "$AUDIT_ALL" == 1 ]]; then website_root="$REPO_ROOT/website/src/content"; fi
+  TARGET_DIRS=("$REPO_ROOT/docs/training/rosetta" "$website_root")
 else
   TARGET_DIRS=("$TARGET_DIR")
 fi
@@ -58,12 +60,17 @@ done
 CONTRACTS="${DOC_SNIPPET_CONTRACTS:-$REPO_ROOT/scripts/ci/doc_snippet_contracts.tsv}"
 if [[ -z "$TARGET_DIR" && "$AUDIT_ALL" == 0 ]]; then
   [[ -f "$CONTRACTS" ]] || { echo "FAIL: selected-sample contract missing" >&2; exit 1; }
+  declare -A extra_docs=()
   declare -A contract_kind contract_hash contract_fixture contract_fhash contract_verdict contract_note seen
   while IFS=$'\t' read -r doc idx hash kind fixture fhash verdict note extra; do
     [[ -z "$doc" || "$doc" == \#* ]] && continue
     [[ -z "$extra" && "$doc" != /* && "$doc" != *..* && "$doc" =~ ^(docs/|website/) && "$idx" =~ ^[0-9]+$ && "$hash" =~ ^[0-9a-f]{64}$ && -n "$note" ]] || { echo "FAIL: malformed contract row $doc:$idx" >&2; exit 1; }
     if [[ "$kind" == negative && ! "$note" =~ ^E[0-9]{3,4}$ ]]; then echo "FAIL: negative requires reviewed diagnostic code" >&2; exit 1; fi
     if [[ "$kind" == linked-fixture && "$verdict" == negative && "$note" != "confidence|epsilon|ε|E036|bound is not tight" ]]; then echo "FAIL: linked-negative requires canonical KL5 refusal matcher" >&2; exit 1; fi
+    case "$doc" in
+      website/src/content/docs/*) ;; # Already extracted with the default roots.
+      website/src/content/*) extra_docs["$doc"]=1 ;;
+    esac
     key="$REPO_ROOT/$doc:$idx"
     [[ -z "${contract_kind[$key]+x}" ]] || { echo "FAIL: duplicate contract $key" >&2; exit 1; }
     case "$kind:$verdict" in standalone:positive|negative:negative|contextual:none|linked-fixture:positive|linked-fixture:negative) ;; *) echo "FAIL: unsupported contract kind/verdict $key" >&2; exit 1;; esac
@@ -75,6 +82,7 @@ if [[ -z "$TARGET_DIR" && "$AUDIT_ALL" == 0 ]]; then
     fi
     contract_kind[$key]="$kind"; contract_hash[$key]="$hash"; contract_fixture[$key]="$fixture"; contract_fhash[$key]="$fhash"; contract_verdict[$key]="$verdict"; contract_note[$key]="$note"
   done < "$CONTRACTS"
+  for doc in "${!extra_docs[@]}"; do extract_snippets "$REPO_ROOT/$doc"; done
   [[ ${#contract_kind[@]} -gt 0 ]] || { echo 'FAIL: empty selected sample'; exit 1; }
 fi
 shopt -s nullglob
