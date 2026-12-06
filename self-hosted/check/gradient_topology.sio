@@ -1,0 +1,378 @@
+module check::gradient_topology
+
+use parser::ast::*
+use ir::ir::{ir_name_eq, ir_name_eq_lit}
+
+// The normal checker sets this only when it checks the positional builtin.
+pub var GTT_QUERY_SEEN: i64 = 0
+
+// Bits 0..7 are the positional channels checked by lean_single. Bit 8
+// stands for a measured source beyond that window. Bits 9..24 denote
+// formal parameters, substituted by the argument footprints at a direct call.
+// -1 is an opaque footprint and therefore never proves a channel absent.
+var GTT_NAMES: [Name; 1024]
+var GTT_VALUES: [i64; 1024]
+var GTT_COUNT: i64 = 0
+var GTT_MAY_ALLOCATE_CHANNELS: i64 = 0
+var GTT_STEPS: i64 = 0
+var GTT_CHANNEL: i64 = 0
+var GTT_FILE_ID: i64 = 0
+var GTT_PROVISIONAL: i64 = 0
+var GTT_RETURN: i64 = 0
+var GTT_BAD: i64 = 0
+var GTT_EXHAUSTED: i64 = 0
+
+struct GttSummary {
+    name: Name,
+    parameters: i64,
+    file_id: i64,
+    next: Option<Box<GttSummary>>,
+}
+var GTT_SUMMARIES: Option<Box<GttSummary>> = None
+
+fn gtt_find(name: Name) -> i64 with Mut, Panic, Div {
+    var i = GTT_COUNT
+    while i > 0 {
+        i = i - 1
+        if ir_name_eq(GTT_NAMES[i as usize], name) { return i }
+    }
+    0 - 1
+}
+
+fn gtt_bind(name: Name, value: i64) with Mut, Panic {
+    if GTT_COUNT >= 1024 { GTT_EXHAUSTED = 1; return }
+    GTT_NAMES[GTT_COUNT as usize] = name
+    GTT_VALUES[GTT_COUNT as usize] = value
+    GTT_COUNT = GTT_COUNT + 1
+}
+
+fn gtt_summary(name: Name) -> i64 with Mut, Panic, Div {
+    var cur = GTT_SUMMARIES
+    while true {
+        match cur {
+            Some(node) => {
+                if (*node).file_id == GTT_FILE_ID && ir_name_eq((*node).name, name) { return (*node).parameters }
+                cur = (*node).next
+            }
+            None => break
+        }
+    }
+    0 - 1
+}
+
+fn gtt_opt(opt: Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc, IO {
+    match opt {
+        Some(e) => gtt_expr(&*e)
+        None => 0
+    }
+}
+
+fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
+    var name = empty_name()
+    match (*e).left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent { name = (*callee).name }
+        }
+        None => {}
+    }
+    let local = gtt_find(name)
+    var used = gtt_summary(name)
+    if local >= 0 {
+        // A reference to an analyzed fn has no environment. A closure can
+        // contribute a captured channel absent from all explicit arguments.
+        used = if GTT_VALUES[local as usize] == 33554432 { 65535 } else { 0 - 1 }
+    }
+    var result: i64 = 0
+    var first: i64 = 0
+    var j: i64 = 0 - 1
+    var k: i64 = 0 - 1
+    var pos: i64 = 0
+    var args = (*e).args
+    while true {
+        match args {
+            Some(arg) => {
+                let mask = gtt_expr(&(*arg).head)
+                if pos == 0 { first = mask }
+                if (*arg).head.kind == ExprKind::ExprIntLit {
+                    if pos == 1 { j = (*arg).head.int_val }
+                    if pos == 2 { k = (*arg).head.int_val }
+                }
+                if pos >= 16 || (used & (1 << pos)) != 0 { result = result | mask }
+                args = (*arg).tail
+                pos = pos + 1
+            }
+            None => break
+        }
+    }
+    if ir_name_eq_lit(name, "measure") && local < 0 {
+        GTT_MAY_ALLOCATE_CHANNELS = 1
+        let ch = GTT_CHANNEL
+        if ch < 0 { return 0 - 1 }
+        GTT_CHANNEL = ch + 1
+        if ch >= 8 { return 256 }
+        return 1 << ch
+    }
+    if ir_name_eq_lit(name, "hessian_of") && local < 0 {
+        // Unknown parameter channels and opaque values cannot prove absence.
+        if GTT_PROVISIONAL == 0 && GTT_EXHAUSTED == 0 && first > 0 && first < 512 && j >= 0 && j < 8 && k >= 0 && k < 8 {
+            if (first & (1 << j)) == 0 || (first & (1 << k)) == 0 {
+                print("error: hessian_of: requested channel not in expression's gradient topology (GTT refusal) at ")
+                print_int((*e).span.start)
+                print("\n")
+                GTT_BAD = 1
+            }
+        }
+        return 0
+    }
+    if used < 0 {
+        // An opaque call may introduce callee-internal measurement channels.
+        // Later positional indices then have no proven correspondence.
+        GTT_CHANNEL = 0 - 1
+        GTT_MAY_ALLOCATE_CHANNELS = 1
+        return 0 - 1
+    }
+    result
+}
+
+fn gtt_block(b: &Block) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let base = GTT_COUNT
+    var stmts = (*b).stmts
+    var last: i64 = 0
+    while true {
+        match stmts {
+            Some(node) => {
+                let stmt = (*node).head
+                last = gtt_opt(stmt.expr)
+                if stmt.kind == StmtKind::StmtLet || stmt.kind == StmtKind::StmtVar {
+                    gtt_bind(stmt.name, last)
+                }
+                if stmt.kind == StmtKind::StmtAssign {
+                    match stmt.target {
+                        Some(t) => {
+                            if (*t).kind == ExprKind::ExprIdent {
+                                let i = gtt_find((*t).name)
+                                if i >= 0 {
+                                    if stmt.assign_op != AssignOp::AssignEq { last = last | GTT_VALUES[i as usize] }
+                                    GTT_VALUES[i as usize] = last
+                                }
+                            } else {
+                                // A field/index/pointer store can change a previously tracked local.
+                                GTT_EXHAUSTED = 1
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                stmts = (*node).tail
+            }
+            None => break
+        }
+    }
+    GTT_COUNT = base
+    last
+}
+
+// Iterate loop-carried bindings to a fixed point before checking the body.
+// Each iteration revisits the same source measurement sites. A bounded
+// iteration that cannot establish convergence widens to the opaque state.
+fn gtt_loop(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let count = GTT_COUNT
+    let first_channel = GTT_CHANNEL
+    var incoming: [i64; 1024] = [0; 1024]
+    var result: i64 = 0
+    var pass: i64 = 0
+    var stable = false
+    GTT_PROVISIONAL = GTT_PROVISIONAL + 1
+    while true {
+        var i: i64 = 0
+        while i < count { incoming[i as usize] = GTT_VALUES[i as usize]; i = i + 1 }
+        GTT_CHANNEL = first_channel
+        let condition = gtt_opt((*e).left)
+        result = result | condition
+        if (*e).kind == ExprKind::ExprForIn { gtt_bind((*e).name, condition) }
+        match (*e).block {
+            Some(b) => { result = result | gtt_block(&*b) }
+            None => {}
+        }
+        GTT_COUNT = count
+        var changed = false
+        i = 0
+        while i < count {
+            GTT_VALUES[i as usize] = incoming[i as usize] | GTT_VALUES[i as usize]
+            if GTT_VALUES[i as usize] != incoming[i as usize] { changed = true }
+            i = i + 1
+        }
+        if stable { break }
+        pass = pass + 1
+        if pass >= 16 && changed { GTT_EXHAUSTED = 1 }
+        if !changed || GTT_EXHAUSTED != 0 {
+            // Check the body once at the loop invariant, including zero trips.
+            stable = true
+            GTT_PROVISIONAL = GTT_PROVISIONAL - 1
+        }
+    }
+    result
+}
+
+fn gtt_bind_pattern(pat: &Pattern, sources: i64) with Mut, Panic, Div, Alloc {
+    if (*pat).kind == PatternKind::PatBinding { gtt_bind((*pat).name, sources) }
+    var children = (*pat).sub_patterns
+    while true {
+        match children {
+            Some(c) => { gtt_bind_pattern(&(*c).head, sources); children = (*c).tail }
+            None => break
+        }
+    }
+    var fields = (*pat).pat_fields
+    while true {
+        match fields {
+            Some(f) => { gtt_bind_pattern(&(*f).head.pattern, sources); fields = (*f).tail }
+            None => break
+        }
+    }
+}
+
+// Evaluate every arm from the same incoming bindings. Preserve the incoming
+// values as a possible exit for a loop or a conditional without an else.
+fn gtt_control(e: &Expr, condition: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let count = GTT_COUNT
+    var before: [i64; 1024] = [0; 1024]
+    var joined: [i64; 1024] = [0; 1024]
+    var i: i64 = 0
+    while i < count {
+        before[i as usize] = GTT_VALUES[i as usize]
+        i = i + 1
+    }
+    var result = condition
+    if (*e).kind == ExprKind::ExprMatch {
+        var arms = (*e).arms
+        while true {
+            match arms {
+                Some(node) => {
+                    i = 0
+                    while i < count { GTT_VALUES[i as usize] = before[i as usize]; i = i + 1 }
+                    gtt_bind_pattern(&(*node).head.pattern, condition)
+                    result = result | gtt_opt((*node).head.guard)
+                    result = result | gtt_expr(&(*node).head.body)
+                    GTT_COUNT = count
+                    i = 0
+                    while i < count { joined[i as usize] = joined[i as usize] | GTT_VALUES[i as usize]; i = i + 1 }
+                    arms = (*node).tail
+                }
+                None => break
+            }
+        }
+    } else {
+        match (*e).block {
+            Some(b) => { result = result | gtt_block(&*b) }
+            None => {}
+        }
+        i = 0
+        while i < count {
+            joined[i as usize] = GTT_VALUES[i as usize]
+            GTT_VALUES[i as usize] = before[i as usize]
+            i = i + 1
+        }
+        result = result | gtt_opt((*e).else_expr)
+        i = 0
+        while i < count { joined[i as usize] = joined[i as usize] | GTT_VALUES[i as usize]; i = i + 1 }
+    }
+    i = 0
+    while i < count { GTT_VALUES[i as usize] = joined[i as usize]; i = i + 1 }
+    result
+}
+
+fn gtt_expr(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
+    GTT_STEPS = GTT_STEPS + 1
+    if GTT_STEPS > 50000 { GTT_EXHAUSTED = 1 }
+    if GTT_EXHAUSTED != 0 { return 0 - 1 }
+    let kind = (*e).kind
+    if kind == ExprKind::ExprIdent {
+        let i = gtt_find((*e).name)
+        if i >= 0 { return GTT_VALUES[i as usize] }
+        if gtt_summary((*e).name) >= 0 { return 33554432 }
+        return 0 - 1
+    }
+    if kind == ExprKind::ExprCall { return gtt_call(e) }
+    if kind == ExprKind::ExprClosure || kind == ExprKind::ExprHandle || kind == ExprKind::ExprPerform ||
+       kind == ExprKind::ExprResume || kind == ExprKind::ExprMethodCall ||
+       (kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpRefMut) {
+        // Captures, effect handlers and aliases require tracking hidden inputs
+        // and writes. Avoid using stale local footprints beyond this boundary.
+        GTT_EXHAUSTED = 1
+        return 0 - 1
+    }
+    if kind == ExprKind::ExprWhile || kind == ExprKind::ExprLoop || kind == ExprKind::ExprForIn {
+        return gtt_loop(e)
+    }
+    let left = gtt_opt((*e).left)
+    if kind == ExprKind::ExprReturn { GTT_RETURN = GTT_RETURN | left; return left }
+    if kind == ExprKind::ExprIf || kind == ExprKind::ExprMatch { return gtt_control(e, left) }
+    if kind == ExprKind::ExprFieldAccess && !ir_name_eq_lit((*e).name, "value") { return 0 - 1 }
+    var result = left | gtt_opt((*e).right)
+    match (*e).block {
+        Some(b) => { result = result | gtt_block(&*b) }
+        None => {}
+    }
+    var args = (*e).args
+    while true {
+        match args {
+            Some(node) => { result = result | gtt_expr(&(*node).head); args = (*node).tail }
+            None => break
+        }
+    }
+    var fields = (*e).fields
+    while true {
+        match fields {
+            Some(node) => { result = result | gtt_expr(&(*node).head.value); fields = (*node).tail }
+            None => break
+        }
+    }
+    result
+}
+
+pub fn gtt_check_items(items: Option<Box<ItemList>>) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if GTT_QUERY_SEEN == 0 { return 0 }
+    GTT_SUMMARIES = None
+    GTT_BAD = 0
+    var cur = items
+    while true {
+        match cur {
+            Some(node) => {
+                match (*node).head.fn_def {
+                    Some(fd) => {
+                        GTT_COUNT = 0
+                        GTT_MAY_ALLOCATE_CHANNELS = 0
+                        GTT_STEPS = 0
+                        GTT_CHANNEL = 0
+                        GTT_FILE_ID = (*fd).span.file_id
+                        GTT_PROVISIONAL = 0
+                        GTT_EXHAUSTED = 0
+                        GTT_RETURN = 0
+                        var params = (*fd).params
+                        while true {
+                            match params {
+                                Some(p) => {
+                                    let mask = if GTT_COUNT < 16 { 1 << (9 + GTT_COUNT) } else { 0 - 1 }
+                                    gtt_bind((*p).head.name, mask)
+                                    params = (*p).tail
+                                }
+                                None => break
+                            }
+                        }
+                        // Formal channels can occupy the lowerer's first slots.
+                        if GTT_COUNT > 0 { GTT_CHANNEL = 0 - 1 }
+                        let tail = gtt_block(&(*fd).body)
+                        let sources = tail | GTT_RETURN
+                        let formal = if (*fd).is_extern || GTT_EXHAUSTED != 0 || GTT_MAY_ALLOCATE_CHANNELS != 0 || sources < 0 || (sources & 511) != 0 { 0 - 1 } else { sources >> 9 }
+                        GTT_SUMMARIES = Some(Box::new(GttSummary { name: (*fd).name, parameters: formal, file_id: GTT_FILE_ID, next: GTT_SUMMARIES }))
+                    }
+                    None => {}
+                }
+                cur = (*node).tail
+            }
+            None => break
+        }
+    }
+    GTT_BAD
+}

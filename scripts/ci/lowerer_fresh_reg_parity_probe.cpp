@@ -64,7 +64,7 @@ fn probe_state(reg: i64, cur: i64, probe: bool) -> Lowerer with Alloc, Mut {
   error_count: 0, had_error: false, probe_mode: probe,
  }
 }
-fn observe(lo: &Lowerer, result: i64) -> Observation with Mut, Panic, Div {
+fn probe_observe_allocator(lo: &Lowerer, result: i64) -> Observation with Mut, Panic, Div {
  Observation { result: result, reg_count: (*(*lo).current_func).reg_count,
   local_errors: (*lo).error_count, had_error: (*lo).had_error,
   total: IR_LOWER_ERROR_TOTAL, site: IR_LOWER_ERR_SITES[0],
@@ -114,11 +114,11 @@ fn probe_case(id: i64, reg: i64, cur: i64, probe: bool, prior: bool) -> i64 with
  var a = probe_state(reg, cur, probe)
  let pair = a.fresh_reg()
  a = pair.0
- let expected = observe(&a, pair.1)
+ let expected = probe_observe_allocator(&a, pair.1)
  probe_reset(prior)
  var b = probe_state(reg, cur, probe)
  let actual_result = lowerer_fresh_reg_mut(&!b)
- let actual = observe(&b, actual_result)
+ let actual = probe_observe_allocator(&b, actual_result)
  print("fresh_reg_case ")
  print_int(id)
  if same(&expected, &actual) && contract(id, &expected) && contract(id, &actual) { println(" PASS") return 0 }

@@ -1,0 +1,612 @@
+//! tools/cbor_c1/sounio_corpus_gen.sio
+//! Deterministic SplitMix64 corpus generator (seed 0x20261205C1A67001) for BRIEF C1.
+//! Emits TSV lines on stdout:
+//!   CBOR\t<id>\t<category>\t<hex>
+//!   SIG\t<id>\t<prot_hex>\t<aad_hex>\t<payload_hex>
+
+var RNG_STATE: i64 = 0x20261205C1A67001
+var CASE_SEQ: i64 = 0
+var HEX_BUF: [u8; 140010] = [0; 140010]
+var RAW_BUF: [u8; 70010] = [0; 70010]
+
+fn sm64_next() -> i64 with Mut {
+    RNG_STATE = wrapping_add(RNG_STATE, -7046029254386353131)
+    var z = RNG_STATE
+    z = wrapping_mul(z ^ ((z >> 30) & 0x3FFFFFFFF), -4658895280553007687)
+    z = wrapping_mul(z ^ ((z >> 27) & 0x1FFFFFFFFF), -7723592293110705685)
+    z ^ ((z >> 31) & 0x1FFFFFFFF)
+}
+
+fn sm64_byte() -> i64 with Mut {
+    (sm64_next() >> 16) & 255
+}
+
+fn sm64_range(bound: i64) -> i64 with Mut, Div {
+    let v = (sm64_next() >> 8) & 0x7FFFFFFF
+    v % bound
+}
+
+fn hex_char(nib: i64) -> i64 {
+    if nib < 10 { return 48 + nib }
+    return 87 + nib
+}
+
+fn emit_raw_as_hex(buf: &[u8; 70010], len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        let b = ((*buf)[i as usize] as i64) & 255
+        print_char(hex_char((b >> 4) & 15))
+        print_char(hex_char(b & 15))
+        i = i + 1
+    }
+}
+
+fn emit_cbor_hex(cat: string, hex_str: string) with IO, Mut {
+    CASE_SEQ = CASE_SEQ + 1
+    print("CBOR\tc")
+    print_int(CASE_SEQ)
+    print("\t")
+    print(cat)
+    print("\t")
+    println(hex_str)
+}
+
+fn emit_cbor_raw(cat: string, len: i64) with IO, Mut, Panic {
+    CASE_SEQ = CASE_SEQ + 1
+    print("CBOR\tc")
+    print_int(CASE_SEQ)
+    print("\t")
+    print(cat)
+    print("\t")
+    emit_raw_as_hex(&RAW_BUF, len)
+    println("")
+}
+
+fn emit_sig_hex(prot_hex: string, aad_hex: string, pay_hex: string) with IO, Mut {
+    CASE_SEQ = CASE_SEQ + 1
+    print("SIG\ts")
+    print_int(CASE_SEQ)
+    print("\t")
+    print(prot_hex)
+    print("\t")
+    print(aad_hex)
+    print("\t")
+    println(pay_hex)
+}
+
+fn raw_push(pos: i64, b: i64) -> i64 with Mut, Panic {
+    RAW_BUF[pos as usize] = (b & 255) as u8
+    pos + 1
+}
+
+fn raw_push_head(pos: i64, major: i64, hi32: i64, lo32: i64) -> i64 with Mut, Panic {
+    var p = pos
+    let prefix = (major & 7) << 5
+    if hi32 == 0 {
+        if lo32 < 24 {
+            return raw_push(p, prefix | lo32)
+        }
+        if lo32 <= 255 {
+            p = raw_push(p, prefix | 24)
+            return raw_push(p, lo32)
+        }
+        if lo32 <= 65535 {
+            p = raw_push(p, prefix | 25)
+            p = raw_push(p, (lo32 >> 8) & 255)
+            return raw_push(p, lo32 & 255)
+        }
+        p = raw_push(p, prefix | 26)
+        p = raw_push(p, (lo32 >> 24) & 255)
+        p = raw_push(p, (lo32 >> 16) & 255)
+        p = raw_push(p, (lo32 >> 8) & 255)
+        return raw_push(p, lo32 & 255)
+    }
+    p = raw_push(p, prefix | 27)
+    p = raw_push(p, (hi32 >> 24) & 255)
+    p = raw_push(p, (hi32 >> 16) & 255)
+    p = raw_push(p, (hi32 >> 8) & 255)
+    p = raw_push(p, hi32 & 255)
+    p = raw_push(p, (lo32 >> 24) & 255)
+    p = raw_push(p, (lo32 >> 16) & 255)
+    p = raw_push(p, (lo32 >> 8) & 255)
+    return raw_push(p, lo32 & 255)
+}
+
+fn emit_valid_fixed() with IO, Mut, Panic {
+    emit_cbor_hex("valid_uint", "00")
+    emit_cbor_hex("valid_uint", "01")
+    emit_cbor_hex("valid_uint", "17")
+    emit_cbor_hex("valid_uint", "1818")
+    emit_cbor_hex("valid_uint", "18ff")
+    emit_cbor_hex("valid_uint", "190100")
+    emit_cbor_hex("valid_uint", "19ffff")
+    emit_cbor_hex("valid_uint", "1a00010000")
+    emit_cbor_hex("valid_uint", "1affffffff")
+    emit_cbor_hex("valid_uint", "1b0000000100000000")
+    emit_cbor_hex("valid_uint", "1b7fffffffffffffff")
+    emit_cbor_hex("valid_uint", "1bffffffffffffffff")
+
+    emit_cbor_hex("valid_nint", "20")
+    emit_cbor_hex("valid_nint", "37")
+    emit_cbor_hex("valid_nint", "3818")
+    emit_cbor_hex("valid_nint", "38ff")
+    emit_cbor_hex("valid_nint", "390100")
+    emit_cbor_hex("valid_nint", "39ffff")
+    emit_cbor_hex("valid_nint", "3a00010000")
+    emit_cbor_hex("valid_nint", "3affffffff")
+    emit_cbor_hex("valid_nint", "3b0000000100000000")
+    emit_cbor_hex("valid_nint", "3bffffffffffffffff")
+
+    emit_cbor_hex("valid_bstr", "40")
+    emit_cbor_hex("valid_bstr", "4100")
+    emit_cbor_hex("valid_bstr", "4401020304")
+    emit_cbor_hex("valid_tstr", "60")
+    emit_cbor_hex("valid_tstr", "6568656c6c6f")
+    emit_cbor_hex("valid_tstr", "62c3a9")
+    emit_cbor_hex("valid_tstr", "63e282ac")
+    emit_cbor_hex("valid_tstr", "64f09f9880")
+    emit_cbor_hex("valid_tstr", "63ed9fbf")
+    emit_cbor_hex("valid_tstr", "63ee8080")
+    emit_cbor_hex("valid_tstr", "64f48fbfbf")
+
+    emit_cbor_hex("valid_simple", "f4")
+    emit_cbor_hex("valid_simple", "f5")
+    emit_cbor_hex("valid_simple", "f6")
+
+    emit_cbor_hex("valid_array", "80")
+    emit_cbor_hex("valid_array", "83010203")
+    emit_cbor_hex("valid_array", "8a8100820102a0f4f5f64060201818")
+    emit_cbor_hex("valid_map", "a0")
+    emit_cbor_hex("valid_map", "a2616101616202")
+    emit_cbor_hex("valid_map", "a3616101617a0262616103")
+    emit_cbor_hex("valid_map", "a21818022001")
+    emit_cbor_hex("valid_map", "a21864026001")
+    emit_cbor_hex("valid_map", "a28201010082010200")
+    emit_cbor_hex("valid_tag18", "d200")
+    emit_cbor_hex("valid_tag18", "d28443a10126a0414140")
+    emit_cbor_hex("valid_tag18", "d28455a20126045011111111111111111111111111111111a043a100015840000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+}
+
+fn emit_valid_generated() with IO, Mut, Panic, Div {
+    // 40 seeded random 0/1/2/4/8-byte uints and nints
+    var i: i64 = 0
+    while i < 40 {
+        let maj = i & 1
+        let kind = i % 5
+        var p: i64 = 0
+        if kind == 0 {
+            p = raw_push_head(0, maj, 0, sm64_range(24))
+        } else if kind == 1 {
+            p = raw_push_head(0, maj, 0, 24 + sm64_range(232))
+        } else if kind == 2 {
+            p = raw_push_head(0, maj, 0, 256 + sm64_range(65280))
+        } else if kind == 3 {
+            let hi16 = 1 + sm64_range(65535)
+            let lo16 = sm64_range(65536)
+            p = raw_push_head(0, maj, 0, (hi16 << 16) | lo16)
+        } else {
+            let hi32 = 1 + (sm64_next() & 0x7FFFFFFF)
+            let lo32 = sm64_next() & 0xFFFFFFFF
+            p = raw_push_head(0, maj, hi32, lo32)
+        }
+        emit_cbor_raw("valid_rand_int", p)
+        i = i + 1
+    }
+
+    // Large bstr/tstr/array/map across 1/2/4-byte length heads and exact 69632 boundary
+    let sizes: [i64; 9] = [23, 24, 255, 256, 512, 4096, 65535, 65536, 69627]
+    i = 0
+    while i < 9 {
+        let sz = sizes[i as usize]
+        var p = raw_push_head(0, 2, 0, sz)
+        var k: i64 = 0
+        while k < sz {
+            p = raw_push(p, sm64_byte())
+            k = k + 1
+        }
+        emit_cbor_raw("valid_bstr_sized", p)
+        i = i + 1
+    }
+
+    let tsizes: [i64; 6] = [23, 24, 255, 256, 1024, 4096]
+    i = 0
+    while i < 6 {
+        let sz = tsizes[i as usize]
+        var p = raw_push_head(0, 3, 0, sz)
+        var k: i64 = 0
+        while k < sz {
+            p = raw_push(p, 97 + sm64_range(26))
+            k = k + 1
+        }
+        emit_cbor_raw("valid_tstr_sized", p)
+        i = i + 1
+    }
+
+    // Deeply nested arrays (depth 24) and 256-element 2B-head array
+    var p: i64 = 0
+    i = 0
+    while i < 24 {
+        p = raw_push(p, 0x81)
+        i = i + 1
+    }
+    p = raw_push(p, 0x07)
+    emit_cbor_raw("valid_deep_array", p)
+
+    p = raw_push_head(0, 4, 0, 256)
+    i = 0
+    while i < 256 {
+        p = raw_push_head(p, 0, 0, i)
+        i = i + 1
+    }
+    emit_cbor_raw("valid_array_256", p)
+
+    // 30-entry canonical map (tests 1-byte map head + >24 int keys)
+    p = raw_push_head(0, 5, 0, 30)
+    i = 0
+    while i < 30 {
+        p = raw_push_head(p, 0, 0, i)
+        p = raw_push(p, 0xF5)
+        i = i + 1
+    }
+    emit_cbor_raw("valid_map_30", p)
+
+    // 256-entry canonical map (tests 2-byte map head 0xb9 0x01 0x00)
+    p = raw_push_head(0, 5, 0, 256)
+    i = 0
+    while i < 256 {
+        p = raw_push_head(p, 0, 0, i)
+        p = raw_push_head(p, 0, 0, i)
+        i = i + 1
+    }
+    emit_cbor_raw("valid_map_256", p)
+
+    // 30 seeded valid random canonical maps with sorted ASCII keys "k00".."k.."
+    i = 0
+    while i < 30 {
+        let mcnt = 2 + (i % 6)
+        p = raw_push_head(0, 5, 0, mcnt)
+        var j: i64 = 0
+        while j < mcnt {
+            p = raw_push_head(p, 3, 0, 3)
+            p = raw_push(p, 107) // 'k'
+            p = raw_push(p, 48 + (j / 10))
+            p = raw_push(p, 48 + (j % 10))
+            let val_kind = sm64_range(4)
+            if val_kind == 0 {
+                p = raw_push_head(p, 0, 0, sm64_range(500))
+            } else if val_kind == 1 {
+                p = raw_push_head(p, 1, 0, sm64_range(500))
+            } else if val_kind == 2 {
+                p = raw_push_head(p, 2, 0, 4)
+                p = raw_push(p, sm64_byte())
+                p = raw_push(p, sm64_byte())
+                p = raw_push(p, sm64_byte())
+                p = raw_push(p, sm64_byte())
+            } else {
+                p = raw_push(p, 0xF4 + sm64_range(3))
+            }
+            j = j + 1
+        }
+        emit_cbor_raw("valid_rand_map", p)
+        i = i + 1
+    }
+}
+
+fn emit_refusal_non_minimal() with IO, Mut, Panic {
+    // Major 0..6 non-minimal 1B, 2B, 4B, 8B heads
+    emit_cbor_hex("refuse_non_minimal", "1800")
+    emit_cbor_hex("refuse_non_minimal", "1805")
+    emit_cbor_hex("refuse_non_minimal", "1817")
+    emit_cbor_hex("refuse_non_minimal", "190000")
+    emit_cbor_hex("refuse_non_minimal", "190018")
+    emit_cbor_hex("refuse_non_minimal", "1900ff")
+    emit_cbor_hex("refuse_non_minimal", "1a00000000")
+    emit_cbor_hex("refuse_non_minimal", "1a00000100")
+    emit_cbor_hex("refuse_non_minimal", "1a0000ffff")
+    emit_cbor_hex("refuse_non_minimal", "1b0000000000000000")
+    emit_cbor_hex("refuse_non_minimal", "1b0000000000010000")
+    emit_cbor_hex("refuse_non_minimal", "1b00000000ffffffff")
+
+    emit_cbor_hex("refuse_non_minimal", "3800")
+    emit_cbor_hex("refuse_non_minimal", "3817")
+    emit_cbor_hex("refuse_non_minimal", "3900ff")
+    emit_cbor_hex("refuse_non_minimal", "3a0000ffff")
+    emit_cbor_hex("refuse_non_minimal", "3b00000000ffffffff")
+
+    emit_cbor_hex("refuse_non_minimal", "5800")
+    emit_cbor_hex("refuse_non_minimal", "5801aa")
+    emit_cbor_hex("refuse_non_minimal", "590001aa")
+    emit_cbor_hex("refuse_non_minimal", "5a00000001aa")
+    emit_cbor_hex("refuse_non_minimal", "5b0000000000000001aa")
+
+    emit_cbor_hex("refuse_non_minimal", "7800")
+    emit_cbor_hex("refuse_non_minimal", "780161")
+    emit_cbor_hex("refuse_non_minimal", "79000161")
+    emit_cbor_hex("refuse_non_minimal", "7a0000000161")
+    emit_cbor_hex("refuse_non_minimal", "7b000000000000000161")
+
+    emit_cbor_hex("refuse_non_minimal", "9800")
+    emit_cbor_hex("refuse_non_minimal", "980100")
+    emit_cbor_hex("refuse_non_minimal", "99000100")
+    emit_cbor_hex("refuse_non_minimal", "9a0000000100")
+    emit_cbor_hex("refuse_non_minimal", "9b000000000000000100")
+
+    emit_cbor_hex("refuse_non_minimal", "b800")
+    emit_cbor_hex("refuse_non_minimal", "b8010001")
+    emit_cbor_hex("refuse_non_minimal", "b900010001")
+    emit_cbor_hex("refuse_non_minimal", "ba000000010001")
+    emit_cbor_hex("refuse_non_minimal", "bb00000000000000010001")
+
+    emit_cbor_hex("refuse_non_minimal", "d81200")
+    emit_cbor_hex("refuse_non_minimal", "d9001200")
+    emit_cbor_hex("refuse_non_minimal", "da0000001200")
+    emit_cbor_hex("refuse_non_minimal", "db000000000000001200")
+
+    // Nested non-minimal inside valid outer array/map
+    emit_cbor_hex("refuse_non_minimal", "811805")
+    emit_cbor_hex("refuse_non_minimal", "a1001900ff")
+    emit_cbor_hex("refuse_non_minimal", "a1180500")
+    emit_cbor_hex("refuse_non_minimal", "d2811801")
+}
+
+fn emit_refusal_indefinite() with IO, Mut {
+    emit_cbor_hex("refuse_indefinite", "1f")
+    emit_cbor_hex("refuse_indefinite", "3f")
+    emit_cbor_hex("refuse_indefinite", "5fff")
+    emit_cbor_hex("refuse_indefinite", "5f41aaff")
+    emit_cbor_hex("refuse_indefinite", "7fff")
+    emit_cbor_hex("refuse_indefinite", "7f6161ff")
+    emit_cbor_hex("refuse_indefinite", "9fff")
+    emit_cbor_hex("refuse_indefinite", "9f0102ff")
+    emit_cbor_hex("refuse_indefinite", "bfff")
+    emit_cbor_hex("refuse_indefinite", "bf616101ff")
+    emit_cbor_hex("refuse_indefinite", "df00")
+    emit_cbor_hex("refuse_indefinite", "ff")
+    emit_cbor_hex("refuse_indefinite", "819fff")
+    emit_cbor_hex("refuse_indefinite", "a100bfff")
+    emit_cbor_hex("refuse_indefinite", "d29fff")
+}
+
+fn emit_refusal_map_order_and_dup() with IO, Mut, Panic, Div {
+    // Duplicates
+    emit_cbor_hex("refuse_dup_key", "a200010002")
+    emit_cbor_hex("refuse_dup_key", "a2616101616102")
+    emit_cbor_hex("refuse_dup_key", "a3010002000100")
+    emit_cbor_hex("refuse_dup_key", "a3616101616202616103")
+    emit_cbor_hex("refuse_dup_key", "a2810100810101")
+    emit_cbor_hex("refuse_dup_key", "a100a205010502")
+    emit_cbor_hex("refuse_dup_key", "a241aa0141aa02")
+
+    // Out-of-order
+    emit_cbor_hex("refuse_unsorted_key", "a201000001")
+    emit_cbor_hex("refuse_unsorted_key", "a2616202616101")
+    emit_cbor_hex("refuse_unsorted_key", "a262616101617a02")
+    emit_cbor_hex("refuse_unsorted_key", "a22001181802")
+    emit_cbor_hex("refuse_unsorted_key", "a26001186402")
+    emit_cbor_hex("refuse_unsorted_key", "a28201020082010100")
+    emit_cbor_hex("refuse_unsorted_key", "81a202000100")
+    emit_cbor_hex("refuse_unsorted_key", "d2a2616201616102")
+
+    // 30 seeded duplicate-key maps and 30 seeded unsorted-key maps
+    var i: i64 = 0
+    while i < 30 {
+        let k1 = sm64_range(20)
+        var p = raw_push_head(0, 5, 0, 2)
+        p = raw_push_head(p, 0, 0, k1)
+        p = raw_push_head(p, 0, 0, sm64_range(50))
+        p = raw_push_head(p, 0, 0, k1)
+        p = raw_push_head(p, 0, 0, sm64_range(50))
+        emit_cbor_raw("refuse_dup_key", p)
+
+        let a = 1 + sm64_range(20)
+        let b = a + 1 + sm64_range(20)
+        p = raw_push_head(0, 5, 0, 2)
+        p = raw_push_head(p, 0, 0, b)
+        p = raw_push(p, 0x01)
+        p = raw_push_head(p, 0, 0, a)
+        p = raw_push(p, 0x02)
+        emit_cbor_raw("refuse_unsorted_key", p)
+        i = i + 1
+    }
+}
+
+fn emit_refusal_trailing_and_trunc() with IO, Mut, Panic, Div {
+    // Trailing bytes
+    emit_cbor_hex("refuse_trailing", "0000")
+    emit_cbor_hex("refuse_trailing", "0102")
+    emit_cbor_hex("refuse_trailing", "a000")
+    emit_cbor_hex("refuse_trailing", "80ff")
+    emit_cbor_hex("refuse_trailing", "f600")
+    emit_cbor_hex("refuse_trailing", "d20000")
+    emit_cbor_hex("refuse_trailing", "a261610161620200")
+
+    // Truncated
+    emit_cbor_hex("refuse_truncated", "")
+    emit_cbor_hex("refuse_truncated", "18")
+    emit_cbor_hex("refuse_truncated", "1901")
+    emit_cbor_hex("refuse_truncated", "1a000100")
+    emit_cbor_hex("refuse_truncated", "1b00000001000000")
+    emit_cbor_hex("refuse_truncated", "38")
+    emit_cbor_hex("refuse_truncated", "41")
+    emit_cbor_hex("refuse_truncated", "44010203")
+    emit_cbor_hex("refuse_truncated", "5810aabbcc")
+    emit_cbor_hex("refuse_truncated", "61")
+    emit_cbor_hex("refuse_truncated", "636162")
+    emit_cbor_hex("refuse_truncated", "81")
+    emit_cbor_hex("refuse_truncated", "8201")
+    emit_cbor_hex("refuse_truncated", "a1")
+    emit_cbor_hex("refuse_truncated", "a101")
+    emit_cbor_hex("refuse_truncated", "a2010203")
+    emit_cbor_hex("refuse_truncated", "d2")
+    emit_cbor_hex("refuse_truncated", "5affffffff00")
+    emit_cbor_hex("refuse_truncated", "9affffffff00")
+    emit_cbor_hex("refuse_truncated", "baffffffff00")
+    emit_cbor_hex("refuse_truncated", "9b000000010000000000")
+
+    // 25 seeded valid items with trailing bytes + 25 seeded truncated items
+    var i: i64 = 0
+    while i < 25 {
+        var p = raw_push_head(0, 4, 0, 3)
+        p = raw_push_head(p, 0, 0, 100 + sm64_range(100))
+        p = raw_push_head(p, 2, 0, 3)
+        p = raw_push(p, sm64_byte())
+        p = raw_push(p, sm64_byte())
+        p = raw_push(p, sm64_byte())
+        p = raw_push(p, 0xF5)
+        let trunc_len = 1 + sm64_range(p - 1)
+        emit_cbor_raw("refuse_truncated", trunc_len)
+        p = raw_push(p, sm64_byte())
+        emit_cbor_raw("refuse_trailing", p)
+        i = i + 1
+    }
+}
+
+fn emit_refusal_reserved_tags_size_utf8_maj7() with IO, Mut, Panic {
+    // Reserved AI 28, 29, 30 across major 0..7
+    var maj: i64 = 0
+    while maj < 8 {
+        var ai: i64 = 28
+        while ai <= 30 {
+            let p = raw_push(0, (maj << 5) | ai)
+            emit_cbor_raw("refuse_reserved_ai", p)
+            ai = ai + 1
+        }
+        maj = maj + 1
+    }
+    emit_cbor_hex("refuse_reserved_ai", "811c")
+    emit_cbor_hex("refuse_reserved_ai", "a100fd")
+
+    // Tags != 18 at top level and any tag at depth > 0
+    emit_cbor_hex("refuse_bad_tag", "c000")
+    emit_cbor_hex("refuse_bad_tag", "c100")
+    emit_cbor_hex("refuse_bad_tag", "c240")
+    emit_cbor_hex("refuse_bad_tag", "d100")
+    emit_cbor_hex("refuse_bad_tag", "d300")
+    emit_cbor_hex("refuse_bad_tag", "d700")
+    emit_cbor_hex("refuse_bad_tag", "d81800")
+    emit_cbor_hex("refuse_bad_tag", "d9010000")
+    emit_cbor_hex("refuse_bad_tag", "da0001000000")
+    emit_cbor_hex("refuse_bad_tag", "db000000010000000000")
+    emit_cbor_hex("refuse_bad_tag", "81d200")
+    emit_cbor_hex("refuse_bad_tag", "a100d200")
+    emit_cbor_hex("refuse_bad_tag", "d2d200")
+    emit_cbor_hex("refuse_bad_tag", "d281d200")
+
+    // Too large (> 69,632 bytes)
+    var p = raw_push_head(0, 2, 0, 69628)
+    var k: i64 = 0
+    while k < 69628 {
+        p = raw_push(p, 0xAA)
+        k = k + 1
+    }
+    emit_cbor_raw("refuse_too_large", p) // 69,633 bytes
+
+    p = raw_push_head(0, 2, 0, 69990)
+    k = 0
+    while k < 69990 {
+        p = raw_push(p, 0x55)
+        k = k + 1
+    }
+    emit_cbor_raw("refuse_too_large", p) // 69,995 bytes
+
+    // Invalid UTF-8 in tstr
+    emit_cbor_hex("refuse_invalid_utf8", "6180")
+    emit_cbor_hex("refuse_invalid_utf8", "61bf")
+    emit_cbor_hex("refuse_invalid_utf8", "61ff")
+    emit_cbor_hex("refuse_invalid_utf8", "62c0af")
+    emit_cbor_hex("refuse_invalid_utf8", "62c1bf")
+    emit_cbor_hex("refuse_invalid_utf8", "62c328")
+    emit_cbor_hex("refuse_invalid_utf8", "63e09f80")
+    emit_cbor_hex("refuse_invalid_utf8", "63eda080")
+    emit_cbor_hex("refuse_invalid_utf8", "63edbfbf")
+    emit_cbor_hex("refuse_invalid_utf8", "64f08f8080")
+    emit_cbor_hex("refuse_invalid_utf8", "64f4908080")
+    emit_cbor_hex("refuse_invalid_utf8", "64f5808080")
+
+    // Unsupported major 7
+    emit_cbor_hex("refuse_major7", "e0")
+    emit_cbor_hex("refuse_major7", "f3")
+    emit_cbor_hex("refuse_major7", "f7")
+    emit_cbor_hex("refuse_major7", "f818")
+    emit_cbor_hex("refuse_major7", "f820")
+    emit_cbor_hex("refuse_major7", "f93c00")
+    emit_cbor_hex("refuse_major7", "fa3f800000")
+    emit_cbor_hex("refuse_major7", "fb3ff0000000000000")
+}
+
+fn emit_random_bytes_corpus() with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < 220 {
+        let len = 1 + sm64_range(256)
+        var p: i64 = 0
+        while p < len {
+            p = raw_push(p, sm64_byte())
+        }
+        emit_cbor_raw("rand_bytes", p)
+        i = i + 1
+    }
+}
+
+fn emit_sig_structure_cases() with IO, Mut, Panic, Div {
+    emit_sig_hex("", "", "")
+    emit_sig_hex("a20126045011111111111111111111111111111111", "", "00")
+    emit_sig_hex("a20126045011111111111111111111111111111111", "4142", "a10001")
+
+    // Test 0/1/2/4-byte length heads in Sig_structure (23, 24, 255, 256, 65535, 65536, 66000)
+    let plens: [i64; 8] = [0, 23, 24, 255, 256, 1024, 65535, 65536]
+    var i: i64 = 0
+    while i < 8 {
+        let plen = plens[i as usize]
+        CASE_SEQ = CASE_SEQ + 1
+        print("SIG\ts")
+        print_int(CASE_SEQ)
+        print("\ta20126045011111111111111111111111111111111\t554e455153454c462f4c4f4f4d2f4252494447452f5631\t")
+        var k: i64 = 0
+        while k < plen {
+            RAW_BUF[k as usize] = sm64_byte() as u8
+            k = k + 1
+        }
+        emit_raw_as_hex(&RAW_BUF, plen)
+        println("")
+        i = i + 1
+    }
+
+    // 20 seeded random Sig_structure triples
+    i = 0
+    while i < 20 {
+        let alen = sm64_range(64)
+        let plen = 1 + sm64_range(512)
+        CASE_SEQ = CASE_SEQ + 1
+        print("SIG\ts")
+        print_int(CASE_SEQ)
+        print("\ta20126045022222222222222222222222222222222\t")
+        var k: i64 = 0
+        while k < alen {
+            RAW_BUF[k as usize] = sm64_byte() as u8
+            k = k + 1
+        }
+        emit_raw_as_hex(&RAW_BUF, alen)
+        print("\t")
+        k = 0
+        while k < plen {
+            RAW_BUF[k as usize] = sm64_byte() as u8
+            k = k + 1
+        }
+        emit_raw_as_hex(&RAW_BUF, plen)
+        println("")
+        i = i + 1
+    }
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    emit_valid_fixed()
+    emit_valid_generated()
+    emit_refusal_non_minimal()
+    emit_refusal_indefinite()
+    emit_refusal_map_order_and_dup()
+    emit_refusal_trailing_and_trunc()
+    emit_refusal_reserved_tags_size_utf8_maj7()
+    emit_random_bytes_corpus()
+    emit_sig_structure_cases()
+    return 0
+}

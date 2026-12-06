@@ -70,7 +70,7 @@ export const UNCERTAINTY_EN = {
     {
       question: 'Is the correlation coefficient inferred?',
       answer:
-        'No. correlate takes a compile-time literal. On Madaros a runtime coefficient is error E243, pinned by tests/compile-fail/correlate_rho_must_be_literal.sio.',
+        'The caller supplies the coefficient, which Madaros can evaluate at runtime. The test tests/run-pass/correlate_rho_from_measurements.sio calculates ρ from the measured values and checks that the variance of their sum is 0.12.',
     },
     {
       question: 'What is Var(x + y) when the inputs are fully correlated?',
@@ -119,7 +119,7 @@ export const UNCERTAINTY_PT = {
     {
       question: 'O coeficiente de correlação é inferido?',
       answer:
-        'Não. correlate recebe um literal de tempo de compilação. No Madaros, um coeficiente em tempo de execução é o erro E243, fixado por tests/compile-fail/correlate_rho_must_be_literal.sio.',
+        'Quem chama correlate fornece o coeficiente, que o Madaros pode calcular em tempo de execução. O teste tests/run-pass/correlate_rho_from_measurements.sio calcula ρ a partir dos valores medidos e verifica que a variância da soma é 0,12.',
     },
     {
       question: 'Quanto vale Var(x + y) quando as entradas estão totalmente correlacionadas?',
