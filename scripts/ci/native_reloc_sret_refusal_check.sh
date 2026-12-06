@@ -17,6 +17,7 @@
 #
 # Runs in well under a second per invocation (no source is compiled).
 set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/classify_compile.sh"
 
 MADAROS="${1:?usage: $0 MADAROS}"
 [[ -x "$MADAROS" ]] || { echo "FAIL  not executable: $MADAROS" >&2; exit 2; }
@@ -31,7 +32,7 @@ timeout 30 "$MADAROS" --native-v2-emit-sret-unknown-reloc "$out" >"$WORK/inject.
 proc_rc=$?
 echo "inject: madaros exit=$proc_rc"
 sed 's/^/inject| /' "$WORK/inject.log"
-if [[ "$proc_rc" == 20 ]] && grep -q "FAIL to_file label=sret-unknown-reloc rc=20" "$WORK/inject.log"; then
+if [[ "$proc_rc" == 20 ]] && sounio_expect_failed_exit "$proc_rc" "$WORK/inject.log" "FAIL to_file label=sret-unknown-reloc rc=20"; then
   echo "PASS  inject: route returned rc=20"
 else
   echo "FAIL  inject: route did not return rc=20"

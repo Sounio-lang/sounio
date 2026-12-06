@@ -157,6 +157,6 @@ fi
 
 echo "--- live: sret route, injected unknown kind ---"
 bash "$ROOT_DIR/scripts/ci/native_reloc_sret_refusal_check.sh" "$MADAROS" \
-  || gate_fail "sret route with an injected unknown relocation kind did not refuse (rc 20, no output file)"
+  || gate_fail "sret route with an injected unknown relocation kind did not refuse (rc 20, no output file)"  # refusal-classifier-exempt: child classifies rc 20 with the diagnostic and checks ELF absence and the uninjected control.
 
 gate_pass "unknown relocation kinds are refused statically (every derived route) and live (T70r, sret route)"
