@@ -6619,6 +6619,7 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("sqrt"))
     checker_bind_import_unknown_inplace(c, make_name("exp"))
     checker_bind_import_unknown_inplace(c, make_name("log"))
+    checker_bind_import_unknown_inplace(c, make_name("ln"))
     checker_bind_import_unknown_inplace(c, make_name("sin"))
     checker_bind_import_unknown_inplace(c, make_name("cos"))
     checker_bind_import_unknown_inplace(c, make_name("tan"))
@@ -14806,7 +14807,7 @@ fn checker_check_expr_list_no_type_no_linear_consume_inplace(c: *mut Checker, op
 // enforce dimensions itself. Keep this in leaf helpers on the in-place spine:
 // growing the by-value Checker call checker breaks the gen2 lowering budget.
 fn checker_name_requires_dimensionless_arg(n: Name) -> bool with Mut, Panic, Div {
-    name_eq_lit(n, "exp") || name_eq_lit(n, "log")
+    name_eq_lit(n, "exp") || name_eq_lit(n, "log") || name_eq_lit(n, "ln")
         || name_eq_lit(n, "sin") || name_eq_lit(n, "cos")
         || name_eq_lit(n, "tan") || name_eq_lit(n, "atan")
         || name_eq_lit(n, "tanh") || name_eq_lit(n, "asin")
@@ -16765,8 +16766,17 @@ fn checker_invisible_native_builtin_sig(c: *mut Checker, name: Name) -> bool wit
 // another module. Returning here avoids the ident fallback, which would
 // otherwise find that private signature and report E175 again.
 fn checker_shadowed_builtin_result(name: Name) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    if name_eq(name, make_name("read_i64")) || name_eq(name, make_name("heap_alloc")) || name_eq(name, make_name("read_f64")) {
+    if name_eq(name, make_name("read_i64")) || name_eq(name, make_name("heap_alloc")) {
         return ty_i64()
+    }
+    if name_eq(name, make_name("read_f64")) {
+        return ty_f64()
+    }
+    if name_eq(name, make_name("sqrt")) || name_eq(name, make_name("exp")) || name_eq(name, make_name("log"))
+        || name_eq(name, make_name("ln")) || name_eq(name, make_name("sin")) || name_eq(name, make_name("cos"))
+        || name_eq(name, make_name("tan")) || name_eq(name, make_name("atan")) || name_eq(name, make_name("atan2"))
+        || name_eq(name, make_name("tanh")) || name_eq(name, make_name("asin")) || name_eq(name, make_name("acos")) {
+        return ty_f64()
     }
     if name_eq(name, make_name("write_i64")) || name_eq(name, make_name("write_f64")) || name_eq(name, make_name("print")) || name_eq(name, make_name("heap_free")) {
         return ty_unit()
@@ -17881,6 +17891,47 @@ fn checker_check_call_native_forms_inplace(c: *mut Checker, e: Expr) -> (bool, T
                 effects[0] = 6
                 checker_check_callee_effects_named_inplace(c, e.span, effects, 1, (*callee).name)
                 return (true, ty_named(make_name("$LinuxSleep")))
+            }
+        }
+        None => {}
+    }
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent &&
+               (name_eq_lit((*callee).name, "read_i64") || name_eq_lit((*callee).name, "read_f64")) &&
+               checker_fn_sigs_find_inplace(c, (*callee).name) < 0 {
+                checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+                let result_ty = if name_eq_lit((*callee).name, "read_i64") { ty_i64() } else { ty_f64() }
+                return (true, result_ty)
+            }
+            if (*callee).kind == ExprKind::ExprIdent &&
+               (name_eq_lit((*callee).name, "f64_to_bits") || name_eq_lit((*callee).name, "bits_to_f64")) &&
+               checker_fn_sigs_find_inplace(c, (*callee).name) < 0 {
+                let from_ty = if name_eq_lit((*callee).name, "f64_to_bits") { ty_f64() } else { ty_i64() }
+                let to_ty = if name_eq_lit((*callee).name, "f64_to_bits") { ty_i64() } else { ty_f64() }
+                let argc = expr_list_handle_count(expr_list_handle(e.args))
+                if argc != 1 {
+                    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+                    checker_report_error_at_inplace(c, e.span, 10, 1, argc, 0)
+                    return (true, ty_error())
+                }
+                let arg_ty = checker_check_opt_expr_inplace(c, expr_list_head(e.args))
+                if arg_ty.kind != from_ty.kind {
+                    checker_report_mismatch_inplace(c, e.span, 9, from_ty, arg_ty)
+                }
+                return (true, to_ty)
+            }
+            if (*callee).kind == ExprKind::ExprIdent &&
+               (name_eq_lit((*callee).name, "sqrt") || name_eq_lit((*callee).name, "exp") ||
+                name_eq_lit((*callee).name, "log") || name_eq_lit((*callee).name, "ln") ||
+                name_eq_lit((*callee).name, "sin") || name_eq_lit((*callee).name, "cos") ||
+                name_eq_lit((*callee).name, "tan") || name_eq_lit((*callee).name, "atan") ||
+                name_eq_lit((*callee).name, "atan2") || name_eq_lit((*callee).name, "tanh") ||
+                name_eq_lit((*callee).name, "asin") || name_eq_lit((*callee).name, "acos")) &&
+               (checker_fn_sigs_find_inplace(c, (*callee).name) < 0 ||
+                checker_invisible_native_builtin_sig(c, (*callee).name)) {
+                checker_check_implicit_call_args_inplace(c, e)
+                return (true, ty_f64())
             }
         }
         None => {}
@@ -27480,6 +27531,13 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "print_f64") { return true }        // id 15
     if name_eq_lit(n, "exp") { return true }              // id 16
     if name_eq_lit(n, "log") { return true }              // id 17
+    if name_eq_lit(n, "ln") { return true }               // id 17 (alias of log)
+    if name_eq_lit(n, "tan") { return true }              // id 86
+    if name_eq_lit(n, "atan") { return true }             // id 87
+    if name_eq_lit(n, "tanh") { return true }             // id 88
+    if name_eq_lit(n, "asin") { return true }             // id 89
+    if name_eq_lit(n, "acos") { return true }             // id 90
+    if name_eq_lit(n, "atan2") { return true }            // id 91
     if name_eq_lit(n, "sin") { return true }              // id 18
     if name_eq_lit(n, "cos") { return true }              // id 19
     if name_eq_lit(n, "str_char_at") { return true }      // id 20
@@ -27580,6 +27638,12 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "print_f64")
             || name_eq_lit(n, "exp")
             || name_eq_lit(n, "log")
+            || name_eq_lit(n, "ln")
+            || name_eq_lit(n, "tan")
+            || name_eq_lit(n, "atan")
+            || name_eq_lit(n, "tanh")
+            || name_eq_lit(n, "asin")
+            || name_eq_lit(n, "acos")
             || name_eq_lit(n, "sin")
             || name_eq_lit(n, "cos")
             || name_eq_lit(n, "assert")
@@ -27606,6 +27670,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "acknowledge")
             || name_eq_lit(n, "require_confidence")
             || name_eq_lit(n, "pow")
+            || name_eq_lit(n, "atan2")
             || name_eq_lit(n, "heap_realloc")
             || name_eq_lit(n, "__sounio_seq_push")
             || name_eq_lit(n, "__sounio_seq_push_scalar")
