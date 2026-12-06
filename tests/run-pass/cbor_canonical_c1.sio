@@ -1,0 +1,247 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: CBOR_C1_SELFTEST PASS
+
+use crypto::cbor::{
+    CBOR_OK, CBOR_ERR_TOO_LARGE, CBOR_ERR_TRUNCATED, CBOR_ERR_NON_MINIMAL,
+    CBOR_ERR_INDEFINITE, CBOR_ERR_RESERVED_AI, CBOR_ERR_UNSUPPORTED_MAJOR7,
+    CBOR_ERR_UNSUPPORTED_TAG, CBOR_ERR_INVALID_UTF8, CBOR_ERR_DUPLICATE_KEY,
+    CBOR_ERR_UNSORTED_KEY, CBOR_ERR_TRAILING_BYTES, CBOR_ERR_COSE_SHAPE,
+    CBOR_MAX_INPUT,
+    CborBytes, CborSigBuf, CborDoc,
+    cbor_bytes_empty, cbor_sig_buf_empty, cbor_doc_empty,
+    cbor_decode, cbor_encode, encode_sig_structure, cose_sign1_extract_sig_structure,
+}
+
+var T_IN: CborBytes = cbor_bytes_empty()
+var T_OUT: CborBytes = cbor_bytes_empty()
+var T_PROT: CborBytes = cbor_bytes_empty()
+var T_AAD: CborBytes = cbor_bytes_empty()
+var T_PAY: CborBytes = cbor_bytes_empty()
+var T_SIG: CborSigBuf = cbor_sig_buf_empty()
+var T_DOC: CborDoc = cbor_doc_empty()
+var T_INNER: CborDoc = cbor_doc_empty()
+var T_PASS: i64 = 0
+var T_FAIL: i64 = 0
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+fn load_hex(dst: &!CborBytes, s: string) -> bool with Mut, Panic {
+    let sl = str_len(s)
+    if (sl & 1) != 0 { return false }
+    let bl = sl >> 1
+    if bl > CBOR_MAX_INPUT + 10 { return false }
+    var i: i64 = 0
+    while i < bl {
+        let hi = hex_nibble(str_char_at(s, i << 1))
+        let lo = hex_nibble(str_char_at(s, (i << 1) + 1))
+        if hi < 0 || lo < 0 { return false }
+        (*dst).data[i as usize] = ((hi << 4) | lo) as u8
+        i = i + 1
+    }
+    (*dst).len = bl
+    return true
+}
+
+fn bytes_equal(a: &CborBytes, b: &CborBytes) -> bool with Panic {
+    if a.len != b.len { return false }
+    var i: i64 = 0
+    while i < a.len {
+        if ((a.data[i as usize] as i64) & 255) != ((b.data[i as usize] as i64) & 255) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn check_accept_hex(hex_str: string, id: i64) with IO, Mut, Panic {
+    if !load_hex(&!T_IN, hex_str) {
+        print("FAIL load_hex #"); print_int(id); print("\n")
+        T_FAIL = T_FAIL + 1
+        return
+    }
+    let rc = cbor_decode(&!T_DOC, &T_IN)
+    if rc != CBOR_OK {
+        print("FAIL accept #"); print_int(id); print(" rc="); print_int(rc); print("\n")
+        T_FAIL = T_FAIL + 1
+        return
+    }
+    let erc = cbor_encode(&T_DOC, &!T_OUT)
+    if erc != CBOR_OK || !bytes_equal(&T_IN, &T_OUT) {
+        print("FAIL roundtrip #"); print_int(id); print(" erc="); print_int(erc); print("\n")
+        T_FAIL = T_FAIL + 1
+        return
+    }
+    T_PASS = T_PASS + 1
+}
+
+fn check_reject_hex(hex_str: string, expected_rc: i64, id: i64) with IO, Mut, Panic {
+    if !load_hex(&!T_IN, hex_str) {
+        print("FAIL load_hex #"); print_int(id); print("\n")
+        T_FAIL = T_FAIL + 1
+        return
+    }
+    let rc = cbor_decode(&!T_DOC, &T_IN)
+    if rc != expected_rc {
+        print("FAIL reject #"); print_int(id)
+        print(" expected="); print_int(expected_rc)
+        print(" got="); print_int(rc); print("\n")
+        T_FAIL = T_FAIL + 1
+        return
+    }
+    T_PASS = T_PASS + 1
+}
+
+fn check_cond(ok: bool, id: i64) with IO, Mut {
+    if ok {
+        T_PASS = T_PASS + 1
+    } else {
+        print("FAIL cond #"); print_int(id); print("\n")
+        T_FAIL = T_FAIL + 1
+    }
+}
+
+fn main() -> i64 with IO, Mut, Panic {
+    // 1. Canonical vectors & 0/1/2/4/8-byte heads
+    check_accept_hex("00", 1)
+    check_accept_hex("17", 2)
+    check_accept_hex("1818", 3)
+    check_accept_hex("18ff", 4)
+    check_accept_hex("190100", 5)
+    check_accept_hex("19ffff", 6)
+    check_accept_hex("1a00010000", 7)
+    check_accept_hex("1affffffff", 8)
+    check_accept_hex("1b0000000100000000", 9)
+    check_accept_hex("1bffffffffffffffff", 10)
+
+    check_accept_hex("20", 11)
+    check_accept_hex("37", 12)
+    check_accept_hex("3818", 13)
+    check_accept_hex("390100", 14)
+    check_accept_hex("3a00010000", 15)
+    check_accept_hex("3b0000000100000000", 16)
+    check_accept_hex("3bffffffffffffffff", 17)
+
+    // bstr, tstr, UTF-8, simple values, arrays, maps, tag 18
+    check_accept_hex("40", 18)
+    check_accept_hex("4401020304", 19)
+    check_accept_hex("60", 20)
+    check_accept_hex("6568656c6c6f", 21)
+    check_accept_hex("62c3a9", 22)
+    check_accept_hex("63e282ac", 23)
+    check_accept_hex("64f09f9880", 24)
+    check_accept_hex("f4", 25)
+    check_accept_hex("f5", 26)
+    check_accept_hex("f6", 27)
+    check_accept_hex("a2616101616202", 28) // canonical-map-v1
+    check_accept_hex("a21818022001", 29)   // RFC 8949 bytewise: 0x1818 (24) < 0x20 (-1)
+    check_accept_hex("d28443a10126a0414140", 30)
+
+    // 2. Boundary size 69632 (accept) vs 69633 (reject)
+    // bstr(69627): head 0x5a 0x00 0x01 0x0f 0xfb (5 bytes) + 69627 bytes = 69632 bytes
+    T_IN.data[0] = 0x5A as u8
+    T_IN.data[1] = 0x00 as u8
+    T_IN.data[2] = 0x01 as u8
+    T_IN.data[3] = 0x0F as u8
+    T_IN.data[4] = 0xFB as u8
+    var bi: i64 = 5
+    while bi < 69632 {
+        T_IN.data[bi as usize] = 0xAB as u8
+        bi = bi + 1
+    }
+    T_IN.len = 69632
+    let rc_max = cbor_decode(&!T_DOC, &T_IN)
+    let erc_max = cbor_encode(&T_DOC, &!T_OUT)
+    check_cond(rc_max == CBOR_OK && erc_max == CBOR_OK && bytes_equal(&T_IN, &T_OUT), 31)
+
+    T_IN.len = 69633
+    let rc_over = cbor_decode(&!T_DOC, &T_IN)
+    check_cond(rc_over == CBOR_ERR_TOO_LARGE, 32)
+
+    // 3. Refusal classes
+    check_reject_hex("1805", CBOR_ERR_NON_MINIMAL, 40)
+    check_reject_hex("1900ff", CBOR_ERR_NON_MINIMAL, 41)
+    check_reject_hex("1a0000ffff", CBOR_ERR_NON_MINIMAL, 42)
+    check_reject_hex("1b00000000ffffffff", CBOR_ERR_NON_MINIMAL, 43)
+    check_reject_hex("3800", CBOR_ERR_NON_MINIMAL, 44)
+    check_reject_hex("d81200", CBOR_ERR_NON_MINIMAL, 45)
+
+    check_reject_hex("9fff", CBOR_ERR_INDEFINITE, 50)
+    check_reject_hex("bfff", CBOR_ERR_INDEFINITE, 51)
+    check_reject_hex("5fff", CBOR_ERR_INDEFINITE, 52)
+    check_reject_hex("7fff", CBOR_ERR_INDEFINITE, 53)
+    check_reject_hex("1f", CBOR_ERR_INDEFINITE, 54)
+    check_reject_hex("ff", CBOR_ERR_INDEFINITE, 55)
+
+    check_reject_hex("a201000101", CBOR_ERR_DUPLICATE_KEY, 60)
+    check_reject_hex("a3010002000100", CBOR_ERR_DUPLICATE_KEY, 61)
+    check_reject_hex("a2616202616101", CBOR_ERR_UNSORTED_KEY, 62)
+    check_reject_hex("a22001181802", CBOR_ERR_UNSORTED_KEY, 63)
+
+    check_reject_hex("0102", CBOR_ERR_TRAILING_BYTES, 70)
+    check_reject_hex("", CBOR_ERR_TRUNCATED, 71)
+    check_reject_hex("18", CBOR_ERR_TRUNCATED, 72)
+    check_reject_hex("4201", CBOR_ERR_TRUNCATED, 73)
+    check_reject_hex("8201", CBOR_ERR_TRUNCATED, 74)
+    check_reject_hex("d2", CBOR_ERR_TRUNCATED, 75)
+    check_reject_hex("5affffffff", CBOR_ERR_TRUNCATED, 76)
+
+    check_reject_hex("1c", CBOR_ERR_RESERVED_AI, 80)
+    check_reject_hex("1d", CBOR_ERR_RESERVED_AI, 81)
+    check_reject_hex("1e", CBOR_ERR_RESERVED_AI, 82)
+    check_reject_hex("fc", CBOR_ERR_RESERVED_AI, 83)
+    check_reject_hex("fe", CBOR_ERR_RESERVED_AI, 84)
+
+    check_reject_hex("c000", CBOR_ERR_UNSUPPORTED_TAG, 90)
+    check_reject_hex("d82000", CBOR_ERR_UNSUPPORTED_TAG, 91)
+    check_reject_hex("81d200", CBOR_ERR_UNSUPPORTED_TAG, 92)
+
+    check_reject_hex("62c328", CBOR_ERR_INVALID_UTF8, 100)
+    check_reject_hex("63eda080", CBOR_ERR_INVALID_UTF8, 101)
+    check_reject_hex("f7", CBOR_ERR_UNSUPPORTED_MAJOR7, 102)
+    check_reject_hex("f93c00", CBOR_ERR_UNSUPPORTED_MAJOR7, 103)
+
+    // 4. Sig_structure deterministic encoding
+    check_cond(load_hex(&!T_PROT, "a20126045011111111111111111111111111111111"), 110)
+    check_cond(load_hex(&!T_AAD, "4142"), 111)
+    check_cond(load_hex(&!T_PAY, "a10001"), 112)
+    let src = encode_sig_structure(&T_PROT, &T_AAD, &T_PAY, &!T_SIG)
+    check_cond(src == CBOR_OK && T_SIG.len == 41, 113)
+    // First 12 bytes: 84 6a "Signature1"
+    check_cond(((T_SIG.data[0] as i64) & 255) == 0x84 && ((T_SIG.data[1] as i64) & 255) == 0x6A, 114)
+
+    // 5. COSE_Sign1 profile extraction (verify-only, signatures_created=0)
+    // #6.18([h'a201260450...16B...', {}, h'a10001', h'...64B...'])
+    // protected is 21 bytes (0x55 ...), payload is 3 bytes (0x43 a10001), sig is 64 bytes (0x58 40 ...)
+    let cose_hex = "d28455a20126045011111111111111111111111111111111a043a100015840" +
+        "0000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    check_cond(load_hex(&!T_IN, cose_hex), 120)
+    let xrc = cose_sign1_extract_sig_structure(&!T_DOC, &!T_INNER, &T_IN, &T_AAD, &!T_PROT, &!T_PAY, &!T_SIG)
+    check_cond(xrc == CBOR_OK && T_SIG.len == 41, 121)
+
+    // Bad COSE shape (non-empty unprotected map) must be refused
+    let bad_cose_hex = "d28455a20126045011111111111111111111111111111111a1000143a100015840" +
+        "0000000000000000000000000000000000000000000000000000000000000000" +
+        "0000000000000000000000000000000000000000000000000000000000000000"
+    check_cond(load_hex(&!T_IN, bad_cose_hex), 122)
+    let bxrc = cose_sign1_extract_sig_structure(&!T_DOC, &!T_INNER, &T_IN, &T_AAD, &!T_PROT, &!T_PAY, &!T_SIG)
+    check_cond(bxrc == CBOR_ERR_COSE_SHAPE, 123)
+
+    if T_FAIL == 0 {
+        print("CBOR_C1_SELFTEST PASS checks=")
+        print_int(T_PASS)
+        println(" signatures_created=0")
+        return 0
+    }
+    print("CBOR_C1_SELFTEST FAIL failures=")
+    print_int(T_FAIL)
+    println("")
+    return 1
+}
