@@ -4024,6 +4024,7 @@ fn lower_record_option_box_return(name: Name, rt: &Option<Box<TypeExpr>>) with M
     var payload_name_id: i64 = 0
     match *rt {
         Some(ty2) => {
+            scalar_kind = lower_result_payload_kinds(&(*ty2))
             if inner_id <= 0 && (*ty2).kind == TypeExprKind::TypeNamed && ir_name_eq(ir_path_first_name((*ty2).path), make_name("Option")) {
                 scalar_kind = lower_type_expr_option_payload_kind(&(*ty2))
                 match (*ty2).type_args {
@@ -4732,6 +4733,7 @@ fn fo_xfer_seed_transcendentals() with Mut, Panic, Div, IO {
     // KL-11: pow is binary; kind 9 emits ∂/∂x, ∂²/∂x², ∂/∂y, ∂²/∂y² and
     // the mixed ∂²/∂x∂y. Without this entry fo_apply_call_transfer treats pow
     // as opaque and clears FO — hessian_of(pow(x, 3.0), 0, 0) was 0.
+    fo_xfer_global_set(make_name("atan2"), 13, 0.0, ir_empty_name())
     fo_xfer_global_set(make_name("pow"), 9, 0.0, ir_empty_name())
 }
 
@@ -6463,6 +6465,7 @@ fn lowerer_preseed_dep_items_into_acc_mut(
                                         bss_slot.compile_strategy = 99
                                         bss_slot.param_count = bss_off
                                         bss_slot.bss_size = bss_size
+                                        bss_slot.return_fixed_array_len = lower_opt_type_fixed_array_len(&head.type_alias_ty)
                                         bss_slot.hyper_algebra_kind = lower_typeexpr_bss_elem_size(&head.type_alias_ty)
                                         lower_apply_global_var_init(&! bss_slot, name)
                                         if bss_slot.region.slot < 0 { ir_function_alloc_region(&! bss_slot) }
@@ -7603,6 +7606,7 @@ fn lowerer_preseed_external_bss_globals_mut(
                                     bss_slot.compile_strategy = IR_STRATEGY_BSS_GLOBAL
                                     bss_slot.param_count = bss_off
                                     bss_slot.bss_size = bss_size
+                                    bss_slot.return_fixed_array_len = lower_opt_type_fixed_array_len(&head.type_alias_ty)
                                     bss_slot.hyper_algebra_kind = lower_typeexpr_bss_elem_size(&head.type_alias_ty)
                                     lower_apply_global_var_init(&! bss_slot, name)
                                     if bss_slot.region.slot < 0 { ir_function_alloc_region(&! bss_slot) }
@@ -8542,6 +8546,7 @@ fn lowerer_preseed_bss_global_item_mut(
         bss_slot.compile_strategy = 99
         bss_slot.param_count = bss_off
         bss_slot.bss_size = bss_size
+        bss_slot.return_fixed_array_len = lower_opt_type_fixed_array_len(&head.type_alias_ty)
         bss_slot.hyper_algebra_kind = lower_typeexpr_bss_elem_size(&head.type_alias_ty)
         lower_apply_global_var_init(&! bss_slot, name)
         if bss_slot.region.slot < 0 { ir_function_alloc_region(&! bss_slot) }
@@ -9088,6 +9093,7 @@ fn ir_fast_summary_preseed_items_seed_owned(
                                         bss_mod.bss_total_size = bss_mod.bss_total_size + ir_bss_packed_header_pad(lower_typeexpr_bss_elem_size(&item.type_alias_ty), bss_size)
                                         bss_slot.param_count = bss_mod.bss_total_size
                                         bss_slot.bss_size = bss_size
+                                        bss_slot.return_fixed_array_len = lower_opt_type_fixed_array_len(&item.type_alias_ty)
                                         bss_slot.hyper_algebra_kind = lower_typeexpr_bss_elem_size(&item.type_alias_ty)
                                         lower_apply_global_var_init(&! bss_slot, name)
                                         if bss_slot.region.slot < 0 { ir_function_alloc_region(&! bss_slot) }
@@ -9217,6 +9223,7 @@ pub fn lower_program_to_ir_summary_flat_owned_with_epistemic_ref(
                                 bss_mod.bss_total_size = bss_mod.bss_total_size + ir_bss_packed_header_pad(lower_typeexpr_bss_elem_size(&item.type_alias_ty), bss_size)
                                 bss_slot.param_count = bss_mod.bss_total_size
                                 bss_slot.bss_size = bss_size
+                                bss_slot.return_fixed_array_len = lower_opt_type_fixed_array_len(&item.type_alias_ty)
                                 bss_slot.hyper_algebra_kind = lower_typeexpr_bss_elem_size(&item.type_alias_ty)
                                 lower_apply_global_var_init(&! bss_slot, name)
                                 if bss_slot.region.slot < 0 { ir_function_alloc_region(&! bss_slot) }
@@ -9860,6 +9867,71 @@ fn lowerer_fresh_label_mut(lo: &! Lowerer) -> i64 with Mut, Panic, Div {
     (*current_func_box).label_count = label + 1
     (*lo).current_func = current_func_box
     label
+}
+
+fn fo_emit_float_op_mut(lo: &! Lowerer, a: i64, op: BinaryOp, b: i64) -> i64 with Mut, Panic, Div, IO {
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(dst, a, op, b, true, true))
+    lowerer_emit_mut(lo, ir_mark_float_reg(dst))
+    dst
+}
+
+// atan2(a,b), with the derivatives ordered as a, b, aa, bb, ab. Normalize
+// by max(|a|,|b|) before squaring, so even finite inputs near 1e200 or
+// 1e-200 retain their representable derivatives.
+fn fo_atan2_partials_mut(lo: &! Lowerer, a: i64, b: i64, zero: i64, partials: &! [i64; 5]) with Mut, Panic, Div, IO {
+    let na = fo_emit_float_op_mut(lo, zero, BinaryOp::OpSub, a)
+    let nb = fo_emit_float_op_mut(lo, zero, BinaryOp::OpSub, b)
+    let scale = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_copy(scale, a))
+    lowerer_emit_mut(lo, ir_mark_float_reg(scale))
+    let candidates: [i64; 3] = [na, b, nb]
+    var i: i64 = 0
+    while i < 3 {
+        let candidate = candidates[i as usize]
+        let larger = lowerer_fresh_reg_mut(lo)
+        lowerer_emit_mut(lo, ir_binop_typed(larger, candidate, BinaryOp::OpGt, scale, true, true))
+        let keep = lowerer_fresh_label_mut(lo)
+        lowerer_emit_mut(lo, ir_branch_false(larger, keep))
+        lowerer_emit_mut(lo, ir_copy(scale, candidate))
+        lowerer_emit_mut(lo, ir_label(keep))
+        i = i + 1
+    }
+    let an = fo_emit_float_op_mut(lo, a, BinaryOp::OpDiv, scale)
+    let bn = fo_emit_float_op_mut(lo, b, BinaryOp::OpDiv, scale)
+    let aa = fo_emit_float_op_mut(lo, an, BinaryOp::OpMul, an)
+    let bb = fo_emit_float_op_mut(lo, bn, BinaryOp::OpMul, bn)
+    let den = fo_emit_float_op_mut(lo, aa, BinaryOp::OpAdd, bb)
+    let fa_scaled = fo_emit_float_op_mut(lo, bn, BinaryOp::OpDiv, den)
+    let naneg = fo_emit_float_op_mut(lo, zero, BinaryOp::OpSub, an)
+    let fb_scaled = fo_emit_float_op_mut(lo, naneg, BinaryOp::OpDiv, den)
+    let fa = fo_emit_float_op_mut(lo, fa_scaled, BinaryOp::OpDiv, scale)
+    let fb = fo_emit_float_op_mut(lo, fb_scaled, BinaryOp::OpDiv, scale)
+    // The principal argument is discontinuous on its negative horizontal axis.
+    // Return NaN derivatives there; normalization already yields NaN at (0,0).
+    let regular = lowerer_fresh_label_mut(lo)
+    let axis = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(axis, a, BinaryOp::OpEq, zero, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(axis, regular))
+    let negative = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop_typed(negative, b, BinaryOp::OpLt, zero, true, true))
+    lowerer_emit_mut(lo, ir_branch_false(negative, regular))
+    let undefined = fo_emit_float_op_mut(lo, zero, BinaryOp::OpDiv, zero)
+    lowerer_emit_mut(lo, ir_copy(fa, undefined))
+    lowerer_emit_mut(lo, ir_copy(fb, undefined))
+    lowerer_emit_mut(lo, ir_label(regular))
+    (*partials)[0] = fa
+    (*partials)[1] = fb
+    if (*lo).so_enabled {
+        let product = fo_emit_float_op_mut(lo, fa, BinaryOp::OpMul, fb)
+        let faa = fo_emit_float_op_mut(lo, product, BinaryOp::OpAdd, product)
+        let fbb = fo_emit_float_op_mut(lo, zero, BinaryOp::OpSub, faa)
+        let fa2 = fo_emit_float_op_mut(lo, fa, BinaryOp::OpMul, fa)
+        let fb2 = fo_emit_float_op_mut(lo, fb, BinaryOp::OpMul, fb)
+        (*partials)[2] = faa
+        (*partials)[3] = fbb
+        (*partials)[4] = fo_emit_float_op_mut(lo, fb2, BinaryOp::OpSub, fa2)
+    }
 }
 
 fn lowerer_emit_mut(lo: &! Lowerer, instr: IrInstr) with Mut, Panic, Div, IO {
@@ -11979,6 +12051,14 @@ fn lower_cast_type_is_i64(ct: &Option<Box<TypeExpr>>) -> bool with Mut, Panic, D
 
 fn lower_type_expr_is_f64(te: &TypeExpr) -> bool with Mut, Panic, Div {
     if (*te).kind != TypeExprKind::TypeNamed { return false }
+    if ir_name_eq_lit(ir_path_first_name((*te).path), "Unobserved") {
+        match (*te).type_args {
+            Some(args) => {
+                return (*args).head.kind == TypeExprKind::TypeNamed && ir_name_eq_lit(ir_path_first_name((*args).head.path), "f64")
+            }
+            None => return false,
+        }
+    }
     if lower_unit_float_type_known(te) { return true }
     let seg = (*te).path.segments
     if seg.head_len != 3 { return false }
@@ -12456,6 +12536,12 @@ fn lower_name_is_float_builtin(n: Name) -> bool with Mut, Panic, Div {
         || ir_name_eq(n, make_name("log"))
         || ir_name_eq(n, make_name("sin"))
         || ir_name_eq(n, make_name("cos"))
+        || ir_name_eq(n, make_name("tan"))
+        || ir_name_eq(n, make_name("atan"))
+        || ir_name_eq(n, make_name("tanh"))
+        || ir_name_eq(n, make_name("asin"))
+        || ir_name_eq(n, make_name("acos"))
+        || ir_name_eq(n, make_name("atan2"))
         || ir_name_eq(n, make_name("pow"))
         || ir_name_eq(n, make_name("bits_to_f64"))
         || ir_name_eq(n, make_name("read_f64"))
@@ -12470,7 +12556,8 @@ fn lower_name_is_float_builtin(n: Name) -> bool with Mut, Panic, Div {
 
 // Buffer argument index for handle-buf builtins: str_from_bytes(buf,n) → 0,
 // write_file(path,buf,n) → 1. -1 when not a handle-buf builtin.
-fn lower_handle_buf_arg_index(n: Name) -> i64 with Div {
+fn lower_handle_buf_arg_index(n: Name) -> i64 with Mut, Panic, Div {
+    if n.len == 11 && name_eq_lit(n, "append_file") { return 1 }
     if n.len == 14 {
         // str_from_bytes
         let ok = n.buf[0] == 115 as i8 && n.buf[1] == 116 as i8 && n.buf[2] == 114 as i8
@@ -13226,6 +13313,200 @@ fn lower_opt_type_is_tuple_of_all_f64(opt: &Option<Box<TypeExpr>>) -> bool with 
 
 // Preserve rank, not just a boolean: indexing a matrix produces an array,
 // whereas indexing its row produces a scalar f64. References do not add rank.
+// Native Linux worker transport. Only integer words cross the process boundary.
+// Registers holding addresses below point to stack spills, never GC handles.
+var LOWER_LINUX_WORKERS: bool = false
+pub fn lower_swap_linux_workers(enabled: bool) -> bool with Mut {
+    let prior = LOWER_LINUX_WORKERS
+    LOWER_LINUX_WORKERS = enabled
+    prior
+}
+
+fn worker_syscall(lo: &! Lowerer, number: i64, first: i64, second: i64, third: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let nr = lowerer_emit_i64_const_mut(lo, number)
+    var args: Option<Box<IrRegList>> = None
+    var i: i64 = 0
+    while i < 3 { args = ir_reg_list_prepend(zero, args); i = i + 1 }
+    args = ir_reg_list_prepend(third, args)
+    args = ir_reg_list_prepend(second, args)
+    args = ir_reg_list_prepend(first, args)
+    args = ir_reg_list_prepend(nr, args)
+    let id = lowerer_find_or_add_fn_id_mut(lo, make_name("syscall6"))
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_call(dst, id, make_name("syscall6"), args, 7))
+    dst
+}
+
+fn worker_binary(lo: &! Lowerer, lhs: i64, op: BinaryOp, rhs: i64) -> i64 with Mut, Panic, Div, IO {
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_binop(dst, lhs, op, rhs))
+    dst
+}
+
+fn worker_stack_address(lo: &! Lowerer, value: i64) -> i64 with Mut, Panic, Div, IO {
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_unaryop(dst, UnaryOp::OpRefMut, value))
+    dst
+}
+
+fn worker_retry(lo: &! Lowerer, nr: i64, a: i64, b: i64, c: i64, zero: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let eintr = lowerer_emit_i64_const_mut(lo, -4)
+    let again = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_label(again))
+    let rc = worker_syscall(lo, nr, a, b, c, zero)
+    let interrupted = worker_binary(lo, rc, BinaryOp::OpEq, eintr)
+    lowerer_emit_mut(lo, ir_branch_true(interrupted, again))
+    rc
+}
+
+fn worker_abort_if(lo: &! Lowerer, bad: i64, zero: i64) with Mut, Panic, Div, Alloc, IO {
+    let ok = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_branch_false(bad, ok))
+    let status = lowerer_emit_i64_const_mut(lo, 125)
+    worker_syscall(lo, 60, status, zero, zero, zero)
+    lowerer_emit_mut(lo, ir_label(ok))
+}
+
+fn worker_pipe(lo: &! Lowerer, zero: i64) -> (i64, i64) with Mut, Panic, Div, Alloc, IO {
+    let fds = lowerer_emit_i64_const_mut(lo, 0)
+    let addr = worker_stack_address(lo, fds)
+    let flags = lowerer_emit_i64_const_mut(lo, 524288)
+    let pipe_rc = worker_syscall(lo, 293, addr, flags, zero, zero)
+    worker_abort_if(lo, pipe_rc, zero)
+    let mask = lowerer_emit_i64_const_mut(lo, 4294967295)
+    let shift = lowerer_emit_i64_const_mut(lo, 32)
+    let rd = worker_binary(lo, fds, BinaryOp::OpBitAnd, mask)
+    let wr = worker_binary(lo, fds, BinaryOp::OpShr, shift)
+    (rd, wr)
+}
+
+fn lower_worker_spawn(lo: &! Lowerer, expr: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if !LOWER_LINUX_WORKERS {
+        print("error: process workers require the native x86-64 Linux target\n")
+        lowerer_mark_hard_error(lo)
+        return lowerer_emit_i64_const_mut(lo, 0)
+    }
+    let zero = lowerer_emit_i64_const_mut(lo, 0)
+    let ends = worker_pipe(lo, zero)
+    let rd = ends.0
+    let wr = ends.1
+    let pid = worker_syscall(lo, 57, zero, zero, zero, zero)
+    let failed = worker_binary(lo, pid, BinaryOp::OpLt, zero)
+    worker_abort_if(lo, failed, zero)
+    let parent = lowerer_fresh_label_mut(lo)
+    lowerer_emit_mut(lo, ir_branch_true(pid, parent))
+    worker_syscall(lo, 3, rd, zero, zero, zero)
+    // Lift the worker into its own function so explicit returns and loops are local.
+    var block = *expr
+    block.name = ir_empty_name()
+    var thunk = *expr
+    thunk.kind = ExprKind::ExprClosure
+    thunk.closure_body = Some(Box::new(block))
+    let prev_direct = (*lo).allow_direct_capturing_closure_literal
+    (*lo).allow_direct_capturing_closure_literal = true
+    let lifted = (*lo).lower_closure_expr_ref(&thunk)
+    *lo = lifted.0
+    (*lo).allow_direct_capturing_closure_literal = prev_direct
+    let fid = (*lo).pending_closure_fn_id
+    (*lo).pending_closure_fn_id = -1
+    let value = lowerer_fresh_reg_mut(lo)
+    if fid < 0 {
+        lowerer_emit_mut(lo, ir_call_indirect(value, lifted.1, None, 0))
+    } else {
+        let idx = (*lo).find_closure_cap_idx(fid)
+        let caps = (*lo).closure_caps
+        let count = (*caps).entries[idx as usize].cap_count
+        var args: Option<Box<IrRegList>> = None
+        var i = count
+        while i > 0 {
+            i = i - 1
+            args = ir_reg_list_prepend((*caps).entries[idx as usize].caps[i as usize], args)
+        }
+        lowerer_emit_mut(lo, ir_call(value, fid, ir_empty_name(), args, count))
+    }
+    let value_ptr = worker_stack_address(lo, value)
+    let eight = lowerer_emit_i64_const_mut(lo, 8)
+    let n = worker_retry(lo, 1, wr, value_ptr, eight, zero)
+    let bad = worker_binary(lo, n, BinaryOp::OpNe, eight)
+    worker_abort_if(lo, bad, zero)
+    worker_syscall(lo, 60, zero, zero, zero, zero)
+    lowerer_emit_mut(lo, ir_label(parent))
+    worker_syscall(lo, 3, wr, zero, zero, zero)
+    // pid, read descriptor, join complete, cached result.
+    let task = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_alloc(task, (*lo).aggregate_storage_bytes(4)))
+    lowerer_emit_mut(lo, ir_field_set(task, 0, pid, ir_empty_name()))
+    lowerer_emit_mut(lo, ir_field_set(task, 1, rd, ir_empty_name()))
+    lowerer_emit_mut(lo, ir_field_set(task, 2, zero, ir_empty_name()))
+    lowerer_emit_mut(lo, ir_field_set(task, 3, zero, ir_empty_name()))
+    task
+}
+
+fn worker_field(lo: &! Lowerer, task: i64, slot: i64) -> i64 with Mut, Panic, Div, IO {
+    let dst = lowerer_fresh_reg_mut(lo)
+    lowerer_emit_mut(lo, ir_field_get(dst, task, slot, ir_empty_name()))
+    dst
+}
+
+// nanosleep accepts a contiguous pair of longs. heap_alloc supplies raw
+// payload storage; the GC handle layout is deliberately not passed to Linux.
+// The kernel writes the remaining time on EINTR, so retries preserve elapsed time.
+fn lower_worker_sleep(lo: &! Lowerer, ms: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let zero = lowerer_emit_i64_const_mut(lo, 0)
+    if !LOWER_LINUX_WORKERS {
+        print("error: sleep requires the native x86-64 Linux target\n")
+        lowerer_mark_hard_error(lo)
+        return zero
+    }
+    let size = lowerer_emit_i64_const_mut(lo, 16)
+    let storage = (*lo).emit_runtime_call1(make_name("heap_alloc"), size)
+    *lo = storage.0
+    let ts = storage.1
+    let null = worker_binary(lo, ts, BinaryOp::OpEq, zero)
+    worker_abort_if(lo, null, zero)
+    let thousand = lowerer_emit_i64_const_mut(lo, 1000)
+    let million = lowerer_emit_i64_const_mut(lo, 1000000)
+    let seconds = worker_binary(lo, ms, BinaryOp::OpDiv, thousand)
+    let remainder = worker_binary(lo, ms, BinaryOp::OpRem, thousand)
+    let nanoseconds = worker_binary(lo, remainder, BinaryOp::OpMul, million)
+    lowerer_emit_mut(lo, ir_store_ptr(ts, seconds))
+    let offset = lowerer_emit_i64_const_mut(lo, 8)
+    let second_slot = worker_binary(lo, ts, BinaryOp::OpAdd, offset)
+    lowerer_emit_mut(lo, ir_store_ptr(second_slot, nanoseconds))
+    let rc = worker_retry(lo, 35, ts, ts, zero, zero)
+    let freed = (*lo).emit_runtime_call1(make_name("heap_free"), ts)
+    *lo = freed.0
+    worker_abort_if(lo, rc, zero)
+    zero
+}
+
+fn lower_worker_wait(lo: &! Lowerer, task: i64) -> i64 with Mut, Panic, Div, Alloc, IO {
+    let cached = lowerer_fresh_label_mut(lo)
+    let ready = worker_field(lo, task, 2)
+    lowerer_emit_mut(lo, ir_branch_true(ready, cached))
+    let zero = lowerer_emit_i64_const_mut(lo, 0)
+    let pid = worker_field(lo, task, 0)
+    let rd = worker_field(lo, task, 1)
+    let status = lowerer_emit_i64_const_mut(lo, 0)
+    let status_ptr = worker_stack_address(lo, status)
+    let joined = worker_retry(lo, 61, pid, status_ptr, zero, zero)
+    worker_abort_if(lo, status, zero)
+    let wrong_pid = worker_binary(lo, pid, BinaryOp::OpNe, joined)
+    worker_abort_if(lo, wrong_pid, zero)
+    let value = lowerer_emit_i64_const_mut(lo, 0)
+    let value_ptr = worker_stack_address(lo, value)
+    let eight = lowerer_emit_i64_const_mut(lo, 8)
+    let n = worker_retry(lo, 0, rd, value_ptr, eight, zero)
+    worker_syscall(lo, 3, rd, zero, zero, zero)
+    let short_read = worker_binary(lo, n, BinaryOp::OpNe, eight)
+    worker_abort_if(lo, short_read, zero)
+    let one = lowerer_emit_i64_const_mut(lo, 1)
+    lowerer_emit_mut(lo, ir_field_set(task, 3, value, ir_empty_name()))
+    lowerer_emit_mut(lo, ir_field_set(task, 2, one, ir_empty_name()))
+    lowerer_emit_mut(lo, ir_label(cached))
+    worker_field(lo, task, 3)
+}
+
 var LOWER_NATIVE_CLOSURE_ENVS: bool = false
 
 pub fn lower_swap_native_closure_envs(enabled: bool) -> bool with Mut {
@@ -13772,6 +14053,28 @@ fn lower_type_expr_is_box(ty: &TypeExpr) -> bool with Mut, Panic, Div {
 // #2787: scalar kind of the payload of an `Option<T>` type expression, in the
 // scalar_kind vocabulary: 1 integer/bool, 2 f64/f32, 3 string, 5 f128/f256.
 // 0 when the type is not an Option or T is anything else (struct, Box, ...).
+// Result stores its two scalar payload kinds with the scrutinee metadata.
+fn lower_result_scalar_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if lower_type_expr_is_f64(ty) { return 2 }
+    if lower_type_expr_is_integer(ty) || lower_type_expr_is_bool(ty) { return 1 }
+    if lower_type_expr_is_string(ty) { return 3 }
+    0
+}
+
+fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*ty).kind != TypeExprKind::TypeNamed || !ir_name_eq_lit(ir_path_first_name((*ty).path), "Result") { return 0 }
+    match (*ty).type_args {
+        Some(ok) => {
+            match (*ok).tail {
+                Some(err) => { return 65536 + lower_result_scalar_kind(&(*ok).head) + 8 * lower_result_scalar_kind(&(*err).head) }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    0
+}
+
 fn lower_type_expr_option_payload_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeNamed {
         return 0
@@ -13800,6 +14103,8 @@ fn lower_opt_payload_struct_base() -> i64 { 1024 }
 
 // Payload kind of `Option<T>` including user structs, given the layout table.
 fn lower_type_expr_option_payload_kind_in(ty: &TypeExpr, layouts: &StructLayoutTable) -> i64 with Mut, Panic, Div {
+    let rk = lower_result_payload_kinds(ty)
+    if rk != 0 { return rk }
     let k = lower_type_expr_option_payload_kind(ty)
     if k != 0 {
         return k
@@ -14282,22 +14587,17 @@ fn lower_lookup_box_inner_layout(locals: Box<LowerLocalStack>, scope_depth: i64,
     0 - 1
 }
 
-// #2504: the `.value` kind of a declared `Knowledge<T>`: 1 for f64/f32, 0 for
-// an integer T, -1 when the type is not Knowledge<T> or T is anything else
-// (the layout's f64 default then applies, as before).
+// Payload representation for Knowledge.value: -1 is non-Knowledge, 0 is an
+// integer word, 1 is a float word, and 2 requires a lowering refusal.
 fn lower_type_expr_knowledge_value_float(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
     if (*ty).kind != TypeExprKind::TypeKnowledge {
         return lower_type_expr_kn_alias_payload(ty)
     }
     match (*ty).knowledge_info {
         Some(ki) => {
-            if lower_type_expr_is_f64(&(*(*ki).inner_type)) { return 1 }
+            if (*ki).checked_float_payload || lower_type_expr_is_f64(&(*(*ki).inner_type)) { return 1 }
             if lower_type_expr_is_integer(&(*(*ki).inner_type)) { return 0 }
-            // A nominal brand (H2, H2O, a unit) is not spelled f64, and it is
-            // not an integer either, but the checker accepts `h.value` on a
-            // Knowledge<H2> param as float -- the amount is the carrier.
-            // Marker 2 would refuse that field get, hard-failing every read.
-            1
+            2
         }
         None => 2,
     }
@@ -14717,7 +15017,7 @@ fn lower_binary_op_is_compare(op: BinaryOp) -> bool {
 // 1 indexed at 0x3ff0000000000000 and SIGSEGV'd
 // (tests/stdlib/data/test_bigframe_ops_stdlib.sio).
 fn lower_name_is_f64_raw_builtin(n: Name) -> bool with Mut, Panic, Div {
-    ir_name_eq(n, make_name("read_f64")) || ir_name_eq(n, make_name("bits_to_f64"))
+    ir_name_eq_lit(n, "read_f64") || ir_name_eq_lit(n, "bits_to_f64") || ir_name_eq_lit(n, "sample_uniform")
 }
 
 // The call names the builtin, not a user function: nothing resolves, or what
@@ -14842,7 +15142,7 @@ fn lower_name_is_pure_math_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc 
     if ir_name_eq_lit(n, "atan") { return true }
     if ir_name_eq_lit(n, "asin") { return true }
     if ir_name_eq_lit(n, "acos") { return true }
-    ir_name_eq_lit(n, "pow")
+    ir_name_eq_lit(n, "atan2") || ir_name_eq_lit(n, "pow")
 }
 
 fn lower_opt_expr_relower_safe(opt: &Option<Box<Expr>>) -> bool with Mut, Panic, Div, Alloc {
@@ -27288,7 +27588,7 @@ impl Lowerer {
         let p0 = lo.fo_lower_nth_arg_variance(args, subj)
         lo = p0.0
         let v0 = p0.1
-        if v0 < 0 && kind != 3 && kind != 4 {
+        if v0 < 0 && kind != 3 && kind != 4 && kind != 9 && kind != 13 {
             if !lo.fo_expr_has_sens() {
                 return (lo.fo_clear_expr_sens(), -1)
             }
@@ -27700,7 +28000,7 @@ impl Lowerer {
         // H_jk chains both arguments. The cross term is dxy·(sx_j·sy_k + sx_k·sy_j),
         // which is 2·dxy·sx_j·sy_j on the diagonal. Muls stay in place: a helper
         // that takes Lowerer by value at this depth smashes the Hessian snapshot.
-        if kind == 9 {
+        if kind == 9 || kind == 13 {
             // SIO-146: same re-lowering hazard as kinds 6/8. Bail when the
             // arguments are not relower-safe.
             if !lower_expr_list_relower_safe(args) {
@@ -27720,49 +28020,62 @@ impl Lowerer {
             let onep = lo.emit_f64_const(1.0)
             lo = onep.0
             let one = onep.1
-            let fc = lo.fo_emit_math_call2(make_name("ffi_pow"), xv, yv)
-            lo = fc.0
-            let fv = fc.1
-            // d1x = y * f / x
-            let yfp = lo.fo_emit_f64_binop(yv, BinaryOp::OpMul, fv)
-            lo = yfp.0
-            let yf = yfp.1
-            let d1xp = lo.fo_emit_f64_binop(yf, BinaryOp::OpDiv, xv)
-            lo = d1xp.0
-            let d1x = d1xp.1
-            // d2x = y * (y-1) * f / (x*x)
-            let ym1p = lo.fo_emit_f64_binop(yv, BinaryOp::OpSub, one)
-            lo = ym1p.0
-            let ym1 = ym1p.1
-            let typ = lo.fo_emit_f64_binop(yv, BinaryOp::OpMul, ym1)
-            lo = typ.0
-            let ty = typ.1
-            let tyfp = lo.fo_emit_f64_binop(ty, BinaryOp::OpMul, fv)
-            lo = tyfp.0
-            let tyf = tyfp.1
-            let xxp = lo.fo_emit_f64_binop(xv, BinaryOp::OpMul, xv)
-            lo = xxp.0
-            let xx = xxp.1
-            let d2xp = lo.fo_emit_f64_binop(tyf, BinaryOp::OpDiv, xx)
-            lo = d2xp.0
-            let d2x = d2xp.1
-            if lo.so_enabled && !sab_hessian_chain() {
-                // so_expr_hess still holds H(y): arg1 was lowered after h0.
-                // Taken as an SO_HS row: a by-value row in this frame is what
-                // this depth smashes. fo_apply_transfer_kind gives it back.
-                let h1 = lo.so_snapshot_expr_hess()
+            var d1x: i64 = -1
+            var d1y: i64 = -1
+            var d2x: i64 = -1
+            var d2y: i64 = -1
+            var dxy: i64 = -1
+            let h1 = lo.so_snapshot_expr_hess()
+            if kind == 13 {
+                let zero_pair = lo.emit_f64_const(0.0)
+                lo = zero_pair.0
+                let zero = zero_pair.1
+                var partials: [i64; 5] = [-1; 5]
+                fo_atan2_partials_mut(&! lo, xv, yv, zero, &! partials)
+                d1x = partials[0]
+                d1y = partials[1]
+                d2x = partials[2]
+                d2y = partials[3]
+                dxy = partials[4]
+            } else {
+                let fc = lo.fo_emit_math_call2(make_name("ffi_pow"), xv, yv)
+                lo = fc.0
+                let fv = fc.1
+                // d1x = y * f / x
+                let yfp = lo.fo_emit_f64_binop(yv, BinaryOp::OpMul, fv)
+                lo = yfp.0
+                let yf = yfp.1
+                let d1xp = lo.fo_emit_f64_binop(yf, BinaryOp::OpDiv, xv)
+                lo = d1xp.0
+                d1x = d1xp.1
+                // d2x = y * (y-1) * f / (x*x)
+                let ym1p = lo.fo_emit_f64_binop(yv, BinaryOp::OpSub, one)
+                lo = ym1p.0
+                let ym1 = ym1p.1
+                let typ = lo.fo_emit_f64_binop(yv, BinaryOp::OpMul, ym1)
+                lo = typ.0
+                let ty = typ.1
+                let tyfp = lo.fo_emit_f64_binop(ty, BinaryOp::OpMul, fv)
+                lo = tyfp.0
+                let tyf = tyfp.1
+                let xxp = lo.fo_emit_f64_binop(xv, BinaryOp::OpMul, xv)
+                lo = xxp.0
+                let xx = xxp.1
+                let d2xp = lo.fo_emit_f64_binop(tyf, BinaryOp::OpDiv, xx)
+                lo = d2xp.0
+                d2x = d2xp.1
                 let lc9 = lo.fo_emit_math_call(make_name("log"), xv)
                 lo = lc9.0
                 let lnx = lc9.1
                 let d1yp = lo.fo_emit_f64_binop(fv, BinaryOp::OpMul, lnx)
                 lo = d1yp.0
-                let d1y = d1yp.1
+                d1y = d1yp.1
                 let ln2p = lo.fo_emit_f64_binop(lnx, BinaryOp::OpMul, lnx)
                 lo = ln2p.0
                 let ln2 = ln2p.1
                 let d2yp = lo.fo_emit_f64_binop(fv, BinaryOp::OpMul, ln2)
                 lo = d2yp.0
-                let d2y = d2yp.1
+                d2y = d2yp.1
                 let ylnp = lo.fo_emit_f64_binop(yv, BinaryOp::OpMul, lnx)
                 lo = ylnp.0
                 let yln = ylnp.1
@@ -27774,7 +28087,9 @@ impl Lowerer {
                 let fx = fxp.1
                 let dxyp = lo.fo_emit_f64_binop(fx, BinaryOp::OpMul, yln1)
                 lo = dxyp.0
-                let dxy = dxyp.1
+                dxy = dxyp.1
+            }
+            if lo.so_enabled && !sab_hessian_chain() {
                 var hj9: i64 = 0
                 while hj9 < FO_MAX_CH {
                     var hk9: i64 = hj9
@@ -27918,12 +28233,6 @@ impl Lowerer {
             }
             if s1_live == 1 {
                 let s_base = lo.fo_snapshot_expr_sens()
-                let lc = lo.fo_emit_math_call(make_name("log"), xv)
-                lo = lc.0
-                let lv = lc.1
-                let d1yp = lo.fo_emit_f64_binop(fv, BinaryOp::OpMul, lv)
-                lo = d1yp.0
-                let d1y = d1yp.1
                 var sLy: [i64; 64] = [-1; 64]
                 lo = lo.fo_combine_sens_mul(sLy, s1, d1y, yv)
                 let s_exp = lo.fo_snapshot_expr_sens()
@@ -33517,6 +33826,10 @@ impl Lowerer {
         match *base_opt {
             Some(base_expr) => {
                 let type_name = self.expr_receiver_struct_type_ref(&(*base_expr))
+                if name_eq_lit(type_name, "$LinuxChannel") {
+                    if name_eq_lit(field_name, "0") { return 0 }
+                    if name_eq_lit(field_name, "1") { return 1 }
+                }
                 if type_name.len > 0 {
                     return self.field_idx_from_name(type_name, field_name)
                 }
@@ -33773,7 +34086,36 @@ impl Lowerer {
         }
     }
 
+    fn name_is_worker_channel(self, name: Name) -> bool with Mut, Panic, Div, Alloc {
+        name_eq_lit(name, "channel") && self.lookup_local(name) < 0 && lowerer_lookup_fn_id_by_name_ref(&self, name) < 0
+    }
+
+    fn name_is_worker_sleep(self, name: Name) -> bool with Mut, Panic, Div, Alloc {
+        name_eq_lit(name, "sleep") && self.lookup_local(name) < 0
+            && lowerer_lookup_fn_id_by_name_ref(&self, name) < 0
+    }
+
     fn expr_receiver_struct_type_ref(self, expr: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        if expr.kind == ExprKind::ExprFieldAccess && expr.op_name.len > 0 { return expr.op_name }
+        if (*expr).kind == ExprKind::ExprFieldAccess && (name_eq_lit((*expr).name, "0") || name_eq_lit((*expr).name, "1")) {
+            match (*expr).left {
+                Some(pair) => {
+                    if name_eq_lit(self.expr_receiver_struct_type_ref(&(*pair)), "$LinuxChannel") {
+                        return if name_eq_lit((*expr).name, "0") { make_name("$LinuxTx") } else { make_name("$LinuxRx") }
+                    }
+                }
+                None => {}
+            }
+        }
+        if (*expr).kind == ExprKind::ExprMethodCall && (name_eq_lit((*expr).name, "send") || name_eq_lit((*expr).name, "recv")) {
+            match (*expr).left {
+                Some(ep) => {
+                    let receiver = self.expr_receiver_struct_type_ref(&(*ep))
+                    if name_eq_lit(receiver, "$LinuxTx") || name_eq_lit(receiver, "$LinuxRx") { return make_name("$LinuxCompleted") }
+                }
+                None => {}
+            }
+        }
         if (*expr).kind == ExprKind::ExprIdent {
             let local_st = self.lookup_local_struct_type((*expr).name)
             if local_st.len > 0 { return local_st }
@@ -33796,6 +34138,7 @@ impl Lowerer {
             return ir_path_first_name((*expr).path)
         }
         if (*expr).kind == ExprKind::ExprBlock {
+            if name_eq_lit((*expr).name, "spawn") { return make_name("$LinuxWorker") }
             return self.opt_block_tail_struct_type_ref(&(*expr).block)
         }
         if (*expr).kind == ExprKind::ExprIf {
@@ -33874,6 +34217,15 @@ impl Lowerer {
         // reuse both here so this receiver-type resolver, used by every
         // field-access-classification caller, gains the same answer.
         if (*expr).kind == ExprKind::ExprCall {
+            match (*expr).left {
+                Some(callee) => {
+                    if self.name_is_worker_channel(self.expr_to_callee_name_ref(&(*callee))) { return make_name("$LinuxChannel") }
+                    if (*callee).kind == ExprKind::ExprIdent && self.name_is_worker_sleep((*callee).name) {
+                        return make_name("$LinuxSleep")
+                    }
+                }
+                None => {}
+            }
             let rn = self.expr_call_return_struct_name_ref(expr)
             if rn.len > 0 {
                 return rn
@@ -39543,6 +39895,30 @@ impl Lowerer {
         if fixed_array_word_scalar {
             lo = lo.bind_local_array_copy_word_scalar(s.name)
         }
+        match s.expr {
+            Some(rhs) => {
+                let k = (*rhs).kind
+                var worker_metadata = k == ExprKind::ExprBlock && name_eq_lit((*rhs).name, "spawn")
+                if k == ExprKind::ExprFieldAccess {
+                    worker_metadata = name_eq_lit((*rhs).name, "0") || name_eq_lit((*rhs).name, "1")
+                } else if k == ExprKind::ExprMethodCall {
+                    worker_metadata = name_eq_lit((*rhs).name, "send") || name_eq_lit((*rhs).name, "recv")
+                } else if k == ExprKind::ExprCall {
+                    match (*rhs).left {
+                        Some(callee) => {
+                            let name = lo.expr_to_callee_name_ref(&(*callee))
+                            worker_metadata = name_eq_lit(name, "sleep") || name_eq_lit(name, "channel")
+                        }
+                        None => {}
+                    }
+                }
+                if worker_metadata {
+                    let ty = lo.expr_receiver_struct_type_ref(&(*rhs))
+                    if ty.len > 0 && ty.buf[0] == 36 as i8 { lo = lo.bind_local_struct_type(s.name, ty, false) }
+                }
+            }
+            None => {}
+        }
         // Closures step 2: if the RHS was a capturing closure, mark this local so a later
         // `name(args)` call injects the captured regs (direct call to the synthetic fn).
         if lo.pending_closure_fn_id >= 0 {
@@ -39840,6 +40216,7 @@ impl Lowerer {
                 Some(base) => {
                     let depth = self.expr_float_array_depth_ref(&(*base))
                     if (*e).kind == ExprKind::ExprIndex {
+                        match (*e).right { Some(idx) => { if (*idx).kind == ExprKind::ExprRange { return depth } } None => {} }
                         if depth > 0 { return depth - 1 }
                         return 0
                     }
@@ -40411,7 +40788,7 @@ impl Lowerer {
                         None => false,
                     }
                     // knight("name", lo, hi) -> Knowledge<f64>
-                    if ir_name_eq_lit(callee_struct_name, "knight") {
+                    if ir_name_eq_lit(callee_struct_name, "knight") || ir_name_eq_lit(callee_struct_name, "observe") {
                         lo = lo.bind_local_struct_type(s.name, make_name("Knowledge"), false)
                         lowerer_bind_kn_value_float_mut(&! lo, s.name, 1)
                     }
@@ -41777,6 +42154,12 @@ impl Lowerer {
             if e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut {
                 match e.left {
                     Some(inner) => {
+                        if LOWER_LINUX_WORKERS && (*inner).kind == ExprKind::ExprIndex {
+                            match (*inner).right {
+                                Some(ix) => { if (*ix).kind == ExprKind::ExprRange { return self.lower_expr_ref(e) } }
+                                None => {}
+                            }
+                        }
                         return self.lower_expr_as_array_handle_ref(&(*inner))
                     }
                     None => {}
@@ -41791,8 +42174,14 @@ impl Lowerer {
                 let pair_d = lo1.fresh_reg()
                 lo1 = pair_d.0
                 let dst = pair_d.1
-                // Slot holds the address of the caller's handle word; load it.
-                lo1 = lo1.emit(ir_unaryop(dst, UnaryOp::OpDeref, src))
+                // Linux accepts both caller-owned reference cells and durable slice handles.
+                if LOWER_LINUX_WORKERS {
+                    var resolve = ir_array_len(dst, src)
+                    resolve.imm_flags = IR_SLICE_BACKING_BASE
+                    lo1 = lo1.emit(resolve)
+                } else {
+                    lo1 = lo1.emit(ir_unaryop(dst, UnaryOp::OpDeref, src))
+                }
                 return (lo1, dst)
             }
         }
@@ -42807,6 +43196,28 @@ impl Lowerer {
                 if pe_slot >= 0 {
                     return self.lower_pe_match_arm(scrut, res, l_end, arm, pe_slot)
                 }
+            }
+            let ok_result = ir_name_eq_lit(variant_name, "Ok")
+            if ok_result || ir_name_eq_lit(variant_name, "Err") {
+                var lo = self
+                let skip = lowerer_fresh_label_mut(&!lo)
+                let tag = lowerer_fresh_reg_mut(&!lo)
+                lowerer_emit_mut(&!lo, ir_field_get(tag, scrut, 1, ir_empty_name()))
+                if ok_result { lowerer_emit_mut(&!lo, ir_branch_true(tag, skip)) }
+                else { lowerer_emit_mut(&!lo, ir_branch_false(tag, skip)) }
+                let bits = opk - 65536
+                let kind = if opk < 65536 { 0 } else if ok_result { bits & 7 } else { (bits >> 3) & 7 }
+                if kind == 0 {
+                    return lo.lower_pe_refused("a Result pattern without a known scalar payload type")
+                }
+                lo = lo.lower_option_payload_pattern(scrut, &pat.sub_patterns, skip, kind, -1)
+                lo = lo.lower_arm_guard(&arm.guard, skip)
+                let body = lo.lower_expr_ref(&arm.body)
+                lo = body.0
+                lowerer_emit_mut(&!lo, ir_copy(res, body.1))
+                lowerer_emit_mut(&!lo, ir_jump(l_end))
+                lowerer_emit_mut(&!lo, ir_label(skip))
+                return lo
             }
             // Option<T> (#2787): None is 0 and Some(v) is a one-word heap cell holding v
             // (lower_option_some_cell), for EVERY payload type. The discriminant is the
@@ -43841,7 +44252,7 @@ impl Lowerer {
             match (*e).left {
                 Some(callee) => {
                     if (*callee).kind == ExprKind::ExprIdent {
-                        if name_eq_lit((*callee).name, "measure") || name_eq_lit((*callee).name, "Knowledge") || name_eq_lit((*callee).name, "knight") { return true }
+                        if name_eq_lit((*callee).name, "measure") || name_eq_lit((*callee).name, "observe") || name_eq_lit((*callee).name, "Knowledge") || name_eq_lit((*callee).name, "knight") { return true }
                     }
                 }
                 None => {}
@@ -44196,6 +44607,81 @@ impl Lowerer {
         (lo, dp.1)
     }
 
+    fn lower_observe_call_ref(self, args: &Option<Box<ExprList>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        fo_require_uncertainty_tracking()
+        if FO_FN_OBSERVES { FO_CONTAINER_KNOWLEDGE_SEEN = true }
+        var lo = self
+        let prior_pair = lo.fo_lower_nth_arg_value(args, 0)
+        lo = prior_pair.0
+        let prior = prior_pair.1
+        let prior_var_pair = lo.kn_fget(prior, 1, make_name("variance"))
+        lo = prior_var_pair.0
+        let prior_var = prior_var_pair.1
+        let prior_expr = match *args {
+            Some(node) => Some(Box::new((*node).head)),
+            None => None,
+        }
+        let prior_row = lo.fo_load_k_operand_sens(prior, &prior_expr, false)
+        lo = prior_row.0
+        if !prior_row.1 { lo = lo.fo_seed_from_variance(prior_var, 0 - 1) }
+        let prior_sens = lo.fo_snapshot_expr_sens()
+        let obs_pair = lo.fo_lower_nth_arg_value(args, 1)
+        lo = obs_pair.0
+        let obs = obs_pair.1
+        let sigma_pair = lo.fo_lower_nth_arg_value(args, 2)
+        lo = sigma_pair.0
+        let sigma = sigma_pair.1
+        let mean_pair = lo.kn_fget(prior, 0, make_name("value"))
+        lo = mean_pair.0
+        let mean = mean_pair.1
+        let conf_pair = lo.kn_fget(prior, 2, make_name("confidence"))
+        lo = conf_pair.0
+        let conf = conf_pair.1
+        let obs_var_pair = lo.kn_fop(sigma, BinaryOp::OpMul, sigma)
+        lo = obs_var_pair.0
+        let obs_var = obs_var_pair.1
+        let total_pair = lo.kn_fop(prior_var, BinaryOp::OpAdd, obs_var)
+        lo = total_pair.0
+        let total = total_pair.1
+        let prior_weight_pair = lo.kn_fop(obs_var, BinaryOp::OpDiv, total)
+        lo = prior_weight_pair.0
+        let prior_weight = prior_weight_pair.1
+        let obs_weight_pair = lo.kn_fop(prior_var, BinaryOp::OpDiv, total)
+        lo = obs_weight_pair.0
+        let obs_weight = obs_weight_pair.1
+        let prior_term_pair = lo.kn_fop(mean, BinaryOp::OpMul, prior_weight)
+        lo = prior_term_pair.0
+        let prior_term = prior_term_pair.1
+        let obs_term_pair = lo.kn_fop(obs, BinaryOp::OpMul, obs_weight)
+        lo = obs_term_pair.0
+        let obs_term = obs_term_pair.1
+        let post_mean_pair = lo.kn_fop(prior_term, BinaryOp::OpAdd, obs_term)
+        lo = post_mean_pair.0
+        let post_mean = post_mean_pair.1
+        let post_var_pair = lo.kn_fop(prior_var, BinaryOp::OpMul, prior_weight)
+        lo = post_var_pair.0
+        let post_var = post_var_pair.1
+        let dst_pair = lo.fresh_reg()
+        lo = dst_pair.0
+        let dst = dst_pair.1
+        lo = lo.emit(ir_alloc_measure(dst))
+        lo = lo.emit(ir_field_set(dst, 0, post_mean, make_name("value")))
+        lo = lo.emit(ir_field_set(dst, 1, post_var, make_name("variance")))
+        lo = lo.emit(ir_field_set(dst, 2, conf, make_name("confidence")))
+        lo = lo.bind_variance_for_base_reg(dst, post_var)
+        lo.pending_variance_reg = post_var
+        lo = lo.fo_seed_from_variance(obs_var, 0 - 1)
+        let obs_sens = lo.fo_snapshot_expr_sens()
+        lo = lo.fo_combine_sens_mul(prior_sens, obs_sens, obs_weight, prior_weight)
+        fo_kreg_sens_store(dst, lo.fo_expr_sens)
+        var k: i64 = 0
+        while k < FO_MAX_CH {
+            lo.fo_pending_sens[k as usize] = lo.fo_expr_sens[k as usize]
+            k = k + 1
+        }
+        (lo, dst)
+    }
+
     fn lower_measure_call_ref(self, _span: Span, args: &Option<Box<ExprList>>) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if FO_FN_OBSERVES { FO_CONTAINER_KNOWLEDGE_SEEN = true }
         fo_require_uncertainty_tracking()
@@ -44227,12 +44713,14 @@ impl Lowerer {
         lo7 = lo7.emit(ir_mark_float_reg(variance_reg))
         let lo8 = lo7.emit(ir_field_set(dst_reg, 1, variance_reg, make_name("variance")))
 
-        // field 2: confidence = 1.0
-        let conf_pair = lo8.fresh_reg()
-        let lo9 = conf_pair.0
-        let conf_reg = conf_pair.1
-        let lo10 = lo9.emit(ir_load_float(conf_reg, 1.0))
-        var lo11 = lo10.emit(ir_field_set(dst_reg, 2, conf_reg, make_name("confidence")))
+        // measure(value, uncertainty[, confidence]) defaults to full confidence.
+        let confidence = if count_expr_list_ref(args) >= 3 {
+            lo8.fo_lower_nth_arg_value(args, 2)
+        } else {
+            lo8.emit_f64_const(1.0)
+        }
+        var lo11 = confidence.0
+        lo11 = lo11.emit(ir_field_set(dst_reg, 2, confidence.1, make_name("confidence")))
         lo11 = lo11.bind_variance_for_base_reg(dst_reg, variance_reg)
         lo11.pending_variance_reg = variance_reg
         // Seed FO channel so `let k = measure(...)` then k.value shares the same σ² channel.
@@ -46383,7 +46871,11 @@ impl Lowerer {
             Some(c) => self.expr_to_callee_name_ref(&(*c)),
             None => ir_empty_name(),
         }
-        name_eq_lit(callee_name, "print")
+        self.name_is_worker_sleep(callee_name) || self.name_is_worker_channel(callee_name)
+            || (name_eq_lit(callee_name, "slice_len") && self.lookup_local(callee_name) < 0 && lowerer_lookup_fn_id_by_name_ref(&self, callee_name) < 0)
+            || (name_eq_lit(callee_name, "join") && self.lookup_local(callee_name) < 0
+                && lowerer_lookup_fn_id_by_name_ref(&self, callee_name) < 0)
+            || name_eq_lit(callee_name, "print")
             || name_eq_lit(callee_name, "print_int")
             || name_eq_lit(callee_name, "print_char")
             || name_eq_lit(callee_name, "println")
@@ -46401,6 +46893,66 @@ impl Lowerer {
         let callee_name = match *callee_opt_ref {
             Some(c) => self.expr_to_callee_name_ref(&(*c)),
             None => ir_empty_name(),
+        }
+        if name_eq_lit(callee_name, "slice_len") {
+            match e.args {
+                Some(args) => {
+                    let source = self.lower_expr_ref(&(*args).head)
+                    var lo = source.0
+                    let dst = lowerer_fresh_reg_mut(&!lo)
+                    var size = ir_array_len(dst, source.1)
+                    size.label_id = 1
+                    return (lo.emit(size), dst)
+                }
+                None => return self.emit_unit(),
+            }
+        }
+        if self.name_is_worker_channel(callee_name) {
+            var lo = self
+            if !LOWER_LINUX_WORKERS {
+                print("error: native channels require x86-64 Linux\n")
+                lowerer_mark_hard_error(&!lo)
+                return lo.emit_unit()
+            }
+            let zero = lowerer_emit_i64_const_mut(&!lo, 0)
+            let ends = worker_pipe(&!lo, zero)
+            let pair = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo, ir_alloc(pair, lo.aggregate_storage_bytes(2)))
+            lowerer_emit_mut(&!lo, ir_field_set(pair, 0, ends.1, ir_empty_name()))
+            lowerer_emit_mut(&!lo, ir_field_set(pair, 1, ends.0, ir_empty_name()))
+            return (lo, pair)
+        }
+        if self.name_is_worker_sleep(callee_name) {
+            match e.args {
+                Some(first) => {
+                    let duration = self.lower_expr_ref(&(*first).head)
+                    var timer_lo = duration.0
+                    let done = lower_worker_sleep(&!timer_lo, duration.1)
+                    return (timer_lo, done)
+                }
+                None => return self.emit_unit(),
+            }
+        }
+        if name_eq_lit(callee_name, "join") && self.lookup_local(callee_name) < 0
+            && lowerer_lookup_fn_id_by_name_ref(&self, callee_name) < 0 {
+            match e.args {
+                Some(first) => match (*first).tail {
+                    Some(second) => {
+                        let a = self.lower_expr_ref(&(*first).head)
+                        let b = a.0.lower_expr_ref(&(*second).head)
+                        var lo = b.0
+                        let x = lower_worker_wait(&!lo, a.1)
+                        let y = lower_worker_wait(&!lo, b.1)
+                        let pair = lowerer_fresh_reg_mut(&!lo)
+                        lowerer_emit_mut(&!lo, ir_alloc(pair, lo.aggregate_storage_bytes(2)))
+                        lowerer_emit_mut(&!lo, ir_field_set(pair, 0, x, ir_empty_name()))
+                        lowerer_emit_mut(&!lo, ir_field_set(pair, 1, y, ir_empty_name()))
+                        return (lo, pair)
+                    }
+                    None => {}
+                }
+                None => {}
+            }
         }
         let launch_name = self.gpu_launch_kernel_name_ref(e)
         if launch_name.len > 0 {
@@ -46680,6 +47232,7 @@ impl Lowerer {
             || ir_name_is_transition_reason(callee_name)
             || ir_name_is_transition_step_count(callee_name)
             || ir_name_is_lift_knowledge(callee_name)
+            || ir_name_eq_lit(callee_name, "observe")
             || ir_name_is_measure(callee_name)
             || ir_name_eq_lit(callee_name, "knight")
             || (self.name_is_sign(callee_name) && count_expr_list_ref(&e.args) == 2)
@@ -46795,6 +47348,7 @@ impl Lowerer {
         if ir_name_is_lift_knowledge(callee_name) {
             return self.lower_lift_knowledge_call(e.span, e.args)
         }
+        if ir_name_eq_lit(callee_name, "observe") { return self.lower_observe_call_ref(&e.args) }
         if ir_name_is_measure(callee_name) {
             return self.lower_measure_call_ref(e.span, &e.args)
         }
@@ -47248,6 +47802,7 @@ impl Lowerer {
     // which unwraps &T / &!T); a nested field access resolves through the
     // enclosing struct's layout. Empty when unknown.
     fn lower_expr_struct_type_name_ref(self, e: &Expr) -> Name with Mut, Panic, Div, Alloc {
+        if e.kind == ExprKind::ExprFieldAccess && e.op_name.len > 0 { return e.op_name }
         if (*e).kind == ExprKind::ExprFieldAccess {
             match (*e).left {
                 Some(base) => {
@@ -48235,6 +48790,57 @@ impl Lowerer {
         (lo4, dst)
     }
 
+    // Byte offsets, including an empty needle at the end of the string.
+    // Evaluate the arguments once and bound both indices before reading.
+    fn lower_string_search(self, e: &Expr, with_start: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let h = self.fo_lower_nth_arg_value(&e.args, 0)
+        let n = h.0.fo_lower_nth_arg_value(&e.args, 1)
+        var lo = n.0
+        let zero = lowerer_emit_i64_const_mut(&!lo, 0)
+        let one = lowerer_emit_i64_const_mut(&!lo, 1)
+        let result = lowerer_emit_i64_const_mut(&!lo, -1)
+        let pos = lowerer_fresh_reg_mut(&!lo)
+        if with_start {
+            let start = lo.fo_lower_nth_arg_value(&e.args, 2)
+            lo = start.0
+            lowerer_emit_mut(&!lo, ir_copy(pos, start.1))
+        } else { lowerer_emit_mut(&!lo, ir_copy(pos, zero)) }
+        let hlen = lo.emit_runtime_call1(make_name("str_len"), h.1)
+        let nlen = hlen.0.emit_runtime_call1(make_name("str_len"), n.1)
+        lo = nlen.0
+        let last = worker_binary(&!lo, hlen.1, BinaryOp::OpSub, nlen.1)
+        let done = lowerer_fresh_label_mut(&!lo)
+        let outer = lowerer_fresh_label_mut(&!lo)
+        let inner = lowerer_fresh_label_mut(&!lo)
+        let advance = lowerer_fresh_label_mut(&!lo)
+        let found = lowerer_fresh_label_mut(&!lo)
+        let negative = worker_binary(&!lo, pos, BinaryOp::OpLt, zero)
+        lowerer_emit_mut(&!lo, ir_branch_true(negative, done))
+        lowerer_emit_mut(&!lo, ir_label(outer))
+        let past = worker_binary(&!lo, pos, BinaryOp::OpGt, last)
+        lowerer_emit_mut(&!lo, ir_branch_true(past, done))
+        let j = lowerer_fresh_reg_mut(&!lo)
+        lowerer_emit_mut(&!lo, ir_copy(j, zero))
+        lowerer_emit_mut(&!lo, ir_label(inner))
+        let matched = worker_binary(&!lo, j, BinaryOp::OpEq, nlen.1)
+        lowerer_emit_mut(&!lo, ir_branch_true(matched, found))
+        let at = worker_binary(&!lo, pos, BinaryOp::OpAdd, j)
+        let left = lo.emit_runtime_call2(make_name("str_char_at"), h.1, at)
+        let right = left.0.emit_runtime_call2(make_name("str_char_at"), n.1, j)
+        lo = right.0
+        let unequal = worker_binary(&!lo, left.1, BinaryOp::OpNe, right.1)
+        lowerer_emit_mut(&!lo, ir_branch_true(unequal, advance))
+        lowerer_emit_mut(&!lo, ir_binop(j, j, BinaryOp::OpAdd, one))
+        lowerer_emit_mut(&!lo, ir_jump(inner))
+        lowerer_emit_mut(&!lo, ir_label(advance))
+        lowerer_emit_mut(&!lo, ir_binop(pos, pos, BinaryOp::OpAdd, one))
+        lowerer_emit_mut(&!lo, ir_jump(outer))
+        lowerer_emit_mut(&!lo, ir_label(found))
+        lowerer_emit_mut(&!lo, ir_copy(result, pos))
+        lowerer_emit_mut(&!lo, ir_label(done))
+        (lo, result)
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var gum_args = &e.args
@@ -48275,6 +48881,35 @@ impl Lowerer {
                 }
             }
             None => {}
+        }
+        if ir_name_eq_lit(callee_short, "str_index_of") || ir_name_eq_lit(callee_short, "str_index_of_from") {
+            match e.left {
+                Some(c) => {
+                    if (*c).kind == ExprKind::ExprIdent && lo.lookup_local(callee_short) < 0
+                        && (ir_name_eq_lit((*c).op_name, "__native_string_search") || lowerer_lookup_fn_id_by_name_ref(&lo, callee_short) < 0) {
+                        return lo.lower_string_search(e, ir_name_eq_lit(callee_short, "str_index_of_from"))
+                    }
+                }
+                None => {}
+            }
+        }
+        let bare_result_ctor = match e.left {
+            Some(c) => (*c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*c).name, "Ok") || ir_name_eq_lit((*c).name, "Err")),
+            None => false,
+        }
+        if bare_result_ctor && lowerer_lookup_fn_id_by_name_ref(&lo, callee_short) < 0 {
+            if count_expr_list_ref(&e.args) != 1 {
+                return (lo.lower_pe_refused("Result constructor requires exactly one payload"), IR_INVALID_REG)
+            }
+            let argument = lo.fo_lower_nth_arg_value(&e.args, 0)
+            lo = argument.0
+            let arg = argument.1
+            let cell = lowerer_fresh_reg_mut(&!lo)
+            lowerer_emit_mut(&!lo, ir_alloc(cell, lo.aggregate_storage_bytes(2)))
+            let tag = lowerer_emit_i64_const_mut(&!lo, if ir_name_eq_lit(callee_short, "Ok") { 0 } else { 1 })
+            lowerer_emit_mut(&!lo, ir_field_set(cell, 0, arg, ir_empty_name()))
+            lowerer_emit_mut(&!lo, ir_field_set(cell, 1, tag, ir_empty_name()))
+            return (lo, cell)
         }
         if lo.call_expr_uses_special_a_ref(e) {
             return lo.lower_call_expr_special_a_ref(e)
@@ -48842,6 +49477,15 @@ impl Lowerer {
             match e.left {
                 Some(base) => {
                     let owner = self.expr_receiver_struct_type_ref(&(*base))
+                    if name_eq_lit(owner, "$LinuxSleep") || name_eq_lit(owner, "$LinuxCompleted") {
+                        return self.lower_opt_expr_ref(&e.left)
+                    }
+                    if name_eq_lit(owner, "$LinuxWorker") {
+                        let handle = self.lower_opt_expr_ref(&e.left)
+                        var lo = handle.0
+                        let value = lower_worker_wait(&!lo, handle.1)
+                        return (lo, value)
+                    }
                     if owner.len == 0 {
                         var call = *e
                         call.kind = ExprKind::ExprCall
@@ -48924,6 +49568,14 @@ impl Lowerer {
         if ir_name_eq_lit(e.name, "value") {
             let kn_marker = lo1.field_base_kn_value_float_ref(&e.left)
             if kn_marker == 2 || kn_marker == -2 {
+                if kn_marker == 2 && e.op_name.len > 0 {
+                    // A known struct value occupies slot 0 as an aggregate handle.
+                    // Its checked consumer supplied the layout; copying this word
+                    // preserves the handle without loading it as a numeric scalar.
+                    let payload = lo1.fresh_reg()
+                    let lo = payload.0.emit(ir_field_get(payload.1, base, 0, e.name))
+                    return (lo, payload.1)
+                }
                 let lo_error = lo1.report_error_at(25400)
                 return (lo_error, IR_INVALID_REG)
             }
@@ -50273,51 +50925,44 @@ impl Lowerer {
         lo.emit_copy_range_to_new_array(s_reg, zero, pair_n.1, 1)
     }
 
-    // `&base[lo..hi]` (either bound optional) on an array of integer words:
-    // a bounds-checked COPY of the range into a fresh array, borrowed exactly
-    // like `&arr` (the address of the slot holding the handle), so `.len()`,
-    // indexing and `&[T]` parameters treat it as any other array reference.
-    // The checker always accepted the form, but its detection never matched
-    // (the slice-borrow arm tested the operand for a range instead of an
-    // index by a range) and there was no lowering. Fail-closed where a copy
-    // would be observably wrong or the element metadata would be lost:
-    // `&!` (writes would not reach the base), `..=`, float and struct
-    // elements.
+    // Native Linux windows retain the backing array and an element offset.
+    // Other targets retain their previous checked-copy implementation.
     fn lower_range_borrow_ref(self, e: &Expr, index_e: &Expr, range_e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        var refuse = e.un_op == UnaryOp::OpRefMut || (*range_e).bin_op != BinaryOp::OpRange
-        match (*index_e).left {
-            Some(base_chk) => {
-                if (*base_chk).kind == ExprKind::ExprIdent {
-                    if self.lookup_local_array_elem_float((*base_chk).name)
-                        || self.lookup_local_struct_type_is_array_elem((*base_chk).name) {
-                        refuse = true
-                    }
-                } else if (*base_chk).kind != ExprKind::ExprMethodCall && (*base_chk).kind != ExprKind::ExprCall {
-                    refuse = true
-                }
-            }
-            None => { refuse = true }
-        }
-        if refuse {
-            print("error: this range borrow is not supported by Madaros: only a shared `&a[lo..hi]` of an integer-element array lowers (as a bounds-checked copy); `&!a[..]`, `..=` and float or struct elements are refused\n")
-            var lo_bad = self
-            lowerer_mark_hard_error(&! lo_bad)
-            return (lo_bad, IR_INVALID_REG)
-        }
         var lo = self
         var handle = IR_INVALID_REG
+        var base_ref = IR_INVALID_REG
         match (*index_e).left {
-            Some(base_e) => {
-                let pair_h = lo.lower_expr_as_array_handle_ref(&(*base_e))
-                lo = pair_h.0
-                handle = pair_h.1
+            Some(base) => {
+                if LOWER_LINUX_WORKERS {
+                    let source = lo.lower_expr_ref(&(*base))
+                    lo = source.0
+                    base_ref = source.1
+                    let dst = lowerer_fresh_reg_mut(&!lo)
+                    var resolve = ir_array_len(dst, base_ref)
+                    resolve.imm_flags = IR_SLICE_BACKING_BASE
+                    lo = lo.emit(resolve)
+                    handle = dst
+                } else {
+                    var scalar = (*base).kind == ExprKind::ExprMethodCall || (*base).kind == ExprKind::ExprCall
+                    if (*base).kind == ExprKind::ExprIdent {
+                        scalar = !lo.lookup_local_array_elem_float((*base).name) && !lo.lookup_local_struct_type_is_array_elem((*base).name)
+                    }
+                    if !scalar || e.un_op == UnaryOp::OpRefMut || (*range_e).bin_op != BinaryOp::OpRange {
+                        print("error: this target supports only shared integer range copies\n")
+                        lowerer_mark_hard_error(&!lo)
+                        return (lo, IR_INVALID_REG)
+                    }
+                    let source = lo.lower_expr_as_array_handle_ref(&(*base))
+                    lo = source.0
+                    handle = source.1
+                }
             }
-            None => {}
+            None => { lowerer_mark_hard_error(&!lo); return (lo, IR_INVALID_REG) }
         }
-        let pair_len = lo.fresh_reg()
-        lo = pair_len.0
-        let len_reg = pair_len.1
-        lo = lo.emit(ir_array_len(len_reg, handle))
+        let len_reg = lowerer_fresh_reg_mut(&!lo)
+        var length = ir_array_len(len_reg, if LOWER_LINUX_WORKERS { base_ref } else { handle })
+        if LOWER_LINUX_WORKERS { length.label_id = 1 }
+        lo = lo.emit(length)
         var lo_reg = IR_INVALID_REG
         match (*range_e).left {
             Some(start_e) => {
@@ -50341,6 +50986,19 @@ impl Lowerer {
             }
             None => {}
         }
+        if (*range_e).bin_op == BinaryOp::OpRangeInclusive {
+            let order = lo.emit_binop_fresh(lo_reg, BinaryOp::OpLe, hi_reg)
+            lo = order.0
+            let ordered = lo.emit_runtime_call1(make_name("assert"), order.1)
+            lo = ordered.0
+            let valid = lo.emit_binop_fresh(hi_reg, BinaryOp::OpLt, len_reg)
+            lo = valid.0
+            let checked = lo.emit_runtime_call1(make_name("assert"), valid.1)
+            lo = checked.0
+            let next = lo.emit_add_imm(hi_reg, 1)
+            lo = next.0
+            hi_reg = next.1
+        }
         // 0 <= lo <= hi <= len, else the program stops (exit 1) like assert.
         let pair_zero = lo.fresh_reg()
         lo = pair_zero.0
@@ -50358,6 +51016,24 @@ impl Lowerer {
         lo = pair_c3.0
         let pair_a3 = lo.emit_runtime_call1(make_name("assert"), pair_c3.1)
         lo = pair_a3.0
+        if LOWER_LINUX_WORKERS {
+            let view = lowerer_fresh_reg_mut(&!lo)
+            var allocate = ir_alloc(view, lo.aggregate_storage_bytes(3))
+            allocate.label_id = IR_ALLOC_SLICE_VIEW
+            lo = lo.emit(allocate)
+            lo = lo.emit(ir_field_set(view, 0, handle, ir_empty_name()))
+            lo = lo.emit(ir_field_set(view, 1, lo_reg, ir_empty_name()))
+            let span = lo.emit_binop_fresh(hi_reg, BinaryOp::OpSub, lo_reg)
+            lo = span.0
+            var size = ir_field_set(view, 2, span.1, ir_empty_name())
+            size.imm_flags = IR_SLICE_VIEW_LENGTH
+            lo = lo.emit(size)
+            // A handle remains valid when returned or forwarded by a callee.
+            let barrier = lowerer_find_or_add_fn_id_mut(&!lo, make_name("__rgn_barrier"))
+            lo = lo.rgn_emit_cast_escape(barrier, handle)
+            lo = lo.rgn_emit_cast_escape(barrier, view)
+            return (lo, view)
+        }
         let pair_copy = lo.emit_copy_range_to_new_array(handle, lo_reg, hi_reg, 0)
         lo = pair_copy.0
         let pair_ref = lo.fresh_reg()
@@ -50367,6 +51043,34 @@ impl Lowerer {
     }
 
     fn lower_method_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if name_eq_lit(e.name, "send") || name_eq_lit(e.name, "recv") {
+            match e.left {
+                Some(ep) => {
+                    let ty = self.expr_receiver_struct_type_ref(&(*ep))
+                    let send = name_eq_lit(ty, "$LinuxTx") && name_eq_lit(e.name, "send")
+                    let receive = name_eq_lit(ty, "$LinuxRx") && name_eq_lit(e.name, "recv")
+                    if send || receive {
+                        let fd = self.lower_expr_ref(&(*ep))
+                        var lo = fd.0
+                        let zero = lowerer_emit_i64_const_mut(&!lo, 0)
+                        var value = lowerer_emit_i64_const_mut(&!lo, 0)
+                        if send {
+                            match e.args {
+                                Some(arg) => { let input = lo.lower_expr_ref(&(*arg).head); lo = input.0; value = input.1 }
+                                None => {}
+                            }
+                        }
+                        let ptr = worker_stack_address(&!lo, value)
+                        let eight = lowerer_emit_i64_const_mut(&!lo, 8)
+                        let rc = worker_retry(&!lo, if send { 1 } else { 0 }, fd.1, ptr, eight, zero)
+                        let bad = worker_binary(&!lo, rc, BinaryOp::OpNe, eight)
+                        worker_abort_if(&!lo, bad, zero)
+                        return (lo, if send { zero } else { value })
+                    }
+                }
+                None => {}
+            }
+        }
         // Array methods and argument passing do not carry this local table.
         if self.fo_array_escapes(e) && !ir_name_eq_lit(e.name, "len") {
             return (self.fo_container_refuse(), 0)
@@ -51490,7 +52194,7 @@ impl Lowerer {
             return (self.report_error_at(14985), IR_INVALID_REG)
         }
         var lo = self
-        let base_reg = lo.lookup_local((*iter).name)
+        var base_reg = lo.lookup_local((*iter).name)
         if base_reg == IR_INVALID_REG {
             return (lo.report_error_at(14990), IR_INVALID_REG)
         }
@@ -51505,7 +52209,25 @@ impl Lowerer {
         let pair_len = lo.fresh_reg()
         lo = pair_len.0
         let len_reg = pair_len.1
-        lo = lo.emit(ir_array_len(len_reg, base_reg))
+        let container = lo.lookup_local_struct_type((*iter).name)
+        var float_elem = lo.lookup_local_array_elem_float((*iter).name)
+        if container.len > 0 && !lo.lookup_local_struct_type_is_array_elem((*iter).name) {
+            let data_name = make_name("data")
+            let len_name = make_name("len")
+            let data_info = lo.struct_layout_field_array_info(container, data_name)
+            if data_info.0 <= 0 { return (lo.report_error_at(14982), IR_INVALID_REG) }
+            let data_slot = lo.field_idx_from_name(container, data_name)
+            let len_slot = lo.field_idx_from_name(container, len_name)
+            if data_slot < 0 || len_slot < 0 { return (lo.report_error_at(14982), IR_INVALID_REG) }
+            lo = lo.emit(ir_field_get(len_reg, base_reg, len_slot, len_name))
+            let arr = lo.fresh_reg()
+            lo = arr.0
+            lo = lo.emit(ir_field_get(arr.1, base_reg, data_slot, data_name))
+            base_reg = arr.1
+            float_elem = lo.field_array_elem_is_float_for_struct(container, data_name)
+        } else {
+            lo = lo.emit(ir_array_len(len_reg, base_reg))
+        }
 
         let pair_top = lo.fresh_label()
         lo = pair_top.0
@@ -51538,7 +52260,7 @@ impl Lowerer {
         lo = lo.bind_local(e.name, v_reg, true)
         // Element binding: float-element arrays → kind 2; otherwise treat the
         // element as int so `for v in arr { println(v) }` does not SEGV.
-        if lo.lookup_local_array_elem_float((*iter).name) {
+        if float_elem {
             lo = lo.bind_local_scalar_kind(e.name, 2)
         } else {
             lo = lo.bind_local_scalar_kind(e.name, 1)
@@ -51583,6 +52305,11 @@ impl Lowerer {
     }
 
     fn lower_block_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if name_eq_lit(e.name, "spawn") {
+            var lo = self
+            let handle = lower_worker_spawn(&!lo, e)
+            return (lo, handle)
+        }
         let block_opt: Option<Box<Block>> = e.block
         match block_opt {
             Some(blk) => self.lower_block_ref(&(*blk)),
@@ -52307,6 +53034,8 @@ impl Lowerer {
     }
 
     fn lower_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // The checker has discharged the graph claim before lowering this token.
+        if e.kind == ExprKind::ExprDsepProof { return self.emit_i64_const(e.int_val) }
         if e.kind == ExprKind::ExprIntLit
             || e.kind == ExprKind::ExprFloatLit
             || e.kind == ExprKind::ExprBoolTrue
@@ -52608,6 +53337,8 @@ impl Lowerer {
     }
 
     fn lower_expr_non_binary_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // The checker has discharged the graph claim before lowering this token.
+        if e.kind == ExprKind::ExprDsepProof { return self.emit_i64_const(e.int_val) }
         if self.probe_mode && lower_body_diag_enabled() {
             self.lower_expr_probe_print(e)
         }
@@ -53371,9 +54102,12 @@ impl Lowerer {
                 return loe.emit_unit()
             }
         }
+        var capture_types: [i64; 8] = [0; 8]
         var capture_float: [bool; 8] = [false; 8]
         var float_ci: i64 = 0
         while float_ci < captures.count {
+            let cap_ty = lo.lookup_local_struct_type(captures.names[float_ci as usize])
+            if cap_ty.len > 0 { capture_types[float_ci as usize] = ir_intern_name(cap_ty) }
             capture_float[float_ci as usize] = lo.lookup_local_scalar_kind(captures.names[float_ci as usize]) == 2
             float_ci = float_ci + 1
         }
@@ -53434,6 +54168,7 @@ impl Lowerer {
             }
             lo.current_func = cf_box_cap
             lo = lo.bind_local(captures.names[ci as usize], cap_preg, false)
+            if capture_types[ci as usize] > 0 { lo = lo.bind_local_struct_type(captures.names[ci as usize], ir_name_at(capture_types[ci as usize]), false) }
             if capture_float[ci as usize] {
                 lo = lo.emit(ir_mark_float_reg(cap_preg))
                 lo = lo.bind_local_scalar_kind(captures.names[ci as usize], 2)
@@ -53530,7 +54265,17 @@ impl Lowerer {
             }
             let tag_pair = lo.fresh_reg()
             lo = tag_pair.0
-            lo = lo.emit(ir_load_imm(tag_pair.1, 1))
+            if LOWER_LINUX_WORKERS {
+                // A GC handle is a small integer. Linux code addresses can be odd,
+                // so distinguish a closure environment using the sign bit. Publish
+                // the underlying allocation before obscuring its managed handle.
+                let barrier = lo.rgn_cast_barrier_id()
+                lo = barrier.0
+                if barrier.1 >= 0 { lo = lo.rgn_emit_cast_escape(barrier.1, env_reg) }
+                lo = lo.emit(ir_load_imm(tag_pair.1, (0 - 9223372036854775807) - 1))
+            } else {
+                lo = lo.emit(ir_load_imm(tag_pair.1, 1))
+            }
             let tagged_pair = lo.fresh_reg()
             lo = tagged_pair.0
             lo = lo.emit(ir_binop(tagged_pair.1, env_reg, BinaryOp::OpBitOr, tag_pair.1))

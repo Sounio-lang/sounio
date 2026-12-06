@@ -37,7 +37,7 @@ fn exprs_string_list_append(a: StringList, b: StringList) -> StringList with Mut
 }
 
 fn parser_is_builtin_effect_name(n: Name) -> bool with Mut, Panic, Div {
-    name_eq(n, make_name("IO")) || name_eq(n, make_name("Mut")) || name_eq(n, make_name("Alloc")) || name_eq(n, make_name("Panic")) || name_eq(n, make_name("Div")) || name_eq(n, make_name("GPU")) || name_eq(n, make_name("Async")) || name_eq(n, make_name("Prob")) || name_eq(n, make_name("Epistemic")) || name_eq(n, make_name("Causal")) || name_eq(n, make_name("Network")) || name_eq(n, make_name("Sensor")) || name_eq(n, make_name("Render")) || name_eq(n, make_name("Observe")) || name_eq(n, make_name("NonAssoc")) || name_eq(n, make_name("Audit")) || name_eq(n, make_name("Hypothesis")) || name_eq(n, make_name("MultiTest")) || name_eq(n, make_name("ZD")) || name_eq(n, make_name("Witness")) || name_eq(n, make_name("Temporal")) || name_eq(n, make_name("Learn")) || name_eq(n, make_name("Chaotic")) || name_eq(n, make_name("Approx")) || name_eq(n, make_name("NaturalityG2")) || name_eq(n, make_name("Deterministic")) || name_eq(n, make_name("Perturbative")) || name_eq(n, make_name("NarrowWidthApproximation")) || name_eq(n, make_name("NonUnitary")) || name_eq(n, make_name("Correlated"))
+    name_eq(n, make_name("IO")) || name_eq(n, make_name("Mut")) || name_eq(n, make_name("Alloc")) || name_eq(n, make_name("Panic")) || name_eq(n, make_name("Div")) || name_eq(n, make_name("GPU")) || name_eq(n, make_name("Async")) || name_eq(n, make_name("Prob")) || name_eq(n, make_name("Epistemic")) || name_eq(n, make_name("Causal")) || name_eq(n, make_name("Network")) || name_eq(n, make_name("Sensor")) || name_eq(n, make_name("Render")) || name_eq(n, make_name("Observe")) || name_eq(n, make_name("NonAssoc")) || name_eq(n, make_name("Audit")) || name_eq(n, make_name("Hypothesis")) || name_eq(n, make_name("MultiTest")) || name_eq(n, make_name("ZD")) || name_eq(n, make_name("Witness")) || name_eq(n, make_name("Temporal")) || name_eq(n, make_name("Learn")) || name_eq(n, make_name("Chaotic")) || name_eq(n, make_name("Approx")) || name_eq(n, make_name("NaturalityG2")) || name_eq(n, make_name("Deterministic")) || name_eq(n, make_name("Perturbative")) || name_eq(n, make_name("NarrowWidthApproximation")) || name_eq(n, make_name("NonUnitary")) || name_eq(n, make_name("Correlated")) || name_eq(n, make_name("Session"))
 }
 
 // `if a > V { x: 1.0 }.x {`: in the condition of if/while/match/for a bare
@@ -202,6 +202,29 @@ impl Parser {
 
             // Stop if current operator has lower or equal precedence
             if prec <= min_bp { break }
+
+            if op_kind == TokenKind::PlusMinus {
+                p = p.advance()
+                p = p.parse_expr_bp(prec)
+                var sigma = *parser_take_expr_box()
+                if sigma.kind == ExprKind::ExprIntLit {
+                    sigma.kind = ExprKind::ExprFloatLit
+                    sigma.float_val = sigma.int_val as f64
+                }
+                let span = p.span_from_off(expr_start)
+                let no_confidence = mk_expr(ExprKind::ExprFloatLit, span)
+                let confidence_arg = ExprList { label: make_name("confidence"), head: no_confidence, tail: None }
+                let uncertainty = ExprList { label: make_name("uncertainty"), head: sigma, tail: Some(Box::new(confidence_arg)) }
+                let arguments = ExprList { label: empty_name(), head: *lhs, tail: Some(Box::new(uncertainty)) }
+                var callee = mk_expr(ExprKind::ExprIdent, span)
+                callee.name = make_name("measure")
+                var call = mk_expr(ExprKind::ExprCall, span)
+                call.left = Some(Box::new(callee))
+                call.args = Some(Box::new(arguments))
+                call.int_val = uncertainty_literal_mark()
+                lhs = Box::new(call)
+                continue
+            }
 
             // Range operators (non-associative)
             if op_kind == TokenKind::DotDot || op_kind == TokenKind::DotDotEq {
@@ -474,6 +497,22 @@ impl Parser {
         e.f128_lit_lo = lit.lo
         e.f128_lit_hi = lit.hi
         e.f128_lit_exact = lit.exact
+        // A suffix is adjacent to its literal. A spaced '<' remains a comparison.
+        if parser_peek(p) == TokenKind::Lt && p.current_span().start == span.end
+            && parser_peek_ahead(p, 1) == TokenKind::Ident && parser_peek_ahead(p, 2) == TokenKind::Gt {
+            let args = p.parse_type_args()
+            let name = make_name("f64")
+            var target = dummy_type_expr()
+            target.kind = TypeExprKind::TypeNamed
+            target.path = AstPath { segments: StringList { head_buf: name.buf, head_len: name.len, tail: None }, seg_count: 1 }
+            target.type_args = Some(Box::new(args.1))
+            target.span = span
+            var cast_expr = mk_expr(ExprKind::ExprCast, span)
+            cast_expr.left = Some(Box::new(e))
+            cast_expr.cast_type = Some(Box::new(target))
+            parser_store_expr_box(Box::new(cast_expr))
+            return args.0
+        }
         parser_store_expr_box(Box::new(e))
         p
     }
@@ -1025,7 +1064,7 @@ impl Parser {
 
     fn parse_async_like_block_expr(self) -> Parser with Mut, IO, Panic, Div, Alloc {
         let start = self.current_span()
-        let marker_name = self.current_name()
+        let marker_name = if parser_peek(self) == TokenKind::Spawn { make_name("spawn") } else { make_name("async") }
         var p = self.advance()  // skip 'async' or 'spawn'
 
         if parser_peek(p) == TokenKind::LBrace {
