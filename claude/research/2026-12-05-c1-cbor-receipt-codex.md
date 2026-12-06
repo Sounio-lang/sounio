@@ -1,6 +1,6 @@
 # C1 canonical CBOR receipt · founder amendment · 2026-12-05
 
-**Latest result, 2026-12-06.** A2 resolved all four cross-provider disagreements. See [A2 results](#a2-results). Earlier sections record the pre-A2 runs.
+**Latest result, 2026-12-06.** The C1 conformance harness is now ported to Sounio and an independent C++23 twin, with H1–H3 established in Slurm job 35572. See [Harness port](#harness-port) and [A2 results](#a2-results). Earlier sections record the pre-A2 runs.
 
 **P1′ and P1b′ held.** The default strict Sounio decoder and its independent C++23 twin each reproduced all 26 declared canonical vectors byte for byte. Both agreed on all 1,777 verdicts and every output byte. Each accepted 988 cases and refused 789 with empty stdout.
 
@@ -271,6 +271,50 @@ The A2 corpus SHA-256 is `ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca5943
 ```sh
 sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
 (cd a2 && sha256sum -c SHA256SUMS)
+(cd pre-a2 && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
+(cd pre-a2/cross-check && sha256sum -c SHA256SUMS)
+```
+
+## Harness port
+
+**H1, H2, and H3 held (`ESTABLISHED`).** The C1 canonical-CBOR corpus generator (`tools/c1-cbor/corpus.sio`) and four-way/two-way conformance harness (`tools/c1-cbor/harness.sio`) were ported to Sounio compiled by Madaros alongside an independent ADR-009 C++23 harness twin (`tools/c1-cbor/harness_twin.cpp`), with zero Perl invocations in the measurement run. The legacy Perl scripts (`corpus.pl`, `compare.pl`, `cross-check.pl`) are marked superseded in `tools/c1-cbor/README.md` and retained in Git history for reproducibility of pre-port runs.
+
+- **Commits and scope (`OBSERVED`)**: Base commit `eb329063f6104da2b13591574460f723393b832e`; exercised harness source commit `b71782028d9bc2069785b9657616f058e5d45a4e` on `wip/c1-cbor-codex`. `stdlib/`, `self-hosted/`, seeds, `lean_single`, `tools/c1-cbor/cbor.sio`, and `tools/c1-cbor/twin.cpp` were left untouched.
+- **Execution (`OBSERVED`)**: Single Slurm job `35572` on `gpuorangefs-multi-r740-proxmox`, partition `cpu-hpc`, QOS `normal`, `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`, node-local XFS `/tmp`, `COMPLETED` (`ExitCode 0:0`, `Elapsed 00:01:47`, `MaxRSS 538832K`).
+- **Toolchains and process isolation (`OBSERVED`)**: Sounio check and native compile ran under `SOUNIO_SOUC_ENGINE=madaros SOUNIO_REQUIRE_COMMITTED_MADAROS=1 ./bin/souc`, reporting `Madaros v0.80.0 -- the Sounio self-hosted compiler` (`bin/madaros-linux-x86_64` SHA-256 `f0d1df244dee8e05fb51bd7d566356b8b17562e595eaa8fdc337a65fd8ff3347`). The C++23 harness twin was built statically on `t560-proxmox` with `g++ (Debian 14.2.0-19) 14.2.0` (`-std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror`). Both harnesses spawn each tested executable in a fresh process via `pipe2` + `fork` + `execve` + nonblocking `poll` + `wait4`, keeping `stdout` strictly separate from `stderr` and assigning monotonic sequence IDs so two timeouts never compare equal.
+
+### Verdicts (`ESTABLISHED`)
+
+- **H1 (`PASS`)**: `run-35572/sio/results.tsv` and `run-35572/cpp/results.tsv` are byte-identical (`bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`), as are `summary.tsv` (`506454e30bdb6aaa3b5b2d7274d91f35d22a8ee32d42907b7bd371a75977feec`), `anomalies.tsv` (`8698dfac2fa1d172fc1825ffc0b313be5ccf59af9df058f73e185cad8ee6d3db`), `prediction-audit.txt` (`645e78ca760dd590140cea6359ba4a1cb28a10d7febdf0d1e9d92c5462d12642`), and two-way `compare` `results.tsv` (`0d121cbcaf0e6f1ccb48ba92e036c0148001a81287be2e2c970868a477cfd2e1`).
+- **H2 (`PASS`)**: Both four-way runs equal Perl `a2/run-34804/results.tsv` (`bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`) byte for byte in format and row order (`reconcile-anomalies.tsv` empty beyond header, `a978d1ada9f47431aee6fa80924e46b5b59efe61d799262dc5d949885bd095c9`), confirming 2,063 distinct strict inputs, 895 accepted byte-exact by all four, 1,168 refused by all four, 0 disagreements, 444/444 protocol fields, and 31/31 `Sig_structure` triples (`signatures_created=0`).
+- **H3 (`PASS`)**: `run-35572/corpus-sio.tsv` and `run-35572/corpus-cpp.tsv` both reproduce A2 `codex.tsv` byte for byte (`ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca594398482fdf2a`).
+
+### Harness port artifact hashes (`OBSERVED`)
+
+Evidence root: `/var/lib/cephfs-slurm/training/claude/c1-codex/harness-port/` (pre-port snapshot preserved under `pre-harness-port/`).
+
+| Artifact | SHA-256 |
+|---|---|
+| Pre-code prediction (`harness-port/prediction-before-code.md`) | `6482980e37776ec823cda11916bea45ca93711539e1074dc189248048d72d3ff` |
+| Sounio corpus generator (`tools/c1-cbor/corpus.sio`) | `250362f465fdb8497ccb5b8c25c199766ed1e6e00e963eefd91314a334cbbd82` |
+| Sounio conformance harness (`tools/c1-cbor/harness.sio`) | `ceaef09e99f4efb0cc8b3f2f1b0118259e9054496b2d654d20174c4c8866fdab` |
+| C++23 harness twin (`tools/c1-cbor/harness_twin.cpp`) | `b61c608aafddd9c70bae6820f1cdc6d375e679a042a78c20de6f501ac75f2236` |
+| Slurm script (`tools/c1-cbor/run.sbatch`) | `3d2cd6012dba7828a6818a19707eea2ebbc0178b24725cf1bdba7a23f7e16b10` |
+| Compiled `corpus-sio` (`run-35572/corpus-sio`) | `13da39279411f6a7a770f11e1a18774394cbb8a263e69d09c71eba662ed28c0e` |
+| Compiled `harness-sio` (`run-35572/harness-sio`) | `f52dbad49ebe05ece38d7d28f6d566455d95e674cc9601638c4a952936c14fcb` |
+| Compiled `harness-cpp` (`run-35572/harness-cpp`) | `0f820a9791179b2fa41a45a6f576ea08f60576f842d07915f2fb9a55c95e0a35` |
+| Generated corpus (`run-35572/corpus-sio.tsv`, `corpus-cpp.tsv`) | `ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca594398482fdf2a` |
+| Four-way results (`run-35572/sio/results.tsv`, `cpp/results.tsv`) | `bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5` |
+| Two-way results (`run-35572/sio-two-way/results.tsv`, `cpp-two-way/results.tsv`) | `0d121cbcaf0e6f1ccb48ba92e036c0148001a81287be2e2c970868a477cfd2e1` |
+| Slurm job log (`harness-port/slurm-35572.log`) | `770d60e673508e95a79c14eb3e1e228ef7ec6f17640de3177cf10d85c778aa16` |
+| `harness-port/SHA256SUMS` (35 entries) | `2945465f87e53d64fb50d1de55b0dd8a91f65e3422c954c518bfa194bcf4902b` |
+| Root `ARTIFACTS.sha256` | `19f07e51cd9d3f22b3999dbc3c665604d4af1b4f4adb231ebb005db1ad2a0c97` |
+
+```sh
+sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
+(cd harness-port && sha256sum -c SHA256SUMS)
+(cd a2 && sha256sum -c SHA256SUMS)
+(cd pre-harness-port && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
 (cd pre-a2 && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
 (cd pre-a2/cross-check && sha256sum -c SHA256SUMS)
 ```

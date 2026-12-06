@@ -22,9 +22,22 @@ Build from the repository root on Linux x86-64.
 SOUNIO_SOUC_ENGINE=madaros ./bin/souc check tools/c1-cbor/cbor.sio
 SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/cbor.sio -o /tmp/c1-sio
 g++ -std=c++23 -O2 -Wall -Wextra -Wpedantic -Werror tools/c1-cbor/twin.cpp -o /tmp/c1-twin
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc check tools/c1-cbor/corpus.sio
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/corpus.sio -o /tmp/c1-corpus-sio
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc check tools/c1-cbor/harness.sio
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/harness.sio -o /tmp/c1-harness-sio
+g++ -std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror tools/c1-cbor/harness_twin.cpp -o /tmp/c1-harness-cpp
 ```
 
 The dated receipt in `claude/research` records the pinned protocol snapshot,
-Slurm runs and full artifact hashes. The differential run uses Perl core
-modules and the two compiled executables. The separate ES256 fixture check
-uses jq and OpenSSL verification with the existing request/result public keys.
+Slurm runs and full artifact hashes. Authoritative corpus generation,
+two-way conformance and four-way cross-check runs use the Madaros-compiled
+Sounio harness (`tools/c1-cbor/corpus.sio`, `tools/c1-cbor/harness.sio`) and
+its independent C++23 twin (`tools/c1-cbor/harness_twin.cpp`).
+
+The legacy Perl scripts (`tools/c1-cbor/corpus.pl`, `tools/c1-cbor/compare.pl`,
+and `tools/c1-cbor/cross-check.pl`) are **superseded** by the Sounio and C++23
+harness above; they are retained in the repository and Git history solely to
+preserve reproducibility of pre-port runs (Slurm jobs 34281–34804). The
+separate ES256 fixture check uses jq and OpenSSL verification with the
+existing request/result public keys.
