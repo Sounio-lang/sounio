@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.decisions.adr-017-ir-effects-authority
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-017-ir-effects-authority
+-->
+
 # ADR-017 — Efeitos de memória são declarados por opcode, numa única autoridade; passes consultam, nunca enumeram
 
 **Status:** proposto (2026-09-25)

@@ -2,6 +2,7 @@
 # Exact rational set multiplication/division, not IEEE/backend certification.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$ROOT/scripts/lib/gate_assert.sh"
 OUT="${1:?usage: interval_muldiv_lean_gate.sh FRESH_ABSOLUTE_OUTPUT}"
 [[ "$OUT" == /* && ! -e "$OUT" && ! -L "$OUT" ]] || exit 64
 mkdir -p "$(dirname "$OUT")";mkdir "$OUT"
@@ -15,13 +16,14 @@ phase() {
 }
 cd "$ROOT"
 id > "$OUT/identity.txt"
-sha256sum formal/lean4/{SounioIntervalFinite,SounioIntervalFiniteAxiomAudit,SounioIntervalExtended,SounioIntervalExtendedAxiomAudit,SounioIntervalExtendedMulDiv,SounioIntervalExtendedMulDivAxiomAudit}.lean formal/lean4/{lakefile.lean,lean-toolchain} scripts/ci/interval_{finite_axiom_inventory,extended_axiom_inventory,muldiv_axiom_inventory}.mjs scripts/ci/{interval_extended_lean_gate,interval_muldiv_lean_gate}.sh scripts/ci/axiom_inventory_source.mjs > "$OUT/SOURCE.sha256"
+sha256sum formal/lean4/{SounioIntervalFinite,SounioIntervalFiniteAxiomAudit,SounioIntervalExtended,SounioIntervalExtendedAxiomAudit,SounioIntervalExtendedMulDiv,SounioIntervalExtendedMulDivAxiomAudit}.lean formal/lean4/{lakefile.lean,lean-toolchain} scripts/ci/interval_{finite_axiom_inventory,extended_axiom_inventory,muldiv_axiom_inventory}.mjs scripts/ci/{interval_extended_lean_gate,interval_muldiv_lean_gate}.sh scripts/ci/axiom_inventory_source.mjs scripts/lib/gate_assert.sh > "$OUT/SOURCE.sha256"
 printf '%s  %s\n' b1eb2fdd6e623528d3c2064574e63137b782ed8da2a138253d044dc239a4a838 formal/lean4/SounioIntervalExtended.lean 7db7099327adad37db0635320f3eb029feb2d26ba390ed24045ca831481d0288 formal/lean4/SounioIntervalExtendedAxiomAudit.lean > "$OUT/ADDITIVE_SOURCE.sha256"
 phase frozen-additive-source sha256sum -c "$OUT/ADDITIVE_SOURCE.sha256"
 # The parent gate checks exact Lean4.33.0 binaries and libraries, finite32 identity,
 # fresh finite/additive source and audits, and its four actual semantic mutants.
 phase additive-dependency bash scripts/ci/interval_extended_lean_gate.sh "$OUT/additive"
 PREFIX="$(cat "$OUT/additive/TOOLCHAIN_BINARIES.sha256" | head -n1 | sed 's/^[^ ]*  //;s@/bin/lean$@@')"
+require_nonempty "$PREFIX" "missing Lean toolchain prefix"
 LAKE="$PREFIX/bin/lake"
 NODE="$(command -v node)"
 cd formal/lean4
@@ -39,6 +41,7 @@ phase no-proof-escapes "$NODE" scripts/ci/axiom_inventory_source.mjs "$OUT/sourc
 grep -Fxq 'files=1 axioms=0 axiom_files=0 native_decide=0 native_decide_files=0 sorry=0' "$OUT/no-proof-escapes.stderr"
 cd formal/lean4
 "$NODE" "$ROOT/scripts/ci/interval_muldiv_axiom_inventory.mjs" --prepare-mutants SounioIntervalExtendedMulDiv.lean "$OUT"
+require_nonempty_file "$OUT/mutants.tsv" "no semantic mutants were generated"
 while IFS=$'\t' read -r name file first last;do
  code=0
  "$LAKE" env lean "$file" > "$OUT/$name.stdout" 2> "$OUT/$name.stderr" || code=$?

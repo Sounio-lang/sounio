@@ -12,6 +12,7 @@
 # It fails on a Madaros built before the fix (which prints 9).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/scripts/lib/gate_assert.sh"
 cd "$ROOT"
 
 case "$(uname -s 2>/dev/null || echo unknown)/$(uname -m 2>/dev/null || echo unknown)" in
@@ -38,7 +39,8 @@ echo "source:  $SRC"
   exit 1
 }
 
-count="$(grep -c 'warning\[W047\]' "$OUT/build.log" || true)"
+require_nonempty_file "$OUT/build.log" "compiler produced no build log"
+count="$(count_matches 'warning\[W047\]' "$OUT/build.log")"
 echo "W047 lines: $count (expected 3, one per hessian_of call site)"
 
 if [ "$count" != "3" ]; then
