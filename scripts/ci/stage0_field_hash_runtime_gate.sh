@@ -4,7 +4,7 @@
 # Requires artifacts/self-hosted/madaros built from the tree that contains
 # lower_refuse_untyped_field_hash. Proves:
 #   1. ax/ay collision witness exits 42 (not hash-collision 74)
-#   2. binary is not the committed prebuilt (sha differs OR mtime/provenance note)
+#   2. CI witness bytes match the verified build receipt for the checkout
 #   3. souc routed to this madaros compiles a trivial program
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -16,15 +16,8 @@ MADAROS="$ROOT/artifacts/self-hosted/madaros"
 PREBUILT="$ROOT/bin/madaros-linux-x86_64"
 [[ -x "$MADAROS" ]] || gate_skip "from-source Madaros missing at $MADAROS (run make build-madaros)"
 
-if [[ -f "$PREBUILT" ]]; then
-  H_NEW=$(sha256sum "$MADAROS" | awk '{print $1}')
-  H_OLD=$(sha256sum "$PREBUILT" | awk '{print $1}')
-  if [[ "$H_NEW" == "$H_OLD" ]]; then
-    gate_fail "artifacts/self-hosted/madaros is identical to committed prebuilt — not a from-source Stage 0 build"
-  fi
-  echo "elf_sha_new=${H_NEW:0:16}…"
-  echo "elf_sha_prebuilt=${H_OLD:0:16}…"
-fi
+. "$ROOT/scripts/lib/verify_madaros_witness.sh"
+verify_madaros_witness "$ROOT" "$MADAROS" "$PREBUILT" "$@"
 
 grep -q "fn lower_refuse_untyped_field_hash" "$ROOT/self-hosted/ir/lower.sio" \
   || gate_fail "source missing refuse helper (Stage 0 not in tree)"

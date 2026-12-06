@@ -13,13 +13,18 @@
 #   //@ check-only            — compile only, do not execute
 #   //@ expect-stdout: X      — stdout must contain X (run-pass only)
 #   //@ expect-stdout-contains: X — stdout must contain X (run-pass only)
-#   //@ error-pattern: X      — stderr/stdout must contain X (compile-fail only)
+#   //@ error-pattern: X      — rejection must contain X (compile-fail/typecheck-fail)
+#   //@ error-pattern-madaros: X and //@ error-pattern-lean_single: Y
+#                             — engine-specific diagnostics, in addition to shared patterns
 #   //@ known-failure: REASON — documented accepted failure
+#   //@ known-failure-lean_single: REASON — applies only on this compiler family
+#   //@ known-failure-madaros: REASON — applies only on this compiler family
 #   //@ xfail-expect: TEXT    — the known failure's output must contain TEXT
 #                               (repeatable; enforced in every mode)
 #   //@ xfail-exit: N         — the known failure's souc exit code must be N
 #                               (124 = timeout); mismatch is a fresh FAIL
 #   //@ skip-if: CONDITION    — conditional skip (e.g., skip-if: no-gpu)
+#   //@ check-target: TRIPLE — select the target for a Madaros typecheck witness
 #   //@ requires: FEATURE     — feature dependency (gpu|llvm|madaros|lean_single|slow|vendor-material)
 #   //@ flaky                 — known flaky test
 #   //@ timeout: SECONDS      — override default timeout
@@ -404,37 +409,6 @@ VACUOUS_KNOWN=0
 VACUOUS_STALE=""
 ERRORS=""
 
-# Repo-level blocker manifest. This lets CI stay strict about new failures while
-# keeping old, audited hardening backlog items visible as xfails instead of noise.
-# An entry may pin the failure mode it was audited for with `path|substring`: the
-# manifest only launders a failure whose test_output contains that substring, so a
-# regression that fails a DIFFERENT way (a new SIGSEGV, a wrong answer) still reports
-# as a fresh fail instead of being silently absorbed by an old entry that was about
-# something else. Plain `path` entries (most of the file) are unchecked, as before.
-KNOWN_FAILURES_FILE="${SOUNIO_TEST_KNOWN_FAILURES_FILE:-}"
-declare -A KNOWN_FAILURE_MAP=()
-declare -A KNOWN_FAILURE_REASON_MAP=()
-if [[ -z "$KNOWN_FAILURES_FILE" && -z "$FILTER" && "$FORMAT" == "junit" ]]; then
-    KNOWN_FAILURES_FILE="$ROOT_DIR/tests/known_failures/hardened_diagnostics_full_suite.txt"
-fi
-if [[ -n "$KNOWN_FAILURES_FILE" && -f "$KNOWN_FAILURES_FILE" ]]; then
-    while IFS= read -r line; do
-        line="${line%%#*}"
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "$line" ]] && continue
-        kf_path="$line"; kf_reason=""
-        if [[ "$line" == *"|"* ]]; then
-            kf_path="${line%%|*}"
-            kf_reason="${line#*|}"
-            kf_path="${kf_path%"${kf_path##*[![:space:]]}"}"
-            kf_reason="${kf_reason#"${kf_reason%%[![:space:]]*}"}"
-        fi
-        KNOWN_FAILURE_MAP["$kf_path"]=1
-        [[ -n "$kf_reason" ]] && KNOWN_FAILURE_REASON_MAP["$kf_path"]="$kf_reason"
-    done < "$KNOWN_FAILURES_FILE"
-fi
-
 # Vacuous-expect-stdout/error-pattern baseline. The //@ expect-stdout: / //@
 # error-pattern: extraction below used to quote the whole `=~` pattern, which
 # makes bash treat it as a literal string instead of a regex, so the capture
@@ -447,7 +421,7 @@ fi
 # against a checked-in baseline (tests/vacuous_expect_baseline.txt) and
 # tolerate only entries already listed there, so the fix can land without
 # turning the required `full-test-suite` CI job red. Unlike
-# KNOWN_FAILURES_FILE above, this baseline is always active (not gated to
+# the per-engine failure manifest, this baseline is always active (not gated to
 # --format junit with no filter) so it also covers local/manual runs.
 #
 # Regenerate: SOUNIO_VACUOUS_BASELINE_REFRESH=1 bash scripts/run_sio_test_suite.sh
@@ -518,6 +492,26 @@ known_failure_reason_matches() {
     grep -qF -- "$reason" <<<"$out"
 }
 
+# JSON is also consumed by the ontology harness. Use the same encoder for
+# early skips, annotation errors, and executed tests.
+write_result() {
+    python3 - "$basename" "$rel_file" "$idx" "$@" > "$output_file" <<'PYRESULT'
+import json
+import sys
+
+name, path, idx, status, message, *details = sys.argv[1:]
+record = dict(status=status, name=name, relfile=path, idx=int(idx))
+if status == "skip":
+    record["reason"] = message
+else:
+    category, duration, witness = details or ["fail", "0", ""]
+    record.update(category=category, time=int(duration), output=message)
+    if witness:
+        record["agent_witness"] = json.loads(witness)
+print(json.dumps(record, separators=(",", ":")))
+PYRESULT
+}
+
 # Function to run a single test
 _run_test_case() {
     local file="$1"
@@ -538,6 +532,7 @@ _run_test_case() {
     local timeout_val=30
     local skip_if=""
     local requires=""
+    local check_target="${SOUNIO_TEST_TARGET:-}"
     local known_reason=""
     local unknown_expect=""
     # //@ xfail-expect: / //@ xfail-exit: pin HOW a //@ known-failure fails,
@@ -548,6 +543,7 @@ _run_test_case() {
     local xfail_error=""
     local raw_exit=""
     local inline_known_failure=false
+    local active_inline_failure=false
     
     # Parse annotations
     while IFS= read -r line; do
@@ -586,6 +582,7 @@ _run_test_case() {
             *"//@ run-pass"*) is_run_pass=true ;;
             *"//@ compile-fail"*) is_compile_fail=true ;;
             *"//@ typecheck-fail"*) is_typecheck_fail=true ;;
+            *"//@ check-target: "*) check_target="${expect_line#*//@ check-target: }" ;;
             *"//@ ignore"*) is_ignored=true ;;
             *"//@ check-only"*) is_check_only=true ;;
             *"//@ xfail-expect:"*)
@@ -605,9 +602,27 @@ _run_test_case() {
                     xfail_error="${xfail_error:-//@ xfail-exit: needs one exit code in 0-255}"
                 fi
                 ;;
+            *"//@ known-failure-"*)
+                case "${line%%:*}" in
+                    *"//@ known-failure-lean_single"|*"//@ known-failure-madaros")
+                        inline_known_failure=true
+                        if [[ "$line" != *": "* || -z "${line#*: }" ]]; then
+                            xfail_error="scoped known-failure requires a reason"
+                        elif [[ "$suite_engine" != lean_single && "$suite_engine" != madaros ]]; then
+                            xfail_error="cannot identify compiler for scoped known-failure"
+                        elif [[ "${line%%:*}" == *"//@ known-failure-$suite_engine" ]]; then
+                            is_known_failure=true
+                            active_inline_failure=true
+                            known_reason="${line#*: }"
+                        fi
+                        ;;
+                    *) xfail_error="unknown known-failure engine: ${line%%:*}" ;;
+                esac
+                ;;
             *"//@ known-failure"*) 
                 is_known_failure=true
                 inline_known_failure=true
+                active_inline_failure=true
                 if [[ "$line" =~ known-failure:[[:space:]]*(.+) ]]; then
                     known_reason="${BASH_REMATCH[1]}"
                 fi
@@ -650,7 +665,7 @@ _run_test_case() {
     fi
 
     if [[ -n "$unknown_expect" ]]; then
-        echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"relfile\":\"$rel_file\",\"time\":0,\"output\":\"unknown annotation: $unknown_expect (expected: expect-stdout|expect-stdout-contains)\",\"idx\":$idx}" > "$output_file"
+        write_result fail "unknown annotation: $unknown_expect (expected: expect-stdout|expect-stdout-contains)"
         return
     fi
 
@@ -661,28 +676,28 @@ _run_test_case() {
         xfail_error="//@ xfail-expect/xfail-exit without an inline //@ known-failure"
     fi
     if [[ -n "$xfail_error" ]]; then
-        echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"relfile\":\"$rel_file\",\"time\":0,\"output\":\"bad xfail pin: $xfail_error\",\"idx\":$idx}" > "$output_file"
+        write_result fail "bad xfail pin: $xfail_error"
         return
     fi
     
     # Check ignored
     if $is_ignored; then
-        echo "{\"status\":\"skip\",\"reason\":\"ignored\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"
+        write_result skip "ignored"
         return
     fi
     
     # Check skip-if
     if [[ -n "$skip_if" ]]; then
         case "$skip_if" in
-            no-gpu) [[ -z "${SOUNIO_GPU_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"skip-if:no-gpu\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
-            no-llvm) [[ -z "${SOUNIO_LLVM_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"skip-if:no-llvm\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
-            ci-only) [[ -n "${CI:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"skip-if:ci-only\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
+            no-gpu) [[ -z "${SOUNIO_GPU_AVAILABLE:-}" ]] && { write_result skip "skip-if:no-gpu"; return; } ;;
+            no-llvm) [[ -z "${SOUNIO_LLVM_AVAILABLE:-}" ]] && { write_result skip "skip-if:no-llvm"; return; } ;;
+            ci-only) [[ -n "${CI:-}" ]] && { write_result skip "skip-if:ci-only"; return; } ;;
             # An unrecognized skip-if value must not fall through silently: that
             # would let a typo (e.g. `no-gpu` misspelled) run the test unguarded
             # while the annotation reads as if it were gating something -- the
             # same "guard that asserts nothing" defect this file exists to remove.
             *)
-                echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"output\":\"unknown skip-if: $skip_if (expected: no-gpu|no-llvm|ci-only)\",\"idx\":$idx}" > "$output_file"
+                write_result fail "unknown skip-if: $skip_if (expected: no-gpu|no-llvm|ci-only)"
                 return
                 ;;
         esac
@@ -691,13 +706,13 @@ _run_test_case() {
     # Check requires
     if [[ -n "$requires" ]]; then
         case "$requires" in
-            gpu) [[ -z "${SOUNIO_GPU_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"requires:gpu\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
-            llvm) [[ -z "${SOUNIO_LLVM_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"requires:llvm\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
+            gpu) [[ -z "${SOUNIO_GPU_AVAILABLE:-}" ]] && { write_result skip "requires:gpu"; return; } ;;
+            llvm) [[ -z "${SOUNIO_LLVM_AVAILABLE:-}" ]] && { write_result skip "requires:llvm"; return; } ;;
             # `requires: madaros` — feature lives only in the modular Madaros compiler
             # (check.sio), not in the lean_single bootstrap that builds the suite's
             # stage2 binary. Skipped unless SOUNIO_MADAROS_AVAILABLE is set (a future
             # Madaros-based test job sets it). Tracked: Madaros-official migration.
-            madaros) [[ -z "${SOUNIO_MADAROS_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"requires:madaros\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
+            madaros) [[ -z "${SOUNIO_MADAROS_AVAILABLE:-}" ]] && { write_result skip "requires:madaros"; return; } ;;
             # `requires: lean_single` — the mirror of the above: the feature lives
             # only in the lean_single bootstrap, so the test must NOT run on the
             # Madaros job. Refinement subtyping is the case that needed this:
@@ -720,7 +735,7 @@ _run_test_case() {
                 # local artifact exists and no explicit engine was handed in.
                 if [[ -n "${SOUNIO_MADAROS_AVAILABLE:-}" ]] \
                    || { [[ -z "${SOUNIO_TEST_SOUC_BIN:-}" ]] && [[ -x "$ROOT_DIR/artifacts/self-hosted/madaros" ]]; }; then
-                    echo "{\"status\":\"skip\",\"reason\":\"requires:lean_single\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"
+                    write_result skip "requires:lean_single"
                     return
                 fi
                 ;;
@@ -732,7 +747,7 @@ _run_test_case() {
             # because they are slow. Skipped unless SOUNIO_SLOW_TESTS_AVAILABLE
             # is set; the nightly slow-lane job sets it, with a much larger
             # job timeout budget.
-            slow) [[ -z "${SOUNIO_SLOW_TESTS_AVAILABLE:-}" ]] && { echo "{\"status\":\"skip\",\"reason\":\"requires:slow\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"; return; } ;;
+            slow) [[ -z "${SOUNIO_SLOW_TESTS_AVAILABLE:-}" ]] && { write_result skip "requires:slow"; return; } ;;
             # `requires: vendor-material` — the test reads third-party material
             # (vendor PDFs, datafiles) that the repository cannot carry, named one
             # path per line in its `.args` sidecar (repo-relative or absolute).
@@ -743,7 +758,7 @@ _run_test_case() {
             vendor-material)
                 local vm_args="${file}.args"
                 if [[ ! -f "$vm_args" ]]; then
-                    echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"output\":\"requires: vendor-material but no .args sidecar names the material\",\"idx\":$idx}" > "$output_file"
+                    write_result fail "requires: vendor-material but no .args sidecar names the material"
                     return
                 fi
                 local vm_missing="" vm_line vm_path
@@ -753,7 +768,7 @@ _run_test_case() {
                     if [[ ! -e "$vm_path" ]]; then vm_missing="$vm_line"; break; fi
                 done < "$vm_args"
                 if [[ -n "$vm_missing" ]]; then
-                    echo "{\"status\":\"skip\",\"reason\":\"requires:vendor-material (missing $vm_missing)\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"
+                    write_result skip "requires:vendor-material (missing $vm_missing)"
                     return
                 fi
                 ;;
@@ -763,7 +778,7 @@ _run_test_case() {
             # the annotation asserting nothing -- indistinguishable from the
             # vacuous-match defect this PR exists to remove.
             *)
-                echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"output\":\"unknown requires: $requires (expected: gpu|llvm|madaros|lean_single|slow|vendor-material)\",\"idx\":$idx}" > "$output_file"
+                write_result fail "unknown requires: $requires (expected: gpu|llvm|madaros|lean_single|slow|vendor-material)"
                 return
                 ;;
         esac
@@ -771,7 +786,7 @@ _run_test_case() {
     
     # Skip tests with no annotation
     if ! $is_run_pass && ! $is_compile_fail && ! $is_check_only && ! $is_typecheck_fail; then
-        echo "{\"status\":\"skip\",\"reason\":\"no-annotation\",\"name\":\"$basename\",\"idx\":$idx}" > "$output_file"
+        write_result skip "no-annotation"
         return
     fi
     
@@ -779,6 +794,7 @@ _run_test_case() {
     local expect_stdout=()
     local expect_stdout_contains=()
     local error_patterns=()
+    local madaros_patterns=() lean_single_patterns=()
     while IFS= read -r line; do
         if [[ ! "$line" =~ ^[[:space:]]*//@\  && ! "$line" =~ ^[[:space:]]*//([[:space:]]|$) && ! "$line" =~ ^[[:space:]]*$ ]]; then
             break
@@ -797,18 +813,42 @@ _run_test_case() {
         if [[ "$line" == "//@ expect-stdout-contains: "* ]]; then
             expect_stdout_contains+=("${line#*//@ expect-stdout-contains: }")
         fi
-        if [[ "$line" == "//@ error-pattern: "* ]]; then
-            error_patterns+=("${line#*//@ error-pattern: }")
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%$'\r'}"
+        if [[ "$line" == "//@ error-pattern"* ]]; then
+            local pattern="${line#*: }"
+            if [[ "$pattern" == "$line" || -z "${pattern//[[:space:]]/}" ]]; then
+                write_result fail "malformed diagnostic assertion: $line"
+                return
+            fi
+            case "${line%%:*}" in
+                "//@ error-pattern") error_patterns+=("$pattern") ;;
+                "//@ error-pattern-madaros") madaros_patterns+=("$pattern") ;;
+                "//@ error-pattern-lean_single") lean_single_patterns+=("$pattern") ;;
+                *) write_result fail "unknown diagnostic assertion: ${line%%:*}"; return ;;
+            esac
         fi
     done < "$file"
-    
+
+    if ((${#madaros_patterns[@]} + ${#lean_single_patterns[@]} > 0)); then
+        case "$suite_engine" in
+            madaros) error_patterns+=("${madaros_patterns[@]}") ;;
+            lean_single) error_patterns+=("${lean_single_patterns[@]}") ;;
+            *) write_result fail "cannot identify compiler for engine-specific diagnostic assertions"; return ;;
+        esac
+        if ((${#madaros_patterns[@]} == 0 || ${#lean_single_patterns[@]} == 0)); then
+            write_result fail "engine-specific diagnostic assertions must cover both Madaros and lean_single"
+            return
+        fi
+    fi
+
     # Keep byte-frozen historical sources intact while declaring their bounded
     # execution budget. A malformed sidecar is a failure, never a skip.
     if [[ -f "${file}.timeout" ]]; then
         local configured_timeout
         configured_timeout=$(cat "${file}.timeout")
         if [[ ! "$configured_timeout" =~ ^[1-9][0-9]{0,3}$ ]] || (( configured_timeout > 3600 )); then
-            echo "{\"status\":\"fail\",\"category\":\"fail\",\"name\":\"$basename\",\"output\":\"invalid timeout sidecar (expected 1..3600 seconds)\",\"idx\":$idx}" > "$output_file"
+            write_result fail "invalid timeout sidecar (expected 1..3600 seconds)"
             return
         fi
         timeout_val="$configured_timeout"
@@ -825,7 +865,7 @@ _run_test_case() {
     
     if $is_run_pass || $is_check_only; then
         if $is_check_only; then
-            output=$(timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+            output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
             raw_exit=$exit_code
             if [[ $exit_code -eq 124 ]]; then
                 test_output="check timed out after ${timeout_val}s"
@@ -950,20 +990,7 @@ _run_test_case() {
         # `check` runs the boundary-preserving visibility/type pass, whereas
         # `compile` can "pass" on unrelated backend / missing-main failures
         # without ever exercising the guarantee (see audit 2026-07-24).
-        # Parse the pinned pattern(s) locally rather than reusing the shared
-        # error_patterns array above: this path runs `check`, not `compile`,
-        # a distinct contract (see the audit 2026-07-24 note above) that
-        # deserves its own local list rather than sharing state with the
-        # compile-fail path.
-        local tf_patterns=()
-        local pline
-        while IFS= read -r pline; do
-            case "$pline" in
-                *"//@ error-pattern: "*) tf_patterns+=("${pline#*//@ error-pattern: }") ;;
-            esac
-        done < <(head -n 20 "$file")
-
-        output=$(timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
+        output=$(SOUNIO_TEST_TARGET="$check_target" timeout "$timeout_val" "$SOUC_BIN" check "$file" 2>&1) || exit_code=$?
         raw_exit=$exit_code
         if [[ $exit_code -eq 124 ]]; then
             test_output="check timed out after ${timeout_val}s"
@@ -973,11 +1000,11 @@ _run_test_case() {
         else
             exit_code=0  # nonzero check exit == the expected rejection
             # A typecheck-fail test MUST pin the reason; no error-pattern is vacuous.
-            if [[ ${#tf_patterns[@]} -eq 0 ]]; then
+            if [[ ${#error_patterns[@]} -eq 0 ]]; then
                 exit_code=1
                 test_output="typecheck-fail requires //@ error-pattern to pin the diagnostic"
             else
-                for pattern in "${tf_patterns[@]}"; do
+                for pattern in "${error_patterns[@]}"; do
                     if ! grep -qiF -- "$pattern" <<<"$output"; then
                         exit_code=1
                         test_output="missing error: $pattern"
@@ -1014,7 +1041,7 @@ _run_test_case() {
     # wrote itself ("run exited 139", "missing stdout: ..."). A crash, a
     # different exit code or a different failure message is a fresh FAIL; a
     # pass is still XPAS.
-    if $is_known_failure && [[ $exit_code -ne 0 ]] && { ((${#xfail_expect[@]} > 0)) || [[ -n "$xfail_exit" ]]; }; then
+    if $is_known_failure && $active_inline_failure && [[ $exit_code -ne 0 ]] && { ((${#xfail_expect[@]} > 0)) || [[ -n "$xfail_exit" ]]; }; then
         local xfail_mismatch=""
         if [[ -n "$xfail_exit" && "$raw_exit" != "$xfail_exit" ]]; then
             xfail_mismatch="exit ${raw_exit:-none}, expected $xfail_exit"
@@ -1076,16 +1103,9 @@ _run_test_case() {
     local agent_witness=""
     agent_witness=$(echo "$output" | sed -n 's/^agent_witness=//p' | head -n 1)
 
-    # Escape output for JSON
-    local escaped_output
-    escaped_output=$(echo "$test_output" | sed 's/"/\\"/g' | tr '\n' ' ' | sed 's/  */ /g' | head -c 200)
-
-    local json="{\"status\":\"$status\",\"category\":\"$category\",\"name\":\"$basename\",\"relfile\":\"$rel_file\",\"time\":$duration,\"output\":\"$escaped_output\",\"idx\":$idx"
-    if [[ -n "$agent_witness" ]]; then
-        json="$json,\"agent_witness\":$agent_witness"
-    fi
-    json="$json}"
-    echo "$json" > "$output_file"
+    local summary
+    summary=$(printf '%s' "$test_output" | tr '\n' ' ' | tr -s ' ')
+    write_result "$status" "${summary:0:200}" "$category" "$duration" "$agent_witness"
     if [[ -n "${SOUNIO_TEST_RESULTS_DIR:-}" ]]; then
         printf '%s\n' "$output" > "$SOUNIO_TEST_RESULTS_DIR/result_$idx.log"
         cp "$output_file" "$SOUNIO_TEST_RESULTS_DIR/"
@@ -1179,6 +1199,59 @@ if [[ "$LIST_TESTS" == "1" ]]; then
     exit 0
 fi
 
+# The dispatcher knows the family for its default routes. An explicit ELF may
+# be either family under any filename, so identify its own CLI banner once.
+# A custom subcommand wrapper can report its raw mode via the info command.
+suite_engine="$SOUNIO_ENGINE_KIND"
+if [[ "$suite_engine" == explicit ]]; then
+    if [[ "$(head -c 2 "$SOUNIO_ENGINE_ELF" 2>/dev/null)" == '#!' ]]; then
+        diagnostic_info=$(timeout 5 "$SOUNIO_ENGINE_ELF" info 2>&1) || :
+        if grep -Eq '^raw_mode:[[:space:]]+modular$' <<<"$diagnostic_info"; then suite_engine=madaros
+        elif grep -Eq '^raw_mode:[[:space:]]+legacy$' <<<"$diagnostic_info"; then suite_engine=lean_single
+        fi
+    else
+        diagnostic_info=$(timeout 5 "$SOUNIO_ENGINE_ELF" 2>&1) || :
+        case "$diagnostic_info" in
+            "Madaros v"*) suite_engine=madaros ;;
+            "Usage: mini_native "*) suite_engine=lean_single ;;
+        esac
+    fi
+fi
+
+# Repo-level blocker manifest. This lets CI stay strict about new failures while
+# keeping old, audited hardening backlog items visible as xfails instead of noise.
+# An entry may pin the failure mode it was audited for with `path|substring`: the
+# manifest only launders a failure whose test_output contains that substring, so a
+# regression that fails a DIFFERENT way (a new SIGSEGV, a wrong answer) still reports
+# as a fresh fail instead of being silently absorbed by an old entry that was about
+# something else. Plain `path` entries (most of the file) are unchecked, as before.
+KNOWN_FAILURES_FILE="${SOUNIO_TEST_KNOWN_FAILURES_FILE:-}"
+declare -A KNOWN_FAILURE_MAP=()
+declare -A KNOWN_FAILURE_REASON_MAP=()
+if [[ -z "$KNOWN_FAILURES_FILE" && -z "$FILTER" && "$FORMAT" == "junit" ]]; then
+    case "$suite_engine" in
+        lean_single) KNOWN_FAILURES_FILE="$ROOT_DIR/tests/known_failures/hardened_diagnostics_full_suite.txt" ;;
+        madaros) KNOWN_FAILURES_FILE="$ROOT_DIR/tests/known_failures/madaros_diagnostics_full_suite.txt" ;;
+    esac
+fi
+if [[ -n "$KNOWN_FAILURES_FILE" && -f "$KNOWN_FAILURES_FILE" ]]; then
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        kf_path="$line"; kf_reason=""
+        if [[ "$line" == *"|"* ]]; then
+            kf_path="${line%%|*}"
+            kf_reason="${line#*|}"
+            kf_path="${kf_path%"${kf_path##*[![:space:]]}"}"
+            kf_reason="${kf_reason#"${kf_reason%%[![:space:]]*}"}"
+        fi
+        KNOWN_FAILURE_MAP["$kf_path"]=1
+        [[ -n "$kf_reason" ]] && KNOWN_FAILURE_REASON_MAP["$kf_path"]="$kf_reason"
+    done < "$KNOWN_FAILURES_FILE"
+fi
+
 export SOUC_BIN ROOT_DIR FILTER TEST_TMP SOUNIO_STDLIB_PATH CI SOUNIO_GPU_AVAILABLE SOUNIO_LLVM_AVAILABLE
 
 # Header
@@ -1224,14 +1297,57 @@ wait
 # Collect results
 RESULT_FILES=0
 UNPARSED=0
-for f in "$TEST_TMP"/result_*.json; do
-    [[ -f "$f" ]] || continue
+python3 - "$TEST_TMP" "$FORMAT" "$JUNIT_FILE" > "$TEST_TMP/summary" <<'PYREPORT' || exit 1
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+# XML 1.0 disallows some Unicode codepoints even as character references.
+invalid = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+root = ET.Element("testsuites")
+suite = ET.SubElement(root, "testsuite", name="sounio-test-suite", errors="0")
+report_xml = sys.argv[2] == "junit"
+for path in sorted(Path(sys.argv[1]).glob("result_*.json")):
+    try:
+        result = json.loads(path.read_text())
+        if not isinstance(result, dict):
+            raise ValueError("expected result object")
+    except (ValueError, UnicodeError):
+        result = {}
+    # NUL-delimited records preserve whitespace and quotes in the shell summary.
+    fields = (str(path), *(result.get(key, "") for key in ("status", "name", "output", "reason")))
+    for field in fields:
+        sys.stdout.buffer.write(field.replace("\0", "\ufffd").encode("utf-8", "replace") + b"\0")
+    if not report_xml or not result:
+        continue
+    name = invalid.sub("\ufffd", result["name"]).removesuffix(".sio")
+    case = ET.SubElement(suite, "testcase", name=name, time=str(result.get("time", 0)))
+    status = result["status"]
+    message = invalid.sub("\ufffd", result.get("output", ""))
+    if status == "fail":
+        ET.SubElement(case, "failure", message=message)
+    elif status == "xpas":
+        ET.SubElement(case, "failure", message="stale known-failure: test now passes on this engine")
+    elif status == "xfail":
+        ET.SubElement(case, "skipped", message="Known failure")
+    elif status == "vxfail":
+        ET.SubElement(case, "skipped", message="Vacuous-annotation baseline: " + message)
+    elif status == "vxpas":
+        ET.SubElement(case, "system-out").text = "Vacuous-annotation baseline entry now passes; remove it"
+    elif status == "skip":
+        ET.SubElement(case, "skipped")
+if report_xml:
+    suite.set("tests", str(len(suite)))
+    suite.set("failures", str(len(suite.findall("testcase/failure"))))
+    suite.set("skipped", str(len(suite.findall("testcase/skipped"))))
+    ET.indent(root)
+    ET.ElementTree(root).write(sys.argv[3], encoding="utf-8", xml_declaration=True)
+PYREPORT
+while IFS= read -r -d '' f && IFS= read -r -d '' status && IFS= read -r -d '' name &&
+      IFS= read -r -d '' output && IFS= read -r -d '' reason; do
     ((RESULT_FILES++))
-    result=$(cat "$f")
-    status=$(echo "$result" | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
-    category=$(echo "$result" | grep -o '"category":"[^"]*"' | cut -d'"' -f4)
-    name=$(echo "$result" | grep -o '"name":"[^"]*"' | cut -d'"' -f4)
-    
     case "$status" in
         pass)
             ((PASS++))
@@ -1241,7 +1357,6 @@ for f in "$TEST_TMP"/result_*.json; do
             ;;
         fail)
             ((FAIL++))
-            output=$(echo "$result" | grep -o '"output":"[^"]*"' | cut -d'"' -f4)
             ERRORS="${ERRORS}  FAIL  $name"
             [[ -n "$output" ]] && ERRORS="$ERRORS ($output)"
             ERRORS="$ERRORS
@@ -1282,7 +1397,6 @@ for f in "$TEST_TMP"/result_*.json; do
             ;;
         skip)
             ((SKIP++))
-            reason=$(echo "$result" | grep -o '"reason":"[^"]*"' | cut -d'"' -f4)
             if [[ "$VERBOSE" == "1" ]]; then
                 echo "  SKIP  $name ($reason)"
             fi
@@ -1298,7 +1412,7 @@ for f in "$TEST_TMP"/result_*.json; do
             echo "  UNPARSED  $f (status=[$status])" >&2
             ;;
     esac
-done
+done < "$TEST_TMP/summary"
 
 # Generate output
 echo ""
@@ -1360,64 +1474,7 @@ if [[ -n "$VACUOUS_STALE" ]]; then
     echo "  used the CI engine. Confirm there before deleting an entry."
 fi
 
-# Generate JUnit XML if requested
 if [[ "$FORMAT" == "junit" ]]; then
-    cat > "$JUNIT_FILE" << 'XMLEOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuites>
-XMLEOF
-    
-    echo "  <testsuite name=\"sounio-test-suite\" tests=\"$((PASS + FAIL + KNOWN_FAILURE + XPAS))\" failures=\"$((FAIL + XPAS))\" skipped=\"$SKIP\" errors=\"0\">" >> "$JUNIT_FILE"
-    
-    for f in "$TEST_TMP"/result_*.json; do
-        [[ -f "$f" ]] || continue
-        result=$(cat "$f")
-        name=$(echo "$result" | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | sed 's/\.sio$//')
-        [[ -n "$name" ]] || continue
-        status=$(echo "$result" | grep -o '"status":"[^"]*"' | cut -d'"' -f4)
-        time=$(echo "$result" | grep -o '"time":[^,}]*' | cut -d':' -f2)
-        output=$(echo "$result" | grep -o '"output":"[^"]*"' | cut -d'"' -f4)
-        
-        case "$status" in
-            pass)
-                echo "    <testcase name=\"$name\" time=\"$time\"/>" >> "$JUNIT_FILE"
-                ;;
-            xpas)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <failure message=\"stale known-failure: test now passes on this engine\"/>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-            fail)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <failure message=\"$output\"/>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-            xfail)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <skipped message=\"Known failure\"/>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-            vxfail)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <skipped message=\"Vacuous-annotation baseline: $output\"/>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-            vxpas)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <system-out>Vacuous-annotation baseline entry now passes; remove it</system-out>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-            skip)
-                echo "    <testcase name=\"$name\" time=\"$time\">" >> "$JUNIT_FILE"
-                echo "      <skipped/>" >> "$JUNIT_FILE"
-                echo "    </testcase>" >> "$JUNIT_FILE"
-                ;;
-        esac
-    done
-    
-    echo "  </testsuite>" >> "$JUNIT_FILE"
-    echo "</testsuites>" >> "$JUNIT_FILE"
-    
     echo ""
     echo "JUnit XML written to: $JUNIT_FILE"
 fi

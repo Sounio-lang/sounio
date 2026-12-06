@@ -101,30 +101,41 @@ fn tplet_push(s: Stmt) with Mut, Alloc {
 // Wildcards / non-binding sub-patterns are skipped (no variable to bind).
 // Recurses on the tail BEFORE pushing the head so that, combined with the LIFO
 // tplet_push, the pending list reads head->tail in source order (FIFO).
-fn tplet_emit_elems(opt: Option<Box<PatternList>>, temp: Name, span: Span, idx: i64) with Mut, Panic, Div, Alloc {
+fn tplet_emit_elems(opt: Option<Box<PatternList>>, temp: Name, span: Span, idx: i64) -> i64 with Mut, Panic, Div, Alloc {
     match opt {
         Some(list) => {
             let sub = (*list).head
-            tplet_emit_elems((*list).tail, temp, span, idx + 1)
-            if sub.kind == PatternKind::PatBinding {
+            let arity = tplet_emit_elems((*list).tail, temp, span, idx + 1)
+            if sub.kind == PatternKind::PatBinding || sub.kind == PatternKind::PatTuple {
                 var ident = mk_expr(ExprKind::ExprIdent, span)
                 ident.name = temp
                 var field = mk_expr(ExprKind::ExprFieldAccess, span)
                 field.name = tplet_index_name(idx)
                 field.left = Some(Box::new(ident))
+                var binder = sub.name
+                var expected: Option<Box<Expr>> = None
+                if sub.kind == PatternKind::PatTuple {
+                    binder = tplet_temp_name(TPLET_COUNTER)
+                    TPLET_COUNTER = TPLET_COUNTER + 1
+                    let nested_arity = tplet_emit_elems(sub.sub_patterns, binder, span, 0)
+                    var count = mk_expr(ExprKind::ExprIntLit, span)
+                    count.int_val = nested_arity
+                    expected = Some(Box::new(count))
+                }
                 let elem = Stmt {
                     kind: StmtKind::StmtLet,
                     span: span,
-                    name: sub.name,
+                    name: binder,
                     ty: None,
                     expr: Some(Box::new(field)),
-                    target: None,
+                    target: expected,
                     assign_op: AssignOp::AssignEq,
                 }
                 tplet_push(elem)
             }
+            arity
         },
-        None => {},
+        None => idx,
     }
 }
 
@@ -326,14 +337,16 @@ impl Parser {
             let ctr = TPLET_COUNTER
             TPLET_COUNTER = TPLET_COUNTER + 1
             let temp = tplet_temp_name(ctr)
-            tplet_emit_elems(pat.sub_patterns, temp, span, 0)
+            let arity = tplet_emit_elems(pat.sub_patterns, temp, span, 0)
+            var expected = mk_expr(ExprKind::ExprIntLit, span)
+            expected.int_val = arity
             return (p, Stmt {
                 kind: StmtKind::StmtLet,
                 span: span,
                 name: temp,
                 ty: ty_opt,
                 expr: Some(init_box),
-                target: None,
+                target: Some(Box::new(expected)),
                 assign_op: AssignOp::AssignEq,
             })
         }

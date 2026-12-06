@@ -423,11 +423,8 @@ the presence of a register does not establish a nonzero runtime derivative.
 Mixed low/high-channel expressions and cancelled gradients need additional
 selection witnesses. Nor does the shown checker prove finite rho, its range,
 or global PSD. The mathematical preconditions of `EPI-014` remain the caller's
-model obligation. A source fixture named
-`correlate_rho_must_be_literal.sio` still exists, but current checker comments,
-register-backed lowering, and `knowledge_runtime_rho.sio` show that literal-only
-wording is stale for this path. That negative fixture is not evidence for
-rejecting every computed coefficient.
+model obligation. The runtime behavior is checked by
+`correlate_rho_from_measurements.sio` and `knowledge_runtime_rho.sio`.
 
 `EPI-017` — **target-contract**. First-order propagation across user functions
 is implemented for a bounded, shape-dependent set of bodies. Current

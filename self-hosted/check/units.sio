@@ -26,6 +26,7 @@ use parser::ast::{name_eq}
 pub struct UnitDim {
     pub exponents: [i64; 7],   // [mass, length, time, temp, amount, current, luminosity]
     pub scale_num: i64,        // Scale factor numerator (for unit conversions)
+    pub scale_exp10: i64,      // Scale = (num / den) * 10^exp10
     pub scale_den: i64,        // Scale factor denominator
 }
 
@@ -33,6 +34,7 @@ pub fn unit_dim_dimensionless() -> UnitDim {
     UnitDim {
         exponents: [0, 0, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -41,6 +43,7 @@ fn unit_dim_mass() -> UnitDim {
     UnitDim {
         exponents: [1, 0, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -49,6 +52,7 @@ pub fn unit_dim_length() -> UnitDim {
     UnitDim {
         exponents: [0, 1, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -57,6 +61,7 @@ pub fn unit_dim_time() -> UnitDim {
     UnitDim {
         exponents: [0, 0, 1, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -65,6 +70,7 @@ fn unit_dim_temperature() -> UnitDim {
     UnitDim {
         exponents: [0, 0, 0, 1, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -73,6 +79,7 @@ fn unit_dim_amount() -> UnitDim {
     UnitDim {
         exponents: [0, 0, 0, 0, 1, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -81,6 +88,7 @@ fn unit_dim_mass_concentration() -> UnitDim {
     UnitDim {
         exponents: [1, -3, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -89,6 +97,7 @@ fn unit_dim_amount_concentration() -> UnitDim {
     UnitDim {
         exponents: [0, -3, 0, 0, 1, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -97,6 +106,7 @@ fn unit_dim_activity_concentration() -> UnitDim {
     UnitDim {
         exponents: [0, -3, -1, 0, 1, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1,
     }
 }
@@ -148,9 +158,27 @@ pub fn unit_dim_reduce_scale(d: UnitDim) -> UnitDim with Mut, Panic, Div {
 }
 
 pub fn unit_scale_eq(a: UnitDim, b: UnitDim) -> bool with Mut, Panic, Div {
+    if a.scale_den <= 0 || b.scale_den <= 0 { return false }
     let ra = unit_dim_reduce_scale(a)
     let rb = unit_dim_reduce_scale(b)
-    ra.scale_num == rb.scale_num && ra.scale_den == rb.scale_den
+    if ra.scale_exp10 == rb.scale_exp10 {
+        return ra.scale_num == rb.scale_num && ra.scale_den == rb.scale_den
+    }
+    // Shift the higher exponent toward the lower one. Cancel each factor of
+    // ten against the denominator before multiplying. Once the reduced
+    // numerator would overflow it cannot equal the other i64 numerator.
+    var high = ra
+    var low = rb
+    if high.scale_exp10 < low.scale_exp10 { high = rb; low = ra }
+    while high.scale_exp10 > low.scale_exp10 {
+        let g = unit_scale_gcd(high.scale_den, 10)
+        let mult = 10 / g
+        if high.scale_num > 9223372036854775807 / mult { return false }
+        high.scale_num = high.scale_num * mult
+        high.scale_den = high.scale_den / g
+        high.scale_exp10 = high.scale_exp10 - 1
+    }
+    high.scale_num == low.scale_num && high.scale_den == low.scale_den
 }
 
 // num_a/den_a * num_b/den_b with cross-reduction BEFORE the products, so the
@@ -159,8 +187,17 @@ fn unit_scale_mul_into(r: UnitDim, num_a: i64, den_a: i64, num_b: i64, den_b: i6
     let g1 = unit_scale_gcd(num_a, den_b)
     let g2 = unit_scale_gcd(num_b, den_a)
     var out = r
-    out.scale_num = (num_a / g1) * (num_b / g2)
-    out.scale_den = (den_a / g2) * (den_b / g1)
+    let n1 = num_a / g1
+    let n2 = num_b / g2
+    let d1 = den_a / g2
+    let d2 = den_b / g1
+    if n1 <= 0 || n2 <= 0 || d1 <= 0 || d2 <= 0
+        || n1 > 9223372036854775807 / n2 || d1 > 9223372036854775807 / d2 {
+        out.scale_den = 0
+        return out
+    }
+    out.scale_num = n1 * n2
+    out.scale_den = d1 * d2
     unit_dim_reduce_scale(out)
 }
 
@@ -172,6 +209,7 @@ pub fn unit_dim_mul(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
         result.exponents[i as usize] = a.exponents[i as usize] + b.exponents[i as usize]
         i = i + 1
     }
+    result.scale_exp10 = a.scale_exp10 + b.scale_exp10
     unit_scale_mul_into(result, a.scale_num, a.scale_den, b.scale_num, b.scale_den)
 }
 
@@ -185,6 +223,7 @@ pub fn unit_dim_div(a: UnitDim, b: UnitDim) -> UnitDim with Mut, Panic, Div {
     }
     // Scale: a/b
     // a / b = a * (den_b / num_b)
+    result.scale_exp10 = a.scale_exp10 - b.scale_exp10
     unit_scale_mul_into(result, a.scale_num, a.scale_den, b.scale_den, b.scale_num)
 }
 
@@ -243,6 +282,7 @@ pub fn unit_registry_intern_dim(reg: UnitRegistry, d: UnitDim) -> (UnitRegistry,
 
 // Check if dimension is dimensionless
 pub fn unit_dim_is_dimensionless(d: UnitDim) -> bool with Mut, Panic, Div {
+    if d.scale_den <= 0 { return false }
     var i: i64 = 0
     while i < 7 {
         if d.exponents[i as usize] != 0 {
@@ -277,6 +317,7 @@ pub struct UnitRegistry {
     pub count: i64,
     pub overflowed: bool,
     pub overflow_reported: bool,
+    pub scale_overflowed: bool,
 }
 
 pub fn unit_registry_new() -> UnitRegistry {
@@ -285,12 +326,18 @@ pub fn unit_registry_new() -> UnitRegistry {
         count: 0,
         overflowed: false,
         overflow_reported: false,
+        scale_overflowed: false,
     }
 }
 
 impl UnitRegistry {
     fn register(self, name: Name, dim: UnitDim) -> UnitRegistry with Mut, Panic, Div {
         var reg = self
+        if dim.scale_den <= 0 {
+            reg.overflowed = true
+            reg.scale_overflowed = true
+            return reg
+        }
         if reg.count < UNIT_REGISTRY_CAPACITY {
             reg.entries[reg.count] = UnitEntry { name: name, dim: dim }
             reg.count = reg.count + 1
@@ -319,6 +366,7 @@ impl UnitRegistry {
     // Used when a quotient/product or bare `mol/cm3` annotation must reattach a
     // named unit_id for call-boundary checks.
     fn find_by_dim(self, dim: UnitDim) -> i64 with Mut, Panic, Div {
+        if dim.scale_den <= 0 { return -1 }
         var i: i64 = 0
         while i < self.count {
             if unit_dim_compatible(self.entries[i].dim, dim) {
@@ -338,6 +386,7 @@ fn unit_dim_with_scale(base: UnitDim, num: i64, den: i64) -> UnitDim {
     UnitDim {
         exponents: base.exponents,
         scale_num: num,
+        scale_exp10: base.scale_exp10,
         scale_den: den,
     }
 }
@@ -345,10 +394,10 @@ fn unit_dim_with_scale(base: UnitDim, num: i64, den: i64) -> UnitDim {
 pub fn register_builtin_units(reg: UnitRegistry) -> UnitRegistry with Mut, Panic, Div {
     var r = reg
 
-    // Mass units (base: g)
-    r = r.register(name_from_str2(109, 103), unit_dim_with_scale(unit_dim_mass(), 1, 1000))    // "mg" = 1/1000 g
-    r = r.register(name_from_str1(103), unit_dim_mass())                                       // "g"  = 1 g
-    r = r.register(name_from_str2(107, 103), unit_dim_with_scale(unit_dim_mass(), 1000, 1))    // "kg" = 1000 g
+    // Mass units use the SI kilogram so the derived energy kg*m²/s² is J.
+    r = r.register(name_from_str2(109, 103), unit_dim_with_scale(unit_dim_mass(), 1, 1000000)) // mg
+    r = r.register(name_from_str1(103), unit_dim_with_scale(unit_dim_mass(), 1, 1000))    // g
+    r = r.register(name_from_str2(107, 103), unit_dim_mass())                                   // kg
 
     // Length units (base: m)
     r = r.register(name_from_str1(109), unit_dim_length())                                     // "m"  = 1 m
@@ -371,11 +420,13 @@ pub fn register_builtin_units(reg: UnitRegistry) -> UnitRegistry with Mut, Panic
     r = r.register(name_from_str3(99, 109, 51), UnitDim {
         exponents: [0, 3, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1000000,
     }) // "cm3"
     r = r.register(name_from_str3(99, 97, 108), UnitDim {
         exponents: [1, 2, 0 - 2, 0, 0, 0, 0],
         scale_num: 4184,
+        scale_exp10: 0,
         scale_den: 1000,
     }) // "cal"
     // #2388: the issue's own spellings `mg/mL` and `mol/L`. Same volume
@@ -383,17 +434,29 @@ pub fn register_builtin_units(reg: UnitRegistry) -> UnitRegistry with Mut, Panic
     r = r.register(name_from_str2(109, 76), UnitDim {
         exponents: [0, 3, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1000000,
     }) // "mL"
     r = r.register(name_from_str1(76), UnitDim {
         exponents: [0, 3, 0, 0, 0, 0, 0],
         scale_num: 1,
+        scale_exp10: 0,
         scale_den: 1000,
     }) // "L"
 
+    let joule = UnitDim {
+        exponents: [1, 2, 0 - 2, 0, 0, 0, 0],
+        scale_num: 1, scale_den: 1, scale_exp10: 0,
+    }
+    r = r.register(name_from_str1(74), joule)
+    // The elementary charge is exact in SI: 1 eV = 1.602176634e-19 J.
+    var electron_volt = joule
+    electron_volt.scale_num = 1602176634
+    electron_volt.scale_exp10 = 0 - 28
+    r = r.register(name_from_str2(101, 86), electron_volt)
     // Internal validation-data labels mirrored from the current-source unit table.
     // These are dimensional labels only, not clinical or terminology authority.
-    r = r.register(name_from_str5(109, 103, 95, 100, 76), unit_dim_mass_concentration())        // "mg_dL"
+    r = r.register(name_from_str5(109, 103, 95, 100, 76), unit_dim_with_scale(unit_dim_mass_concentration(), 1, 1000)) // same label on kg base
     r = r.register(name_from_str6(109, 109, 111, 108, 95, 76), unit_dim_amount_concentration()) // "mmol_L"
     r = r.register(name_from_str3(85, 95, 76), unit_dim_activity_concentration())               // "U_L"
     r = r.register(name_from_str4(109, 109, 95, 104), unit_dim_length_per_time())               // "mm_h"
@@ -504,5 +567,5 @@ pub fn unit_lazy_builtin_dim(id: i64) -> UnitDim with Mut, Panic, Div {
     if id == 3 { num = 1000; den = 6241509074460762607 }
     if id == 4 { num = 1000000; den = 6241509074460762607 }
     if id == 5 { num = 1000000000; den = 6241509074460762607 }
-    UnitDim { exponents: [1, 2, 0 - 2, 0, 0, 0, 0], scale_num: num, scale_den: den }
+    UnitDim { exponents: [1, 2, 0 - 2, 0, 0, 0, 0], scale_num: num, scale_den: den, scale_exp10: 0 }
 }

@@ -370,6 +370,7 @@ pub struct Expr {
     pub handler_clauses: Option<Box<HandlerClauseList> >,
 
     // For Perform: operation name in E.op (effect name stays in `name`) (SIO-417)
+    // For FieldAccess: checked aggregate layout at a typed .value consumer.
     pub op_name: Name,
 
     // For Closure:
@@ -424,7 +425,7 @@ pub struct Stmt {
     // For Let/Var: initializer; Expr: the expression; Assign: RHS
     pub expr: Option<Box<Expr> >,
 
-    // For Assign: target (LHS)
+    // For Assign: target (LHS). For a desugared tuple let: its expected arity as an integer literal.
     pub target: Option<Box<Expr> >,
 
     // For Assign: operator
@@ -989,6 +990,9 @@ pub struct TypeExpr {
     // For Fn: effect list
     pub effects: Option<Box<EffectList> >,
 
+    // The checker marks nominal payloads that resolve to floating-point scalars.
+    pub checked_float_payload: bool,
+
     // For Knowledge: full epistemic type info
     pub knowledge_info: Option<Box<KnowledgeTypeInfo> >,
 
@@ -1318,6 +1322,7 @@ pub struct StudyOutcome {
 }
 
 pub struct StudyDef {
+    pub functions_rev: Option<Box<ItemList>>,
     pub name: Name,
     pub title: Name,
     pub registration: Name,
@@ -1552,6 +1557,12 @@ pub fn name_eq(a: Name, b: Name) -> bool with Mut, Panic, Div {
 // check.
 pub fn decide_mark() -> i64 {
     97764830
+}
+
+// Parser-authored uncertainty expression. Reuses the two-argument native
+// variance construction, without claiming an observation or confidence.
+pub fn uncertainty_literal_mark() -> i64 {
+    97764831
 }
 
 pub fn name_eq_lit(a: Name, s: string) -> bool with Mut, Panic, Div {
@@ -1998,11 +2009,84 @@ pub var GLOBAL_CONST_NAME_HASHES: [i64; 8192] = [0; 8192]
 pub var GLOBAL_CONST_NAME_MODS: [i64; 8192] = [0; 8192]
 pub var GLOBAL_CONST_NAME_COUNT: i64 = 0
 
-pub fn ast_record_global_const_name(name: Name) with Mut, Div {
+// Scalar aliases whose source is in another module cannot be folded at parse
+// time: importers can be parsed first. Keep their dependency on the declaration
+// until the module loader has resolved the use edges.
+pub var GLOBAL_CONST_WORD_TYPE: [i64; 8192] = [0; 8192]
+pub var GLOBAL_CONST_PUBLIC: [i64; 8192] = [0; 8192]
+pub var GLOBAL_CONST_ALIAS_HASH: [i64; 8192] = [0; 8192]
+pub var GLOBAL_CONST_ALIAS_LOCAL_ONLY: [i64; 8192] = [0; 8192]
+pub var GLOBAL_CONST_ALIAS_PENDING: i64 = 0
+
+pub fn ast_record_global_const_name(name: Name, word_type: i64, is_pub: bool, alias_hash: i64, local_only: bool) with Mut, Div {
     if GLOBAL_CONST_NAME_COUNT < 8192 {
         GLOBAL_CONST_NAME_HASHES[GLOBAL_CONST_NAME_COUNT as usize] = ast_name_hash(name)
         GLOBAL_CONST_NAME_MODS[GLOBAL_CONST_NAME_COUNT as usize] = GLOBAL_VAR_INIT_CUR_MOD
+        GLOBAL_CONST_WORD_TYPE[GLOBAL_CONST_NAME_COUNT as usize] = word_type
+        GLOBAL_CONST_PUBLIC[GLOBAL_CONST_NAME_COUNT as usize] = if is_pub { 1 } else { 0 }
+        GLOBAL_CONST_ALIAS_HASH[GLOBAL_CONST_NAME_COUNT as usize] = alias_hash
+        GLOBAL_CONST_ALIAS_LOCAL_ONLY[GLOBAL_CONST_NAME_COUNT as usize] = if local_only { 1 } else { 0 }
+        if alias_hash != 0 { GLOBAL_CONST_ALIAS_PENDING = GLOBAL_CONST_ALIAS_PENDING + 1 }
         GLOBAL_CONST_NAME_COUNT = GLOBAL_CONST_NAME_COUNT + 1
+    }
+}
+
+// Return a unique accessible declaration, including declarations whose values
+// are still pending. An unresolved or ambiguous import cannot donate a word.
+fn ast_const_alias_source(owner: i64) -> i64 with Div {
+    let h = GLOBAL_CONST_ALIAS_HASH[owner as usize]
+    let from = GLOBAL_CONST_NAME_MODS[owner as usize]
+    var found = 0 - 1
+    var i = 0
+    while i < GLOBAL_CONST_NAME_COUNT {
+        if GLOBAL_CONST_NAME_HASHES[i as usize] == h {
+            let m = GLOBAL_CONST_NAME_MODS[i as usize]
+            if m == from { return i }
+            if GLOBAL_CONST_ALIAS_LOCAL_ONLY[owner as usize] == 0 && GLOBAL_CONST_PUBLIC[i as usize] == 1 && ast_type_reaches(from, m, h, false, 0) {
+                if found >= 0 && GLOBAL_CONST_NAME_MODS[found as usize] != m { return 0 - 1 }
+                found = i
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+pub fn ast_resolve_imported_const_aliases() with Mut, Div {
+    if GLOBAL_CONST_ALIAS_PENDING == 0 || AST_TYPE_REACH_READY == 0 { return }
+    var progress = true
+    while progress && GLOBAL_CONST_ALIAS_PENDING > 0 {
+        progress = false
+        var i = 0
+        while i < GLOBAL_CONST_NAME_COUNT {
+            if GLOBAL_CONST_ALIAS_HASH[i as usize] != 0 {
+                let src = ast_const_alias_source(i)
+                if src >= 0 && GLOBAL_CONST_WORD_TYPE[src as usize] > 0
+                    && (GLOBAL_CONST_WORD_TYPE[i as usize] == 0 - 1 || GLOBAL_CONST_WORD_TYPE[src as usize] == GLOBAL_CONST_WORD_TYPE[i as usize])
+                    && GLOBAL_CONST_ALIAS_HASH[src as usize] == 0 {
+                    var slot = 0
+                    while slot < GLOBAL_VAR_INIT_COUNT {
+                        if GLOBAL_VAR_INIT_HASHES[slot as usize] == GLOBAL_CONST_NAME_HASHES[src as usize]
+                            && GLOBAL_VAR_INIT_MODS[slot as usize] == GLOBAL_CONST_NAME_MODS[src as usize] {
+                            if GLOBAL_VAR_INIT_COUNT >= 8192 { return }
+                            let dst = GLOBAL_VAR_INIT_COUNT as usize
+                            GLOBAL_VAR_INIT_HASHES[dst] = GLOBAL_CONST_NAME_HASHES[i as usize]
+                            GLOBAL_VAR_INIT_VALUES[dst] = GLOBAL_VAR_INIT_VALUES[slot as usize]
+                            GLOBAL_VAR_INIT_MODS[dst] = GLOBAL_CONST_NAME_MODS[i as usize]
+                            GLOBAL_VAR_INIT_PUBS[dst] = GLOBAL_CONST_PUBLIC[i as usize]
+                            GLOBAL_VAR_INIT_COUNT = GLOBAL_VAR_INIT_COUNT + 1
+                            GLOBAL_CONST_WORD_TYPE[i as usize] = GLOBAL_CONST_WORD_TYPE[src as usize]
+                            GLOBAL_CONST_ALIAS_HASH[i as usize] = 0
+                            GLOBAL_CONST_ALIAS_PENDING = GLOBAL_CONST_ALIAS_PENDING - 1
+                            progress = true
+                            break
+                        }
+                        slot = slot + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
     }
 }
 
@@ -2655,6 +2739,7 @@ pub fn ast_reset_global_var_inits() with Mut {
     GLOBAL_DEFERRED_INIT_COUNT = 0
     GLOBAL_DEFERRED_INIT_OVERFLOW = 0
     GLOBAL_CONST_NAME_COUNT = 0
+    GLOBAL_CONST_ALIAS_PENDING = 0
     GLOBAL_EXACT_F64_COUNT = 0
     AST_USER_TYPE_NAME_COUNT = 0
     AST_IMPORTED_NAME_COUNT = 0

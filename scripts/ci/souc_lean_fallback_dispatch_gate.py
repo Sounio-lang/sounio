@@ -3,54 +3,8 @@
 # public verbs honestly: preserve the caller's source bytes, produce the
 # artifact that was asked for, and refuse the ones lean_single cannot produce.
 #
-# WHY.
-#
-# bin/souc's default engine is Madaros; when no Madaros ELF resolves it falls
-# back to the legacy lean_single ELF, and SOUNIO_SOUC_ENGINE=lean_single forces
-# the same engine. lean_single speaks a raw `SRC OUT` CLI and emits a native
-# x86-64 ELF only. Two dispatch defects lived in those paths:
-#
-#   1. The fallback exec'd the raw ELF with the verb arguments UNTRANSLATED, so
-#      `souc run prog.sio` compiled a source literally named `run` and wrote the
-#      output ELF over prog.sio when such a file existed in the working
-#      directory — exit 0, the caller's source replaced by a binary (PR #3400).
-#   2. The compile|build translation parsed only `-o` and silently dropped every
-#      other option, so `souc build prog.sio --backend gpu -o OUT` exited 0 with
-#      a NATIVE ELF under OUT where the public `souc --help` contract promises a
-#      GPU (PTX) artifact — the wrong artifact type reporting success (PR #3400
-#      review handoff, 2026-11-01).
-#   3. The same loop's `*) shift` arm also dropped `--target`/`--target=...`
-#      and the short `-t` alias, so `souc build prog.sio --target wasm32 -o
-#      OUT` (a docs/FAQ.md form) or the FPGA flow's `souc compile ... -t
-#      fpga-u250 -o OUT.cpp` exited 0 with a native ELF under OUT (PR #3400
-#      review, 2026-11-02).
-#      lean_single's raw CLI accepts even bogus targets and still emits a
-#      native ELF, so the wrapper refuses every target except the native
-#      x86_64-linux it actually produces — it does NOT pass selectors through.
-#
-# Both defects are silent successes: nothing complained, and the measurement or
-# the filesystem then told a lie. This gate exists because no committed test
-# exercised the AUTOMATIC fallback at all — every existing gate either forces
-# the engine or pins SOUNIO_TEST_SOUC_BIN — so a regression here merged green.
-#
-# HOW. The automatic fallback is driven in a Madaros-less sandbox: a throwaway
-# tree holding only bin/souc and the committed lean_single ELF, so no Madaros
-# override, host build or committed prebuilt can resolve and the fallback is
-# the only path left. Each verb is exercised from a working directory that
-# contains an adversarial decoy file named after the verb (`run`, `check`,
-# `compile`, `build`): the dispatch must translate the verb, not mistake it for
-# a source path. Source and decoy bytes are hashed before and after; the
-# compiled artifact must exist, carry the ELF magic, and run.
-#
-# Both directions are driven, as in compiler_override_fail_closed_gate.sh: the
-# refusals must fire (non-native backends, --gpu-target, a missing --backend
-# value — and no output file may be written), and the honest configurations
-# (no backend, --backend native, run/check/compile/build, the default Madaros
-# path) must still work — a guard that rejects everything would pass a
-# one-sided test.
-#
-# Exit 0 only when every case behaves as stated; the failure lines name the
-# case, the expectation and what was observed.
+# Without the modular compiler, default verbs must fail without touching the
+# source. Explicit legacy invocations retain the raw seed's native-only ABI.
 import hashlib
 import os
 import shutil
@@ -218,34 +172,36 @@ def main():
         shutil.copy2(SOUC, fake_souc)
         shutil.copy2(LEAN, os.path.join(fake_bin, "souc-lean-single-x86_64"))
 
-        print("[fallback-dispatch] automatic fallback, adversarial cwd:")
-        for verb in ("run", "check", "compile", "build"):
-            verb_case("fallback", fake_souc, work, f"auto-{verb}", verb)
-
-        print("[fallback-dispatch] automatic fallback, backend honesty:")
-        refusal_case("fallback", fake_souc, work, "backend-gpu", ["build", "prog.sio", "--backend", "gpu", "-o", "gpu.ptx"], "gpu.ptx", "--backend gpu")
-        refusal_case("fallback", fake_souc, work, "backend-equals-gpu", ["build", "prog.sio", "--backend=gpu", "-o", "gpu.ptx"], "gpu.ptx", "--backend gpu")
-        refusal_case("fallback", fake_souc, work, "backend-llvm", ["compile", "prog.sio", "--backend", "llvm", "-o", "x.out"], "x.out", "--backend llvm")
-        refusal_case("fallback", fake_souc, work, "gpu-target", ["build", "prog.sio", "--gpu-target", "dgx-sm121", "-o", "g.ptx"], "g.ptx", "--gpu-target")
-        refusal_case("fallback", fake_souc, work, "backend-missing-value", ["build", "prog.sio", "--backend"], "prog.sio.x", "--backend")
-        refusal_case("fallback", fake_souc, work, "target-wasm32", ["build", "prog.sio", "--target", "wasm32", "-o", "out.wasm"], "out.wasm", "--target wasm32")
-        refusal_case("fallback", fake_souc, work, "target-equals-aarch64", ["build", "prog.sio", "--target=aarch64-linux", "-o", "a64.elf"], "a64.elf", "--target aarch64-linux")
-        refusal_case("fallback", fake_souc, work, "target-missing-value", ["build", "prog.sio", "--target"], "prog.sio.x", "--target")
-        refusal_case("fallback", fake_souc, work, "target-short-fpga", ["build", "prog.sio", "-t", "fpga-u250", "-o", "san.cpp"], "san.cpp", "--target fpga-u250")
-        acceptance_case("fallback", fake_souc, work, "backend-native", ["--backend", "native"])
-        acceptance_case("fallback", fake_souc, work, "backend-native-equals", ["--backend=native"])
-        acceptance_case("fallback", fake_souc, work, "target-native", ["--target", "x86_64-linux"])
-        acceptance_case("fallback", fake_souc, work, "target-native-equals", ["--target=x86_64-linux"])
-        acceptance_case("fallback", fake_souc, work, "target-native-short", ["-t", "x86_64-linux"])
-
-        print("[fallback-dispatch] forced legacy engine:")
         forced = {"SOUNIO_SOUC_ENGINE": "lean_single"}
-        verb_case("forced", fake_souc, work, "forced-run", "run", forced)
-        verb_case("forced", fake_souc, work, "forced-build", "build", forced)
-        refusal_case("forced", fake_souc, work, "forced-backend-gpu", ["build", "prog.sio", "--backend", "gpu", "-o", "gpu.ptx"], "gpu.ptx", "--backend gpu", forced)
-        refusal_case("forced", fake_souc, work, "forced-target-hls", ["build", "prog.sio", "--target", "hls", "-o", "out.cpp"], "out.cpp", "--target hls", forced)
-        acceptance_case("forced", fake_souc, work, "forced-backend-native", ["--backend", "native"], forced)
-        acceptance_case("forced", fake_souc, work, "forced-target-native", ["--target", "x86_64-linux"], forced)
+        for verb in ("run", "check", "compile", "build"):
+            case_dir = os.path.join(work, f"absent-{verb}")
+            os.makedirs(case_dir)
+            src = os.path.join(case_dir, "prog.sio")
+            write(src, FIXTURE)
+            original = sha256(src)
+            args = [verb, "prog.sio"]
+            if verb in ("compile", "build"):
+                args.extend(["-o", "out.elf"])
+            rc, stdout, stderr = run_invoke(fake_souc, args, case_dir)
+            record(f"missing compiler: {verb}", rc == 127 and "Madaros raw ELF not found" in stderr, stderr)
+            record(f"missing compiler: {verb} preserved source", sha256(src) == original, src)
+            record(f"missing compiler: {verb} produced no artifact", os.listdir(case_dir) == ["prog.sio"], case_dir)
+            verb_case("forced", fake_souc, work, f"forced-{verb}", verb, forced)
+
+        refusal_case("forced", fake_souc, work, "backend-gpu", ["build", "prog.sio", "--backend", "gpu", "-o", "gpu.ptx"], "gpu.ptx", "--backend gpu", forced)
+        refusal_case("forced", fake_souc, work, "backend-equals-gpu", ["build", "prog.sio", "--backend=gpu", "-o", "gpu.ptx"], "gpu.ptx", "--backend gpu", forced)
+        refusal_case("forced", fake_souc, work, "backend-llvm", ["compile", "prog.sio", "--backend", "llvm", "-o", "x.out"], "x.out", "--backend llvm", forced)
+        refusal_case("forced", fake_souc, work, "gpu-target", ["build", "prog.sio", "--gpu-target", "dgx-sm121", "-o", "g.ptx"], "g.ptx", "--gpu-target", forced)
+        refusal_case("forced", fake_souc, work, "backend-missing-value", ["build", "prog.sio", "--backend"], "prog.sio.x", "--backend", forced)
+        refusal_case("forced", fake_souc, work, "target-wasm32", ["build", "prog.sio", "--target", "wasm32", "-o", "out.wasm"], "out.wasm", "--target wasm32", forced)
+        refusal_case("forced", fake_souc, work, "target-equals-aarch64", ["build", "prog.sio", "--target=aarch64-linux", "-o", "a64.elf"], "a64.elf", "--target aarch64-linux", forced)
+        refusal_case("forced", fake_souc, work, "target-missing-value", ["build", "prog.sio", "--target"], "prog.sio.x", "--target", forced)
+        refusal_case("forced", fake_souc, work, "target-short-fpga", ["build", "prog.sio", "-t", "fpga-u250", "-o", "san.cpp"], "san.cpp", "--target fpga-u250", forced)
+        acceptance_case("forced", fake_souc, work, "backend-native", ["--backend", "native"], forced)
+        acceptance_case("forced", fake_souc, work, "backend-native-equals", ["--backend=native"], forced)
+        acceptance_case("forced", fake_souc, work, "target-native", ["--target", "x86_64-linux"], forced)
+        acceptance_case("forced", fake_souc, work, "target-native-equals", ["--target=x86_64-linux"], forced)
+        acceptance_case("forced", fake_souc, work, "target-native-short", ["-t", "x86_64-linux"], forced)
 
     # The default Madaros path must be untouched by the lean-side refusal.
     print("[fallback-dispatch] default Madaros path unaffected:")

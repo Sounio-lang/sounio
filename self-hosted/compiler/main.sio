@@ -54,7 +54,7 @@ use module_frontend::{module_frontend_identity_pass}
 use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_multimodule_ir_into, load_multimodule_ir_fn_count_traced, load_multimodule_ir_probe_summary, load_multimodule_ir_probe_summary_traced, empty_load_multimodule_ir_trace, module_frontend_compile_imported_to_file, module_frontend_compile_imported_to_file_for_target}
 use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList}
 use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into}
-use check::check::{checker_swap_darwin_math}
+use check::check::{checker_swap_native_libm}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
 use claim_executor::{claim_executor_verify}
@@ -1366,7 +1366,7 @@ fn compiler_mode_source_arg(args: ArgList, flag_index: i64, mode_name: string) -
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" {
+        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             return arg
@@ -2109,7 +2109,14 @@ fn run_check_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Allo
     if !compiler_preflight_source_input(source_path) {
         panic("check failed")
     }
-    if compiler_visibility_preflight(source_path) {
+    let requested = compiler_mode_option_string(args, "-t", "--target", "native")
+    let explicit = requested != "native" && requested != "native-auto"
+    let target = native_resolve_target(requested, "auto", explicit)
+    if explicit && target.fallback_reason == "invalid_target" { panic("check failed: unknown target") }
+    let prev = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let ok = compiler_visibility_preflight(source_path)
+    let _restore = checker_swap_native_libm(prev)
+    if ok {
         // Self-falsifying compiler rung: check mode has no codegen, so claim
         // gates run here in place of it when --verify-claims is passed.
         if compiler_mode_has_flag(args, "--verify-claims") {
@@ -3135,6 +3142,31 @@ fn native_v2_run_elf_and_exit(path: string, args: ArgList, flag_index: i64, maco
 // Keep this on load_multimodule_ir_traced, the same front-half exercised by
 // --probe-load-ir-trace. The older boxed single-module bridge is fragile in
 // native-built Madaros before the first crash marker on trivial programs.
+fn compiler_build_native_target(source_path: string, out_path: string, optimize: bool, requested_target: string, explicit_target: bool, verify_claims: bool) -> i32 with IO, Mut, Panic, Div, Alloc {
+    let preflight_target = native_resolve_target(requested_target, "auto", explicit_target)
+    let previous_math = checker_swap_native_libm((preflight_target.arch_id == ARCH_AARCH64() && preflight_target.os_id == OS_MACOS()) || (preflight_target.arch_id == ARCH_X86_64() && preflight_target.os_id == OS_LINUX()))
+    if !compiler_preflight_source_input(source_path) {
+        panic("native-v2-compile failed: source not readable")
+    }
+    if !compiler_visibility_preflight(source_path) {
+        panic("native-v2-compile failed: visibility preflight")
+    }
+    // Self-falsifying compiler rung: after type-check (preflights above),
+    // before codegen — execute claim gates when --verify-claims is passed.
+    if verify_claims {
+        let claim_fail_count = claim_executor_verify(source_path)
+        if claim_fail_count != 0 {
+            panic("native-v2-compile aborted: verify-claims gate failure")
+        }
+    }
+    // The boxed compile-to-file route is SRET-safe for both imported and
+    // single-module programs. MultiModuleIrResult.module is now Box<IrModule>
+    // (no densify at the legacy load API); prefer this file route for large IR.
+    let rc = module_frontend_compile_imported_to_file_for_target(source_path, out_path, optimize, requested_target, explicit_target)
+    let _restored_math = checker_swap_native_libm(previous_math)
+    rc
+}
+
 fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     let execute_after_compile = arg_list_get(args, flag_index) == "run"
     let source_path = compiler_mode_source_arg(args, flag_index, "--native-v2-compile")
@@ -3158,28 +3190,8 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
         return
     }
     let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
-    let preflight_target = native_resolve_target(requested_target, "auto", explicit_target)
-    let previous_math = checker_swap_darwin_math(preflight_target.arch_id == ARCH_AARCH64() && preflight_target.os_id == OS_MACOS())
-    if !compiler_preflight_source_input(source_path) {
-        panic("native-v2-compile failed: source not readable")
-    }
-    if !compiler_visibility_preflight(source_path) {
-        panic("native-v2-compile failed: visibility preflight")
-    }
-    // Self-falsifying compiler rung: after type-check (preflights above),
-    // before codegen — execute claim gates when --verify-claims is passed.
-    if compiler_mode_has_flag(args, "--verify-claims") {
-        let claim_fail_count = claim_executor_verify(source_path)
-        if claim_fail_count != 0 {
-            panic("native-v2-compile aborted: verify-claims gate failure")
-        }
-    }
-    // The boxed compile-to-file route is SRET-safe for both imported and
-    // single-module programs. MultiModuleIrResult.module is now Box<IrModule>
-    // (no densify at the legacy load API); prefer this file route for large IR.
     let optimize = compiler_mode_has_flag(args, "-O") || compiler_mode_has_flag(args, "--optimize")
-    let rc = module_frontend_compile_imported_to_file_for_target(source_path, out_path, optimize, requested_target, explicit_target)
-    let _restored_math = checker_swap_darwin_math(previous_math)
+    let rc = compiler_build_native_target(source_path, out_path, optimize, requested_target, explicit_target, compiler_mode_has_flag(args, "--verify-claims"))
     if rc != 0 {
         print("native_v2_compile: front-half/backend failed rc=")
         print_int(rc as i64)
@@ -3225,14 +3237,8 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
         return false
     }
 
-    let early_frontend_preflight = preflight_multimodule_frontend(opts.input_file)
-    let early_preflight_parse_errors = parser_last_error_count()
-    if !early_frontend_preflight.ok || early_preflight_parse_errors > 0 {
-        return false
-    }
-
     let output_file: string = opts.output_file
-    let bridge_exit = module_frontend_compile_imported_to_file(opts.input_file, output_file, opts.optimize)
+    let bridge_exit = compiler_build_native_target(opts.input_file, output_file, opts.optimize, opts.target, false, false)
     if bridge_exit != 0 {
         print("Compilation failed!\n\nErrors:\n  error: native-v2 bridge compilation failed\n")
         panic("compile failed")
@@ -5205,6 +5211,16 @@ fn compile_emit_manifest_json_from_source(path: string) -> CompileResult with IO
 // ============================================================================
 
 fn compile(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, Alloc {
+    // The positional compiler runs both the module-closure preflight and a
+    // single-module preflight before lowering. Both must see the same target.
+    let target = native_resolve_target(opts.target, "auto", opts.target != "" && opts.target != "native" && opts.target != "native-auto")
+    let prev = checker_swap_native_libm((target.arch_id == ARCH_AARCH64() && target.os_id == OS_MACOS()) || (target.arch_id == ARCH_X86_64() && target.os_id == OS_LINUX()))
+    let result = compile_with_target_options(opts)
+    let _restore = checker_swap_native_libm(prev)
+    result
+}
+
+fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, Alloc {
     if !file_exists(opts.input_file) {
         var file_errors = compile_errors_new()
         file_errors = compile_errors_push(file_errors, compile_format_error_at(opts.input_file, 0, 0, "could not read input file"))

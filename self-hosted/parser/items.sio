@@ -4,7 +4,7 @@
 
 use parser::ast::*
 use lexer::token::*
-use parser::parser::{parser_report_owl, parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, pt_read_int_value, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
+use parser::parser::{parser_report_expected_item, parser_report_owl, parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, pt_read_int_value, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
 use parser::types::*
 use parser::exprs::*
 use parser::stmts::*
@@ -1452,6 +1452,33 @@ fn items_defer_global_array_init(name: Name, init: Box<Expr>) -> bool with Mut, 
 // recorded as a string, nor deferred to `main`'s entry: the global would start
 // zero-filled whatever its initializer says. The caller records that for E309.
 // Before, `var A: [i64; 3] = [impure(), 20, 30]` silently held 0 0 0.
+fn items_const_word_type(ty: &Option<Box<TypeExpr>>, init: &Expr) -> i64 with Mut, Div, Panic {
+    match *ty {
+        Some(t) => {
+            if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return 0 }
+            let n = ast_path_prefix_name((*t).path, 0)
+            if name_eq_lit(n, "i8") || name_eq_lit(n, "i16") || name_eq_lit(n, "i32") || name_eq_lit(n, "i64")
+                || name_eq_lit(n, "u8") || name_eq_lit(n, "u16") || name_eq_lit(n, "u32") || name_eq_lit(n, "u64")
+                || name_eq_lit(n, "isize") || name_eq_lit(n, "usize") || name_eq_lit(n, "bool") || name_eq_lit(n, "f64") {
+                return ast_name_hash(n)
+            }
+        }
+        None => {
+            if (*init).kind == ExprKind::ExprIdent && !name_eq_lit((*init).name, "None") { return 0 - 1 }
+            if (*init).kind == ExprKind::ExprIntLit { return ast_name_hash(make_name("i64")) }
+            if ast_expr_is_float_literal_shape(init) { return ast_name_hash(make_name("f64")) }
+            if (*init).kind == ExprKind::ExprBoolTrue || (*init).kind == ExprKind::ExprBoolFalse { return ast_name_hash(make_name("bool")) }
+            if (*init).kind == ExprKind::ExprUnary && (*init).un_op == UnaryOp::OpNeg {
+                match (*init).left {
+                    Some(inner) => { if (*inner).kind == ExprKind::ExprIntLit { return ast_name_hash(make_name("i64")) } }
+                    None => {}
+                }
+            }
+        }
+    }
+    0
+}
+
 fn items_record_global_init_or_defer(name: Name, init: Box<Expr>, deferrable: bool) -> bool with Mut, Panic, Div, Alloc {
     if (*init).kind == ExprKind::ExprStringLit {
         items_record_global_int_init(name, &(*init))
@@ -1735,7 +1762,8 @@ impl Parser {
         if parser_peek(p) == TokenKind::Const && parser_peek_ahead(p, 1) == TokenKind::Fn {
             p = p.advance()
         }
-        if parser_peek(p) == TokenKind::Async && parser_peek_ahead(p, 1) == TokenKind::Fn {
+        let is_async = parser_peek(p) == TokenKind::Async && parser_peek_ahead(p, 1) == TokenKind::Fn
+        if is_async {
             p = p.advance()
         }
 
@@ -1785,7 +1813,7 @@ impl Parser {
         } else if is_claim_decl {
             parse_claim_item(p, visibility)
         } else if item_kind == TokenKind::Fn {
-            p.parse_fn_item(visibility, is_kernel)
+            p.parse_fn_item(visibility, is_kernel, is_async)
         } else if item_kind == TokenKind::Struct {
             p.parse_struct_item(is_linear, is_affine, visibility)
         } else if item_kind == TokenKind::Enum {
@@ -1836,7 +1864,7 @@ impl Parser {
             p.parse_unit_item(visibility)
         } else if item_kind == TokenKind::Effect {
             p.parse_effect_item(visibility)
-        } else if item_kind == TokenKind::Session {
+        } else if parser_at_kw(p, TokenKind::Session) {
             p.parse_session_item(visibility)
         } else if item_kind == TokenKind::Trait {
             p.parse_trait_item(visibility)
@@ -1855,6 +1883,8 @@ impl Parser {
             let span = p.current_span()
             p.had_error = true
             p.error_count = p.error_count + 1
+            let rust_attribute = item_kind == TokenKind::Hash && parser_peek_ahead(p, 1) == TokenKind::LBracket
+            parser_report_expected_item(p.pos, p.error_count, rust_attribute)
             let pa = p.advance()
             let en = empty_name()
             let ep2 = empty_path()
@@ -2025,8 +2055,20 @@ impl Parser {
         let let_ovf = items_global_init_overflows(&(*init_let_box), &global_ty)
         let let_ovf_start = ITEMS_GINIT_OVF_START
         let let_ovf_end = ITEMS_GINIT_OVF_END
-        let let_dropped = items_record_global_init_or_defer(name, init_let_box, items_global_init_deferrable(&global_ty))
-        ast_record_global_const_name(name)
+        let word_type = items_const_word_type(&global_ty, &(*init_let_box))
+        var local_only = false
+        var alias_hash = 0
+        if word_type != 0 && GLOBAL_VAR_INIT_NEXT_MOD > 0 && (*init_let_box).kind == ExprKind::ExprIdent {
+            let rhs = (*init_let_box).name
+            local_only = ast_gvi_cur_module_defines(rhs)
+            if !local_only || ast_gvi_count_in(rhs, GLOBAL_VAR_INIT_CUR_MOD) == 0 {
+                alias_hash = ast_name_hash(rhs)
+            }
+        }
+        let let_dropped = if alias_hash != 0 { true } else {
+            items_record_global_init_or_defer(name, init_let_box, items_global_init_deferrable(&global_ty))
+        }
+        ast_record_global_const_name(name, word_type, visibility_to_bool(visibility), alias_hash, local_only)
         if parser_peek(p) == TokenKind::Semi {
             p = p.advance()
         }
@@ -2148,7 +2190,7 @@ impl Parser {
     // Function: fn name(params) -> RetType with Effects { body }
     // ============================================================
 
-    fn parse_fn_item(self, visibility: Visibility, is_kernel: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
+    fn parse_fn_item(self, visibility: Visibility, is_kernel: bool, is_async: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
         let pfi_k = self.peek()
         if pfi_k != TokenKind::Fn {
             // Recovery: consume one token so callers never stall.
@@ -2211,7 +2253,7 @@ impl Parser {
         // Return type
         let pair2 = p.parse_optional_return_type()
         p = pair2.0
-        let ret_ty = pair2.1
+        var ret_ty = pair2.1
         // Effects
         // p came from pair2.0 (SIZE_HINT type) — use parser_peek free fn
         var effects_opt: Option<Box<EffectList>> = None
@@ -2223,7 +2265,7 @@ impl Parser {
         // Body
         let pair4 = p.parse_block()
         p = pair4.0
-        let body = pair4.1
+        var body = pair4.1
         if parser_peek(p) == TokenKind::With {
             let pair5 = p.parse_effect_list()
             p = pair5.0
@@ -2243,6 +2285,23 @@ impl Parser {
             GLOBAL_VAR_INIT_CUR_PUB = 1
         } else {
             GLOBAL_VAR_INIT_CUR_PUB = 0
+        }
+        if is_async {
+            var block_expr = mk_expr(ExprKind::ExprBlock, span)
+            block_expr.block = Some(Box::new(body))
+            var thunk = mk_expr(ExprKind::ExprClosure, span)
+            thunk.closure_body = Some(Box::new(block_expr))
+            thunk.closure_return = ret_ty
+            thunk.closure_effects = effects_opt
+            let result = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None,
+                expr: Some(Box::new(thunk)), target: None, assign_op: AssignOp::AssignEq }
+            body = Block { stmts: Some(Box::new(StmtList { head: result, tail: None })), span: span }
+            var future_ty = dummy_type_expr()
+            future_ty.kind = TypeExprKind::TypeFn
+            future_ty.span = span
+            future_ty.inner = ret_ty
+            future_ty.effects = effects_opt
+            ret_ty = Some(Box::new(future_ty))
         }
         items_maybe_record_pure_fn_const(name, &params_opt, &effects_opt, &body)
         GLOBAL_VAR_INIT_CUR_PUB = 1
@@ -2722,7 +2781,7 @@ impl Parser {
                     // corrupted the call and SIGSEGV'd on every impl method; it built only
                     // because the type error is a non-fatal warning. Methods default private.
                     ITEMS_IN_IMPL = 1
-                    let pair2 = p.parse_fn_item(method_visibility, false)
+                    let pair2 = p.parse_fn_item(method_visibility, false, false)
                     ITEMS_IN_IMPL = 0
                     p = pair2.0
                     let method = pair2.1
@@ -4809,6 +4868,7 @@ impl Parser {
                     inner: Some(Box::new(rhs_ty)),
                     array_size: None,
                     effects: None,
+                    checked_float_payload: false,
                     knowledge_info: None,
                     refinement_info: None,
                 }
@@ -4880,6 +4940,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             },
@@ -4897,8 +4958,15 @@ impl Parser {
             }
 
             let step_start = p.current_span()
+            if step_count == 16 {
+                print("parse error: session protocol exceeds 16 steps\n")
+                p.had_error = true
+                p.error_count = p.error_count + 1
+                while !parser_at_eof(p) && parser_peek(p) != TokenKind::RBrace { p = p.advance() }
+                break
+            }
 
-            if parser_peek(p) == TokenKind::Send {
+            if parser_at_kw(p, TokenKind::Send) {
                 p = p.advance()  // skip 'send'
                 let ty_pair = p.parse_type()
                 p = ty_pair.0
@@ -4911,7 +4979,7 @@ impl Parser {
                     }
                     step_count = step_count + 1
                 }
-            } else if parser_peek(p) == TokenKind::Recv {
+            } else if parser_at_kw(p, TokenKind::Recv) {
                 p = p.advance()  // skip 'recv'
                 let ty_pair = p.parse_type()
                 p = ty_pair.0
@@ -4924,7 +4992,7 @@ impl Parser {
                     }
                     step_count = step_count + 1
                 }
-            } else if parser_peek(p) == TokenKind::Close {
+            } else if parser_at_kw(p, TokenKind::Close) {
                 p = p.advance()  // skip 'close'
                 if step_count < 16 {
                     steps[step_count as usize] = SessionStep {
@@ -4937,6 +5005,7 @@ impl Parser {
                             inner: None,
                             array_size: None,
                             effects: None,
+                            checked_float_payload: false,
                             knowledge_info: None,
                             refinement_info: None,
                         },
@@ -4945,7 +5014,9 @@ impl Parser {
                     step_count = step_count + 1
                 }
             } else {
-                // skip unknown token
+                print("parse error: expected send, recv or close in session protocol\n")
+                p.had_error = true
+                p.error_count = p.error_count + 1
                 p = p.advance()
             }
 
@@ -5151,7 +5222,7 @@ impl Parser {
                 return p.parse_extern_fn_item(visibility)
             }
         }
-        p.parse_fn_item(visibility, false)
+        p.parse_fn_item(visibility, false, false)
     }
 
 }
@@ -5921,6 +5992,7 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
     pa = pa.expect(TokenKind::LBrace)
 
     // Parse body: op declarations and reassociate strategy
+    var basis_fields: Option<Box<FieldDefList>> = None
     var rev_ops: Option<Box<AlgebraOpDeclList>> = None
     // -1 = `reassociate:` OMITTED. The checker derives a fail-closed strategy from the
     // declared multiplication laws (collect_algebra_def); an omitted clause is NOT a claim of
@@ -5952,6 +6024,26 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
                 reassoc = 0  // free -- an EXPLICIT claim, distinct from the omitted -1
             }
             pa = pa.advance()  // consume strategy name
+        } else if name_eq_lit(entry_name, "basis") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            var scalar = dummy_type_expr()
+            match over_ty {
+                Some(t) => { scalar = *t }
+                None => {
+                    let n = make_name("i64")
+                    scalar.kind = TypeExprKind::TypeNamed
+                    scalar.path = AstPath { segments: StringList { head_buf: n.buf, head_len: n.len, tail: None }, seg_count: 1 }
+                }
+            }
+            var more = true
+            while more {
+                let field = FieldDef { name: pa.current_name(), ty: scalar, is_pub: true, span: pa.current_span() }
+                pa = pa.expect_ident()
+                basis_fields = Some(Box::new(FieldDefList { head: field, tail: basis_fields }))
+                more = parser_peek(pa) == TokenKind::Comma
+                if more { pa = pa.advance() }
+            }
         } else {
             // Parse op declaration (add: ..., mul: ...)
             let op_pair = parse_algebra_op_decl(pa)
@@ -5974,13 +6066,23 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
         span: span,
     }
 
+    var layout: Option<Box<StructDef>> = None
+    var kind = ItemKind::ItemAlgebra
+    match basis_fields {
+        Some(fields) => {
+            layout = Some(Box::new(StructDef { name: name, type_params: None,
+                fields: reverse_field_def_list_opt(Some(fields)), is_linear: false, is_affine: false, span: span }))
+            kind = ItemKind::ItemStruct
+        }
+        None => {}
+    }
     (pa, Item {
-        kind: ItemKind::ItemAlgebra,
+        kind: kind,
         span: span,
         visibility: visibility,
         name: name,
         fn_def: None,
-        struct_def: None,
+        struct_def: layout,
         enum_def: None,
         impl_def: None,
         type_alias_ty: None,
@@ -6031,6 +6133,7 @@ fn parse_study_item(p: Parser, visibility: Visibility) -> (Parser, Item) with Mu
     var n_hypotheses: i64 = 0
     var outcomes: [StudyOutcome; 16] = [empty_study_outcome(); 16]
     var n_outcomes: i64 = 0
+    var functions_rev: Option<Box<ItemList>> = None
 
     while pa.peek() != TokenKind::RBrace && pa.peek() != TokenKind::Eof {
         while pa.peek() == TokenKind::Semi || pa.peek() == TokenKind::Newline {
@@ -6044,8 +6147,22 @@ fn parse_study_item(p: Parser, visibility: Visibility) -> (Parser, Item) with Mu
 
         if parser_peek(pa) == TokenKind::Fn {
             // visibility param is a Visibility struct, not a bool (see parse_impl_item).
-            let fn_pair = pa.parse_fn_item(visibility_private(), false)
+            let fn_pair = pa.parse_fn_item(visibility_private(), false, false)
             pa = fn_pair.0
+            var item = fn_pair.1
+            match item.fn_def {
+                Some(fd) => {
+                    var effect = EffectRef { name_buf: [0; 64], name_len: 10, payload: 0, has_payload: false }
+                    let hyp = make_name("Hypothesis")
+                    var i: i64 = 0
+                    while i < hyp.len { effect.name_buf[i as usize] = hyp.buf[i as usize]; i = i + 1 }
+                    var def = *fd
+                    def.effects = Some(Box::new(EffectList { head: effect, tail: def.effects }))
+                    item.fn_def = Some(Box::new(def))
+                    functions_rev = Some(Box::new(ItemList { head: item, tail: functions_rev }))
+                }
+                None => {}
+            }
         } else if entry_name.len == 10 && entry_name.buf[0] == 104 as i8 && entry_name.buf[9] == 115 as i8 {
             let hyp_pair = parse_study_hypothesis(pa)
             pa = hyp_pair.0
@@ -6193,6 +6310,7 @@ fn parse_study_item(p: Parser, visibility: Visibility) -> (Parser, Item) with Mu
     let span = pa.span_from(start)
 
     let sdef = StudyDef {
+        functions_rev: functions_rev,
         name: name,
         title: title,
         registration: registration,
