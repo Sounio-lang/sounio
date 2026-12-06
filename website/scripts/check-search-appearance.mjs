@@ -437,7 +437,7 @@ function uncertaintyAppearanceErrors(route, html, blocks, page) {
     'tests/run-pass/gum_correlated.sio',
     'tests/run-pass/madaros_gum_correlate_negative_rho.sio',
     'tests/run-pass/madaros_gum_correlate_is_per_function.sio',
-    'tests/compile-fail/correlate_rho_must_be_literal.sio',
+    'tests/run-pass/correlate_rho_from_measurements.sio',
     'docs/compiler/KNOWN_LIMITATIONS.md',
   ]) {
     if (!html.includes(rel)) found.push(`${route}: missing source path ${rel}`);
