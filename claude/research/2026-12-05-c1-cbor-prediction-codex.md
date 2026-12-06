@@ -63,3 +63,25 @@ any Sounio or C++23 harness code.
 - **Anomaly protocol**: Any mismatch will be logged immediately with the
   complete input, both harness outputs, and the Perl baseline output before
   deciding which component is wrong.
+
+## Integrated-source replay · 2026-12-06
+
+Main merge commit (PR #3850): `0b5b0aa9f633f2894251bd44812c88366fee35f0`
+(file commit `615a203ba558b42a74ea00377e99288fedf79232`). Recorded before
+submitting the replay Slurm job.
+
+Source comparison (`0b5b0aa9` vs `1ab32877`):
+- `stdlib/crypto/cbor.sio`: byte-identical (`80e571b2676933b80e1212baacaa52b56ef2adcbde67bc18d393edeceb084c2f`).
+- `tools/cbor_c1/cbor_twin.cpp`: byte-identical (`dd846d7b499dcea54df653e6da9bda4dafa48e7adbb864e25f2617e639649d86`).
+- `tools/cbor_c1/sounio_cbor_cli.sio`: NOT byte-identical (`1ab32877` `c48099f7ac481613da53791c355a596e020cbe6f052843b13270c229c412b6dd` vs `0b5b0aa9` `8df4ada85971590528e44ba9d5fd536067547ae858c5e7dea3d7a2892adc48c4`, inline struct-literal global initializers).
+
+Predictions:
+- **R1**: Both harnesses (`tools/c1-cbor/harness.sio` compiled by Madaros, and
+  `tools/c1-cbor/harness_twin.cpp` compiled statically with GCC 14.2.0) will
+  produce byte-identical `results.tsv` files on the A2 corpus using job-34804
+  `codex-sio` + `codex-cpp` and `0b5b0aa9`-built `agy-sio` + `agy-cpp`.
+- **R2**: Both `results.tsv` files will equal job `35572`'s `results.tsv`
+  (`bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`) byte for
+  byte: 2,063 distinct strict inputs, 895 accepted by all four, 1,168 refused
+  by all four, 0 disagreements, 444/444 protocol fields, and 31/31
+  `Sig_structure` triples.
