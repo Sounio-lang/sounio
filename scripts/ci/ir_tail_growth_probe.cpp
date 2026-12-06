@@ -102,7 +102,7 @@ fn main() -> i64 with IO, Mut, Panic, Div {
         while(std::getline(decls,line))
             if(line.starts_with("var A64M_CODE:") || line.starts_with("var A64M_LEN:") ||
                line.starts_with("var A64M_BSS:") || line.starts_with("var A64M_ERROR:")) addr<<line<<'\n';
-        for(auto marker:{"fn a64m_byte(","fn a64m_word(","fn a64m_data_addr("}) addr<<block(b,marker);
+        for(auto marker:{"fn a64m_byte(","fn a64m_word(","fn a64m_vm_addr(","fn a64m_data_addr("}) addr<<block(b,marker);
         addr<<"fn main() -> i64 with IO, Mut, Panic, Div {\n";
         constexpr std::int64_t limit=6442450944LL-4429185024LL-32768;
         int code=30;
