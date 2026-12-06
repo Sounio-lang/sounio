@@ -1,0 +1,1 @@
+Refresh the committed lean_single seed `bin/souc-lean-single-x86_64` to the fixed point of the aarch64 chain-store source (ADR-031 R3): g1 = g2 = g3, sha256 `a2bb8118b82b86d9cf785de67f34471561eb1ec165401cb281c008e23a5c4922`.

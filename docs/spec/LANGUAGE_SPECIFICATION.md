@@ -217,6 +217,11 @@ runtime interpretation have distinct obligations. The
 [effects chapter](2026-10/03-effects-handlers-and-concurrency.md) describes
 the implemented vocabulary, representation, call/subtyping and mutation
 rules, handler reachability, and concurrency interfaces.
+In the lean_single compiler, assigning a frame-local scalar, struct field, or
+array element needs no `Mut`. Stores through a reference, raw pointer, or
+unsized array view, stores to globals, and stores in closure bodies require
+`Mut`. Rebinding a local reference only changes its frame slot. See the
+[local mutation witness](../../tests/run-pass/local_var_mutation_needs_no_mut_issue_2834.sio).
 
 ## 8. Ownership and Borrowing
 

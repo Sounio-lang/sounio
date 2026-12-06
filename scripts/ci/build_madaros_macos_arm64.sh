@@ -38,9 +38,23 @@ chmod +x "$BUILD_DIR/stack-probe"
 codesign -s - -f "$BUILD_DIR/stack-probe"
 "$BUILD_DIR/stack-probe" >"$BUILD_DIR/stack.stdout.log"
 test "$(<"$BUILD_DIR/stack.stdout.log")" = 20000
+# Exercise the effect checker's nested pointer store with the exact ARM64 seed.
+"$SEED_BIN" tests/run-pass/nested_pointer_field_store.sio "$BUILD_DIR/store-probe" --target aarch64-macos >"$BUILD_DIR/store-build.log" 2>&1
+chmod +x "$BUILD_DIR/store-probe"
+codesign -s - -f "$BUILD_DIR/store-probe"
+"$BUILD_DIR/store-probe"
+for form in direct explicit root; do
+    fixture="tests/compile-fail/shared_ref_nested_store_$form.sio"
+    if "$SEED_BIN" "$fixture" "$BUILD_DIR/rejected-$form" --target aarch64-macos >"$BUILD_DIR/rejected-$form.log" 2>&1; then
+        echo "ARM64 bootstrap accepted $fixture" >&2
+        exit 1
+    fi
+    grep -Fq "error[E267]" "$BUILD_DIR/rejected-$form.log"
+done
 node "$ROOT_DIR/scripts/ci/source_marker_index_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
 node "$ROOT_DIR/scripts/ci/function_lookup_index_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
 node "$ROOT_DIR/scripts/ci/epistemic_pass_profile_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
+node "$ROOT_DIR/scripts/ci/epistemic_phase_b_lookup_contract.mjs" "$ROOT_DIR" --compiler "$SEED_BIN"
 if [[ -n "${SOUNIO_MACOS_NATIVE_CACHE_RESTORE:-}" ]]; then
     node "$ROOT_DIR/scripts/ci/macos_native_cache.mjs" restore "$ROOT_DIR" "$SEED_BIN" "$SOUNIO_MACOS_NATIVE_CACHE_RESTORE" "$BUILD_DIR/madaros" >"$BUILD_DIR/build.log" 2>&1
     cat "$BUILD_DIR/build.log"

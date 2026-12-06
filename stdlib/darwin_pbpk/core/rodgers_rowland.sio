@@ -5,8 +5,9 @@
 // Rodgers-Rowland (2006) mechanistic tissue:plasma partition coefficient
 // prediction for neutral compounds with GUM uncertainty propagation.
 //
-// Reference: Rodgers T & Rowland M (2006) J Pharm Sci 95(6):1238-1257,
-//            doi:10.1002/jps.20502.
+// Reference: Rodgers T & Rowland M (2006) J Pharm Sci 95(6):1238-1257 (doi:10.1002/jps.20502)
+// Erratum:   Rodgers T & Rowland M (2007) J Pharm Sci 96(11):3153-3154 (doi:10.1002/jps.20857)
+//            -- zwitterion equations only; does not affect this module's classes.
 //
 // SCOPE: Neutral compounds only (rapamycin is a neutral macrolide, pKa N/A).
 //
@@ -20,6 +21,114 @@
 //
 // For GUM budget purposes, the sensitivity structure from R-R is applied to
 // the literature Kp values (rapamycin.sio), consistent with JCGM 100:2008 §5.1.3.
+//
+// HOW FAR OUT OF DOMAIN rapamycin is, measured 2026-09-26 rather than implied
+// by "overestimates". At logP = 7.0, P = 1e7 and the lipid term dominates.
+// Like for like, both as Kp (total tissue : total plasma), fu = 0.08 -- and
+// these are printed by main() rather than transcribed:
+//   this function returns      2152.05 (blood) .. 682784.01 (adipose)
+//   rr_rapamycin_kp_literature    0.08 (brain)  ..     10.00 (lung)
+// Compared TISSUE BY TISSUE, the overprediction spans a factor of 1478.68
+// (spleen) to 2275946.71 (adipose), i.e. 3.2 to 6.4 ORDERS of magnitude -- not
+// a modest bias. Nothing may read `RRResult.kp` for rapamycin and call it a
+// prediction.
+//
+// These figures have moved three times. The composition correction of
+// 2026-09-26 (both tables now R&R's rat values -- see the table SOURCE note)
+// moved them from 1976.05 .. 682880.01 (Kp) and 1906.68x .. 2276266.71x
+// (tissue-matched) to the values above; the domain violation is unchanged in
+// kind. Two versions before that were wrong and are recorded rather than
+// quietly replaced, because each was wrong for a different reason:
+//   (1) the first compared Kpu against total-plasma literature Kp and gave the
+//       literature floor as 1 rather than 0.08 -- a mismatched-basis comparison;
+//   (2) the second was like-for-like but quoted 1702.31 .. 588278.57 and
+//       "1642.5 to 1960928.6", which were the outputs of the module's OWN
+//       broken rr_pow10 (effective P = 8.61e6 instead of 1e7, 13.9% low), so it
+//       conflated model error with a numerical error in the helper. The figures
+//       above use the corrected composition and power function. The property
+//       tests live in tests/stdlib/darwin_pbpk/test_rodgers_rowland.sio.
+//
+// ERRATUM CHECKED (2026-09-26). Rodgers & Rowland published a correction to
+// the 2006 paper: J Pharm Sci 96(11):3153-3154, Nov 2007,
+// doi:10.1002/jps.20857 (read in full). It corrects Equations 10 and 14, and
+// all derivations from them, for DI-BASIC AND DI-ACIDIC ZWITTERIONS only
+// (pipemidic acid, tetracycline, ceftazidime), plus one typo in Table 5
+// (tetracycline kidney Kpu is 10.7, not 1.06). It does NOT touch the
+// neutral / acid / very-weak-base equations, so the compound classes this
+// module implements are unaffected by it, and neither are midazolam or
+// ketoconazole. The erratum states the accuracy figures and conclusions of the
+// original paper are unchanged.
+//
+// OPEN, NOT applied to the code: three departures from the published neutral
+// equation.
+//   - "+ 0.7*fNP". This module carries the phospholipid term as 0.3*P*fNP
+//     inside the lipophilicity factor. The 2007 erratum prints (0.3*P + 0.7)*fNP
+//     (for zwitterions), and so do both sources read for the composition: the
+//     neutral/acid equation of Ye, Nagar & Korzekwa 2016 (doi:10.1002/bdd.1996,
+//     eq 8) and the reference R implementation's neutral branch. Magnitude
+//     0.7*fNP <= 0.017 per organ with the R&R table: negligible against P*fNL
+//     at logP 7, not at low logP. Left out of this change, which is about the
+//     composition only.
+//   - the extracellular-protein term. Ye 2016 eq 8 keeps, for neutrals (its
+//     X = Y = 1), [1/fu_p - 1 - (P*fNL,p + (0.3P + 0.7)*fNP,p)] *
+//     [PR]_t/[PR]_p with the LIPOPROTEIN ratio -- the term the 2006 abstract
+//     says is incorporated "for the other compound classes". The reference R
+//     implementation multiplies the same
+//     term by X/(1+Y) with X = 0 for neutrals, which drops it entirely. The two
+//     disagree, R&R 2006 itself (not in PMC) is not in hand to settle it, and
+//     neither version is implemented.
+//   - also noted, not applied: for ADIPOSE both of those sources replace P by
+//     a vegetable-oil:water coefficient (the R code: logP_vo = 1.115*logP -
+//     1.35). This module uses P for every organ.
+//
+// TISSUE COMPOSITION -- RESOLVED 2026-09-26. Two tables in the tree both
+// claimed R&R and neither was R&R's table:
+//   * this file's accessors (what rr_neutral reads): water wrong in brain, lung
+//     and pancreas; f_n_l wrong in kidney, spleen and pancreas; the neutral
+//     phospholipid right in liver only.
+//   * core/tissue_composition.sio::tc_comp: water right in all 12 R&R organs,
+//     but in 9 of them f_nl was Poulin & Theil's f_n_l and f_np was Poulin &
+//     Theil's TOTAL phospholipid f_pl -- not the NEUTRAL f_n_pl R&R's equation
+//     takes (brain, bone and pancreas were other mixtures).
+// Before the correction, one formula over the two tables gave Kp differing by
+// 0.22x (lung) to 2.15x (muscle), B over A at P = 1e7. Both tables now carry R&R's RAT composition, digit for digit, for
+// the 12 organs R&R report; blood takes R&R's plasma lipids, and blood water
+// and "other" stay as they were, labelled unsourced. Sources read and the
+// Ye 2016 Table 2 water-header transposition: see the table SOURCE note. The
+// two tables are held equal, and eleven R&R values pinned as literals, by
+//     bash scripts/dev/run_sio_test_suite_v2.sh --filter composition_tables
+// (tests/stdlib/darwin_pbpk/test_composition_tables.sio -- a Sounio gate that
+// replaced a scratchpad Python audit, CLAUDE.md principle 4).
+//   * ADIPOSE IS INFEASIBLE IN R&R'S OWN DATA: f_ew + f_iw + f_nl + f_np =
+//     0.135 + 0.017 + 0.853 + 0.0016 = 1.0066 > 1, leaving negative volume for
+//     protein (tc_comp's by-difference f_protein is -0.0066). The pre-correction
+//     table sat at 1.0070; the violation survives the correction because it is
+//     in the source, not an in-tree corruption. rr_check_volume_feasible() pins
+//     13/14 with adipose at 1.0066 instead of closing it with an invented number.
+//   * tissue_liver() / tissue_brain() / tissue_kidney() below have no caller,
+//     predate this correction and were not audited against R&R; left as is.
+//
+// WHY RAT. Verified 2026-09-26 against PubMed directly (not from memory, and
+// not from a secondary source): BOTH R&R papers report RAT compositions only.
+//   * 2006, PMID 16639716, doi:10.1002/jps.20502 -- "...has been investigated
+//     for 7 very weak bases, 20 acids, 4 neutral drugs and 8 zwitterions in RAT
+//     adipose, bone, brain, gut, heart, kidney, liver, lung, muscle, pancreas,
+//     skin, spleen and thymus."
+//   * 2005, PMID 15858854, doi:10.1002/jps.20322 -- "...in RAT adipose, bone,
+//     gut, heart, kidney, liver, muscle, pancreas, skin, spleen and thymus."
+//   * Independently, the MeSH terms of both records include Animals and Rats
+//     and do NOT include Humans.
+// So "R&R 2006 Table 1, human" is a category error: there is no such table.
+// This module is called for a HUMAN PBPK28 physiology, so what it applies is
+// R&R's rat composition on human organ volumes and flows -- a standard,
+// defensible modelling choice (Ye 2016 make it), labelled as one.
+//
+// STILL UNRESOLVED:
+//   - ionisable species. This module is neutral-only, so it cannot predict Kp
+//     for midazolam (weak base, pKa 6.2) or ketoconazole (dibasic 6.51/2.94),
+//     both of which fall under the 2006 paper's scope but need its ionisation
+//     terms. R&R 2005 (pKa >= 7 bases, doi:10.1002/jps.20322) does not apply
+//     to either.
 //
 // GUM formula (JCGM 100:2008 Eq 13):
 //   u²(Kp_i) = [∂Kp_i/∂logP]² u²(logP) + [∂Kp_i/∂fu]² u²(fu)
@@ -49,84 +158,196 @@ fn rr_exp(x: f64) -> f64 with Mut, Div, Panic {
     exp(x)
 }
 
-// 10^x = exp(x * ln(10))
+// 10^x, split as 10^n * 10^f with n the nearest integer and |f| <= 0.5. Every
+// power 10^0 .. 10^22 is exactly representable in binary64, so an INTEGRAL logP
+// -- which is what the rapamycin profile and the T6 gate both use -- comes out
+// exact: 10^7 is 1e7 and 10^-3 is the correctly rounded 0.001, rather than the
+// 8.61e6 and 0.00728 the old path returned. Beyond 10^22 the multiplication
+// chain rounds, accumulating about |n|*eps relative, which for the |x| <= 10
+// this module is ever called with is not reached at all.
 fn rr_pow10(x: f64) -> f64 with Mut, Div, Panic {
-    rr_exp(x * 2.302585092994046)
+    if !(x <= 308.0 && x >= 0.0 - 323.0) { panic("rr_pow10: argument outside the supported range [-323, 308] or NaN") }
+    let n = (if x < 0.0 { x - 0.5 } else { x + 0.5 }) as i64
+    let f = x - (n as f64)
+    let frac = rr_exp(f * 2.302585092994046)
+    let m = if n < 0 { 0 - n } else { n }
+
+    if n >= 0 {
+        // m <= 308 by the guard, so 10^m is finite.
+        var pw = 1.0
+        var j: i64 = 0
+        while j < m {
+            pw = pw * 10.0
+            j = j + 1
+        }
+        return frac * pw
+    }
+
+    // NEGATIVE exponents are split at 10^22, the largest power of ten that is
+    // EXACTLY representable in binary64. At or below it, one division by the
+    // exact power costs a single rounding, which is what keeps 10^-3
+    // bit-identical to the literal 0.001 -- T10's integral case and T11 both
+    // depend on that.
+    if m <= 22 {
+        var pw = 1.0
+        var j: i64 = 0
+        while j < m {
+            pw = pw * 10.0
+            j = j + 1
+        }
+        return frac / pw
+    }
+
+    // Beyond 10^22 no exact power exists, so the chain is unavoidable -- and it
+    // must be a chain. The first version of this function built 10^|n| and then
+    // divided once, which for n < -308 overflowed the DENOMINATOR to +Inf and
+    // collapsed the quotient to zero, silently discarding every representable
+    // subnormal result between 10^-309 and 10^-323 while the guard above
+    // advertised that range. Measured: the old form was not even monotonic there
+    // (10^-308 > 10^-309 > 10^-320 > 0 was FALSE); dividing stepwise degrades
+    // into the subnormals gracefully and restores it. The boundary is
+    // checked by rr_check_pow10_subnormal.
+    var res = frac
+    var t: i64 = 0
+    while t < m {
+        res = res / 10.0
+        t = t + 1
+    }
+    res
 }
 
 // ============================================================================
-// TISSUE COMPOSITION TABLE (R-R 2006, Table 1 + PK-Sim defaults)
+// TISSUE COMPOSITION TABLE -- Rodgers & Rowland RAT composition
 // ============================================================================
-// All fractions as volume fractions (dimensionless).
-// Sources: Rodgers & Rowland (2006) Table 1 for most tissues;
-//          PK-Sim Human Reference Values for adipose/bone/other.
+// All fractions are volume fractions of tissue (dimensionless).
+//
+// SOURCE. Organs 1-12 are Rodgers & Rowland's RAT tissue composition, copied
+// digit for digit. Origin: R&R 2005 doi:10.1002/jps.20322 and R&R 2006
+// doi:10.1002/jps.20502 (neither paper was in hand). What was actually read:
+//   * the R&R tissue table (tissue_comp_R&R.csv) shipped with the R code of
+//     "Impact of Partition Coefficient Prediction Methods on PBPK Output",
+//     whose CalcKp_R&R.R cites both R&R papers and states "tissue data are
+//     derived from rats" -- every value below is copied from that file;
+//   * the open-access reproduction in Ye, Nagar & Korzekwa 2016, Biopharm Drug
+//     Dispos 37(3):123-141, doi:10.1002/bdd.1996 (PMC4844798), Table 2, which
+//     is digit-identical to that file for every row it prints. It prints no
+//     pancreas and no plasma row (and labels bone "Bone+Rest"), so pancreas and
+//     the plasma lipids used for blood rest on the R data file alone.
+// CAUTION: Ye 2016 Table 2 prints its two water column HEADERS TRANSPOSED
+// ("Intracellular water" before "Extracellular water"); its blood-cell row and
+// the R data both show the true order is extracellular then intracellular,
+// which is the order used here.
+//   f_ew -> rr_fw_e   f_iw -> rr_fw_i   f_n_l -> rr_fn_l   f_n_pl -> rr_fn_ph
+// rr_fn_ph is R&R's NEUTRAL phospholipid f_n_pl, the quantity their neutral
+// equation takes -- not total phospholipid.
+//
+// SPECIES. R&R report rat tissues only (see the header). This module is called
+// for a HUMAN PBPK28 physiology, so what it applies is R&R's rat composition on
+// human organ volumes and flows. That is a standard modelling choice -- Ye 2016
+// do exactly this -- but it is a rat composition, and is labelled as one.
+//
+// NOT R&R, and unsourced here:
+//   blood (0)  -- lipids are R&R's PLASMA row (f_n_l 0.0023, f_n_pl 0.0013);
+//                 R&R give no whole-blood water, so f_ew 0.620 / f_iw 0.038
+//                 are carried over unchanged from the previous table and have
+//                 no source in this tree.
+//   other (13) -- R&R have no such tissue; all four values are carried over
+//                 unchanged and have no source in this tree.
+// The same numbers are in core/tissue_composition.sio::tc_comp, and
+// tests/stdlib/darwin_pbpk/test_composition_tables.sio holds the two equal.
 
-fn rr_fw_e(i: i32) -> f64 {   // extracellular water
-    if i == 0  { return 0.620 }   // blood
+pub fn rr_fw_e(i: i32) -> f64 {   // extracellular water (R&R f_ew)
+    if i == 0  { return 0.620 }   // blood -- NOT R&R, unsourced (see above)
     if i == 1  { return 0.161 }   // liver
     if i == 2  { return 0.273 }   // kidney
-    if i == 3  { return 0.092 }   // brain (Rodgers 2006 Table 1)
+    if i == 3  { return 0.162 }   // brain
     if i == 4  { return 0.320 }   // heart
-    if i == 5  { return 0.312 }   // lung
+    if i == 5  { return 0.336 }   // lung
     if i == 6  { return 0.118 }   // muscle
     if i == 7  { return 0.135 }   // adipose
     if i == 8  { return 0.282 }   // gut
     if i == 9  { return 0.382 }   // skin
     if i == 10 { return 0.100 }   // bone
     if i == 11 { return 0.207 }   // spleen
-    if i == 12 { return 0.125 }   // pancreas
-    return 0.200                   // other
+    if i == 12 { return 0.120 }   // pancreas
+    return 0.200                   // other -- NOT R&R, unsourced
 }
 
-fn rr_fw_i(i: i32) -> f64 {   // intracellular water
-    if i == 0  { return 0.038 }
-    if i == 1  { return 0.573 }
-    if i == 2  { return 0.483 }
-    if i == 3  { return 0.678 }   // brain high intracellular (Rodgers 2006)
-    if i == 4  { return 0.456 }
-    if i == 5  { return 0.392 }
-    if i == 6  { return 0.630 }
-    if i == 7  { return 0.017 }   // adipose: mostly lipid, little water
-    if i == 8  { return 0.475 }
-    if i == 9  { return 0.291 }
-    if i == 10 { return 0.346 }
-    if i == 11 { return 0.579 }
-    if i == 12 { return 0.631 }
-    return 0.500
+pub fn rr_fw_i(i: i32) -> f64 {   // intracellular water (R&R f_iw)
+    if i == 0  { return 0.038 }   // blood -- NOT R&R, unsourced
+    if i == 1  { return 0.573 }   // liver
+    if i == 2  { return 0.483 }   // kidney
+    if i == 3  { return 0.620 }   // brain
+    if i == 4  { return 0.456 }   // heart
+    if i == 5  { return 0.446 }   // lung
+    if i == 6  { return 0.630 }   // muscle
+    if i == 7  { return 0.017 }   // adipose
+    if i == 8  { return 0.475 }   // gut
+    if i == 9  { return 0.291 }   // skin
+    if i == 10 { return 0.346 }   // bone
+    if i == 11 { return 0.579 }   // spleen
+    if i == 12 { return 0.664 }   // pancreas
+    return 0.500                   // other -- NOT R&R, unsourced
 }
 
-fn rr_fn_l(i: i32) -> f64 {   // neutral lipid fraction
-    if i == 0  { return 0.0019 }
-    if i == 1  { return 0.0140 }
-    if i == 2  { return 0.0130 }
-    if i == 3  { return 0.0390 }   // brain: significant myelin lipid
-    if i == 4  { return 0.0140 }
-    if i == 5  { return 0.0220 }
-    if i == 6  { return 0.0100 }
-    if i == 7  { return 0.8530 }   // adipose: dominant lipid depot
-    if i == 8  { return 0.0380 }
-    if i == 9  { return 0.0600 }
-    if i == 10 { return 0.0170 }
-    if i == 11 { return 0.0110 }
-    if i == 12 { return 0.0200 }
-    return 0.0200
+pub fn rr_fn_l(i: i32) -> f64 {   // neutral lipid (R&R f_n_l)
+    if i == 0  { return 0.0023 }  // blood: R&R plasma row
+    if i == 1  { return 0.014 }   // liver
+    if i == 2  { return 0.012 }   // kidney
+    if i == 3  { return 0.039 }   // brain
+    if i == 4  { return 0.014 }   // heart
+    if i == 5  { return 0.022 }   // lung
+    if i == 6  { return 0.01 }    // muscle
+    if i == 7  { return 0.853 }   // adipose
+    if i == 8  { return 0.038 }   // gut
+    if i == 9  { return 0.06 }    // skin
+    if i == 10 { return 0.017 }   // bone
+    if i == 11 { return 0.0077 }  // spleen
+    if i == 12 { return 0.041 }   // pancreas
+    return 0.0200                  // other -- NOT R&R, unsourced
 }
 
-fn rr_fn_ph(i: i32) -> f64 {  // phospholipid fraction
-    if i == 0  { return 0.0019 }
-    if i == 1  { return 0.0240 }
-    if i == 2  { return 0.0120 }
-    if i == 3  { return 0.0360 }   // brain: rich in phospholipid
-    if i == 4  { return 0.0110 }
-    if i == 5  { return 0.0130 }
-    if i == 6  { return 0.0070 }
-    if i == 7  { return 0.0020 }
-    if i == 8  { return 0.0160 }
-    if i == 9  { return 0.0040 }
-    if i == 10 { return 0.0020 }
-    if i == 11 { return 0.0110 }
-    if i == 12 { return 0.0130 }
-    return 0.0100
+pub fn rr_fn_ph(i: i32) -> f64 {  // neutral phospholipid (R&R f_n_pl)
+    if i == 0  { return 0.0013 }  // blood: R&R plasma row
+    if i == 1  { return 0.024 }   // liver
+    if i == 2  { return 0.0242 }  // kidney
+    if i == 3  { return 0.0015 }  // brain
+    if i == 4  { return 0.0111 }  // heart
+    if i == 5  { return 0.0128 }  // lung
+    if i == 6  { return 0.0072 }  // muscle
+    if i == 7  { return 0.0016 }  // adipose
+    if i == 8  { return 0.0125 }  // gut
+    if i == 9  { return 0.0044 }  // skin
+    if i == 10 { return 0.0017 }  // bone
+    if i == 11 { return 0.0113 }  // spleen
+    if i == 12 { return 0.0093 }  // pancreas
+    return 0.0100                  // other -- NOT R&R, unsourced
+}
+
+// ----------------------------------------------------------------------------
+// VOLUME-FRACTION FEASIBILITY
+// ----------------------------------------------------------------------------
+// These are fractions of tissue volume, so every organ must satisfy
+// f_ew + f_iw + f_nl + f_np <= 1; the remainder is protein and solids. This
+// needs no literature -- it is a constraint on the table's own arithmetic.
+
+pub fn rr_volume_sum(i: i32) -> f64 {
+    rr_fw_e(i) + rr_fw_i(i) + rr_fn_l(i) + rr_fn_ph(i)
+}
+
+// How many of the 14 organs leave non-negative room for protein.
+// 13/14. Adipose (7) sums to 0.135 + 0.017 + 0.853 + 0.0016 = 1.0066: that is
+// R&R's OWN adipose row, so the infeasibility is in the source data, not an
+// in-tree corruption, and survives the correction to R&R values. It is pinned,
+// not closed with an invented number.
+pub fn rr_check_volume_feasible() -> i32 with Mut {
+    var ok = 0
+    var i = 0
+    while i < 14 {
+        if rr_volume_sum(i) <= 1.0 { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
 }
 
 // ============================================================================
@@ -157,18 +378,62 @@ pub struct RRScaledUnc {
 // ============================================================================
 // For a neutral molecule (no ionization, fu_water = 1.0):
 //   Kpu_i = fw_e_i + fw_i_i + P*(fn_L_i + 0.3*fn_P_i)
-//   Kp_i  = fu_plasma * Kpu_i
+//   Kp_i  = Kpu_i * fu_plasma
 //
-// Declared concentration conventions:
-//   Kpu   = C_tissue,total / C_plasma,unbound
-//   Kp    = C_tissue,total / C_plasma,total
-//   Kp,uu = C_tissue,unbound / C_plasma,unbound
-// Therefore Kp = fu_plasma*Kpu and Kp,uu = (fu_tissue/fu_plasma)*Kp.
-// This neutral function does not use or recompute blood:plasma ratio or Ka.
+// UNITS (corrected 2026-09-26; this block previously divided by fu_plasma).
+// R&R's Kpu is the "tissue-to-plasma WATER partition coefficient" -- the title
+// and abstract of the 2006 paper say so -- i.e. TOTAL tissue concentration per
+// unit UNBOUND plasma concentration. The equation above computes exactly that:
+// tissue water contributes its volume fraction 1:1 against an unbound driving
+// concentration, and neutral lipid/phospholipid contribute P times theirs.
+// Since C_plasma,total = C_plasma,unbound / fu_p,
+//   Kp = C_tissue,total / C_plasma,total = Kpu * fu_p,
+// so the conversion MULTIPLIES by fu_plasma. Dividing was wrong by 1/fu^2
+// (156x at rapamycin's fu = 0.08) and had the wrong physical sense: it made a
+// more heavily plasma-bound drug look MORE concentrated in tissue, when
+// binding drug up in plasma must lower the tissue:plasma total ratio. The
+// module's old label for Kpu ("unbound tissue:unbound plasma") was the source
+// of the error; that quantity is not what the equation computes.
 //
-// Analytical GUM sensitivities:
-//   ∂Kp/∂logP = fu_plasma * P * ln(10) * (fn_L + 0.3*fn_P)
-//   ∂Kp/∂fu   = Kpu = Kp / fu_plasma
+// Sensitivities follow the corrected conversion:
+//   dKp/dlogP = P*ln(10)*(fn_L + 0.3*fn_P) * fu_plasma
+//   dKp/dfu   = +Kpu = +Kp/fu_plasma      (was -Kp/fu_plasma)
+// The dimensionless log-sensitivity dln(Kp)/dlogP is INVARIANT under this
+// correction -- numerator and denominator scale together -- which is why the
+// GUM path that consumes only log_sens and literature Kp
+// (rr_scaled_uncertainty) is numerically unchanged by this fix.
+//
+// CONSUMERS, measured 2026-09-26: this module has NO .sio caller. The only
+// import of it anywhere in the tree is
+// tests/stdlib/darwin_pbpk/test_rodgers_rowland.sio, which takes the three
+// rr_check_* functions below; verify with
+//     grep -rn --include='*.sio' 'core::rodgers_rowland' .
+// rr_scaled_uncertainty is called only from this file's own main(). So the 156x
+// conversion error corrupted no downstream result -- not because the consumers
+// were insensitive to it, but because there are none yet.
+// examples/dissertation_hybrid_demo.sio names "literature Kp from
+// rodgers_rowland.sio" in a comment but imports nothing from here and carries
+// its own constants. Wiring this module up is future work, and whatever wires it
+// must not read RRResult.kp for rapamycin -- see the out-of-domain figures.
+//
+// A THIRD R&R-named implementation exists and is INERT:
+// examples/pbpk/darwin_pbpk_14comp.sio:222 calculate_kp_rodgers_rowland, which
+// sits inside the block comment that file opens with ("Aspirational example
+// preserved below. To restore, remove this stub and uncomment the original
+// content."), so it is not compiled and has no caller -- souc check on that
+// file passes because essentially all of it is commented out. Do not treat it
+// as a second opinion on anything here: its lipid term is
+// `1.0 + logp * lipid_fraction`, linear in logP rather than in P = 10^logP, so
+// it is not the Rodgers-Rowland model despite the name and the
+// Provenance::derived("rodgers_rowland_kp") tag it attaches, and it divides by
+// fu in the same direction as the defect this module has just lost. Recorded
+// here so a future restore of that example does not re-import both.
+//
+// Analytical GUM sensitivities, as the code below computes them (the corrected
+// conversion above; an earlier revision of this comment still carried the
+// pre-fix "/ fu_plasma" and "-Kp / fu_plasma" beside the corrected block):
+//   ∂Kp/∂logP = P * ln(10) * (fn_L + 0.3*fn_P) * fu_plasma
+//   ∂Kp/∂fu   = +Kpu = +Kp / fu_plasma
 //   u²(Kp) = (∂Kp/∂logP)² u²(logP) + (∂Kp/∂fu)² u²(fu)
 
 pub fn rr_neutral(
@@ -194,15 +459,17 @@ pub fn rr_neutral(
         // Lipid composite term (neutral lipid + 30% of phospholipid)
         let lipid_c = fn_l + 0.3 * fn_ph
 
-        // Total tissue:unbound plasma ratio
+        // Kpu: TOTAL tissue : UNBOUND (water) plasma -- see the UNITS note.
+        // Not "unbound tissue : unbound plasma"; that mislabel is what produced
+        // the inverted conversion this module used to carry.
         let kpu = fw_e + fw_i + P * lipid_c
 
-        // Total tissue:total plasma
-        let kp_i = fu_plasma * kpu
+        // Total tissue:total plasma (see the UNITS note above)
+        let kp_i = kpu * fu_plasma
         kp[i] = kp_i
 
         // GUM sensitivity coefficients (analytical)
-        let dkp_dlogP = fu_plasma * P * ln10 * lipid_c
+        let dkp_dlogP = P * ln10 * lipid_c * fu_plasma
         let dkp_dfu   = kpu
 
         // Combined GUM variance (JCGM 100:2008 Eq 13)
@@ -262,13 +529,180 @@ pub fn rr_scaled_uncertainty(
         // logP contribution: u(Kp_i) from u_logP
         let term_logP = ls * u_logP * kp_i
 
-        // fu contribution: u(Kp_i) from u_fu — ∂Kp/∂fu = Kp/fu
+        // fu contribution: u(Kp_i) from u_fu — ∂Kp/∂fu = +Kp/fu (the sign is squared away below)
         let term_fu = kp_i / fu * u_fu
 
         u_kp[i] = rr_sqrt(term_logP * term_logP + term_fu * term_fu)
         i = i + 1
     }
     RRScaledUnc { u_kp: u_kp, conf: 0.60 }
+}
+
+// ============================================================================
+// UNIT-CONVERSION PROPERTY CHECKS (exposed for the CI fixture)
+// ============================================================================
+// RRResult's fields are private, and Madaros correctly enforces that (E259)
+// while lean_single does not, so an out-of-module test cannot read .kp or
+// .log_sens. These return the number of tissues (out of 14) satisfying each
+// scale-SENSITIVE property, so tests/stdlib/darwin_pbpk/test_rodgers_rowland.sio
+// can assert them without widening the struct. The module's own T5-T7 call
+// these too, so there is one implementation, not two.
+
+// Kp must INCREASE with fu_plasma: Kp = Kpu*fu_p and Kpu is independent of
+// fu_p. Dividing instead of multiplying inverts this.
+pub fn rr_check_monotone_fu() -> i32 with Mut, Div, Panic {
+    let lo = rr_neutral(2.0, 0.02, 0.1, 0.005)
+    let mid = rr_neutral(2.0, 0.20, 0.1, 0.005)
+    let hi = rr_neutral(2.0, 1.00, 0.1, 0.005)
+    var ok = 0
+    var i = 0
+    while i < 14 {
+        if lo.kp[i] < mid.kp[i] && mid.kp[i] < hi.kp[i] { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// A drug with negligible lipid affinity can at most fill tissue water, so
+// Kp = fu_p*(fw_e + fw_i) <= 1. logP = -3 gives P = 1e-3.
+pub fn rr_check_hydrophilic_bounded() -> i32 with Mut, Div, Panic {
+    let dilute = rr_neutral(0.0 - 3.0, 0.5, 0.1, 0.005)
+    var ok = 0
+    var i = 0
+    while i < 14 {
+        if dilute.kp[i] <= 1.0 { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// dln(Kp)/dlogP must not depend on fu_plasma: numerator and denominator carry
+// the same factor. This is why rr_scaled_uncertainty is unaffected by the
+// conversion correction.
+pub fn rr_check_logsens_fu_invariant() -> i32 with Mut, Div, Panic {
+    let lo = rr_neutral(2.0, 0.02, 0.1, 0.005)
+    let hi = rr_neutral(2.0, 1.00, 0.1, 0.005)
+    var ok = 0
+    var i = 0
+    while i < 14 {
+        let d = lo.log_sens[i] - hi.log_sens[i]
+        let ad = if d < 0.0 { 0.0 - d } else { d }
+        if ad <= 1.0e-12 { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// NUMERIC-HELPER GATES. These assert identities the helpers must satisfy, so
+// they need no reference constants from outside the file: a wrong helper cannot
+// satisfy an identity it does not respect. Each returns a count of the cases
+// that hold.
+
+// sqrt: rr_sqrt(x)^2 must return x. Tolerance 1e-14 relative is derived, not
+// observed: the reduction is exact (multiplications by 4 and 2), Newton is
+// self-correcting to about 1 ulp, and squaring adds one rounding -- a few eps,
+// where eps = 2.22e-16. The OLD helper fails this by 772x at 1e13 and by 9.2e3x
+// at 1e30, so the gate is what would have caught it.
+pub fn rr_check_sqrt() -> i32 with Mut, Div, Panic {
+    var ok = 0
+    var i = 0
+    // x = 10^(2i - 12), i.e. 1e-12 .. 1e16 -- spans the range kp_unc_raw uses.
+    while i < 15 {
+        let x = rr_pow10((2 * i - 12) as f64)
+        let r = rr_sqrt(x)
+        let back = r * r
+        if rr_abs(back - x) <= 1.0e-14 * x { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// pow10: three identities, each checked at 5 arguments.
+//   (a) 10^x * 10^-x = 1
+//   (b) 10^a * 10^b = 10^(a+b)
+//   (c) 10^n is the exact integral power for integral n
+// Tolerance 1e-14 relative, derived as above: each side is at most one reduced
+// exp (<= 2 ulp) times an exact power chain of length <= 10.
+pub fn rr_check_pow10() -> i32 with Mut, Div, Panic {
+    var ok = 0
+    var i = 0
+    while i < 5 {
+        let x = 1.3 + 1.7 * (i as f64)
+        // (a)
+        let prod = rr_pow10(x) * rr_pow10(0.0 - x)
+        if rr_abs(prod - 1.0) <= 1.0e-14 { ok = ok + 1 }
+        // (b)
+        let lhs = rr_pow10(x) * rr_pow10(0.7)
+        let rhs = rr_pow10(x + 0.7)
+        if rr_abs(lhs - rhs) <= 1.0e-14 * rhs { ok = ok + 1 }
+        // (c) integral powers, built here by repeated multiplication
+        var want = 1.0
+        var j = 0
+        while j < i { want = want * 10.0
+            j = j + 1 }
+        if rr_pow10(i as f64) == want { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// SUBNORMAL BOUNDARY of the advertised domain. A guard that accepts an argument
+// must not return zero for it when a representable answer exists.
+pub fn rr_check_pow10_subnormal() -> i32 with Mut, Div, Panic {
+    var ok = 0
+    // Strictly decreasing and strictly positive through the subnormal region.
+    if rr_pow10(0.0 - 308.0) > rr_pow10(0.0 - 309.0) { ok = ok + 1 }
+    if rr_pow10(0.0 - 309.0) > rr_pow10(0.0 - 320.0) { ok = ok + 1 }
+    if rr_pow10(0.0 - 320.0) > 0.0 { ok = ok + 1 }
+    // And the positive end of the advertised range stays finite.
+    if rr_pow10(308.0) <= 1.7976931348623157e308 { ok = ok + 1 }
+    ok
+}
+
+// DERIVATIVE CONSISTENCY. `dkp_dlogP = P*ln10*lipid_c*fu` is the analytic
+// derivative of the IDEAL 10^x, so it is the derivative of the function ACTUALLY
+// EXECUTED only if rr_pow10 satisfies exp' = exp to that accuracy. The old
+// 20-term Taylor did not: the derivative of a degree-20 truncation is the
+// degree-19 one, and at logP 7 the analytic value was 19836009 against the
+// polynomial's own derivative 18510553 -- 7.16% apart, so log_sens and the raw
+// GUM uncertainty were both inconsistent with the evaluated function. The
+// power function and derivative now satisfy the same numerical test.
+//
+// A central difference at h = 1e-6 has truncation error h^2*ln10^2/6, about
+// 8.8e-13 relative, so the 1e-9 bound sits comfortably above the method's own
+// error and orders below any helper defect it is meant to catch. Derived, not
+// tuned to the residual.
+pub fn rr_check_pow10_derivative() -> i32 with Mut, Div, Panic {
+    let ln10 = 2.302585092994046
+    let h = 1.0e-6
+    var ok = 0
+    var i = 0
+    while i < 5 {
+        let x = 0.0 - 3.0 + 2.5 * (i as f64)
+        let cd = (rr_pow10(x + h) - rr_pow10(x - h)) / (2.0 * h)
+        let an = rr_pow10(x) * ln10
+        if rr_abs(cd - an) <= 1.0e-9 * an { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
+}
+
+// ABSOLUTE-SCALE gate on Kp, which is what T6's `<= 1` could not give. At
+// logP = -3 the lipid factor is exactly 1e-3, so Kp must equal
+// fu*(fw_e + fw_i + 1e-3*(fn_l + 0.3*fn_ph)) organ by organ. The 1e-3 here is
+// written as a literal and does NOT go through rr_pow10, so this pins the power
+// path too: the old 20-term Taylor returned 0.007281 for 10^-3 and fails this
+// 14/14. Tolerance 1e-12 relative covers the handful of roundings on each side.
+pub fn rr_check_kp_absolute() -> i32 with Mut, Div, Panic {
+    let r = rr_neutral(0.0 - 3.0, 0.5, 0.1, 0.005)
+    var ok = 0
+    var i = 0
+    while i < 14 {
+        let want = 0.5 * (rr_fw_e(i) + rr_fw_i(i) + 0.001 * (rr_fn_l(i) + 0.3 * rr_fn_ph(i)))
+        if rr_abs(r.kp[i] - want) <= 1.0e-12 * want { ok = ok + 1 }
+        i = i + 1
+    }
+    ok
 }
 
 // ============================================================================
@@ -332,18 +766,6 @@ struct DrugPropertiesRR {
 
 // ============================================================================
 // MAIN — Gate tests
-// ============================================================================
-// T1: Lipid-driven ordering: Kp_adipose > Kp_liver > Kp_brain (correct for
-//     neutral lipophilic drugs regardless of absolute values)
-// T2: GUM uncertainties non-zero for all 14 compartments
-// T3: Log-sensitivities in valid range (0, ln(10)] for lipid-rich tissues
-// T4: Scaled GUM uncertainties non-zero and finite
-// T5: Kp = fu_plasma * Kpu at logP = 0, organ by organ
-// T6: central-difference dKp/dfu = Kpu > 0 at fu = 0.2
-// T7: central-difference dKp/dlogP matches the analytical coefficient
-// T8: raw GUM uncertainty squared recovers its analytical variance
-// T9: shared exp path anchors 10^-3 and 10^7 to their absolute values
-
 fn main() -> i32 with IO, Mut, Div, Panic {
     let rr = rr_rapamycin()
     let kp_lit = rr_rapamycin_kp_literature()
