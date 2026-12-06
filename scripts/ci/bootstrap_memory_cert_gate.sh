@@ -36,8 +36,11 @@ fi
 if [[ -x "$MADAROS" ]]; then
   bash "$EMIT_SH" 1 "$MADAROS" "$GEN1"
   bash "$VERIFY_SH" "$GEN1" "$MADAROS"
-  # Bounds must match Gen0 (same declared budgets); ELF hashes must differ
-  jq -es '(.[0].phases == .[1].phases) and (.[0].elf_sha256 != .[1].elf_sha256)' "$SEED0" "$GEN1" >/dev/null
+  . "$ROOT/scripts/lib/verify_madaros_witness.sh"
+  verify_madaros_witness "$ROOT" "$MADAROS" "$PREBUILT" "$@"
+  # Each certificate already verified against its ELF. Check the generation
+  # chain and declared budgets independently of reproducible output bytes.
+  jq -es '(.[0].phases == .[1].phases) and (.[0].generation == 0 and .[1].generation == 1)' "$SEED0" "$GEN1" >/dev/null
   gate_pass "Gen0+Gen1 certificates chained"
 else
   gate_pass "Gen0 certificate only (no from-source Madaros yet)"

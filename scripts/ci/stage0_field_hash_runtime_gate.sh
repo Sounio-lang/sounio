@@ -16,19 +16,8 @@ MADAROS="$ROOT/artifacts/self-hosted/madaros"
 PREBUILT="$ROOT/bin/madaros-linux-x86_64"
 [[ -x "$MADAROS" ]] || gate_skip "from-source Madaros missing at $MADAROS (run make build-madaros)"
 
-# A reproducible build may match the shipped ELF byte for byte. Bind the
-# runtime witness to the compiler artifact produced by this CI run.
-if [[ $# == 1 ]]; then
-  receipt_dir=$1
-  bash "$ROOT/scripts/ci/stdlib_deep_compiler_receipt.sh" verify "$ROOT" "$receipt_dir" "$(git rev-parse HEAD)" >/dev/null \
-    || gate_fail "current-source compiler receipt does not verify against this checkout"
-  cmp -s "$MADAROS" "$receipt_dir/madaros.elf" \
-    || gate_fail "runtime witness ELF differs from the verified compiler"
-elif [[ $# != 0 ]]; then
-  gate_fail "expected at most one current-source compiler receipt directory"
-elif [[ -f "$PREBUILT" ]] && cmp -s "$MADAROS" "$PREBUILT"; then
-  gate_fail "matching prebuilt requires a verified current-source compiler receipt"
-fi
+. "$ROOT/scripts/lib/verify_madaros_witness.sh"
+verify_madaros_witness "$ROOT" "$MADAROS" "$PREBUILT" "$@"
 
 grep -q "fn lower_refuse_untyped_field_hash" "$ROOT/self-hosted/ir/lower.sio" \
   || gate_fail "source missing refuse helper (Stage 0 not in tree)"
