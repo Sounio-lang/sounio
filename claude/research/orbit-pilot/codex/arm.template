@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=orbit-codex-@ARM@
+#SBATCH --no-requeue
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=selfcompile
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=88G
+#SBATCH --time=12:00:00
+#SBATCH --chdir=/tmp
+#SBATCH --output=/tmp/orbit-codex-@ARM@-%j.stdout
+#SBATCH --error=/tmp/orbit-codex-@ARM@-%j.stderr
+#
+# The source-tracking lean_single seed compiles S' correctly. Gen1 computes
+# [[S']]. The orbit starts at gen2. A defect must fire inside S' on the active
+# main.sio compile path for this defect to drive the orbit past gen2.
+# T_S is source trigger membership, E its compile-path subset, T_C the 200
+# frozen corpus programs containing it. P0 map ranges tile text, except padding.
+# P1 M0 gen2..7 whole binaries and functions identical. P2 M1 fixed from gen2,
+# changed vs M0 exactly measured op users. P3 M2 fixed, failures exactly T_C.
+# P4 M3 fixed, corpus identical to M0. P5 M4 gen2 != gen3, gen1 passes where
+# M0 passes, gen2 fails at least one program. Retain unsuccessful predictions.
+# Mutant jobs take the completed Codex M0 Slurm job ID as their one argument.
+set -euo pipefail
+export LC_ALL=C
+arm=@ARM@
+commit=f97c1e5c0f78b8c35ae2059871039db2f9772acf
+shared=/orangefs/training/claude/orbit-codex/runs
+job=${SLURM_JOB_ID:?run under Slurm}
+work=/tmp/orbit-codex-$arm-$job
+out=$shared/$arm-$job
+mkdir -m 700 "$work"
+mkdir -p "$work/home" "$work/r" "$shared"
+mkdir "$out"
+export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work"
+r=$work/r; worst=0
+note_rc() { if (( $1 > worst )); then worst=$1; fi; }
+finish() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    note_rc "$rc"
+    if [[ -x $work/slice && ! -s $r/orbits && -s $r/g2.table ]]; then
+        local -a partial=()
+        for g in {2..7}; do if [[ -s $r/g$g.table ]]; then partial+=("$r/g$g.table"); else partial+=(-); fi; done
+        "$work/slice" classify "${partial[@]}" >"$r/orbits" 2>"$r/orbits.stderr" || note_rc "$?"
+    fi
+    echo "$worst" >"$r/worst.rc"
+    cp -a "$r/." "$out/" || note_rc 74
+    echo "$worst" >"$out/worst.rc" || note_rc 74
+    exit "$worst"
+}
+trap finish EXIT
+record() {
+    local tag=$1 rc
+    printf '%s\n' "$tag" >>"$r/steps"
+    if srun --ntasks=1 --cpus-per-task=1 --mem=0 --job-name="$tag" true </dev/null >>"$r/steps.stdout" 2>>"$r/steps.stderr"; then :; else rc=$?; note_rc "$rc"; fi
+}
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+# Timeout messages have a dedicated fd/file. A child exiting 124 by itself
+# is an ordinary exit. External SIGKILL is treated as censored as well.
+bounded() {
+    local prefix=$1 seconds=$2
+    shift 2
+    local remaining=$((43100-SECONDS))
+    if ((remaining<=0)); then
+        printf "allocation deadline before %s\n" "$prefix" >>"$r/incomplete"
+        note_rc 124; exit "$worst"
+    fi
+    if ((seconds>remaining)); then seconds=$remaining; fi
+    if timeout --verbose -k 15s "$seconds" bash -c 'p=$1; shift; exec "$@" >"$p.stdout" 2>"$p.stderr"' _ "$prefix" "$@" </dev/null 2>"$prefix.monitor"; then rc=0; else rc=$?; fi
+    event=exit
+    if grep -q 'sending signal' "$prefix.monitor" || ((rc==137)); then event=censored; fi
+    printf '%s %d\n' "$event" "$rc" >"$prefix.status"
+}
+unpack() {
+    local name=$1 hash=$2
+    base64 -d | gzip -dc >"$work/$name"
+    [[ $(sha "$work/$name") == "$hash" ]]
+}
+@PAYLOAD@
+chmod +x "$work/slice"
+printf '%s\n' "$commit" >"$r/commit"
+cp "$work/corpus" "$r/corpus.txt"
+[[ $(wc -l <"$work/corpus") == 200 ]]
+base=''
+if [[ $arm != M0 ]]; then
+    [[ ${1:-} =~ ^[0-9]+$ ]] || { echo 'Expected completed Codex M0 job ID' >&2; exit 64; }
+    base=$shared/M0-$1
+    [[ $(cat "$base/commit") == "$commit" && -f "$base/completed" ]]
+    cmp "$base/corpus.txt" "$work/corpus"
+    (cd "$base" && sha256sum --quiet -c reference.sha256)
+    printf '%s\n' "$1" >"$r/m0.job"
+fi
+for var in ${!SOUNIO_@} ${!MADAROS_@} SOUC_BIN; do unset "$var"; done
+export SOUNIO_NV2_HANDLE_LOG2=28
+ulimit -s 1572864
+ulimit -v unlimited
+git init -q "$work/tree"
+cd "$work/tree"
+git -c http.sslCAInfo="$work/ca" fetch --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$commit" >"$r/fetch.stdout" 2>"$r/fetch.stderr"
+git -c advice.detachedHead=false checkout --detach FETCH_HEAD >"$r/checkout.stdout" 2>"$r/checkout.stderr"
+[[ $(git rev-parse HEAD) == "$commit" ]]
+if [[ $arm != M0 ]]; then git apply --check "$work/patch"; git apply "$work/patch"; fi
+git diff --no-ext-diff >"$r/applied.diff"
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+# This matches build_modular_madaros.sh's clean, no-override two-stage
+# bootstrap. Direct invocations preserve the diagnostic streams of each stage.
+seed_src=self-hosted/compiler/lean_single.sio
+main=self-hosted/compiler/main.sio
+build_seed_stage() {
+    local prefix=$1 binary=$2
+    shift 2
+    bounded "$r/$prefix" 9000 "$@"
+    note_rc "$rc"
+    if [[ $event != exit || $rc != 0 || ! -s $binary ]]; then return 1; fi
+    if grep -Eq '^.*(error\[E[[:alnum:]_-]+\]|(^|[[:space:]])E200([[:space:]]|$)|undefined identifier|unknown variable)' "$r/$prefix.stdout" "$r/$prefix.stderr"; then return 1; fi
+    chmod +x "$binary"
+}
+build_seed_stage seed ../seed bin/souc-linux-x86_64 "$seed_src" ../seed || exit 1
+build_seed_stage gen1 ../g1 ../seed "$main" ../g1 || exit 1
+run_corpus() {
+    local g=$1 compiler=$2 src id path build_rc run_rc expected marker bound state phase oh eh
+    local pass=0 fail=0 censored=0
+    local dir=$r/corpus-gen$g
+    mkdir "$dir"
+    while IFS= read -r src; do
+        id=${src##*/}; path=$dir/${id%.sio}
+        mkdir "$path"
+        rm -f ../case.elf
+        bounded "$path/build" 300 "$compiler" build "$src" ../case.elf
+        build_rc=$rc; run_rc=-; oh=-; eh=-; phase=build
+        if [[ $event == censored ]]; then state=censored; note_rc "$rc"
+        elif ((rc!=0)) || [[ ! -s ../case.elf ]]; then state=fail; note_rc "$rc"; note_rc 1
+        else
+            chmod +x ../case.elf
+            bound=$(sed -nE 's|^//@ +timeout: +([0-9]+) *$|\1|p' "$src" | head -1)
+            expected=$(sed -nE 's|^//@ +exit-code: +([0-9]+) *$|\1|p' "$src" | head -1)
+            bounded "$path/run" "${bound:-30}" ../case.elf
+            run_rc=$rc; phase=run
+            if [[ $event == censored ]]; then state=censored; note_rc "$rc"
+            else
+                oh=$(sha "$path/run.stdout"); eh=$(sha "$path/run.stderr")
+                state=pass
+                if ((run_rc!=${expected:-0})); then state=fail; note_rc "$rc"; note_rc 1; fi
+                while IFS= read -r marker; do
+                    if ! grep -Fq -- "$marker" "$path/run.stdout"; then state=fail; note_rc 1; fi
+                done < <(sed -nE 's|^//@ +expect-stdout(-contains)?:[[:space:]]*||p' "$src")
+            fi
+        fi
+        case "$state" in pass) ((++pass));; fail) ((++fail));; censored) ((++censored));; esac
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$src" "$state" "$phase" "$build_rc" "$run_rc" "$oh" "$eh" >>"$r/g$g.corpus"
+    done <"$work/corpus"
+    [[ $((pass+fail+censored)) == "$(wc -l <"$work/corpus")" ]]
+    record "r-$arm-corpus-$pass-$fail-$censored"
+    printf 'gen%d\t%d\t%d\t%d\n' "$g" "$pass" "$fail" "$censored" >>"$r/corpus-counts.tsv"
+    if [[ -n $base && -s $base/g$g.corpus ]]; then
+        awk -v kind=corpus -f "$work/compare.awk" "$base/g$g.corpus" "$r/g$g.corpus" | sort >"$r/g$g.corpus-delta"
+    fi
+}
+# This ELF has no section table. Account for RX bytes outside named intervals.
+field() { od -An -v -tu"$3" -N "$3" -j "$2" "$1" | tr -d '[:space:]'; }
+layout() {
+    local file=$1 table=$2 ph stride count entry i p flags v len first
+    ph=$(field "$file" 32 8); stride=$(field "$file" 54 2); count=$(field "$file" 56 2)
+    entry=$(field "$file" 24 8)
+    read -r _ first _ _ <"$table"
+    for ((i=0;i<count;i++)); do
+        p=$((ph+stride*i))
+        [[ $(field "$file" "$p" 4) == 1 ]] || continue
+        flags=$(field "$file" $((p+4)) 4)
+        ((flags & 1)) || continue
+        v=$(field "$file" $((p+16)) 8); len=$(field "$file" $((p+32)) 8)
+        awk -v va="$v" -v len="$len" -v entry="$entry" -v first="$first" '
+            {sum+=$3; if ($3==0) zero++}
+            END {print "rx_vaddr=" va,"rx_bytes=" len,"mapped_slots=" NR,"zero_width=" zero+0,
+                       "mapped_bytes=" sum,"prefix=" first-va,"startup=" va+len-entry;
+                 if (va+len>entry) print "P0 refuted by executable entry trampoline";
+                 if (sum!=entry-first) exit 2}' "$table"
+        return
+    done
+    return 2
+}
+tables=()
+for g in {1..7}; do
+    elf=../g$g
+    if ((g>=2)); then
+        bounded "$r/gen$g" 9000 env SOUNIO_NV2_SYMBOL_MAP="$r/g$g.map" "../g$((g-1))" build "$main" "$elf"
+        note_rc "$rc"
+        if [[ $event != exit || $rc != 0 || ! -s $elf ]]; then
+            echo "gen$g $event rc=$rc no accepted generation" >>"$r/incomplete"
+            note_rc 1; break
+        fi
+        chmod +x "$elf"
+    fi
+    digest=$(sha "$elf")
+    echo "$digest" >"$r/g$g.sha256"
+    record "r-$arm-gen$g-$digest"
+    cp "$elf" "$out/gen$g.elf"
+    if ((g>=2)); then
+        if "$work/slice" "$elf" "$r/g$g.map" >"$r/g$g.pending" 2>"$r/g$g.slice.stderr" && [[ -s $r/g$g.pending ]]; then
+            mv "$r/g$g.pending" "$r/g$g.table"
+            tables+=("$r/g$g.table")
+            layout "$elf" "$r/g$g.table" >"$r/g$g.layout"
+            if [[ -n $base ]]; then ref=$base/g$g.table; else ref=$r/g2.table; fi
+            if [[ -s $ref ]]; then
+                awk -v kind=table -f "$work/compare.awk" "$ref" "$r/g$g.table" | sort >"$r/g$g.fnchanged"
+                count=$(wc -l <"$r/g$g.fnchanged")
+                record "r-$arm-fnchanged-gen$g-$count"
+            else echo "no paired table for gen$g" >>"$r/incomplete"; note_rc 1; fi
+            if ((g>2)) && [[ -s $r/g$((g-1)).table ]]; then
+                awk -v kind=table -f "$work/compare.awk" "$r/g$((g-1)).table" "$r/g$g.table" | sort >"$r/g$g.adjacent"
+            fi
+        else
+            tables+=(-); note_rc 2; echo "gen$g unsliceable" >>"$r/incomplete"
+        fi
+    fi
+    bounded "$r/g$g.banner" 60 "$elf" --version
+    note_rc "$rc"
+    if [[ $event != exit || $rc != 0 ]] || ! grep -q '^Madaros v' "$r/g$g.banner.stdout"; then
+        echo "gen$g failed compiler identity" >>"$r/incomplete"; note_rc 1; break
+    fi
+    run_corpus "$g" "$elf"
+    # Persist this generation before the next long compile.
+    cp -au "$r/." "$out/"
+done
+while ((${#tables[@]}<6)); do tables+=(-); done
+"$work/slice" classify "${tables[@]}" >"$r/orbits" 2>"$r/orbits.stderr"
+if [[ ! -s $r/orbits || -f $r/incomplete || ! -s $r/g7.corpus ]]; then note_rc 1
+else
+    bash "$work/judge" "$arm" "$r" "$base" "$work/m2tc" >"$r/predictions"
+    if grep -qw refuted "$r/predictions"; then note_rc 1; fi
+    (cd "$r" && sha256sum commit corpus.txt g{1..7}.{corpus,sha256} g{2..7}.table) >"$r/reference.sha256"
+    cp -au "$r/." "$out/"
+    echo "$job" >"$out/.complete.pending"
+    mv "$out/.complete.pending" "$out/completed"
+fi
+exit "$worst"

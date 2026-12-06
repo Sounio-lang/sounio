@@ -1,0 +1,1 @@
+self-hosted/native/codegen_x86_linux.sio emit_builtin_print_int_into
