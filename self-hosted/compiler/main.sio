@@ -67,7 +67,6 @@ use ir::lower::{lower_rgn_backend_opt_in}
 use ir::lower::{lower_program_function_body_from_summary_with_epistemic}
 use ir::lower::{lower_fn_tuple_arr_reset, lower_fn_tuple_f64_arrays_collect, lower_fn_tuple_f64_array_mask}
 use ir::normalize::*
-use ir::serialize::{serialize_ir_module_ref}
 use ir::soir_v6_module::{soir_cli_encode, soir_cli_decode, soir_cli_instruction_count, soir_cli_mutate_body, SOIR_CLI_OK, SOIR_CLI_ERR_DIGEST}
 use ir::const_prop::{cp_check_load_imm, cp_empty_instrs, cp_make_test_func, cp_optimize_function}
 use ir::dce::{dce_check_nop, dce_empty_instrs, dce_make_test_func, dce_optimize_function}
@@ -1679,8 +1678,8 @@ fn compiler_preflight_ir_load(path: string) -> CompilerIrLoadResult with IO, Mut
     return compiler_ir_load_result_ok(*ir_result.module)
 }
 
-// Legacy #1161 representability checks used by --ir-dump; the first
-// D-21 sectioned consumer keeps these refusals for the same function ABI.
+// Shared #1161 representability checks for the function ABI used by the
+// sectioned SOIR v6 CLI profile.
 fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, Div, Alloc {
     if (*module).bss_total_size != 0 { return "module BSS globals (bss_total_size)" }
     if (*module).export_count != 0 { return "module export table" }
@@ -2182,24 +2181,37 @@ fn run_ir_dump_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
         panic("ir-dump failed")
     }
 
+    let output_path = compiler_mode_output_path(args, "")
+    if compiler_mode_has_flag(args, "-o") || compiler_mode_has_flag(args, "--output") {
+        if str_len(output_path) == 0 || str_char_at(output_path, 0) == 45 {
+            println("error: ir-dump: missing output path")
+            panic("ir-dump failed")
+        }
+    }
+
     let ir_result = compiler_preflight_ir_load(source_path)
     if !ir_result.ok {
         compiler_print_errors(ir_result.errors)
         panic("ir-dump failed")
     }
 
-    // --ir-dump deliberately stays on the legacy LSOI stream in D-21.
-    let reason = compiler_soir_unrepresentable(&ir_result.module)
+    let reason = compiler_soir_cli_unrepresentable(&ir_result.module)
     if str_len(reason) > 0 {
         println("error: ir-dump: SOIR v6 cannot represent " + reason + " -- refusing (nothing written)")
         panic("ir-dump failed")
     }
     var image: [i8; 131072] = [0; 131072]
-    var image_len: i64 = 0
-    serialize_ir_module_ref(&ir_result.module, &! image, &! image_len)
+    let image_len = soir_cli_encode(&ir_result.module, &! image)
     if image_len <= 0 {
-        println("error: ir-dump: the SOIR v6 writer refused this module (a field over its limits, or an image over 131072 bytes) -- refusing (nothing written)")
+        println("error: ir-dump: the sectioned SOIR v6 writer refused this module (unsupported IR record or image over 131072 bytes) -- refusing (nothing written)")
         panic("ir-dump failed")
+    }
+    if str_len(output_path) > 0 {
+        let written = write_file(output_path, image, image_len)
+        if written != image_len {
+            println("error: ir-dump: could not write sectioned SOIR v6 to " + output_path)
+            panic("ir-dump failed")
+        }
     }
     print("ir-dump: bytes=")
     print_int(image_len)
@@ -2207,7 +2219,7 @@ fn run_ir_dump_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
     print_int(ir_result.module.fn_count)
     print(" strings=")
     print_int(ir_result.module.string_count)
-    print("\n")
+    print(" format=SOIR-v6 sections=2\n")
 }
 
 fn run_ir_roundtrip_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
@@ -3719,7 +3731,7 @@ fn print_help() with IO {
     println("  build <source.sio> -o <file>  Compile source to native output")
     println("  run <source.sio>       Compile source through the public run lane")
     println("  --check <source.sio>   Run multimodule parse/resolve/typecheck preflight")
-    println("  --ir-dump <source.sio> Print IR byte/function/string summary")
+    println("  --ir-dump <source.sio> [-o FILE] Print SOIR v6 summary and optionally write the image")
     println("  --ir-roundtrip <source.sio>  Roundtrip the sectioned SOIR v6 CLI profile")
     println("  --science-boundary-closure <source.sio>  Emit the raw AST module-closure report")
     println("  --native-compile <source.sio>  Compile to native output (use -o/--output to choose path)")

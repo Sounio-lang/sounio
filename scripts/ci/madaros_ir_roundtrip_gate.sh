@@ -64,6 +64,46 @@ if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK" "$WORK/out" || ! grep -q "sect
 fi
 echo "$TAG: PASS mutation: invalid section checksum refused (rc=$rc)"
 
+# Validate the actual binary file, not just the textual dump receipt.
+dump_fixture=tests/fixtures/soir/v6_dump_with_string.sio
+raw --ir-dump "$dump_fixture" -o "$WORK/dump.soir" >"$WORK/dump.log" 2>&1 || {
+  cat "$WORK/dump.log" >&2
+  fail "could not write sectioned dump"
+}
+[[ -s "$WORK/dump.soir" ]] || fail "--ir-dump -o produced no file"
+dump_size="$(wc -c <"$WORK/dump.soir")"
+grep -Eq "^ir-dump: bytes=$dump_size functions=[1-9][0-9]* strings=1 format=SOIR-v6 sections=2$" "$WORK/dump.log" ||
+  fail "dump summary does not match the file"
+[[ "$(od -An -tx1 -N 5 "$WORK/dump.soir" | tr -d ' \n')" == 534f495206 ]] || fail "dump file lacks SOIR v6 magic"
+raw --ir-dump "$dump_fixture" --output "$WORK/dump-repeat.soir" >"$WORK/out" 2>&1
+cmp -s "$WORK/dump.soir" "$WORK/dump-repeat.soir" || fail "repeated dump bytes differ"
+raw --native-v2-compile tests/fixtures/soir/v6_dump_reader.sio -o "$WORK/reader" >"$WORK/out" 2>&1 || {
+  cat "$WORK/out" >&2
+  fail "could not compile dump reader"
+}
+chmod +x "$WORK/reader"
+(cd "$WORK" && timeout 30 ./reader) >"$WORK/out" 2>&1 || {
+  cat "$WORK/out" >&2
+  fail "the SOIR v6 decoder rejected the dump or lost its data"
+}
+grep -Fxq SOIR_D21_DUMP_FILE_PASS "$WORK/out" || fail "dump reader did not print its success marker"
+echo "$TAG: PASS on-disk SOIR v6 dump decodes and re-encodes byte-for-byte"
+
+rc=0
+raw --ir-dump tests/fixtures/soir/globals_extern_call.sio -o "$WORK/refused.soir" >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 && ! -e "$WORK/refused.soir" ]] || fail "unrepresentable IR did not refuse before output"
+grep -Fq 'module BSS globals' "$WORK/out" || fail "diagnostic did not identify unsupported BSS"
+
+rc=0
+raw --ir-dump "$dump_fixture" -o "$WORK/nonexistent/out.soir" >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "dump reported success at an unwritable path"
+grep -Fq 'could not write sectioned SOIR v6' "$WORK/out" || fail "missing dump I/O failure diagnostic"
+
+rc=0
+raw --ir-dump "$dump_fixture" -o >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "dump accepted a missing output argument"
+grep -Fq 'missing output path' "$WORK/out" || fail "missing output argument diagnostic"
+
 expect_refused --ir-roundtrip tests/fixtures/soir/globals_extern_call.sio
 expect_refused --ir-dump tests/fixtures/soir/globals_extern_call.sio
 expect_refused --ir-roundtrip tests/fixtures/soir/int_calls_roundtrip.sio

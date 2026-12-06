@@ -15,11 +15,12 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.architecture.s
 
 ## Current Madaros CLI profile (ADR-028 D-21)
 
-The reference below describes v1, not the current wire format. Madaros
-`--ir-roundtrip` uses a bounded **sectioned SOIR v6** graph/strings profile,
-distinct from the legacy `LSOI` stream still used by `--ir-dump` and other
-legacy consumers. It must decode at least one function with instructions and
-re-encode the decoded module to identical bytes.
+The reference below describes v1. Madaros `--ir-dump` and `--ir-roundtrip`
+use a bounded **sectioned SOIR v6** graph/strings profile. The dump prints the
+byte, function, and string counts and writes the binary image when given
+`-o FILE` or `--output FILE`. The roundtrip decodes at least one function with
+instructions and re-encodes the decoded module to identical bytes. Other
+legacy consumers still use the `LSOI` stream.
 
 The CLI profile uses the existing v6 container ABI: a 64-byte header and
 48-byte little-endian directory entries. The directory has exactly two
