@@ -1,0 +1,1339 @@
+// orbit_slice.sio — Sounio implementation of ELF per-function slicer and orbit classifier.
+// Mirrors orbit_slice.cpp byte-for-byte across modes:
+//   orbit_slice [slice] <elf> <map>
+//   orbit_slice audit <elf> <map>
+//   orbit_slice diff <a.tbl> <b.tbl>
+//   orbit_slice classify <gen2.tbl> <gen3.tbl> ...
+
+var G_SHA_K: [i64; 64] = [0; 64]
+var G_SHA_H: [i64; 8] = [0; 8]
+var G_SHA_W: [i64; 64] = [0; 64]
+var G_SHA_TAIL: [i64; 128] = [0; 128]
+var G_SHA_DIG: [i64; 8] = [0; 8]
+
+var G_SYM_VADDR: [i64; 32768] = [0; 32768]
+var G_SYM_ORIG: [i64; 32768] = [0; 32768]
+var G_SYM_NAME_OFF: [i64; 32768] = [0; 32768]
+var G_SYM_NAME_LEN: [i64; 32768] = [0; 32768]
+var G_SYM_IDX: [i64; 32768] = [0; 32768]
+var G_SYM_TMP: [i64; 32768] = [0; 32768]
+
+var G_FN_START: [i64; 32768] = [0; 32768]
+var G_FN_SIZE: [i64; 32768] = [0; 32768]
+var G_FN_ORIG: [i64; 32768] = [0; 32768]
+
+// Pools and table structures for diff and classify (up to 32768 unique fns x 8 gens)
+var G_NAME_POOL: [i8; 4194304] = [0; 4194304]
+var G_NAME_POOL_USED: i64 = 0
+
+var G_HASH_POOL: [i8; 16777216] = [0; 16777216]
+var G_HASH_POOL_USED: i64 = 0
+
+// Open-addressing hash table storing (uniq_id + 1), where 0 means empty
+var G_HT_IDX: [i64; 131072] = [0; 131072]
+
+var G_UNIQ_COUNT: i64 = 0
+var G_UNIQ_NAME_OFF: [i64; 32768] = [0; 32768]
+var G_UNIQ_NAME_LEN: [i64; 32768] = [0; 32768]
+var G_UNIQ_SORT: [i64; 32768] = [0; 32768]
+var G_UNIQ_TMP: [i64; 32768] = [0; 32768]
+
+// Per (gen, uniq_id) cell hash offsets; G_CELL_PRESENT=0 means absent ("-")
+var G_CELL_PRESENT: [i64; 262144] = [0; 262144]
+var G_CELL_HASH_OFF: [i64; 262144] = [0; 262144]
+var G_CELL_HASH_LEN: [i64; 262144] = [0; 262144]
+
+// Class encoding for classify output:
+//   kind: 0=FIXED_AT_GEN2, 1=DELAYED_FIXED, 2=PERIODIC, 3=UNSTABILIZED
+var G_FN_CLS_KIND: [i64; 32768] = [0; 32768]
+var G_FN_CLS_ARG1: [i64; 32768] = [0; 32768]
+var G_FN_CLS_ARG2: [i64; 32768] = [0; 32768]
+
+fn u32(x: i64) -> i64 {
+    x & 4294967295
+}
+
+fn rotr32(x: i64, n: i64) -> i64 {
+    let ux = u32(x)
+    u32((ux >> n) | (ux << (32 - n)))
+}
+
+fn sha256_init_k() with Mut {
+    G_SHA_K[0] = 1116352408
+    G_SHA_K[1] = 1899447441
+    G_SHA_K[2] = 3049323471
+    G_SHA_K[3] = 3921009573
+    G_SHA_K[4] = 961987163
+    G_SHA_K[5] = 1508970993
+    G_SHA_K[6] = 2453635748
+    G_SHA_K[7] = 2870763221
+    G_SHA_K[8] = 3624381080
+    G_SHA_K[9] = 310598401
+    G_SHA_K[10] = 607225278
+    G_SHA_K[11] = 1426881987
+    G_SHA_K[12] = 1925078388
+    G_SHA_K[13] = 2162078206
+    G_SHA_K[14] = 2614888103
+    G_SHA_K[15] = 3248222580
+    G_SHA_K[16] = 3835390401
+    G_SHA_K[17] = 4022224774
+    G_SHA_K[18] = 264347078
+    G_SHA_K[19] = 604807628
+    G_SHA_K[20] = 770255983
+    G_SHA_K[21] = 1249150122
+    G_SHA_K[22] = 1555081692
+    G_SHA_K[23] = 1996064986
+    G_SHA_K[24] = 2554220882
+    G_SHA_K[25] = 2821834349
+    G_SHA_K[26] = 2952996808
+    G_SHA_K[27] = 3210313671
+    G_SHA_K[28] = 3336571891
+    G_SHA_K[29] = 3584528711
+    G_SHA_K[30] = 113926993
+    G_SHA_K[31] = 338241895
+    G_SHA_K[32] = 666307205
+    G_SHA_K[33] = 773529912
+    G_SHA_K[34] = 1294757372
+    G_SHA_K[35] = 1396182291
+    G_SHA_K[36] = 1695183700
+    G_SHA_K[37] = 1986661051
+    G_SHA_K[38] = 2177026350
+    G_SHA_K[39] = 2456956037
+    G_SHA_K[40] = 2730485921
+    G_SHA_K[41] = 2820302411
+    G_SHA_K[42] = 3259730800
+    G_SHA_K[43] = 3345764771
+    G_SHA_K[44] = 3516065817
+    G_SHA_K[45] = 3600352804
+    G_SHA_K[46] = 4094571909
+    G_SHA_K[47] = 275423344
+    G_SHA_K[48] = 430227734
+    G_SHA_K[49] = 506948616
+    G_SHA_K[50] = 659060556
+    G_SHA_K[51] = 883997877
+    G_SHA_K[52] = 958139571
+    G_SHA_K[53] = 1322822218
+    G_SHA_K[54] = 1537002063
+    G_SHA_K[55] = 1747873779
+    G_SHA_K[56] = 1955562222
+    G_SHA_K[57] = 2024104815
+    G_SHA_K[58] = 2227730452
+    G_SHA_K[59] = 2361852424
+    G_SHA_K[60] = 2428436474
+    G_SHA_K[61] = 2756734187
+    G_SHA_K[62] = 3204031479
+    G_SHA_K[63] = 3329325298
+}
+
+fn sha256_compress_w() with Mut {
+    var t: i64 = 16
+    while t < 64 {
+        let w15 = G_SHA_W[(t - 15) as usize]
+        let w2 = G_SHA_W[(t - 2) as usize]
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+        G_SHA_W[t as usize] = u32(G_SHA_W[(t - 16) as usize] + s0 + G_SHA_W[(t - 7) as usize] + s1)
+        t = t + 1
+    }
+
+    var a = G_SHA_H[0]
+    var b = G_SHA_H[1]
+    var c = G_SHA_H[2]
+    var d = G_SHA_H[3]
+    var e = G_SHA_H[4]
+    var f = G_SHA_H[5]
+    var g = G_SHA_H[6]
+    var hh = G_SHA_H[7]
+
+    t = 0
+    while t < 64 {
+        let S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+        let ch = (e & f) ^ (u32(~e) & g)
+        let temp1 = u32(hh + S1 + ch + G_SHA_K[t as usize] + G_SHA_W[t as usize])
+        let S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = u32(S0 + maj)
+        hh = g
+        g = f
+        f = e
+        e = u32(d + temp1)
+        d = c
+        c = b
+        b = a
+        a = u32(temp1 + temp2)
+        t = t + 1
+    }
+
+    G_SHA_H[0] = u32(G_SHA_H[0] + a)
+    G_SHA_H[1] = u32(G_SHA_H[1] + b)
+    G_SHA_H[2] = u32(G_SHA_H[2] + c)
+    G_SHA_H[3] = u32(G_SHA_H[3] + d)
+    G_SHA_H[4] = u32(G_SHA_H[4] + e)
+    G_SHA_H[5] = u32(G_SHA_H[5] + f)
+    G_SHA_H[6] = u32(G_SHA_H[6] + g)
+    G_SHA_H[7] = u32(G_SHA_H[7] + hh)
+}
+
+fn sha256_slice(data: string, start_off: i64, len: i64) with Mut, Div {
+    G_SHA_H[0] = 1779033703
+    G_SHA_H[1] = 3144134277
+    G_SHA_H[2] = 1013904242
+    G_SHA_H[3] = 2773480762
+    G_SHA_H[4] = 1359893119
+    G_SHA_H[5] = 2600822924
+    G_SHA_H[6] = 528734635
+    G_SHA_H[7] = 1541459225
+
+    let full_blocks = len / 64
+    var blk: i64 = 0
+    while blk < full_blocks {
+        let base = start_off + blk * 64
+        var t: i64 = 0
+        while t < 16 {
+            let b0 = str_char_at(data, base + t * 4)
+            let b1 = str_char_at(data, base + t * 4 + 1)
+            let b2 = str_char_at(data, base + t * 4 + 2)
+            let b3 = str_char_at(data, base + t * 4 + 3)
+            G_SHA_W[t as usize] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+            t = t + 1
+        }
+        sha256_compress_w()
+        blk = blk + 1
+    }
+
+    let rem = len - full_blocks * 64
+    var i: i64 = 0
+    while i < 128 {
+        G_SHA_TAIL[i as usize] = 0
+        i = i + 1
+    }
+    let tail_src = start_off + full_blocks * 64
+    i = 0
+    while i < rem {
+        G_SHA_TAIL[i as usize] = str_char_at(data, tail_src + i)
+        i = i + 1
+    }
+    G_SHA_TAIL[rem as usize] = 128
+
+    var total_tail: i64 = 128
+    if rem + 1 + 8 <= 64 {
+        total_tail = 64
+    }
+    let bit_len = len * 8
+    var bi: i64 = 0
+    while bi < 8 {
+        G_SHA_TAIL[(total_tail - 1 - bi) as usize] = (bit_len >> (bi * 8)) & 255
+        bi = bi + 1
+    }
+
+    var t: i64 = 0
+    while t < 16 {
+        G_SHA_W[t as usize] = (G_SHA_TAIL[(t * 4) as usize] << 24) | (G_SHA_TAIL[(t * 4 + 1) as usize] << 16) | (G_SHA_TAIL[(t * 4 + 2) as usize] << 8) | G_SHA_TAIL[(t * 4 + 3) as usize]
+        t = t + 1
+    }
+    sha256_compress_w()
+
+    if total_tail == 128 {
+        t = 0
+        while t < 16 {
+            let off = 64 + t * 4
+            G_SHA_W[t as usize] = (G_SHA_TAIL[off as usize] << 24) | (G_SHA_TAIL[(off + 1) as usize] << 16) | (G_SHA_TAIL[(off + 2) as usize] << 8) | G_SHA_TAIL[(off + 3) as usize]
+            t = t + 1
+        }
+        sha256_compress_w()
+    }
+
+    i = 0
+    while i < 8 {
+        G_SHA_DIG[i as usize] = G_SHA_H[i as usize]
+        i = i + 1
+    }
+}
+
+fn print_hex_nibble(n: i64) with IO {
+    let d = n & 15
+    if d < 10 {
+        print_char(48 + d)
+    } else {
+        print_char(87 + d)
+    }
+}
+
+fn print_sha_dig() with IO {
+    var i: i64 = 0
+    while i < 8 {
+        let w = G_SHA_DIG[i as usize]
+        var nib: i64 = 0
+        while nib < 8 {
+            let sh = (7 - nib) * 4
+            print_hex_nibble((w >> sh) & 15)
+            nib = nib + 1
+        }
+        i = i + 1
+    }
+}
+
+fn print_hex_u64(val: i64) with IO, Mut {
+    print("0x")
+    if val == 0 {
+        print_char(48)
+        return
+    }
+    var buf: [i64; 16] = [0; 16]
+    var n: i64 = 0
+    var v = val
+    var nib: i64 = 0
+    // Support unsigned 64-bit values cleanly
+    while nib < 16 {
+        let d = (v >> (nib * 4)) & 15
+        buf[nib as usize] = d
+        if d != 0 {
+            n = nib + 1
+        }
+        nib = nib + 1
+    }
+    var k = n - 1
+    while k >= 0 {
+        print_hex_nibble(buf[k as usize])
+        k = k - 1
+    }
+}
+
+fn rd16(b: string, off: i64) -> i64 {
+    str_char_at(b, off) | (str_char_at(b, off + 1) << 8)
+}
+
+fn rd32(b: string, off: i64) -> i64 {
+    str_char_at(b, off) | (str_char_at(b, off + 1) << 8) | (str_char_at(b, off + 2) << 16) | (str_char_at(b, off + 3) << 24)
+}
+
+fn rd64(b: string, off: i64) -> i64 {
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        v = v | (str_char_at(b, off + i) << (i * 8))
+        i = i + 1
+    }
+    v
+}
+
+// Parse hex string slice [p, q) into signed i64 (unsigned 64-bit pattern).
+// Returns (ok: 1 or 0) via global G_HEX_OK and G_HEX_VAL.
+var G_HEX_OK: i64 = 0
+var G_HEX_VAL: i64 = 0
+
+fn parse_hex_slice(s: string, p_in: i64, q: i64) with Mut {
+    var i = p_in
+    if q - i >= 2 {
+        let c0 = str_char_at(s, i)
+        let c1 = str_char_at(s, i + 1)
+        if c0 == 48 && (c1 == 120 || c1 == 88) {
+            i = i + 2
+        }
+    }
+    if i >= q {
+        G_HEX_OK = 0
+        return
+    }
+    var v: i64 = 0
+    while i < q {
+        let c = str_char_at(s, i)
+        var d: i64 = -1
+        if c >= 48 && c <= 57 {
+            d = c - 48
+        } else if c >= 97 && c <= 102 {
+            d = c - 97 + 10
+        } else if c >= 65 && c <= 70 {
+            d = c - 65 + 10
+        }
+        if d < 0 {
+            G_HEX_OK = 0
+            return
+        }
+        v = (v << 4) | d
+        i = i + 1
+    }
+    G_HEX_VAL = v
+    G_HEX_OK = 1
+}
+
+fn str_lit_eq(a: string, b: string) -> bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    if la != lb {
+        return false
+    }
+    var i: i64 = 0
+    while i < la {
+        if str_char_at(a, i) != str_char_at(b, i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn sym_less(ia: i64, ib: i64) -> bool {
+    let va = G_SYM_VADDR[ia as usize]
+    let vb = G_SYM_VADDR[ib as usize]
+    if va != vb {
+        return va < vb
+    }
+    G_SYM_ORIG[ia as usize] < G_SYM_ORIG[ib as usize]
+}
+
+fn sym_mergesort(l: i64, r: i64) with Mut, Div {
+    if r - l <= 1 {
+        return
+    }
+    let mid = l + (r - l) / 2
+    sym_mergesort(l, mid)
+    sym_mergesort(mid, r)
+    var i = l
+    var j = mid
+    var k = l
+    while i < mid && j < r {
+        if sym_less(G_SYM_IDX[i as usize], G_SYM_IDX[j as usize]) {
+            G_SYM_TMP[k as usize] = G_SYM_IDX[i as usize]
+            i = i + 1
+        } else {
+            G_SYM_TMP[k as usize] = G_SYM_IDX[j as usize]
+            j = j + 1
+        }
+        k = k + 1
+    }
+    while i < mid {
+        G_SYM_TMP[k as usize] = G_SYM_IDX[i as usize]
+        i = i + 1
+        k = k + 1
+    }
+    while j < r {
+        G_SYM_TMP[k as usize] = G_SYM_IDX[j as usize]
+        j = j + 1
+        k = k + 1
+    }
+    k = l
+    while k < r {
+        G_SYM_IDX[k as usize] = G_SYM_TMP[k as usize]
+        k = k + 1
+    }
+}
+
+var G_ELF_ENTRY: i64 = 0
+var G_TEXT_VADDR: i64 = 0
+var G_TEXT_FOFF: i64 = 0
+var G_TEXT_FILESZ: i64 = 0
+var G_TEXT_END: i64 = 0
+var G_FN_REGION_END: i64 = 0
+var G_RAW_SYMS: i64 = 0
+var G_FN_COUNT: i64 = 0
+
+fn parse_elf_hdr(elf: string, elf_sz: i64) -> i64 with Mut, IO {
+    if elf_sz < 64 {
+        print("error: ELF too small\n")
+        return 1
+    }
+    if str_char_at(elf, 0) != 127 || str_char_at(elf, 1) != 69 || str_char_at(elf, 2) != 76 || str_char_at(elf, 3) != 70 {
+        print("error: Bad ELF magic\n")
+        return 1
+    }
+    if str_char_at(elf, 4) != 2 || str_char_at(elf, 5) != 1 {
+        print("error: Not ELF64 little-endian\n")
+        return 1
+    }
+    G_ELF_ENTRY = rd64(elf, 24)
+    let e_phoff = rd64(elf, 32)
+    let e_phentsize = rd16(elf, 54)
+    let e_phnum = rd16(elf, 56)
+    if e_phentsize != 56 {
+        print("error: Unexpected e_phentsize\n")
+        return 1
+    }
+    if e_phoff + e_phnum * 56 > elf_sz {
+        print("error: Program headers out of range\n")
+        return 1
+    }
+
+    var found: i64 = 0
+    var i: i64 = 0
+    while i < e_phnum {
+        let ph = e_phoff + i * 56
+        let p_type = rd32(elf, ph)
+        let p_flags = rd32(elf, ph + 4)
+        if p_type == 1 && (p_flags & 1) != 0 {
+            G_TEXT_FOFF = rd64(elf, ph + 8)
+            G_TEXT_VADDR = rd64(elf, ph + 16)
+            G_TEXT_FILESZ = rd64(elf, ph + 32)
+            G_TEXT_END = G_TEXT_VADDR + G_TEXT_FILESZ
+            found = 1
+            i = e_phnum
+        } else {
+            i = i + 1
+        }
+    }
+    if found == 0 {
+        print("error: No executable PT_LOAD segment\n")
+        return 1
+    }
+    if G_TEXT_FOFF + G_TEXT_FILESZ > elf_sz {
+        print("error: Text segment exceeds file\n")
+        return 1
+    }
+    0
+}
+
+fn parse_map_buf(mbuf: string, msz: i64) -> i64 with Mut, IO, Div {
+    G_RAW_SYMS = 0
+    var pos: i64 = 0
+    while pos < msz {
+        var line_end = pos
+        while line_end < msz && str_char_at(mbuf, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && str_char_at(mbuf, clean_end - 1) == 13 {
+            clean_end = clean_end - 1
+        }
+        var p = pos
+        while p < clean_end && (str_char_at(mbuf, p) == 32 || str_char_at(mbuf, p) == 9) {
+            p = p + 1
+        }
+        if p < clean_end {
+            var q = p
+            while q < clean_end && str_char_at(mbuf, q) != 32 && str_char_at(mbuf, q) != 9 {
+                q = q + 1
+            }
+            parse_hex_slice(mbuf, p, q)
+            if G_HEX_OK == 0 {
+                print("error: Bad hex vaddr in map\n")
+                return 1
+            }
+            while q < clean_end && (str_char_at(mbuf, q) == 32 || str_char_at(mbuf, q) == 9) {
+                q = q + 1
+            }
+            var r = clean_end
+            while r > q && (str_char_at(mbuf, r - 1) == 32 || str_char_at(mbuf, r - 1) == 9) {
+                r = r - 1
+            }
+            if q < r {
+                if G_RAW_SYMS >= 32768 {
+                    print("error: Symbol count exceeds capacity\n")
+                    return 1
+                }
+                let id = G_RAW_SYMS
+                G_SYM_VADDR[id as usize] = G_HEX_VAL
+                G_SYM_ORIG[id as usize] = id
+                G_SYM_NAME_OFF[id as usize] = q
+                G_SYM_NAME_LEN[id as usize] = r - q
+                G_SYM_IDX[id as usize] = id
+                G_RAW_SYMS = G_RAW_SYMS + 1
+            }
+        }
+        pos = line_end + 1
+    }
+    if G_RAW_SYMS > 1 {
+        sym_mergesort(0, G_RAW_SYMS)
+    }
+    0
+}
+
+fn build_sliced_ranges() -> i64 with Mut, IO {
+    G_FN_REGION_END = G_TEXT_END
+    if G_RAW_SYMS > 0 {
+        let last_id = G_SYM_IDX[(G_RAW_SYMS - 1) as usize]
+        let last_v = G_SYM_VADDR[last_id as usize]
+        if G_ELF_ENTRY >= last_v && G_ELF_ENTRY <= G_TEXT_END {
+            G_FN_REGION_END = G_ELF_ENTRY
+        }
+    }
+
+    G_FN_COUNT = 0
+    var i: i64 = 0
+    while i < G_RAW_SYMS {
+        let id = G_SYM_IDX[i as usize]
+        let start = G_SYM_VADDR[id as usize]
+        var next_start = G_FN_REGION_END
+        if i + 1 < G_RAW_SYMS {
+            let nid = G_SYM_IDX[(i + 1) as usize]
+            next_start = G_SYM_VADDR[nid as usize]
+        }
+        if start < G_TEXT_VADDR || next_start > G_TEXT_END || next_start < start {
+            print("error: Symbol range out of text segment\n")
+            return 1
+        }
+        let sz = next_start - start
+        if sz > 0 {
+            let fi = G_FN_COUNT
+            G_FN_START[fi as usize] = start
+            G_FN_SIZE[fi as usize] = sz
+            G_FN_ORIG[fi as usize] = id
+            G_FN_COUNT = G_FN_COUNT + 1
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn print_str_slice(s: string, off: i64, n: i64) with IO {
+    var i: i64 = 0
+    while i < n {
+        print_char(str_char_at(s, off + i))
+        i = i + 1
+    }
+}
+
+fn run_slice(elf_path: string, map_path: string) -> i64 with Mut, IO, Div {
+    let elf_sz = file_size(elf_path)
+    if elf_sz < 0 {
+        print("error: Cannot read ELF\n")
+        return 1
+    }
+    let elf = read_file(elf_path)
+    if parse_elf_hdr(elf, elf_sz) != 0 {
+        return 1
+    }
+    let map_sz = file_size(map_path)
+    if map_sz < 0 {
+        print("error: Cannot open map file\n")
+        return 1
+    }
+    let mbuf = read_file(map_path)
+    if parse_map_buf(mbuf, map_sz) != 0 {
+        return 1
+    }
+    if build_sliced_ranges() != 0 {
+        return 1
+    }
+
+    var fi: i64 = 0
+    while fi < G_FN_COUNT {
+        let orig = G_FN_ORIG[fi as usize]
+        let start = G_FN_START[fi as usize]
+        let sz = G_FN_SIZE[fi as usize]
+        let foff = G_TEXT_FOFF + (start - G_TEXT_VADDR)
+        sha256_slice(elf, foff, sz)
+        print_str_slice(mbuf, G_SYM_NAME_OFF[orig as usize], G_SYM_NAME_LEN[orig as usize])
+        print(" ")
+        print_hex_u64(start)
+        print(" ")
+        print_int(sz)
+        print(" ")
+        print_sha_dig()
+        print("\n")
+        fi = fi + 1
+    }
+    0
+}
+
+fn run_audit(elf_path: string, map_path: string) -> i64 with Mut, IO, Div {
+    let elf_sz = file_size(elf_path)
+    if elf_sz < 0 {
+        print("error: Cannot read ELF\n")
+        return 1
+    }
+    let elf = read_file(elf_path)
+    if parse_elf_hdr(elf, elf_sz) != 0 {
+        return 1
+    }
+    let map_sz = file_size(map_path)
+    if map_sz < 0 {
+        print("error: Cannot open map file\n")
+        return 1
+    }
+    let mbuf = read_file(map_path)
+    if parse_map_buf(mbuf, map_sz) != 0 {
+        return 1
+    }
+    if build_sliced_ranges() != 0 {
+        return 1
+    }
+
+    let bss_zero = G_RAW_SYMS - G_FN_COUNT
+    var covered: i64 = 0
+    var inter_gaps: i64 = 0
+    var overlaps: i64 = 0
+    var i: i64 = 0
+    while i < G_FN_COUNT {
+        covered = covered + G_FN_SIZE[i as usize]
+        if i > 0 {
+            let prev_end = G_FN_START[(i - 1) as usize] + G_FN_SIZE[(i - 1) as usize]
+            let cur_start = G_FN_START[i as usize]
+            if cur_start < prev_end {
+                overlaps = overlaps + 1
+            } else {
+                inter_gaps = inter_gaps + (cur_start - prev_end)
+            }
+        }
+        i = i + 1
+    }
+
+    var leading_gap: i64 = G_FN_REGION_END - G_TEXT_VADDR
+    var trailing_gap: i64 = 0
+    if G_FN_COUNT > 0 {
+        leading_gap = G_FN_START[0] - G_TEXT_VADDR
+        let last_end = G_FN_START[(G_FN_COUNT - 1) as usize] + G_FN_SIZE[(G_FN_COUNT - 1) as usize]
+        trailing_gap = G_FN_REGION_END - last_end
+    }
+    let trampoline_bytes = G_TEXT_END - G_FN_REGION_END
+    var p0: i64 = 0
+    if overlaps == 0 && leading_gap == 0 && trailing_gap == 0 && inter_gaps == 0 {
+        p0 = 1
+    }
+
+    print("text_vaddr=")
+    print_hex_u64(G_TEXT_VADDR)
+    print("\n")
+    print("e_entry=")
+    print_hex_u64(G_ELF_ENTRY)
+    print("\n")
+    print("text_end=")
+    print_hex_u64(G_TEXT_END)
+    print("\n")
+    print("fn_region_end=")
+    print_hex_u64(G_FN_REGION_END)
+    print("\n")
+    print("map_entries=")
+    print_int(G_RAW_SYMS)
+    print("\n")
+    print("bss_zero_size_entries=")
+    print_int(bss_zero)
+    print("\n")
+    print("function_entries=")
+    print_int(G_FN_COUNT)
+    print("\n")
+    print("covered_function_bytes=")
+    print_int(covered)
+    print("\n")
+    print("inter_function_gap_bytes=")
+    print_int(inter_gaps)
+    print("\n")
+    print("leading_gap_bytes=")
+    print_int(leading_gap)
+    print("\n")
+    print("trailing_gap_bytes=")
+    print_int(trailing_gap)
+    print("\n")
+    print("overlap_count=")
+    print_int(overlaps)
+    print("\n")
+    print("unmapped_entry_trampoline_bytes=")
+    print_int(trampoline_bytes)
+    print("\n")
+    print("p0_tiles_fn_region=")
+    print_int(p0)
+    print("\n")
+    0
+}
+
+fn hash_bytes_fnv(s: string, off: i64, n: i64) -> i64 {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < n {
+        h = (h ^ str_char_at(s, off + i)) * 16777619
+        h = h & 2147483647
+        i = i + 1
+    }
+    h
+}
+
+fn name_eq_str(uid: i64, s: string, off: i64, n: i64) -> bool {
+    if G_UNIQ_NAME_LEN[uid as usize] != n {
+        return false
+    }
+    let base = G_UNIQ_NAME_OFF[uid as usize]
+    var i: i64 = 0
+    while i < n {
+        let a = (G_NAME_POOL[(base + i) as usize] as i64) & 255
+        let b = str_char_at(s, off + i)
+        if a != b {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn intern_name(s: string, off: i64, n: i64) -> i64 with Mut, IO, Div {
+    let h = hash_bytes_fnv(s, off, n)
+    var slot = h & 131071
+    while true {
+        let entry = G_HT_IDX[slot as usize]
+        if entry == 0 {
+            if G_UNIQ_COUNT >= 32768 || G_NAME_POOL_USED + n > 4194304 {
+                print("error: Name pool capacity exceeded\n")
+                return -1
+            }
+            let uid = G_UNIQ_COUNT
+            G_UNIQ_COUNT = G_UNIQ_COUNT + 1
+            let noff = G_NAME_POOL_USED
+            var i: i64 = 0
+            while i < n {
+                G_NAME_POOL[(noff + i) as usize] = (str_char_at(s, off + i) & 255) as i8
+                i = i + 1
+            }
+            G_NAME_POOL_USED = G_NAME_POOL_USED + n
+            G_UNIQ_NAME_OFF[uid as usize] = noff
+            G_UNIQ_NAME_LEN[uid as usize] = n
+            G_UNIQ_SORT[uid as usize] = uid
+            G_HT_IDX[slot as usize] = uid + 1
+            return uid
+        }
+        let uid = entry - 1
+        if name_eq_str(uid, s, off, n) {
+            return uid
+        }
+        slot = (slot + 1) & 131071
+    }
+    -1
+}
+
+fn store_cell_hash(gen_idx: i64, uid: i64, s: string, off: i64, n: i64) -> i64 with Mut, IO {
+    if G_HASH_POOL_USED + n > 16777216 {
+        print("error: Hash pool capacity exceeded\n")
+        return 1
+    }
+    let hoff = G_HASH_POOL_USED
+    var i: i64 = 0
+    while i < n {
+        G_HASH_POOL[(hoff + i) as usize] = (str_char_at(s, off + i) & 255) as i8
+        i = i + 1
+    }
+    G_HASH_POOL_USED = G_HASH_POOL_USED + n
+    let cell = gen_idx * 32768 + uid
+    G_CELL_PRESENT[cell as usize] = 1
+    G_CELL_HASH_OFF[cell as usize] = hoff
+    G_CELL_HASH_LEN[cell as usize] = n
+    0
+}
+
+fn load_table_into_gen(gen_idx: i64, path: string) -> i64 with Mut, IO, Div {
+    let sz = file_size(path)
+    if sz < 0 {
+        print("error: Cannot open table: ")
+        print(path)
+        print("\n")
+        return 1
+    }
+    let buf = read_file(path)
+    var pos: i64 = 0
+    while pos < sz {
+        var line_end = pos
+        while line_end < sz && str_char_at(buf, line_end) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && str_char_at(buf, clean_end - 1) == 13 {
+            clean_end = clean_end - 1
+        }
+        // Skip empty / whitespace-only lines
+        var p = pos
+        while p < clean_end && (str_char_at(buf, p) == 32 || str_char_at(buf, p) == 9) {
+            p = p + 1
+        }
+        if p < clean_end {
+            // Token 1: name
+            let n0 = p
+            while p < clean_end && str_char_at(buf, p) != 32 && str_char_at(buf, p) != 9 { p = p + 1 }
+            let n1 = p
+            while p < clean_end && (str_char_at(buf, p) == 32 || str_char_at(buf, p) == 9) { p = p + 1 }
+            // Token 2: start
+            let s0 = p
+            while p < clean_end && str_char_at(buf, p) != 32 && str_char_at(buf, p) != 9 { p = p + 1 }
+            let s1 = p
+            while p < clean_end && (str_char_at(buf, p) == 32 || str_char_at(buf, p) == 9) { p = p + 1 }
+            // Token 3: size
+            let z0 = p
+            while p < clean_end && str_char_at(buf, p) != 32 && str_char_at(buf, p) != 9 { p = p + 1 }
+            let z1 = p
+            while p < clean_end && (str_char_at(buf, p) == 32 || str_char_at(buf, p) == 9) { p = p + 1 }
+            // Token 4: sha
+            let h0 = p
+            while p < clean_end && str_char_at(buf, p) != 32 && str_char_at(buf, p) != 9 { p = p + 1 }
+            let h1 = p
+
+            if n1 <= n0 || s1 <= s0 || z1 <= z0 || h1 <= h0 {
+                print("error: Malformed table line in ")
+                print(path)
+                print("\n")
+                return 1
+            }
+            let uid = intern_name(buf, n0, n1 - n0)
+            if uid < 0 {
+                return 1
+            }
+            if store_cell_hash(gen_idx, uid, buf, h0, h1 - h0) != 0 {
+                return 1
+            }
+        }
+        pos = line_end + 1
+    }
+    0
+}
+
+fn uniq_name_less(ua: i64, ub: i64) -> bool {
+    let la = G_UNIQ_NAME_LEN[ua as usize]
+    let lb = G_UNIQ_NAME_LEN[ub as usize]
+    let oa = G_UNIQ_NAME_OFF[ua as usize]
+    let ob = G_UNIQ_NAME_OFF[ub as usize]
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i: i64 = 0
+    while i < lim {
+        let ca = (G_NAME_POOL[(oa + i) as usize] as i64) & 255
+        let cb = (G_NAME_POOL[(ob + i) as usize] as i64) & 255
+        if ca != cb {
+            return ca < cb
+        }
+        i = i + 1
+    }
+    la < lb
+}
+
+fn uniq_mergesort(l: i64, r: i64) with Mut, Div {
+    if r - l <= 1 {
+        return
+    }
+    let mid = l + (r - l) / 2
+    uniq_mergesort(l, mid)
+    uniq_mergesort(mid, r)
+    var i = l
+    var j = mid
+    var k = l
+    while i < mid && j < r {
+        if uniq_name_less(G_UNIQ_SORT[i as usize], G_UNIQ_SORT[j as usize]) {
+            G_UNIQ_TMP[k as usize] = G_UNIQ_SORT[i as usize]
+            i = i + 1
+        } else {
+            G_UNIQ_TMP[k as usize] = G_UNIQ_SORT[j as usize]
+            j = j + 1
+        }
+        k = k + 1
+    }
+    while i < mid {
+        G_UNIQ_TMP[k as usize] = G_UNIQ_SORT[i as usize]
+        i = i + 1
+        k = k + 1
+    }
+    while j < r {
+        G_UNIQ_TMP[k as usize] = G_UNIQ_SORT[j as usize]
+        j = j + 1
+        k = k + 1
+    }
+    k = l
+    while k < r {
+        G_UNIQ_SORT[k as usize] = G_UNIQ_TMP[k as usize]
+        k = k + 1
+    }
+}
+
+fn cell_hash_eq(ga: i64, gb: i64, uid: i64) -> bool {
+    let ca = ga * 32768 + uid
+    let cb = gb * 32768 + uid
+    let pa = G_CELL_PRESENT[ca as usize]
+    let pb = G_CELL_PRESENT[cb as usize]
+    if pa != pb {
+        return false
+    }
+    if pa == 0 {
+        return true
+    }
+    let la = G_CELL_HASH_LEN[ca as usize]
+    let lb = G_CELL_HASH_LEN[cb as usize]
+    if la != lb {
+        return false
+    }
+    let oa = G_CELL_HASH_OFF[ca as usize]
+    let ob = G_CELL_HASH_OFF[cb as usize]
+    var i: i64 = 0
+    while i < la {
+        if G_HASH_POOL[(oa + i) as usize] != G_HASH_POOL[(ob + i) as usize] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn print_uniq_name(uid: i64) with IO {
+    let off = G_UNIQ_NAME_OFF[uid as usize]
+    let n = G_UNIQ_NAME_LEN[uid as usize]
+    var i: i64 = 0
+    while i < n {
+        print_char((G_NAME_POOL[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn print_cell_hash(g: i64, uid: i64) with IO {
+    let c = g * 32768 + uid
+    if G_CELL_PRESENT[c as usize] == 0 {
+        print("-")
+        return
+    }
+    let off = G_CELL_HASH_OFF[c as usize]
+    let n = G_CELL_HASH_LEN[c as usize]
+    var i: i64 = 0
+    while i < n {
+        print_char((G_HASH_POOL[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn run_diff(path_a: string, path_b: string) -> i64 with Mut, IO, Div {
+    if load_table_into_gen(0, path_a) != 0 {
+        return 1
+    }
+    if load_table_into_gen(1, path_b) != 0 {
+        return 1
+    }
+    if G_UNIQ_COUNT > 1 {
+        uniq_mergesort(0, G_UNIQ_COUNT)
+    }
+
+    var diff_cnt: i64 = 0
+    var i: i64 = 0
+    while i < G_UNIQ_COUNT {
+        let uid = G_UNIQ_SORT[i as usize]
+        if !cell_hash_eq(0, 1, uid) {
+            diff_cnt = diff_cnt + 1
+        }
+        i = i + 1
+    }
+    print("fnchanged ")
+    print_int(diff_cnt)
+    print("\n")
+
+    i = 0
+    while i < G_UNIQ_COUNT {
+        let uid = G_UNIQ_SORT[i as usize]
+        if !cell_hash_eq(0, 1, uid) {
+            let pa = G_CELL_PRESENT[uid as usize]
+            let pb = G_CELL_PRESENT[(32768 + uid) as usize]
+            if pa == 0 {
+                print("ADDED ")
+            } else if pb == 0 {
+                print("REMOVED ")
+            } else {
+                print("CHANGED ")
+            }
+            print_uniq_name(uid)
+            print(" ")
+            print_cell_hash(0, uid)
+            print(" ")
+            print_cell_hash(1, uid)
+            print("\n")
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn tables_equal(ga: i64, gb: i64) -> bool {
+    var i: i64 = 0
+    while i < G_UNIQ_COUNT {
+        if !cell_hash_eq(ga, gb, i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn print_class(kind: i64, arg1: i64, arg2: i64) with IO {
+    if kind == 0 {
+        print("FIXED_AT_GEN2")
+    } else if kind == 1 {
+        print("DELAYED_FIXED_AT_GEN")
+        print_int(arg1)
+    } else if kind == 2 {
+        print("PERIODIC_P")
+        print_int(arg1)
+        print("_AT_GEN")
+        print_int(arg2)
+    } else {
+        print("UNSTABILIZED_THROUGH_GEN")
+        print_int(arg1)
+    }
+}
+
+var G_RES_KIND: i64 = 0
+var G_RES_ARG1: i64 = 0
+var G_RES_ARG2: i64 = 0
+
+fn classify_table_sequence(m: i64) with Mut {
+    var all_same: i64 = 1
+    var i: i64 = 1
+    while i < m {
+        if !tables_equal(i, 0) {
+            all_same = 0
+            i = m
+        } else {
+            i = i + 1
+        }
+    }
+    if all_same == 1 {
+        G_RES_KIND = 0
+        G_RES_ARG1 = 0
+        G_RES_ARG2 = 0
+        return
+    }
+
+    var idx: i64 = 1
+    while idx + 1 < m {
+        var tail_same: i64 = 1
+        var t = idx + 1
+        while t < m {
+            if !tables_equal(t, idx) {
+                tail_same = 0
+                t = m
+            } else {
+                t = t + 1
+            }
+        }
+        if tail_same == 1 {
+            G_RES_KIND = 1
+            G_RES_ARG1 = idx + 2
+            G_RES_ARG2 = 0
+            return
+        }
+        idx = idx + 1
+    }
+
+    idx = 0
+    while idx + 2 < m {
+        var p: i64 = 2
+        while idx + p < m {
+            var periodic: i64 = 1
+            var t = idx
+            while t + p < m {
+                if !tables_equal(t, t + p) {
+                    periodic = 0
+                    t = m
+                } else {
+                    t = t + 1
+                }
+            }
+            if periodic == 1 {
+                G_RES_KIND = 2
+                G_RES_ARG1 = p
+                G_RES_ARG2 = idx + 2
+                return
+            }
+            p = p + 1
+        }
+        idx = idx + 1
+    }
+
+    G_RES_KIND = 3
+    G_RES_ARG1 = m + 1
+    G_RES_ARG2 = 0
+}
+
+fn classify_fn_sequence(uid: i64, m: i64) with Mut {
+    var all_same: i64 = 1
+    var i: i64 = 1
+    while i < m {
+        if !cell_hash_eq(i, 0, uid) {
+            all_same = 0
+            i = m
+        } else {
+            i = i + 1
+        }
+    }
+    if all_same == 1 {
+        G_RES_KIND = 0
+        G_RES_ARG1 = 0
+        G_RES_ARG2 = 0
+        return
+    }
+
+    var idx: i64 = 1
+    while idx + 1 < m {
+        var tail_same: i64 = 1
+        var t = idx + 1
+        while t < m {
+            if !cell_hash_eq(t, idx, uid) {
+                tail_same = 0
+                t = m
+            } else {
+                t = t + 1
+            }
+        }
+        if tail_same == 1 {
+            G_RES_KIND = 1
+            G_RES_ARG1 = idx + 2
+            G_RES_ARG2 = 0
+            return
+        }
+        idx = idx + 1
+    }
+
+    idx = 0
+    while idx + 2 < m {
+        var p: i64 = 2
+        while idx + p < m {
+            var periodic: i64 = 1
+            var t = idx
+            while t + p < m {
+                if !cell_hash_eq(t, t + p, uid) {
+                    periodic = 0
+                    t = m
+                } else {
+                    t = t + 1
+                }
+            }
+            if periodic == 1 {
+                G_RES_KIND = 2
+                G_RES_ARG1 = p
+                G_RES_ARG2 = idx + 2
+                return
+            }
+            p = p + 1
+        }
+        idx = idx + 1
+    }
+
+    G_RES_KIND = 3
+    G_RES_ARG1 = m + 1
+    G_RES_ARG2 = 0
+}
+
+fn run_classify(argc: i64) -> i64 with Mut, IO, Div {
+    let m = argc - 1
+    if m < 2 || m > 8 {
+        print("error: classify expects 2..8 table paths\n")
+        return 2
+    }
+    var g: i64 = 0
+    while g < m {
+        if load_table_into_gen(g, get_arg(1 + g)) != 0 {
+            return 1
+        }
+        g = g + 1
+    }
+    if G_UNIQ_COUNT > 1 {
+        uniq_mergesort(0, G_UNIQ_COUNT)
+    }
+
+    print("generations ")
+    print_int(m)
+    print("\n")
+
+    g = 1
+    while g < m {
+        var chg: i64 = 0
+        var i: i64 = 0
+        while i < G_UNIQ_COUNT {
+            if !cell_hash_eq(g - 1, g, i) {
+                chg = chg + 1
+            }
+            i = i + 1
+        }
+        print("fnchanged_gen")
+        print_int(g + 2)
+        print(" ")
+        print_int(chg)
+        print("\n")
+        g = g + 1
+    }
+
+    classify_table_sequence(m)
+    print("binary_table_orbit ")
+    print_class(G_RES_KIND, G_RES_ARG1, G_RES_ARG2)
+    print("\n")
+
+    var cnt0: i64 = 0
+    var cnt1: i64 = 0
+    var cnt2: i64 = 0
+    var cnt3: i64 = 0
+    var i: i64 = 0
+    while i < G_UNIQ_COUNT {
+        let uid = G_UNIQ_SORT[i as usize]
+        classify_fn_sequence(uid, m)
+        G_FN_CLS_KIND[i as usize] = G_RES_KIND
+        G_FN_CLS_ARG1[i as usize] = G_RES_ARG1
+        G_FN_CLS_ARG2[i as usize] = G_RES_ARG2
+        if G_RES_KIND == 0 {
+            cnt0 = cnt0 + 1
+        } else if G_RES_KIND == 1 {
+            cnt1 = cnt1 + 1
+        } else if G_RES_KIND == 2 {
+            cnt2 = cnt2 + 1
+        } else {
+            cnt3 = cnt3 + 1
+        }
+        i = i + 1
+    }
+
+    print("total_functions ")
+    print_int(G_UNIQ_COUNT)
+    print("\n")
+    print("count_FIXED_AT_GEN2 ")
+    print_int(cnt0)
+    print("\n")
+    print("count_DELAYED_FIXED ")
+    print_int(cnt1)
+    print("\n")
+    print("count_PERIODIC ")
+    print_int(cnt2)
+    print("\n")
+    print("count_UNSTABILIZED ")
+    print_int(cnt3)
+    print("\n")
+
+    i = 0
+    while i < G_UNIQ_COUNT {
+        let uid = G_UNIQ_SORT[i as usize]
+        print_uniq_name(uid)
+        print(" ")
+        print_class(G_FN_CLS_KIND[i as usize], G_FN_CLS_ARG1[i as usize], G_FN_CLS_ARG2[i as usize])
+        print("\n")
+        i = i + 1
+    }
+    0
+}
+
+fn main() -> i64 with Mut, IO, Div {
+    sha256_init_k()
+    let argc = arg_count()
+    if argc < 2 {
+        print("usage: orbit_slice [slice|audit] <elf> <map> | diff <a.tbl> <b.tbl> | classify <gen2.tbl> <gen3.tbl> ...\n")
+        return 2
+    }
+    let cmd = get_arg(0)
+    if str_lit_eq(cmd, "audit") {
+        if argc != 3 {
+            print("usage: orbit_slice audit <elf> <map>\n")
+            return 2
+        }
+        return run_audit(get_arg(1), get_arg(2))
+    }
+    if str_lit_eq(cmd, "diff") {
+        if argc != 3 {
+            print("usage: orbit_slice diff <a.tbl> <b.tbl>\n")
+            return 2
+        }
+        return run_diff(get_arg(1), get_arg(2))
+    }
+    if str_lit_eq(cmd, "classify") {
+        if argc < 3 {
+            print("usage: orbit_slice classify <gen2.tbl> <gen3.tbl> ...\n")
+            return 2
+        }
+        return run_classify(argc)
+    }
+    if str_lit_eq(cmd, "slice") {
+        if argc != 3 {
+            print("usage: orbit_slice slice <elf> <map>\n")
+            return 2
+        }
+        return run_slice(get_arg(1), get_arg(2))
+    }
+    if argc != 2 {
+        print("usage: orbit_slice [slice] <elf> <map>\n")
+        return 2
+    }
+    run_slice(get_arg(0), get_arg(1))
+}

@@ -1,0 +1,30 @@
+# M4 (Archetype: semantic defect with E non-empty and trigger absent from corpus)
+# Site: self-hosted/native/codegen_x86_linux.sio :: emit_builtin_read_file (builtin_id == 11)
+# Trigger: read_file(path) builtin call.
+# Reason: Prepends a leading newline (0x0a) at buf[0] and calls sys_read(fd, buf + 1, mmap_len - 2).
+#         Inside S', read_file is called on the build compile path E (lex_file_to_globals,
+#         module_frontend_load_import_file, module_frontend_named_import_terminal_is_type,
+#         compile_scan_incomplete_assignment, read_env), while T_C is empty on corpus_200.txt.
+#         seed (lean_single) emits gen1's own read_file cleanly, so gen1 = [[S']] runs healthy
+#         read_file on the corpus (gen1 passes where M0 passes) and emits the mutated read_file
+#         into gen2. gen2 then shifts every read source file by +1 line when building gen3
+#         (shifting embedded SRCMAP line numbers in gen3's .rodata so gen2 != gen3), and fails
+#         at least one corpus program (tests/run-pass/drift_gate_second_order_mean.sio, which
+#         ends in `}` with no trailing newline so its closing brace is truncated).
+# Base commit: f97c1e5c0f78b8c35ae2059871039db2f9772acf
+diff --git a/self-hosted/native/codegen_x86_linux.sio b/self-hosted/native/codegen_x86_linux.sio
+index 7ff0a38eb..6f549ad01 100644
+--- a/self-hosted/native/codegen_x86_linux.sio
++++ b/self-hosted/native/codegen_x86_linux.sio
+@@ -8494,8 +8494,11 @@ fn emit_builtin_read_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
+     // sys_read(fd, buf, mmap_len - 1)  -- leaves the final zero byte as NUL terminator
+     b = emit_byte(b, 0x48); b = emit_byte(b, 0x8b); b = emit_byte(b, 0x7d); b = emit_byte(b, 0xf0)  // mov rdi,[rbp-16] (fd)
+     b = emit_byte(b, 0x48); b = emit_byte(b, 0x89); b = emit_byte(b, 0xc6)       // mov rsi,rax (buf)
++    b = emit_byte(b, 0xc6); b = emit_byte(b, 0x06); b = emit_byte(b, 0x0a)       // mov byte [rsi],0x0a
++    b = emit_byte(b, 0x48); b = emit_byte(b, 0xff); b = emit_byte(b, 0xc6)       // inc rsi (buf+1)
+     b = emit_byte(b, 0x48); b = emit_byte(b, 0x8b); b = emit_byte(b, 0x55); b = emit_byte(b, 0xe0)  // mov rdx,[rbp-32] (mmap_len)
+     b = emit_byte(b, 0x48); b = emit_byte(b, 0xff); b = emit_byte(b, 0xca)       // dec rdx (mmap_len-1)
++    b = emit_byte(b, 0x48); b = emit_byte(b, 0xff); b = emit_byte(b, 0xca)       // dec rdx (mmap_len-2)
+     b = emit_byte(b, 0x31); b = emit_byte(b, 0xc0)                               // xor eax,eax (read)
+     b = emit_byte(b, 0x0f); b = emit_byte(b, 0x05)                               // syscall
+     // sys_close(fd)
