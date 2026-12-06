@@ -70,7 +70,7 @@ fn string_list_eq_sl(a: StringList, b: StringList) -> bool with Mut, Panic, Div 
     // `*a.tail` unwraps the Option and stops at the Box, so it types as Box and
     // not StringList. The tree's working idiom for a boxed tail is to match the
     // Option and deref the Box the match binds — see substitute_type_param_list
-    // (check.sio:770) and mangle_append_args (:593).
+    // (check.sio:770) and mangle_push_args.
     match a.tail {
         None => {
             match b.tail {
@@ -729,111 +729,237 @@ fn collect_type_params_rec(opt: Option<Box<TypeParamDefList> >, acc: TypeParamBu
     }
 }
 
-// Build a mangled name for a monomorphized generic struct.
-// e.g. Pair + [i64] => Pair__i64, Map + [i64, f64] => Map__i64__f64
-fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Panic, Div {
-    var result = Name { buf: [0; 384], len: 0 }
-    // Copy base name
-    var i: i64 = 0
-    while i < (*base).len && i < 120 {
-        result.buf[i as usize] = (*base).buf[i as usize]
-        i = i + 1
+// Monomorph names (ADR-034 decision 10, review 7425011036 on #3824).
+//
+// One encoding, shared byte for byte with the specializer
+// (spec_render_type_string / spec_mangle_name, specializer.sio):
+//
+//   mono(B, [a1..an]) = "_Mg" L(B) L(N(a1)) ... L(N(an))
+//   L(s)              = decimal(len(s)) "_" s
+//
+// N(a) is the name of an argument type: a primitive's spelling (`i64`,
+// `bool`, `string`, ...), a nominal type's name (which, for an instance, is
+// itself a mono name), or a tagged constructor: `_Mu` unit, `_Mr` L(N(T)) for
+// &T, `_Mw` L(N(T)) for &!T, `_Ms` / `_Mt` slice / mutable slice,
+// `_Ma` L(size) L(N(T)) array, `_Mp` L(N(e1))... tuple, `_Mk` L(name) L(id)
+// type parameter, `_Mn` never, `_Mx` an error type (only on a program that
+// already failed), `_Mq` an unresolved type (TyUnknown: the checker has no type
+// for the argument, e.g. the result of a cross-module turbofish call; every
+// such argument shares the one spelling, exactly as every error type shares
+// `_Mx`, and the specializer, which reads only written types, never sees it).
+// Every other form (fn types, Knowledge, ...) is refused.
+//
+// Injectivity. L is a prefix code, so "_Mg" L(B) L(x1)...L(xn) decodes to
+// exactly one (B, x1..xn). The N spellings are pairwise distinct: primitive
+// spellings are keywords, the tags start with `_M`, and the parser refuses a
+// user type name beginning with `_M` (E331), so no user type name is a mono
+// name or a tag. The former bracket spelling `B_Lb_a_Cm_b_Rb_` was not: a
+// user struct named `A_Lb_B_Rb_` was `A<B>`, and `Pair<A_Cm_B, C>` was
+// `Pair<A, B_Cm_C>`.
+//
+// Bound. Name.buf is 384 bytes; both manglers refuse past MANGLE_NAME_MAX
+// (380) instead of truncating. The specializer then emits no instance and the
+// checker reaches this function with the same arguments, the same string and
+// the same bound, and reports E330. A truncated name is never an identity.
+var MANGLE_REFUSALS: i64 = 0
+var MANGLE_REFUSAL_KIND: i64 = 0
+var MANGLE_REFUSAL_LEN: i64 = 0
+var MANGLE_REFUSAL_BUF: [i8; 384] = [0; 384]
+
+fn mangle_push(r: &! Name, ch: i8) with Mut, Panic, Div {
+    if (*r).len < 0 { return }
+    if (*r).len >= 380 {
+        (*r).len = 0 - 1
+        return
     }
-    result.len = i
-    // Append type argument names
-    mangle_append_args(&! result, args)
-    result
+    (*r).buf[(*r).len as usize] = ch
+    (*r).len = (*r).len + 1
 }
 
-fn mangle_append_args(result: &! Name, args: &TypeEntryList) with Mut, Panic, Div {
-    // Append "__"
-    if (*result).len < 126 {
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
-        (*result).buf[(*result).len as usize] = 95  // '_'
-        (*result).len = (*result).len + 1
+fn mangle_push_name(r: &! Name, n: &Name) with Mut, Panic, Div {
+    var j: i64 = 0
+    while j < (*n).len && (*r).len >= 0 {
+        mangle_push(r, (*n).buf[j as usize])
+        j = j + 1
     }
-    // Append the type name for head
-    mangle_append_type_name(result, &(*args).head)
-    // Recurse for tail
-    match (*args).tail {
+}
+
+fn mangle_push_decimal(r: &! Name, v: i64) with Mut, Panic, Div {
+    var digits: [i64; 24] = [0; 24]
+    var n: i64 = if v < 0 { 0 - v } else { v }
+    if v < 0 { mangle_push(r, 110) }  // 'n'
+    var count: i64 = 0
+    if n == 0 {
+        digits[0] = 0
+        count = 1
+    }
+    while n > 0 && count < 24 {
+        digits[count as usize] = n % 10
+        n = n / 10
+        count = count + 1
+    }
+    while count > 0 {
+        count = count - 1
+        mangle_push(r, (48 + digits[count as usize]) as i8)
+    }
+}
+
+// L(s): decimal length, `_`, s. A refused s (len < 0) refuses r.
+fn mangle_push_lp(r: &! Name, s: &Name) with Mut, Panic, Div {
+    if (*r).len < 0 { return }
+    if (*s).len < 0 {
+        (*r).len = (*s).len
+        return
+    }
+    mangle_push_decimal(r, (*s).len)
+    mangle_push(r, 95)  // '_'
+    mangle_push_name(r, s)
+}
+
+fn mangle_push_tag(r: &! Name, t: i8) with Mut, Panic, Div {
+    mangle_push(r, 95)  // '_'
+    mangle_push(r, 77)  // 'M'
+    mangle_push(r, t)
+}
+
+fn mangle_push_lit(r: &! Name, c0: i8, c1: i8, c2: i8, c3: i8, c4: i8, c5: i8, len: i64) with Mut, Panic, Div {
+    if len >= 1 { mangle_push(r, c0) }
+    if len >= 2 { mangle_push(r, c1) }
+    if len >= 3 { mangle_push(r, c2) }
+    if len >= 4 { mangle_push(r, c3) }
+    if len >= 5 { mangle_push(r, c4) }
+    if len >= 6 { mangle_push(r, c5) }
+}
+
+fn mangle_inner_component(ty: &TypeEntry) -> Name with Mut, Panic, Div {
+    match (*ty).inner {
+        None => {
+            var bad = Name { buf: [0; 384], len: 0 }
+            bad.len = 0 - 2
+            bad
+        }
+        Some(b) => mangle_type_component(&(*b))
+    }
+}
+
+fn mangle_push_tuple_elems(r: &! Name, elems: &TypeEntryList) with Mut, Panic, Div {
+    let e = mangle_type_component(&(*elems).head)
+    mangle_push_lp(r, &e)
+    match (*elems).tail {
         None => {}
-        Some(rest) => mangle_append_args(result, &(*rest))
+        Some(rest) => mangle_push_tuple_elems(r, &(*rest))
     }
 }
 
-fn mangle_append_type_name(result: &! Name, ty: &TypeEntry) with Mut, Panic, Div {
-    // For named types, copy the name; for primitives, use canonical short names
-    if (*ty).kind == TypeKind::TyI8 {
-        mangle_append_literal(result, 105, 56, 0, 0, 2)  // "i8"
-    } else if (*ty).kind == TypeKind::TyI32 {
-        mangle_append_literal(result, 105, 51, 50, 0, 3)  // "i32"
-    } else if (*ty).kind == TypeKind::TyI64 {
-        mangle_append_literal(result, 105, 54, 52, 0, 3)  // "i64"
-    } else if (*ty).kind == TypeKind::TyU8 {
-        mangle_append_literal(result, 117, 56, 0, 0, 2)  // "u8"
-    } else if (*ty).kind == TypeKind::TyU32 {
-        mangle_append_literal(result, 117, 51, 50, 0, 3)  // "u32"
-    } else if (*ty).kind == TypeKind::TyU64 {
-        mangle_append_literal(result, 117, 54, 52, 0, 3)  // "u64"
-    } else if (*ty).kind == TypeKind::TyF32 {
-        mangle_append_literal(result, 102, 51, 50, 0, 3)  // "f32"
-    } else if (*ty).kind == TypeKind::TyF64 {
-        mangle_append_literal(result, 102, 54, 52, 0, 3)  // "f64"
-    } else if (*ty).kind == TypeKind::TyF128 {
-        mangle_append_literal(result, 102, 49, 50, 56, 4)  // "f128"
-    } else if (*ty).kind == TypeKind::TyF256 {
-        mangle_append_literal(result, 102, 50, 53, 54, 4)  // "f256"
-    } else if (*ty).kind == TypeKind::TyBool {
-        mangle_append_literal(result, 98, 111, 111, 108, 4)  // "bool"
-    } else if (*ty).kind == TypeKind::TyParam {
-        // S3b: binder-scoped type parameter -- name, then k<id>. Injective per
-        // binder: two templates' `F` give two monomorphs, never one.
-        var j: i64 = 0
-        while j < (*ty).name.len && (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = (*ty).name.buf[j as usize]
-            (*result).len = (*result).len + 1
-            j = j + 1
-        }
-        if (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = 107
-            (*result).len = (*result).len + 1
-        }
-        s3b_mangle_append_decimal(result, (*ty).array_size)
-    } else if (*ty).kind == TypeKind::TyNamed {
-        // Copy the type's name
-        var j: i64 = 0
-        while j < (*ty).name.len && (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = (*ty).name.buf[j as usize]
-            (*result).len = (*result).len + 1
-            j = j + 1
+// N(ty). len == -1: past the bound; len == -2: a form with no injective name.
+fn mangle_type_component(ty: &TypeEntry) -> Name with Mut, Panic, Div {
+    var r = Name { buf: [0; 384], len: 0 }
+    let k = (*ty).kind
+    if k == TypeKind::TyI8 { mangle_push_lit(&! r, 105, 56, 0, 0, 0, 0, 2) }
+    else if k == TypeKind::TyI32 { mangle_push_lit(&! r, 105, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyI64 { mangle_push_lit(&! r, 105, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyU8 { mangle_push_lit(&! r, 117, 56, 0, 0, 0, 0, 2) }
+    else if k == TypeKind::TyU32 { mangle_push_lit(&! r, 117, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyU64 { mangle_push_lit(&! r, 117, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF32 { mangle_push_lit(&! r, 102, 51, 50, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF64 { mangle_push_lit(&! r, 102, 54, 52, 0, 0, 0, 3) }
+    else if k == TypeKind::TyF128 { mangle_push_lit(&! r, 102, 49, 50, 56, 0, 0, 4) }
+    else if k == TypeKind::TyF256 { mangle_push_lit(&! r, 102, 50, 53, 54, 0, 0, 4) }
+    else if k == TypeKind::TyBool { mangle_push_lit(&! r, 98, 111, 111, 108, 0, 0, 4) }
+    else if k == TypeKind::TyChar { mangle_push_lit(&! r, 99, 104, 97, 114, 0, 0, 4) }
+    else if k == TypeKind::TyString { mangle_push_lit(&! r, 115, 116, 114, 105, 110, 103, 6) }
+    else if k == TypeKind::TyNamed { mangle_push_name(&! r, &(*ty).name) }
+    else if k == TypeKind::TyUnit { mangle_push_tag(&! r, 117) }
+    else if k == TypeKind::TyNever { mangle_push_tag(&! r, 110) }
+    else if k == TypeKind::TyError { mangle_push_tag(&! r, 120) }
+    else if k == TypeKind::TyUnknown { mangle_push_tag(&! r, 113) }  // "_Mq"
+    else if k == TypeKind::TyParam {
+        // Binder-scoped type parameter: name and binder id, so two templates'
+        // `F` give two monomorphs, never one.
+        mangle_push_tag(&! r, 107)
+        mangle_push_lp(&! r, &(*ty).name)
+        var id = Name { buf: [0; 384], len: 0 }
+        mangle_push_decimal(&! id, (*ty).array_size)
+        mangle_push_lp(&! r, &id)
+    } else if k == TypeKind::TyRef || k == TypeKind::TyRefMut || k == TypeKind::TySlice || k == TypeKind::TySliceMut {
+        var t: i8 = 114  // 'r'
+        if k == TypeKind::TyRefMut { t = 119 }  // 'w'
+        if k == TypeKind::TySlice { t = 115 }  // 's'
+        if k == TypeKind::TySliceMut { t = 116 }  // 't'
+        mangle_push_tag(&! r, t)
+        let inner = mangle_inner_component(ty)
+        mangle_push_lp(&! r, &inner)
+    } else if k == TypeKind::TyArray {
+        mangle_push_tag(&! r, 97)  // 'a'
+        var size = Name { buf: [0; 384], len: 0 }
+        mangle_push_decimal(&! size, (*ty).array_size)
+        mangle_push_lp(&! r, &size)
+        let inner = mangle_inner_component(ty)
+        mangle_push_lp(&! r, &inner)
+    } else if k == TypeKind::TyTuple {
+        mangle_push_tag(&! r, 112)  // 'p'
+        match (*ty).tuple_elems {
+            None => {}
+            Some(el) => mangle_push_tuple_elems(&! r, &(*el))
         }
     } else {
-        // Fallback: append "T"
-        if (*result).len < 384 {
-            (*result).buf[(*result).len as usize] = 84  // 'T'
-            (*result).len = (*result).len + 1
-        }
+        r.len = 0 - 2
+    }
+    r
+}
+
+fn mangle_push_args(r: &! Name, args: &TypeEntryList) with Mut, Panic, Div {
+    let a = mangle_type_component(&(*args).head)
+    mangle_push_lp(r, &a)
+    match (*args).tail {
+        None => {}
+        Some(rest) => mangle_push_args(r, &(*rest))
     }
 }
 
-fn mangle_append_literal(result: &! Name, c0: i8, c1: i8, c2: i8, c3: i8, len: i64) with Mut, Panic, Div {
-    if len >= 1 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c0
-        (*result).len = (*result).len + 1
+// Name of the monomorph of `base` at `args`. A refused name is recorded in
+// MANGLE_REFUSALS (the first one's base and reason kept for the message),
+// reported as E330 and folded into had_error by
+// checker_flush_unemitted_type_errors_mut, and the fixed `_Mz` is returned,
+// which no successful mangle produces.
+fn mangle_generic_name(base: &Name, args: &TypeEntryList) -> Name with Mut, Panic, Div {
+    var result = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! result, 103)  // "_Mg"
+    mangle_push_lp(&! result, base)
+    mangle_push_args(&! result, args)
+    if result.len >= 0 { return result }
+    if MANGLE_REFUSALS == 0 {
+        MANGLE_REFUSAL_KIND = result.len
+        var j: i64 = 0
+        while j < (*base).len && j < 384 {
+            MANGLE_REFUSAL_BUF[j as usize] = (*base).buf[j as usize]
+            j = j + 1
+        }
+        MANGLE_REFUSAL_LEN = j
     }
-    if len >= 2 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c1
-        (*result).len = (*result).len + 1
+    MANGLE_REFUSALS = MANGLE_REFUSALS + 1
+    var z = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! z, 122)  // "_Mz"
+    z
+}
+
+fn mangle_report_refusals_mut(c: *mut Checker) with Mut, IO {
+    if MANGLE_REFUSALS == 0 { return }
+    print("error[E330]: a generic instance has no injective name: the instance of `")
+    var j: i64 = 0
+    while j < MANGLE_REFUSAL_LEN {
+        print_char(MANGLE_REFUSAL_BUF[j as usize] as i64)
+        j = j + 1
     }
-    if len >= 3 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c2
-        (*result).len = (*result).len + 1
+    if MANGLE_REFUSAL_KIND == 0 - 1 {
+        print("` would pass 380 bytes; a truncated name would let two instances share one type, so it is refused\n")
+    } else {
+        print("` has a type argument of a form with no instance spelling (fn type, Knowledge or similar), so it is refused\n")
     }
-    if len >= 4 && (*result).len < 384 {
-        (*result).buf[(*result).len as usize] = c3
-        (*result).len = (*result).len + 1
-    }
+    MANGLE_REFUSALS = 0
+    (*c).error_count = (*c).error_count + 1
+    (*c).had_error = true
+    (*c).diag_emitted = true
 }
 
 // Bind direct (`v: F`) and one-level array (`values: [F; N]`) generic struct
@@ -2067,11 +2193,16 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
     c
 }
 
+// D-17 / KL-20: expected monomorphized generic enum index in EnumTable for
+// bidirectional variant construction (`let x: E<i64> = E::Value(42)`), -1 if none.
+var CHECK_EXPECTED_MONO_ENUM_IDX: i64 = -1
+
 pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
     // Fresh per Checker instance -- every entry point that allocates one
     // (check_modules_verdict_boot4_with_visibility et al.) calls this once
     // before its own collect-items pass, so this is the correct, single
     // reset point for CHECKER_USE_MODULE_HASH (see its own comment).
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     checker_use_module_reset()
     ns_summary_reset()
     ns_call_args_reset()
@@ -2337,6 +2468,7 @@ fn checker_note_type_error_mut(c: *mut Checker) with Mut {
 // Boot4/modular path uses checker_check_items_inplace which notes errors via
 // checker_note_type_error_mut without emitting; this closes the silent gap.
 pub fn checker_flush_unemitted_type_errors_mut(c: *mut Checker) with Mut, IO {
+    mangle_report_refusals_mut(c)
     if (*c).had_error && !(*c).diag_emitted {
         print("error[E000]: type checking failed\n")
         (*c).diag_emitted = true
@@ -2940,8 +3072,29 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
                     return ty_named(mangled)
                 }
             }
+            // D-17 / KL-20: generic enum type instantiation `E<i64>` -> `E__i64`.
+            let enum_tmpl_idx = enum_table_find((*c).enums, name)
+            if enum_tmpl_idx >= 0 {
+                let etmpl = enum_table_get((*c).enums, enum_tmpl_idx)
+                if !etmpl.is_generic_template {
+                    checker_report_error_at_inplace(c, span, 318, 0, 0, 0)
+                    return ty_error()
+                }
+                let lowered_enum_args = checker_lower_type_expr_list_mut(c, *args)
+                return checker_mono_enum_inplace(c, enum_tmpl_idx, lowered_enum_args, span)
+            }
         }
-        None => {}
+        None => {
+            // D-17 / KL-20: bare generic enum name without `<T>` is refused (E318).
+            let enum_bare_idx = enum_table_find((*c).enums, name)
+            if enum_bare_idx >= 0 {
+                let ebare = enum_table_get((*c).enums, enum_bare_idx)
+                if ebare.is_generic_template && !checker_name_is_type_param_in_scope(c, name) {
+                    checker_report_error_at_inplace(c, span, 318, 0, 0, 0)
+                    return ty_error()
+                }
+            }
+        }
     }
     checker_lower_named_type_mut(c, path)
 }
@@ -6529,11 +6682,31 @@ fn checker_bind_enum_variant_constructors_inplace(c: *mut Checker, variants: Opt
 fn checker_collect_enum_def_inplace(c: *mut Checker, name: Name, opt: Option<Box<EnumDef> >, visibility: Visibility, defining_module: AstPath) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(ed) => {
+            var has_tp_header = false
+            match (*ed).type_params {
+                Some(_) => { has_tp_header = true }
+                None => {}
+            }
+            let tp_result = collect_type_params((*ed).type_params)
+            var shape_ok = true
+            if has_tp_header {
+                shape_ok = enum_def_generic_shape_supported(&(*ed), tp_result)
+                if !shape_ok {
+                    checker_report_error_at_inplace(c, (*ed).span, 264, 0, 0, 0)
+                }
+            }
+            let saved_tp = (*c).current_type_params
+            (*c).current_type_params = tp_result
             let vr = checker_collect_variants_mut(c, (*ed).variants)
+            (*c).current_type_params = saved_tp
             let info = EnumInfo {
                 name: name,
                 variants: vr.variants,
                 variant_count: vr.count,
+                type_param_count: tp_result.count,
+                type_param_names: tp_result.names,
+                is_generic_template: has_tp_header,
+                is_unsupported_generic: has_tp_header && !shape_ok,
                 visibility_kind: visibility.kind,
                 defining_module_id: (*c).current_module_id,
                 visibility: visibility,
@@ -6663,25 +6836,25 @@ fn checker_name_is_type_param_in_scope(c: *mut Checker, name: Name) -> bool with
     false
 }
 
-// `a` is `base` or an instance name of it (`base__...`).
+// `a` is `base` or an instance name of it (`_Mg` L(base) ..., mangle_generic_name).
 fn lit_name_is_own_instance(a: Name, base: Name) -> bool with Mut, Panic, Div {
-    if a.len < base.len {
+    if name_eq(a, base) {
+        return true
+    }
+    var prefix = Name { buf: [0; 384], len: 0 }
+    mangle_push_tag(&! prefix, 103)  // "_Mg"
+    mangle_push_lp(&! prefix, &base)
+    if prefix.len < 0 || a.len < prefix.len {
         return false
     }
     var i: i64 = 0
-    while i < base.len {
-        if a.buf[i as usize] != base.buf[i as usize] {
+    while i < prefix.len {
+        if a.buf[i as usize] != prefix.buf[i as usize] {
             return false
         }
         i = i + 1
     }
-    if a.len == base.len {
-        return true
-    }
-    if a.len >= base.len + 2 && a.buf[base.len as usize] == 95 && a.buf[(base.len + 1) as usize] == 95 {
-        return true
-    }
-    false
+    true
 }
 
 // A struct literal's parameter `pname` is the in-scope parameter of the same name when the literal sits in
@@ -8010,7 +8183,10 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             borrow_push_scope_mut(&!(*c).borrows)
             checker_push_const_scope_inplace(c)
             checker_bind_fn_params_inplace(c, (*fd).params)
+            let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+            CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
                 let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
@@ -8062,6 +8238,15 @@ fn checker_check_impl_methods_inplace(c: *mut Checker, opt: Option<Box<ItemList>
 fn checker_check_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            // D-17 / KL-20: impl blocks on generic enums are outside the minimal slice.
+            if (*id).target_type.kind == TypeExprKind::TypeNamed && (*id).target_type.path.seg_count > 0 {
+                let gen_e_base = checker_string_list_nth_name((*id).target_type.path.segments, (*id).target_type.path.seg_count - 1)
+                let gen_e_idx = enum_table_find((*c).enums, gen_e_base)
+                if gen_e_idx >= 0 && enum_table_get((*c).enums, gen_e_idx).is_generic_template {
+                    checker_report_error_at_inplace(c, (*id).span, 264, 0, 0, 0)
+                    return
+                }
+            }
             // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
             // still names the last body checked).
             let s3b_saved_fndef = TB_CUR_FNDEF
@@ -8327,6 +8512,13 @@ fn checker_claim_impl_method_symbols_inplace(c: *mut Checker, id: Box<ImplDef>, 
 fn checker_collect_impl_def_inplace(c: *mut Checker, opt: Option<Box<ImplDef> >) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(id) => {
+            if (*id).target_type.kind == TypeExprKind::TypeNamed && (*id).target_type.path.seg_count > 0 {
+                let gen_e_base = checker_string_list_nth_name((*id).target_type.path.segments, (*id).target_type.path.seg_count - 1)
+                let gen_e_idx = enum_table_find((*c).enums, gen_e_base)
+                if gen_e_idx >= 0 && enum_table_get((*c).enums, gen_e_idx).is_generic_template {
+                    return
+                }
+            }
             // S3b: the impl target is lowered with no fn binder in scope (TB_CUR_FNDEF
             // still names the last body checked).
             let s3b_saved_fndef = TB_CUR_FNDEF
@@ -8581,7 +8773,10 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             checker_push_const_scope_inplace(c)
             checker_bind_fn_params_inplace(c, (*fd).params)
             (*c).escape_provenance = 0
+            let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+            CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
                 let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
@@ -8839,6 +9034,7 @@ fn checker_expr_provenance_opt(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 
 }
 
 fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let saved_tail_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     var cursor = opt
     var last_ty = ty_unit()
     while true {
@@ -8851,7 +9047,18 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                 // statement's literal. The E008 return-narrow (checker_collect_fn_
                 // def_inplace) depends on this being the tail's literalness.
                 (*c).last_literal_kind = 0
+                var is_tail_expr = false
+                match (*list).tail {
+                    None => {
+                        if (*list).head.kind == StmtKind::StmtExpr {
+                            is_tail_expr = true
+                        }
+                    }
+                    Some(_) => {}
+                }
+                CHECK_EXPECTED_MONO_ENUM_IDX = if is_tail_expr { saved_tail_ctx } else { 0 - 1 }
                 last_ty = checker_check_stmt_inplace(c, (*list).head)
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 // Capture the escape provenance of the block's TAIL expression
                 // (the value the block/function yields) while the AST is still live;
                 // the return-compatibility site only sees the TypeEntry.
@@ -8870,6 +9077,7 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
             None => break
         }
     }
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_tail_ctx
     last_ty
 }
 
@@ -9278,7 +9486,10 @@ fn checker_report_unit_return_mismatch_inplace(c: *mut Checker, span: Span, val_
 
 fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     (*c).last_literal_kind = 0  // so the flag reflects ONLY this return value expr
+    let saved_ret_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
     let val_ty = checker_check_opt_expr_inplace(c, e.left)
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_ret_ctx
     match e.left {
         Some(val_expr) => {
             // `return expr` must get the same four-axis epistemic enforcement as the
@@ -9450,6 +9661,15 @@ fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, P
     // silently fell through to the `_` wildcard → by-value check_expr → runaway
     // recursion that SIGSEGVs/OOMs on any function body (`fn main(){1}`). The
     // if-chain compiles correctly. Root-caused 2026-06-01 by 10-step bisection.
+    let saved_expr_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    if e.kind != ExprKind::ExprPath
+        && e.kind != ExprKind::ExprCall
+        && e.kind != ExprKind::ExprIf
+        && e.kind != ExprKind::ExprBlock
+        && e.kind != ExprKind::ExprMatch
+        && e.kind != ExprKind::ExprStructLit {
+        CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+    }
     var result = ty_error()
     let group_a = checker_check_expr_group_a_inplace(c, e)
     if group_a.0 {
@@ -9462,6 +9682,7 @@ fn checker_check_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, P
             result = checker_check_expr_mut(c, e)
         }
     }
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_expr_ctx
     if (*c).expr_depth > 0 {
         (*c).expr_depth = (*c).expr_depth - 1
     }
@@ -10159,12 +10380,36 @@ fn checker_binding_is_local_function(c:*mut Checker,name:Name)->bool with Mut,Di
 }
 
 fn checker_check_path_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let ctx_mono_idx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     let first_name = checker_copy_string_list_to_name(e.path.segments)
     let enum_idx = enum_table_find((*c).enums, first_name)
     if enum_idx >= 0 {
         let ei = enum_table_get((*c).enums, enum_idx)
         if (*c).enforce_visibility && !checker_enum_visible_inplace(c, enum_idx) {
             checker_report_private_enum_inplace(c, e.span, enum_idx, first_name)
+        }
+        if ei.is_generic_template {
+            if e.path.seg_count < 2 {
+                checker_report_error_at_inplace(c, e.span, 318, 0, 0, 0)
+                return ty_error()
+            }
+            let vname = checker_copy_string_list_tail_to_name(e.path.segments)
+            if !variant_info_list_has(ei.variants, vname) {
+                checker_report_error_at_inplace(c, e.span, 12, 0, 0, 0)
+                return ty_error()
+            }
+            let vfields = variant_info_list_find_fields(ei.variants, vname)
+            let nf = field_info_list_count(vfields)
+            if nf > 0 {
+                checker_report_error_at_inplace(c, e.span, 277, 0, nf, 0)
+                return ty_error()
+            }
+            let mono_idx = checker_resolve_generic_enum_use_inplace(c, enum_idx, e.type_args, ctx_mono_idx, e.span)
+            if mono_idx < 0 {
+                return ty_error()
+            }
+            return ty_named(enum_table_get((*c).enums, mono_idx).name)
         }
         ty_named(first_name)
     } else {
@@ -11507,6 +11752,8 @@ fn checker_merge_ns_reassigned_inplace(c: *mut Checker) with Mut, Panic, Div, IO
 }
 
 fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let saved_if_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     let cond_ty = checker_check_opt_expr_inplace(c, e.left)
     // Condition must be bool (skip E006 when the condition already failed typechecking).
     if !is_error_or_unknown(cond_ty) && !is_bool_type(cond_ty) {
@@ -11531,7 +11778,9 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     }
     checker_branch_enter_inplace(c)
     checker_ns_branch_enter_inplace(c)
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
     let then_ty = checker_check_opt_block_inplace(c, e.block)
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     checker_branch_then_done_inplace(c)
     (*c).refine_cond_env = saved_cond_env
     // The `match` stays the TAIL expression and the merge is called from inside
@@ -11546,7 +11795,9 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // reassigned_inplace's single decrement below balances it
             // exactly. A second enter here would double-count against that
             // one decrement and leave ns_branch_depth permanently elevated.
+            CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
             let else_ty = checker_check_expr_inplace(c, *else_e)
+            CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
             (*c).refine_cond_env = saved_cond_env
             // #830: an unsuffixed float literal arm adopts a narrower float type
             // from the sibling arm (`if c { x_f32 } else { 0.0 }`), mirroring
@@ -11606,6 +11857,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             if checker_if_arms_are_float_literal_tails(e) {
                 (*c).last_literal_kind = 2
             }
+            CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
             joined
         }
         None => {
@@ -11621,6 +11873,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // then-side ever called checker_ns_branch_enter_inplace) and
             // this call correctly decrements it back to 0 and clears the list.
             checker_merge_ns_reassigned_inplace(c)
+            CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
             ty_unit()
         }
     }
@@ -12557,6 +12810,8 @@ fn checker_check_index_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, 
 // returns ty_unit() exactly as check_match_arms' None branch.
 fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // Scrutinee via the *mut spine (faithful to check_match_expr's self.check_opt_expr(e.left)).
+    let saved_match_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     let scrut_ty = checker_check_opt_expr_inplace(c, e.left)
     // Iterate the arm list. The FIRST arm's body type is the match result type
     // (check_match_arms' first_ty); each REMAINING arm's body type is compared against it
@@ -12576,7 +12831,9 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         match cursor {
             Some(list) => {
                 let arm = (*list).head
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
                 let arm_ty_raw = checker_check_match_arm_inplace(c, arm, scrut_ty)
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 // #830: an arm whose value is an unsuffixed float literal adopts a
                 // narrower float type from its sibling arms, as at the if/else join.
                 // A literal arm after an f32 arm narrows here; f32 arriving after
@@ -12656,6 +12913,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // result-value-join role as the if/else site.
     checker_merge_ns_reassigned_inplace(c)
     checker_check_payload_enum_match_exhaustive_inplace(c, e, scrut_ty)
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_match_ctx
     result_ty
 }
 
@@ -13317,6 +13575,10 @@ fn checker_check_struct_lit_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
         if enum_idx >= 0 {
             let variant_name = checker_copy_string_list_tail_to_name(e.path.segments)
             let ei = enum_table_get((*c).enums, enum_idx)
+            if ei.is_generic_template {
+                checker_report_error_at_inplace(c, e.span, 264, 0, 0, 0)
+                return ty_error()
+            }
             if variant_info_list_has(ei.variants, variant_name) {
                 let vfields = variant_info_list_find_fields(ei.variants, variant_name)
                 // KL-20: a struct-variant payload is stored in the enum's tagged cell
@@ -14270,7 +14532,10 @@ fn checker_check_call_args_inplace(c: *mut Checker, args: ExprListHandle, params
         if suppress_arg_consume {
             (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
         }
+        let saved_arg_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+        CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, param_info.ty)
         let arg_ty = checker_check_expr_inplace(c, arg_expr)
+        CHECK_EXPECTED_MONO_ENUM_IDX = saved_arg_enum_ctx
         ns_call_args_record(idx, arg_ty.kind == TypeKind::TyKnowledge, arg_ty.noise_set_id, arg_ty.knight_set_id)
         if implicit_borrow && param_info.ty.kind == TypeKind::TyRefMut {
             ns_field_widen_var_entries(c, arg_expr.name)
@@ -16517,6 +16782,49 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
 
 
 fn checker_check_call_indirect_inplace(c: *mut Checker, e: Expr, callee_is_local_fn: bool) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, 0 - 1)
+}
+
+fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee_is_local_fn: bool, ctx_mono_idx: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    // D-17 / KL-20: resolve enum variant constructors (`E::V(args)` / `E::<T>::V(args)`)
+    // before evaluating `*callee_expr` as a standalone path expression.
+    if !callee_is_local_fn {
+        let pre_variant_enum_idx = call_expr_enum_variant_ctor_enum_idx(c, e.left)
+        if pre_variant_enum_idx >= 0 {
+            let pre_ei = enum_table_get((*c).enums, pre_variant_enum_idx)
+            if (*c).enforce_visibility && !checker_enum_visible_inplace(c, pre_variant_enum_idx) {
+                checker_report_private_enum_inplace(c, e.span, pre_variant_enum_idx, pre_ei.name)
+            }
+            let pre_vname = match e.left {
+                Some(callee) => checker_copy_string_list_tail_to_name((*callee).path.segments)
+                None => empty_name()
+            }
+            if pre_ei.is_generic_template {
+                let callee_targs = call_expr_type_args(e)
+                let mono_idx = checker_resolve_generic_enum_use_inplace(c, pre_variant_enum_idx, callee_targs, ctx_mono_idx, e.span)
+                if mono_idx < 0 {
+                    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+                    checker_release_call_arg_borrows_inplace(c, e.args, None)
+                    return ty_error()
+                }
+                let mono_ei = enum_table_get((*c).enums, mono_idx)
+                checker_check_user_variant_ctor_args_inplace(c, e, mono_ei.variants, pre_vname)
+                return ty_named(mono_ei.name)
+            }
+            let non_gen_targs = call_expr_type_args(e)
+            match non_gen_targs {
+                Some(_) => {
+                    checker_report_error_at_inplace(c, e.span, 318, 0, 0, 0)
+                    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+                    checker_release_call_arg_borrows_inplace(c, e.args, None)
+                    return ty_error()
+                }
+                None => {}
+            }
+            checker_check_user_variant_ctor_args_inplace(c, e, pre_ei.variants, pre_vname)
+            return ty_named(pre_ei.name)
+        }
+    }
     // Callee via the *mut spine, matched locally so the call path does not pass
     // Option<Box<Expr>> through another *mut helper boundary.
     let callee_ty =
@@ -17783,6 +18091,8 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
 }
 
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let saved_call_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     if raw_report_enabled() {
         let raw_call = raw_call_form(e)
         if raw_call > 0 && !has_effect_id((*c).current_effects, (*c).current_effect_count, 31) {
@@ -17848,7 +18158,7 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if direct_sig_id >= 0 {
         return checker_check_call_direct_sig_inplace(c, e, direct_sig_id)
     }
-    return checker_check_call_indirect_inplace(c, e, callee_is_local_fn)
+    return checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, saved_call_enum_ctx)
 }
 
 
@@ -19117,13 +19427,17 @@ fn checker_check_match_arm_inplace(c: *mut Checker, arm: MatchArm, scrut_ty: Typ
         checker_bind_pattern_inplace(c, arm.pattern, scrut_ty)
     }
     // Type-check the `if <cond>` guard (if any) with the pattern variables in scope.
+    let saved_arm_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     match arm.guard {
         Some(g) => {
             let _guard_ty = checker_check_expr_inplace(c, *g)
         }
         _ => {}
     }
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_arm_ctx
     let body_ty = checker_check_expr_inplace(c, arm.body)
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_arm_ctx
     checker_require_current_linear_scope_consumed_inplace(c)
     checker_pop_const_scope_inplace(c)
     borrow_pop_scope_mut(&!(*c).borrows)
@@ -19712,6 +20026,8 @@ fn checker_check_binding_init_expr_bridge(c: *mut Checker, opt: Option<Box<Expr>
 // *mut binding-init dispatch: simple exprs run on the *mut expr spine (which
 // handles IntLit inline and sets last_literal_*); epistemic cases bridge.
 fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr> >, ann_ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    let saved_bind_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    let bind_ctx = checker_expected_mono_enum_idx_for_type(c, ann_ty)
     match opt {
         Some(e) => {
             if (*e).kind == ExprKind::ExprPath && ann_ty.kind == TypeKind::TyNamed {
@@ -19720,7 +20036,9 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                 // preserved). Mirrors the by-value check_binding_init_expr ExprPath case, but
                 // via the *mut path handler — the by-value check_path_expr SRET-smashes once
                 // the enum is collected (the p7 latent crash on `let x: E = E::A`).
+                CHECK_EXPECTED_MONO_ENUM_IDX = bind_ctx
                 let path_ty = checker_check_path_expr_inplace(c, *e)
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
                 if path_ty.kind == TypeKind::TyNamed && name_eq(path_ty.name, ann_ty.name) {
                     ann_ty
                 } else {
@@ -19730,7 +20048,8 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                 // The ref-safe helper currently owns the identifier-subject
                 // slice. Preserve the legacy checker for richer subjects until
                 // their recursive expression checking is ported in-place.
-                match (*e).left {
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+                let r_contest = match (*e).left {
                     Some(subject) => {
                         if (*subject).kind == ExprKind::ExprIdent {
                             checker_check_contest_expr_expected_mut(c, *e, ann_ty)
@@ -19740,10 +20059,18 @@ fn checker_check_binding_init_expr_inplace(c: *mut Checker, opt: Option<Box<Expr
                     }
                     None => checker_check_binding_init_expr_bridge(c, opt, ann_ty)
                 }
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
+                r_contest
             } else if checker_binding_init_is_special(*e, ann_ty) {
-                checker_check_binding_init_expr_bridge(c, opt, ann_ty)
+                CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
+                let r_special = checker_check_binding_init_expr_bridge(c, opt, ann_ty)
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
+                r_special
             } else {
-                checker_check_opt_expr_inplace(c, opt)
+                CHECK_EXPECTED_MONO_ENUM_IDX = bind_ctx
+                let r_expr = checker_check_opt_expr_inplace(c, opt)
+                CHECK_EXPECTED_MONO_ENUM_IDX = saved_bind_ctx
+                r_expr
             }
         }
         None => {
@@ -20140,7 +20467,14 @@ fn checker_type_has_ref(c: *mut Checker, ty: TypeEntry, depth: i64) -> bool with
 
 fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let target_ty = checker_check_opt_expr_inplace(c, s.target)
+    let saved_assign_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
+    CHECK_EXPECTED_MONO_ENUM_IDX = if s.assign_op == AssignOp::AssignEq {
+        checker_expected_mono_enum_idx_for_type(c, target_ty)
+    } else {
+        0 - 1
+    }
     let val_ty = checker_check_opt_expr_inplace(c, s.expr)
+    CHECK_EXPECTED_MONO_ENUM_IDX = saved_assign_ctx
     if s.assign_op != AssignOp::AssignEq {
         if !is_error_or_unknown(target_ty) && !is_error_or_unknown(val_ty) {
             // Same operator rules as the written-out `t = t op e` (E048-E051);
@@ -24956,6 +25290,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 322 { print("the item is not admissible for this decision: the ontology does not entail its class under the target class") }
     else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
+    else if code == 330 { print("a generic instance has no injective name: the name would pass 380 bytes, or a type argument has a form with no instance spelling; a truncated or shared name would let two instances share one type") }
+    else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 325 { print("unknown unit in f64<UnitExpr> annotation or numeric literal suffix: the name is not a builtin or declared unit") }
@@ -31855,14 +32191,35 @@ impl Checker {
     fn collect_enum_def(self, name: Name, opt: Option<Box<EnumDef> >, visibility: Visibility, defining_module: AstPath) -> Checker with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(ed) => {
-                let pair = self.collect_variants((*ed).variants)
+                var has_tp_header = false
+                match (*ed).type_params {
+                    Some(_) => { has_tp_header = true }
+                    None => {}
+                }
+                let tp_result = collect_type_params((*ed).type_params)
+                var shape_ok = true
+                if has_tp_header {
+                    shape_ok = enum_def_generic_shape_supported(&(*ed), tp_result)
+                }
+                var c_in = self
+                if has_tp_header && !shape_ok {
+                    c_in = c_in.report_error_at((*ed).span, 264, 0, 0, 0)
+                }
+                let saved_tp = c_in.current_type_params
+                c_in.current_type_params = tp_result
+                let pair = c_in.collect_variants((*ed).variants)
                 var c = pair.checker
+                c.current_type_params = saved_tp
                 let variants = pair.variants
                 let variant_count = pair.count
                 let info = EnumInfo {
                     name: name,
                     variants: variants,
                     variant_count: variant_count,
+                    type_param_count: tp_result.count,
+                    type_param_names: tp_result.names,
+                    is_generic_template: has_tp_header,
+                    is_unsupported_generic: has_tp_header && !shape_ok,
                     visibility_kind: visibility.kind,
                     defining_module_id: c.current_module_id,
                     visibility: visibility,
@@ -39044,26 +39401,6 @@ fn s3b_origin_find(mono_name: Name) -> i64 with Mut, Panic, Div {
     0
 }
 
-fn s3b_mangle_append_decimal(result: &! Name, v: i64) with Mut, Panic, Div {
-    var digits: [i64; 24] = [0; 24]
-    var n: i64 = if v < 0 { 0 - v } else { v }
-    var count: i64 = 0
-    if n == 0 {
-        digits[0] = 0
-        count = 1
-    }
-    while n > 0 && count < 24 {
-        digits[count as usize] = n % 10
-        n = n / 10
-        count = count + 1
-    }
-    while count > 0 && (*result).len < 384 {
-        count = count - 1
-        (*result).buf[(*result).len as usize] = (48 + digits[count as usize]) as i8
-        (*result).len = (*result).len + 1
-    }
-}
-
 // The nominal monomorph of template `tmpl_idx` at `args` (registered if new).
 // S3b: monomorphs under construction (a recursive template field such as
 // `next: Option<Box<Node<T>>>` must not rebuild the monomorph being built).
@@ -39143,6 +39480,204 @@ fn s3b_mono_struct_inplace(st: *mut StructTable, tmpl_idx: i64, args: TypeEntryL
     }
     struct_table_add(st, mono_info)
     ty_named(mangled)
+}
+
+// D-17 / KL-20 minimal generic enum slice:
+//   - 1 unbounded type parameter (`<T>`)
+//   - exactly 2 variants: 1 unit variant + 1 single-value tuple variant `V(T)`
+fn enum_def_generic_shape_supported(ed: &EnumDef, tp: TypeParamBuf) -> bool with Mut, Panic, Div, Alloc {
+    if tp.count != 1 {
+        return false
+    }
+    match (*ed).type_params {
+        None => { return false }
+        Some(tp_list) => {
+            match (*tp_list).tail {
+                Some(_) => { return false }
+                None => {}
+            }
+            match (*tp_list).head.bounds {
+                Some(_) => { return false }
+                None => {}
+            }
+        }
+    }
+    var unit_count: i64 = 0
+    var payload_count: i64 = 0
+    var vcur = (*ed).variants
+    while true {
+        match vcur {
+            None => { break }
+            Some(vl) => {
+                match (*vl).head.fields {
+                    None => {
+                        unit_count = unit_count + 1
+                    }
+                    Some(fl) => {
+                        match (*fl).tail {
+                            Some(_) => { return false }
+                            None => {}
+                        }
+                        if !name_eq_lit((*fl).head.name, "_0") {
+                            return false
+                        }
+                        let fty = (*fl).head.ty
+                        if fty.kind != TypeExprKind::TypeNamed || fty.path.seg_count != 1 {
+                            return false
+                        }
+                        match fty.type_args {
+                            Some(_) => { return false }
+                            None => {}
+                        }
+                        if !name_eq(checker_copy_string_list_to_name(fty.path.segments), tp.names[0]) {
+                            return false
+                        }
+                        payload_count = payload_count + 1
+                    }
+                }
+                vcur = (*vl).tail
+            }
+        }
+    }
+    unit_count == 1 && payload_count == 1
+}
+
+// D-17 / KL-20: concrete 1-word scalar instantiations admitted in the minimal slice.
+fn generic_enum_concrete_arg_supported(ty: TypeEntry) -> bool {
+    if ty.kind == TypeKind::TyParam {
+        return false
+    }
+    if ty.unit_id >= 0 || ty.ontology_id >= 0 || ty.refinement_id >= 0 {
+        return false
+    }
+    ty.kind == TypeKind::TyI8
+        || ty.kind == TypeKind::TyI32
+        || ty.kind == TypeKind::TyI64
+        || ty.kind == TypeKind::TyU8
+        || ty.kind == TypeKind::TyU32
+        || ty.kind == TypeKind::TyU64
+        || ty.kind == TypeKind::TyBool
+        || ty.kind == TypeKind::TyF32
+        || ty.kind == TypeKind::TyF64
+        || ty.kind == TypeKind::TyString
+}
+
+fn monomorphize_variants_inplace(
+    st: *mut StructTable,
+    variants: Option<Box<VariantInfoList> >,
+    tp_buf: TypeParamBuf,
+    args: TypeEntryList
+) -> Option<Box<VariantInfoList> > with IO, Mut, Panic, Div, Alloc {
+    match variants {
+        None => None
+        Some(vl) => {
+            let head = (*vl).head
+            let cloned_fields = field_info_list_clone(&head.fields)
+            let mono_fields = s3b_mono_fields_inplace(st, cloned_fields, tp_buf, type_entry_list_clone(&args))
+            let new_head = VariantInfo { name: head.name, fields: mono_fields.0 }
+            let new_tail = monomorphize_variants_inplace(st, (*vl).tail, tp_buf, args)
+            Some(Box::new(VariantInfoList { head: new_head, tail: new_tail }))
+        }
+    }
+}
+
+fn checker_mono_enum_inplace(c: *mut Checker, tmpl_idx: i64, lowered_args: TypeEntryList, span: Span) -> TypeEntry with IO, Mut, Panic, Div, Alloc {
+    let tmpl = enum_table_get((*c).enums, tmpl_idx)
+    if tmpl.is_unsupported_generic {
+        return ty_error()
+    }
+    let arg_count = type_entry_list_count_value(&lowered_args)
+    if arg_count != tmpl.type_param_count || tmpl.type_param_count != 1 {
+        checker_report_error_at_inplace(c, span, 318, 0, 0, 0)
+        return ty_error()
+    }
+    let arg0 = lowered_args.head
+    if arg0.kind == TypeKind::TyError {
+        return ty_error()
+    }
+    if !generic_enum_concrete_arg_supported(arg0) {
+        checker_report_error_at_inplace(c, span, 264, 0, 0, 0)
+        return ty_error()
+    }
+    let tmpl_name = tmpl.name
+    let tmpl_variants = tmpl.variants
+    let tmpl_variant_count = tmpl.variant_count
+    let tmpl_tp_buf = TypeParamBuf { names: tmpl.type_param_names, count: tmpl.type_param_count }
+    let tmpl_vis_kind = tmpl.visibility_kind
+    let tmpl_mod_id = tmpl.defining_module_id
+    let tmpl_vis = tmpl.visibility
+    let tmpl_mod = tmpl.defining_module
+    let mangled = mangle_generic_name(&tmpl_name, &lowered_args)
+    s3b_origin_record(mangled, tmpl_name, type_entry_list_clone(&lowered_args))
+    let existing_idx = enum_table_find((*c).enums, mangled)
+    if existing_idx >= 0 {
+        return ty_named(mangled)
+    }
+    let mono_variants = monomorphize_variants_inplace((*c).structs, tmpl_variants, tmpl_tp_buf, type_entry_list_clone(&lowered_args))
+    let mono_info = EnumInfo {
+        name: mangled,
+        variants: mono_variants,
+        variant_count: tmpl_variant_count,
+        type_param_count: 0,
+        type_param_names: [Name { buf: [0; 384], len: 0 }; 8],
+        is_generic_template: false,
+        is_unsupported_generic: false,
+        visibility_kind: tmpl_vis_kind,
+        defining_module_id: tmpl_mod_id,
+        visibility: tmpl_vis,
+        defining_module: tmpl_mod,
+    }
+    enum_table_add((*c).enums, mono_info)
+    ty_named(mangled)
+}
+
+fn checker_expected_mono_enum_idx_for_type(c: *mut Checker, ty: TypeEntry) -> i64 with Mut, Panic, Div {
+    if ty.kind != TypeKind::TyNamed {
+        return 0 - 1
+    }
+    if s3b_origin_find(ty.name) == 0 {
+        return 0 - 1
+    }
+    let idx = enum_table_find((*c).enums, ty.name)
+    if idx < 0 {
+        return 0 - 1
+    }
+    let ei = enum_table_get((*c).enums, idx)
+    if ei.is_generic_template {
+        return 0 - 1
+    }
+    idx
+}
+
+fn checker_resolve_generic_enum_use_inplace(c: *mut Checker, tmpl_idx: i64, type_args: Option<Box<TypeExprList> >, ctx_mono_idx: i64, span: Span) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let tmpl = enum_table_get((*c).enums, tmpl_idx)
+    if tmpl.is_unsupported_generic {
+        return 0 - 1
+    }
+    match type_args {
+        Some(targs) => {
+            let lowered = checker_lower_type_expr_list_mut(c, *targs)
+            let mono_ty = checker_mono_enum_inplace(c, tmpl_idx, lowered, span)
+            if mono_ty.kind == TypeKind::TyError {
+                return 0 - 1
+            }
+            enum_table_find((*c).enums, mono_ty.name)
+        }
+        None => {
+            if ctx_mono_idx >= 0 {
+                let mono_ei = enum_table_get((*c).enums, ctx_mono_idx)
+                let op = s3b_origin_find(mono_ei.name)
+                if op != 0 {
+                    let o = op as *mut S3bOrigin
+                    if name_eq((*o).tmpl_name, tmpl.name) {
+                        return ctx_mono_idx
+                    }
+                }
+            }
+            checker_report_error_at_inplace(c, span, 317, 0, 0, 0)
+            0 - 1
+        }
+    }
 }
 
 // substitute_type_param, then rebuild every monomorph whose recorded

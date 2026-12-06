@@ -1,0 +1,244 @@
+//! tools/cbor_c1/sounio_cbor_cli.sio
+//! Differential test CLI instrument for canonical CBOR + Sig_structure (verify-only).
+//! Reads TSV lines from stdin:
+//!   CBOR\t<id>\t<cat>\t<hex>
+//!   SIG\t<id>\t<prot_hex>\t<aad_hex>\t<pay_hex>
+//!   COSE\t<id>\t<aad_hex>\t<cose_hex>
+
+use crypto::cbor::{
+    CBOR_OK, CBOR_MAX_INPUT,
+    CborBytes, CborSigBuf, CborDoc,
+    cbor_bytes_empty, cbor_sig_buf_empty, cbor_doc_empty,
+    cbor_decode, cbor_encode, encode_sig_structure, cose_sign1_extract_sig_structure,
+}
+use crypto::sha256::{
+    SHA256State, SHA256Digest,
+    sha256_init, sha256_update_byte, sha256_finalize, sha256_digest_byte,
+}
+
+var CLI_LINE: [u8; 450000] = [0; 450000]
+var CLI_IN: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var CLI_OUT: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var CLI_PROT: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var CLI_AAD: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var CLI_PAY: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var CLI_SIG: CborSigBuf = CborSigBuf { data: [0; 210000], len: 0 }
+var CLI_DOC: CborDoc = CborDoc { node_count: 0, blob_len: 0, err_code: 0, err_pos: 0 }
+var CLI_INNER: CborDoc = CborDoc { node_count: 0, blob_len: 0, err_code: 0, err_pos: 0 }
+
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+fn hex_ch(nib: i64) -> i64 {
+    if nib < 10 { return 48 + nib }
+    return 87 + nib
+}
+
+fn print_field_span(start: i64, end_pos: i64) with IO, Mut, Panic {
+    var i: i64 = start
+    while i < end_pos {
+        print_char((CLI_LINE[i as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn decode_hex_span(start: i64, end_pos: i64, dst: &!CborBytes) -> bool with Mut, Panic {
+    let slen = end_pos - start
+    if slen < 0 || (slen & 1) != 0 { return false }
+    let blen = slen >> 1
+    if blen > CBOR_MAX_INPUT {
+        (*dst).len = CBOR_MAX_INPUT + 1
+        return true
+    }
+    var i: i64 = 0
+    while i < blen {
+        let c0 = (CLI_LINE[(start + (i << 1)) as usize] as i64) & 255
+        let c1 = (CLI_LINE[(start + (i << 1) + 1) as usize] as i64) & 255
+        let h0 = hex_nib(c0)
+        let h1 = hex_nib(c1)
+        if h0 < 0 || h1 < 0 { return false }
+        (*dst).data[i as usize] = ((h0 << 4) | h1) as u8
+        i = i + 1
+    }
+    (*dst).len = blen
+    return true
+}
+
+fn print_cbor_bytes_hex(buf: &CborBytes) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < buf.len {
+        let b = (buf.data[i as usize] as i64) & 255
+        print_char(hex_ch((b >> 4) & 15))
+        print_char(hex_ch(b & 15))
+        i = i + 1
+    }
+}
+
+fn print_sig_buf_hex(buf: &CborSigBuf) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < buf.len {
+        let b = (buf.data[i as usize] as i64) & 255
+        print_char(hex_ch((b >> 4) & 15))
+        print_char(hex_ch(b & 15))
+        i = i + 1
+    }
+}
+
+fn print_sig_sha256_hex(buf: &CborSigBuf) with IO, Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < buf.len {
+        let b = (buf.data[i as usize] as i64) & 255
+        sha256_update_byte(&!st, b)
+        i = i + 1
+    }
+    let dig = sha256_finalize(st)
+    var k: i32 = 0
+    while k < 32 {
+        let b = sha256_digest_byte(&dig, k)
+        print_char(hex_ch((b >> 4) & 15))
+        print_char(hex_ch(b & 15))
+        k = k + 1
+    }
+}
+
+fn span_eq_cbor(s: i64, e: i64) -> bool with Panic {
+    if e - s != 4 { return false }
+    ((CLI_LINE[s as usize] as i64) & 255) == 67 &&
+    ((CLI_LINE[(s + 1) as usize] as i64) & 255) == 66 &&
+    ((CLI_LINE[(s + 2) as usize] as i64) & 255) == 79 &&
+    ((CLI_LINE[(s + 3) as usize] as i64) & 255) == 82
+}
+
+fn span_eq_sig(s: i64, e: i64) -> bool with Panic {
+    if e - s != 3 { return false }
+    ((CLI_LINE[s as usize] as i64) & 255) == 83 &&
+    ((CLI_LINE[(s + 1) as usize] as i64) & 255) == 73 &&
+    ((CLI_LINE[(s + 2) as usize] as i64) & 255) == 71
+}
+
+fn span_eq_cose(s: i64, e: i64) -> bool with Panic {
+    if e - s != 4 { return false }
+    ((CLI_LINE[s as usize] as i64) & 255) == 67 &&
+    ((CLI_LINE[(s + 1) as usize] as i64) & 255) == 79 &&
+    ((CLI_LINE[(s + 2) as usize] as i64) & 255) == 83 &&
+    ((CLI_LINE[(s + 3) as usize] as i64) & 255) == 69
+}
+
+fn process_line(line_len: i64) with IO, Mut, Panic, Div {
+    if line_len <= 0 { return }
+    if ((CLI_LINE[0] as i64) & 255) == 35 { return } // '#' comment
+
+    var f_start: [i64; 6] = [0; 6]
+    var f_end: [i64; 6] = [0; 6]
+    var fc: i64 = 0
+    var cur: i64 = 0
+    var i: i64 = 0
+    while i <= line_len {
+        let is_sep = if i == line_len { true } else { ((CLI_LINE[i as usize] as i64) & 255) == 9 }
+        if is_sep {
+            if fc < 6 {
+                f_start[fc as usize] = cur
+                f_end[fc as usize] = i
+                fc = fc + 1
+            }
+            cur = i + 1
+        }
+        i = i + 1
+    }
+    if fc < 3 { return }
+
+    if span_eq_cbor(f_start[0], f_end[0]) && fc >= 4 {
+        print("CBOR\t")
+        print_field_span(f_start[1], f_end[1])
+        print("\t")
+        if !decode_hex_span(f_start[3], f_end[3], &!CLI_IN) {
+            println("REJECT")
+            return
+        }
+        let rc = cbor_decode(&!CLI_DOC, &CLI_IN)
+        if rc != CBOR_OK {
+            println("REJECT")
+            return
+        }
+        let erc = cbor_encode(&CLI_DOC, &!CLI_OUT)
+        if erc != CBOR_OK {
+            println("REJECT")
+            return
+        }
+        print("ACCEPT\t")
+        print_cbor_bytes_hex(&CLI_OUT)
+        println("")
+        return
+    }
+
+    if span_eq_sig(f_start[0], f_end[0]) && fc >= 5 {
+        print("SIG\t")
+        print_field_span(f_start[1], f_end[1])
+        print("\t")
+        if !decode_hex_span(f_start[2], f_end[2], &!CLI_PROT) ||
+           !decode_hex_span(f_start[3], f_end[3], &!CLI_AAD) ||
+           !decode_hex_span(f_start[4], f_end[4], &!CLI_PAY) {
+            println("REJECT")
+            return
+        }
+        let rc = encode_sig_structure(&CLI_PROT, &CLI_AAD, &CLI_PAY, &!CLI_SIG)
+        if rc != CBOR_OK {
+            println("REJECT")
+            return
+        }
+        print("OK\t")
+        print_sig_sha256_hex(&CLI_SIG)
+        print("\t")
+        print_sig_buf_hex(&CLI_SIG)
+        println("")
+        return
+    }
+
+    if span_eq_cose(f_start[0], f_end[0]) && fc >= 4 {
+        print("COSE\t")
+        print_field_span(f_start[1], f_end[1])
+        print("\t")
+        if !decode_hex_span(f_start[2], f_end[2], &!CLI_AAD) ||
+           !decode_hex_span(f_start[3], f_end[3], &!CLI_IN) {
+            println("REJECT")
+            return
+        }
+        let rc = cose_sign1_extract_sig_structure(&!CLI_DOC, &!CLI_INNER, &CLI_IN, &CLI_AAD, &!CLI_PROT, &!CLI_PAY, &!CLI_SIG)
+        if rc != CBOR_OK {
+            println("REJECT")
+            return
+        }
+        print("ACCEPT\t")
+        print_sig_sha256_hex(&CLI_SIG)
+        print("\t")
+        print_sig_buf_hex(&CLI_SIG)
+        println("")
+        return
+    }
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var line_len: i64 = 0
+    var b = read_byte()
+    while b != -1 {
+        if b == 10 {
+            process_line(line_len)
+            line_len = 0
+        } else if b != 13 {
+            if line_len < 450000 {
+                CLI_LINE[line_len as usize] = b as u8
+                line_len = line_len + 1
+            }
+        }
+        b = read_byte()
+    }
+    if line_len > 0 {
+        process_line(line_len)
+    }
+    return 0
+}
