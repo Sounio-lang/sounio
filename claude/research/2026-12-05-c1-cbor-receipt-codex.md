@@ -1,6 +1,6 @@
 # C1 canonical CBOR receipt · founder amendment · 2026-12-05
 
-**Latest result, 2026-12-06.** The C1 conformance harness is now ported to Sounio and an independent C++23 twin, with H1–H3 established in Slurm job 35572. See [Harness port](#harness-port) and [A2 results](#a2-results). Earlier sections record the pre-A2 runs.
+**Latest result, 2026-12-06.** The integrated `main` AGY source (`0b5b0aa9`, PR #3850) replayed identically against Codex under both the Sounio and C++23 harnesses in Slurm job 35717. See [Integrated-source replay](#integrated-source-replay), [Harness port](#harness-port), and [A2 results](#a2-results). Earlier sections record the pre-A2 runs.
 
 **P1′ and P1b′ held.** The default strict Sounio decoder and its independent C++23 twin each reproduced all 26 declared canonical vectors byte for byte. Both agreed on all 1,777 verdicts and every output byte. Each accepted 988 cases and refused 789 with empty stdout.
 
@@ -317,4 +317,66 @@ sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
 (cd pre-harness-port && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
 (cd pre-a2 && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
 (cd pre-a2/cross-check && sha256sum -c SHA256SUMS)
+```
+
+## Integrated-source replay
+
+**R1 and R2 held (`ESTABLISHED`).** The integrated AGY implementation on `main` (PR #3850 merge commit `0b5b0aa9f633f2894251bd44812c88366fee35f0`, file commit `615a203ba558b42a74ea00377e99288fedf79232` for `stdlib/crypto/cbor.sio`, `tools/cbor_c1/sounio_cbor_cli.sio`, and `tools/cbor_c1/cbor_twin.cpp`) was built and replayed against the hash-verified Codex Sounio and C++23 executables of job 34804 on the A2 corpus using both `tools/c1-cbor/harness.sio` and `tools/c1-cbor/harness_twin.cpp`.
+
+### Source comparison (`0b5b0aa9` vs `1ab32877`, `OBSERVED`)
+
+- `stdlib/crypto/cbor.sio`: **byte-identical** (`80e571b2676933b80e1212baacaa52b56ef2adcbde67bc18d393edeceb084c2f`).
+- `tools/cbor_c1/cbor_twin.cpp`: **byte-identical** (`dd846d7b499dcea54df653e6da9bda4dafa48e7adbb864e25f2617e639649d86`); the static GCC 14.2.0 build reproduced `6337882dcbd2d3fe18b11d95af5b27b4c359cd00ffff34dc1ee8a72b88e95b0d`.
+- `tools/cbor_c1/sounio_corpus_gen.sio`: **byte-identical** (`1e994b3342d23c95e5a918cc9abb2e473c1f5054643c75b84c4fcf5067841506`).
+- `tools/cbor_c1/sounio_cbor_cli.sio`: **NOT byte-identical** (`1ab32877`: `c48099f7ac481613da53791c355a596e020cbe6f052843b13270c229c412b6dd`; `0b5b0aa9`: `8df4ada85971590528e44ba9d5fd536067547ae858c5e7dea3d7a2892adc48c4`, rewriting the 8 module-global `CLI_*` initializers to inline struct literals; `stdlib/crypto/lib.sio` was also removed on `main`). Compiling `0b5b0aa9:tools/cbor_c1/sounio_cbor_cli.sio` with Madaros produced a new executable (`24bc7e6271130e1b31cbc461cdb7cc51fabda793ea631a4876e33f14d9c0cc9e`).
+
+### Execution and verdicts (`OBSERVED` / `ESTABLISHED`)
+
+- **Commits**: `main` `0b5b0aa9f633f2894251bd44812c88366fee35f0` (AGY sources) and `wip/c1-cbor-codex` `bb4da4a0e8066a8fc93ca4cd1d4b6923272a5f45` (`tools/c1-cbor/replay-main.sbatch` and pre-run predictions).
+- **Slurm job**: `35717` on `dl380-dl380-proxmox`, partition `cpu-hpc`, QOS `normal`, `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`, node-local XFS `/tmp`, `COMPLETED` (`ExitCode 0:0`, `Elapsed 00:01:13`, `MaxRSS 763176K`).
+- **Compilers**: `Madaros v0.80.0 -- the Sounio self-hosted compiler` (`bin/madaros-linux-x86_64` `f0d1df244dee8e05fb51bd7d566356b8b17562e595eaa8fdc337a65fd8ff3347`) and `g++ (Debian 14.2.0-19) 14.2.0` (`-std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror`).
+- **R1 (`PASS`)**: `run-35717/sio/results.tsv` and `run-35717/cpp/results.tsv` are byte-identical (`bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`), as are `summary.tsv` (`506454e30bdb6aaa3b5b2d7274d91f35d22a8ee32d42907b7bd371a75977feec`), `anomalies.tsv` (`8698dfac2fa1d172fc1825ffc0b313be5ccf59af9df058f73e185cad8ee6d3db`), and `prediction-audit.txt` (`645e78ca760dd590140cea6359ba4a1cb28a10d7febdf0d1e9d92c5462d12642`).
+- **R2 (`PASS`)**: Both `results.tsv` files equal job `35572`'s `results.tsv` (`bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`) byte for byte (`reconcile-anomalies.tsv` empty beyond header, `a978d1ada9f47431aee6fa80924e46b5b59efe61d799262dc5d949885bd095c9`), with 2,063 distinct strict inputs, 895 accepted by all four, 1,168 refused by all four, 0 disagreements, 444/444 protocol fields, and 31/31 `Sig_structure` triples (`signatures_created=0`).
+
+### Integrated replay artifact hashes (`OBSERVED`)
+
+| Artifact | SHA-256 |
+|---|---|
+| Pre-run prediction (`integrated-replay/prediction-before-run.md`) | `c962157f65456fcb90fa1cdcf3d2bb3887642b3eaf1073c350314888d9702e9b` |
+| Replay sbatch (`tools/c1-cbor/replay-main.sbatch`) | `065d7e8ef47f50dd987cd74c784b7e14dc121cd656158f09d8bf8c081e67034f` |
+| Codex Sounio (`build/codex-sio`, from job 34804) | `16f653af7040d1f7c19d64cf26e86b18925e128633a893e13a54b08ff493e7a1` |
+| Codex C++23 (`build/codex-cpp`, from job 34804) | `668f56dfcb2b29ec2b149204562e7f47828cb71ac5993ac45fe4aa78a1a38f99` |
+| Integrated AGY Sounio (`0b5b0aa9`, `run-35717/agy-sio`) | `24bc7e6271130e1b31cbc461cdb7cc51fabda793ea631a4876e33f14d9c0cc9e` |
+| Integrated AGY C++23 (`0b5b0aa9`, `run-35717/agy-cpp`) | `6337882dcbd2d3fe18b11d95af5b27b4c359cd00ffff34dc1ee8a72b88e95b0d` |
+| Sounio harness (`run-35717/harness-sio`) | `f52dbad49ebe05ece38d7d28f6d566455d95e674cc9601638c4a952936c14fcb` |
+| C++23 harness (`run-35717/harness-cpp`) | `0f820a9791179b2fa41a45a6f576ea08f60576f842d07915f2fb9a55c95e0a35` |
+| Four-way results (`run-35717/sio/results.tsv`, `cpp/results.tsv`) | `bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5` |
+| Slurm job log (`integrated-replay/slurm-35717.log`) | `d82dee1725787ef0b1d1b661b6a63f98ec6393c4d9678df8059c36144c76dbec` |
+| `integrated-replay/SHA256SUMS` (26 entries) | `b39be8eab6d3f1f151a227e7fa35c92f7c4935dd4c404e89dcf068609e93e6c4` |
+| Root `ARTIFACTS.sha256` (66 entries) | `513d5e44a4d189be009a6851658d597fcb0d9c7ba78c2080fef852c018656207` |
+
+### Manifest verification audit (`OBSERVED`)
+
+Read-only `sha256sum -c` over every `RECEIPT.sha256`, `ARTIFACTS.sha256`, and `SHA256SUMS` under `/var/lib/cephfs-slurm/training/claude/c1-codex/` (47 manifests, 0 failures):
+
+| Manifest | OK | FAILED |
+|---|---:|---:|
+| `ARTIFACTS.sha256` | 66 | 0 |
+| `RECEIPT.sha256` | 8 | 0 |
+| `a2/SHA256SUMS` | 22 | 0 |
+| `cross-check/SHA256SUMS` | 21 | 0 |
+| `harness-port/SHA256SUMS` | 35 | 0 |
+| `integrated-replay/SHA256SUMS` | 26 | 0 |
+| `pre-a2/` (5 manifests: root, `cross-check/`, `pre-amendment/`) | 125 | 0 |
+| `pre-amendment/` (2 manifests: `ARTIFACTS.sha256`, `RECEIPT.sha256`) | 46 | 0 |
+| `pre-harness-port/` (11 manifests, including nested `a2`, `cross-check`, `pre-a2`, `pre-amendment`) | 276 | 0 |
+| `pre-integrated-replay/` (23 manifests, including all prior snapshots) | 594 | 0 |
+| **Total (47 manifests)** | **1,219** | **0** |
+
+```sh
+sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
+(cd integrated-replay && sha256sum -c SHA256SUMS)
+(cd harness-port && sha256sum -c SHA256SUMS)
+(cd a2 && sha256sum -c SHA256SUMS)
+(cd pre-integrated-replay && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
 ```
