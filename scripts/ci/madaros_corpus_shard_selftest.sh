@@ -19,6 +19,10 @@ cat > compiler <<'COMPILER'
 #!/usr/bin/env bash
 [[ "$1" != --version ]] || { echo fixture; exit 0; }
 echo "${2##*/}" >> "$SEEN"
+if [[ ${LARGE_STDOUT:-0} == 1 && ${2##*/} == a.sio ]]; then
+    printf '%s\n' '#!/bin/sh' "head -c 150000 /dev/zero | tr '\\0' X" > "$4"
+    exit 0
+fi
 exit "${COMPILE_STATUS:-1}"
 COMPILER
 chmod +x compiler
@@ -52,4 +56,6 @@ cmp baseline.before tests/madaros_corpus_baseline.txt
 COMPILE_STATUS=137 reject 'killed mid-run' run_shard 0 8
 sed '/^a.sio /d' baseline.before > tests/madaros_corpus_baseline.txt
 reject 'a.sio compile' run_shard 0 8
+printf '//@ expect-stdout: REQUIRED_MARKER\n' >> tests/run-pass/a.sio
+LARGE_STDOUT=1 out=inherited reject 'a.sio stdout' run_shard 0 8
 echo MADAROS_CORPUS_SHARD_SELFTEST_OK

@@ -130,6 +130,10 @@ jobs:
         run: node scripts/ci/function_lookup_index_contract.mjs "$GITHUB_WORKSPACE" --selftest
       - name: Epistemic refinement lookup bypass controls
         run: node scripts/ci/epistemic_pass_profile_contract.mjs "$GITHUB_WORKSPACE" --selftest
+      - name: Epistemic Phase-B lookup sentinel and state controls
+        run: node scripts/ci/epistemic_phase_b_lookup_contract.mjs "$GITHUB_WORKSPACE" --selftest
+      - name: Preserve Unicode next to hidden HTML elements
+        run: bash scripts/ci/html_visible_text_unicode_check.sh
       - name: Native corpus compile cache and fresh execution controls
         run: node scripts/ci/macos_corpus_cache_contract.mjs "$GITHUB_WORKSPACE" --selftest
       - name: Native macOS exact cache failure controls
@@ -1464,6 +1468,8 @@ jobs:
         run: node scripts/ci/function_lookup_index_contract.mjs "$PWD" --compiler /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
       - name: Actual epistemic refinement lookup state oracle
         run: node scripts/ci/epistemic_pass_profile_contract.mjs "$PWD" --compiler /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
+      - name: Actual Phase-B state versus C++23 original linear oracle
+        run: node scripts/ci/epistemic_phase_b_lookup_contract.mjs "$PWD" --compiler /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
       - name: Execute x86 generic and imported aggregate ABI regressions
         run: bash scripts/ci/bootstrap_generic_array_layout_gate.sh /tmp/sounio-source-bootstrap-selfhost-linux-x86_64/artifacts/souc-stage2
       - name: Cross-compile ARM64 nested-store witness
@@ -1721,6 +1727,11 @@ jobs:
         run: |
           mkdir /tmp/sounio-madaros-f64-shared
           cp "$RUNNER_TEMP/stdlib-deep-compiler/madaros.elf" /tmp/sounio-madaros-f64-shared/madaros
+      - name: Type-check the knowledge-runtime driver before merge
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+        run: ./bin/souc check self-hosted/compiler/native_compile_driver.sio
       - name: Run current-source f64 lowering gates with the verified compiler
         env:
           SOUNIO_MADAROS_F64_LOWERING_GATE_BIN: /tmp/sounio-madaros-f64-shared/madaros
@@ -2177,8 +2188,11 @@ jobs:
         run: bash scripts/ci/epistemic_egraph_rewrite_gate.sh
       # Unknown relocation kinds refuse to emit (rc 20). No user program reaches
       # that path, so the run-pass test can only pin the predicate/recorder; this
-      # pins the arm in apply_relocations_into and both writers' refusal
-      # statically, and runs self-test T70r live. Reuses the ELF built above.
+      # pins the arm in apply_relocations_into statically, checks that every route
+      # derived from its callers reaches a write only through
+      # native_reloc_refuse_if_invalid, and runs self-test T70r and
+      # scripts/ci/native_reloc_sret_refusal_check.sh (sret route, injected
+      # unknown kind: rc 20 and no output file) live. Reuses the ELF built above.
       - name: Native unknown relocation kind refuses to emit
         env:
           SOUNIO_NATIVE_RELOC_UNKNOWN_KIND_MADAROS: /tmp/sounio-madaros-current-source-f64-lowering/madaros
@@ -2718,6 +2732,24 @@ jobs:
       - uses: ./.github/actions/current-source-madaros
       - name: Place verified compiler at the witness path
         run: cp "$RUNNER_TEMP/stdlib-deep-compiler/madaros.elf" /tmp/madaros-ci.elf
+      - name: Check lowering, memory certificates, diagnostics and package dispatch
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+          MADAROS: /tmp/madaros-ci.elf
+          MADAROS_BIN: /tmp/madaros-ci.elf
+        run: |
+          ulimit -s 1048576
+          mkdir -p artifacts/self-hosted
+          ln -s "$MADAROS_RAW_BIN" artifacts/self-hosted/madaros
+          trap 'rm -f artifacts/self-hosted/madaros' EXIT
+          bash scripts/ci/ir_effects_authority_gate.sh
+          bash scripts/ci/struct_field_lowering_gate.sh
+          bash scripts/ci/stage0_field_hash_runtime_gate.sh
+          bash scripts/ci/memory_certificate_gate.sh
+          bash scripts/ci/bootstrap_memory_cert_gate.sh
+          bash scripts/ci/region_provenance_gate.sh
+          bash scripts/ci/pkg_dispatch_usage_gate.sh
+          bash scripts/ci/w047_once_gate.sh
       - name: Linux x86-64 main return terminates blocked pthread
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
@@ -2754,6 +2786,14 @@ jobs:
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
         run: bash scripts/ci/madaros_epistemic_compile_fail_no_crash_gate.sh
+      # The lie corpus (tests/compile-fail/lie*.sio) declares requires: madaros,
+      # so the Full Test Suite skips it and the corpus regression job runs only
+      # run-pass. Measured 2026-11-26 on PR #3744: no job checked lie01a..h.
+      # Each fixture must be REFUSED with every error-pattern it declares.
+      - name: Lie corpus is refused by current-source Madaros
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+        run: bash scripts/ci/madaros_lie_corpus_gate.sh
       # ADR-015 row 12: Madaros lists documentation comments with the token that follows each.
       # Needs the fresh build: the committed prebuilt has no `--emit-docs`.
       - name: Lexer doc comment tokens (Madaros)
@@ -2989,12 +3029,19 @@ jobs:
           SOUNIO_STDLIB_PATH: ${{ github.workspace }}/stdlib
         run: bash scripts/ci/lean_single_kl16e_ifelse_shadow_merge_gate.sh
       # KL-16f: loop FO+H00 accumulation on mut f64 via fixed shadow slots.
-      # Residual: H multi-pair interproc / non-H00 if-else / a64 atan2-pow AD.
+      # Residual after 16f was non-H00 if/else; closed by KL-16g.
       - name: KL-16f lean_single loop FO/H00 accumulation
         env:
           SOUC: ./bin/souc
           SOUNIO_STDLIB_PATH: ${{ github.workspace }}/stdlib
         run: bash scripts/ci/lean_single_kl16f_loop_accum_gate.sh
+      # KL-16g: if/else join merges the full Hessian upper triangle.
+      # Residual: H multi-pair interproc / a64 atan2-pow AD.
+      - name: KL-16g lean_single if/else Hessian triangle
+        env:
+          SOUC: ./bin/souc
+          SOUNIO_STDLIB_PATH: ${{ github.workspace }}/stdlib
+        run: bash scripts/ci/lean_single_kl16g_ifelse_h_triangle_gate.sh
       - name: propagate monte_carlo fn-ptr promotion (default Madaros)
         env:
           SOUNIO_STDLIB_PATH: ${{ github.workspace }}/stdlib
@@ -3049,6 +3096,10 @@ jobs:
       # control built in.
       - name: RelocationTable declared size agrees with its bound check
         run: bash scripts/ci/reloc_table_capacity_coherence_gate.sh
+      - name: Native append_file binary concordance on both engines
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+        run: bash scripts/ci/append_file_builtin_gate.sh
       - name: Builtin-id tables agree across all four dispatch sites
         run: bash scripts/ci/builtin_id_table_coherence_gate.sh
       - name: Ontology inverse_of declaration-order (E158) against the fresh build
@@ -3284,6 +3335,17 @@ jobs:
       # workflow-reference ratchet sees it run.
       - name: Anti-garbling fusion gate (EpistemicEffectsNSA)
         run: bash scripts/ci/antigarbling_fusion_lean_gate.sh
+      # Finite Rat interval model: fresh kernel/audit, 32 theorem rows and nine
+      # guard controls. Local rounding premises do not certify hardware RD/RU.
+      - name: Finite rational interval proof and axiom gate (SIO-178)
+        run: bash scripts/ci/interval_finite_lean_gate.sh
+      - name: Extended interval addition, multiplication and division proofs
+        run: |
+          export LEAN_PREFIX="$(cd formal/lean4 && lean --print-prefix)"
+          out="$RUNNER_TEMP/interval-muldiv"
+          bash scripts/ci/interval_muldiv_lean_gate.sh "$out"
+          # The product gate runs scripts/ci/interval_extended_lean_gate.sh as its additive dependency.
+          grep -Fxq 0 "$out/additive/STATUS"
       - name: Verify egc_graded_soundness is axiom-free
         run: |
           cd formal/lean4
