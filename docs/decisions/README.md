@@ -118,6 +118,7 @@ The next free number is **032**.
 - [ADR-029](./adr-029-bootstrap-provenance-root.md)
 - [ADR-030](./adr-030-madaros-generation-chain.md)
 - [ADR-031](./adr-031-integer-overflow-division-and-f64-text.md)
+- [ADR-034](./adr-034-typed-syscall-membrane.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs
