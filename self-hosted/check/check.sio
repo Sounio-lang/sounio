@@ -2619,6 +2619,10 @@ fn checker_lower_named_type_with_args_mut(c: *mut Checker, path: AstPath, type_a
             Some(args) => {
                 match (*args).tail {
                     None => {
+                        if checker_unit_expr_has_unknown_name((*c).units, (*args).head) {
+                            checker_report_error_at_inplace(c, span, 325, 0, 0, 0)
+                            return ty_error()
+                        }
                         let dim = checker_unit_dim_from_type_expr((*c).units, (*args).head)
                         return checker_ty_from_unit_dim(c, dim)
                     }
@@ -3134,7 +3138,7 @@ fn checker_lower_array_type_mut(c: *mut Checker, inner_opt: Option<Box<TypeExpr>
     match inner_opt {
         Some(inner_te) => {
             let elem_ty = checker_lower_type_expr_mut(c, *inner_te)
-            let size = lower_array_size(size_opt)
+            let size = checker_lower_array_size_mut(c, size_opt)
             ty_array(elem_ty, size)
         }
         None => ty_error()
@@ -3799,6 +3803,8 @@ fn checker_unit_dim_from_type_expr(reg: UnitRegistry, ty: TypeExpr) -> UnitDim w
     var base_dim = unit_dim_dimensionless()
     if base_idx >= 0 {
         base_dim = reg.get_dim(base_idx)
+    } else if unit_lazy_builtin_id(base_name) > 0 {
+        base_dim = unit_lazy_builtin_dim(unit_lazy_builtin_id(base_name))
     }
     match ty.type_args {
         Some(args) => {
@@ -3819,6 +3825,27 @@ fn checker_unit_dim_from_type_expr(reg: UnitRegistry, ty: TypeExpr) -> UnitDim w
     } else {
         base_dim
     }
+}
+
+// True when some leaf name of a f64<UnitExpr> annotation is neither registered nor a
+// lazily registered builtin. Mirrors the traversal of checker_unit_dim_from_type_expr.
+fn checker_unit_expr_has_unknown_name(reg: UnitRegistry, ty: TypeExpr) -> bool with Mut, Panic, Div, Alloc {
+    var unknown = false
+    match ty.type_args {
+        Some(args) => { unknown = checker_unit_expr_has_unknown_name(reg, (*args).head) }
+        None => {
+            let nm = checker_unit_path_first_name(ty.path)
+            if reg.find(nm) < 0 && unit_lazy_builtin_id(nm) == 0 { unknown = true }
+        }
+    }
+    if unknown { return true }
+    if ty.kind == TypeExprKind::TypeReference || ty.kind == TypeExprKind::TypeRefMut {
+        match ty.inner {
+            Some(inner) => { return checker_unit_expr_has_unknown_name(reg, *inner) }
+            None => {}
+        }
+    }
+    false
 }
 
 fn checker_ty_from_unit_dim(c: *mut Checker, dim: UnitDim) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -6231,6 +6258,7 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("read_f64"))
     checker_bind_import_unknown_inplace(c, make_name("write_f64"))
     checker_bind_import_unknown_inplace(c, make_name("write_file"))
+    checker_bind_import_unknown_inplace(c, make_name("append_file"))
     checker_bind_import_unknown_inplace(c, make_name("print"))
     checker_bind_import_unknown_inplace(c, make_name("print_int"))
     checker_bind_import_unknown_inplace(c, make_name("print_u64"))
@@ -6666,7 +6694,15 @@ fn lit_param_in_scope(c: *mut Checker, struct_name: Name, pname: Name) -> bool w
 }
 
 fn checker_unit_index_for(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc {
-    (*c).units.find(name)
+    let found = (*c).units.find(name)
+    if found >= 0 { return found }
+    let lazy = unit_lazy_builtin_id(name)
+    if lazy > 0 {
+        let before = (*c).units.count
+        (*c).units = (*c).units.register(name, unit_lazy_builtin_dim(lazy))
+        if (*c).units.count > before { return before }
+    }
+    0 - 1
 }
 
 
@@ -6701,6 +6737,9 @@ fn unit_dim_from_type_expr(reg: UnitRegistry, te: TypeExpr, depth: i64) -> UnitD
         let idx = reg.find(nm)
         if idx >= 0 {
             return reg.get_dim(idx)
+        }
+        if unit_lazy_builtin_id(nm) > 0 {
+            return unit_lazy_builtin_dim(unit_lazy_builtin_id(nm))
         }
         return unit_dim_dimensionless()
     }
@@ -7974,7 +8013,10 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
-                if !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
+                let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
+                if tail_unit_verdict == 2 {
+                    checker_report_unit_return_mismatch_inplace(c, (*fd).span, body_ty.unit_id, sig2.return_type.unit_id)
+                } else if tail_unit_verdict != 1 && !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
                     checker_report_mismatch_inplace(c, (*fd).span, 8, sig2.return_type, body_ty)
                 }
                 // The implicit tail return carries the same obligation as an
@@ -8542,7 +8584,10 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             if sig_id >= 0 {
                 let sig2 = fn_sig_table_get((*c).fn_sigs, sig_id)
-                if !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
+                let tail_unit_verdict = checker_return_unit_verdict(c, body_ty, sig2.return_type)
+                if tail_unit_verdict == 2 {
+                    checker_report_unit_return_mismatch_inplace(c, (*fd).span, body_ty.unit_id, sig2.return_type.unit_id)
+                } else if tail_unit_verdict != 1 && !checker_fn_body_return_compatible_inplace(c, body_ty, sig2.return_type) {
                     checker_report_mismatch_inplace(c, (*fd).span, 8, sig2.return_type, body_ty)
                 }
                 // Free-function implicit tail return. Same obligation and same
@@ -9194,6 +9239,43 @@ fn checker_check_opt_expr_inplace(c: *mut Checker, opt: Option<Box<Expr> >) -> T
     }
 }
 
+// Unit check at a return position (spec UNIT-006: declared returns).
+// 0 = not a unit question, defer to the ordinary type check.
+// 1 = units agree (dimension and scale), accept even if registry indexes differ.
+// 2 = mismatch: a bare number or another dimension/scale into a unit-typed
+//     return. A unit-typed value returned as bare f64 stays accepted
+//     (tests/run-pass/unit_energy_explicit_conversion.sio).
+fn checker_return_unit_verdict(c: *mut Checker, val_ty: TypeEntry, ret_ty: TypeEntry) -> i64 with Mut, Panic, Div, Alloc, IO {
+    if val_ty.kind != TypeKind::TyF64 || ret_ty.kind != TypeKind::TyF64 {
+        return 0
+    }
+    if ret_ty.unit_id < 0 {
+        return 0
+    }
+    if val_ty.unit_id < 0 {
+        return 2
+    }
+    if checker_units_addable(c, val_ty.unit_id, ret_ty.unit_id) {
+        return 1
+    }
+    2
+}
+
+fn checker_report_unit_return_mismatch_inplace(c: *mut Checker, span: Span, val_uid: i64, ret_uid: i64) with Mut, Panic, Div, Alloc, IO {
+    (*c).had_error = true
+    (*c).error_count = (*c).error_count + 1
+    print("error[E041]: unit mismatch in return value\n")
+    print("  returned unit: ")
+    if val_uid >= 0 {
+        print_unit_dim(checker_unit_dim_at(c, val_uid))
+    } else {
+        print("(dimensionless)")
+    }
+    print("\n  declared return unit: ")
+    print_unit_dim(checker_unit_dim_at(c, ret_uid))
+    print("\n")
+}
+
 fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     (*c).last_literal_kind = 0  // so the flag reflects ONLY this return value expr
     let val_ty = checker_check_opt_expr_inplace(c, e.left)
@@ -9211,7 +9293,10 @@ fn checker_check_return_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
             if is_epistemic_type((*c).current_return_type) && is_epistemic_type(val_ty) {
                 ret_expr_ok = checker_knowledge_subsumes(c, val_ty, (*c).current_return_type)
             }
-            if !ret_expr_ok {
+            let ret_unit_verdict = checker_return_unit_verdict(c, val_ty, (*c).current_return_type)
+            if ret_unit_verdict == 2 {
+                checker_report_unit_return_mismatch_inplace(c, e.span, val_ty.unit_id, (*c).current_return_type.unit_id)
+            } else if !ret_expr_ok && ret_unit_verdict != 1 {
                 checker_report_mismatch_inplace(c, e.span, 8, (*c).current_return_type, val_ty)
             }
             // A refinement must hold at the RETURN too, not only at a binding.
@@ -9275,6 +9360,17 @@ fn checker_check_expr_group_a_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEn
     } else if e.kind == ExprKind::ExprFloatLit {
         (*c).last_literal_float = e.float_val
         (*c).last_literal_kind = 2
+        if e.path.seg_count == 1 {
+            // `10.0<m>`: brand the literal with its unit (spec UNIT-003).
+            let lit_unit_name = checker_unit_path_first_name(e.path)
+            let lit_uid = checker_unit_index_for(c, lit_unit_name)
+            if lit_uid < 0 {
+                checker_report_error_at_inplace(c, e.span, 325, 0, 0, 0)
+                return (true, ty_error())
+            }
+            (*c).last_literal_kind = 0
+            return (true, ty_with_unit(ty_f64(), lit_uid))
+        }
         return (true, checker_float_literal_type(e))
     } else if e.kind == ExprKind::ExprBoolTrue {
         return (true, ty_bool())
@@ -10302,6 +10398,13 @@ fn checker_report_unit_mismatch_inplace(c: *mut Checker, span: Span, left_uid: i
         print("(dimensionless)")
     }
     print("\n")
+    if left_uid >= 0 && right_uid >= 0 {
+        if unit_dim_compatible(checker_unit_dim_at(c, left_uid), checker_unit_dim_at(c, right_uid)) {
+            print("  note: same dimension, different scale; convert explicitly with `as`\n")
+        } else {
+            print("  note: unit dimension mismatch\n")
+        }
+    }
 }
 
 // A REAL *mut transcription of check_binary_units, replacing a bridge that
@@ -10957,7 +11060,63 @@ fn checker_record_hyper_expr_inplace(c: *mut Checker, span: Span, algebra_tag: i
     (*c).hyper_exprs = add_result.0
 }
 
+// One warning per call site, however many times the checker walks the body.
+// A single `madaros build` checks the same function body three times with
+// three separate Checker instances: compiler_visibility_preflight
+// (compiler/main.sio), the verdict pass inside
+// bridge_lower_single_module_box_scoped (compiler/module_frontend.sio), and
+// check_program_epistemic_into (check/mod.sio). Each walk reached
+// checker_check_hessian_metric_expr_inplace, so one hessian_of call site
+// printed W047 three times (9 blocks for the 3 sites in
+// tests/run-pass/epistemic_hessian_of.sio). The per-instance w046_* span
+// table cannot dedup across those instances, so the emitted set lives in
+// process globals, keyed by (code, fn-name hash, start, end): distinct
+// call sites have distinct spans and still warn; a replay of the same site
+// does not. Span.file_id cannot be part of the key: each walk re-loads and
+// re-parses the source, so the same site arrives with a different file_id
+// (a file_id-keyed table measured 6 W047 for 3 sites, not 3). The current
+// function name is stable across the walks and keeps two same-offset sites
+// in different functions apart. Synthetic spans (start == end == 0) carry
+// no site identity and always print. Overflow past 512 distinct sites
+// means later ones may repeat; that is a capacity limit, stated, not a
+// silent cap.
+var CHECKER_WARN_EMITTED_COUNT: i64 = 0
+var CHECKER_WARN_EMITTED_CODE: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_FN: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_START: [i64; 512] = [0; 512]
+var CHECKER_WARN_EMITTED_END: [i64; 512] = [0; 512]
+
+fn checker_warning_already_emitted(c: *mut Checker, code: i64, span: Span) -> bool with Mut {
+    if span.start <= 0 && span.end <= 0 { return false }
+    var fn_hash: i64 = 0
+    var fi: i64 = 0
+    while fi < (*c).current_fn_name.len && fi < 384 {
+        fn_hash = wrapping_add(wrapping_mul(fn_hash, 31), (*c).current_fn_name.buf[fi as usize] as i64)
+        fi = fi + 1
+    }
+    var i: i64 = 0
+    while i < CHECKER_WARN_EMITTED_COUNT && i < 512 {
+        if CHECKER_WARN_EMITTED_CODE[i as usize] == code
+            && CHECKER_WARN_EMITTED_FN[i as usize] == fn_hash
+            && CHECKER_WARN_EMITTED_START[i as usize] == span.start
+            && CHECKER_WARN_EMITTED_END[i as usize] == span.end {
+            return true
+        }
+        i = i + 1
+    }
+    if CHECKER_WARN_EMITTED_COUNT < 512 {
+        let n = CHECKER_WARN_EMITTED_COUNT
+        CHECKER_WARN_EMITTED_CODE[n as usize] = code
+        CHECKER_WARN_EMITTED_FN[n as usize] = fn_hash
+        CHECKER_WARN_EMITTED_START[n as usize] = span.start
+        CHECKER_WARN_EMITTED_END[n as usize] = span.end
+        CHECKER_WARN_EMITTED_COUNT = n + 1
+    }
+    false
+}
+
 fn checker_report_warning_at_inplace(c: *mut Checker, span: Span, code: i64, msg_a: i64, msg_b: i64, msg_c: i64) with Mut, IO, Panic, Div {
+    if checker_warning_already_emitted(c, code, span) { return }
     (*c).warning_count = (*c).warning_count + 1
     print("warning[W")
     if code < 100 { print("0") }
@@ -19304,6 +19463,19 @@ fn checker_const_int_bind_value_inplace(c: *mut Checker, name: Name, value: i64)
     checker_const_int_bind_raw_inplace(c, name, 1, value)
 }
 
+// #1495: a top-level `const NAME: i64 = <int>` is recorded by the parser in the
+// GLOBAL_VAR_INIT_* side table, not in the checker's const-int table. Resolve it
+// here so an array bound (`[T; NAME]`) or a repeat-literal count (`[v; NAME]`)
+// sees the value regardless of the order items are collected or lowered in.
+// Only a single word (a scalar integer init) is a valid array length.
+fn checker_global_const_int(name: Name) -> (bool, i64) with Div {
+    if !ast_is_global_const_name(name) { return (false, 0) }
+    let m = ast_gvi_first_mod(name)
+    if m < 0 { return (false, 0) }
+    if ast_gvi_count_in(name, m) != 1 { return (false, 0) }
+    (true, ast_gvi_nth_in(name, m, 0))
+}
+
 // *mut transcription of const_int_lookup (6390) — reads the const-int table
 // through (*c) instead of copying the whole Checker by value.
 fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with Mut, Panic, Div {
@@ -19313,11 +19485,11 @@ fn checker_const_int_lookup_mut(c: *mut Checker, name: Name) -> (bool, i64) with
             if (*(*c).const_ints).known[i as usize] == 1 {
                 return (true, (*(*c).const_ints).values[i as usize])
             }
-            return (false, 0)
+            return checker_global_const_int(name)
         }
         i = i - 1
     }
-    (false, 0)
+    checker_global_const_int(name)
 }
 
 // ADR-031 R1: does `lv op rv` stay inside i64? Written so that the test
@@ -24513,15 +24685,16 @@ impl Checker {
                 if (*t).known[i as usize] == 1 {
                     return (true, (*t).values[i as usize])
                 }
-                return (false, 0)
+                return checker_global_const_int(name)
             }
             i = i - 1
         }
-        (false, 0)
+        checker_global_const_int(name)
     }
 }
 
 fn checker_report_warning_at_mut(c: *mut Checker, span: Span, code: i64, msg_a: i64, msg_b: i64, msg_c: i64) with Mut, IO, Panic, Div {
+    if checker_warning_already_emitted(c, code, span) { return }
     (*c).warning_count = (*c).warning_count + 1
     print("warning[W")
     if code < 100 { print("0") }
@@ -24785,6 +24958,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
+    else if code == 325 { print("unknown unit in f64<UnitExpr> annotation or numeric literal suffix: the name is not a builtin or declared unit") }
     else if code == 269 { print("a `where` refinement on Knowledge<T> is not enforced by this compiler yet: the predicate would be silently ignored, so it is refused") }
     else if code == 270 { print("`as string` does not convert a number, bool or char to text: no engine formats the value, so the cast is refused") }
     else if code == 263 { print("qualified call is ambiguous: this qualifier names a module you `use`d, but also collides with an unrelated struct/enum method of the same name, and the compiler cannot yet guarantee which one runs") }
@@ -26164,6 +26338,7 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "str_concat") { return true }       // id 10
     if name_eq_lit(n, "read_file") { return true }        // id 11
     if name_eq_lit(n, "write_file") { return true }       // id 12
+    if name_eq_lit(n, "append_file") { return true }       // id 92
     if name_eq_lit(n, "file_size") { return true }        // id 13
     if name_eq_lit(n, "sqrt") { return true }             // id 14
     if name_eq_lit(n, "print_f64") { return true }        // id 15
@@ -26305,6 +26480,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
     }
     if argc == 3 {
         return name_eq_lit(n, "write_file")
+            || name_eq_lit(n, "append_file")
             || name_eq_lit(n, "write_i64")
             || name_eq_lit(n, "write_f64")
             || name_eq_lit(n, "__sounio_seq_set")
@@ -29263,7 +29439,7 @@ impl Checker {
                 let pair = self.lower_type_expr(*inner_te)
                 let c = pair.0
                 let elem_ty = pair.1
-                let size = lower_array_size(size_opt)
+                let size = lower_array_size_resolved(c, size_opt)
                 (c, ty_array(elem_ty, size))
             }
             None => (self, ty_error())
@@ -30040,6 +30216,34 @@ impl Checker {
             }
             None => (self, ty_error())
         }
+    }
+}
+
+// Resolve an array type's length (#1495). A literal keeps its parsed value; a
+// named const resolves through the const-int table (an identifier in the bound
+// used to be read as its zero `int_val`, so `const N: i64 = 4096; [bool; N]`
+// became a length-0 array and tripped a spurious E020 "array elements must all
+// have the same type"). Anything that is not a constant falls back to the old
+// `int_val` read, so no existing non-const bound changes meaning.
+fn checker_lower_array_size_mut(c: *mut Checker, opt: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(e) => {
+            let fallback = (*e).int_val
+            let pair = checker_eval_const_int_opt_expr_mut(c, Some(e))
+            if pair.0 != 0 { pair.1 } else { fallback }
+        }
+        None => -1
+    }
+}
+
+fn lower_array_size_resolved(c: Checker, opt: Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(e) => {
+            let fallback = (*e).int_val
+            let pair = eval_const_int_opt_expr(c, Some(e))
+            if pair.0 != 0 { pair.1 } else { fallback }
+        }
+        None => -1
     }
 }
 

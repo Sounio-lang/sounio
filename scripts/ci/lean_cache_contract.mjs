@@ -12,7 +12,7 @@ const w=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8');
 const JOBS=[
  {id:'lean-proofs',next:'\n  bootstrap-proofs:',prefix:'lean-build-v1-',trees:'            formal/.lake\n            formal/lean4/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','scripts/ci/*lean*.sh','scripts/ci/epistemic_measure_correspondence_gate.sh','.github/workflows/ci.yml'],
-  hash:'d9aa6621650ad650009dd3464ebe580f9dff350103c3f8e6e5fe42cb54c721d8'},
+  hash:'8a2065b2be7d47ca6de969348b394349b8ff6a42ce5aeb22c5c619ffe9398fa7'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
   hash:'1a66fd921802e9f5ece755160676010cc204f4b08828e01fc8e68b56fca8f860'},

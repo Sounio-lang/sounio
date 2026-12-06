@@ -1728,6 +1728,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_is_read_byte((*func).name) { return 55 }
     if name_is_read_file((*func).name) { return 11 }
     if name_is_write_file((*func).name) { return 12 }
+    if name_is_append_file((*func).name) { return 92 }
     if name_is_file_size((*func).name) { return 13 }
     if name_is_sqrt((*func).name) { return 14 }
     if name_is_print_f64((*func).name) { return 15 }
@@ -2003,6 +2004,17 @@ fn name_is_read_file(n: Name) -> bool with Mut, Panic, Div {
     if n.buf[6] != 105 as i8 { return false }     // 'i'
     if n.buf[7] != 108 as i8 { return false }     // 'l'
     if n.buf[8] != 101 as i8 { return false }     // 'e'
+    true
+}
+
+fn name_is_append_file(n: Name) -> bool with Mut, Panic, Div {
+    if n.len != 11 { return false }
+    let spelling = "append_file"
+    var i:i64 = 0
+    while i < 11 {
+        if n.buf[i as usize] != str_char_at(spelling,i) as i8 { return false }
+        i=i+1
+    }
     true
 }
 
@@ -8515,7 +8527,7 @@ fn emit_builtin_read_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 // write_file(path, buf, n) — handle by value, NOT &buf. We resolve the handle,
 // unpack low bytes into a packed contiguous buffer, then open/write/close.
 // Uses sys_open (O_WRONLY|O_CREAT|O_TRUNC=577), sys_write, sys_close.
-fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
@@ -8565,7 +8577,7 @@ fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     // open(path, O_WRONLY|O_CREAT|O_TRUNC=577, 0755=493)
     c.code = emit_load_rbp_disp32_rax(c.code, -8)        // rax = path
     c.code = emit_mov_reg_reg(c.code, 7, 0)             // rdi = path
-    c = emit_open_syscall_for_target(c, c.target_os_id, 577, 493)
+    c = emit_open_syscall_for_target(c, c.target_os_id, open_flags, 493)
 
     // Save fd
     c.code = emit_store_rax_rbp_disp32(c.code, -48)      // [rbp-48] = fd
@@ -8593,6 +8605,22 @@ fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
     c
+}
+
+// Both buffer modes share the native-v2 handle unpacking ABI.
+fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    emit_builtin_write_file_flags(nc,577)
+}
+fn emit_builtin_append_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    // Append is qualified for the Linux x86-64 native backend. Never truncate
+    // a Windows file through CreateFileA while pretending to append.
+    if nc.target_os_id == 3 {
+        var c=nc
+        c.code=emit_mov_rax_imm(c.code,0-38)
+        c.code=emit_ret(c.code)
+        return c
+    }
+    emit_builtin_write_file_flags(nc,1089)
 }
 
 // file_size(path: *u8) -> i64
@@ -10460,6 +10488,7 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         // M5: file I/O builtins
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
+        if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
         if name_is_sqrt(func.name) { return emit_builtin_sqrt(c) }
         if name_is_f64_to_bits(func.name) { return emit_builtin_f64_bits_identity(c) }
@@ -11417,6 +11446,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is_array_concat(name) { return 72 }
     if name_is_read_file(name) { return 11 }
     if name_is_write_file(name) { return 12 }
+    if name_is_append_file(name) { return 92 }
     if name_is_file_size(name) { return 13 }
     if name_is_sqrt(name) { return 14 }
     if name_is_print_f64(name) { return 15 }
@@ -11551,6 +11581,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 72 { native_v2_persist_builtin_emit_into(nc, emit_builtin_array_concat((*nc))); return }
     if builtin_id == 11 { native_v2_persist_builtin_emit_into(nc, emit_builtin_read_file((*nc))); return }
     if builtin_id == 12 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file((*nc))); return }
+    if builtin_id == 92 { native_v2_persist_builtin_emit_into(nc, emit_builtin_append_file((*nc))); return }
     if builtin_id == 13 { native_v2_persist_builtin_emit_into(nc, emit_builtin_file_size((*nc))); return }
     if builtin_id == 14 { native_v2_persist_builtin_emit_into(nc, emit_builtin_sqrt((*nc))); return }
     if builtin_id == 15 { native_v2_persist_builtin_emit_into(nc, emit_builtin_print_f64((*nc))); return }
@@ -11662,6 +11693,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_array_concat(func.name) { return emit_builtin_array_concat(c) }
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
+        if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
         if name_is_sqrt(func.name) { return emit_builtin_sqrt(c) }
         if name_is_f64_to_bits(func.name) { return emit_builtin_f64_bits_identity(c) }
@@ -14824,7 +14856,12 @@ fn native_v2_emit_sret_witness_make_into(nc: &! NativeCompiler) -> bool with Mut
     true
 }
 
-pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: bool) -> i32 with IO, Mut, Panic, Div, Alloc {
+// inject_reloc_kind != 0 adds one relocation of that kind before
+// apply_relocations_into runs. It is the test seam for the relocation refusal:
+// no emitter produces an unknown kind, so without it no route can be driven into
+// the refusal (scripts/ci/native_reloc_sret_refusal_check.sh, via
+// --native-v2-emit-sret-unknown-reloc). Production passes 0.
+fn native_v2_sret_witness_to_file_impl(output_path: string, plain_call: bool, inject_reloc_kind: i64) -> i32 with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
     compile_module_streaming_begin_count_into(&! nc, 2)
 
@@ -14841,6 +14878,9 @@ pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: b
     let reloc_rodata_off = align_page(text_file_offset + nc.code.len)
     let reloc_eff_rodata = if nc.flat_rodata_len > 0 { nc.flat_rodata_len } else { nc.rodata.len }
     let reloc_data_off = align_page(reloc_rodata_off + reloc_eff_rodata)
+    if inject_reloc_kind != 0 {
+        nc_add_flat_reloc(&! nc, 1, inject_reloc_kind, 0, 0)
+    }
     apply_relocations_into(&! nc, reloc_rodata_off, reloc_data_off)
     native_v2_write_min_elf64_to_file(output_path, &! nc, nc.entry_offset, nc_elf_base_addr())
 }
@@ -14918,6 +14958,14 @@ pub fn compile_native_v2_reloc_shape_witness_to_file(output_path: string, shape:
     let reloc_data_off = align_page(reloc_rodata_off + reloc_eff_rodata)
     apply_relocations_into(&! nc, reloc_rodata_off, reloc_data_off)
     native_v2_write_min_elf64_to_file(output_path, &! nc, nc.entry_offset, nc_elf_base_addr())
+}
+
+pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: bool) -> i32 with IO, Mut, Panic, Div, Alloc {
+    native_v2_sret_witness_to_file_impl(output_path, plain_call, 0)
+}
+
+pub fn compile_native_v2_sret_witness_inject_reloc_kind_to_file(output_path: string, inject_reloc_kind: i64) -> i32 with IO, Mut, Panic, Div, Alloc {
+    native_v2_sret_witness_to_file_impl(output_path, false, inject_reloc_kind)
 }
 
 // Map MachineOperand to a scheduler register ID for dependency tracking.
@@ -15002,6 +15050,7 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_array_concat(func.name) { (*nc) = emit_builtin_array_concat((*nc)); return }
         if name_is_read_file(func.name) { (*nc) = emit_builtin_read_file((*nc)); return }
         if name_is_write_file(func.name) { (*nc) = emit_builtin_write_file((*nc)); return }
+        if name_is_append_file(func.name) { (*nc) = emit_builtin_append_file((*nc)); return }
         if name_is_file_size(func.name) { (*nc) = emit_builtin_file_size((*nc)); return }
         if name_is_sqrt(func.name) { (*nc) = emit_builtin_sqrt((*nc)); return }
         if name_is_f64_to_bits(func.name) { (*nc) = emit_builtin_f64_bits_identity((*nc)); return }
@@ -17789,22 +17838,11 @@ fn native_v2_file_emit_phdr(pos: i64, p_type: i64, flags: i64, offset: i64, vadd
 }
 
 fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler, entry_offset: i64, base_addr: i64) -> i32 with IO, Mut, Panic, Div {
-    // Common writer: refuse unpatched relocation sites here too, so a caller
-    // that goes straight from apply_relocations_into to this writer (the sret
-    // witness route) cannot emit them. compile_native_v2_preview_to_file
-    // already refused with the same rc before reaching this point.
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if (*nc).reloc_overflow {
-        print("Error: native relocation table overflow -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
+    // Common writer: every caller reaches it with an image patched by
+    // apply_relocations_into, so refuse unpatched relocation sites here, before
+    // the first byte is written (native_reloc_refuse_if_invalid, native/frame.sio).
+    let reloc_rc = native_reloc_refuse_if_invalid(nc)
+    if reloc_rc != 0 { return reloc_rc }
     let unpatched_rc = native_v2_reloc_unpatched_refusal(nc)
     if unpatched_rc != 0 { return unpatched_rc }
     let text_offset: i64 = 4096
@@ -18451,22 +18489,11 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
     // unpatched call/rodata sites. Distinct rc from the code-buffer overflow
     // above so callers can tell the two tiers apart. reloc_overflow_count_attempted
     // is a true count (see frame.sio), not an estimate.
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if nc.reloc_overflow {
-        print("Error: native relocation table overflow -- relocs_needed=")
-        print_int(nc.reloc_overflow_count_attempted)
-        print(" capacity=")
-        print_int(nc_flat_reloc_capacity())
-        print(" (raise nc_flat_reloc_capacity)\n")
-        return 20
-    }
+    // Unknown relocation kind or overflowed flat table: the single refusal
+    // point (native/frame.sio). Called here, not only inside the writer, so
+    // rc 20 keeps its place in this route's order (after 19, before 21..23).
+    let preview_reloc_rc = native_reloc_refuse_if_invalid(&nc)
+    if preview_reloc_rc != 0 { return preview_reloc_rc }
     // The OTHER relocation table. nc_add_flat_reloc guards the flat table above;
     // reloc.sio's RelocationTable is a separate structure with its own four add_*
     // functions, and until 2026-08-23 they dropped silently past 256 against a
@@ -18869,18 +18896,8 @@ fn compile_native_finalize_and_write_ref(nc: &! NativeCompiler, base_addr: i64, 
         print("Error: native code buffer overflow (raise nc_code_capacity_bytes)\n")
         return 19
     }
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if (*nc).reloc_overflow {
-        print("Error: native relocation table overflow (raise nc_flat_reloc_capacity)\n")
-        return 20
-    }
+    let legacy_reloc_rc = native_reloc_refuse_if_invalid(nc)
+    if legacy_reloc_rc != 0 { return legacy_reloc_rc }
     if (*nc).label_overflow {
         print("Error: native label table overflow in fn #")
         print_int(NC_V2_LABEL_OVERFLOW_FN)
