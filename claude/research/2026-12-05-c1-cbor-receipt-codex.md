@@ -1,0 +1,176 @@
+# C1 canonical CBOR receipt · founder amendment · 2026-12-05
+
+**P1′ and P1b′ held.** The default strict Sounio decoder and its independent C++23 twin each reproduced all 26 declared canonical vectors byte for byte. Both agreed on all 1,777 verdicts and every output byte. Each accepted 988 cases and refused 789 with empty stdout.
+
+| Evidence | Pre-amendment job 34285 | Amended job 34317 |
+|---|---:|---:|
+| Strict canonical vectors reproduced | 20/26 | 26/26 |
+| Additional strict CBOR fields reproduced | 84/206 | 206/206 |
+| COSE envelopes structurally reproduced | 212/212 | 212/212 |
+| Archive alias, vectors and additional fields reproduced | 232/232 | 232/232 |
+| Generated cases accepted / refused | 300 / 496 | 312 / 789 |
+| All cases accepted / refused | 848 / 624 | 988 / 789 |
+| Verdict or output disagreements | 0 | 0 |
+
+Both parsers now check the initial major-type-7 byte and accept exactly f4, f5 and f6. The archive CLI remains a compatibility alias. The harness requires every declared vector to pass and compares actual bytes on acceptance. C4 signed-object policy remains a separate qualification.
+
+## Corpus continuity and controls
+
+The prediction file was updated before the amended instruments ran. Its SHA-256 at that point was `635e7ae3aa461b2c9aaa4ee4ba05bc5461690c041cde0c87ef9eee858e7b34c5`. The submitted stage contains a byte-identical copy. All 42 pinned protocol inputs matched their previous checksums.
+
+The seed remains `0xc1cb0526`. We verified the original 1,472 case identifiers, modes, order and wire inputs against the amended corpus. Five old generated expectations changed from refusal to acceptance. Of those original cases, six canonical vectors, 122 additional CBOR fields and the five generated cases changed verdict as required. The other 1,339 had identical verdicts and output digests in both runs. The original and amended corpus hashes are `96f3b3ce40aa6f70164b46199a59c5f587d79a4b64256424c44ac98d267856a3` and `f2f3e0a5f42740f546f5d870bda0010b39a5a40a7d77fb7817e2fd793aaeafcb`, respectively. Regenerating the amended corpus reproduced the TSV exactly.
+
+All 305 appended strict cases passed their expected verdict and byte checks, with 7 accepted and 298 refused. They cover every immediate simple value, all 256 arguments following f8, undefined, reserved heads, break, and half-, single- and double-precision float examples. Nested map, array and tag cases exercised the three accepted values. Duplicate keys, out-of-order keys and trailing bytes still produced refusal. The full corpus contains 1,101 generated cases with 1,035 distinct generated input byte strings.
+
+## Amended execution
+
+Slurm job 34317 completed in 17 seconds with exit 0 on `gpuorangefs-multi-r740-proxmox`, using partition `cpu-hpc`, QOS `normal`, and node-local XFS scratch on `/dev/nvme0n1p2`. The submission excluded `dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`. The check and native compile both printed `Madaros v0.80.0 -- the Sounio self-hosted compiler`. The materialized compiler SHA-256 was `f0d1df244dee8e05fb51bd7d566356b8b17562e595eaa8fdc337a65fd8ff3347`. The standard-library-only twin was built with GCC 14.2.0 on the client and staged as a static executable.
+
+```sh
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc check tools/c1-cbor/cbor.sio
+g++ -std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror tools/c1-cbor/twin.cpp -o cbor-twin
+perl tools/c1-cbor/corpus.pl "$protocol" > corpus.tsv
+/usr/local/bin/sbatch --parsable tools/c1-cbor/run.sbatch
+# In the allocation, after checking the stage manifest
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/cbor.sio -o ./cbor-sio
+perl tools/c1-cbor/compare.pl corpus.tsv ./cbor-sio ./cbor-twin "$run"
+# On the client, with the returned binaries
+tools/c1-cbor/verify-fixtures.sh "$protocol/vectors/loom-uneq-bridge-v1.json" "$run/cbor-sio" "$run/cbor-twin"
+```
+
+The existing request and result ES256 signatures both verified over the amended instruments' identical Sig_structure bytes. Both payload mutations failed verification. **signatures_created=0.** Cross-provider agreement remains unestablished.
+
+The local check repeated the previously recorded E-SRB-000 advisory. No new anomaly, compiler crash, corpus mismatch or process failure occurred. The worktree base is `330dd76216d228cdcfc9c96d068922f65cde8a0e`. The amendment is uncommitted because the founder's Git identity is unset. No issue, PR or push was made.
+
+## Amended artifact hashes
+
+The 55-entry `ARTIFACTS.sha256` at the CephFS output root has SHA-256 `a5677f283970e04e07184bfb7a3d278a7b194cbd1785c99a72892f09278aa856`. It includes the new evidence and the detached seal for the historical snapshot. The submitted stage contains its own per-file manifest. The output root is `/var/lib/cephfs-slurm/training/claude/c1-codex/`.
+
+| Artifact | SHA-256 |
+|---|---|
+| Sounio source | `294f10e4399ee28b50f1deb74b4a03c7540d012c9b3e5a98dd3f9d9f53f1c904` |
+| C++23 source | `1afde9529bf7365c95bd3f96bc3eaf05624e3096c05eb448a7056ac8b9aabdcb` |
+| Sounio executable | `2cf22cba572301d9fe67c35afc399897de3be14351e55c1b68e0e74d80438edc` |
+| C++23 executable | `6a8c28e1324ad16779e596772e42f9d0f2dc6282db5d1c12d719745ee72cc3f5` |
+| Per-case results | `5a6282d66ca63f6b7ecc7a1e5f4e067355abf4ae4297709274253741dbbba795` |
+
+Verify both generations from the output root.
+
+```sh
+sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
+(cd pre-amendment && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
+```
+
+## Pre-amendment run
+
+The remainder records the original result and predictions. The original files, receipt and checksums can be read and verified under `pre-amendment/`. Relative artifact paths in this historical account refer to that snapshot.
+
+**P1 failed for strict vector reproduction. P1b held.** On 1,472 executions per instrument, Sounio and the independent C++23 twin agreed on the verdict and every output byte. Each accepted 848 cases and refused 624. Every refusal produced empty stdout. The strict decoder reproduced 20 of 26 declared canonical vectors. Six contain CBOR simple values outside the requested subset. The subsequent opt-in archive mode reproduced 26 of 26.
+
+**Commit and environment.** Worktree base `330dd76216d228cdcfc9c96d068922f65cde8a0e`, branch `wip/c1-cbor-codex`. Implementation and receipt are uncommitted. This checkout had neither `git user.name` nor `git user.email` configured and `git var GIT_AUTHOR_IDENT` failed. No PR, issue or push. The client was `t560-proxmox`. Jobs 34281, 34282 and 34285 ran on `dl380-dl380-proxmox` using the `cpu-hpc` partition, normal QOS and node-local XFS scratch. All three completed with exit 0. No other provider's outputs were inspected.
+
+**Compiler.** The check and compile logs report `Madaros v0.80.0 -- the Sounio self-hosted compiler`. The materialized, repository-distributed x86-64 ELF has SHA-256 `f0d1df244dee8e05fb51bd7d566356b8b17562e595eaa8fdc337a65fd8ff3347`. This is the shipped compiler. GCC 14.2.0 compiled the standard-library-only C++23 twin on the client as a static executable. Slurm ran both executables on the same bytes.
+
+### Corpus and predictions
+
+| Case group | Accepted | Refused | Outcome |
+|---|---:|---:|---|
+| Strict, declared `canonical_hex` | 20 | 6 | Every acceptance byte-identical. P1 missed six. |
+| Strict, additional `*_cbor_hex` occurrences | 84 | 122 | First unsupported item was false in 50 and null in 72. |
+| Strict CDDL, `*_cose_hex` occurrences | 212 | 0 | Every envelope byte-identical, including structurally valid altered-signature fixtures. |
+| Archive, same declared vectors | 26 | 0 | Every output byte-identical. |
+| Archive, same additional CBOR fields | 206 | 0 | Every output byte-identical. |
+| Generated, all entrypoints | 300 | 496 | All predetermined controls passed; random inputs were checked for differential agreement. |
+
+The generated corpus used xorshift32 with seed `0xc1cb0526`. Its 796 rows contained 739 distinct input byte strings. The default strict decoder alone received 718 generated rows, 673 distinct byte strings, with 245 accepted and 473 refused. P1b also held on the initial 748 generated rows before the archive work. The original 1,192 rows are a byte-identical prefix of the final corpus. Corpus SHA-256 was `07372832a70aedfb697efabc25e870e5b23bb55c77e1d139ff72aca727b56417` initially and `96f3b3ce40aa6f70164b46199a59c5f587d79a4b64256424c44ac98d267856a3` finally. The generator reproduced the final TSV exactly on a second invocation.
+
+The refusal portion of P1 held for every tested class. Coverage included non-minimal heads with complete bodies, all four indefinite container/string forms, duplicate and unordered compound keys, trailing bytes, truncation, reserved additional information 28–30, foreign tags and oversized inputs. Both accepted a 69,632-byte structurally valid Sign1 envelope and refused its 69,633-byte neighbor. Both accepted 69,631 nested singleton arrays around a scalar. Full-width positive and negative integer arguments ran through the 8-byte path. A minimal 8-byte length denotes at least 2³² elements or bytes, so all such length cases necessarily exceed the object limit. The bytewise mixed-key control accepted `a21818002000` and refused `a22000181800`.
+
+| Refused declared vector | First out-of-profile byte, zero-based offset |
+|---|---|
+| epistemic-blocker-permission-required-v1 | 535, f5 (true) |
+| epistemic-blocker-source-unavailable-v1 | 527, f5 (true) |
+| forget-completion-destroyed-v1 | 258, f6 (null) |
+| forget-completion-incomplete-v1 | 258, f6 (null) |
+| membership-manifest-v1 | 26, f6 (null) |
+| merge-proposal-v1 | 348, f6 (null) |
+
+### Sources and verification boundary
+
+Read-only protocol root on the client was `/home/devsounio/uneq-res010-runtime-entry-20260910/image-v3/root/app/protocol`. Its parent `candidate.json` pins the protocol origin to `ea4cc5ea3d905c0ac80f2fe43fb2a6f4b80f1359` and has SHA-256 `060a3323c1b81992cb1ba51fdd05e3e728c69b703aaaf2f4dba443c168d3cba8`. All 39 vector JSON files, the CDDL, bootstrap twin and LAB-001 AAD specification matched their snapshot hashes. The source manifest lists the 42 hashes. The extraction traversed explicit canonical/CBOR/COSE hex fields, including arrays, in 38 JSON files. The remaining file, `pure-durable-lane-v1.json`, supplies semantic cases with no such wire field. The receipt counts occurrences rather than unique archived objects.
+
+The Sounio encoder produced the four-element Sig_structure with protected bytes, AAD and payload preserved independently. The twin agreed on all 50 positive and 6 negative generated encoder controls. In a separate public-key-only test on the client, OpenSSL verified the archive's existing LAB-001 request and result signatures against both instruments' identical bytes using the fixture keys and the specified `UNEQSELF/LOOM/BRIDGE/V1` AAD. Both one-byte payload mutations failed verification. **signatures_created=0**. ES256 curve arithmetic was exercised through OpenSSL. Trust-chain/authority admission, an in-language ES256 primitive, exhaustive correctness and cross-provider agreement remain unestablished.
+
+### Commands and anomalies
+
+From the repository root, the core commands were
+
+```sh
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc check tools/c1-cbor/cbor.sio
+SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/cbor.sio -o ./cbor-sio
+g++ -std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror tools/c1-cbor/twin.cpp -o cbor-twin
+perl tools/c1-cbor/corpus.pl "$protocol" > corpus.tsv
+/usr/local/bin/sbatch --parsable tools/c1-cbor/run.sbatch
+# Inside the allocation, after checking all staged hashes:
+perl tools/c1-cbor/compare.pl corpus.tsv ./cbor-sio ./cbor-twin "$run"
+# On the client, using byte-verified copies of the returned executables:
+tools/c1-cbor/verify-fixtures.sh "$protocol/vectors/loom-uneq-bridge-v1.json" "$run/cbor-sio" "$run/cbor-twin"
+```
+
+The submitted script declares `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`. The retained `stage.tar` is sufficient to repeat the final submission. It contains the compiler launchers, compressed compiler, materialization scripts, instruments, harness, corpus and their internal hash list. The two preceding stage archives preserve the inputs used in 34281 and 34282. Jobs 34282 and 34285 yielded identical Sounio and twin executables and identical `results.tsv` and `disagreements.tsv`.
+
+- A01. Before the twin existed, input `8340404100` in Sounio `sig` mode initially returned the original bytes. An argv probe showed Madaros excludes the executable from `arg_count()`. Correcting the index yielded `846a5369676e61747572653140404100`. The witness is in the corpus.
+- A02. Strict/archive type mismatch falsified P1 as recorded above. Archive mode was added after observation. The original prediction and strict corpus expectations were preserved.
+- A03. Worker path probe 34279 failed with signal 53 using the client mount spelling. Probe 34280 succeeded with the documented worker mount `/orangefs/training` and showed that node lacked a C++ compiler. The short static twin build ran locally.
+- The client compiler wrapper emitted an advisory E-SRB-000 for its science-boundary closure parser. The actual Madaros checks, native builds and runtime tests succeeded. No compiler crash or capacity wall was observed on this instrument. No Sounio/C++ disagreement occurred. The comparison harness persists the full input and both outputs before classifying a disagreement.
+
+### SHA-256 inventory
+
+All paths below are relative to the saved `pre-amendment/` directory. The retained `ARTIFACTS.sha256` has SHA-256 `4a223a320356d0cf0229b96012faa9d6d8fb3c83a1175cfbb83b85a551f28826`. The detached `RECEIPT.sha256` seals this receipt and the inventory. Verify both with `sha256sum -c RECEIPT.sha256` and `sha256sum -c ARTIFACTS.sha256` from that directory.
+
+```text
+1f187b9b0dbc51a24b2bbc3fffca6844031e6c97d45fab131427bd6927ff1711  ./2026-12-05-c1-cbor-prediction-codex.md
+bd9608d6b537e5c039b9bc51c20866ab0ebc01e0b3c1aec0eded73e72408e72d  ./client-check.log
+96f3b3ce40aa6f70164b46199a59c5f587d79a4b64256424c44ac98d267856a3  ./corpus.tsv
+8b01a67bbcc477577d74ebd49d377e1e7bbdfb8d936c6b25e1ebc90ceb804ad3  ./path-34280.log
+cd5c6dc8e0a2835878d9f45670140aa6af37c96cc77c3f842d320377e0fdddad  ./run-34281/cbor-sio
+8d0f06c95366c21b78cfa07cf816c45310dc86ff75af1c97aef44f9a7bd0e8b1  ./run-34281/cbor-twin
+fdaf44750b728b105272745d6da404046dc2691f7202c41c98e354abfd472403  ./run-34281/check.log
+15362e25dcc8237f2e9625ec15001c5c3d299051fdc5c125b646de137e8e9b81  ./run-34281/compile.log
+009143fd4f488fab54913936313ff2e30f475c802ada56b4f41e6ae4d4683fe5  ./run-34281/counts.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./run-34281/disagreements.tsv
+2b45d1ff09a178ba33a0c6376ed6761d838e642b10060d52896681617d59f4c8  ./run-34281/results.tsv
+b5cdf4fc34c1cb5a5f60f8c507c81376e4e5977aeb40e8cea0ba48eff01ac174  ./run-34282/cbor-sio
+9e144e4158cf3465a0b4165e1052bbe3c00568fabba66666274fd1b3be01920e  ./run-34282/cbor-twin
+fdaf44750b728b105272745d6da404046dc2691f7202c41c98e354abfd472403  ./run-34282/check.log
+15362e25dcc8237f2e9625ec15001c5c3d299051fdc5c125b646de137e8e9b81  ./run-34282/compile.log
+e1ca11158b893d9dc96a4a00e5c620638557fbc8957b5ce0cf24262479f95f3b  ./run-34282/counts.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./run-34282/disagreements.tsv
+84eaf07bbb7db4c0d0c02eb361fffa44d9f92310900b37e16e21b85e18661065  ./run-34282/results.tsv
+b5cdf4fc34c1cb5a5f60f8c507c81376e4e5977aeb40e8cea0ba48eff01ac174  ./run-34285/cbor-sio
+9e144e4158cf3465a0b4165e1052bbe3c00568fabba66666274fd1b3be01920e  ./run-34285/cbor-twin
+fdaf44750b728b105272745d6da404046dc2691f7202c41c98e354abfd472403  ./run-34285/check.log
+15362e25dcc8237f2e9625ec15001c5c3d299051fdc5c125b646de137e8e9b81  ./run-34285/compile.log
+0f697ca4d04e4bad38dcac188ebbe838d6f7001c3dd77af9ccd3aec0f7f8a5c8  ./run-34285/counts.txt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./run-34285/disagreements.tsv
+84eaf07bbb7db4c0d0c02eb361fffa44d9f92310900b37e16e21b85e18661065  ./run-34285/results.tsv
+6a063a97f54e5f87b42eb4f6e44d1ac79ad9823398228a9ce0586c6dc4d23e25  ./slurm-34281.log
+b0122889d54fd2efe70a95e75f710a859a90a98f696d6bc73c515cf4177662c6  ./slurm-34282.log
+d4391eba41bf63feccc33ee095191df03fb68f25e17efa67389cb8ae2dd937a8  ./slurm-34285.log
+5ea5644e632deae28a58bd30e698077ceb9213364ede6f10108cf33e9f5418bf  ./slurm-accounting.tsv
+e543d310a88e692c9081f972b5593e0db26abf7041e9feba21fa768b6e2373b9  ./source-check.log
+1c88bdb377a1762d0a19caf6fb3816641c535a11e410591fbcb15ad17a286eaa  ./source-inputs.sha256
+f33ca3a998ff0d9bbf13af295f64e78e8c6d244595ec1b2472ac393c5a131a46  ./stage-34281.tar
+211728e45959edb578daf1737d85ed918e54231793ed1858662fe31b107b868b  ./stage-34282.tar
+d2e730966f5798e9c718379f72da6ce363b1ae8eb565b7a460b9161651c99c1a  ./stage.tar
+556367c329a0eaeec4a7d5a5190163eb71368777c0c0159bff9e59977bae14a0  ./tools/c1-cbor/README.md
+60438e0790ff8cc1f8e2a27908627cc929a1070184bf35b90903c4d5182dd213  ./tools/c1-cbor/anomalies.md
+11e036988cc9538cf5efbe210b9c6adeaea074ff1070e7da2992bf0c9dd4b9a9  ./tools/c1-cbor/cbor.sio
+e5cd364895f89fe7bc9abe60a3a9e5bcdd5489dab98958cd246fc6a3fb077ddb  ./tools/c1-cbor/compare.pl
+0e13d208ab4fbebd6b9da5c8a4f49c7019441568575826a1c33cfed6a8bf6d96  ./tools/c1-cbor/corpus.pl
+b234cee711cb0c0c29844f6e4afa8a49fe22a331d223870e502308ed108ec055  ./tools/c1-cbor/run.sbatch
+cb473316dba872e4c079cac09cc57f2f502f93ca55d7c6969d3e2358497bf5a8  ./tools/c1-cbor/twin.cpp
+6f5290b61af3767f04ded1f976b7d0c23754adc690974c947f60f05284b95583  ./tools/c1-cbor/verify-fixtures.sh
+cc96a67a98b3990528122a0c878b26b344891dd468b0afbb524c35856a772d39  ./verify-es256.log
+b516197e9e73c7145974b43a6fa589120458d8f8dbc1a5b411911173b426afad  ./verify-stage.sha256
+```
