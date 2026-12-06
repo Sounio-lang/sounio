@@ -87,6 +87,7 @@ fn tc_named_type(a: i8, b: i8, c: i8, count: i64) -> TypeExpr with Mut, Panic, D
         inner: None,
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -101,6 +102,7 @@ fn tc_named_type4(a: i8, b: i8, c: i8, d: i8) -> TypeExpr with Mut, Panic, Div {
         inner: None,
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -115,6 +117,7 @@ fn tc_array_type(elem_ty: TypeExpr, size: i64) -> TypeExpr with Mut, Panic, Div,
         inner: Some(Box::new(elem_ty)),
         array_size: Some(Box::new(tc_int_expr(size))),
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -129,6 +132,7 @@ fn tc_slice_inner_type(elem_ty: TypeExpr) -> TypeExpr with Mut, Panic, Div, Allo
         inner: Some(Box::new(elem_ty)),
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -143,6 +147,7 @@ fn tc_slice_type(elem_ty: TypeExpr) -> TypeExpr with Mut, Panic, Div, Alloc {
         inner: Some(Box::new(tc_slice_inner_type(elem_ty))),
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -157,6 +162,7 @@ fn tc_slice_mut_type(elem_ty: TypeExpr) -> TypeExpr with Mut, Panic, Div, Alloc 
         inner: Some(Box::new(tc_slice_inner_type(elem_ty))),
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -876,6 +882,7 @@ fn tc_self_param() -> Param with Mut, Panic, Div {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         },
@@ -1213,6 +1220,7 @@ fn tc_i8_type() -> TypeExpr with Mut, Panic, Div {
         inner: None,
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
@@ -1579,13 +1587,56 @@ fn tc_test_36() -> bool with Mut, Panic, Div, Alloc, IO {
     result.error_count > 0
 }
 
+// A colliding name fills the first chunk. The matching declarations then
+// straddle its boundary in method, extern, private and public forms.
+fn tc_test_free_signature_lookup() -> bool with Mut, Panic, Div, Alloc {
+    let table = fn_sig_table_alloc()
+    let target = make_name("ab")
+    let collision = make_name("bA")
+    if ast_name_hash(target) != ast_name_hash(collision) { return false }
+
+    var sig = fn_sig_table_get(table, 0 - 1)
+    sig.name = collision
+    sig.defining_module_id = 5
+    var i: i64 = 0
+    while i < 510 {
+        let _ = fn_sig_table_add(table, sig)
+        i = i + 1
+    }
+
+    sig.name = target
+    sig.is_method = true
+    let _ = fn_sig_table_add(table, sig)
+    sig.is_method = false
+    sig.is_extern = true
+    let extern_idx = fn_sig_table_add(table, sig)
+    if extern_idx != 511 { return false }
+    if fn_sig_table_find_prefer_module(table, target, 6) >= 0 { return false }
+
+    sig.is_extern = false
+    sig.defining_module_id = 7
+    let private_idx = fn_sig_table_add(table, sig)
+    if fn_sig_table_find_prefer_module(table, target, 6) != private_idx { return false }
+
+    sig.defining_module_id = 8
+    sig.visibility_kind = VISIBILITY_PUB
+    let public_idx = fn_sig_table_add(table, sig)
+    let _ = fn_sig_table_add(table, sig)
+    fn_sig_table_find(table, collision) == 0
+        && fn_sig_table_find(table, target) == extern_idx
+        && fn_sig_table_find_prefer_module(table, target, 5) == extern_idx
+        && fn_sig_table_find_prefer_module(table, target, 6) == public_idx
+        && fn_sig_table_find_prefer_module(table, target, 7) == private_idx
+        && fn_sig_table_find_prefer_module(table, target, 8) == public_idx
+}
+
 // ============================================================================
 // ENTRY POINT
 // ============================================================================
 
 fn run_check_tests() -> i32 with IO, Mut, Panic, Div, Alloc {
     var passed: i64 = 0
-    let total: i64 = 36
+    let total: i64 = 37
 
     print("=== Type Checker Tests ===\n")
 
@@ -1625,6 +1676,8 @@ fn run_check_tests() -> i32 with IO, Mut, Panic, Div, Alloc {
     if tc_test_34() { passed = passed + 1; print("  T34 OK: mutable slice index assign\n") } else { print("  FAIL: T34 mutable slice index assign\n") }
     if tc_test_35() { passed = passed + 1; print("  T35 OK: subslice from array and slice\n") } else { print("  FAIL: T35 subslice from array and slice\n") }
     if tc_test_36() { passed = passed + 1; print("  T36 OK: subslice borrow root tracking\n") } else { print("  FAIL: T36 subslice borrow root tracking\n") }
+
+    if tc_test_free_signature_lookup() { passed = passed + 1; print("  T37 OK: free signature lookup\n") } else { print("  FAIL: T37 free signature lookup\n") }
 
     print("\nCheck tests: ")
     print_int(passed)

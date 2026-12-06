@@ -6,8 +6,9 @@
 module parser::mod
 
 use parser::ast::*
+use lexer::cursor::{CURSOR_SOURCE}
 use lexer::token::*
-use parser::parser::{parser_peek, parser_at_eof, pt_read_kind, parser_new, parser_prescan_user_box, parser_reset_last_errors, parser_reset_truncated_literals, parser_set_last_errors, parser_set_tokens, parser_truncated_literal_count, parser_truncated_literal_first_line, parser_truncated_literal_longest}
+use parser::parser::{parser_peek_ahead, pt_read_start, pt_read_end, parser_report_unbalanced_brace, parser_peek, parser_at_eof, pt_read_kind, parser_new, parser_prescan_user_box, parser_reset_last_errors, parser_reset_truncated_literals, parser_set_last_errors, parser_set_tokens, parser_truncated_literal_count, parser_truncated_literal_first_line, parser_truncated_literal_longest}
 use parser::types::*
 use parser::exprs::*
 use parser::stmts::*
@@ -36,6 +37,233 @@ fn parse_gvi_impl_exclusion_init() with IO, Mut, Panic, Div {
     }
 }
 
+// Reaction declarations have no runtime representation. Parse both sides in the
+// same units (integer atoms and elementary charges) and require exact balance.
+struct ReactionCounts {
+    atoms: [i64; 119],
+    charge: i64,
+}
+
+fn reaction_elements() -> Name with Mut, Panic, Div {
+    // Each atomic number has a two-byte symbol (one-letter symbols are padded).
+    make_name("H HeLiBeB C N O F NeNaMgAlSiP S ClArK CaScTiV CrMnFeCoNiCuZnGaGeAsSeBrKrRbSrY ZrNbMoTcRuRhPdAgCdInSnSbTeI XeCsBaLaCePrNdPmSmEuGdTbDyHoErTmYbLuHfTaW ReOsIrPtAuHgTlPbBiPoAtRnFrRaAcThPaU NpPuAmCmBkCfEsFmMdNoLrRfDbSgBhHsMtDsRgCnNhFlMcLvTsOg")
+}
+
+fn reaction_element_id(table: &Name, first: i8, second: i8) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i + 1 < table.len {
+        if table.buf[i as usize] == first && table.buf[(i + 1) as usize] == second { return i / 2 + 1 }
+        i = i + 2
+    }
+    0
+}
+
+fn reaction_print_element(table: &Name, id: i64) with IO, Panic {
+    let pos = (id - 1) * 2
+    print_char(table.buf[pos as usize] as i64)
+    let second = table.buf[(pos + 1) as usize]
+    if second != (32 as i8) { print_char(second as i64) }
+}
+
+fn reaction_next(pos: i64, end: i64) -> i64 with Mut, Panic, Div {
+    var next = pos + 1
+    while next < end && pt_read_kind(next) == TokenKind::Newline { next = next + 1 }
+    next
+}
+
+fn reaction_byte(pos: i64) -> i64 with Panic {
+    CURSOR_SOURCE[pos as usize] as i64
+}
+
+fn reaction_number(start: i64, end: i64) -> i64 with Mut, Panic, Div {
+    var n: i64 = 0
+    var i = start
+    while i < end {
+        let digit = reaction_byte(i) - 48
+        if digit < 0 || digit > 9 || n > (9223372036854775807 - digit) / 10 { return -1 }
+        n = n * 10 + digit
+        i = i + 1
+    }
+    n
+}
+
+fn reaction_formula(counts: &! ReactionCounts, table: &Name, tok: i64, coeff: i64) -> bool with Mut, IO, Panic, Div {
+    var i = pt_read_start(tok)
+    let end = pt_read_end(tok)
+    while i < end {
+        let first = reaction_byte(i)
+        var second: i64 = 32
+        if i + 1 < end && reaction_byte(i + 1) >= 97 && reaction_byte(i + 1) <= 122 {
+            second = reaction_byte(i + 1)
+            i = i + 1
+        }
+        let id = reaction_element_id(table, first as i8, second as i8)
+        if id == 0 {
+            print("error[E190]: unknown element symbol `")
+            print_char(first)
+            if second != 32 { print_char(second) }
+            print("`\n")
+            return false
+        }
+        i = i + 1
+        let digits = i
+        while i < end && reaction_byte(i) >= 48 && reaction_byte(i) <= 57 { i = i + 1 }
+        let n = if i > digits { reaction_number(digits, i) } else { 1 }
+        if n < 1 || n > (9223372036854775807 - counts.atoms[id as usize]) / coeff {
+            print("error: reaction atom count must be a representable positive integer\n")
+            return false
+        }
+        counts.atoms[id as usize] = counts.atoms[id as usize] + n * coeff
+    }
+    true
+}
+
+fn reaction_side(counts: &! ReactionCounts, table: &Name, first: i64, end: i64) -> bool with Mut, IO, Panic, Div {
+    var p = first
+    while p < end {
+        var coeff: i64 = 1
+        if pt_read_kind(p) == TokenKind::IntLit {
+            coeff = reaction_number(pt_read_start(p), pt_read_end(p))
+            p = reaction_next(p, end)
+        }
+        if coeff < 1 || p >= end || pt_read_kind(p) != TokenKind::Ident {
+            print("error: expected a positive coefficient and a chemical species in reaction\n")
+            return false
+        }
+        if !reaction_formula(counts, table, p, coeff) { return false }
+        var last = p
+        p = reaction_next(p, end)
+        while p < end && pt_read_kind(p) == TokenKind::LParen {
+            let group = reaction_next(p, end)
+            let close = reaction_next(group, end)
+            if close >= end || pt_read_kind(group) != TokenKind::Ident || pt_read_kind(close) != TokenKind::RParen {
+                print("error: invalid parenthesized reaction species\n")
+                return false
+            }
+            last = close
+            p = reaction_next(close, end)
+            var mult: i64 = 1
+            if p < end && pt_read_kind(p) == TokenKind::IntLit {
+                mult = reaction_number(pt_read_start(p), pt_read_end(p))
+                last = p
+                p = reaction_next(p, end)
+            }
+            if mult < 1 || mult > 9223372036854775807 / coeff {
+                print("error: invalid reaction group multiplier\n")
+                return false
+            }
+            let gs = pt_read_start(group)
+            let gl = pt_read_end(group) - gs
+            let b = reaction_byte(gs)
+            let phase = mult == 1 && ((gl == 1 && (b == 103 || b == 108 || b == 115)) || (gl == 2 && b == 97 && reaction_byte(gs + 1) == 113))
+            if !phase && !reaction_formula(counts, table, group, coeff * mult) { return false }
+        }
+        while p < end && pt_read_start(p) == pt_read_end(last) {
+            let op = pt_read_kind(p)
+            if op != TokenKind::Plus && op != TokenKind::PlusPlus && op != TokenKind::Minus { break }
+            let delta = if op == TokenKind::Minus { 0 - coeff } else { coeff }
+            var reps: i64 = if op == TokenKind::PlusPlus { 2 } else { 1 }
+            while reps > 0 {
+                if (delta > 0 && counts.charge > 9223372036854775807 - delta)
+                    || (delta < 0 && counts.charge < (0 - 9223372036854775807) - delta) {
+                    print("error: reaction charge exceeds representable range\n")
+                    return false
+                }
+                counts.charge = counts.charge + delta
+                reps = reps - 1
+            }
+            last = p
+            p = reaction_next(p, end)
+        }
+        if p == end { return true }
+        if pt_read_kind(p) != TokenKind::Plus { break }
+        p = reaction_next(p, end)
+    }
+    print("error: expected chemical species separated by `+` in reaction\n")
+    false
+}
+
+fn reaction_item_start(p: Parser) -> bool with Mut, Panic, Div {
+    if parser_peek(p) != TokenKind::Ident { return false }
+    let n = p.current_name()
+    name_eq(n, make_name("reaction")) && parser_peek_ahead(p, 1) == TokenKind::Ident && parser_peek_ahead(p, 2) == TokenKind::LBrace
+}
+
+fn parse_reaction_declaration(p: Parser) -> Parser with Mut, IO, Panic, Div {
+    var q = p.advance()
+    q = q.advance()
+    let brace = q.pos
+    var arrow: i64 = -1
+    q = q.advance()
+    while !parser_at_eof(q) && parser_peek(q) != TokenKind::RBrace {
+        if parser_peek(q) == TokenKind::Arrow { arrow = q.pos }
+        q = q.advance()
+    }
+    let close = q.pos
+    var valid = false
+    if parser_at_eof(q) || arrow < 0 {
+        print("error: reaction requires `reactants -> products` and a closing brace\n")
+    } else {
+        let table = reaction_elements()
+        var lhs = ReactionCounts { atoms: [0; 119], charge: 0 }
+        var rhs = ReactionCounts { atoms: [0; 119], charge: 0 }
+        if reaction_side(&!lhs, &table, reaction_next(brace, arrow), arrow) && reaction_side(&!rhs, &table, reaction_next(arrow, close), close) {
+            valid = true
+            var i: i64 = 1
+            while i <= 118 {
+                if lhs.atoms[i as usize] != rhs.atoms[i as usize] {
+                    print("error[E188]: reaction does not balance for element ")
+                    reaction_print_element(&table, i)
+                    print("\n  = note: element ")
+                    reaction_print_element(&table, i)
+                    print(": left ")
+                    print_int(lhs.atoms[i as usize])
+                    print(", right ")
+                    print_int(rhs.atoms[i as usize])
+                    print("\n")
+                    valid = false
+                }
+                i = i + 1
+            }
+            if lhs.charge != rhs.charge {
+                print("error[E189]: reaction does not balance in charge\n  = note: charge left ")
+                print_int(lhs.charge)
+                print(", right ")
+                print_int(rhs.charge)
+                print("\n")
+                valid = false
+            }
+        }
+    }
+    if !valid { q.had_error = true; q.error_count = q.error_count + 1 }
+    if !parser_at_eof(q) { q = q.advance() }
+    q
+}
+
+// Nested study functions use ordinary module checking and lowering. Their AST
+// signatures already carry the implicit Hypothesis effect.
+fn parser_add_top_level_item(rev: Option<Box<ItemList>>, item: Item) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
+    var items = Some(Box::new(ItemList { head: item, tail: rev }))
+    if item.kind == ItemKind::ItemStudy {
+        match item.study_def {
+            Some(study) => {
+                var members = reverse_item_list_opt((*study).functions_rev)
+                while true {
+                    match members {
+                        Some(member) => {
+                            items = Some(Box::new(ItemList { head: (*member).head, tail: items }))
+                            members = (*member).tail
+                        }
+                        None => break,
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    items
+}
+
 fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc {
     var p = mut_p
     var rev_items_opt: Option<Box<ItemList>> = None
@@ -47,6 +275,7 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
         while tk_is_doc_comment(parser_peek(p)) { p = p.advance() }
         if parser_at_eof(p) { break }
 
+        if reaction_item_start(p) { p = parse_reaction_declaration(p); continue }
         let before_pos = p.pos
         let result = p.parse_item()
         let p2 = result.0
@@ -62,7 +291,7 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
         // them in the AST claim registry, so drop them from the item stream.
         // Resolve/check/lower/codegen never observe ItemKind::ItemClaim.
         if item.kind != ItemKind::ItemClaim && item.kind != ItemKind::ItemCausalGraph {
-            rev_items_opt = Some(Box::new(ItemList { head: item, tail: rev_items_opt }))
+            rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
 
@@ -80,6 +309,7 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
         print("   = note: refusing to compile rather than silently truncating string content\n")
         print("   = help: split the literal, or raise Name capacity with matching IR name-pool stride\n")
     }
+    if p.had_error { parser_report_unbalanced_brace(p.token_count) }
     parser_set_last_errors(p.had_error, p.error_count)
     ast_gvi_dump_flush()
     Program { module_path: empty_path(), items: reverse_item_list_opt(rev_items_opt) }
@@ -120,6 +350,7 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
         while parser_peek(p) == TokenKind::Newline || parser_peek(p) == TokenKind::Semi { p = p.advance() }
         while tk_is_doc_comment(parser_peek(p)) { p = p.advance() }
         if parser_at_eof(p) { break }
+        if reaction_item_start(p) { p = parse_reaction_declaration(p); continue }
         let before_pos = p.pos
         let result = p.parse_item()
         let p2 = result.0
@@ -127,7 +358,7 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
         if p2.pos <= before_pos { p = p2.advance() } else { p = p2 }
         // See parse_program_loop: claims are metadata, dropped from the stream.
         if item.kind != ItemKind::ItemClaim && item.kind != ItemKind::ItemCausalGraph {
-            rev_items_opt = Some(Box::new(ItemList { head: item, tail: rev_items_opt }))
+            rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
     // Refuse, do not truncate. A shortened string that still compiles is a lie
@@ -148,6 +379,7 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
         print("   = note: refusing to compile rather than silently truncating string content\n")
         print("   = help: split the literal, or raise Name capacity with matching IR name-pool stride\n")
     }
+    if p.had_error { parser_report_unbalanced_brace(p.token_count) }
     parser_set_last_errors(p.had_error, p.error_count)
     ast_gvi_dump_flush()
     reverse_item_list_opt(rev_items_opt)
@@ -199,6 +431,7 @@ pub fn parse_items_preloaded(token_count: i64) -> Option<Box<ItemList>> with Mut
         ast_global_var_init_begin_module()
         items_gvi_prescan_defs(p, token_count)
     }
+    items_prescan_array_len_consts(p, token_count)
     let items = parse_items_loop(p)
     if GLOBAL_VAR_INIT_AMBIG_COUNT > 0 {
         print("warning[global_init_ambiguous]: ")

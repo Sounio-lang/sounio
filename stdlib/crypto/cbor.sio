@@ -1,0 +1,751 @@
+//! stdlib/crypto/cbor.sio — Strict RFC 8949 deterministic CBOR + COSE_Sign1 Sig_structure
+//!
+//! Pure Sounio implementation, compiled with Madaros. Verify-only (no signing).
+//! Profile subset: uint (0), nint (1), bstr (2), tstr (3), array (4), map (5),
+//! top-level tag 18 (6), and simple values false (0xf4), true (0xf5), null (0xf6).
+//!
+//! Refuses:
+//!   - inputs > 69,632 bytes or empty/truncated inputs
+//!   - non-minimal 1/2/4/8-byte integer/length/tag heads
+//!   - indefinite lengths (additional info 31)
+//!   - reserved additional info 28..30
+//!   - duplicate or unsorted map keys (deterministic bytewise order)
+//!   - invalid UTF-8 in tstr (strict RFC 3629)
+//!   - tags other than 18 at top level, or any tag at depth > 0
+//!   - unsupported major-7 values (undefined, unassigned simple, floats)
+//!   - trailing bytes after the single top-level item
+
+pub let CBOR_OK: i64 = 0
+pub let CBOR_ERR_TOO_LARGE: i64 = 1
+pub let CBOR_ERR_TRUNCATED: i64 = 2
+pub let CBOR_ERR_NON_MINIMAL: i64 = 3
+pub let CBOR_ERR_INDEFINITE: i64 = 4
+pub let CBOR_ERR_RESERVED_AI: i64 = 5
+pub let CBOR_ERR_UNSUPPORTED_MAJOR7: i64 = 6
+pub let CBOR_ERR_UNSUPPORTED_TAG: i64 = 7
+pub let CBOR_ERR_INVALID_UTF8: i64 = 8
+pub let CBOR_ERR_DUPLICATE_KEY: i64 = 9
+pub let CBOR_ERR_UNSORTED_KEY: i64 = 10
+pub let CBOR_ERR_TRAILING_BYTES: i64 = 11
+pub let CBOR_ERR_COSE_SHAPE: i64 = 12
+pub let CBOR_ERR_OVERFLOW: i64 = 13
+
+pub let CBOR_MAX_INPUT: i64 = 69632
+pub let CBOR_BUF_CAP: i64 = 70000
+pub let CBOR_SIG_BUF_CAP: i64 = 210000
+pub let CBOR_MAX_NODES: i64 = 70000
+
+pub let CBOR_NODE_UINT: i64 = 0
+pub let CBOR_NODE_NINT: i64 = 1
+pub let CBOR_NODE_BSTR: i64 = 2
+pub let CBOR_NODE_TSTR: i64 = 3
+pub let CBOR_NODE_ARRAY: i64 = 4
+pub let CBOR_NODE_MAP: i64 = 5
+pub let CBOR_NODE_TAG18: i64 = 6
+pub let CBOR_NODE_FALSE: i64 = 7
+pub let CBOR_NODE_TRUE: i64 = 8
+pub let CBOR_NODE_NULL: i64 = 9
+
+pub struct CborBytes {
+    pub data: [u8; 70000],
+    pub len: i64,
+}
+
+pub struct CborSigBuf {
+    pub data: [u8; 210000],
+    pub len: i64,
+}
+
+pub struct CborDoc {
+    pub node_count: i64,
+    pub blob_len: i64,
+    pub err_code: i64,
+    pub err_pos: i64,
+}
+
+pub fn cbor_bytes_empty() -> CborBytes {
+    CborBytes { data: [0; 70000], len: 0 }
+}
+
+pub fn cbor_sig_buf_empty() -> CborSigBuf {
+    CborSigBuf { data: [0; 210000], len: 0 }
+}
+
+pub fn cbor_doc_empty() -> CborDoc {
+    CborDoc { node_count: 0, blob_len: 0, err_code: 0, err_pos: 0 }
+}
+
+// ============================================================================
+// MODULE-LEVEL BSS WORKSPACES (avoids stack overflow and #637 / #2820)
+// ============================================================================
+
+var CBOR_NODE_KIND: [u8; 70000] = [0; 70000]
+var CBOR_NODE_HI: [i64; 70000] = [0; 70000]
+var CBOR_NODE_LO: [i64; 70000] = [0; 70000]
+var CBOR_BLOB: [u8; 70000] = [0; 70000]
+
+var CBOR_STK_KIND: [u8; 70000] = [0; 70000]
+var CBOR_STK_REM: [i64; 70000] = [0; 70000]
+var CBOR_STK_START: [i64; 70000] = [0; 70000]
+var CBOR_STK_EXPECT_KEY: [u8; 70000] = [0; 70000]
+var CBOR_STK_MKEY_BASE: [i64; 70000] = [0; 70000]
+var CBOR_STK_MKEY_COUNT: [i64; 70000] = [0; 70000]
+
+var CBOR_MKEY_START: [i64; 70000] = [0; 70000]
+var CBOR_MKEY_LEN: [i64; 70000] = [0; 70000]
+
+var CBOR_ENC_REM: [i64; 70000] = [0; 70000]
+
+struct CborHeadResult {
+    ok: i64,
+    major: i64,
+    hi32: i64,
+    lo32: i64,
+    next_pos: i64,
+}
+
+fn cbor_fail(doc: &!CborDoc, code: i64, pos: i64) -> i64 with Mut {
+    (*doc).err_code = code
+    (*doc).err_pos = pos
+    return code
+}
+
+fn cbor_read_u8(input: &CborBytes, pos: i64) -> i64 with Panic {
+    (input.data[pos as usize] as i64) & 255
+}
+
+fn cbor_read_be16(input: &CborBytes, pos: i64) -> i64 with Panic {
+    let b0 = cbor_read_u8(input, pos)
+    let b1 = cbor_read_u8(input, pos + 1)
+    (b0 << 8) | b1
+}
+
+fn cbor_read_be32(input: &CborBytes, pos: i64) -> i64 with Panic {
+    let b0 = cbor_read_u8(input, pos)
+    let b1 = cbor_read_u8(input, pos + 1)
+    let b2 = cbor_read_u8(input, pos + 2)
+    let b3 = cbor_read_u8(input, pos + 3)
+    ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xFFFFFFFF
+}
+
+fn cbor_read_head(input: &CborBytes, pos: i64, n: i64) -> CborHeadResult with Panic {
+    if pos >= n {
+        return CborHeadResult { ok: CBOR_ERR_TRUNCATED, major: 0, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    let initial = cbor_read_u8(input, pos)
+    let major = (initial >> 5) & 7
+    let ai = initial & 31
+
+    if ai == 31 {
+        return CborHeadResult { ok: CBOR_ERR_INDEFINITE, major: major, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    if ai >= 28 {
+        return CborHeadResult { ok: CBOR_ERR_RESERVED_AI, major: major, hi32: 0, lo32: 0, next_pos: pos }
+    }
+
+    if major == 7 {
+        if ai == 20 || ai == 21 || ai == 22 {
+            return CborHeadResult { ok: CBOR_OK, major: 7, hi32: 0, lo32: ai, next_pos: pos + 1 }
+        }
+        return CborHeadResult { ok: CBOR_ERR_UNSUPPORTED_MAJOR7, major: 7, hi32: 0, lo32: ai, next_pos: pos }
+    }
+
+    if ai < 24 {
+        return CborHeadResult { ok: CBOR_OK, major: major, hi32: 0, lo32: ai, next_pos: pos + 1 }
+    }
+    if ai == 24 {
+        if pos + 2 > n {
+            return CborHeadResult { ok: CBOR_ERR_TRUNCATED, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cbor_read_u8(input, pos + 1)
+        if v < 24 {
+            return CborHeadResult { ok: CBOR_ERR_NON_MINIMAL, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CborHeadResult { ok: CBOR_OK, major: major, hi32: 0, lo32: v, next_pos: pos + 2 }
+    }
+    if ai == 25 {
+        if pos + 3 > n {
+            return CborHeadResult { ok: CBOR_ERR_TRUNCATED, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cbor_read_be16(input, pos + 1)
+        if v <= 255 {
+            return CborHeadResult { ok: CBOR_ERR_NON_MINIMAL, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CborHeadResult { ok: CBOR_OK, major: major, hi32: 0, lo32: v, next_pos: pos + 3 }
+    }
+    if ai == 26 {
+        if pos + 5 > n {
+            return CborHeadResult { ok: CBOR_ERR_TRUNCATED, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cbor_read_be32(input, pos + 1)
+        if v <= 65535 {
+            return CborHeadResult { ok: CBOR_ERR_NON_MINIMAL, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CborHeadResult { ok: CBOR_OK, major: major, hi32: 0, lo32: v, next_pos: pos + 5 }
+    }
+
+    // ai == 27 (8-byte unsigned argument)
+    if pos + 9 > n {
+        return CborHeadResult { ok: CBOR_ERR_TRUNCATED, major: major, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    let hi = cbor_read_be32(input, pos + 1)
+    let lo = cbor_read_be32(input, pos + 5)
+    if hi == 0 {
+        return CborHeadResult { ok: CBOR_ERR_NON_MINIMAL, major: major, hi32: hi, lo32: lo, next_pos: pos }
+    }
+    return CborHeadResult { ok: CBOR_OK, major: major, hi32: hi, lo32: lo, next_pos: pos + 9 }
+}
+
+fn cbor_is_cont(b: i64) -> bool {
+    b >= 0x80 && b <= 0xBF
+}
+
+fn cbor_validate_utf8(input: &CborBytes, start: i64, slen: i64) -> bool with Mut, Panic {
+    var i: i64 = start
+    let end = start + slen
+    while i < end {
+        let b0 = cbor_read_u8(input, i)
+        if b0 <= 0x7F {
+            i = i + 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 2 > end { return false }
+            let b1 = cbor_read_u8(input, i + 1)
+            if !cbor_is_cont(b1) { return false }
+            i = i + 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 3 > end { return false }
+            let b1 = cbor_read_u8(input, i + 1)
+            let b2 = cbor_read_u8(input, i + 2)
+            if !cbor_is_cont(b1) || !cbor_is_cont(b2) { return false }
+            if b0 == 0xE0 && b1 < 0xA0 { return false }
+            if b0 == 0xED && b1 > 0x9F { return false }
+            i = i + 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 4 > end { return false }
+            let b1 = cbor_read_u8(input, i + 1)
+            let b2 = cbor_read_u8(input, i + 2)
+            let b3 = cbor_read_u8(input, i + 3)
+            if !cbor_is_cont(b1) || !cbor_is_cont(b2) || !cbor_is_cont(b3) { return false }
+            if b0 == 0xF0 && b1 < 0x90 { return false }
+            if b0 == 0xF4 && b1 > 0x8F { return false }
+            i = i + 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// Compare input[s1 .. s1 + l1) vs input[s2 .. s2 + l2) bytewise lexicographically.
+// Returns -1 if first < second, 0 if equal, 1 if first > second.
+fn cbor_cmp_span(input: &CborBytes, s1: i64, l1: i64, s2: i64, l2: i64) -> i64 with Mut, Panic {
+    var min_len = l1
+    if l2 < min_len { min_len = l2 }
+    var i: i64 = 0
+    while i < min_len {
+        let a = cbor_read_u8(input, s1 + i)
+        let b = cbor_read_u8(input, s2 + i)
+        if a < b { return -1 }
+        if a > b { return 1 }
+        i = i + 1
+    }
+    if l1 < l2 { return -1 }
+    if l1 > l2 { return 1 }
+    return 0
+}
+
+fn cbor_check_map_key_order(
+    input: &CborBytes,
+    mbase: i64,
+    kcount: i64,
+    cur_start: i64,
+    cur_len: i64
+) -> i64 with Mut, Panic {
+    if kcount == 0 {
+        return CBOR_OK
+    }
+    let prev_idx = mbase + kcount - 1
+    let cmp_prev = cbor_cmp_span(
+        input,
+        CBOR_MKEY_START[prev_idx as usize],
+        CBOR_MKEY_LEN[prev_idx as usize],
+        cur_start,
+        cur_len
+    )
+    if cmp_prev < 0 {
+        return CBOR_OK
+    }
+    if cmp_prev == 0 {
+        return CBOR_ERR_DUPLICATE_KEY
+    }
+    var j: i64 = 0
+    while j < kcount - 1 {
+        let idx = mbase + j
+        if cbor_cmp_span(
+            input,
+            CBOR_MKEY_START[idx as usize],
+            CBOR_MKEY_LEN[idx as usize],
+            cur_start,
+            cur_len
+        ) == 0 {
+            return CBOR_ERR_DUPLICATE_KEY
+        }
+        j = j + 1
+    }
+    return CBOR_ERR_UNSORTED_KEY
+}
+
+pub fn cbor_decode(doc: &!CborDoc, input: &CborBytes) -> i64 with Mut, Panic {
+    (*doc).node_count = 0
+    (*doc).blob_len = 0
+    (*doc).err_code = CBOR_OK
+    (*doc).err_pos = 0
+
+    let n = input.len
+    if n < 0 || n > CBOR_MAX_INPUT {
+        return cbor_fail(doc, CBOR_ERR_TOO_LARGE, 0)
+    }
+    if n == 0 {
+        return cbor_fail(doc, CBOR_ERR_TRUNCATED, 0)
+    }
+
+    var pos: i64 = 0
+    var stack_top: i64 = 0
+    var total_mkeys: i64 = 0
+
+    var done: bool = false
+    while !done {
+        let item_start = pos
+        let hdr = cbor_read_head(input, pos, n)
+        if hdr.ok != CBOR_OK {
+            return cbor_fail(doc, hdr.ok, hdr.next_pos)
+        }
+        pos = hdr.next_pos
+
+        let nc = (*doc).node_count
+        if nc >= CBOR_MAX_NODES {
+            return cbor_fail(doc, CBOR_ERR_OVERFLOW, item_start)
+        }
+
+        var pushed: bool = false
+        var finished_start = item_start
+
+        if hdr.major == 0 {
+            CBOR_NODE_KIND[nc as usize] = CBOR_NODE_UINT as u8
+            CBOR_NODE_HI[nc as usize] = hdr.hi32
+            CBOR_NODE_LO[nc as usize] = hdr.lo32
+            (*doc).node_count = nc + 1
+        } else if hdr.major == 1 {
+            CBOR_NODE_KIND[nc as usize] = CBOR_NODE_NINT as u8
+            CBOR_NODE_HI[nc as usize] = hdr.hi32
+            CBOR_NODE_LO[nc as usize] = hdr.lo32
+            (*doc).node_count = nc + 1
+        } else if hdr.major == 2 || hdr.major == 3 {
+            if hdr.hi32 != 0 || hdr.lo32 > (n - pos) {
+                return cbor_fail(doc, CBOR_ERR_TRUNCATED, item_start)
+            }
+            let blen = hdr.lo32
+            if hdr.major == 3 {
+                if !cbor_validate_utf8(input, pos, blen) {
+                    return cbor_fail(doc, CBOR_ERR_INVALID_UTF8, pos)
+                }
+            }
+            let boff = (*doc).blob_len
+            if boff + blen > CBOR_BUF_CAP {
+                return cbor_fail(doc, CBOR_ERR_OVERFLOW, item_start)
+            }
+            var bi: i64 = 0
+            while bi < blen {
+                CBOR_BLOB[(boff + bi) as usize] = input.data[(pos + bi) as usize]
+                bi = bi + 1
+            }
+            (*doc).blob_len = boff + blen
+            pos = pos + blen
+            if hdr.major == 2 {
+                CBOR_NODE_KIND[nc as usize] = CBOR_NODE_BSTR as u8
+            } else {
+                CBOR_NODE_KIND[nc as usize] = CBOR_NODE_TSTR as u8
+            }
+            CBOR_NODE_HI[nc as usize] = boff
+            CBOR_NODE_LO[nc as usize] = blen
+            (*doc).node_count = nc + 1
+        } else if hdr.major == 4 {
+            if hdr.hi32 != 0 || hdr.lo32 > (n - pos) {
+                return cbor_fail(doc, CBOR_ERR_TRUNCATED, item_start)
+            }
+            let count = hdr.lo32
+            CBOR_NODE_KIND[nc as usize] = CBOR_NODE_ARRAY as u8
+            CBOR_NODE_HI[nc as usize] = 0
+            CBOR_NODE_LO[nc as usize] = count
+            (*doc).node_count = nc + 1
+            if count > 0 {
+                if stack_top >= CBOR_MAX_NODES {
+                    return cbor_fail(doc, CBOR_ERR_OVERFLOW, item_start)
+                }
+                CBOR_STK_KIND[stack_top as usize] = 4 as u8
+                CBOR_STK_REM[stack_top as usize] = count
+                CBOR_STK_START[stack_top as usize] = item_start
+                CBOR_STK_EXPECT_KEY[stack_top as usize] = 0 as u8
+                CBOR_STK_MKEY_BASE[stack_top as usize] = 0
+                CBOR_STK_MKEY_COUNT[stack_top as usize] = 0
+                stack_top = stack_top + 1
+                pushed = true
+            }
+        } else if hdr.major == 5 {
+            if hdr.hi32 != 0 || hdr.lo32 > ((n - pos) >> 1) {
+                return cbor_fail(doc, CBOR_ERR_TRUNCATED, item_start)
+            }
+            let count = hdr.lo32
+            CBOR_NODE_KIND[nc as usize] = CBOR_NODE_MAP as u8
+            CBOR_NODE_HI[nc as usize] = 0
+            CBOR_NODE_LO[nc as usize] = count
+            (*doc).node_count = nc + 1
+            if count > 0 {
+                if stack_top >= CBOR_MAX_NODES || total_mkeys + count > CBOR_MAX_NODES {
+                    return cbor_fail(doc, CBOR_ERR_OVERFLOW, item_start)
+                }
+                CBOR_STK_KIND[stack_top as usize] = 5 as u8
+                CBOR_STK_REM[stack_top as usize] = count << 1
+                CBOR_STK_START[stack_top as usize] = item_start
+                CBOR_STK_EXPECT_KEY[stack_top as usize] = 1 as u8
+                CBOR_STK_MKEY_BASE[stack_top as usize] = total_mkeys
+                CBOR_STK_MKEY_COUNT[stack_top as usize] = 0
+                total_mkeys = total_mkeys + count
+                stack_top = stack_top + 1
+                pushed = true
+            }
+        } else if hdr.major == 6 {
+            if stack_top != 0 || hdr.hi32 != 0 || hdr.lo32 != 18 {
+                return cbor_fail(doc, CBOR_ERR_UNSUPPORTED_TAG, item_start)
+            }
+            CBOR_NODE_KIND[nc as usize] = CBOR_NODE_TAG18 as u8
+            CBOR_NODE_HI[nc as usize] = 0
+            CBOR_NODE_LO[nc as usize] = 18
+            (*doc).node_count = nc + 1
+            CBOR_STK_KIND[stack_top as usize] = 6 as u8
+            CBOR_STK_REM[stack_top as usize] = 1
+            CBOR_STK_START[stack_top as usize] = item_start
+            CBOR_STK_EXPECT_KEY[stack_top as usize] = 0 as u8
+            CBOR_STK_MKEY_BASE[stack_top as usize] = 0
+            CBOR_STK_MKEY_COUNT[stack_top as usize] = 0
+            stack_top = stack_top + 1
+            pushed = true
+        } else {
+            // major == 7 (already filtered to 20, 21, 22)
+            var skind = CBOR_NODE_NULL
+            if hdr.lo32 == 20 { skind = CBOR_NODE_FALSE }
+            else if hdr.lo32 == 21 { skind = CBOR_NODE_TRUE }
+            CBOR_NODE_KIND[nc as usize] = skind as u8
+            CBOR_NODE_HI[nc as usize] = 0
+            CBOR_NODE_LO[nc as usize] = 0
+            (*doc).node_count = nc + 1
+        }
+
+        if !pushed {
+            var unwind: bool = true
+            while unwind && stack_top > 0 {
+                let top = stack_top - 1
+                let sk = (CBOR_STK_KIND[top as usize] as i64) & 255
+                if sk == 5 && ((CBOR_STK_EXPECT_KEY[top as usize] as i64) & 255) == 1 {
+                    let klen = pos - finished_start
+                    let mbase = CBOR_STK_MKEY_BASE[top as usize]
+                    let kcnt = CBOR_STK_MKEY_COUNT[top as usize]
+                    let ord_rc = cbor_check_map_key_order(input, mbase, kcnt, finished_start, klen)
+                    if ord_rc != CBOR_OK {
+                        return cbor_fail(doc, ord_rc, finished_start)
+                    }
+                    let slot = mbase + kcnt
+                    CBOR_MKEY_START[slot as usize] = finished_start
+                    CBOR_MKEY_LEN[slot as usize] = klen
+                    CBOR_STK_MKEY_COUNT[top as usize] = kcnt + 1
+                    CBOR_STK_EXPECT_KEY[top as usize] = 0 as u8
+                    CBOR_STK_REM[top as usize] = CBOR_STK_REM[top as usize] - 1
+                    unwind = false
+                } else {
+                    if sk == 5 {
+                        CBOR_STK_EXPECT_KEY[top as usize] = 1 as u8
+                    }
+                    let rem = CBOR_STK_REM[top as usize] - 1
+                    CBOR_STK_REM[top as usize] = rem
+                    if rem > 0 {
+                        unwind = false
+                    } else {
+                        finished_start = CBOR_STK_START[top as usize]
+                        stack_top = top
+                    }
+                }
+            }
+            if stack_top == 0 {
+                done = true
+            }
+        }
+    }
+
+    if pos != n {
+        return cbor_fail(doc, CBOR_ERR_TRAILING_BYTES, pos)
+    }
+    return CBOR_OK
+}
+
+// ============================================================================
+// CANONICAL ENCODER (from decoded AST or direct builders)
+// ============================================================================
+
+fn cbor_push_byte(out: &!CborBytes, b: i64) -> i64 with Mut, Panic {
+    let p = (*out).len
+    if p < 0 || p >= CBOR_BUF_CAP { return CBOR_ERR_OVERFLOW }
+    (*out).data[p as usize] = (b & 255) as u8
+    (*out).len = p + 1
+    return CBOR_OK
+}
+
+pub fn cbor_emit_head(out: &!CborBytes, major: i64, hi32: i64, lo32: i64) -> i64 with Mut, Panic {
+    let prefix = (major & 7) << 5
+    if hi32 == 0 {
+        if lo32 < 24 {
+            return cbor_push_byte(out, prefix | lo32)
+        }
+        if lo32 <= 255 {
+            if cbor_push_byte(out, prefix | 24) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            return cbor_push_byte(out, lo32)
+        }
+        if lo32 <= 65535 {
+            if cbor_push_byte(out, prefix | 25) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            if cbor_push_byte(out, (lo32 >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            return cbor_push_byte(out, lo32 & 255)
+        }
+        if cbor_push_byte(out, prefix | 26) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if cbor_push_byte(out, (lo32 >> 24) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if cbor_push_byte(out, (lo32 >> 16) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if cbor_push_byte(out, (lo32 >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        return cbor_push_byte(out, lo32 & 255)
+    }
+    if cbor_push_byte(out, prefix | 27) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (hi32 >> 24) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (hi32 >> 16) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (hi32 >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, hi32 & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (lo32 >> 24) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (lo32 >> 16) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if cbor_push_byte(out, (lo32 >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    return cbor_push_byte(out, lo32 & 255)
+}
+
+pub fn cbor_encode(doc: &CborDoc, out: &!CborBytes) -> i64 with Mut, Panic {
+    (*out).len = 0
+    if doc.err_code != CBOR_OK || doc.node_count <= 0 {
+        return CBOR_ERR_COSE_SHAPE
+    }
+
+    var sp: i64 = 1
+    CBOR_ENC_REM[0] = 1
+    var ni: i64 = 0
+
+    while sp > 0 {
+        if ni >= doc.node_count {
+            return CBOR_ERR_TRUNCATED
+        }
+        CBOR_ENC_REM[(sp - 1) as usize] = CBOR_ENC_REM[(sp - 1) as usize] - 1
+        let kind = (CBOR_NODE_KIND[ni as usize] as i64) & 255
+        let hi = CBOR_NODE_HI[ni as usize]
+        let lo = CBOR_NODE_LO[ni as usize]
+        ni = ni + 1
+
+        if kind == CBOR_NODE_UINT {
+            if cbor_emit_head(out, 0, hi, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        } else if kind == CBOR_NODE_NINT {
+            if cbor_emit_head(out, 1, hi, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        } else if kind == CBOR_NODE_BSTR || kind == CBOR_NODE_TSTR {
+            let maj = if kind == CBOR_NODE_BSTR { 2 } else { 3 }
+            if cbor_emit_head(out, maj, 0, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            if (*out).len + lo > CBOR_BUF_CAP { return CBOR_ERR_OVERFLOW }
+            var bi: i64 = 0
+            while bi < lo {
+                (*out).data[((*out).len + bi) as usize] = CBOR_BLOB[(hi + bi) as usize]
+                bi = bi + 1
+            }
+            (*out).len = (*out).len + lo
+        } else if kind == CBOR_NODE_ARRAY {
+            if cbor_emit_head(out, 4, 0, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            if lo > 0 {
+                if sp >= CBOR_MAX_NODES { return CBOR_ERR_OVERFLOW }
+                CBOR_ENC_REM[sp as usize] = lo
+                sp = sp + 1
+            }
+        } else if kind == CBOR_NODE_MAP {
+            if cbor_emit_head(out, 5, 0, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            if lo > 0 {
+                if sp >= CBOR_MAX_NODES { return CBOR_ERR_OVERFLOW }
+                CBOR_ENC_REM[sp as usize] = lo << 1
+                sp = sp + 1
+            }
+        } else if kind == CBOR_NODE_TAG18 {
+            if cbor_emit_head(out, 6, 0, lo) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+            if sp >= CBOR_MAX_NODES { return CBOR_ERR_OVERFLOW }
+            CBOR_ENC_REM[sp as usize] = 1
+            sp = sp + 1
+        } else if kind == CBOR_NODE_FALSE {
+            if cbor_push_byte(out, 0xF4) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        } else if kind == CBOR_NODE_TRUE {
+            if cbor_push_byte(out, 0xF5) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        } else if kind == CBOR_NODE_NULL {
+            if cbor_push_byte(out, 0xF6) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        } else {
+            return CBOR_ERR_UNSUPPORTED_MAJOR7
+        }
+
+        while sp > 0 && CBOR_ENC_REM[(sp - 1) as usize] == 0 {
+            sp = sp - 1
+        }
+    }
+
+    if ni != doc.node_count {
+        return CBOR_ERR_TRAILING_BYTES
+    }
+    return CBOR_OK
+}
+
+// ============================================================================
+// SIG_STRUCTURE ENCODER & COSE_SIGN1 PROFILE EXTRACTOR (VERIFY-ONLY)
+// ============================================================================
+
+fn sig_push_byte(out: &!CborSigBuf, b: i64) -> i64 with Mut, Panic {
+    let p = (*out).len
+    if p < 0 || p >= CBOR_SIG_BUF_CAP { return CBOR_ERR_OVERFLOW }
+    (*out).data[p as usize] = (b & 255) as u8
+    (*out).len = p + 1
+    return CBOR_OK
+}
+
+fn sig_emit_head(out: &!CborSigBuf, major: i64, len_val: i64) -> i64 with Mut, Panic {
+    let prefix = (major & 7) << 5
+    if len_val < 0 { return CBOR_ERR_OVERFLOW }
+    if len_val < 24 {
+        return sig_push_byte(out, prefix | len_val)
+    }
+    if len_val <= 255 {
+        if sig_push_byte(out, prefix | 24) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        return sig_push_byte(out, len_val)
+    }
+    if len_val <= 65535 {
+        if sig_push_byte(out, prefix | 25) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if sig_push_byte(out, (len_val >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        return sig_push_byte(out, len_val & 255)
+    }
+    if len_val <= 0xFFFFFFFF {
+        if sig_push_byte(out, prefix | 26) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if sig_push_byte(out, (len_val >> 24) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if sig_push_byte(out, (len_val >> 16) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        if sig_push_byte(out, (len_val >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+        return sig_push_byte(out, len_val & 255)
+    }
+    if sig_push_byte(out, prefix | 27) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 56) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 48) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 40) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 32) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 24) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 16) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, (len_val >> 8) & 255) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    return sig_push_byte(out, len_val & 255)
+}
+
+fn sig_emit_bstr(out: &!CborSigBuf, src: &CborBytes) -> i64 with Mut, Panic {
+    if src.len < 0 || src.len > CBOR_MAX_INPUT { return CBOR_ERR_TOO_LARGE }
+    if sig_emit_head(out, 2, src.len) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if (*out).len + src.len > CBOR_SIG_BUF_CAP { return CBOR_ERR_OVERFLOW }
+    var i: i64 = 0
+    while i < src.len {
+        (*out).data[((*out).len + i) as usize] = src.data[i as usize]
+        i = i + 1
+    }
+    (*out).len = (*out).len + src.len
+    return CBOR_OK
+}
+
+// Deterministic encoder for:
+//   Sig_structure = ["Signature1", protected(bstr), external_aad(bstr), payload(bstr)]
+pub fn encode_sig_structure(
+    prot: &CborBytes,
+    aad: &CborBytes,
+    payload: &CborBytes,
+    out: &!CborSigBuf
+) -> i64 with Mut, Panic {
+    (*out).len = 0
+    // Array of 4: 0x84
+    if sig_push_byte(out, 0x84) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    // tstr(10) "Signature1" = 0x6a 53 69 67 6e 61 74 75 72 65 31
+    if sig_push_byte(out, 0x6A) != CBOR_OK { return CBOR_ERR_OVERFLOW }
+    if sig_push_byte(out, 0x53) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'S'
+    if sig_push_byte(out, 0x69) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'i'
+    if sig_push_byte(out, 0x67) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'g'
+    if sig_push_byte(out, 0x6E) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'n'
+    if sig_push_byte(out, 0x61) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'a'
+    if sig_push_byte(out, 0x74) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 't'
+    if sig_push_byte(out, 0x75) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'u'
+    if sig_push_byte(out, 0x72) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'r'
+    if sig_push_byte(out, 0x65) != CBOR_OK { return CBOR_ERR_OVERFLOW } // 'e'
+    if sig_push_byte(out, 0x31) != CBOR_OK { return CBOR_ERR_OVERFLOW } // '1'
+    let r1 = sig_emit_bstr(out, prot)
+    if r1 != CBOR_OK { return r1 }
+    let r2 = sig_emit_bstr(out, aad)
+    if r2 != CBOR_OK { return r2 }
+    let r3 = sig_emit_bstr(out, payload)
+    if r3 != CBOR_OK { return r3 }
+    return CBOR_OK
+}
+
+// Validate cose-sign1-es256.cddl shape and produce Sig_structure (verify-only; creates 0 signatures).
+pub fn cose_sign1_extract_sig_structure(
+    doc: &!CborDoc,
+    inner_doc: &!CborDoc,
+    signed_in: &CborBytes,
+    aad: &CborBytes,
+    prot_tmp: &!CborBytes,
+    pay_tmp: &!CborBytes,
+    out: &!CborSigBuf
+) -> i64 with Mut, Panic {
+    (*out).len = 0
+    let rc = cbor_decode(doc, signed_in)
+    if rc != CBOR_OK { return rc }
+    if (*doc).node_count != 6 { return CBOR_ERR_COSE_SHAPE }
+
+    // #6.18([protected: bstr, {}, payload: bstr, signature: bstr .size 64])
+    if ((CBOR_NODE_KIND[0] as i64) & 255) != CBOR_NODE_TAG18 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[1] as i64) & 255) != CBOR_NODE_ARRAY || CBOR_NODE_LO[1] != 4 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[2] as i64) & 255) != CBOR_NODE_BSTR { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[3] as i64) & 255) != CBOR_NODE_MAP || CBOR_NODE_LO[3] != 0 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[4] as i64) & 255) != CBOR_NODE_BSTR { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[5] as i64) & 255) != CBOR_NODE_BSTR || CBOR_NODE_LO[5] != 64 { return CBOR_ERR_COSE_SHAPE }
+
+    let prot_off = CBOR_NODE_HI[2]
+    let prot_len = CBOR_NODE_LO[2]
+    let pay_off = CBOR_NODE_HI[4]
+    let pay_len = CBOR_NODE_LO[4]
+
+    var i: i64 = 0
+    while i < prot_len {
+        (*prot_tmp).data[i as usize] = CBOR_BLOB[(prot_off + i) as usize]
+        i = i + 1
+    }
+    (*prot_tmp).len = prot_len
+
+    i = 0
+    while i < pay_len {
+        (*pay_tmp).data[i as usize] = CBOR_BLOB[(pay_off + i) as usize]
+        i = i + 1
+    }
+    (*pay_tmp).len = pay_len
+
+    // Protected headers must canonically decode to { 1: -7, 4: bstr .size 16 }.
+    let prc = cbor_decode(inner_doc, prot_tmp)
+    if prc != CBOR_OK { return CBOR_ERR_COSE_SHAPE }
+    if (*inner_doc).node_count != 5 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[0] as i64) & 255) != CBOR_NODE_MAP || CBOR_NODE_LO[0] != 2 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[1] as i64) & 255) != CBOR_NODE_UINT || CBOR_NODE_HI[1] != 0 || CBOR_NODE_LO[1] != 1 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[2] as i64) & 255) != CBOR_NODE_NINT || CBOR_NODE_HI[2] != 0 || CBOR_NODE_LO[2] != 6 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[3] as i64) & 255) != CBOR_NODE_UINT || CBOR_NODE_HI[3] != 0 || CBOR_NODE_LO[3] != 4 { return CBOR_ERR_COSE_SHAPE }
+    if ((CBOR_NODE_KIND[4] as i64) & 255) != CBOR_NODE_BSTR || CBOR_NODE_LO[4] != 16 { return CBOR_ERR_COSE_SHAPE }
+
+    return encode_sig_structure(prot_tmp, aad, pay_tmp, out)
+}

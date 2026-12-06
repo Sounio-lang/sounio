@@ -18,10 +18,8 @@ TEST_DIRS = [
     ("run-pass", ROOT / "tests" / "run-pass"),
     ("compile-fail", ROOT / "tests" / "compile-fail"),
 ]
-# The full suite's external known-failure manifest. A test listed here does
-# not currently pass even without a `//@ known-failure` annotation in its
-# source; see scripts/dev/run_sio_test_suite_v2.sh (KNOWN_FAILURES_FILE).
 KNOWN_FAILURES_MANIFEST = ROOT / "tests" / "known_failures" / "hardened_diagnostics_full_suite.txt"
+MADAROS_FAILURES_MANIFEST = ROOT / "tests" / "known_failures" / "madaros_diagnostics_full_suite.txt"
 
 
 @dataclass
@@ -151,6 +149,7 @@ def build_instruction(
     annotations: dict[str, list[str]],
     ignore: bool,
     manifest_pattern: str | None = None,
+    madaros_manifest_pattern: str | None = None,
 ) -> str:
     parts = [f"Write a Sounio {suite} example named `{stem}`."]
     if summary:
@@ -159,13 +158,20 @@ def build_instruction(
             summary += "."
         parts.append(summary)
     known_failure = annotations.get("known-failure")
-    if not known_failure and manifest_pattern is not None:
-        # Pinned only in the external manifest: the same contract as a source
-        # annotation (no success claim), with the manifest as the recorded reason.
-        reason = f"pinned in {KNOWN_FAILURES_MANIFEST.relative_to(ROOT)}"
-        if manifest_pattern:
-            reason += f", expected failure output: {manifest_pattern}"
-        known_failure = [reason]
+    scoped_failures = {
+        engine: annotations[f"known-failure-{engine}"][0]
+        for engine in ("lean_single", "madaros")
+        if f"known-failure-{engine}" in annotations
+    }
+    for engine, manifest, pattern in (
+        ("lean_single", KNOWN_FAILURES_MANIFEST, manifest_pattern),
+        ("madaros", MADAROS_FAILURES_MANIFEST, madaros_manifest_pattern),
+    ):
+        if pattern is not None and not known_failure and engine not in scoped_failures:
+            reason = f"pinned in {manifest.relative_to(ROOT)}"
+            if pattern:
+                reason += f", expected failure output: {pattern}"
+            scoped_failures[engine] = reason
     # Copilot review (PR #2515), comment 4113458020: `//@ check-only` fixtures
     # live under tests/run-pass (suite == "run-pass" here) but are verified
     # with `--check` and never executed -- some, like the bogus-qualifier
@@ -183,7 +189,7 @@ def build_instruction(
         # A known-failure run-pass fixture does not currently pass -- some do
         # not even compile -- so a success claim or a stdout expectation would
         # describe a completion the source cannot produce.
-        elif not known_failure:
+        elif not (known_failure or scoped_failures):
             parts.append("It should compile and run successfully.")
             if annotations.get("expect-stdout"):
                 parts.append(f"Expected stdout: {annotations['expect-stdout'][0]}")
@@ -200,6 +206,8 @@ def build_instruction(
                 reason += "."
             note += f" Recorded reason: {reason}"
         parts.append(note)
+    for engine, reason in scoped_failures.items():
+        parts.append(f"The suite records a known failure on {engine}. Recorded reason: {reason}")
     if ignore:
         parts.append("This example is currently marked ignored in the upstream test suite.")
     return " ".join(parts).strip()
@@ -208,6 +216,7 @@ def build_instruction(
 def load_examples() -> list[Example]:
     examples: list[Example] = []
     manifest = load_known_failure_manifest()
+    madaros_manifest = load_known_failure_manifest(MADAROS_FAILURES_MANIFEST)
     for suite, directory in TEST_DIRS:
         for path in sorted(directory.glob("*.sio")):
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -218,7 +227,7 @@ def load_examples() -> list[Example]:
             summary = build_summary(path.stem, annotations, comments)
             rel_path = str(path.relative_to(ROOT))
             instruction = build_instruction(
-                suite, path.stem, summary, annotations, ignore, manifest.get(rel_path)
+                suite, path.stem, summary, annotations, ignore, manifest.get(rel_path), madaros_manifest.get(rel_path)
             )
             examples.append(
                 Example(
@@ -306,7 +315,7 @@ Instruction/completion dataset for **Sounio**, a self-hosted systems + scientifi
 
 Each record contains:
 
-- `instruction`: natural-language prompt derived from test annotations, descriptions, and file names; fixtures annotated `//@ known-failure`, and fixtures listed only in the full suite's known-failure manifest (`tests/known_failures/hardened_diagnostics_full_suite.txt`, with its pinned failure pattern as the reason), are described as documented known failures with their recorded reason, and run-pass ones carry no success claim or expected stdout
+- `instruction`: natural-language prompt derived from test annotations, descriptions, and file names; known failures include the recorded reason and, for engine-specific annotations and suite manifests, the compiler family, and run-pass ones carry no success claim or expected stdout
 - `completion`: the full `.sio` source file
 - `suite`: `run-pass` or `compile-fail`
 - `source_path`: original repository path

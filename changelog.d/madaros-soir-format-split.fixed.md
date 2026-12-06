@@ -1,0 +1,1 @@
+- Distinguish legacy `self-hosted/ir/serialize.sio` modules with `"LSOI"` magic from sectioned SOIR v6 (`"SOIR"`), and enforce `BAD_MAGIC` refusal status on crossed inputs in both `deserialize_ir_module_ref` and `soir_v6_reader_decode_bss_layout` (ADR-028 D-21 phase 1).

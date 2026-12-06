@@ -17,9 +17,7 @@
 # Engine selection (in order):
 #   SOUNIO_SOUC_BIN=<elf>          -> exec that ELF directly (raw, lean_single CLI)
 #   SOUNIO_SOUC_ENGINE=lean_single -> force the legacy lean_single ELF
-#   (default)                      -> Madaros; if its raw ELF is not built, fall
-#                                     back to lean_single with a visible notice so
-#                                     no caller hard-breaks in an unbuilt checkout.
+#   (default)                      -> require the modular Madaros ELF.
 #
 # Environment passthrough:
 #   SOUNIO_STDLIB_PATH   forwarded to whichever engine runs
@@ -28,7 +26,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# The preserved lean_single fixed-point ELF (escape hatch + fallback target).
+# The preserved lean_single fixed-point ELF (explicit bootstrap engine).
 LEAN_SINGLE="$ROOT_DIR/bin/souc-lean-single-x86_64"
 [[ -x "$LEAN_SINGLE" ]] || LEAN_SINGLE="$ROOT_DIR/bin/souc-linux-x86_64"
 
@@ -282,16 +280,7 @@ if [[ $# -ge 2 && "${1:-}" == *.sio ]]; then
 fi
 
 # lean_single uses raw `SRC OUT` CLI, not the verb-based `run|check|compile`
-# form (`build` is the compile alias). Translate verb invocations so callers
-# using `souc run|check|compile|build
-# <file>` work correctly. Shared by the forced-legacy branch below AND the
-# no-Madaros fallback at the end of this script: the fallback used to exec the
-# raw ELF with untranslated verb arguments, so `souc run file.sio` compiled a
-# source literally named `run` and wrote the output ELF over `file.sio` when
-# such a file existed in the working directory (measured 2026-11-01: exit 0,
-# the user's source replaced by a binary). Passing verbs through untranslated
-# is the silent-success class this wrapper exists to refuse; see
-# docs/audit/SOUC_WRAPPER_BARE_DASH_O_SWALLOW_DISPATCH_2026-08-18.md.
+# form. Translate explicit legacy invocations before passing them to the seed.
 _lean_single_verb_dispatch() {
 case "${1:-}" in
   run)
@@ -567,16 +556,5 @@ if MADAROS_ELF="$(_resolve_madaros)"; then
   exec env MADAROS_RAW_BIN="$MADAROS_ELF" "$ROOT_DIR/bin/madaros" "$@"
 fi
 
-# 4) Madaros not built — do not hard-break callers; fall back to lean_single.
-if [[ -x "$LEAN_SINGLE" ]]; then
-  if _science_boundary_requested "$@" || _package_release_requested "$@"; then
-    _reject_science_without_madaros
-  fi
-  echo "souc: Madaros raw ELF not found (run 'make build-madaros') — falling back to the" >&2
-  echo "souc: legacy lean_single engine. Set SOUNIO_SOUC_ENGINE=lean_single to silence this." >&2
-  _lean_single_verb_dispatch "$@"
-fi
-
-echo "souc: no compiler engine available — build Madaros ('make build-madaros') or provide" >&2
-echo "souc: a lean_single ELF at $LEAN_SINGLE." >&2
+echo "souc: Madaros raw ELF not found; run 'make build-madaros'." >&2
 exit 127

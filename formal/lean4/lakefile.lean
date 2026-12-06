@@ -842,6 +842,26 @@ lean_exe «det-binary32-check» where
   srcDir := "det"
   root := `Det.Binary32Check
 
+-- SIO-178 finite exact-rational frame; hardware RD/RU binding remains unproved.
+@[default_target]
+lean_lib «SounioIntervalFinite» where
+
+@[default_target]
+lean_lib «SounioIntervalFiniteAxiomAudit» where
+-- Exact rational intervals with infinite endpoints: additive set increment.
+@[default_target]
+lean_lib «SounioIntervalExtended» where
+
+@[default_target]
+lean_lib «SounioIntervalExtendedAxiomAudit» where
+
+-- Exact unbounded rational multiplication/division and fresh axiom audit.
+@[default_target]
+lean_lib «SounioIntervalExtendedMulDiv» where
+
+@[default_target]
+lean_lib «SounioIntervalExtendedMulDivAxiomAudit» where
+
 -- ADR-034 proofs over the ordered fields supported by Lean core.
 @[default_target]
 lean_lib Fusion where

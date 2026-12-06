@@ -8,7 +8,7 @@ module native::codegen_x86_linux
 
 use parser::ast::{Name}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
-use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_FLOAT_REG_MARKER_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
+use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_FLOAT_REG_MARKER_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
 use native::elf::*
 use native::aarch64::*
@@ -87,6 +87,11 @@ var NC_RGN_SABOTAGE: i64 = 0
 // checked against the object header's logical length by default; an index out
 // of range exits 101. SOUNIO_NV2_BOUNDS_CHECK=0 at compile time turns it off.
 var NC_BOUNDS_CHECK: i64 = 1
+var NC_HAS_SLICE_VIEWS: bool = false
+var NC_HAS_REF_LENGTHS: bool = false
+var NC_SLICE_GLOBAL_COUNT: i64 = 0
+var NC_SLICE_GLOBAL_BASE: [i64; 16384] = [0; 16384]
+var NC_SLICE_GLOBAL_LEN: [i64; 16384] = [0; 16384]
 // ADR-023: forward `jae` sites of the bounds checks emitted in the current
 // function. nc_emit_bounds_stubs gives them one shared `exit(101)` after the
 // function body, as nc_emit_overflow_stubs does for the overflow traps; a site
@@ -1622,6 +1627,10 @@ fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
     // silently miscompiles both builtins (first match wins).
     if name_is_untracked_counter(*name) { return 59 }
     if name_is_read_byte(*name) { return 55 }
+    let math_id = native_v2_libm_id(*name)
+    if math_id > 0 { return math_id }
+    if name_eq_lit(*name, "read_line") { return 100 }
+    if name_eq_lit(*name, "sample_uniform") { return 107 }
     if name_is_getpid(*name) { return 28 }
     if name_is_getppid(*name) { return 29 }
     if name_is_exit(*name) { return 30 }
@@ -1693,6 +1702,44 @@ fn native_v2_func_name_is_print(func: &IrFunction) -> bool with Mut, Panic, Div 
     true
 }
 
+// The internal ABI carries f64 bits in integer registers. These adapters
+// call Linux libm through the ELF writer's RIP-relative GOT relocations.
+fn native_v2_libm_id(n: Name) -> i64 with Mut, Panic, Div {
+    if name_eq_lit(n, "tan") { return 101 }
+    if name_eq_lit(n, "atan") { return 102 }
+    if name_eq_lit(n, "tanh") { return 103 }
+    if name_eq_lit(n, "asin") { return 104 }
+    if name_eq_lit(n, "acos") { return 105 }
+    if name_eq_lit(n, "atan2") { return 106 }
+    0
+}
+
+fn native_v2_emit_libm_into(nc: &! NativeCompiler, id: i64) with Mut, Panic, Div {
+    var symbol = make_name("tan")
+    if id == 102 { symbol = make_name("atan") }
+    if id == 103 { symbol = make_name("tanh") }
+    if id == 104 { symbol = make_name("asin") }
+    if id == 105 { symbol = make_name("acos") }
+    if id == 106 { symbol = make_name("atan2") }
+    nc_emit_byte(nc, 0x55) // push rbp aligns rsp for the SysV call
+    // movq xmm0, rdi
+    nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xc7)
+    if id == 106 {
+        // movq xmm1, rsi
+        nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+        nc_emit_byte(nc, 0x6e); nc_emit_byte(nc, 0xce)
+    }
+    nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0x15)
+    let disp = (*nc).code.len
+    nc_emit_u32_le(nc, 0)
+    add_extern_reloc(&! (*nc).extern_relocs, disp, symbol.buf, symbol.len)
+    // movq rax, xmm0
+    nc_emit_byte(nc, 0x66); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x7e); nc_emit_byte(nc, 0xc0)
+    nc_emit_byte(nc, 0x5d); nc_emit_byte(nc, 0xc3)
+}
+
 fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, Div {
     // Empty stubs (instr_count == 0) from ir_module_ensure_builtin_call_targets
     // still map to hand-coded float/string/IO intrinsics. User/stdlib free
@@ -1726,8 +1773,13 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_is_panic((*func).name) { return 58 }
     if name_is_untracked_counter((*func).name) { return 59 }
     if name_is_read_byte((*func).name) { return 55 }
+    let math_id = native_v2_libm_id((*func).name)
+    if math_id > 0 { return math_id }
+    if name_eq_lit((*func).name, "read_line") { return 100 }
+    if name_eq_lit((*func).name, "sample_uniform") { return 107 }
     if name_is_read_file((*func).name) { return 11 }
     if name_is_write_file((*func).name) { return 12 }
+    if name_is_append_file((*func).name) { return 92 }
     if name_is_file_size((*func).name) { return 13 }
     if name_is_sqrt((*func).name) { return 14 }
     if name_is_print_f64((*func).name) { return 15 }
@@ -2006,6 +2058,17 @@ fn name_is_read_file(n: Name) -> bool with Mut, Panic, Div {
     true
 }
 
+fn name_is_append_file(n: Name) -> bool with Mut, Panic, Div {
+    if n.len != 11 { return false }
+    let spelling = "append_file"
+    var i:i64 = 0
+    while i < 11 {
+        if n.buf[i as usize] != str_char_at(spelling,i) as i8 { return false }
+        i=i+1
+    }
+    true
+}
+
 fn name_is_write_file(n: Name) -> bool with Mut, Panic, Div {
     // "write_file" = 10 chars
     if n.len != 10 { return false }
@@ -2218,6 +2281,7 @@ var NC_DYNSTR_OVERFLOW: i64 = 0
 
 // Stable lib id for a dynlink symbol name. 0 = unknown / not dynlink.
 fn native_v2_dynlink_lib_id_for_name(sym_buf: [i8; 384], sym_len: i64) -> i64 with Mut, Panic, Div {
+    if native_v2_libm_id(Name { buf: sym_buf, len: sym_len }) > 0 { return 8 }
     let n_b = make_name("kl14b_add")
     if native_v2_name_buf_eq(sym_buf, sym_len, n_b.buf, n_b.len) { return 1 }
     let n_ca = make_name("kl14c_add")
@@ -2264,6 +2328,7 @@ fn native_v2_dynlink_soname_for_lib_id(lib_id: i64) -> string {
     if lib_id == 4 { return "libkl14d_b.so" }
     if lib_id == 5 { return "libzstd.so.1" }
     if lib_id == 6 { return "libdl.so.2" }
+    if lib_id == 8 { return "libm.so.6" }
     if lib_id == 7 { return "libkl14d_align.so" }
     "libkl14b_probe.so"
 }
@@ -4720,11 +4785,13 @@ fn emit_open_syscall_for_target(nc: NativeCompiler, os_id: i64, flags: i64, mode
             c.code = emit_mov_rax_imm(c.code, 3)
             c.code = emit_store_rax_rbp_disp32(c.code, -64 + 32)
         } else {
-            c.code = emit_mov_reg_imm(c.code, 2, 0x40000000)  // rdx = GENERIC_WRITE
+            let access = if flags == 1089 { 4 } else { 0x40000000 }  // FILE_APPEND_DATA or GENERIC_WRITE
+            c.code = emit_mov_reg_imm(c.code, 2, access)
             c.code = emit_mov_r8_imm32(c.code, 0)             // r8 = no sharing
             c.code = emit_mov_r9_imm32(c.code, 0)             // r9 = NULL
             c.code = emit_mov_qword_rsp_disp8_zero(c.code, 32)
-            c.code = emit_mov_rax_imm(c.code, 2)
+            let disposition = if flags == 1089 { 4 } else { 2 }  // OPEN_ALWAYS or CREATE_ALWAYS
+            c.code = emit_mov_rax_imm(c.code, disposition)
             c.code = emit_store_rax_rbp_disp32(c.code, -64 + 32)
         }
         c.code = emit_mov_qword_rsp_disp8_zero(c.code, 40)
@@ -6942,6 +7009,69 @@ fn rgn_emit_call_fn(nc: &! NativeCompiler, fn_index: i64) with Mut, Panic, Div {
 // slots but no enter call. Then no region can ever be open at run time, so no
 // barrier, no extern/syscall mark-all, and no switch to the core emitter is
 // needed; the store paths compile exactly as without region reclamation.
+// Global arrays have static extents but ordinary word arrays have no heap header.
+fn nc_collect_slice_globals(module: &IrModule) with Mut, Panic, Div {
+    var i = 0
+    while i < (*module).fn_count {
+        let f = ir_fn_get(module, i as usize)
+        if f.compile_strategy == IR_STRATEGY_BSS_GLOBAL && f.return_fixed_array_len >= 0 {
+            NC_SLICE_GLOBAL_BASE[NC_SLICE_GLOBAL_COUNT as usize] = BSS_BASE_LINUX + f.param_count - native_v2_object_header_size()
+            NC_SLICE_GLOBAL_LEN[NC_SLICE_GLOBAL_COUNT as usize] = f.return_fixed_array_len
+            NC_SLICE_GLOBAL_COUNT = NC_SLICE_GLOBAL_COUNT + 1
+        }
+        i = i + 1
+    }
+}
+
+// The caller has resolved RAX to an object base. The BSS branch matches
+// declared extents by address. Unrecognized static storage has no valid extent.
+fn nc_emit_slice_length(nc: &! NativeCompiler) with Mut, Panic, Div {
+    if NC_HAS_REF_LENGTHS {
+        nc_emit_mov_reg_imm(nc, 3, native_v2_ref_array_bss_window_end())
+        nc_emit_cmp_rax_rbx(nc)
+        let heap = rgn_emit_jcc(nc, 0x83)
+        var i = 0
+        nc_emit_mov_reg_imm(nc, 1, 0)
+        while i < NC_SLICE_GLOBAL_COUNT {
+            nc_emit_mov_reg_imm(nc, 3, NC_SLICE_GLOBAL_BASE[i as usize])
+            nc_emit_cmp_rax_rbx(nc)
+            let other = rgn_emit_jcc(nc, 0x85)
+            nc_emit_mov_reg_imm(nc, 1, NC_SLICE_GLOBAL_LEN[i as usize])
+            rgn_patch(nc, other)
+            i = i + 1
+        }
+        nc_emit_mov_reg_reg(nc, 0, 1)
+        let done = rgn_emit_jmp(nc)
+        rgn_patch(nc, heap)
+        nc_emit_load_rax_mem_rax_disp32(nc, native_v2_object_header_field_flags())
+        rgn_patch(nc, done)
+    } else {
+        nc_emit_load_rax_mem_rax_disp32(nc, native_v2_object_header_field_flags())
+    }
+}
+
+fn nc_collect_slice_metadata(module: &IrModule) with Mut, Panic, Div {
+    NC_HAS_SLICE_VIEWS = false
+    NC_HAS_REF_LENGTHS = false
+    NC_SLICE_GLOBAL_COUNT = 0
+    var fi: i64 = 0
+    while fi < (*module).fn_count {
+        let f = ir_fn_get(module, fi as usize)
+        var i: i64 = 0
+        while i < f.instr_count {
+            let slot = ir_region_slot_r(f.region, i)
+            let op = IR_A_OP[slot as usize] as IrOpcode
+            if op == IrOpcode::IrAlloc && IR_A_LABEL_ID[slot as usize] == IR_ALLOC_SLICE_VIEW { NC_HAS_SLICE_VIEWS = true }
+            if op == IrOpcode::IrArrayLen && IR_A_LABEL_ID[slot as usize] == 1 { NC_HAS_REF_LENGTHS = true }
+            if NC_HAS_SLICE_VIEWS && NC_HAS_REF_LENGTHS { break }
+            i = i + 1
+        }
+        if NC_HAS_SLICE_VIEWS && NC_HAS_REF_LENGTHS { break }
+        fi = fi + 1
+    }
+    if NC_HAS_REF_LENGTHS { nc_collect_slice_globals(module) }
+}
+
 fn nc_rgn_bind_module_fns(module: &IrModule) with Mut, Panic, Div {
     NC_RGN_BARRIER_FN = 0 - 1
     NC_RGN_MARK_ALL_FN = 0 - 1
@@ -7184,6 +7314,76 @@ fn emit_builtin_wrapping_mul_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 // SOUNIO_NV2_ARENA_TRACE reads "unavailable" rather than a comfortable zero.
 fn emit_builtin_untracked_counter_into(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_mov_rax_imm(nc, 0 - 1)
+    nc_emit_ret(nc)
+}
+
+fn emit_builtin_sample_uniform_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    // One process-local word. Atomically advance the 64-bit LCG modulo 2^64.
+    nc_flat_data_align_into(nc, 8)
+    let state = (*nc).flat_data_len
+    nc_flat_data_add_u64_into(nc, 1)
+    let addr = (*nc).code.len
+    nc_emit_lea_rax_rip_disp32(nc, 0)
+    nc_add_data_section_reloc(nc, addr + 3, state)
+    nc_emit_mov_reg_reg(nc, 7, 0) // rdi = &state
+    nc_emit_load_rax_mem_rax(nc)
+    let attempt = (*nc).code.len
+    nc_emit_mov_reg_reg(nc, 2, 0)
+    nc_emit_mov_reg_imm(nc, 1, 6364136223846793005)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xaf); nc_emit_byte(nc, 0xd1) // imul rdx,rcx
+    nc_emit_mov_reg_imm(nc, 1, 1442695040888963407)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x01); nc_emit_byte(nc, 0xca) // add rdx,rcx
+    nc_emit_byte(nc, 0xf0); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0xb1); nc_emit_byte(nc, 0x17) // lock cmpxchg [rdi],rdx
+    nc_emit_jnz_rel8(nc, attempt - (*nc).code.len - 2)
+    nc_emit_mov_reg_reg(nc, 0, 2)
+    nc_emit_shr_rax_imm8(nc, 11)
+    nc_emit_cvtsi2sd_xmm0_rax(nc)
+    nc_emit_mov_rax_imm(nc, 0x3ca0000000000000) // 2^-53
+    nc_emit_movq_xmm1_rax(nc)
+    nc_emit_mulsd_xmm0_xmm1(nc)
+    nc_emit_movq_rax_xmm0(nc)
+    nc_emit_ret(nc)
+}
+
+// Match the bootstrap read_line ABI: one bounded read, minus a trailing LF.
+fn emit_builtin_read_line_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_mov_rdi_imm(nc, 0)
+    nc_emit_mov_reg_imm(nc, 6, 4096)
+    nc_emit_mov_reg_imm(nc, 2, 3)
+    nc_emit_mov_r10_imm32(nc, 34)
+    nc_emit_mov_reg_imm(nc, 8, -1)
+    nc_emit_mov_reg_imm(nc, 9, 0)
+    nc_emit_mov_rax_imm(nc, 9)
+    nc_emit_syscall(nc)
+    nc_emit_test_rax_rax(nc)
+    nc_emit_jns_rel8(nc, 9)
+    // lea rax,[rip+1]; ret; .byte 0 -- permanent empty string on mmap failure.
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8d); nc_emit_byte(nc, 0x05)
+    nc_emit_u32_le(nc, 1)
+    nc_emit_ret(nc)
+    nc_emit_byte(nc, 0)
+    nc_emit_push_rax(nc)
+    nc_emit_mov_reg_reg(nc, 6, 0)
+    nc_emit_mov_reg_imm(nc, 2, 4095)
+    let retry = (*nc).code.len
+    nc_emit_xor_rax_rax(nc)
+    nc_emit_syscall(nc)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x83); nc_emit_byte(nc, 0xf8)
+    nc_emit_byte(nc, 0xfc) // cmp rax,-EINTR
+    nc_emit_jz_rel8(nc, retry - (*nc).code.len - 2)
+    nc_emit_test_rax_rax(nc)
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x8e) // jle done; mmap starts zeroed
+    let done_patch = (*nc).code.len
+    nc_emit_u32_le(nc, 0)
+    // A positive count is at most 4095. One byte beyond it is already NUL.
+    nc_emit_byte(nc, 0x80); nc_emit_byte(nc, 0x7c); nc_emit_byte(nc, 0x06)
+    nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 10) // cmp byte [rsi+rax-1], LF
+    nc_emit_jnz_rel8(nc, 5)
+    nc_emit_byte(nc, 0xc6); nc_emit_byte(nc, 0x44); nc_emit_byte(nc, 0x06)
+    nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0) // mov byte [rsi+rax-1], 0
+    nc_patch_u32_le(nc, done_patch, (*nc).code.len - done_patch - 4)
+    nc_emit_pop_rax(nc)
     nc_emit_ret(nc)
 }
 
@@ -7752,6 +7952,8 @@ fn emit_builtin_ptr_of_ref_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 // the ref-array path also resolves a raw BSS address to base = V - header, and
 // the word it then reads is whatever precedes that global. A small id could
 // collide with ordinary data there; these patterns cannot plausibly occur.
+fn native_v2_slice_descriptor() -> i64 { 0x534C494345564945 }
+
 fn native_v2_packed_i8_descriptor() -> i64 { 0x5041434B45443869 }
 fn native_v2_packed_u8_descriptor() -> i64 { 0x5041434B45443875 }
 
@@ -7785,7 +7987,41 @@ fn nc_emit_packed_tag_guard_into(nc: &! NativeCompiler, modrm_lea: i64, cmp_modr
 
 // rdx = object base, rbx = element index. rax = element: the sign- or
 // zero-extended byte of a packed array, the word otherwise. Clobbers rcx.
+// Follow nested windows and translate a logical element index. The unsigned
+// comparison rejects negative indices and every access to an empty view.
+fn nc_emit_slice_index_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    if !NC_HAS_SLICE_VIEWS { return }
+    let again = (*nc).code.len
+    // Raw global payloads are outside the managed object arena and have no
+    // descriptor header. Never interpret ordinary BSS contents as a view.
+    nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc2) // cmp rdx,rax
+    let no_header = (*nc).code.len
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x82); nc_emit_u32_le(nc, 0)
+    nc_emit_mov_rax_imm(nc, native_v2_slice_descriptor())
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0x02) // cmp [rdx],rax
+    let plain = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x3b); nc_emit_byte(nc, 0x5a)
+    nc_emit_byte(nc, native_v2_object_header_field_flags()) // cmp rbx,[rdx+length]
+    let valid = (*nc).code.len
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x82); nc_emit_u32_le(nc, 0)
+    nc_emit_exit_code(nc, 101)
+    nc_patch_u32_le(nc, valid + 2, (*nc).code.len - (valid + 6))
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x03); nc_emit_byte(nc, 0x5a)
+    nc_emit_byte(nc, native_v2_object_header_size() + 8) // add rbx,[rdx+offset]
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x52)
+    nc_emit_byte(nc, native_v2_object_header_size()) // mov rdx,[rdx+base]
+    let back = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    nc_patch_u32_le(nc, back + 1, again - (back + 5))
+    let done = (*nc).code.len
+    nc_patch_u32_le(nc, plain + 2, done - (plain + 6))
+    nc_patch_u32_le(nc, no_header + 2, done - (no_header + 6))
+}
+
 fn nc_emit_tagged_array_load_rdx_rbx_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_slice_index_into(nc)
     let j_guard = nc_emit_packed_tag_guard_into(nc, 0x82, 0xf8)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x0a)   // mov rcx, [rdx]
     nc_emit_mov_rax_imm(nc, native_v2_packed_i8_descriptor())
@@ -7823,6 +8059,7 @@ fn nc_emit_tagged_array_load_rdx_rbx_into(nc: &! NativeCompiler) with Mut, Panic
 // rdx = object base, rbx = element index; stores temp `src` as a byte into a
 // packed array, as a word otherwise. Clobbers rax and rcx.
 fn nc_emit_tagged_array_store_rdx_rbx_into(nc: &! NativeCompiler, src: i64) with Mut, Panic, Div {
+    nc_emit_slice_index_into(nc)
     let j_guard = nc_emit_packed_tag_guard_into(nc, 0x82, 0xf8)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x0a)   // mov rcx, [rdx]
     nc_emit_mov_rax_imm(nc, native_v2_packed_i8_descriptor())
@@ -7858,6 +8095,34 @@ fn nc_emit_tagged_array_store_rdx_rbx_into(nc: &! NativeCompiler, src: i64) with
 // rsi one past the last byte written. Clobbers rax and rbx.
 fn emit_array_bytes_copy_loop(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
+    var view_done = 0 - 1
+    if NC_HAS_SLICE_VIEWS {
+        nc_emit_mov_rax_imm(&!c, native_v2_ref_array_bss_window_end())
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0x39); nc_emit_byte(&!c, 0xc2)
+        let bss = c.code.len
+        nc_emit_byte(&!c, 0x0f); nc_emit_byte(&!c, 0x82); nc_emit_u32_le(&!c, 0)
+        nc_emit_mov_rax_imm(&!c, native_v2_slice_descriptor())
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0x39); nc_emit_byte(&!c, 0x02)
+        let plain = c.code.len
+        nc_emit_jnz_rel32(&!c)
+        nc_emit_mov_reg_imm(&!c, 3, 0) // logical source index
+        let loop_at = c.code.len
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0x85); nc_emit_byte(&!c, 0xc9) // test rcx,rcx
+        view_done = c.code.len
+        nc_emit_jz_rel32(&!c)
+        nc_emit_byte(&!c, 0x52); nc_emit_byte(&!c, 0x53); nc_emit_byte(&!c, 0x51) // save base,index,count
+        nc_emit_tagged_array_load_rdx_rbx_into(&!c)
+        nc_emit_byte(&!c, 0x59); nc_emit_byte(&!c, 0x5b); nc_emit_byte(&!c, 0x5a)
+        nc_emit_byte(&!c, 0x88); nc_emit_byte(&!c, 0x06) // mov [rsi],al
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0xff); nc_emit_byte(&!c, 0xc6) // inc rsi
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0xff); nc_emit_byte(&!c, 0xc3) // inc rbx
+        nc_emit_byte(&!c, 0x48); nc_emit_byte(&!c, 0xff); nc_emit_byte(&!c, 0xc9) // dec rcx
+        let back = c.code.len
+        nc_emit_jmp_rel32(&!c)
+        nc_patch_u32_le(&!c, back + 1, loop_at - (back + 5))
+        nc_patch_u32_le(&!c, bss + 2, c.code.len - (bss + 6))
+        nc_patch_u32_le(&!c, plain + 2, c.code.len - (plain + 6))
+    }
     var b = c.code
     // nc_emit_packed_tag_guard_into, value form: rcx holds the count here, so
     // the scratch is rax (lea rax, [rdx + d]; cmp rax, header; jb word).
@@ -7907,6 +8172,7 @@ fn emit_array_bytes_copy_loop(nc: NativeCompiler) -> NativeCompiler with Mut, Pa
     c = emit_array_bytes_copy_loop_body(c, true)
     let done = c.code.len
     c.code = patch_u32_le(c.code, j_done + 1, done - (j_done + 5))
+    if view_done >= 0 { nc_patch_u32_le(&!c, view_done + 2, c.code.len - (view_done + 6)) }
     c
 }
 
@@ -8515,7 +8781,7 @@ fn emit_builtin_read_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 // write_file(path, buf, n) — handle by value, NOT &buf. We resolve the handle,
 // unpack low bytes into a packed contiguous buffer, then open/write/close.
 // Uses sys_open (O_WRONLY|O_CREAT|O_TRUNC=577), sys_write, sys_close.
-fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+fn emit_builtin_write_file_flags(nc: NativeCompiler, open_flags:i64) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
@@ -8562,10 +8828,10 @@ fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c = emit_array_bytes_copy_loop(c)                    // word or packed layout
     // done_copy:
 
-    // open(path, O_WRONLY|O_CREAT|O_TRUNC=577, 0755=493)
+    // O_WRONLY|O_CREAT, plus O_TRUNC for write_file or O_APPEND for append_file.
     c.code = emit_load_rbp_disp32_rax(c.code, -8)        // rax = path
     c.code = emit_mov_reg_reg(c.code, 7, 0)             // rdi = path
-    c = emit_open_syscall_for_target(c, c.target_os_id, 577, 493)
+    c = emit_open_syscall_for_target(c, c.target_os_id, open_flags, 493)
 
     // Save fd
     c.code = emit_store_rax_rbp_disp32(c.code, -48)      // [rbp-48] = fd
@@ -8593,6 +8859,22 @@ fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic
     c.code = emit_pop_rbp(c.code)
     c.code = emit_ret(c.code)
     c
+}
+
+// Both buffer modes share the native-v2 handle unpacking ABI.
+fn emit_builtin_write_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    emit_builtin_write_file_flags(nc,577)
+}
+fn emit_builtin_append_file(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    // Append is qualified for the Linux x86-64 native backend. Never truncate
+    // a Windows file through CreateFileA while pretending to append.
+    if nc.target_os_id == 3 {
+        var c=nc
+        c.code=emit_mov_rax_imm(c.code,0-38)
+        c.code=emit_ret(c.code)
+        return c
+    }
+    emit_builtin_write_file_flags(nc,1089)
 }
 
 // file_size(path: *u8) -> i64
@@ -8685,12 +8967,28 @@ fn emit_builtin_f64_bits_identity(nc: NativeCompiler) -> NativeCompiler with Mut
 // acknowledge / require_confidence receive the Knowledge object handle in rdi
 // and return its field-0 payload. They must not be empty stubs: the fail-closed
 // backend deliberately emits ud2 for an unimplemented declaration.
-fn emit_builtin_knowledge_value(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+fn emit_builtin_knowledge_value(nc: NativeCompiler, require_minimum: bool) -> NativeCompiler with Mut, Panic, Div {
     var c = nc
     c.code = emit_push_rbp(c.code)
     c.code = emit_mov_rbp_rsp(c.code)
     c.code = emit_mov_reg_reg(c.code, 0, 7) // rax = Knowledge handle
     c = native_v2_resolve_handle_to_object_base_rax(c)
+    if require_minimum {
+        c.code = emit_push_rax(c.code) // resolved object base
+        c.code = emit_load_rax_mem_rax_disp32(c.code, native_v2_object_header_size() + 16)
+        c.code = emit_movq_xmm0_rax(c.code)
+        c.code = emit_mov_reg_reg(c.code, 0, 6) // threshold bits from rsi
+        c.code = emit_movq_xmm1_rax(c.code)
+        c.code = emit_ucomisd_xmm0_xmm1(c.code)
+        c.code = emit_setae_al(c.code) // ordered confidence >= threshold
+        c.code = emit_movzx_rax_al(c.code)
+        c.code = emit_test_rax_rax(c.code)
+        let ok = c.code.len
+        c.code = emit_jnz_rel32(c.code)
+        c.code = emit_exit(c.code, 1)
+        c.code = patch_u32_le(c.code, ok + 2, c.code.len - (ok + 6))
+        c.code = emit_pop_rax(c.code)
+    }
     c.code = emit_mov_reg_imm(c.code, 3, native_v2_object_header_size() / 8)
     c.code = emit_mov_rax_mem_rax_rbx8(c.code)
     c.code = emit_pop_rbp(c.code)
@@ -10014,6 +10312,7 @@ fn emit_builtin_file_size(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 // functions with different bodies collapse to the first-loaded one in a merged
 // Madaros program (#2773), which could drop the region binding silently.
 pub fn x86_compile_module_streaming_begin_into(nc: &! NativeCompiler, module: &IrModule) with Mut, Panic, Div, Alloc {
+    nc_collect_slice_metadata(module)
     nc_rgn_bind_module_fns(module)
     (*nc).fn_count = module.fn_count
     (*nc).runtime_context_slot_offset = 0
@@ -10460,6 +10759,7 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         // M5: file I/O builtins
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
+        if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
         if name_is_sqrt(func.name) { return emit_builtin_sqrt(c) }
         if name_is_f64_to_bits(func.name) { return emit_builtin_f64_bits_identity(c) }
@@ -10470,8 +10770,8 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         if name_is_sin(func.name) { return emit_builtin_sin(c) }
         if name_is_cos(func.name) { return emit_builtin_cos(c) }
         if name_is_assert(func.name) { return emit_builtin_assert(c) }
-        if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c) }
-        if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c) }
+        if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c, false) }
+        if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c, true) }
         if native_v2_try_emit_dynlink_stub_into(&! c, func.name) { return c }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(&! c)
@@ -11401,6 +11701,8 @@ fn emit_builtin_ffi_system_into(nc: &! NativeCompiler) with Mut, Panic, Div {
 }
 
 pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
+    let math_id = native_v2_libm_id(name)
+    if math_id > 0 { return math_id }
     if name_is_print_int(name) { return 1 }
     if name_is_print_u64(name) { return 83 }
     if name_is_print_char(name) { return 2 }
@@ -11417,6 +11719,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is_array_concat(name) { return 72 }
     if name_is_read_file(name) { return 11 }
     if name_is_write_file(name) { return 12 }
+    if name_is_append_file(name) { return 92 }
     if name_is_file_size(name) { return 13 }
     if name_is_sqrt(name) { return 14 }
     if name_is_print_f64(name) { return 15 }
@@ -11483,6 +11786,8 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
 // Float-returning builtins: sqrt=14, exp=16, log=17, sin=18, cos=19,
 // bits_to_f64=26 (id 26 only via func_ref path today).
 pub fn native_v2_builtin_returns_float(builtin_id: i64) -> bool {
+    if builtin_id == 107 { return true }
+    if builtin_id >= 101 && builtin_id <= 106 { return true }
     if builtin_id == 14 { return true }
     if builtin_id == 16 { return true }
     if builtin_id == 17 { return true }
@@ -11501,6 +11806,7 @@ pub fn native_v2_builtin_returns_float(builtin_id: i64) -> bool {
 }
 
 fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) with Mut, Panic, Div {
+    if builtin_id >= 101 && builtin_id <= 106 { native_v2_emit_libm_into(nc, builtin_id); return }
     if builtin_id == 39 { emit_builtin_ffi_getpid_into(nc); return }
     if builtin_id == 40 { emit_builtin_ffi_getppid_into(nc); return }
     if builtin_id == 41 { emit_builtin_ffi_exit_into(nc); return }
@@ -11551,6 +11857,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 72 { native_v2_persist_builtin_emit_into(nc, emit_builtin_array_concat((*nc))); return }
     if builtin_id == 11 { native_v2_persist_builtin_emit_into(nc, emit_builtin_read_file((*nc))); return }
     if builtin_id == 12 { native_v2_persist_builtin_emit_into(nc, emit_builtin_write_file((*nc))); return }
+    if builtin_id == 92 { native_v2_persist_builtin_emit_into(nc, emit_builtin_append_file((*nc))); return }
     if builtin_id == 13 { native_v2_persist_builtin_emit_into(nc, emit_builtin_file_size((*nc))); return }
     if builtin_id == 14 { native_v2_persist_builtin_emit_into(nc, emit_builtin_sqrt((*nc))); return }
     if builtin_id == 15 { native_v2_persist_builtin_emit_into(nc, emit_builtin_print_f64((*nc))); return }
@@ -11589,6 +11896,8 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 82 { emit_builtin_wrapping_mul_into(nc); return }
     if builtin_id == 59 { emit_builtin_untracked_counter_into(nc); return }
     if builtin_id == 55 { emit_builtin_read_byte_into(nc); return }
+    if builtin_id == 100 { emit_builtin_read_line_into(nc); return }
+    if builtin_id == 107 { emit_builtin_sample_uniform_into(nc); return }
     if builtin_id == 28 { emit_builtin_getpid_into(nc); return }
     if builtin_id == 29 { emit_builtin_getppid_into(nc); return }
     if builtin_id == 30 { emit_builtin_exit_into(nc); return }
@@ -11598,8 +11907,8 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 34 { emit_builtin_write_offset64_into(nc); return }
     if builtin_id == 35 { emit_builtin_read_offset64_into(nc); return }
     if builtin_id == 36 { emit_builtin_write_offset64_into(nc); return }
-    if builtin_id == 37 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc))); return }
-    if builtin_id == 38 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc))); return }
+    if builtin_id == 37 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc), false)); return }
+    if builtin_id == 38 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc), true)); return }
 }
 
 pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func: MachineFunction, fn_index: i64) -> NativeCompiler with Mut, Panic, Div, Alloc {
@@ -11662,6 +11971,7 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_array_concat(func.name) { return emit_builtin_array_concat(c) }
         if name_is_read_file(func.name) { return emit_builtin_read_file(c) }
         if name_is_write_file(func.name) { return emit_builtin_write_file(c) }
+        if name_is_append_file(func.name) { return emit_builtin_append_file(c) }
         if name_is_file_size(func.name) { return emit_builtin_file_size(c) }
         if name_is_sqrt(func.name) { return emit_builtin_sqrt(c) }
         if name_is_f64_to_bits(func.name) { return emit_builtin_f64_bits_identity(c) }
@@ -11690,8 +12000,8 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_write_i64(func.name) { emit_builtin_write_offset64_into(&! c); return c }
         if name_is_read_f64(func.name) { emit_builtin_read_offset64_into(&! c); return c }
         if name_is_write_f64(func.name) { emit_builtin_write_offset64_into(&! c); return c }
-        if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c) }
-        if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c) }
+        if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c, false) }
+        if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c, true) }
         if native_v2_try_emit_dynlink_stub_into(&! c, func.name) { return c }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(&! c)
@@ -12813,15 +13123,19 @@ fn nc_core_stack_call_cleanup_bytes(argc: i64, reg_arg_limit: i64) -> i64 with D
 }
 
 fn nc_core_push_call_stack_args(nc: &! NativeCompiler, func: &IrFunction, instr_index: i64, argc: i64) -> bool with Mut, Panic, Div {
-    if argc <= 6 {
+    nc_core_push_call_stack_args_after(nc, func, instr_index, argc, 6)
+}
+
+fn nc_core_push_call_stack_args_after(nc: &! NativeCompiler, func: &IrFunction, instr_index: i64, argc: i64, reg_limit: i64) -> bool with Mut, Panic, Div {
+    if argc <= reg_limit {
         return true
     }
-    let stack_count = argc - 6
+    let stack_count = argc - reg_limit
     if (stack_count % 2) != 0 {
         nc_emit_sub_rsp_imm32(nc, 8)
     }
     var idx = argc - 1
-    while idx >= 6 {
+    while idx >= reg_limit {
         if !nc_core_load_call_arg_to_rax(nc, func, instr_index, idx) {
             return false
         }
@@ -13499,9 +13813,17 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
     var saw_return = false
     // #1669: pre-mark from the function-scoped bits. The in-stream arm below stays
     // during the soak; this is the channel that survives a pass deleting the nop.
+    // The function-scoped bitset is immutable during emission. Retain its
+    // set indices in register order for the positional replay below.
+    var float_regs: [i64; 2048] = [0; 2048]
+    var float_count: i64 = 0
     var pfb: i64 = 0
     while pfb < ir_float_bits_capacity() && IR_FLOAT_BITS_TRUSTED == 1 {
-        if ir_float_bits_get(func, pfb) { nc_core_mark_float_reg(nc, pfb) }
+        if ir_float_bits_get(func, pfb) {
+            float_regs[float_count as usize] = pfb
+            float_count = float_count + 1
+            nc_core_mark_float_reg(nc, pfb)
+        }
         pfb = pfb + 1
     }
     // #1669 AGREEMENT PROBE, diagnostic only, off unless SOUNIO_FLOAT_AGREE=1.
@@ -13575,12 +13897,10 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
         // its position, the seed is not. Re-asserting the bits each step makes
         // them positional too. Only registers whose bit is set are touched, and
         // those are float by construction.
-        if IR_FLOAT_BITS_TRUSTED == 1 {
-            var rfb: i64 = 0
-            while rfb < ir_float_bits_capacity() {
-                if ir_float_bits_get(func, rfb) { nc_core_mark_float_reg(nc, rfb) }
-                rfb = rfb + 1
-            }
+        var float_idx: i64 = 0
+        while float_idx < float_count {
+            nc_core_mark_float_reg(nc, float_regs[float_idx as usize])
+            float_idx = float_idx + 1
         }
         let instr_op = (IR_A_OP[(ir_region_slot_r((*func).region, (i))) as usize] as IrOpcode)
         // A later def of this vreg is not the tag a previous field-get stored.
@@ -13693,6 +14013,16 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
             }
         } else if instr_op == IrOpcode::IrFieldSet {
+            if IR_A_IMM_FLAGS[(ir_region_slot_r((*func).region, i)) as usize] == IR_SLICE_VIEW_LENGTH {
+                let slot = ir_region_slot_r((*func).region, i)
+                nc_core_load_temp_to_rax(nc, IR_A_SRC1[slot as usize])
+                native_v2_resolve_handle_to_object_base_rax_into(nc)
+                nc_emit_mov_reg_reg(nc, 2, 0)
+                nc_core_load_temp_to_rax(nc, IR_A_SRC2[slot as usize])
+                nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x42)
+                nc_emit_byte(nc, native_v2_object_header_field_flags())
+            }
+
             if NC_RGN_SABOTAGE != 1 { nc_rgn_emit_store_barrier(nc, IR_A_SRC2[(ir_region_slot_r((*func).region, (i))) as usize], IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize]) }
             if IR_A_LABEL_ID[(ir_region_slot_r((*func).region, (i))) as usize] == 1 {
                 native_v2_core_emit_store_ref_field_into(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize], IR_A_FIELD_IDX[(ir_region_slot_r((*func).region, (i))) as usize], IR_A_SRC2[(ir_region_slot_r((*func).region, (i))) as usize])
@@ -13821,13 +14151,17 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
             // Dropping the label_id==1 branch reintroduces #1678: the base of an
             // aggregate element ref is loaded as a plain temp and the wrong
             // address is dereferenced.
-            if IR_A_LABEL_ID[(ir_region_slot_r((*func).region, (i))) as usize] == 1 {
+            if IR_A_IMM_FLAGS[(ir_region_slot_r((*func).region, i)) as usize] == IR_SLICE_BACKING_BASE {
+                native_v2_ref_array_resolve_base_rax_into(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, i)) as usize])
+            } else if IR_A_LABEL_ID[(ir_region_slot_r((*func).region, (i))) as usize] == 1 {
                 native_v2_ref_array_resolve_base_rax_into(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize])
             } else {
                 nc_core_load_temp_to_rax(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize])
                 native_v2_resolve_handle_to_object_base_rax_into(nc)
             }
-            nc_emit_load_rax_mem_rax_disp32(nc, native_v2_object_header_field_flags())
+            if IR_A_IMM_FLAGS[(ir_region_slot_r((*func).region, i)) as usize] != IR_SLICE_BACKING_BASE {
+                nc_emit_slice_length(nc)
+            }
             nc_core_store_rax_to_temp(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
             nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
         } else if instr_op == IrOpcode::IrBinOp {
@@ -13977,7 +14311,9 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
             let alloc_elem_count = if alloc_elem_count_raw < 0 { 0 } else { alloc_elem_count_raw }
             let alloc_slot = ir_region_slot_r((*func).region, i)
             let alloc_label = IR_A_LABEL_ID[alloc_slot as usize]
-            if IR_A_IMM_FLAGS[alloc_slot as usize] == IR_BOX_ALLOC_FLAG {
+            if alloc_label == IR_ALLOC_SLICE_VIEW {
+                if !nc_core_emit_alloc_desc_into(nc, IR_A_DST[alloc_slot as usize], 24, 0, native_v2_slice_descriptor(), false, true) { return false }
+            } else if IR_A_IMM_FLAGS[alloc_slot as usize] == IR_BOX_ALLOC_FLAG {
                 if !nc_core_emit_box_alloc_into(nc, IR_A_DST[alloc_slot as usize], IR_A_IMM_I64[alloc_slot as usize], alloc_elem_count) { return false }
             } else if alloc_elem_count > 0 && alloc_label == IR_ALLOC_LIKE_SOURCE && IR_A_SRC1[alloc_slot as usize] >= 0 {
                 if !nc_core_emit_alloc_like_source_into(nc, IR_A_DST[alloc_slot as usize], IR_A_IMM_I64[alloc_slot as usize], alloc_elem_count, IR_A_SRC1[alloc_slot as usize]) { return false }
@@ -14122,31 +14458,45 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
             let argc = IR_A_ARG_COUNT[(ir_region_slot_r((*func).region, (i))) as usize]
             let fnref_reg = IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize]
             if fnref_reg < 0 { return false }
+            // Bare function references are userspace code addresses. A negative
+            // word carries the handle of a closure descriptor, whose first
+            // payload word is the code and whose remaining words hold captures.
+            nc_core_load_temp_to_rax(nc, fnref_reg)
+            nc_emit_test_rax_rax(nc)
+            nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x89) // jns plain
+            let plain_patch = (*nc).code.len
+            nc_emit_u32_le(nc, 0)
+            if !nc_core_push_call_stack_args_after(nc, func, i, argc, 5) { return false }
+            nc_core_load_temp_to_rax(nc, fnref_reg)
+            nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xba)
+            nc_emit_byte(nc, 0xf0); nc_emit_byte(nc, 63) // btr rax,63
+            nc_emit_push_rax(nc)
+            native_v2_resolve_handle_to_object_base_or_zero_into(nc)
+            nc_emit_load_rax_mem_rax_disp32(nc, native_v2_object_header_size())
+            nc_emit_pop_rdi(nc)
+            var regs: [i64; 6] = [7, 6, 2, 1, 8, 9]
+            var j: i64 = 0
+            while j < argc && j < 5 {
+                if !nc_core_load_call_arg_into(nc, func, i, j, regs[(j + 1) as usize]) { return false }
+                j = j + 1
+            }
+            nc_emit_call_rax(nc)
+            let env_cleanup = nc_core_stack_call_cleanup_bytes(argc, 5)
+            if env_cleanup > 0 { nc_emit_add_rsp_imm32(nc, env_cleanup) }
+            nc_emit_jmp_rel32(nc)
+            let done_patch = (*nc).code.len - 4
+            nc_patch_u32_le(nc, plain_patch, (*nc).code.len - plain_patch - 4)
             if !nc_core_push_call_stack_args(nc, func, i, argc) { return false }
-            if argc > 0 {
-                if !nc_core_load_call_arg_into(nc, func, i, 0, 7) { return false }
-            }
-            if argc > 1 {
-                if !nc_core_load_call_arg_into(nc, func, i, 1, 6) { return false }
-            }
-            if argc > 2 {
-                if !nc_core_load_call_arg_into(nc, func, i, 2, 2) { return false }
-            }
-            if argc > 3 {
-                if !nc_core_load_call_arg_into(nc, func, i, 3, 1) { return false }
-            }
-            if argc > 4 {
-                if !nc_core_load_call_arg_into(nc, func, i, 4, 8) { return false }
-            }
-            if argc > 5 {
-                if !nc_core_load_call_arg_into(nc, func, i, 5, 9) { return false }
+            j = 0
+            while j < argc && j < 6 {
+                if !nc_core_load_call_arg_into(nc, func, i, j, regs[j as usize]) { return false }
+                j = j + 1
             }
             nc_core_load_temp_to_rax(nc, fnref_reg)
             nc_emit_call_rax(nc)
             let cleanup_bytes = nc_core_stack_call_cleanup_bytes(argc, 6)
-            if cleanup_bytes > 0 {
-                nc_emit_add_rsp_imm32(nc, cleanup_bytes)
-            }
+            if cleanup_bytes > 0 { nc_emit_add_rsp_imm32(nc, cleanup_bytes) }
+            nc_patch_u32_le(nc, done_patch, (*nc).code.len - done_patch - 4)
             if IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize] >= 0 {
                 nc_core_store_rax_to_temp(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
                 if IR_A_IMM_FLAGS[(ir_region_slot_r((*func).region, (i))) as usize] == IR_FLOAT_REG_MARKER_FLAG {
@@ -14824,7 +15174,12 @@ fn native_v2_emit_sret_witness_make_into(nc: &! NativeCompiler) -> bool with Mut
     true
 }
 
-pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: bool) -> i32 with IO, Mut, Panic, Div, Alloc {
+// inject_reloc_kind != 0 adds one relocation of that kind before
+// apply_relocations_into runs. It is the test seam for the relocation refusal:
+// no emitter produces an unknown kind, so without it no route can be driven into
+// the refusal (scripts/ci/native_reloc_sret_refusal_check.sh, via
+// --native-v2-emit-sret-unknown-reloc). Production passes 0.
+fn native_v2_sret_witness_to_file_impl(output_path: string, plain_call: bool, inject_reloc_kind: i64) -> i32 with IO, Mut, Panic, Div, Alloc {
     var nc = compiler_new()
     compile_module_streaming_begin_count_into(&! nc, 2)
 
@@ -14841,6 +15196,9 @@ pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: b
     let reloc_rodata_off = align_page(text_file_offset + nc.code.len)
     let reloc_eff_rodata = if nc.flat_rodata_len > 0 { nc.flat_rodata_len } else { nc.rodata.len }
     let reloc_data_off = align_page(reloc_rodata_off + reloc_eff_rodata)
+    if inject_reloc_kind != 0 {
+        nc_add_flat_reloc(&! nc, 1, inject_reloc_kind, 0, 0)
+    }
     apply_relocations_into(&! nc, reloc_rodata_off, reloc_data_off)
     native_v2_write_min_elf64_to_file(output_path, &! nc, nc.entry_offset, nc_elf_base_addr())
 }
@@ -14918,6 +15276,14 @@ pub fn compile_native_v2_reloc_shape_witness_to_file(output_path: string, shape:
     let reloc_data_off = align_page(reloc_rodata_off + reloc_eff_rodata)
     apply_relocations_into(&! nc, reloc_rodata_off, reloc_data_off)
     native_v2_write_min_elf64_to_file(output_path, &! nc, nc.entry_offset, nc_elf_base_addr())
+}
+
+pub fn compile_native_v2_sret_witness_to_file(output_path: string, plain_call: bool) -> i32 with IO, Mut, Panic, Div, Alloc {
+    native_v2_sret_witness_to_file_impl(output_path, plain_call, 0)
+}
+
+pub fn compile_native_v2_sret_witness_inject_reloc_kind_to_file(output_path: string, inject_reloc_kind: i64) -> i32 with IO, Mut, Panic, Div, Alloc {
+    native_v2_sret_witness_to_file_impl(output_path, false, inject_reloc_kind)
 }
 
 // Map MachineOperand to a scheduler register ID for dependency tracking.
@@ -15002,6 +15368,7 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_array_concat(func.name) { (*nc) = emit_builtin_array_concat((*nc)); return }
         if name_is_read_file(func.name) { (*nc) = emit_builtin_read_file((*nc)); return }
         if name_is_write_file(func.name) { (*nc) = emit_builtin_write_file((*nc)); return }
+        if name_is_append_file(func.name) { (*nc) = emit_builtin_append_file((*nc)); return }
         if name_is_file_size(func.name) { (*nc) = emit_builtin_file_size((*nc)); return }
         if name_is_sqrt(func.name) { (*nc) = emit_builtin_sqrt((*nc)); return }
         if name_is_f64_to_bits(func.name) { (*nc) = emit_builtin_f64_bits_identity((*nc)); return }
@@ -15030,8 +15397,8 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_write_i64(func.name) { emit_builtin_write_offset64_into(nc); return }
         if name_is_read_f64(func.name) { emit_builtin_read_offset64_into(nc); return }
         if name_is_write_f64(func.name) { emit_builtin_write_offset64_into(nc); return }
-        if name_is_acknowledge(func.name) { (*nc) = emit_builtin_knowledge_value((*nc)); return }
-        if name_is_require_confidence(func.name) { (*nc) = emit_builtin_knowledge_value((*nc)); return }
+        if name_is_acknowledge(func.name) { (*nc) = emit_builtin_knowledge_value((*nc), false); return }
+        if name_is_require_confidence(func.name) { (*nc) = emit_builtin_knowledge_value((*nc), true); return }
         if native_v2_try_emit_dynlink_stub_into(nc, func.name) { return }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(nc)
@@ -15132,6 +15499,7 @@ fn compile_module_v2(nc: NativeCompiler, module: &IrModule) -> (NativeCompiler, 
 }
 
 pub fn compile_module_v2_mut(nc: &! NativeCompiler, module: &IrModule) -> string with Mut, Panic, Div, Alloc {
+    nc_collect_slice_metadata(module)
     (*nc).fn_count = module.fn_count
     (*nc).runtime_context_slot_offset = 0
     let runtime_slot_size = runtime_context_global_slot_size()
@@ -17789,22 +18157,11 @@ fn native_v2_file_emit_phdr(pos: i64, p_type: i64, flags: i64, offset: i64, vadd
 }
 
 fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler, entry_offset: i64, base_addr: i64) -> i32 with IO, Mut, Panic, Div {
-    // Common writer: refuse unpatched relocation sites here too, so a caller
-    // that goes straight from apply_relocations_into to this writer (the sret
-    // witness route) cannot emit them. compile_native_v2_preview_to_file
-    // already refused with the same rc before reaching this point.
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if (*nc).reloc_overflow {
-        print("Error: native relocation table overflow -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
+    // Common writer: every caller reaches it with an image patched by
+    // apply_relocations_into, so refuse unpatched relocation sites here, before
+    // the first byte is written (native_reloc_refuse_if_invalid, native/frame.sio).
+    let reloc_rc = native_reloc_refuse_if_invalid(nc)
+    if reloc_rc != 0 { return reloc_rc }
     let unpatched_rc = native_v2_reloc_unpatched_refusal(nc)
     if unpatched_rc != 0 { return unpatched_rc }
     let text_offset: i64 = 4096
@@ -18451,22 +18808,11 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
     // unpatched call/rodata sites. Distinct rc from the code-buffer overflow
     // above so callers can tell the two tiers apart. reloc_overflow_count_attempted
     // is a true count (see frame.sio), not an estimate.
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if nc.reloc_overflow {
-        print("Error: native relocation table overflow -- relocs_needed=")
-        print_int(nc.reloc_overflow_count_attempted)
-        print(" capacity=")
-        print_int(nc_flat_reloc_capacity())
-        print(" (raise nc_flat_reloc_capacity)\n")
-        return 20
-    }
+    // Unknown relocation kind or overflowed flat table: the single refusal
+    // point (native/frame.sio). Called here, not only inside the writer, so
+    // rc 20 keeps its place in this route's order (after 19, before 21..23).
+    let preview_reloc_rc = native_reloc_refuse_if_invalid(&nc)
+    if preview_reloc_rc != 0 { return preview_reloc_rc }
     // The OTHER relocation table. nc_add_flat_reloc guards the flat table above;
     // reloc.sio's RelocationTable is a separate structure with its own four add_*
     // functions, and until 2026-08-23 they dropped silently past 256 against a
@@ -18869,18 +19215,8 @@ fn compile_native_finalize_and_write_ref(nc: &! NativeCompiler, base_addr: i64, 
         print("Error: native code buffer overflow (raise nc_code_capacity_bytes)\n")
         return 19
     }
-    if NC_RELOC_UNKNOWN_KIND_COUNT > 0 {
-        print("Error: native relocation of unknown kind ")
-        print_int(NC_RELOC_UNKNOWN_KIND_FIRST)
-        print(" at ")
-        print_int(NC_RELOC_UNKNOWN_KIND_COUNT)
-        print(" site(s) -- refusing to emit an ELF with unpatched sites\n")
-        return 20
-    }
-    if (*nc).reloc_overflow {
-        print("Error: native relocation table overflow (raise nc_flat_reloc_capacity)\n")
-        return 20
-    }
+    let legacy_reloc_rc = native_reloc_refuse_if_invalid(nc)
+    if legacy_reloc_rc != 0 { return legacy_reloc_rc }
     if (*nc).label_overflow {
         print("Error: native label table overflow in fn #")
         print_int(NC_V2_LABEL_OVERFLOW_FN)

@@ -106,6 +106,7 @@ def fail(code: int, msg: str) -> None:
     sys.exit(code)
 
 
+
 def check_schema(header: list[str]) -> None:
     if header != SCHEMA_COLUMNS:
         diff_missing = set(SCHEMA_COLUMNS) - set(header)
@@ -132,8 +133,7 @@ def check_ranges(rows: Iterable[dict[str, str]]) -> list[dict[str, str]]:
     materialised = []
     for row_idx, row in enumerate(rows):
         if row.get("sex") not in ("M", "F"):
-            fail(2, f"row {row_idx}: sex must be 'M' or 'F', got "
-                    f"{row.get('sex')!r}")
+            fail(2, f"row {row_idx}: sex must be 'M' or 'F'")
         for bound in RANGE_BOUNDS:
             value = parse_value(bound.name, row[bound.name],
                                 bound.integer)
@@ -200,8 +200,7 @@ def check_uniqueness(rows: list[dict[str, str]]) -> None:
     counts = Counter(ids)
     duplicates = [pid for pid, n in counts.items() if n > 1]
     if duplicates:
-        fail(1, f"duplicate patient_ids: {duplicates[:5]}"
-                f"{'...' if len(duplicates) > 5 else ''}")
+        fail(1, f"duplicate patient_id count={len(duplicates)}")
 
 
 def main() -> None:

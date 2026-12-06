@@ -23,7 +23,7 @@ export function bareFunctionTypes(source) {
           // the next parameter's annotation after a top-level comma.
           if (c === ')' || c === ',' || c === '=' || c === '{') break;
           const tail = line.slice(i);
-          if (/^with\s+[A-Za-z]/.test(tail) &&
+          if (/^with\s+(?:[A-Za-z]|\(\s*\))/.test(tail) &&
               (i === 0 || !/[A-Za-z0-9_]/.test(line[i - 1]))) {
             ownsEffects = true;
             break;

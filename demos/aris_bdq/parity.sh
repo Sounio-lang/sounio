@@ -11,7 +11,11 @@ trap 'rm -rf "$work"' EXIT
 g++ -std=c++23 -O3 -o "$work/bdq" "$here/ref/bdq.cpp"
 "$work/bdq" parity > "$work/oracle.txt"
 
-(cd "$root" && ./bin/souc run demos/aris_bdq/bdq_lung.sio) > "$work/sounio.log" 2>&1
+(cd "$root" && ./bin/souc run demos/aris_bdq/bdq_lung.sio) > "$work/sounio.log" 2>&1 || {
+  rc=$?
+  cat "$work/sounio.log" >&2
+  exit "$rc"
+}
 grep -E '^(BDQ|GUM)\|' "$work/sounio.log" | grep -v ledger > "$work/sounio.txt"
 grep -q '^BDQ_LUNG_LEDGERS_PASS$' "$work/sounio.log" || { echo "FAIL: Sounio ledgers"; exit 1; }
 

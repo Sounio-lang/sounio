@@ -5,7 +5,7 @@
 
 use parser::ast::*
 use lexer::token::*
-use parser::parser::{parser_peek, parser_at_eof, pt_read_kind, pt_read_start, pt_read_end, parser_peek_ahead, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box}
+use parser::parser::{parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_start, pt_read_end, parser_peek_ahead, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box}
 use parser::exprs::{parse_expr_entry}
 
 fn type_path_structural_count(list: &StringList, remaining: i64) -> i64 with Mut {
@@ -133,6 +133,7 @@ impl Parser {
                 inner: Some(Box::new(inner_ty)),
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             }
@@ -161,6 +162,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -175,6 +177,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -189,6 +192,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -260,7 +264,7 @@ impl Parser {
             self.parse_generic_wrapper_type(TypeExprKind::TypeAdmissible)
         } else if k == TokenKind::Deferred {
             self.parse_generic_wrapper_type(TypeExprKind::TypeDeferred)
-        } else if k == TokenKind::Chan {
+        } else if k == TokenKind::Chan || (parser_at_kw(self, TokenKind::Chan) && parser_peek_ahead(self, 1) == TokenKind::Ident) {
             self.parse_chan_type()
         // Sprint 27: Annotation syntax for epistemic types
         } else if k == TokenKind::DiffPrivate {
@@ -315,6 +319,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -355,6 +360,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -376,6 +382,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -392,6 +399,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             }
@@ -430,6 +438,7 @@ impl Parser {
                         inner: Some(Box::new(rhs_ty)),
                         array_size: None,
                         effects: None,
+                        checked_float_payload: false,
                         knowledge_info: None,
                         refinement_info: None,
                     }
@@ -515,6 +524,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -672,6 +682,7 @@ impl Parser {
                     inner: None,
                     array_size: None,
                     effects: None,
+                    checked_float_payload: false,
                     knowledge_info: None,
                     refinement_info: None,
                 }
@@ -743,6 +754,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -767,6 +779,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -923,6 +936,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: Some(Box::new(info)),
         })
@@ -942,7 +956,7 @@ impl Parser {
         if parser_peek(p) == TokenKind::Semi {
             p = p.advance()
             p = parse_expr_entry(p)
-            size_expr = Some(parser_take_expr_box())
+            size_expr = Some(ast_fold_array_len_expr(parser_take_expr_box()))
         }
         p = p.expect(TokenKind::RBracket)
         let span = p.span_from(start)
@@ -954,6 +968,7 @@ impl Parser {
             inner: Some(Box::new(elem_ty)),
             array_size: size_expr,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -979,6 +994,7 @@ impl Parser {
                 inner: None,
                 array_size: None,
                 effects: None,
+                checked_float_payload: false,
                 knowledge_info: None,
                 refinement_info: None,
             })
@@ -1011,6 +1027,7 @@ impl Parser {
                     inner: None,
                     array_size: None,
                     effects: None,
+                    checked_float_payload: false,
                     knowledge_info: None,
                     refinement_info: None,
                 })
@@ -1064,12 +1081,36 @@ impl Parser {
             has_ret = true
         }
 
-        // Parse effects
+        // Parse effects (ADR-020 D-15: `with ()` spells the explicit empty row)
         var effs: Option<Box<EffectList>> = None
         if parser_peek(p) == TokenKind::With {
-            let pair2 = p.parse_effect_list()
-            p = pair2.0
-            effs = Some(Box::new(pair2.1))
+            var p_with: Parser = p
+            p_with = p_with.advance()
+            if parser_peek(p_with) == TokenKind::LParen {
+                p = p_with.advance()
+                if parser_peek(p) == TokenKind::RParen {
+                    p = p.advance()
+                } else {
+                    p = p.expect(TokenKind::RParen)
+                    var paren_depth: i64 = 1
+                    while paren_depth > 0
+                        && !parser_at_eof(p)
+                        && parser_peek(p) != TokenKind::LBrace
+                        && parser_peek(p) != TokenKind::Semi {
+                        let rk = parser_peek(p)
+                        p = p.advance()
+                        if rk == TokenKind::LParen {
+                            paren_depth = paren_depth + 1
+                        } else if rk == TokenKind::RParen {
+                            paren_depth = paren_depth - 1
+                        }
+                    }
+                }
+            } else {
+                let pair2 = p.parse_effect_list()
+                p = pair2.0
+                effs = Some(Box::new(pair2.1))
+            }
         }
 
         let span = p.span_from(start)
@@ -1081,6 +1122,7 @@ impl Parser {
             inner: if has_ret { Some(Box::new(ret_ty)) } else { None },
             array_size: None,
             effects: effs,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1541,6 +1583,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: Some(Box::new(info)),
             refinement_info: None,
         })
@@ -1567,6 +1610,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1603,6 +1647,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1627,6 +1672,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1651,6 +1697,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1675,6 +1722,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1699,6 +1747,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1723,6 +1772,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1747,6 +1797,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1824,6 +1875,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: Some(Box::new(info)),
             refinement_info: None,
         })
@@ -1853,6 +1905,7 @@ impl Parser {
             inner: None,
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1895,6 +1948,7 @@ impl Parser {
             inner: Some(Box::new(inner_ty)),
             array_size: None,
             effects: None,
+            checked_float_payload: false,
             knowledge_info: None,
             refinement_info: None,
         })
@@ -1918,6 +1972,7 @@ fn unit_chain_node(is_div: bool, lhs: TypeExpr, rhs: TypeExpr, span: Span) -> Ty
         inner: Some(Box::new(rhs)),
         array_size: None,
         effects: None,
+        checked_float_payload: false,
         knowledge_info: None,
         refinement_info: None,
     }
