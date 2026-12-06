@@ -45,9 +45,10 @@ patterns = [
 for pat in patterns:
     for path in sorted(root.glob(pat)):
         text = path.read_text(encoding="utf-8", errors="replace")
-        if not re.search(r"//@\s*known-failure", text):
-            continue
-        if not re.search(r"//@\s*requires:\s*madaros\b", text):
+        scoped = re.search(r"//@\s*known-failure-madaros:", text)
+        unscoped = re.search(r"//@\s*known-failure(?:\s*:|\s*$)", text, re.M)
+        requires_madaros = re.search(r"//@\s*requires:\s*madaros\b", text)
+        if not (scoped or (unscoped and requires_madaros)):
             continue
         print(path.relative_to(root))
 PY

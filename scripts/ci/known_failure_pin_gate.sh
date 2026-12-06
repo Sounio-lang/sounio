@@ -82,6 +82,10 @@ selftest() {
   # lines and exits with its `// stub-rc:` (default 0).
   cat > "$tmp/souc" <<'STUB'
 #!/usr/bin/env bash
+if [[ "${1:-}" == info ]]; then
+  printf 'raw_mode: %s\n' "${PIN_STUB_MODE:-unknown}"
+  exit 0
+fi
 f="$2"
 rc=0
 while IFS= read -r l; do
@@ -235,13 +239,36 @@ STUB
     return 1
   fi
 
+  # An engine-specific annotation runs the fixture on both compilers. Only
+  # the named engine may turn its pinned failure into XFAIL or its pass into XPAS.
+  local kf_lean='//@ known-failure-lean_single: selftest' scope
+  mk scoped_bad 1 'expected refusal' "$RP" "$kf_lean" '//@ xfail-expect: expected refusal'
+  mk scoped_pass 0 SELFTEST_PASS "$RP" "$kf_lean" '//@ xfail-expect: expected refusal' "$EC"
+  printf '%s\n' "$tmp/scoped_bad.sio" "$tmp/scoped_pass.sio" > "$tmp/scoped-list"
+  for mode in legacy modular unknown; do
+    junit="$tmp/junit-scoped-$mode.xml"
+    PIN_STUB_MODE="$mode" SOUNIO_TEST_SOUC_BIN="$tmp/souc" SOUNIO_TEST_JUNIT_FILE="$junit" \
+      SOUNIO_TEST_KNOWN_FAILURES_FILE=/dev/null bash "$HARNESS" --test-list "$tmp/scoped-list" \
+      --format junit >"$tmp/log-scoped-$mode" 2>&1 || true
+    case "$mode" in
+      legacy) scope="xfail xpas" ;;
+      modular) scope="fail pass" ;;
+      unknown) scope="fail fail" ;;
+    esac
+    got="$(status_of "$junit" scoped_bad) $(status_of "$junit" scoped_pass)"
+    if [[ "$got" != "$scope" ]]; then
+      echo "selftest FAILED ($mode scoped known failures): got '$got', expected '$scope'" >&2
+      return 1
+    fi
+  done
+
   # The ratchet's header reader must stop where the harness stops.
   printf '//@ run-pass\n//\n//@ known-failure: late\nfn main() {}\n' > "$tmp/late.sio"
   if header_lines "$tmp/late.sio" | grep -q 'known-failure'; then
     echo "selftest FAILED: header reader read past a bare // line" >&2
     return 1
   fi
-  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, header rule)"
+  echo "known_failure_pin_gate: selftest OK (16 harness cases x 2 modes, 7 manifest-pin cases, 6 engine-scoped cases, header rule)"
 }
 
 selftest

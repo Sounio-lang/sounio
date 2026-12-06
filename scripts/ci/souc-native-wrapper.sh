@@ -231,7 +231,11 @@ case "${1:-}" in
     fi
     if [[ "$RAW_MODE" == "modular" ]]; then
       set +e
-      "$RAW_SOUC" --check "$1"
+      if [[ -n "${SOUNIO_TEST_TARGET:-}" ]]; then
+        "$RAW_SOUC" --check "$1" --target "$SOUNIO_TEST_TARGET"
+      else
+        "$RAW_SOUC" --check "$1"
+      fi
       rc=$?
       set -e
       exit "$rc"
