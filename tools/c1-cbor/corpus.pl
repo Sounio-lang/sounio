@@ -174,3 +174,19 @@ for my $case (
     ['unordered','a2f500f400','-'], ['trailing','f4f5','-'],
     ['opaque','44f7f8ffff','='], ['undefined-in-map','a1f4f7','-']
 ) { generated("amended-$case->[0]", 'decode', $case->[2], $case->[1]); }
+
+# A2. Include the four original disagreements and test keys, values, and
+# deeper containers. Byte strings remain opaque even when they contain d2.
+for my $case (
+    ['array',              '81d200',       '-'],
+    ['map-value',          'a100d200',     '-'],
+    ['tag-in-tag',         'd2d200',       '-'],
+    ['tag-array',          'd281d200',     '-'],
+    ['map-key',            'a1d200f6',     '-'],
+    ['map-value-array',    'a10081d2f5',   '-'],
+    ['tag-map-value',      'd2a100d2f6',   '-'],
+    ['later-array-item',   '8200d280',     '-'],
+    ['root-tag-map',       'd2a100f6',     '='],
+    ['root-tag-bytes',     'd242d200',     '='],
+    ['map-opaque-value',   'a10042d200',   '=']
+) { generated("a2-$case->[0]", 'decode', $case->[2], $case->[1]); }

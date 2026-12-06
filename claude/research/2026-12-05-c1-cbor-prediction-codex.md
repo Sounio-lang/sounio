@@ -30,3 +30,12 @@ on every verdict and every output byte over the same corpus (xorshift32 seed
 0xc1cb0526), extended with accepted false, true and null and refused undefined,
 additional simple values and floats. Existing test inputs and their order
 will be preserved; strict-mode expectations will follow the amended rule.
+
+## A2 founder decision · 2026-12-06
+
+P1b″ (P1b''). Recorded before changing either decoder. With tag 18 accepted
+only at the root, all four implementations will agree on the verdict and every
+re-encoded byte for all 2,056 distinct pre-A2 union inputs, all 444 protocol
+vector occurrences and all 31 Sig_structure encodings. All four will refuse
+81d200, a100d200, d2d200 and d281d200. Additional nested-tag variants will
+be tested separately from the frozen denominator.

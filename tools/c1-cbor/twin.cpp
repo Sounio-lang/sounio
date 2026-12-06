@@ -79,7 +79,7 @@ std::vector<Item> parse(View wire) {
             if (kind == 3 && !text_ok(wire.subspan(pos, arg))) throw Refused{};
             pos += arg;
         }
-        if (kind == 6 && arg != 18) throw Refused{};
+        if (kind == 6 && (begin != 0 || arg != 18)) throw Refused{};
         tree.push_back({kind, arg, begin, body, pos, tree.size() + 1});
     }
 

@@ -1,5 +1,7 @@
 # C1 canonical CBOR receipt · founder amendment · 2026-12-05
 
+**Latest result, 2026-12-06.** A2 resolved all four cross-provider disagreements. See [A2 results](#a2-results). Earlier sections record the pre-A2 runs.
+
 **P1′ and P1b′ held.** The default strict Sounio decoder and its independent C++23 twin each reproduced all 26 declared canonical vectors byte for byte. Both agreed on all 1,777 verdicts and every output byte. Each accepted 988 cases and refused 789 with empty stdout.
 
 | Evidence | Pre-amendment job 34285 | Amended job 34317 |
@@ -226,3 +228,49 @@ The client extracted Codex `abb6af9b0b16f190cc655945a9a43c89b3af7b04` and AGY `1
 Both prior manifests verified. Re-extracting the Codex corpus and AGY vector TSV gave byte-identical files to the original lane outputs. One Slurm job, 34764, ran the comparison on node-local XFS scratch on `dl380-dl380-proxmox`, partition `cpu-hpc`, QOS `normal`, with both prescribed node exclusions. It completed in 20 seconds, exit 0. That exit records completion of the comparison, including the four disagreements.
 
 The new CephFS evidence is under `/var/lib/cephfs-slurm/training/claude/c1-codex/cross-check/`. Its `SHA256SUMS` has SHA-256 `42f7e0c44f8fdce868df5757ef94de847794854a642ad9256169df884ceb5b33`. It covers the pre-run prediction, compiled stage, input manifest, job script, logs, vector inventory, per-occurrence results, anomaly log and summary. The stored stage and the [comparison harness](../../tools/c1-cbor/cross-check.pl) reproduce the test. The per-case results SHA-256 is `1bdedc63bd66ddfe1e7a08d3ad982cb5ac7bb9c473abca529a9a6c666178a76f`. The anomaly log SHA-256 is `939eed742ceb7482c47d3369dca1ad84e6601b6914f545ce57e222ce2445f748`.
+
+## A2 results
+
+**P1b″ held.** Slurm job 34804 found unanimous verdicts and identical bytes on every acceptance across all 2,056 distinct inputs from job 34764. All four implementations refused each previously disputed input. The 11 added Codex rows brought the distinct union to 2,063. The entire expanded union passed.
+
+| Cohort | Cases | Accepted by all four, byte-exact | Refused by all four | Disagreements |
+|---|---:|---:|---:|---:|
+| Frozen pre-A2 strict union | 2,056 | 892 | 1,164 | 0 |
+| Expanded strict union | 2,063 | 895 | 1,168 | 0 |
+| Official protocol field occurrences | 444 | 444 | 0 | 0 |
+| Native Sig_structure triples | 31 | 31 | 0 | 0 |
+
+The 444 vector occurrences are included in the strict union. The final row compares the encoder operation separately. Each strict occurrence was rerun in a fresh process for each executable. The corpus retained the first 1,777 Codex rows byte for byte. All pre-A2 inputs, identifiers and AGY outcomes matched the prior per-case results. Exactly four pre-A2 occurrences changed verdict in the Codex instruments.
+
+| Pre-A2 AGY ID | Complete input hex | Pre-A2 Codex / AGY | A2, all four |
+|---|---|---|---|
+| c387 | `81d200` | Accept / refuse | Refuse |
+| c388 | `a100d200` | Accept / refuse | Refuse |
+| c389 | `d2d200` | Accept / refuse | Refuse |
+| c390 | `d281d200` | Accept / refuse | Refuse |
+
+The Sounio decoder checks container depth when it encounters a tag. The C++23 twin checks the token's starting offset. Tag 18 must start the top-level item. The corpus now includes the four witnesses plus nested map keys, an array inside a map value, a map value inside a root tag, and a later array element. Positive controls exercised a root tag around a map, a root tag around a byte string containing `d200`, and an untagged map with the same opaque bytes. All four builds passed all 11 expectations. No new anomaly, crash or timeout occurred.
+
+### Build, execution and artifacts
+
+The prediction was written to the prediction file and copied to `a2/prediction-before-code.md` before the decoder edits. Its SHA-256 is `3b6451be24b6cf9c77336a4cf504e589c27bc130fc894a004e90b52e65a70cfd`. Codex code started at `4b0b24a3e2543dea89a82d17bc42c5b0a52bb3bc`. Both original Codex executables were observed accepting the four witnesses before the fix. The AGY executables came from the hash-verified stage of job 34764, from commit `1ab32877fcf1a1fe8150de4653f329685043f1c4`.
+
+Codex Sounio was checked and compiled with `SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile tools/c1-cbor/cbor.sio -o OUT` after a separate `./bin/souc check`. Both logs report `Madaros v0.80.0 -- the Sounio self-hosted compiler`. The Codex C++23 build used `g++ -std=c++23 -O2 -static -Wall -Wextra -Wpedantic -Werror`. The four-way harness, four executables, before/after corpus inputs and baseline per-case results are in the A2 stage.
+
+| Executed instrument | SHA-256 |
+|---|---|
+| Codex Sounio | `16f653af7040d1f7c19d64cf26e86b18925e128633a893e13a54b08ff493e7a1` |
+| Codex C++23 | `668f56dfcb2b29ec2b149204562e7f47828cb71ac5993ac45fe4aa78a1a38f99` |
+| AGY Sounio | `17ef7a365694b80d0bbcbb03f6b4f1c6266e1b42622b2d0ccea89883e85d7bb8` |
+| AGY C++23 | `6337882dcbd2d3fe18b11d95af5b27b4c359cd00ffff34dc1ee8a72b88e95b0d` |
+
+The single A2 submission was `/usr/local/bin/sbatch --parsable /var/lib/cephfs-slurm/training/claude/c1-codex/a2/run.sbatch`. Job 34804 used the `cpu-hpc` partition, normal QOS and node-local scratch on `dl380-dl380-proxmox`, with both prescribed node exclusions. It completed in 24 seconds, exit 0. In that allocation the four-way harness ran 2,895 strict occurrences and 31 native encoder cases per executable. The same job ran all 1,788 Codex corpus rows in their original CLI modes on both Codex builds, with 991 accepted, 797 refused and zero expectation failures. Both existing bridge signatures verified in a separate client replay, and both payload mutations failed verification. **signatures_created=0**.
+
+The A2 corpus SHA-256 is `ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca594398482fdf2a`. The A2 evidence directory is `/var/lib/cephfs-slurm/training/claude/c1-codex/a2/`. Its 22-entry `SHA256SUMS` has SHA-256 `4be364e861a7a07bc6bcf81bf6bfc17776d077c322b6801b05ed913ae4d6467b`. The per-case `run-34804/results.tsv` hash is `bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`. The prior receipt, original four anomaly rows, artifacts and manifests are preserved together under `pre-a2/`. Both generations can be verified from the output root.
+
+```sh
+sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256
+(cd a2 && sha256sum -c SHA256SUMS)
+(cd pre-a2 && sha256sum -c RECEIPT.sha256 && sha256sum -c ARTIFACTS.sha256)
+(cd pre-a2/cross-check && sha256sum -c SHA256SUMS)
+```

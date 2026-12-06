@@ -6,7 +6,7 @@ usage exits 64. I/O errors exit 74.
 
 | Invocation | Input and result |
 |---|---|
-| No arguments | Round-trip one canonical unsigned/negative integer, byte/text string, array, map, tag 18, false, true or null. Text must be valid UTF-8. Compare entire encoded map keys lexicographically as unsigned bytes. |
+| No arguments | Round-trip one canonical unsigned/negative integer, byte/text string, array, map, tag 18, false, true or null. Tag 18 is allowed only at the root of the item. Text must be valid UTF-8. Compare entire encoded map keys lexicographically as unsigned bytes. |
 | `sign1` | Round-trip the CDDL envelope and validate its embedded protected map, empty unprotected map, carried payload and 64-byte signature field. The payload and signature bytes are opaque. |
 | `sig` | Read a canonical array of three byte strings containing protected bytes, external AAD and payload. Emit the canonical four-element COSE Sig_structure. |
 | `archive` | Compatibility alias for the default strict decoder. |
