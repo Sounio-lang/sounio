@@ -1,15 +1,119 @@
 module linker::ffi_library
 
+use parser::ast::{Name, empty_name, name_eq, make_name}
+
 // The built-in Linux FFI library IDs are contiguous from 1.
 // An empty result denotes an unregistered ID.
-pub fn ffi_library_soname(lib_id: i64) -> string {
-    if lib_id == 1 { return "libkl14b_probe.so" }
-    if lib_id == 2 { return "libkl14c_probe.so" }
-    if lib_id == 3 { return "libkl14d_a.so" }
-    if lib_id == 4 { return "libkl14d_b.so" }
-    if lib_id == 5 { return "libzstd.so.1" }
-    if lib_id == 6 { return "libdl.so.2" }
-    if lib_id == 7 { return "libkl14d_align.so" }
-    if lib_id == 8 { return "libm.so.6" }
-    ""
+pub fn ffi_library_soname(lib_id: i64) -> Name with Mut, Panic, Div {
+    if lib_id == 1 { return make_name("libkl14b_probe.so") }
+    if lib_id == 2 { return make_name("libkl14c_probe.so") }
+    if lib_id == 3 { return make_name("libkl14d_a.so") }
+    if lib_id == 4 { return make_name("libkl14d_b.so") }
+    if lib_id == 5 { return make_name("libzstd.so.1") }
+    if lib_id == 6 { return make_name("libdl.so.2") }
+    if lib_id == 7 { return make_name("libkl14d_align.so") }
+    if lib_id == 8 { return make_name("libm.so.6") }
+    if lib_id < 9 || lib_id >= FFI_NEXT_LIBRARY { return empty_name() }
+    var soname = empty_name()
+    soname.len = FFI_LIBRARY_LEN[lib_id as usize]
+    var i: i64 = 0
+    while i < soname.len {
+        soname.buf[i as usize] = FFI_LIBRARY_BYTES[(lib_id * 384 + i) as usize]
+        i = i + 1
+    }
+    soname
+}
+
+// Library and binding IDs are scoped to the invoking compiler process.
+// Legacy implicit bindings retain IDs 1..8; explicit sonames use 9..63.
+var FFI_NEXT_LIBRARY: i64 = 9
+var FFI_LIBRARY_BYTES: [i8; 24576] = [0; 24576]
+var FFI_LIBRARY_LEN: [i64; 64] = [0; 64]
+var FFI_NEXT_BINDING: i64 = 1
+var FFI_BINDING_BYTES: [i8; 24576] = [0; 24576]
+var FFI_BINDING_LEN: [i64; 64] = [0; 64]
+var FFI_BINDING_LIB: [i64; 64] = [0; 64]
+var FFI_BINDING_SIGNATURE: [i64; 64] = [0; 64]
+var FFI_BINDING_ABI: [i64; 64] = [0; 64]
+
+pub fn ffi_declared_bindings_present() -> bool { FFI_NEXT_BINDING > 1 }
+
+pub fn ffi_reset_declared_libraries() with Mut {
+    FFI_NEXT_LIBRARY = 9
+    FFI_NEXT_BINDING = 1
+}
+
+pub fn ffi_library_register(soname: Name) -> i64 with Mut, Panic, Div {
+    var lib: i64 = 1
+    while lib < FFI_NEXT_LIBRARY {
+        if name_eq(soname, ffi_library_soname(lib)) { return lib }
+        lib = lib + 1
+    }
+    if lib >= 64 { return 0 }
+    FFI_LIBRARY_LEN[lib as usize] = soname.len
+    var i: i64 = 0
+    while i < soname.len {
+        FFI_LIBRARY_BYTES[(lib * 384 + i) as usize] = soname.buf[i as usize]
+        i = i + 1
+    }
+    FFI_NEXT_LIBRARY = lib + 1
+    lib
+}
+
+pub fn ffi_binding_library(id: i64) -> i64 with Panic {
+    if id <= 0 || id >= FFI_NEXT_BINDING { return 0 }
+    FFI_BINDING_LIB[id as usize]
+}
+
+pub fn ffi_binding_abi(id: i64) -> i64 with Panic {
+    if id <= 0 || id >= FFI_NEXT_BINDING { return 0 }
+    FFI_BINDING_ABI[id as usize]
+}
+
+pub fn ffi_binding_name(id: i64) -> Name with Mut, Panic, Div {
+    var out = empty_name()
+    if id <= 0 || id >= FFI_NEXT_BINDING { return out }
+    out.len = FFI_BINDING_LEN[id as usize]
+    var i: i64 = 0
+    while i < out.len {
+        out.buf[i as usize] = FFI_BINDING_BYTES[(id * 384 + i) as usize]
+        i = i + 1
+    }
+    out
+}
+
+// Re-parsing an identical external signature is harmless. A single ELF
+// dynamic symbol cannot represent two libraries or incompatible declarations.
+pub fn ffi_binding_register(symbol: Name, lib: i64, signature: i64, abi: i64) -> i64 with Mut, Panic, Div {
+    var id: i64 = 1
+    while id < FFI_NEXT_BINDING {
+        if name_eq(ffi_binding_name(id), symbol) {
+            if FFI_BINDING_LIB[id as usize] == lib && FFI_BINDING_SIGNATURE[id as usize] == signature { return id }
+            return 0 - 1
+        }
+        id = id + 1
+    }
+    if id >= 64 || symbol.len <= 0 || symbol.len > 384 { return 0 }
+    var i: i64 = 0
+    while i < symbol.len {
+        FFI_BINDING_BYTES[(id * 384 + i) as usize] = symbol.buf[i as usize]
+        i = i + 1
+    }
+    FFI_BINDING_LEN[id as usize] = symbol.len
+    FFI_BINDING_LIB[id as usize] = lib
+    FFI_BINDING_SIGNATURE[id as usize] = signature
+    FFI_BINDING_ABI[id as usize] = abi
+    FFI_NEXT_BINDING = id + 1
+    id
+}
+
+// Every bound C name is global under the supported ELF ABI. The checker
+// also uses this lookup to refuse another source declaration with that name.
+pub fn ffi_binding_find(symbol: Name) -> i64 with Mut, Panic, Div {
+    var id: i64 = 1
+    while id < FFI_NEXT_BINDING {
+        if name_eq(ffi_binding_name(id), symbol) { return id }
+        id = id + 1
+    }
+    0
 }

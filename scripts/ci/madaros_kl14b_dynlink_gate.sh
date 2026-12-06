@@ -70,8 +70,7 @@ if [[ $rc -ne 0 ]] || ! echo "$got" | grep -q 'kl14b_dynlink_one_symbol: PASS'; 
   exit 1
 fi
 
-# D-04: use the same valid symbol with an unknown library declaration. A
-# symbol-only lookup could silently bind it to the test library above.
+# An explicit form of the legacy probe must retain its working binding.
 known_src="$WORKDIR/known_library.sio"
 known_out="$WORKDIR/known_library.elf"
 sed 's/^extern "C" {/extern "C" from "libkl14b_probe.so" {/' "$SRC" >"$known_src"
@@ -81,44 +80,99 @@ grep -Fq 'Shared library: [libkl14b_probe.so]' <<<"$known_dyn"
 chmod +x "$known_out"
 [[ "$("$known_out")" == "$got" ]]
 
-unknown_src="$WORKDIR/unknown_library.sio"
-unknown_out="$WORKDIR/unknown_library.elf"
-unknown_log="$WORKDIR/unknown_library.log"
-sed 's/^extern "C" {/extern "C" from "libd04_unknown.so" {/' "$SRC" >"$unknown_src"
-if MADAROS_RAW_BIN="$RAW" "$SOUC" build "$unknown_src" -o "$unknown_out" >"$unknown_log" 2>&1; then
-  echo "madaros_kl14b_dynlink_gate: FAIL accepted an unknown FFI library" >&2
-  readelf -d "$unknown_out" >&2 || true
-  exit 1
-fi
-if [[ -e "$unknown_out" ]] || ! grep -Fq 'unknown FFI library "libd04_unknown.so"' "$unknown_log"; then
-  echo "madaros_kl14b_dynlink_gate: FAIL expected the unknown-library diagnostic and no ELF" >&2
-  cat "$unknown_log" >&2
-  exit 1
-fi
+expect_refusal() {
+  local src="$1" pattern="$2" mode="${3:-build}"
+  local out="$src.elf" log="$src.log"
+  local -a compiler=("$RAW" "$mode")
+  if [[ "$mode" == build ]]; then compiler=("$SOUC" build); fi
+  if MADAROS_RAW_BIN="$RAW" "${compiler[@]}" "$src" -o "$out" >"$log" 2>&1; then
+    echo "madaros_kl14b_dynlink_gate: FAIL $mode accepted $src" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  if [[ -e "$out" ]] || ! grep -Fq -- "$pattern" "$log"; then
+    echo "madaros_kl14b_dynlink_gate: FAIL expected [$pattern] and no ELF" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+}
 
-# The full and preflighted native routes must also refuse a declaration in
-# a dependency. They parse imports separately from the entry point.
-cat >"$WORKDIR/dep.sio" <<'EOF'
-extern "C" from "libd04_unknown.so" {
+cat >"$WORKDIR/custom.c" <<'C'
+#include <stdint.h>
+int64_t d04_inc(int64_t value) { return value + 1; }
+double d04_mix(double a, double b) { return 2.0 * a + b; }
+uint64_t d04_pack(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
+{
+    return a * 100000 + b * 10000 + c * 1000 + d * 100 + e * 10 + f;
+}
+C
+gcc -shared -fPIC -O0 -Wl,-soname,libd04_custom.so -o "$WORKDIR/libd04_custom.so" "$WORKDIR/custom.c"
+
+cat >"$WORKDIR/custom.sio" <<'SIO'
+pub extern "C" from "libd04_custom.so" {
+    fn d04_inc(x: i64) -> i64
+    fn d04_mix(a: f64, b: f64) -> f64
+    fn d04_pack(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64
+}
+SIO
+cat >"$WORKDIR/declared.sio" <<'SIO'
+use custom::{d04_inc, d04_mix, d04_pack}
+
+extern "C" from "libm.so.6" {
+    fn cbrt(x: f64) -> f64
+}
+
+fn main() -> i32 with IO {
+    let value = cbrt(27.0)
+    if !(value >= 2.999999999999 && value <= 3.000000000001) { return 1 }
+    if d04_inc(41) != 42 { return 2 }
+    if d04_mix(4.0, 3.0) != 11.0 { return 3 }
+    if d04_pack(1 as u64, 2 as u64, 3 as u64, 4 as u64, 5 as u64, 6 as u64) != (123456 as u64) { return 4 }
+    println("D04_DECLARED_LIBRARIES_OK")
+    0
+}
+SIO
+MADAROS_RAW_BIN="$RAW" "$SOUC" build "$WORKDIR/declared.sio" -o "$WORKDIR/declared.elf"
+declared_dyn="$(readelf -d "$WORKDIR/declared.elf")"
+grep -Fq 'Shared library: [libm.so.6]' <<<"$declared_dyn"
+grep -Fq 'Shared library: [libd04_custom.so]' <<<"$declared_dyn"
+chmod +x "$WORKDIR/declared.elf"
+[[ "$("$WORKDIR/declared.elf")" == D04_DECLARED_LIBRARIES_OK ]]
+
+cat >"$WORKDIR/unsupported.sio" <<'SIO'
+extern "C" from "libd04_custom.so" {
+    fn unsupported(x: i32) -> i32
+}
+fn main() {}
+SIO
+expect_refusal "$WORKDIR/unsupported.sio" 'unsupported ABI in declared FFI binding unsupported'
+
+cat >"$WORKDIR/conflicting.sio" <<'SIO'
+extern "C" from "libd04_a.so" { fn d04_inc(x: i64) -> i64 }
+extern "C" from "libd04_b.so" { fn d04_inc(x: i64) -> i64 }
+fn main() {}
+SIO
+expect_refusal "$WORKDIR/conflicting.sio" 'conflicting declared FFI binding d04_inc'
+
+cat >"$WORKDIR/collision.sio" <<'SIO'
+extern "C" from "libd04_custom.so" { fn sqrt(x: f64) -> f64 }
+fn main() {}
+SIO
+expect_refusal "$WORKDIR/collision.sio" 'conflicting declared FFI binding sqrt'
+
+# These native entry points separately parse dependencies.
+cat >"$WORKDIR/dep.sio" <<'SIO'
+extern "C" from "path/libd04_invalid.so" {
     fn kl14b_add(a: i64, b: i64) -> i64
 }
 pub fn sum() -> i64 { kl14b_add(40, 2) }
-EOF
-cat >"$WORKDIR/imported.sio" <<'EOF'
+SIO
+cat >"$WORKDIR/imported.sio" <<'SIO'
 use dep::{sum}
 fn main() with IO, Mut, Panic, Div { print_int(sum()) }
-EOF
+SIO
 for mode in --native-compile --native-v2-compile; do
-  if "$RAW" "$mode" "$WORKDIR/imported.sio" -o "$unknown_out" >"$unknown_log" 2>&1; then
-    echo "madaros_kl14b_dynlink_gate: FAIL $mode accepted an imported unknown FFI library" >&2
-    cat "$unknown_log" >&2
-    exit 1
-  fi
-  if [[ -e "$unknown_out" ]] || ! grep -Fq 'unknown FFI library "libd04_unknown.so"' "$unknown_log"; then
-    echo "madaros_kl14b_dynlink_gate: FAIL $mode expected the imported-library diagnostic and no ELF" >&2
-    cat "$unknown_log" >&2
-    exit 1
-  fi
+  expect_refusal "$WORKDIR/imported.sio" 'invalid FFI library soname "path/libd04_invalid.so"' "$mode"
 done
 
 echo "MADAROS_KL14B_DYNLINK_GATE_OK"

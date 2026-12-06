@@ -4,7 +4,7 @@
 
 use parser::ast::*
 use lexer::token::*
-use linker::ffi_library::{ffi_library_soname}
+use linker::ffi_library::{ffi_library_register, ffi_binding_register}
 use parser::parser::{parser_report_expected_item, parser_report_owl, parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, pt_read_int_value, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
 use parser::types::*
 use parser::exprs::*
@@ -26,26 +26,84 @@ fn items_print_name(name: Name) with IO, Panic, Div {
     }
 }
 
-// current_name includes the quotes of a StringLit. Compare its contents
-// exactly against the native linker's supported sonames.
-fn items_ffi_library_is_known(literal: Name) -> bool with Mut, Panic, Div {
-    if literal.len <= 2 { return false }
+// Admit bare ASCII loader names, with no path separators or escapes. The
+// token text includes the quotes; escaped or truncated literals are errors.
+fn items_ffi_soname(literal: Name) -> Name with Mut, Panic, Div {
     var soname = empty_name()
-    soname.len = literal.len - 2
-    var i: i64 = 0
-    while i < soname.len {
-        soname.buf[i as usize] = literal.buf[(i + 1) as usize]
+    if literal.len <= 2 || literal.len > 384 || literal.buf[0] != 34 || literal.buf[(literal.len - 1) as usize] != 34 {
+        return soname
+    }
+    var i: i64 = 1
+    while i < literal.len - 1 {
+        let c = literal.buf[i as usize]
+        let ascii = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !ascii && c != 46 && c != 95 && c != 45 && c != 43 { return empty_name() }
+        soname.buf[(i - 1) as usize] = c
         i = i + 1
     }
+    soname.len = i - 1
+    if name_eq_lit(soname, ".") || name_eq_lit(soname, "..") { return empty_name() }
+    soname
+}
 
-    var lib_id: i64 = 1
-    var known = ffi_library_soname(lib_id)
-    while str_len(known) > 0 {
-        if name_eq_lit(soname, known) { return true }
-        lib_id = lib_id + 1
-        known = ffi_library_soname(lib_id)
+// 0 = void, 1 = i64, 2 = u64, 3 = f64; a negative result has no adapter.
+fn items_ffi_scalar(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*ty).kind == TypeExprKind::TypeUnit { return 0 }
+    if (*ty).kind != TypeExprKind::TypeNamed || (*ty).path.seg_count != 1 { return 0 - 1 }
+    match (*ty).type_args {
+        Some(_) => return 0 - 1,
+        None => {}
     }
-    false
+    let name = ast_path_range_name((*ty).path, 0, 0)
+    if name_eq_lit(name, "i64") { return 1 }
+    if name_eq_lit(name, "u64") { return 2 }
+    if name_eq_lit(name, "f64") { return 3 }
+    0 - 1
+}
+
+fn items_ffi_register_fn(p: &! Parser, fd: &FnDef, library: i64) -> i64 with Mut, IO, Panic, Div {
+    var result: i64 = 0
+    match (*fd).return_type {
+        Some(ty) => { result = items_ffi_scalar(&(*ty)) }
+        None => {}
+    }
+    var n: i64 = 0
+    var float_args: i64 = 0
+    var signature = 4 + result
+    var params = (*fd).params
+    while n <= 6 {
+        match params {
+            Some(list) => {
+                let arg = items_ffi_scalar(&(*list).head.ty)
+                if arg <= 0 { result = 0 - 1 }
+                if arg == 3 { float_args = float_args + 1 }
+                signature = signature * 4 + arg
+                n = n + 1
+                params = (*list).tail
+            }
+            None => break,
+        }
+    }
+    if result < 0 || n > 6 || float_args > 2 || (float_args > 0 && float_args != n) {
+        print("parse error: unsupported ABI in declared FFI binding ")
+        items_print_name((*fd).name)
+        print("\n")
+        (*p).had_error = true
+        (*p).error_count = (*p).error_count + 1
+        return 0
+    }
+    let abi = float_args * 2 + (if result == 3 { 1 } else { 0 })
+    let binding = ffi_binding_register((*fd).name, library, signature, abi)
+    if binding <= 0 {
+        if binding < 0 { print("parse error: conflicting declared FFI binding ") }
+        else { print("parse error: declared FFI binding capacity exceeded for ") }
+        items_print_name((*fd).name)
+        print("\n")
+        (*p).had_error = true
+        (*p).error_count = (*p).error_count + 1
+        return 0
+    }
+    binding
 }
 
 fn items_reverse_item_list_opt(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Mut, Alloc {
@@ -1566,6 +1624,7 @@ fn items_reverse_item_list_loop(
 // native-checker segfault. Only scalar flags survive in globals here.)
 var EXTERN_BLOCK_ACTIVE: i64 = 0
 var EXTERN_BLOCK_VIS_KIND: i64 = 0
+var EXTERN_BLOCK_LIBRARY: i64 = 0
 
 fn ffi_name_path(name: Name, span: Span) -> Expr with Mut, Panic {
     // ExprIdent, NOT ExprPath: only ident-shaped callees go through the
@@ -1650,7 +1709,7 @@ fn extern_name_has_ffi_intrinsic(n: Name) -> bool with Mut, Panic, Div {
 // The bodyless FnDef an `extern "C"` declaration has always produced on main.
 // Kept for every name the forwarding rewrite cannot serve.
 fn extern_decl_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
-    FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+    FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, ffi_binding: 0, type_params: None }
 }
 
 fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
@@ -1673,7 +1732,7 @@ fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty:
         // the branch forked, and the wrapper is an ordinary Sounio fn forwarding
         // to ffi_<name>, not a bodyless extern declaration. Marking it true would
         // restore the very stub this change exists to stop emitting.
-        is_extern: false, type_params: None }
+        is_extern: false, ffi_binding: 0, type_params: None }
 }
 
 // The single decision point: forward to ffi_<name> when that intrinsic exists,
@@ -1697,6 +1756,7 @@ fn extern_wrapper_item(visibility: Visibility, name: Name, params_opt: Option<Bo
 pub fn parser_reset_extern_block_state() with Mut {
     EXTERN_BLOCK_ACTIVE = 0
     EXTERN_BLOCK_VIS_KIND = 0
+    EXTERN_BLOCK_LIBRARY = 0
 }
 
 
@@ -2334,7 +2394,7 @@ impl Parser {
             body: body,
             span: span,
             is_kernel: is_kernel,
-            is_extern: false, type_params: type_params_opt,
+            is_extern: false, ffi_binding: 0, type_params: type_params_opt,
         }
 
         (p, Item {
@@ -2981,7 +3041,7 @@ impl Parser {
             body: body,
             span: span,
             is_kernel: false,
-            is_extern: false, type_params: type_params_opt,
+            is_extern: false, ffi_binding: 0, type_params: type_params_opt,
         }
 
         (p, Item {
@@ -5130,6 +5190,7 @@ impl Parser {
         let pair2 = p.parse_optional_return_type()
         p = pair2.0
         let ret_ty = pair2.1
+        let library = EXTERN_BLOCK_LIBRARY
         while parser_peek(p) == TokenKind::Newline || parser_peek(p) == TokenKind::Semi {
             p = p.advance()
         }
@@ -5143,7 +5204,11 @@ impl Parser {
         // shadow fn whose body returned a fabricated 0. Every other name keeps
         // the bodyless declaration — see extern_name_has_ffi_intrinsic for why
         // wrapping it would refuse the DECLARATION instead of the call.
-        let fn_def = extern_decl_or_wrapper_fn_def(name, params_opt, ret_ty, span)
+        var fn_def = if library > 0 { extern_decl_fn_def(name, params_opt, ret_ty, span) }
+                     else { extern_decl_or_wrapper_fn_def(name, params_opt, ret_ty, span) }
+        if library > 0 {
+            fn_def.ffi_binding = items_ffi_register_fn(&! p, &fn_def, library)
+        }
         return (p, Item { kind: ItemKind::ItemFn, span: span, visibility: visibility, name: name, fn_def: Some(Box::new(fn_def)), struct_def: None, enum_def: None, impl_def: None, type_alias_ty: None, policy_def: None, acquisition_policy_def: None, recourse_policy_def: None, decision_policy_def: None, deferral_policy_def: None, transition_policy_def: None, transition_protocol_def: None, monitoring_policy_def: None, alternative_policy_def: None, alternative_frontier_def: None, models_def: None, validation_def: None, audit_def: None, use_path: empty_path(), use_glob: false, use_items: None, effect_def: None, session_decl: None, trait_def: None, algebra_def: None, study_def: None, ontology_def: None })
     }
 
@@ -5159,21 +5224,44 @@ impl Parser {
     fn parse_extern_fn_item(self, visibility: Visibility) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
         let start = self.current_span()
         var p = self.advance()  // skip 'extern'
-        if parser_peek(p) == TokenKind::StringLit { p = p.advance() }
+        var is_c = false
+        var library: i64 = 0
+        if parser_peek(p) == TokenKind::StringLit {
+            is_c = name_eq_lit(p.current_name(), "\"C\"")
+            p = p.advance()
+        }
         if parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "from") {
             p = p.advance()
+            if !is_c {
+                print("parse error: declared FFI libraries require extern \"C\"\n")
+                p.had_error = true
+                p.error_count = p.error_count + 1
+            }
             if parser_peek(p) == TokenKind::StringLit {
                 let literal = p.current_name()
-                if !items_ffi_library_is_known(literal) {
-                    print("parse error: unknown FFI library ")
+                let soname = items_ffi_soname(literal)
+                if soname.len == 0 {
+                    print("parse error: invalid FFI library soname ")
                     items_print_name(literal)
                     print("\n")
                     p.had_error = true
                     p.error_count = p.error_count + 1
+                } else {
+                    library = ffi_library_register(soname)
+                    if library == 0 {
+                        print("parse error: declared FFI library capacity exceeded\n")
+                        p.had_error = true
+                        p.error_count = p.error_count + 1
+                    }
                 }
                 p = p.advance()
             } else {
                 print("parse error: expected an FFI library string after from\n")
+                p.had_error = true
+                p.error_count = p.error_count + 1
+            }
+            if parser_peek(p) != TokenKind::LBrace {
+                print("parse error: declared FFI libraries require a brace block\n")
                 p.had_error = true
                 p.error_count = p.error_count + 1
             }
@@ -5187,6 +5275,7 @@ impl Parser {
             p = p.advance()
             EXTERN_BLOCK_ACTIVE = 1
             EXTERN_BLOCK_VIS_KIND = visibility.kind
+            EXTERN_BLOCK_LIBRARY = library
             return p.parse_extern_block_decl(visibility)
         }
         if parser_peek(p) != TokenKind::Fn {
@@ -5211,7 +5300,7 @@ impl Parser {
             p = p.advance()
         }
         let span = p.span_from(start)
-        let fn_def = FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+        let fn_def = FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, ffi_binding: 0, type_params: None }
         (p, Item { kind: ItemKind::ItemFn, span: span, visibility: visibility, name: name, fn_def: Some(Box::new(fn_def)), struct_def: None, enum_def: None, impl_def: None, type_alias_ty: None, policy_def: None, acquisition_policy_def: None, recourse_policy_def: None, decision_policy_def: None, deferral_policy_def: None, transition_policy_def: None, transition_protocol_def: None, monitoring_policy_def: None, alternative_policy_def: None, alternative_frontier_def: None, models_def: None, validation_def: None, audit_def: None, use_path: empty_path(), use_glob: false, use_items: None, effect_def: None, session_decl: None, trait_def: None, algebra_def: None, study_def: None, ontology_def: None })
     }
 
