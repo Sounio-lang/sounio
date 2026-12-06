@@ -49,29 +49,24 @@ grep -q 'EP_SQRT_RANGE_OK' "$OUT/run.log" || {
   exit 1
 }
 
-# The four ep_sqrt copies must not drift apart again: identical bodies, all
-# range-reduced. A copy that regresses to the unreduced form would pass the
-# fixture above (which only exercises epistemic::knowledge) while silently
-# returning nonsense to prob, simulation and fairness callers.
-mapfile -t COPIES < <(grep -rl 'fn ep_sqrt(' stdlib --include='*.sio' | LC_ALL=C sort)
-if [ "${#COPIES[@]}" -lt 2 ]; then
-  echo "FAIL: expected several ep_sqrt copies, found ${#COPIES[@]}"
+# The numerical fixture exercises this definition. Any additional stdlib
+# definition must match it, including range reduction for extreme inputs.
+canonical=stdlib/epistemic/knowledge.sio
+extract_body() {
+  awk '/fn ep_sqrt\(/ { found=1; next } found { print; if (/^}$/) exit }' "$1"
+}
+extract_body "$canonical" > "$OUT/canonical.body"
+grep -q 'scale_back' "$OUT/canonical.body" || {
+  echo "FAIL: missing range-reduced ep_sqrt in $canonical"
   exit 1
-fi
-REF=""
-for f in "${COPIES[@]}"; do
-  n=$(grep -n 'fn ep_sqrt(' "$f" | head -1 | cut -d: -f1)
-  body=$(awk -v s="$n" 'NR>s{print} NR>s && /^}$/{exit}' "$f" | md5sum | cut -d' ' -f1)
-  if ! grep -q 'scale_back' <(awk -v s="$n" 'NR>s{print} NR>s && /^}$/{exit}' "$f"); then
-    echo "FAIL: $f has an ep_sqrt without range reduction"
+}
+grep -rl --include='*.sio' 'fn ep_sqrt(' stdlib > "$OUT/definitions"
+while IFS= read -r file; do
+  extract_body "$file" > "$OUT/candidate.body"
+  if ! cmp -s "$OUT/canonical.body" "$OUT/candidate.body"; then
+    echo "FAIL: ep_sqrt body in $file differs from $canonical"
     exit 1
   fi
-  if [ -z "$REF" ]; then REF="$body"; REFF="$f"; continue; fi
-  if [ "$body" != "$REF" ]; then
-    echo "FAIL: ep_sqrt body in $f differs from $REFF"
-    exit 1
-  fi
-done
-echo "  ${#COPIES[@]} ep_sqrt copies, identical and range-reduced"
+done < "$OUT/definitions"
 
 echo "EP_SQRT_RANGE_GATE_OK"

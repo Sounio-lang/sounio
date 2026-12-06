@@ -3,6 +3,7 @@
 // single pass and broadcast the metric column -- a structural win sklearn's groupby.apply cannot
 // match. Inputs: (key, y_true, y_pred) columns.
 use data::bigframe::*
+use collections::scratch::*
 
 /// Newton sqrt (builtin sqrt is wrong for args > ~1e6; the MCC denominator can be large). NATIVE + lean_single.
 fn ml_sqrt(x: f64, sc: *mut i64) -> f64 with Mut, Div, Panic {
@@ -30,17 +31,17 @@ fn bf_group_clfmetric(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, mo
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || yp_col < 0 || yp_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let ypp = bf_col_ptr(src, yp_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let ypp = bf_col(src, yp_col)
+    var op = bf_col_mut(&!out, 0)
     let sc = heap_alloc(8) as *mut i64
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
-            let a = read_f64(ytp, i) > 0.5
-            let b = read_f64(ypp, i) > 0.5
+            let a = bfc_get(&ytp, i) > 0.5
+            let b = bfc_get(&ypp, i) > 0.5
             if a { if b { tp[k] = tp[k] + 1.0 } else { fnn[k] = fnn[k] + 1.0 } } else { if b { fp[k] = fp[k] + 1.0 } else { tn[k] = tn[k] + 1.0 } }
         }
         i = i + 1
@@ -61,7 +62,7 @@ fn bf_group_clfmetric(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, mo
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     heap_free(sc as *mut i8)
     out
 }
@@ -97,16 +98,16 @@ fn bf_group_regmetric(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, mo
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || yp_col < 0 || yp_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let ypp = bf_col_ptr(src, yp_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let ypp = bf_col(src, yp_col)
+    var op = bf_col_mut(&!out, 0)
     let sc = heap_alloc(8) as *mut i64
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
-            let t = read_f64(ytp, i); let p = read_f64(ypp, i); let r = t - p
+            let t = bfc_get(&ytp, i); let p = bfc_get(&ypp, i); let r = t - p
             var ar = r; if ar < 0.0 { ar = 0.0 - ar }
             cn[k] = cn[k] + 1.0; sse[k] = sse[k] + r * r; sae[k] = sae[k] + ar; syt[k] = syt[k] + t; sq[k] = sq[k] + t * t; sr[k] = sr[k] + r
             if t != 0.0 { var at = t; if at < 0.0 { at = 0.0 - at }; smp[k] = smp[k] + ar / at }
@@ -127,7 +128,7 @@ fn bf_group_regmetric(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, mo
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     heap_free(sc as *mut i8)
     out
 }
@@ -158,22 +159,22 @@ fn bf_group_probmetric(src: &BigFrame, key_col: i64, yt_col: i64, s_col: i64, sm
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || s_col < 0 || s_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let sp = bf_col_ptr(src, s_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let sp = bf_col(src, s_col)
+    var op = bf_col_mut(&!out, 0)
     if mode == 0 || mode == 1 {
         // ROC-AUC via label-split score histogram
         let vm1 = smax + 1
         var np1: [f64; 1024] = [0.0; 1024]
         var nn1: [f64; 1024] = [0.0; 1024]
-        let hp = heap_alloc(1024 * vm1 * 8) as *mut i64
-        let hn = heap_alloc(1024 * vm1 * 8) as *mut i64
+        var hp = si_new(1024 * vm1)
+        var hn = si_new(1024 * vm1)
         var i: i64 = 0
         while i < n {
-            let k = read_f64(kp, i) as i64
-            let sv = read_f64(sp, i) as i64
-            if k >= 0 && k < 1024 && sv >= 0 && sv < vm1 { if read_f64(ytp, i) > 0.5 { let ix = k * vm1 + sv; write_i64(hp, ix, read_i64(hp, ix) + 1); np1[k] = np1[k] + 1.0 } else { let ix = k * vm1 + sv; write_i64(hn, ix, read_i64(hn, ix) + 1); nn1[k] = nn1[k] + 1.0 } }
+            let k = bfc_get(&kp, i) as i64
+            let sv = bfc_get(&sp, i) as i64
+            if k >= 0 && k < 1024 && sv >= 0 && sv < vm1 { if bfc_get(&ytp, i) > 0.5 { let ix = k * vm1 + sv; let cv = si_get(&hp, ix); si_set(&!hp, ix, cv + 1); np1[k] = np1[k] + 1.0 } else { let ix = k * vm1 + sv; let cv = si_get(&hn, ix); si_set(&!hn, ix, cv + 1); nn1[k] = nn1[k] + 1.0 } }
             i = i + 1
         }
         var g: i64 = 0
@@ -181,20 +182,20 @@ fn bf_group_probmetric(src: &BigFrame, key_col: i64, yt_col: i64, s_col: i64, sm
             if np1[g] > 0.0 && nn1[g] > 0.0 {
                 let base = g * vm1
                 var cumn = 0.0; var wins = 0.0; var ties = 0.0; var v: i64 = 0
-                while v < vm1 { let p = read_i64(hp, base + v) as f64; let ng = read_i64(hn, base + v) as f64; if p > 0.0 { wins = wins + p * cumn; ties = ties + p * ng }; cumn = cumn + ng; v = v + 1 }
+                while v < vm1 { let p = si_get(&hp, base + v) as f64; let ng = si_get(&hn, base + v) as f64; if p > 0.0 { wins = wins + p * cumn; ties = ties + p * ng }; cumn = cumn + ng; v = v + 1 }
                 let auc = (wins + 0.5 * ties) / (np1[g] * nn1[g])
                 if mode == 0 { res[g] = auc } else { res[g] = 2.0 * auc - 1.0 }
             }
             g = g + 1
         }
-        heap_free(hp as *mut i8); heap_free(hn as *mut i8)
+        si_free(&!hp); si_free(&!hn)
     } else {
         // log-loss / brier (probability column)
         var i: i64 = 0
         while i < n {
-            let k = read_f64(kp, i) as i64
+            let k = bfc_get(&kp, i) as i64
             if k >= 0 && k < 1024 {
-                let y = read_f64(ytp, i); var p = read_f64(sp, i)
+                let y = bfc_get(&ytp, i); var p = bfc_get(&sp, i)
                 cn[k] = cn[k] + 1.0
                 if mode == 2 { if p < 0.000000000000001 { p = 0.000000000000001 }; if p > 0.999999999999999 { p = 0.999999999999999 }; if y > 0.5 { acc[k] = acc[k] - ln(p) } else { acc[k] = acc[k] - ln(1.0 - p) } }
                 else { let d = y - p; acc[k] = acc[k] + d * d }
@@ -205,7 +206,7 @@ fn bf_group_probmetric(src: &BigFrame, key_col: i64, yt_col: i64, s_col: i64, sm
         while g < 1024 { if cn[g] > 0.0 { res[g] = acc[g] / cn[g] } g = g + 1 }
     }
     var i2: i64 = 0
-    while i2 < n { let k = read_f64(kp, i2) as i64; if k >= 0 && k < 1024 { write_f64(op, i2, res[k]) } else { write_f64(op, i2, 0.0) } i2 = i2 + 1 }
+    while i2 < n { let k = bfc_get(&kp, i2) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i2, res[k]) } else { bfcm_set(&op, i2, 0.0) } i2 = i2 + 1 }
     out
 }
 /// Per-group ROC-AUC (rank-based, integer-scored y_score 0..smax), broadcast. NATIVE + lean_single.
@@ -235,19 +236,19 @@ fn bf_group_logistic(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, niter
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || niter <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var it: i64 = 0
     while it < niter {
         var c: i64 = 0
         while c < 1024 { g0[c] = 0.0; g1[c] = 0.0; h00[c] = 0.0; h01[c] = 0.0; h11[c] = 0.0; c = c + 1 }
         var i: i64 = 0
         while i < n {
-            let k = read_f64(kp, i) as i64
+            let k = bfc_get(&kp, i) as i64
             if k >= 0 && k < 1024 {
-                let x = read_f64(xp, i); let y = read_f64(yp, i)
+                let x = bfc_get(&xp, i); let y = bfc_get(&yp, i)
                 let eta = b0[k] + b1[k] * x
                 var p = 0.5
                 if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }
@@ -268,12 +269,12 @@ fn bf_group_logistic(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, niter
     }
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
-            if mode == 0 { write_f64(op, i, b0[k]) }
-            else { if mode == 1 { write_f64(op, i, b1[k]) }
-            else { let eta = b0[k] + b1[k] * read_f64(xp, i); var p = 0.5; if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }; write_f64(op, i, p) } }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { bfcm_set(&op, i, b0[k]) }
+            else { if mode == 1 { bfcm_set(&op, i, b1[k]) }
+            else { let eta = b0[k] + b1[k] * bfc_get(&xp, i); var p = 0.5; if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }; bfcm_set(&op, i, p) } }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
     out
@@ -300,14 +301,14 @@ fn bf_group_clfmetric2(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, m
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || yp_col < 0 || yp_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let ypp = bf_col_ptr(src, yp_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let ypp = bf_col(src, yp_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        if k >= 0 && k < 1024 { let a = read_f64(ytp, i) > 0.5; let b = read_f64(ypp, i) > 0.5; if a { if b { tp[k] = tp[k] + 1.0 } else { fnn[k] = fnn[k] + 1.0 } } else { if b { fp[k] = fp[k] + 1.0 } else { tn[k] = tn[k] + 1.0 } } }
+        let k = bfc_get(&kp, i) as i64
+        if k >= 0 && k < 1024 { let a = bfc_get(&ytp, i) > 0.5; let b = bfc_get(&ypp, i) > 0.5; if a { if b { tp[k] = tp[k] + 1.0 } else { fnn[k] = fnn[k] + 1.0 } } else { if b { fp[k] = fp[k] + 1.0 } else { tn[k] = tn[k] + 1.0 } } }
         i = i + 1
     }
     var g: i64 = 0
@@ -323,7 +324,7 @@ fn bf_group_clfmetric2(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, m
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     out
 }
 /// Per-group COHEN'S KAPPA (chance-corrected agreement), broadcast. NATIVE + lean_single.
@@ -348,16 +349,16 @@ fn bf_group_mcacc(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64) -> Big
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || yp_col < 0 || yp_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let ypp = bf_col_ptr(src, yp_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let ypp = bf_col(src, yp_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { cn[k] = cn[k] + 1.0; if read_f64(ytp, i) == read_f64(ypp, i) { ok[k] = ok[k] + 1.0 } } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { cn[k] = cn[k] + 1.0; if bfc_get(&ytp, i) == bfc_get(&ypp, i) { ok[k] = ok[k] + 1.0 } } i = i + 1 }
     var g: i64 = 0
     while g < 1024 { if cn[g] > 0.0 { res[g] = ok[g] / cn[g] } g = g + 1 }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     out
 }
 /// Per-group MULTI-CLASS ACCURACY (any integer labels), broadcast. NATIVE + lean_single.
@@ -380,14 +381,14 @@ fn bf_group_ridge(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, lam: f64
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        if k >= 0 && k < 1024 { let x = read_f64(xp, i); let y = read_f64(yp, i); cn[k] = cn[k] + 1.0; sx[k] = sx[k] + x; sy[k] = sy[k] + y; sxx[k] = sxx[k] + x * x; sxy[k] = sxy[k] + x * y }
+        let k = bfc_get(&kp, i) as i64
+        if k >= 0 && k < 1024 { let x = bfc_get(&xp, i); let y = bfc_get(&yp, i); cn[k] = cn[k] + 1.0; sx[k] = sx[k] + x; sy[k] = sy[k] + y; sxx[k] = sxx[k] + x * x; sxy[k] = sxy[k] + x * y }
         i = i + 1
     }
     var g: i64 = 0
@@ -403,8 +404,8 @@ fn bf_group_ridge(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, lam: f64
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        if k >= 0 && k < 1024 { if mode == 0 { write_f64(op, i, b1[k]) } else { if mode == 1 { write_f64(op, i, b0[k]) } else { write_f64(op, i, b0[k] + b1[k] * read_f64(xp, i)) } } } else { write_f64(op, i, 0.0) }
+        let k = bfc_get(&kp, i) as i64
+        if k >= 0 && k < 1024 { if mode == 0 { bfcm_set(&op, i, b1[k]) } else { if mode == 1 { bfcm_set(&op, i, b0[k]) } else { bfcm_set(&op, i, b0[k] + b1[k] * bfc_get(&xp, i)) } } } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
     out
@@ -426,13 +427,13 @@ fn bf_group_maxabs(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with 
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || val_col < 0 || val_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let vp = bf_col_ptr(src, val_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let vp = bf_col(src, val_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { var a = read_f64(vp, i); if a < 0.0 { a = 0.0 - a }; if a > mx[k] { mx[k] = a } } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { var a = bfc_get(&vp, i); if a < 0.0 { a = 0.0 - a }; if a > mx[k] { mx[k] = a } } i = i + 1 }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 && mx[k] > 0.0 { write_f64(op, i, read_f64(vp, i) / mx[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 && mx[k] > 0.0 { bfcm_set(&op, i, bfc_get(&vp, i) / mx[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     out
 }
 /// Per-group MAX-ABS SCALED value (value / max|value| in the group), per row. NATIVE + lean_single.
@@ -461,14 +462,14 @@ fn bf_group_gnb(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: i64)
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        if k >= 0 && k < 1024 { let x = read_f64(xp, i); if read_f64(yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x; q1[k] = q1[k] + x * x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x; q0[k] = q0[k] + x * x } }
+        let k = bfc_get(&kp, i) as i64
+        if k >= 0 && k < 1024 { let x = bfc_get(&xp, i); if bfc_get(&yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x; q1[k] = q1[k] + x * x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x; q0[k] = q0[k] + x * x } }
         i = i + 1
     }
     var g: i64 = 0
@@ -488,15 +489,15 @@ fn bf_group_gnb(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: i64)
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && ok[k] > 0.5 {
-            let x = read_f64(xp, i)
+            let x = bfc_get(&xp, i)
             let d0 = x - m0[k]; let d1 = x - m1[k]
             let ls0 = c0[k] - d0 * d0 / (2.0 * v0[k])
             let ls1 = c1[k] - d1 * d1 / (2.0 * v1[k])
-            if mode == 0 { if ls1 > ls0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } }
-            else { var dl = ls0 - ls1; if dl > 30.0 { write_f64(op, i, 0.0) } else { if dl < 0.0 - 30.0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 1.0 / (1.0 + exp(dl))) } } }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { if ls1 > ls0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } }
+            else { var dl = ls0 - ls1; if dl > 30.0 { bfcm_set(&op, i, 0.0) } else { if dl < 0.0 - 30.0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 1.0 / (1.0 + exp(dl))) } } }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
     out
@@ -524,23 +525,23 @@ fn bf_group_nearcent(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode:
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { let x = read_f64(xp, i); if read_f64(yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x } } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { let x = bfc_get(&xp, i); if bfc_get(&yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x } } i = i + 1 }
     var g: i64 = 0
     while g < 1024 { if n0[g] > 0.0 && n1[g] > 0.0 { m0[g] = s0[g] / n0[g]; m1[g] = s1[g] / n1[g]; ok[g] = 1.0 } g = g + 1 }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && ok[k] > 0.5 {
-            let x = read_f64(xp, i)
+            let x = bfc_get(&xp, i)
             var d0 = x - m0[k]; if d0 < 0.0 { d0 = 0.0 - d0 }
             var d1 = x - m1[k]; if d1 < 0.0 { d1 = 0.0 - d1 }
-            if mode == 0 { if d1 < d0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } } else { write_f64(op, i, d0 - d1) }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { if d1 < d0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } } else { bfcm_set(&op, i, d0 - d1) }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
     out
@@ -561,16 +562,16 @@ fn bf_group_calib(src: &BigFrame, key_col: i64, yt_col: i64, p_col: i64, mode: i
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || p_col < 0 || p_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let pp = bf_col_ptr(src, p_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let pp = bf_col(src, p_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { cn[k] = cn[k] + 1.0; sp[k] = sp[k] + read_f64(pp, i); sy[k] = sy[k] + read_f64(ytp, i) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { cn[k] = cn[k] + 1.0; sp[k] = sp[k] + bfc_get(&pp, i); sy[k] = sy[k] + bfc_get(&ytp, i) } i = i + 1 }
     var g: i64 = 0
     while g < 1024 { if cn[g] > 0.0 { let mp = sp[g] / cn[g]; let mr = sy[g] / cn[g]; if mode == 0 { res[g] = mp } else { if mode == 1 { res[g] = mr } else { var d = mp - mr; if d < 0.0 { d = 0.0 - d }; res[g] = d } } } g = g + 1 }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     out
 }
 /// Per-group MEAN PREDICTED PROBABILITY, broadcast. NATIVE + lean_single.
@@ -599,13 +600,13 @@ fn bf_group_pca2(src: &BigFrame, key_col: i64, x1_col: i64, x2_col: i64, mode: i
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x1_col < 0 || x1_col >= nc || x2_col < 0 || x2_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let x1p = bf_col_ptr(src, x1_col) as *mut f64
-    let x2p = bf_col_ptr(src, x2_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let x1p = bf_col(src, x1_col)
+    let x2p = bf_col(src, x2_col)
+    var op = bf_col_mut(&!out, 0)
     let sc = heap_alloc(8) as *mut i64
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { let a = read_f64(x1p, i); let b = read_f64(x2p, i); cn[k] = cn[k] + 1.0; s1[k] = s1[k] + a; s2[k] = s2[k] + b; q1[k] = q1[k] + a * a; q2[k] = q2[k] + b * b; q12[k] = q12[k] + a * b } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { let a = bfc_get(&x1p, i); let b = bfc_get(&x2p, i); cn[k] = cn[k] + 1.0; s1[k] = s1[k] + a; s2[k] = s2[k] + b; q1[k] = q1[k] + a * a; q2[k] = q2[k] + b * b; q12[k] = q12[k] + a * b } i = i + 1 }
     var g: i64 = 0
     while g < 1024 {
         if cn[g] > 1.0 {
@@ -623,7 +624,7 @@ fn bf_group_pca2(src: &BigFrame, key_col: i64, x1_col: i64, x2_col: i64, mode: i
         g = g + 1
     }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { write_f64(op, i, res[k]) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { bfcm_set(&op, i, res[k]) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     heap_free(sc as *mut i8)
     out
 }
@@ -645,14 +646,14 @@ fn bf_group_confusion(src: &BigFrame, key_col: i64, yt_col: i64, yp_col: i64, mo
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || yt_col < 0 || yt_col >= nc || yp_col < 0 || yp_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let ytp = bf_col_ptr(src, yt_col) as *mut f64
-    let ypp = bf_col_ptr(src, yp_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let ytp = bf_col(src, yt_col)
+    let ypp = bf_col(src, yp_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { let t = read_f64(ytp, i) > 0.5; let p = read_f64(ypp, i) > 0.5; if t { if p { tp[k] = tp[k] + 1.0 } else { fn_[k] = fn_[k] + 1.0 } } else { if p { fp[k] = fp[k] + 1.0 } else { tn[k] = tn[k] + 1.0 } } } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { let t = bfc_get(&ytp, i) > 0.5; let p = bfc_get(&ypp, i) > 0.5; if t { if p { tp[k] = tp[k] + 1.0 } else { fn_[k] = fn_[k] + 1.0 } } else { if p { fp[k] = fp[k] + 1.0 } else { tn[k] = tn[k] + 1.0 } } } i = i + 1 }
     i = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { var v = 0.0; if mode == 0 { v = tp[k] } else { if mode == 1 { v = fp[k] } else { if mode == 2 { v = fn_[k] } else { v = tn[k] } } }; write_f64(op, i, v) } else { write_f64(op, i, 0.0) } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { var v = 0.0; if mode == 0 { v = tp[k] } else { if mode == 1 { v = fp[k] } else { if mode == 2 { v = fn_[k] } else { v = tn[k] } } }; bfcm_set(&op, i, v) } else { bfcm_set(&op, i, 0.0) } i = i + 1 }
     out
 }
 /// Per-group confusion TRUE POSITIVES, broadcast. NATIVE + lean_single.
@@ -683,21 +684,21 @@ fn bf_group_stump(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, vmax: i6
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || vmax < 1 || vmax > 4095 { return out }
     let v = vmax + 1
-    let hp = heap_alloc(1024 * v * 8) as *mut i64
-    let hn = heap_alloc(1024 * v * 8) as *mut i64
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    var hp = si_new(1024 * v)
+    var hn = si_new(1024 * v)
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        var xb = read_f64(xp, i) as i64
+        let k = bfc_get(&kp, i) as i64
+        var xb = bfc_get(&xp, i) as i64
         if xb < 0 { xb = 0 }; if xb > vmax { xb = vmax }
         if k >= 0 && k < 1024 {
             seen[k] = 1.0
             let idx = k * v + xb
-            if read_f64(yp, i) > 0.5 { write_i64(hp, idx, read_i64(hp, idx) + 1); totp[k] = totp[k] + 1.0 } else { write_i64(hn, idx, read_i64(hn, idx) + 1); totn[k] = totn[k] + 1.0 } }
+            if bfc_get(&yp, i) > 0.5 { let cv = si_get(&hp, idx); si_set(&!hp, idx, cv + 1); totp[k] = totp[k] + 1.0 } else { let cv = si_get(&hn, idx); si_set(&!hn, idx, cv + 1); totn[k] = totn[k] + 1.0 } }
         i = i + 1
     }
     var g: i64 = 0
@@ -715,7 +716,7 @@ fn bf_group_stump(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, vmax: i6
                 let acc_lt = (cp + tn_all - cnn) / tot
                 if acc_ge > best { best = acc_ge; bt = t as f64; bd = 1.0 }
                 if acc_lt > best { best = acc_lt; bt = t as f64; bd = 0.0 }
-                if t < v { let idx = g * v + t; cp = cp + read_i64(hp, idx) as f64; cnn = cnn + read_i64(hn, idx) as f64 }
+                if t < v { let idx = g * v + t; cp = cp + si_get(&hp, idx) as f64; cnn = cnn + si_get(&hn, idx) as f64 }
                 t = t + 1
             }
             bacc[g] = best; bthr[g] = bt; bdir[g] = bd
@@ -724,15 +725,15 @@ fn bf_group_stump(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, vmax: i6
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && seen[k] > 0.5 {
-            if mode == 0 { write_f64(op, i, bacc[k]) }
-            else { if mode == 1 { write_f64(op, i, bthr[k]) }
-            else { let xb = read_f64(xp, i); let ge = xb >= bthr[k]; if bdir[k] > 0.5 { if ge { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } } else { if ge { write_f64(op, i, 0.0) } else { write_f64(op, i, 1.0) } } } }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { bfcm_set(&op, i, bacc[k]) }
+            else { if mode == 1 { bfcm_set(&op, i, bthr[k]) }
+            else { let xb = bfc_get(&xp, i); let ge = xb >= bthr[k]; if bdir[k] > 0.5 { if ge { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } } else { if ge { bfcm_set(&op, i, 0.0) } else { bfcm_set(&op, i, 1.0) } } } }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
-    heap_free(hp as *mut i8); heap_free(hn as *mut i8)
+    si_free(&!hp); si_free(&!hn)
     out
 }
 /// Per-group decision-stump TRAINING ACCURACY, broadcast. NATIVE + lean_single.
@@ -766,12 +767,12 @@ fn bf_group_lda(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: i64)
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     var i: i64 = 0
-    while i < n { let k = read_f64(kp, i) as i64; if k >= 0 && k < 1024 { let x = read_f64(xp, i); if read_f64(yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x; q1[k] = q1[k] + x * x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x; q0[k] = q0[k] + x * x } } i = i + 1 }
+    while i < n { let k = bfc_get(&kp, i) as i64; if k >= 0 && k < 1024 { let x = bfc_get(&xp, i); if bfc_get(&yp, i) > 0.5 { n1[k] = n1[k] + 1.0; s1[k] = s1[k] + x; q1[k] = q1[k] + x * x } else { n0[k] = n0[k] + 1.0; s0[k] = s0[k] + x; q0[k] = q0[k] + x * x } } i = i + 1 }
     var g: i64 = 0
     while g < 1024 {
         if n0[g] > 0.0 && n1[g] > 0.0 {
@@ -790,13 +791,13 @@ fn bf_group_lda(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, mode: i64)
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && ok[k] > 0.5 {
-            let x = read_f64(xp, i)
+            let x = bfc_get(&xp, i)
             let d0 = x * m0a[k] * iva[k] - m0a[k] * m0a[k] * iva[k] * 0.5 + lp0[k]
             let d1 = x * m1a[k] * iva[k] - m1a[k] * m1a[k] * iva[k] * 0.5 + lp1[k]
-            if mode == 0 { if d1 > d0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } } else { write_f64(op, i, 1.0 / (1.0 + exp(d0 - d1))) }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { if d1 > d0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } } else { bfcm_set(&op, i, 1.0 / (1.0 + exp(d0 - d1))) }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
     out
@@ -825,19 +826,19 @@ fn bf_group_binlogit(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, niter
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || x_col < 0 || x_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || niter <= 0 || vmax < 1 || vmax > 4095 { return out }
     let v = vmax + 1
-    let cnt = heap_alloc(1024 * v * 8) as *mut f64
-    let sy = heap_alloc(1024 * v * 8) as *mut f64
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let xp = bf_col_ptr(src, x_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
+    var cnt = sf_new(1024 * v)
+    var sy = sf_new(1024 * v)
+    let kp = bf_col(src, key_col)
+    let xp = bf_col(src, x_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
     // one pass: per-(group,value) count and Σy
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
-        var xb = read_f64(xp, i) as i64
+        let k = bfc_get(&kp, i) as i64
+        var xb = bfc_get(&xp, i) as i64
         if xb < 0 { xb = 0 }; if xb > vmax { xb = vmax }
-        if k >= 0 && k < 1024 { seen[k] = 1.0; let idx = k * v + xb; write_f64(cnt, idx, read_f64(cnt, idx) + 1.0); if read_f64(yp, i) > 0.5 { write_f64(sy, idx, read_f64(sy, idx) + 1.0) } }
+        if k >= 0 && k < 1024 { seen[k] = 1.0; let idx = k * v + xb; let cv = sf_get(&cnt, idx); sf_set(&!cnt, idx, cv + 1.0); if bfc_get(&yp, i) > 0.5 { let sv = sf_get(&sy, idx); sf_set(&!sy, idx, sv + 1.0) } }
         i = i + 1
     }
     // IRLS over bins only
@@ -850,14 +851,14 @@ fn bf_group_binlogit(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, niter
                 var vv: i64 = 0
                 while vv < v {
                     let idx = g * v + vv
-                    let cc = read_f64(cnt, idx)
+                    let cc = sf_get(&cnt, idx)
                     if cc > 0.0 {
                         let xf = vv as f64
                         let eta = b0[g] + b1[g] * xf
                         var p = 0.5
                         if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }
                         let w = p * (1.0 - p)
-                        let syv = read_f64(sy, idx)
+                        let syv = sf_get(&sy, idx)
                         let r = syv - cc * p
                         gg0 = gg0 + r; gg1 = gg1 + xf * r
                         h00 = h00 + cc * w; h01 = h01 + xf * cc * w; h11 = h11 + xf * xf * cc * w
@@ -874,15 +875,15 @@ fn bf_group_binlogit(src: &BigFrame, key_col: i64, x_col: i64, y_col: i64, niter
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && seen[k] > 0.5 {
-            if mode == 0 { write_f64(op, i, b0[k]) }
-            else { if mode == 1 { write_f64(op, i, b1[k]) }
-            else { let eta = b0[k] + b1[k] * read_f64(xp, i); var p = 0.5; if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }; write_f64(op, i, p) } }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { bfcm_set(&op, i, b0[k]) }
+            else { if mode == 1 { bfcm_set(&op, i, b1[k]) }
+            else { let eta = b0[k] + b1[k] * bfc_get(&xp, i); var p = 0.5; if eta > 30.0 { p = 1.0 } else { if eta < 0.0 - 30.0 { p = 0.0 } else { p = 1.0 / (1.0 + exp(0.0 - eta)) } }; bfcm_set(&op, i, p) } }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
-    heap_free(cnt as *mut i8); heap_free(sy as *mut i8)
+    sf_free(&!cnt); sf_free(&!sy)
     out
 }
 /// Per-group binned-IRLS logistic INTERCEPT (b0). Exact match to bf_logistic_coef0_by. NATIVE + lean_single.
@@ -909,34 +910,35 @@ fn bf_group_mvridge(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i6
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || p < 1 || p > 7 || f0_col < 0 || f0_col + p > nc { return out }
     let d = p + 1
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
-    let gG = heap_alloc(1024 * d * d * 8) as *mut f64
-    let gB = heap_alloc(1024 * d * 8) as *mut f64
-    let beta = heap_alloc(1024 * d * 8) as *mut f64
-    var vecp = heap_alloc(d * 8) as *mut f64
+    let kp = bf_col(src, key_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
+    var gG = sf_new(1024 * d * d)
+    var gB = sf_new(1024 * d)
+    var beta = sf_new(1024 * d)
+    var vecp = sf_new(d)
     // hoist feature-column base pointers out of the row loop
-    let fptr = heap_alloc(p * 8) as *mut i64
+    var fptr = si_new(p)
     var fc: i64 = 0
-    while fc < p { write_i64(fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
+    while fc < p { si_set(&!fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
     // one pass: accumulate Gram (upper triangle) + rhs per group
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
             seen[k] = 1.0
-            write_f64(vecp, 0, 1.0)
+            sf_set(&!vecp, 0, 1.0)
             var c: i64 = 0
-            while c < p { write_f64(vecp, c + 1, read_f64(read_i64(fptr, c) as *mut f64, i)); c = c + 1 }
-            let yv = read_f64(yp, i)
+            while c < p { sf_set(&!vecp, c + 1, read_f64(si_get(&fptr, c) as *mut f64, i)); c = c + 1 }
+            let yv = bfc_get(&yp, i)
             let gbase = k * d * d; let bbase = k * d
             var a: i64 = 0
             while a < d {
-                let va = read_f64(vecp, a)
-                write_f64(gB, bbase + a, read_f64(gB, bbase + a) + va * yv)
+                let va = sf_get(&vecp, a)
+                let gbv = sf_get(&gB, bbase + a)
+                sf_set(&!gB, bbase + a, gbv + va * yv)
                 var b: i64 = a
-                while b < d { let idx = gbase + a * d + b; write_f64(gG, idx, read_f64(gG, idx) + va * read_f64(vecp, b)); b = b + 1 }
+                while b < d { let idx = gbase + a * d + b; let ggv = sf_get(&gG, idx); sf_set(&!gG, idx, ggv + va * sf_get(&vecp, b)); b = b + 1 }
                 a = a + 1
             }
         }
@@ -945,12 +947,12 @@ fn bf_group_mvridge(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i6
     // mirror upper triangle to lower (Gram is symmetric)
     var mg: i64 = 0
     while mg < 1024 {
-        if seen[mg] > 0.5 { let gb = mg * d * d; var a: i64 = 0; while a < d { var b: i64 = a + 1; while b < d { write_f64(gG, gb + b * d + a, read_f64(gG, gb + a * d + b)); b = b + 1 }; a = a + 1 } }
+        if seen[mg] > 0.5 { let gb = mg * d * d; var a: i64 = 0; while a < d { var b: i64 = a + 1; while b < d { let gv = sf_get(&gG, gb + a * d + b); sf_set(&!gG, gb + b * d + a, gv); b = b + 1 }; a = a + 1 } }
         mg = mg + 1
     }
     // per group: solve (G + lambda I) beta = b via Gaussian elimination w/ partial pivoting
-    var A = heap_alloc(64 * 8) as *mut f64
-    var rhs = heap_alloc(8 * 8) as *mut f64
+    var A = sf_new(64)
+    var rhs = sf_new(8)
     var g: i64 = 0
     while g < 1024 {
         if seen[g] > 0.5 {
@@ -958,25 +960,26 @@ fn bf_group_mvridge(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i6
             var r: i64 = 0
             while r < d {
                 var cc: i64 = 0
-                while cc < d { var val = read_f64(gG, gbase + r * d + cc); if r == cc { val = val + lambda }; write_f64(A, r * d + cc, val); cc = cc + 1 }
-                write_f64(rhs, r, read_f64(gB, bbase + r)); r = r + 1
+                while cc < d { var val = sf_get(&gG, gbase + r * d + cc); if r == cc { val = val + lambda }; sf_set(&!A, r * d + cc, val); cc = cc + 1 }
+                sf_set(&!rhs, r, sf_get(&gB, bbase + r)); r = r + 1
             }
             // forward elimination with partial pivot
             var col: i64 = 0
             var ok = 1
             while col < d {
-                var piv = col; var pmax = read_f64(A, col * d + col); if pmax < 0.0 { pmax = 0.0 - pmax }
+                var piv = col; var pmax = sf_get(&A, col * d + col); if pmax < 0.0 { pmax = 0.0 - pmax }
                 var rr = col + 1
-                while rr < d { var av = read_f64(A, rr * d + col); if av < 0.0 { av = 0.0 - av }; if av > pmax { pmax = av; piv = rr }; rr = rr + 1 }
+                while rr < d { var av = sf_get(&A, rr * d + col); if av < 0.0 { av = 0.0 - av }; if av > pmax { pmax = av; piv = rr }; rr = rr + 1 }
                 if pmax < 0.000000000001 { ok = 0; col = d } else {
-                    if piv != col { var t: i64 = 0; while t < d { let tmp = read_f64(A, col * d + t); write_f64(A, col * d + t, read_f64(A, piv * d + t)); write_f64(A, piv * d + t, tmp); t = t + 1 }; let tb = read_f64(rhs, col); write_f64(rhs, col, read_f64(rhs, piv)); write_f64(rhs, piv, tb) }
-                    let pivval = read_f64(A, col * d + col)
+                    if piv != col { var t: i64 = 0; while t < d { let tmp = sf_get(&A, col * d + t); let pv2 = sf_get(&A, piv * d + t); sf_set(&!A, col * d + t, pv2); sf_set(&!A, piv * d + t, tmp); t = t + 1 }; let tb = sf_get(&rhs, col); let rp2 = sf_get(&rhs, piv); sf_set(&!rhs, col, rp2); sf_set(&!rhs, piv, tb) }
+                    let pivval = sf_get(&A, col * d + col)
                     var row2 = col + 1
                     while row2 < d {
-                        let factor = read_f64(A, row2 * d + col) / pivval
+                        let factor = sf_get(&A, row2 * d + col) / pivval
                         var t2: i64 = 0
-                        while t2 < d { write_f64(A, row2 * d + t2, read_f64(A, row2 * d + t2) - factor * read_f64(A, col * d + t2)); t2 = t2 + 1 }
-                        write_f64(rhs, row2, read_f64(rhs, row2) - factor * read_f64(rhs, col))
+                        while t2 < d { let av = sf_get(&A, row2 * d + t2) - factor * sf_get(&A, col * d + t2); sf_set(&!A, row2 * d + t2, av); t2 = t2 + 1 }
+                        let rv = sf_get(&rhs, row2) - factor * sf_get(&rhs, col)
+                        sf_set(&!rhs, row2, rv)
                         row2 = row2 + 1
                     }
                     col = col + 1
@@ -985,10 +988,10 @@ fn bf_group_mvridge(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i6
             if ok == 1 {
                 var rb = d - 1
                 while rb >= 0 {
-                    var s = read_f64(rhs, rb)
+                    var s = sf_get(&rhs, rb)
                     var jj = rb + 1
-                    while jj < d { s = s - read_f64(A, rb * d + jj) * read_f64(beta, g * d + jj); jj = jj + 1 }
-                    write_f64(beta, g * d + rb, s / read_f64(A, rb * d + rb))
+                    while jj < d { s = s - sf_get(&A, rb * d + jj) * sf_get(&beta, g * d + jj); jj = jj + 1 }
+                    sf_set(&!beta, g * d + rb, s / sf_get(&A, rb * d + rb))
                     rb = rb - 1
                 }
             }
@@ -998,19 +1001,19 @@ fn bf_group_mvridge(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i6
     // broadcast
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && seen[k] > 0.5 {
             if mode == 0 {
-                var yhat = read_f64(beta, k * d + 0)
+                var yhat = sf_get(&beta, k * d + 0)
                 var c: i64 = 0
-                while c < p { yhat = yhat + read_f64(beta, k * d + c + 1) * read_f64(bf_col_ptr(src, f0_col + c) as *mut f64, i); c = c + 1 }
-                write_f64(op, i, yhat)
-            } else { if mode >= 1 && mode <= d { write_f64(op, i, read_f64(beta, k * d + mode - 1)) } else { write_f64(op, i, 0.0) } }
-        } else { write_f64(op, i, 0.0) }
+                while c < p { let fcol = bf_col(src, f0_col + c); yhat = yhat + sf_get(&beta, k * d + c + 1) * bfc_get(&fcol, i); c = c + 1 }
+                bfcm_set(&op, i, yhat)
+            } else { if mode >= 1 && mode <= d { bfcm_set(&op, i, sf_get(&beta, k * d + mode - 1)) } else { bfcm_set(&op, i, 0.0) } }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
-    heap_free(gG as *mut i8); heap_free(gB as *mut i8); heap_free(beta as *mut i8)
-    heap_free(vecp as *mut i8); heap_free(A as *mut i8); heap_free(rhs as *mut i8); heap_free(fptr as *mut i8)
+    sf_free(&!gG); sf_free(&!gB); sf_free(&!beta)
+    sf_free(&!vecp); sf_free(&!A); sf_free(&!rhs); si_free(&!fptr)
     out
 }
 /// Per-group MULTIVARIATE ridge/OLS PREDICTION (p contiguous features from f0_col). lambda=0 = OLS.
@@ -1037,28 +1040,28 @@ fn bf_group_mvgnb(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || p < 1 || p > 7 || f0_col < 0 || f0_col + p > nc { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
-    let fptr = heap_alloc(p * 8) as *mut i64
+    let kp = bf_col(src, key_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
+    var fptr = si_new(p)
     var fc: i64 = 0
-    while fc < p { write_i64(fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
-    let s0 = heap_alloc(1024 * p * 8) as *mut f64
-    let q0 = heap_alloc(1024 * p * 8) as *mut f64
-    let s1 = heap_alloc(1024 * p * 8) as *mut f64
-    let q1 = heap_alloc(1024 * p * 8) as *mut f64
-    let m0 = heap_alloc(1024 * p * 8) as *mut f64
-    let v0 = heap_alloc(1024 * p * 8) as *mut f64
-    let m1 = heap_alloc(1024 * p * 8) as *mut f64
-    let v1 = heap_alloc(1024 * p * 8) as *mut f64
+    while fc < p { si_set(&!fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
+    var s0 = sf_new(1024 * p)
+    var q0 = sf_new(1024 * p)
+    var s1 = sf_new(1024 * p)
+    var q1 = sf_new(1024 * p)
+    var m0 = sf_new(1024 * p)
+    var v0 = sf_new(1024 * p)
+    var m1 = sf_new(1024 * p)
+    var v1 = sf_new(1024 * p)
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
-            let cls1 = read_f64(yp, i) > 0.5
+            let cls1 = bfc_get(&yp, i) > 0.5
             if cls1 { n1[k] = n1[k] + 1.0 } else { n0[k] = n0[k] + 1.0 }
             var j: i64 = 0
-            while j < p { let xj = read_f64(read_i64(fptr, j) as *mut f64, i); let idx = k * p + j; if cls1 { write_f64(s1, idx, read_f64(s1, idx) + xj); write_f64(q1, idx, read_f64(q1, idx) + xj * xj) } else { write_f64(s0, idx, read_f64(s0, idx) + xj); write_f64(q0, idx, read_f64(q0, idx) + xj * xj) } j = j + 1 }
+            while j < p { let xj = read_f64(si_get(&fptr, j) as *mut f64, i); let idx = k * p + j; if cls1 { let sv = sf_get(&s1, idx); sf_set(&!s1, idx, sv + xj); let qv = sf_get(&q1, idx); sf_set(&!q1, idx, qv + xj * xj) } else { let sv = sf_get(&s0, idx); sf_set(&!s0, idx, sv + xj); let qv = sf_get(&q0, idx); sf_set(&!q0, idx, qv + xj * xj) } j = j + 1 }
         }
         i = i + 1
     }
@@ -1069,9 +1072,9 @@ fn bf_group_mvgnb(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
             lp0[g] = ln(n0[g] / tot); lp1[g] = ln(n1[g] / tot); ok[g] = 1.0
             var j: i64 = 0
             while j < p { let idx = g * p + j
-                let mu0 = read_f64(s0, idx) / n0[g]; let va0 = read_f64(q0, idx) / n0[g] - mu0 * mu0
-                let mu1 = read_f64(s1, idx) / n1[g]; let va1 = read_f64(q1, idx) / n1[g] - mu1 * mu1
-                write_f64(m0, idx, mu0); write_f64(v0, idx, va0); write_f64(m1, idx, mu1); write_f64(v1, idx, va1)
+                let mu0 = sf_get(&s0, idx) / n0[g]; let va0 = sf_get(&q0, idx) / n0[g] - mu0 * mu0
+                let mu1 = sf_get(&s1, idx) / n1[g]; let va1 = sf_get(&q1, idx) / n1[g] - mu1 * mu1
+                sf_set(&!m0, idx, mu0); sf_set(&!v0, idx, va0); sf_set(&!m1, idx, mu1); sf_set(&!v1, idx, va1)
                 if va0 <= 0.0 || va1 <= 0.0 { ok[g] = 0.0 }
                 j = j + 1 }
         }
@@ -1080,21 +1083,21 @@ fn bf_group_mvgnb(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
     let tau = 6.283185307179586
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && ok[k] > 0.5 {
             var ls0 = lp0[k]; var ls1 = lp1[k]
             var j: i64 = 0
-            while j < p { let xj = read_f64(read_i64(fptr, j) as *mut f64, i); let idx = k * p + j
-                let mu0 = read_f64(m0, idx); let va0 = read_f64(v0, idx); let mu1 = read_f64(m1, idx); let va1 = read_f64(v1, idx)
+            while j < p { let xj = read_f64(si_get(&fptr, j) as *mut f64, i); let idx = k * p + j
+                let mu0 = sf_get(&m0, idx); let va0 = sf_get(&v0, idx); let mu1 = sf_get(&m1, idx); let va1 = sf_get(&v1, idx)
                 ls0 = ls0 - 0.5 * ln(tau * va0) - (xj - mu0) * (xj - mu0) / (2.0 * va0)
                 ls1 = ls1 - 0.5 * ln(tau * va1) - (xj - mu1) * (xj - mu1) / (2.0 * va1)
                 j = j + 1 }
-            if mode == 0 { if ls1 > ls0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } } else { write_f64(op, i, 1.0 / (1.0 + exp(ls0 - ls1))) }
-        } else { write_f64(op, i, 0.0) }
+            if mode == 0 { if ls1 > ls0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } } else { bfcm_set(&op, i, 1.0 / (1.0 + exp(ls0 - ls1))) }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
-    heap_free(fptr as *mut i8); heap_free(s0 as *mut i8); heap_free(q0 as *mut i8); heap_free(s1 as *mut i8); heap_free(q1 as *mut i8)
-    heap_free(m0 as *mut i8); heap_free(v0 as *mut i8); heap_free(m1 as *mut i8); heap_free(v1 as *mut i8)
+    si_free(&!fptr); sf_free(&!s0); sf_free(&!q0); sf_free(&!s1); sf_free(&!q1)
+    sf_free(&!m0); sf_free(&!v0); sf_free(&!m1); sf_free(&!v1)
     out
 }
 /// Per-group multivariate diagonal-GNB predicted class (0/1). NATIVE + lean_single.
@@ -1121,74 +1124,74 @@ fn bf_group_mvlda(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
     var out = bf_new(1, n)
     bf_set_nrows(&!out, n)
     if key_col < 0 || key_col >= nc || y_col < 0 || y_col >= nc || n <= 0 || p < 1 || p > 7 || f0_col < 0 || f0_col + p > nc { return out }
-    let kp = bf_col_ptr(src, key_col) as *mut f64
-    let yp = bf_col_ptr(src, y_col) as *mut f64
-    let op = bf_col_ptr(&out, 0) as *mut f64
-    let fptr = heap_alloc(p * 8) as *mut i64
+    let kp = bf_col(src, key_col)
+    let yp = bf_col(src, y_col)
+    var op = bf_col_mut(&!out, 0)
+    var fptr = si_new(p)
     var fc: i64 = 0
-    while fc < p { write_i64(fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
-    let s0 = heap_alloc(1024 * p * 8) as *mut f64
-    let s1 = heap_alloc(1024 * p * 8) as *mut f64
-    let C0 = heap_alloc(1024 * p * p * 8) as *mut f64
-    let C1 = heap_alloc(1024 * p * p * 8) as *mut f64
-    let w0 = heap_alloc(1024 * p * 8) as *mut f64
-    let w1 = heap_alloc(1024 * p * 8) as *mut f64
-    let mm0 = heap_alloc(1024 * p * 8) as *mut f64
-    let mm1 = heap_alloc(1024 * p * 8) as *mut f64
-    let xv = heap_alloc(p * 8) as *mut f64
+    while fc < p { si_set(&!fptr, fc, bf_col_ptr(src, f0_col + fc)); fc = fc + 1 }
+    var s0 = sf_new(1024 * p)
+    var s1 = sf_new(1024 * p)
+    var C0 = sf_new(1024 * p * p)
+    var C1 = sf_new(1024 * p * p)
+    var w0 = sf_new(1024 * p)
+    var w1 = sf_new(1024 * p)
+    var mm0 = sf_new(1024 * p)
+    var mm1 = sf_new(1024 * p)
+    var xv = sf_new(p)
     // one pass: per-class Σx and Σ x_j x_k
     var i: i64 = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 {
-            let cls1 = read_f64(yp, i) > 0.5
+            let cls1 = bfc_get(&yp, i) > 0.5
             var j: i64 = 0
-            while j < p { write_f64(xv, j, read_f64(read_i64(fptr, j) as *mut f64, i)); j = j + 1 }
+            while j < p { sf_set(&!xv, j, read_f64(si_get(&fptr, j) as *mut f64, i)); j = j + 1 }
             if cls1 { n1[k] = n1[k] + 1.0 } else { n0[k] = n0[k] + 1.0 }
             let sb = k * p; let cb = k * p * p
             j = 0
-            while j < p { let xj = read_f64(xv, j)
-                if cls1 { write_f64(s1, sb + j, read_f64(s1, sb + j) + xj) } else { write_f64(s0, sb + j, read_f64(s0, sb + j) + xj) }
+            while j < p { let xj = sf_get(&xv, j)
+                if cls1 { let sv = sf_get(&s1, sb + j); sf_set(&!s1, sb + j, sv + xj) } else { let sv = sf_get(&s0, sb + j); sf_set(&!s0, sb + j, sv + xj) }
                 var l: i64 = j
-                while l < p { let prod = xj * read_f64(xv, l); let ix = cb + j * p + l; if cls1 { write_f64(C1, ix, read_f64(C1, ix) + prod) } else { write_f64(C0, ix, read_f64(C0, ix) + prod) }; l = l + 1 }
+                while l < p { let prod = xj * sf_get(&xv, l); let ix = cb + j * p + l; if cls1 { let cv = sf_get(&C1, ix); sf_set(&!C1, ix, cv + prod) } else { let cv = sf_get(&C0, ix); sf_set(&!C0, ix, cv + prod) }; l = l + 1 }
                 j = j + 1 }
         }
         i = i + 1
     }
     // per group: build Σ, solve Σ[w0|w1]=[μ0|μ1]
-    let A = heap_alloc(64 * 8) as *mut f64
-    let B = heap_alloc(16 * 8) as *mut f64
+    var A = sf_new(64)
+    var B = sf_new(16)
     var g: i64 = 0
     while g < 1024 {
         if n0[g] > 0.0 && n1[g] > 0.0 && (n0[g] + n1[g]) > 2.0 {
             let tot = n0[g] + n1[g]; let sb = g * p; let cb = g * p * p
             var j: i64 = 0
-            while j < p { write_f64(mm0, sb + j, read_f64(s0, sb + j) / n0[g]); write_f64(mm1, sb + j, read_f64(s1, sb + j) / n1[g]); j = j + 1 }
+            while j < p { sf_set(&!mm0, sb + j, sf_get(&s0, sb + j) / n0[g]); sf_set(&!mm1, sb + j, sf_get(&s1, sb + j) / n1[g]); j = j + 1 }
             // Σ = [ Σ_c (C_c - n_c μ_c μ_cᵀ) ] / (N-2), symmetric
             j = 0
             while j < p {
                 var l: i64 = j
                 while l < p {
-                    let sw = (read_f64(C0, cb + j * p + l) - n0[g] * read_f64(mm0, sb + j) * read_f64(mm0, sb + l)) + (read_f64(C1, cb + j * p + l) - n1[g] * read_f64(mm1, sb + j) * read_f64(mm1, sb + l))
+                    let sw = (sf_get(&C0, cb + j * p + l) - n0[g] * sf_get(&mm0, sb + j) * sf_get(&mm0, sb + l)) + (sf_get(&C1, cb + j * p + l) - n1[g] * sf_get(&mm1, sb + j) * sf_get(&mm1, sb + l))
                     let val = sw / (tot - 2.0)
-                    write_f64(A, j * p + l, val); write_f64(A, l * p + j, val)
+                    sf_set(&!A, j * p + l, val); sf_set(&!A, l * p + j, val)
                     l = l + 1
                 }
-                write_f64(B, j * 2 + 0, read_f64(mm0, sb + j)); write_f64(B, j * 2 + 1, read_f64(mm1, sb + j))
+                sf_set(&!B, j * 2 + 0, sf_get(&mm0, sb + j)); sf_set(&!B, j * 2 + 1, sf_get(&mm1, sb + j))
                 j = j + 1
             }
             // Gaussian elimination with partial pivot, 2 RHS columns
             var col: i64 = 0; var good = 1
             while col < p {
-                var piv = col; var pmax = read_f64(A, col * p + col); if pmax < 0.0 { pmax = 0.0 - pmax }
+                var piv = col; var pmax = sf_get(&A, col * p + col); if pmax < 0.0 { pmax = 0.0 - pmax }
                 var rr = col + 1
-                while rr < p { var av = read_f64(A, rr * p + col); if av < 0.0 { av = 0.0 - av }; if av > pmax { pmax = av; piv = rr }; rr = rr + 1 }
+                while rr < p { var av = sf_get(&A, rr * p + col); if av < 0.0 { av = 0.0 - av }; if av > pmax { pmax = av; piv = rr }; rr = rr + 1 }
                 if pmax < 0.000000000001 { good = 0; col = p } else {
-                    if piv != col { var t: i64 = 0; while t < p { let tmp = read_f64(A, col * p + t); write_f64(A, col * p + t, read_f64(A, piv * p + t)); write_f64(A, piv * p + t, tmp); t = t + 1 }; var tc: i64 = 0; while tc < 2 { let tb = read_f64(B, col * 2 + tc); write_f64(B, col * 2 + tc, read_f64(B, piv * 2 + tc)); write_f64(B, piv * 2 + tc, tb); tc = tc + 1 } }
-                    let pv = read_f64(A, col * p + col); var row2 = col + 1
-                    while row2 < p { let f = read_f64(A, row2 * p + col) / pv
-                        var t2: i64 = 0; while t2 < p { write_f64(A, row2 * p + t2, read_f64(A, row2 * p + t2) - f * read_f64(A, col * p + t2)); t2 = t2 + 1 }
-                        var t3: i64 = 0; while t3 < 2 { write_f64(B, row2 * 2 + t3, read_f64(B, row2 * 2 + t3) - f * read_f64(B, col * 2 + t3)); t3 = t3 + 1 }
+                    if piv != col { var t: i64 = 0; while t < p { let tmp = sf_get(&A, col * p + t); let pv2 = sf_get(&A, piv * p + t); sf_set(&!A, col * p + t, pv2); sf_set(&!A, piv * p + t, tmp); t = t + 1 }; var tc: i64 = 0; while tc < 2 { let tb = sf_get(&B, col * 2 + tc); let bp = sf_get(&B, piv * 2 + tc); sf_set(&!B, col * 2 + tc, bp); sf_set(&!B, piv * 2 + tc, tb); tc = tc + 1 } }
+                    let pv = sf_get(&A, col * p + col); var row2 = col + 1
+                    while row2 < p { let f = sf_get(&A, row2 * p + col) / pv
+                        var t2: i64 = 0; while t2 < p { let av = sf_get(&A, row2 * p + t2) - f * sf_get(&A, col * p + t2); sf_set(&!A, row2 * p + t2, av); t2 = t2 + 1 }
+                        var t3: i64 = 0; while t3 < 2 { let bv = sf_get(&B, row2 * 2 + t3) - f * sf_get(&B, col * 2 + t3); sf_set(&!B, row2 * 2 + t3, bv); t3 = t3 + 1 }
                         row2 = row2 + 1 }
                     col = col + 1
                 }
@@ -1198,11 +1201,11 @@ fn bf_group_mvlda(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
                 while rb >= 0 {
                     var cc: i64 = 0
                     while cc < 2 {
-                        var sm = read_f64(B, rb * 2 + cc)
+                        var sm = sf_get(&B, rb * 2 + cc)
                         var jj = rb + 1
-                        while jj < p { let wj = if cc == 0 { read_f64(w0, sb + jj) } else { read_f64(w1, sb + jj) }; sm = sm - read_f64(A, rb * p + jj) * wj; jj = jj + 1 }
-                        let sol = sm / read_f64(A, rb * p + rb)
-                        if cc == 0 { write_f64(w0, sb + rb, sol) } else { write_f64(w1, sb + rb, sol) }
+                        while jj < p { let wj = if cc == 0 { sf_get(&w0, sb + jj) } else { sf_get(&w1, sb + jj) }; sm = sm - sf_get(&A, rb * p + jj) * wj; jj = jj + 1 }
+                        let sol = sm / sf_get(&A, rb * p + rb)
+                        if cc == 0 { sf_set(&!w0, sb + rb, sol) } else { sf_set(&!w1, sb + rb, sol) }
                         cc = cc + 1
                     }
                     rb = rb - 1
@@ -1210,7 +1213,7 @@ fn bf_group_mvlda(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
                 // constants: -0.5 μ_cᵀ w_c + ln π_c
                 var mw0 = 0.0; var mw1 = 0.0
                 var jc: i64 = 0
-                while jc < p { mw0 = mw0 + read_f64(mm0, sb + jc) * read_f64(w0, sb + jc); mw1 = mw1 + read_f64(mm1, sb + jc) * read_f64(w1, sb + jc); jc = jc + 1 }
+                while jc < p { mw0 = mw0 + sf_get(&mm0, sb + jc) * sf_get(&w0, sb + jc); mw1 = mw1 + sf_get(&mm1, sb + jc) * sf_get(&w1, sb + jc); jc = jc + 1 }
                 cst0[g] = 0.0 - 0.5 * mw0 + ln(n0[g] / tot); cst1[g] = 0.0 - 0.5 * mw1 + ln(n1[g] / tot); ok[g] = 1.0
             }
         }
@@ -1218,19 +1221,19 @@ fn bf_group_mvlda(src: &BigFrame, key_col: i64, f0_col: i64, p: i64, y_col: i64,
     }
     i = 0
     while i < n {
-        let k = read_f64(kp, i) as i64
+        let k = bfc_get(&kp, i) as i64
         if k >= 0 && k < 1024 && ok[k] > 0.5 {
             let sb = k * p
             var d0 = cst0[k]; var d1 = cst1[k]
             var j: i64 = 0
-            while j < p { let xj = read_f64(read_i64(fptr, j) as *mut f64, i); d0 = d0 + xj * read_f64(w0, sb + j); d1 = d1 + xj * read_f64(w1, sb + j); j = j + 1 }
-            if mode == 0 { if d1 > d0 { write_f64(op, i, 1.0) } else { write_f64(op, i, 0.0) } } else { write_f64(op, i, 1.0 / (1.0 + exp(d0 - d1))) }
-        } else { write_f64(op, i, 0.0) }
+            while j < p { let xj = read_f64(si_get(&fptr, j) as *mut f64, i); d0 = d0 + xj * sf_get(&w0, sb + j); d1 = d1 + xj * sf_get(&w1, sb + j); j = j + 1 }
+            if mode == 0 { if d1 > d0 { bfcm_set(&op, i, 1.0) } else { bfcm_set(&op, i, 0.0) } } else { bfcm_set(&op, i, 1.0 / (1.0 + exp(d0 - d1))) }
+        } else { bfcm_set(&op, i, 0.0) }
         i = i + 1
     }
-    heap_free(fptr as *mut i8); heap_free(s0 as *mut i8); heap_free(s1 as *mut i8); heap_free(C0 as *mut i8); heap_free(C1 as *mut i8)
-    heap_free(w0 as *mut i8); heap_free(w1 as *mut i8); heap_free(mm0 as *mut i8); heap_free(mm1 as *mut i8); heap_free(xv as *mut i8)
-    heap_free(A as *mut i8); heap_free(B as *mut i8)
+    si_free(&!fptr); sf_free(&!s0); sf_free(&!s1); sf_free(&!C0); sf_free(&!C1)
+    sf_free(&!w0); sf_free(&!w1); sf_free(&!mm0); sf_free(&!mm1); sf_free(&!xv)
+    sf_free(&!A); sf_free(&!B)
     out
 }
 /// Per-group multivariate LDA predicted class (0/1). NATIVE + lean_single.

@@ -2340,7 +2340,9 @@ fn run_pkg_dispatch(args: ArgList, command_index: i64) with IO, Mut, Panic, Div,
     if command_index + 1 >= args.len {
         println("souc pkg: missing subcommand")
         println("  subcommands: init | build | audit | install | publish | info | self-test")
-        return
+        // A usage error must not exit 0. exit_process() is a no-op under the
+        // lean_single seed (E200); panic is the non-zero exit (rc=1).
+        panic("pkg failed: missing subcommand")
     }
 
     let subcommand = arg_list_get(args, command_index + 1)
@@ -2391,6 +2393,7 @@ fn run_pkg_dispatch(args: ArgList, command_index: i64) with IO, Mut, Panic, Div,
     }
     println("souc pkg: unknown subcommand: " + subcommand)
     println("  subcommands: init | build | audit | install | publish | info | self-test")
+    panic("pkg failed: unknown subcommand")
 }
 
 fn run_pkg_install_shorthand(args: ArgList, command_index: i64) with IO, Mut, Panic, Div, Alloc {
@@ -2405,7 +2408,7 @@ fn run_pkg_install_shorthand(args: ArgList, command_index: i64) with IO, Mut, Pa
     if str_len(name) == 0 {
         println("souc install: missing package name")
         println("  usage: souc install <name>[@<version>]")
-        return
+        panic("install failed: missing package name")
     }
     pkg_run_install(name, version)
 }
@@ -3433,6 +3436,28 @@ fn run_native_v2_emit_reloc_shape(args: ArgList, flag_index: i64) with IO, Mut, 
         return
     }
     print("native_v2_emit_exit_code: emitted label=reloc-shape path=")
+    print(out_path)
+    print("\n")
+}
+
+// Relocation-refusal discriminator: --native-v2-emit-sret-unknown-reloc <out_path>.
+// The sret witness route with one relocation of unknown kind 9 injected before
+// apply_relocations_into. It must refuse (rc 20) and leave <out_path> absent;
+// scripts/ci/native_reloc_sret_refusal_check.sh asserts both.
+fn run_native_v2_emit_sret_unknown_reloc(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
+    if flag_index + 1 >= args.len {
+        panic("native-v2-emit-sret-unknown-reloc: usage --native-v2-emit-sret-unknown-reloc <out_path>")
+    }
+    let out_path = arg_list_get(args, flag_index + 1)
+    let rc = compile_native_v2_sret_witness_inject_reloc_kind_to_file(out_path, 9)
+    if rc != 0 {
+        print("native_v2_emit_exit_code: FAIL to_file label=sret-unknown-reloc rc=")
+        print_int(rc as i64)
+        print("\n")
+        syscall6(60, rc as i64, 0, 0, 0, 0, 0)
+        return
+    }
+    print("native_v2_emit_exit_code: emitted label=sret-unknown-reloc path=")
     print(out_path)
     print("\n")
 }
@@ -30750,6 +30775,9 @@ fn main() with IO, Mut, Panic, Div, Alloc {
             return
         } else if mode == "--native-v2-emit-reloc-shape" {
             run_native_v2_emit_reloc_shape(args, arg_idx)
+            return
+        } else if mode == "--native-v2-emit-sret-unknown-reloc" {
+            run_native_v2_emit_sret_unknown_reloc(args, arg_idx)
             return
         } else if mode == "--native-v2-emit-call5" {
             run_native_v2_emit_call5(args, arg_idx)

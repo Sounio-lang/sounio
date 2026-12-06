@@ -720,6 +720,11 @@ var EXPR_HSHADOW_57: i64 = -1; var VAR_HSHADOW_57: [i64; 2048] = [-1; 2048]
 var EXPR_HSHADOW_66: i64 = -1; var VAR_HSHADOW_66: [i64; 2048] = [-1; 2048]
 var EXPR_HSHADOW_67: i64 = -1; var VAR_HSHADOW_67: [i64; 2048] = [-1; 2048]
 var EXPR_HSHADOW_77: i64 = -1; var VAR_HSHADOW_77: [i64; 2048] = [-1; 2048]
+// KL-16g: scratch snapshot of the 36 upper-triangle EXPR_HSHADOW_jk slots.
+// Order (j<=k): 00,01,02,03,11,12,13,22,23,33, 04..07,14..17,24..27,34..37,
+// 44..47,55..57,66,67,77. Live only between snapshot and the matching spill;
+// never across compile_stmt / compile_stmt_a64 (else-if reuses this array).
+var KL16G_HTRI: [i64; 36] = [-1; 36]
 
 // ─── #2776: first-order shadows of aggregate FIELDS ───
 // VAR_VSHADOW/VAR_SSHADOW_* describe a whole local, so a struct literal, a
@@ -1021,7 +1026,9 @@ fn st_private_access_blocked(si: i64, access_tok: i64) -> bool with Mut, Panic {
     if ST_PUBLIC[si as usize] != 0 {
         // #1386: a `pub struct` still hides its non-`pub` fields from other
         // modules (Madaros E259). Methods of the struct's own impl may use them.
-        if CURRENT_FN >= 0 && CURRENT_FN < 65536 && FN_RECV_HASH[CURRENT_FN as usize] == ST[(si * 130) as usize] { return false }
+        // FN_RECV_HASH is also inferred for free functions from their first parameter.
+        // Only a real impl method gets the impl visibility privilege.
+        if CURRENT_FN >= 0 && CURRENT_FN < 65536 && FN_IN_IMPL[CURRENT_FN as usize] != 0 && FN_RECV_HASH[CURRENT_FN as usize] == ST[(si * 130) as usize] { return false }
         let fi = st_field_index_by_tok(si, access_tok)
         if fi >= 0 {
             if ST_FPRIV[(si * 128 + fi) as usize] == 0 { return false }
@@ -3358,6 +3365,19 @@ fn emit_kl16e_spill_fo_h00_a64(
     emit_spill_shadow_slot_a64(m6, s6)
     emit_spill_shadow_slot_a64(m7, s7)
     emit_spill_shadow_slot_a64(mh, sh)
+    emit_pop_x0_a64()
+}
+
+// KL-16g a64: spill the snapshotted Hessian triangle into 36 consecutive
+// join slots. Preserves the primal in x0. Caller must snapshot immediately
+// before this call; the array is not live across compile_stmt_a64.
+fn kl16g_spill_htri_a64(base: i64) with Mut, Panic {
+    emit_push_a64()
+    var i: i64 = 0
+    while i < 36 {
+        emit_spill_shadow_slot_a64(base + i, KL16G_HTRI[i as usize])
+        i = i + 1
+    }
     emit_pop_x0_a64()
 }
 
@@ -7102,37 +7122,6 @@ fn stmt_is_deref_field_store(p0: i64) -> bool with Panic, Mut {
     return TK[(p0 + 6) as usize] == 16
 }
 
-// (*name).field.field = expr  — two-level nested field store through a *mut/ref.
-// Tokens: ( * name ) . field . field =  →  6 19 3 7 50 3 50 3 16
-// Without this, the two-field LHS fell to the generic assignment path, which
-// materialised the intermediate INLINE struct field as a value-copy, wrote into
-// the copy, and discarded it (reads back as 0) — the nested-*mut-write bug.
-fn stmt_is_deref_field_field_store(p0: i64) -> bool with Panic, Mut {
-    if TK[p0 as usize] != 6 { return false }
-    if TK[(p0 + 1) as usize] != 19 { return false }
-    if TK[(p0 + 2) as usize] != 3 { return false }
-    if TK[(p0 + 3) as usize] != 7 { return false }
-    if TK[(p0 + 4) as usize] != 50 { return false }
-    if TK[(p0 + 5) as usize] != 3 { return false }
-    if TK[(p0 + 6) as usize] != 50 { return false }
-    if TK[(p0 + 7) as usize] != 3 { return false }
-    return TK[(p0 + 8) as usize] == 16
-}
-
-// (*name).field.field[idx] = expr  — two-level nested ARRAY-field store.
-// Tokens: ( * name ) . field . field [ … ] =  →  6 19 3 7 50 3 50 3 41 …
-fn stmt_is_deref_field_field_array_store(p0: i64) -> bool with Panic, Mut {
-    if TK[p0 as usize] != 6 { return false }
-    if TK[(p0 + 1) as usize] != 19 { return false }
-    if TK[(p0 + 2) as usize] != 3 { return false }
-    if TK[(p0 + 3) as usize] != 7 { return false }
-    if TK[(p0 + 4) as usize] != 50 { return false }
-    if TK[(p0 + 5) as usize] != 3 { return false }
-    if TK[(p0 + 6) as usize] != 50 { return false }
-    if TK[(p0 + 7) as usize] != 3 { return false }
-    return TK[(p0 + 8) as usize] == 41
-}
-
 // (*name).field[idx] = expr  — explicit-deref store into a struct's ARRAY field.
 // Tokens: ( * name ) . field [ ... ] =  →  6 19 3 7 50 3 41 ... 42 16
 // lean_single had detectors for (*p)[i]=, (*p)=, and (*p).f= but NOT this one, so
@@ -9823,6 +9812,28 @@ fn cfold_expr_at(p: i64) -> i64 with Panic, Mut, Div {
     return v
 }
 
+// #1495: a named integer constant as an array length -- `[T; N]` in a type and
+// `[V; N]` in a repeat initializer. Every array path reads the length as
+// TV[tok] of an integer-literal token, so after scan_all_consts has folded the
+// constants, a `; NAME ]` whose NAME is an integer constant is rewritten in
+// place to that literal. Locals happened to work (the decl path re-read the
+// value); a struct FIELD `arr: [bool; N]` got length 0, so its literal was
+// rejected with "missing field". The pattern cannot occur outside an array
+// length: a `;` statement separator is never followed by `NAME ]`.
+fn fold_named_const_array_lengths() with Panic, Mut {
+    var p: i64 = 0
+    while p + 2 < TC {
+        if TK[p as usize] == 27 && TK[(p + 1) as usize] == 3 && TK[(p + 2) as usize] == 42 {
+            let q = p + 1
+            if const_find_val(TS[q as usize], TE[q as usize]) != 0 && CONST_TYPE[CONST_FOUND_IDX as usize] == 1 && CONST_FOUND_VAL >= 0 {
+                TK[q as usize] = 4
+                TV[q as usize] = CONST_FOUND_VAL
+            }
+        }
+        p = p + 1
+    }
+}
+
 fn scan_all_consts() with IO, Panic, Mut, Div {
     CONST_COUNT = 0
     var p: i64 = 0
@@ -10890,6 +10901,49 @@ fn var_find_idx(ns: i64, ne: i64) -> i64 with Panic, Mut {
     return -1
 }
 
+// Spec §7.2.1 (escape rule): `Mut` describes mutation the CALLER can observe.
+// A store whose root is a by-value binding of the current frame (a local `var`
+// or a by-value parameter) dies with the frame and does not require `Mut`.
+// Stores rooted at a global, at a reference/raw pointer (the auto-deref forms
+// are routed elsewhere and keep their unconditional check), or made inside a
+// closure body (captures may outlive the frame) still require it. #2834, #1157.
+fn store_root_is_frame_local(name_tok: i64) -> bool with Panic, Mut, Div {
+    if CL_DEPTH > 0 { return false }
+    let lvi = var_find_idx(TS[name_tok as usize], TE[name_tok as usize])
+    if lvi < 0 { return false }
+    let ty = VAR_TY[lvi as usize]
+    let th = VAR_TY_HASH[lvi as usize]
+    if type_is_pointer_like(ty, th) { return false }
+    // An unsized `[T]` binding is a view of storage it does not own: a write
+    // through it can be visible to the caller, so it is not frame-local.
+    if ty == 8 && VAR_ALEN[lvi as usize] <= 0 && arr_hash_alen(th) <= 0 { return false }
+    return true
+}
+
+
+fn local_store_needs_mut(name_tok: i64) -> bool with Panic, Mut, Div {
+    if current_fn_allows_mutation() { return false }
+    return store_root_is_frame_local(name_tok) == false
+}
+
+// `x = v` rebinds the local `x` itself. Even when `x` holds a reference or a
+// raw pointer, the store goes to x's own frame slot and the caller sees no
+// change: a write THROUGH x is `*x = v` / `x.f = v`, handled by the deref and
+// field stores. So a rebind needs Mut only for a global, inside a closure body
+// (captures), or for an unsized `[T]` view, whose whole-array assignment copies
+// into the storage it views. Found by #1494: `current = &(*list).tail` in
+// module_frontend.sio's list walkers (only `with Alloc`) was E035.
+fn local_rebind_needs_mut(name_tok: i64) -> bool with Panic, Mut, Div {
+    if current_fn_allows_mutation() { return false }
+    if CL_DEPTH > 0 { return true }
+    let lvi = var_find_idx(TS[name_tok as usize], TE[name_tok as usize])
+    if lvi < 0 { return true }
+    let ty = VAR_TY[lvi as usize]
+    let th = VAR_TY_HASH[lvi as usize]
+    if ty == 8 && VAR_ALEN[lvi as usize] <= 0 && arr_hash_alen(th) <= 0 { return true }
+    return false
+}
+
 fn var_find_ty(ns: i64, ne: i64) -> i64 with Panic, Mut {
     var i: i64 = VAR_COUNT - 1
     while i >= 0 {
@@ -11220,6 +11274,100 @@ fn emit_kl16e_spill_fo_h00(
     emit_spill_shadow_slot(m6, s6)
     emit_spill_shadow_slot(m7, s7)
     emit_spill_shadow_slot(mh, sh)
+    em(0x58)  // pop rax
+}
+
+// KL-16g: copy the 36 EXPR_HSHADOW_jk slots into KL16G_HTRI. Fixed order
+// (j<=k): 00 01 02 03 11 12 13 22 23 33, then 04..07 14..17 24..27 34..37,
+// then 44..47 55 56 57 66 67 77.
+fn kl16g_snapshot_htri() with Mut {
+    KL16G_HTRI[0] = EXPR_HSHADOW_00
+    KL16G_HTRI[1] = EXPR_HSHADOW_01
+    KL16G_HTRI[2] = EXPR_HSHADOW_02
+    KL16G_HTRI[3] = EXPR_HSHADOW_03
+    KL16G_HTRI[4] = EXPR_HSHADOW_11
+    KL16G_HTRI[5] = EXPR_HSHADOW_12
+    KL16G_HTRI[6] = EXPR_HSHADOW_13
+    KL16G_HTRI[7] = EXPR_HSHADOW_22
+    KL16G_HTRI[8] = EXPR_HSHADOW_23
+    KL16G_HTRI[9] = EXPR_HSHADOW_33
+    KL16G_HTRI[10] = EXPR_HSHADOW_04
+    KL16G_HTRI[11] = EXPR_HSHADOW_05
+    KL16G_HTRI[12] = EXPR_HSHADOW_06
+    KL16G_HTRI[13] = EXPR_HSHADOW_07
+    KL16G_HTRI[14] = EXPR_HSHADOW_14
+    KL16G_HTRI[15] = EXPR_HSHADOW_15
+    KL16G_HTRI[16] = EXPR_HSHADOW_16
+    KL16G_HTRI[17] = EXPR_HSHADOW_17
+    KL16G_HTRI[18] = EXPR_HSHADOW_24
+    KL16G_HTRI[19] = EXPR_HSHADOW_25
+    KL16G_HTRI[20] = EXPR_HSHADOW_26
+    KL16G_HTRI[21] = EXPR_HSHADOW_27
+    KL16G_HTRI[22] = EXPR_HSHADOW_34
+    KL16G_HTRI[23] = EXPR_HSHADOW_35
+    KL16G_HTRI[24] = EXPR_HSHADOW_36
+    KL16G_HTRI[25] = EXPR_HSHADOW_37
+    KL16G_HTRI[26] = EXPR_HSHADOW_44
+    KL16G_HTRI[27] = EXPR_HSHADOW_45
+    KL16G_HTRI[28] = EXPR_HSHADOW_46
+    KL16G_HTRI[29] = EXPR_HSHADOW_47
+    KL16G_HTRI[30] = EXPR_HSHADOW_55
+    KL16G_HTRI[31] = EXPR_HSHADOW_56
+    KL16G_HTRI[32] = EXPR_HSHADOW_57
+    KL16G_HTRI[33] = EXPR_HSHADOW_66
+    KL16G_HTRI[34] = EXPR_HSHADOW_67
+    KL16G_HTRI[35] = EXPR_HSHADOW_77
+}
+
+// KL-16g: after the join, each EXPR_HSHADOW_jk names merge_h_base + index.
+fn kl16g_bind_htri(base: i64) with Mut {
+    EXPR_HSHADOW_00 = base + 0
+    EXPR_HSHADOW_01 = base + 1
+    EXPR_HSHADOW_02 = base + 2
+    EXPR_HSHADOW_03 = base + 3
+    EXPR_HSHADOW_11 = base + 4
+    EXPR_HSHADOW_12 = base + 5
+    EXPR_HSHADOW_13 = base + 6
+    EXPR_HSHADOW_22 = base + 7
+    EXPR_HSHADOW_23 = base + 8
+    EXPR_HSHADOW_33 = base + 9
+    EXPR_HSHADOW_04 = base + 10
+    EXPR_HSHADOW_05 = base + 11
+    EXPR_HSHADOW_06 = base + 12
+    EXPR_HSHADOW_07 = base + 13
+    EXPR_HSHADOW_14 = base + 14
+    EXPR_HSHADOW_15 = base + 15
+    EXPR_HSHADOW_16 = base + 16
+    EXPR_HSHADOW_17 = base + 17
+    EXPR_HSHADOW_24 = base + 18
+    EXPR_HSHADOW_25 = base + 19
+    EXPR_HSHADOW_26 = base + 20
+    EXPR_HSHADOW_27 = base + 21
+    EXPR_HSHADOW_34 = base + 22
+    EXPR_HSHADOW_35 = base + 23
+    EXPR_HSHADOW_36 = base + 24
+    EXPR_HSHADOW_37 = base + 25
+    EXPR_HSHADOW_44 = base + 26
+    EXPR_HSHADOW_45 = base + 27
+    EXPR_HSHADOW_46 = base + 28
+    EXPR_HSHADOW_47 = base + 29
+    EXPR_HSHADOW_55 = base + 30
+    EXPR_HSHADOW_56 = base + 31
+    EXPR_HSHADOW_57 = base + 32
+    EXPR_HSHADOW_66 = base + 33
+    EXPR_HSHADOW_67 = base + 34
+    EXPR_HSHADOW_77 = base + 35
+}
+
+// KL-16g x86: spill the snapshotted Hessian triangle. Preserves rax.
+// Caller snapshots immediately before this call.
+fn kl16g_spill_htri(base: i64) with Mut {
+    em(0x50)  // push rax
+    var i: i64 = 0
+    while i < 36 {
+        emit_spill_shadow_slot(base + i, KL16G_HTRI[i as usize])
+        i = i + 1
+    }
     em(0x58)  // pop rax
 }
 
@@ -16844,6 +16992,7 @@ fn compile_borrow_primary_x86() with IO, Mut, Panic, Div {
                     inner_ty = 0
                     inner_hash = 0
                 } else {
+                    if st_private_access_denied(si, f_tok) { tc_error_hard(f_tok, "private struct field borrow") }
                     ST_QUERY_NS = TS[f_tok as usize]
                     ST_QUERY_NE = TE[f_tok as usize]
                     let off = st_field_offset(si, fh)
@@ -17193,6 +17342,7 @@ fn compile_borrow_primary_x86() with IO, Mut, Panic, Div {
                 inner_ty = 0
                 inner_hash = 0
             } else {
+                if st_private_access_denied(si, f_tok) { tc_error_hard(f_tok, "private struct field borrow") }
                 ST_QUERY_NS = TS[f_tok as usize]
                 ST_QUERY_NE = TE[f_tok as usize]
                 let off = st_field_offset(si, fh)
@@ -29315,6 +29465,83 @@ fn tuple_destructure_from_ptr_a64(pat_start: i64, tup_hash: i64, ptr_slot: i64) 
     }
 }
 
+// E-STRUCT-PATTERN: refuse a struct pattern lean_single cannot lower, instead of emitting a
+// binary with unbound or mis-bound locals. The parser used to treat every ident
+// inside `{ }` as a field name, so `P { first: a }` never bound `a` (E200 later,
+// or a silent wrong value when `a` resolved to an outer local -- exit 139 on
+// PR #2802) and `P { first: second, second: first }` compiled clean, unswapped.
+fn struct_pat_refuse(tok: i64, msg: string) with IO, Mut, Panic {
+    print("error[E-STRUCT-PATTERN]: unsupported struct pattern: ")
+    print(msg)
+    print(" at ")
+    print_src_loc_for_tok(tok)
+    print(" (bundle line ")
+    print_int(TL[tok as usize])
+    print(")\n")
+    tc_mark_failed()
+}
+
+// Token index just past the `}` closing the struct pattern opened at open_tok.
+fn struct_pat_skip(open_tok: i64) -> i64 with Panic, Mut {
+    var p = open_tok
+    var depth: i64 = 0
+    while p < TC && TK[p as usize] != 0 {
+        if TK[p as usize] == 8 { depth = depth + 1 }
+        if TK[p as usize] == 9 {
+            depth = depth - 1
+            if depth == 0 { return p + 1 }
+        }
+        p = p + 1
+    }
+    return p
+}
+
+// Validate a struct pattern `{ ... }` (pat_start = token index of '{').
+// Accepted elements: `field`, `field: name`, `field: _`, `..`. Every named field
+// must exist on the struct. Returns false (after E-STRUCT-PATTERN) on anything else.
+fn struct_pat_check(pat_start: i64, si: i64) -> bool with IO, Mut, Panic, Div {
+    var ok: i64 = 1
+    var pp = pat_start + 1
+    while TK[pp as usize] != 9 && TK[pp as usize] != 0 {
+        let tk = TK[pp as usize]
+        if tk == 28 || tk == 63 { pp = pp + 1; continue }
+        if tk != 3 {
+            struct_pat_refuse(pp, "lean_single binds only `field`, `field: name`, `field: _` and `..`")
+            return false
+        }
+        let fns = TS[pp as usize]
+        let fne = TE[pp as usize]
+        let ftok = pp
+        pp = pp + 1
+        var shorthand_wild: i64 = 0
+        if TK[pp as usize] == 43 {
+            pp = pp + 1
+            if TK[pp as usize] != 3 || (TK[(pp + 1) as usize] != 28 && TK[(pp + 1) as usize] != 9) {
+                struct_pat_refuse(pp, "nested or literal sub-pattern is not supported by lean_single; bind the field to a name and match on it separately")
+                return false
+            }
+            pp = pp + 1
+        } else if TK[pp as usize] != 28 && TK[pp as usize] != 9 {
+            struct_pat_refuse(pp, "lean_single binds only `field`, `field: name`, `field: _` and `..`")
+            return false
+        } else if fne - fns == 1 && sb(fns) == 95 {
+            shorthand_wild = 1
+        }
+        if shorthand_wild == 0 {
+            ST_QUERY_NS = fns
+            ST_QUERY_NE = fne
+            let off = st_field_offset(si, gl_name_hash(fns, fne))
+            ST_QUERY_NS = -1
+            ST_QUERY_NE = -1
+            if off < 0 {
+                struct_pat_refuse(ftok, "unknown field")
+                ok = 0
+            }
+        }
+    }
+    return ok == 1
+}
+
 // Struct pattern destructuring: let Point { x, y } = expr  (x86-64)
 // pat_start = token index of '{'; si = struct table index; ptr_slot = saved struct pointer
 fn struct_destructure_x86(pat_start: i64, si: i64, ptr_slot: i64) with IO, Mut, Panic, Div {
@@ -29322,18 +29549,27 @@ fn struct_destructure_x86(pat_start: i64, si: i64, ptr_slot: i64) with IO, Mut, 
         tc_error_hard(pat_start, "private struct field access")
         return
     }
+    if struct_pat_check(pat_start, si) == false { return }
     var pp = pat_start + 1
     while TK[pp as usize] != 9 && TK[pp as usize] != 0 {
-        if TK[pp as usize] == 28 { pp = pp + 1; continue }
+        // `,` and `..` (shape already validated by struct_pat_check)
         if TK[pp as usize] != 3 { pp = pp + 1; continue }
-        let pns = TS[pp as usize]
-        let pne = TE[pp as usize]
-        let fh = gl_name_hash(pns, pne)
+        let fns = TS[pp as usize]
+        let fne = TE[pp as usize]
+        let fh = gl_name_hash(fns, fne)
         pp = pp + 1
+        // `field: name` binds `name`; shorthand `field` binds `field`.
+        var pns = fns
+        var pne = fne
+        if TK[pp as usize] == 43 {
+            pns = TS[(pp + 1) as usize]
+            pne = TE[(pp + 1) as usize]
+            pp = pp + 2
+        }
         let is_wild = if pne - pns == 1 && sb(pns) == 95 { 1 } else { 0 }
         if is_wild == 1 { continue }
-        ST_QUERY_NS = pns
-        ST_QUERY_NE = pne
+        ST_QUERY_NS = fns
+        ST_QUERY_NE = fne
         let off = st_field_offset(si, fh)
         if off < 0 { tc_error(pp - 1, "unknown struct field in pattern"); continue }
         let fty = st_field_ty(si, fh)
@@ -29361,18 +29597,27 @@ fn struct_destructure_a64(pat_start: i64, si: i64, ptr_slot: i64) with IO, Mut, 
         tc_error_hard(pat_start, "private struct field access")
         return
     }
+    if struct_pat_check(pat_start, si) == false { return }
     var pp = pat_start + 1
     while TK[pp as usize] != 9 && TK[pp as usize] != 0 {
-        if TK[pp as usize] == 28 { pp = pp + 1; continue }
+        // `,` and `..` (shape already validated by struct_pat_check)
         if TK[pp as usize] != 3 { pp = pp + 1; continue }
-        let pns = TS[pp as usize]
-        let pne = TE[pp as usize]
-        let fh = gl_name_hash(pns, pne)
+        let fns = TS[pp as usize]
+        let fne = TE[pp as usize]
+        let fh = gl_name_hash(fns, fne)
         pp = pp + 1
+        // `field: name` binds `name`; shorthand `field` binds `field`.
+        var pns = fns
+        var pne = fne
+        if TK[pp as usize] == 43 {
+            pns = TS[(pp + 1) as usize]
+            pne = TE[(pp + 1) as usize]
+            pp = pp + 2
+        }
         let is_wild = if pne - pns == 1 && sb(pns) == 95 { 1 } else { 0 }
         if is_wild == 1 { continue }
-        ST_QUERY_NS = pns
-        ST_QUERY_NE = pne
+        ST_QUERY_NS = fns
+        ST_QUERY_NE = fne
         let off = st_field_offset(si, fh)
         if off < 0 { tc_error(pp - 1, "unknown struct field in pattern"); continue }
         let fty = st_field_ty(si, fh)
@@ -29584,6 +29829,30 @@ fn resolve_field_struct_index(ns: i64, ne: i64, fh: i64) -> i64 with Panic, Div,
         sj = sj + 1
     }
     return -1
+}
+
+// `name.field[idx] = e`: frame-local only when the root is and the field is a
+// SIZED inline array (an unsized `[T]` field is a view that can alias).
+fn field_array_store_needs_mut(name_tok: i64) -> bool with Panic, Mut, Div {
+    if current_fn_allows_mutation() { return false }
+    if store_root_is_frame_local(name_tok) == false { return true }
+    let ns = TS[name_tok as usize]
+    let ne = TE[name_tok as usize]
+    let fns = TS[(name_tok + 2) as usize]
+    let fne = TE[(name_tok + 2) as usize]
+    let fh = gl_name_hash(fns, fne)
+    ST_QUERY_NS = fns
+    ST_QUERY_NE = fne
+    let si = resolve_field_struct_index(ns, ne, fh)
+    var sized = false
+    if si >= 0 {
+        let fty = st_field_ty(si, fh)
+        let fhash = st_field_hash(si, fh)
+        sized = fty == 8 && arr_hash_alen(fhash) > 0
+    }
+    ST_QUERY_NS = -1
+    ST_QUERY_NE = -1
+    return sized == false
 }
 
 fn compile_field_array_store_x86() with IO, Mut, Panic, Div {
@@ -29890,7 +30159,7 @@ fn compile_value_field_field_store_x86() with IO, Mut, Panic, Div {
     let name_tok = EP + 0
     let f1_tok = EP + 2
     let f2_tok = EP + 4
-    if current_fn_allows_mutation() == false {
+    if local_store_needs_mut(name_tok) {
         tc_effect_violation(f2_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
     }
     let ns = TS[name_tok as usize]
@@ -30826,7 +31095,7 @@ fn compile_value_field_field_store_a64() with IO, Mut, Panic, Div {
     let name_tok = EP + 0
     let f1_tok = EP + 2
     let f2_tok = EP + 4
-    if current_fn_allows_mutation() == false {
+    if local_store_needs_mut(name_tok) {
         tc_effect_violation(f2_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
     }
     let ns = TS[name_tok as usize]
@@ -31089,7 +31358,7 @@ fn compile_array_elem_field_store_x86() with IO, Mut, Panic, Div {
     let name_tok = EP
     let ns = TS[EP as usize]
     let ne = TE[EP as usize]
-    if current_fn_allows_mutation() == false {
+    if local_store_needs_mut(name_tok) {
         tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
     }
     var array_hash: i64 = 0
@@ -31627,6 +31896,20 @@ fn compile_deref_field_field_array_store_x86() with IO, Mut, Panic, Div {
     }
 }
 
+fn compile_store_operand(arm64: bool) with IO, Mut, Panic, Div {
+    if arm64 { compile_or_a64() } else { compile_or() }
+}
+
+fn emit_store_field_offset(offset: i64, arm64: bool) with Mut, Panic, Div {
+    if offset == 0 { return }
+    if arm64 {
+        emit_imm64_reg_a64(11, offset)
+        em32(0x8B0B0000)  // add x0, x0, x11
+    } else {
+        em(0x48); em(0x8d); em(0x80); em32(offset)  // lea rax, [rax+offset]
+    }
+}
+
 // (*name)<chain>.field = expr where <chain> crosses at least one index — see
 // stmt_is_deref_indexed_elem_field_store. Walks the lvalue chain, materialising a real
 // element ADDRESS instead of a value-copy:
@@ -31635,7 +31918,7 @@ fn compile_deref_field_field_array_store_x86() with IO, Mut, Panic, Div {
 // and stores the RHS at the final address + accumulated offset. Because it returns before
 // the expression-statement fall-through, the statement is also correctly typed as a unit
 // (LAST_STMT_HAS_VALUE stays 0), which is what makes it legal as a tail-if arm.
-fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
+fn compile_chained_field_store(arm64: bool) with IO, Mut, Panic, Div {
     // Serves BOTH root spellings, which differ only in where the name sits and how many
     // tokens precede the chain: `(*name)<chain>` and the auto-deref `name<chain>`. The
     // pointee is loaded identically for both, so the chain walk below is shared verbatim.
@@ -31697,7 +31980,7 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if lslot < 0 || lvi < 0 {
         tc_error_hard(name_tok, "field access through deref requires ref or pointer binding")
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
     // Base address: emit_load_var(lslot) below, identical to the read path for BOTH a
@@ -31706,6 +31989,12 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     var cur_ty = VAR_TY[lvi as usize]
     var cur_hash = VAR_TY_HASH[lvi as usize]
     if type_is_pointer_like(cur_ty, cur_hash) {
+        if root_inner == 1 && cur_ty == 10 && ref_hash_mut(cur_hash) == 0 {
+            tc_shared_ref_store(name_tok)
+            EP = eq_pos + 1
+            compile_store_operand(arm64)
+            return
+        }
         cur_ty = ptr_hash_inner_ty(VAR_TY_HASH[lvi as usize])
         cur_hash = ptr_hash_inner_hash(VAR_TY_HASH[lvi as usize])
     } else {
@@ -31717,7 +32006,7 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
         if TK[EP as usize] == 6 && root_inner == 0 {
             tc_error_hard(name_tok, "field access through deref requires ref or pointer binding")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
     }
@@ -31729,11 +32018,11 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if cur_ty != 6 && cur_ty != 8 {
         tc_error_hard(name_tok, "field access through pointer/ref requires struct or array pointee")
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
     EP = chain_start  // past `( * name … )` or past the bare `name`
-    emit_load_var(lslot)  // rax = base pointer
+    if arm64 { emit_load_var_a64(lslot) } else { emit_load_var(lslot) }
     var pending_off: i64 = 0
     // `(*name.field…)` root: walk the INNER field chain inside the parens, accumulating inline
     // offsets, then LOAD the pointer stored in the final inner field. That load is the deref
@@ -31780,23 +32069,29 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
         }
         if inner_bad == 1 {
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
         if type_is_pointer_like(cur_ty, cur_hash) == false {
             tc_error_hard(name_tok, "deref of a struct field requires a pointer-typed field")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
-        if inner_off != 0 { em(0x48); em(0x8d); em(0x80); em32(inner_off) }  // lea rax,[rax+off]
-        em(0x48); em(0x8b); em(0x00)  // mov rax,[rax] — the pointer held in the field
+        if cur_ty == 10 && ref_hash_mut(cur_hash) == 0 {
+            tc_shared_ref_store(ip - 1)
+            EP = eq_pos + 1
+            compile_store_operand(arm64)
+            return
+        }
+        emit_store_field_offset(inner_off, arm64)
+        if arm64 { em32(0xF9400000) } else { em(0x48); em(0x8b); em(0x00) }  // load the pointer field
         cur_ty = ptr_hash_inner_ty(cur_hash)
         cur_hash = ptr_hash_inner_hash(cur_hash)
         if cur_ty != 6 && cur_ty != 8 {
             tc_error_hard(name_tok, "field access through pointer/ref requires struct or array pointee")
             EP = eq_pos + 1
-            compile_or()
+            compile_store_operand(arm64)
             return
         }
     }
@@ -31874,30 +32169,38 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
                 let esiz_t = arr_hash_esiz(cur_hash)
                 let elem_ty_t = arr_hash_elem_ty(cur_hash)
                 let elem_hash_t = arr_hash_elem_hash(cur_hash)
-                if pending_off != 0 { em(0x48); em(0x8d); em(0x80); em32(pending_off) }
+                emit_store_field_offset(pending_off, arm64)
                 let arr_slot = NEXT_SLOT
                 NEXT_SLOT = NEXT_SLOT + 1
-                emit_store_var(arr_slot)  // save the array base address
+                if arm64 { emit_store_var_a64(arr_slot) } else { emit_store_var(arr_slot) }
                 EP = EP + 1               // skip [
-                compile_or()              // index in rax
+                compile_store_operand(arm64)              // evaluate the index
                 if TK[EP as usize] == 37 { EP = EP + 1; EP = EP + 1 }  // 'as usize'
                 if TK[EP as usize] == 42 { EP = EP + 1 }  // ]
                 if TK[EP as usize] == 16 { EP = EP + 1 }  // =
-                em(0x50)                  // push index
-                compile_or()              // rhs in rax
+                if arm64 { emit_push_a64() } else { em(0x50) }  // push index
+                compile_store_operand(arm64)              // evaluate the right-hand side
                 let rhs_ty_t = EXPR_TY
                 let rhs_hash_t = EXPR_TY_HASH
                 if ty_eq(elem_ty_t, elem_hash_t, rhs_ty_t, rhs_hash_t) == false {
                     tc_error(EP - 1, "assignment type mismatch")
                 }
-                materialize_aggregate_array_element_x86(cur_hash)
-                em(0x48); em(0x89); em(0xc2)  // mov rdx, rax (value or fresh element ptr)
-                em(0x59)                      // pop rcx (index)
-                emit_load_var(arr_slot)       // rax = array base
-                if esiz_t == 8 {
-                    em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
+                if arm64 {
+                    materialize_aggregate_array_element_a64(cur_hash)
+                    em32(0xAA0003EA)  // mov x10, x0 (value)
+                    emit_pop_x1_a64() // index
+                    emit_load_var_a64(arr_slot)
+                    if esiz_t == 8 { em32(0xF821780A) } else { em32(0x3821680A) }
                 } else {
-                    em(0x88); em(0x14); em(0x08)            // mov [rax + rcx], dl
+                    materialize_aggregate_array_element_x86(cur_hash)
+                    em(0x48); em(0x89); em(0xc2)  // mov rdx, rax (value or fresh element ptr)
+                    em(0x59)                      // pop rcx (index)
+                    emit_load_var(arr_slot)       // rax = array base
+                    if esiz_t == 8 {
+                        em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
+                    } else {
+                        em(0x88); em(0x14); em(0x08)            // mov [rax + rcx], dl
+                    }
                 }
                 return
             }
@@ -31915,16 +32218,21 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
                 done = 1
                 continue
             }
-            if pending_off != 0 { em(0x48); em(0x8d); em(0x80); em32(pending_off) }  // lea rax,[rax+off]
+            emit_store_field_offset(pending_off, arm64)
             pending_off = 0
-            em(0x50)      // push array base
+            if arm64 { emit_push_a64() } else { em(0x50) }  // push array base
             EP = EP + 1   // skip [
-            compile_or()  // index in rax
+            compile_store_operand(arm64)  // evaluate the index
             if TK[EP as usize] == 37 { EP = EP + 1; EP = EP + 1 }  // 'as usize'
             if TK[EP as usize] == 42 { EP = EP + 1 }  // ]
-            em(0x48); em(0x89); em(0xc2)            // mov rdx, rax (index)
-            em(0x59)                                // pop rcx (array base)
-            em(0x48); em(0x8b); em(0x04); em(0xd1)  // mov rax, [rcx + rdx*8] (element ptr)
+            if arm64 {
+                emit_pop_x1_a64()
+                em32(0xF8607820)  // ldr x0, [x1, x0, lsl #3] (element pointer)
+            } else {
+                em(0x48); em(0x89); em(0xc2)            // mov rdx, rax (index)
+                em(0x59)                                // pop rcx (array base)
+                em(0x48); em(0x8b); em(0x04); em(0xd1)  // mov rax, [rcx + rdx*8] (element ptr)
+            }
             cur_ty = elem_ty
             cur_hash = elem_hash
             continue
@@ -31935,15 +32243,15 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     }
     if failed == 1 {
         EP = eq_pos + 1
-        compile_or()
+        compile_store_operand(arm64)
         return
     }
-    // rax = pointer to the object that owns the final field.
+    // Save the address of the object that owns the final field before evaluating the RHS.
     let addr_slot = NEXT_SLOT
     NEXT_SLOT = NEXT_SLOT + 1
-    emit_store_var(addr_slot)
+    if arm64 { emit_store_var_a64(addr_slot) } else { emit_store_var(addr_slot) }
     if TK[EP as usize] == 16 { EP = EP + 1 }  // skip =
-    compile_or()  // rhs in rax
+    compile_store_operand(arm64)  // evaluate the right-hand side
     let rhs_ty = EXPR_TY
     let rhs_ty_hash = EXPR_TY_HASH
     // Severity note: soft, matching every other deref-store handler in this file
@@ -31955,7 +32263,11 @@ fn compile_deref_indexed_elem_field_store_x86() with IO, Mut, Panic, Div {
     if ty_eq(target_ty, target_hash, rhs_ty, rhs_ty_hash) == false {
         tc_error(EP - 1, "assignment type mismatch")
     }
-    emit_store_to_pointer_offset_x86(addr_slot, pending_off, target_ty, target_hash)
+    if arm64 {
+        emit_store_to_pointer_offset_a64(addr_slot, pending_off, target_ty, target_hash)
+    } else {
+        emit_store_to_pointer_offset_x86(addr_slot, pending_off, target_ty, target_hash)
+    }
 }
 
 // The zero is in rax / x0; describe it the way compile_or() would describe the
@@ -32239,8 +32551,14 @@ fn compile_stmt() with IO, Mut, Panic, Div {
         return
     }
 
-    // Skip hypothesis/outcome sub-blocks inside study (these are metadata, not code)
-    if k == 3 && (src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "hypothesis") || src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "outcome")) {
+    // Skip hypothesis/outcome sub-blocks inside study (these are metadata, not code).
+    // Soft keywords, like `unit` above: only `hypothesis {` / `hypothesis H1 {`
+    // (and the same for `outcome`) open a sub-block. Any other statement that
+    // starts with the identifier -- `outcome = outcome + 1`, `outcome + n` as a
+    // tail expression -- is ordinary code; it used to be skipped up to the next
+    // brace and silently dropped.
+    if k == 3 && (src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "hypothesis") || src_match(TS[EP as usize], TE[EP as usize] - TS[EP as usize], "outcome"))
+        && (TK[(EP + 1) as usize] == 8 || (TK[(EP + 1) as usize] == 3 && TK[(EP + 2) as usize] == 8)) {
         EP = EP + 1  // skip keyword
         // Skip to and past the block { ... }
         while TK[EP as usize] != 8 && TK[EP as usize] != 9 && TK[EP as usize] != 0 { EP = EP + 1 }
@@ -32994,7 +33312,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
 
     // x.field[outer][inner] = expr (nested array double-subscript store)
     if stmt_is_field_array_array_store(EP) {
-        if current_fn_allows_mutation() == false {
+        if field_array_store_needs_mut(EP) {
             tc_effect_violation(EP, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         compile_field_array_array_store_x86()
@@ -33021,7 +33339,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     }
     // x.field[idx] = expr
     if stmt_is_field_array_store(EP) {
-        if current_fn_allows_mutation() == false {
+        if field_array_store_needs_mut(EP) {
             tc_effect_violation(EP, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         compile_field_array_store_x86()
@@ -33039,7 +33357,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
 
     // x.array_field[idx].field = expr
     if stmt_is_indexed_field_field_store(EP) {
-        if current_fn_allows_mutation() == false {
+        if field_array_store_needs_mut(EP) {
             tc_effect_violation(EP, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         compile_indexed_field_field_store_x86()
@@ -33049,7 +33367,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // x.field = expr (struct field write)
     if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 16 {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_store_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]
@@ -33117,7 +33435,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // x = expr (local or global scalar assignment)
     if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 16 {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_rebind_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]
@@ -33266,7 +33584,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // ARRAY[idx] = expr (global array write)
     if stmt_is_array_store(EP) {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_store_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]
@@ -33523,7 +33841,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // expression-statement fall-through, which silently wrote into a discarded value-copy
     // of the element AND typed the assignment as a value.
     if stmt_is_deref_indexed_elem_field_store(EP) {
-        compile_deref_indexed_elem_field_store_x86()
+        compile_chained_field_store(false)
         return
     }
 
@@ -33535,7 +33853,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // field hop before the index; this catches the deeper chains they miss.
     if stmt_is_ident_indexed_elem_field_store(EP) {
         if ident_chain_root_supported(EP) {
-            compile_deref_indexed_elem_field_store_x86()
+            compile_chained_field_store(false)
             return
         }
     }
@@ -33545,7 +33863,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
     // the simple name, or a parenthesised inner base), so no dispatch ordering hazard: this
     // accepts the full chain grammar because nothing else ever accepted this root at all.
     if stmt_is_deref_inner_root_store(EP) {
-        compile_deref_indexed_elem_field_store_x86()
+        compile_chained_field_store(false)
         return
     }
 
@@ -33704,7 +34022,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
 
         // ── Phase 1.3: if let <pattern> = <expr> { ... } ──
         // Syntax: if let <pat> = <scrutinee> { <then> } [else { <alt> }]
-        // Supported patterns: Some(v), None, Ok(v), Err(e), Enum::Variant, Enum::Variant(v), _
+        // Supported patterns: Some(v), None, Ok(v), Err(e), Enum::Variant, Enum::Variant(v), integer, _
         if TK[EP as usize] == 11 {
             EP = EP + 1  // skip 'let'
             // Determine pattern kind and binding info
@@ -33716,6 +34034,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var il_bind_ns: i64 = 0
             var il_bind_ne: i64 = 0
             var il_has_binding: i64 = 0
+            if pat_tk == 4 {
+                il_disc = TV[EP as usize]
+                EP = EP + 1
+            }
             // Some(v)
             if pat_tk == 57 {
                 EP = EP + 1; il_disc = 1; il_is_tagged = 1
@@ -33791,12 +34113,14 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             if il_is_wildcard == 1 {
                 // Always matches — no comparison, no jump
                 il_je_off = 0
-            } else if il_is_tagged == 1 || il_is_enum_variant == 1 {
-                // Load tag word and compare to discriminant
+            } else if pat_tk == 4 || il_is_tagged == 1 || il_is_enum_variant == 1 {
                 emit_load_var(il_slot)
-                em(0x48); em(0x8b); em(0x00)   // mov rax, [rax]   — load tag
+                // Unit enum variants and integer literals are scalar discriminants.
+                if il_is_tagged == 1 || il_has_binding == 1 {
+                    em(0x48); em(0x8b); em(0x00) // mov rax, [rax] — load variant tag
+                }
                 em(0x50)                        // push rax
-                em(0x48); em(0xb8); em64(il_disc) // mov rax, disc
+                emit_imm64(il_disc)
                 em(0x59)                        // pop rcx
                 em(0x48); em(0x39); em(0xc1)   // cmp rcx, rax
                 em(0x0f); em(0x85)              // jne fail
@@ -33816,17 +34140,6 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                             }
                         }
                     }
-                }
-            } else {
-                // Numeric/bool: compare scrutinee to disc if disc is valid
-                if il_disc >= 0 {
-                    emit_load_var(il_slot)
-                    em(0x50)
-                    em(0x48); em(0xb8); em64(il_disc)
-                    em(0x59)
-                    em(0x48); em(0x39); em(0xc1)
-                    em(0x0f); em(0x85)
-                    il_je_off = CL; em32(0)
                 }
             }
             // #1386: the pre-branch snapshot lives on a per-nesting-level stack. One
@@ -33952,6 +34265,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var merge_h00: i64 = -1
             var merge_v: i64 = -1
             var merge_sx: i64 = -1
+            var merge_h_base: i64 = -1
             var do_shadow_merge: i64 = 0
             if then_has_value == 1 && then_ty == 2 {
                 do_shadow_merge = 1
@@ -33963,8 +34277,14 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 merge_s5 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_s6 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_s7 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                merge_h00 = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_v = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                // KL-16g: 36 consecutive slots. Index 0 is H[0,0], so the
+                // KL-16e H00 spill and the triangle write the same slot.
+                merge_h_base = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 36
+                merge_h00 = merge_h_base
+                // Snapshot+spill is synchronous. Do not hold KL16G_HTRI
+                // across the else-if compile_stmt() below.
+                kl16g_snapshot_htri()
                 emit_kl16e_spill_fo_h00(
                     merge_s0, merge_s1, merge_s2, merge_s3, merge_s4, merge_s5, merge_s6, merge_s7, merge_h00,
                     then_s0, then_s1, then_s2, then_s3, then_s4, then_s5, then_s6, then_s7, then_h00
@@ -33982,6 +34302,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     }
                 }
                 em(0x58)  // pop rax
+                kl16g_spill_htri(merge_h_base)
             }
             em(0xe9)
             let jmp_off = CL; em32(0)
@@ -34053,8 +34374,10 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             let else_has_value = LAST_STMT_HAS_VALUE
             let else_ty = LAST_STMT_TY
             let else_hash = LAST_STMT_TY_HASH
-            // KL-16e: spill else shadows into the same join slots before fall-through.
+            // KL-16e/16g: spill else shadows into the same join slots.
+            // Else already returned; snapshot is not live across that call.
             if do_shadow_merge == 1 && else_has_value == 1 && else_ty == 2 {
+                kl16g_snapshot_htri()
                 emit_kl16e_spill_fo_h00(
                     merge_s0, merge_s1, merge_s2, merge_s3, merge_s4, merge_s5, merge_s6, merge_s7, merge_h00,
                     else_s0, else_s1, else_s2, else_s3, else_s4, else_s5, else_s6, else_s7, else_h00
@@ -34069,6 +34392,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                     }
                 }
                 em(0x58)
+                kl16g_spill_htri(merge_h_base)
             }
             patch32(jmp_off, CL)
             if then_has_value == 1 && else_has_value == 1 && then_ty != 5 && else_ty != 5 {
@@ -34085,8 +34409,8 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 // the if-expression's EXPR_CH_SET.  Matches `Typing.tIf`'s
                 // conclusion `Sc ∪ (S1 ∪ S2)` in formal/GradientTopology.lean §3.
                 EXPR_CH_SET = if_cond_ch_set | if_then_ch_set | if_else_ch_set
-                // KL-16e: point EXPR FO/H00 at join slots. Other H pairs stay
-                // OPEN through if (multi-pair if-merge not in this rung).
+                // KL-16e/16g: FO join slots stay. Hessian triangle points at
+                // merge_h_base + index (H00 is index 0, same slot as merge_h00).
                 if do_shadow_merge == 1 {
                     if then_v >= 0 || else_v >= 0 { EXPR_VSHADOW = merge_v } else { EXPR_VSHADOW = -1 }
                     EXPR_SSHADOW = merge_s0
@@ -34102,18 +34426,7 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                         var jsx: i64 = 0
                         while jsx < 24 { EXPR_SX[jsx as usize] = merge_sx + jsx; jsx = jsx + 1 }
                     }
-                    EXPR_HSHADOW_00 = merge_h00
-                    EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
-                    EXPR_HSHADOW_11 = -1; EXPR_HSHADOW_12 = -1; EXPR_HSHADOW_13 = -1
-                    EXPR_HSHADOW_22 = -1; EXPR_HSHADOW_23 = -1; EXPR_HSHADOW_33 = -1
-                    EXPR_HSHADOW_04 = -1; EXPR_HSHADOW_05 = -1; EXPR_HSHADOW_06 = -1; EXPR_HSHADOW_07 = -1
-                    EXPR_HSHADOW_14 = -1; EXPR_HSHADOW_15 = -1; EXPR_HSHADOW_16 = -1; EXPR_HSHADOW_17 = -1
-                    EXPR_HSHADOW_24 = -1; EXPR_HSHADOW_25 = -1; EXPR_HSHADOW_26 = -1; EXPR_HSHADOW_27 = -1
-                    EXPR_HSHADOW_34 = -1; EXPR_HSHADOW_35 = -1; EXPR_HSHADOW_36 = -1; EXPR_HSHADOW_37 = -1
-                    EXPR_HSHADOW_44 = -1; EXPR_HSHADOW_45 = -1; EXPR_HSHADOW_46 = -1; EXPR_HSHADOW_47 = -1
-                    EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
-                    EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
-                    EXPR_HSHADOW_77 = -1
+                    kl16g_bind_htri(merge_h_base)
                 } else {
                     EXPR_SSHADOW = -1
                     EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1
@@ -34631,6 +34944,9 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             var has_binding: i64 = 0
             var is_tuple_pattern: i64 = 0
             var tpat_count: i64 = 0
+            // `Struct { field, field: name, .. } =>` — irrefutable, bound like a var arm.
+            var spat_si: i64 = -1
+            var spat_start: i64 = 0
             let arm_tk = TK[EP as usize]
             // Some(v) pattern — tag=1, bind inner value
             if arm_tk == 57 {
@@ -34697,6 +35013,11 @@ fn compile_stmt() with IO, Mut, Panic, Div {
                 } else if match_arm_const_int(pns, pne) != 0 {
                     tc_error_hard(EP, "a match arm on a negative integer constant is not supported by this engine")
                     EP = EP + 1
+                } else if TK[(EP + 1) as usize] == 8 && st_find(gl_name_hash(pns, pne)) >= 0 {
+                    is_var_bind = 1
+                    spat_si = st_find(gl_name_hash(pns, pne))
+                    spat_start = EP + 1
+                    EP = struct_pat_skip(EP + 1)
                 } else {
                     // Variable binding pattern: `v =>` or `v if cond =>`
                     is_var_bind = 1; bind_ns = pns; bind_ne = pne; EP = EP + 1
@@ -34962,23 +35283,27 @@ fn compile_stmt() with IO, Mut, Panic, Div {
             }
             // Variable binding pattern (with optional guard)
             if is_or_pattern == 0 && is_var_bind == 1 {
-                // Bind scrutinee to the variable name
-                emit_load_var(match_slot)
-                let vb_slot = var_add(bind_ns, bind_ne)
-                if vb_slot >= 0 {
-                    emit_store_var(vb_slot)
-                    // Propagate scrutinee type to bound variable
-                    if VAR_COUNT > 0 {
-                        let vbi = VAR_COUNT - 1
-                        VAR_TY[vbi as usize] = match_scrut_ty
-                        VAR_TY_HASH[vbi as usize] = match_scrut_hash
-                        // β⁹ GTT week-7 follow-up: bound var inherits scrutinee's
-                        // channel topology.  Without this, arm bodies that reference
-                        // the bound variable load VAR_CH_SET[bslot] = 0 (stale) and
-                        // lose the scrutinee's topology inside the arm.  Upper-bound
-                        // sound: bound ≤ scrutinee by construction (var binding is
-                        // just an alias over the scrutinee's runtime value).
-                        VAR_CH_SET[vbi as usize] = match_scrut_ch_set
+                if spat_si >= 0 {
+                    struct_destructure_x86(spat_start, spat_si, match_slot)
+                } else {
+                    // Bind scrutinee to the variable name
+                    emit_load_var(match_slot)
+                    let vb_slot = var_add(bind_ns, bind_ne)
+                    if vb_slot >= 0 {
+                        emit_store_var(vb_slot)
+                        // Propagate scrutinee type to bound variable
+                        if VAR_COUNT > 0 {
+                            let vbi = VAR_COUNT - 1
+                            VAR_TY[vbi as usize] = match_scrut_ty
+                            VAR_TY_HASH[vbi as usize] = match_scrut_hash
+                            // β⁹ GTT week-7 follow-up: bound var inherits scrutinee's
+                            // channel topology.  Without this, arm bodies that reference
+                            // the bound variable load VAR_CH_SET[bslot] = 0 (stale) and
+                            // lose the scrutinee's topology inside the arm.  Upper-bound
+                            // sound: bound ≤ scrutinee by construction (var binding is
+                            // just an alias over the scrutinee's runtime value).
+                            VAR_CH_SET[vbi as usize] = match_scrut_ch_set
+                        }
                     }
                 }
                 // Optional guard: `if condition`
@@ -35723,14 +36048,10 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                                 }
                                 // Gen 11: fn-pointer parameter — match FN_NAME table
                                 if param_conf == 0 {
-                                    var g11_fj: i64 = 0
-                                    while g11_fj < FN_COUNT {
-                                        if name_eq(FN_NS[g11_fj as usize], FN_NE[g11_fj as usize], ptns, ptne) {
-                                            param_ty = ety_from_tnk(FN_RET_TY[g11_fj as usize])
-                                            param_conf = 1000
-                                            g11_fj = FN_COUNT
-                                        }
-                                        g11_fj = g11_fj + 1
+                                    let g11_fj = fn_find(ptns, ptne)
+                                    if g11_fj >= 0 {
+                                        param_ty = ety_from_tnk(FN_RET_TY[g11_fj as usize])
+                                        param_conf = 1000
                                     }
                                 }
                                 fp = fp + 1
@@ -35899,22 +36220,20 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                             // RHS is a function call — look up return type
                             let rns = TS[rhs as usize]
                             let rne = TE[rhs as usize]
-                            var rfj: i64 = 0
-                            while rfj < FN_COUNT {
-                                if name_eq(FN_NS[rfj as usize], FN_NE[rfj as usize], rns, rne) {
-                                    rhs_ty = ety_from_tnk(FN_RET_TY[rfj as usize])
-                                    rhs_conf = FN_EFF_CONF[rfj as usize]
-                                    if rhs_ty == 0 { rhs_conf = 0 }
-                                    // Gen 13: dual-channel — propagate measurement quality
-                                    // from constructor call to the binding being created
-                                    let g13_rns = FN_NS[rfj as usize]
-                                    let g13_rlen = FN_NE[rfj as usize] - g13_rns
-                                    if src_match(g13_rns, g13_rlen, "measured") { bind_meas_conf = 990 }
-                                    if src_match(g13_rns, g13_rlen, "asserted") { bind_meas_conf = 970 }
-                                    if src_match(g13_rns, g13_rlen, "constant") { bind_meas_conf = 1000 }
-                                    break
-                                }
-                                rfj = rfj + 1
+                            var rfj = fn_find(rns, rne)
+                            // Preserve the FN_COUNT miss sentinel used by builtin fallback below.
+                            if rfj < 0 { rfj = FN_COUNT }
+                            if rfj < FN_COUNT {
+                                rhs_ty = ety_from_tnk(FN_RET_TY[rfj as usize])
+                                rhs_conf = FN_EFF_CONF[rfj as usize]
+                                if rhs_ty == 0 { rhs_conf = 0 }
+                                // Gen 13: dual-channel — propagate measurement quality
+                                // from constructor call to the binding being created
+                                let g13_rns = FN_NS[rfj as usize]
+                                let g13_rlen = FN_NE[rfj as usize] - g13_rns
+                                if src_match(g13_rns, g13_rlen, "measured") { bind_meas_conf = 990 }
+                                if src_match(g13_rns, g13_rlen, "asserted") { bind_meas_conf = 970 }
+                                if src_match(g13_rns, g13_rlen, "constant") { bind_meas_conf = 1000 }
                             }
                             if rfj == FN_COUNT {
                                 let rlen = rne - rns
@@ -36059,15 +36378,7 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
             // Detect function call: ident followed by '('
             if p + 1 < TC && TK[(p + 1) as usize] == 6 {
                 // Function call — look up in FN_* tables
-                var call_fi: i64 = -1
-                var fj: i64 = 0
-                while fj < FN_COUNT {
-                    if name_eq(FN_NS[fj as usize], FN_NE[fj as usize], ins, ine) {
-                        call_fi = fj
-                        break
-                    }
-                    fj = fj + 1
-                }
+                let call_fi = fn_find(ins, ine)
                 if call_fi >= 0 {
                     // Known function — return type from FN_RET_TY
                     let ret_ety = ety_from_tnk(FN_RET_TY[call_fi as usize])
@@ -36093,17 +36404,13 @@ fn epistemic_infer_pass() with IO, Mut, Panic, Div {
                                 // confidence instead of falling back to 1000.
                                 let nns = TS[q as usize]
                                 let nne = TE[q as usize]
-                                var nfj: i64 = 0
+                                let nfj = fn_find(nns, nne)
                                 var nested_conf: i64 = 0
-                                while nfj < FN_COUNT {
-                                    if name_eq(FN_NS[nfj as usize], FN_NE[nfj as usize], nns, nne) {
-                                        let nret = ety_from_tnk(FN_RET_TY[nfj as usize])
-                                        if nret != 0 {
-                                            nested_conf = FN_EFF_CONF[nfj as usize]
-                                        }
-                                        break
+                                if nfj >= 0 {
+                                    let nret = ety_from_tnk(FN_RET_TY[nfj as usize])
+                                    if nret != 0 {
+                                        nested_conf = FN_EFF_CONF[nfj as usize]
                                     }
-                                    nfj = nfj + 1
                                 }
                                 if nested_conf == 0 && (src_match(nns, nne - nns, "measure") || src_match(nns, nne - nns, "measured")) {
                                     nested_conf = 990
@@ -38181,6 +38488,7 @@ fn compile_all() -> i64 with IO, Mut, Panic, Div {
     // Pass 0a: register structs, constants, and skip algebra/study declarations
     ST_COUNT = 0
     scan_all_consts()
+    fold_named_const_array_lengths()
     var pass0a_depth: i64 = 0
     while p < TC {
         // Track brace depth to only process top-level declarations
@@ -42782,6 +43090,8 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
     // Integer literal
     if k == 4 {
         let v = TV[EP as usize]
+        // Gen 19: _suffix unit annotation (e.g. 500_mg)
+        let lit_uh = TU[EP as usize]
         if v == 0 { em32(0xD2800000) }
         else { emit_imm64_a64(v) }
         EP = EP + 1
@@ -42790,6 +43100,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         LAST_IS_LITERAL = 1
         LAST_LITERAL_VAL = v
         EXPR_TY_HASH = 0
+        if lit_uh != 0 { EXPR_UNIT = lit_uh; EXPR_UNIT_DIM = unit_lookup_dim(lit_uh) }
         return
     }
     // true/false
@@ -42802,6 +43113,8 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         let fl_denom = TD[EP as usize]
         let fl_exp = TX[EP as usize]
         flt_fill_bits_tok(EP)
+        // Gen 19: _suffix unit annotation (e.g. 9.8_m)
+        let flit_uh = TU[EP as usize]
         EP = EP + 1
         if FLT_BITS_OK == 1 {
             emit_imm64_a64(FLT_BITS)
@@ -42845,6 +43158,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         LAST_LITERAL_F64_FRAC = fl_frac
         LAST_LITERAL_F64_DENOM = fl_denom
         EXPR_TY_HASH = 0
+        if flit_uh != 0 { EXPR_UNIT = flit_uh; EXPR_UNIT_DIM = unit_lookup_dim(flit_uh) }
         return
     }
     if k == 48 {
@@ -43423,6 +43737,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                         inner_ty = 0
                         inner_hash = 0
                     } else {
+                        if st_private_access_denied(si, f_tok) { tc_error_hard(f_tok, "private struct field borrow") }
                         ST_QUERY_NS = TS[f_tok as usize]
                         ST_QUERY_NE = TE[f_tok as usize]
                         let off = st_field_offset(si, fh)
@@ -43755,6 +44070,7 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
                     inner_ty_b = 0
                     inner_hash_b = 0
                 } else {
+                    if st_private_access_denied(fbsi, fb_tok) { tc_error_hard(fb_tok, "private struct field borrow") }
                     ST_QUERY_NS = TS[fb_tok as usize]
                     ST_QUERY_NE = TE[fb_tok as usize]
                     let fboff = st_field_offset(fbsi, fbh)
@@ -49242,7 +49558,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
     }
     // x.array_field[idx].leaf = expr
     if stmt_is_indexed_field_field_store(EP) {
-        if current_fn_allows_mutation() == false {
+        if field_array_store_needs_mut(EP) {
             tc_effect_violation(EP, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         compile_indexed_field_field_store_a64()
@@ -49250,7 +49566,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
     }
     // x.field[idx] = expr
     if stmt_is_field_array_store(EP) {
-        if current_fn_allows_mutation() == false {
+        if field_array_store_needs_mut(EP) {
             tc_effect_violation(EP, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         compile_field_array_store_a64()
@@ -49258,9 +49574,9 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
     }
 
     // x.field = expr
-    if k == 3 && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 16 {
+    if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 50 && TK[(EP + 3) as usize] == 16 {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_store_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]; let ne = TE[EP as usize]
@@ -49318,9 +49634,9 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
         return
     }
     // x = expr
-    if k == 3 && TK[(EP + 1) as usize] == 16 {
+    if (k == 3 || k == 79) && TK[(EP + 1) as usize] == 16 {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_rebind_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]; let ne = TE[EP as usize]
@@ -49434,7 +49750,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
     // ARRAY[idx] = expr
     if stmt_is_array_store(EP) {
         let name_tok = EP
-        if current_fn_allows_mutation() == false {
+        if local_store_needs_mut(name_tok) {
             tc_effect_violation(name_tok, 2, FN_EFFECTS[CURRENT_FN as usize])
         }
         let ns = TS[EP as usize]; let ne = TE[EP as usize]
@@ -49820,6 +50136,14 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
         }
         return
     }
+    if stmt_is_deref_indexed_elem_field_store(EP) || stmt_is_deref_inner_root_store(EP) {
+        compile_chained_field_store(true)
+        return
+    }
+    if stmt_is_ident_indexed_elem_field_store(EP) && ident_chain_root_supported(EP) {
+        compile_chained_field_store(true)
+        return
+    }
     // return
     if k == 2 {
         EP = EP + 1
@@ -50164,6 +50488,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             var merge_s7_a: i64 = -1
             var merge_h00_a: i64 = -1
             var merge_v_a: i64 = -1
+            var merge_h_base_a: i64 = -1
             var do_shadow_merge_a: i64 = 0
             if then_has_value == 1 && then_ty == 2 {
                 do_shadow_merge_a = 1
@@ -50175,8 +50500,13 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 merge_s5_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_s6_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_s7_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
-                merge_h00_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
                 merge_v_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 1
+                // KL-16g a64: index 0 of the triangle is H[0,0].
+                merge_h_base_a = NEXT_SLOT; NEXT_SLOT = NEXT_SLOT + 36
+                merge_h00_a = merge_h_base_a
+                // Snapshot+spill is synchronous. Do not hold KL16G_HTRI
+                // across the else-if compile_stmt_a64() below.
+                kl16g_snapshot_htri()
                 emit_kl16e_spill_fo_h00_a64(
                     merge_s0_a, merge_s1_a, merge_s2_a, merge_s3_a, merge_s4_a, merge_s5_a, merge_s6_a, merge_s7_a, merge_h00_a,
                     then_s0_a, then_s1_a, then_s2_a, then_s3_a, then_s4_a, then_s5_a, then_s6_a, then_s7_a, then_h00_a
@@ -50184,6 +50514,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 emit_push_a64()
                 emit_spill_shadow_slot_a64(merge_v_a, then_v_a)
                 emit_pop_x0_a64()
+                kl16g_spill_htri_a64(merge_h_base_a)
             }
             let b_end_off = CL
             em32(0x14000000)
@@ -50252,6 +50583,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             let else_ty = LAST_STMT_TY
             let else_hash = LAST_STMT_TY_HASH
             if do_shadow_merge_a == 1 && else_has_value == 1 && else_ty == 2 {
+                kl16g_snapshot_htri()
                 emit_kl16e_spill_fo_h00_a64(
                     merge_s0_a, merge_s1_a, merge_s2_a, merge_s3_a, merge_s4_a, merge_s5_a, merge_s6_a, merge_s7_a, merge_h00_a,
                     else_s0_a, else_s1_a, else_s2_a, else_s3_a, else_s4_a, else_s5_a, else_s6_a, else_s7_a, else_h00_a
@@ -50259,6 +50591,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 emit_push_a64()
                 emit_spill_shadow_slot_a64(merge_v_a, else_v_a)
                 emit_pop_x0_a64()
+                kl16g_spill_htri_a64(merge_h_base_a)
             }
             patch_branch_a64(b_end_off, CL)
             if then_has_value == 1 && else_has_value == 1 && then_ty != 5 && else_ty != 5 {
@@ -50285,18 +50618,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                     EXPR_SSHADOW_5 = merge_s5_a
                     EXPR_SSHADOW_6 = merge_s6_a
                     EXPR_SSHADOW_7 = merge_s7_a
-                    EXPR_HSHADOW_00 = merge_h00_a
-                    EXPR_HSHADOW_01 = -1; EXPR_HSHADOW_02 = -1; EXPR_HSHADOW_03 = -1
-                    EXPR_HSHADOW_11 = -1; EXPR_HSHADOW_12 = -1; EXPR_HSHADOW_13 = -1
-                    EXPR_HSHADOW_22 = -1; EXPR_HSHADOW_23 = -1; EXPR_HSHADOW_33 = -1
-                    EXPR_HSHADOW_04 = -1; EXPR_HSHADOW_05 = -1; EXPR_HSHADOW_06 = -1; EXPR_HSHADOW_07 = -1
-                    EXPR_HSHADOW_14 = -1; EXPR_HSHADOW_15 = -1; EXPR_HSHADOW_16 = -1; EXPR_HSHADOW_17 = -1
-                    EXPR_HSHADOW_24 = -1; EXPR_HSHADOW_25 = -1; EXPR_HSHADOW_26 = -1; EXPR_HSHADOW_27 = -1
-                    EXPR_HSHADOW_34 = -1; EXPR_HSHADOW_35 = -1; EXPR_HSHADOW_36 = -1; EXPR_HSHADOW_37 = -1
-                    EXPR_HSHADOW_44 = -1; EXPR_HSHADOW_45 = -1; EXPR_HSHADOW_46 = -1; EXPR_HSHADOW_47 = -1
-                    EXPR_HSHADOW_55 = -1; EXPR_HSHADOW_56 = -1; EXPR_HSHADOW_57 = -1
-                    EXPR_HSHADOW_66 = -1; EXPR_HSHADOW_67 = -1
-                    EXPR_HSHADOW_77 = -1
+                    kl16g_bind_htri(merge_h_base_a)
                 } else {
                     EXPR_SSHADOW = -1
                     EXPR_SSHADOW_1 = -1; EXPR_SSHADOW_2 = -1; EXPR_SSHADOW_3 = -1
@@ -50580,6 +50902,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             var disc: i64 = -1
             var arm_is_tagged: i64 = 0
             var bind_ns: i64 = 0; var bind_ne: i64 = 0; var has_binding: i64 = 0
+            var spat_si: i64 = -1; var spat_start: i64 = 0
             let arm_tk = TK[EP as usize]
             if arm_tk == 57 { EP = EP + 1; disc = 1; arm_is_tagged = 1; if TK[EP as usize] == 6 { EP = EP + 1; bind_ns = TS[EP as usize]; bind_ne = TE[EP as usize]; has_binding = 1; EP = EP + 1; if TK[EP as usize] == 7 { EP = EP + 1 } } }
             if arm_tk == 58 { EP = EP + 1; disc = 0; arm_is_tagged = 1 }
@@ -50591,6 +50914,7 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
                 else if TK[(EP + 1) as usize] == 51 { let eh = gl_name_hash(pns, pne); EP = EP + 2; let vh = gl_name_hash(TS[EP as usize], TE[EP as usize]); EP = EP + 1; disc = en_variant_value(eh, vh) }
                 else if match_arm_const_int(pns, pne) != 0 && CONST_FOUND_VAL >= 0 { disc = CONST_FOUND_VAL; EP = EP + 1 }
                 else if match_arm_const_int(pns, pne) != 0 { tc_error_hard(EP, "a match arm on a negative integer constant is not supported by this engine"); EP = EP + 1 }
+                else if TK[(EP + 1) as usize] == 8 && st_find(gl_name_hash(pns, pne)) >= 0 { is_var_bind = 1; spat_si = st_find(gl_name_hash(pns, pne)); spat_start = EP + 1; EP = struct_pat_skip(EP + 1) }
                 else { is_var_bind = 1; bind_ns = pns; bind_ne = pne; EP = EP + 1 }
             }
             if arm_tk == 4 { disc = TV[EP as usize]; EP = EP + 1 }
@@ -50728,16 +51052,20 @@ fn compile_stmt_a64_body() with IO, Mut, Panic, Div {
             }
             // Variable binding pattern (with optional guard) — ARM64
             if is_or_pattern_a64 == 0 && is_var_bind == 1 {
-                emit_load_var_a64(match_slot)
-                let vb_slot_a64 = var_add(bind_ns, bind_ne)
-                if vb_slot_a64 >= 0 {
-                    emit_store_var_a64(vb_slot_a64)
-                    if VAR_COUNT > 0 {
-                        let vbi = VAR_COUNT - 1
-                        VAR_TY[vbi as usize] = match_scrut_ty_a
-                        VAR_TY_HASH[vbi as usize] = match_scrut_hash_a
-                        // β⁹ GTT week-7 follow-up (a64): bound var inherits scrutinee topology.
-                        VAR_CH_SET[vbi as usize] = match_scrut_ch_set_a
+                if spat_si >= 0 {
+                    struct_destructure_a64(spat_start, spat_si, match_slot)
+                } else {
+                    emit_load_var_a64(match_slot)
+                    let vb_slot_a64 = var_add(bind_ns, bind_ne)
+                    if vb_slot_a64 >= 0 {
+                        emit_store_var_a64(vb_slot_a64)
+                        if VAR_COUNT > 0 {
+                            let vbi = VAR_COUNT - 1
+                            VAR_TY[vbi as usize] = match_scrut_ty_a
+                            VAR_TY_HASH[vbi as usize] = match_scrut_hash_a
+                            // β⁹ GTT week-7 follow-up (a64): bound var inherits scrutinee topology.
+                            VAR_CH_SET[vbi as usize] = match_scrut_ch_set_a
+                        }
                     }
                 }
                 var vb_has_guard_a64: i64 = 0

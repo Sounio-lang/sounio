@@ -198,7 +198,9 @@ chmod +x "$elf" 2>/dev/null
 # A test may state its own run bound (`//@ timeout: SECONDS`, as the stdlib and
 # run-pass harnesses honour); the default stays 30 s.
 tmo="$(sed -n 's|^//@[[:space:]]*timeout:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$|\1|p' "$src" | head -1)"
-out="$("$WORK/timeout_run.sh" "$elf" "${tmo:-30}")" || { echo "$name run"; exit 0; }
+stdout_file="$elf.stdout"
+trap 'rm -f "$stdout_file"' EXIT
+"$WORK/timeout_run.sh" "$elf" "${tmo:-30}" > "$stdout_file" || { echo "$name run"; exit 0; }
 
 # If the test declares an expected marker, assert it. Exit status alone is not
 # evidence: a CPC 2026 receipt was found compiling, exiting 0 and printing ZERO
@@ -206,11 +208,8 @@ out="$("$WORK/timeout_run.sh" "$elf" "${tmo:-30}")" || { echo "$name run"; exit 
 # reported it as newly fixed (#1498). A program that produces nothing scored the
 # same as one that produced the right answer.
 marker="$(sed -n 's|^//@ expect-stdout:[[:space:]]*||p' "$src" | head -1)"
-if [ -n "$marker" ]; then
-  case "$out" in
-    *"$marker"*) ;;
-    *) echo "$name stdout" ;;
-  esac
+if [ -n "$marker" ] && ! grep -Fq -- "$marker" "$stdout_file"; then
+  echo "$name stdout"
 fi
 exit 0
 INNER
