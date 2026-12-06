@@ -379,6 +379,21 @@ for new_job in current-source-madaros sco-current-source scientific-reference-co
   done
 done
 node "$ROOT_DIR/scripts/ci/current_source_ci_contract.mjs" "$ROOT_DIR" --selftest
+# Fail before a fixed-point alert can turn an artifact setup failure into a
+# compiler regression. Observe the preparation step following receipt verification.
+if ! awk '
+  /^  madaros-current-source-deref-f64:$/ { in_job=1; next }
+  /^  [^ ]/ { in_job=0 }
+  in_job && /^      compiler_reached: / { output=($0 == "      compiler_reached: ${{ steps.prepared-compiler.outcome == \047success\047 }}") }
+  in_job && $0 == "      - uses: ./.github/actions/current-source-madaros" { receipt=NR }
+  in_job && $0 == "      - name: Prepare verified compiler for current-source f64 gates" {
+    if (getline > 0 && $0 == "        id: prepared-compiler") prepared=NR
+  }
+  END { exit !(output && receipt && prepared > receipt) }
+' "$ROOT_DIR/.github/workflows/ci.yml"; then
+  echo 'fixed-point alert must follow receipt verification and compiler preparation' >&2
+  exit 1
+fi
 
 # Positive stdlib-only control prevents unrelated missing jobs masking a failure.
 stdlib_green=$(jq '.impact.outputs.compiler="false"|.impact.outputs.stdlib="true"' <<< "$compiler_green_needs")
