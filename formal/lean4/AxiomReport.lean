@@ -450,3 +450,4 @@ import T5R1
 #print axioms Sounio.ModulePrivacy.Regions.operands_of_check
 #print axioms Sounio.ModulePrivacy.Regions.t5_execution
 #print axioms Sounio.ModulePrivacy.Calls.r1_cannot_repair_t5
+#print axioms Sounio.ModulePrivacy.Regions.checkR3_exact

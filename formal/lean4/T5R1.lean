@@ -30,9 +30,21 @@ theorem checkR1_iff_post_wt {s t p} (before : WT s) (ev : Step s (.r1 p) t) :
       · intro ok
         exact (checkR1_exact _ _).mpr (valid_ptr.mp (ok.roots.1 _ (by simp)))
 
+/-- R3 preserves the allocation's type and shape. It may only reduce write
+permission, and may not restore it after a read-only view was created. -/
+def checkR3 (h : Heap) (p : Cert) (sh : Shape) (readOnly : Bool) : Prop :=
+  Certifies (signature h) {p with shape := sh, readOnly := readOnly} ∧
+    sh.base = p.shape.base ∧ (p.readOnly = true → readOnly = true)
+
+theorem checkR3_exact (h : Heap) (p : Cert) (sh : Shape) (readOnly : Bool) :
+    checkR3 h p sh readOnly ↔
+      OperandRule (signature h) 0 (.r3 sh readOnly) [.ptr p] := by
+  rfl
+
 def operandCheck (s : State) (op : Op) : Prop :=
   match op with
   | .r1 p => checkR1 s.heap p = true
+  | .r3 sh readOnly => Operands s (.r3 sh readOnly)
   | other => Operands s other
 
 /-- Preconditions imposed on the actual trace, with an executable R1 check. -/
@@ -50,6 +62,7 @@ theorem operands_of_check {s op t} (ev : Step s op t) (ok : operandCheck s op) :
       generalize eq : s.regs = rs at ev
       cases ev
       simpa [Operands, OperandRule, eq, certifies_iff] using (checkR1_exact _ _).mp ok
+
 
 theorem t5_execution {pol m t} (run : Execution pol (initial m) t) :
     WT t ∧ Origins t := by
