@@ -1,0 +1,49 @@
+//@ run-pass
+//@ expect-stdout: PROVENANCE PASS
+// Prediction: corrections to xyz and xzt both subtract z. They are distinct
+// nodes, so joint evaluation retains two records. Reuse of one node retains
+// one record. Adding a third distinct node refuses R5. A residual belongs
+// to its observation, so revisiting it cannot reduce its variance.
+// A purported common observation with the right ID but a different reading
+// cannot certify the correction and must refuse R2.
+// A four-reading correction with two common readings subtracts both IDs,
+// carries the explicit node label 87, and recovers variance 1/4.
+use epistemic::correlation::{correlated_independent, correlated_variance}
+use epistemic::fusion_identity::{fuse_seq, fuse_seq_overlap, fusion_observation, fusion_correction, fuse_seq_overlap_at, fusion_subtracted, fuse_joint2, fuse_joint3}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let x = fusion_observation(10, correlated_independent(1.0, 1.0, 1.0))
+    let y = fusion_observation(20, correlated_independent(2.0, 1.0, 1.0))
+    let z = fusion_observation(30, correlated_independent(3.0, 1.0, 1.0))
+    let t = fusion_observation(40, correlated_independent(4.0, 1.0, 1.0))
+    let xz = fuse_seq(x, z)
+    let yz = fuse_seq(y, z)
+    let tz = fuse_seq(t, z)
+    let a = fuse_seq_overlap(xz, yz, z)
+    let b = fuse_seq_overlap(xz, tz, z)
+    let c = fuse_seq_overlap(yz, tz, z)
+    let ab = fuse_joint2(a, b)
+    if ab.status != 0 || ab.corrections != 2 { return 1 }
+    let first = fusion_correction(ab, 0)
+    let second = fusion_correction(ab, 1)
+    if first.node == second.node { return 2 }
+    let duplicate = fuse_joint2(a, a)
+    if duplicate.status != 0 || duplicate.corrections != 1 { return 3 }
+    let capped = fuse_joint3(a, b, c)
+    if capped.status != 5 { return 4 }
+    let wrong = fusion_observation(30, correlated_independent(300.0, 1.0, 1.0))
+    let conflict = fuse_seq_overlap(xz, yz, wrong)
+    if conflict.status != 2 || conflict.offending_a != 30 { return 5 }
+    let again = fuse_seq(xz, x)
+    let v = correlated_variance(again.cv)
+    if again.status != 0 || !(v > 0.499999999999 && v < 0.500000000001) { return 6 }
+    let shared = fuse_seq(z, t)
+    let four = fuse_seq_overlap_at(87, fuse_seq(shared, x), fuse_seq(y, shared), shared)
+    if four.status != 0 || four.corrections != 1 { return 7 }
+    let rec = fusion_correction(four, 0)
+    if rec.node != 87 || rec.count != 2 || fusion_subtracted(rec, 0) != 30 || fusion_subtracted(rec, 1) != 40 { return 8 }
+    let variance = correlated_variance(four.cv)
+    if !(variance > 0.249999999999 && variance < 0.250000000001) { return 9 }
+    println("PROVENANCE PASS")
+    return 0
+}
