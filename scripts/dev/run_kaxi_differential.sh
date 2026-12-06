@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SOUC="${SOUC:-$ROOT_DIR/bin/souc-linux-x86_64}"
+SOUC="${SOUC:-$ROOT_DIR/bin/souc-lean-single-x86_64}"
 TEST_SRC="self-hosted/gpu/test_kaxi_differential.sio"
 TEST_BIN="/tmp/test_kaxi_differential"
 OUTDIR="/tmp/kaxi_differential_c"

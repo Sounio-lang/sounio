@@ -117,7 +117,7 @@ printf '%s\n' 'fn reject_qm_reverse(p: Knowledge<PatientQmOntocacheReverseReject
 printf '%s\n' 'fn main() -> i64 { 0 }' >>"$QM_REVERSE_REJECT_SRC"
 
 bin/souc check "$PROBE"
-bin/souc "$FRONTEND_SRC" "$FRONTEND"
+SOUNIO_SOUC_ENGINE=lean_single bin/souc "$FRONTEND_SRC" "$FRONTEND"
 
 if bin/souc run "$PROBE" -- "$SNOMED_BUNDLE_SRC" "$SNOMED_CACHE" "$SNOMED_CACHE_CONSUMER_SRC" >"$SNOMED_CACHE_LOG" 2>&1 &&
    grep -q 'native_side_table_cache_written=1' "$SNOMED_CACHE_LOG" &&

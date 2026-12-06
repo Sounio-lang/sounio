@@ -64,7 +64,7 @@ BOOTSTRAP_LOG="$WORK_DIR/bootstrap.log"
 # here too. Override via SOUNIO_VALIDATION_FALLBACK_SOUC. See memory:
 # project_madaros_ontology_gap.
 DEFAULT_FALLBACK_SOUC="$ROOT_DIR/bin/souc"
-[[ -x "$DEFAULT_FALLBACK_SOUC" ]] || DEFAULT_FALLBACK_SOUC="$ROOT_DIR/bin/souc-linux-x86_64"
+[[ -x "$DEFAULT_FALLBACK_SOUC" ]] || DEFAULT_FALLBACK_SOUC="$ROOT_DIR/bin/souc-lean-single-x86_64"
 FALLBACK_SOUC="${SOUNIO_VALIDATION_FALLBACK_SOUC:-$DEFAULT_FALLBACK_SOUC}"
 BOOT4_BIN="${SOUNIO_VALIDATION_BOOT4_BIN:-$ROOT_DIR/artifacts/bootstrap/boot4.elf}"
 
@@ -338,7 +338,7 @@ fallback_compile_oracle() {
   if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
     env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$out" >"\$log_path" 2>&1
   else
-    env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" "\$src" "\$out" >"\$log_path" 2>&1
+    env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$out" >"\$log_path" 2>&1
   fi
   local rc=\$?
   set -e
@@ -536,7 +536,7 @@ case "\$cmd" in
     if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
       exec env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$out"
     fi
-    exec env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" "\$src" "\$out"
+    exec env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$out"
     ;;
   run)
     src=""
@@ -569,7 +569,7 @@ case "\$cmd" in
     if "\$FALLBACK_SOUC" --help 2>/dev/null | grep -q "compile <file.sio>"; then
       env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" compile "\$src" -o "\$tmp_out"
     else
-      env -u SOUNIO_SOUC_BIN "\$FALLBACK_SOUC" "\$src" "\$tmp_out"
+      env -u SOUNIO_SOUC_BIN SOUNIO_SOUC_ENGINE=lean_single "\$FALLBACK_SOUC" "\$src" "\$tmp_out"
     fi
     fallback_run_rc=\$?
     set -e

@@ -10,9 +10,6 @@ source "$ROOT_DIR/scripts/lib/resolve_souc.sh"
 # packages/ imports; Madaros default does not yet. Use lean_single for this gate.
 LEAN_SOUC="$ROOT_DIR/bin/souc-lean-single-x86_64"
 if [[ ! -x "$LEAN_SOUC" ]]; then
-  LEAN_SOUC="$ROOT_DIR/bin/souc-linux-x86_64"
-fi
-if [[ ! -x "$LEAN_SOUC" ]]; then
   echo '[package-import-science] FAIL: lean_single compiler ELF not found' >&2
   exit 1
 fi

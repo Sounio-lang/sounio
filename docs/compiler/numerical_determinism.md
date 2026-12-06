@@ -43,7 +43,7 @@ Scalar GPU `+` / `*` compile to separate `add.rn` + `mul.rn` instructions.)*
 The `./bin/souc compile` wrapper calls the self-hosted binary directly:
 
 ```bash
-./bin/souc-linux-x86_64 <source.sio> <output.elf>
+./bin/souc compile <source.sio> -o <output.elf>
 ```
 
 There are no environment-variable overrides for arithmetic mode. CI and local

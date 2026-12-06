@@ -61,12 +61,28 @@ or an explicitly selected legacy artifact.  They must use the direct
 | `scripts/ci/cd_tower_seam_gate.sh`, `furey_*_gate.sh`, `gresnigt_*_gate.sh`, `sedenion_*_gate.sh` | optional raw compiler override used by algebra bootstrap gates |
 | `scripts/dev/run_kaxi_differential.sh`, `run_kaxi_fuzz.sh`, `run_kaxi_ptx.sh` | developer tools defaulting to the raw bootstrap compiler |
 | `scripts/ci/souc-native-wrapper.sh` | internal raw-ELF adapter; its raw ABI is intentional and must not silently select the public wrapper |
+| `tools/sounio-pkg/sounio-pkg:31` | generated package-command compilation; it retains lean_single package-import behavior via an explicit engine selection |
 | `examples/erdos/make_graph_reflect_certificate.sh` | explicit self-hosted/raw certificate compiler |
 | `examples/erdos/test_souc_sat_cube_units.sh` | explicit self-hosted/raw SAT compiler |
 | `examples/erdos/verify_lrat_cake.sh` | explicit raw compiler selected by `SOUNIO_SOUC_BIN` |
 
 Existing direct `bin/souc-lean-single-x86_64` calls in the workflow and CI
 scripts already satisfy this classification and need no semantic migration.
+
+For completeness, the grouped algebra/bootstrap row expands to these exact
+scripts: `cd_tower_seam_gate.sh`, `furey_charge_g2_gate.sh`,
+`furey_octonion_gate.sh`, `gresnigt_family_s3_gate.sh`,
+`gresnigt_g2s3_gate.sh`, `sedenion_associator_1848_gate.sh`,
+`sedenion_cd_qbig_gate.sh`, `sedenion_clifford8_gate.sh`,
+`sedenion_dynamics_gate.sh`, `sedenion_e8_boundary_gate.sh`,
+`sedenion_gresnigt_octonions_gate.sh`, `sedenion_ladder_extension_gate.sh`,
+`sedenion_octonion_census_gate.sh`,
+`sedenion_quartet_fiber_incidence_gate.sh`, `sedenion_seam_bridge_gate.sh`,
+`sedenion_spectra_gate.sh`, `sedenion_zd_fiber_identity_gate.sh`,
+`sedenion_zd_fibers_gate.sh`, and `sedenion_zd_quartets_gate.sh`.
+Their raw branch is only reached for an explicit compiler override; each branch
+now sets `SOUNIO_SOUC_ENGINE=lean_single` when that override is the public
+wrapper.
 
 ### User or Madaros callers: migrate to the verb form
 
@@ -80,10 +96,14 @@ These are normal source-to-output calls and must become
 | `scripts/ci/madaros_ptx_gate.sh:132` | Madaros PTX artifact compilation |
 | `scripts/ci/ontology_typed_bridge_gate.sh` | public compiler helper fallback |
 | `scripts/ci/dissertation_confidence_gate_gate.sh` | public compiler confidence artifacts |
-| `tools/sounio-pkg/sounio-pkg:31` | package-manager command compilation |
 | `examples/erdos/gen_lean_geometry.sh:18` | example user compilation |
 | `examples/erdos/portfolio.sh:38` | example portfolio compilation |
 | `examples/erdos/portfolio_slurm.sbatch:46` | example Slurm compilation |
+
+The package manager is the bootstrap exception: its generated command files
+still depend on lean_single package-import behavior.  It now uses the verb
+form with an explicit `SOUNIO_SOUC_ENGINE=lean_single` selection, so it is not
+an implicit public-wrapper raw caller.
 
 The public wrapper's explicit `SOUNIO_SOUC_BIN=<elf>` escape hatch remains an
 explicit override, not an implicit fallback; callers using it are not silently
@@ -101,6 +121,15 @@ record:
 - `docs/audit/g1_wip/`
 - `docs/ppcr/SOUNIO_PPCR_MAP.md`
 - historical receipts under `tests/reference/`
+- `docs/audit/MADAROS_TRIVIAL_3I64_STRUCT_ALLOC_139_DISPATCH_2026-08-18.md`,
+  `docs/audit/HANDLE_TABLE_E230_REFUTATION_2026-08-18.md`,
+  `docs/audit/GATE_INSTRUMENT_CENSUS_2026-08-18.md`,
+  `docs/audit/KNOWN_LIMITATIONS_HISTORY_2026-09.md`,
+  `docs/audit/g1_wip/`, and the SRET repro fixtures
+- `docs/ppcr/SOUNIO_PPCR_MAP.md`, `docs/research/zeta_variance_deep_investigation.md`,
+  `docs/research/compiler_issue_triage_2026-08-10.md`,
+  `docs/papers/main/epistemic-compilation/main.tex`, and the generated training
+  corpus
 - current usage snippets in `tools/lsp/AI_DISCLOSURE.md`,
   `docs/compiler/CONFIDENCE_EFFECT_DESIGN.md`, and the Erdős example README
   files, which will be updated when they describe a user command

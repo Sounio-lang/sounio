@@ -14,7 +14,7 @@ WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() {
   if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-    "$SOUC" "$1" "$WORK/f.elf" >/dev/null 2>&1; chmod +x "$WORK/f.elf"; "$WORK/f.elf" 2>/dev/null; fi
+    SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/f.elf" >/dev/null 2>&1; chmod +x "$WORK/f.elf"; "$WORK/f.elf" 2>/dev/null; fi
 }
 
 echo "[fiber-identity] running souc + oracle ..."

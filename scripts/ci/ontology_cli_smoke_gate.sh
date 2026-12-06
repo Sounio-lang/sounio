@@ -26,7 +26,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SOUC_BIN="${SOUC_BIN:-$ROOT_DIR/bin/souc-linux-x86_64}"
+SOUC_BIN="${SOUC_BIN:-$ROOT_DIR/bin/souc-lean-single-x86_64}"
 SRC="$ROOT_DIR/self-hosted/compiler/lean_single.sio"
 TMP_DIR="$(mktemp -d /tmp/sounio-ontology-smoke.XXXXXX)"
 PATCHED_SRC="$TMP_DIR/ontology_cli.sio"

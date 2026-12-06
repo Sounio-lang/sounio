@@ -18,7 +18,7 @@ Build & run any example:
 
 ```bash
 export SOUNIO_STDLIB_PATH=$(pwd)/stdlib
-./bin/souc examples/erdos/<file>.sio /tmp/out.elf && /tmp/out.elf
+./bin/souc compile examples/erdos/<file>.sio -o /tmp/out.elf && /tmp/out.elf
 ```
 
 ---
@@ -144,7 +144,7 @@ certificates were verified by `drat-trim` (Marijn Heule; the canonical DRAT
 checker), built locally for *verification only* (no solver, no science in C):
 
 ```bash
-./bin/souc examples/erdos/spindle_proof_cert.sio /tmp/spindle.elf && /tmp/spindle.elf > /tmp/out.txt
+./bin/souc compile examples/erdos/spindle_proof_cert.sio -o /tmp/spindle.elf && /tmp/spindle.elf > /tmp/out.txt
 awk '/^%%DIMACS%%/{f="cnf";next} /^%%DRAT%%/{f="drat";next} /^%%END%%/{f="";next} \
      f=="cnf"{print > "/tmp/spindle.cnf"} f=="drat"{print > "/tmp/spindle.drat"}' /tmp/out.txt
 drat-trim /tmp/spindle.cnf /tmp/spindle.drat     # => s VERIFIED

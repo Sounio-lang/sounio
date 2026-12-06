@@ -35,7 +35,7 @@ echo "  workdir    : $WORKDIR"
 echo "  drat-trim  : $DRAT_TRIM"
 
 echo "== compiling engine =="
-"$SOUC" "$SRC" "$ELF" 2>&1 | tail -1
+"$SOUC" compile "$SRC" -o "$ELF" 2>&1 | tail -1
 chmod +x "$ELF"
 
 echo "== launching $NUM_SEEDS workers on K_${CLIQUE_N}/$((CLIQUE_N-1)) =="

@@ -60,8 +60,10 @@ This is the default repo-local entrypoint for contributors.
   - `run`
   - `info`
   - `--version`
-- Also supports the raw self-hosted compiler interface:
-  - `bin/souc <source.sio> <output> [--target <triple>]`
+- Bootstrap-only raw interface (explicit selection required):
+  - `SOUNIO_SOUC_ENGINE=lean_single bin/souc <source.sio> <output>`
+  - `bin/souc-lean-single-x86_64 <source.sio> <output>`
+  - the unqualified `bin/souc <source.sio> <output>` form is refused
 
 ### 2. Omega/pinned release lane
 
