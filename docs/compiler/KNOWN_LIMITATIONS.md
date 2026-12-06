@@ -460,8 +460,20 @@ it fixes anything. Line numbers are as measured at `3868c1805`.
   is not one word (tuple, f128/f256, Knowledge<T>). Pins:
   `tests/run-pass/enum_payload_{scalar,aggregate,nested}.sio`,
   `tests/compile-fail/enum_payload_*.sio`. The repro below prints `12`.
-- **Still open:** generic enums (`enum Opt<T> { S(T), N }` is a parse error on
-  Madaros: the enum header takes no type parameters); builtin `Result<T, E>`
+- **Madaros D-17 slice (2026-12-06):** single-parameter generic payload enums of
+  the minimal shape `enum E<T> { Empty, Value(T) }` (one unbounded type param,
+  one unit variant, one single-value tuple variant) work when instantiated at a
+  concrete 1-word scalar type (`i8`/`i32`/`i64`, `u8`/`u32`/`u64`, `bool`,
+  `f32`/`f64`, `string`) via explicit type context or turbofish (`E<i64>`,
+  `E::<i64>::Value(42)`). Wrong concrete payload arguments report **E009**,
+  uninferred generic construction reports **E317**, wrong/missing type-arg
+  arity reports **E318**, and out-of-slice generic shapes/nested payloads/impls
+  report **E264**. Pins: `tests/run-pass/enum_generic_payload_basic.sio`,
+  `tests/compile-fail/enum_generic_payload_*.sio`,
+  `scripts/ci/madaros_d17_generic_enum_payload_gate.sh`.
+- **Still open:** broader multi-parameter / multi-variant / nested generic
+  enums and generic enum `impl`s (explicitly refused with E264/E317/E318);
+  unconstrained constructor type inference; builtin `Result<T, E>`
   (`Ok(..)`/`Err(..)` are untyped in the checker and lower to a trapping stub);
   lean_single (seed) has no payload representation. History of the refusal
   follows.

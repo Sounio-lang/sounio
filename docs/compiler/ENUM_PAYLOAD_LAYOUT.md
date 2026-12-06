@@ -96,17 +96,35 @@ unchanged. Revisit only with a measured cost.
 * Constructor arity is **E277**, pattern arity **E278**; a constructor argument
   of the wrong type is E009, an unknown struct-variant field E012.
 
-### 6. Generic enums: not in this change
+### 6. Generic enums: ADR-028 D-17 minimal slice
 
-`enum Opt<T> { S(T), N }` does not parse in Madaros (the enum header has no
-type-parameter list), so there is no generic user enum to lay out yet. The
-layout above is independent of the payload types, so a type-erased generic enum
-would use the same cell. What it additionally needs is (a) the parser and
-`EnumDef` to keep type parameters, (b) checker instantiation (`Opt<i64>`) and
-inference at construction (`Opt::S(5)`, and `Opt::N` with no payload to infer
-from), and (c) the lowerer to know, at each payload binding, whether a `T`
-field holds an `f64` (the lowerer tracks float-ness per register, not per
-type). Builtin `Option<T>` is unaffected and composes with payload enums in
+`enum E<T> { Empty, Value(T) }` (one unbounded type parameter, one unit variant,
+and one single-value tuple payload variant) is supported on Madaros when
+instantiated at concrete 1-word unbranded scalar types (`i8`/`i32`/`i64`,
+`u8`/`u32`/`u64`, `bool`, `f32`/`f64`, `string`), starting with `E<i64>`.
+
+* Values use the same tagged cell `[tag, payload]` as monomorphic payload enums
+  (so `E::Empty` allocates `[0, _]` and `E::Value(42)` allocates `[1, 42]`).
+* **Typechecking:** the parser preserves `EnumDef.type_params` and pattern
+  turbofish (`E::<T>::Variant`). Instantiations (`E<i64>`) monomorphize into
+  concrete `EnumInfo` entries (`E__i64`); constructor calls (`E::Value(42)` with
+  known expected type or `E::<i64>::Value(42)`), unit variants (`E::Empty`), and
+  `match` bindings resolve against the substituted field type (`E009` rejects
+  mismatched payload arguments such as `E::Value(true)` for `E<i64>`).
+* **Explicit refusals for out-of-slice shapes:**
+  * `E317`: uninferred generic enum construction (`let v = E::Value(42)` without a
+    type annotation, return type, parameter type, or turbofish).
+  * `E318`: bare unparametrized generic enum type use (`x: E`) or wrong type-arg
+    arity (`E<i64, bool>`, `i64<i64>`).
+  * `E264`: multi-parameter generic enums, multiple payload variants, multi-field
+    or struct payload variants, bounded generic params, generic `impl` blocks,
+    and nested/aggregate/wide-float type arguments (`E<E<i64>>`, `E<(i64, i64)>`).
+* **Lowering:** `lower.sio` records single-param generic enum scrutinee payload
+  kinds (`LOWER_MATCH_SCRUT_PE_OPK`) from local annotations, calls, references,
+  and constructor turbofish/arguments, and refuses untyped generic payload
+  sub-patterns cleanly instead of mis-typing float vs integer words.
+
+Builtin `Option<T>` is unaffected and composes with monomorphic payload enums in
 both directions (`Some(Shape::Circle(r))`, `V(Option<i64>)`).
 
 ## Consequences
