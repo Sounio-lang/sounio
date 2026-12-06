@@ -39,3 +39,27 @@ re-encoded byte for all 2,056 distinct pre-A2 union inputs, all 444 protocol
 vector occurrences and all 31 Sig_structure encodings. All four will refuse
 81d200, a100d200, d2d200 and d281d200. Additional nested-tag variants will
 be tested separately from the frozen denominator.
+
+## Harness port · 2026-12-06
+
+Base commit: eb329063f6104da2b13591574460f723393b832e. Recorded before writing
+any Sounio or C++23 harness code.
+
+- **H1**: The Sounio harness (`tools/c1-cbor/harness.sio`, compiled by Madaros)
+  and the independent C++23 harness twin (`tools/c1-cbor/harness_twin.cpp`,
+  compiled statically with GCC 14.2.0), run on the A2 inputs (corpus SHA-256
+  `ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca594398482fdf2a` and the
+  four executables of Slurm job 34804), will produce byte-identical per-case
+  `results.tsv` files (both four-way `cross-check` and two-way `compare`).
+- **H2**: Both four-way runs will equal the Perl run's `run-34804/results.tsv`
+  (SHA-256 `bdc6a7b9a730007c1f76176f503df61749a8fe0d0a037fb9fc3341428ca8f1b5`)
+  byte for byte in format and row order, with 2,063 distinct strict inputs,
+  895 accepted byte-exact by all four, 1,168 refused by all four, 0 disagreements,
+  444/444 protocol fields, and 31/31 `Sig_structure` triples (and two-way
+  `compare` will equal `0d121cbcaf0e6f1ccb48ba92e036c0148001a81287be2e2c970868a477cfd2e1`).
+- **H3**: The Sounio corpus generator (`tools/c1-cbor/corpus.sio`) will
+  reproduce the A2 corpus (`ece92aba5788b141a0ff83eb6d23f4d04de16cc7df7081e3ca594398482fdf2a`)
+  byte for byte.
+- **Anomaly protocol**: Any mismatch will be logged immediately with the
+  complete input, both harness outputs, and the Perl baseline output before
+  deciding which component is wrong.

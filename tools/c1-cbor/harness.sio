@@ -1,0 +1,2516 @@
+// Standalone Sounio conformance harness for C1 canonical CBOR.
+// Implements: cross-check, compare, audit, reconcile.
+// Spawns each executable in a fresh process (pipe2 + fork + execve + poll + wait4)
+// without merging stdout with stderr and without treating two timeouts as equal.
+
+// --- Process & I/O globals (module-level flat BSS for syscall6) ---
+var IN_PIPE: [u8; 8] = [0; 8]
+var OUT_PIPE: [u8; 8] = [0; 8]
+var ERR_PIPE: [u8; 8] = [0; 8]
+var POLL_FDS: [u8; 16] = [0; 16]
+var WAIT_BYTES: [u8; 8] = [0; 8]
+var TS_BUF: [i64; 2] = [0; 2]
+var SIGACT_IGN: [i64; 4] = [0; 4]
+var SIGACT_DFL: [i64; 4] = [0; 4]
+var ENV_RAW: [u8; 65536] = [0; 65536]
+var ENVP: [i64; 512] = [0; 512]
+var EXEC_PATH: [u8; 4096] = [0; 4096]
+var EXEC_ARG1: [u8; 256] = [0; 256]
+var ARGV: [i64; 4] = [0; 4]
+var IO_TMP: [u8; 8192] = [0; 8192]
+var ERR_BYTES: [u8; 8] = [0; 8]
+
+var CHILD_STDIN: [u8; 262144] = [0; 262144]
+var CHILD_STDIN_LEN: i64 = 0
+var CHILD_STDOUT: [u8; 262144] = [0; 262144]
+var CHILD_STDOUT_LEN: i64 = 0
+var CHILD_STATUS: i64 = 0      // raw wait4 status if >=0, else negative
+var CHILD_TIMED_OUT: i64 = 0
+var CHILD_OVERFLOW: i64 = 0
+var TIMEOUT_SEQ: i64 = 0
+
+var PATH_A: [u8; 4096] = [0; 4096]
+var MSG_BUF: [u8; 4096] = [0; 4096]
+
+// --- Buffered line readers & writers ---
+var RBUF0: [u8; 65536] = [0; 65536]
+var RPOS0: i64 = 0
+var REND0: i64 = 0
+var RFD0: i64 = -1
+
+var RBUF1: [u8; 65536] = [0; 65536]
+var RPOS1: i64 = 0
+var REND1: i64 = 0
+var RFD1: i64 = -1
+
+var RBUF2: [u8; 65536] = [0; 65536]
+var RPOS2: i64 = 0
+var REND2: i64 = 0
+var RFD2: i64 = -1
+
+var LINE0: [u8; 524288] = [0; 524288]
+var LINE0_LEN: i64 = 0
+var LINE1: [u8; 524288] = [0; 524288]
+var LINE1_LEN: i64 = 0
+var LINE2: [u8; 524288] = [0; 524288]
+var LINE2_LEN: i64 = 0
+
+var WBUF0: [u8; 65536] = [0; 65536]
+var WLEN0: i64 = 0
+var WFD0: i64 = -1
+
+var WBUF1: [u8; 65536] = [0; 65536]
+var WLEN1: i64 = 0
+var WFD1: i64 = -1
+
+// --- Parsed field slices & CBOR transport buffers ---
+var F_START: [i32; 16] = [0; 16]
+var F_LEN: [i32; 16] = [0; 16]
+var F_COUNT: i64 = 0
+
+var INPUT_RAW: [u8; 131072] = [0; 131072]
+var INPUT_RAW_LEN: i64 = 0
+var INPUT_HEX: [u8; 262144] = [0; 262144]
+var INPUT_HEX_LEN: i64 = 0
+var WANT_RAW: [u8; 131072] = [0; 131072]
+var WANT_RAW_LEN: i64 = 0
+
+var OUT_RAW_0: [u8; 262144] = [0; 262144]
+var OUT_RAW_1: [u8; 262144] = [0; 262144]
+var OUT_RAW_2: [u8; 262144] = [0; 262144]
+var OUT_RAW_3: [u8; 262144] = [0; 262144]
+var OUT_RAW_LEN: [i64; 4] = [0; 4]
+
+var TAG_BUF: [u8; 256] = [0; 256]       // 4 slots * 64 bytes
+var TAG_LEN: [i64; 4] = [0; 4]
+var OUT_DIGESTS: [u8; 256] = [0; 256]   // 4 slots * 64 hex chars
+var IN_DIGEST: [u8; 64] = [0; 64]
+var TMP_DIGEST: [u8; 64] = [0; 64]
+var TMP_SHA_RAW: [u8; 32] = [0; 32]
+
+// --- SHA-256 state ---
+var SHA_K: [i64; 64] = [0; 64]
+var SHA_W: [i64; 64] = [0; 64]
+var SHA_H: [i64; 8] = [0; 8]
+var SHA_BLK: [u8; 64] = [0; 64]
+var SHA_BLKLEN: i64 = 0
+var SHA_TOTLEN: i64 = 0
+
+// --- Hash tables & arenas (cross-check unique-strict, compare seen, audit, reconcile) ---
+var ARENA: [u8; 8388608] = [0; 8388608]
+var ARENA_USED: i64 = 0
+
+var HT_HEAD: [i32; 8192] = [0; 8192]
+var HT_NEXT: [i32; 8192] = [0; 8192]
+var HT_KOFF: [i32; 8192] = [0; 8192]
+var HT_KLEN: [i32; 8192] = [0; 8192]
+var HT_VOFF: [i32; 8192] = [0; 8192]
+var HT_VLEN: [i32; 8192] = [0; 8192]
+var HT_ALIVE: [u8; 8192] = [0; 8192]
+var HT_COUNT: i64 = 0
+
+// Tallies for cross-check (5 groups * 16 counters)
+// per group: 0=rows, 1..4=A(0..3), 5..8=R(0..3), 9=agree, 10=exact
+var CC_COUNTS: [i64; 80] = [0; 80]
+
+// Tallies for compare (distinct origin\tkind pairs, max 64)
+var CMP_KEY_OFF: [i32; 64] = [0; 64]
+var CMP_KEY_LEN: [i32; 64] = [0; 64]
+var CMP_VAL: [i64; 64] = [0; 64]
+var CMP_ORD: [i32; 64] = [0; 64]
+var CMP_COUNT: i64 = 0
+
+// Audit unique/past hash sets (only need 32-byte SHA-256 digests + outcome byte)
+var AUD_DIGEST: [u8; 262144] = [0; 262144]  // up to 4096 * 64 chars
+var AUD_IS_REF: [u8; 4096] = [0; 4096]
+var AUD_HT_HEAD: [i32; 8192] = [0; 8192]
+var AUD_HT_NEXT: [i32; 4096] = [0; 4096]
+var AUD_COUNT: i64 = 0
+
+var PAST_DIGEST: [u8; 262144] = [0; 262144]
+var PAST_IS_REF: [u8; 4096] = [0; 4096]
+var PAST_HT_HEAD: [i32; 8192] = [0; 8192]
+var PAST_HT_NEXT: [i32; 4096] = [0; 4096]
+var PAST_COUNT: i64 = 0
+
+var AFTER_SEEN_HEAD: [i32; 8192] = [0; 8192]
+var AFTER_SEEN_NEXT: [i32; 4096] = [0; 4096]
+var AFTER_SEEN_KOFF: [i32; 4096] = [0; 4096]
+var AFTER_SEEN_KLEN: [i32; 4096] = [0; 4096]
+var AFTER_SEEN_COUNT: i64 = 0
+
+var WIT_MATCHED: [i64; 4] = [0; 4]
+
+// --- Utilities ---
+fn die_err(msg: string) with IO, Mut, Panic {
+    let n = str_len(msg)
+    var i: i64 = 0
+    while i < n && i < 4000 {
+        MSG_BUF[i] = str_char_at(msg, i) as u8
+        i = i + 1
+    }
+    MSG_BUF[i] = 10
+    syscall6(1, 2, &! MSG_BUF, i + 1, 0, 0, 0)
+    syscall6(60, 1, 0, 0, 0, 0, 0)
+}
+
+fn hex_digit(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    87 + d
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+fn read_i32_le_8(buf: &[u8; 8], off: i64) -> i64 with Panic {
+    ((buf[off] as i64) & 255)
+    | (((buf[off + 1] as i64) & 255) << 8)
+    | (((buf[off + 2] as i64) & 255) << 16)
+    | (((buf[off + 3] as i64) & 255) << 24)
+}
+
+fn put_poll_fd(slot: i64, fd: i64, events: i64) with Mut, Panic {
+    let off = slot * 8
+    POLL_FDS[off] = (fd & 255) as u8
+    POLL_FDS[off + 1] = ((fd >> 8) & 255) as u8
+    POLL_FDS[off + 2] = ((fd >> 16) & 255) as u8
+    POLL_FDS[off + 3] = ((fd >> 24) & 255) as u8
+    POLL_FDS[off + 4] = (events & 255) as u8
+    POLL_FDS[off + 5] = ((events >> 8) & 255) as u8
+    POLL_FDS[off + 6] = 0
+    POLL_FDS[off + 7] = 0
+}
+
+fn get_poll_revents(slot: i64) -> i64 with Panic {
+    let off = slot * 8 + 6
+    let u = ((POLL_FDS[off] as i64) & 255) | (((POLL_FDS[off + 1] as i64) & 255) << 8)
+    if u >= 32768 { return u - 65536 }
+    u
+}
+
+fn now_ms() -> i64 with IO, Mut {
+    syscall6(228, 1, &! TS_BUF, 0, 0, 0, 0)
+    TS_BUF[0] * 1000 + (TS_BUF[1] / 1000000)
+}
+
+fn set_path_a(s: string) with Mut, Panic {
+    let n = str_len(s)
+    if n >= 4096 { return }
+    var i: i64 = 0
+    while i < n {
+        PATH_A[i] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    PATH_A[n] = 0
+}
+
+fn set_path_join(dir: string, name: string) with Mut, Panic {
+    let dl = str_len(dir)
+    let nl = str_len(name)
+    if dl + 1 + nl >= 4096 { return }
+    var i: i64 = 0
+    while i < dl {
+        PATH_A[i] = str_char_at(dir, i) as u8
+        i = i + 1
+    }
+    PATH_A[dl] = 47
+    var j: i64 = 0
+    while j < nl {
+        PATH_A[dl + 1 + j] = str_char_at(name, j) as u8
+        j = j + 1
+    }
+    PATH_A[dl + 1 + nl] = 0
+}
+
+// --- Buffered Writers ---
+fn write_all_fd(fd: i64, buf_id: i64, len: i64) with IO, Mut, Panic {
+    if len <= 0 { return }
+    var sent: i64 = 0
+    while sent < len {
+        var chunk = len - sent
+        if chunk > 8192 { chunk = 8192 }
+        var i: i64 = 0
+        if buf_id == 0 {
+            while i < chunk { IO_TMP[i] = WBUF0[sent + i]; i = i + 1 }
+        } else if buf_id == 1 {
+            while i < chunk { IO_TMP[i] = WBUF1[sent + i]; i = i + 1 }
+        } else if buf_id == 2 {
+            while i < chunk { IO_TMP[i] = LINE0[sent + i]; i = i + 1 }
+        }
+        let k = syscall6(1, fd, &! IO_TMP, chunk, 0, 0, 0)
+        if k > 0 { sent = sent + k }
+        else if k != -4 { die_err("write failed") }
+    }
+}
+
+fn w0_flush() with IO, Mut, Panic {
+    if WLEN0 > 0 {
+        write_all_fd(WFD0, 0, WLEN0)
+        WLEN0 = 0
+    }
+}
+
+fn w0_byte(b: i64) with IO, Mut, Panic {
+    if WLEN0 >= 65536 { w0_flush() }
+    WBUF0[WLEN0] = (b & 255) as u8
+    WLEN0 = WLEN0 + 1
+}
+
+fn w0_str(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { w0_byte(str_char_at(s, i)); i = i + 1 }
+}
+
+fn w0_dec(v: i64) with IO, Mut, Panic, Div {
+    if v == 0 { w0_byte(48); return }
+    var x = v
+    if x < 0 { w0_byte(45); x = 0 - x }
+    var digs: [u8; 32] = [0; 32]
+    var k: i64 = 0
+    while x > 0 {
+        digs[k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        w0_byte(digs[k] as i64)
+    }
+}
+
+fn w0_line0_slice(off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len { w0_byte(LINE0[off + i] as i64); i = i + 1 }
+}
+
+fn w0_digest_64(off: i64, which: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < 64 {
+        if which == 0 { w0_byte(IN_DIGEST[i] as i64) }
+        else if which == 1 { w0_byte(OUT_DIGESTS[off + i] as i64) }
+        else { w0_byte(TMP_DIGEST[i] as i64) }
+        i = i + 1
+    }
+}
+
+fn w0_tag(slot: i64) with IO, Mut, Panic {
+    let base = slot * 64
+    let len = TAG_LEN[slot]
+    var i: i64 = 0
+    while i < len { w0_byte(TAG_BUF[base + i] as i64); i = i + 1 }
+}
+
+fn w1_flush() with IO, Mut, Panic {
+    if WLEN1 > 0 {
+        write_all_fd(WFD1, 1, WLEN1)
+        WLEN1 = 0
+    }
+}
+
+fn w1_byte(b: i64) with IO, Mut, Panic {
+    if WLEN1 >= 65536 { w1_flush() }
+    WBUF1[WLEN1] = (b & 255) as u8
+    WLEN1 = WLEN1 + 1
+}
+
+fn w1_str(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { w1_byte(str_char_at(s, i)); i = i + 1 }
+}
+
+fn w1_line0_slice(off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len { w1_byte(LINE0[off + i] as i64); i = i + 1 }
+}
+
+fn w1_hex_bytes(slot: i64) with IO, Mut, Panic {
+    let len = OUT_RAW_LEN[slot]
+    var i: i64 = 0
+    while i < len {
+        var b: i64 = 0
+        if slot == 0 { b = OUT_RAW_0[i] as i64 }
+        else if slot == 1 { b = OUT_RAW_1[i] as i64 }
+        else if slot == 2 { b = OUT_RAW_2[i] as i64 }
+        else { b = OUT_RAW_3[i] as i64 }
+        w1_byte(hex_digit(b >> 4))
+        w1_byte(hex_digit(b & 15))
+        i = i + 1
+    }
+}
+
+fn w1_tag(slot: i64) with IO, Mut, Panic {
+    let base = slot * 64
+    let len = TAG_LEN[slot]
+    var i: i64 = 0
+    while i < len { w1_byte(TAG_BUF[base + i] as i64); i = i + 1 }
+}
+
+// --- Buffered Line Readers ---
+fn open_read_stream(slot: i64, path: string) with IO, Mut, Panic {
+    set_path_a(path)
+    let fd = syscall6(2, &! PATH_A, 0, 0, 0, 0, 0)
+    if fd < 0 { die_err("cannot open input file") }
+    if slot == 0 { RFD0 = fd; RPOS0 = 0; REND0 = 0 }
+    else if slot == 1 { RFD1 = fd; RPOS1 = 0; REND1 = 0 }
+    else { RFD2 = fd; RPOS2 = 0; REND2 = 0 }
+}
+
+fn open_read_stream_join(slot: i64, dir: string, name: string) with IO, Mut, Panic {
+    set_path_join(dir, name)
+    let fd = syscall6(2, &! PATH_A, 0, 0, 0, 0, 0)
+    if fd < 0 { die_err("cannot open input file") }
+    if slot == 0 { RFD0 = fd; RPOS0 = 0; REND0 = 0 }
+    else if slot == 1 { RFD1 = fd; RPOS1 = 0; REND1 = 0 }
+    else { RFD2 = fd; RPOS2 = 0; REND2 = 0 }
+}
+
+fn close_read_stream(slot: i64) with IO, Mut {
+    if slot == 0 && RFD0 >= 0 { syscall6(3, RFD0, 0, 0, 0, 0, 0); RFD0 = -1 }
+    if slot == 1 && RFD1 >= 0 { syscall6(3, RFD1, 0, 0, 0, 0, 0); RFD1 = -1 }
+    if slot == 2 && RFD2 >= 0 { syscall6(3, RFD2, 0, 0, 0, 0, 0); RFD2 = -1 }
+}
+
+fn read_line_slot(slot: i64) -> i64 with IO, Mut, Panic {
+    var len: i64 = 0
+    var saw_any: i64 = 0
+    while true {
+        var pos: i64 = 0
+        var end: i64 = 0
+        var fd: i64 = -1
+        if slot == 0 { pos = RPOS0; end = REND0; fd = RFD0 }
+        else if slot == 1 { pos = RPOS1; end = REND1; fd = RFD1 }
+        else { pos = RPOS2; end = REND2; fd = RFD2 }
+
+        if pos >= end {
+            let rn = syscall6(0, fd, &! IO_TMP, 8192, 0, 0, 0)
+            if rn < 0 {
+                if rn == -4 { continue }
+                die_err("read line failed")
+            }
+            if rn == 0 {
+                if slot == 0 { LINE0_LEN = len }
+                else if slot == 1 { LINE1_LEN = len }
+                else { LINE2_LEN = len }
+                return saw_any
+            }
+            var i: i64 = 0
+            if slot == 0 {
+                while i < rn { RBUF0[i] = IO_TMP[i]; i = i + 1 }
+                RPOS0 = 0; REND0 = rn; pos = 0; end = rn
+            } else if slot == 1 {
+                while i < rn { RBUF1[i] = IO_TMP[i]; i = i + 1 }
+                RPOS1 = 0; REND1 = rn; pos = 0; end = rn
+            } else {
+                while i < rn { RBUF2[i] = IO_TMP[i]; i = i + 1 }
+                RPOS2 = 0; REND2 = rn; pos = 0; end = rn
+            }
+        }
+
+        saw_any = 1
+        var b: i64 = 0
+        if slot == 0 { b = RBUF0[pos] as i64; RPOS0 = pos + 1 }
+        else if slot == 1 { b = RBUF1[pos] as i64; RPOS1 = pos + 1 }
+        else { b = RBUF2[pos] as i64; RPOS2 = pos + 1 }
+
+        if b == 10 {
+            if slot == 0 { LINE0_LEN = len }
+            else if slot == 1 { LINE1_LEN = len }
+            else { LINE2_LEN = len }
+            return 1
+        }
+        if len >= 524287 { die_err("line exceeds 512KiB buffer") }
+        if slot == 0 { LINE0[len] = b as u8 }
+        else if slot == 1 { LINE1[len] = b as u8 }
+        else { LINE2[len] = b as u8 }
+        len = len + 1
+    }
+    0
+}
+
+fn split_line0_tabs() with Mut, Panic {
+    F_COUNT = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i <= LINE0_LEN {
+        if i == LINE0_LEN || (LINE0[i] as i64) == 9 {
+            if F_COUNT < 16 {
+                F_START[F_COUNT] = start as i32
+                F_LEN[F_COUNT] = (i - start) as i32
+                F_COUNT = F_COUNT + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn f0_eq_lit(idx: i64, lit: string) -> bool with Panic {
+    if idx >= F_COUNT { return false }
+    let off = F_START[idx] as i64
+    let len = F_LEN[idx] as i64
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if (LINE0[off + i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn decode_hex_line0_slice(off: i64, len: i64) -> i64 with IO, Mut, Panic {
+    if (len & 1) != 0 || len > 262144 { die_err("bad hex length") }
+    var i: i64 = 0
+    var out_n: i64 = 0
+    while i < len {
+        let hi = hex_val(LINE0[off + i] as i64)
+        let lo = hex_val(LINE0[off + i + 1] as i64)
+        if hi < 0 || lo < 0 { die_err("bad hex char") }
+        INPUT_RAW[out_n] = ((hi << 4) | lo) as u8
+        out_n = out_n + 1
+        i = i + 2
+    }
+    out_n
+}
+
+fn decode_hex_line0_into_stdin(off: i64, len: i64) -> i64 with IO, Mut, Panic {
+    if (len & 1) != 0 { die_err("bad hex length") }
+    var i: i64 = 0
+    var out_n: i64 = 0
+    while i < len {
+        let hi = hex_val(LINE0[off + i] as i64)
+        let lo = hex_val(LINE0[off + i + 1] as i64)
+        if hi < 0 || lo < 0 { die_err("bad hex char") }
+        CHILD_STDIN[out_n] = ((hi << 4) | lo) as u8
+        out_n = out_n + 1
+        i = i + 2
+    }
+    out_n
+}
+
+// --- FIPS 180-4 SHA-256 ---
+fn sha256_init_k() with Mut, Panic {
+    SHA_K[0] = 0x428a2f98; SHA_K[1] = 0x71374491; SHA_K[2] = 0xb5c0fbcf; SHA_K[3] = 0xe9b5dba5
+    SHA_K[4] = 0x3956c25b; SHA_K[5] = 0x59f111f1; SHA_K[6] = 0x923f82a4; SHA_K[7] = 0xab1c5ed5
+    SHA_K[8] = 0xd807aa98; SHA_K[9] = 0x12835b01; SHA_K[10] = 0x243185be; SHA_K[11] = 0x550c7dc3
+    SHA_K[12] = 0x72be5d74; SHA_K[13] = 0x80deb1fe; SHA_K[14] = 0x9bdc06a7; SHA_K[15] = 0xc19bf174
+    SHA_K[16] = 0xe49b69c1; SHA_K[17] = 0xefbe4786; SHA_K[18] = 0x0fc19dc6; SHA_K[19] = 0x240ca1cc
+    SHA_K[20] = 0x2de92c6f; SHA_K[21] = 0x4a7484aa; SHA_K[22] = 0x5cb0a9dc; SHA_K[23] = 0x76f988da
+    SHA_K[24] = 0x983e5152; SHA_K[25] = 0xa831c66d; SHA_K[26] = 0xb00327c8; SHA_K[27] = 0xbf597fc7
+    SHA_K[28] = 0xc6e00bf3; SHA_K[29] = 0xd5a79147; SHA_K[30] = 0x06ca6351; SHA_K[31] = 0x14292967
+    SHA_K[32] = 0x27b70a85; SHA_K[33] = 0x2e1b2138; SHA_K[34] = 0x4d2c6dfc; SHA_K[35] = 0x53380d13
+    SHA_K[36] = 0x650a7354; SHA_K[37] = 0x766a0abb; SHA_K[38] = 0x81c2c92e; SHA_K[39] = 0x92722c85
+    SHA_K[40] = 0xa2bfe8a1; SHA_K[41] = 0xa81a664b; SHA_K[42] = 0xc24b8b70; SHA_K[43] = 0xc76c51a3
+    SHA_K[44] = 0xd192e819; SHA_K[45] = 0xd6990624; SHA_K[46] = 0xf40e3585; SHA_K[47] = 0x106aa070
+    SHA_K[48] = 0x19a4c116; SHA_K[49] = 0x1e376c08; SHA_K[50] = 0x2748774c; SHA_K[51] = 0x34b0bcb5
+    SHA_K[52] = 0x391c0cb3; SHA_K[53] = 0x4ed8aa4a; SHA_K[54] = 0x5b9cca4f; SHA_K[55] = 0x682e6ff3
+    SHA_K[56] = 0x748f82ee; SHA_K[57] = 0x78a5636f; SHA_K[58] = 0x84c87814; SHA_K[59] = 0x8cc70208
+    SHA_K[60] = 0x90befffa; SHA_K[61] = 0xa4506ceb; SHA_K[62] = 0xbef9a3f7; SHA_K[63] = 0xc67178f2
+}
+
+fn rotr32(x: i64, n: i64) -> i64 {
+    let xm = x & 0xffffffff
+    (((xm >> n) | (xm << (32 - n))) & 0xffffffff)
+}
+
+fn sha256_reset() with Mut, Panic {
+    SHA_H[0] = 0x6a09e667; SHA_H[1] = 0xbb67ae85; SHA_H[2] = 0x3c6ef372; SHA_H[3] = 0xa54ff53a
+    SHA_H[4] = 0x510e527f; SHA_H[5] = 0x9b05688c; SHA_H[6] = 0x1f83d9ab; SHA_H[7] = 0x5be0cd19
+    SHA_BLKLEN = 0
+    SHA_TOTLEN = 0
+}
+
+fn sha256_compress() with Mut, Panic {
+    var i: i64 = 0
+    while i < 16 {
+        let j = i * 4
+        SHA_W[i] = (((SHA_BLK[j] as i64) & 255) << 24)
+            | (((SHA_BLK[j + 1] as i64) & 255) << 16)
+            | (((SHA_BLK[j + 2] as i64) & 255) << 8)
+            | ((SHA_BLK[j + 3] as i64) & 255)
+        i = i + 1
+    }
+    while i < 64 {
+        let w15 = SHA_W[i - 15]
+        let w2 = SHA_W[i - 2]
+        let s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ ((w15 & 0xffffffff) >> 3)) & 0xffffffff
+        let s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ ((w2 & 0xffffffff) >> 10)) & 0xffffffff
+        SHA_W[i] = (SHA_W[i - 16] + s0 + SHA_W[i - 7] + s1) & 0xffffffff
+        i = i + 1
+    }
+    var a = SHA_H[0]; var b = SHA_H[1]; var c = SHA_H[2]; var d = SHA_H[3]
+    var e = SHA_H[4]; var f = SHA_H[5]; var g = SHA_H[6]; var h = SHA_H[7]
+    i = 0
+    while i < 64 {
+        let S1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & 0xffffffff
+        let ch = ((e & f) ^ (((e ^ 0xffffffff) & 0xffffffff) & g)) & 0xffffffff
+        let temp1 = (h + S1 + ch + SHA_K[i] + SHA_W[i]) & 0xffffffff
+        let S0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & 0xffffffff
+        let maj = ((a & b) ^ (a & c) ^ (b & c)) & 0xffffffff
+        let temp2 = (S0 + maj) & 0xffffffff
+        h = g; g = f; f = e; e = (d + temp1) & 0xffffffff
+        d = c; c = b; b = a; a = (temp1 + temp2) & 0xffffffff
+        i = i + 1
+    }
+    SHA_H[0] = (SHA_H[0] + a) & 0xffffffff
+    SHA_H[1] = (SHA_H[1] + b) & 0xffffffff
+    SHA_H[2] = (SHA_H[2] + c) & 0xffffffff
+    SHA_H[3] = (SHA_H[3] + d) & 0xffffffff
+    SHA_H[4] = (SHA_H[4] + e) & 0xffffffff
+    SHA_H[5] = (SHA_H[5] + f) & 0xffffffff
+    SHA_H[6] = (SHA_H[6] + g) & 0xffffffff
+    SHA_H[7] = (SHA_H[7] + h) & 0xffffffff
+}
+
+fn sha256_push_byte(b: i64) with Mut, Panic {
+    SHA_BLK[SHA_BLKLEN] = (b & 255) as u8
+    SHA_BLKLEN = SHA_BLKLEN + 1
+    SHA_TOTLEN = SHA_TOTLEN + 1
+    if SHA_BLKLEN == 64 {
+        sha256_compress()
+        SHA_BLKLEN = 0
+    }
+}
+
+fn sha256_finish_hex(dst_kind: i64, dst_off: i64) with Mut, Panic {
+    let bit_len = SHA_TOTLEN * 8
+    sha256_push_byte(0x80)
+    while SHA_BLKLEN != 56 {
+        sha256_push_byte(0)
+    }
+    var shift: i64 = 64
+    while shift > 0 {
+        shift = shift - 8
+        SHA_BLK[SHA_BLKLEN] = ((bit_len >> shift) & 255) as u8
+        SHA_BLKLEN = SHA_BLKLEN + 1
+    }
+    sha256_compress()
+
+    var w: i64 = 0
+    while w < 8 {
+        let word = SHA_H[w]
+        var s: i64 = 28
+        var k: i64 = 0
+        while k < 8 {
+            let dig = hex_digit((word >> s) & 15) as u8
+            let p = w * 8 + k
+            if dst_kind == 0 { IN_DIGEST[p] = dig }
+            else if dst_kind == 1 { OUT_DIGESTS[dst_off + p] = dig }
+            else { TMP_DIGEST[p] = dig }
+            s = s - 4
+            k = k + 1
+        }
+        w = w + 1
+    }
+}
+
+fn sha256_input_raw() with Mut, Panic {
+    sha256_reset()
+    var i: i64 = 0
+    while i < INPUT_RAW_LEN {
+        sha256_push_byte(INPUT_RAW[i] as i64)
+        i = i + 1
+    }
+    sha256_finish_hex(0, 0)
+}
+
+fn sha256_out_slot(slot: i64) with Mut, Panic {
+    sha256_reset()
+    let len = OUT_RAW_LEN[slot]
+    var i: i64 = 0
+    while i < len {
+        var b: i64 = 0
+        if slot == 0 { b = OUT_RAW_0[i] as i64 }
+        else if slot == 1 { b = OUT_RAW_1[i] as i64 }
+        else if slot == 2 { b = OUT_RAW_2[i] as i64 }
+        else { b = OUT_RAW_3[i] as i64 }
+        sha256_push_byte(b)
+        i = i + 1
+    }
+    sha256_finish_hex(1, slot * 64)
+}
+
+fn sha256_tmp_raw(len: i64) with Mut, Panic {
+    sha256_reset()
+    var i: i64 = 0
+    while i < len {
+        sha256_push_byte(INPUT_RAW[i] as i64)
+        i = i + 1
+    }
+    sha256_finish_hex(2, 0)
+}
+
+// --- Process Execution (pipe2 + fork + execve + poll + wait4) ---
+fn init_process_env() with IO, Mut, Panic {
+    SIGACT_IGN[0] = 1
+    SIGACT_IGN[1] = 0
+    SIGACT_IGN[2] = 0
+    SIGACT_IGN[3] = 0
+    SIGACT_DFL[0] = 0
+    SIGACT_DFL[1] = 0
+    SIGACT_DFL[2] = 0
+    SIGACT_DFL[3] = 0
+    if syscall6(13, 13, &! SIGACT_IGN, 0, 8, 0, 0) < 0 {
+        die_err("rt_sigaction SIGPIPE failed")
+    }
+
+    set_path_a("/proc/self/environ")
+    let fd = syscall6(2, &! PATH_A, 0, 0, 0, 0, 0)
+    var env_len: i64 = 0
+    if fd >= 0 {
+        while env_len < 65535 {
+            let rn = syscall6(0, fd, &! IO_TMP, 8192, 0, 0, 0)
+            if rn <= 0 {
+                if rn == -4 { continue }
+                break
+            }
+            var i: i64 = 0
+            while i < rn && env_len < 65535 {
+                ENV_RAW[env_len] = IO_TMP[i]
+                env_len = env_len + 1
+                i = i + 1
+            }
+        }
+        syscall6(3, fd, 0, 0, 0, 0, 0)
+    }
+    let base = ENV_RAW as i64
+    var ec: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < env_len && ec < 511 {
+        if (ENV_RAW[i] as i64) == 0 {
+            if i > start {
+                ENVP[ec] = base + start
+                ec = ec + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ENVP[ec] = 0
+}
+
+fn set_exec_cmd(path: string, arg1: string, has_arg1: i64) with Mut, Panic {
+    let pn = str_len(path)
+    var i: i64 = 0
+    while i < pn && i < 4095 {
+        EXEC_PATH[i] = str_char_at(path, i) as u8
+        i = i + 1
+    }
+    EXEC_PATH[i] = 0
+    ARGV[0] = EXEC_PATH as i64
+    if has_arg1 != 0 {
+        let an = str_len(arg1)
+        i = 0
+        while i < an && i < 255 {
+            EXEC_ARG1[i] = str_char_at(arg1, i) as u8
+            i = i + 1
+        }
+        EXEC_ARG1[i] = 0
+        ARGV[1] = EXEC_ARG1 as i64
+        ARGV[2] = 0
+    } else {
+        ARGV[1] = 0
+    }
+}
+
+fn spawn_exec(timeout_ms: i64) with IO, Mut, Panic, Div {
+    CHILD_STDOUT_LEN = 0
+    CHILD_STATUS = -1
+    CHILD_TIMED_OUT = 0
+    CHILD_OVERFLOW = 0
+
+    if syscall6(293, &! IN_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 stdin failed") }
+    if syscall6(293, &! OUT_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 stdout failed") }
+    if syscall6(293, &! ERR_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 err failed") }
+
+    let in_r = read_i32_le_8(&IN_PIPE, 0)
+    let in_w = read_i32_le_8(&IN_PIPE, 4)
+    let out_r = read_i32_le_8(&OUT_PIPE, 0)
+    let out_w = read_i32_le_8(&OUT_PIPE, 4)
+    let err_r = read_i32_le_8(&ERR_PIPE, 0)
+    let err_w = read_i32_le_8(&ERR_PIPE, 4)
+
+    let pid = syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { die_err("fork failed") }
+    if pid == 0 {
+        syscall6(13, 13, &! SIGACT_DFL, 0, 8, 0, 0)
+        syscall6(3, in_w, 0, 0, 0, 0, 0)
+        syscall6(3, out_r, 0, 0, 0, 0, 0)
+        syscall6(3, err_r, 0, 0, 0, 0, 0)
+        if in_r != 0 {
+            syscall6(33, in_r, 0, 0, 0, 0, 0)
+            syscall6(3, in_r, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(72, 0, 2, 0, 0, 0, 0)
+        }
+        if out_w != 1 {
+            syscall6(33, out_w, 1, 0, 0, 0, 0)
+            syscall6(3, out_w, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(72, 1, 2, 0, 0, 0, 0)
+        }
+        // Stderr (fd 2) is deliberately left untouched so stdout is never merged with stderr.
+        syscall6(59, &! EXEC_PATH, &! ARGV, &! ENVP, 0, 0, 0)
+        ERR_BYTES[0] = 69
+        ERR_BYTES[1] = 82
+        ERR_BYTES[2] = 82
+        ERR_BYTES[3] = 10
+        syscall6(1, err_w, &! ERR_BYTES, 4, 0, 0, 0)
+        syscall6(60, 127, 0, 0, 0, 0, 0)
+    }
+
+    syscall6(3, in_r, 0, 0, 0, 0, 0)
+    syscall6(3, out_w, 0, 0, 0, 0, 0)
+    syscall6(3, err_w, 0, 0, 0, 0, 0)
+    syscall6(72, in_w, 4, 2048, 0, 0, 0)
+    syscall6(72, out_r, 4, 2048, 0, 0, 0)
+
+    var sent: i64 = 0
+    var in_open: i64 = 1
+    if CHILD_STDIN_LEN == 0 {
+        syscall6(3, in_w, 0, 0, 0, 0, 0)
+        in_open = 0
+    }
+    var out_open: i64 = 1
+    let deadline = now_ms() + timeout_ms
+
+    while in_open != 0 || out_open != 0 {
+        let rem = deadline - now_ms()
+        if rem <= 0 {
+            CHILD_TIMED_OUT = 1
+            break
+        }
+        var wait_ms = rem
+        if wait_ms > 100 { wait_ms = 100 }
+        if in_open != 0 { put_poll_fd(0, in_w, 4) } else { put_poll_fd(0, -1, 0) }
+        if out_open != 0 { put_poll_fd(1, out_r, 1) } else { put_poll_fd(1, -1, 0) }
+
+        let pr = syscall6(7, &! POLL_FDS, 2, wait_ms, 0, 0, 0)
+        if pr < 0 && pr != -4 { break }
+
+        if in_open != 0 {
+            let rev0 = get_poll_revents(0)
+            if (rev0 & 28) != 0 {
+                var chunk = CHILD_STDIN_LEN - sent
+                if chunk > 8192 { chunk = 8192 }
+                var k: i64 = 0
+                while k < chunk {
+                    IO_TMP[k] = CHILD_STDIN[sent + k]
+                    k = k + 1
+                }
+                let wn = syscall6(1, in_w, &! IO_TMP, chunk, 0, 0, 0)
+                if wn > 0 {
+                    sent = sent + wn
+                    if sent >= CHILD_STDIN_LEN {
+                        syscall6(3, in_w, 0, 0, 0, 0, 0)
+                        in_open = 0
+                    }
+                } else if wn != -11 && wn != -4 {
+                    syscall6(3, in_w, 0, 0, 0, 0, 0)
+                    in_open = 0
+                }
+            }
+        }
+        if out_open != 0 {
+            let rev1 = get_poll_revents(1)
+            if (rev1 & 25) != 0 {
+                while true {
+                    let rn = syscall6(0, out_r, &! IO_TMP, 8192, 0, 0, 0)
+                    if rn > 0 {
+                        var k: i64 = 0
+                        while k < rn {
+                            if CHILD_STDOUT_LEN < 262144 {
+                                CHILD_STDOUT[CHILD_STDOUT_LEN] = IO_TMP[k]
+                                CHILD_STDOUT_LEN = CHILD_STDOUT_LEN + 1
+                            } else {
+                                CHILD_OVERFLOW = 1
+                            }
+                            k = k + 1
+                        }
+                    } else if rn == 0 {
+                        syscall6(3, out_r, 0, 0, 0, 0, 0)
+                        out_open = 0
+                        break
+                    } else if rn == -11 || rn == -4 {
+                        break
+                    } else {
+                        syscall6(3, out_r, 0, 0, 0, 0, 0)
+                        out_open = 0
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if in_open != 0 { syscall6(3, in_w, 0, 0, 0, 0, 0) }
+    if out_open != 0 { syscall6(3, out_r, 0, 0, 0, 0, 0) }
+
+    let en = syscall6(0, err_r, &! ERR_BYTES, 4, 0, 0, 0)
+    syscall6(3, err_r, 0, 0, 0, 0, 0)
+    if en > 0 {
+        syscall6(61, pid, &! WAIT_BYTES, 0, 0, 0, 0)
+        die_err("execve failed")
+    }
+
+    if CHILD_TIMED_OUT != 0 {
+        TIMEOUT_SEQ = TIMEOUT_SEQ + 1
+        syscall6(62, pid, 9, 0, 0, 0, 0)
+        syscall6(61, pid, &! WAIT_BYTES, 0, 0, 0, 0)
+        return
+    }
+
+    while true {
+        let w = syscall6(61, pid, &! WAIT_BYTES, 1, 0, 0, 0)
+        if w == pid {
+            CHILD_STATUS = read_i32_le_8(&WAIT_BYTES, 0)
+            return
+        }
+        if now_ms() >= deadline {
+            CHILD_TIMED_OUT = 1
+            TIMEOUT_SEQ = TIMEOUT_SEQ + 1
+            syscall6(62, pid, 9, 0, 0, 0, 0)
+            syscall6(61, pid, &! WAIT_BYTES, 0, 0, 0, 0)
+            return
+        }
+        TS_BUF[0] = 0
+        TS_BUF[1] = 1000000
+        syscall6(35, &! TS_BUF, 0, 0, 0, 0, 0)
+    }
+}
+
+// --- Tag & Output Helpers ---
+fn set_tag_str(slot: i64, s: string) with Mut, Panic {
+    let base = slot * 64
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n && i < 63 {
+        TAG_BUF[base + i] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    TAG_LEN[slot] = i
+}
+
+fn set_tag_prefix_num(slot: i64, pfx: string, num: i64) with Mut, Panic, Div {
+    let base = slot * 64
+    let pn = str_len(pfx)
+    var pos: i64 = 0
+    while pos < pn && pos < 40 {
+        TAG_BUF[base + pos] = str_char_at(pfx, pos) as u8
+        pos = pos + 1
+    }
+    if num == 0 {
+        TAG_BUF[base + pos] = 48
+        TAG_LEN[slot] = pos + 1
+        return
+    }
+    var x = num
+    var digs: [u8; 24] = [0; 24]
+    var k: i64 = 0
+    while x > 0 {
+        digs[k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        TAG_BUF[base + pos] = digs[k]
+        pos = pos + 1
+    }
+    TAG_LEN[slot] = pos
+}
+
+fn tag_eq_lit(slot: i64, lit: string) -> bool with Panic {
+    let len = TAG_LEN[slot]
+    if len != str_len(lit) { return false }
+    let base = slot * 64
+    var i: i64 = 0
+    while i < len {
+        if (TAG_BUF[base + i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn tags_equal(a: i64, b: i64) -> bool with Panic {
+    if TAG_LEN[a] != TAG_LEN[b] { return false }
+    let ba = a * 64
+    let bb = b * 64
+    var i: i64 = 0
+    while i < TAG_LEN[a] {
+        if TAG_BUF[ba + i] != TAG_BUF[bb + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn copy_stdout_to_out_raw(slot: i64) with Mut, Panic {
+    var i: i64 = 0
+    let n = CHILD_STDOUT_LEN
+    OUT_RAW_LEN[slot] = n
+    if slot == 0 {
+        while i < n { OUT_RAW_0[i] = CHILD_STDOUT[i]; i = i + 1 }
+    } else if slot == 1 {
+        while i < n { OUT_RAW_1[i] = CHILD_STDOUT[i]; i = i + 1 }
+    } else if slot == 2 {
+        while i < n { OUT_RAW_2[i] = CHILD_STDOUT[i]; i = i + 1 }
+    } else {
+        while i < n { OUT_RAW_3[i] = CHILD_STDOUT[i]; i = i + 1 }
+    }
+}
+
+fn out_raw_eq(a: i64, b: i64) -> bool with Panic {
+    if OUT_RAW_LEN[a] != OUT_RAW_LEN[b] { return false }
+    let n = OUT_RAW_LEN[a]
+    var i: i64 = 0
+    while i < n {
+        var va: i64 = 0
+        var vb: i64 = 0
+        if a == 0 { va = OUT_RAW_0[i] as i64 }
+        else if a == 1 { va = OUT_RAW_1[i] as i64 }
+        else if a == 2 { va = OUT_RAW_2[i] as i64 }
+        else { va = OUT_RAW_3[i] as i64 }
+        if b == 0 { vb = OUT_RAW_0[i] as i64 }
+        else if b == 1 { vb = OUT_RAW_1[i] as i64 }
+        else if b == 2 { vb = OUT_RAW_2[i] as i64 }
+        else { vb = OUT_RAW_3[i] as i64 }
+        if va != vb { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn decode_child_stdout_hex_to_slot(slot: i64, start: i64, hex_len: i64) -> i64 with Mut, Panic {
+    if (hex_len & 1) != 0 { return 0 }
+    var i: i64 = 0
+    var out_n: i64 = 0
+    while i < hex_len {
+        let hi = hex_val(CHILD_STDOUT[start + i] as i64)
+        let lo = hex_val(CHILD_STDOUT[start + i + 1] as i64)
+        if hi < 0 || lo < 0 { return 0 }
+        let b = ((hi << 4) | lo) as u8
+        if slot == 0 { OUT_RAW_0[out_n] = b }
+        else if slot == 1 { OUT_RAW_1[out_n] = b }
+        else if slot == 2 { OUT_RAW_2[out_n] = b }
+        else { OUT_RAW_3[out_n] = b }
+        out_n = out_n + 1
+        i = i + 2
+    }
+    OUT_RAW_LEN[slot] = out_n
+    1
+}
+
+fn child_stdout_eq_lit(lit: string) -> bool with Panic {
+    let n = str_len(lit)
+    if CHILD_STDOUT_LEN != n { return false }
+    var i: i64 = 0
+    while i < n {
+        if (CHILD_STDOUT[i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn child_stdout_starts_with(lit: string) -> bool with Panic {
+    let n = str_len(lit)
+    if CHILD_STDOUT_LEN < n { return false }
+    var i: i64 = 0
+    while i < n {
+        if (CHILD_STDOUT[i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// --- Cross-check execution ---
+fn cc_bin_path(slot: i64) -> string {
+    if slot == 0 { return "build/codex-sio" }
+    if slot == 1 { return "build/codex-cpp" }
+    if slot == 2 { return "build/agy-sio" }
+    "build/agy-cpp"
+}
+
+fn cc_outcome(slot: i64, sig_mode: i64) with IO, Mut, Panic, Div {
+    let bin = cc_bin_path(slot)
+    if slot < 2 {
+        var i: i64 = 0
+        while i < INPUT_RAW_LEN {
+            CHILD_STDIN[i] = INPUT_RAW[i]
+            i = i + 1
+        }
+        CHILD_STDIN_LEN = INPUT_RAW_LEN
+        if sig_mode != 0 { set_exec_cmd(bin, "sig", 1) }
+        else { set_exec_cmd(bin, "", 0) }
+        spawn_exec(60000)
+        if CHILD_TIMED_OUT != 0 {
+            OUT_RAW_LEN[slot] = 0
+            set_tag_prefix_num(slot, "TIMEOUT-", TIMEOUT_SEQ)
+            return
+        }
+        if CHILD_OVERFLOW != 0 {
+            copy_stdout_to_out_raw(slot)
+            set_tag_str(slot, "OVERFLOW")
+            return
+        }
+        let sig_num = CHILD_STATUS & 127
+        if sig_num != 0 {
+            copy_stdout_to_out_raw(slot)
+            set_tag_prefix_num(slot, "SIGNAL-", sig_num)
+            return
+        }
+        let code = CHILD_STATUS >> 8
+        copy_stdout_to_out_raw(slot)
+        if code == 0 {
+            set_tag_str(slot, "A")
+            return
+        }
+        if code == 1 && CHILD_STDOUT_LEN == 0 {
+            set_tag_str(slot, "R")
+            return
+        }
+        set_tag_prefix_num(slot, "EXIT-", code)
+        return
+    }
+
+    // AGY line-oriented protocol
+    var len: i64 = 0
+    if sig_mode == 0 {
+        let pfx = "CBOR\tx\tstrict\t"
+        var i: i64 = 0
+        while i < str_len(pfx) { CHILD_STDIN[len] = str_char_at(pfx, i) as u8; len = len + 1; i = i + 1 }
+        i = 0
+        while i < INPUT_HEX_LEN { CHILD_STDIN[len] = INPUT_HEX[i]; len = len + 1; i = i + 1 }
+        CHILD_STDIN[len] = 10
+        len = len + 1
+    } else {
+        let pfx = "SIG\tx\t"
+        var i: i64 = 0
+        while i < str_len(pfx) { CHILD_STDIN[len] = str_char_at(pfx, i) as u8; len = len + 1; i = i + 1 }
+        var f: i64 = 2
+        while f <= 4 {
+            let fo = F_START[f] as i64
+            let fl = F_LEN[f] as i64
+            var j: i64 = 0
+            while j < fl { CHILD_STDIN[len] = LINE0[fo + j]; len = len + 1; j = j + 1 }
+            if f < 4 { CHILD_STDIN[len] = 9 } else { CHILD_STDIN[len] = 10 }
+            len = len + 1
+            f = f + 1
+        }
+    }
+    CHILD_STDIN_LEN = len
+    set_exec_cmd(bin, "", 0)
+    spawn_exec(60000)
+
+    if CHILD_TIMED_OUT != 0 {
+        OUT_RAW_LEN[slot] = 0
+        set_tag_prefix_num(slot, "TIMEOUT-", TIMEOUT_SEQ)
+        return
+    }
+    if CHILD_OVERFLOW != 0 {
+        copy_stdout_to_out_raw(slot)
+        set_tag_str(slot, "OVERFLOW")
+        return
+    }
+    let sig_num = CHILD_STATUS & 127
+    if sig_num != 0 {
+        copy_stdout_to_out_raw(slot)
+        set_tag_prefix_num(slot, "SIGNAL-", sig_num)
+        return
+    }
+    let code = CHILD_STATUS >> 8
+    if code != 0 {
+        copy_stdout_to_out_raw(slot)
+        set_tag_prefix_num(slot, "EXIT-", code)
+        return
+    }
+    if sig_mode == 0 {
+        if child_stdout_eq_lit("CBOR\tx\tREJECT\n") {
+            OUT_RAW_LEN[slot] = 0
+            set_tag_str(slot, "R")
+            return
+        }
+        let apfx = "CBOR\tx\tACCEPT\t"
+        let alen = str_len(apfx)
+        if CHILD_STDOUT_LEN > alen && child_stdout_starts_with(apfx)
+            && (CHILD_STDOUT[CHILD_STDOUT_LEN - 1] as i64) == 10 {
+            let hlen = CHILD_STDOUT_LEN - 1 - alen
+            if decode_child_stdout_hex_to_slot(slot, alen, hlen) != 0 {
+                set_tag_str(slot, "A")
+                return
+            }
+        }
+        copy_stdout_to_out_raw(slot)
+        set_tag_str(slot, "BAD-REPLY")
+        return
+    }
+
+    if child_stdout_eq_lit("SIG\tx\tREJECT\n") {
+        OUT_RAW_LEN[slot] = 0
+        set_tag_str(slot, "R")
+        return
+    }
+    let spfx = "SIG\tx\tOK\t"
+    let slen = str_len(spfx)
+    if CHILD_STDOUT_LEN >= slen + 66 && child_stdout_starts_with(spfx)
+        && (CHILD_STDOUT[slen + 64] as i64) == 9
+        && (CHILD_STDOUT[CHILD_STDOUT_LEN - 1] as i64) == 10 {
+        // Check 64 hex chars of digest
+        var dig_ok: i64 = 1
+        var di: i64 = 0
+        while di < 64 {
+            if hex_val(CHILD_STDOUT[slen + di] as i64) < 0 { dig_ok = 0; break }
+            di = di + 1
+        }
+        if dig_ok != 0 {
+            let bstart = slen + 65
+            let blen = CHILD_STDOUT_LEN - 1 - bstart
+            if decode_child_stdout_hex_to_slot(slot, bstart, blen) != 0 {
+                // Verify digest matches sha256(decoded bytes)
+                sha256_out_slot(slot)
+                var eq: i64 = 1
+                di = 0
+                while di < 64 {
+                    if OUT_DIGESTS[slot * 64 + di] != CHILD_STDOUT[slen + di] { eq = 0; break }
+                    di = di + 1
+                }
+                if eq != 0 {
+                    set_tag_str(slot, "A")
+                    return
+                }
+            }
+        }
+    }
+    copy_stdout_to_out_raw(slot)
+    set_tag_str(slot, "BAD-REPLY")
+}
+
+// --- Open-addressed chaining hash table over ARENA ---
+fn ht_reset() with Mut, Panic {
+    ARENA_USED = 0
+    HT_COUNT = 0
+    var i: i64 = 0
+    while i < 8192 { HT_HEAD[i] = -1; i = i + 1 }
+}
+
+fn fnv1a_arena_key(koff: i64, klen: i64) -> i64 with Panic {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < klen {
+        h = ((h ^ (ARENA[koff + i] as i64)) * 16777619) & 0xffffffff
+        i = i + 1
+    }
+    h & 8191
+}
+
+fn fnv1a_raw_input(len: i64) -> i64 with Panic {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < len {
+        h = ((h ^ (INPUT_RAW[i] as i64)) * 16777619) & 0xffffffff
+        i = i + 1
+    }
+    h & 8191
+}
+
+fn arena_eq_input_raw(koff: i64, klen: i64) -> bool with Panic {
+    if klen != INPUT_RAW_LEN { return false }
+    var i: i64 = 0
+    while i < klen {
+        if ARENA[koff + i] != INPUT_RAW[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn ht_find_input_raw() -> i64 with Panic {
+    let bucket = fnv1a_raw_input(INPUT_RAW_LEN)
+    var cur = HT_HEAD[bucket] as i64
+    while cur >= 0 {
+        if HT_ALIVE[cur] != 0 && arena_eq_input_raw(HT_KOFF[cur] as i64, HT_KLEN[cur] as i64) {
+            return cur
+        }
+        cur = HT_NEXT[cur] as i64
+    }
+    -1
+}
+
+fn ht_insert_input_raw_with_val64() with IO, Mut, Panic {
+    if HT_COUNT >= 8192 || ARENA_USED + INPUT_RAW_LEN + 64 > 8388608 {
+        die_err("hash arena overflow")
+    }
+    let koff = ARENA_USED
+    var i: i64 = 0
+    while i < INPUT_RAW_LEN {
+        ARENA[ARENA_USED] = INPUT_RAW[i]
+        ARENA_USED = ARENA_USED + 1
+        i = i + 1
+    }
+    let voff = ARENA_USED
+    i = 0
+    while i < 64 {
+        ARENA[ARENA_USED] = TMP_DIGEST[i]
+        ARENA_USED = ARENA_USED + 1
+        i = i + 1
+    }
+    let idx = HT_COUNT
+    HT_COUNT = HT_COUNT + 1
+    let bucket = fnv1a_raw_input(INPUT_RAW_LEN)
+    HT_KOFF[idx] = koff as i32
+    HT_KLEN[idx] = INPUT_RAW_LEN as i32
+    HT_VOFF[idx] = voff as i32
+    HT_VLEN[idx] = 64
+    HT_ALIVE[idx] = 1
+    HT_NEXT[idx] = HT_HEAD[bucket]
+    HT_HEAD[bucket] = idx as i32
+}
+
+fn compute_obs_tuple_digest() with Mut, Panic {
+    sha256_reset()
+    var s: i64 = 0
+    while s < 4 {
+        let base = s * 64
+        var i: i64 = 0
+        while i < TAG_LEN[s] { sha256_push_byte(TAG_BUF[base + i] as i64); i = i + 1 }
+        sha256_push_byte(58) // ':'
+        let olen = OUT_RAW_LEN[s]
+        i = 0
+        while i < olen {
+            var b: i64 = 0
+            if s == 0 { b = OUT_RAW_0[i] as i64 }
+            else if s == 1 { b = OUT_RAW_1[i] as i64 }
+            else if s == 2 { b = OUT_RAW_2[i] as i64 }
+            else { b = OUT_RAW_3[i] as i64 }
+            sha256_push_byte(hex_digit(b >> 4))
+            sha256_push_byte(hex_digit(b & 15))
+            i = i + 1
+        }
+        if s < 3 { sha256_push_byte(124) } // '|'
+        s = s + 1
+    }
+    sha256_finish_hex(2, 0)
+}
+
+fn tally_cc(g: i64, agree: i64, exact: i64) with Mut, Panic {
+    let base = g * 16
+    CC_COUNTS[base] = CC_COUNTS[base] + 1
+    var s: i64 = 0
+    while s < 4 {
+        if tag_eq_lit(s, "A") { CC_COUNTS[base + 1 + s] = CC_COUNTS[base + 1 + s] + 1 }
+        else if tag_eq_lit(s, "R") { CC_COUNTS[base + 5 + s] = CC_COUNTS[base + 5 + s] + 1 }
+        s = s + 1
+    }
+    if agree != 0 { CC_COUNTS[base + 9] = CC_COUNTS[base + 9] + 1 }
+    if exact != 0 { CC_COUNTS[base + 10] = CC_COUNTS[base + 10] + 1 }
+}
+
+fn cc_compare_case(g: i64, case_is_two: i64, sig_mode: i64) with IO, Mut, Panic, Div {
+    var s: i64 = 0
+    while s < 4 {
+        cc_outcome(s, sig_mode)
+        sha256_out_slot(s)
+        s = s + 1
+    }
+
+    var normal: i64 = 1
+    s = 0
+    while s < 4 {
+        if !tag_eq_lit(s, "A") && !tag_eq_lit(s, "R") { normal = 0 }
+        s = s + 1
+    }
+    var all_same: i64 = 1
+    s = 1
+    while s < 4 {
+        if !tags_equal(0, s) || !out_raw_eq(0, s) { all_same = 0 }
+        s = s + 1
+    }
+    let agree = if normal != 0 && all_same != 0 { 1 } else { 0 }
+
+    if sig_mode == 0 {
+        var i: i64 = 0
+        while i < INPUT_RAW_LEN { WANT_RAW[i] = INPUT_RAW[i]; i = i + 1 }
+        WANT_RAW_LEN = INPUT_RAW_LEN
+    } else {
+        let pfx = "Signature1"
+        WANT_RAW[0] = 0x84
+        WANT_RAW[1] = 0x6a
+        var i: i64 = 0
+        while i < 10 { WANT_RAW[2 + i] = str_char_at(pfx, i) as u8; i = i + 1 }
+        i = 1
+        while i < INPUT_RAW_LEN { WANT_RAW[12 + i - 1] = INPUT_RAW[i]; i = i + 1 }
+        WANT_RAW_LEN = 12 + INPUT_RAW_LEN - 1
+    }
+
+    var exact: i64 = 1
+    s = 0
+    while s < 4 {
+        if !tag_eq_lit(s, "A") || OUT_RAW_LEN[s] != WANT_RAW_LEN {
+            exact = 0
+            break
+        }
+        var k: i64 = 0
+        while k < WANT_RAW_LEN {
+            var b: i64 = 0
+            if s == 0 { b = OUT_RAW_0[k] as i64 }
+            else if s == 1 { b = OUT_RAW_1[k] as i64 }
+            else if s == 2 { b = OUT_RAW_2[k] as i64 }
+            else { b = OUT_RAW_3[k] as i64 }
+            if b != (WANT_RAW[k] as i64) { exact = 0; break }
+            k = k + 1
+        }
+        if exact == 0 { break }
+        s = s + 1
+    }
+
+    var mismatch_accept: i64 = 0
+    if exact == 0 {
+        s = 0
+        while s < 4 {
+            if tag_eq_lit(s, "A") { mismatch_accept = 1; break }
+            s = s + 1
+        }
+    }
+
+    let gname = if g == 0 { "vectors" } else if g == 1 { "codex" } else if g == 2 { "agy" } else { "sig-operation" }
+
+    if agree == 0 || mismatch_accept != 0 {
+        w1_str(gname)
+        w1_byte(9)
+        if case_is_two != 0 {
+            w1_line0_slice(F_START[0] as i64, F_LEN[0] as i64)
+            w1_byte(47)
+            w1_line0_slice(F_START[1] as i64, F_LEN[1] as i64)
+        } else {
+            w1_line0_slice(F_START[1] as i64, F_LEN[1] as i64)
+        }
+        w1_byte(9)
+        var i: i64 = 0
+        while i < INPUT_HEX_LEN { w1_byte(INPUT_HEX[i] as i64); i = i + 1 }
+        s = 0
+        while s < 4 {
+            w1_byte(9)
+            w1_tag(s)
+            w1_byte(58)
+            w1_hex_bytes(s)
+            s = s + 1
+        }
+        w1_byte(10)
+        w1_flush()
+    }
+
+    sha256_input_raw()
+    w0_str(gname)
+    w0_byte(9)
+    if case_is_two != 0 {
+        w0_line0_slice(F_START[0] as i64, F_LEN[0] as i64)
+        w0_byte(47)
+        w0_line0_slice(F_START[1] as i64, F_LEN[1] as i64)
+    } else {
+        w0_line0_slice(F_START[1] as i64, F_LEN[1] as i64)
+    }
+    w0_byte(9)
+    w0_digest_64(0, 0)
+    s = 0
+    while s < 4 {
+        w0_byte(9)
+        w0_tag(s)
+        w0_byte(58)
+        w0_digest_64(s * 64, 1)
+        s = s + 1
+    }
+    w0_byte(9)
+    w0_str(if agree != 0 { "yes" } else { "no" })
+    w0_byte(9)
+    w0_str(if exact != 0 { "yes" } else { "no" })
+    w0_byte(10)
+
+    tally_cc(g, agree, exact)
+    if sig_mode == 0 {
+        compute_obs_tuple_digest()
+        let found = ht_find_input_raw()
+        if found >= 0 {
+            let voff = HT_VOFF[found] as i64
+            var k: i64 = 0
+            while k < 64 {
+                if ARENA[voff + k] != TMP_DIGEST[k] { die_err("inconsistent repeat") }
+                k = k + 1
+            }
+        } else {
+            ht_insert_input_raw_with_val64()
+            tally_cc(3, agree, exact)
+        }
+    }
+}
+
+fn append_bstr_hex_from_line0(off: i64, hlen: i64, dst_pos: i64) -> i64 with IO, Mut, Panic {
+    if (hlen & 1) != 0 { die_err("bad agy sig hex") }
+    let n = hlen / 2
+    var pos = dst_pos
+    if n < 24 {
+        let lead = 64 + n
+        INPUT_HEX[pos] = hex_digit(lead >> 4) as u8
+        INPUT_HEX[pos + 1] = hex_digit(lead & 15) as u8
+        pos = pos + 2
+    } else if n <= 255 {
+        INPUT_HEX[pos] = 53; INPUT_HEX[pos + 1] = 56 // "58"
+        INPUT_HEX[pos + 2] = hex_digit(n >> 4) as u8
+        INPUT_HEX[pos + 3] = hex_digit(n & 15) as u8
+        pos = pos + 4
+    } else if n <= 65535 {
+        INPUT_HEX[pos] = 53; INPUT_HEX[pos + 1] = 57 // "59"
+        INPUT_HEX[pos + 2] = hex_digit((n >> 12) & 15) as u8
+        INPUT_HEX[pos + 3] = hex_digit((n >> 8) & 15) as u8
+        INPUT_HEX[pos + 4] = hex_digit((n >> 4) & 15) as u8
+        INPUT_HEX[pos + 5] = hex_digit(n & 15) as u8
+        pos = pos + 6
+    } else {
+        INPUT_HEX[pos] = 53; INPUT_HEX[pos + 1] = 97 // "5a"
+        pos = pos + 2
+        var shift: i64 = 32
+        while shift > 0 {
+            shift = shift - 8
+            let v = (n >> shift) & 255
+            INPUT_HEX[pos] = hex_digit(v >> 4) as u8
+            INPUT_HEX[pos + 1] = hex_digit(v & 15) as u8
+            pos = pos + 2
+        }
+    }
+    var i: i64 = 0
+    while i < hlen {
+        let c = LINE0[off + i] as i64
+        if hex_val(c) < 0 { die_err("bad agy sig hex char") }
+        INPUT_HEX[pos] = c as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    pos
+}
+
+fn load_input_hex_from_line0(off: i64, hlen: i64) with IO, Mut, Panic {
+    if (hlen & 1) != 0 || hlen > 262144 { die_err("bad hex input") }
+    var i: i64 = 0
+    while i < hlen {
+        INPUT_HEX[i] = LINE0[off + i]
+        i = i + 1
+    }
+    INPUT_HEX_LEN = hlen
+    INPUT_RAW_LEN = decode_hex_line0_slice(off, hlen)
+}
+
+fn cmd_cross_check(out_dir: string) -> i32 with IO, Mut, Panic, Div {
+    ht_reset()
+    var i: i64 = 0
+    while i < 80 { CC_COUNTS[i] = 0; i = i + 1 }
+
+    set_path_join(out_dir, "results.tsv")
+    WFD0 = syscall6(2, &! PATH_A, 577, 420, 0, 0, 0)
+    if WFD0 < 0 { die_err("cannot open results.tsv") }
+    WLEN0 = 0
+    w0_str("group\tcase\tinput_sha256\tcodex-sio\tcodex-cpp\tagy-sio\tagy-cpp\tunanimous\texact\n")
+
+    set_path_join(out_dir, "anomalies.tsv")
+    WFD1 = syscall6(2, &! PATH_A, 577, 420, 0, 0, 0)
+    if WFD1 < 0 { die_err("cannot open anomalies.tsv") }
+    WLEN1 = 0
+    w1_str("group\tcase\tinput_hex\tcodex-sio\tcodex-cpp\tagy-sio\tagy-cpp\n")
+    w1_flush()
+
+    open_read_stream(0, "vectors.tsv")
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT < 4 || !f0_eq_lit(0, "CBOR") { die_err("unrecognized vectors record") }
+        load_input_hex_from_line0(F_START[3] as i64, F_LEN[3] as i64)
+        cc_compare_case(0, 0, 0)
+    }
+    close_read_stream(0)
+
+    open_read_stream(0, "codex.tsv")
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT < 5 { die_err("unrecognized codex record") }
+        load_input_hex_from_line0(F_START[4] as i64, F_LEN[4] as i64)
+        cc_compare_case(1, 1, 0)
+    }
+    close_read_stream(0)
+
+    open_read_stream(0, "agy.tsv")
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT >= 4 && f0_eq_lit(0, "CBOR") {
+            load_input_hex_from_line0(F_START[3] as i64, F_LEN[3] as i64)
+            cc_compare_case(2, 0, 0)
+        } else if F_COUNT >= 5 && f0_eq_lit(0, "SIG") {
+            INPUT_HEX[0] = 56; INPUT_HEX[1] = 51 // "83"
+            var pos: i64 = 2
+            pos = append_bstr_hex_from_line0(F_START[2] as i64, F_LEN[2] as i64, pos)
+            pos = append_bstr_hex_from_line0(F_START[3] as i64, F_LEN[3] as i64, pos)
+            pos = append_bstr_hex_from_line0(F_START[4] as i64, F_LEN[4] as i64, pos)
+            INPUT_HEX_LEN = pos
+            var j: i64 = 0
+            var rlen: i64 = 0
+            while j < pos {
+                let hi = hex_val(INPUT_HEX[j] as i64)
+                let lo = hex_val(INPUT_HEX[j + 1] as i64)
+                INPUT_RAW[rlen] = ((hi << 4) | lo) as u8
+                rlen = rlen + 1
+                j = j + 2
+            }
+            INPUT_RAW_LEN = rlen
+            cc_compare_case(2, 0, 0)
+            cc_compare_case(4, 0, 1)
+        } else {
+            die_err("unrecognized agy record")
+        }
+    }
+    close_read_stream(0)
+
+    w0_flush()
+    syscall6(3, WFD0, 0, 0, 0, 0, 0)
+    w1_flush()
+    syscall6(3, WFD1, 0, 0, 0, 0, 0)
+
+    set_path_join(out_dir, "summary.tsv")
+    WFD0 = syscall6(2, &! PATH_A, 577, 420, 0, 0, 0)
+    if WFD0 < 0 { die_err("cannot open summary.tsv") }
+    WLEN0 = 0
+    w0_str("group\trows\tcodex-sio-A\tcodex-sio-R\tcodex-sio-error\tcodex-cpp-A\tcodex-cpp-R\tcodex-cpp-error\tagy-sio-A\tagy-sio-R\tagy-sio-error\tagy-cpp-A\tagy-cpp-R\tagy-cpp-error\tunanimous\texact-accepts\n")
+    var g: i64 = 0
+    while g < 5 {
+        let gname = if g == 0 { "vectors" } else if g == 1 { "codex" } else if g == 2 { "agy" } else if g == 3 { "unique-strict" } else { "sig-operation" }
+        let base = g * 16
+        let rows = CC_COUNTS[base]
+        w0_str(gname)
+        w0_byte(9)
+        w0_dec(rows)
+        var s: i64 = 0
+        while s < 4 {
+            let a = CC_COUNTS[base + 1 + s]
+            let r = CC_COUNTS[base + 5 + s]
+            w0_byte(9); w0_dec(a)
+            w0_byte(9); w0_dec(r)
+            w0_byte(9); w0_dec(rows - a - r)
+            s = s + 1
+        }
+        w0_byte(9); w0_dec(CC_COUNTS[base + 9])
+        w0_byte(9); w0_dec(CC_COUNTS[base + 10])
+        w0_byte(10)
+        g = g + 1
+    }
+    w0_flush()
+    syscall6(3, WFD0, 0, 0, 0, 0, 0)
+    0
+}
+
+// --- Two-way compare (matches compare.pl) ---
+fn first_simple_cbor() -> (i64, i64, i64) with Panic {
+    var i: i64 = 0
+    while i < INPUT_RAW_LEN {
+        let pos = i
+        let lead = (INPUT_RAW[i] as i64) & 255
+        i = i + 1
+        let k = lead >> 5
+        var n = lead & 31
+        if k == 7 { return (1, pos, lead) }
+        if n > 27 { return (0, 0, 0) }
+        if n >= 24 {
+            let width = 1 << (n - 24)
+            if width > INPUT_RAW_LEN - i { return (0, 0, 0) }
+            var acc: i64 = 0
+            var w: i64 = 0
+            while w < width {
+                acc = (acc << 8) | ((INPUT_RAW[i + w] as i64) & 255)
+                w = w + 1
+            }
+            i = i + width
+            n = acc
+        }
+        if k == 2 || k == 3 {
+            if n < 0 || n > INPUT_RAW_LEN - i { return (0, 0, 0) }
+            i = i + n
+        }
+    }
+    (0, 0, 0)
+}
+
+fn cmp_check_dup_id() with IO, Mut, Panic {
+    let ooff = F_START[0] as i64
+    let olen = F_LEN[0] as i64
+    let ioff = F_START[1] as i64
+    let ilen = F_LEN[1] as i64
+    let klen = olen + 1 + ilen
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < olen { h = ((h ^ (LINE0[ooff + i] as i64)) * 16777619) & 0xffffffff; i = i + 1 }
+    h = ((h ^ 58) * 16777619) & 0xffffffff
+    i = 0
+    while i < ilen { h = ((h ^ (LINE0[ioff + i] as i64)) * 16777619) & 0xffffffff; i = i + 1 }
+    let bucket = h & 8191
+
+    var cur = HT_HEAD[bucket] as i64
+    while cur >= 0 {
+        if (HT_KLEN[cur] as i64) == klen {
+            let koff = HT_KOFF[cur] as i64
+            var eq: i64 = 1
+            i = 0
+            while i < olen {
+                if ARENA[koff + i] != LINE0[ooff + i] { eq = 0; break }
+                i = i + 1
+            }
+            if eq != 0 && (ARENA[koff + olen] as i64) == 58 {
+                i = 0
+                while i < ilen {
+                    if ARENA[koff + olen + 1 + i] != LINE0[ioff + i] { eq = 0; break }
+                    i = i + 1
+                }
+                if eq != 0 { die_err("duplicate case") }
+            }
+        }
+        cur = HT_NEXT[cur] as i64
+    }
+    if HT_COUNT >= 8192 || ARENA_USED + klen > 8388608 { die_err("id arena overflow") }
+    let koff = ARENA_USED
+    i = 0
+    while i < olen { ARENA[ARENA_USED] = LINE0[ooff + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+    ARENA[ARENA_USED] = 58; ARENA_USED = ARENA_USED + 1
+    i = 0
+    while i < ilen { ARENA[ARENA_USED] = LINE0[ioff + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+    let idx = HT_COUNT
+    HT_COUNT = HT_COUNT + 1
+    HT_KOFF[idx] = koff as i32
+    HT_KLEN[idx] = klen as i32
+    HT_NEXT[idx] = HT_HEAD[bucket]
+    HT_HEAD[bucket] = idx as i32
+}
+
+fn cmp_inc_count(kind_str: string) with IO, Mut, Panic {
+    let ooff = F_START[0] as i64
+    let olen = F_LEN[0] as i64
+    let kl = str_len(kind_str)
+    let tlen = olen + 1 + kl
+    var ci: i64 = 0
+    while ci < CMP_COUNT {
+        if (CMP_KEY_LEN[ci] as i64) == tlen {
+            let koff = CMP_KEY_OFF[ci] as i64
+            var eq: i64 = 1
+            var i: i64 = 0
+            while i < olen {
+                if ARENA[koff + i] != LINE0[ooff + i] { eq = 0; break }
+                i = i + 1
+            }
+            if eq != 0 && (ARENA[koff + olen] as i64) == 9 {
+                i = 0
+                while i < kl {
+                    if (ARENA[koff + olen + 1 + i] as i64) != str_char_at(kind_str, i) { eq = 0; break }
+                    i = i + 1
+                }
+                if eq != 0 {
+                    CMP_VAL[ci] = CMP_VAL[ci] + 1
+                    return
+                }
+            }
+        }
+        ci = ci + 1
+    }
+    if CMP_COUNT >= 64 || ARENA_USED + tlen > 8388608 { die_err("cmp count overflow") }
+    let koff = ARENA_USED
+    var i: i64 = 0
+    while i < olen { ARENA[ARENA_USED] = LINE0[ooff + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+    ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+    i = 0
+    while i < kl { ARENA[ARENA_USED] = str_char_at(kind_str, i) as u8; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+    CMP_KEY_OFF[CMP_COUNT] = koff as i32
+    CMP_KEY_LEN[CMP_COUNT] = tlen as i32
+    CMP_VAL[CMP_COUNT] = 1
+    CMP_ORD[CMP_COUNT] = CMP_COUNT as i32
+    CMP_COUNT = CMP_COUNT + 1
+}
+
+fn cmp_key_less(a: i64, b: i64) -> bool with Panic {
+    let aoff = CMP_KEY_OFF[a] as i64
+    let alen = CMP_KEY_LEN[a] as i64
+    let boff = CMP_KEY_OFF[b] as i64
+    let blen = CMP_KEY_LEN[b] as i64
+    var m = alen
+    if blen < m { m = blen }
+    var i: i64 = 0
+    while i < m {
+        let x = ARENA[aoff + i] as i64
+        let y = ARENA[boff + i] as i64
+        if x != y { return x < y }
+        i = i + 1
+    }
+    alen < blen
+}
+
+fn cmp_run_bin(bin: string, slot: i64) with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < INPUT_RAW_LEN { CHILD_STDIN[i] = INPUT_RAW[i]; i = i + 1 }
+    CHILD_STDIN_LEN = INPUT_RAW_LEN
+    if f0_eq_lit(2, "decode") {
+        set_exec_cmd(bin, "", 0)
+    } else {
+        let moff = F_START[2] as i64
+        let mlen = F_LEN[2] as i64
+        // Copy EXEC_ARG1 directly for arbitrary mode string
+        let pn = str_len(bin)
+        i = 0
+        while i < pn && i < 4095 { EXEC_PATH[i] = str_char_at(bin, i) as u8; i = i + 1 }
+        EXEC_PATH[i] = 0
+        ARGV[0] = EXEC_PATH as i64
+        i = 0
+        while i < mlen && i < 255 { EXEC_ARG1[i] = LINE0[moff + i]; i = i + 1 }
+        EXEC_ARG1[i] = 0
+        ARGV[1] = EXEC_ARG1 as i64
+        ARGV[2] = 0
+    }
+    spawn_exec(60000)
+    if CHILD_TIMED_OUT != 0 {
+        OUT_RAW_LEN[slot] = 0
+        set_tag_prefix_num(slot, "timeout-", TIMEOUT_SEQ)
+        return
+    }
+    copy_stdout_to_out_raw(slot)
+    let sig_num = CHILD_STATUS & 127
+    if sig_num != 0 {
+        set_tag_prefix_num(slot, "signal-", sig_num)
+        return
+    }
+    set_tag_prefix_num(slot, "", CHILD_STATUS >> 8)
+}
+
+fn cmd_compare(corpus_path: string, sio_bin: string, twin_bin: string, res_dir: string) -> i32 with IO, Mut, Panic, Div {
+    ht_reset()
+    CMP_COUNT = 0
+
+    set_path_join(res_dir, "results.tsv")
+    WFD0 = syscall6(2, &! PATH_A, 577, 420, 0, 0, 0)
+    if WFD0 < 0 { die_err("cannot open compare results.tsv") }
+    WLEN0 = 0
+    w0_str("origin\tid\tmode\tinput_sha256\tsio_status\ttwin_status\tsio_output_sha256\ttwin_output_sha256\tequal\texpected\tfirst_simple_offset_hex\n")
+
+    set_path_join(res_dir, "disagreements.tsv")
+    // O_WRONLY|O_CREAT|O_APPEND = 1|64|1024 = 1089
+    WFD1 = syscall6(2, &! PATH_A, 1089, 420, 0, 0, 0)
+    if WFD1 < 0 { die_err("cannot open disagreements.tsv") }
+    WLEN1 = 0
+
+    var diff: i64 = 0
+    var failed: i64 = 0
+    open_read_stream(0, corpus_path)
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT < 5 { die_err("malformed corpus row") }
+        cmp_check_dup_id()
+        load_input_hex_from_line0(F_START[4] as i64, F_LEN[4] as i64)
+
+        cmp_run_bin(sio_bin, 0)
+        cmp_run_bin(twin_bin, 1)
+        sha256_input_raw()
+        sha256_out_slot(0)
+        sha256_out_slot(1)
+
+        let equal = if tags_equal(0, 1) && out_raw_eq(0, 1) { 1 } else { 0 }
+        if equal == 0 {
+            w1_line0_slice(F_START[0] as i64, F_LEN[0] as i64); w1_byte(9)
+            w1_line0_slice(F_START[1] as i64, F_LEN[1] as i64); w1_byte(9)
+            w1_line0_slice(F_START[2] as i64, F_LEN[2] as i64); w1_byte(9)
+            var i: i64 = 0
+            while i < INPUT_HEX_LEN { w1_byte(INPUT_HEX[i] as i64); i = i + 1 }
+            w1_byte(9); w1_tag(0); w1_byte(9); w1_hex_bytes(0)
+            w1_byte(9); w1_tag(1); w1_byte(9); w1_hex_bytes(1)
+            w1_byte(10)
+            w1_flush()
+            diff = diff + 1
+        }
+
+        let clean_a = tag_eq_lit(0, "0") || (tag_eq_lit(0, "1") && OUT_RAW_LEN[0] == 0)
+        let clean_b = tag_eq_lit(1, "0") || (tag_eq_lit(1, "1") && OUT_RAW_LEN[1] == 0)
+
+        var ok: i64 = 0
+        if clean_a && clean_b && equal != 0 {
+            if f0_eq_lit(3, "?") {
+                ok = 1
+            } else if f0_eq_lit(3, "-") {
+                if tag_eq_lit(0, "1") { ok = 1 }
+            } else if f0_eq_lit(3, "=") {
+                if tag_eq_lit(0, "0") && OUT_RAW_LEN[0] == INPUT_RAW_LEN {
+                    ok = 1
+                    var i: i64 = 0
+                    while i < INPUT_RAW_LEN {
+                        if OUT_RAW_0[i] != INPUT_RAW[i] { ok = 0; break }
+                        i = i + 1
+                    }
+                }
+            } else {
+                let eoff = F_START[3] as i64
+                let elen = F_LEN[3] as i64
+                if (elen & 1) == 0 && elen > 0 && tag_eq_lit(0, "0") && OUT_RAW_LEN[0] == (elen / 2) {
+                    ok = 1
+                    var i: i64 = 0
+                    while i < OUT_RAW_LEN[0] {
+                        let hi = hex_val(LINE0[eoff + 2 * i] as i64)
+                        let lo = hex_val(LINE0[eoff + 2 * i + 1] as i64)
+                        if hi < 0 || lo < 0 || (OUT_RAW_0[i] as i64) != ((hi << 4) | lo) {
+                            ok = 0; break
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+        }
+        if ok == 0 { failed = failed + 1 }
+
+        let kstr = if tag_eq_lit(0, "0") { "accept" } else if tag_eq_lit(0, "1") { "refuse" } else { "abnormal" }
+        cmp_inc_count(kstr)
+
+        w0_line0_slice(F_START[0] as i64, F_LEN[0] as i64); w0_byte(9)
+        w0_line0_slice(F_START[1] as i64, F_LEN[1] as i64); w0_byte(9)
+        w0_line0_slice(F_START[2] as i64, F_LEN[2] as i64); w0_byte(9)
+        w0_digest_64(0, 0); w0_byte(9)
+        w0_tag(0); w0_byte(9)
+        w0_tag(1); w0_byte(9)
+        w0_digest_64(0, 1); w0_byte(9)
+        w0_digest_64(64, 1); w0_byte(9)
+        w0_str(if equal != 0 { "yes" } else { "no" }); w0_byte(9)
+        w0_str(if ok != 0 { "pass" } else { "miss" }); w0_byte(9)
+        if tag_eq_lit(0, "1") && (f0_eq_lit(0, "canonical") || f0_eq_lit(0, "cbor")) {
+            let fs = first_simple_cbor()
+            if fs.0 != 0 {
+                w0_dec(fs.1)
+                w0_byte(58)
+                w0_byte(hex_digit(fs.2 >> 4))
+                w0_byte(hex_digit(fs.2 & 15))
+            }
+        }
+        w0_byte(10)
+    }
+    close_read_stream(0)
+    w0_flush()
+    syscall6(3, WFD0, 0, 0, 0, 0, 0)
+    w1_flush()
+    syscall6(3, WFD1, 0, 0, 0, 0, 0)
+
+    // Sort counts keys and print to stdout
+    var a: i64 = 1
+    while a < CMP_COUNT {
+        let cur = CMP_ORD[a]
+        var b = a
+        while b > 0 {
+            let prev = CMP_ORD[b - 1]
+            if cmp_key_less(cur as i64, prev as i64) {
+                CMP_ORD[b] = prev
+                b = b - 1
+            } else {
+                break
+            }
+        }
+        CMP_ORD[b] = cur
+        a = a + 1
+    }
+
+    WFD0 = 1
+    WLEN0 = 0
+    var ci: i64 = 0
+    while ci < CMP_COUNT {
+        let idx = CMP_ORD[ci] as i64
+        let koff = CMP_KEY_OFF[idx] as i64
+        let klen = CMP_KEY_LEN[idx] as i64
+        var k: i64 = 0
+        while k < klen { w0_byte(ARENA[koff + k] as i64); k = k + 1 }
+        w0_byte(9)
+        w0_dec(CMP_VAL[idx])
+        w0_byte(10)
+        ci = ci + 1
+    }
+    w0_str("disagreements=")
+    w0_dec(diff)
+    w0_str(" unexpected_or_process_failures=")
+    w0_dec(failed)
+    w0_str(" signatures_created=0\n")
+    w0_flush()
+
+    if diff != 0 || failed != 0 { return 1 }
+    0
+}
+
+// --- Audit (matches audit.pl) ---
+fn fnv1a_2fields(o0: i64, l0: i64, o1: i64, l1: i64) -> i64 with Panic {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < l0 { h = ((h ^ (LINE0[o0 + i] as i64)) * 16777619) & 0xffffffff; i = i + 1 }
+    h = ((h ^ 9) * 16777619) & 0xffffffff
+    i = 0
+    while i < l1 { h = ((h ^ (LINE0[o1 + i] as i64)) * 16777619) & 0xffffffff; i = i + 1 }
+    h & 8191
+}
+
+fn fnv1a_line0_slice(off: i64, len: i64) -> i64 with Panic {
+    var h: i64 = 2166136261
+    var i: i64 = 0
+    while i < len { h = ((h ^ (LINE0[off + i] as i64)) * 16777619) & 0xffffffff; i = i + 1 }
+    h & 8191
+}
+
+fn aud_set_insert(which: i64, off: i64, len: i64, is_ref: i64) with IO, Mut, Panic {
+    if len != 64 { die_err("bad sha256 field len") }
+    let bucket = fnv1a_line0_slice(off, 64)
+    if which == 0 {
+        var cur = AUD_HT_HEAD[bucket] as i64
+        while cur >= 0 {
+            let base = cur * 64
+            var eq: i64 = 1
+            var i: i64 = 0
+            while i < 64 { if AUD_DIGEST[base + i] != LINE0[off + i] { eq = 0; break } i = i + 1 }
+            if eq != 0 { AUD_IS_REF[cur] = is_ref as u8; return }
+            cur = AUD_HT_NEXT[cur] as i64
+        }
+        if AUD_COUNT >= 4096 { die_err("aud set full") }
+        let idx = AUD_COUNT
+        AUD_COUNT = AUD_COUNT + 1
+        let base = idx * 64
+        var i: i64 = 0
+        while i < 64 { AUD_DIGEST[base + i] = LINE0[off + i]; i = i + 1 }
+        AUD_IS_REF[idx] = is_ref as u8
+        AUD_HT_NEXT[idx] = AUD_HT_HEAD[bucket]
+        AUD_HT_HEAD[bucket] = idx as i32
+    } else {
+        var cur = PAST_HT_HEAD[bucket] as i64
+        while cur >= 0 {
+            let base = cur * 64
+            var eq: i64 = 1
+            var i: i64 = 0
+            while i < 64 { if PAST_DIGEST[base + i] != LINE0[off + i] { eq = 0; break } i = i + 1 }
+            if eq != 0 { PAST_IS_REF[cur] = is_ref as u8; return }
+            cur = PAST_HT_NEXT[cur] as i64
+        }
+        if PAST_COUNT >= 4096 { die_err("past set full") }
+        let idx = PAST_COUNT
+        PAST_COUNT = PAST_COUNT + 1
+        let base = idx * 64
+        var i: i64 = 0
+        while i < 64 { PAST_DIGEST[base + i] = LINE0[off + i]; i = i + 1 }
+        PAST_IS_REF[idx] = is_ref as u8
+        PAST_HT_NEXT[idx] = PAST_HT_HEAD[bucket]
+        PAST_HT_HEAD[bucket] = idx as i32
+    }
+}
+
+fn line0_fields_eq(a: i64, b: i64) -> bool with Panic {
+    let al = F_LEN[a] as i64
+    let bl = F_LEN[b] as i64
+    if al != bl { return false }
+    let ao = F_START[a] as i64
+    let bo = F_START[b] as i64
+    var i: i64 = 0
+    while i < al {
+        if LINE0[ao + i] != LINE0[bo + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn f0_starts_with(idx: i64, lit: string) -> bool with Panic {
+    let sl = str_len(lit)
+    if (F_LEN[idx] as i64) < sl { return false }
+    let off = F_START[idx] as i64
+    var i: i64 = 0
+    while i < sl {
+        if (LINE0[off + i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn cmd_audit(ev_dir: string, pre_a2_path: string) -> i32 with IO, Mut, Panic, Div {
+    ht_reset()
+    AUD_COUNT = 0
+    PAST_COUNT = 0
+    AFTER_SEEN_COUNT = 0
+    var i: i64 = 0
+    while i < 8192 { AUD_HT_HEAD[i] = -1; PAST_HT_HEAD[i] = -1; AFTER_SEEN_HEAD[i] = -1; i = i + 1 }
+    i = 0
+    while i < 4 { WIT_MATCHED[i] = 0; i = i + 1 }
+
+    // Precompute witness SHA-256 hashes into OUT_DIGESTS slots 0..3
+    // 0: 81d200, 1: a100d200, 2: d2d200, 3: d281d200
+    INPUT_RAW[0] = 0x81; INPUT_RAW[1] = 0xd2; INPUT_RAW[2] = 0x00; INPUT_RAW_LEN = 3; sha256_input_raw()
+    i = 0; while i < 64 { OUT_DIGESTS[i] = IN_DIGEST[i]; i = i + 1 }
+    INPUT_RAW[0] = 0xa1; INPUT_RAW[1] = 0x00; INPUT_RAW[2] = 0xd2; INPUT_RAW[3] = 0x00; INPUT_RAW_LEN = 4; sha256_input_raw()
+    i = 0; while i < 64 { OUT_DIGESTS[64 + i] = IN_DIGEST[i]; i = i + 1 }
+    INPUT_RAW[0] = 0xd2; INPUT_RAW[1] = 0xd2; INPUT_RAW[2] = 0x00; INPUT_RAW_LEN = 3; sha256_input_raw()
+    i = 0; while i < 64 { OUT_DIGESTS[128 + i] = IN_DIGEST[i]; i = i + 1 }
+    INPUT_RAW[0] = 0xd2; INPUT_RAW[1] = 0x81; INPUT_RAW[2] = 0xd2; INPUT_RAW[3] = 0x00; INPUT_RAW_LEN = 4; sha256_input_raw()
+    i = 0; while i < 64 { OUT_DIGESTS[192 + i] = IN_DIGEST[i]; i = i + 1 }
+
+    // Load pre-a2-results.tsv into HT_* (value = full LINE0 except key? store f2, f3, f4, f5, f6, f7)
+    open_read_stream(0, pre_a2_path)
+    if read_line_slot(0) == 0 { die_err("missing pre-a2 header") }
+    var before_remaining: i64 = 0
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT < 9 { die_err("malformed pre-a2 row") }
+        let o0 = F_START[0] as i64; let l0 = F_LEN[0] as i64
+        let o1 = F_START[1] as i64; let l1 = F_LEN[1] as i64
+        let klen = l0 + 1 + l1
+        let bucket = fnv1a_2fields(o0, l0, o1, l1)
+        var cur = HT_HEAD[bucket] as i64
+        while cur >= 0 {
+            if (HT_KLEN[cur] as i64) == klen {
+                let koff = HT_KOFF[cur] as i64
+                var eq: i64 = 1
+                var j: i64 = 0
+                while j < l0 { if ARENA[koff + j] != LINE0[o0 + j] { eq = 0; break } j = j + 1 }
+                if eq != 0 && (ARENA[koff + l0] as i64) == 9 {
+                    j = 0
+                    while j < l1 { if ARENA[koff + l0 + 1 + j] != LINE0[o1 + j] { eq = 0; break } j = j + 1 }
+                    if eq != 0 { die_err("duplicate pre-a2 case") }
+                }
+            }
+            cur = HT_NEXT[cur] as i64
+        }
+        // Store key = f0\tf1, val = f2\tf3\tf4\tf5\tf6\tf7
+        let vstart = F_START[2] as i64
+        let vlen = ((F_START[7] as i64) + (F_LEN[7] as i64)) - vstart
+        if HT_COUNT >= 8192 || ARENA_USED + klen + vlen > 8388608 { die_err("audit arena full") }
+        let koff = ARENA_USED
+        var j: i64 = 0
+        while j < l0 { ARENA[ARENA_USED] = LINE0[o0 + j]; ARENA_USED = ARENA_USED + 1; j = j + 1 }
+        ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+        j = 0
+        while j < l1 { ARENA[ARENA_USED] = LINE0[o1 + j]; ARENA_USED = ARENA_USED + 1; j = j + 1 }
+        let voff = ARENA_USED
+        j = 0
+        while j < vlen { ARENA[ARENA_USED] = LINE0[vstart + j]; ARENA_USED = ARENA_USED + 1; j = j + 1 }
+        let idx = HT_COUNT
+        HT_COUNT = HT_COUNT + 1
+        HT_KOFF[idx] = koff as i32
+        HT_KLEN[idx] = klen as i32
+        HT_VOFF[idx] = voff as i32
+        HT_VLEN[idx] = vlen as i32
+        HT_ALIVE[idx] = 1
+        HT_NEXT[idx] = HT_HEAD[bucket]
+        HT_HEAD[bucket] = idx as i32
+        before_remaining = before_remaining + 1
+    }
+    close_read_stream(0)
+
+    let refused_str = "R:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    var vectors: i64 = 0
+    var sigs: i64 = 0
+    var changed: i64 = 0
+
+    open_read_stream_join(0, ev_dir, "results.tsv")
+    if read_line_slot(0) == 0 { die_err("missing after header") }
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        if F_COUNT < 9 { die_err("malformed after row") }
+        let o0 = F_START[0] as i64; let l0 = F_LEN[0] as i64
+        let o1 = F_START[1] as i64; let l1 = F_LEN[1] as i64
+        let klen = l0 + 1 + l1
+        let bucket = fnv1a_2fields(o0, l0, o1, l1)
+
+        // Check duplicate in after
+        var acur = AFTER_SEEN_HEAD[bucket] as i64
+        while acur >= 0 {
+            if (AFTER_SEEN_KLEN[acur] as i64) == klen {
+                let koff = AFTER_SEEN_KOFF[acur] as i64
+                var eq: i64 = 1
+                var j: i64 = 0
+                while j < l0 { if ARENA[koff + j] != LINE0[o0 + j] { eq = 0; break } j = j + 1 }
+                if eq != 0 && (ARENA[koff + l0] as i64) == 9 {
+                    j = 0
+                    while j < l1 { if ARENA[koff + l0 + 1 + j] != LINE0[o1 + j] { eq = 0; break } j = j + 1 }
+                    if eq != 0 { die_err("duplicate after case") }
+                }
+            }
+            acur = AFTER_SEEN_NEXT[acur] as i64
+        }
+        if AFTER_SEEN_COUNT >= 4096 || ARENA_USED + klen > 8388608 { die_err("after seen full") }
+        let akoff = ARENA_USED
+        var j: i64 = 0
+        while j < l0 { ARENA[ARENA_USED] = LINE0[o0 + j]; ARENA_USED = ARENA_USED + 1; j = j + 1 }
+        ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+        j = 0
+        while j < l1 { ARENA[ARENA_USED] = LINE0[o1 + j]; ARENA_USED = ARENA_USED + 1; j = j + 1 }
+        let aidx = AFTER_SEEN_COUNT
+        AFTER_SEEN_COUNT = AFTER_SEEN_COUNT + 1
+        AFTER_SEEN_KOFF[aidx] = akoff as i32
+        AFTER_SEEN_KLEN[aidx] = klen as i32
+        AFTER_SEEN_NEXT[aidx] = AFTER_SEEN_HEAD[bucket]
+        AFTER_SEEN_HEAD[bucket] = aidx as i32
+
+        // Agreement & exactness checks
+        if !f0_eq_lit(7, "yes") || !line0_fields_eq(4, 3) || !line0_fields_eq(5, 3) || !line0_fields_eq(6, 3) {
+            die_err("failed agreement")
+        }
+        let is_ref = if f0_eq_lit(3, refused_str) { 1 } else { 0 }
+        if is_ref == 0 && !f0_eq_lit(8, "yes") {
+            die_err("failed exactness")
+        }
+        let is_sigop = f0_eq_lit(0, "sig-operation")
+        if !is_sigop {
+            aud_set_insert(0, F_START[2] as i64, F_LEN[2] as i64, is_ref)
+        }
+        if f0_eq_lit(0, "vectors") {
+            if !f0_eq_lit(8, "yes") { die_err("vector refused") }
+            vectors = vectors + 1
+        } else if is_sigop {
+            if !f0_eq_lit(8, "yes") { die_err("sig-operation refused") }
+            sigs = sigs + 1
+        }
+
+        // Lookup in pre-a2
+        var cur = HT_HEAD[bucket] as i64
+        var matched: i64 = -1
+        while cur >= 0 {
+            if HT_ALIVE[cur] != 0 && (HT_KLEN[cur] as i64) == klen {
+                let koff = HT_KOFF[cur] as i64
+                var eq: i64 = 1
+                j = 0
+                while j < l0 { if ARENA[koff + j] != LINE0[o0 + j] { eq = 0; break } j = j + 1 }
+                if eq != 0 && (ARENA[koff + l0] as i64) == 9 {
+                    j = 0
+                    while j < l1 { if ARENA[koff + l0 + 1 + j] != LINE0[o1 + j] { eq = 0; break } j = j + 1 }
+                    if eq != 0 { matched = cur; break }
+                }
+            }
+            cur = HT_NEXT[cur] as i64
+        }
+
+        if matched >= 0 {
+            HT_ALIVE[matched] = 0
+            before_remaining = before_remaining - 1
+            let vo = HT_VOFF[matched] as i64
+            let vl = HT_VLEN[matched] as i64
+            // Parse 6 tab-separated fields inside ARENA[vo .. vo+vl] -> bf2..bf7
+            var bs: [i64; 8] = [0; 8]
+            var bl: [i64; 8] = [0; 8]
+            var bc: i64 = 0
+            var bst: i64 = 0
+            j = 0
+            while j <= vl {
+                if j == vl || (ARENA[vo + j] as i64) == 9 {
+                    if bc < 8 { bs[bc] = vo + bst; bl[bc] = j - bst; bc = bc + 1 }
+                    bst = j + 1
+                }
+                j = j + 1
+            }
+            if bc != 6 { die_err("malformed cached pre-a2 val") }
+            // Check b[2]==r[2] && b[5]==r[5] && b[6]==r[6]
+            var same_in_agy: i64 = 1
+            if bl[0] != (F_LEN[2] as i64) || bl[3] != (F_LEN[5] as i64) || bl[4] != (F_LEN[6] as i64) {
+                same_in_agy = 0
+            } else {
+                j = 0; while j < bl[0] { if ARENA[bs[0] + j] != LINE0[(F_START[2] as i64) + j] { same_in_agy = 0; break } j = j + 1 }
+                j = 0; while j < bl[3] { if ARENA[bs[3] + j] != LINE0[(F_START[5] as i64) + j] { same_in_agy = 0; break } j = j + 1 }
+                j = 0; while j < bl[4] { if ARENA[bs[4] + j] != LINE0[(F_START[6] as i64) + j] { same_in_agy = 0; break } j = j + 1 }
+            }
+            if same_in_agy == 0 { die_err("changed input or AGY outcome") }
+
+            if !is_sigop {
+                aud_set_insert(1, F_START[2] as i64, F_LEN[2] as i64, is_ref)
+            }
+
+            // Check b[3]!=r[3] || b[4]!=r[4]
+            var diff_codex: i64 = 0
+            if bl[1] != (F_LEN[3] as i64) || bl[2] != (F_LEN[4] as i64) {
+                diff_codex = 1
+            } else {
+                j = 0; while j < bl[1] { if ARENA[bs[1] + j] != LINE0[(F_START[3] as i64) + j] { diff_codex = 1; break } j = j + 1 }
+                j = 0; while j < bl[2] { if ARENA[bs[2] + j] != LINE0[(F_START[4] as i64) + j] { diff_codex = 1; break } j = j + 1 }
+            }
+            if diff_codex != 0 {
+                // Must be newly refused and previously disagreed (b[7] == "no")
+                if is_ref == 0 || bl[5] != 2 || (ARENA[bs[5]] as i64) != 110 || (ARENA[bs[5] + 1] as i64) != 111 {
+                    die_err("unexpected change")
+                }
+                var wi: i64 = 0
+                var found_w: i64 = 0
+                while wi < 4 {
+                    var weq: i64 = 1
+                    j = 0
+                    while j < 64 {
+                        if LINE0[(F_START[2] as i64) + j] != OUT_DIGESTS[wi * 64 + j] { weq = 0; break }
+                        j = j + 1
+                    }
+                    if weq != 0 { WIT_MATCHED[wi] = WIT_MATCHED[wi] + 1; found_w = 1; break }
+                    wi = wi + 1
+                }
+                if found_w == 0 { die_err("unexpected changed witness") }
+                changed = changed + 1
+            }
+        } else {
+            if !f0_eq_lit(0, "codex") || !f0_starts_with(1, "generated/a2-") {
+                die_err("unexpected added case")
+            }
+        }
+    }
+    close_read_stream(0)
+
+    if before_remaining != 0 { die_err("frozen rows missing") }
+    if WIT_MATCHED[0] == 0 || WIT_MATCHED[1] == 0 || WIT_MATCHED[2] == 0 || WIT_MATCHED[3] == 0 {
+        die_err("missing corrected refusal")
+    }
+    if changed != 4 || PAST_COUNT != 2056 || vectors != 444 || sigs != 31 {
+        die_err("wrong cohort")
+    }
+
+    var past_ref: i64 = 0
+    i = 0
+    while i < PAST_COUNT { if PAST_IS_REF[i] != 0 { past_ref = past_ref + 1 } i = i + 1 }
+    var aud_ref: i64 = 0
+    i = 0
+    while i < AUD_COUNT { if AUD_IS_REF[i] != 0 { aud_ref = aud_ref + 1 } i = i + 1 }
+
+    WFD0 = 1
+    WLEN0 = 0
+    w0_str("all_four_refuse=81d200\n")
+    w0_str("all_four_refuse=a100d200\n")
+    w0_str("all_four_refuse=d2d200\n")
+    w0_str("all_four_refuse=d281d200\n")
+    w0_str("pre_a2_union="); w0_dec(PAST_COUNT)
+    w0_str(" accepted="); w0_dec(PAST_COUNT - past_ref)
+    w0_str(" refused="); w0_dec(past_ref); w0_byte(10)
+    w0_str("extended_union="); w0_dec(AUD_COUNT)
+    w0_str(" accepted="); w0_dec(AUD_COUNT - aud_ref)
+    w0_str(" refused="); w0_dec(aud_ref); w0_byte(10)
+    w0_str("vectors_exact="); w0_dec(vectors)
+    w0_str(" sig_structures_exact="); w0_dec(sigs)
+    w0_str(" changed_pre_a2_occurrences="); w0_dec(changed); w0_byte(10)
+    w0_flush()
+    0
+}
+
+// --- Reconcile (compares sio, cpp, perl results.tsv byte-for-byte; logs full anomaly before failing) ---
+fn rec_index_corpus_file(path: string, fmt: i64) with IO, Mut, Panic {
+    open_read_stream(0, path)
+    while read_line_slot(0) != 0 {
+        split_line0_tabs()
+        var gstr: string = "vectors"
+        var coff: i64 = 0
+        var clen: i64 = 0
+        var hoff: i64 = 0
+        var hlen: i64 = 0
+        if fmt == 0 && F_COUNT >= 4 {
+            gstr = "vectors"
+            coff = F_START[1] as i64; clen = F_LEN[1] as i64
+            hoff = F_START[3] as i64; hlen = F_LEN[3] as i64
+        } else if fmt == 1 && F_COUNT >= 5 {
+            gstr = "codex"
+            // key case = f0/f1
+            hoff = F_START[4] as i64; hlen = F_LEN[4] as i64
+        } else if fmt == 2 && F_COUNT >= 4 && f0_eq_lit(0, "CBOR") {
+            gstr = "agy"
+            coff = F_START[1] as i64; clen = F_LEN[1] as i64
+            hoff = F_START[3] as i64; hlen = F_LEN[3] as i64
+        } else if fmt == 2 && F_COUNT >= 5 && f0_eq_lit(0, "SIG") {
+            // Index under both agy and sig-operation with transport hex
+            INPUT_HEX[0] = 56; INPUT_HEX[1] = 51
+            var pos: i64 = 2
+            pos = append_bstr_hex_from_line0(F_START[2] as i64, F_LEN[2] as i64, pos)
+            pos = append_bstr_hex_from_line0(F_START[3] as i64, F_LEN[3] as i64, pos)
+            pos = append_bstr_hex_from_line0(F_START[4] as i64, F_LEN[4] as i64, pos)
+            let gl = str_len("agy")
+            let gl2 = str_len("sig-operation")
+            let co = F_START[1] as i64; let cl = F_LEN[1] as i64
+            if HT_COUNT + 2 <= 8192 && ARENA_USED + gl + 1 + cl + pos + gl2 + 1 + cl + pos <= 8388608 {
+                // Insert agy
+                let k1 = ARENA_USED
+                var i: i64 = 0
+                while i < gl { ARENA[ARENA_USED] = str_char_at("agy", i) as u8; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+                i = 0; while i < cl { ARENA[ARENA_USED] = LINE0[co + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                let v1 = ARENA_USED
+                i = 0; while i < pos { ARENA[ARENA_USED] = INPUT_HEX[i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                let idx1 = HT_COUNT; HT_COUNT = HT_COUNT + 1
+                let b1 = fnv1a_arena_key(k1, gl + 1 + cl)
+                HT_KOFF[idx1] = k1 as i32; HT_KLEN[idx1] = (gl + 1 + cl) as i32
+                HT_VOFF[idx1] = v1 as i32; HT_VLEN[idx1] = pos as i32
+                HT_ALIVE[idx1] = 1; HT_NEXT[idx1] = HT_HEAD[b1]; HT_HEAD[b1] = idx1 as i32
+
+                // Insert sig-operation
+                let k2 = ARENA_USED
+                i = 0
+                while i < gl2 { ARENA[ARENA_USED] = str_char_at("sig-operation", i) as u8; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+                i = 0; while i < cl { ARENA[ARENA_USED] = LINE0[co + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                let idx2 = HT_COUNT; HT_COUNT = HT_COUNT + 1
+                let b2 = fnv1a_arena_key(k2, gl2 + 1 + cl)
+                HT_KOFF[idx2] = k2 as i32; HT_KLEN[idx2] = (gl2 + 1 + cl) as i32
+                HT_VOFF[idx2] = v1 as i32; HT_VLEN[idx2] = pos as i32
+                HT_ALIVE[idx2] = 1; HT_NEXT[idx2] = HT_HEAD[b2]; HT_HEAD[b2] = idx2 as i32
+            }
+            continue
+        } else {
+            continue
+        }
+
+        let gl = str_len(gstr)
+        var klen = gl + 1 + clen
+        if fmt == 1 { klen = gl + 1 + (F_LEN[0] as i64) + 1 + (F_LEN[1] as i64) }
+        if HT_COUNT < 8192 && ARENA_USED + klen + hlen <= 8388608 {
+            let koff = ARENA_USED
+            var i: i64 = 0
+            while i < gl { ARENA[ARENA_USED] = str_char_at(gstr, i) as u8; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+            ARENA[ARENA_USED] = 9; ARENA_USED = ARENA_USED + 1
+            if fmt == 1 {
+                i = 0; while i < (F_LEN[0] as i64) { ARENA[ARENA_USED] = LINE0[(F_START[0] as i64) + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+                ARENA[ARENA_USED] = 47; ARENA_USED = ARENA_USED + 1
+                i = 0; while i < (F_LEN[1] as i64) { ARENA[ARENA_USED] = LINE0[(F_START[1] as i64) + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+            } else {
+                i = 0; while i < clen { ARENA[ARENA_USED] = LINE0[coff + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+            }
+            let voff = ARENA_USED
+            i = 0; while i < hlen { ARENA[ARENA_USED] = LINE0[hoff + i]; ARENA_USED = ARENA_USED + 1; i = i + 1 }
+            let idx = HT_COUNT; HT_COUNT = HT_COUNT + 1
+            let b = fnv1a_arena_key(koff, klen)
+            HT_KOFF[idx] = koff as i32; HT_KLEN[idx] = klen as i32
+            HT_VOFF[idx] = voff as i32; HT_VLEN[idx] = hlen as i32
+            HT_ALIVE[idx] = 1; HT_NEXT[idx] = HT_HEAD[b]; HT_HEAD[b] = idx as i32
+        }
+    }
+    close_read_stream(0)
+}
+
+fn w1_line_slot(slot: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    if slot == 0 {
+        while i < LINE0_LEN { w1_byte(LINE0[i] as i64); i = i + 1 }
+    } else if slot == 1 {
+        while i < LINE1_LEN { w1_byte(LINE1[i] as i64); i = i + 1 }
+    } else {
+        while i < LINE2_LEN { w1_byte(LINE2[i] as i64); i = i + 1 }
+    }
+}
+
+fn lines_equal_012() -> bool with Panic {
+    if LINE0_LEN != LINE1_LEN || LINE0_LEN != LINE2_LEN { return false }
+    var i: i64 = 0
+    while i < LINE0_LEN {
+        if LINE0[i] != LINE1[i] || LINE0[i] != LINE2[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn cmd_reconcile(sio_path: string, cpp_path: string, perl_path: string, anom_path: string) -> i32 with IO, Mut, Panic, Div {
+    ht_reset()
+    rec_index_corpus_file("vectors.tsv", 0)
+    rec_index_corpus_file("codex.tsv", 1)
+    rec_index_corpus_file("agy.tsv", 2)
+
+    set_path_a(anom_path)
+    WFD1 = syscall6(2, &! PATH_A, 577, 420, 0, 0, 0)
+    if WFD1 < 0 { die_err("cannot open reconcile anomaly output") }
+    WLEN1 = 0
+    w1_str("row\tgroup\tcase\tinput_hex\tsio_line\tcpp_line\tperl_line\n")
+    w1_flush()
+
+    open_read_stream(0, sio_path)
+    open_read_stream(1, cpp_path)
+    open_read_stream(2, perl_path)
+
+    var row_num: i64 = 0
+    var mismatches: i64 = 0
+    while true {
+        let r0 = read_line_slot(0)
+        let r1 = read_line_slot(1)
+        let r2 = read_line_slot(2)
+        if r0 == 0 && r1 == 0 && r2 == 0 { break }
+        if r0 != r1 || r0 != r2 || !lines_equal_012() {
+            mismatches = mismatches + 1
+            split_line0_tabs()
+            // Write row_num as decimal
+            var x = row_num
+            if x == 0 { w1_byte(48) }
+            else {
+                var digs: [u8; 24] = [0; 24]
+                var k: i64 = 0
+                while x > 0 { digs[k] = (48 + (x % 10)) as u8; x = x / 10; k = k + 1 }
+                while k > 0 { k = k - 1; w1_byte(digs[k] as i64) }
+            }
+            w1_byte(9)
+            if F_COUNT >= 2 {
+                w1_line0_slice(F_START[0] as i64, F_LEN[0] as i64)
+                w1_byte(9)
+                w1_line0_slice(F_START[1] as i64, F_LEN[1] as i64)
+                w1_byte(9)
+                let o0 = F_START[0] as i64; let l0 = F_LEN[0] as i64
+                let o1 = F_START[1] as i64; let l1 = F_LEN[1] as i64
+                let klen = l0 + 1 + l1
+                let b = fnv1a_2fields(o0, l0, o1, l1)
+                var cur = HT_HEAD[b] as i64
+                while cur >= 0 {
+                    if (HT_KLEN[cur] as i64) == klen {
+                        let koff = HT_KOFF[cur] as i64
+                        var eq: i64 = 1
+                        var j: i64 = 0
+                        while j < l0 { if ARENA[koff + j] != LINE0[o0 + j] { eq = 0; break } j = j + 1 }
+                        if eq != 0 && (ARENA[koff + l0] as i64) == 9 {
+                            j = 0
+                            while j < l1 { if ARENA[koff + l0 + 1 + j] != LINE0[o1 + j] { eq = 0; break } j = j + 1 }
+                            if eq != 0 {
+                                let vo = HT_VOFF[cur] as i64
+                                let vl = HT_VLEN[cur] as i64
+                                j = 0
+                                while j < vl { w1_byte(ARENA[vo + j] as i64); j = j + 1 }
+                                break
+                            }
+                        }
+                    }
+                    cur = HT_NEXT[cur] as i64
+                }
+            } else {
+                w1_str("\t\t")
+            }
+            w1_byte(9); w1_line_slot(0)
+            w1_byte(9); w1_line_slot(1)
+            w1_byte(9); w1_line_slot(2)
+            w1_byte(10)
+            w1_flush()
+        }
+        row_num = row_num + 1
+    }
+
+    close_read_stream(0)
+    close_read_stream(1)
+    close_read_stream(2)
+    w1_flush()
+    syscall6(3, WFD1, 0, 0, 0, 0, 0)
+    if mismatches > 0 { return 1 }
+    0
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    sha256_init_k()
+    init_process_env()
+    let argc = arg_count()
+    if argc < 1 {
+        die_err("usage: harness-sio <cross-check|compare|audit|reconcile> ...")
+        return 64
+    }
+    let cmd = get_arg(0)
+    if str_eq(cmd, "cross-check") {
+        if argc != 2 { die_err("usage: harness-sio cross-check <evidence-dir>"); return 64 }
+        return cmd_cross_check(get_arg(1))
+    }
+    if str_eq(cmd, "compare") {
+        if argc != 5 { die_err("usage: harness-sio compare <corpus> <sio> <twin> <result-dir>"); return 64 }
+        return cmd_compare(get_arg(1), get_arg(2), get_arg(3), get_arg(4))
+    }
+    if str_eq(cmd, "audit") {
+        if argc != 3 { die_err("usage: harness-sio audit <evidence-dir> <pre-a2-results.tsv>"); return 64 }
+        return cmd_audit(get_arg(1), get_arg(2))
+    }
+    if str_eq(cmd, "reconcile") {
+        if argc != 5 { die_err("usage: harness-sio reconcile <sio> <cpp> <perl> <anomaly-out>"); return 64 }
+        return cmd_reconcile(get_arg(1), get_arg(2), get_arg(3), get_arg(4))
+    }
+    die_err("unknown harness subcommand")
+    64
+}

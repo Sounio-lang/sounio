@@ -1,0 +1,1576 @@
+// Standalone Sounio corpus generator for C1 canonical CBOR conformance.
+// Reproduces tools/c1-cbor/corpus.pl byte for byte without external imports.
+
+var STATE: i64 = 3251307814 // 0xc1cb0526
+
+var OUT_BUF: [u8; 65536] = [0; 65536]
+var OUT_LEN: i64 = 0
+
+var PATH_BUF: [u8; 4096] = [0; 4096]
+var DENTS_BUF: [u8; 4096] = [0; 4096]
+var FNAME_BUF: [u8; 65536] = [0; 65536]
+var FNAME_OFF: [i32; 512] = [0; 512]
+var FNAME_LEN: [i32; 512] = [0; 512]
+var FNAME_ORDER: [i32; 512] = [0; 512]
+var FNAME_USED: i64 = 0
+var FNAME_COUNT: i64 = 0
+
+var JSON_RAW: [u8; 2097152] = [0; 2097152]
+var JSON_LEN: i64 = 0
+var JPOS: i64 = 0
+
+var J_STR_BUF: [u8; 2097152] = [0; 2097152]
+var J_STR_USED: i64 = 0
+var J_KIND: [u8; 16384] = [0; 16384]       // 0=other, 1=str, 2=arr, 3=obj
+var J_STR_OFF: [i32; 16384] = [0; 16384]
+var J_STR_LEN: [i32; 16384] = [0; 16384]
+var J_FIRST: [i32; 16384] = [0; 16384]
+var J_COUNT: [i32; 16384] = [0; 16384]
+var J_NODE_USED: i64 = 0
+
+var J_CHILD_NODE: [i32; 32768] = [0; 32768]
+var J_CHILD_KOFF: [i32; 32768] = [0; 32768]
+var J_CHILD_KLEN: [i32; 32768] = [0; 32768]
+var J_CHILD_USED: i64 = 0
+
+var STK_NODE: [i32; 16384] = [0; 16384]
+var STK_KOFF: [i32; 16384] = [0; 16384]
+var STK_KLEN: [i32; 16384] = [0; 16384]
+var STK_TOP: i64 = 0
+
+var LAST_STR_OFF: i64 = 0
+var LAST_STR_LEN: i64 = 0
+
+var CUR_FILE_OFF: i64 = 0
+var CUR_FILE_LEN: i64 = 0
+var PATH_STK: [u8; 4096] = [0; 4096]
+
+var ARCHIVE_BUF: [u8; 2097152] = [0; 2097152]
+var ARCHIVE_LEN: i64 = 0
+
+var SAMPLE_HEX: [u8; 65536] = [0; 65536]
+var SAMPLE_LEN: i64 = 0
+
+var NOISE_BUF: [u8; 140000] = [0; 140000]
+var BSTR_TMP: [u8; 140000] = [0; 140000]
+var ARR_TMP: [u8; 1024] = [0; 1024]
+var KEY_TMP: [u8; 32] = [0; 32]
+var V_TMP: [u8; 32] = [0; 32]
+var MAP_TMP: [u8; 1024] = [0; 1024]
+var SIG_P: [u8; 256] = [0; 256]
+var SIG_A: [u8; 256] = [0; 256]
+var SIG_B: [u8; 131088] = [0; 131088]
+
+fn flush_out() with IO, Mut, Panic {
+    var sent: i64 = 0
+    while sent < OUT_LEN {
+        var n = OUT_LEN - sent
+        if n > 65536 { n = 65536 }
+        if sent > 0 {
+            var i: i64 = 0
+            while i < n {
+                OUT_BUF[i] = OUT_BUF[sent + i]
+                i = i + 1
+            }
+            OUT_LEN = OUT_LEN - sent
+            sent = 0
+        }
+        let k = syscall6(1, 1, &! OUT_BUF, n, 0, 0, 0)
+        if k > 0 {
+            sent = sent + k
+        } else if k != -4 {
+            syscall6(60, 74, 0, 0, 0, 0, 0)
+        }
+    }
+    OUT_LEN = 0
+}
+
+fn out_byte(b: i64) with IO, Mut, Panic {
+    if OUT_LEN >= 65536 { flush_out() }
+    OUT_BUF[OUT_LEN] = (b & 255) as u8
+    OUT_LEN = OUT_LEN + 1
+}
+
+fn hex_digit(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    87 + d
+}
+
+fn out_hex_byte(b: i64) with IO, Mut, Panic {
+    out_byte(hex_digit(b >> 4))
+    out_byte(hex_digit(b & 15))
+}
+
+fn out_str(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        out_byte(str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn out_dec(v: i64) with IO, Mut, Panic, Div {
+    if v == 0 {
+        out_byte(48)
+        return
+    }
+    var x = v
+    if x < 0 {
+        out_byte(45)
+        x = 0 - x
+    }
+    var digits: [u8; 32] = [0; 32]
+    var k: i64 = 0
+    while x > 0 {
+        digits[k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        out_byte(digits[k] as i64)
+    }
+}
+
+fn out_jstr(off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        out_byte(J_STR_BUF[off + i] as i64)
+        i = i + 1
+    }
+}
+
+fn out_fname(off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        out_byte(FNAME_BUF[off + i] as i64)
+        i = i + 1
+    }
+}
+
+fn out_path_stk(len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        out_byte(PATH_STK[i] as i64)
+        i = i + 1
+    }
+}
+
+fn arch_byte(b: i64) with IO, Mut, Panic {
+    if ARCHIVE_LEN >= 2097152 { syscall6(60, 74, 0, 0, 0, 0, 0) }
+    ARCHIVE_BUF[ARCHIVE_LEN] = (b & 255) as u8
+    ARCHIVE_LEN = ARCHIVE_LEN + 1
+}
+
+fn arch_str(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        arch_byte(str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn draw() -> i64 with Mut {
+    STATE = (STATE ^ ((STATE << 13) & 4294967295)) & 4294967295
+    STATE = (STATE ^ (STATE >> 17)) & 4294967295
+    STATE = (STATE ^ ((STATE << 5) & 4294967295)) & 4294967295
+    STATE
+}
+
+fn gen_noise(count: i64) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    var pos: i64 = 0
+    while i < count {
+        let b = draw() & 255
+        NOISE_BUF[pos] = hex_digit(b >> 4) as u8
+        NOISE_BUF[pos + 1] = hex_digit(b & 15) as u8
+        pos = pos + 2
+        i = i + 1
+    }
+    pos
+}
+
+fn write_head_into_bstr(kind: i64, n: i64, start: i64) -> i64 with Mut, Panic {
+    var pos = start
+    if n < 24 {
+        let b = kind * 32 + n
+        BSTR_TMP[pos] = hex_digit(b >> 4) as u8
+        BSTR_TMP[pos + 1] = hex_digit(b & 15) as u8
+        return pos + 2
+    }
+    var info: i64 = 24
+    var width: i64 = 1
+    if n >= 256 && n < 65536 {
+        info = 25
+        width = 2
+    } else if n >= 65536 && n < 4294967296 {
+        info = 26
+        width = 4
+    } else if n >= 4294967296 {
+        info = 27
+        width = 8
+    }
+    let lead = kind * 32 + info
+    BSTR_TMP[pos] = hex_digit(lead >> 4) as u8
+    BSTR_TMP[pos + 1] = hex_digit(lead & 15) as u8
+    pos = pos + 2
+    var shift = width * 8
+    while shift > 0 {
+        shift = shift - 8
+        let v = (n >> shift) & 255
+        BSTR_TMP[pos] = hex_digit(v >> 4) as u8
+        BSTR_TMP[pos + 1] = hex_digit(v & 15) as u8
+        pos = pos + 2
+    }
+    pos
+}
+
+fn out_head_hex(kind: i64, n: i64) with IO, Mut, Panic {
+    let end = write_head_into_bstr(kind, n, 0)
+    var i: i64 = 0
+    while i < end {
+        out_byte(BSTR_TMP[i] as i64)
+        i = i + 1
+    }
+}
+
+fn write_head_hex_to_buf(kind: i64, n: i64, buf_id: i64) -> i64 with Mut, Panic {
+    var tmp: [u8; 24] = [0; 24]
+    var pos: i64 = 0
+    if n < 24 {
+        let b = kind * 32 + n
+        tmp[pos] = hex_digit(b >> 4) as u8
+        tmp[pos + 1] = hex_digit(b & 15) as u8
+        pos = pos + 2
+    } else {
+        var info: i64 = 24
+        var width: i64 = 1
+        if n >= 256 && n < 65536 {
+            info = 25
+            width = 2
+        } else if n >= 65536 && n < 4294967296 {
+            info = 26
+            width = 4
+        } else if n >= 4294967296 {
+            info = 27
+            width = 8
+        }
+        let lead = kind * 32 + info
+        tmp[pos] = hex_digit(lead >> 4) as u8
+        tmp[pos + 1] = hex_digit(lead & 15) as u8
+        pos = pos + 2
+        var shift = width * 8
+        while shift > 0 {
+            shift = shift - 8
+            let v = (n >> shift) & 255
+            tmp[pos] = hex_digit(v >> 4) as u8
+            tmp[pos + 1] = hex_digit(v & 15) as u8
+            pos = pos + 2
+        }
+    }
+    var i: i64 = 0
+    while i < pos {
+        if buf_id == 0 { V_TMP[i] = tmp[i] }
+        else { KEY_TMP[i] = tmp[i] }
+        i = i + 1
+    }
+    pos
+}
+
+fn out_gen_prefix(id_prefix: string, id_num: i64, has_num: i64, mode: string, expect: string) with IO, Mut, Panic, Div {
+    out_str("generated\t")
+    out_str(id_prefix)
+    if has_num != 0 { out_dec(id_num) }
+    out_byte(9)
+    out_str(mode)
+    out_byte(9)
+    out_str(expect)
+    out_byte(9)
+}
+
+fn jstr_eq_lit(off: i64, len: i64, lit: string) -> bool with Panic {
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if (J_STR_BUF[off + i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn jstr_ends_with(off: i64, len: i64, suffix: string) -> bool with Panic {
+    let sl = str_len(suffix)
+    if len < sl { return false }
+    let base = off + (len - sl)
+    var i: i64 = 0
+    while i < sl {
+        if (J_STR_BUF[base + i] as i64) != str_char_at(suffix, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn jstr_is_even_hex(off: i64, len: i64) -> bool with Panic {
+    if len < 2 || (len & 1) != 0 { return false }
+    var i: i64 = 0
+    while i < len {
+        let c = J_STR_BUF[off + i] as i64
+        let is_d = c >= 48 && c <= 57
+        let is_a = c >= 97 && c <= 102
+        if !is_d && !is_a { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn jstr_less(a_off: i64, a_len: i64, b_off: i64, b_len: i64) -> bool with Panic {
+    var m = a_len
+    if b_len < m { m = b_len }
+    var i: i64 = 0
+    while i < m {
+        let x = J_STR_BUF[a_off + i] as i64
+        let y = J_STR_BUF[b_off + i] as i64
+        if x != y { return x < y }
+        i = i + 1
+    }
+    a_len < b_len
+}
+
+fn fname_less(a: i64, b: i64) -> bool with Panic {
+    let a_off = FNAME_OFF[a] as i64
+    let a_len = FNAME_LEN[a] as i64
+    let b_off = FNAME_OFF[b] as i64
+    let b_len = FNAME_LEN[b] as i64
+    var m = a_len
+    if b_len < m { m = b_len }
+    var i: i64 = 0
+    while i < m {
+        let x = FNAME_BUF[a_off + i] as i64
+        let y = FNAME_BUF[b_off + i] as i64
+        if x != y { return x < y }
+        i = i + 1
+    }
+    a_len < b_len
+}
+
+fn fname_eq_lit(idx: i64, lit: string) -> bool with Panic {
+    let off = FNAME_OFF[idx] as i64
+    let len = FNAME_LEN[idx] as i64
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if (FNAME_BUF[off + i] as i64) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn die_msg(msg: string) with IO, Mut, Panic {
+    let n = str_len(msg)
+    var i: i64 = 0
+    while i < n && i < 4000 {
+        PATH_BUF[i] = str_char_at(msg, i) as u8
+        i = i + 1
+    }
+    PATH_BUF[i] = 10
+    syscall6(1, 2, &! PATH_BUF, i + 1, 0, 0, 0)
+    syscall6(60, 1, 0, 0, 0, 0, 0)
+}
+
+fn skip_ws() with Mut, Panic {
+    while JPOS < JSON_LEN {
+        let c = JSON_RAW[JPOS] as i64
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            JPOS = JPOS + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+fn parse_u4() -> i64 with IO, Mut, Panic {
+    if JPOS + 4 > JSON_LEN { die_msg("bad unicode escape") }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < 4 {
+        let d = hex_val(JSON_RAW[JPOS + i] as i64)
+        if d < 0 { die_msg("bad unicode hex") }
+        v = (v << 4) | d
+        i = i + 1
+    }
+    JPOS = JPOS + 4
+    v
+}
+
+fn push_jstr_byte(b: i64) with IO, Mut, Panic {
+    if J_STR_USED >= 2097152 { die_msg("json string pool full") }
+    J_STR_BUF[J_STR_USED] = (b & 255) as u8
+    J_STR_USED = J_STR_USED + 1
+}
+
+fn push_utf8_cp(cp: i64) with IO, Mut, Panic {
+    if cp < 128 {
+        push_jstr_byte(cp)
+    } else if cp < 2048 {
+        push_jstr_byte(192 | (cp >> 6))
+        push_jstr_byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        push_jstr_byte(224 | (cp >> 12))
+        push_jstr_byte(128 | ((cp >> 6) & 63))
+        push_jstr_byte(128 | (cp & 63))
+    } else {
+        push_jstr_byte(240 | (cp >> 18))
+        push_jstr_byte(128 | ((cp >> 12) & 63))
+        push_jstr_byte(128 | ((cp >> 6) & 63))
+        push_jstr_byte(128 | (cp & 63))
+    }
+}
+
+fn parse_json_string() with IO, Mut, Panic {
+    if JPOS >= JSON_LEN || (JSON_RAW[JPOS] as i64) != 34 { die_msg("expected quote") }
+    JPOS = JPOS + 1
+    let start = J_STR_USED
+    while JPOS < JSON_LEN {
+        let c = JSON_RAW[JPOS] as i64
+        JPOS = JPOS + 1
+        if c == 34 {
+            LAST_STR_OFF = start
+            LAST_STR_LEN = J_STR_USED - start
+            return
+        }
+        if c == 92 {
+            if JPOS >= JSON_LEN { die_msg("dangling escape") }
+            let e = JSON_RAW[JPOS] as i64
+            JPOS = JPOS + 1
+            if e == 34 || e == 92 || e == 47 { push_jstr_byte(e) }
+            else if e == 98 { push_jstr_byte(8) }
+            else if e == 102 { push_jstr_byte(12) }
+            else if e == 110 { push_jstr_byte(10) }
+            else if e == 114 { push_jstr_byte(13) }
+            else if e == 116 { push_jstr_byte(9) }
+            else if e == 117 {
+                var cp = parse_u4()
+                if cp >= 55296 && cp <= 56319 {
+                    if JPOS + 2 <= JSON_LEN && (JSON_RAW[JPOS] as i64) == 92 && (JSON_RAW[JPOS + 1] as i64) == 117 {
+                        JPOS = JPOS + 2
+                        let lo = parse_u4()
+                        if lo >= 56320 && lo <= 57343 {
+                            cp = 65536 + (((cp - 55296) << 10) | (lo - 56320))
+                        }
+                    }
+                }
+                push_utf8_cp(cp)
+            } else {
+                die_msg("unknown json escape")
+            }
+        } else {
+            push_jstr_byte(c)
+        }
+    }
+    die_msg("unterminated json string")
+}
+
+fn alloc_jnode(kind: i64) -> i64 with IO, Mut, Panic {
+    if J_NODE_USED >= 16384 { die_msg("json node pool full") }
+    let idx = J_NODE_USED
+    J_NODE_USED = J_NODE_USED + 1
+    J_KIND[idx] = kind as u8
+    J_STR_OFF[idx] = 0
+    J_STR_LEN[idx] = 0
+    J_FIRST[idx] = 0
+    J_COUNT[idx] = 0
+    idx
+}
+
+fn parse_json_value() -> i64 with IO, Mut, Panic {
+    skip_ws()
+    if JPOS >= JSON_LEN { die_msg("unexpected json eof") }
+    let c = JSON_RAW[JPOS] as i64
+    if c == 34 {
+        parse_json_string()
+        let node = alloc_jnode(1)
+        J_STR_OFF[node] = LAST_STR_OFF as i32
+        J_STR_LEN[node] = LAST_STR_LEN as i32
+        return node
+    }
+    if c == 91 {
+        JPOS = JPOS + 1
+        let node = alloc_jnode(2)
+        let base = STK_TOP
+        skip_ws()
+        if JPOS < JSON_LEN && (JSON_RAW[JPOS] as i64) == 93 {
+            JPOS = JPOS + 1
+            return node
+        }
+        while true {
+            let elem = parse_json_value()
+            if STK_TOP >= 16384 { die_msg("json stack overflow") }
+            STK_NODE[STK_TOP] = elem as i32
+            STK_KOFF[STK_TOP] = 0
+            STK_KLEN[STK_TOP] = 0
+            STK_TOP = STK_TOP + 1
+            skip_ws()
+            if JPOS >= JSON_LEN { die_msg("unterminated array") }
+            let sep = JSON_RAW[JPOS] as i64
+            if sep == 44 {
+                JPOS = JPOS + 1
+            } else if sep == 93 {
+                JPOS = JPOS + 1
+                break
+            } else {
+                die_msg("bad array separator")
+            }
+        }
+        let count = STK_TOP - base
+        if J_CHILD_USED + count > 32768 { die_msg("json child pool full") }
+        let first = J_CHILD_USED
+        var i: i64 = 0
+        while i < count {
+            J_CHILD_NODE[first + i] = STK_NODE[base + i]
+            J_CHILD_KOFF[first + i] = 0
+            J_CHILD_KLEN[first + i] = 0
+            i = i + 1
+        }
+        J_CHILD_USED = J_CHILD_USED + count
+        STK_TOP = base
+        J_FIRST[node] = first as i32
+        J_COUNT[node] = count as i32
+        return node
+    }
+    if c == 123 {
+        JPOS = JPOS + 1
+        let node = alloc_jnode(3)
+        let base = STK_TOP
+        skip_ws()
+        if JPOS < JSON_LEN && (JSON_RAW[JPOS] as i64) == 125 {
+            JPOS = JPOS + 1
+            return node
+        }
+        while true {
+            skip_ws()
+            parse_json_string()
+            let koff = LAST_STR_OFF
+            let klen = LAST_STR_LEN
+            skip_ws()
+            if JPOS >= JSON_LEN || (JSON_RAW[JPOS] as i64) != 58 { die_msg("expected colon") }
+            JPOS = JPOS + 1
+            let val = parse_json_value()
+            if STK_TOP >= 16384 { die_msg("json stack overflow") }
+            STK_NODE[STK_TOP] = val as i32
+            STK_KOFF[STK_TOP] = koff as i32
+            STK_KLEN[STK_TOP] = klen as i32
+            STK_TOP = STK_TOP + 1
+            skip_ws()
+            if JPOS >= JSON_LEN { die_msg("unterminated object") }
+            let sep = JSON_RAW[JPOS] as i64
+            if sep == 44 {
+                JPOS = JPOS + 1
+            } else if sep == 125 {
+                JPOS = JPOS + 1
+                break
+            } else {
+                die_msg("bad object separator")
+            }
+        }
+        let count = STK_TOP - base
+        if J_CHILD_USED + count > 32768 { die_msg("json child pool full") }
+        let first = J_CHILD_USED
+        var i: i64 = 0
+        while i < count {
+            J_CHILD_NODE[first + i] = STK_NODE[base + i]
+            J_CHILD_KOFF[first + i] = STK_KOFF[base + i]
+            J_CHILD_KLEN[first + i] = STK_KLEN[base + i]
+            i = i + 1
+        }
+        J_CHILD_USED = J_CHILD_USED + count
+        STK_TOP = base
+        // Insertion sort object keys in unsigned bytewise ascending order.
+        var a: i64 = 1
+        while a < count {
+            let kn = J_CHILD_NODE[first + a]
+            let ko = J_CHILD_KOFF[first + a]
+            let kl = J_CHILD_KLEN[first + a]
+            var b = a
+            while b > 0 {
+                let po = J_CHILD_KOFF[first + b - 1] as i64
+                let pl = J_CHILD_KLEN[first + b - 1] as i64
+                if jstr_less(ko as i64, kl as i64, po, pl) {
+                    J_CHILD_NODE[first + b] = J_CHILD_NODE[first + b - 1]
+                    J_CHILD_KOFF[first + b] = J_CHILD_KOFF[first + b - 1]
+                    J_CHILD_KLEN[first + b] = J_CHILD_KLEN[first + b - 1]
+                    b = b - 1
+                } else {
+                    break
+                }
+            }
+            J_CHILD_NODE[first + b] = kn
+            J_CHILD_KOFF[first + b] = ko
+            J_CHILD_KLEN[first + b] = kl
+            a = a + 1
+        }
+        J_FIRST[node] = first as i32
+        J_COUNT[node] = count as i32
+        return node
+    }
+    if c == 116 && JPOS + 4 <= JSON_LEN {
+        JPOS = JPOS + 4
+        return alloc_jnode(0)
+    }
+    if c == 102 && JPOS + 5 <= JSON_LEN {
+        JPOS = JPOS + 5
+        return alloc_jnode(0)
+    }
+    if c == 110 && JPOS + 4 <= JSON_LEN {
+        JPOS = JPOS + 4
+        return alloc_jnode(0)
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        while JPOS < JSON_LEN {
+            let d = JSON_RAW[JPOS] as i64
+            if (d >= 48 && d <= 57) || d == 45 || d == 43 || d == 46 || d == 101 || d == 69 {
+                JPOS = JPOS + 1
+            } else {
+                break
+            }
+        }
+        return alloc_jnode(0)
+    }
+    die_msg("unexpected json token")
+    0
+}
+
+fn cat_name(cat: i64) -> string {
+    if cat == 1 { return "canonical" }
+    if cat == 2 { return "cose" }
+    if cat == 3 { return "cbor" }
+    ""
+}
+
+fn walk_fields(node: i64, path_len: i64, cat: i64) with IO, Mut, Panic, Div {
+    let kind = J_KIND[node] as i64
+    if kind == 3 {
+        let first = J_FIRST[node] as i64
+        let count = J_COUNT[node] as i64
+        var i: i64 = 0
+        while i < count {
+            let koff = J_CHILD_KOFF[first + i] as i64
+            let klen = J_CHILD_KLEN[first + i] as i64
+            let child = J_CHILD_NODE[first + i] as i64
+            var next_cat = cat
+            if jstr_eq_lit(koff, klen, "canonical_hex") {
+                next_cat = 1
+            } else if jstr_eq_lit(koff, klen, "cose_hex") || jstr_ends_with(koff, klen, "_cose_hex") {
+                next_cat = 2
+            } else if jstr_eq_lit(koff, klen, "cbor_hex") || jstr_ends_with(koff, klen, "_cbor_hex") {
+                next_cat = 3
+            }
+            if path_len + 1 + klen >= 4096 { die_msg("json path overflow") }
+            PATH_STK[path_len] = 47 // '/'
+            var j: i64 = 0
+            while j < klen {
+                PATH_STK[path_len + 1 + j] = J_STR_BUF[koff + j]
+                j = j + 1
+            }
+            walk_fields(child, path_len + 1 + klen, next_cat)
+            i = i + 1
+        }
+        return
+    }
+    if kind == 2 {
+        let first = J_FIRST[node] as i64
+        let count = J_COUNT[node] as i64
+        var i: i64 = 0
+        while i < count {
+            let child = J_CHILD_NODE[first + i] as i64
+            if path_len + 16 >= 4096 { die_msg("json path overflow") }
+            PATH_STK[path_len] = 47
+            var p = path_len + 1
+            if i == 0 {
+                PATH_STK[p] = 48
+                p = p + 1
+            } else {
+                var x = i
+                var digs: [u8; 16] = [0; 16]
+                var k: i64 = 0
+                while x > 0 {
+                    digs[k] = (48 + (x % 10)) as u8
+                    x = x / 10
+                    k = k + 1
+                }
+                while k > 0 {
+                    k = k - 1
+                    PATH_STK[p] = digs[k]
+                    p = p + 1
+                }
+            }
+            walk_fields(child, p, cat)
+            i = i + 1
+        }
+        return
+    }
+    if cat != 0 {
+        if kind != 1 { die_msg("bad wire field non-string") }
+        let off = J_STR_OFF[node] as i64
+        let len = J_STR_LEN[node] as i64
+        if !jstr_is_even_hex(off, len) { die_msg("bad wire field hex") }
+        let cname = cat_name(cat)
+        out_str(cname)
+        out_byte(9)
+        out_fname(CUR_FILE_OFF, CUR_FILE_LEN)
+        out_path_stk(path_len)
+        out_byte(9)
+        if cat == 2 { out_str("sign1") } else { out_str("decode") }
+        out_str("\t=\t")
+        out_jstr(off, len)
+        out_byte(10)
+        if cat != 2 {
+            arch_str(cname)
+            arch_str("-archive\t")
+            var i: i64 = 0
+            while i < CUR_FILE_LEN {
+                arch_byte(FNAME_BUF[CUR_FILE_OFF + i] as i64)
+                i = i + 1
+            }
+            i = 0
+            while i < path_len {
+                arch_byte(PATH_STK[i] as i64)
+                i = i + 1
+            }
+            arch_str("\tarchive\t=\t")
+            i = 0
+            while i < len {
+                arch_byte(J_STR_BUF[off + i] as i64)
+                i = i + 1
+            }
+            arch_byte(10)
+        }
+    }
+}
+
+fn load_vectors_from_dir(root: string) with IO, Mut, Panic, Div {
+    let rlen = str_len(root)
+    if rlen + 16 >= 4096 { die_msg("protocol path too long") }
+    var i: i64 = 0
+    while i < rlen {
+        PATH_BUF[i] = str_char_at(root, i) as u8
+        i = i + 1
+    }
+    let vec_sfx = "/vectors"
+    var j: i64 = 0
+    while j < 8 {
+        PATH_BUF[i] = str_char_at(vec_sfx, j) as u8
+        i = i + 1
+        j = j + 1
+    }
+    PATH_BUF[i] = 0
+    let dir_base = i
+
+    let dfd = syscall6(2, &! PATH_BUF, 65536, 0, 0, 0, 0)
+    if dfd < 0 { die_msg("cannot open vectors directory") }
+
+    while true {
+        let nread = syscall6(217, dfd, &! DENTS_BUF, 4096, 0, 0, 0)
+        if nread < 0 { die_msg("getdents64 failed") }
+        if nread == 0 { break }
+        var pos: i64 = 0
+        while pos < nread {
+            let reclen = ((DENTS_BUF[pos + 16] as i64) & 255) | (((DENTS_BUF[pos + 17] as i64) & 255) << 8)
+            if reclen <= 0 { break }
+            var nlen: i64 = 0
+            while nlen < 255 && (pos + 19 + nlen) < nread {
+                if (DENTS_BUF[pos + 19 + nlen] as i64) == 0 { break }
+                nlen = nlen + 1
+            }
+            // Match Perl glob "$root/vectors/*.json": non-dotfile ending in ".json".
+            if nlen >= 6 && (DENTS_BUF[pos + 19] as i64) != 46 {
+                let e = pos + 19 + nlen
+                if (DENTS_BUF[e - 5] as i64) == 46
+                    && (DENTS_BUF[e - 4] as i64) == 106
+                    && (DENTS_BUF[e - 3] as i64) == 115
+                    && (DENTS_BUF[e - 2] as i64) == 111
+                    && (DENTS_BUF[e - 1] as i64) == 110 {
+                    if FNAME_COUNT >= 512 || FNAME_USED + nlen + 1 > 65536 {
+                        die_msg("too many vector files")
+                    }
+                    let off = FNAME_USED
+                    var k: i64 = 0
+                    while k < nlen {
+                        FNAME_BUF[off + k] = DENTS_BUF[pos + 19 + k]
+                        k = k + 1
+                    }
+                    FNAME_BUF[off + nlen] = 0
+                    FNAME_OFF[FNAME_COUNT] = off as i32
+                    FNAME_LEN[FNAME_COUNT] = nlen as i32
+                    FNAME_ORDER[FNAME_COUNT] = FNAME_COUNT as i32
+                    FNAME_USED = FNAME_USED + nlen + 1
+                    FNAME_COUNT = FNAME_COUNT + 1
+                }
+            }
+            pos = pos + reclen
+        }
+    }
+    syscall6(3, dfd, 0, 0, 0, 0, 0)
+    if FNAME_COUNT == 0 { die_msg("no vector json files found") }
+
+    // Sort vector filenames bytewise ascending.
+    var a: i64 = 1
+    while a < FNAME_COUNT {
+        let cur = FNAME_ORDER[a]
+        var b = a
+        while b > 0 {
+            let prev = FNAME_ORDER[b - 1]
+            if fname_less(cur as i64, prev as i64) {
+                FNAME_ORDER[b] = prev
+                b = b - 1
+            } else {
+                break
+            }
+        }
+        FNAME_ORDER[b] = cur
+        a = a + 1
+    }
+
+    var fi: i64 = 0
+    while fi < FNAME_COUNT {
+        let idx = FNAME_ORDER[fi] as i64
+        let foff = FNAME_OFF[idx] as i64
+        let flen = FNAME_LEN[idx] as i64
+        if dir_base + 1 + flen >= 4096 { die_msg("vector path too long") }
+        PATH_BUF[dir_base] = 47
+        var k: i64 = 0
+        while k < flen {
+            PATH_BUF[dir_base + 1 + k] = FNAME_BUF[foff + k]
+            k = k + 1
+        }
+        PATH_BUF[dir_base + 1 + flen] = 0
+
+        let fd = syscall6(2, &! PATH_BUF, 0, 0, 0, 0, 0)
+        if fd < 0 { die_msg("cannot open vector json") }
+        JSON_LEN = 0
+        while true {
+            let want = 2097152 - JSON_LEN
+            if want <= 0 { die_msg("vector json exceeds 2MiB") }
+            let rn = syscall6(0, fd, &! DENTS_BUF, 4096, 0, 0, 0)
+            if rn == 0 { break }
+            if rn < 0 {
+                if rn == -4 { continue }
+                die_msg("read vector json failed")
+            }
+            if JSON_LEN + rn > 2097152 { die_msg("vector json exceeds 2MiB") }
+            var c: i64 = 0
+            while c < rn {
+                JSON_RAW[JSON_LEN + c] = DENTS_BUF[c]
+                c = c + 1
+            }
+            JSON_LEN = JSON_LEN + rn
+        }
+        syscall6(3, fd, 0, 0, 0, 0, 0)
+
+        JPOS = 0
+        J_STR_USED = 0
+        J_NODE_USED = 0
+        J_CHILD_USED = 0
+        STK_TOP = 0
+        let root_node = parse_json_value()
+        skip_ws()
+        if JPOS != JSON_LEN { die_msg("trailing bytes in json") }
+
+        CUR_FILE_OFF = foff
+        CUR_FILE_LEN = flen
+        walk_fields(root_node, 0, 0)
+
+        if fname_eq_lit(idx, "loom-uneq-bridge-v1.json") && (J_KIND[root_node] as i64) == 3 {
+            let first = J_FIRST[root_node] as i64
+            let count = J_COUNT[root_node] as i64
+            var ci: i64 = 0
+            while ci < count {
+                let ko = J_CHILD_KOFF[first + ci] as i64
+                let kl = J_CHILD_KLEN[first + ci] as i64
+                if jstr_eq_lit(ko, kl, "request_cose_hex") {
+                    let vn = J_CHILD_NODE[first + ci] as i64
+                    if (J_KIND[vn] as i64) == 1 {
+                        let vo = J_STR_OFF[vn] as i64
+                        let vl = J_STR_LEN[vn] as i64
+                        if vl > 65536 { die_msg("sample too large") }
+                        var si: i64 = 0
+                        while si < vl {
+                            SAMPLE_HEX[si] = J_STR_BUF[vo + si]
+                            si = si + 1
+                        }
+                        SAMPLE_LEN = vl
+                    }
+                }
+                ci = ci + 1
+            }
+        }
+        fi = fi + 1
+    }
+
+    if SAMPLE_LEN < 128 { die_msg("missing signed request fixture") }
+    // Verify header prefix "a201260450" at SAMPLE_HEX[6..16]
+    let expected_pfx = "a201260450"
+    var pi: i64 = 0
+    while pi < 10 {
+        if (SAMPLE_HEX[6 + pi] as i64) != str_char_at(expected_pfx, pi) {
+            die_msg("unexpected fixture shape")
+        }
+        pi = pi + 1
+    }
+}
+
+fn emit_bstr_noise(n: i64) with IO, Mut, Panic {
+    let hex_len = gen_noise(n)
+    out_head_hex(2, n)
+    var i: i64 = 0
+    while i < hex_len {
+        out_byte(NOISE_BUF[i] as i64)
+        i = i + 1
+    }
+}
+
+fn emit_integer_cases() with IO, Mut, Panic {
+    var major: i64 = 0
+    while major < 2 {
+        var idx: i64 = 0
+        while idx < 12 {
+            var lead: i64 = 0
+            var rest: string = ""
+            if idx == 0 { lead = 0; rest = "" }
+            else if idx == 1 { lead = 23; rest = "" }
+            else if idx == 2 { lead = 24; rest = "18" }
+            else if idx == 3 { lead = 24; rest = "ff" }
+            else if idx == 4 { lead = 25; rest = "0100" }
+            else if idx == 5 { lead = 25; rest = "ffff" }
+            else if idx == 6 { lead = 26; rest = "00010000" }
+            else if idx == 7 { lead = 26; rest = "ffffffff" }
+            else if idx == 8 { lead = 27; rest = "0000000100000000" }
+            else if idx == 9 { lead = 27; rest = "7fffffffffffffff" }
+            else if idx == 10 { lead = 27; rest = "8000000000000000" }
+            else { lead = 27; rest = "ffffffffffffffff" }
+            let b0 = major * 32 + lead
+            out_str("generated\tinteger-")
+            out_hex_byte(b0)
+            out_str(rest)
+            out_str("\tdecode\t=\t")
+            out_hex_byte(b0)
+            out_str(rest)
+            out_byte(10)
+            idx = idx + 1
+        }
+        major = major + 1
+    }
+}
+
+fn emit_bad_heads_and_impossible() with IO, Mut, Panic, Div {
+    var k: i64 = 0
+    while k <= 6 {
+        var idx: i64 = 0
+        while idx < 8 {
+            var h_label: string = ""
+            var info: i64 = 0
+            var rest: string = ""
+            if idx == 0 { h_label = "1805"; info = 24; rest = "05" }
+            else if idx == 1 { h_label = "190018"; info = 25; rest = "0018" }
+            else if idx == 2 { h_label = "1a00000100"; info = 26; rest = "00000100" }
+            else if idx == 3 { h_label = "1b0000000000010000"; info = 27; rest = "0000000000010000" }
+            else if idx == 4 { h_label = "1c"; info = 28; rest = "" }
+            else if idx == 5 { h_label = "1d"; info = 29; rest = "" }
+            else if idx == 6 { h_label = "1e"; info = 30; rest = "" }
+            else { h_label = "1f"; info = 31; rest = "ff" }
+            out_str("generated\tbad-head-")
+            out_dec(k)
+            out_byte(45)
+            out_str(h_label)
+            out_str("\tdecode\t-\t")
+            out_hex_byte(k * 32 + info)
+            out_str(rest)
+            out_byte(10)
+            idx = idx + 1
+        }
+        k = k + 1
+    }
+    k = 2
+    while k <= 5 {
+        var idx: i64 = 0
+        while idx < 3 {
+            var size_hex: string = "0000000100000000"
+            if idx == 1 { size_hex = "8000000000000000" }
+            else if idx == 2 { size_hex = "ffffffffffffffff" }
+            out_str("generated\timpossible-length-")
+            out_dec(k)
+            out_byte(45)
+            out_str(size_hex)
+            out_str("\tdecode\t-\t")
+            out_hex_byte(k * 32 + 27)
+            out_str(size_hex)
+            out_byte(10)
+            idx = idx + 1
+        }
+        k = k + 1
+    }
+}
+
+fn emit_fixed_decode(id: string, expect: string, hex: string) with IO, Mut, Panic {
+    out_str("generated\t")
+    out_str(id)
+    out_str("\tdecode\t")
+    out_str(expect)
+    out_byte(9)
+    out_str(hex)
+    out_byte(10)
+}
+
+fn emit_utf8_bad(hex: string) with IO, Mut, Panic {
+    out_str("generated\tutf8-")
+    out_str(hex)
+    out_str("\tdecode\t-\t")
+    out_head_hex(3, str_len(hex) / 2)
+    out_str(hex)
+    out_byte(10)
+}
+
+fn emit_fixed_cases() with IO, Mut, Panic {
+    emit_fixed_decode("lexical", "=", "a21818002000")
+    emit_fixed_decode("length-first", "-", "a22000181800")
+    emit_fixed_decode("nested-keys", "=", "a2810000810100")
+    emit_fixed_decode("duplicate-arrays", "-", "a2810000810001")
+    emit_fixed_decode("duplicate-maps", "-", "a2a1000100a1000101")
+    emit_fixed_decode("utf8", "=", "6af0908080ed9fbfe0a080")
+    emit_utf8_bad("c080")
+    emit_utf8_bad("c1bf")
+    emit_utf8_bad("c2")
+    emit_utf8_bad("e08080")
+    emit_utf8_bad("eda080")
+    emit_utf8_bad("f0808080")
+    emit_utf8_bad("f4908080")
+    emit_utf8_bad("80")
+    emit_utf8_bad("f5808080")
+
+    out_str("generated\tdeep\tdecode\t=\t")
+    var i: i64 = 0
+    while i < 69631 { out_str("81"); i = i + 1 }
+    out_str("00\n")
+
+    out_str("generated\tdeep-truncated\tdecode\t-\t")
+    i = 0
+    while i < 69632 { out_str("81"); i = i + 1 }
+    out_byte(10)
+
+    out_str("generated\twide\tdecode\t=\t9a00010000")
+    i = 0
+    while i < 65536 { out_str("00"); i = i + 1 }
+    out_byte(10)
+
+    emit_fixed_decode("tag-scalar", "=", "d212")
+    emit_fixed_decode("empty", "-", "")
+    emit_fixed_decode("empty-map", "=", "a0")
+    emit_fixed_decode("false", "=", "f4")
+    emit_fixed_decode("null", "=", "f6")
+    emit_fixed_decode("indef-array", "-", "9f01ff")
+    emit_fixed_decode("indef-map", "-", "bf0000ff")
+    emit_fixed_decode("indef-bstr", "-", "5f4100ff")
+    emit_fixed_decode("indef-tstr", "-", "7f6161ff")
+    emit_fixed_decode("8byte-top-tag", "-", "db000000010000000000")
+}
+
+fn emit_random_loop() with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < 180 {
+        let v_len = write_head_hex_to_buf(i % 2, draw(), 0)
+        let n_bytes = draw() % 100
+        let body_hex_len = gen_noise(n_bytes)
+        let bhead_end = write_head_into_bstr(2, n_bytes, 0)
+        // BSTR_TMP[0 .. bhead_end + body_hex_len] = bstr
+        var j: i64 = 0
+        while j < body_hex_len {
+            BSTR_TMP[bhead_end + j] = NOISE_BUF[j]
+            j = j + 1
+        }
+        let bstr_len = bhead_end + body_hex_len
+
+        // array = "82" + v + bstr
+        ARR_TMP[0] = 56 // '8'
+        ARR_TMP[1] = 50 // '2'
+        var arr_len: i64 = 2
+        j = 0
+        while j < v_len { ARR_TMP[arr_len + j] = V_TMP[j]; j = j + 1 }
+        arr_len = arr_len + v_len
+        j = 0
+        while j < bstr_len { ARR_TMP[arr_len + j] = BSTR_TMP[j]; j = j + 1 }
+        arr_len = arr_len + bstr_len
+
+        let key_len = write_head_hex_to_buf(0, draw() % 23, 1)
+
+        // map = "a2" + key + array + "20" + v
+        MAP_TMP[0] = 97 // 'a'
+        MAP_TMP[1] = 50 // '2'
+        var map_len: i64 = 2
+        j = 0
+        while j < key_len { MAP_TMP[map_len + j] = KEY_TMP[j]; j = j + 1 }
+        map_len = map_len + key_len
+        j = 0
+        while j < arr_len { MAP_TMP[map_len + j] = ARR_TMP[j]; j = j + 1 }
+        map_len = map_len + arr_len
+        MAP_TMP[map_len] = 50 // '2'
+        MAP_TMP[map_len + 1] = 48 // '0'
+        map_len = map_len + 2
+        j = 0
+        while j < v_len { MAP_TMP[map_len + j] = V_TMP[j]; j = j + 1 }
+        map_len = map_len + v_len
+
+        // valid-$i
+        out_gen_prefix("valid-", i, 1, "decode", "=")
+        j = 0
+        while j < map_len { out_byte(MAP_TMP[j] as i64); j = j + 1 }
+        out_byte(10)
+
+        // mutation-$i
+        out_gen_prefix("mutation-", i, 1, "decode", "-")
+        let mut_idx = i % 11
+        if mut_idx == 0 {
+            out_str("18")
+            j = 0
+            while j < key_len { out_byte(KEY_TMP[j] as i64); j = j + 1 }
+        } else if mut_idx == 1 {
+            out_str("9f")
+            j = 0
+            while j < arr_len { out_byte(ARR_TMP[j] as i64); j = j + 1 }
+            out_str("ff")
+        } else if mut_idx == 2 {
+            out_str("bf")
+            j = 0
+            while j < key_len { out_byte(KEY_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < arr_len { out_byte(ARR_TMP[j] as i64); j = j + 1 }
+            out_str("ff")
+        } else if mut_idx == 3 {
+            out_str("5f")
+            j = 0
+            while j < bstr_len { out_byte(BSTR_TMP[j] as i64); j = j + 1 }
+            out_str("ff")
+        } else if mut_idx == 4 {
+            out_str("7f6141ff")
+        } else if mut_idx == 5 {
+            out_str("a2")
+            j = 0
+            while j < key_len { out_byte(KEY_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < arr_len { out_byte(ARR_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < key_len { out_byte(KEY_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < v_len { out_byte(V_TMP[j] as i64); j = j + 1 }
+        } else if mut_idx == 6 {
+            out_str("a220")
+            j = 0
+            while j < v_len { out_byte(V_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < key_len { out_byte(KEY_TMP[j] as i64); j = j + 1 }
+            j = 0
+            while j < arr_len { out_byte(ARR_TMP[j] as i64); j = j + 1 }
+        } else if mut_idx == 7 {
+            j = 0
+            while j < map_len { out_byte(MAP_TMP[j] as i64); j = j + 1 }
+            out_str("00")
+        } else if mut_idx == 8 {
+            j = 0
+            while j < map_len - 2 { out_byte(MAP_TMP[j] as i64); j = j + 1 }
+        } else if mut_idx == 9 {
+            out_hex_byte(28 + (i % 3))
+        } else {
+            out_str("d3")
+            j = 0
+            while j < arr_len { out_byte(ARR_TMP[j] as i64); j = j + 1 }
+        }
+        out_byte(10)
+
+        // random-$i
+        let rn = draw() % 65
+        let rhex = gen_noise(rn)
+        out_gen_prefix("random-", i, 1, "decode", "?")
+        j = 0
+        while j < rhex { out_byte(NOISE_BUF[j] as i64); j = j + 1 }
+        out_byte(10)
+
+        i = i + 1
+    }
+}
+
+fn fill_bstr_noise_into(n: i64, target: i64) -> i64 with Mut, Panic {
+    let head_end = write_head_into_bstr(2, n, 0)
+    let body_len = gen_noise(n)
+    var j: i64 = 0
+    if target == 0 {
+        while j < head_end { SIG_P[j] = BSTR_TMP[j]; j = j + 1 }
+        j = 0
+        while j < body_len { SIG_P[head_end + j] = NOISE_BUF[j]; j = j + 1 }
+    } else if target == 1 {
+        while j < head_end { SIG_A[j] = BSTR_TMP[j]; j = j + 1 }
+        j = 0
+        while j < body_len { SIG_A[head_end + j] = NOISE_BUF[j]; j = j + 1 }
+    } else {
+        while j < head_end { SIG_B[j] = BSTR_TMP[j]; j = j + 1 }
+        j = 0
+        while j < body_len { SIG_B[head_end + j] = NOISE_BUF[j]; j = j + 1 }
+    }
+    head_end + body_len
+}
+
+fn emit_sig_and_sign1() with IO, Mut, Panic, Div {
+    let ctx = "846a5369676e617475726531"
+    var i: i64 = 0
+    while i < 48 {
+        let lp = fill_bstr_noise_into(i, 0)
+        let la = fill_bstr_noise_into(draw() % 35, 1)
+        var nb: i64 = 65536
+        if i != 47 { nb = draw() % 285 }
+        let lb = fill_bstr_noise_into(nb, 2)
+
+        out_str("generated\tsig-")
+        out_dec(i)
+        out_str("\tsig\t")
+        out_str(ctx)
+        var j: i64 = 0
+        while j < lp { out_byte(SIG_P[j] as i64); j = j + 1 }
+        j = 0
+        while j < la { out_byte(SIG_A[j] as i64); j = j + 1 }
+        j = 0
+        while j < lb { out_byte(SIG_B[j] as i64); j = j + 1 }
+        out_str("\t83")
+        j = 0
+        while j < lp { out_byte(SIG_P[j] as i64); j = j + 1 }
+        j = 0
+        while j < la { out_byte(SIG_A[j] as i64); j = j + 1 }
+        j = 0
+        while j < lb { out_byte(SIG_B[j] as i64); j = j + 1 }
+        out_byte(10)
+
+        i = i + 1
+    }
+
+    var p: i64 = 0
+    while p < 8 {
+        var inp: string = ""
+        var exp: string = "-"
+        if p == 0 { inp = "8340404100"; exp = "846a5369676e61747572653140404100" }
+        else if p == 1 { inp = "83404040"; exp = "846a5369676e617475726531404040" }
+        else if p == 2 { inp = "83404040ff" }
+        else if p == 3 { inp = "8340580000" }
+        else if p == 4 { inp = "834040" }
+        else if p == 5 { inp = "83404000" }
+        else if p == 6 { inp = "8440404040" }
+        else { inp = "9803404040" }
+        out_str("generated\tsig-probe-")
+        out_str(inp)
+        out_str("\tsig\t")
+        out_str(exp)
+        out_byte(9)
+        out_str(inp)
+        out_byte(10)
+        p = p + 1
+    }
+
+    // sign1-positive
+    out_str("generated\tsign1-positive\tsign1\t=\td284")
+    out_head_hex(2, 21)
+    var k: i64 = 0
+    while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+    out_str("a040")
+    out_head_hex(2, 64)
+    k = 0
+    while k < 128 { out_byte(SAMPLE_HEX[SAMPLE_LEN - 128 + k] as i64); k = k + 1 }
+    out_byte(10)
+
+    // signed-size-69632 / 69633
+    let overhead = (4 + (2 + 42) + 2 + 10 + (4 + 128)) / 2
+    var sz: i64 = 69632
+    while sz <= 69633 {
+        out_gen_prefix("signed-size-", sz, 1, "sign1", if sz == 69632 { "=" } else { "-" })
+        out_str("d284")
+        out_head_hex(2, 21)
+        k = 0
+        while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+        out_str("a0")
+        let pay_bytes = sz - overhead
+        out_head_hex(2, pay_bytes)
+        k = 0
+        while k < pay_bytes { out_str("00"); k = k + 1 }
+        out_head_hex(2, 64)
+        k = 0
+        while k < 128 { out_byte(SAMPLE_HEX[SAMPLE_LEN - 128 + k] as i64); k = k + 1 }
+        out_byte(10)
+        sz = sz + 1
+    }
+
+    // 7 negative sign1 cases
+    var c: i64 = 0
+    while c < 7 {
+        var lbl: string = ""
+        if c == 0 { lbl = "alg" }
+        else if c == 1 { lbl = "kid" }
+        else if c == 2 { lbl = "protected-order" }
+        else if c == 3 { lbl = "protected-trailing" }
+        else if c == 4 { lbl = "map" }
+        else if c == 5 { lbl = "payload" }
+        else { lbl = "signature" }
+        out_str("generated\tsign1-")
+        out_str(lbl)
+        out_str("\tsign1\t-\td284")
+        if c == 0 {
+            out_head_hex(2, 21)
+            out_str("a201270450")
+            k = 10
+            while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+        } else if c == 1 {
+            out_head_hex(2, 20)
+            out_str("a20126044f")
+            k = 10
+            while k < 40 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+        } else if c == 2 {
+            out_head_hex(2, 21)
+            out_str("a20450")
+            k = 10
+            while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+            out_str("0126")
+        } else if c == 3 {
+            out_head_hex(2, 22)
+            k = 0
+            while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+            out_str("00")
+        } else {
+            out_head_hex(2, 21)
+            k = 0
+            while k < 42 { out_byte(SAMPLE_HEX[6 + k] as i64); k = k + 1 }
+        }
+        if c == 4 { out_str("a10126") } else { out_str("a0") }
+        if c == 5 { out_str("f6") } else { out_str("40") }
+        if c == 6 {
+            out_head_hex(2, 63)
+            k = 2
+            while k < 128 { out_byte(SAMPLE_HEX[SAMPLE_LEN - 128 + k] as i64); k = k + 1 }
+        } else {
+            out_head_hex(2, 64)
+            k = 0
+            while k < 128 { out_byte(SAMPLE_HEX[SAMPLE_LEN - 128 + k] as i64); k = k + 1 }
+        }
+        out_byte(10)
+        c = c + 1
+    }
+}
+
+fn emit_archive_and_amendments() with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ARCHIVE_LEN {
+        out_byte(ARCHIVE_BUF[i] as i64)
+        i = i + 1
+    }
+
+    var m7: i64 = 0
+    while m7 < 12 {
+        var hx: string = ""
+        var ok: i64 = 0
+        if m7 == 0 { hx = "f3" }
+        else if m7 == 1 { hx = "f4"; ok = 1 }
+        else if m7 == 2 { hx = "f5"; ok = 1 }
+        else if m7 == 3 { hx = "f6"; ok = 1 }
+        else if m7 == 4 { hx = "f7" }
+        else if m7 == 5 { hx = "f814" }
+        else if m7 == 6 { hx = "f815" }
+        else if m7 == 7 { hx = "f816" }
+        else if m7 == 8 { hx = "f818" }
+        else if m7 == 9 { hx = "f90000" }
+        else if m7 == 10 { hx = "fb0000000000000000" }
+        else { hx = "ff" }
+        let ex = if ok != 0 { "=" } else { "-" }
+        out_str("generated\tarchive-")
+        out_str(hx)
+        out_str("\tarchive\t")
+        out_str(ex)
+        out_byte(9)
+        out_str(hx)
+        out_byte(10)
+        out_str("generated\tstrict-")
+        out_str(hx)
+        out_str("\tdecode\t")
+        out_str(ex)
+        out_byte(9)
+        out_str(hx)
+        out_byte(10)
+        m7 = m7 + 1
+    }
+
+    var kind: i64 = 2
+    while kind <= 5 {
+        var ni: i64 = 0
+        while ni < 3 {
+            var n: i64 = 1
+            var info: i64 = 24
+            var width: i64 = 1
+            if ni == 1 { n = 24; info = 25; width = 2 }
+            else if ni == 2 { n = 256; info = 26; width = 4 }
+
+            out_str("generated\tminimal-control-")
+            out_dec(kind)
+            out_byte(45)
+            out_dec(n)
+            out_str("\tdecode\t=\t")
+            out_head_hex(kind, n)
+            if kind == 3 {
+                var k: i64 = 0
+                while k < n { out_str("61"); k = k + 1 }
+            } else if kind == 5 {
+                var k: i64 = 0
+                while k < n { out_head_hex(0, k); out_str("00"); k = k + 1 }
+            } else {
+                var k: i64 = 0
+                while k < n { out_str("00"); k = k + 1 }
+            }
+            out_byte(10)
+
+            out_str("generated\toverlong-")
+            out_dec(kind)
+            out_byte(45)
+            out_dec(n)
+            out_str("\tdecode\t-\t")
+            out_hex_byte(kind * 32 + info)
+            var shift = width * 8
+            while shift > 0 {
+                shift = shift - 8
+                out_hex_byte((n >> shift) & 255)
+            }
+            if kind == 3 {
+                var k: i64 = 0
+                while k < n { out_str("61"); k = k + 1 }
+            } else if kind == 5 {
+                var k: i64 = 0
+                while k < n { out_head_hex(0, k); out_str("00"); k = k + 1 }
+            } else {
+                var k: i64 = 0
+                while k < n { out_str("00"); k = k + 1 }
+            }
+            out_byte(10)
+
+            ni = ni + 1
+        }
+        kind = kind + 1
+    }
+
+    var info: i64 = 0
+    while info < 24 {
+        let ex = if info >= 20 && info <= 22 { "=" } else { "-" }
+        out_gen_prefix("amended-simple-", info, 1, "decode", ex)
+        out_hex_byte(224 + info)
+        out_byte(10)
+        info = info + 1
+    }
+    var arg: i64 = 0
+    while arg < 256 {
+        out_gen_prefix("amended-next-byte-", arg, 1, "decode", "-")
+        out_str("f8")
+        out_hex_byte(arg)
+        out_byte(10)
+        arg = arg + 1
+    }
+
+    var bi: i64 = 0
+    while bi < 17 {
+        var b: string = ""
+        if bi == 0 { b = "f9" }
+        else if bi == 1 { b = "fa" }
+        else if bi == 2 { b = "fb" }
+        else if bi == 3 { b = "fc" }
+        else if bi == 4 { b = "fd" }
+        else if bi == 5 { b = "fe" }
+        else if bi == 6 { b = "ff" }
+        else if bi == 7 { b = "f93c00" }
+        else if bi == 8 { b = "f97c00" }
+        else if bi == 9 { b = "f97e00" }
+        else if bi == 10 { b = "fa3f800000" }
+        else if bi == 11 { b = "fa7fc00000" }
+        else if bi == 12 { b = "fb3ff0000000000000" }
+        else if bi == 13 { b = "fb7ff8000000000000" }
+        else if bi == 14 { b = "f90014" }
+        else if bi == 15 { b = "fa00000015" }
+        else { b = "fb0000000000000016" }
+        out_str("generated\tamended-nested-invalid-")
+        out_str(b)
+        out_str("\tdecode\t-\t82f4")
+        out_str(b)
+        out_byte(10)
+        bi = bi + 1
+    }
+
+    emit_fixed_decode("amended-array", "=", "83f4f5f6")
+    emit_fixed_decode("amended-map", "=", "a3f4f5f5f6f6f4")
+    emit_fixed_decode("amended-tagged", "=", "d281f6")
+    emit_fixed_decode("amended-duplicate", "-", "a2f400f401")
+    emit_fixed_decode("amended-unordered", "-", "a2f500f400")
+    emit_fixed_decode("amended-trailing", "-", "f4f5")
+    emit_fixed_decode("amended-opaque", "=", "44f7f8ffff")
+    emit_fixed_decode("amended-undefined-in-map", "-", "a1f4f7")
+
+    emit_fixed_decode("a2-array", "-", "81d200")
+    emit_fixed_decode("a2-map-value", "-", "a100d200")
+    emit_fixed_decode("a2-tag-in-tag", "-", "d2d200")
+    emit_fixed_decode("a2-tag-array", "-", "d281d200")
+    emit_fixed_decode("a2-map-key", "-", "a1d200f6")
+    emit_fixed_decode("a2-map-value-array", "-", "a10081d2f5")
+    emit_fixed_decode("a2-tag-map-value", "-", "d2a100d2f6")
+    emit_fixed_decode("a2-later-array-item", "-", "8200d280")
+    emit_fixed_decode("a2-root-tag-map", "=", "d2a100f6")
+    emit_fixed_decode("a2-root-tag-bytes", "=", "d242d200")
+    emit_fixed_decode("a2-map-opaque-value", "=", "a10042d200")
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    if arg_count() != 1 {
+        die_msg("usage: corpus-sio protocol-directory")
+        return 64
+    }
+    let root = get_arg(0)
+    load_vectors_from_dir(root)
+    var i: i64 = 0
+    while i < 11 {
+        var n: i64 = 0
+        if i == 0 { n = 0 }
+        else if i == 1 { n = 1 }
+        else if i == 2 { n = 23 }
+        else if i == 3 { n = 24 }
+        else if i == 4 { n = 25 }
+        else if i == 5 { n = 255 }
+        else if i == 6 { n = 256 }
+        else if i == 7 { n = 65535 }
+        else if i == 8 { n = 65536 }
+        else if i == 9 { n = 69627 }
+        else { n = 69628 }
+        let exp = if n <= 69627 { "=" } else { "-" }
+        out_gen_prefix("bstr-", n, 1, "decode", exp)
+        emit_bstr_noise(n)
+        out_byte(10)
+
+        out_gen_prefix("text-", n, 1, "decode", exp)
+        out_head_hex(3, n)
+        var k: i64 = 0
+        while k < n { out_str("41"); k = k + 1 }
+        out_byte(10)
+        i = i + 1
+    }
+    emit_integer_cases()
+    emit_bad_heads_and_impossible()
+    emit_fixed_cases()
+    emit_random_loop()
+    emit_sig_and_sign1()
+    emit_archive_and_amendments()
+    flush_out()
+    0
+}
