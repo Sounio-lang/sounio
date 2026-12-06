@@ -142,7 +142,7 @@ compile_test_binary() {
     if [[ "$help_rc" -eq 0 ]] && grep -q "compile <file.sio>" <<<"$help_out"; then
         compile_cmd=( "$SOUC_BIN" compile "$PATCHED_SRC" -o "$TEST_BIN" )
     else
-        compile_cmd=( "$SOUC_BIN" "$PATCHED_SRC" "$TEST_BIN" )
+        compile_cmd=( env SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$PATCHED_SRC" "$TEST_BIN" )
     fi
     if ! "${compile_cmd[@]}" >"$TMP_DIR/build.log" 2>&1; then
         # WHY it could not build decides whether this is a skip or a failure.

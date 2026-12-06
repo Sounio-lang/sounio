@@ -36,7 +36,7 @@ trap 'rm -rf "$WORK"' EXIT
 ENGINE="$WORK/admission.elf"
 
 echo "  compiling $SOURCE with $SOUC"
-if ! timeout 600 "$SOUC" "$SOURCE" "$ENGINE" > "$WORK/compile.log" 2>&1; then
+if ! timeout 600 "$SOUC" compile "$SOURCE" -o "$ENGINE" > "$WORK/compile.log" 2>&1; then
   tail -20 "$WORK/compile.log" >&2
   gate_fail "the admission engine does not compile -- PIREUS has no authority to run"
 fi

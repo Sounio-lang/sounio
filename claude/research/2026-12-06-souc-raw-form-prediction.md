@@ -93,6 +93,10 @@ These are normal source-to-output calls and must become
 | location | reason |
 |---|---|
 | `scripts/ci/real_language_runner_gate.sh:72` | user-facing raw-form probe |
+| `scripts/ci/pireus_admission_engine_gate.sh:39`, `pireus_operator_atlas_gate.sh:29` | PIREUS authority and atlas executables compiled by the public compiler |
+| `scripts/ci/run_pass_output_gate.sh:80` | run-pass output corpus compiled by the public compiler |
+| `scripts/ci/ontology_model_compile_gate.sh:14`, `ontology_query_compile_gate.sh:15`, `ontology_reasoner_compile_gate.sh:15`, `ontology_cache_compile_gate.sh:15` | ontology exercise binaries; legacy fallback is explicit-only |
+| `scripts/ci/run_ontology_validation.sh:112`, `ontology_cli_smoke_gate.sh:145` | ontology validation/smoke compatibility fallbacks; legacy fallback is explicit-only |
 | `scripts/ci/ontology_typed_bridge_gate.sh` | public compiler helper fallback |
 | `scripts/ci/dissertation_confidence_gate_gate.sh` | public compiler confidence artifacts |
 | `examples/erdos/gen_lean_geometry.sh:18` | example user compilation |

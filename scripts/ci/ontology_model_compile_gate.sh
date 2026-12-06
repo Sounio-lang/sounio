@@ -11,7 +11,7 @@ cat "$ROOT_DIR/stdlib/ontology/model.sio" "$ROOT_DIR/scripts/ci/ontology_fixture
 if "$SOUC_BIN" --help 2>/dev/null | grep -q "compile <file.sio>"; then
   compile_cmd=( "$SOUC_BIN" compile "$DRV" -o "$TMP/model_drv" )
 else
-  compile_cmd=( "$SOUC_BIN" "$DRV" "$TMP/model_drv" )
+  compile_cmd=( env SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$DRV" "$TMP/model_drv" )
 fi
 if ! "${compile_cmd[@]}" >"$TMP/build.log" 2>&1; then
   echo "[ontology-model] FAIL: model.sio did not compile"; tail -20 "$TMP/build.log"; exit 1
