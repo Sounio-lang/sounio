@@ -1,0 +1,1 @@
+data::bigframe_{ops,ml,np,pd,pd_ext,sp} now read and write frame columns and scratch buffers only through the checked owner API (`BfCol`, `BfColMut`, `ScratchF64`, `ScratchI64`). An out-of-range row, column or scratch index now panics instead of reading or writing outside the buffer; in-range results are unchanged.
