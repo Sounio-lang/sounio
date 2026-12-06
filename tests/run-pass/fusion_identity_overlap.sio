@@ -1,0 +1,45 @@
+//@ run-pass
+//@ expect-stdout: W3 W4 R2 PASS
+// Prediction W3: independent x,y,z have information 1, 1/2, 2.
+// Subtracting z once gives mean 16/7, variance 2/7, a record naming z,
+// and weights (2,1,4)/7. Literal GLS on the children gives variance 14/45.
+// Prediction W4: a shared source in x and z refuses R3 with their IDs,
+// including when the optimal child assigns zero weight to x. Missing z is R2.
+use epistemic::correlation::{correlated_from_source, correlated_variance, covariance, add_correlated}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_seq_overlap, fusion_weight, fusion_correction, fusion_subtracted}
+
+fn close(a: f64, b: f64) -> bool { a - b < 1.0e-10 && b - a < 1.0e-10 }
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let x = fusion_observation(11, correlated_from_source(1.0, 100, 1.0, 1.0))
+    let y = fusion_observation(12, correlated_from_source(2.0, 200, sqrt(2.0), 1.0))
+    let z = fusion_observation(13, correlated_from_source(3.0, 300, sqrt(0.5), 1.0))
+    let a = fuse_seq(z, x)
+    let b = fuse_seq(y, z)
+    let cov = covariance(a.cv, b.cv)
+    let va = correlated_variance(a.cv)
+    let vb = correlated_variance(b.cv)
+    let literal = (va * vb - cov * cov) / (va + vb - 2.0 * cov)
+    if !close(literal, 14.0 / 45.0) { return 1 }
+    let out = fuse_seq_overlap(a, b, z)
+    if out.status != 0 || out.count != 3 || out.corrections != 1 { return 2 }
+    let c = fusion_correction(out, 0)
+    if c.count != 1 || fusion_subtracted(c, 0) != 13 { return 3 }
+    if !close(out.cv.value, 16.0 / 7.0) || !close(correlated_variance(out.cv), 2.0 / 7.0) { return 4 }
+    if !close(fusion_weight(out, 11), 2.0 / 7.0) || !close(fusion_weight(out, 12), 1.0 / 7.0) || !close(fusion_weight(out, 13), 4.0 / 7.0) { return 5 }
+    let missing = fuse_seq(a, b)
+    let wrong = fuse_seq_overlap(a, b, x)
+    if missing.status != 2 || missing.offending_a != 13 || wrong.status != 2 || wrong.offending_a != 13 { return 6 }
+    let common_noise = correlated_from_source(1.0, 300, sqrt(0.5), 1.0)
+    let extra_noise = correlated_from_source(0.0, 400, sqrt(0.5), 1.0)
+    let x_shared = fusion_observation(11, add_correlated(common_noise, extra_noise))
+    let zx = fuse_seq(z, x_shared)
+    if !close(fusion_weight(zx, 11), 0.0) { return 9 }
+    let rejected = fuse_seq_overlap(zx, b, z)
+    if rejected.status != 3 { return 7 }
+    if !((rejected.offending_a == 11 && rejected.offending_b == 13) || (rejected.offending_a == 13 && rejected.offending_b == 11)) { return 8 }
+    print("corrected mean/variance/literal/subtracted "); print_f64(out.cv.value); print(" "); print_f64(correlated_variance(out.cv)); print(" "); print_f64(literal); print(" "); print_int(fusion_subtracted(c, 0)); print("\n")
+    print("shared-source status/ids "); print_int(rejected.status); print(" "); print_int(rejected.offending_a); print(" "); print_int(rejected.offending_b); print("\n")
+    println("W3 W4 R2 PASS")
+    return 0
+}

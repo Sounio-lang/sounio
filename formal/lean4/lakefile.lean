@@ -861,3 +861,8 @@ lean_lib «SounioIntervalExtendedMulDiv» where
 
 @[default_target]
 lean_lib «SounioIntervalExtendedMulDivAxiomAudit» where
+
+-- ADR-034 proofs over the ordered fields supported by Lean core.
+@[default_target]
+lean_lib Fusion where
+  roots := #[`fusion.Binary, `fusion.GLS, `fusion.Reassociation, `fusion.Witness]
