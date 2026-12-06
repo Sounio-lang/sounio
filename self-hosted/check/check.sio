@@ -6263,7 +6263,7 @@ fn checker_use_module_note_braced_items(module_id: i64, path: AstPath, items: Op
             Some(node) => {
                 let item_name = (*node).head
                 let c0 = if item_name.len > 0 { (item_name.buf[0] as i64) & 255 } else { 0 }
-                if (c0 >= 65 && c0 <= 90 && !lower_named_item_terminal_known(item_name)) || checker_string_search_name(item_name) {
+                if c0 >= 65 && c0 <= 90 && !lower_named_item_terminal_known(item_name) {
                     var s: i64 = 0
                     while s < path.seg_count {
                         let prefix = ast_path_range_name(path, s, path.seg_count - 1)
@@ -6356,16 +6356,6 @@ fn checker_collect_use_item_inplace(c: *mut Checker, item: Item) with Mut, Panic
         }
     }
     checker_collect_known_module_backing_imports_inplace(c, item.use_path)
-    // Keep glob and explicit-item imports distinguishable from a bare module import.
-    if item.use_glob {
-        let prefix = ast_path_range_name(item.use_path, 0, item.use_path.seg_count - 1)
-        checker_use_module_note((*c).current_module_id, ast_name_join_sep(prefix, make_name("*")))
-    } else if item.use_items == None && item.use_path.seg_count >= 2 {
-        let name = ast_path_range_name(item.use_path, item.use_path.seg_count - 1, item.use_path.seg_count - 1)
-        if checker_string_search_name(name) {
-            checker_use_module_note((*c).current_module_id, ast_path_range_name(item.use_path, 0, item.use_path.seg_count - 1))
-        }
-    }
     checker_use_module_note_path((*c).current_module_id, item.use_path)
     checker_use_module_note_braced_items((*c).current_module_id, item.use_path, item.use_items)
     if CHECKER_USE_MODULE_OVERFLOWED {
@@ -16252,74 +16242,15 @@ fn checker_string_search_name(name: Name) -> bool with Mut, Panic, Div {
     name_eq_lit(name, "str_index_of") || name_eq_lit(name, "str_index_of_from")
 }
 
-// The file loader represents an inferred module as one "parent/file"
-// segment. Written imports and declared module paths use "::".
-fn checker_import_owner_name(path: AstPath) -> Name with Mut, Panic, Div {
-    let raw = ast_path_range_name(path, 0, path.seg_count - 1)
-    var out = Name { buf: [0; 384], len: 0 }
-    var i: i64 = 0
-    while i < raw.len {
-        let c = raw.buf[i as usize]
-        if c == 47 {
-            if out.len > 382 { return empty_name() }
-            out.buf[out.len as usize] = 58
-            out.len = out.len + 1
-            out.buf[out.len as usize] = 58
-        } else {
-            if out.len >= 384 { return empty_name() }
-            out.buf[out.len as usize] = c
-        }
-        out.len = out.len + 1
-        i = i + 1
-    }
-    out
-}
-
-// A source definition shadows the prelude in its own module and wherever
-// that name was imported. An unrelated export elsewhere in the closure does
-// not replace the native string signature.
-fn checker_find_string_search(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc, IO {
-    let table = (*c).fn_sigs
-    let caller = (*c).current_module_id
-    let bucket = ast_name_hash(name) & 511
-    var chunk = (*table).head
-    var base: i64 = 0
-    var builtin: i64 = 0 - 1
-    var imported: i64 = 0 - 1
-    while chunk != (0 as *mut FnSigChunk) {
-        var link = (*chunk).free_head[bucket as usize]
-        while link != 0 {
-            let slot = link - 1
-            if name_eq((*chunk).entries[slot as usize].name, name) {
-                let owner = (*chunk).entries[slot as usize].defining_module_id
-                if owner == caller { return base + slot }
-                if owner == 0 - 2 {
-                    builtin = base + slot
-                } else {
-                    let path = (*chunk).entries[slot as usize].defining_module
-                    let prefix = checker_import_owner_name(path)
-                    if checker_use_module_known(caller, ast_name_join_sep(prefix, name))
-                        || checker_use_module_known(caller, ast_name_join_sep(prefix, make_name("*"))) {
-                        imported = base + slot
-                    }
-                }
-            }
-            link = (*chunk).free_next[slot as usize]
-        }
-        base = base + 512
-        chunk = (*chunk).next
-    }
-    if imported >= 0 { return imported }
-    builtin
-}
-
 fn checker_fn_sigs_find_inplace(c: *mut Checker, name: Name) -> i64 with Mut, Panic, Div, Alloc, IO {
     // Prefer the free function defined in the module currently being checked.
     // Without this, multi-module visibility preflight (enforce_visibility=true)
     // resolves same-named private helpers to whichever module was collected
     // first and false-rejects later modules with E175. See
     // docs/audit/MADAROS_DUAL_GUM_KNOWLEDGE_IMPORT_2026-07-19.md.
-    if checker_string_search_name(name) { return checker_find_string_search(c, name) }
+    if checker_string_search_name(name) {
+        return fn_sig_table_find_prelude_or_import((*c).fn_sigs, name, (*c).current_module_id)
+    }
     fn_sig_table_find_prefer_module((*c).fn_sigs, name, (*c).current_module_id)
 }
 

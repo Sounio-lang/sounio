@@ -5,7 +5,7 @@
 //   EnumTable    — enum name + variants
 //   FnSigTable   — chunked signatures with indexed free-function lookup
 
-use parser::ast::{BinaryOp, CompareOp, Expr, ExprKind, Name, StudyHypothesis, StudyOutcome, TypeParamDefList, UnaryOp, Visibility, ast_name_hash, empty_name, empty_path, empty_study_hypothesis, empty_study_outcome, name_eq, visibility_private, visibility_pub}
+use parser::ast::{BinaryOp, CompareOp, Expr, ExprKind, Name, StudyHypothesis, StudyOutcome, TypeParamDefList, UnaryOp, Visibility, ast_name_hash, ast_type_reaches, empty_name, empty_path, empty_study_hypothesis, empty_study_outcome, name_eq, visibility_private, visibility_pub}
 use lexer::span::{Span}
 use check::types::*
 
@@ -1598,6 +1598,38 @@ pub fn fn_sig_table_find(t: *mut FnSigTable, name: Name) -> i64 with Mut, Panic,
 //   2. any non-private free fn (legitimate cross-module import target)
 //   3. first free-fn match that is not a foreign private extern stub
 //      (#1627: those shadow native builtins and false-E175 siblings)
+// Resolve an overridable prelude signature against the same loaded import
+// edges used for types and constants. This includes whole-module imports,
+// selective imports and public re-exports, independently of spelling paths.
+pub fn fn_sig_table_find_prelude_or_import(t: *mut FnSigTable, name: Name, caller: i64) -> i64 with Mut, Panic, Div {
+    let hash = ast_name_hash(name)
+    var chunk = (*t).head
+    var base: i64 = 0
+    var prelude: i64 = 0 - 1
+    var imported: i64 = 0 - 1
+    while chunk != (0 as *mut FnSigChunk) {
+        var link = (*chunk).free_head[(hash & 511) as usize]
+        while link != 0 {
+            let slot = link - 1
+            if name_eq((*chunk).entries[slot as usize].name, name) {
+                let owner = (*chunk).entries[slot as usize].defining_module_id
+                if owner == caller { return base + slot }
+                if owner == 0 - 2 {
+                    prelude = base + slot
+                } else if (*chunk).entries[slot as usize].visibility_kind != VISIBILITY_PRIVATE
+                    && ast_type_reaches(caller, owner, hash, false, 0) && imported < 0 {
+                    imported = base + slot
+                }
+            }
+            link = (*chunk).free_next[slot as usize]
+        }
+        base = base + 512
+        chunk = (*chunk).next
+    }
+    if imported >= 0 { return imported }
+    prelude
+}
+
 pub fn fn_sig_table_find_prefer_module(t: *mut FnSigTable, name: Name, prefer_module_id: i64) -> i64 with Mut, Panic, Div {
     let bucket = ast_name_hash(name) & 511
     var base: i64 = 0
