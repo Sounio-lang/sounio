@@ -1,0 +1,213 @@
+//! tools/slh_dsa/sounio_slh_verify_cli.sio
+//! Differential-test CLI for crypto::slh_dsa_sha2_128s (VERIFY ONLY).
+//! Reads tab-separated lines from stdin. Binary data arrives as hex and is
+//! decoded byte by byte into fixed global buffers (never through `string`).
+//!   V <id> <E|I> <pk> <ctx> <msg> <sig>
+//!       one verification; prints  R <id> <0|1> <compress_calls>
+//!   F <id> <E|I> <region S|K|M|C> <first_bit> <last_bit_excl> <pk> <ctx> <msg> <sig>
+//!   R <id> <E|I> <region> <seed> <count> <pk> <ctx> <msg> <sig>   (count LCG-chosen bits)
+//!       flips each bit of the region in turn, verifies, restores; prints
+//!       FL <id> <region> <first> <last> tested=<n> accepted=<n> first_accepted=<bit|-1>
+//!   '#' lines are comments. E = external pure (Alg. 24), I = internal (Alg. 20).
+
+use crypto::slh_dsa_sha2_128s::{
+    SlhV, slh_v_new, slh_verify, slh_verify_internal, slh_compress_count, slh_reset_count,
+}
+
+var CLI_LINE: [u8; 400000] = [0; 400000]
+var G_PK: [u8; 64] = [0; 64]
+var G_CTX: [u8; 300] = [0; 300]
+var G_MSG: [u8; 72000] = [0; 72000]
+var G_SIG: [u8; 8000] = [0; 8000]
+
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+fn field_int(s: i64, e: i64) -> i64 with Panic {
+    var r: i64 = 0
+    var neg = false
+    var i: i64 = s
+    if i < e && ((CLI_LINE[i as usize] as i64) & 255) == 45 { neg = true; i = i + 1 }
+    while i < e {
+        r = r * 10 + (((CLI_LINE[i as usize] as i64) & 255) - 48)
+        i = i + 1
+    }
+    if neg { return 0 - r }
+    return r
+}
+
+fn field_ch(s: i64) -> i64 with Panic { return (CLI_LINE[s as usize] as i64) & 255 }
+
+// Decode hex field into G_PK (which = 0), G_CTX (1), G_MSG (2) or G_SIG (3);
+// stores at most the buffer capacity but always returns the true byte length,
+// or -1 when the field is not valid hex.
+fn decode_field(which: i64, s: i64, e: i64) -> i64 with Mut, Panic {
+    let n = e - s
+    if (n & 1) != 0 { return -1 }
+    let blen = n >> 1
+    var cap: i64 = 64
+    if which == 1 { cap = 300 }
+    if which == 2 { cap = 72000 }
+    if which == 3 { cap = 8000 }
+    var i: i64 = 0
+    while i < blen {
+        let h0 = hex_nib(field_ch(s + (i << 1)))
+        let h1 = hex_nib(field_ch(s + (i << 1) + 1))
+        if h0 < 0 || h1 < 0 { return -1 }
+        if i < cap {
+            let b = ((h0 << 4) | h1) as u8
+            if which == 0 { G_PK[i as usize] = b }
+            if which == 1 { G_CTX[i as usize] = b }
+            if which == 2 { G_MSG[i as usize] = b }
+            if which == 3 { G_SIG[i as usize] = b }
+        }
+        i = i + 1
+    }
+    return blen
+}
+
+fn verify_now(v: &!SlhV, ext: bool, pkl: i64, ctxl: i64, ml: i64, sigl: i64) -> bool with Mut, Panic, Div {
+    if ext {
+        return slh_verify(&!(*v), &G_PK, 0, pkl, &G_CTX, 0, ctxl, &G_MSG, 0, ml, &G_SIG, 0, sigl)
+    }
+    return slh_verify_internal(&!(*v), &G_PK, 0, pkl, &G_MSG, 0, ml, &G_SIG, 0, sigl)
+}
+
+fn process_line(line_len: i64) with IO, Mut, Panic, Div {
+    if line_len <= 0 { return }
+    let c0 = field_ch(0)
+    if c0 == 35 { return }
+    var fs: [i64; 12] = [0; 12]
+    var fe: [i64; 12] = [0; 12]
+    var fc: i64 = 0
+    var cur: i64 = 0
+    var i: i64 = 0
+    while i <= line_len {
+        var sep = false
+        if i == line_len { sep = true } else { if field_ch(i) == 9 { sep = true } }
+        if sep {
+            if fc < 12 {
+                fs[fc as usize] = cur
+                fe[fc as usize] = i
+                fc = fc + 1
+            }
+            cur = i + 1
+        }
+        i = i + 1
+    }
+    var v = slh_v_new()
+    if c0 == 86 {
+        // V id mode pk ctx msg sig
+        if fc < 7 { print("ERR fields\n"); return }
+        let ext = field_ch(fs[2]) == 69
+        let pkl = decode_field(0, fs[3], fe[3])
+        let ctxl = decode_field(1, fs[4], fe[4])
+        let ml = decode_field(2, fs[5], fe[5])
+        let sigl = decode_field(3, fs[6], fe[6])
+        if pkl < 0 || ctxl < 0 || ml < 0 || sigl < 0 { print("ERR hex\n"); return }
+        let ok = verify_now(&!v, ext, pkl, ctxl, ml, sigl)
+        print("R\t")
+        var k: i64 = fs[1]
+        while k < fe[1] { print_char(field_ch(k)); k = k + 1 }
+        print("\t")
+        if ok { print("1") } else { print("0") }
+        print("\t")
+        print_int(slh_compress_count(&v))
+        print("\n")
+        return
+    }
+    if c0 == 70 || c0 == 82 {
+        // F id mode region first last pk ctx msg sig   (every bit in [first, last))
+        // R id mode region seed count pk ctx msg sig   (count pseudo-random bits:
+        //   x = (x*1103515245 + 12345) & 0x7fffffff; bit = x % region_bits)
+        if fc < 10 { print("ERR fields\n"); return }
+        let rnd = c0 == 82
+        let ext = field_ch(fs[2]) == 69
+        let region = field_ch(fs[3])
+        let first = field_int(fs[4], fe[4])
+        let last = field_int(fs[5], fe[5])
+        let pkl = decode_field(0, fs[6], fe[6])
+        let ctxl = decode_field(1, fs[7], fe[7])
+        let ml = decode_field(2, fs[8], fe[8])
+        let sigl = decode_field(3, fs[9], fe[9])
+        if pkl < 0 || ctxl < 0 || ml < 0 || sigl < 0 { print("ERR hex\n"); return }
+        var nbits: i64 = sigl * 8
+        if region == 75 { nbits = pkl * 8 }
+        if region == 77 { nbits = ml * 8 }
+        if region == 67 { nbits = ctxl * 8 }
+        var total: i64 = last - first
+        if rnd { total = last }
+        if nbits <= 0 { total = 0 }
+        var tested: i64 = 0
+        var accepted: i64 = 0
+        var first_acc: i64 = -1
+        var x: i64 = first
+        var step: i64 = 0
+        while step < total {
+            var bit: i64 = first + step
+            if rnd {
+                x = (x * 1103515245 + 12345) & 2147483647
+                bit = x % nbits
+            }
+            let byte = (bit >> 3) as usize
+            let mask = (1 << (bit & 7)) as u8
+            if region == 83 { G_SIG[byte] = G_SIG[byte] ^ mask }
+            if region == 75 { G_PK[byte] = G_PK[byte] ^ mask }
+            if region == 77 { G_MSG[byte] = G_MSG[byte] ^ mask }
+            if region == 67 { G_CTX[byte] = G_CTX[byte] ^ mask }
+            slh_reset_count(&!v)
+            let ok = verify_now(&!v, ext, pkl, ctxl, ml, sigl)
+            if region == 83 { G_SIG[byte] = G_SIG[byte] ^ mask }
+            if region == 75 { G_PK[byte] = G_PK[byte] ^ mask }
+            if region == 77 { G_MSG[byte] = G_MSG[byte] ^ mask }
+            if region == 67 { G_CTX[byte] = G_CTX[byte] ^ mask }
+            tested = tested + 1
+            if ok {
+                accepted = accepted + 1
+                if first_acc < 0 { first_acc = bit }
+            }
+            step = step + 1
+        }
+        print("FL\t")
+        var k: i64 = fs[1]
+        while k < fe[1] { print_char(field_ch(k)); k = k + 1 }
+        print("\t")
+        print_char(region)
+        print("\t")
+        print_int(first)
+        print("\t")
+        print_int(last)
+        print("\ttested=")
+        print_int(tested)
+        print("\taccepted=")
+        print_int(accepted)
+        print("\tfirst_accepted=")
+        print_int(first_acc)
+        print("\n")
+        return
+    }
+    print("ERR op\n")
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var line_len: i64 = 0
+    var b = read_byte()
+    while b != -1 {
+        if b == 10 {
+            process_line(line_len)
+            line_len = 0
+        } else if b != 13 {
+            if line_len < 400000 {
+                CLI_LINE[line_len as usize] = b as u8
+                line_len = line_len + 1
+            }
+        }
+        b = read_byte()
+    }
+    if line_len > 0 { process_line(line_len) }
+    return 0
+}
