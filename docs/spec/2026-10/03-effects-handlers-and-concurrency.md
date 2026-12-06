@@ -174,8 +174,8 @@ stale relative to `checker_emit_e246` and the current negative fixtures.
 **`EFF-005` — `source-observed`.** Unresolved names recognized by
 `effect_name_is_held` are deliberately exempted from that unknown-name
 diagnostic and contribute no identity. Its current transition spellings are
-`Mod`, `Compute`, `Exp`, `Log`, `Choice`, `Counter`, `Fetch`, `Fail`, and
-`Sampling`. This is a compatibility valve, not a definition of those effects.
+`Mod`, `Compute`, `Exp`, `Log`, `Choice`, `Counter`, `Fetch`, and `Fail`.
+`Sampling` has its own effect identity. Calling `sample_uniform()` requires it.
 Built-in or already registered user names are resolved before the held-name
 test. `Foo`, `NomeQueNaoExiste` and `NoSuchEffectX` were removed from the
 valve on 2026-11-22 (founder decision): they were refusal witnesses, and
@@ -435,26 +435,18 @@ missing-callee helper can widen closure effects. The recognized builtins and
 their by-name matching should not be generalized into a whole-program
 information-flow guarantee for arbitrary user IO wrappers or aggregates.
 
-**`EFF-018` — `source-observed`.** `checker_unobserved_cast_allowed` and
-`checker_check_binary_with_operand_types_inplace` implement a bounded
-observation surface. The explicit unwrapping cast currently permits an
-`Unobserved<i64>` carrier to `i64` only with `Observe`; wrapping `i64` into the
-corresponding unobserved carrier is permitted by that helper. Nested and
-other carriers fail that explicit boundary. Binary use of an unobserved value
-requires a comparison operation and `Observe`; the checker then validates its
-carrier through this same helper. Arithmetic is refused even when `Observe`
-is present.
+**`EFF-018` — `source-observed`.** An explicit cast from `Unobserved<i64>`
+to `i64` requires `Observe`. An explicit cast can wrap an ordinary `i64`.
+For an unbranded, unrefined `f64`, `checker_observation_boundary` permits
+wrapping and unwrapping under `Observe` at typed bindings, function
+arguments and returns. A comparison with an unobserved operand also
+requires `Observe` and uses the scalar carrier. Arithmetic on the wrapper
+is rejected. Nested carriers are outside this conversion rule.
 
-`check/compat.sio::types_compatible` keeps unobserved and ordinary types
-distinct; it does not broadly unwrap under an ambient annotation. As a
-result, older `Unobserved<f64>` fixtures such as
-`observe_with_effect.sio`, `unobserved_basic.sio`, and
-`observe_pattern_ok.sio` are not sufficient evidence of the current supported
-carrier or implicit-conversion behavior. They require reconciliation with
-current source and fresh acceptance/refusal witnesses. The existing
-`observe_io_boundary.sio` is the conformance manifest's negative IO witness;
-it does not prove every return, assignment, argument, cast, and pattern
-boundary is covered.
+`observe_with_effect.sio` exercises argument, binding and return values.
+`observe_pattern_ok.sio` exercises ordered comparisons on negative and equal
+values. The `observe_*_boundary.sio` refusal fixtures exercise missing
+authority at the corresponding boundaries.
 
 ## 5. Rows, user operations, and handlers
 
@@ -645,169 +637,133 @@ as a successful build, an axiom audit, or a compiler correctness proof.
 
 ## 6. Concurrency surfaces and execution boundaries
 
-### 6.1 Modular syntax does not currently select a scheduler
+### 6.1 Madaros on Linux x86-64
 
-**`ASYNC-001` — `source-observed`.** The modular parser recognizes
-`async fn`, but `Parser.parse_item` merely advances past `Async` before
-parsing the ordinary function. `FnDef` has no asynchronous flag on this path.
-The parser does not inject `Async`, synthesize a future result, or introduce
-a suspension boundary from that modifier.
+The 2026-12-06 execution in §6.5 updates the October source baseline for
+this section. These rules describe native Madaros on Linux x86-64. Portable
+scheduling, memory visibility and resource ownership remain open in ASYNC-014.
 
-`Parser.parse_async_like_block_expr` accepts `async { ... }` and
-`spawn { ... }`, producing `ExprBlock` and retaining the keyword's name as a
-marker. A missing opening brace sets parser error state. These are the
-accepted block-shaped forms; a token alone does not start a task.
+**`ASYNC-001` — `source-observed`.** The modular parser turns an
+`async { body }` expression into a zero-argument closure.
+`Parser.parse_fn_item` translates an `async fn` into a function that
+returns such a closure, retaining the declared result and effects for its
+body. Calling the async function constructs the closure. Awaiting it calls
+the body in the awaiting process. A counter probe recorded zero updates at
+construction, one at the first await and another at the second.
 
-**`ASYNC-002` — `source-observed`.** The ordinary modular block checker and
-`Lowerer.lower_block_expr_ref` process these marked nodes as blocks; the
-lowering function uses `e.block` and ignores the async/spawn name. No task
-allocation, worker creation, result-handle construction, or suspension is
-introduced at that dispatch. In a containing function that is called, this
-route executes the block in ordinary evaluation order.
+**`ASYNC-002` — `target-contract`.** The parser retains the `spawn`
+marker on a block. The checker requires the `Async` effect and a supported
+result, and the Linux lowerer creates a result pipe and forks. The child
+executes the block in its own function, so an explicit return exits the
+worker body. It writes one eight-byte result and exits. The parent obtains
+a handle holding the child's PID and the read end of the pipe. Worker-side
+PID/TID reads and copy-on-write capture tests passed. Changes to captured
+ordinary memory in the worker stayed private to the child. The checked result
+surface includes integers up to 64 bits and unit. Linux worker lowering
+rejects other targets.
 
-This is semantic degradation relative to the usual meaning of spawn, not an
-approved concurrency specification. A value-only fixture such as
-`let handle = spawn { 10 }; handle.await` is insufficient to distinguish
-inline block evaluation from a genuine concurrent mechanism. A target
-contract must either supply its mechanism or visibly refuse unsupported
-syntax; changing only the annotation cannot supply the missing lowering.
+**`ASYNC-003` — `source-observed`.** The parser accepts `.await` through
+field syntax. The checker and lowerer dispatch on the receiver. Awaiting
+a worker blocks on its PID, while awaiting a zero-argument closure calls
+it. A second await on a successfully joined worker reads its cached result.
+Channel operations and sleep return completed values whose await extracts
+the result. These paths do not require a poll loop.
 
-**`ASYNC-003` — `source-observed`.**
-`Parser.parse_dot_expr_box` parses `.await` through the generic dot/field
-surface when no call parentheses follow it. There is no distinct await AST
-variant in this path, and the ordinary field checker does not provide a
-future-poll protocol for it. A later unknown-field or type failure is not an
-explicitly designed “await unsupported” diagnostic. An actual field named
-`await`, if accepted contextually, would also not prove suspension semantics.
-
-### 6.2 Disconnected state-machine and scheduler code
+### 6.2 Separate state-machine and scheduler implementations
 
 **`ASYNC-004` — `source-observed`.**
-`self-hosted/ir/async_lower.sio` contains an async state-machine experiment
-with `AsyncLowerCtx`, `AsyncStateMachine`, capture/live-variable records, and
-`ASYNC_AWAIT_SENTINEL`. Its `async_lower_module` scans IR for the sentinel and
-returns a context containing machines. The inspected `self-hosted` call sites
-outside its definition are its own tests; no production caller or normal
-parser-to-sentinel producer was identified. It does not supply the missing
-`ASYNC-001` through `ASYNC-003` integration by existing on disk.
+`self-hosted/ir/async_lower.sio::async_lower_module` scans IR for
+`ASYNC_AWAIT_SENTINEL` and builds state-machine records. The production
+worker path in §6.1 lowers directly to native calls. The focused Linux
+execution did not exercise the state-machine module's internal tests.
 
 **`ASYNC-005` — `source-observed`.**
-`self-hosted/vm/green_threads.sio` implements a distinct bounded scheduler
-model with thread, ready-queue, stack, and channel records and functions
-prefixed `gth_`. No production `use vm::green_threads` importer was found in
-the inspected tree. Its internal `gth_run_tests` is not evidence that native
-`spawn` selects this scheduler. It must be evaluated as its own module,
-including the capacity and scheduling behavior it actually implements.
+`self-hosted/vm/green_threads.sio` defines a bounded scheduler with
+ready-queue, stack and channel records. Native Madaros spawn uses Linux
+`fork`. The VM scheduler's capacity and scheduling policy require separate
+validation.
 
-### 6.3 Legacy Linux x86-64 execution surface
+### 6.3 Linux x86-64 engine profiles
 
-The following rules describe code emission in the x86 path of
-`self-hosted/compiler/lean_single.sio`. They do not claim successful execution
-of a current artifact, portability to a64 or Darwin, or equivalence with the
-default modular engine. The emitted Linux syscall numbers and x86 bytes are
-the evidence for their target scope.
+**`ASYNC-006` — `target-contract`.** In the legacy
+`lean_single.sio::compile_primary` emitter, an async block evaluates its
+body immediately. `compile_postfix_tail` preserves an ordinary non-task
+value on await. The Madaros closure evaluation described in ASYNC-001 is a
+different engine profile.
 
-**`ASYNC-006` — `target-contract`.** In the legacy x86
-`compile_primary` path, `async { body }` eagerly compiles and evaluates the
-body and returns its last value. In `compile_postfix_tail`, `.await` on a
-non-task value is an identity operation. This is neither lazy future
-construction nor cooperative polling. The `Async` annotation is not the
-switch that creates this behavior; recognition of the syntax is.
+**`ASYNC-007` — `target-contract`.** Both Linux x86-64 engines implement
+process-backed spawn. The legacy emitter forks and uses a shared anonymous
+mapping for the result word and a stack-resident descriptor. Madaros uses
+a pipe and an allocated handle. The legacy engine also passed the spawn,
+worker-identity and copy-on-write fixtures in a separate three-case run.
 
-**`ASYNC-007` — `target-contract`.** Legacy x86 `spawn { body }` emits a
-Linux `mmap` for a 4096-byte shared anonymous result slot and then syscall 57,
-`fork`. In the child path it executes the body, stores one machine word to
-the mapped result slot, and exits through syscall 60. The parent returns a
-stack-resident descriptor containing the child PID and the mapped-slot
-pointer, represented internally by `EXPR_TY = 100`.
+**`ASYNC-008` — `target-contract`.** On Madaros the first worker await
+uses `wait4`, checks the returned PID and child status, reads exactly one
+word and closes the result descriptor. `join(a, b)` awaits both handles in
+argument order and returns their results as a pair. The repeated-await
+probe recovered the cached result. A child exiting with status 19 caused
+the awaiting program to exit 125. The legacy emitter waits and reads its
+mapped slot. Its source supplies no corresponding checked failure or cache
+contract.
 
-This is process creation with a shared result mapping. It is not the
-shared-address-space clone-thread mechanism described by some test comments.
-Ordinary local mutations in the child do not thereby become visible in the
-parent's private memory. Aggregate and floating-point results, descriptor
-escape beyond the producing frame, failure of `mmap`/`fork`, and cleanup are
-not made safe by the existence of a one-word result slot. The displayed
-emission path does not implement a checked error return or reclamation
-protocol for those resources.
+Discarding a Madaros handle supplies no automatic wait or close. A probe
+discarded the handle, then successfully reaped the child via a direct
+`wait4`. A long-lived parent can accumulate terminated children and open
+result descriptors this way. Detachment, cancellation and reclamation on
+discard remain language-design decisions.
 
-**`ASYNC-008` — `target-contract`.** Legacy x86 `.await` on internal task
-type 100 emits syscall 61, `wait4`, for the stored PID, then reads one word
-from the shared result pointer and reports an integer result. `join(h1, h2)`
-performs two such waits in sequence and constructs a two-word tuple. The
-workers may already run concurrently; the waits themselves are blocking and
-ordered. This is not a poll-based future protocol.
+**`ASYNC-009` — `target-contract`.** Madaros `channel::<T>()` creates
+a blocking Linux pipe and returns distinct send and receive endpoints.
+Its checker accepts integer payloads through 64 bits. Each transfer uses
+eight bytes. The lowering retries interrupted reads and writes and checks
+the transferred byte count. Separate controls rejected an aggregate
+payload, a mismatched value and a method on the wrong endpoint. The
+legacy emitter skips the generic argument and also transfers words through
+a pipe. Channel close ownership, automatic endpoint reclamation and a
+public EOF/error result remain open.
 
-The path does not specify error/result distinction for a failed wait, a
-crashed worker, repeated await, cancellation, or a descriptor used after its
-stack frame has ended. “Await can be written on a scalar” on this legacy path
-means identity fallback, not a proof that all scalar types implement an
-awaitable interface. These limitations are not promoted to permanent
-language semantics.
-
-**`ASYNC-009` — `target-contract`.** Legacy x86
-`channel::<T>()` emits syscall 293, `pipe2`, with close-on-exec and returns a
-pair of file descriptors. It syntactically skips the generic argument rather
-than establishing a typed serialization layout for `T`. The built-in
-`.send(value)` and `.recv()` paths recognize integer receivers and emit
-blocking eight-byte `write`/`read` operations. Receive reads a word from its
-stack buffer; `.await` on that returned ordinary value then falls through to
-the identity behavior.
-
-Thus this surface is an integer-word pipe interface, not a generic,
-nonblocking future channel. It does not provide a checked short-read,
-short-write, EOF, closed-end, interrupted-call, or descriptor-ownership result
-protocol in the shown emission. Acceptance of `channel::<i32>()` is not
-evidence of a four-byte payload ABI. An arbitrary integer receiver matching
-the builtin shape is not a statically distinct `Sender<T>` or `Receiver<T>`.
-
-**`ASYNC-010` — `target-contract`.** Legacy x86 `sleep(milliseconds)` emits
-a Linux `nanosleep` timespec and syscall 35. It blocks the executing process;
-it does not register a timer with a cooperative executor. This path neither
-validates negative durations as a language error nor implements a documented
-interruption/retry protocol. These boundary cases need target witnesses and
-an API decision before a portable timing contract is claimed.
+**`ASYNC-010` — `target-contract`.** Both Linux emitters use blocking
+`nanosleep` for millisecond durations. Madaros supplies the remaining
+duration on retry after interruption. The sleep fixture passed. Portable
+timer ordering, precision, cancellation and fairness remain unspecified.
 
 ### 6.4 Ordinary concurrency libraries
 
 **`ASYNC-011` — `library-contract`.**
-`stdlib/async/future.sio` defines `PollResult` and constructors/accessors for
-pending and ready values. `stdlib/async/executor.sio::Executor` stores up to
-256 task IDs, status values, and results. `Executor.spawn` records an ID and
-returns silently when full; `complete_task` updates a status/result and
-increments the completed count for an in-range index. These functions do not
-call task code or run a scheduling loop. Repeated completion is not guarded
-against counting the same slot again.
-
-Similarly, `stdlib/thread/spawn.sio::ThreadHandle.join` sets a status and
-returns the stored result; it does not invoke an operating-system join.
-These are record/state APIs, not an automatically installed runtime for
-`async fn`, `.await`, or `spawn { ... }`. The existing executor and future
-E2E fixtures need execution and interpretation at this library scope.
+`stdlib/async/future.sio` defines pending and ready poll results.
+`stdlib/async/executor.sio::Executor` keeps up to 256 task IDs with status
+and result fields. Its spawn operation registers an ID, and completion
+updates the record. Registration returns silently at capacity, and repeated
+completion can count the same slot twice. The ordinary library
+`stdlib/thread/spawn.sio::ThreadHandle.join` updates status and returns
+the stored result. The executor and future E2E fixtures passed on the
+rebuilt Madaros artifact. Scheduling or dispatch of native worker bodies
+is outside these APIs.
 
 **`ASYNC-012` — `library-contract`.**
-`stdlib/sync/channel.sio::IntChannel` is a 1024-word ring API.
-Its send operation returns false when full or closed; receive returns zero
-when empty, which is indistinguishable from a stored zero without another
-state check. Closing prevents further send and does not itself erase queued
-values. Its ordinary field accesses do not supply atomic synchronization
-or a cross-thread memory model. Its capacity constant is separate from
-the pipe interface in `ASYNC-009`.
+`stdlib/sync/channel.sio::IntChannel` is a 1024-word ring. Sending returns
+false when full or closed, receiving from an empty ring returns zero, and
+closing leaves queued values available. The library channel E2E fixture
+passed. Cross-thread atomicity and ordering remain outside this evidence.
 
-### 6.5 Claims that the fixtures do not establish
+### 6.5 Executed witnesses and scope
 
-**`ASYNC-013` — `source-observed`.**
-The comment in `tests/run-pass/async_spawn_syscall_pid.sio` describes a
-shared PID. The worker reads only its TID. Both PID reads occur in the
-parent. A process child and a thread can therefore satisfy the assertion.
-A separate worker-side PID measurement is needed to distinguish them.
+**`ASYNC-013` — `target-contract`.** Foundry run
+`sounio-20261206T132909Z-9e400e` rebuilt the native Linux x86-64 Madaros
+ELF with SHA-256
+`27b43c9642eb6d257e3ecedc0b24081db3991d2284d1b9f9619a0027d8376a1b`.
+The canonical `scripts/run_sio_test_suite.sh` harness ran all eleven
+`tests/run-pass/async_*.sio` fixtures with this ELF. Eleven passed, with
+zero failures or skips. Three separate library fixtures on the same ELF
+also passed, as recorded in §6.4.
 
-The value assertions in `async_basic.sio`, `async_spawn.sio`, and
-`async_join.sio` are useful arithmetic/result witnesses, but cannot alone
-establish a lazy future, scheduler, thread identity, or concurrent execution.
-`async_stress_nested.sio`, `async_stress_slot_size.sio`,
-`async_stress_cow.sio`, and `async_stress_channel.sio` exercise additional
-resource and memory hypotheses; each needs engine, target, artifact identity,
-timeout, exit status, and stdout evidence before being used as a claim.
+The worker-identity fixture compares PID and TID read inside the child
+against the parent's own readings. The copy-on-write fixture verifies
+both the parent's original value and the child's returned mutation. The
+remaining fixtures cover async blocks and functions, multiple workers,
+nested awaits, integer boundary values, join, channels and sleep.
+This validation covers Linux x86-64. Shared-memory thread semantics,
+general result serialization and portable future behavior remain open.
 
 ## 7. Decisions still required
 
@@ -886,14 +842,14 @@ builds remain unrun in this investigation.
 | Inference modes | `self-hosted/check/check.sio`: `checker_check_closure_expr_inplace`, `checker_effect_inference_enabled` | `tests/run-pass/closure_effect_infer_auto.sio`; `tests/known_failures/effect_inference_transitive_chain.sio`; `tests/known_failures/effect_inference_pub_boundary.sio` | Closure publication and experimental named write-back need distinct runs, environment recording, and traces. |
 | Host mutation | `self-hosted/check/check.sio`: `checker_place_excl_ref_root`, `checker_check_assign_stmt_inplace` | `tests/run-pass/excl_ref_store_still_allowed_issue_888.sio`; `tests/compile-fail/effect_mut_generated_at_excl_ref_store.sio`; `tests/compile-fail/gpu_exclusive_ref_write_requires_mut_host.sio` | Default host store refusal and explicitly permitted exclusive writes; not a guarantee for local variables, slices, all aliases, or every assignment route. |
 | Kernel boundary | `self-hosted/check/check.sio`: `checker_collect_fn_def_inplace` | `tests/run-pass/kernel_fn_gpu_effect.sio`; `tests/compile-fail/kernel_io_effect.sio`; `tests/compile-fail/kernel_mut_effect.sio` | Annotation restriction/injection; not device execution. |
-| Observation | `self-hosted/check/check.sio`: `checker_unobserved_cast_allowed`, `checker_report_unobserved_print_inplace`; `self-hosted/check/compat.sio`: `types_compatible` | `tests/compile-fail/observe_io_boundary.sio`; `tests/compile-fail/observe_assign_boundary.sio`; `tests/compile-fail/observe_return_boundary.sio`; `tests/run-pass/observe_with_effect.sio` | Negative boundaries and older positive intentions; current i64-carrier and no-implicit-unwrapping changes require reconciliation. |
+| Observation | `self-hosted/check/check.sio`: `checker_unobserved_cast_allowed`, `checker_report_unobserved_print_inplace`; `self-hosted/check/compat.sio`: `types_compatible` | `tests/compile-fail/observe_io_boundary.sio`; `tests/compile-fail/observe_assign_boundary.sio`; `tests/compile-fail/observe_return_boundary.sio`; `tests/run-pass/observe_with_effect.sio` | Linux x86-64 controls exercise f64 comparisons, bindings, arguments and returns under Observe and rejection at boundaries lacking it. |
 | User declarations | `self-hosted/parser/items.sio`: `parse_effect_item`; `self-hosted/check/check.sio`: `checker_collect_item_inplace`, `collect_item_effect`, `collect_effect_op_defs` | `tests/frontend/effect_user_defined_basic.sio`; `tests/run-pass/effect_handler_basic.sio`; `tests/compile-fail/effects_unhandled.sio` | Parsing versus skipped active collection; held names can invalidate the apparent test mechanism. |
 | Native handler construct | `self-hosted/parser/exprs.sio`: `parse_handle_expr`; `self-hosted/check/check.sio`: `check_handle_expr`; `self-hosted/ir/lower.sio`: `lower_expr_non_binary_ref` | `tests/audit/handle_control.sio`; `tests/audit/handle_io.sio`; `tests/audit/handle_unknown_effect.sio`; `tests/run-pass/handler_discharge.sio` | Compare real versus invented names and unsupported lowering; historic silent-erasure result is not rerun. |
 | Misnamed handler coverage | `self-hosted/check/effects_row.sio`: `check_handler_coverage` has no consumer | `tests/compile-fail/effect_handler_missing_arm.sio`; `tests/compile-fail/effect_resume_wrong_type.sio`; `tests/ui/effects/continuation_basic.sio` | These fixtures contain no matching arm/resume/continuation semantics. Refusal or success alone is not the claimed test. |
 | Sandbox handler model | `stdlib/compiler/effects/sandbox.sio`: `effect_vm_perform`, `effect_vm_install_handler` | `tests/run-pass/effects_sandbox_handlers.sio`; `tests/run-pass/effects_sandbox_integration.sio` | Explicit VM API behavior including denial; no native syntax integration. |
 | Formal masking | `formal/lean4/SounioEffects.lean`: `EffectRow`, `mask`, `Effectful`, `handle`; `formal/lean4/SounioNonUnitaryNWA.lean`: `discharge_interaction` | `scripts/ci/effects_handler_interaction_lean_gate.sh` | Gate requests Lean builds for mathematical models; no runtime refinement claim or fresh proof result. |
-| Modular async parsing/lowering | `self-hosted/parser/items.sio`: `parse_item`; `self-hosted/parser/exprs.sio`: `parse_async_like_block_expr`, `parse_dot_expr_box`; `self-hosted/ir/lower.sio`: `lower_block_expr_ref` | `tests/run-pass/async_basic.sio`; `tests/run-pass/async_spawn.sio` | Accepted shapes can lose async meaning. Need side-effect/order/identity witnesses, not just values. |
-| Legacy processes | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_join.sio`; `tests/run-pass/async_stress_nested.sio`; `tests/run-pass/async_stress_cow.sio`; `tests/run-pass/async_spawn_syscall_pid.sio` | Source emits fork/wait; the fixture verifies a distinct worker TID. |
+| Modular async parsing/lowering | `self-hosted/parser/items.sio`: `parse_item`; `self-hosted/parser/exprs.sio`: `parse_async_like_block_expr`, `parse_dot_expr_box`; `self-hosted/ir/lower.sio`: `lower_block_expr_ref` | `tests/run-pass/async_basic.sio`; `tests/run-pass/async_spawn.sio` | Linux x86-64 PID, address-space isolation, delayed evaluation and wait controls are described in §6. Other target contracts remain open. |
+| Legacy processes | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_join.sio`; `tests/run-pass/async_stress_nested.sio`; `tests/run-pass/async_stress_cow.sio`; `tests/run-pass/async_spawn_syscall_pid.sio` | Source emits fork/wait; the fixture reads both identifiers inside the worker. |
 | Legacy pipe/timer | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_channels.sio`; `tests/run-pass/async_stress_channel.sio`; `tests/run-pass/async_sleep.sio` | Target-specific blocking operations; typed payload and system-error boundaries remain uncovered. |
 | Ordinary library state | `stdlib/async/executor.sio`: `Executor`; `stdlib/async/future.sio`: `PollResult`; `stdlib/sync/channel.sio`: `IntChannel` | `tests/stdlib/async/test_executor_e2e.sio`; `tests/stdlib/async/test_future_e2e.sio`; `tests/stdlib/sync/test_channel_e2e.sio` | Library record/ring behavior; no automatic scheduler, atomicity, or native keyword connection. |
 
