@@ -1,0 +1,242 @@
+//! tests/crypto/c2_slh_dsa_driver.sio — Binary stream test harness for SLH-DSA-SHA2-128s verification
+//!
+//! Reads binary test records from stdin via syscall6(0, ...) into module-global fixed buffers
+//! (never through string / as_bytes(), so NUL bytes in messages/contexts/signatures are preserved).
+//! Verification only (signatures_created=0).
+
+use crypto::slh_dsa_sha2_128s::{
+    slh_reset_compress_count, slh_get_compress_count,
+    slh_verify, slh_verify_internal,
+}
+
+let SYS_READ: i64 = 0
+let SYS_CLOCK_GETTIME: i64 = 228
+let CLOCK_MONOTONIC: i64 = 1
+
+var IO_BUF: [u8; 65536] = [0; 65536]
+var IO_POS: i64 = 0
+var IO_LEN: i64 = 0
+
+var HDR_BUF: [u8; 32] = [0; 32]
+var INPUT_BUF: [u8; 80000] = [0; 80000]
+var TS_BYTES: [u8; 16] = [0; 16]
+var BASE_SEC: i64 = -1
+var FLIP_LIST: [i64; 128] = [0; 128]
+
+fn read_le64_from_ts(off: i64) -> i64 with Panic {
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        let b = (TS_BYTES[(off + i) as usize] as i64) & 255
+        v = v | (b << ((i * 8) as u8))
+        i = i + 1
+    }
+    return v
+}
+
+fn mono_ns() -> i64 with IO, Mut, Panic {
+    let rc = syscall6(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &!TS_BYTES, 0, 0, 0, 0)
+    if rc != 0 { return 0 }
+    let sec = read_le64_from_ts(0)
+    let nsec = read_le64_from_ts(8)
+    if BASE_SEC < 0 {
+        BASE_SEC = sec
+    }
+    return (sec - BASE_SEC) * 1000000000 + nsec
+}
+
+fn fill_io() -> i64 with IO, Mut {
+    let n = syscall6(SYS_READ, 0, &!IO_BUF, 65536, 0, 0, 0)
+    if n <= 0 {
+        IO_POS = 0
+        IO_LEN = 0
+        return n
+    }
+    IO_POS = 0
+    IO_LEN = n
+    return n
+}
+
+fn read_exact_hdr(nbytes: i64) -> bool with IO, Mut, Panic {
+    var got: i64 = 0
+    while got < nbytes {
+        if IO_POS >= IO_LEN {
+            let r = fill_io()
+            if r <= 0 { return false }
+        }
+        let avail = IO_LEN - IO_POS
+        let need = nbytes - got
+        let take = if avail < need { avail } else { need }
+        var i: i64 = 0
+        while i < take {
+            HDR_BUF[(got + i) as usize] = IO_BUF[(IO_POS + i) as usize]
+            i = i + 1
+        }
+        IO_POS = IO_POS + take
+        got = got + take
+    }
+    return true
+}
+
+fn read_exact_input(dst_off: i64, nbytes: i64) -> bool with IO, Mut, Panic {
+    var got: i64 = 0
+    while got < nbytes {
+        if IO_POS >= IO_LEN {
+            let r = fill_io()
+            if r <= 0 { return false }
+        }
+        let avail = IO_LEN - IO_POS
+        let need = nbytes - got
+        let take = if avail < need { avail } else { need }
+        var i: i64 = 0
+        while i < take {
+            INPUT_BUF[(dst_off + got + i) as usize] = IO_BUF[(IO_POS + i) as usize]
+            i = i + 1
+        }
+        IO_POS = IO_POS + take
+        got = got + take
+    }
+    return true
+}
+
+fn hdr_u32(off: i64) -> i64 with Panic {
+    let b0 = (HDR_BUF[off as usize] as i64) & 255
+    let b1 = (HDR_BUF[(off + 1) as usize] as i64) & 255
+    let b2 = (HDR_BUF[(off + 2) as usize] as i64) & 255
+    let b3 = (HDR_BUF[(off + 3) as usize] as i64) & 255
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_u32_stream() -> i64 with IO, Mut, Panic {
+    if !read_exact_hdr(4) { return -1 }
+    return hdr_u32(0)
+}
+
+fn flip_input_bit(bit_idx: i64) with Mut, Panic {
+    let byte_off = bit_idx >> 3
+    let bit_pos = bit_idx & 7
+    let v = (INPUT_BUF[byte_off as usize] as i64) & 255
+    INPUT_BUF[byte_off as usize] = (v ^ (1 << (bit_pos as u8))) as u8
+}
+
+fn emit_tsv_row(tag: string, case_id: i64, op: i64, c3: i64, c4: i64, c5: i64, c6: i64) with IO {
+    print(tag)
+    print("\t"); print_int(case_id)
+    print("\t"); print_int(op)
+    print("\t"); print_int(c3)
+    print("\t"); print_int(c4)
+    print("\t"); print_int(c5)
+    print("\t"); print_int(c6)
+    println("")
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    while true {
+        if !read_exact_hdr(32) {
+            return 2
+        }
+        let op = hdr_u32(0)
+        if op == 0 {
+            return 0
+        }
+        let case_id = hdr_u32(4)
+        let pk_len = hdr_u32(8)
+        let sig_len = hdr_u32(12)
+        let ctx_len = hdr_u32(16)
+        let msg_len = hdr_u32(20)
+        let aux0 = hdr_u32(24)
+        let aux1 = hdr_u32(28)
+
+        let total_len = sig_len + pk_len + msg_len + ctx_len
+        if total_len < 0 || total_len > 80000 {
+            return 3
+        }
+
+        // Layout in INPUT_BUF: [SIG | PK | MSG | CTX]
+        let sig_off: i64 = 0
+        let pk_off: i64 = sig_len
+        let msg_off: i64 = sig_len + pk_len
+        let ctx_off: i64 = msg_off + msg_len
+
+        if !read_exact_input(0, total_len) {
+            return 4
+        }
+
+        if op == 1 || op == 2 {
+            slh_reset_compress_count()
+            let t0 = mono_ns()
+            let ok = if op == 1 {
+                slh_verify(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, ctx_off, ctx_len, pk_off, pk_len)
+            } else {
+                slh_verify_internal(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, pk_off, pk_len)
+            }
+            let dt = mono_ns() - t0
+            let cc = slh_get_compress_count()
+            let verdict = if ok { 1 } else { 0 }
+            emit_tsv_row("SINGLE", case_id, op, verdict, aux0, cc, dt)
+        } else if op == 3 || op == 4 {
+            let max_bits = (sig_len + pk_len + msg_len) * 8
+            if aux0 < 0 || aux1 < aux0 || aux1 > max_bits {
+                return 5
+            }
+            var tested: i64 = 0
+            var accepted: i64 = 0
+            slh_reset_compress_count()
+            let t0 = mono_ns()
+            var b: i64 = aux0
+            while b < aux1 {
+                flip_input_bit(b)
+                let ok = if op == 3 {
+                    slh_verify(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, ctx_off, ctx_len, pk_off, pk_len)
+                } else {
+                    slh_verify_internal(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, pk_off, pk_len)
+                }
+                flip_input_bit(b)
+                if ok { accepted = accepted + 1 }
+                tested = tested + 1
+                b = b + 1
+            }
+            let dt = mono_ns() - t0
+            let cc = slh_get_compress_count()
+            emit_tsv_row("SWEEP", case_id, op, tested, accepted, cc, dt)
+        } else if op == 5 || op == 6 {
+            if aux0 < 0 || aux0 > 128 {
+                return 6
+            }
+            let max_bits = (sig_len + pk_len + msg_len) * 8
+            var fi: i64 = 0
+            while fi < aux0 {
+                let bit_idx = read_u32_stream()
+                if bit_idx < 0 || bit_idx >= max_bits {
+                    return 7
+                }
+                FLIP_LIST[fi as usize] = bit_idx
+                fi = fi + 1
+            }
+            var tested: i64 = 0
+            var accepted: i64 = 0
+            slh_reset_compress_count()
+            let t0 = mono_ns()
+            fi = 0
+            while fi < aux0 {
+                let bit_idx = FLIP_LIST[fi as usize]
+                flip_input_bit(bit_idx)
+                let ok = if op == 5 {
+                    slh_verify(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, ctx_off, ctx_len, pk_off, pk_len)
+                } else {
+                    slh_verify_internal(&INPUT_BUF, msg_off, msg_len, sig_off, sig_len, pk_off, pk_len)
+                }
+                flip_input_bit(bit_idx)
+                if ok { accepted = accepted + 1 }
+                tested = tested + 1
+                fi = fi + 1
+            }
+            let dt = mono_ns() - t0
+            let cc = slh_get_compress_count()
+            emit_tsv_row("FLIPLIST", case_id, op, tested, accepted, cc, dt)
+        } else {
+            return 8
+        }
+    }
+    return 0
+}
