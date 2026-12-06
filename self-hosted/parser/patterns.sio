@@ -6,6 +6,13 @@ use parser::ast::*
 use lexer::token::*
 use parser::parser::{parser_peek, parser_at_eof, pt_read_kind, parser_peek_ahead, parser_advance}
 
+fn pat_string_list_append(a: StringList, b: StringList) -> StringList with Mut, Alloc {
+    match a.tail {
+        None => StringList { head_buf: a.head_buf, head_len: a.head_len, tail: Some(Box::new(b)) },
+        Some(rest) => StringList { head_buf: a.head_buf, head_len: a.head_len, tail: Some(Box::new(pat_string_list_append(*rest, b))) },
+    }
+}
+
 fn empty_pattern(span: Span) -> Pattern {
     Pattern {
         kind: PatternKind::PatWildcard,
@@ -277,8 +284,26 @@ impl Parser {
         // Check for :: => enum variant path
         if parser_peek_ahead(self, 1) == TokenKind::ColonColon {
             let pair = self.parse_type_path()
-            let p1 = pair.0
-            let path = pair.1
+            var p1 = pair.0
+            var path = pair.1
+
+            // Optional type-position turbofish in pattern: `E::<T>::Variant(...)`
+            if parser_peek(p1) == TokenKind::ColonColon && parser_peek_ahead(p1, 1) == TokenKind::Lt {
+                p1 = p1.advance()  // skip ::
+                let ta_pair = p1.parse_type_args()
+                p1 = ta_pair.0
+                if parser_peek(p1) == TokenKind::ColonColon {
+                    let after_k = parser_peek_ahead(p1, 1)
+                    if after_k == TokenKind::Ident || tk_is_keyword(after_k) {
+                        p1 = p1.advance()  // skip ::
+                        let rest_pair = p1.parse_type_path()
+                        p1 = rest_pair.0
+                        let rest = rest_pair.1
+                        let joined = pat_string_list_append(path.segments, rest.segments)
+                        path = AstPath { segments: joined, seg_count: path.seg_count + rest.seg_count }
+                    }
+                }
+            }
 
             if p1.peek() == TokenKind::LParen {
                 // Enum variant with sub-patterns: Some(x), Ok(v)

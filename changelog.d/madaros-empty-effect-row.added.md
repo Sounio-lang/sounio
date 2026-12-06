@@ -1,0 +1,1 @@
+Function types now accept `with ()` as the explicit empty effect row (ADR-020 D-15), e.g. `fn apply(f: fn(f64) -> f64 with (), x: f64) -> f64`. Pure callees satisfy `with ()`, effectful callees continue to be rejected with `E009`, nonempty `with ...` clauses and omitted rows behave as before, and malformed parenthesised effect rows are rejected at parse time.

@@ -4025,15 +4025,19 @@ fn lower_record_option_box_return(name: Name, rt: &Option<Box<TypeExpr>>) with M
     match *rt {
         Some(ty2) => {
             scalar_kind = lower_result_payload_kinds(&(*ty2))
-            if inner_id <= 0 && (*ty2).kind == TypeExprKind::TypeNamed && ir_name_eq(ir_path_first_name((*ty2).path), make_name("Option")) {
-                scalar_kind = lower_type_expr_option_payload_kind(&(*ty2))
-                match (*ty2).type_args {
-                    Some(args) => {
-                        if (*args).head.kind == TypeExprKind::TypeNamed {
-                            payload_name_id = ir_intern_name(ir_path_first_name((*args).head.path))
+            if scalar_kind == 0 && inner_id <= 0 && (*ty2).kind == TypeExprKind::TypeNamed {
+                if ir_name_eq(ir_path_first_name((*ty2).path), make_name("Option")) {
+                    scalar_kind = lower_type_expr_option_payload_kind(&(*ty2))
+                    match (*ty2).type_args {
+                        Some(args) => {
+                            if (*args).head.kind == TypeExprKind::TypeNamed {
+                                payload_name_id = ir_intern_name(ir_path_first_name((*args).head.path))
+                            }
                         }
+                        None => {}
                     }
-                    None => {}
+                } else if lower_pe_enum_tp_hash(tg_path_last_name(&(*ty2).path)) != 0 {
+                    scalar_kind = lower_type_expr_option_payload_kind(&(*ty2))
                 }
             }
         }
@@ -6495,6 +6499,7 @@ fn lowerer_preseed_dep_items_into_acc_mut(
                     let enum_def_opt_ref: &Option<Box<EnumDef>> = &head.enum_def
                     match *enum_def_opt_ref {
                         Some(ed) => {
+                            lower_pe_note_type_params(name, &(*ed).type_params)
                             lowerer_register_enum_variants_mut(lo, name, &(*ed).variants, 0)
                         }
                         _ => {}
@@ -7224,6 +7229,80 @@ var LOWER_PE_FIELD_COUNT: [i64; 2048] = [0; 2048]
 var LOWER_PE_DISC: [i64; 2048] = [0; 2048]
 var LOWER_PE_MAXF: [i64; 2048] = [0; 2048]
 var LOWER_PE_OVERFLOWED: bool = false
+var LOWER_PE_GEN_COUNT: i64 = 0
+var LOWER_PE_GEN_ENUM_HASH: [i64; 256] = [0; 256]
+var LOWER_PE_GEN_TP_HASH: [i64; 256] = [0; 256]
+var LOWER_MATCH_SCRUT_PE_OPK: i64 = 0
+
+fn lower_pe_note_type_params(enum_name: Name, type_params: &Option<Box<TypeParamDefList>>) with Mut, Panic, Div {
+    var tp_name = ir_empty_name()
+    var count: i64 = 0
+    match *type_params {
+        Some(tp) => {
+            tp_name = (*tp).head.name
+            count = 1
+            match (*tp).tail {
+                Some(_) => { count = 2 }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if count != 1 || tp_name.len <= 0 {
+        return
+    }
+    let eh = ast_name_hash(enum_name)
+    let th = ast_name_hash(tp_name)
+    var i: i64 = 0
+    while i < LOWER_PE_GEN_COUNT {
+        if LOWER_PE_GEN_ENUM_HASH[i as usize] == eh {
+            LOWER_PE_GEN_TP_HASH[i as usize] = th
+            return
+        }
+        i = i + 1
+    }
+    if LOWER_PE_GEN_COUNT < 256 {
+        let idx = LOWER_PE_GEN_COUNT
+        LOWER_PE_GEN_COUNT = idx + 1
+        LOWER_PE_GEN_ENUM_HASH[idx as usize] = eh
+        LOWER_PE_GEN_TP_HASH[idx as usize] = th
+    }
+}
+
+fn lower_pe_enum_tp_hash_by_hash(eh: i64) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < LOWER_PE_GEN_COUNT {
+        if LOWER_PE_GEN_ENUM_HASH[i as usize] == eh {
+            return LOWER_PE_GEN_TP_HASH[i as usize]
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn lower_pe_enum_tp_hash(enum_name: Name) -> i64 with Mut, Panic, Div {
+    if enum_name.len <= 0 { return 0 }
+    lower_pe_enum_tp_hash_by_hash(ast_name_hash(enum_name))
+}
+
+fn lower_pe_slot_tp_hash(slot: i64) -> i64 with Mut, Panic, Div {
+    if slot < 0 || slot >= LOWER_PE_COUNT { return 0 }
+    lower_pe_enum_tp_hash_by_hash(LOWER_PE_ENUM_HASH[slot as usize])
+}
+
+fn lower_single_type_arg_scalar_kind(args: &Option<Box<TypeExprList>>) -> i64 with Mut, Panic, Div {
+    match *args {
+        Some(list) => {
+            if lower_type_expr_is_wide_float(&(*list).head) { return 5 }
+            if lower_type_expr_is_f64(&(*list).head) { return 2 }
+            if lower_type_expr_is_integer(&(*list).head) { return 1 }
+            if lower_type_expr_is_bool(&(*list).head) { return 1 }
+            if lower_type_expr_is_string(&(*list).head) { return 3 }
+            0
+        }
+        None => 0,
+    }
+}
 
 fn lower_pe_field_list_count(fields: &Option<Box<FieldDefList>>) -> i64 with Mut, Panic, Div {
     var n: i64 = 0
@@ -7458,6 +7537,7 @@ fn lowerer_preseed_external_struct_items_mut(
                 if head_owned.kind == ItemKind::ItemEnum {
                     match head_owned.enum_def {
                         Some(ed) => {
+                            lower_pe_note_type_params(head_owned.name, &(*ed).type_params)
                             lowerer_register_enum_variants_mut(lo, head_owned.name, &(*ed).variants, 0)
                         }
                         _ => {}
@@ -7655,6 +7735,7 @@ fn lowerer_preseed_external_items_into_acc_mut(
                 if head_owned.kind == ItemKind::ItemEnum {
                     match head_owned.enum_def {
                         Some(ed) => {
+                            lower_pe_note_type_params(head_owned.name, &(*ed).type_params)
                             lowerer_register_enum_variants_mut(lo, head_owned.name, &(*ed).variants, 0)
                         }
                         _ => {}
@@ -8400,6 +8481,7 @@ fn lowerer_preseed_program_metadata_owned_mut(
             } else if item.kind == ItemKind::ItemEnum {
                 let ed = item_enum_def_ptr(item)
                 if ed != (0 as *mut EnumDef) {
+                    lower_pe_note_type_params(item.name, &(*ed).type_params)
                     lowerer_register_enum_variants_mut(lo, item.name, &(*ed).variants, 0)
                 }
             }
@@ -8605,6 +8687,7 @@ fn lowerer_preseed_program_items_mut(
                 } else if ik == ItemKind::ItemEnum {
                     let ed = item_enum_def_ptr(&(*list).head)
                     if ed != (0 as *mut EnumDef) {
+                        lower_pe_note_type_params((*list).head.name, &(*ed).type_params)
                         lowerer_register_enum_variants_mut(lo, (*list).head.name, &(*ed).variants, 0)
                     }
                 } else if ik == ItemKind::ItemImpl {
@@ -9115,6 +9198,8 @@ fn ir_fast_summary_preseed_items_seed_owned(
             } else if kind == ItemKind::ItemEnum {
                 match item.enum_def {
                     Some(ed) => {
+                        lower_payload_enum_note(name, &(*ed).variants)
+                        lower_pe_note_type_params(name, &(*ed).type_params)
                         seed_value.enum_variants = ir_fast_summary_register_enum_variants_owned(seed_value.enum_variants, name, (*ed).variants, 0)
                     }
                     _ => {}
@@ -9244,6 +9329,8 @@ pub fn lower_program_to_ir_summary_flat_owned_with_epistemic_ref(
                 } else if kind == ItemKind::ItemEnum {
                     match item.enum_def {
                         Some(ed) => {
+                            lower_payload_enum_note(name, &(*ed).variants)
+                            lower_pe_note_type_params(name, &(*ed).type_params)
                             enum_variants = ir_fast_summary_register_enum_variants_owned(enum_variants, name, (*ed).variants, 0)
                         }
                         _ => {}
@@ -11982,6 +12069,7 @@ fn lowerer_lower_program_items_mut(
                 } else if kind == ItemKind::ItemEnum {
                     match item.enum_def {
                         Some(ed) => {
+                            lower_pe_note_type_params(name, &(*ed).type_params)
                             lowerer_register_enum_variants_mut(lo, name, &(*ed).variants, 0)
                         }
                         _ => {}
@@ -14077,23 +14165,28 @@ fn lower_result_payload_kinds(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
 }
 
 fn lower_type_expr_option_payload_kind(ty: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*ty).kind == TypeExprKind::TypeReference || (*ty).kind == TypeExprKind::TypeRefMut {
+        match (*ty).inner {
+            Some(inner) => {
+                if (*inner).kind == TypeExprKind::TypeNamed {
+                    let ename = tg_path_last_name(&(*inner).path)
+                    if lower_pe_enum_tp_hash(ename) != 0 {
+                        return lower_single_type_arg_scalar_kind(&(*inner).type_args)
+                    }
+                }
+                return 0
+            }
+            None => return 0,
+        }
+    }
     if (*ty).kind != TypeExprKind::TypeNamed {
         return 0
     }
-    if !ir_name_eq_lit(ir_path_first_name((*ty).path), "Option") {
+    let ename = tg_path_last_name(&(*ty).path)
+    if !ir_name_eq_lit(ir_path_first_name((*ty).path), "Option") && lower_pe_enum_tp_hash(ename) == 0 {
         return 0
     }
-    match (*ty).type_args {
-        Some(list) => {
-            if lower_type_expr_is_wide_float(&(*list).head) { return 5 }
-            if lower_type_expr_is_f64(&(*list).head) { return 2 }
-            if lower_type_expr_is_integer(&(*list).head) { return 1 }
-            if lower_type_expr_is_bool(&(*list).head) { return 1 }
-            if lower_type_expr_is_string(&(*list).head) { return 3 }
-            0
-        }
-        None => 0,
-    }
+    lower_single_type_arg_scalar_kind(&(*ty).type_args)
 }
 
 // #2787: an Option payload that is a user struct is recorded as this base plus
@@ -23850,9 +23943,44 @@ impl Lowerer {
     fn opt_expr_option_payload_kind_ref(self, e_opt: &Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc {
         match *e_opt {
             Some(e) => {
+                if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+                    let inner_k = self.opt_expr_option_payload_kind_ref(&(*e).left)
+                    if inner_k > 0 { return inner_k }
+                }
                 if (*e).kind == ExprKind::ExprIdent {
                     let k = self.lookup_local_opt_payload_kind((*e).name)
                     if k > 0 { return k }
+                }
+                if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count >= 2 {
+                    let slot = lower_pe_slot_for_path((*e).path)
+                    if slot >= 0 && lower_pe_slot_tp_hash(slot) != 0 {
+                        let sk = lower_single_type_arg_scalar_kind(&(*e).type_args)
+                        if sk > 0 { return sk }
+                    }
+                }
+                if (*e).kind == ExprKind::ExprCall {
+                    match (*e).left {
+                        Some(callee_pe) => {
+                            if (*callee_pe).kind == ExprKind::ExprPath && (*callee_pe).path.seg_count >= 2 {
+                                let slot = lower_pe_slot_for_path((*callee_pe).path)
+                                if slot >= 0 && lower_pe_slot_tp_hash(slot) != 0 {
+                                    let sk = lower_single_type_arg_scalar_kind(&(*callee_pe).type_args)
+                                    if sk > 0 { return sk }
+                                    match (*e).args {
+                                        Some(args) => {
+                                            let arg_sk = self.expr_result_scalar_kind_ref(&(*args).head)
+                                            if arg_sk > 0 { return arg_sk }
+                                            if (*args).head.kind == ExprKind::ExprBoolTrue || (*args).head.kind == ExprKind::ExprBoolFalse {
+                                                return 1
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 // `let o = f(..)` with `fn f(..) -> Option<T>`: the declared payload.
                 if (*e).kind == ExprKind::ExprCall || (*e).kind == ExprKind::ExprMethodCall {
@@ -36731,6 +36859,7 @@ impl Lowerer {
                         let enum_def_opt: Option<Box<EnumDef>> = head.enum_def
                         match enum_def_opt {
                             Some(ed) => {
+                                lower_pe_note_type_params(name, &(*ed).type_params)
                                 lowerer_register_enum_variants_mut(&! lo, name, &(*ed).variants, 0)
                             }
                             _ => {}
@@ -36816,6 +36945,7 @@ impl Lowerer {
                         let enum_def_opt: Option<Box<EnumDef>> = head.enum_def
                         match enum_def_opt {
                             Some(ed) => {
+                                lower_pe_note_type_params(name, &(*ed).type_params)
                                 lowerer_register_enum_variants_mut(&! lo, name, &(*ed).variants, 0)
                             }
                             _ => {}
@@ -37072,7 +37202,10 @@ impl Lowerer {
                     } else if kind == ItemKind::ItemEnum {
                         let enum_def_opt: Option<Box<EnumDef>> = head.enum_def
                         match enum_def_opt {
-                            Some(ed) => { lowerer_register_enum_variants_mut(&! lo, name, &(*ed).variants, 0) }
+                            Some(ed) => {
+                                lower_pe_note_type_params(name, &(*ed).type_params)
+                                lowerer_register_enum_variants_mut(&! lo, name, &(*ed).variants, 0)
+                            }
                             _ => {}
                         }
                     } else if kind == ItemKind::ItemImpl {
@@ -37157,7 +37290,10 @@ impl Lowerer {
         } else if k == ItemKind::ItemEnum {
             // Phase 3.1: Register enum variant discriminants
             match item.enum_def {
-                Some(ed) => self.register_enum_variants(name, (*ed).variants, 0),
+                Some(ed) => {
+                    lower_pe_note_type_params(name, &(*ed).type_params)
+                    self.register_enum_variants(name, (*ed).variants, 0)
+                }
                 _ => self,
             }
         } else if k == ItemKind::ItemImpl {
@@ -37204,7 +37340,10 @@ impl Lowerer {
             }
         } else if k == ItemKind::ItemEnum {
             match item.enum_def {
-                Some(ed) => self.register_enum_variants(name, (*ed).variants, 0),
+                Some(ed) => {
+                    lower_pe_note_type_params(name, &(*ed).type_params)
+                    self.register_enum_variants(name, (*ed).variants, 0)
+                }
                 _ => self,
             }
         } else if k == ItemKind::ItemImpl {
@@ -46531,7 +46670,7 @@ impl Lowerer {
                             return lo.lower_pe_refused("a field the variant does not declare")
                         }
                         let fp = lower_pe_field_node(slot, k) as *mut FieldDefList
-                        lo = lo.lower_pe_payload_subpattern(val, val_is_ref, k, &(*pfl).head.pattern, &(*fp).head.ty, l_skip)
+                        lo = lo.lower_pe_slot_payload_subpattern(val, val_is_ref, slot, k, &(*pfl).head.pattern, &(*fp).head.ty, l_skip)
                         if lo.had_error { return lo }
                         fcur = &(*pfl).tail
                     }
@@ -46550,7 +46689,7 @@ impl Lowerer {
                         return lo.lower_pe_refused("more sub-patterns than the variant declares")
                     }
                     let fp = fnode as *mut FieldDefList
-                    lo = lo.lower_pe_payload_subpattern(val, val_is_ref, k, &(*pl).head, &(*fp).head.ty, l_skip)
+                    lo = lo.lower_pe_slot_payload_subpattern(val, val_is_ref, slot, k, &(*pl).head, &(*fp).head.ty, l_skip)
                     if lo.had_error { return lo }
                     k = k + 1
                     cur = &(*pl).tail
@@ -46559,6 +46698,71 @@ impl Lowerer {
             }
         }
         lo
+    }
+
+    fn lower_pe_slot_payload_subpattern(self, cell: i64, cell_is_ref: bool, slot: i64, k: i64, sub: &Pattern, ty: &TypeExpr, l_skip: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        let tp_hash = lower_pe_slot_tp_hash(slot)
+        if tp_hash != 0 && (*ty).kind == TypeExprKind::TypeNamed && ast_name_hash(ir_path_last_name((*ty).path)) == tp_hash {
+            if (*sub).kind == PatternKind::PatWildcard {
+                return self
+            }
+            let k_tp = LOWER_MATCH_SCRUT_PE_OPK
+            if k_tp != 1 && k_tp != 2 && k_tp != 3 {
+                return self.lower_pe_refused("a generic payload field without a concrete scalar type")
+            }
+            let is_float = k_tp == 2
+            let pair_v = self.fresh_reg()
+            var lo = pair_v.0
+            let v = pair_v.1
+            var gi = ir_field_get(v, cell, k + 1, ir_empty_name())
+            if cell_is_ref { gi.label_id = 1 }
+            if is_float { gi.imm_flags = IR_FLOAT_REG_MARKER_FLAG }
+            lo = lo.emit(gi)
+            if is_float {
+                lo = lo.emit(ir_mark_float_reg(v))
+            }
+            if (*sub).kind == PatternKind::PatBinding {
+                if lo.pattern_names_global_const_ref((*sub).name) {
+                    return lo.lower_pe_refused("a module-level constant as a payload sub-pattern")
+                }
+                lo = lo.bind_local((*sub).name, v, (*sub).is_mut)
+                return lo.bind_local_scalar_kind((*sub).name, k_tp)
+            }
+            if (*sub).kind == PatternKind::PatIntLit {
+                if k_tp != 1 {
+                    return lo.lower_pe_refused("an integer literal against a non-integer payload")
+                }
+                let pair_k = lo.fresh_reg()
+                lo = pair_k.0
+                let lit = pair_k.1
+                lo = lo.emit(ir_load_imm(lit, (*sub).int_val))
+                let pair_c = lo.fresh_reg()
+                lo = pair_c.0
+                let cmp = pair_c.1
+                lo = lo.emit(ir_binop(cmp, v, BinaryOp::OpEq, lit))
+                return lo.emit(ir_branch_false(cmp, l_skip))
+            }
+            if (*sub).kind == PatternKind::PatBoolTrue {
+                if k_tp != 1 {
+                    return lo.lower_pe_refused("a bool literal against a non-bool payload")
+                }
+                return lo.emit(ir_branch_false(v, l_skip))
+            }
+            if (*sub).kind == PatternKind::PatBoolFalse {
+                if k_tp != 1 {
+                    return lo.lower_pe_refused("a bool literal against a non-bool payload")
+                }
+                return lo.emit(ir_branch_true(v, l_skip))
+            }
+            if (*sub).kind == PatternKind::PatStringLit {
+                if k_tp != 3 {
+                    return lo.lower_pe_refused("a string literal against a non-string payload")
+                }
+                return lo.lower_string_eq_test(v, (*sub).name, l_skip)
+            }
+            return lo.lower_pe_refused("this generic sub-pattern kind")
+        }
+        self.lower_pe_payload_subpattern(cell, cell_is_ref, k, sub, ty, l_skip)
     }
 
     // KL-20: payload field k of `cell` against sub-pattern `sub` of declared type `ty`.
@@ -51760,11 +51964,14 @@ impl Lowerer {
             None => 0,
         }
         let saved_tuple_float_mask = LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK
+        let saved_scrut_pe_opk = LOWER_MATCH_SCRUT_PE_OPK
         LOWER_MATCH_SCRUT_IS_REF = scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = scrut_tuple_float_mask
+        LOWER_MATCH_SCRUT_PE_OPK = scrut_opk
         lo = lo.lower_match_arms_ref(scrut, res, l_end, &e.arms, payload_layout, scrut_opk)
         LOWER_MATCH_SCRUT_IS_REF = saved_scrut_is_ref
         LOWER_MATCH_SCRUT_TUPLE_FLOAT_MASK = saved_tuple_float_mask
+        LOWER_MATCH_SCRUT_PE_OPK = saved_scrut_pe_opk
         lo = lo.emit(ir_load_imm(res, 0))
         lo = lo.emit(ir_label(l_end))
         if res_is_float {

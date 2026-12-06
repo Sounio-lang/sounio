@@ -24,6 +24,8 @@ const cases = [
   ['bare generic', 'fn k(f: fn(i64)->Result<f64,Error>, x:i64) with Div { }', 1],
   ['bare unit next annotated parameter', 'fn k(f: fn(i64)->(), g: fn(f64)->f64 with Div) { }', 1],
   ['outer effects not owned', 'fn k(f: fn(i64)->()) -> i64 with Mut {0}', 1],
+  ['explicit empty row', 'fn d(f: fn(f64) -> f64 with (), x:f64) -> f64 {0.0}', 0],
+  ['malformed parenthesised row', 'fn d(f: fn(f64) -> f64 with (Div), x:f64) -> f64 {0.0}', 1],
 ];
 for (const [name, source, expected] of cases) {
   assert.equal(bareFunctionTypes(source).length, expected, name);
@@ -50,4 +52,4 @@ try {
 } finally {
   fs.rmSync(directory, { recursive: true });
 }
-console.log('FN_TYPE_EFFECT_SCAN_CONTROLS_PASS: 15 lexical controls + direct/NUL CLI; legacy Unit false-positive reproduced');
+console.log('FN_TYPE_EFFECT_SCAN_CONTROLS_PASS: 17 lexical controls + direct/NUL CLI; legacy Unit false-positive reproduced');
