@@ -745,7 +745,7 @@ def build_real(args):
     for name, src in (("engine", "tools/pireus/continuity/admission.sio"),
                       ("context", "tools/pireus/continuity/research_context.sio")):
         out = Path(work.name) / (name + ".elf")
-        subprocess.run([souc, str(ROOT / src), str(out)], cwd=ROOT, check=True, timeout=900,
+        subprocess.run([souc, "compile", str(ROOT / src), "-o", str(out)], cwd=ROOT, check=True, timeout=900,
                        stdout=subprocess.DEVNULL)
         out.chmod(0o755)
         REAL[name] = out
