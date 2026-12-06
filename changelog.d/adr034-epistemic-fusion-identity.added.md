@@ -1,0 +1,1 @@
+Identity-aware sequential and joint epistemic fusion (`fuse_seq` and `fuse_joint`) in `stdlib/epistemic/fusion_identity.sio` now track provenance overlap explicitly and surface correlated observations via a `dropped` counter instead of double-counting shared evidence.
