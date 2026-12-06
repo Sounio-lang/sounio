@@ -6,7 +6,7 @@
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=32G
-#SBATCH --time=02:00:00
+#SBATCH --time=00:45:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/tmp/c2arena-codex-%j.log
 #
@@ -37,8 +37,10 @@ export SOUNIO_SOUC_ENGINE=madaros
 export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 ./bin/souc --version
 sha256sum bin/souc bin/madaros bin/madaros-linux-x86_64 stdlib/crypto/sha256.sio benchmarks/c2-arena/* > "$OUT/hashes.txt"
-g++ --version
-g++ -std=c++23 -O2 benchmarks/c2-arena/twin.cpp -o "$WORK/twin"
+ZIG=/orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig
+"$ZIG" version
+sha256sum "$ZIG" >> "$OUT/hashes.txt"
+"$ZIG" c++ -std=c++23 -O2 benchmarks/c2-arena/twin.cpp -o "$WORK/twin"
 sha256sum "$WORK/twin" >> "$OUT/hashes.txt"
 printf 'arm\tcount\tcheck_rc\tcompile_rc\trun_rc\ttwin_rc\n' > "$OUT/status.tsv"
 for arm in a b c; do
