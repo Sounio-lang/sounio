@@ -55,6 +55,7 @@ or an explicitly selected legacy artifact.  They must use the direct
 | `scripts/ci/dissertation_pbpk_suite_gate.sh:325` | sequence lean-single compiler override/default |
 | `scripts/ci/lean_single_fixed_point_gate.sh:114` | fixed-point seed selected explicitly by the script |
 | `scripts/ci/package_import_science_gate.sh` | explicit raw seed compiler path, including its compatibility fallback |
+| `scripts/ci/madaros_metal_gate.sh`, `scripts/ci/madaros_ptx_gate.sh` | GPU/Metal and PTX bundles compiled by the lean_single bootstrap ELF |
 | `scripts/ci/souc_v2_gate.sh:75,98` | stage compiler ELF used by the bootstrap gate |
 | `scripts/ci/track_a_nv2_parity_inventory.sh:118` | Track-A lean-single parity compiler |
 | `scripts/ci/zd_deep_dive_gate.sh`, `scripts/ci/zd_orbit_equivalence_gate.sh` | legacy source/output compiler probes |
@@ -92,8 +93,6 @@ These are normal source-to-output calls and must become
 | location | reason |
 |---|---|
 | `scripts/ci/real_language_runner_gate.sh:72` | user-facing raw-form probe |
-| `scripts/ci/madaros_metal_gate.sh:74` | Madaros artifact compilation |
-| `scripts/ci/madaros_ptx_gate.sh:132` | Madaros PTX artifact compilation |
 | `scripts/ci/ontology_typed_bridge_gate.sh` | public compiler helper fallback |
 | `scripts/ci/dissertation_confidence_gate_gate.sh` | public compiler confidence artifacts |
 | `examples/erdos/gen_lean_geometry.sh:18` | example user compilation |
@@ -132,7 +131,7 @@ record:
   corpus
 - current usage snippets in `tools/lsp/AI_DISCLOSURE.md`,
   `docs/compiler/CONFIDENCE_EFFECT_DESIGN.md`, and the Erdős example README
-  files, which will be updated when they describe a user command
+  files, which are updated in this change when they describe a user command
 
 Comments embedded in `.sio` examples are treated the same way: current
 instructions will use the verb form or an explicit legacy-engine prefix;
