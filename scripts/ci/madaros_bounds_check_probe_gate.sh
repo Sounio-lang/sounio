@@ -80,5 +80,16 @@ for flag in 1 0; do
   [[ "$RC" -eq 101 ]] || fail "cpubuf_get_oob (probe=$flag): rc=$RC (want 101)"
   [[ "$OUT" == 7* ]] || fail "cpubuf_get_oob (probe=$flag): in-range read did not print 7: $(tr "\n" " " <<<"$OUT")"
   [[ "$OUT" != *NOT_REACHED* ]] || fail "cpubuf_get_oob (probe=$flag) ran past the out-of-range ck_get"
+
+  # The size guard is also independent of the compiler probe. Capture bytes in
+  # a file so even a stray newline counts as output.
+  size_test="$WORK/cpubuf_alloc_overflow.$flag"
+  build "$DIR/cpubuf_alloc_overflow.sio" "$size_test" "$flag"
+  "$size_test" boundary || fail "CpuBuf length boundary or small buffer failed (probe=$flag)"
+  for mode in "" adopt master; do
+    rc=0
+    "$size_test" ${mode:+"$mode"} >"$WORK/size.out" 2>&1 || rc=$?
+    [[ "$rc" -eq 101 && ! -s "$WORK/size.out" ]] || fail "CpuBuf ${mode:-alloc} (probe=$flag): expected silent exit 101, got rc=$rc, $(wc -c < "$WORK/size.out") bytes"
+  done
 done
-echo "[madaros-bounds-probe] PASS: the check is on by default; out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged; ck_get past the end of a CpuBuf exits 101 with the probe on or off"
+echo "[madaros-bounds-probe] PASS: the check is on by default; out-of-range local, parameter and struct-field indices exit 101; in-range code, including global arrays by reference, is unchanged; CpuBuf rejects invalid indices and oversized lengths with the probe on or off"

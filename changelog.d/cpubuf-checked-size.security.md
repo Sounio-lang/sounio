@@ -1,0 +1,1 @@
+`ck_alloc`, `ck_adopt`, and `rt_master` exit with status 101 when the requested number of f64 slots exceeds the signed 64-bit byte-count limit. The check runs before heap or pinned allocation and before recording an adopted length.
