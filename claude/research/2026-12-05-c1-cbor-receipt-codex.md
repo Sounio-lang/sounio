@@ -174,3 +174,55 @@ cb473316dba872e4c079cac09cc57f2f502f93ca55d7c6969d3e2358497bf5a8  ./tools/c1-cbo
 cc96a67a98b3990528122a0c878b26b344891dd468b0afbb524c35856a772d39  ./verify-es256.log
 b516197e9e73c7145974b43a6fa589120458d8f8dbc1a5b411911173b426afad  ./verify-stage.sha256
 ```
+
+## Cross-check prediction · recorded before inspection or execution
+
+On the union of the two lanes' corpora and all 444 protocol vector fields,
+the two independently written strict decoders will agree on every accept/refuse
+verdict and every re-encoded byte. The same prediction covers their two C++23
+twins. Each instrument will receive the same raw CBOR bytes in its general
+strict decoding mode. Every disagreement will be logged with the complete
+input hex and all four outcomes before adjudication.
+
+### Cross-check result
+
+**The prediction failed on four nested-tag inputs. All four builds reproduced all 444 protocol fields byte for byte.** Across 2,056 distinct strict inputs, all four accepted the same bytes on 892 inputs and refused 1,160. On the remaining four, both Codex instruments accepted and both AGY instruments refused. No common acceptance had a byte mismatch. No instrument crashed or timed out.
+
+### Vector coverage
+
+Both extractors opened all 39 JSON files under `/home/devsounio/uneq-res010-runtime-entry-20260910/image-v3/root/app/protocol/vectors`. The earlier **26** counts only top-level `canonical_hex` fields. Codex also extracted 206 CBOR fields and 212 COSE fields, including array elements, and originally ran the latter through its envelope check. AGY's **444** counts all three classes. This cross-check matched all 444 by **filename, JSON path and exact bytes** against both pinned extractors and the JSON files. There were 442 distinct byte strings. The file `pure-durable-lane-v1.json` was read and contributed zero wire fields. The 232 extra Codex archive-mode checks in the earlier receipt are repeats of the 26 and 206 fields.
+
+The [exact vector inventory](2026-12-05-c1-cbor-vector-paths-codex.tsv) enumerates all 39 filenames, every selected JSON Pointer, both lanes' path notation, byte length, and wire SHA-256. Its SHA-256 is `bcb6af7efcd7e3e96df41edd5e63c73f7af07562335320f3ad6b6a88df833f27`. The CephFS copy is `cross-check/vector-paths.tsv`.
+
+### Four-way agreement
+
+Each implementation column gives accepted / refused. A unanimous acceptance requires identical output bytes. The first three rows are input occurrences. The distinct union removes repeats across and within those rows. The last row tests the encoder operation separately.
+
+| Source | Cases | Codex Sounio | Codex C++23 | AGY Sounio | AGY C++23 | Four-way agreement |
+|---|---:|---:|---:|---:|---:|---:|
+| Protocol wire fields | 444 | 444 / 0 | 444 / 0 | 444 / 0 | 444 / 0 | 444 |
+| Codex corpus, strict decode | 1,777 | 997 / 780 | 997 / 780 | 997 / 780 | 997 / 780 | 1,777 |
+| AGY corpus, strict decode | 663 | 172 / 491 | 172 / 491 | 168 / 495 | 168 / 495 | 659 |
+| **Distinct strict union** | **2,056** | **896 / 1,160** | **896 / 1,160** | **892 / 1,164** | **892 / 1,164** | **2,052** |
+| AGY native Sig_structure triples | 31 | 31 / 0 | 31 / 0 | 31 / 0 | 31 / 0 | 31 |
+
+Each strict occurrence ran in a fresh process for each of the four executables. The common entrypoint was the Codex CLI with no arguments and AGY's `CBOR` command. This explains the difference between the 997 / 780 here and the 988 / 789 in the earlier Codex run, which used the operation selected by each row. AGY supplied 632 raw decoder inputs and 31 triples of protected bytes, AAD and payload. For the decoder comparison, each triple was transported as the same canonical three-bstr array to all four executables. The 31 triples also ran through all four native Sig_structure encoders and matched the independently framed expected bytes. In total, 2,880 of 2,884 strict occurrences agreed. Duplicate occurrences produced consistent outcomes. `signatures_created=0`.
+
+### Anomalies logged before adjudication
+
+| AGY case | Complete input hex | Codex Sounio and C++23 | AGY Sounio and C++23 |
+|---|---|---|---|
+| c387 | `81d200` | Both emitted `81d200` | Both refused |
+| c388 | `a100d200` | Both emitted `a100d200` | Both refused |
+| c389 | `d2d200` | Both emitted `d2d200` | Both refused |
+| c390 | `d281d200` | Both emitted `d281d200` | Both refused |
+
+The harness flushed the input and all four outcomes to `run-34764/anomalies.tsv` at comparison time. The witnesses put tag 18 inside an array, a map value, another tag or a tagged array. At the pinned commits, Codex checks the tag number in `tools/c1-cbor/cbor.sio:154` and `tools/c1-cbor/twin.cpp:82`. AGY also requires an empty container stack in `stdlib/crypto/cbor.sio:418` and `tools/cbor_c1/cbor_twin.cpp:347`. AGY's corpus labels all four as refusals. The signed-lab-manifest payload profile explicitly prohibits nested tags in `protocol/spec/signed-lab-manifest-v1.md:49`. The C1 brief specifies refusal of non-18 top-level tags and does not explicitly settle nested tag 18 for a *general strict decoder*. Both pinned implementations were tested as written. Agreement on that general rule remains open.
+
+### Rebuild and readback
+
+The client extracted Codex `abb6af9b0b16f190cc655945a9a43c89b3af7b04` and AGY `1ab32877fcf1a1fe8150de4653f329685043f1c4` with `git archive` into scratch. Both Sounio CLIs were checked and compiled with `SOUNIO_SOUC_ENGINE=madaros ./bin/souc compile SRC -o OUT`. Both banners were `Madaros v0.80.0`. Both twins used GCC 14.2.0 and C++23. The exercised Sounio binaries reproduced the original published hashes. During build verification, setting an explicit absolute `SOUNIO_STDLIB_PATH` yielded a different AGY ELF hash. Repeating the build with normal repo-relative resolution reproduced the AGY artifact exactly; this was the executable used. AGY's dynamically linked C++ build also reproduced its published hash. Both executed C++ twins were statically linked from the pinned sources for the worker.
+
+Both prior manifests verified. Re-extracting the Codex corpus and AGY vector TSV gave byte-identical files to the original lane outputs. One Slurm job, 34764, ran the comparison on node-local XFS scratch on `dl380-dl380-proxmox`, partition `cpu-hpc`, QOS `normal`, with both prescribed node exclusions. It completed in 20 seconds, exit 0. That exit records completion of the comparison, including the four disagreements.
+
+The new CephFS evidence is under `/var/lib/cephfs-slurm/training/claude/c1-codex/cross-check/`. Its `SHA256SUMS` has SHA-256 `42f7e0c44f8fdce868df5757ef94de847794854a642ad9256169df884ceb5b33`. It covers the pre-run prediction, compiled stage, input manifest, job script, logs, vector inventory, per-occurrence results, anomaly log and summary. The stored stage and the [comparison harness](../../tools/c1-cbor/cross-check.pl) reproduce the test. The per-case results SHA-256 is `1bdedc63bd66ddfe1e7a08d3ad982cb5ac7bb9c473abca529a9a6c666178a76f`. The anomaly log SHA-256 is `939eed742ceb7482c47d3369dca1ad84e6601b6914f545ce57e222ce2445f748`.
