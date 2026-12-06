@@ -796,12 +796,10 @@ the pipe interface in `ASYNC-009`.
 ### 6.5 Claims that the fixtures do not establish
 
 **`ASYNC-013` — `source-observed`.**
-`tests/run-pass/async_spawn_syscall_pid.sio` expects a spawned worker to share
-the parent's PID while having a different TID. That expected mechanism
-conflicts with the inspected legacy `fork` emission. The modular ordinary
-block route supplies no worker at all. A source or artifact change outside
-the inspected routes could explain a historic green result, but no such
-result is asserted here.
+The comment in `tests/run-pass/async_spawn_syscall_pid.sio` describes a
+shared PID. The worker reads only its TID. Both PID reads occur in the
+parent. A process child and a thread can therefore satisfy the assertion.
+A separate worker-side PID measurement is needed to distinguish them.
 
 The value assertions in `async_basic.sio`, `async_spawn.sio`, and
 `async_join.sio` are useful arithmetic/result witnesses, but cannot alone
@@ -895,7 +893,7 @@ builds remain unrun in this investigation.
 | Sandbox handler model | `stdlib/compiler/effects/sandbox.sio`: `effect_vm_perform`, `effect_vm_install_handler` | `tests/run-pass/effects_sandbox_handlers.sio`; `tests/run-pass/effects_sandbox_integration.sio` | Explicit VM API behavior including denial; no native syntax integration. |
 | Formal masking | `formal/lean4/SounioEffects.lean`: `EffectRow`, `mask`, `Effectful`, `handle`; `formal/lean4/SounioNonUnitaryNWA.lean`: `discharge_interaction` | `scripts/ci/effects_handler_interaction_lean_gate.sh` | Gate requests Lean builds for mathematical models; no runtime refinement claim or fresh proof result. |
 | Modular async parsing/lowering | `self-hosted/parser/items.sio`: `parse_item`; `self-hosted/parser/exprs.sio`: `parse_async_like_block_expr`, `parse_dot_expr_box`; `self-hosted/ir/lower.sio`: `lower_block_expr_ref` | `tests/run-pass/async_basic.sio`; `tests/run-pass/async_spawn.sio` | Accepted shapes can lose async meaning. Need side-effect/order/identity witnesses, not just values. |
-| Legacy processes | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_join.sio`; `tests/run-pass/async_stress_nested.sio`; `tests/run-pass/async_stress_cow.sio`; `tests/run-pass/async_spawn_syscall_pid.sio` | Source emits fork/wait; same-PID/different-TID fixture expects another mechanism. |
+| Legacy processes | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_join.sio`; `tests/run-pass/async_stress_nested.sio`; `tests/run-pass/async_stress_cow.sio`; `tests/run-pass/async_spawn_syscall_pid.sio` | Source emits fork/wait; the fixture verifies a distinct worker TID. |
 | Legacy pipe/timer | `self-hosted/compiler/lean_single.sio`: `compile_primary`, `compile_postfix_tail` | `tests/run-pass/async_channels.sio`; `tests/run-pass/async_stress_channel.sio`; `tests/run-pass/async_sleep.sio` | Target-specific blocking operations; typed payload and system-error boundaries remain uncovered. |
 | Ordinary library state | `stdlib/async/executor.sio`: `Executor`; `stdlib/async/future.sio`: `PollResult`; `stdlib/sync/channel.sio`: `IntChannel` | `tests/stdlib/async/test_executor_e2e.sio`; `tests/stdlib/async/test_future_e2e.sio`; `tests/stdlib/sync/test_channel_e2e.sio` | Library record/ring behavior; no automatic scheduler, atomicity, or native keyword connection. |
 
