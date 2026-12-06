@@ -204,7 +204,7 @@ ELFs remain in the immutable worker packets rather than inflating Git history.
 
 ## Reproduction and compiler boundaries
 
-Run scripts/stdlib/dp54_dense_events_gate.sh only on Linux UID1000 with stack
+Run scripts/stdlib/dp54_dense_events_gate.sh as an unprivileged Linux user with stack
 524288KiB. Set MADAROS_RAW_BIN to the absolute verified modular pin,
 DP54_SEED_BIN to the absolute seed to qualify both engines, and
 DP54_GATE_OUTPUT to a new absolute output directory. Omitting the seed qualifies
