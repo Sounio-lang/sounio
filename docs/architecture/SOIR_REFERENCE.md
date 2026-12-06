@@ -13,6 +13,33 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.architecture.s
 **Last Updated**: 2026-02-13
 **Format**: Sounio Intermediate Representation (SOIR)
 
+## Current Madaros CLI profile (ADR-028 D-21)
+
+The reference below describes v1, not the current wire format. Madaros
+`--ir-roundtrip` uses a bounded **sectioned SOIR v6** graph/strings profile,
+distinct from the legacy `LSOI` stream still used by `--ir-dump` and other
+legacy consumers. It must decode at least one function with instructions and
+re-encode the decoded module to identical bytes.
+
+The CLI profile uses the existing v6 container ABI: a 64-byte header and
+48-byte little-endian directory entries. The directory has exactly two
+ascending, contiguous, critical singleton entries: kind 1, function graph,
+and kind 2, strings/names, both at section schema 1. The frame header carries
+the profile schema fingerprint, declared total size, and directory bounds.
+Each directory entry carries its own payload bounds and Adler-32 checksum.
+The graph starts with a function count, followed by function records and their
+instruction bodies. This profile also preserves the instruction source-site
+word and binary64 immediate bits. The string section starts with a count and
+uses the bounded 128-byte name records. It does not embed an LSOI image.
+
+This is a CLI-only profile, not a full v6 interchange format or an Arena-v2
+install path. It rejects extra sections, nonempty epistemic/algebra metadata,
+and fields outside its supported function ABI rather than dropping them. BSS
+layout retains its separate v6 shadow profile. See the
+[sectioned v6 design](https://github.com/Sounio-lang/sounio/issues/1162) for
+the larger format and [ADR-028](../decisions/adr-028-rulings-2026-11-09.md)
+for the staged migration.
+
 ## Quick Format Overview
 
 ```
