@@ -1,0 +1,264 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: SOIR_D21_FORMAT_SPLIT_PASS
+use ir::ir::*
+use ir::serialize::*
+use ir::soir_v6_writer::*
+use ir::soir_v6_reader::*
+
+let V6_CANARY: i64 = 7070707
+
+fn v6_canaries_preserved(receipt: &[i64; 7]) -> bool with Panic, Div {
+    var idx: i64 = SOIR_V6_READER_RECEIPT_BSS_MODULE_TOTAL
+    while idx < SOIR_V6_READER_RECEIPT_WORDS {
+        if (*receipt)[idx as usize] != V6_CANARY { return false }
+        idx = idx + 1
+    }
+    true
+}
+
+fn check_v6_reject(
+    wire: &[i8; 131072],
+    start: i64,
+    len: i64,
+    expected_code: i64,
+    expected_offset: i64,
+    expected_detail: i64,
+) -> bool with Mut, Panic, Div {
+    var r1: [i64; 7] = [V6_CANARY; 7]
+    let c1 = soir_v6_reader_decode_bss_layout(wire, start, len, &! r1)
+    if c1 != expected_code { return false }
+    if soir_v6_bss_read_status_code(&r1) != expected_code { return false }
+    if soir_v6_bss_read_status_byte_offset(&r1) != expected_offset { return false }
+    if soir_v6_bss_read_status_detail(&r1) != expected_detail { return false }
+    if !v6_canaries_preserved(&r1) { return false }
+
+    var r2: [i64; 7] = [V6_CANARY; 7]
+    let c2 = soir_v6_reader_decode_bss_layout(wire, start, len, &! r2)
+    if c2 != expected_code { return false }
+    var wi: i64 = 0
+    while wi < SOIR_V6_READER_RECEIPT_WORDS {
+        if r1[wi as usize] != r2[wi as usize] { return false }
+        wi = wi + 1
+    }
+    true
+}
+
+fn check_legacy_refusal(
+    wire: &[i8; 131072],
+    len: i64,
+    expected_status: i64,
+) -> bool with Mut, Panic, Div, Alloc {
+    let ref_before = SOIR_DESER_REFUSAL_COUNT
+    let decoded = deserialize_ir_module_ref(wire, len)
+    if decoded.fn_count != 0 { return false }
+    if SOIR_DESER_REFUSAL_COUNT != ref_before + 1 { return false }
+    if soir_deser_last_status() != expected_status { return false }
+    true
+}
+
+fn bytes_equal(a: &[i8; 131072], b: &[i8; 131072], len: i64) -> bool with Panic, Div {
+    var i: i64 = 0
+    while i < len {
+        if (*a)[i as usize] != (*b)[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn build_nonempty_legacy_module() -> IrModule with Mut, Panic, Div, Alloc {
+    var module = ir_empty_module()
+    module.fn_count = 2
+    module.string_count = 1
+    module.string_table[0] = ir_name_from_bytes(115 as i8, 116 as i8, 114 as i8, 48 as i8, 4)
+
+    var f0 = ir_empty_function()
+    f0.name = ir_name_from_bytes(109 as i8, 97 as i8, 105 as i8, 110 as i8, 4)
+    f0.instr_count = 3
+    f0.reg_count = 2
+    f0.return_kn_value_float = 0
+    var reg0 = ir_region_invalid()
+    if ir_instr_arena_alloc(f0.instr_count, &! reg0) != IR_ARENA_OK {
+        module.fn_count = 0
+        return module
+    }
+    f0.region = reg0
+    ir_arena_store(ir_region_slot_w(f0.region, 0), ir_load_imm(0, 42))
+    var sret_call = ir_call_sret(1, 1, ir_name_from_bytes(99 as i8, 97 as i8, 108 as i8, 108 as i8, 4), 0, 0, 1)
+    sret_call.call_args = Some(Box::new(ir_reg_list_single(0)))
+    ir_arena_store(ir_region_slot_w(f0.region, 1), sret_call)
+    ir_arena_store(ir_region_slot_w(f0.region, 2), ir_return(1))
+    ir_fn_set(&! module, 0, f0)
+
+    var f1 = ir_empty_function()
+    f1.name = ir_name_from_bytes(99 as i8, 97 as i8, 108 as i8, 108 as i8, 4)
+    f1.instr_count = 1
+    f1.reg_count = 1
+    f1.is_sret = 1
+    f1.return_kn_value_float = 2
+    f1.sret_dest_reg = 0
+    var reg1 = ir_region_invalid()
+    if ir_instr_arena_alloc(f1.instr_count, &! reg1) != IR_ARENA_OK {
+        module.fn_count = 0
+        return module
+    }
+    f1.region = reg1
+    ir_arena_store(ir_region_slot_w(f1.region, 0), ir_return_sret(0))
+    ir_fn_set(&! module, 1, f1)
+
+    module
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    // 1. Control A (empty legacy module): "LSOI" v6 round-trip
+    let empty_pair = serialize_ir_module(ir_empty_module())
+    let empty_buf = empty_pair.0
+    let empty_len = empty_pair.1
+    if empty_len != 320 { return 10 }
+    if empty_buf[0] != SOIR_LEGACY_MAGIC_0 ||
+       empty_buf[1] != SOIR_LEGACY_MAGIC_1 ||
+       empty_buf[2] != SOIR_LEGACY_MAGIC_2 ||
+       empty_buf[3] != SOIR_LEGACY_MAGIC_3 {
+        return 11
+    }
+    if empty_buf[4] != 6 as i8 || empty_buf[5] != 7 as i8 { return 12 }
+
+    let ref_before_empty = SOIR_DESER_REFUSAL_COUNT
+    let decoded_empty = deserialize_ir_module(empty_buf, empty_len)
+    if SOIR_DESER_REFUSAL_COUNT != ref_before_empty { return 13 }
+    if soir_deser_last_status() != SOIR_LEGACY_DESER_OK { return 14 }
+    if decoded_empty.fn_count != 0 || decoded_empty.string_count != 0 { return 15 }
+
+    var empty_rebuf: [i8; 131072] = [0; 131072]
+    var empty_relen: i64 = 0
+    serialize_ir_module_ref(&decoded_empty, &! empty_rebuf, &! empty_relen)
+    if empty_relen != empty_len || !bytes_equal(&empty_buf, &empty_rebuf, empty_len) { return 16 }
+
+    // 2. Control A (non-empty legacy module + v5 decode + exact status distinctions)
+    let mod_orig = build_nonempty_legacy_module()
+    if mod_orig.fn_count != 2 { return 20 }
+    let mod_pair = serialize_ir_module(mod_orig)
+    let mod_buf = mod_pair.0
+    let mod_len = mod_pair.1
+    if mod_len <= 320 { return 21 }
+    if mod_buf[0] != SOIR_LEGACY_MAGIC_0 ||
+       mod_buf[1] != SOIR_LEGACY_MAGIC_1 ||
+       mod_buf[2] != SOIR_LEGACY_MAGIC_2 ||
+       mod_buf[3] != SOIR_LEGACY_MAGIC_3 {
+        return 22
+    }
+
+    let ref_before_mod = SOIR_DESER_REFUSAL_COUNT
+    let mod_restored = deserialize_ir_module(mod_buf, mod_len)
+    if SOIR_DESER_REFUSAL_COUNT != ref_before_mod { return 23 }
+    if soir_deser_last_status() != SOIR_LEGACY_DESER_OK { return 24 }
+    if mod_restored.fn_count != 2 || mod_restored.string_count != 1 { return 25 }
+    if ir_fn_get(&mod_restored, 1).return_kn_value_float != 2 { return 26 }
+
+    var mod_rebuf: [i8; 131072] = [0; 131072]
+    var mod_relen: i64 = 0
+    serialize_ir_module_ref(&mod_restored, &! mod_rebuf, &! mod_relen)
+    if mod_relen != mod_len || !bytes_equal(&mod_buf, &mod_rebuf, mod_len) { return 27 }
+
+    // Legacy v5 decode path stays intact under "LSOI"
+    var v5_src = ir_empty_module()
+    v5_src.fn_count = 1
+    var v5_fn = ir_empty_function()
+    v5_fn.name = ir_name_from_bytes(108 as i8, 101 as i8, 103 as i8, 53 as i8, 4)
+    ir_fn_set(&! v5_src, 0, v5_fn)
+    let v5_pair = serialize_ir_module(v5_src)
+    var v5_buf = v5_pair.0
+    let v5_len = v5_pair.1 - 8
+    var shift_idx: i64 = 744
+    while shift_idx < v5_len {
+        v5_buf[shift_idx as usize] = v5_buf[(shift_idx + 8) as usize]
+        shift_idx = shift_idx + 1
+    }
+    v5_buf[4] = 5 as i8
+    v5_buf[5] = 3 as i8  // SOIR_FEATURES_V5
+    let v5_diag_before = SOIR_DESER_V5_UNKNOWN_RETURN_METADATA_COUNT
+    let v5_ref_before = SOIR_DESER_REFUSAL_COUNT
+    let v5_dec = deserialize_ir_module(v5_buf, v5_len)
+    if v5_dec.fn_count != 1 || ir_fn_get(&v5_dec, 0).return_kn_value_float != -2 { return 28 }
+    if SOIR_DESER_REFUSAL_COUNT != v5_ref_before { return 28 }
+    if SOIR_DESER_V5_UNKNOWN_RETURN_METADATA_COUNT != v5_diag_before + 1 { return 28 }
+    if soir_deser_last_status() != SOIR_LEGACY_DESER_OK { return 28 }
+
+    // Legacy refusal status distinctions (mutate an independent scratch copy so
+    // empty_buf remains pristine for crossed-input tests below).
+    if !check_legacy_refusal(&empty_buf, 15, SOIR_LEGACY_DESER_ERR_BOUNDS) { return 29 }
+
+    var scratch_buf: [i8; 131072] = [0; 131072]
+    var scratch_len: i64 = 0
+    serialize_ir_module_ref(&decoded_empty, &! scratch_buf, &! scratch_len)
+    if scratch_len != empty_len { return 29 }
+
+    scratch_buf[4] = 4 as i8
+    if !check_legacy_refusal(&scratch_buf, scratch_len, SOIR_LEGACY_DESER_ERR_BAD_VERSION) { return 30 }
+    scratch_buf[4] = 6 as i8
+
+    scratch_buf[5] = 0 as i8
+    if !check_legacy_refusal(&scratch_buf, scratch_len, SOIR_LEGACY_DESER_ERR_BAD_FEATURES) { return 31 }
+    scratch_buf[5] = 7 as i8
+
+    scratch_buf[6] = 1 as i8
+    if !check_legacy_refusal(&scratch_buf, scratch_len, SOIR_LEGACY_DESER_ERR_BAD_RESERVED) { return 32 }
+    scratch_buf[6] = 0 as i8
+
+    if !check_legacy_refusal(&scratch_buf, scratch_len + 1, SOIR_LEGACY_DESER_ERR_TRAILING_BYTES) { return 33 }
+
+    // 3. Control B (sectioned SOIR v6 own-format): "SOIR" v6 round-trip
+    var v6_wire: [i8; 131072] = [0; 131072]
+    let v6_plan = soir_v6_writer_preflight_bss_layout(0, SOIR_V6_WRITER_BSS_FRAME_SIZE, 8, 0, 8)
+    if soir_v6_bss_write_plan_status(&v6_plan) != SOIR_V6_WRITER_OK { return 40 }
+    let v6_end = soir_v6_writer_emit_bss_layout(&v6_plan, &! v6_wire)
+    if v6_end != SOIR_V6_WRITER_BSS_FRAME_SIZE { return 41 }
+    if v6_wire[0] != 83 as i8 || v6_wire[1] != 79 as i8 || v6_wire[2] != 73 as i8 || v6_wire[3] != 82 as i8 {
+        return 42
+    }
+    if v6_wire[4] != SOIR_V6_WRITER_VERSION || v6_wire[5] != 0 as i8 { return 43 }
+
+    var v6_receipt: [i64; 7] = [V6_CANARY; 7]
+    let v6_code = soir_v6_reader_decode_bss_layout(&v6_wire, 0, v6_end, &! v6_receipt)
+    if v6_code != SOIR_V6_READER_OK { return 44 }
+    if soir_v6_bss_read_status_code(&v6_receipt) != SOIR_V6_READER_OK ||
+       soir_v6_bss_read_status_byte_offset(&v6_receipt) != 0 ||
+       soir_v6_bss_read_status_detail(&v6_receipt) != 0 ||
+       soir_v6_bss_decoded_module_total(&v6_receipt) != 8 ||
+       soir_v6_bss_decoded_range_count(&v6_receipt) != 1 ||
+       soir_v6_bss_decoded_range_offset(&v6_receipt) != 0 ||
+       soir_v6_bss_decoded_range_size(&v6_receipt) != 8 {
+        return 45
+    }
+
+    // 4. Crossed Input 1: serialize_ir_module(empty) -> soir_v6_reader (refused with ERR_BAD_MAGIC)
+    if !check_v6_reject(&empty_buf, 0, empty_len, SOIR_V6_READER_ERR_BAD_MAGIC, 0, 76) {
+        return 50
+    }
+    if !check_v6_reject(&empty_buf, 0, SOIR_V6_READER_BSS_FRAME_SIZE, SOIR_V6_READER_ERR_BAD_MAGIC, 0, 76) {
+        return 51
+    }
+    var shifted_legacy: [i8; 131072] = [0; 131072]
+    var si: i64 = 0
+    while si < empty_len {
+        shifted_legacy[(32 + si) as usize] = empty_buf[si as usize]
+        si = si + 1
+    }
+    if !check_v6_reject(&shifted_legacy, 32, empty_len, SOIR_V6_READER_ERR_BAD_MAGIC, 32, 76) {
+        return 52
+    }
+
+    // 5. Crossed Input 2: sectioned SOIR v6 container -> deserialize_ir_module (refused with ERR_BAD_MAGIC)
+    let cross_ref_before = SOIR_DESER_REFUSAL_COUNT
+    let cross_dec = deserialize_ir_module(v6_wire, v6_end)
+    if cross_dec.fn_count != 0 { return 60 }
+    if SOIR_DESER_REFUSAL_COUNT != cross_ref_before + 1 { return 61 }
+    if soir_deser_last_status() != SOIR_LEGACY_DESER_ERR_BAD_MAGIC { return 62 }
+
+    if !check_legacy_refusal(&v6_wire, v6_end, SOIR_LEGACY_DESER_ERR_BAD_MAGIC) {
+        return 63
+    }
+
+    println("SOIR_D21_FORMAT_SPLIT_PASS")
+    0
+}

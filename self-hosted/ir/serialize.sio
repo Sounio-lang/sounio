@@ -5,14 +5,14 @@ module ir::serialize
 use parser::ast::*
 use ir::ir::*
 use check::types::*
-//
-// SOIR v5 Binary Format:
-// ─────────────────────────
+// Legacy SOIR Binary Format (identified by "LSOI" magic, ADR-028 D-21 phase 1):
+// ──────────────────────────────────────────────────────────────────────────────
 // Header (8 bytes):
-//   - Magic: "SOIR" (0x534F4952 little-endian)
-//   - Version: 5 (1 byte)
+//   - Magic: "LSOI" (0x494F534C little-endian)
+//   - Version: 6 (1 byte; v5 decode also retained)
 //   - Feature flags: 1 byte (bit 0 = variable call-argument payloads,
-//     bit 1 = function-level sret ABI metadata)
+//     bit 1 = function-level sret ABI metadata,
+//     bit 2 = function return Knowledge value_float metadata)
 //   - Reserved: 0x00 (2 bytes padding)
 //
 // Body:
@@ -52,7 +52,11 @@ use check::types::*
 //   - arg_count: i64
 //   - call_args: [i64; arg_count] (v5+)
 
-let SOIR_MAGIC: i64 = 1380206931  // "SOIR" as i32 cast to i64
+pub let SOIR_LEGACY_MAGIC_0: i8 = 76 as i8  // 'L'
+pub let SOIR_LEGACY_MAGIC_1: i8 = 83 as i8  // 'S'
+pub let SOIR_LEGACY_MAGIC_2: i8 = 79 as i8  // 'O'
+pub let SOIR_LEGACY_MAGIC_3: i8 = 73 as i8  // 'I'
+let SOIR_MAGIC: i64 = 1229935436  // "LSOI" as i32 cast to i64 (ADR-028 D-21 phase 1)
 let SOIR_VERSION: i8 = 6
 let SOIR_FEATURE_CALL_ARGS: i8 = 1
 let SOIR_FEATURE_SRET_ABI: i8 = 2
@@ -69,6 +73,19 @@ let SOIR_MAX_SIZE: i64 = 131072  // 128KB max module size
 pub var SOIR_DESER_REFUSAL_COUNT: i64 = 0
 pub var SOIR_DESER_V5_UNKNOWN_RETURN_METADATA_COUNT: i64 = 0
 pub var SOIR_SER_REFUSAL_COUNT: i64 = 0
+pub let SOIR_LEGACY_DESER_OK: i64 = 0
+pub let SOIR_LEGACY_DESER_ERR_BOUNDS: i64 = 1
+pub let SOIR_LEGACY_DESER_ERR_BAD_MAGIC: i64 = 2
+pub let SOIR_LEGACY_DESER_ERR_BAD_VERSION: i64 = 3
+pub let SOIR_LEGACY_DESER_ERR_BAD_FEATURES: i64 = 4
+pub let SOIR_LEGACY_DESER_ERR_BAD_RESERVED: i64 = 5
+pub let SOIR_LEGACY_DESER_ERR_PAYLOAD: i64 = 6
+pub let SOIR_LEGACY_DESER_ERR_TRAILING_BYTES: i64 = 7
+pub var SOIR_DESER_LAST_STATUS: i64 = 0
+
+pub fn soir_deser_last_status() -> i64 {
+    SOIR_DESER_LAST_STATUS
+}
 // Bound used by every primitive decoder during one module decode.  Composite
 // section readers are intentionally built from these primitives, so a
 // truncated declared payload is refused before any backing-array access.
@@ -3898,11 +3915,11 @@ pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: 
         zi = zi + 1
     }
 
-    // Write header
-    (*buf)[0] = 83 as i8   // 'S'
-    (*buf)[1] = 79 as i8   // 'O'
-    (*buf)[2] = 73 as i8   // 'I'
-    (*buf)[3] = 82 as i8   // 'R'
+    // Write legacy header ("LSOI" magic distinguishes legacy stream from sectioned SOIR v6)
+    (*buf)[0] = SOIR_LEGACY_MAGIC_0
+    (*buf)[1] = SOIR_LEGACY_MAGIC_1
+    (*buf)[2] = SOIR_LEGACY_MAGIC_2
+    (*buf)[3] = SOIR_LEGACY_MAGIC_3
     (*buf)[4] = SOIR_VERSION
     (*buf)[5] = SOIR_FEATURES_CURRENT
     (*buf)[6] = 0 as i8
@@ -3961,18 +3978,19 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
 
     if len < 16 || len > SOIR_MAX_SIZE {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BOUNDS
         return ir_empty_module()
     }
     SOIR_DESER_ACTIVE_LIMIT = len
 
-    // Verify header magic - cast literals to i8 for comparison
-    let b0: i8 = 83 as i8
-    let b1: i8 = 79 as i8
-    let b2: i8 = 73 as i8
-    let b3: i8 = 82 as i8
-    let magic_ok = (*buf)[0] == b0 && (*buf)[1] == b1 && (*buf)[2] == b2 && (*buf)[3] == b3
+    // Verify legacy header magic ("LSOI")
+    let magic_ok = (*buf)[0] == SOIR_LEGACY_MAGIC_0 &&
+        (*buf)[1] == SOIR_LEGACY_MAGIC_1 &&
+        (*buf)[2] == SOIR_LEGACY_MAGIC_2 &&
+        (*buf)[3] == SOIR_LEGACY_MAGIC_3
     if !magic_ok {
-        // Return empty module on invalid magic
+        soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BAD_MAGIC
         return ir_empty_module()
     }
     let version = (*buf)[4]
@@ -3980,16 +3998,19 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     // explicit unknown return-kind marker; consumers fail closed on .value.
     if version != SOIR_VERSION && version != 5 {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BAD_VERSION
         return ir_empty_module()
     }
     let features = if version >= 5 { (*buf)[5] } else { 0 as i8 }
     let expected_features = if version == 5 { SOIR_FEATURES_V5 } else { SOIR_FEATURES_CURRENT }
     if features != expected_features {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BAD_FEATURES
         return ir_empty_module()
     }
     if (*buf)[6] != 0 as i8 || (*buf)[7] != 0 as i8 {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_BAD_RESERVED
         return ir_empty_module()
     }
 
@@ -4003,6 +4024,7 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     // Read functions. Oversized modules are refused before any table growth.
     if fn_count < 0 || fn_count > IR_MAX_FUNCS {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
         return ir_empty_module()
     }
     var module = ir_empty_module()
@@ -4013,6 +4035,7 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
         // Keeping fn_count while storing ir_empty_function() would expose a
         // partially accepted module to thin-cache consumers.
         if SOIR_DESER_REFUSAL_COUNT != refusals_before {
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
             return ir_empty_module()
         }
         ir_fn_pool_ensure(&module, i)
@@ -4024,6 +4047,7 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     // Read string count
     if pos < 0 || pos > len - 8 {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
         return ir_empty_module()
     }
     let string_count_pair = soir_read_i64(buf, pos)
@@ -4034,6 +4058,7 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     // Refuse oversized modules rather than writing past the buffer.
     if string_count < 0 || string_count > IR_MAX_STRINGS {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
         return ir_empty_module()
     }
     // Literal MUST equal IR_MAX_STRINGS; same gate as the function table.
@@ -4042,9 +4067,14 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     while j < string_count {
         if pos < 0 || pos > len - 136 {
             soir_note_deser_refusal()
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
             return ir_empty_module()
         }
         let name_pair = read_name(buf, pos)
+        if SOIR_DESER_REFUSAL_COUNT != refusals_before {
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
+            return ir_empty_module()
+        }
         string_table[j] = name_pair.0
         pos = name_pair.1
         j = j + 1
@@ -4056,11 +4086,13 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
 
     if version >= 2 && pos >= len {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
         return ir_empty_module()
     }
     if version >= 2 && pos < len {
         let ep_pair = deserialize_ir_epistemic_section(buf, pos, len)
         if SOIR_DESER_REFUSAL_COUNT != refusals_before {
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
             return ir_empty_module()
         }
         module.epistemic = ep_pair.0
@@ -4069,11 +4101,13 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
 
     if version >= 3 && pos >= len {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
         return ir_empty_module()
     }
     if version >= 3 && pos < len {
         let alg_pair = deserialize_ir_algebra_table(buf, pos)
         if SOIR_DESER_REFUSAL_COUNT != refusals_before {
+            SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_ERR_PAYLOAD
             return ir_empty_module()
         }
         module.algebras = alg_pair.0
@@ -4085,11 +4119,17 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     // length describe a different cache object than the bytes consumed.
     if pos != len {
         soir_note_deser_refusal()
+        SOIR_DESER_LAST_STATUS = if pos < len {
+            SOIR_LEGACY_DESER_ERR_TRAILING_BYTES
+        } else {
+            SOIR_LEGACY_DESER_ERR_PAYLOAD
+        }
         return ir_empty_module()
     }
     // Legacy v5 has no Knowledge<T> return marker. Count only fully validated
     // decodes so the cache caller can surface a migration diagnostic.
     if version == 5 { SOIR_DESER_V5_UNKNOWN_RETURN_METADATA_COUNT = SOIR_DESER_V5_UNKNOWN_RETURN_METADATA_COUNT + 1 }
+    SOIR_DESER_LAST_STATUS = SOIR_LEGACY_DESER_OK
 
     module
 }
