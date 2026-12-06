@@ -150,7 +150,7 @@ if [[ "$NOT_RUN" -eq 0 ]]; then
   check_grep "fixture_requires_madaros_annotation" \
     '^//@ requires: madaros' "$FIXTURE"
   check_fixed "suite_skips_requires_madaros" \
-    'reason\":\"requires:madaros\"' "$SUITE_SOURCE"
+    'write_result skip "requires:madaros"' "$SUITE_SOURCE"
   check_grep "suite_madaros_skip_branch" \
     'madaros\) \[\[ -z "\$\{SOUNIO_MADAROS_AVAILABLE:-\}" \]\]' "$SUITE_SOURCE"
 fi
