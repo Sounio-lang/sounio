@@ -27,6 +27,7 @@ import SounioHeapWT
 import SounioModuleWTReview
 import CpuBufRegions
 import RegionCertificates
+import T5R1
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -444,3 +445,8 @@ import RegionCertificates
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.image
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.closed_program
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.closed_unchecked
+#print axioms Sounio.ModulePrivacy.Regions.checkR1_exact
+#print axioms Sounio.ModulePrivacy.Regions.checkR1_iff_post_wt
+#print axioms Sounio.ModulePrivacy.Regions.operands_of_check
+#print axioms Sounio.ModulePrivacy.Regions.t5_execution
+#print axioms Sounio.ModulePrivacy.Calls.r1_cannot_repair_t5
