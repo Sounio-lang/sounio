@@ -7,7 +7,7 @@
 #SBATCH --mem=88G
 #SBATCH --time=12:00:00
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
-#SBATCH --chdir=/home/devsounio/.paradev/worktrees/Sounio/fix/madaros-global-store-barrier-false-handle
+#SBATCH --chdir=/tmp
 #SBATCH --output=/tmp/madaros-global-barrier-%j.log
 #
 # Prediction registered before submission, 2026-12-07:
@@ -22,46 +22,58 @@
 
 set -uo pipefail
 
-ROOT="$(pwd -P)"
 JOB="${SLURM_JOB_ID:-manual}"
-RECEIPT_DIR="/var/lib/cephfs-slurm/training/claude/madaros-global-handle"
-WORK="$ROOT/.madaros-global-store-barrier-${JOB}"
-mkdir -p "$WORK" "$RECEIPT_DIR" || exit 2
+WORK="/tmp/madaros-global-store-barrier-${JOB}"
+SOURCE="$WORK/source"
+REMOTE="https://github.com/Sounio-lang/sounio.git"
+BRANCH="fix/madaros-global-store-barrier-false-handle"
+COMMIT="a85b84fbc"
 
-{
-    printf 'prediction=fixpoint gen2==gen3 rc=0\n'
-    printf 'commit=%s\n' "$(git -C "$ROOT" rev-parse HEAD)"
-    printf 'self_hosted_tree=%s\n' "$(git -C "$ROOT" rev-parse HEAD:self-hosted)"
-    printf 'node=%s\n' "$(hostname)"
-    printf 'job=%s\n' "$JOB"
-} > "$WORK/metadata.txt"
+# Compute nodes do not mount the login worktree or the requested CephFS
+# receipt path. Record small immutable receipts in Slurm accounting; the
+# login-side handoff assembles the full CephFS receipt from these names.
+rec() {
+    srun --ntasks=1 --cpus-per-task=1 --mem=0 --job-name="$1" true < /dev/null > /dev/null 2>&1 || true
+}
+fail_step() {
+    rec "global-fail-$1"
+    exit 2
+}
+
+mkdir -p "$WORK" || fail_step workdir
+rec "global-node-$(hostname | tr -cd 'A-Za-z0-9_.-' | cut -c1-30)"
+
+git clone --depth 1 --no-tags --branch "$BRANCH" "$REMOTE" "$SOURCE" > "$WORK/clone.log" 2>&1 \
+    || fail_step clone
+[[ "$(git -C "$SOURCE" rev-parse HEAD)" == "$COMMIT" ]] || fail_step commit
+rec "global-commit-$COMMIT"
+rec "global-tree-$(git -C "$SOURCE" rev-parse HEAD:self-hosted)"
 
 GEN1="$WORK/madaros.gen1"
 BUILD_RC=0
-(cd "$ROOT" && SOUNIO_BUILD_LOCK="$WORK/build.lock" bash scripts/ci/build_modular_madaros.sh "$GEN1" > "$WORK/gen1-build.log" 2>&1) || BUILD_RC=$?
-printf 'gen1_build_rc=%s\n' "$BUILD_RC" >> "$WORK/metadata.txt"
+(cd "$SOURCE" && SOUNIO_BUILD_LOCK="$WORK/build.lock" bash scripts/ci/build_modular_madaros.sh "$GEN1" > "$WORK/gen1-build.log" 2>&1) || BUILD_RC=$?
+rec "global-gen1-build-rc${BUILD_RC}"
 
 GATE_RC=0
 if [[ "$BUILD_RC" -eq 0 && -x "$GEN1" ]]; then
-    (cd "$ROOT" && SOUNIO_MADAROS_NOCACHE=1 MADAROS_BIN="$GEN1" \
+    (cd "$SOURCE" && SOUNIO_MADAROS_NOCACHE=1 MADAROS_BIN="$GEN1" \
         SOUNIO_MADAROS_FP_DIR="$WORK/fixed-point" \
         bash scripts/ci/madaros_fixed_point_gate.sh > "$WORK/fixed-point.log" 2>&1) || GATE_RC=$?
 else
     GATE_RC=2
 fi
-printf 'fixed_point_gate_rc=%s\n' "$GATE_RC" >> "$WORK/metadata.txt"
+rec "global-gate-rc${GATE_RC}"
 
-for artifact in "$GEN1" "$WORK/fixed-point/madaros.gen2" "$WORK/fixed-point/madaros.gen3"; do
+record_artifact() {
+    local label="$1" artifact="$2"
     if [[ -f "$artifact" ]]; then
-        sha256sum "$artifact"
+        rec "global-${label}-$(sha256sum "$artifact" | cut -c1-64)"
     else
-        printf 'MISSING %s\n' "$artifact"
+        rec "global-${label}-missing"
     fi
-done > "$WORK/artifact-sha256.txt"
-
-cp "$WORK/metadata.txt" "$RECEIPT_DIR/job-${JOB}.metadata.txt"
-cp "$WORK/artifact-sha256.txt" "$RECEIPT_DIR/job-${JOB}.artifact-sha256.txt"
-cp "$WORK/gen1-build.log" "$RECEIPT_DIR/job-${JOB}.gen1-build.log" 2>/dev/null || true
-cp "$WORK/fixed-point.log" "$RECEIPT_DIR/job-${JOB}.fixed-point.log" 2>/dev/null || true
+}
+record_artifact gen1 "$GEN1"
+record_artifact gen2 "$WORK/fixed-point/madaros.gen2"
+record_artifact gen3 "$WORK/fixed-point/madaros.gen3"
 
 exit "$GATE_RC"
