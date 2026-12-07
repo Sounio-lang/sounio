@@ -2,7 +2,7 @@
 # N-21 lineage semantics — frozen prediction header.
 # The source commit is filled with the pushed WIP commit before submission;
 # the prediction block above the build is never edited after the first build.
-# SOURCE_COMMIT: 70516a5a974b10a643c359899f3f22d0abb55e37
+# SOURCE_COMMIT: ece23041e1bcbd0aa9847b6cd981a3ace2e32799
 # PREDICTION_FILE: claude/research/2026-12-07-n21-lineage-v2-prediction.md
 # ESTIMATE: about 900 new Lean lines; about 15 minutes Slurm wall time.
 # P1: retaining p and St.pc makes all-n erasure exact for arbitrary Phys.
@@ -28,7 +28,7 @@
 
 set -euo pipefail
 export LC_ALL=C
-source_commit=70516a5a974b10a643c359899f3f22d0abb55e37
+source_commit=ece23041e1bcbd0aa9847b6cd981a3ace2e32799
 remote=https://github.com/Sounio-lang/sounio.git
 root=/orangefs/training/claude/n21-lineage
 out="$root/job-$SLURM_JOB_ID"
