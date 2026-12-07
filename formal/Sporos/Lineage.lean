@@ -142,6 +142,23 @@ def observeRes : Res → Nat × List Nat ⊕ (StateObs) ⊕ Err
   | .halt c out => Sum.inl (c, out.map Prod.fst)
   | .fail e => Sum.inr (Sum.inr e)
 
+def stateRel (a : StL) (b : St) : Prop := observeL a = observe b
+
+def primRel : PRL → PR → Prop
+  | .ok res s, .ok res' s' => res.map ValL.w = res'.map Val.w ∧ stateRel s s'
+  | .halt c, .halt c' => c = c'
+  | .fail e, .fail e' => e = e'
+  | _, _ => False
+
+def resRel : ResL → Res → Prop
+  | .next s, .next s' => stateRel s s'
+  | .halt c out, .halt c' out' => c = c' ∧ out.map Prod.fst = out'.map Prod.fst
+  | .fail e, .fail e' => e = e'
+  | _, _ => False
+
+@[simp] theorem observe_eraseState (s : StL) : observeL s = observe (eraseState s) := by
+  rfl
+
 /-! ### Primitive execution without `St.pc` -/
 
 def tfindL : List (Nat × ValL) → Nat → Option ValL
@@ -253,6 +270,15 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .confget, [a] => .ok [mk (ph.conf a.d), t a] s
   | .demand, [th, a] => if ph.conf a.d < th.w then .fail .demand else .ok [t a] s
   | _, _ => .fail .underflow
+
+theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
+    primRel (execPrimL ph p args s o)
+      (execPrim ph p (args.map eraseVal) (eraseState s) o) := by
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp [execPrimL, execPrim, primRel, stateRel, observeL, observe, eraseState,
+      eraseVal, tagL, tag, StL.ld, St.ld, StL.st, St.st, tfindL, tfind] <;>
+    (try split <;> simp_all)
 
 /-! ### One step and runs -/
 
