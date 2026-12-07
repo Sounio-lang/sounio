@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# L2 merge RSS probe. Instantiated from the canonical gen2 template, with two
+# sequential measurement arms and marker-step receipts added for this lane only.
+#SBATCH --job-name=l2-merge-rss
+#SBATCH --partition=cpu-hpc,gpu-orangefs
+#SBATCH --qos=selfcompile
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=48G
+#SBATCH --time=04:30:00
+#SBATCH --chdir=/tmp
+#SBATCH --gres=none
+#SBATCH --no-requeue
+#SBATCH --output=@OUTPUT_DIR@/job-%j.log
+# FROZEN PREDICTIONS — written before submission; do not edit after submission.
+# P1 (L2): B's VmRSS jump over merge_begin->merge_end exceeds A's by >= 4 GiB; A's merge jump < 1 GiB.
+# P2 (L2): over parse alone, B/A wall <= 1.5 and B-A RSS difference at parse_end < 1 GiB.
+# P3 (L2): merge step B/A wall >= 3.
+# FALSIFIER-1: gap already present at parse_end => mechanism is in parsing.
+# FALSIFIER-2: no step before typecheck_begin with B-A gap >= 4 GiB => 29217 begin reading was a marker artifact.
+pin=@COMMIT@
+set -euo pipefail
+
+work=/tmp/l2-merge-rss-$SLURM_JOB_ID
+out=@OUTPUT_DIR@/$SLURM_JOB_ID
+mkdir -p "$work"/{home,tmp} "$out"
+export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
+awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > "$work/ca.crt"
+grep -q 'BEGIN CERTIFICATE' "$work/ca.crt"
+git init -q "$work/src"
+cd "$work/src"
+git -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$pin"
+printf '%s\n' "$pin" > "$out/head"
+printf '%s\n' "$(hostname -s)" > "$out/node"
+printf '%s\n' "${SLURM_JOB_ID}" > "$out/job-id"
+printf '%s\n' "${SLURM_JOB_PARTITION:-unknown}" > "$out/partition"
+printf '%s\n' "${SLURM_JOB_QOS:-selfcompile}" > "$out/qos"
+ulimit -s 1048576
+export SOUNIO_STDLIB_PATH="$PWD/stdlib" out work pin
+export SOUNIO_BUILD_LOCK="$work/build.lock" SOUNIO_MADAROS_NOCACHE=1
+export SOUNIO_MADAROS_CACHE="$work/cache"
+export SOUNIO_NV2_HANDLE_LOG2=28
+
+step() {
+  local n=$1
+  shift
+  srun -N1 -n1 -c "${SLURM_CPUS_PER_TASK}" --chdir="$PWD" --mem=0 --job-name="r-$n" "$@" </dev/null
+}
+
+# Marker steps make the in-process boundary values queryable through sacct. The
+# compiler log remains the authoritative record; the step name is a compact,
+# scheduler-visible duplicate of the same mark.
+marker_step() {
+  local n=$1
+  srun -N1 -n1 -c "${SLURM_CPUS_PER_TASK}" --chdir="$PWD" --mem=0 --job-name="r-$n" /usr/bin/true </dev/null
+}
+
+step build-gen1 bash scripts/ci/build_modular_madaros.sh "$work/gen1" > "$out/build-gen1.log" 2>&1
+chmod +x "$work/gen1"
+sha256sum "$work/gen1" > "$out/gen1.sha256"
+
+run_compile() {
+  local arm=$1
+  local compiler=$2
+  local output=$3
+  local stop_at=${4:-}
+  if [[ -n "$stop_at" ]]; then
+    SOUNIO_STAGE_STOP_AT="$stop_at" step "$arm" env SOUNIO_STAGE_NS=1 SOUNIO_STAGE_STOP_AT="$stop_at" bash -c '
+      source scripts/lib/souc_invoke.sh
+      souc_compile "$1" "$2" "$3"
+    ' l2-arm "$compiler" self-hosted/compiler/main.sio "$output"
+  else
+    step "$arm" env SOUNIO_STAGE_NS=1 bash -c '
+      source scripts/lib/souc_invoke.sh
+      souc_compile "$1" "$2" "$3"
+    ' l2-arm "$compiler" self-hosted/compiler/main.sio "$output"
+  fi
+}
+
+set +e
+run_compile A "$work/gen1" "$work/gen2" > "$out/A.log" 2>&1
+rc_a=$?
+set -e
+printf '%s\n' "$rc_a" > "$out/A.rc"
+if ((rc_a != 0)); then
+  printf 'A failed before marker analysis (rc=%s)\n' "$rc_a" > "$out/status"
+  exit "$rc_a"
+fi
+test -s "$work/gen2"
+chmod +x "$work/gen2"
+sha256sum "$work/gen2" > "$out/gen2.sha256"
+
+set +e
+run_compile B "$work/gen2" "$work/gen3-stop" typecheck_begin > "$out/B.log" 2>&1
+rc_b=$?
+set -e
+printf '%s\n' "$rc_b" > "$out/B.rc"
+
+parse_marks() {
+  local arm=$1
+  local log=$2
+  local marks="$out/$arm.marks.tsv"
+  awk '
+    $1 == "stage_ns:" {
+      delete v
+      for (i = 2; i <= NF; i++) {
+        split($i, p, "=")
+        v[p[1]] = p[2]
+      }
+      if (v["mark"] != "" && v["wall_ns"] != "" && v["cpu_us"] != "" && v["rss_kib"] != "" && v["hwm_kib"] != "") {
+        print v["mark"] "\t" (v["module"] == "" ? "-" : v["module"]) "\t" v["wall_ns"] "\t" v["cpu_us"] "\t" v["rss_kib"] "\t" v["hwm_kib"]
+      }
+    }
+  ' "$log" > "$marks"
+  test -s "$marks"
+}
+
+parse_marks A "$out/A.log"
+parse_marks B "$out/B.log"
+
+last_mark_line() {
+  local file=$1
+  local mark=$2
+  awk -F '\t' -v m="$mark" '$1 == m { line=$0 } END { if (line != "") print line }' "$file"
+}
+
+metric_from_line() {
+  local line=$1
+  local column=$2
+  printf '%s\n' "$line" | awk -F '\t' -v c="$column" '{print $c}'
+}
+
+emit_mark_steps() {
+  local arm=$1
+  local marks="$out/$arm.marks.tsv"
+  local step_log="$out/$arm.marker-steps.log"
+  : > "$step_log"
+  while IFS=$'\t' read -r mark module wall_ns cpu_us rss_kib hwm_kib; do
+    local step_mark="$mark"
+    if [[ "$module" != "-" ]]; then step_mark="${step_mark}-m${module}"; fi
+    local wall_s=$((wall_ns / 1000000000))
+    local cpu_s=$((cpu_us / 1000000))
+    local rss_mib=$((rss_kib / 1024))
+    local hwm_mib=$((hwm_kib / 1024))
+    local name="${arm}-${step_mark}-w${wall_s}-c${cpu_s}-rss${rss_mib}-hwm${hwm_mib}"
+    if marker_step "$name" >> "$step_log" 2>&1; then
+      printf '%s\n' "r-$name" >> "$step_log"
+    else
+      printf '%s\n' "marker_step_failed r-$name" >> "$step_log"
+      return 1
+    fi
+  done < "$marks"
+}
+
+emit_mark_steps A
+emit_mark_steps B
+test "$rc_b" = 0
+grep -q '^stage_ns: mark=typecheck_begin ' "$out/B.log"
+! grep -q '^stage_ns: mark=merge_begin ' "$out/B.log"
+
+a_merge_begin=$(last_mark_line "$out/A.marks.tsv" merge_begin)
+a_merge_end=$(last_mark_line "$out/A.marks.tsv" merge_end)
+b_merge_begin=$(last_mark_line "$out/B.marks.tsv" merge_begin || true)
+b_merge_end=$(last_mark_line "$out/B.marks.tsv" merge_end || true)
+a_parse_end=$(last_mark_line "$out/A.marks.tsv" parse_end)
+b_parse_end=$(last_mark_line "$out/B.marks.tsv" parse_end)
+a_begin=$(last_mark_line "$out/A.marks.tsv" begin)
+b_begin=$(last_mark_line "$out/B.marks.tsv" begin)
+a_typecheck_begin=$(last_mark_line "$out/A.marks.tsv" typecheck_begin)
+b_typecheck_begin=$(last_mark_line "$out/B.marks.tsv" typecheck_begin)
+
+prediction_p1="NOT_HELD (B stopped before merge)"
+prediction_p3="NOT_HELD (B stopped before merge)"
+prediction_p2="NOT_HELD (missing parse markers)"
+falsifier_parse_gap="NOT_EVALUATED"
+falsifier_begin_artifact="NOT_EVALUATED"
+
+if [[ -n "$a_parse_end" && -n "$b_parse_end" && -n "$a_begin" && -n "$b_begin" ]]; then
+  a_parse_wall=$(metric_from_line "$a_parse_end" 3)
+  b_parse_wall=$(metric_from_line "$b_parse_end" 3)
+  a_begin_rss=$(metric_from_line "$a_begin" 5)
+  b_begin_rss=$(metric_from_line "$b_begin" 5)
+  a_parse_rss=$(metric_from_line "$a_parse_end" 5)
+  b_parse_rss=$(metric_from_line "$b_parse_end" 5)
+  parse_rss_delta=$((b_parse_rss - a_parse_rss))
+  ((parse_rss_delta < 0)) && parse_rss_delta=$((-parse_rss_delta))
+  if ((a_parse_wall > 0 && b_parse_wall * 2 <= a_parse_wall * 3 && parse_rss_delta < 1048576)); then
+    prediction_p2="HELD"
+  else
+    prediction_p2="NOT_HELD"
+  fi
+  parse_gap=$((b_parse_rss - a_parse_rss))
+  if ((parse_gap >= 4194304)); then falsifier_parse_gap="TRUE"; else falsifier_parse_gap="FALSE"; fi
+fi
+
+# No pre-typecheck boundary may show a >=4 GiB B-A RSS gap. The files are
+# ordered chronologically, so stop the comparison at typecheck_begin.
+max_pre_typecheck_gap=0
+if [[ -n "$a_typecheck_begin" && -n "$b_typecheck_begin" ]]; then
+  max_pre_typecheck_gap=$(awk -F '\t' '
+    FNR == NR { a[$1 FS $2] = $5; next }
+    $1 == "typecheck_begin" { exit }
+    (($5 - a[$1 FS $2]) > max) { max = $5 - a[$1 FS $2] }
+    END { print (max == "" ? 0 : max) }
+  ' "$out/A.marks.tsv" "$out/B.marks.tsv")
+  if ((max_pre_typecheck_gap < 4194304)); then falsifier_begin_artifact="HELD"; else falsifier_begin_artifact="FALSE"; fi
+fi
+
+{
+  printf 'P1=%s\n' "$prediction_p1"
+  printf 'P2=%s\n' "$prediction_p2"
+  printf 'P3=%s\n' "$prediction_p3"
+  printf 'FALSIFIER_PARSE_GAP=%s\n' "$falsifier_parse_gap"
+  printf 'FALSIFIER_BEGIN_ARTIFACT=%s\n' "$falsifier_begin_artifact"
+  printf 'MAX_PRE_TYPECHECK_B_MINUS_A_RSS_KIB=%s\n' "$max_pre_typecheck_gap"
+} > "$out/PREDICTIONS.txt"
+
+printf 'A and B marker logs parsed; B stopped after typecheck_begin\n' > "$out/status"
+step receipt-pass true
+exit 0
+__CA_BUNDLE__

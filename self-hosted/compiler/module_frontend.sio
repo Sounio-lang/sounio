@@ -95,6 +95,112 @@ fn module_frontend_global_init_compile_end() with Mut {
     lower_compile_error_scope_end()
 }
 
+// L2 probe clock (SOUNIO_STAGE_NS=1). The marker is deliberately in the
+// compiler process: VmRSS is the resident set at the boundary and VmHWM is the
+// kernel high-water value at that same boundary. The optional stop gate is used
+// only by the measurement job's gen2 arm to end immediately after
+// typecheck_begin. Production output is unchanged unless the clock is enabled.
+var MF_STAGE_TS: [i64; 2] = [0; 2]
+var MF_STAGE_RU: [i64; 18] = [0; 18]
+var MF_STAGE_T0: i64 = 0
+var MF_STAGE_STATE: i64 = 0 - 1
+var MF_STAGE_STOP_AT: string = ""
+
+fn mf_stage_clock_enabled() -> bool with IO, Mut, Panic, Div {
+    if MF_STAGE_STATE < 0 {
+        MF_STAGE_STATE = if read_env("SOUNIO_STAGE_NS") == "1" { 1 } else { 0 }
+        MF_STAGE_STOP_AT = read_env("SOUNIO_STAGE_STOP_AT")
+    }
+    MF_STAGE_STATE == 1
+}
+
+// Return the decimal KiB value on a /proc/self/status line such as VmRSS or
+// VmHWM. Reading both values from one status snapshot avoids mixing samples.
+fn mf_stage_status_kib(data: string, label: string) -> i64 with Mut, Panic, Div {
+    let n = str_len(data)
+    let label_len = str_len(label)
+    var i: i64 = 0
+    while i + label_len <= n {
+        var matches = true
+        var j: i64 = 0
+        while j < label_len {
+            if str_char_at(data, i + j) != str_char_at(label, j) {
+                matches = false
+                break
+            }
+            j = j + 1
+        }
+        if matches && (i == 0 || str_char_at(data, i - 1) == 10) {
+            var k = i + label_len
+            while k < n && str_char_at(data, k) != 58 { k = k + 1 }
+            if k < n {
+                k = k + 1
+                while k < n && (str_char_at(data, k) == 32 || str_char_at(data, k) == 9) {
+                    k = k + 1
+                }
+                var value: i64 = 0
+                var seen = false
+                while k < n {
+                    let c = str_char_at(data, k)
+                    if c < 48 || c > 57 { break }
+                    value = value * 10 + c - 48
+                    seen = true
+                    k = k + 1
+                }
+                if seen { return value }
+            }
+        }
+        i = i + 1
+    }
+    0
+}
+
+fn mf_stage_sample(mark: string, module_index: i64, has_module: bool) with IO, Mut, Panic, Div, Alloc {
+    let rc_t = syscall6(228, 1, &! MF_STAGE_TS, 0, 0, 0, 0)
+    let now = MF_STAGE_TS[0 as usize] * 1000000000 + MF_STAGE_TS[1 as usize]
+    if MF_STAGE_T0 == 0 { MF_STAGE_T0 = now }
+    let rc_r = syscall6(98, 0, &! MF_STAGE_RU, 0, 0, 0, 0)
+    let cpu_us = (MF_STAGE_RU[0 as usize] + MF_STAGE_RU[2 as usize]) * 1000000 + MF_STAGE_RU[1 as usize] + MF_STAGE_RU[3 as usize]
+    let status = read_file("/proc/self/status")
+    let rss_kib = mf_stage_status_kib(status, "VmRSS")
+    let hwm_kib = mf_stage_status_kib(status, "VmHWM")
+    print("stage_ns: mark=")
+    print(mark)
+    if has_module {
+        print(" module=")
+        print_int(module_index)
+    }
+    print(" wall_ns=")
+    print_int(now - MF_STAGE_T0)
+    print(" cpu_us=")
+    print_int(cpu_us)
+    print(" rss_kib=")
+    print_int(rss_kib)
+    print(" hwm_kib=")
+    print_int(hwm_kib)
+    if rc_t != 0 || rc_r != 0 { print(" clock_error=1") }
+    print("\n")
+    if str_eq(MF_STAGE_STOP_AT, "typecheck_begin") && str_eq(mark, "typecheck_begin") {
+        syscall6(60, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+fn mf_stage_mark(mark: string, line: string) with IO, Mut, Panic, Div, Alloc {
+    print(line)
+    if !mf_stage_clock_enabled() { return }
+    mf_stage_sample(mark, 0, false)
+}
+
+fn mf_stage_mark_module(mark: string, module_index: i64) with IO, Mut, Panic, Div, Alloc {
+    if !mf_stage_clock_enabled() { return }
+    print("imported_compile: ")
+    print(mark)
+    print(" module=")
+    print_int(module_index)
+    print("\n")
+    mf_stage_sample(mark, module_index, true)
+}
+
 // Memoised: read_env allocates and the runtime allocator never reclaims,
 // so a gate evaluated at every call site leaks on every call. CHECKED is
 // separate from the value because "off" and "not yet read" are different.
@@ -7682,11 +7788,11 @@ fn module_frontend_compile_imported_to_file_target_impl(
     // imported module f64 constants (e.g. stats::densities::DE_LN_SQRT_2PI) remain
     // in GLOBAL_VAR_INIT_* until BSS slots are seeded at lower time.
     module_frontend_global_init_compile_begin()
-    print("imported_compile: begin\n")
+    mf_stage_mark("begin", "imported_compile: begin\n")
     var trace = empty_load_multimodule_ir_trace()
-    print("imported_compile: load_begin\n")
+    mf_stage_mark("load_begin", "imported_compile: load_begin\n")
     let main_prog = load_module_file(main_path)
-    print("imported_compile: load_done\n")
+    mf_stage_mark_module("parse_end", 0)
     if parser_last_error_count() > 0 {
         print("Parse failed during imported compile\n")
         module_frontend_global_init_compile_end()
@@ -7752,6 +7858,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(file_path) {
                         programs[loaded] = load_module_file(file_path)
+                        mf_stage_mark_module("parse_end", loaded)
                         module_frontend_store_string_slot(&! file_paths, loaded, file_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -7783,6 +7890,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(soft_path) {
                         programs[loaded] = load_module_file(soft_path)
+                        mf_stage_mark_module("parse_end", loaded)
                         module_frontend_store_string_slot(&! file_paths, loaded, soft_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -7804,6 +7912,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
                     visited_count = visited_count + 1
                     if file_exists(fmt_path) {
                         programs[loaded] = load_module_file(fmt_path)
+                        mf_stage_mark_module("parse_end", loaded)
                         module_frontend_store_string_slot(&! file_paths, loaded, fmt_path)
                         loaded = loaded + 1
                         trace.loaded_modules = loaded
@@ -7862,7 +7971,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
     }
 
     trace.last_stage = "typecheck"
-    print("imported_compile: typecheck_begin\n")
+    mf_stage_mark("typecheck_begin", "imported_compile: typecheck_begin\n")
     // WP-A3 + Wave12: when a cross-module generic is instantiated, monomorphize
     // the merged item list (drops E008 CDElementExact__T mono-mismatch) AND
     // lower the monomorphized list as a freestanding single module. Leaving
@@ -7887,7 +7996,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
     } else {
         verdict = check_modules_verdict_boot4(&! programs, loaded)
     }
-    print("imported_compile: typecheck_done\n")
+    mf_stage_mark("typecheck_done", "imported_compile: typecheck_done\n")
     if verdict != 0 {
         print("Type check failed during imported IR merge\n")
         module_frontend_global_init_compile_end()
@@ -7915,7 +8024,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
     }
 
     trace.last_stage = "lower_merge"
-    print("imported_compile: lower_begin\n")
+    mf_stage_mark("merge_begin", "imported_compile: merge_begin\n")
     lower_untyped_field_trace_init()
     var used_specialized: bool = false
     var lowered: ModuleFrontendLowerDirectBoxResult = module_frontend_lower_direct_box_error("uninitialized")
@@ -7932,7 +8041,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
     } else {
         lowered = module_frontend_lower_programs_array_direct_box(&! programs, loaded, &! trace)
     }
-    print("imported_compile: lower_done\n")
+    mf_stage_mark("merge_end", "imported_compile: merge_end\n")
     lower_untyped_field_trace_dump()
     if lower_strict_field_report() > 0 {
         print("IR lowering refused: field indices guessed instead of read from the type (SOUNIO_STRICT_FIELD=1)\n")
@@ -8083,7 +8192,7 @@ fn module_frontend_compile_imported_to_file_target_impl(
     if module_frontend_dump_merged_calls_enabled() {
         ir_module_dump_merge_calls(&(*module_box))
     }
-    print("compile_stage: merged_cleanup_begin\n")
+    mf_stage_mark("merged_cleanup_begin", "compile_stage: merged_cleanup_begin\n")
     if optimize {
         module_frontend_load_ocp_skip_mask()
         let cleanup_receipt = opt_cleanup_module_inplace(&! (*module_box))
@@ -8095,10 +8204,10 @@ fn module_frontend_compile_imported_to_file_target_impl(
     // Finalization and cleanup are complete; codegen receives an immutable
     // module reference after this audit snapshot. Sealed, so that claim is
     // checked rather than asserted -- see the single route above.
-    print("compile_stage: merged_seal_begin\n")
+    mf_stage_mark("merged_seal_begin", "compile_stage: merged_seal_begin\n")
     let merged_sealed = ir_module_seal_functions(&(*module_box))
     module_frontend_print_seal_receipt("merged", merged_sealed, fn_count)
-    print("compile_stage: merged_ordered_audit_begin\n")
+    mf_stage_mark("merged_ordered_audit_begin", "compile_stage: merged_ordered_audit_begin\n")
     module_frontend_print_ordered_path_receipt("merged-final", optimize, &(*module_box))
     parser_reset_last_errors()
     // Last barrier before the ELF is written. The OR into had_error at every
@@ -8123,12 +8232,12 @@ fn module_frontend_compile_imported_to_file_target_impl(
         module_frontend_global_init_compile_end()
         return 1
     }
-    print("compile_stage: merged_float_probe_begin\n")
+    mf_stage_mark("merged_float_probe_begin", "compile_stage: merged_float_probe_begin\n")
     module_frontend_print_float_bits_probe("merged", &(*module_box))
     let target_spec = native_resolve_target(requested_target, "auto", explicit_target)
-    print("compile_stage: merged_native_emit_begin\n")
+    mf_stage_mark("merged_native_emit_begin", "compile_stage: merged_native_emit_begin\n")
     let write_rc = compile_native_v2_preview_to_file(&(*module_box), target_spec, output_path)
-    print("compile_stage: merged_native_emit_end\n")
+    mf_stage_mark("merged_native_emit_end", "compile_stage: merged_native_emit_end\n")
     if write_rc != 0 {
         print("Error: Failed to write native binary to ")
         print(output_path)
