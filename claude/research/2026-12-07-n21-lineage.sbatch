@@ -11,7 +11,77 @@
 # P4: W10 CHECKPROG remains false and is uncovered by labels_sound_lineage.
 # P5: about 850 Lean lines and 15 minutes wall time.
 #
-# The executable body will be completed before submission with the source
-# commit, self-contained checkout, Lean 4.33.0 build, instrumentation, and
-# receipt/hash collection. It is intentionally not submitted in this skeleton.
+# The prediction above is frozen. The source commit line is filled with the
+# pushed WIP commit before submission; the fetched tree is checked exactly.
+# The body is self-contained so the job has no worktree access.
+#SBATCH --job-name=n21-lineage
+#SBATCH --no-requeue
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=normal
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --time=02:00:00
+#SBATCH --chdir=/tmp
+#SBATCH --output=/var/lib/cephfs-slurm/training/claude/n21-lineage/slurm-%j.out
+#SBATCH --error=/var/lib/cephfs-slurm/training/claude/n21-lineage/slurm-%j.err
+
+set -euo pipefail
+export LC_ALL=C
+source_commit=PENDING_WIP_COMMIT
+remote=https://github.com/Sounio-lang/sounio.git
+root=/var/lib/cephfs-slurm/training/claude/n21-lineage
+out="$root/job-$SLURM_JOB_ID"
+work="/tmp/n21-lineage-$SLURM_JOB_ID"
+mkdir -m 700 -p "$work/home/.cache" "$out" "$out/inputs" "$out/checkout"
+export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache"
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSL_CAINFO="$work/ca.crt" SSL_CERT_FILE="$work/ca.crt"
+exec > >(tee "$out/job.stdout") 2> >(tee "$out/job.stderr" >&2)
+
+finish() {
+  rc=$?
+  trap - EXIT
+  printf '%s\n' "$rc" > "$out/exit-code"
+  (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS) || true
+  rm -rf -- "$work"
+  exit "$rc"
+}
+trap finish EXIT
+
+awk 'p { print } /^__CA_BUNDLE__$/ { p=1 }' "$0" > "$GIT_SSL_CAINFO"
+grep -q 'BEGIN CERTIFICATE' "$GIT_SSL_CAINFO"
+sed '/^__CA_BUNDLE__$/q' "$0" > "$out/inputs/2026-12-07-n21-lineage.sbatch"
+printf 'node=%s\njob=%s\npartition=%s\nqos=%s\n' "$(hostname)" "$SLURM_JOB_ID" "$SLURM_JOB_PARTITION" "$SLURM_JOB_QOS" | tee "$out/allocation.txt"
+
+git init -q "$work/repo"
+git -C "$work/repo" remote add origin "$remote"
+git -C "$work/repo" fetch --depth 1 --no-tags origin "$source_commit"
+git -C "$work/repo" checkout -q -f --detach FETCH_HEAD
+got=$(git -C "$work/repo" rev-parse HEAD)
+printf 'HEAD=%s expected=%s\n' "$got" "$source_commit" | tee "$out/revisions.txt"
+[[ "$got" == "$source_commit" ]]
+git -C "$work/repo" archive HEAD formal | tar -x -C "$out/checkout"
+git -C "$work/repo" show HEAD:claude/research/2026-12-07-n21-lineage-prediction.md > "$out/inputs/prediction-from-commit.md"
+sha256sum "$out/inputs/prediction-from-commit.md" | tee "$out/inputs/prediction.sha256"
+
+lean_root=/orangefs/training/claude/n01-lean-4.33.0/lean-4.33.0-linux
+export PATH="$lean_root/bin:$PATH"
+printf 'lean=%s\nlake=%s\n' "$(command -v lean)" "$(command -v lake)" | tee "$out/lean-toolchain.txt"
+
+srun --exclusive --job-name=r-lineage-compile bash -c '
+  set -euo pipefail
+  d=/tmp/n21-lineage-lean-$SLURM_JOB_ID
+  mkdir -m 700 -p "$d/home/.cache" "$d/formal"
+  export HOME="$d/home" XDG_CACHE_HOME="$d/home/.cache"
+  cp -a "$1/formal/." "$d/formal/"
+  cd "$d/formal"
+  for m in Core Step Check Safe SafeStep Labels Run LabelsSound Asm Asm1 AsmExamples Asm1Examples Lineage LineageTest; do
+    "$2/bin/lean" -o "$d/formal/Sporos/$m.olean" "$d/formal/Sporos/$m.lean" >> "$3" 2>&1
+  done
+  rm -rf -- "$d"
+' bash "$out/checkout" "$lean_root" "$out/lean-build.log"
+
+printf 'COMPILE_PASS\n' | tee "$out/status.txt"
+__CA_BUNDLE__
 
