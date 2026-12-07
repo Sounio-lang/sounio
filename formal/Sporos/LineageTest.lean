@@ -2,7 +2,7 @@ import Sporos.Lineage
 
 namespace Sporos
 
-example (o : Origin) (v : ValL) : (tagL o v).w = v.w := by
+theorem tagL_word (o : Origin) (v : ValL) : (tagL o v).w = v.w := by
   rfl
 
 def epistemicCounterexample : Prog where
