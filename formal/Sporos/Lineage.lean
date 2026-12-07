@@ -459,9 +459,23 @@ theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
   | succ n ih =>
     cases hs : stepL pr ph s with
     | next t =>
-      simp [runL, hs, stepL_erase, ih]
-    | halt c out => simp [runL, hs]
-    | fail e => simp [runL, hs]
+      have he := stepL_erase pr ph s
+      rw [hs] at he
+      have he' : step pr ph (eraseState s) = .next (eraseState t) := by
+        simpa [eraseResL] using he.symm
+      simp [runL, hs, run, he', ih]
+    | halt c out =>
+      have he := stepL_erase pr ph s
+      rw [hs] at he
+      have he' : step pr ph (eraseState s) = .halt c out := by
+        simpa [eraseResL] using he.symm
+      simp [runL, hs, run, he']
+    | fail e =>
+      have he := stepL_erase pr ph s
+      rw [hs] at he
+      have he' : step pr ph (eraseState s) = .fail e := by
+        simpa [eraseResL] using he.symm
+      simp [runL, hs, run, he']
 
 /-! ### The data-only projection used by the label theorem -/
 
