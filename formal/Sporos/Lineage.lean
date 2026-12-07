@@ -163,6 +163,18 @@ def resRel : ResL → Res → Prop
   simp [observeL, observe, eraseState, wordsL, words, frameShapeL, frameShape,
     tabWordsL, tabWords, eraseFrame, eraseVal]
 
+@[simp] theorem wordsL_eraseVal (vs : List ValL) :
+    wordsL vs = words (vs.map eraseVal) := by
+  simp [wordsL, words, eraseVal]
+
+@[simp] theorem frameShapeL_eraseFrame (f : FrameL) :
+    frameShapeL f = frameShape (eraseFrame f) := by
+  simp [frameShapeL, frameShape, eraseFrame, wordsL, words, eraseVal]
+
+@[simp] theorem tabWordsL_eraseVal (t : List (Nat × ValL)) :
+    tabWordsL t = tabWords (t.map fun (k, v) => (k, eraseVal v)) := by
+  simp [tabWordsL, tabWords, eraseVal]
+
 theorem stateRel_eraseState (s : StL) : stateRel s (eraseState s) := by
   refine ⟨?_, observe_eraseState s⟩
   simp [coreRel, eraseState]
@@ -376,13 +388,24 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
 theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
     resRel (stepL pr ph s) (step pr ph (eraseState s)) := by
   cases hrs : s.rs with
-  | nil => simp [stepL, step, hrs, resRel, eraseState]
+  | nil =>
+      have hsr : (eraseState s).rs = [] := by simp [eraseState, hrs]
+      simp [stepL, step, hrs, hsr, resRel, eraseState]
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
-    | none => simp [stepL, step, hrs, hfetch, resRel]
+    | none =>
+      have hsr : (eraseState s).rs = eraseFrame f :: rest.map eraseFrame := by
+        simp [eraseState, hrs]
+      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = none := by
+        simpa [eraseFrame] using hfetch
+      simp [stepL, step, hrs, hsr, hfetch, hfetch', resRel]
     | some ins =>
+      have hsr : (eraseState s).rs = eraseFrame f :: rest.map eraseFrame := by
+        simp [eraseState, hrs]
+      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = some ins := by
+        simpa [eraseFrame] using hfetch
       cases ins <;>
-        simp [stepL, step, hrs, hfetch, resRel, primRel, stateRel_eraseState,
+        simp [stepL, step, hrs, hsr, hfetch, hfetch', resRel, primRel, stateRel_eraseState,
           coreRel, stateRel, observeL, observe, eraseState, eraseVal,
           eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
           tfindL, tfind]
