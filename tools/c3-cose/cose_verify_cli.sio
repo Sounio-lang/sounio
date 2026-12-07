@@ -1,0 +1,232 @@
+//! tools/c3-cose/cose_verify_cli.sio
+//! Differential-test CLI for crypto::cose_sign1_slh (VERIFY ONLY).
+//! Same line protocol as tools/c3-cose/cose_twin.cpp. Tab-separated, binary as hex.
+//!   V <id> <pk> <aad> <object>
+//!       -> R <id> <accept> <stage> <calls> <compress> <payload_len> <sha256(payload)|->
+//!   F <id> <O|A> <first_bit> <end_bit> <pk> <aad> <object>
+//!   X <id> <O|A> <lo_bit> <hi_bit> <seed> <count> <pk> <aad> <object>
+//!       flips bits of the object (O) or the external_aad (A), one at a time:
+//!       every bit of [first, end), or `count` LCG-chosen bits of [lo, hi)
+//!       -> FL <id> <O|A> <lo> <hi> <tested> <accepted> <calls> <silent> <first_accepted>
+//!       `silent` counts verifications that reported a call but did no C2 hashing,
+//!       or reported none and did hashing (must be 0).
+
+use crypto::cbor::{CborBytes, cbor_bytes_empty}
+use crypto::slh_dsa_sha2_128s::{slh_reset_compress_count, slh_get_compress_count}
+use crypto::cose_sign1_slh::{
+    CoseSlhWork, CoseSlhReport, cose_slh_work_new, cose_slh_report_new, cose_sign1_slh_verify,
+    COSE_SLH_OK,
+}
+use crypto::sha256::{SHA256State, SHA256Digest, sha256_init, sha256_update_byte, sha256_finalize}
+
+var LINE: [u8; 600000] = [0; 600000]
+var FS: [i64; 16] = [0; 16]
+var FE: [i64; 16] = [0; 16]
+
+fn ch(i: i64) -> i64 with Panic { return (LINE[i as usize] as i64) & 255 }
+
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn field_int(f: i64) -> i64 with Mut, Panic {
+    var r: i64 = 0
+    var i: i64 = FS[f as usize]
+    while i < FE[f as usize] {
+        r = r * 10 + (ch(i) - 48)
+        i = i + 1
+    }
+    return r
+}
+
+// Decodes field f into dst; dst.len is the true byte length even when it exceeds
+// the buffer (the verifier then refuses on size without reading).
+fn decode_into(dst: &!CborBytes, f: i64) -> bool with Mut, Panic {
+    let s = FS[f as usize]
+    let n = FE[f as usize] - s
+    if (n & 1) != 0 { return false }
+    let blen = n >> 1
+    var i: i64 = 0
+    while i < blen {
+        let h0 = hex_nib(ch(s + (i << 1)))
+        let h1 = hex_nib(ch(s + (i << 1) + 1))
+        if h0 < 0 || h1 < 0 { return false }
+        if i < 70000 { (*dst).data[i as usize] = ((h0 << 4) | h1) as u8 }
+        i = i + 1
+    }
+    (*dst).len = blen
+    return true
+}
+
+fn decode_pk(pk: &![u8; 64], f: i64) -> i64 with Mut, Panic {
+    let s = FS[f as usize]
+    let blen = (FE[f as usize] - s) >> 1
+    var i: i64 = 0
+    while i < blen && i < 64 {
+        (*pk)[i as usize] = ((hex_nib(ch(s + (i << 1))) << 4) | hex_nib(ch(s + (i << 1) + 1))) as u8
+        i = i + 1
+    }
+    return blen
+}
+
+fn print_field(f: i64) with IO, Mut, Panic {
+    var i: i64 = FS[f as usize]
+    while i < FE[f as usize] {
+        print_char(ch(i))
+        i = i + 1
+    }
+}
+
+fn print_payload_sha(p: &CborBytes) with IO, Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < p.len {
+        sha256_update_byte(&!st, (p.data[i as usize] as i64) & 255)
+        i = i + 1
+    }
+    let d = sha256_finalize(st)
+    i = 0
+    while i < 32 {
+        let b = (d.bytes[i as usize] as i64) & 255
+        print_char(str_char_at("0123456789abcdef", b >> 4))
+        print_char(str_char_at("0123456789abcdef", b & 15))
+        i = i + 1
+    }
+}
+
+fn toggle(buf: &!CborBytes, bit: i64) with Mut, Panic {
+    let at = (bit >> 3) as usize
+    (*buf).data[at] = (((*buf).data[at] as i64) ^ (1 << ((bit & 7) as u8))) as u8
+}
+
+fn run_flips(
+    ws: &!CoseSlhWork, obj: &!CborBytes, aad: &!CborBytes, pk: &[u8; 64], pk_len: i64,
+    random: bool,
+) with IO, Mut, Panic, Div {
+    let on_aad = ch(FS[2]) == 65
+    let lo = field_int(3)
+    let hi = field_int(4)
+    var x: i64 = 0
+    var total: i64 = hi - lo
+    if random {
+        x = field_int(5)
+        total = field_int(6)
+    }
+    if hi <= lo { total = 0 }
+    var tested: i64 = 0
+    var accepted: i64 = 0
+    var calls: i64 = 0
+    var silent: i64 = 0
+    var first_acc: i64 = -1
+    var rep = cose_slh_report_new()
+    var step: i64 = 0
+    while step < total {
+        var bit: i64 = lo + step
+        if random {
+            x = (x * 1103515245 + 12345) & 2147483647
+            bit = lo + ((x >> 4) % (hi - lo))
+        }
+        if on_aad { toggle(aad, bit) } else { toggle(obj, bit) }
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(ws, obj, aad, pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+        if on_aad { toggle(aad, bit) } else { toggle(obj, bit) }
+        tested = tested + 1
+        calls = calls + rep.verifier_calls
+        if (rep.verifier_calls == 0 && hashed != 0) || (rep.verifier_calls != 0 && hashed == 0) {
+            silent = silent + 1
+        }
+        if verdict == COSE_SLH_OK {
+            accepted = accepted + 1
+            if first_acc < 0 { first_acc = bit }
+        }
+        step = step + 1
+    }
+    print("FL\t")
+    print_field(1)
+    print("\t")
+    print_field(2)
+    print("\t"); print_int(lo)
+    print("\t"); print_int(hi)
+    print("\t"); print_int(tested)
+    print("\t"); print_int(accepted)
+    print("\t"); print_int(calls)
+    print("\t"); print_int(silent)
+    print("\t"); print_int(first_acc)
+    print("\n")
+}
+
+fn process_line(
+    n: i64, ws: &!CoseSlhWork, obj: &!CborBytes, aad: &!CborBytes, pk: &![u8; 64],
+) with IO, Mut, Panic, Div {
+    if n <= 0 { return }
+    let op = ch(0)
+    if op == 35 { return }
+    var fc: i64 = 0
+    var cur: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        var sep = false
+        if i == n { sep = true } else { if ch(i) == 9 { sep = true } }
+        if sep {
+            if fc < 16 {
+                FS[fc as usize] = cur
+                FE[fc as usize] = i
+                fc = fc + 1
+            }
+            cur = i + 1
+        }
+        i = i + 1
+    }
+    var pk_field: i64 = -1
+    if op == 86 && fc == 5 { pk_field = 2 }
+    if op == 70 && fc == 8 { pk_field = 5 }
+    if op == 88 && fc == 10 { pk_field = 7 }
+    if pk_field < 0 { print("ERR fields\n"); return }
+    let pk_len = decode_pk(pk, pk_field)
+    if !decode_into(aad, pk_field + 1) { print("ERR hex\n"); return }
+    if !decode_into(obj, pk_field + 2) { print("ERR hex\n"); return }
+
+    if op == 86 {
+        var rep = cose_slh_report_new()
+        slh_reset_compress_count()
+        let verdict = cose_sign1_slh_verify(ws, obj, aad, pk, pk_len, &!rep)
+        let hashed = slh_get_compress_count()
+        print("R\t")
+        print_field(1)
+        print("\t"); if verdict == COSE_SLH_OK { print("1") } else { print("0") }
+        print("\t"); print_int(verdict)
+        print("\t"); print_int(rep.verifier_calls)
+        print("\t"); print_int(hashed)
+        print("\t"); print_int((*ws).payload.len)
+        print("\t")
+        if verdict == COSE_SLH_OK { print_payload_sha(&(*ws).payload) } else { print("-") }
+        print("\n")
+        return
+    }
+    run_flips(ws, obj, aad, pk, pk_len, op == 88)
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var ws = cose_slh_work_new()
+    var obj = cbor_bytes_empty()
+    var aad = cbor_bytes_empty()
+    var pk: [u8; 64] = [0; 64]
+    var n: i64 = 0
+    var b = read_byte()
+    while b != -1 {
+        if b == 10 {
+            process_line(n, &!ws, &!obj, &!aad, &!pk)
+            n = 0
+        } else {
+            if n >= 600000 { print("ERR line too long\n"); return 1 }
+            LINE[n as usize] = b as u8
+            n = n + 1
+        }
+        b = read_byte()
+    }
+    if n > 0 { process_line(n, &!ws, &!obj, &!aad, &!pk) }
+    return 0
+}
