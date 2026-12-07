@@ -65,10 +65,10 @@ def StL.ld (s : StL) (a n : Nat) : Option (Nat × Prov × Prov) :=
 
 def StL.st (s : StL) (a n v : Nat) (p d : Prov) : Option StL :=
   if a + n ≤ s.msize then
-    some { s with mem := fun x =>
+    some { s with mem := (fun x =>
       if a ≤ x ∧ x < a + n then
         ⟨v / 256 ^ (x - a) % 256, p, d⟩
-      else s.mem x }
+      else s.mem x) }
   else none
 
 def StL.setTop (s : StL) (f : FrameL) : StL :=
@@ -183,8 +183,12 @@ theorem erase_st (s : StL) (a n v : Nat) (p d : Prov) :
     (s.st a n v p d).map eraseState =
       (eraseState s).st a n v p := by
   unfold StL.st St.st
-  split <;> simp_all [eraseState, eraseVal]
-  · rfl
+  split
+  · simp_all [eraseState, eraseVal]
+    congr 1
+    funext x
+    by_cases h : a ≤ x ∧ x < a + n <;> simp [h]
+  · simp_all
 
 def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) : PRL :=
   let qp : Prov := (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o]
@@ -248,11 +252,11 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
     | none => .fail .bounds
   | .copy, [n, dst, src] =>
     if src.w + n.w ≤ s.msize ∧ dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := fun x =>
+      .ok [] { s with mem := (fun x =>
         if dst.w ≤ x ∧ x < dst.w + n.w then
           let v := s.mem (src.w + (x - dst.w))
           ⟨v.w, v.p ++ qp, v.d ++ qd⟩
-        else s.mem x }
+        else s.mem x) }
     else .fail .bounds
   | .fill, [b, n, dst] =>
     if dst.w + n.w ≤ s.msize then
@@ -516,8 +520,12 @@ theorem d_ld (s : StL) (a n : Nat) :
 theorem d_st (s : StL) (a n v : Nat) (p d : Prov) :
     (s.st a n v p d).map (dState) = (dState s).st a n v d := by
   unfold StL.st St.st
-  split <;> simp_all [dState, dVal]
-  · rfl
+  split
+  · simp_all [dState, dVal]
+    congr 1
+    funext x
+    by_cases h : a ≤ x ∧ x < a + n <;> simp [h]
+  · simp_all
 
 theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     dPRL (execPrimL ph p args s o) =
