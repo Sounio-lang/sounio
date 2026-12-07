@@ -1,0 +1,1 @@
+`crypto::slh_dsa_sha2_128s` adds FIPS 205 (August 2024) `SLH-DSA-SHA2-128s` pure-mode signature verification (`slh_verify` with context string and `slh_verify_internal`, verify-only with `signatures_created=0`).
