@@ -93,6 +93,10 @@ def eraseState (s : StL) : St :=
     tabs := s.tabs.map (List.map fun (k, v) => (k, eraseVal v)), inp := s.inp,
     ipos := s.ipos, out := s.out, pc := s.pc, step := s.step }
 
+theorem eraseState_setTop (s : StL) (f : FrameL) :
+    eraseState (s.setTop f) = (eraseState s).setTop (eraseFrame f) := by
+  cases hrs : s.rs <;> simp [StL.setTop, St.setTop, hrs, eraseState, eraseFrame]
+
 @[simp] theorem eraseVal_tagL (pc : Prov) (o : Origin) (v : ValL) :
     eraseVal (tagL pc o v) = tag pc o (eraseVal v) := by
   simp [eraseVal, tagL, tag]
@@ -122,10 +126,66 @@ def eraseState (s : StL) : St :=
     eraseState {s with out := out'} = {eraseState s with out := out'} := by
   rfl
 
+theorem erase_copy_state (s : StL) (n dst src : Nat) (qp qd : Prov) :
+    eraseState {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then
+        ⟨(s.mem (src + (x - dst))).w,
+          (s.mem (src + (x - dst))).p ++ qp,
+          (s.mem (src + (x - dst))).d ++ qd⟩
+      else s.mem x)} =
+    {eraseState s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then
+        ⟨((eraseState s).mem (src + (x - dst))).w,
+          ((eraseState s).mem (src + (x - dst))).p ++ qp⟩
+      else (eraseState s).mem x)} := by
+  cases s
+  simp only [eraseState, eraseVal]
+  congr 1
+  funext x
+  by_cases h : dst ≤ x ∧ x < dst + n <;> simp [h, eraseVal]
+
+theorem erase_fill_state (s : StL) (n dst : Nat) (w : Nat) (qp qd : Prov) :
+    eraseState {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then ⟨w % 256, qp, qd⟩ else s.mem x)} =
+    {eraseState s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then ⟨w % 256, qp⟩ else (eraseState s).mem x)} := by
+  cases s
+  simp only [eraseState, eraseVal]
+  congr 1
+  funext x
+  by_cases h : dst ≤ x ∧ x < dst + n <;> simp [h, eraseVal]
+
 def erasePRL : PRL → PR
   | .ok res s => .ok (res.map eraseVal) (eraseState s)
   | .halt c => .halt c
   | .fail e => .fail e
+
+theorem erase_copy_res (s : StL) (n dst src : Nat) (qp qd : Prov) :
+    erasePRL (.ok [] {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then
+        ⟨(s.mem (src + (x - dst))).w,
+          (s.mem (src + (x - dst))).p ++ qp,
+          (s.mem (src + (x - dst))).d ++ qd⟩
+      else s.mem x)}) =
+    .ok [] {eraseState s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then
+        ⟨((eraseState s).mem (src + (x - dst))).w,
+          ((eraseState s).mem (src + (x - dst))).p ++ qp⟩
+      else (eraseState s).mem x)} := by
+  simpa [erasePRL] using
+    congrArg (fun t : St => PR.ok [] t) (erase_copy_state s n dst src qp qd)
+
+theorem erase_fill_res (s : StL) (n dst : Nat) (w : Nat) (qp qd : Prov) :
+    erasePRL (.ok [] {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then ⟨w % 256, qp, qd⟩ else s.mem x)}) =
+    .ok [] {eraseState s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then ⟨w % 256, qp⟩ else (eraseState s).mem x)} := by
+  simpa [erasePRL] using
+    congrArg (fun t : St => PR.ok [] t) (erase_fill_state s n dst w qp qd)
+
+@[simp] theorem erasePRL_ite (q : Prop) [Decidable q] (x y : PRL) :
+    erasePRL (if q then x else y) = if q then erasePRL x else erasePRL y := by
+  split <;> rfl
 
 def eraseResL : ResL → Res
   | .next s => .next (eraseState s)
@@ -203,10 +263,34 @@ def tfindL : List (Nat × ValL) → Nat → Option ValL
     rcases h with ⟨k, v⟩
     by_cases h : k = x <;> simp [tfindL, tfind, h, ih]
 
+theorem erase_tabs_get (s : StL) (i : Nat) (h : i < s.tabs.length) :
+    (eraseState s).tabs[i]'(by simpa [eraseState] using h) =
+      (s.tabs[i]'h).map (fun (k, v) => (k, eraseVal v)) := by
+  simp [eraseState, List.getElem_map]
+
 theorem erase_ld (s : StL) (a n : Nat) :
     (s.ld a n).map (fun (w, p, d) => (w, p)) =
       (eraseState s).ld a n := by
   simp [StL.ld, St.ld, eraseState, eraseVal]
+
+theorem erase_ld_some (s : StL) (a n v : Nat) (p d : Prov)
+    (h : s.ld a n = some (v, p, d)) :
+    (eraseState s).ld a n = some (v, p) := by
+  have h' := congrArg (fun z => z.map (fun (w, p, d) => (w, p))) h
+  rw [erase_ld] at h'
+  simpa using h'
+
+theorem erase_ld_none (s : StL) (a n : Nat) (h : s.ld a n = none) :
+    (eraseState s).ld a n = none := by
+  have h' := congrArg (fun z => z.map (fun (w, p, d) => (w, p))) h
+  rw [erase_ld] at h'
+  simpa using h'
+
+@[simp] theorem erase_ld_rev (s : StL) (a n : Nat) :
+    (eraseState s).ld a n =
+      (s.ld a n).map (fun (w, p, d) => (w, p)) := by
+  symm
+  exact erase_ld s a n
 
 theorem erase_st (s : StL) (a n v : Nat) (p d : Prov) :
     (s.st a n v p d).map eraseState =
@@ -220,6 +304,36 @@ theorem erase_st (s : StL) (a n v : Nat) (p d : Prov) :
   · rename_i h
     have h' : (eraseState s).msize < a + n := by simpa [eraseState] using h
     simp [h']
+
+theorem erase_st_some (s : StL) (a n v : Nat) (p d : Prov) (s' : StL)
+    (h : s.st a n v p d = some s') :
+    (eraseState s).st a n v p = some (eraseState s') := by
+  have h' := congrArg (fun z => z.map eraseState) h
+  rw [erase_st] at h'
+  simpa using h'
+
+theorem erase_st_none (s : StL) (a n v : Nat) (p d : Prov)
+    (h : s.st a n v p d = none) :
+    (eraseState s).st a n v p = none := by
+  have h' := congrArg (fun z => z.map eraseState) h
+  rw [erase_st] at h'
+  simpa using h'
+
+@[simp] theorem erase_st_rev (s : StL) (a n v : Nat) (p d : Prov) :
+    (eraseState s).st a n v p = (s.st a n v p d).map eraseState := by
+  symm
+  exact erase_st s a n v p d
+
+theorem erase_st_exec (s : StL) (a n v : Nat) (p d : Prov) :
+    erasePRL (match s.st a n v p d with
+      | some s' => PRL.ok [] s'
+      | none => PRL.fail .bounds) =
+      match (eraseState s).st a n v p with
+      | some s' => PR.ok [] s'
+      | none => PR.fail .bounds := by
+  have he := erase_st s a n v p d
+  rw [← he]
+  cases h : s.st a n v p d <;> simp [h, erasePRL]
 
 def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) : PRL :=
   let qp : Prov := (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o]
@@ -369,6 +483,95 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
     if ph.conf a.p < th.w then .fail .demand else .ok [tagL s.pc o a] s
   | _, _ => .fail .underflow
 
+set_option maxHeartbeats 1000000 in
+theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
+    erasePRL (execPrimL ph p args s o) =
+      execPrim ph p (args.map eraseVal) (eraseState s) o := by
+  have htabs : (eraseState s).tabs.length = s.tabs.length := by
+    simp [eraseState]
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp [execPrimL, execPrim, eraseState_pc, eraseVal, eraseVal_tagL, tagL, tag,
+      erasePRL_ite, erase_st_exec, erase_copy_state, erase_fill_state,
+      erase_copy_res, erase_fill_res,
+      tfindL, tfind, tfindL_erase, erase_tabs_get, List.getElem_map, St.mk.injEq,
+      htabs] <;>
+    (try split) <;>
+    simp_all [erasePRL, eraseVal, eraseVal_tagL, tagL, tag, erasePRL_ite,
+      tfindL_erase, erase_ld_some, erase_ld_none, erase_st_some,
+      erase_st_none, erase_ld_rev, erase_st_rev, erase_copy_state, erase_fill_state,
+      erase_copy_res, erase_fill_res]
+  all_goals
+    try { subst_vars }
+    try { rw [erase_copy_state] }
+    try { rw [erase_fill_state] }
+    try { split }
+    try { simp_all [erasePRL, eraseVal, eraseVal_tagL, tagL, tag,
+      erasePRL_ite, erase_ld_some, erase_ld_none, erase_st_some, erase_st_none,
+      erase_copy_state, erase_fill_state, erase_copy_res, erase_fill_res,
+      erase_tabs_get, List.getElem_map, St.mk.injEq, htabs] }
+    try { congr 1 <;> simp_all [eraseState, eraseVal, List.map_append,
+      List.getElem_map, erase_tabs_get, St.mk.injEq, htabs] }
+    try { congr 1; funext x; simp [eraseState, eraseVal]; split <;> rfl }
+    try { funext x; simp_all [eraseState, eraseVal] }
+  case tget.cons.cons.nil.isTrue =>
+    have htab : (eraseState s).tabs[b.w] =
+        (s.tabs[b.w]).map (fun (k, v) => (k, eraseVal v)) := by
+      simp [eraseState, List.getElem_map]
+    have hmap := tfindL_erase (s.tabs[b.w]) a.w
+    cases hfind : tfindL s.tabs[b.w] a.w with
+    | none =>
+        have hfind' : tfind (eraseState s).tabs[b.w] a.w = none := by
+          simpa [htab, hfind] using hmap.symm
+        simp [hfind, hfind', erasePRL, eraseVal, tagL]
+    | some v =>
+        have hfind' : tfind (eraseState s).tabs[b.w] a.w = some (eraseVal v) := by
+          simpa [htab, hfind] using hmap.symm
+        simp [hfind, hfind', erasePRL, eraseVal, tagL]
+
+def primStepL (ph : Phys) (p : Prim) (f : FrameL) (s : StL) (o : Origin) : ResL :=
+  let k := p.eff.1
+  let adv (s : StL) : StL := s.setTop { f with pc := f.pc + 1 }
+  if s.ds.length < k then .fail .underflow else
+  match execPrimL ph p (s.ds.take k) s o with
+  | .ok res s' => .next (adv { s' with ds := res ++ s.ds.drop k })
+  | .halt c => .halt c s.out
+  | .fail e => .fail e
+
+def primStep (ph : Phys) (p : Prim) (f : Frame) (s : St) (o : Origin) : Res :=
+  let k := p.eff.1
+  let adv (s : St) : St := s.setTop { f with pc := f.pc + 1 }
+  if s.ds.length < k then .fail .underflow else
+  match execPrim ph p (s.ds.take k) s o with
+  | .ok res s' => .next (adv { s' with ds := res ++ s.ds.drop k })
+  | .halt c => .halt c s.out
+  | .fail e => .fail e
+
+theorem primStepL_erase (ph : Phys) (p : Prim) (f : FrameL) (s : StL) (o : Origin) :
+    eraseResL (primStepL ph p f s o) =
+      primStep ph p (eraseFrame f) (eraseState s) o := by
+  by_cases hk : s.ds.length < p.eff.1
+  · have hk' : (eraseState s).ds.length < p.eff.1 := by
+      simpa [eraseState] using hk
+    simp [primStepL, primStep, eraseResL, hk, hk']
+  · have hk' : ¬ (eraseState s).ds.length < p.eff.1 := by
+      simpa [eraseState] using hk
+    have he : execPrim ph p (List.take p.eff.1 (eraseState s).ds) (eraseState s) o =
+        erasePRL (execPrimL ph p (s.ds.take p.eff.1) s o) := by
+      simpa [eraseState, List.map_take] using
+        (execPrimL_erase (ph := ph) (p := p) (args := s.ds.take p.eff.1)
+          (s := s) (o := o)).symm
+    simp only [primStepL, primStep, hk, hk', if_false]
+    rw [he]
+    cases h : execPrimL ph p (s.ds.take p.eff.1) s o with
+    | ok res s' =>
+        cases hrs' : s'.rs <;>
+          simp [h, erasePRL, eraseResL, eraseState_setTop, eraseState,
+            StL.setTop, St.setTop, hrs', eraseFrame, eraseVal,
+            List.map_take, List.map_drop] <;> rfl
+    | halt c => simp [h, erasePRL, eraseResL, eraseState]
+    | fail e => simp [h, erasePRL, eraseResL]
+
 def stepL (pr : Prog) (ph : Phys) (s : StL) : ResL :=
   match s.rs with
   | [] => .fail .noFrame
@@ -381,12 +584,7 @@ def stepL (pr : Prog) (ph : Phys) (s : StL) : ResL :=
       let adv (s : StL) : StL := s.setTop { f with pc := f.pc + 1 }
       match ins with
       | .prim p =>
-        let k := p.eff.1
-        if s.ds.length < k then .fail .underflow else
-        match execPrimL ph p (s.ds.take k) s o with
-        | .ok res s' => .next (adv { s' with ds := res ++ s.ds.drop k })
-        | .halt c => .halt c s.out
-        | .fail e => .fail e
+        primStepL ph p f s o
       | .lit n => .next (adv { s with ds := ⟨wrap n, s.pc ++ [o], [o]⟩ :: s.ds })
       | .str i =>
         match pr.data[i]? with
@@ -459,16 +657,6 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
-set_option maxHeartbeats 1000000 in
-theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
-    erasePRL (execPrimL ph p args s o) =
-      execPrim ph p (args.map eraseVal) (eraseState s) o := by
-  cases p <;>
-    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, erasePRL, eraseState_pc, eraseVal_tagL, tagL, tag,
-      tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
-    (try split <;> simp_all [erasePRL, eraseVal_tagL, tagL, tag, tfindL_erase,
-      erase_ld, erase_st])
 
 set_option maxHeartbeats 1000000 in
 theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
@@ -485,13 +673,86 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
     | some ins =>
       have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = some ins := by
         simpa [eraseFrame] using hfetch
-      cases ins <;>
+      cases ins
+      case prim p =>
+        let s1 : StL := {s with step := s.step + 1}
+        let o : Origin := ⟨none, f.word, f.pc, ph.core s.step⟩
+        simp only [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+          StL.setTop, St.setTop, hrs, hfetch, hfetch', s1, o,
+          List.map, List.map_cons]
+        simpa [primStep, eraseResL, eraseState, eraseVal, eraseFrame, List.map, List.map_cons, StL.setTop, St.setTop,
+          s1, o, hrs] using primStepL_erase ph p f s1 o
+      case str i =>
+        cases hdata : pr.data[i]? <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hdata,
+            List.map_append, List.map_drop, List.map_take]
+      case lit n =>
         simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
-          StL.setTop, St.setTop, hrs, hfetch, hfetch', execPrimL_erase,
-          List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, eraseResL, eraseState,
-          eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch, hfetch',
-          execPrimL_erase])
+          StL.setTop, St.setTop, hrs, hfetch, hfetch', List.map_append]
+      case pick n =>
+        cases hv : s.ds[n]? <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hv,
+            List.getElem_map, eraseVal_tagL] <;> rfl
+      case tor =>
+        cases hds : s.ds <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hds, eraseVal_tagL] <;> rfl
+      case fromr =>
+        cases ha : s.aux <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', ha, eraseVal_tagL] <;> rfl
+      case rfetch =>
+        cases ha : s.aux <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', ha, eraseVal_tagL] <;> rfl
+      case locget i =>
+        cases hv : f.locs[i]? <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hv,
+            List.getElem_map, eraseVal_tagL] <;> rfl
+      case locset i =>
+        cases hds : s.ds with
+        | nil => simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hds]
+        | cons v r =>
+          by_cases hi : i < f.locs.length <;>
+            simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+              StL.setTop, St.setTop, hrs, hfetch, hfetch', hds, hi,
+              List.map_set, eraseVal_tagL] <;> rfl
+      case jmp t =>
+        simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+          StL.setTop, St.setTop, hrs, hfetch, hfetch']
+      case jz t =>
+        cases hds : s.ds with
+        | nil => simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hds]
+        | cons v r =>
+          by_cases hz : v.w % M = 0 <;>
+            simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+              StL.setTop, St.setTop, hrs, hfetch, hfetch', hds, hz, eraseVal_tagL]
+      case jnz t =>
+        cases hds : s.ds with
+        | nil => simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hds]
+        | cons v r =>
+          by_cases hz : v.w % M = 0 <;>
+            simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+              StL.setTop, St.setTop, hrs, hfetch, hfetch', hds, hz, eraseVal_tagL]
+      case call w =>
+        cases hw : pr.words[w]? with
+        | none => simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch', hw]
+        | some wd =>
+          by_cases hi : s.ds.length < wd.ins <;>
+            simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+              StL.setTop, St.setTop, hrs, hfetch, hfetch', hw, hi,
+              List.map_cons]
+      case ret =>
+        cases rest <;>
+          simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+            StL.setTop, St.setTop, hrs, hfetch, hfetch']
 
 theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
     eraseResL (runL pr ph n s) = run pr ph n (eraseState s) := by
@@ -517,190 +778,6 @@ theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
       have he' : step pr ph (eraseState s) = .fail e := by
         simpa [eraseResL] using he.symm
       simp [runL, hs, run, he', eraseResL]
-
-/-! ### The data-only projection used by the label theorem -/
-
-def dVal (v : ValL) : Val := ⟨v.w, v.d⟩
-
-def dFrame (f : FrameL) : Frame :=
-  ⟨f.word, f.pc, f.locs.map dVal, f.base, f.abase⟩
-
-def dState (s : StL) : St :=
-  { ds := s.ds.map dVal, aux := s.aux.map dVal, rs := s.rs.map dFrame,
-    mem := fun a => dVal (s.mem a), msize := s.msize, hp := s.hp,
-    tabs := s.tabs.map (List.map fun (k, v) => (k, dVal v)), inp := s.inp,
-    ipos := s.ipos, out := s.out, pc := [], step := s.step }
-
-@[simp] theorem dVal_tagL (pc : Prov) (o : Origin) (v : ValL) :
-    dVal (tagL pc o v) = tag [] o (dVal v) := by
-  simp [dVal, tagL, tag]
-
-@[simp] theorem dState_pc (s : StL) : (dState s).pc = [] := rfl
-
-@[simp] theorem dState_setMem (s : StL) (mem' : Nat → ValL) :
-    dState {s with mem := mem'} =
-      {dState s with mem := fun a => dVal (mem' a)} := by
-  rfl
-
-@[simp] theorem dState_setHp (s : StL) (hp' : Nat) :
-    dState {s with hp := hp'} = {dState s with hp := hp'} := by
-  rfl
-
-@[simp] theorem dState_setTabs (s : StL) (tabs' : List (List (Nat × ValL))) :
-    dState {s with tabs := tabs'} =
-      {dState s with tabs := tabs'.map (List.map fun (k, v) => (k, dVal v))} := by
-  rfl
-
-@[simp] theorem dState_setInpIpos (s : StL) (inp' : List Nat) (ipos' : Nat) :
-    dState {s with inp := inp', ipos := ipos'} =
-      {dState s with inp := inp', ipos := ipos'} := by
-  rfl
-
-@[simp] theorem dState_setOut (s : StL) (out' : List (Nat × Prov)) :
-    dState {s with out := out'} = {dState s with out := out'} := by
-  rfl
-
-def resetPc (s : St) : St := { s with pc := [] }
-
-def resetRes : Res → Res
-  | .next s => .next (resetPc s)
-  | .halt c out => .halt c out
-  | .fail e => .fail e
-
-def dPRL : PRL → PR
-  | .ok res s => .ok (res.map dVal) (dState s)
-  | .halt c => .halt c
-  | .fail e => .fail e
-
-def dResL : ResL → Res
-  | .next s => .next (dState s)
-  | .halt c out => .halt c out
-  | .fail e => .fail e
-
-@[simp] theorem dVal_word (v : ValL) : (dVal v).w = v.w := rfl
-
-theorem d_ld (s : StL) (a n : Nat) :
-    (s.ld a n).map (fun (w, p, d) => (w, d)) = (dState s).ld a n := by
-  simp [StL.ld, St.ld, dState, dVal]
-
-theorem d_st (s : StL) (a n v : Nat) (p d : Prov) :
-    (s.st a n v p d).map (dState) = (dState s).st a n v d := by
-  unfold StL.st St.st
-  split
-  · simp_all [dState, dVal]
-    congr 1
-    funext x
-    by_cases h : a ≤ x ∧ x < a + n <;> simp [h]
-  · rename_i h
-    have h' : (dState s).msize < a + n := by simpa [dState] using h
-    simp [h']
-
-set_option maxHeartbeats 10000000 in
-theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
-    dPRL (execPrimL ph p args s o) =
-      execPrim ph p (args.map dVal) (dState s) o := by
-  cases p <;>
-    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, dPRL, dState, dState_pc, dVal_tagL, tagL, tag,
-      tfindL, tfind, d_ld, d_st] <;>
-    (try split <;> simp_all [dPRL, dState, dVal_tagL, tagL, tag, d_ld, d_st])
-
-set_option maxHeartbeats 10000000 in
-theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
-    dResL (stepL pr ph s) = resetRes (step pr ph (dState s)) := by
-  cases hrs : s.rs with
-  | nil =>
-      simp [stepL, step, dResL, resetRes, resetPc, dState, hrs]
-  | cons f rest =>
-    cases hfetch : fetch pr f.word f.pc with
-    | none =>
-        have hfetch' : fetch pr (dFrame f).word (dFrame f).pc = none := by
-          simpa [dFrame] using hfetch
-        simp [stepL, step, dResL, resetRes, resetPc, dState, hrs, hfetch, hfetch']
-    | some ins =>
-      have hfetch' : fetch pr (dFrame f).word (dFrame f).pc = some ins := by
-        simpa [dFrame] using hfetch
-      cases ins <;>
-        simp [stepL, step, dResL, resetRes, resetPc, dState, dVal, dFrame,
-          StL.setTop, St.setTop, hrs, hfetch, hfetch', execPrimL_dErase,
-          List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, dResL, resetRes, resetPc,
-          dState, dVal, dFrame, StL.setTop, St.setTop, hrs, hfetch, hfetch',
-          execPrimL_dErase])
-
-@[simp] theorem inv_resetPc (pr : Prog) (s : St) : Inv pr (resetPc s) = Inv pr s := rfl
-
-@[simp] theorem linv_resetPc (sigs : List Labels.Sig) (pr : Prog) (s : St) :
-    Labels.LInv sigs pr (resetPc s) = Labels.LInv sigs pr s := rfl
-
-def LineageInv (sigs : List Labels.Sig) (pr : Prog) (s : StL) : Prop :=
-  Labels.LInv sigs pr (dState s)
-
-theorem dState_init (pr : Prog) (msize : Nat) (inp : List Nat) :
-    dState (initL pr msize inp) = init pr msize inp := by
-  apply St.ext <;> simp [dState, initL, init, dVal, dFrame, loadDataL, loadData]
-
-theorem labels_sound_lineage_from {pr : Prog} {ph : Phys} {sigs : List Labels.Sig}
-    (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true) :
-    ∀ (n : Nat) (s : StL), Inv pr (dState s) → LineageInv sigs pr s →
-      ∀ s', runL pr ph n s = .next s' → LineageInv sigs pr s' := by
-  intro n
-  induction n with
-  | zero =>
-      intro s _ hL s' h
-      simp only [runL] at h
-      injection h with h
-      subst h
-      exact hL
-  | succ n ih =>
-      intro s hi hL s' h
-      simp only [runL] at h
-      cases hstL : stepL pr ph s with
-      | next t =>
-          rw [hstL] at h
-          cases hst : step pr ph (dState s) with
-          | next u =>
-              have hde := stepL_dErase pr ph s
-              rw [hstL, hst] at hde
-              have htu : dState t = resetPc u := by
-                simpa [dResL, resetRes] using hde
-              have hsafe := step_safe pr ph hp (dState s) hi
-              have hi_u : Inv pr u := by
-                simpa [Safe, hst] using hsafe
-              have hi' : Inv pr (dState t) := by
-                rw [htu]
-                simpa [resetPc, Inv] using hi_u
-              have hL_u : Labels.LInv sigs pr u :=
-                Labels.step_labels ph hp hl hi hL hst
-              have hL_reset : Labels.LInv sigs pr (resetPc u) := by
-                simpa [resetPc, Labels.LInv] using hL_u
-              have hL' : Labels.LInv sigs pr (dState t) := by
-                rw [htu]
-                exact hL_reset
-              exact ih t hi' hL' s' h
-          | halt c out =>
-              have hde := stepL_dErase pr ph s
-              rw [hstL, hst] at hde
-              simp [dResL, resetRes] at hde
-          | fail e =>
-              have hde := stepL_dErase pr ph s
-              rw [hstL, hst] at hde
-              simp [dResL, resetRes] at hde
-      | halt c out => simp [hstL] at h
-      | fail e => simp [hstL] at h
-
-theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Labels.Sig)
-    (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true)
-    (msize : Nat) (inp : List Nat) (n : Nat) (s : StL)
-    (h : runL pr ph n (initL pr msize inp) = .next s) : LineageInv sigs pr s := by
-  have hi : Inv pr (dState (initL pr msize inp)) := by
-    rw [dState_init]
-    exact init_inv pr hp msize inp
-  have hL : LineageInv sigs pr (initL pr msize inp) := by
-    unfold LineageInv
-    rw [dState_init]
-    exact Labels.init_linv hp hl msize inp
-  exact labels_sound_lineage_from hp hl n (initL pr msize inp) hi hL s h
 
 /-! ### Lineage is contained in ordinary provenance -/
 
@@ -748,6 +825,13 @@ theorem valSub_mk {qp qd pc : Prov} {o : Origin} {w : Nat}
   · exact List.Subset.trans hqd (List.subset_append_left _ _)
   · exact List.Subset.refl _
 
+theorem valSub_mk_context {qp qd pc : Prov} {o : Origin} {w : Nat}
+    (hqd : qd ++ [o] ⊆ qp ++ pc ++ [o]) :
+    ValSub ⟨wrap w, qp ++ pc ++ [o], qd ++ [o]⟩ := hqd
+
+theorem valSub_raw {w : Nat} {qp qd : Prov} (hqd : qd ⊆ qp) :
+    ValSub ⟨w, qp, qd⟩ := hqd
+
 theorem valSub_load {qp qd pm dm : Prov} {w : Nat} (hqd : qd ⊆ qp) (hdm : dm ⊆ pm) :
     ValSub ⟨w, qp ++ pm, qd ++ dm⟩ :=
   subset_append_of_subset hqd hdm
@@ -755,6 +839,19 @@ theorem valSub_load {qp qd pm dm : Prov} {w : Nat} (hqd : qd ⊆ qp) (hdm : dm �
 theorem valSub_copy {qp qd vp vd : Prov} {w : Nat} (hvd : vd ⊆ vp) (hqd : qd ⊆ qp) :
     ValSub ⟨w, vp ++ qp, vd ++ qd⟩ :=
   subset_append_of_subset hvd hqd
+
+theorem valSub_get {vs : List ValL} {i : Nat} {v : ValL}
+    (hvs : ∀ u ∈ vs, ValSub u) (h : vs[i]? = some v) : ValSub v :=
+  hvs v (List.mem_of_getElem? h)
+
+theorem valSub_set {vs : List ValL} {i : Nat} {v : ValL}
+    (hi : i < vs.length) (hv : ValSub v) (hvs : ∀ u ∈ vs, ValSub u) :
+    ∀ u ∈ vs.set i v, ValSub u := by
+  intro u hu
+  obtain hmem | heq := List.mem_or_eq_of_mem_set hu
+  · exact hvs u hmem
+  · cases heq
+    exact hv
 
 theorem foldMemSub (s : StL) (is : List Nat) (hs : ∀ a, ValSub (s.mem a)) :
     ((is.foldr (fun i acc => (s.mem i).d ++ acc) [])) ⊆
@@ -766,6 +863,68 @@ theorem foldMemSub (s : StL) (is : List Nat) (hs : ∀ a, ValSub (s.mem a)) :
       apply subset_append_of_subset (hs i)
       exact ih
 
+theorem foldMemSubAt (s : StL) (is : List Nat) (base : Nat)
+    (hs : ∀ a, ValSub (s.mem a)) :
+    (is.foldr (fun i acc => (s.mem (base + i)).d ++ acc) []) ⊆
+      (is.foldr (fun i acc => (s.mem (base + i)).p ++ acc) []) := by
+  induction is with
+  | nil => simp
+  | cons i is ih =>
+      simp only [List.foldr]
+      apply subset_append_of_subset (hs (base + i))
+      exact ih
+
+theorem foldMemFlatD (s : StL) (is : List Nat) (base : Nat) :
+    (is.map (fun i => (s.mem (base + i)).d)).flatten =
+      is.foldr (fun i acc => (s.mem (base + i)).d ++ acc) [] := by
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+      simp only [List.map, List.flatten, List.foldr, ih]
+      rfl
+
+theorem foldMemFlatP (s : StL) (is : List Nat) (base : Nat) :
+    (is.map (fun i => (s.mem (base + i)).p)).flatten =
+      is.foldr (fun i acc => (s.mem (base + i)).p ++ acc) [] := by
+  induction is with
+  | nil => rfl
+  | cons i is ih =>
+      simp only [List.map, List.flatten, List.foldr, ih]
+      rfl
+
+theorem foldMemFlatSub (s : StL) (is : List Nat) (base : Nat)
+    (hs : ∀ a, ValSub (s.mem a)) :
+    (is.map (fun i => (s.mem (base + i)).d)).flatten ⊆
+      (is.map (fun i => (s.mem (base + i)).p)).flatten := by
+  rw [foldMemFlatD, foldMemFlatP]
+  exact foldMemSubAt s is base hs
+
+theorem foldMemPairSub (s : StL) (is : List Nat) (x y : Nat)
+    (hs : ∀ a, ValSub (s.mem a)) :
+    (is.foldr (fun i acc => (s.mem (x + i)).d ++ (s.mem (y + i)).d ++ acc) []) ⊆
+      (is.foldr (fun i acc => (s.mem (x + i)).p ++ (s.mem (y + i)).p ++ acc) []) := by
+  induction is with
+  | nil => simp
+  | cons i is ih =>
+      simp only [List.foldr]
+      apply subset_append_of_subset
+      · exact subset_append_of_subset (hs (x + i)) (hs (y + i))
+      · exact ih
+
+theorem tableSub_findL {row : List (Nat × ValL)} (hr : ∀ kv ∈ row, ValSub kv.2)
+    {k : Nat} {v : ValL} (h : tfindL row k = some v) : ValSub v := by
+  induction row with
+  | nil => simp [tfindL] at h
+  | cons kv row ih =>
+      by_cases hk : kv.1 = k
+      · simp [tfindL, hk] at h
+        cases h
+        exact hr kv (by simp)
+      · have h' : tfindL row k = some v := by simpa [tfindL, hk] using h
+        exact ih (by
+          intro kv hkv
+          exact hr kv (by simp [hkv])) h'
+
 theorem qProvSub (args : List ValL) (s : StL) (o : Origin)
     (ha : ∀ v ∈ args, ValSub v) :
     (args.foldr (fun v acc => v.d ++ acc) []) ++ [o] ⊆
@@ -773,6 +932,27 @@ theorem qProvSub (args : List ValL) (s : StL) (o : Origin)
   apply subset_append_of_subset
   · exact List.Subset.trans (foldProvSub args ha) (List.subset_append_left _ _)
   · exact List.Subset.refl _
+
+theorem primSub (args : List ValL) (s : StL) (o : Origin) (w : Nat)
+    (ha : ∀ v ∈ args, ValSub v) (hs : StateSub s) :
+    ValSub ⟨wrap w, (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o],
+      (args.foldr (fun v acc => v.d ++ acc) []) ++ [o]⟩ ∧ StateSub s := by
+  exact ⟨valSub_mk_context (qProvSub args s o ha), hs⟩
+
+theorem primSub2 (a b : ValL) (s : StL) (o : Origin) (w : Nat)
+    (ha : ValSub a) (hb : ValSub b) (hs : StateSub s) :
+    ValSub ⟨wrap w, a.p ++ (b.p ++ (s.pc ++ [o])), a.d ++ (b.d ++ [o])⟩ ∧
+      StateSub s := by
+  simpa [List.append_assoc] using primSub [a, b] s o w (by simp [ha, hb]) hs
+
+theorem primSub1 (a : ValL) (s : StL) (o : Origin) (w : Nat)
+    (ha : ValSub a) (hs : StateSub s) :
+    ValSub ⟨wrap w, a.p ++ (s.pc ++ [o]), a.d ++ [o]⟩ ∧ StateSub s := by
+  simpa [List.append_assoc] using primSub [a] s o w (by simp [ha]) hs
+
+theorem primSub0 (s : StL) (o : Origin) (w : Nat) (hs : StateSub s) :
+    ValSub ⟨wrap w, s.pc ++ [o], [o]⟩ ∧ StateSub s := by
+  simpa [List.append_assoc] using primSub [] s o w (by simp) hs
 
 theorem stateSub_setMem {s : StL} {mem' : Nat → ValL} (hs : StateSub s)
     (hm : ∀ a, ValSub (mem' a)) : StateSub {s with mem := mem'} := by
@@ -782,6 +962,68 @@ theorem stateSub_setMem {s : StL} {mem' : Nat → ValL} (hs : StateSub s)
 theorem stateSub_memMap {s : StL} (hs : StateSub s) (mem' : Nat → ValL)
     (hm : ∀ a, ValSub (mem' a)) : StateSub {s with mem := mem'} := by
   exact stateSub_setMem hs hm
+
+theorem valSub_ld {s : StL} {a : ValL} {n v : Nat} {pm dm : Prov} {o : Origin}
+    (ha : ValSub a) (hm : ∀ x, ValSub (s.mem x))
+    (h : s.ld a.w n = some (v, pm, dm)) :
+    ValSub ⟨v, a.p ++ (s.pc ++ o :: pm), a.d ++ o :: dm⟩ := by
+  have hq := qProvSub [a] s o (by simp [ha])
+  have hp := foldMemSubAt s (List.range n) a.w hm
+  unfold StL.ld at h
+  split at h
+  · simp only [Option.some.injEq] at h
+    rcases h with ⟨rfl, rfl, rfl⟩
+    simpa [List.append_assoc] using valSub_load hq hp
+  · simp_all
+
+theorem stateSub_copy {s : StL} (hs : StateSub s) {n dst src : Nat}
+    {qp qd : Prov} (hqd : qd ⊆ qp) :
+    StateSub {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then
+        ⟨(s.mem (src + (x - dst))).w,
+          (s.mem (src + (x - dst))).p ++ qp,
+          (s.mem (src + (x - dst))).d ++ qd⟩
+      else s.mem x)} := by
+  apply stateSub_memMap hs
+  · intro x
+    by_cases hx : dst ≤ x ∧ x < dst + n
+    · simp [hx]
+      exact valSub_copy (hs.2.2.2.1 (src + (x - dst))) hqd
+    · simp [hx]
+      exact hs.2.2.2.1 x
+
+theorem stateSub_fill {s : StL} (hs : StateSub s) {n dst w : Nat}
+    {qp qd : Prov} (hqd : qd ⊆ qp) :
+    StateSub {s with mem := (fun x =>
+      if dst ≤ x ∧ x < dst + n then ⟨w % 256, qp, qd⟩ else s.mem x)} := by
+  apply stateSub_memMap hs
+  · intro x
+    by_cases hx : dst ≤ x ∧ x < dst + n
+    · simp [hx]
+      exact valSub_raw hqd
+    · simp [hx]
+      exact hs.2.2.2.1 x
+
+theorem stateSub_out {s : StL} (hs : StateSub s) (out' : List (Nat × Prov)) :
+    StateSub {s with out := out'} := hs
+
+theorem stateSub_ds {s : StL} (hs : StateSub s) (ds' : List ValL)
+    (hd' : ∀ v ∈ ds', ValSub v) :
+    StateSub {s with ds := ds'} := by
+  rcases hs with ⟨_, ha, hl, hm, ht⟩
+  exact ⟨hd', ha, hl, hm, ht⟩
+
+theorem stateSub_aux {s : StL} (hs : StateSub s) (aux' : List ValL)
+    (ha' : ∀ v ∈ aux', ValSub v) :
+    StateSub {s with aux := aux'} := by
+  rcases hs with ⟨hd, _, hl, hm, ht⟩
+  exact ⟨hd, ha', hl, hm, ht⟩
+
+theorem stateSub_rs {s : StL} (hs : StateSub s) (rs' : List FrameL)
+    (hr' : ∀ f ∈ rs', ∀ v ∈ f.locs, ValSub v) :
+    StateSub {s with rs := rs'} := by
+  rcases hs with ⟨hd, ha, _, hm, ht⟩
+  exact ⟨hd, ha, hr', hm, ht⟩
 
 theorem stateSub_st_some {s s' : StL} {a n v : Nat} {p d : Prov}
     (hs : StateSub s) (hv : ValSub ⟨v, p, d⟩)
@@ -821,7 +1063,7 @@ theorem tableSub_set_cons {tabs : List (List (Nat × ValL))} {i : Nat}
     cases hkv with
     | inl h => exact hr kv h
     | inr h =>
-        exact ht tabs[i]'hi (List.getElem_mem hi) kv h
+        exact ht (tabs[i]'hi) (List.getElem_mem hi) kv h
 
 theorem stateSub_setTabs {s : StL} {tabs' : List (List (Nat × ValL))}
     (hs : StateSub s) (ht : TableSub tabs') : StateSub {s with tabs := tabs'} := by
@@ -838,7 +1080,7 @@ theorem stateSub_tput {s : StL} {i k : Nat} {v : ValL} (hs : StateSub s)
     simp only [List.mem_cons] at hkv
     cases hkv with
     | inl h => cases h; exact hv
-    | inr h => exact hs.2.2.2.2 _ (List.getElem_mem hi) _ h
+    | inr h => simp at h
 
 def PRLSub : PRL → Prop
   | .ok res s => (∀ v ∈ res, ValSub v) ∧ StateSub s
@@ -848,21 +1090,418 @@ def PRLSub : PRL → Prop
 theorem init_sub (pr : Prog) (msize : Nat) (inp : List Nat) :
     StateSub (initL pr msize inp) := by
   refine ⟨by simp [initL, ValSub], by simp [initL, ValSub],
-    by simp [initL, ValSub], ?_, by simp [initL, ValSub]⟩
+    by simp [initL, ValSub], ?_, by simp [initL, ValSub, TableSub]⟩
   intro a
-  simp [initL, ValSub, loadDataL]
+  change ValSub (loadDataL pr.data a)
+  unfold ValSub loadDataL
+  split <;> simp
 
 set_option maxHeartbeats 10000000 in
 theorem execPrimL_sub {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin}
     (hs : StateSub s) (ha : ∀ v ∈ args, ValSub v) :
     PRLSub (execPrimL ph p args s o) := by
   have hq := qProvSub args s o ha
+  rcases hs with ⟨hds, haux, hloc, hmem, htab⟩
+  have hstate : StateSub s := ⟨hds, haux, hloc, hmem, htab⟩
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, PRLSub, StateSub, TableSub, valSub_tag, valSub_mk,
+    simp [execPrimL, PRLSub, valSub_tag, valSub_mk,
       valSub_load, valSub_copy, qProvSub, foldProvSub, foldMemSub] at *
   all_goals
-    try { simp_all }
+    have htab' : TableSub s.tabs := htab
+    have hstate' : StateSub s := ⟨hds, haux, hloc, hmem, htab'⟩
+    try { simpa using hstate' }
+    try { simpa using (show ValSub (tagL s.pc o a) ∧ StateSub s from
+      ⟨valSub_tag ha, hstate'⟩) }
+    try { simpa using (show ValSub (tagL s.pc o a) ∧ StateSub s from
+      ⟨valSub_tag ha.1, hstate'⟩) }
+    try { simpa using (show (ValSub (tagL s.pc o a) ∧ ValSub (tagL s.pc o b)) ∧ StateSub s from
+      ⟨⟨valSub_tag ha.2, valSub_tag ha.1⟩, hstate'⟩) }
+    try { simpa using (show (ValSub (tagL s.pc o a) ∧ (ValSub (tagL s.pc o b) ∧ ValSub (tagL s.pc o a))) ∧ StateSub s from
+      ⟨⟨valSub_tag ha.2, ⟨valSub_tag ha.1, valSub_tag ha.2⟩⟩, hstate'⟩) }
+    try { simpa using (show (ValSub (tagL s.pc o a) ∧ (ValSub (tagL s.pc o b) ∧ ValSub (tagL s.pc o c))) ∧ StateSub s from
+      ⟨⟨valSub_tag ha.2.2, ⟨valSub_tag ha.1, valSub_tag ha.2.1⟩⟩, hstate'⟩) }
+    try { simpa using (show (ValSub (tagL s.pc o a) ∧ (ValSub (tagL s.pc o b) ∧ ValSub (tagL s.pc o a))) ∧ StateSub s from
+      ⟨⟨valSub_tag ha.1, ⟨valSub_tag ha.2, valSub_tag ha.1⟩⟩, hstate'⟩) }
+    try { simpa [StateSub, TableSub] using (primSub2 a b s o _ ha.1 ha.2 hstate') }
+    try { simpa [StateSub, TableSub] using (primSub1 a s o _ ha hstate') }
+    try { simpa [StateSub, TableSub] using (primSub0 s o _ hstate') }
+    try {
+      refine ⟨valSub_mk_context ?_, hstate'⟩
+      simpa [List.append_assoc] using (qProvSub [a, b] s o (by simp_all)) }
+    try {
+      refine ⟨valSub_mk_context ?_, hstate'⟩
+      simpa [List.append_assoc] using (qProvSub [a] s o (by simp_all)) }
+    try {
+      refine ⟨valSub_mk_context ?_, hstate'⟩
+      simpa [List.append_assoc] using (qProvSub [] s o (by simp_all)) }
+    try { simpa [StateSub, List.append_assoc] using
+      (primSub [a, b] s o _ (by simp_all) hstate') }
+    try { simpa [StateSub, List.append_assoc] using
+      (primSub [a] s o _ (by simp_all) hstate') }
+    try { simpa [StateSub, List.append_assoc] using
+      (primSub [] s o _ (by simp_all) hstate') }
+    try { exact ⟨valSub_mk hq, hstate'⟩ }
+    try { exact ⟨valSub_mk (by
+      simpa [List.foldr, List.append_assoc] using
+        (qProvSub [a, b] s o (by simp_all))), hstate'⟩ }
+    try { exact ⟨⟨valSub_mk hq, valSub_tag ha⟩, hstate'⟩ }
+    try { simp_all [StateSub, TableSub, ValSub, List.Subset, List.mem_append] }
+    try { split <;> simp_all [PRLSub, StateSub, TableSub, ValSub, List.Subset,
+      List.mem_append, List.append_assoc] }
+    try { split <;> simp_all [PRLSub, StateSub, TableSub, ValSub, List.Subset,
+      List.mem_append, List.append_assoc] }
+
+  case swap.cons.cons.nil =>
+    exact ⟨⟨valSub_tag ha.2, valSub_tag ha.1⟩, hstate'⟩
+  case over.cons.cons.nil =>
+    exact ⟨⟨valSub_tag ha.2, ⟨valSub_tag ha.1, valSub_tag ha.2⟩⟩, hstate'⟩
+  case rot.cons.cons.cons.nil =>
+    exact ⟨⟨valSub_tag ha.2.2, ⟨valSub_tag ha.1, valSub_tag ha.2.1⟩⟩, hstate'⟩
+  case ld8.cons.nil =>
+    cases hld : s.ld a.w 1 with
+    | none => simp [hld]
+    | some x =>
+        rcases x with ⟨v, pm, dm⟩
+        have hv := valSub_ld (o := o) ha hmem hld
+        simp [hld]
+        exact ⟨hv, hstate'⟩
+  case ld16.cons.nil =>
+    cases hld : s.ld a.w 2 with
+    | none => simp [hld]
+    | some x =>
+        rcases x with ⟨v, pm, dm⟩
+        have hv := valSub_ld (o := o) ha hmem hld
+        simp [hld]
+        exact ⟨hv, hstate'⟩
+  case ld32.cons.nil =>
+    cases hld : s.ld a.w 4 with
+    | none => simp [hld]
+    | some x =>
+        rcases x with ⟨v, pm, dm⟩
+        have hv := valSub_ld (o := o) ha hmem hld
+        simp [hld]
+        exact ⟨hv, hstate'⟩
+  case ld64.cons.nil =>
+    cases hld : s.ld a.w 8 with
+    | none => simp [hld]
+    | some x =>
+        rcases x with ⟨v, pm, dm⟩
+        have hv := valSub_ld (o := o) ha hmem hld
+        simp [hld]
+        exact ⟨hv, hstate'⟩
+  case st8.cons.cons.nil =>
+    cases hst : s.st a.w 1 b.w (a.p ++ (b.p ++ (s.pc ++ [o]))) (a.d ++ (b.d ++ [o])) with
+    | none => simp [hst]
+    | some s' =>
+        have hv : ValSub ⟨b.w, a.p ++ (b.p ++ (s.pc ++ [o])), a.d ++ (b.d ++ [o])⟩ := by
+          change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b] s o (by simp [ha.1, ha.2])
+        exact ⟨by simp, stateSub_st_some hstate' hv hst⟩
+  case st16.cons.cons.nil =>
+    cases hst : s.st a.w 2 b.w (a.p ++ (b.p ++ (s.pc ++ [o]))) (a.d ++ (b.d ++ [o])) with
+    | none => simp [hst]
+    | some s' =>
+        have hv : ValSub ⟨b.w, a.p ++ (b.p ++ (s.pc ++ [o])), a.d ++ (b.d ++ [o])⟩ := by
+          change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b] s o (by simp [ha.1, ha.2])
+        exact ⟨by simp, stateSub_st_some hstate' hv hst⟩
+  case st32.cons.cons.nil =>
+    cases hst : s.st a.w 4 b.w (a.p ++ (b.p ++ (s.pc ++ [o]))) (a.d ++ (b.d ++ [o])) with
+    | none => simp [hst]
+    | some s' =>
+        have hv : ValSub ⟨b.w, a.p ++ (b.p ++ (s.pc ++ [o])), a.d ++ (b.d ++ [o])⟩ := by
+          change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b] s o (by simp [ha.1, ha.2])
+        exact ⟨by simp, stateSub_st_some hstate' hv hst⟩
+  case st64.cons.cons.nil =>
+    cases hst : s.st a.w 8 b.w (a.p ++ (b.p ++ (s.pc ++ [o]))) (a.d ++ (b.d ++ [o])) with
+    | none => simp [hst]
+    | some s' =>
+        have hv : ValSub ⟨b.w, a.p ++ (b.p ++ (s.pc ++ [o])), a.d ++ (b.d ++ [o])⟩ := by
+          change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b] s o (by simp [ha.1, ha.2])
+        exact ⟨by simp, stateSub_st_some hstate' hv hst⟩
+  case divu.cons.cons.nil =>
+    by_cases hz : a.w % M = 0
+    · simp [hz]
+    · simp [hz]
+      exact ⟨(by
+        change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b] s o (by simp [ha.1, ha.2])), hstate'⟩
+  case modu.cons.cons.nil =>
+    by_cases hz : a.w % M = 0
+    · simp [hz]
+    · simp [hz]
+      exact ⟨(by
+        change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b] s o (by simp [ha.1, ha.2])), hstate'⟩
+  case divs.cons.cons.nil =>
+    by_cases hz : a.w % M = 0
+    · simp [hz]
+    · simp [hz]
+      exact ⟨(by
+        change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b] s o (by simp [ha.1, ha.2])), hstate'⟩
+  case mods.cons.cons.nil =>
+    by_cases hz : a.w % M = 0
+    · simp [hz]
+    · simp [hz]
+      exact ⟨(by
+        change a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o]))
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b] s o (by simp [ha.1, ha.2])), hstate'⟩
+  case copy.cons.cons.cons.nil =>
+    by_cases hbnd : c.w + a.w ≤ s.msize ∧ b.w + a.w ≤ s.msize
+    · simp [hbnd]
+      have hqd : a.d ++ (b.d ++ (c.d ++ [o])) ⊆
+          a.p ++ (b.p ++ (c.p ++ (s.pc ++ [o]))) := by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b, c] s o (by simp [ha.1, ha.2.1, ha.2.2])
+      exact stateSub_copy hstate' hqd
+    · simp [hbnd]
+  case fill.cons.cons.cons.nil =>
+    by_cases hbnd : c.w + b.w ≤ s.msize
+    · simp [hbnd]
+      have hqd : a.d ++ (b.d ++ (c.d ++ [o])) ⊆
+          a.p ++ (b.p ++ (c.p ++ (s.pc ++ [o]))) := by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b, c] s o (by simp [ha.1, ha.2.1, ha.2.2])
+      exact stateSub_fill hstate' hqd
+    · simp [hbnd]
+  case mcmp.cons.cons.cons.nil =>
+    by_cases hbnd : c.w + a.w ≤ s.msize ∧ b.w + a.w ≤ s.msize
+    · have hqd : a.d ++ (b.d ++ (c.d ++ [o])) ⊆
+          a.p ++ (b.p ++ (c.p ++ (s.pc ++ [o]))) := by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b, c] s o (by simp [ha.1, ha.2.1, ha.2.2])
+      have hm := foldMemPairSub s (List.range a.w) c.w b.w hmem
+      simp [hbnd, PRLSub]
+      exact ⟨by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.cons_append,
+          List.append_assoc] using valSub_load hqd hm, hstate'⟩
+    · simp [hbnd, PRLSub]
+  case alloc.cons.nil =>
+    by_cases hbnd : s.hp + a.w ≤ s.msize
+    · have hv := (primSub1 a s o s.hp ha hstate').1
+      simp [hbnd, PRLSub]
+      exact ⟨hv, hstate'⟩
+    · simp [hbnd, PRLSub]
+  case release.cons.nil =>
+    by_cases hbnd : a.w ≤ s.hp
+    · simp [hbnd, PRLSub]
+      exact hstate'
+    · simp [hbnd, PRLSub]
+  case streq.cons.cons.cons.cons.nil =>
+    by_cases hbnd : d.w + c.w ≤ s.msize ∧ b.w + a.w ≤ s.msize
+    · by_cases hlen : c.w = a.w
+      · have hqd : a.d ++ (b.d ++ (c.d ++ (d.d ++ [o]))) ⊆
+            a.p ++ (b.p ++ (c.p ++ (d.p ++ (s.pc ++ [o])))) := by
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b, c, d] s o (by simp [ha.1, ha.2.1, ha.2.2.1, ha.2.2.2])
+        have hm := foldMemPairSub s (List.range a.w) d.w b.w hmem
+        rw [if_pos hbnd]
+        simp [hlen, PRLSub]
+        exact ⟨by
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.cons_append,
+            List.append_assoc] using valSub_load hqd hm, hstate'⟩
+      · have hqd : a.d ++ (b.d ++ (c.d ++ (d.d ++ [o]))) ⊆
+            a.p ++ (b.p ++ (c.p ++ (d.p ++ (s.pc ++ [o])))) := by
+          simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+            qProvSub [a, b, c, d] s o (by simp [ha.1, ha.2.1, ha.2.2.1, ha.2.2.2])
+        rw [if_pos hbnd]
+        simp [hlen, PRLSub]
+        exact ⟨by
+          change a.d ++ (b.d ++ (c.d ++ (d.d ++ [o]))) ⊆
+            a.p ++ (b.p ++ (c.p ++ (d.p ++ (s.pc ++ [o]))))
+          exact hqd, hstate'⟩
+    · simp [hbnd, PRLSub]
+  case strhash.cons.cons.nil =>
+    by_cases hbnd : b.w + a.w ≤ s.msize
+    · have hqd : a.d ++ (b.d ++ [o]) ⊆ a.p ++ (b.p ++ (s.pc ++ [o])) := by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b] s o (by simp [ha.1, ha.2])
+      have hm := foldMemFlatSub s (List.range a.w) b.w hmem
+      simp [hbnd, PRLSub]
+      exact ⟨by
+          simpa only [List.nil_append, List.append_nil, List.cons_append,
+            List.append_assoc] using valSub_load hqd hm, hstate'⟩
+    · simp [hbnd, PRLSub]
+  case tnew.nil =>
+    have hv := (primSub0 s o s.tabs.length hstate').1
+    exact ⟨hv, stateSub_setTabs hstate' (tableSub_append htab (row := []) (by simp))⟩
+  case tput.cons.cons.cons.nil =>
+    by_cases hbnd : c.w < s.tabs.length
+    · have hqd : a.d ++ (b.d ++ (c.d ++ [o])) ⊆
+          a.p ++ (b.p ++ (c.p ++ (s.pc ++ [o]))) := by
+        simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+          qProvSub [a, b, c] s o (by simp [ha.1, ha.2.1, ha.2.2])
+      simp [hbnd, PRLSub]
+      exact stateSub_tput hstate' hbnd (valSub_copy ha.1 hqd)
+    · simp [hbnd, PRLSub]
+  case tget.cons.cons.nil =>
+    by_cases hbnd : b.w < s.tabs.length
+    · cases hfind : tfindL s.tabs[b.w] a.w with
+      | none =>
+          have hq' := (primSub2 a b s o 0 ha.1 ha.2 hstate').1
+          simp [hbnd, hfind, PRLSub]
+          exact ⟨hq', hstate'⟩
+      | some v =>
+          have hv := tableSub_findL (htab _ (List.getElem_mem hbnd)) hfind
+          have hqd : a.d ++ (b.d ++ [o]) ⊆
+              a.p ++ (b.p ++ (s.pc ++ [o])) := by
+            simpa only [List.foldr, List.nil_append, List.append_nil, List.append_assoc] using
+              qProvSub [a, b] s o (by simp [ha.1, ha.2])
+          have hq' := (primSub2 a b s o 1 ha.1 ha.2 hstate').1
+          simp [hbnd, hfind, PRLSub]
+          exact ⟨⟨hq', valSub_copy hv hqd⟩, hstate'⟩
+    · simp [hbnd, PRLSub]
+  case getb.nil =>
+    cases hin : s.inp with
+    | nil =>
+        have hv := (primSub0 s o (M - 1) hstate').1
+        simp [hin, PRLSub]
+        exact ⟨hv, hstate'⟩
+    | cons c rest =>
+        simp [hin, PRLSub]
+        exact ⟨by simp [ValSub], hstate'⟩
+  case putb.cons.nil => exact stateSub_out hstate' _
+  case putn.cons.nil => exact stateSub_out hstate' _
+  case provget.cons.nil =>
+    have hv := (primSub1 a s o a.p.length ha hstate').1
+    exact ⟨⟨hv, valSub_tag ha⟩, hstate'⟩
+  case confget.cons.nil =>
+    have hv := (primSub1 a s o (ph.conf a.p) ha hstate').1
+    exact ⟨⟨hv, valSub_tag ha⟩, hstate'⟩
+  case demand.cons.cons.nil =>
+    by_cases hdemand : ph.conf b.p < a.w
+    · simp [hdemand, PRLSub]
+    · simp [hdemand, PRLSub]
+      exact ⟨valSub_tag ha.2, hstate'⟩
+
+theorem StL.st_fields {s s' : StL} {a n v : Nat} {p d : Prov}
+    (h : s.st a n v p d = some s') : s'.rs = s.rs := by
+  unfold StL.st at h
+  split at h
+  · cases h
+    rfl
+  · cases h
+
+theorem execPrimL_rs {ph : Phys} {p : Prim} {args : List ValL} {s s' : StL}
+    {res : List ValL} {o : Origin}
+    (h : execPrimL ph p args s o = .ok res s') : s'.rs = s.rs := by
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp only [execPrimL] at h <;>
+    (repeat' split at h)
+  all_goals try { cases h <;> rfl }
+  all_goals
+    cases h
+    simp_all [StL.st]
+    all_goals
+      rcases ‹_ ∧ _› with ⟨_, hstate⟩
+      cases hstate
+      rfl
+
+theorem stateSub_setTop {s : StL} (hs : StateSub s) (f' : FrameL)
+    (hf : ∀ v ∈ f'.locs, ValSub v) : StateSub (s.setTop f') := by
+  cases hrs : s.rs with
+  | nil => simpa [StL.setTop, hrs] using hs
+  | cons g r =>
+      have hs' : StateSub {s with rs := f' :: r} := by
+        apply stateSub_rs hs
+        intro q hq v hv
+        simp only [List.mem_cons] at hq
+        cases hq with
+        | inl hq => cases hq; exact hf v hv
+        | inr hq => exact hs.2.2.1 q (by simp [hrs, hq]) v hv
+      simpa [StL.setTop, hrs] using hs'
+
+theorem stateSub_step {s : StL} (hs : StateSub s) (k : Nat) :
+    StateSub {s with step := k} := by
+  simpa [StateSub] using hs
+
+theorem stateSub_ds_setTop {s : StL} (hs : StateSub s) (ds' : List ValL)
+    (f' : FrameL) (hd : ∀ v ∈ ds', ValSub v)
+    (hf : ∀ v ∈ f'.locs, ValSub v) :
+    StateSub (({s with ds := ds'}).setTop f') := by
+  exact stateSub_setTop (stateSub_ds hs ds' hd) f' hf
+
+theorem stateSub_drop_setTop {s : StL} {v : ValL} {r : List ValL}
+    {f : FrameL} {rest : List FrameL} (hs : StateSub s)
+    (hrs : s.rs = f :: rest) (hds : s.ds = v :: r) (f' : FrameL)
+    (hf : ∀ u ∈ f'.locs, ValSub u) :
+    StateSub (({s with ds := r}).setTop f') := by
+  have hr : ∀ u ∈ r, ValSub u := by
+    intro u hu
+    apply hs.1 u
+    rw [hds]
+    exact List.mem_cons_of_mem v hu
+  simpa [StL.setTop, hrs] using stateSub_setTop (stateSub_ds hs r hr) f' hf
+
+theorem stateSub_aux_setTop {s : StL} (hs : StateSub s) (aux' : List ValL)
+    (f' : FrameL) (ha : ∀ v ∈ aux', ValSub v)
+    (hf : ∀ v ∈ f'.locs, ValSub v) :
+    StateSub (({s with aux := aux'}).setTop f') := by
+  exact stateSub_setTop (stateSub_aux hs aux' ha) f' hf
+
+theorem stateSub_ds_aux_setTop {s : StL} (hs : StateSub s) (ds' aux' : List ValL)
+    (f' : FrameL) (hd : ∀ v ∈ ds', ValSub v)
+    (ha : ∀ v ∈ aux', ValSub v) (hf : ∀ v ∈ f'.locs, ValSub v) :
+    StateSub (({s with ds := ds', aux := aux'}).setTop f') := by
+  exact stateSub_setTop (stateSub_aux (stateSub_ds hs ds' hd) aux' ha) f' hf
+
+theorem stateSub_rs_update {s : StL} (hs : StateSub s) (rs' : List FrameL)
+    (hr : ∀ f ∈ rs', ∀ v ∈ f.locs, ValSub v) :
+    StateSub {s with rs := rs'} := stateSub_rs hs rs' hr
+
+theorem valSub_tag_get {pc : Prov} {o : Origin} {vs : List ValL} {i : Nat}
+    {v : ValL} (hvs : ∀ u ∈ vs, ValSub u) (h : vs[i]? = some v) :
+    ValSub (tagL pc o v) := valSub_tag (valSub_get hvs h)
+
+theorem valSub_set_tag {pc : Prov} {o : Origin} {vs : List ValL} {i : Nat}
+    {v : ValL} (hi : i < vs.length) (hv : ValSub v)
+    (hvs : ∀ u ∈ vs, ValSub u) :
+    ∀ u ∈ vs.set i (tagL pc o v), ValSub u :=
+  valSub_set hi (valSub_tag hv) hvs
+
+theorem primStepL_sub (ph : Phys) (p : Prim) (f : FrameL) (s : StL) (o : Origin)
+    (rest : List FrameL) (hrs : s.rs = f :: rest) (hs : StateSub s) :
+    match primStepL ph p f s o with
+    | .next t => StateSub t
+    | _ => True := by
+  by_cases hk : s.ds.length < p.eff.1
+  · simp [primStepL, hk]
+  · have ha : ∀ v ∈ s.ds.take p.eff.1, ValSub v := by
+      intro v hv
+      exact hs.1 v (List.mem_of_mem_take hv)
+    cases hprim : execPrimL ph p (s.ds.take p.eff.1) s o with
+    | halt c => simp [primStepL, hk, hprim]
+    | fail e => simp [primStepL, hk, hprim]
+    | ok res s' =>
+        have hp := execPrimL_sub (ph := ph) (p := p)
+          (args := s.ds.take p.eff.1) (s := s) (o := o) hs ha
+        rw [hprim] at hp
+        have hres : ∀ v ∈ res, ValSub v := hp.1
+        have hs' : StateSub s' := hp.2
+        have hds : ∀ v ∈ res ++ s.ds.drop p.eff.1, ValSub v := by
+          intro v hv
+          simp only [List.mem_append] at hv
+          cases hv with
+          | inl hv => exact hres v hv
+          | inr hv => exact hs.1 v (List.mem_of_mem_drop hv)
+        have hmid := stateSub_ds hs' _ hds
+        have hloc : ∀ v ∈ f.locs, ValSub v := hs.2.2.1 f (by simpa [hrs])
+        have htop := stateSub_setTop hmid {f with pc := f.pc + 1} hloc
+        simp [primStepL, hk, hprim]
+        exact htop
 
 theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
     (h : stepL pr ph s = .next t) : StateSub t := by
@@ -872,9 +1511,213 @@ theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
     cases hfetch : fetch pr f.word f.pc with
     | none => simp [stepL, hrs, hfetch] at h
     | some ins =>
-      cases ins <;>
-        simp [stepL, hrs, hfetch, StL.setTop, StateSub, ValSub, tagL] at h ⊢ <;>
-        try { simp_all [execPrimL_sub] }
+      let s1 : StL := {s with step := s.step + 1}
+      let o : Origin := ⟨none, f.word, f.pc, ph.core s.step⟩
+      have hs1 : StateSub s1 := by
+        change StateSub s
+        exact hs
+      have hloc : ∀ v ∈ f.locs, ValSub v := hs.2.2.1 f (by simp [hrs])
+      have hrest : ∀ a ∈ rest, ∀ v ∈ a.locs, ValSub v := by
+        intro a ha
+        exact hs.2.2.1 a (by simp [hrs, ha])
+      have hds : ∀ v ∈ s.ds, ValSub v := hs.1
+      have haux : ∀ v ∈ s.aux, ValSub v := hs.2.1
+      cases ins
+      case prim p =>
+        have hprim : primStepL ph p f s1 o = .next t := by
+          simpa [stepL, s1, o, hrs, hfetch] using h
+        have hsub := primStepL_sub ph p f s1 o rest (by simp [s1, hrs]) hs1
+        rw [hprim] at hsub
+        exact hsub
+      case lit n =>
+        simp [stepL, s1, o, hrs, hfetch, StL.setTop] at h
+        cases h
+        have htop := stateSub_ds_setTop hs1
+          ([⟨wrap n, s.pc ++ [o], [o]⟩] ++ s.ds)
+          {f with pc := f.pc + 1}
+          (by
+            intro v hv
+            simp only [List.mem_cons, List.mem_singleton] at hv
+            rcases hv with rfl | hv
+            · exact valSub_mk_context (by simp)
+            · exact hds v hv)
+          hloc
+        simpa [s1, o, hrs, StL.setTop] using htop
+      case str i =>
+        cases hd : pr.data[i]? with
+        | none => simp [stepL, s1, o, hrs, hfetch, hd] at h
+        | some d =>
+          simp [stepL, s1, o, hrs, hfetch, hd, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_setTop hs1
+            ([⟨d.length, s.pc ++ [o], [o]⟩,
+              ⟨((pr.data.take i).map List.length).foldl (· + ·) 0,
+                s.pc ++ [o], [o]⟩] ++ s.ds)
+            {f with pc := f.pc + 1}
+            (by
+              intro v hv
+              simp only [List.mem_cons] at hv
+              rcases hv with rfl | hv
+              · exact valSub_mk_context (by simp)
+              · rcases hv with rfl | hv
+                · exact valSub_mk_context (by simp)
+                · exact hds v hv)
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case pick n =>
+        cases hv : s1.ds[n]? with
+        | none => simp [stepL, s1, o, hrs, hfetch, hv] at h
+        | some v =>
+          simp [stepL, s1, o, hrs, hfetch, hv, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_setTop hs1
+            (tagL s.pc o v :: s.ds) {f with pc := f.pc + 1}
+            (by
+              intro u hu
+              simp only [List.mem_cons] at hu
+              rcases hu with rfl | hu
+              · exact valSub_tag_get hds hv
+              · exact hds u hu)
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case tor =>
+        cases hd : s.ds with
+        | nil => simp [stepL, s1, o, hrs, hfetch, hd] at h
+        | cons v r =>
+          simp [stepL, s1, o, hrs, hfetch, hd, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_aux_setTop hs1 r (tagL s.pc o v :: s.aux)
+            {f with pc := f.pc + 1}
+            (by intro u hu; exact hds u (by simpa [hd] using hu))
+            (by
+              intro u hu
+              simp only [List.mem_cons] at hu
+              rcases hu with rfl | hu
+              · exact valSub_tag (hds v (by simp [hd]))
+              · exact haux u hu)
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case fromr =>
+        cases ha : s.aux with
+        | nil => simp [stepL, s1, o, hrs, hfetch, ha] at h
+        | cons v r =>
+          simp [stepL, s1, o, hrs, hfetch, ha, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_aux_setTop hs1 (tagL s.pc o v :: s.ds) r
+            {f with pc := f.pc + 1}
+            (by
+              intro u hu
+              simp only [List.mem_cons] at hu
+              rcases hu with rfl | hu
+              · exact valSub_tag (haux v (by simp [ha]))
+              · exact hds u hu)
+            (by intro u hu; exact haux u (by simpa [ha] using hu))
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case rfetch =>
+        cases ha : s.aux with
+        | nil => simp [stepL, s1, o, hrs, hfetch, ha] at h
+        | cons v r =>
+          simp [stepL, s1, o, hrs, hfetch, ha, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_aux_setTop hs1 (tagL s.pc o v :: s.ds) (v :: r)
+            {f with pc := f.pc + 1}
+            (by
+              intro u hu
+              simp only [List.mem_cons] at hu
+              rcases hu with rfl | hu
+              · exact valSub_tag (haux v (by simp [ha]))
+              · exact hds u hu)
+            (by intro u hu; exact haux u (by simpa [ha] using hu))
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case locget i =>
+        cases hv : f.locs[i]? with
+        | none => simp [stepL, s1, o, hrs, hfetch, hv] at h
+        | some v =>
+          simp [stepL, s1, o, hrs, hfetch, hv, StL.setTop] at h
+          cases h
+          have htop := stateSub_ds_setTop hs1
+            (tagL s.pc o v :: s.ds) {f with pc := f.pc + 1}
+            (by
+              intro u hu
+              simp only [List.mem_cons] at hu
+              rcases hu with rfl | hu
+              · exact valSub_tag_get hloc hv
+              · exact hds u hu)
+            hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case locset i =>
+        cases hd : s.ds with
+        | nil => simp [stepL, s1, o, hrs, hfetch, hd] at h
+        | cons v r =>
+          by_cases hi : i < f.locs.length
+          · simp [stepL, s1, o, hrs, hfetch, hd, hi, StL.setTop] at h
+            cases h
+            have htop := stateSub_drop_setTop hs1 (by simp [hrs]) hd
+              {f with pc := f.pc + 1, locs := f.locs.set i (tagL s.pc o v)}
+              (by
+                intro u hu
+                apply valSub_set_tag hi
+                · exact valSub_tag (hds v (by simp [hd]))
+                · exact hloc)
+            simpa [s1, o, hrs, StL.setTop] using htop
+          · simp [stepL, s1, o, hrs, hfetch, hd, hi] at h
+      case jmp t' =>
+        simp [stepL, s1, o, hrs, hfetch, StL.setTop] at h
+        cases h
+        have htop := stateSub_setTop hs1 {f with pc := t'} hloc
+        simpa [s1, o, hrs, StL.setTop] using htop
+      case jz t' =>
+        cases hd : s.ds with
+        | nil => simp [stepL, s1, o, hrs, hfetch, hd] at h
+        | cons v r =>
+          simp [stepL, s1, o, hrs, hfetch, hd, StL.setTop] at h
+          cases h
+          have htop := stateSub_drop_setTop hs1 (by simp [hrs]) hd
+            {f with pc := if v.w % M = 0 then t' else f.pc + 1} hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case jnz t' =>
+        cases hd : s.ds with
+        | nil => simp [stepL, s1, o, hrs, hfetch, hd] at h
+        | cons v r =>
+          simp [stepL, s1, o, hrs, hfetch, hd, StL.setTop] at h
+          cases h
+          have htop := stateSub_drop_setTop hs1 (by simp [hrs]) hd
+            {f with pc := if v.w % M = 0 then f.pc + 1 else t'} hloc
+          simpa [s1, o, hrs, StL.setTop] using htop
+      case call w =>
+        cases hw : pr.words[w]? with
+        | none => simp [stepL, s1, o, hrs, hfetch, hw] at h
+        | some wd =>
+          by_cases hi : s.ds.length < wd.ins
+          · simp [stepL, s1, o, hrs, hfetch, hw, hi] at h
+          · simp [stepL, s1, o, hrs, hfetch, hw, hi] at h
+            cases h
+            have htop := stateSub_rs hs1
+              ([⟨w, 0, List.replicate wd.locals ⟨0, s.pc ++ [o], [o]⟩,
+                  s.ds.length - wd.ins, s.aux.length⟩,
+                {f with pc := f.pc + 1}] ++ rest)
+              (by
+                intro g hg
+                simp only [List.mem_cons] at hg
+                rcases hg with rfl | hg
+                · intro u hu
+                  exact valSub_raw (by simp)
+                · rcases hg with rfl | hg
+                  · exact hloc
+                  · exact hrest _ hg)
+            simpa [s1, o, hrs, StL.setTop] using htop
+      case ret =>
+        cases hr : rest with
+        | nil => simp [stepL, s1, o, hrs, hfetch, hr] at h
+        | cons g r =>
+          simp [stepL, s1, o, hrs, hfetch, hr] at h
+          cases h
+          have htop := stateSub_rs hs1 (g :: r) (by
+            intro q hq
+            exact hrest q (by simp [hr, hq]))
+          simpa [s1, o, hrs, StL.setTop] using htop
 
 theorem runL_sub (pr : Prog) (ph : Phys) :
     ∀ (n : Nat) (s : StL), StateSub s →
