@@ -266,9 +266,13 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
     (try simp only [view, List.getElem_mapIdx, tfind_view] at h') <;>
     (repeat' split at h) <;> (try cases h) <;>
     (repeat' split at h') <;> (try cases h') <;>
+    (try simp only [Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq, PR.ok.injEq] at *) <;>
+    (repeat' (obtain ⟨_, _⟩ := ‹_ ∧ _›)) <;>
     (try subst_vars) <;>
     simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP] <;>
+    (repeat' (obtain ⟨_, _⟩ := ‹_ ∧ _›)) <;>
     (try subst_vars) <;>
+    (try simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP]) <;>
     first
       | grind
       | exact tabSub_tput htab (by assumption) (by simp only [PSub]; grind)
