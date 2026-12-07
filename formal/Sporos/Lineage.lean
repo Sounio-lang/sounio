@@ -709,7 +709,7 @@ theorem execPrimL_sub {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : O
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
     simp [execPrimL, PRLSub, ValSub, StateSub, TableSub] at *
   all_goals
-    try { aesop }
+    try { simp_all }
 
 theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
     (h : stepL pr ph s = .next t) : StateSub t := by
@@ -721,7 +721,7 @@ theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
     | some ins =>
       cases ins <;>
         simp [stepL, hrs, hfetch, StateSub, ValSub, tagL] at h ⊢ <;>
-        try { aesop }
+        try { simp_all }
 
 theorem runL_sub (pr : Prog) (ph : Phys) :
     ∀ (n : Nat) (s : StL), StateSub s →
