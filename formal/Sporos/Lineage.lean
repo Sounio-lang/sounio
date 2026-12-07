@@ -302,6 +302,10 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
     (try split <;>
       simp_all [stateRel_eraseState, observe_eraseState, wordsL_eraseVal,
         frameShapeL_eraseFrame, tabWordsL_eraseVal])
+  all_goals
+    split <;>
+      simp_all [stateRel_eraseState, observe_eraseState, wordsL_eraseVal,
+        frameShapeL_eraseFrame, tabWordsL_eraseVal]
 
 /-! ### One step and runs -/
 
@@ -411,8 +415,7 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
           coreRel, stateRel, observeL, observe, eraseState, eraseVal,
           eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
           tfindL, tfind]
-      all_goals
-        rename_i p
+      case prim p =>
         have hprim := (execPrimL_erase (ph := ph) (p := p)
           (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
           (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
