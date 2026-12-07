@@ -56,7 +56,7 @@ printf 'node=%s\njob=%s\npartition=%s\nqos=%s\n' "$(hostname)" "$SLURM_JOB_ID" "
 
 git init -q "$work/repo"
 git -C "$work/repo" remote add origin "$remote"
-git -C "$work/repo" fetch --depth 1 --no-tags origin "$source_commit"
+timeout 180 git -C "$work/repo" fetch --depth 1 --no-tags origin "$source_commit"
 git -C "$work/repo" checkout -q -f --detach FETCH_HEAD
 got=$(git -C "$work/repo" rev-parse HEAD)
 printf 'HEAD=%s expected=%s\n' "$got" "$source_commit" | tee "$out/revisions.txt"
