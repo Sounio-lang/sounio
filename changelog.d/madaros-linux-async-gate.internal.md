@@ -1,0 +1,1 @@
+- Check the Madaros Linux x86-64 async runtime fixtures against the current-source compiler in CI, including worker PID/TID and copy-on-write isolation. The gate requires an executed pass for every selected fixture.
