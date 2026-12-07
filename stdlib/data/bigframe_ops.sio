@@ -178,7 +178,7 @@ pub fn bf_filter_gt(src: &BigFrame, col: i64, thresh: f64) -> BigFrame with Allo
 // miscount). For genuinely large / sparse key domains this would become an
 // open-addressing hash; for dense small-integer keys the direct-index table is
 // both simpler and strictly faster.
-pub fn bf_groupby_sum(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with Alloc, Mut {
+pub fn bf_groupby_sum(src: &BigFrame, key_col: i64, val_col: i64) -> BigFrame with Alloc, Mut, Panic {
     let maxk = bf_groupby_max_keys()
     var sums: [f64; 1024] = [0.0; 1024]
     var seen: [i64; 1024] = [0; 1024]
@@ -6809,9 +6809,9 @@ fn bf_qpos_from_hist(hist: *mut i64, base: i64, vm1: i64, sz: i64, q: f64) -> f6
 /// HISTOGRAM (one heap [1024·(vmax+1)] i64 table) and reads each order statistic by a
 /// cumulative-count walk -- **no sort and no quickselect**, O(n + 1024·(vmax+1)). For this
 /// regime it BEATS pandas' quickselect-based groupby.median (~0.41x at 1M/1000-groups,
-/// vmax≈100), flipping the general bf_median_by ~2.9x loss to a win. Rows whose key/value
-/// fall outside the dense range are ignored (their output is the raw value). For arbitrary
-/// f64 values use bf_median_by (quickselect). NATIVE + lean_single only (heap).
+/// vmax≈100), flipping the general bf_median_by ~2.9x loss to a win. A key or value outside
+/// the dense range is rejected. For arbitrary f64 values use bf_median_by (quickselect).
+/// NATIVE + lean_single only (heap).
 fn bf_group_quantile_dense(src: &BigFrame, kc: i64, vc: i64, vmax: i64, mode: i64) -> BigFrame with Alloc, Mut, Div, Panic {
     let vm1 = vmax + 1
     var cnt: [f64; 1024] = [0.0; 1024]
@@ -6828,7 +6828,8 @@ fn bf_group_quantile_dense(src: &BigFrame, kc: i64, vc: i64, vmax: i64, mode: i6
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let v = bfc_get(&vp, i) as i64
-        if k >= 0 && k < 1024 && v >= 0 && v < vm1 { write_i64(hist, k * vm1 + v, read_i64(hist, k * vm1 + v) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || v < 0 || v >= vm1 { panic("bf_group_quantile_dense: histogram index out of range") }
+        write_i64(hist, k * vm1 + v, read_i64(hist, k * vm1 + v) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var res = sf_new(1024)
@@ -7553,7 +7554,8 @@ fn bf_group_qratio_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i64, 
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let vi = bfc_get(&vp, i) as i64
-        if k >= 0 && k < 1024 && vi >= 0 && vi < vm1 { write_i64(hist, k * vm1 + vi, read_i64(hist, k * vm1 + vi) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || vi < 0 || vi >= vm1 { panic("bf_group_qratio_dense: histogram index out of range") }
+        write_i64(hist, k * vm1 + vi, read_i64(hist, k * vm1 + vi) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var g: i64 = 0
@@ -7607,7 +7609,8 @@ fn bf_group_robustloc_dense(src: &BigFrame, key_col: i64, val_col: i64, vmax: i6
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let vi = bfc_get(&vp, i) as i64
-        if k >= 0 && k < 1024 && vi >= 0 && vi < vm1 { write_i64(hist, k * vm1 + vi, read_i64(hist, k * vm1 + vi) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || vi < 0 || vi >= vm1 { panic("bf_group_robustloc_dense: histogram index out of range") }
+        write_i64(hist, k * vm1 + vi, read_i64(hist, k * vm1 + vi) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var g: i64 = 0
@@ -7742,7 +7745,8 @@ fn bf_group_quantile_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_m
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let s = (bfc_get(&vp, i) * scale + 0.5) as i64
-        if k >= 0 && k < 1024 && s >= 0 && s < vm1 { write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || s < 0 || s >= vm1 { panic("bf_group_quantile_scaled: histogram index out of range") }
+        write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var g: i64 = 0
@@ -7798,7 +7802,8 @@ fn bf_group_robustloc_scaled(src: &BigFrame, key_col: i64, val_col: i64, scaled_
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let s = (bfc_get(&vp, i) * scale + 0.5) as i64
-        if k >= 0 && k < 1024 && s >= 0 && s < vm1 { write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || s < 0 || s >= vm1 { panic("bf_group_robustloc_scaled: histogram index out of range") }
+        write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var g: i64 = 0
@@ -8123,7 +8128,8 @@ fn bf_group_mad(src: &BigFrame, key_col: i64, val_col: i64, scaled_max: i64, sca
     while i < n {
         let k = bfc_get(&kp, i) as i64
         let s = (bfc_get(&vp, i) * scale + 0.5) as i64
-        if k >= 0 && k < 1024 && s >= 0 && s < vm1 { write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0 }
+        if k < 0 || k >= 1024 || s < 0 || s >= vm1 { panic("bf_group_mad: histogram index out of range") }
+        write_i64(hist, k * vm1 + s, read_i64(hist, k * vm1 + s) + 1); cnt[k] = cnt[k] + 1.0
         i = i + 1
     }
     var g: i64 = 0
