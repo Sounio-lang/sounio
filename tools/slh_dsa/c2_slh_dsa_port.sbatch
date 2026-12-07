@@ -30,7 +30,7 @@
 # binaries (job-35762/bin, sha256 checked). The cli.elf is also rebuilt here (hash must equal 049ab5de...).
 
 set -uo pipefail
-COMMIT="${C2_COMMIT:?set by submit line}"
+COMMIT="e43ebf63d4d3708ce076456121dc9f8e68d602be"   # source snapshot under test (git archive of this commit)
 JOB="${SLURM_JOB_ID:-manual}"
 OUT="/orangefs/training/claude/c2-slh-dsa/claude"
 WORK="/tmp/c2-slh-dsa-claude-port-$JOB"
