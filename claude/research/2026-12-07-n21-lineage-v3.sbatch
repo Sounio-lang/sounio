@@ -75,7 +75,7 @@ srun --exclusive -n1 --job-name=r-compile bash -c '
   cd "$d/formal"
   export LEAN_PATH="$d/formal"
   ok=1
-  for m in Core Step Check Safe SafeStep Labels Run LabelsSound LabelsSoundGen Shadow ShadowAlign ShadowLabels; do
+  for m in Core Step Check Safe SafeStep Labels Run LabelsSound LabelsSoundGen Shadow ShadowAlign ShadowLabels ShadowSub; do
     f="Sporos/$m.lean"
     if [ ! -f "$f" ]; then echo "$m ABSENT" >> "$OUT/status.tsv"; continue; fi
     if [ "$ok" = 0 ]; then echo "$m SKIP" >> "$OUT/status.tsv"; continue; fi
