@@ -305,9 +305,9 @@ run_arm() {
     done
     while [[ -r "/proc/$pid/status" ]]; do
       now_ns=$(date +%s%N)
-      rss=$(awk '\''$1=="VmRSS:" {print $2}'\'' "/proc/$pid/status")
-      hwm=$(awk '\''$1=="VmHWM:" {print $2}'\'' "/proc/$pid/status")
-      cpu=$(awk '\''{print $14" "$15}'\'' "/proc/$pid/stat")
+      rss=$(awk '\''$1=="VmRSS:" {print $2}'\'' "/proc/$pid/status" 2>/dev/null || true)
+      hwm=$(awk '\''$1=="VmHWM:" {print $2}'\'' "/proc/$pid/status" 2>/dev/null || true)
+      cpu=$(awk '\''{print $14" "$15}'\'' "/proc/$pid/stat" 2>/dev/null || true)
       if [[ -n "$rss" && -n "$hwm" && -n "$cpu" ]]; then
         printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$now_ns" "$((now_ns-start_ns))" "$rss" "$hwm" "${cpu%% *}" "${cpu##* }" >> "$sample_file"
       fi
@@ -577,6 +577,7 @@ lines.append("- Submission 36128 failed before the batch script produced output 
 lines.append("- Submission 36130 stopped before source fetch because `/var/lib/cephfs-slurm` is not a worker-side path (`Permission denied`); it is retained as a mount-path anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36135 completed bootstrap but stopped before A because the first arm's sampler helper was not visible inside `bash -c` (`rc=127`); it is retained as a job-script anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36154 completed bootstrap but was cancelled after confirming the pinned source ignored `SOUNIO_STAGE_STOP_AT=parse_end` and continued beyond the requested boundary; it is retained as an instrumentation anomaly and is not part of the measurement.\n")
+lines.append("- Submission 36163 reached the requested A/B stop but the sampler shell treated a normal `/proc/<pid>/stat` disappearance as fatal (`rc=2`); its traces are retained as a sampler-race anomaly and are not the final measurement.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
