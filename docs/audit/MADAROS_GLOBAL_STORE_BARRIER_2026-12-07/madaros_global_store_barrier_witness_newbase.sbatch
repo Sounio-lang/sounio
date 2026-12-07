@@ -56,7 +56,6 @@ log "patched_commit=$PATCHED_COMMIT"
 rec "global-base-commit-${BASE_COMMIT:0:12}"
 rec "global-patched-commit-${PATCHED_COMMIT:0:12}"
 
-export SOUNIO_NV2_HANDLE_LOG2=28
 export SOUNIO_MADAROS_NOCACHE=1
 
 BASE_RAW="$WORK/madaros-base"
