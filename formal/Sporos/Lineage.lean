@@ -310,8 +310,8 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .tnew, [] => .ok [mk s.tabs.length] { s with tabs := s.tabs ++ [[]] }
   | .tput, [v, k, tb] =>
     if h : tb.w < s.tabs.length then
-      .ok [] { s with tabs := s.tabs.set tb.w
-        ((k.w, ⟨v.w, v.p ++ qp, v.d ++ qd⟩) :: s.tabs[tb.w]) }
+      .ok [] { s with tabs := (s.tabs.set tb.w
+        ((k.w, ⟨v.w, v.p ++ qp, v.d ++ qd⟩) :: s.tabs[tb.w])) }
     else .fail .badTable
   | .tget, [k, tb] =>
     if h : tb.w < s.tabs.length then
@@ -450,14 +450,18 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
     | none =>
-      simp [stepL, step, eraseResL, eraseState, hrs, hfetch]
+      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = none := by
+        simpa [eraseFrame] using hfetch
+      simp [stepL, step, eraseResL, eraseState, hrs, hfetch, hfetch']
     | some ins =>
+      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = some ins := by
+        simpa [eraseFrame] using hfetch
       cases ins <;>
         simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
-          StL.setTop, St.setTop, hrs, hfetch, execPrimL_erase,
+          StL.setTop, St.setTop, hrs, hfetch, hfetch', execPrimL_erase,
           List.map_append, List.map_drop, List.map_take] <;>
         (try split <;> simp_all [stepL, step, eraseResL, eraseState,
-          eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch,
+          eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch, hfetch',
           execPrimL_erase])
 
 theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
@@ -552,14 +556,18 @@ theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
     | none =>
-        simp [stepL, step, fetch, dResL, resetRes, resetPc, dState, hrs, hfetch]
+        have hfetch' : fetch pr (dFrame f).word (dFrame f).pc = none := by
+          simpa [dFrame] using hfetch
+        simp [stepL, step, dResL, resetRes, resetPc, dState, hrs, hfetch, hfetch']
     | some ins =>
+      have hfetch' : fetch pr (dFrame f).word (dFrame f).pc = some ins := by
+        simpa [dFrame] using hfetch
       cases ins <;>
-        simp [stepL, step, fetch, dResL, resetRes, resetPc, dState, dVal, dFrame,
-          StL.setTop, St.setTop, hrs, hfetch, execPrimL_dErase,
+        simp [stepL, step, dResL, resetRes, resetPc, dState, dVal, dFrame,
+          StL.setTop, St.setTop, hrs, hfetch, hfetch', execPrimL_dErase,
           List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, fetch, dResL, resetRes, resetPc,
-          dState, dVal, dFrame, StL.setTop, St.setTop, hrs, hfetch,
+        (try split <;> simp_all [stepL, step, dResL, resetRes, resetPc,
+          dState, dVal, dFrame, StL.setTop, St.setTop, hrs, hfetch, hfetch',
           execPrimL_dErase])
 
 @[simp] theorem inv_resetPc (pr : Prog) (s : St) : Inv pr (resetPc s) = Inv pr s := rfl
