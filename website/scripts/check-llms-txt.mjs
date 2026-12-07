@@ -3,11 +3,18 @@
  *
  *   node scripts/check-llms-txt.mjs
  *   node scripts/check-llms-txt.mjs --self-test
+ *   node scripts/check-llms-txt.mjs --source
  *
- * Reads dist/llms.txt after `npm run build` (public/llms.txt if the build
- * copy is absent). Every markdown link on https://www.souniolang.org must
- * use that page's <title> as the link text. When the entry has a
- * description after `: `, it must equal the page's meta description.
+ * The default is the post-build check (`npm run check:llms`, after
+ * `npm run build` in check:quality). It reads dist/llms.txt and fails when
+ * that file is absent. It does not fall back to public/llms.txt.
+ * `--source` is the explicit source-only read of public/llms.txt.
+ *
+ * Every markdown link on https://www.souniolang.org must use that page's
+ * <title> as the link text. When the entry has a description after `: `,
+ * it must equal the page's meta description. An entry with no description
+ * does not require one. Zero recognized site links is a failure: an empty
+ * file, or a format change that hides every local link, must not pass.
  * The built page is expected; the llms.txt text is actual.
  *
  * parse5 reads the title and the description. A scan that stops at the
@@ -99,6 +106,24 @@ function mismatch(url, kind, expected, actual) {
   ].join('\n');
 }
 
+export function coverageError(entries) {
+  if (entries.length === 0) return 'llms.txt has no https://www.souniolang.org links';
+  return '';
+}
+
+export function wantsSourceMode(argv = process.argv) {
+  return argv.includes('--source');
+}
+
+export function llmsFile(sourceMode) {
+  return sourceMode ? publicLlms : path.join(distDir, 'llms.txt');
+}
+
+export function absentLlmsMessage(sourceMode) {
+  if (sourceMode) return 'public/llms.txt is missing';
+  return 'dist/llms.txt is missing; run npm run build first';
+}
+
 export function driftErrors(entries, lookup) {
   const errors = [];
   for (const entry of entries) {
@@ -183,19 +208,27 @@ function selfTest() {
   assert.match(science[1], /actual: "Domain applications"/);
   assert.match(errors[2], /built page missing \(dist\/index\.html\)/);
   assert.equal(driftErrors(entries.slice(0, 1), (url) => pages.get(url)).length, 0);
+  const bare = entries[2];
+  assert.equal(bare.description, undefined);
+  assert.equal(driftErrors([bare], () => ({ title: 'Bare', description: 'not required' })).length, 0);
+
+  assert.equal(coverageError([]), 'llms.txt has no https://www.souniolang.org links');
+  assert.equal(coverageError(llmsEntries('')), 'llms.txt has no https://www.souniolang.org links');
+  assert.equal(
+    coverageError(llmsEntries('- [Sounio](https://github.com/Sounio-lang/sounio)\n')),
+    'llms.txt has no https://www.souniolang.org links',
+  );
+  assert.equal(coverageError(entries), '');
+  assert.equal(wantsSourceMode(['node', 'check-llms-txt.mjs']), false);
+  assert.equal(wantsSourceMode(['node', 'check-llms-txt.mjs', '--source']), true);
+  assert.equal(llmsFile(false), path.join(distDir, 'llms.txt'));
+  assert.equal(llmsFile(true), publicLlms);
+  assert.equal(absentLlmsMessage(false), 'dist/llms.txt is missing; run npm run build first');
+  assert.equal(absentLlmsMessage(true), 'public/llms.txt is missing');
 }
 
 function rel(file) {
   return path.relative(website, file).split(path.sep).join('/');
-}
-
-async function readLlms() {
-  try {
-    return await readFile(path.join(distDir, 'llms.txt'), 'utf8');
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  return readFile(publicLlms, 'utf8');
 }
 
 async function lookup(url) {
@@ -226,6 +259,20 @@ if (process.argv.includes('--self-test')) {
   process.exit(0);
 }
 
+const sourceMode = wantsSourceMode();
+const llmsPath = llmsFile(sourceMode);
+let source;
+try {
+  source = await readFile(llmsPath, 'utf8');
+} catch (error) {
+  if (error.code === 'ENOENT') {
+    console.error(absentLlmsMessage(sourceMode));
+    if (!sourceMode) console.error('public/llms.txt is not a fallback. Pass --source to read it on purpose.');
+    process.exit(1);
+  }
+  throw error;
+}
+
 try {
   await stat(distDir);
 } catch (error) {
@@ -236,23 +283,16 @@ try {
   throw error;
 }
 
-let source;
-try {
-  source = await readLlms();
-} catch (error) {
-  if (error.code === 'ENOENT') {
-    console.error('llms.txt is missing (looked for dist/llms.txt and public/llms.txt)');
-    process.exit(1);
-  }
-  throw error;
-}
-
 const entries = llmsEntries(source);
-const pages = new Map();
-for (const entry of entries) {
-  if (!pages.has(entry.url)) pages.set(entry.url, await lookup(entry.url));
+const coverage = coverageError(entries);
+const errors = coverage ? [coverage] : [];
+if (!coverage) {
+  const pages = new Map();
+  for (const entry of entries) {
+    if (!pages.has(entry.url)) pages.set(entry.url, await lookup(entry.url));
+  }
+  errors.push(...driftErrors(entries, (url) => pages.get(url)));
 }
-const errors = driftErrors(entries, (url) => pages.get(url));
 if (errors.length > 0) report(errors);
 
 console.log(`llms.txt: ${entries.length} https://www.souniolang.org links match built titles and descriptions`);
