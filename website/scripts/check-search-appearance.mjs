@@ -211,17 +211,14 @@ function anchorsIn(node) {
 
 // First paragraph after the first h1, via the HTML parser.
 // A tag-stripping regexp is not used: `<scr<script>ipt>` survives one pass.
-function firstParagraphAfterH1Node(html) {
+function paragraphsAfterH1(html) {
+  const found = [];
   let seenH1 = false;
-  let found = null;
   function walk(node) {
-    if (found || !node || typeof node !== 'object') return;
+    if (!node || typeof node !== 'object') return;
     const name = node.nodeName;
     if (name === 'h1') seenH1 = true;
-    else if (seenH1 && name === 'p') {
-      found = node;
-      return;
-    }
+    else if (seenH1 && name === 'p') found.push(node);
     const children = node.childNodes;
     if (children) {
       for (const child of children) walk(child);
@@ -232,6 +229,20 @@ function firstParagraphAfterH1Node(html) {
   return found;
 }
 
+function firstParagraphAfterH1Node(html) {
+  return paragraphsAfterH1(html)[0] ?? null;
+}
+
+function effectCheckerAnswerText() {
+  const page = EFFECT_CHECKER_PAGE;
+  return `${page.answerLead}${page.answerCode}${page.answerMid}${page.answerLink}${page.answerTail}`;
+}
+
+function effectCheckerCalloutText() {
+  const page = EFFECT_CHECKER_PAGE;
+  return `${page.calloutBefore}${page.calloutLink}${page.calloutAfter}`;
+}
+
 function firstParagraphTextAfterH1(html) {
   const paragraph = firstParagraphAfterH1Node(html);
   return paragraph ? elementText(paragraph) : '';
@@ -239,19 +250,31 @@ function firstParagraphTextAfterH1(html) {
 
 function effectGuideCalloutErrors(html) {
   const errors = [];
-  const callout = `${EFFECT_CHECKER_PAGE.calloutBefore}${EFFECT_CHECKER_PAGE.calloutLink}${EFFECT_CHECKER_PAGE.calloutAfter}`;
-  const paragraph = firstParagraphAfterH1Node(html);
+  const paragraphs = paragraphsAfterH1(html);
+  const paragraph = paragraphs[0];
   if (!paragraph) {
     errors.push('first paragraph after H1 is missing');
     return errors;
   }
-  if (elementText(paragraph) !== callout) {
-    errors.push('first paragraph after H1 is not the effect-guide callout');
+  if (elementText(paragraph) !== effectCheckerAnswerText()) {
+    errors.push('first paragraph after H1 is not the effect-system answer');
   }
   const guide = anchorsIn(paragraph).find(
-    (anchor) => anchor.href === EFFECT_CHECKER_PAGE.calloutHref && anchor.text === EFFECT_CHECKER_PAGE.calloutLink,
+    (anchor) => anchor.href === EFFECT_CHECKER_PAGE.answerHref && anchor.text.includes('Effect system'),
   );
-  if (!guide) errors.push('effect-guide callout anchor is missing or points elsewhere');
+  if (!guide) errors.push('effect-system answer anchor is missing or points elsewhere');
+  const callout = paragraphs.find((node) => elementText(node) === effectCheckerCalloutText());
+  if (!callout) {
+    errors.push('contributor callout is missing');
+  } else {
+    const invite = anchorsIn(callout).find(
+      (anchor) => anchor.href === EFFECT_CHECKER_PAGE.calloutHref && anchor.text === EFFECT_CHECKER_PAGE.calloutLink,
+    );
+    if (!invite) errors.push('contributor callout anchor is missing or points elsewhere');
+  }
+  if (!paragraphs.some((node) => elementText(node) === EFFECT_CHECKER_PAGE.statusLine)) {
+    errors.push('research-language status line is missing');
+  }
   return errors;
 }
 
@@ -295,21 +318,20 @@ function selfTest() {
     firstParagraphTextAfterH1('<h1>Title</h1><p>Start with the <a href="/learn/effects/">Effect System guide</a>. Done.</p>'),
     'Start with the Effect System guide. Done.',
   );
+  const answerParagraph = `${EFFECT_CHECKER_PAGE.answerLead}<code>${EFFECT_CHECKER_PAGE.answerCode}</code>${EFFECT_CHECKER_PAGE.answerMid}<a href="${EFFECT_CHECKER_PAGE.answerHref}">${EFFECT_CHECKER_PAGE.answerLink}</a>${EFFECT_CHECKER_PAGE.answerTail}`;
   const calloutParagraph = `${EFFECT_CHECKER_PAGE.calloutBefore}<a href="${EFFECT_CHECKER_PAGE.calloutHref}">${EFFECT_CHECKER_PAGE.calloutLink}</a>${EFFECT_CHECKER_PAGE.calloutAfter}`;
-  const calloutText = `${EFFECT_CHECKER_PAGE.calloutBefore}${EFFECT_CHECKER_PAGE.calloutLink}${EFFECT_CHECKER_PAGE.calloutAfter}`;
-  assert.deepEqual(
-    effectGuideCalloutErrors(`<h1>T</h1><p>${calloutParagraph}</p><p><a href="/learn/elsewhere/">later</a></p>`),
-    [],
-  );
-  const anchorElsewhere = `<h1>T</h1><p>${calloutText}</p><p><a href="${EFFECT_CHECKER_PAGE.calloutHref}">${EFFECT_CHECKER_PAGE.calloutLink}</a></p>`;
-  assert.equal(anchorElsewhere.includes(`href="${EFFECT_CHECKER_PAGE.calloutHref}"`), true);
+  const statusParagraph = EFFECT_CHECKER_PAGE.statusLine;
+  const goodOpening = `<h1>T</h1><p>${answerParagraph}</p><aside><p>${calloutParagraph}</p></aside><p>${statusParagraph}</p>`;
+  assert.deepEqual(effectGuideCalloutErrors(goodOpening), []);
+  const anchorElsewhere = `<h1>T</h1><p>${effectCheckerAnswerText()}</p><p><a href="${EFFECT_CHECKER_PAGE.answerHref}">${EFFECT_CHECKER_PAGE.answerLink}</a></p><p>${calloutParagraph}</p><p>${statusParagraph}</p>`;
+  assert.equal(anchorElsewhere.includes(`href="${EFFECT_CHECKER_PAGE.answerHref}"`), true);
   assert.equal(
     effectGuideCalloutErrors(anchorElsewhere).some((error) => error.includes('anchor')),
     true,
   );
-  const wrongCalloutHref = `<h1>T</h1><p>${EFFECT_CHECKER_PAGE.calloutBefore}<a href="/learn/compiler/effect-system/">${EFFECT_CHECKER_PAGE.calloutLink}</a>${EFFECT_CHECKER_PAGE.calloutAfter}</p><p><a href="${EFFECT_CHECKER_PAGE.calloutHref}">${EFFECT_CHECKER_PAGE.calloutLink}</a></p>`;
+  const wrongAnswerHref = `<h1>T</h1><p>${EFFECT_CHECKER_PAGE.answerLead}<code>${EFFECT_CHECKER_PAGE.answerCode}</code>${EFFECT_CHECKER_PAGE.answerMid}<a href="/learn/compiler/effect-system/">${EFFECT_CHECKER_PAGE.answerLink}</a>${EFFECT_CHECKER_PAGE.answerTail}</p><p>${calloutParagraph}</p><p>${statusParagraph}</p>`;
   assert.equal(
-    effectGuideCalloutErrors(wrongCalloutHref).some((error) => error.includes('anchor')),
+    effectGuideCalloutErrors(wrongAnswerHref).some((error) => error.includes('anchor')),
     true,
   );
 
@@ -747,6 +769,26 @@ for await (const file of walk(dist)) {
     if (versionHit) errors.push(`${route}: compiler version ${versionHit[0]} appears in the HTML`);
     if (article?.headline === expected.title) {
       errors.push(`${route}: TechArticle headline repeats the search title`);
+    }
+    if (blocks.some((block) => block['@type'] === 'FAQPage')) {
+      errors.push(`${route}: FAQPage is present`);
+    }
+    if (!visibleProse(html).includes('no handler backend')) {
+      errors.push(`${route}: handler-backend sentence is missing`);
+    }
+    if (JSON.stringify(article?.author) !== JSON.stringify(EFFECT_CHECKER_PAGE.author)) {
+      errors.push(`${route}: TechArticle author ${JSON.stringify(article?.author)}`);
+    }
+    if (article?.author && ('honorificPrefix' in article.author || 'honorificSuffix' in article.author)) {
+      errors.push(`${route}: TechArticle author carries an honorific`);
+    }
+    const ogTitleTag = html.match(/<meta\b[^>]*property="og:title"[^>]*>/i)?.[0] ?? '';
+    const ogDescTag = html.match(/<meta\b[^>]*property="og:description"[^>]*>/i)?.[0] ?? '';
+    if (attr(ogTitleTag, 'content') !== expected.title) {
+      errors.push(`${route}: og:title is not the search title`);
+    }
+    if (decode(attr(ogDescTag, 'content')) !== expected.description) {
+      errors.push(`${route}: og:description is not the meta description`);
     }
   }
   if (bare === '/learn/effects/') {
