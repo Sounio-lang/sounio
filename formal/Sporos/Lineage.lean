@@ -463,4 +463,136 @@ theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
     | halt c out => simp [runL, hs]
     | fail e => simp [runL, hs]
 
+/-! ### The data-only projection used by the label theorem -/
+
+def dVal (v : ValL) : Val := ⟨v.w, v.d⟩
+
+def dFrame (f : FrameL) : Frame :=
+  ⟨f.word, f.pc, f.locs.map dVal, f.base, f.abase⟩
+
+def dState (s : StL) : St :=
+  { ds := s.ds.map dVal, aux := s.aux.map dVal, rs := s.rs.map dFrame,
+    mem := fun a => dVal (s.mem a), msize := s.msize, hp := s.hp,
+    tabs := s.tabs.map (List.map fun (k, v) => (k, dVal v)), inp := s.inp,
+    ipos := s.ipos, out := s.out, pc := [], step := s.step }
+
+def resetPc (s : St) : St := { s with pc := [] }
+
+def resetRes : Res → Res
+  | .next s => .next (resetPc s)
+  | .halt c out => .halt c out
+  | .fail e => .fail e
+
+def dPRL : PRL → PR
+  | .ok res s => .ok (res.map dVal) (dState s)
+  | .halt c => .halt c
+  | .fail e => .fail e
+
+def dResL : ResL → Res
+  | .next s => .next (dState s)
+  | .halt c out => .halt c out
+  | .fail e => .fail e
+
+@[simp] theorem dVal_word (v : ValL) : (dVal v).w = v.w := rfl
+
+theorem d_ld (s : StL) (a n : Nat) :
+    (s.ld a n).map (fun (w, p, d) => (w, d)) = (dState s).ld a n := by
+  simp [StL.ld, St.ld, dState, dVal]
+
+theorem d_st (s : StL) (a n v : Nat) (p d : Prov) :
+    (s.st a n v p d).map (dState) = (dState s).st a n v d := by
+  unfold StL.st St.st
+  split <;> simp_all [dState, dVal]
+  · rfl
+
+theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
+    dPRL (execPrimL ph p args s o) =
+      execPrim ph p (args.map dVal) (dState s) o := by
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp [execPrimL, execPrim, dPRL, dState, dVal, StL.ld, St.ld,
+      StL.st, St.st, tfindL, tfind, d_ld, d_st] <;>
+    (try split <;> simp_all [dPRL, dState, dVal, d_ld, d_st])
+
+theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
+    dResL (stepL pr ph s) = resetRes (step pr ph (dState s)) := by
+  cases hrs : s.rs with
+  | nil =>
+      simp [stepL, step, dResL, resetRes, resetPc, dState, hrs]
+  | cons f rest =>
+    cases hfetch : fetch pr f.word f.pc with
+    | none =>
+        simp [stepL, step, dResL, resetRes, resetPc, dState, hrs, hfetch]
+    | some ins =>
+      cases ins <;>
+        simp [stepL, step, dResL, resetRes, resetPc, dState, dVal, dFrame,
+          StL.setTop, St.setTop, hrs, hfetch, execPrimL_dErase,
+          List.map_append, List.map_drop, List.map_take] <;>
+        (try split <;> simp_all [stepL, step, dResL, resetRes, resetPc,
+          dState, dVal, dFrame, StL.setTop, St.setTop, hrs, hfetch,
+          execPrimL_dErase])
+
+@[simp] theorem inv_resetPc (pr : Prog) (s : St) : Inv pr (resetPc s) = Inv pr s := rfl
+
+@[simp] theorem linv_resetPc (sigs : List Labels.Sig) (pr : Prog) (s : St) :
+    Labels.LInv sigs pr (resetPc s) = Labels.LInv sigs pr s := rfl
+
+def LineageInv (sigs : List Labels.Sig) (pr : Prog) (s : StL) : Prop :=
+  Labels.LInv sigs pr (dState s)
+
+theorem dState_init (pr : Prog) (msize : Nat) (inp : List Nat) :
+    dState (initL pr msize inp) = init pr msize inp := by
+  simp [dState, initL, init, dVal, dFrame, loadDataL, loadData]
+
+theorem labels_sound_lineage_from {pr : Prog} {ph : Phys} {sigs : List Labels.Sig}
+    (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true) :
+    ∀ (n : Nat) (s : StL), Inv pr (dState s) → LineageInv sigs pr s →
+      ∀ s', runL pr ph n s = .next s' → LineageInv sigs pr s' := by
+  intro n
+  induction n with
+  | zero =>
+      intro s _ hL s' h
+      simp only [runL] at h
+      injection h with h
+      subst h
+      exact hL
+  | succ n ih =>
+      intro s hi hL s' h
+      simp only [runL] at h
+      cases hstL : stepL pr ph s with
+      | next t =>
+          rw [hstL] at h
+          cases hst : step pr ph (dState s) with
+          | next u =>
+              have hde := stepL_dErase pr ph s
+              rw [hstL, hst] at hde
+              have htu : dState t = resetPc u := by
+                simpa [dResL, resetRes] using hde
+              have hsafe := step_safe pr ph hp (dState s) hi
+              have hi' : Inv pr (dState t) := by
+                rw [htu]
+                exact hsafe
+              have hL' : Labels.LInv sigs pr (dState t) := by
+                rw [htu]
+                exact Labels.step_labels ph hp hl hi hL hst
+              exact ih t hi' hL' s' h
+          | halt c out =>
+              have hde := stepL_dErase pr ph s
+              rw [hstL, hst] at hde
+              simp [dResL, resetRes] at hde
+          | fail e =>
+              have hde := stepL_dErase pr ph s
+              rw [hstL, hst] at hde
+              simp [dResL, resetRes] at hde
+      | halt c out => simp [hstL] at h
+      | fail e => simp [hstL] at h
+
+theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Labels.Sig)
+    (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true)
+    (msize : Nat) (inp : List Nat) (n : Nat) (s : StL)
+    (h : runL pr ph n (initL pr msize inp) = .next s) : LineageInv sigs pr s := by
+  apply labels_sound_lineage_from hp hl n (initL pr msize inp)
+    (by rw [dState_init]; exact init_inv pr hp msize inp)
+    (by rw [dState_init]; exact Labels.init_linv hp hl msize inp) s h
+
 end Sporos
