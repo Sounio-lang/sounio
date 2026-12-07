@@ -4,9 +4,18 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+. "$ROOT/scripts/lib/gate_assert.sh"
+gate_name madaros_linux_async_gate
+
 RAW="${MADAROS_RAW_BIN:-}"
-if [[ "$RAW" != /* || ! -f "$RAW" || ! -x "$RAW" || "$(head -c 4 "$RAW" 2>/dev/null)" != $'\x7fELF' ]]; then
+if [[ "$RAW" != /* || ! -f "$RAW" || ! -x "$RAW" ]]; then
   echo "madaros_linux_async_gate: set MADAROS_RAW_BIN to the absolute path of a Madaros ELF" >&2
+  exit 2
+fi
+magic="$(head -c 4 "$RAW")"
+require_nonempty "$magic" "could not read an ELF signature from $RAW"
+if [[ "$magic" != $'\x7fELF' ]]; then
+  echo "madaros_linux_async_gate: MADAROS_RAW_BIN is not an ELF: $RAW" >&2
   exit 2
 fi
 
@@ -15,10 +24,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/madaros-linux-async.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 shopt -s nullglob
 fixtures=(tests/run-pass/async_*.sio)
-if (( ${#fixtures[@]} < 11 )); then
-  echo "madaros_linux_async_gate: expected at least the 11 ASYNC-013 fixtures" >&2
-  exit 1
-fi
+require_min_count "${#fixtures[@]}" 11 "ASYNC-013 async fixtures"
 for required in async_basic async_spawn async_spawn_syscall_pid async_stress_cow; do
   if [[ ! -f "tests/run-pass/$required.sio" ]]; then
     echo "madaros_linux_async_gate: missing $required.sio" >&2
