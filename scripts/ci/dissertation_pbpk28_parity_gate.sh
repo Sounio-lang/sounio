@@ -806,10 +806,10 @@ awk -F'\t' '
 
 # ════════════════════════════════════════════════════════════════════════════
 # Cases 10-13: Venlafaxine XR canonical parity (SISTEMA 2 controlled-release).
-#   10  parent PBPK28 (14 organs)          Node ↔ Sounio, cavg, <1% RMSE
-#   11  ODV PBPK28 (14 organs)             Node ↔ Sounio, cavg, <1% RMSE
-#   12  Korsmeyer-Peppas matrix release    Node ↔ Sounio  (biomaterial bridge, R8)
-#   13  steady-state C_avg ODV/parent (NM) Node ↔ Sounio  (PD-equivalent readout, R7)
+#   10  parent PBPK28 (14 organs)          C++23 twin ↔ Sounio, cavg, <1% RMSE
+#   11  ODV PBPK28 (14 organs)             C++23 twin ↔ Sounio, cavg, <1% RMSE
+#   12  Korsmeyer-Peppas matrix release    C++23 twin ↔ Sounio  (biomaterial bridge, R8)
+#   13  steady-state C_avg ODV/parent (NM) C++23 twin ↔ Sounio  (PD-equivalent readout, R7)
 #       blood AUC ratio over the 10th interval of 75 mg XR q24h, at dt = 0.5 and
 #       0.25 h; engines agree within the threshold AND each engine's closed-form
 #       steady state lies inside the error interval certified on its own run.
@@ -817,16 +817,14 @@ awk -F'\t' '
 # Numerical parity runs at the NM phenotype (R7); PM/IM/UM scaling is verified by
 # tests/run-pass/darwin_venlafaxine_xr_pgx_smoke.sio, not here (keeps the gate lean).
 # The Sounio side runs stdlib/darwin_pbpk/scenarios/venlafaxine_xr.sio itself
-# (model=stdlib_scenario, checked below); the Node side is the independent
-# reimplementation. The gate used to compare two self-contained copies, which
-# stayed green while the scenario changed underneath them.
+# (model=stdlib_scenario, checked below); the C++23 side is the independent
+# ADR-009 foreign reference. Other parity arms below retain their Node references.
 # ════════════════════════════════════════════════════════════════════════════
 echo
-echo "[pbpk28-parity] Cases 10-13: Sounio ↔ Node venlafaxine XR (parent + ODV + matrix + ratio)"
+echo "[pbpk28-parity] Cases 10-13: Sounio ↔ C++23 twin venlafaxine XR (parent + ODV + matrix + ratio)"
 
-VFX_NODE_RUNNER="$ROOT_DIR/scripts/dissertation/run_venlafaxine_node.mjs"
 VFX_SIO_LOG="$OUT_DIR/vfx_sounio.txt"
-VFX_NODE_LOG="$OUT_DIR/vfx_node.txt"
+VFX_CPP_LOG="$OUT_DIR/vfx_cpp23.txt"
 
 "$SOUC_BIN" run tests/run-pass/dissertation_pbpk28_parity_ref_venlafaxine.sio > "$VFX_SIO_LOG" 2>&1 || {
   echo "[pbpk28-parity:case10] FAIL: Sounio venlafaxine ref returned non-zero" >&2
@@ -835,11 +833,10 @@ if ! grep -q '^DISSERTATION_PBPK28_VENLAFAXINE_PARITY_DONE$' "$VFX_SIO_LOG"; the
   echo "[pbpk28-parity:case10] FAIL: Sounio venlafaxine ref did not emit DONE" >&2; exit 1; fi
 if ! grep -q '^model=stdlib_scenario$' "$VFX_SIO_LOG"; then
   echo "[pbpk28-parity:case10] FAIL: Sounio venlafaxine ref does not run the stdlib scenario (model=stdlib_scenario missing)" >&2; exit 1; fi
-node "$VFX_NODE_RUNNER" > "$VFX_NODE_LOG" 2>&1 || {
-  echo "[pbpk28-parity:case10] FAIL: Node venlafaxine runner returned non-zero" >&2
-  tail -n 20 "$VFX_NODE_LOG" >&2; exit 1; }
-if ! grep -q '^DISSERTATION_PBPK28_VENLAFAXINE_PARITY_DONE$' "$VFX_NODE_LOG"; then
-  echo "[pbpk28-parity:case10] FAIL: Node venlafaxine runner did not emit DONE" >&2; exit 1; fi
+OUT_DIR="$OUT_DIR" VFX_CPP_LOG="$VFX_CPP_LOG" \
+  bash "$ROOT_DIR/scripts/ci/venlafaxine_cpp23_twin_gate.sh" || {
+  echo "[pbpk28-parity:case10] FAIL: C++23 venlafaxine twin gate returned non-zero" >&2
+  tail -n 20 "$VFX_CPP_LOG" >&2; exit 1; }
 
 # Prefixed cavg parser: $1=prefix label, $2=infile → t<TAB>i<TAB>cavg
 vfx_parse_cavg() {
@@ -852,7 +849,7 @@ vfx_parse_cavg() {
 vfx_rmse() {  # $1=prefix $2=pass-marker $3=fail-marker
   join -t"$(printf '\t')" -1 1 -2 1 \
     <(vfx_parse_cavg "$1" "$VFX_SIO_LOG"  | awk -F'\t' '{print $1"|"$2"\t"$3}' | sort) \
-    <(vfx_parse_cavg "$1" "$VFX_NODE_LOG" | awk -F'\t' '{print $1"|"$2"\t"$3}' | sort) \
+    <(vfx_parse_cavg "$1" "$VFX_CPP_LOG" | awk -F'\t' '{print $1"|"$2"\t"$3}' | sort) \
   | awk -F'\t' -v THR="$RMSE_THRESHOLD_PCT" -v PASS="$2" -v FAILM="$3" '
       {split($1,a,"|"); i=a[2]+0; d=($2+0)-($3+0); SS[i]+=d*d; NN[i]++;
        cs=($2+0); cn=($3+0); if(cs>PK[i])PK[i]=cs; if(cn>PK[i])PK[i]=cn}
@@ -870,9 +867,9 @@ vfx_rmse() {  # $1=prefix $2=pass-marker $3=fail-marker
 EXPECTED_VFX=$((12 * 14))
 echo "[pbpk28-parity:case10] venlafaxine PARENT PBPK28 (14 organs)"
 VFX_SIO_P=$(vfx_parse_cavg VPARENT "$VFX_SIO_LOG" | wc -l)
-VFX_NODE_P=$(vfx_parse_cavg VPARENT "$VFX_NODE_LOG" | wc -l)
-if [[ "$VFX_SIO_P" -ne "$EXPECTED_VFX" || "$VFX_NODE_P" -ne "$EXPECTED_VFX" ]]; then
-  echo "[pbpk28-parity:case10] FAIL: parent row mismatch Sounio=$VFX_SIO_P Node=$VFX_NODE_P expected=$EXPECTED_VFX" >&2; exit 1; fi
+VFX_CPP_P=$(vfx_parse_cavg VPARENT "$VFX_CPP_LOG" | wc -l)
+if [[ "$VFX_SIO_P" -ne "$EXPECTED_VFX" || "$VFX_CPP_P" -ne "$EXPECTED_VFX" ]]; then
+  echo "[pbpk28-parity:case10] FAIL: parent row mismatch Sounio=$VFX_SIO_P C++23=$VFX_CPP_P expected=$EXPECTED_VFX" >&2; exit 1; fi
 echo "[pbpk28-parity:case10] both runs emitted $VFX_SIO_P parent records"
 vfx_rmse VPARENT "VENLAFAXINE_PARENT_PARITY_PASS" "VENLAFAXINE_PARENT_PARITY_FAIL"
 
@@ -884,7 +881,7 @@ echo
 echo "[pbpk28-parity:case12] venlafaxine matrix Korsmeyer-Peppas release (biomaterial bridge)"
 join -t"$(printf '\t')" -1 1 -2 1 \
   <(awk -F= '/^VMATRIX\|t=/{t=$2} /^VMATRIX\|rel=/{print t"\t"$2}' "$VFX_SIO_LOG"  | sort) \
-  <(awk -F= '/^VMATRIX\|t=/{t=$2} /^VMATRIX\|rel=/{print t"\t"$2}' "$VFX_NODE_LOG" | sort) \
+  <(awk -F= '/^VMATRIX\|t=/{t=$2} /^VMATRIX\|rel=/{print t"\t"$2}' "$VFX_CPP_LOG" | sort) \
   | awk -F'\t' -v THR="$RMSE_THRESHOLD_PCT" '
       {d=($2+0)-($3+0); SS+=d*d; NN++; if(($2+0)>PK)PK=$2+0}
       END{ if(NN==0){print "VENLAFAXINE_MATRIX_RELEASE_PARITY_FAIL no rows"; exit 1}
@@ -912,9 +909,9 @@ vfx_ss_tsv() {  # $1=log → dt<TAB>ratio<TAB>cf<TAB>certified<TAB>rel_err_cf_e1
     /^VSS\|certified=/     { print f(dt)"\t"f(r)"\t"f(cf)"\t"f($2)"\t"f(re)"\t"f(hw); dt="" }
   ' "$1" | sort
 }
-join -t"$(printf '\t')" -1 1 -2 1 <(vfx_ss_tsv "$VFX_SIO_LOG") <(vfx_ss_tsv "$VFX_NODE_LOG") \
+join -t"$(printf '\t')" -1 1 -2 1 <(vfx_ss_tsv "$VFX_SIO_LOG") <(vfx_ss_tsv "$VFX_CPP_LOG") \
   | awk -F'\t' -v THR="$RMSE_THRESHOLD_PCT" '
-      BEGIN{ printf "%-9s %-10s %-10s %-10s %-22s %-19s %s\n","dt","ratio_sio","ratio_node","cf","rel_err_cf(sio,x1e12)","rel_hw(sio,x1e12)","certified(sio,node)" }
+      BEGIN{ printf "%-9s %-10s %-10s %-10s %-22s %-19s %s\n","dt","ratio_sio","ratio_cpp23","cf","rel_err_cf(sio,x1e12)","rel_hw(sio,x1e12)","certified(sio,cpp23)" }
       { n++; seen[$1]=1;
         for(i=1;i<=NF;i++) if($i=="NA"){bad++; printf "  FAIL: dt=%s record has a missing field (column %d)\n",$1,i; next}
         dr=100*(($2+0)-($7+0))/($7+0); if(dr<0)dr=-dr;
@@ -950,13 +947,11 @@ awk -F= '
 echo
 # Two-sided mass identity (#2718): scripts/ci/venlafaxine_mass_identity_gate.sh,
 # run here on this gate's own logs (it also runs standalone in CI).
-VFX_SIO_LOG="$VFX_SIO_LOG" VFX_NODE_LOG="$VFX_NODE_LOG" OUT_DIR="$OUT_DIR" \
+VFX_SIO_LOG="$VFX_SIO_LOG" VFX_CPP_LOG="$VFX_CPP_LOG" OUT_DIR="$OUT_DIR" \
   bash "$ROOT_DIR/scripts/ci/venlafaxine_mass_identity_gate.sh" || exit 1
 
 echo
-echo "[pbpk28-parity] venlafaxine guards: Node input/interval checks + Sounio vfx_integrate_to refusals"
-node "$ROOT_DIR/scripts/ci/pbpk28_core_venlafaxine_guards.mjs" || {
-  echo "[pbpk28-parity] FAIL: Node venlafaxine core guards" >&2; exit 1; }
+echo "[pbpk28-parity] venlafaxine guards: Sounio vfx_integrate_to refusals"
 # Sounio refusals. A panic exits with status 1 and prints no message on either
 # engine (measured 2026-09-27 on lean_single and Madaros; same finding as
 # scripts/ci/pbpk28_refusal_gate.sh on #2695), so a probe is refused only if
@@ -1007,7 +1002,7 @@ for probe in backwards offgrid; do
     cat "$OUT_DIR/vfx_probe_$probe.txt" >&2; exit 1; fi
   echo "  refused: $probe (rc $VFX_PROBE_RC)"
 done
-echo "VENLAFAXINE_GUARDS_PASS (Node guards; Sounio vfx_integrate_to refuses backwards and off-grid spans, exit $VFX_PANIC_RC)"
+echo "VENLAFAXINE_GUARDS_PASS (Sounio vfx_integrate_to refuses backwards and off-grid spans, exit $VFX_PANIC_RC)"
 
 echo
 echo "[pbpk28-parity] venlafaxine XR canonical: parent + ODV + matrix within ${RMSE_THRESHOLD_PCT}% RMSE, steady-state ratio certified (3rd canonical drug)"
