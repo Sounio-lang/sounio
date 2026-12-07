@@ -93,6 +93,35 @@ def eraseState (s : StL) : St :=
     tabs := s.tabs.map (List.map fun (k, v) => (k, eraseVal v)), inp := s.inp,
     ipos := s.ipos, out := s.out, pc := s.pc, step := s.step }
 
+@[simp] theorem eraseVal_tagL (pc : Prov) (o : Origin) (v : ValL) :
+    eraseVal (tagL pc o v) = tag pc o (eraseVal v) := by
+  simp [eraseVal, tagL, tag]
+
+@[simp] theorem eraseState_pc (s : StL) : (eraseState s).pc = s.pc := rfl
+
+@[simp] theorem eraseState_setMem (s : StL) (mem' : Nat → ValL) :
+    eraseState {s with mem := mem'} =
+      {eraseState s with mem := fun a => eraseVal (mem' a)} := by
+  rfl
+
+@[simp] theorem eraseState_setHp (s : StL) (hp' : Nat) :
+    eraseState {s with hp := hp'} = {eraseState s with hp := hp'} := by
+  rfl
+
+@[simp] theorem eraseState_setTabs (s : StL) (tabs' : List (List (Nat × ValL))) :
+    eraseState {s with tabs := tabs'} =
+      {eraseState s with tabs := tabs'.map (List.map fun (k, v) => (k, eraseVal v))} := by
+  rfl
+
+@[simp] theorem eraseState_setInpIpos (s : StL) (inp' : List Nat) (ipos' : Nat) :
+    eraseState {s with inp := inp', ipos := ipos'} =
+      {eraseState s with inp := inp', ipos := ipos'} := by
+  rfl
+
+@[simp] theorem eraseState_setOut (s : StL) (out' : List (Nat × Prov)) :
+    eraseState {s with out := out'} = {eraseState s with out := out'} := by
+  rfl
+
 def erasePRL : PRL → PR
   | .ok res s => .ok (res.map eraseVal) (eraseState s)
   | .halt c => .halt c
@@ -436,8 +465,8 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, erasePRL, eraseVal, StL.ld, St.ld,
-      StL.st, St.st, tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
+    simp [execPrimL, execPrim, erasePRL, eraseVal, eraseState_pc,
+      tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
     (try split <;> simp_all [erasePRL, eraseVal, tfindL_erase,
       erase_ld, erase_st])
 
@@ -502,6 +531,35 @@ def dState (s : StL) : St :=
     tabs := s.tabs.map (List.map fun (k, v) => (k, dVal v)), inp := s.inp,
     ipos := s.ipos, out := s.out, pc := [], step := s.step }
 
+@[simp] theorem dVal_tagL (pc : Prov) (o : Origin) (v : ValL) :
+    dVal (tagL pc o v) = tag [] o (dVal v) := by
+  simp [dVal, tagL, tag]
+
+@[simp] theorem dState_pc (s : StL) : (dState s).pc = [] := rfl
+
+@[simp] theorem dState_setMem (s : StL) (mem' : Nat → ValL) :
+    dState {s with mem := mem'} =
+      {dState s with mem := fun a => dVal (mem' a)} := by
+  rfl
+
+@[simp] theorem dState_setHp (s : StL) (hp' : Nat) :
+    dState {s with hp := hp'} = {dState s with hp := hp'} := by
+  rfl
+
+@[simp] theorem dState_setTabs (s : StL) (tabs' : List (List (Nat × ValL))) :
+    dState {s with tabs := tabs'} =
+      {dState s with tabs := tabs'.map (List.map fun (k, v) => (k, dVal v))} := by
+  rfl
+
+@[simp] theorem dState_setInpIpos (s : StL) (inp' : List Nat) (ipos' : Nat) :
+    dState {s with inp := inp', ipos := ipos'} =
+      {dState s with inp := inp', ipos := ipos'} := by
+  rfl
+
+@[simp] theorem dState_setOut (s : StL) (out' : List (Nat × Prov)) :
+    dState {s with out := out'} = {dState s with out := out'} := by
+  rfl
+
 def resetPc (s : St) : St := { s with pc := [] }
 
 def resetRes : Res → Res
@@ -543,8 +601,8 @@ theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o 
       execPrim ph p (args.map dVal) (dState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, dPRL, dState, dVal, StL.ld, St.ld,
-      StL.st, St.st, tfindL, tfind, d_ld, d_st] <;>
+    simp [execPrimL, execPrim, dPRL, dState, dVal, dState_pc,
+      tfindL, tfind, d_ld, d_st] <;>
     (try split <;> simp_all [dPRL, dState, dVal, d_ld, d_st])
 
 set_option maxHeartbeats 10000000 in
