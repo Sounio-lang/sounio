@@ -364,4 +364,17 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
+theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
+    resRel (stepL pr ph s) (step pr ph (eraseState s)) := by
+  cases hrs : s.rs with
+  | nil => simp [stepL, step, hrs, resRel]
+  | cons f rest =>
+    cases hfetch : fetch pr f.word f.pc with
+    | none => simp [stepL, step, hrs, hfetch, resRel]
+    | some ins =>
+      cases ins <;>
+        simp [stepL, step, hrs, hfetch, resRel, primRel, stateRel,
+          observeL, observe, eraseState, eraseVal, tagL, tag,
+          execPrimL_erase, StL.ld, St.ld, StL.st, St.st, tfindL, tfind]
+
 end Sporos
