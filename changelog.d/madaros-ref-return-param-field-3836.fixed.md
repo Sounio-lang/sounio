@@ -1,0 +1,1 @@
+Returning `&param.field` (or `&!param.field` / chained `&w.rt.ex`) where the borrowed field is a managed struct now returns a live reference to the nested struct instead of an address in the callee's dead stack frame, so callers reading fields through `rt_exec(rt).ok`-style accessor helpers observe the actual struct values rather than `0`.
