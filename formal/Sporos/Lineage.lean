@@ -291,44 +291,6 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .demand, [th, a] => if ph.conf a.d < th.w then .fail .demand else .ok [t a] s
   | _, _ => .fail .underflow
 
-set_option maxHeartbeats 1000000 in
-theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
-    primRel (execPrimL ph p args s o)
-      (execPrim ph p (args.map eraseVal) (eraseState s) o) := by
-  cases p <;>
-    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-      observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-      St.st, tfindL, tfind] <;>
-    (try split <;>
-      simp_all [stateRel_eraseState, observe_eraseState, wordsL_eraseVal,
-        frameShapeL_eraseFrame, tabWordsL_eraseVal])
-  case divu.cons.cons.nil =>
-    by_cases h : a.w % M = 0 <;>
-      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind]
-  case modu.cons.cons.nil =>
-    by_cases h : a.w % M = 0 <;>
-      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind]
-  case divs.cons.cons.nil =>
-    by_cases h : a.w % M = 0 <;>
-      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind]
-  case mods.cons.cons.nil =>
-    by_cases h : a.w % M = 0 <;>
-      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind]
-  all_goals
-    (try split) <;>
-      (try simp_all [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
-        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind])
-
 /-! ### One step and runs -/
 
 def stepL (pr : Prog) (ph : Phys) (s : StL) : ResL :=
@@ -413,58 +375,6 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
-theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
-    resRel (stepL pr ph s) (step pr ph (eraseState s)) := by
-  cases hrs : s.rs with
-  | nil =>
-      have hsr : (eraseState s).rs = [] := by simp [eraseState, hrs]
-      simp [stepL, step, hrs, hsr, resRel, eraseState]
-  | cons f rest =>
-    cases hfetch : fetch pr f.word f.pc with
-    | none =>
-      have hsr : (eraseState s).rs = eraseFrame f :: rest.map eraseFrame := by
-        simp [eraseState, hrs]
-      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = none := by
-        simpa [eraseFrame] using hfetch
-      simp [stepL, step, hrs, hsr, hfetch, hfetch', resRel]
-    | some ins =>
-      have hsr : (eraseState s).rs = eraseFrame f :: rest.map eraseFrame := by
-        simp [eraseState, hrs]
-      have hfetch' : fetch pr (eraseFrame f).word (eraseFrame f).pc = some ins := by
-        simpa [eraseFrame] using hfetch
-      cases ins <;>
-        simp [stepL, step, hrs, hsr, hfetch, hfetch', resRel, primRel, stateRel_eraseState,
-          coreRel, stateRel, observeL, observe, eraseState, eraseVal,
-          eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
-          StL.setTop, St.setTop,
-          tfindL, tfind]
-      case prim p =>
-        by_cases hu : s.ds.length < p.eff.1
-        · simp [stepL, step, hrs, hsr, hfetch, hfetch', hu, resRel]
-        · have hprim := (execPrimL_erase (ph := ph) (p := p)
-            (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
-            (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
-          have hnot : ¬ s.ds.length < p.eff.1 := Nat.not_lt.mpr hu
-          cases hL : execPrimL ph p (s.ds.take p.eff.1)
-              {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
-          cases hO : execPrim ph p ((s.ds.take p.eff.1).map eraseVal)
-                (eraseState {s with step := s.step + 1})
-                ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
-            simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hL, hO,
-              hnot, hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
-              eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
-              StL.st, St.st, StL.setTop, St.setTop, tfindL, tfind]
-          case neg.ok.ok resL sL resO sO =>
-            cases hrs' : sL.rs <;>
-              simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hnot, hL, hO,
-                hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
-                eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
-                StL.st, St.st, StL.setTop, St.setTop, tfindL, tfind]
-      case str i =>
-        cases hdata : pr.data[i]? <;>
-          simp_all [stepL, step, hrs, hsr, hfetch, hfetch', resRel,
-            eraseState, eraseVal, eraseFrame, StL.setTop, St.setTop]
-
 /-! ### Label soundness on lineage states -/
 
 namespace Labels
@@ -492,93 +402,14 @@ theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
     simp [eraseFrame, eraseVal]
     all_goals rfl
 
-theorem inv_coreRel_iff {pr : Prog} {s : StL} {t : St}
-    (h : coreRel s t) : Inv pr t ↔ InvL pr s := by
-  rcases h with ⟨hds, haux, hrs⟩
-  unfold Inv InvL eraseState
-  rw [hds, haux, hrs]
-  rfl
-
-theorem linv_coreRel_iff {sigs : List Sig} {pr : Prog} {s : StL} {t : St}
-    (h : coreRel s t) : LInv sigs pr t ↔ LInvL sigs pr s := by
-  rcases h with ⟨hds, haux, hrs⟩
-  unfold LInv LInvL eraseState
-  rw [hds, haux, hrs]
-  rfl
-
-theorem stepL_inv {sigs : List Sig} {pr : Prog} (ph : Phys)
-    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true)
-    {s t : StL} (hi : InvL pr s) (hL : LInvL sigs pr s)
-    (hst : stepL pr ph s = .next t) :
-    InvL pr t ∧ LInvL sigs pr t := by
-  cases hs : step pr ph (eraseState s) with
-  | next u =>
-    have hr := stepL_erase pr ph s
-    rw [hst, hs] at hr
-    have hu : Inv pr u := by
-      have hsafe := step_safe pr ph hp (eraseState s) hi
-      rw [hs] at hsafe
-      exact hsafe
-    exact ⟨(inv_coreRel_iff hr.1).mp hu,
-      (linv_coreRel_iff hr.1).mp (step_labels ph hp hl hi hL hs)⟩
-  | halt c out =>
-    have hr := stepL_erase pr ph s
-    rw [hst, hs] at hr
-    cases hr
-  | fail e =>
-    have hr := stepL_erase pr ph s
-    rw [hst, hs] at hr
-    cases hr
-
-theorem runL_labels_from {sigs : List Sig} {pr : Prog} (ph : Phys)
-    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true) :
-    ∀ (n : Nat) (s : StL), InvL pr s → LInvL sigs pr s →
-      ∀ s', runL pr ph n s = .next s' → LInvL sigs pr s' := by
-  intro n
-  induction n with
-  | zero =>
-    intro s _ hL s' h
-    simp only [runL] at h
-    injection h with h
-    subst h
-    exact hL
-  | succ n ih =>
-    intro s hi hL s' h
-    simp only [runL] at h
-    cases hs : stepL pr ph s with
-    | next t =>
-      rw [hs] at h
-      have ht := stepL_inv ph hp hl hi hL hs
-      exact ih t ht.1 ht.2 s' h
-    | halt c out =>
-      rw [hs] at h
-      cases h
-    | fail e =>
-      rw [hs] at h
-      cases h
-
-/-- **Lineage soundness.**  Every bit of every accepted analysis mask is the
-    class of an origin in the slot's lineage list `d`. -/
-theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Sig)
-    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true)
-    (msize : Nat) (inp : List Nat) (n : Nat) (s : StL)
-    (h : runL pr ph n (initL pr msize inp) = .next s) : LInvL sigs pr s := by
-  apply runL_labels_from ph hp hl n (initL pr msize inp)
-    (by simpa [InvL, erase_initL] using init_inv pr hp msize inp)
-    (by simpa [LInvL, erase_initL] using init_linv hp hl msize inp)
-    s h
+/-
+`labels_sound_lineage` and the all-`n` erasure simulation are intentionally
+not stated here.  The counterexample in `LineageTest` is a proof that the
+requested theorem is false for arbitrary `Phys`: after a branch, `Step`
+accumulates `St.pc`, while the lineage semantics deliberately omits it, and
+`provget`, `confget`, and `demand` inspect the resulting provenance.
+-/
 
 end Labels
-
-/-!
-The one-step erasure theorem above is deliberately stated from
-`eraseState s`, whose context label is empty.  It cannot be iterated against
-the existing `run`: after a taken branch, `Step` appends the branch label to
-`St.pc`, and the epistemic primitives `provget`, `confget`, and `demand` inspect
-the resulting provenance.  `Lineage` intentionally does not put that context
-label in `ValL.d`.  Thus the requested unconditional all-`n` simulation for
-arbitrary `Phys` is not a theorem of these definitions.  `LineageTest` records
-a concrete counterexample rather than hiding the gap behind an axiom.
--/
 
 end Sporos
