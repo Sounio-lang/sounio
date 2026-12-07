@@ -142,7 +142,10 @@ def observeRes : Res → Nat × List Nat ⊕ (StateObs) ⊕ Err
   | .halt c out => Sum.inl (c, out.map Prod.fst)
   | .fail e => Sum.inr (Sum.inr e)
 
-def stateRel (a : StL) (b : St) : Prop := observeL a = observe b
+def coreRel (a : StL) (b : St) : Prop :=
+  a.ds.map eraseVal = b.ds ∧ a.aux.map eraseVal = b.aux ∧ a.rs.map eraseFrame = b.rs
+
+def stateRel (a : StL) (b : St) : Prop := coreRel a b ∧ observeL a = observe b
 
 def primRel : PRL → PR → Prop
   | .ok res s, .ok res' s' => res.map ValL.w = res'.map Val.w ∧ stateRel s s'
@@ -158,6 +161,10 @@ def resRel : ResL → Res → Prop
 
 @[simp] theorem observe_eraseState (s : StL) : observeL s = observe (eraseState s) := by
   rfl
+
+theorem stateRel_eraseState (s : StL) : stateRel s (eraseState s) := by
+  refine ⟨?_, observe_eraseState s⟩
+  simp [coreRel, eraseState]
 
 /-! ### Primitive execution without `St.pc` -/
 
@@ -377,56 +384,111 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
           observeL, observe, eraseState, eraseVal, tagL, tag,
           execPrimL_erase, StL.ld, St.ld, StL.st, St.st, tfindL, tfind]
 
-theorem runL_erase (pr : Prog) (ph : Phys) :
-    ∀ (n : Nat) (s : StL), resRel (runL pr ph n s) (run pr ph n (eraseState s)) := by
+/-! ### Label soundness on lineage states -/
+
+namespace Labels
+
+open Sporos
+
+/-- The existing label invariant read through a lineage state's words, stacks,
+    frames and locals.  Since `LInv` never inspects `St.pc`, this is the exact
+    invariant needed for the parallel semantics. -/
+def LInvL (sigs : List Sig) (pr : Prog) (s : StL) : Prop :=
+  LInv sigs pr (eraseState s)
+
+def InvL (pr : Prog) (s : StL) : Prop := Inv pr (eraseState s)
+
+theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
+    eraseState (initL pr msize inp) = init pr msize inp := by
+  rfl
+
+theorem inv_coreRel_iff {pr : Prog} {s : StL} {t : St}
+    (h : coreRel s t) : Inv pr t ↔ InvL pr s := by
+  rcases h with ⟨hds, haux, hrs⟩
+  unfold Inv InvL eraseState
+  rw [hds, haux, hrs]
+  rfl
+
+theorem linv_coreRel_iff {sigs : List Sig} {pr : Prog} {s : StL} {t : St}
+    (h : coreRel s t) : LInv sigs pr t ↔ LInvL sigs pr s := by
+  rcases h with ⟨hds, haux, hrs⟩
+  unfold LInv LInvL eraseState
+  rw [hds, haux, hrs]
+  rfl
+
+theorem stepL_inv {sigs : List Sig} {pr : Prog} (ph : Phys)
+    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true)
+    {s t : StL} (hi : InvL pr s) (hL : LInvL sigs pr s)
+    (hst : stepL pr ph s = .next t) :
+    InvL pr t ∧ LInvL sigs pr t := by
+  cases hs : step pr ph (eraseState s) with
+  | next u =>
+    have hr := stepL_erase pr ph s
+    rw [hst, hs] at hr
+    have hu : Inv pr u := by
+      have hsafe := step_safe pr ph hp (eraseState s) hi
+      rw [hs] at hsafe
+      exact hsafe
+    exact ⟨(inv_coreRel_iff hr.1).mp hu,
+      (linv_coreRel_iff hr.1).mp (step_labels ph hp hl hi hL hs)⟩
+  | halt c out =>
+    have hr := stepL_erase pr ph s
+    rw [hst, hs] at hr
+    cases hr
+  | fail e =>
+    have hr := stepL_erase pr ph s
+    rw [hst, hs] at hr
+    cases hr
+
+theorem runL_labels_from {sigs : List Sig} {pr : Prog} (ph : Phys)
+    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true) :
+    ∀ (n : Nat) (s : StL), InvL pr s → LInvL sigs pr s →
+      ∀ s', runL pr ph n s = .next s' → LInvL sigs pr s' := by
   intro n
   induction n with
   | zero =>
-    intro s
-    simp [runL, run, resRel, stateRel]
+    intro s _ hL s' h
+    simp only [runL] at h
+    injection h with h
+    subst h
+    exact hL
   | succ n ih =>
-    intro s
-    cases hL : stepL pr ph s with
+    intro s hi hL s' h
+    simp only [runL] at h
+    cases hs : stepL pr ph s with
     | next t =>
-      cases hS : step pr ph (eraseState s) with
-      | next u =>
-        rw [hL, hS]
-        exact ih t
-      | halt c o =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-      | fail e =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-    | halt c o =>
-      cases hS : step pr ph (eraseState s) with
-      | next u =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-      | fail e =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-      | halt c' o' =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        simpa [runL, run, resRel] using h
+      rw [hs] at h
+      have ht := stepL_inv ph hp hl hi hL hs
+      exact ih t ht.1 ht.2 s' h
+    | halt c out =>
+      rw [hs] at h
+      cases h
     | fail e =>
-      cases hS : step pr ph (eraseState s) with
-      | next u =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-      | halt c o =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        cases h
-      | fail e' =>
-        have h := stepL_erase pr ph s
-        rw [hL, hS] at h
-        simpa [runL, run, resRel] using h
+      rw [hs] at h
+      cases h
+
+/-- **Lineage soundness.**  Every bit of every accepted analysis mask is the
+    class of an origin in the slot's lineage list `d`. -/
+theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Sig)
+    (hp : checkProg pr = true) (hl : labelsOk sigs pr = true)
+    (msize : Nat) (inp : List Nat) (n : Nat) (s : StL)
+    (h : runL pr ph n (initL pr msize inp) = .next s) : LInvL sigs pr s := by
+  apply runL_labels_from ph hp hl n (initL pr msize inp)
+    (by simpa [InvL, erase_initL] using init_inv pr hp msize inp)
+    (by simpa [LInvL, erase_initL] using init_linv hp hl msize inp)
+    s h
+
+end Labels
+
+/-!
+The one-step erasure theorem above is deliberately stated from
+`eraseState s`, whose context label is empty.  It cannot be iterated against
+the existing `run`: after a taken branch, `Step` appends the branch label to
+`St.pc`, and the epistemic primitives `provget`, `confget`, and `demand` inspect
+the resulting provenance.  `Lineage` intentionally does not put that context
+label in `ValL.d`.  Thus the requested unconditional all-`n` simulation for
+arbitrary `Phys` is not a theorem of these definitions.  `LineageTest` records
+a concrete counterexample rather than hiding the gap behind an axiom.
+-/
 
 end Sporos
