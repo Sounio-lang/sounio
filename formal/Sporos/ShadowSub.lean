@@ -268,15 +268,20 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
     (repeat' split at h') <;> (try cases h') <;>
     (try subst_vars) <;>
     simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP] <;>
+    (try subst_vars) <;>
     first
       | grind
       | exact tabSub_tput htab (by assumption) (by simp only [PSub]; grind)
       | exact tabSub_tnew htab
       | exact subOut_append (subOut_reverse (subOut_map (fun _ => by simp only [PSub]; grind) _)) hvo
       | (refine ⟨?_, ?_⟩ <;> grind)
-      | (intro x y hy; split_ifs at hy ⊢ <;> simp_all <;> grind)
-      | (refine ⟨?_, ?_⟩ <;> intro x y hy <;> split_ifs at hy ⊢ <;> simp_all <;> grind)
-
+      | (refine ⟨?_, ?_, ?_⟩ <;>
+          first
+            | exact hvt
+            | exact hvo
+            | grind
+            | (intro x y hy; split at hy <;> (try split) <;> simp_all <;> grind))
+      | (intro x y hy; split at hy <;> (try split) <;> simp_all <;> grind)
 
 /-! ### One step -/
 
@@ -360,9 +365,11 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
         · cases hst
         · cases hst
     | lit n =>
+      dsimp only at hst hv
       injection hst with hst; injection hv with hv; subst hst hv
       exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_o, hds0⟩ hax0 hDm hvt hvo
     | str i =>
+      dsimp only at hst hv
       cases hd : pr.data[i]? with
       | none => rw [hd] at hst; cases hst
       | some d =>
@@ -370,6 +377,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
         injection hst with hst; injection hv with hv; subst hst hv
         exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_o, psub_o, hds0⟩ hax0 hDm hvt hvo
     | pick n =>
+      dsimp only at hst hv
       cases hx : ds0[n]? with
       | none => rw [hx] at hst; cases hst
       | some x =>
@@ -379,6 +387,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
         injection hst with hst; injection hv with hv; subst hst hv
         exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag (subP_get hDd hx hq), hds0⟩ hax0 hDm hvt hvo
     | tor =>
+      dsimp only at hst hv
       cases ds0 with
       | nil => dsimp only at hst; cases hst
       | cons x r =>
@@ -391,6 +400,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
           exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2)
             ⟨psub_tag hDd.1, hax0⟩ hDm hvt hvo
     | fromr =>
+      dsimp only at hst hv
       cases aux0 with
       | nil => dsimp only at hst; cases hst
       | cons x r =>
@@ -403,6 +413,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
           exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag hDa.1, hds0⟩
             (by rw [zipP_p hax]; exact hDa.2) hDm hvt hvo
     | rfetch =>
+      dsimp only at hst hv
       cases aux0 with
       | nil => dsimp only at hst; cases hst
       | cons x r =>
@@ -415,6 +426,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
           exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag hDa.1, hds0⟩
             ⟨hDa.1, by rw [zipP_p hax]; exact hDa.2⟩ hDm hvt hvo
     | locget i =>
+      dsimp only at hst hv
       cases hx : f.locs[i]? with
       | none => rw [hx] at hst; cases hst
       | some x =>
@@ -424,6 +436,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
         injection hst with hst; injection hv with hv; subst hst hv
         exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag (subP_get hDl1 hx hq), hds0⟩ hax0 hDm hvt hvo
     | locset i =>
+      dsimp only at hst hv
       cases ds0 with
       | nil => dsimp only at hst; cases hst
       | cons x r =>
@@ -444,9 +457,11 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
             · cases hv
           · cases hst
     | jmp t =>
+      dsimp only at hst hv
       injection hst with hst; injection hv with hv; subst hst hv
       exact dsub_close rfl rfl hls hloc0 hDls hds0 hax0 hDm hvt hvo
     | jz t =>
+      dsimp only at hst hv
       cases ds0 with
       | nil => dsimp only at hst; cases hst
       | cons c r =>
@@ -458,6 +473,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
           injection hst with hst; injection hv with hv; subst hst hv
           exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2) hax0 hDm hvt hvo
     | jnz t =>
+      dsimp only at hst hv
       cases ds0 with
       | nil => dsimp only at hst; cases hst
       | cons c r =>
@@ -469,6 +485,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
           injection hst with hst; injection hv with hv; subst hst hv
           exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2) hax0 hDm hvt hvo
     | call w =>
+      dsimp only at hst hv
       cases hw : pr.words[w]? with
       | none => rw [hw] at hst; cases hst
       | some wd =>
@@ -483,6 +500,7 @@ theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape
             simp only [shadowOf, List.map_cons, viewFrames_locs hls, List.map_replicate]
             exact ⟨subP_replicate psub_o _, hloc0, hDls⟩
     | ret =>
+      dsimp only at hst hv
       cases rest with
       | nil => dsimp only at hst; cases hst
       | cons g r' =>
