@@ -235,6 +235,9 @@ replace(frontend,
 replace(frontend,
         "    module_frontend_global_init_compile_begin()\n    mf_stage_mark(\"begin\", \"imported_compile: begin\\n\")",
         "    module_frontend_global_init_compile_begin()\n    print(\"compile_stage: prebegin_done\\n\")\n    mf_stage_mark(\"begin\", \"imported_compile: begin\\n\")")
+replace(frontend,
+        "    if str_eq(MF_STAGE_STOP_AT, \"typecheck_begin\") && str_eq(mark, \"typecheck_begin\") {\n        syscall6(60, 0, 0, 0, 0, 0, 0)\n    }",
+        "    if str_eq(MF_STAGE_STOP_AT, \"parse_end\") && str_eq(mark, \"parse_end\") {\n        syscall6(60, 0, 0, 0, 0, 0, 0)\n    }\n    if str_eq(MF_STAGE_STOP_AT, \"typecheck_begin\") && str_eq(mark, \"typecheck_begin\") {\n        syscall6(60, 0, 0, 0, 0, 0, 0)\n    }")
 PY
 
 step() {
@@ -573,6 +576,7 @@ lines.append("- Instrumentation markers are in the batch copy only; they are not
 lines.append("- Submission 36128 failed before the batch script produced output (`RaisedSignal:53`); it is retained as a launcher anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36130 stopped before source fetch because `/var/lib/cephfs-slurm` is not a worker-side path (`Permission denied`); it is retained as a mount-path anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36135 completed bootstrap but stopped before A because the first arm's sampler helper was not visible inside `bash -c` (`rc=127`); it is retained as a job-script anomaly and is not part of the measurement.\n")
+lines.append("- Submission 36154 completed bootstrap but was cancelled after confirming the pinned source ignored `SOUNIO_STAGE_STOP_AT=parse_end` and continued beyond the requested boundary; it is retained as an instrumentation anomaly and is not part of the measurement.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
