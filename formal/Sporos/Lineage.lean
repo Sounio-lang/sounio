@@ -428,6 +428,7 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
+set_option maxHeartbeats 1000000 in
 theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     erasePRL (execPrimL ph p args s o) =
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
@@ -438,6 +439,7 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
     (try split <;> simp_all [erasePRL, eraseState, eraseVal, tfindL_erase,
       erase_ld, erase_st])
 
+set_option maxHeartbeats 1000000 in
 theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
     eraseResL (stepL pr ph s) = step pr ph (eraseState s) := by
   cases hrs : s.rs with
@@ -446,13 +448,13 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
     | none =>
-      simp [stepL, step, eraseResL, eraseState, hrs, hfetch]
+      simp [stepL, step, fetch, eraseResL, eraseState, hrs, hfetch]
     | some ins =>
       cases ins <;>
-        simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+        simp [stepL, step, fetch, eraseResL, eraseState, eraseVal, eraseFrame,
           StL.setTop, St.setTop, hrs, hfetch, execPrimL_erase,
           List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, eraseResL, eraseState,
+        (try split <;> simp_all [stepL, step, fetch, eraseResL, eraseState,
           eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch,
           execPrimL_erase])
 
@@ -527,6 +529,7 @@ theorem d_st (s : StL) (a n v : Nat) (p d : Prov) :
     by_cases h : a ≤ x ∧ x < a + n <;> simp [h]
   · simp_all
 
+set_option maxHeartbeats 1000000 in
 theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     dPRL (execPrimL ph p args s o) =
       execPrim ph p (args.map dVal) (dState s) o := by
@@ -536,6 +539,7 @@ theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o 
       StL.st, St.st, tfindL, tfind, d_ld, d_st] <;>
     (try split <;> simp_all [dPRL, dState, dVal, d_ld, d_st])
 
+set_option maxHeartbeats 1000000 in
 theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
     dResL (stepL pr ph s) = resetRes (step pr ph (dState s)) := by
   cases hrs : s.rs with
@@ -547,10 +551,10 @@ theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
         simp [stepL, step, dResL, resetRes, resetPc, dState, hrs, hfetch]
     | some ins =>
       cases ins <;>
-        simp [stepL, step, dResL, resetRes, resetPc, dState, dVal, dFrame,
+        simp [stepL, step, fetch, dResL, resetRes, resetPc, dState, dVal, dFrame,
           StL.setTop, St.setTop, hrs, hfetch, execPrimL_dErase,
           List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, dResL, resetRes, resetPc,
+        (try split <;> simp_all [stepL, step, fetch, dResL, resetRes, resetPc,
           dState, dVal, dFrame, StL.setTop, St.setTop, hrs, hfetch,
           execPrimL_dErase])
 
