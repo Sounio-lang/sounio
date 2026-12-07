@@ -188,7 +188,9 @@ theorem erase_st (s : StL) (a n v : Nat) (p d : Prov) :
     congr 1
     funext x
     by_cases h : a ≤ x ∧ x < a + n <;> simp [h]
-  · simp_all
+  · rename_i h
+    have h' : (eraseState s).msize < a + n := by simpa [eraseState] using h
+    simp [h']
 
 def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) : PRL :=
   let qp : Prov := (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o]
@@ -260,10 +262,10 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
     else .fail .bounds
   | .fill, [b, n, dst] =>
     if dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := fun x =>
+      .ok [] { s with mem := (fun x =>
         if dst.w ≤ x ∧ x < dst.w + n.w then
           ⟨b.w % 256, qp, qd⟩
-        else s.mem x }
+        else s.mem x) }
     else .fail .bounds
   | .mcmp, [n, y, x] =>
     if x.w + n.w ≤ s.msize ∧ y.w + n.w ≤ s.msize then
@@ -428,7 +430,7 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
-set_option maxHeartbeats 1000000 in
+set_option maxHeartbeats 10000000 in
 theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     erasePRL (execPrimL ph p args s o) =
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
@@ -448,13 +450,13 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
     | none =>
-      simp [stepL, step, fetch, eraseResL, eraseState, hrs, hfetch]
+      simp [stepL, step, eraseResL, eraseState, hrs, hfetch]
     | some ins =>
       cases ins <;>
-        simp [stepL, step, fetch, eraseResL, eraseState, eraseVal, eraseFrame,
+        simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
           StL.setTop, St.setTop, hrs, hfetch, execPrimL_erase,
           List.map_append, List.map_drop, List.map_take] <;>
-        (try split <;> simp_all [stepL, step, fetch, eraseResL, eraseState,
+        (try split <;> simp_all [stepL, step, eraseResL, eraseState,
           eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch,
           execPrimL_erase])
 
