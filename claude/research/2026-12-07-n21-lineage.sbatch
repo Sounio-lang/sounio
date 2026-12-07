@@ -84,5 +84,6 @@ srun --exclusive --job-name=r-lineage-compile bash -c '
 ' bash "$out/checkout" "$lean_root" "$out/lean-build.log"
 
 printf 'COMPILE_PASS\n' | tee "$out/status.txt"
+__CA_BUNDLE__() { :; }
 __CA_BUNDLE__
 
