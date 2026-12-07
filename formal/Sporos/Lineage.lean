@@ -302,10 +302,26 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
     (try split <;>
       simp_all [stateRel_eraseState, observe_eraseState, wordsL_eraseVal,
         frameShapeL_eraseFrame, tabWordsL_eraseVal])
-  all_goals
-    split <;>
-      simp_all [stateRel_eraseState, observe_eraseState, wordsL_eraseVal,
-        frameShapeL_eraseFrame, tabWordsL_eraseVal]
+  case divu.cons.cons.nil =>
+    by_cases h : a.w % M = 0 <;>
+      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+        St.st, tfindL, tfind]
+  case modu.cons.cons.nil =>
+    by_cases h : a.w % M = 0 <;>
+      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+        St.st, tfindL, tfind]
+  case divs.cons.cons.nil =>
+    by_cases h : a.w % M = 0 <;>
+      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+        St.st, tfindL, tfind]
+  case mods.cons.cons.nil =>
+    by_cases h : a.w % M = 0 <;>
+      simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+        St.st, tfindL, tfind]
 
 /-! ### One step and runs -/
 
@@ -416,10 +432,20 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
           eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
           tfindL, tfind]
       case prim p =>
-        have hprim := (execPrimL_erase (ph := ph) (p := p)
-          (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
-          (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
-        simp_all [hprim]
+        by_cases hu : s.ds.length < p.eff.1
+        · simp [stepL, step, hrs, hsr, hfetch, hfetch', hu, resRel]
+        · have hprim := (execPrimL_erase (ph := ph) (p := p)
+            (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
+            (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
+          cases hL : execPrimL ph p (s.ds.take p.eff.1)
+              {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ with <;>
+          cases hO : execPrim ph p (s.ds.take p.eff.1).map eraseVal
+                (eraseState {s with step := s.step + 1})
+                ⟨none, f.word, f.pc, ph.core s.step⟩ with <;>
+            simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hL, hO,
+              hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
+              eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
+              StL.st, St.st, tfindL, tfind]
 
 /-! ### Label soundness on lineage states -/
 
