@@ -698,10 +698,36 @@ theorem foldMemSub (s : StL) (is : List Nat) (hs : ∀ a, ValSub (s.mem a)) :
       apply subset_append_of_subset (hs i)
       exact ih (by intro j hj; exact hs j)
 
+theorem qProvSub (args : List ValL) (s : StL) (o : Origin)
+    (ha : ∀ v ∈ args, ValSub v) :
+    (args.foldr (fun v acc => v.d ++ acc) []) ++ [o] ⊆
+      (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o] := by
+  apply subset_append_of_subset
+  · exact List.Subset.trans (foldProvSub args ha) (List.subset_append_left _ _)
+  · exact List.Subset.refl _
+
 theorem stateSub_setMem {s : StL} {mem' : Nat → ValL} (hs : StateSub s)
     (hm : ∀ a, ValSub (mem' a)) : StateSub {s with mem := mem'} := by
   rcases hs with ⟨hds, ha, hloc, _, htab⟩
   exact ⟨hds, ha, hloc, hm, htab⟩
+
+theorem stateSub_memMap {s : StL} (hs : StateSub s) (mem' : Nat → ValL)
+    (hm : ∀ a, ValSub (mem' a)) : StateSub {s with mem := mem'} := by
+  exact stateSub_setMem hs hm
+
+theorem stateSub_st_some {s s' : StL} {a n v : Nat} {p d : Prov}
+    (hs : StateSub s) (hv : ValSub ⟨v, p, d⟩)
+    (h : s.st a n v p d = some s') : StateSub s' := by
+  unfold StL.st at h
+  split at h
+  · cases h
+    apply stateSub_memMap hs
+    intro x
+    by_cases hx : a ≤ x ∧ x < a + n
+    · simp [hx, hv]
+    · simp [hx]
+      exact hs.2.2.2 x
+  · cases h
 
 theorem tableSub_append {tabs : List (List (Nat × ValL))} {row : List (Nat × ValL)}
     (ht : TableSub tabs) (hr : ∀ kv ∈ row, ValSub kv.2) :
@@ -733,6 +759,18 @@ theorem stateSub_setTabs {s : StL} {tabs' : List (List (Nat × ValL))}
   rcases hs with ⟨hds, ha, hloc, hm, _⟩
   exact ⟨hds, ha, hloc, hm, ht⟩
 
+theorem stateSub_tput {s : StL} {i k : Nat} {v : ValL} (hs : StateSub s)
+    (hi : i < s.tabs.length) (hv : ValSub v) :
+    StateSub {s with tabs := s.tabs.set i ((k, v) :: s.tabs[i]'(hi))} := by
+  apply stateSub_setTabs hs
+  apply tableSub_set_cons hi
+  · exact hs.2.2.2.2
+  · intro kv hkv
+    simp only [List.mem_cons] at hkv
+    cases hkv with
+    | inl h => cases h; exact hv
+    | inr h => exact hs.2.2.2.2 _ (List.getElem_mem hi) _ h
+
 def PRLSub : PRL → Prop
   | .ok res s => (∀ v ∈ res, ValSub v) ∧ StateSub s
   | .halt _ => True
@@ -748,9 +786,11 @@ set_option maxHeartbeats 10000000 in
 theorem execPrimL_sub {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin}
     (hs : StateSub s) (ha : ∀ v ∈ args, ValSub v) :
     PRLSub (execPrimL ph p args s o) := by
+  have hq := qProvSub args s o ha
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, PRLSub, ValSub, StateSub, TableSub] at *
+    simp [execPrimL, PRLSub, StateSub, TableSub, valSub_tag, valSub_mk,
+      valSub_load, valSub_copy, qProvSub, foldProvSub, foldMemSub] at *
   all_goals
     try { simp_all }
 
@@ -764,7 +804,7 @@ theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
     | some ins =>
       cases ins <;>
         simp [stepL, hrs, hfetch, StL.setTop, StateSub, ValSub, tagL] at h ⊢ <;>
-        try { simp_all }
+        try { simp_all [execPrimL_sub] }
 
 theorem runL_sub (pr : Prog) (ph : Phys) :
     ∀ (n : Nat) (s : StL), StateSub s →
