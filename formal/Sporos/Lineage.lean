@@ -556,7 +556,9 @@ def LineageInv (sigs : List Labels.Sig) (pr : Prog) (s : StL) : Prop :=
 
 theorem dState_init (pr : Prog) (msize : Nat) (inp : List Nat) :
     dState (initL pr msize inp) = init pr msize inp := by
-  simp [dState, initL, init, dVal, dFrame, loadDataL, loadData]
+  simp [dState, initL, init, dVal, dFrame]
+  funext a
+  simp [loadDataL, loadData]
 
 theorem labels_sound_lineage_from {pr : Prog} {ph : Phys} {sigs : List Labels.Sig}
     (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true) :
@@ -583,12 +585,18 @@ theorem labels_sound_lineage_from {pr : Prog} {ph : Phys} {sigs : List Labels.Si
               have htu : dState t = resetPc u := by
                 simpa [dResL, resetRes] using hde
               have hsafe := step_safe pr ph hp (dState s) hi
+              have hi_u : Inv pr u := by
+                simpa [Safe, hst] using hsafe
               have hi' : Inv pr (dState t) := by
                 rw [htu]
-                exact hsafe
+                simpa [resetPc, Inv] using hi_u
+              have hL_u : Labels.LInv sigs pr u :=
+                Labels.step_labels ph hp hl hi hL hst
+              have hL_reset : Labels.LInv sigs pr (resetPc u) := by
+                simpa [resetPc, Labels.LInv] using hL_u
               have hL' : Labels.LInv sigs pr (dState t) := by
                 rw [htu]
-                exact Labels.step_labels ph hp hl hi hL hst
+                exact hL_reset
               exact ih t hi' hL' s' h
           | halt c out =>
               have hde := stepL_dErase pr ph s
@@ -605,9 +613,14 @@ theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Labels.Sig)
     (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true)
     (msize : Nat) (inp : List Nat) (n : Nat) (s : StL)
     (h : runL pr ph n (initL pr msize inp) = .next s) : LineageInv sigs pr s := by
-  apply labels_sound_lineage_from hp hl n (initL pr msize inp)
-    (by rw [dState_init]; exact init_inv pr hp msize inp)
-    (by rw [dState_init]; exact Labels.init_linv hp hl msize inp) s h
+  have hi : Inv pr (dState (initL pr msize inp)) := by
+    rw [dState_init]
+    exact init_inv pr hp msize inp
+  have hL : LineageInv sigs pr (initL pr msize inp) := by
+    unfold LineageInv
+    rw [dState_init]
+    exact Labels.init_linv hp hl msize inp
+  exact labels_sound_lineage_from hp hl n (initL pr msize inp) hi hL s h
 
 /-! ### Lineage is contained in ordinary provenance -/
 
