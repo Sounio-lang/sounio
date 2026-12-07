@@ -430,15 +430,15 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
-set_option maxHeartbeats 10000000 in
+set_option maxHeartbeats 1000000 in
 theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     erasePRL (execPrimL ph p args s o) =
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, erasePRL, eraseState, eraseVal, StL.ld, St.ld,
+    simp [execPrimL, execPrim, erasePRL, eraseVal, StL.ld, St.ld,
       StL.st, St.st, tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
-    (try split <;> simp_all [erasePRL, eraseState, eraseVal, tfindL_erase,
+    (try split <;> simp_all [erasePRL, eraseVal, tfindL_erase,
       erase_ld, erase_st])
 
 set_option maxHeartbeats 1000000 in
