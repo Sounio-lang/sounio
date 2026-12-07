@@ -275,6 +275,12 @@ run_arm() {
     sample_file="$out/$arm.samples.tsv"
     meta_file="$out/$arm.meta.tsv"
     fifo="$work/$arm.stdout.fifo"
+    timestamp_stream() {
+      local stream_file=$1
+      while IFS= read -r stream_line; do
+        printf '%s\tcombined\t%s\n' "$(date +%s%N)" "$stream_line" >> "$stream_file"
+      done
+    }
     rm -f "$fifo"
     mkfifo "$fifo"
     : > "$event_file"
@@ -566,6 +572,7 @@ lines.append("\n## Anomalies and scheduler receipt\n\n")
 lines.append("- Instrumentation markers are in the batch copy only; they are not represented as a compiler change.\n")
 lines.append("- Submission 36128 failed before the batch script produced output (`RaisedSignal:53`); it is retained as a launcher anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36130 stopped before source fetch because `/var/lib/cephfs-slurm` is not a worker-side path (`Permission denied`); it is retained as a mount-path anomaly and is not part of the measurement.\n")
+lines.append("- Submission 36135 completed bootstrap but stopped before A because the first arm's sampler helper was not visible inside `bash -c` (`rc=127`); it is retained as a job-script anomaly and is not part of the measurement.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
