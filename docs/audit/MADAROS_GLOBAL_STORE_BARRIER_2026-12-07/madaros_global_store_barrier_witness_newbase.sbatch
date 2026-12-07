@@ -77,6 +77,8 @@ if [[ "$base_build_rc" -ne 0 || "$patched_build_rc" -ne 0 ]]; then
     exit 1
 fi
 sha256sum "$BASE_RAW" "$PATCHED_RAW" >>"$REPORT"
+rec "global-base-raw-$(sha256sum "$BASE_RAW" | cut -c1-64)"
+rec "global-patched-raw-$(sha256sum "$PATCHED_RAW" | cut -c1-64)"
 
 RP="$PATCHED/tests/run-pass"
 run_case() {
