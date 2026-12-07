@@ -74,12 +74,14 @@ theorem wsum_le : ∀ {l : List Val} {v : Val}, v ∈ l → v.w ≤ wsum l
 
 /-- A primitive that succeeds on the real state succeeds on the view, with as
 many results and as many output bytes. -/
-theorem execPrim_view {ph ph' : Phys} {p : Prim} {args : List Val} {qs : List Prov} {s : St}
-    {sh : Shadow} {o : Origin} {res : List Val} {s2 : St}
+theorem execPrim_view {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : List Prov} {s S' : St}
+    {sh : Shadow} {o o' : Origin} {res : List Val} {s2 : St} {r' : PR}
+    (h : execPrim ph p args s o = .ok res s2) (h' : execPrim ph' p args' S' o' = r')
+    (hS' : S' = view s sh) (hargs : args' = zipP args qs)
     (hl : args.length = p.eff.1) (hq : qs.length = args.length) (hout : sh.out.length = s.out.length)
-    (hconf : ∀ v ∈ args, ∀ q, v.w ≤ ph'.conf q)
-    (h : execPrim ph p args s o = .ok res s2) :
-    okLen (execPrim ph' p (zipP args qs) (view s sh) o) = some (res.length, s2.out.length) := by
+    (hconf : ∀ v ∈ args, ∀ q, v.w ≤ ph'.conf q) :
+    okLen r' = some (res.length, s2.out.length) := by
+  subst hS' hargs h'
   have hvo : (view s sh).out.length = s.out.length := viewOut_length hout
   cases p
   case demand =>
@@ -101,7 +103,8 @@ theorem execPrim_view {ph ph' : Phys} {p : Prim} {args : List Val} {qs : List Pr
     rcases qs with _ | ⟨qa, _ | ⟨qb, _ | ⟨qc, _ | ⟨qd, _ | ⟨qe, _⟩⟩⟩⟩⟩ <;> simp at hq <;>
     simp only [zipP] <;>
     simp only [execPrim] at h ⊢ <;> (repeat' split at h) <;> (try cases h) <;>
-    simp_all [okLen, view, St.ld, St.st, tfind_view, List.getElem_mapIdx]
+    simp_all [okLen, view, St.ld, St.st, tfind_view, List.getElem_mapIdx] <;>
+    (rename_i hh; obtain ⟨_, rfl⟩ := hh; rfl)
 
 /-! ### One step -/
 
@@ -117,214 +120,213 @@ theorem aligned_setTop {X Y : St} {f fV g g' : Frame} {rest : List Frame} {ls : 
 theorem view_step {pr : Prog} {ph : Phys} {s s' : St} {sh : Shadow} (hS : Shape s sh)
     (hst : step pr ph s = .next s') :
     ∃ v, step pr (physD ph s) (view s sh) = .next v ∧ Aligned s' v := by
+  obtain ⟨ds0, aux0, rs0, mem0, msize0, hp0, tabs0, inp0, ipos0, out0, pc0, step0⟩ := s
+  obtain ⟨sds, saux, slocs, smem, stabs, sout⟩ := sh
   obtain ⟨hds, hax, hlocs, hout⟩ := hS
-  have hvo : (view s sh).out.length = s.out.length := viewOut_length hout
-  have hvd : (view s sh).ds.length = s.ds.length := zipP_length hds
-  have hva : (view s sh).aux.length = s.aux.length := zipP_length hax
+  dsimp only at hds hax hlocs hout
+  have hvd : (zipP ds0 sds).length = ds0.length := zipP_length hds
+  have hva : (zipP aux0 saux).length = aux0.length := zipP_length hax
+  have hvo : (viewOut out0 sout).length = out0.length := viewOut_length hout
+  rcases rs0 with _ | ⟨f, rest⟩
+  · unfold step at hst; dsimp only at hst; cases hst
+  rcases slocs with _ | ⟨l, ls⟩
+  · simp at hlocs
+  simp only [List.map_cons, List.cons.injEq] at hlocs
+  obtain ⟨hl1, hls⟩ := hlocs
+  have hk1 : ∀ t, key0 { f with pc := t } = key0 { f with locs := zipP f.locs l, pc := t } := by
+    intro t; simp [key0, zipP_length hl1]
   unfold step at hst ⊢
-  cases hrs : s.rs with
-  | nil => rw [hrs] at hst; cases hst
-  | cons f rest =>
-    rw [hrs] at hst hlocs
-    cases hl : sh.locs with
-    | nil => rw [hl] at hlocs; simp at hlocs
-    | cons l ls =>
-      rw [hl] at hlocs
-      simp only [List.map_cons, List.cons.injEq] at hlocs
-      obtain ⟨hl1, hls⟩ := hlocs
-      have hVrs : (view s sh).rs = { f with locs := zipP f.locs l } :: viewFrames rest ls := by
-        show viewFrames s.rs sh.locs = _
-        rw [hrs, hl]; rfl
-      have hk1 : ∀ t, key0 { f with pc := t } = key0 { f with locs := zipP f.locs l, pc := t } := by
-        intro t; simp [key0, zipP_length hl1]
-      rw [hVrs]
+  unfold view
+  dsimp only [viewFrames] at hst ⊢
+  cases hf : fetch pr f.word f.pc with
+  | none => rw [hf] at hst; cases hst
+  | some ins =>
+    rw [hf] at hst
+    dsimp only at hst ⊢
+    cases ins with
+    | prim p =>
       dsimp only at hst ⊢
-      cases hf : fetch pr f.word f.pc with
-      | none => rw [hf] at hst; cases hst
-      | some ins =>
-        rw [hf] at hst
-        dsimp only at hst ⊢
-        cases ins with
-        | prim p =>
+      split at hst
+      · cases hst
+      · rename_i hk
+        split at hst
+        · rename_i res s2 he
+          injection hst with hst; subst hst
+          have hlen : (ds0.take p.eff.1).length = p.eff.1 := by simp; omega
+          obtain ⟨hres, hrs2, hax2, _⟩ := execPrim_ok hlen he
+          have hlen' : ((zipP ds0 sds).take p.eff.1).length = p.eff.1 := by simp; omega
+          split
+          · rename_i hk'
+            exfalso; rw [hvd] at hk'; exact hk hk'
+          · split
+            · rename_i res' s2' he'
+              have hv := execPrim_view (sh := ⟨sds, saux, l :: ls, smem, stabs, sout⟩) he he' rfl
+                (zipP_take _ _ _) hlen (by simp [hds]) hout
+                (fun v hv q => wsum_le (List.mem_of_mem_take hv))
+              simp only [okLen, Option.some.injEq, Prod.mk.injEq] at hv
+              obtain ⟨_, hrs3, hax3, _⟩ := execPrim_ok hlen' he'
+              refine ⟨_, rfl, aligned_setTop (by rw [hrs2]) (by rw [hrs3]) (hk1 _) hls ?_ ?_ ?_⟩
+              · simp only [List.length_append, List.length_drop, hv.1, hvd]
+              · rw [hax2, hax3]; exact hva.symm
+              · exact hv.2.symm
+            · rename_i c he'
+              have hv := execPrim_view (sh := ⟨sds, saux, l :: ls, smem, stabs, sout⟩) he he' rfl
+                (zipP_take _ _ _) hlen (by simp [hds]) hout
+                (fun v hv q => wsum_le (List.mem_of_mem_take hv))
+              simp [okLen] at hv
+            · rename_i er he'
+              have hv := execPrim_view (sh := ⟨sds, saux, l :: ls, smem, stabs, sout⟩) he he' rfl
+                (zipP_take _ _ _) hlen (by simp [hds]) hout
+                (fun v hv q => wsum_le (List.mem_of_mem_take hv))
+              simp [okLen] at hv
+        · cases hst
+        · cases hst
+    | lit n =>
+      dsimp only at hst ⊢
+      injection hst with hst; subst hst
+      exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
+    | str i =>
+      dsimp only at hst ⊢
+      cases hd : pr.data[i]? with
+      | none => rw [hd] at hst; cases hst
+      | some d =>
+        rw [hd] at hst; dsimp only at hst ⊢
+        injection hst with hst; subst hst
+        exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
+    | pick n =>
+      dsimp only at hst ⊢
+      cases hv : ds0[n]? with
+      | none => rw [hv] at hst; cases hst
+      | some v =>
+        rw [hv] at hst
+        obtain ⟨q, hq⟩ := zipP_get hv hds
+        rw [hq]; dsimp only at hst ⊢
+        injection hst with hst; subst hst
+        exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
+    | tor =>
+      dsimp only at hst ⊢
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons v r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst ⊢
+          injection hst with hst; subst hst
+          exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [zipP_length hds])
+            (by simp [hva]) hvo.symm⟩
+    | fromr =>
+      dsimp only at hst ⊢
+      cases aux0 with
+      | nil => dsimp only at hst; cases hst
+      | cons v r =>
+        cases saux with
+        | nil => simp at hax
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
+          dsimp only [zipP] at hst ⊢
+          injection hst with hst; subst hst
+          exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd])
+            (by simp [zipP_length hax]) hvo.symm⟩
+    | rfetch =>
+      dsimp only at hst ⊢
+      cases aux0 with
+      | nil => dsimp only at hst; cases hst
+      | cons v r =>
+        cases saux with
+        | nil => simp at hax
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
+          dsimp only [zipP] at hst ⊢
+          injection hst with hst; subst hst
+          exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd])
+            (by simp [zipP_length hax]) hvo.symm⟩
+    | locget i =>
+      dsimp only at hst ⊢
+      cases hv : f.locs[i]? with
+      | none => rw [hv] at hst; cases hst
+      | some v =>
+        rw [hv] at hst
+        obtain ⟨q, hq⟩ := zipP_get hv hl1
+        rw [hq]; dsimp only at hst ⊢
+        injection hst with hst; subst hst
+        exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
+    | locset i =>
+      dsimp only at hst ⊢
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons v r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst ⊢
           split at hst
+          · rename_i hi
+            injection hst with hst; subst hst
+            split
+            · refine ⟨_, rfl, aligned_setTop rfl rfl ?_ hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
+              simp [key0, zipP_length hl1]
+            · rename_i hi'
+              exfalso; rw [zipP_length hl1] at hi'; exact hi' hi
           · cases hst
-          · rename_i hk
-            split at hst
-            · rename_i res s2 he
-              injection hst with hst; subst hst
-              have hlen : (s.ds.take p.eff.1).length = p.eff.1 := by simp; omega
-              have hv := execPrim_view (ph' := physD ph s) (qs := sh.ds.take p.eff.1) (sh := sh)
-                hlen (by simp; omega) hout
-                (fun v hv q => wsum_le (List.mem_of_mem_take hv)) he
-              rw [← zipP_take] at hv
-              obtain ⟨hres, hrs2, hax2, _⟩ := execPrim_ok hlen he
-              split
-              · rename_i hk'
-                exfalso
-                have : (zipP s.ds sh.ds).length < p.eff.1 := hk'
-                rw [zipP_length hds] at this; omega
-              · split
-                · rename_i res' s2' he'
-                  have e : execPrim (physD ph s) p ((zipP s.ds sh.ds).take p.eff.1)
-                      (view { s with step := s.step + 1 } sh) ⟨none, f.word, f.pc, ph.core s.step⟩
-                      = .ok res' s2' := he'
-                  rw [e] at hv
-                  simp only [okLen, Option.some.injEq, Prod.mk.injEq] at hv
-                  have hlen' : ((zipP s.ds sh.ds).take p.eff.1).length = p.eff.1 := by
-                    rw [zipP_length hds]; simp; omega
-                  obtain ⟨_, hrs3, hax3, _⟩ := execPrim_ok hlen' e
-                  refine ⟨_, rfl, aligned_setTop (f := f) (rest := rest) (ls := ls)
-                    (by rw [← hrs]; exact hrs2) (by rw [hrs3]; exact hVrs) (hk1 _) hls ?_ ?_ ?_⟩
-                  · simp only [List.length_append, List.length_drop, hv.1, zipP_length hds]
-                  · rw [hax2, hax3]; exact hva.symm
-                  · exact hv.2.symm
-                · rename_i c he'
-                  have e : execPrim (physD ph s) p ((zipP s.ds sh.ds).take p.eff.1)
-                      (view { s with step := s.step + 1 } sh) ⟨none, f.word, f.pc, ph.core s.step⟩
-                      = .halt c := he'
-                  rw [e] at hv; simp [okLen] at hv
-                · rename_i er he'
-                  have e : execPrim (physD ph s) p ((zipP s.ds sh.ds).take p.eff.1)
-                      (view { s with step := s.step + 1 } sh) ⟨none, f.word, f.pc, ph.core s.step⟩
-                      = .fail er := he'
-                  rw [e] at hv; simp [okLen] at hv
-            · cases hst
-            · cases hst
-        | lit n =>
+    | jmp t =>
+      dsimp only at hst ⊢
+      injection hst with hst; subst hst
+      exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls hvd.symm hva.symm hvo.symm⟩
+    | jz t =>
+      dsimp only at hst ⊢
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons c r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst ⊢
           injection hst with hst; subst hst
-          exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
-        | str i =>
-          cases hd : pr.data[i]? with
-          | none => rw [hd] at hst; cases hst
-          | some d =>
-            rw [hd] at hst; dsimp only at hst ⊢
-            injection hst with hst; subst hst
-            exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
-        | pick n =>
-          cases hv : s.ds[n]? with
-          | none => rw [hv] at hst; cases hst
-          | some v =>
-            rw [hv] at hst; dsimp only at hst
-            obtain ⟨q, hq⟩ := zipP_get hv hds
-            rw [view_ds, hq]; dsimp only
-            injection hst with hst; subst hst
-            exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
-        | tor =>
-          cases hd : s.ds with
-          | nil => rw [hd] at hst; cases hst
-          | cons v r =>
-            rw [hd] at hst hds; dsimp only at hst
-            cases hq : sh.ds with
-            | nil => rw [hq] at hds; simp at hds
-            | cons q qr =>
-              rw [hq] at hds; simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
-              rw [view_ds, hd, hq]; dsimp only [zipP]
-              injection hst with hst; subst hst
-              exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [zipP_length hds])
-                (by simp [view_aux, zipP_length hax]) hvo.symm⟩
-        | fromr =>
-          cases hd : s.aux with
-          | nil => rw [hd] at hst; cases hst
-          | cons v r =>
-            rw [hd] at hst hax; dsimp only at hst
-            cases hq : sh.aux with
-            | nil => rw [hq] at hax; simp at hax
-            | cons q qr =>
-              rw [hq] at hax; simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
-              rw [view_aux, hd, hq]; dsimp only [zipP]
-              injection hst with hst; subst hst
-              exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [hvd])
-                (by simp [zipP_length hax]) hvo.symm⟩
-        | rfetch =>
-          cases hd : s.aux with
-          | nil => rw [hd] at hst; cases hst
-          | cons v r =>
-            rw [hd] at hst hax; dsimp only at hst
-            cases hq : sh.aux with
-            | nil => rw [hq] at hax; simp at hax
-            | cons q qr =>
-              rw [hq] at hax; simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
-              rw [view_aux, hd, hq]; dsimp only [zipP]
-              injection hst with hst; subst hst
-              exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [hvd])
-                (by simp [zipP_length hax]) hvo.symm⟩
-        | locget i =>
-          cases hv : f.locs[i]? with
-          | none => rw [hv] at hst; cases hst
-          | some v =>
-            rw [hv] at hst; dsimp only at hst
-            obtain ⟨q, hq⟩ := zipP_get hv hl1
-            rw [hq]; dsimp only
-            injection hst with hst; subst hst
-            exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [hvd]) hva.symm hvo.symm⟩
-        | locset i =>
-          cases hd : s.ds with
-          | nil => rw [hd] at hst; cases hst
-          | cons v r =>
-            rw [hd] at hst hds; dsimp only at hst
-            cases hq : sh.ds with
-            | nil => rw [hq] at hds; simp at hds
-            | cons q qr =>
-              rw [hq] at hds; simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
-              rw [view_ds, hd, hq]; dsimp only [zipP]
-              split at hst
-              · rename_i hi
-                injection hst with hst; subst hst
-                rw [if_pos (by rw [zipP_length hl1]; exact hi)]
-                refine ⟨_, rfl, aligned_setTop hrs hVrs ?_ hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
-                simp [key0, zipP_length hl1]
-              · cases hst
-        | jmp t =>
+          exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
+    | jnz t =>
+      dsimp only at hst ⊢
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons c r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst ⊢
           injection hst with hst; subst hst
-          exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls hvd.symm hva.symm hvo.symm⟩
-        | jz t =>
-          cases hd : s.ds with
-          | nil => rw [hd] at hst; cases hst
-          | cons c r =>
-            rw [hd] at hst hds; dsimp only at hst
-            cases hq : sh.ds with
-            | nil => rw [hq] at hds; simp at hds
-            | cons q qr =>
-              rw [hq] at hds; simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
-              rw [view_ds, hd, hq]; dsimp only [zipP]
-              injection hst with hst; subst hst
-              exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
-        | jnz t =>
-          cases hd : s.ds with
-          | nil => rw [hd] at hst; cases hst
-          | cons c r =>
-            rw [hd] at hst hds; dsimp only at hst
-            cases hq : sh.ds with
-            | nil => rw [hq] at hds; simp at hds
-            | cons q qr =>
-              rw [hq] at hds; simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
-              rw [view_ds, hd, hq]; dsimp only [zipP]
-              injection hst with hst; subst hst
-              exact ⟨_, rfl, aligned_setTop hrs hVrs (hk1 _) hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
-        | call w =>
-          cases hw : pr.words[w]? with
-          | none => rw [hw] at hst; cases hst
-          | some wd =>
-            rw [hw] at hst; dsimp only at hst ⊢
-            split at hst
-            · cases hst
-            · rename_i hin
-              injection hst with hst; subst hst
-              rw [if_neg (by rw [hvd]; exact hin)]
-              refine ⟨_, rfl, hvd.symm, hva.symm, ?_, hvo.symm⟩
-              simp only [List.map_cons, viewFrames_key hls]
-              simp [key0, hvd, hva]
-        | ret =>
-          cases rest with
-          | nil => cases hst
-          | cons g r' =>
-            cases ls with
-            | nil => simp at hls
-            | cons l' ls' =>
-              dsimp only [viewFrames] at hst ⊢
-              injection hst with hst; subst hst
-              refine ⟨_, rfl, hvd.symm, hva.symm, ?_, hvo.symm⟩
-              exact (viewFrames_key hls).symm
+          exact ⟨_, rfl, aligned_setTop rfl rfl (hk1 _) hls (by simp [zipP_length hds]) hva.symm hvo.symm⟩
+    | call w =>
+      dsimp only at hst ⊢
+      cases hw : pr.words[w]? with
+      | none => rw [hw] at hst; cases hst
+      | some wd =>
+        rw [hw] at hst; dsimp only at hst ⊢
+        split at hst
+        · cases hst
+        · rename_i hin
+          injection hst with hst; subst hst
+          split
+          · rename_i hin'
+            exfalso; rw [hvd] at hin'; exact hin hin'
+          · refine ⟨_, rfl, hvd.symm, hva.symm, ?_, hvo.symm⟩
+            simp only [List.map_cons, viewFrames_key hls]
+            simp [key0, hvd, hva, zipP_length hl1]
+    | ret =>
+      dsimp only at hst ⊢
+      cases rest with
+      | nil => dsimp only at hst; cases hst
+      | cons g r' =>
+        cases ls with
+        | nil => simp at hls
+        | cons l' ls' =>
+          dsimp only [viewFrames] at hst ⊢
+          injection hst with hst; subst hst
+          refine ⟨_, rfl, hvd.symm, hva.symm, ?_, hvo.symm⟩
+          exact (viewFrames_key hls).symm
 
 /-! ### The shadow stays well-formed (shape lemma) -/
 
