@@ -32,4 +32,5 @@ RP="$ROOT_DIR/tests/run-pass"
 build_and_run "$RP/madaros_global_i64_store_barrier_positive.sio" positive_i64
 build_and_run "$RP/madaros_global_i64_store_barrier_negated.sio" negated_i64
 build_and_run "$RP/madaros_global_real_handle_store_barrier.sio" real_handle
+build_and_run "$RP/slh_dsa_sha2_128s_c2.sio" slh_dsa_sha2_128s_c2
 echo "$TAG PASS: scalar global stores are type-directed and real handles remain tracked"
