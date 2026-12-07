@@ -69,29 +69,30 @@ lean_root=/orangefs/training/claude/n01-lean-4.33.0/lean-4.33.0-linux
 export PATH="$lean_root/bin:$PATH"
 printf 'lean=%s\nlake=%s\n' "$(command -v lean)" "$(command -v lake)" | tee "$out/lean-toolchain.txt"
 
+CHECKOUT_DIR="$out/checkout" LEAN_ROOT="$lean_root" BUILD_LOG="$out/lean-build.log" EVAL_OUT="$out" \
 srun --exclusive --job-name=r-lineage-compile bash -c '
   set -euo pipefail
   d=/tmp/n21-lineage-lean-$SLURM_JOB_ID
   mkdir -m 700 -p "$d/home/.cache" "$d/formal"
   export HOME="$d/home" XDG_CACHE_HOME="$d/home/.cache"
-  cp -a "$1/formal/." "$d/formal/"
+  cp -a "$CHECKOUT_DIR/formal/." "$d/formal/"
   cd "$d/formal"
   export LEAN_PATH="$d/formal${LEAN_PATH:+:$LEAN_PATH}"
   for m in Core Step Check Safe SafeStep Labels Run LabelsSound Bytecode Asm Asm1 AsmExamples Asm1Examples Lineage LineageTest LineageAxioms; do
-    "$2/bin/lean" -o "$d/formal/Sporos/$m.olean" "$d/formal/Sporos/$m.lean" >> "$3" 2>&1
+    "$LEAN_ROOT/bin/lean" -o "$d/formal/Sporos/$m.olean" "$d/formal/Sporos/$m.lean" >> "$BUILD_LOG" 2>&1
   done
-  "$2/bin/lean" -o "$d/formal/Sporos/LineageEval.olean" "$d/formal/Sporos/LineageEval.lean" > "$4/lineage-eval.tsv" 2>&1
+  "$LEAN_ROOT/bin/lean" -o "$d/formal/Sporos/LineageEval.olean" "$d/formal/Sporos/LineageEval.lean" > "$EVAL_OUT/lineage-eval.tsv" 2>&1
   truth=/var/lib/cephfs-slurm/training/claude/n21-occupancy-v2-codex/job-35776/measurements.details.tsv
   if test -f "$truth"; then
-    cp "$truth" "$4/v2-measurements.details.tsv"
+    cp "$truth" "$EVAL_OUT/v2-measurements.details.tsv"
     awk -F '\t' '
       NR == FNR { if (NR > 1) old[$1 SUBSEP $2] = $3 "\t" $5; next }
       NR == 1 { next }
       { k = $1 SUBSEP $2; if (k in old) { split(old[k], x, "\t"); print $1 "\t" $2 "\t" x[1] "\t" x[2] "\t" $3 "\t" $5 "\t" (x[2] == $5 ? "AGREE" : "DIFF") } }
-    ' "$4/v2-measurements.details.tsv" "$4/lineage-eval.tsv" > "$4/lineage-v2-comparison.tsv"
+    ' "$EVAL_OUT/v2-measurements.details.tsv" "$EVAL_OUT/lineage-eval.tsv" > "$EVAL_OUT/lineage-v2-comparison.tsv"
   fi
   rm -rf -- "$d"
-' bash "$out/checkout" "$lean_root" "$out/lean-build.log" "$out"
+'
 
 printf 'COMPILE_PASS\n' | tee "$out/status.txt"
 exit 0
