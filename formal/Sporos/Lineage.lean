@@ -193,14 +193,14 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .st64, [a, v] => match s.st a.w 8 v.w q with | some s' => .ok [] s' | none => .fail .bounds
   | .copy, [n, dst, src] =>
     if src.w + n.w ≤ s.msize ∧ dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := fun x =>
+      .ok [] { s with mem := (fun x =>
         if dst.w ≤ x ∧ x < dst.w + n.w then
           ⟨(s.mem (src.w + (x - dst.w))).w, (s.mem (src.w + (x - dst.w))).d ++ q⟩
-        else s.mem x }
+        else s.mem x) }
     else .fail .bounds
   | .fill, [b, n, dst] =>
     if dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := fun x => if dst.w ≤ x ∧ x < dst.w + n.w then ⟨b.w % 256, q⟩ else s.mem x }
+      .ok [] { s with mem := (fun x => if dst.w ≤ x ∧ x < dst.w + n.w then ⟨b.w % 256, q⟩ else s.mem x) }
     else .fail .bounds
   | .mcmp, [n, y, x] =>
     if x.w + n.w ≤ s.msize ∧ y.w + n.w ≤ s.msize then
