@@ -322,6 +322,11 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
       simp [h, execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
         observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
         St.st, tfindL, tfind]
+  all_goals
+    split <;>
+      simp [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+        observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+        St.st, tfindL, tfind]
 
 /-! ### One step and runs -/
 
@@ -430,6 +435,7 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
         simp [stepL, step, hrs, hsr, hfetch, hfetch', resRel, primRel, stateRel_eraseState,
           coreRel, stateRel, observeL, observe, eraseState, eraseVal,
           eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
+          StL.setTop, St.setTop,
           tfindL, tfind]
       case prim p =>
         by_cases hu : s.ds.length < p.eff.1
@@ -438,14 +444,14 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
             (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
             (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
           cases hL : execPrimL ph p (s.ds.take p.eff.1)
-              {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ with <;>
+              {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
           cases hO : execPrim ph p (s.ds.take p.eff.1).map eraseVal
                 (eraseState {s with step := s.step + 1})
-                ⟨none, f.word, f.pc, ph.core s.step⟩ with <;>
+                ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
             simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hL, hO,
               hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
               eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
-              StL.st, St.st, tfindL, tfind]
+              StL.st, St.st, StL.setTop, St.setTop, tfindL, tfind]
 
 /-! ### Label soundness on lineage states -/
 
