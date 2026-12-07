@@ -1,41 +1,41 @@
 /-
-Lineage semantics for N-21.
+Lineage instrumentation alongside Step.
 
-This file deliberately lives beside `Step`: `Val.p`, `St.pc`, `Step`, `Labels`,
-and the DAG semantics are not changed.  A lineage value records the origins
-that made the value, without the branch-context may-set carried by `St.pc`.
+ValL keeps the ordinary value provenance p and adds an invisible data-only
+lineage d. Erasure removes d only; it preserves p, St.pc, and every ordinary
+state field.
 -/
 import Sporos.LabelsSound
 
 namespace Sporos
 
-/-! ### The parallel value and state -/
-
 structure ValL where
   w : Nat
+  p : Prov
   d : Prov
 deriving DecidableEq, Repr
 
 structure FrameL where
   word : Nat
-  pc   : Nat
+  pc : Nat
   locs : List ValL
   base : Nat
   abase : Nat
 deriving Repr
 
 structure StL where
-  ds    : List ValL
-  aux   : List ValL
-  rs    : List FrameL
-  mem   : Nat → ValL
+  ds : List ValL
+  aux : List ValL
+  rs : List FrameL
+  mem : Nat → ValL
   msize : Nat
-  hp    : Nat
-  tabs  : List (List (Nat × ValL))
-  inp   : List Nat
-  ipos  : Nat
-  out   : List (Nat × Prov)
-  step  : Nat
+  hp : Nat
+  tabs : List (List (Nat × ValL))
+  inp : List Nat
+  ipos : Nat
+  out : List (Nat × Prov)
+  pc : Prov
+  step : Nat
 
 inductive PRL where
   | ok (res : List ValL) (s : StL)
@@ -47,23 +47,28 @@ inductive ResL where
   | halt (code : Nat) (out : List (Nat × Prov))
   | fail (e : Err)
 
-def tagL (o : Origin) (v : ValL) : ValL := ⟨v.w, v.d ++ [o]⟩
+def tagL (pc : Prov) (o : Origin) (v : ValL) : ValL :=
+  ⟨v.w, v.p ++ pc ++ [o], v.d ++ [o]⟩
 
 def loadDataL (data : List (List Nat)) : Nat → ValL := fun a =>
   match (data.flatten)[a]? with
-  | some b => ⟨b % 256, []⟩
-  | none => ⟨0, []⟩
+  | some b => ⟨b % 256, [], []⟩
+  | none => ⟨0, [], []⟩
 
-def StL.ld (s : StL) (a n : Nat) : Option (Nat × Prov) :=
+def StL.ld (s : StL) (a n : Nat) : Option (Nat × Prov × Prov) :=
   if a + n ≤ s.msize then
-    some ((List.range n).foldr (fun i acc => acc * 256 + (s.mem (a + i)).w % 256) 0,
-      (List.range n).foldr (fun i acc => (s.mem (a + i)).d ++ acc) [])
+    some
+      ((List.range n).foldr (fun i acc => acc * 256 + (s.mem (a + i)).w % 256) 0,
+       (List.range n).foldr (fun i acc => (s.mem (a + i)).p ++ acc) [],
+       (List.range n).foldr (fun i acc => (s.mem (a + i)).d ++ acc) [])
   else none
 
-def StL.st (s : StL) (a n v : Nat) (d : Prov) : Option StL :=
+def StL.st (s : StL) (a n v : Nat) (p d : Prov) : Option StL :=
   if a + n ≤ s.msize then
     some { s with mem := fun x =>
-      if a ≤ x ∧ x < a + n then ⟨v / 256 ^ (x - a) % 256, d⟩ else s.mem x }
+      if a ≤ x ∧ x < a + n then
+        ⟨v / 256 ^ (x - a) % 256, p, d⟩
+      else s.mem x }
   else none
 
 def StL.setTop (s : StL) (f : FrameL) : StL :=
@@ -73,13 +78,11 @@ def StL.setTop (s : StL) (f : FrameL) : StL :=
 
 def initL (pr : Prog) (msize : Nat) (inp : List Nat) : StL :=
   let locals := match pr.words[pr.main]? with | some m => m.locals | none => 0
-  { ds := [], aux := [], rs := [⟨pr.main, 0, List.replicate locals ⟨0, []⟩, 0, 0⟩],
+  { ds := [], aux := [], rs := [⟨pr.main, 0, List.replicate locals ⟨0, [], []⟩, 0, 0⟩],
     mem := loadDataL pr.data, msize := msize, hp := pr.data.flatten.length, tabs := [],
-    inp := inp, ipos := 0, out := [], step := 0 }
+    inp := inp, ipos := 0, out := [], pc := [], step := 0 }
 
-/-! ### Erasure and observable projections -/
-
-def eraseVal (v : ValL) : Val := ⟨v.w, v.d⟩
+def eraseVal (v : ValL) : Val := ⟨v.w, v.p⟩
 
 def eraseFrame (f : FrameL) : Frame :=
   ⟨f.word, f.pc, f.locs.map eraseVal, f.base, f.abase⟩
@@ -88,7 +91,17 @@ def eraseState (s : StL) : St :=
   { ds := s.ds.map eraseVal, aux := s.aux.map eraseVal, rs := s.rs.map eraseFrame,
     mem := fun a => eraseVal (s.mem a), msize := s.msize, hp := s.hp,
     tabs := s.tabs.map (List.map fun (k, v) => (k, eraseVal v)), inp := s.inp,
-    ipos := s.ipos, out := s.out, pc := [], step := s.step }
+    ipos := s.ipos, out := s.out, pc := s.pc, step := s.step }
+
+def erasePRL : PRL → PR
+  | .ok res s => .ok (res.map eraseVal) (eraseState s)
+  | .halt c => .halt c
+  | .fail e => .fail e
+
+def eraseResL : ResL → Res
+  | .next s => .next (eraseState s)
+  | .halt c out => .halt c out
+  | .fail e => .fail e
 
 def wordsL (vs : List ValL) : List Nat := vs.map ValL.w
 def words (vs : List Val) : List Nat := vs.map Val.w
@@ -99,8 +112,11 @@ def frameShapeL (f : FrameL) : Nat × Nat × List Nat × Nat × Nat :=
 def frameShape (f : Frame) : Nat × Nat × List Nat × Nat × Nat :=
   (f.word, f.pc, words f.locs, f.base, f.abase)
 
-def tabWordsL (t : List (Nat × ValL)) : List (Nat × Nat) := t.map fun (k, v) => (k, v.w)
-def tabWords (t : List (Nat × Val)) : List (Nat × Nat) := t.map fun (k, v) => (k, v.w)
+def tabWordsL (t : List (Nat × ValL)) : List (Nat × Nat) :=
+  t.map fun (k, v) => (k, v.w)
+
+def tabWords (t : List (Nat × Val)) : List (Nat × Nat) :=
+  t.map fun (k, v) => (k, v.w)
 
 structure StateObs where
   ds : List Nat
@@ -113,53 +129,23 @@ structure StateObs where
   inp : List Nat
   ipos : Nat
   out : List Nat
+  pc : Prov
   step : Nat
 
 def observeL (s : StL) : StateObs :=
   { ds := wordsL s.ds, aux := wordsL s.aux, rs := s.rs.map frameShapeL,
     mem := fun a => (s.mem a).w, msize := s.msize, hp := s.hp,
     tabs := s.tabs.map tabWordsL, inp := s.inp, ipos := s.ipos,
-    out := s.out.map Prod.fst, step := s.step }
+    out := s.out.map Prod.fst, pc := s.pc, step := s.step }
 
 def observe (s : St) : StateObs :=
   { ds := words s.ds, aux := words s.aux, rs := s.rs.map frameShape,
     mem := fun a => (s.mem a).w, msize := s.msize, hp := s.hp,
     tabs := s.tabs.map tabWords, inp := s.inp, ipos := s.ipos,
-    out := s.out.map Prod.fst, step := s.step }
+    out := s.out.map Prod.fst, pc := s.pc, step := s.step }
 
-def observePRL : PRL → PR
-  | .ok res s => .ok (res.map eraseVal) (eraseState s)
-  | .halt c => .halt c
-  | .fail e => .fail e
-
-def observeResL : ResL → Nat × List Nat ⊕ (StateObs) ⊕ Err
-  | .next s => Sum.inr (Sum.inl (observeL s))
-  | .halt c out => Sum.inl (c, out.map Prod.fst)
-  | .fail e => Sum.inr (Sum.inr e)
-
-def observeRes : Res → Nat × List Nat ⊕ (StateObs) ⊕ Err
-  | .next s => Sum.inr (Sum.inl (observe s))
-  | .halt c out => Sum.inl (c, out.map Prod.fst)
-  | .fail e => Sum.inr (Sum.inr e)
-
-def coreRel (a : StL) (b : St) : Prop :=
-  a.ds.map eraseVal = b.ds ∧ a.aux.map eraseVal = b.aux ∧ a.rs.map eraseFrame = b.rs
-
-def stateRel (a : StL) (b : St) : Prop := coreRel a b ∧ observeL a = observe b
-
-def primRel : PRL → PR → Prop
-  | .ok res s, .ok res' s' => res.map ValL.w = res'.map Val.w ∧ stateRel s s'
-  | .halt c, .halt c' => c = c'
-  | .fail e, .fail e' => e = e'
-  | _, _ => False
-
-def resRel : ResL → Res → Prop
-  | .next s, .next s' => stateRel s s'
-  | .halt c out, .halt c' out' => c = c' ∧ out.map Prod.fst = out'.map Prod.fst
-  | .fail e, .fail e' => e = e'
-  | _, _ => False
-
-@[simp] theorem observe_eraseState (s : StL) : observeL s = observe (eraseState s) := by
+@[simp] theorem observe_eraseState (s : StL) :
+    observeL s = observe (eraseState s) := by
   simp [observeL, observe, eraseState, wordsL, words, frameShapeL, frameShape,
     tabWordsL, tabWords, eraseFrame, eraseVal]
 
@@ -175,20 +161,36 @@ def resRel : ResL → Res → Prop
     tabWordsL t = tabWords (t.map fun (k, v) => (k, eraseVal v)) := by
   simp [tabWordsL, tabWords, eraseVal]
 
-theorem stateRel_eraseState (s : StL) : stateRel s (eraseState s) := by
-  refine ⟨?_, observe_eraseState s⟩
-  simp [coreRel, eraseState]
-
-/-! ### Primitive execution without `St.pc` -/
-
 def tfindL : List (Nat × ValL) → Nat → Option ValL
   | [], _ => none
   | (k, v) :: r, x => if k = x then some v else tfindL r x
 
+@[simp] theorem tfindL_erase (t : List (Nat × ValL)) (x : Nat) :
+    (tfindL t x).map eraseVal =
+      tfind (t.map fun (k, v) => (k, eraseVal v)) x := by
+  induction t with
+  | nil => simp [tfindL, tfind]
+  | cons h r ih =>
+    rcases h with ⟨k, v⟩
+    by_cases h : k = x <;> simp [tfindL, tfind, h, ih]
+
+theorem erase_ld (s : StL) (a n : Nat) :
+    (s.ld a n).map (fun (w, p, d) => (w, p)) =
+      (eraseState s).ld a n := by
+  simp [StL.ld, St.ld, eraseState, eraseVal]
+
+theorem erase_st (s : StL) (a n v : Nat) (p d : Prov) :
+    (s.st a n v p d).map eraseState =
+      (eraseState s).st a n v p := by
+  unfold StL.st St.st
+  split <;> simp_all [eraseState, eraseVal]
+  · rfl
+
 def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) : PRL :=
-  let q : Prov := args.foldr (fun v acc => v.d ++ acc) [] ++ [o]
-  let mk (w : Nat) : ValL := ⟨wrap w, q⟩
-  let t := tagL o
+  let qp : Prov := (args.foldr (fun v acc => v.p ++ acc) []) ++ s.pc ++ [o]
+  let qd : Prov := (args.foldr (fun v acc => v.d ++ acc) []) ++ [o]
+  let mk (w : Nat) : ValL := ⟨wrap w, qp, qd⟩
+  let t := tagL s.pc o
   match p, args with
   | .dup, [a] => .ok [t a, t a] s
   | .drop, [_] => .ok [] s
@@ -220,57 +222,95 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .lts, [b, a] => .ok [mk (bool (toSigned a.w < toSigned b.w))] s
   | .leu, [b, a] => .ok [mk (bool (a.w ≤ b.w))] s
   | .les, [b, a] => .ok [mk (bool (toSigned a.w ≤ toSigned b.w))] s
-  | .ld8, [a] => match s.ld a.w 1 with | some (v, d) => .ok [⟨v, q ++ d⟩] s | none => .fail .bounds
-  | .ld16, [a] => match s.ld a.w 2 with | some (v, d) => .ok [⟨v, q ++ d⟩] s | none => .fail .bounds
-  | .ld32, [a] => match s.ld a.w 4 with | some (v, d) => .ok [⟨v, q ++ d⟩] s | none => .fail .bounds
-  | .ld64, [a] => match s.ld a.w 8 with | some (v, d) => .ok [⟨v, q ++ d⟩] s | none => .fail .bounds
-  | .st8, [a, v] => match s.st a.w 1 v.w q with | some s' => .ok [] s' | none => .fail .bounds
-  | .st16, [a, v] => match s.st a.w 2 v.w q with | some s' => .ok [] s' | none => .fail .bounds
-  | .st32, [a, v] => match s.st a.w 4 v.w q with | some s' => .ok [] s' | none => .fail .bounds
-  | .st64, [a, v] => match s.st a.w 8 v.w q with | some s' => .ok [] s' | none => .fail .bounds
+  | .ld8, [a] => match s.ld a.w 1 with
+    | some (v, pm, dm) => .ok [⟨v, qp ++ pm, qd ++ dm⟩] s
+    | none => .fail .bounds
+  | .ld16, [a] => match s.ld a.w 2 with
+    | some (v, pm, dm) => .ok [⟨v, qp ++ pm, qd ++ dm⟩] s
+    | none => .fail .bounds
+  | .ld32, [a] => match s.ld a.w 4 with
+    | some (v, pm, dm) => .ok [⟨v, qp ++ pm, qd ++ dm⟩] s
+    | none => .fail .bounds
+  | .ld64, [a] => match s.ld a.w 8 with
+    | some (v, pm, dm) => .ok [⟨v, qp ++ pm, qd ++ dm⟩] s
+    | none => .fail .bounds
+  | .st8, [a, v] => match s.st a.w 1 v.w qp qd with
+    | some s' => .ok [] s'
+    | none => .fail .bounds
+  | .st16, [a, v] => match s.st a.w 2 v.w qp qd with
+    | some s' => .ok [] s'
+    | none => .fail .bounds
+  | .st32, [a, v] => match s.st a.w 4 v.w qp qd with
+    | some s' => .ok [] s'
+    | none => .fail .bounds
+  | .st64, [a, v] => match s.st a.w 8 v.w qp qd with
+    | some s' => .ok [] s'
+    | none => .fail .bounds
   | .copy, [n, dst, src] =>
     if src.w + n.w ≤ s.msize ∧ dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := (fun x =>
+      .ok [] { s with mem := fun x =>
         if dst.w ≤ x ∧ x < dst.w + n.w then
-          ⟨(s.mem (src.w + (x - dst.w))).w, (s.mem (src.w + (x - dst.w))).d ++ q⟩
-        else s.mem x) }
+          let v := s.mem (src.w + (x - dst.w))
+          ⟨v.w, v.p ++ qp, v.d ++ qd⟩
+        else s.mem x }
     else .fail .bounds
   | .fill, [b, n, dst] =>
     if dst.w + n.w ≤ s.msize then
-      .ok [] { s with mem := (fun x => if dst.w ≤ x ∧ x < dst.w + n.w then ⟨b.w % 256, q⟩ else s.mem x) }
+      .ok [] { s with mem := fun x =>
+        if dst.w ≤ x ∧ x < dst.w + n.w then
+          ⟨b.w % 256, qp, qd⟩
+        else s.mem x }
     else .fail .bounds
   | .mcmp, [n, y, x] =>
     if x.w + n.w ≤ s.msize ∧ y.w + n.w ≤ s.msize then
-      let eqb := (List.range n.w).all fun i => (s.mem (x.w + i)).w % 256 == (s.mem (y.w + i)).w % 256
-      let d := (List.range n.w).foldr (fun i acc => (s.mem (x.w + i)).d ++ (s.mem (y.w + i)).d ++ acc) []
-      .ok [⟨bool eqb, q ++ d⟩] s
+      let eqb := (List.range n.w).all fun i =>
+        (s.mem (x.w + i)).w % 256 == (s.mem (y.w + i)).w % 256
+      let pm := (List.range n.w).foldr
+        (fun i acc => (s.mem (x.w + i)).p ++ (s.mem (y.w + i)).p ++ acc) []
+      let dm := (List.range n.w).foldr
+        (fun i acc => (s.mem (x.w + i)).d ++ (s.mem (y.w + i)).d ++ acc) []
+      .ok [⟨bool eqb, qp ++ pm, qd ++ dm⟩] s
     else .fail .bounds
   | .alloc, [n] =>
-    if s.hp + n.w ≤ s.msize then .ok [mk s.hp] { s with hp := s.hp + n.w } else .fail .bounds
+    if s.hp + n.w ≤ s.msize then
+      .ok [mk s.hp] { s with hp := s.hp + n.w }
+    else .fail .bounds
   | .mark, [] => .ok [mk s.hp] s
-  | .release, [m] => if m.w ≤ s.hp then .ok [] { s with hp := m.w } else .fail .bounds
+  | .release, [m] =>
+    if m.w ≤ s.hp then .ok [] { s with hp := m.w } else .fail .bounds
   | .streq, [l2, a2, l1, a1] =>
     if a1.w + l1.w ≤ s.msize ∧ a2.w + l2.w ≤ s.msize then
       let eqb := l1.w == l2.w && (List.range l1.w).all fun i =>
         (s.mem (a1.w + i)).w % 256 == (s.mem (a2.w + i)).w % 256
-      let d := if l1.w = l2.w then
-        (List.range l1.w).foldr (fun i acc => (s.mem (a1.w + i)).d ++ (s.mem (a2.w + i)).d ++ acc) [] else []
-      .ok [⟨bool eqb, q ++ d⟩] s
+      let pm := if l1.w = l2.w then
+        (List.range l1.w).foldr
+          (fun i acc => (s.mem (a1.w + i)).p ++ (s.mem (a2.w + i)).p ++ acc) []
+      else []
+      let dm := if l1.w = l2.w then
+        (List.range l1.w).foldr
+          (fun i acc => (s.mem (a1.w + i)).d ++ (s.mem (a2.w + i)).d ++ acc) []
+      else []
+      .ok [⟨bool eqb, qp ++ pm, qd ++ dm⟩] s
     else .fail .bounds
   | .strhash, [l, a] =>
     if a.w + l.w ≤ s.msize then
-      let d := (List.range l.w).foldr (fun i acc => (s.mem (a.w + i)).d ++ acc) []
-      .ok [⟨wrap (fnv ((List.range l.w).map fun i => (s.mem (a.w + i)).w % 256)), q ++ d⟩] s
+      let pm := (List.range l.w).foldr
+        (fun i acc => (s.mem (a.w + i)).p ++ acc) []
+      let dm := (List.range l.w).foldr
+        (fun i acc => (s.mem (a.w + i)).d ++ acc) []
+      .ok [⟨wrap (fnv ((List.range l.w).map fun i =>
+        (s.mem (a.w + i)).w % 256)), qp ++ pm, qd ++ dm⟩] s
     else .fail .bounds
   | .tnew, [] => .ok [mk s.tabs.length] { s with tabs := s.tabs ++ [[]] }
   | .tput, [v, k, tb] =>
     if h : tb.w < s.tabs.length then
-      .ok [] { s with tabs := s.tabs.set tb.w ((k.w, ⟨v.w, v.d ++ q⟩) :: s.tabs[tb.w]) }
+      .ok [] { s with tabs := s.tabs.set tb.w
+        ((k.w, ⟨v.w, v.p ++ qp, v.d ++ qd⟩) :: s.tabs[tb.w]) }
     else .fail .badTable
   | .tget, [k, tb] =>
     if h : tb.w < s.tabs.length then
       match tfindL s.tabs[tb.w] k.w with
-      | some v => .ok [mk 1, ⟨v.w, v.d ++ q⟩] s
+      | some v => .ok [mk 1, ⟨v.w, v.p ++ qp, v.d ++ qd⟩] s
       | none => .ok [mk 0, mk 0] s
     else .fail .badTable
   | .getb, [] =>
@@ -278,20 +318,21 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
     | [] => .ok [mk (M - 1)] s
     | c :: rest =>
       let oi : Origin := { o with inp := some s.ipos }
-      .ok [⟨c % 256, [oi]⟩] { s with inp := rest, ipos := s.ipos + 1 }
-  | .putb, [b] => .ok [] { s with out := (b.w % 256, q) :: s.out }
+      .ok [⟨c % 256, s.pc ++ [oi], [oi]⟩]
+        { s with inp := rest, ipos := s.ipos + 1 }
+  | .putb, [b] => .ok [] { s with out := (b.w % 256, qp) :: s.out }
   | .putn, [n] =>
-    .ok [] { s with out := ((List.range 8).map fun i => (n.w / 256 ^ i % 256, q)).reverse ++ s.out }
+    .ok [] { s with out :=
+      ((List.range 8).map fun i => (n.w / 256 ^ i % 256, qp)).reverse ++ s.out }
   | .exit, [c] => .halt (c.w % 256)
   | .clock, [] => .ok [mk (ph.clock s.step)] s
   | .core, [] => .ok [mk (ph.core s.step)] s
   | .sensor, [i] => .ok [mk (ph.sensor i.w s.step)] s
-  | .provget, [a] => .ok [mk a.d.length, t a] s
-  | .confget, [a] => .ok [mk (ph.conf a.d), t a] s
-  | .demand, [th, a] => if ph.conf a.d < th.w then .fail .demand else .ok [t a] s
+  | .provget, [a] => .ok [mk a.p.length, tagL s.pc o a] s
+  | .confget, [a] => .ok [mk (ph.conf a.p), tagL s.pc o a] s
+  | .demand, [th, a] =>
+    if ph.conf a.p < th.w then .fail .demand else .ok [tagL s.pc o a] s
   | _, _ => .fail .underflow
-
-/-! ### One step and runs -/
 
 def stepL (pr : Prog) (ph : Phys) (s : StL) : ResL :=
   match s.rs with
@@ -311,56 +352,64 @@ def stepL (pr : Prog) (ph : Phys) (s : StL) : ResL :=
         | .ok res s' => .next (adv { s' with ds := res ++ s.ds.drop k })
         | .halt c => .halt c s.out
         | .fail e => .fail e
-      | .lit n => .next (adv { s with ds := ⟨wrap n, [o]⟩ :: s.ds })
+      | .lit n => .next (adv { s with ds := ⟨wrap n, s.pc ++ [o], [o]⟩ :: s.ds })
       | .str i =>
         match pr.data[i]? with
         | none => .fail .bounds
         | some d =>
           let addr := ((pr.data.take i).map List.length).foldl (· + ·) 0
-          .next (adv { s with ds := ⟨d.length, [o]⟩ :: ⟨addr, [o]⟩ :: s.ds })
+          .next (adv { s with ds :=
+            ⟨d.length, s.pc ++ [o], [o]⟩ ::
+            ⟨addr, s.pc ++ [o], [o]⟩ :: s.ds })
       | .pick n =>
         match s.ds[n]? with
         | none => .fail .underflow
-        | some v => .next (adv { s with ds := tagL o v :: s.ds })
+        | some v => .next (adv { s with ds := tagL s.pc o v :: s.ds })
       | .tor =>
         match s.ds with
         | [] => .fail .underflow
-        | v :: r => .next (adv { s with ds := r, aux := tagL o v :: s.aux })
+        | v :: r => .next (adv { s with ds := r, aux := tagL s.pc o v :: s.aux })
       | .fromr =>
         match s.aux with
         | [] => .fail .auxUnderflow
-        | v :: r => .next (adv { s with aux := r, ds := tagL o v :: s.ds })
+        | v :: r => .next (adv { s with aux := r, ds := tagL s.pc o v :: s.ds })
       | .rfetch =>
         match s.aux with
         | [] => .fail .auxUnderflow
-        | v :: _ => .next (adv { s with ds := tagL o v :: s.ds })
+        | v :: _ => .next (adv { s with ds := tagL s.pc o v :: s.ds })
       | .locget i =>
         match f.locs[i]? with
         | none => .fail .badLocal
-        | some v => .next (adv { s with ds := tagL o v :: s.ds })
+        | some v => .next (adv { s with ds := tagL s.pc o v :: s.ds })
       | .locset i =>
         match s.ds with
         | [] => .fail .underflow
         | v :: r =>
           if i < f.locs.length then
-            .next ({ s with ds := r }.setTop { f with pc := f.pc + 1, locs := f.locs.set i (tagL o v) })
+            .next ({ s with ds := r }.setTop
+              { f with pc := f.pc + 1, locs := f.locs.set i (tagL s.pc o v) })
           else .fail .badLocal
       | .jmp t => .next (s.setTop { f with pc := t })
       | .jz t =>
         match s.ds with
         | [] => .fail .underflow
-        | c :: r => .next ({ s with ds := r }.setTop { f with pc := if c.w % M = 0 then t else f.pc + 1 })
+        | c :: r =>
+          let s := { s with ds := r, pc := s.pc ++ c.p ++ [o] }
+          .next (s.setTop { f with pc := if c.w % M = 0 then t else f.pc + 1 })
       | .jnz t =>
         match s.ds with
         | [] => .fail .underflow
-        | c :: r => .next ({ s with ds := r }.setTop { f with pc := if c.w % M = 0 then f.pc + 1 else t })
+        | c :: r =>
+          let s := { s with ds := r, pc := s.pc ++ c.p ++ [o] }
+          .next (s.setTop { f with pc := if c.w % M = 0 then f.pc + 1 else t })
       | .call w =>
         match pr.words[w]? with
         | none => .fail .badWord
         | some wd =>
           if s.ds.length < wd.ins then .fail .underflow else
-          let callee : FrameL := ⟨w, 0, List.replicate wd.locals ⟨0, [o]⟩,
-            s.ds.length - wd.ins, s.aux.length⟩
+          let callee : FrameL :=
+            ⟨w, 0, List.replicate wd.locals ⟨0, s.pc ++ [o], [o]⟩,
+              s.ds.length - wd.ins, s.aux.length⟩
           .next { s with rs := callee :: { f with pc := f.pc + 1 } :: rest }
       | .ret =>
         match rest with
@@ -375,41 +424,43 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
     | .halt c o => .halt c o
     | .fail e => .fail e
 
-/-! ### Label soundness on lineage states -/
+theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
+    erasePRL (execPrimL ph p args s o) =
+      execPrim ph p (args.map eraseVal) (eraseState s) o := by
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp [execPrimL, execPrim, erasePRL, eraseState, eraseVal, StL.ld, St.ld,
+      StL.st, St.st, tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
+    (try split <;> simp_all [erasePRL, eraseState, eraseVal, tfindL_erase,
+      erase_ld, erase_st])
 
-namespace Labels
+theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
+    eraseResL (stepL pr ph s) = step pr ph (eraseState s) := by
+  cases hrs : s.rs with
+  | nil =>
+      simp [stepL, step, eraseResL, eraseState, hrs]
+  | cons f rest =>
+    cases hfetch : fetch pr f.word f.pc with
+    | none =>
+      simp [stepL, step, eraseResL, eraseState, hrs, hfetch]
+    | some ins =>
+      cases ins <;>
+        simp [stepL, step, eraseResL, eraseState, eraseVal, eraseFrame,
+          StL.setTop, St.setTop, hrs, hfetch, execPrimL_erase,
+          List.map_append, List.map_drop, List.map_take] <;>
+        (try split <;> simp_all [stepL, step, eraseResL, eraseState,
+          eraseVal, eraseFrame, StL.setTop, St.setTop, hrs, hfetch,
+          execPrimL_erase])
 
-open Sporos
-
-/-- The existing label invariant read through a lineage state's words, stacks,
-    frames and locals.  Since `LInv` never inspects `St.pc`, this is the exact
-    invariant needed for the parallel semantics. -/
-def LInvL (sigs : List Sig) (pr : Prog) (s : StL) : Prop :=
-  LInv sigs pr (eraseState s)
-
-def InvL (pr : Prog) (s : StL) : Prop := Inv pr (eraseState s)
-
-theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
-    eraseState (initL pr msize inp) = init pr msize inp := by
-  cases pr with
-  | mk words data main =>
-    simp only [eraseState, initL, init, St.mk.injEq]
-    have hmem : (fun a => eraseVal (loadDataL data a)) = loadData data := by
-      funext a
-      unfold loadDataL loadData
-      split <;> simp_all [eraseVal]
-    rw [hmem]
-    simp [eraseFrame, eraseVal]
-    all_goals rfl
-
-/-
-`labels_sound_lineage` and the all-`n` erasure simulation are intentionally
-not stated here.  The counterexample in `LineageTest` is a proof that the
-requested theorem is false for arbitrary `Phys`: after a branch, `Step`
-accumulates `St.pc`, while the lineage semantics deliberately omits it, and
-`provget`, `confget`, and `demand` inspect the resulting provenance.
--/
-
-end Labels
+theorem runL_erase (pr : Prog) (ph : Phys) (n : Nat) (s : StL) :
+    eraseResL (runL pr ph n s) = run pr ph n (eraseState s) := by
+  induction n generalizing s with
+  | zero => rfl
+  | succ n ih =>
+    cases hs : stepL pr ph s with
+    | next t =>
+      simp [runL, hs, stepL_erase, ih]
+    | halt c out => simp [runL, hs]
+    | fail e => simp [runL, hs]
 
 end Sporos
