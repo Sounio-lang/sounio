@@ -291,6 +291,7 @@ def execPrimL (ph : Phys) (p : Prim) (args : List ValL) (s : StL) (o : Origin) :
   | .demand, [th, a] => if ph.conf a.d < th.w then .fail .demand else .ok [t a] s
   | _, _ => .fail .underflow
 
+set_option maxHeartbeats 1000000 in
 theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin} :
     primRel (execPrimL ph p args s o)
       (execPrim ph p (args.map eraseVal) (eraseState s) o) := by
@@ -443,15 +444,26 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
         · have hprim := (execPrimL_erase (ph := ph) (p := p)
             (args := s.ds.take p.eff.1) (s := {s with step := s.step + 1})
             (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
+          have hnot : ¬ s.ds.length < p.eff.1 := Nat.not_lt.mpr hu
           cases hL : execPrimL ph p (s.ds.take p.eff.1)
               {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
           cases hO : execPrim ph p ((s.ds.take p.eff.1).map eraseVal)
                 (eraseState {s with step := s.step + 1})
                 ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
             simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hL, hO,
-              hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
+              hnot, hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
               eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
               StL.st, St.st, StL.setTop, St.setTop, tfindL, tfind]
+          case neg.ok.ok resL sL resO sO =>
+            cases hrs' : sL.rs <;>
+              simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hnot, hL, hO,
+                hprim, primRel, resRel, stateRel, coreRel, observeL, observe,
+                eraseState, eraseVal, eraseFrame, tagL, tag, StL.ld, St.ld,
+                StL.st, St.st, StL.setTop, St.setTop, tfindL, tfind]
+      case str i =>
+        cases hdata : pr.data[i]? <;>
+          simp_all [stepL, step, hrs, hsr, hfetch, hfetch', resRel,
+            eraseState, eraseVal, eraseFrame, StL.setTop, St.setTop]
 
 /-! ### Label soundness on lineage states -/
 
