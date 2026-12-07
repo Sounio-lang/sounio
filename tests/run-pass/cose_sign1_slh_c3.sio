@@ -1,0 +1,390 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: COSE_SIGN1_SLH_C3_SELFTEST PASS
+
+use crypto::cose_sign1_slh::{
+    COSE_OK, COSE_ERR_SIZE, COSE_ERR_CBOR, COSE_ERR_PROFILE_ROOT,
+    COSE_ERR_PROFILE_PROTECTED, COSE_ERR_PROFILE_ALG, COSE_ERR_PROFILE_KID_LEN,
+    COSE_ERR_PROFILE_UNPROTECTED, COSE_ERR_PROFILE_PAYLOAD, COSE_ERR_PROFILE_SIG_LEN,
+    COSE_ERR_PK_LEN, COSE_ERR_KID_MISMATCH, COSE_ERR_SIG_VERIFY,
+    COSE_MAX_OBJECT_BYTES,
+    CoseVerifyDetail,
+    cose_reset_slh_call_count, cose_get_slh_call_count,
+    cose_sign1_slh_verify, cose_sign1_slh_verify_detail,
+}
+use crypto::slh_dsa_sha2_128s::{
+    SLH_PK_BYTES, SLH_SIG_BYTES,
+    slh_reset_compress_count, slh_get_compress_count,
+}
+
+var T_BUF: [u8; 80000] = [0; 80000]
+var T_WORK: [u8; 80000] = [0; 80000]
+var T_PASS: i64 = 0
+var T_FAIL: i64 = 0
+
+fn hex_nibble(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    return -1
+}
+
+fn append_hex(dst: &![u8; 80000], start: i64, s: string) -> i64 with Mut, Panic {
+    let sl = str_len(s)
+    let bl = sl >> 1
+    var i: i64 = 0
+    while i < bl {
+        let hi = hex_nibble(str_char_at(s, i << 1))
+        let lo = hex_nibble(str_char_at(s, (i << 1) + 1))
+        (*dst)[(start + i) as usize] = ((hi << 4) | lo) as u8
+        i = i + 1
+    }
+    return start + bl
+}
+
+fn copy_base_to_work(total: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < total {
+        T_WORK[i as usize] = T_BUF[i as usize]
+        i = i + 1
+    }
+}
+
+fn flip_bit(buf: &![u8; 80000], byte_off: i64, bit: i64) with Mut, Panic {
+    let v = ((*buf)[byte_off as usize] as i64) & 255
+    (*buf)[byte_off as usize] = (v ^ (1 << (bit as u8))) as u8
+}
+
+fn check_true(cond: bool, id: i64) with IO, Mut {
+    if cond {
+        T_PASS = T_PASS + 1
+    } else {
+        print("FAIL #"); print_int(id); println("")
+        T_FAIL = T_FAIL + 1
+    }
+}
+
+fn check_reject_zero_slh(
+    buf: &[u8],
+    cose_off: i64,
+    cose_len: i64,
+    aad_off: i64,
+    aad_len: i64,
+    pk_off: i64,
+    pk_len: i64,
+    want_err: i64,
+    id: i64,
+) with IO, Mut, Panic, Div {
+    cose_reset_slh_call_count()
+    slh_reset_compress_count()
+    let d = cose_sign1_slh_verify_detail(buf, cose_off, cose_len, aad_off, aad_len, pk_off, pk_len)
+    let ok = !d.ok && d.err_code == want_err && d.slh_calls == 0 && cose_get_slh_call_count() == 0 && slh_get_compress_count() == 0
+    if !ok {
+        print("FAIL #"); print_int(id)
+        print(" ok="); if d.ok { print("1") } else { print("0") }
+        print(" err="); print_int(d.err_code)
+        print(" want="); print_int(want_err)
+        print(" slh="); print_int(d.slh_calls)
+        print(" cmp="); print_int(slh_get_compress_count())
+        println("")
+        T_FAIL = T_FAIL + 1
+    } else {
+        T_PASS = T_PASS + 1
+    }
+}
+
+// Layout in T_BUF:
+//   [0..32)      = pk (32 B)
+//   [32..42)     = aad (10 B, "ext-aad-c3")
+//   [42..7943)   = valid COSE_Sign1 (7901 B):
+//                    +0..2:  d2 84
+//                    +2..3:  56 (bstr 22)
+//                    +3..25: protected a2 01 38 32 04 50 <16B kid>
+//                    +25..26: a0 (empty map)
+//                    +26..27: 4d (bstr 13)
+//                    +27..40: payload "hello cose c3"
+//                    +40..43: 59 1e b0 (bstr 7856)
+//                    +43..7899: signature (7856 B)
+// Total = 42 + 7899 = 7941
+fn load_valid_c3() -> i64 with Mut, Panic {
+    var pos: i64 = 0
+    // PK (32 B)
+    pos = append_hex(&!T_BUF, pos, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    // AAD (10 B)
+    pos = append_hex(&!T_BUF, pos, "6578742d6161642d6333")
+    // COSE_Sign1 header + protected + unprotected + payload + sig head
+    pos = append_hex(&!T_BUF, pos, "d28456a20138320450c0b0c14a71d9af019fc7c6b93036fefba04d68656c6c6f20636f7365206333591eb0")
+    // 7856-byte signature signed by OpenSSL 3.5.9 over C1 Sig_structure
+    pos = append_hex(&!T_BUF, pos, "2883b15a1c9a194b86c70f8a202ceeb5517f907bec8ed58a7ffb2345d0c4d7ba10695b10754869f03f8c71204d7e2ba7ccb5534f0d96f0d5dd329ce2c66e9f29")
+    pos = append_hex(&!T_BUF, pos, "73304690ed5f4538b79a91d22393c3f88c69df02d0a78b79070cbd5d57215cdbaa8b340a4bd491a9952732ffe5357694528e491e90c394ba203faa3037bc7abe")
+    pos = append_hex(&!T_BUF, pos, "fc7cff373dae17e51370486d7df251fe6fc2dd3ffebf2b9b3ee8bc1cfa5602b646b51bdd5c6e1327d4cb47cc33073ffb754edc430a396cb169859c757fe8a2c1")
+    pos = append_hex(&!T_BUF, pos, "fe1aba774464e24c1dfb2b3f7d1985d6f797719870b057e332a74a5e67757da1d3eb12f8c2783e4ea37a2f8d2cec2ec3d7c83844bd45688ff8330b01375ffb94")
+    pos = append_hex(&!T_BUF, pos, "1575d5aefd0137279995b3a46724526da66f8dac77aa5cb086d358b20bb14beba135ce477f0fce55ffbdecfd80eac62213ce89e3dbcfd9eec2f5ac3ec449783f")
+    pos = append_hex(&!T_BUF, pos, "4ac2245ba772142bcd780f3718352b0b2f258bfe5003baede8e4c78d62fd2d940da6efb642be05af1767a71a1c6f0fccf4888f5d7e692b82909f7f91414fa209")
+    pos = append_hex(&!T_BUF, pos, "3cea75db5bc06eea02d702bd4e5f8c60d9daaaa819cdc172edaf727ecd4ad1e5b40373f93cb1b4add93de334b02a10fc52b8a9417be31beb649125e9ec05791f")
+    pos = append_hex(&!T_BUF, pos, "4c75b08a17927d17b5f8c8e38163091032ca340c8a6fde8f4b2d60371d233a88142ca3cf13ef0995978c6ed62fc526a8314ff0c8a28c142905645b41ea85fb91")
+    pos = append_hex(&!T_BUF, pos, "dd43ecee98c5afea24f644f00a32e0b82f3bea3c688619627cdc24c8ad04f20b782ea715fc47d1a31fc01c2526e652bfbdf674e7a903025b4f9d309b7933933d")
+    pos = append_hex(&!T_BUF, pos, "688da3b50b7f5d546dcee403333d1d75256735e2b390ed99030f6af6d4c9d94449b5a39359c3466b747066714a90f7fd588f819703635d566a03a0c56193dc7a")
+    pos = append_hex(&!T_BUF, pos, "b57fc8fb81668f7cb4e2f5791ac3bc7c03c7404b973f24ad117fee4380e93521a5f77129e7a9af74be526bf3d6c5bc6da3c4d7a43832ffbcb0206bdaa0206050")
+    pos = append_hex(&!T_BUF, pos, "2b0de4a136d79dc35f35d869ec257092df8a16cf2c6ff31475d8083ad8fe1e0594be3e0de79ce052386900521596dddc427096245a64a3fdc4eda202bdc3ff74")
+    pos = append_hex(&!T_BUF, pos, "aa8efcad1c4932e88c4801835e01f742bd54194bd709660971da884f114fc258d060bb191ab7fc3a3b5dc02d6b7cb25fcb47547b154af33ebf7d2e09d4e19062")
+    pos = append_hex(&!T_BUF, pos, "1a3a3eb307dfc751d3d7e99a8976e4cffc69400b5fbc58aa7851dc791ba550a22f94045743cd08a0c8aca7d2d6328435abc3121c981bcd11831ccf83ac44cc13")
+    pos = append_hex(&!T_BUF, pos, "d6755c2fc13c0bfc16114039b647bd6b7e57925714ac43a5bfe3dbacaf5184757ecef3874dc06a8331f2c513881afca1057b4da1ca1be13a6843369e9bc64f49")
+    pos = append_hex(&!T_BUF, pos, "d97958b437601d3ce4c003a9721521355836cbcadb50d3edfe10b2eaed642179fb717ed5d869476259cb24420de1c5f84bac0658e5d44f0f6cd9195c49e7be7c")
+    pos = append_hex(&!T_BUF, pos, "88ef314e8ec0ceae25f3aafe9f76d98b0819d9f048f831c4c235d6a20583af0f8e014c8bfbb3125f5590662b870d5d71ac95d568d13c1323ebd0047c9e5b41c4")
+    pos = append_hex(&!T_BUF, pos, "32e56728305c1ec14d915d72c87a3d346c9798c41f9b4661c30bf55348f0fcd4ad6952683f91aa0cf09a6b6d29dfba28caee2b645af7ee41ecfe42dc604f4376")
+    pos = append_hex(&!T_BUF, pos, "27b2a727b44760ec1b106ffe018a473cb91aa9795212ab197779e5ac4fd2aa72cbde10724024521524c8cabe545cdd65830518152b6fd3fa5587dcc9dced661a")
+    pos = append_hex(&!T_BUF, pos, "8fc14701fb2d7c245fcd1e3aea7f1349bc43b0bb6612b752d129580f7719071ce96189f490689db30db436f8fd0bbe9d29879b5b86503323fa24b069031ca6e8")
+    pos = append_hex(&!T_BUF, pos, "33d3859f70a0e2f377bf6e60ff6e63ef28f49c6b01f3b2555f539e09b322cb52dcc17102a5ec58c525ab473ccd31e1ddf208cbfda79d89f53ba4ee2b2107a2ff")
+    pos = append_hex(&!T_BUF, pos, "4421e87fb96a7a17e2c2f5074b147ac711536932a9f9f9f2075dc9230c606f2aa92b2827cb00d3208969e17c9420b8d4bf24b4f4ce72556aad498f3befcfae5a")
+    pos = append_hex(&!T_BUF, pos, "a90bf443fc2f0838d9a81ab16c047506963760ee7da75268da774cfc67d9f93adaffedfde00904d6bb547e31f42fe0dd82199fa74e2141f3f240fba823c113d2")
+    pos = append_hex(&!T_BUF, pos, "ee9dca72d803d2e03198c3cbf5cfd84f1fbe6e6bca9e5b4f65abacde7036abfdb43ed07144288ec9a03528e93fb6685f6846980ae8b26c5467c2441ad6c906f3")
+    pos = append_hex(&!T_BUF, pos, "4df4817163c9155457df5b1f948fa6bfe8309901f37e9a47f860d20c11b3eceed6c99f96c97ba1204417e66f3f8a53b41bfdea7583b2896a5c1982b1c6d11832")
+    pos = append_hex(&!T_BUF, pos, "f238b74fa963456124bbe0eb943094fd144f6dd63158dedcfe1f8caa954bc397f518d3b49c4d57ccc4c900a234ed4ab769649d77bdf028e1e6124c25947d3b73")
+    pos = append_hex(&!T_BUF, pos, "438481d8d53fd8c572d7f7cd0bad6ef0876f2f4a8db4e4401da460405aa476f8558a37f020bb179ffc0a10ea51d32f9831c30591c8d4148b7c634aa31295f812")
+    pos = append_hex(&!T_BUF, pos, "5cd24aa1065e40be6520daa47f13f82da8464ab05ed8b8a8a3757eee652123f590c5701515d5bebfdc27abb01c1e91a255fb5005dfcbe18f7c7933b291c730e8")
+    pos = append_hex(&!T_BUF, pos, "0ab7ebf1e82414ff78c2a732d9903e9379109fd0f4a693597c05829c3b7c47bae936476bc018a44c414c98411271d54c930b454f14c48b108dcc435f6cd7d3c0")
+    pos = append_hex(&!T_BUF, pos, "8f9b0465cff0022b5034ddc98864ee873f686eb3add140923f059e4f0e702f290ac93f1c90b199633de0fb7168c66fd10f3a2d9462ecfdc52425796a3e77f4e6")
+    pos = append_hex(&!T_BUF, pos, "67f089872f7693d080d6b335c93e1448caa50ca1d3f1480b84d41ce28b2f8705c416de91d9bddc5a407623c8b74341bbc7847a0583ae165bc18730d0e6071be5")
+    pos = append_hex(&!T_BUF, pos, "a20a369ae7a66f802e62aa5395a6eae805acd8078e48d95350e761ee25bd21492d4072b40045d6c5d15e498fd331139777f7fc701ef41e7ecbbe6cfd254c3066")
+    pos = append_hex(&!T_BUF, pos, "81ecbbccd7b755d75b5f426fc033fa44fef8937c82635476771011e0e72764598029c4fbd46a663c365b971b99e21d7ad7e559330d37f5e3c141b704206c878c")
+    pos = append_hex(&!T_BUF, pos, "1b8d4322be9ad03f83859f7414d9272404e4aa867b8357c89cf9a1d8a27bcc36bd6e5f79c0ab499ecd50f922bdb117c151a532bb704d4b7578f9a449daa117ad")
+    pos = append_hex(&!T_BUF, pos, "60f639f8ddd48cf5c50b13261e5016a6c974de9d9e4a9dc4c88323b3b0d3d522a4f995e700ae21a5109da641fdc4b8308fba9d90fd5080748c33cb1add8f843c")
+    pos = append_hex(&!T_BUF, pos, "cf2fedf774d8d36380ca98fedc6057a66d104625dc9f79fd9a79e8572f1f3ee6a780831749b357d10ddc5948ddfb7ec2d9a31864bdf09b9e713feeafa1e025bb")
+    pos = append_hex(&!T_BUF, pos, "7a5bc8598637deac10bf18c86939b984411d6ccb2691fbe7523676a735a7d8fbb1b73fd03a31ab3c468a1ca0a47aa35f135aeaaef6d3f1a3dbc448b6d98ffb6b")
+    pos = append_hex(&!T_BUF, pos, "eb09512853e1137dad58c1ffa83b1b11873ad28a2c943141627486ea5c698ad3d40479c90852de86e7a9b021eb035e9e380fceef5f03fa1fa25c506fb3fdfd41")
+    pos = append_hex(&!T_BUF, pos, "377b763712283e4988fa5e0f05e6b17f524bfdc854a7a2cd932e373099850f074e65a02ae1fd92145ae0881f27a91f65e72d7ef4cc987c8bc92f33f76a2d23b9")
+    pos = append_hex(&!T_BUF, pos, "ae01f7572c4cf8b05b7ca8bcb42df2d76bdbcc586f0fb0d8597a5c2e4a91f5586ec5572e60af93264a0e62c6f0da3ee1b4dac0b07c5a5507842fe8a588fc066d")
+    pos = append_hex(&!T_BUF, pos, "1a8cd36019430e98464a60f5aa697bcb0bec83bbd7cadc7a701eb1013f42dcfa8ec7d25dceb2ca072025eb5bcd1e47848ca82f2358a2f6eda176d1d4404185c2")
+    pos = append_hex(&!T_BUF, pos, "988970825c2b15a1e4f567f56a1ae2e34d0d502a55c4b1c038193338d588b07a04a10f86a8b76832a4a63d900e645842cf8be47bcfba7e7822c02926455f4daa")
+    pos = append_hex(&!T_BUF, pos, "ba2733bd1c250e4a5d52c19415b8f696af29819d8c46a2bb43283d134757195c22e5df9718a97ff717e2204149cdc2a3a1f88ff1ebd1be254f0b61d586236f01")
+    pos = append_hex(&!T_BUF, pos, "744a42348fdf4fdb27f2b363ff631bb022944204e5e10b5fabbe8e3c591103824c54ee63bf53e86e810d9a9a98be7ac4f42e5ef93d986c7a8e2914b01abe0736")
+    pos = append_hex(&!T_BUF, pos, "2aa5b58c2a4be70d76ab4d4147e87f9cc5ba2e7d3e39f479dc2dd3155bb07bd6866d93504222f25ccf3bd93223eea81388473150e71c48860544964579181a9f")
+    pos = append_hex(&!T_BUF, pos, "4de0b3b48ba7253a753da033be8dec452f9a2170f27d104c6b1e70d6385f41d4fa6298e1ae465e0c35f842a3fa0c484d16187c926082e6d481b0fa2e2dc0c748")
+    pos = append_hex(&!T_BUF, pos, "6bf0cb7aea21e6d35250c8bbec2b7b143ee6d00513d3ad78c493c6b15ef9b83b2192bbe1e526fea9cf4e69d6a700036edcda427e3e0438c6640ce25a65990a87")
+    pos = append_hex(&!T_BUF, pos, "1ab04f1637950f4eec422b32b2b017c275b6a161b272d77a5a0a889588236550cd901cfd49d5ad1984d0b7bef99bdfa03b04be72239dfd801020d1368e1a4f3c")
+    pos = append_hex(&!T_BUF, pos, "7419667ab5f3bce887ff086a22cec4769ea08d84cb2a919f4b87a410f888b62a7404fd53144e6821d9f44215b6e003ec342f2602a6bb52324a73b05bf4f44654")
+    pos = append_hex(&!T_BUF, pos, "ec7f2e336e064097c2f703687301460939d8feec8058d524aff38bc27084ddeea8691198d04cf1a69d47ce53165c9ba7c8d773106a899827559f431a3c024c37")
+    pos = append_hex(&!T_BUF, pos, "1448cb140ce38dd7fc02ffe69a614c33e12b7ab267a9ac0ea27ca0de97b6de33c5a04818aa84a033d2028dc34680e9dcaeadba6616095f519608b3e561717611")
+    pos = append_hex(&!T_BUF, pos, "278a00f10507feaa4efcc208cb8a18af316c0e9aafe283c3837a90054625cf3abb578558f494a95e5f9c559b988482d3bb7a11cbf8f0475a74ed3d378af5224f")
+    pos = append_hex(&!T_BUF, pos, "71d33c61d4bbfe3308253aa1ba9979d7eb805008a1f1d4e317be8a51ad7b0d79593d359083401fe602cfd4ec24389eab06e40841549e1e94ee29524e25d61abb")
+    pos = append_hex(&!T_BUF, pos, "3531c9e22182fc291ea34287681f0b1e29db487e9069bc03cc2ca68e3bdad4640ac9eac756daaa4c1fb5bba74a4d42f830056508f55700433fc92ebe80f84c6a")
+    pos = append_hex(&!T_BUF, pos, "6ad69ed0a1326e58ba3189bbc249feb54d974a10775608bb16e566cba553a546f492009fc79910ef3fc92db0d8ee86bb26c6607e38823288a886cfe9f6d58e6e")
+    pos = append_hex(&!T_BUF, pos, "5b617aea2add3cb3ddfdddde9e831c1250f0713cc575c248b258ab5b5f542adf4f8804fbc28e6c55218adc043c2f29f079130179e94ef787e7e3f575d6cf96b5")
+    pos = append_hex(&!T_BUF, pos, "296d65e8b0c9637e55fbdc1d31fe9e63a0e52fc2373cfc1958be7a77902b485921de660153e92efa77220c9ddf78f57f0ffaaa53ed3db720accc24182c35e09d")
+    pos = append_hex(&!T_BUF, pos, "f0af824023b1a7d69c3a46fc7ece667421c884d6602628e03bc8b74e997f9e13a2ce7d73f8a3aad25ab2ff51e7f4eba82d30847c8f17a41cb3a1cc65fc2ebf46")
+    pos = append_hex(&!T_BUF, pos, "d5d76e28e9c1214285673e44b643742b229ed03e9d138c680f3b208df65959fec4766b12e5cf450b095d29cca660aa64e98b19324ea29740e45e8e8a12e0d339")
+    pos = append_hex(&!T_BUF, pos, "6e300cd2042cdaf4a6b96c4505dc13563d639d941c3d593f8e1d55c20cf07191e1533eb8811b786d45e3ed80d2399ed57aba15ac220ea879f5232f429df7381e")
+    pos = append_hex(&!T_BUF, pos, "832216ebbdc78a8289073a82b302526a135019024e41f21ff75366053d6e62ed4370d3e4ecbec33634830b0201ea6bcf26cca954ae8d4bcbcdf331eccd2ea7e2")
+    pos = append_hex(&!T_BUF, pos, "261e7dfc4bd9ab2b7a92d55e5ef21f973fa7f95ccbc00deb57b5989a559eeaede5091afd60630f0fff76013554d8482afddca7a59162b166502fbbc6e4970886")
+    pos = append_hex(&!T_BUF, pos, "703e44e8131af10022155cd25df6bda06ef80f73ab944bbf3c657a96177ae3e754a86e1926f7c7e817a91c6eab6d8c4d1f789f98f133ee46e3bbd4f4fdd0d83c")
+    pos = append_hex(&!T_BUF, pos, "6a37470b923a607b81663b62c8199c20bb9d3609551dd9e0ee8c2261a1587f8a53f0d01f6012f20badc839d049eeda28417d159989fe252b882f7725a6ef3910")
+    pos = append_hex(&!T_BUF, pos, "8cfa38111314496cad03c04165774fce9209192372c12efec9f97f2af35afaae5c69dc671414fe2b2097aa10f0f9d9617a16df34862919c8e3ae258f6e3dfe6b")
+    pos = append_hex(&!T_BUF, pos, "0895b9bee6e9dd1dd0379658e56e06c0000cb0b274a0abc7f6f8af08cdbb2611ef541da61857062ab7f63f8bca15fd781224d6b46a88f8d6069ea8274d3c213a")
+    pos = append_hex(&!T_BUF, pos, "a5339e67a94cbde5ffb87e1453bec8408d4b08531ade8f32ed8ac6f78346f8acb9208acfa777af450d92903e2d7909ae0dd55271d3bc216a27ac25404ed36828")
+    pos = append_hex(&!T_BUF, pos, "232f5bddbd0149b3f39706f5ae11e031c064f4546901198a57768b6cc6e9c33baadda73c391c8a8b574825f9556e66fb9df53d535c68b2606c019d9ae338c0be")
+    pos = append_hex(&!T_BUF, pos, "646888fd023b7b7522d9968dcfdc2fd368401df13348b2f4f33fde1e80824753590d3e90cc28d74dc8fe4d2e1a0de8ae957a4c2a328c8c4cc45becf4bd0340fc")
+    pos = append_hex(&!T_BUF, pos, "822fe3b11324a204559aa35e15acb0ee17bef6282f5841575860ce0fd986cb33dfd17c81ea9e41438eec4b66acd1d42dc07d0974a43650f4e6027369b1053de8")
+    pos = append_hex(&!T_BUF, pos, "8a01da583c223bcf361f07ed2aa3cf881463bb8689967fd2252af3982f75709fd59238197941a58a66f9128fb5bc1b7c101dd4747234bdae55d7d4567c10e9e3")
+    pos = append_hex(&!T_BUF, pos, "a70bde6cc2846201866448c6f4ae0533fe74d85b74b432624561946ade504c7b47bf2851fa82027954b65a09732bae0bd3f9a40e6670a1a206c2ef760beb746d")
+    pos = append_hex(&!T_BUF, pos, "2697cd09870cfbdaa75c0cea109a31783ce715c46bcdeb38bb09a003b4e936da9715d8c7042fd52a283dd7413ef72d40d2c1bb88b0e6bb3f6ee60238b238fcc8")
+    pos = append_hex(&!T_BUF, pos, "fa6da7f2d6ed90e5be9bc48e9f19643b024742d02b52fee153e5ab9a5873d6306b119429e8b89dea9836144be3f7234eb1a7b1cc76672e92ff7f1f0a26a29229")
+    pos = append_hex(&!T_BUF, pos, "cb26b8621c74d8bdb58cf15f6a87f118c2bf8896b6e2ebf0b3685639ffeff823dcefa93d16a436743cd9b1b01a691dde5001fe6201ad3c4dabb072ca7a9ab1a6")
+    pos = append_hex(&!T_BUF, pos, "60364d568b851384a06669653e72043831f4fab7a1efd0b6a0af9adfbc7303310eca84a0129cb9e423b78e7e425f3dfb45c2cc888a113886b11e0902770af76d")
+    pos = append_hex(&!T_BUF, pos, "f36e756597fbd61100f1c5837385268300f630dc054584b7f1c21a65db3e60715eab7cc517f146e72cabd0a2a593667e01074877c32333c85acfd5c3975de8dc")
+    pos = append_hex(&!T_BUF, pos, "bdb6733020b9d724422ec4b0c96acaf8b0283023afd061361be1399a622416399c7ec72f860bc2e07f585639d0a0ca09953dc33d907d5a2b699dbdd248ef3f02")
+    pos = append_hex(&!T_BUF, pos, "da30a01c1c1f63162cf9ff1b60338970382780e0eb898f1e29f2489b8616626872336f361ee73c5b69353170131179c13c68f453ef36149bea64134f5a387333")
+    pos = append_hex(&!T_BUF, pos, "8dba83f65345261532aae9689bbe842833af28d142395a2f245847e7cc117069dabc3b43fbfd6f49b1cf8060a004296528af95c6f202850ae96aa4851bc2b9f8")
+    pos = append_hex(&!T_BUF, pos, "2759100621bfb6c28c6e56fc483f1eb360fa93db31a189e0845f4eb7573fd059e73dd5628b023952759de4aaea96776234d41bf8ae9a7e1be419d8a62d6f26a0")
+    pos = append_hex(&!T_BUF, pos, "3c74209ffba7e6b97b380318c32570f0be91fb27fe006ab5589d1b2cf8d6c30f752a6a65000e573cb6f0515872fd8e6821af59a779821ea1f075818c9c64cd08")
+    pos = append_hex(&!T_BUF, pos, "090ffd04b10e786d2eb01ec5fe8c182b29bc0c3571b4805edfb5aa5af0f2038d66e24db49ff3f52da0c4296ccc152b366ec31614a8955f9de97420dbf787a817")
+    pos = append_hex(&!T_BUF, pos, "e691df0f6978a6e6e20a411ba7fa4bdac4d07bc038e837da232b4297626f005d9cf2ced1ceebef3a6126d252fcb0a763c2a5315781af05df15b85c3d972273d0")
+    pos = append_hex(&!T_BUF, pos, "1d08fc07937ad852454cb225f3ba184fb2170593a0875394658661e75bb7d54eeabddf387adcd3f05c96d257cbb752ebd5021ffe9a21e86a29091fc31978f413")
+    pos = append_hex(&!T_BUF, pos, "f78a36a46572a7a712e758180ee3015c8ad3fc7391676bbb6c0fdff0981bf5d5e2a360b28b815b1a093ce74ed061bb2cdc0004ffa3f2f4277cff1dbd7e29e7ba")
+    pos = append_hex(&!T_BUF, pos, "2c140e1bccdfbad2e106dd6587c227ab969ea461f9a24ae052b57d0726590a00f8e2a7a3e0f02b49e64432ab887b6ac798be1f853fda23c0f9861f5b6fca03f6")
+    pos = append_hex(&!T_BUF, pos, "e26ac7ca1dd8bb0a08545dcb13306c163aa4b08119947031eb1cc1b7e823ddc69dd58b80920489412000dd46eeb56b6e3f491e30b4963e65994e879c5fe1bdd3")
+    pos = append_hex(&!T_BUF, pos, "884b9d466128bc4aed0747e3e5b48e0d36dd3801501c1a30be0e354f65f8faa202458b36754a2a27d80fc85edb60808804faab19be1e379eedb3d5687c179359")
+    pos = append_hex(&!T_BUF, pos, "5bae12e25b29b51e5f5bb000d0a83e2129804a8c11d9e693edd5fd7f6d4215257bcabc22dcfd9826b7b82ce39ab1f7bee2a1f417b7e7abe36cc16c5e5e4b5d47")
+    pos = append_hex(&!T_BUF, pos, "1d3dc2961cfd00107f023d24f874496287294ed2874c6012306c44ffa78f87f075d627696e7cf80eb52b50c8ecf279df7dd9056bbe8c243bcad3f467d2c91e90")
+    pos = append_hex(&!T_BUF, pos, "fa58038e02177307f1c8b52b37a7f0c85d8cc889e6e9071d895a8104f5f4323cc8b2851eae394399a4f48dae63a8b2570b5c6c30cc87bcf1a0b4c6ca6038850b")
+    pos = append_hex(&!T_BUF, pos, "e1b222f7036a9d85b7ce1695d7e031a3d7fedfb9b0d3935f56bd89f4ece5a1e35318f125664326d4e649a9601e3b45291fccef80a2673e5ff52508b20d2135ce")
+    pos = append_hex(&!T_BUF, pos, "422dfc6b5d81c18be48991f556e8f1250ddc624d9ab05092b9b1f09cc7c4f1ac688462f067dbcf6a6250b2220e14815ead8d1884bf326ca53586a21a2007893a")
+    pos = append_hex(&!T_BUF, pos, "def5ec3b7a6ba8f44b3f821f592c90caa0c5b88f73cb693c02362030b9f395eabc8ea7d119294fba59015ec14a36e9044fc7f81bad86291d7e56178e3f0e5e84")
+    pos = append_hex(&!T_BUF, pos, "250429528f43599497c48c05c605bc2902b756517fa9c5558247eeebacb58958105d7454bf7ed9d09b90058ccf4794fff2d762318bde64cd1f0fd2b532d1216e")
+    pos = append_hex(&!T_BUF, pos, "9d7083795012093fd50b0cfbb44fb5bd5e5477560f540574bfb6c1d1b0bc3d46e8f6b324e0b64d4c53af4a76d66f6931094c937b1572eba901454a9e275e257c")
+    pos = append_hex(&!T_BUF, pos, "a2fc72c75da944cad30cc3016e107d33ee9e449f046694cde742f1243e612be05af7903febdab71dd27e3510c1b68ffb8a9c592892f40cff4ab246f4688b9a16")
+    pos = append_hex(&!T_BUF, pos, "e6a95b958a333c71a387b37d64518b5dc06ccddc2a6c30ab8d7bfaa443e6bc6b9438685eafd8b07359d93724fee67750a6e567d8b3288f75233dfa7e9858e9d6")
+    pos = append_hex(&!T_BUF, pos, "01b4d3ba8fb75f38284978049255df6b7b86ad3a7569c66c7a9625d0a60f8d14bab480c331ee39388157b27fdc1ba30880feac24a9c90aea8ac007bb82816e11")
+    pos = append_hex(&!T_BUF, pos, "6ed1904bec597d0df10cdf95cbc3bcc8cd9c96eee5d03e4789c26eb5c3bb22408ce641edff7ccb6e23339ef20c183d2e298cb595a9004490fda6c15c10283cbb")
+    pos = append_hex(&!T_BUF, pos, "84e453fbafaf58617a36af86da103fc1c1fe93a0ae18c33efc7b32a719f2220d42458af3a439d1ce1c7e798de46c270e50f036e67771be3f15abda1f6545864f")
+    pos = append_hex(&!T_BUF, pos, "f04401f92acc3f7793e05efef4ca57945154e945326e7af90c9d096fd1dec47ba1da3848ae3dd21aef795e9d796cc17454912a53d4611f76a15d8d15cc705f38")
+    pos = append_hex(&!T_BUF, pos, "3de8d3e5aaeff816fa69e7c20919093c09175dc1f7f9f4644f383559a7d3ad8db141e92b600e26816d280324ded99c315d9cf08fdc68bab0f2b1dbad068cf362")
+    pos = append_hex(&!T_BUF, pos, "2bd137da24a7661a3423c4881915bd3afc1ba1634ac652d8201e90921847291f08f178731b2db9a64b832d44d0eee11e16106eb8eaf6b84d064c7b62b1e5af50")
+    pos = append_hex(&!T_BUF, pos, "ad21173f726514cdddc2405c234b20d5da9e6ebcf51da797fd2358c308a6cf7ddd3a5caa9955cd3293dbfea9482d77b352de256004fa106c40c42452c072f0b2")
+    pos = append_hex(&!T_BUF, pos, "1e86f9b2c87f99a183594be0b68b18bf084290fc0e43a068db17d9fbd8e1ae2ce5f1cf36049bdfd7cb795f89931c649bcdb9ec71bff8cef23e6e29884548ee3e")
+    pos = append_hex(&!T_BUF, pos, "0bc46d86003ef4da3e80644a52897e1d8e0c8a82a8bca094d919db0b0c0e5cbc9410d397e7c76a7f2aba516a3843326b29c47d35d5c3ad74f3c143541752d38b")
+    pos = append_hex(&!T_BUF, pos, "21a8bd5bcdc35184a99bb6982bc55f832d31856d1882d0b6d556849cd725b6b06e37be413eac5696f47e8da6f2c479f103f9af7f6900267c3202607d730b2f06")
+    pos = append_hex(&!T_BUF, pos, "284d34740cf0822dd13617d37618f8dcf6b618be1888ff755e6c08509c110eb209fe2a369f0dc623c9f95bf471fb32988e0d7a662e17189fc4c4a4ec75b1a404")
+    pos = append_hex(&!T_BUF, pos, "aa46da5ea1e2cdc41ff9a3016a8310b5a00cec75ff83c6890e25918ae296c4ac4b4abf6bc3ce5e6762b8d69d2b34cc05c6af121642348068bd61c54520169652")
+    pos = append_hex(&!T_BUF, pos, "86a480e587c787aeac976d011560d0ade8237fbfd9e9d5aa9665a2662d2288303ab649a913588733e9d0096fad56205dc670b90150a12c30eef38e0621440d3b")
+    pos = append_hex(&!T_BUF, pos, "de0f4e0f04e76444686077c6bd7c3091c3cad2a04a390cae65cf693f7a06d2cabd33cd5f55354135323416e765447e24b1d879796b94e2d026a27437eb9daa74")
+    pos = append_hex(&!T_BUF, pos, "295d9625b667a8956bc7472027e2c7e71fba36499212b7694ecbd2183141345ae748d50efd29ab414f5e7eb3c5fbe2ea5abcbf051c09c8ce8277ac1a4d9af643")
+    pos = append_hex(&!T_BUF, pos, "210c513b59af67e6f0926bdd284ee8f17694e4fd3243127244f5d2ab0f9b585494603a4023cbcc94b8dfbb62a6d5af4e5005a52c00861fbb63eeb5d5abd23e22")
+    pos = append_hex(&!T_BUF, pos, "e69129cd093070ae92253df3176023d508331e74064ea2095da3de7fdb7ca279a6190dfda52e1827d5fdab1adf42f487225af249b301983aaa30f2f26d93ecea")
+    pos = append_hex(&!T_BUF, pos, "3f415e35e215eb96e492341278da22a4447668a3dba4c50dba5c6dfb04c18b61458dfc853c1105868cb854f487ace9fad6f25fab1dc15b4a8e9368d42153cb06")
+    pos = append_hex(&!T_BUF, pos, "961c455e57f8ef2feb5e4d185d477eddffd78cefdb12f159bf3dd2176b84af60dc0501f9e0a9aad6f680156a0a7e7977ac05b70d7a5769aff8b06e8022647060")
+    pos = append_hex(&!T_BUF, pos, "75d6159ed38acf55dcdc6e852035a6af6f7103ecb0206437a7b6ae46c7efafac8c4dc7cbe8f1ee6f42875e901410ff9115710c399b45e4fb931ccbc56a9b9501")
+    pos = append_hex(&!T_BUF, pos, "56e54b1910b0a37c34803bd8239592a565e528d75bf44c3eb4d9007f27a4bc044bf494be09d7f08e6f1edaee1fa82344fe2e3391038cb0b6ade0a6b8ba364272")
+    pos = append_hex(&!T_BUF, pos, "7a0da915735af0e65c2d68fe4dbfd7da0b002c1a18df94194c144a8af6afe2ac82d5aa767c38b5c58e52c95b290902bfe1dfb7ab31d9e816297f67ff3679ba27")
+    pos = append_hex(&!T_BUF, pos, "1bcc3442cc958c2aeb7a17144c37f38823af0c487d4983e0386d9dc8c36ddcf5f283b363d588f6ae1977f93045a5c4cdf7b08e2adeafdc55992d24b140bce494")
+    pos = append_hex(&!T_BUF, pos, "768b2a94412f36bfc2344ca5cd42059fd7b56b5eb65534ba0c90f7d9caa66c281110c5bbb9def5a15fdfb75a87533bf8")
+    return pos
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    let total = load_valid_c3()
+    check_true(total == 7941, 1)
+
+    let cose_off: i64 = 42
+    let cose_len: i64 = 7899
+    let aad_off: i64 = 32
+    let aad_len: i64 = 10
+    let pk_off: i64 = 0
+
+    // 1. Valid COSE_Sign1 acceptance + instrumentation check
+    cose_reset_slh_call_count()
+    slh_reset_compress_count()
+    let d_ok = cose_sign1_slh_verify_detail(&T_BUF, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES)
+    check_true(d_ok.ok && d_ok.err_code == COSE_OK, 2)
+    check_true(d_ok.slh_calls == 1 && cose_get_slh_call_count() == 1, 3)
+    check_true(slh_get_compress_count() >= 1800 && slh_get_compress_count() <= 2600, 4)
+    check_true(cose_sign1_slh_verify(&T_BUF, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES), 5)
+
+    // 2. Single-bit flips in payload, external_aad, signature -> rejected
+    copy_base_to_work(total)
+    flip_bit(&!T_WORK, cose_off + 27, 0)
+    check_true(!cose_sign1_slh_verify(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES), 10)
+    flip_bit(&!T_WORK, cose_off + 27, 0)
+
+    flip_bit(&!T_WORK, aad_off + 3, 5)
+    check_true(!cose_sign1_slh_verify(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES), 11)
+    flip_bit(&!T_WORK, aad_off + 3, 5)
+
+    flip_bit(&!T_WORK, cose_off + 43, 0)
+    check_true(!cose_sign1_slh_verify(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES), 12)
+    flip_bit(&!T_WORK, cose_off + 43, 0)
+
+    flip_bit(&!T_WORK, cose_off + cose_len - 1, 7)
+    check_true(!cose_sign1_slh_verify(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES), 13)
+    flip_bit(&!T_WORK, cose_off + cose_len - 1, 7)
+
+    // 3. Profile & kid mutations -> 0 SLH-DSA verifier calls, 0 sha256_compress in SLH
+    // 3a. alg != -51 (-52 = 0x38 0x33)
+    copy_base_to_work(total)
+    T_WORK[(cose_off + 6) as usize] = 0x33 as u8
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_PROFILE_ALG, 20)
+
+    // 3b. alg = -7 (single byte 0x26 -> inner length 21, outer non-minimal or adjust)
+    var p_len: i64 = 0
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d28455a201260450c0b0c14a71d9af019fc7c6b93036fefba040591eb0")
+    var si: i64 = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_PROFILE_ALG, 21)
+
+    // 3c. Missing kid (draft-ietf-cose-sphincs-plus-11 Fig. 6 shape {1: -51})
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d28444a1013832a04466616b65591eb0")
+    si = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_PROFILE_PROTECTED, 22)
+
+    // 3d. Extra protected key / crit (2: [1])
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d2845819a30138320281010450c0b0c14a71d9af019fc7c6b93036fefba040591eb0")
+    si = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_PROFILE_PROTECTED, 23)
+
+    // 3e. Non-empty unprotected ({1: -51} => 0xa1 0x01 0x38 0x32)
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d28456a20138320450c0b0c14a71d9af019fc7c6b93036fefba101383240591eb0")
+    si = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_PROFILE_UNPROTECTED, 24)
+
+    // 3f. nil payload (0xf6)
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d28456a20138320450c0b0c14a71d9af019fc7c6b93036fefba0f6591eb0")
+    si = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_PROFILE_PAYLOAD, 25)
+
+    // 3g. kid != SHA-256(pk)[0..16]
+    copy_base_to_work(total)
+    flip_bit(&!T_WORK, cose_off + 10, 0)
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_KID_MISMATCH, 26)
+
+    // 3h. wrong pk len (31)
+    copy_base_to_work(total)
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, 31, COSE_ERR_PK_LEN, 27)
+
+    // 3i. wrong tag (tag 17 = 0xd1) & trailing byte
+    copy_base_to_work(total)
+    T_WORK[cose_off as usize] = 0xD1 as u8
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_CBOR, 28)
+
+    copy_base_to_work(total)
+    T_WORK[(cose_off + cose_len) as usize] = 0x00 as u8
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len + 1, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_CBOR, 29)
+
+    // 3j. signature length 7855 (0x59 0x1e 0xaf)
+    copy_base_to_work(total)
+    T_WORK[(cose_off + 42) as usize] = 0xAF as u8
+    check_reject_zero_slh(&T_WORK, cose_off, cose_len - 1, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_PROFILE_SIG_LEN, 30)
+
+    // 3k. size > 69632 (69633 refused with 0 SLH calls)
+    check_reject_zero_slh(&T_WORK, cose_off, COSE_MAX_OBJECT_BYTES + 1, aad_off, aad_len, pk_off, SLH_PK_BYTES, COSE_ERR_SIZE, 31)
+
+    // 3l. non-canonical inner protected map (unsorted keys {4: kid, 1: -51})
+    p_len = append_hex(&!T_WORK, 0, "217cb444f60a37b90cb7342402b318df8e959b5d0f087c33fbed5e436548181d")
+    p_len = append_hex(&!T_WORK, p_len, "6578742d6161642d6333")
+    p_len = append_hex(&!T_WORK, p_len, "d28456a20450c0b0c14a71d9af019fc7c6b93036fefb013832a040591eb0")
+    si = 0
+    while si < SLH_SIG_BYTES {
+        T_WORK[(p_len + si) as usize] = T_BUF[(cose_off + 43 + si) as usize]
+        si = si + 1
+    }
+    check_reject_zero_slh(&T_WORK, 42, p_len + SLH_SIG_BYTES - 42, 32, 10, 0, SLH_PK_BYTES, COSE_ERR_CBOR, 32)
+
+    if T_FAIL == 0 {
+        print("COSE_SIGN1_SLH_C3_SELFTEST PASS checks=")
+        print_int(T_PASS)
+        println(" signatures_created=0")
+        return 0
+    }
+    print("COSE_SIGN1_SLH_C3_SELFTEST FAIL failures=")
+    print_int(T_FAIL)
+    println("")
+    return 1
+}

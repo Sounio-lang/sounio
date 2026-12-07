@@ -1,0 +1,615 @@
+//! tools/c3_cose/cose_verify_sio.sio
+//! Pure Sounio CLI instrument for C3 COSE_Sign1 (alg -51) differential verification.
+//! Subcommands:
+//!   batch-tsv
+//!     Reads stdin:  VERIFY\t<id>\t<pk_hex>\t<aad_hex>\t<cose_hex>
+//!     Writes stdout: RESULT\t<id>\t<ACCEPT|REJECT>\t<slh_calls>\t<err_code>\t<slh_compress>
+//!   p3c-shard <p3a_valid.tsv> <p3c_tasks.tsv> <shard_idx> <num_shards> <out_shard.tsv>
+//!     Executes assigned single-bit flips (task_idx % num_shards == shard_idx)
+//!     Writes <out_shard.tsv>: <obj_id>\t<mode>\t<region>\t<byte_off>\t<bit_idx>\t<A|R>\t<slh_calls>
+//!     Writes stdout: SHARD_OK\t<shard>\t<tested>\t<accepted>\t<refused>\t<zero_slh>\t<one_slh>
+//!
+//! Uses syscall6 for all I/O with module-level BSS byte buffers and keeps all
+//! mutable scalar i64 cursors/counters in local structs (avoiding Madaros A-C2-2).
+
+use crypto::cose_sign1_slh::{
+    CoseVerifyDetail,
+    cose_reset_slh_call_count, cose_get_slh_call_count,
+    cose_sign1_slh_verify_detail,
+}
+use crypto::slh_dsa_sha2_128s::{
+    slh_reset_compress_count, slh_get_compress_count,
+}
+
+// Flat BSS byte buffers for syscall6 I/O and raw data storage (zero i64 scalar globals).
+var CLI_LINE: [u8; 524288] = [0; 524288]
+var CLI_RBUF: [u8; 65536] = [0; 65536]
+var CLI_WBUF: [u8; 65536] = [0; 65536]
+var CLI_IO_TMP: [u8; 8192] = [0; 8192]
+var CLI_PATH: [u8; 4096] = [0; 4096]
+var CLI_MSG: [u8; 4096] = [0; 4096]
+var CLI_RAW: [u8; 240000] = [0; 240000]
+var CLI_OBJ_ARENA: [u8; 18000000] = [0; 18000000]
+var CLI_OBJ_IDS: [u8; 16384] = [0; 16384] // 512 * 32 bytes
+
+struct CliIo {
+    rfd: i64,
+    rpos: i64,
+    rend: i64,
+    wfd: i64,
+    wlen: i64,
+    line_len: i64,
+    fc: i64,
+    f_start: [i64; 16],
+    f_len: [i64; 16],
+}
+
+fn cli_io_init() -> CliIo {
+    CliIo {
+        rfd: 0,
+        rpos: 0,
+        rend: 0,
+        wfd: 1,
+        wlen: 0,
+        line_len: 0,
+        fc: 0,
+        f_start: [0; 16],
+        f_len: [0; 16],
+    }
+}
+
+fn die_msg(msg: string) with IO, Mut, Panic {
+    let n = str_len(msg)
+    var i: i64 = 0
+    while i < n && i < 4000 {
+        CLI_MSG[i as usize] = str_char_at(msg, i) as u8
+        i = i + 1
+    }
+    CLI_MSG[i as usize] = 10 as u8
+    syscall6(1, 2, &!CLI_MSG, i + 1, 0, 0, 0)
+    syscall6(60, 2, 0, 0, 0, 0, 0)
+}
+
+fn set_path_str(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    if n >= 4095 { die_msg("path too long") }
+    var i: i64 = 0
+    while i < n {
+        CLI_PATH[i as usize] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    CLI_PATH[n as usize] = 0 as u8
+}
+
+fn w_flush(io: &!CliIo) with IO, Mut, Panic {
+    if (*io).wlen <= 0 { return }
+    var sent: i64 = 0
+    let total = (*io).wlen
+    while sent < total {
+        var chunk = total - sent
+        if chunk > 8192 { chunk = 8192 }
+        var i: i64 = 0
+        while i < chunk {
+            CLI_IO_TMP[i as usize] = CLI_WBUF[(sent + i) as usize]
+            i = i + 1
+        }
+        let wn = syscall6(1, (*io).wfd, &!CLI_IO_TMP, chunk, 0, 0, 0)
+        if wn > 0 {
+            sent = sent + wn
+        } else if wn != -4 {
+            die_msg("write failed")
+        }
+    }
+    (*io).wlen = 0
+}
+
+fn w_byte(io: &!CliIo, b: i64) with IO, Mut, Panic {
+    if (*io).wlen >= 65536 {
+        w_flush(io)
+    }
+    let p = (*io).wlen
+    CLI_WBUF[p as usize] = (b & 255) as u8
+    (*io).wlen = p + 1
+}
+
+fn w_str(io: &!CliIo, s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        w_byte(io, str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn w_line_slice(io: &!CliIo, off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        w_byte(io, (CLI_LINE[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn w_obj_id(io: &!CliIo, obj_idx: i64, id_len: i64) with IO, Mut, Panic {
+    let base = obj_idx * 32
+    var i: i64 = 0
+    while i < id_len {
+        w_byte(io, (CLI_OBJ_IDS[(base + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn w_dec(io: &!CliIo, v: i64) with IO, Mut, Panic, Div {
+    if v == 0 {
+        w_byte(io, 48)
+        return
+    }
+    var x = v
+    if x < 0 {
+        w_byte(io, 45)
+        x = 0 - x
+    }
+    var digs: [u8; 32] = [0; 32]
+    var k: i64 = 0
+    while x > 0 {
+        digs[k as usize] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        w_byte(io, digs[k as usize] as i64)
+    }
+}
+
+fn cli_read_line(io: &!CliIo) -> i64 with IO, Mut, Panic {
+    var len: i64 = 0
+    var saw_any: i64 = 0
+    while true {
+        if (*io).rpos >= (*io).rend {
+            let rn = syscall6(0, (*io).rfd, &!CLI_IO_TMP, 8192, 0, 0, 0)
+            if rn < 0 {
+                if rn == -4 { continue }
+                die_msg("read failed")
+            }
+            if rn == 0 {
+                (*io).line_len = len
+                return saw_any
+            }
+            var i: i64 = 0
+            while i < rn {
+                CLI_RBUF[i as usize] = CLI_IO_TMP[i as usize]
+                i = i + 1
+            }
+            (*io).rpos = 0
+            (*io).rend = rn
+        }
+        saw_any = 1
+        let p = (*io).rpos
+        let b = (CLI_RBUF[p as usize] as i64) & 255
+        (*io).rpos = p + 1
+        if b == 10 {
+            (*io).line_len = len
+            return 1
+        }
+        if b != 13 {
+            if len >= 524287 { die_msg("line overflow") }
+            CLI_LINE[len as usize] = b as u8
+            len = len + 1
+        }
+    }
+    0
+}
+
+fn split_tabs(io: &!CliIo) with Mut, Panic {
+    (*io).fc = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    let n = (*io).line_len
+    while i <= n {
+        let is_sep = if i == n { true } else { ((CLI_LINE[i as usize] as i64) & 255) == 9 }
+        if is_sep {
+            let fc = (*io).fc
+            if fc < 16 {
+                (*io).f_start[fc as usize] = start
+                (*io).f_len[fc as usize] = i - start
+                (*io).fc = fc + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn field_eq_lit(io: &CliIo, idx: i64, lit: string) -> bool with Panic {
+    if idx >= io.fc { return false }
+    let off = io.f_start[idx as usize]
+    let len = io.f_len[idx as usize]
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if ((CLI_LINE[(off + i) as usize] as i64) & 255) != str_char_at(lit, i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+fn parse_dec_field(io: &CliIo, idx: i64) -> i64 with Panic {
+    if idx >= io.fc { return -1 }
+    let off = io.f_start[idx as usize]
+    let len = io.f_len[idx as usize]
+    if len <= 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = (CLI_LINE[(off + i) as usize] as i64) & 255
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+fn parse_dec_str(s: string) -> i64 {
+    let len = str_len(s)
+    if len <= 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = str_char_at(s, i)
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+fn decode_hex_into_raw(off: i64, hex_len: i64, dst_off: i64, cap: i64) -> i64 with Mut, Panic {
+    if hex_len < 0 || (hex_len & 1) != 0 { return -1 }
+    let blen = hex_len >> 1
+    if dst_off + blen > cap { return -1 }
+    var i: i64 = 0
+    while i < blen {
+        let hi = hex_val((CLI_LINE[(off + (i << 1)) as usize] as i64) & 255)
+        let lo = hex_val((CLI_LINE[(off + (i << 1) + 1) as usize] as i64) & 255)
+        if hi < 0 || lo < 0 { return -1 }
+        CLI_RAW[(dst_off + i) as usize] = ((hi << 4) | lo) as u8
+        i = i + 1
+    }
+    blen
+}
+
+fn decode_hex_into_arena(off: i64, hex_len: i64, dst_off: i64, cap: i64) -> i64 with Mut, Panic {
+    if hex_len < 0 || (hex_len & 1) != 0 { return -1 }
+    let blen = hex_len >> 1
+    if dst_off + blen > cap { return -1 }
+    var i: i64 = 0
+    while i < blen {
+        let hi = hex_val((CLI_LINE[(off + (i << 1)) as usize] as i64) & 255)
+        let lo = hex_val((CLI_LINE[(off + (i << 1) + 1) as usize] as i64) & 255)
+        if hi < 0 || lo < 0 { return -1 }
+        CLI_OBJ_ARENA[(dst_off + i) as usize] = ((hi << 4) | lo) as u8
+        i = i + 1
+    }
+    blen
+}
+
+fn cmd_batch_tsv() -> i32 with IO, Mut, Panic, Div {
+    var io = cli_io_init()
+    io.rfd = 0
+    io.wfd = 1
+
+    while cli_read_line(&!io) != 0 {
+        if io.line_len == 0 { continue }
+        if ((CLI_LINE[0] as i64) & 255) == 35 { continue }
+        split_tabs(&!io)
+        if io.fc < 5 || !field_eq_lit(&io, 0, "VERIFY") { continue }
+
+        let pk_len = decode_hex_into_raw(io.f_start[2], io.f_len[2], 0, 240000)
+        if pk_len < 0 {
+            w_str(&!io, "RESULT\t")
+            w_line_slice(&!io, io.f_start[1], io.f_len[1])
+            w_str(&!io, "\tREJECT\t0\t99\t0\n")
+            continue
+        }
+        let aad_len = decode_hex_into_raw(io.f_start[3], io.f_len[3], pk_len, 240000)
+        if aad_len < 0 {
+            w_str(&!io, "RESULT\t")
+            w_line_slice(&!io, io.f_start[1], io.f_len[1])
+            w_str(&!io, "\tREJECT\t0\t99\t0\n")
+            continue
+        }
+        let cose_len = decode_hex_into_raw(io.f_start[4], io.f_len[4], pk_len + aad_len, 240000)
+        if cose_len < 0 {
+            w_str(&!io, "RESULT\t")
+            w_line_slice(&!io, io.f_start[1], io.f_len[1])
+            w_str(&!io, "\tREJECT\t0\t99\t0\n")
+            continue
+        }
+
+        cose_reset_slh_call_count()
+        slh_reset_compress_count()
+        let d = cose_sign1_slh_verify_detail(
+            &CLI_RAW,
+            pk_len + aad_len,
+            cose_len,
+            pk_len,
+            aad_len,
+            0,
+            pk_len,
+        )
+        let slh_calls = cose_get_slh_call_count()
+        let slh_cmp = slh_get_compress_count()
+        if d.slh_calls != slh_calls {
+            die_msg("slh_calls instrumentation mismatch")
+        }
+
+        w_str(&!io, "RESULT\t")
+        w_line_slice(&!io, io.f_start[1], io.f_len[1])
+        if d.ok {
+            w_str(&!io, "\tACCEPT\t")
+        } else {
+            w_str(&!io, "\tREJECT\t")
+        }
+        w_dec(&!io, slh_calls)
+        w_str(&!io, "\t")
+        w_dec(&!io, d.err_code)
+        w_str(&!io, "\t")
+        w_dec(&!io, slh_cmp)
+        w_byte(&!io, 10)
+    }
+
+    w_flush(&!io)
+    0
+}
+
+struct ObjTable {
+    count: i64,
+    arena_used: i64,
+    id_len: [i64; 512],
+    base_off: [i64; 512],
+    pk_len: [i64; 512],
+    aad_len: [i64; 512],
+    cose_len: [i64; 512],
+    prot_off: [i64; 512],
+    prot_len: [i64; 512],
+    pay_off: [i64; 512],
+    pay_len: [i64; 512],
+    sig_off: [i64; 512],
+    sig_len: [i64; 512],
+}
+
+fn obj_table_empty() -> ObjTable {
+    ObjTable {
+        count: 0,
+        arena_used: 0,
+        id_len: [0; 512],
+        base_off: [0; 512],
+        pk_len: [0; 512],
+        aad_len: [0; 512],
+        cose_len: [0; 512],
+        prot_off: [0; 512],
+        prot_len: [0; 512],
+        pay_off: [0; 512],
+        pay_len: [0; 512],
+        sig_off: [0; 512],
+        sig_len: [0; 512],
+    }
+}
+
+fn cmd_p3c_shard(
+    p3a_path: string,
+    tasks_path: string,
+    shard_idx: i64,
+    num_shards: i64,
+    out_path: string,
+) -> i32 with IO, Mut, Panic, Div {
+    if num_shards <= 0 || shard_idx < 0 || shard_idx >= num_shards {
+        die_msg("invalid shard args")
+    }
+
+    var objs = obj_table_empty()
+    var io = cli_io_init()
+
+    set_path_str(p3a_path)
+    let p3a_fd = syscall6(2, &!CLI_PATH, 0, 0, 0, 0, 0)
+    if p3a_fd < 0 { die_msg("cannot open p3a_valid.tsv") }
+    io.rfd = p3a_fd
+    io.rpos = 0
+    io.rend = 0
+
+    while cli_read_line(&!io) != 0 {
+        if io.line_len == 0 { continue }
+        if ((CLI_LINE[0] as i64) & 255) == 35 { continue }
+        split_tabs(&!io)
+        if io.fc < 10 { continue }
+        let idx = objs.count
+        if idx >= 512 { die_msg("too many p3a objects") }
+
+        var idl = io.f_len[0]
+        if idl > 31 { idl = 31 }
+        var j: i64 = 0
+        while j < idl {
+            CLI_OBJ_IDS[(idx * 32 + j) as usize] = CLI_LINE[(io.f_start[0] + j) as usize]
+            j = j + 1
+        }
+        objs.id_len[idx as usize] = idl
+
+        let base = objs.arena_used
+        let pkl = decode_hex_into_arena(io.f_start[1], io.f_len[1], base, 18000000)
+        if pkl < 0 { die_msg("bad pk hex") }
+        let aadl = decode_hex_into_arena(io.f_start[2], io.f_len[2], base + pkl, 18000000)
+        if aadl < 0 { die_msg("bad aad hex") }
+        let cosel = decode_hex_into_arena(io.f_start[3], io.f_len[3], base + pkl + aadl, 18000000)
+        if cosel < 0 { die_msg("bad cose hex") }
+
+        objs.base_off[idx as usize] = base
+        objs.pk_len[idx as usize] = pkl
+        objs.aad_len[idx as usize] = aadl
+        objs.cose_len[idx as usize] = cosel
+        objs.prot_off[idx as usize] = parse_dec_field(&io, 4)
+        objs.prot_len[idx as usize] = parse_dec_field(&io, 5)
+        objs.pay_off[idx as usize] = parse_dec_field(&io, 6)
+        objs.pay_len[idx as usize] = parse_dec_field(&io, 7)
+        objs.sig_off[idx as usize] = parse_dec_field(&io, 8)
+        objs.sig_len[idx as usize] = parse_dec_field(&io, 9)
+        objs.arena_used = base + pkl + aadl + cosel
+        objs.count = idx + 1
+    }
+    syscall6(3, p3a_fd, 0, 0, 0, 0, 0)
+
+    set_path_str(tasks_path)
+    let tasks_fd = syscall6(2, &!CLI_PATH, 0, 0, 0, 0, 0)
+    if tasks_fd < 0 { die_msg("cannot open p3c_tasks.tsv") }
+
+    set_path_str(out_path)
+    let out_fd = syscall6(2, &!CLI_PATH, 577, 420, 0, 0, 0)
+    if out_fd < 0 { die_msg("cannot open out_shard.tsv") }
+
+    io.rfd = tasks_fd
+    io.rpos = 0
+    io.rend = 0
+    io.wfd = out_fd
+    io.wlen = 0
+
+    var task_idx: i64 = 0
+    var tested: i64 = 0
+    var accepted: i64 = 0
+    var refused: i64 = 0
+    var zero_slh: i64 = 0
+    var one_slh: i64 = 0
+
+    while cli_read_line(&!io) != 0 {
+        if io.line_len == 0 { continue }
+        if ((CLI_LINE[0] as i64) & 255) == 35 { continue }
+        let cur = task_idx
+        task_idx = task_idx + 1
+        if (cur % num_shards) != shard_idx { continue }
+
+        split_tabs(&!io)
+        if io.fc < 6 { continue }
+        let obj_idx = parse_dec_field(&io, 0)
+        let byte_off = parse_dec_field(&io, 4)
+        let bit_idx = parse_dec_field(&io, 5)
+        if obj_idx < 0 || obj_idx >= objs.count || bit_idx < 0 || bit_idx >= 8 {
+            die_msg("invalid p3c task row")
+        }
+
+        let base = objs.base_off[obj_idx as usize]
+        let pkl = objs.pk_len[obj_idx as usize]
+        let aadl = objs.aad_len[obj_idx as usize]
+        let cosel = objs.cose_len[obj_idx as usize]
+        let aad_base = base + pkl
+        let cose_base = aad_base + aadl
+
+        var flip_pos: i64 = -1
+        if field_eq_lit(&io, 3, "protected") {
+            let plen = objs.prot_len[obj_idx as usize]
+            if byte_off < 0 || byte_off >= plen { die_msg("bad prot off") }
+            flip_pos = cose_base + objs.prot_off[obj_idx as usize] + byte_off
+        } else if field_eq_lit(&io, 3, "payload") {
+            let plen = objs.pay_len[obj_idx as usize]
+            if byte_off < 0 || byte_off >= plen { die_msg("bad pay off") }
+            flip_pos = cose_base + objs.pay_off[obj_idx as usize] + byte_off
+        } else if field_eq_lit(&io, 3, "signature") {
+            let slen = objs.sig_len[obj_idx as usize]
+            if byte_off < 0 || byte_off >= slen { die_msg("bad sig off") }
+            flip_pos = cose_base + objs.sig_off[obj_idx as usize] + byte_off
+        } else if field_eq_lit(&io, 3, "external_aad") {
+            if byte_off < 0 || byte_off >= aadl { die_msg("bad aad off") }
+            flip_pos = aad_base + byte_off
+        } else {
+            die_msg("unknown p3c region")
+        }
+
+        let mask = 1 << (bit_idx as u8)
+        let orig = (CLI_OBJ_ARENA[flip_pos as usize] as i64) & 255
+        CLI_OBJ_ARENA[flip_pos as usize] = (orig ^ mask) as u8
+
+        cose_reset_slh_call_count()
+        let d = cose_sign1_slh_verify_detail(
+            &CLI_OBJ_ARENA,
+            cose_base,
+            cosel,
+            aad_base,
+            aadl,
+            base,
+            pkl,
+        )
+        CLI_OBJ_ARENA[flip_pos as usize] = orig as u8
+        let slh_calls = cose_get_slh_call_count()
+        if d.slh_calls != slh_calls { die_msg("slh_calls mismatch in shard") }
+
+        tested = tested + 1
+        if d.ok { accepted = accepted + 1 } else { refused = refused + 1 }
+        if slh_calls == 0 { zero_slh = zero_slh + 1 } else { one_slh = one_slh + 1 }
+
+        w_obj_id(&!io, obj_idx, objs.id_len[obj_idx as usize])
+        w_byte(&!io, 9)
+        w_line_slice(&!io, io.f_start[2], io.f_len[2])
+        w_byte(&!io, 9)
+        w_line_slice(&!io, io.f_start[3], io.f_len[3])
+        w_byte(&!io, 9)
+        w_dec(&!io, byte_off)
+        w_byte(&!io, 9)
+        w_dec(&!io, bit_idx)
+        w_byte(&!io, 9)
+        if d.ok { w_byte(&!io, 65) } else { w_byte(&!io, 82) }
+        w_byte(&!io, 9)
+        w_dec(&!io, slh_calls)
+        w_byte(&!io, 10)
+    }
+
+    w_flush(&!io)
+    syscall6(3, tasks_fd, 0, 0, 0, 0, 0)
+    syscall6(3, out_fd, 0, 0, 0, 0, 0)
+
+    io.wfd = 1
+    io.wlen = 0
+    w_str(&!io, "SHARD_OK\t")
+    w_dec(&!io, shard_idx)
+    w_byte(&!io, 9)
+    w_dec(&!io, tested)
+    w_byte(&!io, 9)
+    w_dec(&!io, accepted)
+    w_byte(&!io, 9)
+    w_dec(&!io, refused)
+    w_byte(&!io, 9)
+    w_dec(&!io, zero_slh)
+    w_byte(&!io, 9)
+    w_dec(&!io, one_slh)
+    w_byte(&!io, 10)
+    w_flush(&!io)
+    0
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let argc = arg_count()
+    if argc < 1 {
+        die_msg("usage: cose_verify_sio <batch-tsv|p3c-shard>")
+        return 2
+    }
+    let cmd = get_arg(0)
+    if str_eq(cmd, "batch-tsv") {
+        return cmd_batch_tsv()
+    }
+    if str_eq(cmd, "p3c-shard") {
+        if argc != 6 {
+            die_msg("usage: cose_verify_sio p3c-shard <p3a> <tasks> <shard> <nshards> <out>")
+            return 2
+        }
+        let sidx = parse_dec_str(get_arg(3))
+        let ns = parse_dec_str(get_arg(4))
+        return cmd_p3c_shard(get_arg(1), get_arg(2), sidx, ns, get_arg(5))
+    }
+    die_msg("unknown subcommand")
+    2
+}

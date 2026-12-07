@@ -1,0 +1,422 @@
+//! stdlib/crypto/cose_sign1_slh.sio — COSE_Sign1 with alg -51 (SLH-DSA-SHA2-128s), VERIFY-ONLY
+//!
+//! Pure Sounio Layer 1 composition of:
+//!   - crypto::cbor (C1): strict RFC 8949 canonical CBOR + Sig_structure encoder
+//!   - crypto::slh_dsa_sha2_128s (C2): FIPS 205 SLH-DSA-SHA2-128s pure-mode verifier (empty ctx)
+//!   - crypto::sha256: kid = SHA-256(PK)[0..16] verification
+//!
+//! Conforms to RFC 9052 + draft-ietf-cose-sphincs-plus-11 + C3 exact profile:
+//!   - Total COSE_Sign1 object <= 69,632 bytes
+//!   - Root CBOR tag 18 (root only), array of exactly 4, strict canonical CBOR
+//!   - protected: bstr wrapping canonical map {1: -51, 4: kid} (no other keys, no crit)
+//!   - kid: bstr of 16 bytes == SHA-256(PK.seed || PK.root)[0..16]
+//!   - unprotected: empty map {} only
+//!   - payload: bstr, carried (nil/detached refused)
+//!   - signature: bstr of exactly 7,856 bytes
+//!   - SLH-DSA pure mode with empty context string (|ctx| = 0)
+//!   - Verify-only (signatures_created = 0); plain boolean/detail verdict (no epistemic type yet).
+//!
+//! Check order enforced with ZERO SLH-DSA verifier calls on any refusal prior to step 5:
+//!   1. size -> 2. canonical CBOR -> 3. profile -> 4. kid == SHA-256(pk)[0..16] -> 5. signature
+
+use crypto::cbor::{
+    CBOR_OK, CBOR_MAX_INPUT,
+    CborBytes, CborSigBuf, CborDoc,
+    cbor_decode, encode_sig_structure,
+}
+use crypto::sha256::{
+    sha256_init, sha256_update_byte, sha256_finalize,
+}
+use crypto::slh_dsa_sha2_128s::{
+    SLH_PK_BYTES, SLH_SIG_BYTES, slh_verify,
+}
+
+pub let COSE_ALG_SLH_DSA_SHA2_128S: i64 = -51
+pub let COSE_KID_BYTES: i64 = 16
+pub let COSE_PK_BYTES: i64 = 32
+pub let COSE_SIG_BYTES: i64 = 7856
+pub let COSE_MAX_OBJECT_BYTES: i64 = 69632
+
+pub let COSE_OK: i64 = 0
+pub let COSE_ERR_SIZE: i64 = 1
+pub let COSE_ERR_CBOR: i64 = 2
+pub let COSE_ERR_PROFILE_ROOT: i64 = 3
+pub let COSE_ERR_PROFILE_PROTECTED: i64 = 4
+pub let COSE_ERR_PROFILE_ALG: i64 = 5
+pub let COSE_ERR_PROFILE_KID_LEN: i64 = 6
+pub let COSE_ERR_PROFILE_UNPROTECTED: i64 = 7
+pub let COSE_ERR_PROFILE_PAYLOAD: i64 = 8
+pub let COSE_ERR_PROFILE_SIG_LEN: i64 = 9
+pub let COSE_ERR_PK_LEN: i64 = 10
+pub let COSE_ERR_KID_MISMATCH: i64 = 11
+pub let COSE_ERR_SIG_VERIFY: i64 = 12
+
+pub struct CoseVerifyDetail {
+    pub ok: bool,
+    pub err_code: i64,
+    pub slh_calls: i64,
+}
+
+// Instrumentation counter for SLH-DSA verifier calls.
+// WORKAROUND (Madaros defect A-C2-2: positive i64 stored in a module global
+// trips the region store barrier as a false handle id): store the counter
+// negated (0, -1, -2, ...) so the unsigned 64-bit word stays above
+// RuntimeContext.heap_cursor, and read via 0 - COSE_SLH_CALLS_NEG.
+var COSE_SLH_CALLS_NEG: i64 = 0
+
+pub fn cose_reset_slh_call_count() with Mut {
+    COSE_SLH_CALLS_NEG = 0
+}
+
+pub fn cose_get_slh_call_count() -> i64 {
+    0 - COSE_SLH_CALLS_NEG
+}
+
+// ============================================================================
+// MODULE-LEVEL BSS WORKSPACES (avoids stack overflow and #637 / #2820)
+// ============================================================================
+
+var COSE_WS_IN: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var COSE_WS_PROT: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var COSE_WS_AAD: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var COSE_WS_PAY: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var COSE_WS_SIG_BUF: CborSigBuf = CborSigBuf { data: [0; 210000], len: 0 }
+var COSE_WS_DOC: CborDoc = CborDoc { node_count: 0, blob_len: 0, err_code: 0, err_pos: 0 }
+var COSE_WS_INNER_DOC: CborDoc = CborDoc { node_count: 0, blob_len: 0, err_code: 0, err_pos: 0 }
+// Arena holding pk (32 B) || signature (7856 B) || Sig_structure (<= ~131,420 B).
+var COSE_SLH_ARENA: [u8; 220000] = [0; 220000]
+
+struct CoseHead {
+    ok: bool,
+    major: i64,
+    hi32: i64,
+    lo32: i64,
+    next_pos: i64,
+}
+
+fn cose_span_valid(buf_len: i64, off: i64, len: i64) -> bool {
+    if off < 0 || len < 0 { return false }
+    if off > buf_len { return false }
+    if len > buf_len - off { return false }
+    return true
+}
+
+fn cose_read_u8(src: &CborBytes, pos: i64) -> i64 with Panic {
+    (src.data[pos as usize] as i64) & 255
+}
+
+fn cose_read_be16(src: &CborBytes, pos: i64) -> i64 with Panic {
+    let b0 = cose_read_u8(src, pos)
+    let b1 = cose_read_u8(src, pos + 1)
+    (b0 << 8) | b1
+}
+
+fn cose_read_be32(src: &CborBytes, pos: i64) -> i64 with Panic {
+    let b0 = cose_read_u8(src, pos)
+    let b1 = cose_read_u8(src, pos + 1)
+    let b2 = cose_read_u8(src, pos + 2)
+    let b3 = cose_read_u8(src, pos + 3)
+    ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & 0xFFFFFFFF
+}
+
+// Read a canonical CBOR item head from a CborBytes buffer already validated by cbor_decode.
+fn cose_read_head(src: &CborBytes, pos: i64) -> CoseHead with Panic {
+    let n = src.len
+    if pos < 0 || pos >= n {
+        return CoseHead { ok: false, major: 0, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    let initial = cose_read_u8(src, pos)
+    let major = (initial >> 5) & 7
+    let ai = initial & 31
+    if ai >= 28 {
+        return CoseHead { ok: false, major: major, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    if major == 7 {
+        if ai == 20 || ai == 21 || ai == 22 {
+            return CoseHead { ok: true, major: 7, hi32: 0, lo32: ai, next_pos: pos + 1 }
+        }
+        return CoseHead { ok: false, major: 7, hi32: 0, lo32: ai, next_pos: pos }
+    }
+    if ai < 24 {
+        return CoseHead { ok: true, major: major, hi32: 0, lo32: ai, next_pos: pos + 1 }
+    }
+    if ai == 24 {
+        if pos + 2 > n {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cose_read_u8(src, pos + 1)
+        if v < 24 {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CoseHead { ok: true, major: major, hi32: 0, lo32: v, next_pos: pos + 2 }
+    }
+    if ai == 25 {
+        if pos + 3 > n {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cose_read_be16(src, pos + 1)
+        if v <= 255 {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CoseHead { ok: true, major: major, hi32: 0, lo32: v, next_pos: pos + 3 }
+    }
+    if ai == 26 {
+        if pos + 5 > n {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: 0, next_pos: pos }
+        }
+        let v = cose_read_be32(src, pos + 1)
+        if v <= 65535 {
+            return CoseHead { ok: false, major: major, hi32: 0, lo32: v, next_pos: pos }
+        }
+        return CoseHead { ok: true, major: major, hi32: 0, lo32: v, next_pos: pos + 5 }
+    }
+    if pos + 9 > n {
+        return CoseHead { ok: false, major: major, hi32: 0, lo32: 0, next_pos: pos }
+    }
+    let hi = cose_read_be32(src, pos + 1)
+    let lo = cose_read_be32(src, pos + 5)
+    if hi == 0 {
+        return CoseHead { ok: false, major: major, hi32: hi, lo32: lo, next_pos: pos }
+    }
+    return CoseHead { ok: true, major: major, hi32: hi, lo32: lo, next_pos: pos + 9 }
+}
+
+fn cose_fail(code: i64) -> CoseVerifyDetail {
+    CoseVerifyDetail { ok: false, err_code: code, slh_calls: 0 }
+}
+
+// Verify a COSE_Sign1 object against external_aad and a 32-byte SLH-DSA-SHA2-128s public key.
+// Plain boolean/detail verdict; verify-only (signatures_created = 0).
+pub fn cose_sign1_slh_verify_detail(
+    buf: &[u8],
+    cose_off: i64,
+    cose_len: i64,
+    aad_off: i64,
+    aad_len: i64,
+    pk_off: i64,
+    pk_len: i64,
+) -> CoseVerifyDetail with Mut, Panic, Div {
+    let buf_len = buf.len() as i64
+    if !cose_span_valid(buf_len, cose_off, cose_len) { return cose_fail(COSE_ERR_SIZE) }
+    if !cose_span_valid(buf_len, aad_off, aad_len) { return cose_fail(COSE_ERR_SIZE) }
+    if !cose_span_valid(buf_len, pk_off, pk_len) { return cose_fail(COSE_ERR_SIZE) }
+
+    // 1. Size check
+    if cose_len > COSE_MAX_OBJECT_BYTES || aad_len > CBOR_MAX_INPUT {
+        return cose_fail(COSE_ERR_SIZE)
+    }
+
+    // 2. Canonical CBOR check (outer)
+    var i: i64 = 0
+    while i < cose_len {
+        COSE_WS_IN.data[i as usize] = buf[(cose_off + i) as usize]
+        i = i + 1
+    }
+    COSE_WS_IN.len = cose_len
+    let outer_rc = cbor_decode(&!COSE_WS_DOC, &COSE_WS_IN)
+    if outer_rc != CBOR_OK {
+        return cose_fail(COSE_ERR_CBOR)
+    }
+
+    // 3. Exact profile check
+    var pos: i64 = 0
+
+    // Root CBOR tag 18
+    let h_tag = cose_read_head(&COSE_WS_IN, pos)
+    if !h_tag.ok || h_tag.major != 6 || h_tag.hi32 != 0 || h_tag.lo32 != 18 {
+        return cose_fail(COSE_ERR_PROFILE_ROOT)
+    }
+    pos = h_tag.next_pos
+
+    // Array of exactly 4
+    let h_arr = cose_read_head(&COSE_WS_IN, pos)
+    if !h_arr.ok || h_arr.major != 4 || h_arr.hi32 != 0 || h_arr.lo32 != 4 {
+        return cose_fail(COSE_ERR_PROFILE_ROOT)
+    }
+    pos = h_arr.next_pos
+
+    // Element 0: protected bstr wrapping canonical map {1: -51, 4: kid}
+    let h_prot = cose_read_head(&COSE_WS_IN, pos)
+    if !h_prot.ok || h_prot.major != 2 || h_prot.hi32 != 0 {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+    let prot_off = h_prot.next_pos
+    let prot_len = h_prot.lo32
+    if prot_len <= 0 || prot_len > cose_len - prot_off {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+    pos = prot_off + prot_len
+
+    i = 0
+    while i < prot_len {
+        COSE_WS_PROT.data[i as usize] = COSE_WS_IN.data[(prot_off + i) as usize]
+        i = i + 1
+    }
+    COSE_WS_PROT.len = prot_len
+    let inner_rc = cbor_decode(&!COSE_WS_INNER_DOC, &COSE_WS_PROT)
+    if inner_rc != CBOR_OK {
+        return cose_fail(COSE_ERR_CBOR)
+    }
+
+    var p: i64 = 0
+    let h_pmap = cose_read_head(&COSE_WS_PROT, p)
+    if !h_pmap.ok || h_pmap.major != 5 || h_pmap.hi32 != 0 || h_pmap.lo32 != 2 {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+    p = h_pmap.next_pos
+
+    // Key 0 must be uint(1) (alg); note crit(2) or any other key is refused.
+    let h_k0 = cose_read_head(&COSE_WS_PROT, p)
+    if !h_k0.ok || h_k0.major != 0 || h_k0.hi32 != 0 || h_k0.lo32 != 1 {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+    p = h_k0.next_pos
+
+    // Value 0 must be nint(50) == -51 (SLH-DSA-SHA2-128s)
+    let h_v0 = cose_read_head(&COSE_WS_PROT, p)
+    if !h_v0.ok || h_v0.major != 1 || h_v0.hi32 != 0 || h_v0.lo32 != 50 {
+        return cose_fail(COSE_ERR_PROFILE_ALG)
+    }
+    p = h_v0.next_pos
+
+    // Key 1 must be uint(4) (kid)
+    let h_k1 = cose_read_head(&COSE_WS_PROT, p)
+    if !h_k1.ok || h_k1.major != 0 || h_k1.hi32 != 0 || h_k1.lo32 != 4 {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+    p = h_k1.next_pos
+
+    // Value 1 must be bstr of 16 bytes
+    let h_v1 = cose_read_head(&COSE_WS_PROT, p)
+    if !h_v1.ok || h_v1.major != 2 || h_v1.hi32 != 0 || h_v1.lo32 != COSE_KID_BYTES {
+        return cose_fail(COSE_ERR_PROFILE_KID_LEN)
+    }
+    let kid_off = h_v1.next_pos
+    if kid_off + COSE_KID_BYTES != prot_len {
+        return cose_fail(COSE_ERR_PROFILE_PROTECTED)
+    }
+
+    // Element 1: unprotected empty map {} only
+    let h_unprot = cose_read_head(&COSE_WS_IN, pos)
+    if !h_unprot.ok || h_unprot.major != 5 || h_unprot.hi32 != 0 || h_unprot.lo32 != 0 {
+        return cose_fail(COSE_ERR_PROFILE_UNPROTECTED)
+    }
+    pos = h_unprot.next_pos
+
+    // Element 2: carried payload bstr (nil/detached refused)
+    let h_pay = cose_read_head(&COSE_WS_IN, pos)
+    if !h_pay.ok || h_pay.major != 2 || h_pay.hi32 != 0 {
+        return cose_fail(COSE_ERR_PROFILE_PAYLOAD)
+    }
+    let pay_off = h_pay.next_pos
+    let pay_len = h_pay.lo32
+    if pay_len < 0 || pay_len > cose_len - pay_off {
+        return cose_fail(COSE_ERR_PROFILE_PAYLOAD)
+    }
+    pos = pay_off + pay_len
+
+    // Element 3: signature bstr of exactly 7,856 bytes
+    let h_sig = cose_read_head(&COSE_WS_IN, pos)
+    if !h_sig.ok || h_sig.major != 2 || h_sig.hi32 != 0 || h_sig.lo32 != COSE_SIG_BYTES {
+        return cose_fail(COSE_ERR_PROFILE_SIG_LEN)
+    }
+    let sig_off = h_sig.next_pos
+    if sig_off + COSE_SIG_BYTES != cose_len {
+        return cose_fail(COSE_ERR_PROFILE_SIG_LEN)
+    }
+
+    // 4. Public key length & kid == SHA-256(pk)[0..16]
+    if pk_len != SLH_PK_BYTES {
+        return cose_fail(COSE_ERR_PK_LEN)
+    }
+    var st = sha256_init()
+    i = 0
+    while i < SLH_PK_BYTES {
+        let b = (buf[(pk_off + i) as usize] as i64) & 255
+        sha256_update_byte(&!st, b)
+        i = i + 1
+    }
+    let pk_digest = sha256_finalize(st)
+    var kid_diff: i64 = 0
+    i = 0
+    while i < COSE_KID_BYTES {
+        let got_k = (COSE_WS_PROT.data[(kid_off + i) as usize] as i64) & 255
+        let want_k = (pk_digest.bytes[i as usize] as i64) & 255
+        kid_diff = kid_diff | (got_k ^ want_k)
+        i = i + 1
+    }
+    if kid_diff != 0 {
+        return cose_fail(COSE_ERR_KID_MISMATCH)
+    }
+
+    // 5. Sig_structure via C1 encoder + SLH-DSA-SHA2-128s pure mode (empty ctx) via C2
+    i = 0
+    while i < aad_len {
+        COSE_WS_AAD.data[i as usize] = buf[(aad_off + i) as usize]
+        i = i + 1
+    }
+    COSE_WS_AAD.len = aad_len
+
+    i = 0
+    while i < pay_len {
+        COSE_WS_PAY.data[i as usize] = COSE_WS_IN.data[(pay_off + i) as usize]
+        i = i + 1
+    }
+    COSE_WS_PAY.len = pay_len
+
+    let ssrc = encode_sig_structure(&COSE_WS_PROT, &COSE_WS_AAD, &COSE_WS_PAY, &!COSE_WS_SIG_BUF)
+    if ssrc != CBOR_OK {
+        return cose_fail(COSE_ERR_SIZE)
+    }
+    let sig_msg_len = COSE_WS_SIG_BUF.len
+    if 7888 + sig_msg_len > 220000 {
+        return cose_fail(COSE_ERR_SIZE)
+    }
+
+    // Layout in COSE_SLH_ARENA: [0..32)=pk, [32..7888)=sig, [7888..7888+sig_msg_len)=Sig_structure
+    i = 0
+    while i < SLH_PK_BYTES {
+        COSE_SLH_ARENA[i as usize] = buf[(pk_off + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < SLH_SIG_BYTES {
+        COSE_SLH_ARENA[(32 + i) as usize] = COSE_WS_IN.data[(sig_off + i) as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < sig_msg_len {
+        COSE_SLH_ARENA[(7888 + i) as usize] = COSE_WS_SIG_BUF.data[i as usize]
+        i = i + 1
+    }
+
+    COSE_SLH_CALLS_NEG = COSE_SLH_CALLS_NEG - 1
+    let verified = slh_verify(
+        &COSE_SLH_ARENA,
+        7888,
+        sig_msg_len,
+        32,
+        SLH_SIG_BYTES,
+        0,
+        0,
+        0,
+        SLH_PK_BYTES,
+    )
+    if verified {
+        return CoseVerifyDetail { ok: true, err_code: COSE_OK, slh_calls: 1 }
+    }
+    return CoseVerifyDetail { ok: false, err_code: COSE_ERR_SIG_VERIFY, slh_calls: 1 }
+}
+
+pub fn cose_sign1_slh_verify(
+    buf: &[u8],
+    cose_off: i64,
+    cose_len: i64,
+    aad_off: i64,
+    aad_len: i64,
+    pk_off: i64,
+    pk_len: i64,
+) -> bool with Mut, Panic, Div {
+    let d = cose_sign1_slh_verify_detail(buf, cose_off, cose_len, aad_off, aad_len, pk_off, pk_len)
+    return d.ok
+}

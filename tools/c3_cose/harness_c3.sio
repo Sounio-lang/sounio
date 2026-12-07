@@ -1,0 +1,2750 @@
+//! tools/c3_cose/harness_c3.sio
+//! Pure Sounio C3 corpus stager, syscall6 process runner, and differential evaluator.
+//! Spawns openssl359, cose_c3_twin, and cose_verify_sio via Linux x86-64 syscall6
+//! (pipe2 + fork + execve + poll + wait4) with zero Python and zero Perl.
+//!
+//! Usage:
+//!   harness_c3 <run-all|smoke> <out_dir> <sio_verify_bin> <cpp_twin_bin> <openssl359_bin> <num_workers>
+//!
+//! Avoids positive module-global i64s (Madaros A-C2-2): all mutable scalar state
+//! lives in stack-local HarnessState, and all syscall6 buffers are module BSS [u8; N].
+
+use crypto::cbor::{
+    CBOR_OK, CborBytes, CborSigBuf, encode_sig_structure,
+}
+use crypto::sha256::{
+    sha256_init, sha256_update_byte, sha256_finalize,
+}
+
+// ============================================================================
+// MODULE-LEVEL BSS BYTE BUFFERS (for syscall6 & large workspaces)
+// ============================================================================
+
+var IN_PIPE: [u8; 8] = [0; 8]
+var OUT_PIPE: [u8; 8] = [0; 8]
+var ERR_PIPE: [u8; 8] = [0; 8]
+var POLL_FDS: [u8; 16] = [0; 16]
+var WAIT_BYTES: [u8; 8] = [0; 8]
+var RUSAGE_BUF: [u8; 144] = [0; 144]
+var TS_BUF: [u8; 16] = [0; 16]
+var SIGACT_IGN: [u8; 32] = [0; 32]
+var SIGACT_DFL: [u8; 32] = [0; 32]
+
+var ENV_RAW: [u8; 65536] = [0; 65536]
+var ENVP_BYTES: [u8; 4096] = [0; 4096]
+var EXEC_PATH: [u8; 4096] = [0; 4096]
+var ARG_SLOTS: [u8; 8192] = [0; 8192] // 16 slots * 512 bytes
+var ARGV_BYTES: [u8; 136] = [0; 136]  // 17 * 8 bytes
+
+var IO_TMP: [u8; 8192] = [0; 8192]
+var ERR_BYTES: [u8; 8] = [0; 8]
+var PATH_A: [u8; 4096] = [0; 4096]
+var PATH_B: [u8; 4096] = [0; 4096]
+var MSG_BUF: [u8; 4096] = [0; 4096]
+
+var CHILD_STDIN: [u8; 2097152] = [0; 2097152]
+var CHILD_STDOUT: [u8; 2097152] = [0; 2097152]
+
+var RBUF_A: [u8; 65536] = [0; 65536]
+var RBUF_B: [u8; 65536] = [0; 65536]
+var LINE_A: [u8; 524288] = [0; 524288]
+var LINE_B: [u8; 524288] = [0; 524288]
+var WBUF_A: [u8; 65536] = [0; 65536]
+var WBUF_B: [u8; 65536] = [0; 65536]
+var WBUF_C: [u8; 65536] = [0; 65536]
+
+// Key material (up to 16 keys): 32B pk, 16B kid, 22B canonical protected
+var KEY_PKS: [u8; 512] = [0; 512]
+var KEY_KIDS: [u8; 256] = [0; 256]
+var KEY_PROTS: [u8; 352] = [0; 352]
+
+// C1 Sig_structure scratch buffers
+var WS_PROT: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var WS_AAD: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var WS_PAY: CborBytes = CborBytes { data: [0; 70000], len: 0 }
+var WS_SIG_BUF: CborSigBuf = CborSigBuf { data: [0; 210000], len: 0 }
+
+var FILE_RAW: [u8; 80000] = [0; 80000]
+var MUT_BUF: [u8; 80000] = [0; 80000]
+var BASE_PK: [u8; 32] = [0; 32]
+var BASE_AAD: [u8; 4096] = [0; 4096]
+var BASE_PAY: [u8; 4096] = [0; 4096]
+var BASE_SIG: [u8; 7856] = [0; 7856]
+var BASE_COSE: [u8; 80000] = [0; 80000]
+var SHA_DIG: [u8; 32] = [0; 32]
+
+// Active child PIDs for parallel spawning (32 slots * 8 bytes)
+var ACTIVE_PIDS: [u8; 256] = [0; 256]
+
+// ============================================================================
+// STACK-LOCAL STATE STRUCT
+// ============================================================================
+
+struct HarnessState {
+    is_smoke: i64,
+    num_keys: i64,
+    num_valid: i64,
+    num_workers: i64,
+    rng: i64,
+    start_ms: i64,
+    max_rss_kb: i64,
+
+    // Child execution status
+    child_stdin_len: i64,
+    child_stdout_len: i64,
+    child_status: i64,
+    child_timed_out: i64,
+    child_overflow: i64,
+
+    // Readers A and B
+    rfd_a: i64,
+    rpos_a: i64,
+    rend_a: i64,
+    line_a_len: i64,
+    rfd_b: i64,
+    rpos_b: i64,
+    rend_b: i64,
+    line_b_len: i64,
+
+    // Writers A, B, C (C = anomalies.tsv)
+    wfd_a: i64,
+    wlen_a: i64,
+    wfd_b: i64,
+    wlen_b: i64,
+    wfd_c: i64,
+    wlen_c: i64,
+
+    // Field split slices for LINE_A and LINE_B
+    fa_cnt: i64,
+    fa_off: [i64; 16],
+    fa_len: [i64; 16],
+    fb_cnt: i64,
+    fb_off: [i64; 16],
+    fb_len: [i64; 16],
+
+    // Base P3b sample lengths
+    base_aad_len: i64,
+    base_pay_len: i64,
+    base_cose_len: i64,
+
+    // Counts & Verdicts
+    p3a_total: i64,
+    p3a_sio_accept: i64,
+    p3a_twin_accept: i64,
+    p3a_oss_verify: i64,
+
+    p3b_total: i64,
+    p3b_sio_reject_zero: i64,
+    p3b_twin_reject_zero: i64,
+    p3b_nonzero_slh: i64,
+
+    p3c_total: i64,
+    p3c_exh_objects: i64,
+    p3c_rand_objects: i64,
+    p3c_sio_reject: i64,
+    p3c_twin_reject: i64,
+    p3c_prot_total: i64,
+    p3c_pay_total: i64,
+    p3c_aad_total: i64,
+    p3c_sig_total: i64,
+
+    p3d_69632_ok: i64,
+    p3d_69633_refused_zero: i64,
+
+    p3e_c1_match: i64,
+    p3e_c2_match: i64,
+    signatures_created: i64,
+    anomalies: i64,
+}
+
+fn state_init(is_smoke: i64, num_workers: i64) -> HarnessState {
+    HarnessState {
+        is_smoke: is_smoke,
+        num_keys: if is_smoke != 0 { 2 } else { 16 },
+        num_valid: if is_smoke != 0 { 4 } else { 216 },
+        num_workers: num_workers,
+        rng: 0x20261207C3A67001,
+        start_ms: 0,
+        max_rss_kb: 0,
+        child_stdin_len: 0,
+        child_stdout_len: 0,
+        child_status: -1,
+        child_timed_out: 0,
+        child_overflow: 0,
+        rfd_a: -1, rpos_a: 0, rend_a: 0, line_a_len: 0,
+        rfd_b: -1, rpos_b: 0, rend_b: 0, line_b_len: 0,
+        wfd_a: -1, wlen_a: 0,
+        wfd_b: -1, wlen_b: 0,
+        wfd_c: -1, wlen_c: 0,
+        fa_cnt: 0, fa_off: [0; 16], fa_len: [0; 16],
+        fb_cnt: 0, fb_off: [0; 16], fb_len: [0; 16],
+        base_aad_len: 0, base_pay_len: 0, base_cose_len: 0,
+        p3a_total: 0, p3a_sio_accept: 0, p3a_twin_accept: 0, p3a_oss_verify: 0,
+        p3b_total: 0, p3b_sio_reject_zero: 0, p3b_twin_reject_zero: 0, p3b_nonzero_slh: 0,
+        p3c_total: 0, p3c_exh_objects: 0, p3c_rand_objects: 0,
+        p3c_sio_reject: 0, p3c_twin_reject: 0,
+        p3c_prot_total: 0, p3c_pay_total: 0, p3c_aad_total: 0, p3c_sig_total: 0,
+        p3d_69632_ok: 0, p3d_69633_refused_zero: 0,
+        p3e_c1_match: 0, p3e_c2_match: 0,
+        signatures_created: 0,
+        anomalies: 0,
+    }
+}
+
+// ============================================================================
+// LOW-LEVEL HELPERS (memory, hex, PRNG, time, rusage, paths)
+// ============================================================================
+
+fn die_err(msg: string) with IO, Mut, Panic {
+    let n = str_len(msg)
+    var i: i64 = 0
+    while i < n && i < 4000 {
+        MSG_BUF[i as usize] = str_char_at(msg, i) as u8
+        i = i + 1
+    }
+    MSG_BUF[i as usize] = 10 as u8
+    syscall6(1, 2, &!MSG_BUF, i + 1, 0, 0, 0)
+    syscall6(60, 1, 0, 0, 0, 0, 0)
+}
+
+fn put_le64_slot(kind: i64, off: i64, val: i64) with Mut, Panic {
+    var k: i64 = 0
+    while k < 8 {
+        let b = ((val >> ((k * 8) as u8)) & 255) as u8
+        if kind == 0 { ENVP_BYTES[(off + k) as usize] = b }
+        else if kind == 1 { ARGV_BYTES[(off + k) as usize] = b }
+        else if kind == 2 { TS_BUF[(off + k) as usize] = b }
+        else if kind == 3 { SIGACT_IGN[(off + k) as usize] = b }
+        else { SIGACT_DFL[(off + k) as usize] = b }
+        k = k + 1
+    }
+}
+
+fn get_le64(buf: &[u8], off: i64) -> i64 with Panic {
+    var v: i64 = 0
+    var k: i64 = 7
+    while k >= 0 {
+        v = (v << 8) | ((buf[(off + k) as usize] as i64) & 255)
+        k = k - 1
+    }
+    v
+}
+
+fn get_le32(buf: &[u8], off: i64) -> i64 with Panic {
+    ((buf[off as usize] as i64) & 255)
+    | (((buf[(off + 1) as usize] as i64) & 255) << 8)
+    | (((buf[(off + 2) as usize] as i64) & 255) << 16)
+    | (((buf[(off + 3) as usize] as i64) & 255) << 24)
+}
+
+fn sm64_next(hs: &!HarnessState) -> i64 with Mut {
+    (*hs).rng = wrapping_add((*hs).rng, -7046029254386353131)
+    var z = (*hs).rng
+    z = wrapping_mul(z ^ ((z >> 30) & 0x3FFFFFFFF), -4658895280553007687)
+    z = wrapping_mul(z ^ ((z >> 27) & 0x1FFFFFFFFF), -7723592293110705685)
+    z ^ ((z >> 31) & 0x1FFFFFFFF)
+}
+
+fn sm64_byte(hs: &!HarnessState) -> i64 with Mut {
+    (sm64_next(hs) >> 16) & 255
+}
+
+fn sm64_range(hs: &!HarnessState, bound: i64) -> i64 with Mut, Div {
+    let v = (sm64_next(hs) >> 8) & 0x7FFFFFFF
+    v % bound
+}
+
+fn hex_ch(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    87 + d
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+fn now_ms() -> i64 with IO, Mut, Panic, Div {
+    syscall6(228, 1, &!TS_BUF, 0, 0, 0, 0)
+    let sec = get_le64(&TS_BUF, 0)
+    let nsec = get_le64(&TS_BUF, 8)
+    sec * 1000 + (nsec / 1000000)
+}
+
+fn update_max_rss(hs: &!HarnessState) with Mut, Panic {
+    let rss = get_le64(&RUSAGE_BUF, 32)
+    if rss > (*hs).max_rss_kb {
+        (*hs).max_rss_kb = rss
+    }
+}
+
+fn sample_process_rusage(hs: &!HarnessState) with IO, Mut, Panic {
+    if syscall6(98, 0, &!RUSAGE_BUF, 0, 0, 0, 0) == 0 {
+        update_max_rss(hs)
+    }
+    if syscall6(98, -1, &!RUSAGE_BUF, 0, 0, 0, 0) == 0 {
+        update_max_rss(hs)
+    }
+}
+
+fn set_path_str(buf: &![u8; 4096], s: string) with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n && i < 4095 {
+        (*buf)[i as usize] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    (*buf)[i as usize] = 0 as u8
+}
+
+fn set_path_join(buf: &![u8; 4096], a: string, b: string) with Mut, Panic {
+    let al = str_len(a)
+    let bl = str_len(b)
+    var pos: i64 = 0
+    var i: i64 = 0
+    while i < al && pos < 4090 {
+        (*buf)[pos as usize] = str_char_at(a, i) as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    (*buf)[pos as usize] = 47 as u8
+    pos = pos + 1
+    i = 0
+    while i < bl && pos < 4095 {
+        (*buf)[pos as usize] = str_char_at(b, i) as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    (*buf)[pos as usize] = 0 as u8
+}
+
+fn set_path_join_num(buf: &![u8; 4096], dir: string, pfx: string, num: i64, sfx: string) with Mut, Panic, Div {
+    let dl = str_len(dir)
+    var pos: i64 = 0
+    var i: i64 = 0
+    while i < dl && pos < 3900 {
+        (*buf)[pos as usize] = str_char_at(dir, i) as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    (*buf)[pos as usize] = 47 as u8
+    pos = pos + 1
+    i = 0
+    let pl = str_len(pfx)
+    while i < pl && pos < 3950 {
+        (*buf)[pos as usize] = str_char_at(pfx, i) as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    if num == 0 {
+        (*buf)[pos as usize] = 48 as u8
+        pos = pos + 1
+    } else {
+        var x = num
+        var digs: [u8; 24] = [0; 24]
+        var k: i64 = 0
+        while x > 0 {
+            digs[k as usize] = (48 + (x % 10)) as u8
+            x = x / 10
+            k = k + 1
+        }
+        while k > 0 {
+            k = k - 1
+            (*buf)[pos as usize] = digs[k as usize]
+            pos = pos + 1
+        }
+    }
+    i = 0
+    let sl = str_len(sfx)
+    while i < sl && pos < 4095 {
+        (*buf)[pos as usize] = str_char_at(sfx, i) as u8
+        pos = pos + 1
+        i = i + 1
+    }
+    (*buf)[pos as usize] = 0 as u8
+}
+
+fn mkdir_p(dir: string, sub: string) with IO, Mut, Panic {
+    if str_len(sub) == 0 {
+        set_path_str(&!PATH_A, dir)
+    } else {
+        set_path_join(&!PATH_A, dir, sub)
+    }
+    syscall6(83, &!PATH_A, 493, 0, 0, 0, 0)
+}
+
+// ============================================================================
+// BUFFERED FILE WRITERS (slots 0=A, 1=B, 2=C) & READERS (slots 0=A, 1=B)
+// ============================================================================
+
+fn write_all_fd(fd: i64, slot: i64, len: i64) with IO, Mut, Panic {
+    if len <= 0 { return }
+    var sent: i64 = 0
+    while sent < len {
+        var chunk = len - sent
+        if chunk > 8192 { chunk = 8192 }
+        var i: i64 = 0
+        if slot == 0 {
+            while i < chunk { IO_TMP[i as usize] = WBUF_A[(sent + i) as usize]; i = i + 1 }
+        } else if slot == 1 {
+            while i < chunk { IO_TMP[i as usize] = WBUF_B[(sent + i) as usize]; i = i + 1 }
+        } else {
+            while i < chunk { IO_TMP[i as usize] = WBUF_C[(sent + i) as usize]; i = i + 1 }
+        }
+        let wn = syscall6(1, fd, &!IO_TMP, chunk, 0, 0, 0)
+        if wn > 0 { sent = sent + wn }
+        else if wn != -4 { die_err("write_all_fd failed") }
+    }
+}
+
+fn w_flush(hs: &!HarnessState, slot: i64) with IO, Mut, Panic {
+    if slot == 0 {
+        if (*hs).wlen_a > 0 { write_all_fd((*hs).wfd_a, 0, (*hs).wlen_a); (*hs).wlen_a = 0 }
+    } else if slot == 1 {
+        if (*hs).wlen_b > 0 { write_all_fd((*hs).wfd_b, 1, (*hs).wlen_b); (*hs).wlen_b = 0 }
+    } else {
+        if (*hs).wlen_c > 0 { write_all_fd((*hs).wfd_c, 2, (*hs).wlen_c); (*hs).wlen_c = 0 }
+    }
+}
+
+fn w_byte(hs: &!HarnessState, slot: i64, b: i64) with IO, Mut, Panic {
+    if slot == 0 {
+        if (*hs).wlen_a >= 65536 { w_flush(hs, 0) }
+        WBUF_A[(*hs).wlen_a as usize] = (b & 255) as u8
+        (*hs).wlen_a = (*hs).wlen_a + 1
+    } else if slot == 1 {
+        if (*hs).wlen_b >= 65536 { w_flush(hs, 1) }
+        WBUF_B[(*hs).wlen_b as usize] = (b & 255) as u8
+        (*hs).wlen_b = (*hs).wlen_b + 1
+    } else {
+        if (*hs).wlen_c >= 65536 { w_flush(hs, 2) }
+        WBUF_C[(*hs).wlen_c as usize] = (b & 255) as u8
+        (*hs).wlen_c = (*hs).wlen_c + 1
+    }
+}
+
+fn w_str(hs: &!HarnessState, slot: i64, s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        w_byte(hs, slot, str_char_at(s, i))
+        i = i + 1
+    }
+}
+
+fn w_dec(hs: &!HarnessState, slot: i64, v: i64) with IO, Mut, Panic, Div {
+    if v == 0 { w_byte(hs, slot, 48); return }
+    var x = v
+    if x < 0 { w_byte(hs, slot, 45); x = 0 - x }
+    var digs: [u8; 32] = [0; 32]
+    var k: i64 = 0
+    while x > 0 {
+        digs[k as usize] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 {
+        k = k - 1
+        w_byte(hs, slot, digs[k as usize] as i64)
+    }
+}
+
+fn w_hex_slice(hs: &!HarnessState, slot: i64, buf: &[u8], off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        let b = (buf[(off + i) as usize] as i64) & 255
+        w_byte(hs, slot, hex_ch((b >> 4) & 15))
+        w_byte(hs, slot, hex_ch(b & 15))
+        i = i + 1
+    }
+}
+
+fn w_line_a_slice(hs: &!HarnessState, slot: i64, off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        w_byte(hs, slot, (LINE_A[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn w_line_b_slice(hs: &!HarnessState, slot: i64, off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        w_byte(hs, slot, (LINE_B[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn open_write_path_a(hs: &!HarnessState, slot: i64) with IO, Mut, Panic {
+    let fd = syscall6(2, &!PATH_A, 577, 420, 0, 0, 0)
+    if fd < 0 { die_err("open write failed") }
+    if slot == 0 { (*hs).wfd_a = fd; (*hs).wlen_a = 0 }
+    else if slot == 1 { (*hs).wfd_b = fd; (*hs).wlen_b = 0 }
+    else { (*hs).wfd_c = fd; (*hs).wlen_c = 0 }
+}
+
+fn close_write_slot(hs: &!HarnessState, slot: i64) with IO, Mut, Panic {
+    w_flush(hs, slot)
+    if slot == 0 && (*hs).wfd_a >= 0 { syscall6(3, (*hs).wfd_a, 0, 0, 0, 0, 0); (*hs).wfd_a = -1 }
+    if slot == 1 && (*hs).wfd_b >= 0 { syscall6(3, (*hs).wfd_b, 0, 0, 0, 0, 0); (*hs).wfd_b = -1 }
+    if slot == 2 && (*hs).wfd_c >= 0 { syscall6(3, (*hs).wfd_c, 0, 0, 0, 0, 0); (*hs).wfd_c = -1 }
+}
+
+fn open_read_path_a(hs: &!HarnessState, slot: i64) with IO, Mut, Panic {
+    let fd = syscall6(2, &!PATH_A, 0, 0, 0, 0, 0)
+    if fd < 0 { die_err("open read failed") }
+    if slot == 0 { (*hs).rfd_a = fd; (*hs).rpos_a = 0; (*hs).rend_a = 0 }
+    else { (*hs).rfd_b = fd; (*hs).rpos_b = 0; (*hs).rend_b = 0 }
+}
+
+fn close_read_slot(hs: &!HarnessState, slot: i64) with IO, Mut {
+    if slot == 0 && (*hs).rfd_a >= 0 { syscall6(3, (*hs).rfd_a, 0, 0, 0, 0, 0); (*hs).rfd_a = -1 }
+    if slot == 1 && (*hs).rfd_b >= 0 { syscall6(3, (*hs).rfd_b, 0, 0, 0, 0, 0); (*hs).rfd_b = -1 }
+}
+
+fn read_line_slot(hs: &!HarnessState, slot: i64) -> i64 with IO, Mut, Panic {
+    var len: i64 = 0
+    var saw: i64 = 0
+    while true {
+        var pos: i64 = 0
+        var end: i64 = 0
+        var fd: i64 = -1
+        if slot == 0 { pos = (*hs).rpos_a; end = (*hs).rend_a; fd = (*hs).rfd_a }
+        else { pos = (*hs).rpos_b; end = (*hs).rend_b; fd = (*hs).rfd_b }
+
+        if pos >= end {
+            let rn = syscall6(0, fd, &!IO_TMP, 8192, 0, 0, 0)
+            if rn < 0 {
+                if rn == -4 { continue }
+                die_err("read_line_slot failed")
+            }
+            if rn == 0 {
+                if slot == 0 { (*hs).line_a_len = len } else { (*hs).line_b_len = len }
+                return saw
+            }
+            var i: i64 = 0
+            if slot == 0 {
+                while i < rn { RBUF_A[i as usize] = IO_TMP[i as usize]; i = i + 1 }
+                (*hs).rpos_a = 0; (*hs).rend_a = rn; pos = 0; end = rn
+            } else {
+                while i < rn { RBUF_B[i as usize] = IO_TMP[i as usize]; i = i + 1 }
+                (*hs).rpos_b = 0; (*hs).rend_b = rn; pos = 0; end = rn
+            }
+        }
+        saw = 1
+        var b: i64 = 0
+        if slot == 0 { b = (RBUF_A[pos as usize] as i64) & 255; (*hs).rpos_a = pos + 1 }
+        else { b = (RBUF_B[pos as usize] as i64) & 255; (*hs).rpos_b = pos + 1 }
+        if b == 10 {
+            if slot == 0 { (*hs).line_a_len = len } else { (*hs).line_b_len = len }
+            return 1
+        }
+        if b != 13 {
+            if len >= 524287 { die_err("line buffer overflow") }
+            if slot == 0 { LINE_A[len as usize] = b as u8 } else { LINE_B[len as usize] = b as u8 }
+            len = len + 1
+        }
+    }
+    0
+}
+
+fn split_line_a(hs: &!HarnessState) with Mut, Panic {
+    (*hs).fa_cnt = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    let n = (*hs).line_a_len
+    while i <= n {
+        let sep = if i == n { true } else { ((LINE_A[i as usize] as i64) & 255) == 9 }
+        if sep {
+            let c = (*hs).fa_cnt
+            if c < 16 {
+                (*hs).fa_off[c as usize] = start
+                (*hs).fa_len[c as usize] = i - start
+                (*hs).fa_cnt = c + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn split_line_b(hs: &!HarnessState) with Mut, Panic {
+    (*hs).fb_cnt = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    let n = (*hs).line_b_len
+    while i <= n {
+        let sep = if i == n { true } else { ((LINE_B[i as usize] as i64) & 255) == 9 }
+        if sep {
+            let c = (*hs).fb_cnt
+            if c < 16 {
+                (*hs).fb_off[c as usize] = start
+                (*hs).fb_len[c as usize] = i - start
+                (*hs).fb_cnt = c + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn fa_eq_lit(hs: &HarnessState, idx: i64, lit: string) -> bool with Panic {
+    if idx >= hs.fa_cnt { return false }
+    let off = hs.fa_off[idx as usize]
+    let len = hs.fa_len[idx as usize]
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if ((LINE_A[(off + i) as usize] as i64) & 255) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn fb_eq_lit(hs: &HarnessState, idx: i64, lit: string) -> bool with Panic {
+    if idx >= hs.fb_cnt { return false }
+    let off = hs.fb_off[idx as usize]
+    let len = hs.fb_len[idx as usize]
+    if len != str_len(lit) { return false }
+    var i: i64 = 0
+    while i < len {
+        if ((LINE_B[(off + i) as usize] as i64) & 255) != str_char_at(lit, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn fa_to_dec(hs: &HarnessState, idx: i64) -> i64 with Panic {
+    if idx >= hs.fa_cnt { return -1 }
+    let off = hs.fa_off[idx as usize]
+    let len = hs.fa_len[idx as usize]
+    if len <= 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = (LINE_A[(off + i) as usize] as i64) & 255
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+fn fb_to_dec(hs: &HarnessState, idx: i64) -> i64 with Panic {
+    if idx >= hs.fb_cnt { return -1 }
+    let off = hs.fb_off[idx as usize]
+    let len = hs.fb_len[idx as usize]
+    if len <= 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = (LINE_B[(off + i) as usize] as i64) & 255
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+fn read_entire_path_a_file_raw(cap: i64) -> i64 with IO, Mut, Panic {
+    let fd = syscall6(2, &!PATH_A, 0, 0, 0, 0, 0)
+    if fd < 0 { die_err("cannot open binary file for read") }
+    var total: i64 = 0
+    while total < cap {
+        let rn = syscall6(0, fd, &!IO_TMP, 8192, 0, 0, 0)
+        if rn < 0 {
+            if rn == -4 { continue }
+            die_err("read_entire_path_a failed")
+        }
+        if rn == 0 { break }
+        if total + rn > cap { die_err("file exceeds buffer") }
+        var i: i64 = 0
+        while i < rn {
+            FILE_RAW[(total + i) as usize] = IO_TMP[i as usize]
+            i = i + 1
+        }
+        total = total + rn
+    }
+    syscall6(3, fd, 0, 0, 0, 0, 0)
+    total
+}
+
+fn write_entire_path_a(src: &[u8], len: i64) with IO, Mut, Panic {
+    let fd = syscall6(2, &!PATH_A, 577, 420, 0, 0, 0)
+    if fd < 0 { die_err("cannot open file for write") }
+    var sent: i64 = 0
+    while sent < len {
+        var chunk = len - sent
+        if chunk > 8192 { chunk = 8192 }
+        var i: i64 = 0
+        while i < chunk {
+            IO_TMP[i as usize] = src[(sent + i) as usize]
+            i = i + 1
+        }
+        let wn = syscall6(1, fd, &!IO_TMP, chunk, 0, 0, 0)
+        if wn > 0 { sent = sent + wn }
+        else if wn != -4 { die_err("write_entire_path_a failed") }
+    }
+    syscall6(3, fd, 0, 0, 0, 0, 0)
+}
+
+// ============================================================================
+// SYSCALL6 PROCESS SPAWNING (pipe2 + fork + execve + poll + wait4)
+// ============================================================================
+
+fn init_process_env() with IO, Mut, Panic {
+    // SIG_IGN for SIGPIPE in parent
+    put_le64_slot(3, 0, 1)
+    put_le64_slot(3, 8, 0)
+    put_le64_slot(3, 16, 0)
+    put_le64_slot(3, 24, 0)
+    put_le64_slot(4, 0, 0)
+    put_le64_slot(4, 8, 0)
+    put_le64_slot(4, 16, 0)
+    put_le64_slot(4, 24, 0)
+    if syscall6(13, 13, &!SIGACT_IGN, 0, 8, 0, 0) < 0 {
+        die_err("rt_sigaction SIGPIPE failed")
+    }
+
+    set_path_str(&!PATH_A, "/proc/self/environ")
+    let fd = syscall6(2, &!PATH_A, 0, 0, 0, 0, 0)
+    var env_len: i64 = 0
+    if fd >= 0 {
+        while env_len < 65535 {
+            let rn = syscall6(0, fd, &!IO_TMP, 8192, 0, 0, 0)
+            if rn <= 0 {
+                if rn == -4 { continue }
+                break
+            }
+            var i: i64 = 0
+            while i < rn && env_len < 65535 {
+                ENV_RAW[env_len as usize] = IO_TMP[i as usize]
+                env_len = env_len + 1
+                i = i + 1
+            }
+        }
+        syscall6(3, fd, 0, 0, 0, 0, 0)
+    }
+    let base = ENV_RAW as i64
+    var ec: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < env_len && ec < 511 {
+        if ((ENV_RAW[i as usize] as i64) & 255) == 0 {
+            if i > start {
+                put_le64_slot(0, ec * 8, base + start)
+                ec = ec + 1
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    put_le64_slot(0, ec * 8, 0)
+}
+
+fn clear_exec_args(bin_path: string) with Mut, Panic {
+    let n = str_len(bin_path)
+    var i: i64 = 0
+    while i < n && i < 4095 {
+        EXEC_PATH[i as usize] = str_char_at(bin_path, i) as u8
+        i = i + 1
+    }
+    EXEC_PATH[i as usize] = 0 as u8
+    put_le64_slot(1, 0, EXEC_PATH as i64)
+    put_le64_slot(1, 8, 0)
+}
+
+fn set_exec_arg_str(slot_idx: i64, s: string) with Mut, Panic {
+    let base = slot_idx * 512
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n && i < 511 {
+        ARG_SLOTS[(base + i) as usize] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    ARG_SLOTS[(base + i) as usize] = 0 as u8
+    let slots_ptr = ARG_SLOTS as i64
+    put_le64_slot(1, (slot_idx + 1) * 8, slots_ptr + base)
+    put_le64_slot(1, (slot_idx + 2) * 8, 0)
+}
+
+fn set_exec_arg_path_a(slot_idx: i64) with Mut, Panic {
+    let base = slot_idx * 512
+    var i: i64 = 0
+    while i < 511 {
+        let b = PATH_A[i as usize]
+        ARG_SLOTS[(base + i) as usize] = b
+        if (b as i64) == 0 { break }
+        i = i + 1
+    }
+    ARG_SLOTS[(base + 511) as usize] = 0 as u8
+    let slots_ptr = ARG_SLOTS as i64
+    put_le64_slot(1, (slot_idx + 1) * 8, slots_ptr + base)
+    put_le64_slot(1, (slot_idx + 2) * 8, 0)
+}
+
+fn set_exec_arg_dec(slot_idx: i64, v: i64) with Mut, Panic, Div {
+    let base = slot_idx * 512
+    if v == 0 {
+        ARG_SLOTS[base as usize] = 48 as u8
+        ARG_SLOTS[(base + 1) as usize] = 0 as u8
+    } else {
+        var x = v
+        var digs: [u8; 24] = [0; 24]
+        var k: i64 = 0
+        while x > 0 {
+            digs[k as usize] = (48 + (x % 10)) as u8
+            x = x / 10
+            k = k + 1
+        }
+        var p: i64 = 0
+        while k > 0 {
+            k = k - 1
+            ARG_SLOTS[(base + p) as usize] = digs[k as usize]
+            p = p + 1
+        }
+        ARG_SLOTS[(base + p) as usize] = 0 as u8
+    }
+    let slots_ptr = ARG_SLOTS as i64
+    put_le64_slot(1, (slot_idx + 1) * 8, slots_ptr + base)
+    put_le64_slot(1, (slot_idx + 2) * 8, 0)
+}
+
+fn put_poll_fd(slot: i64, fd: i64, events: i64) with Mut, Panic {
+    let off = slot * 8
+    POLL_FDS[off as usize] = (fd & 255) as u8
+    POLL_FDS[(off + 1) as usize] = ((fd >> 8) & 255) as u8
+    POLL_FDS[(off + 2) as usize] = ((fd >> 16) & 255) as u8
+    POLL_FDS[(off + 3) as usize] = ((fd >> 24) & 255) as u8
+    POLL_FDS[(off + 4) as usize] = (events & 255) as u8
+    POLL_FDS[(off + 5) as usize] = ((events >> 8) & 255) as u8
+    POLL_FDS[(off + 6) as usize] = 0 as u8
+    POLL_FDS[(off + 7) as usize] = 0 as u8
+}
+
+fn get_poll_revents(slot: i64) -> i64 with Panic {
+    let off = slot * 8 + 6
+    let u = ((POLL_FDS[off as usize] as i64) & 255) | (((POLL_FDS[(off + 1) as usize] as i64) & 255) << 8)
+    if u >= 32768 { return u - 65536 }
+    u
+}
+
+// Synchronous spawn with stdin/stdout pipes + poll + wait4 (records rusage.ru_maxrss).
+fn spawn_exec(hs: &!HarnessState, timeout_ms: i64) with IO, Mut, Panic, Div {
+    (*hs).child_stdout_len = 0
+    (*hs).child_status = -1
+    (*hs).child_timed_out = 0
+    (*hs).child_overflow = 0
+
+    if syscall6(293, &!IN_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 stdin failed") }
+    if syscall6(293, &!OUT_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 stdout failed") }
+    if syscall6(293, &!ERR_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 err failed") }
+
+    let in_r = get_le32(&IN_PIPE, 0)
+    let in_w = get_le32(&IN_PIPE, 4)
+    let out_r = get_le32(&OUT_PIPE, 0)
+    let out_w = get_le32(&OUT_PIPE, 4)
+    let err_r = get_le32(&ERR_PIPE, 0)
+    let err_w = get_le32(&ERR_PIPE, 4)
+
+    let pid = syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { die_err("fork failed") }
+    if pid == 0 {
+        syscall6(13, 13, &!SIGACT_DFL, 0, 8, 0, 0)
+        syscall6(3, in_w, 0, 0, 0, 0, 0)
+        syscall6(3, out_r, 0, 0, 0, 0, 0)
+        syscall6(3, err_r, 0, 0, 0, 0, 0)
+        if in_r != 0 {
+            syscall6(33, in_r, 0, 0, 0, 0, 0)
+            syscall6(3, in_r, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(72, 0, 2, 0, 0, 0, 0)
+        }
+        if out_w != 1 {
+            syscall6(33, out_w, 1, 0, 0, 0, 0)
+            syscall6(3, out_w, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(72, 1, 2, 0, 0, 0, 0)
+        }
+        syscall6(59, &!EXEC_PATH, &!ARGV_BYTES, &!ENVP_BYTES, 0, 0, 0)
+        ERR_BYTES[0] = 69 as u8
+        ERR_BYTES[1] = 82 as u8
+        ERR_BYTES[2] = 82 as u8
+        ERR_BYTES[3] = 10 as u8
+        syscall6(1, err_w, &!ERR_BYTES, 4, 0, 0, 0)
+        syscall6(60, 127, 0, 0, 0, 0, 0)
+    }
+
+    syscall6(3, in_r, 0, 0, 0, 0, 0)
+    syscall6(3, out_w, 0, 0, 0, 0, 0)
+    syscall6(3, err_w, 0, 0, 0, 0, 0)
+    syscall6(72, in_w, 4, 2048, 0, 0, 0)
+    syscall6(72, out_r, 4, 2048, 0, 0, 0)
+
+    var sent: i64 = 0
+    var in_open: i64 = 1
+    if (*hs).child_stdin_len == 0 {
+        syscall6(3, in_w, 0, 0, 0, 0, 0)
+        in_open = 0
+    }
+    var out_open: i64 = 1
+    let deadline = now_ms() + timeout_ms
+
+    while in_open != 0 || out_open != 0 {
+        let rem = deadline - now_ms()
+        if rem <= 0 {
+            (*hs).child_timed_out = 1
+            break
+        }
+        var wait_ms = rem
+        if wait_ms > 100 { wait_ms = 100 }
+        if in_open != 0 { put_poll_fd(0, in_w, 4) } else { put_poll_fd(0, -1, 0) }
+        if out_open != 0 { put_poll_fd(1, out_r, 1) } else { put_poll_fd(1, -1, 0) }
+
+        let pr = syscall6(7, &!POLL_FDS, 2, wait_ms, 0, 0, 0)
+        if pr < 0 && pr != -4 { break }
+
+        if in_open != 0 {
+            let rev0 = get_poll_revents(0)
+            if (rev0 & 28) != 0 {
+                var chunk = (*hs).child_stdin_len - sent
+                if chunk > 8192 { chunk = 8192 }
+                var k: i64 = 0
+                while k < chunk {
+                    IO_TMP[k as usize] = CHILD_STDIN[(sent + k) as usize]
+                    k = k + 1
+                }
+                let wn = syscall6(1, in_w, &!IO_TMP, chunk, 0, 0, 0)
+                if wn > 0 {
+                    sent = sent + wn
+                    if sent >= (*hs).child_stdin_len {
+                        syscall6(3, in_w, 0, 0, 0, 0, 0)
+                        in_open = 0
+                    }
+                } else if wn != -11 && wn != -4 {
+                    syscall6(3, in_w, 0, 0, 0, 0, 0)
+                    in_open = 0
+                }
+            }
+        }
+        if out_open != 0 {
+            let rev1 = get_poll_revents(1)
+            if (rev1 & 25) != 0 {
+                while true {
+                    let rn = syscall6(0, out_r, &!IO_TMP, 8192, 0, 0, 0)
+                    if rn > 0 {
+                        var k: i64 = 0
+                        while k < rn {
+                            let sl = (*hs).child_stdout_len
+                            if sl < 2097152 {
+                                CHILD_STDOUT[sl as usize] = IO_TMP[k as usize]
+                                (*hs).child_stdout_len = sl + 1
+                            } else {
+                                (*hs).child_overflow = 1
+                            }
+                            k = k + 1
+                        }
+                    } else if rn == 0 {
+                        syscall6(3, out_r, 0, 0, 0, 0, 0)
+                        out_open = 0
+                        break
+                    } else if rn == -11 || rn == -4 {
+                        break
+                    } else {
+                        syscall6(3, out_r, 0, 0, 0, 0, 0)
+                        out_open = 0
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if in_open != 0 { syscall6(3, in_w, 0, 0, 0, 0, 0) }
+    if out_open != 0 { syscall6(3, out_r, 0, 0, 0, 0, 0) }
+
+    let en = syscall6(0, err_r, &!ERR_BYTES, 4, 0, 0, 0)
+    syscall6(3, err_r, 0, 0, 0, 0, 0)
+    if en > 0 {
+        syscall6(61, pid, &!WAIT_BYTES, 0, &!RUSAGE_BUF, 0, 0)
+        die_err("execve failed")
+    }
+
+    if (*hs).child_timed_out != 0 {
+        syscall6(62, pid, 9, 0, 0, 0, 0)
+        syscall6(61, pid, &!WAIT_BYTES, 0, &!RUSAGE_BUF, 0, 0)
+        return
+    }
+
+    while true {
+        let w = syscall6(61, pid, &!WAIT_BYTES, 1, &!RUSAGE_BUF, 0, 0)
+        if w == pid {
+            (*hs).child_status = get_le32(&WAIT_BYTES, 0)
+            update_max_rss(hs)
+            return
+        }
+        if now_ms() >= deadline {
+            (*hs).child_timed_out = 1
+            syscall6(62, pid, 9, 0, 0, 0, 0)
+            syscall6(61, pid, &!WAIT_BYTES, 0, &!RUSAGE_BUF, 0, 0)
+            return
+        }
+        put_le64_slot(2, 0, 0)
+        put_le64_slot(2, 8, 1000000)
+        syscall6(35, &!TS_BUF, 0, 0, 0, 0, 0)
+    }
+}
+
+fn check_child_exit_zero(hs: &HarnessState, ctx: string) with IO, Mut, Panic {
+    if hs.child_timed_out != 0 || hs.child_overflow != 0 {
+        die_err(ctx)
+    }
+    if (hs.child_status & 127) != 0 || (hs.child_status >> 8) != 0 {
+        die_err(ctx)
+    }
+}
+
+// Asynchronous child spawn (for parallel OpenSSL signing / verification / P3c shards).
+fn spawn_bg() -> i64 with IO, Mut, Panic {
+    if syscall6(293, &!ERR_PIPE, 524288, 0, 0, 0, 0) < 0 { die_err("pipe2 bg failed") }
+    let err_r = get_le32(&ERR_PIPE, 0)
+    let err_w = get_le32(&ERR_PIPE, 4)
+
+    let pid = syscall6(57, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { die_err("fork bg failed") }
+    if pid == 0 {
+        syscall6(13, 13, &!SIGACT_DFL, 0, 8, 0, 0)
+        syscall6(3, err_r, 0, 0, 0, 0, 0)
+        syscall6(59, &!EXEC_PATH, &!ARGV_BYTES, &!ENVP_BYTES, 0, 0, 0)
+        ERR_BYTES[0] = 69 as u8
+        ERR_BYTES[1] = 82 as u8
+        ERR_BYTES[2] = 82 as u8
+        ERR_BYTES[3] = 10 as u8
+        syscall6(1, err_w, &!ERR_BYTES, 4, 0, 0, 0)
+        syscall6(60, 127, 0, 0, 0, 0, 0)
+    }
+    syscall6(3, err_w, 0, 0, 0, 0, 0)
+    let en = syscall6(0, err_r, &!ERR_BYTES, 4, 0, 0, 0)
+    syscall6(3, err_r, 0, 0, 0, 0, 0)
+    if en > 0 {
+        syscall6(61, pid, &!WAIT_BYTES, 0, &!RUSAGE_BUF, 0, 0)
+        die_err("execve bg failed")
+    }
+    pid
+}
+
+fn wait_one_bg(hs: &!HarnessState, ctx: string) with IO, Mut, Panic {
+    while true {
+        let w = syscall6(61, -1, &!WAIT_BYTES, 0, &!RUSAGE_BUF, 0, 0)
+        if w < 0 {
+            if w == -4 { continue }
+            die_err(ctx)
+        }
+        update_max_rss(hs)
+        let st = get_le32(&WAIT_BYTES, 0)
+        if (st & 127) != 0 || (st >> 8) != 0 {
+            die_err(ctx)
+        }
+        return
+    }
+}
+
+// ============================================================================
+// ANOMALY LOGGING & SHA-256 HELPERS
+// ============================================================================
+
+fn log_anomaly_raw(
+    hs: &!HarnessState,
+    id_str: string,
+    phase: string,
+    sio_v: string,
+    twin_v: string,
+    pk: &[u8],
+    pk_len: i64,
+    aad: &[u8],
+    aad_len: i64,
+    cose: &[u8],
+    cose_len: i64,
+) with IO, Mut, Panic {
+    (*hs).anomalies = (*hs).anomalies + 1
+    w_str(hs, 2, id_str)
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, phase)
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, sio_v)
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, twin_v)
+    w_byte(hs, 2, 9)
+    w_hex_slice(hs, 2, pk, 0, pk_len)
+    w_byte(hs, 2, 9)
+    w_hex_slice(hs, 2, aad, 0, aad_len)
+    w_byte(hs, 2, 9)
+    w_hex_slice(hs, 2, cose, 0, cose_len)
+    w_byte(hs, 2, 10)
+    w_flush(hs, 2)
+}
+
+fn log_anomaly_line_a(
+    hs: &!HarnessState,
+    phase: string,
+    sio_v: string,
+    twin_v: string,
+) with IO, Mut, Panic {
+    (*hs).anomalies = (*hs).anomalies + 1
+    w_line_a_slice(hs, 2, hs.fa_off[0], hs.fa_len[0])
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, phase)
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, sio_v)
+    w_byte(hs, 2, 9)
+    w_str(hs, 2, twin_v)
+    w_byte(hs, 2, 9)
+    if hs.fa_cnt >= 4 {
+        w_line_a_slice(hs, 2, hs.fa_off[1], hs.fa_len[1])
+        w_byte(hs, 2, 9)
+        w_line_a_slice(hs, 2, hs.fa_off[2], hs.fa_len[2])
+        w_byte(hs, 2, 9)
+        w_line_a_slice(hs, 2, hs.fa_off[3], hs.fa_len[3])
+    } else {
+        w_str(hs, 2, "\t\t")
+    }
+    w_byte(hs, 2, 10)
+    w_flush(hs, 2)
+}
+
+fn compute_sha256_bytes(buf: &[u8], off: i64, len: i64) with Mut, Panic, Div {
+    var st = sha256_init()
+    var i: i64 = 0
+    while i < len {
+        sha256_update_byte(&!st, (buf[(off + i) as usize] as i64) & 255)
+        i = i + 1
+    }
+    let dig = sha256_finalize(st)
+    i = 0
+    while i < 32 {
+        SHA_DIG[i as usize] = dig.bytes[i as usize]
+        i = i + 1
+    }
+}
+
+fn sha256_file_eq(path: string, want_hex: string) -> bool with IO, Mut, Panic, Div {
+    set_path_str(&!PATH_A, path)
+    let fd = syscall6(2, &!PATH_A, 0, 0, 0, 0, 0)
+    if fd < 0 { return false }
+    var st = sha256_init()
+    while true {
+        let rn = syscall6(0, fd, &!IO_TMP, 8192, 0, 0, 0)
+        if rn < 0 {
+            if rn == -4 { continue }
+            syscall6(3, fd, 0, 0, 0, 0, 0)
+            return false
+        }
+        if rn == 0 { break }
+        var i: i64 = 0
+        while i < rn {
+            sha256_update_byte(&!st, (IO_TMP[i as usize] as i64) & 255)
+            i = i + 1
+        }
+    }
+    syscall6(3, fd, 0, 0, 0, 0, 0)
+    let dig = sha256_finalize(st)
+    if str_len(want_hex) != 64 { return false }
+    var i: i64 = 0
+    while i < 32 {
+        let b = (dig.bytes[i as usize] as i64) & 255
+        let h0 = hex_ch((b >> 4) & 15)
+        let h1 = hex_ch(b & 15)
+        if h0 != str_char_at(want_hex, i * 2) || h1 != str_char_at(want_hex, i * 2 + 1) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ============================================================================
+// KEY GENERATION (OpenSSL 3.5.9)
+// ============================================================================
+
+fn generate_keys(hs: &!HarnessState, out_dir: string, oss_bin: string) with IO, Mut, Panic, Div {
+    // Expected 18-byte SPKI header for SLH-DSA-SHA2-128s (OID 2.16.840.1.101.3.4.3.20):
+    // 30 30 30 0b 06 09 60 86 48 01 65 03 04 03 14 03 21 00
+    let spki_hdr: [i64; 18] = [
+        0x30, 0x30, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48,
+        0x01, 0x65, 0x03, 0x04, 0x03, 0x14, 0x03, 0x21, 0x00,
+    ]
+    var k: i64 = 0
+    while k < hs.num_keys {
+        clear_exec_args(oss_bin)
+        set_exec_arg_str(0, "genpkey")
+        set_exec_arg_str(1, "-algorithm")
+        set_exec_arg_str(2, "SLH-DSA-SHA2-128s")
+        set_exec_arg_str(3, "-out")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sk_", k, ".pem")
+        set_exec_arg_path_a(4)
+        (*hs).child_stdin_len = 0
+        spawn_exec(hs, 30000)
+        check_child_exit_zero(hs, "openssl genpkey failed")
+
+        clear_exec_args(oss_bin)
+        set_exec_arg_str(0, "pkey")
+        set_exec_arg_str(1, "-in")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sk_", k, ".pem")
+        set_exec_arg_path_a(2)
+        set_exec_arg_str(3, "-pubout")
+        set_exec_arg_str(4, "-outform")
+        set_exec_arg_str(5, "DER")
+        set_exec_arg_str(6, "-out")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/pk_", k, ".der")
+        set_exec_arg_path_a(7)
+        (*hs).child_stdin_len = 0
+        spawn_exec(hs, 30000)
+        check_child_exit_zero(hs, "openssl pkey -pubout failed")
+
+        set_path_join_num(&!PATH_A, out_dir, "tmp/pk_", k, ".der")
+        let n = read_entire_path_a_file_raw(4096)
+        if n != 50 { die_err("unexpected SLH-DSA-SHA2-128s SPKI DER size") }
+        var hi: i64 = 0
+        while hi < 18 {
+            if ((FILE_RAW[hi as usize] as i64) & 255) != spki_hdr[hi as usize] {
+                die_err("unexpected SPKI DER header")
+            }
+            hi = hi + 1
+        }
+        var pi: i64 = 0
+        while pi < 32 {
+            KEY_PKS[(k * 32 + pi) as usize] = FILE_RAW[(18 + pi) as usize]
+            pi = pi + 1
+        }
+        compute_sha256_bytes(&KEY_PKS, k * 32, 32)
+        var ki: i64 = 0
+        while ki < 16 {
+            KEY_KIDS[(k * 16 + ki) as usize] = SHA_DIG[ki as usize]
+            ki = ki + 1
+        }
+        // Canonical protected map: {1: -51, 4: kid} -> a2 01 38 32 04 50 <16B kid>
+        let pbase = k * 22
+        KEY_PROTS[(pbase + 0) as usize] = 0xA2 as u8
+        KEY_PROTS[(pbase + 1) as usize] = 0x01 as u8
+        KEY_PROTS[(pbase + 2) as usize] = 0x38 as u8
+        KEY_PROTS[(pbase + 3) as usize] = 0x32 as u8
+        KEY_PROTS[(pbase + 4) as usize] = 0x04 as u8
+        KEY_PROTS[(pbase + 5) as usize] = 0x50 as u8
+        ki = 0
+        while ki < 16 {
+            KEY_PROTS[(pbase + 6 + ki) as usize] = KEY_KIDS[(k * 16 + ki) as usize]
+            ki = ki + 1
+        }
+        k = k + 1
+    }
+}
+
+// ============================================================================
+// P3a & P3d CORPUS STAGING (Sounio C1 Sig_structure + OpenSSL sign/verify + C++ assemble)
+// ============================================================================
+
+fn pick_valid_pay_len(hs: &!HarnessState, idx: i64) -> i64 with Mut, Div {
+    if hs.is_smoke != 0 {
+        if idx == 0 { return 8 }
+        if idx == 1 { return 0 }
+        if idx == 2 { return 256 }
+        return 61744 // exact 69632-byte COSE object
+    }
+    if idx == 0 { return 8 }
+    if idx == 1 { return 16 }
+    if idx == 2 { return 24 }
+    if idx == 3 { return 0 }
+    if idx == 4 { return 0 }
+    if idx == 5 { return 1 }
+    if idx == 6 { return 23 }
+    if idx == 7 { return 24 }
+    if idx == 8 { return 255 }
+    if idx == 9 { return 256 }
+    if idx == 10 { return 1024 }
+    if idx == 11 { return 4096 }
+    if idx == 213 { return 16384 }
+    if idx == 214 { return 32768 }
+    if idx == 215 { return 61744 } // exact 69632-byte COSE object
+    if idx < 100 {
+        return 1 + sm64_range(hs, 256)
+    }
+    return 256 + sm64_range(hs, 4096)
+}
+
+fn pick_valid_aad_len(hs: &!HarnessState, idx: i64) -> i64 with Mut, Div {
+    if hs.is_smoke != 0 {
+        if idx == 0 { return 8 }
+        if idx == 1 { return 0 }
+        if idx == 2 { return 32 }
+        return 16
+    }
+    if idx == 0 { return 8 }
+    if idx == 1 { return 12 }
+    if idx == 2 { return 16 }
+    if idx == 3 { return 0 }
+    if idx == 4 { return 32 }
+    if idx == 215 { return 16 }
+    if (idx % 11) == 0 { return 0 }
+    return 1 + sm64_range(hs, 512)
+}
+
+fn cbor_bstr_head_len(blen: i64) -> i64 {
+    if blen < 24 { return 1 }
+    if blen <= 255 { return 2 }
+    3
+}
+
+fn stage_p3a_p3d(
+    hs: &!HarnessState,
+    out_dir: string,
+    oss_bin: string,
+    twin_bin: string,
+) with IO, Mut, Panic, Div {
+    let total_specs = hs.num_valid + 1 // last spec is 69633-byte P3d object
+
+    // Write specs meta file and Sig_structure binaries using Sounio C1 encoder
+    set_path_join(&!PATH_A, out_dir, "tmp/specs.tsv")
+    open_write_path_a(hs, 0)
+
+    var idx: i64 = 0
+    while idx < total_specs {
+        let is_over = idx == hs.num_valid
+        let key_idx = idx % hs.num_keys
+        let pay_len = if is_over { 61745 } else { pick_valid_pay_len(hs, idx) }
+        let aad_len = if is_over { 16 } else { pick_valid_aad_len(hs, idx) }
+
+        var i: i64 = 0
+        while i < 22 {
+            WS_PROT.data[i as usize] = KEY_PROTS[(key_idx * 22 + i) as usize]
+            i = i + 1
+        }
+        WS_PROT.len = 22
+
+        i = 0
+        while i < aad_len {
+            WS_AAD.data[i as usize] = sm64_byte(hs) as u8
+            i = i + 1
+        }
+        WS_AAD.len = aad_len
+
+        i = 0
+        while i < pay_len {
+            WS_PAY.data[i as usize] = sm64_byte(hs) as u8
+            i = i + 1
+        }
+        WS_PAY.len = pay_len
+
+        let ssrc = encode_sig_structure(&WS_PROT, &WS_AAD, &WS_PAY, &!WS_SIG_BUF)
+        if ssrc != CBOR_OK { die_err("encode_sig_structure failed") }
+
+        set_path_join_num(&!PATH_A, out_dir, "tmp/ss_", idx, ".bin")
+        write_entire_path_a(&WS_SIG_BUF.data, WS_SIG_BUF.len)
+
+        // Save v000 into BASE_* for P3b mutations
+        if idx == 0 {
+            i = 0
+            while i < 32 { BASE_PK[i as usize] = KEY_PKS[(key_idx * 32 + i) as usize]; i = i + 1 }
+            i = 0
+            while i < aad_len { BASE_AAD[i as usize] = WS_AAD.data[i as usize]; i = i + 1 }
+            (*hs).base_aad_len = aad_len
+            i = 0
+            while i < pay_len { BASE_PAY[i as usize] = WS_PAY.data[i as usize]; i = i + 1 }
+            (*hs).base_pay_len = pay_len
+        }
+
+        // Write spec row: idx\tkey_idx\tpay_len\taad_len\taad_hex\tpay_hex
+        w_dec(hs, 0, idx)
+        w_byte(hs, 0, 9)
+        w_dec(hs, 0, key_idx)
+        w_byte(hs, 0, 9)
+        w_dec(hs, 0, pay_len)
+        w_byte(hs, 0, 9)
+        w_dec(hs, 0, aad_len)
+        w_byte(hs, 0, 9)
+        w_hex_slice(hs, 0, &WS_AAD.data, 0, aad_len)
+        w_byte(hs, 0, 9)
+        w_hex_slice(hs, 0, &WS_PAY.data, 0, pay_len)
+        w_byte(hs, 0, 10)
+
+        idx = idx + 1
+    }
+    close_write_slot(hs, 0)
+
+    // Parallel OpenSSL 3.5.9 signing
+    var active: i64 = 0
+    idx = 0
+    while idx < total_specs {
+        let key_idx = idx % hs.num_keys
+        clear_exec_args(oss_bin)
+        set_exec_arg_str(0, "pkeyutl")
+        set_exec_arg_str(1, "-sign")
+        set_exec_arg_str(2, "-inkey")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sk_", key_idx, ".pem")
+        set_exec_arg_path_a(3)
+        set_exec_arg_str(4, "-rawin")
+        set_exec_arg_str(5, "-in")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/ss_", idx, ".bin")
+        set_exec_arg_path_a(6)
+        set_exec_arg_str(7, "-out")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sig_", idx, ".bin")
+        set_exec_arg_path_a(8)
+        spawn_bg()
+        active = active + 1
+        if active >= hs.num_workers {
+            wait_one_bg(hs, "openssl pkeyutl -sign failed")
+            active = active - 1
+        }
+        idx = idx + 1
+    }
+    while active > 0 {
+        wait_one_bg(hs, "openssl pkeyutl -sign failed")
+        active = active - 1
+    }
+
+    // Parallel OpenSSL 3.5.9 verification of the exact Sig_structure bytes
+    active = 0
+    idx = 0
+    while idx < total_specs {
+        let key_idx = idx % hs.num_keys
+        clear_exec_args(oss_bin)
+        set_exec_arg_str(0, "pkeyutl")
+        set_exec_arg_str(1, "-verify")
+        set_exec_arg_str(2, "-pubin")
+        set_exec_arg_str(3, "-keyform")
+        set_exec_arg_str(4, "DER")
+        set_exec_arg_str(5, "-inkey")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/pk_", key_idx, ".der")
+        set_exec_arg_path_a(6)
+        set_exec_arg_str(7, "-rawin")
+        set_exec_arg_str(8, "-in")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/ss_", idx, ".bin")
+        set_exec_arg_path_a(9)
+        set_exec_arg_str(10, "-sigfile")
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sig_", idx, ".bin")
+        set_exec_arg_path_a(11)
+        spawn_bg()
+        active = active + 1
+        if active >= hs.num_workers {
+            wait_one_bg(hs, "openssl pkeyutl -verify failed")
+            active = active - 1
+        }
+        idx = idx + 1
+    }
+    while active > 0 {
+        wait_one_bg(hs, "openssl pkeyutl -verify failed")
+        active = active - 1
+    }
+    (*hs).p3a_oss_verify = hs.num_valid
+
+    // Read specs.tsv + sig_i.bin, assemble COSE_Sign1 via C++23 twin, write p3a_valid.tsv & p3d_boundary.tsv
+    set_path_join(&!PATH_A, out_dir, "tmp/specs.tsv")
+    open_read_path_a(hs, 0)
+    set_path_join(&!PATH_A, out_dir, "corpus/p3a_valid.tsv")
+    open_write_path_a(hs, 0)
+    set_path_join(&!PATH_A, out_dir, "corpus/p3d_boundary.tsv")
+    open_write_path_a(hs, 1)
+
+    while read_line_slot(hs, 0) != 0 {
+        if hs.line_a_len == 0 { continue }
+        split_line_a(hs)
+        if hs.fa_cnt < 6 { continue }
+
+        let sidx = fa_to_dec(hs, 0)
+        let key_idx = fa_to_dec(hs, 1)
+        let pay_len = fa_to_dec(hs, 2)
+        let aad_len = fa_to_dec(hs, 3)
+
+        set_path_join_num(&!PATH_A, out_dir, "tmp/sig_", sidx, ".bin")
+        let slen = read_entire_path_a_file_raw(10000)
+        if slen != 7856 { die_err("openssl signature length != 7856") }
+
+        if sidx == 0 {
+            var si: i64 = 0
+            while si < 7856 { BASE_SIG[si as usize] = FILE_RAW[si as usize]; si = si + 1 }
+        }
+
+        // Build ASSEMBLE line in CHILD_STDIN: ASSEMBLE\tv<idx>\t<prot_hex>\t<pay_hex>\t<sig_hex>\n
+        var clen: i64 = 0
+        let pfx = "ASSEMBLE\tv"
+        var pi: i64 = 0
+        while pi < str_len(pfx) { CHILD_STDIN[clen as usize] = str_char_at(pfx, pi) as u8; clen = clen + 1; pi = pi + 1 }
+        CHILD_STDIN[clen as usize] = 48 as u8; clen = clen + 1
+        CHILD_STDIN[clen as usize] = 9 as u8; clen = clen + 1
+        pi = 0
+        while pi < 22 {
+            let b = (KEY_PROTS[(key_idx * 22 + pi) as usize] as i64) & 255
+            CHILD_STDIN[clen as usize] = hex_ch((b >> 4) & 15) as u8; clen = clen + 1
+            CHILD_STDIN[clen as usize] = hex_ch(b & 15) as u8; clen = clen + 1
+            pi = pi + 1
+        }
+        CHILD_STDIN[clen as usize] = 9 as u8; clen = clen + 1
+        let pay_off_l = hs.fa_off[5]
+        let pay_len_l = hs.fa_len[5]
+        pi = 0
+        while pi < pay_len_l {
+            CHILD_STDIN[clen as usize] = LINE_A[(pay_off_l + pi) as usize]
+            clen = clen + 1
+            pi = pi + 1
+        }
+        CHILD_STDIN[clen as usize] = 9 as u8; clen = clen + 1
+        pi = 0
+        while pi < 7856 {
+            let b = (FILE_RAW[pi as usize] as i64) & 255
+            CHILD_STDIN[clen as usize] = hex_ch((b >> 4) & 15) as u8; clen = clen + 1
+            CHILD_STDIN[clen as usize] = hex_ch(b & 15) as u8; clen = clen + 1
+            pi = pi + 1
+        }
+        CHILD_STDIN[clen as usize] = 10 as u8; clen = clen + 1
+        (*hs).child_stdin_len = clen
+
+        clear_exec_args(twin_bin)
+        set_exec_arg_str(0, "assemble")
+        spawn_exec(hs, 30000)
+        check_child_exit_zero(hs, "cose_c3_twin assemble failed")
+
+        // Parse CHILD_STDOUT: COSE\t<id>\t<cose_hex>\n
+        var tab_cnt: i64 = 0
+        var hex_start: i64 = 0
+        var hex_end: i64 = hs.child_stdout_len
+        var k: i64 = 0
+        while k < hs.child_stdout_len {
+            let ch = (CHILD_STDOUT[k as usize] as i64) & 255
+            if ch == 9 {
+                tab_cnt = tab_cnt + 1
+                if tab_cnt == 2 { hex_start = k + 1 }
+            } else if ch == 10 || ch == 13 {
+                hex_end = k
+                break
+            }
+            k = k + 1
+        }
+        let cose_hex_len = hex_end - hex_start
+        let cose_byte_len = cose_hex_len >> 1
+        if tab_cnt != 2 || cose_hex_len <= 0 || (cose_hex_len & 1) != 0 {
+            die_err("bad assemble output")
+        }
+
+        if sidx == 0 {
+            k = 0
+            while k < cose_byte_len {
+                let hi = hex_val((CHILD_STDOUT[(hex_start + (k << 1)) as usize] as i64) & 255)
+                let lo = hex_val((CHILD_STDOUT[(hex_start + (k << 1) + 1) as usize] as i64) & 255)
+                BASE_COSE[k as usize] = ((hi << 4) | lo) as u8
+                k = k + 1
+            }
+            (*hs).base_cose_len = cose_byte_len
+        }
+
+        let prot_off: i64 = 3
+        let prot_len: i64 = 22
+        let pay_bstr_head = cbor_bstr_head_len(pay_len)
+        let pay_off: i64 = 26 + pay_bstr_head
+        let sig_off: i64 = pay_off + pay_len + 3
+
+        if sidx < hs.num_valid {
+            w_str(hs, 0, "v")
+            w_dec(hs, 0, sidx)
+            w_byte(hs, 0, 9)
+            w_hex_slice(hs, 0, &KEY_PKS, key_idx * 32, 32)
+            w_byte(hs, 0, 9)
+            w_line_a_slice(hs, 0, hs.fa_off[4], hs.fa_len[4])
+            w_byte(hs, 0, 9)
+            k = 0
+            while k < cose_hex_len {
+                w_byte(hs, 0, (CHILD_STDOUT[(hex_start + k) as usize] as i64) & 255)
+                k = k + 1
+            }
+            w_byte(hs, 0, 9); w_dec(hs, 0, prot_off)
+            w_byte(hs, 0, 9); w_dec(hs, 0, prot_len)
+            w_byte(hs, 0, 9); w_dec(hs, 0, pay_off)
+            w_byte(hs, 0, 9); w_dec(hs, 0, pay_len)
+            w_byte(hs, 0, 9); w_dec(hs, 0, sig_off)
+            w_byte(hs, 0, 9); w_dec(hs, 0, 7856)
+            w_byte(hs, 0, 10)
+        }
+        if sidx == hs.num_valid - 1 || sidx == hs.num_valid {
+            if sidx == hs.num_valid - 1 {
+                if cose_byte_len != 69632 { die_err("expected 69632 byte P3d object") }
+                w_str(hs, 1, "d0_69632\t")
+            } else {
+                if cose_byte_len != 69633 { die_err("expected 69633 byte P3d object") }
+                w_str(hs, 1, "d1_69633\t")
+            }
+            w_hex_slice(hs, 1, &KEY_PKS, key_idx * 32, 32)
+            w_byte(hs, 1, 9)
+            w_line_a_slice(hs, 1, hs.fa_off[4], hs.fa_len[4])
+            w_byte(hs, 1, 9)
+            k = 0
+            while k < cose_hex_len {
+                w_byte(hs, 1, (CHILD_STDOUT[(hex_start + k) as usize] as i64) & 255)
+                k = k + 1
+            }
+            w_byte(hs, 1, 9); w_dec(hs, 1, cose_byte_len)
+            w_byte(hs, 1, 10)
+        }
+    }
+
+    close_read_slot(hs, 0)
+    close_write_slot(hs, 0)
+    close_write_slot(hs, 1)
+}
+
+// ============================================================================
+// P3b PROFILE / CBOR / KID MUTATIONS STAGING
+// ============================================================================
+
+fn mut_push_bytes(pos: i64, src: &[u8], off: i64, len: i64) -> i64 with Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        MUT_BUF[(pos + i) as usize] = src[(off + i) as usize]
+        i = i + 1
+    }
+    pos + len
+}
+
+fn mut_push_hex(pos: i64, hex_str: string) -> i64 with Mut, Panic {
+    let sl = str_len(hex_str)
+    let bl = sl >> 1
+    var i: i64 = 0
+    while i < bl {
+        let hi = hex_val(str_char_at(hex_str, i << 1))
+        let lo = hex_val(str_char_at(hex_str, (i << 1) + 1))
+        MUT_BUF[(pos + i) as usize] = ((hi << 4) | lo) as u8
+        i = i + 1
+    }
+    pos + bl
+}
+
+fn emit_p3b_row(
+    hs: &!HarnessState,
+    family: string,
+    case_name: string,
+    pk: &[u8],
+    pk_len: i64,
+    aad: &[u8],
+    aad_len: i64,
+    cose: &[u8],
+    cose_len: i64,
+) with IO, Mut, Panic, Div {
+    (*hs).p3b_total = (*hs).p3b_total + 1
+    w_str(hs, 0, "m")
+    w_dec(hs, 0, hs.p3b_total)
+    w_byte(hs, 0, 9)
+    w_str(hs, 0, family)
+    w_byte(hs, 0, 9)
+    w_str(hs, 0, case_name)
+    w_byte(hs, 0, 9)
+    w_hex_slice(hs, 0, pk, 0, pk_len)
+    w_byte(hs, 0, 9)
+    w_hex_slice(hs, 0, aad, 0, aad_len)
+    w_byte(hs, 0, 9)
+    w_hex_slice(hs, 0, cose, 0, cose_len)
+    w_byte(hs, 0, 10)
+}
+
+fn emit_p3b_cose_from_mut(hs: &!HarnessState, family: string, case_name: string, cose_len: i64) with IO, Mut, Panic, Div {
+    emit_p3b_row(hs, family, case_name, &BASE_PK, 32, &BASE_AAD, hs.base_aad_len, &MUT_BUF, cose_len)
+}
+
+// Assemble MUT_BUF as #6.18([bstr(prot_hex), <unprot_hex>, bstr(BASE_PAY), bstr(BASE_SIG)])
+fn build_mut_cose_custom_prot(hs: &HarnessState, prot_hex: string, unprot_hex: string) -> i64 with Mut, Panic {
+    var p: i64 = 0
+    p = mut_push_hex(p, "d284")
+    let plen = str_len(prot_hex) >> 1
+    if plen < 24 {
+        MUT_BUF[p as usize] = (0x40 + plen) as u8; p = p + 1
+    } else {
+        MUT_BUF[p as usize] = 0x58 as u8; p = p + 1
+        MUT_BUF[p as usize] = plen as u8; p = p + 1
+    }
+    p = mut_push_hex(p, prot_hex)
+    p = mut_push_hex(p, unprot_hex)
+    MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len)
+    p = mut_push_hex(p, "591eb0")
+    p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    p
+}
+
+fn stage_p3b(hs: &!HarnessState, out_dir: string) with IO, Mut, Panic, Div {
+    set_path_join(&!PATH_A, out_dir, "corpus/p3b_mutations.tsv")
+    open_write_path_a(hs, 0)
+
+    // Precompute kid_hex for BASE_PK (key 0)
+    // Wait: we can build raw prot with KEY_KIDS[0..16] via MUT_BUF or hex directly by writing raw bytes.
+    var kid_buf: [u8; 16] = [0; 16]
+    var i: i64 = 0
+    while i < 16 { kid_buf[i as usize] = KEY_KIDS[i as usize]; i = i + 1 }
+
+    // Helper buffer for 1-byte/2-byte/full mutations on BASE_COSE
+    // 1. alg != -51 (incl. -7, -52, -48, -49, -50, -1, -24, -25, 0, 1, 51, tstr, null)
+    let alg2_vals: [i64; 6] = [0x2F, 0x30, 0x31, 0x33, 0x18, 0xFF] // -48, -49, -50, -52, -25, -256
+    let alg2_names: [string; 6] = ["alg_-48", "alg_-49", "alg_-50", "alg_-52", "alg_-25", "alg_-256"]
+    i = 0
+    while i < 6 {
+        var k: i64 = 0
+        while k < hs.base_cose_len { MUT_BUF[k as usize] = BASE_COSE[k as usize]; k = k + 1 }
+        MUT_BUF[6] = alg2_vals[i as usize] as u8
+        emit_p3b_cose_from_mut(hs, "alg_not_minus51", alg2_names[i as usize], hs.base_cose_len)
+        i = i + 1
+    }
+    let alg1_vals: [i64; 5] = [0x26, 0x20, 0x37, 0x00, 0x01] // -7, -1, -24, 0, 1
+    let alg1_names: [string; 5] = ["alg_-7", "alg_-1", "alg_-24", "alg_0", "alg_1"]
+    i = 0
+    while i < 5 {
+        var p: i64 = 0
+        p = mut_push_hex(p, "d28455a201")
+        MUT_BUF[p as usize] = alg1_vals[i as usize] as u8; p = p + 1
+        p = mut_push_hex(p, "0450")
+        p = mut_push_bytes(p, &kid_buf, 0, 16)
+        p = mut_push_hex(p, "a0")
+        MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+        p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len)
+        p = mut_push_hex(p, "591eb0")
+        p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+        emit_p3b_cose_from_mut(hs, "alg_not_minus51", alg1_names[i as usize], p)
+        i = i + 1
+    }
+    // alg = +51 (0x18 0x33) and null (0xf6) and tstr "SLH" (0x63 53 4c 48)
+    var p: i64 = 0
+    p = mut_push_hex(p, "d28456a20118330450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "alg_not_minus51", "alg_pos_51", p)
+
+    p = mut_push_hex(p, "d28455a201f60450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "alg_not_minus51", "alg_null", p)
+
+    p = mut_push_hex(0, "d2845818a20163534c480450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "alg_not_minus51", "alg_tstr", p)
+
+    // 2. Missing / extra protected keys (incl. draft-11 Fig. 6 shape {1: -51})
+    p = mut_push_hex(0, "d28444a1013832a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "missing_kid_draft_fig6_shape", p)
+
+    p = mut_push_hex(0, "d28452a10450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "missing_alg", p)
+
+    p = build_mut_cose_custom_prot(hs, "", "a0")
+    emit_p3b_cose_from_mut(hs, "protected_keys", "empty_bstr", p)
+    p = build_mut_cose_custom_prot(hs, "a0", "a0")
+    emit_p3b_cose_from_mut(hs, "protected_keys", "empty_map", p)
+    p = build_mut_cose_custom_prot(hs, "82013832", "a0")
+    emit_p3b_cose_from_mut(hs, "protected_keys", "bstr_wrapping_array", p)
+    p = build_mut_cose_custom_prot(hs, "01", "a0")
+    emit_p3b_cose_from_mut(hs, "protected_keys", "bstr_wrapping_uint", p)
+
+    // Unwrapped protected map (not a bstr)
+    p = mut_push_hex(0, "d284a20138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "unwrapped_map", p)
+
+    // Extra keys: {1: -51, 3: "a", 4: kid} (25 bytes), {1: -51, 4: kid, 5: 0} (24 bytes), {1: -51, 4: kid, -1: 0} (24 bytes), {1: -51, 4: kid, "x": 1} (25 bytes)
+    p = mut_push_hex(0, "d2845819a30138320361610450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "extra_key_3_cty", p)
+
+    p = mut_push_hex(0, "d2845818a30138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "0500a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "extra_key_5", p)
+
+    p = mut_push_hex(0, "d2845818a30138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "2000a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "extra_key_neg1", p)
+
+    p = mut_push_hex(0, "d2845819a30138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "617801a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_keys", "extra_key_tstr", p)
+
+    // 3. crit (key 2) mutations
+    p = mut_push_hex(0, "d2845819a30138320281010450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_crit", "crit_1", p)
+
+    p = mut_push_hex(0, "d2845819a30138320281040450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_crit", "crit_4", p)
+
+    p = mut_push_hex(0, "d284581aa3013832028201040450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_crit", "crit_1_4", p)
+
+    p = mut_push_hex(0, "d2845818a301383202800450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_crit", "crit_empty", p)
+
+    p = mut_push_hex(0, "d28455a20281040450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "protected_crit", "crit_without_alg", p)
+
+    // 4. Non-empty unprotected map (and non-map unprotected)
+    let unprot_muts: [string; 8] = ["a1013832", "a1044100", "a1028101", "a16175f5", "80", "40", "f6", "00"]
+    let unprot_names: [string; 8] = ["unprot_alg", "unprot_kid", "unprot_crit", "unprot_tstr_bool", "unprot_array", "unprot_bstr", "unprot_null", "unprot_uint"]
+    i = 0
+    while i < 8 {
+        p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+        p = mut_push_hex(p, unprot_muts[i as usize])
+        MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+        p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len)
+        p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+        emit_p3b_cose_from_mut(hs, "unprotected_non_empty", unprot_names[i as usize], p)
+        i = i + 1
+    }
+
+    // 5. Nil / non-bstr payload
+    let pay_muts: [string; 7] = ["f6", "f4", "f5", "6474657374", "00", "80", "a0"]
+    let pay_names: [string; 7] = ["payload_nil", "payload_false", "payload_true", "payload_tstr", "payload_uint", "payload_array", "payload_map"]
+    i = 0
+    while i < 7 {
+        p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+        p = mut_push_hex(p, "a0")
+        p = mut_push_hex(p, pay_muts[i as usize])
+        p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+        emit_p3b_cose_from_mut(hs, "payload_nil_or_non_bstr", pay_names[i as usize], p)
+        i = i + 1
+    }
+
+    // 6. Signature length != 7856 (0, 1, 64, 4627, 7855, 7857, 8000, null, tstr)
+    let sig_lens: [i64; 7] = [0, 1, 64, 4627, 7855, 7857, 8000]
+    let sig_names: [string; 7] = ["sig_0", "sig_1", "sig_64", "sig_4627", "sig_7855", "sig_7857", "sig_8000"]
+    i = 0
+    while i < 7 {
+        let sl = sig_lens[i as usize]
+        p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+        p = mut_push_hex(p, "a0")
+        MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+        p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len)
+        if sl < 24 {
+            MUT_BUF[p as usize] = (0x40 + sl) as u8; p = p + 1
+        } else if sl <= 255 {
+            MUT_BUF[p as usize] = 0x58 as u8; p = p + 1
+            MUT_BUF[p as usize] = sl as u8; p = p + 1
+        } else {
+            MUT_BUF[p as usize] = 0x59 as u8; p = p + 1
+            MUT_BUF[p as usize] = ((sl >> 8) & 255) as u8; p = p + 1
+            MUT_BUF[p as usize] = (sl & 255) as u8; p = p + 1
+        }
+        var copy_n = sl
+        if copy_n > 7856 { copy_n = 7856 }
+        p = mut_push_bytes(p, &BASE_SIG, 0, copy_n)
+        var extra = sl - copy_n
+        while extra > 0 { MUT_BUF[p as usize] = 0 as u8; p = p + 1; extra = extra - 1 }
+        emit_p3b_cose_from_mut(hs, "sig_len_not_7856", sig_names[i as usize], p)
+        i = i + 1
+    }
+    p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "f6")
+    emit_p3b_cose_from_mut(hs, "sig_len_not_7856", "sig_null", p)
+
+    p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "60")
+    emit_p3b_cose_from_mut(hs, "sig_len_not_7856", "sig_tstr", p)
+
+    // 7. kid length != 16 (0, 1, 8, 15, 17, 32, tstr16, uint, null)
+    let kid_lens: [i64; 6] = [0, 1, 8, 15, 17, 32]
+    let kid_lnames: [string; 6] = ["kid_0", "kid_1", "kid_8", "kid_15", "kid_17", "kid_32"]
+    i = 0
+    while i < 6 {
+        let kl = kid_lens[i as usize]
+        let inner_len = 5 + (if kl < 24 { 1 } else { 2 }) + kl
+        p = mut_push_hex(0, "d284")
+        if inner_len < 24 {
+            MUT_BUF[p as usize] = (0x40 + inner_len) as u8; p = p + 1
+        } else {
+            MUT_BUF[p as usize] = 0x58 as u8; p = p + 1
+            MUT_BUF[p as usize] = inner_len as u8; p = p + 1
+        }
+        p = mut_push_hex(p, "a201383204")
+        if kl < 24 {
+            MUT_BUF[p as usize] = (0x40 + kl) as u8; p = p + 1
+        } else {
+            MUT_BUF[p as usize] = 0x58 as u8; p = p + 1
+            MUT_BUF[p as usize] = kl as u8; p = p + 1
+        }
+        var cpy = kl
+        if cpy > 16 { cpy = 16 }
+        p = mut_push_bytes(p, &kid_buf, 0, cpy)
+        var rem = kl - cpy
+        while rem > 0 { MUT_BUF[p as usize] = 0x41 as u8; p = p + 1; rem = rem - 1 }
+        p = mut_push_hex(p, "a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+        p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+        emit_p3b_cose_from_mut(hs, "kid_len_not_16", kid_lnames[i as usize], p)
+        i = i + 1
+    }
+    p = mut_push_hex(0, "d28456a201383204706b696430313233343536373839616263a0")
+    MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "kid_len_not_16", "kid_tstr16", p)
+
+    p = mut_push_hex(0, "d28446a20138320400a0")
+    MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "kid_len_not_16", "kid_uint", p)
+
+    p = mut_push_hex(0, "d28446a201383204f6a0")
+    MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "kid_len_not_16", "kid_null", p)
+
+    // 8. kid != SHA-256(pk)[0..16] + wrong pk_len
+    var kmut: [u8; 32] = [0; 32]
+    i = 0
+    while i < hs.base_cose_len { MUT_BUF[i as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    MUT_BUF[9] = ((MUT_BUF[9] as i64) ^ 1) as u8
+    emit_p3b_cose_from_mut(hs, "kid_mismatch", "kid_bit0_flip", hs.base_cose_len)
+
+    i = 0
+    while i < hs.base_cose_len { MUT_BUF[i as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    MUT_BUF[24] = ((MUT_BUF[24] as i64) ^ 0x80) as u8
+    emit_p3b_cose_from_mut(hs, "kid_mismatch", "kid_last_bit_flip", hs.base_cose_len)
+
+    i = 0
+    while i < hs.base_cose_len { MUT_BUF[i as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    compute_sha256_bytes(&BASE_PK, 0, 32)
+    i = 0
+    while i < 16 { MUT_BUF[(9 + i) as usize] = SHA_DIG[(16 + i) as usize]; i = i + 1 }
+    emit_p3b_cose_from_mut(hs, "kid_mismatch", "kid_sha256_second_half", hs.base_cose_len)
+
+    i = 0
+    while i < hs.base_cose_len { MUT_BUF[i as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    i = 0
+    while i < 16 { MUT_BUF[(9 + i) as usize] = BASE_PK[i as usize]; i = i + 1 }
+    emit_p3b_cose_from_mut(hs, "kid_mismatch", "kid_pk_seed", hs.base_cose_len)
+
+    i = 0
+    while i < hs.base_cose_len { MUT_BUF[i as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    i = 0
+    while i < 16 { MUT_BUF[(9 + i) as usize] = 0 as u8; i = i + 1 }
+    emit_p3b_cose_from_mut(hs, "kid_mismatch", "kid_all_zero", hs.base_cose_len)
+
+    // Wrong pk (other key's pk against key 0's cose)
+    i = 0
+    while i < 32 { kmut[i as usize] = KEY_PKS[(32 + i) as usize]; i = i + 1 }
+    emit_p3b_row(hs, "kid_mismatch", "wrong_pk_other_key", &kmut, 32, &BASE_AAD, hs.base_aad_len, &BASE_COSE, hs.base_cose_len)
+    emit_p3b_row(hs, "kid_mismatch", "pk_len_0", &BASE_PK, 0, &BASE_AAD, hs.base_aad_len, &BASE_COSE, hs.base_cose_len)
+    emit_p3b_row(hs, "kid_mismatch", "pk_len_16", &BASE_PK, 16, &BASE_AAD, hs.base_aad_len, &BASE_COSE, hs.base_cose_len)
+    emit_p3b_row(hs, "kid_mismatch", "pk_len_31", &BASE_PK, 31, &BASE_AAD, hs.base_aad_len, &BASE_COSE, hs.base_cose_len)
+    var pk33: [u8; 33] = [0; 33]
+    i = 0
+    while i < 32 { pk33[i as usize] = BASE_PK[i as usize]; i = i + 1 }
+    emit_p3b_row(hs, "kid_mismatch", "pk_len_33", &pk33, 33, &BASE_AAD, hs.base_aad_len, &BASE_COSE, hs.base_cose_len)
+
+    // 9. Tag != 18 or nested
+    // Untagged (strip leading 0xd2)
+    i = 1
+    while i < hs.base_cose_len { MUT_BUF[(i - 1) as usize] = BASE_COSE[i as usize]; i = i + 1 }
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "untagged", hs.base_cose_len - 1)
+
+    let bad_tags: [i64; 5] = [0xC0, 0xD0, 0xD1, 0xD3, 0xD7] // tags 0, 16, 17, 19, 23
+    let bad_tnames: [string; 5] = ["tag_0", "tag_16", "tag_17", "tag_19", "tag_23"]
+    i = 0
+    while i < 5 {
+        var k: i64 = 0
+        while k < hs.base_cose_len { MUT_BUF[k as usize] = BASE_COSE[k as usize]; k = k + 1 }
+        MUT_BUF[0] = bad_tags[i as usize] as u8
+        emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", bad_tnames[i as usize], hs.base_cose_len)
+        i = i + 1
+    }
+    // Tag 96 (0xd8 0x60), Tag 98 (0xd8 0x62)
+    p = mut_push_hex(0, "d860"); p = mut_push_bytes(p, &BASE_COSE, 1, hs.base_cose_len - 1)
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "tag_96", p)
+    p = mut_push_hex(0, "d862"); p = mut_push_bytes(p, &BASE_COSE, 1, hs.base_cose_len - 1)
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "tag_98", p)
+    // Nested 18(18(...))
+    MUT_BUF[0] = 0xD2 as u8
+    p = mut_push_bytes(1, &BASE_COSE, 0, hs.base_cose_len)
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "double_tag18", p)
+    // Nested tag 18 on element 0 (protected)
+    p = mut_push_hex(0, "d284d256"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "nested_tag18_elem0", p)
+    // Nested tag 18 inside protected bstr (h'd2 a2 ...')
+    p = mut_push_hex(0, "d28457d2"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "tag_not_18_or_nested", "tag18_inside_protected_bstr", p)
+
+    // 10. Array != 4 (0, 1, 2, 3, 5, map, bstr)
+    p = mut_push_hex(0, "d280")
+    emit_p3b_cose_from_mut(hs, "array_not_4", "array_0", p)
+    p = mut_push_hex(0, "d28156"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    emit_p3b_cose_from_mut(hs, "array_not_4", "array_1", p)
+    p = mut_push_hex(0, "d28256"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22); p = mut_push_hex(p, "a0")
+    emit_p3b_cose_from_mut(hs, "array_not_4", "array_2", p)
+    p = mut_push_hex(0, "d283"); p = mut_push_bytes(p, &BASE_COSE, 2, 24 + 1 + hs.base_pay_len)
+    emit_p3b_cose_from_mut(hs, "array_not_4", "array_3", p)
+    p = mut_push_bytes(0, &BASE_COSE, 0, hs.base_cose_len)
+    MUT_BUF[1] = 0x85 as u8
+    MUT_BUF[p as usize] = 0xF6 as u8; p = p + 1
+    emit_p3b_cose_from_mut(hs, "array_not_4", "array_5", p)
+    p = mut_push_hex(0, "d2a0")
+    emit_p3b_cose_from_mut(hs, "array_not_4", "tag18_map", p)
+    p = mut_push_hex(0, "d240")
+    emit_p3b_cose_from_mut(hs, "array_not_4", "tag18_bstr", p)
+
+    // 11. Non-canonical encodings (outer & inner)
+    // Outer non-minimal tag 18 (0xd8 0x12)
+    p = mut_push_hex(0, "d812"); p = mut_push_bytes(p, &BASE_COSE, 1, hs.base_cose_len - 1)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_nonminimal_tag18", p)
+    // Outer non-minimal array 4 (0x98 0x04)
+    p = mut_push_hex(0, "d29804"); p = mut_push_bytes(p, &BASE_COSE, 2, hs.base_cose_len - 2)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_nonminimal_arr4", p)
+    // Outer non-minimal bstr head on protected (0x58 0x16)
+    p = mut_push_hex(0, "d2845816"); p = mut_push_bytes(p, &BASE_COSE, 3, hs.base_cose_len - 3)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_nonminimal_prot_bstr", p)
+    // Outer non-minimal sig bstr head (0x5a 00 00 1e b0)
+    let sig_head_off = 26 + 1 + hs.base_pay_len
+    p = mut_push_bytes(0, &BASE_COSE, 0, sig_head_off)
+    p = mut_push_hex(p, "5a00001eb0")
+    p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_nonminimal_sig_bstr", p)
+    // Outer indefinite array (0x9f ... 0xff)
+    p = mut_push_hex(0, "d29f"); p = mut_push_bytes(p, &BASE_COSE, 2, hs.base_cose_len - 2)
+    MUT_BUF[p as usize] = 0xFF as u8; p = p + 1
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_indef_array", p)
+    // Outer indefinite unprotected map (0xbf 0xff)
+    p = mut_push_bytes(0, &BASE_COSE, 0, 25)
+    p = mut_push_hex(p, "bfff")
+    p = mut_push_bytes(p, &BASE_COSE, 26, hs.base_cose_len - 26)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_indef_unprot", p)
+    // Outer indefinite bstr payload (0x5f 0x40 0xff)
+    p = mut_push_bytes(0, &BASE_COSE, 0, 26)
+    p = mut_push_hex(p, "5f40ff")
+    p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_indef_payload", p)
+    // Outer reserved AI (0x1c, 0x1d, 0x1e) & major 7 (0xf7 undefined, 0xf820, 0xf93c00 float16)
+    p = mut_push_hex(0, "1c"); emit_p3b_cose_from_mut(hs, "non_canonical", "outer_reserved_ai28", p)
+    p = mut_push_hex(0, "1d"); emit_p3b_cose_from_mut(hs, "non_canonical", "outer_reserved_ai29", p)
+    p = mut_push_hex(0, "1e"); emit_p3b_cose_from_mut(hs, "non_canonical", "outer_reserved_ai30", p)
+    p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22); p = mut_push_hex(p, "a0f7591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_undef_f7", p)
+    p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22); p = mut_push_hex(p, "a0f93c00591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "outer_float16", p)
+    // Invalid UTF-8 tstr in protected
+    p = mut_push_hex(0, "d2845819a30138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_hex(p, "62c32800a0"); MUT_BUF[p as usize] = (0x40 + hs.base_pay_len) as u8; p = p + 1
+    p = mut_push_bytes(p, &BASE_PAY, 0, hs.base_pay_len); p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_invalid_utf8", p)
+    // Inner unsorted protected map: {4: kid, 1: -51}
+    p = mut_push_hex(0, "d28456a20450"); p = mut_push_bytes(p, &kid_buf, 0, 16); p = mut_push_hex(p, "013832")
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_unsorted_keys", p)
+    // Inner duplicate protected keys: {1: -51, 1: -51}
+    p = mut_push_hex(0, "d28447a2013832013832")
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_duplicate_keys", p)
+    // Inner non-minimal map (b8 02), key (18 01), alg (39 00 32), kid bstr (58 10)
+    p = mut_push_hex(0, "d28457b802"); p = mut_push_bytes(p, &KEY_PROTS, 1, 21)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_nonminimal_map", p)
+
+    p = mut_push_hex(0, "d28457a2180138320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_nonminimal_key1", p)
+
+    p = mut_push_hex(0, "d28457a2013900320450"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_nonminimal_alg", p)
+
+    p = mut_push_hex(0, "d28457a2013832045810"); p = mut_push_bytes(p, &kid_buf, 0, 16)
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_nonminimal_kid_bstr", p)
+
+    // Inner indefinite map
+    p = mut_push_hex(0, "d28457bf"); p = mut_push_bytes(p, &KEY_PROTS, 1, 21); p = mut_push_hex(p, "ff")
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_indef_map", p)
+
+    // Inner trailing byte inside protected bstr
+    p = mut_push_hex(0, "d28457"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22); p = mut_push_hex(p, "00")
+    p = mut_push_bytes(p, &BASE_COSE, 25, hs.base_cose_len - 25)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "inner_trailing_byte", p)
+
+    // Truncated outer & empty input
+    emit_p3b_cose_from_mut(hs, "non_canonical", "empty_cose", 0)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "truncated_1byte", 1)
+    emit_p3b_cose_from_mut(hs, "non_canonical", "truncated_minus1", hs.base_cose_len - 1)
+
+    // 12. Trailing bytes on outer object
+    p = mut_push_bytes(0, &BASE_COSE, 0, hs.base_cose_len)
+    MUT_BUF[p as usize] = 0x00 as u8
+    emit_p3b_cose_from_mut(hs, "trailing_bytes", "trailing_00", p + 1)
+
+    MUT_BUF[p as usize] = 0xF6 as u8
+    emit_p3b_cose_from_mut(hs, "trailing_bytes", "trailing_f6", p + 1)
+
+    MUT_BUF[p as usize] = 0xD2 as u8
+    MUT_BUF[(p + 1) as usize] = 0x84 as u8
+    emit_p3b_cose_from_mut(hs, "trailing_bytes", "trailing_d284", p + 2)
+
+    // 13. Size > 69632 (69633 and 69700)
+    // Build canonical 69700-byte COSE_Sign1 shell (pay_len = 69700 - 7888 = 61812)
+    p = mut_push_hex(0, "d28456"); p = mut_push_bytes(p, &KEY_PROTS, 0, 22)
+    p = mut_push_hex(p, "a059f174") // 0xf174 = 61812
+    i = 0
+    while i < 61812 { MUT_BUF[p as usize] = 0xAA as u8; p = p + 1; i = i + 1 }
+    p = mut_push_hex(p, "591eb0"); p = mut_push_bytes(p, &BASE_SIG, 0, 7856)
+    emit_p3b_cose_from_mut(hs, "size_over_69632", "size_69700", p)
+
+    close_write_slot(hs, 0)
+}
+
+// ============================================================================
+// P3c TASK PLAN STAGING (exhaustive all-bits on 3 objects + random on rest)
+// ============================================================================
+
+fn emit_p3c_task(hs: &!HarnessState, obj_idx: i64, mode: string, region: string, byte_off: i64, bit_idx: i64) with IO, Mut, Panic, Div {
+    (*hs).p3c_total = (*hs).p3c_total + 1
+    if str_eq(region, "protected") { (*hs).p3c_prot_total = (*hs).p3c_prot_total + 1 }
+    else if str_eq(region, "payload") { (*hs).p3c_pay_total = (*hs).p3c_pay_total + 1 }
+    else if str_eq(region, "external_aad") { (*hs).p3c_aad_total = (*hs).p3c_aad_total + 1 }
+    else { (*hs).p3c_sig_total = (*hs).p3c_sig_total + 1 }
+
+    w_dec(hs, 0, obj_idx)
+    w_str(hs, 0, "\tv")
+    w_dec(hs, 0, obj_idx)
+    w_byte(hs, 0, 9)
+    w_str(hs, 0, mode)
+    w_byte(hs, 0, 9)
+    w_str(hs, 0, region)
+    w_byte(hs, 0, 9)
+    w_dec(hs, 0, byte_off)
+    w_byte(hs, 0, 9)
+    w_dec(hs, 0, bit_idx)
+    w_byte(hs, 0, 10)
+}
+
+fn emit_all_bits_region(hs: &!HarnessState, obj_idx: i64, region: string, rlen: i64) with IO, Mut, Panic, Div {
+    var b: i64 = 0
+    while b < rlen {
+        var bit: i64 = 0
+        while bit < 8 {
+            emit_p3c_task(hs, obj_idx, "exhaustive", region, b, bit)
+            bit = bit + 1
+        }
+        b = b + 1
+    }
+}
+
+fn emit_rand_flips_region(hs: &!HarnessState, obj_idx: i64, region: string, rlen: i64, nflips: i64) with IO, Mut, Panic, Div {
+    if rlen <= 0 { return }
+    var k: i64 = 0
+    while k < nflips {
+        let b = sm64_range(hs, rlen)
+        let bit = sm64_range(hs, 8)
+        emit_p3c_task(hs, obj_idx, "random", region, b, bit)
+        k = k + 1
+    }
+}
+
+fn stage_p3c_tasks(hs: &!HarnessState, out_dir: string) with IO, Mut, Panic, Div {
+    set_path_join(&!PATH_A, out_dir, "corpus/p3a_valid.tsv")
+    open_read_path_a(hs, 0)
+    set_path_join(&!PATH_A, out_dir, "corpus/p3c_tasks.tsv")
+    open_write_path_a(hs, 0)
+
+    var obj_idx: i64 = 0
+    while read_line_slot(hs, 0) != 0 {
+        if hs.line_a_len == 0 { continue }
+        split_line_a(hs)
+        if hs.fa_cnt < 10 { continue }
+
+        let aad_len = hs.fa_len[2] >> 1
+        let prot_len = fa_to_dec(hs, 5)
+        let pay_len = fa_to_dec(hs, 7)
+        let sig_len = fa_to_dec(hs, 9)
+
+        if hs.is_smoke != 0 {
+            if obj_idx == 0 {
+                (*hs).p3c_exh_objects = (*hs).p3c_exh_objects + 1
+                emit_rand_flips_region(hs, obj_idx, "protected", prot_len, 4)
+                emit_rand_flips_region(hs, obj_idx, "payload", pay_len, 4)
+                emit_rand_flips_region(hs, obj_idx, "external_aad", aad_len, 4)
+                emit_rand_flips_region(hs, obj_idx, "signature", sig_len, 4)
+            } else {
+                (*hs).p3c_rand_objects = (*hs).p3c_rand_objects + 1
+                emit_rand_flips_region(hs, obj_idx, "protected", prot_len, 2)
+                emit_rand_flips_region(hs, obj_idx, "payload", pay_len, 2)
+                emit_rand_flips_region(hs, obj_idx, "external_aad", aad_len, 2)
+                emit_rand_flips_region(hs, obj_idx, "signature", sig_len, 2)
+            }
+        } else if obj_idx < 3 {
+            (*hs).p3c_exh_objects = (*hs).p3c_exh_objects + 1
+            emit_all_bits_region(hs, obj_idx, "protected", prot_len)
+            emit_all_bits_region(hs, obj_idx, "payload", pay_len)
+            emit_all_bits_region(hs, obj_idx, "external_aad", aad_len)
+            emit_all_bits_region(hs, obj_idx, "signature", sig_len)
+        } else {
+            (*hs).p3c_rand_objects = (*hs).p3c_rand_objects + 1
+            emit_rand_flips_region(hs, obj_idx, "protected", prot_len, 2)
+            emit_rand_flips_region(hs, obj_idx, "payload", pay_len, 2)
+            emit_rand_flips_region(hs, obj_idx, "external_aad", aad_len, 2)
+            emit_rand_flips_region(hs, obj_idx, "signature", sig_len, 4)
+        }
+        obj_idx = obj_idx + 1
+    }
+
+    close_read_slot(hs, 0)
+    close_write_slot(hs, 0)
+}
+
+// ============================================================================
+// BATCHED VERIFICATION RUNNERS (P3a, P3b, P3d) & SHARDED P3c EVALUATOR
+// ============================================================================
+
+fn append_stdin_str(hs: &!HarnessState, s: string) with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        CHILD_STDIN[(*hs).child_stdin_len as usize] = str_char_at(s, i) as u8
+        (*hs).child_stdin_len = (*hs).child_stdin_len + 1
+        i = i + 1
+    }
+}
+
+fn append_stdin_line_a_slice(hs: &!HarnessState, off: i64, len: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < len {
+        CHILD_STDIN[(*hs).child_stdin_len as usize] = LINE_A[(off + i) as usize]
+        (*hs).child_stdin_len = (*hs).child_stdin_len + 1
+        i = i + 1
+    }
+}
+
+fn parse_stdout_result_lines(
+    hs: &HarnessState,
+    res_ok: &![i64; 64],
+    res_slh: &![i64; 64],
+    expect_n: i64,
+) with IO, Mut, Panic {
+    var ridx: i64 = 0
+    var pos: i64 = 0
+    let n = hs.child_stdout_len
+    while pos < n && ridx < expect_n {
+        var lend = pos
+        while lend < n && ((CHILD_STDOUT[lend as usize] as i64) & 255) != 10 {
+            lend = lend + 1
+        }
+        // Parse RESULT\t<id>\t<ACCEPT|REJECT>\t<slh_calls>\t...
+        var f_start: [i64; 8] = [0; 8]
+        var f_len: [i64; 8] = [0; 8]
+        var fc: i64 = 0
+        var cur = pos
+        var k = pos
+        while k <= lend {
+            let sep = if k == lend { true } else { ((CHILD_STDOUT[k as usize] as i64) & 255) == 9 }
+            if sep {
+                if fc < 8 {
+                    f_start[fc as usize] = cur
+                    f_len[fc as usize] = k - cur
+                    fc = fc + 1
+                }
+                cur = k + 1
+            }
+            k = k + 1
+        }
+        if fc >= 4 && ((CHILD_STDOUT[f_start[0] as usize] as i64) & 255) == 82 {
+            // 'A' (65) => 1, 'R' (82) => 0
+            let vch = (CHILD_STDOUT[f_start[2] as usize] as i64) & 255
+            (*res_ok)[ridx as usize] = if vch == 65 { 1 } else { 0 }
+            var slh_v: i64 = 0
+            var si: i64 = 0
+            while si < f_len[3] {
+                let d = ((CHILD_STDOUT[(f_start[3] + si) as usize] as i64) & 255) - 48
+                slh_v = slh_v * 10 + d
+                si = si + 1
+            }
+            (*res_slh)[ridx as usize] = slh_v
+            ridx = ridx + 1
+        }
+        pos = lend + 1
+    }
+    if ridx != expect_n {
+        die_err("batch-tsv result count mismatch")
+    }
+}
+
+fn eval_batch_corpus(
+    hs: &!HarnessState,
+    phase: string,
+    corpus_rel: string,
+    out_rel: string,
+    pk_col: i64,
+    aad_col: i64,
+    cose_col: i64,
+    out_dir: string,
+    sio_bin: string,
+    twin_bin: string,
+) with IO, Mut, Panic, Div {
+    set_path_join(&!PATH_A, out_dir, corpus_rel)
+    open_read_path_a(hs, 0)
+    set_path_join(&!PATH_A, out_dir, out_rel)
+    open_write_path_a(hs, 0)
+
+    w_str(hs, 0, "id\tphase\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+
+    var batch_ids_off: [i64; 64] = [0; 64]
+    var batch_ids_len: [i64; 64] = [0; 64]
+    var sio_ok: [i64; 64] = [0; 64]
+    var sio_slh: [i64; 64] = [0; 64]
+    var twin_ok: [i64; 64] = [0; 64]
+    var twin_slh: [i64; 64] = [0; 64]
+
+    // Accumulate up to 16 rows or 900,000 bytes in CHILD_STDIN per batch
+    var done: bool = false
+    while !done {
+        (*hs).child_stdin_len = 0
+        var batch_n: i64 = 0
+        var id_arena_used: i64 = 0
+        // Reuse LINE_B temporarily as batch ID buffer
+        while batch_n < 16 && (*hs).child_stdin_len < 900000 {
+            if read_line_slot(hs, 0) == 0 {
+                done = true
+                break
+            }
+            if hs.line_a_len == 0 { continue }
+            split_line_a(hs)
+            if hs.fa_cnt <= cose_col { continue }
+
+            batch_ids_off[batch_n as usize] = id_arena_used
+            var idl = hs.fa_len[0]
+            if idl > 128 { idl = 128 }
+            batch_ids_len[batch_n as usize] = idl
+            var k: i64 = 0
+            while k < idl {
+                LINE_B[(id_arena_used + k) as usize] = LINE_A[(hs.fa_off[0] + k) as usize]
+                k = k + 1
+            }
+            id_arena_used = id_arena_used + idl
+
+            append_stdin_str(hs, "VERIFY\t")
+            append_stdin_line_a_slice(hs, hs.fa_off[0], hs.fa_len[0])
+            append_stdin_str(hs, "\t")
+            append_stdin_line_a_slice(hs, hs.fa_off[pk_col as usize], hs.fa_len[pk_col as usize])
+            append_stdin_str(hs, "\t")
+            append_stdin_line_a_slice(hs, hs.fa_off[aad_col as usize], hs.fa_len[aad_col as usize])
+            append_stdin_str(hs, "\t")
+            append_stdin_line_a_slice(hs, hs.fa_off[cose_col as usize], hs.fa_len[cose_col as usize])
+            append_stdin_str(hs, "\n")
+            batch_n = batch_n + 1
+        }
+        if batch_n == 0 { break }
+
+        // Save stdin length because twin needs the exact same stdin
+        let saved_stdin_len = hs.child_stdin_len
+
+        clear_exec_args(sio_bin)
+        set_exec_arg_str(0, "batch-tsv")
+        spawn_exec(hs, 120000)
+        check_child_exit_zero(hs, "cose_verify_sio batch-tsv failed")
+        parse_stdout_result_lines(hs, &!sio_ok, &!sio_slh, batch_n)
+
+        (*hs).child_stdin_len = saved_stdin_len
+        clear_exec_args(twin_bin)
+        set_exec_arg_str(0, "batch-tsv")
+        spawn_exec(hs, 120000)
+        check_child_exit_zero(hs, "cose_c3_twin batch-tsv failed")
+        parse_stdout_result_lines(hs, &!twin_ok, &!twin_slh, batch_n)
+
+        var bi: i64 = 0
+        while bi < batch_n {
+            let so = sio_ok[bi as usize]
+            let ss = sio_slh[bi as usize]
+            let to = twin_ok[bi as usize]
+            let ts = twin_slh[bi as usize]
+
+            w_line_b_slice(hs, 0, batch_ids_off[bi as usize], batch_ids_len[bi as usize])
+            w_byte(hs, 0, 9); w_str(hs, 0, phase)
+            w_byte(hs, 0, 9); if so != 0 { w_str(hs, 0, "ACCEPT") } else { w_str(hs, 0, "REJECT") }
+            w_byte(hs, 0, 9); w_dec(hs, 0, ss)
+            w_byte(hs, 0, 9); if to != 0 { w_str(hs, 0, "ACCEPT") } else { w_str(hs, 0, "REJECT") }
+            w_byte(hs, 0, 9); w_dec(hs, 0, ts)
+            w_byte(hs, 0, 10)
+
+            if so != to || ss != ts {
+                // Re-scan stdin line bi to log exact full input on anomaly
+                (*hs).anomalies = (*hs).anomalies + 1
+                w_line_b_slice(hs, 2, batch_ids_off[bi as usize], batch_ids_len[bi as usize])
+                w_byte(hs, 2, 9); w_str(hs, 2, phase)
+                w_byte(hs, 2, 9); if so != 0 { w_str(hs, 2, "ACCEPT") } else { w_str(hs, 2, "REJECT") }
+                w_str(hs, 2, ":"); w_dec(hs, 2, ss)
+                w_byte(hs, 2, 9); if to != 0 { w_str(hs, 2, "ACCEPT") } else { w_str(hs, 2, "REJECT") }
+                w_str(hs, 2, ":"); w_dec(hs, 2, ts)
+                w_byte(hs, 2, 9)
+                // Extract bi-th line from CHILD_STDIN (after "VERIFY\t<id>\t")
+                var lnum: i64 = 0
+                var sp: i64 = 0
+                while sp < saved_stdin_len {
+                    var le = sp
+                    while le < saved_stdin_len && ((CHILD_STDIN[le as usize] as i64) & 255) != 10 {
+                        le = le + 1
+                    }
+                    if lnum == bi {
+                        // skip first two tabs ("VERIFY\t<id>\t")
+                        var tabs: i64 = 0
+                        var p2 = sp
+                        while p2 < le && tabs < 2 {
+                            if ((CHILD_STDIN[p2 as usize] as i64) & 255) == 9 { tabs = tabs + 1 }
+                            p2 = p2 + 1
+                        }
+                        while p2 < le {
+                            w_byte(hs, 2, (CHILD_STDIN[p2 as usize] as i64) & 255)
+                            p2 = p2 + 1
+                        }
+                        break
+                    }
+                    lnum = lnum + 1
+                    sp = le + 1
+                }
+                w_byte(hs, 2, 10)
+                w_flush(hs, 2)
+            }
+
+            if str_eq(phase, "P3a") {
+                (*hs).p3a_total = (*hs).p3a_total + 1
+                if so != 0 { (*hs).p3a_sio_accept = (*hs).p3a_sio_accept + 1 }
+                if to != 0 { (*hs).p3a_twin_accept = (*hs).p3a_twin_accept + 1 }
+            } else if str_eq(phase, "P3b") {
+                if so == 0 && ss == 0 { (*hs).p3b_sio_reject_zero = (*hs).p3b_sio_reject_zero + 1 }
+                if to == 0 && ts == 0 { (*hs).p3b_twin_reject_zero = (*hs).p3b_twin_reject_zero + 1 }
+                if ss != 0 || ts != 0 { (*hs).p3b_nonzero_slh = (*hs).p3b_nonzero_slh + 1 }
+            } else if str_eq(phase, "P3d") {
+                if bi == 0 && so != 0 && to != 0 { (*hs).p3d_69632_ok = 1 }
+                if bi == 1 && so == 0 && ss == 0 && to == 0 && ts == 0 { (*hs).p3d_69633_refused_zero = 1 }
+            }
+            bi = bi + 1
+        }
+    }
+
+    close_read_slot(hs, 0)
+    close_write_slot(hs, 0)
+}
+
+fn run_p3c_parallel(
+    hs: &!HarnessState,
+    out_dir: string,
+    sio_bin: string,
+    twin_bin: string,
+) with IO, Mut, Panic, Div {
+    let nw = hs.num_workers
+
+    // 1. Spawn nw parallel Sounio shards
+    var sh: i64 = 0
+    while sh < nw {
+        clear_exec_args(sio_bin)
+        set_exec_arg_str(0, "p3c-shard")
+        set_path_join(&!PATH_A, out_dir, "corpus/p3a_valid.tsv")
+        set_exec_arg_path_a(1)
+        set_path_join(&!PATH_A, out_dir, "corpus/p3c_tasks.tsv")
+        set_exec_arg_path_a(2)
+        set_exec_arg_dec(3, sh)
+        set_exec_arg_dec(4, nw)
+        set_path_join_num(&!PATH_A, out_dir, "tmp/p3c_sio_", sh, ".tsv")
+        set_exec_arg_path_a(5)
+        spawn_bg()
+        sh = sh + 1
+    }
+    sh = 0
+    while sh < nw {
+        wait_one_bg(hs, "cose_verify_sio p3c-shard failed")
+        sh = sh + 1
+    }
+
+    // 2. Spawn nw parallel C++23 twin shards
+    sh = 0
+    while sh < nw {
+        clear_exec_args(twin_bin)
+        set_exec_arg_str(0, "p3c-shard")
+        set_path_join(&!PATH_A, out_dir, "corpus/p3a_valid.tsv")
+        set_exec_arg_path_a(1)
+        set_path_join(&!PATH_A, out_dir, "corpus/p3c_tasks.tsv")
+        set_exec_arg_path_a(2)
+        set_exec_arg_dec(3, sh)
+        set_exec_arg_dec(4, nw)
+        set_path_join_num(&!PATH_A, out_dir, "tmp/p3c_twin_", sh, ".tsv")
+        set_exec_arg_path_a(5)
+        spawn_bg()
+        sh = sh + 1
+    }
+    sh = 0
+    while sh < nw {
+        wait_one_bg(hs, "cose_c3_twin p3c-shard failed")
+        sh = sh + 1
+    }
+
+    // 3. Merge shards and verify 100% refusal + 100% Sounio/twin agreement
+    set_path_join(&!PATH_A, out_dir, "results/p3c_results.tsv")
+    open_write_path_a(hs, 0)
+    w_str(hs, 0, "obj_id\tmode\tregion\tbyte_off\tbit_idx\tsio_verdict\tsio_slh\ttwin_verdict\ttwin_slh\n")
+
+    var prot_refused: i64 = 0
+    var pay_refused: i64 = 0
+    var aad_refused: i64 = 0
+    var sig_refused: i64 = 0
+    var merged_rows: i64 = 0
+
+    sh = 0
+    while sh < nw {
+        set_path_join_num(&!PATH_A, out_dir, "tmp/p3c_sio_", sh, ".tsv")
+        open_read_path_a(hs, 0)
+        set_path_join_num(&!PATH_A, out_dir, "tmp/p3c_twin_", sh, ".tsv")
+        open_read_path_a(hs, 1)
+
+        while true {
+            let ra = read_line_slot(hs, 0)
+            let rb = read_line_slot(hs, 1)
+            if ra == 0 && rb == 0 { break }
+            if ra != rb { die_err("p3c shard row count mismatch") }
+            if hs.line_a_len == 0 && hs.line_b_len == 0 { continue }
+
+            split_line_a(hs)
+            split_line_b(hs)
+            if hs.fa_cnt < 7 || hs.fb_cnt < 7 { die_err("malformed p3c shard output") }
+
+            let sio_is_r = fa_eq_lit(hs, 5, "R")
+            let twin_is_r = fb_eq_lit(hs, 5, "R")
+            let sio_slh = fa_to_dec(hs, 6)
+            let twin_slh = fb_to_dec(hs, 6)
+
+            if sio_is_r { (*hs).p3c_sio_reject = (*hs).p3c_sio_reject + 1 }
+            if twin_is_r { (*hs).p3c_twin_reject = (*hs).p3c_twin_reject + 1 }
+            if sio_is_r && twin_is_r {
+                if fa_eq_lit(hs, 2, "protected") { prot_refused = prot_refused + 1 }
+                else if fa_eq_lit(hs, 2, "payload") { pay_refused = pay_refused + 1 }
+                else if fa_eq_lit(hs, 2, "external_aad") { aad_refused = aad_refused + 1 }
+                else { sig_refused = sig_refused + 1 }
+            }
+
+            if (sio_is_r != twin_is_r) || (sio_slh != twin_slh) {
+                (*hs).anomalies = (*hs).anomalies + 1
+                w_line_a_slice(hs, 2, hs.fa_off[0], hs.fa_len[0])
+                w_str(hs, 2, "\tP3c\t")
+                w_line_a_slice(hs, 2, hs.fa_off[5], hs.fa_len[5])
+                w_str(hs, 2, ":")
+                w_dec(hs, 2, sio_slh)
+                w_str(hs, 2, "\t")
+                w_line_b_slice(hs, 2, hs.fb_off[5], hs.fb_len[5])
+                w_str(hs, 2, ":")
+                w_dec(hs, 2, twin_slh)
+                w_str(hs, 2, "\tregion=")
+                w_line_a_slice(hs, 2, hs.fa_off[2], hs.fa_len[2])
+                w_str(hs, 2, ",off=")
+                w_line_a_slice(hs, 2, hs.fa_off[3], hs.fa_len[3])
+                w_str(hs, 2, ",bit=")
+                w_line_a_slice(hs, 2, hs.fa_off[4], hs.fa_len[4])
+                w_byte(hs, 2, 10)
+                w_flush(hs, 2)
+            }
+
+            w_line_a_slice(hs, 0, hs.fa_off[0], hs.fa_len[0])
+            w_byte(hs, 0, 9); w_line_a_slice(hs, 0, hs.fa_off[1], hs.fa_len[1])
+            w_byte(hs, 0, 9); w_line_a_slice(hs, 0, hs.fa_off[2], hs.fa_len[2])
+            w_byte(hs, 0, 9); w_line_a_slice(hs, 0, hs.fa_off[3], hs.fa_len[3])
+            w_byte(hs, 0, 9); w_line_a_slice(hs, 0, hs.fa_off[4], hs.fa_len[4])
+            w_byte(hs, 0, 9); w_line_a_slice(hs, 0, hs.fa_off[5], hs.fa_len[5])
+            w_byte(hs, 0, 9); w_dec(hs, 0, sio_slh)
+            w_byte(hs, 0, 9); w_line_b_slice(hs, 0, hs.fb_off[5], hs.fb_len[5])
+            w_byte(hs, 0, 9); w_dec(hs, 0, twin_slh)
+            w_byte(hs, 0, 10)
+            merged_rows = merged_rows + 1
+        }
+        close_read_slot(hs, 0)
+        close_read_slot(hs, 1)
+        sh = sh + 1
+    }
+    close_write_slot(hs, 0)
+    if merged_rows != hs.p3c_total { die_err("p3c merged rows != p3c_total") }
+
+    set_path_join(&!PATH_A, out_dir, "results/p3c_summary.tsv")
+    open_write_path_a(hs, 0)
+    w_str(hs, 0, "region\ttotal\tboth_refused\n")
+    w_str(hs, 0, "protected\t"); w_dec(hs, 0, hs.p3c_prot_total); w_byte(hs, 0, 9); w_dec(hs, 0, prot_refused); w_byte(hs, 0, 10)
+    w_str(hs, 0, "payload\t"); w_dec(hs, 0, hs.p3c_pay_total); w_byte(hs, 0, 9); w_dec(hs, 0, pay_refused); w_byte(hs, 0, 10)
+    w_str(hs, 0, "external_aad\t"); w_dec(hs, 0, hs.p3c_aad_total); w_byte(hs, 0, 9); w_dec(hs, 0, aad_refused); w_byte(hs, 0, 10)
+    w_str(hs, 0, "signature\t"); w_dec(hs, 0, hs.p3c_sig_total); w_byte(hs, 0, 9); w_dec(hs, 0, sig_refused); w_byte(hs, 0, 10)
+    close_write_slot(hs, 0)
+}
+
+// ============================================================================
+// P3e CHECK & SUMMARY / RECEIPT OUTPUT
+// ============================================================================
+
+fn eval_p3e_and_write_summary(hs: &!HarnessState, out_dir: string) with IO, Mut, Panic, Div {
+    let c1_main_sha = "80e571b2676933b80e1212baacaa52b56ef2adcbde67bc18d393edeceb084c2f"
+    let c2_main_sha = "214f9b5e56bf89d01823f1ece06e40e1f6603e9f0c48e3bf4c49fa3722352ac1"
+
+    (*hs).p3e_c1_match = if sha256_file_eq("stdlib/crypto/cbor.sio", c1_main_sha) { 1 } else { 0 }
+    (*hs).p3e_c2_match = if sha256_file_eq("stdlib/crypto/slh_dsa_sha2_128s.sio", c2_main_sha) { 1 } else { 0 }
+
+    set_path_join(&!PATH_A, out_dir, "results/p3e_results.tsv")
+    open_write_path_a(hs, 0)
+    w_str(hs, 0, "check\tvalue\tstatus\n")
+    w_str(hs, 0, "signatures_created\t"); w_dec(hs, 0, hs.signatures_created); w_str(hs, 0, "\t")
+    if hs.signatures_created == 0 { w_str(hs, 0, "PASS\n") } else { w_str(hs, 0, "FAIL\n") }
+    w_str(hs, 0, "cbor_sha256_eq_main\t"); w_str(hs, 0, c1_main_sha); w_str(hs, 0, "\t")
+    if hs.p3e_c1_match != 0 { w_str(hs, 0, "PASS\n") } else { w_str(hs, 0, "FAIL\n") }
+    w_str(hs, 0, "slh_dsa_sha2_128s_sha256_eq_main\t"); w_str(hs, 0, c2_main_sha); w_str(hs, 0, "\t")
+    if hs.p3e_c2_match != 0 { w_str(hs, 0, "PASS\n") } else { w_str(hs, 0, "FAIL\n") }
+    close_write_slot(hs, 0)
+
+    sample_process_rusage(hs)
+    let wall_ms = now_ms() - hs.start_ms
+
+    let p3a_min = if hs.is_smoke != 0 { 4 } else { 200 }
+    let p3a_held = hs.p3a_total >= p3a_min && hs.p3a_sio_accept == hs.p3a_total && hs.p3a_twin_accept == hs.p3a_total && hs.p3a_oss_verify == hs.p3a_total && hs.anomalies == 0
+    let p3b_held = hs.p3b_total >= 100 && hs.p3b_sio_reject_zero == hs.p3b_total && hs.p3b_twin_reject_zero == hs.p3b_total && hs.p3b_nonzero_slh == 0 && hs.anomalies == 0
+    let p3c_held = hs.p3c_total > 0 && hs.p3c_sio_reject == hs.p3c_total && hs.p3c_twin_reject == hs.p3c_total && hs.anomalies == 0
+    let p3d_held = hs.p3d_69632_ok != 0 && hs.p3d_69633_refused_zero != 0 && hs.anomalies == 0
+    let p3e_held = hs.signatures_created == 0 && hs.p3e_c1_match != 0 && hs.p3e_c2_match != 0
+
+    set_path_join(&!PATH_A, out_dir, "results/summary.tsv")
+    open_write_path_a(hs, 0)
+    w_str(hs, 0, "metric\tvalue\n")
+    w_str(hs, 0, "wall_ms\t"); w_dec(hs, 0, wall_ms); w_byte(hs, 0, 10)
+    w_str(hs, 0, "max_rss_kb\t"); w_dec(hs, 0, hs.max_rss_kb); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3a_total\t"); w_dec(hs, 0, hs.p3a_total); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3a_sio_accept\t"); w_dec(hs, 0, hs.p3a_sio_accept); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3a_twin_accept\t"); w_dec(hs, 0, hs.p3a_twin_accept); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3a_oss_verify\t"); w_dec(hs, 0, hs.p3a_oss_verify); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3b_total\t"); w_dec(hs, 0, hs.p3b_total); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3b_sio_reject_zero\t"); w_dec(hs, 0, hs.p3b_sio_reject_zero); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3b_twin_reject_zero\t"); w_dec(hs, 0, hs.p3b_twin_reject_zero); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3c_total\t"); w_dec(hs, 0, hs.p3c_total); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3c_exh_objects\t"); w_dec(hs, 0, hs.p3c_exh_objects); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3c_rand_objects\t"); w_dec(hs, 0, hs.p3c_rand_objects); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3c_sio_reject\t"); w_dec(hs, 0, hs.p3c_sio_reject); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3c_twin_reject\t"); w_dec(hs, 0, hs.p3c_twin_reject); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3d_69632_ok\t"); w_dec(hs, 0, hs.p3d_69632_ok); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3d_69633_refused_zero\t"); w_dec(hs, 0, hs.p3d_69633_refused_zero); w_byte(hs, 0, 10)
+    w_str(hs, 0, "signatures_created\t"); w_dec(hs, 0, hs.signatures_created); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3e_c1_match\t"); w_dec(hs, 0, hs.p3e_c1_match); w_byte(hs, 0, 10)
+    w_str(hs, 0, "p3e_c2_match\t"); w_dec(hs, 0, hs.p3e_c2_match); w_byte(hs, 0, 10)
+    w_str(hs, 0, "anomalies\t"); w_dec(hs, 0, hs.anomalies); w_byte(hs, 0, 10)
+    w_str(hs, 0, "P3a\t"); if p3a_held { w_str(hs, 0, "held\n") } else { w_str(hs, 0, "failed\n") }
+    w_str(hs, 0, "P3b\t"); if p3b_held { w_str(hs, 0, "held\n") } else { w_str(hs, 0, "failed\n") }
+    w_str(hs, 0, "P3c\t"); if p3c_held { w_str(hs, 0, "held\n") } else { w_str(hs, 0, "failed\n") }
+    w_str(hs, 0, "P3d\t"); if p3d_held { w_str(hs, 0, "held\n") } else { w_str(hs, 0, "failed\n") }
+    w_str(hs, 0, "P3e\t"); if p3e_held { w_str(hs, 0, "held\n") } else { w_str(hs, 0, "failed\n") }
+    close_write_slot(hs, 0)
+
+    print("HARNESS_C3 ")
+    if hs.is_smoke != 0 { print("SMOKE ") } else { print("RUN_ALL ") }
+    print("wall_ms="); print_int(wall_ms)
+    print(" max_rss_kb="); print_int(hs.max_rss_kb)
+    print(" anomalies="); print_int(hs.anomalies)
+    print(" P3a="); if p3a_held { print("held") } else { print("failed") }
+    print(" P3b="); if p3b_held { print("held") } else { print("failed") }
+    print(" P3c="); if p3c_held { print("held") } else { print("failed") }
+    print(" P3d="); if p3d_held { print("held") } else { print("failed") }
+    print(" P3e="); if p3e_held { print("held") } else { print("failed") }
+    println("")
+}
+
+fn parse_pos_int(s: string) -> i64 {
+    let n = str_len(s)
+    if n <= 0 { return -1 }
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(s, i)
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    v
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let argc = arg_count()
+    if argc != 6 {
+        die_err("usage: harness_c3 <run-all|smoke> <out_dir> <sio_verify_bin> <cpp_twin_bin> <openssl359_bin> <num_workers>")
+        return 64
+    }
+    let mode = get_arg(0)
+    let out_dir = get_arg(1)
+    let sio_bin = get_arg(2)
+    let twin_bin = get_arg(3)
+    let oss_bin = get_arg(4)
+    let nw = parse_pos_int(get_arg(5))
+    if nw <= 0 || nw > 32 {
+        die_err("num_workers must be in 1..32")
+        return 64
+    }
+    var is_smoke: i64 = 0
+    if str_eq(mode, "smoke") {
+        is_smoke = 1
+    } else if !str_eq(mode, "run-all") {
+        die_err("mode must be run-all or smoke")
+        return 64
+    }
+
+    init_process_env()
+    var hs = state_init(is_smoke, nw)
+    hs.start_ms = now_ms()
+
+    mkdir_p(out_dir, "")
+    mkdir_p(out_dir, "corpus")
+    mkdir_p(out_dir, "results")
+    mkdir_p(out_dir, "tmp")
+
+    // Open anomalies.tsv first (wfd_c)
+    set_path_join(&!PATH_A, out_dir, "results/anomalies.tsv")
+    open_write_path_a(&!hs, 2)
+    w_str(&!hs, 2, "id\tphase\tsio_verdict\ttwin_verdict\tpk_hex\taad_hex\tcose_hex\n")
+    w_flush(&!hs, 2)
+
+    generate_keys(&!hs, out_dir, oss_bin)
+    stage_p3a_p3d(&!hs, out_dir, oss_bin, twin_bin)
+    stage_p3b(&!hs, out_dir)
+    stage_p3c_tasks(&!hs, out_dir)
+
+    eval_batch_corpus(&!hs, "P3a", "corpus/p3a_valid.tsv", "results/p3a_results.tsv", 1, 2, 3, out_dir, sio_bin, twin_bin)
+    eval_batch_corpus(&!hs, "P3b", "corpus/p3b_mutations.tsv", "results/p3b_results.tsv", 3, 4, 5, out_dir, sio_bin, twin_bin)
+    eval_batch_corpus(&!hs, "P3d", "corpus/p3d_boundary.tsv", "results/p3d_results.tsv", 1, 2, 3, out_dir, sio_bin, twin_bin)
+    run_p3c_parallel(&!hs, out_dir, sio_bin, twin_bin)
+    eval_p3e_and_write_summary(&!hs, out_dir)
+
+    close_write_slot(&!hs, 2)
+
+    let p3a_min = if hs.is_smoke != 0 { 4 } else { 200 }
+    if hs.anomalies != 0 ||
+       hs.p3a_total < p3a_min ||
+       hs.p3a_sio_accept != hs.p3a_total ||
+       hs.p3a_twin_accept != hs.p3a_total ||
+       hs.p3a_oss_verify != hs.p3a_total ||
+       hs.p3b_total < 100 ||
+       hs.p3b_sio_reject_zero != hs.p3b_total ||
+       hs.p3b_twin_reject_zero != hs.p3b_total ||
+       hs.p3b_nonzero_slh != 0 ||
+       hs.p3c_sio_reject != hs.p3c_total ||
+       hs.p3c_twin_reject != hs.p3c_total ||
+       hs.p3d_69632_ok == 0 ||
+       hs.p3d_69633_refused_zero == 0 ||
+       hs.signatures_created != 0 ||
+       hs.p3e_c1_match == 0 ||
+       hs.p3e_c2_match == 0 {
+        return 1
+    }
+    0
+}
