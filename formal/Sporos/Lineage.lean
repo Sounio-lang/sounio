@@ -465,9 +465,9 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, erasePRL, eraseVal, eraseState_pc,
+    simp [execPrimL, execPrim, erasePRL, eraseState_pc, eraseVal_tagL,
       tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
-    (try split <;> simp_all [erasePRL, eraseVal, tfindL_erase,
+    (try split <;> simp_all [erasePRL, eraseVal_tagL, tfindL_erase,
       erase_ld, erase_st])
 
 set_option maxHeartbeats 1000000 in
@@ -601,9 +601,9 @@ theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o 
       execPrim ph p (args.map dVal) (dState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, dPRL, dState, dVal, dState_pc,
+    simp [execPrimL, execPrim, dPRL, dState, dState_pc, dVal_tagL,
       tfindL, tfind, d_ld, d_st] <;>
-    (try split <;> simp_all [dPRL, dState, dVal, d_ld, d_st])
+    (try split <;> simp_all [dPRL, dState, dVal_tagL, d_ld, d_st])
 
 set_option maxHeartbeats 10000000 in
 theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
@@ -638,7 +638,7 @@ def LineageInv (sigs : List Labels.Sig) (pr : Prog) (s : StL) : Prop :=
 
 theorem dState_init (pr : Prog) (msize : Nat) (inp : List Nat) :
     dState (initL pr msize inp) = init pr msize inp := by
-  ext <;> simp [dState, initL, init, dVal, dFrame, loadDataL, loadData]
+  apply St.ext <;> simp [dState, initL, init, dVal, dFrame, loadDataL, loadData]
 
 theorem labels_sound_lineage_from {pr : Prog} {ph : Phys} {sigs : List Labels.Sig}
     (hp : checkProg pr = true) (hl : Labels.labelsOk sigs pr = true) :
@@ -764,7 +764,7 @@ theorem foldMemSub (s : StL) (is : List Nat) (hs : ∀ a, ValSub (s.mem a)) :
   | cons i is ih =>
       simp only [List.foldr]
       apply subset_append_of_subset (hs i)
-      exact ih (by intro j hj; exact hs j)
+      exact ih
 
 theorem qProvSub (args : List ValL) (s : StL) (o : Origin)
     (ha : ∀ v ∈ args, ValSub v) :
@@ -792,9 +792,10 @@ theorem stateSub_st_some {s s' : StL} {a n v : Nat} {p d : Prov}
     apply stateSub_memMap hs
     intro x
     by_cases hx : a ≤ x ∧ x < a + n
-    · simp [hx, hv]
     · simp [hx]
-      exact hs.2.2.2 x
+      exact hv
+    · simp [hx]
+      exact hs.2.2.2.1 x
   · cases h
 
 theorem tableSub_append {tabs : List (List (Nat × ValL))} {row : List (Nat × ValL)}
@@ -811,7 +812,7 @@ theorem tableSub_append {tabs : List (List (Nat × ValL))} {row : List (Nat × V
 theorem tableSub_set_cons {tabs : List (List (Nat × ValL))} {i : Nat}
     (hi : i < tabs.length) {row : List (Nat × ValL)}
     (ht : TableSub tabs) (hr : ∀ kv ∈ row, ValSub kv.2) :
-    TableSub (tabs.set i (row ++ tabs[i]'(hi))) := by
+    TableSub (tabs.set i (row ++ tabs[i]'hi)) := by
   intro r hr' kv hkv
   obtain hro | hro := List.mem_or_eq_of_mem_set hr'
   · exact ht r hro kv hkv
@@ -820,7 +821,7 @@ theorem tableSub_set_cons {tabs : List (List (Nat × ValL))} {i : Nat}
     cases hkv with
     | inl h => exact hr kv h
     | inr h =>
-        exact ht tabs[i]'(hi) (List.getElem_mem hi) kv h
+        exact ht tabs[i]'hi (List.getElem_mem hi) kv h
 
 theorem stateSub_setTabs {s : StL} {tabs' : List (List (Nat × ValL))}
     (hs : StateSub s) (ht : TableSub tabs') : StateSub {s with tabs := tabs'} := by
@@ -829,9 +830,9 @@ theorem stateSub_setTabs {s : StL} {tabs' : List (List (Nat × ValL))}
 
 theorem stateSub_tput {s : StL} {i k : Nat} {v : ValL} (hs : StateSub s)
     (hi : i < s.tabs.length) (hv : ValSub v) :
-    StateSub {s with tabs := s.tabs.set i ((k, v) :: s.tabs[i]'(hi))} := by
+    StateSub {s with tabs := s.tabs.set i ((k, v) :: s.tabs[i]'hi)} := by
   apply stateSub_setTabs hs
-  apply tableSub_set_cons hi
+  apply tableSub_set_cons (row := [(k, v)]) hi
   · exact hs.2.2.2.2
   · intro kv hkv
     simp only [List.mem_cons] at hkv
@@ -846,9 +847,10 @@ def PRLSub : PRL → Prop
 
 theorem init_sub (pr : Prog) (msize : Nat) (inp : List Nat) :
     StateSub (initL pr msize inp) := by
-  refine ⟨by simp [initL], by simp [initL], by simp [initL], ?_, by simp [initL]⟩
+  refine ⟨by simp [initL, ValSub], by simp [initL, ValSub],
+    by simp [initL, ValSub], ?_, by simp [initL, ValSub]⟩
   intro a
-  simp [ValSub, loadDataL]
+  simp [initL, ValSub, loadDataL]
 
 set_option maxHeartbeats 10000000 in
 theorem execPrimL_sub {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin}
