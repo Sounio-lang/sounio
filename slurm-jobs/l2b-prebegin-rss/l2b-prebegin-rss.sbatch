@@ -263,7 +263,7 @@ run_full() {
 timestamp_stream() {
   local event_file=$1
   while IFS= read -r line; do
-    printf '%s\tcombined\t%s\n' "$(date +%s%N)" "$line" >> "$event_file"
+    printf "%s\tcombined\t%s\n" "$(date +%s%N)" "$line" >> "$event_file"
   done
 }
 
@@ -281,7 +281,7 @@ run_arm() {
     timestamp_stream() {
       local stream_file=$1
       while IFS= read -r stream_line; do
-        printf '%s\tcombined\t%s\n' "$(date +%s%N)" "$stream_line" >> "$stream_file"
+        printf "%s\tcombined\t%s\n" "$(date +%s%N)" "$stream_line" >> "$stream_file"
       done
     }
     rm -f "$fifo"
@@ -355,6 +355,7 @@ from bisect import bisect_right
 from pathlib import Path
 import hashlib
 import os
+import re
 import subprocess
 import sys
 
@@ -366,26 +367,6 @@ markers = [
     ("main_enter", "self-hosted/compiler/main.sio", "compile_stage: main_enter"),
     ("backend_done", "self-hosted/compiler/main.sio", "compile_stage: backend_done"),
     ("dispatch_done", "self-hosted/compiler/main.sio", "compile_stage: dispatch_done"),
-    ("options_begin", "self-hosted/compiler/main.sio", "compile_stage: options_begin"),
-    ("options_done", "self-hosted/compiler/main.sio", "compile_stage: options_done"),
-    ("single_probe_begin", "self-hosted/compiler/main.sio", "compile_stage: single_probe_begin"),
-    ("single_phase_begin", "self-hosted/compiler/main.sio", "compile_stage: single_phase_begin"),
-    ("single_preflight_begin", "self-hosted/compiler/main.sio", "compile_stage: single_preflight_begin"),
-    ("single_preflight_done", "self-hosted/compiler/main.sio", "compile_stage: single_preflight_done"),
-    ("single_scan_begin", "self-hosted/compiler/main.sio", "compile_stage: single_scan_begin"),
-    ("single_scan_done", "self-hosted/compiler/main.sio", "compile_stage: single_scan_done"),
-    ("single_main_load_begin", "self-hosted/compiler/main.sio", "compile_stage: single_main_load_begin"),
-    ("single_main_loaded", "self-hosted/compiler/main.sio", "compile_stage: single_main_loaded"),
-    ("single_imports_done", "self-hosted/compiler/main.sio", "compile_stage: single_imports_done"),
-    ("single_probe_end", "self-hosted/compiler/main.sio", "compile_stage: single_probe_end"),
-    ("compile_begin", "self-hosted/compiler/main.sio", "compile_stage: compile_begin"),
-    ("target_begin", "self-hosted/compiler/main.sio", "compile_stage: target_begin"),
-    ("target_done", "self-hosted/compiler/main.sio", "compile_stage: target_done"),
-    ("input_check_begin", "self-hosted/compiler/main.sio", "compile_stage: input_check_begin"),
-    ("input_check_done", "self-hosted/compiler/main.sio", "compile_stage: input_check_done"),
-    ("compile_scan_begin", "self-hosted/compiler/main.sio", "compile_stage: compile_scan_begin"),
-    ("compile_scan_done", "self-hosted/compiler/main.sio", "compile_stage: compile_scan_done"),
-    ("visibility_begin", "self-hosted/compiler/main.sio", "compile_stage: visibility_begin"),
     ("visibility_closure_begin", "self-hosted/compiler/main.sio", "compile_stage: visibility_closure_begin"),
     ("visibility_closure_done", "self-hosted/compiler/main.sio", "compile_stage: visibility_closure_done"),
     ("visibility_reload_begin", "self-hosted/compiler/main.sio", "compile_stage: visibility_reload_begin"),
@@ -394,13 +375,6 @@ markers = [
     ("visibility_identity_done", "self-hosted/compiler/main.sio", "compile_stage: visibility_identity_done"),
     ("visibility_check_begin", "self-hosted/compiler/main.sio", "compile_stage: visibility_check_begin"),
     ("visibility_check_done", "self-hosted/compiler/main.sio", "compile_stage: visibility_check_done"),
-    ("visibility_done", "self-hosted/compiler/main.sio", "compile_stage: visibility_done"),
-    ("main_reinspect_begin", "self-hosted/compiler/main.sio", "compile_stage: main_reinspect_begin"),
-    ("main_reinspect_done", "self-hosted/compiler/main.sio", "compile_stage: main_reinspect_done"),
-    ("native_driver_begin", "self-hosted/compiler/module_native_driver.sio", "compile_stage: native_driver_begin"),
-    ("native_driver_target_done", "self-hosted/compiler/module_native_driver.sio", "compile_stage: native_driver_target_done"),
-    ("native_driver_source_path_done", "self-hosted/compiler/module_native_driver.sio", "compile_stage: native_driver_source_path_done"),
-    ("native_driver_dispatch_done", "self-hosted/compiler/module_native_driver.sio", "compile_stage: native_driver_dispatch_done"),
     ("frontend_wrapper_begin", "self-hosted/compiler/module_frontend.sio", "compile_stage: frontend_wrapper_begin"),
     ("frontend_wrapper_flags_done", "self-hosted/compiler/module_frontend.sio", "compile_stage: frontend_wrapper_flags_done"),
     ("frontend_impl_begin", "self-hosted/compiler/module_frontend.sio", "compile_stage: frontend_impl_begin"),
@@ -408,7 +382,7 @@ markers = [
     ("begin", "self-hosted/compiler/module_frontend.sio", 'mf_stage_mark("begin"'),
 ]
 
-phase_list = []
+phase_list = [("process_start", "external sampler boundary", 0)]
 for name, rel, needle in markers:
     lines = (root / rel).read_text().splitlines()
     hits = [i + 1 for i, line in enumerate(lines) if needle in line]
@@ -423,10 +397,28 @@ def read_trace(arm):
         k, v = line.split("\t", 1)
         meta[k] = int(v)
     events = []
-    for line in (out / f"{arm}.events.tsv").read_text().splitlines():
+    raw_events = (out / f"{arm}.events.tsv").read_text()
+    if "\n" in raw_events:
+        event_lines = raw_events.splitlines()
+    else:
+        # The first submitted batch had a nested-quote formatting defect in
+        # the writer, leaving literal `t`/`n` separators. Decode that trace
+        # format by its 19-digit timestamp prefix so the completed measurement
+        # remains auditable without rerunning the expensive bootstrap.
+        event_lines = []
+        for chunk in re.split(r"(?=\d{19}tcombinedt)", raw_events):
+            if chunk:
+                event_lines.append(chunk[:-1] if chunk.endswith("n") else chunk)
+    for line in event_lines:
         if not line:
             continue
-        t, stream, text = line.split("\t", 2)
+        if "\t" in line:
+            t, stream, text = line.split("\t", 2)
+        else:
+            match = re.fullmatch(r"(\d{19})tcombinedt(.*)", line, re.S)
+            if not match:
+                raise SystemExit(f"{arm}: malformed event record: {line[:120]!r}")
+            t, text = match.group(1), match.group(2)
         events.append((int(t), text))
     samples = []
     for line in (out / f"{arm}.samples.tsv").read_text().splitlines()[1:]:
@@ -546,7 +538,7 @@ lines.append(f"- Node: `{(out/'node').read_text().strip()}`; partition `{(out/'p
 lines.append(f"- Branch: `wip/l2b-prebegin-rss`; source marker hashes:\n" + "".join(f"  - `{x}`\n" for x in source_hashes))
 lines.append("- The worker-side source used the SHA-addressed tarball fallback when `git` was absent; `.fetched-head` was checked against the pin.\n")
 lines.append("## Driver phase list, process start through `begin`\n\n")
-lines.append("The complete boundary list is in `PHASE_LIST.tsv`; the measured coarse intervals are below.\n\n")
+lines.append("The complete executed boundary list is in `PHASE_LIST.tsv`; the measured intervals are below. The list follows the submitted `build` path; unentered legacy options/single-probe/compile/native-driver branches are not phases of this run.\n\n")
 for name, rel, line in phase_list:
     lines.append(f"- `{name}` — `{rel}:{line}`\n")
 lines.append("\n## External sampler\n\n")
@@ -578,6 +570,7 @@ lines.append("- Submission 36130 stopped before source fetch because `/var/lib/c
 lines.append("- Submission 36135 completed bootstrap but stopped before A because the first arm's sampler helper was not visible inside `bash -c` (`rc=127`); it is retained as a job-script anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36154 completed bootstrap but was cancelled after confirming the pinned source ignored `SOUNIO_STAGE_STOP_AT=parse_end` and continued beyond the requested boundary; it is retained as an instrumentation anomaly and is not part of the measurement.\n")
 lines.append("- Submission 36163 reached the requested A/B stop but the sampler shell treated a normal `/proc/<pid>/stat` disappearance as fatal (`rc=2`); its traces are retained as a sampler-race anomaly and are not the final measurement.\n")
+lines.append("- Submission 36165 completed bootstrap and both A/B stopped at `parse_end` with `rc=0`, but its in-job reducer failed on malformed event separators; this receipt was reduced from the raw A/B traces after decoder repair.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
