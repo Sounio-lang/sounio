@@ -27,7 +27,7 @@ WORK="/tmp/madaros-global-store-barrier-${JOB}"
 SOURCE="$WORK/source"
 REMOTE="https://github.com/Sounio-lang/sounio.git"
 BRANCH="fix/madaros-global-store-barrier-false-handle"
-COMMIT="a3458bf3e44760709f930591d42558ac8a49331c"
+COMMIT="934a9c92f3d5bdd7b628c59c52bd104b40186c16"
 
 # Compute nodes do not mount the login worktree or the requested CephFS
 # receipt path. Record small immutable receipts in Slurm accounting; the
