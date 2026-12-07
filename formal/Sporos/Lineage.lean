@@ -595,4 +595,156 @@ theorem labels_sound_lineage (pr : Prog) (ph : Phys) (sigs : List Labels.Sig)
     (by rw [dState_init]; exact init_inv pr hp msize inp)
     (by rw [dState_init]; exact Labels.init_linv hp hl msize inp) s h
 
+/-! ### Lineage is contained in ordinary provenance -/
+
+def ValSub (v : ValL) : Prop := v.d ⊆ v.p
+
+def TableSub (tabs : List (List (Nat × ValL))) : Prop :=
+  ∀ row ∈ tabs, ∀ kv ∈ row, ValSub kv.2
+
+def StateSub (s : StL) : Prop :=
+  (∀ v ∈ s.ds, ValSub v) ∧
+  (∀ v ∈ s.aux, ValSub v) ∧
+  (∀ f ∈ s.rs, ∀ v ∈ f.locs, ValSub v) ∧
+  (∀ a, ValSub (s.mem a)) ∧
+  TableSub s.tabs
+
+theorem subset_append_of_subset {a b c d : Prov} (hab : a ⊆ b) (hcd : c ⊆ d) :
+    a ++ c ⊆ b ++ d := by
+  intro x hx
+  simp only [List.mem_append] at hx ⊢
+  cases hx with
+  | inl h => exact Or.inl (hab h)
+  | inr h => exact Or.inr (hcd h)
+
+theorem foldProvSub (vs : List ValL) (hvs : ∀ v ∈ vs, ValSub v) :
+    (vs.foldr (fun v acc => v.d ++ acc) []) ⊆
+      (vs.foldr (fun v acc => v.p ++ acc) []) := by
+  induction vs with
+  | nil => simp
+  | cons v vs ih =>
+      simp only [List.foldr]
+      apply subset_append_of_subset
+      · exact hvs v (by simp)
+      · apply ih
+        intro u hu
+        exact hvs u (by simp [hu])
+
+theorem valSub_tag {pc : Prov} {o : Origin} {v : ValL} (hv : ValSub v) :
+    ValSub (tagL pc o v) := by
+  exact subset_append_of_subset
+    (List.Subset.trans hv (List.subset_append_left _ _)) (List.Subset.refl _)
+
+theorem valSub_mk {qp qd pc : Prov} {o : Origin} {w : Nat}
+    (hqd : qd ⊆ qp) : ValSub ⟨wrap w, qp ++ pc ++ [o], qd ++ [o]⟩ := by
+  apply subset_append_of_subset
+  · exact List.Subset.trans hqd (List.subset_append_left _ _)
+  · exact List.Subset.refl _
+
+theorem valSub_load {qp qd pm dm : Prov} {w : Nat} (hqd : qd ⊆ qp) (hdm : dm ⊆ pm) :
+    ValSub ⟨w, qp ++ pm, qd ++ dm⟩ :=
+  subset_append_of_subset hqd hdm
+
+theorem valSub_copy {qp qd vp vd : Prov} {w : Nat} (hvd : vd ⊆ vp) (hqd : qd ⊆ qp) :
+    ValSub ⟨w, vp ++ qp, vd ++ qd⟩ :=
+  subset_append_of_subset hvd hqd
+
+theorem foldMemSub (s : StL) (is : List Nat) (hs : ∀ a, ValSub (s.mem a)) :
+    ((is.foldr (fun i acc => (s.mem i).d ++ acc) [])) ⊆
+      (is.foldr (fun i acc => (s.mem i).p ++ acc) []) := by
+  induction is with
+  | nil => simp
+  | cons i is ih =>
+      simp only [List.foldr]
+      apply subset_append_of_subset (hs i)
+      apply ih
+      exact hs
+
+theorem stateSub_setMem {s : StL} {mem' : Nat → ValL} (hs : StateSub s)
+    (hm : ∀ a, ValSub (mem' a)) : StateSub {s with mem := mem'} := by
+  rcases hs with ⟨hds, ha, hloc, _, htab⟩
+  exact ⟨hds, ha, hloc, hm, htab⟩
+
+theorem tableSub_append {tabs : List (List (Nat × ValL))} {row : List (Nat × ValL)}
+    (ht : TableSub tabs) (hr : ∀ kv ∈ row, ValSub kv.2) :
+    TableSub (tabs ++ [row]) := by
+  intro r hr' kv hkv
+  simp only [List.mem_append, List.mem_singleton] at hr'
+  cases hr' with
+  | inl h => exact ht r h kv hkv
+  | inr h => exact h ▸ hr kv hkv
+
+theorem tableSub_set_cons {tabs : List (List (Nat × ValL))} {i : Nat}
+    (hi : i < tabs.length) {row : List (Nat × ValL)}
+    (ht : TableSub tabs) (hr : ∀ kv ∈ row, ValSub kv.2) :
+    TableSub (tabs.set i (row ++ tabs[i]'hi)) := by
+  intro r hr' kv hkv
+  obtain hro | hro := List.mem_or_eq_of_mem_set hr'
+  · exact ht r hro kv hkv
+  · subst r
+    simp only [List.mem_append] at hkv
+    cases hkv with
+    | inl h => exact hr kv h
+    | inr h =>
+        exact ht tabs[i]'hi (List.getElem_mem hi) kv h
+
+theorem stateSub_setTabs {s : StL} {tabs' : List (List (Nat × ValL))}
+    (hs : StateSub s) (ht : TableSub tabs') : StateSub {s with tabs := tabs'} := by
+  rcases hs with ⟨hds, ha, hloc, hm, _⟩
+  exact ⟨hds, ha, hloc, hm, ht⟩
+
+def PRLSub : PRL → Prop
+  | .ok res s => (∀ v ∈ res, ValSub v) ∧ StateSub s
+  | .halt _ => True
+  | .fail _ => True
+
+theorem init_sub (pr : Prog) (msize : Nat) (inp : List Nat) :
+    StateSub (initL pr msize inp) := by
+  simp [StateSub, TableSub, initL, loadDataL, ValSub]
+
+theorem execPrimL_sub {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o : Origin}
+    (hs : StateSub s) (ha : ∀ v ∈ args, ValSub v) :
+    PRLSub (execPrimL ph p args s o) := by
+  cases p <;>
+    rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
+    simp [execPrimL, PRLSub, ValSub, StateSub, TableSub] at *
+  all_goals
+    try { aesop }
+
+theorem stepL_sub {pr : Prog} {ph : Phys} {s t : StL} (hs : StateSub s)
+    (h : stepL pr ph s = .next t) : StateSub t := by
+  cases hrs : s.rs with
+  | nil => simp [stepL, hrs] at h
+  | cons f rest =>
+    cases hfetch : fetch pr f.word f.pc with
+    | none => simp [stepL, hrs, hfetch] at h
+    | some ins =>
+      cases ins <;>
+        simp [stepL, hrs, hfetch, StateSub, ValSub, tagL] at h ⊢ <;>
+        try { aesop }
+
+theorem runL_sub (pr : Prog) (ph : Phys) :
+    ∀ (n : Nat) (s : StL), StateSub s →
+      match runL pr ph n s with
+      | .next t => StateSub t
+      | _ => True := by
+  intro n
+  induction n with
+  | zero => intro s hs; simp [runL]; exact hs
+  | succ n ih =>
+      intro s hs
+      cases hst : stepL pr ph s with
+      | next t =>
+          simp [runL, hst]
+          exact ih t (stepL_sub hs hst)
+      | halt c out => simp [runL, hst]
+      | fail e => simp [runL, hst]
+
+theorem lineage_sub_blast (pr : Prog) (ph : Phys) (msize : Nat) (inp : List Nat)
+    (n : Nat) (s : StL) (h : runL pr ph n (initL pr msize inp) = .next s) :
+    StateSub s := by
+  have h0 := runL_sub pr ph n (initL pr msize inp) (init_sub pr msize inp)
+  rw [h] at h0
+  exact h0
+
 end Sporos
