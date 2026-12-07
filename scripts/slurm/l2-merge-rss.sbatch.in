@@ -28,11 +28,54 @@ mkdir -p "$work"/{home,tmp} "$out"
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > "$work/ca.crt"
 grep -q 'BEGIN CERTIFICATE' "$work/ca.crt"
-git init -q "$work/src"
-cd "$work/src"
-git -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
-git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "$pin"
+if command -v git >/dev/null 2>&1; then
+  git init -q "$work/src"
+  cd "$work/src"
+  git -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+  git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+  test "$(git rev-parse HEAD)" = "$pin"
+else
+  # The orangefs worker image has no git. GitHub's SHA-addressed archive is
+  # equivalent for this source-only build; verify its root before extraction.
+  python3 - "$pin" "$work/src" "$work/ca.crt" <<'PY'
+import os
+import shutil
+import ssl
+import sys
+import tarfile
+import urllib.request
+
+pin, source_dir, ca_file = sys.argv[1:]
+root = f"sounio-{pin}"
+archive = source_dir + ".tar.gz"
+extract_dir = source_dir + ".extract"
+os.makedirs(os.path.dirname(source_dir), exist_ok=True)
+context = ssl.create_default_context(cafile=ca_file)
+url = f"https://github.com/Sounio-lang/sounio/archive/{pin}.tar.gz"
+with urllib.request.urlopen(url, context=context) as response, open(archive, "wb") as output:
+    shutil.copyfileobj(response, output)
+os.mkdir(extract_dir)
+try:
+    with tarfile.open(archive, "r:gz") as bundle:
+        members = bundle.getmembers()
+        names = {member.name for member in members}
+        if root not in names and not any(name.startswith(root + "/") for name in names):
+            raise SystemExit(f"archive root mismatch: expected {root}")
+        for member in members:
+            parts = member.name.split("/")
+            if member.name.startswith("/") or ".." in parts:
+                raise SystemExit(f"unsafe archive member: {member.name}")
+        bundle.extractall(extract_dir)
+    os.rename(os.path.join(extract_dir, root), source_dir)
+finally:
+    shutil.rmtree(extract_dir, ignore_errors=True)
+    os.unlink(archive)
+with open(os.path.join(source_dir, ".fetched-head"), "w", encoding="ascii") as head:
+    head.write(pin + "\n")
+PY
+  test "$(cat "$work/src/.fetched-head")" = "$pin"
+  cd "$work/src"
+fi
 printf '%s\n' "$pin" > "$out/head"
 printf '%s\n' "$(hostname -s)" > "$out/node"
 printf '%s\n' "${SLURM_JOB_ID}" > "$out/job-id"
