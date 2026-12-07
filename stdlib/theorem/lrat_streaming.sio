@@ -1,0 +1,682 @@
+//! Streaming LRAT checker for the Madaros native path.
+//!
+//! The checker deliberately does not use theorem::lrat: that module is the
+//! fixed-array seed kernel.  This module owns a buffered stdio reader, a
+//! dynamically resized open-addressed clause table, and per-clause literal
+//! storage.  The public entry point returns 0=VERIFIED, 1=REFUTED, and
+//! 2=MALFORMED, while emitting the corresponding verdict line.  File input is
+//! a POSIX read stream through the checked-in syscall6 intrinsic; no whole
+//! proof is materialized in memory.
+
+let LRAT_TOKEN_EOF: i64 = 0
+let LRAT_TOKEN_NUMBER: i64 = 1
+let LRAT_TOKEN_WORD: i64 = 2
+let LRAT_TOKEN_EOL: i64 = 3
+let LRAT_TOKEN_BAD: i64 = 4
+
+// syscall6 requires byte-addressable module-level buffers on this Madaros
+// target.  CNF and proof files are opened one at a time, so one shared chunk
+// is sufficient and keeps the checker streaming.
+var LRAT_PATH_BUF: [i8; 512] = [0; 512]
+var LRAT_IO_BUF: [u8; 65536] = [0; 65536]
+
+struct LratToken {
+    kind: i64,
+    value: i64,
+}
+
+struct LratStream {
+    fp: i64,
+    pos: i64,
+    len: i64,
+    pending: i64,
+    pending_token_kind: i64,
+    pending_token_value: i64,
+}
+
+struct LratLits {
+    data: i64,
+    len: i64,
+    cap: i64,
+}
+
+struct LratStore {
+    ids: i64,
+    active: i64,
+    lens: i64,
+    lits: i64,
+    cap: i64,
+    used: i64,
+    live: i64,
+}
+
+fn lrat_make_path(path: string, out: &![i8; 512]) -> i64 with Mut {
+    let n = str_len(path) as i64
+    if n <= 0 || n >= 512 { return 0 }
+    var i: i64 = 0
+    while i < n {
+        out[i as usize] = str_char_at(path, i) as i8
+        i = i + 1
+    }
+    out[n as usize] = 0
+    return 1
+}
+
+fn lrat_stream_open(path: string) -> LratStream with IO, Mut {
+    if lrat_make_path(path, &!LRAT_PATH_BUF) == 0 {
+        return LratStream {
+            fp: 0, pos: 0, len: 0, pending: -2,
+            pending_token_kind: -1, pending_token_value: 0,
+        }
+    }
+    let fp = syscall6(2, &!LRAT_PATH_BUF, 0, 0, 0, 0, 0)
+    return LratStream {
+        fp: fp, pos: 0, len: 0, pending: -2,
+        pending_token_kind: -1, pending_token_value: 0,
+    }
+}
+
+fn lrat_stream_get(s: &!LratStream) -> i64 with IO, Mut {
+    if s.pending != -2 {
+        let c = s.pending
+        s.pending = -2
+        return c
+    }
+    if s.pos >= s.len {
+        if s.fp == 0 { return -1 }
+        let n = syscall6(0, s.fp, &!LRAT_IO_BUF, 65536, 0, 0, 0)
+        if n <= 0 {
+            s.len = 0
+            s.pos = 0
+            return -1
+        }
+        s.len = n
+        s.pos = 0
+    }
+    let c = LRAT_IO_BUF[s.pos as usize] as i64
+    s.pos = s.pos + 1
+    return c
+}
+
+fn lrat_stream_unget(s: &!LratStream, c: i64) with Mut {
+    s.pending = c
+}
+
+fn lrat_stream_close(s: &!LratStream) with IO, Mut {
+    if s.fp != 0 {
+        let _rc = syscall6(3, s.fp, 0, 0, 0, 0, 0)
+        s.fp = 0
+    }
+}
+
+fn lrat_next_token(s: &!LratStream) -> LratToken with IO, Mut {
+    if s.pending_token_kind >= 0 {
+        let kind = s.pending_token_kind
+        let value = s.pending_token_value
+        s.pending_token_kind = -1
+        s.pending_token_value = 0
+        return LratToken { kind: kind, value: value }
+    }
+    var c = lrat_stream_get(s)
+    while c == 32 || c == 9 || c == 13 {
+        c = lrat_stream_get(s)
+    }
+    if c < 0 { return LratToken { kind: LRAT_TOKEN_EOF, value: 0 } }
+    if c == 10 { return LratToken { kind: LRAT_TOKEN_EOL, value: 0 } }
+
+    if c == 45 || (c >= 48 && c <= 57) {
+        var sign: i64 = 1
+        if c == 45 {
+            sign = 0 - 1
+            c = lrat_stream_get(s)
+            if c < 48 || c > 57 {
+                if c >= 0 { lrat_stream_unget(s, c) }
+                return LratToken { kind: LRAT_TOKEN_BAD, value: 0 }
+            }
+        }
+        var value: i64 = 0
+        while c >= 48 && c <= 57 {
+            value = value * 10 + (c - 48)
+            c = lrat_stream_get(s)
+        }
+        if c >= 0 { lrat_stream_unget(s, c) }
+        return LratToken { kind: LRAT_TOKEN_NUMBER, value: sign * value }
+    }
+
+    let first = c
+    c = lrat_stream_get(s)
+    while c >= 0 && c != 32 && c != 9 && c != 13 && c != 10 {
+        c = lrat_stream_get(s)
+    }
+    if c >= 0 { lrat_stream_unget(s, c) }
+    return LratToken { kind: LRAT_TOKEN_WORD, value: first }
+}
+
+fn lrat_token_unget(s: &!LratStream, t: LratToken) with Mut {
+    s.pending_token_kind = t.kind
+    s.pending_token_value = t.value
+}
+
+fn lrat_skip_line(s: &!LratStream) with IO, Mut {
+    var c = lrat_stream_get(s)
+    while c >= 0 && c != 10 {
+        c = lrat_stream_get(s)
+    }
+}
+
+fn lrat_lits_new() -> LratLits with Alloc {
+    let cap: i64 = 16
+    let p = heap_alloc(cap * 8)
+    return LratLits { data: p as i64, len: 0, cap: cap }
+}
+
+fn lrat_lits_push(v: &!LratLits, lit: i64) with Alloc, Mut {
+    if v.data == 0 { return }
+    if v.len >= v.cap {
+        let next_cap = v.cap * 2
+        let next = heap_realloc(v.data as *mut i8, next_cap * 8)
+        if next as i64 == 0 { return }
+        v.data = next as i64
+        v.cap = next_cap
+    }
+    write_i64(v.data as *mut i64, v.len, lit)
+    v.len = v.len + 1
+}
+
+fn lrat_lits_free(v: &!LratLits) with Alloc, Mut {
+    if v.data != 0 { heap_free(v.data as *mut u8); v.data = 0 }
+    v.len = 0
+    v.cap = 0
+}
+
+fn lrat_store_alloc(cap: i64) -> LratStore with Alloc, Mut {
+    let ids = heap_alloc(cap * 8) as *mut i64
+    let active = heap_alloc(cap * 8) as *mut i64
+    let lens = heap_alloc(cap * 8) as *mut i64
+    let lits = heap_alloc(cap * 8) as *mut i64
+    var i: i64 = 0
+    while i < cap {
+        write_i64(ids, i, 0)
+        write_i64(active, i, 0)
+        write_i64(lens, i, 0)
+        write_i64(lits, i, 0)
+        i = i + 1
+    }
+    return LratStore {
+        ids: ids as i64, active: active as i64, lens: lens as i64,
+        lits: lits as i64, cap: cap, used: 0, live: 0,
+    }
+}
+
+fn lrat_store_hash(id: i64, cap: i64) -> i64 {
+    var h = id
+    if h < 0 { h = 0 - h }
+    h = h % cap
+    if h < 0 { h = h + cap }
+    return h
+}
+
+fn lrat_store_find(s: &LratStore, id: i64) -> i64 {
+    if id <= 0 { return -1 }
+    let ids = s.ids as *mut i64
+    var slot = lrat_store_hash(id, s.cap)
+    var tries: i64 = 0
+    while tries < s.cap {
+        let seen = read_i64(ids, slot)
+        if seen == 0 { return -1 }
+        if seen == id { return slot }
+        slot = slot + 1
+        if slot == s.cap { slot = 0 }
+        tries = tries + 1
+    }
+    return -1
+}
+
+fn lrat_store_rehash(s: &!LratStore) with Alloc, Mut {
+    let old_cap = s.cap
+    let old_ids = s.ids as *mut i64
+    let old_active = s.active as *mut i64
+    let old_lens = s.lens as *mut i64
+    let old_lits = s.lits as *mut i64
+    let next_cap = old_cap * 2
+    let new_ids = heap_alloc(next_cap * 8) as *mut i64
+    let new_active = heap_alloc(next_cap * 8) as *mut i64
+    let new_lens = heap_alloc(next_cap * 8) as *mut i64
+    let new_lits = heap_alloc(next_cap * 8) as *mut i64
+    if new_ids as i64 == 0 || new_active as i64 == 0 || new_lens as i64 == 0 || new_lits as i64 == 0 {
+        return
+    }
+    var i: i64 = 0
+    while i < next_cap {
+        write_i64(new_ids, i, 0)
+        write_i64(new_active, i, 0)
+        write_i64(new_lens, i, 0)
+        write_i64(new_lits, i, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < old_cap {
+        let id = read_i64(old_ids, i)
+        if id > 0 {
+            var slot = lrat_store_hash(id, next_cap)
+            while read_i64(new_ids, slot) != 0 {
+                slot = slot + 1
+                if slot == next_cap { slot = 0 }
+            }
+            write_i64(new_ids, slot, id)
+            write_i64(new_active, slot, read_i64(old_active, i))
+            write_i64(new_lens, slot, read_i64(old_lens, i))
+            write_i64(new_lits, slot, read_i64(old_lits, i))
+        }
+        i = i + 1
+    }
+    heap_free(old_ids as *mut u8)
+    heap_free(old_active as *mut u8)
+    heap_free(old_lens as *mut u8)
+    heap_free(old_lits as *mut u8)
+    s.ids = new_ids as i64
+    s.active = new_active as i64
+    s.lens = new_lens as i64
+    s.lits = new_lits as i64
+    s.cap = next_cap
+}
+
+fn lrat_store_add(s: &!LratStore, id: i64, lits: i64, len: i64) -> i64 with Alloc, Mut {
+    if id <= 0 || lits == 0 { return 0 }
+    if s.used * 10 >= s.cap * 7 { lrat_store_rehash(s) }
+    if lrat_store_find(s, id) >= 0 { return 0 }
+    let ids = s.ids as *mut i64
+    let active = s.active as *mut i64
+    let lens = s.lens as *mut i64
+    let lit_ptrs = s.lits as *mut i64
+    var slot = lrat_store_hash(id, s.cap)
+    var tombstone: i64 = -1
+    var probes: i64 = 0
+    while probes < s.cap && read_i64(ids, slot) != 0 {
+        if read_i64(ids, slot) == -1 && tombstone < 0 { tombstone = slot }
+        slot = slot + 1
+        if slot == s.cap { slot = 0 }
+        probes = probes + 1
+    }
+    if probes == s.cap && tombstone >= 0 { slot = tombstone }
+    if tombstone >= 0 && read_i64(ids, slot) == 0 { slot = tombstone }
+    write_i64(ids, slot, id)
+    write_i64(active, slot, 1)
+    write_i64(lens, slot, len)
+    write_i64(lit_ptrs, slot, lits)
+    s.used = s.used + 1
+    s.live = s.live + 1
+    return 1
+}
+
+fn lrat_store_delete(s: &!LratStore, id: i64) -> i64 with Alloc, Mut {
+    let slot = lrat_store_find(s, id)
+    if slot < 0 { return 0 }
+    let active = s.active as *mut i64
+    if read_i64(active, slot) == 0 { return 0 }
+    let lit_ptrs = s.lits as *mut i64
+    let old_lits = read_i64(lit_ptrs, slot)
+    if old_lits != 0 {
+        heap_free(old_lits as *mut u8)
+        write_i64(lit_ptrs, slot, 0)
+    }
+    write_i64(s.ids as *mut i64, slot, -1)
+    write_i64(s.lens as *mut i64, slot, 0)
+    write_i64(active, slot, 0)
+    s.used = s.used - 1
+    s.live = s.live - 1
+    return 1
+}
+
+fn lrat_store_free(s: &!LratStore) with Alloc, Mut {
+    let ids = s.ids as *mut i64
+    let active = s.active as *mut i64
+    let lit_ptrs = s.lits as *mut i64
+    var i: i64 = 0
+    while i < s.cap {
+        let p = read_i64(lit_ptrs, i)
+        if p != 0 { heap_free(p as *mut u8) }
+        i = i + 1
+    }
+    heap_free(ids as *mut u8)
+    heap_free(active as *mut u8)
+    heap_free(s.lens as *mut u8)
+    heap_free(lit_ptrs as *mut u8)
+}
+
+fn lrat_assign_clear(assign: i64, vars: i64) with Mut {
+    let a = assign as *mut i64
+    var i: i64 = 0
+    while i <= vars {
+        write_i64(a, i, 0)
+        i = i + 1
+    }
+}
+
+fn lrat_assign_one(assign: i64, vars: i64, lit: i64) -> i64 with Mut {
+    var v = lit
+    if v < 0 { v = 0 - v }
+    if v <= 0 || v > vars { return 0 }
+    var want: i64 = 1
+    if lit < 0 { want = 0 - 1 }
+    let a = assign as *mut i64
+    let old = read_i64(a, v)
+    if old == 0 {
+        write_i64(a, v, want)
+        return 1
+    }
+    if old == want { return 1 }
+    return -1
+}
+
+fn lrat_lit_value(assign: i64, vars: i64, lit: i64) -> i64 {
+    var v = lit
+    if v < 0 { v = 0 - v }
+    if v <= 0 || v > vars { return 0 }
+    let a = assign as *mut i64
+    var value = read_i64(a, v)
+    if lit < 0 { value = 0 - value }
+    return value
+}
+
+fn lrat_check_rup(s: &LratStore, assign: i64, vars: i64,
+                  candidate: i64, candidate_len: i64, hints: i64, hint_len: i64) -> i64 with Alloc, Mut {
+    lrat_assign_clear(assign, vars)
+    let candidate_ptr = candidate as *mut i64
+    var i: i64 = 0
+    while i < candidate_len {
+        let rc = lrat_assign_one(assign, vars, 0 - read_i64(candidate_ptr, i))
+        if rc == 0 { return -2 }
+        if rc < 0 { return 1 }
+        i = i + 1
+    }
+    let hint_ptr = hints as *mut i64
+    i = 0
+    while i < hint_len {
+        let slot = lrat_store_find(s, read_i64(hint_ptr, i))
+        if slot < 0 { return -1 }
+        let active = read_i64(s.active as *mut i64, slot)
+        if active == 0 { return -1 }
+        let n = read_i64(s.lens as *mut i64, slot)
+        let p = read_i64(s.lits as *mut i64, slot) as *mut i64
+        var satisfied: i64 = 0
+        var unknown: i64 = 0
+        var unit: i64 = 0
+        var j: i64 = 0
+        while j < n {
+            let lit = read_i64(p, j)
+            let value = lrat_lit_value(assign, vars, lit)
+            if value > 0 { satisfied = 1 }
+            if value == 0 { unknown = unknown + 1; unit = lit }
+            j = j + 1
+        }
+        if satisfied == 0 {
+            if unknown == 0 { return 1 }
+            if unknown > 1 { return -3 }
+            if unknown == 1 {
+                let rc = lrat_assign_one(assign, vars, unit)
+                if rc <= 0 { return 1 }
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn lrat_emit_verified() with IO {
+    println("VERIFIED")
+}
+
+fn lrat_emit_refuted(step: i64, reason: i64) with IO {
+    print("REFUTED step=")
+    print_int(step)
+    print(" reason=")
+    print_int(reason)
+    println("")
+}
+
+fn lrat_emit_malformed(step: i64, reason: i64) with IO {
+    print("MALFORMED step=")
+    print_int(step)
+    print(" reason=")
+    print_int(reason)
+    println("")
+}
+
+fn lrat_parse_cnf(path: string, s: &!LratStore) -> i64 with IO, Alloc, Mut {
+    var input = lrat_stream_open(path)
+    if input.fp < 0 { return -1 }
+    var header: i64 = 0
+    var vars: i64 = 0
+    var clauses: i64 = 0
+    while header == 0 {
+        let t = lrat_next_token(&!input)
+        if t.kind == LRAT_TOKEN_EOF { lrat_stream_close(&!input); return -2 }
+        if t.kind == LRAT_TOKEN_EOL { }
+        else if t.kind == LRAT_TOKEN_WORD && t.value == 99 {
+            lrat_skip_line(&!input)
+        } else if t.kind == LRAT_TOKEN_WORD && t.value == 112 {
+            let fmt = lrat_next_token(&!input)
+            let tv = lrat_next_token(&!input)
+            let tc = lrat_next_token(&!input)
+            if fmt.kind != LRAT_TOKEN_WORD || fmt.value != 99 || tv.kind != LRAT_TOKEN_NUMBER || tc.kind != LRAT_TOKEN_NUMBER {
+                lrat_stream_close(&!input)
+                return -3
+            }
+            vars = tv.value
+            clauses = tc.value
+            if vars < 1 || clauses < 1 { lrat_stream_close(&!input); return -4 }
+            header = 1
+        } else {
+            lrat_stream_close(&!input)
+            return -5
+        }
+    }
+    var ci: i64 = 0
+    while ci < clauses {
+        var lv = lrat_lits_new()
+        var done: i64 = 0
+        while done == 0 {
+            let t = lrat_next_token(&!input)
+            if t.kind == LRAT_TOKEN_NUMBER {
+                if t.value == 0 { done = 1 }
+                else { lrat_lits_push(&!lv, t.value) }
+            } else if t.kind == LRAT_TOKEN_EOL {
+            } else if t.kind == LRAT_TOKEN_WORD && t.value == 99 {
+                lrat_skip_line(&!input)
+            } else {
+                lrat_lits_free(&!lv)
+                lrat_stream_close(&!input)
+                return -10
+            }
+        }
+        if lrat_store_add(s, ci + 1, lv.data, lv.len) == 0 {
+            lrat_lits_free(&!lv)
+            lrat_stream_close(&!input)
+            return -11
+        }
+        lv.data = 0
+        ci = ci + 1
+    }
+    lrat_stream_close(&!input)
+    return vars
+}
+
+pub fn lrat_stream_check_files(cnf_path: string, proof_path: string) -> i64 with IO, Alloc, Mut {
+    var store = lrat_store_alloc(1024)
+    let vars = lrat_parse_cnf(cnf_path, &!store)
+    if vars < 0 {
+        lrat_emit_malformed(0, 100 - vars)
+        lrat_store_free(&!store)
+        return 2
+    }
+    let assign = heap_alloc((vars + 1) * 8)
+    if assign as i64 == 0 {
+        lrat_emit_malformed(0, 120)
+        lrat_store_free(&!store)
+        return 2
+    }
+
+    var proof = lrat_stream_open(proof_path)
+    if proof.fp < 0 {
+        heap_free(assign)
+        lrat_store_free(&!store)
+        lrat_emit_malformed(0, 121)
+        return 2
+    }
+    var step: i64 = 0
+    var empty_seen: i64 = 0
+    var result: i64 = 2
+    var finished: i64 = 0
+    while finished == 0 {
+        let first = lrat_next_token(&!proof)
+        if first.kind == LRAT_TOKEN_EOF { finished = 1 }
+        else if first.kind == LRAT_TOKEN_EOL {
+        } else if first.kind == LRAT_TOKEN_WORD && first.value == 99 {
+            lrat_skip_line(&!proof)
+        } else {
+            step = step + 1
+            var prefixed_delete: i64 = 0
+            if first.kind == LRAT_TOKEN_NUMBER {
+                let maybe_delete = lrat_next_token(&!proof)
+                if maybe_delete.kind == LRAT_TOKEN_WORD && maybe_delete.value == 100 {
+                    prefixed_delete = 1
+                } else {
+                    lrat_token_unget(&!proof, maybe_delete)
+                }
+            }
+            if (first.kind == LRAT_TOKEN_WORD && first.value == 100) || prefixed_delete == 1 {
+                var t = lrat_next_token(&!proof)
+                while t.kind == LRAT_TOKEN_NUMBER && t.value != 0 {
+                    if lrat_store_delete(&!store, t.value) == 0 {
+                        lrat_stream_close(&!proof)
+                        heap_free(assign)
+                        lrat_store_free(&!store)
+                        lrat_emit_malformed(step, 200)
+                        return 2
+                    }
+                    t = lrat_next_token(&!proof)
+                }
+                if t.kind != LRAT_TOKEN_NUMBER || t.value != 0 {
+                    lrat_stream_close(&!proof)
+                    heap_free(assign)
+                    lrat_store_free(&!store)
+                    lrat_emit_malformed(step, 201)
+                    return 2
+                }
+                let tail = lrat_next_token(&!proof)
+                if tail.kind != LRAT_TOKEN_EOL && tail.kind != LRAT_TOKEN_EOF {
+                    lrat_stream_close(&!proof)
+                    heap_free(assign)
+                    lrat_store_free(&!store)
+                    lrat_emit_malformed(step, 202)
+                    return 2
+                }
+                if tail.kind == LRAT_TOKEN_EOF { finished = 1 }
+            } else {
+                var id: i64 = 0
+                if first.kind == LRAT_TOKEN_WORD && first.value == 97 {
+                    let tid = lrat_next_token(&!proof)
+                    if tid.kind != LRAT_TOKEN_NUMBER { id = 0 } else { id = tid.value }
+                } else if first.kind == LRAT_TOKEN_NUMBER {
+                    id = first.value
+                }
+                if id <= 0 {
+                    lrat_stream_close(&!proof)
+                    heap_free(assign)
+                    lrat_store_free(&!store)
+                    lrat_emit_malformed(step, 210)
+                    return 2
+                }
+                var cv = lrat_lits_new()
+                var t = lrat_next_token(&!proof)
+                var clause_end: i64 = 0
+                while clause_end == 0 {
+                    if t.kind != LRAT_TOKEN_NUMBER {
+                        lrat_lits_free(&!cv)
+                        lrat_stream_close(&!proof)
+                        heap_free(assign)
+                        lrat_store_free(&!store)
+                        lrat_emit_malformed(step, 211)
+                        return 2
+                    }
+                    if t.value == 0 { clause_end = 1 }
+                    else { lrat_lits_push(&!cv, t.value) }
+                    if clause_end == 0 { t = lrat_next_token(&!proof) }
+                }
+                var hv = lrat_lits_new()
+                t = lrat_next_token(&!proof)
+                var hints_end: i64 = 0
+                while hints_end == 0 {
+                    if t.kind != LRAT_TOKEN_NUMBER {
+                        lrat_lits_free(&!cv)
+                        lrat_lits_free(&!hv)
+                        lrat_stream_close(&!proof)
+                        heap_free(assign)
+                        lrat_store_free(&!store)
+                        lrat_emit_malformed(step, 212)
+                        return 2
+                    }
+                    if t.value == 0 { hints_end = 1 }
+                    else if t.value > 0 { lrat_lits_push(&!hv, t.value) }
+                    else {
+                        lrat_lits_free(&!cv)
+                        lrat_lits_free(&!hv)
+                        lrat_stream_close(&!proof)
+                        heap_free(assign)
+                        lrat_store_free(&!store)
+                        lrat_emit_malformed(step, 213)
+                        return 2
+                    }
+                    if hints_end == 0 { t = lrat_next_token(&!proof) }
+                }
+                let tail = lrat_next_token(&!proof)
+                if tail.kind != LRAT_TOKEN_EOL && tail.kind != LRAT_TOKEN_EOF {
+                    lrat_lits_free(&!cv)
+                    lrat_lits_free(&!hv)
+                    lrat_stream_close(&!proof)
+                    heap_free(assign)
+                    lrat_store_free(&!store)
+                    lrat_emit_malformed(step, 214)
+                    return 2
+                }
+                let rup = lrat_check_rup(&store, assign as i64, vars, cv.data, cv.len, hv.data, hv.len)
+                if rup == 1 {
+                    if cv.len == 0 { empty_seen = 1 }
+                    if lrat_store_add(&!store, id, cv.data, cv.len) == 0 {
+                        lrat_lits_free(&!cv)
+                        lrat_lits_free(&!hv)
+                        lrat_stream_close(&!proof)
+                        heap_free(assign)
+                        lrat_store_free(&!store)
+                        lrat_emit_malformed(step, 215)
+                        return 2
+                    }
+                    cv.data = 0
+                } else {
+                    lrat_lits_free(&!cv)
+                    if rup < 0 { lrat_emit_refuted(step, 300 - rup) }
+                    else { lrat_emit_refuted(step, 301) }
+                    lrat_lits_free(&!hv)
+                    lrat_stream_close(&!proof)
+                    heap_free(assign)
+                    lrat_store_free(&!store)
+                    return 1
+                }
+                lrat_lits_free(&!hv)
+                if tail.kind == LRAT_TOKEN_EOF { finished = 1 }
+            }
+        }
+    }
+    lrat_stream_close(&!proof)
+    heap_free(assign)
+    lrat_store_free(&!store)
+    if empty_seen == 1 {
+        lrat_emit_verified()
+        result = 0
+    } else {
+        lrat_emit_refuted(step, 302)
+        result = 1
+    }
+    return result
+}
