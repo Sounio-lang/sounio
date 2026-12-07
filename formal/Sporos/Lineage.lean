@@ -400,8 +400,10 @@ def InvL (pr : Prog) (s : StL) : Prop := Inv pr (eraseState s)
 
 theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
     eraseState (initL pr msize inp) = init pr msize inp := by
-  unfold eraseState initL init
-  ext <;> simp [loadDataL, loadData]
+  cases pr with
+  | mk words data main =>
+    simp only [eraseState, initL, init, St.mk.injEq]
+    simp [loadDataL, loadData]
 
 theorem inv_coreRel_iff {pr : Prog} {s : StL} {t : St}
     (h : coreRel s t) : Inv pr t ↔ InvL pr s := by
