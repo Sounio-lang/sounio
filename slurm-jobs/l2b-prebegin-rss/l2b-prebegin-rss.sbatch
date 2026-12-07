@@ -14,7 +14,7 @@
 #SBATCH --chdir=/tmp
 #SBATCH --gres=none
 #SBATCH --no-requeue
-#SBATCH --output=/var/lib/cephfs-slurm/training/claude/l2b-prebegin-rss/job-%j.log
+#SBATCH --output=/orangefs/training/claude/l2b-prebegin-rss/job-%j.log
 # FROZEN PREDICTIONS — written before submission; do not edit after submission.
 # Q1: >= 80% of the 6.13 GiB B-A gap at begin arises inside ONE pre-begin phase.
 # Q2: that phase's B/A CPU ratio >= 2; all other pre-begin phases <= 1.5.
@@ -26,9 +26,10 @@ set -euo pipefail
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
 work=/tmp/l2b-prebegin-rss-$SLURM_JOB_ID
-base=/var/lib/cephfs-slurm/training/claude/l2b-prebegin-rss
+base=/orangefs/training/claude/l2b-prebegin-rss
+final_base=/var/lib/cephfs-slurm/training/claude/l2b-prebegin-rss
 out=$base/$SLURM_JOB_ID
-mkdir -p "$work"/{home,tmp} "$out" "$base"
+mkdir -p "$work"/{home,tmp} "$out" "$base" "$final_base"
 cp "$0" "$out/l2b-prebegin-rss-$pin.sbatch"
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > "$work/ca.crt"
@@ -564,6 +565,7 @@ lines.append(f"- Q3: **{q3}** — begin VmRSS gap `{gap_rss} KiB`, VmHWM gap `{g
 lines.append(f"- Falsifier: **{falsifier}** — the largest single-phase growth was {best_growth/gap_rss:.6f} of the begin gap; if held, report uniform allocation overhead.\n")
 lines.append("\n## Anomalies and scheduler receipt\n\n")
 lines.append("- Instrumentation markers are in the batch copy only; they are not represented as a compiler change.\n")
+lines.append("- Submission 36128 failed before the batch script produced output (`RaisedSignal:53`); it is retained as a launcher anomaly and is not part of the measurement.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
@@ -573,7 +575,9 @@ PY
 sha256sum "$out/RECEIPT.md" > "$out/RECEIPT.md.sha256"
 cp "$out/RECEIPT.md" "$base/RECEIPT.md"
 sha256sum "$base/RECEIPT.md" > "$base/RECEIPT.md.sha256"
-cp "$0" "$base/l2b-prebegin-rss-$pin.sbatch"
+cp "$out/RECEIPT.md" "$final_base/RECEIPT.md"
+sha256sum "$final_base/RECEIPT.md" > "$final_base/RECEIPT.md.sha256"
+cp "$0" "$final_base/l2b-prebegin-rss-$pin.sbatch"
 printf 'A and B completed at first parse_end after begin\n' > "$out/status"
 sacct -n -P -j "$SLURM_JOB_ID" --format=JobID,State,Elapsed,TotalCPU,MaxRSS,NodeList,Partition,QOS > "$out/sacct-final.tsv" 2>&1 || true
 exit 0
