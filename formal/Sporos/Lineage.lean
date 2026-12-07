@@ -403,11 +403,11 @@ theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
   cases pr with
   | mk words data main =>
     simp only [eraseState, initL, init, St.mk.injEq]
-    constructor
-    · simp [eraseFrame, eraseVal]
-    · funext a
+    have hmem : (fun a => eraseVal (loadDataL data a)) = loadData data := by
+      funext a
       unfold loadDataL loadData
       split <;> rfl
+    simp [eraseFrame, eraseVal, hmem]
 
 theorem inv_coreRel_iff {pr : Prog} {s : StL} {t : St}
     (h : coreRel s t) : Inv pr t ↔ InvL pr s := by
