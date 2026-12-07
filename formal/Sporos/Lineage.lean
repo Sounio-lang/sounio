@@ -160,7 +160,8 @@ def resRel : ResL → Res → Prop
   | _, _ => False
 
 @[simp] theorem observe_eraseState (s : StL) : observeL s = observe (eraseState s) := by
-  rfl
+  simp [observeL, observe, eraseState, wordsL, words, frameShapeL, frameShape,
+    tabWordsL, tabWords, eraseFrame, eraseVal]
 
 theorem stateRel_eraseState (s : StL) : stateRel s (eraseState s) := by
   refine ⟨?_, observe_eraseState s⟩
@@ -283,8 +284,9 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
       (execPrim ph p (args.map eraseVal) (eraseState s) o) := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, primRel, stateRel, observeL, observe, eraseState,
-      eraseVal, tagL, tag, StL.ld, St.ld, StL.st, St.st, tfindL, tfind] <;>
+    simp [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+      observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
+      St.st, tfindL, tfind] <;>
     (try split <;> simp_all)
 
 /-! ### One step and runs -/
@@ -374,15 +376,16 @@ def runL (pr : Prog) (ph : Phys) : Nat → StL → ResL
 theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
     resRel (stepL pr ph s) (step pr ph (eraseState s)) := by
   cases hrs : s.rs with
-  | nil => simp [stepL, step, hrs, resRel]
+  | nil => simp [stepL, step, hrs, resRel, eraseState]
   | cons f rest =>
     cases hfetch : fetch pr f.word f.pc with
     | none => simp [stepL, step, hrs, hfetch, resRel]
     | some ins =>
       cases ins <;>
-        simp [stepL, step, hrs, hfetch, resRel, primRel, stateRel,
-          observeL, observe, eraseState, eraseVal, tagL, tag,
-          execPrimL_erase, StL.ld, St.ld, StL.st, St.st, tfindL, tfind]
+        simp [stepL, step, hrs, hfetch, resRel, primRel, stateRel_eraseState,
+          coreRel, stateRel, observeL, observe, eraseState, eraseVal,
+          eraseFrame, tagL, tag, execPrimL_erase, StL.ld, St.ld, StL.st, St.st,
+          tfindL, tfind]
 
 /-! ### Label soundness on lineage states -/
 
