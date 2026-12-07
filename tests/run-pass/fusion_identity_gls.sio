@@ -1,0 +1,60 @@
+//@ run-pass
+//@ expect-stdout: W1 PASS
+// Prediction W1: source amplitudes A=e1, B=e1+e2+e3, C=e3 yield
+// Sigma=[[1,1,0],[1,3,1],[0,1,1]]. Both adjacent sequential trees commit
+// (1/2,0,1/2), variance 1/2. Joint GLS satisfies Sigma w = (1/3)1,
+// giving (2/3,-1/3,2/3), variance 1/3 even after nesting or permutation.
+// Four independent equal-variance readings yield weights and variance 1/4.
+// Post-comparison control: setting the middle mean to 2, as in the twin,
+// gives mean 2 for sequential and joint GLS without changing covariance.
+use epistemic::correlation::{correlated_from_source, correlated_variance, covariance, add_correlated}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_joint2, fuse_joint3, fuse_joint4, fusion_weight}
+// The Jacobi GLS solve is deterministic but its f64 reconstruction accumulates
+// a few ulps across the three rotations; keep the oracle below the printed
+// six-decimal precision without requiring bitwise equality.
+fn close(a: f64, b: f64) -> bool { a - b < 1.0e-8 && b - a < 1.0e-8 }
+
+fn check_gls(f: Fused, w: f64, mid: f64, variance: f64) -> bool with Mut {
+    if f.status != 0 || f.count != 3 { return false }
+    if !close(fusion_weight(f, 11), w) || !close(fusion_weight(f, 12), mid) || !close(fusion_weight(f, 13), w) { return false }
+    close(correlated_variance(f.cv), variance)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let p = correlated_from_source(1.0, 1, 1.0, 1.0)
+    let q = correlated_from_source(2.0, 2, 1.0, 1.0)
+    let r = correlated_from_source(3.0, 3, 1.0, 1.0)
+    let bcv = add_correlated(add_correlated(p, q), r)
+    if !close(covariance(bcv, bcv), 3.0) || !close(covariance(p, bcv), 1.0) || !close(covariance(bcv, r), 1.0) || covariance(p, r) != 0.0 { return 1 }
+    let a = fusion_observation(11, p)
+    let b = fusion_observation(12, bcv)
+    let c = fusion_observation(13, r)
+    let left = fuse_seq(fuse_seq(a, b), c)
+    let right = fuse_seq(a, fuse_seq(b, c))
+    if !check_gls(left, 0.5, 0.0, 0.5) || !check_gls(right, 0.5, 0.0, 0.5) { return 2 }
+    let joint = fuse_joint3(a, b, c)
+    let perm = fuse_joint3(c, a, b)
+    let nested = fuse_joint2(fuse_joint2(a, b), c)
+    let w = 2.0 / 3.0
+    let m = 0.0 - 1.0 / 3.0
+    print("sequential left/right variance "); print_f64(correlated_variance(left.cv)); print(" "); print_f64(correlated_variance(right.cv)); print("\n")
+    print("joint status/count/weights/variance ")
+    print_int(joint.status); print(" "); print_int(joint.count); print(" ")
+    print_f64(fusion_weight(joint, 11)); print(" "); print_f64(fusion_weight(joint, 12)); print(" "); print_f64(fusion_weight(joint, 13)); print(" "); print_f64(correlated_variance(joint.cv)); print("\n")
+    if !check_gls(joint, w, m, 1.0 / 3.0) { return 3 }
+    if !check_gls(perm, w, m, 1.0 / 3.0) { return 4 }
+    if !check_gls(nested, w, m, 1.0 / 3.0) { return 5 }
+    let d = fusion_observation(14, correlated_from_source(4.0, 4, 1.0, 1.0))
+    let four = fuse_joint4(a, fusion_observation(12, q), c, d)
+    if four.status != 0 || four.count != 4 || !close(correlated_variance(four.cv), 0.25) || !close(four.cv.value, 2.5) { return 6 }
+    if !close(fusion_weight(four, 11), 0.25) || !close(fusion_weight(four, 12), 0.25) || !close(fusion_weight(four, 13), 0.25) || !close(fusion_weight(four, 14), 0.25) { return 7 }
+    var canonical = bcv
+    canonical.value = 2.0
+    let middle = fusion_observation(12, canonical)
+    let matched = fuse_joint3(a, middle, c)
+    let matched_seq = fuse_seq(fuse_seq(a, middle), c)
+    if !check_gls(matched, w, m, 1.0 / 3.0) || !close(matched.cv.value, 2.0) || !close(matched_seq.cv.value, 2.0) { return 8 }
+    print("matched-input joint mean "); print_f64(matched.cv.value); print("\n")
+    println("W1 PASS")
+    return 0
+}

@@ -22,16 +22,10 @@
 //! 3. Common sources: If x and y share a VarID with the same sensitivity,
 //!    their correlation is +1 for that component.
 
-// Newton sqrt (house idiom, cf. ep_sqrt in epistemic/knowledge.sio).
-// Replaces the original `extern "C" { fn sqrt }` declaration, which the
-// self-hosted checker parses as a GPU kernel declaration (E072/E035) — one of
-// the latent issues that kept this module unimportable.
-fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+// Native square root is scale-independent, including subnormal variances.
+fn sqrt_f64(x: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
-    var y = x
-    var i = 0
-    while i < 40 { y = 0.5 * (y + x / y); i = i + 1 }
-    return y
+    sqrt(x)
 }
 
 fn abs_f64(x: f64) -> f64 {
@@ -83,12 +77,9 @@ fn var_id_new(id: i64, sensitivity: f64, uncertainty: f64) -> VarID {
 // Maximum number of tracked correlation sources per value
 // (In a real implementation, this would be a Vec)
 //
-// W4 capacity audit: 4 tracked sources, and the 5th is absorbed into
-// residual_u2 SILENTLY -- the value keeps a correct total uncertainty but loses
-// the identity it would need to detect correlation with anything else, and
-// nothing says so. Unlike the checker's noise-source cap (now E178), this one
-// has no diagnostic channel at all: it is a runtime stdlib struct, not a
-// checker.
+// A fifth surviving source contributes variance to residual_u2. Its identity
+// is lost to downstream covariance. The dropped count records each such loss
+// and travels with the value so callers can check for complete identity.
 //
 // Widening it is field-unrolling, not a constant: the slots are s1..s4 spelled
 // out here and re-spelled in correlated_empty, correlated_from_source,
@@ -126,6 +117,11 @@ pub struct CorrelatedValue {
 
     // Residual uncertainty (from sources not tracked)
     residual_u2: f64,   // variance
+    pub dropped: i64,   // Number of source identities absorbed into residual_u2
+}
+
+pub fn correlated_identity_complete(cv: CorrelatedValue) -> bool {
+    return cv.dropped == 0
 }
 
 fn correlated_empty() -> CorrelatedValue {
@@ -139,6 +135,7 @@ fn correlated_empty() -> CorrelatedValue {
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
+        dropped: 0,
     }
 }
 
@@ -156,6 +153,7 @@ pub fn correlated_from_source(value: f64, var_id: i64, uncertainty: f64, conf: f
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
+        dropped: 0,
     }
 }
 
@@ -171,6 +169,7 @@ pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> Correl
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: uncertainty * uncertainty,
+        dropped: 0,     // Fresh-draw variance has no lost identity
     }
 }
 
@@ -183,7 +182,7 @@ pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> Correl
 // imported modules zeroed sensitivity/id in covariance (cov(x,x)=0 → identity
 // eq_prob collapsed to the independent-draw 0.1403). Separate i64/f64 returns
 // avoid the mixed-tuple FO path. Semantics unchanged vs lean_single.
-fn get_source_id(cv: CorrelatedValue, idx: i64) -> i64 {
+pub fn get_source_id(cv: CorrelatedValue, idx: i64) -> i64 {
     if idx == 0 { return cv.s1_id }
     if idx == 1 { return cv.s2_id }
     if idx == 2 { return cv.s3_id }
@@ -191,7 +190,7 @@ fn get_source_id(cv: CorrelatedValue, idx: i64) -> i64 {
     return 0
 }
 
-fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
+pub fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
     if idx == 0 { return cv.s1_sens }
     if idx == 1 { return cv.s2_sens }
     if idx == 2 { return cv.s3_sens }
@@ -199,7 +198,7 @@ fn get_source_sens(cv: CorrelatedValue, idx: i64) -> f64 {
     return 0.0
 }
 
-fn get_source_u(cv: CorrelatedValue, idx: i64) -> f64 {
+pub fn get_source_u(cv: CorrelatedValue, idx: i64) -> f64 {
     if idx == 0 { return cv.s1_u }
     if idx == 1 { return cv.s2_u }
     if idx == 2 { return cv.s3_u }
@@ -228,11 +227,9 @@ pub fn covariance(a: CorrelatedValue, b: CorrelatedValue) -> f64 with Mut, Div, 
 
             // If same source ID, they're correlated through this source
             if id_a == id_b && id_a != 0 {
-                // Covariance contribution = c_a · c_b · u²
-                // Since both have same source, u_a and u_b should be equal
-                // We use the geometric mean just in case
-                let u_shared = sqrt_f64(u_a * u_b)
-                cov = cov + sens_a * sens_b * u_shared * u_shared
+                // Dot product of signed amplitudes. A sqrt/square round trip
+                // perturbs singular covariance matrices.
+                cov = cov + (sens_a * u_a) * (sens_b * u_b)
             }
             j = j + 1
         }
@@ -272,7 +269,7 @@ fn correlation_coefficient(a: CorrelatedValue, b: CorrelatedValue) -> f64 with M
 //
 // Invariant restored and maintained: total_u² = Σ tracked (sens·u)² + residual_u2
 // — total_u is recomputed FROM the merged representation, which provably equals
-// the GUM Eq 14 value when nothing overflows. Cancelled sources (|sens·u|<1e-12,
+// the GUM Eq 14 value when nothing overflows. Cancelled sources (sens·u = 0,
 // e.g. x−x) are dropped, freeing slots. Beyond 4 distinct surviving sources, the
 // overflow contributes (sens·u)² to residual_u2: the total stays exactly right,
 // but downstream covariance THROUGH an overflowed source is no longer tracked
@@ -283,7 +280,7 @@ fn correlation_coefficient(a: CorrelatedValue, b: CorrelatedValue) -> f64 with M
 // source add gives cov(a+b, a)=2u² (was u², inconsistent with Eq14); x−x keeps
 // ZERO sources (downstream cov 0, was wrongly u²); 5-source overflow keeps
 // total √5 exact; mul shared/distinct cases match Eq14 (25, √200).
-fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64) -> CorrelatedValue with Mut, Div, Panic {
+pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64) -> CorrelatedValue with Mut, Div, Panic {
     // Step 1: gather a's sources (scaled by ca), then merge b's (scaled by cb)
     var ids: [i64; 8] = [0; 8]
     var sens: [f64; 8] = [0.0; 8]
@@ -338,7 +335,7 @@ fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, 
     var wp: i64 = 0
     while rp < n {
         let contrib = abs_f64(sens[rp] * us[rp])
-        if contrib >= 1.0e-12 {
+        if contrib != 0.0 {
             if wp != rp {
                 ids[wp] = ids[rp]
                 sens[wp] = sens[rp]
@@ -381,6 +378,11 @@ fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, 
     result.conf = min_f64(a.conf, b.conf)
     result.source_count = n_tracked
     result.residual_u2 = residual
+    let newly_dropped = n - n_tracked
+    if a.dropped > 9223372036854775807 - b.dropped - newly_dropped {
+        panic("combine_correlated: dropped source count exceeds i64")
+    }
+    result.dropped = a.dropped + b.dropped + newly_dropped
 
     if n_tracked > 0 {
         result.s1_id = ids[0]
@@ -417,7 +419,7 @@ pub fn sub_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue
 }
 
 // Multiply (first-order GUM): y = a·b   (∂y/∂a = b, ∂y/∂b = a)
-fn mul_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
+pub fn mul_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
     return combine_correlated(a, b, b.value, a.value, a.value * b.value)
 }
 
@@ -444,6 +446,7 @@ pub fn scale_correlated(a: CorrelatedValue, k: f64) -> CorrelatedValue with Mut,
         s4_sens: k * a.s4_sens,
         s4_u: a.s4_u,
         residual_u2: k * k * a.residual_u2,
+        dropped: a.dropped,
     }
 }
 
@@ -669,4 +672,27 @@ pub fn eq_prob_correlated(a: CorrelatedValue, b: CorrelatedValue, eps: f64) -> f
     if p < 0.0 { return 0.0 }
     if p > 1.0 { return 1.0 }
     return p
+}
+
+// Fusion can identify the residual of a repeated *observation*. At the
+// correlation layer alone each occurrence is a fresh draw.
+pub fn correlated_residual_variance(cv: CorrelatedValue) -> f64 { cv.residual_u2 }
+
+pub fn correlated_variance(cv: CorrelatedValue) -> f64 { cv.total_u * cv.total_u }
+
+pub fn correlated_confidence(cv: CorrelatedValue) -> f64 { cv.conf }
+
+pub fn correlated_set_residual(cv: CorrelatedValue, residual: f64) -> CorrelatedValue with Mut, Div, Panic {
+    assert(residual >= 0.0 && residual - residual == 0.0)
+    var out = cv
+    var v = residual
+    var i = 0
+    while i < cv.source_count {
+        let amplitude = get_source_sens(cv, i) * get_source_u(cv, i)
+        v = v + amplitude * amplitude
+        i = i + 1
+    }
+    out.residual_u2 = residual
+    out.total_u = sqrt_f64(v)
+    return out
 }
