@@ -25,7 +25,7 @@ set -uo pipefail
 ROOT="$(pwd -P)"
 JOB="${SLURM_JOB_ID:-manual}"
 RECEIPT_DIR="/var/lib/cephfs-slurm/training/claude/madaros-global-handle"
-WORK="/scratch/madaros-global-store-barrier-${JOB}"
+WORK="/tmp/madaros-global-store-barrier-${JOB}"
 mkdir -p "$WORK" "$RECEIPT_DIR" || exit 2
 
 {
