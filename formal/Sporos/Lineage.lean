@@ -406,8 +406,9 @@ theorem erase_initL (pr : Prog) (msize : Nat) (inp : List Nat) :
     have hmem : (fun a => eraseVal (loadDataL data a)) = loadData data := by
       funext a
       unfold loadDataL loadData
-      split <;> rfl
-    simp [eraseFrame, eraseVal, hmem]
+      split <;> simp_all
+    rw [hmem]
+    simp [eraseFrame, eraseVal]
 
 theorem inv_coreRel_iff {pr : Prog} {s : StL} {t : St}
     (h : coreRel s t) : Inv pr t ↔ InvL pr s := by
