@@ -27,7 +27,7 @@ WORK="/tmp/madaros-global-store-barrier-${JOB}"
 SOURCE="$WORK/source"
 REMOTE="https://github.com/Sounio-lang/sounio.git"
 BRANCH="fix/madaros-global-store-barrier-false-handle"
-COMMIT="934a9c92f3d5bdd7b628c59c52bd104b40186c16"
+EXPECTED_TREE="2f256699c727ffca4e9a40de7590635ee6509d2b"
 
 # Compute nodes do not mount the login worktree or the requested CephFS
 # receipt path. Record small immutable receipts in Slurm accounting; the
@@ -45,9 +45,11 @@ rec "global-node-$(hostname | tr -cd 'A-Za-z0-9_.-' | cut -c1-30)"
 
 git clone --depth 1 --no-tags --branch "$BRANCH" "$REMOTE" "$SOURCE" > "$WORK/clone.log" 2>&1 \
     || fail_step clone
-[[ "$(git -C "$SOURCE" rev-parse HEAD)" == "$COMMIT" ]] || fail_step commit
-rec "global-commit-$COMMIT"
-rec "global-tree-$(git -C "$SOURCE" rev-parse HEAD:self-hosted)"
+CLONED_COMMIT="$(git -C "$SOURCE" rev-parse HEAD)"
+CLONED_TREE="$(git -C "$SOURCE" rev-parse HEAD:self-hosted)"
+[[ "$CLONED_TREE" == "$EXPECTED_TREE" ]] || fail_step tree
+rec "global-commit-$CLONED_COMMIT"
+rec "global-tree-$CLONED_TREE"
 
 GEN1="$WORK/madaros.gen1"
 BUILD_RC=0
