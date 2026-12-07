@@ -3,6 +3,26 @@
 Registered before merging `origin/main` and before any source or test change in
 this follow-up, 2026-12-07 BRT.
 
+## Rebased-head predictions
+
+Registered after rebasing onto current `origin/main` and before the follow-up
+witness/C2/Gen2 jobs, 2026-12-07 BRT. These are the predictions for the
+receipted head, not observations from the jobs.
+
+1. The positive scalar-global witness and its two controls behave as in
+   `receipt-35845.md` on the rebased head: the patched positive witness passes,
+   the negated scalar control passes, and the real-reference global-handle
+   control passes with its payload readable.
+2. `tests/run-pass/slh_dsa_sha2_128s_c2.sio` passes with the positive
+   `SLH_COMPRESS_COUNT` counter, with no `madaros: handles full` output.
+3. The canonical Gen2 job reaches the fixed point (`gen2 == gen3`), returns
+   rc 0, and its gate-step `MaxRSS` is at most `1.15 * 42456384 KiB`, the
+   Slurm 35964 reference (approximately 48.8 GiB).
+
+Falsifiers are any witness/control mismatch, C2 failure or `handles full`
+output, a nonzero Gen2 gate, unequal Gen2/Gen3 executables, or gate-step
+`MaxRSS` above the stated bound.
+
 ## Model
 
 The previous Slurm 35845 Gen2 result (`ir_into_acc_failed` in
