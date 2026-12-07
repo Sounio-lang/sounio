@@ -75,7 +75,7 @@ sha256sum stdlib/crypto/{cbor,slh_dsa_sha2_128s,sha256,cose_sign1_slh}.sio tools
   tests/run-pass/cose_sign1_slh_c3.sio bin/souc bin/madaros bin/madaros-linux-x86_64.gz > "$WORK/results/SOURCES.sha256" || die sources
 
 # builds: Sounio with the committed Madaros ELF, twin with zig c++ (static musl)
-{
+(
   set -e
   ./bin/souc --version
   ./bin/souc compile tools/c3-cose/cose_verify_cli.sio -o "$WORK/bin/cli.elf"
@@ -84,7 +84,7 @@ sha256sum stdlib/crypto/{cbor,slh_dsa_sha2_128s,sha256,cose_sign1_slh}.sio tools
   ZIG_GLOBAL_CACHE_DIR="$WORK/zig-cache" ZIG_LOCAL_CACHE_DIR="$WORK/zig-cache/local" \
     "$ZIG" c++ -target x86_64-linux-musl -std=c++23 -O2 -Wall -Wextra -static \
     tools/c3-cose/cose_twin.cpp -o "$WORK/bin/twin"
-} > "$WORK/results/build.log" 2>&1
+) > "$WORK/results/build.log" 2>&1
 for b in cli.elf harness.elf selftest.elf twin; do [[ -x "$WORK/bin/$b" ]] || die "build of $b failed"; done
 "$WORK/bin/selftest.elf" > "$WORK/results/selftest.txt" 2>&1
 info "selftest_rc=$? $(tail -1 "$WORK/results/selftest.txt")"
