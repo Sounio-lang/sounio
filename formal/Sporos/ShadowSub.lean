@@ -242,6 +242,7 @@ theorem tabSub_tnew {tabs : List (List (Nat × Val))} {sh : Shadow} (h : TabSub 
     | zero => rw [hk] at ht; simp at ht; subst ht; simp [tfind] at hf
     | succ j => rw [hk] at ht; simp at ht
 
+set_option maxHeartbeats 4000000 in
 /-- A primitive that succeeds on both: the view's results and its writes are
 contained in the real ones. -/
 theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : List Prov} {s S' : St}
@@ -273,6 +274,277 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
       | exact tabSub_tnew htab
       | exact subOut_append (subOut_reverse (subOut_map (fun _ => by simp only [PSub]; grind) _)) hvo
       | (refine ⟨?_, ?_⟩ <;> grind)
+      | (intro x y hy; split_ifs at hy ⊢ <;> simp_all <;> grind)
+      | (refine ⟨?_, ?_⟩ <;> intro x y hy <;> split_ifs at hy ⊢ <;> simp_all <;> grind)
+
+
+/-! ### One step -/
+
+theorem psub_o {pc : Prov} {o : Origin} : PSub ([] ++ [o]) (pc ++ [o]) := by
+  intro x hx; simp at hx ⊢; exact Or.inr hx
+
+theorem psub_tag {q p pc : Prov} {o : Origin} (h : PSub q p) : PSub (q ++ [] ++ [o]) (p ++ pc ++ [o]) := by
+  intro x hx; simp only [List.append_nil, List.mem_append, List.mem_singleton] at hx ⊢
+  rcases hx with hx | hx
+  · exact Or.inl (Or.inl (h x hx))
+  · exact Or.inr hx
+
+theorem dsub_close {X Y : St} {f fV g g' : Frame} {rest : List Frame} {ls : List (List Prov)}
+    (hX : X.rs = f :: rest) (hY : Y.rs = fV :: viewFrames rest ls)
+    (hls : ls.map List.length = rest.map (fun f => f.locs.length))
+    (hloc : SubP (g'.locs.map Val.p) g.locs) (hrest : SubLocs ls rest)
+    (hd : SubP (Y.ds.map Val.p) X.ds) (ha : SubP (Y.aux.map Val.p) X.aux)
+    (hm : ∀ x, PSub (Y.mem x).p (X.mem x).p) (ht : TabSub X.tabs (tabShadow Y.tabs))
+    (ho : SubOut (Y.out.map Prod.snd) X.out) : DSub (X.setTop g) (shadowOf (Y.setTop g')) := by
+  simp only [St.setTop, hX, hY]
+  refine ⟨hd, ha, ?_, hm, ht, ho⟩
+  simp only [shadowOf, List.map_cons, viewFrames_locs hls]
+  exact ⟨hloc, hrest⟩
+
+theorem step_sub {pr : Prog} {ph : Phys} {s s' v : St} {sh : Shadow} (hS : Shape s sh) (hD : DSub s sh)
+    (hst : step pr ph s = .next s') (hv : step pr (physD ph s) (view s sh) = .next v) :
+    DSub s' (shadowOf v) := by
+  obtain ⟨ds0, aux0, rs0, mem0, msize0, hp0, tabs0, inp0, ipos0, out0, pc0, step0⟩ := s
+  obtain ⟨sds, saux, slocs, smem, stabs, sout⟩ := sh
+  obtain ⟨hds, hax, hlocs, hout⟩ := hS
+  obtain ⟨hDd, hDa, hDl, hDm, hDt, hDo⟩ := hD
+  dsimp only at hds hax hlocs hout hDd hDa hDl hDm hDt hDo
+  have hvt := tabSub_view (sh := ⟨sds, saux, slocs, smem, stabs, sout⟩) hDt
+  have hvo : SubOut ((viewOut out0 sout).map Prod.snd) out0 := by rw [viewOut_snd hout]; exact hDo
+  have hds0 : SubP ((zipP ds0 sds).map Val.p) ds0 := by rw [zipP_p hds]; exact hDd
+  have hax0 : SubP ((zipP aux0 saux).map Val.p) aux0 := by rw [zipP_p hax]; exact hDa
+  rcases rs0 with _ | ⟨f, rest⟩
+  · unfold step at hst; dsimp only at hst; cases hst
+  rcases slocs with _ | ⟨l, ls⟩
+  · simp at hlocs
+  simp only [List.map_cons, List.cons.injEq] at hlocs
+  obtain ⟨hl1, hls⟩ := hlocs
+  obtain ⟨hDl1, hDls⟩ := hDl
+  have hloc0 : SubP ((zipP f.locs l).map Val.p) f.locs := by rw [zipP_p hl1]; exact hDl1
+  unfold step at hst hv
+  unfold view at hv
+  dsimp only [viewFrames] at hst hv
+  cases hf : fetch pr f.word f.pc with
+  | none => rw [hf] at hst; cases hst
+  | some ins =>
+    rw [hf] at hst hv
+    dsimp only at hst hv
+    cases ins with
+    | prim p =>
+      dsimp only at hst hv
+      split at hst
+      · cases hst
+      · rename_i hk
+        split at hst
+        · rename_i res s2 he
+          injection hst with hst; subst hst
+          split at hv
+          · cases hv
+          · split at hv
+            · rename_i res' s2' he'
+              injection hv with hv; subst hv
+              have hlen : (ds0.take p.eff.1).length = p.eff.1 := by simp; omega
+              have hlen' : ((zipP ds0 sds).take p.eff.1).length = p.eff.1 := by
+                rw [List.length_take, zipP_length hds]; omega
+              obtain ⟨hres, hrs2, hax2, _⟩ := execPrim_ok hlen he
+              obtain ⟨hres', hrs3, hax3, _⟩ := execPrim_ok hlen' he'
+              obtain ⟨hr, hm, ht, ho⟩ := execPrim_sub (sh := ⟨sds, saux, l :: ls, smem, stabs, sout⟩) he he' rfl
+                (zipP_take _ _ _) rfl hlen (subP_take _ hDd) hout hDm hDt hDo
+              refine dsub_close (f := f) (rest := rest) (by rw [hrs2]) (by rw [hrs3]) hls hloc0 hDls ?_ ?_ hm ht ho
+              · show SubP ((res' ++ (zipP ds0 sds).drop p.eff.1).map Val.p) (res ++ ds0.drop p.eff.1)
+                rw [List.map_append, zipP_drop, zipP_p (by simp [hds])]
+                exact subP_append hr (subP_drop _ hDd)
+              · rw [hax2, hax3]; exact hax0
+            · cases hv
+            · cases hv
+        · cases hst
+        · cases hst
+    | lit n =>
+      injection hst with hst; injection hv with hv; subst hst hv
+      exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_o, hds0⟩ hax0 hDm hvt hvo
+    | str i =>
+      cases hd : pr.data[i]? with
+      | none => rw [hd] at hst; cases hst
+      | some d =>
+        rw [hd] at hst hv; dsimp only at hst hv
+        injection hst with hst; injection hv with hv; subst hst hv
+        exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_o, psub_o, hds0⟩ hax0 hDm hvt hvo
+    | pick n =>
+      cases hx : ds0[n]? with
+      | none => rw [hx] at hst; cases hst
+      | some x =>
+        rw [hx] at hst
+        obtain ⟨q, hq⟩ := zipP_get hx hds
+        rw [hq] at hv; dsimp only at hst hv
+        injection hst with hst; injection hv with hv; subst hst hv
+        exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag (subP_get hDd hx hq), hds0⟩ hax0 hDm hvt hvo
+    | tor =>
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons x r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2)
+            ⟨psub_tag hDd.1, hax0⟩ hDm hvt hvo
+    | fromr =>
+      cases aux0 with
+      | nil => dsimp only at hst; cases hst
+      | cons x r =>
+        cases saux with
+        | nil => simp at hax
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
+          dsimp only [zipP] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag hDa.1, hds0⟩
+            (by rw [zipP_p hax]; exact hDa.2) hDm hvt hvo
+    | rfetch =>
+      cases aux0 with
+      | nil => dsimp only at hst; cases hst
+      | cons x r =>
+        cases saux with
+        | nil => simp at hax
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hax
+          dsimp only [zipP] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag hDa.1, hds0⟩
+            ⟨hDa.1, by rw [zipP_p hax]; exact hDa.2⟩ hDm hvt hvo
+    | locget i =>
+      cases hx : f.locs[i]? with
+      | none => rw [hx] at hst; cases hst
+      | some x =>
+        rw [hx] at hst
+        obtain ⟨q, hq⟩ := zipP_get hx hl1
+        rw [hq] at hv; dsimp only at hst hv
+        injection hst with hst; injection hv with hv; subst hst hv
+        exact dsub_close rfl rfl hls hloc0 hDls ⟨psub_tag (subP_get hDl1 hx hq), hds0⟩ hax0 hDm hvt hvo
+    | locset i =>
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons x r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst hv
+          split at hst
+          · rename_i hi
+            injection hst with hst; subst hst
+            split at hv
+            · injection hv with hv; subst hv
+              refine dsub_close rfl rfl hls ?_ hDls (by rw [zipP_p hds]; exact hDd.2) hax0 hDm hvt hvo
+              show SubP (((zipP f.locs l).set i _).map Val.p) (f.locs.set i _)
+              rw [List.map_set, zipP_p hl1]
+              exact subP_set i hDl1 (psub_tag hDd.1)
+            · cases hv
+          · cases hst
+    | jmp t =>
+      injection hst with hst; injection hv with hv; subst hst hv
+      exact dsub_close rfl rfl hls hloc0 hDls hds0 hax0 hDm hvt hvo
+    | jz t =>
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons c r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2) hax0 hDm hvt hvo
+    | jnz t =>
+      cases ds0 with
+      | nil => dsimp only at hst; cases hst
+      | cons c r =>
+        cases sds with
+        | nil => simp at hds
+        | cons q qr =>
+          simp only [List.length_cons, Nat.add_right_cancel_iff] at hds
+          dsimp only [zipP] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          exact dsub_close rfl rfl hls hloc0 hDls (by rw [zipP_p hds]; exact hDd.2) hax0 hDm hvt hvo
+    | call w =>
+      cases hw : pr.words[w]? with
+      | none => rw [hw] at hst; cases hst
+      | some wd =>
+        rw [hw] at hst hv; dsimp only at hst hv
+        split at hst
+        · cases hst
+        · injection hst with hst; subst hst
+          split at hv
+          · cases hv
+          · injection hv with hv; subst hv
+            refine ⟨hds0, hax0, ?_, hDm, hvt, hvo⟩
+            simp only [shadowOf, List.map_cons, viewFrames_locs hls, List.map_replicate]
+            exact ⟨subP_replicate psub_o _, hloc0, hDls⟩
+    | ret =>
+      cases rest with
+      | nil => dsimp only at hst; cases hst
+      | cons g r' =>
+        cases ls with
+        | nil => simp at hls
+        | cons l' ls' =>
+          dsimp only [viewFrames] at hst hv
+          injection hst with hst; injection hv with hv; subst hst hv
+          refine ⟨hds0, hax0, ?_, hDm, hvt, hvo⟩
+          show SubLocs ((viewFrames (g :: r') (l' :: ls')).map fun f => f.locs.map Val.p) (g :: r')
+          rw [viewFrames_locs hls]; exact hDls
+
+/-- **d ⊆ p, every step.** -/
+theorem dsub_stepL {pr : Prog} {ph : Phys} {s s' : St} {sh sh' : Shadow} (hS : Shape s sh) (hD : DSub s sh)
+    (h : stepL pr ph s sh = .next s' sh') : DSub s' sh' := by
+  obtain ⟨hst, rfl⟩ := stepL_next h
+  obtain ⟨v, hv, _, hd⟩ := dStep_eq hS hst
+  rw [hd]; exact step_sub hS hD hst hv
+
+theorem lineage_sub_provenance (pr : Prog) (ph : Phys) (msize : Nat) (inp : List Nat) (n : Nat)
+    (s : St) (sh : Shadow) (h : runL pr ph n (init pr msize inp) (shInit pr msize inp) = .next s sh) :
+    Shape s sh ∧ DSub s sh := by
+  have key : ∀ n (a : St) (ash : Shadow), Shape a ash → DSub a ash → runL pr ph n a ash = .next s sh →
+      Shape s sh ∧ DSub s sh := by
+    intro n
+    induction n with
+    | zero =>
+      intro a ash hS hD h
+      simp only [runL] at h; injection h with h1 h2; subst h1 h2; exact ⟨hS, hD⟩
+    | succ n ih =>
+      intro a ash hS hD h
+      simp only [runL] at h
+      cases hs : stepL pr ph a ash with
+      | next t th => rw [hs] at h; exact ih t th (shape_stepL hS hs) (dsub_stepL hS hD hs) h
+      | halt c o d => rw [hs] at h; cases h
+      | fail e => rw [hs] at h; cases h
+  exact key n _ _ (shape_shadowOf _) (dsub_self _) h
+
+/-- Per slot, on the data stack: every origin of a slot's lineage is an origin of
+its provenance. -/
+theorem lineage_sub_provenance_ds (pr : Prog) (ph : Phys) (msize : Nat) (inp : List Nat) (n : Nat)
+    (s : St) (sh : Shadow) (h : runL pr ph n (init pr msize inp) (shInit pr msize inp) = .next s sh)
+    (i : Nat) (d : Prov) (v : Val) (hd : sh.ds[i]? = some d) (hv : s.ds[i]? = some v) : ∀ x ∈ d, x ∈ v.p := by
+  have hD := (lineage_sub_provenance pr ph msize inp n s sh h).2.1
+  have gen : ∀ {ds : List Prov} {vs : List Val} {i : Nat} {d : Prov} {v : Val}, SubP ds vs →
+      ds[i]? = some d → vs[i]? = some v → PSub d v.p := by
+    intro ds vs i d v hs h1 h2
+    induction ds generalizing vs i with
+    | nil => simp at h1
+    | cons d0 ds ih =>
+      cases vs with
+      | nil => exact hs.elim
+      | cons v0 vs =>
+        cases i with
+        | zero => simp at h1 h2; subst h1 h2; exact hs.1
+        | succ i => simp at h1 h2; exact ih hs.2 h1 h2
+  exact gen hD hd hv
+
+#print axioms step_sub
+#print axioms dsub_stepL
+#print axioms lineage_sub_provenance
+#print axioms lineage_sub_provenance_ds
 
 #print axioms execPrim_sub
 #print axioms tabSub_tput
