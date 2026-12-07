@@ -36,12 +36,16 @@ mkdir -p "$WORK" || exit 2
 mkdir -p "$REPORT_DIR" 2>/dev/null || REPORT="$WORK/witness-newbase-${JOB}.md"
 
 log() { printf '%s\n' "$*" | tee -a "$REPORT"; }
+rec() {
+    srun --ntasks=1 --cpus-per-task=1 --mem=0 --job-name="$1" true < /dev/null > /dev/null 2>&1 || true
+}
 
 : > "$REPORT"
 log "# New-base Madaros global-store witness"
 log "job=$JOB"
 log "node=$(hostname)"
 log "date=$(date -u +%F_%T)Z"
+rec "global-node-$(hostname | tr -cd 'A-Za-z0-9_.-' | cut -c1-30)"
 
 git clone --depth 1 --no-tags --branch main "$REMOTE" "$BASE" >"$WORK/base-clone.log" 2>&1 || exit 2
 git clone --depth 1 --no-tags --branch "$BRANCH" "$REMOTE" "$PATCHED" >"$WORK/patched-clone.log" 2>&1 || exit 2
@@ -49,6 +53,8 @@ BASE_COMMIT="$(git -C "$BASE" rev-parse HEAD)"
 PATCHED_COMMIT="$(git -C "$PATCHED" rev-parse HEAD)"
 log "base_commit=$BASE_COMMIT"
 log "patched_commit=$PATCHED_COMMIT"
+rec "global-base-commit-${BASE_COMMIT:0:12}"
+rec "global-patched-commit-${PATCHED_COMMIT:0:12}"
 
 export SOUNIO_NV2_HANDLE_LOG2=28
 export SOUNIO_MADAROS_NOCACHE=1
@@ -63,6 +69,8 @@ patched_build_rc=$?
 set -e
 log "base_build_rc=$base_build_rc"
 log "patched_build_rc=$patched_build_rc"
+rec "global-base-build-rc${base_build_rc}"
+rec "global-patched-build-rc${patched_build_rc}"
 if [[ "$base_build_rc" -ne 0 || "$patched_build_rc" -ne 0 ]]; then
     tail -40 "$WORK/base-build.log" >>"$REPORT"
     tail -40 "$WORK/patched-build.log" >>"$REPORT"
@@ -87,9 +95,11 @@ run_case() {
     set -e
     if [[ "$run_rc" -eq "$want_rc" ]] && grep -qF "$want_text" "$out" 2>/dev/null; then
         log "case=$label build_rc=$build_rc run_rc=$run_rc verdict=PASS"
+        rec "global-${label}-rc${run_rc}"
         return 0
     fi
     log "case=$label build_rc=$build_rc run_rc=$run_rc verdict=FAIL expected_rc=$want_rc expected_text=$want_text"
+    rec "global-${label}-fail-rc${run_rc}"
     tail -40 "$WORK/${label}.build.log" >>"$REPORT" 2>/dev/null || true
     tail -40 "$out" >>"$REPORT" 2>/dev/null || true
     return 1
@@ -101,6 +111,7 @@ run_case "$BASE_RAW" "$RP/madaros_global_i64_store_barrier_negated.sio" baseline
 run_case "$BASE_RAW" "$RP/madaros_global_real_handle_store_barrier.sio" baseline-real-handle 0 "MADAROS_GLOBAL_REAL_HANDLE PASS" || baseline_cases_rc=1
 run_case "$BASE_RAW" "$RP/slh_dsa_sha2_128s_c2.sio" baseline-slh-c2 0 "SLH_DSA_SHA2_128S_C2_SELFTEST PASS" || baseline_cases_rc=1
 log "baseline_cases_rc=$baseline_cases_rc"
+rec "global-baseline-cases-rc${baseline_cases_rc}"
 
 set +e
 (cd "$PATCHED" && SOUNIO_STDLIB_PATH="$PATCHED/stdlib" MADAROS_RAW_BIN="$PATCHED_RAW" bash scripts/ci/madaros_global_store_barrier_gate.sh) >"$WORK/patched-witness-gate.log" 2>&1
@@ -113,6 +124,9 @@ set -e
 log "patched_witness_rc=$patched_witness_rc"
 log "patched_region_rc=$patched_region_rc"
 log "patched_loop_rc=$patched_loop_rc"
+rec "global-patched-witness-rc${patched_witness_rc}"
+rec "global-patched-region-rc${patched_region_rc}"
+rec "global-patched-loop-rc${patched_loop_rc}"
 for f in patched-witness-gate patched-region-gate patched-loop-gate; do
     log "## $f"
     tail -80 "$WORK/$f.log" >>"$REPORT"
@@ -131,7 +145,9 @@ sha256sum \
 
 if [[ "$baseline_cases_rc" -eq 0 && "$patched_witness_rc" -eq 0 && "$patched_region_rc" -eq 0 && "$patched_loop_rc" -eq 0 ]]; then
     log "VERDICT=PASS"
+    rec "global-verdict-pass"
     exit 0
 fi
 log "VERDICT=FAIL"
+rec "global-verdict-fail"
 exit 1
