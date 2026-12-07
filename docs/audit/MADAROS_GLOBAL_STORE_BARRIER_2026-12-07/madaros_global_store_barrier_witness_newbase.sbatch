@@ -81,10 +81,10 @@ sha256sum "$BASE_RAW" "$PATCHED_RAW" >>"$REPORT"
 
 RP="$PATCHED/tests/run-pass"
 run_case() {
-    local compiler="$1" src="$2" label="$3" want_rc="$4" want_text="$5"
+    local driver="$1" raw="$2" src="$3" label="$4" want_rc="$5" want_text="$6"
     local elf="$WORK/${label}.elf" out="$WORK/${label}.out" build_rc run_rc
     set +e
-    (ulimit -s 524288 2>/dev/null || true; SOUNIO_STDLIB_PATH="$PATCHED/stdlib" "$compiler" build "$src" -o "$elf") >"$WORK/${label}.build.log" 2>&1
+    (ulimit -s 524288 2>/dev/null || true; SOUNIO_STDLIB_PATH="$PATCHED/stdlib" MADAROS_RAW_BIN="$raw" "$driver" build "$src" -o "$elf") >"$WORK/${label}.build.log" 2>&1
     build_rc=$?
     if [[ "$build_rc" -eq 0 ]]; then
         timeout 300 "$elf" >"$out" 2>&1
@@ -106,10 +106,10 @@ run_case() {
 }
 
 baseline_cases_rc=0
-run_case "$BASE_RAW" "$RP/madaros_global_i64_store_barrier_positive.sio" baseline-positive 182 "madaros: handles full" || baseline_cases_rc=1
-run_case "$BASE_RAW" "$RP/madaros_global_i64_store_barrier_negated.sio" baseline-negated 0 "MADAROS_GLOBAL_I64_NEGATED PASS" || baseline_cases_rc=1
-run_case "$BASE_RAW" "$RP/madaros_global_real_handle_store_barrier.sio" baseline-real-handle 0 "MADAROS_GLOBAL_REAL_HANDLE PASS" || baseline_cases_rc=1
-run_case "$BASE_RAW" "$RP/slh_dsa_sha2_128s_c2.sio" baseline-slh-c2 0 "SLH_DSA_SHA2_128S_C2_SELFTEST PASS" || baseline_cases_rc=1
+run_case "$BASE/bin/madaros" "$BASE_RAW" "$RP/madaros_global_i64_store_barrier_positive.sio" baseline-positive 182 "madaros: handles full" || baseline_cases_rc=1
+run_case "$BASE/bin/madaros" "$BASE_RAW" "$RP/madaros_global_i64_store_barrier_negated.sio" baseline-negated 0 "MADAROS_GLOBAL_I64_NEGATED PASS" || baseline_cases_rc=1
+run_case "$BASE/bin/madaros" "$BASE_RAW" "$RP/madaros_global_real_handle_store_barrier.sio" baseline-real-handle 0 "MADAROS_GLOBAL_REAL_HANDLE PASS" || baseline_cases_rc=1
+run_case "$BASE/bin/madaros" "$BASE_RAW" "$RP/slh_dsa_sha2_128s_c2.sio" baseline-slh-c2 0 "SLH_DSA_SHA2_128S_C2_SELFTEST PASS" || baseline_cases_rc=1
 log "baseline_cases_rc=$baseline_cases_rc"
 rec "global-baseline-cases-rc${baseline_cases_rc}"
 
