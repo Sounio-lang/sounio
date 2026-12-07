@@ -323,10 +323,10 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
         observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
         St.st, tfindL, tfind]
   all_goals
-    split <;>
-      simp [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
+    (try split) <;>
+      (try simp_all [execPrimL, execPrim, primRel, stateRel_eraseState, coreRel, stateRel,
         observeL, observe, eraseState, eraseVal, tagL, tag, StL.ld, St.ld, StL.st,
-        St.st, tfindL, tfind]
+        St.st, tfindL, tfind])
 
 /-! ### One step and runs -/
 
@@ -445,7 +445,7 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
             (o := ⟨none, f.word, f.pc, ph.core s.step⟩))
           cases hL : execPrimL ph p (s.ds.take p.eff.1)
               {s with step := s.step + 1} ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
-          cases hO : execPrim ph p (s.ds.take p.eff.1).map eraseVal
+          cases hO : execPrim ph p ((s.ds.take p.eff.1).map eraseVal)
                 (eraseState {s with step := s.step + 1})
                 ⟨none, f.word, f.pc, ph.core s.step⟩ <;>
             simp_all [stepL, step, hrs, hsr, hfetch, hfetch', hu, hL, hO,
