@@ -21,15 +21,20 @@ def topWord : Res → Option Nat
   | .next s => s.ds.head?.map Val.w
   | _ => none
 
-/-- After a branch, ordinary `provget` sees the accumulated context label while
-    lineage `provget` sees only the value's lineage.  This is the obstruction to
-    an unconditional all-`n` erasure theorem for arbitrary `Phys`. -/
+/-- The old v1 counterexample is now a regression witness: retaining `p` and
+    `St.pc` makes the instrumented and ordinary semantics agree. -/
 theorem epistemicCounterexample_lineage :
     topWordL (runL epistemicCounterexample noPhys 4
-      (initL epistemicCounterexample 0 [])) = some 1 := by decide +kernel
+      (initL epistemicCounterexample 0 [])) = some 3 := by decide +kernel
 
 theorem epistemicCounterexample_step :
     topWord (run epistemicCounterexample noPhys 4
       (init epistemicCounterexample 0 [])) = some 3 := by decide +kernel
+
+theorem epistemicCounterexample_agrees :
+    topWordL (runL epistemicCounterexample noPhys 4
+      (initL epistemicCounterexample 0 [])) =
+    topWord (run epistemicCounterexample noPhys 4
+      (init epistemicCounterexample 0 [])) := by decide +kernel
 
 end Sporos
