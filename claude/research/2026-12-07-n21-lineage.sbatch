@@ -77,7 +77,7 @@ srun --exclusive --job-name=r-lineage-compile bash -c '
   cp -a "$1/formal/." "$d/formal/"
   cd "$d/formal"
   export LEAN_PATH="$d/formal${LEAN_PATH:+:$LEAN_PATH}"
-  for m in Core Step Check Safe SafeStep Labels Run LabelsSound Asm Asm1 AsmExamples Asm1Examples Lineage LineageTest; do
+  for m in Core Step Check Safe SafeStep Labels Run LabelsSound Bytecode Asm Asm1 AsmExamples Asm1Examples Lineage LineageTest; do
     "$2/bin/lean" -o "$d/formal/Sporos/$m.olean" "$d/formal/Sporos/$m.lean" >> "$3" 2>&1
   done
   rm -rf -- "$d"
