@@ -23,14 +23,14 @@
 #SBATCH --mem=32G
 #SBATCH --time=02:00:00
 #SBATCH --chdir=/tmp
-#SBATCH --output=/var/lib/cephfs-slurm/training/claude/n21-lineage/slurm-%j.out
-#SBATCH --error=/var/lib/cephfs-slurm/training/claude/n21-lineage/slurm-%j.err
+#SBATCH --output=/orangefs/training/claude/n21-lineage/slurm-%j.out
+#SBATCH --error=/orangefs/training/claude/n21-lineage/slurm-%j.err
 
 set -euo pipefail
 export LC_ALL=C
 source_commit=bf7c09918580ea51328777da4ac76279d571ee5b
 remote=https://github.com/Sounio-lang/sounio.git
-root=/var/lib/cephfs-slurm/training/claude/n21-lineage
+root=/orangefs/training/claude/n21-lineage
 out="$root/job-$SLURM_JOB_ID"
 work="/tmp/n21-lineage-$SLURM_JOB_ID"
 mkdir -m 700 -p "$work/home/.cache" "$out" "$out/inputs" "$out/checkout"
