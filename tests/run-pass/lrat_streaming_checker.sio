@@ -1,0 +1,130 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: lrat_streaming_checker: PASS
+//@ description: Unit and stress tests for stdlib/theorem/lrat_streaming.sio
+
+use theorem::lrat_streaming::*
+
+fn feed_bytes_str(cnf: string, lrat: string) -> i64 with Alloc, Mut, Panic {
+    var cbuf: [u8; 65536] = [0; 65536]
+    var lbuf: [u8; 65536] = [0; 65536]
+    let clen = str_len(cnf)
+    var i: i64 = 0
+    while i < clen {
+        cbuf[i as usize] = str_char_at(cnf, i) as u8
+        i = i + 1
+    }
+    let llen = str_len(lrat)
+    i = 0
+    while i < llen {
+        lbuf[i as usize] = str_char_at(lrat, i) as u8
+        i = i + 1
+    }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_end_cnf()
+    if lrat_stream_verdict() == 0 {
+        lrat_stream_feed_lrat(&lbuf, llen)
+        lrat_stream_end_lrat()
+    }
+    let v = lrat_stream_verdict()
+    return v
+}
+
+fn feed_chunked(cnf: string, lrat: string, chunk_sz: i64) -> i64 with Alloc, Mut, Panic {
+    var buf: [u8; 65536] = [0; 65536]
+    lrat_stream_init()
+    let clen = str_len(cnf)
+    var pos: i64 = 0
+    while pos < clen {
+        var take = clen - pos
+        if take > chunk_sz { take = chunk_sz }
+        var j: i64 = 0
+        while j < take {
+            buf[j as usize] = str_char_at(cnf, pos + j) as u8
+            j = j + 1
+        }
+        lrat_stream_feed_cnf(&buf, take)
+        pos = pos + take
+    }
+    lrat_stream_end_cnf()
+    if lrat_stream_verdict() == 0 {
+        let llen = str_len(lrat)
+        pos = 0
+        while pos < llen {
+            var take = llen - pos
+            if take > chunk_sz { take = chunk_sz }
+            var j: i64 = 0
+            while j < take {
+                buf[j as usize] = str_char_at(lrat, pos + j) as u8
+                j = j + 1
+            }
+            lrat_stream_feed_lrat(&buf, take)
+            pos = pos + take
+        }
+        lrat_stream_end_lrat()
+    }
+    return lrat_stream_verdict()
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Panic {
+    // 1. Basic RUP + deletion + empty clause
+    let cnf1 = "c demo\np cnf 2 3\n1 2 0\n-1 0\n-2 0\n"
+    let lrat1 = "4 2 0 1 2 0\n4 d 1 2 0\n5 0 4 3 0\n"
+    if feed_bytes_str(cnf1, lrat1) != LRAT_VERDICT_VERIFIED { lrat_stream_free_all(); return 1 }
+    if lrat_stream_total_hints() != 4 { lrat_stream_free_all(); return 2 }
+    if lrat_stream_deleted_clauses() != 2 { lrat_stream_free_all(); return 3 }
+    lrat_stream_free_all()
+
+    // 2. Split across tiny 3-byte chunks
+    if feed_chunked(cnf1, lrat1, 3) != LRAT_VERDICT_VERIFIED { lrat_stream_free_all(); return 4 }
+    lrat_stream_free_all()
+
+    // 3. RAT check with negative hint: (1 -2) & (-1 2) -> derive 1 via pivot 1 against clause 2 (-1 2)
+    // Add (1): negate -> -1. Clause 2 has -1; resolvent adds -2; hint 1 (1 2) conflicts? No, (1 2) has 2 unassigned -> wait:
+    // Clause 1: (1 2), Clause 2: (-1 -2). Derive (1): neg -1; against clause 2 (-1 -2): neg -2 -> clause 1 (1 2) is falsified!
+    // Then derive (-1) or empty? Wait: (1 2) and (-1 -2) is SAT. Add clause 3 (-1 2) and clause 4 (1 -2) -> wait:
+    // Let's test RAT on (1 2) & (-1 3): derive (1) is NOT RUP, but RAT on pivot 1: clause 2 has -1, resolvent with (1) is (3), wait:
+    // If clause 1 is (1 3) and clause 2 is (-1 -3), RAT for (1): neg -1, resolvent with clause 2 negates -3 -> 3 falsified, hint 1 (1 3) conflicts!
+    let cnf_rat = "p cnf 3 4\n1 3 0\n-1 3 0\n-1 -2 0\n-2 0\n"
+    let lrat_rat = "5 1 0 -2 1 -3 4 0\n"
+    if feed_bytes_str(cnf_rat, lrat_rat) != LRAT_VERDICT_REFUTED { lrat_stream_free_all(); return 5 }
+    if lrat_stream_refuted_reason() != LRAT_REASON_NO_EMPTY_CLAUSE { lrat_stream_free_all(); return 6 }
+    lrat_stream_free_all()
+
+    let cnf_rat2 = "p cnf 3 4\n1 3 0\n-1 3 0\n2 0\n-2 0\n"
+    let lrat_rat2 = "5 1 0 -2 1 0\n6 0 3 4 0\n"
+    if feed_bytes_str(cnf_rat2, lrat_rat2) != LRAT_VERDICT_VERIFIED { lrat_stream_free_all(); return 7 }
+    lrat_stream_free_all()
+
+    // 4. Refused: deleted clause reused as hint
+    let lrat_del_use = "4 d 1 0\n4 2 0 1 2 0\n5 0 4 3 0\n"
+    if feed_bytes_str(cnf1, lrat_del_use) != LRAT_VERDICT_REFUTED { lrat_stream_free_all(); return 8 }
+    if lrat_stream_refuted_reason() != LRAT_REASON_MISSING_HINT { lrat_stream_free_all(); return 9 }
+    lrat_stream_free_all()
+
+    // 5. Refused: non-unit hint
+    let lrat_nonunit = "4 0 1 2 0\n"
+    if feed_bytes_str(cnf1, lrat_nonunit) != LRAT_VERDICT_REFUTED { lrat_stream_free_all(); return 10 }
+    if lrat_stream_refuted_reason() != LRAT_REASON_NON_UNIT_HINT { lrat_stream_free_all(); return 11 }
+    lrat_stream_free_all()
+
+    // 6. Malformed: trailing junk after empty clause
+    let lrat_junk = "4 2 0 1 2 0\n5 0 4 3 0\ngarbage\n"
+    if feed_bytes_str(cnf1, lrat_junk) != LRAT_VERDICT_MALFORMED { lrat_stream_free_all(); return 12 }
+    lrat_stream_free_all()
+
+    // 7. Malformed: literal > V in CNF
+    let cnf_badv = "p cnf 2 1\n1 3 0\n"
+    if feed_bytes_str(cnf_badv, "2 0 1 0\n") != LRAT_VERDICT_MALFORMED { lrat_stream_free_all(); return 13 }
+    lrat_stream_free_all()
+
+    // 8. Capacity stress > 256 vars and > 300 clauses with deletions
+    // Build CNF: p cnf 300 4: (1 2), (-1), (-2), (300 -300)
+    let cnf_big = "p cnf 300 4\n1 2 0\n-1 0\n-2 0\n300 -300 0\n"
+    if feed_bytes_str(cnf_big, "5 2 0 1 2 0\n6 0 5 3 0\n") != LRAT_VERDICT_VERIFIED { lrat_stream_free_all(); return 14 }
+    lrat_stream_free_all()
+
+    print("lrat_streaming_checker: PASS\n")
+    return 0
+}

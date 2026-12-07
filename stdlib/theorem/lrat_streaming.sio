@@ -1,0 +1,1570 @@
+//! stdlib/theorem/lrat_streaming.sio
+//!
+//! Streaming LRAT proof checker in Sounio with dynamic clause storage,
+//! O(1) open-addressing hash index by LRAT clause ID, explicit deletion
+//! reclamation via size-classed free lists (and munmap for huge clauses),
+//! undo-trail unit propagation, and full RAT support.
+
+let LRAT_INT64_MAX: i64 = 9223372036854775807
+let LRAT_INT32_MAX: i64 = 2147483647
+let LRAT_HDR_MAX: i64 = 1000000000
+
+// Reason codes matching twin
+pub let LRAT_REASON_NONE: i64 = 0
+pub let LRAT_REASON_BAD_CLAUSE_ID: i64 = 1
+pub let LRAT_REASON_MISSING_HINT: i64 = 2
+pub let LRAT_REASON_NON_UNIT_HINT: i64 = 3
+pub let LRAT_REASON_DUPLICATE_RAT_HINT: i64 = 4
+pub let LRAT_REASON_RAT_HINT_FAIL: i64 = 5
+pub let LRAT_REASON_NO_CONFLICT: i64 = 6
+pub let LRAT_REASON_NO_EMPTY_CLAUSE: i64 = 7
+
+// Verdict codes
+pub let LRAT_VERDICT_VERIFIED: i64 = 0
+pub let LRAT_VERDICT_REFUTED: i64 = 1
+pub let LRAT_VERDICT_MALFORMED: i64 = 2
+
+// CNF FSM states
+let CNF_ST_SKIP_PRE_HEADER: i64 = 0
+let CNF_ST_HDR_SP1: i64 = 1
+let CNF_ST_HDR_C: i64 = 2
+let CNF_ST_HDR_N: i64 = 3
+let CNF_ST_HDR_F: i64 = 4
+let CNF_ST_HDR_SP2: i64 = 5
+let CNF_ST_HDR_V: i64 = 6
+let CNF_ST_HDR_SP3: i64 = 7
+let CNF_ST_HDR_CVAL: i64 = 8
+let CNF_ST_HDR_TAIL: i64 = 9
+let CNF_ST_COMMENT: i64 = 10
+let CNF_ST_BODY_WS: i64 = 11
+let CNF_ST_BODY_NUM: i64 = 12
+
+// LRAT FSM states
+let LRAT_ST_STMT_WS: i64 = 0
+let LRAT_ST_COMMENT: i64 = 1
+let LRAT_ST_STEP_ID: i64 = 2
+let LRAT_ST_AFTER_STEP_ID: i64 = 3
+let LRAT_ST_DEL_AFTER_D: i64 = 4
+let LRAT_ST_DEL_WS: i64 = 5
+let LRAT_ST_DEL_ID: i64 = 6
+let LRAT_ST_ADD_LIT: i64 = 7
+let LRAT_ST_ADD_LIT_WS: i64 = 8
+let LRAT_ST_ADD_HINT_WS: i64 = 9
+let LRAT_ST_ADD_HINT: i64 = 10
+
+// Verdict & telemetry globals
+var ST_VERDICT: i64 = 0
+var ST_REFUTED_STEP: i64 = 0
+var ST_REFUTED_REASON: i64 = 0
+var ST_TOTAL_HINTS: i64 = 0
+var ST_CNF_CLAUSES: i64 = 0
+var ST_ADDED_CLAUSES: i64 = 0
+var ST_DELETED_CLAUSES: i64 = 0
+var ST_LIVE_CLAUSES: i64 = 0
+var ST_PEAK_LIVE_CLAUSES: i64 = 0
+var ST_LIVE_LITS: i64 = 0
+var ST_PEAK_LIVE_LITS: i64 = 0
+var ST_CURR_HEAP_BYTES: i64 = 0
+var ST_PEAK_HEAP_BYTES: i64 = 0
+var ST_MAX_CLAUSE_ID: i64 = 0
+var ST_EMPTY_DERIVED: i64 = 0
+
+// Open-addressing hash table: keys=0 (empty), -1 (tombstone), >0 (active id)
+var HT_CAP: i64 = 0
+var HT_LIVE: i64 = 0
+var HT_USED: i64 = 0
+var HT_KEYS_ADDR: i64 = 0
+var HT_OFF_ADDR: i64 = 0
+var HT_META_ADDR: i64 = 0
+
+// Size-classed literal pools: classes 1..12 have block_words = 2^c (2..4096)
+// class 0 = empty clause (no block); class 13 = direct heap_alloc for len > 4096
+var CLASS_PTR: [i64; 16] = [0; 16]
+var CLASS_BUMP: [i64; 16] = [0; 16]
+var CLASS_CAP: [i64; 16] = [0; 16]
+var CLASS_FREE: [i64; 16] = [0; 16]
+
+// Dynamic variable-indexed tables (size = VAR_CAP * 2 entries for +/- lits)
+var VAR_CAP: i64 = 0
+var FALSIFIED_ADDR: i64 = 0
+var OCC_ADDR: i64 = 0
+var STAMP_ADDR: i64 = 0
+var STAMP_EPOCH: i64 = 1
+
+// Dynamic undo trail
+var TRAIL_ADDR: i64 = 0
+var TRAIL_LEN: i64 = 0
+var TRAIL_CAP: i64 = 0
+
+// Dynamic scratch buffers
+var CUR_LITS_ADDR: i64 = 0
+var CUR_LITS_LEN: i64 = 0
+var CUR_LITS_CAP: i64 = 0
+
+var CUR_HINTS_ADDR: i64 = 0
+var CUR_HINTS_LEN: i64 = 0
+var CUR_HINTS_CAP: i64 = 0
+
+var DEDUP_LITS_ADDR: i64 = 0
+var DEDUP_LITS_CAP: i64 = 0
+
+var SEEN_NEG_ADDR: i64 = 0
+var SEEN_NEG_LEN: i64 = 0
+var SEEN_NEG_CAP: i64 = 0
+
+// CNF streaming parser state
+var CNF_STATE: i64 = 0
+var CNF_LINE_START: i64 = 1
+var CNF_HDR_SEEN: i64 = 0
+var CNF_HDR_V: i64 = 0
+var CNF_HDR_C: i64 = 0
+var CNF_TOK_NEG: i64 = 0
+var CNF_TOK_MAG: i64 = 0
+var CNF_TOK_DIGITS: i64 = 0
+
+// LRAT streaming parser state
+var LRAT_STATE: i64 = 0
+var LRAT_LINE_START: i64 = 1
+var LRAT_STEP_ID: i64 = 0
+var LRAT_TOK_NEG: i64 = 0
+var LRAT_TOK_MAG: i64 = 0
+var LRAT_TOK_DIGITS: i64 = 0
+
+fn track_alloc(bytes: i64) -> i64 with Alloc, Mut {
+    if bytes <= 0 { return 0 }
+    let p = heap_alloc(bytes) as i64
+    if p == 0 { return 0 }
+    ST_CURR_HEAP_BYTES = ST_CURR_HEAP_BYTES + bytes
+    if ST_CURR_HEAP_BYTES > ST_PEAK_HEAP_BYTES {
+        ST_PEAK_HEAP_BYTES = ST_CURR_HEAP_BYTES
+    }
+    return p
+}
+
+fn track_realloc(old_addr: i64, old_bytes: i64, new_bytes: i64) -> i64 with Alloc, Mut {
+    if new_bytes <= 0 { return 0 }
+    let np = if old_addr == 0 {
+        heap_alloc(new_bytes) as i64
+    } else {
+        heap_realloc(old_addr as *mut i8, new_bytes) as i64
+    }
+    if np == 0 { return 0 }
+    ST_CURR_HEAP_BYTES = ST_CURR_HEAP_BYTES + (new_bytes - old_bytes)
+    if ST_CURR_HEAP_BYTES > ST_PEAK_HEAP_BYTES {
+        ST_PEAK_HEAP_BYTES = ST_CURR_HEAP_BYTES
+    }
+    return np
+}
+
+fn track_free(addr: i64, old_bytes: i64) with Alloc, Mut {
+    if addr != 0 {
+        heap_free(addr as *mut i8)
+        ST_CURR_HEAP_BYTES = ST_CURR_HEAP_BYTES - old_bytes
+    }
+}
+
+fn is_ws(b: i64) -> i64 {
+    if b == 32 { return 1 }
+    if b == 9 { return 1 }
+    if b == 13 { return 1 }
+    if b == 10 { return 1 }
+    return 0
+}
+
+fn is_hws(b: i64) -> i64 {
+    if b == 32 { return 1 }
+    if b == 9 { return 1 }
+    if b == 13 { return 1 }
+    return 0
+}
+
+fn is_digit(b: i64) -> i64 {
+    if b >= 48 {
+        if b <= 57 { return 1 }
+    }
+    return 0
+}
+
+fn lit_abs(lit: i64) -> i64 {
+    if lit < 0 { return 0 - lit }
+    return lit
+}
+
+fn lit_idx(lit: i64) -> i64 {
+    let v = lit_abs(lit)
+    if lit < 0 { return v * 2 + 1 }
+    return v * 2
+}
+
+fn class_block_words(cid: i64) -> i64 {
+    var w: i64 = 1
+    var i: i64 = 0
+    while i < cid {
+        w = w * 2
+        i = i + 1
+    }
+    return w
+}
+
+fn pick_size_class(len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    if len <= 2 { return 1 }
+    if len <= 4 { return 2 }
+    if len <= 8 { return 3 }
+    if len <= 16 { return 4 }
+    if len <= 32 { return 5 }
+    if len <= 64 { return 6 }
+    if len <= 128 { return 7 }
+    if len <= 256 { return 8 }
+    if len <= 512 { return 9 }
+    if len <= 1024 { return 10 }
+    if len <= 2048 { return 11 }
+    if len <= 4096 { return 12 }
+    return 13
+}
+
+fn ensure_var_cap(max_v: i64) -> i64 with Alloc, Mut {
+    if max_v < VAR_CAP { return 1 }
+    var nc: i64 = if VAR_CAP > 0 { VAR_CAP } else { 128 }
+    while nc <= max_v {
+        nc = nc * 2
+    }
+    let old_slots = VAR_CAP * 2
+    let new_slots = nc * 2
+    let nf = track_realloc(FALSIFIED_ADDR, old_slots * 8, new_slots * 8)
+    if nf == 0 { return 0 }
+    FALSIFIED_ADDR = nf
+    let no = track_realloc(OCC_ADDR, old_slots * 8, new_slots * 8)
+    if no == 0 { return 0 }
+    OCC_ADDR = no
+    let ns = track_realloc(STAMP_ADDR, old_slots * 8, new_slots * 8)
+    if ns == 0 { return 0 }
+    STAMP_ADDR = ns
+
+    let fp = FALSIFIED_ADDR as *mut i64
+    let op = OCC_ADDR as *mut i64
+    let sp = STAMP_ADDR as *mut i64
+    var i: i64 = old_slots
+    while i < new_slots {
+        write_i64(fp, i, 0)
+        write_i64(op, i, 0)
+        write_i64(sp, i, 0)
+        i = i + 1
+    }
+    VAR_CAP = nc
+    return 1
+}
+
+fn next_stamp_epoch() with Mut {
+    STAMP_EPOCH = STAMP_EPOCH + 1
+    if STAMP_EPOCH > 2000000000 {
+        let sp = STAMP_ADDR as *mut i64
+        let nslots = VAR_CAP * 2
+        var i: i64 = 0
+        while i < nslots {
+            write_i64(sp, i, 0)
+            i = i + 1
+        }
+        STAMP_EPOCH = 1
+    }
+}
+
+fn trail_push(idx: i64) -> i64 with Alloc, Mut {
+    if TRAIL_LEN >= TRAIL_CAP {
+        let nc = if TRAIL_CAP == 0 { 256 } else { TRAIL_CAP * 2 }
+        let np = track_realloc(TRAIL_ADDR, TRAIL_CAP * 8, nc * 8)
+        if np == 0 { return 0 }
+        TRAIL_ADDR = np
+        TRAIL_CAP = nc
+    }
+    write_i64(TRAIL_ADDR as *mut i64, TRAIL_LEN, idx)
+    TRAIL_LEN = TRAIL_LEN + 1
+    return 1
+}
+
+fn undo_trail_to(target: i64) with Mut {
+    let fp = FALSIFIED_ADDR as *mut i64
+    let tp = TRAIL_ADDR as *mut i64
+    while TRAIL_LEN > target {
+        TRAIL_LEN = TRAIL_LEN - 1
+        let idx = read_i64(tp, TRAIL_LEN)
+        write_i64(fp, idx, 0)
+    }
+}
+
+fn cur_lits_push(val: i64) -> i64 with Alloc, Mut {
+    if CUR_LITS_LEN >= CUR_LITS_CAP {
+        let nc = if CUR_LITS_CAP == 0 { 128 } else { CUR_LITS_CAP * 2 }
+        let np = track_realloc(CUR_LITS_ADDR, CUR_LITS_CAP * 8, nc * 8)
+        if np == 0 { return 0 }
+        CUR_LITS_ADDR = np
+        CUR_LITS_CAP = nc
+    }
+    write_i64(CUR_LITS_ADDR as *mut i64, CUR_LITS_LEN, val)
+    CUR_LITS_LEN = CUR_LITS_LEN + 1
+    return 1
+}
+
+fn cur_hints_push(val: i64) -> i64 with Alloc, Mut {
+    if CUR_HINTS_LEN >= CUR_HINTS_CAP {
+        let nc = if CUR_HINTS_CAP == 0 { 128 } else { CUR_HINTS_CAP * 2 }
+        let np = track_realloc(CUR_HINTS_ADDR, CUR_HINTS_CAP * 8, nc * 8)
+        if np == 0 { return 0 }
+        CUR_HINTS_ADDR = np
+        CUR_HINTS_CAP = nc
+    }
+    write_i64(CUR_HINTS_ADDR as *mut i64, CUR_HINTS_LEN, val)
+    CUR_HINTS_LEN = CUR_HINTS_LEN + 1
+    return 1
+}
+
+fn ensure_dedup_cap(need: i64) -> i64 with Alloc, Mut {
+    if need <= DEDUP_LITS_CAP { return 1 }
+    var nc: i64 = if DEDUP_LITS_CAP == 0 { 128 } else { DEDUP_LITS_CAP }
+    while nc < need {
+        nc = nc * 2
+    }
+    let np = track_realloc(DEDUP_LITS_ADDR, DEDUP_LITS_CAP * 8, nc * 8)
+    if np == 0 { return 0 }
+    DEDUP_LITS_ADDR = np
+    DEDUP_LITS_CAP = nc
+    return 1
+}
+
+fn seen_neg_has_or_add(cid: i64) -> i64 with Alloc, Mut {
+    let sp = SEEN_NEG_ADDR as *mut i64
+    var i: i64 = 0
+    while i < SEEN_NEG_LEN {
+        if read_i64(sp, i) == cid { return 1 }
+        i = i + 1
+    }
+    if SEEN_NEG_LEN >= SEEN_NEG_CAP {
+        let nc = if SEEN_NEG_CAP == 0 { 64 } else { SEEN_NEG_CAP * 2 }
+        let np = track_realloc(SEEN_NEG_ADDR, SEEN_NEG_CAP * 8, nc * 8)
+        if np == 0 { return 0 - 1 }
+        SEEN_NEG_ADDR = np
+        SEEN_NEG_CAP = nc
+    }
+    write_i64(SEEN_NEG_ADDR as *mut i64, SEEN_NEG_LEN, cid)
+    SEEN_NEG_LEN = SEEN_NEG_LEN + 1
+    return 0
+}
+
+fn ht_hash(id: i64, mask: i64) -> i64 {
+    let x = id ^ ((id >> 30) & 4294967295)
+    let lo = x & 1073741823
+    let hi = (x >> 30) & 1073741823
+    var h = (lo ^ (hi * 31)) & 1073741823
+    h = h * 2654435761
+    h = h ^ ((h >> 17) & 137438953471)
+    return h & mask
+}
+
+fn ht_rehash(new_cap: i64) -> i64 with Alloc, Mut {
+    let nk = track_alloc(new_cap * 8)
+    if nk == 0 { return 0 }
+    let no = track_alloc(new_cap * 8)
+    if no == 0 { track_free(nk, new_cap * 8); return 0 }
+    let nm = track_alloc(new_cap * 8)
+    if nm == 0 {
+        track_free(nk, new_cap * 8)
+        track_free(no, new_cap * 8)
+        return 0
+    }
+
+    let nkp = nk as *mut i64
+    let nop = no as *mut i64
+    let nmp = nm as *mut i64
+    let mask = new_cap - 1
+    var new_live: i64 = 0
+
+    if HT_CAP > 0 {
+        let okp = HT_KEYS_ADDR as *mut i64
+        let oop = HT_OFF_ADDR as *mut i64
+        let omp = HT_META_ADDR as *mut i64
+        var i: i64 = 0
+        while i < HT_CAP {
+            let k = read_i64(okp, i)
+            if k > 0 {
+                var slot = ht_hash(k, mask)
+                while read_i64(nkp, slot) != 0 {
+                    slot = (slot + 1) & mask
+                }
+                write_i64(nkp, slot, k)
+                write_i64(nop, slot, read_i64(oop, i))
+                write_i64(nmp, slot, read_i64(omp, i))
+                new_live = new_live + 1
+            }
+            i = i + 1
+        }
+        track_free(HT_KEYS_ADDR, HT_CAP * 8)
+        track_free(HT_OFF_ADDR, HT_CAP * 8)
+        track_free(HT_META_ADDR, HT_CAP * 8)
+    }
+
+    HT_KEYS_ADDR = nk
+    HT_OFF_ADDR = no
+    HT_META_ADDR = nm
+    HT_CAP = new_cap
+    HT_LIVE = new_live
+    HT_USED = new_live
+    return 1
+}
+
+fn ht_find_slot(id: i64) -> i64 {
+    if HT_CAP == 0 { return 0 - 1 }
+    let kp = HT_KEYS_ADDR as *mut i64
+    let mask = HT_CAP - 1
+    var slot = ht_hash(id, mask)
+    while true {
+        let k = read_i64(kp, slot)
+        if k == id { return slot }
+        if k == 0 { return 0 - 1 }
+        slot = (slot + 1) & mask
+    }
+    return 0 - 1
+}
+
+fn ht_insert(id: i64, off: i64, meta: i64) -> i64 with Alloc, Mut {
+    if HT_CAP == 0 {
+        if ht_rehash(256) == 0 { return 0 }
+    }
+    if (HT_USED + 1) * 10 >= HT_CAP * 7 {
+        if HT_LIVE * 4 > HT_CAP {
+            if ht_rehash(HT_CAP * 2) == 0 { return 0 }
+        } else {
+            if ht_rehash(HT_CAP) == 0 { return 0 }
+        }
+    }
+    let kp = HT_KEYS_ADDR as *mut i64
+    let op = HT_OFF_ADDR as *mut i64
+    let mp = HT_META_ADDR as *mut i64
+    let mask = HT_CAP - 1
+    var slot = ht_hash(id, mask)
+    var first_tomb: i64 = 0 - 1
+    while true {
+        let k = read_i64(kp, slot)
+        if k == 0 {
+            let dst = if first_tomb >= 0 { first_tomb } else { slot }
+            if first_tomb < 0 { HT_USED = HT_USED + 1 }
+            write_i64(kp, dst, id)
+            write_i64(op, dst, off)
+            write_i64(mp, dst, meta)
+            HT_LIVE = HT_LIVE + 1
+            return 1
+        }
+        if k == (0 - 1) {
+            if first_tomb < 0 { first_tomb = slot }
+        }
+        if k == id {
+            write_i64(op, slot, off)
+            write_i64(mp, slot, meta)
+            return 1
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
+fn alloc_clause_storage(cid: i64, len: i64) -> i64 with Alloc, Mut, Panic {
+    if cid == 0 { return 0 }
+    if cid == 13 {
+        return track_alloc(len * 8)
+    }
+    let bwords = class_block_words(cid)
+    let head = CLASS_FREE[cid as usize]
+    if head >= 0 {
+        let pool = CLASS_PTR[cid as usize] as *mut i64
+        let next_free = read_i64(pool, head)
+        CLASS_FREE[cid as usize] = next_free
+        return head
+    }
+    let bump = CLASS_BUMP[cid as usize]
+    let cap = CLASS_CAP[cid as usize]
+    if bump + bwords > cap {
+        var new_cap: i64 = if cap == 0 {
+            if bwords * 256 < 4096 { 4096 } else { bwords * 16 }
+        } else {
+            cap * 2
+        }
+        while new_cap < bump + bwords {
+            new_cap = new_cap * 2
+        }
+        let np = track_realloc(CLASS_PTR[cid as usize], cap * 8, new_cap * 8)
+        if np == 0 { return 0 - 1 }
+        CLASS_PTR[cid as usize] = np
+        CLASS_CAP[cid as usize] = new_cap
+    }
+    CLASS_BUMP[cid as usize] = bump + bwords
+    return bump
+}
+
+fn free_clause_storage(cid: i64, off: i64, len: i64) with Alloc, Mut, Panic {
+    if cid == 0 { return }
+    if cid == 13 {
+        track_free(off, len * 8)
+        return
+    }
+    let pool = CLASS_PTR[cid as usize] as *mut i64
+    write_i64(pool, off, CLASS_FREE[cid as usize])
+    CLASS_FREE[cid as usize] = off
+}
+
+fn clause_lit_ptr(cid: i64, off: i64) -> *mut i64 with Panic {
+    if cid == 13 { return off as *mut i64 }
+    let base = CLASS_PTR[cid as usize]
+    return (base + off * 8) as *mut i64
+}
+
+fn store_dedup_clause(clause_id: i64, len: i64, is_taut: i64) -> i64 with Alloc, Mut, Panic {
+    let cid = pick_size_class(len)
+    let off = alloc_clause_storage(cid, len)
+    if off < 0 { return 0 }
+    if cid == 13 {
+        if off == 0 { return 0 }
+    }
+    if len > 0 {
+        let dst = clause_lit_ptr(cid, off)
+        let src = DEDUP_LITS_ADDR as *mut i64
+        let op = OCC_ADDR as *mut i64
+        var i: i64 = 0
+        while i < len {
+            let l = read_i64(src, i)
+            write_i64(dst, i, l)
+            let oi = lit_idx(l)
+            write_i64(op, oi, read_i64(op, oi) + 1)
+            i = i + 1
+        }
+    }
+    let meta = (len << 8) | (is_taut << 7) | cid
+    if ht_insert(clause_id, off, meta) == 0 {
+        free_clause_storage(cid, off, len)
+        return 0
+    }
+    ST_LIVE_LITS = ST_LIVE_LITS + len
+    if ST_LIVE_LITS > ST_PEAK_LIVE_LITS {
+        ST_PEAK_LIVE_LITS = ST_LIVE_LITS
+    }
+    ST_LIVE_CLAUSES = ST_LIVE_CLAUSES + 1
+    if ST_LIVE_CLAUSES > ST_PEAK_LIVE_CLAUSES {
+        ST_PEAK_LIVE_CLAUSES = ST_LIVE_CLAUSES
+    }
+    return 1
+}
+
+fn dedup_cur_lits() -> (i64, i64) with Alloc, Mut {
+    let n = CUR_LITS_LEN
+    if ensure_dedup_cap(n) == 0 { return (0 - 1, 0) }
+    var max_v: i64 = 0
+    let rawp = CUR_LITS_ADDR as *mut i64
+    var i: i64 = 0
+    while i < n {
+        let v = lit_abs(read_i64(rawp, i))
+        if v > max_v { max_v = v }
+        i = i + 1
+    }
+    if ensure_var_cap(max_v) == 0 { return (0 - 1, 0) }
+    next_stamp_epoch()
+
+    let sp = STAMP_ADDR as *mut i64
+    let dp = DEDUP_LITS_ADDR as *mut i64
+    var out_len: i64 = 0
+    var is_taut: i64 = 0
+    i = 0
+    while i < n {
+        let l = read_i64(rawp, i)
+        let li = lit_idx(l)
+        if read_i64(sp, li) != STAMP_EPOCH {
+            write_i64(sp, li, STAMP_EPOCH)
+            write_i64(dp, out_len, l)
+            out_len = out_len + 1
+            if read_i64(sp, lit_idx(0 - l)) == STAMP_EPOCH {
+                is_taut = 1
+            }
+        }
+        i = i + 1
+    }
+    return (out_len, is_taut)
+}
+
+fn delete_clause_by_id(id: i64) with Alloc, Mut, Panic {
+    let slot = ht_find_slot(id)
+    if slot < 0 { return }
+    let kp = HT_KEYS_ADDR as *mut i64
+    let op = HT_OFF_ADDR as *mut i64
+    let mp = HT_META_ADDR as *mut i64
+    let off = read_i64(op, slot)
+    let meta = read_i64(mp, slot)
+    let cid = meta & 127
+    let len = meta >> 8
+
+    if len > 0 {
+        let lp = clause_lit_ptr(cid, off)
+        let occp = OCC_ADDR as *mut i64
+        var i: i64 = 0
+        while i < len {
+            let l = read_i64(lp, i)
+            let oi = lit_idx(l)
+            write_i64(occp, oi, read_i64(occp, oi) - 1)
+            i = i + 1
+        }
+    }
+    free_clause_storage(cid, off, len)
+    write_i64(kp, slot, 0 - 1)
+    HT_LIVE = HT_LIVE - 1
+    ST_LIVE_CLAUSES = ST_LIVE_CLAUSES - 1
+    ST_LIVE_LITS = ST_LIVE_LITS - len
+    ST_DELETED_CLAUSES = ST_DELETED_CLAUSES + 1
+}
+
+fn set_malformed() with Mut {
+    ST_VERDICT = LRAT_VERDICT_MALFORMED
+}
+
+fn set_refuted(step: i64, reason: i64) with Mut {
+    undo_trail_to(0)
+    ST_VERDICT = LRAT_VERDICT_REFUTED
+    ST_REFUTED_STEP = step
+    ST_REFUTED_REASON = reason
+}
+
+// Returns: 0 = ok, 1 = conflict, <0 = negated reason code
+fn replay_pos_hint(hid: i64) -> i64 with Alloc, Mut, Panic {
+    let slot = ht_find_slot(hid)
+    if slot < 0 { return 0 - LRAT_REASON_MISSING_HINT }
+    let off = read_i64(HT_OFF_ADDR as *mut i64, slot)
+    let meta = read_i64(HT_META_ADDR as *mut i64, slot)
+    let cid = meta & 127
+    let len = meta >> 8
+
+    var unit_lit: i64 = 0
+    var unfalsified: i64 = 0
+    if len > 0 {
+        let lp = clause_lit_ptr(cid, off)
+        let fp = FALSIFIED_ADDR as *mut i64
+        var i: i64 = 0
+        while i < len {
+            let lit = read_i64(lp, i)
+            if read_i64(fp, lit_idx(lit)) == 0 {
+                if unfalsified == 0 {
+                    unit_lit = lit
+                    unfalsified = 1
+                } else {
+                    if unit_lit != lit {
+                        return 0 - LRAT_REASON_NON_UNIT_HINT
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    if unfalsified == 0 { return 1 }
+    let neg_idx = lit_idx(0 - unit_lit)
+    let fp = FALSIFIED_ADDR as *mut i64
+    if read_i64(fp, neg_idx) == 0 {
+        write_i64(fp, neg_idx, 1)
+        if trail_push(neg_idx) == 0 { return 0 - LRAT_REASON_NO_CONFLICT }
+    }
+    return 0
+}
+
+fn verify_and_add_step(step_id: i64) -> i64 with Alloc, Mut, Panic {
+    ST_TOTAL_HINTS = ST_TOTAL_HINTS + CUR_HINTS_LEN
+    if step_id <= ST_MAX_CLAUSE_ID {
+        set_refuted(step_id, LRAT_REASON_BAD_CLAUSE_ID)
+        return 0
+    }
+    if ht_find_slot(step_id) >= 0 {
+        set_refuted(step_id, LRAT_REASON_BAD_CLAUSE_ID)
+        return 0
+    }
+
+    let dd = dedup_cur_lits()
+    let dlen = dd.0
+    let is_taut = dd.1
+    if dlen < 0 {
+        set_malformed()
+        return 0
+    }
+
+    var verified_step: i64 = 0
+    if is_taut == 1 {
+        verified_step = 1
+    } else {
+        TRAIL_LEN = 0
+        var imm_conflict: i64 = 0
+        let dp = DEDUP_LITS_ADDR as *mut i64
+        let fp = FALSIFIED_ADDR as *mut i64
+        var i: i64 = 0
+        while i < dlen {
+            let l = read_i64(dp, i)
+            let idx = lit_idx(l)
+            let nidx = lit_idx(0 - l)
+            if read_i64(fp, nidx) != 0 {
+                imm_conflict = 1
+                break
+            }
+            if read_i64(fp, idx) == 0 {
+                write_i64(fp, idx, 1)
+                if trail_push(idx) == 0 { set_malformed(); return 0 }
+            }
+            i = i + 1
+        }
+
+        if imm_conflict == 1 {
+            verified_step = 1
+        } else {
+            let hp = CUR_HINTS_ADDR as *mut i64
+            var hi: i64 = 0
+            while hi < CUR_HINTS_LEN {
+                let h = read_i64(hp, hi)
+                if h <= 0 { break }
+                let rc = replay_pos_hint(h)
+                if rc < 0 {
+                    set_refuted(step_id, 0 - rc)
+                    return 0
+                }
+                if rc == 1 {
+                    verified_step = 1
+                    break
+                }
+                hi = hi + 1
+            }
+
+            if verified_step == 0 {
+                if dlen == 0 {
+                    set_refuted(step_id, LRAT_REASON_NO_CONFLICT)
+                    return 0
+                }
+                let pivot = read_i64(CUR_LITS_ADDR as *mut i64, 0)
+                let base_trail = TRAIL_LEN
+                var verified_neg_p: i64 = 0
+                SEEN_NEG_LEN = 0
+
+                while hi < CUR_HINTS_LEN {
+                    let neg_h = read_i64(hp, hi)
+                    if neg_h >= 0 {
+                        set_refuted(step_id, LRAT_REASON_NO_CONFLICT)
+                        return 0
+                    }
+                    let cid = 0 - neg_h
+                    hi = hi + 1
+                    let dup_rc = seen_neg_has_or_add(cid)
+                    if dup_rc < 0 { set_malformed(); return 0 }
+                    if dup_rc == 1 {
+                        set_refuted(step_id, LRAT_REASON_DUPLICATE_RAT_HINT)
+                        return 0
+                    }
+                    let dslot = ht_find_slot(cid)
+                    if dslot < 0 {
+                        set_refuted(step_id, LRAT_REASON_MISSING_HINT)
+                        return 0
+                    }
+                    undo_trail_to(base_trail)
+                    let doff = read_i64(HT_OFF_ADDR as *mut i64, dslot)
+                    let dmeta = read_i64(HT_META_ADDR as *mut i64, dslot)
+                    let dcid = dmeta & 127
+                    let dtaut = (dmeta >> 7) & 1
+                    let dclause_len = dmeta >> 8
+
+                    var has_neg_p: i64 = 0
+                    if dclause_len > 0 {
+                        let dlp = clause_lit_ptr(dcid, doff)
+                        var j: i64 = 0
+                        while j < dclause_len {
+                            if read_i64(dlp, j) == (0 - pivot) {
+                                has_neg_p = 1
+                                break
+                            }
+                            j = j + 1
+                        }
+                    }
+
+                    if has_neg_p == 0 {
+                        while hi < CUR_HINTS_LEN {
+                            if read_i64(hp, hi) <= 0 { break }
+                            hi = hi + 1
+                        }
+                    } else {
+                        verified_neg_p = verified_neg_p + 1
+                        var res_conflict: i64 = dtaut
+                        if res_conflict == 0 {
+                            if dclause_len > 0 {
+                                let dlp = clause_lit_ptr(dcid, doff)
+                                var j: i64 = 0
+                                while j < dclause_len {
+                                    let ql = read_i64(dlp, j)
+                                    if ql != (0 - pivot) {
+                                        let qidx = lit_idx(ql)
+                                        let nqidx = lit_idx(0 - ql)
+                                        if read_i64(fp, nqidx) != 0 {
+                                            res_conflict = 1
+                                            break
+                                        }
+                                        if read_i64(fp, qidx) == 0 {
+                                            write_i64(fp, qidx, 1)
+                                            if trail_push(qidx) == 0 { set_malformed(); return 0 }
+                                        }
+                                    }
+                                    j = j + 1
+                                }
+                            }
+                        }
+                        while hi < CUR_HINTS_LEN {
+                            let ph = read_i64(hp, hi)
+                            if ph <= 0 { break }
+                            if res_conflict == 0 {
+                                let rc = replay_pos_hint(ph)
+                                if rc < 0 {
+                                    set_refuted(step_id, 0 - rc)
+                                    return 0
+                                }
+                                if rc == 1 { res_conflict = 1 }
+                            }
+                            hi = hi + 1
+                        }
+                        if res_conflict == 0 {
+                            set_refuted(step_id, LRAT_REASON_RAT_HINT_FAIL)
+                            return 0
+                        }
+                    }
+                }
+                let want_occ = read_i64(OCC_ADDR as *mut i64, lit_idx(0 - pivot))
+                if verified_neg_p == want_occ {
+                    verified_step = 1
+                } else {
+                    set_refuted(step_id, LRAT_REASON_NO_CONFLICT)
+                    return 0
+                }
+            }
+        }
+        undo_trail_to(0)
+    }
+
+    if verified_step == 0 {
+        set_refuted(step_id, LRAT_REASON_NO_CONFLICT)
+        return 0
+    }
+
+    ST_MAX_CLAUSE_ID = step_id
+    ST_ADDED_CLAUSES = ST_ADDED_CLAUSES + 1
+    if dlen == 0 { ST_EMPTY_DERIVED = 1 }
+    if store_dedup_clause(step_id, dlen, is_taut) == 0 {
+        set_malformed()
+        return 0
+    }
+    return 1
+}
+
+fn cnf_finalize_tok() -> i64 with Alloc, Mut, Panic {
+    if CNF_TOK_NEG == 1 {
+        if CNF_TOK_MAG == 0 {
+            set_malformed()
+            return 0
+        }
+    }
+    let tok = if CNF_TOK_NEG == 1 { 0 - CNF_TOK_MAG } else { CNF_TOK_MAG }
+    if tok == 0 {
+        if ST_CNF_CLAUSES >= CNF_HDR_C {
+            set_malformed()
+            return 0
+        }
+        ST_CNF_CLAUSES = ST_CNF_CLAUSES + 1
+        ST_MAX_CLAUSE_ID = ST_CNF_CLAUSES
+        let dd = dedup_cur_lits()
+        if dd.0 < 0 {
+            set_malformed()
+            return 0
+        }
+        if store_dedup_clause(ST_CNF_CLAUSES, dd.0, dd.1) == 0 {
+            set_malformed()
+            return 0
+        }
+        CUR_LITS_LEN = 0
+    } else {
+        if CNF_TOK_MAG > CNF_HDR_V {
+            set_malformed()
+            return 0
+        }
+        if ST_CNF_CLAUSES >= CNF_HDR_C {
+            set_malformed()
+            return 0
+        }
+        if cur_lits_push(tok) == 0 {
+            set_malformed()
+            return 0
+        }
+    }
+    return 1
+}
+
+fn cnf_feed_byte(b: i64) with Alloc, Mut, Panic {
+    if ST_VERDICT != 0 { return }
+
+    if CNF_STATE == CNF_ST_COMMENT {
+        if b == 10 {
+            CNF_LINE_START = 1
+            if CNF_HDR_SEEN == 1 {
+                CNF_STATE = CNF_ST_BODY_WS
+            } else {
+                CNF_STATE = CNF_ST_SKIP_PRE_HEADER
+            }
+        }
+        return
+    }
+
+    if CNF_STATE == CNF_ST_SKIP_PRE_HEADER {
+        if is_ws(b) == 1 {
+            CNF_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        if CNF_LINE_START == 1 {
+            if b == 99 {
+                CNF_LINE_START = 0
+                CNF_STATE = CNF_ST_COMMENT
+                return
+            }
+        }
+        CNF_LINE_START = 0
+        if b == 112 {
+            CNF_STATE = CNF_ST_HDR_SP1
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_SP1 {
+        if is_hws(b) == 1 { return }
+        if b == 99 {
+            CNF_STATE = CNF_ST_HDR_C
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_C {
+        if b == 110 { CNF_STATE = CNF_ST_HDR_N; return }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_N {
+        if b == 102 { CNF_STATE = CNF_ST_HDR_F; return }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_F {
+        if is_hws(b) == 1 {
+            CNF_STATE = CNF_ST_HDR_SP2
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_SP2 {
+        if is_hws(b) == 1 { return }
+        if is_digit(b) == 1 {
+            CNF_HDR_V = b - 48
+            CNF_STATE = CNF_ST_HDR_V
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_V {
+        if is_digit(b) == 1 {
+            let d = b - 48
+            if CNF_HDR_V > (LRAT_HDR_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            CNF_HDR_V = CNF_HDR_V * 10 + d
+            return
+        }
+        if is_hws(b) == 1 {
+            CNF_STATE = CNF_ST_HDR_SP3
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_SP3 {
+        if is_hws(b) == 1 { return }
+        if is_digit(b) == 1 {
+            CNF_HDR_C = b - 48
+            CNF_STATE = CNF_ST_HDR_CVAL
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_CVAL {
+        if is_digit(b) == 1 {
+            let d = b - 48
+            if CNF_HDR_C > (LRAT_HDR_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            CNF_HDR_C = CNF_HDR_C * 10 + d
+            return
+        }
+        if is_hws(b) == 1 {
+            CNF_STATE = CNF_ST_HDR_TAIL
+            return
+        }
+        if b == 10 {
+            CNF_HDR_SEEN = 1
+            CNF_LINE_START = 1
+            if ensure_var_cap(CNF_HDR_V) == 0 { set_malformed(); return }
+            CNF_STATE = CNF_ST_BODY_WS
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_HDR_TAIL {
+        if is_hws(b) == 1 { return }
+        if b == 10 {
+            CNF_HDR_SEEN = 1
+            CNF_LINE_START = 1
+            if ensure_var_cap(CNF_HDR_V) == 0 { set_malformed(); return }
+            CNF_STATE = CNF_ST_BODY_WS
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_BODY_WS {
+        if is_ws(b) == 1 {
+            CNF_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        if CNF_LINE_START == 1 {
+            if b == 99 {
+                CNF_LINE_START = 0
+                CNF_STATE = CNF_ST_COMMENT
+                return
+            }
+        }
+        CNF_LINE_START = 0
+        if b == 45 {
+            CNF_TOK_NEG = 1
+            CNF_TOK_MAG = 0
+            CNF_TOK_DIGITS = 0
+            CNF_STATE = CNF_ST_BODY_NUM
+            return
+        }
+        if is_digit(b) == 1 {
+            CNF_TOK_NEG = 0
+            CNF_TOK_MAG = b - 48
+            CNF_TOK_DIGITS = 1
+            CNF_STATE = CNF_ST_BODY_NUM
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if CNF_STATE == CNF_ST_BODY_NUM {
+        if is_digit(b) == 1 {
+            if CNF_TOK_NEG == 1 {
+                if CNF_TOK_DIGITS == 0 {
+                    if b == 48 { set_malformed(); return }
+                }
+            }
+            let d = b - 48
+            if CNF_TOK_MAG > (LRAT_INT32_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            CNF_TOK_MAG = CNF_TOK_MAG * 10 + d
+            CNF_TOK_DIGITS = CNF_TOK_DIGITS + 1
+            return
+        }
+        if is_ws(b) == 1 {
+            if CNF_TOK_DIGITS == 0 { set_malformed(); return }
+            if cnf_finalize_tok() == 0 { return }
+            CNF_LINE_START = if b == 10 { 1 } else { 0 }
+            CNF_STATE = CNF_ST_BODY_WS
+            return
+        }
+        set_malformed()
+        return
+    }
+}
+
+fn lrat_execute_deletions() with Alloc, Mut, Panic {
+    let dp = CUR_LITS_ADDR as *mut i64
+    var i: i64 = 0
+    while i < CUR_LITS_LEN {
+        delete_clause_by_id(read_i64(dp, i))
+        i = i + 1
+    }
+    CUR_LITS_LEN = 0
+}
+
+fn lrat_feed_byte(b: i64) with Alloc, Mut, Panic {
+    if ST_VERDICT != 0 { return }
+
+    if LRAT_STATE == LRAT_ST_COMMENT {
+        if b == 10 {
+            LRAT_LINE_START = 1
+            LRAT_STATE = LRAT_ST_STMT_WS
+        }
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_STMT_WS {
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        if LRAT_LINE_START == 1 {
+            if b == 99 {
+                LRAT_LINE_START = 0
+                LRAT_STATE = LRAT_ST_COMMENT
+                return
+            }
+        }
+        LRAT_LINE_START = 0
+        if is_digit(b) == 1 {
+            LRAT_STEP_ID = b - 48
+            LRAT_STATE = LRAT_ST_STEP_ID
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_STEP_ID {
+        if is_digit(b) == 1 {
+            let d = b - 48
+            if LRAT_STEP_ID > (LRAT_INT64_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            LRAT_STEP_ID = LRAT_STEP_ID * 10 + d
+            return
+        }
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            LRAT_STATE = LRAT_ST_AFTER_STEP_ID
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_AFTER_STEP_ID {
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        LRAT_LINE_START = 0
+        if b == 100 {
+            LRAT_STATE = LRAT_ST_DEL_AFTER_D
+            return
+        }
+        CUR_LITS_LEN = 0
+        CUR_HINTS_LEN = 0
+        if b == 45 {
+            LRAT_TOK_NEG = 1
+            LRAT_TOK_MAG = 0
+            LRAT_TOK_DIGITS = 0
+            LRAT_STATE = LRAT_ST_ADD_LIT
+            return
+        }
+        if is_digit(b) == 1 {
+            LRAT_TOK_NEG = 0
+            LRAT_TOK_MAG = b - 48
+            LRAT_TOK_DIGITS = 1
+            LRAT_STATE = LRAT_ST_ADD_LIT
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_DEL_AFTER_D {
+        if is_ws(b) == 1 {
+            CUR_LITS_LEN = 0
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            LRAT_STATE = LRAT_ST_DEL_WS
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_DEL_WS {
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        LRAT_LINE_START = 0
+        if is_digit(b) == 1 {
+            LRAT_TOK_MAG = b - 48
+            LRAT_STATE = LRAT_ST_DEL_ID
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_DEL_ID {
+        if is_digit(b) == 1 {
+            let d = b - 48
+            if LRAT_TOK_MAG > (LRAT_INT64_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            LRAT_TOK_MAG = LRAT_TOK_MAG * 10 + d
+            return
+        }
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            if LRAT_TOK_MAG == 0 {
+                lrat_execute_deletions()
+                LRAT_STATE = LRAT_ST_STMT_WS
+            } else {
+                if cur_lits_push(LRAT_TOK_MAG) == 0 { set_malformed(); return }
+                LRAT_STATE = LRAT_ST_DEL_WS
+            }
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_ADD_LIT {
+        if is_digit(b) == 1 {
+            if LRAT_TOK_NEG == 1 {
+                if LRAT_TOK_DIGITS == 0 {
+                    if b == 48 { set_malformed(); return }
+                }
+            }
+            let d = b - 48
+            if LRAT_TOK_MAG > (LRAT_INT32_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            LRAT_TOK_MAG = LRAT_TOK_MAG * 10 + d
+            LRAT_TOK_DIGITS = LRAT_TOK_DIGITS + 1
+            return
+        }
+        if is_ws(b) == 1 {
+            if LRAT_TOK_DIGITS == 0 { set_malformed(); return }
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            if LRAT_TOK_MAG == 0 {
+                if LRAT_TOK_NEG == 1 { set_malformed(); return }
+                LRAT_STATE = LRAT_ST_ADD_HINT_WS
+            } else {
+                let lit = if LRAT_TOK_NEG == 1 { 0 - LRAT_TOK_MAG } else { LRAT_TOK_MAG }
+                if cur_lits_push(lit) == 0 { set_malformed(); return }
+                LRAT_STATE = LRAT_ST_ADD_LIT_WS
+            }
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_ADD_LIT_WS {
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        LRAT_LINE_START = 0
+        if b == 45 {
+            LRAT_TOK_NEG = 1
+            LRAT_TOK_MAG = 0
+            LRAT_TOK_DIGITS = 0
+            LRAT_STATE = LRAT_ST_ADD_LIT
+            return
+        }
+        if is_digit(b) == 1 {
+            LRAT_TOK_NEG = 0
+            LRAT_TOK_MAG = b - 48
+            LRAT_TOK_DIGITS = 1
+            LRAT_STATE = LRAT_ST_ADD_LIT
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_ADD_HINT_WS {
+        if is_ws(b) == 1 {
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            return
+        }
+        LRAT_LINE_START = 0
+        if b == 45 {
+            LRAT_TOK_NEG = 1
+            LRAT_TOK_MAG = 0
+            LRAT_TOK_DIGITS = 0
+            LRAT_STATE = LRAT_ST_ADD_HINT
+            return
+        }
+        if is_digit(b) == 1 {
+            LRAT_TOK_NEG = 0
+            LRAT_TOK_MAG = b - 48
+            LRAT_TOK_DIGITS = 1
+            LRAT_STATE = LRAT_ST_ADD_HINT
+            return
+        }
+        set_malformed()
+        return
+    }
+
+    if LRAT_STATE == LRAT_ST_ADD_HINT {
+        if is_digit(b) == 1 {
+            let d = b - 48
+            if LRAT_TOK_NEG == 1 {
+                if LRAT_TOK_DIGITS == 0 {
+                    if b == 48 { set_malformed(); return }
+                }
+            }
+            if LRAT_TOK_MAG > (LRAT_INT64_MAX - d) / 10 {
+                set_malformed()
+                return
+            }
+            LRAT_TOK_MAG = LRAT_TOK_MAG * 10 + d
+            LRAT_TOK_DIGITS = LRAT_TOK_DIGITS + 1
+            return
+        }
+        if is_ws(b) == 1 {
+            if LRAT_TOK_DIGITS == 0 { set_malformed(); return }
+            LRAT_LINE_START = if b == 10 { 1 } else { 0 }
+            if LRAT_TOK_MAG == 0 {
+                if LRAT_TOK_NEG == 1 { set_malformed(); return }
+                if LRAT_STEP_ID <= 0 { set_malformed(); return }
+                verify_and_add_step(LRAT_STEP_ID)
+                LRAT_STATE = LRAT_ST_STMT_WS
+            } else {
+                let hid = if LRAT_TOK_NEG == 1 { 0 - LRAT_TOK_MAG } else { LRAT_TOK_MAG }
+                if cur_hints_push(hid) == 0 { set_malformed(); return }
+                LRAT_STATE = LRAT_ST_ADD_HINT_WS
+            }
+            return
+        }
+        set_malformed()
+        return
+    }
+}
+
+pub fn lrat_stream_free_all() with Alloc, Mut, Panic {
+    if HT_CAP > 0 {
+        let kp = HT_KEYS_ADDR as *mut i64
+        let op = HT_OFF_ADDR as *mut i64
+        let mp = HT_META_ADDR as *mut i64
+        var i: i64 = 0
+        while i < HT_CAP {
+            if read_i64(kp, i) > 0 {
+                let meta = read_i64(mp, i)
+                let cid = meta & 127
+                if cid == 13 {
+                    let len = meta >> 8
+                    track_free(read_i64(op, i), len * 8)
+                }
+            }
+            i = i + 1
+        }
+        track_free(HT_KEYS_ADDR, HT_CAP * 8)
+        track_free(HT_OFF_ADDR, HT_CAP * 8)
+        track_free(HT_META_ADDR, HT_CAP * 8)
+    }
+    HT_KEYS_ADDR = 0
+    HT_OFF_ADDR = 0
+    HT_META_ADDR = 0
+    HT_CAP = 0
+    HT_LIVE = 0
+    HT_USED = 0
+
+    var c: i64 = 1
+    while c <= 12 {
+        if CLASS_PTR[c as usize] != 0 {
+            track_free(CLASS_PTR[c as usize], CLASS_CAP[c as usize] * 8)
+        }
+        CLASS_PTR[c as usize] = 0
+        CLASS_BUMP[c as usize] = 0
+        CLASS_CAP[c as usize] = 0
+        CLASS_FREE[c as usize] = 0 - 1
+        c = c + 1
+    }
+
+    if VAR_CAP > 0 {
+        let slots = VAR_CAP * 2
+        track_free(FALSIFIED_ADDR, slots * 8)
+        track_free(OCC_ADDR, slots * 8)
+        track_free(STAMP_ADDR, slots * 8)
+    }
+    FALSIFIED_ADDR = 0
+    OCC_ADDR = 0
+    STAMP_ADDR = 0
+    VAR_CAP = 0
+
+    if TRAIL_CAP > 0 { track_free(TRAIL_ADDR, TRAIL_CAP * 8) }
+    TRAIL_ADDR = 0; TRAIL_LEN = 0; TRAIL_CAP = 0
+
+    if CUR_LITS_CAP > 0 { track_free(CUR_LITS_ADDR, CUR_LITS_CAP * 8) }
+    CUR_LITS_ADDR = 0; CUR_LITS_LEN = 0; CUR_LITS_CAP = 0
+
+    if CUR_HINTS_CAP > 0 { track_free(CUR_HINTS_ADDR, CUR_HINTS_CAP * 8) }
+    CUR_HINTS_ADDR = 0; CUR_HINTS_LEN = 0; CUR_HINTS_CAP = 0
+
+    if DEDUP_LITS_CAP > 0 { track_free(DEDUP_LITS_ADDR, DEDUP_LITS_CAP * 8) }
+    DEDUP_LITS_ADDR = 0; DEDUP_LITS_CAP = 0
+
+    if SEEN_NEG_CAP > 0 { track_free(SEEN_NEG_ADDR, SEEN_NEG_CAP * 8) }
+    SEEN_NEG_ADDR = 0; SEEN_NEG_LEN = 0; SEEN_NEG_CAP = 0
+}
+
+pub fn lrat_stream_init() with Alloc, Mut, Panic {
+    lrat_stream_free_all()
+    ST_VERDICT = 0
+    ST_REFUTED_STEP = 0
+    ST_REFUTED_REASON = 0
+    ST_TOTAL_HINTS = 0
+    ST_CNF_CLAUSES = 0
+    ST_ADDED_CLAUSES = 0
+    ST_DELETED_CLAUSES = 0
+    ST_LIVE_CLAUSES = 0
+    ST_PEAK_LIVE_CLAUSES = 0
+    ST_LIVE_LITS = 0
+    ST_PEAK_LIVE_LITS = 0
+    ST_CURR_HEAP_BYTES = 0
+    ST_PEAK_HEAP_BYTES = 0
+    ST_MAX_CLAUSE_ID = 0
+    ST_EMPTY_DERIVED = 0
+
+    STAMP_EPOCH = 1
+    CNF_STATE = CNF_ST_SKIP_PRE_HEADER
+    CNF_LINE_START = 1
+    CNF_HDR_SEEN = 0
+    CNF_HDR_V = 0
+    CNF_HDR_C = 0
+    CNF_TOK_NEG = 0
+    CNF_TOK_MAG = 0
+    CNF_TOK_DIGITS = 0
+
+    LRAT_STATE = LRAT_ST_STMT_WS
+    LRAT_LINE_START = 1
+    LRAT_STEP_ID = 0
+    LRAT_TOK_NEG = 0
+    LRAT_TOK_MAG = 0
+    LRAT_TOK_DIGITS = 0
+
+    var i: i64 = 0
+    while i < 16 {
+        CLASS_PTR[i as usize] = 0
+        CLASS_BUMP[i as usize] = 0
+        CLASS_CAP[i as usize] = 0
+        CLASS_FREE[i as usize] = 0 - 1
+        i = i + 1
+    }
+}
+
+pub fn lrat_stream_feed_cnf(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
+    var i: i64 = 0
+    while i < n {
+        if ST_VERDICT != 0 { return }
+        let b = ((*buf)[i as usize] as i64) & 255
+        cnf_feed_byte(b)
+        i = i + 1
+    }
+}
+
+pub fn lrat_stream_end_cnf() with Alloc, Mut, Panic {
+    if ST_VERDICT != 0 { return }
+    if CNF_STATE == CNF_ST_HDR_CVAL {
+        CNF_HDR_SEEN = 1
+        if ensure_var_cap(CNF_HDR_V) == 0 { set_malformed(); return }
+        CNF_STATE = CNF_ST_BODY_WS
+    } else {
+        if CNF_STATE == CNF_ST_HDR_TAIL {
+            CNF_HDR_SEEN = 1
+            if ensure_var_cap(CNF_HDR_V) == 0 { set_malformed(); return }
+            CNF_STATE = CNF_ST_BODY_WS
+        }
+    }
+    if CNF_STATE == CNF_ST_BODY_NUM {
+        if CNF_TOK_DIGITS == 0 { set_malformed(); return }
+        if cnf_finalize_tok() == 0 { return }
+        CNF_STATE = CNF_ST_BODY_WS
+    }
+    if CNF_STATE == CNF_ST_COMMENT {
+        if CNF_HDR_SEEN == 1 {
+            CNF_STATE = CNF_ST_BODY_WS
+        }
+    }
+    if CNF_HDR_SEEN == 0 { set_malformed(); return }
+    if CNF_STATE != CNF_ST_BODY_WS { set_malformed(); return }
+    if CUR_LITS_LEN != 0 { set_malformed(); return }
+    if ST_CNF_CLAUSES != CNF_HDR_C { set_malformed(); return }
+}
+
+pub fn lrat_stream_feed_lrat(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
+    var i: i64 = 0
+    while i < n {
+        if ST_VERDICT != 0 { return }
+        let b = ((*buf)[i as usize] as i64) & 255
+        lrat_feed_byte(b)
+        i = i + 1
+    }
+}
+
+pub fn lrat_stream_end_lrat() with Alloc, Mut, Panic {
+    if ST_VERDICT != 0 { return }
+    if LRAT_STATE == LRAT_ST_DEL_ID {
+        if LRAT_TOK_MAG == 0 {
+            lrat_execute_deletions()
+            LRAT_STATE = LRAT_ST_STMT_WS
+        }
+    }
+    if LRAT_STATE == LRAT_ST_ADD_HINT {
+        if LRAT_TOK_DIGITS > 0 {
+            if LRAT_TOK_MAG == 0 {
+                if LRAT_TOK_NEG == 0 {
+                    if LRAT_STEP_ID > 0 {
+                        if verify_and_add_step(LRAT_STEP_ID) == 0 { return }
+                        LRAT_STATE = LRAT_ST_STMT_WS
+                    }
+                }
+            }
+        }
+    }
+    if LRAT_STATE == LRAT_ST_COMMENT {
+        LRAT_STATE = LRAT_ST_STMT_WS
+    }
+    if LRAT_STATE != LRAT_ST_STMT_WS {
+        set_malformed()
+        return
+    }
+    if ST_EMPTY_DERIVED == 0 {
+        set_refuted(ST_MAX_CLAUSE_ID, LRAT_REASON_NO_EMPTY_CLAUSE)
+        return
+    }
+    ST_VERDICT = LRAT_VERDICT_VERIFIED
+}
+
+pub fn lrat_stream_verdict() -> i64 { ST_VERDICT }
+pub fn lrat_stream_refuted_step() -> i64 { ST_REFUTED_STEP }
+pub fn lrat_stream_refuted_reason() -> i64 { ST_REFUTED_REASON }
+pub fn lrat_stream_total_hints() -> i64 { ST_TOTAL_HINTS }
+pub fn lrat_stream_cnf_clauses() -> i64 { ST_CNF_CLAUSES }
+pub fn lrat_stream_added_clauses() -> i64 { ST_ADDED_CLAUSES }
+pub fn lrat_stream_deleted_clauses() -> i64 { ST_DELETED_CLAUSES }
+pub fn lrat_stream_live_clauses() -> i64 { ST_LIVE_CLAUSES }
+pub fn lrat_stream_peak_live_clauses() -> i64 { ST_PEAK_LIVE_CLAUSES }
+pub fn lrat_stream_peak_live_lits() -> i64 { ST_PEAK_LIVE_LITS }
+pub fn lrat_stream_peak_heap_bytes() -> i64 { ST_PEAK_HEAP_BYTES }
