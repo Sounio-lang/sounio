@@ -2,14 +2,14 @@
 # N-21 lineage semantics — frozen prediction header.
 # The source commit is filled with the pushed WIP commit before submission;
 # the prediction block above the build is never edited after the first build.
-# SOURCE_COMMIT: 1399e4add3f96e43a0a2c93fa919621e9b65936d
-# PREDICTION_FILE: claude/research/2026-12-07-n21-lineage-prediction.md
-# ESTIMATE: about 850 new Lean lines; about 15 minutes Slurm wall time.
-# P1: only tag, primitive q, lit, str address/length, call locals, and input read differ.
-# P2: exactly [propext, Classical.choice, Quot.sound].
-# P3: M and L completeness 100% for nonzero truth; all 159 v2 slots equal.
-# P4: W10 CHECKPROG remains false and is uncovered by labels_sound_lineage.
-# P5: about 850 Lean lines and 15 minutes wall time.
+# SOURCE_COMMIT: 6fe80a7247c7d672af97f14818c7179c2bee1eb0
+# PREDICTION_FILE: claude/research/2026-12-07-n21-lineage-v2-prediction.md
+# ESTIMATE: about 900 new Lean lines; about 15 minutes Slurm wall time.
+# P1: retaining p and St.pc makes all-n erasure exact for arbitrary Phys.
+# P2: every new theorem and labels_sound has only the standard axioms.
+# P3: positive-truth M/L completeness is 100%; all 182 v2 rows agree.
+# P4: W10 CHECKPROG remains false and is outside theorem coverage.
+# P5: about 900 Lean lines and 15 minutes wall time.
 #
 # The prediction above is frozen. The source commit line is filled with the
 # pushed WIP commit before submission; the fetched tree is checked exactly.
@@ -28,7 +28,7 @@
 
 set -euo pipefail
 export LC_ALL=C
-source_commit=1399e4add3f96e43a0a2c93fa919621e9b65936d
+source_commit=6fe80a7247c7d672af97f14818c7179c2bee1eb0
 remote=https://github.com/Sounio-lang/sounio.git
 root=/orangefs/training/claude/n21-lineage
 out="$root/job-$SLURM_JOB_ID"
