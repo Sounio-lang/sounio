@@ -1,0 +1,2113 @@
+//! tools/slh_dsa/c2_harness.sio
+//! Sounio port (ADR009: no Python) of the three tools used for C2 layer 1
+//! (SLH-DSA-SHA2-128s verification), one binary with three sub-commands:
+//!   c2_harness acvp <acvp-dir> <out-prefix>            was acvp_to_lines.py
+//!   c2_harness gen  <outdir> <openssl cmd...>           was gen_openssl_corpus.py
+//!   c2_harness run  <opts> --openssl <openssl cmd...>   was run_c2.py
+//! Child processes (the Sounio CLI, the C++23 twin, OpenSSL) are started with
+//! syscall6: fork + execve + wait4 (+ nanosleep polling for the timeout). Each child
+//! gets its own stdin, stdout and stderr files, so stdout is never merged with
+//! stderr. A timeout is a numbered failure (-(1000+n)), never a verdict.
+//! OpenSSL signs the corpus; Sounio never signs.
+
+// ----------------------------------------------------------------- constants
+const PSLOT: i64 = 4096
+const NPATH: i64 = 16
+const FILE_CAP: i64 = 40000000
+const SYS_READ: i64 = 0
+const SYS_WRITE: i64 = 1
+const SYS_OPEN: i64 = 2
+const SYS_CLOSE: i64 = 3
+const SYS_POLL: i64 = 7
+const SYS_PIPE2: i64 = 293
+const SYS_DUP2: i64 = 33
+const SYS_NANOSLEEP: i64 = 35
+const SYS_FORK: i64 = 57
+const SYS_EXECVE: i64 = 59
+const SYS_EXIT: i64 = 60
+const SYS_WAIT4: i64 = 61
+const SYS_KILL: i64 = 62
+const SYS_CHDIR: i64 = 80
+const SYS_MKDIR: i64 = 83
+const SYS_CLOCK: i64 = 228
+const O_WCT: i64 = 577
+const MS_IMPL: i64 = 1800000
+const MS_OSSL: i64 = 300000
+
+// ------------------------------------------------------------------- globals
+var CMD: [u8; 16384] = [0; 16384]
+var CMD_LEN: i64 = 0
+var ARG_OFF: [i64; 128] = [0; 128]
+var ARG_N: i64 = 0
+
+var PATHS: [u8; 65536] = [0; 65536]
+var PLEN: [i64; 16] = [0; 16]
+
+var ENV_RAW: [u8; 65536] = [0; 65536]
+var ENVP: [i64; 512] = [0; 512]
+var AVBUF: [u8; 8192] = [0; 8192]
+var AVLEN: i64 = 0
+var AVP: [i64; 96] = [0; 96]
+var AVN: i64 = 0
+var WAIT_BYTES: [u8; 8] = [0; 8]
+var TS_BUF: [i64; 2] = [0; 2]
+var SLEEP_TS: [i64; 2] = [0; 2]
+var TIMEOUT_SEQ: i64 = 0
+var RUSAGE: [i64; 18] = [0; 18]
+var LAST_RSS_KB: i64 = 0
+var NUMBUF: [u8; 32] = [0; 32]
+var DIE_BUF: [u8; 512] = [0; 512]
+
+var FILE_BUF: [u8; 40000000] = [0; 40000000]
+
+// buffered output file (one at a time)
+var OW: [u8; 1048576] = [0; 1048576]
+var OWLEN: i64 = 0
+var OWFD: i64 = -1
+
+// ------------------------------------------------------------------ basic io
+fn die(msg: string) with IO, Mut, Panic {
+    let n = str_len(msg)
+    var i: i64 = 0
+
+    while i < n && i < 500 {
+        DIE_BUF[i] = str_char_at(msg, i) as u8
+        i = i + 1
+    }
+    DIE_BUF[i] = 10
+    syscall6(SYS_WRITE, 2, &! DIE_BUF, i + 1, 0, 0, 0)
+    syscall6(SYS_EXIT, 2, 0, 0, 0, 0, 0)
+}
+
+fn now_ms() -> i64 with IO, Mut, Div {
+    syscall6(SYS_CLOCK, 1, &! TS_BUF, 0, 0, 0, 0)
+    TS_BUF[0] * 1000 + (TS_BUF[1] / 1000000)
+}
+
+fn now_us() -> i64 with IO, Mut, Div {
+    syscall6(SYS_CLOCK, 1, &! TS_BUF, 0, 0, 0, 0)
+    TS_BUF[0] * 1000000 + (TS_BUF[1] / 1000)
+}
+
+fn pptr(slot: i64) -> i64 { (PATHS as i64) + slot * PSLOT }
+
+// path slot builders (NUL terminated)
+fn path_clear(slot: i64) with Mut, Panic {
+    PLEN[slot] = 0
+    PATHS[slot * PSLOT] = 0
+}
+
+fn path_byte(slot: i64, b: i64) with Mut, Panic {
+    let n = PLEN[slot]
+    if n >= PSLOT - 2 { return }
+    PATHS[slot * PSLOT + n] = (b & 255) as u8
+    PATHS[slot * PSLOT + n + 1] = 0
+    PLEN[slot] = n + 1
+}
+
+fn path_lit(slot: i64, s: string) with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { path_byte(slot, str_char_at(s, i)); i = i + 1 }
+}
+
+fn path_int(slot: i64, v: i64) with Mut, Panic, Div {
+    if v == 0 { path_byte(slot, 48); return }
+    var x = v
+    var k: i64 = 0
+    while x > 0 {
+        NUMBUF[k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 { k = k - 1; path_byte(slot, NUMBUF[k] as i64) }
+}
+
+fn path_copy(dst: i64, src: i64) with Mut, Panic {
+    path_clear(dst)
+    var i: i64 = 0
+    while i < PLEN[src] {
+        path_byte(dst, PATHS[src * PSLOT + i] as i64)
+        i = i + 1
+    }
+}
+
+// ------------------------------------------------------------- command line
+fn load_args() with IO, Mut, Panic {
+    path_clear(0)
+    path_lit(0, "/proc/self/cmdline")
+    let fd = syscall6(SYS_OPEN, pptr(0), 0, 0, 0, 0, 0)
+    if fd < 0 { die("cannot open /proc/self/cmdline") }
+    var n: i64 = 0
+    while true {
+        let r = syscall6(SYS_READ, fd, (CMD as i64) + n, 16000 - n, 0, 0, 0)
+        if r == -4 { continue }
+        if r <= 0 { break }
+        n = n + r
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    CMD_LEN = n
+    ARG_N = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if (CMD[i] as i64) == 0 {
+            if ARG_N < 127 { ARG_OFF[ARG_N] = start; ARG_N = ARG_N + 1 }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+fn arg_len(i: i64) -> i64 with Panic {
+    var n: i64 = 0
+    while (CMD[ARG_OFF[i] + n] as i64) != 0 { n = n + 1 }
+    n
+}
+
+fn arg_eq(i: i64, s: string) -> bool with Panic {
+    if i >= ARG_N { return false }
+    let n = str_len(s)
+    if arg_len(i) != n { return false }
+    var k: i64 = 0
+    while k < n {
+        if (CMD[ARG_OFF[i] + k] as i64) != str_char_at(s, k) { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn path_arg(slot: i64, i: i64) with Mut, Panic {
+    var k: i64 = 0
+    let n = arg_len(i)
+    while k < n { path_byte(slot, CMD[ARG_OFF[i] + k] as i64); k = k + 1 }
+}
+
+fn arg_int(i: i64) -> i64 with Panic {
+    var r: i64 = 0
+    var k: i64 = 0
+    let n = arg_len(i)
+    while k < n { r = r * 10 + ((CMD[ARG_OFF[i] + k] as i64) - 48); k = k + 1 }
+    r
+}
+
+// ------------------------------------------------------------- file helpers
+// Read a whole file into FILE_BUF at `off`; returns the length (-1 if absent).
+fn file_read_at(slot: i64, off: i64) -> i64 with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(slot), 0, 0, 0, 0, 0)
+    if fd < 0 { return -1 }
+    var n: i64 = 0
+    while true {
+        let r = syscall6(SYS_READ, fd, (FILE_BUF as i64) + off + n, 1048576, 0, 0, 0)
+        if r == -4 { continue }
+        if r < 0 { die("read failed") }
+        if r == 0 { break }
+        n = n + r
+        if off + n > FILE_CAP - 1048576 { die("FILE_BUF too small") }
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    n
+}
+
+fn write_all(fd: i64, addr: i64, len: i64) with IO, Mut, Panic {
+    var sent: i64 = 0
+    while sent < len {
+        let k = syscall6(SYS_WRITE, fd, addr + sent, len - sent, 0, 0, 0)
+        if k > 0 { sent = sent + k }
+        else if k != -4 { die("write failed") }
+    }
+}
+
+fn ow_open(slot: i64) with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(slot), O_WCT, 420, 0, 0, 0)
+    if fd < 0 { die("cannot create output file") }
+    OWFD = fd
+    OWLEN = 0
+}
+
+fn ow_flush() with IO, Mut, Panic {
+    if OWLEN > 0 { write_all(OWFD, OW as i64, OWLEN); OWLEN = 0 }
+}
+
+fn ow_byte(b: i64) with IO, Mut, Panic {
+    if OWLEN >= 1048576 { ow_flush() }
+    OW[OWLEN] = (b & 255) as u8
+    OWLEN = OWLEN + 1
+}
+
+fn ow_close() with IO, Mut, Panic {
+    ow_flush()
+    syscall6(SYS_CLOSE, OWFD, 0, 0, 0, 0, 0)
+    OWFD = -1
+}
+
+fn ow_lit(s: string) with IO, Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { ow_byte(str_char_at(s, i)); i = i + 1 }
+}
+
+fn ow_int(v: i64) with IO, Mut, Panic, Div {
+    if v == 0 { ow_byte(48); return }
+    var x = v
+    if x < 0 { ow_byte(45); x = 0 - x }
+    var k: i64 = 0
+    while x > 0 {
+        NUMBUF[k] = (48 + (x % 10)) as u8
+        x = x / 10
+        k = k + 1
+    }
+    while k > 0 { k = k - 1; ow_byte(NUMBUF[k] as i64) }
+}
+
+fn ow_file(off: i64, len: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < len { ow_byte(FILE_BUF[off + i] as i64); i = i + 1 }
+}
+
+// write `len` bytes starting at array address into the file named by slot
+fn file_write_addr(slot: i64, addr: i64, len: i64) with IO, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, pptr(slot), O_WCT, 420, 0, 0, 0)
+    if fd < 0 { die("cannot create file") }
+    write_all(fd, addr, len)
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+}
+
+fn hex_digit(n: i64) -> i64 {
+    let d = n & 15
+    if d < 10 { return 48 + d }
+    87 + d
+}
+
+fn hex_nib(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    -1
+}
+
+// ----------------------------------------------------------------- spawning
+fn init_env() with IO, Mut, Panic {
+    path_clear(0)
+    path_lit(0, "/proc/self/environ")
+    let fd = syscall6(SYS_OPEN, pptr(0), 0, 0, 0, 0, 0)
+    var env_len: i64 = 0
+    if fd >= 0 {
+        while env_len < 65000 {
+            let r = syscall6(SYS_READ, fd, (ENV_RAW as i64) + env_len, 65000 - env_len, 0, 0, 0)
+            if r == -4 { continue }
+            if r <= 0 { break }
+            env_len = env_len + r
+        }
+        syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    }
+    let base = ENV_RAW as i64
+    var ec: i64 = 0
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < env_len && ec < 500 {
+        if (ENV_RAW[i] as i64) == 0 {
+            if i > start { ENVP[ec] = base + start; ec = ec + 1 }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ENVP[ec] = 0
+}
+
+fn av_reset() with Mut { AVLEN = 0; AVN = 0 }
+
+fn av_lit(s: string) with Mut, Panic {
+    let n = str_len(s)
+    AVP[AVN] = (AVBUF as i64) + AVLEN
+    AVN = AVN + 1
+    var i: i64 = 0
+    while i < n { AVBUF[AVLEN] = str_char_at(s, i) as u8; AVLEN = AVLEN + 1; i = i + 1 }
+    AVBUF[AVLEN] = 0
+    AVLEN = AVLEN + 1
+}
+
+fn av_arg(i: i64) with Mut, Panic {
+    AVP[AVN] = (CMD as i64) + ARG_OFF[i]
+    AVN = AVN + 1
+}
+
+fn av_path(slot: i64) with Mut, Panic {
+    AVP[AVN] = pptr(slot)
+    AVN = AVN + 1
+}
+
+
+// Run argv built with av_* (AVP[0] is the executable) with stdin/stdout/stderr
+// redirected to the files named by the three path slots (cwd-relative or absolute).
+// Returns the exit code (0..255), 256+signal if killed by a signal, or
+// -(1000+n) for the n-th timeout of this process: never a verdict.
+fn run_child(in_slot: i64, out_slot: i64, err_slot: i64, timeout_ms: i64) -> i64 with IO, Mut, Panic, Div {
+    AVP[AVN] = 0
+    let pid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0)
+    if pid < 0 { die("fork failed") }
+    if pid == 0 {
+        let fi = syscall6(SYS_OPEN, pptr(in_slot), 0, 0, 0, 0, 0)
+        if fi < 0 { syscall6(SYS_EXIT, 126, 0, 0, 0, 0, 0) }
+        syscall6(SYS_DUP2, fi, 0, 0, 0, 0, 0)
+        let fo = syscall6(SYS_OPEN, pptr(out_slot), O_WCT, 420, 0, 0, 0)
+        if fo < 0 { syscall6(SYS_EXIT, 126, 0, 0, 0, 0, 0) }
+        syscall6(SYS_DUP2, fo, 1, 0, 0, 0, 0)
+        let fe = syscall6(SYS_OPEN, pptr(err_slot), O_WCT, 420, 0, 0, 0)
+        if fe < 0 { syscall6(SYS_EXIT, 126, 0, 0, 0, 0, 0) }
+        syscall6(SYS_DUP2, fe, 2, 0, 0, 0, 0)
+        syscall6(SYS_EXECVE, AVP[0], AVP as i64, ENVP as i64, 0, 0, 0)
+        syscall6(SYS_EXIT, 127, 0, 0, 0, 0, 0)
+    }
+    let deadline = now_ms() + timeout_ms
+    while true {
+        let w = syscall6(SYS_WAIT4, pid, &! WAIT_BYTES, 1, &! RUSAGE, 0, 0)
+        if w == pid {
+            let st = ((WAIT_BYTES[0] as i64) & 255) | (((WAIT_BYTES[1] as i64) & 255) << 8)
+            var code = (st >> 8) & 255
+            if (st & 127) != 0 { code = 256 + (st & 127) }
+            LAST_RSS_KB = RUSAGE[4]
+            if code == 127 { die("execve of child failed (exit 127)") }
+            return code
+        }
+        if w < 0 && w != -4 { die("wait4 failed") }
+        if now_ms() >= deadline {
+            TIMEOUT_SEQ = TIMEOUT_SEQ + 1
+            syscall6(SYS_KILL, pid, 9, 0, 0, 0, 0)
+            syscall6(SYS_WAIT4, pid, &! WAIT_BYTES, 0, 0, 0, 0)
+            return 0 - (1000 + TIMEOUT_SEQ)
+        }
+        SLEEP_TS[0] = 0
+        SLEEP_TS[1] = 200000
+        syscall6(SYS_NANOSLEEP, &! SLEEP_TS, 0, 0, 0, 0, 0)
+    }
+    0
+}
+
+// ------------------------------------------------------------------ ACVP JSON
+var EXP_TG: [i64; 8192] = [0; 8192]
+var EXP_TC: [i64; 8192] = [0; 8192]
+var EXP_V: [i64; 8192] = [0; 8192]
+var EXP_N: i64 = 0
+var ACVP_CASES: i64 = 0
+var ACVP_MISM: i64 = 0
+
+fn slice_eq(off: i64, len: i64, s: string) -> bool with Panic {
+    if len != str_len(s) { return false }
+    var i: i64 = 0
+    while i < len {
+        if (FILE_BUF[off + i] as i64) != str_char_at(s, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn slice_int(off: i64, len: i64) -> i64 with Panic {
+    var r: i64 = 0
+    var i: i64 = 0
+    while i < len { r = r * 10 + ((FILE_BUF[off + i] as i64) - 48); i = i + 1 }
+    r
+}
+
+fn skip_ws(i0: i64, len: i64) -> i64 with Panic {
+    var i = i0
+    while i < len {
+        let c = FILE_BUF[i] as i64
+        if c == 32 || c == 10 || c == 13 || c == 9 { i = i + 1 } else { break }
+    }
+    i
+}
+
+// mode 0: emit V lines to the open writer; 1: fill the expected table;
+// 2: emit expected-verdict lines to the open writer.
+fn json_scan(len: i64, mode: i64) with IO, Mut, Panic, Div {
+    var i: i64 = 0
+    var depth: i64 = 0
+    var g_tg: i64 = -1
+    var g_ps_o: i64 = 0; var g_ps_l: i64 = 0
+    var g_si_o: i64 = 0; var g_si_l: i64 = 0
+    var g_ph_o: i64 = 0; var g_ph_l: i64 = 0
+    var t_tc_o: i64 = 0; var t_tc_l: i64 = 0
+    var t_pass: i64 = -1
+    var t_pk_o: i64 = 0; var t_pk_l: i64 = 0
+    var t_msg_o: i64 = 0; var t_msg_l: i64 = 0
+    var t_sig_o: i64 = 0; var t_sig_l: i64 = 0
+    var t_ctx_o: i64 = 0; var t_ctx_l: i64 = 0
+    var t_rs_o: i64 = 0; var t_rs_l: i64 = 0
+    while i < len {
+        let c = FILE_BUF[i] as i64
+        if c == 123 || c == 91 {
+            depth = depth + 1
+            if c == 123 && depth == 3 {
+                g_tg = -1; g_ps_l = 0; g_si_l = 0; g_ph_l = 0
+            }
+            if c == 123 && depth == 5 {
+                t_tc_l = 0; t_pass = -1; t_pk_l = 0; t_msg_l = 0; t_sig_l = 0; t_ctx_l = 0; t_rs_l = 0
+            }
+            i = i + 1
+        } else if c == 125 || c == 93 {
+            if c == 125 && depth == 5 {
+                let tcid = slice_int(t_tc_o, t_tc_l)
+                if mode == 1 {
+                    if EXP_N < 8192 {
+                        EXP_TG[EXP_N] = g_tg; EXP_TC[EXP_N] = tcid; EXP_V[EXP_N] = t_pass
+                        EXP_N = EXP_N + 1
+                    }
+                } else if slice_eq(g_ps_o, g_ps_l, "SLH-DSA-SHA2-128s") {
+                    let ext = slice_eq(g_si_o, g_si_l, "external")
+                    var keep = true
+                    if ext && !slice_eq(g_ph_o, g_ph_l, "pure") { keep = false }
+                    if keep {
+                        if mode == 0 {
+                            // projection-vs-expectedResults mismatch count (Python: only if the key is present)
+                            var k: i64 = 0
+                            while k < EXP_N {
+                                if EXP_TG[k] == g_tg && EXP_TC[k] == tcid {
+                                    if EXP_V[k] != t_pass { ACVP_MISM = ACVP_MISM + 1 }
+                                }
+                                k = k + 1
+                            }
+                            ACVP_CASES = ACVP_CASES + 1
+                        }
+                        // id: acvp-tg<N>-tc<M>-<ext|int>
+                        var tmpl: i64 = 0
+                        if mode == 0 {
+                            ow_lit("V\tacvp-tg"); ow_int(g_tg); ow_lit("-tc"); ow_int(tcid)
+                            if ext { ow_lit("-ext\tE\t") } else { ow_lit("-int\tI\t") }
+                            ow_file(t_pk_o, t_pk_l); ow_lit("\t")
+                            if ext { ow_file(t_ctx_o, t_ctx_l) }
+                            ow_lit("\t"); ow_file(t_msg_o, t_msg_l); ow_lit("\t"); ow_file(t_sig_o, t_sig_l)
+                            ow_lit("\n")
+                        } else {
+                            ow_lit("acvp-tg"); ow_int(g_tg); ow_lit("-tc"); ow_int(tcid)
+                            if ext { ow_lit("-ext\t") } else { ow_lit("-int\t") }
+                            if t_pass == 1 { ow_lit("1\t") } else { ow_lit("0\t") }
+                            ow_file(t_rs_o, t_rs_l); ow_lit("\n")
+                        }
+                    }
+                }
+            }
+            depth = depth - 1
+            i = i + 1
+        } else if c == 34 {
+            var j = i + 1
+            while j < len && (FILE_BUF[j] as i64) != 34 {
+                if (FILE_BUF[j] as i64) == 92 { die("backslash escape in JSON string: unsupported") }
+                j = j + 1
+            }
+            let so = i + 1
+            let sl = j - (i + 1)
+            i = j + 1
+            let k = skip_ws(i, len)
+            if k < len && (FILE_BUF[k] as i64) == 58 {
+                // a key: look at its value
+                let v = skip_ws(k + 1, len)
+                let vc = FILE_BUF[v] as i64
+                var vo: i64 = 0
+                var vl: i64 = 0
+                var have = false
+                if vc == 34 {
+                    var e = v + 1
+                    while e < len && (FILE_BUF[e] as i64) != 34 {
+                        if (FILE_BUF[e] as i64) == 92 { die("backslash escape in JSON string: unsupported") }
+                        e = e + 1
+                    }
+                    vo = v + 1; vl = e - (v + 1); have = true
+                    i = e + 1
+                } else if vc != 123 && vc != 91 {
+                    var e = v
+                    while e < len {
+                        let ec = FILE_BUF[e] as i64
+                        if ec == 44 || ec == 125 || ec == 93 || ec == 32 || ec == 10 || ec == 13 || ec == 9 { break }
+                        e = e + 1
+                    }
+                    vo = v; vl = e - v; have = true
+                    i = e
+                } else {
+                    i = v
+                }
+                if have && depth == 3 {
+                    if slice_eq(so, sl, "tgId") { g_tg = slice_int(vo, vl) }
+                    if slice_eq(so, sl, "parameterSet") { g_ps_o = vo; g_ps_l = vl }
+                    if slice_eq(so, sl, "signatureInterface") { g_si_o = vo; g_si_l = vl }
+                    if slice_eq(so, sl, "preHash") { g_ph_o = vo; g_ph_l = vl }
+                }
+                if have && depth == 5 {
+                    if slice_eq(so, sl, "tcId") { t_tc_o = vo; t_tc_l = vl }
+                    if slice_eq(so, sl, "testPassed") {
+                        if slice_eq(vo, vl, "true") { t_pass = 1 } else { t_pass = 0 }
+                    }
+                    if slice_eq(so, sl, "pk") { t_pk_o = vo; t_pk_l = vl }
+                    if slice_eq(so, sl, "message") { t_msg_o = vo; t_msg_l = vl }
+                    if slice_eq(so, sl, "signature") { t_sig_o = vo; t_sig_l = vl }
+                    if slice_eq(so, sl, "context") { t_ctx_o = vo; t_ctx_l = vl }
+                    if slice_eq(so, sl, "reason") { t_rs_o = vo; t_rs_l = vl }
+                }
+            }
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+// was acvp_to_lines.py:  acvp <dir> <out_prefix>
+// dir_slot: path slot holding the ACVP SLH-DSA-sigVer-FIPS205 directory;
+// pre_slot: path slot holding the output prefix (<prefix>.tsv, <prefix>.expected.tsv).
+// Uses path slots 1..3 and FILE_BUF[0..) as scratch.
+fn acvp_extract(dir_slot: i64, pre_slot: i64) with IO, Mut, Panic, Div {
+    path_copy(1, dir_slot); path_lit(1, "/expectedResults.json")
+    let n1 = file_read_at(1, 0)
+    if n1 < 0 { die("cannot read expectedResults.json") }
+    json_scan(n1, 1)
+    path_copy(1, dir_slot); path_lit(1, "/internalProjection.json")
+    let n2 = file_read_at(1, 0)
+    if n2 < 0 { die("cannot read internalProjection.json") }
+    path_copy(2, pre_slot); path_lit(2, ".tsv")
+    ow_open(2)
+    json_scan(n2, 0)
+    ow_close()
+    path_copy(2, pre_slot); path_lit(2, ".expected.tsv")
+    ow_open(2)
+    json_scan(n2, 2)
+    ow_close()
+    print("cases=")
+    print_int(ACVP_CASES)
+    print(" projection_vs_expectedResults_mismatches=")
+    print_int(ACVP_MISM)
+    print("\n")
+}
+
+fn cmd_acvp() with IO, Mut, Panic, Div {
+    if ARG_N < 4 { die("usage: c2_harness acvp <SLH-DSA-sigVer-FIPS205 dir> <out_prefix>") }
+    path_clear(8); path_arg(8, 2)
+    path_clear(9); path_arg(9, 3)
+    acvp_extract(8, 9)
+}
+
+// ------------------------------------------------- current vector (decoded)
+const SCR: i64 = 38000000
+var CUR_PK: [u8; 128] = [0; 128]
+var CUR_CTX: [u8; 512] = [0; 512]
+var CUR_MSG: [u8; 72000] = [0; 72000]
+var CUR_SIG: [u8; 8400] = [0; 8400]
+var CUR_PKL: i64 = 0
+var CUR_CTXL: i64 = 0
+var CUR_MSGL: i64 = 0
+var CUR_SIGL: i64 = 0
+var SPKI: [u8; 256] = [0; 256]
+
+fn av_hexctx(prefix: string, nbytes: i64) with Mut, Panic {
+    AVP[AVN] = (AVBUF as i64) + AVLEN
+    AVN = AVN + 1
+    let n = str_len(prefix)
+    var i: i64 = 0
+    while i < n { AVBUF[AVLEN] = str_char_at(prefix, i) as u8; AVLEN = AVLEN + 1; i = i + 1 }
+    i = 0
+    while i < nbytes {
+        let b = CUR_CTX[i] as i64
+        AVBUF[AVLEN] = hex_digit(b >> 4) as u8
+        AVBUF[AVLEN + 1] = hex_digit(b) as u8
+        AVLEN = AVLEN + 2
+        i = i + 1
+    }
+    AVBUF[AVLEN] = 0
+    AVLEN = AVLEN + 1
+}
+
+fn ow_hex_pk(n: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < n { let b = CUR_PK[i] as i64; ow_byte(hex_digit(b >> 4)); ow_byte(hex_digit(b)); i = i + 1 }
+}
+fn ow_hex_ctx(n: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < n { let b = CUR_CTX[i] as i64; ow_byte(hex_digit(b >> 4)); ow_byte(hex_digit(b)); i = i + 1 }
+}
+fn ow_hex_msg(n: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < n { let b = CUR_MSG[i] as i64; ow_byte(hex_digit(b >> 4)); ow_byte(hex_digit(b)); i = i + 1 }
+}
+fn ow_hex_sig(n: i64) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < n { let b = CUR_SIG[i] as i64; ow_byte(hex_digit(b >> 4)); ow_byte(hex_digit(b)); i = i + 1 }
+}
+
+// SubjectPublicKeyInfo for id-slh-dsa-sha2-128s around CUR_PK (lengths < 128 only,
+// which covers every public-key length used here, 0..64): returns the DER length.
+fn build_spki() -> i64 with Mut, Panic {
+    let alg: i64 = 13
+    let bit = 2 + 1 + CUR_PKL
+    let body = alg + bit
+    var n: i64 = 0
+    SPKI[n] = 48; n = n + 1
+    SPKI[n] = body as u8; n = n + 1
+    SPKI[n] = 48; n = n + 1; SPKI[n] = 11; n = n + 1
+    SPKI[n] = 6; n = n + 1; SPKI[n] = 9; n = n + 1
+    SPKI[n] = 0x60; n = n + 1; SPKI[n] = 0x86; n = n + 1; SPKI[n] = 0x48; n = n + 1; SPKI[n] = 0x01; n = n + 1
+    SPKI[n] = 0x65; n = n + 1; SPKI[n] = 0x03; n = n + 1; SPKI[n] = 0x04; n = n + 1; SPKI[n] = 0x03; n = n + 1
+    SPKI[n] = 0x14; n = n + 1
+    SPKI[n] = 3; n = n + 1
+    SPKI[n] = (1 + CUR_PKL) as u8; n = n + 1
+    SPKI[n] = 0; n = n + 1
+    var i: i64 = 0
+    while i < CUR_PKL { SPKI[n] = CUR_PK[i]; n = n + 1; i = i + 1 }
+    n
+}
+
+// OpenSSL command prefix = the arguments from OSSL_FIRST to the end of argv
+var OSSL_FIRST: i64 = 0
+
+fn av_ossl() with Mut, Panic {
+    var i = OSSL_FIRST
+    while i < ARG_N { av_arg(i); i = i + 1 }
+}
+
+fn scr_contains(len: i64, s: string) -> bool with Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i + n <= len {
+        var k: i64 = 0
+        var ok = true
+        while k < n {
+            if (FILE_BUF[SCR + i + k] as i64) != str_char_at(s, k) { ok = false; break }
+            k = k + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+// ----------------------------------------------------- MT19937 (Python random)
+var MT: [i64; 624] = [0; 624]
+var MTI: i64 = 625
+
+fn mt_init_genrand(s: i64) with Mut, Panic {
+    MT[0] = s & 4294967295
+    var i: i64 = 1
+    while i < 624 {
+        let p = MT[i - 1]
+        MT[i] = (1812433253 * (p ^ (p >> 30)) + i) & 4294967295
+        i = i + 1
+    }
+    MTI = 624
+}
+
+// random.Random(seed) for 0 <= seed < 2**32: init_by_array([seed])
+fn mt_seed(seed: i64) with Mut, Panic {
+    mt_init_genrand(19650218)
+    var i: i64 = 1
+    var j: i64 = 0
+    var k: i64 = 624
+    while k > 0 {
+        let p = MT[i - 1]
+        MT[i] = ((MT[i] ^ ((p ^ (p >> 30)) * 1664525)) + seed + j) & 4294967295
+        i = i + 1
+        j = j + 1
+        if i >= 624 { MT[0] = MT[623]; i = 1 }
+        if j >= 1 { j = 0 }
+        k = k - 1
+    }
+    k = 623
+    while k > 0 {
+        let p = MT[i - 1]
+        MT[i] = ((MT[i] ^ ((p ^ (p >> 30)) * 1566083941)) - i) & 4294967295
+        i = i + 1
+        if i >= 624 { MT[0] = MT[623]; i = 1 }
+        k = k - 1
+    }
+    MT[0] = 2147483648
+    MTI = 624
+}
+
+fn mt_next32() -> i64 with Mut, Panic {
+    if MTI >= 624 {
+        var kk: i64 = 0
+        while kk < 624 {
+            let y = (MT[kk] & 2147483648) | (MT[(kk + 1) % 624] & 2147483647)
+            var v = MT[(kk + 397) % 624] ^ (y >> 1)
+            if (y & 1) != 0 { v = v ^ 2567483615 }
+            MT[kk] = v
+            kk = kk + 1
+        }
+        MTI = 0
+    }
+    var y = MT[MTI]
+    MTI = MTI + 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 2636928640)
+    y = y ^ ((y << 15) & 4022730752)
+    y = y ^ (y >> 18)
+    y & 4294967295
+}
+
+fn bit_length(n: i64) -> i64 {
+    var k: i64 = 0
+    var x = n
+    while x > 0 { k = k + 1; x = x >> 1 }
+    k
+}
+
+// random.getrandbits(k) for 1 <= k <= 32
+fn mt_getrandbits(k: i64) -> i64 with Mut, Panic { mt_next32() >> (32 - k) }
+
+// random.Random._randbelow(n) (getrandbits variant)
+fn mt_randbelow(n: i64) -> i64 with Mut, Panic {
+    let k = bit_length(n)
+    var r = mt_getrandbits(k)
+    while r >= n { r = mt_getrandbits(k) }
+    r
+}
+
+// -------------------------------------------------- was gen_openssl_corpus.py
+var EB: [u8; 65536] = [0; 65536]
+var EBLEN: i64 = 0
+var GEN_LENS: [i64; 256] = [0; 256]
+var KEY_PK: [u8; 512] = [0; 512]
+
+fn eb_lit(s: string) with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n { EB[EBLEN] = str_char_at(s, i) as u8; EBLEN = EBLEN + 1; i = i + 1 }
+}
+
+fn eb_int(v: i64) with Mut, Panic, Div {
+    if v == 0 { EB[EBLEN] = 48; EBLEN = EBLEN + 1; return }
+    var x = v
+    var k: i64 = 0
+    while x > 0 { NUMBUF[k] = (48 + (x % 10)) as u8; x = x / 10; k = k + 1 }
+    while k > 0 { k = k - 1; EB[EBLEN] = NUMBUF[k]; EBLEN = EBLEN + 1 }
+}
+
+fn eb_num3(v: i64) with Mut, Panic, Div {
+    EB[EBLEN] = (48 + (v / 100) % 10) as u8; EBLEN = EBLEN + 1
+    EB[EBLEN] = (48 + (v / 10) % 10) as u8; EBLEN = EBLEN + 1
+    EB[EBLEN] = (48 + v % 10) as u8; EBLEN = EBLEN + 1
+}
+
+fn ow_num3(v: i64) with IO, Mut, Panic, Div {
+    ow_byte(48 + (v / 100) % 10); ow_byte(48 + (v / 10) % 10); ow_byte(48 + v % 10)
+}
+
+fn ow_num2(v: i64) with IO, Mut, Panic, Div {
+    ow_byte(48 + (v / 10) % 10); ow_byte(48 + v % 10)
+}
+
+fn eb_num2(v: i64) with Mut, Panic, Div {
+    EB[EBLEN] = (48 + (v / 10) % 10) as u8; EBLEN = EBLEN + 1
+    EB[EBLEN] = (48 + v % 10) as u8; EBLEN = EBLEN + 1
+}
+
+// path slot 6 = key file kN.pem (cwd-relative), slot 7 = m.bin, slot 8 = s.bin
+fn gen_key_path(k: i64) with Mut, Panic, Div {
+    path_clear(6); path_lit(6, "k"); path_int(6, k); path_lit(6, ".pem")
+}
+
+fn gen_run(timeout_ms: i64) -> i64 with IO, Mut, Panic, Div {
+    path_clear(1); path_lit(1, "/dev/null")
+    path_clear(2); path_lit(2, "g.out")
+    path_clear(3); path_lit(3, "g.err")
+    let rc = run_child(1, 2, 3, timeout_ms)
+    rc
+}
+
+fn cmd_gen() with IO, Mut, Panic, Div {
+    // gen <outdir> <openssl cmd...>
+    if ARG_N < 4 { die("usage: c2_harness gen <outdir> <openssl cmd...>") }
+    OSSL_FIRST = 3
+    // work directory <outdir>/gen-tmp (cwd for the children)
+    path_clear(5); path_arg(5, 2)
+    syscall6(SYS_MKDIR, pptr(5), 493, 0, 0, 0, 0)
+    path_lit(5, "/gen-tmp")
+    syscall6(SYS_MKDIR, pptr(5), 493, 0, 0, 0, 0)
+    // keep the absolute output dir for later; chdir into the work dir
+    path_clear(9); path_arg(9, 2)
+    if syscall6(SYS_CHDIR, pptr(5), 0, 0, 0, 0, 0) < 0 { die("chdir gen-tmp failed") }
+
+    // eight keys from fixed 48-byte seeds (hexseed), then their public keys
+    var key: i64 = 0
+    while key < 8 {
+        gen_key_path(key)
+        av_reset(); av_ossl()
+        av_lit("genpkey"); av_lit("-algorithm"); av_lit("SLH-DSA-SHA2-128s")
+        // -pkeyopt hexseed:<96 hex>: x = (x*1103515245+12345) & 0x7fffffff seeded 7001+key, byte = (x>>16)&255
+        AVP[AVN] = (AVBUF as i64) + AVLEN
+        AVN = AVN + 1
+        var hs: i64 = 0
+        let pre = "hexseed:"
+        while hs < 8 { AVBUF[AVLEN] = str_char_at(pre, hs) as u8; AVLEN = AVLEN + 1; hs = hs + 1 }
+        var x: i64 = 7001 + key
+        var bj: i64 = 0
+        while bj < 48 {
+            x = (x * 1103515245 + 12345) & 2147483647
+            let b = (x >> 16) & 255
+            AVBUF[AVLEN] = hex_digit(b >> 4) as u8
+            AVBUF[AVLEN + 1] = hex_digit(b) as u8
+            AVLEN = AVLEN + 2
+            bj = bj + 1
+        }
+        AVBUF[AVLEN] = 0
+        AVLEN = AVLEN + 1
+        av_lit("-pkeyopt")
+        // order matters for argv: -pkeyopt must precede its value; swap the last two
+        let t = AVP[AVN - 1]
+        AVP[AVN - 1] = AVP[AVN - 2]
+        AVP[AVN - 2] = t
+        av_lit("-out"); av_path(6)
+        var rc = gen_run(MS_OSSL)
+        if rc != 0 { die("openssl genpkey failed") }
+        av_reset(); av_ossl()
+        av_lit("pkey"); av_lit("-in"); av_path(6); av_lit("-pubout"); av_lit("-outform"); av_lit("DER")
+        rc = gen_run(MS_OSSL)
+        if rc != 0 { die("openssl pkey failed") }
+        path_clear(4); path_lit(4, "g.out")
+        let dn = file_read_at(4, SCR)
+        if dn < 32 { die("DER public key shorter than 32 bytes") }
+        var i: i64 = 0
+        while i < 32 { KEY_PK[key * 32 + i] = FILE_BUF[SCR + dn - 32 + i]; i = i + 1 }
+        key = key + 1
+    }
+
+    // message lengths: the edge cases, then randint(0, 69632) until 240, first three fixed
+    mt_seed(20261206)
+    var nl: i64 = 0
+    GEN_LENS[0] = 0; GEN_LENS[1] = 1; GEN_LENS[2] = 2; GEN_LENS[3] = 31; GEN_LENS[4] = 32; GEN_LENS[5] = 33
+    GEN_LENS[6] = 47; GEN_LENS[7] = 48; GEN_LENS[8] = 49; GEN_LENS[9] = 55; GEN_LENS[10] = 56; GEN_LENS[11] = 57
+    GEN_LENS[12] = 63; GEN_LENS[13] = 64; GEN_LENS[14] = 65; GEN_LENS[15] = 100; GEN_LENS[16] = 127
+    GEN_LENS[17] = 128; GEN_LENS[18] = 129; GEN_LENS[19] = 255; GEN_LENS[20] = 256; GEN_LENS[21] = 1000
+    GEN_LENS[22] = 4096; GEN_LENS[23] = 8191; GEN_LENS[24] = 8192; GEN_LENS[25] = 8193; GEN_LENS[26] = 65535
+    GEN_LENS[27] = 65536; GEN_LENS[28] = 65537; GEN_LENS[29] = 69631; GEN_LENS[30] = 69632
+    nl = 31
+    while nl < 240 { GEN_LENS[nl] = mt_randbelow(69633); nl = nl + 1 }
+    GEN_LENS[0] = 0; GEN_LENS[1] = 32; GEN_LENS[2] = 100
+
+    path_clear(10); path_arg(10, 2); path_lit(10, "/openssl_corpus.tsv")
+    ow_open(10)
+    var minl: i64 = 1000000
+    var maxl: i64 = 0
+    var n_ext: i64 = 0
+    var i: i64 = 0
+    while i < 240 {
+        let L = GEN_LENS[i]
+        key = i % 8
+        var j: i64 = 0
+        while j < 32 { CUR_PK[j] = KEY_PK[key * 32 + j]; j = j + 1 }
+        CUR_PKL = 32
+        j = 0
+        while j < L { CUR_MSG[j] = mt_getrandbits(8) as u8; j = j + 1 }
+        CUR_MSGL = L
+        var cl: i64 = 0
+        if i == 2 {
+            cl = 4
+            CUR_CTX[0] = 1; CUR_CTX[1] = 2; CUR_CTX[2] = 3; CUR_CTX[3] = 4
+        } else if i >= 3 && i % 4 == 1 {
+            // ctx length = choice([0, 1, 7, 64, 254, 255]), drawn before the bytes
+            let ci = mt_randbelow(6)
+            if ci == 0 { cl = 0 }
+            if ci == 1 { cl = 1 }
+            if ci == 2 { cl = 7 }
+            if ci == 3 { cl = 64 }
+            if ci == 4 { cl = 254 }
+            if ci == 5 { cl = 255 }
+            j = 0
+            while j < cl { CUR_CTX[j] = mt_getrandbits(8) as u8; j = j + 1 }
+        }
+        CUR_CTXL = cl
+        path_clear(7); path_lit(7, "m.bin")
+        file_write_addr(7, CUR_MSG as i64, L)
+        path_clear(8); path_lit(8, "s.bin")
+        // `openssl dgst -sign` (pure mode) handles the empty message, which pkeyutl -rawin refuses
+        gen_key_path(key)
+        av_reset(); av_ossl()
+        av_lit("dgst"); av_lit("-sign"); av_path(6); av_lit("-out"); av_path(8)
+        if cl > 0 { av_lit("-sigopt"); av_hexctx("hexcontext-string:", cl) }
+        if i % 5 == 3 { av_lit("-sigopt"); av_lit("deterministic:1") }
+        av_path(7)
+        let rc = gen_run(MS_OSSL)
+        if rc != 0 { die("openssl dgst -sign failed") }
+        let sl = file_read_at(8, SCR)
+        if sl != 7856 { die("signature is not 7856 bytes") }
+        j = 0
+        while j < 7856 { CUR_SIG[j] = FILE_BUF[SCR + j]; j = j + 1 }
+        CUR_SIGL = 7856
+        ow_lit("V\tossl-"); ow_num3(i); ow_lit("\tE\t")
+        ow_hex_pk(32); ow_lit("\t"); ow_hex_ctx(cl); ow_lit("\t"); ow_hex_msg(L); ow_lit("\t"); ow_hex_sig(7856); ow_lit("\n")
+        eb_lit("ossl-"); eb_num3(i); eb_lit("\t1\tOpenSSL-signed external pure len="); eb_int(L)
+        eb_lit(" ctx="); eb_int(cl); eb_lit("\n")
+        if L < minl { minl = L }
+        if L > maxl { maxl = L }
+        n_ext = n_ext + 1
+        i = i + 1
+    }
+    // internal-interface signatures (message-encoding:0): M is signed as given
+    var n_int: i64 = 0
+    i = 0
+    while i < 12 {
+        key = i % 8
+        var j: i64 = 0
+        while j < 32 { CUR_PK[j] = KEY_PK[key * 32 + j]; j = j + 1 }
+        CUR_PKL = 32
+        let ci = mt_randbelow(5)   // choice([1, 64, 200, 4096, 30000]); pkeyutl -rawin refuses empty input
+        var L: i64 = 1
+        if ci == 1 { L = 64 }
+        if ci == 2 { L = 200 }
+        if ci == 3 { L = 4096 }
+        if ci == 4 { L = 30000 }
+        j = 0
+        while j < L { CUR_MSG[j] = mt_getrandbits(8) as u8; j = j + 1 }
+        CUR_MSGL = L
+        CUR_CTXL = 0
+        path_clear(7); path_lit(7, "m.bin")
+        file_write_addr(7, CUR_MSG as i64, L)
+        path_clear(8); path_lit(8, "s.bin")
+        gen_key_path(key)
+        av_reset(); av_ossl()
+        av_lit("pkeyutl"); av_lit("-sign"); av_lit("-inkey"); av_path(6); av_lit("-rawin"); av_lit("-in"); av_path(7)
+        av_lit("-out"); av_path(8); av_lit("-pkeyopt"); av_lit("message-encoding:0")
+        let rc = gen_run(MS_OSSL)
+        if rc != 0 { die("openssl pkeyutl -sign failed") }
+        let sl = file_read_at(8, SCR)
+        if sl != 7856 { die("internal signature is not 7856 bytes") }
+        j = 0
+        while j < 7856 { CUR_SIG[j] = FILE_BUF[SCR + j]; j = j + 1 }
+        CUR_SIGL = 7856
+        ow_lit("V\tossl-int-"); ow_num2(i); ow_lit("\tI\t")
+        ow_hex_pk(32); ow_lit("\t\t"); ow_hex_msg(L); ow_lit("\t"); ow_hex_sig(7856); ow_lit("\n")
+        eb_lit("ossl-int-"); eb_num2(i); eb_lit("\t1\tOpenSSL-signed internal len="); eb_int(L); eb_lit("\n")
+        n_int = n_int + 1
+        i = i + 1
+    }
+    ow_close()
+    path_clear(10); path_arg(10, 2); path_lit(10, "/openssl_corpus.expected.tsv")
+    file_write_addr(10, EB as i64, EBLEN)
+    // key files are test keys; remove them
+    key = 0
+    while key < 8 {
+        gen_key_path(key)
+        syscall6(87, pptr(6), 0, 0, 0, 0, 0)
+        key = key + 1
+    }
+    print("external="); print_int(n_ext); print(" internal="); print_int(n_int)
+    print(" keys=8 min_len="); print_int(minl); print(" max_len="); print_int(maxl); print("\n")
+}
+
+// ===================================================== was run_c2.py (run)
+const SL_IN: i64 = 1
+const SL_OUT: i64 = 2
+const SL_ERR: i64 = 3
+const SL_TMP: i64 = 4
+const SL_W: i64 = 5
+const SL_PK: i64 = 6
+const SL_M: i64 = 7
+const SL_S: i64 = 8
+const SL_OOUT: i64 = 9
+const SL_OERR: i64 = 10
+const SL_A: i64 = 11
+const SL_B: i64 = 12
+const SL_C: i64 = 13
+const SL_NULL: i64 = 14
+const SL_X: i64 = 15
+const CORP_OFF: i64 = 2000000
+
+var CLI_I: i64 = 0
+var TWIN_I: i64 = 0
+var ADIR_I: i64 = 0
+var CORP_I: i64 = 0
+var JOBS_N: i64 = 16
+var CHUNK_N: i64 = 512
+var QUICK: i64 = 0
+var RSS_S: i64 = 0
+var RSS_T: i64 = 0
+
+var NVEC: i64 = 0
+var NA: i64 = 0
+var NC: i64 = 0
+var V_LOFF: [i64; 512] = [0; 512]
+var V_LLEN: [i64; 512] = [0; 512]
+var V_ID_O: [i64; 512] = [0; 512]
+var V_ID_L: [i64; 512] = [0; 512]
+var V_MODE: [i64; 512] = [0; 512]
+var V_PK_O: [i64; 512] = [0; 512]
+var V_PK_L: [i64; 512] = [0; 512]
+var V_CTX_O: [i64; 512] = [0; 512]
+var V_CTX_L: [i64; 512] = [0; 512]
+var V_MSG_O: [i64; 512] = [0; 512]
+var V_MSG_L: [i64; 512] = [0; 512]
+var V_SIG_O: [i64; 512] = [0; 512]
+var V_SIG_L: [i64; 512] = [0; 512]
+var TABS: [i64; 8] = [0; 8]
+
+// per-vector verdicts and compress counts: sounio, twin, openssl
+var RS_V: [i64; 512] = [0; 512]
+var RS_C: [i64; 512] = [0; 512]
+var RT_V: [i64; 512] = [0; 512]
+var RT_C: [i64; 512] = [0; 512]
+var RO_V: [i64; 512] = [0; 512]
+
+fn mk_w(slot: i64, sub: string) with Mut, Panic {
+    path_copy(slot, SL_W)
+    path_lit(slot, sub)
+}
+
+fn parse_vecs(start: i64, end: i64) with IO, Mut, Panic {
+    var p = start
+    while p < end {
+        var e = p
+        while e < end && (FILE_BUF[e] as i64) != 10 { e = e + 1 }
+        if e > p {
+            var nt: i64 = 0
+            var q = p
+            while q < e && nt < 6 {
+                if (FILE_BUF[q] as i64) == 9 { TABS[nt] = q; nt = nt + 1 }
+                q = q + 1
+            }
+            if nt < 6 { die("malformed vector line") }
+            let v = NVEC
+            V_LOFF[v] = p
+            V_LLEN[v] = e - p
+            V_ID_O[v] = TABS[0] + 1
+            V_ID_L[v] = TABS[1] - (TABS[0] + 1)
+            V_MODE[v] = FILE_BUF[TABS[1] + 1] as i64
+            V_PK_O[v] = TABS[2] + 1
+            V_PK_L[v] = TABS[3] - (TABS[2] + 1)
+            V_CTX_O[v] = TABS[3] + 1
+            V_CTX_L[v] = TABS[4] - (TABS[3] + 1)
+            V_MSG_O[v] = TABS[4] + 1
+            V_MSG_L[v] = TABS[5] - (TABS[4] + 1)
+            V_SIG_O[v] = TABS[5] + 1
+            V_SIG_L[v] = e - (TABS[5] + 1)
+            NVEC = NVEC + 1
+            if NVEC >= 512 { die("too many vectors") }
+        }
+        p = e + 1
+    }
+}
+
+// decode `hexlen` hex chars at FILE_BUF[off..] into CUR_PK (0), CUR_CTX (1), CUR_MSG (2), CUR_SIG (3)
+fn dec_into(which: i64, off: i64, hexlen: i64) -> i64 with IO, Mut, Panic {
+    let n = hexlen >> 1
+    var cap: i64 = 128
+    if which == 1 { cap = 512 }
+    if which == 2 { cap = 72000 }
+    if which == 3 { cap = 8400 }
+    if n > cap { die("field longer than buffer") }
+    var i: i64 = 0
+    while i < n {
+        let h0 = hex_nib(FILE_BUF[off + 2 * i] as i64)
+        let h1 = hex_nib(FILE_BUF[off + 2 * i + 1] as i64)
+        if h0 < 0 || h1 < 0 { die("bad hex in vector") }
+        let b = ((h0 << 4) | h1) as u8
+        if which == 0 { CUR_PK[i] = b }
+        if which == 1 { CUR_CTX[i] = b }
+        if which == 2 { CUR_MSG[i] = b }
+        if which == 3 { CUR_SIG[i] = b }
+        i = i + 1
+    }
+    n
+}
+
+fn load_vec(v: i64) with IO, Mut, Panic {
+    CUR_PKL = dec_into(0, V_PK_O[v], V_PK_L[v])
+    CUR_CTXL = dec_into(1, V_CTX_O[v], V_CTX_L[v])
+    CUR_MSGL = dec_into(2, V_MSG_O[v], V_MSG_L[v])
+    CUR_SIGL = dec_into(3, V_SIG_O[v], V_SIG_L[v])
+}
+
+fn timeout_die(rc: i64) with IO, Mut, Panic {
+    print("child failed: rc=")
+    print_int(rc)
+    print("\n")
+    die("child process failed or timed out (timeouts are numbered, never compared)")
+}
+
+// OpenSSL verdict for the vector in CUR_* (mode 69 = external pure, 73 = internal):
+// 1 verified, 0 not verified, -1 not exercisable through the CLI (see run_c2.py note).
+// pkeyutl passes the whole signature length to the library; `dgst -verify` reads at most
+// 7856 bytes and ignores trailing ones (A-C2-3), so dgst is used only for the empty
+// message, which pkeyutl -rawin refuses, and only with a signature of exactly 7856 bytes.
+fn ossl_verify(mode: i64) -> i64 with IO, Mut, Panic, Div {
+    path_clear(SL_PK); path_lit(SL_PK, "pk.der")
+    path_clear(SL_M); path_lit(SL_M, "m.bin")
+    path_clear(SL_S); path_lit(SL_S, "s.bin")
+    path_clear(SL_OOUT); path_lit(SL_OOUT, "ossl.out")
+    path_clear(SL_OERR); path_lit(SL_OERR, "ossl.err")
+    let sn = build_spki()
+    file_write_addr(SL_PK, SPKI as i64, sn)
+    file_write_addr(SL_M, CUR_MSG as i64, CUR_MSGL)
+    file_write_addr(SL_S, CUR_SIG as i64, CUR_SIGL)
+    av_reset()
+    av_ossl()
+    var want: i64 = 1
+    if CUR_MSGL == 0 {
+        if mode != 69 || CUR_SIGL != 7856 { return -1 }
+        av_lit("dgst"); av_lit("-verify"); av_path(SL_PK); av_lit("-keyform"); av_lit("DER")
+        av_lit("-signature"); av_path(SL_S)
+        if CUR_CTXL > 0 { av_lit("-sigopt"); av_hexctx("hexcontext-string:", CUR_CTXL) }
+        av_path(SL_M)
+        want = 0
+    } else {
+        av_lit("pkeyutl"); av_lit("-verify"); av_lit("-pubin"); av_lit("-inkey"); av_path(SL_PK)
+        av_lit("-keyform"); av_lit("DER"); av_lit("-rawin"); av_lit("-in"); av_path(SL_M)
+        av_lit("-sigfile"); av_path(SL_S)
+        if mode == 69 {
+            if CUR_CTXL > 0 { av_lit("-pkeyopt"); av_hexctx("hexcontext-string:", CUR_CTXL) }
+        } else {
+            av_lit("-pkeyopt"); av_lit("message-encoding:0")
+        }
+    }
+    let rc = run_child(SL_NULL, SL_OOUT, SL_OERR, MS_OSSL)
+    if rc < 0 { timeout_die(rc) }
+    if rc != 0 { return 0 }
+    let n = file_read_at(SL_OOUT, SCR)
+    if n < 0 { return 0 }
+    if want == 0 {
+        if scr_contains(n, "Verified OK") { return 1 }
+    } else {
+        if scr_contains(n, "Signature Verified Successfully") { return 1 }
+    }
+    0
+}
+
+// run the Sounio CLI (0) or the C++23 twin (1) with stdin/stdout/stderr files
+fn run_impl(which: i64, in_slot: i64, out_slot: i64, err_slot: i64) with IO, Mut, Panic, Div {
+    av_reset()
+    if which == 0 { av_arg(CLI_I) } else { av_arg(TWIN_I) }
+    let rc = run_child(in_slot, out_slot, err_slot, MS_IMPL)
+    if rc != 0 { timeout_die(rc) }
+    if which == 0 { if LAST_RSS_KB > RSS_S { RSS_S = LAST_RSS_KB } }
+    else { if LAST_RSS_KB > RSS_T { RSS_T = LAST_RSS_KB } }
+}
+
+// ---- parsing ix output held in FILE_BUF[SCR..SCR+len)
+var R_ID_O: i64 = 0
+var R_ID_L: i64 = 0
+var R_VERD: i64 = 0
+var R_CMP: i64 = 0
+
+fn scr_eol(p: i64, end: i64) -> i64 with Panic {
+    var e = p
+    while e < end && (FILE_BUF[e] as i64) != 10 { e = e + 1 }
+    e
+}
+
+fn parse_r_line(p: i64, e: i64) with IO, Mut, Panic {
+    var nt: i64 = 0
+    var q = p
+    var t1: i64 = 0
+    var t2: i64 = 0
+    var t3: i64 = 0
+    while q < e {
+        if (FILE_BUF[q] as i64) == 9 {
+            nt = nt + 1
+            if nt == 1 { t1 = q }
+            if nt == 2 { t2 = q }
+            if nt == 3 { t3 = q }
+        }
+        q = q + 1
+    }
+    if nt != 3 { die("malformed R line from child") }
+    R_ID_O = t1 + 1
+    R_ID_L = t2 - (t1 + 1)
+    R_VERD = slice_int(t2 + 1, t3 - (t2 + 1))
+    R_CMP = slice_int(t3 + 1, e - (t3 + 1))
+}
+
+fn id_matches(vi: i64) -> bool with Panic {
+    if R_ID_L != V_ID_L[vi] { return false }
+    var i: i64 = 0
+    while i < R_ID_L {
+        if FILE_BUF[R_ID_O + i] != FILE_BUF[V_ID_O[vi] + i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// collect the n R lines of an ix run over vectors first..first+n-1 (in order)
+fn collect_r(len: i64, first: i64, n: i64, which: i64) with IO, Mut, Panic, Div {
+    var p = SCR
+    let end = SCR + len
+    var k: i64 = 0
+    while p < end {
+        let e = scr_eol(p, end)
+        if e > p {
+            if (FILE_BUF[p] as i64) != 82 { die("unexpected line in ix output") }
+            parse_r_line(p, e)
+            if k >= n { die("more R lines than inputs") }
+            if !id_matches(first + k) { die("R line id does not match its input vector") }
+            if which == 0 { RS_V[first + k] = R_VERD; RS_C[first + k] = R_CMP }
+            else { RT_V[first + k] = R_VERD; RT_C[first + k] = R_CMP }
+            k = k + 1
+        }
+        p = e + 1
+    }
+    if k != n { die("fewer R lines than inputs") }
+}
+
+// ---- flip task machinery
+const REG_S: i64 = 83
+const REG_K: i64 = 75
+const REG_M: i64 = 77
+const REG_C: i64 = 67
+var TK_K: [i64; 8192] = [0; 8192]
+var TK_I: [i64; 8192] = [0; 8192]
+var TK_V: [i64; 8192] = [0; 8192]
+var TK_R: [i64; 8192] = [0; 8192]
+var TK_A: [i64; 8192] = [0; 8192]
+var TK_B: [i64; 8192] = [0; 8192]
+var NT: i64 = 0
+var TASKBUF: [u8; 8] = [0; 8]
+var PIPEFD: [u8; 8] = [0; 8]
+var PIDS: [i64; 128] = [0; 128]
+var AGG_T: [i64; 6144] = [0; 6144]
+var AGG_A: [i64; 6144] = [0; 6144]
+
+fn add_task(kind: i64, ix: i64, vi: i64, reg: i64, a: i64, b: i64) with IO, Mut, Panic {
+    if NT >= 8192 { die("too many tasks") }
+    TK_K[NT] = kind; TK_I[NT] = ix; TK_V[NT] = vi; TK_R[NT] = reg; TK_A[NT] = a; TK_B[NT] = b
+    NT = NT + 1
+}
+
+fn region_bits(vi: i64, reg: i64) -> i64 with Panic {
+    if reg == REG_S { return V_SIG_L[vi] * 4 }
+    if reg == REG_K { return V_PK_L[vi] * 4 }
+    if reg == REG_M { return V_MSG_L[vi] * 4 }
+    V_CTX_L[vi] * 4
+}
+
+fn reg_idx(reg: i64) -> i64 {
+    if reg == REG_C { return 0 }
+    if reg == REG_K { return 1 }
+    if reg == REG_M { return 2 }
+    3
+}
+
+fn ow_id(vi: i64) with IO, Mut, Panic { ow_file(V_ID_O[vi], V_ID_L[vi]) }
+
+fn ow_tail(vi: i64) with IO, Mut, Panic {
+    ow_file(V_PK_O[vi], (V_LOFF[vi] + V_LLEN[vi]) - V_PK_O[vi])
+}
+
+fn rnd_count(reg: i64) -> i64 {
+    if reg == REG_S { return 20 }
+    if reg == REG_K { return 8 }
+    if reg == REG_M { return 8 }
+    4
+}
+
+// does the random-flip plan include this region for this vector?
+fn rnd_has(vi: i64, reg: i64) -> bool with Panic {
+    if reg == REG_M && V_MSG_L[vi] == 0 { return false }
+    if reg == REG_C && V_CTX_L[vi] == 0 { return false }
+    true
+}
+
+fn ow_region_line(op: string, vi: i64, reg: i64, a: i64, b: i64) with IO, Mut, Panic, Div {
+    ow_lit(op); ow_lit("\t"); ow_id(vi); ow_lit("\t"); ow_byte(V_MODE[vi]); ow_lit("\t"); ow_byte(reg)
+    ow_lit("\t"); ow_int(a); ow_lit("\t"); ow_int(b); ow_lit("\t"); ow_tail(vi); ow_lit("\n")
+}
+
+
+fn scr_num_digits(start: i64, e: i64) -> i64 with Panic {
+    var r: i64 = 0
+    var i = start
+    while i < e {
+        let c = FILE_BUF[i] as i64
+        if c < 48 || c > 57 { break }
+        r = r * 10 + (c - 48)
+        i = i + 1
+    }
+    r
+}
+
+fn scr_find_num(p: i64, e: i64, key: string) -> i64 with Panic {
+    let kn = str_len(key)
+    var i = p
+    while i + kn <= e {
+        var k: i64 = 0
+        var ok = true
+        while k < kn {
+            if (FILE_BUF[i + k] as i64) != str_char_at(key, k) { ok = false; break }
+            k = k + 1
+        }
+        if ok {
+            if (FILE_BUF[i + kn] as i64) == 45 { return -1 }
+            return scr_num_digits(i + kn, e)
+        }
+        i = i + 1
+    }
+    -2
+}
+
+fn slice_prefix(p: i64, e: i64, s: string) -> bool with Panic {
+    let n = str_len(s)
+    if e - p < n { return false }
+    var i: i64 = 0
+    while i < n {
+        if (FILE_BUF[p + i] as i64) != str_char_at(s, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// per-worker result records (written to the worker's result file at exit)
+var WR_I: [i64; 16384] = [0; 16384]
+var WR_V: [i64; 16384] = [0; 16384]
+var WR_R: [i64; 16384] = [0; 16384]
+var WR_T: [i64; 16384] = [0; 16384]
+var WR_A: [i64; 16384] = [0; 16384]
+var WR_N: i64 = 0
+
+fn wr_add(ix: i64, vi: i64, reg: i64, tested: i64, acc: i64) with IO, Mut, Panic {
+    if WR_N >= 16384 { die("worker result overflow") }
+    WR_I[WR_N] = ix; WR_V[WR_N] = vi; WR_R[WR_N] = reg; WR_T[WR_N] = tested; WR_A[WR_N] = acc
+    WR_N = WR_N + 1
+}
+
+// one ix task: F chunk (kind 0) or the R lines of a vector (kind 1) + control V line
+fn impl_task(t: i64) with IO, Mut, Panic, Div {
+    let kind = TK_K[t]
+    let ix = TK_I[t]
+    let vi = TK_V[t]
+    path_clear(SL_IN); path_lit(SL_IN, "in.txt")
+    path_clear(SL_OUT); path_lit(SL_OUT, "out.txt")
+    path_clear(SL_ERR); path_lit(SL_ERR, "err.txt")
+    ow_open(SL_IN)
+    var nl: i64 = 0
+    if kind == 0 {
+        ow_region_line("F", vi, TK_R[t], TK_A[t], TK_B[t])
+        nl = 1
+    } else {
+        let seed = 1000 + (vi - NA)
+        if rnd_has(vi, REG_S) { ow_region_line("R", vi, REG_S, seed, rnd_count(REG_S)); nl = nl + 1 }
+        if rnd_has(vi, REG_K) { ow_region_line("R", vi, REG_K, seed, rnd_count(REG_K)); nl = nl + 1 }
+        if rnd_has(vi, REG_M) { ow_region_line("R", vi, REG_M, seed, rnd_count(REG_M)); nl = nl + 1 }
+        if rnd_has(vi, REG_C) { ow_region_line("R", vi, REG_C, seed, rnd_count(REG_C)); nl = nl + 1 }
+    }
+    // control: the same vector, unflipped, in the same process: proves restore works
+    ow_lit("V\tcontrol-"); ow_id(vi); ow_lit("\t"); ow_byte(V_MODE[vi]); ow_lit("\t"); ow_tail(vi); ow_lit("\n")
+    ow_close()
+    run_impl(ix, SL_IN, SL_OUT, SL_ERR)
+    let len = file_read_at(SL_OUT, SCR)
+    if len < 0 { die("no ix output file") }
+    var p = SCR
+    let end = SCR + len
+    var nfl: i64 = 0
+    var nctl: i64 = 0
+    while p < end {
+        let e = scr_eol(p, end)
+        if e > p {
+            let c0 = FILE_BUF[p] as i64
+            let c1 = FILE_BUF[p + 1] as i64
+            if c0 == 70 && c1 == 76 {
+                // FL id region ...
+                var nt: i64 = 0
+                var q = p
+                var regc: i64 = 0
+                while q < e {
+                    if (FILE_BUF[q] as i64) == 9 {
+                        nt = nt + 1
+                        if nt == 2 { regc = FILE_BUF[q + 1] as i64 }
+                    }
+                    q = q + 1
+                }
+                let tested = scr_find_num(p, e, "tested=")
+                let acc = scr_find_num(p, e, "accepted=")
+                if tested < 0 || acc < 0 { die("bad FL line from ix") }
+                wr_add(ix, vi, regc, tested, acc)
+                nfl = nfl + 1
+            } else if c0 == 82 && slice_prefix(p, e, "R\tcontrol-") {
+                parse_r_line(p, e)
+                if R_VERD != 1 { die("control verification failed after flips") }
+                nctl = nctl + 1
+            } else {
+                die("unexpected line in flip output")
+            }
+        }
+        p = e + 1
+    }
+    if nfl != nl || nctl != 1 { die("flip output line count mismatch") }
+}
+
+
+fn flip_bit(reg: i64, bit: i64) with Mut, Panic {
+    let byte = bit >> 3
+    let mask = (1 << (bit & 7)) as u8
+    if reg == REG_S { CUR_SIG[byte] = CUR_SIG[byte] ^ mask }
+    if reg == REG_K { CUR_PK[byte] = CUR_PK[byte] ^ mask }
+    if reg == REG_M { CUR_MSG[byte] = CUR_MSG[byte] ^ mask }
+    if reg == REG_C { CUR_CTX[byte] = CUR_CTX[byte] ^ mask }
+}
+
+// OpenSSL flip task: kind 2 = every bit in [a, b); kind 3 = `b` LCG-chosen bits from seed `a`
+fn ossl_task(t: i64) with IO, Mut, Panic, Div {
+    let vi = TK_V[t]
+    let reg = TK_R[t]
+    let kind = TK_K[t]
+    load_vec(vi)
+    let mode = V_MODE[vi]
+    let nb = region_bits(vi, reg)
+    var total = TK_B[t] - TK_A[t]
+    if kind == 3 { total = TK_B[t] }
+    var tested: i64 = 0
+    var acc: i64 = 0
+    var x: i64 = TK_A[t]
+    var step: i64 = 0
+    while step < total {
+        var bit: i64 = TK_A[t] + step
+        if kind == 3 {
+            x = (x * 1103515245 + 12345) & 2147483647
+            bit = x % nb
+        }
+        flip_bit(reg, bit)
+        let ok = ossl_verify(mode)
+        flip_bit(reg, bit)
+        tested = tested + 1
+        if ok == 1 { acc = acc + 1 }
+        step = step + 1
+    }
+    wr_add(2, vi, reg, tested, acc)
+}
+
+var PIPE_R: i64 = -1
+
+fn read_i32_le(buf: &[u8; 8], off: i64) -> i64 with Panic {
+    ((buf[off] as i64) & 255) | (((buf[off + 1] as i64) & 255) << 8)
+        | (((buf[off + 2] as i64) & 255) << 16) | (((buf[off + 3] as i64) & 255) << 24)
+}
+
+fn worker_main(w: i64) with IO, Mut, Panic, Div {
+    mk_w(SL_X, "/tmp/w"); path_int(SL_X, w)
+    syscall6(SYS_MKDIR, pptr(SL_X), 493, 0, 0, 0, 0)
+    if syscall6(SYS_CHDIR, pptr(SL_X), 0, 0, 0, 0, 0) < 0 { die("worker chdir failed") }
+    WR_N = 0
+    while true {
+        let r = syscall6(SYS_READ, PIPE_R, &! TASKBUF, 4, 0, 0, 0)
+        if r == -4 { continue }
+        if r == 0 { break }
+        if r != 4 { die("task queue read failed") }
+        let t = ((TASKBUF[0] as i64) & 255) | (((TASKBUF[1] as i64) & 255) << 8)
+              | (((TASKBUF[2] as i64) & 255) << 16) | (((TASKBUF[3] as i64) & 255) << 24)
+        if TK_K[t] == 0 || TK_K[t] == 1 { impl_task(t) } else { ossl_task(t) }
+    }
+    mk_w(SL_C, "/tmp/wk"); path_int(SL_C, w); path_lit(SL_C, ".res")
+    ow_open(SL_C)
+    var i: i64 = 0
+    while i < WR_N {
+        ow_int(WR_I[i]); ow_lit("\t"); ow_int(WR_V[i]); ow_lit("\t"); ow_byte(WR_R[i]); ow_lit("\t")
+        ow_int(WR_T[i]); ow_lit("\t"); ow_int(WR_A[i]); ow_lit("\n")
+        i = i + 1
+    }
+    ow_close()
+}
+
+// Dynamic work queue: task indices are written to a pipe as 4-byte records; each forked
+// worker reads one record at a time until EOF. Results are order independent (sums).
+fn run_pool(nw: i64) with IO, Mut, Panic, Div {
+    if syscall6(SYS_PIPE2, &! PIPEFD, 0, 0, 0, 0, 0) < 0 { die("pipe2 failed") }
+    let rfd = read_i32_le(&PIPEFD, 0)
+    let wfd = read_i32_le(&PIPEFD, 4)
+    var t: i64 = 0
+    while t < NT {
+        TASKBUF[0] = (t & 255) as u8
+        TASKBUF[1] = ((t >> 8) & 255) as u8
+        TASKBUF[2] = ((t >> 16) & 255) as u8
+        TASKBUF[3] = ((t >> 24) & 255) as u8
+        write_all(wfd, TASKBUF as i64, 4)
+        t = t + 1
+    }
+    syscall6(SYS_CLOSE, wfd, 0, 0, 0, 0, 0)
+    PIPE_R = rfd
+    var w: i64 = 0
+    while w < nw {
+        let pid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0)
+        if pid < 0 { die("fork worker failed") }
+        if pid == 0 {
+            worker_main(w)
+            syscall6(SYS_EXIT, 0, 0, 0, 0, 0, 0)
+        }
+        PIDS[w] = pid
+        w = w + 1
+    }
+    syscall6(SYS_CLOSE, rfd, 0, 0, 0, 0, 0)
+    w = 0
+    while w < nw {
+        syscall6(SYS_WAIT4, PIDS[w], &! WAIT_BYTES, 0, 0, 0, 0)
+        let st = ((WAIT_BYTES[0] as i64) & 255) | (((WAIT_BYTES[1] as i64) & 255) << 8)
+        if st != 0 {
+            print("worker "); print_int(w); print(" status "); print_int(st); print("\n")
+            die("a worker failed: run aborted, no verdict is derived from partial results")
+        }
+        w = w + 1
+    }
+}
+
+fn agg_load(w: i64) with IO, Mut, Panic, Div {
+    mk_w(SL_C, "/tmp/wk"); path_int(SL_C, w); path_lit(SL_C, ".res")
+    let n = file_read_at(SL_C, SCR)
+    if n < 0 { die("missing worker result file") }
+    var p = SCR
+    let end = SCR + n
+    while p < end {
+        let e = scr_eol(p, end)
+        if e > p {
+            var f: [i64; 5] = [0; 5]
+            var fi: i64 = 0
+            var q = p
+            var st = p
+            while q <= e {
+                if q == e || (FILE_BUF[q] as i64) == 9 {
+                    if fi == 2 { f[2] = FILE_BUF[st] as i64 } else { f[fi] = scr_num_digits(st, q) }
+                    fi = fi + 1
+                    st = q + 1
+                }
+                q = q + 1
+            }
+            if fi != 5 { die("malformed worker result line") }
+            let ci = f[1] - NA
+            let idx = ((f[0] * 512) + ci) * 4 + reg_idx(f[2])
+            AGG_T[idx] = AGG_T[idx] + f[3]
+            AGG_A[idx] = AGG_A[idx] + f[4]
+        }
+        p = e + 1
+    }
+}
+
+// ----------------------------------------------------------- number formatting
+fn ow_fixed(v: i64, places: i64) with IO, Mut, Panic, Div {
+    var scale: i64 = 1
+    var k: i64 = 0
+    while k < places { scale = scale * 10; k = k + 1 }
+    ow_int(v / scale)
+    ow_lit(".")
+    var d = scale / 10
+    var r = v % scale
+    while d > 0 {
+        ow_byte(48 + (r / d) % 10)
+        d = d / 10
+    }
+}
+
+
+fn timed_us(which: i64, n: i64) -> i64 with IO, Mut, Panic, Div {
+    path_clear(SL_IN); path_lit(SL_IN, "timing.in")
+    path_clear(SL_ERR); path_lit(SL_ERR, "timing.err")
+    let vi = NA + 1
+    ow_open(SL_IN)
+    var i: i64 = 0
+    while i < n {
+        ow_lit("V\t"); ow_id(vi); ow_lit("-"); ow_int(i)
+        ow_file(V_ID_O[vi] + V_ID_L[vi], (V_LOFF[vi] + V_LLEN[vi]) - (V_ID_O[vi] + V_ID_L[vi]))
+        ow_lit("\n")
+        i = i + 1
+    }
+    ow_close()
+    let t0 = now_us()
+    run_impl(which, SL_IN, SL_NULL, SL_ERR)
+    now_us() - t0
+}
+
+fn eb_slice(off: i64, len: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < len { EB[EBLEN] = FILE_BUF[off + i]; EBLEN = EBLEN + 1; i = i + 1 }
+}
+
+var EXP_FLAG: [i64; 64] = [0; 64]
+var EXP_RO: [i64; 64] = [0; 64]
+var EXP_RL: [i64; 64] = [0; 64]
+var VAR_K: [i64; 32] = [0; 32]
+var VAR_L: [i64; 32] = [0; 32]
+var VAR_OV: [i64; 32] = [0; 32]
+var VS_V: [i64; 32] = [0; 32]
+var VS_C: [i64; 32] = [0; 32]
+var VT_V: [i64; 32] = [0; 32]
+var VT_C: [i64; 32] = [0; 32]
+var NFA: [i64; 16] = [0; 16]
+var NVAR: i64 = 0
+var ANOMS: i64 = 0
+
+fn ow_vname(k: i64) with IO, Mut, Panic, Div {
+    let kind = VAR_K[k]
+    if kind == 0 { ow_lit("sig"); ow_int(VAR_L[k]) }
+    if kind == 1 { ow_lit("pk"); ow_int(VAR_L[k]) }
+    if kind == 2 { ow_lit("ctx256") }
+    if kind == 3 { ow_lit("ctx300") }
+    if kind == 4 { ow_lit("control-valid") }
+    if kind == 5 { ow_lit("control-valid-ctx") }
+}
+
+fn add_var(kind: i64, l: i64) with Mut, Panic {
+    VAR_K[NVAR] = kind; VAR_L[NVAR] = l
+    NVAR = NVAR + 1
+}
+
+// build variant k from the base vector: sig/pk stretched or truncated, odd contexts, controls
+fn build_variant(k: i64) with IO, Mut, Panic {
+    let kind = VAR_K[k]
+    var vi = NA + 1
+    if kind == 5 { vi = NA + 2 }
+    load_vec(vi)
+    if kind == 0 {
+        let n = VAR_L[k]
+        var i = CUR_SIGL
+        while i < n { CUR_SIG[i] = 0; i = i + 1 }
+        CUR_SIGL = n
+    }
+    if kind == 1 {
+        let n = VAR_L[k]
+        var i = CUR_PKL
+        while i < n { CUR_PK[i] = 0; i = i + 1 }
+        CUR_PKL = n
+    }
+    if kind == 2 {
+        var i: i64 = 0
+        while i < 256 { CUR_CTX[i] = i as u8; i = i + 1 }
+        CUR_CTXL = 256
+    }
+    if kind == 3 {
+        var i: i64 = 0
+        while i < 300 { CUR_CTX[i] = 0; i = i + 1 }
+        CUR_CTXL = 300
+    }
+}
+
+fn verdict_word(ok: bool) -> string { if ok { return "held" } "FAILED" }
+
+fn cmd_run() with IO, Mut, Panic, Div {
+    var i = 2
+    while i < ARG_N {
+        if arg_eq(i, "--work") { path_clear(SL_W); path_arg(SL_W, i + 1); i = i + 2 }
+        else if arg_eq(i, "--cli") { CLI_I = i + 1; i = i + 2 }
+        else if arg_eq(i, "--twin") { TWIN_I = i + 1; i = i + 2 }
+        else if arg_eq(i, "--acvp-dir") { ADIR_I = i + 1; i = i + 2 }
+        else if arg_eq(i, "--corpus") { CORP_I = i + 1; i = i + 2 }
+        else if arg_eq(i, "--jobs") { JOBS_N = arg_int(i + 1); i = i + 2 }
+        else if arg_eq(i, "--chunk") { CHUNK_N = arg_int(i + 1); i = i + 2 }
+        else if arg_eq(i, "--quick") { QUICK = 1; i = i + 1 }
+        else if arg_eq(i, "--quick-allrnd") { QUICK = 2; i = i + 1 }
+        else if arg_eq(i, "--openssl") { OSSL_FIRST = i + 1; i = ARG_N }
+        else { die("unknown option for run") }
+    }
+    if PLEN[SL_W] == 0 || CLI_I == 0 || TWIN_I == 0 || ADIR_I == 0 || CORP_I == 0 || OSSL_FIRST == 0 {
+        die("usage: c2_harness run --work D --cli E --twin E --acvp-dir D --corpus F [--jobs N] [--chunk N] --openssl CMD...")
+    }
+    if JOBS_N > 120 { JOBS_N = 120 }
+    path_clear(SL_NULL); path_lit(SL_NULL, "/dev/null")
+    syscall6(SYS_MKDIR, pptr(SL_W), 493, 0, 0, 0, 0)
+    mk_w(SL_X, "/results"); syscall6(SYS_MKDIR, pptr(SL_X), 493, 0, 0, 0, 0)
+    mk_w(SL_X, "/tmp"); syscall6(SYS_MKDIR, pptr(SL_X), 493, 0, 0, 0, 0)
+    mk_w(SL_X, "/tmp/main"); syscall6(SYS_MKDIR, pptr(SL_X), 493, 0, 0, 0, 0)
+    if syscall6(SYS_CHDIR, pptr(SL_X), 0, 0, 0, 0, 0) < 0 { die("chdir tmp/main failed") }
+    let t_start = now_ms()
+    ANOMS = 0
+    EBLEN = 0
+
+    // ============================================================ P2a: ACVP
+    print("== P2a: ACVP SHA2-128s pure external + internal\n")
+    path_clear(SL_A); path_arg(SL_A, ADIR_I)
+    mk_w(SL_B, "/results/acvp128s")
+    acvp_extract(SL_A, SL_B)
+    mk_w(SL_TMP, "/results/acvp128s.tsv")
+    let n_acvp = file_read_at(SL_TMP, 0)
+    if n_acvp < 0 || n_acvp > 990000 { die("acvp tsv missing or too large") }
+    parse_vecs(0, n_acvp)
+    NA = NVEC
+    mk_w(SL_TMP, "/results/acvp128s.expected.tsv")
+    let n_exp = file_read_at(SL_TMP, 1000000)
+    if n_exp < 0 { die("acvp expected tsv missing") }
+    var ne: i64 = 0
+    var p: i64 = 1000000
+    while p < 1000000 + n_exp {
+        let e = scr_eol(p, 1000000 + n_exp)
+        if e > p {
+            var nt: i64 = 0
+            var q = p
+            var t1: i64 = 0
+            var t2: i64 = 0
+            while q < e {
+                if (FILE_BUF[q] as i64) == 9 {
+                    nt = nt + 1
+                    if nt == 1 { t1 = q }
+                    if nt == 2 { t2 = q }
+                }
+                q = q + 1
+            }
+            EXP_FLAG[ne] = (FILE_BUF[t1 + 1] as i64) - 48
+            EXP_RO[ne] = t2 + 1
+            EXP_RL[ne] = e - (t2 + 1)
+            ne = ne + 1
+        }
+        p = e + 1
+    }
+    if ne != NA { die("acvp expected/case count mismatch") }
+    path_clear(SL_C); path_arg(SL_C, CORP_I)
+    let n_corp = file_read_at(SL_C, CORP_OFF)
+    if n_corp < 0 { die("cannot read corpus") }
+    parse_vecs(CORP_OFF, CORP_OFF + n_corp)
+    NC = NVEC - NA
+    print("acvp cases="); print_int(NA); print(" corpus vectors="); print_int(NC); print("\n")
+
+    var which: i64 = 0
+    while which < 2 {
+        mk_w(SL_IN, "/results/acvp128s.tsv")
+        if which == 0 { mk_w(SL_OUT, "/results/acvp_sounio.out") } else { mk_w(SL_OUT, "/results/acvp_twin.out") }
+        path_clear(SL_ERR)
+        if which == 0 { path_lit(SL_ERR, "acvp_sounio.err") } else { path_lit(SL_ERR, "acvp_twin.err") }
+        run_impl(which, SL_IN, SL_OUT, SL_ERR)
+        let ol = file_read_at(SL_OUT, SCR)
+        collect_r(ol, 0, NA, which)
+        which = which + 1
+    }
+    i = 0
+    while i < NA {
+        load_vec(i)
+        var ov = ossl_verify(V_MODE[i])
+        if ov < 0 { ov = 0 }
+        RO_V[i] = ov
+        i = i + 1
+    }
+    var p2a_bad: i64 = 0
+    var p2a_twin: i64 = 0
+    var p2a_ossl: i64 = 0
+    var p2a_valid: i64 = 0
+    mk_w(SL_TMP, "/results/acvp_compare.tsv")
+    ow_open(SL_TMP)
+    ow_lit("id\tacvp_testPassed\tsounio\ttwin\topenssl\treason\n")
+    i = 0
+    while i < NA {
+        let ex = EXP_FLAG[i]
+        let s = RS_V[i]
+        let t = RT_V[i]
+        let o = RO_V[i]
+        ow_id(i); ow_lit("\t"); ow_int(ex); ow_lit("\t"); ow_int(s); ow_lit("\t"); ow_int(t); ow_lit("\t"); ow_int(o)
+        ow_lit("\t"); ow_file(EXP_RO[i], EXP_RL[i]); ow_lit("\n")
+        if s != ex { p2a_bad = p2a_bad + 1 }
+        if t != ex { p2a_twin = p2a_twin + 1 }
+        if o != ex { p2a_ossl = p2a_ossl + 1 }
+        p2a_valid = p2a_valid + ex
+        if t == ex && o == ex && s != ex {
+            eb_lit("SOUNIO-DEFECT? "); eb_slice(V_ID_O[i], V_ID_L[i]); eb_lit(": acvp="); eb_int(ex)
+            eb_lit(" sounio="); eb_int(s); eb_lit(" twin="); eb_int(t); eb_lit(" openssl="); eb_int(o); eb_lit("\n")
+            ANOMS = ANOMS + 1
+        }
+        if t == o && t != ex {
+            eb_lit("ANOMALY(vector-set?) "); eb_slice(V_ID_O[i], V_ID_L[i]); eb_lit(": openssl and twin agree (")
+            eb_int(t); eb_lit(") but ACVP testPassed="); eb_int(ex); eb_lit(" (sounio="); eb_int(s); eb_lit(")\n")
+            ANOMS = ANOMS + 1
+        }
+        i = i + 1
+    }
+    ow_close()
+    let p2a_held = p2a_bad == 0
+    print("P2a cases="); print_int(NA); print(" sounio_disagree_with_acvp="); print_int(p2a_bad)
+    print(" twin_disagree="); print_int(p2a_twin); print(" openssl_disagree="); print_int(p2a_ossl); print("\n")
+
+    // ============================================================ P2b: corpus
+    print("== P2b: OpenSSL-signed corpus\n")
+    which = 0
+    while which < 2 {
+        path_clear(SL_IN); path_arg(SL_IN, CORP_I)
+        if which == 0 { mk_w(SL_OUT, "/results/corpus_sounio.out") } else { mk_w(SL_OUT, "/results/corpus_twin.out") }
+        path_clear(SL_ERR)
+        if which == 0 { path_lit(SL_ERR, "corpus_sounio.err") } else { path_lit(SL_ERR, "corpus_twin.err") }
+        run_impl(which, SL_IN, SL_OUT, SL_ERR)
+        let ol = file_read_at(SL_OUT, SCR)
+        collect_r(ol, NA, NC, which)
+        which = which + 1
+    }
+    var ossl_none: i64 = 0
+    i = NA
+    while i < NVEC {
+        load_vec(i)
+        var ov = ossl_verify(V_MODE[i])
+        if ov < 0 { ossl_none = ossl_none + 1; ov = 1 }
+        RO_V[i] = ov
+        i = i + 1
+    }
+    var n_ext: i64 = 0
+    var agree: i64 = 0
+    var lmin: i64 = 1000000
+    var lmax: i64 = 0
+    mk_w(SL_TMP, "/results/corpus_compare.tsv")
+    ow_open(SL_TMP)
+    ow_lit("id\tmode\tmsg_len\tctx_len\tsounio\ttwin\topenssl\tsounio_compress\ttwin_compress\n")
+    i = NA
+    while i < NVEC {
+        let ml = V_MSG_L[i] / 2
+        ow_id(i); ow_lit("\t"); ow_byte(V_MODE[i]); ow_lit("\t"); ow_int(ml); ow_lit("\t"); ow_int(V_CTX_L[i] / 2)
+        ow_lit("\t"); ow_int(RS_V[i]); ow_lit("\t"); ow_int(RT_V[i]); ow_lit("\t"); ow_int(RO_V[i])
+        ow_lit("\t"); ow_int(RS_C[i]); ow_lit("\t"); ow_int(RT_C[i]); ow_lit("\n")
+        if V_MODE[i] == 69 { n_ext = n_ext + 1 }
+        if ml < lmin { lmin = ml }
+        if ml > lmax { lmax = ml }
+        if RS_V[i] == 1 && RT_V[i] == 1 && RO_V[i] == 1 { agree = agree + 1 }
+        i = i + 1
+    }
+    ow_close()
+    let p2b_held = agree == NC && n_ext >= 200
+    print("P2b signatures="); print_int(NC); print(" external="); print_int(n_ext); print(" all_three_accept="); print_int(agree); print("\n")
+
+    // ============================================================ P2c: flips
+    print("== P2c: bit flips\n")
+    NT = 0
+    var ci: i64 = 0
+    while ci < 3 {
+        let vi = NA + ci
+        var rr: i64 = 0
+        while rr < 4 {
+            var reg: i64 = REG_S
+            if rr == 1 { reg = REG_K }
+            if rr == 2 { reg = REG_M }
+            if rr == 3 { reg = REG_C }
+            var nb = region_bits(vi, reg)
+            if QUICK >= 1 && nb > 24 { nb = 24 }
+            if nb > 0 {
+                NFA[ci * 4 + reg_idx(reg)] = nb
+                var a: i64 = 0
+                while a < nb {
+                    var b = a + CHUNK_N
+                    if b > nb { b = nb }
+                    add_task(0, 0, vi, reg, a, b)
+                    add_task(0, 1, vi, reg, a, b)
+                    add_task(2, 2, vi, reg, a, b)
+                    a = a + CHUNK_N
+                }
+            }
+            rr = rr + 1
+        }
+        ci = ci + 1
+    }
+    ci = 0
+    var ncr = NC
+    if QUICK == 1 { ncr = 4 }
+    while ci < ncr {
+        let vi = NA + ci
+        add_task(1, 0, vi, 0, 0, 0)
+        add_task(1, 1, vi, 0, 0, 0)
+        if rnd_has(vi, REG_S) { add_task(3, 2, vi, REG_S, 1000 + ci, rnd_count(REG_S)) }
+        if rnd_has(vi, REG_K) { add_task(3, 2, vi, REG_K, 1000 + ci, rnd_count(REG_K)) }
+        if rnd_has(vi, REG_M) { add_task(3, 2, vi, REG_M, 1000 + ci, rnd_count(REG_M)) }
+        if rnd_has(vi, REG_C) { add_task(3, 2, vi, REG_C, 1000 + ci, rnd_count(REG_C)) }
+        ci = ci + 1
+    }
+    print("flip tasks="); print_int(NT); print(" workers="); print_int(JOBS_N); print("\n")
+    run_pool(JOBS_N)
+    var w: i64 = 0
+    while w < JOBS_N { agg_load(w); w = w + 1 }
+    mk_w(SL_TMP, "/results/flips_summary.tsv")
+    ow_open(SL_TMP)
+    ow_lit("impl\tid\tregion\ttested\taccepted\n")
+    var ix: i64 = 0
+    var tot_t: [i64; 3] = [0; 3]
+    var tot_a: [i64; 3] = [0; 3]
+    var allb: [i64; 3] = [0; 3]
+    while ix < 3 {
+        if ix == 0 { ow_lit("") }
+        ci = 0
+        while ci < NC {
+            var rr: i64 = 0
+            while rr < 4 {
+                var reg: i64 = REG_C
+                if rr == 1 { reg = REG_K }
+                if rr == 2 { reg = REG_M }
+                if rr == 3 { reg = REG_S }
+                let idx = ((ix * 512) + ci) * 4 + rr
+                if AGG_T[idx] > 0 {
+                    if ix == 0 { ow_lit("sounio") }
+                    if ix == 1 { ow_lit("twin") }
+                    if ix == 2 { ow_lit("openssl") }
+                    ow_lit("\t"); ow_id(NA + ci); ow_lit("\t"); ow_byte(reg); ow_lit("\t")
+                    ow_int(AGG_T[idx]); ow_lit("\t"); ow_int(AGG_A[idx]); ow_lit("\n")
+                    tot_t[ix] = tot_t[ix] + AGG_T[idx]
+                    tot_a[ix] = tot_a[ix] + AGG_A[idx]
+                    if ci < 3 && NFA[ci * 4 + rr] > 0 { allb[ix] = allb[ix] + AGG_T[idx] }
+                }
+                rr = rr + 1
+            }
+            ci = ci + 1
+        }
+        ix = ix + 1
+    }
+    ow_close()
+    var nfa_sum: i64 = 0
+    i = 0
+    while i < 16 { nfa_sum = nfa_sum + NFA[i]; i = i + 1 }
+    let p2c_held = tot_a[0] == 0 && tot_a[1] == 0 && tot_a[2] == 0 && tot_t[0] == tot_t[1] && tot_t[1] == tot_t[2] && tot_t[0] > 0
+    print("P2c flips_tested sounio="); print_int(tot_t[0]); print(" twin="); print_int(tot_t[1]); print(" openssl="); print_int(tot_t[2])
+    print(" accepted="); print_int(tot_a[0] + tot_a[1] + tot_a[2]); print("\n")
+
+    // ============================================================ P2d: lengths
+    print("== P2d: wrong lengths\n")
+    NVAR = 0
+    add_var(0, 0); add_var(0, 1); add_var(0, 15); add_var(0, 16); add_var(0, 7855); add_var(0, 7857)
+    add_var(0, 7872); add_var(0, 8000)
+    add_var(1, 0); add_var(1, 1); add_var(1, 16); add_var(1, 31); add_var(1, 33); add_var(1, 48); add_var(1, 64)
+    add_var(2, 0); add_var(3, 0); add_var(4, 0); add_var(5, 0)
+    path_clear(SL_IN); path_lit(SL_IN, "lengths.in")
+    ow_open(SL_IN)
+    i = 0
+    while i < NVAR {
+        build_variant(i)
+        ow_lit("V\td-"); ow_vname(i); ow_lit("\tE\t")
+        ow_hex_pk(CUR_PKL); ow_lit("\t"); ow_hex_ctx(CUR_CTXL); ow_lit("\t"); ow_hex_msg(CUR_MSGL); ow_lit("\t"); ow_hex_sig(CUR_SIGL)
+        ow_lit("\n")
+        VAR_OV[i] = ossl_verify(69)
+        i = i + 1
+    }
+    ow_close()
+    which = 0
+    while which < 2 {
+        path_clear(SL_OUT)
+        if which == 0 { path_lit(SL_OUT, "lengths_sounio.out") } else { path_lit(SL_OUT, "lengths_twin.out") }
+        path_clear(SL_ERR)
+        if which == 0 { path_lit(SL_ERR, "lengths_sounio.err") } else { path_lit(SL_ERR, "lengths_twin.err") }
+        run_impl(which, SL_IN, SL_OUT, SL_ERR)
+        let ol = file_read_at(SL_OUT, SCR)
+        var q = SCR
+        let end = SCR + ol
+        var k: i64 = 0
+        while q < end {
+            let e = scr_eol(q, end)
+            if e > q {
+                parse_r_line(q, e)
+                if k >= NVAR { die("too many R lines in lengths output") }
+                if which == 0 { VS_V[k] = R_VERD; VS_C[k] = R_CMP } else { VT_V[k] = R_VERD; VT_C[k] = R_CMP }
+                k = k + 1
+            }
+            q = e + 1
+        }
+        if k != NVAR { die("lengths output line count mismatch") }
+        which = which + 1
+    }
+    var p2d_ok = true
+    mk_w(SL_TMP, "/results/lengths.tsv")
+    ow_open(SL_TMP)
+    ow_lit("case\tsounio_verdict\tsounio_compress\ttwin_verdict\ttwin_compress\topenssl_verdict\n")
+    i = 0
+    while i < NVAR {
+        ow_vname(i); ow_lit("\t"); ow_int(VS_V[i]); ow_lit("\t"); ow_int(VS_C[i]); ow_lit("\t")
+        ow_int(VT_V[i]); ow_lit("\t"); ow_int(VT_C[i]); ow_lit("\t")
+        if VAR_OV[i] < 0 { ow_lit("na") } else { ow_int(VAR_OV[i]) }
+        ow_lit("\n")
+        var ok = false
+        if VAR_K[i] >= 4 {
+            ok = VS_V[i] == 1 && VT_V[i] == 1 && VAR_OV[i] == 1 && VS_C[i] > 0
+        } else {
+            ok = VS_V[i] == 0 && VT_V[i] == 0 && VAR_OV[i] != 1 && VS_C[i] == 0 && VT_C[i] == 0
+        }
+        if !ok { p2d_ok = false }
+        i = i + 1
+    }
+    ow_close()
+    print("P2d cases="); print_int(NVAR - 2); print("\n")
+
+    // ============================================================ P2e: cost
+    print("== P2e: cost\n")
+    var cmin: i64 = 1000000000
+    var cmax: i64 = 0
+    var csum: i64 = 0
+    var cn: i64 = 0
+    var ssum: i64 = 0
+    var sn: i64 = 0
+    var dmin: i64 = 1000000
+    var dmax: i64 = -1000000
+    i = NA
+    while i < NVEC {
+        if V_MODE[i] == 69 {
+            let c = RS_C[i]
+            if c < cmin { cmin = c }
+            if c > cmax { cmax = c }
+            csum = csum + c
+            cn = cn + 1
+            if V_MSG_L[i] / 2 <= 64 && V_CTX_L[i] == 0 { ssum = ssum + c; sn = sn + 1 }
+            let d = RS_C[i] - RT_C[i]
+            if d < dmin { dmin = d }
+            if d > dmax { dmax = d }
+        }
+        i = i + 1
+    }
+    var NV: i64 = 300
+    if QUICK >= 1 { NV = 20 }
+    var t1s: i64 = 0
+    var tns: i64 = 0
+    var t1t: i64 = 0
+    var tnt: i64 = 0
+    var rep: i64 = 0
+    t1s = timed_us(0, 1)
+    while rep < 2 { let x = timed_us(0, 1); if x < t1s { t1s = x }; rep = rep + 1 }
+    tns = timed_us(0, NV + 1)
+    t1t = timed_us(1, 1)
+    rep = 0
+    while rep < 2 { let x = timed_us(1, 1); if x < t1t { t1t = x }; rep = rep + 1 }
+    tnt = timed_us(1, NV + 1)
+    print("P2e sounio compress min="); print_int(cmin); print(" max="); print_int(cmax); print(" n="); print_int(cn)
+    print(" us/verification="); print_int((tns - t1s) / NV); print("\n")
+
+    // ------------------------------------------------------------- summary
+    mk_w(SL_TMP, "/results/anomalies.txt")
+    file_write_addr(SL_TMP, EB as i64, EBLEN)
+    let wall_ms = now_ms() - t_start
+    mk_w(SL_TMP, "/results/summary.json")
+    ow_open(SL_TMP)
+    ow_lit("{\n \"P2a\": {\n  \"cases\": "); ow_int(NA)
+    ow_lit(",\n  \"held\": "); if p2a_held { ow_lit("true") } else { ow_lit("false") }
+    ow_lit(",\n  \"openssl_disagree\": "); ow_int(p2a_ossl)
+    ow_lit(",\n  \"sounio_disagree_with_acvp\": "); ow_int(p2a_bad)
+    ow_lit(",\n  \"twin_disagree\": "); ow_int(p2a_twin)
+    ow_lit(",\n  \"valid_cases\": "); ow_int(p2a_valid)
+    ow_lit("\n },\n \"P2b\": {\n  \"all_three_accept\": "); ow_int(agree)
+    ow_lit(",\n  \"external\": "); ow_int(n_ext)
+    ow_lit(",\n  \"held\": "); if p2b_held { ow_lit("true") } else { ow_lit("false") }
+    ow_lit(",\n  \"internal\": "); ow_int(NC - n_ext)
+    ow_lit(",\n  \"msg_len_max\": "); ow_int(lmax)
+    ow_lit(",\n  \"msg_len_min\": "); ow_int(lmin)
+    ow_lit(",\n  \"openssl_not_exercised_empty_internal\": "); ow_int(ossl_none)
+    ow_lit(",\n  \"signatures\": "); ow_int(NC)
+    ow_lit("\n },\n \"P2c\": {\n  \"accepted_total\": {\n   \"openssl\": "); ow_int(tot_a[2])
+    ow_lit(",\n   \"sounio\": "); ow_int(tot_a[0])
+    ow_lit(",\n   \"twin\": "); ow_int(tot_a[1])
+    ow_lit("\n  },\n  \"allbits_bit_counts_expected\": "); ow_int(nfa_sum)
+    ow_lit(",\n  \"allbits_plus_random_tested_per_impl\": {\n   \"openssl\": "); ow_int(allb[2])
+    ow_lit(",\n   \"sounio\": "); ow_int(allb[0])
+    ow_lit(",\n   \"twin\": "); ow_int(allb[1])
+    ow_lit("\n  },\n  \"allbits_vectors\": [\"ossl-000\", \"ossl-001\", \"ossl-002\"],\n  \"flips_tested_total\": {\n   \"openssl\": "); ow_int(tot_t[2])
+    ow_lit(",\n   \"sounio\": "); ow_int(tot_t[0])
+    ow_lit(",\n   \"twin\": "); ow_int(tot_t[1])
+    ow_lit("\n  },\n  \"held\": "); if p2c_held { ow_lit("true") } else { ow_lit("false") }
+    ow_lit(",\n  \"random_vectors\": "); ow_int(ncr)
+    ow_lit("\n },\n \"P2d\": {\n  \"cases\": "); ow_int(NVAR - 2)
+    ow_lit(",\n  \"held\": "); if p2d_ok { ow_lit("true") } else { ow_lit("false") }
+    ow_lit("\n },\n \"P2e\": {\n  \"cost\": {\n   \"sounio\": {\n    \"verifications\": "); ow_int(NV)
+    ow_lit(",\n    \"wall_ms_per_verification\": "); ow_fixed((tns - t1s) / NV, 3)
+    ow_lit(",\n    \"wall_s_total\": "); ow_fixed(tns, 6)
+    ow_lit("\n   },\n   \"twin\": {\n    \"verifications\": "); ow_int(NV)
+    ow_lit(",\n    \"wall_ms_per_verification\": "); ow_fixed((tnt - t1t) / NV, 3)
+    ow_lit(",\n    \"wall_s_total\": "); ow_fixed(tnt, 6)
+    ow_lit("\n   }\n  },\n  \"note\": \"Sounio count = twin count + 1: Sounio computes the PK.seed midstate twice (SHA256State.h is private to crypto::sha256).\",\n  \"predicted\": 2100,\n  \"sounio_compress_per_verification\": {\n   \"max\": ")
+    ow_int(cmax)
+    ow_lit(",\n   \"mean\": "); ow_fixed(csum * 1000000 / cn, 6)
+    ow_lit(",\n   \"mean_msg_le_64B_no_ctx\": "); if sn > 0 { ow_fixed(ssum * 1000000 / sn, 6) } else { ow_lit("null") }
+    ow_lit(",\n   \"min\": "); ow_int(cmin)
+    ow_lit(",\n   \"n\": "); ow_int(cn)
+    ow_lit("\n  },\n  \"twin_minus_sounio_compress_diffs\": [\n   "); ow_int(dmin)
+    if dmax != dmin { ow_lit(",\n   "); ow_int(dmax) }
+    ow_lit("\n  ]\n },\n \"acvp_cases\": "); ow_int(NA)
+    ow_lit(",\n \"anomalies\": ["); if ANOMS == 0 { ow_lit("") } else { ow_lit("\"see anomalies.txt\"") }
+    ow_lit("],\n \"jobs_workers\": "); ow_int(JOBS_N)
+    ow_lit(",\n \"maxrss_kB_wait4_rusage\": {\n  \"sounio\": "); ow_int(RSS_S)
+    ow_lit(",\n  \"twin\": "); ow_int(RSS_T)
+    ow_lit("\n },\n \"wall_s\": "); ow_fixed(wall_ms * 1000, 6)
+    ow_lit("\n}\n")
+    ow_close()
+    print("ANOMALIES "); print_int(ANOMS); print("\n")
+    print("VERDICTS P2a="); print(verdict_word(p2a_held)); print(" P2b="); print(verdict_word(p2b_held))
+    print(" P2c="); print(verdict_word(p2c_held)); print(" P2d="); print(verdict_word(p2d_ok)); print(" P2e=measured\n")
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    load_args()
+    init_env()
+    if ARG_N >= 2 && arg_eq(1, "acvp") { cmd_acvp(); return 0 }
+    if ARG_N >= 2 && arg_eq(1, "gen") { cmd_gen(); return 0 }
+    if ARG_N >= 2 && arg_eq(1, "run") { cmd_run(); return 0 }
+    die("usage: c2_harness acvp|gen|run ...")
+    return 2
+}
