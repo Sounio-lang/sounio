@@ -90,7 +90,7 @@ srun --exclusive -n1 --job-name=r-compile bash -c '
 '
 cat "$out/status.tsv"
 while read -r m st _; do
-  srun -n1 --job-name="r-$m-$st" true || true
+  srun -n1 --job-name="r-$m-$st" true < /dev/null || true
 done < "$out/status.tsv"
 grep -q FAIL "$out/status.tsv" && exit 1
 exit 0
