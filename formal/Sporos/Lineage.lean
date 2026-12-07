@@ -377,4 +377,56 @@ theorem stepL_erase (pr : Prog) (ph : Phys) (s : StL) :
           observeL, observe, eraseState, eraseVal, tagL, tag,
           execPrimL_erase, StL.ld, St.ld, StL.st, St.st, tfindL, tfind]
 
+theorem runL_erase (pr : Prog) (ph : Phys) :
+    ∀ (n : Nat) (s : StL), resRel (runL pr ph n s) (run pr ph n (eraseState s)) := by
+  intro n
+  induction n with
+  | zero =>
+    intro s
+    simp [runL, run, resRel, stateRel]
+  | succ n ih =>
+    intro s
+    cases hL : stepL pr ph s with
+    | next t =>
+      cases hS : step pr ph (eraseState s) with
+      | next u =>
+        rw [hL, hS]
+        exact ih t
+      | halt c o =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+      | fail e =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+    | halt c o =>
+      cases hS : step pr ph (eraseState s) with
+      | next u =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+      | fail e =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+      | halt c' o' =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        simpa [runL, run, resRel] using h
+    | fail e =>
+      cases hS : step pr ph (eraseState s) with
+      | next u =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+      | halt c o =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        cases h
+      | fail e' =>
+        have h := stepL_erase pr ph s
+        rw [hL, hS] at h
+        simpa [runL, run, resRel] using h
+
 end Sporos
