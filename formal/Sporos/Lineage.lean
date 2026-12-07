@@ -465,9 +465,9 @@ theorem execPrimL_erase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o :
       execPrim ph p (args.map eraseVal) (eraseState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, erasePRL, eraseState_pc, eraseVal_tagL,
+    simp [execPrimL, execPrim, erasePRL, eraseState_pc, eraseVal_tagL, tagL, tag,
       tfindL, tfind, tfindL_erase, erase_ld, erase_st] <;>
-    (try split <;> simp_all [erasePRL, eraseVal_tagL, tfindL_erase,
+    (try split <;> simp_all [erasePRL, eraseVal_tagL, tagL, tag, tfindL_erase,
       erase_ld, erase_st])
 
 set_option maxHeartbeats 1000000 in
@@ -601,9 +601,9 @@ theorem execPrimL_dErase {ph : Phys} {p : Prim} {args : List ValL} {s : StL} {o 
       execPrim ph p (args.map dVal) (dState s) o := by
   cases p <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;>
-    simp [execPrimL, execPrim, dPRL, dState, dState_pc, dVal_tagL,
+    simp [execPrimL, execPrim, dPRL, dState, dState_pc, dVal_tagL, tagL, tag,
       tfindL, tfind, d_ld, d_st] <;>
-    (try split <;> simp_all [dPRL, dState, dVal_tagL, d_ld, d_st])
+    (try split <;> simp_all [dPRL, dState, dVal_tagL, tagL, tag, d_ld, d_st])
 
 set_option maxHeartbeats 10000000 in
 theorem stepL_dErase (pr : Prog) (ph : Phys) (s : StL) :
