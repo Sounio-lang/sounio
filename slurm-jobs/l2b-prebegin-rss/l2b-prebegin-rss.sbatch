@@ -27,9 +27,8 @@ export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
 work=/tmp/l2b-prebegin-rss-$SLURM_JOB_ID
 base=/orangefs/training/claude/l2b-prebegin-rss
-final_base=/var/lib/cephfs-slurm/training/claude/l2b-prebegin-rss
 out=$base/$SLURM_JOB_ID
-mkdir -p "$work"/{home,tmp} "$out" "$base" "$final_base"
+mkdir -p "$work"/{home,tmp} "$out" "$base"
 cp "$0" "$out/l2b-prebegin-rss-$pin.sbatch"
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > "$work/ca.crt"
@@ -566,6 +565,7 @@ lines.append(f"- Falsifier: **{falsifier}** — the largest single-phase growth 
 lines.append("\n## Anomalies and scheduler receipt\n\n")
 lines.append("- Instrumentation markers are in the batch copy only; they are not represented as a compiler change.\n")
 lines.append("- Submission 36128 failed before the batch script produced output (`RaisedSignal:53`); it is retained as a launcher anomaly and is not part of the measurement.\n")
+lines.append("- Submission 36130 stopped before source fetch because `/var/lib/cephfs-slurm` is not a worker-side path (`Permission denied`); it is retained as a mount-path anomaly and is not part of the measurement.\n")
 lines.append("- The first `parse_end` stop is intentional; no typecheck, merge, or later stage was measured in these arms.\n")
 lines.append("- `sacct` readback follows.\n\n```text\n" + (out / "sacct.tsv").read_text() + "```\n")
 lines.append("\nFinal status: `A.rc=" + (out / "A.rc").read_text().strip() + ", B.rc=" + (out / "B.rc").read_text().strip() + "`.\n")
@@ -575,9 +575,6 @@ PY
 sha256sum "$out/RECEIPT.md" > "$out/RECEIPT.md.sha256"
 cp "$out/RECEIPT.md" "$base/RECEIPT.md"
 sha256sum "$base/RECEIPT.md" > "$base/RECEIPT.md.sha256"
-cp "$out/RECEIPT.md" "$final_base/RECEIPT.md"
-sha256sum "$final_base/RECEIPT.md" > "$final_base/RECEIPT.md.sha256"
-cp "$0" "$final_base/l2b-prebegin-rss-$pin.sbatch"
 printf 'A and B completed at first parse_end after begin\n' > "$out/status"
 sacct -n -P -j "$SLURM_JOB_ID" --format=JobID,State,Elapsed,TotalCPU,MaxRSS,NodeList,Partition,QOS > "$out/sacct-final.tsv" 2>&1 || true
 exit 0
