@@ -81,14 +81,14 @@ theorem subP_append : ∀ {d : List Prov} {v : List Val} {d' : List Prov} {v' : 
   | _ :: d, _ :: v, _, _, h, h' => ⟨h.1, subP_append h.2 h'⟩
 
 theorem subP_drop : ∀ {d : List Prov} {v : List Val} (k : Nat), SubP d v → SubP (d.drop k) (v.drop k)
-  | [], [], _, _ => trivial
+  | [], [], k, _ => by cases k <;> exact trivial
   | [], _ :: _, _, h => h.elim
   | _ :: _, [], _, h => h.elim
   | _ :: _, _ :: _, 0, h => h
   | _ :: d, _ :: v, k + 1, h => subP_drop k h.2
 
 theorem subP_take : ∀ {d : List Prov} {v : List Val} (k : Nat), SubP d v → SubP (d.take k) (v.take k)
-  | [], [], _, _ => trivial
+  | [], [], k, _ => by cases k <;> exact trivial
   | [], _ :: _, _, h => h.elim
   | _ :: _, [], _, h => h.elim
   | _ :: _, _ :: _, 0, _ => trivial
@@ -158,31 +158,76 @@ theorem dsub_self (s : St) : DSub s (shadowOf s) :=
 theorem mem_foldr_app {f : Nat → Prov} {x : Origin} :
     ∀ (l : List Nat), x ∈ l.foldr (fun i acc => f i ++ acc) [] ↔ ∃ i ∈ l, x ∈ f i
   | [] => by simp
-  | i :: l => by simp [List.foldr_cons, mem_foldr_app l]
+  | i :: l => by
+    rw [List.foldr_cons, List.mem_append, mem_foldr_app l]
+    constructor
+    · rintro (h | ⟨j, hj, h⟩)
+      · exact ⟨i, by simp, h⟩
+      · exact ⟨j, by simp [hj], h⟩
+    · rintro ⟨j, hj, h⟩
+      rcases List.mem_cons.mp hj with rfl | hj
+      · exact Or.inl h
+      · exact Or.inr ⟨j, hj, h⟩
 
 theorem mem_foldr_app2 {f g : Nat → Prov} {x : Origin} :
-    ∀ (l : List Nat), x ∈ l.foldr (fun i acc => f i ++ g i ++ acc) [] ↔ ∃ i ∈ l, x ∈ f i ∨ x ∈ g i
+    ∀ (l : List Nat), x ∈ l.foldr (fun i acc => f i ++ (g i ++ acc)) [] ↔ ∃ i ∈ l, x ∈ f i ∨ x ∈ g i
   | [] => by simp
-  | i :: l => by simp [List.foldr_cons, mem_foldr_app2 l, or_assoc]
+  | i :: l => by
+    rw [List.foldr_cons, List.mem_append, List.mem_append, mem_foldr_app2 l]
+    constructor
+    · rintro (h | h | ⟨j, hj, h⟩)
+      · exact ⟨i, by simp, Or.inl h⟩
+      · exact ⟨i, by simp, Or.inr h⟩
+      · exact ⟨j, by simp [hj], h⟩
+    · rintro ⟨j, hj, h⟩
+      rcases List.mem_cons.mp hj with rfl | hj
+      · rcases h with h | h
+        · exact Or.inl h
+        · exact Or.inr (Or.inl h)
+      · exact Or.inr (Or.inr ⟨j, hj, h⟩)
+
+theorem subOut_append : ∀ {a : List Prov} {b : List (Nat × Prov)} {c : List Prov} {d : List (Nat × Prov)},
+    SubOut a b → SubOut c d → SubOut (a ++ c) (b ++ d)
+  | [], [], _, _, _, h => by simpa using h
+  | [], _ :: _, _, _, h, _ => h.elim
+  | _ :: _, [], _, _, h, _ => h.elim
+  | _ :: _, _ :: _, _, _, h, h' => ⟨h.1, subOut_append h.2 h'⟩
+
+theorem subOut_map {α : Type} {f : α → Prov} {g : α → Nat × Prov} (hfg : ∀ i, PSub (f i) (g i).2) :
+    ∀ (l : List α), SubOut (l.map f) (l.map g)
+  | [] => trivial
+  | i :: l => ⟨hfg i, subOut_map hfg l⟩
+
+theorem subOut_reverse : ∀ {a : List Prov} {b : List (Nat × Prov)}, SubOut a b → SubOut a.reverse b.reverse
+  | [], [], _ => trivial
+  | [], _ :: _, h => h.elim
+  | _ :: _, [], h => h.elim
+  | _ :: a, _ :: b, h => by
+    simp only [List.reverse_cons]
+    exact subOut_append (subOut_reverse h.2) ⟨h.1, trivial⟩
 
 theorem tabSub_tput {tabs : List (List (Nat × Val))} {sh : Shadow} (h : TabSub tabs sh.tabs) {tb k : Nat}
     {v v' : Val} (hb : tb < tabs.length) (hv : PSub v'.p v.p) :
     TabSub (tabs.set tb ((k, v) :: tabs[tb]))
-      (tabShadow ((tabs.mapIdx (viewRow sh)).set tb ((k, v') :: (tabs.mapIdx (viewRow sh))[tb]'(by simpa using hb)))) := by
+      (tabShadow ((tabs.mapIdx (viewRow sh)).set tb ((k, v') :: viewRow sh tb tabs[tb]))) := by
   intro t x row u ht hf
+  have hb' : tb < (tabs.mapIdx (viewRow sh)).length := by simpa using hb
   by_cases e : t = tb
   · subst e
     rw [List.getElem?_set_self hb] at ht
     injection ht with ht; subst ht
-    simp only [tabShadow, List.getElem?_set_self (by simpa using hb), tfind] at hf ⊢
+    unfold tabShadow
+    rw [List.getElem?_set_self hb']
+    simp only [tfind] at hf ⊢
     by_cases ek : k = x
-    · simp only [ek, if_true] at hf ⊢; injection hf with hf; subst hf; exact hv
-    · simp only [ek, if_false] at hf ⊢
-      simp only [List.getElem_mapIdx, tfind_view, hf, Option.map_some]
+    · rw [if_pos ek] at hf ⊢; injection hf with hf; subst hf; exact hv
+    · rw [if_neg ek] at hf ⊢
+      rw [tfind_view, hf]
       exact h t x _ u (List.getElem?_eq_getElem hb) hf
   · rw [List.getElem?_set_ne (Ne.symm e)] at ht
     have := tabSub_view h t x row u ht hf
-    rwa [tabShadow_tput_other _ _ _ x x _ (Ne.symm e)]
+    unfold tabShadow at this ⊢
+    rwa [List.getElem?_set_ne (Ne.symm e)]
 
 theorem tabSub_tnew {tabs : List (List (Nat × Val))} {sh : Shadow} (h : TabSub tabs sh.tabs) :
     TabSub (tabs ++ [[]]) (tabShadow (tabs.mapIdx (viewRow sh) ++ [[]])) := by
@@ -210,17 +255,24 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
   subst hS' hargs ho
   have hvt := tabSub_view htab
   have hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out := by rw [viewOut_snd hout]; exact hso
+  have htab' : ∀ t k (ht : t < s.tabs.length) v, tfind s.tabs[t] k = some v → PSub (sh.tabs t k) v.p :=
+    fun t k ht v hf => htab t k _ v (List.getElem?_eq_getElem ht) hf
   cases p <;> simp only [Prim.eff] at hl <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;> simp at hl <;>
     rcases qs with _ | ⟨qa, _ | ⟨qb, _ | ⟨qc, _ | ⟨qd, _ | ⟨qe, _⟩⟩⟩⟩⟩ <;> simp [SubP] at hq <;>
     simp only [zipP] at h' <;>
-    simp only [execPrim] at h h' <;> (repeat' split at h) <;> (try cases h) <;>
+    simp only [execPrim, St.ld, St.st] at h h' <;>
+    (try simp only [view, List.getElem_mapIdx, tfind_view] at h') <;>
+    (repeat' split at h) <;> (try cases h) <;>
     (repeat' split at h') <;> (try cases h') <;>
-    simp_all [PSub, view, St.ld, St.st, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP] <;>
+    (try subst_vars) <;>
+    simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP] <;>
     first
       | grind
-      | exact tabSub_tput htab (by assumption) (by simp_all [PSub])
+      | exact tabSub_tput htab (by assumption) (by simp only [PSub]; grind)
       | exact tabSub_tnew htab
+      | exact subOut_append (subOut_reverse (subOut_map (fun _ => by simp only [PSub]; grind) _)) hvo
+      | (refine ⟨?_, ?_⟩ <;> grind)
 
 #print axioms execPrim_sub
 #print axioms tabSub_tput
