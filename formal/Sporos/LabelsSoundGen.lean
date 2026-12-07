@@ -7,20 +7,20 @@ Read off `Sporos/LabelsSound.lean` (main @ 5a113f018). The proof of
 `step_labels` touches a value only through its provenance `v.p`, and only
 through these facts about one `step`:
 
-* D1 (`execPrim_generic`, LabelsSound.lean:306): a result of a non-passing
+* D1 (`execPrim_generic`, LabelsSound.lean:304): a result of a non-passing
   primitive contains every origin of every operand, and an origin naming the
   executing instruction (same `word`, `ins`).
-* D2 (`prim_sound`, `true` branch, LabelsSound.lean:351-363; `sound_tag`,
-  LabelsSound.lean:80): a result of a passing primitive (`dup` ... `tuck`,
+* D2 (`prim_sound`, `true` branch, LabelsSound.lean:340-375; `sound_tag`,
+  LabelsSound.lean:79): a result of a passing primitive (`dup` ... `tuck`,
   `provget`, `confget`, `demand`) contains the origins of the operand it moves.
-* D3 (`lit` case, LabelsSound.lean:629): `lit` pushes a value with an origin
+* D3 (`lit` case, LabelsSound.lean:627): `lit` pushes a value with an origin
   naming the `lit` instruction.
 * D4 (`pick`, `tor`, `fromr`, `rfetch`, `locget`, `locset` cases,
-  LabelsSound.lean:645-765): the moved value contains the origins of its source.
-* D5 (`str`, `call`, entry: LabelsSound.lean:636, 845, 900): no claim (mask 0),
+  LabelsSound.lean:645-765; `locset` at 735): the moved value contains the origins of its source.
+* D5 (`str`, `call`, entry: LabelsSound.lean:635, 817, 926): no claim (mask 0),
   so nothing is required of the values pushed or of a callee's locals.
 * D6 (`below_push`, `below_cons`, `below_tail`, `chainL_congr`,
-  LabelsSound.lean:494-541): slots below the running frame are untouched.
+  LabelsSound.lean:498-527): slots below the running frame are untouched.
 * D7 (`execPrim_ok`, Safe.lean:68): a primitive leaves `rs` and `aux` alone and
   pushes `p.eff.2` results; heights (`Inv`) are the frame skeleton.
 
