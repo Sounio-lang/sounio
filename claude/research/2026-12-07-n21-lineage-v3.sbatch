@@ -86,6 +86,17 @@ srun --exclusive -n1 --job-name=r-compile bash -c '
       echo "$m FAIL $(( $(date +%s) - t0 ))s" >> "$OUT/status.tsv"; ok=0
     fi
   done
+  if [ "$ok" = 1 ] && [ -f Bootstrap/AxiomReport.lean ]; then
+    { echo "import Sporos.ShadowLabels"; grep "^#print axioms Sporos\." Bootstrap/AxiomReport.lean; } > AxiomReportN21.lean
+    want=$(grep -c "^#print axioms" AxiomReportN21.lean)
+    "$LEAN_ROOT/bin/lean" AxiomReportN21.lean > "$OUT/lean-AxiomReport.log" 2>&1
+    got=$(grep -cE "depends on axioms|does not depend on any axioms" "$OUT/lean-AxiomReport.log")
+    if [ "$want" = "$got" ] && ! grep -q sorryAx "$OUT/lean-AxiomReport.log"; then
+      echo "AxiomReport PASS n$got" >> "$OUT/status.tsv"
+    else
+      echo "AxiomReport FAIL want$want-got$got" >> "$OUT/status.tsv"
+    fi
+  fi
   rm -rf -- "$d"
 '
 cat "$out/status.tsv"
