@@ -15,7 +15,7 @@
 #SBATCH --array=0-53%16
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=16G
-#SBATCH --time=2-00:00:00
+#SBATCH --time=12:00:00
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --output=/orangefs/training/claude/tribe-music-g0/codex/full/slurm-%A_%a.out
 #SBATCH --error=/orangefs/training/claude/tribe-music-g0/codex/full/slurm-%A_%a.err
