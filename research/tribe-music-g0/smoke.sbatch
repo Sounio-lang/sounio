@@ -23,7 +23,7 @@
 
 set -euo pipefail
 
-SOURCE_COMMIT=TO_BE_FILLED
+SOURCE_COMMIT=1436b105470f3ec49cb3f664e6db6108ae72aa13
 REMOTE=https://github.com/Sounio-lang/sounio.git
 OUT=/orangefs/training/claude/tribe-music-g0/codex/smoke/${SLURM_ARRAY_TASK_ID}
 SCRATCH=/tmp/tribe-music-g0-${SLURM_JOB_ID}-${SLURM_ARRAY_TASK_ID}
