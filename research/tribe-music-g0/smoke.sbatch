@@ -55,8 +55,12 @@ fi
 if [[ "$SLURM_ARRAY_TASK_ID" == 0 ]]; then CELL=0; else CELL=31; fi
 CPP_OUT="$OUT/cell-${CELL}.cpp.tsv"
 SIO_OUT="$OUT/cell-${CELL}.sio.tsv"
-/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$CELL" G0_REPS=5 "$SCRATCH/g0_cpp" > "$CPP_OUT" 2> "$OUT/cell-${CELL}.cpp.time"
-/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$CELL" G0_REPS=5 "$SCRATCH/g0_sounio" > "$SIO_OUT" 2> "$OUT/cell-${CELL}.sio.time"
+SECONDS=0
+env G0_CELL="$CELL" G0_REPS=5 "$SCRATCH/g0_cpp" > "$CPP_OUT"
+printf 'elapsed_seconds=%s\n' "$SECONDS" > "$OUT/cell-${CELL}.cpp.time"
+SECONDS=0
+env G0_CELL="$CELL" G0_REPS=5 "$SCRATCH/g0_sounio" > "$SIO_OUT"
+printf 'elapsed_seconds=%s\n' "$SECONDS" > "$OUT/cell-${CELL}.sio.time"
 "$SCRATCH/g0_cpp" --compare "$SIO_OUT" "$CPP_OUT" > "$OUT/cell-${CELL}.agreement"
 sha256sum "$CPP_OUT" "$SIO_OUT" "$OUT/cell-${CELL}.agreement" > "$OUT/SHA256SUMS.txt"
 

@@ -53,8 +53,12 @@ fi
 
 CPP_OUT="$OUT/cell-${SLURM_ARRAY_TASK_ID}.cpp.tsv"
 SIO_OUT="$OUT/cell-${SLURM_ARRAY_TASK_ID}.sio.tsv"
-/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_cpp" > "$CPP_OUT" 2> "$OUT/cell-${SLURM_ARRAY_TASK_ID}.cpp.time"
-/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_sounio" > "$SIO_OUT" 2> "$OUT/cell-${SLURM_ARRAY_TASK_ID}.sio.time"
+SECONDS=0
+env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_cpp" > "$CPP_OUT"
+printf 'elapsed_seconds=%s\n' "$SECONDS" > "$OUT/cell-${SLURM_ARRAY_TASK_ID}.cpp.time"
+SECONDS=0
+env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_sounio" > "$SIO_OUT"
+printf 'elapsed_seconds=%s\n' "$SECONDS" > "$OUT/cell-${SLURM_ARRAY_TASK_ID}.sio.time"
 "$SCRATCH/g0_cpp" --compare "$SIO_OUT" "$CPP_OUT" > "$OUT/cell-${SLURM_ARRAY_TASK_ID}.agreement"
 sha256sum "$CPP_OUT" "$SIO_OUT" "$OUT/cell-${SLURM_ARRAY_TASK_ID}.agreement" > "$OUT/SHA256SUMS.txt"
 
