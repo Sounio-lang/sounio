@@ -1,0 +1,194 @@
+// experiments/n28/n28_grid_run5.sio — N-28 grid lambda_y x rho_e, ported to Sounio (run 5).
+// Twin: experiments/n28/n28_grid_run5_twin.cpp (C++23). Receipt = agreement of both (diversity rule).
+//
+// PREDICTION (written 2026-12-08, before the first run of this file), with the model behind it.
+//  Model: true x, y ~ N(0,1) independent (true association 0). Errors (e_x, e_y) bivariate normal,
+//    Var e_x = (1-lx)/lx, Var e_y = (1-ly)/ly, Corr = rho. X = x + e_x, Y = y + e_y. Each subject
+//    carries an ESTIMATED error covariance from K = 100 replicate draws, divisor K-1 (run-4 lesson).
+//    lx = 0.67, N = 80, R = 2000, PRNG = stdlib xoshiro256** (fixed, b82e083b8), seed 202612085.
+//  P1 r_naive = rho*sqrt((1-lx)(1-ly)) within 3 MC SE in all 9 cells:
+//       ly .35: 0.046 0.093 0.185 | ly .50: 0.041 0.081 0.162 | ly .70: 0.031 0.063 0.126
+//  P2 slope EIV-ind / slope naive in [1.35, 1.65] in all 9 cells (correction AMPLIFIES the spurious slope).
+//  P3 slope EIV-dep within 3 MC SE of the run-4 ratio term only (the +Cov_e/K term is gone with K-1;
+//     the model says the ratio term does not depend on K, and run 4 measured it only at K = 25):
+//       pred = -2*Cov_e*(1+vx)/(N-1), Cov_e = rho*sqrt(vx*vy)
+//       ly .35: -0.00361 -0.00723 -0.01446 | ly .50: -0.00265 -0.00530 -0.01061 | ly .70: -0.00174 -0.00347 -0.00694
+//  P4 naive false-positive rate at alpha .05 rises with r_pred, ~0.07 at the smallest cell to ~0.37 at the largest.
+//  P5 TWIN: every CELL line printed here equals the twin's CELL line, integer for integer (same PRNG,
+//     same Box-Muller, same series ln/cos/sqrt, same operation order, no FMA). Any difference is an anomaly.
+// Status: in Sounio. Evaluation of P1-P4 is done from the printed integers (value * 1e9, truncated).
+
+use random::xoshiro::{xoshiro_seed, standard_normal}
+
+fn n28_sqrt(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    var i = 0
+    while i < 20 { y = 0.5 * (y + x / y); i = i + 1 }
+    y
+}
+
+fn n28_ln(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 - 1.0e30 }
+    if x == 1.0 { return 0.0 }
+    var m = x
+    var e_val = 0
+    while m >= 2.0 { m = m / 2.0; e_val = e_val + 1 }
+    while m < 0.5 { m = m * 2.0; e_val = e_val - 1 }
+    let t = (m - 1.0) / (m + 1.0)
+    let t2 = t * t
+    var sum = t
+    var term = t
+    var k = 1
+    while k < 30 { term = term * t2; sum = sum + term / (2 * k + 1) as f64; k = k + 1 }
+    2.0 * sum + (e_val as f64) * 0.6931471805599453
+}
+
+fn n28_scaled(v: f64) -> i64 {
+    (v * 1000000000.0) as i64
+}
+
+fn n28_mcse(s: f64, s2: f64, rf: f64) -> f64 with Mut, Div, Panic {
+    let m = s / rf
+    n28_sqrt((s2 / rf - m * m) / rf)
+}
+
+fn main() with IO, Mut, Div, Panic, Prob {
+    let R = 2000
+    let N = 80
+    let K = 100
+    let lx = 0.67
+    let rf = R as f64
+    let nf = N as f64
+    let kf = K as f64
+    let kd = (K - 1) as f64
+    let zcrit = 1.959964
+    var rng = xoshiro_seed(202612085)
+    var X: [f64; 80] = [0.0; 80]
+    var Y: [f64; 80] = [0.0; 80]
+    var cx: [f64; 80] = [0.0; 80]
+    var cxy: [f64; 80] = [0.0; 80]
+    var li = 0
+    while li < 3 {
+        var ly = 0.35
+        if li == 1 { ly = 0.50 }
+        if li == 2 { ly = 0.70 }
+        var ri = 0
+        while ri < 3 {
+            var rho = 0.1
+            if ri == 1 { rho = 0.2 }
+            if ri == 2 { rho = 0.4 }
+            let vx = (1.0 - lx) / lx
+            let vy = (1.0 - ly) / ly
+            let sx = n28_sqrt(vx)
+            let sy = n28_sqrt(vy)
+            let sq = n28_sqrt(1.0 - rho * rho)
+            var sr = 0.0
+            var sr2 = 0.0
+            var s0 = 0.0
+            var s02 = 0.0
+            var s1 = 0.0
+            var s12 = 0.0
+            var s2 = 0.0
+            var s22 = 0.0
+            var rej = 0
+            var rep = 0
+            while rep < R {
+                var i = 0
+                while i < N {
+                    let x = standard_normal(&!rng)
+                    let y = standard_normal(&!rng)
+                    let z1 = standard_normal(&!rng)
+                    let z2 = rho * z1 + sq * standard_normal(&!rng)
+                    X[i] = x + sx * z1
+                    Y[i] = y + sy * z2
+                    var a1 = 0.0
+                    var a2 = 0.0
+                    var b1 = 0.0
+                    var ab = 0.0
+                    var k = 0
+                    while k < K {
+                        let u1 = standard_normal(&!rng)
+                        let u2 = rho * u1 + sq * standard_normal(&!rng)
+                        let ex = sx * u1
+                        let ey = sy * u2
+                        a1 = a1 + ex
+                        a2 = a2 + ex * ex
+                        b1 = b1 + ey
+                        ab = ab + ex * ey
+                        k = k + 1
+                    }
+                    let m1 = a1 / kf
+                    let n1 = b1 / kf
+                    cx[i] = (a2 - kf * m1 * m1) / kd
+                    cxy[i] = (ab - kf * m1 * n1) / kd
+                    i = i + 1
+                }
+                var mx = 0.0
+                var my = 0.0
+                i = 0
+                while i < N { mx = mx + X[i]; my = my + Y[i]; i = i + 1 }
+                mx = mx / nf
+                my = my / nf
+                var vX = 0.0
+                var vY = 0.0
+                var c = 0.0
+                var mvx = 0.0
+                var mcv = 0.0
+                i = 0
+                while i < N {
+                    let dx = X[i] - mx
+                    let dy = Y[i] - my
+                    vX = vX + dx * dx
+                    vY = vY + dy * dy
+                    c = c + dx * dy
+                    mvx = mvx + cx[i]
+                    mcv = mcv + cxy[i]
+                    i = i + 1
+                }
+                vX = vX / (nf - 1.0)
+                vY = vY / (nf - 1.0)
+                c = c / (nf - 1.0)
+                mvx = mvx / nf
+                mcv = mcv / nf
+                let r = c / n28_sqrt(vX * vY)
+                let b0 = c / vX
+                let b1v = c / (vX - mvx)
+                let b2v = (c - mcv) / (vX - mvx)
+                var at = 0.5 * n28_ln((1.0 + r) / (1.0 - r))
+                if at < 0.0 { at = 0.0 - at }
+                if at * n28_sqrt(nf - 3.0) > zcrit { rej = rej + 1 }
+                sr = sr + r
+                sr2 = sr2 + r * r
+                s0 = s0 + b0
+                s02 = s02 + b0 * b0
+                s1 = s1 + b1v
+                s12 = s12 + b1v * b1v
+                s2 = s2 + b2v
+                s22 = s22 + b2v * b2v
+                rep = rep + 1
+            }
+            print("CELL ")
+            print(li)
+            print(" ")
+            print(ri)
+            print(" r ")
+            print(n28_scaled(sr / rf))
+            print(" r_se ")
+            print(n28_scaled(n28_mcse(sr, sr2, rf)))
+            print(" naive ")
+            print(n28_scaled(s0 / rf))
+            print(" eivind ")
+            print(n28_scaled(s1 / rf))
+            print(" eivdep ")
+            print(n28_scaled(s2 / rf))
+            print(" eivdep_se ")
+            print(n28_scaled(n28_mcse(s2, s22, rf)))
+            print(" rej ")
+            println(rej)
+            ri = ri + 1
+        }
+        li = li + 1
+    }
+    println("N28_RUN5_DONE")
+}
