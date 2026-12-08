@@ -33,6 +33,11 @@ download_file() {
     return 1
   fi
 
+  if test -f "$target" && test "$(stat -c '%s' "$target")" = "$remote_size"; then
+    printf '%s\t%s\t%s\n' "$rel" "$remote_size" "$url" >> "$SIZES.tmp"
+    return 0
+  fi
+
   curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
     --output "$target.part" "$url"
   actual_size=$(stat -c '%s' "$target.part")
@@ -59,7 +64,7 @@ done
 mv "$SIZES.tmp" "$SIZES"
 
 test "$(wc -l < "$SIZES")" -eq 157
-test "$(find "$DEST" -type f \( -name '*.nii' -o -name '*.json' -o -name '*.tsv' -o -name 'README' \) | wc -l)" -eq 157
+test "$(find "$DEST" -type f \( -name '*.nii' -o -name '*.json' -o -name '*.tsv' -o -name 'README' \) ! -name 'S3-SIZES.tsv' ! -name 'SHA256SUMS' | wc -l)" -eq 157
 
 for subject in sub-002 sub-003 sub-004 sub-005; do
   for run in 01 02 03 04 05 06; do
@@ -93,7 +98,7 @@ fi
 
 (
   cd "$DEST"
-  find . -type f \( -name '*.nii' -o -name '*.json' -o -name '*.tsv' -o -name 'README' \) -print0 \
+  find . -type f \( -name '*.nii' -o -name '*.json' -o -name '*.tsv' -o -name 'README' \) ! -name 'S3-SIZES.tsv' ! -name 'SHA256SUMS' -print0 \
     | sort -z | xargs -0 sha256sum
 ) > "$SUMS"
 
