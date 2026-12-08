@@ -9,7 +9,7 @@ The heavier bootstrap theorems are audited by their own scripts on the lab clust
 -/
 import Bootstrap.SporosX1Comp
 import Sporos.LabelsSound
-import Sporos.ShadowLabels
+import Sporos.ShadowSub
 
 -- Sporos stage-1 checker (Root A decisions 31/34): accept direction from check_start.
 -- (`stage1_oracle_exists_target`, `stage1_final_target`, and `stage1_final_exit2_target`
@@ -52,3 +52,10 @@ import Sporos.ShadowLabels
 #print axioms Sporos.Shadow.disc_lineage
 #print axioms Sporos.Shadow.labels_sound_lineage
 #print axioms Sporos.Shadow.measured_sound_lineage
+
+-- N-21 step 6: the lineage is contained in the provenance, slot by slot, at every step.
+#print axioms Sporos.Shadow.execPrim_sub
+#print axioms Sporos.Shadow.step_sub
+#print axioms Sporos.Shadow.dsub_stepL
+#print axioms Sporos.Shadow.lineage_sub_provenance
+#print axioms Sporos.Shadow.lineage_sub_provenance_ds

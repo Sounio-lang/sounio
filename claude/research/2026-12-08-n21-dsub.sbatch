@@ -76,7 +76,7 @@ srun --exclusive -n1 --job-name=r-compile bash -c '
   cd "$d/formal"
   export LEAN_PATH="$d/formal"
   ok=1
-  for m in Core Step Check Safe SafeStep Labels Run LabelsSound LabelsSoundGen Shadow ShadowAlign ShadowLabels; do
+  for m in Core Step Check Safe SafeStep Labels Run LabelsSound LabelsSoundGen Shadow ShadowAlign ShadowLabels ShadowSub; do
     f="Sporos/$m.lean"
     if [ ! -f "$f" ]; then echo "$m ABSENT" >> "$OUT/status.tsv"; continue; fi
     if [ "$ok" = 0 ]; then echo "$m SKIP" >> "$OUT/status.tsv"; continue; fi
@@ -96,7 +96,7 @@ srun --exclusive -n1 --job-name=r-compile bash -c '
     fi
   fi
   if [ "$ok" = 1 ] && [ -f Bootstrap/AxiomReport.lean ]; then
-    { echo "import Sporos.ShadowLabels"; grep "^#print axioms Sporos\." Bootstrap/AxiomReport.lean; } > AxiomReportN21.lean
+    { echo "import Sporos.ShadowSub"; grep "^#print axioms Sporos\." Bootstrap/AxiomReport.lean; } > AxiomReportN21.lean
     want=$(grep -c "^#print axioms" AxiomReportN21.lean)
     "$LEAN_ROOT/bin/lean" AxiomReportN21.lean > "$OUT/lean-AxiomReport.log" 2>&1
     got=$(grep -cE "depends on axioms|does not depend on any axioms" "$OUT/lean-AxiomReport.log")
