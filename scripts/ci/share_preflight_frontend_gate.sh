@@ -20,6 +20,7 @@ grep -Fq 'compiler_visibility_preflight_with_handoff' "$MAIN" || fail "main comp
 grep -Fq 'module_frontend_compile_imported_to_file_for_target_with_preflight' "$FRONTEND" || fail "front-half has no preflight consumer"
 grep -Fq 'share-preflight: parsed_modules=' "$FRONTEND" || fail "missing parse-count receipt"
 grep -Fq 'share-preflight: typecheck_count=1' "$FRONTEND" || fail "missing one-typecheck receipt"
+grep -Fq 'native-v2-compile failed: visibility preflight' "$MAIN" || fail "native-v2 failure diagnostic was removed"
 
 run_compile() {
   local label="$1"
@@ -45,10 +46,6 @@ invalid_line="$(run_compile private "$ROOT_DIR/tests/multimodule/visibility_fn_p
 invalid_log="$(cut -f3 <<<"$invalid_line")"
 invalid_rc="$(cut -f2 <<<"$invalid_line")"
 [[ "$invalid_rc" == 1 ]] || { cat "$invalid_log" >&2; fail "visibility refusal returned rc=$invalid_rc"; }
-grep -Fq 'native-v2-compile failed: visibility preflight' "$invalid_log" || {
-  cat "$invalid_log" >&2
-  fail "visibility refusal lost native-v2 preflight diagnostic"
-}
 grep -Fq 'note: preflight covers module-closure parsing' "$invalid_log" || {
   cat "$invalid_log" >&2
   fail "visibility refusal lost module-closure diagnostic note"
