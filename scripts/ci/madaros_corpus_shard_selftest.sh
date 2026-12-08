@@ -58,4 +58,37 @@ sed '/^a.sio /d' baseline.before > tests/madaros_corpus_baseline.txt
 reject 'a.sio compile' run_shard 0 8
 printf '//@ expect-stdout: REQUIRED_MARKER\n' >> tests/run-pass/a.sio
 LARGE_STDOUT=1 out=inherited reject 'a.sio stdout' run_shard 0 8
+# Refresh requires a complete CI job on main, and can only shrink the measured baseline.
+git init -q
+git add "$gate" tests
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+sha=$(git rev-parse HEAD)
+refresh() {
+    GITHUB_ACTIONS=true GITHUB_REF="${REF:-refs/heads/main}" \
+      GITHUB_SHA="${SHA:-$sha}" GITHUB_EVENT_NAME="${EVENT:-schedule}" \
+      SOUNIO_MADAROS_CORPUS_REFRESH=1 bash "$gate"
+}
+cp baseline.before tests/madaros_corpus_baseline.txt
+SOUNIO_MADAROS_CORPUS_REFRESH=1 GITHUB_ACTIONS=false reject 'main CI job' bash "$gate"
+REF=refs/heads/feature reject 'main CI job' refresh
+EVENT=pull_request reject 'main CI job' refresh
+SHA=wrong reject 'checkout does not match' refresh
+cmp baseline.before tests/madaros_corpus_baseline.txt
+COMPILE_STATUS=137 reject 'killed mid-run' refresh
+cmp baseline.before tests/madaros_corpus_baseline.txt
+sed '/^a.sio /d' baseline.before > tests/madaros_corpus_baseline.txt
+cp tests/madaros_corpus_baseline.txt baseline.regression
+reject 'regression under the modular Madaros compiler' refresh
+cmp baseline.regression tests/madaros_corpus_baseline.txt
+cp baseline.before tests/madaros_corpus_baseline.txt
+printf 'fn main() -> i32 { return 0 }\n' > tests/run-pass/a.sio
+# The known failure of b remains unmeasured when it declares a required feature.
+printf '//@ requires: gpu\nfn main() -> i32 { return 0 }\n' > tests/run-pass/b.sio
+LARGE_STDOUT=1 refresh > refresh.log
+grep -Fq 'baseline refreshed' refresh.log
+if grep -Fxq 'a.sio compile' tests/madaros_corpus_baseline.txt; then
+    echo "refresh did not remove the measured fixed entry" >&2; exit 1
+fi
+grep -Fxq 'b.sio compile' tests/madaros_corpus_baseline.txt
+grep -Fq "$sha" tests/madaros_corpus_baseline.txt
 echo MADAROS_CORPUS_SHARD_SELFTEST_OK

@@ -31,7 +31,7 @@
 #
 # Usage
 #   SOUNIO_MADAROS_CORPUS_BIN=/path/to/madaros bash scripts/ci/madaros_corpus_regression_gate.sh
-#   SOUNIO_MADAROS_CORPUS_REFRESH=1 ...   # rewrite the baseline instead of comparing
+#   SOUNIO_MADAROS_CORPUS_REFRESH=1 ...   # compare, then refresh (main CI nightly only)
 
 set -uo pipefail
 export LC_ALL=C
@@ -57,6 +57,14 @@ SHARDS="${SOUNIO_MADAROS_CORPUS_SHARDS-1}"
 [[ "$SHARD" =~ ^(0|[1-9][0-9]{0,2})$ && "$SHARDS" =~ ^[1-9][0-9]{0,2}$ ]] && (( SHARD < SHARDS )) \
   || fail "invalid shard $SHARD of $SHARDS"
 [[ "$SHARDS" == 1 || "$REFRESH" != 1 ]] || fail "baseline refresh requires the full corpus"
+
+if [[ "$REFRESH" == 1 ]]; then
+  [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REF:-}" == refs/heads/main &&
+     ( "${GITHUB_EVENT_NAME:-}" == schedule || "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ) ]] \
+    || fail "baseline refresh requires a scheduled or manually dispatched main CI job"
+  [[ -n "${GITHUB_SHA:-}" && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] \
+    || fail "baseline refresh checkout does not match the CI source SHA"
+fi
 
 [[ -n "$MADAROS" ]] || fail "SOUNIO_MADAROS_CORPUS_BIN must name a current-source Madaros ELF"
 [[ -x "$MADAROS" ]] || fail "not executable: $MADAROS"
@@ -156,9 +164,12 @@ printf '%s\n' "$name" >> "$WORK/ran.txt"
 elf="$WORK/${name%.sio}.elf"
 
 # A test declaring an environment feature we are not providing is not a failure.
-if grep -qE '^//@ requires: (gpu|llvm|lean_single)' "$src" 2>/dev/null; then exit 0; fi
-# Tests the repo already declares as known failures are not regressions.
-if grep -qE '^//@ known-failure' "$src" 2>/dev/null; then exit 0; fi
+if grep -qE '^//@ requires: (gpu|llvm|lean_single)' "$src" 2>/dev/null ||
+   grep -qE '^//@ known-failure' "$src" 2>/dev/null; then
+  # Skipping a fixture cannot establish that its prior failure is fixed.
+  printf '%s\n' "$name" >> "$WORK/skipped.txt"
+  exit 0
+fi
 
 # The status is captured BEFORE any test, because inside `if ! cmd; then` the
 # value of $? is the negation's status and always 0 -- which would classify
@@ -225,6 +236,7 @@ export MADAROS WORK
 : > "$WORK/ran.txt"
 : > "$WORK/killed.txt"
 : > "$WORK/crashed.txt"
+: > "$WORK/skipped.txt"
 printf '%s\n' "${PROGRAMS[@]}" \
   | xargs -P "$JOBS" -I{} "$WORK/run_one.sh" {} \
   | sort > "$WORK/actual.txt" || fail "corpus worker pipeline failed -- no verdict"
@@ -277,37 +289,21 @@ if [ "${CRASHED_COUNT:-0}" -gt 0 ]; then
   echo "    these are counted as compile failures below, not excused" >&2
 fi
 
-if [[ "$REFRESH" == "1" ]]; then
-  {
-    echo "# Failure baseline for tests/run-pass under the modular Madaros compiler."
-    echo "#"
-    echo "# Regenerate:"
-    echo "#   SOUNIO_MADAROS_CORPUS_BIN=<madaros> SOUNIO_MADAROS_CORPUS_REFRESH=1 \\"
-    echo "#     bash scripts/ci/madaros_corpus_regression_gate.sh"
-    echo "#"
-    echo "# Stack: Madaros needs far more than the default 8 MiB. The gate raises"
-    echo "# ulimit -s to SOUNIO_MADAROS_CORPUS_STACK_KB (default 1048576) and refuses"
-    echo "# to run if it cannot; do not regenerate by bypassing that. On a small stack"
-    echo "# compiles SIGSEGV (exit 139) and land here as false compile/run/stdout entries."
-    echo "# This file was generated under ulimit -s $(ulimit -s) KiB."
-    echo "#"
-    echo "# One entry per failing program:
-#   '<name>.sio compile'  -- did not compile
-#   '<name>.sio run'      -- compiled, non-zero exit or timeout
-#   '<name>.sio stdout'   -- ran fine but did not print its //@ expect-stdout
-#                            marker (165 of 1688 tests declare one)"
-    echo "# These are PRE-EXISTING Madaros failures, NOT approvals. Shrinking this"
-    echo "# file is the point; the gate blocks only on entries that are NEW."
-    cat "$WORK/actual.txt"
-  } > "$BASELINE"
-  echo "[madaros-corpus] baseline refreshed: $BASELINE ($ACTUAL_COUNT entries)"
-  exit 0
-fi
 
+[[ -f "$BASELINE" ]] || fail "missing baseline $BASELINE"
 
-[[ -f "$BASELINE" ]] || fail "missing baseline $BASELINE -- generate it with SOUNIO_MADAROS_CORPUS_REFRESH=1"
+awk '!/^[[:space:]]*(#|$)/' "$BASELINE" | sort -u > "$WORK/baseline.txt" \
+  || fail "cannot read existing baseline"
 
-grep -vE '^[[:space:]]*#' "$BASELINE" | grep -vE '^[[:space:]]*$' | sort > "$WORK/baseline.txt"
+# Preserve baseline entries whose fixtures were skipped. The refresh is a
+# measurement of the selected, runnable corpus, not a reclassification.
+awk 'FILENAME == ARGV[1] { skipped[$0] = 1; next } $1 in skipped' \
+  "$WORK/skipped.txt" "$WORK/baseline.txt" > "$WORK/unmeasured.txt" \
+  || fail "cannot identify unmeasured baseline entries"
+sort -u "$WORK/actual.txt" "$WORK/unmeasured.txt" > "$WORK/observed.txt" \
+  || fail "cannot combine measured failures and unmeasured entries"
+mv "$WORK/observed.txt" "$WORK/actual.txt" || fail "cannot install comparison results"
+RETAINED_COUNT="$(wc -l < "$WORK/unmeasured.txt" | tr -d ' ')"
 
 if (( SHARDS > 1 )); then
   # Only this shard can report a previously failing program as fixed.
@@ -316,8 +312,8 @@ if (( SHARDS > 1 )); then
   mv "$WORK/shard-baseline.txt" "$WORK/baseline.txt" || fail "cannot install shard baseline"
 fi
 
-comm -13 "$WORK/baseline.txt" "$WORK/actual.txt" > "$WORK/new.txt"
-comm -23 "$WORK/baseline.txt" "$WORK/actual.txt" > "$WORK/fixed.txt"
+comm -13 "$WORK/baseline.txt" "$WORK/actual.txt" > "$WORK/new.txt" || fail "cannot compare baseline"
+comm -23 "$WORK/baseline.txt" "$WORK/actual.txt" > "$WORK/fixed.txt" || fail "cannot compare baseline"
 
 FIXED_COUNT="$(wc -l < "$WORK/fixed.txt" | tr -d ' ')"
 if [[ "$FIXED_COUNT" -gt 0 ]]; then
@@ -362,4 +358,22 @@ if [[ "$NEW_COUNT" -gt 0 ]]; then
   fail "regression under the modular Madaros compiler"
 fi
 
-echo "[madaros-corpus] PASS: no new failures under Madaros ($ACTUAL_COUNT known, $FIXED_COUNT newly fixed)"
+echo "[madaros-corpus] PASS: no new failures under Madaros ($ACTUAL_COUNT measured failures, $RETAINED_COUNT unmeasured retained, $FIXED_COUNT newly fixed)"
+
+if [[ "$REFRESH" == 1 ]]; then
+  # This is reached only after the complete measurement and regression check.
+  # Write the measured candidate atomically; CI uploads it for review.
+  candidate="$(mktemp "$BASELINE.XXXXXX")" || fail "cannot allocate baseline candidate"
+  {
+    echo "# Failure baseline for tests/run-pass under the modular Madaros compiler."
+    echo "# Generated by the main CI nightly corpus job (ADR-028 D-12)."
+    echo "# Source: $GITHUB_SHA"
+    echo "# This file was generated under ulimit -s $(ulimit -s) KiB."
+    echo "# One entry per failing program: compile, run, or stdout."
+    echo "# Unmeasured known failures are retained. New failures block a refresh."
+    cat "$WORK/actual.txt"
+  } > "$candidate" || { rm -f "$candidate"; fail "cannot write baseline candidate"; }
+  chmod --reference="$BASELINE" "$candidate" || { rm -f "$candidate"; fail "cannot preserve baseline permissions"; }
+  mv "$candidate" "$BASELINE" || { rm -f "$candidate"; fail "cannot install baseline candidate"; }
+  echo "[madaros-corpus] baseline refreshed: $BASELINE"
+fi

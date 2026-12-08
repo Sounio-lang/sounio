@@ -1,0 +1,1 @@
+- Restrict Madaros corpus baseline regeneration to complete main CI nightly runs. Keep new regressions blocking, preserve unmeasured existing failures, and upload the measured candidate for review.
