@@ -46,7 +46,8 @@ for subject in sub-001 sub-002 sub-003 sub-004 sub-005; do
     | awk -F '>' '/^Key>/{key=$2; sub(/<.*/, "", key)} /^Size>/{size=$2; sub(/<.*/, "", size); print key "\t" size}' \
     | while IFS=$'\t' read -r key size; do
         rel="${key#${PREFIX}/}"
-        printf '%s\t%s\t%s/%s\n' "$rel" "$size" "$BASE" "$key" >> "$SIZES.tmp"
+        encoded_key="${key//+/%2B}"
+        printf '%s\t%s\t%s/%s\n' "$rel" "$size" "$BASE" "$encoded_key" >> "$SIZES.tmp"
       done
 done
 
