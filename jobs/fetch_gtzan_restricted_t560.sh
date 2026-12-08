@@ -36,6 +36,7 @@ tar --warning=no-unknown-keyword --exclude='._*' --exclude='*/._*' --exclude='*.
 chmod 700 "$DEST"
 
 required="$DEST/GTZAN-REQUIRED.tsv"
+: > "$DEST/ANOMALIES.log"
 : > "$required.tmp"
 for events in $(find "$EVENT_ROOT" -type f -name '*_events.tsv' | sort); do
   awk -F '\t' 'NR > 1 {
@@ -79,14 +80,32 @@ fi
 
 while IFS=$'\t' read -r genre track; do
   wav="$DEST/$genre/$genre.$track.wav"
-  test -f "$wav"
-  rate=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate \
-    -of default=nw=1:nk=1 "$wav")
-  duration=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration \
-    -of default=nw=1:nk=1 "$wav")
-  test "$rate" = 22050
-  awk -v duration="$duration" 'BEGIN { exit !(duration >= 29.9 && duration <= 30.1) }'
-  ffmpeg -nostdin -v error -i "$wav" -f null -
+  if ! test -f "$wav"; then
+    printf 'missing-required\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
+  if ! rate=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate \
+    -of default=nw=1:nk=1 "$wav"); then
+    printf 'ffprobe-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
+  if ! duration=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration \
+    -of default=nw=1:nk=1 "$wav"); then
+    printf 'ffprobe-duration-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
+  if test "$rate" != 22050; then
+    printf 'sample-rate\t%s\t%s\n' "$wav" "$rate" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
+  if ! awk -v duration="$duration" 'BEGIN { exit !(duration >= 29.9 && duration <= 30.1) }'; then
+    printf 'duration\t%s\t%s\n' "$wav" "$duration" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
+  if ! ffmpeg -nostdin -v error -i "$wav" -f null -; then
+    printf 'decode-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
+    exit 1
+  fi
 done < "$required"
 
 (
