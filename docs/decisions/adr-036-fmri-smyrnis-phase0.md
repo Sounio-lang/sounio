@@ -101,17 +101,39 @@ The request to the group (trial-level RTs, denoised ROI time series with task we
 
 ### 6. Novelty (ledger, separate from building)
 
-Candidate for `claude/novelty/LEDGER.md`, status CANDIDATE:
+The first sentence of this section, "carrying the full per-subject estimation covariance … changes the group × neural interactions", did not survive. Five search rounds on 2026-12-08 narrowed it, and four simulation runs measured its mechanism. The ledger row is N-28 (`claude/novelty/2026-12-08-N-28-ledger-row.md`, project docs).
 
-> Nobody has shown that carrying the full per-subject estimation covariance of ex-Gaussian (μ, σ, τ), and the autocorrelation-corrected uncertainty of task-weighted connectivity, into brain–behaviour models of intra-subject variability in schizophrenia changes the group × neural interactions those models report.
+**What the rounds removed (rule 10: each kill applies only to the clause it refutes):**
 
-- **Classification if it survives:** a new result (scientific).
-- **Only-Sounio test:** the estimation itself is engineering: Stan can fit this model. The Sounio part is the refusal. A GzLM that receives a point estimate of σ where a `Knowledge` with a non-empty source set exists is refused at compile time. That uses epistemic types together with Lean-checked refusals (ADR-032, theorem (b)).
-- **Search before any claim:** five angles, by novelty rule 2. Starting candidates, not yet read:
-  - hierarchical Bayesian RT models (Rouder et al. 2005);
-  - the reliability paradox and generative models of individual differences (Haines et al. 2020).
+- **Propagating first-level uncertainty into the group model** is known: PEB carries the DCM posterior covariance (Zeidman et al. 2019). PEB does treat the behavioural regressors in its design matrix as exact, so the regressor side stays open.
+- **Differential reliability between groups biasing group × covariate interactions** is known: Chapman & Chapman; Muff & Keller 2015.
+- **Dependent measurement error between X and Y** producing spurious association, which an independent-error correction makes worse, is known: VanderWeele & Hernán; Shaw et al.
+- **Static provenance refusing a statistical procedure, with a Lean proof,** is known:
+  - Tacet (Abuah, arXiv 2608.27451): design-premise refusal of tests on counts;
+  - StatWhy / Belief Hoare Logic (CAV 2025): verification of declared assumptions.
 
-  The search does not block the stations (rule 9).
+**Surviving sentence (CANDIDATE, new combination):**
+
+> Nobody has shown a static check that derives, from measurement-uncertainty source sets carried from the instrument, that the errors of a regressor and of a response are dependent, and refuses an errors-in-variables estimator that assumes they are independent.
+
+The closest works, and what each lacks:
+- Tacet lacks measurement error, covariance and regression.
+- StatWhy lacks derivation from lineage.
+- VanderWeele–Hernán lacks a static derivation.
+
+**Only-Sounio test:** the check needs ADR-032 source sets with covariance, and Lean-checked refusals (theorem (b)). It passes, narrowly. Fitting the models (Stan, EIV) is engineering.
+
+**Mechanism, measured in Sounio** (Slurm 36234; `experiments/n28/` on `research/n28-grid-sio`). A `.sio` instrument and a C++23 twin produce bit-identical outputs. All the predictions below were registered before the run.
+- The spurious correlation follows r = ρ_e·√((1−λx)(1−λy)) in 9/9 cells.
+- An independent-error EIV correction amplifies the spurious slope by about 1/λx (1.51–1.54) in 9/9 cells.
+- A dependent-error correction removes the slope up to two finite-sample terms. Its covariance divisor must be K−1.
+
+**Size in this study (NOT ESTABLISHED):**
+- DCM B-parameter reliability is about 0.35–0.7 (Frässle et al. 2016).
+- With ρ_e ≤ 0.2, that gives r ≲ 0.06–0.10, below what n = 80 can detect.
+- The burden is to show that the check changes a real conclusion, here the reported PEB interactions. Until then the row demonstrates the mechanism only.
+
+**Building is unaffected (rule 9).** The check becomes an estimator contract on E230/E314. It reuses Tacet's design-premise checker and its Lean mechanisation as prior art. It also feeds S6 (EIV): S6 must refuse an independence-assuming correction when the regressor and response share trial sources.
 
 ## Consequences
 
@@ -124,7 +146,7 @@ Candidate for `claude/novelty/LEDGER.md`, status CANDIDATE:
 
 1. S0 and S-L1 on `main`.
 2. The Stan row, with pinned CmdStan version, in the claim-oracle inventory.
-3. The founder's review of the §6 sentence.
+3. The founder's review of the §6 surviving sentence (N-28, narrowed 2026-12-08).
 4. The data-use agreement's status recorded here.
 
 ## Grounded in
