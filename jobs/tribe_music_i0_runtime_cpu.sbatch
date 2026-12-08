@@ -51,4 +51,6 @@ RESULT="$RESULT_DIR/runtime.txt"
 sha256sum "$RESULT" > "$RESULT_DIR/SHA256SUMS"
 printf 'OBSERVED runtime_probe=%s sha256=%s\n' "$RESULT" "$(cut -d' ' -f1 "$RESULT_DIR/SHA256SUMS")"
 
+exit 0
+
 # --- I0_CA_BUNDLE_FOLLOWS ---
