@@ -78,33 +78,37 @@ if comm -12 "$DEST/GTZAN-TEST-UNIQUE.tsv" "$DEST/GTZAN-TRAINING-UNIQUE.tsv" | gr
   exit 1
 fi
 
+anomaly_count=0
 while IFS=$'\t' read -r genre track; do
   wav="$DEST/$genre/$genre.$track.wav"
   if ! test -f "$wav"; then
     printf 'missing-required\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
+    continue
   fi
   if ! rate=$(ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate \
     -of default=nw=1:nk=1 "$wav"); then
     printf 'ffprobe-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
+    continue
   fi
   if ! duration=$(ffprobe -v error -select_streams a:0 -show_entries stream=duration \
     -of default=nw=1:nk=1 "$wav"); then
     printf 'ffprobe-duration-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
+    continue
   fi
   if test "$rate" != 22050; then
     printf 'sample-rate\t%s\t%s\n' "$wav" "$rate" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
   fi
   if ! awk -v duration="$duration" 'BEGIN { exit !(duration >= 29.9 && duration <= 30.1) }'; then
     printf 'duration\t%s\t%s\n' "$wav" "$duration" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
   fi
-  if ! ffmpeg -nostdin -v error -i "$wav" -f null -; then
+  if ! ffmpeg -nostdin -v error -i "$wav" -f null - 2>> "$DEST/ANOMALIES.log"; then
     printf 'decode-failure\t%s\n' "$wav" >> "$DEST/ANOMALIES.log"
-    exit 1
+    anomaly_count=$((anomaly_count + 1))
   fi
 done < "$required"
 
@@ -113,6 +117,11 @@ done < "$required"
   find . -type f \( -name '*.wav' -o -name 'genres.tar.gz' \) -print0 \
     | sort -z | xargs -0 sha256sum
 ) > "$SUMS"
+
+if test "$anomaly_count" -ne 0; then
+  printf 'BLOCKED gtzan_anomalies=%s log=%s\n' "$anomaly_count" "$DEST/ANOMALIES.log"
+  exit 1
+fi
 
 printf 'ESTABLISHED gtzan_required=%s test_unique=%s training_unique=%s archive_bytes=%s sums=%s\n' \
   "$(wc -l < "$required")" "$test_unique" "$training_unique" "$remote_size" "$SUMS"
