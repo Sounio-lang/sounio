@@ -38,7 +38,10 @@ git checkout --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 printf 'G0_FULL_RECEIPT\tcommit=%s\tnode=%s\tpartition=%s\tqos=%s\tcell=%s\n' "$SOURCE_COMMIT" "${SLURMD_NODENAME:-unknown}" "${SLURM_JOB_PARTITION:-unknown}" "${SLURM_JOB_QOS:-unknown}" "$SLURM_ARRAY_TASK_ID" > "$OUT/job.receipt"
 
-g++ -std=c++23 -O2 -Wall -Wextra -pedantic research/tribe-music-g0/g0_twin.cpp -o "$SCRATCH/g0_cpp"
+CXX_BIN="${CXX_BIN:-$(command -v c++ || command -v clang++ || true)}"
+test -n "$CXX_BIN"
+printf 'compiler=%s\n' "$CXX_BIN" > "$OUT/compiler.receipt"
+"$CXX_BIN" -std=c++23 -O2 -Wall -Wextra -pedantic research/tribe-music-g0/g0_twin.cpp -o "$SCRATCH/g0_cpp"
 ./bin/souc check research/tribe-music-g0/g0_sounio.sio > "$OUT/sounio.check.log" 2>&1
 ./bin/souc compile research/tribe-music-g0/g0_sounio.sio -o "$SCRATCH/g0_sounio" > "$OUT/sounio.compile.log" 2>&1
 
