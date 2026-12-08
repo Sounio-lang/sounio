@@ -34466,10 +34466,14 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
                 // Check return type compatibility (allow integer-literal narrowing and
                 // fieldless-enum↔int coercion, matching let/var assignment).
                 if sig_id >= 0 {
@@ -34513,17 +34517,17 @@ impl Checker {
         }
     }
 
-    fn bind_fn_params(self, opt: Option<Box<ParamList> >) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_params(self, opt: Option<Box<ParamList> >, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(pl) => {
-                var c = self.bind_fn_param((*pl).head)
-                c.bind_fn_params((*pl).tail)
+                var c = self.bind_fn_param((*pl).head, param_index)
+                c.bind_fn_params((*pl).tail, param_index + 1)
             }
             None => self
         }
     }
 
-    fn bind_fn_param(self, p: Param) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_param(self, p: Param, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
         if p.is_self {
             type_env_bind_mut(&!c.env, p.name, c.current_impl_type, p.is_self_mut)
@@ -34538,10 +34542,17 @@ impl Checker {
             let pair = c.lower_type_expr(p.ty)
             c = pair.0
             let param_ty = pair.1
-            type_env_bind_mut(&!c.env, p.name, param_ty, false)
+            var bound_ty = param_ty
+            if param_ty.kind == TypeKind::TyKnowledge && param_index < 16 {
+                let param_src = c.ns_source_issued
+                c.ns_source_issued = param_src + 1
+                bound_ty.noise_set_id = ns_singleton(c.ns_table, param_src)
+                NS_BODY_PARAM_SET = ns_union(c.ns_table, NS_BODY_PARAM_SET, bound_ty.noise_set_id)
+            }
+            type_env_bind_mut(&!c.env, p.name, bound_ty, false)
             c = c.const_int_bind_unknown(p.name)
             // Track parameter for borrow checking (linear if struct is declared linear)
-            let lin = c.is_linear_type(param_ty)
+            let lin = c.is_linear_type(bound_ty)
             let tracked_param = c.borrows.track(p.name, lin)
             c.borrows = tracked_param.0
             if tracked_param.1 != 0 { c = c.report_error_at(p.span, tracked_param.1, 0, 0, 0) }
@@ -34602,10 +34613,14 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
                 if sig_id >= 0 {
                     let sig2 = fn_sig_table_get(c.fn_sigs, sig_id)
                     // Implicit-tail return: four-axis epistemic subsumption is
@@ -36696,7 +36711,16 @@ impl Checker {
                 }
                 None => {}
             }
+            let direct_named = match e.left {
+                Some(callee_expr) => (*callee_expr).kind == ExprKind::ExprIdent,
+                None => false
+            }
+            ns_call_args_push()
             c = c.check_call_args(e.args, effective_params, sig.param_count, e.span)
+            if direct_named {
+                checker_discharge_e230_call_obligations_inplace((&!c) as *mut Checker, e.span, sig.name, callee_ty.fn_sig_id)
+            }
+            ns_call_args_pop()
             // Verify callee's effects are subset of caller's effects
             c = c.check_callee_effects(e.span, sig.effects, sig.effect_count)
             // Release borrows taken for call arguments — the call has returned,
@@ -39196,6 +39220,7 @@ impl Checker {
                     c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
                 }
                 let arg_ty = pair.1
+                ns_call_args_record(idx, arg_ty.kind == TypeKind::TyKnowledge, arg_ty.noise_set_id, arg_ty.knight_set_id)
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError
