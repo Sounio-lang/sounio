@@ -1,0 +1,176 @@
+// Pure Sounio fixture binary for ProcessObservation (L8-1), no libc.
+// Reads argv[1] from /proc/self/cmdline via raw syscalls.
+
+let SYS_READ: i64 = 0
+let SYS_WRITE: i64 = 1
+let SYS_CLOSE: i64 = 3
+let SYS_NANOSLEEP: i64 = 35
+let SYS_GETPID: i64 = 39
+let SYS_FORK: i64 = 57
+let SYS_KILL: i64 = 62
+let SYS_MMAP: i64 = 9
+let SYS_MUNMAP: i64 = 11
+let SYS_EXIT_GROUP: i64 = 231
+let SYS_OPENAT: i64 = 257
+
+var FIX_CMDLINE: [u8; 4096] = [0; 4096]
+var FIX_OUT_A: [u8; 4096] = [0; 4096]
+var FIX_OUT_B: [u8; 4096] = [0; 4096]
+var FIX_MSG: [u8; 16] = [0; 16]
+var FIX_TS: [i64; 2] = [0; 2]
+
+fn read_arg1(len_out: &!i64) -> bool with IO, Mut {
+    let fd = syscall6(SYS_OPENAT, -100, "/proc/self/cmdline" as i64, 0, 0, 0, 0)
+    if fd < 0 { return false }
+    var total: i64 = 0
+    while total < 4096 {
+        let n = syscall6(SYS_READ, fd, &!FIX_CMDLINE, 4096, 0, 0, 0)
+        if n <= 0 { break }
+        total = n
+        break
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if total <= 0 { return false }
+
+    // Find first NUL (end of argv[0]), then shift argv[1] to front of FIX_CMDLINE
+    var i: i64 = 0
+    while i < total && FIX_CMDLINE[i as usize] != 0 {
+        i = i + 1
+    }
+    i = i + 1
+    if i >= total { return false }
+    var k: i64 = 0
+    while i + k < total && FIX_CMDLINE[(i + k) as usize] != 0 {
+        FIX_CMDLINE[k as usize] = FIX_CMDLINE[(i + k) as usize]
+        k = k + 1
+    }
+    (*len_out) = k
+    true
+}
+
+fn cmd_eq(n: i64, s: string) -> bool with Mut, Panic, Div {
+    if n != str_len(s) { return false }
+    var i: i64 = 0
+    while i < n {
+        if (FIX_CMDLINE[i as usize] as i64) != str_char_at(s, i) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn write_lit(fd: i64, s: string) with IO, Mut, Panic, Div {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n && i < 16 {
+        FIX_MSG[i as usize] = str_char_at(s, i) as u8
+        i = i + 1
+    }
+    syscall6(SYS_WRITE, fd, &!FIX_MSG, n, 0, 0, 0)
+}
+
+fn write_all_buf(fd: i64, is_a: bool, n: i64) with IO, Mut {
+    var off: i64 = 0
+    while off < n {
+        let w = if is_a {
+            syscall6(SYS_WRITE, fd, &!FIX_OUT_A, n - off, 0, 0, 0)
+        } else {
+            syscall6(SYS_WRITE, fd, &!FIX_OUT_B, n - off, 0, 0, 0)
+        }
+        if w <= 0 { return }
+        off = off + w
+    }
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    var arg_len: i64 = 0
+    if !read_arg1(&!arg_len) {
+        syscall6(SYS_EXIT_GROUP, 2, 0, 0, 0, 0, 0)
+        return 2
+    }
+
+    if cmd_eq(arg_len, "exit_0") { syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0); return 0 }
+    if cmd_eq(arg_len, "exit_3") { syscall6(SYS_EXIT_GROUP, 3, 0, 0, 0, 0, 0); return 3 }
+    if cmd_eq(arg_len, "exit_124") { syscall6(SYS_EXIT_GROUP, 124, 0, 0, 0, 0, 0); return 124 }
+    if cmd_eq(arg_len, "exit_127") { syscall6(SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0); return 127 }
+    if cmd_eq(arg_len, "exit_137") { syscall6(SYS_EXIT_GROUP, 137, 0, 0, 0, 0, 0); return 137 }
+
+    if cmd_eq(arg_len, "loop") {
+        var x: i64 = 1
+        while x > 0 {
+            x = (x * 48271) % 2147483647
+        }
+        return 0
+    }
+
+    if cmd_eq(arg_len, "sigsegv") {
+        let pid = syscall6(SYS_GETPID, 0, 0, 0, 0, 0, 0)
+        syscall6(SYS_KILL, pid, 11, 0, 0, 0, 0)
+        return 1
+    }
+
+    if cmd_eq(arg_len, "interleaved") {
+        write_lit(1, "OUT-1\n")
+        write_lit(2, "ERR-1\n")
+        write_lit(1, "OUT-2\n")
+        write_lit(2, "ERR-2\n")
+        write_lit(1, "OUT-3\n")
+        write_lit(2, "ERR-3\n")
+        syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+        return 0
+    }
+
+    if cmd_eq(arg_len, "flood") {
+        var i: i64 = 0
+        while i < 4096 {
+            FIX_OUT_A[i as usize] = 65
+            FIX_OUT_B[i as usize] = 66
+            i = i + 1
+        }
+        var round: i64 = 0
+        while round < 32 {
+            write_all_buf(1, true, 4096)
+            write_all_buf(2, false, 4096)
+            round = round + 1
+        }
+        syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+        return 0
+    }
+
+    if cmd_eq(arg_len, "orphan") {
+        write_lit(1, "leader-ok\n")
+        let cpid = syscall6(SYS_FORK, 0, 0, 0, 0, 0, 0)
+        if cpid == 0 {
+            FIX_TS[0] = 30
+            FIX_TS[1] = 0
+            syscall6(SYS_NANOSLEEP, &!FIX_TS, 0, 0, 0, 0, 0)
+            syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+            return 0
+        }
+        syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+        return 0
+    }
+
+    if cmd_eq(arg_len, "rss_touch") {
+        let addr = syscall6(SYS_MMAP, 0, 8388608, 3, 34, -1, 0)
+        if addr > 0 {
+            let zfd = syscall6(SYS_OPENAT, -100, "/dev/zero" as i64, 0, 0, 0, 0)
+            if zfd >= 0 {
+                var off: i64 = 0
+                while off < 8388608 {
+                    let n = syscall6(SYS_READ, zfd, addr + off, 8388608 - off, 0, 0, 0)
+                    if n <= 0 { break }
+                    off = off + n
+                }
+                syscall6(SYS_CLOSE, zfd, 0, 0, 0, 0, 0)
+            }
+            syscall6(SYS_MUNMAP, addr, 8388608, 0, 0, 0, 0)
+        }
+        syscall6(SYS_EXIT_GROUP, 0, 0, 0, 0, 0, 0)
+        return 0
+    }
+
+    syscall6(SYS_EXIT_GROUP, 64, 0, 0, 0, 0, 0)
+    64
+}
