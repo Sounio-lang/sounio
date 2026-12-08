@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.audit.madaros-global-store-barrier-2026-12-07.predictions-2
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.audit.madaros-global-store-barrier-2026-12-07.predictions-2
+-->
+
 # Frozen predictions 2: new-main classification
 
 Registered before merging `origin/main` and before any source or test change in

@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.audit.madaros-global-store-barrier-2026-12-07.predictions
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.audit.madaros-global-store-barrier-2026-12-07.predictions
+-->
+
 # Madaros global-store barrier false-handle predictions
 
 Prediction registered before the compiler patch, 2026-12-07.
