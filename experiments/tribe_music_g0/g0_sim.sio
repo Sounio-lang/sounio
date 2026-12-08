@@ -1,0 +1,1820 @@
+// experiments/tribe_music_g0/g0_sim.sio
+// Station G0: Synthetic gate for residual fingerprinting (TRIBE music demo)
+// Pure Sounio implementation using stdlib math::pure, collections::numeric_buffer,
+// linalg::dynamic_factorize (dynamic_cholesky), and io::sci_print.
+
+use math::pure::{exp}
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_close, numeric_buffer_set, numeric_buffer_at,
+    numeric_matrix,
+}
+use linalg::dynamic_factorize::{dynamic_cholesky}
+use io::sci_print::{print_f64_sci}
+
+// =============================================================================
+// Constants (64-bit unsigned bit patterns stored in i64)
+// =============================================================================
+
+fn c_sm64_gamma() -> i64 { -7046029254386353131 } // 0x9e3779b97f4a7c15
+fn c_sm64_mul1() -> i64 { -4658895280553007687 }  // 0xbf58476d1ce4e5b9
+fn c_sm64_mul2() -> i64 { -7723592293110705685 }  // 0x94d049bb133111eb
+fn c_domain_sep() -> i64 { 5129692687968126256 }  // 0x4730545249424530 ("G0TRIBE0")
+
+// Full-precision natural log (range reduction to [sqrt(0.5), sqrt(2)) +
+// degree-21 odd Horner artanh polynomial, truncation error < 6.2e-19).
+fn ln_exact(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return -1.0e30 }
+    if x == 1.0 { return 0.0 }
+    var m = x
+    var e_val: i64 = 0
+    while m >= 1.4142135623730951 {
+        m = m * 0.5
+        e_val = e_val + 1
+    }
+    while m < 0.7071067811865476 {
+        m = m * 2.0
+        e_val = e_val - 1
+    }
+    let t = (m - 1.0) / (m + 1.0)
+    let s = t * t
+    var p = 1.0 / 21.0
+    p = 1.0 / 19.0 + s * p
+    p = 1.0 / 17.0 + s * p
+    p = 1.0 / 15.0 + s * p
+    p = 1.0 / 13.0 + s * p
+    p = 1.0 / 11.0 + s * p
+    p = 1.0 / 9.0 + s * p
+    p = 1.0 / 7.0 + s * p
+    p = 1.0 / 5.0 + s * p
+    p = 1.0 / 3.0 + s * p
+    p = 1.0 + s * p
+    2.0 * t * p + (e_val as f64) * 0.69314718055994530942
+}
+
+fn lshr64(x: i64, n: i64) -> i64 {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    let raw = x >> n
+    let one: i64 = 1
+    let mask = wrapping_sub(one << (64 - n), 1)
+    raw & mask
+}
+
+fn rotl64(x: i64, k: i64) -> i64 {
+    (x << k) | lshr64(x, 64 - k)
+}
+
+fn splitmix64_mix(x_in: i64) -> i64 {
+    let x1 = wrapping_add(x_in, c_sm64_gamma())
+    let z1 = wrapping_mul(x1 ^ lshr64(x1, 30), c_sm64_mul1())
+    let z2 = wrapping_mul(z1 ^ lshr64(z1, 27), c_sm64_mul2())
+    z2 ^ lshr64(z2, 31)
+}
+
+fn seed_hash(cell_id: i64, rep_id: i64) -> i64 {
+    let h0 = splitmix64_mix(c_domain_sep() ^ wrapping_mul(cell_id, c_sm64_gamma()))
+    splitmix64_mix(h0 ^ rep_id)
+}
+
+// =============================================================================
+// Standard Blackman & Vigna (2021) xoshiro256** + Box-Muller N(0, 1)
+// =============================================================================
+
+struct Rng {
+    s0: i64,
+    s1: i64,
+    s2: i64,
+    s3: i64,
+    has_spare: i64,
+    spare: f64,
+}
+
+fn rng_init(seed: i64) -> Rng with Mut {
+    var st = seed
+    st = wrapping_add(st, c_sm64_gamma())
+    var z = wrapping_mul(st ^ lshr64(st, 30), c_sm64_mul1())
+    z = wrapping_mul(z ^ lshr64(z, 27), c_sm64_mul2())
+    let s0 = z ^ lshr64(z, 31)
+
+    st = wrapping_add(st, c_sm64_gamma())
+    z = wrapping_mul(st ^ lshr64(st, 30), c_sm64_mul1())
+    z = wrapping_mul(z ^ lshr64(z, 27), c_sm64_mul2())
+    let s1 = z ^ lshr64(z, 31)
+
+    st = wrapping_add(st, c_sm64_gamma())
+    z = wrapping_mul(st ^ lshr64(st, 30), c_sm64_mul1())
+    z = wrapping_mul(z ^ lshr64(z, 27), c_sm64_mul2())
+    let s2 = z ^ lshr64(z, 31)
+
+    st = wrapping_add(st, c_sm64_gamma())
+    z = wrapping_mul(st ^ lshr64(st, 30), c_sm64_mul1())
+    z = wrapping_mul(z ^ lshr64(z, 27), c_sm64_mul2())
+    let s3 = z ^ lshr64(z, 31)
+
+    Rng { s0: s0, s1: s1, s2: s2, s3: s3, has_spare: 0, spare: 0.0 }
+}
+
+fn rng_next_u64(rng: &!Rng) -> i64 with Mut {
+    let m5 = wrapping_mul(rng.s1, 5)
+    let r7 = (m5 << 7) | ((m5 >> 57) & 127)
+    let result = wrapping_mul(r7, 9)
+    let t = rng.s1 << 17
+    rng.s2 = rng.s2 ^ rng.s0
+    rng.s3 = rng.s3 ^ rng.s1
+    rng.s1 = rng.s1 ^ rng.s2
+    rng.s0 = rng.s0 ^ rng.s3
+    rng.s2 = rng.s2 ^ t
+    let s3v = rng.s3
+    rng.s3 = (s3v << 45) | ((s3v >> 19) & 35184372088831)
+    result
+}
+
+fn rng_uniform(rng: &!Rng) -> f64 with Mut {
+    let bits = rng_next_u64(rng)
+    let top53 = (bits >> 11) & 9007199254740991
+    (top53 as f64) * 1.1102230246251565e-16
+}
+
+fn rng_normal(rng: &!Rng) -> f64 with Mut, Div, Panic {
+    if rng.has_spare != 0 {
+        rng.has_spare = 0
+        return rng.spare
+    }
+    var u: f64 = 0.0
+    var v: f64 = 0.0
+    var s: f64 = 0.0
+    while s <= 0.0 || s >= 1.0 {
+        u = 2.0 * rng_uniform(rng) - 1.0
+        v = 2.0 * rng_uniform(rng) - 1.0
+        s = u * u + v * v
+    }
+    let mul = sqrt((0.0 - 2.0 * ln_exact(s)) / s)
+    rng.spare = v * mul
+    rng.has_spare = 1
+    u * mul
+}
+
+// =============================================================================
+// CLI Argument Helpers
+// =============================================================================
+
+fn arg_eq(p: string, s: string) -> bool with Mut, Div {
+    let np = str_len(p)
+    let ns = str_len(s)
+    if np != ns { return false }
+    var i: i64 = 0
+    while i < ns {
+        if str_char_at(p, i) != str_char_at(s, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_i64_arg(p: string) -> i64 with Mut, Div {
+    let n = str_len(p)
+    if n <= 0 || n > 12 { return -1 }
+    var i: i64 = 0
+    var v: i64 = 0
+    while i < n {
+        let b = str_char_at(p, i)
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i = i + 1
+    }
+    v
+}
+
+// =============================================================================
+// Grid Configuration
+// =============================================================================
+
+struct CellParams {
+    cell_id: i64,
+    p_parcels: i64,
+    r_tribe: f64,
+    a_i: f64,
+    r_ratio: f64,
+    rho: f64,
+}
+
+fn get_cell_params(cell_id: i64) -> CellParams {
+    // Cells 0..53: P = 100, ordered (irho, ir, ia, iR) so even/odd split is
+    // perfectly balanced across all 4 factors (27 even, 27 odd).
+    // Cell 54: P = 200 sensitivity check at central active cell
+    // (r = 0.3, a_i = 0.5, R = 1.0, rho = 0.3).
+    if cell_id == 54 {
+        return CellParams {
+            cell_id: 54, p_parcels: 200,
+            r_tribe: 0.3, a_i: 0.5, r_ratio: 1.0, rho: 0.3,
+        }
+    }
+    let irho = cell_id / 27
+    let rem1 = cell_id - irho * 27
+    let ir = rem1 / 9
+    let rem2 = rem1 - ir * 9
+    let ia = rem2 / 3
+    let i_r = rem2 - ia * 3
+
+    let r_val = if ir == 0 { 0.1 } else if ir == 1 { 0.3 } else { 0.5 }
+    let a_val = if ia == 0 { 0.0 } else if ia == 1 { 0.5 } else { 1.0 }
+    let ratio_val = if i_r == 0 { 0.5 } else if i_r == 1 { 1.0 } else { 2.0 }
+    let rho_val = if irho == 0 { 0.3 } else { 0.6 }
+
+    CellParams {
+        cell_id: cell_id, p_parcels: 100,
+        r_tribe: r_val, a_i: a_val, r_ratio: ratio_val, rho: rho_val,
+    }
+}
+
+// Network assignment: 7 equal contiguous parcel blocks.
+// First (P % 7) networks get (P / 7 + 1) parcels; remainder get (P / 7).
+fn parcel_network(p: i64, n_parcels: i64) -> i64 with Mut, Div {
+    let base = n_parcels / 7
+    let rem = n_parcels - base * 7
+    var start: i64 = 0
+    var k: i64 = 0
+    while k < 7 {
+        let sz = base + (if k < rem { 1 } else { 0 })
+        if p < start + sz { return k }
+        start = start + sz
+        k = k + 1
+    }
+    6
+}
+
+// =============================================================================
+// Canonical Double-Gamma HRF at 1 Hz (SPM parameters, L = 32 s)
+// =============================================================================
+
+fn pow_int_f64(x: f64, e: i64) -> f64 with Mut, Div {
+    var acc: f64 = 1.0
+    var i: i64 = 0
+    while i < e {
+        acc = acc * x
+        i = i + 1
+    }
+    acc
+}
+
+fn build_hrf(hrf: *mut f64) with Mut, Div, Panic {
+    // a1 = 6, b1 = 1 (Gamma(6) = 120)
+    // a2 = 16, b2 = 1 (Gamma(16) = 1307674368000), c = 6
+    write_f64(hrf, 0, 0.0)
+    var ss: f64 = 0.0
+    var t: i64 = 1
+    while t < 32 {
+        let tf = t as f64
+        let et = exp(0.0 - tf)
+        let g1 = pow_int_f64(tf, 5) * et / 120.0
+        let g2 = pow_int_f64(tf, 15) * et / 1307674368000.0
+        let v = g1 - g2 / 6.0
+        write_f64(hrf, t, v)
+        ss = ss + v * v
+        t = t + 1
+    }
+    let inv = 1.0 / sqrt(ss)
+    t = 0
+    while t < 32 {
+        write_f64(hrf, t, read_f64(hrf, t) * inv)
+        t = t + 1
+    }
+}
+
+// =============================================================================
+// Evoked Signal Generator (7-factor spatial pattern + parcel noise,
+// per-clip AR(1) convolved with double-gamma HRF at 1 Hz, z-scored per parcel)
+// =============================================================================
+
+fn gen_evoked_series(
+    rng: &!Rng,
+    n_parcels: i64,
+    hrf: *mut f64,
+    w_buf: *mut f64,     // P * 7 scratch
+    ar_buf: *mut f64,    // 47 scratch
+    f_clip: *mut f64,    // 7 * 15 scratch
+    u_clip: *mut f64,    // P * 15 scratch
+    out_buf: *mut f64,   // P * 900 output (parcel-major: p * 900 + run * 150 + tau)
+) with Mut, Div, Panic {
+    // 1. Fixed 7-factor spatial loading matrix W (P x 7), unit row norm
+    var p: i64 = 0
+    while p < n_parcels {
+        var row_ss: f64 = 0.0
+        var k: i64 = 0
+        while k < 7 {
+            let wv = rng_normal(rng)
+            write_f64(w_buf, p * 7 + k, wv)
+            row_ss = row_ss + wv * wv
+            k = k + 1
+        }
+        let inv_row = 1.0 / sqrt(row_ss)
+        k = 0
+        while k < 7 {
+            let idx = p * 7 + k
+            write_f64(w_buf, idx, read_f64(w_buf, idx) * inv_row)
+            k = k + 1
+        }
+        p = p + 1
+    }
+
+    // 2. Per run (0..5), per clip (0..9): smooth AR(1) (phi=0.5) * HRF
+    let phi_e: f64 = 0.5
+    let phi_e_scale = sqrt(1.0 - phi_e * phi_e)
+    var run: i64 = 0
+    while run < 6 {
+        var clip: i64 = 0
+        while clip < 10 {
+            // 7 latent factor clip series
+            var k: i64 = 0
+            while k < 7 {
+                write_f64(ar_buf, 0, rng_normal(rng))
+                var m: i64 = 1
+                while m < 47 {
+                    let prev = read_f64(ar_buf, m - 1)
+                    write_f64(ar_buf, m, phi_e * prev + phi_e_scale * rng_normal(rng))
+                    m = m + 1
+                }
+                var dt: i64 = 0
+                while dt < 15 {
+                    var conv: f64 = 0.0
+                    var l: i64 = 0
+                    while l < 32 {
+                        conv = conv + read_f64(hrf, l) * read_f64(ar_buf, 31 + dt - l)
+                        l = l + 1
+                    }
+                    write_f64(f_clip, k * 15 + dt, conv)
+                    dt = dt + 1
+                }
+                k = k + 1
+            }
+            // Parcel-specific smooth evoked noise
+            p = 0
+            while p < n_parcels {
+                write_f64(ar_buf, 0, rng_normal(rng))
+                var m: i64 = 1
+                while m < 47 {
+                    let prev = read_f64(ar_buf, m - 1)
+                    write_f64(ar_buf, m, phi_e * prev + phi_e_scale * rng_normal(rng))
+                    m = m + 1
+                }
+                var dt: i64 = 0
+                while dt < 15 {
+                    var conv: f64 = 0.0
+                    var l: i64 = 0
+                    while l < 32 {
+                        conv = conv + read_f64(hrf, l) * read_f64(ar_buf, 31 + dt - l)
+                        l = l + 1
+                    }
+                    write_f64(u_clip, p * 15 + dt, conv)
+                    dt = dt + 1
+                }
+                p = p + 1
+            }
+            // Combine: W * F + 0.5 * U
+            let t_off = run * 150 + clip * 15
+            p = 0
+            while p < n_parcels {
+                let obase = p * 900 + t_off
+                let wbase = p * 7
+                let ubase = p * 15
+                var dt: i64 = 0
+                while dt < 15 {
+                    var val: f64 = 0.0
+                    var kk: i64 = 0
+                    while kk < 7 {
+                        val = val + read_f64(w_buf, wbase + kk) * read_f64(f_clip, kk * 15 + dt)
+                        kk = kk + 1
+                    }
+                    val = val + 0.5 * read_f64(u_clip, ubase + dt)
+                    write_f64(out_buf, obase + dt, val)
+                    dt = dt + 1
+                }
+                p = p + 1
+            }
+            clip = clip + 1
+        }
+        run = run + 1
+    }
+
+    // 3. Z-score per parcel across all 900 unique (run, tau) time points
+    p = 0
+    while p < n_parcels {
+        let base = p * 900
+        var sum: f64 = 0.0
+        var t: i64 = 0
+        while t < 900 {
+            sum = sum + read_f64(out_buf, base + t)
+            t = t + 1
+        }
+        let mean = sum / 900.0
+        var ss: f64 = 0.0
+        t = 0
+        while t < 900 {
+            let d = read_f64(out_buf, base + t) - mean
+            write_f64(out_buf, base + t, d)
+            ss = ss + d * d
+            t = t + 1
+        }
+        let sd = sqrt(ss / 900.0)
+        let inv_sd = if sd > 1.0e-15 { 1.0 / sd } else { 0.0 }
+        t = 0
+        while t < 900 {
+            write_f64(out_buf, base + t, read_f64(out_buf, base + t) * inv_sd)
+            t = t + 1
+        }
+        p = p + 1
+    }
+}
+
+// =============================================================================
+// FC (Pearson -> Fisher z upper triangle) & Identifiability I_diff
+// =============================================================================
+
+// Compute upper-triangle Fisher-z FC vector from parcel-major time series
+// `ts` of shape (n_parcels x 1800). Writes `work_z` (normalized copy) and
+// `fc_out` of length M = n_parcels * (n_parcels - 1) / 2.
+fn compute_fc_half(
+    ts: *mut f64,
+    work_z: *mut f64,
+    fc_out: *mut f64,
+    n_parcels: i64,
+) with Mut, Div, Panic {
+    let t_len: i64 = 1800
+    var p: i64 = 0
+    while p < n_parcels {
+        let base = p * t_len
+        var sum: f64 = 0.0
+        var k: i64 = 0
+        while k < t_len {
+            sum = sum + read_f64(ts, base + k)
+            k = k + 1
+        }
+        let mean = sum / (t_len as f64)
+        var ss: f64 = 0.0
+        k = 0
+        while k < t_len {
+            let d = read_f64(ts, base + k) - mean
+            write_f64(work_z, base + k, d)
+            ss = ss + d * d
+            k = k + 1
+        }
+        let inv = if ss > 1.0e-30 { 1.0 / sqrt(ss) } else { 0.0 }
+        k = 0
+        while k < t_len {
+            write_f64(work_z, base + k, read_f64(work_z, base + k) * inv)
+            k = k + 1
+        }
+        p = p + 1
+    }
+
+    var edge: i64 = 0
+    p = 0
+    while p < n_parcels {
+        let bp = p * t_len
+        var q: i64 = p + 1
+        while q < n_parcels {
+            let bq = q * t_len
+            var dot: f64 = 0.0
+            var k: i64 = 0
+            while k < t_len {
+                dot = dot + read_f64(work_z, bp + k) * read_f64(work_z, bq + k)
+                k = k + 1
+            }
+            var rc = dot
+            if rc > 0.999999999999 { rc = 0.999999999999 }
+            if rc < -0.999999999999 { rc = -0.999999999999 }
+            let fz = 0.5 * ln_exact((1.0 + rc) / (1.0 - rc))
+            write_f64(fc_out, edge, fz)
+            edge = edge + 1
+            q = q + 1
+        }
+        p = p + 1
+    }
+}
+
+struct IdiffRes {
+    idiff: f64,
+    diag_mean: f64,
+    offdiag_mean: f64,
+}
+
+// Compute I_diff from 5xM fc_a and 5xM fc_b over edge indices in `edge_idx[0..n_edges-1]`
+// (if use_all != 0, iterates edge 0..m_edges-1 directly).
+fn compute_idiff_subset(
+    fc_a: *mut f64,
+    fc_b: *mut f64,
+    m_edges: i64,
+    edge_idx: *mut f64,
+    n_edges: i64,
+    use_all: i64,
+    za_buf: *mut f64,   // 5 * n_edges scratch
+    zb_buf: *mut f64,   // 5 * n_edges scratch
+) -> IdiffRes with Mut, Div, Panic {
+    // Normalize each subject's edge vector to zero mean, unit L2 norm
+    var s: i64 = 0
+    while s < 5 {
+        let fa_base = s * m_edges
+        let fb_base = s * m_edges
+        let za_base = s * n_edges
+        let zb_base = s * n_edges
+        var sa: f64 = 0.0
+        var sb: f64 = 0.0
+        var i: i64 = 0
+        while i < n_edges {
+            let e = if use_all != 0 { i } else { (read_f64(edge_idx, i)) as i64 }
+            let va = read_f64(fc_a, fa_base + e)
+            let vb = read_f64(fc_b, fb_base + e)
+            write_f64(za_buf, za_base + i, va)
+            write_f64(zb_buf, zb_base + i, vb)
+            sa = sa + va
+            sb = sb + vb
+            i = i + 1
+        }
+        let ma = sa / (n_edges as f64)
+        let mb = sb / (n_edges as f64)
+        var ssa: f64 = 0.0
+        var ssb: f64 = 0.0
+        i = 0
+        while i < n_edges {
+            let da = read_f64(za_buf, za_base + i) - ma
+            let db = read_f64(zb_buf, zb_base + i) - mb
+            write_f64(za_buf, za_base + i, da)
+            write_f64(zb_buf, zb_base + i, db)
+            ssa = ssa + da * da
+            ssb = ssb + db * db
+            i = i + 1
+        }
+        let inva = if ssa > 1.0e-30 { 1.0 / sqrt(ssa) } else { 0.0 }
+        let invb = if ssb > 1.0e-30 { 1.0 / sqrt(ssb) } else { 0.0 }
+        i = 0
+        while i < n_edges {
+            write_f64(za_buf, za_base + i, read_f64(za_buf, za_base + i) * inva)
+            write_f64(zb_buf, zb_base + i, read_f64(zb_buf, zb_base + i) * invb)
+            i = i + 1
+        }
+        s = s + 1
+    }
+
+    var diag_sum: f64 = 0.0
+    var off_sum: f64 = 0.0
+    s = 0
+    while s < 5 {
+        let za_base = s * n_edges
+        var sp: i64 = 0
+        while sp < 5 {
+            let zb_base = sp * n_edges
+            var dot: f64 = 0.0
+            var i: i64 = 0
+            while i < n_edges {
+                dot = dot + read_f64(za_buf, za_base + i) * read_f64(zb_buf, zb_base + i)
+                i = i + 1
+            }
+            if s == sp {
+                diag_sum = diag_sum + dot
+            } else {
+                off_sum = off_sum + dot
+            }
+            sp = sp + 1
+        }
+        s = s + 1
+    }
+    let dm = diag_sum / 5.0
+    let om = off_sum / 20.0
+    IdiffRes { idiff: dm - om, diag_mean: dm, offdiag_mean: om }
+}
+
+// Compute whole-brain + 7 per-network I_diff from fc_a (5xM) and fc_b (5xM).
+// Writes 8 f64 values into `out8` (index 0 = whole-brain, 1..7 = net 0..6)
+// and returns the whole-brain IdiffRes (with diag_mean and offdiag_mean).
+fn evaluate_fc_pair(
+    fc_a: *mut f64,
+    fc_b: *mut f64,
+    m_edges: i64,
+    net_edges: *mut f64,    // flat edge indices grouped by network
+    net_offsets: *mut f64,  // length 8: start offset for each network k=0..6, plus total
+    za_buf: *mut f64,
+    zb_buf: *mut f64,
+    out8: *mut f64,
+) -> IdiffRes with Mut, Div, Panic {
+    let wb = compute_idiff_subset(fc_a, fc_b, m_edges, net_edges, m_edges, 1, za_buf, zb_buf)
+    write_f64(out8, 0, wb.idiff)
+    var k: i64 = 0
+    while k < 7 {
+        let st = (read_f64(net_offsets, k)) as i64
+        let en = (read_f64(net_offsets, k + 1)) as i64
+        let cnt = en - st
+        // Copy network edge indices into a temp view? Just pass offset via loop helper
+        var sub_idx = heap_alloc(cnt * 8)
+        let sub_ptr = sub_idx as *mut f64
+        var j: i64 = 0
+        while j < cnt {
+            write_f64(sub_ptr, j, read_f64(net_edges, st + j))
+            j = j + 1
+        }
+        let nr = compute_idiff_subset(fc_a, fc_b, m_edges, sub_ptr, cnt, 0, za_buf, zb_buf)
+        write_f64(out8, 1 + k, nr.idiff)
+        heap_free(sub_idx)
+        k = k + 1
+    }
+    wb
+}
+
+// =============================================================================
+// Cross-Fitted OLS Residualization for one subject
+// =============================================================================
+// Given y_s (parcel-major: p * 3600 + t) and raw regressor reg_a (p * 1800 + t)
+// and reg_b (p * 1800 + t) for halves A and B:
+// 1. Z-score reg_a and reg_b per parcel.
+// 2. Fit beta_A on half A, beta_B on half B.
+// 3. Apply beta_B to half A -> res_a; apply beta_A to half B -> res_b.
+fn crossfit_residualize_subject(
+    y_subj: *mut f64,   // P * 3600
+    reg_a: *mut f64,    // P * 1800 (z-scored in place)
+    reg_b: *mut f64,    // P * 1800 (z-scored in place)
+    res_a: *mut f64,    // P * 1800 output
+    res_b: *mut f64,    // P * 1800 output
+    n_parcels: i64,
+) with Mut, Div, Panic {
+    let t_half: i64 = 1800
+    var p: i64 = 0
+    while p < n_parcels {
+        let yb_a = p * 3600
+        let yb_b = p * 3600 + 1800
+        let rb = p * 1800
+
+        // Z-score reg_a
+        var sxa: f64 = 0.0
+        var sxb: f64 = 0.0
+        var sya: f64 = 0.0
+        var syb: f64 = 0.0
+        var t: i64 = 0
+        while t < t_half {
+            sxa = sxa + read_f64(reg_a, rb + t)
+            sxb = sxb + read_f64(reg_b, rb + t)
+            sya = sya + read_f64(y_subj, yb_a + t)
+            syb = syb + read_f64(y_subj, yb_b + t)
+            t = t + 1
+        }
+        let mxa = sxa / 1800.0
+        let mxb = sxb / 1800.0
+        let mya = sya / 1800.0
+        let myb = syb / 1800.0
+
+        var ssxa: f64 = 0.0
+        var ssxb: f64 = 0.0
+        t = 0
+        while t < t_half {
+            let da = read_f64(reg_a, rb + t) - mxa
+            let db = read_f64(reg_b, rb + t) - mxb
+            write_f64(reg_a, rb + t, da)
+            write_f64(reg_b, rb + t, db)
+            ssxa = ssxa + da * da
+            ssxb = ssxb + db * db
+            t = t + 1
+        }
+        let inv_xa = if ssxa > 1.0e-30 { 1.0 / sqrt(ssxa / 1800.0) } else { 0.0 }
+        let inv_xb = if ssxb > 1.0e-30 { 1.0 / sqrt(ssxb / 1800.0) } else { 0.0 }
+
+        var num_a: f64 = 0.0
+        var den_a: f64 = 0.0
+        var num_b: f64 = 0.0
+        var den_b: f64 = 0.0
+        t = 0
+        while t < t_half {
+            let za = read_f64(reg_a, rb + t) * inv_xa
+            let zb = read_f64(reg_b, rb + t) * inv_xb
+            write_f64(reg_a, rb + t, za)
+            write_f64(reg_b, rb + t, zb)
+            num_a = num_a + (read_f64(y_subj, yb_a + t) - mya) * za
+            den_a = den_a + za * za
+            num_b = num_b + (read_f64(y_subj, yb_b + t) - myb) * zb
+            den_b = den_b + zb * zb
+            t = t + 1
+        }
+        let beta_a = if den_a > 1.0e-30 { num_a / den_a } else { 0.0 }
+        let beta_b = if den_b > 1.0e-30 { num_b / den_b } else { 0.0 }
+
+        // Cross-fit: apply beta_b to half A, beta_a to half B
+        t = 0
+        while t < t_half {
+            write_f64(res_a, rb + t, read_f64(y_subj, yb_a + t) - beta_b * read_f64(reg_a, rb + t))
+            write_f64(res_b, rb + t, read_f64(y_subj, yb_b + t) - beta_a * read_f64(reg_b, rb + t))
+            t = t + 1
+        }
+        p = p + 1
+    }
+}
+
+// =============================================================================
+// Run One Replicate
+// =============================================================================
+
+fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
+    let p_n = cp.p_parcels
+    let m_edges = p_n * (p_n - 1) / 2
+    let seed = seed_hash(cp.cell_id, rep_id)
+    var rng = rng_init(seed)
+
+    // Allocate workspace buffers
+    let hrf_raw = heap_alloc(32 * 8)
+    let hrf = hrf_raw as *mut f64
+    build_hrf(hrf)
+
+    let net_of_raw = heap_alloc(p_n * 8)
+    let net_of = net_of_raw as *mut f64
+    var p: i64 = 0
+    while p < p_n {
+        write_f64(net_of, p, parcel_network(p, p_n) as f64)
+        p = p + 1
+    }
+
+    // Build per-network edge index table
+    let net_edges_raw = heap_alloc(m_edges * 8)
+    let net_edges = net_edges_raw as *mut f64
+    let net_offsets_raw = heap_alloc(8 * 8)
+    let net_offsets = net_offsets_raw as *mut f64
+    var cur_off: i64 = 0
+    var nk: i64 = 0
+    while nk < 7 {
+        write_f64(net_offsets, nk, cur_off as f64)
+        var eidx: i64 = 0
+        p = 0
+        while p < p_n {
+            let np = (read_f64(net_of, p)) as i64
+            var q: i64 = p + 1
+            while q < p_n {
+                let nq = (read_f64(net_of, q)) as i64
+                if np == nk && nq == nk {
+                    write_f64(net_edges, cur_off, eidx as f64)
+                    cur_off = cur_off + 1
+                }
+                eidx = eidx + 1
+                q = q + 1
+            }
+            p = p + 1
+        }
+        nk = nk + 1
+    }
+    write_f64(net_offsets, 7, cur_off as f64)
+
+    // Evoked scratch buffers
+    let w_raw = heap_alloc(p_n * 7 * 8)
+    let w_buf = w_raw as *mut f64
+    let ar_raw = heap_alloc(47 * 8)
+    let ar_buf = ar_raw as *mut f64
+    let fclip_raw = heap_alloc(7 * 15 * 8)
+    let f_clip = fclip_raw as *mut f64
+    let uclip_raw = heap_alloc(p_n * 15 * 8)
+    let u_clip = uclip_raw as *mut f64
+
+    // Evoked series: e, n_evk, e_hat (each P * 900), i_s (5 * P * 900)
+    let e_raw = heap_alloc(p_n * 900 * 8)
+    let e_buf = e_raw as *mut f64
+    let n_raw = heap_alloc(p_n * 900 * 8)
+    let n_buf = n_raw as *mut f64
+    let ehat_raw = heap_alloc(p_n * 900 * 8)
+    let ehat_buf = ehat_raw as *mut f64
+    let is_raw = heap_alloc(5 * p_n * 900 * 8)
+    let is_buf = is_raw as *mut f64
+
+    gen_evoked_series(&!rng, p_n, hrf, w_buf, ar_buf, f_clip, u_clip, e_buf)
+    gen_evoked_series(&!rng, p_n, hrf, w_buf, ar_buf, f_clip, u_clip, n_buf)
+
+    let r_comp = sqrt(1.0 - cp.r_tribe * cp.r_tribe)
+    var idx: i64 = 0
+    while idx < p_n * 900 {
+        write_f64(ehat_buf, idx, cp.r_tribe * read_f64(e_buf, idx) + r_comp * read_f64(n_buf, idx))
+        idx = idx + 1
+    }
+
+    var s: i64 = 0
+    while s < 5 {
+        // Generate directly into subject s slice via temp buffer
+        gen_evoked_series(&!rng, p_n, hrf, w_buf, ar_buf, f_clip, u_clip, n_buf)
+        let s_off = s * p_n * 900
+        idx = 0
+        while idx < p_n * 900 {
+            write_f64(is_buf, s_off + idx, read_f64(n_buf, idx))
+            idx = idx + 1
+        }
+        s = s + 1
+    }
+
+    // Free evoked temp buffers no longer needed
+    heap_free(n_raw)
+    heap_free(ar_raw)
+    heap_free(fclip_raw)
+    heap_free(uclip_raw)
+
+    // Spatial covariance: Sigma_group (P x P)
+    let sg_raw = heap_alloc(p_n * p_n * 8)
+    let sg_buf = sg_raw as *mut f64
+    p = 0
+    while p < p_n {
+        let pk = (read_f64(net_of, p)) as i64
+        var k: i64 = 0
+        while k < 7 {
+            let g = rng_normal(&!rng)
+            let fv = if k == pk { 1.0 + 0.2 * g } else { 0.2 * g }
+            write_f64(w_buf, p * 7 + k, fv)
+            k = k + 1
+        }
+        p = p + 1
+    }
+    var tr_g: f64 = 0.0
+    p = 0
+    while p < p_n {
+        var q: i64 = 0
+        while q <= p {
+            var dot: f64 = 0.0
+            var k: i64 = 0
+            while k < 7 {
+                dot = dot + read_f64(w_buf, p * 7 + k) * read_f64(w_buf, q * 7 + k)
+                k = k + 1
+            }
+            if p == q {
+                dot = dot + 0.5
+                tr_g = tr_g + dot
+            }
+            write_f64(sg_buf, p * p_n + q, dot)
+            write_f64(sg_buf, q * p_n + p, dot)
+            q = q + 1
+        }
+        p = p + 1
+    }
+    let sc_g = (p_n as f64) / tr_g
+    idx = 0
+    while idx < p_n * p_n {
+        write_f64(sg_buf, idx, read_f64(sg_buf, idx) * sc_g)
+        idx = idx + 1
+    }
+
+    // Subject-specific Sigma_s and Cholesky L_s via stdlib dynamic_cholesky
+    let ls_raw = heap_alloc(5 * p_n * p_n * 8)
+    let ls_buf = ls_raw as *mut f64
+    let ind_raw = heap_alloc(p_n * p_n * 8)
+    let ind_buf = ind_raw as *mut f64
+
+    let max_b = p_n * p_n * 8 + 64
+    var chol_a = numeric_buffer_new(p_n * p_n, max_b)
+    var chol_fac = numeric_buffer_new(p_n * p_n, max_b)
+    var chol_work = numeric_buffer_new(p_n * p_n, max_b)
+    let chol_layout = numeric_matrix(p_n * p_n, p_n, p_n, p_n, 1, 0)
+
+    let w_ind: f64 = 0.3
+    let cov_scale = cp.r_ratio / (1.0 + w_ind)
+
+    s = 0
+    while s < 5 {
+        p = 0
+        while p < p_n {
+            var k: i64 = 0
+            while k < 7 {
+                write_f64(w_buf, p * 7 + k, rng_normal(&!rng))
+                k = k + 1
+            }
+            p = p + 1
+        }
+        var tr_s: f64 = 0.0
+        p = 0
+        while p < p_n {
+            var q: i64 = 0
+            while q <= p {
+                var dot: f64 = 0.0
+                var k: i64 = 0
+                while k < 7 {
+                    dot = dot + read_f64(w_buf, p * 7 + k) * read_f64(w_buf, q * 7 + k)
+                    k = k + 1
+                }
+                if p == q { tr_s = tr_s + dot }
+                write_f64(ind_buf, p * p_n + q, dot)
+                write_f64(ind_buf, q * p_n + p, dot)
+                q = q + 1
+            }
+            p = p + 1
+        }
+        let sc_ind = (p_n as f64) / tr_s
+        p = 0
+        while p < p_n {
+            var q: i64 = 0
+            while q < p_n {
+                let ii = p * p_n + q
+                let val = cov_scale * (read_f64(sg_buf, ii) + w_ind * sc_ind * read_f64(ind_buf, ii))
+                let _ = numeric_buffer_set(&!chol_a, ii, val)
+                q = q + 1
+            }
+            p = p + 1
+        }
+        let cres = dynamic_cholesky(&chol_a, &chol_layout, &!chol_fac, &!chol_work, 1.0e-12, 1.0e-12)
+        assert(cres.status == 0)
+        let fscale = sqrt(cres.scale)
+        let l_off = s * p_n * p_n
+        p = 0
+        while p < p_n {
+            var q: i64 = 0
+            while q < p_n {
+                let ii = p * p_n + q
+                let lv = if q <= p { numeric_buffer_at(&chol_fac, ii) * fscale } else { 0.0 }
+                write_f64(ls_buf, l_off + ii, lv)
+                q = q + 1
+            }
+            p = p + 1
+        }
+        s = s + 1
+    }
+
+    numeric_buffer_close(chol_a)
+    numeric_buffer_close(chol_fac)
+    numeric_buffer_close(chol_work)
+    heap_free(sg_raw)
+    heap_free(ind_raw)
+    heap_free(w_raw)
+
+    // Generate x_s (5 * P * 3600) and y_s (5 * P * 3600)
+    let xs_raw = heap_alloc(5 * p_n * 3600 * 8)
+    let xs_buf = xs_raw as *mut f64
+    let ys_raw = heap_alloc(5 * p_n * 3600 * 8)
+    let ys_buf = ys_raw as *mut f64
+    let zvec_raw = heap_alloc(p_n * 8)
+    let zvec = zvec_raw as *mut f64
+    let uvec_raw = heap_alloc(p_n * 8)
+    let uvec = uvec_raw as *mut f64
+
+    let rho_scale = sqrt(1.0 - cp.rho * cp.rho)
+    s = 0
+    while s < 5 {
+        let l_off = s * p_n * p_n
+        let x_soff = s * p_n * 3600
+        var run: i64 = 0
+        while run < 6 {
+            var rep: i64 = 0
+            while rep < 4 {
+                let t_base = run * 600 + rep * 150
+                var tau: i64 = 0
+                while tau < 150 {
+                    p = 0
+                    while p < p_n {
+                        write_f64(zvec, p, rng_normal(&!rng))
+                        p = p + 1
+                    }
+                    p = 0
+                    while p < p_n {
+                        let lrow = l_off + p * p_n
+                        var acc: f64 = 0.0
+                        var q: i64 = 0
+                        while q <= p {
+                            acc = acc + read_f64(ls_buf, lrow + q) * read_f64(zvec, q)
+                            q = q + 1
+                        }
+                        write_f64(uvec, p, acc)
+                        p = p + 1
+                    }
+                    let t_cur = t_base + tau
+                    if tau == 0 {
+                        p = 0
+                        while p < p_n {
+                            write_f64(xs_buf, x_soff + p * 3600 + t_cur, read_f64(uvec, p))
+                            p = p + 1
+                        }
+                    } else {
+                        p = 0
+                        while p < p_n {
+                            let pos = x_soff + p * 3600 + t_cur
+                            let prev = read_f64(xs_buf, pos - 1)
+                            write_f64(xs_buf, pos, cp.rho * prev + rho_scale * read_f64(uvec, p))
+                            p = p + 1
+                        }
+                    }
+                    tau = tau + 1
+                }
+                rep = rep + 1
+            }
+            run = run + 1
+        }
+        s = s + 1
+    }
+
+    heap_free(ls_raw)
+    heap_free(zvec_raw)
+    heap_free(uvec_raw)
+
+    // Assemble y_s = e + a_i * i_s + x_s + eps_s
+    let eps_sd = sqrt(0.25 * (1.0 + cp.a_i * cp.a_i + cp.r_ratio))
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        let i_soff = s * p_n * 900
+        p = 0
+        while p < p_n {
+            let p_toff = s_off + p * 3600
+            let p_eoff = p * 900
+            let p_ioff = i_soff + p * 900
+            var run: i64 = 0
+            while run < 6 {
+                var rep: i64 = 0
+                while rep < 4 {
+                    let t_base = p_toff + run * 600 + rep * 150
+                    let e_base = p_eoff + run * 150
+                    let i_base = p_ioff + run * 150
+                    var tau: i64 = 0
+                    while tau < 150 {
+                        let ev = read_f64(e_buf, e_base + tau)
+                        let iv = read_f64(is_buf, i_base + tau)
+                        let xv = read_f64(xs_buf, t_base + tau)
+                        let eps = eps_sd * rng_normal(&!rng)
+                        write_f64(ys_buf, t_base + tau, ev + cp.a_i * iv + xv + eps)
+                        tau = tau + 1
+                    }
+                    rep = rep + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        s = s + 1
+    }
+
+    // Free e_buf (no longer needed; e_hat and is_buf still needed)
+    heap_free(e_raw)
+
+    // =========================================================================
+    // Observable variance decomposition from y_s alone (for E_L correction)
+    // =========================================================================
+    let yc_raw = heap_alloc(5 * p_n * 3600 * 8)
+    let yc_buf = yc_raw as *mut f64
+    var v_tot_acc: f64 = 0.0
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        p = 0
+        while p < p_n {
+            let base = s_off + p * 3600
+            var sum: f64 = 0.0
+            var t: i64 = 0
+            while t < 3600 {
+                sum = sum + read_f64(ys_buf, base + t)
+                t = t + 1
+            }
+            let mu = sum / 3600.0
+            var ss: f64 = 0.0
+            t = 0
+            while t < 3600 {
+                let d = read_f64(ys_buf, base + t) - mu
+                write_f64(yc_buf, base + t, d)
+                ss = ss + d * d
+                t = t + 1
+            }
+            v_tot_acc = v_tot_acc + ss / 3600.0
+            p = p + 1
+        }
+        s = s + 1
+    }
+    let v_tot = v_tot_acc / ((5 * p_n) as f64)
+
+    // v_e: mean over p of (1/20) sum_{s != s'} Cov_t(y_s, y_s')
+    var v_e_acc: f64 = 0.0
+    p = 0
+    while p < p_n {
+        var cross_sum: f64 = 0.0
+        var t: i64 = 0
+        while t < 3600 {
+            var sum_s: f64 = 0.0
+            var sum_sq: f64 = 0.0
+            s = 0
+            while s < 5 {
+                let v = read_f64(yc_buf, s * p_n * 3600 + p * 3600 + t)
+                sum_s = sum_s + v
+                sum_sq = sum_sq + v * v
+                s = s + 1
+            }
+            cross_sum = cross_sum + (sum_s * sum_s - sum_sq)
+            t = t + 1
+        }
+        v_e_acc = v_e_acc + cross_sum / (20.0 * 3600.0)
+        p = p + 1
+    }
+    let v_e = v_e_acc / (p_n as f64)
+
+    // v_rep: mean over s, p of (1/12) sum_{r != r'} Cov_{run,tau}(y(r), y(r'))
+    var v_rep_acc: f64 = 0.0
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        p = 0
+        while p < p_n {
+            let p_off = s_off + p * 3600
+            var rep_cross: f64 = 0.0
+            var run: i64 = 0
+            while run < 6 {
+                let r_off = p_off + run * 600
+                var tau: i64 = 0
+                while tau < 150 {
+                    let v0 = read_f64(yc_buf, r_off + tau)
+                    let v1 = read_f64(yc_buf, r_off + 150 + tau)
+                    let v2 = read_f64(yc_buf, r_off + 300 + tau)
+                    let v3 = read_f64(yc_buf, r_off + 450 + tau)
+                    let sr = v0 + v1 + v2 + v3
+                    let sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3
+                    rep_cross = rep_cross + (sr * sr - sq)
+                    tau = tau + 1
+                }
+                run = run + 1
+            }
+            v_rep_acc = v_rep_acc + rep_cross / (12.0 * 900.0)
+            p = p + 1
+        }
+        s = s + 1
+    }
+    let v_rep = v_rep_acc / ((5 * p_n) as f64)
+    heap_free(yc_raw)
+
+    let v_i = if v_rep > v_e { v_rep - v_e } else { 0.0 }
+    let v_w = if v_tot > v_rep { v_tot - v_rep } else { 0.0 }
+    let v_tot_safe = if v_tot > 1.0e-12 { v_tot } else { 1.0e-12 }
+    let eta_w = v_w / v_tot_safe
+    let eta_i = v_i / v_tot_safe
+    let v_e_pos = if v_e > 1.0e-12 { v_e } else { 1.0e-12 }
+    let q_leak_num = v_w / 16.0 + v_i / 4.0
+    let q_leak = q_leak_num / (v_e_pos + q_leak_num)
+
+    // =========================================================================
+    // Allocate FC & Residual Buffers
+    // =========================================================================
+    let fc_a_raw = heap_alloc(5 * m_edges * 8)
+    let fc_a = fc_a_raw as *mut f64
+    let fc_b_raw = heap_alloc(5 * m_edges * 8)
+    let fc_b = fc_b_raw as *mut f64
+    let za_raw = heap_alloc(5 * m_edges * 8)
+    let za_buf = za_raw as *mut f64
+    let zb_raw = heap_alloc(5 * m_edges * 8)
+    let zb_buf = zb_raw as *mut f64
+
+    let workz_raw = heap_alloc(p_n * 1800 * 8)
+    let work_z = workz_raw as *mut f64
+    let rega_raw = heap_alloc(p_n * 1800 * 8)
+    let reg_a = rega_raw as *mut f64
+    let regb_raw = heap_alloc(p_n * 1800 * 8)
+    let reg_b = regb_raw as *mut f64
+    let resa_raw = heap_alloc(p_n * 1800 * 8)
+    let res_a = resa_raw as *mut f64
+    let resb_raw = heap_alloc(p_n * 1800 * 8)
+    let res_b = resb_raw as *mut f64
+
+    // Results arrays (8 values each: whole-brain + 7 networks)
+    let r_tintr_raw = heap_alloc(8 * 8)
+    let r_tintr = r_tintr_raw as *mut f64
+    let r_tidio_raw = heap_alloc(8 * 8)
+    let r_tidio = r_tidio_raw as *mut f64
+    let r_e0_raw = heap_alloc(8 * 8)
+    let r_e0 = r_e0_raw as *mut f64
+    let r_et_raw = heap_alloc(8 * 8)
+    let r_et = r_et_raw as *mut f64
+    let r_el_raw = heap_alloc(8 * 8)
+    let r_el = r_el_raw as *mut f64
+    let r_eo_raw = heap_alloc(8 * 8)
+    let r_eo = r_eo_raw as *mut f64
+    let r_null_raw = heap_alloc(8 * 8)
+    let r_null = r_null_raw as *mut f64
+
+    // 1. Ground truth 1: intrinsic (x_s alone)
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        p = 0
+        while p < p_n {
+            let src_a = s_off + p * 3600
+            let src_b = src_a + 1800
+            let dst = p * 1800
+            var t: i64 = 0
+            while t < 1800 {
+                write_f64(res_a, dst + t, read_f64(xs_buf, src_a + t))
+                write_f64(res_b, dst + t, read_f64(xs_buf, src_b + t))
+                t = t + 1
+            }
+            p = p + 1
+        }
+        // Compute FC into subject s slot
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let _wb_tintr = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_tintr)
+
+    // 2. Ground truth 2: intrinsic + idiosyncratic (x_s + a_i * i_s)
+    if cp.a_i == 0.0 {
+        var k: i64 = 0
+        while k < 8 {
+            write_f64(r_tidio, k, read_f64(r_tintr, k))
+            k = k + 1
+        }
+    } else {
+        s = 0
+        while s < 5 {
+            let x_soff = s * p_n * 3600
+            let i_soff = s * p_n * 900
+            p = 0
+            while p < p_n {
+                let dst = p * 1800
+                let x_poff = x_soff + p * 3600
+                let i_poff = i_soff + p * 900
+                var run: i64 = 0
+                while run < 3 {
+                    var rep: i64 = 0
+                    while rep < 4 {
+                        let tb = run * 600 + rep * 150
+                        let ia_off = i_poff + run * 150
+                        let ib_off = i_poff + (run + 3) * 150
+                        var tau: i64 = 0
+                        while tau < 150 {
+                            let xa = read_f64(xs_buf, x_poff + tb + tau)
+                            let xb = read_f64(xs_buf, x_poff + 1800 + tb + tau)
+                            write_f64(res_a, dst + tb + tau, xa + cp.a_i * read_f64(is_buf, ia_off + tau))
+                            write_f64(res_b, dst + tb + tau, xb + cp.a_i * read_f64(is_buf, ib_off + tau))
+                            tau = tau + 1
+                        }
+                        rep = rep + 1
+                    }
+                    run = run + 1
+                }
+                p = p + 1
+            }
+            let f_off = s * m_edges
+            compute_fc_half(res_a, work_z, za_buf, p_n)
+            var ei: i64 = 0
+            while ei < m_edges {
+                write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+                ei = ei + 1
+            }
+            compute_fc_half(res_b, work_z, zb_buf, p_n)
+            ei = 0
+            while ei < m_edges {
+                write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+                ei = ei + 1
+            }
+            s = s + 1
+        }
+        let _wb_tidio = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_tidio)
+    }
+
+    // Free x_s and i_s now (no longer needed!)
+    heap_free(xs_raw)
+    heap_free(is_raw)
+
+    // 3. Estimator E0: nothing removed (y_s directly)
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        p = 0
+        while p < p_n {
+            let src_a = s_off + p * 3600
+            let src_b = src_a + 1800
+            let dst = p * 1800
+            var t: i64 = 0
+            while t < 1800 {
+                write_f64(res_a, dst + t, read_f64(ys_buf, src_a + t))
+                write_f64(res_b, dst + t, read_f64(ys_buf, src_b + t))
+                t = t + 1
+            }
+            p = p + 1
+        }
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let _wb_e0 = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_e0)
+
+    // Scratch for single-subject y view (P * 3600)
+    let ysub_raw = heap_alloc(p_n * 3600 * 8)
+    let ysub = ysub_raw as *mut f64
+
+    // 4. Estimator E_T: synthetic TRIBE e_hat (identical across subjects & 4 reps)
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        idx = 0
+        while idx < p_n * 3600 {
+            write_f64(ysub, idx, read_f64(ys_buf, s_off + idx))
+            idx = idx + 1
+        }
+        p = 0
+        while p < p_n {
+            let dst = p * 1800
+            let e_poff = p * 900
+            var run: i64 = 0
+            while run < 3 {
+                var rep: i64 = 0
+                while rep < 4 {
+                    let tb = run * 600 + rep * 150
+                    let ea_off = e_poff + run * 150
+                    let eb_off = e_poff + (run + 3) * 150
+                    var tau: i64 = 0
+                    while tau < 150 {
+                        write_f64(reg_a, dst + tb + tau, read_f64(ehat_buf, ea_off + tau))
+                        write_f64(reg_b, dst + tb + tau, read_f64(ehat_buf, eb_off + tau))
+                        tau = tau + 1
+                    }
+                    rep = rep + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        crossfit_residualize_subject(ysub, reg_a, reg_b, res_a, res_b, p_n)
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let _wb_et = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_et)
+
+    // 5. Estimator N: null regressor (e_hat of run + 1 cyclically within same half)
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        idx = 0
+        while idx < p_n * 3600 {
+            write_f64(ysub, idx, read_f64(ys_buf, s_off + idx))
+            idx = idx + 1
+        }
+        p = 0
+        while p < p_n {
+            let dst = p * 1800
+            let e_poff = p * 900
+            var run: i64 = 0
+            while run < 3 {
+                let run_shift = if run == 2 { 0 } else { run + 1 }
+                var rep: i64 = 0
+                while rep < 4 {
+                    let tb = run * 600 + rep * 150
+                    let ea_off = e_poff + run_shift * 150
+                    let eb_off = e_poff + (run_shift + 3) * 150
+                    var tau: i64 = 0
+                    while tau < 150 {
+                        write_f64(reg_a, dst + tb + tau, read_f64(ehat_buf, ea_off + tau))
+                        write_f64(reg_b, dst + tb + tau, read_f64(ehat_buf, eb_off + tau))
+                        tau = tau + 1
+                    }
+                    rep = rep + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        crossfit_residualize_subject(ysub, reg_a, reg_b, res_a, res_b, p_n)
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let _wb_null = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_null)
+
+    heap_free(ehat_raw)
+
+    // Precompute per-subject 4-rep sum: rep_sum[s, p, run, tau] (5 * P * 900)
+    let rsum_raw = heap_alloc(5 * p_n * 900 * 8)
+    let rsum_buf = rsum_raw as *mut f64
+    let gsum_raw = heap_alloc(p_n * 900 * 8)
+    let gsum_buf = gsum_raw as *mut f64
+    idx = 0
+    while idx < p_n * 900 {
+        write_f64(gsum_buf, idx, 0.0)
+        idx = idx + 1
+    }
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        let rs_off = s * p_n * 900
+        p = 0
+        while p < p_n {
+            let p_toff = s_off + p * 3600
+            let p_roff = rs_off + p * 900
+            let p_goff = p * 900
+            var run: i64 = 0
+            while run < 6 {
+                let tb = p_toff + run * 600
+                let rb = p_roff + run * 150
+                let gb = p_goff + run * 150
+                var tau: i64 = 0
+                while tau < 150 {
+                    let sr = read_f64(ys_buf, tb + tau)
+                           + read_f64(ys_buf, tb + 150 + tau)
+                           + read_f64(ys_buf, tb + 300 + tau)
+                           + read_f64(ys_buf, tb + 450 + tau)
+                    write_f64(rsum_buf, rb + tau, sr)
+                    write_f64(gsum_buf, gb + tau, read_f64(gsum_buf, gb + tau) + sr)
+                    tau = tau + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        s = s + 1
+    }
+
+    // 6. Estimator E_L: mean over other 4 subjects of their 4-rep averages (16 samples)
+    // Also compute observable lag-1 autocorrelation rho_1 of R_{E_L}.
+    var rho1_acc: f64 = 0.0
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        let rs_off = s * p_n * 900
+        idx = 0
+        while idx < p_n * 3600 {
+            write_f64(ysub, idx, read_f64(ys_buf, s_off + idx))
+            idx = idx + 1
+        }
+        p = 0
+        while p < p_n {
+            let dst = p * 1800
+            let p_roff = rs_off + p * 900
+            let p_goff = p * 900
+            var run: i64 = 0
+            while run < 3 {
+                var rep: i64 = 0
+                while rep < 4 {
+                    let tb = run * 600 + rep * 150
+                    var tau: i64 = 0
+                    while tau < 150 {
+                        let ga = read_f64(gsum_buf, p_goff + run * 150 + tau)
+                        let sa_v = read_f64(rsum_buf, p_roff + run * 150 + tau)
+                        let gb = read_f64(gsum_buf, p_goff + (run + 3) * 150 + tau)
+                        let sb_v = read_f64(rsum_buf, p_roff + (run + 3) * 150 + tau)
+                        write_f64(reg_a, dst + tb + tau, (ga - sa_v) / 16.0)
+                        write_f64(reg_b, dst + tb + tau, (gb - sb_v) / 16.0)
+                        tau = tau + 1
+                    }
+                    rep = rep + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        crossfit_residualize_subject(ysub, reg_a, reg_b, res_a, res_b, p_n)
+
+        // Observable lag-1 autocorrelation of R_{E_L} within each 150s rep
+        p = 0
+        while p < p_n {
+            let base = p * 1800
+            var m_a: f64 = 0.0
+            var m_b: f64 = 0.0
+            var t: i64 = 0
+            while t < 1800 {
+                m_a = m_a + read_f64(res_a, base + t)
+                m_b = m_b + read_f64(res_b, base + t)
+                t = t + 1
+            }
+            m_a = m_a / 1800.0
+            m_b = m_b / 1800.0
+            var num: f64 = 0.0
+            var den: f64 = 0.0
+            var seg: i64 = 0
+            while seg < 12 {
+                let sb = base + seg * 150
+                var tau: i64 = 1
+                while tau < 150 {
+                    let a0 = read_f64(res_a, sb + tau - 1) - m_a
+                    let a1 = read_f64(res_a, sb + tau) - m_a
+                    let b0 = read_f64(res_b, sb + tau - 1) - m_b
+                    let b1 = read_f64(res_b, sb + tau) - m_b
+                    num = num + a0 * a1 + b0 * b1
+                    den = den + 0.5 * (a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1)
+                    tau = tau + 1
+                }
+                seg = seg + 1
+            }
+            if den > 1.0e-30 {
+                rho1_acc = rho1_acc + num / den
+            }
+            p = p + 1
+        }
+
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let wb_el = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_el)
+    let rho_1 = rho1_acc / ((5 * p_n) as f64)
+
+    // 7. Estimator E_O: for rep r, mean of subject's own other 3 reps
+    s = 0
+    while s < 5 {
+        let s_off = s * p_n * 3600
+        let rs_off = s * p_n * 900
+        idx = 0
+        while idx < p_n * 3600 {
+            write_f64(ysub, idx, read_f64(ys_buf, s_off + idx))
+            idx = idx + 1
+        }
+        p = 0
+        while p < p_n {
+            let dst = p * 1800
+            let p_roff = rs_off + p * 900
+            let p_yoff = p * 3600
+            var run: i64 = 0
+            while run < 3 {
+                var rep: i64 = 0
+                while rep < 4 {
+                    let tb = run * 600 + rep * 150
+                    var tau: i64 = 0
+                    while tau < 150 {
+                        let sa_tot = read_f64(rsum_buf, p_roff + run * 150 + tau)
+                        let ya_cur = read_f64(ysub, p_yoff + tb + tau)
+                        let sb_tot = read_f64(rsum_buf, p_roff + (run + 3) * 150 + tau)
+                        let yb_cur = read_f64(ysub, p_yoff + 1800 + tb + tau)
+                        write_f64(reg_a, dst + tb + tau, (sa_tot - ya_cur) / 3.0)
+                        write_f64(reg_b, dst + tb + tau, (sb_tot - yb_cur) / 3.0)
+                        tau = tau + 1
+                    }
+                    rep = rep + 1
+                }
+                run = run + 1
+            }
+            p = p + 1
+        }
+        crossfit_residualize_subject(ysub, reg_a, reg_b, res_a, res_b, p_n)
+        let f_off = s * m_edges
+        compute_fc_half(res_a, work_z, za_buf, p_n)
+        var ei: i64 = 0
+        while ei < m_edges {
+            write_f64(fc_a, f_off + ei, read_f64(za_buf, ei))
+            ei = ei + 1
+        }
+        compute_fc_half(res_b, work_z, zb_buf, p_n)
+        ei = 0
+        while ei < m_edges {
+            write_f64(fc_b, f_off + ei, read_f64(zb_buf, ei))
+            ei = ei + 1
+        }
+        s = s + 1
+    }
+    let _wb_eo = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_eo)
+
+    // =========================================================================
+    // Emit TSV Row (74 columns, 15 significant digits)
+    // =========================================================================
+    print(cp.cell_id)
+    print("\t")
+    print(rep_id)
+    print("\t")
+    print(cp.p_parcels)
+    print("\t")
+    print_f64_sci(cp.r_tribe, 15)
+    print("\t")
+    print_f64_sci(cp.a_i, 15)
+    print("\t")
+    print_f64_sci(cp.r_ratio, 15)
+    print("\t")
+    print_f64_sci(cp.rho, 15)
+    print("\t")
+    // Whole-brain I_diff (7 values)
+    print_f64_sci(read_f64(r_tintr, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_tidio, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_e0, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_et, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_el, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_eo, 0), 15)
+    print("\t")
+    print_f64_sci(read_f64(r_null, 0), 15)
+    print("\t")
+    // Observables for E_L correction (11 values)
+    print_f64_sci(wb_el.diag_mean, 15)
+    print("\t")
+    print_f64_sci(wb_el.offdiag_mean, 15)
+    print("\t")
+    print_f64_sci(v_tot, 15)
+    print("\t")
+    print_f64_sci(v_e, 15)
+    print("\t")
+    print_f64_sci(v_rep, 15)
+    print("\t")
+    print_f64_sci(v_i, 15)
+    print("\t")
+    print_f64_sci(v_w, 15)
+    print("\t")
+    print_f64_sci(eta_w, 15)
+    print("\t")
+    print_f64_sci(eta_i, 15)
+    print("\t")
+    print_f64_sci(q_leak, 15)
+    print("\t")
+    print_f64_sci(rho_1, 15)
+    // Per-network I_diff: 7 networks x 7 metrics (49 values)
+    var k: i64 = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_tintr, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_tidio, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_e0, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_et, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_el, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_eo, k), 15)
+        k = k + 1
+    }
+    k = 1
+    while k <= 7 {
+        print("\t")
+        print_f64_sci(read_f64(r_null, k), 15)
+        k = k + 1
+    }
+    println("")
+
+    // Free all remaining heap allocations
+    heap_free(hrf_raw)
+    heap_free(net_of_raw)
+    heap_free(net_edges_raw)
+    heap_free(net_offsets_raw)
+    heap_free(ys_raw)
+    heap_free(fc_a_raw)
+    heap_free(fc_b_raw)
+    heap_free(za_raw)
+    heap_free(zb_raw)
+    heap_free(workz_raw)
+    heap_free(rega_raw)
+    heap_free(regb_raw)
+    heap_free(resa_raw)
+    heap_free(resb_raw)
+    heap_free(r_tintr_raw)
+    heap_free(r_tidio_raw)
+    heap_free(r_e0_raw)
+    heap_free(r_et_raw)
+    heap_free(r_el_raw)
+    heap_free(r_eo_raw)
+    heap_free(r_null_raw)
+    heap_free(ysub_raw)
+    heap_free(rsum_raw)
+    heap_free(gsum_raw)
+}
+
+fn print_header() with IO, Mut, Div {
+    print("cell_id\trep_id\tP\tr\ta_i\tR\trho\t")
+    print("I_truth_intr\tI_truth_idio\tI_E0\tI_ET\tI_EL\tI_EO\tI_N\t")
+    print("D_EL\tO_EL\tv_tot\tv_e\tv_rep\tv_i\tv_w\teta_w\teta_i\tq_leak\trho_1")
+    var m: i64 = 0
+    while m < 7 {
+        var k: i64 = 0
+        while k < 7 {
+            if m == 0 { print("\tnet_tintr_") }
+            else if m == 1 { print("\tnet_tidio_") }
+            else if m == 2 { print("\tnet_E0_") }
+            else if m == 3 { print("\tnet_ET_") }
+            else if m == 4 { print("\tnet_EL_") }
+            else if m == 5 { print("\tnet_EO_") }
+            else { print("\tnet_N_") }
+            print(k)
+            k = k + 1
+        }
+        m = m + 1
+    }
+    println("")
+}
+
+fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
+    var cell_start: i64 = 0
+    var cell_end: i64 = 55
+    var rep_start: i64 = 0
+    var rep_end: i64 = 200
+    var no_header: i64 = 0
+
+    let argc = arg_count()
+    var ai: i64 = 0
+    while ai < argc {
+        let key = get_arg(ai)
+        if arg_eq(key, "--no-header") {
+            no_header = 1
+            ai = ai + 1
+        } else if ai + 1 < argc {
+            let val = get_arg(ai + 1)
+            let num = parse_i64_arg(val)
+            if num < 0 {
+                println("BAD_ARG")
+                return 1
+            }
+            if arg_eq(key, "--cell") {
+                cell_start = num
+                cell_end = num + 1
+            } else if arg_eq(key, "--cell-start") {
+                cell_start = num
+            } else if arg_eq(key, "--cell-end") {
+                cell_end = num
+            } else if arg_eq(key, "--rep-start") {
+                rep_start = num
+            } else if arg_eq(key, "--rep-end") {
+                rep_end = num
+            } else if arg_eq(key, "--reps") {
+                rep_start = 0
+                rep_end = num
+            } else {
+                println("UNKNOWN_ARG")
+                return 1
+            }
+            ai = ai + 2
+        } else {
+            println("BAD_ARG")
+            return 1
+        }
+    }
+
+    if cell_start < 0 || cell_end > 55 || cell_start > cell_end || rep_start < 0 || rep_end < rep_start {
+        println("INVALID_RANGE")
+        return 1
+    }
+
+    if no_header == 0 {
+        print_header()
+    }
+
+    var cid = cell_start
+    while cid < cell_end {
+        let cp = get_cell_params(cid)
+        var rid = rep_start
+        while rid < rep_end {
+            run_replicate(cp, rid)
+            rid = rid + 1
+        }
+        cid = cid + 1
+    }
+    0
+}
