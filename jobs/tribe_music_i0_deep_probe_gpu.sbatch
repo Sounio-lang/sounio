@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-set -euo pipefail
-# I0 deep audit; I-P3 remains unchanged: cpu-hpc nodes have no container runtime.
-# This audit intentionally requests no GRES to avoid colliding with live GPU leases.
-
 #SBATCH --job-name=tribe-i0-deep-gpu
 #SBATCH --partition=gpu-orangefs
 #SBATCH --qos=gpuorangefs
@@ -11,6 +7,10 @@ set -euo pipefail
 #SBATCH --time=00:10:00
 #SBATCH --output=/orangefs/training/claude/tribe-music/receipts/runtime/deep/slurm-%x-%j.out
 #SBATCH --error=/orangefs/training/claude/tribe-music/receipts/runtime/deep/slurm-%x-%j.err
+
+set -euo pipefail
+# I0 deep audit; I-P3 remains unchanged: cpu-hpc nodes have no container runtime.
+# This audit intentionally requests no GRES to avoid colliding with live GPU leases.
 
 set +e
 RESULT_ROOT=/orangefs/training/claude/tribe-music/receipts/runtime/deep
