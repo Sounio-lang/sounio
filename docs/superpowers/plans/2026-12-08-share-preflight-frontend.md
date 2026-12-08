@@ -4,7 +4,7 @@
 
 **Goal:** Make one native compile parse each module once and run the authoritative multi-module typecheck once by handing the preflight AST/session to the native front-half without changing rejection diagnostics or backend gates.
 
-**Architecture:** `module_frontend.sio` will own a compile-scoped preflight session: it loads the ordered closure into caller-owned `Program[256]` storage while accumulating the global initializer table, exposes the existing module-frontend specialization/check logic as the one checker, and keeps the session alive through lowering. `main.sio` will retain the established diagnostic wrapper and pass the handoff into both native compile paths; the consumer will skip duplicate loads/checks but retain identity, main-entry, IR, hard-error, arena, target, and codegen checks.
+**Architecture:** `module_frontend.sio` will own a compile-scoped preflight session: it loads the ordered closure into a module-global canonical `Program[256]` handoff (the self-hosted ABI cannot safely return the large array through a caller frame) while accumulating the global initializer table, exposes the existing module-frontend specialization/check logic as the one checker, and keeps the session alive through lowering. `main.sio` will retain the established diagnostic wrapper and publish the handoff into both native compile paths; the consumer will skip duplicate loads/checks but retain identity, main-entry, IR, hard-error, arena, target, and codegen checks.
 
 **Tech Stack:** Self-hosted Sounio/Madaros, shell CI gate, Slurm sbatch measurement, Git signed commit and GitHub PR.
 
@@ -49,10 +49,10 @@
 - Modify: `self-hosted/compiler/main.sio` around `compiler_visibility_preflight`.
 
 **Interfaces:**
-- Produces `module_frontend_collect_ast_closure_programs_into(main_path: string, out: &! ModuleClosure, programs: &! [Program; 256]) -> bool`, which parses each closure module once, records implicit f128 helper modules, and leaves the global initializer side table open for the consumer.
+- Produces `module_frontend_collect_ast_closure_programs_into(main_path: string, out: &! ModuleClosure) -> bool`, which parses each closure module once into the module-global canonical handoff array, records implicit f128 helper modules, and leaves the global initializer side table open for the consumer.
 - Produces `module_frontend_preflight_session_end()` for standalone check/failure cleanup.
 - Produces `module_frontend_preflight_prepare_programs(programs: &! [Program; 256], count: i64, specialized_out: &! Option<Box<ItemList>) -> i64`, which runs the existing specializer/check union once and supplies the specialized lowering list.
-- Produces `compiler_visibility_preflight_with_handoff(source_path: string, programs: &! [Program; 256], closure: &! ModuleClosure, specialized_out: &! Option<Box<ItemList>) -> bool`; the existing boolean wrapper uses it and closes the session.
+- Produces `compiler_visibility_preflight_with_handoff(source_path: string) -> bool`; the existing boolean wrapper uses it and closes the session, while native consumers read the published module-global handoff until the compile-end barrier.
 
 - [ ] Add a failing source-level/runtime assertion for the shared producer through Task 1’s gate.
 - [ ] Implement the one-load closure walk, reset-before-load/retain-through-lower lifetime, implicit helper handling, and exact diagnostic checks.
@@ -65,7 +65,7 @@
 - Modify: `self-hosted/compiler/main.sio` at the native-v2 bridge and `compile_with_target_options` preflight call.
 
 **Interfaces:**
-- Produces `module_frontend_compile_imported_to_file_for_target_with_preflight(main_path: string, output_path: string, optimize: bool, requested_target: string, explicit_target: bool, programs: &! [Program; 256], file_paths: [string; 256], loaded: i64, specialized_items: &! Option<Box<ItemList>) -> i32`.
+- Produces `module_frontend_compile_imported_to_file_for_target_with_preflight(main_path: string, output_path: string, optimize: bool, requested_target: string, explicit_target: bool) -> i32`; the consumer reads the published module-global handoff when active and preserves a legacy isolated path otherwise.
 - The consumer skips duplicate parsing, `module_frontend_specialized_prepare`, and `check_modules_verdict_boot4`, but keeps private identity, lowerer registration, main-entry, lower hard-error/arena, IR, target, optimization, and codegen gates.
 - The native-v2 bridge and positional compile path both pass the same handoff; failure paths close the session exactly once.
 
