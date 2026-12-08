@@ -1,0 +1,758 @@
+// TRIBE music demo, Station G0.
+// Independent Sounio implementation.  The C++ twin mirrors this scalar order.
+
+use io::sci_print::{print_f64_sci}
+use os::env::{env_get}
+
+const SUBJECTS: i64 = 5
+const RUNS: i64 = 6
+const REPS: i64 = 4
+const NETS: i64 = 7
+const TRS_RUN: i64 = 400
+const TRS_REP: i64 = 100
+const CLIPS: i64 = 10
+const CLIP_SEC: i64 = 15
+const PMAX: i64 = 200
+const P200_CELL: i64 = 31
+const PI: f64 = 3.141592653589793238462643383279502884
+const HRF_NORM: f64 = 0.65028253222146626
+const DATA_N: i64 = 2400000
+const EP_N: i64 = 480000
+const FC_N: i64 = 2800000
+
+// Pinned global flat storage: 5*6*400*200 f64 observations and 7*5*200*200 FC slots.
+var E: [f64; 480000] = [0.0; 480000]
+var N: [f64; 480000] = [0.0; 480000]
+var EHAT: [f64; 480000] = [0.0; 480000]
+var X: [f64; 2400000] = [0.0; 2400000]
+var IEV: [f64; 2400000] = [0.0; 2400000]
+var Z: [f64; 2400000] = [0.0; 2400000]
+var Y: [f64; 2400000] = [0.0; 2400000]
+var GROUP: [f64; 1400] = [0.0; 1400]
+var IND: [f64; 7000] = [0.0; 7000]
+var PARCEL_E: [f64; 200] = [0.0; 200]
+var PARCEL_I: [f64; 1000] = [0.0; 1000]
+var TMP_SERIES: [f64; 400] = [0.0; 400]
+var TMP_FACTORS: [f64; 2800] = [0.0; 2800]
+var TMP_INF: [f64; 2800] = [0.0; 2800]
+var TMP_EV: [f64; 80000] = [0.0; 80000]
+var TMP_X: [f64; 80000] = [0.0; 80000]
+var ROW: [f64; 200] = [0.0; 200]
+var SUM: [f64; 200] = [0.0; 200]
+var SUM2: [f64; 200] = [0.0; 200]
+var CROSS: [f64; 40000] = [0.0; 40000]
+var BETA: [f64; 10000] = [0.0; 10000]
+var RMEAN: [f64; 10000] = [0.0; 10000]
+var RINVS: [f64; 10000] = [0.0; 10000]
+var FCA: [f64; 2800000] = [0.0; 2800000]
+var FCB: [f64; 2800000] = [0.0; 2800000]
+var OUT_TX: [f64; 200] = [0.0; 200]
+var OUT_TXI: [f64; 200] = [0.0; 200]
+var OUT_E0: [f64; 200] = [0.0; 200]
+var OUT_ET: [f64; 200] = [0.0; 200]
+var OUT_EL: [f64; 200] = [0.0; 200]
+var OUT_EO: [f64; 200] = [0.0; 200]
+var OUT_N: [f64; 200] = [0.0; 200]
+var ID_RESULT: f64 = 0.0
+
+struct Rng { s0: u64, s1: u64, s2: u64, s3: u64 }
+
+fn w_add(a: u64, b: u64) -> u64 { wrapping_add(a,b) }
+fn w_mul(a: u64, b: u64) -> u64 { wrapping_mul(a,b) }
+
+fn sm64(x0: u64) -> u64 {
+    var x = w_add(x0,0x9e3779b97f4a7c15)
+    var z = x
+    z = w_mul(z ^ (z >> 30),0xbf58476d1ce4e5b9)
+    z = w_mul(z ^ (z >> 27),0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn rng_new(seed: u64) -> Rng {
+    let s0 = sm64(seed)
+    let s1 = sm64(s0)
+    let s2 = sm64(s1)
+    let s3 = sm64(s2)
+    Rng { s0: s0, s1: s1, s2: s2, s3: s3 }
+}
+
+fn rotl(x: u64, k: u64) -> u64 { (x << k) | (x >> (64 - k)) }
+
+fn rng_next(r: &!Rng) -> u64 with Mut {
+    let result = w_mul(rotl(w_mul(r.s1,5), 7),9)
+    let t = r.s1 << 17
+    r.s2 = r.s2 ^ r.s0
+    r.s3 = r.s3 ^ r.s1
+    r.s1 = r.s1 ^ r.s2
+    r.s0 = r.s0 ^ r.s3
+    r.s2 = r.s2 ^ t
+    r.s3 = rotl(r.s3, 45)
+    result
+}
+
+fn uniform(r: &!Rng) -> f64 with Mut {
+    let bits = rng_next(r)
+    let hi = bits >> 11
+    (hi as f64) * 1.1102230246251565e-16
+}
+
+fn normal(r: &!Rng) -> f64 with Mut, Div, Panic {
+    var u1 = uniform(r)
+    if u1 < 1.0e-12 { u1 = 1.0e-12 }
+    let u2 = uniform(r)
+    sqrt(0.0 - 2.0 * log(u1)) * cos(2.0 * PI * u2)
+}
+
+fn stream_seed(base: u64, tag: u64, subject: i64, run: i64, rep: i64) -> u64 {
+    var x = base ^ w_mul(tag,0x9e3779b97f4a7c15)
+    x = x ^ w_mul((subject + 1) as u64,0xbf58476d1ce4e5b9)
+    x = x ^ w_mul((run + 1) as u64,0x94d049bb133111eb)
+    x = x ^ w_mul((rep + 1) as u64,0xd6e8feb86659fd93)
+    sm64(x)
+}
+
+fn cell_seed(ri: i64, ai: i64, r_i: i64, rho_i: i64, p: i64, rep: i64) -> u64 {
+    var h: u64 = 0x243f6a8885a308d3
+    var v: [i64; 6] = [ri, ai, r_i, rho_i, p, rep]
+    var i: i64 = 0
+    while i < 6 {
+        let folded = w_add(w_add(w_add(v[i] as u64,0x9e3779b97f4a7c15),h << 6),h >> 2)
+        h = h ^ folded
+        h = sm64(h)
+        i = i + 1
+    }
+    h
+}
+
+fn ep(run: i64, t: i64, p: i64) -> i64 { (run * TRS_RUN + t) * PMAX + p }
+fn yp(subject: i64, run: i64, t: i64, p: i64) -> i64 { ((subject * RUNS + run) * TRS_RUN + t) * PMAX + p }
+fn fi(set: i64, subject: i64, half: i64, p: i64, q: i64) -> i64 { (((set * SUBJECTS + subject) * 2 + half) * PMAX + p) * PMAX + q }
+fn fit_i(subject: i64, estimator: i64, half: i64, p: i64) -> i64 { ((subject * 5 + estimator) * 2 + half) * PMAX + p }
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+fn max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+
+fn hrf_value(t: i64) -> f64 with Mut, Div, Panic {
+    if t == 0 { return 0.0 }
+    var x = 1.0
+    var i: i64 = 0
+    while i < 5 { x = x * (t as f64); i = i + 1 }
+    let g1 = x * exp(0.0 - (t as f64)) / 120.0
+    x = 1.0
+    i = 0
+    while i < 15 { x = x * (t as f64); i = i + 1 }
+    let g2 = x * exp(0.0 - (t as f64)) / 1307674368000.0
+    (g1 - 0.35 * g2) / HRF_NORM
+}
+
+fn latent_convolved(r: &!Rng) with Mut, Div, Panic {
+    var raw: [f64; 150] = [0.0; 150]
+    var conv: [f64; 150] = [0.0; 150]
+    var clip: i64 = 0
+    while clip < CLIPS {
+        var state = normal(r)
+        var j: i64 = 0
+        while j < CLIP_SEC {
+            state = 0.85 * state + sqrt(1.0 - 0.85 * 0.85) * normal(r)
+            raw[clip * CLIP_SEC + j] = state
+            j = j + 1
+        }
+        clip = clip + 1
+    }
+    var t: i64 = 0
+    while t < 150 {
+        var acc = 0.0
+        let lim = min_i64(t, 31)
+        var k: i64 = 0
+        while k <= lim { acc = acc + raw[t - k] * hrf_value(k); k = k + 1 }
+        conv[t] = acc
+        t = t + 1
+    }
+    clip = 0
+    while clip < CLIPS {
+        var q: i64 = 0
+        while q < 10 {
+            let grid = (3 * q) / 2
+            let frac = if (3 * q) % 2 == 0 { 0.0 } else { 0.5 }
+            let v0 = conv[clip * CLIP_SEC + grid]
+            let v1 = conv[clip * CLIP_SEC + min_i64(grid + 1, 14)]
+            let value = v0 + frac * (v1 - v0)
+            var rr: i64 = 0
+            while rr < REPS { TMP_SERIES[rr * 100 + clip * 10 + q] = value; rr = rr + 1 }
+            q = q + 1
+        }
+        clip = clip + 1
+    }
+}
+
+fn make_loadings(seed: u64, p: i64, subject: i64) with Mut, Div, Panic {
+    var r = rng_new(seed)
+    var parcel: i64 = 0
+    while parcel < p {
+        var norm = 0.0
+        var k: i64 = 0
+        while k < NETS {
+            let v = normal(&!r)
+            if subject < 0 { GROUP[parcel * NETS + k] = v }
+            else { IND[(subject * PMAX + parcel) * NETS + k] = v }
+            norm = norm + v * v
+            k = k + 1
+        }
+        norm = sqrt(norm)
+        k = 0
+        while k < NETS {
+            if subject < 0 { GROUP[parcel * NETS + k] = GROUP[parcel * NETS + k] / norm }
+            else { IND[(subject * PMAX + parcel) * NETS + k] = IND[(subject * PMAX + parcel) * NETS + k] / norm }
+            k = k + 1
+        }
+        parcel = parcel + 1
+    }
+}
+
+fn make_parcel(seed: u64, p: i64, subject: i64) with Mut, Div, Panic {
+    var r = rng_new(seed)
+    var i: i64 = 0
+    while i < p {
+        if subject < 0 { PARCEL_E[i] = normal(&!r) }
+        else { PARCEL_I[subject * PMAX + i] = normal(&!r) }
+        i = i + 1
+    }
+}
+
+fn make_evoked_run(seed: u64, p: i64, kind: i64, subject: i64, run: i64) with Mut, Div, Panic {
+    var k: i64 = 0
+    while k < NETS {
+        var r = rng_new(stream_seed(seed, 0x100 + (k as u64), 0, 0, 0))
+        latent_convolved(&!r)
+        var t: i64 = 0
+        while t < TRS_RUN { TMP_FACTORS[k * TRS_RUN + t] = TMP_SERIES[t]; t = t + 1 }
+        k = k + 1
+    }
+    var pr = rng_new(stream_seed(seed, 0x200, 0, 0, 0))
+    latent_convolved(&!pr)
+    var t: i64 = 0
+    while t < TRS_RUN {
+        var parcel: i64 = 0
+        while parcel < p {
+            var factor_value = 0.0
+            k = 0
+            while k < NETS {
+                let loading = if kind == 2 { IND[(subject * PMAX + parcel) * NETS + k] } else { GROUP[parcel * NETS + k] }
+                factor_value = factor_value + loading * TMP_FACTORS[k * TRS_RUN + t]
+                k = k + 1
+            }
+            let parcel_loading = if kind == 2 { PARCEL_I[subject * PMAX + parcel] } else { PARCEL_E[parcel] }
+            TMP_EV[t * PMAX + parcel] = sqrt(0.8) * factor_value + sqrt(0.2) * parcel_loading * TMP_SERIES[t]
+            parcel = parcel + 1
+        }
+        t = t + 1
+    }
+    t = 0
+    while t < TRS_RUN {
+        var parcel: i64 = 0
+        while parcel < p {
+            if kind == 0 { E[ep(run,t,parcel)] = TMP_EV[t * PMAX + parcel] }
+            else if kind == 1 { N[ep(run,t,parcel)] = TMP_EV[t * PMAX + parcel] }
+            else { IEV[yp(subject,run,t,parcel)] = TMP_EV[t * PMAX + parcel] }
+            parcel = parcel + 1
+        }
+        t = t + 1
+    }
+}
+
+fn make_intrinsic_run(seed: u64, p: i64, rho: f64, subject: i64, run: i64, phase: i64) with Mut, Div, Panic {
+    let innovation = sqrt(1.0 - rho * rho)
+    var k: i64 = 0
+    while k < NETS {
+        var gr = rng_new(stream_seed(seed, 0x300 + (k as u64), 0, 0, 0))
+        var ir = rng_new(stream_seed(seed, 0x400 + (k as u64), 0, 0, 0))
+        var gs = normal(&!gr)
+        var ins = normal(&!ir)
+        var t: i64 = 0
+        while t < TRS_RUN {
+            gs = rho * gs + innovation * normal(&!gr)
+            ins = rho * ins + innovation * normal(&!ir)
+            TMP_FACTORS[k * TRS_RUN + t] = gs
+            TMP_INF[k * TRS_RUN + t] = ins
+            t = t + 1
+        }
+        k = k + 1
+    }
+    var parcel: i64 = 0
+    while parcel < p {
+        var dr = rng_new(stream_seed(seed, 0x500, parcel, 0, 0))
+        var ds = normal(&!dr)
+        var t: i64 = 0
+        while t < TRS_RUN {
+            ds = rho * ds + innovation * normal(&!dr)
+            var vg = 0.0
+            var vi = 0.0
+            k = 0
+            while k < NETS {
+                vg = vg + GROUP[parcel * NETS + k] * TMP_FACTORS[k * TRS_RUN + t]
+                vi = vi + IND[(subject * PMAX + parcel) * NETS + k] * TMP_INF[k * TRS_RUN + t]
+                k = k + 1
+            }
+            TMP_X[t * PMAX + parcel] = sqrt(0.3) * ds + sqrt(0.4) * vg + sqrt(0.3) * vi
+            t = t + 1
+        }
+        parcel = parcel + 1
+    }
+}
+
+fn variance_e(kind: i64, p: i64, count: i64) -> f64 with Mut, Div {
+    var sum = 0.0
+    var sum2 = 0.0
+    var run: i64 = 0
+    while run < RUNS {
+        var t: i64 = 0
+        while t < TRS_RUN {
+            var parcel: i64 = 0
+            while parcel < p {
+                let v = if kind == 0 { E[ep(run,t,parcel)] } else if kind == 1 { N[ep(run,t,parcel)] } else if kind == 2 { X[yp(0,run,t,parcel)] } else { IEV[yp(0,run,t,parcel)] }
+                sum = sum + v
+                sum2 = sum2 + v * v
+                parcel = parcel + 1
+            }
+            t = t + 1
+        }
+        run = run + 1
+    }
+    // For X/I the caller uses the explicit subject-aware helpers below.
+    let n = count as f64
+    max_f64(0.0, sum2 / n - (sum / n) * (sum / n))
+}
+
+fn variance_all(kind: i64, p: i64) -> f64 with Mut, Div {
+    var sum = 0.0
+    var sum2 = 0.0
+    var s: i64 = 0
+    while s < SUBJECTS {
+        var run: i64 = 0
+        while run < RUNS {
+            var t: i64 = 0
+            while t < TRS_RUN {
+                var parcel: i64 = 0
+                while parcel < p {
+                    let v = if kind == 2 { X[yp(s,run,t,parcel)] } else { IEV[yp(s,run,t,parcel)] }
+                    sum = sum + v
+                    sum2 = sum2 + v * v
+                    parcel = parcel + 1
+                }
+                t = t + 1
+            }
+            run = run + 1
+        }
+        s = s + 1
+    }
+    let n = (SUBJECTS * RUNS * TRS_RUN * p) as f64
+    max_f64(0.0, sum2 / n - (sum / n) * (sum / n))
+}
+
+fn variance_shared(kind: i64, p: i64) -> f64 with Mut, Div {
+    var sum = 0.0
+    var sum2 = 0.0
+    var run: i64 = 0
+    while run < RUNS {
+        var t: i64 = 0
+        while t < TRS_RUN {
+            var parcel: i64 = 0
+            while parcel < p {
+                let v = if kind == 0 { E[ep(run,t,parcel)] } else { N[ep(run,t,parcel)] }
+                sum = sum + v
+                sum2 = sum2 + v * v
+                parcel = parcel + 1
+            }
+            t = t + 1
+        }
+        run = run + 1
+    }
+    let n = (RUNS * TRS_RUN * p) as f64
+    max_f64(0.0, sum2 / n - (sum / n) * (sum / n))
+}
+
+fn prepare(ri: i64, ai: i64, r_i: i64, rho_i: i64, p: i64, rep: i64) -> f64 with Mut, Div, Panic {
+    let base = cell_seed(ri, ai, r_i, rho_i, p, rep)
+    make_loadings(0x4d55534943475031, p, 0 - 1)
+    make_parcel(0x4d55534943504500, p, 0 - 1)
+    var s: i64 = 0
+    while s < SUBJECTS {
+        make_loadings(0x4d55534943494e00 + (s as u64), p, s)
+        make_parcel(0x4d55534943504900 + (s as u64), p, s)
+        s = s + 1
+    }
+    var run: i64 = 0
+    while run < RUNS {
+        make_evoked_run(stream_seed(base, 0x10, 0, run, 0), p, 0, 0, run)
+        make_evoked_run(stream_seed(base, 0x20, 0, run, 0), p, 1, 0, run)
+        run = run + 1
+    }
+    s = 0
+    while s < SUBJECTS {
+        run = 0
+        while run < RUNS {
+            make_evoked_run(stream_seed(base, 0x30, s, run, 0), p, 2, s, run)
+            var phase: i64 = 0
+            while phase < REPS {
+                make_intrinsic_run(stream_seed(base, 0x40, s, run, phase), p, if rho_i == 0 { 0.3 } else { 0.6 }, s, run, phase)
+                var j: i64 = 0
+                while j < TRS_REP {
+                    let t = phase * TRS_REP + j
+                    var parcel: i64 = 0
+                    while parcel < p {
+                        X[yp(s,run,t,parcel)] = TMP_X[t * PMAX + parcel]
+                        parcel = parcel + 1
+                    }
+                    j = j + 1
+                }
+                phase = phase + 1
+            }
+            run = run + 1
+        }
+        s = s + 1
+    }
+    let ve = variance_shared(0, p)
+    let vn = variance_shared(1, p)
+    let vi = variance_all(3, p)
+    let vx = variance_all(2, p)
+    let si = sqrt(ve / max_f64(vi, 1.0e-18))
+    let sx = sqrt((if r_i == 0 { 0.5 } else if r_i == 1 { 1.0 } else { 2.0 }) * ve / max_f64(vx, 1.0e-18))
+    run = 0
+    while run < RUNS {
+        var t: i64 = 0
+        while t < TRS_RUN {
+            var parcel: i64 = 0
+            while parcel < p {
+                E[ep(run,t,parcel)] = E[ep(run,t,parcel)] / sqrt(ve)
+                N[ep(run,t,parcel)] = N[ep(run,t,parcel)] / sqrt(vn)
+                parcel = parcel + 1
+            }
+            t = t + 1
+        }
+        run = run + 1
+    }
+    var signal_sum = 0.0
+    var signal_sum2 = 0.0
+    s = 0
+    while s < SUBJECTS {
+        run = 0
+        while run < RUNS {
+            var t: i64 = 0
+            while t < TRS_RUN {
+                var parcel: i64 = 0
+                while parcel < p {
+                    let index = yp(s,run,t,parcel)
+                    X[index] = X[index] * sx
+                    IEV[index] = IEV[index] * si
+                    Z[index] = X[index] + (if ai == 0 { 0.0 } else if ai == 1 { 0.5 } else { 1.0 }) * IEV[index]
+                    let signal = E[ep(run,t,parcel)] + (if ai == 0 { 0.0 } else if ai == 1 { 0.5 } else { 1.0 }) * IEV[index] + X[index]
+                    Y[index] = signal
+                    signal_sum = signal_sum + signal
+                    signal_sum2 = signal_sum2 + signal * signal
+                    parcel = parcel + 1
+                }
+                t = t + 1
+            }
+            run = run + 1
+        }
+        s = s + 1
+    }
+    let nsignal = (SUBJECTS * RUNS * TRS_RUN * p) as f64
+    let vsignal = max_f64(0.0, signal_sum2 / nsignal - (signal_sum / nsignal) * (signal_sum / nsignal))
+    let eps_sd = sqrt(0.25 * vsignal)
+    s = 0
+    while s < SUBJECTS {
+        run = 0
+        while run < RUNS {
+            var t: i64 = 0
+            while t < TRS_RUN {
+                var er = rng_new(stream_seed(base, 0x60, s, run, t))
+                var parcel: i64 = 0
+                while parcel < p { let index=yp(s,run,t,parcel); Y[index]=Y[index]+eps_sd*normal(&!er); parcel=parcel+1 }
+                t = t + 1
+            }
+            run = run + 1
+        }
+        s = s + 1
+    }
+    var mean_e: [f64; 200] = [0.0; 200]
+    var mean_n: [f64; 200] = [0.0; 200]
+    var ss_e: [f64; 200] = [0.0; 200]
+    var ss_n: [f64; 200] = [0.0; 200]
+    run = 0
+    while run < RUNS {
+        var t: i64 = 0
+        while t < TRS_RUN {
+            var parcel: i64 = 0
+            while parcel < p {
+                let e=E[ep(run,t,parcel)]; let n=N[ep(run,t,parcel)]
+                mean_e[parcel]=mean_e[parcel]+e; mean_n[parcel]=mean_n[parcel]+n
+                ss_e[parcel]=ss_e[parcel]+e*e; ss_n[parcel]=ss_n[parcel]+n*n
+                parcel=parcel+1
+            }
+            t=t+1
+        }
+        run=run+1
+    }
+    let nt=(RUNS*TRS_RUN) as f64
+    var parcel: i64=0
+    while parcel<p { mean_e[parcel]=mean_e[parcel]/nt; mean_n[parcel]=mean_n[parcel]/nt; ss_e[parcel]=sqrt(max_f64(0.0,ss_e[parcel]/nt-mean_e[parcel]*mean_e[parcel])); ss_n[parcel]=sqrt(max_f64(0.0,ss_n[parcel]/nt-mean_n[parcel]*mean_n[parcel])); parcel=parcel+1 }
+    let rv = if ri == 0 { 0.1 } else if ri == 1 { 0.3 } else { 0.5 }
+    let rs = sqrt(1.0 - rv * rv)
+    run=0
+    while run < RUNS {
+        var t: i64 = 0
+        while t < TRS_RUN {
+            parcel = 0
+            while parcel < p {
+                let ez = (E[ep(run,t,parcel)] - mean_e[parcel]) / max_f64(ss_e[parcel],1.0e-12)
+                let null_run = (run / 3) * 3 + ((run + 1) % 3)
+                let nz = (N[ep(null_run,t,parcel)] - mean_n[parcel]) / max_f64(ss_n[parcel],1.0e-12)
+                EHAT[ep(run,t,parcel)] = rv * ez + rs * nz
+                parcel = parcel + 1
+            }
+            t = t + 1
+        }
+        run = run + 1
+    }
+    var repv=0.0; var evv=0.0; var count:i64=0
+    s=0
+    while s<SUBJECTS { var half:i64=0; while half<2 { run=half*3; while run<half*3+3 { var j:i64=0; while j<TRS_REP { var m=0.0; var rr:i64=0; while rr<REPS { parcel=0; while parcel<p { m=m+Y[yp(s,run,rr*TRS_REP+j,parcel)]; parcel=parcel+1 }; rr=rr+1 }; m=m/(REPS*p) as f64; var ev=0.0; parcel=0; while parcel<p { ev=ev+Y[yp(s,run,j,parcel)]; parcel=parcel+1 }; ev=ev/(p as f64); repv=repv+(m-ev)*(m-ev); evv=evv+ev*ev; count=count+1; j=j+1 }; run=run+1 }; half=half+1 }; s=s+1 }
+    repv/(count as f64)/max_f64(evv/(count as f64),1.0e-12)
+}
+
+fn regressor(estimator: i64, subject: i64, run: i64, t: i64, parcel: i64, p: i64) -> f64 with Mut, Div {
+    if estimator == 1 { return EHAT[ep(run,t,parcel)] }
+    if estimator == 4 {
+        let nr = (run / 3) * 3 + ((run + 1) % 3)
+        return EHAT[ep(nr,t,parcel)]
+    }
+    let within = t % TRS_REP
+    if estimator == 2 {
+        var value = 0.0
+        var other: i64 = 0
+        while other < SUBJECTS {
+            if other != subject {
+                var rr: i64 = 0
+                while rr < REPS { value=value+Y[yp(other,run,rr*TRS_REP+within,parcel)]; rr=rr+1 }
+            }
+            other=other+1
+        }
+        return value / ((SUBJECTS - 1) * REPS) as f64
+    }
+    var value = 0.0
+    var rr: i64 = 0
+    while rr < REPS { if rr != t / TRS_REP { value=value+Y[yp(subject,run,rr*TRS_REP+within,parcel)] }; rr=rr+1 }
+    value / (REPS - 1) as f64
+}
+
+fn fit_one(subject: i64, estimator: i64, train_half: i64, p: i64) with Mut, Div, Panic {
+    let r0 = train_half * 3
+    let n = (3 * TRS_RUN) as f64
+    var parcel: i64 = 0
+    while parcel < p {
+        var sum = 0.0
+        var run = r0
+        while run < r0 + 3 { var t: i64=0; while t<TRS_RUN { sum=sum+regressor(estimator,subject,run,t,parcel,p); t=t+1 }; run=run+1 }
+        let mean = sum / n
+        var ss = 0.0
+        run = r0
+        while run < r0 + 3 { var t:i64=0; while t<TRS_RUN { let z=regressor(estimator,subject,run,t,parcel,p)-mean; ss=ss+z*z; t=t+1 }; run=run+1 }
+        let invsd = 1.0 / sqrt(max_f64(ss / n,1.0e-18))
+        var num=0.0; var den=0.0
+        run=r0
+        while run<r0+3 { var t:i64=0; while t<TRS_RUN { let z=(regressor(estimator,subject,run,t,parcel,p)-mean)*invsd; num=num+z*Y[yp(subject,run,t,parcel)]; den=den+z*z; t=t+1 }; run=run+1 }
+        let idx=fit_i(subject,estimator,train_half,parcel)
+        RMEAN[idx]=mean; RINVS[idx]=invsd; BETA[idx]=num/max_f64(den,1.0e-18)
+        parcel=parcel+1
+    }
+}
+
+fn fc_one(set: i64, subject: i64, half: i64, estimator: i64, p: i64) with Mut, Div, Panic {
+    var parcel: i64=0
+    while parcel<p { SUM[parcel]=0.0; SUM2[parcel]=0.0; parcel=parcel+1 }
+    var i: i64=0
+    while i<PMAX*PMAX { CROSS[i]=0.0; i=i+1 }
+    let r0=half*3
+    var run=r0
+    while run<r0+3 {
+        var t:i64=0
+        while t<TRS_RUN {
+            parcel=0
+            while parcel<p {
+                var value=0.0
+                if estimator == -1 { value=X[yp(subject,run,t,parcel)] }
+                else if estimator == -2 { value=Z[yp(subject,run,t,parcel)] }
+                else if estimator == 0 { value=Y[yp(subject,run,t,parcel)] }
+                else { let idx=fit_i(subject,estimator,1-half,parcel); let z=(regressor(estimator,subject,run,t,parcel,p)-RMEAN[idx])*RINVS[idx]; value=Y[yp(subject,run,t,parcel)]-BETA[idx]*z }
+                ROW[parcel]=value; SUM[parcel]=SUM[parcel]+value; SUM2[parcel]=SUM2[parcel]+value*value
+                parcel=parcel+1
+            }
+            parcel=0
+            while parcel<p { var q=parcel+1; while q<p { CROSS[parcel*PMAX+q]=CROSS[parcel*PMAX+q]+ROW[parcel]*ROW[q]; q=q+1 }; parcel=parcel+1 }
+            t=t+1
+        }
+        run=run+1
+    }
+    let n=(3*TRS_RUN) as f64
+    parcel=0
+    while parcel<p { var q=parcel+1; while q<p { let cov=CROSS[parcel*PMAX+q]-SUM[parcel]*SUM[q]/n; let va=max_f64(SUM2[parcel]-SUM[parcel]*SUM[parcel]/n,1.0e-30); let vb=max_f64(SUM2[q]-SUM[q]*SUM[q]/n,1.0e-30); var corr=cov/sqrt(va*vb); if corr>0.999999999999{corr=0.999999999999}; if corr<0.0-0.999999999999{corr=0.0-0.999999999999}; let value=0.5*log((1.0+corr)/(1.0-corr)); if half==0 { FCA[fi(set,subject,0,parcel,q)]=value } else { FCB[fi(set,subject,1,parcel,q)]=value }; q=q+1 }; parcel=parcel+1 }
+}
+
+fn compute_set(set: i64, estimator: i64, p: i64) with Mut, Div, Panic {
+    var subject: i64=0
+    while subject<SUBJECTS {
+        if estimator>=1 && estimator<=4 { fit_one(subject,estimator,1,p); fc_one(set,subject,0,estimator,p); fit_one(subject,estimator,0,p); fc_one(set,subject,1,estimator,p) }
+        else { fc_one(set,subject,0,estimator,p); fc_one(set,subject,1,estimator,p) }
+        subject=subject+1
+    }
+}
+
+fn fc_value(set: i64, subject: i64, half: i64, p: i64, q: i64) -> f64 {
+    if half == 0 { FCA[fi(set,subject,0,p,q)] } else { FCB[fi(set,subject,1,p,q)] }
+}
+
+fn corr_for(set: i64, sa: i64, sb: i64, p0: i64, p1: i64, p: i64) -> f64 with Mut, Div, Panic {
+    var count: i64=0; var sum_a=0.0; var sum_b=0.0
+    var i=p0
+    while i<p1 { var q=i+1; while q<p1 { sum_a=sum_a+fc_value(set,sa,0,i,q); sum_b=sum_b+fc_value(set,sb,1,i,q); count=count+1; q=q+1 }; i=i+1 }
+    let n=count as f64; let ma=sum_a/n; let mb=sum_b/n
+    var aa=0.0; var bb=0.0; var ab=0.0
+    i=p0
+    while i<p1 { var q=i+1; while q<p1 { let x=fc_value(set,sa,0,i,q)-ma; let y=fc_value(set,sb,1,i,q)-mb; aa=aa+x*x; bb=bb+y*y; ab=ab+x*y; q=q+1 }; i=i+1 }
+    if aa<=1.0e-30 || bb<=1.0e-30 { return 0.0 }
+    ab/sqrt(aa*bb)
+}
+
+fn idiff(set: i64, net: i64, p: i64) with Mut, Div, Panic {
+    var p0: i64 = 0
+    var p1: i64 = p
+    if net >= 0 {
+        p0 = net * p / NETS
+        p1 = (net + 1) * p / NETS
+    }
+    var diag = 0.0
+    var off = 0.0
+    var noff: i64 = 0
+    var s: i64 = 0
+    while s < SUBJECTS {
+        diag = diag + corr_for(set,s,s,p0,p1,p)
+        var q: i64 = 0
+        while q < SUBJECTS {
+            if q != s {
+                off = off + corr_for(set,s,q,p0,p1,p)
+                noff = noff + 1
+            }
+            q = q + 1
+        }
+        s = s + 1
+    }
+    let result = diag / (SUBJECTS as f64) - off / (noff as f64)
+    ID_RESULT = result
+    result
+}
+
+fn sort_copy(src: &[f64; 200], n: i64, dst: &![f64; 200]) with Mut, Div {
+    var i:i64=0; while i<n { dst[i]=src[i]; i=i+1 }
+    i=1
+    while i<n { let x=dst[i]; var j=i; while j>0 && dst[j-1]>x { dst[j]=dst[j-1]; j=j-1 }; dst[j]=x; i=i+1 }
+}
+
+fn quantile(src: &[f64; 200], n: i64, q: f64) -> f64 with Mut, Div, Panic {
+    var tmp: [f64; 200]=[0.0;200]
+    sort_copy(src,n,&!tmp)
+    if n<=0 { return 0.0 }
+    let pos=q*((n-1) as f64); let lo=pos as i64; let hi=min_i64(lo+1,n-1)
+    tmp[lo]+(pos-(lo as f64))*(tmp[hi]-tmp[lo])
+}
+
+fn median(src: &[f64; 200], n: i64) -> f64 with Mut, Div, Panic { quantile(src,n,0.5) }
+
+fn read_config(which: i64) -> i64 with IO, Mut, Div, Panic {
+    var key: [u8; 64] = [0; 64]
+    var key_len: i32 = 0
+    if which == 0 {
+        key[0]=71; key[1]=48; key[2]=95; key[3]=67; key[4]=69; key[5]=76; key[6]=76; key[7]=0
+        key_len=7
+    } else {
+        key[0]=71; key[1]=48; key[2]=95; key[3]=82; key[4]=69; key[5]=80; key[6]=83; key[7]=0
+        key_len=7
+    }
+    var out: [u8; 256] = [0; 256]
+    let status=env_get(&key,key_len,&!out)
+    if status<0 { return if which==0 {0}else{1} }
+    if status < 0 { return if which==0 {0}else{1} }
+    var value:i64=0; var i:i64=0
+    while i<256 && out[i] != 0 { if out[i] >= 48 && out[i] <= 57 { value=value*10+(out[i]-48) as i64 }; i=i+1 }
+    value
+}
+
+fn print_row(cell: i64, rep: i64, p: i64, seed: u64, robs: f64, tx: f64, txi: f64, e0: f64, et: f64, el: f64, eo: f64, nn: f64) with IO, Mut {
+    print("G0ROW\t"); print(cell); print("\t"); print(rep); print("\t"); print(p); print("\t"); print(seed as i64); print("\t")
+    print_f64_sci(robs,15); print("\t"); print_f64_sci(tx,15); print("\t"); print_f64_sci(txi,15); print("\t"); print_f64_sci(e0,15); print("\t"); print_f64_sci(et,15); print("\t"); print_f64_sci(el,15); print("\t"); print_f64_sci(eo,15); print("\t"); print_f64_sci(nn,15); println("")
+}
+
+fn run_cell(cell: i64, ri: i64, ai: i64, r_i: i64, rho_i: i64, p: i64, reps: i64) with IO, Mut, Div, Panic {
+    let rv=if ri==0{0.1}else if ri==1{0.3}else{0.5}
+    let av=if ai==0{0.0}else if ai==1{0.5}else{1.0}
+    let Rv=if r_i==0{0.5}else if r_i==1{1.0}else{2.0}
+    let rhov=if rho_i==0{0.3}else{0.6}
+    print("G0_CONFIG\tcell=");print(cell);print("\tP=");print(p);print("\tr=");print_f64_sci(rv,15);print("\ta_i=");print_f64_sci(av,15);print("\tR=");print_f64_sci(Rv,15);print("\trho=");print_f64_sci(rhov,15);print("\treps=");print(reps);println("")
+    println("G0META\tcell\trep\tP\tseed\tR_obs\ttruth_x\ttruth_xi\tE0\tE_T\tE_L\tE_O\tN")
+    var rep:i64=0
+    while rep<reps {
+        let robs=prepare(ri,ai,r_i,rho_i,p,rep)
+        compute_set(0,-1,p)
+        compute_set(1,-2,p)
+        compute_set(2,0,p)
+        compute_set(3,1,p)
+        compute_set(4,2,p)
+        compute_set(5,3,p)
+        compute_set(6,4,p)
+        idiff(0,-1,p); let tx = ID_RESULT
+        idiff(1,-1,p); let txi = ID_RESULT
+        idiff(2,-1,p); let e0 = ID_RESULT
+        idiff(3,-1,p); let et = ID_RESULT
+        idiff(4,-1,p); let el = ID_RESULT
+        idiff(5,-1,p); let eo = ID_RESULT
+        idiff(6,-1,p); let nn = ID_RESULT
+        OUT_TX[rep]=tx; OUT_TXI[rep]=txi; OUT_E0[rep]=e0; OUT_ET[rep]=et; OUT_EL[rep]=el; OUT_EO[rep]=eo; OUT_N[rep]=nn
+        print_row(cell,rep,p,cell_seed(ri,ai,r_i,rho_i,p,rep),robs,tx,txi,e0,et,el,eo,nn)
+        var net:i64=0
+        while net<NETS {
+            idiff(0,net,p); let nx = ID_RESULT
+            idiff(1,net,p); let nxi = ID_RESULT
+            idiff(2,net,p); let ne0 = ID_RESULT
+            idiff(3,net,p); let netv = ID_RESULT
+            idiff(4,net,p); let nel = ID_RESULT
+            idiff(5,net,p); let neo = ID_RESULT
+            idiff(6,net,p); let nnn = ID_RESULT
+            print("G0NET\t");print(cell);print("\t");print(rep);print("\t");print(net);print("\t");print_f64_sci(nx,15);print("\t");print_f64_sci(nxi,15);print("\t");print_f64_sci(ne0,15);print("\t");print_f64_sci(netv,15);print("\t");print_f64_sci(nel,15);print("\t");print_f64_sci(neo,15);print("\t");print_f64_sci(nnn,15);println("")
+            net=net+1
+        }
+        rep=rep+1
+    }
+    println("G0SUMMARY\tcell\tP\tmethod\ttruth\tmedian_bias_x\tiqr_bias_x\tmedian_bias_xi\tiqr_bias_xi")
+    var method:i64=0
+    while method<5 {
+        var bx:[f64;200]=[0.0;200]; var bxi:[f64;200]=[0.0;200]
+        rep=0
+        while rep<reps {
+            let value=if method==0{OUT_E0[rep]}else if method==1{OUT_ET[rep]}else if method==2{OUT_EL[rep]}else if method==3{OUT_EO[rep]}else{OUT_N[rep]}
+            bx[rep]=value-OUT_TX[rep]; bxi[rep]=value-OUT_TXI[rep]; rep=rep+1
+        }
+        let name=if method==0{"E0"}else if method==1{"E_T"}else if method==2{"E_L"}else if method==3{"E_O"}else{"N"}
+        print("G0SUMMARY\t");print(cell);print("\t");print(p);print("\t");print(name);print("\tall\t");print_f64_sci(median(&bx,reps),15);print("\t");print_f64_sci(quantile(&bx,reps,0.75)-quantile(&bx,reps,0.25),15);print("\t");print_f64_sci(median(&bxi,reps),15);print("\t");print_f64_sci(quantile(&bxi,reps,0.75)-quantile(&bxi,reps,0.25),15);println("")
+        method=method+1
+    }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let cell=read_config(0); let reps=read_config(1)
+    if cell<0 || cell>=54 || reps<1 || reps>200 { println("G0_ERROR\tinvalid configuration"); return 2 }
+    let ri=cell/18; let ai=(cell/6)%3; let r_i=(cell/2)%3; let rho_i=cell%2
+    let p=if cell==P200_CELL{200}else{100}
+    run_cell(cell,ri,ai,r_i,rho_i,p,reps)
+    0
+}

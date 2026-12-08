@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# TRIBE G0 full grid. SOURCE_COMMIT is replaced before submission.
+#
+# Pre-registered predictions (written before execution):
+# G-P1: E_O recovers intrinsic I_diff; median bias is within +/-10% in every cell.
+# G-P2: E_L bias versus intrinsic+idiosyncratic truth is negative and grows with R.
+# G-P3: at r=0.3 and a_i>0, E_T is below corrected E_L in every cell.
+# Model behind G-P2: E_L subtracts other-subject intrinsic fluctuations (~Sigma/16);
+# two subjects share 3 of 4 others, injecting between-subject similarity.
+#
+# Full grid: 54 cells, 200 replicates per cell, at most 16 concurrent array tasks.
+#SBATCH --job-name=tribe-g0-full
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=normal
+#SBATCH --array=0-53%16
+#SBATCH --cpus-per-task=1
+#SBATCH --mem=16G
+#SBATCH --time=2-00:00:00
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --output=/orangefs/training/claude/tribe-music-g0/codex/full/slurm-%A_%a.out
+#SBATCH --error=/orangefs/training/claude/tribe-music-g0/codex/full/slurm-%A_%a.err
+
+set -euo pipefail
+
+SOURCE_COMMIT=TO_BE_FILLED
+REMOTE=https://github.com/Sounio-lang/sounio.git
+OUT=/orangefs/training/claude/tribe-music-g0/codex/full/${SLURM_ARRAY_TASK_ID}
+SCRATCH=/tmp/tribe-music-g0-${SLURM_JOB_ID}-${SLURM_ARRAY_TASK_ID}
+mkdir -p "$OUT" "$SCRATCH/home"
+export HOME="$SCRATCH/home"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+git init -q "$SCRATCH/repo"
+cd "$SCRATCH/repo"
+git remote add origin "$REMOTE"
+git fetch --depth 1 origin "$SOURCE_COMMIT"
+git checkout --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+printf 'G0_FULL_RECEIPT\tcommit=%s\tnode=%s\tpartition=%s\tqos=%s\tcell=%s\n' "$SOURCE_COMMIT" "${SLURMD_NODENAME:-unknown}" "${SLURM_JOB_PARTITION:-unknown}" "${SLURM_JOB_QOS:-unknown}" "$SLURM_ARRAY_TASK_ID" > "$OUT/job.receipt"
+
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic research/tribe-music-g0/g0_twin.cpp -o "$SCRATCH/g0_cpp"
+./bin/souc check research/tribe-music-g0/g0_sounio.sio > "$OUT/sounio.check.log" 2>&1
+./bin/souc compile research/tribe-music-g0/g0_sounio.sio -o "$SCRATCH/g0_sounio" > "$OUT/sounio.compile.log" 2>&1
+
+CPP_OUT="$OUT/cell-${SLURM_ARRAY_TASK_ID}.cpp.tsv"
+SIO_OUT="$OUT/cell-${SLURM_ARRAY_TASK_ID}.sio.tsv"
+/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_cpp" > "$CPP_OUT" 2> "$OUT/cell-${SLURM_ARRAY_TASK_ID}.cpp.time"
+/usr/bin/time -f 'elapsed=%e maxrss_kb=%M' env G0_CELL="$SLURM_ARRAY_TASK_ID" G0_REPS=200 "$SCRATCH/g0_sounio" > "$SIO_OUT" 2> "$OUT/cell-${SLURM_ARRAY_TASK_ID}.sio.time"
+"$SCRATCH/g0_cpp" --compare "$SIO_OUT" "$CPP_OUT" > "$OUT/cell-${SLURM_ARRAY_TASK_ID}.agreement"
+sha256sum "$CPP_OUT" "$SIO_OUT" "$OUT/cell-${SLURM_ARRAY_TASK_ID}.agreement" > "$OUT/SHA256SUMS.txt"
+
+exit 0
+# CA_BUNDLE_APPEND_BELOW
