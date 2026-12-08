@@ -109,9 +109,19 @@ export SOUNIO_STDLIB_PATH="$D/stdlib"
 ./bin/souc check experiments/tribe_music_g0/g0_analyze.sio > "$WORK/check-ana.log" 2>&1 || die "check-ana"
 ./bin/souc compile experiments/tribe_music_g0/g0_sim.sio -o "$WORK/g0_sim_sio" > "$WORK/build-sim-sio.log" 2>&1 || die "build-sim-sio"
 ./bin/souc compile experiments/tribe_music_g0/g0_analyze.sio -o "$WORK/g0_analyze_sio" > "$WORK/build-ana-sio.log" 2>&1 || die "build-ana-sio"
-g++ -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
+if command -v g++ >/dev/null 2>&1; then
+  CXX_CMD=(g++)
+elif command -v clang++ >/dev/null 2>&1; then
+  CXX_CMD=(clang++)
+elif [[ -x /orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig ]]; then
+  export ZIG_GLOBAL_CACHE_DIR="$WORK/zig-cache" ZIG_LOCAL_CACHE_DIR="$WORK/zig-local-cache"
+  CXX_CMD=(/orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig c++)
+else
+  die "no-cxx"
+fi
+"${CXX_CMD[@]}" -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
   experiments/tribe_music_g0/g0_sim.cpp -o "$WORK/g0_sim_cpp" > "$WORK/build-sim-cpp.log" 2>&1 || die "build-sim-cpp"
-g++ -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
+"${CXX_CMD[@]}" -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \
   experiments/tribe_music_g0/g0_analyze.cpp -o "$WORK/g0_analyze_cpp" > "$WORK/build-ana-cpp.log" 2>&1 || die "build-ana-cpp"
 rec "r-build-ok-s$((SECONDS - t_b0))"
 
