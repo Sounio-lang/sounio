@@ -22,7 +22,7 @@
 
 set -euo pipefail
 
-SOURCE_COMMIT=1436b105470f3ec49cb3f664e6db6108ae72aa13
+SOURCE_COMMIT=82120b316b2c8a6e2b326886a4c75157859d42cc
 REMOTE=https://github.com/Sounio-lang/sounio.git
 OUT=/orangefs/training/claude/tribe-music-g0/codex/full/${SLURM_ARRAY_TASK_ID}
 SCRATCH=/tmp/tribe-music-g0-${SLURM_JOB_ID}-${SLURM_ARRAY_TASK_ID}
@@ -39,9 +39,15 @@ test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 printf 'G0_FULL_RECEIPT\tcommit=%s\tnode=%s\tpartition=%s\tqos=%s\tcell=%s\n' "$SOURCE_COMMIT" "${SLURMD_NODENAME:-unknown}" "${SLURM_JOB_PARTITION:-unknown}" "${SLURM_JOB_QOS:-unknown}" "$SLURM_ARRAY_TASK_ID" > "$OUT/job.receipt"
 
 CXX_BIN="${CXX_BIN:-$(command -v c++ || command -v clang++ || true)}"
-test -n "$CXX_BIN"
-printf 'compiler=%s\n' "$CXX_BIN" > "$OUT/compiler.receipt"
-"$CXX_BIN" -std=c++23 -O2 -Wall -Wextra -pedantic research/tribe-music-g0/g0_twin.cpp -o "$SCRATCH/g0_cpp"
+if [[ -n "$CXX_BIN" ]]; then
+  printf 'compiler=%s\n' "$CXX_BIN" > "$OUT/compiler.receipt"
+  "$CXX_BIN" -std=c++23 -O2 -Wall -Wextra -pedantic research/tribe-music-g0/g0_twin.cpp -o "$SCRATCH/g0_cpp"
+else
+  test -x research/tribe-music-g0/g0_cpp
+  cp research/tribe-music-g0/g0_cpp "$SCRATCH/g0_cpp"
+  sha256sum "$SCRATCH/g0_cpp" > "$OUT/compiler.receipt"
+  printf 'compiler=prebuilt-ELF; worker-toolchain=unavailable\n' >> "$OUT/compiler.receipt"
+fi
 ./bin/souc check research/tribe-music-g0/g0_sounio.sio > "$OUT/sounio.check.log" 2>&1
 ./bin/souc compile research/tribe-music-g0/g0_sounio.sio -o "$SCRATCH/g0_sounio" > "$OUT/sounio.compile.log" 2>&1
 
