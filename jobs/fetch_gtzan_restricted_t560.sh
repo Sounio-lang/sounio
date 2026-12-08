@@ -29,7 +29,7 @@ printf 'genres.tar.gz\t%s\t%s\n' "$remote_size" "$URL" > "$SIZES"
 
 top_level=$(tar --warning=no-unknown-keyword -tzf "$ARCHIVE" 2>/dev/null \
   | rg '^genres/(blues|classical|country|disco|hiphop|jazz|metal|pop|reggae|rock)/' \
-  | head -1 | cut -d/ -f1)
+  | sed -n '1p' | cut -d/ -f1)
 test "$top_level" = genres
 tar --warning=no-unknown-keyword --exclude='._*' --exclude='*/._*' --exclude='*.DS_Store' \
   -xzf "$ARCHIVE" --strip-components=1 -C "$DEST"
