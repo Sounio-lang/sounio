@@ -12,12 +12,12 @@
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=2G
 #SBATCH --time=00:05:00
-#SBATCH --output=/var/lib/cephfs-slurm/training/claude/tribe-music/receipts/slurm-%x-%j.out
-#SBATCH --error=/var/lib/cephfs-slurm/training/claude/tribe-music/receipts/slurm-%x-%j.err
+#SBATCH --output=/orangefs/training/claude/tribe-music/receipts/slurm-%x-%j.out
+#SBATCH --error=/orangefs/training/claude/tribe-music/receipts/slurm-%x-%j.err
 
 set -euo pipefail
 
-RESULT_ROOT=/var/lib/cephfs-slurm/training/claude/tribe-music/receipts/runtime
+RESULT_ROOT=/orangefs/training/claude/tribe-music/receipts/runtime
 RESULT_DIR="$RESULT_ROOT/gpu-${SLURM_JOB_ID}"
 mkdir -p "$RESULT_DIR"
 RESULT="$RESULT_DIR/runtime.txt"
