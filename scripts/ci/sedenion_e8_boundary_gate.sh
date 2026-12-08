@@ -26,7 +26,7 @@ trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() {  # run a .sio, stdout only; support both `souc run <src>` and `souc <src> <out>` forms
   if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-    "$SOUC" "$1" "$WORK/e8.elf" >/dev/null 2>&1; chmod +x "$WORK/e8.elf"; "$WORK/e8.elf" 2>/dev/null; fi
+    SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/e8.elf" >/dev/null 2>&1; chmod +x "$WORK/e8.elf"; "$WORK/e8.elf" 2>/dev/null; fi
 }
 
 echo "[e8-boundary] running souc + oracle ..."

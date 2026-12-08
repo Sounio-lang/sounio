@@ -159,7 +159,7 @@ bin/souc check "$CHECK_MOD_SAME_CHECKER_SIDECAR_CLASSIFIER_PROBE"
 bin/souc check "$CHECK_MOD_KNOWLEDGE_CONTEXT_SIDECAR_PROBE"
 bin/souc check "$CHECK_MOD_SAME_CHECKER_SHADOW_CLASSIFIER_PROBE"
 bin/souc check "$CHECK_MOD_SAME_CHECKER_SHADOW_REJECT_CLASSIFIER_PROBE"
-bin/souc self-hosted/compiler/lean_frontend.sio "$FRONTEND"
+"$ROOT_DIR/bin/souc-lean-single-x86_64" self-hosted/compiler/lean_frontend.sio "$FRONTEND"
 
 if bin/souc run "$PROBE" -- "$POSITIVE_SRC" "$SNOMED_CACHE" "$SNOMED_CACHE_SRC" >"$LOG" 2>&1 &&
    grep -q 'ontology_bundle_directive_found=1' "$LOG" &&

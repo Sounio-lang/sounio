@@ -22,7 +22,7 @@ examples/erdos/verify_lrat_cake.sh
 
 ```bash
 export SOUNIO_SOUC_BIN="$(pwd)/artifacts/self-hosted/souc-self-hosted-x86_64"
-"$SOUNIO_SOUC_BIN" examples/erdos/souc_sat.sio /tmp/souc_sat.elf
+"$SOUNIO_SOUC_BIN" compile examples/erdos/souc_sat.sio -o /tmp/souc_sat.elf
 chmod +x /tmp/souc_sat.elf
 mkdir -p /tmp/cake && cd /tmp/cake
 /tmp/souc_sat.elf 0 4 1 1 /workspace/sounio/examples/erdos/data/degrey_529.edge

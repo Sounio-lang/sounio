@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SOUC_BIN="$ROOT_DIR/bin/souc-linux-x86_64"
+SOUC_BIN="$ROOT_DIR/bin/souc-lean-single-x86_64"
 if [[ ! -x "$SOUC_BIN" ]]; then
     echo "FAIL: compiler not found ($SOUC_BIN)" >&2
     exit 2

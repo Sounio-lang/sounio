@@ -70,7 +70,7 @@ TMO="${CROSS_ENGINE_TIMEOUT:-25}"
 JOBS="${CROSS_ENGINE_JOBS:-$(nproc 2>/dev/null || echo 8)}"
 SOUC="$ROOT_DIR/bin/souc"
 LEAN_ELF="${CROSS_ENGINE_LEAN_ELF:-$ROOT_DIR/bin/souc-lean-single-x86_64}"
-[[ -x "$LEAN_ELF" ]] || LEAN_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
+[[ -x "$LEAN_ELF" ]] || LEAN_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
 
 if [[ ! -x "$SOUC" ]]; then
   echo "[census] FAIL: bin/souc missing" >&2

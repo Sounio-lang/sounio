@@ -26,7 +26,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 for pair in "$CONTROLS:$WORK/atlas-test.elf" "$ADMISSION:$WORK/admission.elf"; do
   src="${pair%%:*}"; out="${pair#*:}"
-  if ! timeout 600 "$SOUC" "$src" "$out" > "$WORK/compile.log" 2>&1; then
+  if ! timeout 600 "$SOUC" compile "$src" -o "$out" > "$WORK/compile.log" 2>&1; then
     tail -20 "$WORK/compile.log" >&2
     gate_fail "$src does not compile"
   fi

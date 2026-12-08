@@ -10,12 +10,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."          # repo root
 ROOT="$PWD"
-SOUC="${SOUNIO_SOUC_BIN:-$ROOT/artifacts/self-hosted/souc-self-hosted-x86_64}"
+SOUC="${SOUNIO_SOUC_BIN:-$ROOT/bin/souc}"
 OUT="formal/lean4/SounioDeGreyUnitDistance.lean"
 TMP="$(mktemp -d)"
 
 # 1. compile + run the Sounio emitter -> data section
-"$SOUC" examples/erdos/degrey_geometry.sio "$TMP/geo.elf" >/dev/null
+"$SOUC" compile examples/erdos/degrey_geometry.sio -o "$TMP/geo.elf" >/dev/null
 chmod +x "$TMP/geo.elf"
 "$TMP/geo.elf" lean > "$TMP/data.lean"
 
