@@ -38,7 +38,7 @@ run_report() {
 
 case "${1:-}" in
   --bootstrap)
-    run_report "$REPO_ROOT/formal" Bootstrap/AxiomReport.lean Bootstrap.SporosX1Comp Sporos.LabelsSound
+    run_report "$REPO_ROOT/formal" Bootstrap/AxiomReport.lean Bootstrap.SporosX1Comp Sporos.LabelsSound Sporos.ShadowSub
     ;;
   "")
     run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore
