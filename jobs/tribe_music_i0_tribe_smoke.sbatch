@@ -20,6 +20,7 @@ BASE=/orangefs/training/claude/tribe-music
 MODEL_ROOT="$BASE/models"
 TRIBE_WEIGHTS="$MODEL_ROOT/tribev2"
 W2V_WEIGHTS="$MODEL_ROOT/w2v-bert-2.0"
+W2V_MODEL_ID=facebook/w2v-bert-2.0
 RESULT_ROOT="$BASE/receipts/tribe-smoke"
 RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}"
 SCRATCH="/tmp/tribe-i0-${SLURM_JOB_ID}"
@@ -75,6 +76,16 @@ git -C "$TRIBE_WEIGHTS" show "$WEIGHTS_COMMIT:config.yaml" > "$SCRATCH/pinned-co
 diff -u "$SCRATCH/pinned-config.yaml" "$TRIBE_WEIGHTS/config.yaml" > "$RESULT_DIR/config-diff.txt" || true
 sha256sum "$TRIBE_WEIGHTS/best.ckpt" "$TRIBE_WEIGHTS/config.yaml" \
   "$W2V_WEIGHTS/model.safetensors" "$W2V_WEIGHTS/conformer_shaw.pt" > "$RESULT_DIR/weights.sha256"
+W2V_REVISION=$(git -C "$W2V_WEIGHTS" rev-parse HEAD)
+W2V_CACHE="$HF_HOME/hub/models--facebook--w2v-bert-2.0"
+W2V_SNAPSHOT="$W2V_CACHE/snapshots/$W2V_REVISION"
+mkdir -p "$W2V_CACHE/refs" "$W2V_SNAPSHOT"
+printf '%s\n' "$W2V_REVISION" > "$W2V_CACHE/refs/main"
+for model_file in config.json preprocessor_config.json model.safetensors conformer_shaw.pt; do
+  ln -s "$W2V_WEIGHTS/$model_file" "$W2V_SNAPSHOT/$model_file"
+done
+printf '%s\n' "$W2V_MODEL_ID" > "$RESULT_DIR/w2v-model-id.txt"
+printf '%s\n' "$W2V_REVISION" > "$RESULT_DIR/w2v-model-revision.txt"
 
 SYNTH_WAV="$SCRATCH/synthetic-30s.wav"
 "$VENV/bin/python" - "$SYNTH_WAV" <<'PY'
@@ -132,7 +143,7 @@ model = TribeModel.from_pretrained(
     checkpoint,
     cache_folder=pathlib.Path(os.environ["HF_HOME"]) / "feature-cache",
     device="cuda",
-    config_update={"data.audio_feature.model_name": str(w2v)},
+    config_update={"data.audio_feature.model_name": "facebook/w2v-bert-2.0"},
 )
 if torch.cuda.is_available():
     torch.cuda.reset_peak_memory_stats()
@@ -162,6 +173,8 @@ record = {
     "llama_vjepa_cache_files": forbidden,
     "hf_cache_file_count": len(cache_files),
     "audio_only": True,
+    "w2v_model_id": "facebook/w2v-bert-2.0",
+    "w2v_model_path_not_used": str(w2v),
     "get_events_dataframe_called": False,
 }
 out.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
