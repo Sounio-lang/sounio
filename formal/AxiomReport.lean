@@ -63,6 +63,9 @@ import N26FactorModel
 #print axioms Sounio.N26.t3b_runtime_disjoint
 #print axioms Sounio.N26.t3c_refuses_without_reason
 #print axioms Sounio.N26.t3c_accepts_declared
+#print axioms Sounio.N26.t3c_accepts_may_disjoint
+#print axioms Sounio.N26.t3c_accepts_runtime_disjoint
+#print axioms Sounio.N26.t3c_none_iff
 #print axioms Sounio.N26.W1
 #print axioms Sounio.N26.W2_cross_patient
 #print axioms Sounio.N26.W2_collapse_one

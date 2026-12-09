@@ -6,7 +6,8 @@ title: N-26 exact correlation factor model
 status: proposed
 last_validated: 2026-12-09
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.n26-factor-model
----
+validated_by: Slurm job 36669 with Lean 4.33.0
+-->
 
 # N-26 exact correlation factor model
 

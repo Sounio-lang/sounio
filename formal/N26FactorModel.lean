@@ -515,6 +515,22 @@ theorem t3c_accepts_declared (A : List (Nat × Nat))
     boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
   simp [boundaryCombine, ha]
 
+theorem t3c_accepts_may_disjoint (A : List (Nat × Nat))
+    (x y : BoundaryInput) (hm : sitesDisjoint x.may y.may) :
+    boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
+  simp [boundaryCombine, hm]
+
+theorem t3c_accepts_runtime_disjoint (A : List (Nat × Nat))
+    (x y : BoundaryInput) (hi : sitesDisjoint x.insts y.insts) :
+    boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
+  simp [boundaryCombine, hi]
+
+theorem t3c_none_iff (A : List (Nat × Nat)) (x y : BoundaryInput) :
+    boundaryCombine A x y = none ↔
+      (¬ sitesDisjoint x.may y.may ∧
+        ¬ sitesDisjoint x.insts y.insts ∧ ¬ declared A x y) := by
+  simp [boundaryCombine]
+
 def programSource : Source := ⟨0, 0, .program⟩
 def etaOneSource : Source := ⟨1, 1, .instance⟩
 def etaTwoSource : Source := ⟨2, 2, .instance⟩
