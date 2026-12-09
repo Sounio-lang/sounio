@@ -1,0 +1,35 @@
+//@ check-only
+//@ requires: madaros
+//@ description: typed syscall membrane slice 0 -- an ioctl wrapper typed `Fd<NvCtl> -> (Fd<NvCtl>, i64) with NvIoctl` checks: the fd is consumed before the perform and rebuilt after, so no linear binding is live across it (E298)
+// check-only, and deliberately no `fn main`: the SIO-417 v1 handler backend runs a perform
+// only in the function that holds the handle, so a program that handles NvIoctl around
+// ioctl_ctl does not lower (lower.sio: "passes a capturing closure ... (#1542)"; Madaros
+// corpus, PR #3821 run 47424518438). The cross-function form is a type-level contract
+// here; the runnable open -> ioctl -> close witness is membrane_fd_phantom_open_ioctl_close.sio.
+// A wrapper consumes the wrapper, not the OS resource: see ADR-034 "Wrapper vs resource".
+struct NvCtl { tag: i64 }
+
+effect NvIoctl { fn ioctl(fd: i64, code: i64) -> i64 }
+
+linear struct Fd<D> {
+    raw: i64,
+}
+
+fn open_ctl() -> Fd<NvCtl> {
+    Fd::<NvCtl> { raw: 3 }
+}
+
+fn sys_ioctl(raw: i64, code: i64) -> i64 with NvIoctl {
+    perform NvIoctl.ioctl(raw, code)
+}
+
+fn ioctl_ctl(fd: Fd<NvCtl>, code: i64) -> (Fd<NvCtl>, i64) with NvIoctl {
+    let Fd { raw } = fd
+    let r = sys_ioctl(raw, code)
+    (Fd::<NvCtl> { raw: raw }, r)
+}
+
+fn close_ctl(fd: Fd<NvCtl>) -> i64 {
+    let Fd { raw } = fd
+    raw
+}

@@ -1,0 +1,47 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: 307
+//@ description: typed syscall membrane slice 0 -- a linear Fd<D> with a phantom device class goes open -> ioctl -> close with matching D; the ioctl is performed as a declared effect discharged by a handler in the program text (no syscall yet)
+// Decision: claude/backlog/2026-12-04-typed-syscall-membrane-decision.md, items 1, 6, 7.
+// The handler backend (SIO-417 v1) runs a perform only in the function that holds the
+// handle, so the ioctl is performed here in main on the fd's raw value, between
+// consuming the Fd and rebuilding it: a perform with a live linear binding is E298.
+
+struct NvCtl { tag: i64 }
+
+effect NvIoctl { fn ioctl(fd: i64, code: i64) -> i64 }
+
+linear struct Fd<D> {
+    raw: i64,
+}
+
+fn open_ctl() -> Fd<NvCtl> {
+    Fd::<NvCtl> { raw: 3 }
+}
+
+fn fd_into_raw(fd: Fd<NvCtl>) -> i64 {
+    let Fd { raw } = fd
+    raw
+}
+
+fn fd_from_raw(raw: i64) -> Fd<NvCtl> {
+    Fd::<NvCtl> { raw: raw }
+}
+
+fn close_ctl(fd: Fd<NvCtl>) -> i64 {
+    let Fd { raw } = fd
+    raw
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<NvIoctl> {
+        let fd = open_ctl()
+        let raw = fd_into_raw(fd)
+        let res = perform NvIoctl.ioctl(raw, 7)
+        let fd2 = fd_from_raw(raw)
+        let c = close_ctl(fd2)
+        res + c - 3
+    } with { on ioctl(d, c) -> resume(d * 100 + c) return(x) -> x }
+    println(r)
+    0
+}
