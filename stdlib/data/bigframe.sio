@@ -176,7 +176,6 @@ pub fn bf_cap_rows(bf: &BigFrame) -> i64 {
 // AGGREGATION
 // ============================================================================
 
-pub fn bf_col_ptr(bf: &BigFrame, c: i64) -> i64 { bf.col_ptrs[c] }
 
 pub fn bf_col_sum(bf: &BigFrame, c: i64) -> f64 {
     if c < 0 { return 0.0 }
@@ -296,7 +295,37 @@ pub fn bfcm_get(col: &BfColMut, i: i64) -> f64 with Panic {
     read_f64(col.data, i)
 }
 
-pub fn bfcm_set(col: &BfColMut, i: i64, v: f64) with Mut, Panic {
+pub fn bfcm_set(col: &!BfColMut, i: i64, v: f64) with Mut, Panic {
     if i < 0 || i >= col.len { panic("bigframe column view: row outside [0, cap_rows)") }
     write_f64(col.data, i, v)
+}
+
+// ============================================================================
+// CHECKED COLUMN SET (Raw decision 11, decision 12)
+// ============================================================================
+//
+// A read-only view of up to 8 adjacent columns, for row loops that read several feature
+// columns at once (bigframe_ml multivariate group fits). It replaces the table of raw column
+// addresses that those loops used to fill from bf_col_ptr, which no longer exists: column
+// addresses do not leave this module. Every access checks the column index against n and the
+// row against the capacity, and panics outside them, like BfCol.
+//
+pub struct BfCols {
+    ptrs: [i64; 8],
+    n: i64,
+    len: i64,
+}
+
+pub fn bf_cols(bf: &BigFrame, c0: i64, n: i64) -> BfCols with Panic {
+    if n < 1 || n > 8 || c0 < 0 || c0 + n > bf.n_cols { panic("bf_cols: columns outside [0, n_cols) or count outside [1, 8]") }
+    var ptrs: [i64; 8] = [0; 8]
+    var j: i64 = 0
+    while j < n { ptrs[j] = bf.col_ptrs[c0 + j]; j = j + 1 }
+    BfCols { ptrs: ptrs, n: n, len: bf.cap_rows }
+}
+
+pub fn bfcs_get(cols: &BfCols, j: i64, i: i64) -> f64 with Panic {
+    if j < 0 || j >= cols.n { panic("bigframe column set: column outside [0, n)") }
+    if i < 0 || i >= cols.len { panic("bigframe column view: row outside [0, cap_rows)") }
+    read_f64(cols.ptrs[j] as *mut f64, i)
 }

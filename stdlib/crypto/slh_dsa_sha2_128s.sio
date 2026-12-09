@@ -1,0 +1,693 @@
+//! stdlib/crypto/slh_dsa_sha2_128s.sio — SLH-DSA-SHA2-128s signature verification (FIPS 205)
+//!
+//! Pure Sounio Layer 1 verifier (verification ONLY; no key generation, no signing).
+//! Implements FIPS 205 (August 2024):
+//!   - Parameter set: SLH-DSA-SHA2-128s (Section 11, Table 2)
+//!   - External pure verification: slh_verify (Algorithm 24)
+//!   - Internal verification: slh_verify_internal (Algorithm 20)
+//!   - FORS verification: slh_fors_pk_from_sig (Algorithm 17)
+//!   - Hypertree / XMSS / WOTS+ verification: Algorithms 8, 11, 13
+//!   - SHA-2 Category 1 instantiation with 22-byte compressed ADRS^c (Section 11.2.1)
+//!
+//! Data layout:
+//!   - Single immutable borrowed &[u8] input buffer + integer offsets
+//!   - Signature parsed in place: R at +0 (16 B), SIG_FORS at +16 (2912 B), SIG_HT at +2928 (4928 B)
+//!   - Public key parsed in place: PK.seed at +0 (16 B), PK.root at +16 (16 B)
+//!   - Lengths checked once at entry before any hash call
+
+use crypto::sha256::{
+    SHA256State, SHA256Digest,
+    sha256_init, sha256_compress, sha256_update_byte, sha256_finalize,
+}
+
+// ============================================================================
+// FIPS 205 (August 2024), Section 11, Table 2: SLH-DSA-SHA2-128s parameters
+// ============================================================================
+// Row SLH-DSA-SHA2-128s:
+//   n = 16, h = 63, d = 7, h' = 9, a = 12, k = 14, lg_w = 4, m = 30
+//   Security category = 1, PK bytes = 32, Signature bytes = 7856
+// Derived WOTS+ parameters (Section 5, Equations 5.1-5.4):
+//   w = 2^lg_w = 16
+//   len1 = ceil(8 * n / lg_w) = 32
+//   len2 = floor(log2(len1 * (w - 1)) / lg_w) + 1 = 3
+//   len  = len1 + len2 = 35
+
+pub let SLH_N: i64 = 16
+pub let SLH_H: i64 = 63
+pub let SLH_D: i64 = 7
+pub let SLH_HP: i64 = 9
+pub let SLH_A: i64 = 12
+pub let SLH_K: i64 = 14
+pub let SLH_LG_W: i64 = 4
+pub let SLH_W: i64 = 16
+pub let SLH_M: i64 = 30
+pub let SLH_PK_BYTES: i64 = 32
+pub let SLH_SIG_BYTES: i64 = 7856
+
+pub let SLH_LEN1: i64 = 32
+pub let SLH_LEN2: i64 = 3
+pub let SLH_LEN: i64 = 35
+pub let SLH_MAX_CTX_BYTES: i64 = 255
+
+// Signature component offsets relative to sig_off (FIPS 205 §9.2 / Table 2)
+pub let SLH_OFF_R: i64 = 0
+pub let SLH_OFF_FORS: i64 = 16
+pub let SLH_OFF_HT: i64 = 2928
+
+let SLH_FORS_ELEM_BYTES: i64 = 208    // (1 + a) * n = 13 * 16
+let SLH_WOTS_BYTES: i64 = 560         // len * n = 35 * 16
+let SLH_XMSS_BYTES: i64 = 704         // (len + h') * n = 44 * 16
+let SLH_MD_BYTES: i64 = 21            // ceil(k * a / 8) = ceil(168 / 8)
+let SLH_TREE_BYTES: i64 = 7           // ceil((h - h') / 8) = ceil(54 / 8)
+let SLH_LEAF_BYTES: i64 = 2           // ceil(h' / 8) = ceil(9 / 8)
+let SLH_TREE_MASK: i64 = 0x003FFFFFFFFFFFFF // 2^(h - h') - 1 = 2^54 - 1
+let SLH_LEAF_MASK: i64 = 511          // 2^h' - 1 = 2^9 - 1
+
+// ADRS type constants (FIPS 205 §4.2, Table 1)
+let ADRS_WOTS_HASH: i64 = 0
+let ADRS_WOTS_PK: i64 = 1
+let ADRS_TREE: i64 = 2
+let ADRS_FORS_TREE: i64 = 3
+let ADRS_FORS_ROOTS: i64 = 4
+
+// Instrumentation counter for sha256_compress calls per verification (P2e / P2d).
+// WORKAROUND (Madaros defect: positive i64 in a module global tripped the region
+// store barrier as a false handle id, exit 182 handles full, job 35778): store
+// the counter negated (0, -1, -2, ...) so the unsigned 64-bit word stays above
+// RuntimeContext.heap_cursor. To be removed when the Madaros fix lands.
+var SLH_COMPRESS_NEG: i64 = 0
+
+pub fn slh_reset_compress_count() with Mut {
+    SLH_COMPRESS_NEG = 0
+}
+
+pub fn slh_get_compress_count() -> i64 {
+    0 - SLH_COMPRESS_NEG
+}
+
+// ============================================================================
+// SHA-256 HELPERS & MIDSTATE COMPRESSION (FIPS 205 §11.2.1)
+// ============================================================================
+
+fn slh_compress(h: [i64; 8], block: [u8; 64]) -> [i64; 8] with Mut, Panic, Div {
+    SLH_COMPRESS_NEG = SLH_COMPRESS_NEG - 1
+    return sha256_compress(h, block)
+}
+
+struct SlhStream {
+    state: SHA256State,
+    total: i64,
+}
+
+fn slh_stream_init() -> SlhStream {
+    SlhStream {
+        state: sha256_init(),
+        total: 0,
+    }
+}
+
+fn slh_stream_byte(s: &!SlhStream, b: i64) with Mut, Panic, Div {
+    sha256_update_byte(&!(*s).state, b & 255)
+    (*s).total = (*s).total + 1
+    if ((*s).total & 63) == 0 {
+        SLH_COMPRESS_NEG = SLH_COMPRESS_NEG - 1
+    }
+}
+
+fn slh_stream_buf(s: &!SlhStream, buf: &[u8], off: i64, len: i64) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < len {
+        let b = (buf[(off + i) as usize] as i64) & 255
+        slh_stream_byte(s, b)
+        i = i + 1
+    }
+}
+
+fn slh_stream_zeros(s: &!SlhStream, count: i64) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < count {
+        slh_stream_byte(s, 0)
+        i = i + 1
+    }
+}
+
+fn slh_stream_finalize(s: SlhStream) -> SHA256Digest with Mut, Panic, Div {
+    let rem = s.total & 63
+    if rem >= 56 {
+        SLH_COMPRESS_NEG = SLH_COMPRESS_NEG - 2
+    } else {
+        SLH_COMPRESS_NEG = SLH_COMPRESS_NEG - 1
+    }
+    return sha256_finalize(s.state)
+}
+
+fn slh_read_u8(buf: &[u8], off: i64) -> i64 with Panic {
+    (buf[off as usize] as i64) & 255
+}
+
+// Check that [off, off + len) fits inside buf without integer overflow.
+fn slh_span_valid(buf_len: i64, off: i64, len: i64) -> bool {
+    if off < 0 || len < 0 { return false }
+    if off > buf_len { return false }
+    if len > buf_len - off { return false }
+    return true
+}
+
+// Precompute SHA-256 midstate for PK.seed || 0^48 (one 64-byte compression block).
+fn slh_precompute_midstate(buf: &[u8], pk_seed_off: i64) -> [i64; 8] with Mut, Panic, Div {
+    let iv: [i64; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    ]
+    var block: [u8; 64] = [0; 64]
+    var i: i64 = 0
+    while i < SLH_N {
+        block[i as usize] = slh_read_u8(buf, pk_seed_off + i) as u8
+        i = i + 1
+    }
+    return slh_compress(iv, block)
+}
+
+// Build 22-byte compressed ADRS^c (FIPS 205 §11.2):
+//   [0]      layer address (LSB of 4-byte layer)
+//   [1..9]   tree address (low 8 bytes of 12-byte tree address, big-endian)
+//   [9]      type (LSB of 4-byte type)
+//   [10..14] word 5 (key pair address / 0 for TREE), big-endian u32
+//   [14..18] word 6 (chain address / tree height), big-endian u32
+//   [18..22] word 7 (hash address / tree index), big-endian u32
+fn slh_make_adrsc(adrsc: &![u8; 22], layer: i64, tree: i64, adrs_type: i64, w5: i64, w6: i64, w7: i64) with Mut, Panic {
+    (*adrsc)[0] = (layer & 255) as u8
+    (*adrsc)[1] = ((tree >> 56) & 255) as u8
+    (*adrsc)[2] = ((tree >> 48) & 255) as u8
+    (*adrsc)[3] = ((tree >> 40) & 255) as u8
+    (*adrsc)[4] = ((tree >> 32) & 255) as u8
+    (*adrsc)[5] = ((tree >> 24) & 255) as u8
+    (*adrsc)[6] = ((tree >> 16) & 255) as u8
+    (*adrsc)[7] = ((tree >>  8) & 255) as u8
+    (*adrsc)[8] = (tree & 255) as u8
+    (*adrsc)[9] = (adrs_type & 255) as u8
+    (*adrsc)[10] = ((w5 >> 24) & 255) as u8
+    (*adrsc)[11] = ((w5 >> 16) & 255) as u8
+    (*adrsc)[12] = ((w5 >>  8) & 255) as u8
+    (*adrsc)[13] = (w5 & 255) as u8
+    (*adrsc)[14] = ((w6 >> 24) & 255) as u8
+    (*adrsc)[15] = ((w6 >> 16) & 255) as u8
+    (*adrsc)[16] = ((w6 >>  8) & 255) as u8
+    (*adrsc)[17] = (w6 & 255) as u8
+    (*adrsc)[18] = ((w7 >> 24) & 255) as u8
+    (*adrsc)[19] = ((w7 >> 16) & 255) as u8
+    (*adrsc)[20] = ((w7 >>  8) & 255) as u8
+    (*adrsc)[21] = (w7 & 255) as u8
+}
+
+// Extract 16-byte truncated digest from SHA-256 state words h[0..4].
+fn slh_words_to_16(h: &[i64; 8], out: &![u8; 16]) with Mut, Panic {
+    var wi: i64 = 0
+    while wi < 4 {
+        let word = (*h)[wi as usize]
+        (*out)[(wi * 4 + 0) as usize] = ((word >> 24) & 255) as u8
+        (*out)[(wi * 4 + 1) as usize] = ((word >> 16) & 255) as u8
+        (*out)[(wi * 4 + 2) as usize] = ((word >>  8) & 255) as u8
+        (*out)[(wi * 4 + 3) as usize] = (word & 255) as u8
+        wi = wi + 1
+    }
+}
+
+// F(PK.seed, ADRS, M_1) over in-memory 16-byte working state.
+// Total SHA-256 input = 64 (midstate) + 22 (ADRS^c) + 16 (M_1) = 102 bytes = 816 bits (0x0330).
+// Hand-padded into one 64-byte block after the midstate.
+fn slh_f_mem(midstate: &[i64; 8], adrsc: &[u8; 22], m1: &[u8; 16], out: &![u8; 16]) with Mut, Panic, Div {
+    var block: [u8; 64] = [0; 64]
+    var i: i64 = 0
+    while i < 22 {
+        block[i as usize] = (*adrsc)[i as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < SLH_N {
+        block[(22 + i) as usize] = (*m1)[i as usize]
+        i = i + 1
+    }
+    block[38] = 0x80 as u8
+    block[62] = 0x03 as u8
+    block[63] = 0x30 as u8
+    let h_out = slh_compress(*midstate, block)
+    slh_words_to_16(&h_out, out)
+}
+
+// F(PK.seed, ADRS, M_1) reading 16-byte M_1 directly in place from buf[m1_off..m1_off+16].
+fn slh_f_buf(midstate: &[i64; 8], adrsc: &[u8; 22], buf: &[u8], m1_off: i64, out: &![u8; 16]) with Mut, Panic, Div {
+    var block: [u8; 64] = [0; 64]
+    var i: i64 = 0
+    while i < 22 {
+        block[i as usize] = (*adrsc)[i as usize]
+        i = i + 1
+    }
+    i = 0
+    while i < SLH_N {
+        block[(22 + i) as usize] = slh_read_u8(buf, m1_off + i) as u8
+        i = i + 1
+    }
+    block[38] = 0x80 as u8
+    block[62] = 0x03 as u8
+    block[63] = 0x30 as u8
+    let h_out = slh_compress(*midstate, block)
+    slh_words_to_16(&h_out, out)
+}
+
+// H(PK.seed, ADRS, left || right) combining an in-memory 16-byte node with an in-place
+// 16-byte authentication path node from buf[auth_off..auth_off+16].
+// Total SHA-256 input = 64 (midstate) + 22 (ADRS^c) + 32 (M_2) = 118 bytes = 944 bits (0x03B0).
+// Fits in one hand-padded 64-byte block after the midstate (22 + 32 = 54 <= 55).
+fn slh_h_node_buf(
+    midstate: &[i64; 8],
+    adrsc: &[u8; 22],
+    node: &[u8; 16],
+    buf: &[u8],
+    auth_off: i64,
+    node_is_left: bool,
+    out: &![u8; 16],
+) with Mut, Panic, Div {
+    var block: [u8; 64] = [0; 64]
+    var i: i64 = 0
+    while i < 22 {
+        block[i as usize] = (*adrsc)[i as usize]
+        i = i + 1
+    }
+    if node_is_left {
+        i = 0
+        while i < SLH_N {
+            block[(22 + i) as usize] = (*node)[i as usize]
+            block[(38 + i) as usize] = slh_read_u8(buf, auth_off + i) as u8
+            i = i + 1
+        }
+    } else {
+        i = 0
+        while i < SLH_N {
+            block[(22 + i) as usize] = slh_read_u8(buf, auth_off + i) as u8
+            block[(38 + i) as usize] = (*node)[i as usize]
+            i = i + 1
+        }
+    }
+    block[54] = 0x80 as u8
+    block[62] = 0x03 as u8
+    block[63] = 0xB0 as u8
+    let h_out = slh_compress(*midstate, block)
+    slh_words_to_16(&h_out, out)
+}
+
+// Initialize a streaming T_l(PK.seed, ADRS, ...) absorption:
+// feeds PK.seed (16 B) || 0^48 || ADRS^c (22 B).
+fn slh_tl_start(buf: &[u8], pk_seed_off: i64, adrsc: &[u8; 22]) -> SlhStream with Mut, Panic, Div {
+    var st = slh_stream_init()
+    slh_stream_buf(&!st, buf, pk_seed_off, SLH_N)
+    slh_stream_zeros(&!st, 48)
+    var i: i64 = 0
+    while i < 22 {
+        slh_stream_byte(&!st, ((*adrsc)[i as usize] as i64) & 255)
+        i = i + 1
+    }
+    return st
+}
+
+fn slh_tl_absorb_16(st: &!SlhStream, chunk: &[u8; 16]) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < SLH_N {
+        slh_stream_byte(st, ((*chunk)[i as usize] as i64) & 255)
+        i = i + 1
+    }
+}
+
+fn slh_tl_finish(st: SlhStream, out: &![u8; 16]) with Mut, Panic, Div {
+    let digest = slh_stream_finalize(st)
+    var i: i64 = 0
+    while i < SLH_N {
+        (*out)[i as usize] = digest.bytes[i as usize]
+        i = i + 1
+    }
+}
+
+// H_msg(R, PK.seed, PK.root, M') -> 30-byte digest (FIPS 205 §11.2.1):
+//   inner = SHA-256(R || PK.seed || PK.root || [0x00 || ctx_len || ctx] || M)
+//   H_msg = MGF1-SHA-256(R || PK.seed || inner, m = 30)
+// Since m = 30 < 32, only counter = 0x00000000 is needed.
+fn slh_h_msg(
+    buf: &[u8],
+    sig_off: i64,
+    pk_off: i64,
+    has_ctx: bool,
+    ctx_off: i64,
+    ctx_len: i64,
+    msg_off: i64,
+    msg_len: i64,
+    out_digest: &![u8; 30],
+) with Mut, Panic, Div {
+    var st_in = slh_stream_init()
+    // R (16 B), PK.seed (16 B), PK.root (16 B)
+    slh_stream_buf(&!st_in, buf, sig_off + SLH_OFF_R, SLH_N)
+    slh_stream_buf(&!st_in, buf, pk_off, SLH_PK_BYTES)
+    if has_ctx {
+        slh_stream_byte(&!st_in, 0)
+        slh_stream_byte(&!st_in, ctx_len & 255)
+        slh_stream_buf(&!st_in, buf, ctx_off, ctx_len)
+    }
+    slh_stream_buf(&!st_in, buf, msg_off, msg_len)
+    let inner = slh_stream_finalize(st_in)
+
+    var st_mgf = slh_stream_init()
+    slh_stream_buf(&!st_mgf, buf, sig_off + SLH_OFF_R, SLH_N)
+    slh_stream_buf(&!st_mgf, buf, pk_off, SLH_N)
+    var i: i64 = 0
+    while i < 32 {
+        slh_stream_byte(&!st_mgf, (inner.bytes[i as usize] as i64) & 255)
+        i = i + 1
+    }
+    slh_stream_zeros(&!st_mgf, 4)
+    let mgf = slh_stream_finalize(st_mgf)
+    i = 0
+    while i < SLH_M {
+        (*out_digest)[i as usize] = mgf.bytes[i as usize]
+        i = i + 1
+    }
+}
+
+// ============================================================================
+// FORS VERIFICATION — FIPS 205 Algorithm 17
+// ============================================================================
+
+// Decode 14 12-bit FORS indices from digest[0..21] (base_2b with b = 12, out_len = 14).
+fn slh_fors_indices(digest: &[u8; 30], indices: &![i64; 14]) with Mut, Panic {
+    var in_idx: i64 = 0
+    var bits: i64 = 0
+    var total: i64 = 0
+    var out_idx: i64 = 0
+    while out_idx < SLH_K {
+        while bits < SLH_A {
+            let b = ((*digest)[in_idx as usize] as i64) & 255
+            total = (total << 8) | b
+            in_idx = in_idx + 1
+            bits = bits + 8
+        }
+        bits = bits - SLH_A
+        (*indices)[out_idx as usize] = (total >> bits) & 4095
+        out_idx = out_idx + 1
+    }
+}
+
+fn slh_fors_pk_from_sig(
+    buf: &[u8],
+    sig_off: i64,
+    pk_off: i64,
+    midstate: &[i64; 8],
+    digest: &[u8; 30],
+    tree: i64,
+    keypair: i64,
+    out_pk_fors: &![u8; 16],
+) with Mut, Panic, Div {
+    var indices: [i64; 14] = [0; 14]
+    slh_fors_indices(digest, &!indices)
+
+    var roots_adrsc: [u8; 22] = [0; 22]
+    slh_make_adrsc(&!roots_adrsc, 0, tree, ADRS_FORS_ROOTS, keypair, 0, 0)
+    var roots_stream = slh_tl_start(buf, pk_off, &roots_adrsc)
+
+    var adrsc: [u8; 22] = [0; 22]
+    var node: [u8; 16] = [0; 16]
+    var tmp: [u8; 16] = [0; 16]
+
+    var i: i64 = 0
+    while i < SLH_K {
+        let elem_off = sig_off + SLH_OFF_FORS + i * SLH_FORS_ELEM_BYTES
+        let idx = indices[i as usize]
+        let leaf_tree_idx = (i << 12) + idx
+
+        // Leaf node: F(PK.seed, ADRS, sk)
+        slh_make_adrsc(&!adrsc, 0, tree, ADRS_FORS_TREE, keypair, 0, leaf_tree_idx)
+        slh_f_buf(midstate, &adrsc, buf, elem_off, &!node)
+
+        // Walk authentication path of height a = 12
+        var j: i64 = 0
+        while j < SLH_A {
+            let auth_off = elem_off + SLH_N + j * SLH_N
+            let parent_idx = leaf_tree_idx >> ((j + 1) as u8)
+            slh_make_adrsc(&!adrsc, 0, tree, ADRS_FORS_TREE, keypair, j + 1, parent_idx)
+            let is_left = ((idx >> (j as u8)) & 1) == 0
+            slh_h_node_buf(midstate, &adrsc, &node, buf, auth_off, is_left, &!tmp)
+            var bi: i64 = 0
+            while bi < SLH_N {
+                node[bi as usize] = tmp[bi as usize]
+                bi = bi + 1
+            }
+            j = j + 1
+        }
+
+        slh_tl_absorb_16(&!roots_stream, &node)
+        i = i + 1
+    }
+
+    slh_tl_finish(roots_stream, out_pk_fors)
+}
+
+// ============================================================================
+// WOTS+, XMSS & HYPERTREE VERIFICATION — FIPS 205 Algorithms 8, 11, 13
+// ============================================================================
+
+fn slh_wots_pk_from_sig(
+    buf: &[u8],
+    wots_off: i64,
+    pk_off: i64,
+    midstate: &[i64; 8],
+    m_in: &[u8; 16],
+    layer: i64,
+    tree: i64,
+    keypair: i64,
+    out_pk_wots: &![u8; 16],
+) with Mut, Panic, Div {
+    // base_2b(M, 4, 32) + checksum base_2b(csum << 4, 4, 3)
+    var msg: [i64; 35] = [0; 35]
+    var csum: i64 = 0
+    var i: i64 = 0
+    while i < SLH_N {
+        let byte = ((*m_in)[i as usize] as i64) & 255
+        let hi = (byte >> 4) & 15
+        let lo = byte & 15
+        msg[(i * 2) as usize] = hi
+        msg[(i * 2 + 1) as usize] = lo
+        csum = csum + (15 - hi) + (15 - lo)
+        i = i + 1
+    }
+    // (len2 * lg_w) mod 8 = (3 * 4) mod 8 = 4 -> csum <<= (8 - 4) = 4
+    let csum_shifted = csum << 4
+    let cb0 = (csum_shifted >> 8) & 255
+    let cb1 = csum_shifted & 255
+    msg[32] = (cb0 >> 4) & 15
+    msg[33] = cb0 & 15
+    msg[34] = (cb1 >> 4) & 15
+
+    var pk_adrsc: [u8; 22] = [0; 22]
+    slh_make_adrsc(&!pk_adrsc, layer, tree, ADRS_WOTS_PK, keypair, 0, 0)
+    var pk_stream = slh_tl_start(buf, pk_off, &pk_adrsc)
+
+    var adrsc: [u8; 22] = [0; 22]
+    var chain_node: [u8; 16] = [0; 16]
+    var next_node: [u8; 16] = [0; 16]
+
+    i = 0
+    while i < SLH_LEN {
+        let sig_i_off = wots_off + i * SLH_N
+        var bi: i64 = 0
+        while bi < SLH_N {
+            chain_node[bi as usize] = slh_read_u8(buf, sig_i_off + bi) as u8
+            bi = bi + 1
+        }
+        var j: i64 = msg[i as usize]
+        while j < 15 {
+            slh_make_adrsc(&!adrsc, layer, tree, ADRS_WOTS_HASH, keypair, i, j)
+            slh_f_mem(midstate, &adrsc, &chain_node, &!next_node)
+            bi = 0
+            while bi < SLH_N {
+                chain_node[bi as usize] = next_node[bi as usize]
+                bi = bi + 1
+            }
+            j = j + 1
+        }
+        slh_tl_absorb_16(&!pk_stream, &chain_node)
+        i = i + 1
+    }
+
+    slh_tl_finish(pk_stream, out_pk_wots)
+}
+
+fn slh_xmss_pk_from_sig(
+    buf: &[u8],
+    xmss_off: i64,
+    pk_off: i64,
+    midstate: &[i64; 8],
+    m_in: &[u8; 16],
+    layer: i64,
+    tree: i64,
+    idx: i64,
+    out_node: &![u8; 16],
+) with Mut, Panic, Div {
+    var node: [u8; 16] = [0; 16]
+    slh_wots_pk_from_sig(buf, xmss_off, pk_off, midstate, m_in, layer, tree, idx, &!node)
+
+    let auth_base = xmss_off + SLH_WOTS_BYTES
+    var adrsc: [u8; 22] = [0; 22]
+    var tmp: [u8; 16] = [0; 16]
+    var k: i64 = 0
+    while k < SLH_HP {
+        let auth_off = auth_base + k * SLH_N
+        let parent_idx = idx >> ((k + 1) as u8)
+        // Word 5 is 0 for TREE ADRS (FIPS 205 §4.2 / Alg. 11)
+        slh_make_adrsc(&!adrsc, layer, tree, ADRS_TREE, 0, k + 1, parent_idx)
+        let is_left = ((idx >> (k as u8)) & 1) == 0
+        slh_h_node_buf(midstate, &adrsc, &node, buf, auth_off, is_left, &!tmp)
+        var bi: i64 = 0
+        while bi < SLH_N {
+            node[bi as usize] = tmp[bi as usize]
+            bi = bi + 1
+        }
+        k = k + 1
+    }
+
+    var bi: i64 = 0
+    while bi < SLH_N {
+        (*out_node)[bi as usize] = node[bi as usize]
+        bi = bi + 1
+    }
+}
+
+fn slh_ht_verify(
+    buf: &[u8],
+    sig_off: i64,
+    pk_off: i64,
+    midstate: &[i64; 8],
+    pk_fors: &[u8; 16],
+    idx_tree_in: i64,
+    idx_leaf_in: i64,
+) -> bool with Mut, Panic, Div {
+    var cur_msg: [u8; 16] = [0; 16]
+    var next_msg: [u8; 16] = [0; 16]
+    var bi: i64 = 0
+    while bi < SLH_N {
+        cur_msg[bi as usize] = (*pk_fors)[bi as usize]
+        bi = bi + 1
+    }
+
+    var cur_tree: i64 = idx_tree_in
+    var cur_leaf: i64 = idx_leaf_in
+    var layer: i64 = 0
+    while layer < SLH_D {
+        if layer > 0 {
+            cur_leaf = cur_tree & SLH_LEAF_MASK
+            cur_tree = cur_tree >> 9
+        }
+        let xmss_off = sig_off + SLH_OFF_HT + layer * SLH_XMSS_BYTES
+        slh_xmss_pk_from_sig(buf, xmss_off, pk_off, midstate, &cur_msg, layer, cur_tree, cur_leaf, &!next_msg)
+        bi = 0
+        while bi < SLH_N {
+            cur_msg[bi as usize] = next_msg[bi as usize]
+            bi = bi + 1
+        }
+        layer = layer + 1
+    }
+
+    // Compare computed root against PK.root (at pk_off + 16 .. pk_off + 32)
+    var diff: i64 = 0
+    bi = 0
+    while bi < SLH_N {
+        let got = (cur_msg[bi as usize] as i64) & 255
+        let want = slh_read_u8(buf, pk_off + SLH_N + bi)
+        diff = diff | (got ^ want)
+        bi = bi + 1
+    }
+    return diff == 0
+}
+
+// Shared core for Algorithms 20 and 24 after entry length and span validation.
+fn slh_verify_core(
+    buf: &[u8],
+    msg_off: i64,
+    msg_len: i64,
+    sig_off: i64,
+    has_ctx: bool,
+    ctx_off: i64,
+    ctx_len: i64,
+    pk_off: i64,
+) -> bool with Mut, Panic, Div {
+    var digest: [u8; 30] = [0; 30]
+    slh_h_msg(buf, sig_off, pk_off, has_ctx, ctx_off, ctx_len, msg_off, msg_len, &!digest)
+
+    // Parse idx_tree (7 bytes at digest[21..28]) and idx_leaf (2 bytes at digest[28..30])
+    var idx_tree: i64 = 0
+    var i: i64 = 0
+    while i < SLH_TREE_BYTES {
+        let b = (digest[(SLH_MD_BYTES + i) as usize] as i64) & 255
+        idx_tree = (idx_tree << 8) | b
+        i = i + 1
+    }
+    idx_tree = idx_tree & SLH_TREE_MASK
+
+    let lb0 = (digest[(SLH_MD_BYTES + SLH_TREE_BYTES) as usize] as i64) & 255
+    let lb1 = (digest[(SLH_MD_BYTES + SLH_TREE_BYTES + 1) as usize] as i64) & 255
+    let idx_leaf = ((lb0 << 8) | lb1) & SLH_LEAF_MASK
+
+    let midstate = slh_precompute_midstate(buf, pk_off)
+    var pk_fors: [u8; 16] = [0; 16]
+    slh_fors_pk_from_sig(buf, sig_off, pk_off, &midstate, &digest, idx_tree, idx_leaf, &!pk_fors)
+
+    return slh_ht_verify(buf, sig_off, pk_off, &midstate, &pk_fors, idx_tree, idx_leaf)
+}
+
+// ============================================================================
+// PUBLIC VERIFICATION ENTRY POINTS — FIPS 205 Algorithms 20 & 24
+// ============================================================================
+
+// FIPS 205 Algorithm 20: slh_verify_internal(M, SIG, PK) for SLH-DSA-SHA2-128s.
+// Lengths are checked at entry before any hash call.
+pub fn slh_verify_internal(
+    buf: &[u8],
+    msg_off: i64,
+    msg_len: i64,
+    sig_off: i64,
+    sig_len: i64,
+    pk_off: i64,
+    pk_len: i64,
+) -> bool with Mut, Panic, Div {
+    if pk_len != SLH_PK_BYTES || sig_len != SLH_SIG_BYTES || msg_len < 0 {
+        return false
+    }
+    let buf_len = buf.len() as i64
+    if !slh_span_valid(buf_len, pk_off, pk_len) { return false }
+    if !slh_span_valid(buf_len, sig_off, sig_len) { return false }
+    if !slh_span_valid(buf_len, msg_off, msg_len) { return false }
+    return slh_verify_core(buf, msg_off, msg_len, sig_off, false, 0, 0, pk_off)
+}
+
+// FIPS 205 Algorithm 24: slh_verify(M, SIG, ctx, PK) pure mode for SLH-DSA-SHA2-128s.
+// Lengths (including |ctx| <= 255) are checked at entry before any hash call.
+pub fn slh_verify(
+    buf: &[u8],
+    msg_off: i64,
+    msg_len: i64,
+    sig_off: i64,
+    sig_len: i64,
+    ctx_off: i64,
+    ctx_len: i64,
+    pk_off: i64,
+    pk_len: i64,
+) -> bool with Mut, Panic, Div {
+    if pk_len != SLH_PK_BYTES || sig_len != SLH_SIG_BYTES {
+        return false
+    }
+    if ctx_len < 0 || ctx_len > SLH_MAX_CTX_BYTES || msg_len < 0 {
+        return false
+    }
+    let buf_len = buf.len() as i64
+    if !slh_span_valid(buf_len, pk_off, pk_len) { return false }
+    if !slh_span_valid(buf_len, sig_off, sig_len) { return false }
+    if !slh_span_valid(buf_len, ctx_off, ctx_len) { return false }
+    if !slh_span_valid(buf_len, msg_off, msg_len) { return false }
+    return slh_verify_core(buf, msg_off, msg_len, sig_off, true, ctx_off, ctx_len, pk_off)
+}

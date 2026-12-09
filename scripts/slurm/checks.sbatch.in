@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=train-checks
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=normal
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox,gpuorangefs-r770-proxmox
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=80G
+#SBATCH --time=06:30:00
+#SBATCH --chdir=/tmp
+#SBATCH --no-requeue
+#SBATCH --output=@OUTPUT_DIR@/checks-%j.log
+# PREDICTION: the canonical CHECKS environment has zero code failures, ontology rc 0, and all four known slow tests pass under a 120 s limit.
+pin=@COMMIT@
+set -euo pipefail
+work=/tmp/train-checks-$SLURM_JOB_ID
+out=@OUTPUT_DIR@/$SLURM_JOB_ID
+mkdir -p "$work"/{home,tmp} "$out"
+export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
+awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > "$work/ca.crt"
+grep -q 'BEGIN CERTIFICATE' "$work/ca.crt"
+git init -q "$work/src"
+cd "$work/src"
+git -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$pin"
+printf '%s\n' "$pin" > "$out/head"
+ulimit -s 1048576
+export SOUNIO_STDLIB_PATH="$PWD/stdlib" out work pin
+step() {
+  local n=$1; shift
+  srun -N1 -n1 -c "${SLURM_CPUS_PER_TASK}" --chdir=/tmp --mem=0 --job-name="r-$n" \
+    bash -c 'cd "$work/src" && exec "$@"' train2-step "$@" </dev/null
+}
+toolchain=/orangefs/training/claude/train/integrator/35035/toolchain.tar.gz
+printf '%s  %s\n' 3faecf88650efbfe77e256500d7fb702e7e24880a089972d74c92a2e995eb00f "$toolchain" | sha256sum -c
+step toolchain-unpack tar -xzf "$toolchain" -C "$work"
+export PATH="$work/toolchain/bin:$PATH"
+make --version > "$out/make-version"
+cc --version > "$out/cc-version"
+jq --version > "$out/jq-version"
+export CUDA_VISIBLE_DEVICES=""
+printf 'CUDA_VISIBLE_DEVICES=%s\n' "$CUDA_VISIBLE_DEVICES" > "$out/device-context"
+ls -l /dev/nvidiactl >> "$out/device-context" 2>&1 || true
+export SOUNIO_SELFHOST_HOST_GATE_DIR="$work/selfhost"
+export SOUNIO_FORCE_SOURCE_BOOTSTRAP=1
+step materialize bash scripts/lib/materialize_madaros_prebuilt.sh > "$out/materialize.log" 2>&1
+cat > "$work/native_stage2.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$work/src"
+d="$SOUNIO_SELFHOST_HOST_GATE_DIR/artifacts"; mkdir -p "$d"
+bash scripts/ci/build_native_souc.sh "$d/souc-host"
+"$d/souc-host" self-hosted/compiler/lean_single.sio "$d/souc-stage2" --target x86_64-linux
+chmod +x "$d/souc-stage2"
+"$d/souc-stage2" self-hosted/compiler/lean_single.sio "$d/souc-stage3" --target x86_64-linux
+chmod +x "$d/souc-stage3"
+[ "$(head -c 6 "$d/souc-stage2" | od -An -tu1 | tr -s ' ')" = " 127 69 76 70 2 1" ]
+[ "$(dd if="$d/souc-stage2" bs=1 skip=18 count=2 2>/dev/null | od -An -tu2 | tr -d ' ')" = "62" ]
+cmp "$d/souc-stage2" "$d/souc-stage3"
+sha256sum "$d/souc-stage2" "$d/souc-stage3" > "$out/native-fixed-point.sha256"
+"$d/souc-stage2" examples/hello.sio "$d/hello" --target x86_64-linux
+chmod +x "$d/hello"
+test "$("$d/hello")" = "Hello, Sounio"
+EOF
+chmod +x "$work/native_stage2.sh"
+step native-stage2 bash "$work/native_stage2.sh" > "$out/selfhost.log" 2>&1
+# Match the train-1 retry3 environment: the source-bootstrap/Madaros hints are
+# not exported to ontology or the suite, and the stage2 binary is installed
+# only after ontology has selected its own default path.
+unset SOUNIO_FORCE_SOURCE_BOOTSTRAP SOUNIO_NATIVE_SEED
+unset SOUNIO_TEST_SOUC_BIN
+export SOUNIO_TEST_JOBS=2 SOUNIO_TEST_JOBS_DYNAMIC=0
+export SOUNIO_VALIDATION_BUILD_DIR="$work/ontology-build"
+export SOUNIO_VALIDATION_WRAPPER_PATH="$work/ontology-wrapper"
+export SOUNIO_ONTOLOGY_CHECK_GENERATED=1
+if step ontology bash scripts/ci/run_ontology_validation.sh --mode rebuilt ontology > "$out/ontology.log" 2>&1; then
+ echo PASS > "$out/ontology.status"
+else
+ echo FAIL > "$out/ontology.status"
+ for f in "$work/ontology-build/"*.log; do [[ -f "$f" ]] && cp "$f" "$out/"; done
+ exit 1
+fi
+for f in "$work/ontology-build/"*.log; do [[ -f "$f" ]] && cp "$f" "$out/"; done
+export SOUNIO_TEST_SOUC_BIN="$SOUNIO_SELFHOST_HOST_GATE_DIR/artifacts/souc-stage2"
+test -x "$SOUNIO_TEST_SOUC_BIN"
+sha256sum "$SOUNIO_TEST_SOUC_BIN" > "$out/stage2.sha256"
+for slow_test in \
+  tests/run-pass/gpu_param_names_read_mut.sio \
+  tests/run-pass/gpu_param_names_readonly_pair.sio \
+  tests/stdlib/physics/test_pbpk_phonon_q.sio \
+  tests/run-pass/gpu_readonly_multi_slice.sio; do
+  printf '120\n' > "$slow_test.timeout"
+done
+rc=0
+for shard in 0 1 2 3; do
+  export FULL_SUITE_SHARD="$shard"
+  mkdir -p "$out/shard-$shard"
+  export RUNNER_TEMP="$work/shard-$shard"
+  mkdir -p "$RUNNER_TEMP"
+  export shard
+  if step "full-suite-$shard" bash -euo pipefail -c '
+    bash scripts/ci/full_suite_partition.sh "$FULL_SUITE_SHARD" "$RUNNER_TEMP/full-suite"
+    bash scripts/run_sio_test_suite.sh --test-list "$RUNNER_TEMP/full-suite/selected.list" --format junit --jobs 2
+  ' > "$out/shard-$shard/console.log" 2>&1; then
+    if grep -Fxq "Parallel jobs: 2" "$out/shard-$shard/console.log"; then echo PASS > "$out/shard-$shard/status"; else echo FAIL > "$out/shard-$shard/status"; rc=1; fi
+  else echo FAIL > "$out/shard-$shard/status"; rc=1; fi
+  cp -a "$RUNNER_TEMP/full-suite/." "$out/shard-$shard/" || rc=1
+  if [ -f test-results.xml ]; then mv test-results.xml "$out/shard-$shard/"; fi
+done
+rm -f \
+  tests/run-pass/gpu_param_names_read_mut.sio.timeout \
+  tests/run-pass/gpu_param_names_readonly_pair.sio.timeout \
+  tests/stdlib/physics/test_pbpk_phonon_q.sio.timeout \
+  tests/run-pass/gpu_readonly_multi_slice.sio.timeout
+unset SOUNIO_TEST_SOUC_BIN SOUNIO_TEST_JOBS SOUNIO_TEST_JOBS_DYNAMIC
+cat > "$work/observe.list" <<'EOF'
+tests/run-pass/observe_contraction.sio
+tests/run-pass/observe_with_effect.sio
+tests/compile-fail/observe_requires_scalar_prior.sio
+tests/compile-fail/observe_io_boundary.sio
+tests/compile-fail/observe_return_boundary.sio
+tests/compile-fail/madaros_managed_fixed_array_raw_pointer_refused.sio
+tests/run-pass/slh_dsa_sha2_128s_c2.sio
+EOF
+if step observe-fixtures bash scripts/run_sio_test_suite.sh --test-list "$work/observe.list" --format junit --jobs 2 > "$out/observe-fixtures.log" 2>&1; then
+ echo PASS > "$out/observe-fixtures.status"
+else
+ echo FAIL > "$out/observe-fixtures.status"; rc=1
+fi
+for f in "$work/ontology-build/"*.log; do [[ -f "$f" ]] && cp "$f" "$out/"; done
+if ((rc==0)); then step receipt-pass true; printf 'PASS\n' > "$out/checks.status"; else printf 'FAIL\n' > "$out/checks.status"; fi
+exit "$rc"
+__CA_BUNDLE__

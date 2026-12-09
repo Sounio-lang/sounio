@@ -50479,6 +50479,41 @@ impl Lowerer {
         }
     }
 
+    // #3836: `&rt.ex` / `&!rt.ex` / `&a.b.c` where the borrowed field is a
+    // managed struct. Its parent payload slot already holds the nested struct's
+    // handle / object base, which `native_v2_ref_field_resolve_base_rax_into`
+    // resolves directly for every `&S` / `&!S` field read and write. Letting it
+    // fall through to generic `OpRef` copies that handle into a callee-frame
+    // temporary slot and returns `LEA` of that slot, which dies on return.
+    fn field_is_managed_struct_borrow(self, field: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        if (*field).kind != ExprKind::ExprFieldAccess { return false }
+        if !self.current_func_loaded || (*self.current_func).name.len <= 0 { return false }
+        let cur_fn_nid = ir_intern_name((*self.current_func).name)
+        if cur_fn_nid <= 0 || cur_fn_nid > 262144 { return false }
+        let ret_pte_id = LOWER_REF_RETURN_PTE[cur_fn_nid as usize]
+        if ret_pte_id <= 0 { return false }
+        if self.expr_is_raw_mut_deref_ref(field) { return false }
+        match (*field).left {
+            Some(owner) => {
+                if self.expr_is_raw_mut_deref_ref(&(*owner)) { return false }
+                if self.field_array_elem_type_name_for_base_ref(&(*field).left, (*field).name).len > 0 { return false }
+                if self.expr_is_tuple_slot_f64_array_ref(field) { return false }
+                if self.field_is_box_for_base_ref(&(*field).left, (*field).name) { return false }
+                if self.field_is_pointer_for_base_ref(&(*field).left, (*field).name) { return false }
+                let owner_ty = self.expr_receiver_struct_type_ref(&(*owner))
+                if owner_ty.len <= 0 { return false }
+                if lower_ref_field_referent(owner_ty, (*field).name).len > 0 { return false }
+                if lower_raw_ptr_field_pointee(owner_ty, (*field).name).len > 0 { return false }
+                let fld_ty = self.struct_layout_field_named_type(owner_ty, (*field).name)
+                if fld_ty.len <= 0 || ir_name_is_box(fld_ty) || ir_name_eq_lit(fld_ty, "Option")
+                    || ir_name_eq_lit(fld_ty, "Seq") || ir_name_eq_lit(fld_ty, "Vec") || ir_name_eq_lit(fld_ty, "String") { return false }
+                if ir_intern_name(fld_ty) != ret_pte_id { return false }
+                lower_struct_layout_index_of(&(*self.struct_layouts), fld_ty) >= 0
+            }
+            None => false,
+        }
+    }
+
     fn lower_unary_expr_ref_inner(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) && self.fo_array_escapes(e) {
             return (self.fo_container_refuse(), 0)
@@ -50516,6 +50551,17 @@ impl Lowerer {
                             }
                             let payload = lo.rgn_call("__ptr_of_ref", object.1, 0, 0, 1)
                             return payload.0.emit_add_imm(payload.1, slot * 8)
+                        }
+                        if self.field_is_managed_struct_borrow(&(*rb_index)) {
+                            let field_val = self.lower_expr_ref(&(*rb_index))
+                            var lo = field_val.0
+                            if field_val.1 < 0 { return (lo, field_val.1) }
+                            if lower_rgn_enabled() {
+                                let barrier = lo.rgn_cast_barrier_id()
+                                lo = barrier.0
+                                if barrier.1 >= 0 { lo = lo.rgn_emit_cast_escape(barrier.1, field_val.1) }
+                            }
+                            return (lo, field_val.1)
                         }
                     }
                     if (*rb_index).kind == ExprKind::ExprIndex {
