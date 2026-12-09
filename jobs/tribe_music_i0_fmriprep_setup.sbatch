@@ -26,6 +26,10 @@ RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}"
 PKG="$TOOLS/cache/apptainer_1.6.0-trixie+_amd64.deb"
 PKG_URL='https://github.com/apptainer/apptainer/releases/download/v1.6.0/apptainer_1.6.0-trixie%2B_amd64.deb'
 PKG_SHA='42e6de719fab0f5a1babe1c57f76ca6bcb099383f423453a180a461583e97c12'
+LIBSUBID_PKG="$TOOLS/cache/libsubid5_4.17.4-2_amd64.deb"
+LIBSUBID_URL='https://deb.debian.org/debian/pool/main/s/shadow/libsubid5_4.17.4-2_amd64.deb'
+LIBSUBID_SHA='4d4faef8143c117a055a9041a7e99f8ba014c420a9b6e2fef5c693482581a204'
+LIBSUBID_ROOT="$TOOLS/deps/libsubid5"
 APP="$TOOLS/usr/bin/apptainer"
 
 mkdir -p "$TOOLS/cache" "$RESULT_DIR"
@@ -41,6 +45,22 @@ PY
   mv "$PKG.part" "$PKG"
 fi
 printf '%s  %s\n' "$PKG_SHA" "$PKG" | sha256sum -c -
+
+if [[ ! -f "$LIBSUBID_PKG" ]]; then
+  python3 - "$LIBSUBID_URL" "$LIBSUBID_PKG.part" <<'PY'
+import pathlib
+import sys
+import urllib.request
+
+urllib.request.urlretrieve(sys.argv[1], pathlib.Path(sys.argv[2]))
+PY
+  mv "$LIBSUBID_PKG.part" "$LIBSUBID_PKG"
+fi
+printf '%s  %s\n' "$LIBSUBID_SHA" "$LIBSUBID_PKG" | sha256sum -c -
+if [[ ! -f "$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu/libsubid.so.5" ]]; then
+  dpkg-deb -x "$LIBSUBID_PKG" "$LIBSUBID_ROOT"
+fi
+export LD_LIBRARY_PATH="$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 if [[ ! -x "$APP" ]]; then
   dpkg-deb -f "$PKG" Package Version Architecture > "$RESULT_DIR/package-metadata.txt"
@@ -127,6 +147,7 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo "apptainer_version=$VERSION"
   echo "apptainer_sha256=$(cut -d' ' -f1 "$RESULT_DIR/apptainer.sha256")"
   echo "package_sha256=$PKG_SHA"
+  echo "libsubid_package_sha256=$LIBSUBID_SHA"
   echo "sandbox=$IMAGE"
   echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
   echo 'smoke_version_begin'
