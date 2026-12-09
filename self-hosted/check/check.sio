@@ -16646,19 +16646,25 @@ fn checker_check_hessian_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEn
     ty_f64()
 }
 
-// hessian_wrt(z, x, y) -> f64. THREE arguments. x and y are the measured
-// sources themselves (Knowledge bindings), resolved by the lowerer to their
-// channels by source identity. A non-Knowledge source argument is refused
-// here with E312; a Knowledge source that z does not depend on (or that
-// carries no single channel) is refused by the lowerer with the same code,
-// where the channels actually live.
+// hessian_wrt(z, x, y) -> f64. THREE arguments. z is the differentiated
+// scalar/Knowledge expression; x and y are the measured sources themselves
+// (Knowledge bindings), resolved to their channels by source identity.
+// Non-numeric/non-Knowledge z, non-Knowledge source arguments, and statically
+// independent sources (checked via GTT) are refused at check time with E312.
 fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    GTT_QUERY_SEEN = 1
     let first_arg = expr_list_head(e.args)
     let second_arg = expr_list_second(e.args)
     let third_arg = expr_list_third(e.args)
+    (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
     match first_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
-        Some(_) => {}
+        Some(zarg) => {
+            let zty = checker_check_opt_expr_inplace(c, Some(zarg))
+            if !is_error_or_unknown(zty) && !is_numeric_type(zty) && !is_knowledge_type(zty) {
+                checker_report_error_at_inplace(c, e.span, 312, 0, 0, 0)
+            }
+        }
     }
     match second_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
@@ -16678,7 +16684,25 @@ fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> Ty
             }
         }
     }
-    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+    match e.args {
+        Some(l1) => {
+            match (*l1).tail {
+                Some(l2) => {
+                    match (*l2).tail {
+                        Some(l3) => {
+                            checker_check_expr_list_no_type_inplace(c, (*l3).tail)
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if (*c).suppress_linear_consume_depth > 0 {
+        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
+    }
     ty_f64()
 }
 

@@ -63,6 +63,23 @@ fn demo() with IO, Mut, Div, Panic {
 | `ssm_rng_seed(a, b)` | seed xorshift64 RNG |
 | `ssm_rng_next()` | next pseudorandom i64 |
 
+### Paper C operators (`ssm::stiefel_ac_pireus`)
+
+| Function | Description |
+|---|---|
+| `ssm_stiefel_project_zd(xa, xb, u, v, a_zd)` | Moreno-Stiefel $V_2(\mathbb{R}^7)$ Gram-Schmidt ZD projection |
+| `ssm_stiefel_kernel_probe(u, v, w_raw, h_ker)` | 4D orthogonal kernel probe and residual norm squared |
+| `ssm_pireus_orbit_phase(idx)` | Phase mask for `0x0000` (`0`) and 13 PIREUS N2 orbits (`1..13`) |
+| `ssm_pireus_sigma(phase, a, b)` | GF(2) bilinear phase-twisted Cayley-Dickson sign |
+| `ssm_pireus_mul(phase, a, b, out)` | 16D phase-twisted Cayley-Dickson product |
+| `ssm_pireus_associator(phase, u, m, v, out)` | Non-associative associator `[u, m, v]_phi` |
+| `ssm_ac_merge(phase, u, m, v, alpha, out)` | Differentiable Parenthesization merge `Merge_alpha` |
+| `ssm_cohomological_ttl1_step(phase, a, h)` | Cohomological `(L_a)^2 = 0` tokenless TTL-1 erasure step |
+| `ssm_left_mul_matrix(phase, a, l_out)` | 16x16 row-major left-multiplication matrix `L_a` |
+| `ssm_kretikos_cov16_congruence(l, sigma, q, out)` | Kretikos-SSM 16x16 covariance congruence `L Sigma L^T + Q` |
+| `ssm_kretikos_quad16(w, sigma)` | Quadratic form `w^T Sigma w` for ZD collapse verification |
+| `ssm_kretikos_correlated_gap(sa, sb, rho)` | Correlated variance cross-term (`with Correlated`) |
+
 ## Design
 
 - **Array API**: all state vectors are `[f64; 16]` passed by ref (`&![f64;16]`).
