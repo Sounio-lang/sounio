@@ -23,5 +23,8 @@ git diff -- tests/ir-golden/*.ir
 ```
 
 The f64 fixture predicts the current first-order variance-shadow expansion for
-`m = m / 2.0`; the integer fixture is the no-shadow control. The snapshots are
-observations of today's lowering, not a claim that the shadow is desirable.
+`m = m / 2.0`; the integer fixture predicts a no-shadow control. The captured
+integer trace currently falsifies that prediction and preserves the same
+shadow-shaped sequence, which is why the control golden is checked in rather
+than silently edited to match the prediction. The snapshots are observations
+of today's lowering, not a claim that the shadow is desirable.
