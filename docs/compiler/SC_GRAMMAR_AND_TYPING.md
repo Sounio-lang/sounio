@@ -2,7 +2,7 @@
 topic_id: repo.docs.compiler.sc-grammar-and-typing
 authority: repo_only
 audience: contributors
-last_validated: 2026-11-26
+last_validated: 2026-12-09
 validated_by: claude
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.compiler.sc-grammar-and-typing
 -->
@@ -99,11 +99,11 @@ The judgement is `Γ; π ⊢ e : τ`. The call path `π` enters the judgement be
 
 **Covered.**
 - Literals, variables and `let`.
-- Two named sources: `knight` (Knightian, with declared bounds) and `gauss` (aleatory).
+- Two named sources: `knight` (Knightian, with declared bounds and a declared identity, §5.1) and `gauss` (aleatory).
 - Arithmetic: `+`, `-`, constant scaling, and bilinear `*ₙ` with a fresh residue.
 - Pairs with per-field projection (`fst`, `snd`).
 - Calls to earlier-defined functions, instantiated per call path, and `opaque` calls.
-- `require` (no Knightian source) and `requireExact` (no source at all).
+- `require` (no Knightian term that is not provably zero, §5.1) and `requireExact` (no source at all).
 
 Runtime values are affine forms: a centre plus terms `(src, lo, hi, coefficient, kind)`, where kind is aleatory or Knightian, plus pairs of values. The types carry two sets per Knowledge value, A and K. A runtime term must lie in the static set of its own kind.
 
@@ -134,7 +134,43 @@ The residue of a bilinear node is **source-driven** (2026-12-04). At run time it
 
 This static/dynamic correspondence is what makes the refusals sound.
 
-Cancellation is not modelled statically: `k - k` has type `Known{named k}`. The checker is therefore **sound, not complete**. It may refuse a value whose sources cancel at run time, and it never accepts a value that carries one. An aleatory value passes `require`, because a GUM uncertainty is a precise bound. It does not pass `requireExact`.
+Without declared identity the checker could not model cancellation: `k - k` has type `Known{k}` and is refused. Amendment A1 changes this; see §5.1. The checker is still **sound, not complete**: it may refuse a value whose sources cancel at run time, and it never accepts a value that carries a Knightian term that is not provably zero. An aleatory value passes `require`, because a GUM uncertainty is a precise bound. It does not pass `requireExact`.
+
+### 5.1 Declared Knightian identity and release of E230 (ADR-032 Amendment A1)
+
+[ADR-032 Amendment A1](../decisions/adr-032-epistemic-typed-core.md) (A1.3 and A1.4) is modelled in `formal/SCCore.lean`. Status of the Amendment: Proposed. This section states what the Lean model proves; it does not change the compiler.
+
+- **Declared identity.** `knight n lo hi id` carries `id : Ident`, either `quantity` (one unknown shared by name) or `occurrence key`. A source is `quantity n`, `occurrence n key` or a fresh residue. A key is `io digest row` (only the dataset reader yields one in the language) or `author label`; a declared join is modelled as an `author` key.
+- **Release only where identity is proved.** `quantity` and `io` sources release; `author` keys and fresh residues never do. E314 ranges over the name of a quantity and of an occurrence alike.
+- **Normal form and liveness.** The Knightian terms of a value form a list of `(source, coefficient)` pairs. `normF` merges releasing entries with equal source by summing their coefficients and drops a merged sum of 0 (`Zc`); it keeps non-releasing entries as they are, in order. A form is `live` when its normal form has a non-zero coefficient. The decision is symbolic, on integer coefficients; it never compares a float. `scaleV` and `addV` still keep every term, so `0 × U` keeps U's term with coefficient 0 (A1.2); a coefficient that was multiplied by the literal `0` is the `Zd` case and merges to a dropped entry the same way.
+- **Run time and checker.** `require` fails as imprecise exactly when the runtime form is live. Each static `Knowledge` type carries the form `f : Option (List (Src × Int))`, mirroring the runtime list: `knight` gives `some [(src, 1)]`, `gauss` and literals `some []`, `+` concatenates, `-` concatenates the negated right side, scaling multiplies the coefficients, a product with a residue is `some []` only when each Knightian side is `some []`, and anything else (including opaque calls) is `none`. The checker accepts `require` when the K set is empty, or when `f = some l` and `l` is not live.
+
+**Theorems added or re-proved** (axioms ⊆ {propext, Quot.sound} for each, listed in `formal/AxiomReport.lean`):
+
+| Theorem | Statement |
+|---|---|
+| `sc_sound`, `require_never_imprecise`, `requireExact_never_imprecise`, `consistent_never_conflict`, `opaque_refused_at_require`, `proj_carries_field_set`, `consistentB_sound`, `consistent_perm` | Re-proved. `HasTy` gains a conjunct: if the static form is `some l`, the runtime Knightian form equals `l`. With it, the soundness of `require` is a rewrite. |
+| `normF_releasing_coeff` | For a releasing source, its coefficient in `normF l` is its sum over `l`. |
+| `normF_nonreleasing` | The non-releasing entries of `normF l` are those of `l`, in order. |
+| `require_refused_iff` | If `typeOf … a = some (.kn A K f)`, the checker refuses `require a` iff `K ≠ known []` and (`f = none` or `f = some l` with `live l`). |
+| `author_never_releases` | If every entry of `l` has a non-releasing source and one has a non-zero coefficient, `live l`. It holds for every author name and key; `author_knight_refused` and `author_sub_self_refused` state it for the expression. |
+| `no_invented_cancellation` | Liveness never drops a non-releasing entry with a non-zero coefficient. |
+
+**Witnesses** (named theorems, by `rfl`; each pins the checker verdict and the run-time value or error). Bounds `[0, 1]` throughout:
+
+| Witness | Program | Verdict |
+|---|---|---|
+| `w1_quantity_self` | `let x = knight q quantity in require (x - x)` | accepted, evaluates to 0 |
+| `w2_quantity_shared` | `require (knight q quantity - knight q quantity)` (two separate declarations) | accepted, 0 |
+| `w2_io_same` | the same `io` key on both sides | accepted, 0 |
+| `w2_io_distinct` | `io d 1` against `io d 2` | refused (E230), `imprecise` at run time |
+| `w2_author_same` | the same `author 7` on both sides | refused, `imprecise` |
+| `w3_distinct_names` | `q - r` | refused, `imprecise` |
+| `zd_scale_zero` | `require (scale 0 (knight q quantity))` | accepted, 0 |
+
+**Not represented, and assumed.**
+- E335 (a Knightian source with no `identity:`) and E337 (`occurrence` given a key that is not an `ObsKey` or `author(...)`) are unrepresentable in the model: `Expr.knight` always carries an `Ident`, and `Key` has only two constructors. Those are refusals before this fragment starts.
+- The model lets a program write an `io` key directly; in the language only the reader yields one. Equality of `io` keys is **assumed** to be datum identity (same digest and same row). That is the reader station's obligation (A1.6.4, ADR-036 S2); nothing here proves it. If the reader does not guarantee it, `w2_io_same` accepts a program that it should refuse.
 
 Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or the CI step `scripts/ci/lean_axiom_report.sh`.
 
