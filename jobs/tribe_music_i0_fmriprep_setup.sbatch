@@ -76,15 +76,16 @@ fi
 if [[ ! -x "$STARTER_REAL" ]]; then
   mv "$STARTER" "$STARTER_REAL"
 fi
-python3 - "$STARTER" "$STARTER_REAL" "$LIBSUBID_DIR" <<'PY'
+python3 - "$STARTER" "$STARTER_REAL" "$LIBSUBID_DIR" "$TOOLS/etc/apptainer" <<'PY'
 import pathlib
 import stat
 import sys
 
-wrapper, real, libdir = map(pathlib.Path, sys.argv[1:])
+wrapper, real, libdir, confdir = map(pathlib.Path, sys.argv[1:])
 wrapper.write_text(
     "#!/bin/sh\n"
     f"export LD_LIBRARY_PATH={libdir!s}:\"${{LD_LIBRARY_PATH:-}}\"\n"
+    f"export APPTAINER_CONFDIR={confdir!s}\n"
     f"exec {real!s} \"$@\"\n"
 )
 wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
