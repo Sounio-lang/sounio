@@ -10,7 +10,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=24000M
 #SBATCH --time=02:00:00
-#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+# Keep the active dl380 lane untouched; the array is allowed on the other cpu-hpc nodes.
+#SBATCH --exclude=dl380-dl380-proxmox,dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --output=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%A_%a.out
 #SBATCH --error=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%A_%a.err
 
