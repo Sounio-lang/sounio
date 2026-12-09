@@ -159,7 +159,7 @@ elif [[ "${SOUNIO_SOUC_ENGINE:-}" == "lean_single" \
     # lean_single staleness refusal below.
     SOUNIO_ENGINE_KIND="lean_single"
     SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
+    [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
 else
     # Mirror bin/souc's Madaros resolution order: MADAROS_RAW_BIN,
     # SOUNIO_MADAROS_BIN, host raw, the local artifacts build, then the
@@ -218,7 +218,7 @@ else
     else
         SOUNIO_ENGINE_KIND="lean_single"
         SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
-        [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-linux-x86_64"
+        [[ -x "$SOUNIO_ENGINE_ELF" ]] || SOUNIO_ENGINE_ELF="$ROOT_DIR/bin/souc-lean-single-x86_64"
     fi
     unset _engine_banner_madaros _engine_banner_cand _engine_banner_mat_rc _engine_banner_override
 fi

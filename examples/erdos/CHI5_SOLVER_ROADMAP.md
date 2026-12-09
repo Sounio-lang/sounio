@@ -67,7 +67,7 @@ The self-hosted Sounio solver has closed the **real Heule 529-vertex de Grey cor
 
 ```bash
 export SOUNIO_SOUC_BIN="$PWD/artifacts/self-hosted/souc-self-hosted-x86_64"
-$SOUNIO_SOUC_BIN examples/erdos/souc_sat.sio /tmp/souc_sat.elf
+$SOUNIO_SOUC_BIN compile examples/erdos/souc_sat.sio -o /tmp/souc_sat.elf
 cd /tmp && /tmp/souc_sat.elf 0 4 1 1 "$OLDPWD/examples/erdos/data/degrey_529.edge"
 drat-trim souc_sat_worker.cnf souc_sat_worker.drat        # s VERIFIED
 ```
@@ -87,7 +87,7 @@ self-test `dist²(v0,v1)=1`, no `SQRT_ERR`/`DIV_ERR`. Magnitudes stay ~10¹³ �
 (no overflow). This is the Sounio analogue of upstream's Singular/Gröbner `check/*.singular`.
 
 ```bash
-$SOUNIO_SOUC_BIN examples/erdos/degrey_geometry.sio /tmp/geo.elf && /tmp/geo.elf
+$SOUNIO_SOUC_BIN compile examples/erdos/degrey_geometry.sio -o /tmp/geo.elf && /tmp/geo.elf
 # => edges checked: 2670   dist^2 == 1: 2670   FAIL: 0
 ```
 
@@ -367,7 +367,7 @@ numbers below are re-runnable:
 
 ```bash
 SOUC=./bin/souc
-$SOUC examples/erdos/souc_sat.sio /tmp/souc_sat.elf && chmod +x /tmp/souc_sat.elf
+$SOUC compile examples/erdos/souc_sat.sio -o /tmp/souc_sat.elf && chmod +x /tmp/souc_sat.elf
 /tmp/souc_sat.elf                      # pigeonhole gate K4..K7 + writes souc_sat_k76.{cnf,drat}
 drat-trim souc_sat_k76.cnf souc_sat_k76.drat      # external arbiter -> s VERIFIED
 /tmp/souc_sat.elf 0 8 1                 # streamed worker: K8/7, seed 0, LRB -> souc_sat_worker.{cnf,drat}
