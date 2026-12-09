@@ -35,16 +35,16 @@ git clone --filter=blob:none --no-checkout https://github.com/facebookresearch/t
 git -C "$SRC" checkout --detach "$EXPECTED_COMMIT" >> "$RESULT_DIR/git-clone.log" 2>&1
 test "$(git -C "$SRC" rev-parse --short=7 HEAD)" = "$EXPECTED_COMMIT"
 
-python3 -m venv "$VENV"
-"$VENV/bin/python" -m pip install --upgrade pip setuptools wheel \
+python3 -m venv --without-pip "$VENV"
+python3 -m pip --python "$VENV/bin/python" install --upgrade pip setuptools wheel \
   > "$RESULT_DIR/pip-bootstrap.log" 2>&1
-"$VENV/bin/python" -m pip install \
+python3 -m pip --python "$VENV/bin/python" install \
   'torch==2.6.0' 'torchvision==0.21.0' 'numpy==2.2.6' 'exca==0.5.20' \
   'neuralset==0.0.2' 'neuraltrain==0.0.2' 'x_transformers==1.27.20' \
   pandas pydantic requests tqdm einops pyyaml huggingface_hub soundfile \
   julius Levenshtein moviepy transformers gtts langdetect spacy \
   > "$RESULT_DIR/pip-install.log" 2>&1
-"$VENV/bin/python" -m pip install --no-deps -e "$SRC" \
+python3 -m pip --python "$VENV/bin/python" install --no-deps -e "$SRC" \
   >> "$RESULT_DIR/pip-install.log" 2>&1
 
 export HF_HOME
