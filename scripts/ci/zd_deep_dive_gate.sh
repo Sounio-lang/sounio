@@ -24,7 +24,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SOUC_BIN="$ROOT_DIR/bin/souc-linux-x86_64"
+SOUC_BIN="$ROOT_DIR/bin/souc-lean-single-x86_64"
 [[ -x "$SOUC_BIN" ]] || { echo "FAIL: $SOUC_BIN missing" >&2; exit 2; }
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
 

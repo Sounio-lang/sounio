@@ -1,0 +1,781 @@
+// stdlib/os/process_observe.sio — Process observation layer for Linux x86-64
+//
+// Uses raw Linux x86-64 syscalls via syscall6 with zero libc dependencies:
+//   pipe2(O_CLOEXEC), clone(SIGCHLD), setpgid, openat, dup2, fcntl, execve,
+//   pidfd_open, pidfd_send_signal, poll, clock_gettime, read, write, close,
+//   wait4(rusage), kill(-pgid, SIGKILL), prctl(PR_SET_CHILD_SUBREAPER).
+
+pub let POBS_MAX_CAP: i64 = 4096
+pub let POBS_MAX_ARGS: i64 = 16
+pub let POBS_MAX_ENV: i64 = 16
+
+// Linux x86-64 syscall numbers
+let SYS_READ: i64 = 0
+let SYS_WRITE: i64 = 1
+let SYS_CLOSE: i64 = 3
+let SYS_POLL: i64 = 7
+let SYS_DUP2: i64 = 33
+let SYS_CLONE: i64 = 56
+let SYS_EXECVE: i64 = 59
+let SYS_WAIT4: i64 = 61
+let SYS_KILL: i64 = 62
+let SYS_FCNTL: i64 = 72
+let SYS_SETPGID: i64 = 109
+let SYS_PRCTL: i64 = 157
+let SYS_CLOCK_GETTIME: i64 = 228
+let SYS_EXIT_GROUP: i64 = 231
+let SYS_OPENAT: i64 = 257
+let SYS_PIPE2: i64 = 293
+let SYS_PIDFD_SEND_SIGNAL: i64 = 424
+let SYS_PIDFD_OPEN: i64 = 434
+
+// Linux constants
+let O_RDONLY: i64 = 0
+let O_NONBLOCK: i64 = 2048
+let O_CLOEXEC: i64 = 524288
+let AT_FDCWD: i64 = -100
+let F_SETFD: i64 = 2
+let F_SETFL: i64 = 4
+let F_DUPFD_CLOEXEC: i64 = 1030
+let POLLIN: i64 = 1
+let POLLERR: i64 = 8
+let POLLHUP: i64 = 16
+let WNOHANG: i64 = 1
+let CLOCK_MONOTONIC: i64 = 1
+let SIGKILL: i64 = 9
+let SIGCHLD: i64 = 17
+let PR_SET_CHILD_SUBREAPER: i64 = 36
+let PR_GET_CHILD_SUBREAPER: i64 = 37
+
+// Errnos
+let EINTR: i64 = 4
+let EIO: i64 = 5
+let ECHILD: i64 = 10
+let EAGAIN: i64 = 11
+let EINVAL: i64 = 22
+let ESRCH: i64 = 3
+let EPIPE: i64 = 32
+
+// BSS global buffers for syscall6 pointer arguments (Madaros requirement:
+// local arrays are boxed GC objects whose address cannot be passed to kernel).
+var POBS_PIPE_BUF: [u8; 8] = [0; 8]
+var POBS_WSTATUS: [u8; 8] = [0; 8]
+var POBS_RUSAGE: [u8; 144] = [0; 144]
+var POBS_POLLFDS: [u8; 24] = [0; 24]
+var POBS_TS: [u8; 16] = [0; 16]
+var POBS_EXEC_MSG: [u8; 8] = [0; 8]
+var POBS_EXEC_IN: [u8; 8] = [0; 8]
+var POBS_SUBREAPER_PREV: [u8; 8] = [0; 8]
+var POBS_READ_SCRATCH: [u8; 4096] = [0; 4096]
+var POBS_ARGV: [i64; 17] = [0; 17]
+var POBS_ENVP: [i64; 17] = [0; 17]
+
+pub enum SignalSender {
+    Us(i64),
+    NotUs,
+}
+
+pub enum ProcessOutcome {
+    Exited(i64),
+    Signaled(i64, bool, SignalSender),
+    NotStarted(i64),
+    InstrumentFault(i64),
+}
+
+pub struct ProcessSpec {
+    pub path: string,
+    pub args: [string; 16],
+    pub argc: i64,
+    pub envp: [string; 16],
+    pub envc: i64,
+    pub limit_ms: i64,
+    pub stdout_cap: i64,
+    pub stderr_cap: i64,
+}
+
+pub struct ProcessObservation {
+    pub outcome: ProcessOutcome,
+    pub stdout_data: [u8; 4096],
+    pub stdout_len: i64,
+    pub stdout_truncated: bool,
+    pub stderr_data: [u8; 4096],
+    pub stderr_len: i64,
+    pub stderr_truncated: bool,
+    pub max_rss_kb: i64,
+    pub user_time_us: i64,
+    pub sys_time_us: i64,
+    pub orphan_count: i64,
+}
+
+pub fn process_spec_new(path: string, limit_ms: i64, stdout_cap: i64, stderr_cap: i64) -> ProcessSpec {
+    ProcessSpec {
+        path: path,
+        args: [""; 16],
+        argc: 0,
+        envp: [""; 16],
+        envc: 0,
+        limit_ms: limit_ms,
+        stdout_cap: stdout_cap,
+        stderr_cap: stderr_cap,
+    }
+}
+
+fn empty_observation(outcome: ProcessOutcome) -> ProcessObservation {
+    ProcessObservation {
+        outcome: outcome,
+        stdout_data: [0; 4096],
+        stdout_len: 0,
+        stdout_truncated: false,
+        stderr_data: [0; 4096],
+        stderr_len: 0,
+        stderr_truncated: false,
+        max_rss_kb: 0,
+        user_time_us: 0,
+        sys_time_us: 0,
+        orphan_count: 0,
+    }
+}
+
+fn unpack_u16_le(buf: &[u8; 24], off: i64) -> i64 {
+    let b0 = (buf[off as usize] as i64) & 255
+    let b1 = (buf[(off + 1) as usize] as i64) & 255
+    b0 | (b1 << 8)
+}
+
+fn unpack_i32_le_8(buf: &[u8; 8], off: i64) -> i64 {
+    let b0 = (buf[off as usize] as i64) & 255
+    let b1 = (buf[(off + 1) as usize] as i64) & 255
+    let b2 = (buf[(off + 2) as usize] as i64) & 255
+    let b3 = (buf[(off + 3) as usize] as i64) & 255
+    let u = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if (u & 2147483648) != 0 {
+        return u - 4294967296
+    }
+    u
+}
+
+fn pack_i32_le_8(buf: &![u8; 8], off: i64, val: i64) with Mut {
+    buf[off as usize] = (val & 255) as u8
+    buf[(off + 1) as usize] = ((val >> 8) & 255) as u8
+    buf[(off + 2) as usize] = ((val >> 16) & 255) as u8
+    buf[(off + 3) as usize] = ((val >> 24) & 255) as u8
+}
+
+fn pack_pollfd_entry(buf: &![u8; 24], idx: i64, fd: i64, events: i64) with Mut {
+    let base = idx * 8
+    buf[base as usize] = (fd & 255) as u8
+    buf[(base + 1) as usize] = ((fd >> 8) & 255) as u8
+    buf[(base + 2) as usize] = ((fd >> 16) & 255) as u8
+    buf[(base + 3) as usize] = ((fd >> 24) & 255) as u8
+    buf[(base + 4) as usize] = (events & 255) as u8
+    buf[(base + 5) as usize] = ((events >> 8) & 255) as u8
+    buf[(base + 6) as usize] = 0
+    buf[(base + 7) as usize] = 0
+}
+
+fn unpack_i64_le_16(buf: &[u8; 16], off: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        let b = (buf[(off + i) as usize] as i64) & 255
+        acc = acc | (b << (i * 8))
+        i = i + 1
+    }
+    acc
+}
+
+fn unpack_i64_le_144(buf: &[u8; 144], off: i64) -> i64 {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        let b = (buf[(off + i) as usize] as i64) & 255
+        acc = acc | (b << (i * 8))
+        i = i + 1
+    }
+    acc
+}
+
+fn zero_rusage() with Mut {
+    var i: i64 = 0
+    while i < 144 {
+        POBS_RUSAGE[i as usize] = 0
+        i = i + 1
+    }
+}
+
+fn monotonic_ns() -> i64 with IO, Mut {
+    let rc = syscall6(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &!POBS_TS, 0, 0, 0, 0)
+    if rc < 0 {
+        return rc
+    }
+    let sec = unpack_i64_le_16(&POBS_TS, 0)
+    let nsec = unpack_i64_le_16(&POBS_TS, 8)
+    sec * 1000000000 + nsec
+}
+
+// Pure decoder for wait4 status + rusage (also exposed for race-condition unit tests).
+pub fn decode_wait_observation(
+    wstatus: i64,
+    limit_elapsed: bool,
+    sent_kill: bool,
+    kill_sig: i64,
+    limit_ms: i64,
+    rusage_bytes: &[u8; 144],
+) -> ProcessObservation {
+    let termsig = wstatus & 127
+    var outcome = ProcessOutcome::InstrumentFault(EINVAL)
+    if termsig == 0 {
+        let code = (wstatus >> 8) & 255
+        outcome = ProcessOutcome::Exited(code)
+    } else if termsig != 127 {
+        let core = (wstatus & 128) != 0
+        let sender = if limit_elapsed && sent_kill && termsig == kill_sig {
+            SignalSender::Us(limit_ms)
+        } else {
+            SignalSender::NotUs
+        }
+        outcome = ProcessOutcome::Signaled(termsig, core, sender)
+    }
+
+    let utime_sec = unpack_i64_le_144(rusage_bytes, 0)
+    let utime_usec = unpack_i64_le_144(rusage_bytes, 8)
+    let stime_sec = unpack_i64_le_144(rusage_bytes, 16)
+    let stime_usec = unpack_i64_le_144(rusage_bytes, 24)
+    let max_rss_kb = unpack_i64_le_144(rusage_bytes, 32)
+
+    var obs = empty_observation(outcome)
+    obs.max_rss_kb = max_rss_kb
+    obs.user_time_us = utime_sec * 1000000 + utime_usec
+    obs.sys_time_us = stime_sec * 1000000 + stime_usec
+    obs
+}
+
+fn child_write_exec_msg(fd: i64) with IO, Mut {
+    var off: i64 = 0
+    while off < 8 {
+        let w = syscall6(SYS_WRITE, fd, &!POBS_EXEC_MSG, 8 - off, 0, 0, 0)
+        if w < 0 {
+            if w == 0 - EINTR { continue }
+            return
+        }
+        if w == 0 { return }
+        off = off + w
+        if off < 8 {
+            var j: i64 = 0
+            while j < 8 - off {
+                POBS_EXEC_MSG[j as usize] = POBS_EXEC_MSG[(off + j) as usize]
+                j = j + 1
+            }
+        }
+    }
+}
+
+fn child_fail_and_exit(exec_w: i64, kind: i64, err_no: i64) with IO, Mut {
+    pack_i32_le_8(&!POBS_EXEC_MSG, 0, kind)
+    pack_i32_le_8(&!POBS_EXEC_MSG, 4, err_no)
+    child_write_exec_msg(exec_w)
+    syscall6(SYS_CLOSE, exec_w, 0, 0, 0, 0, 0)
+    syscall6(SYS_EXIT_GROUP, 127, 0, 0, 0, 0, 0)
+}
+
+fn close_if_nonneg(fd: i64) with IO {
+    if fd >= 0 {
+        syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    }
+}
+
+fn drain_fd_into_stdout(fd: i64, obs: &!ProcessObservation, cap: i64) -> i64 with IO, Mut, Panic, Div {
+    // Returns 1 if EOF reached, 0 if EAGAIN (more later), or negative (-errno) on fault.
+    while true {
+        let n = syscall6(SYS_READ, fd, &!POBS_READ_SCRATCH, 4096, 0, 0, 0)
+        if n < 0 {
+            if n == 0 - EINTR { continue }
+            if n == 0 - EAGAIN { return 0 }
+            return n
+        }
+        if n == 0 {
+            return 1
+        }
+        let cur = (*obs).stdout_len
+        var take: i64 = 0
+        if cur < cap {
+            let room = cap - cur
+            take = if n < room { n } else { room }
+            var i: i64 = 0
+            while i < take {
+                (*obs).stdout_data[(cur + i) as usize] = POBS_READ_SCRATCH[i as usize]
+                i = i + 1
+            }
+            (*obs).stdout_len = cur + take
+        }
+        if n > take {
+            (*obs).stdout_truncated = true
+        }
+    }
+    0
+}
+
+fn drain_fd_into_stderr(fd: i64, obs: &!ProcessObservation, cap: i64) -> i64 with IO, Mut, Panic, Div {
+    while true {
+        let n = syscall6(SYS_READ, fd, &!POBS_READ_SCRATCH, 4096, 0, 0, 0)
+        if n < 0 {
+            if n == 0 - EINTR { continue }
+            if n == 0 - EAGAIN { return 0 }
+            return n
+        }
+        if n == 0 {
+            return 1
+        }
+        let cur = (*obs).stderr_len
+        var take: i64 = 0
+        if cur < cap {
+            let room = cap - cur
+            take = if n < room { n } else { room }
+            var i: i64 = 0
+            while i < take {
+                (*obs).stderr_data[(cur + i) as usize] = POBS_READ_SCRATCH[i as usize]
+                i = i + 1
+            }
+            (*obs).stderr_len = cur + take
+        }
+        if n > take {
+            (*obs).stderr_truncated = true
+        }
+    }
+    0
+}
+
+fn reap_blocking(pid: i64, with_rusage: bool) -> i64 with IO, Mut {
+    while true {
+        let rc = if with_rusage {
+            syscall6(SYS_WAIT4, pid, &!POBS_WSTATUS, 0, &!POBS_RUSAGE, 0, 0)
+        } else {
+            syscall6(SYS_WAIT4, pid, &!POBS_WSTATUS, 0, 0, 0, 0)
+        }
+        if rc < 0 && rc == 0 - EINTR {
+            continue
+        }
+        return rc
+    }
+    0 - ECHILD
+}
+
+fn reap_pgroup_and_count_orphans(pgid: i64) -> i64 with IO, Mut {
+    // Drain any descendants that already died before we signal the group.
+    while true {
+        let z = syscall6(SYS_WAIT4, 0 - pgid, &!POBS_WSTATUS, WNOHANG, 0, 0, 0)
+        if z < 0 && z == 0 - EINTR { continue }
+        if z <= 0 { break }
+    }
+
+    // Kill any surviving processes in the run's process group.
+    let krc = syscall6(SYS_KILL, 0 - pgid, SIGKILL, 0, 0, 0, 0)
+    var orphans: i64 = 0
+    while true {
+        let r = syscall6(SYS_WAIT4, 0 - pgid, &!POBS_WSTATUS, 0, 0, 0, 0)
+        if r < 0 {
+            if r == 0 - EINTR { continue }
+            break
+        }
+        if r > 0 {
+            orphans = orphans + 1
+            // Re-signal in case a dying survivor spawned another child right before SIGKILL landed.
+            syscall6(SYS_KILL, 0 - pgid, SIGKILL, 0, 0, 0, 0)
+        }
+    }
+    if krc == 0 && orphans == 0 {
+        orphans = 1
+    }
+    orphans
+}
+
+fn restore_subreaper(had_err: bool, prev_val: i64) with IO {
+    if !had_err {
+        syscall6(SYS_PRCTL, PR_SET_CHILD_SUBREAPER, prev_val, 0, 0, 0, 0)
+    }
+}
+
+pub fn observe_process(spec: &ProcessSpec) -> ProcessObservation with IO, Mut, Panic, Div {
+    // 1. Validate spec
+    if (*spec).argc < 0 || (*spec).argc > POBS_MAX_ARGS {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+    if (*spec).envc < 0 || (*spec).envc > POBS_MAX_ENV {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+    if (*spec).limit_ms < 0 {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+    if (*spec).stdout_cap < 0 || (*spec).stdout_cap > POBS_MAX_CAP {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+    if (*spec).stderr_cap < 0 || (*spec).stderr_cap > POBS_MAX_CAP {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+    if str_len((*spec).path) <= 0 {
+        return empty_observation(ProcessOutcome::InstrumentFault(EINVAL))
+    }
+
+    // 2. Populate BSS argv and envp arrays
+    if (*spec).argc == 0 {
+        POBS_ARGV[0] = (*spec).path as i64
+        POBS_ARGV[1] = 0
+    } else {
+        var ai: i64 = 0
+        while ai < (*spec).argc {
+            POBS_ARGV[ai as usize] = (*spec).args[ai as usize] as i64
+            ai = ai + 1
+        }
+        POBS_ARGV[(*spec).argc as usize] = 0
+    }
+    var ei: i64 = 0
+    while ei < (*spec).envc {
+        POBS_ENVP[ei as usize] = (*spec).envp[ei as usize] as i64
+        ei = ei + 1
+    }
+    POBS_ENVP[(*spec).envc as usize] = 0
+
+    // 3. Save and enable PR_SET_CHILD_SUBREAPER so escaping descendants reparent here
+    POBS_SUBREAPER_PREV[0] = 0
+    POBS_SUBREAPER_PREV[1] = 0
+    POBS_SUBREAPER_PREV[2] = 0
+    POBS_SUBREAPER_PREV[3] = 0
+    let get_sub_rc = syscall6(SYS_PRCTL, PR_GET_CHILD_SUBREAPER, &!POBS_SUBREAPER_PREV, 0, 0, 0, 0)
+    let prev_subreaper = if get_sub_rc == 0 { unpack_i32_le_8(&POBS_SUBREAPER_PREV, 0) } else { 0 }
+    let set_sub_rc = syscall6(SYS_PRCTL, PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0, 0)
+    if set_sub_rc < 0 {
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - set_sub_rc))
+    }
+    let sub_ok = get_sub_rc != 0
+
+    // 4. Create 3 separate O_CLOEXEC pipes: stdout, stderr, exec-status
+    let p1 = syscall6(SYS_PIPE2, &!POBS_PIPE_BUF, O_CLOEXEC, 0, 0, 0, 0)
+    if p1 < 0 {
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - p1))
+    }
+    let out_r = unpack_i32_le_8(&POBS_PIPE_BUF, 0)
+    let out_w = unpack_i32_le_8(&POBS_PIPE_BUF, 4)
+
+    let p2 = syscall6(SYS_PIPE2, &!POBS_PIPE_BUF, O_CLOEXEC, 0, 0, 0, 0)
+    if p2 < 0 {
+        close_if_nonneg(out_r)
+        close_if_nonneg(out_w)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - p2))
+    }
+    let err_r = unpack_i32_le_8(&POBS_PIPE_BUF, 0)
+    let err_w = unpack_i32_le_8(&POBS_PIPE_BUF, 4)
+
+    let p3 = syscall6(SYS_PIPE2, &!POBS_PIPE_BUF, O_CLOEXEC, 0, 0, 0, 0)
+    if p3 < 0 {
+        close_if_nonneg(out_r); close_if_nonneg(out_w)
+        close_if_nonneg(err_r); close_if_nonneg(err_w)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - p3))
+    }
+    let exec_r = unpack_i32_le_8(&POBS_PIPE_BUF, 0)
+    let exec_w = unpack_i32_le_8(&POBS_PIPE_BUF, 4)
+
+    let nb1 = syscall6(SYS_FCNTL, out_r, F_SETFL, O_NONBLOCK, 0, 0, 0)
+    if nb1 < 0 {
+        close_if_nonneg(out_r); close_if_nonneg(out_w)
+        close_if_nonneg(err_r); close_if_nonneg(err_w)
+        close_if_nonneg(exec_r); close_if_nonneg(exec_w)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - nb1))
+    }
+    let nb2 = syscall6(SYS_FCNTL, err_r, F_SETFL, O_NONBLOCK, 0, 0, 0)
+    if nb2 < 0 {
+        close_if_nonneg(out_r); close_if_nonneg(out_w)
+        close_if_nonneg(err_r); close_if_nonneg(err_w)
+        close_if_nonneg(exec_r); close_if_nonneg(exec_w)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - nb2))
+    }
+
+    // 5. Spawn child via clone(SIGCHLD, 0, 0, 0, 0)
+    let pid = syscall6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0)
+    if pid < 0 {
+        close_if_nonneg(out_r); close_if_nonneg(out_w)
+        close_if_nonneg(err_r); close_if_nonneg(err_w)
+        close_if_nonneg(exec_r); close_if_nonneg(exec_w)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - pid))
+    }
+
+    if pid == 0 {
+        // Child side: isolate process group, wire stdio, execve
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        close_if_nonneg(exec_r)
+
+        let pg_rc = syscall6(SYS_SETPGID, 0, 0, 0, 0, 0, 0)
+        if pg_rc < 0 {
+            child_fail_and_exit(exec_w, 2, 0 - pg_rc)
+        }
+
+        let devnull = syscall6(SYS_OPENAT, AT_FDCWD, "/dev/null" as i64, O_RDONLY | O_CLOEXEC, 0, 0, 0)
+        if devnull >= 0 {
+            if devnull != 0 {
+                syscall6(SYS_DUP2, devnull, 0, 0, 0, 0, 0)
+                syscall6(SYS_CLOSE, devnull, 0, 0, 0, 0, 0)
+            } else {
+                syscall6(SYS_FCNTL, 0, F_SETFD, 0, 0, 0, 0)
+            }
+        }
+
+        var safe_err_w = err_w
+        if safe_err_w == 1 {
+            let moved = syscall6(SYS_FCNTL, safe_err_w, F_DUPFD_CLOEXEC, 3, 0, 0, 0)
+            if moved < 0 {
+                child_fail_and_exit(exec_w, 2, 0 - moved)
+            }
+            syscall6(SYS_CLOSE, safe_err_w, 0, 0, 0, 0, 0)
+            safe_err_w = moved
+        }
+
+        if out_w != 1 {
+            let d1 = syscall6(SYS_DUP2, out_w, 1, 0, 0, 0, 0)
+            if d1 < 0 { child_fail_and_exit(exec_w, 2, 0 - d1) }
+            syscall6(SYS_CLOSE, out_w, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(SYS_FCNTL, 1, F_SETFD, 0, 0, 0, 0)
+        }
+
+        if safe_err_w != 2 {
+            let d2 = syscall6(SYS_DUP2, safe_err_w, 2, 0, 0, 0, 0)
+            if d2 < 0 { child_fail_and_exit(exec_w, 2, 0 - d2) }
+            syscall6(SYS_CLOSE, safe_err_w, 0, 0, 0, 0, 0)
+        } else {
+            syscall6(SYS_FCNTL, 2, F_SETFD, 0, 0, 0, 0)
+        }
+
+        let ex_rc = syscall6(SYS_EXECVE, (*spec).path as i64, &!POBS_ARGV, &!POBS_ENVP, 0, 0, 0)
+        child_fail_and_exit(exec_w, 1, 0 - ex_rc)
+        return empty_observation(ProcessOutcome::InstrumentFault(EIO))
+    }
+
+    // 6. Parent side
+    syscall6(SYS_SETPGID, pid, pid, 0, 0, 0, 0)
+    close_if_nonneg(out_w)
+    close_if_nonneg(err_w)
+    close_if_nonneg(exec_w)
+
+    let pidfd = syscall6(SYS_PIDFD_OPEN, pid, 0, 0, 0, 0, 0)
+    if pidfd < 0 {
+        syscall6(SYS_KILL, 0 - pid, SIGKILL, 0, 0, 0, 0)
+        reap_blocking(pid, false)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(exec_r)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - pidfd))
+    }
+
+    // Read exec-status CLOEXEC pipe (0 bytes => execve succeeded; 8 bytes => failure tuple)
+    var exec_got: i64 = 0
+    var exec_read_err: i64 = 0
+    while exec_got < 8 {
+        let er = syscall6(SYS_READ, exec_r, &!POBS_EXEC_IN, 8 - exec_got, 0, 0, 0)
+        if er < 0 {
+            if er == 0 - EINTR { continue }
+            exec_read_err = 0 - er
+            break
+        }
+        if er == 0 {
+            break
+        }
+        var k: i64 = 0
+        while k < er {
+            POBS_EXEC_MSG[(exec_got + k) as usize] = POBS_EXEC_IN[k as usize]
+            k = k + 1
+        }
+        exec_got = exec_got + er
+    }
+    close_if_nonneg(exec_r)
+
+    if exec_read_err != 0 || (exec_got > 0 && exec_got < 8) {
+        syscall6(SYS_KILL, 0 - pid, SIGKILL, 0, 0, 0, 0)
+        reap_blocking(pid, false)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(pidfd)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        let err_code = if exec_read_err != 0 { exec_read_err } else { EIO }
+        return empty_observation(ProcessOutcome::InstrumentFault(err_code))
+    }
+
+    if exec_got == 8 {
+        let kind = unpack_i32_le_8(&POBS_EXEC_MSG, 0)
+        let eno = unpack_i32_le_8(&POBS_EXEC_MSG, 4)
+        reap_blocking(pid, false)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(pidfd)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        if kind == 1 {
+            return empty_observation(ProcessOutcome::NotStarted(eno))
+        }
+        return empty_observation(ProcessOutcome::InstrumentFault(eno))
+    }
+
+    // 7. Multiplexed poll loop on stdout, stderr, and pidfd with deadline
+    let t0 = monotonic_ns()
+    if t0 < 0 {
+        syscall6(SYS_KILL, 0 - pid, SIGKILL, 0, 0, 0, 0)
+        reap_blocking(pid, false)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(pidfd)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - t0))
+    }
+    let deadline_ns = t0 + (*spec).limit_ms * 1000000
+
+    var obs = empty_observation(ProcessOutcome::InstrumentFault(EIO))
+    var out_open = true
+    var err_open = true
+    var limit_elapsed = false
+    var sent_kill = false
+    var loop_fault: i64 = 0
+
+    while true {
+        let now_ns = monotonic_ns()
+        if now_ns < 0 {
+            loop_fault = 0 - now_ns
+            break
+        }
+        if now_ns >= deadline_ns {
+            limit_elapsed = true
+            let sr = syscall6(SYS_PIDFD_SEND_SIGNAL, pidfd, SIGKILL, 0, 0, 0, 0)
+            if sr == 0 {
+                sent_kill = true
+            } else if sr != 0 - ESRCH {
+                loop_fault = 0 - sr
+            }
+            break
+        }
+
+        let rem_ns = deadline_ns - now_ns
+        var timeout_ms = (rem_ns + 999999) / 1000000
+        if timeout_ms < 1 { timeout_ms = 1 }
+
+        pack_pollfd_entry(&!POBS_POLLFDS, 0, if out_open { out_r } else { -1 }, POLLIN)
+        pack_pollfd_entry(&!POBS_POLLFDS, 1, if err_open { err_r } else { -1 }, POLLIN)
+        pack_pollfd_entry(&!POBS_POLLFDS, 2, pidfd, POLLIN)
+
+        let pr = syscall6(SYS_POLL, &!POBS_POLLFDS, 3, timeout_ms, 0, 0, 0)
+        if pr < 0 {
+            if pr == 0 - EINTR { continue }
+            loop_fault = 0 - pr
+            break
+        }
+
+        let rev_out = unpack_u16_le(&POBS_POLLFDS, 6)
+        let rev_err = unpack_u16_le(&POBS_POLLFDS, 14)
+        let rev_pid = unpack_u16_le(&POBS_POLLFDS, 22)
+
+        if out_open && (rev_out & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            let dr = drain_fd_into_stdout(out_r, &!obs, (*spec).stdout_cap)
+            if dr < 0 {
+                loop_fault = 0 - dr
+                break
+            }
+            if dr == 1 {
+                out_open = false
+            }
+        }
+
+        if err_open && (rev_err & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            let dr = drain_fd_into_stderr(err_r, &!obs, (*spec).stderr_cap)
+            if dr < 0 {
+                loop_fault = 0 - dr
+                break
+            }
+            if dr == 1 {
+                err_open = false
+            }
+        }
+
+        if (rev_pid & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            break
+        }
+    }
+
+    if loop_fault != 0 {
+        syscall6(SYS_KILL, 0 - pid, SIGKILL, 0, 0, 0, 0)
+        reap_blocking(pid, false)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(pidfd)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(loop_fault))
+    }
+
+    // 8. Reap leader with wait4 + rusage
+    zero_rusage()
+    let wrc = reap_blocking(pid, true)
+    if wrc < 0 {
+        syscall6(SYS_KILL, 0 - pid, SIGKILL, 0, 0, 0, 0)
+        reap_pgroup_and_count_orphans(pid)
+        close_if_nonneg(pidfd)
+        close_if_nonneg(out_r)
+        close_if_nonneg(err_r)
+        restore_subreaper(sub_ok, prev_subreaper)
+        return empty_observation(ProcessOutcome::InstrumentFault(0 - wrc))
+    }
+    let raw_wstatus = unpack_i32_le_8(&POBS_WSTATUS, 0)
+
+    // 9. Kill process group & count surviving descendants as orphans
+    let orphans = reap_pgroup_and_count_orphans(pid)
+
+    // 10. Non-blocking final drain of stdout and stderr pipes
+    if out_open {
+        let dr1 = drain_fd_into_stdout(out_r, &!obs, (*spec).stdout_cap)
+        if dr1 < 0 {
+            close_if_nonneg(pidfd)
+            close_if_nonneg(out_r)
+            close_if_nonneg(err_r)
+            restore_subreaper(sub_ok, prev_subreaper)
+            return empty_observation(ProcessOutcome::InstrumentFault(0 - dr1))
+        }
+    }
+    if err_open {
+        let dr2 = drain_fd_into_stderr(err_r, &!obs, (*spec).stderr_cap)
+        if dr2 < 0 {
+            close_if_nonneg(pidfd)
+            close_if_nonneg(out_r)
+            close_if_nonneg(err_r)
+            restore_subreaper(sub_ok, prev_subreaper)
+            return empty_observation(ProcessOutcome::InstrumentFault(0 - dr2))
+        }
+    }
+
+    close_if_nonneg(pidfd)
+    close_if_nonneg(out_r)
+    close_if_nonneg(err_r)
+    restore_subreaper(sub_ok, prev_subreaper)
+
+    var decoded = decode_wait_observation(
+        raw_wstatus,
+        limit_elapsed,
+        sent_kill,
+        SIGKILL,
+        (*spec).limit_ms,
+        &POBS_RUSAGE,
+    )
+    decoded.stdout_data = obs.stdout_data
+    decoded.stdout_len = obs.stdout_len
+    decoded.stdout_truncated = obs.stdout_truncated
+    decoded.stderr_data = obs.stderr_data
+    decoded.stderr_len = obs.stderr_len
+    decoded.stderr_truncated = obs.stderr_truncated
+    decoded.orphan_count = orphans
+    decoded
+}

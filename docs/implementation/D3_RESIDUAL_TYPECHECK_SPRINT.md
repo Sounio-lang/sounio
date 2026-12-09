@@ -108,7 +108,7 @@ only `<src> <out>` 2-arg form. Capture the baseline by invoking the binary
 directly:
 
 ```bash
-./bin/souc-linux-x86_64 self-hosted/compiler/main.sio /tmp/d3_compile_out \
+./bin/souc-lean-single-x86_64 self-hosted/compiler/main.sio /tmp/d3_compile_out \
   > /tmp/d3_baseline.log 2>&1
 grep -cE '^(error:|E[0-9]+)' /tmp/d3_baseline.log    # → 898
 grep -E '^(error:|E[0-9]+)' /tmp/d3_baseline.log | \
@@ -198,7 +198,7 @@ Gate after each fix:
 
 ```bash
 ./bin/souc check <file>                           # local clean (no regression)
-./bin/souc-linux-x86_64 self-hosted/compiler/main.sio /tmp/m > /tmp/d3.log 2>&1
+./bin/souc-lean-single-x86_64 self-hosted/compiler/main.sio /tmp/m > /tmp/d3.log 2>&1
 grep -cE '^(error:|E[0-9]+)' /tmp/d3.log          # → monotone reduction
 ```
 
@@ -288,7 +288,7 @@ from real before editing.
 
 ```bash
 make clean && make build                                 # gen3 == gen4 == 541bc868…
-./bin/souc-linux-x86_64 self-hosted/compiler/main.sio /tmp/m  # 0 errors
+./bin/souc-lean-single-x86_64 self-hosted/compiler/main.sio /tmp/m  # 0 errors
 bash scripts/ci/modular_main_typecheck_gate.sh           # MODULAR_MAIN_TYPECHECK_PASS
 ./bin/souc check self-hosted/check/check.sio             # ≤ 3 phantom (no real regression)
 ./bin/souc check self-hosted/parser/items.sio            # ≤ 12 (unchanged)

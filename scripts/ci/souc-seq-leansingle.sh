@@ -6,7 +6,7 @@
 # dissertation gate on the Seq-capable engine without changing the default.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ELF="${SOUNIO_SEQ_LEANSINGLE_ELF:-$ROOT/bin/souc-linux-x86_64}"
+ELF="${SOUNIO_SEQ_LEANSINGLE_ELF:-$ROOT/bin/souc-lean-single-x86_64}"
 verb="${1:-}"; shift || true
 case "$verb" in
   run)     src="$1"; out="$(mktemp)"; "$ELF" "$src" "$out" >/dev/null 2>&1; chmod +x "$out"; "$out"; rc=$?; rm -f "$out"; exit $rc ;;

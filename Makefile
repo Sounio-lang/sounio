@@ -13,7 +13,8 @@
          test-knowledge-runtime-guard-native-lowering \
          test-knowledge-context-static \
          test-semantic-knowledge-spine \
-         test-madaros-identity test-real-language-runner test-project-spine \
+         test-madaros-identity test-real-language-runner test-souc-raw-form \
+         test-project-spine \
          website-verified-snapshot
 
 SOUC := ./bin/souc
@@ -28,8 +29,8 @@ help:                ## Show this help message
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 build:               ## Bootstrap compile: JIT → gen1 → gen2 → gen3 (fixed-point verification)
-	@echo "→ Stage 0: JIT (bin/souc-linux-x86_64) compiles lean_single → gen1.elf"
-	./bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio gen1.elf
+	@echo "→ Stage 0: explicit lean_single seed compiles lean_single → gen1.elf"
+	./bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio gen1.elf
 	chmod +x gen1.elf
 	@echo "→ Stage 1: gen1.elf compiles lean_single → gen2.elf"
 	./gen1.elf self-hosted/compiler/lean_single.sio gen2.elf
@@ -102,6 +103,9 @@ test-madaros-identity: ## Verify Madaros identifies as the Stage1 modular Sounio
 
 test-real-language-runner: ## Verify public souc CLI + REPL + Madaros identity
 	@bash scripts/ci/real_language_runner_gate.sh
+
+test-souc-raw-form: ## Verify raw positional refusal and explicit engine escape hatch
+	@bash scripts/ci/souc_raw_form_refusal_gate.sh
 
 test-project-spine: ## Verify sounio.toml project mode on souc and Madaros
 	@bash scripts/ci/project_spine_gate.sh

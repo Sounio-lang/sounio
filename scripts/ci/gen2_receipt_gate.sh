@@ -53,21 +53,17 @@
 # Slurm accounting (sacct -j <slurm_job>) is the record anyone can check it
 # against.
 #
-# PENDING (--pending-ok, 2026-12-01)
+# PENDING (--pending-ok, historical compatibility)
 #
-# A missing receipt no longer blocks a PR. Waiting ~3 h of cluster time per
-# compiler push before any functional CI job could run kept compiler PRs open
-# for days, and a red Fast Checks skipped every test the PR needed. With
-# --pending-ok a key with NO receipt passes as GEN2_RECEIPT_PENDING; the gen2
-# job then runs once on main for the batch of merged compiler changes, and its
-# receipt is committed to main. A receipt that EXISTS must still be valid: a
-# malformed, non-fixpoint or wrong-commit receipt fails in every mode, since
-# it is a false statement, not a missing one. The closure check also stays.
-# If the batch gen2 on main fails, the compiler merges since the last receipted
-# key are reverted. Process: claude/coordination/2026-12-01-gen2-post-merge.md
-# in the SOUNIO LANGUAGE project.
+# PR policy is strict: a PR whose inputs key differs from main must carry a
+# valid receipt. The workflow skips the receipt check only when the PR keeps
+# main's exact inputs key, which is how docs-only and other non-gen2-input PRs
+# remain unaffected. --pending-ok remains for the Slurm job's key extraction
+# and selftest coverage; it is not an acceptance mode for PRs.
+# A receipt that EXISTS must still be valid in every mode: a malformed,
+# non-fixpoint or wrong-commit receipt is a false statement, not a missing one.
 #
-# Usage: gen2_receipt_gate.sh [--selftest | --pending-ok]
+# Usage: gen2_receipt_gate.sh [--selftest | --pending-ok | --strict-if-key-differs BASE_REV]
 set -uo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT_DIR/scripts/lib/gate_assert.sh"
@@ -77,15 +73,26 @@ RECEIPT_DIR_REL="docs/evidence/gen2-fixpoint"
 INPUTS_REL="scripts/ci/gen2_receipt_inputs.txt"
 KEYS="inputs_key commit slurm_job node rung gate_rc ir_parity gen1_sha256 gen2_sha256 gen3_sha256 maxrss_kb wall_s date receipt_doc"
 
+# gen2_input_lines <repo> <rev> -> normalized input-list entries on stdout.
+# This is the single parser for the list: callers that need paths must ignore
+# `param` entries, while callers that compute the receipt key must retain them.
+gen2_input_lines() {
+  local repo="$1" rev="$2" list line
+  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
+    [[ -z "$line" ]] && continue
+    printf '%s\n' "$line"
+  done <<<"$list"
+}
+
 # inputs_key <repo> <rev> -> 64-hex key on stdout, rc != 0 if the list is missing.
 inputs_key() {
-  local repo="$1" rev="$2" list line oid n=0
-  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || return 1
+  local repo="$1" rev="$2" line oid n=0
+  local list; list="$(gen2_input_lines "$repo" "$rev")" || return 1
   {
     while IFS= read -r line; do
-      line="${line%%#*}"
-      line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
-      [[ -z "$line" ]] && continue
       n=$((n + 1))
       if [[ "$line" == param\ * ]]; then
         printf '%s\n' "$line"
@@ -106,10 +113,9 @@ inputs_key() {
 # GEN2_INPUTS_UNCOVERED <path> (named by <file>).
 closure_check() {
   local repo="$1" rev="$2" list entries=() line f ref ok bad=0 e
-  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || { echo "GEN2_INPUTS_UNCOVERED $INPUTS_REL (missing)"; return 1; }
+  list="$(gen2_input_lines "$repo" "$rev")" || { echo "GEN2_INPUTS_UNCOVERED $INPUTS_REL (missing)"; return 1; }
   while IFS= read -r line; do
-    line="${line%%#*}"; line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
-    [[ -z "$line" || "$line" == param\ * ]] && continue
+    [[ "$line" == param\ * ]] && continue
     entries+=("$line")
   done <<<"$list"
   covered() {
@@ -314,15 +320,20 @@ selftest() {
   echo "GEN2_RECEIPT_GATE_SELFTEST_PASS controls=$pass"
 }
 
+if [[ "${GEN2_RECEIPT_GATE_SOURCE_ONLY:-0}" != 1 ]]; then
 if [[ "${1:-}" == "--selftest" ]]; then
   selftest
   exit $?
 fi
 MODE=strict
+BASE_REV=""
 if [[ "${1:-}" == "--pending-ok" ]]; then
   MODE=pending-ok
+elif [[ "${1:-}" == "--strict-if-key-differs" ]]; then
+  [[ $# -eq 2 ]] || gate_fail "usage: $0 --strict-if-key-differs BASE_REV"
+  BASE_REV="$2"
 elif [[ -n "${1:-}" ]]; then
-  gate_fail "unknown argument: $1 (use --selftest or --pending-ok)"
+  gate_fail "unknown argument: $1 (use --selftest, --pending-ok, or --strict-if-key-differs BASE_REV)"
 fi
 
 cd "$ROOT_DIR" || gate_fail "cannot cd to $ROOT_DIR"
@@ -334,6 +345,15 @@ fi
 KEY="$(inputs_key "$ROOT_DIR" HEAD || true)"
 require_nonempty "$KEY" "inputs key of HEAD ($INPUTS_REL missing at HEAD?)"
 echo "gen2 inputs key at HEAD: $KEY"
+if [[ -n "$BASE_REV" ]]; then
+  BASE_KEY="$(inputs_key "$ROOT_DIR" "$BASE_REV" || true)"
+  require_nonempty "$BASE_KEY" "inputs key of base $BASE_REV ($INPUTS_REL missing?)"
+  if [[ "$KEY" == "$BASE_KEY" ]]; then
+    gate_pass "gen2 inputs key unchanged from $BASE_REV ($KEY); no new receipt required"
+    exit 0
+  fi
+  echo "gen2 inputs key differs from $BASE_REV: base=$BASE_KEY head=$KEY"
+fi
 out=$(decide "$ROOT_DIR" "$KEY" "$MODE"); rc=$?
 echo "$out"
 if [[ $rc -ne 0 ]]; then
@@ -353,3 +373,4 @@ if grep -q '^GEN2_RECEIPT_PENDING' <<<"$out"; then
   exit 0
 fi
 gate_pass "gen2 fixed-point receipt present and consistent for inputs key $KEY"
+fi

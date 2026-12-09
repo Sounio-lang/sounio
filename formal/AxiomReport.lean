@@ -14,6 +14,7 @@ import EpistemicSafety
 import EpistemicStat
 import EpistemicJoint
 import SCCore
+import N26FactorModel
 
 -- EL+ saturation: complete and sound w.r.t. the derivation calculus `Der`.
 #print axioms Sounio.OntologyELPlus.subBPlusC_iff
@@ -53,6 +54,25 @@ import SCCore
 #print axioms Epi.resolve_identifiable
 #print axioms Epi.resolve_refuses_both
 
+-- N-26 exact correlation factor model.
+#print axioms Sounio.N26.t1_linear_propagation
+#print axioms Sounio.N26.t1_sub_self
+#print axioms Sounio.N26.t2_exact_collapse
+#print axioms Sounio.N26.typed_scope_uniqueness
+#print axioms Sounio.N26.t3a_may_disjoint
+#print axioms Sounio.N26.t3b_runtime_disjoint
+#print axioms Sounio.N26.t3c_refuses_without_reason
+#print axioms Sounio.N26.t3c_accepts_declared
+#print axioms Sounio.N26.t3c_accepts_may_disjoint
+#print axioms Sounio.N26.t3c_accepts_runtime_disjoint
+#print axioms Sounio.N26.t3c_none_iff
+#print axioms Sounio.N26.W1
+#print axioms Sounio.N26.W2_cross_patient
+#print axioms Sounio.N26.W2_collapse_one
+#print axioms Sounio.N26.W2_collapse_two
+#print axioms Sounio.N26.W3_refused
+#print axioms Sounio.N26.W3_asserted
+
 -- Statistical layer: E_n policy, exact on squares (ADR-016 decision 3).
 #print axioms Epi.Stat.meet_sound
 #print axioms Epi.Stat.meet_refuses
@@ -76,3 +96,19 @@ import SCCore
 #print axioms SCCore.proj_carries_field_set
 #print axioms SCCore.consistentB_sound
 #print axioms SCCore.consistent_perm
+
+-- ADR-032 Amendment A1: declared Knightian identity, release of E230 by proved cancellation.
+#print axioms SCCore.normF_releasing_coeff
+#print axioms SCCore.normF_nonreleasing
+#print axioms SCCore.require_refused_iff
+#print axioms SCCore.author_never_releases
+#print axioms SCCore.no_invented_cancellation
+#print axioms SCCore.author_knight_refused
+#print axioms SCCore.author_sub_self_refused
+#print axioms SCCore.w1_quantity_self
+#print axioms SCCore.w2_quantity_shared
+#print axioms SCCore.w2_io_distinct
+#print axioms SCCore.w2_io_same
+#print axioms SCCore.w2_author_same
+#print axioms SCCore.w3_distinct_names
+#print axioms SCCore.zd_scale_zero
