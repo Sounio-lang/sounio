@@ -73,15 +73,26 @@ RECEIPT_DIR_REL="docs/evidence/gen2-fixpoint"
 INPUTS_REL="scripts/ci/gen2_receipt_inputs.txt"
 KEYS="inputs_key commit slurm_job node rung gate_rc ir_parity gen1_sha256 gen2_sha256 gen3_sha256 maxrss_kb wall_s date receipt_doc"
 
+# gen2_input_lines <repo> <rev> -> normalized input-list entries on stdout.
+# This is the single parser for the list: callers that need paths must ignore
+# `param` entries, while callers that compute the receipt key must retain them.
+gen2_input_lines() {
+  local repo="$1" rev="$2" list line
+  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
+    [[ -z "$line" ]] && continue
+    printf '%s\n' "$line"
+  done <<<"$list"
+}
+
 # inputs_key <repo> <rev> -> 64-hex key on stdout, rc != 0 if the list is missing.
 inputs_key() {
-  local repo="$1" rev="$2" list line oid n=0
-  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || return 1
+  local repo="$1" rev="$2" line oid n=0
+  local list; list="$(gen2_input_lines "$repo" "$rev")" || return 1
   {
     while IFS= read -r line; do
-      line="${line%%#*}"
-      line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
-      [[ -z "$line" ]] && continue
       n=$((n + 1))
       if [[ "$line" == param\ * ]]; then
         printf '%s\n' "$line"
@@ -102,10 +113,9 @@ inputs_key() {
 # GEN2_INPUTS_UNCOVERED <path> (named by <file>).
 closure_check() {
   local repo="$1" rev="$2" list entries=() line f ref ok bad=0 e
-  list="$(git -C "$repo" show "$rev:$INPUTS_REL" 2>/dev/null)" || { echo "GEN2_INPUTS_UNCOVERED $INPUTS_REL (missing)"; return 1; }
+  list="$(gen2_input_lines "$repo" "$rev")" || { echo "GEN2_INPUTS_UNCOVERED $INPUTS_REL (missing)"; return 1; }
   while IFS= read -r line; do
-    line="${line%%#*}"; line="$(printf '%s' "$line" | sed -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//')"
-    [[ -z "$line" || "$line" == param\ * ]] && continue
+    [[ "$line" == param\ * ]] && continue
     entries+=("$line")
   done <<<"$list"
   covered() {
@@ -310,6 +320,7 @@ selftest() {
   echo "GEN2_RECEIPT_GATE_SELFTEST_PASS controls=$pass"
 }
 
+if [[ "${GEN2_RECEIPT_GATE_SOURCE_ONLY:-0}" != 1 ]]; then
 if [[ "${1:-}" == "--selftest" ]]; then
   selftest
   exit $?
@@ -362,3 +373,4 @@ if grep -q '^GEN2_RECEIPT_PENDING' <<<"$out"; then
   exit 0
 fi
 gate_pass "gen2 fixed-point receipt present and consistent for inputs key $KEY"
+fi
