@@ -89,6 +89,7 @@ use hlir::builder::*
 use gpu::kernel_ir::*
 use gpu::lower_to_ptx::*
 use gpu::gpu_param_plan::*
+use gpu::gpu_launch_plan::*
 use hlir::lower::*
 use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
@@ -3191,12 +3192,12 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
         return
     }
     let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
-    // Device-launch eligibility: one parameter plan per kernel, before codegen.
-    // The native path has no HLIR of its own, so without this pass there is no
-    // plan and no PTX at launch time. Only the report is wired so far.
-    if compiler_mode_has_flag(args, "--gpu-launch-report") {
-        let launch_kernels = gpu_launch_plan_prepare(source_path)
-        if launch_kernels > 0 { gpu_launch_report_print() }
+    // Device-launch eligibility and PTX preparation: one parameter plan per
+    // kernel before native codegen, so `IrCall` to an eligible kernel can
+    // emit CUDA Driver API launch with CPU fallback.
+    let launch_kernels = gpu_launch_plan_prepare(source_path)
+    if compiler_mode_has_flag(args, "--gpu-launch-report") && launch_kernels > 0 {
+        gpu_launch_report_print()
     }
     let optimize = compiler_mode_has_flag(args, "-O") || compiler_mode_has_flag(args, "--optimize")
     let rc = compiler_build_native_target(source_path, out_path, optimize, requested_target, explicit_target, compiler_mode_has_flag(args, "--verify-claims"))
@@ -30121,73 +30122,40 @@ fn gpu_lowering_refused() -> bool with IO, Mut {
     true
 }
 
-// ─── Launch eligibility table ───────────────────────────────────────────────
-//
-// Filled by gpu_launch_plan_prepare() before native codegen: one row per
-// `kernel fn`, saying whether the parameter plan classifies it for a device
-// launch and why not when it does not. The host launch emitter reads the same
-// rows, so the decision and the ABI cannot disagree.
-//
-// The native path has no HLIR of its own, which is why this pass exists at all:
-// without it there is no plan and no PTX at launch time.
+// ─── Launch eligibility table (backed by gpu::gpu_launch_plan) ─────────────
 
-fn gpu_launch_table_cap() -> i64 { 64 }
-fn gpu_launch_row_bytes() -> i64 { 128 }
-
-var GPU_LAUNCH_TABLE_N: i64 = 0
-var GPU_LAUNCH_ELIGIBLE: [i64; 64] = [0; 64]
-var GPU_LAUNCH_REFUSAL: [i64; 64] = [0; 64]
-var GPU_LAUNCH_NAME: [i8; 8192] = [0; 8192]
-var GPU_LAUNCH_NAME_LEN: [i64; 64] = [0; 64]
-var GPU_LAUNCH_DESC: [i8; 8192] = [0; 8192]
-var GPU_LAUNCH_DESC_LEN: [i64; 64] = [0; 64]
-
-fn gpu_launch_table_reset() with Mut {
-    GPU_LAUNCH_TABLE_N = 0
-}
-
-fn gpu_launch_table_put(name: Name, plan: GpuParamPlan, refusal: GpuParamRefusal) with Mut, Panic, Div {
-    if GPU_LAUNCH_TABLE_N >= gpu_launch_table_cap() { return }
-    let row = GPU_LAUNCH_TABLE_N
-    let base = row * gpu_launch_row_bytes()
-    var k: i64 = 0
-    while k < name.len && k < gpu_launch_row_bytes() {
-        GPU_LAUNCH_NAME[(base + k) as usize] = name.buf[k as usize]
-        k = k + 1
+fn gpu_launch_role_to_i64(role: GpuParamRole) -> i64 {
+    match role {
+        GpuParamRole::GpuRoleExtent => gpu_launch_role_extent(),
+        GpuParamRole::GpuRoleScalarF64 => gpu_launch_role_scalar_f64(),
+        GpuParamRole::GpuRoleSliceIn => gpu_launch_role_slice_in(),
+        GpuParamRole::GpuRoleSliceOut => gpu_launch_role_slice_out(),
+        GpuParamRole::GpuRoleNone => gpu_launch_role_none(),
     }
-    GPU_LAUNCH_NAME_LEN[row as usize] = k
-    let desc = gpu_param_plan_describe(plan)
-    var d: i64 = 0
-    while d < str_len(desc) && d < gpu_launch_row_bytes() {
-        GPU_LAUNCH_DESC[(base + d) as usize] = str_char_at(desc, d) as i8
-        d = d + 1
-    }
-    GPU_LAUNCH_DESC_LEN[row as usize] = d
-    GPU_LAUNCH_ELIGIBLE[row as usize] = if gpu_param_plan_is_ok(refusal) { 1 } else { 0 }
-    GPU_LAUNCH_REFUSAL[row as usize] = gpu_param_plan_refusal_tag(refusal)
-    GPU_LAUNCH_TABLE_N = row + 1
 }
 
 fn gpu_launch_report_print() with IO, Mut {
+    let n = gpu_launch_table_count()
     var i: i64 = 0
-    while i < GPU_LAUNCH_TABLE_N {
-        let base = i * gpu_launch_row_bytes()
+    while i < n {
         print("launch: ")
+        let nlen = gpu_launch_row_name_len(i)
         var k: i64 = 0
-        while k < GPU_LAUNCH_NAME_LEN[i as usize] {
-            print_char(GPU_LAUNCH_NAME[(base + k) as usize] as i64)
+        while k < nlen {
+            print_char(gpu_launch_row_name_byte(i, k) as i64)
             k = k + 1
         }
-        if GPU_LAUNCH_ELIGIBLE[i as usize] != 0 {
+        if gpu_launch_row_is_eligible(i) {
             print(" device")
         } else {
             print(" cpu:")
-            print(gpu_param_plan_refusal_code(gpu_param_plan_refusal_from_tag(GPU_LAUNCH_REFUSAL[i as usize])))
+            print(gpu_param_plan_refusal_code(gpu_param_plan_refusal_from_tag(gpu_launch_row_refusal_tag(i))))
         }
         print(" [")
+        let dlen = gpu_launch_row_desc_len(i)
         var d: i64 = 0
-        while d < GPU_LAUNCH_DESC_LEN[i as usize] {
-            print_char(GPU_LAUNCH_DESC[(base + d) as usize] as i64)
+        while d < dlen {
+            print_char(gpu_launch_row_desc_byte(i, d) as i64)
             d = d + 1
         }
         print("]\n")
@@ -30195,27 +30163,109 @@ fn gpu_launch_report_print() with IO, Mut {
     }
 }
 
-// Build one plan per kernel of `source_path`. Module-level lowering errors are
-// tolerated: a `main` the GPU path refuses must not hide the kernels.
+fn ast_items_has_kernel(items: Option<Box<ItemList>>) -> bool {
+    var cur = items
+    while true {
+        match cur {
+            Some(list) => {
+                let item = (*list).head
+                if item.kind == ItemKind::ItemFn {
+                    match item.fn_def {
+                        Some(fn_def) => {
+                            if (*fn_def).is_kernel { return true }
+                        }
+                        None => {}
+                    }
+                }
+                cur = (*list).tail
+            }
+            None => { return false }
+        }
+    }
+    false
+}
+
+// Keep only `kernel fn` items so HLIR lowering for launch planning never
+// traverses host `main()` loops/arrays and avoids deep by-value stack growth.
+fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Alloc {
+    match items {
+        Some(list) => {
+            let tail_filtered = ast_filter_kernel_items((*list).tail)
+            let item = (*list).head
+            if item.kind == ItemKind::ItemFn {
+                match item.fn_def {
+                    Some(fn_def) => {
+                        if (*fn_def).is_kernel {
+                            return Some(Box::new(ItemList { head: item, tail: tail_filtered }))
+                        }
+                    }
+                    None => {}
+                }
+            }
+            tail_filtered
+        }
+        None => None,
+    }
+}
+
+// Build one plan and compiled PTX per kernel of `source_path`. Module-level
+// lowering errors are tolerated: a `main` the GPU path refuses must not hide
+// the kernels.
 fn gpu_launch_plan_prepare(source_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
     gpu_launch_table_reset()
     let prog = load_module_file(source_path)
-    // The epistemic variant is the one the `--backend gpu` path uses; the plain
-    // hlir_lower_module crashes on a module whose `main` holds loops and arrays.
+    if !ast_items_has_kernel(prog.items) {
+        return 0
+    }
+    let kernel_prog = Program {
+        module_path: prog.module_path,
+        items: ast_filter_kernel_items(prog.items),
+    }
     var epistemic = ir_empty_epistemic_section()
-    var hlir_module = hlir_lower_module_with_epistemic(prog, &!epistemic)
+    var hlir_module = hlir_lower_module_with_epistemic(kernel_prog, &!epistemic)
     let kcount = hlir_extract_kernel_count(hlir_module)
     var ki: i64 = 0
     while ki < kcount {
         let fidx = hlir_get_kernel_index(hlir_module, ki)
         if fidx >= 0 {
             let func = hlir_module.functions[fidx as usize]
+            hlir_gpu_clear_refusal()
+            gpu_param_plan_clear_refusal()
             let gk = hlir_function_to_gpu_kernel(func)
+            let hlir_err = hlir_gpu_refusal_reason()
             let pair = gpu_param_plan_build(&gk)
-            gpu_launch_table_put(hlir_name_to_name(func.name), pair.0, pair.1)
+            let plan = pair.0
+            let refusal = pair.1
+            var role_codes: [i64; 8] = [0; 8]
+            var ri: i64 = 0
+            while ri < plan.count && ri < 8 {
+                role_codes[ri as usize] = gpu_launch_role_to_i64(plan.roles[ri as usize])
+                ri = ri + 1
+            }
+            var eligible: i64 = 0
+            var ptx = ptx_buf_new()
+            if hlir_err == 0 && gpu_param_plan_is_ok(refusal) {
+                ptx = gpu_lower_to_ptx(gk)
+                if hlir_gpu_refusal_reason() == 0 && gpu_param_plan_refusal_reason() == 0 && ptx.len > 0 {
+                    eligible = 1
+                }
+            }
+            gpu_launch_table_put_raw(
+                hlir_name_to_name(func.name),
+                gpu_param_plan_describe(plan),
+                eligible,
+                gpu_param_plan_refusal_tag(refusal),
+                plan.count,
+                role_codes,
+                plan.extent_idx,
+                &ptx.data,
+                ptx.len
+            )
         }
         ki = ki + 1
     }
+    hlir_gpu_clear_refusal()
+    gpu_param_plan_clear_refusal()
     return kcount
 }
 
