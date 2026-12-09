@@ -11751,7 +11751,71 @@ fn checker_finish_binary_scalar_tail_inplace(c: *mut Checker, span: Span, op: Bi
             checker_report_error_at_inplace(c, span, 300, 0, 0, 0)
         }
     }
+    // ADR-031 R1: check narrow constant arithmetic at the operator too,
+    // not just at a binding annotation (returns and arguments have none).
+    if (op == BinaryOp::OpAdd || op == BinaryOp::OpSub || op == BinaryOp::OpMul)
+        && checker_const_int_is_narrow(result.kind)
+        && left_ty.kind == result.kind && right_ty.kind == result.kind {
+        let lc = checker_eval_const_int_opt_expr_mut(c, left_expr)
+        let rc = checker_eval_const_int_opt_expr_mut(c, right_expr)
+        if lc.0 != 0 && rc.0 != 0 {
+            if !checker_narrow_const_int_op_fits(op, lc.1, rc.1, result.kind) {
+                checker_report_error_at_inplace(c, span, 300, 0, 0, 0)
+            }
+        }
+    }
+    // ADR-031 R1: `int_val` stores u64 literals as their exact 64-bit
+    // pattern, including values above i64::MAX. Work a limb at a time so
+    // the checker itself never performs overflowing signed arithmetic.
+    if (op == BinaryOp::OpAdd || op == BinaryOp::OpSub || op == BinaryOp::OpMul)
+        && result.kind == TypeKind::TyU64 && left_ty.kind == TypeKind::TyU64 && right_ty.kind == TypeKind::TyU64 {
+        let lc = checker_eval_const_int_opt_expr_mut(c, left_expr)
+        let rc = checker_eval_const_int_opt_expr_mut(c, right_expr)
+        if lc.0 != 0 && rc.0 != 0 && !checker_u64_const_op_fits(op, lc.1, rc.1) {
+            checker_report_error_at_inplace(c, span, 300, 0, 0, 0)
+        }
+    }
     checker_finish_binary_inplace(c, span, op, left_ty, right_ty, result, left_lit, right_lit)
+}
+
+fn checker_u64_const_op_fits(op: BinaryOp, lv: i64, rv: i64) -> bool with Div {
+    let mask: i64 = 65535
+    let a0 = lv & mask
+    let a1 = (lv >> 16) & mask
+    let a2 = (lv >> 32) & mask
+    let a3 = (lv >> 48) & mask
+    let b0 = rv & mask
+    let b1 = (rv >> 16) & mask
+    let b2 = (rv >> 32) & mask
+    let b3 = (rv >> 48) & mask
+    if op == BinaryOp::OpAdd {
+        let s0 = a0 + b0
+        let s1 = a1 + b1 + (s0 >> 16)
+        let s2 = a2 + b2 + (s1 >> 16)
+        let s3 = a3 + b3 + (s2 >> 16)
+        return (s3 >> 16) == 0
+    }
+    if op == BinaryOp::OpSub {
+        if checker_u64_const_unsigned_less(lv, rv) { return false }
+        return true
+    }
+    if op == BinaryOp::OpMul {
+        // Base-2^16 long multiplication; each intermediate stays below 2^33.
+        let p0 = a0 * b0
+        let p1 = a0 * b1 + a1 * b0 + (p0 >> 16)
+        let p2 = a0 * b2 + a1 * b1 + a2 * b0 + (p1 >> 16)
+        let p3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + (p2 >> 16)
+        let p4 = a1 * b3 + a2 * b2 + a3 * b1 + (p3 >> 16)
+        let p5 = a2 * b3 + a3 * b2 + (p4 >> 16)
+        let p6 = a3 * b3 + (p5 >> 16)
+        return p4 == 0 && p5 == 0 && p6 == 0
+    }
+    true
+}
+
+fn checker_u64_const_unsigned_less(a: i64, b: i64) -> bool {
+    let sign: i64 = 0 - 9223372036854775807 - 1
+    (a ^ sign) < (b ^ sign)
 }
 
 // SIO-417 stack diet: the router below keeps the exact operand-type checks and
@@ -20613,6 +20677,29 @@ fn checker_check_refinement_literal_inplace(c: *mut Checker, span: Span, ty: Typ
     (*c).last_literal_kind = 0
 }
 
+// The narrow types' complete value ranges fit in i64. Guard the
+// intermediate operation first: u32 * u32 can exceed even i64::MAX.
+fn checker_const_int_is_narrow(kind: TypeKind) -> bool {
+    kind == TypeKind::TyI8 || kind == TypeKind::TyU8 ||
+    kind == TypeKind::TyI32 || kind == TypeKind::TyU32
+}
+
+fn checker_const_int_narrow_value_fits(value: i64, kind: TypeKind) -> bool {
+    if kind == TypeKind::TyI8 { return value >= -128 && value <= 127 }
+    if kind == TypeKind::TyU8 { return value >= 0 && value <= 255 }
+    if kind == TypeKind::TyI32 { return value >= -2147483648 && value <= 2147483647 }
+    if kind == TypeKind::TyU32 { return value >= 0 && value <= 4294967295 }
+    true
+}
+
+fn checker_narrow_const_int_op_fits(op: BinaryOp, lv: i64, rv: i64, kind: TypeKind) -> bool with Div {
+    if !checker_const_int_op_fits(op, lv, rv) { return false }
+    if op == BinaryOp::OpAdd { return checker_const_int_narrow_value_fits(lv + rv, kind) }
+    if op == BinaryOp::OpSub { return checker_const_int_narrow_value_fits(lv - rv, kind) }
+    if op == BinaryOp::OpMul { return checker_const_int_narrow_value_fits(lv * rv, kind) }
+    true
+}
+
 // SIO-207 (phase 1): a compile-time-known integer constant must fit the
 // annotated narrow integer type. Out-of-range constants were accepted
 // silently (let c: i32 = 2147483648 stored 2^31 in an i32 and printed it
@@ -20620,25 +20707,7 @@ fn checker_check_refinement_literal_inplace(c: *mut Checker, span: Span, ty: Typ
 // SIO-13. Value comes from checker_eval_const_int_opt_expr_mut, so unary
 // minus is already folded (-2147483648 is in range for i32).
 fn checker_check_const_int_range_inplace(c: *mut Checker, span: Span, value: i64, ty: TypeEntry) with Mut, Panic, Div, IO, Alloc {
-    var lo: i64 = 0
-    var hi: i64 = 0
-    var narrow = true
-    if ty.kind == TypeKind::TyI8 {
-        lo = 0 - 128
-        hi = 127
-    } else if ty.kind == TypeKind::TyU8 {
-        lo = 0
-        hi = 255
-    } else if ty.kind == TypeKind::TyI32 {
-        lo = 0 - 2147483648
-        hi = 2147483647
-    } else if ty.kind == TypeKind::TyU32 {
-        lo = 0
-        hi = 4294967295
-    } else {
-        narrow = false
-    }
-    if narrow && (value < lo || value > hi) {
+    if !checker_const_int_narrow_value_fits(value, ty.kind) {
         checker_report_error_at_inplace(c, span, 300, 0, 0, 0)
     }
 }
