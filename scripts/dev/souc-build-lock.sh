@@ -20,7 +20,7 @@
 #
 # USAGE
 # -----
-#   scripts/dev/souc-build-lock.sh ./bin/souc self-hosted/compiler/main.sio /tmp/out.elf
+#   scripts/dev/souc-build-lock.sh ./bin/souc-lean-single-x86_64 self-hosted/compiler/main.sio /tmp/out.elf
 #   scripts/dev/souc-build-lock.sh make build
 #
 # Override the lock path with SOUNIO_BUILD_LOCK (must be shared across sessions,

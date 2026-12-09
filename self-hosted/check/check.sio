@@ -1754,6 +1754,22 @@ struct NsFnDefNode {
     next: Option<Box<NsFnDefNode> >,
 }
 
+// A call-site E230 obligation. The two signed masks name the callee's
+// Knowledge-parameter symbols appearing in each operand. The body summary
+// records the requirement even when those symbols are distinct in the callee;
+// a caller may pass the same source for both positions.
+struct NsObligationNode {
+    sig_id: i64,
+    op: BinaryOp,
+    left_pos: i64,
+    left_neg: i64,
+    right_pos: i64,
+    right_neg: i64,
+    span_start: i64,
+    span_end: i64,
+    next: Option<Box<NsObligationNode> >,
+}
+
 struct NsSumVal {
     ns_valid: i64,
     ns_pos: i64,
@@ -1780,6 +1796,26 @@ var NS_SUM_KS_VALID: [i64; 65536] = [0; 65536]
 var NS_SUM_KS_MASK: [i64; 65536] = [0; 65536]
 var NS_SUM_KS_OWN: [i64; 65536] = [0; 65536]
 var NS_FN_DEF_HEAD: Option<Box<NsFnDefNode> > = None
+let NS_SUM_OBL_CAP: i64 = 64
+var NS_SUM_OBL_COUNT: [i64; 65536] = [0; 65536]
+var NS_SUM_OBL_OVERFLOW: [i64; 65536] = [0; 65536]
+var NS_SUM_OBL_HEAD: Option<Box<NsObligationNode> > = None
+
+// During ordinary function-body checking, parameters use real singleton
+// handles in the same NS domain, but their handles are marked here so the
+// body gate can defer parameter-only reuse to the summary/call boundary.
+var NS_BODY_PARAM_ACTIVE: bool = false
+var NS_BODY_PARAM_SET: i64 = 0
+// The by-value compatibility spine has no safe call-site obligation discharge.
+// Keep its pre-E230 body refusal active while the in-place spine defers
+// parameter-only operands to the canonical call-site checker.
+var NS_VALUE_SPINE_BODY_ACTIVE: bool = false
+
+// The summary evaluator is recursive. This small depth-indexed owner lets
+// binary/call expression helpers publish obligations to the summary currently
+// being evaluated without threading a large signature identifier through the
+// expression spine.
+var NS_SUM_ACTIVE_SIG: [i64; 32] = [-1; 32]
 
 // Summary evaluator flat stacks (keeps ns_sum_eval_* frames tiny).
 let NS_SUM_ENV_CAP: i64 = 512
@@ -1847,8 +1883,79 @@ var NS_FBR_KS: [i64; 64] = [0; 64]
 fn ns_summary_reset() with Mut {
     NS_SUMMARY_GEN = NS_SUMMARY_GEN + 1
     NS_FN_DEF_HEAD = None
+    NS_SUM_OBL_HEAD = None
     NS_SUM_ENV_TOP = 0
     NS_SUM_FLD_TOP = 0
+}
+
+fn ns_summary_obligation_clear(sig_id: i64) with Mut, Panic, Div {
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    NS_SUM_OBL_COUNT[sig_id as usize] = 0
+    NS_SUM_OBL_OVERFLOW[sig_id as usize] = 0
+}
+
+// Publish a parameter-only requirement to the currently evaluated summary.
+// The summary evaluator has already widened any local/fresh/unsupported source
+// away from this path; keeping that distinction here is what preserves the
+// existing fail-closed body behaviour.
+fn ns_summary_record_obligation(sig_id: i64, op: BinaryOp, left: NsSumVal, right: NsSumVal, span: Span) with Mut, Panic, Div, Alloc {
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    if left.is_k == 0 || right.is_k == 0 { return }
+    if left.ns_valid == 0 || right.ns_valid == 0 { return }
+    if left.ns_fresh != 0 || right.ns_fresh != 0 { return }
+    if left.ns_pos == 0 && left.ns_neg == 0 { return }
+    if right.ns_pos == 0 && right.ns_neg == 0 { return }
+    if op != BinaryOp::OpAdd && op != BinaryOp::OpSub
+        && op != BinaryOp::OpMul && op != BinaryOp::OpDiv { return }
+    let u = sig_id as usize
+    if NS_SUM_OBL_COUNT[u] >= NS_SUM_OBL_CAP {
+        NS_SUM_OBL_OVERFLOW[u] = 1
+        return
+    }
+    let node = NsObligationNode {
+        sig_id: sig_id,
+        op: op,
+        left_pos: left.ns_pos,
+        left_neg: left.ns_neg,
+        right_pos: right.ns_pos,
+        right_neg: right.ns_neg,
+        span_start: span.start,
+        span_end: span.end,
+        next: NS_SUM_OBL_HEAD,
+    }
+    NS_SUM_OBL_HEAD = Some(Box::new(node))
+    NS_SUM_OBL_COUNT[u] = NS_SUM_OBL_COUNT[u] + 1
+}
+
+fn ns_sum_substitute_obligation_operand(pos: i64, neg: i64, arg_nsv: [i64; 16], arg_nsp: [i64; 16], arg_nsn: [i64; 16], arg_nsf: [i64; 16], param_count: i64) -> NsSumVal {
+    var out = ns_sum_val_empty(1)
+    if param_count > 16 { return ns_sum_val_top(1) }
+    var i: i64 = 0
+    while i < param_count {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        let pp = (pos & bit) != 0
+        let pn = (neg & bit) != 0
+        if pp || pn {
+            if arg_nsv[i as usize] == 0 {
+                out.ns_valid = 0
+            } else if pp && pn {
+                let m = arg_nsp[i as usize] | arg_nsn[i as usize]
+                out.ns_pos = out.ns_pos | m
+                out.ns_neg = out.ns_neg | m
+                if arg_nsf[i as usize] != 0 { out.ns_fresh = out.ns_fresh | 4 }
+            } else if pp {
+                out.ns_pos = out.ns_pos | arg_nsp[i as usize]
+                out.ns_neg = out.ns_neg | arg_nsn[i as usize]
+                out.ns_fresh = out.ns_fresh | arg_nsf[i as usize]
+            } else {
+                out.ns_pos = out.ns_pos | arg_nsn[i as usize]
+                out.ns_neg = out.ns_neg | arg_nsp[i as usize]
+                out.ns_fresh = out.ns_fresh | ns_sum_fresh_negate(arg_nsf[i as usize])
+            }
+        }
+        i = i + 1
+    }
+    out
 }
 
 fn ns_call_args_reset() with Mut {
@@ -2041,6 +2148,7 @@ fn ns_summary_register_fn(sig_id: i64, mod_id: i64, param_count: i64, ret_precis
     NS_SUM_KS_VALID[sig_id as usize] = 0
     NS_SUM_KS_MASK[sig_id as usize] = 0
     NS_SUM_KS_OWN[sig_id as usize] = 0
+    ns_summary_obligation_clear(sig_id)
     NS_FN_DEF_HEAD = Some(Box::new(NsFnDefNode { sig_id: sig_id, def: fd, next: NS_FN_DEF_HEAD }))
 }
 
@@ -8425,10 +8533,14 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             checker_push_const_scope_inplace(c)
             let prior_return_start = (*c).borrows.return_start
             (*c).borrows.return_start = (*c).borrows.count
+            let saved_ns_source_issued = (*c).ns_source_issued
+            checker_ns_body_begin()
             checker_bind_fn_params_inplace(c, (*fd).params)
             let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            checker_ns_body_end()
+            (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             (*c).borrows.return_start = prior_return_start
             if sig_id >= 0 {
@@ -8919,7 +9031,17 @@ fn checker_track_binding_inplace(c: *mut Checker, name: Name, is_linear: bool, s
     tracked_code
 }
 
-fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div, Alloc, IO {
+fn checker_ns_body_begin() with Mut {
+    NS_BODY_PARAM_ACTIVE = true
+    NS_BODY_PARAM_SET = ns_empty()
+}
+
+fn checker_ns_body_end() with Mut {
+    NS_BODY_PARAM_ACTIVE = false
+    NS_BODY_PARAM_SET = ns_empty()
+}
+
+fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param, param_index: i64) with Mut, Panic, Div, Alloc, IO {
     if p.is_self {
         type_env_bind_mut(&!(*c).env, p.name, (*c).current_impl_type, p.is_self_mut)
         checker_const_int_bind_unknown_inplace(c, p.name)
@@ -8930,11 +9052,23 @@ fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div
         }
     } else {
         let param_ty = checker_lower_type_expr_mut(c, p.ty)
-        type_env_bind_mut(&!(*c).env, p.name, param_ty, false)
+        var bound_ty = param_ty
+        if param_ty.kind == TypeKind::TyKnowledge && param_index < 16 {
+            // Parameter symbols use the same singleton NoiseSetTable encoding
+            // as measure() sources, but consume the body's temporary source
+            // window. The enclosing function restores ns_source_issued after
+            // body checking, so parameters never spend the user's 256-source
+            // measurement budget.
+            let param_src = (*c).ns_source_issued
+            (*c).ns_source_issued = param_src + 1
+            bound_ty.noise_set_id = ns_singleton((*c).ns_table, param_src)
+            NS_BODY_PARAM_SET = ns_union((*c).ns_table, NS_BODY_PARAM_SET, bound_ty.noise_set_id)
+        }
+        type_env_bind_mut(&!(*c).env, p.name, bound_ty, false)
         checker_const_int_bind_unknown_inplace(c, p.name)
-        let lin = checker_is_linear_type_inplace(c, param_ty)
+        let lin = checker_is_linear_type_inplace(c, bound_ty)
         let track_code = checker_track_binding_inplace(c, p.name, lin, p.span)
-        if track_code == 0 && lin && checker_is_affine_type_inplace(c, param_ty) {
+        if track_code == 0 && lin && checker_is_affine_type_inplace(c, bound_ty) {
             borrow_mark_affine_mut(&!(*c).borrows, p.name)
         }
     }
@@ -8942,10 +9076,12 @@ fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div
 
 fn checker_bind_fn_params_inplace(c: *mut Checker, opt: Option<Box<ParamList> >) with Mut, Panic, Div, Alloc, IO {
     var cursor = opt
+    var param_index: i64 = 0
     while true {
         match cursor {
             Some(pl) => {
-                checker_bind_fn_param_inplace(c, (*pl).head)
+                checker_bind_fn_param_inplace(c, (*pl).head, param_index)
+                param_index = param_index + 1
                 cursor = (*pl).tail
             }
             None => break
@@ -9020,11 +9156,15 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             checker_push_const_scope_inplace(c)
             let prior_return_start = (*c).borrows.return_start
             (*c).borrows.return_start = (*c).borrows.count
+            let saved_ns_source_issued = (*c).ns_source_issued
+            checker_ns_body_begin()
             checker_bind_fn_params_inplace(c, (*fd).params)
             (*c).escape_provenance = 0
             let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            checker_ns_body_end()
+            (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             (*c).borrows.return_start = prior_return_start
             if sig_id >= 0 {
@@ -15587,6 +15727,9 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
     if e.kind == ExprKind::ExprBinary {
         let lv = ns_sum_eval_opt_expr(c, e.left, ebase, fbase, mod_id, in_branch, depth)
         let rv = ns_sum_eval_opt_expr(c, e.right, ebase, fbase, mod_id, in_branch, depth)
+        if depth >= 0 && depth < 32 {
+            ns_summary_record_obligation(NS_SUM_ACTIVE_SIG[depth as usize], e.bin_op, lv, rv, e.span)
+        }
         if lv.is_k == 0 && rv.is_k == 0 {
             return ns_sum_val_empty(0)
         }
@@ -15808,6 +15951,32 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
             }
         }
         let cpc = NS_SUM_PARAM_COUNT[csid as usize]
+        // A callee's parameter obligation must survive a wrapper call when the
+        // wrapper passes its own symbolic parameters through. Substitute the
+        // symbolic argument summaries, then publish the resulting obligation
+        // against the summary currently being evaluated.
+        if NS_SUM_OBL_OVERFLOW[csid as usize] != 0 {
+            if depth >= 0 && depth < 32 && NS_SUM_ACTIVE_SIG[depth as usize] >= 0 {
+                NS_SUM_OBL_OVERFLOW[NS_SUM_ACTIVE_SIG[depth as usize] as usize] = 1
+            }
+        } else {
+            var ob_cur = NS_SUM_OBL_HEAD
+            while true {
+                match ob_cur {
+                    Some(ob) => {
+                        if (*ob).sig_id == csid {
+                            let ol = ns_sum_substitute_obligation_operand((*ob).left_pos, (*ob).left_neg, arg_nsv, arg_nsp, arg_nsn, arg_nsf, cpc)
+                            let or = ns_sum_substitute_obligation_operand((*ob).right_pos, (*ob).right_neg, arg_nsv, arg_nsp, arg_nsn, arg_nsf, cpc)
+                            if depth >= 0 && depth < 32 {
+                                ns_summary_record_obligation(NS_SUM_ACTIVE_SIG[depth as usize], (*ob).op, ol, or, Span { file_id: 0, start: (*ob).span_start, end: (*ob).span_end })
+                            }
+                        }
+                        ob_cur = (*ob).next
+                    }
+                    None => break
+                }
+            }
+        }
         var r_nsv = NS_SUM_NS_VALID[csid as usize]
         var r_nsp: i64 = 0
         var r_nsn: i64 = 0
@@ -16067,7 +16236,9 @@ fn checker_ensure_fn_summary_inplace(c: *mut Checker, sig_id: i64, depth: i64) w
             None => break
         }
     }
+    if depth >= 0 && depth < 32 { NS_SUM_ACTIVE_SIG[depth as usize] = sig_id }
     let tail_v = ns_sum_eval_block(c, fd.body, ebase, fbase, NS_SUM_MOD[sig_id as usize], false, depth)
+    if depth >= 0 && depth < 32 { NS_SUM_ACTIVE_SIG[depth as usize] = 0 - 1 }
     var final_v = tail_v
     if NS_SUM_RET_HAS[depth as usize] != 0 {
         let acc_v = NsSumVal {
@@ -16475,19 +16646,25 @@ fn checker_check_hessian_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEn
     ty_f64()
 }
 
-// hessian_wrt(z, x, y) -> f64. THREE arguments. x and y are the measured
-// sources themselves (Knowledge bindings), resolved by the lowerer to their
-// channels by source identity. A non-Knowledge source argument is refused
-// here with E312; a Knowledge source that z does not depend on (or that
-// carries no single channel) is refused by the lowerer with the same code,
-// where the channels actually live.
+// hessian_wrt(z, x, y) -> f64. THREE arguments. z is the differentiated
+// scalar/Knowledge expression; x and y are the measured sources themselves
+// (Knowledge bindings), resolved to their channels by source identity.
+// Non-numeric/non-Knowledge z, non-Knowledge source arguments, and statically
+// independent sources (checked via GTT) are refused at check time with E312.
 fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    GTT_QUERY_SEEN = 1
     let first_arg = expr_list_head(e.args)
     let second_arg = expr_list_second(e.args)
     let third_arg = expr_list_third(e.args)
+    (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
     match first_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
-        Some(_) => {}
+        Some(zarg) => {
+            let zty = checker_check_opt_expr_inplace(c, Some(zarg))
+            if !is_error_or_unknown(zty) && !is_numeric_type(zty) && !is_knowledge_type(zty) {
+                checker_report_error_at_inplace(c, e.span, 312, 0, 0, 0)
+            }
+        }
     }
     match second_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
@@ -16507,7 +16684,25 @@ fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> Ty
             }
         }
     }
-    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+    match e.args {
+        Some(l1) => {
+            match (*l1).tail {
+                Some(l2) => {
+                    match (*l2).tail {
+                        Some(l3) => {
+                            checker_check_expr_list_no_type_inplace(c, (*l3).tail)
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if (*c).suppress_linear_consume_depth > 0 {
+        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
+    }
     ty_f64()
 }
 
@@ -17251,6 +17446,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     )
     checker_check_callee_effects_named_inplace(c, e.span, direct_sig.effects, direct_sig.effect_count, direct_sig.name)
     checker_check_confidence_gate_inplace(c, e, direct_sig.epistemic_min_confidence)
+    checker_discharge_e230_call_obligations_inplace(c, e.span, direct_sig.name, direct_sig_id)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
     if refused_unimplemented {
         ns_call_args_pop()
@@ -18913,6 +19109,107 @@ pub fn checker_ns_sabotage_join() -> bool with IO, Mut, Panic, Div {
     CHECKER_NS_SABOTAGE_JOIN_ON == 1
 }
 
+fn checker_ns_obligation_operand_inplace(c: *mut Checker, pos: i64, neg: i64, depth: i64, param_count: i64) -> i64 with Mut, Panic, Div {
+    if depth < 0 || depth >= NS_CALL_DEPTH_CAP || param_count > NS_CALL_MAX_ARGS {
+        return ns_unknown()
+    }
+    if NS_CALL_ARG_OVERFLOW[depth as usize] != 0 { return ns_unknown() }
+    var acc = ns_empty()
+    var i: i64 = 0
+    while i < param_count {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        let pp = (pos & bit) != 0
+        let pn = (neg & bit) != 0
+        if pp || pn {
+            let slot = (depth * NS_CALL_MAX_ARGS + i) as usize
+            if NS_CALL_ARG_ISK[slot] == 0 { return ns_unknown() }
+            let arg_ns = NS_CALL_ARG_NS[slot]
+            if pp && pn {
+                let opaque = ns_union_opaque((*c).ns_table, arg_ns, ns_empty())
+                acc = ns_union((*c).ns_table, acc, opaque)
+            } else if pp {
+                acc = ns_union((*c).ns_table, acc, arg_ns)
+            } else {
+                acc = ns_union_sub((*c).ns_table, acc, arg_ns)
+            }
+        }
+        i = i + 1
+    }
+    acc
+}
+
+fn checker_ns_obligation_refuses(table: *mut NoiseSetTable, op: BinaryOp, left_ns: i64, right_ns: i64) -> bool with Mut, Panic, Div, IO {
+    if checker_ns_disable() { return false }
+    if left_ns == ns_empty() || right_ns == ns_empty() { return false }
+    if ns_disjoint(table, left_ns, right_ns) { return false }
+    if op == BinaryOp::OpSub { return !ns_cov_nonneg(table, left_ns, right_ns) }
+    op == BinaryOp::OpAdd || op == BinaryOp::OpMul || op == BinaryOp::OpDiv
+}
+
+fn checker_print_e230_obligation_positions(left_pos: i64, left_neg: i64, right_pos: i64, right_neg: i64) with IO, Mut, Panic, Div {
+    print("arguments ")
+    var first = true
+    var i: i64 = 0
+    while i < 16 {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        if ((left_pos | left_neg | right_pos | right_neg) & bit) != 0 {
+            if !first { print(",") }
+            print_int(i + 1)
+            first = false
+        }
+        i = i + 1
+    }
+}
+
+fn checker_report_e230_call_obligation_inplace(c: *mut Checker, call_span: Span, callee_name: Name, ob: NsObligationNode) with Mut, Panic, Div, IO, Alloc {
+    checker_report_error_at_inplace(c, call_span, 230, 0, 0, 0)
+    print("   = call-site obligation: callee ")
+    e035_print_ident(callee_name)
+    print(" requires disjoint sources; shared source may flow through ")
+    checker_print_e230_obligation_positions(ob.left_pos, ob.left_neg, ob.right_pos, ob.right_neg)
+    print("; callee ")
+    if ob.op == BinaryOp::OpAdd { print("+") }
+    else if ob.op == BinaryOp::OpSub { print("-") }
+    else if ob.op == BinaryOp::OpMul { print("*") }
+    else if ob.op == BinaryOp::OpDiv { print("/") }
+    else { print("?") }
+    print(" span ")
+    print_int(ob.span_start)
+    print("..")
+    print_int(ob.span_end)
+    print("\n")
+}
+
+fn checker_discharge_e230_call_obligations_inplace(c: *mut Checker, call_span: Span, callee_name: Name, sig_id: i64) with Mut, Panic, Div, Alloc, IO {
+    if checker_ns_disable() { return }
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    checker_ensure_fn_summary_inplace(c, sig_id, 0)
+    if NS_SUM_STATE[sig_id as usize] != 3 { return }
+    let depth = NS_CALL_DEPTH - 1
+    let param_count = NS_SUM_PARAM_COUNT[sig_id as usize]
+    if NS_SUM_OBL_OVERFLOW[sig_id as usize] != 0 {
+        checker_report_error_at_inplace(c, call_span, 230, 0, 0, 0)
+        print("   = call-site obligation: callee summary overflow; argument positions unknown\n")
+        return
+    }
+    var ob_cur = NS_SUM_OBL_HEAD
+    while true {
+        match ob_cur {
+            Some(ob) => {
+                if (*ob).sig_id == sig_id {
+                    let left_ns = checker_ns_obligation_operand_inplace(c, (*ob).left_pos, (*ob).left_neg, depth, param_count)
+                    let right_ns = checker_ns_obligation_operand_inplace(c, (*ob).right_pos, (*ob).right_neg, depth, param_count)
+                    if checker_ns_obligation_refuses((*c).ns_table, (*ob).op, left_ns, right_ns) {
+                        checker_report_e230_call_obligation_inplace(c, call_span, callee_name, *ob)
+                    }
+                }
+                ob_cur = (*ob).next
+            }
+            None => break
+        }
+    }
+}
+
 // (N2 note: a SOUNIO_NS_SABOTAGE_LOOP_WIDEN knob was defined and removed as
 // dead — there is no separate loop-widen mechanism to gate; loop-carried
 // Knowledge joins through the reassignment path, so SOUNIO_NS_SABOTAGE_JOIN
@@ -19162,6 +19459,25 @@ fn checker_ns_should_refuse(table: *mut NoiseSetTable, bin_op: BinaryOp, left_ty
     // `deterministic + anything` (e.g. the N2 `x + w` witnesses where x is top).
     if a == ns_empty() { return false }
     if b == ns_empty() { return false }
+    // A function body is checked once with distinct singleton symbols for its
+    // parameters. Defer only a pair made entirely of those symbols to the
+    // call-site summary: a caller may pass the same source for two different
+    // formal parameters. A formal parameter combined with a fresh/local
+    // Knowledge source in the additive/multiplicative lanes must remain
+    // fail-closed; otherwise assigning singleton identities to parameters
+    // turns the old unknown-vs-source refusal into a falsely disjoint pair and
+    // lets an E008 mask the required E230. Division keeps its historical
+    // disjoint-source behavior so the clinical GUM path remains unchanged.
+    if NS_BODY_PARAM_ACTIVE {
+        let a_is_param = ns_is_known_singleton_in(table, a, NS_BODY_PARAM_SET)
+        let b_is_param = ns_is_known_singleton_in(table, b, NS_BODY_PARAM_SET)
+        if a_is_param && b_is_param && !NS_VALUE_SPINE_BODY_ACTIVE {
+            return false
+        }
+        if a_is_param != b_is_param && is_add_lane {
+            return true
+        }
+    }
     if ns_disjoint(table, a, b) { return false }
     // Not provably disjoint. Only the subtractive lane has an escape hatch.
     if is_sub_lane { return !ns_cov_nonneg(table, a, b) }
@@ -34187,10 +34503,17 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                let saved_ns_value_spine_body = NS_VALUE_SPINE_BODY_ACTIVE
+                NS_VALUE_SPINE_BODY_ACTIVE = true
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
+                NS_VALUE_SPINE_BODY_ACTIVE = saved_ns_value_spine_body
                 // Check return type compatibility (allow integer-literal narrowing and
                 // fieldless-enum↔int coercion, matching let/var assignment).
                 if sig_id >= 0 {
@@ -34234,17 +34557,17 @@ impl Checker {
         }
     }
 
-    fn bind_fn_params(self, opt: Option<Box<ParamList> >) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_params(self, opt: Option<Box<ParamList> >, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(pl) => {
-                var c = self.bind_fn_param((*pl).head)
-                c.bind_fn_params((*pl).tail)
+                var c = self.bind_fn_param((*pl).head, param_index)
+                c.bind_fn_params((*pl).tail, param_index + 1)
             }
             None => self
         }
     }
 
-    fn bind_fn_param(self, p: Param) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_param(self, p: Param, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
         if p.is_self {
             type_env_bind_mut(&!c.env, p.name, c.current_impl_type, p.is_self_mut)
@@ -34259,10 +34582,17 @@ impl Checker {
             let pair = c.lower_type_expr(p.ty)
             c = pair.0
             let param_ty = pair.1
-            type_env_bind_mut(&!c.env, p.name, param_ty, false)
+            var bound_ty = param_ty
+            if param_ty.kind == TypeKind::TyKnowledge && param_index < 16 {
+                let param_src = c.ns_source_issued
+                c.ns_source_issued = param_src + 1
+                bound_ty.noise_set_id = ns_singleton(c.ns_table, param_src)
+                NS_BODY_PARAM_SET = ns_union(c.ns_table, NS_BODY_PARAM_SET, bound_ty.noise_set_id)
+            }
+            type_env_bind_mut(&!c.env, p.name, bound_ty, false)
             c = c.const_int_bind_unknown(p.name)
             // Track parameter for borrow checking (linear if struct is declared linear)
-            let lin = c.is_linear_type(param_ty)
+            let lin = c.is_linear_type(bound_ty)
             let tracked_param = c.borrows.track(p.name, lin)
             c.borrows = tracked_param.0
             if tracked_param.1 != 0 { c = c.report_error_at(p.span, tracked_param.1, 0, 0, 0) }
@@ -34323,10 +34653,17 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                let saved_ns_value_spine_body = NS_VALUE_SPINE_BODY_ACTIVE
+                NS_VALUE_SPINE_BODY_ACTIVE = true
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
+                NS_VALUE_SPINE_BODY_ACTIVE = saved_ns_value_spine_body
                 if sig_id >= 0 {
                     let sig2 = fn_sig_table_get(c.fn_sigs, sig_id)
                     // Implicit-tail return: four-axis epistemic subsumption is
@@ -36417,7 +36754,14 @@ impl Checker {
                 }
                 None => {}
             }
+            ns_call_args_push()
             c = c.check_call_args(e.args, effective_params, sig.param_count, e.span)
+            // E230 call-site obligations are discharged by the canonical
+            // in-place checker above. The compatibility by-value spine must
+            // not cast its managed Checker value to *mut Checker: that raw
+            // pointer addresses the handle, not the object layout, and the
+            // native backend correctly refuses the lowering.
+            ns_call_args_pop()
             // Verify callee's effects are subset of caller's effects
             c = c.check_callee_effects(e.span, sig.effects, sig.effect_count)
             // Release borrows taken for call arguments — the call has returned,
@@ -38917,6 +39261,7 @@ impl Checker {
                     c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
                 }
                 let arg_ty = pair.1
+                ns_call_args_record(idx, arg_ty.kind == TypeKind::TyKnowledge, arg_ty.noise_set_id, arg_ty.knight_set_id)
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError

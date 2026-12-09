@@ -13,9 +13,9 @@
 #                  demanding with Epistemic(950) is REJECTED at compile time
 #                  (EpistemicComplete violation, conf=650 < 950, no binary).
 #
-# Uses the self-hosted souc CLI convention `souc <src> <out>` (NOT `souc run`),
-# then executes the emitted ELF. CPU-only, a few seconds. Self-skips if souc is
-# missing or non-Linux/x86-64.
+# Uses the explicit lean_single bootstrap ABI through `bin/souc`, then executes
+# the emitted ELF. CPU-only, a few seconds. Self-skips if souc is missing or
+# non-Linux/x86-64.
 #
 # Exit 0 = PASS. Exit 1 = FAIL.
 
@@ -54,7 +54,7 @@ if [[ ! -f "$PASS_SRC" ]]; then
   echo "  FAIL: source missing"; fails=$((fails + 1))
 else
   set +e
-  "$SOUC_BIN" "$PASS_SRC" "$PASS_ELF" >"$PASS_LOG" 2>&1
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$PASS_SRC" "$PASS_ELF" >"$PASS_LOG" 2>&1
   c_rc=$?
   set -e
   [[ -f "$PASS_ELF" ]] && chmod +x "$PASS_ELF"
@@ -89,7 +89,7 @@ if [[ ! -f "$FAIL_SRC" ]]; then
 else
   rm -f "$FAIL_ELF"
   set +e
-  "$SOUC_BIN" "$FAIL_SRC" "$FAIL_ELF" >"$FAIL_LOG" 2>&1
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$FAIL_SRC" "$FAIL_ELF" >"$FAIL_LOG" 2>&1
   f_rc=$?
   set -e
   if [[ $f_rc -eq 0 || -f "$FAIL_ELF" ]]; then
@@ -116,7 +116,7 @@ if [[ ! -f "$NL_SRC" ]]; then
 else
   rm -f "$NL_ELF"
   set +e
-  "$SOUC_BIN" "$NL_SRC" "$NL_ELF" >"$NL_LOG" 2>&1
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$NL_SRC" "$NL_ELF" >"$NL_LOG" 2>&1
   n_rc=$?
   set -e
   if [[ $n_rc -eq 0 || -f "$NL_ELF" ]]; then

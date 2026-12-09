@@ -8,33 +8,41 @@ use gpu::ptx::*
 
 // Lower a complete GPU kernel IR to PTX
 pub fn gpu_lower_to_ptx(kernel: GpuKernelIr) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
-    gpu_lower_to_ptx_for_target(kernel, false)
+    gpu_lower_to_ptx_for_sm(kernel, 50)
 }
 
 pub fn gpu_lower_to_ptx_for_target(kernel: GpuKernelIr, dgx_sm121: bool) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
-    gpu_lower_to_ptx_profile(kernel, dgx_sm121, false)
+    if dgx_sm121 {
+        gpu_lower_to_ptx_for_sm(kernel, 121)
+    } else {
+        gpu_lower_to_ptx_for_sm(kernel, 50)
+    }
 }
 
 pub fn gpu_lower_to_ptx_sm80(kernel: GpuKernelIr) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
-    gpu_lower_to_ptx_profile(kernel, false, true)
+    gpu_lower_to_ptx_for_sm(kernel, 80)
 }
 
-fn gpu_lower_to_ptx_profile(kernel: GpuKernelIr, dgx_sm121: bool, sm80: bool) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_lower_to_ptx_for_sm(kernel: GpuKernelIr, sm_arch: i64) -> PtxBuf with IO, Mut, Panic, Div, Alloc {
     var buf = ptx_buf_new()
     if !gpu_xor_compound_shape_valid(kernel) {
         return gpu_refuse_unlowered(buf, "PIREUS_PTX_COMPOUND_SHAPE_REFUSED")
     }
 
-    // 1. Emit header (.version, .target, .address_size). A wmma m16n16k16 tile needs sm_70+
-    // and a matching .version; the default header targets sm_50 (no tensor cores), so bump it.
-    if dgx_sm121 {
-        buf = ptx_emit_dgx_sm121_header(buf)
+    // 1. Emit header (.version, .target, .address_size). A wmma m16n16k16 tile needs sm_80+
+    // and PTX ISA 8.0+ (or 9.0 for sm_121).
+    if sm_arch == 121 {
+        buf = ptx_emit_header_for_sm(buf, 121)
     } else if gpu_has_wmma_tile(kernel) {
-        buf = ptx_push_str(buf, ".version 8.0\n.target sm_80\n.address_size 64\n\n")
-    } else if sm80 {
-        buf = ptx_push_str(buf, ".version 7.0\n.target sm_80\n.address_size 64\n\n")
+        if sm_arch == 89 {
+            buf = ptx_push_str(buf, ".version 8.0\n.target sm_89\n.address_size 64\n\n")
+        } else if sm_arch == 86 {
+            buf = ptx_push_str(buf, ".version 8.0\n.target sm_86\n.address_size 64\n\n")
+        } else {
+            buf = ptx_push_str(buf, ".version 8.0\n.target sm_80\n.address_size 64\n\n")
+        }
     } else {
-        buf = ptx_emit_header(buf)
+        buf = ptx_emit_header_for_sm(buf, sm_arch)
     }
     // Module-scope sign table for the O-SSM cell/recur L(m) build (before the .entry).
     if gpu_has_oct_cell(kernel) || gpu_has_oct_recur(kernel) {
@@ -2582,6 +2590,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => ptx_opcode_ld_global_f64(),
                 GpuType::GpuI32 => ptx_opcode_ld_global_s32(),
                 GpuType::GpuI64 => ptx_opcode_ld_global_s64(),
+                GpuType::GpuU32 => ptx_opcode_ld_global_u32(),
+                GpuType::GpuU64 => ptx_opcode_ld_global_u64(),
                 _ => ptx_opcode_ld_global_f32(),
             }
             let dst_str = match op.ty {
@@ -2589,6 +2599,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => gpu_reg_f64(op.dst_reg),
                 GpuType::GpuI32 => gpu_reg_i32(op.dst_reg),
                 GpuType::GpuI64 => gpu_reg_i64(op.dst_reg),
+                GpuType::GpuU32 => gpu_reg_u32(op.dst_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.dst_reg),
                 _ => gpu_reg_f32(op.dst_reg),
             }
             ptx_push_binary_mem2(buf, opcode, dst_str, gpu_reg_u64(op.addr_reg))
@@ -2601,6 +2613,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => ptx_opcode_st_global_f64(),
                 GpuType::GpuI32 => ptx_opcode_st_global_s32(),
                 GpuType::GpuI64 => ptx_opcode_st_global_s64(),
+                GpuType::GpuU32 => ptx_opcode_st_global_u32(),
+                GpuType::GpuU64 => ptx_opcode_st_global_u64(),
                 _ => ptx_opcode_st_global_f32(),
             }
             let src_str = match op.ty {
@@ -2608,6 +2622,8 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
                 GpuType::GpuF64 => gpu_reg_f64(op.src_reg),
                 GpuType::GpuI32 => gpu_reg_i32(op.src_reg),
                 GpuType::GpuI64 => gpu_reg_i64(op.src_reg),
+                GpuType::GpuU32 => gpu_reg_u32(op.src_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.src_reg),
                 _ => gpu_reg_f32(op.src_reg),
             }
             ptx_push_store_mem(buf, opcode, gpu_reg_u64(op.addr_reg), src_str)
@@ -2956,7 +2972,12 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         GpuOpcode::GpuFenceAcqRel => gpu_refuse_unlowered(buf, "GpuFenceAcqRel"),
         GpuOpcode::GpuFenceAcquire => gpu_refuse_unlowered(buf, "GpuFenceAcquire"),
         GpuOpcode::GpuFenceRelease => gpu_refuse_unlowered(buf, "GpuFenceRelease"),
-        GpuOpcode::GpuGetGridDim => gpu_refuse_unlowered(buf, "GpuGetGridDim"),
+        GpuOpcode::GpuGetGridDim => {
+            let gdim_special = if op.axis == 0 { "%nctaid.x" }
+                               else if op.axis == 1 { "%nctaid.y" }
+                               else { "%nctaid.z" }
+            ptx_push_binary2(buf, ptx_opcode_mov_u32(), gpu_reg_u32(op.dst_reg), gdim_special)
+        }
         GpuOpcode::GpuGetLaneId => gpu_refuse_unlowered(buf, "GpuGetLaneId"),
         GpuOpcode::GpuGetSmId => gpu_refuse_unlowered(buf, "GpuGetSmId"),
         GpuOpcode::GpuGetWarpId => gpu_refuse_unlowered(buf, "GpuGetWarpId"),

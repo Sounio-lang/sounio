@@ -16,9 +16,6 @@ source "$ROOT_DIR/scripts/lib/resolve_souc.sh"
 # verbs this gate uses through souc-native-wrapper.sh. Override via SOUNIO_SOUC_BIN.
 LEAN_SOUC="${SOUNIO_SOUC_BIN:-$ROOT_DIR/bin/souc-lean-single-x86_64}"
 if [[ ! -x "$LEAN_SOUC" ]]; then
-  LEAN_SOUC="$ROOT_DIR/bin/souc-linux-x86_64"
-fi
-if [[ ! -x "$LEAN_SOUC" ]]; then
   echo '[package-pbpk-gum] FAIL: lean_single compiler ELF not found' >&2
   exit 1
 fi
