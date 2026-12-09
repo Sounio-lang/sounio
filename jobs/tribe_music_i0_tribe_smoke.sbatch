@@ -38,8 +38,14 @@ test "$(git -C "$SRC" rev-parse --short=7 HEAD)" = "$EXPECTED_COMMIT"
 
 python3 -m venv --without-pip "$VENV"
 GET_PIP="$SCRATCH/get-pip.py"
-curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
-  --output "$GET_PIP" https://bootstrap.pypa.io/get-pip.py
+python3 - "$GET_PIP" <<'PY'
+import pathlib
+import sys
+import urllib.request
+
+target = pathlib.Path(sys.argv[1])
+urllib.request.urlretrieve("https://bootstrap.pypa.io/get-pip.py", target)
+PY
 printf '%s  %s\n' "$GET_PIP_SHA" "$GET_PIP" | sha256sum -c
 "$VENV/bin/python" "$GET_PIP" --no-cache-dir \
   > "$RESULT_DIR/pip-bootstrap.log" 2>&1
