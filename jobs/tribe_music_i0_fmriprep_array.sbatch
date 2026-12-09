@@ -24,6 +24,7 @@ LICENSE_DIR="$BASE/restricted/freesurfer"
 IMAGE="$BASE/images/fmriprep-23.2.0"
 TOOLS="$BASE/tools/apptainer"
 APP="$TOOLS/usr/bin/apptainer"
+LIBSUBID_ROOT="$TOOLS/deps/libsubid5"
 OUT="$BASE/derivatives/fmriprep"
 TEMPLATEFLOW="$BASE/tools/templateflow"
 RESULT_ROOT="$BASE/receipts/fmriprep/runs"
@@ -44,6 +45,7 @@ export APPTAINER_CONFDIR="$TOOLS/etc/apptainer"
 export APPTAINER_CACHEDIR="$TOOLS/cache"
 export APPTAINER_LOCALCACHEDIR="$WORK/apptainer-cache"
 export APPTAINER_TMPDIR="$WORK/apptainer-tmp"
+export LD_LIBRARY_PATH="$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$APPTAINER_LOCALCACHEDIR" "$APPTAINER_TMPDIR"
 
 status=FAILED
@@ -52,6 +54,7 @@ started=$(date --iso-8601=seconds)
 
 set +e
 "$APP" exec --userns --cleanenv \
+  --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
   --bind "$BIDS:/data:ro,$FREESURFER:/fs:ro,$LICENSE_DIR:/fs-license:ro,$OUT:/out,$WORK:/work,$TEMPLATEFLOW:/templateflow" \
   --env TEMPLATEFLOW_HOME=/templateflow \
   "$IMAGE" fmriprep /data /out participant \

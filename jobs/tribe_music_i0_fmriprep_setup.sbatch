@@ -31,6 +31,7 @@ LIBSUBID_URL='https://deb.debian.org/debian/pool/main/s/shadow/libsubid5_4.17.4-
 LIBSUBID_SHA='4d4faef8143c117a055a9041a7e99f8ba014c420a9b6e2fef5c693482581a204'
 LIBSUBID_ROOT="$TOOLS/deps/libsubid5"
 APP="$TOOLS/usr/bin/apptainer"
+FMRIPREP_BIN="$IMAGE/opt/conda/envs/fmriprep/bin/fmriprep"
 
 mkdir -p "$TOOLS/cache" "$RESULT_DIR"
 
@@ -128,7 +129,7 @@ printf 'docker_reference=docker://nipreps/fmriprep:23.2.0\ndocker_manifest_diges
   "$DOCKER_DIGEST" > "$RESULT_DIR/image-digest.txt"
 
 if [[ -e "$IMAGE" ]]; then
-  test -x "$IMAGE/usr/local/miniconda/bin/fmriprep" || {
+  test -x "$FMRIPREP_BIN" || {
     echo "refusing to overwrite an existing incomplete sandbox: $IMAGE" >&2
     exit 3
   }
@@ -156,10 +157,14 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo "sandbox=$IMAGE"
   echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
   echo 'smoke_version_begin'
-  "$APP" exec --userns --cleanenv "$IMAGE" fmriprep --version
+  "$APP" exec --userns --cleanenv \
+    --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
+    "$IMAGE" fmriprep --version
   echo 'smoke_version_end'
   echo 'smoke_help_syn_sdc_begin'
-  "$APP" exec --userns --cleanenv "$IMAGE" fmriprep --help | grep -i syn-sdc
+  "$APP" exec --userns --cleanenv \
+    --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
+    "$IMAGE" fmriprep --help | grep -i syn-sdc
   echo 'smoke_help_syn_sdc_end'
   echo "finished=$(date --iso-8601=seconds)"
 } | tee "$RESULT_DIR/receipt.txt"
