@@ -14,6 +14,7 @@ import EpistemicSafety
 import EpistemicStat
 import EpistemicJoint
 import SCCore
+import N26FactorModel
 
 -- EL+ saturation: complete and sound w.r.t. the derivation calculus `Der`.
 #print axioms Sounio.OntologyELPlus.subBPlusC_iff
@@ -52,6 +53,22 @@ import SCCore
 #print axioms Epi.meet_refuses
 #print axioms Epi.resolve_identifiable
 #print axioms Epi.resolve_refuses_both
+
+-- N-26 exact correlation factor model.
+#print axioms Sounio.N26.t1_linear_propagation
+#print axioms Sounio.N26.t1_sub_self
+#print axioms Sounio.N26.t2_exact_collapse
+#print axioms Sounio.N26.typed_scope_uniqueness
+#print axioms Sounio.N26.t3a_may_disjoint
+#print axioms Sounio.N26.t3b_runtime_disjoint
+#print axioms Sounio.N26.t3c_refuses_without_reason
+#print axioms Sounio.N26.t3c_accepts_declared
+#print axioms Sounio.N26.W1
+#print axioms Sounio.N26.W2_cross_patient
+#print axioms Sounio.N26.W2_collapse_one
+#print axioms Sounio.N26.W2_collapse_two
+#print axioms Sounio.N26.W3_refused
+#print axioms Sounio.N26.W3_asserted
 
 -- Statistical layer: E_n policy, exact on squares (ADR-016 decision 3).
 #print axioms Epi.Stat.meet_sound
