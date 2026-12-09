@@ -157,12 +157,12 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo "sandbox=$IMAGE"
   echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
   echo 'smoke_version_begin'
-  "$APP" exec --userns --cleanenv \
+  "$APP" exec --userns \
     --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
     "$IMAGE" fmriprep --version
   echo 'smoke_version_end'
   echo 'smoke_help_syn_sdc_begin'
-  "$APP" exec --userns --cleanenv \
+  "$APP" exec --userns \
     --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
     "$IMAGE" fmriprep --help | grep -i syn-sdc
   echo 'smoke_help_syn_sdc_end'

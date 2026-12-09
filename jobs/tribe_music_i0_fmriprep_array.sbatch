@@ -53,7 +53,7 @@ run_rc=99
 started=$(date --iso-8601=seconds)
 
 set +e
-"$APP" exec --userns --cleanenv \
+"$APP" exec --userns \
   --env "LD_LIBRARY_PATH=$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu" \
   --bind "$BIDS:/data:ro,$FREESURFER:/fs:ro,$LICENSE_DIR:/fs-license:ro,$OUT:/out,$WORK:/work,$TEMPLATEFLOW:/templateflow" \
   --env TEMPLATEFLOW_HOME=/templateflow \
