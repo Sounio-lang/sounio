@@ -31,8 +31,13 @@ APP="$TOOLS/usr/bin/apptainer"
 mkdir -p "$TOOLS/cache" "$RESULT_DIR"
 
 if [[ ! -f "$PKG" ]]; then
-  curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
-    --output "$PKG.part" "$PKG_URL"
+  python3 - "$PKG_URL" "$PKG.part" <<'PY'
+import pathlib
+import sys
+import urllib.request
+
+urllib.request.urlretrieve(sys.argv[1], pathlib.Path(sys.argv[2]))
+PY
   mv "$PKG.part" "$PKG"
 fi
 printf '%s  %s\n' "$PKG_SHA" "$PKG" | sha256sum -c -
@@ -54,15 +59,33 @@ printf '%s\n' "$VERSION" > "$RESULT_DIR/apptainer-version.txt"
 sha256sum "$APP" > "$RESULT_DIR/apptainer.sha256"
 
 resolve_docker_manifest_digest() {
-  local token
-  token="$(curl --fail --silent --show-error --location --max-time 60 \
-    'https://auth.docker.io/token?service=registry.docker.io&scope=repository:nipreps/fmriprep:pull' \
-    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
-  curl --fail --silent --show-error --location --max-time 60 --head \
-    -H "Authorization: Bearer $token" \
-    -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json' \
-    'https://registry-1.docker.io/v2/nipreps/fmriprep/manifests/23.2.0' \
-    | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}' | tail -n 1
+  python3 - <<'PY'
+import json
+import urllib.parse
+import urllib.request
+
+token_url = "https://auth.docker.io/token?" + urllib.parse.urlencode({
+    "service": "registry.docker.io",
+    "scope": "repository:nipreps/fmriprep:pull",
+})
+with urllib.request.urlopen(token_url, timeout=60) as response:
+    token = json.load(response)["token"]
+request = urllib.request.Request(
+    "https://registry-1.docker.io/v2/nipreps/fmriprep/manifests/23.2.0",
+    method="HEAD",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": ",".join([
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ]),
+    },
+)
+with urllib.request.urlopen(request, timeout=60) as response:
+    print(response.headers["Docker-Content-Digest"])
+PY
 }
 
 DOCKER_DIGEST="$(resolve_docker_manifest_digest)"
