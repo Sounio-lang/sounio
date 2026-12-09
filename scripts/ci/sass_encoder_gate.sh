@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/ci/sass_encoder_gate.sh
 #
-# NVIDIA SASS encoder gate (sm_75 Turing, sm_89 Ada; first subset), diversity rule: the
+# NVIDIA SASS encoder gate (sm_75 Turing, sm_89 Ada, sm_90a Hopper; first subset), diversity rule: the
 # Sounio encoder (self-hosted/gpu/sass_encode.sio, compiled by Madaros) and the independent
 # C++23 twin (tests/oracles/sass/encode_twin.cpp) must both reproduce, word for word,
 # tests/oracles/sass/expected_words.txt for tests/oracles/sass/corpus.tsv, and both must
@@ -131,4 +131,4 @@ if (( selftest )); then
   exit 1
 fi
 if (( fail )); then exit 1; fi
-echo "PASS: Sounio SASS encoder == C++23 twin == expected words on $n instructions (sm_75 + sm_89); $refused/$total refusals"
+echo "PASS: Sounio SASS encoder == C++23 twin == expected words on $n instructions (sm_75 + sm_89 + sm_90a); $refused/$total refusals"

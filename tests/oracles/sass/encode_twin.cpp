@@ -1,5 +1,5 @@
 // tests/oracles/sass/encode_twin.cpp -- independent C++23 twin of self-hosted/gpu/sass_encode.sio
-// Usage: encode_twin <corpus.tsv>. Lines: "<arch>\t<FORM>\t<v1> <v2> ..." (arch 75 or 89;
+// Usage: encode_twin <corpus.tsv>. Lines: "<arch>\t<FORM>\t<v1> <v2> ..." (arch 75, 89 or 90a;
 // values decimal or 0x lowercase hex, leading 0 decimal; off and rel may be negative). Output: "<lo> <hi>" as 16 hex digits
 // each. Exit 1 on a refused line, 2 when the input cannot be read (same rule as the Sounio
 // encoder: missing, not a regular file, empty, or fewer bytes read than its size).
@@ -13,12 +13,18 @@
 #include <vector>
 struct Pos { const char* n; int lo; int w; bool sgn; };
 static const Pos POS[] = {
-  {"g",12,3,false},{"gn",15,1,false},{"d",16,8,false},{"a",24,8,false},{"b",32,8,false},
+  {"a4",26,6,false},{"ur4",34,4,false},{"g",12,3,false},{"gn",15,1,false},{"d",16,8,false},{"a",24,8,false},{"b",32,8,false},
   {"c",64,8,false},{"i",32,32,false},{"k",40,14,false},{"pd",81,3,false},{"pp",87,3,false},
   {"ppn",90,1,false},{"lut",72,8,false},{"sr",72,8,false},{"lane",53,5,false},
   {"off",40,24,true},{"rel",32,50,true},{"ctrl",105,23,false}};
 struct Form { const char* name; int arch; uint64_t lo, hi; const char* fields; };
 static const Form FORMS[] = {
+{"HGMMA_64X128X16_F32_BF16_R24_TNSPB_GSB0", 90, 0x41e0000000187df0ull, 0x08001818, "a4 ur4 ctrl"},
+{"HGMMA_64X16X16_F32_BF16_R24_TNSPB_RZ_UPT", 90, 0x4020000000187df0ull, 0x0c7018ff, "a4 ur4 ctrl"},
+{"HGMMA_64X16X16_F32_BF16_R24_TNSPB_ACC_R24", 90, 0x4020000000187df0ull, 0x08701818, "a4 ur4 ctrl"},
+{"HGMMA_64X16X16_F32_BF16_R24_TNSPB_ACC_R24_GSB0", 90, 0x4020000000187df0ull, 0x08001818, "a4 ur4 ctrl"},
+{"WARPGROUP_ARRIVE", 90, 0x79c5ull, 0, "ctrl"},
+{"WARPGROUP_DEPBAR_LE_GSB0_0", 90, 0x00008000000079c5ull, 0x10000, "ctrl"},
 {"FADD_FTZ_RRR",   0, 0x0000000000000221ull, 0x0000000000010000ull, "g gn d a b ctrl"},
 {"FMUL_FTZ_RRR",   0, 0x0000000000000220ull, 0x0000000000410000ull, "g gn d a b ctrl"},
 {"FFMA_FTZ_RRRR",  0, 0x0000000000000223ull, 0x0000000000010000ull, "g gn d a b c ctrl"},
@@ -102,12 +108,13 @@ int main(int argc, char** argv) {
     ++ln; if (line.empty() || line[0] == '#') continue;
     auto cols = split_exact(line, '\t');
     long long arch = 0;
-    if (cols.size() != 3 || !parse_int(cols[0], arch)) { std::fprintf(stderr, "line %d: malformed line\n", ln); return 1; }
+    if (cols.size() != 3 || (cols[0] != "90a" && (!parse_int(cols[0], arch) || arch == 90))) { std::fprintf(stderr, "line %d: malformed line\n", ln); return 1; }
     const std::string& name = cols[1];
     auto vals = split_exact(cols[2], ' ');
     const Form* f = nullptr;
-    for (auto& x : FORMS) if (name == x.name && (x.arch == 0 || x.arch == arch)) f = &x;
-    if (!f || (arch != 75 && arch != 89)) { std::fprintf(stderr, "line %d: unknown form/arch\n", ln); return 1; }
+    if (cols[0] == "90a") arch = 90;
+    for (auto& x : FORMS) if (name == x.name && ((x.arch == 0 && arch != 90) || x.arch == arch)) f = &x;
+    if (!f || (arch != 75 && arch != 89 && arch != 90)) { std::fprintf(stderr, "line %d: unknown form/arch\n", ln); return 1; }
     uint64_t lo = f->lo, hi = f->hi;
     auto fns = split_exact(f->fields, ' ');
     if (vals.size() != fns.size()) { std::fprintf(stderr, "line %d: wrong number of fields\n", ln); return 1; }

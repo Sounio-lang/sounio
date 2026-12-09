@@ -1,4 +1,4 @@
-# SASS encoder oracle (sm_75, sm_89) — first subset
+# SASS encoder oracle (sm_75, sm_89, sm_90a) — first subset
 
 Gate: `scripts/ci/sass_encoder_gate.sh` (Native Linux Regressions). The Sounio encoder
 `self-hosted/gpu/sass_encode.sio` (compiled by Madaros) and the C++23 twin `encode_twin.cpp`
@@ -6,10 +6,11 @@ must both print `expected_words.txt` for `corpus.tsv` and refuse every line of `
 
 | File | Role |
 |---|---|
-| `corpus.tsv` | 252 instructions, 23 forms, both arches (`measure gen`, deterministic LCG) |
+| `corpus.tsv` | 270 instructions, 29 forms across sm_75, sm_89 and sm_90a; legacy generated rows use `measure gen` |
 | `expected_words.txt` | the words; accepted only after the nvdisasm round trip below |
 | `nvdisasm_sm75.txt`, `nvdisasm_sm89.txt` | what NVIDIA nvdisasm 13.2.86 printed for those words, `-b SM75` / `-b SM89`, address and trailing `;` stripped |
-| `negative.tsv` | 25 lines both encoders must refuse (arch-only forms, out-of-range fields, unknown form or arch, field count, malformed token, and 12 for the shared grammar: exact TAB columns, single-SPACE values, lowercase `0x` hex, no `+`, at most 15 digits) |
+| `nvdisasm_sm90a.txt` | nvdisasm 13.1.80 decoding of the eight HGMMA words from the Triton issue reproducer as `SM90a` |
+| `negative.tsv` | 33 lines both encoders must refuse (arch-only forms, out-of-range fields, unknown form or arch, field count, malformed token, and 12 for the shared grammar: exact TAB columns, single-SPACE values, lowercase `0x` hex, no `+`, at most 15 digits) |
 | `grammar_equiv.tsv` | Lines that spell one value differently and must encode alike in both encoders (010 == 10 and 09 == 9: decimal, never octal; 0x10 == 16; arch 089 == 0x59) |
 | `encode_twin.cpp` | independent C++23 encoder |
 | `samples.txt`, `derive.cpp`, `fields.hpp` | measurement: the template of each form = ptxas 12.9 words with the fields cleared |
@@ -100,3 +101,24 @@ The kernel is not a kir program: its ABI is fixed (`a`, `b`, `out_div`, `out_sqr
 and it exists only so the integer-recurrence routines can be measured element by element on silicon.
 No C++23 twin of the sweep program: the independent check of what it computes is the x86 reference.
 Job generator: `scripts/silicon/kir0_divsqrt_ioctl.sh`.
+
+### SM90a scheduling forms
+
+The literal architecture token `90a` selects two unpredicated forms.
+`WARPGROUP_ARRIVE` and `WARPGROUP_DEPBAR_LE_GSB0_0` take one control word.
+The two Hopper wait-form rows come from a Triton 3.9.0 PTXAS 12.9.86 compile
+of m64n8k16 BF16 WGMMA with wait_group 0. Only the control values 2033 and
+2034 respectively have been checked in that instruction stream.
+
+The Hopper corpus also includes eight register-A HGMMA instructions from a Gluon PV loop. The form fixes accumulator/destination R24, transposed B and gsb0. Operands are A register base divided by four, descriptor UR base divided by four, and the instruction control field.
+
+The two-tile loop in the Triton #13133 reproducer supplies eight additional
+HGMMA.64x16x16.F32.BF16 words (PTXAS 13.3.73, Triton 3.9.0, target sm_90a).
+The first instruction uses RZ and !UPT, six accumulate into R24, and the last
+uses gsb0. The register-A and descriptor bases are encoded in groups of four.
+The expected 128-bit words were read from the cubin's .text.kernel at the
+nvdisasm instruction offsets. nvdisasm printed the corresponding HGMMA mnemonics
+and operands from that same cubin. Repacking the Sounio-encoded words into a raw
+instruction stream and decoding it with nvdisasm 13.1.80 `-b SM90a` produced
+the same mnemonics and operands, recorded in `nvdisasm_sm90a.txt`. This
+validates offline encoding and disassembly, not execution on Hopper silicon.
