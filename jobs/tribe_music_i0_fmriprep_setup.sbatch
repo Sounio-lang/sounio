@@ -54,8 +54,14 @@ export APPTAINER_LOCALCACHEDIR="$TOOLS/cache/local"
 export APPTAINER_TMPDIR="/tmp/tribe-apptainer-${SLURM_JOB_ID}"
 mkdir -p "$APPTAINER_LOCALCACHEDIR" "$APPTAINER_TMPDIR"
 
+ldd "$APP" > "$RESULT_DIR/apptainer-ldd.txt" 2>&1 || true
+set +e
 VERSION="$($APP --version 2>&1)"
+VERSION_RC=$?
+set -e
 printf '%s\n' "$VERSION" > "$RESULT_DIR/apptainer-version.txt"
+printf '%s\n' "$VERSION_RC" > "$RESULT_DIR/apptainer-version.rc"
+test "$VERSION_RC" -eq 0
 sha256sum "$APP" > "$RESULT_DIR/apptainer.sha256"
 
 resolve_docker_manifest_digest() {
