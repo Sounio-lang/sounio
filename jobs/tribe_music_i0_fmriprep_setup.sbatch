@@ -31,9 +31,13 @@ LIBSUBID_URL='https://deb.debian.org/debian/pool/main/s/shadow/libsubid4_4.13+df
 LIBSUBID_SHA='5c1c214484e57bcfaff4136e6cdbe4e8108776c7159ce7c9087218896a5eb12d'
 LIBSUBID_ROOT="$TOOLS/deps/libsubid4"
 LIBSUBID_DIR="$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu"
+PATCHELF_PKG="$TOOLS/cache/patchelf_0.14.3-1+b1_amd64.deb"
+PATCHELF_URL='https://deb.debian.org/debian/pool/main/p/patchelf/patchelf_0.14.3-1+b1_amd64.deb'
+PATCHELF_SHA='0364b90e81faabbb9569076063952c7bcbf07f83d954a2f2602a163d65be60e6'
+PATCHELF_ROOT="$TOOLS/deps/patchelf"
+PATCHELF="$PATCHELF_ROOT/usr/bin/patchelf"
 APP="$TOOLS/usr/bin/apptainer"
 STARTER="$TOOLS/usr/libexec/apptainer/bin/starter"
-STARTER_REAL="$TOOLS/usr/libexec/apptainer/bin/starter.real"
 FMRIPREP_BIN="$IMAGE/opt/conda/envs/fmriprep/bin/fmriprep"
 
 mkdir -p "$TOOLS/cache" "$RESULT_DIR"
@@ -65,6 +69,21 @@ if [[ ! -f "$LIBSUBID_DIR/libsubid.so.4" ]]; then
   mkdir -p "$LIBSUBID_ROOT"
   dpkg-deb -x "$LIBSUBID_PKG" "$LIBSUBID_ROOT"
 fi
+if [[ ! -f "$PATCHELF_PKG" ]]; then
+  python3 - "$PATCHELF_URL" "$PATCHELF_PKG.part" <<'PY'
+import pathlib
+import sys
+import urllib.request
+
+urllib.request.urlretrieve(sys.argv[1], pathlib.Path(sys.argv[2]))
+PY
+  mv "$PATCHELF_PKG.part" "$PATCHELF_PKG"
+fi
+printf '%s  %s\n' "$PATCHELF_SHA" "$PATCHELF_PKG" | sha256sum -c -
+if [[ ! -x "$PATCHELF" ]]; then
+  mkdir -p "$PATCHELF_ROOT"
+  dpkg-deb -x "$PATCHELF_PKG" "$PATCHELF_ROOT"
+fi
 
 dpkg-deb -f "$PKG" Package Version Architecture Depends > "$RESULT_DIR/package-metadata.txt"
 dpkg-deb -x "$PKG" "$TOOLS"
@@ -73,23 +92,7 @@ mkdir -p "$TOOLS/usr/etc"
 if [[ ! -e "$TOOLS/usr/etc/apptainer" ]]; then
   ln -s "$TOOLS/etc/apptainer" "$TOOLS/usr/etc/apptainer"
 fi
-if [[ ! -x "$STARTER_REAL" ]]; then
-  mv "$STARTER" "$STARTER_REAL"
-fi
-python3 - "$STARTER" "$STARTER_REAL" "$LIBSUBID_DIR" "$TOOLS/etc/apptainer" <<'PY'
-import pathlib
-import stat
-import sys
-
-wrapper, real, libdir, confdir = map(pathlib.Path, sys.argv[1:])
-wrapper.write_text(
-    "#!/bin/sh\n"
-    f"export LD_LIBRARY_PATH={libdir!s}:\"${{LD_LIBRARY_PATH:-}}\"\n"
-    f"export APPTAINER_CONFDIR={confdir!s}\n"
-    f"exec {real!s} \"$@\"\n"
-)
-wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-PY
+"$PATCHELF" --set-rpath "$LIBSUBID_DIR" "$STARTER"
 
 export APPTAINER_CONFDIR="$TOOLS/etc/apptainer"
 export APPTAINER_CACHEDIR="$TOOLS/cache"
@@ -172,6 +175,7 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo "apptainer_sha256=$(cut -d' ' -f1 "$RESULT_DIR/apptainer.sha256")"
   echo "package_sha256=$PKG_SHA"
   echo "libsubid_package_sha256=$LIBSUBID_SHA"
+  echo "patchelf_package_sha256=$PATCHELF_SHA"
   echo "sandbox=$IMAGE"
   echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
   echo 'smoke_version_begin'
