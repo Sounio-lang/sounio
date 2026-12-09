@@ -96,3 +96,19 @@ import N26FactorModel
 #print axioms SCCore.proj_carries_field_set
 #print axioms SCCore.consistentB_sound
 #print axioms SCCore.consistent_perm
+
+-- ADR-032 Amendment A1: declared Knightian identity, release of E230 by proved cancellation.
+#print axioms SCCore.normF_releasing_coeff
+#print axioms SCCore.normF_nonreleasing
+#print axioms SCCore.require_refused_iff
+#print axioms SCCore.author_never_releases
+#print axioms SCCore.no_invented_cancellation
+#print axioms SCCore.author_knight_refused
+#print axioms SCCore.author_sub_self_refused
+#print axioms SCCore.w1_quantity_self
+#print axioms SCCore.w2_quantity_shared
+#print axioms SCCore.w2_io_distinct
+#print axioms SCCore.w2_io_same
+#print axioms SCCore.w2_author_same
+#print axioms SCCore.w3_distinct_names
+#print axioms SCCore.zd_scale_zero
