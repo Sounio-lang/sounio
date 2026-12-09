@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# I0 item 7: private, unprivileged Apptainer install and fMRIPrep sandbox.
+# Preparation parent: 9089102ae; no setuid, root, system path, SIF, or FUSE mount.
+# The image source is Docker Hub nipreps/fmriprep:23.2.0; the Docker manifest
+# digest and build log are recorded by the job before the sandbox is built.
+# Submit with: cat this-file /etc/ssl/certs/ca-certificates.crt | sbatch -
+
+#SBATCH --job-name=tribe-i0-fmriprep-setup
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=normal
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=04:00:00
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --output=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%x-%j.out
+#SBATCH --error=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%x-%j.err
+
+set -euo pipefail
+
+BASE=/orangefs/training/claude/tribe-music
+TOOLS="$BASE/tools/apptainer"
+IMAGE="$BASE/images/fmriprep-23.2.0"
+RESULT_ROOT="$BASE/receipts/fmriprep/setup"
+RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}"
+PKG="$TOOLS/cache/apptainer_1.6.0-trixie+_amd64.deb"
+PKG_URL='https://github.com/apptainer/apptainer/releases/download/v1.6.0/apptainer_1.6.0-trixie%2B_amd64.deb'
+PKG_SHA='42e6de719fab0f5a1babe1c57f76ca6bcb099383f423453a180a461583e97c12'
+APP="$TOOLS/usr/bin/apptainer"
+
+mkdir -p "$TOOLS/cache" "$RESULT_DIR"
+
+if [[ ! -f "$PKG" ]]; then
+  curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+    --output "$PKG.part" "$PKG_URL"
+  mv "$PKG.part" "$PKG"
+fi
+printf '%s  %s\n' "$PKG_SHA" "$PKG" | sha256sum -c -
+
+if [[ ! -x "$APP" ]]; then
+  dpkg-deb -f "$PKG" Package Version Architecture > "$RESULT_DIR/package-metadata.txt"
+  dpkg-deb -x "$PKG" "$TOOLS"
+fi
+test -x "$APP"
+
+export APPTAINER_CONFDIR="$TOOLS/etc/apptainer"
+export APPTAINER_CACHEDIR="$TOOLS/cache"
+export APPTAINER_LOCALCACHEDIR="$TOOLS/cache/local"
+export APPTAINER_TMPDIR="/tmp/tribe-apptainer-${SLURM_JOB_ID}"
+mkdir -p "$APPTAINER_LOCALCACHEDIR" "$APPTAINER_TMPDIR"
+
+VERSION="$($APP --version 2>&1)"
+printf '%s\n' "$VERSION" > "$RESULT_DIR/apptainer-version.txt"
+sha256sum "$APP" > "$RESULT_DIR/apptainer.sha256"
+
+resolve_docker_manifest_digest() {
+  local token
+  token="$(curl --fail --silent --show-error --location --max-time 60 \
+    'https://auth.docker.io/token?service=registry.docker.io&scope=repository:nipreps/fmriprep:pull' \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
+  curl --fail --silent --show-error --location --max-time 60 --head \
+    -H "Authorization: Bearer $token" \
+    -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json' \
+    'https://registry-1.docker.io/v2/nipreps/fmriprep/manifests/23.2.0' \
+    | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" {print $2}' | tail -n 1
+}
+
+DOCKER_DIGEST="$(resolve_docker_manifest_digest)"
+case "$DOCKER_DIGEST" in
+  sha256:*) : ;;
+  *) echo "could not resolve Docker manifest digest" >&2; exit 2 ;;
+esac
+printf 'docker_reference=docker://nipreps/fmriprep:23.2.0\ndocker_manifest_digest=%s\n' \
+  "$DOCKER_DIGEST" > "$RESULT_DIR/image-digest.txt"
+
+if [[ -e "$IMAGE" ]]; then
+  test -x "$IMAGE/usr/local/miniconda/bin/fmriprep" || {
+    echo "refusing to overwrite an existing incomplete sandbox: $IMAGE" >&2
+    exit 3
+  }
+else
+  mkdir -p "$(dirname "$IMAGE")"
+  "$APP" build --userns --sandbox "$IMAGE" 'docker://nipreps/fmriprep:23.2.0' \
+    > "$RESULT_DIR/apptainer-build.log" 2>&1
+fi
+
+grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
+  | sort -u >> "$RESULT_DIR/image-digest.txt" || true
+
+{
+  echo 'status=ESTABLISHED'
+  echo "job_id=${SLURM_JOB_ID}"
+  echo "node=${SLURMD_NODENAME:-unknown}"
+  echo "partition=${SLURM_JOB_PARTITION}"
+  echo "qos=${SLURM_JOB_QOS:-unknown}"
+  echo "prepared_from_commit=9089102ae"
+  echo "apptainer_root=$TOOLS"
+  echo "apptainer_version=$VERSION"
+  echo "apptainer_sha256=$(cut -d' ' -f1 "$RESULT_DIR/apptainer.sha256")"
+  echo "package_sha256=$PKG_SHA"
+  echo "sandbox=$IMAGE"
+  echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
+  echo 'smoke_version_begin'
+  "$APP" exec --userns --cleanenv "$IMAGE" fmriprep --version
+  echo 'smoke_version_end'
+  echo 'smoke_help_syn_sdc_begin'
+  "$APP" exec --userns --cleanenv "$IMAGE" fmriprep --help | grep -i syn-sdc
+  echo 'smoke_help_syn_sdc_end'
+  echo "finished=$(date --iso-8601=seconds)"
+} | tee "$RESULT_DIR/receipt.txt"
+
+sha256sum "$RESULT_DIR"/* > "$RESULT_DIR/SHA256SUMS"
+printf 'ESTABLISHED fmriprep_setup=%s sha256=%s\n' \
+  "$RESULT_DIR/receipt.txt" "$(sha256sum "$RESULT_DIR/receipt.txt" | cut -d' ' -f1)"
+exit 0
+
+# --- I0_CA_BUNDLE_FOLLOWS ---
