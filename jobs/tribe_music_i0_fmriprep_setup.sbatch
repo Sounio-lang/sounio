@@ -58,6 +58,7 @@ PY
 fi
 printf '%s  %s\n' "$LIBSUBID_SHA" "$LIBSUBID_PKG" | sha256sum -c -
 if [[ ! -f "$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu/libsubid.so.5" ]]; then
+  mkdir -p "$LIBSUBID_ROOT"
   dpkg-deb -x "$LIBSUBID_PKG" "$LIBSUBID_ROOT"
 fi
 export LD_LIBRARY_PATH="$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
