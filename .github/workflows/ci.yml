@@ -110,6 +110,32 @@ jobs:
       - name: lean_single fallback dispatches verbs honestly
         run: python3 scripts/ci/souc_lean_fallback_dispatch_gate.py
 
+  # The gen2 merge lane is a PR-only policy: main pushes and merge groups use
+  # the train integration path and must not run this branch-ref check.
+  gen2-merge-lane-gate:
+    name: Gen2 Merge Lane Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+      - name: Fetch pull request base (shallow)
+        env:
+          GEN2_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --filter=blob:none --depth=1 origin "$GEN2_BASE_SHA"
+      - name: Gen2 merge lane self-test
+        run: bash scripts/ci/gen2_merge_lane_gate.sh --self-test
+      - name: Gen2 merge lane check
+        env:
+          GEN2_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GEN2_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GEN2_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: bash scripts/ci/gen2_merge_lane_gate.sh "$GEN2_BASE_SHA" "$GEN2_HEAD_SHA" "$GEN2_HEAD_REF"
+
   # ADR-027 §1: the cheap gates run first, in one job, with no dependency on
   # Impact, so a PR that breaks one of them is red in minutes rather than
   # after Contracts Core. Until 2026-11-01 these five were separate
@@ -873,6 +899,9 @@ jobs:
       # on disk, cited a commit 1515 behind HEAD, and was read by zero lines of
       # code — while ~82 scripts resolved that binary as an oracle and
       # scripts/install.sh preferred it over the committed one.
+      - name: souc raw positional form is explicit-only
+        if: matrix.shard == 'core-c'
+        run: bash scripts/ci/souc_raw_form_refusal_gate.sh
       - name: Madaros prebuilt receipt matches its binary
         if: matrix.shard == 'core-c'
         run: bash scripts/ci/madaros_receipt_gate.sh
@@ -2072,7 +2101,7 @@ jobs:
       - name: BSS zero pages preserve initializer order and denied-syscall fallback
         run: |
           bss_seed="$RUNNER_TEMP/bss-source-seed"
-          bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio "$bss_seed" >"$RUNNER_TEMP/bss-seed-build.log" 2>&1
+          bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio "$bss_seed" >"$RUNNER_TEMP/bss-seed-build.log" 2>&1
           test -s "$bss_seed"
           if grep -Eq 'error\[E200\]|error: undeclared local' "$RUNNER_TEMP/bss-seed-build.log"; then cat "$RUNNER_TEMP/bss-seed-build.log"; exit 1; fi
           chmod +x "$bss_seed"
@@ -3614,6 +3643,7 @@ jobs:
     if: always()
     needs:
       - impact
+      - gen2-merge-lane-gate
       - fast-checks
       - contracts
       - native-selfhost-linux-x86_64

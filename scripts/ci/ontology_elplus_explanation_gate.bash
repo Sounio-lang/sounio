@@ -56,7 +56,7 @@ bind_leg() { # <engine-label> <engine-selector>
       || fail "engine=$label: cannot read the committed Madaros digest"
   else
     raw="$ROOT_DIR/bin/souc-lean-single-x86_64"
-    [[ -x "$raw" ]] || raw="$ROOT_DIR/bin/souc-linux-x86_64"
+    [[ -x "$raw" ]] || raw="$ROOT_DIR/bin/souc-lean-single-x86_64"
     [[ -x "$raw" ]] || fail "engine=$label: no lean_single ELF resolves in this checkout"
     expected="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["output_seed"]["sha256"])' "$ROOT_DIR/bin/souc-lean-single-x86_64.SeedReceipt.json")" \
       || fail "engine=$label: cannot read the lean_single seed receipt digest"

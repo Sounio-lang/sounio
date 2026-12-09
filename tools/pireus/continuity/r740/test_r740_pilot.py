@@ -702,7 +702,7 @@ class Engines(unittest.TestCase):
             (CONTINUITY / "benchmark_decision.sio", cls.spark),
             (HERE / "arch_gain_decision.sio", cls.arch),
         ):
-            run = subprocess.run([str(souc), str(source), str(dest)], capture_output=True, text=True, timeout=180)
+            run = subprocess.run([str(souc), "compile", str(source), "-o", str(dest)], capture_output=True, text=True, timeout=180)
             if run.returncode != 0:
                 raise AssertionError(run.stderr[-2000:])
             dest.chmod(0o755)
