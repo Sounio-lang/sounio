@@ -28,6 +28,7 @@ VENV="$SCRATCH/venv"
 HF_HOME="$SCRATCH/hf-home"
 PIP_CACHE_DIR="$SCRATCH/pip-cache"
 EXPECTED_COMMIT=af58661
+GET_PIP_SHA='356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98'
 
 mkdir -p "$RESULT_DIR" "$SCRATCH" "$HF_HOME" "$PIP_CACHE_DIR"
 git clone --filter=blob:none --no-checkout https://github.com/facebookresearch/tribev2.git "$SRC" \
@@ -36,15 +37,19 @@ git -C "$SRC" checkout --detach "$EXPECTED_COMMIT" >> "$RESULT_DIR/git-clone.log
 test "$(git -C "$SRC" rev-parse --short=7 HEAD)" = "$EXPECTED_COMMIT"
 
 python3 -m venv --without-pip "$VENV"
-python3 -m pip --python "$VENV/bin/python" install --upgrade pip setuptools wheel \
+GET_PIP="$SCRATCH/get-pip.py"
+curl --fail --silent --show-error --location --retry 3 --retry-delay 2 \
+  --output "$GET_PIP" https://bootstrap.pypa.io/get-pip.py
+printf '%s  %s\n' "$GET_PIP_SHA" "$GET_PIP" | sha256sum -c
+"$VENV/bin/python" "$GET_PIP" --no-cache-dir \
   > "$RESULT_DIR/pip-bootstrap.log" 2>&1
-python3 -m pip --python "$VENV/bin/python" install \
+"$VENV/bin/python" -m pip install \
   'torch==2.6.0' 'torchvision==0.21.0' 'numpy==2.2.6' 'exca==0.5.20' \
   'neuralset==0.0.2' 'neuraltrain==0.0.2' 'x_transformers==1.27.20' \
   pandas pydantic requests tqdm einops pyyaml huggingface_hub soundfile \
   julius Levenshtein moviepy transformers gtts langdetect spacy \
   > "$RESULT_DIR/pip-install.log" 2>&1
-python3 -m pip --python "$VENV/bin/python" install --no-deps -e "$SRC" \
+"$VENV/bin/python" -m pip install --no-deps -e "$SRC" \
   >> "$RESULT_DIR/pip-install.log" 2>&1
 
 export HF_HOME
