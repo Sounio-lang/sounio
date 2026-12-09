@@ -40,7 +40,6 @@ ulimit -S -s 524288 2>/dev/null || ulimit -S -s unlimited 2>/dev/null || true
 resolve_bootstrap_elf() {
     local candidate
     for candidate in "${SOUNIO_AGGREGATE_FIELD_BOOTSTRAP:-}" \
-        "$ROOT/bin/souc-linux-x86_64" \
         "$ROOT/bin/souc-lean-single-x86_64"; do
         if [[ -n "$candidate" && -x "$candidate" && "$(head -c2 "$candidate" 2>/dev/null || true)" != '#!' ]]; then
             printf '%s\n' "$candidate"

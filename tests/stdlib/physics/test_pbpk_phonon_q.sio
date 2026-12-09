@@ -16,7 +16,16 @@ use physics::phonon::*
 use physics::pbpk_phonon::*
 use physics::phonon_quantity::*
 use physics::pbpk_phonon_q::*
+use physics::phonon_factor::{phonon_factor_params_from,phonon_from_factor,phonon_close}
 use units::lib::*
+use collections::numeric_buffer::{NumericBuffer,numeric_buffer_new,numeric_buffer_set,numeric_buffer_close}
+
+fn zeros(n:i64)->NumericBuffer with Alloc,Mut,Div,Panic {
+    var b=numeric_buffer_new(n,n*8)
+    var i:i64=0
+    while i<n { assert(numeric_buffer_set(&!b,i,0.0)==0); i=i+1 }
+    b
+}
 
 fn assert_close(got: f64, expected: f64, tol: f64) with Panic {
     let d = got - expected
@@ -89,36 +98,10 @@ fn test_init_uniform_q() with Mut, Panic {
 
 // --- Parity: pbpk_phonon (legacy) vs pbpk_phonon_q (new) ---
 
-fn test_pbpk_parity() with Mut, Div, Panic {
-    // Same physical scenario, expressed in ng/mL (legacy) and kg/m³ (new).
-    // The legacy pbpk returns raw f64 in ng/mL, the new returns Quantity
-    // in kg/m³. After multiplying the legacy by 1e-6, they should match.
-
-    // Build legacy params
-    var legacy_params: [f64; 64] = [0.0; 64]
-    legacy_params[PP_D_EFF]     = 1.0e-9
-    legacy_params[PP_DX]        = 3.9e-6
-    legacy_params[PP_K_RELEASE] = 0.1
-    legacy_params[PP_CL_SITE]   = 0.003
-    legacy_params[PP_FU]        = 0.075
-    legacy_params[PP_KP]        = 5.0
-    legacy_params[PP_C_PORTAL]  = 10.0   // ng/mL
-    legacy_params[PP_C_HA]      = 8.0    // ng/mL
-    legacy_params[PP_F_HEART]   = 1.2
-    legacy_params[PP_A_PORTAL]  = 0.05
-    legacy_params[PP_A_HA]      = 0.30
-    legacy_params[PP_PHI_HA]    = 0.785
-    legacy_params[PP_C_TISSUE]  = 2.0    // ng/mL
-    legacy_params[PP_V_BLOOD]   = 3.0e-4
-    legacy_params[PP_ZONATION]  = 1.0
-
-    var legacy_s = phonon_state_zero()
-    phonon_init_uniform(&!legacy_s, 0.0, 0.0)
-    let legacy_out_ng_ml = phonon_liver_cycle(
-        10.0, 8.0, 2.0, &legacy_params, &!legacy_s
-    )
-
-    // New: same scenario in SI
+fn test_pbpk_parity() with Alloc, Mut, Div, Panic {
+    // The Quantity kernel and the checked factor kernel receive the same
+    // coherent-SI parameters and zero initial uncertainty, so their means
+    // must agree independent of the representation.
     let base = rapamycin_phonon_params_q()
     var new_s = lattice64_zero()
     let c_portal   = q_concentration_mass(1.0e-5, 0.0)
@@ -126,14 +109,21 @@ fn test_pbpk_parity() with Mut, Div, Panic {
     let c_tissue   = q_concentration_mass(2.0e-6, 0.0)
     let new_out = phonon_liver_cycle_q(c_portal, c_arterial, c_tissue, &base, &!new_s)
 
-    // Compare: legacy_out_ng_ml × 1e-6 should match new_out.value
-    let legacy_kg_m3 = legacy_out_ng_ml * 1.0e-6
-    let d = new_out.value - legacy_kg_m3
+    let factor_params = phonon_factor_params_from(&base)
+    var factor_s = phonon_from_factor(zeros(64), zeros(0), factor_params, 0, 0.0)
+    var scratch = zeros(320)
+    var average = zeros(2)
+    let factor_out = phonon_liver_cycle(&!factor_s, &!scratch, &!average, 1.0e-4, 10000)
+    assert(factor_out.status == 0)
+    let d = new_out.value - factor_out.mean
     let ad = if d < 0.0 { 0.0 - d } else { d }
     assert(ad < 1.0e-9)
+    phonon_close(factor_s)
+    numeric_buffer_close(scratch)
+    numeric_buffer_close(average)
 }
 
-fn main() -> i64 with IO, Mut, Div, Panic {
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
     test_liver_cycle_dim()
     test_liver_cycle_drives_lattice()
     test_correction_non_trivial()

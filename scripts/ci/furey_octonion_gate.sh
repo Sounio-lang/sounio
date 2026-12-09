@@ -8,7 +8,7 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() { if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-  "$SOUC" "$1" "$WORK/s.elf" >/dev/null 2>&1; chmod +x "$WORK/s.elf"; "$WORK/s.elf" 2>/dev/null; fi }
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/s.elf" >/dev/null 2>&1; chmod +x "$WORK/s.elf"; "$WORK/s.elf" 2>/dev/null; fi }
 run_souc tests/run-pass/furey_octonion_generation.sio | grep -E '^(LADDER_OK|CHARGE3_|FUREY)' | sort > "$WORK/souc.txt"
 python3 scripts/research/furey_octonion_oracle.py | grep -E '^(LADDER_OK|CHARGE3_|FUREY)' | sort > "$WORK/py.txt"
 if diff -q "$WORK/souc.txt" "$WORK/py.txt" >/dev/null && grep -q '^FUREY OK' "$WORK/souc.txt"; then

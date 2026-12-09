@@ -81,13 +81,12 @@ one uniform diagnostic across all resolver entrypoints. See
 `compiler_override_fail_closed_gate.sh` for positive and adversarial controls.
 
 `EXEC-003` — `source-observed`: raw positional invocation
-`bin/souc source.sio output` selects the preserved `lean_single` route; it does
-not select modular Madaros merely because Madaros is the default for verbs.
-The bare form refuses a flag-looking second argument, avoiding an output file
-literally named `-o`. `SOUNIO_SOUC_ENGINE=lean_single` selects the seed explicitly;
+`bin/souc source.sio output` is refused; it no longer implicitly selects the
+preserved `lean_single` route. `SOUNIO_SOUC_ENGINE=lean_single` selects the
+seed explicitly, or callers may invoke `bin/souc-lean-single-x86_64` directly;
 the wrapper translates supported verbs to its positional interface. If no
-Madaros candidate is available, the normal wrapper can visibly fall back to the
-seed. A record from that fallback is evidence about the seed. A Linux ELF
+Madaros candidate is available, the normal wrapper refuses the verb rather than
+silently changing engines. A Linux ELF
 selected on Darwin does not become native Darwin execution through resolution.
 
 These distinctions matter for reproducibility. `--version` alone is insufficient

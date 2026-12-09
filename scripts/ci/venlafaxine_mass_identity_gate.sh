@@ -3,7 +3,7 @@
 #
 # Two-sided mass identity for the venlafaxine XR scenario, on both engines
 # that implement it: the stdlib scenario (via the PBPK28 parity reference) and
-# the website's Node engine (#2718).
+# either the ADR-009 C++23 twin or the standalone website Node engine (#2718).
 #
 # The PBPK28 parity gate's conservation check is one-sided (parent + ODV <=
 # released), so a formation step that hands ODV more than the parent lost
@@ -14,19 +14,21 @@
 #
 # Standalone it produces both logs itself (Sounio ref on lean_single, which
 # runs it in seconds; the parity gate runs it on Madaros and calls this
-# script with its own logs via VFX_SIO_LOG / VFX_NODE_LOG / OUT_DIR).
+# script with its own logs via VFX_SIO_LOG / VFX_CPP_LOG / OUT_DIR).
 #
 # GATE_CONTRACT: v0
 # GATE_ID: venlafaxine_mass_identity
 # GATE_CLAIMS: the venlafaxine parent and ODV per-step mass identities hold
-#              to 1e-9 mg on the Sounio scenario and the Node engine, and a
+#              to 1e-9 mg on the Sounio scenario and the foreign reference, and a
 #              log with created or destroyed mass is rejected
-# GATE_ENGINE: lean_single (standalone), node
+# GATE_ENGINE: lean_single (standalone), cxx23 (parity), node (standalone fallback)
 # GATE_RESULT_ON_SKIP: fail
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
-command -v node >/dev/null 2>&1 || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL: node absent" >&2; exit 1; }
+if [[ -z "${VFX_CPP_LOG:-}" && -z "${VFX_NODE_LOG:-}" ]]; then
+  command -v node >/dev/null 2>&1 || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL: node absent" >&2; exit 1; }
+fi
 
 if [[ -z "${OUT_DIR:-}" ]]; then
   OUT_DIR="$(mktemp -d)"; trap 'rm -rf "$OUT_DIR"' EXIT
@@ -46,7 +48,7 @@ if [[ -z "${VFX_SIO_LOG:-}" ]]; then
   timeout 600 "$OUT_DIR/vfx_ref.elf" > "$VFX_SIO_LOG" 2>&1 || {
     echo "VENLAFAXINE_MASS_IDENTITY_FAIL: the Sounio reference returned non-zero" >&2; tail -n 5 "$VFX_SIO_LOG" >&2; exit 1; }
 fi
-if [[ -z "${VFX_NODE_LOG:-}" ]]; then
+if [[ -z "${VFX_CPP_LOG:-}" && -z "${VFX_NODE_LOG:-}" ]]; then
   VFX_NODE_LOG="$OUT_DIR/vfx_node.txt"
   node scripts/dissertation/run_venlafaxine_node.mjs > "$VFX_NODE_LOG" 2>&1 || {
     echo "VENLAFAXINE_MASS_IDENTITY_FAIL: the Node runner returned non-zero" >&2; exit 1; }
@@ -92,5 +94,9 @@ for sab in excess loss; do
   echo "  self-check ok: '$sab' log rejected ($(grep -m1 FAIL "$OUT_DIR/vfx_mass_sab_$sab.out" | sed 's/^ *//'))"
 done
 vfx_mass_identity "$VFX_SIO_LOG" sounio || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL" >&2; exit 1; }
-vfx_mass_identity "$VFX_NODE_LOG" node || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL" >&2; exit 1; }
+if [[ -n "${VFX_CPP_LOG:-}" ]]; then
+  vfx_mass_identity "$VFX_CPP_LOG" cpp23 || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL" >&2; exit 1; }
+else
+  vfx_mass_identity "$VFX_NODE_LOG" node || { echo "VENLAFAXINE_MASS_IDENTITY_FAIL" >&2; exit 1; }
+fi
 echo "VENLAFAXINE_MASS_IDENTITY_PASS"

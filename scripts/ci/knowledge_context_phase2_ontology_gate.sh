@@ -19,10 +19,10 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 FRONTEND="$TMP_DIR/souc-lean-frontend-knowledge-phase2"
-bin/souc self-hosted/compiler/lean_frontend.sio "$FRONTEND"
+"$ROOT_DIR/bin/souc-lean-single-x86_64" self-hosted/compiler/lean_frontend.sio "$FRONTEND"
 
 AST_PROBE="$TMP_DIR/knowledge-context-ast-probe"
-bin/souc self-hosted/ci/knowledge_context_ast_probe.sio "$AST_PROBE"
+"$ROOT_DIR/bin/souc-lean-single-x86_64" self-hosted/ci/knowledge_context_ast_probe.sio "$AST_PROBE"
 
 POSITIVE_LOG="$TMP_DIR/positive.log"
 if "$FRONTEND" --check "$POSITIVE" >"$POSITIVE_LOG" 2>&1; then

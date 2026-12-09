@@ -1,0 +1,197 @@
+// Sounio L8-1 ProcessObservation differential runner.
+// Usage: process_observe_sounio <fixture_elf>
+
+use os::process_observe::{
+    SignalSender, ProcessOutcome, ProcessSpec, ProcessObservation,
+    process_spec_new, decode_wait_observation, observe_process,
+}
+
+var HARN_CMD: [u8; 4096] = [0; 4096]
+var HARN_RU: [u8; 144] = [0; 144]
+
+fn read_fixture_path() -> string with IO, Mut, Panic, Div {
+    let fd = syscall6(257, -100, "/proc/self/cmdline" as i64, 0, 0, 0, 0)
+    if fd < 0 { return "" }
+    let n = syscall6(0, fd, &!HARN_CMD, 4096, 0, 0, 0)
+    syscall6(3, fd, 0, 0, 0, 0, 0)
+    if n <= 0 { return "" }
+
+    var i: i64 = 0
+    while i < n && HARN_CMD[i as usize] != 0 {
+        i = i + 1
+    }
+    i = i + 1
+    if i >= n { return "" }
+    var k: i64 = 0
+    var boxed: [i8; 4096] = [0; 4096]
+    while i + k < n && HARN_CMD[(i + k) as usize] != 0 {
+        boxed[k as usize] = HARN_CMD[(i + k) as usize] as i8
+        k = k + 1
+    }
+    if k <= 0 { return "" }
+    str_from_bytes(boxed, k)
+}
+
+fn print_hex_bytes(buf: &[u8; 4096], len: i64) with IO, Mut {
+    var i: i64 = 0
+    while i < len {
+        let b = (buf[i as usize] as i64) & 255
+        let hi = (b >> 4) & 15
+        let lo = b & 15
+        print_char(if hi < 10 { 48 + hi } else { 87 + hi })
+        print_char(if lo < 10 { 48 + lo } else { 87 + lo })
+        i = i + 1
+    }
+}
+
+fn print_outcome(out: ProcessOutcome) with IO {
+    match out {
+        ProcessOutcome::Exited(code) => {
+            print("Exited(")
+            print_int(code)
+            print(")")
+        }
+        ProcessOutcome::Signaled(sig, core, sender) => {
+            print("Signaled(")
+            print_int(sig)
+            print(",")
+            if core { print("true") } else { print("false") }
+            print(",")
+            match sender {
+                SignalSender::Us(lim) => {
+                    print("Us(")
+                    print_int(lim)
+                    print(")")
+                }
+                SignalSender::NotUs => {
+                    print("NotUs")
+                }
+            }
+            print(")")
+        }
+        ProcessOutcome::NotStarted(err) => {
+            print("NotStarted(")
+            print_int(err)
+            print(")")
+        }
+        ProcessOutcome::InstrumentFault(err) => {
+            print("InstrumentFault(")
+            print_int(err)
+            print(")")
+        }
+    }
+}
+
+fn emit_row(name: string, obs: &ProcessObservation) with IO, Mut {
+    print(name)
+    print("\t")
+    print_outcome((*obs).outcome)
+    print("\t")
+    print_int((*obs).stdout_len)
+    print("\t")
+    if (*obs).stdout_truncated { print("true") } else { print("false") }
+    print("\t")
+    print_hex_bytes(&(*obs).stdout_data, (*obs).stdout_len)
+    print("\t")
+    print_int((*obs).stderr_len)
+    print("\t")
+    if (*obs).stderr_truncated { print("true") } else { print("false") }
+    print("\t")
+    print_hex_bytes(&(*obs).stderr_data, (*obs).stderr_len)
+    print("\t")
+    print_int((*obs).orphan_count)
+    print("\t")
+    print_int((*obs).max_rss_kb)
+    print("\t")
+    print_int((*obs).user_time_us)
+    print("\t")
+    print_int((*obs).sys_time_us)
+    print("\n")
+}
+
+fn run_fixture_case(
+    name: string,
+    path: string,
+    arg1: string,
+    has_arg: bool,
+    limit_ms: i64,
+    out_cap: i64,
+    err_cap: i64,
+) with IO, Mut, Panic, Div {
+    var spec = process_spec_new(path, limit_ms, out_cap, err_cap)
+    spec.args[0] = path
+    if has_arg {
+        spec.args[1] = arg1
+        spec.argc = 2
+    } else {
+        spec.argc = 1
+    }
+    let obs = observe_process(&spec)
+    emit_row(name, &obs)
+}
+
+fn pack_i64_le_144(buf: &![u8; 144], off: i64, val: i64) with Mut {
+    var i: i64 = 0
+    while i < 8 {
+        buf[(off + i) as usize] = ((val >> (i * 8)) & 255) as u8
+        i = i + 1
+    }
+}
+
+fn zero_harn_ru() with Mut {
+    var i: i64 = 0
+    while i < 144 {
+        HARN_RU[i as usize] = 0
+        i = i + 1
+    }
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    let fixture = read_fixture_path()
+    if str_len(fixture) == 0 {
+        print("usage: process_observe_sounio <fixture_elf>\n")
+        return 2
+    }
+
+    print("fixture\toutcome\tout_len\tout_trunc\tout_hex\terr_len\terr_trunc\terr_hex\torphans\tmax_rss_kb\tuser_time_us\tsys_time_us\n")
+
+    run_fixture_case("exit_0", fixture, "exit_0", true, 2000, 4096, 4096)
+    run_fixture_case("exit_3", fixture, "exit_3", true, 2000, 4096, 4096)
+    run_fixture_case("exit_124", fixture, "exit_124", true, 2000, 4096, 4096)
+    run_fixture_case("exit_127", fixture, "exit_127", true, 2000, 4096, 4096)
+    run_fixture_case("exit_137", fixture, "exit_137", true, 2000, 4096, 4096)
+    run_fixture_case("loop_timeout", fixture, "loop", true, 100, 4096, 4096)
+    run_fixture_case("raise_sigsegv", fixture, "sigsegv", true, 2000, 4096, 4096)
+    run_fixture_case("nonexistent_path", "/nonexistent/sounio_l8_missing_binary", "", false, 2000, 4096, 4096)
+    run_fixture_case("interleaved_stdio", fixture, "interleaved", true, 2000, 4096, 4096)
+    run_fixture_case("interleaved_capped", fixture, "interleaved", true, 2000, 10, 8)
+    run_fixture_case("flood_pipes_capped", fixture, "flood", true, 5000, 32, 32)
+    run_fixture_case("orphan_fork", fixture, "orphan", true, 2000, 4096, 4096)
+    run_fixture_case("rss_touch_8mb", fixture, "rss_touch", true, 2000, 4096, 4096)
+
+    // Fault + decode boundary vectors
+    run_fixture_case("fault_bad_cap", fixture, "exit_0", true, 100, 5000, 4096)
+
+    zero_harn_ru()
+    let v1 = decode_wait_observation(0, true, true, 9, 100, &HARN_RU)
+    emit_row("vec_race_exited_after_kill", &v1)
+
+    let v2 = decode_wait_observation(128 + 11, true, true, 9, 100, &HARN_RU)
+    emit_row("vec_race_sigsegv_after_kill", &v2)
+
+    let v3 = decode_wait_observation(9, true, true, 9, 100, &HARN_RU)
+    emit_row("vec_timeout_us", &v3)
+
+    let v4 = decode_wait_observation(9, false, false, 9, 100, &HARN_RU)
+    emit_row("vec_ext_sigkill", &v4)
+
+    pack_i64_le_144(&!HARN_RU, 0, 1)
+    pack_i64_le_144(&!HARN_RU, 8, 250)
+    pack_i64_le_144(&!HARN_RU, 16, 2)
+    pack_i64_le_144(&!HARN_RU, 24, 500)
+    pack_i64_le_144(&!HARN_RU, 32, 4321)
+    let v5 = decode_wait_observation(7 << 8, false, false, 9, 100, &HARN_RU)
+    emit_row("vec_rusage_exact", &v5)
+
+    0
+}

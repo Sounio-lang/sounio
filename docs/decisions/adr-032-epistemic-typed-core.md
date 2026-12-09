@@ -50,7 +50,7 @@ Introduce **Sounio Core (SC)**. SC is an explicitly typed, epistemic core langua
 2. **Node identity.** The parser gives every expression a stable id (module index, local id). SC is serialised with each module's IR, so the multi-module path carries it by construction.
 3. **Interprocedural sets by summary.** A function's SC signature includes a source summary: which parameter sets flow to the result, and which sources the body creates. A call site applies the summary. The set lattice and the instantiation rule are part of the contract, not of the encoding:
    - **Three states, not two.** `Known(∅)` (exact: no source), `Known(S)` with S non-empty, and `Unknown` (top). `Unknown` is never `Known(∅)`: it never satisfies a precise consumer (E230/E314 refuse it exactly as they refuse a non-empty K). Recursion and any summary the elaborator cannot compute are fail closed to `Unknown`.
-   - **Instantiation.** A summary names three kinds of source: (i) *forwarded* parameter sets, replaced by the caller's argument sets, so repeated identity calls preserve one shared source; (ii) *named global* sources (a Knightian `⊥` with a declared name), shared by every call and every module, so the same name with the same bounds agrees and conflicting bounds refuse (E314); (iii) *fresh* sources the body creates, which get a new identity **per call**, so two calls never produce residues that cancel.
+   - **Instantiation.** A summary names three kinds of source: (i) *forwarded* parameter sets, replaced by the caller's argument sets, so repeated identity calls preserve one shared source; (ii) *named global* sources (narrowed to *quantity* sources by Amendment A1.4) (a Knightian `⊥` with a declared name), shared by every call and every module, so the same name with the same bounds agrees and conflicting bounds refuse (E314); (iii) *fresh* sources the body creates, which get a new identity **per call**, so two calls never produce residues that cancel.
    - **Canonical identity.** A source id is canonical (declaring module path plus declaration name, or call-site path plus allocation site for fresh ones), not a module-local counter. Serialised modules carry these names, and a deterministic remap rebuilds ids on load, so reordering imports changes neither identity nor results.
    - **Projection.** A field access on an aggregate yields the set of that field, not the union over the aggregate. Construction records one set per field. This rule is stated before N-04/N-11 are claimed closed.
 
@@ -111,6 +111,121 @@ Baseline to beat: 25 predicates / 112 call sites / 72 struct-type lookups / the 
 - Source identity crosses calls and fields by construction, which unblocks N-04 and strengthens N-11.
 - Cost: a new serialised artifact per module, and a second checker (the lint) to maintain. Both must enter ADR-026 phase arenas, and the gen2 memory budget (~56 GB today) is a constraint to measure, not assume.
 - The lean_single seed does not get SC; its divergences are frozen by name (decision of 2026-11-25).
+
+
+## Amendment A1 (2026-12-09): zeros carry their reason; Knightian identity is declared
+
+- Status: **Proposed**. Founder decisions 19 and 20 (2026-12-08, amended 2026-12-09), taken by multiple choice in discussion.
+- Narrows §Decision 3 (ii). Adds obligations to §Decision 5 (b).
+- Triggers:
+  - the variance-shadow finding (Madaros emits first-order variance code with constant zero variances and no source terms on plain `f64`);
+  - a witness on `main` at `25efcb6ad`, predicted beforehand, showing that `knight("lod_A",0,0.5) - knight("lod_A",0,0.5)` is certified as exactly `[0, 0]`.
+
+### A1.1 Only two zeros are zeros
+
+A zero magnitude (value, variance or coefficient) is admissible only with one of two reasons:
+
+- **`Zd`, definitional:** a declared exact constant (for example the SI 2019 defining constants, or counts) or a literal `0`.
+- **`Zc`, cancellation proved through shared identity** (A1.4), such as `a - a`.
+
+Five other things look like 0 but are distinct objects. None of them may coerce to 0:
+
+| Looks like 0 | Is |
+|---|---|
+| omission | `Unknown` |
+| failure or sentinel | ⊥ |
+| censored below a limit | a Knightian occurrence source with bounds `[0, L)` (A1.4) |
+| absence of evidence | an estimate whose interval contains 0. Even an equivalence test yields at most a bounded source `(−Δ, Δ)`, never 0 |
+| unproved zero sensitivity | omission |
+
+Rounding (ε ≠ 0) and negligibility (a consumer decision) are not zeros.
+
+### A1.2 Arithmetic never absorbs provenance
+
+An operation may drive a source's coefficient to 0. It never removes the source's name: `0 × U` has magnitude 0, and U's term survives with coefficient 0.
+
+This is already the semantics of `formal/SCCore.lean`:
+- `scaleV` keeps every term;
+- `addV` concatenates term lists;
+- `knights (scale _ a) = knights a`.
+
+Madaros's plain-`f64` path, which emits a variance shadow with constant `Va = Vb = 0` and no terms, contradicts it, and is to be fixed. The shadow is either emitted with its terms, or not emitted because the source sets are proved empty.
+
+### A1.3 A proved zero coefficient releases E230; a numeric zero never does
+
+A Knightian term whose coefficient is a proved `Zd` or `Zc` stays in the type as a trace but does not block a precision requirement.
+
+"Proved" means **symbolic**: decided on the same-identity normal form (terms merged by source, exact coefficients) or by syntactic multiplication by a `Zd` literal. It is never decided by `== 0.0` on floats, because in IEEE a true cancellation can round to non-zero and a false one to zero.
+
+### A1.4 Every Knightian source declares its identity
+
+`knight(name, lo, hi, identity: …)`, with two modes:
+
+- **`identity: quantity`:** one unknown quantity, shared by name across calls and modules. This is §Decision 3 (ii), now restricted to quantities: model parameters and named constants of unknown value.
+- **`identity: occurrence(key)`:** one unknown per observation. Bounds are shared, identity is not. The key is one of:
+  - **`ObsKey`**, opaque, with **no public constructor**. Only a registered dataset's `row.key` yields one: `ObsKey = (sha256 of the dataset's raw bytes, value of its declared key column)`. The reader refuses a file whose digest differs from the one pinned in the source, and a file whose key column has duplicates.
+  - **`author(…)`**, an author-declared key. Arithmetic honours it, but it is labelled in the type.
+
+A Knightian source with no `identity:` is refused.
+
+Identity rules:
+
+- **Cancellation (`Zc`) requires the same identity.** That means one of:
+  - the same quantity name;
+  - the same binding;
+  - two occurrences whose `ObsKey`s the compiler proves equal (same binding or the same pure expression).
+  
+  Otherwise the terms are distinct. The error is one-sided: a true cancellation may be missed (a conservative refusal), but a false one is impossible.
+- **Identity travels with the value as `(name, key)`** across calls and modules, and is never re-freshened.
+- **The unknown belongs to the record, not the physical sample.** The same sample in two files (raw and corrected) is two unknowns.
+- **Cross-file identity is declared:** `join(d1.col("accession"), d2.col("accession"))`. So is canonical-form equivalence of two files.
+- **Release (A1.3) applies only to quantity names, bindings, and I/O `ObsKey`s.** `author(…)` keys and joins never release.
+
+Shortcut: `row.censored(col, lod:)` returns, per row, an occurrence-mode Knightian source with bounds `[0, lod)` keyed by `row.key` when the value is below the limit, and a measurement otherwise. The honest path is shorter than writing `else 0.0`.
+
+```sio
+let d = dataset("pk.tsv", sha256: "9f1c…", key: "sample_id")
+let fu = knight("fu_tacrolimus", 0.05, 0.15, identity: quantity)
+for row in d.rows() {
+    let conc = row.censored("conc", lod: 0.5)
+}
+let s5 = knight("lod_A", 0.0, 0.5, identity: occurrence(author("lab2/s5")))
+let x  = knight("k", 0.0, 1.0)   // refused: no identity
+```
+
+### A1.5 Refusal codes (proposed; check they are free at implementation)
+
+- **E335:** Knightian source without `identity:`.
+- **E337:** `occurrence(…)` given a key that is neither an `ObsKey` nor `author(…)`, such as a literal.
+
+Read-time refusals (digest mismatch, duplicate key) are reader failures (⊥), not compile errors.
+
+### A1.6 Obligations and order
+
+1. **Lean (SCCore).**
+   - `Src` gains `quantity name | occurrence name key prov`, where `prov` is `io` or `author`, and a join is `author`.
+   - A normal-form lemma: terms merged by source identity.
+   - Theorem (b) restated: refused ⇔ some Knightian term has a coefficient not provably 0 on the normal form, where only `io` and quantity identities may contribute a releasing `Zc`.
+   - Axioms ≤ [propext, Quot.sound].
+2. **Witnesses.** These pin current behaviour before the change, then flip with it:
+   - `censored_identity_witness.sio` (W1 `a - a` → [0,0]; W2 same-name pair → [0,0] today, [−0.5, 0.5] or a refusal after A1.4; W3 distinct names → [−0.5, 0.5]);
+   - a variance-shadow fixture.
+3. **Migration.** Measured 2026-12-08: 40 `knight(` call sites, all in tests, all `quantity` by intent; none in stdlib or examples. They get `identity: quantity`.
+4. **Reader.** `dataset` / `row.key` / `row.censored` belong to the tabular-I/O station (ADR-036 S2).
+5. **Order.** A1.3 (release) ships only after A1.4 (declared identity). Without A1.4, a "proved" zero can be false. Compiler changes go through the merge-lane train.
+
+### A1.7 Prior art (novelty ledger N-29, CANDIDATE, narrow)
+
+- **Codd's A-/I-marks and 4VL; Stata/SAS tagged missing; Julia `missing`.** Reasons for absence, but zero itself has none.
+- **Kahan (1987).** A zero carries information beyond its value (its sign).
+- **Measurements.jl.** It has both a definitional zero and a cancellation zero, but represents them, and `zero(x)`, identically as `0 ± 0`.
+- **VIM 4.29; Beal M3 (2001); Altman & Bland (1995).** Censored and absence-of-evidence zeros are named and handled in models and reporting, but not in a language.
+- **Tacet.** Footprints over declared artefacts, which is the provenance principle behind `ObsKey`.
+
+What Sounio adds:
+- zero *variance* and zero *sensitivity* are admissible only with a typed reason;
+- the refusal is proved;
+- identity is unforgeable by type.
 
 ## Decisions taken (2026-11-25, by the founder)
 
