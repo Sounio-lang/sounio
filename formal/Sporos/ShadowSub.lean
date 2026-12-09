@@ -242,7 +242,318 @@ theorem tabSub_tnew {tabs : List (List (Nat × Val))} {sh : Shadow} (h : TabSub 
     | zero => rw [hk] at ht; simp at ht; subst ht; simp [tfind] at hf
     | succ j => rw [hk] at ht; simp at ht
 
-set_option maxHeartbeats 4000000 in
+/-! ### One primitive, by family
+
+The fourteen primitives that read or write memory or the heap pointer (`ld*`, `st*`, `copy`,
+`fill`, `mcmp`, `strhash`, `alloc`, `release`) each get a lemma that takes the real and the
+view `execPrim` equations through an `rfl` characterisation and destructures them explicitly.
+The rest go through the case-split chain below. -/
+
+/-- The four facts `execPrim_sub` proves about one primitive. -/
+abbrev Concl (res res' : List Val) (s2 s2' : St) : Prop :=
+  SubP (res'.map Val.p) res ∧ (∀ x, PSub (s2'.mem x).p (s2.mem x).p) ∧
+    TabSub s2.tabs (tabShadow s2'.tabs) ∧ SubOut (s2'.out.map Prod.snd) s2.out
+
+/-- The provenance `execPrim` gives a result: operands, context label, origin. -/
+def qOf (args : List Val) (pc : Prov) (o : Origin) : Prov :=
+  args.foldr (fun v acc => v.p ++ acc) [] ++ pc ++ [o]
+
+theorem psub_app {a b c d : Prov} (h1 : PSub a b) (h2 : PSub c d) : PSub (a ++ c) (b ++ d) := by
+  intro x hx
+  rcases List.mem_append.mp hx with hx | hx
+  · exact List.mem_append.mpr (Or.inl (h1 x hx))
+  · exact List.mem_append.mpr (Or.inr (h2 x hx))
+
+theorem foldr_sub : ∀ {qs : List Prov} {args : List Val}, SubP qs args →
+    PSub ((zipP args qs).foldr (fun v acc => v.p ++ acc) []) (args.foldr (fun v acc => v.p ++ acc) [])
+  | [], [], _ => fun _ h => h
+  | [], _ :: _, h => h.elim
+  | _ :: _, [], h => h.elim
+  | _ :: _, _ :: _, h => psub_app h.1 (foldr_sub h.2)
+
+theorem qOf_sub {qs : List Prov} {args : List Val} {pc pc' : Prov} {o : Origin} (hq : SubP qs args)
+    (hpc : PSub pc' pc) : PSub (qOf (zipP args qs) pc' o) (qOf args pc o) :=
+  psub_app (psub_app (foldr_sub hq) hpc) (fun _ h => h)
+
+theorem psub_view_pc {s : St} {sh : Shadow} {pc : Prov} : PSub (view s sh).pc pc := by
+  intro x hx; simp [view] at hx
+
+theorem foldr_psub {f g : Nat → Prov} (hfg : ∀ i, PSub (f i) (g i)) : ∀ l : List Nat,
+    PSub (l.foldr (fun i acc => f i ++ acc) []) (l.foldr (fun i acc => g i ++ acc) [])
+  | [] => fun _ h => h
+  | i :: l => psub_app (hfg i) (foldr_psub hfg l)
+
+theorem shape1 {args : List Val} {qs : List Prov} (hl : args.length = 1) (hq : SubP qs args) :
+    ∃ a qa, args = [a] ∧ qs = [qa] := by
+  have hlq := subP_length hq
+  rcases args with _ | ⟨a, _ | ⟨b, args⟩⟩ <;> simp at hl
+  rcases qs with _ | ⟨qa, _ | ⟨qb, qs⟩⟩ <;> simp at hlq
+  exact ⟨a, qa, rfl, rfl⟩
+
+theorem shape2 {args : List Val} {qs : List Prov} (hl : args.length = 2) (hq : SubP qs args) :
+    ∃ a b qa qb, args = [a, b] ∧ qs = [qa, qb] := by
+  have hlq := subP_length hq
+  rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, args⟩⟩⟩ <;> simp at hl
+  rcases qs with _ | ⟨qa, _ | ⟨qb, _ | ⟨qc, qs⟩⟩⟩ <;> simp at hlq
+  exact ⟨a, b, qa, qb, rfl, rfl⟩
+
+theorem shape3 {args : List Val} {qs : List Prov} (hl : args.length = 3) (hq : SubP qs args) :
+    ∃ a b c qa qb qc, args = [a, b, c] ∧ qs = [qa, qb, qc] := by
+  have hlq := subP_length hq
+  rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, args⟩⟩⟩⟩ <;> simp at hl
+  rcases qs with _ | ⟨qa, _ | ⟨qb, _ | ⟨qc, _ | ⟨qd, qs⟩⟩⟩⟩ <;> simp at hlq
+  exact ⟨a, b, c, qa, qb, qc, rfl, rfl⟩
+
+/-! #### Loads -/
+
+def ldK (s : St) (r : Option (Nat × Prov)) (q : Prov) : PR :=
+  match r with
+  | some (v, pm) => .ok [⟨v, q ++ pm⟩] s
+  | none => .fail .bounds
+
+theorem ldK_ok {s : St} {r : Option (Nat × Prov)} {q : Prov} {res : List Val} {s2 : St}
+    (h : ldK s r q = .ok res s2) : ∃ v pm, r = some (v, pm) ∧ res = [⟨v, q ++ pm⟩] ∧ s2 = s := by
+  rcases r with _ | ⟨v, pm⟩ <;> simp only [ldK] at h <;> cases h
+  exact ⟨v, pm, rfl, rfl, rfl⟩
+
+theorem sub_ld {s : St} {sh : Shadow} {A N : Nat} {v v' : Nat} {pm pm' : Prov}
+    (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (h : s.ld A N = some (v, pm)) (h' : (view s sh).ld A N = some (v', pm')) : PSub pm' pm := by
+  unfold St.ld at h h'
+  by_cases hc : A + N ≤ s.msize
+  · rw [if_pos hc] at h
+    rw [if_pos (show A + N ≤ (view s sh).msize from hc)] at h'
+    cases h; cases h'
+    refine foldr_psub ?_ _
+    intro i
+    exact hmem (A + i)
+  · rw [if_neg hc] at h; cases h
+
+theorem fam_ld {ph ph' : Phys} {p : Prim} {N : Nat}
+    (hp : ∀ (ph : Phys) (a : Val) (s : St) (o : Origin),
+      execPrim ph p [a] s o = ldK s (s.ld a.w N) (qOf [a] s.pc o))
+    {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin} {res res' : List Val}
+    {s2 s2' : St}
+    (h : execPrim ph p args s o = .ok res s2) (h' : execPrim ph' p (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 1) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨a, qa, rfl, rfl⟩ := shape1 hl hq
+  rw [hp] at h
+  rw [show zipP [a] [qa] = [⟨a.w, qa⟩] from rfl, hp] at h'
+  obtain ⟨v, pm, hr, rfl, rfl⟩ := ldK_ok h
+  obtain ⟨v', pm', hr', rfl, rfl⟩ := ldK_ok h'
+  exact ⟨⟨psub_app (qOf_sub hq psub_view_pc) (sub_ld hmem hr hr'), trivial⟩, hmem, hvt, hvo⟩
+
+/-! #### Stores -/
+
+def stK (r : Option St) : PR :=
+  match r with
+  | some s' => .ok [] s'
+  | none => .fail .bounds
+
+theorem stK_ok {r : Option St} {res : List Val} {s2 : St} (h : stK r = .ok res s2) :
+    r = some s2 ∧ res = [] := by
+  rcases r with _ | s' <;> simp only [stK] at h <;> cases h
+  exact ⟨rfl, rfl⟩
+
+theorem sub_st {s : St} {sh : Shadow} {A N V : Nat} {q q' : Prov} {s2 s2' : St}
+    (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p) (hq : PSub q' q)
+    (h : s.st A N V q = some s2) (h' : (view s sh).st A N V q' = some s2') :
+    (∀ x, PSub (s2'.mem x).p (s2.mem x).p) ∧ s2.tabs = s.tabs ∧ s2'.tabs = (view s sh).tabs ∧
+      s2.out = s.out ∧ s2'.out = (view s sh).out := by
+  unfold St.st at h h'
+  by_cases hc : A + N ≤ s.msize
+  · rw [if_pos hc] at h
+    rw [if_pos (show A + N ≤ (view s sh).msize from hc)] at h'
+    cases h; cases h'
+    refine ⟨fun x => ?_, rfl, rfl, rfl, rfl⟩
+    dsimp only
+    by_cases hx : A ≤ x ∧ x < A + N
+    · simp only [if_pos hx]; exact hq
+    · simp only [if_neg hx]; exact hmem x
+  · rw [if_neg hc] at h; cases h
+
+theorem fam_st {ph ph' : Phys} {p : Prim} {N : Nat}
+    (hp : ∀ (ph : Phys) (a v : Val) (s : St) (o : Origin),
+      execPrim ph p [a, v] s o = stK (s.st a.w N v.w (qOf [a, v] s.pc o)))
+    {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin} {res res' : List Val}
+    {s2 s2' : St}
+    (h : execPrim ph p args s o = .ok res s2) (h' : execPrim ph' p (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 2) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨a, v, qa, qv, rfl, rfl⟩ := shape2 hl hq
+  rw [hp] at h
+  rw [show zipP [a, v] [qa, qv] = [⟨a.w, qa⟩, ⟨v.w, qv⟩] from rfl, hp] at h'
+  obtain ⟨hs, rfl⟩ := stK_ok h
+  obtain ⟨hs', rfl⟩ := stK_ok h'
+  obtain ⟨hm, ht, ht', ho, ho'⟩ := sub_st hmem (qOf_sub hq psub_view_pc) hs hs'
+  refine ⟨trivial, hm, ?_, ?_⟩
+  · rw [ht, ht']; exact hvt
+  · rw [ho, ho']; exact hvo
+
+/-! #### Block copy, fill, compare, hash -/
+
+def cpK (s : St) (n dst src : Val) (q : Prov) : PR :=
+  if src.w + n.w ≤ s.msize ∧ dst.w + n.w ≤ s.msize then
+    .ok [] { s with mem := (fun x =>
+      if dst.w ≤ x ∧ x < dst.w + n.w then ⟨(s.mem (src.w + (x - dst.w))).w, (s.mem (src.w + (x - dst.w))).p ++ q⟩
+      else s.mem x) }
+  else .fail .bounds
+
+theorem ep_copy (ph : Phys) (n dst src : Val) (s : St) (o : Origin) :
+    execPrim ph .copy [n, dst, src] s o = cpK s n dst src (qOf [n, dst, src] s.pc o) := rfl
+
+theorem fam_copy {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .copy args s o = .ok res s2)
+    (h' : execPrim ph' .copy (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 3) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨n, dst, src, qn, qd, qr, rfl, rfl⟩ := shape3 hl hq
+  rw [ep_copy] at h
+  rw [show zipP [n, dst, src] [qn, qd, qr] = [⟨n.w, qn⟩, ⟨dst.w, qd⟩, ⟨src.w, qr⟩] from rfl, ep_copy] at h'
+  unfold cpK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  refine ⟨trivial, fun x => ?_, hvt, hvo⟩
+  dsimp only
+  by_cases hx : dst.w ≤ x ∧ x < dst.w + n.w
+  · simp only [if_pos hx]
+    exact psub_app (hmem _) (qOf_sub hq psub_view_pc)
+  · simp only [if_neg hx]; exact hmem x
+
+def flK (s : St) (b n dst : Val) (q : Prov) : PR :=
+  if dst.w + n.w ≤ s.msize then
+    .ok [] { s with mem := (fun x => if dst.w ≤ x ∧ x < dst.w + n.w then ⟨b.w % 256, q⟩ else s.mem x) }
+  else .fail .bounds
+
+theorem ep_fill (ph : Phys) (b n dst : Val) (s : St) (o : Origin) :
+    execPrim ph .fill [b, n, dst] s o = flK s b n dst (qOf [b, n, dst] s.pc o) := rfl
+
+theorem fam_fill {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .fill args s o = .ok res s2)
+    (h' : execPrim ph' .fill (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 3) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨b, n, dst, qb, qn, qd, rfl, rfl⟩ := shape3 hl hq
+  rw [ep_fill] at h
+  rw [show zipP [b, n, dst] [qb, qn, qd] = [⟨b.w, qb⟩, ⟨n.w, qn⟩, ⟨dst.w, qd⟩] from rfl, ep_fill] at h'
+  unfold flK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  refine ⟨trivial, fun x => ?_, hvt, hvo⟩
+  dsimp only
+  by_cases hx : dst.w ≤ x ∧ x < dst.w + n.w
+  · simp only [if_pos hx]
+    exact qOf_sub hq psub_view_pc
+  · simp only [if_neg hx]; exact hmem x
+
+def mcK (s : St) (n y x : Val) (q : Prov) : PR :=
+  if x.w + n.w ≤ s.msize ∧ y.w + n.w ≤ s.msize then
+    let eqb := (List.range n.w).all fun i => (s.mem (x.w + i)).w % 256 == (s.mem (y.w + i)).w % 256
+    let pm := (List.range n.w).foldr (fun i acc => (s.mem (x.w + i)).p ++ (s.mem (y.w + i)).p ++ acc) []
+    .ok [⟨bool eqb, q ++ pm⟩] s
+  else .fail .bounds
+
+theorem ep_mcmp (ph : Phys) (n y x : Val) (s : St) (o : Origin) :
+    execPrim ph .mcmp [n, y, x] s o = mcK s n y x (qOf [n, y, x] s.pc o) := rfl
+
+theorem fam_mcmp {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .mcmp args s o = .ok res s2)
+    (h' : execPrim ph' .mcmp (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 3) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨n, y, x, qn, qy, qx, rfl, rfl⟩ := shape3 hl hq
+  rw [ep_mcmp] at h
+  rw [show zipP [n, y, x] [qn, qy, qx] = [⟨n.w, qn⟩, ⟨y.w, qy⟩, ⟨x.w, qx⟩] from rfl, ep_mcmp] at h'
+  unfold mcK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  refine ⟨⟨psub_app (qOf_sub hq psub_view_pc) ?_, trivial⟩, hmem, hvt, hvo⟩
+  refine foldr_psub ?_ _
+  intro i
+  exact psub_app (hmem _) (hmem _)
+
+def shK (s : St) (l a : Val) (q : Prov) : PR :=
+  if a.w + l.w ≤ s.msize then
+    let pm := (List.range l.w).foldr (fun i acc => (s.mem (a.w + i)).p ++ acc) []
+    .ok [⟨wrap (fnv ((List.range l.w).map fun i => (s.mem (a.w + i)).w % 256)), q ++ pm⟩] s
+  else .fail .bounds
+
+theorem ep_strhash (ph : Phys) (l a : Val) (s : St) (o : Origin) :
+    execPrim ph .strhash [l, a] s o = shK s l a (qOf [l, a] s.pc o) := rfl
+
+theorem fam_strhash {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .strhash args s o = .ok res s2)
+    (h' : execPrim ph' .strhash (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 2) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨l, a, ql, qa, rfl, rfl⟩ := shape2 hl hq
+  rw [ep_strhash] at h
+  rw [show zipP [l, a] [ql, qa] = [⟨l.w, ql⟩, ⟨a.w, qa⟩] from rfl, ep_strhash] at h'
+  unfold shK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  refine ⟨⟨psub_app (qOf_sub hq psub_view_pc) ?_, trivial⟩, hmem, hvt, hvo⟩
+  refine foldr_psub ?_ _
+  intro i
+  exact hmem _
+
+/-! #### Heap pointer -/
+
+def alK (s : St) (n : Val) (q : Prov) : PR :=
+  if s.hp + n.w ≤ s.msize then .ok [⟨wrap s.hp, q⟩] { s with hp := s.hp + n.w } else .fail .bounds
+
+theorem ep_alloc (ph : Phys) (n : Val) (s : St) (o : Origin) :
+    execPrim ph .alloc [n] s o = alK s n (qOf [n] s.pc o) := rfl
+
+theorem fam_alloc {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .alloc args s o = .ok res s2)
+    (h' : execPrim ph' .alloc (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 1) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨n, qn, rfl, rfl⟩ := shape1 hl hq
+  rw [ep_alloc] at h
+  rw [show zipP [n] [qn] = [⟨n.w, qn⟩] from rfl, ep_alloc] at h'
+  unfold alK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  exact ⟨⟨qOf_sub hq psub_view_pc, trivial⟩, hmem, hvt, hvo⟩
+
+def rlK (s : St) (m : Val) : PR :=
+  if m.w ≤ s.hp then .ok [] { s with hp := m.w } else .fail .bounds
+
+theorem ep_release (ph : Phys) (m : Val) (s : St) (o : Origin) :
+    execPrim ph .release [m] s o = rlK s m := rfl
+
+theorem fam_release {ph ph' : Phys} {args : List Val} {qs : List Prov} {s : St} {sh : Shadow} {o : Origin}
+    {res res' : List Val} {s2 s2' : St}
+    (h : execPrim ph .release args s o = .ok res s2)
+    (h' : execPrim ph' .release (zipP args qs) (view s sh) o = .ok res' s2')
+    (hl : args.length = 1) (hq : SubP qs args) (hmem : ∀ x, PSub (sh.mem x) (s.mem x).p)
+    (hvt : TabSub s.tabs (tabShadow (s.tabs.mapIdx (viewRow sh))))
+    (hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out) : Concl res res' s2 s2' := by
+  obtain ⟨m, qm, rfl, rfl⟩ := shape1 hl hq
+  rw [ep_release] at h
+  rw [show zipP [m] [qm] = [⟨m.w, qm⟩] from rfl, ep_release] at h'
+  unfold rlK at h h'
+  split at h <;> (try cases h)
+  split at h' <;> (try cases h')
+  exact ⟨trivial, hmem, hvt, hvo⟩
+
+/-! #### All primitives -/
+
 /-- A primitive that succeeds on both: the view's results and its writes are
 contained in the real ones. -/
 theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : List Prov} {s S' : St}
@@ -258,7 +569,23 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
   have hvo : SubOut ((viewOut s.out sh.out).map Prod.snd) s.out := by rw [viewOut_snd hout]; exact hso
   have htab' : ∀ t k (ht : t < s.tabs.length) v, tfind s.tabs[t] k = some v → PSub (sh.tabs t k) v.p :=
     fun t k ht v hf => htab t k _ v (List.getElem?_eq_getElem ht) hf
-  cases p <;> simp only [Prim.eff] at hl <;>
+  cases p
+  case ld8 => exact fam_ld (p := .ld8) (N := 1) (fun _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case ld16 => exact fam_ld (p := .ld16) (N := 2) (fun _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case ld32 => exact fam_ld (p := .ld32) (N := 4) (fun _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case ld64 => exact fam_ld (p := .ld64) (N := 8) (fun _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case st8 => exact fam_st (p := .st8) (N := 1) (fun _ _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case st16 => exact fam_st (p := .st16) (N := 2) (fun _ _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case st32 => exact fam_st (p := .st32) (N := 4) (fun _ _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case st64 => exact fam_st (p := .st64) (N := 8) (fun _ _ _ _ _ => rfl) h h' hl hq hmem hvt hvo
+  case copy => exact fam_copy h h' hl hq hmem hvt hvo
+  case fill => exact fam_fill h h' hl hq hmem hvt hvo
+  case mcmp => exact fam_mcmp h h' hl hq hmem hvt hvo
+  case strhash => exact fam_strhash h h' hl hq hmem hvt hvo
+  case alloc => exact fam_alloc h h' hl hq hmem hvt hvo
+  case release => exact fam_release h h' hl hq hmem hvt hvo
+  all_goals (
+    simp only [Prim.eff] at hl <;>
     rcases args with _ | ⟨a, _ | ⟨b, _ | ⟨c, _ | ⟨d, _ | ⟨e, _⟩⟩⟩⟩⟩ <;> simp at hl <;>
     rcases qs with _ | ⟨qa, _ | ⟨qb, _ | ⟨qc, _ | ⟨qd, _ | ⟨qe, _⟩⟩⟩⟩⟩ <;> simp [SubP] at hq <;>
     simp only [zipP] at h' <;>
@@ -266,13 +593,9 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
     (try simp only [view, List.getElem_mapIdx, tfind_view] at h') <;>
     (repeat' split at h) <;> (try cases h) <;>
     (repeat' split at h') <;> (try cases h') <;>
-    (try simp only [Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq, PR.ok.injEq] at *) <;>
-    (repeat' (obtain ⟨_, _⟩ := ‹_ ∧ _›)) <;>
     (try subst_vars) <;>
     simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP] <;>
-    (repeat' (obtain ⟨_, _⟩ := ‹_ ∧ _›)) <;>
     (try subst_vars) <;>
-    (try simp_all [PSub, tag, mem_foldr_app, mem_foldr_app2, SubOut, SubP]) <;>
     first
       | grind
       | exact tabSub_tput htab (by assumption) (by simp only [PSub]; grind)
@@ -285,7 +608,7 @@ theorem execPrim_sub {ph ph' : Phys} {p : Prim} {args args' : List Val} {qs : Li
             | exact hvo
             | grind
             | (intro x y hy; split at hy <;> (try split) <;> simp_all <;> grind))
-      | (intro x y hy; split at hy <;> (try split) <;> simp_all <;> grind)
+      | (intro x y hy; split at hy <;> (try split) <;> simp_all <;> grind))
 
 /-! ### One step -/
 
