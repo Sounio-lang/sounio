@@ -1,0 +1,1 @@
+Add a self-contained exact-rational Lean model for scoped correlation factors, Chan-style factor collapse, and refusal of undeclared boundary independence; this is an internal formal-methods and CI proof artifact with no user-visible runtime change.
