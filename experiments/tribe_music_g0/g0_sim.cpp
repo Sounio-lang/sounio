@@ -468,7 +468,69 @@ void crossfit_residualize_subject(
     }
 }
 
-void run_replicate(const CellParams& cp, int64_t rep_id) {
+// Same cross-fitted leave-one-replicate-out transform, with an arbitrary
+// target series.  This is used only by the opt-in v2 truth construction;
+// the v1 estimator path above remains unchanged.
+void crossfit_residualize_target(
+    const double* target_subj,
+    std::vector<double>& reg_a,
+    std::vector<double>& reg_b,
+    std::vector<double>& res_a,
+    std::vector<double>& res_b,
+    int64_t n_parcels)
+{
+    constexpr int64_t t_half = 1800;
+    for (int64_t p = 0; p < n_parcels; ++p) {
+        const int64_t yb_a = p * 3600;
+        const int64_t yb_b = p * 3600 + 1800;
+        const int64_t rb   = p * 1800;
+
+        double sxa = 0.0, sxb = 0.0, sya = 0.0, syb = 0.0;
+        for (int64_t t = 0; t < t_half; ++t) {
+            sxa += reg_a[rb + t];
+            sxb += reg_b[rb + t];
+            sya += target_subj[yb_a + t];
+            syb += target_subj[yb_b + t];
+        }
+        const double mxa = sxa / 1800.0;
+        const double mxb = sxb / 1800.0;
+        const double mya = sya / 1800.0;
+        const double myb = syb / 1800.0;
+
+        double ssxa = 0.0, ssxb = 0.0;
+        for (int64_t t = 0; t < t_half; ++t) {
+            const double da = reg_a[rb + t] - mxa;
+            const double db = reg_b[rb + t] - mxb;
+            reg_a[rb + t] = da;
+            reg_b[rb + t] = db;
+            ssxa += da * da;
+            ssxb += db * db;
+        }
+        const double inv_xa = (ssxa > 1.0e-30) ? (1.0 / std::sqrt(ssxa / 1800.0)) : 0.0;
+        const double inv_xb = (ssxb > 1.0e-30) ? (1.0 / std::sqrt(ssxb / 1800.0)) : 0.0;
+
+        double num_a = 0.0, den_a = 0.0, num_b = 0.0, den_b = 0.0;
+        for (int64_t t = 0; t < t_half; ++t) {
+            const double za = reg_a[rb + t] * inv_xa;
+            const double zb = reg_b[rb + t] * inv_xb;
+            reg_a[rb + t] = za;
+            reg_b[rb + t] = zb;
+            num_a += (target_subj[yb_a + t] - mya) * za;
+            den_a += za * za;
+            num_b += (target_subj[yb_b + t] - myb) * zb;
+            den_b += zb * zb;
+        }
+        const double beta_a = (den_a > 1.0e-30) ? (num_a / den_a) : 0.0;
+        const double beta_b = (den_b > 1.0e-30) ? (num_b / den_b) : 0.0;
+
+        for (int64_t t = 0; t < t_half; ++t) {
+            res_a[rb + t] = target_subj[yb_a + t] - beta_b * reg_a[rb + t];
+            res_b[rb + t] = target_subj[yb_b + t] - beta_a * reg_b[rb + t];
+        }
+    }
+}
+
+void run_replicate(const CellParams& cp, int64_t rep_id, bool v2_mode) {
     const int64_t p_n = cp.p_parcels;
     const int64_t m_edges = p_n * (p_n - 1) / 2;
     Rng rng(seed_hash(static_cast<uint64_t>(cp.cell_id), static_cast<uint64_t>(rep_id)));
@@ -705,6 +767,7 @@ void run_replicate(const CellParams& cp, int64_t rep_id) {
     std::vector<double> res_b(static_cast<size_t>(p_n * 1800));
 
     double r_tintr[8], r_tidio[8], r_e0[8], r_et[8], r_el[8], r_eo[8], r_null[8];
+    double r_ta[8] = {}, r_tb[8] = {};
 
     // 1. Truth intrinsic (x_s)
     for (int64_t s = 0; s < 5; ++s) {
@@ -914,6 +977,97 @@ void run_replicate(const CellParams& cp, int64_t rep_id) {
     }
     evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za, zb, r_eo);
 
+    // v2 truths: apply the exact E_O leave-one-replicate-out transform to
+    // x_s alone (T_A) and to x_s + eps_s (T_B).  These are opt-in and do not
+    // alter any v1 column or random draw.
+    if (v2_mode) {
+        std::vector<double> xsum(static_cast<size_t>(5 * p_n * 900), 0.0);
+        std::vector<double> xeps_sum(static_cast<size_t>(5 * p_n * 900), 0.0);
+        std::vector<double> xeps_target(static_cast<size_t>(p_n * 3600), 0.0);
+        for (int64_t s = 0; s < 5; ++s) {
+            const int64_t s_off = s * p_n * 3600;
+            const int64_t rs_off = s * p_n * 900;
+            for (int64_t p = 0; p < p_n; ++p) {
+                const int64_t xoff = s_off + p * 3600;
+                const int64_t eoff = p * 900;
+                const int64_t soff = rs_off + p * 900;
+                for (int64_t run = 0; run < 6; ++run) {
+                    for (int64_t tau = 0; tau < 150; ++tau) {
+                        double sx = 0.0, sxeps = 0.0;
+                        for (int64_t rep = 0; rep < 4; ++rep) {
+                            const int64_t xt = xoff + run * 600 + rep * 150 + tau;
+                            const int64_t et = eoff + run * 150 + tau;
+                            const double xeps = ys[s_off + p * 3600 + run * 600 + rep * 150 + tau]
+                                              - e_buf[et] - cp.a_i * is_buf[s * p_n * 900 + p * 900 + run * 150 + tau];
+                            sx += xs[xt];
+                            sxeps += xeps;
+                        }
+                        xsum[soff + run * 150 + tau] = sx;
+                        xeps_sum[soff + run * 150 + tau] = sxeps;
+                    }
+                }
+            }
+        }
+
+        for (int64_t s = 0; s < 5; ++s) {
+            const int64_t s_off = s * p_n * 3600;
+            const int64_t rs_off = s * p_n * 900;
+            for (int64_t p = 0; p < p_n; ++p) {
+                const int64_t xoff = s_off + p * 3600;
+                const int64_t roff = rs_off + p * 900;
+                const int64_t dst = p * 1800;
+                for (int64_t run = 0; run < 3; ++run) {
+                    for (int64_t rep = 0; rep < 4; ++rep) {
+                        const int64_t tb = run * 600 + rep * 150;
+                        for (int64_t tau = 0; tau < 150; ++tau) {
+                            reg_a[dst + tb + tau] = (xsum[roff + run * 150 + tau]
+                                                     - xs[xoff + tb + tau]) / 3.0;
+                            reg_b[dst + tb + tau] = (xsum[roff + (run + 3) * 150 + tau]
+                                                     - xs[xoff + 1800 + tb + tau]) / 3.0;
+                        }
+                    }
+                }
+            }
+            crossfit_residualize_target(xs.data() + s_off, reg_a, reg_b, res_a, res_b, p_n);
+            compute_fc_half(res_a, work_z, fc_a.data() + s * m_edges, p_n);
+            compute_fc_half(res_b, work_z, fc_b.data() + s * m_edges, p_n);
+        }
+        evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za, zb, r_ta);
+
+        for (int64_t s = 0; s < 5; ++s) {
+            const int64_t s_off = s * p_n * 3600;
+            const int64_t rs_off = s * p_n * 900;
+            for (int64_t p = 0; p < p_n; ++p) {
+                const int64_t xoff = s_off + p * 3600;
+                const int64_t eoff = p * 900;
+                const int64_t roff = rs_off + p * 900;
+                const int64_t dst = p * 1800;
+                const int64_t target_dst = p * 3600;
+                for (int64_t run = 0; run < 3; ++run) {
+                    for (int64_t rep = 0; rep < 4; ++rep) {
+                        const int64_t tb = run * 600 + rep * 150;
+                        for (int64_t tau = 0; tau < 150; ++tau) {
+                            const int64_t ta = xoff + tb + tau;
+                            const int64_t ea = eoff + run * 150 + tau;
+                            const double xa = ys[ta] - e_buf[ea]
+                                            - cp.a_i * is_buf[s * p_n * 900 + p * 900 + run * 150 + tau];
+                            const double xb = ys[xoff + 1800 + tb + tau] - e_buf[eoff + (run + 3) * 150 + tau]
+                                            - cp.a_i * is_buf[s * p_n * 900 + p * 900 + (run + 3) * 150 + tau];
+                            xeps_target[target_dst + tb + tau] = xa;
+                            reg_a[dst + tb + tau] = (xeps_sum[roff + run * 150 + tau] - xa) / 3.0;
+                            reg_b[dst + tb + tau] = (xeps_sum[roff + (run + 3) * 150 + tau] - xb) / 3.0;
+                            xeps_target[target_dst + 1800 + tb + tau] = xb;
+                        }
+                    }
+                }
+            }
+            crossfit_residualize_target(xeps_target.data(), reg_a, reg_b, res_a, res_b, p_n);
+            compute_fc_half(res_a, work_z, fc_a.data() + s * m_edges, p_n);
+            compute_fc_half(res_b, work_z, fc_b.data() + s * m_edges, p_n);
+        }
+        evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za, zb, r_tb);
+    }
+
     // Emit TSV Row (74 columns, 15 significant digits)
     std::printf("%lld\t%lld\t%lld\t%.14e\t%.14e\t%.14e\t%.14e\t",
                 static_cast<long long>(cp.cell_id),
@@ -931,10 +1085,13 @@ void run_replicate(const CellParams& cp, int64_t rep_id) {
             std::printf("\t%.14e", arrs[m][k]);
         }
     }
+    if (v2_mode) {
+        std::printf("\t%.14e\t%.14e", r_ta[0], r_tb[0]);
+    }
     std::printf("\n");
 }
 
-void print_header() {
+void print_header(bool v2_mode) {
     std::printf("cell_id\trep_id\tP\tr\ta_i\tR\trho\t"
                 "I_truth_intr\tI_truth_idio\tI_E0\tI_ET\tI_EL\tI_EO\tI_N\t"
                 "D_EL\tO_EL\tv_tot\tv_e\tv_rep\tv_i\tv_w\teta_w\teta_i\tq_leak\trho_1");
@@ -944,6 +1101,7 @@ void print_header() {
             std::printf("\t%s%d", names[m], k);
         }
     }
+    if (v2_mode) std::printf("\tI_truth_EO_x\tI_truth_EO_xeps");
     std::printf("\n");
 }
 
@@ -955,11 +1113,17 @@ int main(int argc, char** argv) {
     int64_t rep_start = 0;
     int64_t rep_end = 200;
     bool no_header = false;
+    bool v2_mode = false;
 
     for (int i = 1; i < argc; ) {
         std::string_view key(argv[i]);
         if (key == "--no-header") {
             no_header = true;
+            ++i;
+            continue;
+        }
+        if (key == "--v2") {
+            v2_mode = true;
             ++i;
             continue;
         }
@@ -999,12 +1163,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!no_header) print_header();
+    if (!no_header) print_header(v2_mode);
 
     for (int64_t cid = cell_start; cid < cell_end; ++cid) {
         const CellParams cp = get_cell_params(cid);
         for (int64_t rid = rep_start; rid < rep_end; ++rid) {
-            run_replicate(cp, rid);
+            run_replicate(cp, rid, v2_mode);
         }
     }
     return 0;

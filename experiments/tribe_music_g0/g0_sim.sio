@@ -705,11 +705,84 @@ fn crossfit_residualize_subject(
     }
 }
 
+// Same cross-fitted leave-one-replicate-out transform with an arbitrary
+// target series. Used only for the opt-in v2 truth construction.
+fn crossfit_residualize_target(
+    target_subj: *mut f64,
+    reg_a: *mut f64,
+    reg_b: *mut f64,
+    res_a: *mut f64,
+    res_b: *mut f64,
+    n_parcels: i64,
+) with Mut, Div, Panic {
+    var p: i64 = 0
+    while p < n_parcels {
+        let yb_a = p * 3600
+        let yb_b = p * 3600 + 1800
+        let rb = p * 1800
+        var sxa: f64 = 0.0
+        var sxb: f64 = 0.0
+        var sya: f64 = 0.0
+        var syb: f64 = 0.0
+        var t: i64 = 0
+        while t < 1800 {
+            sxa = sxa + read_f64(reg_a, rb + t)
+            sxb = sxb + read_f64(reg_b, rb + t)
+            sya = sya + read_f64(target_subj, yb_a + t)
+            syb = syb + read_f64(target_subj, yb_b + t)
+            t = t + 1
+        }
+        let mxa = sxa / 1800.0
+        let mxb = sxb / 1800.0
+        let mya = sya / 1800.0
+        let myb = syb / 1800.0
+        var ssxa: f64 = 0.0
+        var ssxb: f64 = 0.0
+        t = 0
+        while t < 1800 {
+            let da = read_f64(reg_a, rb + t) - mxa
+            let db = read_f64(reg_b, rb + t) - mxb
+            write_f64(reg_a, rb + t, da)
+            write_f64(reg_b, rb + t, db)
+            ssxa = ssxa + da * da
+            ssxb = ssxb + db * db
+            t = t + 1
+        }
+        let inv_xa = if ssxa > 1.0e-30 { 1.0 / sqrt(ssxa / 1800.0) } else { 0.0 }
+        let inv_xb = if ssxb > 1.0e-30 { 1.0 / sqrt(ssxb / 1800.0) } else { 0.0 }
+        var num_a: f64 = 0.0
+        var den_a: f64 = 0.0
+        var num_b: f64 = 0.0
+        var den_b: f64 = 0.0
+        t = 0
+        while t < 1800 {
+            let za = read_f64(reg_a, rb + t) * inv_xa
+            let zb = read_f64(reg_b, rb + t) * inv_xb
+            write_f64(reg_a, rb + t, za)
+            write_f64(reg_b, rb + t, zb)
+            num_a = num_a + (read_f64(target_subj, yb_a + t) - mya) * za
+            den_a = den_a + za * za
+            num_b = num_b + (read_f64(target_subj, yb_b + t) - myb) * zb
+            den_b = den_b + zb * zb
+            t = t + 1
+        }
+        let beta_a = if den_a > 1.0e-30 { num_a / den_a } else { 0.0 }
+        let beta_b = if den_b > 1.0e-30 { num_b / den_b } else { 0.0 }
+        t = 0
+        while t < 1800 {
+            write_f64(res_a, rb + t, read_f64(target_subj, yb_a + t) - beta_b * read_f64(reg_a, rb + t))
+            write_f64(res_b, rb + t, read_f64(target_subj, yb_b + t) - beta_a * read_f64(reg_b, rb + t))
+            t = t + 1
+        }
+        p = p + 1
+    }
+}
+
 // =============================================================================
 // Run One Replicate
 // =============================================================================
 
-fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
+fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div, Panic, IO {
     let p_n = cp.p_parcels
     let m_edges = p_n * (p_n - 1) / 2
     let seed = seed_hash(cp.cell_id, rep_id)
@@ -1034,9 +1107,6 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
         s = s + 1
     }
 
-    // Free e_buf (no longer needed; e_hat and is_buf still needed)
-    heap_free(e_raw)
-
     // =========================================================================
     // Observable variance decomposition from y_s alone (for E_L correction)
     // =========================================================================
@@ -1175,6 +1245,10 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
     let r_eo = r_eo_raw as *mut f64
     let r_null_raw = heap_alloc(8 * 8)
     let r_null = r_null_raw as *mut f64
+    let r_ta_raw = heap_alloc(8 * 8)
+    let r_ta = r_ta_raw as *mut f64
+    let r_tb_raw = heap_alloc(8 * 8)
+    let r_tb = r_tb_raw as *mut f64
 
     // 1. Ground truth 1: intrinsic (x_s alone)
     s = 0
@@ -1266,10 +1340,6 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
         }
         let _wb_tidio = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_tidio)
     }
-
-    // Free x_s and i_s now (no longer needed!)
-    heap_free(xs_raw)
-    heap_free(is_raw)
 
     // 3. Estimator E0: nothing removed (y_s directly)
     s = 0
@@ -1602,8 +1672,174 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
     }
     let _wb_eo = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_eo)
 
+    // v2 truths: apply the exact E_O leave-one-replicate-out transform to
+    // x_s alone (T_A) and to x_s + eps_s (T_B). Opt-in only; v1 columns and
+    // random draws are unchanged.
+    let v2_xsum_raw = heap_alloc(5 * p_n * 900 * 8)
+    let v2_xsum = v2_xsum_raw as *mut f64
+    let v2_xeps_sum_raw = heap_alloc(5 * p_n * 900 * 8)
+    let v2_xeps_sum = v2_xeps_sum_raw as *mut f64
+    let v2_target_raw = heap_alloc(p_n * 3600 * 8)
+    let v2_target = v2_target_raw as *mut f64
+    if v2_mode != 0 {
+        var v2s: i64 = 0
+        while v2s < 5 {
+            let v2_s_off = v2s * p_n * 3600
+            let v2_rs_off = v2s * p_n * 900
+            var v2p: i64 = 0
+            while v2p < p_n {
+                let v2_xoff = v2_s_off + v2p * 3600
+                let v2_eoff = v2p * 900
+                let v2_ioff = v2s * p_n * 900 + v2p * 900
+                var v2run: i64 = 0
+                while v2run < 6 {
+                    var v2tau: i64 = 0
+                    while v2tau < 150 {
+                        var v2sx: f64 = 0.0
+                        var v2sxe: f64 = 0.0
+                        var v2rep: i64 = 0
+                        while v2rep < 4 {
+                            let v2t = v2_xoff + v2run * 600 + v2rep * 150 + v2tau
+                            let v2e = v2_eoff + v2run * 150 + v2tau
+                            let v2i = v2_ioff + v2run * 150 + v2tau
+                            let v2xe = read_f64(ys_buf, v2t) - read_f64(e_buf, v2e)
+                                           - cp.a_i * read_f64(is_buf, v2i)
+                            v2sx = v2sx + read_f64(xs_buf, v2t)
+                            v2sxe = v2sxe + v2xe
+                            v2rep = v2rep + 1
+                        }
+                        write_f64(v2_xsum, v2_rs_off + v2p * 900 + v2run * 150 + v2tau, v2sx)
+                        write_f64(v2_xeps_sum, v2_rs_off + v2p * 900 + v2run * 150 + v2tau, v2sxe)
+                        v2tau = v2tau + 1
+                    }
+                    v2run = v2run + 1
+                }
+                v2p = v2p + 1
+            }
+            v2s = v2s + 1
+        }
+
+        // T_A: target x_s and regressor mean of the other three x_s reps.
+        v2s = 0
+        var v2p: i64 = 0
+        while v2s < 5 {
+            let v2_s_off = v2s * p_n * 3600
+            let v2_rs_off = v2s * p_n * 900
+            idx = 0
+            while idx < p_n * 3600 {
+                write_f64(ysub, idx, read_f64(xs_buf, v2_s_off + idx))
+                idx = idx + 1
+            }
+            v2p = 0
+            while v2p < p_n {
+                let v2_dst = v2p * 1800
+                let v2_xoff = v2_s_off + v2p * 3600
+                let v2_roff = v2_rs_off + v2p * 900
+                var v2run: i64 = 0
+                while v2run < 3 {
+                    var v2rep: i64 = 0
+                    while v2rep < 4 {
+                        let v2tb = v2run * 600 + v2rep * 150
+                        var v2tau: i64 = 0
+                        while v2tau < 150 {
+                            let v2xa = read_f64(xs_buf, v2_xoff + v2tb + v2tau)
+                            let v2xb = read_f64(xs_buf, v2_xoff + 1800 + v2tb + v2tau)
+                            write_f64(reg_a, v2_dst + v2tb + v2tau,
+                                (read_f64(v2_xsum, v2_roff + v2run * 150 + v2tau) - v2xa) / 3.0)
+                            write_f64(reg_b, v2_dst + v2tb + v2tau,
+                                (read_f64(v2_xsum, v2_roff + (v2run + 3) * 150 + v2tau) - v2xb) / 3.0)
+                            v2tau = v2tau + 1
+                        }
+                        v2rep = v2rep + 1
+                    }
+                    v2run = v2run + 1
+                }
+                v2p = v2p + 1
+            }
+            crossfit_residualize_target(ysub, reg_a, reg_b, res_a, res_b, p_n)
+            let v2_f_off = v2s * m_edges
+            compute_fc_half(res_a, work_z, za_buf, p_n)
+            var v2ei: i64 = 0
+            while v2ei < m_edges {
+                write_f64(fc_a, v2_f_off + v2ei, read_f64(za_buf, v2ei))
+                v2ei = v2ei + 1
+            }
+            compute_fc_half(res_b, work_z, zb_buf, p_n)
+            v2ei = 0
+            while v2ei < m_edges {
+                write_f64(fc_b, v2_f_off + v2ei, read_f64(zb_buf, v2ei))
+                v2ei = v2ei + 1
+            }
+            v2s = v2s + 1
+        }
+        let _wb_ta = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_ta)
+
+        // T_B: target x_s + eps_s and the same leave-one-replicate-out mean.
+        v2s = 0
+        v2p = 0
+        while v2s < 5 {
+            let v2_s_off = v2s * p_n * 3600
+            let v2_rs_off = v2s * p_n * 900
+            v2p = 0
+            while v2p < p_n {
+                let v2_dst = v2p * 1800
+                let v2_target_dst = v2p * 3600
+                let v2_xoff = v2_s_off + v2p * 3600
+                let v2_eoff = v2p * 900
+                let v2_ioff = v2s * p_n * 900 + v2p * 900
+                let v2_roff = v2_rs_off + v2p * 900
+                var v2run: i64 = 0
+                while v2run < 3 {
+                    var v2rep: i64 = 0
+                    while v2rep < 4 {
+                        let v2tb = v2run * 600 + v2rep * 150
+                        var v2tau: i64 = 0
+                        while v2tau < 150 {
+                            let v2ta = v2_xoff + v2tb + v2tau
+                            let v2ea = v2_eoff + v2run * 150 + v2tau
+                            let v2ia = v2_ioff + v2run * 150 + v2tau
+                            let v2xa = read_f64(ys_buf, v2ta) - read_f64(e_buf, v2ea)
+                                           - cp.a_i * read_f64(is_buf, v2ia)
+                            let v2tbx = v2_xoff + 1800 + v2tb + v2tau
+                            let v2eb = v2_eoff + (v2run + 3) * 150 + v2tau
+                            let v2ib = v2_ioff + (v2run + 3) * 150 + v2tau
+                            let v2xb = read_f64(ys_buf, v2tbx) - read_f64(e_buf, v2eb)
+                                           - cp.a_i * read_f64(is_buf, v2ib)
+                            write_f64(v2_target, v2_target_dst + v2tb + v2tau, v2xa)
+                            write_f64(v2_target, v2_target_dst + 1800 + v2tb + v2tau, v2xb)
+                            write_f64(reg_a, v2_dst + v2tb + v2tau,
+                                (read_f64(v2_xeps_sum, v2_roff + v2run * 150 + v2tau) - v2xa) / 3.0)
+                            write_f64(reg_b, v2_dst + v2tb + v2tau,
+                                (read_f64(v2_xeps_sum, v2_roff + (v2run + 3) * 150 + v2tau) - v2xb) / 3.0)
+                            v2tau = v2tau + 1
+                        }
+                        v2rep = v2rep + 1
+                    }
+                    v2run = v2run + 1
+                }
+                v2p = v2p + 1
+            }
+            crossfit_residualize_target(v2_target, reg_a, reg_b, res_a, res_b, p_n)
+            let v2_f_off = v2s * m_edges
+            compute_fc_half(res_a, work_z, za_buf, p_n)
+            var v2ei: i64 = 0
+            while v2ei < m_edges {
+                write_f64(fc_a, v2_f_off + v2ei, read_f64(za_buf, v2ei))
+                v2ei = v2ei + 1
+            }
+            compute_fc_half(res_b, work_z, zb_buf, p_n)
+            v2ei = 0
+            while v2ei < m_edges {
+                write_f64(fc_b, v2_f_off + v2ei, read_f64(zb_buf, v2ei))
+                v2ei = v2ei + 1
+            }
+            v2s = v2s + 1
+        }
+        let _wb_tb = evaluate_fc_pair(fc_a, fc_b, m_edges, net_edges, net_offsets, za_buf, zb_buf, r_tb)
+    }
+
     // =========================================================================
-    // Emit TSV Row (74 columns, 15 significant digits)
+    // Emit TSV Row (74 v1 columns; v2 appends T_A and T_B)
     // =========================================================================
     print(cp.cell_id)
     print("\t")
@@ -1699,6 +1935,12 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
         print_f64_sci(read_f64(r_null, k), 15)
         k = k + 1
     }
+    if v2_mode != 0 {
+        print("\t")
+        print_f64_sci(read_f64(r_ta, 0), 15)
+        print("\t")
+        print_f64_sci(read_f64(r_tb, 0), 15)
+    }
     println("")
 
     // Free all remaining heap allocations
@@ -1723,12 +1965,20 @@ fn run_replicate(cp: CellParams, rep_id: i64) with Alloc, Mut, Div, Panic, IO {
     heap_free(r_el_raw)
     heap_free(r_eo_raw)
     heap_free(r_null_raw)
+    heap_free(r_ta_raw)
+    heap_free(r_tb_raw)
     heap_free(ysub_raw)
     heap_free(rsum_raw)
     heap_free(gsum_raw)
+    heap_free(e_raw)
+    heap_free(xs_raw)
+    heap_free(is_raw)
+    heap_free(v2_xsum_raw)
+    heap_free(v2_xeps_sum_raw)
+    heap_free(v2_target_raw)
 }
 
-fn print_header() with IO, Mut, Div {
+fn print_header(v2_mode: i64) with IO, Mut, Div {
     print("cell_id\trep_id\tP\tr\ta_i\tR\trho\t")
     print("I_truth_intr\tI_truth_idio\tI_E0\tI_ET\tI_EL\tI_EO\tI_N\t")
     print("D_EL\tO_EL\tv_tot\tv_e\tv_rep\tv_i\tv_w\teta_w\teta_i\tq_leak\trho_1")
@@ -1748,6 +1998,9 @@ fn print_header() with IO, Mut, Div {
         }
         m = m + 1
     }
+    if v2_mode != 0 {
+        print("\tI_truth_EO_x\tI_truth_EO_xeps")
+    }
     println("")
 }
 
@@ -1757,6 +2010,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
     var rep_start: i64 = 0
     var rep_end: i64 = 200
     var no_header: i64 = 0
+    var v2_mode: i64 = 0
 
     let argc = arg_count()
     var ai: i64 = 0
@@ -1764,6 +2018,9 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
         let key = get_arg(ai)
         if arg_eq(key, "--no-header") {
             no_header = 1
+            ai = ai + 1
+        } else if arg_eq(key, "--v2") {
+            v2_mode = 1
             ai = ai + 1
         } else if ai + 1 < argc {
             let val = get_arg(ai + 1)
@@ -1803,7 +2060,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
     }
 
     if no_header == 0 {
-        print_header()
+        print_header(v2_mode)
     }
 
     var cid = cell_start
@@ -1811,7 +2068,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
         let cp = get_cell_params(cid)
         var rid = rep_start
         while rid < rep_end {
-            run_replicate(cp, rid)
+            run_replicate(cp, rid, v2_mode)
             rid = rid + 1
         }
         cid = cid + 1

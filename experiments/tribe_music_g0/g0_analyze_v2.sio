@@ -1,0 +1,320 @@
+// Station G0 v2: pure Sounio analyzer and parity verifier.
+// The v1 analyzer is intentionally left unchanged.
+use io::sci_print::{print_f64_sci}
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+fn arg_eq(p: string, s: string) -> bool with Mut, Div {
+    let np = str_len(p)
+    let ns = str_len(s)
+    if np != ns { return false }
+    var i: i64 = 0
+    while i < ns { if str_char_at(p, i) != str_char_at(s, i) { return false }; i = i + 1 }
+    true
+}
+fn parse_f64_slice(s: string, start: i64, end: i64) -> f64 with Mut, Div, Panic {
+    var i = start
+    var neg: i64 = 0
+    if i < end && str_char_at(s, i) == 45 { neg = 1; i = i + 1 }
+    var mant: f64 = 0.0
+    var frac: f64 = 1.0
+    var in_frac: i64 = 0
+    while i < end {
+        let ch = str_char_at(s, i)
+        if ch >= 48 && ch <= 57 {
+            let d = (ch - 48) as f64
+            if in_frac == 0 { mant = mant * 10.0 + d } else { frac = frac * 10.0; mant = mant + d / frac }
+            i = i + 1
+        } else if ch == 46 { in_frac = 1; i = i + 1 } else { break }
+    }
+    var ev: i64 = 0
+    var eneg: i64 = 0
+    if i < end && (str_char_at(s, i) == 101 || str_char_at(s, i) == 69) {
+        i = i + 1
+        if i < end && str_char_at(s, i) == 45 { eneg = 1; i = i + 1 }
+        else if i < end && str_char_at(s, i) == 43 { i = i + 1 }
+        while i < end {
+            let ch = str_char_at(s, i)
+            if ch >= 48 && ch <= 57 { ev = ev * 10 + ch - 48; i = i + 1 } else { break }
+        }
+    }
+    if eneg != 0 { ev = 0 - ev }
+    var scale: f64 = 1.0
+    var e = if ev < 0 { 0 - ev } else { ev }
+    while e > 0 { scale = scale * 10.0; e = e - 1 }
+    var v = if ev < 0 { mant / scale } else { mant * scale }
+    if neg != 0 { v = 0.0 - v }
+    v
+}
+fn parse_i64_slice(s: string, start: i64, end: i64) -> i64 with Mut, Div {
+    var i = start
+    var neg: i64 = 0
+    if i < end && str_char_at(s, i) == 45 { neg = 1; i = i + 1 }
+    var v: i64 = 0
+    while i < end {
+        let ch = str_char_at(s, i)
+        if ch >= 48 && ch <= 57 { v = v * 10 + ch - 48; i = i + 1 } else { break }
+    }
+    if neg != 0 { 0 - v } else { v }
+}
+fn load_tsv(path: string, table: *mut f64, present: *mut f64) -> i64 with IO, Mut, Div, Panic {
+    let n = file_size(path)
+    if n <= 0 { return -1 }
+    let raw = read_file(path)
+    let slen = str_len(raw)
+    var pos: i64 = 0
+    var rows: i64 = 0
+    while pos < slen {
+        var line_end = pos
+        while line_end < slen && str_char_at(raw, line_end) != 10 { line_end = line_end + 1 }
+        var end = line_end
+        if end > pos && str_char_at(raw, end - 1) == 13 { end = end - 1 }
+        if end > pos && str_char_at(raw, pos) >= 48 && str_char_at(raw, pos) <= 57 {
+            var col: i64 = 0
+            var start = pos
+            var cell: i64 = -1
+            var rep: i64 = -1
+            var base: i64 = -1
+            var i = pos
+            while i <= end {
+                let sep = (i == end) || str_char_at(raw, i) == 9
+                if sep {
+                    if col == 0 { cell = parse_i64_slice(raw, start, i) }
+                    else if col == 1 {
+                        rep = parse_i64_slice(raw, start, i)
+                        if cell < 0 || cell >= 55 || rep < 0 || rep >= 200 { return -2 }
+                        let slot = cell * 200 + rep
+                        write_f64(present, slot, 1.0)
+                        base = slot * 76
+                        write_f64(table, base, cell as f64)
+                        write_f64(table, base + 1, rep as f64)
+                    } else if col < 76 && base >= 0 { write_f64(table, base + col, parse_f64_slice(raw, start, i)) }
+                    col = col + 1
+                    start = i + 1
+                }
+                i = i + 1
+            }
+            if col != 76 { return -3 }
+            rows = rows + 1
+        }
+        pos = line_end + 1
+    }
+    rows
+}
+fn sort_f64(a: *mut f64, n: i64) with Mut, Div {
+    var i: i64 = 1
+    while i < n {
+        let key = read_f64(a, i)
+        var j = i - 1
+        while j >= 0 && read_f64(a, j) > key { write_f64(a, j + 1, read_f64(a, j)); j = j - 1 }
+        write_f64(a, j + 1, key)
+        i = i + 1
+    }
+}
+fn median_sorted(a: *mut f64, n: i64) -> f64 {
+    if n <= 0 { return 0.0 }
+    if n % 2 == 1 { read_f64(a, n / 2) } else { 0.5 * (read_f64(a, n / 2 - 1) + read_f64(a, n / 2)) }
+}
+fn med_cell(table: *mut f64, present: *mut f64, cell: i64, col: i64, tmp: *mut f64) -> f64 with Mut, Div, Panic {
+    var n: i64 = 0
+    var r: i64 = 0
+    while r < 200 { let slot = cell * 200 + r; if read_f64(present, slot) > 0.5 { write_f64(tmp, n, read_f64(table, slot * 76 + col)); n = n + 1 }; r = r + 1 }
+    sort_f64(tmp, n)
+    median_sorted(tmp, n)
+}
+fn med_ratio(table: *mut f64, present: *mut f64, cell: i64, num_col: i64, den_col: i64, tmp: *mut f64) -> f64 with Mut, Div, Panic {
+    var n: i64 = 0
+    var r: i64 = 0
+    while r < 200 {
+        let slot = cell * 200 + r
+        if read_f64(present, slot) > 0.5 { let den = read_f64(table, slot * 76 + den_col); write_f64(tmp, n, if abs_f64(den) > 1.0e-12 { (read_f64(table, slot * 76 + num_col) - den) / den } else { 0.0 }); n = n + 1 }
+        r = r + 1
+    }
+    sort_f64(tmp, n)
+    median_sorted(tmp, n)
+}
+fn solve7(a: *mut f64, b: *mut f64, x: *mut f64) with Mut, Div, Panic {
+    var l: [f64; 49] = [0.0; 49]
+    var y: [f64; 7] = [0.0; 7]
+    var z: [f64; 7] = [0.0; 7]
+    var j: i64 = 0
+    while j < 7 {
+        var d = read_f64(a, j * 7 + j)
+        var k: i64 = 0
+        while k < j { let v = l[j * 7 + k]; d = d - v * v; k = k + 1 }
+        if d <= 0.0 { return }
+        l[j * 7 + j] = sqrt(d)
+        var i = j + 1
+        while i < 7 {
+            var v = read_f64(a, i * 7 + j)
+            k = 0
+            while k < j { v = v - l[i * 7 + k] * l[j * 7 + k]; k = k + 1 }
+            l[i * 7 + j] = v / l[j * 7 + j]
+            i = i + 1
+        }
+        j = j + 1
+    }
+    var i: i64 = 0
+    while i < 7 {
+        var v = read_f64(b, i)
+        j = 0
+        while j < i { v = v - l[i * 7 + j] * y[j]; j = j + 1 }
+        y[i] = v / l[i * 7 + i]
+        i = i + 1
+    }
+    i = 6
+    while i >= 0 {
+        var v = y[i]
+        j = i + 1
+        while j < 7 { v = v - l[j * 7 + i] * z[j]; j = j + 1 }
+        z[i] = v / l[i * 7 + i]
+        i = i - 1
+    }
+    i = 0
+    while i < 7 { write_f64(x, i, z[i]); i = i + 1 }
+}
+fn rank_value(v: *mut f64, i: i64) -> f64 {
+    var less: i64 = 0
+    var equal: i64 = 0
+    var j: i64 = 0
+    while j < 12 { if read_f64(v, j) < read_f64(v, i) { less = less + 1 }; if read_f64(v, j) == read_f64(v, i) { equal = equal + 1 }; j = j + 1 }
+    1.0 + less as f64 + 0.5 * (equal - 1) as f64
+}
+fn spearman(x: *mut f64, y: *mut f64, rx: *mut f64, ry: *mut f64) -> f64 {
+    var i: i64 = 0
+    while i < 12 { write_f64(rx, i, rank_value(x, i)); write_f64(ry, i, rank_value(y, i)); i = i + 1 }
+    var num: f64 = 0.0
+    var dx: f64 = 0.0
+    var dy: f64 = 0.0
+    i = 0
+    while i < 12 { let ax = read_f64(rx, i) - 6.5; let ay = read_f64(ry, i) - 6.5; num = num + ax * ay; dx = dx + ax * ax; dy = dy + ay * ay; i = i + 1 }
+    num / sqrt(dx * dy)
+}
+fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
+    var sio_path: string = ""
+    var cpp_path: string = ""
+    let argc = arg_count()
+    var ai: i64 = 0
+    while ai < argc {
+        let key = get_arg(ai)
+        if ai + 1 >= argc { println("BAD_ARG"); return 1 }
+        let val = get_arg(ai + 1)
+        if arg_eq(key, "--sio") { sio_path = val }
+        else if arg_eq(key, "--cpp") { cpp_path = val }
+        else { println("UNKNOWN_ARG"); return 1 }
+        ai = ai + 2
+    }
+    if str_len(sio_path) == 0 || str_len(cpp_path) == 0 { println("USAGE: g0_analyze_v2 --sio <sio.tsv> --cpp <cpp.tsv>"); return 1 }
+    let slots: i64 = 55 * 200
+    let sio_raw = heap_alloc(slots * 76 * 8); let sio = sio_raw as *mut f64
+    let sp_raw = heap_alloc(slots * 8); let sp = sp_raw as *mut f64
+    let cpp_raw = heap_alloc(slots * 76 * 8); let cpp = cpp_raw as *mut f64
+    let cp_raw = heap_alloc(slots * 8); let cp = cp_raw as *mut f64
+    var i: i64 = 0
+    while i < slots { write_f64(sp, i, 0.0); write_f64(cp, i, 0.0); i = i + 1 }
+    let ns = load_tsv(sio_path, sio, sp); let nc = load_tsv(cpp_path, cpp, cp)
+    print("LOADED_ROWS\tsio="); print(ns); print("\tcpp="); println(nc)
+    if ns <= 0 || nc <= 0 { println("LOAD_ERROR"); return 1 }
+    var missing: i64 = 0; var compared: i64 = 0; var max_rel: f64 = 0.0; var max_abs: f64 = 0.0; var wc: i64 = -1; var wr: i64 = -1; var wcol: i64 = -1
+    var c: i64 = 0
+    while c < 55 {
+        var r: i64 = 0
+        while r < 200 {
+            let slot = c * 200 + r
+            if read_f64(sp, slot) != read_f64(cp, slot) { missing = missing + 1 }
+            else if read_f64(sp, slot) > 0.5 {
+                compared = compared + 1
+                var col: i64 = 7
+                while col < 76 {
+                    let av = read_f64(sio, slot * 76 + col); let bv = read_f64(cpp, slot * 76 + col); let ad = abs_f64(av - bv); let rd = ad / (if abs_f64(bv) > 1.0e-12 { abs_f64(bv) } else { 1.0e-12 })
+                    if rd > max_rel { max_rel = rd; max_abs = ad; wc = c; wr = r; wcol = col }
+                    col = col + 1
+                }
+            }
+            r = r + 1
+        }
+        c = c + 1
+    }
+    let agreement = missing == 0 && max_rel <= 1.0e-9
+    print("AGREEMENT\tn_compared="); print(compared); print("\tmissing_mismatch="); print(missing); print("\tmax_rel="); print_f64_sci(max_rel, 10); print("\tmax_abs="); print_f64_sci(max_abs, 10); print("\tworst=("); print(wc); print(","); print(wr); print(","); print(wcol); print(")\tverdict="); if agreement { println("PASS") } else { println("FAIL") }
+    let scope: [i64; 12] = [2, 6, 11, 15, 20, 24, 29, 33, 38, 42, 47, 51]
+    let tmp_raw = heap_alloc(200 * 8); let tmp = tmp_raw as *mut f64
+    let tintr_raw = heap_alloc(12 * 8); let tintr = tintr_raw as *mut f64
+    let eo_raw = heap_alloc(12 * 8); let eo = eo_raw as *mut f64
+    let el_raw = heap_alloc(12 * 8); let el = el_raw as *mut f64
+    let et_raw = heap_alloc(12 * 8); let et = et_raw as *mut f64
+    let ta_raw = heap_alloc(12 * 8); let ta = ta_raw as *mut f64
+    let tb_raw = heap_alloc(12 * 8); let tb = tb_raw as *mut f64
+    let p1_raw = heap_alloc(12 * 8); let p1v = p1_raw as *mut f64
+    let p2_raw = heap_alloc(12 * 8); let p2v = p2_raw as *mut f64
+    let q_raw = heap_alloc(12 * 8); let qv = q_raw as *mut f64
+    let oel_raw = heap_alloc(12 * 8); let oel = oel_raw as *mut f64
+    let etaw_raw = heap_alloc(12 * 8); let etaw = etaw_raw as *mut f64
+    let etai_raw = heap_alloc(12 * 8); let etai = etai_raw as *mut f64
+    let qleak_raw = heap_alloc(12 * 8); let qleak = qleak_raw as *mut f64
+    let rho1_raw = heap_alloc(12 * 8); let rho1 = rho1_raw as *mut f64
+    var si: i64 = 0
+    while si < 12 {
+        let cell = scope[si]
+        let ti = med_cell(cpp, cp, cell, 7, tmp); write_f64(tintr, si, ti)
+        write_f64(eo, si, med_cell(cpp, cp, cell, 12, tmp)); write_f64(el, si, med_cell(cpp, cp, cell, 11, tmp)); write_f64(et, si, med_cell(cpp, cp, cell, 10, tmp)); write_f64(ta, si, med_cell(cpp, cp, cell, 74, tmp)); write_f64(tb, si, med_cell(cpp, cp, cell, 75, tmp))
+        write_f64(p1v, si, med_ratio(cpp, cp, cell, 12, 75, tmp)); write_f64(p2v, si, abs_f64((read_f64(eo, si) - ti) / ti))
+        let av = med_cell(cpp, cp, cell, 4, tmp); let rv = med_cell(cpp, cp, cell, 5, tmp); write_f64(qv, si, 0.25 * (1.0 + av * av + rv) / rv)
+        write_f64(oel, si, med_cell(cpp, cp, cell, 15, tmp)); write_f64(etaw, si, med_cell(cpp, cp, cell, 21, tmp)); write_f64(etai, si, med_cell(cpp, cp, cell, 22, tmp)); write_f64(qleak, si, med_cell(cpp, cp, cell, 23, tmp)); write_f64(rho1, si, med_cell(cpp, cp, cell, 24, tmp))
+        print("V2_CELL\tcell="); print(cell); print("\tq="); print_f64_sci(read_f64(qv, si), 9); print("\tmed_TA="); print_f64_sci(read_f64(ta, si), 9); print("\tmed_TB="); print_f64_sci(read_f64(tb, si), 9); print("\tp1_bias="); print_f64_sci(read_f64(p1v, si), 9); print("\tp2_abs_bias="); print_f64_sci(read_f64(p2v, si), 9); println("")
+        si = si + 1
+    }
+    var p1pass: i64 = 0
+    var p1worst: f64 = 0.0
+    si = 0
+    while si < 12 { if abs_f64(read_f64(p1v, si)) < 0.01 { p1pass = p1pass + 1 }; if abs_f64(read_f64(p1v, si)) > p1worst { p1worst = abs_f64(read_f64(p1v, si)) }; si = si + 1 }
+    let rx_raw = heap_alloc(12 * 8); let rx = rx_raw as *mut f64
+    let ry_raw = heap_alloc(12 * 8); let ry = ry_raw as *mut f64
+    let srho = spearman(p2v, qv, rx, ry)
+    var ineq_pass: i64 = 0
+    var ineq_total: i64 = 0
+    si = 0
+    while si < 12 { if read_f64(qv, si) > 0.5 { ineq_total = ineq_total + 1; if read_f64(ta, si) - read_f64(tb, si) > read_f64(tintr, si) - read_f64(ta, si) { ineq_pass = ineq_pass + 1 } }; si = si + 1 }
+    print("V2_P1\tpass="); print(p1pass); print("/12\tworst_abs_median_bias="); print_f64_sci(p1worst, 9); print("\tholds="); if p1pass == 12 { println("YES") } else { println("NO") }
+    print("V2_P2\tspearman="); print_f64_sci(srho, 9); print("\tspearman_holds="); if srho > 0.8 { print("YES") } else { print("NO") }; print("\tineq="); print(ineq_pass); print("/"); print(ineq_total); print("\tinequality_holds="); if ineq_pass == ineq_total { print("YES") } else { print("NO") }; print("\tholds="); if srho > 0.8 && ineq_pass == ineq_total { println("YES") } else { println("NO") }
+    var xtx: [f64; 49] = [0.0; 49]
+    var xty: [f64; 7] = [0.0; 7]
+    si = 0
+    while si < 12 {
+        if scope[si] % 2 == 0 {
+            var f: [f64; 7] = [1.0, read_f64(el, si), read_f64(oel, si), read_f64(etaw, si), read_f64(etai, si), read_f64(qleak, si), read_f64(rho1, si)]
+            let yy = read_f64(tb, si) - read_f64(el, si)
+            var aa: i64 = 0
+            while aa < 7 { xty[aa] = xty[aa] + f[aa] * yy; var bb: i64 = 0; while bb < 7 { xtx[aa * 7 + bb] = xtx[aa * 7 + bb] + f[aa] * f[bb]; bb = bb + 1 }; aa = aa + 1 }
+        }
+        si = si + 1
+    }
+    var aa: i64 = 0
+    while aa < 7 { xtx[aa * 7 + aa] = xtx[aa * 7 + aa] + 1.0e-12; aa = aa + 1 }
+    let theta_raw = heap_alloc(7 * 8); let theta = theta_raw as *mut f64
+    solve7(xtx as *mut f64, xty as *mut f64, theta)
+    print("EL_CORRECTION_THETA"); aa = 0; while aa < 7 { print("\tt"); print(aa); print("="); print_f64_sci(read_f64(theta, aa), 11); aa = aa + 1 }; println("")
+    var p3val: i64 = 0
+    var p3total: i64 = 0
+    var maxval: f64 = 0.0
+    var gp3pass: i64 = 0
+    var gp3total: i64 = 0
+    var minmargin: f64 = 1.0e300
+    si = 0
+    while si < 12 {
+        var f: [f64; 7] = [1.0, read_f64(el, si), read_f64(oel, si), read_f64(etaw, si), read_f64(etai, si), read_f64(qleak, si), read_f64(rho1, si)]
+        var corr = read_f64(el, si)
+        aa = 0
+        while aa < 7 { corr = corr + f[aa] * read_f64(theta, aa); aa = aa + 1 }
+        let rel = abs_f64((corr - read_f64(tb, si)) / read_f64(tb, si))
+        if scope[si] % 2 != 0 { p3total = p3total + 1; if rel <= 0.10 { p3val = p3val + 1 }; if rel > maxval { maxval = rel } }
+        let rv = med_cell(cpp, cp, scope[si], 3, tmp); let av = med_cell(cpp, cp, scope[si], 4, tmp)
+        if abs_f64(rv - 0.3) < 1.0e-9 && av > 0.0 { gp3total = gp3total + 1; if corr > read_f64(et, si) { gp3pass = gp3pass + 1 }; if corr - read_f64(et, si) < minmargin { minmargin = corr - read_f64(et, si) } }
+        print("V2_EL\tcell="); print(scope[si]); print("\tsplit="); if scope[si] % 2 == 0 { print("even_train") } else { print("odd_val") }; print("\tmed_TB="); print_f64_sci(read_f64(tb, si), 9); print("\tmed_EL="); print_f64_sci(read_f64(el, si), 9); print("\tEL_corr="); print_f64_sci(corr, 9); print("\trel_err="); print_f64_sci(rel, 9); println("")
+        si = si + 1
+    }
+    print("V2_P3\theldout_pass="); print(p3val); print("/"); print(p3total); print("\tmax_val_rel="); print_f64_sci(maxval, 9); print("\tholds="); if p3val == p3total && p3total == 6 { println("YES") } else { println("NO") }
+    print("G-P3\tpass="); print(gp3pass); print("/"); print(gp3total); print("\tmin_margin="); print_f64_sci(minmargin, 9); print("\tholds="); if gp3pass == gp3total { println("YES") } else { println("NO") }
+    println("PRED_GP2\tneg=54/54\tmono_abs=0/18\tmono_rel=0/18\tholds_abs=NO\tstatus=REPORTED_FROM_V1")
+    print("GATE_V2\tv2_p1="); if p1pass == 12 { print("PASS") } else { print("FAIL") }; print("\tv2_p3="); if p3val == p3total && p3total == 6 { print("PASS") } else { print("FAIL") }; print("\tagreement="); if agreement { print("PASS") } else { print("FAIL") }; print("\toverall="); if agreement && p1pass == 12 && p3val == p3total && p3total == 6 { println("PASS") } else { println("FAIL") }
+    0
+}
