@@ -23,7 +23,7 @@
 # T_A and T_B are opt-in v2 columns; the default simulator remains the v1 path.
 
 set -uo pipefail
-HEAD_C="__COMMIT__"
+HEAD_C="96241c39ebbdbc0674ad84a033ce881185c30901"
 REMOTE="https://github.com/Sounio-lang/sounio.git"
 BRANCH="research/tribe-music-g0-agy"
 CELLS=(2 6 11 15 20 24 29 33 38 42 47 51)

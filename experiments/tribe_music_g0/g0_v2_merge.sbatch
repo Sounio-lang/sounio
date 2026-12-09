@@ -15,7 +15,7 @@
 # v1 anomaly, and gates only on V2-P1 and V2-P3 (plus twin agreement).
 
 set -uo pipefail
-HEAD_C="__COMMIT__"
+HEAD_C="96241c39ebbdbc0674ad84a033ce881185c30901"
 REMOTE="https://github.com/Sounio-lang/sounio.git"
 BRANCH="research/tribe-music-g0-agy"
 CELLS=(2 6 11 15 20 24 29 33 38 42 47 51)
