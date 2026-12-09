@@ -1,3 +1,11 @@
+<!-- docs:meta
+topic_id: repo.docs.superpowers.plans.2026-12-09-n26-factor-model
+authority: repo_only
+audience: users
+last_validated: 2026-12-09
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.superpowers.plans.2026-12-09-n26-factor-model
+-->
+
 # N-26 Factor Model Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.

@@ -1,8 +1,11 @@
 <!-- docs:meta
+topic_id: repo.docs.n26-factor-model
+authority: repo_only
+audience: users
 title: N-26 exact correlation factor model
 status: proposed
-audience: formal-methods
 last_validated: 2026-12-09
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.n26-factor-model
 ---
 
 # N-26 exact correlation factor model
