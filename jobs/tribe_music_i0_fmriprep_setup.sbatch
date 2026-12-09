@@ -92,6 +92,9 @@ mkdir -p "$TOOLS/usr/etc"
 if [[ ! -e "$TOOLS/usr/etc/apptainer" ]]; then
   ln -s "$TOOLS/etc/apptainer" "$TOOLS/usr/etc/apptainer"
 fi
+if [[ ! -e "$TOOLS/usr/var" ]]; then
+  ln -s "$TOOLS/var" "$TOOLS/usr/var"
+fi
 "$PATCHELF" --set-rpath "$LIBSUBID_DIR" "$STARTER"
 
 export APPTAINER_CONFDIR="$TOOLS/etc/apptainer"
