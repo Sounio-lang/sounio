@@ -1,44 +1,103 @@
 /-
-  SCCore.lean — ADR-032 step 1: the Lean fragment of Sounio Core (SC).
+  SCCore.lean — ADR-032 step 1: the Lean fragment of Sounio Core (SC), with
+  Amendment A1 (declared Knightian identity, release of E230 by proved
+  cancellation).
 
   Scope of this fragment (docs/compiler/SC_GRAMMAR_AND_TYPING.md §5):
     literals, `let`, linear and bilinear arithmetic, Knowledge values whose
     aleatory (A) and Knightian (K) source sets are tracked separately, named
-    Knightian sources with declared bounds, named aleatory sources, pairs with
-    per-field projection, calls to earlier-defined functions instantiated per
-    call site, opaque calls (recursion / extern) summarised as `Unknown`, the
-    precise requirement `require` (no Knightian source) and the exact
+    Knightian sources with declared bounds AND a declared identity (quantity or
+    occurrence), named aleatory sources, pairs with per-field projection,
+    calls to earlier-defined functions instantiated per call site, opaque calls
+    (recursion / extern) summarised as `Unknown`, the precise requirement
+    `require` (no Knightian term that is not provably zero) and the exact
     requirement `requireExact` (no source at all).
 
-  Not in this fragment (stated, not hidden): Core Lint, semantic refinement
-  (theorem d), summaries as data (calls are typed by instantiating the body).
+  Amendment A1 (docs/decisions/adr-032-epistemic-typed-core.md):
+    * A1.4 — every Knightian source declares its identity: `Ident.quantity`
+      (one unknown shared by name) or `Ident.occurrence key` (one unknown per
+      observation). A declared join is modelled as an `author` key.
+    * A1.3 — a Knightian term whose coefficient is proved zero on the
+      same-identity normal form (`normF`) does not block `require`. Only
+      quantity and `io`-key sources release; `author` keys and fresh residues
+      never do. "Proved" is symbolic: it never consults a float.
+
+  What the model does NOT represent (stated, not hidden):
+    * E335 (a Knightian source with no `identity:`) and E337 (`occurrence`
+      given a key that is neither an `ObsKey` nor `author(...)`) are
+      UNREPRESENTABLE: `Expr.knight` always carries an `Ident`, and `Key` has
+      only the two constructors. They are checker/parser refusals before this
+      fragment starts.
+    * HYPOTHESIS (reader station, ADR-032 A1.6.4 / ADR-036 S2): in the model a
+      program may write an `io` key directly; in the language only the dataset
+      reader yields one. Equality of `io` keys (`Key.io d r = Key.io d' r'`) is
+      ASSUMED to be datum identity: same digest and same row, the same
+      observation. Nothing here proves that the reader guarantees it; it is the
+      reader's obligation.
+
+  Not in this fragment: Core Lint, semantic refinement (theorem d), summaries
+  as data (calls are typed by instantiating the body).
 
   Theorems:
     (a) `sc_sound` — a well-typed expression never gets stuck, and its value
-        has its type: each runtime term lies in the static set of its kind.
+        has its type: each runtime term lies in the static set of its kind, and
+        a static Knightian linear form `some l` equals the runtime form.
     (b) the same theorem, read for the refusals: a well-typed `require` never
         fails at run time as imprecise (E230 is sound), a well-typed
         `requireExact` never either, and a program whose named-bound table is
         consistent never meets two runtime terms of one named Knightian source
-        with different bounds (E314 is sound).
+        with different bounds (E314 is sound). `require_refused_iff` says when
+        the checker refuses, `author_never_releases` and
+        `no_invented_cancellation` that no false cancellation is invented.
     `proj_carries_field_set`: a projection's type is the field's type, not a
     join over the aggregate.
 
   No `sorry`, no `axiom`, no `native_decide`.
 -/
 
+set_option linter.unusedSimpArgs false
+set_option linter.unnecessarySimpa false
+
 namespace SCCore
 
 /-! ## 1. Sources, sets, types -/
 
-/-- A source. `named n` is a declared source; `fresh node path` is a residue
-    created by the bilinear node `node` under the call path `path` (innermost
-    call site first). Whether a source is aleatory or Knightian is carried by
-    the runtime term (`Term.kn`), not by the name. -/
+/-- An observation key. `io d r`: the row `r` of the dataset with digest `d`
+    (only the reader yields one in the language; see the header hypothesis).
+    `author l`: an author-declared key; a declared join is modelled as an
+    author key. -/
+inductive Key where
+  | io (digest row : Nat)
+  | author (label : Nat)
+  deriving DecidableEq, Repr
+
+/-- A source. `quantity n`: one unknown quantity named `n`. `occurrence n k`:
+    one unknown per observation, named `n` (the bounds are shared by name),
+    identified by the key `k`. `fresh node path`: a residue created by the
+    bilinear node `node` under the call path `path` (innermost call site
+    first); it has no name and never releases. Whether a source is aleatory or
+    Knightian is carried by the runtime term (`Term.kn`), not by the name (a
+    named aleatory source is modelled as a `quantity` source). -/
 inductive Src where
-  | named (n : Nat)
+  | quantity (n : Nat)
+  | occurrence (n : Nat) (k : Key)
   | fresh (node : Nat) (path : List Nat)
   deriving DecidableEq, Repr
+
+/-- A1.4 "Release applies only to quantity names, bindings, and I/O ObsKeys":
+    a proved zero coefficient on such a source releases E230. `author` keys and
+    fresh residues never release. -/
+def Src.releasing : Src → Bool
+  | .quantity _ => true
+  | .occurrence _ (.io _ _) => true
+  | .occurrence _ (.author _) => false
+  | .fresh _ _ => false
+
+/-- The declared name of a source (E314 ranges over names), if it has one. -/
+def Src.name? : Src → Option Nat
+  | .quantity n => some n
+  | .occurrence n _ => some n
+  | .fresh _ _ => none
 
 /-- A static set: `known S` (every runtime source of that kind is in `S`) or
     `unknown`. -/
@@ -63,19 +122,36 @@ theorem inSet_join_l {a b : SSet} {s : Src} (h : inSet a s) : inSet (a.join b) s
 theorem inSet_join_r {a b : SSet} {s : Src} (h : inSet b s) : inSet (a.join b) s := by
   cases a <;> cases b <;> simp_all [SSet.join, inSet]
 
+/-- The static Knightian linear form: `some l` mirrors, in order, the list of
+    `(source, coefficient)` pairs of the Knightian terms of every value of the
+    type; `none` means it is not tracked. -/
+abbrev LinF := List (Src × Int)
+
 inductive Ty where
   | num
-  /-- Knowledge with an aleatory set `a` and a Knightian set `k`. -/
-  | kn (a k : SSet)
+  /-- Knowledge with an aleatory set `a`, a Knightian set `k` and the static
+      Knightian linear form `f`. -/
+  | kn (a k : SSet) (f : Option LinF)
   | pair (t u : Ty)
   deriving DecidableEq, Repr
 
 /-! ## 2. Expressions -/
 
+/-- The declared identity of a Knightian source (A1.4). -/
+inductive Ident where
+  | quantity
+  | occurrence (k : Key)
+  deriving DecidableEq, Repr
+
+/-- The source a declared Knightian name denotes. -/
+def Ident.src (n : Nat) : Ident → Src
+  | .quantity => .quantity n
+  | .occurrence k => .occurrence n k
+
 inductive Expr where
   | lit (v : Int)
-  /-- A named Knightian source with declared bounds. -/
-  | knight (n : Nat) (lo hi : Int)
+  /-- A named Knightian source with declared bounds and declared identity. -/
+  | knight (n : Nat) (lo hi : Int) (id : Ident)
   /-- A named aleatory source with standard uncertainty `sd`. -/
   | gauss (n : Nat) (sd : Int)
   | var (x : Nat)
@@ -91,7 +167,8 @@ inductive Expr where
   | call (site f : Nat) (a : Expr)
   /-- Call whose body is not analysed (recursion, extern): summary `Unknown`. -/
   | opq (f : Nat) (a : Expr)
-  /-- Precise requirement: the value must carry no Knightian source. -/
+  /-- Precise requirement: the value must carry no Knightian term that is not
+      provably zero. -/
   | require (a : Expr)
   /-- Exact requirement: the value must carry no source at all. -/
   | requireExact (a : Expr)
@@ -100,7 +177,7 @@ inductive Expr where
 /-- The named Knightian declarations occurring in an expression. -/
 def knights : Expr → List (Nat × Int × Int)
   | .lit _ => []
-  | .knight n lo hi => [(n, lo, hi)]
+  | .knight n lo hi _ => [(n, lo, hi)]
   | .gauss _ _ => []
   | .var _ => []
   | .let_ _ e b => knights e ++ knights b
@@ -140,16 +217,46 @@ inductive Err where
   | conflict
   deriving DecidableEq, Repr
 
-/-- Two Knightian terms of one named source with different bounds. -/
+/-- Two Knightian terms with one declared name (a quantity or an occurrence
+    alike, E314) and different bounds. -/
 def clash (t u : Term) : Bool :=
-  match t.src, u.src with
-  | .named n, .named m => t.kn && u.kn && n == m && (t.lo != u.lo || t.hi != u.hi)
+  match t.src.name?, u.src.name? with
+  | some n, some m => t.kn && u.kn && n == m && (t.lo != u.lo || t.hi != u.hi)
   | _, _ => false
 
 def conflict (ts : List Term) : Bool :=
   ts.any (fun t => ts.any (fun u => clash t u))
 
 def Term.scale (k : Int) (t : Term) : Term := { t with c := k * t.c }
+
+/-! ### The Knightian form, its normal form, and liveness (A1.3) -/
+
+/-- The Knightian linear form of a term list: source and coefficient of every
+    Knightian term, in order. -/
+def knForm (ts : List Term) : LinF :=
+  (ts.filter (fun t => t.kn)).map (fun t => (t.src, t.c))
+
+/-- Sum of the coefficients of the entries whose source is `s`. -/
+def coeffOf (s : Src) : LinF → Int
+  | [] => 0
+  | e :: r => (if e.1 = s then e.2 else 0) + coeffOf s r
+
+/-- Add an entry to an association list, summing into an equal source. -/
+def insertR (e : Src × Int) : LinF → LinF
+  | [] => [e]
+  | e' :: r => if e'.1 = e.1 then (e'.1, e'.2 + e.2) :: r else e' :: insertR e r
+
+/-- Normal form. Releasing entries with equal source merge, summing the
+    coefficients, and a merged sum of 0 is dropped (`Zc`). Non-releasing
+    entries are kept as they are, in order, never merged and never dropped
+    (their identity is not proved, so no cancellation is proved). -/
+def normF (l : LinF) : LinF :=
+  ((l.filter (fun e => e.1.releasing)).foldl (fun acc e => insertR e acc) []).filter
+      (fun e => e.2 != 0)
+    ++ l.filter (fun e => !e.1.releasing)
+
+/-- A form is live when its normal form has a coefficient that is not 0. -/
+def live (l : LinF) : Bool := (normF l).any (fun e => e.2 != 0)
 
 def absI (x : Int) : Int := if x < 0 then -x else x
 
@@ -199,10 +306,11 @@ def eval (orc : Nat → Val → Val) (fns : List Expr) :
   | fuel + 1, ρ, p, e =>
     match e with
     | .lit v => .ok (.num v)
-    | .knight n lo hi =>
-        if lo ≤ hi then .ok (.kn 0 [{ src := .named n, lo := lo, hi := hi, c := 1, kn := true }])
+    | .knight n lo hi id =>
+        if lo ≤ hi then
+          .ok (.kn 0 [{ src := id.src n, lo := lo, hi := hi, c := 1, kn := true }])
         else .error .conflict
-    | .gauss n sd => .ok (.kn 0 [{ src := .named n, lo := -sd, hi := sd, c := 1, kn := false }])
+    | .gauss n sd => .ok (.kn 0 [{ src := .quantity n, lo := -sd, hi := sd, c := 1, kn := false }])
     | .var x =>
         match lookupE x ρ with
         | some v => .ok v
@@ -263,7 +371,7 @@ def eval (orc : Nat → Val → Val) (fns : List Expr) :
         match eval orc fns fuel ρ p a with
         | .error er => .error er
         | .ok (.num v) => .ok (.num v)
-        | .ok (.kn c ts) => if ts.any (·.kn) then .error .imprecise else .ok (.num c)
+        | .ok (.kn c ts) => if live (knForm ts) then .error .imprecise else .ok (.num c)
         | .ok (.pair _ _) => .error .stuck
     | .requireExact a =>
         match eval orc fns fuel ρ p a with
@@ -274,16 +382,36 @@ def eval (orc : Nat → Val → Val) (fns : List Expr) :
 
 /-! ## 4. Static typing (the checker's view, instantiated per call path) -/
 
-def tyAdd : Ty → Ty → Option Ty
-  | .num, .num => some .num
-  | .num, .kn a k => some (.kn a k)
-  | .kn a k, .num => some (.kn a k)
-  | .kn a k, .kn a' k' => some (.kn (a.join a') (k.join k'))
+/-- Concatenation of static forms: unknown if either is. -/
+def appF : Option LinF → Option LinF → Option LinF
+  | some a, some b => some (a ++ b)
   | _, _ => none
 
-def tyScale : Ty → Option Ty
+/-- Scaling a static form: the coefficients are multiplied. -/
+def scaleF (k : Int) (l : LinF) : LinF := l.map (fun e => (e.1, k * e.2))
+
+/-- Residue of a product with a number: exact only when the Knightian side is
+    statically term-free. -/
+def nilF : Option LinF → Option LinF
+  | some [] => some []
+  | _ => none
+
+/-- Residue of a product of two Knowledge values: exact only when both sides
+    are statically free of Knightian terms. -/
+def nil2 : Option LinF → Option LinF → Option LinF
+  | some [], some [] => some []
+  | _, _ => none
+
+def tyAdd : Ty → Ty → Option Ty
+  | .num, .num => some .num
+  | .num, .kn a k f => some (.kn a k f)
+  | .kn a k f, .num => some (.kn a k f)
+  | .kn a k f, .kn a' k' f' => some (.kn (a.join a') (k.join k') (appF f f'))
+  | _, _ => none
+
+def tyScale (c : Int) : Ty → Option Ty
   | .num => some .num
-  | .kn a k => some (.kn a k)
+  | .kn a k f => some (.kn a k (f.map (scaleF c)))
   | .pair _ _ => none
 
 /-- Source-driven residue (2026-12-04). The residue of a bilinear node enters
@@ -293,19 +421,27 @@ def tyScale : Ty → Option Ty
     which case no Knightian term can reach the product and the residue is
     aleatory. The rule depends only on which sources reach the operands, never
     on the type's shape, so one source summary serves every instantiation of a
-    generic (ADR-033 decision 10). -/
+    generic (ADR-033 decision 10). The static Knightian form of a product is
+    `some []` only when every Knightian side has a statically empty form;
+    otherwise it is not tracked. -/
 def tyMul (node : Nat) (p : List Nat) : Ty → Ty → Option Ty
   | .num, .num => some .num
-  | .num, .kn a k => some (.kn a k)
-  | .kn a k, .num => some (.kn a k)
-  | .kn a k, .kn a' k' =>
+  | .num, .kn a k f => some (.kn a k (nilF f))
+  | .kn a k f, .num => some (.kn a k (nilF f))
+  | .kn a k f, .kn a' k' f' =>
       if a = .known [] ∧ a' = .known [] ∧ k = .known [] ∧ k' = .known [] then
-        some (.kn (.known []) (.known []))
+        some (.kn (.known []) (.known []) (some []))
       else
       let fr : SSet := .known [.fresh node p]
       some (.kn ((a.join a').join fr)
-        (if k = .known [] ∧ k' = .known [] then k.join k' else (k.join k').join fr))
+        (if k = .known [] ∧ k' = .known [] then k.join k' else (k.join k').join fr)
+        (nil2 f f'))
   | _, _ => none
+
+/-- The checker's `require` test: the Knightian set is empty, or the static
+    form is tracked and not live. -/
+def reqOK (k : SSet) (f : Option LinF) : Bool :=
+  decide (k = .known []) || (match f with | some l => !live l | none => false)
 
 def typeOf (fns : List Expr) :
     Nat → List (Nat × Ty) → List Nat → Expr → Option Ty
@@ -313,21 +449,30 @@ def typeOf (fns : List Expr) :
   | fuel + 1, Γ, p, e =>
     match e with
     | .lit _ => some .num
-    | .knight n lo hi =>
-        if lo ≤ hi then some (.kn (.known []) (.known [.named n])) else none
-    | .gauss n _ => some (.kn (.known [.named n]) (.known []))
+    | .knight n lo hi id =>
+        if lo ≤ hi then
+          some (.kn (.known []) (.known [id.src n]) (some [(id.src n, 1)]))
+        else none
+    | .gauss n _ => some (.kn (.known [.quantity n]) (.known []) (some []))
     | .var x => lookupE x Γ
     | .let_ x e1 b =>
         match typeOf fns fuel Γ p e1 with
         | none => none
         | some t => typeOf fns fuel ((x, t) :: Γ) p b
-    | .add a b | .sub a b =>
+    | .add a b =>
         match typeOf fns fuel Γ p a, typeOf fns fuel Γ p b with
         | some ta, some tb => tyAdd ta tb
         | _, _ => none
-    | .scale _ a =>
+    | .sub a b =>
+        match typeOf fns fuel Γ p a, typeOf fns fuel Γ p b with
+        | some ta, some tb =>
+            match tyScale (-1) tb with
+            | some tb' => tyAdd ta tb'
+            | none => none
+        | _, _ => none
+    | .scale c a =>
         match typeOf fns fuel Γ p a with
-        | some ta => tyScale ta
+        | some ta => tyScale c ta
         | none => none
     | .mulk node a b =>
         match typeOf fns fuel Γ p a, typeOf fns fuel Γ p b with
@@ -355,16 +500,16 @@ def typeOf (fns : List Expr) :
     | .opq _ a =>
         match typeOf fns fuel Γ p a with
         | none => none
-        | some _ => some (.kn .unknown .unknown)
+        | some _ => some (.kn .unknown .unknown none)
     | .require a =>
         match typeOf fns fuel Γ p a with
         | some .num => some .num
-        | some (.kn _ (.known [])) => some .num
+        | some (.kn _ k f) => if reqOK k f then some .num else none
         | _ => none
     | .requireExact a =>
         match typeOf fns fuel Γ p a with
         | some .num => some .num
-        | some (.kn (.known []) (.known [])) => some .num
+        | some (.kn (.known []) (.known []) _) => some .num
         | _ => none
 
 /-! ## 5. The invariant -/
@@ -374,16 +519,23 @@ def terms : Val → List Term
   | .kn _ ts => ts
   | .pair v w => terms v ++ terms w
 
-/-- Each runtime term lies in the static set of its own kind. -/
+/-- Each runtime term lies in the static set of its own kind, and a tracked
+    static Knightian form `some l` is the runtime Knightian form. -/
 def HasTy : Val → Ty → Prop
   | .num _, .num => True
-  | .kn _ ts, .kn a k => ∀ t ∈ ts, inSet (if t.kn then k else a) t.src
+  | .kn _ ts, .kn a k f =>
+      (∀ t ∈ ts, inSet (if t.kn then k else a) t.src) ∧ (∀ l, f = some l → knForm ts = l)
   | .pair v w, .pair t u => HasTy v t ∧ HasTy w u
   | _, _ => False
 
+theorem hasTy_kn_iff {c : Int} {ts : List Term} {a k : SSet} {f : Option LinF} :
+    HasTy (.kn c ts) (.kn a k f) ↔
+      ((∀ t ∈ ts, inSet (if t.kn then k else a) t.src) ∧ (∀ l, f = some l → knForm ts = l)) :=
+  Iff.rfl
+
 /-- Every named Knightian term of `v` carries bounds declared in `occ`. -/
 def NamedOK (occ : List (Nat × Int × Int)) (v : Val) : Prop :=
-  ∀ t ∈ terms v, t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ
+  ∀ t ∈ terms v, t.kn = true → ∀ n, t.src.name? = some n → (n, t.lo, t.hi) ∈ occ
 
 /-- E314 as a property of the program's declaration table. -/
 def Consistent (occ : List (Nat × Int × Int)) : Prop :=
@@ -400,6 +552,230 @@ def OrcOK (orc : Nat → Val → Val) : Prop :=
 
 /-! ## 6. Lemmas -/
 
+/-! ### 6.1 The normal form -/
+
+theorem coeffOf_append (s : Src) (l m : LinF) : coeffOf s (l ++ m) = coeffOf s l + coeffOf s m := by
+  induction l with
+  | nil => simp [coeffOf]
+  | cons e r ih => simp [coeffOf, ih]; omega
+
+theorem coeffOf_insertR (s : Src) (e : Src × Int) (acc : LinF) :
+    coeffOf s (insertR e acc) = coeffOf s acc + (if e.1 = s then e.2 else 0) := by
+  induction acc with
+  | nil => simp [insertR, coeffOf]
+  | cons e' r ih =>
+    by_cases h : e'.1 = e.1
+    · by_cases h2 : e.1 = s
+      · have h3 : e'.1 = s := h.trans h2
+        simp [insertR, coeffOf, h, h2, h3]; omega
+      · have h3 : ¬ e'.1 = s := fun h3 => h2 (h.symm.trans h3)
+        simp [insertR, coeffOf, h, h2, h3]
+    · simp [insertR, coeffOf, h, ih]; omega
+
+theorem insertR_rel (e : Src × Int) (he : e.1.releasing = true) (acc : LinF)
+    (h : ∀ x ∈ acc, x.1.releasing = true) : ∀ x ∈ insertR e acc, x.1.releasing = true := by
+  induction acc with
+  | nil => intro x hx; simp [insertR] at hx; subst hx; exact he
+  | cons e' r ih =>
+    intro x hx
+    by_cases hh : e'.1 = e.1
+    · simp [insertR, hh] at hx
+      rcases hx with hx | hx
+      · subst hx; simpa [hh] using he
+      · exact h x (by simp [hx])
+    · simp [insertR, hh] at hx
+      rcases hx with hx | hx
+      · subst hx; exact h _ (by simp)
+      · exact ih (fun y hy => h y (by simp [hy])) x hx
+
+theorem foldl_coeff (s : Src) (l acc : LinF) :
+    coeffOf s (l.foldl (fun a e => insertR e a) acc) = coeffOf s acc + coeffOf s l := by
+  induction l generalizing acc with
+  | nil => simp [coeffOf]
+  | cons e r ih =>
+    simp only [List.foldl_cons, ih, coeffOf_insertR, coeffOf]
+    omega
+
+theorem foldl_rel (l acc : LinF) (hl : ∀ x ∈ l, x.1.releasing = true)
+    (ha : ∀ x ∈ acc, x.1.releasing = true) :
+    ∀ x ∈ l.foldl (fun a e => insertR e a) acc, x.1.releasing = true := by
+  induction l generalizing acc with
+  | nil => simpa using ha
+  | cons e r ih =>
+    simp only [List.foldl_cons]
+    exact ih _ (fun x hx => hl x (by simp [hx]))
+      (insertR_rel e (hl e (by simp)) acc ha)
+
+theorem coeffOf_filter_ne (s : Src) (m : LinF) :
+    coeffOf s (m.filter (fun e => e.2 != 0)) = coeffOf s m := by
+  induction m with
+  | nil => simp [coeffOf]
+  | cons e r ih =>
+    by_cases h : e.2 = 0
+    · simp [List.filter_cons, coeffOf, h, ih]
+    · simp [List.filter_cons, coeffOf, h, ih]
+
+theorem coeffOf_filter_rel (s : Src) (hs : s.releasing = true) (l : LinF) :
+    coeffOf s (l.filter (fun e => e.1.releasing)) = coeffOf s l := by
+  induction l with
+  | nil => simp [coeffOf]
+  | cons e r ih =>
+    by_cases h : e.1.releasing = true
+    · simp [List.filter_cons, coeffOf, h, ih]
+    · have hne : ¬ e.1 = s := by
+        intro h'; apply h; rw [h']; exact hs
+      simp [List.filter_cons, coeffOf, h, hne, ih]
+
+theorem coeffOf_filter_nonrel (s : Src) (hs : s.releasing = true) (l : LinF) :
+    coeffOf s (l.filter (fun e => !e.1.releasing)) = 0 := by
+  induction l with
+  | nil => simp [coeffOf]
+  | cons e r ih =>
+    by_cases h : e.1.releasing = true
+    · simp [List.filter_cons, h, ih]
+    · have hne : ¬ e.1 = s := by
+        intro h'; apply h; rw [h']; exact hs
+      simp [List.filter_cons, coeffOf, h, hne, ih]
+
+/-- (A1.6.1 normal form, i) For a releasing source, the coefficient of the
+    source in the normal form is the sum over the form. -/
+theorem normF_releasing_coeff (s : Src) (hs : s.releasing = true) (l : LinF) :
+    coeffOf s (normF l) = coeffOf s l := by
+  unfold normF
+  rw [coeffOf_append, coeffOf_filter_nonrel s hs, coeffOf_filter_ne, foldl_coeff,
+    coeffOf_filter_rel s hs]
+  simp [coeffOf]
+
+theorem filter_nil_of_all {α : Type} (p : α → Bool) (l : List α) (h : ∀ x ∈ l, p x = false) :
+    l.filter p = [] := by
+  induction l with
+  | nil => rfl
+  | cons x r ih =>
+    have hx := h x (by simp)
+    rw [List.filter_cons_of_neg (by rw [hx]; exact Bool.false_ne_true)]
+    exact ih (fun y hy => h y (by simp [hy]))
+
+theorem filter_idem {α : Type} (p : α → Bool) (l : List α) :
+    (l.filter p).filter p = l.filter p := by
+  induction l with
+  | nil => rfl
+  | cons x r ih =>
+    cases hp : p x
+    · simpa [List.filter_cons, hp] using ih
+    · simp only [List.filter_cons, hp, if_true, List.filter_cons_of_pos]
+      rw [ih]
+
+/-- (A1.6.1 normal form, ii) The non-releasing entries are untouched: same
+    entries, same order, none merged and none dropped. -/
+theorem normF_nonreleasing (l : LinF) :
+    (normF l).filter (fun e => !e.1.releasing) = l.filter (fun e => !e.1.releasing) := by
+  unfold normF
+  rw [List.filter_append]
+  have h1 : (((l.filter (fun e => e.1.releasing)).foldl (fun acc e => insertR e acc) []).filter
+      (fun e => e.2 != 0)).filter (fun e => !e.1.releasing) = [] := by
+    apply filter_nil_of_all
+    intro x hx
+    rw [List.mem_filter] at hx
+    have := foldl_rel (l.filter (fun e => e.1.releasing)) []
+      (fun x hx => by simpa using (List.mem_filter.mp hx).2) (by simp) x hx.1
+    simp [this]
+  rw [h1, List.nil_append, filter_idem]
+
+theorem live_iff (l : LinF) : live l = true ↔ ∃ e ∈ normF l, e.2 ≠ 0 := by
+  unfold live
+  rw [List.any_eq_true]
+  simp
+
+/-- A non-releasing entry with a non-zero coefficient survives the normal form
+    and makes the form live: liveness never drops it. -/
+theorem no_invented_cancellation (l : LinF) (e : Src × Int) (he : e ∈ l)
+    (hr : e.1.releasing = false) (hc : e.2 ≠ 0) : e ∈ normF l ∧ live l = true := by
+  have hm : e ∈ normF l := by
+    unfold normF
+    apply List.mem_append_right
+    rw [List.mem_filter]
+    exact ⟨he, by simp [hr]⟩
+  exact ⟨hm, (live_iff l).mpr ⟨e, hm, hc⟩⟩
+
+/-- Author keys (and fresh residues) never release: a form all of whose
+    sources are non-releasing and one of whose coefficients is not 0 is live,
+    hence refused by `require`. Stated for every list, so for every author name
+    and key. -/
+theorem author_never_releases (l : LinF) (hr : ∀ e ∈ l, e.1.releasing = false)
+    (hc : ∃ e ∈ l, e.2 ≠ 0) : live l = true := by
+  obtain ⟨e, he, hne⟩ := hc
+  exact (no_invented_cancellation l e he (hr e he) hne).2
+
+theorem live_nil : live [] = false := by simp [live, normF]
+
+/-! ### 6.2 The Knightian form of a term list -/
+
+theorem knForm_append (ts us : List Term) : knForm (ts ++ us) = knForm ts ++ knForm us := by
+  simp [knForm, List.filter_append, List.map_append]
+
+theorem knForm_map_scale (k : Int) (ts : List Term) :
+    knForm (ts.map (Term.scale k)) = scaleF k (knForm ts) := by
+  induction ts with
+  | nil => simp [knForm, scaleF]
+  | cons t r ih =>
+    unfold knForm scaleF at *
+    cases hk : t.kn <;> simp [List.filter_cons, Term.scale, hk] at ih ⊢ <;> exact ih
+
+theorem knForm_nil_of_any (ts : List Term) (h : ts.any (·.kn) = false) : knForm ts = [] := by
+  induction ts with
+  | nil => rfl
+  | cons t r ih =>
+    simp only [List.any_cons, Bool.or_eq_false_iff] at h
+    obtain ⟨h1, h2⟩ := h
+    have := ih h2
+    unfold knForm at this ⊢
+    simp [List.filter_cons, h1, this]
+
+theorem any_of_knForm_nil (ts : List Term) (h : knForm ts = []) : ts.any (·.kn) = false := by
+  unfold knForm at h
+  rw [Bool.eq_false_iff]
+  intro hany
+  obtain ⟨t, ht, hk⟩ := List.any_eq_true.mp hany
+  have : t ∈ ts.filter (fun t => t.kn) := List.mem_filter.mpr ⟨ht, hk⟩
+  have h' : ts.filter (fun t => t.kn) = [] := by
+    cases hh : ts.filter (fun t => t.kn) with
+    | nil => rfl
+    | cons x r => rw [hh] at h; simp at h
+  rw [h'] at this; cases this
+
+/-- The residue of a product whose operands carry no Knightian term is
+    aleatory. -/
+theorem residue_kn_false (ts us : List Term) (h1 : knForm ts = []) (h2 : knForm us = []) :
+    (ts ++ us).any (·.kn) = false := by
+  have a1 := any_of_knForm_nil ts h1
+  have a2 := any_of_knForm_nil us h2
+  simp [List.any_append, a1, a2]
+
+theorem nilF_eq {f : Option LinF} {l : LinF} (h : nilF f = some l) : f = some [] ∧ l = [] := by
+  cases f with
+  | none => simp [nilF] at h
+  | some m =>
+    cases m with
+    | nil => simp [nilF] at h; exact ⟨rfl, h⟩
+    | cons _ _ => simp [nilF] at h
+
+theorem nil2_eq {f f' : Option LinF} {l : LinF} (h : nil2 f f' = some l) :
+    f = some [] ∧ f' = some [] ∧ l = [] := by
+  cases f with
+  | none => simp [nil2] at h
+  | some m =>
+    cases f' with
+    | none => cases m <;> simp [nil2] at h
+    | some m' =>
+      cases m with
+      | cons _ _ => simp [nil2] at h
+      | nil =>
+        cases m' with
+        | cons _ _ => simp [nil2] at h
+        | nil => simp [nil2] at h; exact ⟨rfl, rfl, h⟩
+
+/-! ### 6.3 Evaluation lemmas -/
+
 theorem lookup_rel {occ : List (Nat × Int × Int)} {Γ : List (Nat × Ty)} {ρ : List (Nat × Val)}
     (h : EnvRel occ Γ ρ) (x : Nat) (t : Ty) (ht : lookupE x Γ = some t) :
     ∃ v, lookupE x ρ = some v ∧ HasTy v t ∧ NamedOK occ v := by
@@ -415,7 +791,7 @@ theorem lookup_rel {occ : List (Nat × Int × Int)} {Γ : List (Nat × Ty)} {ρ 
       exact ih ht
 
 theorem conflict_false {occ : List (Nat × Int × Int)} (hc : Consistent occ) (ts : List Term)
-    (hn : ∀ t ∈ ts, t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ) :
+    (hn : ∀ t ∈ ts, t.kn = true → ∀ n, t.src.name? = some n → (n, t.lo, t.hi) ∈ occ) :
     conflict ts = false := by
   unfold conflict
   rw [Bool.eq_false_iff]
@@ -425,12 +801,12 @@ theorem conflict_false {occ : List (Nat × Int × Int)} (hc : Consistent occ) (t
   rw [List.any_eq_true] at h
   obtain ⟨u, hu, h⟩ := h
   unfold clash at h
-  cases hts : t.src with
-  | fresh _ _ => simp [hts] at h
-  | named n =>
-    cases hus : u.src with
-    | fresh _ _ => simp [hts, hus] at h
-    | named m =>
+  cases hts : t.src.name? with
+  | none => simp [hts] at h
+  | some n =>
+    cases hus : u.src.name? with
+    | none => simp [hts, hus] at h
+    | some m =>
       simp [hts, hus] at h
       obtain ⟨⟨⟨htk, huk⟩, hnm⟩, hb⟩ := h
       subst hnm
@@ -442,15 +818,16 @@ theorem conflict_false {occ : List (Nat × Int × Int)} (hc : Consistent occ) (t
       | inr hb => exact hb hh
 
 theorem mkKn_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (c : Int) (ts : List Term)
-    (hn : ∀ t ∈ ts, t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ) :
+    (hn : ∀ t ∈ ts, t.kn = true → ∀ n, t.src.name? = some n → (n, t.lo, t.hi) ∈ occ) :
     mkKn c ts = .ok (.kn c ts) := by
   unfold mkKn
   rw [conflict_false hc ts hn]
   rfl
 
 theorem named_map_scale {occ : List (Nat × Int × Int)} {ts : List Term} (k : Int)
-    (h : ∀ t ∈ ts, t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ) :
-    ∀ t ∈ ts.map (Term.scale k), t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ := by
+    (h : ∀ t ∈ ts, t.kn = true → ∀ n, t.src.name? = some n → (n, t.lo, t.hi) ∈ occ) :
+    ∀ t ∈ ts.map (Term.scale k), t.kn = true → ∀ n, t.src.name? = some n →
+      (n, t.lo, t.hi) ∈ occ := by
   intro t ht hk n hs
   rw [List.mem_map] at ht
   obtain ⟨u, hu, rfl⟩ := ht
@@ -473,7 +850,7 @@ theorem inset_mono {t : Term} {a k a' k' : SSet}
   · exact hk _ h
 
 theorem scaleV_ok {occ : List (Nat × Int × Int)} {v : Val} {t t' : Ty} (k : Int)
-    (hv : HasTy v t) (hn : NamedOK occ v) (ht : tyScale t = some t') :
+    (hv : HasTy v t) (hn : NamedOK occ v) (ht : tyScale k t = some t') :
     ∃ v', scaleV k v = .ok v' ∧ HasTy v' t' ∧ NamedOK occ v' := by
   cases v with
   | num a =>
@@ -481,20 +858,27 @@ theorem scaleV_ok {occ : List (Nat × Int × Int)} {v : Val} {t t' : Ty} (k : In
     | num =>
       simp [tyScale] at ht; subst ht
       exact ⟨_, rfl, trivial, by intro t ht; simp [terms] at ht⟩
-    | kn _ _ => exact absurd hv (by simp [HasTy])
+    | kn _ _ _ => exact absurd hv (by simp [HasTy])
     | pair _ _ => exact absurd hv (by simp [HasTy])
   | kn c ts =>
     cases t with
     | num => exact absurd hv (by simp [HasTy])
-    | kn a kk =>
+    | kn a kk f =>
       simp [tyScale] at ht; subst ht
-      exact ⟨_, rfl, inset_map_scale k hv, named_map_scale k hn⟩
+      obtain ⟨hv1, hv2⟩ := hasTy_kn_iff.mp hv
+      refine ⟨_, rfl, hasTy_kn_iff.mpr ⟨inset_map_scale k hv1, ?_⟩, named_map_scale k hn⟩
+      intro l hl
+      cases f with
+      | none => simp at hl
+      | some l0 =>
+        simp at hl; subst hl
+        rw [knForm_map_scale, hv2 l0 rfl]
     | pair _ _ => exact absurd hv (by simp [HasTy])
   | pair _ _ =>
     cases t with
     | pair _ _ => simp [tyScale] at ht
     | num => exact absurd hv (by simp [HasTy])
-    | kn _ _ => exact absurd hv (by simp [HasTy])
+    | kn _ _ _ => exact absurd hv (by simp [HasTy])
 
 theorem addV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) {va vb : Val} {ta tb t : Ty}
     (ha : HasTy va ta) (hna : NamedOK occ va)
@@ -505,10 +889,10 @@ theorem addV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) {va vb : 
     cases ta with
     | pair _ _ => cases tb <;> simp [tyAdd] at ht
     | num => exact absurd ha (by simp [HasTy])
-    | kn _ _ => exact absurd ha (by simp [HasTy])
+    | kn _ _ _ => exact absurd ha (by simp [HasTy])
   | num x =>
     cases ta with
-    | kn _ _ => exact absurd ha (by simp [HasTy])
+    | kn _ _ _ => exact absurd ha (by simp [HasTy])
     | pair _ _ => exact absurd ha (by simp [HasTy])
     | num =>
       cases vb with
@@ -517,11 +901,11 @@ theorem addV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) {va vb : 
         | num =>
           simp [tyAdd] at ht; subst ht
           exact ⟨_, rfl, trivial, by intro t ht; simp [terms] at ht⟩
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
       | kn d us =>
         cases tb with
-        | kn a k =>
+        | kn a k f =>
           simp [tyAdd] at ht; subst ht
           exact ⟨_, rfl, hb, hnb⟩
         | num => exact absurd hb (by simp [HasTy])
@@ -530,60 +914,72 @@ theorem addV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) {va vb : 
         cases tb with
         | pair _ _ => simp [tyAdd] at ht
         | num => exact absurd hb (by simp [HasTy])
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
   | kn c ts =>
     cases ta with
     | num => exact absurd ha (by simp [HasTy])
     | pair _ _ => exact absurd ha (by simp [HasTy])
-    | kn a k =>
+    | kn a k f =>
       cases vb with
       | num y =>
         cases tb with
         | num =>
           simp [tyAdd] at ht; subst ht
           exact ⟨_, rfl, ha, hna⟩
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
       | pair _ _ =>
         cases tb with
         | pair _ _ => simp [tyAdd] at ht
         | num => exact absurd hb (by simp [HasTy])
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
       | kn d us =>
         cases tb with
         | num => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
-        | kn a' k' =>
+        | kn a' k' f' =>
           simp [tyAdd] at ht; subst ht
-          have hn : ∀ t ∈ ts ++ us, t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ := by
+          obtain ⟨ha1, ha2⟩ := hasTy_kn_iff.mp ha
+          obtain ⟨hb1, hb2⟩ := hasTy_kn_iff.mp hb
+          have hn : ∀ t ∈ ts ++ us, t.kn = true → ∀ n, t.src.name? = some n →
+              (n, t.lo, t.hi) ∈ occ := by
             intro t ht hk n hs
             rcases List.mem_append.mp ht with h | h
             · exact hna t h hk n hs
             · exact hnb t h hk n hs
-          refine ⟨.kn (c + d) (ts ++ us), mkKn_ok hc _ _ hn, ?_, hn⟩
-          intro t ht
-          rcases List.mem_append.mp ht with h | h
-          · exact inset_mono (fun _ => inSet_join_l) (fun _ => inSet_join_l) (ha t h)
-          · exact inset_mono (fun _ => inSet_join_r) (fun _ => inSet_join_r) (hb t h)
+          refine ⟨.kn (c + d) (ts ++ us), mkKn_ok hc _ _ hn, hasTy_kn_iff.mpr ⟨?_, ?_⟩, hn⟩
+          · intro t ht
+            rcases List.mem_append.mp ht with h | h
+            · exact inset_mono (fun _ => inSet_join_l) (fun _ => inSet_join_l) (ha1 t h)
+            · exact inset_mono (fun _ => inSet_join_r) (fun _ => inSet_join_r) (hb1 t h)
+          · intro l hl
+            cases f with
+            | none => simp [appF] at hl
+            | some l1 =>
+              cases f' with
+              | none => simp [appF] at hl
+              | some l2 =>
+                simp [appF] at hl; subst hl
+                rw [knForm_append, ha2 l1 rfl, hb2 l2 rfl]
 
 /-- No Knightian term can live in a Knowledge value whose K set is `known []`. -/
-theorem no_kn_of_empty {c : Int} {ts : List Term} {a : SSet}
-    (h : HasTy (.kn c ts) (.kn a (.known []))) : ts.any (·.kn) = false := by
+theorem no_kn_of_empty {c : Int} {ts : List Term} {a : SSet} {f : Option LinF}
+    (h : HasTy (.kn c ts) (.kn a (.known []) f)) : ts.any (·.kn) = false := by
   rw [Bool.eq_false_iff]
   intro hany
   rw [List.any_eq_true] at hany
   obtain ⟨t, ht, hk⟩ := hany
-  have := h t ht
+  have := (hasTy_kn_iff.mp h).1 t ht
   simp [hk, inSet] at this
 
 /-- A Knowledge value typed with two empty static sets carries no term. -/
-theorem nil_of_hasTy_empty {c : Int} {ts : List Term}
-    (h : HasTy (.kn c ts) (.kn (.known []) (.known []))) : ts = [] := by
+theorem nil_of_hasTy_empty {c : Int} {ts : List Term} {f : Option LinF}
+    (h : HasTy (.kn c ts) (.kn (.known []) (.known []) f)) : ts = [] := by
   cases ts with
   | nil => rfl
   | cons t ts =>
     exfalso
-    have := h t (List.mem_cons_self ..)
+    have := (hasTy_kn_iff.mp h).1 t (List.mem_cons_self ..)
     cases t.kn <;> simp [inSet] at this
 
 theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : Nat) (p : List Nat)
@@ -596,10 +992,10 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
     cases ta with
     | pair _ _ => cases tb <;> simp [tyMul] at ht
     | num => exact absurd ha (by simp [HasTy])
-    | kn _ _ => exact absurd ha (by simp [HasTy])
+    | kn _ _ _ => exact absurd ha (by simp [HasTy])
   | num x =>
     cases ta with
-    | kn _ _ => exact absurd ha (by simp [HasTy])
+    | kn _ _ _ => exact absurd ha (by simp [HasTy])
     | pair _ _ => exact absurd ha (by simp [HasTy])
     | num =>
       cases vb with
@@ -608,43 +1004,55 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
         | num =>
           simp [tyMul] at ht; subst ht
           exact ⟨_, rfl, trivial, by intro t ht; simp [terms] at ht⟩
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
       | kn d us =>
         cases tb with
-        | kn a k =>
+        | kn a k f =>
           simp [tyMul] at ht; subst ht
-          exact ⟨_, rfl, inset_map_scale x hb, named_map_scale x hnb⟩
+          obtain ⟨hb1, hb2⟩ := hasTy_kn_iff.mp hb
+          refine ⟨_, rfl, hasTy_kn_iff.mpr ⟨inset_map_scale x hb1, ?_⟩, named_map_scale x hnb⟩
+          intro l hl
+          obtain ⟨hf, hl0⟩ := nilF_eq hl
+          subst hl0
+          rw [knForm_map_scale, hb2 [] hf]; rfl
         | num => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
       | pair _ _ =>
         cases tb with
         | pair _ _ => simp [tyMul] at ht
         | num => exact absurd hb (by simp [HasTy])
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
   | kn c ts =>
     cases ta with
     | num => exact absurd ha (by simp [HasTy])
     | pair _ _ => exact absurd ha (by simp [HasTy])
-    | kn a k =>
+    | kn a k f =>
       cases vb with
       | num y =>
         cases tb with
         | num =>
           simp [tyMul] at ht; subst ht
-          exact ⟨_, rfl, inset_map_scale y ha, named_map_scale y hna⟩
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+          obtain ⟨ha1, ha2⟩ := hasTy_kn_iff.mp ha
+          refine ⟨_, rfl, hasTy_kn_iff.mpr ⟨inset_map_scale y ha1, ?_⟩, named_map_scale y hna⟩
+          intro l hl
+          obtain ⟨hf, hl0⟩ := nilF_eq hl
+          subst hl0
+          rw [knForm_map_scale, ha2 [] hf]; rfl
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
       | pair _ _ =>
         cases tb with
         | pair _ _ => simp [tyMul] at ht
         | num => exact absurd hb (by simp [HasTy])
-        | kn _ _ => exact absurd hb (by simp [HasTy])
+        | kn _ _ _ => exact absurd hb (by simp [HasTy])
       | kn d us =>
         cases tb with
         | num => exact absurd hb (by simp [HasTy])
         | pair _ _ => exact absurd hb (by simp [HasTy])
-        | kn a' k' =>
+        | kn a' k' f' =>
+          obtain ⟨ha1, ha2⟩ := hasTy_kn_iff.mp ha
+          obtain ⟨hb1, hb2⟩ := hasTy_kn_iff.mp hb
           by_cases hall : a = .known [] ∧ a' = .known [] ∧ k = .known [] ∧ k' = .known []
           · obtain ⟨h1, h2, h3, h4⟩ := hall
             subst h1; subst h2; subst h3; subst h4
@@ -653,22 +1061,28 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
             subst e1; subst e2
             simp [tyMul] at ht
             subst ht
-            refine ⟨.kn (c * d) [], by simp [mulV], ?_, ?_⟩
+            refine ⟨.kn (c * d) [], by simp [mulV], hasTy_kn_iff.mpr ⟨?_, ?_⟩, ?_⟩
             · intro t ht; simp at ht
+            · intro l hl; simp at hl; subst hl; rfl
             · intro t ht; simp [terms] at ht
           rw [tyMul, if_neg hall, Option.some.injEq] at ht
           subst ht
           by_cases hnil : ts = [] ∧ us = []
           · obtain ⟨e1, e2⟩ := hnil
             subst e1; subst e2
-            refine ⟨.kn (c * d) [], by simp [mulV], ?_, ?_⟩
+            -- both forms are empty, so the (untracked or empty) static form is
+            -- `nil2` of two `[]`-forms
+            refine ⟨.kn (c * d) [], by simp [mulV], hasTy_kn_iff.mpr ⟨?_, ?_⟩, ?_⟩
             · intro t ht; simp at ht
+            · intro l hl
+              obtain ⟨_, _, hl0⟩ := nil2_eq hl
+              subst hl0; rfl
             · intro t ht; simp [terms] at ht
           let r := rad ts * rad us
           let fr : Term := { src := .fresh node p, lo := -r, hi := r, c := 1,
                              kn := (ts ++ us).any (·.kn) }
           have hn : ∀ t ∈ ts.map (Term.scale d) ++ us.map (Term.scale c) ++ [fr],
-              t.kn = true → ∀ n, t.src = .named n → (n, t.lo, t.hi) ∈ occ := by
+              t.kn = true → ∀ n, t.src.name? = some n → (n, t.lo, t.hi) ∈ occ := by
             intro t ht hk n hs
             rcases List.mem_append.mp ht with h | h
             · rcases List.mem_append.mp h with h | h
@@ -676,49 +1090,75 @@ theorem mulV_ok {occ : List (Nat × Int × Int)} (hc : Consistent occ) (node : N
               · exact named_map_scale c hnb t h hk n hs
             · simp at h
               subst h
-              simp [fr] at hs
+              simp [fr, Src.name?] at hs
           rw [mulV, if_neg hnil]
-          refine ⟨_, mkKn_ok hc _ _ hn, ?_, hn⟩
-          -- Both K sets of the product dominate k and k'.
-          have hKl : ∀ s, inSet k s → inSet (if k = .known [] ∧ k' = .known [] then k.join k'
-              else (k.join k').join (.known [.fresh node p])) s := by
-            intro s hs
-            split
-            · exact inSet_join_l hs
-            · exact inSet_join_l (inSet_join_l hs)
-          have hKr : ∀ s, inSet k' s → inSet (if k = .known [] ∧ k' = .known [] then k.join k'
-              else (k.join k').join (.known [.fresh node p])) s := by
-            intro s hs
-            split
-            · exact inSet_join_r hs
-            · exact inSet_join_l (inSet_join_r hs)
-          intro t ht
-          rcases List.mem_append.mp ht with h | h
-          · rcases List.mem_append.mp h with h | h
-            · exact inset_mono (fun _ hs => inSet_join_l (inSet_join_l hs)) hKl
-                (inset_map_scale d ha t h)
-            · exact inset_mono (fun _ hs => inSet_join_l (inSet_join_r hs)) hKr
-                (inset_map_scale c hb t h)
-          · simp at h
-            subst h
-            have hfr : inSet (SSet.known [Src.fresh node p]) (Src.fresh node p) := by simp [inSet]
-            dsimp only
-            by_cases hkind : ((ts.any fun x => x.kn) || us.any fun x => x.kn) = true
-            · rw [if_pos hkind]
-              by_cases hboth : k = .known [] ∧ k' = .known []
-              · exfalso
-                obtain ⟨hk1, hk2⟩ := hboth
-                subst hk1; subst hk2
-                have e1 := no_kn_of_empty ha
-                have e2 := no_kn_of_empty hb
-                rw [e1, e2] at hkind
-                simp at hkind
-              · rw [if_neg hboth]; exact inSet_join_r hfr
-            · rw [if_neg hkind]; exact inSet_join_r hfr
+          refine ⟨_, mkKn_ok hc _ _ hn, hasTy_kn_iff.mpr ⟨?_, ?_⟩, hn⟩
+          · -- Both K sets of the product dominate k and k'.
+            have hKl : ∀ s, inSet k s → inSet (if k = .known [] ∧ k' = .known [] then k.join k'
+                else (k.join k').join (.known [.fresh node p])) s := by
+              intro s hs
+              split
+              · exact inSet_join_l hs
+              · exact inSet_join_l (inSet_join_l hs)
+            have hKr : ∀ s, inSet k' s → inSet (if k = .known [] ∧ k' = .known [] then k.join k'
+                else (k.join k').join (.known [.fresh node p])) s := by
+              intro s hs
+              split
+              · exact inSet_join_r hs
+              · exact inSet_join_l (inSet_join_r hs)
+            intro t ht
+            rcases List.mem_append.mp ht with h | h
+            · rcases List.mem_append.mp h with h | h
+              · exact inset_mono (fun _ hs => inSet_join_l (inSet_join_l hs)) hKl
+                  (inset_map_scale d ha1 t h)
+              · exact inset_mono (fun _ hs => inSet_join_l (inSet_join_r hs)) hKr
+                  (inset_map_scale c hb1 t h)
+            · simp at h
+              subst h
+              have hfr : inSet (SSet.known [Src.fresh node p]) (Src.fresh node p) := by
+                simp [inSet]
+              dsimp only
+              by_cases hkind : ((ts.any fun x => x.kn) || us.any fun x => x.kn) = true
+              · rw [if_pos hkind]
+                by_cases hboth : k = .known [] ∧ k' = .known []
+                · exfalso
+                  obtain ⟨hk1, hk2⟩ := hboth
+                  subst hk1; subst hk2
+                  have e1 := no_kn_of_empty ha
+                  have e2 := no_kn_of_empty hb
+                  rw [e1, e2] at hkind
+                  simp at hkind
+                · rw [if_neg hboth]; exact inSet_join_r hfr
+              · rw [if_neg hkind]; exact inSet_join_r hfr
+          · -- the residue form: tracked only when both sides are Knightian-free
+            intro l hl
+            obtain ⟨hf1, hf2, hl0⟩ := nil2_eq hl
+            subst hl0
+            have k1 := ha2 [] hf1
+            have k2 := hb2 [] hf2
+            have hres := residue_kn_false ts us k1 k2
+            rw [knForm_append, knForm_append, knForm_map_scale, knForm_map_scale, k1, k2]
+            simp [knForm, scaleF, fr, hres]
 
-theorem hasTy_kn_any {c : Int} {ts : List Term} {a : SSet} {k : SSet}
-    (h : HasTy (.kn c ts) (.kn a k)) (hk : k = .known []) : ts.any (·.kn) = false := by
+theorem hasTy_kn_any {c : Int} {ts : List Term} {a : SSet} {k : SSet} {f : Option LinF}
+    (h : HasTy (.kn c ts) (.kn a k f)) (hk : k = .known []) : ts.any (·.kn) = false := by
   subst hk; exact no_kn_of_empty h
+
+/-- The checker's `require` test is sound for the runtime form. -/
+theorem reqOK_live {c : Int} {ts : List Term} {a k : SSet} {f : Option LinF}
+    (h : HasTy (.kn c ts) (.kn a k f)) (hr : reqOK k f = true) : live (knForm ts) = false := by
+  unfold reqOK at hr
+  rw [Bool.or_eq_true] at hr
+  rcases hr with hk | hf
+  · have hk' : k = .known [] := of_decide_eq_true hk
+    have := knForm_nil_of_any ts (hasTy_kn_any h hk')
+    rw [this]; exact live_nil
+  · cases f with
+    | none => simp at hf
+    | some l =>
+      simp at hf
+      rw [(hasTy_kn_iff.mp h).2 l rfl]
+      simpa using hf
 
 /-! ## 7. Theorems (a) and (b) -/
 
@@ -726,9 +1166,11 @@ theorem hasTy_kn_any {c : Int} {ts : List Term} {a : SSet} {k : SSet}
 
     If the checker types `e` (under an environment whose values have their
     types), then evaluation either runs out of fuel or returns a value that has
-    the inferred type. In particular it is never `stuck` (theorem a), never
-    `imprecise` (the E230 refusals at `require`/`requireExact` are sound) and
-    never `conflict` (the E314 refusal of inconsistent named bounds is sound). -/
+    the inferred type, including the equality of the static Knightian form with
+    the runtime Knightian form whenever the static form is tracked. In
+    particular it is never `stuck` (theorem a), never `imprecise` (the E230
+    refusals at `require`/`requireExact` are sound) and never `conflict` (the
+    E314 refusal of inconsistent named bounds is sound). -/
 theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
     (fns : List Expr) (occ : List (Nat × Int × Int)) (hc : Consistent occ)
     (hfns : ∀ body ∈ fns, ∀ k ∈ knights body, k ∈ occ) :
@@ -745,23 +1187,25 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
     | lit v =>
       simp [typeOf] at ht; subst ht
       exact Or.inr ⟨.num v, by simp [eval], trivial, by intro t ht; simp [terms] at ht⟩
-    | knight n lo hi =>
+    | knight n lo hi id =>
       simp only [typeOf] at ht
       by_cases hle : lo ≤ hi
       · simp [hle] at ht; subst ht
-        refine Or.inr ⟨.kn 0 [{ src := .named n, lo := lo, hi := hi, c := 1, kn := true }],
-          by simp [eval, hle], ?_, ?_⟩
+        refine Or.inr ⟨.kn 0 [{ src := id.src n, lo := lo, hi := hi, c := 1, kn := true }],
+          by simp [eval, hle], hasTy_kn_iff.mpr ⟨?_, ?_⟩, ?_⟩
         · intro t ht; simp at ht; subst ht; simp [inSet]
+        · intro l hl; simp at hl; subst hl; simp [knForm]
         · intro t ht _ n' hs
           simp [terms] at ht; subst ht
-          simp at hs; subst hs
-          exact hk _ (by simp [knights])
+          cases id <;> simp [Ident.src, Src.name?] at hs <;>
+            (subst hs; exact hk _ (by simp [knights]))
       · simp [hle] at ht
     | gauss n sd =>
       simp [typeOf] at ht; subst ht
-      refine Or.inr ⟨.kn 0 [{ src := .named n, lo := -sd, hi := sd, c := 1, kn := false }],
-        by simp [eval], ?_, ?_⟩
+      refine Or.inr ⟨.kn 0 [{ src := .quantity n, lo := -sd, hi := sd, c := 1, kn := false }],
+        by simp [eval], hasTy_kn_iff.mpr ⟨?_, ?_⟩, ?_⟩
       · intro t ht; simp at ht; subst ht; simp [inSet]
+      · intro l hl; simp at hl; subst hl; simp [knForm]
       · intro t ht hkn; simp [terms] at ht; subst ht; simp at hkn
     | var x =>
       simp only [typeOf] at ht
@@ -809,18 +1253,19 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
         | none => simp [h1, h2] at ht
         | some tb =>
           simp only [h1, h2] at ht
-          rcases ih Γ ρ p a ta hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
-          · exact Or.inl (by simp [eval, ea])
-          · rcases ih Γ ρ p b tb hΓ hkb h2 with eb | ⟨vb, eb, hvb, hnb⟩
-            · exact Or.inl (by simp [eval, ea, eb])
-            · -- tyAdd succeeded, so tb is num or kn and scaling it keeps its type.
-              have hsc : tyScale tb = some tb := by
-                cases ta <;> cases tb <;> simp_all [tyAdd, tyScale]
-              obtain ⟨nb, hnbv, hnbt, hnbn⟩ := scaleV_ok (occ := occ) (-1) hvb hnb hsc
-              obtain ⟨v, hv, hty, hn⟩ := addV_ok hc hva hna hnbt hnbn ht
-              have he : eval orc fns (fuel + 1) ρ p (.sub a b) = .ok v := by
-                simp [eval, ea, eb, hnbv, hv]
-              exact Or.inr ⟨v, he, hty, hn⟩
+          cases h3 : tyScale (-1) tb with
+          | none => simp [h3] at ht
+          | some tb' =>
+            simp only [h3] at ht
+            rcases ih Γ ρ p a ta hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
+            · exact Or.inl (by simp [eval, ea])
+            · rcases ih Γ ρ p b tb hΓ hkb h2 with eb | ⟨vb, eb, hvb, hnb⟩
+              · exact Or.inl (by simp [eval, ea, eb])
+              · obtain ⟨nb, hnbv, hnbt, hnbn⟩ := scaleV_ok (occ := occ) (-1) hvb hnb h3
+                obtain ⟨v, hv, hty, hn⟩ := addV_ok hc hva hna hnbt hnbn ht
+                have he : eval orc fns (fuel + 1) ρ p (.sub a b) = .ok v := by
+                  simp [eval, ea, eb, hnbv, hv]
+                exact Or.inr ⟨v, he, hty, hn⟩
     | scale k a =>
       simp only [typeOf] at ht
       have hka : ∀ k ∈ knights a, k ∈ occ := fun k' h => hk k' (by simp [knights, h])
@@ -878,7 +1323,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
       | some ta =>
         cases ta with
         | num => simp [h1] at ht
-        | kn _ _ => simp [h1] at ht
+        | kn _ _ _ => simp [h1] at ht
         | pair t1 t2 =>
           simp [h1] at ht; subst ht
           rcases ih Γ ρ p a _ hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
@@ -897,7 +1342,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
       | some ta =>
         cases ta with
         | num => simp [h1] at ht
-        | kn _ _ => simp [h1] at ht
+        | kn _ _ _ => simp [h1] at ht
         | pair t1 t2 =>
           simp [h1] at ht; subst ht
           rcases ih Γ ρ p a _ hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
@@ -937,11 +1382,14 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
         · exact Or.inl (by simp [eval, ea])
         · obtain ⟨c, ts, horc, hfr⟩ := hOrc f va
           refine Or.inr ⟨orc f va, by simp [eval, ea], ?_, ?_⟩
-          · rw [horc]; intro t _; cases t.kn <;> simp [inSet]
+          · rw [horc]
+            refine hasTy_kn_iff.mpr ⟨?_, ?_⟩
+            · intro t _; cases t.kn <;> simp [inSet]
+            · intro l hl; simp at hl
           · intro t ht _ n hs
             rw [horc] at ht
             obtain ⟨nd, q, hq⟩ := hfr t ht
-            rw [hq] at hs; cases hs
+            rw [hq] at hs; simp [Src.name?] at hs
     | require a =>
       simp only [typeOf] at ht
       have hka : ∀ k ∈ knights a, k ∈ occ := fun k h => hk k (by simp [knights, h])
@@ -950,7 +1398,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
       | some ta =>
         rcases ih Γ ρ p a ta hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
         · exact Or.inl (by simp [eval, ea])
-        · have hnum : ∀ v, (∀ t ∈ terms (.num v), t.kn = true → ∀ n, t.src = .named n →
+        · have hnum : ∀ v, (∀ t ∈ terms (.num v), t.kn = true → ∀ n, t.src.name? = some n →
               (n, t.lo, t.hi) ∈ occ) := by intro v t ht; simp [terms] at ht
           cases ta with
           | num =>
@@ -960,20 +1408,16 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
             | kn _ _ => exact absurd hva (by simp [HasTy])
             | pair _ _ => exact absurd hva (by simp [HasTy])
           | pair _ _ => simp [h1] at ht
-          | kn aa k =>
-            cases k with
-            | unknown => simp [h1] at ht
-            | known S =>
-              cases S with
-              | cons s S => simp [h1] at ht
-              | nil =>
-                simp [h1] at ht; subst ht
-                cases va with
-                | num v => exact absurd hva (by simp [HasTy])
-                | pair _ _ => exact absurd hva (by simp [HasTy])
-                | kn c ts =>
-                  have hany := no_kn_of_empty hva
-                  exact Or.inr ⟨.num c, by simp [eval, ea, hany], trivial, hnum c⟩
+          | kn aa k f =>
+            by_cases hr : reqOK k f = true
+            · simp [h1, hr] at ht; subst ht
+              cases va with
+              | num v => exact absurd hva (by simp [HasTy])
+              | pair _ _ => exact absurd hva (by simp [HasTy])
+              | kn c ts =>
+                have hl := reqOK_live hva hr
+                exact Or.inr ⟨.num c, by simp [eval, ea, hl], trivial, hnum c⟩
+            · simp [h1, hr] at ht
     | requireExact a =>
       simp only [typeOf] at ht
       have hka : ∀ k ∈ knights a, k ∈ occ := fun k h => hk k (by simp [knights, h])
@@ -982,7 +1426,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
       | some ta =>
         rcases ih Γ ρ p a ta hΓ hka h1 with ea | ⟨va, ea, hva, hna⟩
         · exact Or.inl (by simp [eval, ea])
-        · have hnum : ∀ v, (∀ t ∈ terms (.num v), t.kn = true → ∀ n, t.src = .named n →
+        · have hnum : ∀ v, (∀ t ∈ terms (.num v), t.kn = true → ∀ n, t.src.name? = some n →
               (n, t.lo, t.hi) ∈ occ) := by intro v t ht; simp [terms] at ht
           cases ta with
           | num =>
@@ -992,7 +1436,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
             | kn _ _ => exact absurd hva (by simp [HasTy])
             | pair _ _ => exact absurd hva (by simp [HasTy])
           | pair _ _ => simp [h1] at ht
-          | kn aa k =>
+          | kn aa k f =>
             cases aa with
             | unknown => cases k <;> simp [h1] at ht
             | known A =>
@@ -1010,12 +1454,7 @@ theorem sc_sound (orc : Nat → Val → Val) (hOrc : OrcOK orc)
                     | num v => exact absurd hva (by simp [HasTy])
                     | pair _ _ => exact absurd hva (by simp [HasTy])
                     | kn c ts =>
-                      have hts : ts = [] := by
-                        cases ts with
-                        | nil => rfl
-                        | cons t ts' =>
-                          have := hva t (by simp)
-                          cases hb : t.kn <;> simp [hb, inSet] at this
+                      have hts : ts = [] := nil_of_hasTy_empty hva
                       subst hts
                       exact Or.inr ⟨.num c, by simp [eval, ea], trivial, hnum c⟩
 
@@ -1066,7 +1505,7 @@ theorem opaque_refused_at_require (fns : List Expr) (fuel : Nat) (Γ : List (Nat
     (p : List Nat) (f : Nat) (a : Expr) :
     typeOf fns (fuel + 2) Γ p (.require (.opq f a)) = none := by
   simp only [typeOf]
-  cases typeOf fns fuel Γ p a <;> rfl
+  cases typeOf fns fuel Γ p a <;> simp [reqOK]
 
 /-- Per-field projection: the type of `fst e` is exactly the type of the first
     field, not a join over the aggregate. -/
@@ -1075,6 +1514,39 @@ theorem proj_carries_field_set (fns : List Expr) (fuel : Nat) (Γ : List (Nat ×
     (h : typeOf fns fuel Γ p e = some (.pair t u)) :
     typeOf fns (fuel + 1) Γ p (.fst e) = some t ∧ typeOf fns (fuel + 1) Γ p (.snd e) = some u := by
   constructor <;> simp [typeOf, h]
+
+/-! ### 8.1 A1.3: when the checker refuses `require`, and no invented cancellation -/
+
+/-- (A1.6.1, theorem b restated) For an expression the checker types as a
+    Knowledge value with Knightian set `K` and static form `f`, the checker
+    refuses `require` exactly when `K` is not provably empty and the form is
+    untracked or live on the normal form. Only quantity and `io` identities
+    contribute a releasing `Zc` (`live` drops only releasing, merged-to-zero
+    entries). -/
+theorem require_refused_iff (fns : List Expr) (fuel : Nat) (Γ : List (Nat × Ty))
+    (p : List Nat) (a : Expr) (A K : SSet) (f : Option LinF)
+    (h : typeOf fns fuel Γ p a = some (.kn A K f)) :
+    typeOf fns (fuel + 1) Γ p (.require a) = none ↔
+      (K ≠ .known [] ∧ (f = none ∨ ∃ l, f = some l ∧ live l = true)) := by
+  simp only [typeOf, h]
+  cases f with
+  | none => by_cases hK : K = .known [] <;> simp [reqOK, hK]
+  | some l =>
+    by_cases hK : K = .known [] <;> cases hl : live l <;> simp [reqOK, hK, hl]
+
+/-- A1.4/A1.3 for every name and every author key: `require` of an
+    author-keyed Knightian source is refused (the form is non-releasing and
+    non-zero), and so is the difference of the same author source with itself. -/
+theorem author_knight_refused (fns : List Expr) (n a : Nat) (lo hi : Int) (hle : lo ≤ hi) :
+    typeOf fns 5 [] [] (.require (.knight n lo hi (.occurrence (.author a)))) = none := by
+  simp [typeOf, hle, reqOK, live, normF, Ident.src, Src.releasing]
+
+theorem author_sub_self_refused (fns : List Expr) (n a : Nat) (lo hi : Int) (hle : lo ≤ hi) :
+    typeOf fns 5 [] []
+      (.require (.sub (.knight n lo hi (.occurrence (.author a)))
+                      (.knight n lo hi (.occurrence (.author a))))) = none := by
+  simp [typeOf, hle, reqOK, live, normF, tyScale, tyAdd, appF, scaleF, Ident.src,
+    Src.releasing, SSet.join]
 
 /-! ## 9. The decidable E314 check, and import order -/
 
@@ -1107,14 +1579,14 @@ def wFns : List Expr := [.var 0, .mulk 7 (.var 0) (.var 0)]
 
 def oracle : Nat → Val → Val := fun _ _ => .kn 0 []
 
-def k3 : Expr := .knight 3 0 1
+def k3 : Expr := .knight 3 0 1 .quantity
 def g5 : Expr := .gauss 5 2
 
 /-- Repeated identity calls preserve one shared source: `id(k) - id(k)` carries
-    two terms of the one source `named 3`, which cancel coefficient-wise. -/
+    two terms of the one source `quantity 3`, which cancel coefficient-wise. -/
 example : eval oracle wFns 10 [] [] (.sub (.call 1 0 k3) (.call 2 0 k3)) =
-    .ok (.kn 0 [{ src := .named 3, lo := 0, hi := 1, c := 1, kn := true },
-                { src := .named 3, lo := 0, hi := 1, c := -1, kn := true }]) := by rfl
+    .ok (.kn 0 [{ src := .quantity 3, lo := 0, hi := 1, c := 1, kn := true },
+                { src := .quantity 3, lo := 0, hi := 1, c := -1, kn := true }]) := by rfl
 
 /-- Two calls that create fresh residues do not cancel: the residues of
     `sq(k)` at call sites 1 and 2 are distinct sources. -/
@@ -1122,7 +1594,7 @@ example : Src.fresh 7 [1] ≠ Src.fresh 7 [2] := by decide
 
 /-- The A and K sets are kept apart: a Knightian and an aleatory source. -/
 example : typeOf wFns 10 [] [] (.add k3 g5) =
-    some (.kn (.known [.named 5]) (.known [.named 3])) := by rfl
+    some (.kn (.known [.quantity 5]) (.known [.quantity 3]) (some [(.quantity 3, 1)])) := by rfl
 
 /-- `require` refuses a Knightian value and accepts an aleatory one (a GUM
     uncertainty is a precise bound); `requireExact` refuses both. -/
@@ -1151,17 +1623,89 @@ example : consistentB [(3, 0, 1), (3, 0, 1)] = true := by decide
 example : consistentB [(3, 0, 1), (3, 2, 3)] = false := by decide
 
 /-- Reversed bounds are refused by the checker. -/
-example : typeOf wFns 10 [] [] (.knight 3 2 1) = none := by rfl
-
+example : typeOf wFns 10 [] [] (.knight 3 2 1 .quantity) = none := by rfl
 
 /-! Source-driven residue (2026-12-04): a product of two term-free Knowledge
     values is exact in the type and creates no residue at run time. -/
-example : typeOf wFns 10 [(0, .kn (.known []) (.known []))] [] (.mulk 5 (.var 0) (.var 0)) =
-    some (.kn (.known []) (.known [])) := by rfl
+example : typeOf wFns 10 [(0, .kn (.known []) (.known []) (some []))] []
+      (.mulk 5 (.var 0) (.var 0)) = some (.kn (.known []) (.known []) (some [])) := by rfl
 example : eval oracle wFns 10 [(0, .kn 3 [])] [] (.mulk 5 (.var 0) (.var 0)) =
     .ok (.kn 9 []) := by rfl
 /-- Any source reaching an operand still produces the residue in A. -/
-example : typeOf wFns 10 [(0, .kn (.known [.named 2]) (.known []))] [] (.mulk 5 (.var 0) (.var 0)) =
-    some (.kn (.known [.named 2, .named 2, .fresh 5 []]) (.known [])) := by rfl
+example : typeOf wFns 10 [(0, .kn (.known [.quantity 2]) (.known []) (some []))] []
+      (.mulk 5 (.var 0) (.var 0)) =
+    some (.kn (.known [.quantity 2, .quantity 2, .fresh 5 []]) (.known []) (some [])) := by rfl
+
+/-! ## 11. A1 witnesses (named theorems, run by the kernel)
+
+    Each pins the verdict of the checker (`typeOf`) and, where accepted, the run
+    time value; where refused, the run-time `imprecise` it predicts. Name 1 is
+    the Knightian source `q`, name 2 is `r`; both have bounds `[0, 1]`. -/
+
+/-- `q`: one unknown quantity. -/
+def wq : Expr := .knight 1 0 1 .quantity
+/-- `r`: another quantity, a different name. -/
+def wr : Expr := .knight 2 0 1 .quantity
+
+/-- W1: `let x = knight q 0 1 quantity in require (x - x)` is accepted and
+    evaluates to the exact `0`: the same binding is the same identity (`Zc`). -/
+theorem w1_quantity_self :
+    typeOf wFns 10 [] [] (.require (.let_ 0 wq (.sub (.var 0) (.var 0)))) = some .num ∧
+    eval oracle wFns 10 [] [] (.require (.let_ 0 wq (.sub (.var 0) (.var 0)))) =
+      .ok (.num 0) := by
+  constructor <;> rfl
+
+/-- W2 (quantity): two SEPARATE `knight q 0 1 quantity` subtracted are one
+    unknown shared by name: accepted, evaluates to `0`. -/
+theorem w2_quantity_shared :
+    typeOf wFns 10 [] [] (.require (.sub wq wq)) = some .num ∧
+    eval oracle wFns 10 [] [] (.require (.sub wq wq)) = .ok (.num 0) := by
+  constructor <;> rfl
+
+/-- W2 (io, distinct): two occurrences with different `io` keys (the same
+    digest, rows 1 and 2) are two unknowns: refused. -/
+theorem w2_io_distinct :
+    typeOf wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.io 9 1)))
+                      (.knight 1 0 1 (.occurrence (.io 9 2))))) = none ∧
+    eval oracle wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.io 9 1)))
+                      (.knight 1 0 1 (.occurrence (.io 9 2))))) = .error .imprecise := by
+  constructor <;> rfl
+
+/-- W2 (io, same): the same `io` key on both sides is the same observation:
+    accepted, evaluates to `0`. -/
+theorem w2_io_same :
+    typeOf wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.io 9 1)))
+                      (.knight 1 0 1 (.occurrence (.io 9 1))))) = some .num ∧
+    eval oracle wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.io 9 1)))
+                      (.knight 1 0 1 (.occurrence (.io 9 1))))) = .ok (.num 0) := by
+  constructor <;> rfl
+
+/-- W2 (author, same): the same `author` key on both sides never releases:
+    refused. -/
+theorem w2_author_same :
+    typeOf wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.author 7)))
+                      (.knight 1 0 1 (.occurrence (.author 7))))) = none ∧
+    eval oracle wFns 10 [] []
+      (.require (.sub (.knight 1 0 1 (.occurrence (.author 7)))
+                      (.knight 1 0 1 (.occurrence (.author 7))))) = .error .imprecise := by
+  constructor <;> rfl
+
+/-- W3: distinct quantity names are distinct unknowns: `q - r` is refused. -/
+theorem w3_distinct_names :
+    typeOf wFns 10 [] [] (.require (.sub wq wr)) = none ∧
+    eval oracle wFns 10 [] [] (.require (.sub wq wr)) = .error .imprecise := by
+  constructor <;> rfl
+
+/-- Zd: a syntactic multiplication by the literal `0` is a proved zero
+    coefficient; the term stays as a trace but does not block `require`. -/
+theorem zd_scale_zero :
+    typeOf wFns 10 [] [] (.require (.scale 0 wq)) = some .num ∧
+    eval oracle wFns 10 [] [] (.require (.scale 0 wq)) = .ok (.num 0) := by
+  constructor <;> rfl
 
 end SCCore
