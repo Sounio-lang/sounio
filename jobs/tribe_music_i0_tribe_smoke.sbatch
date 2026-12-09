@@ -33,7 +33,7 @@ mkdir -p "$RESULT_DIR" "$SCRATCH" "$HF_HOME" "$PIP_CACHE_DIR"
 git clone --filter=blob:none --no-checkout https://github.com/facebookresearch/tribev2.git "$SRC" \
   > "$RESULT_DIR/git-clone.log" 2>&1
 git -C "$SRC" checkout --detach "$EXPECTED_COMMIT" >> "$RESULT_DIR/git-clone.log" 2>&1
-test "$(git -C "$SRC" rev-parse HEAD)" = "$EXPECTED_COMMIT"
+test "$(git -C "$SRC" rev-parse --short=7 HEAD)" = "$EXPECTED_COMMIT"
 
 python3 -m venv "$VENV"
 "$VENV/bin/python" -m pip install --upgrade pip setuptools wheel \
