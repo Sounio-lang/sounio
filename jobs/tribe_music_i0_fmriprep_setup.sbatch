@@ -26,7 +26,14 @@ RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}"
 PKG="$TOOLS/cache/apptainer_1.6.0_amd64.deb"
 PKG_URL='https://github.com/apptainer/apptainer/releases/download/v1.6.0/apptainer_1.6.0_amd64.deb'
 PKG_SHA='39f4a8f102e1922a90ba13f8b18fb6a0f8cc20958f5c4e51e1926c728fb337be'
+LIBSUBID_PKG="$TOOLS/cache/libsubid4_4.13+dfsg1-1+deb12u2_amd64.deb"
+LIBSUBID_URL='https://deb.debian.org/debian/pool/main/s/shadow/libsubid4_4.13+dfsg1-1+deb12u2_amd64.deb'
+LIBSUBID_SHA='5c1c214484e57bcfaff4136e6cdbe4e8108776c7159ce7c9087218896a5eb12d'
+LIBSUBID_ROOT="$TOOLS/deps/libsubid4"
+LIBSUBID_DIR="$LIBSUBID_ROOT/usr/lib/x86_64-linux-gnu"
 APP="$TOOLS/usr/bin/apptainer"
+STARTER="$TOOLS/usr/libexec/apptainer/bin/starter"
+STARTER_REAL="$TOOLS/usr/libexec/apptainer/bin/starter.real"
 FMRIPREP_BIN="$IMAGE/opt/conda/envs/fmriprep/bin/fmriprep"
 
 mkdir -p "$TOOLS/cache" "$RESULT_DIR"
@@ -43,6 +50,22 @@ PY
 fi
 printf '%s  %s\n' "$PKG_SHA" "$PKG" | sha256sum -c -
 
+if [[ ! -f "$LIBSUBID_PKG" ]]; then
+  python3 - "$LIBSUBID_URL" "$LIBSUBID_PKG.part" <<'PY'
+import pathlib
+import sys
+import urllib.request
+
+urllib.request.urlretrieve(sys.argv[1], pathlib.Path(sys.argv[2]))
+PY
+  mv "$LIBSUBID_PKG.part" "$LIBSUBID_PKG"
+fi
+printf '%s  %s\n' "$LIBSUBID_SHA" "$LIBSUBID_PKG" | sha256sum -c -
+if [[ ! -f "$LIBSUBID_DIR/libsubid.so.4" ]]; then
+  mkdir -p "$LIBSUBID_ROOT"
+  dpkg-deb -x "$LIBSUBID_PKG" "$LIBSUBID_ROOT"
+fi
+
 dpkg-deb -f "$PKG" Package Version Architecture Depends > "$RESULT_DIR/package-metadata.txt"
 dpkg-deb -x "$PKG" "$TOOLS"
 test -x "$APP"
@@ -50,11 +73,28 @@ mkdir -p "$TOOLS/usr/etc"
 if [[ ! -e "$TOOLS/usr/etc/apptainer" ]]; then
   ln -s "$TOOLS/etc/apptainer" "$TOOLS/usr/etc/apptainer"
 fi
+if [[ ! -x "$STARTER_REAL" ]]; then
+  mv "$STARTER" "$STARTER_REAL"
+fi
+python3 - "$STARTER" "$STARTER_REAL" "$LIBSUBID_DIR" <<'PY'
+import pathlib
+import stat
+import sys
+
+wrapper, real, libdir = map(pathlib.Path, sys.argv[1:])
+wrapper.write_text(
+    "#!/bin/sh\n"
+    f"export LD_LIBRARY_PATH={libdir!s}:\"${{LD_LIBRARY_PATH:-}}\"\n"
+    f"exec {real!s} \"$@\"\n"
+)
+wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+PY
 
 export APPTAINER_CONFDIR="$TOOLS/etc/apptainer"
 export APPTAINER_CACHEDIR="$TOOLS/cache"
 export APPTAINER_LOCALCACHEDIR="$TOOLS/cache/local"
 export APPTAINER_TMPDIR="/tmp/tribe-apptainer-${SLURM_JOB_ID}"
+export LD_LIBRARY_PATH="$LIBSUBID_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$APPTAINER_LOCALCACHEDIR" "$APPTAINER_TMPDIR"
 
 ldd "$APP" > "$RESULT_DIR/apptainer-ldd.txt" 2>&1 || true
@@ -130,6 +170,7 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo "apptainer_version=$VERSION"
   echo "apptainer_sha256=$(cut -d' ' -f1 "$RESULT_DIR/apptainer.sha256")"
   echo "package_sha256=$PKG_SHA"
+  echo "libsubid_package_sha256=$LIBSUBID_SHA"
   echo "sandbox=$IMAGE"
   echo 'build_mode=directory sandbox; userns=yes; sif_mount=no; squashfuse_mount=no'
   echo 'smoke_version_begin'
