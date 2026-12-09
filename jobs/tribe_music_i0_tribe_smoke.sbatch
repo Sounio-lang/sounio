@@ -31,6 +31,10 @@ EXPECTED_COMMIT=af58661
 GET_PIP_SHA='356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98'
 
 mkdir -p "$RESULT_DIR" "$SCRATCH" "$HF_HOME" "$PIP_CACHE_DIR"
+export HOME="$SCRATCH/home"
+export XDG_CACHE_HOME="$SCRATCH/xdg-cache"
+export PIP_CACHE_DIR
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
 git clone --filter=blob:none --no-checkout https://github.com/facebookresearch/tribev2.git "$SRC" \
   > "$RESULT_DIR/git-clone.log" 2>&1
 git -C "$SRC" checkout --detach "$EXPECTED_COMMIT" >> "$RESULT_DIR/git-clone.log" 2>&1
@@ -65,7 +69,10 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 
-diff -u "$SRC/config.yaml" "$TRIBE_WEIGHTS/config.yaml" > "$RESULT_DIR/config-diff.txt" || true
+WEIGHTS_COMMIT=f894e783020944dcd96e5568550afe2aa9743f9f
+test "$(git -C "$TRIBE_WEIGHTS" rev-parse HEAD)" = "$WEIGHTS_COMMIT"
+git -C "$TRIBE_WEIGHTS" show "$WEIGHTS_COMMIT:config.yaml" > "$SCRATCH/pinned-config.yaml"
+diff -u "$SCRATCH/pinned-config.yaml" "$TRIBE_WEIGHTS/config.yaml" > "$RESULT_DIR/config-diff.txt" || true
 sha256sum "$TRIBE_WEIGHTS/best.ckpt" "$TRIBE_WEIGHTS/config.yaml" \
   "$W2V_WEIGHTS/model.safetensors" "$W2V_WEIGHTS/conformer_shaw.pt" > "$RESULT_DIR/weights.sha256"
 
@@ -171,7 +178,7 @@ PY
   echo "gres=${CUDA_VISIBLE_DEVICES:-not_reported}"
   echo 'prediction.I0-P4=preds shape approximately (30,20484), finite, peak GPU memory <8 GiB, no Llama-3.2 or V-JEPA2 load'
   echo "source_commit=$(git -C "$SRC" rev-parse HEAD)"
-  echo 'weights_revision=facebook/tribev2@f894e783020944dcd96e5568550afe2aa9743f9f'
+  echo "weights_revision=facebook/tribev2@$WEIGHTS_COMMIT"
   echo 'audio_weights_revision=facebook/w2v-bert-2.0@da985ba0987f70aaeb84a80f2851cfac8c697a7b'
   cat "$TRIBE_SMOKE_RESULT"
   echo "finished=$(date --iso-8601=seconds)"
