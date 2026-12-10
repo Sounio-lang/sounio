@@ -143,7 +143,8 @@ def parse_mutation_params(text: str) -> dict | None:
         obj = json.loads(stripped)
         if isinstance(obj, dict) and all(k in obj for k in keys):
             return {k: int(obj[k]) for k in keys}
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
+        # Parse/coercion failure is expected for free-form rationales; fall back to brace scan below.
         pass
     # Balanced-brace scan across any embedded JSON object (handles nested braces in rationale)
     for start in [i for i, ch in enumerate(text) if ch == "{"]:

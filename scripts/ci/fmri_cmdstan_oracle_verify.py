@@ -48,7 +48,8 @@ def quantile(sorted_vals, q):
 
 
 def verify_s3(s3_out_path, oracles_dir, cmdstan_dir, work_dir, env):
-    txt = open(s3_out_path).read()
+    with open(s3_out_path) as f:
+        txt = f.read()
     ys = [float(x) for x in re.findall(r"^S3_DATA300\s+\d+\s+([-0-9.eE+]+)", txt, re.M)]
     if len(ys) != 300:
         raise RuntimeError(f"Expected 300 S3_DATA300 rows, got {len(ys)}")
@@ -95,7 +96,8 @@ def verify_s3(s3_out_path, oracles_dir, cmdstan_dir, work_dir, env):
 
 
 def verify_s5(s5_out_path, oracles_dir, work_dir, env):
-    txt = open(s5_out_path).read()
+    with open(s5_out_path) as f:
+        txt = f.read()
     rows = re.findall(
         r"^S5_DATA120\s+\d+\s+([-0-9.eE+]+)\s+([-0-9.eE+]+)\s+([-0-9.eE+]+)",
         txt,
@@ -144,7 +146,8 @@ def run_s6_single_nuts(exe, data_path, out_csv, seed, env):
 
 
 def verify_s6(s6_out_path, oracles_dir, cmdstan_dir, work_dir, env, coverage_reps):
-    txt = open(s6_out_path).read()
+    with open(s6_out_path) as f:
+        txt = f.read()
     rows = re.findall(r"^S6_DATA200\s+\d+\s+([-0-9.eE+]+)\s+([-0-9.eE+]+)", txt, re.M)
     if len(rows) != 200:
         raise RuntimeError(f"Expected 200 S6_DATA200 rows, got {len(rows)}")
