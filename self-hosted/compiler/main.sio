@@ -51,9 +51,9 @@ use resolve::scope::*
 use resolve::mod::{resolve_modules, resolve_program, ResolveBatchResult}
 use module_native_driver::{compile_multimodule_native, compile_multimodule_native_advanced, compile_multimodule_native_with_ir, compile_multimodule_native_maybe_streaming_for_target, compile_multimodule_llvm}
 use module_frontend::{module_frontend_identity_pass}
-use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_multimodule_ir_into, load_multimodule_ir_fn_count_traced, load_multimodule_ir_probe_summary, load_multimodule_ir_probe_summary_traced, empty_load_multimodule_ir_trace, module_frontend_compile_imported_to_file, module_frontend_compile_imported_to_file_for_target}
-use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList}
-use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into}
+use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_multimodule_ir_into, load_multimodule_ir_fn_count_traced, load_multimodule_ir_probe_summary, load_multimodule_ir_probe_summary_traced, empty_load_multimodule_ir_trace, module_frontend_compile_imported_to_file, module_frontend_compile_imported_to_file_for_target, module_frontend_compile_imported_to_file_for_target_with_preflight}
+use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList, module_frontend_preflight_shared_active}
+use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into, module_frontend_file_maybe_has_use, module_frontend_preflight_check_single_shared, module_frontend_preflight_collect_shared_into, module_frontend_preflight_identity_shared, module_frontend_preflight_prepare_shared, module_frontend_preflight_publish_shared, module_frontend_preflight_session_end}
 use check::check::{checker_swap_native_libm}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
@@ -1818,6 +1818,14 @@ fn run_emit_lean_obligations(args: ArgList, flag_index: i64) with IO, Mut, Panic
 }
 
 fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Panic, Div, Alloc {
+    let ok = compiler_visibility_preflight_with_handoff(source_path)
+    module_frontend_preflight_session_end()
+    ok
+}
+
+fn compiler_visibility_preflight_with_handoff(
+    source_path: string
+) -> bool with IO, Mut, Panic, Div, Alloc {
     // Copilot review (PR #2515): AST_PATH_RANGE_NAME_OVERFLOWED and
     // AST_NAMED_ITEM_TERMINAL_OVERFLOWED (parser/ast.sio) are durable
     // process-global flags this function's own verdicts below fold in
@@ -1832,8 +1840,10 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
     // across every LATER, unrelated `check` call, which then failed on
     // source that never overflowed. Reset both here too, before the
     // closure walk that first exercises them.
-    ast_path_range_name_reset()
-    ast_named_item_terminal_reset()
+    // Keep the large AST array in the producer's own stack frame. The
+    // self-hosted ABI's large-array out-parameter path can corrupt an earlier
+    // Program when a later module is stored, while the same array is stable
+    // when its entire preflight/identity/check sequence stays in one frame.
     var closure = ModuleClosure {
         paths: [""; 256],
         edge_callers: [""; 1024],
@@ -1848,7 +1858,7 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
         parse_failed: false,
         parse_failed_path: "",
     }
-    if !module_frontend_collect_ast_closure_into(source_path, &!closure) {
+    if !module_frontend_preflight_collect_shared_into(source_path, &!closure) {
         // Report the field that EXPLAINS the failure, not only the three that
         // happen to look healthy.
         //
@@ -1885,42 +1895,12 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
             print("\n")
             unresolved_i = unresolved_i + 1
         }
+        module_frontend_preflight_session_end()
         return false
     }
 
-    var programs: [Program; 256] = [Program { module_path: empty_path(), items: None }; 256]
-    // One check = one global side table for the whole closure, the same
-    // contract preflight_multimodule_frontend gives compile: reset once, then
-    // accumulate every module. Without this each reload reset the tables, so
-    // the checker saw only the last-parsed module's globals -- a `var SCALE`
-    // beside an imported `pub let SCALE` counted one declaration, read as a
-    // unique constant, and refused the local write with a false E003.
-    ast_reset_global_var_inits()
-    let saved_gvi_suppress = GLOBAL_VAR_INIT_SUPPRESS_RESET
-    GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
-    var load_index: i64 = 0
-    while load_index < closure.node_count {
-        parser_reset_last_errors()
-        programs[load_index] = load_module_file(closure.paths[load_index])
-        if parser_last_error_count() > 0 {
-            GLOBAL_VAR_INIT_SUPPRESS_RESET = saved_gvi_suppress
-            print("run_check_mode: AST reload failed for ")
-            println(closure.paths[load_index])
-            return false
-        }
-        load_index = load_index + 1
-    }
-    GLOBAL_VAR_INIT_SUPPRESS_RESET = saved_gvi_suppress
-
     if closure.node_count == 1 && closure.edge_count == 0 {
-        // Preserve the specialized list itself. The bootstrap drops nested
-        // field-in-array stores, so writing programs[0].items here discarded
-        // a correctly specialized fn(T)->T before preflight typechecking it.
-        let single_specialized_items = specialize_generics(programs[0].items)
-        let single_verdict = module_frontend_check_items_with_source_context(
-            single_specialized_items,
-            source_path
-        )
+        let single_verdict = module_frontend_preflight_check_single_shared(source_path)
         // Round 12 (review comment 4100990481): a named-item-terminal
         // registry overflow (ast_named_item_terminal_overflowed(),
         // parser/ast.sio) was previously only propagated through
@@ -1939,7 +1919,16 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
         // but otherwise-valid qualifier silently degraded to the non-fatal
         // W044 path / legacy mangled-stub fallback instead of failing this
         // verdict.
-        return !(spec_report_any_specializer_failure() || single_verdict != 0 || ast_named_item_terminal_overflowed() || spec_item_module_overflowed() || ast_path_range_name_overflowed())
+        let ok = !(spec_report_any_specializer_failure() || single_verdict != 0 || ast_named_item_terminal_overflowed() || spec_item_module_overflowed() || ast_path_range_name_overflowed())
+        print("share-preflight: typecheck_count=1 modules=1 verdict=")
+        print_int(single_verdict)
+        print("\n")
+        if !ok {
+            module_frontend_preflight_session_end()
+        } else {
+            module_frontend_preflight_publish_shared(closure.paths, closure.node_count, single_verdict)
+        }
+        return ok
     }
 
     // #2773: one struct name, two different definitions in two loaded modules
@@ -1950,11 +1939,11 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
     // resolved exactly as compilation resolves them, otherwise check rejects a
     // program that compiles (this path used to run the struct check only, so an
     // imported `pub fn measure` still bound to the builtin here).
-    if !module_frontend_identity_pass(&! programs, closure.paths, closure.node_count) {
+    if !module_frontend_preflight_identity_shared(closure.paths, closure.node_count) {
         print("run_check_mode: module identity pass failed\n")
+        module_frontend_preflight_session_end()
         return false
     }
-
     print("run_check_mode: about to check ")
     print_int(closure.node_count)
     print(" modules\n")
@@ -1967,45 +1956,11 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
     // substitution at each call site, so the specialized copies need no
     // second check. Fall back to the plain multi-module checker when no
     // generic was instantiated, so ordinary multi-module code stays identical.
-    var merged: Option<Box<ItemList>> = None
-    var mi: i64 = closure.node_count - 1
-    while mi >= 0 {
-        merged = spec_append_item_lists(programs[mi as usize].items, merged)
-        mi = mi - 1
-    }
-    let specialized = specialize_generics_multi(merged, &! programs, closure.node_count)
-    var verdict: i64 = 0
-    if spec_last_instantiated() {
-        if str_eq(read_env("SOUNIO_MM_SPEC_TRACE"), "1") {
-            print("run_check_mode: generic-typecheck over merged ")
-            print_int(closure.node_count)
-            print(" modules\n")
-        }
-        // check_items_verdict_boot4 allocates ONE Checker whose current_module_id
-        // never leaves 0 (see check_items_verdict_boot4_with_module_map's own
-        // comment): checker_path_qualifier_all_modules_known and every
-        // defining_module_id-keyed check silently compared every module's own
-        // items against module 0's registrations here, regardless of which
-        // module actually declared them. check_items_verdict_boot4_with_module_map
-        // fixes this by attributing each item in `specialized` back to its real
-        // declaring module via check::specializer's item->module registry
-        // (populated by the specialize_generics_multi call just above).
-        // Copilot review (PR #2515), comment 4113458034: also pass `programs`/
-        // `closure.node_count` through for the real per-module AstPath
-        // (current_module), not just the id.
-        // SOUNIO_CHECK_GENERIC_BODIES=0 restores the pre-S3 behaviour: check the
-        // specialized list, which drops never-instantiated templates.
-        if spec_generic_body_check_enabled() {
-            verdict = check_items_verdict_boot4_with_module_map(merged, empty_path(), &!programs, closure.node_count)
-        } else {
-            verdict = check_items_verdict_boot4_with_module_map(specialized, empty_path(), &!programs, closure.node_count)
-        }
-    } else {
-        verdict = check_modules_verdict_boot4_with_visibility(
-            &!programs,
-            closure.node_count,
-            true
-        )
+    let verdict = module_frontend_preflight_prepare_shared(closure.node_count)
+    if str_eq(read_env("SOUNIO_MM_SPEC_TRACE"), "1") && spec_last_instantiated() {
+        print("run_check_mode: generic-typecheck over merged ")
+        print_int(closure.node_count)
+        print(" modules\n")
     }
     print("run_check_mode: verdict=")
     print_int(verdict)
@@ -2035,7 +1990,13 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
     if ast_path_range_name_overflowed() {
         print("run_check_mode: a qualifier path exceeded the 384-byte Name buffer while joining; qualified-call checking is incomplete for whichever call(s) hit that overlong qualifier\n")
     }
-    !(spec_report_any_specializer_failure() || verdict != 0 || ast_named_item_terminal_overflowed() || spec_item_module_overflowed() || ast_path_range_name_overflowed())
+    let ok = !(spec_report_any_specializer_failure() || verdict != 0 || ast_named_item_terminal_overflowed() || spec_item_module_overflowed() || ast_path_range_name_overflowed())
+    if !ok {
+        module_frontend_preflight_session_end()
+        return false
+    }
+    module_frontend_preflight_publish_shared(closure.paths, closure.node_count, verdict)
+    true
 }
 
 fn run_science_boundary_closure_report(
@@ -3148,7 +3109,7 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     if !compiler_preflight_source_input(source_path) {
         panic("native-v2-compile failed: source not readable")
     }
-    if !compiler_visibility_preflight(source_path) {
+    if !compiler_visibility_preflight_with_handoff(source_path) {
         panic("native-v2-compile failed: visibility preflight")
     }
     // Self-falsifying compiler rung: after type-check (preflights above),
@@ -3156,14 +3117,16 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     if verify_claims {
         let claim_fail_count = claim_executor_verify(source_path)
         if claim_fail_count != 0 {
+            module_frontend_preflight_session_end()
             panic("native-v2-compile aborted: verify-claims gate failure")
         }
     }
     // The boxed compile-to-file route is SRET-safe for both imported and
     // single-module programs. MultiModuleIrResult.module is now Box<IrModule>
     // (no densify at the legacy load API); prefer this file route for large IR.
-    let rc = module_frontend_compile_imported_to_file_for_target(source_path, out_path, optimize, requested_target, explicit_target)
+    let rc = module_frontend_compile_imported_to_file_for_target_with_preflight(source_path, out_path, optimize, requested_target, explicit_target)
     let _restored_math = checker_swap_native_libm(previous_math)
+    module_frontend_preflight_session_end()
     rc
 }
 
@@ -5259,7 +5222,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
-    if !compiler_visibility_preflight(opts.input_file) {
+    if !compiler_visibility_preflight_with_handoff(opts.input_file) {
         // The name is historical and MISLEADING: this preflight runs the whole multi-module
         // typecheck (E012/E137/... included), not just the E176 visibility rules, and it also
         // fails when a module in the closure did not PARSE. The diagnostics printed above this
@@ -5281,12 +5244,15 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
     }
 
     if opts.emit_manifest {
-        return compile_emit_manifest_json_from_source(opts.input_file)
+        let manifest_result = compile_emit_manifest_json_from_source(opts.input_file)
+        module_frontend_preflight_session_end()
+        return manifest_result
     }
 
     if str_eq(opts.target, "llvm") {
         let llvm_exit = compile_multimodule_llvm(opts.input_file, opts.output_file, opts.optimize)
         if llvm_exit == 0 {
+            module_frontend_preflight_session_end()
             return CompileResult {
                 success: true,
                 errors: compile_errors_new(),
@@ -5296,6 +5262,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
 
         var llvm_errors = compile_errors_new()
         llvm_errors = compile_errors_push(llvm_errors, "error: multimodule llvm compilation failed")
+        module_frontend_preflight_session_end()
         return CompileResult {
             success: false,
             errors: llvm_errors,
@@ -5303,10 +5270,8 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
-    let main_prog = load_module_file(opts.input_file)
-    let main_imports = extract_imports_from_ast(main_prog)
     let requested_target_spec = native_resolve_target(opts.target, "auto", false)
-    if main_imports.count > 0 &&
+    if module_frontend_file_maybe_has_use(opts.input_file) &&
        requested_target_spec.arch_id == ARCH_X86_64() &&
        requested_target_spec.os_id == OS_LINUX() &&
        !str_eq(opts.target, "wasm") {
@@ -5327,6 +5292,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
             opts.cache_stats
         )
         if thin_exit == 0 {
+            module_frontend_preflight_session_end()
             return CompileResult {
                 success: true,
                 errors: compile_errors_new(),
@@ -5336,6 +5302,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
 
         var thin_errors = compile_errors_new()
         thin_errors = compile_errors_push(thin_errors, "error: multimodule native thin-link compilation failed")
+        module_frontend_preflight_session_end()
         return CompileResult {
             success: false,
             errors: thin_errors,
@@ -5343,25 +5310,26 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
-    compile_after_multimodule_dispatch(opts, main_prog, main_imports, requested_target_spec)
+    let final_result = compile_after_multimodule_dispatch(opts)
+    module_frontend_preflight_session_end()
+    final_result
 }
 
 fn compile_after_multimodule_dispatch(
-    opts: CompilerOptions,
-    main_prog: Program,
-    main_imports: ImportList,
-    requested_target_spec: NativeTargetSpec
+    opts: CompilerOptions
 ) -> CompileResult with IO, Mut, Panic, Div, Alloc {
-    let early_frontend_preflight = preflight_multimodule_frontend(opts.input_file)
-    let early_preflight_parse_errors = parser_last_error_count()
-    if !early_frontend_preflight.ok || early_preflight_parse_errors > 0 {
-        compiler_print_ir_preflight_failure(early_frontend_preflight.error_msg)
-        var early_type_errors = compile_errors_new()
-        early_type_errors = compile_errors_push(early_type_errors, "error: type checking preflight failed")
-        return CompileResult {
-            success: false,
-            errors: early_type_errors,
-            output: "",
+    if !module_frontend_preflight_shared_active() {
+        let early_frontend_preflight = preflight_multimodule_frontend(opts.input_file)
+        let early_preflight_parse_errors = parser_last_error_count()
+        if !early_frontend_preflight.ok || early_preflight_parse_errors > 0 {
+            compiler_print_ir_preflight_failure(early_frontend_preflight.error_msg)
+            var early_type_errors = compile_errors_new()
+            early_type_errors = compile_errors_push(early_type_errors, "error: type checking preflight failed")
+            return CompileResult {
+                success: false,
+                errors: early_type_errors,
+                output: "",
+            }
         }
     }
 

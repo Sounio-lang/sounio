@@ -11,7 +11,7 @@ use ir::opt_cleanup::{OcpCleanupModuleReceipt, opt_cleanup_module_inplace, OCP_S
 use io::env::{read_env}
 use lexer::span::{srcmap_note_stdlib_root}
 use io::trace::{io_trace_i64_string}
-use check::mod::{check_items_verdict_boot4, check_items_verdict_boot4_with_module_map, check_items_verdict_boot4_with_ontocache_sidecar, check_modules_verdict_boot4, check_program_epistemic_into, check_program_with_artifacts, checker_to_ir_epistemic_into, checker_apply_ir_metadata, checker_apply_ir_ontology_parameter_links_from_items}
+use check::mod::{check_items_verdict_boot4, check_items_verdict_boot4_with_module_map, check_items_verdict_boot4_with_ontocache_sidecar, check_modules_verdict_boot4, check_modules_verdict_boot4_with_visibility, check_program_epistemic_into, check_program_with_artifacts, checker_to_ir_epistemic_into, checker_apply_ir_metadata, checker_apply_ir_ontology_parameter_links_from_items}
 use ir::lower::{lower_hard_error_report, lower_program_to_ir_trace, lower_program_to_ir_with_epistemic_trace, lower_program_to_ir_summary_flat_owned_with_epistemic_ref, lower_program_bodies_from_summary_flat_with_epistemic_ref, lower_program_bodies_from_summary_with_epistemic_boxed_owned, lower_dep_program_items_into_acc_with_externs, lower_hard_error_reset, lower_compile_error_scope_begin, lower_compile_error_scope_end, lower_hard_error_pending, lower_note_merge_fn_overflow, lower_merge_fn_overflowed, lower_merge_state_reset, lower_rgn_merge_check, lower_rgn_merge_vetoed, lower_rgn_veto_regions, ir_instr_census_report, fo_preregister_program_items_multipass, fo_xfer_global_reset, lower_use_module_reset, lower_set_current_module_id, lower_set_skip_use_recollect_for_merged, lower_fn_tuple_arr_reset, lower_fn_tuple_f64_arrays_collect}
 use native::codegen_x86_linux::{compile_native_v2_preview_to_file, native_resolve_target, native_v2_builtin_id_for_name, native_v2_builtin_returns_float, ARCH_X86_64, OS_LINUX, ARCH_AARCH64, OS_MACOS}
 use check::knowledge_context::{knowledge_context_validate_items, knowledge_context_validate_items_values_only}
@@ -24,6 +24,17 @@ use private_fn_identity::{private_fn_identity_apply, module_struct_identity_chec
 use check::specializer::{specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
 use check::mod::{check_items_verdict_boot4_with_module_path}
 use ir::lower::{lower_program_to_ir_summary_box_with_epistemic_ref, lower_program_to_ir_summary_box_with_externs_ref}
+
+// Explicit compile handoff populated by compiler_visibility_preflight. This is
+// process-global because the self-hosted ABI cannot return a 256-Program
+// session by value safely; ACTIVE is the ownership/lifetime bit and is cleared
+// only after the lowering consumer's compile-end barrier.
+var MF_PREFLIGHT_SHARED_ACTIVE: i64 = 0
+var MF_PREFLIGHT_SHARED_COUNT: i64 = 0
+var MF_PREFLIGHT_SHARED_VERDICT: i64 = 0
+var MF_PREFLIGHT_SHARED_PATHS: [string; 256] = [""; 256]
+var MF_PREFLIGHT_SHARED_PROGRAMS: [Program; 256] = [mf_empty_program(); 256]
+var MF_PREFLIGHT_SHARED_SPECIALIZED: Option<Box<ItemList>> = None
 
 // TEST-ONLY: SOUNIO_IR_NAME_POOL_LIMIT=<n> lowers the IR name-id pool's id cap to
 // min(n, IR_NAME_POOL_MAX) so scripts/ci/madaros_name_pool_overflow_gate.sh can
@@ -89,10 +100,25 @@ fn module_frontend_global_init_compile_begin() with IO, Mut, Panic, Div {
     // ir_instr_arena_alloc instead.
 }
 
+// Shared-preflight bracket: lowerer state is fresh, while parser/global-init
+// and checker evidence produced by the preflight remains intact.
+fn module_frontend_global_init_compile_begin_shared() with IO, Mut, Panic, Div {
+    module_frontend_apply_name_pool_limit()
+    OCP_RESEARCH_EXACT_INTEGRAL_CENTER = 0
+    lower_hard_error_reset()
+    lower_merge_state_reset()
+    lower_compile_error_scope_begin()
+    lower_use_module_reset()
+}
+
 fn module_frontend_global_init_compile_end() with Mut {
     OCP_RESEARCH_EXACT_INTEGRAL_CENTER = 0
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 0
     lower_compile_error_scope_end()
+    MF_PREFLIGHT_SHARED_ACTIVE = 0
+    MF_PREFLIGHT_SHARED_COUNT = 0
+    MF_PREFLIGHT_SHARED_VERDICT = 0
+    MF_PREFLIGHT_SHARED_SPECIALIZED = None
 }
 
 // Memoised: read_env allocates and the runtime allocator never reclaims,
@@ -3332,6 +3358,83 @@ fn visited_contains(visited: [string; 256], count: i64, path: string) -> bool wi
     false
 }
 
+// A preflight session is the compile boundary for the parser side tables. The
+// caller keeps it open when the native front-half will consume the parsed ASTs;
+// standalone closure/report callers close it immediately after the walk.
+pub fn module_frontend_preflight_session_begin() with IO, Mut, Panic, Div {
+    module_frontend_apply_name_pool_limit()
+    ast_reset_global_var_inits()
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
+    MF_PREFLIGHT_SHARED_ACTIVE = 0
+    MF_PREFLIGHT_SHARED_COUNT = 0
+    MF_PREFLIGHT_SHARED_VERDICT = 0
+    MF_PREFLIGHT_SHARED_SPECIALIZED = None
+    // These flags are durable across check calls. Reset once before the shared
+    // load, then retain their evidence through checking and lowering.
+    ast_path_range_name_reset()
+    ast_named_item_terminal_reset()
+}
+
+pub fn module_frontend_preflight_session_end() with Mut {
+    GLOBAL_VAR_INIT_SUPPRESS_RESET = 0
+    MF_PREFLIGHT_SHARED_ACTIVE = 0
+    MF_PREFLIGHT_SHARED_COUNT = 0
+    MF_PREFLIGHT_SHARED_VERDICT = 0
+    MF_PREFLIGHT_SHARED_SPECIALIZED = None
+}
+
+pub fn module_frontend_preflight_shared_active() -> bool {
+    MF_PREFLIGHT_SHARED_ACTIVE == 1
+}
+
+// The producer owns the canonical AST array in this module-global handoff.
+// Passing a 256-Program array through a caller frame is not ABI-safe in the
+// self-hosted bootstrap: a later indexed Program store can leave an earlier
+// ItemList unreadable. Keeping the array global also makes the lifetime barrier
+// explicit: ACTIVE is set only after all producer checks have completed.
+pub fn module_frontend_preflight_collect_shared_into(
+    main_path: string,
+    out: &! ModuleClosure
+) -> bool with IO, Mut, Panic, Div, Alloc {
+    module_frontend_collect_ast_closure_programs_into(main_path, out)
+}
+
+pub fn module_frontend_preflight_identity_shared(
+    file_paths: [string; 256],
+    loaded: i64
+) -> bool with IO, Mut, Panic, Div, Alloc {
+    module_frontend_pfi_note_use_targets_from_source(file_paths, loaded)
+    module_frontend_private_fn_identity_ok(&! MF_PREFLIGHT_SHARED_PROGRAMS, loaded)
+}
+
+pub fn module_frontend_preflight_check_single_shared(source_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let specialized_items = specialize_generics(MF_PREFLIGHT_SHARED_PROGRAMS[0].items)
+    module_frontend_check_items_with_source_context(specialized_items, source_path)
+}
+
+pub fn module_frontend_preflight_prepare_shared(loaded: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
+    module_frontend_preflight_prepare_programs(
+        &! MF_PREFLIGHT_SHARED_PROGRAMS,
+        loaded,
+        &! MF_PREFLIGHT_SHARED_SPECIALIZED
+    )
+}
+
+pub fn module_frontend_preflight_publish_shared(
+    paths: [string; 256],
+    count: i64,
+    verdict: i64
+) with Mut {
+    var i: i64 = 0
+    while i < count && i < 256 {
+        MF_PREFLIGHT_SHARED_PATHS[i as usize] = paths[i as usize]
+        i = i + 1
+    }
+    MF_PREFLIGHT_SHARED_COUNT = count
+    MF_PREFLIGHT_SHARED_VERDICT = verdict
+    MF_PREFLIGHT_SHARED_ACTIVE = 1
+}
+
 // Caller-owned AST closure shared by visibility checking and boundary reports.
 // Missing imports and capacity saturation are data, never implicit success.
 pub struct ModuleClosure {
@@ -3399,10 +3502,16 @@ fn closure_trace(step: string) with IO, Mut, Panic, Div {
     let _written = write_file("/tmp/sounio-preflight-trace.txt", buf, pos)
 }
 
-pub fn module_frontend_collect_ast_closure_into(
+// Load the complete closure into the module-global canonical Program array. The old closure walker
+// parsed the main module once to seed the queue and then parsed every queued
+// module again, throwing the first AST away. This is the producer side of the
+// preflight handoff: every explicit and implicit module is parsed exactly once,
+// and the global initializer table remains live for the lowering consumer.
+pub fn module_frontend_collect_ast_closure_programs_into(
     main_path: string,
     out: &!ModuleClosure
 ) -> bool with IO, Mut, Panic, Div, Alloc {
+    module_frontend_preflight_session_begin()
     closure_trace("enter")
     closure_trace(main_path)
     (*out).node_count = 0
@@ -3428,23 +3537,24 @@ pub fn module_frontend_collect_ast_closure_into(
         (*out).parse_failed_path = main_path
         return false
     }
+    MF_PREFLIGHT_SHARED_PROGRAMS[0] = main_prog
     (*out).paths[0] = main_path
     (*out).node_count = 1
 
     var work_front: i64 = 0
-    while work_front < (*out).node_count {
+    var implicit_f128_checked = false
+    var bfs_again = true
+    while bfs_again {
+        bfs_again = false
+        while work_front < (*out).node_count {
         let caller_path = (*out).paths[work_front]
         closure_trace("module")
         closure_trace(caller_path)
-        let cur_dir = module_frontend_path_directory_slice(caller_path)
-        parser_reset_last_errors()
-        let work_prog = load_module_file(caller_path)
-        if parser_last_error_count() > 0 {
-            (*out).parse_failed = true
-            (*out).parse_failed_path = caller_path
-            work_front = (*out).node_count
-        }
-        let imports = extract_imports_from_ast(work_prog)
+        // Scan import declarations from the source bytes without invoking the
+        // parser. The already-loaded AST remains untouched for identity and
+        // checking; the old by-value AST extractor could consume its ItemList
+        // before the lowering consumer received it.
+        let imports = module_frontend_import_files_from_source(caller_path)
         if imports.overflowed {
             // More `use` statements than ImportList can hold. Reported through the same channel as
             // the walker's own caps so the closure is never silently incomplete.
@@ -3452,7 +3562,7 @@ pub fn module_frontend_collect_ast_closure_into(
         }
         var i: i64 = 0
         while i < imports.count && !(*out).parse_failed {
-            let dependency_path = resolve_import_file_path(imports.paths[i], cur_dir)
+            let dependency_path = imports.paths[i]
             if (*out).edge_count < 1024 {
                 let edge_index = (*out).edge_count
                 (*out).edge_callers[edge_index] = caller_path
@@ -3466,7 +3576,7 @@ pub fn module_frontend_collect_ast_closure_into(
                 if (*out).unresolved_count < 256 {
                     let unresolved_index = (*out).unresolved_count
                     (*out).unresolved_callers[unresolved_index] = caller_path
-                    (*out).unresolved_imports[unresolved_index] = use_path_to_string(imports.paths[i])
+                    (*out).unresolved_imports[unresolved_index] = dependency_path
                     (*out).unresolved_paths[unresolved_index] = dependency_path
                     (*out).unresolved_count = unresolved_index + 1
                 } else {
@@ -3478,26 +3588,113 @@ pub fn module_frontend_collect_ast_closure_into(
                 } else {
                     let node_index = (*out).node_count
                     (*out).paths[node_index] = dependency_path
+                    parser_reset_last_errors()
+                    let dependency_prog = load_module_file(dependency_path)
+                    if parser_last_error_count() > 0 {
+                        (*out).parse_failed = true
+                        (*out).parse_failed_path = dependency_path
+                    } else {
+                        MF_PREFLIGHT_SHARED_PROGRAMS[node_index as usize] = dependency_prog
+                    }
                     (*out).node_count = node_index + 1
                 }
             }
             i = i + 1
         }
-        work_front = work_front + 1
+            work_front = work_front + 1
+        }
+
+        // Match the imported front-half's implicit f128 helper imports while
+        // keeping them inside the same one-parse closure and side-table scope.
+        if !implicit_f128_checked && !(*out).parse_failed {
+            implicit_f128_checked = true
+            var mentions_f128 = false
+            var mi: i64 = 0
+            while mi < (*out).node_count && mi < 256 {
+                let module_prog = MF_PREFLIGHT_SHARED_PROGRAMS[mi as usize]
+                if spec_program_mentions_f128(&module_prog) {
+                    mentions_f128 = true
+                }
+                mi = mi + 1
+            }
+            if mentions_f128 {
+                let soft_rel: string = "math/softfloat_f128.sio"
+                let soft_path = module_frontend_resolve_import_relpath(soft_rel, module_frontend_path_directory_slice(main_path))
+                if !visited_contains((*out).paths, (*out).node_count, soft_path) {
+                    if (*out).node_count >= 256 {
+                        (*out).saturated = true
+                    } else if file_exists(soft_path) {
+                        let soft_index = (*out).node_count
+                        (*out).paths[soft_index] = soft_path
+                        parser_reset_last_errors()
+                        let soft_prog = load_module_file(soft_path)
+                        if parser_last_error_count() > 0 {
+                            (*out).parse_failed = true
+                            (*out).parse_failed_path = soft_path
+                        } else {
+                            MF_PREFLIGHT_SHARED_PROGRAMS[soft_index as usize] = soft_prog
+                            (*out).node_count = soft_index + 1
+                            bfs_again = true
+                        }
+                    }
+                }
+                let fmt_rel: string = "math/softfloat_f128_fmt.sio"
+                let fmt_path = module_frontend_resolve_import_relpath(fmt_rel, module_frontend_path_directory_slice(main_path))
+                if !(*out).parse_failed && !visited_contains((*out).paths, (*out).node_count, fmt_path) {
+                    if (*out).node_count >= 256 {
+                        (*out).saturated = true
+                    } else if file_exists(fmt_path) {
+                        let fmt_index = (*out).node_count
+                        (*out).paths[fmt_index] = fmt_path
+                        parser_reset_last_errors()
+                        let fmt_prog = load_module_file(fmt_path)
+                        if parser_last_error_count() > 0 {
+                            (*out).parse_failed = true
+                            (*out).parse_failed_path = fmt_path
+                        } else {
+                            MF_PREFLIGHT_SHARED_PROGRAMS[fmt_index as usize] = fmt_prog
+                            (*out).node_count = fmt_index + 1
+                            bfs_again = true
+                        }
+                    }
+                }
+            }
+        }
     }
     closure_trace("done")
+    if !(*out).saturated && !(*out).parse_failed && (*out).unresolved_count == 0 {
+        print("share-preflight: parsed_modules=")
+        print_int((*out).node_count)
+        print("\n")
+    }
     !(*out).saturated && !(*out).parse_failed && (*out).unresolved_count == 0
+}
+
+// Compatibility wrapper for reports that need only the closure. It now uses
+// the same single-parse producer, then closes the side-table session because no
+// lowering consumer follows it.
+pub fn module_frontend_collect_ast_closure_into(
+    main_path: string,
+    out: &!ModuleClosure
+) -> bool with IO, Mut, Panic, Div, Alloc {
+    let ok = module_frontend_collect_ast_closure_programs_into(main_path, out)
+    module_frontend_preflight_session_end()
+    ok
 }
 
 pub struct ImportPathList {
     pub paths: [string; 256],
     pub count: i64,
+    pub overflowed: bool,
+    pub named: [bool; 256],
 }
 
 fn import_path_list_empty() -> ImportPathList {
     ImportPathList {
         paths: [""; 256],
         count: 0,
+        overflowed: false,
+        named: [false; 256],
     }
 }
 
@@ -3591,7 +3788,7 @@ pub fn module_frontend_import_files_from_source(path: string) -> ImportPathList 
     let cur_dir = module_frontend_path_directory_slice(path)
     var line_start: i64 = 0
     var i: i64 = 0
-    while i <= n && imports.count < 256 {
+    while i <= n {
         let at_end = i == n
         let ch = if at_end { 10 as i8 } else { MODULE_FRONTEND_IMPORT_FILE_DATA[i as usize] }
         if ch == (10 as i8) {
@@ -3632,6 +3829,7 @@ pub fn module_frontend_import_files_from_source(path: string) -> ImportPathList 
                 let rel_path = module_frontend_extract_relpath_from_loaded(path_start, line_end)
                 if str_len(rel_path) > 0 {
                     var dep_path = module_frontend_resolve_import_relpath(rel_path, cur_dir)
+                    var named_import = false
                     // Named-import fallback: bare `use pkg::mod::sym` embeds the
                     // symbol as a path segment; strip it when the full relpath
                     // does not exist on disk (same rule as resolve_import_file_path).
@@ -3641,6 +3839,7 @@ pub fn module_frontend_import_files_from_source(path: string) -> ImportPathList 
                             let parent_dep = module_frontend_resolve_import_relpath(parent_rel, cur_dir)
                             if file_exists(parent_dep) {
                                 dep_path = parent_dep
+                                named_import = true
                                 // Copilot review (PR #2515), comment 4109848838:
                                 // this fallback branch resolves EXACTLY the
                                 // same "last segment is a named item, not a
@@ -3671,8 +3870,13 @@ pub fn module_frontend_import_files_from_source(path: string) -> ImportPathList 
                         }
                     }
                     if file_exists(dep_path) && !import_path_list_contains(imports, dep_path) {
-                        imports.paths[imports.count] = dep_path
-                        imports.count = imports.count + 1
+                        if imports.count < 256 {
+                            imports.paths[imports.count] = dep_path
+                            imports.named[imports.count] = named_import
+                            imports.count = imports.count + 1
+                        } else {
+                            imports.overflowed = true
+                        }
                     }
                 }
             }
@@ -7250,6 +7454,29 @@ fn module_frontend_pfi_note_use_targets(
     }
 }
 
+// Shared-preflight variant: import targets are recovered from the same source
+// scanner used by the closure BFS. This avoids moving an ItemList out of a
+// Program that is still live in the canonical shared handoff array; the identity
+// registry receives the same module target and named-import bit.
+fn module_frontend_pfi_note_use_targets_from_source(
+    file_paths: [string; 256],
+    loaded: i64
+) with IO, Mut, Panic, Div, Alloc {
+    pfi_use_map_reset()
+    var x: i64 = 0
+    while x < loaded && x < 256 {
+        pfi_use_map_module_begin(x)
+        let imports = module_frontend_import_files_from_source(module_frontend_load_string_slot(&file_paths, x))
+        var i: i64 = 0
+        while i < imports.count {
+            let target = module_frontend_pfi_find_loaded(file_paths, loaded, imports.paths[i])
+            pfi_use_map_note(x, target, imports.named[i])
+            i = i + 1
+        }
+        x = x + 1
+    }
+}
+
 // WP-A3 full prepare: merge → specialize → typecheck, and when a generic was
 // actually monomorphized, emit a monomorphized item list for single-module IR
 // lower (specializer design intent; see specializer.sio multi-module lane
@@ -7335,6 +7562,36 @@ fn module_frontend_specialized_prepare(
     // Out-param handoff (lean_single-safe). No programs[] mutation.
     // Some(...) is the authoritative "handled / collapse" signal for callers.
     *specialized_items_out = specialized_ir
+    verdict
+}
+
+// The authoritative preflight checker. It is deliberately the same
+// specialization/diagnostic machinery the imported front-half used to call,
+// with visibility enforcement retained on the ordinary multi-module branch.
+// The consumer receives `specialized_items_out` and therefore does not call
+// this function or any checker a second time.
+pub fn module_frontend_preflight_prepare_programs(
+    programs: &! [Program; 256],
+    count: i64,
+    specialized_items_out: &! Option<Box<ItemList>>
+) -> i64 with IO, Mut, Panic, Div, Alloc {
+    let prepared_verdict = module_frontend_specialized_prepare(programs, count, specialized_items_out)
+    var use_collapse = false
+    match *specialized_items_out {
+        Some(_) => { use_collapse = true }
+        None => { use_collapse = false }
+    }
+    var verdict: i64 = 0
+    if use_collapse {
+        verdict = prepared_verdict
+    } else {
+        verdict = check_modules_verdict_boot4_with_visibility(programs, count, true)
+    }
+    print("share-preflight: typecheck_count=1 modules=")
+    print_int(count)
+    print(" verdict=")
+    print_int(verdict)
+    print("\n")
     verdict
 }
 
@@ -7440,7 +7697,8 @@ fn module_frontend_merge_imported_box(
         return module_frontend_lower_direct_box_error("no_modules_loaded")
     }
 
-    if !module_frontend_private_fn_identity_ok(programs, loaded) {
+    let shared_preflight = MF_PREFLIGHT_SHARED_ACTIVE == 1
+    if !shared_preflight && !module_frontend_private_fn_identity_ok(programs, loaded) {
         return module_frontend_lower_direct_box_error("private_fn_identity_unresolved")
     }
 
@@ -7464,7 +7722,13 @@ fn module_frontend_merge_imported_box(
     // Wave12: specialize+collapse when generics instantiate so body lower
     // sees monomorphized items (not free-var templates).
     var specialized_items: Option<Box<ItemList>> = None
-    let prep_verdict = module_frontend_specialized_prepare(programs, loaded, &! specialized_items)
+    var prep_verdict: i64 = 0
+    if shared_preflight {
+        specialized_items = MF_PREFLIGHT_SHARED_SPECIALIZED
+        prep_verdict = MF_PREFLIGHT_SHARED_VERDICT
+    } else {
+        prep_verdict = module_frontend_specialized_prepare(programs, loaded, &! specialized_items)
+    }
     // Option occupancy is the collapse signal (not a (bool,i64) tuple — see prepare).
     var use_collapse = false
     match specialized_items {
@@ -7472,7 +7736,9 @@ fn module_frontend_merge_imported_box(
         None => { use_collapse = false }
     }
     var verdict: i64 = 0
-    if use_collapse {
+    if shared_preflight {
+        verdict = prep_verdict
+    } else if use_collapse {
         verdict = prep_verdict
     } else {
         verdict = check_modules_verdict_boot4(programs, loaded)
@@ -7669,6 +7935,19 @@ pub fn module_frontend_compile_imported_to_file_for_target(
     result
 }
 
+// Consumer entry used after compiler_visibility_preflight has published its
+// handoff. The implementation detects the active session and reuses its ASTs;
+// callers without a published session remain on the legacy isolated path.
+pub fn module_frontend_compile_imported_to_file_for_target_with_preflight(
+    main_path: string,
+    output_path: string,
+    optimize: bool,
+    requested_target: string,
+    explicit_target: bool
+) -> i32 with IO, Mut, Div, Panic, Alloc {
+    module_frontend_compile_imported_to_file_for_target(main_path, output_path, optimize, requested_target, explicit_target)
+}
+
 fn module_frontend_compile_imported_to_file_target_impl(
     main_path: string,
     output_path: string,
@@ -7677,31 +7956,53 @@ fn module_frontend_compile_imported_to_file_target_impl(
     explicit_target: bool,
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
     module_frontend_load_ocp_skip_mask()
-    parser_reset_last_errors()
+    let shared_preflight = MF_PREFLIGHT_SHARED_ACTIVE == 1
+    if !shared_preflight {
+        parser_reset_last_errors()
+    }
     // One reset + suppress for the full multi-mod load/typecheck/lower window so
     // imported module f64 constants (e.g. stats::densities::DE_LN_SQRT_2PI) remain
     // in GLOBAL_VAR_INIT_* until BSS slots are seeded at lower time.
-    module_frontend_global_init_compile_begin()
+    if shared_preflight {
+        module_frontend_global_init_compile_begin_shared()
+    } else {
+        module_frontend_global_init_compile_begin()
+    }
     print("imported_compile: begin\n")
     var trace = empty_load_multimodule_ir_trace()
-    print("imported_compile: load_begin\n")
-    let main_prog = load_module_file(main_path)
-    print("imported_compile: load_done\n")
-    if parser_last_error_count() > 0 {
-        print("Parse failed during imported compile\n")
-        module_frontend_global_init_compile_end()
-        return 1
+    var main_prog = mf_empty_program()
+    if !shared_preflight {
+        print("imported_compile: load_begin\n")
+        main_prog = load_module_file(main_path)
+        print("imported_compile: load_done\n")
+        if parser_last_error_count() > 0 {
+            print("Parse failed during imported compile\n")
+            module_frontend_global_init_compile_end()
+            return 1
+        }
     }
-
     var programs: [Program; 256] = [mf_empty_program(); 256]
     var file_paths: [string; 256] = [""; 256]
-    programs[0] = main_prog
-    module_frontend_store_string_slot(&! file_paths, 0, main_path)
-    var loaded: i64 = 1
+    var loaded: i64 = 0
+    if shared_preflight {
+        var shared_i: i64 = 0
+        while shared_i < MF_PREFLIGHT_SHARED_COUNT && shared_i < 256 {
+            programs[shared_i as usize] = MF_PREFLIGHT_SHARED_PROGRAMS[shared_i as usize]
+            module_frontend_store_string_slot(&! file_paths, shared_i, MF_PREFLIGHT_SHARED_PATHS[shared_i as usize])
+            shared_i = shared_i + 1
+        }
+        loaded = MF_PREFLIGHT_SHARED_COUNT
+    } else {
+        programs[0] = main_prog
+        module_frontend_store_string_slot(&! file_paths, 0, main_path)
+        loaded = 1
+    }
     var visited_paths: [string; 256] = [""; 256]
     var visited_count: i64 = 0
-    module_frontend_store_string_slot(&! visited_paths, 0, main_path)
-    visited_count = 1
+    if !shared_preflight {
+        module_frontend_store_string_slot(&! visited_paths, 0, main_path)
+        visited_count = 1
+    }
     var work_front: i64 = 0
     var dep_i: i64 = 0
     trace.loaded_modules = 1
@@ -7721,6 +8022,12 @@ fn module_frontend_compile_imported_to_file_target_impl(
     // desugar target still has no body — e.g. when the stdlib cannot be found.
     var implicit_f128_checked = false
     var bfs_again = true
+    if shared_preflight {
+        // The producer already ran the same explicit/implicit closure BFS.
+        work_front = loaded
+        implicit_f128_checked = true
+        bfs_again = false
+    }
     while bfs_again {
         bfs_again = false
         while work_front < loaded && loaded < 256 {
@@ -7831,8 +8138,12 @@ fn module_frontend_compile_imported_to_file_target_impl(
     print_int(loaded)
     print(" modules\n")
 
-    module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
-    if !module_frontend_private_fn_identity_ok(&! programs, loaded) {
+    if shared_preflight {
+        module_frontend_pfi_note_use_targets_from_source(file_paths, loaded)
+    } else {
+        module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    }
+    if !shared_preflight && !module_frontend_private_fn_identity_ok(&! programs, loaded) {
         print("Same-named functions or structs could not be disambiguated\n")
         module_frontend_global_init_compile_end()
         return 1
@@ -7874,7 +8185,21 @@ fn module_frontend_compile_imported_to_file_target_impl(
     // path. Ordinary multi-module (no instantiation) still uses per-module
     // check+lower.
     var specialized_items: Option<Box<ItemList>> = None
-    let prep_verdict = module_frontend_specialized_prepare(&! programs, loaded, &! specialized_items)
+    var prep_verdict: i64 = 0
+    if shared_preflight {
+        // The single-module producer intentionally keeps its original AST
+        // array intact; specialize its lowering list here without invoking a
+        // second checker. Multi-module generic lowering receives the exact
+        // post-DCE list produced by the producer.
+        if loaded == 1 {
+            specialized_items = specialize_generics(programs[0].items)
+        } else {
+            specialized_items = MF_PREFLIGHT_SHARED_SPECIALIZED
+        }
+        prep_verdict = MF_PREFLIGHT_SHARED_VERDICT
+    } else {
+        prep_verdict = module_frontend_specialized_prepare(&! programs, loaded, &! specialized_items)
+    }
     // Option occupancy is the collapse signal (not a (bool,i64) tuple — see prepare).
     var use_collapse = false
     match specialized_items {
@@ -7882,7 +8207,9 @@ fn module_frontend_compile_imported_to_file_target_impl(
         None => { use_collapse = false }
     }
     var verdict: i64 = 0
-    if use_collapse {
+    if shared_preflight {
+        verdict = prep_verdict
+    } else if use_collapse {
         verdict = prep_verdict
     } else {
         verdict = check_modules_verdict_boot4(&! programs, loaded)
@@ -9009,18 +9336,30 @@ pub fn preflight_multimodule_frontend(main_path: string) -> MultiModuleFrontendR
 // fresh Box (legacy load_multimodule_lower_program_traced returns IrModule by
 // value). Multi-mod keeps the merge Box end-to-end — no empty+densify pair.
 fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimoduleIrTrace) -> ModuleFrontendLowerDirectBoxResult with IO, Mut, Div, Panic, Alloc {
-    parser_reset_last_errors()
+    let shared_preflight = module_frontend_preflight_shared_active()
+    if !shared_preflight {
+        parser_reset_last_errors()
+    }
     // Same bracket as compile_imported_to_file: accumulate GLOBAL_VAR_INIT_* across
     // main + all deps so imported f64 constants survive multi-mod lower.
-    module_frontend_global_init_compile_begin()
-    var main_prog = load_module_file(main_path)
-    let main_parse_errors = parser_last_error_count()
-    if main_parse_errors > 0 {
-        print("Parse failed during IR lowering for module 0: ")
-        print_int(main_parse_errors)
-        print(" errors\n")
-        module_frontend_global_init_compile_end()
-        return module_frontend_lower_direct_box_error("parse_failed")
+    if shared_preflight {
+        module_frontend_global_init_compile_begin_shared()
+    } else {
+        module_frontend_global_init_compile_begin()
+    }
+    var main_prog = mf_empty_program()
+    if shared_preflight {
+        main_prog = MF_PREFLIGHT_SHARED_PROGRAMS[0]
+    } else {
+        main_prog = load_module_file(main_path)
+        let main_parse_errors = parser_last_error_count()
+        if main_parse_errors > 0 {
+            print("Parse failed during IR lowering for module 0: ")
+            print_int(main_parse_errors)
+            print(" errors\n")
+            module_frontend_global_init_compile_end()
+            return module_frontend_lower_direct_box_error("parse_failed")
+        }
     }
     if module_frontend_lower_trace_enabled() { print("module_frontend_full: main_loaded\n") }
     trace.loaded_modules = 1
@@ -9065,9 +9404,14 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
         trace.last_stage = "typecheck"
         if module_frontend_lower_trace_enabled() { print("module_frontend_lower: typecheck_begin\n") }
         main_prog.items = specialize_generics(main_prog.items)
-        let single_verdict_no_use = module_frontend_check_items_with_source_context(main_prog.items, main_path)
+        var single_verdict_no_use: i64 = 0
+        if shared_preflight {
+            single_verdict_no_use = MF_PREFLIGHT_SHARED_VERDICT
+        } else {
+            single_verdict_no_use = module_frontend_check_items_with_source_context(main_prog.items, main_path)
+        }
         if module_frontend_lower_trace_enabled() { print("module_frontend_lower: typecheck_done\n") }
-        if spec_report_any_specializer_failure() || single_verdict_no_use != 0 {
+        if (!shared_preflight && spec_report_any_specializer_failure()) || single_verdict_no_use != 0 {
             print("Type check failed during IR lowering for module 0\n")
             module_frontend_global_init_compile_end()
             return module_frontend_lower_direct_box_error("type_check_failed")
@@ -9104,9 +9448,14 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
         trace.last_stage = "typecheck"
         if module_frontend_lower_trace_enabled() { print("module_frontend_lower: typecheck_begin\n") }
         main_prog.items = specialize_generics(main_prog.items)
-        let single_verdict = module_frontend_check_items_with_source_context(main_prog.items, main_path)
+        var single_verdict: i64 = 0
+        if shared_preflight {
+            single_verdict = MF_PREFLIGHT_SHARED_VERDICT
+        } else {
+            single_verdict = module_frontend_check_items_with_source_context(main_prog.items, main_path)
+        }
         if module_frontend_lower_trace_enabled() { print("module_frontend_lower: typecheck_done\n") }
-        if spec_report_any_specializer_failure() || single_verdict != 0 {
+        if (!shared_preflight && spec_report_any_specializer_failure()) || single_verdict != 0 {
             print("Type check failed during IR lowering for module 0\n")
             module_frontend_global_init_compile_end()
             return module_frontend_lower_direct_box_error("type_check_failed")
@@ -9137,15 +9486,27 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
 
     var programs: [Program; 256] = [mf_empty_program(); 256]
     var file_paths: [string; 256] = [""; 256]
-    programs[0] = main_prog
-    module_frontend_store_string_slot(&! file_paths, 0, main_path)
     var loaded: i64 = 1
     var visited_paths: [string; 256] = [""; 256]
     var visited_count: i64 = 0
-    module_frontend_store_string_slot(&! visited_paths, 0, main_path)
-    visited_count = 1
     var work_front: i64 = 0
     var i: i64 = 0
+
+    if shared_preflight {
+        var shared_i: i64 = 0
+        while shared_i < MF_PREFLIGHT_SHARED_COUNT && shared_i < 256 {
+            programs[shared_i as usize] = MF_PREFLIGHT_SHARED_PROGRAMS[shared_i as usize]
+            module_frontend_store_string_slot(&! file_paths, shared_i, MF_PREFLIGHT_SHARED_PATHS[shared_i as usize])
+            shared_i = shared_i + 1
+        }
+        loaded = MF_PREFLIGHT_SHARED_COUNT
+        work_front = loaded
+    } else {
+        programs[0] = main_prog
+        module_frontend_store_string_slot(&! file_paths, 0, main_path)
+        module_frontend_store_string_slot(&! visited_paths, 0, main_path)
+        visited_count = 1
+    }
 
     while work_front < loaded && loaded < 256 {
         let work_imports = module_frontend_import_files_from_source(module_frontend_load_string_slot(&file_paths, work_front))
@@ -9189,7 +9550,11 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
 
     // Multi-mod: Box stays boxed through finalize. No densify here.
     // #2773: the `use` map private_fn_identity's pub phase resolves importers by.
-    module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    if shared_preflight {
+        module_frontend_pfi_note_use_targets_from_source(file_paths, loaded)
+    } else {
+        module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    }
     let merged = module_frontend_merge_imported_box(&! programs, loaded, trace)
     if !merged.ok {
         module_frontend_global_init_compile_end()
