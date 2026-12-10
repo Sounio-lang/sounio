@@ -1153,10 +1153,19 @@ fn knight_build_af_add_term(
     ir_fn_set(m, fid as usize, f)
 }
 
-fn knight_build_new(m: &! IrModule, fid: i64) with Mut, Panic, Div {
+fn knight_build_new(m: &! IrModule, fid: i64, fid_next_anon: i64, occ: bool) with Mut, Panic, Div {
     // Params: 0=name_ptr, 1=lo(f64), 2=hi(f64) -> Knowledge handle
     // Validates finite and ordered (lo <= hi) bounds; invalid bounds fail closed to vacuous.
-    var f = knight_init_fn(make_name("__sounio_knight_new"), 3, 0)
+    //
+    // occ == false: identity `quantity` -- the term is named and anon_id = 0, so every term
+    //   with the same name unifies (and cancels).
+    // occ == true (ADR-032 A1.4, `identity: occurrence(...)`): the term keeps its name as
+    //   provenance but takes a fresh anon_id from the runtime counter, so it matches only
+    //   itself (af_add_term unifies a nonzero anon_id by id, never by name). Two occurrences
+    //   never cancel, including two that carry the same label. A loss of cancellation is the
+    //   only error this can make.
+    let rt_name = if occ { make_name("__sounio_knight_new_occ") } else { make_name("__sounio_knight_new") }
+    var f = knight_init_fn(rt_name, 3, 0)
     kb_emit(&! f, ir_mark_float_reg(1))
     kb_emit(&! f, ir_mark_float_reg(2))
     let zero_f = kb_fimm(&! f, 0.0)
@@ -1194,7 +1203,12 @@ fn knight_build_new(m: &! IrModule, fid: i64) with Mut, Panic, Div {
     kb_iset(&! f, af, one_i, one_i)
     kb_iset(&! f, af, three_i, zero_i)
     kb_iset(&! f, af, four_i, 0)       // name_ptr
-    kb_iset(&! f, af, five_i, zero_i)  // anon_id = 0 (named)
+    if occ {
+        let occ_id = kb_call0_i(&! f, fid_next_anon, make_name("__sounio_knight_next_anon"))
+        kb_iset(&! f, af, five_i, occ_id)  // anon_id > 0: a distinct unknown per occurrence
+    } else {
+        kb_iset(&! f, af, five_i, zero_i)  // anon_id = 0 (named)
+    }
     kb_iset(&! f, af, six_i, one_f)    // coeff = 1.0
     kb_iset(&! f, af, seven_i, 1)      // lo
     kb_iset(&! f, af, eight_i, 2)      // hi
@@ -1982,16 +1996,18 @@ fn knight_build_binop(
 
 pub struct KnightRuntimeIds {
     pub fid_new: i64,
+    pub fid_new_occ: i64,
     pub fid_binop: i64,
     pub fid_iv: i64,
 }
 
 pub fn ir_ensure_knight_runtime(m: &! IrModule) -> KnightRuntimeIds with Mut, Panic, Div, Alloc {
     let fid_new = knight_find_or_reserve_fn(m, make_name("__sounio_knight_new"))
+    let fid_new_occ = knight_find_or_reserve_fn(m, make_name("__sounio_knight_new_occ"))
     let fid_binop = knight_find_or_reserve_fn(m, make_name("__sounio_knight_binop"))
     let fid_iv = knight_find_or_reserve_fn(m, make_name("__sounio_knight_iv"))
     if ir_fn_get(&(*m), fid_new as usize).instr_count > 0 {
-        return KnightRuntimeIds { fid_new: fid_new, fid_binop: fid_binop, fid_iv: fid_iv }
+        return KnightRuntimeIds { fid_new: fid_new, fid_new_occ: fid_new_occ, fid_binop: fid_binop, fid_iv: fid_iv }
     }
     let fid_str_eq = knight_find_or_reserve_fn(m, make_name("str_eq"))
     let fid_next_anon = knight_find_or_reserve_fn(m, make_name("__sounio_knight_next_anon"))
@@ -2023,7 +2039,8 @@ pub fn ir_ensure_knight_runtime(m: &! IrModule) -> KnightRuntimeIds with Mut, Pa
     knight_build_div_dir(m, fid_div_down, false, fid_tpe, fid_se_down)
     knight_build_div_dir(m, fid_div_up, true, fid_tpe, fid_se_up)
     knight_build_af_add_term(m, fid_add_term, fid_str_eq, fid_sum_err_abs, fid_add_up, fid_mul_up)
-    knight_build_new(m, fid_new)
+    knight_build_new(m, fid_new, fid_next_anon, false)
+    knight_build_new(m, fid_new_occ, fid_next_anon, true)
     knight_build_iv(m, fid_iv, fid_add_down, fid_add_up, fid_mul_down, fid_mul_up)
     knight_build_binop(
         m,
@@ -2040,5 +2057,5 @@ pub fn ir_ensure_knight_runtime(m: &! IrModule) -> KnightRuntimeIds with Mut, Pa
         fid_add_term,
         fid_iv
     )
-    KnightRuntimeIds { fid_new: fid_new, fid_binop: fid_binop, fid_iv: fid_iv }
+    KnightRuntimeIds { fid_new: fid_new, fid_new_occ: fid_new_occ, fid_binop: fid_binop, fid_iv: fid_iv }
 }

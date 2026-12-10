@@ -471,6 +471,13 @@ pub fn ns_cov_nonneg(table: *mut NoiseSetTable, a: i64, b: i64) -> bool with Mut
 // the same name with different bounds is a compile-time conflict (E314).
 // The Knightian source sets themselves reuse NoiseSetTable (a separate table
 // instance on Checker, kept apart from the aleatory noise-symbol table).
+//
+// ADR-032 Amendment A1.4: every source declares its identity. A `quantity`
+// source (site == 0) is shared by name as above. An `occurrence` source is one
+// unknown per call site: it gets its own slot keyed by (name, site) and never
+// shares an id with a quantity or with another occurrence, even one with the
+// same label. The name stays on the slot as provenance, and the bounds of every
+// slot carrying one name must agree (E314 is keyed by name in both modes).
 
 pub fn knight_source_cap() -> i64 { 256 }
 
@@ -480,15 +487,16 @@ pub struct KnightSourceTable {
     pub lo: [f64; 256],
     pub hi: [f64; 256],
     pub bounds_known: [i64; 256],
+    pub site: [i64; 256],        // 0 = quantity (shared by name); else occurrence call-site key
     pub count: i64,
     pub overflow: i64,
 }
 
-// 98304 + 256*8*4 + 8 + 8 = 106512 bytes.
-pub fn knight_source_table_bytes() -> i64 { 106512 }
+// 98304 + 256*8*5 + 8 + 8 = 108560 bytes.
+pub fn knight_source_table_bytes() -> i64 { 108560 }
 
 pub fn knight_source_table_alloc() -> *mut KnightSourceTable with Alloc {
-    heap_alloc(106512) as *mut KnightSourceTable
+    heap_alloc(108560) as *mut KnightSourceTable
 }
 
 fn knight_source_slot_matches(tbl: *mut KnightSourceTable, slot: i64, name: Name) -> bool with Mut, Panic, Div {
@@ -502,13 +510,19 @@ fn knight_source_slot_matches(tbl: *mut KnightSourceTable, slot: i64, name: Name
     true
 }
 
-// Register (or look up) a named Knightian source.
-// Returns (src_id, status):
-//   status == 0: ok (new or identical bounds for existing name)
-//   status == 1: invalid/non-constant/non-finite/reversed bounds, or conflicting
-//                bounds for an already-declared name (E314)
-//   status == 2: capacity exceeded (>256 distinct named sources; E178)
+// Register (or look up) a named Knightian `quantity` source.
 pub fn knight_source_register(tbl: *mut KnightSourceTable, name: Name, lo: f64, hi: f64, known: bool) -> (i64, i64) with Mut, Panic, Div {
+    knight_source_register_site(tbl, name, lo, hi, known, 0)
+}
+
+// Register (or look up) a Knightian source for identity `site`
+// (0 = quantity shared by name; otherwise an occurrence call-site key).
+// Returns (src_id, status):
+//   status == 0: ok (new, or the same (name, site) with identical bounds)
+//   status == 1: invalid/non-constant/non-finite/reversed bounds, or bounds that
+//                conflict with any source already declared under this name (E314)
+//   status == 2: capacity exceeded (>256 distinct sources; E178)
+pub fn knight_source_register_site(tbl: *mut KnightSourceTable, name: Name, lo: f64, hi: f64, known: bool, site: i64) -> (i64, i64) with Mut, Panic, Div {
     // Fail closed: never admit unknown, non-finite, or reversed bounds into the table.
     if !known {
         return (0 - 1, 1)
@@ -516,15 +530,22 @@ pub fn knight_source_register(tbl: *mut KnightSourceTable, name: Name, lo: f64, 
     if !((lo - lo) == 0.0) || !((hi - hi) == 0.0) || lo > hi {
         return (0 - 1, 1)
     }
+    // E314 is keyed by name in both modes: any slot under this name must agree.
+    var k: i64 = 0
+    while k < (*tbl).count {
+        if knight_source_slot_matches(tbl, k, name) {
+            if (*tbl).bounds_known[k as usize] == 0 {
+                return (k, 1)
+            }
+            if (*tbl).lo[k as usize] != lo || (*tbl).hi[k as usize] != hi {
+                return (k, 1)
+            }
+        }
+        k = k + 1
+    }
     var i: i64 = 0
     while i < (*tbl).count {
-        if knight_source_slot_matches(tbl, i, name) {
-            if (*tbl).bounds_known[i as usize] == 0 {
-                return (i, 1)
-            }
-            if (*tbl).lo[i as usize] != lo || (*tbl).hi[i as usize] != hi {
-                return (i, 1)
-            }
+        if knight_source_slot_matches(tbl, i, name) && (*tbl).site[i as usize] == site {
             return (i, 0)
         }
         i = i + 1
@@ -544,6 +565,7 @@ pub fn knight_source_register(tbl: *mut KnightSourceTable, name: Name, lo: f64, 
     (*tbl).lo[slot as usize] = lo
     (*tbl).hi[slot as usize] = hi
     (*tbl).bounds_known[slot as usize] = 1
+    (*tbl).site[slot as usize] = site
     (*tbl).count = slot + 1
     (slot, 0)
 }

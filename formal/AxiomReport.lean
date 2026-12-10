@@ -16,6 +16,7 @@ import EpistemicJoint
 import SCCore
 import N26FactorModel
 import N26Certificate
+import N26GroupModel
 
 -- EL+ saturation: complete and sound w.r.t. the derivation calculus `Der`.
 #print axioms Sounio.OntologyELPlus.subBPlusC_iff
@@ -73,6 +74,19 @@ import N26Certificate
 #print axioms Sounio.N26.W2_collapse_two
 #print axioms Sounio.N26.W3_refused
 #print axioms Sounio.N26.W3_asserted
+
+-- N-26 three-level group model (decision 23, station 1).
+#print axioms Sounio.N26.G1_var
+#print axioms Sounio.N26.G1_cov
+#print axioms Sounio.N26.rsum_singleton_mem
+#print axioms Sounio.N26.cov_fold_singleton
+#print axioms Sounio.N26.G2_move_up
+#print axioms Sounio.N26.G2_fold_iff
+#print axioms Sounio.N26.G2_explicit_counterexample
+#print axioms Sounio.N26.G3_aggregation_after_close
+#print axioms Sounio.N26.W5_within_patient_open
+#print axioms Sounio.N26.W5_close_two_moves_up
+#print axioms Sounio.N26.W5_fold_one_exact
 
 -- N-26 T4 assertion-conditioned verdict certificates.
 #print axioms Sounio.N26.reasonOf_none_iff
