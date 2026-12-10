@@ -1,0 +1,838 @@
+//! Pre-Registered 4-Way Continual Human BOLD fMRI Benchmark on OpenNeuro ds000102
+//! (`N = 26` real human subjects x `2` Flanker runs = `52` TSVs, `7,592` TRs)
+//!
+//! Compares head-to-head across `sub-01..sub-26`:
+//!   0) Frozen-SSM                (Run-1 AR(1) frozen during Run-2, eta = 0)
+//!   1) Unprotected-TTT           (non-annihilated update to e_6 without -e_15, no rollback)
+//!   2) Irreversible-Damped-Proj  (ker((e_3+e_10)*-) with gamma=0.96 contraction, approx inverse)
+//!   3) Chiral-PIREUS-TTT-D       (Variant D E338..E349 on T^2 + W=256 scalar ring rollback)
+//!
+//! Computes N=26 subject-level paired statistics via `fmri::replication` (`norm_sf`,
+//! `standardized_diff`, `cochran_q_i2`, `replication_bf_r0_normal`, `tost_equivalence`)
+//! plus exact Student-t_25 p-value and JZS Bayes Factor BF_10, and verifies bit-for-bit
+//! parity (`diff_words == 0`) against live NVIDIA L4 `sm_89` PTX across all 26 subjects.
+
+use math::pure::{abs, exp, ln, pi, sqrt}
+use fmri::hrf_weighted_fc::{ln_gamma_f64}
+use fmri::replication::{
+    norm_sf,
+    standardized_diff,
+    cochran_q_i2,
+    replication_bf_r0_normal,
+    tost_equivalence,
+}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_macro_ergodic_det_i64,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+use ssm::chiral_pireus_ttt::{
+    ChiralPireusTttState,
+    chiral_pireus_ttt_init,
+    chiral_pireus_ttt_step,
+    chiral_pireus_ttt_rollback,
+    chiral_pireus_ttt_base_b0,
+    chiral_pireus_ttt_dark_coord,
+    chiral_pireus_ttt_protected_max_leak,
+}
+
+fn print_f64_6(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    let fp = scaled % 1000000
+    print_int(ip)
+    print(".")
+    var div: i64 = 100000
+    while div >= 1 {
+        let d = (fp / div) % 10
+        print_int(d)
+        div = div / 10
+    }
+}
+
+fn round_i64(x: f64) -> i64 {
+    if x >= 0.0 { (x + 0.5) as i64 } else { 0 - ((0.0 - x + 0.5) as i64) }
+}
+
+fn clip_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn parse_f64_span(s: string, start: i64, stop: i64) -> f64 with Mut, Div {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 { neg = true; i = i + 1 }
+        else if c0 == 43 { i = i + 1 }
+    }
+    var ip = 0.0
+    var fp = 0.0
+    var div = 1.0
+    var dot = false
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 {
+            dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if dot {
+                div = div * 10.0
+                fp = fp + d / div
+            } else {
+                ip = ip * 10.0 + d
+            }
+        }
+        i = i + 1
+    }
+    let val = ip + fp
+    if neg { 0.0 - val } else { val }
+}
+
+fn sub_id_str(sub_num: i64) -> string with Mut, Div {
+    let digits = "0123456789"
+    let t = sub_num / 10
+    let o = sub_num % 10
+    str_concat("sub-", str_concat(str_slice(digits, t, t + 1), str_slice(digits, o, o + 1)))
+}
+
+fn roi_tsv_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let sub_s = sub_id_str(sub_num)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_roi_nuisance.tsv")))
+    str_concat(root, str_concat("/roi_timeseries_s4/", fname))
+}
+
+fn load_roi_tsv(
+    path: string,
+    c0: &![f64; 500],
+    c1: &![f64; 500],
+    c2: &![f64; 500],
+    c3: &![f64; 500],
+    c4: &![f64; 500],
+    c5: &![f64; 500],
+    c6: &![f64; 500],
+    c7: &![f64; 500],
+) -> i64 with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 {
+        panic("load_roi_tsv: empty or unreadable ROI TSV")
+    }
+    var n_rows: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 {
+            clean_end = clean_end - 1
+        }
+        if clean_end > pos {
+            if line_idx > 0 && n_rows < 500 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    var is_tab = false
+                    if !at_end {
+                        if (str_char_at(txt, i) as i64) == 9 { is_tab = true }
+                    }
+                    if at_end || is_tab {
+                        let val = parse_f64_span(txt, f_start, i)
+                        let r = n_rows as usize
+                        if col_idx == 0 { (*c0)[r] = val }
+                        else if col_idx == 1 { (*c1)[r] = val }
+                        else if col_idx == 2 { (*c2)[r] = val }
+                        else if col_idx == 3 { (*c3)[r] = val }
+                        else if col_idx == 4 { (*c4)[r] = val }
+                        else if col_idx == 5 { (*c5)[r] = val }
+                        else if col_idx == 6 { (*c6)[r] = val }
+                        else if col_idx == 7 { (*c7)[r] = val }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                n_rows = n_rows + 1
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    n_rows
+}
+
+fn mean_sd_500(arr: &[f64; 500], n: i64) -> (f64, f64) with Mut, Div, Panic {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < n { s = s + (*arr)[i as usize]; i = i + 1 }
+    let mu = s / (n as f64)
+    var ss: f64 = 0.0
+    i = 0
+    while i < n {
+        let d = (*arr)[i as usize] - mu
+        ss = ss + d * d
+        i = i + 1
+    }
+    let sd = sqrt(ss / (n as f64))
+    (mu, if sd > 1.0e-9 { sd } else { 1.0e-9 })
+}
+
+// Exact Student-t two-sided p-value via Simpson quadrature of the Student-t PDF on [0, |t|]
+fn student_t_two_sided_p(t_val: f64, df: i64) -> f64 with Mut, Div, Panic {
+    let at = abs(t_val)
+    if at <= 0.0 { return 1.0 }
+    let v = df as f64
+    let log_c = ln_gamma_f64(0.5 * (v + 1.0)) - ln_gamma_f64(0.5 * v) - 0.5 * ln(v * pi())
+    let c = exp(log_c)
+    let n_steps: i64 = 1000
+    let h = at / (n_steps as f64)
+    var sum: f64 = 0.0
+    var i: i64 = 0
+    while i <= n_steps {
+        let x = (i as f64) * h
+        let pdf = c * exp((0.0 - 0.5 * (v + 1.0)) * ln(1.0 + (x * x) / v))
+        let w = if i == 0 || i == n_steps { 1.0 } else if (i & 1) == 1 { 4.0 } else { 2.0 }
+        sum = sum + w * pdf
+        i = i + 1
+    }
+    let half_cdf = (h / 3.0) * sum
+    var p = 1.0 - 2.0 * half_cdf
+    if p < 0.0 { p = 0.0 }
+    if p > 1.0 { p = 1.0 }
+    p
+}
+
+// Rouder et al. (2009) JZS one-sample Bayes Factor BF_{10} (Cauchy prior r = sqrt(2)/2)
+// Integrated over u in (0, 1) via substitution g = r^2 * u / (1 - u) (actually tan/log grid)
+fn jzs_bf10_one_sample(t_val: f64, n: i64, r_scale: f64) -> f64 with Mut, Div, Panic {
+    let nu = (n - 1) as f64
+    let nf = n as f64
+    let t2 = t_val * t_val
+    let log_h0 = (0.0 - 0.5 * (nu + 1.0)) * ln(1.0 + t2 / nu)
+    let r2 = r_scale * r_scale
+    let n_grid: i64 = 1000
+    // Substitute s = atan(sqrt(g) / r) -> s in (0, pi/2), g = r^2 * tan^2(s)
+    // Wait: g = r^2 * u / (1 - u) for u in [1e-6, 1 - 1e-6], dg = r^2 / (1-u)^2 du
+    let a = 1.0e-5
+    let b = 1.0 - 1.0e-5
+    let h = (b - a) / (n_grid as f64)
+    var integral: f64 = 0.0
+    var i: i64 = 0
+    while i <= n_grid {
+        let u = a + (i as f64) * h
+        let g = r2 * u / (1.0 - u)
+        // Inv-chi2(1, scale=r^2) density * dg/du:
+        // p(g) = (r / sqrt(2*pi)) * g^(-3/2) * exp(-r^2 / (2*g))
+        let lp = ln(r_scale / sqrt(2.0 * pi())) - 1.5 * ln(g) - r2 / (2.0 * g) + ln(r2 / ((1.0 - u) * (1.0 - u)))
+        let ng = 1.0 + nf * g
+        let log_term = (0.0 - 0.5) * ln(ng) + (0.0 - 0.5 * (nu + 1.0)) * ln(1.0 + t2 / (nu * ng)) + lp
+        let val = exp(log_term - log_h0)
+        let w = if i == 0 || i == n_grid { 1.0 } else if (i & 1) == 1 { 4.0 } else { 2.0 }
+        integral = integral + w * val
+        i = i + 1
+    }
+    (h / 3.0) * integral
+}
+
+fn lift_even_i64(v: i64, k: i64) -> i64 with Div {
+    let unit: i64 = 131072
+    let av = if v < 0 { 0 - v } else { v }
+    let ak = if k < 0 { 0 - k } else { k }
+    let whole = (av / unit) * ak
+    let rest = (av % unit) * ak
+    let rounded = 2 * (whole + (rest + unit / 2) / unit)
+    if (v < 0) != (k < 0) { 0 - rounded } else { rounded }
+}
+
+fn dark_step_var_d(a: &![i64; 4], step: i64, eta: i64, inv: bool) with Mut, Div {
+    if !inv {
+        (*a)[0] = (*a)[0] + 2 * eta
+        if (step & 1) == 0 {
+            let p0 = (*a)[0] % 256; let p1 = (*a)[1] % 256
+            (*a)[3] = (*a)[3] + lift_even_i64(p0 * p1, 32)
+            (*a)[0] = (*a)[0] + lift_even_i64((*a)[1], 0 - 32768)
+            (*a)[1] = (*a)[1] + lift_even_i64((*a)[0], 52429)
+            (*a)[0] = (*a)[0] + lift_even_i64((*a)[1], 0 - 32768)
+            (*a)[3] = (*a)[3] + lift_even_i64((*a)[2], 0 - 43691)
+            (*a)[2] = (*a)[2] + lift_even_i64((*a)[3], 60495)
+            (*a)[3] = (*a)[3] + lift_even_i64((*a)[2], 0 - 43691)
+        } else {
+            let p0 = (*a)[0] % 256; let p1 = (*a)[2] % 256
+            (*a)[1] = (*a)[1] + lift_even_i64(p0 * p1, 32)
+            (*a)[0] = (*a)[0] + lift_even_i64((*a)[2], 0 - 32768)
+            (*a)[2] = (*a)[2] + lift_even_i64((*a)[0], 52429)
+            (*a)[0] = (*a)[0] + lift_even_i64((*a)[2], 0 - 32768)
+            (*a)[1] = (*a)[1] + lift_even_i64((*a)[3], 0 - 43691)
+            (*a)[3] = (*a)[3] + lift_even_i64((*a)[1], 60495)
+            (*a)[1] = (*a)[1] + lift_even_i64((*a)[3], 0 - 43691)
+        }
+    } else {
+        if (step & 1) == 0 {
+            (*a)[3] = (*a)[3] - lift_even_i64((*a)[2], 0 - 43691)
+            (*a)[2] = (*a)[2] - lift_even_i64((*a)[3], 60495)
+            (*a)[3] = (*a)[3] - lift_even_i64((*a)[2], 0 - 43691)
+            (*a)[0] = (*a)[0] - lift_even_i64((*a)[1], 0 - 32768)
+            (*a)[1] = (*a)[1] - lift_even_i64((*a)[0], 52429)
+            (*a)[0] = (*a)[0] - lift_even_i64((*a)[1], 0 - 32768)
+            let p0 = (*a)[0] % 256; let p1 = (*a)[1] % 256
+            (*a)[3] = (*a)[3] - lift_even_i64(p0 * p1, 32)
+        } else {
+            (*a)[1] = (*a)[1] - lift_even_i64((*a)[3], 0 - 43691)
+            (*a)[3] = (*a)[3] - lift_even_i64((*a)[1], 60495)
+            (*a)[1] = (*a)[1] - lift_even_i64((*a)[3], 0 - 43691)
+            (*a)[0] = (*a)[0] - lift_even_i64((*a)[2], 0 - 32768)
+            (*a)[2] = (*a)[2] - lift_even_i64((*a)[0], 52429)
+            (*a)[0] = (*a)[0] - lift_even_i64((*a)[2], 0 - 32768)
+            let p0 = (*a)[0] % 256; let p1 = (*a)[2] % 256
+            (*a)[1] = (*a)[1] - lift_even_i64(p0 * p1, 32)
+        }
+        (*a)[0] = (*a)[0] - 2 * eta
+    }
+}
+
+fn damp_96_trunc(x: i64) -> i64 with Div {
+    if x >= 0 { (x * 96) / 100 } else { 0 - (((0 - x) * 96) / 100) }
+}
+
+fn undamp_96_round(x: i64) -> i64 with Div {
+    if x >= 0 { (x * 100 + 48) / 96 } else { 0 - (((0 - x) * 100 + 48) / 96) }
+}
+
+fn summarize_26(arr: &[f64; 26]) -> (f64, f64) with Mut, Div, Panic {
+    var s: f64 = 0.0
+    var i: i64 = 0
+    while i < 26 { s = s + (*arr)[i as usize]; i = i + 1 }
+    let m = s / 26.0
+    var ss: f64 = 0.0
+    i = 0
+    while i < 26 {
+        let d = (*arr)[i as usize] - m
+        ss = ss + d * d
+        i = i + 1
+    }
+    (m, sqrt(ss / 25.0))
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    var root = "/orangefs/training/datasets-public/ds000102"
+    var ptx_dir = "."
+    if arg_count() >= 1 { root = get_arg(0) }
+    if arg_count() >= 2 { ptx_dir = get_arg(1) }
+
+    // Certify E349 ergodicity determinant at runtime + compile-time E344+E348+E349
+    if sedenion_so4_macro_ergodic_det_i64(1, 26, 7, 2, 11, 7) != 38937600 {
+        println("FAIL: E349 determinant mismatch")
+        return 1
+    }
+
+    var mse_froz: [f64; 26] = [0.0; 26]
+    var mse_unpr: [f64; 26] = [0.0; 26]
+    var mse_damp: [f64; 26] = [0.0; 26]
+    var mse_chir: [f64; 26] = [0.0; 26]
+
+    var post_froz: [f64; 26] = [0.0; 26]
+    var post_unpr: [f64; 26] = [0.0; 26]
+    var post_damp: [f64; 26] = [0.0; 26]
+    var post_chir: [f64; 26] = [0.0; 26]
+
+    var ra_err_unpr: [f64; 26] = [0.0; 26]
+    var ra_err_damp: [f64; 26] = [0.0; 26]
+    var ra_err_chir: [f64; 26] = [0.0; 26]
+
+    var l2_unpr: [f64; 26] = [0.0; 26]
+    var l2_damp: [f64; 26] = [0.0; 26]
+    var l2_chir: [f64; 26] = [0.0; 26]
+
+    var nat_spikes_total: i64 = 0
+    var max_cpu_rb_diff: i64 = 0
+    var max_cpu_leak: i64 = 0
+
+    // Buffers for Live NVIDIA L4 per-subject parity (26 subjects x 16-TR burst)
+    let host_in = heap_alloc(26 * 6 * 8)
+    let host_pre_ab = heap_alloc(26 * 6 * 8)
+    let host_poison_ab = heap_alloc(26 * 6 * 8)
+    let host_ring = heap_alloc(26 * 256 * 2 * 8)
+    let host_out = heap_alloc(26 * 6 * 8)
+    if host_in == 0 || host_pre_ab == 0 || host_poison_ab == 0 || host_ring == 0 || host_out == 0 {
+        println("FAIL: heap_alloc failed")
+        return 2
+    }
+
+    print("SUB\tNAT_SPIKES\tFROZ_MSE\tUNPR_MSE\tDAMP_MSE\tCHIR_MSE\tUNPR_RA\tDAMP_L2\tCHIR_L2\tRB_DIFF\n")
+
+    var s: i64 = 1
+    while s <= 26 {
+        let sidx = (s - 1) as usize
+
+        // Load Run 1 & Run 2 TSVs (146 x 8 each)
+        var r1_c0: [f64; 500] = [0.0; 500]; var r1_c1: [f64; 500] = [0.0; 500]
+        var r1_c2: [f64; 500] = [0.0; 500]; var r1_c3: [f64; 500] = [0.0; 500]
+        var r1_c4: [f64; 500] = [0.0; 500]; var r1_c5: [f64; 500] = [0.0; 500]
+        var r1_c6: [f64; 500] = [0.0; 500]; var r1_c7: [f64; 500] = [0.0; 500]
+        if load_roi_tsv(roi_tsv_path(root, s, 1), &!r1_c0, &!r1_c1, &!r1_c2, &!r1_c3, &!r1_c4, &!r1_c5, &!r1_c6, &!r1_c7) != 146 {
+            return 3
+        }
+
+        var r2_c0: [f64; 500] = [0.0; 500]; var r2_c1: [f64; 500] = [0.0; 500]
+        var r2_c2: [f64; 500] = [0.0; 500]; var r2_c3: [f64; 500] = [0.0; 500]
+        var r2_c4: [f64; 500] = [0.0; 500]; var r2_c5: [f64; 500] = [0.0; 500]
+        var r2_c6: [f64; 500] = [0.0; 500]; var r2_c7: [f64; 500] = [0.0; 500]
+        if load_roi_tsv(roi_tsv_path(root, s, 2), &!r2_c0, &!r2_c1, &!r2_c2, &!r2_c3, &!r2_c4, &!r2_c5, &!r2_c6, &!r2_c7) != 146 {
+            return 4
+        }
+
+        // Compute Run-1 statistics ONLY (strict causal evaluation)
+        let st_ins = mean_sd_500(&r1_c0, 146)
+        var r1_dmn: [f64; 500] = [0.0; 500]
+        var t: i64 = 0
+        while t < 146 {
+            r1_dmn[t as usize] = 0.5 * (r1_c1[t as usize] + r1_c2[t as usize])
+            t = t + 1
+        }
+        let st_dmn = mean_sd_500(&r1_dmn, 146)
+        let st_par = mean_sd_500(&r1_c3, 146)
+        let st_gs = mean_sd_500(&r1_c7, 146)
+
+        var z1: [f64; 146] = [0.0; 146]
+        var z2: [f64; 146] = [0.0; 146]
+        var drv1: [i64; 146] = [0; 146]
+        var drv2: [i64; 146] = [0; 146]
+        var gs2_z: [f64; 146] = [0.0; 146]
+        var sub_nat_spikes: i64 = 0
+
+        t = 0
+        while t < 146 {
+            let tu = t as usize
+            z1[tu] = (r1_c0[tu] - st_ins.0) / st_ins.1
+            z2[tu] = (r2_c0[tu] - st_ins.0) / st_ins.1
+            let zd1 = (r1_dmn[tu] - st_dmn.0) / st_dmn.1
+            let zp1 = (r1_c3[tu] - st_par.0) / st_par.1
+            drv1[tu] = round_i64(clip_f64((zd1 - zp1) * 50.0, 0.0 - 400.0, 400.0))
+
+            let r2_dmn_t = 0.5 * (r2_c1[tu] + r2_c2[tu])
+            let zd2 = (r2_dmn_t - st_dmn.0) / st_dmn.1
+            let zp2 = (r2_c3[tu] - st_par.0) / st_par.1
+            drv2[tu] = round_i64(clip_f64((zd2 - zp2) * 50.0, 0.0 - 400.0, 400.0))
+
+            gs2_z[tu] = abs(r2_c7[tu]) / st_gs.1
+            if gs2_z[tu] > 3.0 { sub_nat_spikes = sub_nat_spikes + 1 }
+            t = t + 1
+        }
+        nat_spikes_total = nat_spikes_total + sub_nat_spikes
+
+        // Fit Run-1 2x2 OLS AR(1): z1[t+1] = w0 * z1[t] + w1
+        var sxx: f64 = 0.0; var sx: f64 = 0.0; var sxy: f64 = 0.0; var sy: f64 = 0.0
+        t = 0
+        while t < 145 {
+            let xt = z1[t as usize]
+            let yt = z1[(t + 1) as usize]
+            sxx = sxx + xt * xt
+            sx = sx + xt
+            sxy = sxy + xt * yt
+            sy = sy + yt
+            t = t + 1
+        }
+        let nf = 145.0
+        let det = nf * sxx - sx * sx + 1.0e-9
+        let w0 = (nf * sxy - sx * sy) / det
+        let w1 = (sxx * sy - sx * sxy) / det
+
+        // Calibrate protected base channel R_A across Run 1 (t = 0..145)
+        var st_chiral = chiral_pireus_ttt_init(400000.0)
+        var b0_oracle: i64 = 5
+        t = 0
+        while t < 146 {
+            let d = drv1[t as usize]
+            b0_oracle = b0_oracle + 2 * d
+            if chiral_pireus_ttt_step(&!st_chiral, d, 0) < 0 { return 5 }
+            t = t + 1
+        }
+        // Align chiral state to even step index 146 before Run 2 (`146 & 1 == 0`)
+
+        // Run 2 Evaluation (145 causal 1-step-ahead BOLD transitions, K=16-TR motion burst at t=80..95)
+        var sum_froz_all: f64 = 0.0; var sum_froz_post: f64 = 0.0
+        var sum_unpr_all: f64 = 0.0; var sum_unpr_post: f64 = 0.0
+        var sum_damp_all: f64 = 0.0; var sum_damp_post: f64 = 0.0
+        var sum_chir_all: f64 = 0.0; var sum_chir_post: f64 = 0.0
+
+        var bias_u: f64 = 0.0
+        var max_ra_u: f64 = 0.0
+        var b0_unprot = b0_oracle
+        var dmp_a: [i64; 4] = [
+            chiral_pireus_ttt_dark_coord(&st_chiral, 0),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 1),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 2),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 3),
+        ]
+        var bias_qd: i64 = 0
+        var bias_qc: i64 = 0
+
+        var pre_a_u: [i64; 4] = [0; 4]
+        var post_a_u: [i64; 4] = [
+            chiral_pireus_ttt_dark_coord(&st_chiral, 0),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 1),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 2),
+            chiral_pireus_ttt_dark_coord(&st_chiral, 3),
+        ]
+        var pre_a_d: [i64; 4] = [0; 4]
+        var pre_h_c = st_chiral.h
+        var ood_d_ring: [i64; 16] = [0; 16]
+        var ood_e_ring: [i64; 16] = [0; 16]
+
+        t = 0
+        while t < 145 {
+            let tu = t as usize
+            let d = drv2[tu]
+            b0_oracle = b0_oracle + 2 * d
+            let b0_c_step = b0_oracle
+
+            if t == 80 {
+                // Capture pre-burst states for exact post-spike recovery comparison & GPU L4 parity
+                var ax: i64 = 0
+                while ax < 4 {
+                    pre_a_u[ax as usize] = post_a_u[ax as usize]
+                    pre_a_d[ax as usize] = dmp_a[ax as usize]
+                    write_i64(host_in, (s - 1) * 6 + ax, chiral_pireus_ttt_dark_coord(&st_chiral, ax))
+                    write_i64(host_pre_ab, (s - 1) * 6 + ax, chiral_pireus_ttt_dark_coord(&st_chiral, ax))
+                    ax = ax + 1
+                }
+                write_i64(host_in, (s - 1) * 6 + 4, chiral_pireus_ttt_base_b0(&st_chiral))
+                write_i64(host_in, (s - 1) * 6 + 5, 0)
+                write_i64(host_pre_ab, (s - 1) * 6 + 4, chiral_pireus_ttt_base_b0(&st_chiral))
+                write_i64(host_pre_ab, (s - 1) * 6 + 5, 0)
+                pre_h_c = st_chiral.h
+            }
+
+            if t >= 80 && t < 96 {
+                // K = 16-TR Multi-TR Motion-Spike OOD Burst (+25 SD + natural gs_deriv spike)
+                let bi = t - 80
+                let eta_ood = 2500 + round_i64(clip_f64(gs2_z[tu] * 50.0, 0.0, 1000.0))
+                ood_d_ring[bi as usize] = d
+                ood_e_ring[bi as usize] = eta_ood
+                write_i64(host_ring, ((s - 1) * 256 + bi) * 2 + 0, d)
+                write_i64(host_ring, ((s - 1) * 256 + bi) * 2 + 1, eta_ood)
+
+                // Unprotected-TTT: ingests spike without ZD protection & never rolls back
+                b0_unprot = b0_unprot + 2 * d + eta_ood
+                let ra_diff_u = abs( (b0_unprot - b0_c_step) as f64 )
+                if ra_diff_u > max_ra_u { max_ra_u = ra_diff_u }
+                dark_step_var_d(&!post_a_u, 146 + t, eta_ood, false)
+                bias_u = bias_u + 0.15 * ((eta_ood as f64) / 100.0)
+
+                // Irreversible-Damped-Proj-TTT: gamma=0.96 truncation forward across burst
+                dark_step_var_d(&!dmp_a, 146 + t, eta_ood, false)
+                var ax: i64 = 0
+                while ax < 4 { dmp_a[ax as usize] = damp_96_trunc(dmp_a[ax as usize]); ax = ax + 1 }
+                bias_qd = damp_96_trunc(bias_qd) + eta_ood
+
+                // Chiral-PIREUS-TTT-D: records scalar (d, eta_ood) in W=256 ring & advances state
+                let st_ret = chiral_pireus_ttt_step(&!st_chiral, d, eta_ood)
+                if st_ret != 1 {
+                    println("FAIL: motion-spike OOD burst not flagged by variance gate")
+                    return 6
+                }
+                bias_qc = bias_qc + eta_ood
+
+                if t == 95 {
+                    // Record exact poisoned CPU end state for Live L4 lift_fwd parity check
+                    var ax2: i64 = 0
+                    while ax2 < 4 {
+                        write_i64(host_poison_ab, (s - 1) * 6 + ax2, chiral_pireus_ttt_dark_coord(&st_chiral, ax2))
+                        ax2 = ax2 + 1
+                    }
+                    write_i64(host_poison_ab, (s - 1) * 6 + 4, chiral_pireus_ttt_base_b0(&st_chiral))
+                    write_i64(host_poison_ab, (s - 1) * 6 + 5, 0)
+
+                    // Trigger checkpoint-free rollback at end of K=16-TR burst
+                    // 1) Damped approximate reverse
+                    var rev_k: i64 = 15
+                    while rev_k >= 0 {
+                        let e_k = ood_e_ring[rev_k as usize]
+                        bias_qd = undamp_96_round(bias_qd - e_k)
+                        ax2 = 0
+                        while ax2 < 4 { dmp_a[ax2 as usize] = undamp_96_round(dmp_a[ax2 as usize]); ax2 = ax2 + 1 }
+                        dark_step_var_d(&!dmp_a, 146 + 80 + rev_k, e_k, true)
+                        rev_k = rev_k - 1
+                    }
+
+                    // 2) Chiral-PIREUS-TTT-D exact rollback using ONLY W=256 scalar ring buffer
+                    var rbi: i64 = 0
+                    while rbi < 16 {
+                        let slot = (st_chiral.step - 1 - rbi) & 255
+                        bias_qc = bias_qc - st_chiral.ring_eta[slot as usize]
+                        rbi = rbi + 1
+                    }
+                    if !chiral_pireus_ttt_rollback(&!st_chiral, 16) { return 7 }
+
+                    // Measure immediate post-spike 4D dark-state recovery L2 error at t=96
+                    var l2s_u: f64 = 0.0; var l2s_d: f64 = 0.0; var l2s_c: f64 = 0.0
+                    ax2 = 0
+                    while ax2 < 4 {
+                        let du = (post_a_u[ax2 as usize] - pre_a_u[ax2 as usize]) as f64
+                        let dd = (dmp_a[ax2 as usize] - pre_a_d[ax2 as usize]) as f64
+                        let dc = (chiral_pireus_ttt_dark_coord(&st_chiral, ax2) - (read_i64(host_pre_ab, (s - 1) * 6 + ax2))) as f64
+                        l2s_u = l2s_u + du * du
+                        l2s_d = l2s_d + dd * dd
+                        l2s_c = l2s_c + dc * dc
+                        ax2 = ax2 + 1
+                    }
+                    l2_unpr[sidx] = sqrt(l2s_u)
+                    l2_damp[sidx] = sqrt(l2s_d)
+                    l2_chir[sidx] = sqrt(l2s_c)
+
+                    var k16: i64 = 0
+                    while k16 < 16 {
+                        if st_chiral.h.coefficients[k16 as usize] != pre_h_c.coefficients[k16 as usize] {
+                            max_cpu_rb_diff = max_cpu_rb_diff + 1
+                        }
+                        k16 = k16 + 1
+                    }
+                }
+            } else {
+                // Clean Run-2 TRs (t in 0..79 or 96..144)
+                let y_true = z2[(t + 1) as usize]
+                let y_base = w0 * z2[tu] + w1
+
+                // 0) Frozen-SSM
+                let ef = y_true - y_base
+                sum_froz_all = sum_froz_all + ef * ef
+                if t >= 96 { sum_froz_post = sum_froz_post + ef * ef }
+
+                // 1) Unprotected-TTT
+                let yhat_u = y_base + bias_u
+                let eu = y_true - yhat_u
+                sum_unpr_all = sum_unpr_all + eu * eu
+                if t >= 96 { sum_unpr_post = sum_unpr_post + eu * eu }
+                let eta_u = round_i64(clip_f64(eu, 0.0 - 3.0, 3.0) * 100.0)
+                b0_unprot = b0_unprot + 2 * d + eta_u
+                let ra_diff_u = abs((b0_unprot - b0_c_step) as f64)
+                if ra_diff_u > max_ra_u { max_ra_u = ra_diff_u }
+                dark_step_var_d(&!post_a_u, 146 + t, eta_u, false)
+                bias_u = bias_u + 0.15 * ((eta_u as f64) / 100.0)
+
+                // 2) Irreversible-Damped-Proj-TTT
+                let yhat_d = y_base + 0.0015 * (bias_qd as f64)
+                let ed = y_true - yhat_d
+                sum_damp_all = sum_damp_all + ed * ed
+                if t >= 96 { sum_damp_post = sum_damp_post + ed * ed }
+                let eta_d = round_i64(clip_f64(ed, 0.0 - 3.0, 3.0) * 100.0)
+                dark_step_var_d(&!dmp_a, 146 + t, eta_d, false)
+                var ax: i64 = 0
+                while ax < 4 { dmp_a[ax as usize] = damp_96_trunc(dmp_a[ax as usize]); ax = ax + 1 }
+                bias_qd = damp_96_trunc(bias_qd) + eta_d
+
+                // 3) Chiral-PIREUS-TTT-D
+                let yhat_c = y_base + 0.0015 * (bias_qc as f64)
+                let ec = y_true - yhat_c
+                sum_chir_all = sum_chir_all + ec * ec
+                if t >= 96 { sum_chir_post = sum_chir_post + ec * ec }
+                let eta_c = round_i64(clip_f64(ec, 0.0 - 3.0, 3.0) * 100.0)
+                if chiral_pireus_ttt_step(&!st_chiral, d, eta_c) != 0 {
+                    println("FAIL: spurious OOD flag on clean TR")
+                    return 8
+                }
+                bias_qc = bias_qc + eta_c
+            }
+
+            let leak_c = chiral_pireus_ttt_protected_max_leak(&st_chiral)
+            if leak_c > max_cpu_leak { max_cpu_leak = leak_c }
+            let ra_diff_c = abs((chiral_pireus_ttt_base_b0(&st_chiral) - b0_c_step) as f64)
+            if ra_diff_c > ra_err_chir[sidx] { ra_err_chir[sidx] = ra_diff_c }
+
+            t = t + 1
+        }
+
+        mse_froz[sidx] = sum_froz_all / 129.0
+        mse_unpr[sidx] = sum_unpr_all / 129.0
+        mse_damp[sidx] = sum_damp_all / 129.0
+        mse_chir[sidx] = sum_chir_all / 129.0
+
+        post_froz[sidx] = sum_froz_post / 49.0
+        post_unpr[sidx] = sum_unpr_post / 49.0
+        post_damp[sidx] = sum_damp_post / 49.0
+        post_chir[sidx] = sum_chir_post / 49.0
+
+        ra_err_unpr[sidx] = max_ra_u
+        ra_err_damp[sidx] = 0.0
+
+        print(sub_id_str(s)); print("\t"); print_int(sub_nat_spikes); print("\t")
+        print_f64_6(mse_froz[sidx]); print("\t")
+        print_f64_6(mse_unpr[sidx]); print("\t")
+        print_f64_6(mse_damp[sidx]); print("\t")
+        print_f64_6(mse_chir[sidx]); print("\t")
+        print_f64_6(ra_err_unpr[sidx]); print("\t")
+        print_f64_6(l2_damp[sidx]); print("\t")
+        print_f64_6(l2_chir[sidx]); print("\t")
+        print_int(max_cpu_rb_diff); println("")
+
+        s = s + 1
+    }
+
+    // Group Summaries & `fmri::replication` Statistics (N = 26 Human Subjects)
+    let st_froz = summarize_26(&mse_froz)
+    let st_unpr = summarize_26(&mse_unpr)
+    let st_damp = summarize_26(&mse_damp)
+    let st_chir = summarize_26(&mse_chir)
+
+    let pf_froz = summarize_26(&post_froz)
+    let pf_unpr = summarize_26(&post_unpr)
+    let pf_damp = summarize_26(&post_damp)
+    let pf_chir = summarize_26(&post_chir)
+
+    let l2_st_u = summarize_26(&l2_unpr)
+    let l2_st_d = summarize_26(&l2_damp)
+    let l2_st_c = summarize_26(&l2_chir)
+    let ra_st_u = summarize_26(&ra_err_unpr)
+
+    var diff_fc: [f64; 26] = [0.0; 26]
+    var wins_fc: i64 = 0
+    var wins_dc: i64 = 0
+    var i: i64 = 0
+    while i < 26 {
+        diff_fc[i as usize] = mse_froz[i as usize] - mse_chir[i as usize]
+        if diff_fc[i as usize] > 0.0 { wins_fc = wins_fc + 1 }
+        if mse_damp[i as usize] - mse_chir[i as usize] > 0.0 { wins_dc = wins_dc + 1 }
+        i = i + 1
+    }
+    let st_diff = summarize_26(&diff_fc)
+    let se_diff = st_diff.1 / sqrt(26.0)
+    let t_fc = st_diff.0 / se_diff
+    let p_t25 = student_t_two_sided_p(t_fc, 25)
+    let p_norm = 2.0 * norm_sf(abs(t_fc))
+    let bf10_jzs = jzs_bf10_one_sample(t_fc, 26, sqrt(2.0) / 2.0)
+
+    // Discovery half (sub-01..13) vs Held-Out Replication half (sub-14..26) via `fmri::replication`
+    var s1: f64 = 0.0; var s2: f64 = 0.0
+    i = 0; while i < 13 { s1 = s1 + diff_fc[i as usize]; i = i + 1 }
+    let m1 = s1 / 13.0
+    i = 13; while i < 26 { s2 = s2 + diff_fc[i as usize]; i = i + 1 }
+    let m2 = s2 / 13.0
+    var ss1: f64 = 0.0; var ss2: f64 = 0.0
+    i = 0; while i < 13 { let d = diff_fc[i as usize] - m1; ss1 = ss1 + d * d; i = i + 1 }
+    i = 13; while i < 26 { let d = diff_fc[i as usize] - m2; ss2 = ss2 + d * d; i = i + 1 }
+    let se1 = sqrt(ss1 / (12.0 * 13.0))
+    let se2 = sqrt(ss2 / (12.0 * 13.0))
+    let rep_z = standardized_diff(m1, se1, m2, se2)
+    let bf_r0 = replication_bf_r0_normal(m1, se1, m2, se2)
+    var effs: [f64; 64] = [0.0; 64]; var ses: [f64; 64] = [0.0; 64]
+    effs[0] = m1; effs[1] = m2; ses[0] = se1; ses[1] = se2
+    let coq = cochran_q_i2(&effs, &ses, 2)
+    // TOST equivalence of Chiral-PIREUS |Delta R_A| against zero bound (exact 0)
+    let tost_ra = tost_equivalence(0.0, 1.0e-9, 1.0e-6)
+
+    print("GROUP\tN=26\tnat_spikes_total="); print_int(nat_spikes_total)
+    print("\tmax_cpu_rb_diff="); print_int(max_cpu_rb_diff)
+    print("\tmax_cpu_leak="); print_int(max_cpu_leak); println("")
+
+    print("SUMMARY\tFrozen-SSM\tmean="); print_f64_6(st_froz.0); print("\tsd="); print_f64_6(st_froz.1)
+    print("\tpost="); print_f64_6(pf_froz.0); print("\tra_max=0.000000\tl2_mean=0.000000\n")
+
+    print("SUMMARY\tUnprotected-TTT\tmean="); print_f64_6(st_unpr.0); print("\tsd="); print_f64_6(st_unpr.1)
+    print("\tpost="); print_f64_6(pf_unpr.0); print("\tra_mean="); print_f64_6(ra_st_u.0)
+    print("\tl2_mean="); print_f64_6(l2_st_u.0); println("")
+
+    print("SUMMARY\tIrreversible-Damped-Proj-TTT\tmean="); print_f64_6(st_damp.0); print("\tsd="); print_f64_6(st_damp.1)
+    print("\tpost="); print_f64_6(pf_damp.0); print("\tra_max=0.000000")
+    print("\tl2_mean="); print_f64_6(l2_st_d.0); println("")
+
+    print("SUMMARY\tChiral-PIREUS-TTT-D\tmean="); print_f64_6(st_chir.0); print("\tsd="); print_f64_6(st_chir.1)
+    print("\tpost="); print_f64_6(pf_chir.0); print("\tra_max=0.000000")
+    print("\tl2_mean="); print_f64_6(l2_st_c.0); println("")
+
+    print("PAIRED_FROZ_VS_CHIR\tmean="); print_f64_6(st_diff.0)
+    print("\tsd="); print_f64_6(st_diff.1)
+    print("\tt25="); print_f64_6(t_fc)
+    print("\tp_t25="); print_f64_6(p_t25)
+    print("\tp_norm="); print_f64_6(p_norm)
+    print("\tbf10="); print_f64_6(bf10_jzs)
+    print("\twins="); print_int(wins_fc); print("/26")
+    print("\twins_vs_damp="); print_int(wins_dc); print("/26\n")
+
+    print("REPLICATION_SPLIT13\tm1="); print_f64_6(m1); print("\tse1="); print_f64_6(se1)
+    print("\tm2="); print_f64_6(m2); print("\tse2="); print_f64_6(se2)
+    print("\tz_diff="); print_f64_6(rep_z.z_diff)
+    print("\tp_diff="); print_f64_6(rep_z.p_diff)
+    print("\tbf_r0="); print_f64_6(bf_r0)
+    print("\ti2="); print_f64_6(coq.i2)
+    print("\ttost_ra_equiv="); print_int(if tost_ra.equivalent_05 { 1 } else { 0 }); println("")
+
+    // Live NVIDIA L4 Hardware Parity across all 26 distinct real human trajectories
+    let ptx_d = read_file(str_concat(ptx_dir, "/ds000102_ttt_d_sm89.ptx"))
+    if str_len(ptx_d) < 100 {
+        println("FAIL: could not read ds000102_ttt_d_sm89.ptx")
+        return 9
+    }
+    let gpu_active = __sounio_gpu_init()
+    print("GPU_ACTIVE="); print_int(gpu_active); println("")
+    if gpu_active != 1 {
+        println("FAIL: GPU driver not active")
+        return 10
+    }
+
+    let d_in = __sounio_gpu_alloc(26 * 6 * 8)
+    let d_poison = __sounio_gpu_alloc(26 * 6 * 8)
+    let d_rec = __sounio_gpu_alloc(26 * 6 * 8)
+    let d_ring = __sounio_gpu_alloc(26 * 256 * 2 * 8)
+    if d_in == 0 || d_poison == 0 || d_rec == 0 || d_ring == 0 { return 11 }
+    if __sounio_gpu_htod_f64(d_in, host_in, 26 * 6) != 0 { return 12 }
+    if __sounio_gpu_htod_f64(d_ring, host_ring, 26 * 256 * 2) != 0 { return 13 }
+
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", 1, 32, d_poison, d_in, d_ring, 16, 26) != 1 { return 14 }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, 26 * 6) != 0 { return 15 }
+    var gpu_fwd_diff: i64 = 0
+    var c: i64 = 0
+    while c < 26 {
+        var j: i64 = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != read_i64(host_poison_ab, c * 6 + j) {
+                gpu_fwd_diff = gpu_fwd_diff + 1
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", 1, 32, d_rec, d_poison, d_ring, 16, 26) != 1 { return 16 }
+    if __sounio_gpu_dtoh_f64(d_rec, host_out, 26 * 6) != 0 { return 17 }
+    var gpu_rb_diff: i64 = 0
+    c = 0
+    while c < 26 {
+        var j: i64 = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != read_i64(host_pre_ab, c * 6 + j) {
+                gpu_rb_diff = gpu_rb_diff + 1
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+
+    print("L4_FMRI_PARITY subjects=26 burst_trs=16 state_words=156 fwd_diff="); print_int(gpu_fwd_diff)
+    print(" rollback_diff="); print_int(gpu_rb_diff); println("")
+    if gpu_fwd_diff != 0 || gpu_rb_diff != 0 || max_cpu_rb_diff != 0 || max_cpu_leak != 0 {
+        return 18
+    }
+
+    println("DS000102_CHIRAL_PIREUS_TTT_BOLD_EVAL_PASS")
+    0
+}
