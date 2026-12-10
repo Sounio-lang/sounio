@@ -1,0 +1,1 @@
+The formal N-26 model now includes a machine-checked three-level private/group/global factor representation, exact group-column close-or-promote rules, aggregation preservation, and the two-patient/two-sample W5 witness.
