@@ -11,6 +11,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
+source "$ROOT_DIR/scripts/lib/classify_compile.sh"
 
 MADAROS="${MADAROS_RAW_BIN:-${SOUC:-$ROOT_DIR/bin/madaros}}"
 PTXAS="${PTXAS_BIN:-}"
@@ -26,7 +27,7 @@ if [ -z "$PTXAS" ]; then
   done
 fi
 
-WORK="$(mktemp -d /tmp/sounio-natr-gate.XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/sounio-natr-gate.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
 fail() {
@@ -39,13 +40,17 @@ check_compile_fail() {
   local pattern="$2"
   local label="$3"
   local log="$WORK/${label}.log"
-  if "$MADAROS" build "$src" -o "$WORK/${label}.elf" >"$log" 2>&1; then
+  local out="$WORK/${label}.elf"
+  local rc=0
+  sounio_capture_rc rc "$log" -- "$MADAROS" build "$src" -o "$out"
+  if [[ "$rc" -eq 0 ]]; then
+    cat "$log" >&2
     fail "$label unexpectedly compiled: $src"
   fi
-  if ! grep -Fq "$pattern" "$log"; then
+  if ! sounio_expect_refusal "$rc" "$log" "$out" "$pattern"; then
     echo "--- $label log ---" >&2
     cat "$log" >&2
-    fail "$label missing error pattern '$pattern'"
+    fail "$label is not a clean refusal carrying '$pattern': $(sounio_refusal_reason)"
   fi
   echo "[natr-sedenion-gate] PASS compile-fail $label"
 }
