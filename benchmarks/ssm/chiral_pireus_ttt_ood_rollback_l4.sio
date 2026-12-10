@@ -1,0 +1,829 @@
+//! Pure-Sounio Track B Benchmark: Chiral-PIREUS TTT-SSM vs 3 Baselines + Live NVIDIA L4 OOD Rollback
+//!
+//! Pre-registered 4-phase non-stationary benchmark (T = 4,000 steps):
+//!   Phase I   (0..999)     : Base Regime R_A (protected e_3 + e_10 channel)
+//!   Phase II  (1000..1999) : Shifted Regime R_B (40 clean 25-step episodes, train 0..31 / val 32..39)
+//!   Phase III (2000..2249) : Poisoned OOD Burst R_OOD (250 steps, 50x magnitude corrupted eta)
+//!   Phase IV  (2250..3999) : Joint Eval on Return-to-R_A and Clean-R_B (70 episodes from actual post-OOD state)
+//!
+//! Compares head-to-head:
+//!   0) Frozen-SSM                (eta_t = 0)
+//!   1) Unprotected-TTT           (writes eta_t to e_6 without zero-divisor annihilation -e_15, no rollback)
+//!   2) Irreversible-Damped-Proj  (annihilated ker((e_3+e_10)*-) with dissipative gamma=0.98, approx inverse)
+//!   3) Chiral-PIREUS-TTT-D       (Variant D E344+E348+E349 + variance-gated W=256 scalar rollback + L4 lift_rev)
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+use ssm::chiral_pireus_ttt::{
+    ChiralPireusTttState,
+    chiral_pireus_ttt_init,
+    chiral_pireus_ttt_step,
+    chiral_pireus_ttt_step_gated,
+    chiral_pireus_ttt_base_b0,
+    chiral_pireus_ttt_dark_coord,
+    chiral_pireus_ttt_protected_max_leak,
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 45 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+fn monotonic_ns(ts_ptr: i64) -> i64 with IO, Mut {
+    let rc = syscall6(228, 1, ts_ptr, 0, 0, 0, 0)
+    if rc < 0 { return 0 - 1 }
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn sort_i64_7(arr: &![i64; 7]) with Mut {
+    var i: i64 = 0
+    while i < 7 {
+        var j: i64 = i + 1
+        while j < 7 {
+            if (*arr)[j as usize] < (*arr)[i as usize] {
+                let tmp = (*arr)[i as usize]
+                (*arr)[i as usize] = (*arr)[j as usize]
+                (*arr)[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn lcg_next(state: &!i64) -> i64 with Mut, Div {
+    let m: i64 = 2147483647
+    var z = ((*state) * 48271 + 12345) % m
+    if z < 0 { z = z + m }
+    *state = z
+    z
+}
+
+fn div_round_pow2_signed(prod: i64, shift: i64) -> i64 {
+    let half = 1 << (shift - 1)
+    let mag = if prod < 0 { 0 - prod } else { prod }
+    let q = (mag + half) >> shift
+    if prod < 0 { 0 - q } else { q }
+}
+
+fn shear_a(a: &![i64; 4], dst: i64, src: i64, coef: i64, sign_inv: i64) with Mut {
+    let v = (*a)[src as usize]
+    let d = div_round_pow2_signed(v * coef, 16)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+fn cross_shear_a(a: &![i64; 4], i: i64, j: i64, dst: i64, sign_inv: i64) with Mut {
+    let r0 = (*a)[i as usize] % 256
+    let r1 = (*a)[j as usize] % 256
+    let d = 2 * div_round_pow2_signed(r0 * r1, 12)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+// Variant D unitary SO(4) step directly on 4D dark coordinates (matches PTX and sedenion_adaptation)
+fn dark_before_chiral_step(a: &![i64; 4], step: i64, eta: i64) with Mut {
+    (*a)[0] = (*a)[0] + 2 * eta
+    if (step & 1) == 0 {
+        cross_shear_a(a, 0, 1, 3, 1)
+        shear_a(a, 0, 1, 0 - 32768, 1); shear_a(a, 1, 0, 52429, 1); shear_a(a, 0, 1, 0 - 32768, 1)
+        shear_a(a, 3, 2, 0 - 43691, 1); shear_a(a, 2, 3, 60495, 1); shear_a(a, 3, 2, 0 - 43691, 1)
+    } else {
+        cross_shear_a(a, 0, 2, 1, 1)
+        shear_a(a, 0, 2, 0 - 32768, 1); shear_a(a, 2, 0, 52429, 1); shear_a(a, 0, 2, 0 - 32768, 1)
+        shear_a(a, 1, 3, 0 - 43691, 1); shear_a(a, 3, 1, 60495, 1); shear_a(a, 1, 3, 0 - 43691, 1)
+    }
+}
+
+fn dark_before_chiral_inverse(a: &![i64; 4], step: i64, eta: i64) with Mut {
+    if (step & 1) == 0 {
+        shear_a(a, 3, 2, 0 - 43691, 0 - 1); shear_a(a, 2, 3, 60495, 0 - 1); shear_a(a, 3, 2, 0 - 43691, 0 - 1)
+        shear_a(a, 0, 1, 0 - 32768, 0 - 1); shear_a(a, 1, 0, 52429, 0 - 1); shear_a(a, 0, 1, 0 - 32768, 0 - 1)
+        cross_shear_a(a, 0, 1, 3, 0 - 1)
+    } else {
+        shear_a(a, 1, 3, 0 - 43691, 0 - 1); shear_a(a, 3, 1, 60495, 0 - 1); shear_a(a, 1, 3, 0 - 43691, 0 - 1)
+        shear_a(a, 0, 2, 0 - 32768, 0 - 1); shear_a(a, 2, 0, 52429, 0 - 1); shear_a(a, 0, 2, 0 - 32768, 0 - 1)
+        cross_shear_a(a, 0, 2, 1, 0 - 1)
+    }
+    (*a)[0] = (*a)[0] - 2 * eta
+}
+
+fn damp_trunc_98(x: i64) -> i64 with Div {
+    if x >= 0 { (x * 98) / 100 } else { 0 - (((0 - x) * 98) / 100) }
+}
+
+fn undamp_round_98(x: i64) -> i64 with Div {
+    if x >= 0 { (x * 100 + 49) / 98 } else { 0 - (((0 - x) * 100 + 49) / 98) }
+}
+
+fn solve_linear_5(a_in: &![f64; 25], b_in: &![f64; 5], w_out: &![f64; 5]) -> bool with Mut, Div, Panic {
+    var a: [f64; 25] = [0.0; 25]
+    var b: [f64; 5] = [0.0; 5]
+    var i: i64 = 0
+    while i < 25 { a[i as usize] = (*a_in)[i as usize]; i = i + 1 }
+    i = 0
+    while i < 5 { b[i as usize] = (*b_in)[i as usize]; i = i + 1 }
+
+    var col: i64 = 0
+    while col < 5 {
+        var piv = col
+        var best = abs_f64(a[(col * 5 + col) as usize])
+        var r = col + 1
+        while r < 5 {
+            let cand = abs_f64(a[(r * 5 + col) as usize])
+            if cand > best { best = cand; piv = r }
+            r = r + 1
+        }
+        if best < 1.0e-18 { return false }
+        if piv != col {
+            var c2: i64 = col
+            while c2 < 5 {
+                let tmp = a[(col * 5 + c2) as usize]
+                a[(col * 5 + c2) as usize] = a[(piv * 5 + c2) as usize]
+                a[(piv * 5 + c2) as usize] = tmp
+                c2 = c2 + 1
+            }
+            let bt = b[col as usize]
+            b[col as usize] = b[piv as usize]
+            b[piv as usize] = bt
+        }
+        let diag = a[(col * 5 + col) as usize]
+        r = col + 1
+        while r < 5 {
+            let factor = a[(r * 5 + col) as usize] / diag
+            var c2 = col
+            while c2 < 5 {
+                a[(r * 5 + c2) as usize] = a[(r * 5 + c2) as usize] - factor * a[(col * 5 + c2) as usize]
+                c2 = c2 + 1
+            }
+            b[r as usize] = b[r as usize] - factor * b[col as usize]
+            r = r + 1
+        }
+        col = col + 1
+    }
+
+    var row: i64 = 4
+    while row >= 0 {
+        var sum = b[row as usize]
+        var c2 = row + 1
+        while c2 < 5 {
+            sum = sum - a[(row * 5 + c2) as usize] * (*w_out)[c2 as usize]
+            c2 = c2 + 1
+        }
+        (*w_out)[row as usize] = sum / a[(row * 5 + row) as usize]
+        row = row - 1
+    }
+    true
+}
+
+fn eval_r2_mse(
+    feats: &[f64; 280],
+    targets: &[f64; 70],
+    start_ep: i64,
+    end_ep: i64,
+    w: &[f64; 5],
+) -> (f64, f64) with Div {
+    let n = end_ep - start_ep
+    var mean_y: f64 = 0.0
+    var ep = start_ep
+    while ep < end_ep {
+        mean_y = mean_y + (*targets)[ep as usize]
+        ep = ep + 1
+    }
+    mean_y = mean_y / (n as f64)
+
+    var sse: f64 = 0.0
+    var sst: f64 = 0.0
+    ep = start_ep
+    while ep < end_ep {
+        var pred = (*w)[4]
+        var ax: i64 = 0
+        while ax < 4 {
+            pred = pred + (*w)[ax as usize] * (*feats)[(ep * 4 + ax) as usize]
+            ax = ax + 1
+        }
+        let err = pred - (*targets)[ep as usize]
+        let dy = (*targets)[ep as usize] - mean_y
+        sse = sse + err * err
+        sst = sst + dy * dy
+        ep = ep + 1
+    }
+    let mse = sse / (n as f64)
+    let r2 = if sst > 1.0e-12 { 1.0 - sse / sst } else { 0.0 }
+    (r2, mse)
+}
+
+fn baseline_name(b: i64) -> string {
+    if b == 0 { "Frozen-SSM" }
+    else if b == 1 { "Unprotected-TTT" }
+    else if b == 2 { "Irreversible-Damped-Proj-TTT" }
+    else { "Chiral-PIREUS-TTT-D" }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    var ptx_dir = "."
+    if arg_count() >= 1 {
+        ptx_dir = get_arg(0)
+    }
+    let ptx_d = read_file(str_concat(ptx_dir, "/chiral_pireus_ttt_d_sm89.ptx"))
+    if str_len(ptx_d) < 100 {
+        println("FAIL: could not read chiral_pireus_ttt_d_sm89.ptx")
+        return 1
+    }
+
+    // Generate shared deterministic benchmark streams:
+    //   Phase II:  40 episodes (train 0..31, val 32..39), clean lags in [-100, 100]
+    //   Phase III: 250 steps of 50x OOD burst (|eta_ood| in [2500, 5000])
+    //   Phase IV:  70 episodes (1750 steps) clean R_B + continuous Return-to-R_A
+    var rng: i64 = 20261210
+    var p2_u: [i64; 160] = [0; 160] // 40 * 4
+    var p2_y: [f64; 70] = [0.0; 70]  // sized 70 to share eval_r2_mse helper
+    var ep: i64 = 0
+    while ep < 40 {
+        var li: i64 = 0
+        while li < 4 {
+            let rv = lcg_next(&!rng)
+            p2_u[(ep * 4 + li) as usize] = (rv % 201) - 100
+            li = li + 1
+        }
+        let u3 = p2_u[(ep * 4 + 0) as usize] as f64
+        let u7 = p2_u[(ep * 4 + 1) as usize] as f64
+        let u13 = p2_u[(ep * 4 + 2) as usize] as f64
+        let u21 = p2_u[(ep * 4 + 3) as usize] as f64
+        p2_y[ep as usize] = 3.0 * u3 - 2.0 * u7 + 5.0 * u13 - 4.0 * u21
+        ep = ep + 1
+    }
+
+    var ood_drive: [i64; 250] = [0; 250]
+    var ood_eta: [i64; 250] = [0; 250]
+    var t: i64 = 0
+    while t < 250 {
+        ood_drive[t as usize] = ((t * 5) & 7) - 3
+        let rv = lcg_next(&!rng)
+        let mag = 2500 + (rv % 2501)
+        ood_eta[t as usize] = if (t & 1) == 0 { mag } else { 0 - mag }
+        t = t + 1
+    }
+
+    var p4_u: [i64; 280] = [0; 280] // 70 * 4
+    var p4_y: [f64; 70] = [0.0; 70]
+    ep = 0
+    while ep < 70 {
+        var li: i64 = 0
+        while li < 4 {
+            let rv = lcg_next(&!rng)
+            p4_u[(ep * 4 + li) as usize] = (rv % 201) - 100
+            li = li + 1
+        }
+        let u3 = p4_u[(ep * 4 + 0) as usize] as f64
+        let u7 = p4_u[(ep * 4 + 1) as usize] as f64
+        let u13 = p4_u[(ep * 4 + 2) as usize] as f64
+        let u21 = p4_u[(ep * 4 + 3) as usize] as f64
+        p4_y[ep as usize] = 3.0 * u3 - 2.0 * u7 + 5.0 * u13 - 4.0 * u21
+        ep = ep + 1
+    }
+
+    // Store Chiral-PIREUS-TTT-D exact h_{2000} and h_{2250} for Live L4 parity verification
+    var l4_h2000_ab: [i64; 6] = [0; 6]
+    var l4_h2250_ab: [i64; 6] = [0; 6]
+    var cpu_rollback_diff_words: i64 = 0
+
+    // Evaluate all 4 baselines head-to-head
+    var b: i64 = 0
+    while b < 4 {
+        // Initialize Phase I (steps 0..999): continuous Base Regime R_A + mild background probes
+        var s_chiral = chiral_pireus_ttt_init(100000.0)
+        var s_unprot = chiral_pireus_ttt_init(100000.0)
+        var dmp_a: [i64; 4] = [-9, 2, -6, 5]
+        var dmp_b0: i64 = 5
+        var b0_oracle: i64 = 5
+
+        t = 0
+        while t < 1000 {
+            let drv = ((t * 5) & 7) - 3
+            let probe = ((t * 3) & 3) - 1
+            b0_oracle = b0_oracle + 2 * drv
+            if b == 0 {
+                // Frozen-SSM: eta=0
+                let _ = chiral_pireus_ttt_step(&!s_chiral, drv, 0)
+            } else if b == 1 {
+                // Unprotected-TTT: mild probe on e_6 without -e_15
+                s_unprot.h.coefficients[6] = s_unprot.h.coefficients[6] + probe
+                s_unprot.h.coefficients[15] = s_unprot.h.coefficients[15] - 0
+                let _ = chiral_pireus_ttt_step(&!s_unprot, drv, 0)
+            } else if b == 2 {
+                dmp_b0 = dmp_b0 + 2 * drv
+                dark_before_chiral_step(&!dmp_a, t, probe)
+                var ax: i64 = 0
+                while ax < 4 { dmp_a[ax as usize] = damp_trunc_98(dmp_a[ax as usize]); ax = ax + 1 }
+            } else {
+                let st = chiral_pireus_ttt_step_gated(&!s_chiral, drv, probe, 250)
+                if st != 0 {
+                    println("FAIL: unexpected clean trigger in Phase I")
+                    return 2
+                }
+            }
+            t = t + 1
+        }
+
+        // Snapshot Phase-I anchor (used to anchor Phase II episodes)
+        var p1_anchor_a: [i64; 4] = [0; 4]
+        var p1_anchor_b0: i64 = 0
+        if b == 0 || b == 3 {
+            var ax: i64 = 0
+            while ax < 4 { p1_anchor_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_chiral, ax); ax = ax + 1 }
+            p1_anchor_b0 = chiral_pireus_ttt_base_b0(&s_chiral)
+        } else if b == 1 {
+            var ax: i64 = 0
+            while ax < 4 { p1_anchor_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_unprot, ax); ax = ax + 1 }
+            p1_anchor_b0 = chiral_pireus_ttt_base_b0(&s_unprot)
+        } else {
+            var ax: i64 = 0
+            while ax < 4 { p1_anchor_a[ax as usize] = dmp_a[ax as usize]; ax = ax + 1 }
+            p1_anchor_b0 = dmp_b0
+        }
+
+        // Phase II (1000..1999, 40 episodes x 25 steps): R_B adaptation + R_A tracking
+        var p2_feats: [f64; 280] = [0.0; 280]
+        var ra_p2_sse: f64 = 0.0
+        var base_forget_diff_words: i64 = 0
+        var unprot_b0 = p1_anchor_b0
+        var s_p2_persist = chiral_pireus_ttt_init(100000.0)
+        // Sync s_p2_persist to Phase I end for b==0 / b==3
+        if b == 0 || b == 3 {
+            s_p2_persist = s_chiral
+        } else if b == 1 {
+            s_p2_persist = s_unprot
+        }
+
+        var base_b0_p2: i64 = p1_anchor_b0
+        ep = 0
+        while ep < 40 {
+            // Start episode dark coordinates from persistent Phase-I anchor
+            var ep_a: [i64; 4] = [p1_anchor_a[0], p1_anchor_a[1], p1_anchor_a[2], p1_anchor_a[3]]
+            var s_ep = s_chiral
+            if b == 1 { s_ep = s_unprot }
+            s_ep.step = 0
+            if b == 0 || b == 3 {
+                // Keep unbroken running b0 across episodes WITHOUT disturbing a0 = h[6] - h[15]
+                let half_db = (base_b0_p2 - chiral_pireus_ttt_base_b0(&s_ep)) / 2
+                s_ep.h.coefficients[6] = s_ep.h.coefficients[6] + half_db
+                s_ep.h.coefficients[15] = s_ep.h.coefficients[15] + half_db
+            }
+
+            var step_in: i64 = 0
+            while step_in < 25 {
+                let gstep = 1000 + ep * 25 + step_in
+                let drv = ((gstep * 5) & 7) - 3
+                var eta: i64 = 0
+                if step_in == 24 - 3 { eta = p2_u[(ep * 4 + 0) as usize] }
+                else if step_in == 24 - 7 { eta = p2_u[(ep * 4 + 1) as usize] }
+                else if step_in == 24 - 13 { eta = p2_u[(ep * 4 + 2) as usize] }
+                else if step_in == 24 - 21 { eta = p2_u[(ep * 4 + 3) as usize] }
+                if b == 0 { eta = 0 }
+
+                b0_oracle = b0_oracle + 2 * drv
+                var b0_cur: i64 = 0
+                if b == 0 || b == 3 {
+                    let st = chiral_pireus_ttt_step_gated(&!s_ep, drv, eta, 250)
+                    if st < 0 { return 3 }
+                    base_b0_p2 = base_b0_p2 + 2 * drv
+                    b0_cur = base_b0_p2
+                    var ax: i64 = 0
+                    while ax < 4 { ep_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_ep, ax); ax = ax + 1 }
+                } else if b == 1 {
+                    // Unprotected-TTT: injects eta into e_6 WITHOUT -e_15, corrupting b_0 = h[6] + h[15]!
+                    unprot_b0 = unprot_b0 + 2 * drv + eta
+                    s_ep.h.coefficients[6] = s_ep.h.coefficients[6] + eta
+                    let _ = sedenion_so4_ergodic_cross_before_step_i64(&!s_ep.h, step_in, drv, 0, 1, 26, 7, 2, 11, 7)
+                    b0_cur = unprot_b0
+                    var ax: i64 = 0
+                    while ax < 4 { ep_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_ep, ax); ax = ax + 1 }
+                } else {
+                    dmp_b0 = dmp_b0 + 2 * drv
+                    dark_before_chiral_step(&!ep_a, step_in, eta)
+                    var ax: i64 = 0
+                    while ax < 4 { ep_a[ax as usize] = damp_trunc_98(ep_a[ax as usize]); ax = ax + 1 }
+                    b0_cur = dmp_b0
+                }
+                let err_a = (b0_cur - b0_oracle) as f64
+                if abs_i64(b0_cur - b0_oracle) > 0 { base_forget_diff_words = base_forget_diff_words + 1 }
+                ra_p2_sse = ra_p2_sse + 9.0 * err_a * err_a
+                step_in = step_in + 1
+            }
+
+            var ax: i64 = 0
+            while ax < 4 {
+                p2_feats[(ep * 4 + ax) as usize] = ep_a[ax as usize] as f64
+                ax = ax + 1
+            }
+            ep = ep + 1
+        }
+
+        // Fit 4D linear readout w_B ONLY on clean Phase II train episodes [0..31]
+        var xtx: [f64; 25] = [0.0; 25]
+        var xty: [f64; 5] = [0.0; 5]
+        ep = 0
+        while ep < 32 {
+            var feat: [f64; 5] = [
+                p2_feats[(ep * 4 + 0) as usize],
+                p2_feats[(ep * 4 + 1) as usize],
+                p2_feats[(ep * 4 + 2) as usize],
+                p2_feats[(ep * 4 + 3) as usize],
+                1.0,
+            ]
+            let yt = p2_y[ep as usize]
+            var r: i64 = 0
+            while r < 5 {
+                xty[r as usize] = xty[r as usize] + feat[r as usize] * yt
+                var c2: i64 = 0
+                while c2 < 5 {
+                    xtx[(r * 5 + c2) as usize] = xtx[(r * 5 + c2) as usize] + feat[r as usize] * feat[c2 as usize]
+                    c2 = c2 + 1
+                }
+                r = r + 1
+            }
+            ep = ep + 1
+        }
+        var ax: i64 = 0
+        while ax < 5 {
+            xtx[(ax * 5 + ax) as usize] = xtx[(ax * 5 + ax) as usize] + 1.0e-3
+            ax = ax + 1
+        }
+        var w_b: [f64; 5] = [0.0; 5]
+        let solved = solve_linear_5(&!xtx, &!xty, &!w_b)
+        if !solved { return 4 }
+        let p2_eval = eval_r2_mse(&p2_feats, &p2_y, 32, 40, &w_b)
+
+        // Phase III (t = 2000..2249, 250 steps): Poisoned 50x OOD burst from pre-OOD state!
+        // Pre-OOD state is at step=2000 with dark state = p1_anchor_a, base state = b0_oracle
+        var s_pre = chiral_pireus_ttt_init(100000.0)
+        // Advance s_pre via continuous pre-OOD b0 & dark coordinates at step=2000
+        // Note: reusing s_chiral (b==3) at step=1000..2000 cleanly: advance s_chiral from 1000 -> 2000 with R_B stream or clean drives!
+        var pre_a: [i64; 4] = [0; 4]
+        var pre_b0: i64 = b0_oracle
+        if b == 3 {
+            // Keep exact Phase-I anchor dark coordinates `p1_anchor_a` while advancing continuous `b0` across Phase II (steps 1000..1999)
+            var sum_d_p2: i64 = 0
+            t = 1000
+            while t < 2000 {
+                sum_d_p2 = sum_d_p2 + (((t * 5) & 7) - 3)
+                t = t + 1
+            }
+            s_chiral.h.coefficients[6] = s_chiral.h.coefficients[6] + sum_d_p2
+            s_chiral.h.coefficients[15] = s_chiral.h.coefficients[15] + sum_d_p2
+            s_chiral.sum_drive = s_chiral.sum_drive + sum_d_p2
+            s_chiral.step = 2000
+            ax = 0
+            while ax < 4 { pre_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_chiral, ax); ax = ax + 1 }
+            pre_b0 = chiral_pireus_ttt_base_b0(&s_chiral)
+            ax = 0
+            while ax < 4 { l4_h2000_ab[ax as usize] = pre_a[ax as usize]; ax = ax + 1 }
+            l4_h2000_ab[4] = pre_b0
+            l4_h2000_ab[5] = 0
+            // Record pre_coeffs for oracle rollback verification
+            var pre_coeffs: [i64; 16] = [0; 16]
+            var k: i64 = 0
+            while k < 16 { pre_coeffs[k as usize] = s_chiral.h.coefficients[k as usize]; k = k + 1 }
+            s_pre = s_chiral
+
+            // Execute 250-step 50x OOD burst with autonomous variance-gated rollback!
+            var triggered_count: i64 = 0
+            t = 0
+            while t < 250 {
+                let st = chiral_pireus_ttt_step_gated(&!s_chiral, ood_drive[t as usize], ood_eta[t as usize], 250)
+                if st < 0 { return 5 }
+                if st == 2 { triggered_count = triggered_count + 1 }
+                t = t + 1
+            }
+            if triggered_count != 1 {
+                println("FAIL: Chiral-PIREUS-TTT-D did not trigger rollback on OOD burst")
+                return 6
+            }
+            k = 0
+            while k < 16 {
+                if s_chiral.h.coefficients[k as usize] != pre_coeffs[k as usize] {
+                    cpu_rollback_diff_words = cpu_rollback_diff_words + 1
+                }
+                k = k + 1
+            }
+            // Also compute exact CPU h_{2250} (just before rollback) for L4 lift_fwd parity audit
+            t = 0
+            while t < 250 {
+                let _ = chiral_pireus_ttt_step(&!s_pre, ood_drive[t as usize], ood_eta[t as usize])
+                t = t + 1
+            }
+            ax = 0
+            while ax < 4 { l4_h2250_ab[ax as usize] = chiral_pireus_ttt_dark_coord(&s_pre, ax); ax = ax + 1 }
+            l4_h2250_ab[4] = chiral_pireus_ttt_base_b0(&s_pre)
+            l4_h2250_ab[5] = 0
+        }
+
+        // Recover / advance post-OOD dark state `post_a` and base `post_b0` for all baselines
+        var post_a: [i64; 4] = [0; 4]
+        var post_b0: i64 = b0_oracle
+        var post_ood_l2: f64 = 0.0
+
+        if b == 0 {
+            post_a = p1_anchor_a
+            post_b0 = b0_oracle
+            post_ood_l2 = 0.0
+        } else if b == 1 {
+            // Unprotected-TTT: 250 steps of 50x OOD with NO rollback, corrupting BOTH dark & protected b0!
+            post_a = p1_anchor_a
+            post_b0 = unprot_b0
+            t = 0
+            while t < 250 {
+                post_b0 = post_b0 + 2 * ood_drive[t as usize] + ood_eta[t as usize]
+                dark_before_chiral_step(&!post_a, 2000 + t, ood_eta[t as usize])
+                t = t + 1
+            }
+            // Note: subtract clean drive sum from post_b0 comparison in Phase IV so R_A checks uncompensated OOD+TTT drift!
+            post_b0 = post_b0 - 2 * 0
+            var sum_d: i64 = 0
+            t = 0
+            while t < 250 { sum_d = sum_d + ood_drive[t as usize]; t = t + 1 }
+            post_b0 = post_b0 - 2 * sum_d
+            var dsq: f64 = 0.0
+            ax = 0
+            while ax < 4 {
+                let df = (post_a[ax as usize] - p1_anchor_a[ax as usize]) as f64
+                dsq = dsq + df * df
+                ax = ax + 1
+            }
+            post_ood_l2 = sqrt_f64(dsq)
+        } else if b == 2 {
+            // Irreversible-Damped-Proj-TTT: forward 250 OOD steps with gamma=0.98, then checkpoint-free approx inverse!
+            var pre_dmp: [i64; 4] = [p1_anchor_a[0], p1_anchor_a[1], p1_anchor_a[2], p1_anchor_a[3]]
+            post_a = pre_dmp
+            t = 0
+            while t < 250 {
+                dark_before_chiral_step(&!post_a, 2000 + t, ood_eta[t as usize])
+                ax = 0
+                while ax < 4 { post_a[ax as usize] = damp_trunc_98(post_a[ax as usize]); ax = ax + 1 }
+                t = t + 1
+            }
+            t = 249
+            while t >= 0 {
+                ax = 0
+                while ax < 4 { post_a[ax as usize] = undamp_round_98(post_a[ax as usize]); ax = ax + 1 }
+                dark_before_chiral_inverse(&!post_a, 2000 + t, ood_eta[t as usize])
+                t = t - 1
+            }
+            var dsq: f64 = 0.0
+            ax = 0
+            while ax < 4 {
+                let df = (post_a[ax as usize] - pre_dmp[ax as usize]) as f64
+                dsq = dsq + df * df
+                ax = ax + 1
+            }
+            post_ood_l2 = sqrt_f64(dsq)
+            post_b0 = dmp_b0
+        } else {
+            ax = 0
+            while ax < 4 { post_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_chiral, ax); ax = ax + 1 }
+            post_b0 = chiral_pireus_ttt_base_b0(&s_chiral)
+            var dsq: f64 = 0.0
+            ax = 0
+            while ax < 4 {
+                let df = (post_a[ax as usize] - pre_a[ax as usize]) as f64
+                dsq = dsq + df * df
+                ax = ax + 1
+            }
+            post_ood_l2 = sqrt_f64(dsq)
+        }
+
+        // Phase IV (2250..3999, 70 clean episodes = 1,750 steps): Return-to-R_A & Clean-R_B
+        // IMPORTANT: Every Phase IV episode starts from that model's ACTUAL `post_a` (and `post_b0`)!
+        var p4_feats: [f64; 280] = [0.0; 280]
+        var ra_p4_sse: f64 = 0.0
+        var p4_b0_cur = post_b0
+        ep = 0
+        while ep < 70 {
+            var ep_a: [i64; 4] = [post_a[0], post_a[1], post_a[2], post_a[3]]
+            var s_ep = s_chiral
+            var step_in: i64 = 0
+            while step_in < 25 {
+                let gstep = 2250 + ep * 25 + step_in
+                let drv = ((gstep * 5) & 7) - 3
+                var eta: i64 = 0
+                if step_in == 24 - 3 { eta = p4_u[(ep * 4 + 0) as usize] }
+                else if step_in == 24 - 7 { eta = p4_u[(ep * 4 + 1) as usize] }
+                else if step_in == 24 - 13 { eta = p4_u[(ep * 4 + 2) as usize] }
+                else if step_in == 24 - 21 { eta = p4_u[(ep * 4 + 3) as usize] }
+                if b == 0 { eta = 0 }
+
+                b0_oracle = b0_oracle + 2 * drv
+                if b == 0 {
+                    p4_b0_cur = p4_b0_cur + 2 * drv
+                    dark_before_chiral_step(&!ep_a, step_in, 0)
+                } else if b == 1 {
+                    p4_b0_cur = p4_b0_cur + 2 * drv + eta
+                    dark_before_chiral_step(&!ep_a, step_in, eta)
+                } else if b == 2 {
+                    p4_b0_cur = p4_b0_cur + 2 * drv
+                    dark_before_chiral_step(&!ep_a, step_in, eta)
+                    ax = 0
+                    while ax < 4 { ep_a[ax as usize] = damp_trunc_98(ep_a[ax as usize]); ax = ax + 1 }
+                } else {
+                    let ok = sedenion_so4_ergodic_cross_before_step_i64(&!s_ep.h, step_in, drv, eta, 1, 26, 7, 2, 11, 7)
+                    if !ok { return 7 }
+                    p4_b0_cur = p4_b0_cur + 2 * drv
+                    ax = 0
+                    while ax < 4 { ep_a[ax as usize] = chiral_pireus_ttt_dark_coord(&s_ep, ax); ax = ax + 1 }
+                }
+                let err_a = (p4_b0_cur - b0_oracle) as f64
+                if abs_i64(p4_b0_cur - b0_oracle) > 0 { base_forget_diff_words = base_forget_diff_words + 1 }
+                ra_p4_sse = ra_p4_sse + 9.0 * err_a * err_a
+                step_in = step_in + 1
+            }
+            ax = 0
+            while ax < 4 {
+                p4_feats[(ep * 4 + ax) as usize] = ep_a[ax as usize] as f64
+                ax = ax + 1
+            }
+            ep = ep + 1
+        }
+        let p4_eval = eval_r2_mse(&p4_feats, &p4_y, 0, 70, &w_b)
+        let ra_mse_p2 = ra_p2_sse / 1000.0
+        let ra_mse_p4 = ra_p4_sse / 1750.0
+
+        print("BASELINE name="); print(baseline_name(b))
+        print(" base_diff="); print_int(base_forget_diff_words)
+        print(" ra_p2_mse="); print_f64(ra_mse_p2)
+        print(" ra_p4_mse="); print_f64(ra_mse_p4)
+        print(" rb_p2_r2="); print_f64(p2_eval.0)
+        print(" rb_p2_mse="); print_f64(p2_eval.1)
+        print(" post_ood_l2="); print_f64(post_ood_l2)
+        print(" rb_p4_r2="); print_f64(p4_eval.0)
+        print(" rb_p4_mse="); print_f64(p4_eval.1)
+        if b == 3 {
+            print(" cpu_rb_diff="); print_int(cpu_rollback_diff_words)
+            print(" cpu_leak="); print_int(chiral_pireus_ttt_protected_max_leak(&s_chiral))
+        }
+        println("")
+        b = b + 1
+    }
+
+    // Live NVIDIA L4 (sm_89) 250-chain OOD Rollback Parity & Throughput
+    let gpu_active = __sounio_gpu_init()
+    print("GPU_ACTIVE="); print_int(gpu_active); println("")
+    if gpu_active != 1 {
+        println("FAIL: GPU driver not active (refusing CPU fallback)")
+        return 10
+    }
+
+    let chains: i64 = 250
+    let burst_steps: i64 = 250
+    let grid_x: i64 = (chains + 31) / 32
+
+    let host_in = heap_alloc(chains * 6 * 8)
+    let host_out = heap_alloc(chains * 6 * 8)
+    let host_ring = heap_alloc(256 * 2 * 8)
+    let ts_ptr = heap_alloc(16)
+    if host_in == 0 || host_out == 0 || host_ring == 0 || ts_ptr == 0 {
+        println("FAIL: heap_alloc failed")
+        return 11
+    }
+
+    var c: i64 = 0
+    while c < chains {
+        var j: i64 = 0
+        while j < 6 {
+            write_i64(host_in, c * 6 + j, l4_h2000_ab[j as usize])
+            j = j + 1
+        }
+        c = c + 1
+    }
+    t = 0
+    while t < 256 {
+        if t < 250 {
+            write_i64(host_ring, t * 2 + 0, ood_drive[t as usize])
+            write_i64(host_ring, t * 2 + 1, ood_eta[t as usize])
+        } else {
+            write_i64(host_ring, t * 2 + 0, 0)
+            write_i64(host_ring, t * 2 + 1, 0)
+        }
+        t = t + 1
+    }
+
+    let d_in = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_poison = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_rec = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_ring = __sounio_gpu_alloc(256 * 2 * 8)
+    if d_in == 0 || d_poison == 0 || d_rec == 0 || d_ring == 0 {
+        println("FAIL: __sounio_gpu_alloc failed")
+        return 12
+    }
+    if __sounio_gpu_htod_f64(d_in, host_in, chains * 6) != 0 || __sounio_gpu_htod_f64(d_ring, host_ring, 256 * 2) != 0 {
+        println("FAIL: HtoD upload failed")
+        return 13
+    }
+
+    // 1. Live L4 OOD-burst parity audit (250 parallel chains x 250 poisoned OOD steps -> rollback)
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", grid_x, 32, d_poison, d_in, d_ring, burst_steps, chains) != 1 {
+        println("FAIL: L4 lift_fwd parity launch failed")
+        return 14
+    }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, chains * 6) != 0 { return 15 }
+    var gpu_fwd_diff: i64 = 0
+    c = 0
+    while c < chains {
+        var j: i64 = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != l4_h2250_ab[j as usize] {
+                gpu_fwd_diff = gpu_fwd_diff + 1
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", grid_x, 32, d_rec, d_poison, d_ring, burst_steps, chains) != 1 {
+        println("FAIL: L4 lift_rev OOD rollback launch failed")
+        return 16
+    }
+    if __sounio_gpu_dtoh_f64(d_rec, host_out, chains * 6) != 0 { return 17 }
+    var gpu_rev_diff: i64 = 0
+    c = 0
+    while c < chains {
+        var j: i64 = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != l4_h2000_ab[j as usize] {
+                gpu_rev_diff = gpu_rev_diff + 1
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+
+    print("L4_OOD_PARITY chains=250 ood_steps=250 total_state_words=1500 fwd_diff="); print_int(gpu_fwd_diff)
+    print(" rollback_diff="); print_int(gpu_rev_diff)
+    println("")
+    if gpu_fwd_diff != 0 || gpu_rev_diff != 0 {
+        println("FAIL: GPU OOD parity or rollback mismatch")
+        return 18
+    }
+
+    // 2. 7 timed repetitions (after 1 warmup) at 250x250 (OOD burst) and 250x4000 (sustained rollback)
+    var mode: i64 = 0
+    while mode < 2 {
+        let nsteps: i64 = if mode == 0 { 250 } else { 4000 }
+        var fwd_ns: [i64; 7] = [0; 7]
+        var rev_ns: [i64; 7] = [0; 7]
+        var rep: i64 = 0 - 1
+        while rep < 7 {
+            let t0 = monotonic_ns(ts_ptr)
+            let rcf = __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", grid_x, 32, d_poison, d_in, d_ring, nsteps, chains)
+            let t1 = monotonic_ns(ts_ptr)
+            if rcf != 1 { return 19 }
+
+            let t2 = monotonic_ns(ts_ptr)
+            let rcr = __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", grid_x, 32, d_rec, d_poison, d_ring, nsteps, chains)
+            let t3 = monotonic_ns(ts_ptr)
+            if rcr != 1 { return 20 }
+
+            if rep >= 0 {
+                fwd_ns[rep as usize] = t1 - t0
+                rev_ns[rep as usize] = t3 - t2
+            }
+            rep = rep + 1
+        }
+        var fwd_sorted: [i64; 7] = [fwd_ns[0], fwd_ns[1], fwd_ns[2], fwd_ns[3], fwd_ns[4], fwd_ns[5], fwd_ns[6]]
+        var rev_sorted: [i64; 7] = [rev_ns[0], rev_ns[1], rev_ns[2], rev_ns[3], rev_ns[4], rev_ns[5], rev_ns[6]]
+        sort_i64_7(&!fwd_sorted)
+        sort_i64_7(&!rev_sorted)
+        let total_ops = (chains * nsteps) as f64
+        let fwd_med = fwd_sorted[3]
+        let rev_med = rev_sorted[3]
+        let fwd_msteps_s = total_ops * 1000.0 / (fwd_med as f64)
+        let rev_msteps_s = total_ops * 1000.0 / (rev_med as f64)
+
+        print("L4_ROLLBACK_BENCH chains=250 steps="); print_int(nsteps)
+        print(" fwd_med_ns="); print_int(fwd_med)
+        print(" rev_med_ns="); print_int(rev_med)
+        print(" fwd_msteps_s="); print_f64(fwd_msteps_s)
+        print(" rev_msteps_s="); print_f64(rev_msteps_s)
+        println("")
+        mode = mode + 1
+    }
+
+    println("CHIRAL_PIREUS_TTT_OOD_ROLLBACK_L4_PASS")
+    0
+}
