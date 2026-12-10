@@ -1,0 +1,436 @@
+// stdlib/epistemic/factor — uncapped factor-form first-order uncertainty.
+//
+// A Factored value is
+//
+//   x = value + private noise + sum_s (level_s * coef_s) epsilon_s.
+//
+// `private_var` is value-local variance.  An open group is held compactly as
+// one group id plus parallel source/level/coefficient sequences.  Values that
+// mix groups, or that already contain global/promoted sources, use the sorted
+// sparse sequences.  Parallel sequences are deliberate: arrays of structs
+// crash the Madaros compiler on this path.
+
+use epistemic::affine::{Affine, af_const, af_value, af_coeff, af_set_coeff}
+
+pub struct Factored {
+    pub value: f64,
+    pub private_var: f64,
+    pub group_id: i64,
+    pub group_sources: Seq<i64>,
+    pub group_levels: Seq<f64>,
+    pub group_coefs: Seq<f64>,
+    pub sparse_ids: Seq<i64>,
+    pub sparse_levels: Seq<f64>,
+    pub sparse_coefs: Seq<f64>,
+}
+
+fn abs_f64(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    var y = x
+    var i: i64 = 0
+    while i < 30 { y = 0.5 * (y + x / y); i = i + 1 }
+    y
+}
+
+fn fz_new(v: f64) -> Factored {
+    Factored {
+        value: v,
+        private_var: 0.0,
+        group_id: -1,
+        group_sources: seq_new(),
+        group_levels: seq_new(),
+        group_coefs: seq_new(),
+        sparse_ids: seq_new(),
+        sparse_levels: seq_new(),
+        sparse_coefs: seq_new(),
+    }
+}
+
+pub fn fz_const(v: f64) -> Factored { fz_new(v) }
+
+// `private_var` is variance, not standard uncertainty.
+pub fn fz_private(v: f64, private_var: f64) -> Factored with Panic {
+    if private_var < 0.0 { panic("fz_private: negative private variance") }
+    var r = fz_new(v)
+    r.private_var = private_var
+    r
+}
+// One global source. `level` is its standard uncertainty and `coef` its
+// sensitivity.  The stored amplitude is always level * coef.
+pub fn fz_global(v: f64, source: i64, level: f64, coef: f64) -> Factored with Mut, Panic, Epistemic {
+    if level < 0.0 { panic("fz_global: negative source level") }
+    var r = fz_new(v)
+    r.sparse_ids.push(source)
+    r.sparse_levels.push(level)
+    r.sparse_coefs.push(coef)
+    r
+}
+
+pub fn fz_source(v: f64, source: i64, level: f64) -> Factored with Mut, Panic, Epistemic {
+    fz_global(v, source, level, 1.0)
+}
+
+// One source in an open group.  A group may contain any number of sources.
+pub fn fz_group_source(v: f64, group: i64, source: i64, level: f64, coef: f64) -> Factored with Mut, Panic, Epistemic {
+    if level < 0.0 { panic("fz_group_source: negative source level") }
+    var r = fz_new(v)
+    r.group_id = group
+    r.group_sources.push(source)
+    r.group_levels.push(level)
+    r.group_coefs.push(coef)
+    r
+}
+
+pub fn fz_value(x: Factored) -> f64 { x.value }
+pub fn fz_private_variance(x: Factored) -> f64 { x.private_var }
+pub fn fz_group_id(x: Factored) -> i64 { x.group_id }
+pub fn fz_group_count(x: Factored) -> i64 { x.group_sources.count() }
+pub fn fz_sparse_count(x: Factored) -> i64 { x.sparse_ids.count() }
+pub fn fz_sparse_id(x: Factored, i: i64) -> i64 { x.sparse_ids.get(i) }
+pub fn fz_sparse_level(x: Factored, i: i64) -> f64 { x.sparse_levels.get(i) }
+pub fn fz_sparse_coef(x: Factored, i: i64) -> f64 { x.sparse_coefs.get(i) }
+
+fn term_amp(level: f64, coef: f64) -> f64 { level * coef }
+
+fn append_sparse(x: &!Factored, source: i64, amp: f64) with Mut, Epistemic {
+    if amp == 0.0 { return }
+    x.sparse_ids.push(source)
+    x.sparse_levels.push(1.0)
+    x.sparse_coefs.push(amp)
+}
+
+fn append_group(x: &!Factored, source: i64, level: f64, coef: f64) with Mut, Epistemic {
+    if term_amp(level, coef) == 0.0 { return }
+    x.group_sources.push(source)
+    x.group_levels.push(level)
+    x.group_coefs.push(coef)
+}
+
+fn sort_sparse(x: &!Factored) with Mut, Epistemic {
+    var i: i64 = 0
+    while i < x.sparse_ids.count() {
+        var j = i + 1
+        while j < x.sparse_ids.count() {
+            if x.sparse_ids.get(j) < x.sparse_ids.get(i) {
+                let ti = x.sparse_ids.get(i)
+                let tc = x.sparse_coefs.get(i)
+                x.sparse_ids.set(i, x.sparse_ids.get(j))
+                x.sparse_coefs.set(i, x.sparse_coefs.get(j))
+                x.sparse_ids.set(j, ti)
+                x.sparse_coefs.set(j, tc)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    var ids: Seq<i64> = seq_new()
+    var levels: Seq<f64> = seq_new()
+    var coefs: Seq<f64> = seq_new()
+    var k: i64 = 0
+    while k < x.sparse_ids.count() {
+        let source = x.sparse_ids.get(k)
+        let amp = x.sparse_coefs.get(k)
+        if amp != 0.0 {
+            if ids.count() > 0 && ids.get(ids.count() - 1) == source {
+                coefs.set(coefs.count() - 1, coefs.get(coefs.count() - 1) + amp)
+            } else {
+                ids.push(source)
+                levels.push(1.0)
+                coefs.push(amp)
+            }
+        }
+        k = k + 1
+    }
+    x.sparse_ids = ids
+    x.sparse_levels = levels
+    x.sparse_coefs = coefs
+}
+
+fn sort_group(x: &!Factored) with Mut, Epistemic {
+    var i: i64 = 0
+    while i < x.group_sources.count() {
+        var j = i + 1
+        while j < x.group_sources.count() {
+            if x.group_sources.get(j) < x.group_sources.get(i) {
+                let ti = x.group_sources.get(i)
+                let tc = x.group_coefs.get(i)
+                x.group_sources.set(i, x.group_sources.get(j))
+                x.group_coefs.set(i, x.group_coefs.get(j))
+                x.group_sources.set(j, ti)
+                x.group_coefs.set(j, tc)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    var ids: Seq<i64> = seq_new()
+    var levels: Seq<f64> = seq_new()
+    var coefs: Seq<f64> = seq_new()
+    var k: i64 = 0
+    while k < x.group_sources.count() {
+        let source = x.group_sources.get(k)
+        let amp = term_amp(x.group_levels.get(k), x.group_coefs.get(k))
+        if amp != 0.0 {
+            if ids.count() > 0 && ids.get(ids.count() - 1) == source {
+                coefs.set(coefs.count() - 1, coefs.get(coefs.count() - 1) + amp)
+            } else {
+                ids.push(source)
+                levels.push(1.0)
+                coefs.push(amp)
+            }
+        }
+        k = k + 1
+    }
+    x.group_sources = ids
+    x.group_levels = levels
+    x.group_coefs = coefs
+}
+
+fn append_all_terms(out: &!Factored, x: Factored, scale: f64) with Mut, Epistemic {
+    var i: i64 = 0
+    while i < x.group_sources.count() {
+        append_sparse(out, x.group_sources.get(i), scale * term_amp(x.group_levels.get(i), x.group_coefs.get(i)))
+        i = i + 1
+    }
+    i = 0
+    while i < x.sparse_ids.count() {
+        append_sparse(out, x.sparse_ids.get(i), scale * term_amp(x.sparse_levels.get(i), x.sparse_coefs.get(i)))
+        i = i + 1
+    }
+}
+
+fn append_group_terms(out: &!Factored, x: Factored, scale: f64) with Mut, Epistemic {
+    var i: i64 = 0
+    while i < x.group_sources.count() {
+        append_group(out, x.group_sources.get(i), 1.0, scale * term_amp(x.group_levels.get(i), x.group_coefs.get(i)))
+        i = i + 1
+    }
+}
+
+fn fz_linear(a: Factored, b: Factored, ca: f64, cb: f64, v: f64) -> Factored with Mut, Epistemic {
+    var r = fz_new(v)
+    r.private_var = ca * ca * a.private_var + cb * cb * b.private_var
+    let compact = a.sparse_ids.count() == 0 && b.sparse_ids.count() == 0 &&
+        (a.group_id == b.group_id || a.group_id < 0 || b.group_id < 0)
+    if compact {
+        r.group_id = if a.group_id >= 0 { a.group_id } else { b.group_id }
+        if a.group_id >= 0 { append_group_terms(&!r, a, ca) }
+        if b.group_id >= 0 { append_group_terms(&!r, b, cb) }
+        sort_group(&!r)
+    } else {
+        append_all_terms(&!r, a, ca)
+        append_all_terms(&!r, b, cb)
+        sort_sparse(&!r)
+    }
+    r
+}
+
+pub fn fz_add(a: Factored, b: Factored) -> Factored with Mut, Epistemic {
+    fz_linear(a, b, 1.0, 1.0, a.value + b.value)
+}
+
+pub fn fz_sub(a: Factored, b: Factored) -> Factored with Mut, Epistemic {
+    fz_linear(a, b, 1.0, 0.0 - 1.0, a.value - b.value)
+}
+
+pub fn fz_scale(a: Factored, k: f64) -> Factored with Mut, Epistemic {
+    var z = fz_const(0.0)
+    fz_linear(a, z, k, 0.0, a.value * k)
+}
+
+pub fn fz_shift(a: Factored, k: f64) -> Factored with Mut, Epistemic {
+    var r = a
+    r.value = r.value + k
+    r
+}
+
+pub fn fz_mul(a: Factored, b: Factored) -> Factored with Mut, Epistemic {
+    fz_linear(a, b, b.value, a.value, a.value * b.value)
+}
+
+pub fn fz_div(a: Factored, b: Factored) -> Factored with Mut, Div, Epistemic {
+    let ib = 1.0 / b.value
+    let q = a.value * ib * ib
+    fz_linear(a, b, ib, 0.0 - q, a.value * ib)
+}
+
+pub fn fz_sqrt(a: Factored) -> Factored with Mut, Div, Epistemic, Panic {
+    let s = sqrt_f64(a.value)
+    let k = if s > 0.0 { 0.5 / s } else { 0.0 }
+    var r = fz_scale(a, k)
+    r.value = s
+    r
+}
+
+fn fz_cov_terms(a: Factored, b: Factored) -> f64 with Mut, Epistemic {
+    var cov: f64 = 0.0
+    var i: i64 = 0
+    while i < a.group_sources.count() {
+        let id = a.group_sources.get(i)
+        let amp = term_amp(a.group_levels.get(i), a.group_coefs.get(i))
+        var j: i64 = 0
+        while j < b.group_sources.count() {
+            if id == b.group_sources.get(j) {
+                cov = cov + amp * term_amp(b.group_levels.get(j), b.group_coefs.get(j))
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < b.sparse_ids.count() {
+            if id == b.sparse_ids.get(j) {
+                cov = cov + amp * term_amp(b.sparse_levels.get(j), b.sparse_coefs.get(j))
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < a.sparse_ids.count() {
+        let id = a.sparse_ids.get(i)
+        let amp = term_amp(a.sparse_levels.get(i), a.sparse_coefs.get(i))
+        var j: i64 = 0
+        while j < b.group_sources.count() {
+            if id == b.group_sources.get(j) {
+                cov = cov + amp * term_amp(b.group_levels.get(j), b.group_coefs.get(j))
+            }
+            j = j + 1
+        }
+        j = 0
+        while j < b.sparse_ids.count() {
+            if id == b.sparse_ids.get(j) {
+                cov = cov + amp * term_amp(b.sparse_levels.get(j), b.sparse_coefs.get(j))
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    cov
+}
+
+fn fz_same_factors(a: Factored, b: Factored) -> bool with Mut, Epistemic {
+    if a.group_id != b.group_id || a.group_sources.count() != b.group_sources.count() ||
+       a.sparse_ids.count() != b.sparse_ids.count() { return false }
+    var i: i64 = 0
+    while i < a.group_sources.count() {
+        if a.group_sources.get(i) != b.group_sources.get(i) ||
+           term_amp(a.group_levels.get(i), a.group_coefs.get(i)) != term_amp(b.group_levels.get(i), b.group_coefs.get(i)) { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < a.sparse_ids.count() {
+        if a.sparse_ids.get(i) != b.sparse_ids.get(i) ||
+           term_amp(a.sparse_levels.get(i), a.sparse_coefs.get(i)) != term_amp(b.sparse_levels.get(i), b.sparse_coefs.get(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn fz_var(x: Factored) -> f64 with Mut, Epistemic {
+    fz_cov_terms(x, x) + x.private_var
+}
+
+pub fn fz_cov(a: Factored, b: Factored) -> f64 with Mut, Epistemic {
+    var cov = fz_cov_terms(a, b)
+    // Private residuals are value-local: they contribute on the diagonal only.
+    // A copied Factored value has the same factor representation, so this also
+    // makes fz_cov(x, x) equal fz_var(x), as required by the affine contract.
+    if fz_same_factors(a, b) && a.value == b.value {
+        cov = cov + a.private_var
+    }
+    cov
+}
+
+fn fz_close_one(x: Factored, g: i64, fold: bool) -> Factored with Mut, Epistemic {
+    if x.group_id != g { return x }
+    var r = x
+    if fold {
+        r.private_var = r.private_var + fz_cov_terms(x, x)
+        r.group_id = -1
+        r.group_sources = seq_new()
+        r.group_levels = seq_new()
+        r.group_coefs = seq_new()
+    } else {
+        append_group_terms(&!r, x, 1.0)
+        r.group_id = -1
+        r.group_sources = seq_new()
+        r.group_levels = seq_new()
+        r.group_coefs = seq_new()
+        sort_sparse(&!r)
+    }
+    r
+}
+
+// Close an open group across a set of values.  A single live carrier can be
+// folded into private variance.  With two or more carriers the group column
+// must move up to the caller as explicit sparse source terms.
+pub fn fz_close_group(values: Seq<Factored>, g: i64) -> Seq<Factored> with Mut, Epistemic {
+    var carriers: i64 = 0
+    var i: i64 = 0
+    while i < values.count() {
+        let x = values.get(i)
+        if x.group_id == g && x.group_sources.count() > 0 { carriers = carriers + 1 }
+        i = i + 1
+    }
+    let fold = carriers <= 1
+    var out: Seq<Factored> = seq_new()
+    i = 0
+    while i < values.count() {
+        out.push(fz_close_one(values.get(i), g, fold))
+        i = i + 1
+    }
+    out
+}
+
+// For a scalar factor row R, D dominates RRᵀ exactly when D >= sum(R²).
+// Compression without this Loewner dominance would discard covariance and is
+// therefore refused rather than silently turning shared factors into private noise.
+pub fn fz_compress_dominated(x: Factored, d: f64) -> Factored with Mut, Epistemic, Panic {
+    let factor_var = fz_cov_terms(x, x)
+    if d < factor_var { panic("fz_compress_dominated: D does not dominate R R^T") }
+    var r = x
+    r.private_var = r.private_var + factor_var
+    r.group_id = -1
+    r.group_sources = seq_new()
+    r.group_levels = seq_new()
+    r.group_coefs = seq_new()
+    r.sparse_ids = seq_new()
+    r.sparse_levels = seq_new()
+    r.sparse_coefs = seq_new()
+    r
+}
+
+pub fn af_to_factored(a: &Affine) -> Factored with Mut, Epistemic, Panic {
+    var r = fz_const(af_value(a))
+    var i: i64 = 0
+    while i < 32 {
+        let c = af_coeff(a, i)
+        if c != 0.0 { append_sparse(&!r, i, c) }
+        i = i + 1
+    }
+    sort_sparse(&!r)
+    r
+}
+
+pub fn factored_to_af(x: Factored) -> Affine with Mut, Epistemic, Panic {
+    if x.private_var != 0.0 { panic("factored_to_af: private variance has no dense source") }
+    var r = af_const(x.value)
+    var i: i64 = 0
+    while i < x.group_sources.count() {
+        let id = x.group_sources.get(i)
+        if id < 0 || id >= 32 { panic("factored_to_af: source id outside Affine") }
+        af_set_coeff(&!r, id, term_amp(x.group_levels.get(i), x.group_coefs.get(i)))
+        i = i + 1
+    }
+    i = 0
+    while i < x.sparse_ids.count() {
+        let id = x.sparse_ids.get(i)
+        if id < 0 || id >= 32 { panic("factored_to_af: source id outside Affine") }
+        af_set_coeff(&!r, id, term_amp(x.sparse_levels.get(i), x.sparse_coefs.get(i)))
+        i = i + 1
+    }
+    r
+}
