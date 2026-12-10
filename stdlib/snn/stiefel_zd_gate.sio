@@ -1,0 +1,313 @@
+//@ run-pass
+//@ expect-stdout: ALL PASS
+
+//! stdlib/snn/stiefel_zd_gate.sio — Differentiable Stiefel-ZD & AC-Merge Gates
+//!
+//! Provides forward and exact analytical BPTT operators for:
+//!   - Stiefel-ZD 2-step gated state transition on V_2(R^7) -> Sedenions:
+//!       snn_stiefel_zd_forward / snn_stiefel_zd_bptt_theta
+//!   - Differentiable Parenthesization Associator-Curvature merge:
+//!       snn_ac_merge_forward / snn_ac_merge_bptt_alpha
+//!
+//! Includes central finite-difference gradient self-tests (max_err < 1e-5).
+
+use ssm::stiefel_ac_pireus::{
+    ssm_stiefel_abs, ssm_stiefel_sqrt, ssm_v7_dot, ssm_sed_dot, ssm_sed_norm_sq,
+    ssm_pireus_mul, ssm_pireus_mul_adj_a, ssm_pireus_mul_adj_b,
+    ssm_stiefel_project_zd, ssm_pireus_associator, ssm_ac_merge
+}
+
+fn snn_cos(x: f64) -> f64 with Mut, Div {
+    let pi2: f64 = 6.283185307179586
+    var xr: f64 = x
+    while xr > 3.141592653589793 { xr = xr - pi2 }
+    while xr < 0.0 - 3.141592653589793 { xr = xr + pi2 }
+    var sum: f64 = 1.0
+    var term: f64 = 1.0
+    var k: i64 = 1
+    while k <= 14 {
+        let d1 = (2 * k - 1) as f64
+        let d2 = (2 * k) as f64
+        term = (0.0 - term) * xr * xr / (d1 * d2)
+        sum = sum + term
+        k = k + 1
+    }
+    sum
+}
+
+fn snn_sin(x: f64) -> f64 with Mut, Div {
+    let pi2: f64 = 6.283185307179586
+    var xr: f64 = x
+    while xr > 3.141592653589793 { xr = xr - pi2 }
+    while xr < 0.0 - 3.141592653589793 { xr = xr + pi2 }
+    var sum: f64 = xr
+    var term: f64 = xr
+    var k: i64 = 1
+    while k <= 14 {
+        let d1 = (2 * k) as f64
+        let d2 = (2 * k + 1) as f64
+        term = (0.0 - term) * xr * xr / (d1 * d2)
+        sum = sum + term
+        k = k + 1
+    }
+    sum
+}
+
+fn snn_stiefel_embed(theta: f64, xa: &![f64; 7], xb: &![f64; 7]) with Mut, Div {
+    (*xa)[0] = snn_cos(theta); (*xa)[1] = snn_sin(theta); (*xa)[2] = 0.35
+    (*xa)[3] = -0.25; (*xa)[4] = 0.15; (*xa)[5] = 0.4; (*xa)[6] = -0.2
+    (*xb)[0] = -0.3; (*xb)[1] = 0.6; (*xb)[2] = snn_cos(0.5 * theta)
+    (*xb)[3] = snn_sin(0.5 * theta); (*xb)[4] = -0.4; (*xb)[5] = 0.2; (*xb)[6] = 0.5
+}
+
+/// Forward pass of the 2-step Stiefel-ZD gated recurrence parameterized by `theta`:
+///   (u, v) = GS(xa(theta), xb(theta)),  A_ZD = (u + e_8 * v) / sqrt(2)
+///   h1 = A_ZD * h0 + x1,  h2 = A_ZD * h1 + x2
+pub fn snn_stiefel_zd_forward(
+    theta: f64,
+    h0: &[f64; 16],
+    x1: &[f64; 16],
+    x2: &[f64; 16],
+    h1_out: &![f64; 16],
+    h2_out: &![f64; 16]
+) with Mut, Div {
+    var xa: [f64; 7] = [0.0; 7]
+    var xb: [f64; 7] = [0.0; 7]
+    var u: [f64; 7] = [0.0; 7]
+    var v: [f64; 7] = [0.0; 7]
+    var azd: [f64; 16] = [0.0; 16]
+    snn_stiefel_embed(theta, &!xa, &!xb)
+    ssm_stiefel_project_zd(&xa, &xb, &!u, &!v, &!azd)
+
+    var p1: [f64; 16] = [0.0; 16]
+    var h1_local: [f64; 16] = [0.0; 16]
+    var p2: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul(0, &azd, h0, &!p1)
+    var i: i64 = 0
+    while i < 16 {
+        h1_local[i] = p1[i] + (*x1)[i]
+        (*h1_out)[i] = h1_local[i]
+        i = i + 1
+    }
+    ssm_pireus_mul(0, &azd, &h1_local, &!p2)
+    i = 0
+    while i < 16 {
+        (*h2_out)[i] = p2[i] + (*x2)[i]
+        i = i + 1
+    }
+}
+
+/// Exact analytical BPTT scalar gradient dL/dtheta for `snn_stiefel_zd_forward`
+/// given upstream gradient `dh2 = dL/dh2`.
+pub fn snn_stiefel_zd_bptt_theta(
+    theta: f64,
+    h0: &[f64; 16],
+    x1: &[f64; 16],
+    dh2: &[f64; 16]
+) -> f64 with Mut, Div {
+    var xa: [f64; 7] = [0.0; 7]
+    var xb: [f64; 7] = [0.0; 7]
+    snn_stiefel_embed(theta, &!xa, &!xb)
+    let dxa: [f64; 7] = [0.0 - snn_sin(theta), snn_cos(theta), 0.0, 0.0, 0.0, 0.0, 0.0]
+    let dxb: [f64; 7] = [0.0, 0.0, -0.5 * snn_sin(0.5 * theta), 0.5 * snn_cos(0.5 * theta), 0.0, 0.0, 0.0]
+
+    let nu = ssm_stiefel_sqrt(ssm_v7_dot(&xa, &xa))
+    var u: [f64; 7] = [0.0; 7]
+    var i: i64 = 0
+    while i < 7 { u[i] = xa[i] / nu; i = i + 1 }
+    let proj = ssm_v7_dot(&u, &xb)
+    var v_raw: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 { v_raw[i] = xb[i] - proj * u[i]; i = i + 1 }
+    let nv = ssm_stiefel_sqrt(ssm_v7_dot(&v_raw, &v_raw))
+    var v: [f64; 7] = [0.0; 7]
+    var azd: [f64; 16] = [0.0; 16]
+    let inv_s2 = 1.0 / ssm_stiefel_sqrt(2.0)
+    i = 0
+    while i < 7 {
+        v[i] = v_raw[i] / nv
+        azd[1 + i] = u[i] * inv_s2
+        azd[9 + i] = (0.0 - v[i]) * inv_s2
+        i = i + 1
+    }
+
+    var p1: [f64; 16] = [0.0; 16]
+    var h1: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul(0, &azd, h0, &!p1)
+    i = 0
+    while i < 16 { h1[i] = p1[i] + (*x1)[i]; i = i + 1 }
+
+    // Adjoint through 2-step recurrence
+    var dA2: [f64; 16] = [0.0; 16]
+    var dh1: [f64; 16] = [0.0; 16]
+    var dA1: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul_adj_a(0, dh2, &h1, &!dA2)
+    ssm_pireus_mul_adj_b(0, &azd, dh2, &!dh1)
+    ssm_pireus_mul_adj_a(0, &dh1, h0, &!dA1)
+
+    var du: [f64; 7] = [0.0; 7]
+    var dv: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        du[i] = (dA1[1 + i] + dA2[1 + i]) * inv_s2
+        dv[i] = (0.0 - (dA1[9 + i] + dA2[9 + i])) * inv_s2
+        i = i + 1
+    }
+
+    // Adjoint through V_2(R^7) Gram-Schmidt
+    let v_dot_dv = ssm_v7_dot(&v, &dv)
+    var dv_raw: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        dv_raw[i] = (dv[i] - v[i] * v_dot_dv) / nv
+        i = i + 1
+    }
+    let u_dot_dvr = ssm_v7_dot(&u, &dv_raw)
+    var dxb_gs: [f64; 7] = [0.0; 7]
+    var du_tot: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        dxb_gs[i] = dv_raw[i] - u[i] * u_dot_dvr
+        du_tot[i] = du[i] - (xb[i] * u_dot_dvr + dv_raw[i] * proj)
+        i = i + 1
+    }
+    let u_dot_dutot = ssm_v7_dot(&u, &du_tot)
+    var dxa_gs: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        dxa_gs[i] = (du_tot[i] - u[i] * u_dot_dutot) / nu
+        i = i + 1
+    }
+    ssm_v7_dot(&dxa_gs, &dxa) + ssm_v7_dot(&dxb_gs, &dxb)
+}
+
+/// Forward pass of Differentiable Parenthesization AC-SSM merge:
+///   out = u *_phase (m *_phase v) + alpha * [u, m, v]_phase
+pub fn snn_ac_merge_forward(
+    phase: i64,
+    u: &[f64; 16],
+    m: &[f64; 16],
+    v: &[f64; 16],
+    alpha: f64,
+    out: &![f64; 16]
+) with Mut, Div {
+    ssm_ac_merge(phase, u, m, v, alpha, out)
+}
+
+/// Analytical BPTT gradient dL/dalpha = <dout, [u, m, v]_phase>.
+pub fn snn_ac_merge_bptt_alpha(
+    phase: i64,
+    u: &[f64; 16],
+    m: &[f64; 16],
+    v: &[f64; 16],
+    dout: &[f64; 16]
+) -> f64 with Mut, Div {
+    var assoc: [f64; 16] = [0.0; 16]
+    ssm_pireus_associator(phase, u, m, v, &!assoc)
+    ssm_sed_dot(dout, &assoc)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// FINITE-DIFFERENCE GRADIENT SELF-TESTS (max_err < 1e-5)
+// ═══════════════════════════════════════════════════════════════════════════
+
+var SNN_CNT: [i64; 2] = [0; 2]
+
+fn snn_check(label: i64, cond: i64) with IO, Mut {
+    if cond == 1 {
+        print("  PASS ["); print(label); print("]\n")
+        SNN_CNT[0] = SNN_CNT[0] + 1
+    } else {
+        print("  FAIL ["); print(label); print("]\n")
+        SNN_CNT[1] = SNN_CNT[1] + 1
+    }
+}
+
+fn stiefel_mse_loss(
+    theta: f64,
+    h0: &[f64; 16],
+    x1: &[f64; 16],
+    x2: &[f64; 16],
+    target: &[f64; 16]
+) -> f64 with Mut, Div {
+    var h1: [f64; 16] = [0.0; 16]
+    var h2: [f64; 16] = [0.0; 16]
+    var diff: [f64; 16] = [0.0; 16]
+    snn_stiefel_zd_forward(theta, h0, x1, x2, &!h1, &!h2)
+    var i: i64 = 0
+    while i < 16 { diff[i] = h2[i] - (*target)[i]; i = i + 1 }
+    0.5 * ssm_sed_norm_sq(&diff)
+}
+
+fn test_stiefel_bptt_fd() with IO, Mut, Div {
+    let h0: [f64; 16] = [0.2, -0.4, 0.5, -0.1, 0.3, -0.6, 0.25, 0.15, -0.35, 0.45, -0.2, 0.3, -0.5, 0.1, 0.4, -0.25]
+    var x1: [f64; 16] = [0.0; 16]; x1[1] = 0.3; x1[9] = -0.2
+    var x2: [f64; 16] = [0.0; 16]; x2[4] = -0.25; x2[12] = 0.35
+    var target: [f64; 16] = [0.0; 16]; target[2] = 0.4; target[11] = -0.3
+
+    let theta: f64 = 0.75
+    let eps: f64 = 1e-6
+    var h1: [f64; 16] = [0.0; 16]
+    var h2: [f64; 16] = [0.0; 16]
+    var dh2: [f64; 16] = [0.0; 16]
+    snn_stiefel_zd_forward(theta, &h0, &x1, &x2, &!h1, &!h2)
+    var i: i64 = 0
+    while i < 16 { dh2[i] = h2[i] - target[i]; i = i + 1 }
+
+    let g_ana = snn_stiefel_zd_bptt_theta(theta, &h0, &x1, &dh2)
+    let lp = stiefel_mse_loss(theta + eps, &h0, &x1, &x2, &target)
+    let lm = stiefel_mse_loss(theta - eps, &h0, &x1, &x2, &target)
+    let g_fd = (lp - lm) / (2.0 * eps)
+    let err = ssm_stiefel_abs(g_ana - g_fd)
+    print("STIEFEL_BPTT_FD_ERR="); println(err)
+    snn_check(1, if err < 1e-5 { 1 } else { 0 })
+}
+
+fn test_ac_merge_bptt_fd() with IO, Mut, Div {
+    var u: [f64; 16] = [0.0; 16]; u[1] = 1.0; u[13] = 0.8
+    var m: [f64; 16] = [0.0; 16]; m[1] = 0.9; m[13] = 1.1
+    var v: [f64; 16] = [0.0; 16]; v[2] = 1.0; v[5] = 0.4
+    var tgt: [f64; 16] = [0.0; 16]; tgt[3] = 0.5; tgt[10] = -0.4
+
+    let alpha0: f64 = 0.35
+    let eps: f64 = 1e-6
+    var out_a: [f64; 16] = [0.0; 16]
+    var out_ap: [f64; 16] = [0.0; 16]
+    var out_am: [f64; 16] = [0.0; 16]
+    var dout: [f64; 16] = [0.0; 16]
+
+    snn_ac_merge_forward(0x2b75, &u, &m, &v, alpha0, &!out_a)
+    var i: i64 = 0
+    while i < 16 { dout[i] = out_a[i] - tgt[i]; i = i + 1 }
+    let g_ana = snn_ac_merge_bptt_alpha(0x2b75, &u, &m, &v, &dout)
+
+    snn_ac_merge_forward(0x2b75, &u, &m, &v, alpha0 + eps, &!out_ap)
+    snn_ac_merge_forward(0x2b75, &u, &m, &v, alpha0 - eps, &!out_am)
+    var dp: [f64; 16] = [0.0; 16]
+    var dm: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 {
+        dp[i] = out_ap[i] - tgt[i]
+        dm[i] = out_am[i] - tgt[i]
+        i = i + 1
+    }
+    let g_fd = (0.5 * ssm_sed_norm_sq(&dp) - 0.5 * ssm_sed_norm_sq(&dm)) / (2.0 * eps)
+    let err = ssm_stiefel_abs(g_ana - g_fd)
+    print("AC_ALPHA_FD_ERR="); println(err)
+    snn_check(2, if err < 1e-5 { 1 } else { 0 })
+}
+
+fn main() -> i32 with IO, Mut, Div {
+    SNN_CNT[0] = 0
+    SNN_CNT[1] = 0
+    print("─── stdlib/snn/stiefel_zd_gate tests ───\n")
+    test_stiefel_bptt_fd()
+    test_ac_merge_bptt_fd()
+    print("─── "); print(SNN_CNT[0]); print("/"); print(SNN_CNT[0] + SNN_CNT[1]); print(" PASS ───\n")
+    if SNN_CNT[1] == 0 {
+        print("ALL PASS\n")
+        0
+    } else {
+        1
+    }
+}

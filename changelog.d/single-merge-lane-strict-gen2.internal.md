@@ -1,0 +1,1 @@
+CI Decision now requires a valid gen2 fixed-point receipt whenever a pull request changes the gen2 inputs key; unchanged-key changes use the explicit no-new-receipt path, and canonical Slurm templates document the validated train environment.

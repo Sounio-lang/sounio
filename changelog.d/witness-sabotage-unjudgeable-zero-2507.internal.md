@@ -1,0 +1,1 @@
+The witness-sabotage CI gate (`scripts/ci/witness_declares_its_sabotage_gate.sh`) now enforces `UNJUDGEABLE_CEILING=0`, verifying that `tests/run-pass/epistemic_hessian_transcendentals.sio` runs cleanly under Madaros and dies under `hessian-chain` sabotage now that native checker and codegen support for `tan`, `atan`, `tanh`, `asin`, and `acos` is active.

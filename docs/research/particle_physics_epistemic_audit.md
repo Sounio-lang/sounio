@@ -23,7 +23,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.research.parti
 
 ## What Kimi Built (Baseline)
 
-31 modules, 9,420 lines. All compile and run with `ALL PASS` via `./bin/souc stdlib/particle_physics/lib.sio /tmp/pp_lib`. Parity reference numbers physically correct at LO (2–4% off PDG from missing radiative corrections, as expected).
+31 modules, 9,420 lines. All compile and run with `ALL PASS` via `SOUNIO_SOUC_ENGINE=lean_single ./bin/souc stdlib/particle_physics/lib.sio /tmp/pp_lib`. Parity reference numbers physically correct at LO (2–4% off PDG from missing radiative corrections, as expected).
 
 ---
 

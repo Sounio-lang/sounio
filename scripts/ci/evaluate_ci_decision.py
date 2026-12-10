@@ -32,6 +32,9 @@ def main() -> int:
     required = {
         # ADR-027 §1: the consolidated cheap gates run on every event.
         "fast-checks": True,
+        # The merge-lane policy is meaningful only for pull requests; it is
+        # deliberately skipped on main pushes, merge groups and other events.
+        "gen2-merge-lane-gate": event == "pull_request",
         "contracts": True,
         "native-selfhost-linux-x86_64": any(
             truthy(impact.get(key)) for key in ("compiler", "runtime", "stdlib", "tests", "full")

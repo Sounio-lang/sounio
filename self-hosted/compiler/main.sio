@@ -2244,12 +2244,13 @@ fn run_native_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, 
     let use_profile = str_len(use_profile_path) > 0
     let cache_stats = compiler_mode_has_flag(args, "--cache-stats")
     let target = compiler_mode_option_string(args, "-t", "--target", "native")
+    let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && target != "native" && target != "native-auto"
     let exit_code = compile_multimodule_native_advanced(
         source_path,
         output_path,
         target,
         "auto",
-        false,
+        explicit_target,
         "",
         "",
         false,
@@ -3232,13 +3233,14 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
         return false
     }
 
-    let requested_target_spec = native_resolve_target(opts.target, "auto", false)
-    if requested_target_spec.arch_id != ARCH_X86_64() || requested_target_spec.os_id != OS_LINUX() {
+    let explicit_target = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
+    let requested_target_spec = native_resolve_target(opts.target, "auto", explicit_target)
+    if !((requested_target_spec.arch_id == ARCH_X86_64() || requested_target_spec.arch_id == ARCH_AARCH64()) && requested_target_spec.os_id == OS_LINUX()) {
         return false
     }
 
     let output_file: string = opts.output_file
-    let bridge_exit = compiler_build_native_target(opts.input_file, output_file, opts.optimize, opts.target, false, false)
+    let bridge_exit = compiler_build_native_target(opts.input_file, output_file, opts.optimize, opts.target, explicit_target, false)
     if bridge_exit != 0 {
         print("Compilation failed!\n\nErrors:\n  error: native-v2 bridge compilation failed\n")
         panic("compile failed")
@@ -5305,9 +5307,10 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
 
     let main_prog = load_module_file(opts.input_file)
     let main_imports = extract_imports_from_ast(main_prog)
-    let requested_target_spec = native_resolve_target(opts.target, "auto", false)
+    let explicit_target = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
+    let requested_target_spec = native_resolve_target(opts.target, "auto", explicit_target)
     if main_imports.count > 0 &&
-       requested_target_spec.arch_id == ARCH_X86_64() &&
+       (requested_target_spec.arch_id == ARCH_X86_64() || requested_target_spec.arch_id == ARCH_AARCH64()) &&
        requested_target_spec.os_id == OS_LINUX() &&
        !str_eq(opts.target, "wasm") {
         let thin_exit = compile_multimodule_native_advanced(
@@ -5315,7 +5318,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
             opts.output_file,
             opts.target,
             "auto",
-            false,
+            explicit_target,
             opts.gpu_target,
             opts.gpu_binary_format,
             opts.gpu_strict_parity,
@@ -5471,13 +5474,14 @@ fn compile_after_multimodule_dispatch(
     }
 
     // compile_multimodule_native_with_ir still takes IrModule by value.
+    let explicit_target = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
     let exit_code = compile_multimodule_native_with_ir(
         opts.input_file,
         *ir_result.module,
         opts.output_file,
         opts.target,
         "auto",
-        false,
+        explicit_target,
         opts.gpu_target,
         opts.gpu_binary_format,
         opts.gpu_strict_parity
@@ -5497,7 +5501,8 @@ fn compile_after_multimodule_dispatch(
     if !ir_result.ok {
         errors = compile_push_ir_failure(errors, ir_result.error_msg)
     } else {
-        let target_spec = native_resolve_target(opts.target, "auto", false)
+        let explicit_target_diag = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
+    let target_spec = native_resolve_target(opts.target, "auto", explicit_target_diag)
         let native_result = compile_native(&(*ir_result.module), target_spec)
         if !native_result.ok {
             errors = compile_errors_push_lines(errors, "error: ", native_result.error_msg)
@@ -30095,7 +30100,11 @@ fn gpu_lowering_refused() -> bool with IO, Mut {
     print(hlir_gpu_refusal_message(reason))
     let nlen = hlir_gpu_refusal_name_len()
     if nlen > 0 {
-        print(" (call `")
+        if hlir_gpu_refusal_is_kernel() {
+            print(" (kernel `")
+        } else {
+            print(" (call `")
+        }
         var i: i64 = 0
         while i < nlen {
             print_char(hlir_gpu_refusal_name_byte(i))
@@ -30123,10 +30132,7 @@ fn gpu_float_literal_refused(backend: string) -> bool with IO {
     true
 }
 
-// Log the `.target` line the PTX actually carries. The requested profile
-// (`--gpu-target`, default cuda-sm80 from bin/madaros) is not what the default
-// emitter writes (`.target sm_50` unless a kernel needs wmma), and the log used
-// to print only the request.
+// Log the `.target` line the PTX actually carries.
 fn gpu_log_ptx_target(ptx: PtxBuf, requested: string) with IO, Mut, Panic, Div {
     let needle = ".target "
     let nlen = str_len(needle)
@@ -30155,6 +30161,28 @@ fn gpu_log_ptx_target(ptx: PtxBuf, requested: string) with IO, Mut, Panic, Div {
     print(" (requested target=")
     print(requested)
     print(")\n")
+}
+
+fn parse_gpu_sm_arch(gpu_target: string) -> i64 {
+    if str_len(gpu_target) == 0 || str_eq(gpu_target, "cuda") || str_eq(gpu_target, "cuda-sm80") || str_eq(gpu_target, "sm_80") || str_eq(gpu_target, "sm80") {
+        return 80
+    }
+    if str_eq(gpu_target, "cuda-sm50") || str_eq(gpu_target, "sm_50") || str_eq(gpu_target, "sm50") {
+        return 50
+    }
+    if str_eq(gpu_target, "cuda-sm75") || str_eq(gpu_target, "sm_75") || str_eq(gpu_target, "sm75") {
+        return 75
+    }
+    if str_eq(gpu_target, "cuda-sm86") || str_eq(gpu_target, "sm_86") || str_eq(gpu_target, "sm86") {
+        return 86
+    }
+    if str_eq(gpu_target, "cuda-sm89") || str_eq(gpu_target, "sm_89") || str_eq(gpu_target, "sm89") {
+        return 89
+    }
+    if str_eq(gpu_target, "cuda-sm121") || str_eq(gpu_target, "sm_121") || str_eq(gpu_target, "sm121") || str_eq(gpu_target, "dgx-sm121") {
+        return 121
+    }
+    0 - 1
 }
 
 fn run_gpu_compile_pipeline(
@@ -30201,7 +30229,7 @@ fn run_gpu_compile_pipeline(
     // the self-hosted value path. Reload before HLIR lowering so kernel fn
     // declarations remain visible to the GPU extraction pass.
     let lower_prog = load_module_file(input_path)
-    var hlir_module = hlir_lower_module_with_epistemic(lower_prog, &hyper_epistemic)
+    var hlir_module = hlir_lower_gpu_kernels_module_with_epistemic(lower_prog, &hyper_epistemic)
     if hlir_module.lowering_error_count > 0 {
         print("GPU: HLIR_LOWERING_REFUSED errors=")
         print_int(hlir_module.lowering_error_count)
@@ -30495,7 +30523,15 @@ fn run_gpu_compile_pipeline(
         return 0
     }
 
-    // PTX (CUDA / ROCm) — default path
+    // PTX (CUDA) — explicit SM selection (default sm_80 instead of legacy sm_50)
+    let sm_arch = parse_gpu_sm_arch(gpu_target)
+    if sm_arch < 0 {
+        print("error: GPU codegen refused: unsupported --gpu-target `")
+        print(gpu_target)
+        print("` (supported: cuda-sm50, cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm121, dgx-sm121); no output written\n")
+        return 1
+    }
+
     // Select variant based on binary_format or epistemic annotation
     let use_epistemic = str_eq(gpu_binary_format, "epistemic")
     let use_tuned    = str_eq(gpu_binary_format, "tuned")
@@ -30505,21 +30541,19 @@ fn run_gpu_compile_pipeline(
     let use_dag      = str_eq(gpu_binary_format, "dag-scheduled")
 
     var ptx: PtxBuf = if use_epistemic {
-        hlir_kernels_to_epistemic_ptx(hlir_module)
+        hlir_kernels_to_epistemic_ptx_for_sm(hlir_module, sm_arch)
     } else if use_tuned {
-        hlir_kernels_to_tuned_ptx(hlir_module)
+        hlir_kernels_to_tuned_ptx_for_sm(hlir_module, sm_arch)
     } else if use_fused {
-        hlir_kernels_to_fused_ptx(hlir_module)
+        hlir_kernels_to_fused_ptx_for_sm(hlir_module, sm_arch)
     } else if use_ep_fused {
-        hlir_kernels_to_epistemic_fused_ptx(hlir_module)
+        hlir_kernels_to_epistemic_fused_ptx_for_sm(hlir_module, sm_arch)
     } else if use_spec {
-        hlir_kernels_to_speculative_ptx(hlir_module)
+        hlir_kernels_to_speculative_ptx_for_sm(hlir_module, sm_arch)
     } else if use_dag {
-        hlir_kernels_to_dag_scheduled_ptx(hlir_module)
-    } else if str_eq(gpu_target, "cuda-sm80") {
-        hlir_kernels_to_sm80_ptx(hlir_module)
+        hlir_kernels_to_dag_scheduled_ptx_for_sm(hlir_module, sm_arch)
     } else {
-        hlir_kernels_to_ptx(hlir_module)
+        hlir_kernels_to_ptx_for_sm(hlir_module, sm_arch)
     }
     if gpu_lowering_refused() {
         return 1

@@ -74,10 +74,9 @@ for src in $(ls "$ROOT_DIR"/tests/run-pass/*.sio 2>/dev/null | sort); do
   n_total=$((n_total + 1))
 
   elf="$TMP/$name.elf"
-  # The self-hosted souc takes positional `<src> <outbin>` (same form the
-  # load-bearing lean_single_fixed_point_gate.sh uses); it has no `compile -o`
-  # subcommand. The emitted ELF is not +x — chmod it before running.
-  if ! "$SOUC_BIN" "$src" "$elf" >"$TMP/$name.build.log" 2>&1; then
+  # Compile through the public verb interface. The emitted ELF is not +x —
+  # chmod it before running.
+  if ! "$SOUC_BIN" compile "$src" -o "$elf" >"$TMP/$name.build.log" 2>&1; then
     printf '%s\t%s\n' "$name" "COMPILE-ERR" >> "$CUR"
     n_compile_err=$((n_compile_err + 1))
     continue

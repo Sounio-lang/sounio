@@ -22,11 +22,11 @@ current triple at main 3d3da08066.
 
 ## 1. Per-scenario parity figures (CI-enforced)
 
-| Scenario | Sounio producer | Node producer | Status |
+| Scenario | Sounio producer | Foreign producer | Status |
 | --- | --- | --- | --- |
 | rapamycin | tests/run-pass/dissertation_pbpk28_parity_ref_rapamycin.sio | scripts/dissertation/run_pbpk28_node.mjs | gate green |
 | semaglutide | ..._parity_ref_semaglutide.sio | run_pbpk28_node.mjs | gate green |
-| venlafaxine + ODV | ..._parity_ref_venlafaxine.sio | scripts/dissertation/run_venlafaxine_node.mjs | gate green |
+| venlafaxine + ODV | ..._parity_ref_venlafaxine.sio | scripts/ci/venlafaxine_cpp23_twin_gate.sh (ADR-009) | gate green |
 | haloperidol | ..._parity_ref_haloperidol.sio (fixed-step RK4) | runHaloperidolScenario in website/src/lib/pbpk28_core.mjs | gate green |
 | midazolam | ..._parity_ref_midazolam.sio | run_pbpk28_node.mjs; DDI in scripts/clinical_midazolam_ddi_e2e_gate.sh | gate green |
 | tirzepatide | ..._parity_ref_tirzepatide.sio | run_pbpk28_node.mjs --drug=tirzepatide | gate green |

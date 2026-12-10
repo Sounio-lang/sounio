@@ -32,7 +32,6 @@ fi
 
 # Default to the preserved lean_single ELF (bin/souc is now the Madaros wrapper).
 SOUC_DEFAULT="$ROOT_DIR/bin/souc-lean-single-x86_64"
-[[ -x "$SOUC_DEFAULT" ]] || SOUC_DEFAULT="$ROOT_DIR/bin/souc-linux-x86_64"
 SOUC="${SOUNIO_CANONICAL_SOUC:-$SOUC_DEFAULT}"
 SRC="self-hosted/compiler/lean_single.sio"
 [[ -x "$SOUC" ]] || { echo "[canonical-compiler] FAIL: no executable lean_single ELF at $SOUC"; exit 1; }

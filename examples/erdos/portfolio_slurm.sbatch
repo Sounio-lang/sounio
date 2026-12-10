@@ -43,7 +43,7 @@ ELF="$STAGE/souc_sat.elf"
 if [[ ! -x "$ELF" ]]; then
   # Build once (array tasks race-free via mkdir lock).
   if mkdir "$STAGE/.build.lock" 2>/dev/null; then
-    "$SOUC" "$SRC" "$ELF" && chmod +x "$ELF"
+    "$SOUC" compile "$SRC" -o "$ELF" && chmod +x "$ELF"
     touch "$STAGE/.build.done"
   fi
   # Wait for the builder.
