@@ -1,9 +1,11 @@
 /-
   formal/lean4/det/Det/Exp.lean
 
-  Bit-level reference semantics for the S1 `det.exp<f32>` primitive.  The
-  arithmetic is deliberately the source sequence, expressed only through the
-  existing `Det.Binary32` contract operations and explicit integer steps.
+  Bit-level reference semantics (oracle) for the S1 exp function.  `expF32` is
+  a derived function, not a KIR primitive: a later KIR exp is written from the
+  trusted `Det.Binary32` contract primitives.  The arithmetic is deliberately
+  the source sequence, expressed only through those primitives and explicit
+  integer steps.
 
   This file makes no accuracy claim about the approximation to exp.
 -/

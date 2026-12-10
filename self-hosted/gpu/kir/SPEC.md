@@ -94,7 +94,6 @@ One statement per line, SSA with globally unique names, every value typed:
 | `simt.map i < <n> { … }` | for each `i < n`, the body (any assignment of `i` to lanes; the body has no cross-`i` effect) |
 | `simt.load <buf> [<idx>]`, `simt.store <buf> [<idx>] <v>` | element access through the shape |
 | `det.fma<f32>`, `det.add<f32>`, `det.mul<f32>`, `det.div<f32>`, `det.sqrt<f32>` | `Det.Binary32` (fma, add, mul) and RNE div / sqrt under the contract |
-| `det.exp<f32>` | bit-for-bit the sequence in `Det.Exp.expF32`; no accuracy claim; NaN result is `0x7FC00000` |
 | `det.cvt<u64,f32>` | RNE conversion |
 | `det.widen<wfmt,f32>` | exact widening of the variant element |
 
