@@ -36,7 +36,7 @@ lean_lib Sounio where
              `EpistemicSafety,
              `EpistemicStat,
              `EpistemicJoint, `EpistemicCorr, `N26FactorModel,
-             `N26Certificate]
+             `N26Certificate, `N26GroupModel]
 
 -- Minimal x86-64 model of the bootstrap seed loaders (bootstrap/roots).
 -- Not a default target: CI builds it by name.
