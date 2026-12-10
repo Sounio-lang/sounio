@@ -1,4 +1,4 @@
-import { FORMER_LANGUAGE_NAME } from './structured-data.mjs';
+import { FORMER_LANGUAGE_NAME, SITE_AUTHOR } from './structured-data.mjs';
 import { UNCERTAINTY_EN } from './uncertainty-page.mjs';
 
 /**
@@ -48,13 +48,16 @@ export const ENGLISH_SEARCH = {
       'Effect system in Sounio: side effects sit in the function signature. Built-in names form a closed checked list. A caller that omits one is rejected.',
   },
   '/learn/compiler/effect-system/': {
-    // The query "effect system" belongs to /learn/effects/. This title leads
-    // with compiler internals so the contributor page does not bid on it.
-    title: 'Sounio compiler internals: effect checker source map',
+    // T1 "Effect system: Sounio checker source map" is 40 characters.
+    // This URL is in PRIORITY_ENGLISH, which requires 50–60. That gate stays.
+    // T2 is the title that satisfies it.
+    title: 'Effect system in Sounio: declared effects explained',
     description:
-      'Compiler internals for contributors. How Sounio checks declared effects: source map of self-hosted/check/effects.sio and what handlers do today.',
+      'Effect system: side effects in the type. Sounio checks declared with clauses at compile time (E035). Source map; start with the Effect system guide.',
     // last_validated on en/compiler/effect-system.mdx. Not a release version.
-    dateModified: '2026-10-29',
+    // TechArticle.dateModified is the sitemap lastmod (later of this day and
+    // the content file's git day). See sitemap-lastmod.mjs.
+    dateModified: '2026-12-07',
   },
   '/learn/epistemic/uncertainty/': {
     title: UNCERTAINTY_EN.documentTitle,
@@ -348,16 +351,39 @@ export const SELF_HOSTED_PAGE = {
 
 /**
  * Contributor page at /learn/compiler/effect-system/.
- * The visible H1 and the TechArticle headline stay on compiler internals.
- * The search title stays in ENGLISH_SEARCH and must not lead with "effect system".
+ * The visible H1 and the TechArticle headline are the same string.
+ * The search title stays T2 in ENGLISH_SEARCH: T1 is 40 characters, and this
+ * URL is in PRIORITY_ENGLISH (50–60). The length gate is unchanged.
  */
 export const EFFECT_CHECKER_PAGE = {
-  h1: 'Compiler internals: the Sounio effect checker',
+  h1: 'Sounio effect system: compiler internals',
+  statusLine: 'Research language; Sounio 3.0 (pre-release).',
+  answerLead:
+    'An effect system tracks what a function may do besides returning a value and records that in its type. In Sounio, a named function declares effects with ',
+  answerCode: 'with',
+  answerMid:
+    '; a caller that omits a callee effect is rejected at compile time (E035). This page is the checker source map for contributors. The learner guide is the ',
+  answerLink: 'Effect system overview',
+  answerHref: '/learn/effects/',
+  answerTail: '.',
   calloutHref: '/learn/effects/',
   calloutLink: 'Effect System guide',
   calloutBefore: "Looking for how to use Sounio's effect system in your code? Start with the ",
   calloutAfter: '. This page documents the compiler internals for contributors.',
+  author: SITE_AUTHOR,
 };
+
+const EFFECT_CHECKER_ANSWER = `${EFFECT_CHECKER_PAGE.answerLead}${EFFECT_CHECKER_PAGE.answerCode}${EFFECT_CHECKER_PAGE.answerMid}${EFFECT_CHECKER_PAGE.answerLink}${EFFECT_CHECKER_PAGE.answerTail}`;
+const effectCheckerAnswerWords = EFFECT_CHECKER_ANSWER.split(/\s+/).filter(Boolean);
+if (effectCheckerAnswerWords.length !== 58) {
+  throw new Error(`effect checker answer is ${effectCheckerAnswerWords.length} words`);
+}
+if (EFFECT_CHECKER_PAGE.answerCode !== 'with' || EFFECT_CHECKER_PAGE.answerHref !== '/learn/effects/' || !EFFECT_CHECKER_PAGE.answerLink.includes('Effect system')) {
+  throw new Error('effect checker answer link drifted');
+}
+if (EFFECT_CHECKER_PAGE.statusLine !== 'Research language; Sounio 3.0 (pre-release).') {
+  throw new Error('effect checker status line drifted');
+}
 
 /** Approved copy for the English effect-system hub. The search title stays in ENGLISH_SEARCH. */
 export const EFFECTS_PAGE = {
