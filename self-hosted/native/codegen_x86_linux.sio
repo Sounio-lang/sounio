@@ -42,6 +42,7 @@ use io::env::{read_env}
 use ir::ir::{ir_arena_arg_at, ir_arena_load, ir_arena_name, ir_arena_report_violation, ir_arena_store, ir_binop, ir_call, ir_float_bits_capacity, ir_float_bits_get, ir_fn_get, ir_function_name_at, ir_instr_new, ir_intern_name, ir_load_imm, ir_name_at, ir_name_from_bytes, ir_reg_list_single, ir_region_slot_r, ir_region_slot_w, ir_return}
 use native::lower_ir::{emit_evex_pd_rr_full}
 use parser::ast::{empty_name, make_name, name_eq, name_eq_lit}
+use gpu::gpu_launch_plan::{gpu_launch_role_extent, gpu_launch_role_scalar_f64, gpu_launch_role_slice_in, gpu_launch_role_slice_out, gpu_launch_table_eligible_count, gpu_launch_lookup_eligible_row, gpu_launch_row_param_count, gpu_launch_row_param_role, gpu_launch_row_extent_idx, gpu_launch_row_name_len, gpu_launch_row_name_byte, gpu_launch_row_ptx_len, gpu_launch_row_ptx_byte}
 // Note: native::avx512 EVEX emitters are available in native/avx512.sio.
 // They will be wired into the lowering pass in Horizon 3.2 (vector IR ops).
 
@@ -1840,6 +1841,12 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
         if name_is_ffi_pow((*func).name) { return 49 }
         if name_is_pow((*func).name) { return 49 }
         if name_is_ffi_tgamma((*func).name) { return 50 }
+    if name_is___sounio_gpu_init((*func).name) { return 110 }
+    if name_is___sounio_gpu_alloc((*func).name) { return 111 }
+    if name_is___sounio_gpu_free((*func).name) { return 112 }
+    if name_is___sounio_gpu_htod_f64((*func).name) { return 113 }
+    if name_is___sounio_gpu_dtoh_f64((*func).name) { return 114 }
+    if name_is___sounio_gpu_launch_ptx_1d((*func).name) { return 115 }
     0
 }
 
@@ -10311,7 +10318,75 @@ fn emit_builtin_file_size(nc: NativeCompiler) -> NativeCompiler with Mut, Panic,
 // copy also binds the module's region runtime (#2737), and two same-named pub
 // functions with different bodies collapse to the first-loaded one in a merged
 // Madaros program (#2773), which could drop the region binding silently.
+var NC_GPU_LAUNCH_FN_IDS: [i64; 64] = [0; 64]
+var NC_GPU_LAUNCH_ROW_IDS: [i64; 64] = [0; 64]
+var NC_GPU_LAUNCH_MAP_N: i64 = 0
+var NC_GPU_PTX_RODATA_OFF: [i64; 64] = [0; 64]
+var NC_GPU_ENTRY_RODATA_OFF: [i64; 64] = [0; 64]
+var NC_GPU_SYM_RODATA_OFFS: [i64; 16] = [0; 16]
+
+fn nc_gpu_launch_reset() with Mut {
+    NC_GPU_LAUNCH_MAP_N = 0
+    var i: i64 = 0
+    while i < 64 {
+        NC_GPU_PTX_RODATA_OFF[i as usize] = -1
+        NC_GPU_ENTRY_RODATA_OFF[i as usize] = -1
+        i = i + 1
+    }
+    var s: i64 = 0
+    while s < 16 {
+        NC_GPU_SYM_RODATA_OFFS[s as usize] = -1
+        s = s + 1
+    }
+}
+
+fn nc_gpu_launch_bind_module_fns(module: &IrModule) with Mut, Panic, Div {
+    NC_GPU_LAUNCH_MAP_N = 0
+    if gpu_launch_table_eligible_count() <= 0 { return }
+    var fi: i64 = 0
+    while fi < (*module).fn_count {
+        let f = ir_fn_get(module, fi as usize)
+        let row = gpu_launch_lookup_eligible_row(f.name)
+        if row >= 0 && NC_GPU_LAUNCH_MAP_N < 64 {
+            let idx = NC_GPU_LAUNCH_MAP_N
+            NC_GPU_LAUNCH_FN_IDS[idx as usize] = fi
+            NC_GPU_LAUNCH_ROW_IDS[idx as usize] = row
+            NC_GPU_LAUNCH_MAP_N = idx + 1
+        }
+        fi = fi + 1
+    }
+}
+
+fn nc_gpu_launch_row_for_fn(fn_id: i64) -> i64 with Mut {
+    if NC_GPU_LAUNCH_MAP_N <= 0 || fn_id < 0 { return -1 }
+    var i: i64 = 0
+    while i < NC_GPU_LAUNCH_MAP_N {
+        if NC_GPU_LAUNCH_FN_IDS[i as usize] == fn_id {
+            return NC_GPU_LAUNCH_ROW_IDS[i as usize]
+        }
+        i = i + 1
+    }
+    -1
+}
+
+fn nc_gpu_func_has_device_call(func: &IrFunction) -> bool with Mut, Panic, Div {
+    if NC_GPU_LAUNCH_MAP_N <= 0 { return false }
+    var i: i64 = 0
+    while i < (*func).instr_count && i < IR_MAX_INSTRS {
+        let slot = ir_region_slot_r((*func).region, i)
+        if (IR_A_OP[slot as usize] as IrOpcode) == IrOpcode::IrCall {
+            if nc_gpu_launch_row_for_fn(IR_A_FN_ID[slot as usize]) >= 0 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
 pub fn x86_compile_module_streaming_begin_into(nc: &! NativeCompiler, module: &IrModule) with Mut, Panic, Div, Alloc {
+    nc_gpu_launch_reset()
+    nc_gpu_launch_bind_module_fns(module)
     nc_collect_slice_metadata(module)
     nc_rgn_bind_module_fns(module)
     (*nc).fn_count = module.fn_count
@@ -10772,6 +10847,12 @@ pub fn compile_ir_function(nc: NativeCompiler, func: IrFunction, fn_index: i64) 
         if name_is_assert(func.name) { return emit_builtin_assert(c) }
         if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c, false) }
         if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c, true) }
+        if name_is___sounio_gpu_init(func.name) { emit_builtin_sounio_gpu_init_into(&! c); return c }
+        if name_is___sounio_gpu_alloc(func.name) { emit_builtin_sounio_gpu_alloc_into(&! c); return c }
+        if name_is___sounio_gpu_free(func.name) { emit_builtin_sounio_gpu_free_into(&! c); return c }
+        if name_is___sounio_gpu_htod_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(&! c, false); return c }
+        if name_is___sounio_gpu_dtoh_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(&! c, true); return c }
+        if name_is___sounio_gpu_launch_ptx_1d(func.name) { emit_builtin_sounio_gpu_launch_ptx_1d_into(&! c); return c }
         if native_v2_try_emit_dynlink_stub_into(&! c, func.name) { return c }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(&! c)
@@ -11776,6 +11857,12 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
         if name_is_ffi_pow(name) { return 49 }
         if name_is_pow(name) { return 49 }
         if name_is_ffi_tgamma(name) { return 50 }
+    if name_is___sounio_gpu_init(name) { return 110 }
+    if name_is___sounio_gpu_alloc(name) { return 111 }
+    if name_is___sounio_gpu_free(name) { return 112 }
+    if name_is___sounio_gpu_htod_f64(name) { return 113 }
+    if name_is___sounio_gpu_dtoh_f64(name) { return 114 }
+    if name_is___sounio_gpu_launch_ptx_1d(name) { return 115 }
     0
 }
 
@@ -11909,6 +11996,12 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 36 { emit_builtin_write_offset64_into(nc); return }
     if builtin_id == 37 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc), false)); return }
     if builtin_id == 38 { native_v2_persist_builtin_emit_into(nc, emit_builtin_knowledge_value((*nc), true)); return }
+    if builtin_id == 110 { emit_builtin_sounio_gpu_init_into(nc); return }
+    if builtin_id == 111 { emit_builtin_sounio_gpu_alloc_into(nc); return }
+    if builtin_id == 112 { emit_builtin_sounio_gpu_free_into(nc); return }
+    if builtin_id == 113 { emit_builtin_sounio_gpu_memcpy_f64_into(nc, false); return }
+    if builtin_id == 114 { emit_builtin_sounio_gpu_memcpy_f64_into(nc, true); return }
+    if builtin_id == 115 { emit_builtin_sounio_gpu_launch_ptx_1d_into(nc); return }
 }
 
 pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func: MachineFunction, fn_index: i64) -> NativeCompiler with Mut, Panic, Div, Alloc {
@@ -12002,6 +12095,12 @@ pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func
         if name_is_write_f64(func.name) { emit_builtin_write_offset64_into(&! c); return c }
         if name_is_acknowledge(func.name) { return emit_builtin_knowledge_value(c, false) }
         if name_is_require_confidence(func.name) { return emit_builtin_knowledge_value(c, true) }
+        if name_is___sounio_gpu_init(func.name) { emit_builtin_sounio_gpu_init_into(&! c); return c }
+        if name_is___sounio_gpu_alloc(func.name) { emit_builtin_sounio_gpu_alloc_into(&! c); return c }
+        if name_is___sounio_gpu_free(func.name) { emit_builtin_sounio_gpu_free_into(&! c); return c }
+        if name_is___sounio_gpu_htod_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(&! c, false); return c }
+        if name_is___sounio_gpu_dtoh_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(&! c, true); return c }
+        if name_is___sounio_gpu_launch_ptx_1d(func.name) { emit_builtin_sounio_gpu_launch_ptx_1d_into(&! c); return c }
         if native_v2_try_emit_dynlink_stub_into(&! c, func.name) { return c }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(&! c)
@@ -13801,7 +13900,10 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
 
     nc_emit_push_rbp(nc)
     nc_emit_mov_rbp_rsp(nc)
-    let frame_sz = align16((*func).reg_count * 8)
+    let has_gpu_launch = nc_gpu_func_has_device_call(func)
+    let gpu_scratch_base = (*func).reg_count
+    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 64 } else { (*func).reg_count }
+    let frame_sz = align16(effective_reg_count * 8)
     if frame_sz > 0 {
         nc_emit_sub_rsp_imm32(nc, frame_sz)
     }
@@ -14342,6 +14444,14 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
             }
         } else if instr_op == IrOpcode::IrCall {
+            let gpu_slot = ir_region_slot_r((*func).region, (i))
+            let gpu_fn_id = IR_A_FN_ID[gpu_slot as usize]
+            let gpu_row = nc_gpu_launch_row_for_fn(gpu_fn_id)
+            let gpu_argc = IR_A_ARG_COUNT[gpu_slot as usize]
+            var gpu_done_jmp = 0 - 1
+            if has_gpu_launch && gpu_row >= 0 && gpu_argc == gpu_launch_row_param_count(gpu_row) && gpu_argc >= 1 && gpu_argc <= 8 {
+                gpu_done_jmp = nc_emit_gpu_device_launch_call_into(nc, func, i, gpu_row, gpu_scratch_base)
+            }
             let argc = IR_A_ARG_COUNT[(ir_region_slot_r((*func).region, (i))) as usize]
             if !nc_core_push_call_stack_args(nc, func, i, argc) { return false }
             if argc > 0 {
@@ -14376,6 +14486,9 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
                 } else {
                     nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
                 }
+            }
+            if gpu_done_jmp >= 0 {
+                nc_patch_u32_le(nc, gpu_done_jmp + 1, (*nc).code.len - (gpu_done_jmp + 5))
             }
         } else if instr_op == IrOpcode::IrCallSret {
             let argc = IR_A_ARG_COUNT[(ir_region_slot_r((*func).region, (i))) as usize]
@@ -15399,6 +15512,12 @@ fn compile_ir_function_v2_mut(nc: &! NativeCompiler, func: IrFunction, machine_f
         if name_is_write_f64(func.name) { emit_builtin_write_offset64_into(nc); return }
         if name_is_acknowledge(func.name) { (*nc) = emit_builtin_knowledge_value((*nc), false); return }
         if name_is_require_confidence(func.name) { (*nc) = emit_builtin_knowledge_value((*nc), true); return }
+        if name_is___sounio_gpu_init(func.name) { emit_builtin_sounio_gpu_init_into(nc); return }
+        if name_is___sounio_gpu_alloc(func.name) { emit_builtin_sounio_gpu_alloc_into(nc); return }
+        if name_is___sounio_gpu_free(func.name) { emit_builtin_sounio_gpu_free_into(nc); return }
+        if name_is___sounio_gpu_htod_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(nc, false); return }
+        if name_is___sounio_gpu_dtoh_f64(func.name) { emit_builtin_sounio_gpu_memcpy_f64_into(nc, true); return }
+        if name_is___sounio_gpu_launch_ptx_1d(func.name) { emit_builtin_sounio_gpu_launch_ptx_1d_into(nc); return }
         if native_v2_try_emit_dynlink_stub_into(nc, func.name) { return }
         if native_v2_empty_stub_would_fabricate(&func) {
             nc_emit_unimplemented_extern_trap_into(nc)
@@ -15647,7 +15766,10 @@ pub fn native_v2_core_begin_fn_spill_into(nc: &! NativeCompiler, func: &IrFuncti
     native_compiler_add_symbol_func_ref(nc, fn_index, func)
     nc_emit_push_rbp(nc)
     nc_emit_mov_rbp_rsp(nc)
-    let frame_sz = align16((*func).reg_count * 8)
+    let has_gpu_launch = nc_gpu_func_has_device_call(func)
+    let gpu_scratch_base = (*func).reg_count
+    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 64 } else { (*func).reg_count }
+    let frame_sz = align16(effective_reg_count * 8)
     if frame_sz > 0 {
         nc_emit_sub_rsp_imm32(nc, frame_sz)
     }
@@ -16774,6 +16896,1399 @@ fn nc_emit_global_zero_bss_into(nc: &! NativeCompiler, base: i64, bytes: i64) wi
     nc_patch_u32_le(nc, failed, (*nc).code.len - failed - 4)
     nc_emit_global_zero_stores_into(nc, base, bytes)
     nc_patch_u32_le(nc, done, (*nc).code.len - done - 4)
+}
+
+// ============================================================================
+// Phase 3b + Phase 4: Persistent CUDA Driver singleton & VRAM runtime builtins
+// ============================================================================
+
+fn name_is___sounio_gpu_init(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_init") }
+fn name_is___sounio_gpu_alloc(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_alloc") }
+fn name_is___sounio_gpu_free(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_free") }
+fn name_is___sounio_gpu_htod_f64(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_htod_f64") }
+fn name_is___sounio_gpu_dtoh_f64(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_dtoh_f64") }
+fn name_is___sounio_gpu_launch_ptx_1d(n: Name) -> bool with Mut, Panic, Div { name_eq_lit(n, "__sounio_gpu_launch_ptx_1d") }
+
+fn nc_emit_mov_reg64_rax(nc: &! NativeCompiler, reg: i64) with Mut, Panic, Div {
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x49)
+    } else {
+        nc_emit_byte(nc, 0x48)
+    }
+    nc_emit_byte(nc, 0x89)
+    nc_emit_byte(nc, 0xc0 | (reg & 7))
+}
+
+fn nc_emit_mov_reg64_reg64(nc: &! NativeCompiler, dst: i64, src: i64) with Mut, Panic, Div {
+    let rex = 0x48 | (if src >= 8 { 4 } else { 0 }) | (if dst >= 8 { 1 } else { 0 })
+    nc_emit_byte(nc, rex)
+    nc_emit_byte(nc, 0x89)
+    nc_emit_byte(nc, 0xc0 | ((src & 7) * 8) | (dst & 7))
+}
+
+fn nc_emit_add_reg64_reg64(nc: &! NativeCompiler, dst: i64, src: i64) with Mut, Panic, Div {
+    let rex = 0x48 | (if src >= 8 { 4 } else { 0 }) | (if dst >= 8 { 1 } else { 0 })
+    nc_emit_byte(nc, rex)
+    nc_emit_byte(nc, 0x01)
+    nc_emit_byte(nc, 0xc0 | ((src & 7) * 8) | (dst & 7))
+}
+
+fn nc_emit_lea_reg64_rbp_disp32(nc: &! NativeCompiler, reg: i64, disp: i64) with Mut, Panic, Div {
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x4c)
+    } else {
+        nc_emit_byte(nc, 0x48)
+    }
+    nc_emit_byte(nc, 0x8d)
+    nc_emit_byte(nc, 0x80 | ((reg & 7) * 8) | 5)
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_lea_reg64_rbx_disp32(nc: &! NativeCompiler, reg: i64, disp: i64) with Mut, Panic, Div {
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x4c)
+    } else {
+        nc_emit_byte(nc, 0x48)
+    }
+    nc_emit_byte(nc, 0x8d)
+    nc_emit_byte(nc, 0x83 | ((reg & 7) * 8))
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_load_reg64_mem_rbx_disp32(nc: &! NativeCompiler, reg: i64, disp: i64) with Mut, Panic, Div {
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x4c)
+    } else {
+        nc_emit_byte(nc, 0x48)
+    }
+    nc_emit_byte(nc, 0x8b)
+    nc_emit_byte(nc, 0x83 | ((reg & 7) * 8))
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_load_reg64_mem_r12_disp32(nc: &! NativeCompiler, reg: i64, disp: i64) with Mut, Panic, Div {
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x4d)
+    } else {
+        nc_emit_byte(nc, 0x49)
+    }
+    nc_emit_byte(nc, 0x8b)
+    nc_emit_byte(nc, 0x84 | ((reg & 7) * 8))
+    nc_emit_byte(nc, 0x24)
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_call_mem_rbx_disp32(nc: &! NativeCompiler, disp: i64) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0xff)
+    nc_emit_byte(nc, 0x93)
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_call_mem_r12_disp32(nc: &! NativeCompiler, disp: i64) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x41)
+    nc_emit_byte(nc, 0xff)
+    nc_emit_byte(nc, 0x94)
+    nc_emit_byte(nc, 0x24)
+    nc_emit_u32_le(nc, disp)
+}
+
+fn nc_emit_cmp_reg64_reg64(nc: &! NativeCompiler, lhs: i64, rhs: i64) with Mut, Panic, Div {
+    let rex = 0x48 | (if rhs >= 8 { 4 } else { 0 }) | (if lhs >= 8 { 1 } else { 0 })
+    nc_emit_byte(nc, rex)
+    nc_emit_byte(nc, 0x39)
+    nc_emit_byte(nc, 0xc0 | ((rhs & 7) * 8) | (lhs & 7))
+}
+
+fn nc_emit_lea_reg64_rip_rodata(nc: &! NativeCompiler, reg: i64, rodata_off: i64) with Mut, Panic, Div {
+    let lea_pos = (*nc).code.len
+    if reg >= 8 {
+        nc_emit_byte(nc, 0x4c)
+    } else {
+        nc_emit_byte(nc, 0x48)
+    }
+    nc_emit_byte(nc, 0x8d)
+    nc_emit_byte(nc, 0x05 | ((reg & 7) * 8))
+    nc_emit_u32_le(nc, 0)
+    nc_add_rodata_reloc(nc, lea_pos + 3, rodata_off)
+}
+
+fn nc_emit_test_eax_eax(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x85)
+    nc_emit_byte(nc, 0xc0)
+}
+
+fn nc_emit_add_rax_imm32(nc: &! NativeCompiler, val: i64) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x48)
+    nc_emit_byte(nc, 0x05)
+    nc_emit_u32_le(nc, val)
+}
+
+fn nc_emit_shl_rax_imm8(nc: &! NativeCompiler, count: i64) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x48)
+    nc_emit_byte(nc, 0xc1)
+    nc_emit_byte(nc, 0xe0)
+    nc_emit_byte(nc, low8(count))
+}
+
+fn nc_emit_jle_rel32(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x8e)
+    nc_emit_u32_le(nc, 0)
+}
+
+fn nc_emit_jb_rel32(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x82)
+    nc_emit_u32_le(nc, 0)
+}
+
+fn nc_emit_jae_rel32(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x83)
+    nc_emit_u32_le(nc, 0)
+}
+
+fn nc_emit_ja_rel32(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x87)
+    nc_emit_u32_le(nc, 0)
+}
+
+fn nc_emit_js_rel32(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x0f)
+    nc_emit_byte(nc, 0x88)
+    nc_emit_u32_le(nc, 0)
+}
+
+fn nc_gpu_driver_sym_name(idx: i64) -> string {
+    if idx == 0 { return "cuInit" }
+    if idx == 1 { return "cuDeviceGet" }
+    if idx == 2 { return "cuCtxCreate_v2" }
+    if idx == 3 { return "cuModuleLoadData" }
+    if idx == 4 { return "cuModuleGetFunction" }
+    if idx == 5 { return "cuMemAlloc_v2" }
+    if idx == 6 { return "cuMemcpyHtoD_v2" }
+    if idx == 7 { return "cuMemcpyDtoH_v2" }
+    if idx == 8 { return "cuLaunchKernel" }
+    if idx == 9 { return "cuCtxSynchronize" }
+    "cuMemFree_v2"
+}
+
+// Process-global CUDA Driver singleton stored via RuntimeContext[gpu_ctx] (offset 144).
+// Layout of 4096-byte zeroed mmap block S:
+//   [0]       init_done (0=uninit, 1=GPU ready, 2=CPU fallback)
+//   [8]       dl_handle
+//   [16]      cu_dev
+//   [24]      cu_ctx
+//   [32..112] fn pointers: cuInit..cuMemFree_v2 (11 entries)
+//   [120]     mod_cache_count (0..64)
+//   [128..]   mod_cache[64]: (ptx_hash, name_hash, cu_mod, cu_func) * 32B
+// Returns rax = S (or 0 on mmap failure). Preserves r12..r15; caller keeps rsp % 16 == 0.
+fn nc_emit_gpu_ensure_singleton_rax_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    let off_libcuda = nc_gpu_rodata_intern_str(nc, 0, "libcuda.so.1")
+    let off_force_cpu = nc_gpu_rodata_intern_str(nc, 1, "SOUNIO_GPU_FORCE_CPU")
+    let off_getenv = nc_gpu_rodata_intern_str(nc, 2, "getenv")
+
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_gpu_ctx())
+    nc_emit_test_rax_rax(nc)
+    let j_have_block = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xff) // xor rdi, rdi
+    nc_emit_mov_reg_imm(nc, 6, 4096)
+    nc_emit_mov_reg_imm(nc, 2, 3)
+    nc_emit_mov_r10_imm32(nc, 34)
+    nc_emit_mov_reg_imm(nc, 8, -1)
+    nc_emit_byte(nc, 0x4d); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xc9) // xor r9, r9
+    nc_emit_mov_rax_imm(nc, 9)
+    nc_emit_syscall(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_mmap_fail = (*nc).code.len
+    nc_emit_js_rel32(nc)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_gpu_ctx())
+
+    let have_block_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_have_block + 2, have_block_at - (j_have_block + 6))
+    nc_emit_mov_rbx_rax(nc) // rbx = S (preserved across SysV calls)
+    nc_emit_load_rax_mem_rbx_disp32(nc, 0)
+    nc_emit_test_rax_rax(nc)
+    let j_already_init = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // Default to CPU fallback (2) before probing driver.
+    nc_emit_mov_rax_imm(nc, 2)
+    nc_emit_store_rax_mem_rbx_disp32(nc, 0)
+
+    var fail_sites: [i64; 16] = [0; 16]
+    var fail_count: i64 = 0
+
+    // Check SOUNIO_GPU_FORCE_CPU=1 via dlsym(RTLD_DEFAULT=0, "getenv").
+    nc_emit_mov_reg_imm(nc, 7, 0)
+    nc_emit_lea_reg64_rip_rodata(nc, 6, off_getenv)
+    nc_gpu_emit_extern_got_call(nc, "dlsym")
+    nc_emit_test_rax_rax(nc)
+    let j_no_getenv = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_lea_reg64_rip_rodata(nc, 7, off_force_cpu)
+    nc_emit_call_rax(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_env_unset = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    // movzx rcx, byte ptr [rax]; cmp cl, '1'; jnz not1
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xb6); nc_emit_byte(nc, 0x08)
+    nc_emit_byte(nc, 0x80); nc_emit_byte(nc, 0xf9); nc_emit_byte(nc, 0x31)
+    let j_env_not1 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    // movzx rcx, byte ptr [rax + 1]; test cl, cl; jz fail
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xb6); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x01)
+    nc_emit_byte(nc, 0x84); nc_emit_byte(nc, 0xc9)
+    let j_force_cpu = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    fail_sites[fail_count as usize] = j_force_cpu; fail_count = fail_count + 1
+
+    let env_done_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_no_getenv + 2, env_done_at - (j_no_getenv + 6))
+    nc_patch_u32_le(nc, j_env_unset + 2, env_done_at - (j_env_unset + 6))
+    nc_patch_u32_le(nc, j_env_not1 + 2, env_done_at - (j_env_not1 + 6))
+
+    // dlopen("libcuda.so.1", 1)
+    nc_emit_lea_reg64_rip_rodata(nc, 7, off_libcuda)
+    nc_emit_mov_reg_imm(nc, 6, 1)
+    nc_gpu_emit_extern_got_call(nc, "dlopen")
+    nc_emit_test_rax_rax(nc)
+    let j_no_cuda = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    fail_sites[fail_count as usize] = j_no_cuda; fail_count = fail_count + 1
+    nc_emit_store_rax_mem_rbx_disp32(nc, 8)
+
+    // Resolve all 11 CUDA Driver API function pointers into [rbx + 32..112].
+    var sym_idx: i64 = 0
+    while sym_idx < 11 {
+        let sym_off = nc_gpu_rodata_intern_str(nc, 3 + sym_idx, nc_gpu_driver_sym_name(sym_idx))
+        nc_emit_load_reg64_mem_rbx_disp32(nc, 7, 8)
+        nc_emit_lea_reg64_rip_rodata(nc, 6, sym_off)
+        nc_gpu_emit_extern_got_call(nc, "dlsym")
+        nc_emit_test_rax_rax(nc)
+        let j_sym_fail = (*nc).code.len
+        nc_emit_jz_rel32(nc)
+        if fail_count < 16 { fail_sites[fail_count as usize] = j_sym_fail; fail_count = fail_count + 1 }
+        nc_emit_store_rax_mem_rbx_disp32(nc, 32 + sym_idx * 8)
+        sym_idx = sym_idx + 1
+    }
+
+    // cuInit(0)
+    nc_emit_mov_reg_imm(nc, 7, 0)
+    nc_emit_call_mem_rbx_disp32(nc, 32)
+    nc_emit_test_eax_eax(nc)
+    let j_cuinit = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if fail_count < 16 { fail_sites[fail_count as usize] = j_cuinit; fail_count = fail_count + 1 }
+
+    // cuDeviceGet(&S.cu_dev, 0)
+    nc_emit_lea_reg64_rbx_disp32(nc, 7, 16)
+    nc_emit_mov_reg_imm(nc, 6, 0)
+    nc_emit_call_mem_rbx_disp32(nc, 40)
+    nc_emit_test_eax_eax(nc)
+    let j_cudev = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if fail_count < 16 { fail_sites[fail_count as usize] = j_cudev; fail_count = fail_count + 1 }
+
+    // cuCtxCreate_v2(&S.cu_ctx, 0, S.cu_dev)
+    nc_emit_lea_reg64_rbx_disp32(nc, 7, 24)
+    nc_emit_mov_reg_imm(nc, 6, 0)
+    nc_emit_load_reg64_mem_rbx_disp32(nc, 2, 16)
+    nc_emit_call_mem_rbx_disp32(nc, 48)
+    nc_emit_test_eax_eax(nc)
+    let j_cuctx = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if fail_count < 16 { fail_sites[fail_count as usize] = j_cuctx; fail_count = fail_count + 1 }
+
+    // Mark GPU ready (1).
+    nc_emit_mov_rax_imm(nc, 1)
+    nc_emit_store_rax_mem_rbx_disp32(nc, 0)
+
+    let done_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_already_init + 2, done_at - (j_already_init + 6))
+    var fi: i64 = 0
+    while fi < fail_count {
+        let site = fail_sites[fi as usize]
+        nc_patch_u32_le(nc, site + 2, done_at - (site + 6))
+        fi = fi + 1
+    }
+    nc_emit_mov_rax_rbx(nc)
+    let j_end = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let mmap_fail_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_mmap_fail + 2, mmap_fail_at - (j_mmap_fail + 6))
+    nc_emit_xor_rax_rax(nc)
+    nc_patch_u32_le(nc, j_end + 1, (*nc).code.len - (j_end + 5))
+}
+
+// Resolve `rax` (host array/slice/Box/BSS/raw ptr) to flat `f64*` payload base in `rax` (0 on invalid).
+// Preserves r12..r15; clobbers rax, rbx, rcx, rdx, rsi, rdi, r8, r9, r10.
+fn nc_emit_gpu_resolve_host_ptr_rax_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    // r8 = deref/box state (0=fresh, 1=stack-deref, 2=box-unwrapped)
+    nc_emit_byte(nc, 0x45); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xc0) // xor r8d, r8d
+
+    let classify_at = (*nc).code.len
+    nc_emit_test_rax_rax(nc)
+    let j_zero = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_reg64_rax(nc, 10) // r10 = V
+
+    // 1. Bare handle (< nc_handle_capacity())?
+    nc_emit_mov_rax_imm(nc, nc_handle_capacity())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_not_handle = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    nc_emit_mov_reg64_reg64(nc, 0, 10)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x50) // push r8
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x51) // push r9
+    native_v2_resolve_handle_to_object_base_rax_into(nc)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x59) // pop r9
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x58) // pop r8
+    nc_emit_mov_reg64_rax(nc, 10)
+    let j_to_obj1 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // 2. Stack &cell in [rsp, r14] (only once, when r8 == 0)?
+    let not_handle_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_not_handle + 2, not_handle_at - (j_not_handle + 6))
+    nc_emit_byte(nc, 0x45); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0) // test r8d, r8d
+    let j_not_stack1 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_cmp_reg64_reg64(nc, 10, 4) // cmp r10, rsp
+    let j_not_stack2 = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    nc_emit_cmp_reg64_reg64(nc, 10, 14) // cmp r10, r14
+    let j_not_stack3 = (*nc).code.len
+    nc_emit_ja_rel32(nc)
+    nc_emit_mov_reg_imm(nc, 8, 1)
+    // mov rax, [r10]
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x02)
+    let j_reclassify = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    nc_patch_u32_le(nc, j_reclassify + 1, classify_at - (j_reclassify + 5))
+
+    // 3. BSS global window [BSS_BASE_LINUX - header, 0x80000000)?
+    //    - Explicit &BSS_GLOBAL dereferenced from stack (r8 == 1) yields header_addr = payload - header.
+    //    - Global #0 can sit at BSS_BASE_LINUX - header (0x1fffffe0), below BSS_BASE_LINUX.
+    //    - Direct raw BSS aggregate (r8 == 0, >= BSS_BASE_LINUX) is already payload.
+    let not_stack_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_not_stack1 + 2, not_stack_at - (j_not_stack1 + 6))
+    nc_patch_u32_le(nc, j_not_stack2 + 2, not_stack_at - (j_not_stack2 + 6))
+    nc_patch_u32_le(nc, j_not_stack3 + 2, not_stack_at - (j_not_stack3 + 6))
+    nc_emit_mov_rax_imm(nc, BSS_BASE_LINUX - native_v2_object_header_size())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_not_bss1 = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_not_bss2 = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    nc_emit_mov_reg64_reg64(nc, 0, 10)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 8, 1)
+    let j_bss_add_hdr1 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_reg_imm(nc, 1, BSS_BASE_LINUX)
+    nc_emit_cmp_reg64_reg64(nc, 10, 1)
+    let j_bss_raw = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    let bss_add_hdr_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_bss_add_hdr1 + 2, bss_add_hdr_at - (j_bss_add_hdr1 + 6))
+    nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
+    let bss_raw_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_bss_raw + 2, bss_raw_at - (j_bss_raw + 6))
+    let j_done_bss = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // 4. >= 0x80000000 outside stack: SliceView, [box_heap], [heap], or raw mmap pointer.
+    let not_bss_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_not_bss1 + 2, not_bss_at - (j_not_bss1 + 6))
+    nc_patch_u32_le(nc, j_not_bss2 + 2, not_bss_at - (j_not_bss2 + 6))
+    // mov rax, [r10]
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x02)
+    nc_emit_mov_reg_imm(nc, 1, native_v2_slice_descriptor())
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_is_slice_direct = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_box_heap_base())
+    nc_emit_test_rax_rax(nc)
+    let j_no_boxh = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_below_boxh = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_box_heap_limit())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_to_obj2 = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+
+    let chk_heap_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_no_boxh + 2, chk_heap_at - (j_no_boxh + 6))
+    nc_patch_u32_le(nc, j_below_boxh + 2, chk_heap_at - (j_below_boxh + 6))
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_heap_base())
+    nc_emit_test_rax_rax(nc)
+    let j_no_heap = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_below_heap = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_heap_limit())
+    nc_emit_mov_reg_imm(nc, 1, native_v2_region_stack_bytes())
+    nc_emit_add_reg_reg(nc, 0, 1)
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_to_obj3 = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+
+    // Raw pointer (heap_alloc / __sounio_gpu_alloc / external mmap buffer).
+    let raw_ptr_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_no_heap + 2, raw_ptr_at - (j_no_heap + 6))
+    nc_patch_u32_le(nc, j_below_heap + 2, raw_ptr_at - (j_below_heap + 6))
+    nc_emit_mov_reg64_reg64(nc, 0, 10)
+    let j_done_raw = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // L_object_base: r10 = object_base
+    let obj_base_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_to_obj1 + 1, obj_base_at - (j_to_obj1 + 5))
+    nc_patch_u32_le(nc, j_is_slice_direct + 2, obj_base_at - (j_is_slice_direct + 6))
+    nc_patch_u32_le(nc, j_to_obj2 + 2, obj_base_at - (j_to_obj2 + 6))
+    nc_patch_u32_le(nc, j_to_obj3 + 2, obj_base_at - (j_to_obj3 + 6))
+
+    // Check SliceView descriptor at [r10]
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x02) // mov rax, [r10]
+    nc_emit_mov_reg_imm(nc, 1, native_v2_slice_descriptor())
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_not_slice = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // SliceView loop: r9 = cumulative element offset
+    nc_emit_byte(nc, 0x45); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xc9) // xor r9d, r9d
+    let slice_loop_at = (*nc).code.len
+    // add r9, [r10 + 40]
+    nc_emit_byte(nc, 0x4d); nc_emit_byte(nc, 0x03); nc_emit_byte(nc, 0x4a)
+    nc_emit_byte(nc, native_v2_object_header_size() + 8)
+    // mov rax, [r10 + 32]
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x42)
+    nc_emit_byte(nc, native_v2_object_header_size())
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x50) // push r8
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x51) // push r9
+    native_v2_resolve_handle_to_object_base_rax_into(nc)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x59) // pop r9
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x58) // pop r8
+    nc_emit_mov_reg64_rax(nc, 10)
+    // Stop unwrapping if backing base is inside BSS window [BSS_BASE_LINUX - 32, window_end)
+    nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_slice_bss = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x02) // mov rax, [r10]
+    nc_emit_mov_reg_imm(nc, 1, native_v2_slice_descriptor())
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_slice_again = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_patch_u32_le(nc, j_slice_again + 2, slice_loop_at - (j_slice_again + 6))
+
+    let slice_done_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_slice_bss + 2, slice_done_at - (j_slice_bss + 6))
+    nc_emit_mov_reg64_reg64(nc, 0, 10)
+    nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0xc1); nc_emit_byte(nc, 0xe1); nc_emit_byte(nc, 3) // shl r9, 3
+    nc_emit_add_reg64_reg64(nc, 0, 9)
+    let j_done_slice = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // Check Box<[f64; N]> in [box_heap_base, box_heap_limit) with flags == 0 (if r8 != 2).
+    let not_slice_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_not_slice + 2, not_slice_at - (j_not_slice + 6))
+    nc_emit_mov_reg_imm(nc, 1, 2)
+    nc_emit_cmp_reg64_reg64(nc, 8, 1)
+    let j_plain_obj1 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_box_heap_base())
+    nc_emit_test_rax_rax(nc)
+    let j_plain_obj2 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_plain_obj3 = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_box_heap_limit())
+    nc_emit_cmp_reg64_reg64(nc, 10, 0)
+    let j_plain_obj4 = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    // cmp qword [r10 + 16], 0 (non-array Box has flags == 0)
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x83); nc_emit_byte(nc, 0x7a); nc_emit_byte(nc, 16); nc_emit_byte(nc, 0)
+    let j_plain_obj5 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_mov_reg_imm(nc, 8, 2)
+    // mov rax, [r10 + 32]
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x42)
+    nc_emit_byte(nc, native_v2_object_header_size())
+    let j_box_reclassify = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    nc_patch_u32_le(nc, j_box_reclassify + 1, classify_at - (j_box_reclassify + 5))
+
+    let plain_obj_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_plain_obj1 + 2, plain_obj_at - (j_plain_obj1 + 6))
+    nc_patch_u32_le(nc, j_plain_obj2 + 2, plain_obj_at - (j_plain_obj2 + 6))
+    nc_patch_u32_le(nc, j_plain_obj3 + 2, plain_obj_at - (j_plain_obj3 + 6))
+    nc_patch_u32_le(nc, j_plain_obj4 + 2, plain_obj_at - (j_plain_obj4 + 6))
+    nc_patch_u32_le(nc, j_plain_obj5 + 2, plain_obj_at - (j_plain_obj5 + 6))
+    nc_emit_mov_reg64_reg64(nc, 0, 10)
+    nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
+    let j_done_plain = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let zero_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_zero + 2, zero_at - (j_zero + 6))
+    nc_emit_xor_rax_rax(nc)
+
+    let end_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_done_bss + 1, end_at - (j_done_bss + 5))
+    nc_patch_u32_le(nc, j_done_raw + 1, end_at - (j_done_raw + 5))
+    nc_patch_u32_le(nc, j_done_slice + 1, end_at - (j_done_slice + 5))
+    nc_patch_u32_le(nc, j_done_plain + 1, end_at - (j_done_plain + 5))
+}
+
+fn nc_emit_gpu_fnv1a_rsi_to_rax_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    let fnv_offset = (0xcbf29ce4 << 32) | 0x84222325
+    let fnv_prime = 0x100000001b3
+    nc_emit_mov_reg_imm64(nc, 0, fnv_offset)
+    nc_emit_mov_reg_imm64(nc, 1, fnv_prime)
+    let loop_at = (*nc).code.len
+    // movzx edx, byte ptr [rsi]
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xb6); nc_emit_byte(nc, 0x16)
+    // test dl, dl
+    nc_emit_byte(nc, 0x84); nc_emit_byte(nc, 0xd2)
+    let j_done = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    // xor rax, rdx
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xd0)
+    // imul rax, rcx
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0xaf); nc_emit_byte(nc, 0xc1)
+    // inc rsi
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0xc6)
+    let j_back = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    nc_patch_u32_le(nc, j_back + 1, loop_at - (j_back + 5))
+    nc_patch_u32_le(nc, j_done + 2, (*nc).code.len - (j_done + 6))
+}
+
+// __sounio_gpu_init() -> i64 (1 if GPU ready, 0 on CPU fallback)
+fn emit_builtin_sounio_gpu_init_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_push_rbp(nc)
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x53) // push rbx
+    nc_emit_sub_rsp_imm32(nc, 8) // rsp % 16 == 0
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_zero = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_load_rax_mem_rax_disp32(nc, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    nc_emit_sete_al(nc)
+    nc_emit_movzx_rax_al(nc)
+    let j_exit = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    let zero_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_zero + 2, zero_at - (j_zero + 6))
+    nc_emit_xor_rax_rax(nc)
+    nc_patch_u32_le(nc, j_exit + 1, (*nc).code.len - (j_exit + 5))
+    nc_emit_add_rsp_8(nc)
+    nc_emit_byte(nc, 0x5b) // pop rbx
+    nc_emit_pop_rbp(nc)
+    nc_emit_ret(nc)
+}
+
+// __sounio_gpu_alloc(byte_len: i64) -> i64 (CUdeviceptr or mmap host ptr, 0 on error)
+fn emit_builtin_sounio_gpu_alloc_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_push_rbp(nc)
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x53) // push rbx (at rbp-8)
+    nc_emit_sub_rsp_imm32(nc, 24) // rsp % 16 == 0
+    nc_emit_store_rbp_disp32_reg(nc, 7, -16) // byte_len
+    nc_emit_test_rdi_rdi(nc)
+    let j_bad = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_no_s = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_rbx_rax(nc)
+    nc_emit_load_rax_mem_rbx_disp32(nc, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_cpu = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // GPU mode: cuMemAlloc_v2(&[rbp-24], byte_len)
+    nc_emit_xor_rax_rax(nc)
+    nc_emit_store_rbp_disp32_reg(nc, 0, -24)
+    nc_emit_lea_reg64_rbp_disp32(nc, 7, -24)
+    nc_emit_load_rbp_disp32_reg(nc, 6, -16)
+    nc_emit_call_mem_rbx_disp32(nc, 72)
+    nc_emit_test_eax_eax(nc)
+    let j_gpu_fail = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_load_rbp_disp32_reg(nc, 0, -24)
+    let j_done1 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // CPU fallback: mmap anonymous buffer with 16-byte [byte_len, map_len] header
+    let cpu_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cpu + 2, cpu_at - (j_cpu + 6))
+    nc_emit_load_rbp_disp32_reg(nc, 6, -16) // rsi = byte_len
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x81); nc_emit_byte(nc, 0xc6)
+    nc_emit_u32_le(nc, 16 + 4095)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xf6) // test rsi, rsi
+    let j_ovf = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x81); nc_emit_byte(nc, 0xe6)
+    nc_emit_u32_le(nc, -4096) // and rsi, -4096
+    nc_emit_store_rbp_disp32_reg(nc, 6, -24) // map_len
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xff) // xor rdi, rdi
+    nc_emit_mov_reg_imm(nc, 2, 3)
+    nc_emit_mov_r10_imm32(nc, 34)
+    nc_emit_mov_reg_imm(nc, 8, -1)
+    nc_emit_byte(nc, 0x4d); nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xc9)
+    nc_emit_mov_rax_imm(nc, 9)
+    nc_emit_syscall(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_mmap_err = (*nc).code.len
+    nc_emit_js_rel32(nc)
+    nc_emit_load_rbp_disp32_reg(nc, 1, -16)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x08) // mov [rax], rcx
+    nc_emit_load_rbp_disp32_reg(nc, 6, -24)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x70); nc_emit_byte(nc, 8) // mov [rax+8], rsi
+    nc_emit_add_rax_imm32(nc, 16)
+    let j_done2 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let fail_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_bad + 2, fail_at - (j_bad + 6))
+    nc_patch_u32_le(nc, j_no_s + 2, fail_at - (j_no_s + 6))
+    nc_patch_u32_le(nc, j_gpu_fail + 2, fail_at - (j_gpu_fail + 6))
+    nc_patch_u32_le(nc, j_ovf + 2, fail_at - (j_ovf + 6))
+    nc_patch_u32_le(nc, j_mmap_err + 2, fail_at - (j_mmap_err + 6))
+    nc_emit_xor_rax_rax(nc)
+
+    let exit_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_done1 + 1, exit_at - (j_done1 + 5))
+    nc_patch_u32_le(nc, j_done2 + 1, exit_at - (j_done2 + 5))
+    nc_emit_lea_reg64_rbp_disp32(nc, 4, -8) // lea rsp, [rbp-8]
+    nc_emit_byte(nc, 0x5b) // pop rbx
+    nc_emit_pop_rbp(nc)
+    nc_emit_ret(nc)
+}
+
+// __sounio_gpu_free(dptr: i64) -> i64 (0 on success, -1 on error)
+fn emit_builtin_sounio_gpu_free_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_push_rbp(nc)
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x53) // push rbx
+    nc_emit_sub_rsp_imm32(nc, 24)
+    nc_emit_test_rdi_rdi(nc)
+    let j_null = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_store_rbp_disp32_reg(nc, 7, -16)
+
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_no_s = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_rbx_rax(nc)
+    nc_emit_load_rax_mem_rbx_disp32(nc, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_cpu = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // GPU mode: cuMemFree_v2(dptr)
+    nc_emit_load_rbp_disp32_reg(nc, 7, -16)
+    nc_emit_call_mem_rbx_disp32(nc, 112)
+    nc_emit_test_eax_eax(nc)
+    let j_gpu_err = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    let j_ok1 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // CPU mode: munmap(dptr - 16, [dptr - 8])
+    let cpu_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cpu + 2, cpu_at - (j_cpu + 6))
+    nc_emit_load_rbp_disp32_reg(nc, 7, -16)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x83); nc_emit_byte(nc, 0xef); nc_emit_byte(nc, 16)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x77); nc_emit_byte(nc, 8)
+    nc_emit_mov_rax_imm(nc, 11)
+    nc_emit_syscall(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_munmap_err = (*nc).code.len
+    nc_emit_js_rel32(nc)
+
+    let ok_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_null + 2, ok_at - (j_null + 6))
+    nc_patch_u32_le(nc, j_ok1 + 1, ok_at - (j_ok1 + 5))
+    nc_emit_xor_rax_rax(nc)
+    let j_exit = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let err_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_no_s + 2, err_at - (j_no_s + 6))
+    nc_patch_u32_le(nc, j_gpu_err + 2, err_at - (j_gpu_err + 6))
+    nc_patch_u32_le(nc, j_munmap_err + 2, err_at - (j_munmap_err + 6))
+    nc_emit_mov_rax_imm(nc, -1)
+
+    nc_patch_u32_le(nc, j_exit + 1, (*nc).code.len - (j_exit + 5))
+    nc_emit_lea_reg64_rbp_disp32(nc, 4, -8)
+    nc_emit_byte(nc, 0x5b)
+    nc_emit_pop_rbp(nc)
+    nc_emit_ret(nc)
+}
+
+// Shared HtoD (is_dtoh=false) / DtoH (is_dtoh=true): (dptr, host_arr_or_ptr, count) -> i64
+fn emit_builtin_sounio_gpu_memcpy_f64_into(nc: &! NativeCompiler, is_dtoh: bool) with Mut, Panic, Div {
+    nc_emit_push_rbp(nc)
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x53) // push rbx (at rbp-8)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x54) // push r12 (at rbp-16)
+    nc_emit_sub_rsp_imm32(nc, 48) // rsp % 16 == 0
+    nc_emit_store_rbp_disp32_reg(nc, 7, -24) // dptr
+    nc_emit_store_rbp_disp32_reg(nc, 6, -32) // host_arr_or_ptr
+    nc_emit_store_rbp_disp32_reg(nc, 2, -40) // count
+
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xd2) // test rdx, rdx
+    let j_cnt_zero = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    let j_cnt_neg = (*nc).code.len
+    nc_emit_js_rel32(nc)
+    nc_emit_test_rdi_rdi(nc)
+    let j_null_dptr = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+
+    // Resolve host_arr_or_ptr -> [rbp-48]
+    nc_emit_load_rbp_disp32_reg(nc, 0, -32)
+    nc_emit_gpu_resolve_host_ptr_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_bad_host = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_store_rbp_disp32_reg(nc, 0, -48)
+
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_no_s = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_reg64_rax(nc, 12) // r12 = S
+    nc_emit_load_reg64_mem_r12_disp32(nc, 0, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_cpu = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // GPU mode: cuMemcpyHtoD_v2 / cuMemcpyDtoH_v2
+    nc_emit_load_rbp_disp32_reg(nc, 2, -40)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0xc1); nc_emit_byte(nc, 0xe2); nc_emit_byte(nc, 3) // shl rdx, 3
+    if !is_dtoh {
+        nc_emit_load_rbp_disp32_reg(nc, 7, -24) // dstDevice = dptr
+        nc_emit_load_rbp_disp32_reg(nc, 6, -48) // srcHost = host_ptr
+        nc_emit_call_mem_r12_disp32(nc, 80)
+    } else {
+        nc_emit_load_rbp_disp32_reg(nc, 7, -48) // dstHost = host_ptr
+        nc_emit_load_rbp_disp32_reg(nc, 6, -24) // srcDevice = dptr
+        nc_emit_call_mem_r12_disp32(nc, 88)
+    }
+    nc_emit_test_eax_eax(nc)
+    let j_gpu_err = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    let j_ok1 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // CPU fallback: rep movsq over host mmap buffer
+    let cpu_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cpu + 2, cpu_at - (j_cpu + 6))
+    if !is_dtoh {
+        nc_emit_load_rbp_disp32_reg(nc, 7, -24) // rdi = dptr
+        nc_emit_load_rbp_disp32_reg(nc, 6, -48) // rsi = host_ptr
+    } else {
+        nc_emit_load_rbp_disp32_reg(nc, 7, -48) // rdi = host_ptr
+        nc_emit_load_rbp_disp32_reg(nc, 6, -24) // rsi = dptr
+    }
+    nc_emit_load_rbp_disp32_reg(nc, 1, -40) // rcx = count qwords
+    nc_emit_byte(nc, 0xfc) // cld
+    nc_emit_byte(nc, 0xf3); nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0xa5) // rep movsq
+
+    let ok_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cnt_zero + 2, ok_at - (j_cnt_zero + 6))
+    nc_patch_u32_le(nc, j_ok1 + 1, ok_at - (j_ok1 + 5))
+    nc_emit_xor_rax_rax(nc)
+    let j_exit = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let err_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cnt_neg + 2, err_at - (j_cnt_neg + 6))
+    nc_patch_u32_le(nc, j_null_dptr + 2, err_at - (j_null_dptr + 6))
+    nc_patch_u32_le(nc, j_bad_host + 2, err_at - (j_bad_host + 6))
+    nc_patch_u32_le(nc, j_no_s + 2, err_at - (j_no_s + 6))
+    nc_patch_u32_le(nc, j_gpu_err + 2, err_at - (j_gpu_err + 6))
+    nc_emit_mov_rax_imm(nc, -1)
+
+    nc_patch_u32_le(nc, j_exit + 1, (*nc).code.len - (j_exit + 5))
+    nc_emit_lea_reg64_rbp_disp32(nc, 4, -16)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x5c) // pop r12
+    nc_emit_byte(nc, 0x5b) // pop rbx
+    nc_emit_pop_rbp(nc)
+    nc_emit_ret(nc)
+}
+
+// __sounio_gpu_launch_ptx_1d(ptx_str, kernel_name_str, grid_x, block_x, dptr0, dptr1, dptr2, dptr3, n_param) -> i64
+// Returns 1 on GPU launch+sync, 0 on CPU fallback, <0 on GPU error.
+fn emit_builtin_sounio_gpu_launch_ptx_1d_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_push_rbp(nc)
+    nc_emit_mov_rbp_rsp(nc)
+    nc_emit_byte(nc, 0x53) // push rbx (at rbp-8)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x54) // push r12 (at rbp-16)
+    nc_emit_sub_rsp_imm32(nc, 176) // rsp = rbp - 192 (16-byte aligned)
+
+    nc_emit_store_rbp_disp32_reg(nc, 7, -24) // ptx_str
+    nc_emit_store_rbp_disp32_reg(nc, 6, -32) // kernel_name_str
+    nc_emit_store_rbp_disp32_reg(nc, 2, -40) // grid_x
+    nc_emit_store_rbp_disp32_reg(nc, 1, -48) // block_x
+    nc_emit_store_rbp_disp32_reg(nc, 8, -56) // dptr0
+    nc_emit_store_rbp_disp32_reg(nc, 9, -64) // dptr1
+
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_cpu0 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_mov_reg64_rax(nc, 12) // r12 = S
+    nc_emit_load_reg64_mem_r12_disp32(nc, 0, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_cpu1 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // Guard grid_x > 0 && block_x > 0 && ptx != 0 && name != 0
+    nc_emit_load_rbp_disp32_reg(nc, 0, -40)
+    nc_emit_test_rax_rax(nc)
+    let j_bad_dim1 = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    nc_emit_load_rbp_disp32_reg(nc, 0, -48)
+    nc_emit_test_rax_rax(nc)
+    let j_bad_dim2 = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    nc_emit_load_rbp_disp32_reg(nc, 6, -24)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xf6)
+    let j_bad_str1 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_gpu_fnv1a_rsi_to_rax_into(nc)
+    nc_emit_store_rbp_disp32_reg(nc, 0, -72) // ptx_hash
+
+    nc_emit_load_rbp_disp32_reg(nc, 6, -32)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xf6)
+    let j_bad_str2 = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    nc_emit_gpu_fnv1a_rsi_to_rax_into(nc)
+    nc_emit_store_rbp_disp32_reg(nc, 0, -80) // name_hash
+
+    // Scan S.mod_cache[0..count-1] at r12 + 128 + i*32
+    nc_emit_xor_rax_rax(nc)
+    nc_emit_mov_rcx_rax(nc) // rcx = i
+    nc_emit_load_reg64_mem_r12_disp32(nc, 2, 120) // rdx = count
+    let scan_loop_at = (*nc).code.len
+    nc_emit_cmp_reg64_reg64(nc, 1, 2)
+    let j_cache_miss = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    nc_emit_mov_reg_reg(nc, 0, 1)
+    nc_emit_shl_rax_imm8(nc, 5) // i * 32
+    nc_emit_add_reg64_reg64(nc, 0, 12)
+    nc_emit_add_rax_imm32(nc, 128) // rax = entry ptr
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x30) // mov rsi, [rax]
+    nc_emit_load_rbp_disp32_reg(nc, 7, -72)
+    nc_emit_cmp_reg64_reg64(nc, 6, 7)
+    let j_next1 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x70); nc_emit_byte(nc, 8) // mov rsi, [rax+8]
+    nc_emit_load_rbp_disp32_reg(nc, 7, -80)
+    nc_emit_cmp_reg64_reg64(nc, 6, 7)
+    let j_next2 = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x40); nc_emit_byte(nc, 24) // mov rax, [rax+24]
+    nc_emit_store_rbp_disp32_reg(nc, 0, -96) // cu_func
+    let j_cache_hit = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let scan_next_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_next1 + 2, scan_next_at - (j_next1 + 6))
+    nc_patch_u32_le(nc, j_next2 + 2, scan_next_at - (j_next2 + 6))
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0xc1) // inc rcx
+    let j_scan_back = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    nc_patch_u32_le(nc, j_scan_back + 1, scan_loop_at - (j_scan_back + 5))
+
+    // Cache miss: cuModuleLoadData + cuModuleGetFunction
+    let miss_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cache_miss + 2, miss_at - (j_cache_miss + 6))
+    nc_emit_lea_reg64_rbp_disp32(nc, 7, -88)
+    nc_emit_load_rbp_disp32_reg(nc, 6, -24)
+    nc_emit_call_mem_r12_disp32(nc, 56)
+    nc_emit_test_eax_eax(nc)
+    let j_mod_fail = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    nc_emit_lea_reg64_rbp_disp32(nc, 7, -96)
+    nc_emit_load_rbp_disp32_reg(nc, 6, -88)
+    nc_emit_load_rbp_disp32_reg(nc, 2, -32)
+    nc_emit_call_mem_r12_disp32(nc, 64)
+    nc_emit_test_eax_eax(nc)
+    let j_fn_fail = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // Insert into cache if count < 64
+    nc_emit_load_reg64_mem_r12_disp32(nc, 1, 120)
+    nc_emit_mov_reg_imm(nc, 2, 64)
+    nc_emit_cmp_reg64_reg64(nc, 1, 2)
+    let j_skip_ins = (*nc).code.len
+    nc_emit_jae_rel32(nc)
+    nc_emit_mov_reg_reg(nc, 0, 1)
+    nc_emit_shl_rax_imm8(nc, 5)
+    nc_emit_add_reg64_reg64(nc, 0, 12)
+    nc_emit_add_rax_imm32(nc, 128)
+    nc_emit_load_rbp_disp32_reg(nc, 2, -72)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x10) // mov [rax], rdx
+    nc_emit_load_rbp_disp32_reg(nc, 2, -80)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x50); nc_emit_byte(nc, 8)
+    nc_emit_load_rbp_disp32_reg(nc, 2, -88)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x50); nc_emit_byte(nc, 16)
+    nc_emit_load_rbp_disp32_reg(nc, 2, -96)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x50); nc_emit_byte(nc, 24)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0xff); nc_emit_byte(nc, 0xc1) // inc rcx
+    // mov [r12 + 120], rcx
+    nc_emit_byte(nc, 0x49); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x8c); nc_emit_byte(nc, 0x24)
+    nc_emit_u32_le(nc, 120)
+
+    let have_func_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cache_hit + 1, have_func_at - (j_cache_hit + 5))
+    nc_patch_u32_le(nc, j_skip_ins + 2, have_func_at - (j_skip_ins + 6))
+
+    // Pack 5 kernel params: vals at [rbp-144..rbp-112], ptrs at [rbp-184..rbp-152]
+    nc_emit_load_rbp_disp32_reg(nc, 0, -56); nc_emit_store_rbp_disp32_reg(nc, 0, -144)
+    nc_emit_load_rbp_disp32_reg(nc, 0, -64); nc_emit_store_rbp_disp32_reg(nc, 0, -136)
+    nc_emit_load_rbp_disp32_reg(nc, 0, 16); nc_emit_store_rbp_disp32_reg(nc, 0, -128)
+    nc_emit_load_rbp_disp32_reg(nc, 0, 24); nc_emit_store_rbp_disp32_reg(nc, 0, -120)
+    nc_emit_load_rbp_disp32_reg(nc, 0, 32); nc_emit_store_rbp_disp32_reg(nc, 0, -112)
+    var pi: i64 = 0
+    while pi < 5 {
+        nc_emit_lea_rax_rbp_disp32(nc, -144 + pi * 8)
+        nc_emit_store_rbp_disp32_reg(nc, 0, -184 + pi * 8)
+        pi = pi + 1
+    }
+
+    // cuLaunchKernel(cu_func, grid_x, 1, 1, block_x, 1, 1, 0, NULL, &kernelParams[0], NULL)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x83); nc_emit_byte(nc, 0xec); nc_emit_byte(nc, 0x08)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_lea_rax_rbp_disp32(nc, -184); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 1); nc_emit_push_rax(nc)
+    nc_emit_mov_reg_imm(nc, 9, 1)
+    nc_emit_load_rbp_disp32_reg(nc, 8, -48)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_mov_reg_imm(nc, 2, 1)
+    nc_emit_load_rbp_disp32_reg(nc, 6, -40)
+    nc_emit_load_rbp_disp32_reg(nc, 7, -96)
+    nc_emit_call_mem_r12_disp32(nc, 96)
+    nc_emit_add_rsp_imm32(nc, 48)
+    nc_emit_test_eax_eax(nc)
+    let j_launch_fail = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    nc_emit_call_mem_r12_disp32(nc, 104) // cuCtxSynchronize()
+    nc_emit_test_eax_eax(nc)
+    let j_sync_fail = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    nc_emit_mov_rax_imm(nc, 1)
+    let j_exit1 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let cpu_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_cpu0 + 2, cpu_at - (j_cpu0 + 6))
+    nc_patch_u32_le(nc, j_cpu1 + 2, cpu_at - (j_cpu1 + 6))
+    nc_emit_xor_rax_rax(nc)
+    let j_exit2 = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let err_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_bad_dim1 + 2, err_at - (j_bad_dim1 + 6))
+    nc_patch_u32_le(nc, j_bad_dim2 + 2, err_at - (j_bad_dim2 + 6))
+    nc_patch_u32_le(nc, j_bad_str1 + 2, err_at - (j_bad_str1 + 6))
+    nc_patch_u32_le(nc, j_bad_str2 + 2, err_at - (j_bad_str2 + 6))
+    nc_patch_u32_le(nc, j_mod_fail + 2, err_at - (j_mod_fail + 6))
+    nc_patch_u32_le(nc, j_fn_fail + 2, err_at - (j_fn_fail + 6))
+    nc_patch_u32_le(nc, j_launch_fail + 2, err_at - (j_launch_fail + 6))
+    nc_patch_u32_le(nc, j_sync_fail + 2, err_at - (j_sync_fail + 6))
+    nc_emit_mov_rax_imm(nc, -1)
+
+    nc_patch_u32_le(nc, j_exit1 + 1, (*nc).code.len - (j_exit1 + 5))
+    nc_patch_u32_le(nc, j_exit2 + 1, (*nc).code.len - (j_exit2 + 5))
+    nc_emit_lea_reg64_rbp_disp32(nc, 4, -16)
+    nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x5c)
+    nc_emit_byte(nc, 0x5b)
+    nc_emit_pop_rbp(nc)
+    nc_emit_ret(nc)
+}
+
+fn nc_gpu_rodata_intern_str(nc: &! NativeCompiler, slot_idx: i64, text: string) -> i64 with Mut, Panic, Div {
+    if slot_idx >= 0 && slot_idx < 16 && NC_GPU_SYM_RODATA_OFFS[slot_idx as usize] >= 0 {
+        return NC_GPU_SYM_RODATA_OFFS[slot_idx as usize]
+    }
+    let off = native_v2_rodata_len_into(nc)
+    let n = str_len(text)
+    var i: i64 = 0
+    while i < n {
+        native_v2_rodata_append_byte_into(nc, str_char_at(text, i))
+        i = i + 1
+    }
+    native_v2_rodata_append_byte_into(nc, 0)
+    if slot_idx >= 0 && slot_idx < 16 {
+        NC_GPU_SYM_RODATA_OFFS[slot_idx as usize] = off
+    }
+    off
+}
+
+fn nc_gpu_rodata_intern_row_ptx(nc: &! NativeCompiler, row: i64) -> i64 with Mut, Panic, Div {
+    if row >= 0 && row < 64 && NC_GPU_PTX_RODATA_OFF[row as usize] >= 0 {
+        return NC_GPU_PTX_RODATA_OFF[row as usize]
+    }
+    let off = native_v2_rodata_len_into(nc)
+    let plen = gpu_launch_row_ptx_len(row)
+    var i: i64 = 0
+    while i < plen {
+        native_v2_rodata_append_byte_into(nc, (gpu_launch_row_ptx_byte(row, i) as i64) & 255)
+        i = i + 1
+    }
+    native_v2_rodata_append_byte_into(nc, 0)
+    if row >= 0 && row < 64 {
+        NC_GPU_PTX_RODATA_OFF[row as usize] = off
+    }
+    off
+}
+
+fn nc_gpu_rodata_intern_row_entry(nc: &! NativeCompiler, row: i64) -> i64 with Mut, Panic, Div {
+    if row >= 0 && row < 64 && NC_GPU_ENTRY_RODATA_OFF[row as usize] >= 0 {
+        return NC_GPU_ENTRY_RODATA_OFF[row as usize]
+    }
+    let off = native_v2_rodata_len_into(nc)
+    let nlen = gpu_launch_row_name_len(row)
+    var i: i64 = 0
+    while i < nlen {
+        native_v2_rodata_append_byte_into(nc, (gpu_launch_row_name_byte(row, i) as i64) & 255)
+        i = i + 1
+    }
+    native_v2_rodata_append_byte_into(nc, 0)
+    if row >= 0 && row < 64 {
+        NC_GPU_ENTRY_RODATA_OFF[row as usize] = off
+    }
+    off
+}
+
+fn nc_gpu_emit_extern_got_call(nc: &! NativeCompiler, sym_name: string) with Mut, Panic, Div {
+    nc_emit_call_mem_rip_disp32_into(nc, 0)
+    let disp_off = (*nc).code.len - 4
+    let nm = make_name(sym_name)
+    add_extern_reloc(&! (*nc).extern_relocs, disp_off, nm.buf, nm.len)
+}
+
+// Resolve a slice argument in `arg_slot` to a raw host data pointer in `dst_ptr_slot`.
+// Handles bare handles, BSS raw data addresses, explicit `&cell` stack refs, and SliceView windows.
+fn nc_emit_gpu_resolve_slice_ptr_into(nc: &! NativeCompiler, arg_slot: i64, dst_ptr_slot: i64) with Mut, Panic, Div {
+    native_v2_ref_array_resolve_base_rax_into(nc, arg_slot)
+    nc_emit_mov_rbx_rax(nc)
+    nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
+    // cmp rbx, rax
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc3)
+    let j_plain_bss = (*nc).code.len
+    nc_emit_jb_rel32(nc)
+
+    // Heap object >= 0x80000000: check SliceView descriptor at [rbx].
+    // mov rax, [rbx]
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x03)
+    nc_emit_mov_reg_imm(nc, 1, native_v2_slice_descriptor())
+    // cmp rax, rcx
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc8)
+    let j_plain_arr = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+
+    // SliceView: start_offset at [rbx + header + 8], base_handle at [rbx + header].
+    // mov rax, [rbx + 40]
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x43)
+    nc_emit_byte(nc, native_v2_object_header_size() + 8)
+    nc_core_store_rax_to_temp(nc, dst_ptr_slot)
+    // mov rax, [rbx + 32]
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x43)
+    nc_emit_byte(nc, native_v2_object_header_size())
+    native_v2_resolve_handle_to_object_base_rax_into(nc)
+    nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
+    nc_emit_mov_rbx_rax(nc)
+    nc_core_load_temp_to_rax(nc, dst_ptr_slot)
+    nc_emit_shl_rax_imm8(nc, 3)
+    nc_emit_add_reg_reg(nc, 0, 3)
+    let j_done = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let plain_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_plain_bss + 2, plain_at - (j_plain_bss + 6))
+    nc_patch_u32_le(nc, j_plain_arr + 2, plain_at - (j_plain_arr + 6))
+    nc_emit_mov_rax_rbx(nc)
+    nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
+
+    let done_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_done + 1, done_at - (j_done + 5))
+    nc_core_store_rax_to_temp(nc, dst_ptr_slot)
+}
+
+// Emit CUDA Driver API launch attempt for an eligible kernel `IrCall`,
+// returning the `jmp rel32` offset to patch to `L_done` right after `L_cpu`.
+fn nc_emit_gpu_device_launch_call_into(
+    nc: &! NativeCompiler,
+    func: &IrFunction,
+    instr_index: i64,
+    row: i64,
+    scratch_base: i64
+) -> i64 with Mut, Panic, Div {
+    let pcount = gpu_launch_row_param_count(row)
+    let ext_idx = gpu_launch_row_extent_idx(row)
+    let call_slot = ir_region_slot_r((*func).region, instr_index)
+    let call_dst = IR_A_DST[call_slot as usize]
+
+    let off_ptx = nc_gpu_rodata_intern_row_ptx(nc, row)
+    let off_entry = nc_gpu_rodata_intern_row_entry(nc, row)
+
+    var cpu_sites: [i64; 32] = [0; 32]
+    var cpu_count: i64 = 0
+    var clean_sites: [i64; 32] = [0; 32]
+    var clean_count: i64 = 0
+
+    // 1. Save IR arguments to scratch slots 0..pcount-1 and zero dptr[0..7] + launched_ok.
+    var k: i64 = 0
+    while k < pcount {
+        let arg_vreg = ir_arena_arg_at(call_slot, k)
+        nc_core_load_temp_to_rax(nc, arg_vreg)
+        nc_core_store_rax_to_temp(nc, scratch_base + k)
+        k = k + 1
+    }
+    nc_emit_xor_rax_rax(nc)
+    k = 0
+    while k < 8 {
+        nc_core_store_rax_to_temp(nc, scratch_base + 16 + k)
+        k = k + 1
+    }
+    nc_core_store_rax_to_temp(nc, scratch_base + 59)
+
+    // 2. Guard extent > 0 -> L_cpu if <= 0.
+    nc_core_load_temp_to_rax(nc, scratch_base + ext_idx)
+    nc_emit_test_rax_rax(nc)
+    let j_ext_le = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_ext_le; cpu_count = cpu_count + 1 }
+
+    // extent_bytes = extent * 8; grid_x = (extent + 255) >> 8
+    nc_emit_shl_rax_imm8(nc, 3)
+    nc_core_store_rax_to_temp(nc, scratch_base + 45)
+    nc_core_load_temp_to_rax(nc, scratch_base + ext_idx)
+    nc_emit_add_rax_imm32(nc, 255)
+    nc_emit_shr_rax_imm8(nc, 8)
+    nc_core_store_rax_to_temp(nc, scratch_base + 46)
+
+    // 3..8. Reuse process-global CUDA Driver singleton (cuInit + cuCtxCreate_v2 once per process).
+    nc_emit_gpu_ensure_singleton_rax_into(nc)
+    nc_emit_test_rax_rax(nc)
+    let j_no_singleton = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_no_singleton; cpu_count = cpu_count + 1 }
+    nc_emit_mov_rbx_rax(nc)
+    nc_emit_load_rax_mem_rbx_disp32(nc, 0)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_cmp_reg64_reg64(nc, 0, 1)
+    let j_not_gpu = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_not_gpu; cpu_count = cpu_count + 1 }
+
+    var fn_copy_i: i64 = 0
+    while fn_copy_i < 8 {
+        nc_emit_load_reg64_mem_rbx_disp32(nc, 0, 56 + fn_copy_i * 8)
+        nc_core_store_rax_to_temp(nc, scratch_base + 51 + fn_copy_i)
+        fn_copy_i = fn_copy_i + 1
+    }
+
+    // 9. cuModuleLoadData(&cu_mod, ptx_ptr)
+    nc_emit_lea_reg64_rbp_disp32(nc, 7, ir_slot_offset(scratch_base + 43))
+    nc_emit_lea_reg64_rip_rodata(nc, 6, off_ptx)
+    nc_core_load_temp_to_rax(nc, scratch_base + 51)
+    nc_emit_call_rax(nc)
+    nc_emit_test_eax_eax(nc)
+    let j_cumod = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_cumod; cpu_count = cpu_count + 1 }
+
+    // 10. cuModuleGetFunction(&cu_func, cu_mod, entry_ptr)
+    nc_emit_lea_reg64_rbp_disp32(nc, 7, ir_slot_offset(scratch_base + 44))
+    nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 43))
+    nc_emit_lea_reg64_rip_rodata(nc, 2, off_entry)
+    nc_core_load_temp_to_rax(nc, scratch_base + 52)
+    nc_emit_call_rax(nc)
+    nc_emit_test_eax_eax(nc)
+    let j_cufunc = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_cufunc; cpu_count = cpu_count + 1 }
+
+    // 11. Per parameter in GpuParamPlan order: resolve host_ptr, cuMemAlloc_v2, cuMemcpyHtoD_v2.
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            nc_emit_gpu_resolve_slice_ptr_into(nc, scratch_base + k, scratch_base + 8 + k)
+
+            nc_emit_lea_reg64_rbp_disp32(nc, 7, ir_slot_offset(scratch_base + 16 + k))
+            nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 45))
+            nc_core_load_temp_to_rax(nc, scratch_base + 53)
+            nc_emit_call_rax(nc)
+            nc_emit_test_eax_eax(nc)
+            let j_alloc = (*nc).code.len
+            nc_emit_jnz_rel32(nc)
+            if clean_count < 32 { clean_sites[clean_count as usize] = j_alloc; clean_count = clean_count + 1 }
+
+            nc_emit_load_rbp_disp32_reg(nc, 7, ir_slot_offset(scratch_base + 16 + k))
+            nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 8 + k))
+            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 45))
+            nc_core_load_temp_to_rax(nc, scratch_base + 54)
+            nc_emit_call_rax(nc)
+            nc_emit_test_eax_eax(nc)
+            let j_htod = (*nc).code.len
+            nc_emit_jnz_rel32(nc)
+            if clean_count < 32 { clean_sites[clean_count as usize] = j_htod; clean_count = clean_count + 1 }
+        }
+        k = k + 1
+    }
+
+    // 12. Build kernelParams[0..pcount-1] in ascending memory order (slot 39..32).
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            nc_core_load_temp_to_rax(nc, scratch_base + 16 + k)
+        } else {
+            nc_core_load_temp_to_rax(nc, scratch_base + k)
+        }
+        nc_core_store_rax_to_temp(nc, scratch_base + 24 + k)
+        nc_emit_lea_rax_rbp_disp32(nc, ir_slot_offset(scratch_base + 24 + k))
+        nc_core_store_rax_to_temp(nc, scratch_base + 39 - k)
+        k = k + 1
+    }
+
+    // 13. cuLaunchKernel(func, gridX, 1, 1, 256, 1, 1, 0, NULL, &kparam_ptr[0], NULL)
+    // 5 stack args -> odd -> sub rsp, 8 first for 16-byte stack alignment.
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x83); nc_emit_byte(nc, 0xec); nc_emit_byte(nc, 0x08)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_lea_rax_rbp_disp32(nc, ir_slot_offset(scratch_base + 39)); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 0); nc_emit_push_rax(nc)
+    nc_emit_mov_rax_imm(nc, 1); nc_emit_push_rax(nc)
+    nc_emit_mov_reg_imm(nc, 9, 1)
+    nc_emit_mov_r8_imm32(nc, 256)
+    nc_emit_mov_reg_imm(nc, 1, 1)
+    nc_emit_mov_reg_imm(nc, 2, 1)
+    nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 46))
+    nc_emit_load_rbp_disp32_reg(nc, 7, ir_slot_offset(scratch_base + 44))
+    nc_core_load_temp_to_rax(nc, scratch_base + 56)
+    nc_emit_call_rax(nc)
+    nc_emit_add_rsp_imm32(nc, 48)
+    nc_emit_test_eax_eax(nc)
+    let j_launch = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if clean_count < 32 { clean_sites[clean_count as usize] = j_launch; clean_count = clean_count + 1 }
+
+    // 14. cuCtxSynchronize()
+    nc_core_load_temp_to_rax(nc, scratch_base + 57)
+    nc_emit_call_rax(nc)
+    nc_emit_test_eax_eax(nc)
+    let j_sync = (*nc).code.len
+    nc_emit_jnz_rel32(nc)
+    if clean_count < 32 { clean_sites[clean_count as usize] = j_sync; clean_count = clean_count + 1 }
+
+    // 15. DtoH for all SliceOut parameters.
+    k = 0
+    while k < pcount {
+        if gpu_launch_row_param_role(row, k) == gpu_launch_role_slice_out() {
+            nc_emit_load_rbp_disp32_reg(nc, 7, ir_slot_offset(scratch_base + 8 + k))
+            nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 16 + k))
+            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 45))
+            nc_core_load_temp_to_rax(nc, scratch_base + 55)
+            nc_emit_call_rax(nc)
+            nc_emit_test_eax_eax(nc)
+            let j_dtoh = (*nc).code.len
+            nc_emit_jnz_rel32(nc)
+            if clean_count < 32 { clean_sites[clean_count as usize] = j_dtoh; clean_count = clean_count + 1 }
+        }
+        k = k + 1
+    }
+
+    nc_emit_mov_rax_imm(nc, 1)
+    nc_core_store_rax_to_temp(nc, scratch_base + 59)
+
+    // L_cleanup: free any allocated CUdeviceptrs.
+    let cleanup_at = (*nc).code.len
+    var ci: i64 = 0
+    while ci < clean_count {
+        let site = clean_sites[ci as usize]
+        nc_patch_u32_le(nc, site + 2, cleanup_at - (site + 6))
+        ci = ci + 1
+    }
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            nc_core_load_temp_to_rax(nc, scratch_base + 16 + k)
+            nc_emit_test_rax_rax(nc)
+            let j_skip_free = (*nc).code.len
+            nc_emit_jz_rel32(nc)
+            nc_emit_mov_reg64_rax(nc, 7)
+            nc_core_load_temp_to_rax(nc, scratch_base + 58)
+            nc_emit_call_rax(nc)
+            nc_patch_u32_le(nc, j_skip_free + 2, (*nc).code.len - (j_skip_free + 6))
+        }
+        k = k + 1
+    }
+
+    // If launched_ok == 0 -> L_cpu; else set dst=0 and jump to L_done.
+    nc_core_load_temp_to_rax(nc, scratch_base + 59)
+    nc_emit_test_rax_rax(nc)
+    let j_cpu_end = (*nc).code.len
+    nc_emit_jz_rel32(nc)
+    if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_cpu_end; cpu_count = cpu_count + 1 }
+
+    if call_dst >= 0 {
+        nc_emit_xor_rax_rax(nc)
+        nc_core_store_rax_to_temp(nc, call_dst)
+        nc_core_mark_int_reg(nc, call_dst)
+    }
+    let done_jmp = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    // L_cpu: falls through into normal CPU IrCall emission.
+    let cpu_at = (*nc).code.len
+    var fi: i64 = 0
+    while fi < cpu_count {
+        let site = cpu_sites[fi as usize]
+        nc_patch_u32_le(nc, site + 2, cpu_at - (site + 6))
+        fi = fi + 1
+    }
+    done_jmp
 }
 
 fn emit_global_var_inits_into(nc: &! NativeCompiler, module: &IrModule) with Mut, Panic, Div {
