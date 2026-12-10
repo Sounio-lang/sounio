@@ -6,6 +6,7 @@
 // Methods return (Checker, ...) to thread state through value semantics.
 
 use io::env::{read_env}
+use ssm::natr_sedenion::{sedenion_basis_associator, sedenion_probe_leakage_residual, natr_signed_masks_valid, natr_orthogonal_masks_valid}
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
 use check::types::*
@@ -5203,6 +5204,27 @@ fn checker_print_site_error(code: i64, detail: i64, limit: i64) with IO, Mut, Pa
         print(")\n")
         return
     }
+    if code == 345 && limit == 1 {
+        let ta = detail & 15
+        let tb = (detail >> 4) & 15
+        let tc = (detail >> 8) & 15
+        print("sedenion associator vanished: [e")
+        print_int(ta)
+        print(", e")
+        print_int(tb)
+        print(", e")
+        print_int(tc)
+        print("] = 0 (associative triad cannot encode parenthesis hierarchy)\n")
+        return
+    }
+    if code == 346 && limit != 0 {
+        print("reversible dark-forgetting leak: e")
+        print_int(detail)
+        print(" = ")
+        print_int(limit)
+        print("\n")
+        return
+    }
     print_error_message(code)
     e035_print_depth_suffix(code, detail, limit)
     print("\n")
@@ -5787,6 +5809,9 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // a user `__sounio_decide` would answer the `decide` blocks in scope.
             if name_eq_lit(name, "__sounio_decide") && !checker_in_judgement_kernel_module(c) {
                 checker_report_error_at_inplace(c, (*fd).span, 323, 0, 0, 0)
+            }
+            if checker_is_internal_natr_entry(name) && !checker_is_natr_sedenion_module(defining_module) {
+                checker_report_error_at_inplace(c, (*fd).span, 347, 0, 0, 0)
             }
             let saved_sig_fndef = S3B_SIG_FNDEF
             S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
@@ -10793,6 +10818,9 @@ fn checker_binding_is_local_function(c:*mut Checker,name:Name)->bool with Mut,Di
 }
 
 fn checker_check_path_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if checker_refuse_internal_natr_entry(c, e.span, checker_copy_string_list_tail_to_name(e.path.segments)) {
+        return ty_error()
+    }
     let ctx_mono_idx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     let first_name = checker_copy_string_list_to_name(e.path.segments)
@@ -17407,6 +17435,98 @@ fn checker_check_confidence_gate_inplace(c: *mut Checker, e: Expr, minimum: i64)
     }
 }
 
+fn checker_is_natr_sedenion_module(path: AstPath) -> bool with Mut, Panic, Div {
+    name_eq_lit(checker_unit_path_first_name(path), "ssm/natr_sedenion")
+}
+
+fn checker_is_internal_natr_entry(name: Name) -> bool with Mut, Panic, Div {
+    let base = "__sounio_natr_step_certified_i64"
+    let blen = str_len(base)
+    if name.len < blen { return false }
+    var i: i64 = 0
+    while i < blen {
+        if name.buf[i as usize] != (str_char_at(base, i) as i8) { return false }
+        i = i + 1
+    }
+    if name.len == blen { return true }
+    name.len > blen + 3
+        && name.buf[blen as usize] == 95 as i8
+        && name.buf[(blen + 1) as usize] == 95 as i8
+        && name.buf[(blen + 2) as usize] == 109 as i8
+}
+
+fn checker_refuse_internal_natr_entry(c: *mut Checker, span: Span, name: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if checker_is_internal_natr_entry(name) && !checker_is_natr_sedenion_module((*c).current_module) {
+        checker_report_error_at_inplace(c, span, 347, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+// Compile-time certification for direct calls to `natr_step_forward_i64`:
+//   - E345: associator triad (ta, tb, tc) must be literals in 0..15 with nonzero [e_ta, e_tb, e_tc]
+//   - E346: six masks (zp, zn, vp, vn, dp, dn) must be valid literals with orthogonal (v, d) and z * d == 0
+fn checker_check_natr_sedenion_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    if !name_eq_lit(sig.name, "natr_step_forward_i64") { return }
+    if !checker_is_natr_sedenion_module(sig.defining_module) { return }
+
+    // Skip (h, u_val, v_val, forget_gate) -> 4 dynamic args
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    var vals: [i64; 9] = [0; 9]
+    var i: i64 = 0
+    while i < 9 {
+        match cursor {
+            None => { return } // Ordinary argument checker reports arity.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    let code: i64 = if i < 6 { 346 } else { 345 }
+                    checker_report_error_at_inplace(c, e.span, code, 0, 0, 0)
+                    return
+                }
+                vals[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let zp = vals[0]
+    let zn = vals[1]
+    let vp = vals[2]
+    let vn = vals[3]
+    let dp = vals[4]
+    let dn = vals[5]
+    let ta = vals[6]
+    let tb = vals[7]
+    let tc = vals[8]
+
+    if ta < 0 || ta >= 16 || tb < 0 || tb >= 16 || tc < 0 || tc >= 16 {
+        checker_report_error_at_inplace(c, e.span, 345, 0, 0, 0)
+        return
+    }
+    let assoc = sedenion_basis_associator(ta, tb, tc)
+    if assoc.1 == 0 {
+        let packed_triad = ta + (tb << 4) + (tc << 8)
+        checker_report_error_at_inplace(c, e.span, 345, packed_triad, 1, 0)
+        return
+    }
+
+    if !natr_signed_masks_valid(zp, zn) || !natr_orthogonal_masks_valid(vp, vn, dp, dn) {
+        checker_report_error_at_inplace(c, e.span, 346, 0, 0, 0)
+        return
+    }
+    let residual = sedenion_probe_leakage_residual(zp, zn, dp, dn)
+    if residual.1 != 0 {
+        checker_report_error_at_inplace(c, e.span, 346, residual.0, residual.1, 0)
+        return
+    }
+
+    match e.left {
+        Some(callee) => { (*callee).int_val = natr_sedenion_certified_mark() }
+        None => {}
+    }
+}
+
 fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c, direct_sig_id) {
         checker_report_private_fn_inplace(c, e.span, direct_sig_id)
@@ -17447,6 +17567,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     checker_check_callee_effects_named_inplace(c, e.span, direct_sig.effects, direct_sig.effect_count, direct_sig.name)
     checker_check_confidence_gate_inplace(c, e, direct_sig.epistemic_min_confidence)
     checker_discharge_e230_call_obligations_inplace(c, e.span, direct_sig.name, direct_sig_id)
+    checker_check_natr_sedenion_inplace(c, e, direct_sig)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
     if refused_unimplemented {
         ns_call_args_pop()
@@ -18895,6 +19016,18 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
 }
 
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(callee) => {
+            let k = (*callee).kind
+            if k == ExprKind::ExprIdent {
+                if checker_refuse_internal_natr_entry(c, e.span, (*callee).name) { return ty_error() }
+            } else if k == ExprKind::ExprPath {
+                let name = checker_copy_string_list_tail_to_name((*callee).path.segments)
+                if checker_refuse_internal_natr_entry(c, e.span, name) { return ty_error() }
+            }
+        }
+        None => {}
+    }
     let saved_call_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     if raw_report_enabled() {
@@ -20121,6 +20254,7 @@ fn checker_name_is_destructure_temp(n: Name) -> bool {
 // linear-consume in place; returns only the TypeEntry (no 164KB self SRET — the by-value
 // arm's `(c2, ident_ty)` return was the last bridge before crash in 165 deeply-nested cases).
 fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if checker_refuse_internal_natr_entry(c, e.span, e.name) { return ty_error() }
     if !type_env_has_binding(&(*c).env, e.name) {
         // Functions are not bound in env (collect keeps them in fn_sigs only) — resolve a bare
         // function reference via the chunked fn_sigs before reporting E137.
@@ -26367,6 +26501,9 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
     else if code == 330 { print("a generic instance has no injective name: the name would pass 380 bytes, or a type argument has a form with no instance spelling; a truncated or shared name would let two instances share one type") }
+    else if code == 345 { print("NATR-SSM requires literal sedenion basis triad (ta, tb, tc) in 0..15 with nonzero associator") }
+    else if code == 346 { print("NATR-SSM requires six literal 16-bit masks (zp, zn, vp, vn, dp, dn) with disjoint +/- bits and orthogonal popcount-2 (v, d) plane") }
+    else if code == 347 { print("internal certified NATR entry point is reserved to ssm/natr_sedenion") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
