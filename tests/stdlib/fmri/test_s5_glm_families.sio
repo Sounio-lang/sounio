@@ -1,0 +1,239 @@
+//@ run-pass
+//@ expect-stdout: S5_GLM_FAMILIES_OK
+// ADR-036 Station S5 verification:
+// - Gaussian/Identity, Gamma/Log, InverseGaussian/Inverse IRLS over dynamic QR + CovarianceMatrix
+// - Pearson dispersion, AIC, Wald z/p, beta_std, response-scale AME
+// - Royston generalized Shapiro-Wilk (3 <= n <= 5000): tested at n = 250 & n = 1500
+// - 1,000-replicate Gamma-log simulation (n = 120, beta = [1.2, 0.35, -0.25]) -> 95% Wald CI coverage in [93%, 97%]
+
+use math::pure::{abs, cos, exp, ln, pi, sqrt}
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_set, numeric_buffer_close, numeric_matrix
+}
+use epistemic::covariance::{cov_get}
+use fmri::glm_families::{
+    glm_family_gaussian, glm_family_gamma, glm_family_inv_gaussian,
+    glm_link_identity, glm_link_log, glm_link_inverse,
+    fit_glm_irls, shapiro_wilk_generalized
+}
+
+fn print_digits_15(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 15 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn rng_next(state: &!u64) -> u64 with Mut {
+    var x = *state
+    if x == (0 as u64) { x = 0x9e3779b97f4a7c15 as u64 }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+fn rng_u01(state: &!u64) -> f64 with Mut {
+    let r = rng_next(state) >> 11
+    var u = (r as f64) * (1.0 / 9007199254740992.0)
+    if u < 1.0e-12 { u = 1.0e-12 }
+    if u > 1.0 - 1.0e-12 { u = 1.0 - 1.0e-12 }
+    u
+}
+
+fn rng_normal(state: &!u64) -> f64 with Mut, Div, Panic {
+    let u1 = rng_u01(state)
+    let u2 = rng_u01(state)
+    sqrt(0.0 - 2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+}
+
+// Exact Erlang(k = 16, mean = 1.0) sample = (-sum_{j=1}^{16} ln(U_j)) / 16.0
+fn rng_gamma_mean1_k16(state: &!u64) -> f64 with Mut, Div, Panic {
+    var s = 0.0
+    var k: i64 = 0
+    while k < 16 {
+        s = s - ln(rng_u01(state))
+        k = k + 1
+    }
+    s / 16.0
+}
+
+fn main() -> i32 with Alloc, Mut, Div, Panic, IO {
+    let n: i64 = 120
+    let p: i64 = 3
+    let max_b = n * p * 8 * 4
+    var x_buf = numeric_buffer_new(n * p, max_b)
+    let x_mat = numeric_matrix(n * p, n, p, p, 1, 0)
+    var y_buf = numeric_buffer_new(n, max_b)
+
+    var rng: u64 = 0x2026121000000005 as u64
+    let b0 = 1.2
+    let b1 = 0.35
+    let b2 = 0.0 - 0.25
+
+    // 1. Fixed n=120 Gamma-log dataset for twin + CmdStan comparison
+    var i: i64 = 0
+    while i < n {
+        let x1 = rng_normal(&!rng)
+        let x2 = rng_normal(&!rng)
+        let eta = b0 + b1 * x1 + b2 * x2
+        let mu = exp(eta)
+        let y = mu * rng_gamma_mean1_k16(&!rng)
+        numeric_buffer_set(&!x_buf, i * p + 0, 1.0)
+        numeric_buffer_set(&!x_buf, i * p + 1, x1)
+        numeric_buffer_set(&!x_buf, i * p + 2, x2)
+        numeric_buffer_set(&!y_buf, i, y)
+        print("S5_DATA120 "); print(i); print(" ")
+        print_digits_15(x1); print(" "); print_digits_15(x2); print(" "); print_digits_15(y); print("\n")
+        i = i + 1
+    }
+
+    var rc: i32 = 0
+
+    let fit_gl = fit_glm_irls(&x_buf, &x_mat, &y_buf, glm_family_gamma(), glm_link_log(), 64, 1.0e-12)
+    if fit_gl.status != 0 || !fit_gl.converged { rc = 1 }
+
+    if rc == 0 {
+        print("S5_GL_BETA_0="); print_digits_15(fit_gl.beta[0]); print("\n")
+        print("S5_GL_BETA_1="); print_digits_15(fit_gl.beta[1]); print("\n")
+        print("S5_GL_BETA_2="); print_digits_15(fit_gl.beta[2]); print("\n")
+        print("S5_GL_SE_0="); print_digits_15(fit_gl.se[0]); print("\n")
+        print("S5_GL_SE_1="); print_digits_15(fit_gl.se[1]); print("\n")
+        print("S5_GL_SE_2="); print_digits_15(fit_gl.se[2]); print("\n")
+        print("S5_GL_COV_01="); print_digits_15(cov_get(&fit_gl.cov, 0, 1)); print("\n")
+        print("S5_GL_DISP="); print_digits_15(fit_gl.dispersion); print("\n")
+        print("S5_GL_AIC="); print_digits_15(fit_gl.aic); print("\n")
+        print("S5_GL_WALD_Z1="); print_digits_15(fit_gl.wald_z[1]); print("\n")
+        print("S5_GL_WALD_P1="); print_digits_15(fit_gl.wald_p[1]); print("\n")
+        print("S5_GL_BSTD_1="); print_digits_15(fit_gl.beta_std_y[1]); print("\n")
+        print("S5_GL_AME_1="); print_digits_15(fit_gl.ame[1]); print("\n")
+
+        // 2. Gaussian/Identity & InverseGaussian/Inverse sanity fits on same positive y
+        let fit_ga = fit_glm_irls(&x_buf, &x_mat, &y_buf, glm_family_gaussian(), glm_link_identity(), 64, 1.0e-12)
+        if fit_ga.status != 0 || !fit_ga.converged { rc = 2 }
+        else {
+            print("S5_GAUSS_AIC="); print_digits_15(fit_ga.aic); print("\n")
+        }
+    }
+
+    // Inverse link positive y: eta_i = 0.5 + 0.1*x1 - 0.05*x2 > 0
+    var y_inv = numeric_buffer_new(n, max_b)
+    if rc == 0 {
+        i = 0
+        while i < n {
+            let x1 = 0.5 * sin_approx_or_x(i)
+            let eta = 0.5 + 0.05 * x1
+            numeric_buffer_set(&!x_buf, i * p + 1, x1)
+            numeric_buffer_set(&!x_buf, i * p + 2, 0.2 * ((i % 5) as f64 - 2.0))
+            numeric_buffer_set(&!y_inv, i, (1.0 / eta) * (0.95 + 0.02 * ((i % 7) as f64 - 3.0)))
+            i = i + 1
+        }
+        let fit_ig = fit_glm_irls(&x_buf, &x_mat, &y_inv, glm_family_inv_gaussian(), glm_link_inverse(), 64, 1.0e-12)
+        if fit_ig.status != 0 || !fit_ig.converged { rc = 3 }
+        else {
+            print("S5_IG_BETA_0="); print_digits_15(fit_ig.beta[0]); print("\n")
+            print("S5_IG_AIC="); print_digits_15(fit_ig.aic); print("\n")
+        }
+    }
+    numeric_buffer_close(y_inv)
+
+    // 3. Royston Generalized Shapiro-Wilk beyond n = 100 (n = 250 and n = 1500)
+    var sw250_buf = numeric_buffer_new(250, 250 * 8 * 2)
+    var sw1500_buf = numeric_buffer_new(1500, 1500 * 8 * 2)
+    if rc == 0 {
+        var sw_rng: u64 = 0x1122334455667788 as u64
+        i = 0
+        while i < 1500 {
+            let z = rng_normal(&!sw_rng)
+            if i < 250 { numeric_buffer_set(&!sw250_buf, i, z) }
+            numeric_buffer_set(&!sw1500_buf, i, z)
+            i = i + 1
+        }
+        let sw250 = shapiro_wilk_generalized(&sw250_buf, 250)
+        let sw1500 = shapiro_wilk_generalized(&sw1500_buf, 1500)
+        if sw250.status != 0 || sw250.w < 0.97 || sw250.p < 0.01 { rc = 4 }
+        else if sw1500.status != 0 || sw1500.w < 0.99 || sw1500.p < 0.01 { rc = 5 }
+        else {
+            print("S5_SW_250_W="); print_digits_15(sw250.w); print("\n")
+            print("S5_SW_250_P="); print_digits_15(sw250.p); print("\n")
+            print("S5_SW_1500_W="); print_digits_15(sw1500.w); print("\n")
+            print("S5_SW_1500_P="); print_digits_15(sw1500.p); print("\n")
+        }
+    }
+    numeric_buffer_close(sw250_buf)
+    numeric_buffer_close(sw1500_buf)
+
+    // 4. 1,000-replicate Gamma-log simulation (n = 120, beta = [1.2, 0.35, -0.25])
+    let n_reps: i64 = 1000
+    var cov_0: i64 = 0
+    var cov_1: i64 = 0
+    var cov_2: i64 = 0
+    var mc_rng: u64 = 0x5555123498765555 as u64
+    var mc_ok = true
+    var rep: i64 = 0
+    while rc == 0 && rep < n_reps {
+        i = 0
+        while i < n {
+            let x1 = rng_normal(&!mc_rng)
+            let x2 = rng_normal(&!mc_rng)
+            let mu = exp(b0 + b1 * x1 + b2 * x2)
+            let y = mu * rng_gamma_mean1_k16(&!mc_rng)
+            numeric_buffer_set(&!x_buf, i * p + 0, 1.0)
+            numeric_buffer_set(&!x_buf, i * p + 1, x1)
+            numeric_buffer_set(&!x_buf, i * p + 2, x2)
+            numeric_buffer_set(&!y_buf, i, y)
+            i = i + 1
+        }
+        let fit_r = fit_glm_irls(&x_buf, &x_mat, &y_buf, glm_family_gamma(), glm_link_log(), 64, 1.0e-11)
+        if fit_r.status != 0 || !fit_r.converged {
+            mc_ok = false
+            break
+        }
+        // 95% Wald CI: z = 1.96
+        if abs(fit_r.beta[0] - b0) <= 1.96 * fit_r.se[0] { cov_0 = cov_0 + 1 }
+        if abs(fit_r.beta[1] - b1) <= 1.96 * fit_r.se[1] { cov_1 = cov_1 + 1 }
+        if abs(fit_r.beta[2] - b2) <= 1.96 * fit_r.se[2] { cov_2 = cov_2 + 1 }
+        rep = rep + 1
+    }
+
+    numeric_buffer_close(x_buf)
+    numeric_buffer_close(y_buf)
+    if rc != 0 { return rc }
+    if !mc_ok { return 6 }
+
+    let c0 = (cov_0 as f64) / (n_reps as f64)
+    let c1 = (cov_1 as f64) / (n_reps as f64)
+    let c2 = (cov_2 as f64) / (n_reps as f64)
+    print("S5_MC_COV_B0="); print_digits_15(c0); print("\n")
+    print("S5_MC_COV_B1="); print_digits_15(c1); print("\n")
+    print("S5_MC_COV_B2="); print_digits_15(c2); print("\n")
+
+    if c0 < 0.93 || c0 > 0.97 || c1 < 0.93 || c1 > 0.97 || c2 < 0.93 || c2 > 0.97 {
+        return 7
+    }
+
+    print("S5_GLM_FAMILIES_OK\n")
+    0
+}
+
+fn sin_approx_or_x(i: i64) -> f64 with Div {
+    ((i % 11) as f64 - 5.0) * 0.2
+}

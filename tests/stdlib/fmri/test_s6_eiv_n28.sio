@@ -1,0 +1,217 @@
+//@ run-pass
+//@ expect-stdout: S6_EIV_N28_OK
+// ADR-036 Station S6 + N-28 verification:
+// (a) Reliability lambda_x = 0.6 synthetic check: naive ~ 0.6*beta, disattenuated ~ beta,
+//     quadratic SIMEX expected under-correction, emits S6_DATA200 for CmdStan Bayesian EIV oracle.
+// (b) N-28 9-cell dependent-error mechanism (rho_e in {0.2, 0.4, 0.6} x lambda in {0.5, 0.65, 0.8}):
+//     spurious r ~ rho_e * sqrt((1-lambda_x)*(1-lambda_y)), independent EIV refuses shared lineage,
+//     hypothetical unguarded independent amplification ~ 1/lambda_x, K-1 dependent EIV removes spurious slope.
+
+use math::pure::{abs, cos, ln, pi, sqrt}
+use collections::numeric_buffer::{
+    numeric_buffer_new, numeric_buffer_set, numeric_buffer_close
+}
+use fmri::errors_in_variables::{
+    SourceLineage, EivVariable, EivResult,
+    lineage_single, lineage_add, lineage_overlaps,
+    eiv_var_new, eiv_disattenuate_independent, eiv_simex_independent, eiv_dependent_km1
+}
+
+fn print_digits_12(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 12 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn rng_next(state: &!u64) -> u64 with Mut {
+    var x = *state
+    if x == (0 as u64) { x = 0x9e3779b97f4a7c15 as u64 }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+fn rng_u01(state: &!u64) -> f64 with Mut {
+    let r = rng_next(state) >> 11
+    var u = (r as f64) * (1.0 / 9007199254740992.0)
+    if u < 1.0e-12 { u = 1.0e-12 }
+    if u > 1.0 - 1.0e-12 { u = 1.0 - 1.0e-12 }
+    u
+}
+
+fn rng_normal(state: &!u64) -> f64 with Mut, Div, Panic {
+    let u1 = rng_u01(state)
+    let u2 = rng_u01(state)
+    sqrt(0.0 - 2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+}
+
+fn main() -> i32 with Alloc, Mut, Div, Panic, IO {
+    // ------------------------------------------------------------------------
+    // (a) Reliability lambda = 0.6 synthetic EIV check (n = 200, true beta = 2.0)
+    // ------------------------------------------------------------------------
+    let n: i64 = 200
+    let beta_true = 2.0
+    let lambda_x = 0.6
+    let sigma_x = 1.0
+    let sigma_u = sqrt(sigma_x * sigma_x * (1.0 - lambda_x) / lambda_x) // Var(X_obs) = 1/0.6, lam=0.6
+    let sigma_y = 0.6
+
+    var x_obs: [f64; 256] = [0.0; 256]
+    var y_obs: [f64; 256] = [0.0; 256]
+    var rng: u64 = 0x2026121000000006 as u64
+    var i: i64 = 0
+    while i < n {
+        let xt = sigma_x * rng_normal(&!rng)
+        let xo = xt + sigma_u * rng_normal(&!rng)
+        let yo = 1.0 + beta_true * xt + sigma_y * rng_normal(&!rng)
+        x_obs[i as usize] = xo
+        y_obs[i as usize] = yo
+        print("S6_DATA200 "); print(i); print(" ")
+        print_digits_12(xo); print(" "); print_digits_12(yo); print("\n")
+        i = i + 1
+    }
+
+    let lin_x = lineage_single(101, 1)
+    let lin_y = lineage_single(202, 2)
+    if lineage_overlaps(&lin_x, &lin_y) { return 1 }
+
+    let ev_x = eiv_var_new(&x_obs, n, lambda_x, 0.0, sigma_u * sigma_u, lin_x)
+    let ev_y = eiv_var_new(&y_obs, n, 1.0, 0.0, 0.0, lin_y)
+
+    let disatt = eiv_disattenuate_independent(&ev_x, &ev_y)
+    let simex = eiv_simex_independent(&ev_x, &ev_y, 200, 99887766 as u64)
+    if !disatt.valid || !simex.valid { return 2 }
+
+    print("S6_SIGMA_U="); print_digits_12(sigma_u); print("\n")
+    print("S6_NAIVE_SLOPE="); print_digits_12(disatt.naive_slope); print("\n")
+    print("S6_DISATT_SLOPE="); print_digits_12(disatt.corrected_slope); print("\n")
+    print("S6_DISATT_SE="); print_digits_12(disatt.corrected_se); print("\n")
+    print("S6_SIMEX_SLOPE="); print_digits_12(simex.corrected_slope); print("\n")
+    print("S6_SIMEX_G0="); print_digits_12(simex.simex_gamma0); print("\n")
+    print("S6_SIMEX_G1="); print_digits_12(simex.simex_gamma1); print("\n")
+    print("S6_SIMEX_G2="); print_digits_12(simex.simex_gamma2); print("\n")
+
+    // ------------------------------------------------------------------------
+    // (b) N-28 9-cell dependent-error mechanism: rho_e in {0.2,0.4,0.6} x lam in {0.5,0.65,0.8}
+    // ------------------------------------------------------------------------
+    let rhos: [f64; 3] = [0.2, 0.4, 0.6]
+    let lams: [f64; 3] = [0.5, 0.65, 0.8]
+    let n_n28: i64 = 2000
+    let k_rep: i64 = 8
+    let max_b = n_n28 * k_rep * 8 * 2
+    var x_rep = numeric_buffer_new(n_n28 * k_rep, max_b)
+    var y_rep = numeric_buffer_new(n_n28 * k_rep, max_b)
+
+    var n28_rc: i32 = 0
+    if disatt.naive_slope < 0.9 || disatt.naive_slope > 1.5 { n28_rc = 3 }
+    else if simex.corrected_slope <= disatt.naive_slope || simex.corrected_slope >= disatt.corrected_slope + 0.05 { n28_rc = 4 }
+
+    var ri: i64 = 0
+    while ri < 3 && n28_rc == 0 {
+        let rho_e = rhos[ri as usize]
+        var li: i64 = 0
+        while li < 3 && n28_rc == 0 {
+            let lam = lams[li as usize]
+            // Replicate-level error variance s_e^2 such that reliability of mean of K replicates is `lam`:
+            // Var(mean_e) = s_e^2 / K = Var(X_true) * (1 - lam) / lam => s_e = sqrt(K * (1 - lam) / lam)
+            let s_e = sqrt((k_rep as f64) * (1.0 - lam) / lam)
+            let orth = sqrt(1.0 - rho_e * rho_e)
+            var x_means: [f64; 256] = [0.0; 256]
+            var y_means: [f64; 256] = [0.0; 256]
+
+            i = 0
+            while i < n_n28 {
+                let xt = rng_normal(&!rng)
+                let yt = rng_normal(&!rng) // beta_true == 0 (independent true signals!)
+                var sx = 0.0
+                var sy = 0.0
+                var k: i64 = 0
+                while k < k_rep {
+                    let z1 = rng_normal(&!rng)
+                    let z2 = rng_normal(&!rng)
+                    let ex = s_e * z1
+                    let ey = s_e * (rho_e * z1 + orth * z2)
+                    let xik = xt + ex
+                    let yik = yt + ey
+                    numeric_buffer_set(&!x_rep, i * k_rep + k, xik)
+                    numeric_buffer_set(&!y_rep, i * k_rep + k, yik)
+                    sx = sx + xik
+                    sy = sy + yik
+                    k = k + 1
+                }
+                if i < 200 {
+                    x_means[i as usize] = sx / (k_rep as f64)
+                    y_means[i as usize] = sy / (k_rep as f64)
+                }
+                i = i + 1
+            }
+
+            // Shared lineage MUST trigger refusal in S6 independent estimators!
+            var lin_shared_a = lineage_single(777, 1)
+            lineage_add(&!lin_shared_a, 888)
+            let lin_shared_b = lineage_single(777, 1)
+            let ev_xa = eiv_var_new(&x_means, 200, lam, 0.0, 0.0, lin_shared_a)
+            let ev_yb = eiv_var_new(&y_means, 200, lam, 0.0, 0.0, lin_shared_b)
+            let refused_dis = eiv_disattenuate_independent(&ev_xa, &ev_yb)
+            let refused_sim = eiv_simex_independent(&ev_xa, &ev_yb, 50, 12345 as u64)
+            if refused_dis.valid || refused_dis.refusal_code != 1 { n28_rc = 5; break }
+            if refused_sim.valid || refused_sim.refusal_code != 1 { n28_rc = 6; break }
+
+            // Hypothetical unguarded (disjoint tag) to verify 1/lambda amplification mechanism
+            let ev_x_unguarded = eiv_var_new(&x_means, 200, lam, 0.0, 0.0, lineage_single(9001, 1))
+            let ev_y_unguarded = eiv_var_new(&y_means, 200, lam, 0.0, 0.0, lineage_single(9002, 2))
+            let unguarded = eiv_disattenuate_independent(&ev_x_unguarded, &ev_y_unguarded)
+            if !unguarded.valid { n28_rc = 7; break }
+
+            // Dependent-error correction with K - 1 divisor over full n_n28 subjects
+            let dep = eiv_dependent_km1(&x_rep, &y_rep, n_n28, k_rep)
+            if !dep.valid { n28_rc = 8; break }
+
+            let amp = unguarded.corrected_slope / unguarded.naive_slope
+            let theo_r = rho_e * (1.0 - lam) // sqrt((1-lam)*(1-lam)) = 1 - lam
+
+            print("N28_CELL rho="); print_digits_12(rho_e)
+            print(" lam="); print_digits_12(lam)
+            print(" r_obs="); print_digits_12(dep.naive_r)
+            print(" r_theo="); print_digits_12(theo_r)
+            print(" naive_b="); print_digits_12(dep.naive_slope)
+            print(" indep_b="); print_digits_12(unguarded.corrected_slope)
+            print(" amp="); print_digits_12(amp)
+            print(" dep_km1_b="); print_digits_12(dep.corrected_slope)
+            print(" refused=1\n")
+
+            if abs(amp - (1.0 / lam)) > 1.0e-9 { n28_rc = 9; break }
+            if abs(dep.naive_r - theo_r) > 0.06 { n28_rc = 10; break }
+            if abs(dep.corrected_slope) >= abs(dep.naive_slope) && abs(dep.naive_slope) > 0.05 { n28_rc = 11; break }
+            if abs(dep.corrected_slope) > 0.08 { n28_rc = 12; break }
+
+            li = li + 1
+        }
+        ri = ri + 1
+    }
+
+    numeric_buffer_close(x_rep)
+    numeric_buffer_close(y_rep)
+    if n28_rc != 0 { return n28_rc }
+    print("S6_EIV_N28_OK\n")
+    0
+}

@@ -1,0 +1,251 @@
+//@ run-pass
+//@ expect-stdout: S4_HRF_XDF_E2E_OK
+// ADR-036 Station S4 verification:
+// - spm_hrf [6, 16, 1, 1, 6, 0, 32] (peak in [4.5, 5.5] s at dt=0.1 s, sum == 1.0)
+// - compute_boxcar_hrf_weights_into (microtime = 16, causal conv, rectified max(0, w))
+// - conn_weighted_fc (r_w, beta_w, z_w, Bartlett & Afyouni et al. 2019 xDF n_eff)
+// - 1,000-replicate AR(1) rho=0.5, n=180 calibration (ADR-036 line 77)
+
+use math::pure::{abs, cos, ln, pi, sin, sqrt}
+use fmri::hrf_weighted_fc::{
+    spm_hrf_canonical_params, spm_hrf_into, spm_hrf_peak_time_sec,
+    compute_boxcar_hrf_weights_into, conn_weighted_fc,
+    bartlett_neff, xdf_neff, s4_fisher_z
+}
+
+fn print_digits_16(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 16 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn xorshift64_next(state: &!i64) -> i64 with Mut {
+    var x = *state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+fn rng_uniform01(state: &!i64) -> f64 with Mut {
+    let raw = xorshift64_next(state)
+    let masked = raw & 9007199254740991 // 2^53 - 1
+    var u = ((masked as f64) + 0.5) / 9007199254740992.0
+    if u < 1.0e-15 { u = 1.0e-15 }
+    if u > 1.0 - 1.0e-15 { u = 1.0 - 1.0e-15 }
+    u
+}
+
+fn rng_normal(state: &!i64) -> f64 with Mut, Div, Panic {
+    let u1 = rng_uniform01(state)
+    let u2 = rng_uniform01(state)
+    sqrt(0.0 - 2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+}
+
+fn main() -> i32 with Mut, Div, Panic, IO {
+    let params = spm_hrf_canonical_params()
+
+    // 1. spm_hrf at dt = 0.1 s: sum == 1.0, peak in [4.5, 5.5] s
+    var hrf_01: [f64; 512] = [0.0; 512]
+    let n_01 = spm_hrf_into(0.1, params, &!hrf_01)
+    if n_01 != 321 { return 1 }
+    var sum_01 = 0.0
+    var k: i64 = 0
+    while k < n_01 {
+        sum_01 = sum_01 + hrf_01[k as usize]
+        k = k + 1
+    }
+    if abs(sum_01 - 1.0) > 1.0e-12 { return 2 }
+    let peak_t = spm_hrf_peak_time_sec(0.1, params)
+    if peak_t < 4.5 || peak_t > 5.5 { return 3 }
+
+    // 2. spm_hrf at dt = TR / 16 = 2.0 / 16.0 = 0.125 s
+    var hrf_125: [f64; 512] = [0.0; 512]
+    let n_125 = spm_hrf_into(0.125, params, &!hrf_125)
+    if n_125 != 257 { return 4 }
+
+    // 3. Task weights for 146 TRs, TR=2.0, microtime=16, 12 incongruent trials
+    var onsets: [f64; 128] = [0.0; 128]
+    var durs: [f64; 128] = [0.0; 128]
+    var ev: i64 = 0
+    while ev < 12 {
+        onsets[ev as usize] = 4.0 + (ev as f64) * 24.0
+        durs[ev as usize] = 2.0
+        ev = ev + 1
+    }
+    var weights: [f64; 512] = [0.0; 512]
+    let n_tr = compute_boxcar_hrf_weights_into(146, 2.0, 16, &onsets, &durs, 12, params, &!weights)
+    if n_tr != 146 { return 5 }
+
+    // 4. CONN weighted FC on oscillatory BOLD-scale signals
+    var x_sig: [f64; 512] = [0.0; 512]
+    var y_sig: [f64; 512] = [0.0; 512]
+    var t: i64 = 0
+    while t < 146 {
+        let tf = t as f64
+        x_sig[t as usize] = 1000.0 + 2.5 * sin(0.21 * tf) + 0.8 * cos(0.37 * tf)
+        y_sig[t as usize] = 2500.0 + 1.9 * sin(0.21 * tf) - 0.6 * cos(0.53 * tf) + 0.4 * weights[t as usize] * 10.0
+        t = t + 1
+    }
+    let fc = conn_weighted_fc(&x_sig, &y_sig, &weights, 146)
+    if !fc.valid { return 6 }
+
+    // 5. Direct Bartlett & xDF on deterministic n=180 correlated AR(1)-like pair
+    var ax: [f64; 512] = [0.0; 512]
+    var ay: [f64; 512] = [0.0; 512]
+    var seed_d: i64 = 123456789
+    let rho_d = 0.5
+    let innov_scale = sqrt(1.0 - rho_d * rho_d)
+    ax[0] = rng_normal(&!seed_d)
+    ay[0] = 0.5 * ax[0] + sqrt(0.75) * rng_normal(&!seed_d)
+    t = 1
+    while t < 180 {
+        let ex = innov_scale * rng_normal(&!seed_d)
+        let ez = innov_scale * rng_normal(&!seed_d)
+        let ey = 0.5 * ex + sqrt(0.75) * ez
+        ax[t as usize] = rho_d * ax[(t - 1) as usize] + ex
+        ay[t as usize] = rho_d * ay[(t - 1) as usize] + ey
+        t = t + 1
+    }
+    let direct_neff_b = bartlett_neff(&ax, &ay, 180, 0)
+    let direct_neff_x = xdf_neff(&ax, &ay, 180, 0)
+
+    // Emit twin-comparable deterministic outputs
+    print("S4_HRF_01_PEAK_SEC="); print_digits_16(peak_t); print("\n")
+    print("S4_HRF_01_SUM="); print_digits_16(sum_01); print("\n")
+    k = 0
+    while k < n_125 {
+        print("S4_HRF_125 "); print(k); print(" "); print_digits_16(hrf_125[k as usize]); print("\n")
+        k = k + 1
+    }
+    t = 0
+    while t < n_tr {
+        print("S4_WEIGHT "); print(t); print(" "); print_digits_16(weights[t as usize]); print("\n")
+        t = t + 1
+    }
+    print("S4_CONN_RW="); print_digits_16(fc.r_w); print("\n")
+    print("S4_CONN_BETA_W="); print_digits_16(fc.beta_w); print("\n")
+    print("S4_CONN_ZW="); print_digits_16(fc.z_w); print("\n")
+    print("S4_CONN_NEFF_B="); print_digits_16(fc.n_eff_bartlett); print("\n")
+    print("S4_CONN_NEFF_X="); print_digits_16(fc.n_eff_xdf); print("\n")
+    print("S4_CONN_SE_B="); print_digits_16(fc.se_bartlett); print("\n")
+    print("S4_CONN_SE_X="); print_digits_16(fc.se_xdf); print("\n")
+    print("S4_CONN_SE_NAIVE="); print_digits_16(fc.se_naive); print("\n")
+    print("S4_DIRECT_NEFF_B="); print_digits_16(direct_neff_b); print("\n")
+    print("S4_DIRECT_NEFF_X="); print_digits_16(direct_neff_x); print("\n")
+
+    // 6. ADR-036 line 77 calibration: 1,000 replicates of two independent AR(1) (rho=0.5, n=180)
+    var seed_mc: i64 = 20261210
+    let n_mc: i64 = 180
+    let r_reps: i64 = 1000
+    var z_vals: [f64; 1000] = [0.0; 1000]
+    var sum_z = 0.0
+    var sum_nb = 0.0
+    var sum_nx = 0.0
+    var sum_sdb = 0.0
+    var sum_sdx = 0.0
+
+    var rep: i64 = 0
+    var sx_buf: [f64; 512] = [0.0; 512]
+    var sy_buf: [f64; 512] = [0.0; 512]
+    while rep < r_reps {
+        sx_buf[0] = rng_normal(&!seed_mc)
+        sy_buf[0] = rng_normal(&!seed_mc)
+        t = 1
+        while t < n_mc {
+            sx_buf[t as usize] = 0.5 * sx_buf[(t - 1) as usize] + innov_scale * rng_normal(&!seed_mc)
+            sy_buf[t as usize] = 0.5 * sy_buf[(t - 1) as usize] + innov_scale * rng_normal(&!seed_mc)
+            t = t + 1
+        }
+        // Two-pass Pearson r
+        var mx = 0.0
+        var my = 0.0
+        t = 0
+        while t < n_mc {
+            mx = mx + sx_buf[t as usize]
+            my = my + sy_buf[t as usize]
+            t = t + 1
+        }
+        mx = mx / (n_mc as f64)
+        my = my / (n_mc as f64)
+        var sxx = 0.0
+        var syy = 0.0
+        var sxy = 0.0
+        t = 0
+        while t < n_mc {
+            let dx = sx_buf[t as usize] - mx
+            let dy = sy_buf[t as usize] - my
+            sxx = sxx + dx * dx
+            syy = syy + dy * dy
+            sxy = sxy + dx * dy
+            t = t + 1
+        }
+        let r_rep = sxy / (sqrt(sxx) * sqrt(syy))
+        let z_rep = s4_fisher_z(r_rep)
+        z_vals[rep as usize] = z_rep
+        sum_z = sum_z + z_rep
+
+        let nb = bartlett_neff(&sx_buf, &sy_buf, n_mc, 0)
+        let nx = xdf_neff(&sx_buf, &sy_buf, n_mc, 0)
+        sum_nb = sum_nb + nb
+        sum_nx = sum_nx + nx
+        sum_sdb = sum_sdb + (1.0 / sqrt(nb - 3.0))
+        sum_sdx = sum_sdx + (1.0 / sqrt(nx - 3.0))
+        rep = rep + 1
+    }
+
+    let mean_z = sum_z / (r_reps as f64)
+    var var_z = 0.0
+    rep = 0
+    while rep < r_reps {
+        let dz = z_vals[rep as usize] - mean_z
+        var_z = var_z + dz * dz
+        rep = rep + 1
+    }
+    let emp_sd = sqrt(var_z / ((r_reps - 1) as f64))
+    let mean_nb = sum_nb / (r_reps as f64)
+    let mean_nx = sum_nx / (r_reps as f64)
+    let pred_sd_b = sum_sdb / (r_reps as f64)
+    let pred_sd_x = sum_sdx / (r_reps as f64)
+    let naive_sd = 1.0 / sqrt((n_mc - 3) as f64)
+    let rel_err_b = abs(pred_sd_b - emp_sd) / emp_sd
+    let rel_err_x = abs(pred_sd_x - emp_sd) / emp_sd
+    let underest = emp_sd / naive_sd
+
+    print("S4_CAL_NEFF_B="); print_digits_16(mean_nb); print("\n")
+    print("S4_CAL_NEFF_X="); print_digits_16(mean_nx); print("\n")
+    print("S4_CAL_EMP_SD="); print_digits_16(emp_sd); print("\n")
+    print("S4_CAL_PRED_SD_B="); print_digits_16(pred_sd_b); print("\n")
+    print("S4_CAL_PRED_SD_X="); print_digits_16(pred_sd_x); print("\n")
+    print("S4_CAL_NAIVE_SD="); print_digits_16(naive_sd); print("\n")
+    print("S4_CAL_REL_ERR_B="); print_digits_16(rel_err_b); print("\n")
+    print("S4_CAL_REL_ERR_X="); print_digits_16(rel_err_x); print("\n")
+    print("S4_CAL_NAIVE_UNDEREST="); print_digits_16(underest); print("\n")
+
+    // Check ADR-036 line 77 acceptance bounds
+    if mean_nb < 95.0 || mean_nb > 125.0 { return 7 }
+    if rel_err_b >= 0.05 { return 8 }
+    if rel_err_x >= 0.05 { return 9 }
+    if underest < 1.20 || underest > 1.40 { return 10 }
+
+    print("S4_HRF_XDF_E2E_OK\n")
+    0
+}

@@ -1,0 +1,299 @@
+// fmri::dcm_peb_import — SPM12 DCM & PEB CSV Importer with S-L1 Refusal & DynamicCovarianceMatrix (ADR-036 S8)
+//
+// CSV schema:
+//   Pname,Ep,F,Cp_0,Cp_1,...,Cp_{n-1}
+//   (n rows, one per DCM/PEB parameter; F is variational free energy)
+//
+// Implements:
+// - SHA-256 provenance verification via fmri::tabular_ingest
+// - Fixed-cap import into epistemic::covariance::CovarianceMatrix (n <= 24):
+//   * n = 16 B-parameter subset round-trips cleanly
+//   * n > 24 (e.g. full PEB n = 30) triggers S-L1 loud refusal via cov_new(n as i32)
+// - Uncapped DynamicCovarianceMatrix backed by collections::numeric_buffer::NumericBuffer
+//   for full PEB second-level models (n > 24) with Cholesky positive-definiteness check.
+//
+// References:
+// - Zeidman et al. (2019), NeuroImage 200:12-25 (PEB)
+// - ADR-036 §4 (Station S8 & S-L1)
+
+use math::pure::{abs, sqrt, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_status, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close,
+    numeric_matrix, numeric_matrix_at, numeric_matrix_set
+}
+use data::csv_reader::{
+    CsvReader, CsvRange, csv_open, csv_cols, csv_next_row, csv_col, csv_field_range, csv_byte
+}
+use epistemic::covariance::{CovarianceMatrix, cov_new, cov_set, cov_get}
+use fmri::tabular_ingest::{TabularProvenance, parse_f64_exact, sha256_string_hex}
+
+// ============================================================================
+// DYNAMIC COVARIANCE MATRIX (NumericBuffer-backed, n x n, no 24-var cap)
+// ============================================================================
+
+pub linear struct DynamicCovarianceMatrix {
+    data: NumericBuffer,
+    pub layout: NumericMatrix,
+    pub n: i64,
+}
+
+pub fn dyn_cov_new(n: i64) -> DynamicCovarianceMatrix with Alloc, Mut, Div, Panic {
+    if n < 1 {
+        panic("dyn_cov_new: dimension n must be >= 1")
+    }
+    let max_b = n * n * 8 + 64
+    var buf = numeric_buffer_new(n * n, max_b)
+    if numeric_buffer_status(&buf) != 0 {
+        panic("dyn_cov_new: allocation failed")
+    }
+    let mat = numeric_matrix(n * n, n, n, n, 1, 0)
+    DynamicCovarianceMatrix { data: buf, layout: mat, n: n }
+}
+
+pub fn dyn_cov_close(c: DynamicCovarianceMatrix) with Alloc {
+    let DynamicCovarianceMatrix { data, layout, n } = c
+    numeric_buffer_close(data)
+}
+
+pub fn dyn_cov_set(c: &!DynamicCovarianceMatrix, i: i64, j: i64, val: f64) with Mut, Panic {
+    if i < 0 || j < 0 || i >= c.n || j >= c.n { return }
+    let _r1 = numeric_matrix_set(&!c.data, &c.layout, i, j, val)
+    let _r2 = numeric_matrix_set(&!c.data, &c.layout, j, i, val)
+}
+
+pub fn dyn_cov_get(c: &DynamicCovarianceMatrix, i: i64, j: i64) -> f64 with Panic {
+    if i < 0 || j < 0 || i >= c.n || j >= c.n { return 0.0 }
+    numeric_matrix_at(&c.data, &c.layout, i, j)
+}
+
+pub fn dyn_cov_get_std(c: &DynamicCovarianceMatrix, i: i64) -> f64 with Mut, Div, Panic {
+    let v = dyn_cov_get(c, i, i)
+    if v <= 0.0 { 0.0 } else { sqrt(v) }
+}
+
+pub fn dyn_cov_is_positive_definite(c: &DynamicCovarianceMatrix) -> bool with Alloc, Mut, Div, Panic {
+    let n = c.n
+    if n < 1 { return false }
+    var chol = numeric_buffer_new(n * n, n * n * 8 + 64)
+    var ok = numeric_buffer_status(&chol) == 0
+    var j: i64 = 0
+    while ok && j < n {
+        var diag_sum = 0.0
+        var k: i64 = 0
+        while k < j {
+            let ljk = numeric_buffer_at(&chol, j * n + k)
+            diag_sum = diag_sum + ljk * ljk
+            k = k + 1
+        }
+        let rem = dyn_cov_get(c, j, j) - diag_sum
+        if rem <= 0.0 || !is_finite(rem) {
+            ok = false
+            break
+        }
+        let ljj = sqrt(rem)
+        numeric_buffer_set(&!chol, j * n + j, ljj)
+        var i = j + 1
+        while i < n {
+            var off_sum = 0.0
+            k = 0
+            while k < j {
+                off_sum = off_sum + numeric_buffer_at(&chol, i * n + k) * numeric_buffer_at(&chol, j * n + k)
+                k = k + 1
+            }
+            numeric_buffer_set(&!chol, i * n + j, (dyn_cov_get(c, i, j) - off_sum) / ljj)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    numeric_buffer_close(chol)
+    ok
+}
+
+// ============================================================================
+// DCM / PEB CSV IMPORTERS (FIXED S-L1 & DYNAMIC)
+// ============================================================================
+
+pub struct DcmPebFixedResult {
+    pub status: i64,
+    pub n: i64,
+    pub free_energy: f64,
+    pub ep: [f64; 24],
+    pub cp: CovarianceMatrix,
+    pub provenance: TabularProvenance,
+}
+
+pub linear struct DcmPebDynamicResult {
+    pub status: i64,
+    pub n: i64,
+    pub free_energy: f64,
+    ep: NumericBuffer,
+    cp: DynamicCovarianceMatrix,
+    pub provenance: TabularProvenance,
+}
+
+pub fn dcm_peb_dynamic_close(r: DcmPebDynamicResult) with Alloc {
+    let DcmPebDynamicResult { status, n, free_energy, ep, cp, provenance } = r
+    numeric_buffer_close(ep)
+    dyn_cov_close(cp)
+}
+
+pub fn dcm_peb_dynamic_ep_at(r: &DcmPebDynamicResult, idx: i64) -> f64 with Panic {
+    numeric_buffer_at(&r.ep, idx)
+}
+
+pub fn dcm_peb_dynamic_cp_at(r: &DcmPebDynamicResult, i: i64, j: i64) -> f64 with Panic {
+    dyn_cov_get(&r.cp, i, j)
+}
+
+pub fn dcm_peb_dynamic_is_pd(r: &DcmPebDynamicResult) -> bool with Alloc, Mut, Div, Panic {
+    dyn_cov_is_positive_definite(&r.cp)
+}
+pub fn dcm_peb_dynamic_status(r: &DcmPebDynamicResult) -> i64 { r.status }
+pub fn dcm_peb_dynamic_n(r: &DcmPebDynamicResult) -> i64 { r.n }
+pub fn dcm_peb_dynamic_free_energy(r: &DcmPebDynamicResult) -> f64 { r.free_energy }
+pub fn dcm_peb_dynamic_sha256(r: &DcmPebDynamicResult) -> string { r.provenance.sha256_hex }
+
+fn count_csv_data_rows(txt: string) -> i64 with Mut, Div, Panic {
+    var r = csv_open(txt)
+    var n: i64 = 0
+    while csv_next_row(&!r) { n = n + 1 }
+    n
+}
+
+// Import into fixed CovarianceMatrix (n <= 24). Calls cov_new(n as i32) so n > 24
+// triggers S-L1 loud panic refusal instead of silent clamping.
+pub fn dcm_peb_import_fixed(
+    path: string,
+    tool_name: string,
+    tool_version: string
+) -> DcmPebFixedResult with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let sha = sha256_string_hex(txt)
+    let total_b = str_len(txt)
+    let n = count_csv_data_rows(txt)
+
+    // S-L1 loud refusal: cov_new(n) panics whenever n < 1 or n > 24
+    var cp = cov_new(n as i32)
+    var ep: [f64; 24] = [0.0; 24]
+    var f_val = 0.0
+
+    var r = csv_open(txt)
+    let ncols = csv_cols(&r)
+    let c_ep = csv_col(&r, "Ep")
+    let c_f = csv_col(&r, "F")
+    var status: i64 = 0
+    if c_ep < 0 || c_f < 0 || ncols < 3 + n {
+        status = 1
+    }
+
+    var row: i64 = 0
+    while status == 0 && csv_next_row(&!r) && row < n {
+        let ep_rng = csv_field_range(&r, c_ep)
+        let f_rng = csv_field_range(&r, c_f)
+        if ep_rng.len <= 0 || f_rng.len <= 0 { status = 2; break }
+        ep[row as usize] = parse_f64_exact(txt, ep_rng.start, ep_rng.start + ep_rng.len)
+        if row == 0 {
+            f_val = parse_f64_exact(txt, f_rng.start, f_rng.start + f_rng.len)
+        }
+        var col: i64 = 0
+        while col < n {
+            let crng = csv_field_range(&r, 3 + col)
+            if crng.len <= 0 { status = 2; break }
+            let val = parse_f64_exact(txt, crng.start, crng.start + crng.len)
+            if col >= row {
+                cov_set(&!cp, row as i32, col as i32, val)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+
+    let prov = TabularProvenance {
+        status: status,
+        source_path: path,
+        tool_name: tool_name,
+        tool_version: tool_version,
+        sha256_hex: sha,
+        n_rows: n,
+        n_cols: ncols,
+        total_bytes: total_b,
+        peak_buffer_bytes: 300 * 8,
+    }
+    DcmPebFixedResult {
+        status: status,
+        n: n,
+        free_energy: f_val,
+        ep: ep,
+        cp: cp,
+        provenance: prov,
+    }
+}
+
+// Import into DynamicCovarianceMatrix (NumericBuffer-backed n x n, uncapped n).
+pub fn dcm_peb_import_dynamic(
+    path: string,
+    tool_name: string,
+    tool_version: string
+) -> DcmPebDynamicResult with IO, Alloc, Mut, Div, Panic {
+    let txt = read_file(path)
+    let sha = sha256_string_hex(txt)
+    let total_b = str_len(txt)
+    let n = count_csv_data_rows(txt)
+
+    var ep_buf = numeric_buffer_new(if n > 0 { n } else { 1 }, if n > 0 { n * 8 + 64 } else { 64 })
+    var cp = dyn_cov_new(if n > 0 { n } else { 1 })
+    var f_val = 0.0
+
+    var r = csv_open(txt)
+    let ncols = csv_cols(&r)
+    let c_ep = csv_col(&r, "Ep")
+    let c_f = csv_col(&r, "F")
+    var status: i64 = 0
+    if n < 1 || c_ep < 0 || c_f < 0 || ncols < 3 + n {
+        status = 1
+    }
+
+    var row: i64 = 0
+    while status == 0 && csv_next_row(&!r) && row < n {
+        let ep_rng = csv_field_range(&r, c_ep)
+        let f_rng = csv_field_range(&r, c_f)
+        if ep_rng.len <= 0 || f_rng.len <= 0 { status = 2; break }
+        numeric_buffer_set(&!ep_buf, row, parse_f64_exact(txt, ep_rng.start, ep_rng.start + ep_rng.len))
+        if row == 0 {
+            f_val = parse_f64_exact(txt, f_rng.start, f_rng.start + f_rng.len)
+        }
+        var col: i64 = 0
+        while col < n {
+            let crng = csv_field_range(&r, 3 + col)
+            if crng.len <= 0 { status = 2; break }
+            let val = parse_f64_exact(txt, crng.start, crng.start + crng.len)
+            if col >= row {
+                dyn_cov_set(&!cp, row, col, val)
+            }
+            col = col + 1
+        }
+        row = row + 1
+    }
+
+    let prov = TabularProvenance {
+        status: status,
+        source_path: path,
+        tool_name: tool_name,
+        tool_version: tool_version,
+        sha256_hex: sha,
+        n_rows: n,
+        n_cols: ncols,
+        total_bytes: total_b,
+        peak_buffer_bytes: n * n * 8 + n * 8,
+    }
+    DcmPebDynamicResult {
+        status: status,
+        n: n,
+        free_energy: f_val,
+        ep: ep_buf,
+        cp: cp,
+        provenance: prov,
+    }
+}

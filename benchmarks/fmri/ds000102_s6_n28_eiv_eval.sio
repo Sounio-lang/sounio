@@ -1,0 +1,355 @@
+// ADR-036 Stations S6 + S7 + N-28 Evaluation on OpenNeuro ds000102 (N = 26 subjects, 52 runs)
+//
+// Integrates:
+// - S1: SPM12 DCT-II high-pass (N=146, TR=2.0, T_0=128.0 -> K=5)
+// - S3: Run-1 and Run-2 human ex-Gaussian tau_hat (ms) + cross-run reliability ICC(2,1)
+// - S4: spm_hrf incongruent task weights, CONN Insula-Parietal r_w / z_w + xDF n_eff / SE
+// - S6 + N-28 SourceLineage contract:
+//   * Same-run (tau_run1, fc_run1) & (tau_run2, fc_run2) share events.tsv source lineage -> REFUSED
+//   * Cross-run (tau_run1, fc_run2) & (tau_run2, fc_run1) have disjoint lineage -> SUCCEED
+// - S7: Run-1 vs Run-2 replication compatibility (standardized diff, Cochran Q, I^2, BF_r0, TOST)
+
+use math::pure::{abs, ln, sqrt}
+use fmri::connectivity::{dct_highpass_k, dct_highpass_filter_into}
+use fmri::rt_exgaussian::{rt_sec_to_ms, fit_rt_exgaussian_full, icc_2_1}
+use fmri::hrf_weighted_fc::{spm_hrf_canonical_params, compute_boxcar_hrf_weights_into, conn_weighted_fc}
+use fmri::errors_in_variables::{
+    lineage_single, eiv_var_new, eiv_disattenuate_independent, eiv_simex_independent
+}
+use fmri::replication::{
+    standardized_diff, cochran_q_i2, replication_bf_r0_normal, replication_bf_r0_corr, tost_equivalence
+}
+
+fn print_f64_6(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 { print("-"); x = 0.0 - x }
+    if x >= 1.0e12 {
+        var exp10: i64 = 0
+        while x >= 10.0 { x = x / 10.0; exp10 = exp10 + 1 }
+        let scaled = (x * 1000000.0 + 0.5) as i64
+        let ip = scaled / 1000000
+        let fp = scaled % 1000000
+        print(ip); print(".")
+        var div: i64 = 100000
+        while div >= 1 { print((fp / div) % 10); div = div / 10 }
+        print("e+"); print(exp10)
+        return ()
+    }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    let fp = scaled % 1000000
+    print(ip); print(".")
+    var div: i64 = 100000
+    while div >= 1 {
+        print((fp / div) % 10)
+        div = div / 10
+    }
+}
+
+fn span_eq(s: string, start: i64, stop: i64, target: string) -> bool with Mut, Div {
+    let tlen = str_len(target) as i64
+    if stop - start != tlen { return false }
+    var i: i64 = 0
+    while i < tlen {
+        if (str_char_at(s, start + i) as i64) != (str_char_at(target, i) as i64) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_f64_span(s: string, start: i64, stop: i64) -> f64 with Mut, Div {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 { neg = true; i = i + 1 }
+        else if c0 == 43 { i = i + 1 }
+    }
+    var ip = 0.0
+    var fp = 0.0
+    var div = 1.0
+    var dot = false
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 { dot = true }
+        else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if dot { div = div * 10.0; fp = fp + d / div }
+            else { ip = ip * 10.0 + d }
+        }
+        i = i + 1
+    }
+    let val = ip + fp
+    if neg { 0.0 - val } else { val }
+}
+
+fn sub_id_str(sub_num: i64) -> string with Mut, Div {
+    let digits = "0123456789"
+    let t = sub_num / 10
+    let o = sub_num % 10
+    str_concat("sub-", str_concat(str_slice(digits, t, t + 1), str_slice(digits, o, o + 1)))
+}
+
+fn events_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let sub_s = sub_id_str(sub_num)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_events.tsv")))
+    str_concat(root, str_concat("/", str_concat(sub_s, str_concat("/func/", fname))))
+}
+
+fn roi_tsv_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let sub_s = sub_id_str(sub_num)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_roi_nuisance.tsv")))
+    str_concat(root, str_concat("/roi_timeseries_s4/", fname))
+}
+
+struct EventsData {
+    n_trials: i64,
+    n_inc: i64,
+}
+
+fn load_events_run(
+    path: string,
+    rt_ms_out: &![f64; 512],
+    corr_out: &![i64; 512],
+    inc_ons: &![f64; 128],
+    inc_dur: &![f64; 128]
+) -> EventsData with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 { panic("load_events_run: unreadable events.tsv") }
+    var n_trials: i64 = 0
+    var n_inc: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 { line_end = line_end + 1 }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 { clean_end = clean_end - 1 }
+        if clean_end > pos {
+            if line_idx > 0 && n_trials < 512 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                var ons = 0.0; var dur = 2.0; var rt_sec = 0.0
+                var is_corr: i64 = 0; var is_incong: i64 = 0
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    let is_tab = if !at_end { (str_char_at(txt, i) as i64) == 9 } else { false }
+                    if at_end || is_tab {
+                        if col_idx == 0 { ons = parse_f64_span(txt, f_start, i) }
+                        else if col_idx == 1 { dur = parse_f64_span(txt, f_start, i) }
+                        else if col_idx == 3 { rt_sec = parse_f64_span(txt, f_start, i) }
+                        else if col_idx == 4 { if span_eq(txt, f_start, i, "correct") { is_corr = 1 } }
+                        else if col_idx == 7 { if span_eq(txt, f_start, i, "incongruent") { is_incong = 1 } }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                rt_ms_out[n_trials as usize] = rt_sec_to_ms(rt_sec)
+                corr_out[n_trials as usize] = is_corr
+                n_trials = n_trials + 1
+                if is_incong == 1 && n_inc < 128 {
+                    inc_ons[n_inc as usize] = ons
+                    inc_dur[n_inc as usize] = dur
+                    n_inc = n_inc + 1
+                }
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    EventsData { n_trials: n_trials, n_inc: n_inc }
+}
+
+fn load_insula_parietal(path: string, ins: &![f64; 500], par: &![f64; 500]) -> i64 with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 { panic("load_insula_parietal: unreadable ROI TSV") }
+    var n_rows: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 { line_end = line_end + 1 }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 { clean_end = clean_end - 1 }
+        if clean_end > pos {
+            if line_idx > 0 && n_rows < 500 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    let is_tab = if !at_end { (str_char_at(txt, i) as i64) == 9 } else { false }
+                    if at_end || is_tab {
+                        if col_idx == 0 { ins[n_rows as usize] = parse_f64_span(txt, f_start, i) }
+                        else if col_idx == 3 { par[n_rows as usize] = parse_f64_span(txt, f_start, i) }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                n_rows = n_rows + 1
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    n_rows
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let root = "/orangefs/training/datasets-public/ds000102"
+    let hrf_params = spm_hrf_canonical_params()
+    let k_dct = dct_highpass_k(146, 2.0, 128.0)
+
+    var tau1: [f64; 256] = [0.0; 256]
+    var tau2: [f64; 256] = [0.0; 256]
+    var fc_rw1: [f64; 256] = [0.0; 256]
+    var fc_rw2: [f64; 256] = [0.0; 256]
+    var fc_zw1: [f64; 256] = [0.0; 256]
+    var fc_zw2: [f64; 256] = [0.0; 256]
+    var tau1_icc: [f64; 100] = [0.0; 100]
+    var tau2_icc: [f64; 100] = [0.0; 100]
+    var zw1_icc: [f64; 100] = [0.0; 100]
+    var zw2_icc: [f64; 100] = [0.0; 100]
+
+    var sub: i64 = 1
+    while sub <= 26 {
+        var run: i64 = 1
+        while run <= 2 {
+            var rt_ms: [f64; 512] = [0.0; 512]
+            var corr: [i64; 512] = [0; 512]
+            var inc_ons: [f64; 128] = [0.0; 128]
+            var inc_dur: [f64; 128] = [0.0; 128]
+            let ev = load_events_run(events_path(root, sub, run), &!rt_ms, &!corr, &!inc_ons, &!inc_dur)
+            let fit_rt = fit_rt_exgaussian_full(&rt_ms, &corr, ev.n_trials, (1000 + sub * 10 + run) as u64)
+
+            var ins_raw: [f64; 500] = [0.0; 500]
+            var par_raw: [f64; 500] = [0.0; 500]
+            let n_tr = load_insula_parietal(roi_tsv_path(root, sub, run), &!ins_raw, &!par_raw)
+            if n_tr != 146 { return 1 }
+            var ins_hp500: [f64; 500] = [0.0; 500]
+            var par_hp500: [f64; 500] = [0.0; 500]
+            let _di = dct_highpass_filter_into(&ins_raw, 146, 2.0, 128.0, &!ins_hp500)
+            let _dp = dct_highpass_filter_into(&par_raw, 146, 2.0, 128.0, &!par_hp500)
+            var ins_hp: [f64; 512] = [0.0; 512]
+            var par_hp: [f64; 512] = [0.0; 512]
+            var t: i64 = 0
+            while t < 146 {
+                ins_hp[t as usize] = ins_hp500[t as usize]
+                par_hp[t as usize] = par_hp500[t as usize]
+                t = t + 1
+            }
+
+            var w_inc: [f64; 512] = [0.0; 512]
+            let _nw = compute_boxcar_hrf_weights_into(146, 2.0, 16, &inc_ons, &inc_dur, ev.n_inc, hrf_params, &!w_inc)
+            let fc = conn_weighted_fc(&ins_hp, &par_hp, &w_inc, 146)
+
+            let sidx = (sub - 1) as usize
+            if run == 1 {
+                tau1[sidx] = fit_rt.tau_ms
+                tau1_icc[sidx] = fit_rt.tau_ms
+                fc_rw1[sidx] = fc.r_w
+                fc_zw1[sidx] = fc.z_w
+                zw1_icc[sidx] = fc.z_w
+            } else {
+                tau2[sidx] = fit_rt.tau_ms
+                tau2_icc[sidx] = fit_rt.tau_ms
+                fc_rw2[sidx] = fc.r_w
+                fc_zw2[sidx] = fc.z_w
+                zw2_icc[sidx] = fc.z_w
+            }
+            run = run + 1
+        }
+        sub = sub + 1
+    }
+
+    let rel_tau = icc_2_1(&tau1_icc, &tau2_icc, 26)
+    let rel_zw = icc_2_1(&zw1_icc, &zw2_icc, 26)
+
+    // Lineage tokens:
+    //   1001 = Run-1 events.tsv (feeds BOTH tau_run1 and Run-1 HRF task weights for fc_run1)
+    //   2002 = Run-2 events.tsv (feeds BOTH tau_run2 and Run-2 HRF task weights for fc_run2)
+    let lin_r1 = lineage_single(1001, 1)
+    let lin_r2 = lineage_single(2002, 2)
+
+    let ev_tau1 = eiv_var_new(&tau1, 26, rel_tau, 0.0, 0.0, lin_r1)
+    let ev_tau2 = eiv_var_new(&tau2, 26, rel_tau, 0.0, 0.0, lin_r2)
+    let ev_fc1  = eiv_var_new(&fc_rw1, 26, rel_zw, 0.0, 0.0, lin_r1)
+    let ev_fc2  = eiv_var_new(&fc_rw2, 26, rel_zw, 0.0, 0.0, lin_r2)
+
+    // 1. Same-run MUST be REFUSED (N-28 SharedMeasurementLineage)
+    let same1_dis = eiv_disattenuate_independent(&ev_tau1, &ev_fc1)
+    let same1_sim = eiv_simex_independent(&ev_tau1, &ev_fc1, 200, 111 as u64)
+    let same2_dis = eiv_disattenuate_independent(&ev_tau2, &ev_fc2)
+    if same1_dis.valid || same1_dis.refusal_code != 1 { return 2 }
+    if same1_sim.valid || same1_sim.refusal_code != 1 { return 3 }
+    if same2_dis.valid || same2_dis.refusal_code != 1 { return 4 }
+
+    // 2. Cross-run has disjoint lineage and MUST SUCCEED
+    let cross12_dis = eiv_disattenuate_independent(&ev_tau1, &ev_fc2)
+    let cross12_sim = eiv_simex_independent(&ev_tau1, &ev_fc2, 200, 222 as u64)
+    let cross21_dis = eiv_disattenuate_independent(&ev_tau2, &ev_fc1)
+    let cross21_sim = eiv_simex_independent(&ev_tau2, &ev_fc1, 200, 333 as u64)
+    if !cross12_dis.valid || !cross12_sim.valid || !cross21_dis.valid || !cross21_sim.valid { return 5 }
+
+    // 3. S7 Run-1 vs Run-2 replication compatibility on Insula-Parietal z_w and cross-run slopes
+    var m_zw1 = 0.0; var m_zw2 = 0.0
+    var i: i64 = 0
+    while i < 26 { m_zw1 = m_zw1 + fc_zw1[i as usize]; m_zw2 = m_zw2 + fc_zw2[i as usize]; i = i + 1 }
+    m_zw1 = m_zw1 / 26.0; m_zw2 = m_zw2 / 26.0
+    var v_zw1 = 0.0; var v_zw2 = 0.0
+    i = 0
+    while i < 26 {
+        let d1 = fc_zw1[i as usize] - m_zw1; let d2 = fc_zw2[i as usize] - m_zw2
+        v_zw1 = v_zw1 + d1 * d1; v_zw2 = v_zw2 + d2 * d2
+        i = i + 1
+    }
+    let se_zw1 = sqrt(v_zw1 / (25.0 * 26.0))
+    let se_zw2 = sqrt(v_zw2 / (25.0 * 26.0))
+
+    let sdiff_zw = standardized_diff(m_zw1, se_zw1, m_zw2, se_zw2)
+    var eff_zw: [f64; 64] = [0.0; 64]; var ses_zw: [f64; 64] = [0.0; 64]
+    eff_zw[0] = m_zw1; ses_zw[0] = se_zw1
+    eff_zw[1] = m_zw2; ses_zw[1] = se_zw2
+    let het_zw = cochran_q_i2(&eff_zw, &ses_zw, 2)
+    let bf_zw = replication_bf_r0_normal(m_zw1, se_zw1, m_zw2, se_zw2)
+    let tost_zw = tost_equivalence(sdiff_zw.diff, sdiff_zw.se_diff, 0.15)
+
+    // Also S7 across cross-run brain-behavior correlations (tau_1->fc_2 vs tau_2->fc_1)
+    let sdiff_bb = standardized_diff(cross12_dis.corrected_slope, cross12_dis.corrected_se, cross21_dis.corrected_slope, cross21_dis.corrected_se)
+    let bf_bb = replication_bf_r0_corr(cross12_dis.naive_r, 26.0, cross21_dis.naive_r, 26.0)
+
+    print("DS000102_S6_N=26\n")
+    print("DS000102_ICC_TAU="); print_f64_6(rel_tau); print("\n")
+    print("DS000102_ICC_ZW="); print_f64_6(rel_zw); print("\n")
+    print("DS000102_SAME_RUN1_DISATT_REFUSAL="); println(same1_dis.refusal_code)
+    print("DS000102_SAME_RUN1_SIMEX_REFUSAL="); println(same1_sim.refusal_code)
+    print("DS000102_SAME_RUN2_DISATT_REFUSAL="); println(same2_dis.refusal_code)
+    print("DS000102_CROSS12_NAIVE_SLOPE="); print_f64_6(cross12_dis.naive_slope); print("\n")
+    print("DS000102_CROSS12_DISATT_SLOPE="); print_f64_6(cross12_dis.corrected_slope); print("\n")
+    print("DS000102_CROSS12_SIMEX_SLOPE="); print_f64_6(cross12_sim.corrected_slope); print("\n")
+    print("DS000102_CROSS12_NAIVE_R="); print_f64_6(cross12_dis.naive_r); print("\n")
+    print("DS000102_CROSS21_NAIVE_SLOPE="); print_f64_6(cross21_dis.naive_slope); print("\n")
+    print("DS000102_CROSS21_DISATT_SLOPE="); print_f64_6(cross21_dis.corrected_slope); print("\n")
+    print("DS000102_CROSS21_SIMEX_SLOPE="); print_f64_6(cross21_sim.corrected_slope); print("\n")
+    print("DS000102_CROSS21_NAIVE_R="); print_f64_6(cross21_dis.naive_r); print("\n")
+    print("DS000102_S7_ZW_R1="); print_f64_6(m_zw1); print(" SE1="); print_f64_6(se_zw1); print("\n")
+    print("DS000102_S7_ZW_R2="); print_f64_6(m_zw2); print(" SE2="); print_f64_6(se_zw2); print("\n")
+    print("DS000102_S7_ZW_ZDIFF="); print_f64_6(sdiff_zw.z_diff); print(" P="); print_f64_6(sdiff_zw.p_diff); print("\n")
+    print("DS000102_S7_ZW_Q="); print_f64_6(het_zw.q); print(" I2="); print_f64_6(het_zw.i2); print("\n")
+    print("DS000102_S7_ZW_BF_R0="); print_f64_6(bf_zw); print(" LOG_BF_R0="); print_f64_6(ln(bf_zw)); print("\n")
+    print("DS000102_S7_ZW_TOST_P="); print_f64_6(tost_zw.p_tost); print("\n")
+    print("DS000102_S7_BB_ZDIFF="); print_f64_6(sdiff_bb.z_diff); print(" BF_R0="); print_f64_6(bf_bb); print("\n")
+    print("DS000102_S6_S7_N28_EVAL_OK\n")
+    0
+}
