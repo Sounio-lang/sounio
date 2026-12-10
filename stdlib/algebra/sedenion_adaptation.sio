@@ -1,0 +1,350 @@
+// Signed 16D vectors with coefficients in {-1, 0, 1}, encoded as disjoint masks.
+use algebra::cayley_dickson::{cd_sigma}
+
+pub fn sedenion_signed_masks_valid(positive: i64, negative: i64) -> bool {
+    positive >= 0 && positive <= 65535 && negative >= 0 && negative <= 65535
+        && (positive & negative) == 0
+}
+
+fn sedenion_signed_coefficient(positive: i64, negative: i64, i: i64) -> i64 {
+    ((positive >> i) & 1) - ((negative >> i) & 1)
+}
+
+// (index, value) of the lowest-index nonzero component of z*w, or (0, 0).
+pub fn sedenion_annihilation_residual(zp: i64, zn: i64, wp: i64, wn: i64) -> (i64, i64) with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 16 {
+        var residual: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            let j = i ^ k
+            let z = sedenion_signed_coefficient(zp, zn, i)
+            let w = sedenion_signed_coefficient(wp, wn, j)
+            if z != 0 && w != 0 {
+                residual = residual + z * w * (cd_sigma(i as i32, j as i32, 4) as i64)
+            }
+            i = i + 1
+        }
+        if residual != 0 { return (k, residual) }
+        k = k + 1
+    }
+    (0, 0)
+}
+
+pub struct SedenionAdaptationState {
+    pub coefficients: [i64; 16],
+}
+
+// Madaros checks literal masks on direct calls. Keep the runtime check for
+// callers using a function value or a compiler without the direct-call rule.
+pub fn sedenion_adapt_step_i64(h: &!SedenionAdaptationState, eta: i64, zp: i64, zn: i64, wp: i64, wn: i64) -> bool with Mut, Panic, Div {
+    if !sedenion_signed_masks_valid(zp, zn) || !sedenion_signed_masks_valid(wp, wn) { return false }
+    let residual = sedenion_annihilation_residual(zp, zn, wp, wn)
+    if residual.1 != 0 { return false }
+    __sounio_sedenion_apply_certified_i64(h, eta, 0 - 1, 0, wp, wn)
+}
+
+// Nonnegative count encodes a compile-time packed list of active coefficients.
+// A negative count is used only by the checked public wrapper after validation.
+// Validate the entire state before writing even a single active coefficient.
+fn __sounio_sedenion_apply_certified_i64(h: &!SedenionAdaptationState, eta: i64, count: i64, low: i64, high: i64, negative: i64) -> bool with Mut, Panic, Div {
+    let limit: i64 = 1 << 55
+    if eta < 0 - limit || eta > limit { return false }
+    var i: i64 = 0
+    while i < 16 {
+        let x = h.coefficients[i as usize]
+        if x < 0 - limit || x > limit { return false }
+        i = i + 1
+    }
+    if count < 0 {
+        i = 0
+        while i < 16 {
+            let w = sedenion_signed_coefficient(high, negative, i)
+            h.coefficients[i as usize] = h.coefficients[i as usize] + eta * w
+            i = i + 1
+        }
+        return true
+    }
+    // Unroll the common first two entries, including the two-lane benchmark.
+    if count >= 1 {
+        let j = (low & 15) as usize
+        let step = if (low & 16) == 0 { eta } else { 0 - eta }
+        h.coefficients[j] = h.coefficients[j] + step
+    }
+    if count >= 2 {
+        let entry = low >> 5
+        let j = (entry & 15) as usize
+        let step = if (entry & 16) == 0 { eta } else { 0 - eta }
+        h.coefficients[j] = h.coefficients[j] + step
+    }
+    i = 2
+    while i < count {
+        let entry = if i < 8 { low >> (i * 5) } else { high >> ((i - 8) * 5) }
+        let j = (entry & 15) as usize
+        let step = if (entry & 16) == 0 { eta } else { 0 - eta }
+        h.coefficients[j] = h.coefficients[j] + step
+        i = i + 1
+    }
+    true
+}
+
+// First output coordinate where a reflection does not induce a map on the
+// protected readout L(h) = (e3+e10)*h. Each output k has exactly the two
+// nonzero contributors e_(3 xor k) and e_(10 xor k).
+pub fn sedenion_recurrence_bad_output(reflect: i64) -> i64 with Mut, Div, Panic {
+    var k: i64 = 0
+    while k < 16 {
+        let i = 3 ^ k
+        let j = 10 ^ k
+        if ((reflect >> i) & 1) != ((reflect >> j) & 1) { return k }
+        k = k + 1
+    }
+    0 - 1
+}
+
+// Whole recurrence for the fixed protected probe z=e3+e10:
+//   h' = D(reflect) h + drive*(e6+e15) + eta*w.
+// The transported base step is r'_k = D[3 xor k]*r_k +
+// 2*drive*[k in {5,12}]. Madaros checks that D has that induced action and
+// that L(w)=0. The drive is implemented by this primitive, not a callback.
+// Runtime validation also covers calls through a function value.
+pub fn sedenion_recurrence_step_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, reflect: i64, wp: i64, wn: i64) -> bool with Mut, Div, Panic {
+    if reflect < 0 || reflect > 65535 { return false }
+    if sedenion_recurrence_bad_output(reflect) >= 0 { return false }
+    if !sedenion_signed_masks_valid(wp, wn) { return false }
+    let residual = sedenion_annihilation_residual(1032, 0, wp, wn)
+    if residual.1 != 0 { return false }
+
+    // All reads and dynamic bounds checks precede writes. Three signed terms
+    // per coordinate and two signed terms per readout fit into i64.
+    let limit: i64 = 1 << 55
+    if drive < 0 - limit || drive > limit || eta < 0 - limit || eta > limit { return false }
+    var i: i64 = 0
+    while i < 16 {
+        let x = h.coefficients[i as usize]
+        if x < 0 - limit || x > limit { return false }
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        let x = h.coefficients[i as usize]
+        let dx = if ((reflect >> i) & 1) == 0 { x } else { 0 - x }
+        let base = if i == 6 || i == 15 { drive } else { 0 }
+        let w = sedenion_signed_coefficient(wp, wn, i)
+        h.coefficients[i as usize] = dx + base + eta * w
+        i = i + 1
+    }
+    true
+}
+
+// Axes 0..3 span ker((e3+e10) * -). Axes 4..7 are their signed
+// complements for the same physical pairs. A plane is 8*first + second.
+// Angles are two base-3 digits (one per plane). Each digit is a nonidentity
+// rotation with determinant +1: (c,s,d) = (0,1,1), (3,4,5), or (5,12,13).
+// Return -1 for a valid SO(4) plan, -2 for a malformed plan, or the first
+// protected readout component affected by an axis outside the kernel.
+pub fn sedenion_so4_plan_status(plane0: i64, plane1: i64, angles: i64) -> i64 with Mut, Div, Panic {
+    if plane0 < 0 || plane0 >= 64 || plane1 < 0 || plane1 >= 64 || angles < 0 || angles >= 9 { return 0 - 2 }
+    let axes: [i64; 4] = [plane0 / 8, plane0 % 8, plane1 / 8, plane1 % 8]
+    var seen: i64 = 0
+    var first_output: i64 = 16
+    var i: i64 = 0
+    while i < 4 {
+        let axis = axes[i as usize]
+        if axis >= 4 {
+            let pair = axis - 4
+            let output = 3 ^ sedenion_so4_first_slot(pair)
+            if output < first_output { first_output = output }
+        }
+        seen = seen | (1 << axis)
+        i = i + 1
+    }
+    if first_output < 16 { return first_output }
+    if seen != 15 { return 0 - 2 }
+    0 - 1
+}
+
+fn sedenion_so4_first_slot(axis: i64) -> i64 {
+    if axis == 0 { 6 } else if axis == 1 { 4 } else if axis == 2 { 5 } else { 7 }
+}
+
+fn sedenion_so4_sign(axis: i64) -> i64 {
+    if (axis & 1) == 0 { 0 - 1 } else { 1 }
+}
+
+struct SedenionSO4Scratch {
+    a_twice: [i64; 4],
+    b_twice: [i64; 4],
+}
+
+fn sedenion_rotate_plane(a: &!SedenionSO4Scratch, plane: i64, angle: i64) -> bool with Mut, Div, Panic {
+    let i = (plane / 8) as usize
+    let j = (plane % 8) as usize
+    let c = if angle == 0 { 0 } else if angle == 1 { 3 } else { 5 }
+    let s = if angle == 0 { 1 } else if angle == 1 { 4 } else { 12 }
+    let d = if angle == 0 { 1 } else if angle == 1 { 5 } else { 13 }
+    let x = a.a_twice[i]
+    let y = a.a_twice[j]
+    let ni = c*x - s*y
+    let nj = s*x + c*y
+    if ni % d != 0 || nj % d != 0 { return false }
+    a.a_twice[i] = ni / d
+    a.a_twice[j] = nj / d
+    true
+}
+
+// 2*round(k*v/2^17), ties away from zero, with k in Q16.
+// Work on magnitudes to make rounding odd. The split product retains the
+// signed-55-bit state contract; the final factor of two preserves parity.
+fn sedenion_lift_even(v: i64, k: i64) -> i64 with Div, Panic {
+    let unit: i64 = 131072
+    let av = if v < 0 { 0 - v } else { v }
+    let ak = if k < 0 { 0 - k } else { k }
+    let whole = (av / unit) * ak
+    let rest = (av % unit) * ak
+    let rounded = 2 * (whole + (rest + unit / 2) / unit)
+    if (v < 0) != (k < 0) { 0 - rounded } else { rounded }
+}
+
+fn sedenion_lift_plane(a: &!SedenionSO4Scratch, plane: i64, angle: i64, inverse: bool) with Mut, Div, Panic {
+    let i = (plane / 8) as usize
+    let j = (plane % 8) as usize
+    // alpha=-tan(theta/2), beta=sin(theta), quantized to Q16.
+    let alpha: i64 = if angle == 0 { 0 - 65536 } else if angle == 1 { 0 - 32768 } else { 0 - 43691 }
+    let beta: i64 = if angle == 0 { 65536 } else if angle == 1 { 52429 } else { 60495 }
+    var x = a.a_twice[i]
+    var y = a.a_twice[j]
+    if inverse {
+        x = x - sedenion_lift_even(y, alpha)
+        y = y - sedenion_lift_even(x, beta)
+        x = x - sedenion_lift_even(y, alpha)
+    } else {
+        x = x + sedenion_lift_even(y, alpha)
+        y = y + sedenion_lift_even(x, beta)
+        x = x + sedenion_lift_even(y, alpha)
+    }
+    a.a_twice[i] = x
+    a.a_twice[j] = y
+}
+
+// Fixed [e3,e10,e6] = 2*e15. The two source amplitudes use signed
+// residues modulo 256 to bound the nonlinear forcing on long runs. With
+// gamma=16 the even increment is 2*round(product/4096), ties away from zero.
+// The source axes belong to plane0 and the target to disjoint plane1.
+fn sedenion_so4_cross_shear(a: &!SedenionSO4Scratch, plane0: i64, plane1: i64, inverse: bool) with Mut, Div, Panic {
+    let i = (plane0 / 8) as usize
+    let j = (plane0 % 8) as usize
+    let k = (plane1 / 8) as usize
+    let product = (a.a_twice[i] % 256) * (a.a_twice[j] % 256)
+    let delta = sedenion_lift_even(product, 32)
+    if inverse { a.a_twice[k] = a.a_twice[k] - delta }
+    else { a.a_twice[k] = a.a_twice[k] + delta }
+}
+
+// Whole Round-2 step: inject eta along e6-e15 and drive along e6+e15,
+// then rotate in the declared two planes of the four-dimensional kernel.
+// The complement is held fixed by the rotation. Work with doubled channel
+// coordinates and refuse nonintegral results before touching the state.
+pub fn sedenion_so4_recurrence_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 0)
+}
+
+// Integer approximation of the same SO(4) rotation. Its shears fix the
+// protected complement and invert exactly within the checked integer domain.
+pub fn sedenion_so4_lift_step_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 1)
+}
+
+// Replay the same inputs and plan. Undo the rotation before undoing input.
+pub fn sedenion_so4_lift_inverse_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 2)
+}
+
+// Forward: input, plane0, cross-shear, plane1.
+pub fn sedenion_so4_cross_lift_step_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 3)
+}
+
+// Reverse: undo plane1, recover the identical cross increment from plane0,
+// then undo plane0 and the two inputs.
+pub fn sedenion_so4_cross_lift_inverse_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 4)
+}
+
+// Alternative recurrence: input, cross-shear, then the two disjoint planes.
+pub fn sedenion_so4_cross_before_step_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 5)
+}
+
+// Undo both planes before recomputing and subtracting the cross increment.
+pub fn sedenion_so4_cross_before_inverse_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 6)
+}
+
+fn sedenion_so4_apply_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64, mode: i64) -> bool with Mut, Div, Panic {
+    if sedenion_so4_plan_status(plane0, plane1, angles) != 0 - 1 { return false }
+    let limit: i64 = 1 << 55
+    if drive < 0 - limit || drive > limit || eta < 0 - limit || eta > limit { return false }
+    var k: i64 = 0
+    while k < 16 {
+        let x = h.coefficients[k as usize]
+        if x < 0 - limit || x > limit { return false }
+        k = k + 1
+    }
+    var a = SedenionSO4Scratch { a_twice: [0; 4], b_twice: [0; 4] }
+    k = 0
+    while k < 4 {
+        let i = sedenion_so4_first_slot(k)
+        let j = i ^ 9
+        let x = h.coefficients[i as usize]
+        let sy = sedenion_so4_sign(k) * h.coefficients[j as usize]
+        a.a_twice[k as usize] = x + sy
+        a.b_twice[k as usize] = x - sy
+        k = k + 1
+    }
+    if mode == 2 || mode == 4 || mode == 6 {
+        sedenion_lift_plane(&!a, plane1, angles / 3, true)
+        if mode == 4 { sedenion_so4_cross_shear(&!a, plane0, plane1, true) }
+        sedenion_lift_plane(&!a, plane0, angles % 3, true)
+        if mode == 6 { sedenion_so4_cross_shear(&!a, plane0, plane1, true) }
+        a.a_twice[0] = a.a_twice[0] - 2 * eta
+        a.b_twice[0] = a.b_twice[0] - 2 * drive
+    } else {
+        a.a_twice[0] = a.a_twice[0] + 2 * eta
+        a.b_twice[0] = a.b_twice[0] + 2 * drive
+        if mode == 0 {
+            if !sedenion_rotate_plane(&!a, plane0, angles % 3) { return false }
+            if !sedenion_rotate_plane(&!a, plane1, angles / 3) { return false }
+        } else {
+            if mode == 5 { sedenion_so4_cross_shear(&!a, plane0, plane1, false) }
+            sedenion_lift_plane(&!a, plane0, angles % 3, false)
+            if mode == 3 { sedenion_so4_cross_shear(&!a, plane0, plane1, false) }
+            sedenion_lift_plane(&!a, plane1, angles / 3, false)
+        }
+    }
+    k = 0
+    while k < 4 {
+        let x = a.a_twice[k as usize]
+        let y = a.b_twice[k as usize]
+        if (x + y) % 2 != 0 { return false }
+        // Both ends of an admitted lifting step must be in the same domain,
+        // so the reverse step can start from the forward result.
+        if mode != 0 {
+            let a_physical = (x + y) / 2
+            let b_physical = (x - y) / 2
+            if a_physical < 0 - limit || a_physical > limit || b_physical < 0 - limit || b_physical > limit { return false }
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < 4 {
+        let i = sedenion_so4_first_slot(k)
+        let j = i ^ 9
+        let x = a.a_twice[k as usize]
+        let y = a.b_twice[k as usize]
+        h.coefficients[i as usize] = (x + y) / 2
+        h.coefficients[j as usize] = sedenion_so4_sign(k) * ((x - y) / 2)
+        k = k + 1
+    }
+    true
+}

@@ -49134,6 +49134,69 @@ impl Lowerer {
         (lo, result)
     }
 
+    // The mark proves that the four masks are plain literals and annihilate.
+    // Encode each active coefficient as a five-bit (index, negative) entry.
+    // Keep the original state and step expressions, including their borrow.
+    fn lower_sedenion_certified_call_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let mut_arg = match e.args {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        let eta_arg = match (*mut_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        var mask_args = (*eta_arg).tail
+        var wp: i64 = 0
+        var wn: i64 = 0
+        var k: i64 = 0
+        while k < 4 {
+            match mask_args {
+                Some(a) => {
+                    if (*a).head.kind != ExprKind::ExprIntLit { return self.lower_call_expr_generic_ref(e) }
+                    if k == 2 { wp = (*a).head.int_val }
+                    if k == 3 { wn = (*a).head.int_val }
+                    mask_args = (*a).tail
+                }
+                None => return self.lower_call_expr_generic_ref(e),
+            }
+            k = k + 1
+        }
+        let active = wp | wn
+        var low: i64 = 0
+        var high: i64 = 0
+        var count: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            if ((active >> i) & 1) != 0 {
+                let entry = i | (((wn >> i) & 1) << 4)
+                if count < 8 { low = low | (entry << (count * 5)) }
+                else { high = high | (entry << ((count - 8) * 5)) }
+                count = count + 1
+            }
+            i = i + 1
+        }
+        // Copy an original literal node for the synthesized integer arguments.
+        let z_arg = match (*eta_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        var literal = (*z_arg).head
+        literal.int_val = 0
+        var args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: None }))
+        literal.int_val = high
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        literal.int_val = low
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        literal.int_val = count
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        args = Some(Box::new(ExprList { label: (*eta_arg).label, head: (*eta_arg).head, tail: args }))
+        args = Some(Box::new(ExprList { label: (*mut_arg).label, head: (*mut_arg).head, tail: args }))
+        var call = *e
+        call.args = args
+        self.lower_call_expr_named_plain_ref(&call, make_name("__sounio_sedenion_apply_certified_i64"))
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var gum_args = &e.args
@@ -49157,6 +49220,16 @@ impl Lowerer {
         let callee_short = match e.left {
             Some(c) => lower_f128_expr_callee_short(&(*c)),
             None => ir_empty_name(),
+        }
+        if ir_name_eq_lit(callee_short, "sedenion_adapt_step_i64") {
+            match e.left {
+                Some(callee) => {
+                    if (*callee).int_val == sedenion_annihilation_mark() {
+                        return lo.lower_sedenion_certified_call_ref(e)
+                    }
+                }
+                None => {}
+            }
         }
         if ir_name_eq_lit(callee_short, "f128_from_limbs")
             || ir_name_eq_lit(callee_short, "f128_to_lo")
