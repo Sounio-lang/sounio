@@ -7,6 +7,11 @@ namespace Sounio.N26
 The `Level` function is deliberately external to `Source`: the already proved
 factor model remains unchanged, while a grouped client can attach private,
 group, and global provenance to the same source universe.
+
+`GroupColumn` deliberately models one source per group column. A group with
+several sources, such as `eta_CL` and `eta_V`, is represented by several
+columns over the same model rather than by collapsing those sources into one
+column.
 -/
 
 inductive Level where
@@ -116,6 +121,35 @@ theorem inSet_singleton_iff (s t : Source) :
     inSet (singletonSet s) t ↔ t = s := by
   simp [inSet, singletonSet]
 
+theorem rsum_singleton_mem (ss : List Source) (hnd : ss.Nodup)
+    (s : Source) (hs : s ∈ ss) (f : Source → Rat) :
+    rsum (fun t => if (singletonSet s).mem t then f t else 0) ss = f s := by
+  induction ss with
+  | nil => simp at hs
+  | cons t ts ih =>
+    have ⟨htsnot, htsnd⟩ := List.nodup_cons.mp hnd
+    by_cases hts : t = s
+    · subst t
+      have hzeroEq : rsum (fun t => if t = s then f t else 0) ts = 0 := by
+        have hzero' : rsum (fun t => if t = s then f t else 0) ts =
+            rsum (fun _ => 0) ts := rsum_congr (by
+          intro u hu
+          have hus : u ≠ s := by
+            intro hus
+            exact htsnot (hus ▸ hu)
+          simp [hus])
+        rw [hzero']
+        exact rsum_zero ts
+      simp only [rsum]
+      simp [singletonSet, hzeroEq, Rat.add_zero]
+    · have hstail : s ∈ ts := by
+        exact (List.mem_cons.mp hs).resolve_left (fun h => hts h.symm)
+      have htail := ih htsnd hstail
+      have htail' : rsum (fun t => if t = s then f t else 0) ts = f s := by
+        simpa [singletonSet] using htail
+      simp only [rsum]
+      simp [singletonSet, hts, htail', Rat.zero_add]
+
 def foldColumn (M : Model) (s : Source) (x : FactoredValue) : FactoredValue :=
   collapse M (singletonSet s) x
 
@@ -183,6 +217,34 @@ theorem cov_fold_of_zero (M : Model) (s : Source) (x y : FactoredValue)
     simp only [Model.cov, hlabel]
     rw [hsumyx]
 
+theorem cov_fold_singleton (M : Model) (s : Source) (x y : FactoredValue)
+    (hxy : x.label ≠ y.label) (hs : s ∈ M.sources) :
+    M.cov (foldColumn M s x) y = M.cov x y - x.coef s * y.coef s := by
+  have hremoved : rsum
+      (fun t => if (singletonSet s).mem t then x.coef t * y.coef t else 0) M.sources =
+      x.coef s * y.coef s :=
+    rsum_singleton_mem M.sources M.sources_nodup s hs
+      (fun t => x.coef t * y.coef t)
+  have hpartition := rsum_partition (singletonSet s)
+    (fun t => x.coef t * y.coef t) M.sources
+  have hkeep : rsum
+      (fun t => if (singletonSet s).mem t then 0 else x.coef t * y.coef t) M.sources =
+      rsum (fun t => x.coef t * y.coef t) M.sources - x.coef s * y.coef s := by
+    rw [← hpartition, hremoved, Rat.add_sub_cancel]
+  simp only [Model.cov, foldColumn, collapse, hxy, if_false]
+  have hcoef : rsum
+      (fun t => (if (singletonSet s).mem t then 0 else x.coef t) * y.coef t)
+      M.sources = rsum
+      (fun t => if (singletonSet s).mem t then 0 else x.coef t * y.coef t)
+      M.sources := by
+    apply rsum_congr
+    intro t ht
+    by_cases hts : (singletonSet s).mem t
+    · simp [hts]
+    · simp [hts]
+  rw [hcoef, hkeep]
+  simp only [Rat.add_zero]
+
 theorem G2_move_up (M : Model) (c : GroupColumn) (x y : FactoredValue) :
     M.var (moveUp x) = M.var x ∧
       M.cov (moveUp x) y = M.cov x y ∧
@@ -190,7 +252,7 @@ theorem G2_move_up (M : Model) (c : GroupColumn) (x y : FactoredValue) :
   exact ⟨rfl, rfl, rfl⟩
 
 theorem G2_fold_iff (M : Model) (c : GroupColumn) (L : List FactoredValue)
-    (hmodel : M.sources = [c.source]) (hlabels : distinctLabels L) :
+    (hc : c.source ∈ M.sources) (hlabels : distinctLabels L) :
     foldPreserves M c.source L ↔ atMostOneOn c.source L := by
   let s := c.source
   constructor
@@ -207,10 +269,16 @@ theorem G2_fold_iff (M : Model) (c : GroupColumn) (L : List FactoredValue)
       · exact hx0 hz
       · exact hy0 hz
     have hz : x.coef s * y.coef s = 0 := by
-      have hz' : 0 = x.coef s * y.coef s := by
-        simpa [foldColumn, collapse, singletonSet, Model.cov, hmodel, hxy, rsum,
-          Rat.zero_add, Rat.add_zero] using hxycov.1
-      exact hz'.symm
+      have hfold := cov_fold_singleton M s x y hxy hc
+      rw [hfold] at hxycov
+      have hcancel : - (x.coef s * y.coef s) = 0 := by
+        apply Rat.add_left_cancel (M.cov x y)
+        calc
+          M.cov x y + - (x.coef s * y.coef s) = M.cov x y := by
+            simpa [Rat.sub_eq_add_neg] using hxycov.1
+          _ = M.cov x y + 0 := (Rat.add_zero _).symm
+      have hcancel' := congrArg (fun q : Rat => -q) hcancel
+      simpa using hcancel'
     exact hne hz
   · intro hone x hx
     constructor
@@ -254,7 +322,7 @@ theorem G2_explicit_counterexample (c : GroupColumn) :
 
 theorem G3_aggregation_after_close (M : Model) (c : GroupColumn)
     (x y : FactoredValue) (a b : Rat)
-    (hmodel : M.sources = [c.source])
+    (hc : c.source ∈ M.sources)
     (hxy : x.label ≠ y.label)
     (hone : atMostOneOn c.source [x, y]) :
     M.var (linearized a (foldColumn M c.source x) b (foldColumn M c.source y)) =
@@ -268,7 +336,7 @@ theorem G3_aggregation_after_close (M : Model) (c : GroupColumn)
     · exact hxy
     · exact Ne.symm hxy
     · exact False.elim (hzw rfl)
-  have hxy0 := (G2_fold_iff M c [x, y] hmodel hlabels).mpr hone
+  have hxy0 := (G2_fold_iff M c [x, y] hc hlabels).mpr hone
   have hx := hxy0 x (by simp) |>.1
   have hy := hxy0 y (by simp) |>.1
   have hcross : M.cov (foldColumn M c.source x) (foldColumn M c.source y) = M.cov x y := by
