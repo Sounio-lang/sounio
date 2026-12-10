@@ -15570,43 +15570,82 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
 // text, see float_decimal_pack_from_source), negation, and + - * of such
 // constants. Anything else (a variable, a call, a module constant, a division,
 // a literal with a suffix or a unit) is not known: (false, 0, 1).
-fn checker_knight_const_rat(opt: Option<Box<Expr> >) -> (bool, i64, i64) with Mut, Panic, Div {
+var KC_N: i64 = 0
+var KC_D: i64 = 1
+
+// Exact rational value of a literal-constant expression. Returns false when
+// not a proven constant; on true the value is KC_N / KC_D. (Globals, not a
+// tuple: the recursive tuple return does not resolve in the seed checker.)
+fn checker_knight_const_rat(opt: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
+    KC_N = 0
+    KC_D = 1
     match opt {
-        None => (false, 0, 1)
+        None => false
         Some(e) => {
             if (*e).kind == ExprKind::ExprFloatLit {
-                if (*e).name.len != 0 || (*e).path.seg_count != 0 { return (false, 0, 1) }
+                if (*e).name.len != 0 || (*e).path.seg_count != 0 { return false }
                 let packed = (*e).int_val
-                if packed <= 0 { return (false, 0, 1) }
+                if packed <= 0 { return false }
                 let kk = (packed % 128) - 1
                 let nn = packed / 128
-                if kk < 0 || kk > 18 { return (false, 0, 1) }
+                if kk < 0 || kk > 18 { return false }
                 var d: i64 = 1
                 var j: i64 = 0
                 while j < kk {
                     d = d * 10
                     j = j + 1
                 }
-                return kf_rat_add_pub(nn, d, 0, 1)
+                let t = kf_rat_add_pub(nn, d, 0, 1)
+                if !t.0 { return false }
+                KC_N = t.1
+                KC_D = t.2
+                return true
             }
             if (*e).kind == ExprKind::ExprIntLit {
-                if (*e).name.len != 0 { return (false, 0, 1) }
-                return kf_rat_add_pub((*e).int_val, 1, 0, 1)
+                if (*e).name.len != 0 { return false }
+                let t = kf_rat_add_pub((*e).int_val, 1, 0, 1)
+                if !t.0 { return false }
+                KC_N = t.1
+                KC_D = t.2
+                return true
             }
             if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
-                let inner = checker_knight_const_rat((*e).left)
-                if !inner.0 { return (false, 0, 1) }
-                return (true, 0 - inner.1, inner.2)
+                if !checker_knight_const_rat((*e).left) { return false }
+                KC_N = 0 - KC_N
+                return true
             }
             if (*e).kind == ExprKind::ExprBinary {
-                let l = checker_knight_const_rat((*e).left)
-                let r = checker_knight_const_rat((*e).right)
-                if !l.0 || !r.0 { return (false, 0, 1) }
-                if (*e).bin_op == BinaryOp::OpAdd { return kf_rat_add_pub(l.1, l.2, r.1, r.2) }
-                if (*e).bin_op == BinaryOp::OpSub { return kf_rat_add_pub(l.1, l.2, 0 - r.1, r.2) }
-                if (*e).bin_op == BinaryOp::OpMul { return kf_rat_mul(l.1, l.2, r.1, r.2) }
+                if !checker_knight_const_rat((*e).left) { return false }
+                let ln = KC_N
+                let ld = KC_D
+                if !checker_knight_const_rat((*e).right) { return false }
+                let rn = KC_N
+                let rd = KC_D
+                KC_N = 0
+                KC_D = 1
+                if (*e).bin_op == BinaryOp::OpAdd {
+                    let t = kf_rat_add_pub(ln, ld, rn, rd)
+                    if !t.0 { return false }
+                    KC_N = t.1
+                    KC_D = t.2
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpSub {
+                    let t = kf_rat_add_pub(ln, ld, 0 - rn, rd)
+                    if !t.0 { return false }
+                    KC_N = t.1
+                    KC_D = t.2
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpMul {
+                    let t = kf_rat_mul(ln, ld, rn, rd)
+                    if !t.0 { return false }
+                    KC_N = t.1
+                    KC_D = t.2
+                    return true
+                }
             }
-            (false, 0, 1)
+            false
         }
     }
 }
@@ -15688,19 +15727,15 @@ fn checker_knight_attach_form_inplace(c: *mut Checker, e: Expr, left_ty: TypeEnt
         if lk && rk {
             f = kf_form_add(tbl, sgn, lf, rf, sid)
         } else if lk {
-            let cr = checker_knight_const_rat(e.right)
-            if cr.0 && lf > 0 { f = kf_form_for_set(lf, sid) }
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_for_set(lf, sid) }
         } else if rk {
-            let cl = checker_knight_const_rat(e.left)
-            if cl.0 && rf > 0 { f = kf_form_scale(tbl, rf, sgn, 1, sid) }
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, sgn, 1, sid) }
         }
     } else if e.bin_op == BinaryOp::OpMul {
         if lk && !rk {
-            let cr = checker_knight_const_rat(e.right)
-            if cr.0 && lf > 0 { f = kf_form_scale(tbl, lf, cr.1, cr.2, sid) }
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_scale(tbl, lf, KC_N, KC_D, sid) }
         } else if rk && !lk {
-            let cl = checker_knight_const_rat(e.left)
-            if cl.0 && rf > 0 { f = kf_form_scale(tbl, rf, cl.1, cl.2, sid) }
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, KC_N, KC_D, sid) }
         }
     }
     if f <= 0 { return out }
