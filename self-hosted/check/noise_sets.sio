@@ -569,3 +569,321 @@ pub fn knight_source_register_site(tbl: *mut KnightSourceTable, name: Name, lo: 
     (*tbl).count = slot + 1
     (slot, 0)
 }
+
+// ============================================================
+// ADR-032 Amendment A1.3 -- static linear forms of Knightian terms
+// ============================================================
+//
+// A1.3: a Knightian term whose coefficient is a PROVED zero stays in the type
+// as a trace but does not block a precision requirement. "Proved" is symbolic
+// (formal/SCCore.lean: knForm, normF, live): the coefficient is an exact
+// rational computed from literals, never `== 0.0` on a float.
+//
+// A form is the list of (source slot, exact coefficient p/q) of one value:
+//   * a RELEASING source (an `identity: quantity` source, shared by name) is
+//     merged by slot, summing coefficients; a sum of 0 stays listed with
+//     zk = 2 (Zc, cancellation), a literal-zero scaling with zk = 1 (Zd);
+//   * a NON-RELEASING source (`occurrence(author(..))`) is never merged and
+//     never cancelled, even with the same label (SCCore: normF keeps it as is).
+// The form is "released" iff every coefficient is 0. Forms are immutable,
+// content-free of floats, and keyed by id (0 = unknown, -1 = empty).
+//
+// Fail-closed throughout: any overflow, any shape this domain does not model
+// (a product of two Knightian values, a non-literal factor, a division by a
+// non-constant), a full table, or a source set that the entries do not cover
+// exactly, yields form 0 and today's refusal stands.
+
+pub fn kf_form_cap() -> i64 { 1024 }
+pub fn kf_entry_cap() -> i64 { 8 }
+
+var KF_COUNT: i64 = 0
+var KF_SET: [i64; 1024] = [0; 1024]
+var KF_N: [i64; 1024] = [0; 1024]
+var KF_ZERO: [i64; 1024] = [0; 1024]
+var KF_SRC: [i64; 8192] = [0; 8192]
+var KF_NUM: [i64; 8192] = [0; 8192]
+var KF_DEN: [i64; 8192] = [0; 8192]
+var KF_REL: [i64; 8192] = [0; 8192]
+var KF_ZK: [i64; 8192] = [0; 8192]
+
+var KF_S_N: i64 = 0
+var KF_S_SRC: [i64; 8] = [0; 8]
+var KF_S_NUM: [i64; 8] = [0; 8]
+var KF_S_DEN: [i64; 8] = [0; 8]
+var KF_S_REL: [i64; 8] = [0; 8]
+var KF_S_ZK: [i64; 8] = [0; 8]
+
+fn kf_abs(a: i64) -> i64 {
+    if a < 0 { 0 - a } else { a }
+}
+
+// 2^61: every stored numerator and denominator stays within it, so a sum of
+// two products (each at most 2^61) fits in an i64 without overflow.
+fn kf_lim() -> i64 { 2305843009213693952 }
+
+fn kf_gcd(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    var x = kf_abs(a)
+    var y = kf_abs(b)
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+fn kf_mul_ok(a: i64, b: i64) -> bool with Mut, Panic, Div {
+    if a == 0 || b == 0 { return true }
+    kf_abs(a) <= kf_lim() / kf_abs(b)
+}
+
+// Exact rational n1/d1 + n2/d2 in lowest terms (den > 0). (false, ..) on overflow.
+fn kf_rat_add(n1: i64, d1: i64, n2: i64, d2: i64) -> (bool, i64, i64) with Mut, Panic, Div {
+    if d1 <= 0 || d2 <= 0 || d1 > kf_lim() || d2 > kf_lim() { return (false, 0, 1) }
+    if kf_abs(n1) > kf_lim() || kf_abs(n2) > kf_lim() { return (false, 0, 1) }
+    let g = kf_gcd(d1, d2)
+    let a = d1 / g
+    if !kf_mul_ok(a, d2) { return (false, 0, 1) }
+    let l = a * d2
+    let m1 = l / d1
+    let m2 = l / d2
+    if !kf_mul_ok(n1, m1) || !kf_mul_ok(n2, m2) { return (false, 0, 1) }
+    let n = n1 * m1 + n2 * m2
+    if n == 0 { return (true, 0, 1) }
+    let g2 = kf_gcd(n, l)
+    (true, n / g2, l / g2)
+}
+
+// Exact rational (n1/d1) * (n2/d2) in lowest terms (den > 0). (false, ..) on overflow.
+pub fn kf_rat_mul(n1: i64, d1: i64, n2: i64, d2: i64) -> (bool, i64, i64) with Mut, Panic, Div {
+    if d1 <= 0 || d2 <= 0 || d1 > kf_lim() || d2 > kf_lim() { return (false, 0, 1) }
+    if kf_abs(n1) > kf_lim() || kf_abs(n2) > kf_lim() { return (false, 0, 1) }
+    if n1 == 0 || n2 == 0 { return (true, 0, 1) }
+    let g1 = kf_gcd(n1, d2)
+    let g2 = kf_gcd(n2, d1)
+    let a = n1 / g1
+    let b = n2 / g2
+    let c = d1 / g2
+    let d = d2 / g1
+    if !kf_mul_ok(a, b) || !kf_mul_ok(c, d) { return (false, 0, 1) }
+    (true, a * b, c * d)
+}
+
+pub fn kf_rat_add_pub(n1: i64, d1: i64, n2: i64, d2: i64) -> (bool, i64, i64) with Mut, Panic, Div {
+    kf_rat_add(n1, d1, n2, d2)
+}
+
+// Add one entry to the scratch form. A releasing entry merges into an existing
+// releasing entry of the same slot; a non-releasing entry is always appended.
+fn kf_s_add(src: i64, num: i64, den: i64, rel: i64, zk: i64) -> bool with Mut, Panic, Div {
+    if rel != 0 {
+        var i: i64 = 0
+        while i < KF_S_N {
+            if KF_S_REL[i as usize] != 0 && KF_S_SRC[i as usize] == src {
+                let r = kf_rat_add(KF_S_NUM[i as usize], KF_S_DEN[i as usize], num, den)
+                if !r.0 { return false }
+                var nz: i64 = 0
+                if r.1 == 0 {
+                    if KF_S_NUM[i as usize] != 0 && num != 0 {
+                        nz = 2
+                    } else {
+                        nz = if KF_S_ZK[i as usize] > zk { KF_S_ZK[i as usize] } else { zk }
+                    }
+                }
+                KF_S_NUM[i as usize] = r.1
+                KF_S_DEN[i as usize] = r.2
+                KF_S_ZK[i as usize] = nz
+                return true
+            }
+            i = i + 1
+        }
+    }
+    if KF_S_N >= 8 { return false }
+    let j = KF_S_N
+    KF_S_SRC[j as usize] = src
+    KF_S_NUM[j as usize] = num
+    KF_S_DEN[j as usize] = den
+    KF_S_REL[j as usize] = rel
+    KF_S_ZK[j as usize] = zk
+    KF_S_N = j + 1
+    true
+}
+
+// Load form `f` (1-based id) into the scratch, scaled by sgn_num/sgn_den.
+fn kf_s_load_scaled(f: i64, num: i64, den: i64) -> bool with Mut, Panic, Div {
+    if f == 0 - 1 { return true }
+    if f <= 0 || f > KF_COUNT { return false }
+    let base = (f - 1) * 8
+    let n = KF_N[(f - 1) as usize]
+    var j: i64 = 0
+    while j < n {
+        let k = (base + j) as usize
+        let r = kf_rat_mul(KF_NUM[k], KF_DEN[k], num, den)
+        if !r.0 { return false }
+        var zk = KF_ZK[k]
+        if r.1 == 0 && KF_NUM[k] != 0 { zk = 1 }
+        if !kf_s_add(KF_SRC[k], r.1, r.2, KF_REL[k], zk) { return false }
+        j = j + 1
+    }
+    true
+}
+
+// Commit the scratch as a form for source set `set_id`, or return 0. The
+// entries must cover EXACTLY the members of the set: a source missing from the
+// form would let a live term hide, a spare one would invent a trace.
+fn kf_s_commit(table: *mut NoiseSetTable, set_id: i64) -> i64 with Mut, Panic, Div {
+    if set_id <= 0 || set_id > (*table).count { return 0 }
+    if KF_COUNT >= kf_form_cap() { return 0 }
+    if KF_S_N <= 0 { return 0 }
+    var s: i64 = 0
+    while s < ns_source_cap() {
+        let w = ns_word_index(s)
+        let bit = ns_bit_in_word(s)
+        let member = ((ns_pos_word(table, set_id, w) | ns_neg_word(table, set_id, w)) & bit) != 0
+        var has = false
+        var j: i64 = 0
+        while j < KF_S_N {
+            if KF_S_SRC[j as usize] == s { has = true }
+            j = j + 1
+        }
+        if member != has { return 0 }
+        s = s + 1
+    }
+    let id0 = KF_COUNT
+    var zero: i64 = 1
+    var j2: i64 = 0
+    while j2 < KF_S_N {
+        let k = (id0 * 8 + j2) as usize
+        KF_SRC[k] = KF_S_SRC[j2 as usize]
+        KF_NUM[k] = KF_S_NUM[j2 as usize]
+        KF_DEN[k] = KF_S_DEN[j2 as usize]
+        KF_REL[k] = KF_S_REL[j2 as usize]
+        KF_ZK[k] = KF_S_ZK[j2 as usize]
+        if KF_S_NUM[j2 as usize] != 0 { zero = 0 }
+        j2 = j2 + 1
+    }
+    KF_SET[id0 as usize] = set_id
+    KF_N[id0 as usize] = KF_S_N
+    KF_ZERO[id0 as usize] = zero
+    KF_COUNT = id0 + 1
+    id0 + 1
+}
+
+// The form of a fresh Knightian source: coefficient +1.
+pub fn kf_source_form(table: *mut NoiseSetTable, set_id: i64, slot: i64, releasing: bool) -> i64 with Mut, Panic, Div {
+    KF_S_N = 0
+    var rel: i64 = 0
+    if releasing { rel = 1 }
+    if !kf_s_add(slot, 1, 1, rel, 0) { return 0 }
+    kf_s_commit(table, set_id)
+}
+
+// a + sgn*b for forms a, b (ids; -1 is the empty form, 0 unknown). sgn is 1 or -1.
+pub fn kf_form_add(table: *mut NoiseSetTable, sgn: i64, a: i64, b: i64, set_id: i64) -> i64 with Mut, Panic, Div {
+    if a == 0 || b == 0 { return 0 }
+    KF_S_N = 0
+    if !kf_s_load_scaled(a, 1, 1) { return 0 }
+    if !kf_s_load_scaled(b, sgn, 1) { return 0 }
+    kf_s_commit(table, set_id)
+}
+
+// a scaled by the exact rational num/den (den > 0).
+pub fn kf_form_scale(table: *mut NoiseSetTable, a: i64, num: i64, den: i64, set_id: i64) -> i64 with Mut, Panic, Div {
+    if a == 0 || den <= 0 { return 0 }
+    if a == 0 - 1 { return a }
+    KF_S_N = 0
+    if !kf_s_load_scaled(a, num, den) { return 0 }
+    kf_s_commit(table, set_id)
+}
+
+// `form` if it describes exactly source set `set_id`; -1 (empty form) for the
+// empty set; 0 (unknown) otherwise.
+pub fn kf_form_for_set(form: i64, set_id: i64) -> i64 with Mut, Panic, Div {
+    if set_id == 0 { return 0 - 1 }
+    if set_id < 0 { return 0 }
+    if form <= 0 || form > KF_COUNT { return 0 }
+    if KF_SET[(form - 1) as usize] != set_id { return 0 }
+    form
+}
+
+// True iff `form` describes `set_id` and every coefficient in it is proved 0.
+pub fn kf_released(form: i64, set_id: i64) -> bool with Mut, Panic, Div {
+    if set_id <= 0 || form <= 0 || form > KF_COUNT { return false }
+    if KF_SET[(form - 1) as usize] != set_id { return false }
+    KF_ZERO[(form - 1) as usize] == 1
+}
+
+// The Knightian set a precision requirement sees: empty when the value's every
+// Knightian term is a proved zero, otherwise the set itself.
+pub fn knight_ks_effective(set_id: i64, form: i64) -> i64 with Mut, Panic, Div {
+    if kf_released(form, set_id) { return 0 }
+    set_id
+}
+
+// Trace accessors (SOUNIO_NS_TRACE and type printing).
+pub fn kf_n(form: i64) -> i64 with Mut, Panic, Div {
+    if form <= 0 || form > KF_COUNT { return 0 }
+    KF_N[(form - 1) as usize]
+}
+pub fn kf_entry_src(form: i64, j: i64) -> i64 with Mut, Panic, Div { KF_SRC[((form - 1) * 8 + j) as usize] }
+pub fn kf_entry_num(form: i64, j: i64) -> i64 with Mut, Panic, Div { KF_NUM[((form - 1) * 8 + j) as usize] }
+pub fn kf_entry_den(form: i64, j: i64) -> i64 with Mut, Panic, Div { KF_DEN[((form - 1) * 8 + j) as usize] }
+pub fn kf_entry_rel(form: i64, j: i64) -> i64 with Mut, Panic, Div { KF_REL[((form - 1) * 8 + j) as usize] }
+pub fn kf_entry_zk(form: i64, j: i64) -> i64 with Mut, Panic, Div { KF_ZK[((form - 1) * 8 + j) as usize] }
+
+// Released-expression record shared with the lowerer: the checker proved that
+// the binary expression at (file, start, end, shape) has an all-zero Knightian
+// form, so the lowerer drops its affine terms. `shape` is a structural hash of
+// the expression, so two modules whose spans coincide do not release each
+// other's expressions.
+pub fn kr_cap() -> i64 { 512 }
+var KR_COUNT: i64 = 0
+var KR_FILE: [i64; 512] = [0; 512]
+var KR_START: [i64; 512] = [0; 512]
+var KR_END: [i64; 512] = [0; 512]
+var KR_SHAPE: [i64; 512] = [0; 512]
+
+pub fn knight_release_has(file: i64, start: i64, end: i64, shape: i64) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < KR_COUNT {
+        if KR_START[i as usize] == start && KR_END[i as usize] == end && KR_FILE[i as usize] == file && KR_SHAPE[i as usize] == shape {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// false when the record table is full (the caller then does not release).
+pub fn knight_release_mark(file: i64, start: i64, end: i64, shape: i64) -> bool with Mut, Panic, Div {
+    if knight_release_has(file, start, end, shape) { return true }
+    if KR_COUNT >= kr_cap() { return false }
+    let i = KR_COUNT
+    KR_FILE[i as usize] = file
+    KR_START[i as usize] = start
+    KR_END[i as usize] = end
+    KR_SHAPE[i as usize] = shape
+    KR_COUNT = i + 1
+    true
+}
+
+// Name of a Knightian source slot, for traces. (The table owns the bytes.)
+pub fn knight_source_site(tbl: *mut KnightSourceTable, slot: i64) -> i64 with Mut, Panic, Div {
+    if slot < 0 || slot >= (*tbl).count { return 0 - 1 }
+    (*tbl).site[slot as usize]
+}
+
+// Name of a Knightian source slot, for traces.
+pub fn knight_source_name(tbl: *mut KnightSourceTable, slot: i64) -> Name with Mut, Panic, Div {
+    var n = Name { buf: [0; 384], len: 0 }
+    if slot < 0 || slot >= (*tbl).count { return n }
+    let base = slot * 384
+    let len = (*tbl).name_len[slot as usize]
+    var i: i64 = 0
+    while i < len && i < 384 {
+        n.buf[i as usize] = (*tbl).name_buf[(base + i) as usize]
+        i = i + 1
+    }
+    n.len = len
+    n
+}

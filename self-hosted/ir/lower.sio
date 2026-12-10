@@ -5,6 +5,7 @@ module ir::lower
 use parser::ast::*
 use ir::ir::*
 use ir::knight_ir::{KnightRuntimeIds, ir_ensure_knight_runtime}
+use check::noise_sets::{knight_release_has}
 use ir::numeric_payload::{ir_wide_compile_pool_reset, ir_wide_compile_pool_intern_low}
 use check::specializer::{spec_dce_filter_with_global_marks, spec_dce_global_marks_ready, spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed}
 use io::trace::*
@@ -48576,6 +48577,26 @@ impl Lowerer {
         (lo, res)
     }
 
+    // ADR-032 Amendment A1.3: the checker proved every Knightian coefficient of
+    // this binary expression to be zero (a literal zero factor, or a same-identity
+    // cancellation over exact rationals) and recorded the expression by
+    // (file, span, shape). Its result carries no Knightian term: slot 63 (the
+    // affine handle) is cleared, so `.iv` is the point value. Nothing here reads a
+    // float coefficient; the static proof decides. The result is a fresh handle
+    // allocated by this very expression, so no other value is touched.
+    fn lower_binary_expr_release_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let r = self.lower_binary_expr_ref(e)
+        var lo = r.0
+        let dst = r.1
+        if (*e).kind == ExprKind::ExprBinary && knight_release_has((*e).span.file_id as i64, (*e).span.start, (*e).span.end, ast_binary_shape_hash((*e).bin_op, (*e).left, (*e).right)) {
+            let z = lo.fresh_reg()
+            lo = z.0
+            lo = lo.emit(ir_load_imm(z.1, 0))
+            lo = lo.emit(ir_field_set(dst, 63, z.1, ir_empty_name()))
+        }
+        (lo, dst)
+    }
+
     fn lower_binary_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         let saved_site = LOWER_CUR_SITE
         LOWER_CUR_SITE = lower_site_of_span((*e).span)
@@ -53479,7 +53500,7 @@ impl Lowerer {
             return self.lower_scalar_literal_expr_ref(e)
         }
         if e.kind == ExprKind::ExprBinary {
-            return self.lower_binary_expr_ref(e)
+            return self.lower_binary_expr_release_ref(e)
         }
         if e.kind == ExprKind::ExprIf {
             return self.lower_if_expr_ref(e)
@@ -53787,7 +53808,7 @@ impl Lowerer {
         } else if e.kind == ExprKind::ExprCall {
             self.lower_call_expr_ref(e)
         } else if e.kind == ExprKind::ExprBinary {
-            self.lower_binary_expr_ref(e)
+            self.lower_binary_expr_release_ref(e)
         } else if e.kind == ExprKind::ExprUnary {
             self.lower_unary_expr_ref(e)
         } else if e.kind == ExprKind::ExprFieldAccess {
