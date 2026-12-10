@@ -119,7 +119,8 @@ std::uint32_t exp_formula(std::uint32_t x, bool canonical_nan) {
     const std::uint32_t p1 = det_fma(p0, r, 0x3d2aaa2fu).bits;
     const std::uint32_t p2 = det_fma(p1, r, 0x3e2aaa48u).bits;
     const std::uint32_t p3 = det_fma(p2, r, 0x3f000000u).bits;
-    const std::uint32_t p = det_fma(p3, r, 0x3f800000u).bits;
+    const std::uint32_t p4 = det_fma(p3, r, 0x3f800000u).bits;
+    const std::uint32_t p = det_fma(p4, r, 0x3f800000u).bits;
     const std::int64_t k1 = arithmetic_shift_right1(k);
     const std::int64_t k2 = k - k1;
     const std::uint32_t s1 = scale_bits(k1);
@@ -150,7 +151,8 @@ Eval exp_eval(std::uint32_t x) {
     const std::uint32_t p1 = det_fma(p0, r, 0x3d2aaa2fu).bits;
     const std::uint32_t p2 = det_fma(p1, r, 0x3e2aaa48u).bits;
     const std::uint32_t p3 = det_fma(p2, r, 0x3f000000u).bits;
-    const std::uint32_t p = det_fma(p3, r, 0x3f800000u).bits;
+    const std::uint32_t p4 = det_fma(p3, r, 0x3f800000u).bits;
+    const std::uint32_t p = det_fma(p4, r, 0x3f800000u).bits;
     const std::int64_t k1 = arithmetic_shift_right1(k);
     const std::int64_t k2 = k - k1;
     const std::uint32_t s1 = scale_bits(k1);
