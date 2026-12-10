@@ -87,6 +87,35 @@ theorem expF32_ge_hi (x : UInt32) (hNaN : ¬ isNaN x) (hHi : geHi x) :
   have hNaN' : ¬ decode x = .nan := hNaN
   simp [expF32, hNaN', hnotLo, hHi]
 
+/-! Concrete edge witnesses.  These are finite statements about the executable
+    model; the exhaustive class counts belong to the C++ twin receipt. -/
+
+theorem expF32_pos_zero : expF32 0x00000000 = 0x3f800000 := by decide
+
+theorem expF32_neg_zero : expF32 0x80000000 = 0x3f800000 := by decide
+
+theorem expF32_pos_subnormal_edge : expF32 0x00000001 = 0x3f800000 := by decide
+
+theorem expF32_neg_subnormal_edge : expF32 0x80000001 = 0x3f800000 := by decide
+
+theorem expF32_pos_inf : expF32 0x7f800000 = 0x7f800000 := by decide
+
+theorem expF32_neg_inf : expF32 0xff800000 = 0x00000000 := by decide
+
+theorem expF32_low_threshold : expF32 0xc2aeac50 = 0x00000000 := by decide
+
+theorem expF32_low_neighbor : expF32 0xc2aeac4f = 0x00800013 := by
+  set_option maxRecDepth 100000 in decide
+
+theorem expF32_high_threshold : expF32 0x42b17218 = 0x7f800000 := by decide
+
+theorem expF32_high_neighbor : expF32 0x42b17217 = 0x7f7fffc2 := by
+  set_option maxRecDepth 100000 in decide
+
+theorem expF32_pos_subnormal_max : expF32 0x007fffff = 0x3f800000 := by decide
+
+theorem expF32_neg_subnormal_max : expF32 0x807fffff = 0x3f800000 := by decide
+
 theorem decode_roundFin_not_nan (t : Tininess) (p : Bool) (m : Nat) (e : Int)
     (hm : m ≠ 0) : decode (roundFin t p m e) ≠ .nan := by
   rw [roundFin_eq]
