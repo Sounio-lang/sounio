@@ -1,0 +1,220 @@
+//@ run-pass
+//@ requires: madaros
+//@ timeout: 90
+//@ expect-stdout: S3_EXGAUSSIAN_E2E_OK
+// ADR-036 Station S3 verification: cleaning, erfcx logpdf, MLE, 3x3 Hessian covariance,
+// bootstrap fallback, competing models (LN/IG), Akaike weights, split-half SB, and MC calibration.
+
+use math::pure::{abs, cos, exp, ln, pi, sqrt}
+use epistemic::covariance::{cov_get, cov_is_positive_definite}
+use fmri::rt_exgaussian::{
+    rt_sec_to_ms, erfcx_f64, exgauss_logpdf, clean_rt_trials,
+    fit_exgauss_mle, fit_rt_exgaussian_full, fit_split_half_odd_even,
+    spearman_brown, icc_2_1
+}
+
+fn print_digits_12(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 12 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn rng_next(state: &!u64) -> u64 with Mut {
+    var x = *state
+    if x == (0 as u64) { x = 0x9e3779b97f4a7c15 as u64 }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+fn rng_u01(state: &!u64) -> f64 with Mut {
+    let r = rng_next(state) >> 11
+    var u = (r as f64) * (1.0 / 9007199254740992.0)
+    if u < 1.0e-12 { u = 1.0e-12 }
+    if u > 1.0 - 1.0e-12 { u = 1.0 - 1.0e-12 }
+    u
+}
+
+fn sample_exgauss(state: &!u64, mu: f64, sigma: f64, tau: f64) -> f64 with Mut, Div, Panic {
+    let u1 = rng_u01(state)
+    let u2 = rng_u01(state)
+    let u3 = rng_u01(state)
+    let z = sqrt(0.0 - 2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+    let e = (0.0 - tau) * ln(u3)
+    mu + sigma * z + e
+}
+
+fn pearson_slice(x: &[f64; 1000], y: &[f64; 1000], n: i64) -> f64 with Mut, Div, Panic {
+    var sx = 0.0; var sy = 0.0
+    var i: i64 = 0
+    while i < n { sx = sx + x[i as usize]; sy = sy + y[i as usize]; i = i + 1 }
+    let mx = sx / (n as f64); let my = sy / (n as f64)
+    var cov = 0.0; var vx = 0.0; var vy = 0.0
+    i = 0
+    while i < n {
+        let dx = x[i as usize] - mx; let dy = y[i as usize] - my
+        cov = cov + dx * dy; vx = vx + dx * dx; vy = vy + dy * dy
+        i = i + 1
+    }
+    cov / (sqrt(vx) * sqrt(vy))
+}
+
+fn main() -> i32 with Mut, Div, Panic, IO {
+    // 1. Unit conversion & cleaning check (correct == 1, rt_ms >= 120.0)
+    if abs(rt_sec_to_ms(0.55) - 550.0) > 1.0e-12 { return 1 }
+    var raw_rt: [f64; 512] = [0.0; 512]
+    var corr_flag: [i64; 512] = [0; 512]
+    raw_rt[0] = 95.0;  corr_flag[0] = 1  // fast < 120ms -> out
+    raw_rt[1] = 450.0; corr_flag[1] = 0  // incorrect -> out
+    raw_rt[2] = 400.0; corr_flag[2] = 1
+    raw_rt[3] = 500.0; corr_flag[3] = 1
+    raw_rt[4] = 600.0; corr_flag[4] = 1
+    raw_rt[5] = 700.0; corr_flag[5] = 1
+    var cleaned: [f64; 512] = [0.0; 512]
+    let csum = clean_rt_trials(&raw_rt, &corr_flag, 6, &!cleaned)
+    if csum.n_valid != 4 || csum.n_excluded_fast != 1 || csum.n_excluded_incorrect != 1 { return 2 }
+    if abs(csum.mean_ms - 550.0) > 1.0e-12 { return 3 }
+
+    // 2. Log-density stability check across small/moderate/large tau
+    let lp_small_tau = exgauss_logpdf(410.0, 400.0, 40.0, 0.5)
+    let lp_mod_tau = exgauss_logpdf(520.0, 400.0, 40.0, 100.0)
+    let lp_tail = exgauss_logpdf(1400.0, 400.0, 40.0, 100.0)
+    print("S3_ERFCX_2="); print_digits_12(erfcx_f64(2.0)); print("\n")
+    print("S3_ERFCX_30="); print_digits_12(erfcx_f64(30.0)); print("\n")
+    print("S3_LP_SMALL="); print_digits_12(lp_small_tau); print("\n")
+    print("S3_LP_MOD="); print_digits_12(lp_mod_tau); print("\n")
+    print("S3_LP_TAIL="); print_digits_12(lp_tail); print("\n")
+
+    // 3. Fixed n = 300 synthetic dataset at (400, 40, 100) ms for twin comparison
+    var rng: u64 = 0x2026121011300001 as u64
+    var rt300: [f64; 512] = [0.0; 512]
+    var flag300: [i64; 512] = [1; 512]
+    var i: i64 = 0
+    while i < 300 {
+        var v = sample_exgauss(&!rng, 400.0, 40.0, 100.0)
+        if v < 120.0 { v = 120.0 }
+        rt300[i as usize] = v
+        print("S3_DATA300 "); print(i); print(" "); print_digits_12(v); print("\n")
+        i = i + 1
+    }
+    let fit300 = fit_rt_exgaussian_full(&rt300, &flag300, 300, 42 as u64)
+    if fit300.bootstrap_triggered || !fit300.hessian_pd { return 4 }
+    if !cov_is_positive_definite(&fit300.cov) { return 5 }
+    if fit300.confidence != 1000 && !fit300.low_confidence_aic { return 6 }
+
+    print("S3_FIT300_MU="); print_digits_12(fit300.mu_ms); print("\n")
+    print("S3_FIT300_SIGMA="); print_digits_12(fit300.sigma_ms); print("\n")
+    print("S3_FIT300_TAU="); print_digits_12(fit300.tau_ms); print("\n")
+    print("S3_FIT300_SE_MU="); print_digits_12(fit300.se_mu_ms); print("\n")
+    print("S3_FIT300_SE_SIG="); print_digits_12(fit300.se_sigma_ms); print("\n")
+    print("S3_FIT300_SE_TAU="); print_digits_12(fit300.se_tau_ms); print("\n")
+    print("S3_FIT300_COV_02="); print_digits_12(cov_get(&fit300.cov, 0, 2)); print("\n")
+    print("S3_FIT300_LL_EXG="); print_digits_12(fit300.loglik_exgauss); print("\n")
+    print("S3_FIT300_LL_LN="); print_digits_12(fit300.loglik_lognormal); print("\n")
+    print("S3_FIT300_LL_IG="); print_digits_12(fit300.loglik_invgauss); print("\n")
+    print("S3_FIT300_AIC_EXG="); print_digits_12(fit300.aic_exgauss); print("\n")
+    print("S3_FIT300_W_EXG="); print_digits_12(fit300.weight_exgauss); print("\n")
+
+    // Split-half & Spearman-Brown check on n = 300 sample
+    let sh300 = fit_split_half_odd_even(&rt300, 300)
+    if sh300.n_even != 150 || sh300.n_odd != 150 { return 7 }
+    if abs(spearman_brown(0.6) - 0.75) > 1.0e-12 { return 8 }
+
+    // 4. Fixed n = 48 sample (ds000102 pooled size): must trigger bootstrap & lower confidence
+    var rt48: [f64; 512] = [0.0; 512]
+    var flag48: [i64; 512] = [1; 512]
+    i = 0
+    while i < 48 {
+        rt48[i as usize] = rt300[i as usize]
+        i = i + 1
+    }
+    let fit48 = fit_rt_exgaussian_full(&rt48, &flag48, 48, 777 as u64)
+    if !fit48.bootstrap_triggered || fit48.bootstrap_valid < 180 || fit48.confidence >= 1000 { return 9 }
+    print("S3_FIT48_CONF="); println(fit48.confidence)
+    print("S3_FIT48_BOOT_SE_TAU="); print_digits_12(fit48.boot_se_tau_ms); print("\n")
+
+    // 5. Monte Carlo calibration: R = 200 replicates at n = 300 vs n = 48 (400, 40, 100) ms
+    let n_rep: i64 = 200
+    var cov_mu_300: i64 = 0
+    var cov_sig_300: i64 = 0
+    var cov_tau_300: i64 = 0
+    var cov_tau_48: i64 = 0
+    var mu_hats: [f64; 1000] = [0.0; 1000]
+    var tau_hats: [f64; 1000] = [0.0; 1000]
+    var mc_rng: u64 = 0x5151333377779999 as u64
+    var rep: i64 = 0
+    while rep < n_rep {
+        var r300: [f64; 512] = [0.0; 512]
+        var j: i64 = 0
+        while j < 300 {
+            r300[j as usize] = sample_exgauss(&!mc_rng, 400.0, 40.0, 100.0)
+            j = j + 1
+        }
+        let m300 = fit_exgauss_mle(&r300, 300)
+        mu_hats[rep as usize] = m300.mu_ms
+        tau_hats[rep as usize] = m300.tau_ms
+        if m300.hessian_pd {
+            let smu = sqrt(cov_get(&m300.cov, 0, 0))
+            let ssig = sqrt(cov_get(&m300.cov, 1, 1))
+            let stau = sqrt(cov_get(&m300.cov, 2, 2))
+            if abs(m300.mu_ms - 400.0) <= 1.96 * smu { cov_mu_300 = cov_mu_300 + 1 }
+            if abs(m300.sigma_ms - 40.0) <= 1.96 * ssig { cov_sig_300 = cov_sig_300 + 1 }
+            if abs(m300.tau_ms - 100.0) <= 1.96 * stau { cov_tau_300 = cov_tau_300 + 1 }
+        }
+
+        // n = 48 subset
+        let m48 = fit_exgauss_mle(&r300, 48)
+        if m48.hessian_pd {
+            let stau48 = sqrt(cov_get(&m48.cov, 2, 2))
+            if abs(m48.tau_ms - 100.0) <= 1.96 * stau48 { cov_tau_48 = cov_tau_48 + 1 }
+        }
+        rep = rep + 1
+    }
+
+    let corr_mu_tau = pearson_slice(&mu_hats, &tau_hats, n_rep)
+    let cmu = (cov_mu_300 as f64) / (n_rep as f64)
+    let csig = (cov_sig_300 as f64) / (n_rep as f64)
+    let ctau = (cov_tau_300 as f64) / (n_rep as f64)
+    let ctau48 = (cov_tau_48 as f64) / (n_rep as f64)
+    print("S3_MC_N300_COV_MU="); print_digits_12(cmu); print("\n")
+    print("S3_MC_N300_COV_SIG="); print_digits_12(csig); print("\n")
+    print("S3_MC_N300_COV_TAU="); print_digits_12(ctau); print("\n")
+    print("S3_MC_N300_CORR_MU_TAU="); print_digits_12(corr_mu_tau); print("\n")
+    print("S3_MC_N48_COV_TAU="); print_digits_12(ctau48); print("\n")
+
+    if corr_mu_tau > -0.5 || corr_mu_tau < -0.9 { return 10 }
+    if ctau48 >= 0.93 { return 11 }
+
+    // ICC(2,1) sanity check on correlated paired observations
+    var ix: [f64; 100] = [0.0; 100]
+    var iy: [f64; 100] = [0.0; 100]
+    i = 0
+    while i < 10 {
+        ix[i as usize] = 400.0 + 10.0 * (i as f64)
+        iy[i as usize] = 400.0 + 10.0 * (i as f64)
+        i = i + 1
+    }
+    if abs(icc_2_1(&ix, &iy, 10) - 1.0) > 1.0e-12 { return 12 }
+
+    print("S3_EXGAUSSIAN_E2E_OK\n")
+    0
+}

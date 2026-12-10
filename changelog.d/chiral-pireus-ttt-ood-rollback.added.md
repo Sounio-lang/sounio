@@ -1,0 +1,1 @@
+Add certified `stdlib/ssm/chiral_pireus_ttt.sio` (`Chiral-PIREUS TTT-SSM` built on Variant D `E344+E348+E349` with EWMA innovation-variance gate and `W=256` scalar circular ring buffer for zero-checkpoint OOD rollback), `tests/run-pass/chiral_pireus_ttt_ood_rollback.sio`, and the 4-baseline live NVIDIA L4 benchmark (`benchmarks/ssm/chiral_pireus_ttt_ood_rollback_l4.sio`).

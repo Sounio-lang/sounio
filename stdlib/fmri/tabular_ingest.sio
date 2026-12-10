@@ -1,0 +1,1076 @@
+// fmri::tabular_ingest — Typed Tabular Ingestion, Provenance & Exact 17-Digit IEEE-754 CSV Round-Trip (ADR-036 S2)
+//
+// Implements:
+// - Provenance tracking (TabularProvenance with SHA-256 digest, tool name/version, dims, peak bytes)
+// - Pure-Sounio exact IEEE-754 f64 <-> decimal (ISO C %.17g) formatting & parsing via base-10^9 BigInt
+// - Typed ingestion over stdlib/data/csv_reader.sio + collections::{numeric_buffer, integer_buffer}:
+//   * TrialRtTable (trial RTs, accuracy flags, condition codes)
+//   * RoiTimeseriesTable (T x R BOLD matrix + T task weights)
+//   * CovariateTable (N x P subject covariate matrix)
+// - Streaming / chunked NumericBuffer 17-digit CSV round-trip for 10^6+ rows
+//
+// References:
+// - ADR-036 §3 & §4 (Station S2)
+
+use math::pure::{is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_status, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_push, numeric_buffer_close,
+    numeric_matrix, numeric_matrix_at, numeric_matrix_set
+}
+use collections::integer_buffer::{
+    IntegerBuffer,
+    integer_buffer_new, integer_buffer_status, integer_buffer_len,
+    integer_buffer_at, integer_buffer_push, integer_buffer_close
+}
+use data::csv_reader::{
+    CsvReader, CsvRange,
+    csv_open, csv_open_file, csv_cols, csv_next_row, csv_col, csv_int,
+    csv_field_range, csv_byte
+}
+use crypto::sha256::{
+    SHA256State, SHA256Digest,
+    sha256_init, sha256_update_byte, sha256_update_string, sha256_finalize, sha256_digest_byte
+}
+
+// ============================================================================
+// PROVENANCE & SHA-256 HELPERS
+// ============================================================================
+
+pub struct TabularProvenance {
+    pub status: i64,
+    pub source_path: string,
+    pub tool_name: string,
+    pub tool_version: string,
+    pub sha256_hex: string,
+    pub n_rows: i64,
+    pub n_cols: i64,
+    pub total_bytes: i64,
+    pub peak_buffer_bytes: i64,
+}
+
+fn hex_nibble(n: i64) -> string with Panic {
+    str_slice("0123456789abcdef", n, n + 1)
+}
+
+pub fn sha256_digest_to_hex(d: &SHA256Digest) -> string with Mut, Div, Panic {
+    var out = ""
+    var i: i32 = 0
+    while i < 32 {
+        let b = sha256_digest_byte(d, i)
+        out = str_concat(out, hex_nibble((b >> 4) & 15))
+        out = str_concat(out, hex_nibble(b & 15))
+        i = i + 1
+    }
+    out
+}
+
+pub fn sha256_string_hex(text: string) -> string with Mut, Div, Panic {
+    var st = sha256_init()
+    sha256_update_string(&!st, text)
+    let dig = sha256_finalize(st)
+    sha256_digest_to_hex(&dig)
+}
+
+pub fn sha256_file_hex(path: string) -> string with IO, Mut, Div, Panic {
+    let text = read_file(path)
+    sha256_string_hex(text)
+}
+
+// ============================================================================
+// BASE-10^9 BIGINT FOR EXACT IEEE-754 <-> %.17g CONVERSION
+// ============================================================================
+
+struct BigInt96 {
+    limbs: [i64; 96],
+    len: i64,
+}
+
+fn bi_zero() -> BigInt96 {
+    BigInt96 { limbs: [0; 96], len: 1 }
+}
+
+fn bi_from_u64(v0: i64) -> BigInt96 with Mut, Div, Panic {
+    var bi = bi_zero()
+    let base: i64 = 1000000000
+    var v = v0
+    if v == 0 { return bi }
+    var idx: i64 = 0
+    while v > 0 && idx < 96 {
+        bi.limbs[idx as usize] = v % base
+        v = v / base
+        idx = idx + 1
+    }
+    bi.len = idx
+    bi
+}
+
+fn bi_mul_small(bi: &!BigInt96, m: i64) with Mut, Div, Panic {
+    let base: i64 = 1000000000
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < (*bi).len {
+        let cur = (*bi).limbs[i as usize] * m + carry
+        (*bi).limbs[i as usize] = cur % base
+        carry = cur / base
+        i = i + 1
+    }
+    while carry > 0 && (*bi).len < 96 {
+        (*bi).limbs[(*bi).len as usize] = carry % base
+        carry = carry / base
+        (*bi).len = (*bi).len + 1
+    }
+}
+
+fn bi_add_small(bi: &!BigInt96, a: i64) with Mut, Div, Panic {
+    let base: i64 = 1000000000
+    var carry = a
+    var i: i64 = 0
+    while carry > 0 && i < (*bi).len {
+        let cur = (*bi).limbs[i as usize] + carry
+        (*bi).limbs[i as usize] = cur % base
+        carry = cur / base
+        i = i + 1
+    }
+    while carry > 0 && (*bi).len < 96 {
+        (*bi).limbs[(*bi).len as usize] = carry % base
+        carry = carry / base
+        (*bi).len = (*bi).len + 1
+    }
+}
+
+fn bi_mul_pow2(bi: &!BigInt96, k0: i64) with Mut, Div, Panic {
+    var k = k0
+    while k >= 30 {
+        bi_mul_small(bi, 1073741824) // 2^30
+        k = k - 30
+    }
+    if k > 0 {
+        var p: i64 = 1
+        var j: i64 = 0
+        while j < k { p = p * 2; j = j + 1 }
+        bi_mul_small(bi, p)
+    }
+}
+
+fn bi_mul_pow5(bi: &!BigInt96, k0: i64) with Mut, Div, Panic {
+    var k = k0
+    while k >= 13 {
+        bi_mul_small(bi, 1220703125) // 5^13
+        k = k - 13
+    }
+    if k > 0 {
+        var p: i64 = 1
+        var j: i64 = 0
+        while j < k { p = p * 5; j = j + 1 }
+        bi_mul_small(bi, p)
+    }
+}
+
+fn bi_cmp(a: &BigInt96, b: &BigInt96) -> i64 with Mut, Panic {
+    if (*a).len != (*b).len {
+        if (*a).len < (*b).len { return 0 - 1 } else { return 1 }
+    }
+    var i = (*a).len - 1
+    while i >= 0 {
+        let av = (*a).limbs[i as usize]
+        let bv = (*b).limbs[i as usize]
+        if av < bv { return 0 - 1 }
+        if av > bv { return 1 }
+        i = i - 1
+    }
+    0
+}
+
+// ============================================================================
+// EXACT IEEE-754 f64 -> ISO C %.17g FORMATTER
+// ============================================================================
+
+fn emit_byte(buf: &![i8; 64], pos: &!i64, ch: i64) with Mut, Panic {
+    if *pos < 64 {
+        buf[*pos as usize] = ch as i8
+        *pos = *pos + 1
+    }
+}
+
+fn emit_int_digits(buf: &![i8; 64], pos: &!i64, v0: i64, min_width: i64) with Mut, Div, Panic {
+    var digs: [i64; 16] = [0; 16]
+    var nd: i64 = 0
+    var v = v0
+    if v == 0 {
+        digs[0] = 0
+        nd = 1
+    } else {
+        while v > 0 && nd < 16 {
+            digs[nd as usize] = v % 10
+            v = v / 10
+            nd = nd + 1
+        }
+    }
+    var p = nd
+    while p < min_width {
+        emit_byte(buf, pos, 48)
+        p = p + 1
+    }
+    var k = nd - 1
+    while k >= 0 {
+        emit_byte(buf, pos, 48 + digs[k as usize])
+        k = k - 1
+    }
+}
+
+pub fn format_f64_17g_into(x: f64, out: &![i8; 64]) -> i64 with Mut, Div, Panic {
+    var pos: i64 = 0
+    let bits = f64_to_bits(x)
+    let neg = bits < 0
+    let exp_bits = (bits >> 52) & 2047
+    let mant_bits = bits & 4503599627370495
+
+    if exp_bits == 2047 {
+        if mant_bits != 0 {
+            emit_byte(out, &!pos, 110); emit_byte(out, &!pos, 97); emit_byte(out, &!pos, 110) // nan
+            return pos
+        }
+        if neg { emit_byte(out, &!pos, 45) }
+        emit_byte(out, &!pos, 105); emit_byte(out, &!pos, 110); emit_byte(out, &!pos, 102) // inf
+        return pos
+    }
+
+    if exp_bits == 0 && mant_bits == 0 {
+        if neg { emit_byte(out, &!pos, 45) }
+        emit_byte(out, &!pos, 48)
+        return pos
+    }
+
+    var sig = mant_bits
+    var e2: i64 = 0
+    if exp_bits == 0 {
+        e2 = 0 - 1074
+    } else {
+        sig = sig | 4503599627370496
+        e2 = exp_bits - 1075
+    }
+    while e2 < 0 && (sig & 1) == 0 {
+        sig = sig >> 1
+        e2 = e2 + 1
+    }
+
+    var n = bi_from_u64(sig)
+    var dec_shift: i64 = 0
+    if e2 >= 0 {
+        bi_mul_pow2(&!n, e2)
+    } else {
+        bi_mul_pow5(&!n, 0 - e2)
+        dec_shift = e2
+    }
+
+    // Read top limb digit count
+    let top_v = n.limbs[(n.len - 1) as usize]
+    var top_digs: [i64; 9] = [0; 9]
+    var top_len: i64 = 0
+    var tv = top_v
+    if tv == 0 {
+        top_digs[0] = 0
+        top_len = 1
+    } else {
+        while tv > 0 {
+            top_digs[top_len as usize] = tv % 10
+            tv = tv / 10
+            top_len = top_len + 1
+        }
+    }
+
+    let total_digits = (n.len - 1) * 9 + top_len
+    var exp10 = total_digits - 1 + dec_shift
+
+    var d: [i64; 18] = [0; 18]
+    var d_cnt: i64 = 0
+    var sticky = false
+
+    // Extract top limb digits (most significant first)
+    var k = top_len - 1
+    while k >= 0 {
+        let dig = top_digs[k as usize]
+        if d_cnt < 18 {
+            d[d_cnt as usize] = dig
+            d_cnt = d_cnt + 1
+        } else if dig != 0 {
+            sticky = true
+        }
+        k = k - 1
+    }
+
+    // Extract remaining limbs (9 digits each)
+    var li = n.len - 2
+    while li >= 0 {
+        let lv = n.limbs[li as usize]
+        if d_cnt >= 18 {
+            if lv != 0 {
+                sticky = true
+                break
+            }
+            li = li - 1
+            continue
+        }
+        var chunk: [i64; 9] = [0; 9]
+        var tmp = lv
+        var c: i64 = 0
+        while c < 9 {
+            chunk[c as usize] = tmp % 10
+            tmp = tmp / 10
+            c = c + 1
+        }
+        c = 8
+        while c >= 0 {
+            if d_cnt < 18 {
+                d[d_cnt as usize] = chunk[c as usize]
+                d_cnt = d_cnt + 1
+            } else if chunk[c as usize] != 0 {
+                sticky = true
+            }
+            c = c - 1
+        }
+        li = li - 1
+    }
+
+    // Round to 17 significant digits (round-half-to-even)
+    if d_cnt == 18 {
+        let g = d[17]
+        let odd_last = (d[16] % 2) == 1
+        if g > 5 || (g == 5 && (sticky || odd_last)) {
+            var carry: i64 = 1
+            var j: i64 = 16
+            while j >= 0 && carry > 0 {
+                let s = d[j as usize] + carry
+                if s >= 10 {
+                    d[j as usize] = s - 10
+                    carry = 1
+                } else {
+                    d[j as usize] = s
+                    carry = 0
+                }
+                j = j - 1
+            }
+            if carry > 0 {
+                d[0] = 1
+                j = 1
+                while j < 17 { d[j as usize] = 0; j = j + 1 }
+                exp10 = exp10 + 1
+            }
+        }
+    }
+
+    var sig_len = d_cnt
+    if sig_len > 17 { sig_len = 17 }
+    while sig_len > 1 && d[(sig_len - 1) as usize] == 0 {
+        sig_len = sig_len - 1
+    }
+
+    if neg { emit_byte(out, &!pos, 45) }
+
+    if exp10 >= -4 && exp10 < 17 {
+        if exp10 < 0 {
+            emit_byte(out, &!pos, 48) // '0'
+            emit_byte(out, &!pos, 46) // '.'
+            var z: i64 = 0
+            let nz = (0 - exp10) - 1
+            while z < nz { emit_byte(out, &!pos, 48); z = z + 1 }
+            var j: i64 = 0
+            while j < sig_len { emit_byte(out, &!pos, 48 + d[j as usize]); j = j + 1 }
+        } else if sig_len <= exp10 + 1 {
+            var j: i64 = 0
+            while j < sig_len { emit_byte(out, &!pos, 48 + d[j as usize]); j = j + 1 }
+            var z = sig_len
+            while z < exp10 + 1 { emit_byte(out, &!pos, 48); z = z + 1 }
+        } else {
+            var j: i64 = 0
+            while j < exp10 + 1 { emit_byte(out, &!pos, 48 + d[j as usize]); j = j + 1 }
+            emit_byte(out, &!pos, 46)
+            while j < sig_len { emit_byte(out, &!pos, 48 + d[j as usize]); j = j + 1 }
+        }
+    } else {
+        emit_byte(out, &!pos, 48 + d[0])
+        if sig_len > 1 {
+            emit_byte(out, &!pos, 46)
+            var j: i64 = 1
+            while j < sig_len { emit_byte(out, &!pos, 48 + d[j as usize]); j = j + 1 }
+        }
+        emit_byte(out, &!pos, 101) // 'e'
+        if exp10 < 0 {
+            emit_byte(out, &!pos, 45)
+            emit_int_digits(out, &!pos, 0 - exp10, 2)
+        } else {
+            emit_byte(out, &!pos, 43)
+            emit_int_digits(out, &!pos, exp10, 2)
+        }
+    }
+    pos
+}
+
+// ============================================================================
+// EXACT DECIMAL -> IEEE-754 f64 PARSER
+// ============================================================================
+
+fn pow10_exact_f64(e: i64) -> f64 with Mut {
+    var r = 1.0
+    var k: i64 = 0
+    while k < e { r = r * 10.0; k = k + 1 }
+    r
+}
+
+// Compare decimal (mant_bi * 10^exp10) against binary (m_bin * 2^e2)
+// Returns -1 if dec < bin, 0 if equal, +1 if dec > bin.
+fn cmp_dec_vs_bin(dec_bi: &BigInt96, exp10: i64, m_bin: i64, e2: i64) -> i64 with Mut, Div, Panic {
+    var lhs = *dec_bi
+    var rhs = bi_from_u64(m_bin)
+    if exp10 >= 0 {
+        bi_mul_pow5(&!lhs, exp10)
+    } else {
+        bi_mul_pow5(&!rhs, 0 - exp10)
+    }
+    let p2 = e2 - exp10
+    if p2 >= 0 {
+        bi_mul_pow2(&!rhs, p2)
+    } else {
+        bi_mul_pow2(&!lhs, 0 - p2)
+    }
+    bi_cmp(&lhs, &rhs)
+}
+
+pub fn parse_f64_exact(s: string, start: i64, stop: i64) -> f64 with Mut, Div, Panic {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 { neg = true; i = i + 1 }
+        else if c0 == 43 { i = i + 1 }
+    }
+    if i >= stop { return 0.0 }
+
+    let first_c = str_char_at(s, i) as i64
+    if first_c == 110 || first_c == 78 { // nan / NaN
+        return bits_to_f64(9221120237041090560)
+    }
+    if first_c == 105 || first_c == 73 { // inf / Inf
+        let inf_bits = if neg { 0 - 4503599627370496 } else { 9218868437227405312 }
+        return bits_to_f64(inf_bits)
+    }
+
+    var mant: i64 = 0
+    var n_sig: i64 = 0
+    var seen_dot = false
+    var seen_nonzero = false
+    var dec_bi = bi_zero()
+    var use_big = false
+    var kept_digits: i64 = 0
+    var exp10_mant: i64 = 0
+    var exp10_full: i64 = 0
+
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 {
+            if seen_dot { break }
+            seen_dot = true
+            i = i + 1
+            continue
+        }
+        if c == 101 || c == 69 { break }
+        if c < 48 || c > 57 { break }
+        let d = c - 48
+        if d == 0 && !seen_nonzero {
+            if seen_dot {
+                exp10_mant = exp10_mant - 1
+                exp10_full = exp10_full - 1
+            }
+            i = i + 1
+            continue
+        }
+        seen_nonzero = true
+        if n_sig < 18 {
+            mant = mant * 10 + d
+            n_sig = n_sig + 1
+            if seen_dot { exp10_mant = exp10_mant - 1 }
+        } else {
+            use_big = true
+            if !seen_dot { exp10_mant = exp10_mant + 1 }
+        }
+        if kept_digits < 768 {
+            if kept_digits == 0 {
+                dec_bi = bi_from_u64(d)
+            } else {
+                bi_mul_small(&!dec_bi, 10)
+                bi_add_small(&!dec_bi, d)
+            }
+            kept_digits = kept_digits + 1
+            if seen_dot { exp10_full = exp10_full - 1 }
+        } else {
+            if !seen_dot { exp10_full = exp10_full + 1 }
+            if d != 0 && (dec_bi.limbs[0] % 2 == 0) {
+                bi_add_small(&!dec_bi, 1)
+            }
+        }
+        i = i + 1
+    }
+
+    var exp_part: i64 = 0
+    if i < stop {
+        let ce = str_char_at(s, i) as i64
+        if ce == 101 || ce == 69 {
+            i = i + 1
+            var exp_neg = false
+            if i < stop {
+                let cs = str_char_at(s, i) as i64
+                if cs == 45 { exp_neg = true; i = i + 1 }
+                else if cs == 43 { i = i + 1 }
+            }
+            while i < stop {
+                let cd = (str_char_at(s, i) as i64) - 48
+                if cd < 0 || cd > 9 { break }
+                if exp_part < 100000 { exp_part = exp_part * 10 + cd }
+                i = i + 1
+            }
+            if exp_neg { exp_part = 0 - exp_part }
+        }
+    }
+
+    if mant == 0 {
+        if neg { return bits_to_f64(0 - 9223372036854775807 - 1) } // -0.0
+        return 0.0
+    }
+
+    exp10_mant = exp10_mant + exp_part
+    exp10_full = exp10_full + exp_part
+
+    // Clinger fast path: exact when mant < 2^53 and |exp10| <= 22
+    if !use_big && mant <= 9007199254740991 && exp10_mant >= -22 && exp10_mant <= 22 {
+        var v = mant as f64
+        if exp10_mant > 0 { v = v * pow10_exact_f64(exp10_mant) }
+        else if exp10_mant < 0 { v = v / pow10_exact_f64(0 - exp10_mant) }
+        if neg { return 0.0 - v } else { return v }
+    }
+
+    if exp10_full + kept_digits > 310 {
+        let inf_bits = if neg { 0 - 4503599627370496 } else { 9218868437227405312 }
+        return bits_to_f64(inf_bits)
+    }
+    if exp10_full + kept_digits < -326 {
+        if neg { return bits_to_f64(0 - 9223372036854775807 - 1) }
+        return 0.0
+    }
+
+    // Initial IEEE-754 approximation within a few ULPs
+    var approx = mant as f64
+    var rem = exp10_mant
+    while rem > 22 {
+        approx = approx * 1.0e22
+        rem = rem - 22
+        if !is_finite(approx) { break }
+    }
+    while rem < -22 {
+        approx = approx / 1.0e22
+        rem = rem + 22
+    }
+    if rem > 0 { approx = approx * pow10_exact_f64(rem) }
+    else if rem < 0 { approx = approx / pow10_exact_f64(0 - rem) }
+
+    var b = f64_to_bits(approx)
+    if b < 0 { b = 0 }
+    if b >= 9218868437227405312 { b = 9218868437227405311 } // max finite
+
+    // Refine b by comparing dec_bi * 10^exp10_full against exact midpoints
+    var step: i64 = 0
+    while step < 32 {
+        let eb = (b >> 52) & 2047
+        let mb = b & 4503599627370495
+        let sig = if eb == 0 { mb } else { mb | 4503599627370496 }
+        let e2 = if eb == 0 { 0 - 1074 } else { eb - 1075 }
+
+        // Check upper midpoint: (2*sig + 1) * 2^(e2 - 1)
+        let c_hi = cmp_dec_vs_bin(&dec_bi, exp10_full, 2 * sig + 1, e2 - 1)
+        if c_hi > 0 || (c_hi == 0 && (sig % 2) == 1) {
+            if b < 9218868437227405312 {
+                b = b + 1
+                step = step + 1
+                continue
+            }
+        }
+        // Check lower midpoint (handle power-of-2 boundary)
+        if b > 0 {
+            var m_lo = 2 * sig - 1
+            var e2_lo = e2 - 1
+            if mb == 0 && eb > 1 {
+                m_lo = 4 * sig - 1
+                e2_lo = e2 - 2
+            }
+            let c_lo = cmp_dec_vs_bin(&dec_bi, exp10_full, m_lo, e2_lo)
+            if c_lo < 0 || (c_lo == 0 && (sig % 2) == 1) {
+                b = b - 1
+                step = step + 1
+                continue
+            }
+        }
+        break
+    }
+
+    var res = bits_to_f64(b)
+    if neg { res = 0.0 - res }
+    res
+}
+
+// ============================================================================
+// TYPED INGESTION TABLES (TRIAL RTs, ROI TIME SERIES + WEIGHTS, COVARIATES)
+// ============================================================================
+
+pub linear struct TrialRtTable {
+    rt_ms: NumericBuffer,
+    correct: IntegerBuffer,
+    cond_code: IntegerBuffer,
+    pub n_trials: i64,
+    pub provenance: TabularProvenance,
+}
+
+pub fn trial_rt_table_close(t: TrialRtTable) with Alloc {
+    let TrialRtTable { rt_ms, correct, cond_code, n_trials, provenance } = t
+    numeric_buffer_close(rt_ms)
+    integer_buffer_close(correct)
+    integer_buffer_close(cond_code)
+}
+
+pub fn trial_rt_at(t: &TrialRtTable, idx: i64) -> f64 with Panic {
+    numeric_buffer_at(&t.rt_ms, idx)
+}
+
+pub fn trial_correct_at(t: &TrialRtTable, idx: i64) -> i64 with Panic {
+    integer_buffer_at(&t.correct, idx)
+}
+
+pub fn trial_cond_at(t: &TrialRtTable, idx: i64) -> i64 with Panic {
+    integer_buffer_at(&t.cond_code, idx)
+}
+
+pub fn trial_rt_status(t: &TrialRtTable) -> i64 { t.provenance.status }
+pub fn trial_rt_count(t: &TrialRtTable) -> i64 { t.n_trials }
+pub fn trial_rt_sha256(t: &TrialRtTable) -> string { t.provenance.sha256_hex }
+
+pub fn ingest_trial_rt_csv(
+    path: string,
+    rt_col_name: string,
+    correct_col_name: string,
+    cond_col_name: string,
+    rt_in_seconds: bool,
+    tool_name: string,
+    tool_version: string,
+    max_bytes: i64
+) -> TrialRtTable with IO, Alloc, Mut, Div, Panic {
+    let txt = read_file(path)
+    let sha = sha256_string_hex(txt)
+    let total_b = str_len(txt)
+    var r = csv_open(txt)
+    let c_rt = csv_col(&r, rt_col_name)
+    let c_cor = csv_col(&r, correct_col_name)
+    let c_cond = csv_col(&r, cond_col_name)
+
+    var rt_buf = numeric_buffer_new(0, max_bytes)
+    var cor_buf = integer_buffer_new(0, max_bytes)
+    var cond_buf = integer_buffer_new(0, max_bytes)
+    var n_rows: i64 = 0
+    var status: i64 = 0
+
+    if c_rt < 0 { status = 1 }
+    while status == 0 && csv_next_row(&!r) {
+        let rng = csv_field_range(&r, c_rt)
+        if rng.len <= 0 { status = 2; break }
+        var rt = parse_f64_exact(txt, rng.start, rng.start + rng.len)
+        if rt_in_seconds { rt = rt * 1000.0 }
+        let cor = if c_cor >= 0 { csv_int(&!r, c_cor) } else { 1 }
+        let cnd = if c_cond >= 0 { csv_int(&!r, c_cond) } else { 0 }
+        if numeric_buffer_push(&!rt_buf, rt) != 0 { status = 3; break }
+        if integer_buffer_push(&!cor_buf, cor) != 0 { status = 3; break }
+        if integer_buffer_push(&!cond_buf, cnd) != 0 { status = 3; break }
+        n_rows = n_rows + 1
+    }
+
+    let peak_b = numeric_buffer_len(&rt_buf) * 8 + integer_buffer_len(&cor_buf) * 8 + integer_buffer_len(&cond_buf) * 8
+    let prov = TabularProvenance {
+        status: status,
+        source_path: path,
+        tool_name: tool_name,
+        tool_version: tool_version,
+        sha256_hex: sha,
+        n_rows: n_rows,
+        n_cols: 3,
+        total_bytes: total_b,
+        peak_buffer_bytes: peak_b,
+    }
+    TrialRtTable {
+        rt_ms: rt_buf,
+        correct: cor_buf,
+        cond_code: cond_buf,
+        n_trials: n_rows,
+        provenance: prov,
+    }
+}
+
+pub linear struct RoiTimeseriesTable {
+    data_buf: NumericBuffer,
+    weights_buf: NumericBuffer,
+    pub layout: NumericMatrix,
+    pub n_tr: i64,
+    pub n_rois: i64,
+    pub provenance: TabularProvenance,
+}
+
+pub fn roi_timeseries_table_close(t: RoiTimeseriesTable) with Alloc {
+    let RoiTimeseriesTable { data_buf, weights_buf, layout, n_tr, n_rois, provenance } = t
+    numeric_buffer_close(data_buf)
+    numeric_buffer_close(weights_buf)
+}
+
+pub fn roi_value_at(t: &RoiTimeseriesTable, tr: i64, roi: i64) -> f64 with Panic {
+    numeric_matrix_at(&t.data_buf, &t.layout, tr, roi)
+}
+
+pub fn roi_weight_at(t: &RoiTimeseriesTable, tr: i64) -> f64 with Panic {
+    numeric_buffer_at(&t.weights_buf, tr)
+}
+pub fn roi_table_status(t: &RoiTimeseriesTable) -> i64 { t.provenance.status }
+pub fn roi_table_n_tr(t: &RoiTimeseriesTable) -> i64 { t.n_tr }
+pub fn roi_table_n_rois(t: &RoiTimeseriesTable) -> i64 { t.n_rois }
+
+pub fn ingest_roi_timeseries_csv(
+    path: string,
+    n_rois: i64,
+    has_weights_col: bool,
+    tool_name: string,
+    tool_version: string,
+    max_bytes: i64
+) -> RoiTimeseriesTable with IO, Alloc, Mut, Div, Panic {
+    let txt = read_file(path)
+    let sha = sha256_string_hex(txt)
+    let total_b = str_len(txt)
+    var r = csv_open(txt)
+    let ncols = csv_cols(&r)
+
+    var dbuf = numeric_buffer_new(0, max_bytes)
+    var wbuf = numeric_buffer_new(0, max_bytes)
+    var n_tr: i64 = 0
+    var status: i64 = 0
+    let need_cols = n_rois + (if has_weights_col { 1 } else { 0 })
+    if n_rois < 1 || ncols < need_cols { status = 1 }
+
+    while status == 0 && csv_next_row(&!r) {
+        var j: i64 = 0
+        while j < n_rois {
+            let rng = csv_field_range(&r, j)
+            if rng.len <= 0 { status = 2; break }
+            let v = parse_f64_exact(txt, rng.start, rng.start + rng.len)
+            if numeric_buffer_push(&!dbuf, v) != 0 { status = 3; break }
+            j = j + 1
+        }
+        if status != 0 { break }
+        var w = 1.0
+        if has_weights_col {
+            let wrng = csv_field_range(&r, n_rois)
+            if wrng.len <= 0 { status = 2; break }
+            w = parse_f64_exact(txt, wrng.start, wrng.start + wrng.len)
+        }
+        if numeric_buffer_push(&!wbuf, w) != 0 { status = 3; break }
+        n_tr = n_tr + 1
+    }
+
+    let mat = numeric_matrix(numeric_buffer_len(&dbuf), n_tr, n_rois, n_rois, 1, 0)
+    let peak_b = numeric_buffer_len(&dbuf) * 8 + numeric_buffer_len(&wbuf) * 8
+    let prov = TabularProvenance {
+        status: status,
+        source_path: path,
+        tool_name: tool_name,
+        tool_version: tool_version,
+        sha256_hex: sha,
+        n_rows: n_tr,
+        n_cols: ncols,
+        total_bytes: total_b,
+        peak_buffer_bytes: peak_b,
+    }
+    RoiTimeseriesTable {
+        data_buf: dbuf,
+        weights_buf: wbuf,
+        layout: mat,
+        n_tr: n_tr,
+        n_rois: n_rois,
+        provenance: prov,
+    }
+}
+
+pub linear struct CovariateTable {
+    data_buf: NumericBuffer,
+    pub layout: NumericMatrix,
+    pub n_rows: i64,
+    pub n_cols: i64,
+    pub provenance: TabularProvenance,
+}
+
+pub fn covariate_table_close(t: CovariateTable) with Alloc {
+    let CovariateTable { data_buf, layout, n_rows, n_cols, provenance } = t
+    numeric_buffer_close(data_buf)
+}
+
+pub fn covariate_at(t: &CovariateTable, row: i64, col: i64) -> f64 with Panic {
+    numeric_matrix_at(&t.data_buf, &t.layout, row, col)
+}
+pub fn covariate_table_status(t: &CovariateTable) -> i64 { t.provenance.status }
+pub fn covariate_table_n_rows(t: &CovariateTable) -> i64 { t.n_rows }
+pub fn covariate_table_n_cols(t: &CovariateTable) -> i64 { t.n_cols }
+
+pub fn ingest_covariates_csv(
+    path: string,
+    n_cols: i64,
+    tool_name: string,
+    tool_version: string,
+    max_bytes: i64
+) -> CovariateTable with IO, Alloc, Mut, Div, Panic {
+    let txt = read_file(path)
+    let sha = sha256_string_hex(txt)
+    let total_b = str_len(txt)
+    var r = csv_open(txt)
+    let hdr_cols = csv_cols(&r)
+
+    var dbuf = numeric_buffer_new(0, max_bytes)
+    var n_rows: i64 = 0
+    var status: i64 = 0
+    if n_cols < 1 || hdr_cols < n_cols { status = 1 }
+
+    while status == 0 && csv_next_row(&!r) {
+        var j: i64 = 0
+        while j < n_cols {
+            let rng = csv_field_range(&r, j)
+            if rng.len <= 0 { status = 2; break }
+            let v = parse_f64_exact(txt, rng.start, rng.start + rng.len)
+            if numeric_buffer_push(&!dbuf, v) != 0 { status = 3; break }
+            j = j + 1
+        }
+        if status != 0 { break }
+        n_rows = n_rows + 1
+    }
+
+    let mat = numeric_matrix(numeric_buffer_len(&dbuf), n_rows, n_cols, n_cols, 1, 0)
+    let peak_b = numeric_buffer_len(&dbuf) * 8
+    let prov = TabularProvenance {
+        status: status,
+        source_path: path,
+        tool_name: tool_name,
+        tool_version: tool_version,
+        sha256_hex: sha,
+        n_rows: n_rows,
+        n_cols: n_cols,
+        total_bytes: total_b,
+        peak_buffer_bytes: peak_b,
+    }
+    CovariateTable {
+        data_buf: dbuf,
+        layout: mat,
+        n_rows: n_rows,
+        n_cols: n_cols,
+        provenance: prov,
+    }
+}
+
+// ============================================================================
+// STREAMING / CHUNKED 17-DIGIT NUMERIC CSV ROUND-TRIP (10^6+ ROWS)
+// ============================================================================
+
+fn flush_out_buf(
+    out_path: string,
+    first_write: &!bool,
+    buf: &[i8; 65536],
+    buf_len: &!i64,
+    out_sha: &!SHA256State,
+    bytes_written: &!i64
+) -> bool with IO, Mut, Div, Panic {
+    if *buf_len <= 0 { return true }
+    var i: i64 = 0
+    while i < *buf_len {
+        var b = buf[i as usize] as i64
+        if b < 0 { b = b + 256 }
+        sha256_update_byte(out_sha, b)
+        i = i + 1
+    }
+    let rc = if *first_write {
+        write_file(out_path, *buf, *buf_len)
+    } else {
+        append_file(out_path, *buf, *buf_len)
+    }
+    if rc < 0 { return false }
+    *first_write = false
+    *bytes_written = *bytes_written + *buf_len
+    *buf_len = 0
+    true
+}
+
+fn emit_chunked_byte(
+    out_path: string,
+    first_write: &!bool,
+    buf: &![i8; 65536],
+    buf_len: &!i64,
+    out_sha: &!SHA256State,
+    bytes_written: &!i64,
+    b: i64
+) -> bool with IO, Mut, Div, Panic {
+    if *buf_len >= 65536 {
+        if !flush_out_buf(out_path, first_write, buf, buf_len, out_sha, bytes_written) {
+            return false
+        }
+    }
+    buf[*buf_len as usize] = b as i8
+    *buf_len = *buf_len + 1
+    true
+}
+
+// Ingest a numeric CSV in chunked NumericBuffer batches (chunk_rows * n_cols),
+// compute SHA-256 of the input and re-emit every numeric cell with exact %.17g
+// to out_path. Returns TabularProvenance for the output stream (with input sha
+// in tool_version or verified via roundtrip_check).
+pub struct RoundtripResult {
+    pub status: i64,
+    pub n_rows: i64,
+    pub n_cols: i64,
+    pub n_chunks: i64,
+    pub peak_buffer_bytes: i64,
+    pub in_bytes: i64,
+    pub out_bytes: i64,
+    pub in_sha256_hex: string,
+    pub out_sha256_hex: string,
+}
+
+pub fn roundtrip_numeric_csv_17g(
+    in_path: string,
+    out_path: string,
+    chunk_rows: i64,
+    max_buf_bytes: i64
+) -> RoundtripResult with IO, Alloc, Mut, Div, Panic {
+    let txt = read_file(in_path)
+    let len = str_len(txt)
+    var in_sha_st = sha256_init()
+    sha256_update_string(&!in_sha_st, txt)
+    let in_sha = sha256_digest_to_hex(&sha256_finalize(in_sha_st))
+
+    var out_sha_st = sha256_init()
+    var out_buf: [i8; 65536] = [0; 65536]
+    var out_len: i64 = 0
+    var first_write = true
+    var bytes_written: i64 = 0
+
+    // Find header line [0, hdr_end)
+    var pos: i64 = 0
+    var hdr_end: i64 = 0
+    while hdr_end < len {
+        let c = str_char_at(txt, hdr_end) as i64
+        if c == 10 { break }
+        hdr_end = hdr_end + 1
+    }
+    var n_cols: i64 = 1
+    var hi: i64 = 0
+    while hi < hdr_end {
+        let ch = str_char_at(txt, hi) as i64
+        if ch == 44 { n_cols = n_cols + 1 }
+        if !emit_chunked_byte(out_path, &!first_write, &!out_buf, &!out_len, &!out_sha_st, &!bytes_written, ch) {
+            return RoundtripResult { status: 4, n_rows: 0, n_cols: 0, n_chunks: 0, peak_buffer_bytes: 0, in_bytes: len, out_bytes: bytes_written, in_sha256_hex: in_sha, out_sha256_hex: "" }
+        }
+        hi = hi + 1
+    }
+    if hdr_end < len {
+        let _ok = emit_chunked_byte(out_path, &!first_write, &!out_buf, &!out_len, &!out_sha_st, &!bytes_written, 10)
+        pos = hdr_end + 1
+    } else {
+        pos = len
+    }
+
+    let cap_elems = chunk_rows * n_cols
+    var chunk = numeric_buffer_new(cap_elems, max_buf_bytes)
+    var n_rows: i64 = 0
+    var n_chunks: i64 = 0
+    var in_chunk: i64 = 0
+    var num_tmp: [i8; 64] = [0; 64]
+    var status: i64 = 0
+    if numeric_buffer_status(&chunk) != 0 {
+        status = 3
+    }
+
+    while pos < len && status == 0 {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        if line_end == pos && pos + 1 >= len {
+            break
+        }
+
+        // Parse n_cols fields on [pos, line_end)
+        var col: i64 = 0
+        var fstart = pos
+        var cur = pos
+        while cur <= line_end && col < n_cols {
+            let at_end = (cur == line_end)
+            let c = if at_end { 0 } else { str_char_at(txt, cur) as i64 }
+            if at_end || c == 44 {
+                let val = parse_f64_exact(txt, fstart, cur)
+                if numeric_buffer_set(&!chunk, in_chunk * n_cols + col, val) != 0 {
+                    status = 5
+                    break
+                }
+                col = col + 1
+                fstart = cur + 1
+            }
+            cur = cur + 1
+        }
+        if col != n_cols { status = 2; break }
+        in_chunk = in_chunk + 1
+        n_rows = n_rows + 1
+        pos = if line_end < len { line_end + 1 } else { len }
+
+        if in_chunk == chunk_rows || pos >= len {
+            var r_idx: i64 = 0
+            while r_idx < in_chunk {
+                var c_idx: i64 = 0
+                while c_idx < n_cols {
+                    if c_idx > 0 {
+                        let _c = emit_chunked_byte(out_path, &!first_write, &!out_buf, &!out_len, &!out_sha_st, &!bytes_written, 44)
+                    }
+                    let v = numeric_buffer_at(&chunk, r_idx * n_cols + c_idx)
+                    let n_chars = format_f64_17g_into(v, &!num_tmp)
+                    var ci: i64 = 0
+                    while ci < n_chars {
+                        let _d = emit_chunked_byte(out_path, &!first_write, &!out_buf, &!out_len, &!out_sha_st, &!bytes_written, num_tmp[ci as usize] as i64)
+                        ci = ci + 1
+                    }
+                    c_idx = c_idx + 1
+                }
+                let _nl = emit_chunked_byte(out_path, &!first_write, &!out_buf, &!out_len, &!out_sha_st, &!bytes_written, 10)
+                r_idx = r_idx + 1
+            }
+            n_chunks = n_chunks + 1
+            in_chunk = 0
+        }
+    }
+
+    let _fl = flush_out_buf(out_path, &!first_write, &out_buf, &!out_len, &!out_sha_st, &!bytes_written)
+    let peak_b = numeric_buffer_len(&chunk) * 8 + 65536
+    numeric_buffer_close(chunk)
+    let out_sha = sha256_digest_to_hex(&sha256_finalize(out_sha_st))
+
+    RoundtripResult {
+        status: status,
+        n_rows: n_rows,
+        n_cols: n_cols,
+        n_chunks: n_chunks,
+        peak_buffer_bytes: peak_b,
+        in_bytes: len,
+        out_bytes: bytes_written,
+        in_sha256_hex: in_sha,
+        out_sha256_hex: out_sha,
+    }
+}

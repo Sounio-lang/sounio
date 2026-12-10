@@ -1,0 +1,115 @@
+//@ run-pass
+//@ expect-stdout: S1_DCT_PEARSON_E2E_OK
+// ADR-036 Station S1 verification: exact math::pure, two-pass Pearson, and SPM12 DCT-II high-pass.
+
+use math::pure::{abs, cos, pi, sin}
+use fmri::connectivity::{pearson_corr, fisher_z, fisher_z_inv, fisher_z_se, compute_fc, dct_highpass_k, dct_highpass_filter}
+use fmri::pipeline_real::{pr_pearson, pr_sqrt}
+
+fn print_digits_16(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 16 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn main() -> i32 with Mut, Div, Panic, IO {
+    // 1. Shifted linear series probe (ADR-036 S1: x = 1000 + 10t, y = 2000 + 10t)
+    var x_lin: [f64; 100] = [0.0; 100]
+    var y_lin: [f64; 100] = [0.0; 100]
+    var t: i64 = 0
+    while t < 100 {
+        let tf = t as f64
+        x_lin[t as usize] = 1000.0 + 10.0 * tf
+        y_lin[t as usize] = 2000.0 + 10.0 * tf
+        t = t + 1
+    }
+    let r_lin = pearson_corr(x_lin, y_lin, 100)
+    let r_pr_lin = pr_pearson(&x_lin, &y_lin, 100)
+    if abs(r_lin - 1.0) > 1.0e-12 { return 1 }
+    if abs(r_pr_lin - 1.0) > 1.0e-12 { return 2 }
+
+    // 2. Correlated BOLD-scale oscillatory pair + Fisher z
+    var x_osc: [f64; 100] = [0.0; 100]
+    var y_osc: [f64; 100] = [0.0; 100]
+    t = 0
+    while t < 100 {
+        let tf = t as f64
+        x_osc[t as usize] = 1000.0 + 2.0 * sin(0.1 * tf) + 0.3 * cos(0.27 * tf)
+        y_osc[t as usize] = 2500.0 + 1.5 * sin(0.1 * tf) - 0.7 * cos(0.41 * tf)
+        t = t + 1
+    }
+    let r_osc = pearson_corr(x_osc, y_osc, 100)
+    let z_osc = fisher_z(r_osc)
+    let fc_osc = compute_fc(x_osc, y_osc, 100)
+    if abs(fisher_z_inv(z_osc) - r_osc) > 1.0e-12 { return 3 }
+    if abs(fc_osc.z - z_osc) > 1.0e-12 { return 4 }
+    if abs(pr_sqrt(1.0e12) - 1.0e6) > 1.0e-6 { return 5 }
+
+    // 3. SPM12 DCT-II K = floor(2 * N * TR / T0) + 1
+    let k_spm = dct_highpass_k(180, 2.0, 128.0)
+    if k_spm != 6 { return 6 }
+
+    // 4. Low-frequency DCT-II subspace drift (k = 0, 1, 3, 5) must be removed to < 1e-10
+    var ts_drift: [f64; 500] = [0.0; 500]
+    let pi_val = pi()
+    let nf = 180.0
+    t = 0
+    while t < 180 {
+        let tf = t as f64
+        let c1 = cos(pi_val * 1.0 * (2.0 * tf + 1.0) / (2.0 * nf))
+        let c3 = cos(pi_val * 3.0 * (2.0 * tf + 1.0) / (2.0 * nf))
+        let c5 = cos(pi_val * 5.0 * (2.0 * tf + 1.0) / (2.0 * nf))
+        ts_drift[t as usize] = 500.0 + 12.0 * c1 - 4.5 * c3 + 2.1 * c5
+        t = t + 1
+    }
+    let hp_drift = dct_highpass_filter(ts_drift, 180, 2.0, 128.0)
+    var max_drift_res = 0.0
+    t = 0
+    while t < 180 {
+        let a = abs(hp_drift[t as usize])
+        if a > max_drift_res { max_drift_res = a }
+        t = t + 1
+    }
+    if max_drift_res >= 1.0e-10 { return 7 }
+
+    // 5. Mixed BOLD signal (low-freq drift + high-freq neural signal + linear trend)
+    var ts_mix: [f64; 500] = [0.0; 500]
+    t = 0
+    while t < 180 {
+        let tf = t as f64
+        ts_mix[t as usize] = 100.0 + 0.5 * tf + 3.0 * sin(0.45 * tf) + 1.2 * cos(0.73 * tf)
+        t = t + 1
+    }
+    let hp_mix = dct_highpass_filter(ts_mix, 180, 2.0, 128.0)
+
+    print("S1_SHIFTED_R="); print_digits_16(r_lin); print("\n")
+    print("S1_OSC_R="); print_digits_16(r_osc); print("\n")
+    print("S1_OSC_Z="); print_digits_16(z_osc); print("\n")
+    print("S1_OSC_SE="); print_digits_16(fisher_z_se(100)); print("\n")
+    print("S1_DCT_K="); println(k_spm)
+    print("S1_DRIFT_MAX_RES="); print_digits_16(max_drift_res); print("\n")
+    t = 0
+    while t < 180 {
+        print("S1_HP "); print(t); print(" "); print_digits_16(hp_mix[t as usize]); print("\n")
+        t = t + 1
+    }
+    print("S1_DCT_PEARSON_E2E_OK\n")
+    0
+}

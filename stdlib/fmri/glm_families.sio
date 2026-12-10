@@ -1,0 +1,766 @@
+// fmri::glm_families — Generalized Linear Models (IRLS over Dynamic QR) & Royston Shapiro-Wilk (ADR-036 S5)
+//
+// Implements:
+// - GLM families: Gaussian (0), Gamma (1), InverseGaussian (2)
+// - Link functions: Identity (0), Log (1), Inverse (2)
+// - IRLS over linalg::dynamic_least_squares::{dynamic_qr_least_squares, dynamic_qr_factorize}
+// - Full parameter covariance into epistemic::covariance::CovarianceMatrix (p <= 24, S-L1 loud refusal)
+// - Pearson dispersion, deviance, log-likelihood, AIC, Wald z & p-values
+// - Standardized coefficients (beta_std_y, beta_std_eta) & response-scale average marginal effects (AME + SE)
+// - Royston (1995) AS R94 generalized Shapiro-Wilk normality test for 3 <= n <= 5000 over NumericBuffer
+//
+// References:
+// - McCullagh & Nelder (1989), Generalized Linear Models, 2nd ed.
+// - Royston (1995), JRSS C 44(4):547-551 (Algorithm AS R94)
+
+use math::pure::{abs, atan, exp, is_finite, ln, ln_checked, pi, sqrt}
+use collections::numeric_buffer::{
+    NumericBuffer, NumericMatrix,
+    numeric_buffer_new, numeric_buffer_status, numeric_buffer_len,
+    numeric_buffer_at, numeric_buffer_set, numeric_buffer_close,
+    numeric_matrix, numeric_matrix_status, numeric_matrix_rows, numeric_matrix_cols, numeric_matrix_at
+}
+use collections::integer_buffer::{
+    IntegerBuffer, integer_buffer_new, integer_buffer_at, integer_buffer_close
+}
+use collections::numeric_index_sort::{numeric_index_sort_checked}
+use linalg::dynamic_least_squares::{
+    dynamic_qr_workspace, dynamic_qr_least_squares, dynamic_qr_factorize
+}
+use epistemic::covariance::{CovarianceMatrix, cov_new, cov_set, cov_get}
+use fmri::hrf_weighted_fc::{ln_gamma_f64}
+use stats::bca_normal::{bca_normal_quantile}
+use special::igamma::{igamma_upper}
+
+pub fn glm_family_gaussian() -> i64 { 0 }
+pub fn glm_family_gamma() -> i64 { 1 }
+pub fn glm_family_inv_gaussian() -> i64 { 2 }
+
+pub fn glm_link_identity() -> i64 { 0 }
+pub fn glm_link_log() -> i64 { 1 }
+pub fn glm_link_inverse() -> i64 { 2 }
+
+pub struct GlmFitResult {
+    pub status: i64,
+    pub converged: bool,
+    pub iters: i64,
+    pub n: i64,
+    pub p: i64,
+    pub df_resid: i64,
+    pub family: i64,
+    pub link: i64,
+    pub beta: [f64; 24],
+    pub se: [f64; 24],
+    pub wald_z: [f64; 24],
+    pub wald_p: [f64; 24],
+    pub beta_std_y: [f64; 24],
+    pub beta_std_eta: [f64; 24],
+    pub ame: [f64; 24],
+    pub ame_se: [f64; 24],
+    pub cov: CovarianceMatrix,
+    pub deviance: f64,
+    pub pearson_chi2: f64,
+    pub dispersion: f64,
+    pub loglik: f64,
+    pub aic: f64,
+}
+
+fn glm_empty(status: i64, n: i64, p: i64, family: i64, link: i64) -> GlmFitResult with Panic {
+    let cp = if p >= 1 && p <= 24 { p } else { 1 }
+    let cov = cov_new(cp as i32)
+    GlmFitResult {
+        status: status,
+        converged: false,
+        iters: 0,
+        n: n,
+        p: p,
+        df_resid: n - p,
+        family: family,
+        link: link,
+        beta: [0.0; 24],
+        se: [0.0; 24],
+        wald_z: [0.0; 24],
+        wald_p: [1.0; 24],
+        beta_std_y: [0.0; 24],
+        beta_std_eta: [0.0; 24],
+        ame: [0.0; 24],
+        ame_se: [0.0; 24],
+        cov: cov,
+        deviance: 0.0,
+        pearson_chi2: 0.0,
+        dispersion: 1.0,
+        loglik: 0.0,
+        aic: 0.0,
+    }
+}
+
+fn link_eta_from_mu(mu: f64, link: i64) -> f64 with Mut, Div, Panic {
+    if link == 0 { return mu }
+    if link == 1 { return ln(mu) }
+    1.0 / mu
+}
+
+fn link_mu_from_eta(eta: f64, link: i64) -> f64 with Mut, Div, Panic {
+    if link == 0 { return eta }
+    if link == 1 {
+        let e = if eta > 500.0 { 500.0 } else if eta < -500.0 { -500.0 } else { eta }
+        return exp(e)
+    }
+    if abs(eta) < 1.0e-15 {
+        return if eta >= 0.0 { 1.0e15 } else { 0.0 - 1.0e15 }
+    }
+    1.0 / eta
+}
+
+// d(mu)/d(eta)
+fn link_dmu_deta(mu: f64, link: i64) -> f64 {
+    if link == 0 { return 1.0 }
+    if link == 1 { return mu }
+    0.0 - mu * mu
+}
+
+fn family_variance(mu: f64, family: i64) -> f64 {
+    if family == 0 { return 1.0 }
+    if family == 1 { return mu * mu }
+    mu * mu * mu
+}
+
+fn unit_deviance(y: f64, mu: f64, family: i64) -> f64 with Mut, Div, Panic {
+    if family == 0 {
+        let d = y - mu
+        return d * d
+    }
+    if family == 1 {
+        return 2.0 * (0.0 - ln(y / mu) + (y - mu) / mu)
+    }
+    let d = y - mu
+    (d * d) / (y * mu * mu)
+}
+
+fn two_sided_normal_p(z: f64) -> f64 with Mut, Div, Panic {
+    let az = abs(z)
+    if !is_finite(az) { return 0.0 }
+    if az == 0.0 { return 1.0 }
+    let p = igamma_upper(0.5, 0.5 * az * az)
+    if p < 0.0 { return 0.0 }
+    if p > 1.0 { return 1.0 }
+    p
+}
+
+pub fn fit_glm_irls(
+    x_buf: &NumericBuffer,
+    x_layout: &NumericMatrix,
+    y_buf: &NumericBuffer,
+    family: i64,
+    link: i64,
+    max_iter: i64,
+    tol: f64
+) -> GlmFitResult with Alloc, Mut, Div, Panic {
+    let n = numeric_matrix_rows(x_layout)
+    let p = numeric_matrix_cols(x_layout)
+
+    // S-L1 loud refusal for p outside [1, 24]
+    let _cov_guard = cov_new(p as i32)
+
+    if numeric_matrix_status(x_layout) != 0 || numeric_buffer_status(x_buf) != 0 || numeric_buffer_status(y_buf) != 0 {
+        return glm_empty(1, n, p, family, link)
+    }
+    if n <= p || numeric_buffer_len(y_buf) != n {
+        return glm_empty(1, n, p, family, link)
+    }
+    if family < 0 || family > 2 || link < 0 || link > 2 {
+        return glm_empty(1, n, p, family, link)
+    }
+
+    // Validate response y > 0 for Gamma / InverseGaussian / Log / Inverse
+    var y_mean = 0.0
+    var i: i64 = 0
+    while i < n {
+        let yi = numeric_buffer_at(y_buf, i)
+        if !is_finite(yi) { return glm_empty(2, n, p, family, link) }
+        if (family == 1 || family == 2 || link == 1 || link == 2) && yi <= 0.0 {
+            return glm_empty(3, n, p, family, link)
+        }
+        y_mean = y_mean + yi
+        i = i + 1
+    }
+    y_mean = y_mean / (n as f64)
+
+    let work_len = dynamic_qr_workspace(n, p)
+    if work_len < 0 { return glm_empty(1, n, p, family, link) }
+
+    let max_b = (n * p + work_len + n + p + p * p + 64) * 8
+    var a_w = numeric_buffer_new(n * p, max_b)
+    let a_w_mat = numeric_matrix(n * p, n, p, p, 1, 0)
+    var b_w = numeric_buffer_new(n, max_b)
+    var qr_work = numeric_buffer_new(work_len, max_b)
+    var beta_cur = numeric_buffer_new(p, max_b)
+    var eta_vec = numeric_buffer_new(n, max_b)
+    var mu_vec = numeric_buffer_new(n, max_b)
+
+    // Initialize mu_0 = 0.5 * (y_i + y_mean) to prevent boundary singularity
+    i = 0
+    while i < n {
+        let yi = numeric_buffer_at(y_buf, i)
+        var mu0 = 0.5 * (yi + y_mean)
+        if family != 0 && mu0 <= 1.0e-12 { mu0 = 1.0e-12 }
+        let eta0 = link_eta_from_mu(mu0, link)
+        numeric_buffer_set(&!mu_vec, i, mu0)
+        numeric_buffer_set(&!eta_vec, i, eta0)
+        i = i + 1
+    }
+
+    var beta_prev: [f64; 24] = [0.0; 24]
+    var beta_arr: [f64; 24] = [0.0; 24]
+    var converged = false
+    var iters: i64 = 0
+    var dev_prev = 1.0e300
+    var dev_cur = 0.0
+    var status: i64 = 0
+
+    while iters < max_iter {
+        i = 0
+        while i < n {
+            let yi = numeric_buffer_at(y_buf, i)
+            let mui = numeric_buffer_at(&mu_vec, i)
+            let etai = numeric_buffer_at(&eta_vec, i)
+            let dmu = link_dmu_deta(mui, link)
+            let var_mu = family_variance(mui, family)
+            if var_mu <= 0.0 || !is_finite(dmu) || abs(dmu) < 1.0e-30 {
+                status = 4
+                break
+            }
+            let sw = abs(dmu) / sqrt(var_mu)
+            let z = etai + (yi - mui) / dmu
+            numeric_buffer_set(&!b_w, i, sw * z)
+            var j: i64 = 0
+            while j < p {
+                let xij = numeric_matrix_at(x_buf, x_layout, i, j)
+                if !is_finite(xij) { status = 2; break }
+                numeric_buffer_set(&!a_w, i * p + j, sw * xij)
+                j = j + 1
+            }
+            if status != 0 { break }
+            i = i + 1
+        }
+        if status != 0 { break }
+
+        let qr_res = dynamic_qr_least_squares(&a_w, &a_w_mat, &b_w, &!beta_cur, &!qr_work, 0.0)
+        if qr_res.status != 0 {
+            status = 5
+            break
+        }
+
+        var max_db = 0.0
+        var max_b_mag = 1.0
+        var j: i64 = 0
+        while j < p {
+            let bnew = numeric_buffer_at(&beta_cur, j)
+            beta_arr[j as usize] = bnew
+            let db = abs(bnew - beta_prev[j as usize])
+            if db > max_db { max_db = db }
+            if abs(bnew) > max_b_mag { max_b_mag = abs(bnew) }
+            j = j + 1
+        }
+
+        // Update eta, mu with step-halving if mu <= 0 for positive families
+        var step = 1.0
+        var step_ok = false
+        var sh: i64 = 0
+        while sh < 12 {
+            var valid_mu = true
+            dev_cur = 0.0
+            i = 0
+            while i < n {
+                var et = 0.0
+                j = 0
+                while j < p {
+                    let bj = beta_prev[j as usize] + step * (beta_arr[j as usize] - beta_prev[j as usize])
+                    et = et + numeric_matrix_at(x_buf, x_layout, i, j) * bj
+                    j = j + 1
+                }
+                let mu_cand = link_mu_from_eta(et, link)
+                if !is_finite(mu_cand) || ((family == 1 || family == 2) && mu_cand <= 0.0) {
+                    valid_mu = false
+                    break
+                }
+                if link == 2 && mu_cand <= 0.0 && (family == 1 || family == 2) {
+                    valid_mu = false
+                    break
+                }
+                numeric_buffer_set(&!eta_vec, i, et)
+                numeric_buffer_set(&!mu_vec, i, mu_cand)
+                dev_cur = dev_cur + unit_deviance(numeric_buffer_at(y_buf, i), mu_cand, family)
+                i = i + 1
+            }
+            if valid_mu && is_finite(dev_cur) {
+                step_ok = true
+                break
+            }
+            step = step * 0.5
+            sh = sh + 1
+        }
+        if !step_ok {
+            status = 6
+            break
+        }
+        if step < 1.0 {
+            j = 0
+            while j < p {
+                beta_arr[j as usize] = beta_prev[j as usize] + step * (beta_arr[j as usize] - beta_prev[j as usize])
+                j = j + 1
+            }
+        }
+
+        iters = iters + 1
+        let d_dev = abs(dev_cur - dev_prev) / (1.0 + abs(dev_cur))
+        if iters >= 2 && max_db <= tol * max_b_mag && d_dev <= tol {
+            converged = true
+            break
+        }
+        j = 0
+        while j < p { beta_prev[j as usize] = beta_arr[j as usize]; j = j + 1 }
+        dev_prev = dev_cur
+    }
+
+    var out = glm_empty(0, n, p, family, link)
+    var r_mat = numeric_buffer_new(p * p, max_b)
+    var scales_buf = numeric_buffer_new(p, max_b)
+    var perm_buf = integer_buffer_new(p, max_b)
+
+    if status != 0 {
+        out.status = status
+    } else {
+        // Recompute final weighted design A = diag(sqrt(w)) * X at final mu and extract QR factor R
+        var pearson_chi2 = 0.0
+        var sum_dmu_deta = 0.0
+        i = 0
+        while i < n {
+            let yi = numeric_buffer_at(y_buf, i)
+            let mui = numeric_buffer_at(&mu_vec, i)
+            let dmu = link_dmu_deta(mui, link)
+            let var_mu = family_variance(mui, family)
+            let resid = yi - mui
+            pearson_chi2 = pearson_chi2 + (resid * resid) / var_mu
+            sum_dmu_deta = sum_dmu_deta + dmu
+            let sw = abs(dmu) / sqrt(var_mu)
+            var j: i64 = 0
+            while j < p {
+                numeric_buffer_set(&!a_w, i * p + j, sw * numeric_matrix_at(x_buf, x_layout, i, j))
+                j = j + 1
+            }
+            i = i + 1
+        }
+
+        let df_resid = n - p
+        let dispersion = pearson_chi2 / (df_resid as f64)
+        let fact_res = dynamic_qr_factorize(&a_w, &a_w_mat, &!b_w, &!qr_work, &!r_mat, &!scales_buf, &!perm_buf, 0.0)
+
+        out.converged = converged
+        out.iters = iters
+        out.deviance = dev_cur
+        out.pearson_chi2 = pearson_chi2
+        out.dispersion = dispersion
+
+        if fact_res.status != 0 {
+            out.status = 7
+        } else {
+            // Invert upper-triangular R (p x p) into r_inv (row-major in r_inv_arr)
+            var r_inv: [f64; 576] = [0.0; 576]
+            var col: i64 = 0
+            while col < p {
+                var row = col
+                while row >= 0 {
+                    var sum = if row == col { 1.0 } else { 0.0 }
+                    var k = row + 1
+                    while k <= col {
+                        sum = sum - numeric_buffer_at(&r_mat, row * p + k) * r_inv[(k * p + col) as usize]
+                        k = k + 1
+                    }
+                    let diag = numeric_buffer_at(&r_mat, row * p + row)
+                    r_inv[(row * p + col) as usize] = sum / diag
+                    row = row - 1
+                }
+                col = col + 1
+            }
+
+            // Unscaled (X^T W X)^{-1} in original column order:
+            // A[:, perm] = Q * R * diag(scales[perm]) => Cov_perm[a,b] = (R^{-1} R^{-T})[a,b] / (s[perm[a]] * s[perm[b]])
+            var a_idx: i64 = 0
+            while a_idx < p {
+                let orig_a = integer_buffer_at(&perm_buf, a_idx)
+                let sa = numeric_buffer_at(&scales_buf, orig_a)
+                var b_idx = a_idx
+                while b_idx < p {
+                    let orig_b = integer_buffer_at(&perm_buf, b_idx)
+                    let sb = numeric_buffer_at(&scales_buf, orig_b)
+                    var dot = 0.0
+                    var k: i64 = if a_idx > b_idx { a_idx } else { b_idx }
+                    while k < p {
+                        dot = dot + r_inv[(a_idx * p + k) as usize] * r_inv[(b_idx * p + k) as usize]
+                        k = k + 1
+                    }
+                    let cov_val = dispersion * dot / (sa * sb)
+                    cov_set(&!out.cov, orig_a as i32, orig_b as i32, cov_val)
+                    b_idx = b_idx + 1
+                }
+                a_idx = a_idx + 1
+            }
+        }
+
+        // Compute SD of y, SD of eta, and column SDs of X for beta_std & AME
+        var eta_mean = 0.0
+        i = 0
+        while i < n { eta_mean = eta_mean + numeric_buffer_at(&eta_vec, i); i = i + 1 }
+        eta_mean = eta_mean / (n as f64)
+        var ss_y = 0.0
+        var ss_eta = 0.0
+        i = 0
+        while i < n {
+            let dy = numeric_buffer_at(y_buf, i) - y_mean
+            let de = numeric_buffer_at(&eta_vec, i) - eta_mean
+            ss_y = ss_y + dy * dy
+            ss_eta = ss_eta + de * de
+            i = i + 1
+        }
+        let sd_y = sqrt(ss_y / ((n - 1) as f64))
+        let sd_eta = sqrt(ss_eta / ((n - 1) as f64))
+        let mean_dmu = sum_dmu_deta / (n as f64)
+
+        var j: i64 = 0
+        while j < p {
+            out.beta[j as usize] = beta_arr[j as usize]
+            let vjj = cov_get(&out.cov, j as i32, j as i32)
+            let sej = if vjj > 0.0 { sqrt(vjj) } else { 0.0 }
+            out.se[j as usize] = sej
+            if sej > 1.0e-30 {
+                let zj = beta_arr[j as usize] / sej
+                out.wald_z[j as usize] = zj
+                out.wald_p[j as usize] = two_sided_normal_p(zj)
+            }
+
+            // Column SD of X[:, j]
+            var xmean = 0.0
+            i = 0
+            while i < n { xmean = xmean + numeric_matrix_at(x_buf, x_layout, i, j); i = i + 1 }
+            xmean = xmean / (n as f64)
+            var ss_x = 0.0
+            i = 0
+            while i < n {
+                let dx = numeric_matrix_at(x_buf, x_layout, i, j) - xmean
+                ss_x = ss_x + dx * dx
+                i = i + 1
+            }
+            let sdx = sqrt(ss_x / ((n - 1) as f64))
+            if sdx > 1.0e-15 {
+                if sd_y > 1.0e-30 { out.beta_std_y[j as usize] = beta_arr[j as usize] * sdx / sd_y }
+                if sd_eta > 1.0e-30 { out.beta_std_eta[j as usize] = beta_arr[j as usize] * sdx / sd_eta }
+            }
+            out.ame[j as usize] = beta_arr[j as usize] * mean_dmu
+            out.ame_se[j as usize] = sej * abs(mean_dmu)
+            j = j + 1
+        }
+
+        // Log-likelihood & AIC
+        var ll = 0.0
+        if family == 0 {
+            let sig2_mle = pearson_chi2 / (n as f64)
+            if sig2_mle > 1.0e-300 {
+                ll = 0.0 - 0.5 * (n as f64) * (ln(2.0 * pi() * sig2_mle) + 1.0)
+            }
+        } else if family == 1 {
+            let shape = 1.0 / dispersion
+            let lg_shape = ln_gamma_f64(shape)
+            let ln_shape = ln(shape)
+            i = 0
+            while i < n {
+                let yi = numeric_buffer_at(y_buf, i)
+                let mui = numeric_buffer_at(&mu_vec, i)
+                ll = ll + shape * (ln_shape + ln(yi / mui) - yi / mui) - ln(yi) - lg_shape
+                i = i + 1
+            }
+        } else {
+            var phi_mle = 0.0
+            i = 0
+            while i < n {
+                let yi = numeric_buffer_at(y_buf, i)
+                let mui = numeric_buffer_at(&mu_vec, i)
+                let d = yi - mui
+                phi_mle = phi_mle + (d * d) / (yi * mui * mui)
+                i = i + 1
+            }
+            phi_mle = phi_mle / (n as f64)
+            if phi_mle > 1.0e-300 {
+                let lam = 1.0 / phi_mle
+                let half_ln_lam_2pi = 0.5 * ln(lam / (2.0 * pi()))
+                i = 0
+                while i < n {
+                    let yi = numeric_buffer_at(y_buf, i)
+                    let mui = numeric_buffer_at(&mu_vec, i)
+                    let d = yi - mui
+                    ll = ll + half_ln_lam_2pi - 1.5 * ln(yi) - lam * (d * d) / (2.0 * mui * mui * yi)
+                    i = i + 1
+                }
+            }
+        }
+        out.loglik = ll
+        out.aic = 2.0 * ((p + 1) as f64) - 2.0 * ll
+    }
+
+    numeric_buffer_close(r_mat)
+    numeric_buffer_close(scales_buf)
+    integer_buffer_close(perm_buf)
+    numeric_buffer_close(a_w)
+    numeric_buffer_close(b_w)
+    numeric_buffer_close(qr_work)
+    numeric_buffer_close(beta_cur)
+    numeric_buffer_close(eta_vec)
+    numeric_buffer_close(mu_vec)
+    out
+}
+
+pub fn glm_predict_into(
+    x_buf: &NumericBuffer,
+    x_layout: &NumericMatrix,
+    fit: &GlmFitResult,
+    mu_out: &!NumericBuffer
+) -> i64 with Mut, Div, Panic {
+    let n = numeric_matrix_rows(x_layout)
+    let p = numeric_matrix_cols(x_layout)
+    if p != (*fit).p || numeric_buffer_len(mu_out) < n { return 1 }
+    var i: i64 = 0
+    while i < n {
+        var et = 0.0
+        var j: i64 = 0
+        while j < p {
+            et = et + numeric_matrix_at(x_buf, x_layout, i, j) * (*fit).beta[j as usize]
+            j = j + 1
+        }
+        numeric_buffer_set(mu_out, i, link_mu_from_eta(et, (*fit).link))
+        i = i + 1
+    }
+    0
+}
+
+// ============================================================================
+// ROYSTON (1995) AS R94 GENERALIZED SHAPIRO-WILK (3 <= n <= 5000)
+// ============================================================================
+
+pub struct ShapiroGenResult {
+    pub status: i64,
+    pub n: i64,
+    pub w: f64,
+    pub one_minus_w: f64,
+    pub p: f64,
+    pub has_ties: bool,
+}
+
+fn swg_c1(t: f64) -> f64 {
+    t * (0.221157 + t * (-0.147981 + t * (-2.07119 + t * (4.434685 - 2.706056 * t))))
+}
+
+fn swg_c2(t: f64) -> f64 {
+    t * (0.042981 + t * (-0.293762 + t * (-1.752461 + t * (5.682633 - 3.582633 * t))))
+}
+
+pub fn shapiro_wilk_generalized(x: &NumericBuffer, n: i64) -> ShapiroGenResult with Alloc, Mut, Div, Panic {
+    var out = ShapiroGenResult { status: 1, n: n, w: 0.0, one_minus_w: 0.0, p: 0.0, has_ties: false }
+    if n < 3 || n > 5000 || numeric_buffer_status(x) != 0 || numeric_buffer_len(x) < n {
+        return out
+    }
+
+    let max_b = n * 8 * 4
+    var idx_buf = integer_buffer_new(n, max_b)
+    let sort_res = numeric_index_sort_checked(x, n, &!idx_buf, n * 64)
+    let half = n / 2
+    var ordered = numeric_buffer_new(n, max_b)
+    var a_wts = numeric_buffer_new(half + 1, max_b)
+
+    var stage_status: i64 = 0
+    if sort_res.status != 0 {
+        stage_status = 2
+    }
+
+    var i: i64 = 0
+    if stage_status == 0 {
+        while i < n {
+            let val = numeric_buffer_at(x, integer_buffer_at(&idx_buf, i))
+            numeric_buffer_set(&!ordered, i, val)
+            if i > 0 && val == numeric_buffer_at(&ordered, i - 1) {
+                out.has_ties = true
+            }
+            i = i + 1
+        }
+    }
+
+    var anchor = 0.0
+    var range = 0.0
+    if stage_status == 0 {
+        anchor = numeric_buffer_at(&ordered, 0)
+        range = numeric_buffer_at(&ordered, n - 1) - anchor
+        if range == 0.0 || !is_finite(range) {
+            stage_status = 3
+        }
+    }
+
+    let nf = n as f64
+    var mean = 0.0
+    if stage_status == 0 {
+        var sum = 0.0
+        var c_comp = 0.0
+        i = 0
+        while i < n {
+            let v = (numeric_buffer_at(&ordered, i) - anchor) / range
+            numeric_buffer_set(&!ordered, i, v)
+            let y = v - c_comp
+            let t = sum + y
+            c_comp = (t - sum) - y
+            sum = t
+            i = i + 1
+        }
+        mean = sum / nf
+
+        if n == 3 {
+            let _sw0 = numeric_buffer_set(&!a_wts, 0, sqrt(0.5))
+        } else {
+            var qsum = 0.0
+            var qc = 0.0
+            i = 0
+            while i < half {
+                let prob = ((i as f64) + 0.625) / (nf + 0.25)
+                let q = bca_normal_quantile(prob)
+                if q.status != 0 {
+                    stage_status = 4
+                    break
+                }
+                let qmag = 0.0 - q.value
+                numeric_buffer_set(&!a_wts, i, qmag)
+                let y = qmag * qmag - qc
+                let t = qsum + y
+                qc = (t - qsum) - y
+                qsum = t
+                i = i + 1
+            }
+            if stage_status == 0 {
+                let norm2 = 2.0 * qsum
+                let root = sqrt(norm2)
+                let t = 1.0 / sqrt(nf)
+                let a0 = numeric_buffer_at(&a_wts, 0)
+                let last_wt = swg_c1(t) + a0 / root
+                var removed = 2.0 * a0 * a0
+                var remaining = 1.0 - 2.0 * last_wt * last_wt
+                var begin: i64 = 1
+                if n > 5 {
+                    let a1 = numeric_buffer_at(&a_wts, 1)
+                    let second_wt = swg_c2(t) + a1 / root
+                    removed = removed + 2.0 * a1 * a1
+                    remaining = remaining - 2.0 * second_wt * second_wt
+                    numeric_buffer_set(&!a_wts, 1, second_wt)
+                    begin = 2
+                }
+                if remaining <= 0.0 || norm2 <= removed {
+                    stage_status = 4
+                } else {
+                    let factor = sqrt((norm2 - removed) / remaining)
+                    numeric_buffer_set(&!a_wts, 0, last_wt)
+                    i = begin
+                    while i < half {
+                        let cur_wt = numeric_buffer_at(&a_wts, i)
+                        let _sw = numeric_buffer_set(&!a_wts, i, cur_wt / factor)
+                        i = i + 1
+                    }
+                }
+            }
+        }
+    }
+
+    var w_val = 0.0
+    if stage_status == 0 {
+        var dot = 0.0
+        var dotc = 0.0
+        var anorm = 0.0
+        var ac = 0.0
+        i = 0
+        while i < half {
+            let wt = numeric_buffer_at(&a_wts, i)
+            let diff = numeric_buffer_at(&ordered, n - 1 - i) - numeric_buffer_at(&ordered, i)
+            let y = wt * diff - dotc
+            let t = dot + y
+            dotc = (t - dot) - y
+            dot = t
+            let av = 2.0 * wt * wt - ac
+            let u = anorm + av
+            ac = (u - anorm) - av
+            anorm = u
+            i = i + 1
+        }
+
+        var total = 0.0
+        var tc = 0.0
+        i = 0
+        while i < n {
+            let d = numeric_buffer_at(&ordered, i) - mean
+            let y = d * d - tc
+            let t = total + y
+            tc = (t - total) - y
+            total = t
+            i = i + 1
+        }
+        w_val = (dot * dot) / (anorm * total)
+    }
+
+    integer_buffer_close(idx_buf)
+    numeric_buffer_close(ordered)
+    numeric_buffer_close(a_wts)
+
+    if stage_status != 0 {
+        out.status = stage_status
+        return out
+    }
+
+    if !is_finite(w_val) || w_val <= 0.0 || w_val > 1.000000000001 {
+        out.status = 4
+        return out
+    }
+    var w_clamped = if w_val > 1.0 { 1.0 } else { w_val }
+    var w1_clamped = 1.0 - w_clamped
+    if w1_clamped < 0.0 { w1_clamped = 0.0 }
+    out.w = w_clamped
+    out.one_minus_w = w1_clamped
+    out.status = 0
+
+    if n == 3 {
+        let p3 = 1.0 - 1.9098593171027440292 * atan(sqrt(w1_clamped / w_clamped))
+        out.p = if p3 < 0.0 { 0.0 } else if p3 > 1.0 { 1.0 } else { p3 }
+        return out
+    }
+    if w1_clamped == 0.0 {
+        out.p = 1.0
+        return out
+    }
+    let ly = ln_checked(w1_clamped)
+    if ly.status != 0 {
+        out.status = 5
+        return out
+    }
+    var y = ly.value
+    var loc = 0.0
+    var sd = 1.0
+    if n <= 11 {
+        let gamma = -2.273 + 0.459 * nf
+        if y >= gamma { out.status = 5; return out }
+        let tr = ln_checked(gamma - y)
+        if tr.status != 0 { out.status = 5; return out }
+        y = 0.0 - tr.value
+        loc = 0.544 + nf * (-0.39978 + nf * (0.025054 - 0.0006714 * nf))
+        sd = exp(1.3822 + nf * (-0.77857 + nf * (0.062767 - 0.0020322 * nf)))
+    } else {
+        let lnf = ln(nf)
+        loc = -1.5861 + lnf * (-0.31082 + lnf * (-0.083751 + 0.0038915 * lnf))
+        sd = exp(-0.4803 + lnf * (-0.082676 + 0.0030302 * lnf))
+    }
+    let z = (y - loc) / sd
+    let tail = 0.5 * igamma_upper(0.5, 0.5 * z * z)
+    out.p = if z >= 0.0 { tail } else { 1.0 - tail }
+    out
+}

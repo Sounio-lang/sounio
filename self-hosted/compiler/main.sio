@@ -88,6 +88,8 @@ use hlir::ir::*
 use hlir::builder::*
 use gpu::kernel_ir::*
 use gpu::lower_to_ptx::*
+use gpu::gpu_param_plan::*
+use gpu::gpu_launch_plan::*
 use hlir::lower::*
 use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
@@ -3191,6 +3193,13 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
         return
     }
     let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
+    // Device-launch eligibility and PTX preparation: one parameter plan per
+    // kernel before native codegen, so `IrCall` to an eligible kernel can
+    // emit CUDA Driver API launch with CPU fallback.
+    let launch_kernels = gpu_launch_plan_prepare(source_path)
+    if compiler_mode_has_flag(args, "--gpu-launch-report") && launch_kernels > 0 {
+        gpu_launch_report_print()
+    }
     let optimize = compiler_mode_has_flag(args, "-O") || compiler_mode_has_flag(args, "--optimize")
     let rc = compiler_build_native_target(source_path, out_path, optimize, requested_target, explicit_target, compiler_mode_has_flag(args, "--verify-claims"))
     if rc != 0 {
@@ -30122,6 +30131,169 @@ fn gpu_lowering_refused() -> bool with IO, Mut {
     true
 }
 
+// ─── Launch eligibility table (backed by gpu::gpu_launch_plan) ─────────────
+
+fn gpu_launch_role_to_i64(role: GpuParamRole) -> i64 {
+    match role {
+        GpuParamRole::GpuRoleExtent => gpu_launch_role_extent(),
+        GpuParamRole::GpuRoleScalarF64 => gpu_launch_role_scalar_f64(),
+        GpuParamRole::GpuRoleSliceIn => gpu_launch_role_slice_in(),
+        GpuParamRole::GpuRoleSliceOut => gpu_launch_role_slice_out(),
+        GpuParamRole::GpuRoleNone => gpu_launch_role_none(),
+    }
+}
+
+fn gpu_launch_report_print() with IO, Mut {
+    let n = gpu_launch_table_count()
+    var i: i64 = 0
+    while i < n {
+        print("launch: ")
+        let nlen = gpu_launch_row_name_len(i)
+        var k: i64 = 0
+        while k < nlen {
+            print_char(gpu_launch_row_name_byte(i, k) as i64)
+            k = k + 1
+        }
+        if gpu_launch_row_is_eligible(i) {
+            print(" device")
+        } else {
+            print(" cpu:")
+            print(gpu_param_plan_refusal_code(gpu_param_plan_refusal_from_tag(gpu_launch_row_refusal_tag(i))))
+        }
+        print(" [")
+        let dlen = gpu_launch_row_desc_len(i)
+        var d: i64 = 0
+        while d < dlen {
+            print_char(gpu_launch_row_desc_byte(i, d) as i64)
+            d = d + 1
+        }
+        print("]\n")
+        i = i + 1
+    }
+}
+
+fn ast_items_has_kernel(items: Option<Box<ItemList>>) -> bool {
+    var cur = items
+    while true {
+        match cur {
+            Some(list) => {
+                let item = (*list).head
+                if item.kind == ItemKind::ItemFn {
+                    match item.fn_def {
+                        Some(fn_def) => {
+                            if (*fn_def).is_kernel { return true }
+                        }
+                        None => {}
+                    }
+                }
+                cur = (*list).tail
+            }
+            None => { return false }
+        }
+    }
+    false
+}
+
+// Keep only `kernel fn` items so HLIR lowering for launch planning never
+// traverses host `main()` loops/arrays and avoids deep by-value stack growth.
+fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Alloc {
+    match items {
+        Some(list) => {
+            let tail_filtered = ast_filter_kernel_items((*list).tail)
+            let item = (*list).head
+            if item.kind == ItemKind::ItemFn {
+                match item.fn_def {
+                    Some(fn_def) => {
+                        if (*fn_def).is_kernel {
+                            return Some(Box::new(ItemList { head: item, tail: tail_filtered }))
+                        }
+                    }
+                    None => {}
+                }
+            }
+            tail_filtered
+        }
+        None => None,
+    }
+}
+
+// Build one plan and compiled PTX per kernel of `source_path`. Module-level
+// lowering errors are tolerated: a `main` the GPU path refuses must not hide
+// the kernels.
+fn gpu_launch_plan_prepare(source_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
+    gpu_launch_table_reset()
+    let prog = load_module_file(source_path)
+    if !ast_items_has_kernel(prog.items) {
+        return 0
+    }
+    let kernel_prog = Program {
+        module_path: prog.module_path,
+        items: ast_filter_kernel_items(prog.items),
+    }
+    var epistemic = ir_empty_epistemic_section()
+    var hlir_module = hlir_lower_module_with_epistemic(kernel_prog, &!epistemic)
+    let kcount = hlir_extract_kernel_count(hlir_module)
+    var ki: i64 = 0
+    while ki < kcount {
+        let fidx = hlir_get_kernel_index(hlir_module, ki)
+        if fidx >= 0 {
+            let func = hlir_module.functions[fidx as usize]
+            hlir_gpu_clear_refusal()
+            gpu_param_plan_clear_refusal()
+            let gk = hlir_function_to_gpu_kernel(func)
+            let hlir_err = hlir_gpu_refusal_reason()
+            let pair = gpu_param_plan_build(&gk)
+            let plan = pair.0
+            let refusal = pair.1
+            var role_codes: [i64; 8] = [0; 8]
+            var ri: i64 = 0
+            while ri < plan.count && ri < 8 {
+                role_codes[ri as usize] = gpu_launch_role_to_i64(plan.roles[ri as usize])
+                ri = ri + 1
+            }
+            var eligible: i64 = 0
+            var ptx = ptx_buf_new()
+            if hlir_err == 0 && gpu_param_plan_is_ok(refusal) {
+                ptx = gpu_lower_to_ptx(gk)
+                if hlir_gpu_refusal_reason() == 0 && gpu_param_plan_refusal_reason() == 0 && ptx.len > 0 {
+                    eligible = 1
+                }
+            }
+            gpu_launch_table_put_raw(
+                hlir_name_to_name(func.name),
+                gpu_param_plan_describe(plan),
+                eligible,
+                gpu_param_plan_refusal_tag(refusal),
+                plan.count,
+                role_codes,
+                plan.extent_idx,
+                &ptx.data,
+                ptx.len
+            )
+        }
+        ki = ki + 1
+    }
+    hlir_gpu_clear_refusal()
+    gpu_param_plan_clear_refusal()
+    return kcount
+}
+
+// Kernel parameter plans (gpu/gpu_param_plan.sio) are a PTX-side contract: a
+// kernel whose signature the plan cannot classify is refused here rather than
+// emitted from a guessed shape. The reason is recorded by the signature emitter,
+// so this runs after lowering and before any file is written.
+fn gpu_param_plan_refused() -> bool with IO, Mut {
+    let tag = gpu_param_plan_refusal_reason()
+    if tag == 0 { return false }
+    let refusal = gpu_param_plan_refusal_from_tag(tag)
+    print("error: GPU codegen refused: ")
+    print(gpu_param_plan_refusal_message(refusal))
+    print(" [")
+    print(gpu_param_plan_refusal_code(refusal))
+    print("]; no output written (a wrong kernel is worse than none)\n")
+    true
+}
+
 // Float literals are lowered for PTX only (P0.8.1). The other GPU renderers
 // read a pure immediate as an integer addend and would emit a wrong constant.
 fn gpu_float_literal_refused(backend: string) -> bool with IO {
@@ -30191,6 +30363,7 @@ fn run_gpu_compile_pipeline(
     gpu_target: string,
     gpu_binary_format: string
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
+    gpu_param_plan_clear_refusal()
     print("GPU dispatch: input=")
     print(input_path)
     print(" target=")
@@ -30267,6 +30440,9 @@ fn run_gpu_compile_pipeline(
         // PTX
         let ptx_all = hlir_kernels_to_ptx(hlir_module)
         if gpu_lowering_refused() {
+            return 1
+        }
+        if gpu_param_plan_refused() {
             return 1
         }
         if gpu_float_literal_refused("Metal/SPIR-V/K-AXI (--gpu-target all)") {
@@ -30511,6 +30687,9 @@ fn run_gpu_compile_pipeline(
         if gpu_lowering_refused() {
             return 1
         }
+        if gpu_param_plan_refused() {
+            return 1
+        }
         if str_len(output_path) > 0 {
             if !io_write_bytes_to_file(output_path, dgx_ptx.data, dgx_ptx.len) {
                 print("GPU: failed to write DGX sm_121 PTX\n")
@@ -30556,6 +30735,9 @@ fn run_gpu_compile_pipeline(
         hlir_kernels_to_ptx_for_sm(hlir_module, sm_arch)
     }
     if gpu_lowering_refused() {
+        return 1
+    }
+    if gpu_param_plan_refused() {
         return 1
     }
     gpu_log_ptx_target(ptx, gpu_target)
