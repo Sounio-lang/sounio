@@ -9,7 +9,8 @@
 #SBATCH --mem=6G
 #SBATCH --time=06:00:00
 #SBATCH --chdir=/tmp
-#SBATCH --output=/tmp/tribe-g0-agy-v2-%A_%a.log
+#SBATCH --output=/orangefs/training/claude/tribe-music-g0/agy/v2/logs/tribe-g0-agy-v2-%A_%a.out
+#SBATCH --error=/orangefs/training/claude/tribe-music-g0/agy/v2/logs/tribe-g0-agy-v2-%A_%a.err
 #
 # G0 v2 compute array: the six G-P1 failures plus the six smallest-q cells,
 # 200 replicates per cell, with the original seed(cell_id,rep_id) unchanged.
@@ -31,7 +32,7 @@ JOB="${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-manual}}"
 TASK="${SLURM_ARRAY_TASK_ID:-0}"
 CELL="${CELLS[$TASK]}"
 WORK="/tmp/tribe-g0-agy-v2-${JOB}_${TASK}"
-BASE="/var/lib/cephfs-slurm/training/claude/tribe-music-g0/agy/v2"
+BASE="/orangefs/training/claude/tribe-music-g0/agy/v2"
 OUT="$BASE/shards"
 SELF="$0"
 

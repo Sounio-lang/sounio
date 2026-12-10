@@ -8,7 +8,8 @@
 #SBATCH --mem=8G
 #SBATCH --time=01:00:00
 #SBATCH --chdir=/tmp
-#SBATCH --output=/tmp/tribe-g0-agy-v2-merge-%j.log
+#SBATCH --output=/orangefs/training/claude/tribe-music-g0/agy/v2/logs/tribe-g0-agy-v2-merge-%j.out
+#SBATCH --error=/orangefs/training/claude/tribe-music-g0/agy/v2/logs/tribe-g0-agy-v2-merge-%j.err
 #
 # G0 v2 merge/analyze job. Submit after the 12-task v2 array.
 # It records the pre-registered V2-P1/P2/P3 predictions, reports G-P2 as the
@@ -21,7 +22,7 @@ BRANCH="research/tribe-music-g0-agy"
 CELLS=(2 6 11 15 20 24 29 33 38 42 47 51)
 JOB="${SLURM_JOB_ID:-manual}"
 WORK="/tmp/tribe-g0-agy-v2-merge-${JOB}"
-BASE="/var/lib/cephfs-slurm/training/claude/tribe-music-g0/agy/v2"
+BASE="/orangefs/training/claude/tribe-music-g0/agy/v2"
 SHARDS="$BASE/shards"
 SELF="$0"
 
