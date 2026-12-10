@@ -2859,12 +2859,43 @@ fn fo_cov_rho_idx(i: i64, j: i64) -> i64 with Div {
     a * FO_MAX_CH + b
 }
 
+fn fo_refuse_correlate_domain(code: i64) with Mut, Panic, Div, IO {
+    if code == 333 {
+        print("error[E333]: correlate(a, b, rho) requires two distinct bindings; self-correlation is identically 1.0\n")
+    } else {
+        print("error[E332]: correlation coefficient rho must be in [-1.0, 1.0]\n")
+    }
+    IR_LOWER_HARD_ERROR = 1
+    if IR_LOWER_COMPILE_ERROR_SCOPE_ACTIVE {
+        IR_LOWER_COMPILE_ERROR_LATCH = true
+    }
+    if IR_LOWER_HARD_ERROR_REASON == 0 {
+        IR_LOWER_HARD_ERROR_REASON = 10
+    }
+}
+
+fn fo_refuse_epistemic_index() with Mut, Panic, Div, IO {
+    print("error[E242]: epistemic channel index is out of range (must be a literal in 0..64)\n")
+    IR_LOWER_HARD_ERROR = 1
+    if IR_LOWER_COMPILE_ERROR_SCOPE_ACTIVE {
+        IR_LOWER_COMPILE_ERROR_LATCH = true
+    }
+    if IR_LOWER_HARD_ERROR_REASON == 0 {
+        IR_LOWER_HARD_ERROR_REASON = 10
+    }
+}
+
 fn fo_cov_rho_set(i: i64, j: i64, rho: f64) with Mut, Panic, Div, IO {
     if i < 0 || j < 0 || i >= FO_MAX_CH || j >= FO_MAX_CH {
         if i >= FO_MAX_CH || j >= FO_MAX_CH { fo_refuse_capacity(true) }
         return
     }
     if i == j {
+        fo_refuse_correlate_domain(333)
+        return
+    }
+    if !(rho >= 0.0 - 1.0 && rho <= 1.0) {
+        fo_refuse_correlate_domain(332)
         return
     }
     // Declared sabotage: drop every correlation, silently reverting the
@@ -2891,6 +2922,9 @@ fn fo_cov_rho_reg_set(i: i64, j: i64, reg: i64) with Mut, Panic, Div, IO {
         return
     }
     if i == j {
+        if reg >= 0 {
+            fo_refuse_correlate_domain(333)
+        }
         return
     }
     if sab_correlate_rho() {
@@ -46180,7 +46214,12 @@ impl Lowerer {
                         lo = lo.emit(ir_mark_float_reg(dst))
                         return (lo, dst)
                     }
+                    let z = lo.emit_f64_const(0.0)
+                    var lo_z = z.0
+                    lo_z = lo_z.emit(ir_mark_float_reg(z.1))
+                    return (lo_z, z.1)
                 }
+                fo_refuse_epistemic_index()
                 let z = lo.emit_f64_const(0.0)
                 var lo_z = z.0
                 lo_z = lo_z.emit(ir_mark_float_reg(z.1))
@@ -46240,7 +46279,12 @@ impl Lowerer {
                         lo = lo.emit(ir_mark_float_reg(cp.1))
                         return (lo, cp.1)
                     }
+                    let z = lo.emit_f64_const(0.0)
+                    var lo_z = z.0
+                    lo_z = lo_z.emit(ir_mark_float_reg(z.1))
+                    return (lo_z, z.1)
                 }
+                fo_refuse_epistemic_index()
                 let z = lo.emit_f64_const(0.0)
                 var lo_z = z.0
                 lo_z = lo_z.emit(ir_mark_float_reg(z.1))
@@ -46378,6 +46422,10 @@ impl Lowerer {
                         // negative literal. Reading only the first turned every
                         // negative correlation into independence in silence --
                         // and a negative rho is the case the builtin exists for.
+                        if ci >= 0 && cj >= 0 && ci == cj {
+                            fo_refuse_correlate_domain(333)
+                            return lo.emit_f64_const(0.0)
+                        }
                         var rho: f64 = 0.0
                         var lit = false
                         match (*l1).tail {
@@ -46385,17 +46433,35 @@ impl Lowerer {
                                 if (*l2).head.kind == ExprKind::ExprFloatLit {
                                     rho = (*l2).head.float_val
                                     lit = true
-                                }
-                                if (*l2).head.kind == ExprKind::ExprBinary && (*l2).head.bin_op == BinaryOp::OpSub {
+                                } else if (*l2).head.kind == ExprKind::ExprIntLit {
+                                    rho = (*l2).head.int_val as f64
+                                    lit = true
+                                } else if (*l2).head.kind == ExprKind::ExprUnary && (*l2).head.un_op == UnaryOp::OpNeg {
+                                    match (*l2).head.left {
+                                        Some(neg_e) => {
+                                            if (*neg_e).kind == ExprKind::ExprFloatLit {
+                                                rho = 0.0 - (*neg_e).float_val
+                                                lit = true
+                                            } else if (*neg_e).kind == ExprKind::ExprIntLit {
+                                                rho = 0.0 - ((*neg_e).int_val as f64)
+                                                lit = true
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                } else if (*l2).head.kind == ExprKind::ExprBinary && (*l2).head.bin_op == BinaryOp::OpSub {
                                     match (*l2).head.left {
                                         Some(lz) => {
                                             match (*l2).head.right {
                                                 Some(rz) => {
-                                                    if (*lz).kind == ExprKind::ExprFloatLit && (*rz).kind == ExprKind::ExprFloatLit {
-                                                        if (*lz).float_val == 0.0 {
-                                                            rho = 0.0 - (*rz).float_val
-                                                            lit = true
-                                                        }
+                                                    let l_zero = ((*lz).kind == ExprKind::ExprFloatLit && (*lz).float_val == 0.0)
+                                                        || ((*lz).kind == ExprKind::ExprIntLit && (*lz).int_val == 0)
+                                                    if l_zero && (*rz).kind == ExprKind::ExprFloatLit {
+                                                        rho = 0.0 - (*rz).float_val
+                                                        lit = true
+                                                    } else if l_zero && (*rz).kind == ExprKind::ExprIntLit {
+                                                        rho = 0.0 - ((*rz).int_val as f64)
+                                                        lit = true
                                                     }
                                                 }
                                                 _ => {}
@@ -46411,6 +46477,28 @@ impl Lowerer {
                                 }
                                 let pr = lo.lower_expr_ref(&(*l2).head)
                                 lo = pr.0
+                                // Runtime fail-closed guard on dynamic rho:
+                                // trap/panic when !(rho >= -1.0 && rho <= 1.0) (catches > 1, < -1, NaN).
+                                let neg_one_p = lo.emit_f64_const(0.0 - 1.0)
+                                lo = neg_one_p.0
+                                let pos_one_p = lo.emit_f64_const(1.0)
+                                lo = pos_one_p.0
+                                let ge_p = lo.fresh_reg()
+                                lo = ge_p.0
+                                lo = lo.emit(ir_binop_typed(ge_p.1, pr.1, BinaryOp::OpGe, neg_one_p.1, true, true))
+                                let le_p = lo.fresh_reg()
+                                lo = le_p.0
+                                lo = lo.emit(ir_binop_typed(le_p.1, pr.1, BinaryOp::OpLe, pos_one_p.1, true, true))
+                                let lbl_check_hi = lowerer_fresh_label_mut(&! lo)
+                                let lbl_fail = lowerer_fresh_label_mut(&! lo)
+                                let lbl_ok = lowerer_fresh_label_mut(&! lo)
+                                lo = lo.emit(ir_branch_true(ge_p.1, lbl_check_hi))
+                                lo = lo.emit(ir_jump(lbl_fail))
+                                lo = lo.emit(ir_label(lbl_check_hi))
+                                lo = lo.emit(ir_branch_true(le_p.1, lbl_ok))
+                                lo = lo.emit(ir_label(lbl_fail))
+                                lo = lo.fo_merge_panic(make_name("correlate: rho must be in [-1.0, 1.0]"))
+                                lo = lo.emit(ir_label(lbl_ok))
                                 fo_cov_rho_set(ci, cj, 0.0)
                                 fo_cov_rho_reg_set(ci, cj, pr.1)
                                 return (lo, pr.1)
@@ -50764,18 +50852,53 @@ impl Lowerer {
         r
     }
 
-    // A scalar field of an owned local has storage in the object payload.
+    // A scalar field of an owned local, `&!T` parameter/local, or nested
+    // managed struct chain has storage in the object payload.
     // Borrowing the register produced by IrFieldGet would borrow a copy.
+    fn owned_scalar_field_root_ok(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+        var cur = e
+        var guard: i64 = 0
+        while guard < 16 {
+            if (*cur).kind == ExprKind::ExprIdent {
+                let name = (*cur).name
+                if self.lookup_local(name) < 0
+                    || self.lookup_local_is_raw_ptr(name) || self.lookup_local_is_borrow_handle(name)
+                    || self.lookup_local_is_global(name) || self.lookup_local_struct_type_is_array_elem(name)
+                    || self.lookup_local_fixed_array_len(name) >= 0 { return false }
+                let ty = self.lookup_local_struct_type(name)
+                return ty.len > 0 && !ir_name_is_box(ty) && !ir_name_eq_lit(ty, "Knowledge")
+            }
+            if (*cur).kind == ExprKind::ExprFieldAccess {
+                if self.expr_is_raw_mut_deref_ref(cur) { return false }
+                if self.field_is_box_for_base_ref(&(*cur).left, (*cur).name) { return false }
+                if self.field_is_pointer_for_base_ref(&(*cur).left, (*cur).name) { return false }
+                if self.field_array_elem_type_name_for_base_ref(&(*cur).left, (*cur).name).len > 0 { return false }
+                match (*cur).left {
+                    Some(po) => {
+                        let parent_ty = self.expr_receiver_struct_type_ref(&(*po))
+                        if parent_ty.len > 0 {
+                            if lower_ref_field_referent(parent_ty, (*cur).name).len > 0 { return false }
+                            if lower_raw_ptr_field_pointee(parent_ty, (*cur).name).len > 0 { return false }
+                        }
+                        cur = &(*po)
+                        guard = guard + 1
+                    }
+                    None => { return false }
+                }
+            } else {
+                return false
+            }
+        }
+        false
+    }
+
     fn owned_scalar_field_slot(self, field: &Expr) -> i64 with Mut, Panic, Div, Alloc {
         match (*field).left {
             Some(owner) => {
-                if (*owner).kind != ExprKind::ExprIdent { return -1 }
-                let name = (*owner).name
-                if self.lookup_local(name) < 0 || self.lookup_local_is_ref(name)
-                    || self.lookup_local_is_raw_ptr(name) || self.lookup_local_is_borrow_handle(name)
-                    || self.lookup_local_is_global(name) || self.lookup_local_struct_type_is_array_elem(name)
-                    || self.lookup_local_fixed_array_len(name) >= 0 { return -1 }
-                let ty = self.lookup_local_struct_type(name)
+                if !self.owned_scalar_field_root_ok(&(*owner)) { return -1 }
+                let ty = self.expr_receiver_struct_type_ref(&(*owner))
+                if ty.len <= 0 || ir_name_is_box(ty) || ir_name_eq_lit(ty, "Knowledge") { return -1 }
+                if lower_struct_layout_index_of(&(*self.struct_layouts), ty) < 0 { return -1 }
                 if !lower_name_is_direct_word_scalar_type(self.struct_layout_field_named_type(ty, (*field).name)) { return -1 }
                 self.field_idx_from_name(ty, (*field).name)
             }

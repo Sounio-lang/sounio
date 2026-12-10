@@ -24,6 +24,7 @@ use private_fn_identity::{private_fn_identity_apply, module_struct_identity_chec
 use check::specializer::{specialize_generics, specialize_generics_multi, spec_last_instantiated, spec_mono_marker_count, spec_append_item_lists, spec_dce_unreachable_item_fns, spec_dce_mark_across_programs, spec_dce_filter_with_global_marks, spec_dce_live_item_fns, spec_report_any_specializer_failure, spec_program_mentions_f128}
 use check::mod::{check_items_verdict_boot4_with_module_path}
 use ir::lower::{lower_program_to_ir_summary_box_with_epistemic_ref, lower_program_to_ir_summary_box_with_externs_ref}
+use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_reset_context, smdc_set_module_paths, smdc_set_target, smdc_prepare_signature_begin, smdc_prepare_signature_module, smdc_prepare_signature_finish, smdc_compute_module_key, smdc_capture_pre_into_acc, smdc_record_into_acc_delta, smdc_try_replay_into_acc, smdc_record_dep_box, smdc_try_load_dep_box, smdc_parse_i64_env, smdc_cache_entry_exists}
 
 // TEST-ONLY: SOUNIO_IR_NAME_POOL_LIMIT=<n> lowers the IR name-id pool's id cap to
 // min(n, IR_NAME_POOL_MAX) so scripts/ci/madaros_name_pool_overflow_gate.sh can
@@ -52,6 +53,7 @@ fn module_frontend_apply_name_pool_limit() with IO, Mut, Panic, Div {
 // Bracket every multi-mod load+lower path; restore suppress=0 for isolation.
 fn module_frontend_global_init_compile_begin() with IO, Mut, Panic, Div {
     module_frontend_apply_name_pool_limit()
+    smdc_reset_context()
     OCP_RESEARCH_EXACT_INTEGRAL_CENTER = 0
     ast_reset_global_var_inits()
     GLOBAL_VAR_INIT_SUPPRESS_RESET = 1
@@ -6412,6 +6414,172 @@ fn module_frontend_lower_single_program_array_direct_box(
     module_frontend_lower_direct_box_ok(body_result.module, body_result.patch_stats)
 }
 
+fn module_frontend_merge_dep_box_into_acc(
+    acc_box_in: Box<IrModule>,
+    dep_box: Box<IrModule>,
+    i: i64,
+    dep_arena_mark: i64
+) -> ModuleFrontendLowerDirectBoxResult with IO, Mut, Panic, Div, Alloc {
+    var acc_box = acc_box_in
+    print("lower_array: merge_begin ")
+    print_int(i)
+    print("\n")
+    let dep_fn_count = (*dep_box).fn_count
+    let dep_merge_old_fn_count = (*acc_box).fn_count
+    let string_offset = (*acc_box).string_count
+    let contest_offset = (*acc_box).epistemic.contest_count
+    let robust_offset = (*acc_box).epistemic.robust_proof_count
+    let decision_offset = (*acc_box).epistemic.decision_certificate_count
+    let deferred_offset = (*acc_box).epistemic.deferred_certificate_count
+    let validated_offset = (*acc_box).epistemic.validated_manifest_count
+    let acquisition_plan_offset = (*acc_box).epistemic.acquisition_plan_count
+    let recourse_plan_offset = (*acc_box).epistemic.recourse_plan_count
+    let alternative_set_offset = (*acc_box).epistemic.alternative_set_count
+    let transition_plan_offset = (*acc_box).epistemic.transition_plan_count
+    let observed_transition_offset = (*acc_box).epistemic.observed_transition_count
+    let rollback_certificate_offset = (*acc_box).epistemic.rollback_certificate_count
+    let bss_offset_delta = (*acc_box).bss_total_size
+    let acc_fn_before = (*acc_box).fn_count
+    var rfc: i64 = 0
+    while rfc < dep_fn_count {
+        MF_PLACE_FN_REMAP[rfc as usize] = 0 - 1
+        MF_PLACE_FILL[rfc as usize] = 0
+        rfc = rfc + 1
+    }
+    var append_count: i64 = 0
+    var rfi: i64 = 0
+    while rfi < dep_fn_count {
+        let dep_ic = ir_fn_get(&(*dep_box), rfi as usize).instr_count
+        let dep_is_bss = ir_fn_get(&(*dep_box), rfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL
+        var stub_idx: i64 = 0 - 1
+        var existing_body_idx: i64 = 0 - 1
+        var sfi: i64 = 0
+        while sfi < (*acc_box).fn_count {
+            if ir_name_eq(
+                ir_fn_get(&(*acc_box), sfi as usize).name,
+                ir_fn_get(&(*dep_box), rfi as usize).name
+            ) {
+                if dep_is_bss
+                    && ir_fn_get(&(*acc_box), sfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL
+                {
+                    existing_body_idx = sfi
+                } else if ir_fn_get(&(*acc_box), sfi as usize).instr_count <= 0 {
+                    stub_idx = sfi
+                } else {
+                    existing_body_idx = sfi
+                }
+            }
+            sfi = sfi + 1
+        }
+        if existing_body_idx >= 0 {
+            MF_PLACE_FN_REMAP[rfi as usize] = existing_body_idx
+        } else if stub_idx >= 0 {
+            MF_PLACE_FN_REMAP[rfi as usize] = stub_idx
+            if dep_ic > 0 { MF_PLACE_FILL[rfi as usize] = 1 }
+        } else {
+            MF_PLACE_FN_REMAP[rfi as usize] = (*acc_box).fn_count + append_count
+            append_count = append_count + 1
+        }
+        rfi = rfi + 1
+    }
+    if (*acc_box).fn_count + append_count > IR_MAX_FUNCS {
+        lower_note_merge_fn_overflow((*acc_box).fn_count + append_count, IR_MAX_FUNCS)
+        lower_hard_error_report()
+        return module_frontend_lower_direct_box_error("ir_merge_fn_overflow")
+    }
+    let _rgn_veto = lower_rgn_merge_check(&(*acc_box), &(*dep_box))
+
+    var bss_grow: i64 = 0
+    var mfi: i64 = 0
+    while mfi < dep_fn_count {
+        let dst_fi = MF_PLACE_FN_REMAP[mfi as usize]
+        if dst_fi >= acc_fn_before || MF_PLACE_FILL[mfi as usize] == 1 {
+            ir_merge_place_and_remap_function(
+                &! (*acc_box),
+                &(*dep_box),
+                mfi,
+                dst_fi,
+                dep_fn_count,
+                &MF_PLACE_FN_REMAP,
+                contest_offset,
+                robust_offset,
+                decision_offset,
+                deferred_offset,
+                validated_offset,
+                acquisition_plan_offset,
+                recourse_plan_offset,
+                alternative_set_offset,
+                transition_plan_offset,
+                observed_transition_offset,
+                rollback_certificate_offset,
+                bss_offset_delta
+            )
+            if ir_fn_get(&(*dep_box), mfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL {
+                let bsz = ir_fn_get(&(*dep_box), mfi as usize).bss_size
+                let aligned = ((bsz + 7) / 8) * 8
+                bss_grow = bss_grow + aligned
+            }
+        }
+        mfi = mfi + 1
+    }
+    if bss_grow > 0 {
+        (*acc_box).bss_total_size = (*acc_box).bss_total_size + bss_grow
+    } else {
+        var dep_bss_slots: i64 = 0
+        var dbi: i64 = 0
+        while dbi < dep_fn_count {
+            if ir_fn_get(&(*dep_box), dbi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL {
+                dep_bss_slots = dep_bss_slots + 1
+            }
+            dbi = dbi + 1
+        }
+        if dep_bss_slots == 0 && (*dep_box).bss_total_size > 0 {
+            (*acc_box).bss_total_size = (*acc_box).bss_total_size + (*dep_box).bss_total_size
+        }
+    }
+    var si: i64 = 0
+    while si < (*dep_box).string_count && (*acc_box).string_count < IR_MAX_STRINGS {
+        (*acc_box).string_table[(*acc_box).string_count as usize] = (*dep_box).string_table[si as usize]
+        (*acc_box).string_count = (*acc_box).string_count + 1
+        si = si + 1
+    }
+    if si < (*dep_box).string_count {
+        print("warning: string table full at ")
+        print_int(IR_MAX_STRINGS)
+        print("; dropped ")
+        print_int((*dep_box).string_count - si)
+        print(" strings merging module ")
+        print_int(i)
+        print("\n")
+    }
+    ir_merge_sections_into_module(&! (*acc_box), &(*dep_box))
+    let dep_merge_new_fn_count = (*acc_box).fn_count
+    let dep_arena_scan_ok = mf_arebox_scan(&(*acc_box), dep_merge_old_fn_count, dep_merge_new_fn_count)
+    let dep_rebox_sites = MF_AREBOX_COUNT
+    if dep_arena_scan_ok {
+        __arena_reset(dep_arena_mark)
+        MF_AREBOX_RESET_OK = MF_AREBOX_RESET_OK + 1
+        MF_AREBOX_SITES_RECLAIMED = MF_AREBOX_SITES_RECLAIMED + dep_rebox_sites
+        print("lower_array: arena_reset_ok module ")
+        print_int(i)
+        print(" flat_arg_sites ")
+        print_int(dep_rebox_sites)
+        print("\n")
+    } else {
+        MF_AREBOX_RESET_SKIP = MF_AREBOX_RESET_SKIP + 1
+        print("lower_array: arena_reset_skipped (invalid flat-arg metadata) module ")
+        print_int(i)
+        print(" sites ")
+        print_int(dep_rebox_sites)
+        print("\n")
+    }
+    print("lower_array: merge_done ")
+    print_int(i)
+    print("\n")
+    let _keep_string_offset = string_offset
+    module_frontend_lower_direct_box_ok(acc_box, ir_empty_validated_patch_stats())
+}
+
 fn module_frontend_lower_programs_array_direct_box_multi(
     programs: &! [Program; 256],
     loaded: i64,
@@ -6512,8 +6680,35 @@ fn module_frontend_lower_programs_array_direct_box_multi(
             print_int(seed_main_idx)
             print("\n")
 
+            let cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
+            let cache_enabled = str_len(cache_dir) > 0
+            let cache_readonly = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1")
+            let cache_trace = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
+            let shard_mod = smdc_parse_i64_env("SOUNIO_LOWER_SHARD_MOD", 1)
+            let shard_rem = smdc_parse_i64_env("SOUNIO_LOWER_SHARD_REM", 0)
+            let prewarm_only = str_eq(read_env("SOUNIO_LOWER_PREWARM_ONLY"), "1")
+            let host_tgt = native_resolve_target("native", "auto", false)
+            let host_linux_x86 = host_tgt.arch_id == ARCH_X86_64() && host_tgt.os_id == OS_LINUX()
+            if cache_enabled {
+                smdc_prepare_signature_begin(loaded, into_acc_default)
+                var sig_i: i64 = 0
+                while sig_i < loaded {
+                    var sig_prog: Program = (*programs)[sig_i as usize]
+                    let sig_live = spec_dce_filter_with_global_marks(sig_prog.items)
+                    smdc_prepare_signature_module(sig_i, &sig_prog, &sig_live)
+                    sig_i = sig_i + 1
+                }
+                smdc_prepare_signature_finish()
+            }
+            var cache_hits: i64 = 0
+            var cache_misses: i64 = 0
+            var cache_writes: i64 = 0
+
             var i: i64 = 1
             while i < loaded {
+                if shard_mod > 1 && (i % shard_mod) != shard_rem {
+                    i = i + 1
+                } else {
                 trace.last_module_index = i
                 print("lower_array: dep_begin ")
                 print_int(i)
@@ -6526,255 +6721,92 @@ fn module_frontend_lower_programs_array_direct_box_multi(
                 // per-module lowering scratch falls inside [mark, reset).
                 let dep_arena_mark = __arena_mark()
                 let dep_items = spec_dce_filter_with_global_marks((*programs)[i as usize].items)
+                let mod_key = if cache_enabled {
+                    smdc_compute_module_key(i, into_acc_default, &dep_items)
+                } else {
+                    smdc_hash_init()
+                }
 
                 if into_acc_default {
-                    // Wave13: body-lower dep directly into acc (no concurrent dep_box).
-                    // Fills seed-preseeded stubs (ic=0) and appends new names in place.
-                    // Call targets already bind to absolute acc fn_ids by name.
                     let dep_fn_before = (*acc_box).fn_count
-                    let into_result = lower_dep_program_items_into_acc_with_externs(
-                        &dep_items,
-                        programs,
-                        loaded,
-                        i,
-                        acc_box
-                    )
-                    print("lower_array: into_acc_done ")
-                    print_int(i)
-                    print("\n")
-                    if into_result.had_error {
-                        // Say WHICH module and WHAT was raised. This site used to
-                        // return the bare string, so a failure here named the
-                        // stage and nothing else -- and the lowering-error ledger
-                        // that knows the answer was already sitting in globals,
-                        // unread. The four *_ir_slot paths above already do this.
-                        print("  into_acc failed at module index ")
-                        print_int(i)
-                        print(" of ")
-                        print_int(loaded)
-                        print("\n")
-                        lower_hard_error_report()
-                        return module_frontend_lower_direct_box_error("ir_into_acc_failed")
-                    }
-                    acc_box = into_result.module
-                    // Into-acc fills low stubs and may append. Validate all flat
-                    // argument ranges before reclaim; they are not Box pointers.
-                    // Opt-out: SOUNIO_INTO_ACC_NO_RESET=1 keeps post-mark boxes live
-                    // (peak slightly higher; useful for residual diagnosis).
-                    if str_eq(read_env("SOUNIO_INTO_ACC_NO_RESET"), "1") {
-                        MF_AREBOX_RESET_SKIP = MF_AREBOX_RESET_SKIP + 1
-                        print("lower_array: arena_reset_skipped (into_acc_no_reset) module ")
-                        print_int(i)
-                        print(" fn_after ")
-                        print_int((*acc_box).fn_count)
-                        print("\n")
-                    } else {
-                        let dep_arena_scan_ok = mf_arebox_scan(&(*acc_box), 0, (*acc_box).fn_count)
-                        let dep_rebox_sites = MF_AREBOX_COUNT
-                        if dep_arena_scan_ok {
-                            __arena_reset(dep_arena_mark)
-                            MF_AREBOX_RESET_OK = MF_AREBOX_RESET_OK + 1
-                            MF_AREBOX_SITES_RECLAIMED = MF_AREBOX_SITES_RECLAIMED + dep_rebox_sites
-                            print("lower_array: arena_reset_ok module ")
+                    var handled_from_cache = false
+                    if cache_enabled {
+                        if prewarm_only && shard_mod > 1 && smdc_cache_entry_exists(cache_dir, mod_key) {
+                            cache_hits = cache_hits + 1
+                            handled_from_cache = true
+                            print("lower_array: into_acc_done ")
                             print_int(i)
-                            print(" flat_arg_sites ")
-                            print_int(dep_rebox_sites)
-                            print(" into_acc fn_before ")
-                            print_int(dep_fn_before)
+                            print(" (prewarm_cached)\n")
+                        } else if !(prewarm_only && shard_mod > 1) {
+                            if smdc_try_replay_into_acc(cache_dir, mod_key, &! (*acc_box)) {
+                                cache_hits = cache_hits + 1
+                                handled_from_cache = true
+                                __arena_reset(dep_arena_mark)
+                                MF_AREBOX_RESET_OK = MF_AREBOX_RESET_OK + 1
+                                print("lower_array: into_acc_done ")
+                                print_int(i)
+                                print("\n")
+                                if cache_trace {
+                                    print("module_ir_cache: hit mode=into_acc module=")
+                                    print_int(i)
+                                    print(" fn_before=")
+                                    print_int(dep_fn_before)
+                                    print(" fn_after=")
+                                    print_int((*acc_box).fn_count)
+                                    print("\n")
+                                }
+                            }
+                        }
+                    }
+                    if !handled_from_cache {
+                        if cache_enabled {
+                            cache_misses = cache_misses + 1
+                            if !cache_readonly {
+                                smdc_capture_pre_into_acc(&(*acc_box))
+                            }
+                        }
+                        // Wave13: body-lower dep directly into acc (no concurrent dep_box).
+                        // Fills seed-preseeded stubs (ic=0) and appends new names in place.
+                        // Call targets already bind to absolute acc fn_ids by name.
+                        let into_result = lower_dep_program_items_into_acc_with_externs(
+                            &dep_items,
+                            programs,
+                            loaded,
+                            i,
+                            acc_box
+                        )
+                        print("lower_array: into_acc_done ")
+                        print_int(i)
+                        print("\n")
+                        if into_result.had_error {
+                            print("  into_acc failed at module index ")
+                            print_int(i)
+                            print(" of ")
+                            print_int(loaded)
+                            print("\n")
+                            lower_hard_error_report()
+                            return module_frontend_lower_direct_box_error("ir_into_acc_failed")
+                        }
+                        acc_box = into_result.module
+                        if cache_enabled && !cache_readonly {
+                            if smdc_record_into_acc_delta(cache_dir, mod_key, &(*acc_box), host_linux_x86) {
+                                cache_writes = cache_writes + 1
+                                if cache_trace {
+                                    print("module_ir_cache: write mode=into_acc module=")
+                                    print_int(i)
+                                    print("\n")
+                                }
+                            }
+                        }
+                        if str_eq(read_env("SOUNIO_INTO_ACC_NO_RESET"), "1") {
+                            MF_AREBOX_RESET_SKIP = MF_AREBOX_RESET_SKIP + 1
+                            print("lower_array: arena_reset_skipped (into_acc_no_reset) module ")
+                            print_int(i)
                             print(" fn_after ")
                             print_int((*acc_box).fn_count)
                             print("\n")
                         } else {
-                            MF_AREBOX_RESET_SKIP = MF_AREBOX_RESET_SKIP + 1
-                            print("lower_array: arena_reset_skipped (invalid flat-arg metadata) module ")
-                            print_int(i)
-                            print(" sites ")
-                            print_int(dep_rebox_sites)
-                            print("\n")
-                        }
-                    }
-                } else {
-                    // Proven path: full dep_box lower + place+remap + section merge.
-                    let dep_lower = module_frontend_lower_program_items_box_traced_with_externs(&dep_items, programs, loaded, i, trace)
-                    print("lower_array: dep_lower_done ")
-                    print_int(i)
-                    print("\n")
-                    if !dep_lower.ok {
-                        return module_frontend_lower_direct_box_error(dep_lower.error_msg)
-                    }
-                    match dep_lower.module {
-                        Some(dep_box) => {
-                            print("lower_array: merge_begin ")
-                            print_int(i)
-                            print("\n")
-                            let dep_fn_count = (*dep_box).fn_count
-                            let dep_merge_old_fn_count = (*acc_box).fn_count
-                            let string_offset = (*acc_box).string_count
-                            let contest_offset = (*acc_box).epistemic.contest_count
-                            let robust_offset = (*acc_box).epistemic.robust_proof_count
-                            let decision_offset = (*acc_box).epistemic.decision_certificate_count
-                            let deferred_offset = (*acc_box).epistemic.deferred_certificate_count
-                            let validated_offset = (*acc_box).epistemic.validated_manifest_count
-                            let acquisition_plan_offset = (*acc_box).epistemic.acquisition_plan_count
-                            let recourse_plan_offset = (*acc_box).epistemic.recourse_plan_count
-                            let alternative_set_offset = (*acc_box).epistemic.alternative_set_count
-                            let transition_plan_offset = (*acc_box).epistemic.transition_plan_count
-                            let observed_transition_offset = (*acc_box).epistemic.observed_transition_count
-                            let rollback_certificate_offset = (*acc_box).epistemic.rollback_certificate_count
-                            let bss_offset_delta = (*acc_box).bss_total_size
-                            let acc_fn_before = (*acc_box).fn_count
-                            // Sized to the whole function table: a dependency can hold up to
-                            // IR_MAX_FUNCS functions (was 2048 on the stack, indexed past its end).
-                            var rfc: i64 = 0
-                            while rfc < dep_fn_count {
-                                MF_PLACE_FN_REMAP[rfc as usize] = 0 - 1
-                                MF_PLACE_FILL[rfc as usize] = 0
-                                rfc = rfc + 1
-                            }
-                            var append_count: i64 = 0
-                            var rfi: i64 = 0
-                            while rfi < dep_fn_count {
-                                let dep_ic = ir_fn_get(&(*dep_box), rfi as usize).instr_count
-                                let dep_is_bss = ir_fn_get(&(*dep_box), rfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL
-                                var stub_idx: i64 = 0 - 1
-                                var existing_body_idx: i64 = 0 - 1
-                                var sfi: i64 = 0
-                                while sfi < (*acc_box).fn_count {
-                                    if ir_name_eq(
-                                        ir_fn_get(&(*acc_box), sfi as usize).name,
-                                        ir_fn_get(&(*dep_box), rfi as usize).name
-                                    ) {
-                                        // Wave13: seed may have preseeded external BSS so bare
-                                        // Ident from main resolves. DEDUP those slots by name
-                                        // (instr_count is 0 for scalar BSS — do not treat as stub).
-                                        if dep_is_bss
-                                            && ir_fn_get(&(*acc_box), sfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL
-                                        {
-                                            existing_body_idx = sfi
-                                        } else if ir_fn_get(&(*acc_box), sfi as usize).instr_count <= 0 {
-                                            stub_idx = sfi
-                                        } else {
-                                            existing_body_idx = sfi
-                                        }
-                                    }
-                                    sfi = sfi + 1
-                                }
-                                if existing_body_idx >= 0 {
-                                    MF_PLACE_FN_REMAP[rfi as usize] = existing_body_idx
-                                } else if stub_idx >= 0 {
-                                    // The seed preseeded this name as a body-less stub: the
-                                    // dependency.s body fills it in place (nothing to place when
-                                    // the dependency has no body either). Appending instead left
-                                    // the stub dead and spent a second slot on every imported
-                                    // function, halving what the lane could hold.
-                                    MF_PLACE_FN_REMAP[rfi as usize] = stub_idx
-                                    if dep_ic > 0 { MF_PLACE_FILL[rfi as usize] = 1 }
-                                } else {
-                                    // A new function: one more slot. Counted unconditionally;
-                                    // the table bound is checked below instead of dropping
-                                    // whatever does not fit.
-                                    MF_PLACE_FN_REMAP[rfi as usize] = (*acc_box).fn_count + append_count
-                                    append_count = append_count + 1
-                                }
-                                rfi = rfi + 1
-                            }
-                            if (*acc_box).fn_count + append_count > IR_MAX_FUNCS {
-                                lower_note_merge_fn_overflow((*acc_box).fn_count + append_count, IR_MAX_FUNCS)
-                                lower_hard_error_report()
-                                return module_frontend_lower_direct_box_error("ir_merge_fn_overflow")
-                            }
-                            // dep_box was lowered with its own function table (see
-                            // ir/lower.sio lower_rgn_merge_check).
-                            let _rgn_veto = lower_rgn_merge_check(&(*acc_box), &(*dep_box))
-
-                            // Wave13: when seed preseeded dep BSS, DEDUP skips those slots —
-                            // only grow acc BSS by non-deduped dep BSS size (not full dep total).
-                            var bss_grow: i64 = 0
-                            var mfi: i64 = 0
-                            while mfi < dep_fn_count {
-                                let dst_fi = MF_PLACE_FN_REMAP[mfi as usize]
-                                if dst_fi >= acc_fn_before || MF_PLACE_FILL[mfi as usize] == 1 {
-                                    ir_merge_place_and_remap_function(
-                                        &! (*acc_box),
-                                        &(*dep_box),
-                                        mfi,
-                                        dst_fi,
-                                        dep_fn_count,
-                                        &MF_PLACE_FN_REMAP,
-                                        contest_offset,
-                                        robust_offset,
-                                        decision_offset,
-                                        deferred_offset,
-                                        validated_offset,
-                                        acquisition_plan_offset,
-                                        recourse_plan_offset,
-                                        alternative_set_offset,
-                                        transition_plan_offset,
-                                        observed_transition_offset,
-                                        rollback_certificate_offset,
-                                        bss_offset_delta
-                                    )
-                                    if ir_fn_get(&(*dep_box), mfi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL {
-                                        let bsz = ir_fn_get(&(*dep_box), mfi as usize).bss_size
-                                        let aligned = ((bsz + 7) / 8) * 8
-                                        bss_grow = bss_grow + aligned
-                                    }
-                                }
-                                mfi = mfi + 1
-                            }
-                            // Prefer exact non-deduped BSS growth. When the dep had no BSS
-                            // slots at all (or only non-BSS), fall back keeps prior behaviour
-                            // for any untracked BSS footprint (should be zero when DEDUP-clean).
-                            if bss_grow > 0 {
-                                (*acc_box).bss_total_size = (*acc_box).bss_total_size + bss_grow
-                            } else {
-                                // No newly-placed BSS: if every dep BSS was DEDUP'd, grow 0.
-                                // If dep had no BSS_GLOBAL entries, also grow 0 (dep.bss may
-                                // still be 0). Only use full dep.bss when we placed nothing
-                                // and dep claims BSS we failed to classify — defensive.
-                                var dep_bss_slots: i64 = 0
-                                var dbi: i64 = 0
-                                while dbi < dep_fn_count {
-                                    if ir_fn_get(&(*dep_box), dbi as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL {
-                                        dep_bss_slots = dep_bss_slots + 1
-                                    }
-                                    dbi = dbi + 1
-                                }
-                                if dep_bss_slots == 0 && (*dep_box).bss_total_size > 0 {
-                                    (*acc_box).bss_total_size = (*acc_box).bss_total_size + (*dep_box).bss_total_size
-                                }
-                            }
-                            var si: i64 = 0
-                            while si < (*dep_box).string_count && (*acc_box).string_count < IR_MAX_STRINGS {
-                                (*acc_box).string_table[(*acc_box).string_count as usize] = (*dep_box).string_table[si as usize]
-                                (*acc_box).string_count = (*acc_box).string_count + 1
-                                si = si + 1
-                            }
-                            // The loop above stops on EITHER condition and said so
-                            // nowhere. intern_string refuses loudly when the table
-                            // is full (lower.sio, site 9120); this path -- the one
-                            // the into_acc build actually takes -- dropped the tail
-                            // in silence. A dropped literal is not a missing one at
-                            // runtime: the instructions that referenced it keep
-                            // their index and read whatever now sits there.
-                            //
-                            // Reported, not refused: the two sibling merges
-                            // (ir_merge_modules_into, ir_merge_modules) carry no IO
-                            // effect, so making all three refuse together is an
-                            // effect-signature change across their callers and does
-                            // not belong in a capacity measurement.
-                            if si < (*dep_box).string_count {
-                                print("warning: string table full at ")
-                                print_int(IR_MAX_STRINGS)
-                                print("; dropped ")
-                                print_int((*dep_box).string_count - si)
-                                print(" strings merging module ")
-                                print_int(i)
-                                print("\n")
-                            }
-                            ir_merge_sections_into_module(&! (*acc_box), &(*dep_box))
-                            let dep_merge_new_fn_count = (*acc_box).fn_count
-                            let dep_arena_scan_ok = mf_arebox_scan(&(*acc_box), dep_merge_old_fn_count, dep_merge_new_fn_count)
+                            let dep_arena_scan_ok = mf_arebox_scan(&(*acc_box), 0, (*acc_box).fn_count)
                             let dep_rebox_sites = MF_AREBOX_COUNT
                             if dep_arena_scan_ok {
                                 __arena_reset(dep_arena_mark)
@@ -6784,6 +6816,10 @@ fn module_frontend_lower_programs_array_direct_box_multi(
                                 print_int(i)
                                 print(" flat_arg_sites ")
                                 print_int(dep_rebox_sites)
+                                print(" into_acc fn_before ")
+                                print_int(dep_fn_before)
+                                print(" fn_after ")
+                                print_int((*acc_box).fn_count)
                                 print("\n")
                             } else {
                                 MF_AREBOX_RESET_SKIP = MF_AREBOX_RESET_SKIP + 1
@@ -6793,16 +6829,88 @@ fn module_frontend_lower_programs_array_direct_box_multi(
                                 print_int(dep_rebox_sites)
                                 print("\n")
                             }
-                            print("lower_array: merge_done ")
-                            print_int(i)
-                            print("\n")
-                            let _keep_string_offset = string_offset
                         }
-                        None => return module_frontend_lower_direct_box_error("ir_lowering_failed")
+                    }
+                } else {
+                    // Proven path: full dep_box lower + place+remap + section merge.
+                    var handled_place = false
+                    if cache_enabled {
+                        if prewarm_only && shard_mod > 1 && smdc_cache_entry_exists(cache_dir, mod_key) {
+                            cache_hits = cache_hits + 1
+                            handled_place = true
+                        } else if !(prewarm_only && shard_mod > 1) {
+                            match smdc_try_load_dep_box(cache_dir, mod_key) {
+                                Some(cached_dep) => {
+                                    cache_hits = cache_hits + 1
+                                    handled_place = true
+                                    if cache_trace {
+                                        print("module_ir_cache: hit mode=place module=")
+                                        print_int(i)
+                                        print("\n")
+                                    }
+                                    if !prewarm_only {
+                                        let mres = module_frontend_merge_dep_box_into_acc(acc_box, cached_dep, i, dep_arena_mark)
+                                        if !mres.ok { return mres }
+                                        acc_box = mres.module
+                                    } else {
+                                        __arena_reset(dep_arena_mark)
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if !handled_place {
+                        if cache_enabled { cache_misses = cache_misses + 1 }
+                        let dep_lower = module_frontend_lower_program_items_box_traced_with_externs(&dep_items, programs, loaded, i, trace)
+                        print("lower_array: dep_lower_done ")
+                        print_int(i)
+                        print("\n")
+                        if !dep_lower.ok {
+                            return module_frontend_lower_direct_box_error(dep_lower.error_msg)
+                        }
+                        match dep_lower.module {
+                            Some(dep_box) => {
+                                if cache_enabled && !cache_readonly {
+                                    if smdc_record_dep_box(cache_dir, mod_key, &(*dep_box), host_linux_x86) {
+                                        cache_writes = cache_writes + 1
+                                        if cache_trace {
+                                            print("module_ir_cache: write mode=place module=")
+                                            print_int(i)
+                                            print("\n")
+                                        }
+                                    }
+                                }
+                                if !prewarm_only {
+                                    let mres = module_frontend_merge_dep_box_into_acc(acc_box, dep_box, i, dep_arena_mark)
+                                    if !mres.ok { return mres }
+                                    acc_box = mres.module
+                                } else {
+                                    __arena_reset(dep_arena_mark)
+                                }
+                            }
+                            None => return module_frontend_lower_direct_box_error("ir_lowering_failed")
+                        }
                     }
                 }
                 trace.merged_modules = trace.merged_modules + 1
                 i = i + 1
+                }
+            }
+
+            if cache_enabled {
+                print("lower_array: module_ir_cache hits=")
+                print_int(cache_hits)
+                print(" misses=")
+                print_int(cache_misses)
+                print(" writes=")
+                print_int(cache_writes)
+                print("\n")
+            }
+            if prewarm_only {
+                trace.last_stage = "done"
+                print("lower_array: prewarm_only done\n")
+                return module_frontend_lower_direct_box_ok(acc_box, ir_empty_validated_patch_stats())
             }
 
             // Restore user main at its seed index (not fn_id=0).
@@ -7832,6 +7940,9 @@ fn module_frontend_compile_imported_to_file_target_impl(
     print(" modules\n")
 
     module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    smdc_set_module_paths(&file_paths, loaded)
+    let smdc_tgt = native_resolve_target(requested_target, "auto", explicit_target)
+    smdc_set_target(smdc_tgt.arch_id, smdc_tgt.os_id)
     if !module_frontend_private_fn_identity_ok(&! programs, loaded) {
         print("Same-named functions or structs could not be disambiguated\n")
         module_frontend_global_init_compile_end()
@@ -7945,6 +8056,11 @@ fn module_frontend_compile_imported_to_file_target_impl(
         print("\n")
         module_frontend_global_init_compile_end()
         return 1
+    }
+    if str_eq(read_env("SOUNIO_LOWER_PREWARM_ONLY"), "1") {
+        print("imported_compile: prewarm_done\n")
+        module_frontend_global_init_compile_end()
+        return 0
     }
 
     let module_box = lowered.module
@@ -9190,6 +9306,9 @@ fn load_multimodule_ir_to_box_traced(main_path: string, trace: &! LoadMultimodul
     // Multi-mod: Box stays boxed through finalize. No densify here.
     // #2773: the `use` map private_fn_identity's pub phase resolves importers by.
     module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    smdc_set_module_paths(&file_paths, loaded)
+    let smdc_tgt_lmi = native_resolve_target("native", "auto", false)
+    smdc_set_target(smdc_tgt_lmi.arch_id, smdc_tgt_lmi.os_id)
     let merged = module_frontend_merge_imported_box(&! programs, loaded, trace)
     if !merged.ok {
         module_frontend_global_init_compile_end()
