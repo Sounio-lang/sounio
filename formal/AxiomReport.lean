@@ -15,6 +15,7 @@ import EpistemicStat
 import EpistemicJoint
 import SCCore
 import N26FactorModel
+import N26Certificate
 
 -- EL+ saturation: complete and sound w.r.t. the derivation calculus `Der`.
 #print axioms Sounio.OntologyELPlus.subBPlusC_iff
@@ -72,6 +73,25 @@ import N26FactorModel
 #print axioms Sounio.N26.W2_collapse_two
 #print axioms Sounio.N26.W3_refused
 #print axioms Sounio.N26.W3_asserted
+
+-- N-26 T4 assertion-conditioned verdict certificates.
+#print axioms Sounio.N26.reasonOf_none_iff
+#print axioms Sounio.N26.reasonOf_may_iff
+#print axioms Sounio.N26.reasonOf_runtime_iff
+#print axioms Sounio.N26.reasonOf_declared_shape
+#print axioms Sounio.N26.removeAssertion_mem_iff
+#print axioms Sounio.N26.not_declared_removed
+#print axioms Sounio.N26.reasonOf_restrict
+#print axioms Sounio.N26.run_restrict
+#print axioms Sounio.N26.run_used_subset
+#print axioms Sounio.N26.reasonOf_declared_not_disjoint
+#print axioms Sounio.N26.T4a_sufficiency
+#print axioms Sounio.N26.T4b_no_padding
+#print axioms Sounio.N26.run_none_of_refused_step
+#print axioms Sounio.N26.T4c_dependence
+#print axioms Sounio.N26.T4d_checker_sound
+#print axioms Sounio.N26.T4d_checker_complete
+#print axioms Sounio.N26.W4
 
 -- Statistical layer: E_n policy, exact on squares (ADR-016 decision 3).
 #print axioms Epi.Stat.meet_sound
