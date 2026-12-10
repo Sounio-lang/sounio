@@ -78,6 +78,8 @@ import N26GroupModel
 -- N-26 three-level group model (decision 23, station 1).
 #print axioms Sounio.N26.G1_var
 #print axioms Sounio.N26.G1_cov
+#print axioms Sounio.N26.rsum_singleton_mem
+#print axioms Sounio.N26.cov_fold_singleton
 #print axioms Sounio.N26.G2_move_up
 #print axioms Sounio.N26.G2_fold_iff
 #print axioms Sounio.N26.G2_explicit_counterexample
