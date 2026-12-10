@@ -30095,7 +30095,11 @@ fn gpu_lowering_refused() -> bool with IO, Mut {
     print(hlir_gpu_refusal_message(reason))
     let nlen = hlir_gpu_refusal_name_len()
     if nlen > 0 {
-        print(" (call `")
+        if hlir_gpu_refusal_is_kernel() {
+            print(" (kernel `")
+        } else {
+            print(" (call `")
+        }
         var i: i64 = 0
         while i < nlen {
             print_char(hlir_gpu_refusal_name_byte(i))
@@ -30123,10 +30127,7 @@ fn gpu_float_literal_refused(backend: string) -> bool with IO {
     true
 }
 
-// Log the `.target` line the PTX actually carries. The requested profile
-// (`--gpu-target`, default cuda-sm80 from bin/madaros) is not what the default
-// emitter writes (`.target sm_50` unless a kernel needs wmma), and the log used
-// to print only the request.
+// Log the `.target` line the PTX actually carries.
 fn gpu_log_ptx_target(ptx: PtxBuf, requested: string) with IO, Mut, Panic, Div {
     let needle = ".target "
     let nlen = str_len(needle)
@@ -30155,6 +30156,28 @@ fn gpu_log_ptx_target(ptx: PtxBuf, requested: string) with IO, Mut, Panic, Div {
     print(" (requested target=")
     print(requested)
     print(")\n")
+}
+
+fn parse_gpu_sm_arch(gpu_target: string) -> i64 {
+    if str_len(gpu_target) == 0 || str_eq(gpu_target, "cuda") || str_eq(gpu_target, "cuda-sm80") || str_eq(gpu_target, "sm_80") || str_eq(gpu_target, "sm80") {
+        return 80
+    }
+    if str_eq(gpu_target, "cuda-sm50") || str_eq(gpu_target, "sm_50") || str_eq(gpu_target, "sm50") {
+        return 50
+    }
+    if str_eq(gpu_target, "cuda-sm75") || str_eq(gpu_target, "sm_75") || str_eq(gpu_target, "sm75") {
+        return 75
+    }
+    if str_eq(gpu_target, "cuda-sm86") || str_eq(gpu_target, "sm_86") || str_eq(gpu_target, "sm86") {
+        return 86
+    }
+    if str_eq(gpu_target, "cuda-sm89") || str_eq(gpu_target, "sm_89") || str_eq(gpu_target, "sm89") {
+        return 89
+    }
+    if str_eq(gpu_target, "cuda-sm121") || str_eq(gpu_target, "sm_121") || str_eq(gpu_target, "sm121") || str_eq(gpu_target, "dgx-sm121") {
+        return 121
+    }
+    0 - 1
 }
 
 fn run_gpu_compile_pipeline(
@@ -30201,7 +30224,7 @@ fn run_gpu_compile_pipeline(
     // the self-hosted value path. Reload before HLIR lowering so kernel fn
     // declarations remain visible to the GPU extraction pass.
     let lower_prog = load_module_file(input_path)
-    var hlir_module = hlir_lower_module_with_epistemic(lower_prog, &hyper_epistemic)
+    var hlir_module = hlir_lower_gpu_kernels_module_with_epistemic(lower_prog, &hyper_epistemic)
     if hlir_module.lowering_error_count > 0 {
         print("GPU: HLIR_LOWERING_REFUSED errors=")
         print_int(hlir_module.lowering_error_count)
@@ -30495,7 +30518,15 @@ fn run_gpu_compile_pipeline(
         return 0
     }
 
-    // PTX (CUDA / ROCm) — default path
+    // PTX (CUDA) — explicit SM selection (default sm_80 instead of legacy sm_50)
+    let sm_arch = parse_gpu_sm_arch(gpu_target)
+    if sm_arch < 0 {
+        print("error: GPU codegen refused: unsupported --gpu-target `")
+        print(gpu_target)
+        print("` (supported: cuda-sm50, cuda-sm75, cuda-sm80, cuda-sm86, cuda-sm89, cuda-sm121, dgx-sm121); no output written\n")
+        return 1
+    }
+
     // Select variant based on binary_format or epistemic annotation
     let use_epistemic = str_eq(gpu_binary_format, "epistemic")
     let use_tuned    = str_eq(gpu_binary_format, "tuned")
@@ -30505,21 +30536,19 @@ fn run_gpu_compile_pipeline(
     let use_dag      = str_eq(gpu_binary_format, "dag-scheduled")
 
     var ptx: PtxBuf = if use_epistemic {
-        hlir_kernels_to_epistemic_ptx(hlir_module)
+        hlir_kernels_to_epistemic_ptx_for_sm(hlir_module, sm_arch)
     } else if use_tuned {
-        hlir_kernels_to_tuned_ptx(hlir_module)
+        hlir_kernels_to_tuned_ptx_for_sm(hlir_module, sm_arch)
     } else if use_fused {
-        hlir_kernels_to_fused_ptx(hlir_module)
+        hlir_kernels_to_fused_ptx_for_sm(hlir_module, sm_arch)
     } else if use_ep_fused {
-        hlir_kernels_to_epistemic_fused_ptx(hlir_module)
+        hlir_kernels_to_epistemic_fused_ptx_for_sm(hlir_module, sm_arch)
     } else if use_spec {
-        hlir_kernels_to_speculative_ptx(hlir_module)
+        hlir_kernels_to_speculative_ptx_for_sm(hlir_module, sm_arch)
     } else if use_dag {
-        hlir_kernels_to_dag_scheduled_ptx(hlir_module)
-    } else if str_eq(gpu_target, "cuda-sm80") {
-        hlir_kernels_to_sm80_ptx(hlir_module)
+        hlir_kernels_to_dag_scheduled_ptx_for_sm(hlir_module, sm_arch)
     } else {
-        hlir_kernels_to_ptx(hlir_module)
+        hlir_kernels_to_ptx_for_sm(hlir_module, sm_arch)
     }
     if gpu_lowering_refused() {
         return 1
