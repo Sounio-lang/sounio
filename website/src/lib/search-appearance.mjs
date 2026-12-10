@@ -351,12 +351,12 @@ export const SELF_HOSTED_PAGE = {
 
 /**
  * Contributor page at /learn/compiler/effect-system/.
- * The visible H1 and the TechArticle headline stay on compiler internals.
- * The search title is T2 in ENGLISH_SEARCH: T1 is 40 characters, and this
+ * The visible H1 and the TechArticle headline are the same string.
+ * The search title stays T2 in ENGLISH_SEARCH: T1 is 40 characters, and this
  * URL is in PRIORITY_ENGLISH (50–60). The length gate is unchanged.
  */
 export const EFFECT_CHECKER_PAGE = {
-  h1: 'Compiler internals: the Sounio effect checker',
+  h1: 'Sounio effect system: compiler internals',
   statusLine: 'Research language; Sounio 3.0 (pre-release).',
   answerLead:
     'An effect system tracks what a function may do besides returning a value and records that in its type. In Sounio, a named function declares effects with ',
