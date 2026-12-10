@@ -1052,3 +1052,103 @@ fn cuda_print_device_summary() with IO, Mut, Div, Panic {
         i = i + 1
     }
 }
+
+// ============================================================================
+// Grace Blackwell Coherent UMA Profile & Zero-Copy Launch Contract
+// ============================================================================
+
+struct BlackwellUmaProfile {
+    sm_arch: i64,
+    page_size_bytes: i64,
+    coherent_uma_bytes: i64,
+    cache_coherent_host_gpu: bool,
+    hardware_page_table_mirror: bool,
+    shared_mem_per_sm_bytes: i64,
+    nvlink_c2c_gbps: i64,
+}
+
+struct CudaUmaLaunchDesc {
+    sm_arch: i64,
+    host_ptr: i64,
+    device_ptr: i64,
+    byte_len: i64,
+    zero_copy_elided: bool,
+    h2d_bytes: i64,
+    d2h_bytes: i64,
+}
+
+fn cuda_gb10_uma_profile() -> BlackwellUmaProfile {
+    BlackwellUmaProfile {
+        sm_arch: 121,
+        page_size_bytes: 4096,
+        coherent_uma_bytes: 133143986176,
+        cache_coherent_host_gpu: true,
+        hardware_page_table_mirror: true,
+        shared_mem_per_sm_bytes: 233472,
+        nvlink_c2c_gbps: 273,
+    }
+}
+
+fn cuda_sm100_uma_profile() -> BlackwellUmaProfile {
+    BlackwellUmaProfile {
+        sm_arch: 100,
+        page_size_bytes: 4096,
+        coherent_uma_bytes: 133143986176,
+        cache_coherent_host_gpu: true,
+        hardware_page_table_mirror: true,
+        shared_mem_per_sm_bytes: 233472,
+        nvlink_c2c_gbps: 900,
+    }
+}
+
+fn uma_zero_copy_eligible(profile: BlackwellUmaProfile, ptr_addr: i64, byte_len: i64, align_bytes: i64) -> bool {
+    if !profile.cache_coherent_host_gpu || !profile.hardware_page_table_mirror {
+        return false
+    }
+    if profile.sm_arch != 100 && profile.sm_arch != 121 {
+        return false
+    }
+    if ptr_addr <= 0 || byte_len <= 0 || byte_len > profile.coherent_uma_bytes {
+        return false
+    }
+    if align_bytes <= 0 || (ptr_addr % align_bytes) != 0 {
+        return false
+    }
+    true
+}
+
+fn cuda_plan_uma_launch(profile: BlackwellUmaProfile, host_ptr: i64, staged_device_ptr: i64, byte_len: i64, align_bytes: i64) -> CudaUmaLaunchDesc {
+    if uma_zero_copy_eligible(profile, host_ptr, byte_len, align_bytes) {
+        return CudaUmaLaunchDesc {
+            sm_arch: profile.sm_arch,
+            host_ptr: host_ptr,
+            device_ptr: host_ptr,
+            byte_len: byte_len,
+            zero_copy_elided: true,
+            h2d_bytes: 0,
+            d2h_bytes: 0,
+        }
+    }
+    CudaUmaLaunchDesc {
+        sm_arch: profile.sm_arch,
+        host_ptr: host_ptr,
+        device_ptr: staged_device_ptr,
+        byte_len: byte_len,
+        zero_copy_elided: false,
+        h2d_bytes: byte_len,
+        d2h_bytes: byte_len,
+    }
+}
+
+fn cuda_test_blackwell_uma() -> bool {
+    let gb10 = cuda_gb10_uma_profile()
+    let sm100 = cuda_sm100_uma_profile()
+    if !uma_zero_copy_eligible(gb10, 4194304, 65536, 64) { return false }
+    if !uma_zero_copy_eligible(sm100, 8388608, 65536, 128) { return false }
+    if uma_zero_copy_eligible(gb10, 4194306, 65536, 64) { return false }
+    let d1 = cuda_plan_uma_launch(gb10, 4194304, 7777, 65536, 64)
+    if !d1.zero_copy_elided || d1.device_ptr != 4194304 || d1.h2d_bytes != 0 { return false }
+    let d2 = cuda_plan_uma_launch(gb10, 4194306, 7777, 65536, 64)
+    if d2.zero_copy_elided || d2.device_ptr != 7777 || d2.h2d_bytes != 65536 { return false }
+    true
+}

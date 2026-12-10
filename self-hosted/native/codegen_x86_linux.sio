@@ -783,7 +783,7 @@ fn native_target_parse(raw: string) -> NativeTargetParse {
     if str_eq(raw, "x86_64-linux") {
         return NativeTargetParse { ok: true, arch_id: ARCH_X86_64(), os_id: OS_LINUX(), canonical: "x86_64-linux" }
     }
-    if str_eq(raw, "aarch64-linux") {
+    if str_eq(raw, "aarch64-linux") || str_eq(raw, "aarch64-unknown-linux-gnu") || str_eq(raw, "aarch64-unknown-linux") {
         return NativeTargetParse { ok: true, arch_id: ARCH_AARCH64(), os_id: OS_LINUX(), canonical: "aarch64-linux" }
     }
     if str_eq(raw, "x86_64-macos") {
@@ -17281,83 +17281,152 @@ fn trampoline_offset(nc: &NativeCompiler) -> i64 {
 
 let A64_PREVIEW_PATCH_JUMP: i64 = 1
 let A64_PREVIEW_PATCH_JCC: i64 = 2
+let A64L_HEAP_BYTES: i64 = 67108864
+let A64L_PACKED_I8_DESC: i64 = 1001
+let A64L_PACKED_U8_DESC: i64 = 1002
+
+var A64L_FN_OFFSETS: [i64; 16384] = [0; 16384]
+var A64L_LABEL_OFFSETS: [i64; 2048] = [0; 2048]
+var A64L_LABEL_PATCH_OFFSETS: [i64; 8192] = [0; 8192]
+var A64L_LABEL_PATCH_LABELS: [i64; 8192] = [0; 8192]
+var A64L_LABEL_PATCH_KINDS: [i64; 8192] = [0; 8192]
+var A64L_LABEL_PATCH_CONDS: [i64; 8192] = [0; 8192]
+var A64L_RETURN_PATCH_OFFSETS: [i64; 2048] = [0; 2048]
+var A64L_CALL_PATCH_OFFSETS: [i64; 16384] = [0; 16384]
+var A64L_CALL_PATCH_TARGETS: [i64; 16384] = [0; 16384]
+var A64L_DATA_PATCH_OFFSETS: [i64; 8192] = [0; 8192]
+var A64L_DATA_PATCH_RODATA: [i64; 8192] = [0; 8192]
+var A64L_FNREF_PATCH_OFFSETS: [i64; 4096] = [0; 4096]
+var A64L_FNREF_PATCH_TARGETS: [i64; 4096] = [0; 4096]
+var A64L_CALL_SITE_TARGETS: [i64; 2048] = [0; 2048]
+var A64L_CALL_SITE_ARGC: [i64; 2048] = [0; 2048]
+var A64L_CALL_SITE_ARGS: [i64; 16384] = [0; 16384]
+var A64L_IS_FLOAT_SLOT: [i64; 16384] = [0; 16384]
 
 struct A64PreviewCompiler {
     code: CodeBuffer,
-    fn_offsets: [i64; 16384],
     fn_count: i64,
-    label_offsets: [i64; 64],
-    label_patch_offsets: [i64; 128],
-    label_patch_labels: [i64; 128],
-    label_patch_kinds: [i64; 128],
-    label_patch_conds: [i64; 128],
+    call_site_count: i64,
+    call_emit_index: i64,
     label_patch_count: i64,
-    return_patch_offsets: [i64; 64],
     return_patch_count: i64,
-    call_patch_offsets: [i64; 64],
-    call_patch_targets: [i64; 64],
     call_patch_count: i64,
     entry_offset: i64,
-    // SIO-32: rodata image under construction plus the address fixups that
-    // bind emitted adrp/add pairs to it. Fixups resolve after the final
-    // code size is known (rodata vaddr depends on it); patching rewrites
-    // words in place and never changes the code length.
     rodata: StringTable,
-    data_patch_offsets: [i64; 64],
-    data_patch_rodata: [i64; 64],
     data_patch_count: i64,
-    // SIO-32: call-arg table mirror (live in codegen.sio; kept in sync so
-    // the two preview compiler shapes never diverge).
-    call_site_count: i64,
-    call_site_targets: [i64; 16],
-    call_site_argc: [i64; 16],
-    call_site_args: [i64; 96],
-    call_emit_index: i64,
+    fnref_patch_count: i64,
 }
 
 fn a64_preview_compiler_new() -> A64PreviewCompiler {
+    var i: i64 = 0
+    while i < 16384 {
+        A64L_FN_OFFSETS[i as usize] = -1
+        i = i + 1
+    }
     A64PreviewCompiler {
         code: code_buffer_new(),
-        fn_offsets: [-1; 16384],
         fn_count: 0,
-        label_offsets: [-1; 64],
-        label_patch_offsets: [0; 128],
-        label_patch_labels: [0; 128],
-        label_patch_kinds: [0; 128],
-        label_patch_conds: [0; 128],
+        call_site_count: 0,
+        call_emit_index: 0,
         label_patch_count: 0,
-        return_patch_offsets: [0; 64],
         return_patch_count: 0,
-        call_patch_offsets: [0; 64],
-        call_patch_targets: [0; 64],
         call_patch_count: 0,
         entry_offset: 0,
         rodata: string_table_new(),
-        data_patch_offsets: [0; 64],
-        data_patch_rodata: [0; 64],
         data_patch_count: 0,
-        call_site_count: 0,
-        call_site_targets: [0; 16],
-        call_site_argc: [0; 16],
-        call_site_args: [0; 96],
-        call_emit_index: 0,
+        fnref_patch_count: 0,
     }
 }
 
 fn a64_preview_slot_offset(slot: i64) -> i64 {
-    16 + (slot * 8)
+    0 - ((slot + 1) * 8)
 }
 
 fn a64_preview_frame_size(slot_count: i64) -> i64 with Mut, Panic {
-    align16(16 + (slot_count * 8))
+    let n = if slot_count < 1 { 1 } else { slot_count }
+    align16(n * 8)
+}
+
+fn a64_preview_emit_prologue(buf: CodeBuffer, slot_count: i64) -> CodeBuffer with Mut, Panic, Div {
+    var out = a64_emit_stp_pre(buf, A64_FP, A64_LR, A64_SP, -16)
+    out = a64_emit_add_imm(out, A64_FP, A64_SP, 0)
+    let local_bytes = a64_preview_frame_size(slot_count)
+    if local_bytes <= 4080 {
+        out = a64_emit_sub_imm(out, A64_SP, A64_SP, local_bytes)
+    } else {
+        out = a64_emit_mov_imm64(out, A64_X15, local_bytes)
+        out = a64_emit_sub_sp_reg(out, A64_X15)
+    }
+    out
+}
+
+fn a64_preview_emit_epilogue(buf: CodeBuffer) -> CodeBuffer with Mut, Panic, Div {
+    var out = a64_emit_add_imm(buf, A64_SP, A64_FP, 0)
+    out = a64_emit_ldp_post(out, A64_FP, A64_LR, A64_SP, 16)
+    a64_emit_ret(out)
 }
 
 fn a64_preview_emit_load_slot(buf: CodeBuffer, reg: i64, slot: i64) -> CodeBuffer with Mut, Panic, Div {
-    a64_emit_ldr(buf, reg, A64_FP, a64_preview_slot_offset(slot))
+    if slot < 0 {
+        return a64_emit_movz(buf, reg, 0, 0)
+    }
+    let neg_off = (slot + 1) * 8
+    if neg_off <= 256 {
+        return a64_emit_ldur(buf, reg, A64_FP, 0 - neg_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, neg_off)
+    out = a64_emit_sub(out, A64_X15, A64_FP, A64_X15)
+    a64_emit_ldr(out, reg, A64_X15, 0)
 }
 
 fn a64_preview_emit_store_slot(buf: CodeBuffer, reg: i64, slot: i64) -> CodeBuffer with Mut, Panic, Div {
-    a64_emit_str(buf, reg, A64_FP, a64_preview_slot_offset(slot))
+    if slot < 0 {
+        return buf
+    }
+    let neg_off = (slot + 1) * 8
+    if neg_off <= 256 {
+        return a64_emit_stur(buf, reg, A64_FP, 0 - neg_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, neg_off)
+    out = a64_emit_sub(out, A64_X15, A64_FP, A64_X15)
+    a64_emit_str(out, reg, A64_X15, 0)
+}
+
+fn a64_preview_emit_lea_slot(buf: CodeBuffer, reg: i64, slot: i64) -> CodeBuffer with Mut, Panic, Div {
+    let neg_off = (slot + 1) * 8
+    if neg_off <= 4095 {
+        return a64_emit_sub_imm(buf, reg, A64_FP, neg_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, neg_off)
+    a64_emit_sub(out, reg, A64_FP, A64_X15)
+}
+
+fn a64_preview_emit_load_stack_arg(buf: CodeBuffer, reg: i64, stack_idx: i64) -> CodeBuffer with Mut, Panic, Div {
+    let pos_off = 16 + (stack_idx * 8)
+    if pos_off <= 32760 {
+        return a64_emit_ldr(buf, reg, A64_FP, pos_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, pos_off)
+    out = a64_emit_add(out, A64_X15, A64_FP, A64_X15)
+    a64_emit_ldr(out, reg, A64_X15, 0)
+}
+
+fn a64_preview_emit_ldr_offset(buf: CodeBuffer, rt: i64, rn: i64, byte_off: i64) -> CodeBuffer with Mut, Panic, Div {
+    if byte_off >= 0 && byte_off <= 32760 && (byte_off % 8) == 0 {
+        return a64_emit_ldr(buf, rt, rn, byte_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, byte_off)
+    out = a64_emit_add(out, A64_X15, rn, A64_X15)
+    a64_emit_ldr(out, rt, A64_X15, 0)
+}
+
+fn a64_preview_emit_str_offset(buf: CodeBuffer, rt: i64, rn: i64, byte_off: i64) -> CodeBuffer with Mut, Panic, Div {
+    if byte_off >= 0 && byte_off <= 32760 && (byte_off % 8) == 0 {
+        return a64_emit_str(buf, rt, rn, byte_off)
+    }
+    var out = a64_emit_mov_imm64(buf, A64_X15, byte_off)
+    out = a64_emit_add(out, A64_X15, rn, A64_X15)
+    a64_emit_str(out, rt, A64_X15, 0)
 }
 
 fn a64_preview_patch_b(buf: CodeBuffer, patch_offset: i64, target_offset: i64) -> CodeBuffer with Mut, Panic, Div {
@@ -17382,85 +17451,107 @@ fn a64_preview_cond_code(cond: i64) -> i64 {
     A64_COND_AL
 }
 
-fn a64_preview_patch_b_cond(buf: CodeBuffer, patch_offset: i64, target_offset: i64, cond: i64) -> CodeBuffer with Mut, Panic, Div {
+fn a64_preview_patch_b_cond_raw(buf: CodeBuffer, patch_offset: i64, target_offset: i64, raw_cc: i64) -> CodeBuffer with Mut, Panic, Div {
     let rel = target_offset - patch_offset
-    let word = 0x54000000 | (((rel / 4) & 524287) << 5) | (a64_preview_cond_code(cond) & 15)
+    let word = 0x54000000 | (((rel / 4) & 524287) << 5) | (raw_cc & 15)
     patch_u32_le(buf, patch_offset, word)
+}
+
+fn a64_preview_patch_b_cond(buf: CodeBuffer, patch_offset: i64, target_offset: i64, cond: i64) -> CodeBuffer with Mut, Panic, Div {
+    a64_preview_patch_b_cond_raw(buf, patch_offset, target_offset, a64_preview_cond_code(cond))
 }
 
 fn a64_preview_reset_function_state(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     var i: i64 = 0
-    while i < 64 {
-        NC_LABEL_OFFSETS[i as usize] = -1
+    while i < 2048 {
+        A64L_LABEL_OFFSETS[i as usize] = -1
         i = i + 1
+    }
+    var fi: i64 = 0
+    while fi < 16384 {
+        A64L_IS_FLOAT_SLOT[fi as usize] = 0
+        fi = fi + 1
     }
     out.label_patch_count = 0
     out.return_patch_count = 0
     out
 }
 
-fn a64_preview_record_label_patch(c: A64PreviewCompiler, label_id: i64, patch_offset: i64, kind: i64, cond: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_record_label_patch(c: A64PreviewCompiler, label_id: i64, patch_offset: i64, kind: i64, cond: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
-    if out.label_patch_count < 128 {
-        let idx = out.label_patch_count
-        out.label_patch_offsets[idx as usize] = patch_offset
-        out.label_patch_labels[idx as usize] = label_id
-        out.label_patch_kinds[idx as usize] = kind
-        out.label_patch_conds[idx as usize] = cond
-        out.label_patch_count = idx + 1
+    if out.label_patch_count >= 8192 {
+        return (out, "aarch64_label_patches_exhausted")
     }
-    out
+    let idx = out.label_patch_count
+    A64L_LABEL_PATCH_OFFSETS[idx as usize] = patch_offset
+    A64L_LABEL_PATCH_LABELS[idx as usize] = label_id
+    A64L_LABEL_PATCH_KINDS[idx as usize] = kind
+    A64L_LABEL_PATCH_CONDS[idx as usize] = cond
+    out.label_patch_count = idx + 1
+    (out, "")
 }
 
-fn a64_preview_record_return_patch(c: A64PreviewCompiler, patch_offset: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_record_return_patch(c: A64PreviewCompiler, patch_offset: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
-    if out.return_patch_count < 64 {
-        out.return_patch_offsets[out.return_patch_count as usize] = patch_offset
-        out.return_patch_count = out.return_patch_count + 1
+    if out.return_patch_count >= 2048 {
+        return (out, "aarch64_return_patches_exhausted")
     }
-    out
+    A64L_RETURN_PATCH_OFFSETS[out.return_patch_count as usize] = patch_offset
+    out.return_patch_count = out.return_patch_count + 1
+    (out, "")
 }
 
-fn a64_preview_record_call_patch(c: A64PreviewCompiler, patch_offset: i64, target_fn: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_record_call_patch(c: A64PreviewCompiler, patch_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
-    if out.call_patch_count < 64 {
-        let idx = out.call_patch_count
-        out.call_patch_offsets[idx as usize] = patch_offset
-        out.call_patch_targets[idx as usize] = target_fn
-        out.call_patch_count = idx + 1
+    if out.call_patch_count >= 16384 {
+        return (out, "aarch64_call_patches_exhausted")
     }
-    out
+    let idx = out.call_patch_count
+    A64L_CALL_PATCH_OFFSETS[idx as usize] = patch_offset
+    A64L_CALL_PATCH_TARGETS[idx as usize] = target_fn
+    out.call_patch_count = idx + 1
+    (out, "")
 }
 
-// SIO-32: record one rodata address fixup. adrp_offset points at the adrp
-// word (the add follows 4 bytes later); rodata_offset is the string's
-// offset inside the under-construction rodata image. Capacity is checked
-// by the emitter before recording; a dropped fixup would silently corrupt
-// the binary, so the emitter refuses loudly instead.
-fn a64_preview_record_data_patch(c: A64PreviewCompiler, adrp_offset: i64, rodata_offset: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_record_data_patch(c: A64PreviewCompiler, adrp_offset: i64, rodata_offset: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
+    if out.data_patch_count >= 8192 {
+        return (out, "aarch64_rodata_patches_exhausted")
+    }
     let idx = out.data_patch_count
-    out.data_patch_offsets[idx as usize] = adrp_offset
-    out.data_patch_rodata[idx as usize] = rodata_offset
+    A64L_DATA_PATCH_OFFSETS[idx as usize] = adrp_offset
+    A64L_DATA_PATCH_RODATA[idx as usize] = rodata_offset
     out.data_patch_count = idx + 1
-    out
+    (out, "")
+}
+
+fn a64_preview_record_fnref_patch(c: A64PreviewCompiler, adrp_offset: i64, target_fn: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
+    var out = c
+    if out.fnref_patch_count >= 4096 {
+        return (out, "aarch64_fnref_patches_exhausted")
+    }
+    let idx = out.fnref_patch_count
+    A64L_FNREF_PATCH_OFFSETS[idx as usize] = adrp_offset
+    A64L_FNREF_PATCH_TARGETS[idx as usize] = target_fn
+    out.fnref_patch_count = idx + 1
+    (out, "")
 }
 
 fn a64_preview_patch_label_forwards(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     var i: i64 = 0
     while i < out.label_patch_count {
-        let label_id = out.label_patch_labels[i as usize]
-        if label_id >= 0 && label_id < 64 {
-            let target = NC_LABEL_OFFSETS[label_id as usize]
+        let label_id = A64L_LABEL_PATCH_LABELS[i as usize]
+        if label_id >= 0 && label_id < 2048 {
+            let target = A64L_LABEL_OFFSETS[label_id as usize]
             if target >= 0 {
-                let patch_offset = out.label_patch_offsets[i as usize]
-                let kind = out.label_patch_kinds[i as usize]
+                let patch_offset = A64L_LABEL_PATCH_OFFSETS[i as usize]
+                let kind = A64L_LABEL_PATCH_KINDS[i as usize]
                 if kind == A64_PREVIEW_PATCH_JUMP {
                     out.code = a64_preview_patch_b(out.code, patch_offset, target)
                 } else {
-                    out.code = a64_preview_patch_b_cond(out.code, patch_offset, target, out.label_patch_conds[i as usize])
+                    out.code = a64_preview_patch_b_cond(out.code, patch_offset, target, A64L_LABEL_PATCH_CONDS[i as usize])
                 }
             }
         }
@@ -17473,7 +17564,7 @@ fn a64_preview_patch_returns(c: A64PreviewCompiler, epilogue_offset: i64) -> A64
     var out = c
     var i: i64 = 0
     while i < out.return_patch_count {
-        out.code = a64_preview_patch_b(out.code, out.return_patch_offsets[i as usize], epilogue_offset)
+        out.code = a64_preview_patch_b(out.code, A64L_RETURN_PATCH_OFFSETS[i as usize], epilogue_offset)
         i = i + 1
     }
     out
@@ -17483,11 +17574,11 @@ fn a64_preview_patch_calls(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut
     var out = c
     var i: i64 = 0
     while i < out.call_patch_count {
-        let target_fn = out.call_patch_targets[i as usize]
+        let target_fn = A64L_CALL_PATCH_TARGETS[i as usize]
         if target_fn >= 0 && target_fn < out.fn_count {
-            let target = out.fn_offsets[target_fn as usize]
+            let target = A64L_FN_OFFSETS[target_fn as usize]
             if target >= 0 {
-                out.code = a64_preview_patch_bl(out.code, out.call_patch_offsets[i as usize], target)
+                out.code = a64_preview_patch_bl(out.code, A64L_CALL_PATCH_OFFSETS[i as usize], target)
             }
         }
         i = i + 1
@@ -17495,10 +17586,17 @@ fn a64_preview_patch_calls(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut
     out
 }
 
-// SIO-32: name the MIR opcode behind an a64 preview refusal. The bare
-// "pending" sentence told the operator nothing about which operation the
-// backend cannot encode yet; the opcode name turns the refusal into a
-// work order for the next increment.
+fn a64_preview_patch_adrp_add(buf: CodeBuffer, at: i64, pc_va: i64, target_va: i64, rd: i64) -> CodeBuffer with Mut, Panic, Div {
+    let target_page = target_va >> 12
+    let pc_page = pc_va >> 12
+    let page_off = target_page - pc_page
+    let lo12 = target_va & 4095
+    let adrp_word = 0x90000000 | ((page_off & 3) << 29) | (((page_off >> 2) & 524287) << 5) | (rd & 31)
+    var out = patch_u32_le(buf, at, adrp_word)
+    let add_word = 0x91000000 | (lo12 << 10) | ((rd & 31) << 5) | (rd & 31)
+    patch_u32_le(out, at + 4, add_word)
+}
+
 fn a64_preview_mir_op_name(opcode: i64) -> string {
     if opcode == MIR_OP_NOP { return "nop" }
     if opcode == MIR_OP_PSEUDO_LOAD_IMM { return "pseudo_load_imm" }
@@ -17554,14 +17652,10 @@ fn a64_preview_mir_op_name(opcode: i64) -> string {
     "unknown_mir_op"
 }
 
-// SIO-32: name the BinaryOp behind an int/float binop refusal. The bare
-// "binop" told the operator nothing about which comparison or arithmetic
-// the backend cannot encode yet.
 fn a64_preview_binop_name(op: BinaryOp) -> string {
     if op == BinaryOp::OpAdd { return "add" }
     if op == BinaryOp::OpSub { return "sub" }
     if op == BinaryOp::OpMul { return "mul" }
-    // SIO-588: unsigned add/sub/mul names for aarch64 refusal diagnostics.
     if op == BinaryOp::OpUAdd { return "uadd" }
     if op == BinaryOp::OpUSub { return "usub" }
     if op == BinaryOp::OpUMul { return "umul" }
@@ -17592,7 +17686,6 @@ fn a64_preview_binop_name(op: BinaryOp) -> string {
     "unknown_binop"
 }
 
-// SIO-32: same naming for unary refusals.
 fn a64_preview_unop_name(op: UnaryOp) -> string {
     if op == UnaryOp::OpNeg { return "neg" }
     if op == UnaryOp::OpNot { return "not" }
@@ -17603,28 +17696,12 @@ fn a64_preview_unop_name(op: UnaryOp) -> string {
     "unknown_unop"
 }
 
-// SIO-32: builtin print bodies for the a64 preview (mirrors the x86_64
-// emit_builtin_print_* helpers). Without these, `print` compiles to an empty
-// stub: the ELF exits 0 but never writes a byte. Callers pass the first arg
-// in x0 (MIR_OP_ARG_MOVE targets register arg_index). Bodies are frameless
-// leaves of fixed single-instruction encodings; branch offsets are byte
-// offsets from the branch instruction, documented against each layout.
-// Linux write is x8=64, x0=fd, x1=buf, x2=len, svc #0.
+fn a64l_name_eq(n: Name, s: string) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, s)
+}
+
 fn a64_preview_emit_builtin_print_str(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
-    // x0 = NUL-terminated string.
-    //   +0  mov  x1, x0        (ORR alias; no SP involved, safe)
-    //   +4  movz x2, #0
-    //   +8  loop: ldrb w3, [x1]
-    //   +12 cbz  x3, done      (+28 => +16)
-    //   +16 add  x1, x1, #1
-    //   +20 add  x2, x2, #1
-    //   +24 b    loop          (+8 => -16)
-    //   +28 done: sub x1, x1, x2
-    //   +32 movz x0, #1
-    //   +36 movz x8, #64
-    //   +40 svc  #0
-    //   +44 ret
     out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
     out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
     out.code = a64_emit_ldrb(out.code, A64_X3, A64_X1, 0)
@@ -17640,38 +17717,6 @@ fn a64_preview_emit_builtin_print_str(c: A64PreviewCompiler) -> A64PreviewCompil
     out
 }
 
-// print_int: x0 = i64 value. Repeated udiv by 10 into a 32-byte stack
-// buffer, backwards from [sp, #31]; '-' prepended when negative.
-//   +0   sub  sp, sp, #32
-//   +4   mov  x1, x0
-//   +8   movz x7, #0            (neg flag)
-//   +12  cmp  x1, #0
-//   +16  b.ge positive         (+28 => +12)
-//   +20  neg  x1, x1
-//   +24  movz x7, #1
-//   +28  positive: add x4, sp, #31
-//   +32  movz x2, #0            (len)
-//   +36  movz x5, #10
-//   +40  loop: udiv x6, x1, x5
-//   +44  msub x3, x6, x5, x1    (x3 = x1 - x6*x5)
-//   +48  add  x3, x3, #48
-//   +52  strb w3, [x4]
-//   +56  sub  x4, x4, #1
-//   +60  add  x2, x2, #1
-//   +64  mov  x1, x6
-//   +68  cbnz x1, loop          (+40 => -28)
-//   +72  cbz  x7, nosign        (+92 => +20)
-//   +76  movz x3, #45           ('-')
-//   +80  strb w3, [x4]
-//   +84  sub  x4, x4, #1
-//   +88  add  x2, x2, #1
-//   +92  nosign: add x4, x4, #1
-//   +96  mov  x1, x4
-//   +100 movz x0, #1
-//   +104 movz x8, #64
-//   +108 svc  #0
-//   +112 add  sp, sp, #32
-//   +116 ret
 fn a64_preview_emit_builtin_print_int(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 32)
@@ -17707,8 +17752,31 @@ fn a64_preview_emit_builtin_print_int(c: A64PreviewCompiler) -> A64PreviewCompil
     out
 }
 
-// print_char: x0 low byte is the character. One byte via a 16-byte slot.
-// `mov x1, sp` would be the ORR alias (r31 reads XZR there); ADD #0 honors SP.
+fn a64_preview_emit_builtin_print_u64(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 32)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
+    out.code = a64_emit_add_imm(out.code, A64_X4, A64_SP, 31)
+    out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X5, 10, 0)
+    out.code = a64_emit_udiv(out.code, A64_X6, A64_X1, A64_X5)
+    out.code = a64_emit_msub(out.code, A64_X3, A64_X6, A64_X5, A64_X1)
+    out.code = a64_emit_add_imm(out.code, A64_X3, A64_X3, 48)
+    out.code = a64_emit_strb(out.code, A64_X3, A64_X4, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_X4, A64_X4, 1)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_X2, 1)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X6)
+    out.code = a64_emit_cbnz(out.code, A64_X1, -28)
+    out.code = a64_emit_add_imm(out.code, A64_X4, A64_X4, 1)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X4)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 32)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
 fn a64_preview_emit_builtin_print_char(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
     var out = c
     out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 16)
@@ -17723,11 +17791,436 @@ fn a64_preview_emit_builtin_print_char(c: A64PreviewCompiler) -> A64PreviewCompi
     out
 }
 
-// SIO-32: collect call args from the IR arena, in IR order (mirrors the
-// x86 backend's nc_core_load_call_arg_into reads, and the full preview in
-// codegen.sio). The legalized machine stream carries CALL without ARG_MOVE,
-// and lowering is order-preserving, so the k-th machine CALL matches the
-// k-th IR call collected here.
+fn a64_preview_emit_builtin_print_f64(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 64)
+    out.code = a64_emit_str(out.code, A64_X0, A64_SP, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, 9223372036854775807)
+    out.code = a64_emit_and(out.code, A64_X10, A64_X0, A64_X9)
+    out.code = a64_emit_movz(out.code, A64_X11, 52, 0)
+    out.code = a64_emit_lsr(out.code, A64_X11, A64_X10, A64_X11)
+    out.code = a64_emit_movz(out.code, A64_X9, 2047, 0)
+    out.code = a64_emit_cmp(out.code, A64_X11, A64_X9)
+    let normal_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, 4503599627370495)
+    out.code = a64_emit_and(out.code, A64_X9, A64_X10, A64_X9)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+    let inf_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+    out.code = a64_emit_movz(out.code, A64_X9, 110, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X9, 97, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 17)
+    out.code = a64_emit_movz(out.code, A64_X9, 110, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 18)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    let nan_done = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let inf_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, inf_br, inf_lbl, A64_COND_EQ)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_SP, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+    let inf_pos_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_movz(out.code, A64_X9, 45, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 16)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X2, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    let inf_pos_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, inf_pos_br, inf_pos_lbl, A64_COND_GE)
+    out.code = a64_emit_movz(out.code, A64_X9, 105, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X9, 110, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 17)
+    out.code = a64_emit_movz(out.code, A64_X9, 102, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 18)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    let inf_done = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let normal_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, normal_br, normal_lbl, A64_COND_NE)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_SP, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+    let pos_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_movz(out.code, A64_X9, 45, 0)
+    out.code = a64_emit_strb(out.code, A64_X9, A64_SP, 16)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_SP, 16)
+    out.code = a64_emit_movz(out.code, A64_X2, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    let pos_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, pos_br, pos_lbl, A64_COND_GE)
+
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_SP, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X10, 9223372036854775807)
+    out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
+    out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9)
+    out.code = a64_emit_fcvtzs(out.code, A64_X13, A64_D0)
+    out.code = a64_emit_scvtf(out.code, A64_D1, A64_X13)
+    out.code = a64_emit_fsub(out.code, A64_D0, A64_D0, A64_D1)
+    out.code = a64_emit_mov_imm64(out.code, A64_X10, 4696837146684686336) // 1e6
+    out.code = a64_emit_fmov_x_to_d(out.code, A64_D1, A64_X10)
+    out.code = a64_emit_fmul(out.code, A64_D0, A64_D0, A64_D1)
+    out.code = a64_emit_mov_imm64(out.code, A64_X10, 4602678819172646912) // 0.5
+    out.code = a64_emit_fmov_x_to_d(out.code, A64_D1, A64_X10)
+    out.code = a64_emit_fadd(out.code, A64_D0, A64_D0, A64_D1)
+    out.code = a64_emit_fcvtzs(out.code, A64_X14, A64_D0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X10, 1000000)
+    out.code = a64_emit_cmp(out.code, A64_X14, A64_X10)
+    let frac_ok = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+    out.code = a64_emit_movz(out.code, A64_X14, 0, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X13, A64_X13, 1)
+    let frac_ok_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, frac_ok, frac_ok_lbl, A64_COND_LT)
+
+    out.code = a64_emit_add_imm(out.code, A64_X4, A64_SP, 63)
+    out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X5, 10, 0)
+    out.code = a64_emit_movz(out.code, A64_X7, 6, 0)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X14)
+    let f_loop = out.code.len
+    out.code = a64_emit_udiv(out.code, A64_X6, A64_X1, A64_X5)
+    out.code = a64_emit_msub(out.code, A64_X3, A64_X6, A64_X5, A64_X1)
+    out.code = a64_emit_add_imm(out.code, A64_X3, A64_X3, 48)
+    out.code = a64_emit_strb(out.code, A64_X3, A64_X4, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_X4, A64_X4, 1)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_X2, 1)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X6)
+    out.code = a64_emit_sub_imm(out.code, A64_X7, A64_X7, 1)
+    out.code = a64_emit_cbnz(out.code, A64_X7, f_loop - out.code.len)
+
+    out.code = a64_emit_movz(out.code, A64_X3, 46, 0)
+    out.code = a64_emit_strb(out.code, A64_X3, A64_X4, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_X4, A64_X4, 1)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_X2, 1)
+
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X13)
+    let i_loop = out.code.len
+    out.code = a64_emit_udiv(out.code, A64_X6, A64_X1, A64_X5)
+    out.code = a64_emit_msub(out.code, A64_X3, A64_X6, A64_X5, A64_X1)
+    out.code = a64_emit_add_imm(out.code, A64_X3, A64_X3, 48)
+    out.code = a64_emit_strb(out.code, A64_X3, A64_X4, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_X4, A64_X4, 1)
+    out.code = a64_emit_add_imm(out.code, A64_X2, A64_X2, 1)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X6)
+    out.code = a64_emit_cbnz(out.code, A64_X1, i_loop - out.code.len)
+
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_X4, 1)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+    out.code = a64_emit_svc(out.code, 0)
+
+    let done_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, nan_done, done_lbl)
+    out.code = a64_preview_patch_b(out.code, inf_done, done_lbl)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 64)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64PreviewCompiler, bool) with Mut, Panic, Div {
+    var out = c
+    if a64l_name_eq(name, "print") {
+        return (a64_preview_emit_builtin_print_str(out), true)
+    }
+    if a64l_name_eq(name, "print_int") {
+        return (a64_preview_emit_builtin_print_int(out), true)
+    }
+    if a64l_name_eq(name, "print_u64") {
+        return (a64_preview_emit_builtin_print_u64(out), true)
+    }
+    if a64l_name_eq(name, "print_char") {
+        return (a64_preview_emit_builtin_print_char(out), true)
+    }
+    if a64l_name_eq(name, "print_f64") {
+        return (a64_preview_emit_builtin_print_f64(out), true)
+    }
+    if a64l_name_eq(name, "sqrt") || a64l_name_eq(name, "ffi_sqrt") {
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X0)
+        out.code = a64_emit_fsqrt(out.code, A64_D0, A64_D0)
+        out.code = a64_emit_fmov_d_to_x(out.code, A64_X0, A64_D0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "ffi_floor") {
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X0)
+        out.code = a64_emit_frintm(out.code, A64_D0, A64_D0)
+        out.code = a64_emit_fmov_d_to_x(out.code, A64_X0, A64_D0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "ffi_ceil") {
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X0)
+        out.code = a64_emit_frintp(out.code, A64_D0, A64_D0)
+        out.code = a64_emit_fmov_d_to_x(out.code, A64_X0, A64_D0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "f64_to_bits") || a64l_name_eq(name, "bits_to_f64") {
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "syscall6") {
+        out.code = a64_emit_mov(out.code, A64_X8, A64_X0)
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X1)
+        out.code = a64_emit_mov(out.code, A64_X1, A64_X2)
+        out.code = a64_emit_mov(out.code, A64_X2, A64_X3)
+        out.code = a64_emit_mov(out.code, A64_X3, A64_X4)
+        out.code = a64_emit_mov(out.code, A64_X4, A64_X5)
+        out.code = a64_emit_mov(out.code, A64_X5, A64_X6)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "heap_alloc") || a64l_name_eq(name, "malloc") || a64l_name_eq(name, "ffi_malloc") {
+        out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+        out.code = a64_emit_b_cond(out.code, A64_COND_GT, 8)
+        out.code = a64_emit_movz(out.code, A64_X0, 16, 0)
+        out.code = a64_emit_add_imm(out.code, A64_X9, A64_X0, 15)
+        out.code = a64_emit_mov_imm64(out.code, A64_X10, -16)
+        out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
+        out.code = a64_emit_add(out.code, A64_X11, A64_X28, A64_X9)
+        out.code = a64_emit_cmp(out.code, A64_X11, A64_X27)
+        out.code = a64_emit_b_cond(out.code, A64_COND_LS, 12)
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ret(out.code)
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X28)
+        out.code = a64_emit_mov(out.code, A64_X28, A64_X11)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "heap_free") || a64l_name_eq(name, "free") || a64l_name_eq(name, "ffi_free") {
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "read_i64") || a64l_name_eq(name, "read_f64") {
+        out.code = a64_emit_ldr_idx8(out.code, A64_X0, A64_X0, A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "write_i64") || a64l_name_eq(name, "write_f64") {
+        out.code = a64_emit_str_idx8(out.code, A64_X2, A64_X0, A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "acknowledge") {
+        out.code = a64_emit_ldr(out.code, A64_X0, A64_X0, 32)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "require_confidence") {
+        out.code = a64_emit_ldr(out.code, A64_X9, A64_X0, 48)
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9)
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D1, A64_X1)
+        out.code = a64_emit_fcmp(out.code, A64_D0, A64_D1)
+        out.code = a64_emit_b_cond(out.code, A64_COND_GE, 16)
+        out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_ldr(out.code, A64_X0, A64_X0, 32)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "assert") {
+        out.code = a64_emit_cbnz(out.code, A64_X0, 16)
+        out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "panic") || a64l_name_eq(name, "__int_overflow") || a64l_name_eq(name, "abort") || a64l_name_eq(name, "ffi_abort") {
+        out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "exit") || a64l_name_eq(name, "ffi_exit") {
+        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "getpid") || a64l_name_eq(name, "ffi_getpid") {
+        out.code = a64_emit_movz(out.code, A64_X8, 172, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "getppid") || a64l_name_eq(name, "ffi_getppid") {
+        out.code = a64_emit_movz(out.code, A64_X8, 173, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "wrapping_add") {
+        out.code = a64_emit_add(out.code, A64_X0, A64_X0, A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "wrapping_sub") {
+        out.code = a64_emit_sub(out.code, A64_X0, A64_X0, A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "wrapping_mul") {
+        out.code = a64_emit_mul(out.code, A64_X0, A64_X0, A64_X1)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "str_len") {
+        out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+        out.code = a64_emit_add(out.code, A64_X10, A64_X0, A64_X9)
+        out.code = a64_emit_ldrb(out.code, A64_X11, A64_X10, 0)
+        out.code = a64_emit_cbz(out.code, A64_X11, 12)
+        out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 1)
+        out.code = a64_emit_b(out.code, -16)
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "str_char_at") {
+        out.code = a64_emit_add(out.code, A64_X9, A64_X0, A64_X1)
+        out.code = a64_emit_ldrb(out.code, A64_X0, A64_X9, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "str_eq") {
+        out.code = a64_emit_ldrb(out.code, A64_X9, A64_X0, 0)
+        out.code = a64_emit_ldrb(out.code, A64_X10, A64_X1, 0)
+        out.code = a64_emit_cmp(out.code, A64_X9, A64_X10)
+        out.code = a64_emit_b_cond(out.code, A64_COND_NE, 28)
+        out.code = a64_emit_cbz(out.code, A64_X9, 16)
+        out.code = a64_emit_add_imm(out.code, A64_X0, A64_X0, 1)
+        out.code = a64_emit_add_imm(out.code, A64_X1, A64_X1, 1)
+        out.code = a64_emit_b(out.code, -28)
+        out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+        out.code = a64_emit_ret(out.code)
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "__ptr_of_ref") {
+        let z_br = out.code.len
+        out.code = a64_emit_cbz(out.code, A64_X0, 0)
+        out.code = a64_emit_mov_imm64(out.code, A64_X9, A64L_HEAP_BYTES)
+        out.code = a64_emit_sub(out.code, A64_X9, A64_X27, A64_X9)
+        out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+        let lo_br = out.code.len
+        out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+        out.code = a64_emit_cmp(out.code, A64_X0, A64_X27)
+        let ge_br = out.code.len
+        out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+        out.code = a64_emit_add_imm(out.code, A64_X0, A64_X0, 32)
+        let done_ptr = out.code.len
+        out.code = patch_u32_le(out.code, z_br, 0xB4000000 | ((((done_ptr - z_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+        out.code = a64_preview_patch_b_cond_raw(out.code, lo_br, done_ptr, A64_COND_LT)
+        out.code = a64_preview_patch_b_cond_raw(out.code, ge_br, done_ptr, A64_COND_GE)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "__rgn_escaped") {
+        out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "__rgn_cursor") {
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X28)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "__rgn_enter") || a64l_name_eq(name, "__rgn_leave") || a64l_name_eq(name, "__rgn_young")
+        || a64l_name_eq(name, "__rgn_count") || a64l_name_eq(name, "__rgn_reset_fits")
+        || a64l_name_eq(name, "__rgn_exit_scalar") || a64l_name_eq(name, "__rgn_barrier")
+        || a64l_name_eq(name, "__rgn_mark_all") || a64l_name_eq(name, "__rgn_reset")
+        || a64l_name_eq(name, "__rgn_settle") || a64l_name_eq(name, "__rgn_copy_payload") {
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    (out, false)
+}
+
+fn a64_preview_emit_resolve_ref_base(buf: CodeBuffer, reg: i64, tmp1: i64, tmp2: i64, is_array_access: bool) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    if is_array_access {
+        out = a64_emit_movz(out, tmp2, 0, 0)
+    }
+    let null_br = out.len
+    out = a64_emit_cbz(out, reg, 0)
+
+    out = a64_emit_mov_imm64(out, tmp1, A64L_HEAP_BYTES)
+    out = a64_emit_sub(out, tmp1, A64_X27, tmp1)
+    out = a64_emit_cmp(out, reg, tmp1)
+    let not_heap1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, reg, A64_X27)
+    let done_heap_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+
+    let not_heap_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_heap1, not_heap_lbl, A64_COND_CC)
+    out = a64_emit_mov_imm64(out, tmp1, BSS_BASE_LINUX)
+    out = a64_emit_cmp(out, reg, tmp1)
+    let not_bss1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_mov_imm64(out, tmp1, 2147483648)
+    out = a64_emit_cmp(out, reg, tmp1)
+    let not_bss2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    if is_array_access {
+        out = a64_emit_movz(out, tmp2, 1, 0)
+    } else {
+        out = a64_emit_sub_imm(out, reg, reg, 32)
+    }
+    let done_bss_br = out.len
+    out = a64_emit_b(out, 0)
+
+    let deref_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_bss1, deref_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, not_bss2, deref_lbl, A64_COND_CS)
+    out = a64_emit_ldr(out, reg, reg, 0)
+    out = a64_emit_mov_imm64(out, tmp1, BSS_BASE_LINUX)
+    out = a64_emit_cmp(out, reg, tmp1)
+    let done_deref1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_mov_imm64(out, tmp1, 2147483648)
+    out = a64_emit_cmp(out, reg, tmp1)
+    let done_deref2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    if is_array_access {
+        out = a64_emit_movz(out, tmp2, 1, 0)
+    } else {
+        out = a64_emit_sub_imm(out, reg, reg, 32)
+    }
+
+    let done_lbl = out.len
+    out = patch_u32_le(out, null_br, 0xB4000000 | ((((done_lbl - null_br) / 4) & 524287) << 5) | (reg & 31))
+    out = a64_preview_patch_b_cond_raw(out, done_heap_br, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b(out, done_bss_br, done_lbl)
+    out = a64_preview_patch_b_cond_raw(out, done_deref1, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, done_deref2, done_lbl, A64_COND_CS)
+    out
+}
+
 fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
     out.call_site_count = 0
@@ -17736,26 +18229,26 @@ fn a64_preview_collect_call_args(c: A64PreviewCompiler, func: IrFunction) -> (A6
     while i < func.instr_count {
         let at = ir_region_slot_r(func.region, (i))
         if (IR_A_OP[at as usize] as IrOpcode) == IrOpcode::IrCall {
-            if out.call_site_count >= 16 {
+            if out.call_site_count >= 2048 {
                 return (out, "aarch64_call_table_exhausted")
             }
             let ci = out.call_site_count
-            out.call_site_targets[ci as usize] = IR_A_FN_ID[at as usize]
+            A64L_CALL_SITE_TARGETS[ci as usize] = IR_A_FN_ID[at as usize]
             let argc = IR_A_ARG_COUNT[at as usize]
-            if argc > 6 {
-                return (out, "aarch64_call_arity_gt_6")
+            if argc > 8 {
+                return (out, "aarch64_call_arity_gt_8")
             }
             if argc < 0 {
                 return (out, "aarch64_call_arity_negative")
             }
-            out.call_site_argc[ci as usize] = argc
+            A64L_CALL_SITE_ARGC[ci as usize] = argc
             var a: i64 = 0
             while a < argc {
                 let arg = ir_arena_arg_at(at, a)
                 if arg < 0 {
                     return (out, "aarch64_missing_call_arg")
                 }
-                out.call_site_args[(ci * 6 + a) as usize] = arg
+                A64L_CALL_SITE_ARGS[(ci * 8 + a) as usize] = arg
                 a = a + 1
             }
             out.call_site_count = ci + 1
@@ -17773,38 +18266,72 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    if instr.opcode == MIR_OP_LOAD_STACK {
+    if instr.opcode == MIR_OP_LOAD_STACK || instr.opcode == MIR_OP_STORE_STACK || instr.opcode == MIR_OP_MOVE || instr.opcode == MIR_OP_FLOAT_MOVE {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    if instr.opcode == MIR_OP_STORE_STACK {
+    if instr.opcode == MIR_OP_LOAD_ABS {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 0)
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    if instr.opcode == MIR_OP_MOVE {
+    if instr.opcode == MIR_OP_STORE_ABS {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_emit_mov_imm64(out.code, A64_X10, instr.src2.value)
+        out.code = a64_emit_str(out.code, A64_X9, A64_X10, 0)
+        return (out, "")
+    }
+    if instr.opcode == MIR_OP_ALLOC {
+        let payload = instr.src1.value
+        let total = align16(32 + if payload < 8 { 8 } else { payload })
+        out.code = a64_emit_mov(out.code, A64_X9, A64_X28)
+        out.code = a64_emit_mov_imm64(out.code, A64_X10, total)
+        out.code = a64_emit_add(out.code, A64_X28, A64_X28, A64_X10)
+        out.code = a64_emit_mov_imm64(out.code, A64_X10, instr.aux.value)
+        out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+        out.code = a64_emit_mov_imm64(out.code, A64_X10, payload)
+        out.code = a64_emit_str(out.code, A64_X10, A64_X9, 8)
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
+        return (out, "")
+    }
+    if instr.opcode == MIR_OP_FIELD_LOAD {
+        out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_preview_emit_ldr_offset(out.code, A64_X9, A64_X9, 32 + instr.aux.value * 8)
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
+        return (out, "")
+    }
+    if instr.opcode == MIR_OP_FIELD_STORE {
+        out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2.value)
+        out.code = a64_preview_emit_str_offset(out.code, A64_X10, A64_X9, 32 + instr.aux.value * 8)
+        return (out, "")
+    }
+    if instr.opcode == MIR_OP_INDEX_LOAD {
+        out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2.value)
+        out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+        out.code = a64_emit_ldr_idx8(out.code, A64_X9, A64_X9, A64_X10)
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
+        return (out, "")
+    }
+    if instr.opcode == MIR_OP_INDEX_STORE {
+        out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
+        out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2.value)
+        out.code = a64_preview_emit_load_slot(out.code, A64_X11, instr.aux.value)
+        out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+        out.code = a64_emit_str_idx8(out.code, A64_X11, A64_X9, A64_X10)
         return (out, "")
     }
     if instr.opcode == MIR_OP_BINOP {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.dst.value)
         out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src1.value)
-        if instr.bin_op == BinaryOp::OpAdd {
+        if instr.bin_op == BinaryOp::OpAdd || instr.bin_op == BinaryOp::OpUAdd || instr.bin_op == BinaryOp::OpAddI32 {
             out.code = a64_emit_add(out.code, A64_X9, A64_X9, A64_X10)
-        } else if instr.bin_op == BinaryOp::OpUAdd || instr.bin_op == BinaryOp::OpAddI32 {
-            // SIO-588: unsigned add is the same instruction (no trap exists
-            // in this preview backend); the U-variant only suppresses the
-            // x86 overflow guard, which has no aarch64 counterpart.
-            out.code = a64_emit_add(out.code, A64_X9, A64_X9, A64_X10)
-        } else if instr.bin_op == BinaryOp::OpSub {
+        } else if instr.bin_op == BinaryOp::OpSub || instr.bin_op == BinaryOp::OpUSub || instr.bin_op == BinaryOp::OpSubI32 {
             out.code = a64_emit_sub(out.code, A64_X9, A64_X9, A64_X10)
-        } else if instr.bin_op == BinaryOp::OpUSub || instr.bin_op == BinaryOp::OpSubI32 {
-            out.code = a64_emit_sub(out.code, A64_X9, A64_X9, A64_X10)
-        } else if instr.bin_op == BinaryOp::OpMul {
-            out.code = a64_emit_mul(out.code, A64_X9, A64_X9, A64_X10)
-        } else if instr.bin_op == BinaryOp::OpUMul || instr.bin_op == BinaryOp::OpMulI32 {
+        } else if instr.bin_op == BinaryOp::OpMul || instr.bin_op == BinaryOp::OpUMul || instr.bin_op == BinaryOp::OpMulI32 {
             out.code = a64_emit_mul(out.code, A64_X9, A64_X9, A64_X10)
         } else if instr.bin_op == BinaryOp::OpDiv {
             out.code = a64_emit_sdiv(out.code, A64_X9, A64_X9, A64_X10)
@@ -17816,10 +18343,14 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         } else if instr.bin_op == BinaryOp::OpURem {
             out.code = a64_emit_udiv(out.code, A64_X11, A64_X9, A64_X10)
             out.code = a64_emit_msub(out.code, A64_X9, A64_X11, A64_X10, A64_X9)
-        } else if instr.bin_op == BinaryOp::OpBitAnd {
+        } else if instr.bin_op == BinaryOp::OpBitAnd || instr.bin_op == BinaryOp::OpAnd {
             out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
         } else if instr.bin_op == BinaryOp::OpBitOr {
             out.code = a64_emit_orr(out.code, A64_X9, A64_X9, A64_X10)
+        } else if instr.bin_op == BinaryOp::OpOr {
+            out.code = a64_emit_orr(out.code, A64_X9, A64_X9, A64_X10)
+            out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+            out.code = a64_emit_cset(out.code, A64_X9, A64_COND_NE)
         } else if instr.bin_op == BinaryOp::OpBitXor {
             out.code = a64_emit_eor(out.code, A64_X9, A64_X9, A64_X10)
         } else if instr.bin_op == BinaryOp::OpShl {
@@ -17829,9 +18360,6 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         } else if instr.bin_op == BinaryOp::OpUShr {
             out.code = a64_emit_lsr(out.code, A64_X9, A64_X9, A64_X10)
         } else if instr.bin_op == BinaryOp::OpEq || instr.bin_op == BinaryOp::OpNe || instr.bin_op == BinaryOp::OpLt || instr.bin_op == BinaryOp::OpLe || instr.bin_op == BinaryOp::OpGt || instr.bin_op == BinaryOp::OpGe {
-            // SIO-32: integer comparisons. X9 holds lhs, X10 rhs
-            // (legalize moves both into temps first). Sounio integers are
-            // signed; the macOS backend uses the same signed conditions.
             out.code = a64_emit_cmp(out.code, A64_X9, A64_X10)
             var cc: i64 = A64_COND_EQ
             if instr.bin_op == BinaryOp::OpNe { cc = A64_COND_NE }
@@ -17849,8 +18377,6 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
     if instr.opcode == MIR_OP_UNARY {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
         if machine_instr_aux_value(instr) == 1 && instr.un_op == UnaryOp::OpNeg {
-            // SIO-32: float negation. The integer neg below would flip the
-            // top BIT of the double instead of negating its value.
             out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9)
             out.code = a64_emit_fneg(out.code, A64_D0, A64_D0)
             out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
@@ -17861,23 +18387,24 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
             out.code = a64_emit_eor(out.code, A64_X9, A64_X9, A64_X10)
         } else if instr.un_op == UnaryOp::OpBitNot {
             out.code = a64_emit_mvn(out.code, A64_X9, A64_X9)
+        } else if instr.un_op == UnaryOp::OpDeref {
+            let dw = machine_instr_aux_value(instr) & 12
+            if dw == IR_DEREF_NARROW_SIGNED_FLAG {
+                out.code = a64_emit_ldrsb(out.code, A64_X9, A64_X9, 0)
+            } else if dw == IR_DEREF_NARROW_UNSIGNED_FLAG {
+                out.code = a64_emit_ldrb(out.code, A64_X9, A64_X9, 0)
+            } else {
+                out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 0)
+            }
         } else {
             return (out, "aarch64_unary_pending:" + a64_preview_unop_name(instr.un_op))
         }
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    // SIO-32: string literal address. The bytes are interned into the
-    // preview rodata image; the adrp/add pair is emitted with zero
-    // immediates and patched once the final code size (hence the rodata
-    // vaddr) is known. Refusals are loud: a dropped fixup or an overfull
-    // table would otherwise silently corrupt the binary.
     if instr.opcode == MIR_OP_LOAD_DATA_ADDR {
         if instr.name.len < 0 || out.rodata.len + instr.name.len + 1 > 8192 {
             return (out, "aarch64_rodata_overflow")
-        }
-        if out.data_patch_count >= 64 {
-            return (out, "aarch64_rodata_patches_exhausted")
         }
         var ro = out.rodata
         ro = string_table_add(ro, instr.name.buf, instr.name.len)
@@ -17885,24 +18412,17 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         out.code = a64_emit_adrp(out.code, A64_X9, 0)
         let adrp_at = out.code.len - 4
         out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
-        out = a64_preview_record_data_patch(out, adrp_at, ro.last_offset)
+        let rec = a64_preview_record_data_patch(out, adrp_at, ro.last_offset)
+        out = rec.0
+        if str_len(rec.1) > 0 { return (out, rec.1) }
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    // SIO-32: double constant. The f64 bit pattern is materialized with
-    // movz/movk (no rodata needed); the slot keeps the bits, matching the
-    // float-slot invariant used by the float arms below.
     if instr.opcode == MIR_OP_LOAD_FLOAT_RIP {
-        let bits = instr.src1.value
-        out.code = a64_emit_movz(out.code, A64_X9, bits & 65535, 0)
-        out.code = a64_emit_movk(out.code, A64_X9, (bits >> 16) & 65535, 16)
-        out.code = a64_emit_movk(out.code, A64_X9, (bits >> 32) & 65535, 32)
-        out.code = a64_emit_movk(out.code, A64_X9, (bits >> 48) & 65535, 48)
+        out.code = a64_emit_mov_imm64(out.code, A64_X9, instr.src1.value)
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    // SIO-32: int value <-> double bits. Slots hold f64 values as raw bit
-    // patterns in integer slots; D registers are transient.
     if instr.opcode == MIR_OP_INT_TO_FLOAT {
         out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
         out.code = a64_emit_scvtf(out.code, A64_D0, A64_X9)
@@ -17917,15 +18437,6 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
-    if instr.opcode == MIR_OP_FLOAT_MOVE {
-        out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1.value)
-        out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
-        return (out, "")
-    }
-    // SIO-32: double arithmetic and comparisons. aux bit 0/1 mark float
-    // src1/src2 (see native_v2_make_float_binop); integer sides convert
-    // with scvtf. Comparison results are ints (cset); arithmetic results
-    // stay double bits (the dst slot is float-marked by legalize).
     if instr.opcode == MIR_OP_FLOAT_BINOP {
         let fflags = machine_instr_aux_value(instr)
         let s1f = fflags & 1
@@ -17951,8 +18462,6 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         } else if instr.bin_op == BinaryOp::OpDiv {
             out.code = a64_emit_fdiv(out.code, A64_D0, A64_D0, A64_D1)
         } else if instr.bin_op == BinaryOp::OpEq || instr.bin_op == BinaryOp::OpNe || instr.bin_op == BinaryOp::OpLt || instr.bin_op == BinaryOp::OpLe || instr.bin_op == BinaryOp::OpGt || instr.bin_op == BinaryOp::OpGe {
-            // Ordered float conditions mirror the macOS backend; NaN is
-            // unordered, so Lt/Le/Gt/Ge on NaN correctly yield 0.
             out.code = a64_emit_fcmp(out.code, A64_D0, A64_D1)
             var fcc: i64 = A64_COND_EQ
             if instr.bin_op == BinaryOp::OpNe { fcc = A64_COND_NE }
@@ -17978,18 +18487,16 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
     if instr.opcode == MIR_OP_JMP {
         let patch_offset = out.code.len
         out.code = a64_emit_b(out.code, 0)
-        out = a64_preview_record_label_patch(out, instr.dst.value, patch_offset, A64_PREVIEW_PATCH_JUMP, MIR_CC_NONE)
-        return (out, "")
+        return a64_preview_record_label_patch(out, instr.dst.value, patch_offset, A64_PREVIEW_PATCH_JUMP, MIR_CC_NONE)
     }
     if instr.opcode == MIR_OP_JCC {
         let patch_offset = out.code.len
         out.code = a64_emit_b_cond(out.code, a64_preview_cond_code(instr.cond), 0)
-        out = a64_preview_record_label_patch(out, instr.dst.value, patch_offset, A64_PREVIEW_PATCH_JCC, instr.cond)
-        return (out, "")
+        return a64_preview_record_label_patch(out, instr.dst.value, patch_offset, A64_PREVIEW_PATCH_JCC, instr.cond)
     }
     if instr.opcode == MIR_OP_LABEL {
-        if instr.dst.value >= 0 && instr.dst.value < 64 {
-            NC_LABEL_OFFSETS[instr.dst.value as usize] = out.code.len
+        if instr.dst.value >= 0 && instr.dst.value < 2048 {
+            A64L_LABEL_OFFSETS[instr.dst.value as usize] = out.code.len
         }
         return (out, "")
     }
@@ -17998,26 +18505,22 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         return (out, "")
     }
     if instr.opcode == MIR_OP_CALL {
-        // SIO-32: pass call args. The machine stream carries no ARG_MOVE,
-        // so args come from the IR call table (k-th CALL matches k-th IR
-        // call; mirrors codegen.sio). Target mismatch refuses loudly.
         let ci = out.call_emit_index
         if ci < 0 || ci >= out.call_site_count {
             return (out, "aarch64_call_site_missing")
         }
-        if out.call_site_targets[ci as usize] != instr.src1.value {
+        if A64L_CALL_SITE_TARGETS[ci as usize] != instr.src1.value {
             return (out, "aarch64_call_target_mismatch")
         }
         var a: i64 = 0
-        while a < out.call_site_argc[ci as usize] {
-            out.code = a64_preview_emit_load_slot(out.code, a, out.call_site_args[(ci * 6 + a) as usize])
+        while a < A64L_CALL_SITE_ARGC[ci as usize] {
+            out.code = a64_preview_emit_load_slot(out.code, a, A64L_CALL_SITE_ARGS[(ci * 8 + a) as usize])
             a = a + 1
         }
         out.call_emit_index = ci + 1
         let patch_offset = out.code.len
         out.code = a64_emit_bl(out.code, 0)
-        out = a64_preview_record_call_patch(out, patch_offset, instr.src1.value)
-        return (out, "")
+        return a64_preview_record_call_patch(out, patch_offset, instr.src1.value)
     }
     if instr.opcode == MIR_OP_CAPTURE_RET {
         out.code = a64_preview_emit_store_slot(out.code, A64_X0, instr.dst.value)
@@ -18029,11 +18532,10 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         }
         let patch_offset = out.code.len
         out.code = a64_emit_b(out.code, 0)
-        out = a64_preview_record_return_patch(out, patch_offset)
-        return (out, "")
+        return a64_preview_record_return_patch(out, patch_offset)
     }
     if instr.opcode == MIR_OP_LEA_STACK {
-        out.code = a64_emit_add_imm(out.code, A64_X9, A64_FP, a64_preview_slot_offset(instr.src1.value))
+        out.code = a64_preview_emit_lea_slot(out.code, A64_X9, instr.src1.value)
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
         return (out, "")
     }
@@ -18043,35 +18545,22 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
 
 fn a64_preview_compile_function(c: A64PreviewCompiler, func: IrFunction, machine_func: MachineFunction, fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = a64_preview_reset_function_state(c)
-    out.fn_offsets[fn_index as usize] = out.code.len
-
-    // SIO-32: builtin print dispatch (mirrors the x86_64 empty-stub
-    // interception). Only bodyless builtins are intercepted; user/stdlib
-    // bodies that share the name compile as ordinary IR.
-    if machine_func.blocks[0].instr_count == 0 {
-        if name_is_print(func.name) {
-            out = a64_preview_emit_builtin_print_str(out)
-            return (out, "")
-        }
-        if name_is_print_int(func.name) {
-            out = a64_preview_emit_builtin_print_int(out)
-            return (out, "")
-        }
-        if name_is_print_char(func.name) {
-            out = a64_preview_emit_builtin_print_char(out)
-            return (out, "")
-        }
+    if fn_index >= 0 && fn_index < 16384 {
+        A64L_FN_OFFSETS[fn_index as usize] = out.code.len
     }
 
-    // SIO-32: collect call args before emitting (see above).
+    if machine_func.blocks[0].instr_count == 0 {
+        let bres = a64_preview_emit_linux_builtin(out, func.name)
+        if bres.1 { return (bres.0, "") }
+    }
+
     let collected = a64_preview_collect_call_args(out, func)
     out = collected.0
     if str_len(collected.1) > 0 {
         return (out, collected.1)
     }
 
-    let frame_size = a64_preview_frame_size(machine_func.temp_count)
-    out.code = a64_emit_prologue(out.code, frame_size)
+    out.code = a64_preview_emit_prologue(out.code, machine_func.temp_count)
 
     var pi: i64 = 0
     while pi < func.param_count && pi < 8 {
@@ -18093,7 +18582,653 @@ fn a64_preview_compile_function(c: A64PreviewCompiler, func: IrFunction, machine
     }
 
     let epilogue_offset = out.code.len
-    out.code = a64_emit_epilogue(out.code, frame_size)
+    out.code = a64_preview_emit_epilogue(out.code)
+    out = a64_preview_patch_returns(out, epilogue_offset)
+    out = a64_preview_patch_label_forwards(out)
+    (out, "")
+}
+
+fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
+    var out = a64_preview_reset_function_state(c)
+    if func.compile_strategy == IR_STRATEGY_BSS_GLOBAL {
+        if fn_index >= 0 && fn_index < 16384 {
+            A64L_FN_OFFSETS[fn_index as usize] = out.code.len
+        }
+        return (out, "")
+    }
+    if fn_index >= 0 && fn_index < 16384 {
+        A64L_FN_OFFSETS[fn_index as usize] = out.code.len
+    }
+    if func.instr_count == 0 {
+        let bres = a64_preview_emit_linux_builtin(out, func.name)
+        if bres.1 { return (bres.0, "") }
+        out.code = a64_emit_movz(out.code, A64_X0, 127, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        return (out, "")
+    }
+    if func.reg_count > 16384 {
+        return (out, "aarch64_vreg_overflow")
+    }
+
+    var fb: i64 = 0
+    while fb < ir_float_bits_capacity() && fb < func.reg_count && fb < 16384 {
+        if ir_float_bits_get(&func, fb) {
+            A64L_IS_FLOAT_SLOT[fb as usize] = 1
+        }
+        fb = fb + 1
+    }
+
+    out.code = a64_preview_emit_prologue(out.code, func.reg_count)
+
+    let sret_shift = if func.is_sret == 1 { 1 } else { 0 }
+    if sret_shift == 1 && func.sret_dest_reg >= 0 {
+        out.code = a64_preview_emit_store_slot(out.code, 0, func.sret_dest_reg)
+    }
+    var pi: i64 = 0
+    while pi < func.param_count {
+        let vreg = func.param_regs[pi as usize]
+        if vreg >= 0 {
+            if (pi + sret_shift) < 8 {
+                out.code = a64_preview_emit_store_slot(out.code, pi + sret_shift, vreg)
+            } else {
+                out.code = a64_preview_emit_load_stack_arg(out.code, A64_X9, pi + sret_shift - 8)
+                out.code = a64_preview_emit_store_slot(out.code, A64_X9, vreg)
+            }
+        }
+        pi = pi + 1
+    }
+
+    var saw_return = false
+    var i: i64 = 0
+    while i < func.instr_count {
+        let slot = ir_region_slot_r(func.region, i)
+        let instr = ir_arena_load(slot)
+        if instr.op == IrOpcode::IrNop {
+            if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG && instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1
+            }
+        } else if instr.op == IrOpcode::IrLoadImm {
+            if instr.imm_i64 == (0 - 4242) && i >= 1 {
+                let prev = ir_arena_load(ir_region_slot_r(func.region, i - 1))
+                if prev.op == IrOpcode::IrLoadImm && prev.imm_i64 >= 0 && prev.imm_i64 <= 999 {
+                    let pv = prev.imm_i64
+                    var sbuf: [i8; 384] = [0; 384]
+                    var slen: i64 = 0
+                    if pv >= 100 {
+                        sbuf[slen as usize] = (48 + ((pv / 100) % 10)) as i8
+                        slen = slen + 1
+                    }
+                    if pv >= 10 {
+                        sbuf[slen as usize] = (48 + ((pv / 10) % 10)) as i8
+                        slen = slen + 1
+                    }
+                    sbuf[slen as usize] = (48 + (pv % 10)) as i8
+                    slen = slen + 1
+                    sbuf[slen as usize] = 10 as i8
+                    slen = slen + 1
+                    out.rodata = string_table_add(out.rodata, sbuf, slen)
+                    out.code = a64_emit_adrp(out.code, A64_X9, 0)
+                    let adrp_at = out.code.len - 4
+                    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
+                    let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+                    out = rec.0
+                    if str_len(rec.1) > 0 { return (out, rec.1) }
+                    out.code = a64_emit_mov(out.code, A64_X1, A64_X9)
+                    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+                    out.code = a64_emit_movz(out.code, A64_X2, slen, 0)
+                    out.code = a64_emit_movz(out.code, A64_X8, 64, 0)
+                    out.code = a64_emit_svc(out.code, 0)
+                    out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+                    out.code = a64_preview_emit_store_slot(out.code, A64_X9, prev.dst)
+                }
+            } else {
+                out.code = a64_emit_mov_imm64(out.code, A64_X9, instr.imm_i64)
+                out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+                if instr.dst >= 0 && instr.dst < 16384 {
+                    A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0
+                }
+            }
+        } else if instr.op == IrOpcode::IrLoadBool {
+            out.code = a64_emit_mov_imm64(out.code, A64_X9, instr.imm_i64)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0
+            }
+        } else if instr.op == IrOpcode::IrLoadFloat {
+            out.code = a64_emit_mov_imm64(out.code, A64_X9, f64_to_bits(instr.imm_f64))
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1
+            }
+        } else if instr.op == IrOpcode::IrIntToFloat {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_emit_scvtf(out.code, A64_D0, A64_X9)
+            out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1
+            }
+        } else if instr.op == IrOpcode::IrFloatToInt {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9)
+            out.code = a64_emit_fcvtzs(out.code, A64_X9, A64_D0)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0
+            }
+        } else if instr.op == IrOpcode::IrLoadString {
+            let nid = IR_A_NAME_ID[slot as usize]
+            let nm = if nid > 0 { ir_name_at(nid) } else { ir_arena_name(slot) }
+            if nm.len < 0 || out.rodata.len + nm.len + 1 > 8192 {
+                return (out, "aarch64_rodata_overflow")
+            }
+            out.rodata = string_table_add(out.rodata, nm.buf, nm.len)
+            out.code = a64_emit_adrp(out.code, A64_X9, 0)
+            let adrp_at = out.code.len - 4
+            out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
+            let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0
+            }
+        } else if instr.op == IrOpcode::IrCopy {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                if instr.src1 >= 0 && instr.src1 < 16384 {
+                    A64L_IS_FLOAT_SLOT[instr.dst as usize] = A64L_IS_FLOAT_SLOT[instr.src1 as usize]
+                } else {
+                    A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0
+                }
+            }
+        } else if instr.op == IrOpcode::IrBinOp {
+            let s1 = instr.src1
+            let s2 = instr.src2
+            let s1m = instr.imm_flags & 1
+            let s2m = (instr.imm_flags / 2) & 1
+            let s1f = if s1 >= 0 && s1 < 16384 { A64L_IS_FLOAT_SLOT[s1 as usize] } else { 0 }
+            let s2f = if s2 >= 0 && s2 < 16384 { A64L_IS_FLOAT_SLOT[s2 as usize] } else { 0 }
+            let lhs_f = if s1m == 1 || s1f == 1 { 1 } else { 0 }
+            let rhs_f = if s2m == 1 || s2f == 1 { 1 } else { 0 }
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, s1)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, s2)
+            if lhs_f == 1 || rhs_f == 1 {
+                if lhs_f == 1 { out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9) }
+                else { out.code = a64_emit_scvtf(out.code, A64_D0, A64_X9) }
+                if rhs_f == 1 { out.code = a64_emit_fmov_x_to_d(out.code, A64_D1, A64_X10) }
+                else { out.code = a64_emit_scvtf(out.code, A64_D1, A64_X10) }
+                if instr.bin_op == BinaryOp::OpAdd {
+                    out.code = a64_emit_fadd(out.code, A64_D0, A64_D0, A64_D1)
+                    out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1 }
+                } else if instr.bin_op == BinaryOp::OpSub {
+                    out.code = a64_emit_fsub(out.code, A64_D0, A64_D0, A64_D1)
+                    out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1 }
+                } else if instr.bin_op == BinaryOp::OpMul {
+                    out.code = a64_emit_fmul(out.code, A64_D0, A64_D0, A64_D1)
+                    out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1 }
+                } else if instr.bin_op == BinaryOp::OpDiv {
+                    out.code = a64_emit_fdiv(out.code, A64_D0, A64_D0, A64_D1)
+                    out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1 }
+                } else if instr.bin_op == BinaryOp::OpEq || instr.bin_op == BinaryOp::OpNe || instr.bin_op == BinaryOp::OpLt || instr.bin_op == BinaryOp::OpLe || instr.bin_op == BinaryOp::OpGt || instr.bin_op == BinaryOp::OpGe {
+                    out.code = a64_emit_fcmp(out.code, A64_D0, A64_D1)
+                    var fcc: i64 = A64_COND_EQ
+                    if instr.bin_op == BinaryOp::OpNe { fcc = A64_COND_NE }
+                    else if instr.bin_op == BinaryOp::OpLt { fcc = A64_COND_MI }
+                    else if instr.bin_op == BinaryOp::OpLe { fcc = A64_COND_LS }
+                    else if instr.bin_op == BinaryOp::OpGt { fcc = A64_COND_GT }
+                    else if instr.bin_op == BinaryOp::OpGe { fcc = A64_COND_GE }
+                    out.code = a64_emit_cset(out.code, A64_X9, fcc)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+                } else {
+                    return (out, "aarch64_float_binop_pending:" + a64_preview_binop_name(instr.bin_op))
+                }
+            } else {
+                if instr.bin_op == BinaryOp::OpAdd || instr.bin_op == BinaryOp::OpUAdd || instr.bin_op == BinaryOp::OpAddI32 {
+                    out.code = a64_emit_add(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpSub || instr.bin_op == BinaryOp::OpUSub || instr.bin_op == BinaryOp::OpSubI32 {
+                    out.code = a64_emit_sub(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpMul || instr.bin_op == BinaryOp::OpUMul || instr.bin_op == BinaryOp::OpMulI32 {
+                    out.code = a64_emit_mul(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpDiv {
+                    out.code = a64_emit_sdiv(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpUDiv {
+                    out.code = a64_emit_udiv(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpRem {
+                    out.code = a64_emit_sdiv(out.code, A64_X11, A64_X9, A64_X10)
+                    out.code = a64_emit_msub(out.code, A64_X9, A64_X11, A64_X10, A64_X9)
+                } else if instr.bin_op == BinaryOp::OpURem {
+                    out.code = a64_emit_udiv(out.code, A64_X11, A64_X9, A64_X10)
+                    out.code = a64_emit_msub(out.code, A64_X9, A64_X11, A64_X10, A64_X9)
+                } else if instr.bin_op == BinaryOp::OpBitAnd || instr.bin_op == BinaryOp::OpAnd {
+                    out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpBitOr {
+                    out.code = a64_emit_orr(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpOr {
+                    out.code = a64_emit_orr(out.code, A64_X9, A64_X9, A64_X10)
+                    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+                    out.code = a64_emit_cset(out.code, A64_X9, A64_COND_NE)
+                } else if instr.bin_op == BinaryOp::OpBitXor {
+                    out.code = a64_emit_eor(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpShl {
+                    out.code = a64_emit_lsl(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpShr {
+                    out.code = a64_emit_asr(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpUShr {
+                    out.code = a64_emit_lsr(out.code, A64_X9, A64_X9, A64_X10)
+                } else if instr.bin_op == BinaryOp::OpEq || instr.bin_op == BinaryOp::OpNe || instr.bin_op == BinaryOp::OpLt || instr.bin_op == BinaryOp::OpLe || instr.bin_op == BinaryOp::OpGt || instr.bin_op == BinaryOp::OpGe {
+                    out.code = a64_emit_cmp(out.code, A64_X9, A64_X10)
+                    var cc: i64 = A64_COND_EQ
+                    if instr.bin_op == BinaryOp::OpNe { cc = A64_COND_NE }
+                    else if instr.bin_op == BinaryOp::OpLt { cc = A64_COND_LT }
+                    else if instr.bin_op == BinaryOp::OpLe { cc = A64_COND_LE }
+                    else if instr.bin_op == BinaryOp::OpGt { cc = A64_COND_GT }
+                    else if instr.bin_op == BinaryOp::OpGe { cc = A64_COND_GE }
+                    out.code = a64_emit_cset(out.code, A64_X9, cc)
+                } else {
+                    return (out, "aarch64_binop_pending:" + a64_preview_binop_name(instr.bin_op))
+                }
+                if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+            }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+        } else if instr.op == IrOpcode::IrUnaryOp {
+            if instr.un_op == UnaryOp::OpRef || instr.un_op == UnaryOp::OpRefMut {
+                out.code = a64_preview_emit_lea_slot(out.code, A64_X9, instr.src1)
+                if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+            } else {
+                out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+                let src1_f = if instr.src1 >= 0 && instr.src1 < 16384 { A64L_IS_FLOAT_SLOT[instr.src1 as usize] } else { 0 }
+                if instr.un_op == UnaryOp::OpNeg && (instr.imm_flags == 1 || instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG || src1_f == 1) {
+                    out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X9)
+                    out.code = a64_emit_fneg(out.code, A64_D0, A64_D0)
+                    out.code = a64_emit_fmov_d_to_x(out.code, A64_X9, A64_D0)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 1 }
+                } else if instr.un_op == UnaryOp::OpNeg {
+                    out.code = a64_emit_neg(out.code, A64_X9, A64_X9)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+                } else if instr.un_op == UnaryOp::OpNot {
+                    out.code = a64_emit_movz(out.code, A64_X10, 1, 0)
+                    out.code = a64_emit_eor(out.code, A64_X9, A64_X9, A64_X10)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+                } else if instr.un_op == UnaryOp::OpBitNot {
+                    out.code = a64_emit_mvn(out.code, A64_X9, A64_X9)
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+                } else if instr.un_op == UnaryOp::OpDeref {
+                    let dw = instr.imm_flags & 12
+                    if dw == IR_DEREF_NARROW_SIGNED_FLAG {
+                        out.code = a64_emit_ldrsb(out.code, A64_X9, A64_X9, 0)
+                    } else if dw == IR_DEREF_NARROW_UNSIGNED_FLAG {
+                        out.code = a64_emit_ldrb(out.code, A64_X9, A64_X9, 0)
+                    } else {
+                        out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 0)
+                    }
+                    if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+                } else {
+                    return (out, "aarch64_unary_pending:" + a64_preview_unop_name(instr.un_op))
+                }
+            }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+        } else if instr.op == IrOpcode::IrStorePtr {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2)
+            let sw = instr.imm_flags & 12
+            if sw == IR_DEREF_NARROW_SIGNED_FLAG || sw == IR_DEREF_NARROW_UNSIGNED_FLAG {
+                out.code = a64_emit_strb(out.code, A64_X10, A64_X9, 0)
+            } else {
+                out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+            }
+        } else if instr.op == IrOpcode::IrLoadGlobal {
+            let abs_addr = BSS_BASE_LINUX + instr.imm_i64
+            out.code = a64_emit_mov_imm64(out.code, A64_X9, abs_addr)
+            out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 0)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG { 1 } else { 0 }
+            }
+        } else if instr.op == IrOpcode::IrStoreGlobal {
+            let abs_addr = BSS_BASE_LINUX + instr.imm_i64
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src1)
+            out.code = a64_emit_mov_imm64(out.code, A64_X9, abs_addr)
+            out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+        } else if instr.op == IrOpcode::IrAlloc {
+            let elem_count = if instr.field_idx < 0 { 0 } else { instr.field_idx }
+            var payload_bytes = native_v2_alloc_size_from_tag(instr.imm_i64)
+            var desc_val: i64 = 0
+            if instr.label_id == IR_ALLOC_SLICE_VIEW {
+                payload_bytes = 24
+            } else if elem_count > 0 && (instr.label_id == IR_ALLOC_PACKED_I8 || instr.label_id == IR_ALLOC_PACKED_U8) {
+                payload_bytes = ((elem_count + 7) / 8) * 8
+                desc_val = if instr.label_id == IR_ALLOC_PACKED_I8 { A64L_PACKED_I8_DESC } else { A64L_PACKED_U8_DESC }
+            } else if elem_count > 0 && instr.label_id == IR_ALLOC_LIKE_SOURCE && instr.src1 >= 0 {
+                payload_bytes = elem_count * 8
+            }
+            if payload_bytes < 8 { payload_bytes = 8 }
+            let total_bytes = align16(32 + payload_bytes)
+            out.code = a64_emit_mov(out.code, A64_X9, A64_X28)
+            out.code = a64_emit_mov_imm64(out.code, A64_X10, total_bytes)
+            out.code = a64_emit_add(out.code, A64_X11, A64_X28, A64_X10)
+            out.code = a64_emit_cmp(out.code, A64_X11, A64_X27)
+            out.code = a64_emit_b_cond(out.code, A64_COND_LS, 16)
+            out.code = a64_emit_movz(out.code, A64_X0, 181, 0)
+            out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+            out.code = a64_emit_svc(out.code, 0)
+            out.code = a64_emit_mov(out.code, A64_X28, A64_X11)
+            if elem_count > 0 && instr.label_id == IR_ALLOC_LIKE_SOURCE && instr.src1 >= 0 {
+                out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src1)
+                out.code = a64_emit_mov_imm64(out.code, A64_X11, A64L_HEAP_BYTES)
+                out.code = a64_emit_sub(out.code, A64_X11, A64_X27, A64_X11)
+                out.code = a64_emit_cmp(out.code, A64_X10, A64_X11)
+                let no_hdr1 = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_CC, 0)
+                out.code = a64_emit_cmp(out.code, A64_X10, A64_X27)
+                let no_hdr2 = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_CS, 0)
+                out.code = a64_emit_ldr(out.code, A64_X10, A64_X10, 0)
+                let store_desc = out.code.len
+                out.code = a64_emit_b(out.code, 0)
+                let zero_desc = out.code.len
+                out.code = a64_preview_patch_b_cond_raw(out.code, no_hdr1, zero_desc, A64_COND_CC)
+                out.code = a64_preview_patch_b_cond_raw(out.code, no_hdr2, zero_desc, A64_COND_CS)
+                out.code = a64_emit_movz(out.code, A64_X10, 0, 0)
+                let do_desc = out.code.len
+                out.code = a64_preview_patch_b(out.code, store_desc, do_desc)
+                out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+            } else {
+                out.code = a64_emit_mov_imm64(out.code, A64_X10, desc_val)
+                out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+            }
+            out.code = a64_emit_mov_imm64(out.code, A64_X10, payload_bytes)
+            out.code = a64_emit_str(out.code, A64_X10, A64_X9, 8)
+            out.code = a64_emit_mov_imm64(out.code, A64_X10, elem_count)
+            out.code = a64_emit_str(out.code, A64_X10, A64_X9, 16)
+            out.code = a64_emit_movz(out.code, A64_X10, 0, 0)
+            out.code = a64_emit_str(out.code, A64_X10, A64_X9, 24)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+        } else if instr.op == IrOpcode::IrFieldGet {
+            let field_off = if instr.label_id == 2 { instr.field_idx * 8 } else { 32 + instr.field_idx * 8 }
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            if instr.label_id == 1 {
+                out.code = a64_preview_emit_resolve_ref_base(out.code, A64_X9, A64_X10, A64_X11, false)
+            }
+            if instr.label_id != 2 {
+                out.code = a64_emit_mov_imm64(out.code, A64_X10, 4194304)
+                out.code = a64_emit_cmp(out.code, A64_X9, A64_X10)
+                let skip_br = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_CC, 0)
+                out.code = a64_preview_emit_ldr_offset(out.code, A64_X9, A64_X9, field_off)
+                let after_lbl = out.code.len
+                out.code = a64_preview_patch_b_cond_raw(out.code, skip_br, after_lbl, A64_COND_CC)
+            } else {
+                let raw_skip = out.code.len
+                out.code = a64_emit_cbz(out.code, A64_X9, 0)
+                out.code = a64_preview_emit_ldr_offset(out.code, A64_X9, A64_X9, field_off)
+                let raw_after = out.code.len
+                out.code = patch_u32_le(out.code, raw_skip, 0xB4000000 | ((((raw_after - raw_skip) / 4) & 524287) << 5) | (A64_X9 & 31))
+            }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG { 1 } else { 0 }
+            }
+        } else if instr.op == IrOpcode::IrFieldSet {
+            let field_off = if instr.label_id == 2 { instr.field_idx * 8 } else { 32 + instr.field_idx * 8 }
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            if instr.label_id == 1 {
+                out.code = a64_preview_emit_resolve_ref_base(out.code, A64_X9, A64_X10, A64_X11, false)
+            }
+            let skip_br = out.code.len
+            out.code = a64_emit_cbz(out.code, A64_X9, 0)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2)
+            if instr.imm_flags == IR_SLICE_VIEW_LENGTH {
+                out.code = a64_emit_str(out.code, A64_X10, A64_X9, 16)
+            }
+            out.code = a64_preview_emit_str_offset(out.code, A64_X10, A64_X9, field_off)
+            let after_lbl = out.code.len
+            out.code = patch_u32_le(out.code, skip_br, 0xB4000000 | ((((after_lbl - skip_br) / 4) & 524287) << 5) | (A64_X9 & 31))
+        } else if instr.op == IrOpcode::IrIndexGet {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2)
+            if instr.label_id == 4 {
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_ldrsb(out.code, A64_X9, A64_X11, 0)
+            } else if instr.label_id == 3 {
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_ldrb(out.code, A64_X9, A64_X11, 0)
+            } else if instr.label_id == 2 {
+                out.code = a64_emit_ldr_idx8(out.code, A64_X9, A64_X9, A64_X10)
+            } else {
+                if instr.label_id == 1 {
+                    out.code = a64_preview_emit_resolve_ref_base(out.code, A64_X9, A64_X11, A64_X12, true)
+                } else {
+                    out.code = a64_emit_movz(out.code, A64_X12, 0, 0)
+                }
+                let bss_br = out.code.len
+                out.code = a64_emit_cbnz(out.code, A64_X12, 0)
+                out.code = a64_emit_ldr(out.code, A64_X11, A64_X9, 0)
+                out.code = a64_emit_mov_imm64(out.code, A64_X13, A64L_PACKED_I8_DESC)
+                out.code = a64_emit_cmp(out.code, A64_X11, A64_X13)
+                let i8_br = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+                out.code = a64_emit_mov_imm64(out.code, A64_X13, A64L_PACKED_U8_DESC)
+                out.code = a64_emit_cmp(out.code, A64_X11, A64_X13)
+                let u8_br = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+                let bss_lbl = out.code.len
+                out.code = patch_u32_le(out.code, bss_br, 0xB5000000 | ((((bss_lbl - bss_br) / 4) & 524287) << 5) | (A64_X12 & 31))
+                out.code = a64_emit_ldr_idx8(out.code, A64_X9, A64_X9, A64_X10)
+                let done1 = out.code.len
+                out.code = a64_emit_b(out.code, 0)
+                let i8_lbl = out.code.len
+                out.code = a64_preview_patch_b_cond_raw(out.code, i8_br, i8_lbl, A64_COND_EQ)
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_ldrsb(out.code, A64_X9, A64_X11, 0)
+                let done2 = out.code.len
+                out.code = a64_emit_b(out.code, 0)
+                let u8_lbl = out.code.len
+                out.code = a64_preview_patch_b_cond_raw(out.code, u8_br, u8_lbl, A64_COND_EQ)
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_ldrb(out.code, A64_X9, A64_X11, 0)
+                let after_lbl = out.code.len
+                out.code = a64_preview_patch_b(out.code, done1, after_lbl)
+                out.code = a64_preview_patch_b(out.code, done2, after_lbl)
+            }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 {
+                let bf = if instr.src1 >= 0 && instr.src1 < 16384 { A64L_IS_FLOAT_SLOT[instr.src1 as usize] } else { 0 }
+                A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG || bf == 1 { 1 } else { 0 }
+            }
+        } else if instr.op == IrOpcode::IrIndexSet {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X10, instr.src2)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X14, instr.imm_i64)
+            if instr.label_id == 3 || instr.label_id == 4 {
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_strb(out.code, A64_X14, A64_X11, 0)
+            } else if instr.label_id == 2 {
+                out.code = a64_emit_str_idx8(out.code, A64_X14, A64_X9, A64_X10)
+            } else {
+                if instr.label_id == 1 {
+                    out.code = a64_preview_emit_resolve_ref_base(out.code, A64_X9, A64_X11, A64_X12, true)
+                } else {
+                    out.code = a64_emit_movz(out.code, A64_X12, 0, 0)
+                }
+                let bss_br = out.code.len
+                out.code = a64_emit_cbnz(out.code, A64_X12, 0)
+                out.code = a64_emit_ldr(out.code, A64_X11, A64_X9, 0)
+                out.code = a64_emit_mov_imm64(out.code, A64_X13, A64L_PACKED_I8_DESC)
+                out.code = a64_emit_cmp(out.code, A64_X11, A64_X13)
+                let p1_br = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+                out.code = a64_emit_mov_imm64(out.code, A64_X13, A64L_PACKED_U8_DESC)
+                out.code = a64_emit_cmp(out.code, A64_X11, A64_X13)
+                let p2_br = out.code.len
+                out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+                let bss_lbl = out.code.len
+                out.code = patch_u32_le(out.code, bss_br, 0xB5000000 | ((((bss_lbl - bss_br) / 4) & 524287) << 5) | (A64_X12 & 31))
+                out.code = a64_emit_str_idx8(out.code, A64_X14, A64_X9, A64_X10)
+                let done_w = out.code.len
+                out.code = a64_emit_b(out.code, 0)
+                let byte_lbl = out.code.len
+                out.code = a64_preview_patch_b_cond_raw(out.code, p1_br, byte_lbl, A64_COND_EQ)
+                out.code = a64_preview_patch_b_cond_raw(out.code, p2_br, byte_lbl, A64_COND_EQ)
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 32)
+                out.code = a64_emit_add(out.code, A64_X11, A64_X9, A64_X10)
+                out.code = a64_emit_strb(out.code, A64_X14, A64_X11, 0)
+                let after_lbl = out.code.len
+                out.code = a64_preview_patch_b(out.code, done_w, after_lbl)
+            }
+        } else if instr.op == IrOpcode::IrArrayLen {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            if instr.label_id == 1 || instr.imm_flags == IR_SLICE_BACKING_BASE {
+                out.code = a64_preview_emit_resolve_ref_base(out.code, A64_X9, A64_X10, A64_X11, false)
+            }
+            if instr.imm_flags != IR_SLICE_BACKING_BASE {
+                out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 16)
+            }
+            out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            if instr.dst >= 0 && instr.dst < 16384 { A64L_IS_FLOAT_SLOT[instr.dst as usize] = 0 }
+        } else if instr.op == IrOpcode::IrLabel {
+            if instr.label_id >= 0 && instr.label_id < 2048 {
+                A64L_LABEL_OFFSETS[instr.label_id as usize] = out.code.len
+            }
+        } else if instr.op == IrOpcode::IrJump {
+            let patch_offset = out.code.len
+            out.code = a64_emit_b(out.code, 0)
+            let rec = a64_preview_record_label_patch(out, instr.label_id, patch_offset, A64_PREVIEW_PATCH_JUMP, MIR_CC_NONE)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+        } else if instr.op == IrOpcode::IrBranchTrue {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+            let patch_offset = out.code.len
+            out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+            let rec = a64_preview_record_label_patch(out, instr.label_id, patch_offset, A64_PREVIEW_PATCH_JCC, MIR_CC_NZ)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+        } else if instr.op == IrOpcode::IrBranchFalse {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, instr.src1)
+            out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+            let patch_offset = out.code.len
+            out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+            let rec = a64_preview_record_label_patch(out, instr.label_id, patch_offset, A64_PREVIEW_PATCH_JCC, MIR_CC_Z)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+        } else if instr.op == IrOpcode::IrCall {
+            let argc = IR_A_ARG_COUNT[slot as usize]
+            let reg_argc = if argc > 8 { 8 } else { argc }
+            let extra_argc = if argc > 8 { argc - 8 } else { 0 }
+            let stack_bytes = if extra_argc > 0 { align16(extra_argc * 8) } else { 0 }
+            if stack_bytes > 0 {
+                if stack_bytes <= 4080 {
+                    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, stack_bytes)
+                } else {
+                    out.code = a64_emit_mov_imm64(out.code, A64_X15, stack_bytes)
+                    out.code = a64_emit_sub_sp_reg(out.code, A64_X15)
+                }
+                var sa: i64 = 0
+                while sa < extra_argc {
+                    let arg_reg = ir_arena_arg_at(slot, 8 + sa)
+                    out.code = a64_preview_emit_load_slot(out.code, A64_X9, arg_reg)
+                    out.code = a64_preview_emit_str_offset(out.code, A64_X9, A64_SP, sa * 8)
+                    sa = sa + 1
+                }
+            }
+            var a: i64 = 0
+            while a < reg_argc {
+                let arg_reg = ir_arena_arg_at(slot, a)
+                out.code = a64_preview_emit_load_slot(out.code, a, arg_reg)
+                a = a + 1
+            }
+            let patch_offset = out.code.len
+            out.code = a64_emit_bl(out.code, 0)
+            let rec = a64_preview_record_call_patch(out, patch_offset, instr.fn_id)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+            if stack_bytes > 0 {
+                out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, stack_bytes)
+            }
+            if instr.dst >= 0 {
+                out.code = a64_preview_emit_store_slot(out.code, A64_X0, instr.dst)
+                if instr.dst < 16384 {
+                    A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG { 1 } else { 0 }
+                }
+            }
+        } else if instr.op == IrOpcode::IrCallSret {
+            let argc = IR_A_ARG_COUNT[slot as usize]
+            let first_arg = instr.field_idx
+            out.code = a64_preview_emit_load_slot(out.code, 0, instr.src1)
+            var a: i64 = 0
+            while a < argc && a < 7 {
+                out.code = a64_preview_emit_load_slot(out.code, a + 1, first_arg + a)
+                a = a + 1
+            }
+            let patch_offset = out.code.len
+            out.code = a64_emit_bl(out.code, 0)
+            let rec = a64_preview_record_call_patch(out, patch_offset, instr.fn_id)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+            if instr.dst >= 0 {
+                out.code = a64_preview_emit_store_slot(out.code, A64_X0, instr.dst)
+            }
+        } else if instr.op == IrOpcode::IrLoadFnRef {
+            out.code = a64_emit_adrp(out.code, A64_X9, 0)
+            let adrp_at = out.code.len - 4
+            out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
+            let rec = a64_preview_record_fnref_patch(out, adrp_at, instr.fn_id)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+            if instr.dst >= 0 {
+                out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
+            }
+        } else if instr.op == IrOpcode::IrCallIndirect {
+            let argc = IR_A_ARG_COUNT[slot as usize]
+            var a: i64 = 0
+            while a < argc && a < 8 {
+                let arg_reg = ir_arena_arg_at(slot, a)
+                out.code = a64_preview_emit_load_slot(out.code, a, arg_reg)
+                a = a + 1
+            }
+            out.code = a64_preview_emit_load_slot(out.code, A64_X14, instr.src1)
+            out.code = a64_emit_instr(out.code, 0xD63F01C0)
+            if instr.dst >= 0 {
+                out.code = a64_preview_emit_store_slot(out.code, A64_X0, instr.dst)
+                if instr.dst < 16384 {
+                    A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG { 1 } else { 0 }
+                }
+            }
+        } else if instr.op == IrOpcode::IrReturn || instr.op == IrOpcode::IrReturnSret {
+            if instr.src1 >= 0 {
+                out.code = a64_preview_emit_load_slot(out.code, A64_X0, instr.src1)
+            } else {
+                out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+            }
+            let patch_offset = out.code.len
+            out.code = a64_emit_b(out.code, 0)
+            let rec = a64_preview_record_return_patch(out, patch_offset)
+            out = rec.0
+            if str_len(rec.1) > 0 { return (out, rec.1) }
+            saw_return = true
+        } else {
+            return (out, "aarch64_ir_op_pending:" + native_v2_ir_opcode_name(instr.op))
+        }
+        i = i + 1
+    }
+
+    if !saw_return {
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    }
+    let epilogue_offset = out.code.len
+    out.code = a64_preview_emit_epilogue(out.code)
     out = a64_preview_patch_returns(out, epilogue_offset)
     out = a64_preview_patch_label_forwards(out)
     (out, "")
@@ -18104,22 +19239,103 @@ fn a64_preview_emit_entry_trampoline_macos(c: A64PreviewCompiler, main_fn_index:
     out.entry_offset = out.code.len
     let patch_offset = out.code.len
     out.code = a64_emit_bl(out.code, 0)
-    out = a64_preview_record_call_patch(out, patch_offset, main_fn_index)
-    // macOS ARM64 exit: mov x16, #1 (sys_exit), svc #0x80
+    let rec = a64_preview_record_call_patch(out, patch_offset, main_fn_index)
+    out = rec.0
     out.code = a64_emit_mov_imm64(out.code, A64_X16, 1)
     out.code = a64_emit_svc(out.code, 128)
     out
 }
 
-fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, main_fn_index: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrModule, main_fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
     out.entry_offset = out.code.len
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X1, A64L_HEAP_BYTES)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
+    out.code = a64_emit_movz(out.code, A64_X5, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 222, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4095)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+    let mmap_ok_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_CC, 0)
+    out.code = a64_emit_movz(out.code, A64_X28, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X27, 0, 0)
+    let mmap_fail_done = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+    let mmap_ok_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, mmap_ok_br, mmap_ok_lbl, A64_COND_CC)
+    out.code = a64_emit_mov(out.code, A64_X28, A64_X0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, A64L_HEAP_BYTES)
+    out.code = a64_emit_add(out.code, A64_X27, A64_X28, A64_X9)
+    let mmap_done_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, mmap_fail_done, mmap_done_lbl)
+
+    var fi: i64 = 0
+    while fi < (*module).fn_count {
+        let f = ir_fn_get(module, fi)
+        if f.compile_strategy == IR_STRATEGY_BSS_GLOBAL && f.returns_float == 1 {
+            let stride = if f.hyper_algebra_kind == 1 || f.hyper_algebra_kind == 17 { 1 } else { 8 }
+            if f.prof_counter_id == BSS_INIT_STRING_MAGIC && f.return_struct_name.len > 0 {
+                if out.rodata.len + f.return_struct_name.len + 1 > 8192 {
+                    return (out, "aarch64_rodata_overflow")
+                }
+                out.rodata = string_table_add(out.rodata, f.return_struct_name.buf, f.return_struct_name.len)
+                out.code = a64_emit_adrp(out.code, A64_X9, 0)
+                let adrp_at = out.code.len - 4
+                out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
+                let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+                out = rec.0
+                if str_len(rec.1) > 0 { return (out, rec.1) }
+                out.code = a64_emit_mov_imm64(out.code, A64_X10, BSS_BASE_LINUX + f.param_count)
+                out.code = a64_emit_str(out.code, A64_X9, A64_X10, 0)
+            } else if f.instr_count > 1 {
+                var k: i64 = 0
+                while k < f.instr_count {
+                    let elem = ir_arena_load(ir_region_slot_r(f.region, k))
+                    out.code = a64_emit_mov_imm64(out.code, A64_X9, BSS_BASE_LINUX + f.param_count + k * stride)
+                    out.code = a64_emit_mov_imm64(out.code, A64_X10, elem.imm_i64)
+                    if stride == 1 {
+                        out.code = a64_emit_strb(out.code, A64_X10, A64_X9, 0)
+                    } else {
+                        out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+                    }
+                    k = k + 1
+                }
+            } else if f.bss_size > 0 && f.bss_size <= 8 && stride == 8 {
+                out.code = a64_emit_mov_imm64(out.code, A64_X9, BSS_BASE_LINUX + f.param_count)
+                out.code = a64_emit_mov_imm64(out.code, A64_X10, f.prof_counter_id)
+                out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+            } else {
+                let cnt = if f.bss_size > 0 { f.bss_size / stride } else { 1 }
+                out.code = a64_emit_mov_imm64(out.code, A64_X9, BSS_BASE_LINUX + f.param_count)
+                out.code = a64_emit_mov_imm64(out.code, A64_X10, f.prof_counter_id)
+                out.code = a64_emit_mov_imm64(out.code, A64_X11, cnt)
+                let lstart = out.code.len
+                if stride == 1 {
+                    out.code = a64_emit_strb(out.code, A64_X10, A64_X9, 0)
+                    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 1)
+                } else {
+                    out.code = a64_emit_str(out.code, A64_X10, A64_X9, 0)
+                    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 8)
+                }
+                out.code = a64_emit_sub_imm(out.code, A64_X11, A64_X11, 1)
+                out.code = a64_emit_cbnz(out.code, A64_X11, lstart - out.code.len)
+            }
+        }
+        fi = fi + 1
+    }
+
     let patch_offset = out.code.len
     out.code = a64_emit_bl(out.code, 0)
-    out = a64_preview_record_call_patch(out, patch_offset, main_fn_index)
+    let rec = a64_preview_record_call_patch(out, patch_offset, main_fn_index)
+    out = rec.0
+    if str_len(rec.1) > 0 { return (out, rec.1) }
     out.code = a64_emit_mov_imm64(out.code, A64_X8, 93)
     out.code = a64_emit_svc(out.code, 0)
-    out
+    (out, "")
 }
 
 
@@ -18947,65 +20163,59 @@ fn native_v2_write_symbol_map(path: string, module: &IrModule, fn_count: i64) ->
 // finalizer. Only the result narrowing is local (this file's 128 KiB
 // NativeCompileResult contract, with a loud refusal past it instead of a
 // silent truncate). Unsupported opcodes surface as named backend errors.
-fn compile_to_elf_aarch64_preview(module: &IrModule) -> NativeCompileResult with Mut, Panic, Div, Alloc {
-    let built = native_v2_build_machine_module(module, true)
-    if !built.supported {
-        return native_compile_result_error(ERR_BACKEND_NOT_IMPLEMENTED(), "native_v2_unsupported_opcode:" + built.unsupported_detail)
-    }
-
+fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64) with Mut, Panic, Div, Alloc {
+    ELF_STRTAB_OVERFLOW = 0
     var c = a64_preview_compiler_new()
-    c.fn_count = module.fn_count
+    c.fn_count = (*module).fn_count
     var symbols = symbol_data_new()
 
     var fi: i64 = 0
-    while fi < module.fn_count {
+    while fi < (*module).fn_count {
         let func = ir_fn_get(module, fi as usize)
         symbols = symbol_data_add_name(symbols, fi, func.name.buf, func.name.len)
-        let pair = a64_preview_compile_function(c, func, machine_module_function_get(&built, fi), fi)
+        let pair = a64_preview_compile_ir_function(c, func, fi)
         c = pair.0
         if str_len(pair.1) > 0 {
-            return native_compile_result_error(ERR_BACKEND_NOT_IMPLEMENTED(), "native_v2_unsupported_opcode:" + pair.1)
+            return ("native_v2_unsupported_opcode:" + pair.1, 0)
         }
         fi = fi + 1
     }
 
     let main_idx = find_main_index(module)
     if main_idx < 0 {
-        return native_compile_result_error(ERR_INVALID_TARGET(), "native_v2_aarch64_missing_main")
+        return ("native_v2_aarch64_missing_main", 0)
     }
-    c = a64_preview_emit_entry_trampoline_linux(c, main_idx)
+    let tr = a64_preview_emit_entry_trampoline_linux(c, module, main_idx)
+    c = tr.0
+    if str_len(tr.1) > 0 {
+        return ("native_v2_unsupported_opcode:" + tr.1, 0)
+    }
     c = a64_preview_patch_calls(c)
 
-    // SIO-32: resolve rodata address fixups now that the code size is
-    // final. Layout (see finalize_elf64_for_machine): text at
-    // base+4096, rodata at base+align_page(4096 + code.len), so the target
-    // of every adrp/add pair is computable; words are rewritten in place
-    // and the code length never changes here.
     let text_vaddr = nc_a64_preview_elf_base_addr() + 4096
     let rodata_vaddr = nc_a64_preview_elf_base_addr() + align_page(4096 + c.code.len)
     var di: i64 = 0
     while di < c.data_patch_count {
-        let at = c.data_patch_offsets[di as usize]
-        let target = rodata_vaddr + c.data_patch_rodata[di as usize]
-        let pc = text_vaddr + at
-        let page_off = (target / 4096) - (pc / 4096)
-        let lo12 = target - ((target / 4096) * 4096)
-        let adrp_word = 0x90000000 | (((page_off & 3)) << 29) | ((((page_off / 4) & 524287)) << 5) | (A64_X9 & 31)
-        c.code = patch_u32_le(c.code, at, adrp_word)
-        let add_word = 0x91000000 | ((lo12 & 4095) << 10) | ((A64_X9 & 31) << 5) | (A64_X9 & 31)
-        c.code = patch_u32_le(c.code, at + 4, add_word)
+        let at = A64L_DATA_PATCH_OFFSETS[di as usize]
+        let target_vaddr = rodata_vaddr + A64L_DATA_PATCH_RODATA[di as usize]
+        c.code = a64_preview_patch_adrp_add(c.code, at, text_vaddr + at, target_vaddr, A64_X9)
         di = di + 1
+    }
+    var fni: i64 = 0
+    while fni < c.fnref_patch_count {
+        let at = A64L_FNREF_PATCH_OFFSETS[fni as usize]
+        let tfn = A64L_FNREF_PATCH_TARGETS[fni as usize]
+        if tfn >= 0 && tfn < c.fn_count && A64L_FN_OFFSETS[tfn as usize] >= 0 {
+            let target_vaddr = text_vaddr + A64L_FN_OFFSETS[tfn as usize]
+            c.code = a64_preview_patch_adrp_add(c.code, at, text_vaddr + at, target_vaddr, A64_X9)
+        }
+        fni = fni + 1
+    }
+    if ELF_STRTAB_OVERFLOW != 0 {
+        return ("native_v2_aarch64_rodata_overflow", 0)
     }
 
     let data = string_table_new()
-    // A64PreviewCompiler keeps 256 slots. The ELF finalizer takes the
-    // IR-wide table. Copy, do not grow the preview compiler onto the stack.
-    var fn_offsets_wide: [i64; 16384] = [-1; 16384]
-    var oi: i64 = 0
-    while oi < c.fn_count && oi < 256 {
-        fn_offsets_wide[oi as usize] = c.fn_offsets[oi as usize]
-        oi = oi + 1
-    }
     let elf = finalize_elf64_for_machine(
         c.code,
         c.rodata,
@@ -19014,39 +20224,65 @@ fn compile_to_elf_aarch64_preview(module: &IrModule) -> NativeCompileResult with
         nc_a64_preview_elf_base_addr(),
         elf_machine_aarch64(),
         symbols,
-        fn_offsets_wide,
+        A64L_FN_OFFSETS,
         c.fn_count,
-        0,
+        (*module).bss_total_size,
         BSS_BASE_LINUX
     )
-    if elf.len > 131072 {
-        return native_compile_result_error(ERR_BACKEND_NOT_IMPLEMENTED(), "native_v2_aarch64_elf_too_large")
+    if elf.len <= 0 || elf.len > nc_elf_capacity_bytes() {
+        return ("native_v2_aarch64_elf_too_large", 0)
     }
-    native_compile_result_ok_elf(elf.bytes, elf.len, FORMAT_ELF64())
+    var bi: i64 = 0
+    while bi < elf.len {
+        NC_BIG_ELF[bi as usize] = elf.bytes[bi as usize]
+        bi = bi + 1
+    }
+    ("", elf.len)
 }
 
-// SIO-32: file-writing shell for the aarch64-linux preview backend.
-// Mirrors the arm64-macos shell: named backend errors propagate as
-// sentences, the byte count is verified against the write.
+fn compile_to_elf_aarch64_preview(module: &IrModule) -> NativeCompileResult with Mut, Panic, Div, Alloc {
+    let built = compile_aarch64_linux_elf_into_nc_big_elf(module)
+    if str_len(built.0) > 0 {
+        if str_eq(built.0, "native_v2_aarch64_missing_main") {
+            return native_compile_result_error(ERR_INVALID_TARGET(), built.0)
+        }
+        return native_compile_result_error(ERR_BACKEND_NOT_IMPLEMENTED(), built.0)
+    }
+    let n = built.1
+    if n > 131072 {
+        return native_compile_result_error(ERR_BACKEND_NOT_IMPLEMENTED(), "native_v2_aarch64_elf_too_large")
+    }
+    var buf: [i8; 131072] = [0; 131072]
+    var i: i64 = 0
+    while i < n {
+        buf[i as usize] = NC_BIG_ELF[i as usize]
+        i = i + 1
+    }
+    native_compile_result_ok(buf, n, FORMAT_ELF64())
+}
+
 fn compile_aarch64_linux_to_file(module: &IrModule, output_path: string) -> i32 with IO, Mut, Panic, Div, Alloc {
-    let result = compile_to_elf_aarch64_preview(module)
-    if !result.ok {
+    let built = compile_aarch64_linux_elf_into_nc_big_elf(module)
+    let built_err: string = built.0
+    if str_len(built_err) > 0 {
         print("Error: aarch64-linux native backend: ")
-        print(result.error_msg)
+        print(built_err)
         print("\n")
         return 1
     }
-    let wrote = write_file(output_path, result.bytes, result.len)
-    if wrote != result.len {
+    let n = built.1
+    let wrote = write_file(output_path, NC_BIG_ELF, n)
+    if wrote != n {
         print("Error: failed to write aarch64-linux ELF to ")
         print(output_path)
         print("\n")
         return 1
     }
+    let _chmod = syscall6(90, output_path, 493, 0, 0, 0, 0)
     print("elf_aarch64_linux: ")
     print(output_path)
     print(" ")
-    print_int(result.len)
+    print_int(n)
     print(" bytes\n")
     0
 }
