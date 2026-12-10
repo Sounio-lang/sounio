@@ -23,9 +23,9 @@ export const ENGLISH_SEARCH = {
       'Language guides for Sounio: units of measure, the effect system, refinement types, uncertainty propagation, and the self-hosted compiler.',
   },
   '/learn/getting-started/': {
-    title: 'Sounio getting started: Linux prebuilt or macOS build',
+    title: 'Sounio getting started: install and write your first program',
     description:
-      'Open the Sounio demo Codespace, or clone and run hello.sio. Linux x86-64 uses the committed prebuilt; macOS ARM64 builds from source.',
+      'Clone, check, and run examples/hello.sio. Linux x86-64 uses the committed prebuilt. Units and uncertainty are checked in the type system.',
   },
   '/learn/epistemic/': {
     title: 'Uncertainty propagation types in the Sounio language',
