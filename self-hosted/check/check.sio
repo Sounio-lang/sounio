@@ -15380,6 +15380,87 @@ fn checker_knight_const_f64(opt: Option<Box<Expr> >) -> (bool, f64) with Mut, Pa
     }
 }
 
+// ADR-032 Amendment A1.4: every Knightian source declares its identity.
+// Classifies the labelled fourth argument of `knight(name, lo, hi, identity: ..)`.
+//   kind 0: no usable `identity:` argument            -> E335
+//   kind 1: `identity: quantity`                      -> one source shared by name
+//   kind 2: `identity: occurrence(author("label"))`   -> one distinct source per occurrence
+//   kind 3: `occurrence(<anything else>)`             -> E337 (no ObsKey exists yet)
+fn checker_knight_arg4_label(args: Option<Box<ExprList> >) -> Name with Mut, Panic, Div, Alloc {
+    let t1 = expr_list_tail(args)
+    let t2 = expr_list_tail(t1)
+    let t3 = expr_list_tail(t2)
+    match t3 {
+        Some(n) => (*n).label
+        None => empty_name()
+    }
+}
+
+fn checker_knight_identity(args: Option<Box<ExprList> >) -> (i64, Name) with Mut, Panic, Div, Alloc {
+    let t1 = expr_list_tail(args)
+    let t2 = expr_list_tail(t1)
+    let t3 = expr_list_tail(t2)
+    let arg4 = expr_list_head(t3)
+    match arg4 {
+        None => (0, empty_name())
+        Some(x) => {
+            if !name_eq_lit(checker_knight_arg4_label(args), "identity") {
+                return (0, empty_name())
+            }
+            if (*x).kind == ExprKind::ExprIdent {
+                if name_eq_lit((*x).name, "quantity") { return (1, empty_name()) }
+                if name_eq_lit((*x).name, "occurrence") { return (3, empty_name()) }
+                return (0, empty_name())
+            }
+            if (*x).kind == ExprKind::ExprCall {
+                match (*x).left {
+                    Some(callee) => {
+                        if (*callee).kind == ExprKind::ExprIdent && name_eq_lit((*callee).name, "occurrence") {
+                            if expr_list_handle_count(expr_list_handle((*x).args)) != 1 {
+                                return (3, empty_name())
+                            }
+                            let inner = expr_list_head((*x).args)
+                            match inner {
+                                Some(k) => {
+                                    if (*k).kind == ExprKind::ExprCall {
+                                        match (*k).left {
+                                            Some(kc) => {
+                                                if (*kc).kind == ExprKind::ExprIdent && name_eq_lit((*kc).name, "author")
+                                                    && expr_list_handle_count(expr_list_handle((*k).args)) == 1 {
+                                                    let lit = expr_list_head((*k).args)
+                                                    match lit {
+                                                        Some(sl) => {
+                                                            if (*sl).kind == ExprKind::ExprStringLit {
+                                                                let lbl = ast_string_lit_payload((*sl).name)
+                                                                if lbl.len > 0 { return (2, lbl) }
+                                                            }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                            return (3, empty_name())
+                        }
+                    }
+                    None => {}
+                }
+            }
+            (0, empty_name())
+        }
+    }
+}
+
+// Call-site key of an occurrence source. Never 0 (0 is the quantity slot).
+fn checker_knight_site_key(sp: Span) -> i64 {
+    ((sp.file_id as i64) + 1) * 1099511627776 + sp.start + 1
+}
+
 fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // knight("name", lo, hi) -> Knowledge<f64> carrying a named Knightian source.
     let argc = expr_list_handle_count(expr_list_handle(e.args))
@@ -15389,9 +15470,23 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let _name_ty = checker_check_opt_expr_inplace(c, first_arg)
     let lo_ty = checker_check_opt_expr_inplace(c, second_arg)
     let hi_ty = checker_check_opt_expr_inplace(c, third_arg)
-    if argc != 3 {
+    if argc != 3 && argc != 4 {
         checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         return ty_error()
+    }
+    // ADR-032 A1.4: identity is mandatory. Report and keep checking, so a program
+    // that is also wrong in another way (E314) is told both.
+    let k_ident = checker_knight_identity(e.args)
+    var k_site: i64 = 0
+    if k_ident.0 == 0 {
+        checker_report_error_at_inplace(c, e.span, 335, 0, 0, 0)
+        print("   = note: knight() requires `identity: quantity` or `identity: occurrence(author(\"label\"))`\n")
+    } else if k_ident.0 == 3 {
+        checker_report_error_at_inplace(c, e.span, 337, 0, 0, 0)
+        print("   = note: occurrence() takes author(\"label\"); an ObsKey from a dataset row.key does not exist yet (ADR-036 S2)\n")
+    }
+    if k_ident.0 == 2 || k_ident.0 == 3 {
+        k_site = checker_knight_site_key(e.span)
     }
     if !is_error_or_unknown(lo_ty) && !is_numeric_type(lo_ty) {
         checker_report_mismatch_inplace(c, e.span, 9, ty_f64(), lo_ty)
@@ -15439,7 +15534,7 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
         result.knight_set_id = ns_unknown()
         return result
     }
-    let reg = knight_source_register((*c).knight_sources, src_name, lo_c.1, hi_c.1, true)
+    let reg = knight_source_register_site((*c).knight_sources, src_name, lo_c.1, hi_c.1, true, k_site)
     let src_id = reg.0
     let status = reg.1
     if status == 1 {
@@ -15875,7 +15970,11 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
             }
             let lo_c = checker_knight_const_f64(a1)
             let hi_c = checker_knight_const_f64(a2)
-            if has_nm && lo_c.0 && hi_c.0 && ((lo_c.1 - lo_c.1) == 0.0) && ((hi_c.1 - hi_c.1) == 0.0) && lo_c.1 <= hi_c.1 {
+            // Only a declared `quantity` is a named global source (A1.4). An occurrence
+            // is a fresh unknown per evaluation: the summary fails closed (unknown set)
+            // and an undeclared identity is refused by the main check.
+            let s_ident = checker_knight_identity(e.args)
+            if s_ident.0 == 1 && has_nm && lo_c.0 && hi_c.0 && ((lo_c.1 - lo_c.1) == 0.0) && ((hi_c.1 - hi_c.1) == 0.0) && lo_c.1 <= hi_c.1 {
                 let reg = knight_source_register((*c).knight_sources, snm, lo_c.1, hi_c.1, true)
                 if reg.1 == 0 && reg.0 >= 0 {
                     let kh = ns_singleton((*c).knight_ns_table, reg.0)
@@ -26479,6 +26578,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 330 { print("a generic instance has no injective name: the name would pass 380 bytes, or a type argument has a form with no instance spelling; a truncated or shared name would let two instances share one type") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
+    else if code == 335 { print("a Knightian source declares no identity: knight() needs `identity: quantity` (one unknown shared by name) or `identity: occurrence(author(\"label\"))` (one unknown per observation)") }
+    else if code == 337 { print("occurrence() takes an author(\"label\") key: a literal, a variable or any other expression is not an observation key (the reader's ObsKey from row.key does not exist yet)") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 325 { print("unknown unit in f64<UnitExpr> annotation or numeric literal suffix: the name is not a builtin or declared unit") }
     else if code == 326 { print("duplicate parameter name") }
@@ -38833,9 +38934,20 @@ impl Checker {
         c = p1.0
         let p2 = c.check_opt_expr(third_arg)
         c = p2.0
-        if argc != 3 {
+        if argc != 3 && argc != 4 {
             c = c.report_error_at(e.span, 10, 0, 0, 0)
             return (c, ty_error())
+        }
+        // ADR-032 A1.4: identity is mandatory (see the *mut twin).
+        let k_ident = checker_knight_identity(e.args)
+        var k_site: i64 = 0
+        if k_ident.0 == 0 {
+            c = c.report_error_at(e.span, 335, 0, 0, 0)
+        } else if k_ident.0 == 3 {
+            c = c.report_error_at(e.span, 337, 0, 0, 0)
+        }
+        if k_ident.0 == 2 || k_ident.0 == 3 {
+            k_site = checker_knight_site_key(e.span)
         }
         var has_name = false
         var src_name = empty_name()
@@ -38868,7 +38980,7 @@ impl Checker {
             result.knight_set_id = ns_unknown()
             return (c, result)
         }
-        let reg = knight_source_register(c.knight_sources, src_name, lo_c.1, hi_c.1, true)
+        let reg = knight_source_register_site(c.knight_sources, src_name, lo_c.1, hi_c.1, true, k_site)
         if reg.1 == 1 {
             c = c.report_error_at(e.span, 314, 0, 0, 0)
         } else if reg.1 == 2 {
