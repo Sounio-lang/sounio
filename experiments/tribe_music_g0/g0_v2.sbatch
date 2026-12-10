@@ -54,7 +54,16 @@ cd "$D" || die cd-source
 bash scripts/lib/materialize_madaros_prebuilt.sh > "$WORK/materialize.log" 2>&1 || die materialize
 export SOUNIO_STDLIB_PATH="$D/stdlib"
 ./bin/souc compile experiments/tribe_music_g0/g0_sim.sio -o "$WORK/g0_sim_sio" > "$WORK/build-sio.log" 2>&1 || die build-sio
-if command -v g++ >/dev/null 2>&1; then CXX=(g++); elif command -v clang++ >/dev/null 2>&1; then CXX=(clang++); else die no-cxx; fi
+if command -v g++ >/dev/null 2>&1; then
+  CXX=(g++)
+elif command -v clang++ >/dev/null 2>&1; then
+  CXX=(clang++)
+elif [[ -x /orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig ]]; then
+  export ZIG_GLOBAL_CACHE_DIR="$WORK/zig-cache" ZIG_LOCAL_CACHE_DIR="$WORK/zig-local-cache"
+  CXX=(/orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig c++)
+else
+  die no-cxx
+fi
 "${CXX[@]}" -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror experiments/tribe_music_g0/g0_sim.cpp -o "$WORK/g0_sim_cpp" > "$WORK/build-cpp.log" 2>&1 || die build-cpp
 
 run_range() {
