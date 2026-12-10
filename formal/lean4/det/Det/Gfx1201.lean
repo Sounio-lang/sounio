@@ -123,15 +123,15 @@ def Vop1Op.ofCode (n : Nat) : Option Vop1Op :=
 
 /-- VOP2 opcodes (Table 87). -/
 inductive Vop2Op where
-  | cndmaskB32 | addF32 | subF32 | mulF32 | lshlrevB32 | andB32 | xorB32 | addNcU32 | fmacF32
+  | cndmaskB32 | addF32 | subF32 | mulF32 | lshlrevB32 | ashrrevI32 | andB32 | xorB32 | addNcU32 | fmacF32
   deriving Repr, DecidableEq
 
 def Vop2Op.code : Vop2Op → Nat
   | .cndmaskB32 => 1 | .addF32 => 3 | .subF32 => 4 | .mulF32 => 8 | .lshlrevB32 => 24
-  | .andB32 => 27 | .xorB32 => 29 | .addNcU32 => 37 | .fmacF32 => 43
+  | .ashrrevI32 => 26 | .andB32 => 27 | .xorB32 => 29 | .addNcU32 => 37 | .fmacF32 => 43
 
 def Vop2Op.ofCode (n : Nat) : Option Vop2Op :=
-  [Vop2Op.cndmaskB32, .addF32, .subF32, .mulF32, .lshlrevB32, .andB32, .xorB32, .addNcU32,
+  [Vop2Op.cndmaskB32, .addF32, .subF32, .mulF32, .lshlrevB32, .ashrrevI32, .andB32, .xorB32, .addNcU32,
     .fmacF32].find? (fun o => o.code == n)
 
 /-- VOPC opcodes (Table 92). -/
@@ -833,6 +833,11 @@ theorem decode_encode (i : Instr) (hi : i.WF) (rest : List UInt32) :
   | vglobal op vdst vaddr vsrc saddr sve scope th ioffset =>
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := hi
     exact rt_global op vdst vaddr vsrc saddr sve scope th ioffset h1 h2 h3 h4 (by omega) h6 h7 h8 rest
+
+theorem ashrrev_i32_decode_encode (rest : List UInt32) :
+    decode (encode (.vop2 .ashrrevI32 0 257 2 0) ++ rest) =
+      some (.vop2 .ashrrevI32 0 257 2 0, rest) :=
+  decode_encode _ (by decide) rest
 
 /-- Encoding is injective on well-formed instructions (a corollary of the round trip). -/
 theorem encode_injective (i j : Instr) (hi : i.WF) (hj : j.WF) (h : encode i = encode j) :

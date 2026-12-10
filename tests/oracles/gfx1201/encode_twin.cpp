@@ -53,7 +53,7 @@ const std::map<std::string, u64> kVop1 = {{"movB32", 1}, {"cvtF32U32", 6}, {"rcp
     {"rsqF32", 46}, {"sqrtF32", 51}};
 const std::map<std::string, u64> kVop2 = {{"cndmaskB32", 1}, {"addF32", 3}, {"subF32", 4},
     {"mulF32", 8}, {"lshlrevB32", 24}, {"andB32", 27}, {"xorB32", 29}, {"addNcU32", 37},
-    {"fmacF32", 43}};
+    {"ashrrevI32", 26}, {"fmacF32", 43}};
 const std::map<std::string, u64> kVopc = {{"cmpGtF32", 20}, {"cmpGtU32", 76},
     {"cmpClassF32", 126}, {"cmpxGtU32", 204}};
 const std::map<std::string, u64> kVop3 = {{"cmpGtF32", 20}, {"cmpGtU32", 76},
