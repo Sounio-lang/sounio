@@ -9,7 +9,7 @@ use io::env::{read_env}
 use ssm::natr_sedenion::{sedenion_basis_associator, sedenion_probe_leakage_residual, natr_signed_masks_valid, natr_orthogonal_masks_valid}
 use algebra::sedenion_adaptation::{
     sedenion_annihilation_residual, sedenion_signed_masks_valid, sedenion_recurrence_bad_output,
-    sedenion_so4_plan_status,
+    sedenion_so4_plan_status, sedenion_so4_macro_ergodic_det_i64,
 }
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
@@ -17729,6 +17729,68 @@ fn checker_check_sedenion_recurrence_inplace(c: *mut Checker, e: Expr, sig: FnSi
         checker_report_error_at_inplace(c, e.span, 342, residual.0, residual.1, 0)
     }
 }
+
+// Verify 2-phase ergodic SO(4) macro-schedules:
+//   - E343: literal valid kernel-plane & angle triple encoding
+//   - E344: channel mix into base readout if any axis is outside ker((e3+e10) * -)
+//   - E349: non-ergodic macro-operator (det_scaled <= 0 => +1 stationary drift mode)
+fn checker_check_sedenion_ergodic_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    let is_ergodic = name_eq_lit(sig.name, "sedenion_so4_ergodic_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_before_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_before_inverse_i64")
+    if !is_ergodic { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    // Skip (h, step, drive, eta) -> 4 dynamic args
+    var masks: [i64; 6] = [0; 6]
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    var i: i64 = 0
+    while i < 6 {
+        match cursor {
+            None => { return } // Ordinary argument checker reports arity.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+                    return
+                }
+                masks[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let even_status = sedenion_so4_plan_status(masks[0], masks[1], masks[2])
+    if even_status >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, even_status, 0, 0)
+        return
+    }
+    if even_status != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+
+    let odd_status = sedenion_so4_plan_status(masks[3], masks[4], masks[5])
+    if odd_status >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, odd_status, 0, 0)
+        return
+    }
+    if odd_status != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+
+    let erg_det = sedenion_so4_macro_ergodic_det_i64(
+        masks[0], masks[1], masks[2],
+        masks[3], masks[4], masks[5],
+    )
+    if erg_det <= 0 {
+        checker_report_error_at_inplace(c, e.span, 349, 0, 0, 0)
+    }
+}
 fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c, direct_sig_id) {
         checker_report_private_fn_inplace(c, e.span, direct_sig_id)
@@ -17772,6 +17834,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     checker_check_natr_sedenion_inplace(c, e, direct_sig)
     checker_check_sedenion_adaptation_inplace(c, e, direct_sig)
     checker_check_sedenion_recurrence_inplace(c, e, direct_sig)
+    checker_check_sedenion_ergodic_inplace(c, e, direct_sig)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
     if refused_unimplemented {
         ns_call_args_pop()
@@ -26782,6 +26845,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 342 { print("sedenion recurrence adaptation leaks into base readout") }
     else if code == 343 { print("sedenion SO(4) recurrence requires two disjoint literal kernel planes and supported literal angles") }
     else if code == 344 { print("sedenion SO(4) rotation mixes channels in the base readout") }
+    else if code == 349 { print("non-ergodic SO(4) macro-schedule leaves stationary drift subspace") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }

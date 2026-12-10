@@ -348,3 +348,157 @@ fn sedenion_so4_apply_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, pl
     }
     true
 }
+
+struct SedenionSO4Csd {
+    c: i64,
+    s: i64,
+    d: i64,
+}
+
+fn sedenion_so4_angle_csd(angle: i64) -> SedenionSO4Csd {
+    if angle == 0 { SedenionSO4Csd { c: 0, s: 1, d: 1 } }
+    else if angle == 1 { SedenionSO4Csd { c: 3, s: 4, d: 5 } }
+    else { SedenionSO4Csd { c: 5, s: 12, d: 13 } }
+}
+
+// Left-multiply a 4x4 row-major integer matrix `mat` by M(plane, angle),
+// where M scales unaffected rows by `d` and rotates (first, second) by (c, s).
+fn sedenion_so4_mul_left_plane(mat: &![i64; 16], plane: i64, angle: i64) -> i64 with Mut, Div, Panic {
+    let i = plane / 8
+    let j = plane % 8
+    let csd = sedenion_so4_angle_csd(angle)
+    let c = csd.c
+    let s = csd.s
+    let d = csd.d
+    var row: i64 = 0
+    while row < 4 {
+        if row != i && row != j {
+            var col: i64 = 0
+            while col < 4 {
+                let idx = (row * 4 + col) as usize
+                (*mat)[idx] = (*mat)[idx] * d
+                col = col + 1
+            }
+        }
+        row = row + 1
+    }
+    var col: i64 = 0
+    while col < 4 {
+        let ri = (*mat)[(i * 4 + col) as usize]
+        let rj = (*mat)[(j * 4 + col) as usize]
+        (*mat)[(i * 4 + col) as usize] = c * ri - s * rj
+        (*mat)[(j * 4 + col) as usize] = s * ri + c * rj
+        col = col + 1
+    }
+    d
+}
+
+// Exact integer Cayley-Hamilton SO(4) ergodicity determinant invariant:
+//   det_scaled = D^2 * det(I - P)
+//              = 2*D^2 - 2*D*tr(P_int) + (tr(P_int)^2 - tr(P_int^2)) / 2
+// for the 2-phase macro-operator P = (O1 * O0 * E1 * E0) / D.
+// Returns -1 if either phase fails sedenion_so4_plan_status; otherwise returns
+// det_scaled >= 0, which is strictly positive iff P has no +1 stationary mode.
+pub fn sedenion_so4_macro_ergodic_det_i64(
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> i64 with Mut, Div, Panic {
+    if sedenion_so4_plan_status(even_p0, even_p1, even_angles) != 0 - 1 { return 0 - 1 }
+    if sedenion_so4_plan_status(odd_p0, odd_p1, odd_angles) != 0 - 1 { return 0 - 1 }
+
+    var mat: [i64; 16] = [
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    ]
+    let d0 = sedenion_so4_mul_left_plane(&!mat, even_p0, even_angles % 3)
+    let d1 = sedenion_so4_mul_left_plane(&!mat, even_p1, even_angles / 3)
+    let d2 = sedenion_so4_mul_left_plane(&!mat, odd_p0, odd_angles % 3)
+    let d3 = sedenion_so4_mul_left_plane(&!mat, odd_p1, odd_angles / 3)
+    let scale = d0 * d1 * d2 * d3
+
+    let tr_p = mat[0] + mat[5] + mat[10] + mat[15]
+    var tr_p2: i64 = 0
+    var i: i64 = 0
+    while i < 4 {
+        var k: i64 = 0
+        while k < 4 {
+            tr_p2 = tr_p2 + mat[(i * 4 + k) as usize] * mat[(k * 4 + i) as usize]
+            k = k + 1
+        }
+        i = i + 1
+    }
+    2 * scale * scale - 2 * scale * tr_p + (tr_p * tr_p - tr_p2) / 2
+}
+
+fn sedenion_so4_ergodic_apply_i64(
+    h: &!SedenionAdaptationState,
+    step: i64,
+    drive: i64,
+    eta: i64,
+    even_p0: i64,
+    even_p1: i64,
+    even_angles: i64,
+    odd_p0: i64,
+    odd_p1: i64,
+    odd_angles: i64,
+    mode: i64,
+) -> bool with Mut, Div, Panic {
+    if sedenion_so4_macro_ergodic_det_i64(even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles) <= 0 {
+        return false
+    }
+    if (step & 1) == 0 {
+        sedenion_so4_apply_i64(h, drive, eta, even_p0, even_p1, even_angles, mode)
+    } else {
+        sedenion_so4_apply_i64(h, drive, eta, odd_p0, odd_p1, odd_angles, mode)
+    }
+}
+
+pub fn sedenion_so4_ergodic_lift_step_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 1)
+}
+
+pub fn sedenion_so4_ergodic_lift_inverse_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 2)
+}
+
+pub fn sedenion_so4_ergodic_cross_lift_step_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 3)
+}
+
+pub fn sedenion_so4_ergodic_cross_lift_inverse_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 4)
+}
+
+pub fn sedenion_so4_ergodic_cross_before_step_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 5)
+}
+
+pub fn sedenion_so4_ergodic_cross_before_inverse_i64(
+    h: &!SedenionAdaptationState, step: i64, drive: i64, eta: i64,
+    even_p0: i64, even_p1: i64, even_angles: i64,
+    odd_p0: i64, odd_p1: i64, odd_angles: i64,
+) -> bool with Mut, Div, Panic {
+    sedenion_so4_ergodic_apply_i64(h, step, drive, eta, even_p0, even_p1, even_angles, odd_p0, odd_p1, odd_angles, 6)
+}
