@@ -10,11 +10,13 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,6 +37,8 @@ constexpr std::uint64_t kBlockSize = 1ull << 16;
 struct Eval {
     std::uint32_t bits;
     bool flushed_subnormal;
+    bool preflush_subnormal = false;
+    bool main_path = false;
 };
 
 std::uint32_t bits_from_float(float x) {
@@ -63,6 +67,13 @@ Eval normalize_result(std::uint32_t x) {
     return {x, false};
 }
 
+std::uint32_t raw_mul_bits(std::uint32_t a, std::uint32_t b) {
+    const volatile float fa = float_from_bits(daz_bits(a));
+    const volatile float fb = float_from_bits(daz_bits(b));
+    const float r = fa * fb;
+    return bits_from_float(r);
+}
+
 Eval det_fma(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
     const float fa = float_from_bits(daz_bits(a));
     const float fb = float_from_bits(daz_bits(b));
@@ -79,10 +90,7 @@ Eval det_sub(std::uint32_t a, std::uint32_t b) {
 }
 
 Eval det_mul(std::uint32_t a, std::uint32_t b) {
-    const volatile float fa = float_from_bits(daz_bits(a));
-    const volatile float fb = float_from_bits(daz_bits(b));
-    const float r = fa * fb;
-    return normalize_result(bits_from_float(r));
+    return normalize_result(raw_mul_bits(a, b));
 }
 
 std::int64_t arithmetic_shift_right1(std::int64_t k) {
@@ -120,12 +128,18 @@ std::uint32_t exp_formula(std::uint32_t x, bool canonical_nan) {
     return det_mul(scaled, s2).bits;
 }
 
+bool is_main_path(std::uint32_t x) {
+    if (is_nan_bits(x)) return false;
+    const float fx = float_from_bits(daz_bits(x));
+    return !(fx <= float_from_bits(kLo)) && !(fx >= float_from_bits(kHi));
+}
+
 Eval exp_eval(std::uint32_t x) {
-    if (is_nan_bits(x)) return {kCanonNaN, false};
+    if (is_nan_bits(x)) return {kCanonNaN, false, false, false};
 
     const float fx = float_from_bits(daz_bits(x));
-    if (fx <= float_from_bits(kLo)) return {0x00000000u, false};
-    if (fx >= float_from_bits(kHi)) return {0x7f800000u, false};
+    if (fx <= float_from_bits(kLo)) return {0x00000000u, false, false, false};
+    if (fx >= float_from_bits(kHi)) return {0x7f800000u, false, false, false};
 
     const std::uint32_t t = det_fma(x, 0x3fb8aa3bu, kBias).bits;
     const std::int64_t k = static_cast<std::int64_t>(t) - 0x4b400000ll;
@@ -142,7 +156,9 @@ Eval exp_eval(std::uint32_t x) {
     const std::uint32_t s1 = scale_bits(k1);
     const std::uint32_t s2 = scale_bits(k2);
     const Eval scaled = det_mul(p, s1);
-    return det_mul(scaled.bits, s2);
+    const std::uint32_t preflush = raw_mul_bits(scaled.bits, s2);
+    const Eval final = normalize_result(preflush);
+    return {final.bits, final.flushed_subnormal, is_subnormal_bits(preflush), true};
 }
 
 std::string hex8(std::uint32_t x) {
@@ -184,6 +200,11 @@ struct Counts {
     std::uint64_t flushed_subnormals = 0;
     std::uint64_t raw_msl_diff = 0;
     std::uint64_t raw_msl_nan_inputs = 0;
+    std::uint64_t preflush_subnormals = 0;
+    std::uint64_t negative_outputs = 0;
+    std::uint64_t main_path_inputs = 0;
+    std::uint64_t preflush_min_x = kTotal;
+    std::uint64_t preflush_max_x = 0;
 
     Counts& operator+=(const Counts& other) {
         nan_outputs += other.nan_outputs;
@@ -192,6 +213,11 @@ struct Counts {
         flushed_subnormals += other.flushed_subnormals;
         raw_msl_diff += other.raw_msl_diff;
         raw_msl_nan_inputs += other.raw_msl_nan_inputs;
+        preflush_subnormals += other.preflush_subnormals;
+        negative_outputs += other.negative_outputs;
+        main_path_inputs += other.main_path_inputs;
+        preflush_min_x = std::min(preflush_min_x, other.preflush_min_x);
+        preflush_max_x = std::max(preflush_max_x, other.preflush_max_x);
         return *this;
     }
 };
@@ -316,7 +342,7 @@ struct BlockResult {
     Counts counts;
 };
 
-void run_exhaustive(unsigned requested_threads) {
+void run_exhaustive(unsigned requested_threads, const std::string& output_path) {
     const unsigned hardware = std::thread::hardware_concurrency();
     const unsigned threads = requested_threads == 0 ? (hardware == 0 ? 1 : hardware) : requested_threads;
     const std::uint64_t block_count = (kTotal + kBlockSize - 1) / kBlockSize;
@@ -347,6 +373,15 @@ void run_exhaustive(unsigned requested_threads) {
                 result->counts.flushed_subnormals += det.flushed_subnormal ? 1 : 0;
                 result->counts.raw_msl_diff += det.bits != raw ? 1 : 0;
                 result->counts.raw_msl_nan_inputs += is_nan_bits(x) ? 1 : 0;
+                result->counts.preflush_subnormals += det.preflush_subnormal ? 1 : 0;
+                result->counts.negative_outputs += (det.bits & 0x80000000u) != 0 ? 1 : 0;
+                result->counts.main_path_inputs += det.main_path ? 1 : 0;
+                if (det.preflush_subnormal) {
+                    result->counts.preflush_min_x = std::min(result->counts.preflush_min_x,
+                                                              static_cast<std::uint64_t>(x));
+                    result->counts.preflush_max_x = std::max(result->counts.preflush_max_x,
+                                                              static_cast<std::uint64_t>(x));
+                }
             }
             std::unique_lock lock(mutex);
             producer_cv.wait(lock, [&] { return ready_count < max_ready; });
@@ -361,8 +396,14 @@ void run_exhaustive(unsigned requested_threads) {
     workers.reserve(threads);
     for (unsigned i = 0; i < threads; ++i) workers.emplace_back(worker);
 
+    std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+    if (!output) throw std::runtime_error("cannot open output stream: " + output_path);
     Sha256 sha;
     Counts total;
+    std::uint64_t monotonic_decreases = 0;
+    std::uint32_t previous = 0;
+    bool have_previous = false;
+    std::uint64_t input_index = 0;
     for (std::uint64_t block = 0; block < block_count; ++block) {
         std::unique_lock lock(mutex);
         consumer_cv.wait(lock, [&] { return ready[block] != nullptr; });
@@ -378,8 +419,25 @@ void run_exhaustive(unsigned requested_threads) {
                 static_cast<std::uint8_t>(word >> 16),
                 static_cast<std::uint8_t>(word >> 24)};
             sha.update(bytes, sizeof(bytes));
+            output.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+            if (!output) throw std::runtime_error("write failed for output stream");
+            if (have_previous) {
+                const auto x = static_cast<std::uint32_t>(input_index);
+                if (x < 0x80000000u && x != 0u && is_main_path(x - 1u) && is_main_path(x) &&
+                    word < previous) {
+                    ++monotonic_decreases;
+                }
+                if (x > 0x80000000u && is_main_path(x - 1u) && is_main_path(x) &&
+                    previous < word) {
+                    ++monotonic_decreases;
+                }
+            }
+            previous = word;
+            have_previous = true;
+            ++input_index;
         }
     }
+    output.close();
     for (auto& worker_thread : workers) worker_thread.join();
 
     std::cout << "DET_EXP_TWIN_RECEIPT\n"
@@ -391,10 +449,120 @@ void run_exhaustive(unsigned requested_threads) {
               << "positive_infinity=" << total.positive_infinity << "\n"
               << "zeros=" << total.zeros << "\n"
               << "flushed_subnormals=" << total.flushed_subnormals << "\n"
+              << "preflush_subnormals=" << total.preflush_subnormals << "\n"
+              << "preflush_subnormal_x_range=";
+    if (total.preflush_subnormals == 0) {
+        std::cout << "none\n";
+    } else {
+        std::cout << hex8(static_cast<std::uint32_t>(total.preflush_min_x)) << "-"
+                  << hex8(static_cast<std::uint32_t>(total.preflush_max_x)) << "\n";
+    }
+    std::cout << "negative_outputs=" << total.negative_outputs << "\n"
+              << "main_path_inputs=" << total.main_path_inputs << "\n"
+              << "monotonic_decreases=" << monotonic_decreases << "\n"
               << "raw_msl_diff=" << total.raw_msl_diff << "\n"
               << "raw_msl_nan_inputs=" << total.raw_msl_nan_inputs << "\n"
               << "raw_msl_diffs_only_on_nan_inputs="
               << (total.raw_msl_diff <= total.raw_msl_nan_inputs ? "true" : "false") << "\n";
+}
+
+void run_post_pass(const std::string& input_path) {
+    std::ifstream input(input_path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open output stream: " + input_path);
+    Sha256 sha;
+    std::uint64_t count = 0;
+    std::uint64_t nan_inputs = 0;
+    std::uint64_t nan_to_canonical = 0;
+    std::uint64_t zeros_to_one = 0;
+    std::uint64_t subnormal_to_one = 0;
+    std::uint64_t positive_infinity_inputs = 0;
+    std::uint64_t negative_infinity_to_zero = 0;
+    std::uint64_t negative_outputs = 0;
+    std::uint64_t main_path_inputs = 0;
+    std::uint64_t monotonic_decreases = 0;
+    std::uint32_t previous = 0;
+    bool have_previous = false;
+    for (;;) {
+        std::uint8_t bytes[4]{};
+        input.read(reinterpret_cast<char*>(bytes), sizeof(bytes));
+        const auto got = input.gcount();
+        if (got == 0) break;
+        if (got != 4) throw std::runtime_error("truncated output stream");
+        sha.update(bytes, sizeof(bytes));
+        const std::uint32_t word = static_cast<std::uint32_t>(bytes[0]) |
+                                   (static_cast<std::uint32_t>(bytes[1]) << 8) |
+                                   (static_cast<std::uint32_t>(bytes[2]) << 16) |
+                                   (static_cast<std::uint32_t>(bytes[3]) << 24);
+        const auto x = static_cast<std::uint32_t>(count);
+        if (is_nan_bits(x)) {
+            ++nan_inputs;
+            if (word == kCanonNaN) ++nan_to_canonical;
+        }
+        if (x == 0x00000000u || x == 0x80000000u) {
+            if (word == 0x3f800000u) ++zeros_to_one;
+        }
+        if (is_subnormal_bits(x)) {
+            if (word == 0x3f800000u) ++subnormal_to_one;
+        }
+        if (x == 0x7f800000u && word == 0x7f800000u) ++positive_infinity_inputs;
+        if (x == 0xff800000u && word == 0x00000000u) ++negative_infinity_to_zero;
+        if ((word & 0x80000000u) != 0) ++negative_outputs;
+        if (is_main_path(x)) ++main_path_inputs;
+        if (x == kLo - 1u) std::cout << "low_neighbor_output=" << hex8(word) << "\n";
+        if (x == kHi - 1u) std::cout << "high_neighbor_output=" << hex8(word) << "\n";
+        if (have_previous) {
+            if (x < 0x80000000u && x != 0u && is_main_path(x - 1u) && is_main_path(x) &&
+                word < previous) {
+                ++monotonic_decreases;
+            }
+            if (x > 0x80000000u && is_main_path(x - 1u) && is_main_path(x) &&
+                previous < word) {
+                ++monotonic_decreases;
+            }
+        }
+        previous = word;
+        have_previous = true;
+        ++count;
+    }
+    if (count != kTotal) throw std::runtime_error("post-pass input count mismatch");
+    std::cout << "DET_EXP_EDGE_POSTPASS\n"
+              << "inputs=" << count << "\n"
+              << "sha256=" << sha.final_hex() << "\n"
+              << "nan_inputs=" << nan_inputs << "\n"
+              << "nan_to_canonical=" << nan_to_canonical << "\n"
+              << "zeros_to_one=" << zeros_to_one << "\n"
+              << "subnormal_to_one=" << subnormal_to_one << "\n"
+              << "positive_infinity_inputs=" << positive_infinity_inputs << "\n"
+              << "negative_infinity_to_zero=" << negative_infinity_to_zero << "\n"
+              << "negative_outputs=" << negative_outputs << "\n"
+              << "main_path_inputs=" << main_path_inputs << "\n"
+              << "monotonic_decreases=" << monotonic_decreases << "\n";
+}
+
+void run_range(std::uint32_t first, std::uint32_t last) {
+    if (first > last) throw std::runtime_error("range start is greater than range end");
+    std::uint64_t preflush_subnormals = 0;
+    std::uint32_t min_x = last;
+    std::uint32_t max_x = first;
+    for (std::uint64_t i = first; i <= last; ++i) {
+        const auto x = static_cast<std::uint32_t>(i);
+        const auto eval = exp_eval(x);
+        if (eval.preflush_subnormal) {
+            ++preflush_subnormals;
+            min_x = std::min(min_x, x);
+            max_x = std::max(max_x, x);
+        }
+    }
+    std::cout << "DET_EXP_RANGE\n"
+              << "first=" << hex8(first) << "\n"
+              << "last=" << hex8(last) << "\n"
+              << "preflush_subnormals=" << preflush_subnormals << "\n";
+    if (preflush_subnormals == 0) {
+        std::cout << "preflush_subnormal_x_range=none\n";
+    } else {
+        std::cout << "preflush_subnormal_x_range=" << hex8(min_x) << "-"
+                  << hex8(max_x) << "\n";
+    }
 }
 
 } // namespace
@@ -408,13 +576,29 @@ int main(int argc, char** argv) {
         print_sample();
         return 0;
     }
+    if (argc == 3 && std::string(argv[1]) == "--post-pass") {
+        run_post_pass(argv[2]);
+        return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "--range") {
+        const auto first = static_cast<std::uint32_t>(std::stoul(argv[2], nullptr, 16));
+        const auto last = static_cast<std::uint32_t>(std::stoul(argv[3], nullptr, 16));
+        run_range(first, last);
+        return 0;
+    }
     unsigned threads = 0;
+    std::string output_path = "det_exp_outputs.bin";
     if (argc == 3 && std::string(argv[1]) == "--threads") {
         threads = static_cast<unsigned>(std::stoul(argv[2]));
+    } else if (argc == 5 && std::string(argv[1]) == "--threads" && std::string(argv[3]) == "--output") {
+        threads = static_cast<unsigned>(std::stoul(argv[2]));
+        output_path = argv[4];
+    } else if (argc == 3 && std::string(argv[1]) == "--output") {
+        output_path = argv[2];
     } else if (argc != 1) {
-        std::cerr << "usage: exp_twin [--threads N] | [--sample]\n";
+        std::cerr << "usage: exp_twin [--threads N] [--output PATH] | [--sample] | [--post-pass PATH] | [--range HEX HEX]\n";
         return 2;
     }
-    run_exhaustive(threads);
+    run_exhaustive(threads, output_path);
     return 0;
 }
