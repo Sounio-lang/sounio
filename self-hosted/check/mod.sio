@@ -9,11 +9,13 @@
 module check::mod
 
 use ir::ir::*
+use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_items_supported_for_tc_cache, smdc_compute_tc_all_sig, smdc_compute_tc_module_key, smdc_try_hit_typecheck_clean, smdc_record_typecheck_clean}
+use io::env::{read_env}
 use parser::ast::*
 use check::check::*
 use check::gradient_topology::{GTT_QUERY_SEEN, gtt_check_items}
 use check::defs::*
-use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_take_dropped_templates, spec_dropped_templates_source}
+use check::specializer::{spec_item_module_lookup, spec_item_module_populated, spec_item_module_overflowed, spec_take_dropped_templates, spec_dropped_templates_source}
 use check::types::{TypeEntry, TypeEntryList, TypeKind}
 use check::ontology_side_table_cache::{
     ontology_side_table_cache_disjoint_verdict,
@@ -907,18 +909,87 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     // Pass 2: check function bodies module-by-module, with current_module set
     // to the module being checked.  This is what makes E175/E176/E177 fire on
     // cross-module access to private items.
+    let tc_cache_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
+    let tc_cache_disabled = str_eq(read_env("SOUNIO_MODULE_TC_CACHE"), "0")
+    let tc_cache_readonly = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_READONLY"), "1")
+    let tc_cache_trace = str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
+    var tc_cache_active = str_len(tc_cache_dir) > 0 && !tc_cache_disabled && count <= 256
+    var tc_env_flags: i64 = 0
+    if enforce_visibility { tc_env_flags = tc_env_flags | 1 }
+    if str_eq(read_env("SOUNIO_EFFECT_INFER"), "1") { tc_env_flags = tc_env_flags | 2 }
+    if str_eq(read_env("SOUNIO_NS_SABOTAGE"), "1") { tc_env_flags = tc_env_flags | 4 }
+    if str_eq(read_env("SOUNIO_NS_SABOTAGE_CALL_PROJ"), "1") { tc_env_flags = tc_env_flags | 8 }
+    if str_eq(read_env("SOUNIO_NS_SABOTAGE_JOIN"), "1") { tc_env_flags = tc_env_flags | 16 }
+    if str_eq(read_env("SOUNIO_NS_DISABLE"), "1") { tc_env_flags = tc_env_flags | 32 }
+    if str_eq(read_env("SOUNIO_FORCE_CORRELATED"), "1") { tc_env_flags = tc_env_flags | 64 }
+    if str_eq(read_env("SOUNIO_CHECK_GENERIC_BODIES"), "0") { tc_env_flags = tc_env_flags | 128 }
+    if str_eq(read_env("SOUNIO_DISABLE_MM_DCE"), "1") { tc_env_flags = tc_env_flags | 256 }
+
+    var tc_all_sig = smdc_hash_init()
+    var tc_hit: [bool; 256] = [false; 256]
+    var tc_onto_checked: [bool; 256] = [false; 256]
+    var tc_hits: i64 = 0
+    var tc_misses: i64 = 0
+    var tc_writes: i64 = 0
+    if tc_cache_active {
+        var si: i64 = 0
+        while si < count && si < 256 {
+            var sp: Program = (*programs)[si as usize]
+            if !smdc_items_supported_for_tc_cache(&sp.items) {
+                tc_cache_active = false
+            }
+            si = si + 1
+        }
+        if tc_cache_active {
+            tc_all_sig = smdc_compute_tc_all_sig(programs, count, tc_env_flags)
+        }
+    }
+
     i = 0
     while i < count && i < 256 {
-        (*checker_ptr).current_module = (*programs)[i as usize].module_path
-        e035_note_module((*programs)[i as usize].module_path)
-        (*checker_ptr).current_module_id = i
-        GTT_QUERY_SEEN = 0
-        checker_check_items_mut(checker_ptr, (*programs)[i as usize].items)
-        if gtt_check_items((*programs)[i as usize].items) != 0 {
-            heap_free(checker_ptr as i64)
-            return 1
+        var tc_mod_key = smdc_hash_init()
+        var mod_hit = false
+        if tc_cache_active {
+            var pcopy = (*programs)[i as usize]
+            tc_mod_key = smdc_compute_tc_module_key(tc_all_sig, i, &pcopy)
+            if smdc_try_hit_typecheck_clean(tc_cache_dir, tc_mod_key) {
+                mod_hit = true
+                tc_hit[i as usize] = true
+                tc_hits = tc_hits + 1
+            }
+        }
+        if !mod_hit {
+            if tc_cache_active { tc_misses = tc_misses + 1 }
+            (*checker_ptr).current_module = (*programs)[i as usize].module_path
+            e035_note_module((*programs)[i as usize].module_path)
+            (*checker_ptr).current_module_id = i
+            GTT_QUERY_SEEN = 0
+            checker_check_items_mut(checker_ptr, (*programs)[i as usize].items)
+            if gtt_check_items((*programs)[i as usize].items) != 0 {
+                heap_free(checker_ptr as i64)
+                return 1
+            }
+            if tc_cache_active && !tc_cache_readonly && checker_had_error_scalar(checker_ptr) == 0 && (*checker_ptr).error_count == 0 && (*checker_ptr).warning_count == 0 && !ast_named_item_terminal_overflowed() && !ast_path_range_name_overflowed() && !spec_item_module_overflowed() {
+                let onto_rc = check_items_ontology_verdict((*programs)[i as usize].items)
+                if onto_rc == 0 {
+                    tc_onto_checked[i as usize] = true
+                    if smdc_record_typecheck_clean(tc_cache_dir, tc_mod_key) {
+                        tc_writes = tc_writes + 1
+                    }
+                }
+            }
         }
         i = i + 1
+    }
+
+    if tc_cache_active && tc_cache_trace {
+        print("module_tc_cache: hits=")
+        print_int(tc_hits)
+        print(" misses=")
+        print_int(tc_misses)
+        print(" writes=")
+        print_int(tc_writes)
+        print("\n")
     }
 
     // After every module: the graph and the claims are unit-global, and a claim
@@ -934,8 +1005,10 @@ pub fn check_modules_verdict_boot4_with_visibility(programs: &! [Program; 256], 
     // Ontology axiom validation per module (see check_items_ontology_verdict).
     var k: i64 = 0
     while k < count && k < 256 {
-        if check_items_ontology_verdict((*programs)[k as usize].items) != 0 {
-            return 1
+        if !tc_hit[k as usize] && !tc_onto_checked[k as usize] {
+            if check_items_ontology_verdict((*programs)[k as usize].items) != 0 {
+                return 1
+            }
         }
         k = k + 1
     }
