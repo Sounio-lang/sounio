@@ -1,0 +1,1433 @@
+//! stdlib/gpu/vram_tensor.sio — Persistent VRAM Tensor & Epistemic 2-Jet GPU Kernels
+//!
+//! Provides `GpuTensorF64` and `EpistemicVramTensor` backed by the native x86-64
+//! persistent CUDA Driver singleton (`__sounio_gpu_init`, `__sounio_gpu_alloc`,
+//! `__sounio_gpu_free`, `__sounio_gpu_htod_f64`, `__sounio_gpu_dtoh_f64`,
+//! `__sounio_gpu_launch_ptx_1d`).
+//!
+//! In GPU mode, tensors stay resident in VRAM across training steps (HtoD once
+//! before the epoch loop, N kernel launches in VRAM, DtoH at eval/checkpoint).
+//! In CPU fallback mode (`SOUNIO_GPU_FORCE_CPU=1` or no CUDA driver), the same
+//! allocator/copy/kernel API runs deterministically over host `mmap` buffers.
+
+// ============================================================================
+// Persistent Tensor Descriptors
+// ============================================================================
+
+pub struct GpuTensorF64 {
+    pub dptr: i64,
+    pub rows: i64,
+    pub cols: i64,
+}
+
+pub struct EpistemicVramTensor {
+    pub val_dptr: i64,
+    pub var_dptr: i64,
+    pub rows: i64,
+    pub cols: i64,
+}
+
+// ============================================================================
+// Runtime & Memory Lifecycle Wrappers
+// ============================================================================
+
+pub fn gpu_runtime_init() -> i64 {
+    __sounio_gpu_init()
+}
+
+pub fn gpu_alloc_f64(count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    __sounio_gpu_alloc(count * 8)
+}
+
+pub fn gpu_alloc_u64(count: i64) -> i64 {
+    if count <= 0 { return 0 }
+    __sounio_gpu_alloc(count * 8)
+}
+
+pub fn gpu_free_buf(dptr: i64) -> i64 {
+    __sounio_gpu_free(dptr)
+}
+
+pub fn gpu_tensor_alloc(rows: i64, cols: i64) -> GpuTensorF64 {
+    let n = rows * cols
+    let dp = gpu_alloc_f64(n)
+    GpuTensorF64 { dptr: dp, rows: rows, cols: cols }
+}
+
+pub fn gpu_tensor_free(t: GpuTensorF64) -> i64 {
+    gpu_free_buf(t.dptr)
+}
+
+pub fn gpu_tensor_numel(t: GpuTensorF64) -> i64 {
+    t.rows * t.cols
+}
+
+pub fn epistemic_vram_alloc(rows: i64, cols: i64) -> EpistemicVramTensor {
+    let n = rows * cols
+    let vp = gpu_alloc_f64(n)
+    let sp = gpu_alloc_f64(n)
+    EpistemicVramTensor { val_dptr: vp, var_dptr: sp, rows: rows, cols: cols }
+}
+
+pub fn epistemic_vram_free(t: EpistemicVramTensor) -> i64 {
+    let r1 = gpu_free_buf(t.val_dptr)
+    let r2 = gpu_free_buf(t.var_dptr)
+    if r1 != 0 { r1 } else { r2 }
+}
+
+pub fn epistemic_vram_numel(t: EpistemicVramTensor) -> i64 {
+    t.rows * t.cols
+}
+
+// ============================================================================
+// Internal Math & String Chunk Helpers (keep literals < 250 bytes)
+// ============================================================================
+
+fn vt_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn vt_sqrt(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 50 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+fn vt_cat2(a: string, b: string) -> string {
+    str_concat(a, b)
+}
+
+fn vt_cat4(a: string, b: string, c: string, d: string) -> string {
+    str_concat(str_concat(a, b), str_concat(c, d))
+}
+
+fn vt_cat5(s: string, a: string, b: string, c: string, d: string) -> string {
+    str_concat(s, vt_cat4(a, b, c, d))
+}
+
+fn vt_ptx_header(entry: string) -> string {
+    vt_cat4(
+        ".version 7.5\n.target sm_75\n.address_size 64\n\n.visible .entry ",
+        entry,
+        "(\n    .param .u64 p0,\n    .param .u64 p1,\n",
+        "    .param .u64 p2,\n    .param .u64 p3,\n    .param .u64 p4\n) {\n"
+    )
+}
+
+// ============================================================================
+// Embedded PTX 7.5 Kernels (cached once per process; validated with ptxas)
+// ============================================================================
+
+var VT_PTX_LINEAR_2JET_READY: i64 = 0
+var VT_PTX_PIREUS_TWIST_READY: i64 = 0
+var VT_PTX_AC_SSM_STEP_READY: i64 = 0
+var VT_PTX_MSE_NLL_BWD_READY: i64 = 0
+var VT_PTX_STIEFEL_RET_READY: i64 = 0
+var VT_PTX_FILL_F64_READY: i64 = 0
+var VT_PTX_SGD_CLAMP_F64_READY: i64 = 0
+var VT_PTX_EPI_BWD_DH_READY: i64 = 0
+var VT_PTX_EPI_BWD_DC_READY: i64 = 0
+var VT_PTX_BPTT_DA_READY: i64 = 0
+var VT_PTX_BPTT_DB_READY: i64 = 0
+var VT_PTX_BPTT_DH_READY: i64 = 0
+
+var VT_PTX_LINEAR_2JET: string = "."
+var VT_PTX_PIREUS_TWIST: string = "."
+var VT_PTX_AC_SSM_STEP: string = "."
+var VT_PTX_MSE_NLL_BWD: string = "."
+var VT_PTX_STIEFEL_RET: string = "."
+var VT_PTX_FILL_F64: string = "."
+var VT_PTX_SGD_CLAMP_F64: string = "."
+var VT_PTX_EPI_BWD_DH: string = "."
+var VT_PTX_EPI_BWD_DC: string = "."
+var VT_PTX_BPTT_DH: string = "."
+var VT_PTX_BPTT_DA: string = "."
+var VT_PTX_BPTT_DB: string = "."
+
+pub fn ptx_epistemic_linear_2jet() -> string with Mut {
+    if VT_PTX_LINEAR_2JET_READY == 1 { return VT_PTX_LINEAR_2JET }
+    var s = vt_ptx_header("epistemic_linear_2jet")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<24>;\n    .reg .f64 %fd<10>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd5, [%rd2+8];\n    ld.global.u64 %rd6, [%rd2+16];\n",
+        "    div.u64 %rd7, %rd4, %rd6;\n    rem.u64 %rd8, %rd4, %rd6;\n",
+        "    ld.global.u64 %rd9, [%rd1+0];\n    ld.global.u64 %rd10, [%rd1+8];\n",
+        "    ld.global.u64 %rd11, [%rd1+16];\n    ld.global.u64 %rd12, [%rd1+24];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd13, [%rd1+32];\n    ld.global.u64 %rd14, [%rd1+40];\n",
+        "    mov.f64 %fd1, 0d0000000000000000;\n    mov.f64 %fd2, 0d0000000000000000;\n",
+        "    mov.u64 %rd15, 0;\nL_loop:\n    setp.ge.u64 %p2, %rd15, %rd5;\n",
+        "    @%p2 bra L_store;\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd16, %rd7, %rd5, %rd15;\n    shl.b64 %rd16, %rd16, 3;\n",
+        "    add.u64 %rd17, %rd9, %rd16;\n    ld.global.f64 %fd3, [%rd17];\n",
+        "    add.u64 %rd17, %rd10, %rd16;\n    ld.global.f64 %fd4, [%rd17];\n",
+        "    mad.lo.u64 %rd18, %rd15, %rd6, %rd8;\n    shl.b64 %rd18, %rd18, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd17, %rd11, %rd18;\n    ld.global.f64 %fd5, [%rd17];\n",
+        "    add.u64 %rd17, %rd12, %rd18;\n    ld.global.f64 %fd6, [%rd17];\n",
+        "    fma.rn.f64 %fd1, %fd3, %fd5, %fd1;\n    mul.rn.f64 %fd7, %fd3, %fd3;\n",
+        "    fma.rn.f64 %fd2, %fd7, %fd6, %fd2;\n    mul.rn.f64 %fd8, %fd5, %fd5;\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd2, %fd4, %fd8, %fd2;\n    add.u64 %rd15, %rd15, 1;\n",
+        "    bra L_loop;\nL_store:\n    shl.b64 %rd19, %rd4, 3;\n",
+        "    add.u64 %rd20, %rd13, %rd19;\n    st.global.f64 [%rd20], %fd1;\n",
+        "    add.u64 %rd20, %rd14, %rd19;\n    st.global.f64 [%rd20], %fd2;\nL_done:\n    ret;\n}\n"
+    )
+    VT_PTX_LINEAR_2JET = s
+    VT_PTX_LINEAR_2JET_READY = 1
+    s
+}
+
+pub fn ptx_pireus_gf2_twist() -> string with Mut {
+    if VT_PTX_PIREUS_TWIST_READY == 1 { return VT_PTX_PIREUS_TWIST }
+    var s = vt_ptx_header("pireus_gf2_twist")
+    s = vt_cat5(s,
+        "    .reg .pred %p<8>;\n    .reg .b32 %r<8>;\n",
+        "    .reg .b64 %rd<28>;\n    .reg .f64 %fd<8>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p2];\n    ld.param.u64 %rd4, [p3];\n    ld.param.u64 %rd5, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd6, %r1;\n    setp.ge.u64 %p1, %rd6, %rd5;\n    @%p1 bra L_done;\n",
+        "    shr.b64 %rd7, %rd6, 4;\n    and.b64 %rd8, %rd6, 15;\n    shl.b64 %rd9, %rd7, 4;\n"
+    )
+    s = vt_cat5(s,
+        "    mov.f64 %fd1, 0d0000000000000000;\n    mov.u64 %rd10, 0;\n",
+        "L_j:\n    setp.ge.u64 %p2, %rd10, 16;\n    @%p2 bra L_store;\n",
+        "    xor.b64 %rd11, %rd8, %rd10;\n    shl.b64 %rd12, %rd11, 3;\n",
+        "    add.u64 %rd13, %rd1, %rd12;\n    ld.global.f64 %fd2, [%rd13];\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd14, %rd9, %rd10;\n    shl.b64 %rd14, %rd14, 3;\n",
+        "    add.u64 %rd15, %rd2, %rd14;\n    ld.global.f64 %fd3, [%rd15];\n",
+        "    mov.u64 %rd16, 1;\n    mov.u64 %rd17, %rd11;\n",
+        "    mov.u64 %rd18, %rd10;\n    mov.u64 %rd19, 8;\n"
+    )
+    s = vt_cat5(s,
+        "L_cd:\n    setp.eq.u64 %p3, %rd17, 0;\n    setp.eq.u64 %p4, %rd18, 0;\n",
+        "    or.pred %p5, %p3, %p4;\n    @%p5 bra L_cd_done;\n",
+        "    setp.eq.u64 %p6, %rd19, 1;\n    @%p6 bra L_cd_bits1;\n",
+        "    and.b64 %rd20, %rd17, %rd19;\n    and.b64 %rd21, %rd18, %rd19;\n"
+    )
+    s = vt_cat5(s,
+        "    sub.u64 %rd22, %rd19, 1;\n    and.b64 %rd17, %rd17, %rd22;\n",
+        "    and.b64 %rd18, %rd18, %rd22;\n    setp.ne.u64 %p3, %rd20, 0;\n",
+        "    setp.ne.u64 %p4, %rd21, 0;\n    not.pred %p6, %p3;\n    not.pred %p7, %p4;\n",
+        "    and.pred %p5, %p3, %p7;\n    @%p5 bra L_ahi_blo;\n"
+    )
+    s = vt_cat5(s,
+        "    and.pred %p5, %p6, %p4;\n    @%p5 bra L_swap;\n",
+        "    and.pred %p5, %p3, %p4;\n    @%p5 bra L_both_hi;\n    bra L_cd_next;\n",
+        "L_ahi_blo:\n    setp.ne.u64 %p6, %rd18, 0;\n    @%p6 neg.s64 %rd16, %rd16;\n    bra L_cd_next;\n",
+        "L_both_hi:\n    setp.eq.u64 %p6, %rd18, 0;\n    @%p6 neg.s64 %rd16, %rd16;\n"
+    )
+    s = vt_cat5(s,
+        "L_swap:\n    mov.u64 %rd23, %rd17;\n    mov.u64 %rd17, %rd18;\n    mov.u64 %rd18, %rd23;\n",
+        "L_cd_next:\n    shr.b64 %rd19, %rd19, 1;\n    bra L_cd;\n",
+        "L_cd_bits1:\n    neg.s64 %rd16, %rd16;\n",
+        "L_cd_done:\n    mov.u64 %rd24, 0;\n    mov.u64 %rd25, 0;\n"
+    )
+    s = vt_cat5(s,
+        "L_tw_i:\n    setp.ge.u64 %p3, %rd25, 4;\n    @%p3 bra L_tw_done;\n",
+        "    cvt.u32.u64 %r4, %rd25;\n    shr.b64 %rd26, %rd11, %r4;\n",
+        "    and.b64 %rd26, %rd26, 1;\n    setp.eq.u64 %p4, %rd26, 0;\n",
+        "    @%p4 bra L_tw_inext;\n    mov.u64 %rd26, 0;\n"
+    )
+    s = vt_cat5(s,
+        "L_tw_j:\n    setp.ge.u64 %p5, %rd26, 4;\n    @%p5 bra L_tw_inext;\n",
+        "    cvt.u32.u64 %r5, %rd26;\n    shr.b64 %rd27, %rd10, %r5;\n",
+        "    and.b64 %rd27, %rd27, 1;\n    setp.eq.u64 %p6, %rd27, 0;\n",
+        "    @%p6 bra L_tw_jnext;\n    shl.b64 %rd27, %rd25, 2;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd27, %rd27, %rd26;\n    cvt.u32.u64 %r6, %rd27;\n",
+        "    shr.b64 %rd27, %rd4, %r6;\n    and.b64 %rd27, %rd27, 1;\n",
+        "    xor.b64 %rd24, %rd24, %rd27;\nL_tw_jnext:\n    add.u64 %rd26, %rd26, 1;\n",
+        "    bra L_tw_j;\nL_tw_inext:\n    add.u64 %rd25, %rd25, 1;\n    bra L_tw_i;\n"
+    )
+    s = vt_cat5(s,
+        "L_tw_done:\n    setp.ne.u64 %p3, %rd24, 0;\n    @%p3 neg.s64 %rd16, %rd16;\n",
+        "    cvt.rn.f64.s64 %fd4, %rd16;\n    mul.rn.f64 %fd5, %fd2, %fd3;\n",
+        "    fma.rn.f64 %fd1, %fd5, %fd4, %fd1;\n    add.u64 %rd10, %rd10, 1;\n    bra L_j;\n",
+        "L_store:\n    shl.b64 %rd20, %rd6, 3;\n    add.u64 %rd21, %rd3, %rd20;\n    st.global.f64 [%rd21], %fd1;\nL_done:\n    ret;\n}\n"
+    )
+    VT_PTX_PIREUS_TWIST = s
+    VT_PTX_PIREUS_TWIST_READY = 1
+    s
+}
+
+pub fn ptx_ac_ssm_scan_step() -> string with Mut {
+    if VT_PTX_AC_SSM_STEP_READY == 1 { return VT_PTX_AC_SSM_STEP }
+    var s = vt_ptx_header("ac_ssm_scan_step")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<26>;\n    .reg .f64 %fd<14>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n    @%p1 bra L_done;\n",
+        "    ld.global.u64 %rd5, [%rd2+0];\n    ld.global.f64 %fd1, [%rd2+8];\n    ld.global.f64 %fd2, [%rd2+16];\n"
+    )
+    s = vt_cat5(s,
+        "    div.u64 %rd6, %rd4, %rd5;\n    rem.u64 %rd7, %rd4, %rd5;\n",
+        "    ld.global.u64 %rd8, [%rd1+0];\n    ld.global.u64 %rd9, [%rd1+8];\n",
+        "    ld.global.u64 %rd10, [%rd1+16];\n    ld.global.u64 %rd11, [%rd1+24];\n",
+        "    ld.global.u64 %rd12, [%rd1+32];\n    ld.global.u64 %rd13, [%rd1+40];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd14, [%rd1+48];\n    ld.global.u64 %rd15, [%rd1+56];\n",
+        "    ld.global.u64 %rd16, [%rd1+64];\n    mov.f64 %fd3, 0d0000000000000000;\n",
+        "    mov.f64 %fd4, 0d0000000000000000;\n    mov.u64 %rd17, 0;\n",
+        "L_k:\n    setp.ge.u64 %p2, %rd17, %rd5;\n    @%p2 bra L_drive;\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd18, %rd7, %rd5, %rd17;\n    shl.b64 %rd18, %rd18, 3;\n",
+        "    add.u64 %rd19, %rd12, %rd18;\n    ld.global.f64 %fd5, [%rd19];\n",
+        "    mad.lo.u64 %rd20, %rd6, %rd5, %rd17;\n    shl.b64 %rd20, %rd20, 3;\n",
+        "    add.u64 %rd19, %rd8, %rd20;\n    ld.global.f64 %fd6, [%rd19];\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd19, %rd9, %rd20;\n    ld.global.f64 %fd7, [%rd19];\n",
+        "    fma.rn.f64 %fd3, %fd5, %fd6, %fd3;\n    mul.rn.f64 %fd8, %fd5, %fd5;\n",
+        "    fma.rn.f64 %fd4, %fd8, %fd7, %fd4;\n    add.u64 %rd17, %rd17, 1;\n    bra L_k;\n",
+        "L_drive:\n    shl.b64 %rd21, %rd4, 3;\n    shl.b64 %rd22, %rd7, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd19, %rd13, %rd22;\n    ld.global.f64 %fd9, [%rd19];\n",
+        "    add.u64 %rd19, %rd10, %rd21;\n    ld.global.f64 %fd10, [%rd19];\n",
+        "    add.u64 %rd19, %rd11, %rd21;\n    ld.global.f64 %fd11, [%rd19];\n",
+        "    add.u64 %rd19, %rd14, %rd21;\n    ld.global.f64 %fd12, [%rd19];\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd3, %fd9, %fd10, %fd3;\n    fma.rn.f64 %fd3, %fd1, %fd12, %fd3;\n",
+        "    mul.rn.f64 %fd13, %fd9, %fd9;\n    fma.rn.f64 %fd4, %fd13, %fd11, %fd4;\n",
+        "    add.rn.f64 %fd4, %fd4, %fd2;\n    add.u64 %rd23, %rd15, %rd21;\n",
+        "    st.global.f64 [%rd23], %fd3;\n    add.u64 %rd23, %rd16, %rd21;\n    st.global.f64 [%rd23], %fd4;\nL_done:\n    ret;\n}\n"
+    )
+    VT_PTX_AC_SSM_STEP = s
+    VT_PTX_AC_SSM_STEP_READY = 1
+    s
+}
+
+pub fn ptx_mse_nll_backward() -> string with Mut {
+    if VT_PTX_MSE_NLL_BWD_READY == 1 { return VT_PTX_MSE_NLL_BWD }
+    var s = vt_ptx_header("mse_nll_backward")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<16>;\n    .reg .f64 %fd<16>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p2];\n    ld.param.u64 %rd4, [p3];\n    ld.param.u64 %rd5, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd6, %r1;\n    setp.ge.u64 %p1, %rd6, %rd5;\n    @%p1 bra L_done;\n",
+        "    shl.b64 %rd7, %rd6, 3;\n    add.u64 %rd8, %rd1, %rd7;\n    ld.global.f64 %fd1, [%rd8];\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd8, %rd2, %rd7;\n    ld.global.f64 %fd2, [%rd8];\n",
+        "    add.u64 %rd8, %rd3, %rd7;\n    ld.global.f64 %fd3, [%rd8];\n",
+        "    sub.rn.f64 %fd4, %fd1, %fd3;\n    mov.f64 %fd5, 0d3eb0c6f7a0b5ed8d;\n",
+        "    max.f64 %fd6, %fd2, %fd5;\n    mov.f64 %fd7, 0d3ff0000000000000;\n"
+    )
+    s = vt_cat5(s,
+        "    div.rn.f64 %fd8, %fd7, %fd6;\n    add.rn.f64 %fd9, %fd7, %fd8;\n",
+        "    mul.rn.f64 %fd10, %fd4, %fd9;\n    cvt.rn.f64.u64 %fd11, %rd5;\n",
+        "    div.rn.f64 %fd10, %fd10, %fd11;\n    mul.rn.f64 %fd12, %fd4, %fd4;\n",
+        "    mul.rn.f64 %fd13, %fd8, %fd8;\n    fma.rn.f64 %fd14, %fd12, %fd13, 0d0000000000000000;\n"
+    )
+    s = vt_cat5(s,
+        "    sub.rn.f64 %fd14, %fd8, %fd14;\n    mov.f64 %fd15, 0d3fe0000000000000;\n",
+        "    mul.rn.f64 %fd14, %fd14, %fd15;\n    div.rn.f64 %fd14, %fd14, %fd11;\n",
+        "    setp.le.f64 %p2, %fd2, %fd5;\n    @%p2 mov.f64 %fd14, 0d0000000000000000;\n",
+        "    ld.global.u64 %rd9, [%rd4+0];\n    ld.global.u64 %rd10, [%rd4+8];\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd11, %rd9, %rd7;\n    st.global.f64 [%rd11], %fd10;\n",
+        "    add.u64 %rd11, %rd10, %rd7;\n    st.global.f64 [%rd11], %fd14;\n",
+        "L_done:\n    ret;\n}\n",
+        ""
+    )
+    VT_PTX_MSE_NLL_BWD = s
+    VT_PTX_MSE_NLL_BWD_READY = 1
+    s
+}
+
+pub fn ptx_stiefel_retract() -> string with Mut {
+    if VT_PTX_STIEFEL_RET_READY == 1 { return VT_PTX_STIEFEL_RET }
+    var s = vt_ptx_header("stiefel_retract")
+    s = vt_cat5(s,
+        "    .reg .pred %p<6>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<24>;\n    .reg .f64 %fd<12>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p2];\n    ld.param.u64 %rd4, [p3];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %tid.x;\n",
+        "    or.b32 %r1, %r1, %r2;\n    setp.ne.u32 %p1, %r1, 0;\n    @%p1 bra L_done;\n",
+        "    ld.global.u64 %rd5, [%rd4+0];\n    ld.global.u64 %rd6, [%rd4+8];\n",
+        "    ld.global.f64 %fd1, [%rd4+16];\n    mov.u64 %rd7, 0;\n"
+    )
+    s = vt_cat5(s,
+        "L_sym_i:\n    setp.ge.u64 %p2, %rd7, %rd6;\n    @%p2 bra L_step;\n",
+        "    mov.u64 %rd8, 0;\nL_sym_j:\n    setp.ge.u64 %p3, %rd8, %rd6;\n",
+        "    @%p3 bra L_sym_inext;\n    mov.f64 %fd2, 0d0000000000000000;\n",
+        "    mov.u64 %rd9, 0;\nL_sym_k:\n    setp.ge.u64 %p4, %rd9, %rd5;\n    @%p4 bra L_sym_store;\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd10, %rd9, %rd6, %rd7;\n    shl.b64 %rd10, %rd10, 3;\n",
+        "    mad.lo.u64 %rd11, %rd9, %rd6, %rd8;\n    shl.b64 %rd11, %rd11, 3;\n",
+        "    add.u64 %rd12, %rd1, %rd10;\n    ld.global.f64 %fd3, [%rd12];\n",
+        "    add.u64 %rd12, %rd2, %rd11;\n    ld.global.f64 %fd4, [%rd12];\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd2, %fd3, %fd4, %fd2;\n    add.u64 %rd12, %rd2, %rd10;\n",
+        "    ld.global.f64 %fd5, [%rd12];\n    add.u64 %rd12, %rd1, %rd11;\n",
+        "    ld.global.f64 %fd6, [%rd12];\n    fma.rn.f64 %fd2, %fd5, %fd6, %fd2;\n",
+        "    add.u64 %rd9, %rd9, 1;\n    bra L_sym_k;\n"
+    )
+    s = vt_cat5(s,
+        "L_sym_store:\n    mov.f64 %fd7, 0d3fe0000000000000;\n    mul.rn.f64 %fd2, %fd2, %fd7;\n",
+        "    mad.lo.u64 %rd13, %rd7, %rd6, %rd8;\n    shl.b64 %rd13, %rd13, 3;\n",
+        "    add.u64 %rd14, %rd3, %rd13;\n    st.global.f64 [%rd14], %fd2;\n",
+        "    add.u64 %rd8, %rd8, 1;\n    bra L_sym_j;\n"
+    )
+    s = vt_cat5(s,
+        "L_sym_inext:\n    add.u64 %rd7, %rd7, 1;\n    bra L_sym_i;\n",
+        "L_step:\n    mov.u64 %rd7, 0;\nL_st_r:\n    setp.ge.u64 %p2, %rd7, %rd5;\n",
+        "    @%p2 bra L_mgs;\n    mov.u64 %rd8, 0;\nL_st_c:\n",
+        "    setp.ge.u64 %p3, %rd8, %rd6;\n    @%p3 bra L_st_rnext;\n"
+    )
+    s = vt_cat5(s,
+        "    mov.f64 %fd2, 0d0000000000000000;\n    mov.u64 %rd9, 0;\n",
+        "L_st_k:\n    setp.ge.u64 %p4, %rd9, %rd6;\n    @%p4 bra L_st_upd;\n",
+        "    mad.lo.u64 %rd10, %rd7, %rd6, %rd9;\n    shl.b64 %rd10, %rd10, 3;\n",
+        "    mad.lo.u64 %rd11, %rd9, %rd6, %rd8;\n    shl.b64 %rd11, %rd11, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd12, %rd1, %rd10;\n    ld.global.f64 %fd3, [%rd12];\n",
+        "    add.u64 %rd12, %rd3, %rd11;\n    ld.global.f64 %fd4, [%rd12];\n",
+        "    fma.rn.f64 %fd2, %fd3, %fd4, %fd2;\n    add.u64 %rd9, %rd9, 1;\n    bra L_st_k;\n",
+        "L_st_upd:\n    mad.lo.u64 %rd10, %rd7, %rd6, %rd8;\n    shl.b64 %rd10, %rd10, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd12, %rd2, %rd10;\n    ld.global.f64 %fd5, [%rd12];\n",
+        "    sub.rn.f64 %fd5, %fd5, %fd2;\n    add.u64 %rd12, %rd1, %rd10;\n",
+        "    ld.global.f64 %fd6, [%rd12];\n    neg.f64 %fd7, %fd1;\n",
+        "    fma.rn.f64 %fd6, %fd7, %fd5, %fd6;\n    st.global.f64 [%rd12], %fd6;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd8, %rd8, 1;\n    bra L_st_c;\nL_st_rnext:\n",
+        "    add.u64 %rd7, %rd7, 1;\n    bra L_st_r;\nL_mgs:\n    mov.u64 %rd15, 0;\n",
+        "L_pass:\n    setp.ge.u64 %p2, %rd15, 2;\n    @%p2 bra L_done;\n",
+        "    mov.u64 %rd8, 0;\nL_col:\n    setp.ge.u64 %p3, %rd8, %rd6;\n    @%p3 bra L_pnext;\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u64 %rd9, 0;\nL_prev:\n    setp.ge.u64 %p4, %rd9, %rd8;\n",
+        "    @%p4 bra L_norm;\n    mov.f64 %fd2, 0d0000000000000000;\n",
+        "    mov.u64 %rd7, 0;\nL_dot:\n    setp.ge.u64 %p5, %rd7, %rd5;\n    @%p5 bra L_sub;\n",
+        "    mad.lo.u64 %rd10, %rd7, %rd6, %rd9;\n    shl.b64 %rd10, %rd10, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd11, %rd7, %rd6, %rd8;\n    shl.b64 %rd11, %rd11, 3;\n",
+        "    add.u64 %rd12, %rd1, %rd10;\n    ld.global.f64 %fd3, [%rd12];\n",
+        "    add.u64 %rd12, %rd1, %rd11;\n    ld.global.f64 %fd4, [%rd12];\n",
+        "    fma.rn.f64 %fd2, %fd3, %fd4, %fd2;\n    add.u64 %rd7, %rd7, 1;\n    bra L_dot;\n"
+    )
+    s = vt_cat5(s,
+        "L_sub:\n    mov.u64 %rd7, 0;\nL_sub_r:\n    setp.ge.u64 %p5, %rd7, %rd5;\n",
+        "    @%p5 bra L_prev_next;\n    mad.lo.u64 %rd10, %rd7, %rd6, %rd9;\n",
+        "    shl.b64 %rd10, %rd10, 3;\n    mad.lo.u64 %rd11, %rd7, %rd6, %rd8;\n",
+        "    shl.b64 %rd11, %rd11, 3;\n    add.u64 %rd12, %rd1, %rd10;\n    ld.global.f64 %fd3, [%rd12];\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd13, %rd1, %rd11;\n    ld.global.f64 %fd4, [%rd13];\n",
+        "    neg.f64 %fd5, %fd2;\n    fma.rn.f64 %fd4, %fd5, %fd3, %fd4;\n",
+        "    st.global.f64 [%rd13], %fd4;\n    add.u64 %rd7, %rd7, 1;\n    bra L_sub_r;\n",
+        "L_prev_next:\n    add.u64 %rd9, %rd9, 1;\n    bra L_prev;\n"
+    )
+    s = vt_cat5(s,
+        "L_norm:\n    mov.f64 %fd2, 0d0000000000000000;\n    mov.u64 %rd7, 0;\n",
+        "L_n_dot:\n    setp.ge.u64 %p4, %rd7, %rd5;\n    @%p4 bra L_n_scale;\n",
+        "    mad.lo.u64 %rd11, %rd7, %rd6, %rd8;\n    shl.b64 %rd11, %rd11, 3;\n",
+        "    add.u64 %rd13, %rd1, %rd11;\n    ld.global.f64 %fd3, [%rd13];\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd2, %fd3, %fd3, %fd2;\n    add.u64 %rd7, %rd7, 1;\n",
+        "    bra L_n_dot;\nL_n_scale:\n    sqrt.rn.f64 %fd2, %fd2;\n",
+        "    mov.f64 %fd6, 0d3e45798ee2308c3a;\n    setp.le.f64 %p4, %fd2, %fd6;\n    @%p4 bra L_cnext;\n",
+        "    mov.f64 %fd7, 0d3ff0000000000000;\n    div.rn.f64 %fd8, %fd7, %fd2;\n    mov.u64 %rd7, 0;\n"
+    )
+    s = vt_cat5(s,
+        "L_s_r:\n    setp.ge.u64 %p5, %rd7, %rd5;\n    @%p5 bra L_cnext;\n",
+        "    mad.lo.u64 %rd11, %rd7, %rd6, %rd8;\n    shl.b64 %rd11, %rd11, 3;\n",
+        "    add.u64 %rd13, %rd1, %rd11;\n    ld.global.f64 %fd3, [%rd13];\n",
+        "    mul.rn.f64 %fd3, %fd3, %fd8;\n    st.global.f64 [%rd13], %fd3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd7, %rd7, 1;\n    bra L_s_r;\nL_cnext:\n",
+        "    add.u64 %rd8, %rd8, 1;\n    bra L_col;\nL_pnext:\n",
+        "    add.u64 %rd15, %rd15, 1;\n    bra L_pass;\nL_done:\n    ret;\n}\n",
+        ""
+    )
+    VT_PTX_STIEFEL_RET = s
+    VT_PTX_STIEFEL_RET_READY = 1
+    s
+}
+
+pub fn ptx_fill_f64() -> string with Mut {
+    if VT_PTX_FILL_F64_READY == 1 { return VT_PTX_FILL_F64 }
+    var s = vt_ptx_header("fill_f64")
+    s = vt_cat5(s,
+        "    .reg .pred %p<2>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<8>;\n    .reg .f64 %fd<2>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.f64 %fd1, [%rd2+0];\n"
+    )
+    s = vt_cat5(s,
+        "    shl.b64 %rd5, %rd4, 3;\n    add.u64 %rd6, %rd1, %rd5;\n",
+        "    st.global.f64 [%rd6], %fd1;\nL_done:\n    ret;\n}\n",
+        "", ""
+    )
+    VT_PTX_FILL_F64 = s
+    VT_PTX_FILL_F64_READY = 1
+    s
+}
+
+pub fn ptx_sgd_clamp_f64() -> string with Mut {
+    if VT_PTX_SGD_CLAMP_F64_READY == 1 { return VT_PTX_SGD_CLAMP_F64 }
+    var s = vt_ptx_header("sgd_clamp_f64")
+    s = vt_cat5(s,
+        "    .reg .pred %p<2>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<8>;\n    .reg .f64 %fd<8>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p2];\n    ld.param.u64 %rd4, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd5, %r1;\n    setp.ge.u64 %p1, %rd5, %rd4;\n",
+        "    @%p1 bra L_done;\n    ld.global.f64 %fd1, [%rd3+0];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.f64 %fd2, [%rd3+8];\n    ld.global.f64 %fd3, [%rd3+16];\n",
+        "    shl.b64 %rd6, %rd5, 3;\n    add.u64 %rd7, %rd1, %rd6;\n",
+        "    ld.global.f64 %fd4, [%rd7];\n    add.u64 %rd5, %rd2, %rd6;\n",
+        "    ld.global.f64 %fd5, [%rd5];\n    neg.f64 %fd6, %fd1;\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd4, %fd6, %fd5, %fd4;\n    max.f64 %fd4, %fd4, %fd2;\n",
+        "    min.f64 %fd4, %fd4, %fd3;\n    st.global.f64 [%rd7], %fd4;\n",
+        "L_done:\n    ret;\n}\n", ""
+    )
+    VT_PTX_SGD_CLAMP_F64 = s
+    VT_PTX_SGD_CLAMP_F64_READY = 1
+    s
+}
+
+pub fn ptx_epistemic_bwd_dh() -> string with Mut {
+    if VT_PTX_EPI_BWD_DH_READY == 1 { return VT_PTX_EPI_BWD_DH }
+    var s = vt_ptx_header("epistemic_bwd_dh")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<22>;\n    .reg .f64 %fd<14>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.u64 %rd5, [%rd2+8];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd6, [%rd2+16];\n    div.u64 %rd7, %rd4, %rd5;\n",
+        "    rem.u64 %rd8, %rd4, %rd5;\n    ld.global.u64 %rd9, [%rd1+0];\n",
+        "    ld.global.u64 %rd10, [%rd1+16];\n    ld.global.u64 %rd11, [%rd1+24];\n",
+        "    ld.global.u64 %rd12, [%rd1+32];\n    ld.global.u64 %rd13, [%rd1+40];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd14, [%rd1+48];\n    ld.global.u64 %rd15, [%rd1+56];\n",
+        "    shl.b64 %rd16, %rd4, 3;\n    add.u64 %rd17, %rd9, %rd16;\n",
+        "    ld.global.f64 %fd1, [%rd17];\n    mov.f64 %fd2, 0d0000000000000000;\n",
+        "    mov.f64 %fd3, 0d0000000000000000;\n    mov.u64 %rd18, 0;\n"
+    )
+    s = vt_cat5(s,
+        "L_j:\n    setp.ge.u64 %p2, %rd18, %rd6;\n    @%p2 bra L_store;\n",
+        "    mad.lo.u64 %rd19, %rd7, %rd6, %rd18;\n    shl.b64 %rd19, %rd19, 3;\n",
+        "    add.u64 %rd17, %rd12, %rd19;\n    ld.global.f64 %fd4, [%rd17];\n",
+        "    add.u64 %rd17, %rd13, %rd19;\n    ld.global.f64 %fd5, [%rd17];\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd20, %rd8, %rd6, %rd18;\n    shl.b64 %rd20, %rd20, 3;\n",
+        "    add.u64 %rd17, %rd10, %rd20;\n    ld.global.f64 %fd6, [%rd17];\n",
+        "    add.u64 %rd17, %rd11, %rd20;\n    ld.global.f64 %fd7, [%rd17];\n",
+        "    fma.rn.f64 %fd2, %fd4, %fd6, %fd2;\n    mul.rn.f64 %fd8, %fd5, %fd7;\n"
+    )
+    s = vt_cat5(s,
+        "    mul.rn.f64 %fd9, %fd8, %fd1;\n    add.rn.f64 %fd2, %fd2, %fd9;\n",
+        "    add.rn.f64 %fd2, %fd2, %fd9;\n    mul.rn.f64 %fd10, %fd6, %fd6;\n",
+        "    fma.rn.f64 %fd3, %fd5, %fd10, %fd3;\n    add.u64 %rd18, %rd18, 1;\n",
+        "    bra L_j;\nL_store:\n    add.u64 %rd17, %rd14, %rd16;\n"
+    )
+    s = vt_cat5(s,
+        "    st.global.f64 [%rd17], %fd2;\n    add.u64 %rd17, %rd15, %rd16;\n",
+        "    st.global.f64 [%rd17], %fd3;\nL_done:\n    ret;\n}\n",
+        "", ""
+    )
+    VT_PTX_EPI_BWD_DH = s
+    VT_PTX_EPI_BWD_DH_READY = 1
+    s
+}
+
+pub fn ptx_epistemic_bwd_dc() -> string with Mut {
+    if VT_PTX_EPI_BWD_DC_READY == 1 { return VT_PTX_EPI_BWD_DC }
+    var s = vt_ptx_header("epistemic_bwd_dc")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<22>;\n    .reg .f64 %fd<14>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.u64 %rd5, [%rd2+0];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd6, [%rd2+8];\n    ld.global.u64 %rd7, [%rd2+16];\n",
+        "    div.u64 %rd8, %rd4, %rd7;\n    rem.u64 %rd9, %rd4, %rd7;\n",
+        "    ld.global.u64 %rd10, [%rd1+0];\n    ld.global.u64 %rd11, [%rd1+8];\n",
+        "    ld.global.u64 %rd12, [%rd1+16];\n    ld.global.u64 %rd13, [%rd1+32];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd14, [%rd1+40];\n    ld.global.u64 %rd15, [%rd1+64];\n",
+        "    ld.global.u64 %rd16, [%rd1+72];\n    shl.b64 %rd17, %rd4, 3;\n",
+        "    add.u64 %rd18, %rd12, %rd17;\n    ld.global.f64 %fd1, [%rd18];\n",
+        "    mov.f64 %fd2, 0d0000000000000000;\n    mov.f64 %fd3, 0d0000000000000000;\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u64 %rd19, 0;\nL_b:\n    setp.ge.u64 %p2, %rd19, %rd5;\n",
+        "    @%p2 bra L_store;\n    mad.lo.u64 %rd20, %rd19, %rd6, %rd8;\n",
+        "    shl.b64 %rd20, %rd20, 3;\n    add.u64 %rd18, %rd10, %rd20;\n",
+        "    ld.global.f64 %fd4, [%rd18];\n    add.u64 %rd18, %rd11, %rd20;\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.f64 %fd5, [%rd18];\n    mad.lo.u64 %rd21, %rd19, %rd7, %rd9;\n",
+        "    shl.b64 %rd21, %rd21, 3;\n    add.u64 %rd18, %rd13, %rd21;\n",
+        "    ld.global.f64 %fd6, [%rd18];\n    add.u64 %rd18, %rd14, %rd21;\n",
+        "    ld.global.f64 %fd7, [%rd18];\n    fma.rn.f64 %fd2, %fd6, %fd4, %fd2;\n"
+    )
+    s = vt_cat5(s,
+        "    mul.rn.f64 %fd8, %fd7, %fd5;\n    mul.rn.f64 %fd9, %fd8, %fd1;\n",
+        "    add.rn.f64 %fd2, %fd2, %fd9;\n    add.rn.f64 %fd2, %fd2, %fd9;\n",
+        "    mul.rn.f64 %fd10, %fd4, %fd4;\n    fma.rn.f64 %fd3, %fd7, %fd10, %fd3;\n",
+        "    add.u64 %rd19, %rd19, 1;\n    bra L_b;\n"
+    )
+    s = vt_cat5(s,
+        "L_store:\n    add.u64 %rd18, %rd15, %rd17;\n    st.global.f64 [%rd18], %fd2;\n",
+        "    add.u64 %rd18, %rd16, %rd17;\n    st.global.f64 [%rd18], %fd3;\n",
+        "L_done:\n    ret;\n}\n", ""
+    )
+    VT_PTX_EPI_BWD_DC = s
+    VT_PTX_EPI_BWD_DC_READY = 1
+    s
+}
+
+pub fn ptx_ac_ssm_bptt_dh() -> string with Mut {
+    if VT_PTX_BPTT_DH_READY == 1 { return VT_PTX_BPTT_DH }
+    var s = vt_ptx_header("ac_ssm_bptt_dh")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<20>;\n    .reg .f64 %fd<10>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.u64 %rd5, [%rd2+8];\n"
+    )
+    s = vt_cat5(s,
+        "    div.u64 %rd6, %rd4, %rd5;\n    rem.u64 %rd7, %rd4, %rd5;\n",
+        "    ld.global.u64 %rd8, [%rd1+32];\n    ld.global.u64 %rd9, [%rd1+48];\n",
+        "    ld.global.u64 %rd10, [%rd1+56];\n    ld.global.u64 %rd11, [%rd1+64];\n",
+        "    ld.global.u64 %rd12, [%rd1+72];\n    mov.f64 %fd1, 0d0000000000000000;\n"
+    )
+    s = vt_cat5(s,
+        "    mov.f64 %fd2, 0d0000000000000000;\n    mov.u64 %rd13, 0;\n",
+        "L_i:\n    setp.ge.u64 %p2, %rd13, %rd5;\n    @%p2 bra L_store;\n",
+        "    mad.lo.u64 %rd14, %rd13, %rd5, %rd7;\n    shl.b64 %rd14, %rd14, 3;\n",
+        "    add.u64 %rd15, %rd8, %rd14;\n    ld.global.f64 %fd3, [%rd15];\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd16, %rd6, %rd5, %rd13;\n    shl.b64 %rd16, %rd16, 3;\n",
+        "    add.u64 %rd15, %rd9, %rd16;\n    ld.global.f64 %fd4, [%rd15];\n",
+        "    add.u64 %rd15, %rd10, %rd16;\n    ld.global.f64 %fd5, [%rd15];\n",
+        "    fma.rn.f64 %fd1, %fd4, %fd3, %fd1;\n    mul.rn.f64 %fd6, %fd3, %fd3;\n"
+    )
+    s = vt_cat5(s,
+        "    fma.rn.f64 %fd2, %fd5, %fd6, %fd2;\n    add.u64 %rd13, %rd13, 1;\n",
+        "    bra L_i;\nL_store:\n    shl.b64 %rd17, %rd4, 3;\n",
+        "    add.u64 %rd15, %rd11, %rd17;\n    st.global.f64 [%rd15], %fd1;\n",
+        "    add.u64 %rd15, %rd12, %rd17;\n    st.global.f64 [%rd15], %fd2;\nL_done:\n    ret;\n}\n"
+    )
+    VT_PTX_BPTT_DH = s
+    VT_PTX_BPTT_DH_READY = 1
+    s
+}
+
+pub fn ptx_ac_ssm_bptt_da() -> string with Mut {
+    if VT_PTX_BPTT_DA_READY == 1 { return VT_PTX_BPTT_DA }
+    var s = vt_ptx_header("ac_ssm_bptt_da")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<22>;\n    .reg .f64 %fd<12>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.u64 %rd5, [%rd2+0];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd6, [%rd2+8];\n    div.u64 %rd7, %rd4, %rd6;\n",
+        "    rem.u64 %rd8, %rd4, %rd6;\n    ld.global.u64 %rd9, [%rd1+0];\n",
+        "    ld.global.u64 %rd10, [%rd1+8];\n    ld.global.u64 %rd11, [%rd1+32];\n",
+        "    ld.global.u64 %rd12, [%rd1+48];\n    ld.global.u64 %rd13, [%rd1+56];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd14, [%rd1+80];\n    shl.b64 %rd15, %rd4, 3;\n",
+        "    add.u64 %rd16, %rd11, %rd15;\n    ld.global.f64 %fd1, [%rd16];\n",
+        "    add.u64 %rd17, %rd14, %rd15;\n    ld.global.f64 %fd2, [%rd17];\n",
+        "    mov.u64 %rd18, 0;\nL_b:\n    setp.ge.u64 %p2, %rd18, %rd5;\n    @%p2 bra L_store;\n"
+    )
+    s = vt_cat5(s,
+        "    mad.lo.u64 %rd19, %rd18, %rd6, %rd7;\n    shl.b64 %rd19, %rd19, 3;\n",
+        "    add.u64 %rd16, %rd12, %rd19;\n    ld.global.f64 %fd3, [%rd16];\n",
+        "    add.u64 %rd16, %rd13, %rd19;\n    ld.global.f64 %fd4, [%rd16];\n",
+        "    mad.lo.u64 %rd20, %rd18, %rd6, %rd8;\n    shl.b64 %rd20, %rd20, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd16, %rd9, %rd20;\n    ld.global.f64 %fd5, [%rd16];\n",
+        "    add.u64 %rd16, %rd10, %rd20;\n    ld.global.f64 %fd6, [%rd16];\n",
+        "    fma.rn.f64 %fd2, %fd3, %fd5, %fd2;\n    mul.rn.f64 %fd7, %fd4, %fd1;\n",
+        "    mul.rn.f64 %fd8, %fd7, %fd6;\n    add.rn.f64 %fd2, %fd2, %fd8;\n"
+    )
+    s = vt_cat5(s,
+        "    add.rn.f64 %fd2, %fd2, %fd8;\n    add.u64 %rd18, %rd18, 1;\n",
+        "    bra L_b;\nL_store:\n    st.global.f64 [%rd17], %fd2;\nL_done:\n    ret;\n}\n",
+        "", ""
+    )
+    VT_PTX_BPTT_DA = s
+    VT_PTX_BPTT_DA_READY = 1
+    s
+}
+
+pub fn ptx_ac_ssm_bptt_db() -> string with Mut {
+    if VT_PTX_BPTT_DB_READY == 1 { return VT_PTX_BPTT_DB }
+    var s = vt_ptx_header("ac_ssm_bptt_db")
+    s = vt_cat5(s,
+        "    .reg .pred %p<4>;\n    .reg .b32 %r<4>;\n",
+        "    .reg .b64 %rd<20>;\n    .reg .f64 %fd<12>;\n",
+        "    ld.param.u64 %rd1, [p0];\n    ld.param.u64 %rd2, [p1];\n",
+        "    ld.param.u64 %rd3, [p4];\n"
+    )
+    s = vt_cat5(s,
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n",
+        "    mov.u32 %r3, %tid.x;\n    mad.lo.u32 %r1, %r1, %r2, %r3;\n",
+        "    cvt.u64.u32 %rd4, %r1;\n    setp.ge.u64 %p1, %rd4, %rd3;\n",
+        "    @%p1 bra L_done;\n    ld.global.u64 %rd5, [%rd2+0];\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.u64 %rd6, [%rd2+8];\n    ld.global.u64 %rd7, [%rd1+16];\n",
+        "    ld.global.u64 %rd8, [%rd1+24];\n    ld.global.u64 %rd9, [%rd1+40];\n",
+        "    ld.global.u64 %rd10, [%rd1+48];\n    ld.global.u64 %rd11, [%rd1+56];\n",
+        "    ld.global.u64 %rd12, [%rd1+88];\n    shl.b64 %rd13, %rd4, 3;\n"
+    )
+    s = vt_cat5(s,
+        "    add.u64 %rd14, %rd9, %rd13;\n    ld.global.f64 %fd1, [%rd14];\n",
+        "    add.u64 %rd15, %rd12, %rd13;\n    ld.global.f64 %fd2, [%rd15];\n",
+        "    mov.u64 %rd16, 0;\nL_b:\n    setp.ge.u64 %p2, %rd16, %rd5;\n",
+        "    @%p2 bra L_store;\n    mad.lo.u64 %rd17, %rd16, %rd6, %rd4;\n"
+    )
+    s = vt_cat5(s,
+        "    shl.b64 %rd17, %rd17, 3;\n    add.u64 %rd14, %rd10, %rd17;\n",
+        "    ld.global.f64 %fd3, [%rd14];\n    add.u64 %rd14, %rd11, %rd17;\n",
+        "    ld.global.f64 %fd4, [%rd14];\n    add.u64 %rd14, %rd7, %rd17;\n",
+        "    ld.global.f64 %fd5, [%rd14];\n    add.u64 %rd14, %rd8, %rd17;\n"
+    )
+    s = vt_cat5(s,
+        "    ld.global.f64 %fd6, [%rd14];\n    fma.rn.f64 %fd2, %fd3, %fd5, %fd2;\n",
+        "    mul.rn.f64 %fd7, %fd4, %fd1;\n    mul.rn.f64 %fd8, %fd7, %fd6;\n",
+        "    add.rn.f64 %fd2, %fd2, %fd8;\n    add.rn.f64 %fd2, %fd2, %fd8;\n",
+        "    add.u64 %rd16, %rd16, 1;\n    bra L_b;\n"
+    )
+    s = vt_cat5(s,
+        "L_store:\n    st.global.f64 [%rd15], %fd2;\nL_done:\n    ret;\n}\n",
+        "", "", ""
+    )
+    VT_PTX_BPTT_DB = s
+    VT_PTX_BPTT_DB_READY = 1
+    s
+}
+
+// ============================================================================
+// Deterministic CPU Fallback Helpers & PTX-Dispatched Kernels
+// ============================================================================
+
+fn vt_xor4(a: i64, b: i64) -> i64 with Div {
+    let b0 = ((a % 2) + (b % 2)) % 2
+    let b1 = (((a / 2) % 2) + ((b / 2) % 2)) % 2
+    let b2 = (((a / 4) % 2) + ((b / 4) % 2)) % 2
+    let b3 = (((a / 8) % 2) + ((b / 8) % 2)) % 2
+    b0 + 2 * b1 + 4 * b2 + 8 * b3
+}
+
+fn vt_cd_sigma4(a: i64, b: i64, bits: i64) -> i64 with Div {
+    if a == 0 || b == 0 { return 1 }
+    if bits <= 1 { return -1 }
+    var half: i64 = 1
+    if bits == 4 { half = 8 }
+    else if bits == 3 { half = 4 }
+    else if bits == 2 { half = 2 }
+    let a_hi = a >= half
+    let b_hi = b >= half
+    let a_lo = a % half
+    let b_lo = b % half
+    if !a_hi && !b_hi { return vt_cd_sigma4(a_lo, b_lo, bits - 1) }
+    if !a_hi && b_hi { return vt_cd_sigma4(b_lo, a_lo, bits - 1) }
+    if a_hi && !b_hi {
+        if b_lo == 0 { return vt_cd_sigma4(a_lo, 0, bits - 1) }
+        else { return 0 - vt_cd_sigma4(a_lo, b_lo, bits - 1) }
+    }
+    if b_lo == 0 { return 0 - vt_cd_sigma4(0, a_lo, bits - 1) }
+    vt_cd_sigma4(b_lo, a_lo, bits - 1)
+}
+
+fn vt_bit_at(val: i64, idx: i64) -> i64 with Mut, Div {
+    var v = val
+    var i: i64 = 0
+    while i < idx {
+        v = v / 2
+        i = i + 1
+    }
+    v % 2
+}
+
+fn vt_pireus_sigma(phase: i64, a: i64, b: i64) -> f64 with Mut, Div {
+    let base = vt_cd_sigma4(a, b, 4)
+    if phase == 0 {
+        return if base < 0 { -1.0 } else { 1.0 }
+    }
+    var tw: i64 = 0
+    var i: i64 = 0
+    while i < 4 {
+        if vt_bit_at(a, i) == 1 {
+            var j: i64 = 0
+            while j < 4 {
+                if vt_bit_at(b, j) == 1 {
+                    tw = (tw + vt_bit_at(phase, i * 4 + j)) % 2
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    if tw == 1 {
+        if base < 0 { 1.0 } else { -1.0 }
+    } else {
+        if base < 0 { -1.0 } else { 1.0 }
+    }
+}
+
+pub fn vram_epistemic_linear_2jet(
+    x: EpistemicVramTensor,
+    w: EpistemicVramTensor,
+    y: EpistemicVramTensor,
+    meta_ptrs_dptr: i64,
+    meta_dims_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let b_dim = x.rows
+    let d_in = x.cols
+    let d_out = w.cols
+    let total = b_dim * d_out
+    if gpu_runtime_init() == 1 {
+        var ptrs_host: [i64; 6] = [x.val_dptr, x.var_dptr, w.val_dptr, w.var_dptr, y.val_dptr, y.var_dptr]
+        var dims_host: [i64; 3] = [b_dim, d_in, d_out]
+        __sounio_gpu_htod_f64(meta_ptrs_dptr, &ptrs_host, 6)
+        __sounio_gpu_htod_f64(meta_dims_dptr, &dims_host, 3)
+        let block_x: i64 = 256
+        let grid_x: i64 = (total + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_epistemic_linear_2jet(), "epistemic_linear_2jet",
+            grid_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, total
+        )
+        if rc == 1 { return 1 }
+    }
+    var b: i64 = 0
+    while b < b_dim {
+        var j: i64 = 0
+        while j < d_out {
+            var val_acc: f64 = 0.0
+            var var_acc: f64 = 0.0
+            var k: i64 = 0
+            while k < d_in {
+                let xv = read_f64(x.val_dptr, b * d_in + k)
+                let xs = read_f64(x.var_dptr, b * d_in + k)
+                let wv = read_f64(w.val_dptr, k * d_out + j)
+                let ws = read_f64(w.var_dptr, k * d_out + j)
+                val_acc = val_acc + xv * wv
+                var_acc = var_acc + (xv * xv) * ws + xs * (wv * wv)
+                k = k + 1
+            }
+            write_f64(y.val_dptr, b * d_out + j, val_acc)
+            write_f64(y.var_dptr, b * d_out + j, var_acc)
+            j = j + 1
+        }
+        b = b + 1
+    }
+    0
+}
+
+pub fn vram_pireus_gf2_twist(
+    a_dptr: i64,
+    x_dptr: i64,
+    out_dptr: i64,
+    phase_mask: i64,
+    batch_size: i64
+) -> i64 with Mut, Div, Panic {
+    let total = batch_size * 16
+    if gpu_runtime_init() == 1 {
+        let block_x: i64 = 256
+        let grid_x: i64 = (total + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_pireus_gf2_twist(), "pireus_gf2_twist",
+            grid_x, block_x, a_dptr, x_dptr, out_dptr, phase_mask, total
+        )
+        if rc == 1 { return 1 }
+    }
+    var b: i64 = 0
+    while b < batch_size {
+        var k: i64 = 0
+        while k < 16 {
+            var acc: f64 = 0.0
+            var j: i64 = 0
+            while j < 16 {
+                let a_idx = vt_xor4(k, j)
+                let av = read_f64(a_dptr, a_idx)
+                let xv = read_f64(x_dptr, b * 16 + j)
+                acc = acc + av * xv * vt_pireus_sigma(phase_mask, a_idx, j)
+                j = j + 1
+            }
+            write_f64(out_dptr, b * 16 + k, acc)
+            k = k + 1
+        }
+        b = b + 1
+    }
+    0
+}
+
+pub fn vram_ac_ssm_scan_step(
+    h_cur: EpistemicVramTensor,
+    u_in: EpistemicVramTensor,
+    a_stiefel: GpuTensorF64,
+    b_gain: GpuTensorF64,
+    pireus_dptr: i64,
+    h_next: EpistemicVramTensor,
+    alpha: f64,
+    q_noise: f64,
+    meta_ptrs_dptr: i64,
+    meta_cfg_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let batch_size = h_cur.rows
+    let d_state = h_cur.cols
+    let total = batch_size * d_state
+    if gpu_runtime_init() == 1 {
+        var ptrs_host: [i64; 9] = [
+            h_cur.val_dptr, h_cur.var_dptr, u_in.val_dptr, u_in.var_dptr,
+            a_stiefel.dptr, b_gain.dptr, pireus_dptr, h_next.val_dptr, h_next.var_dptr
+        ]
+        var cfg_host: [i64; 3] = [d_state, f64_to_bits(alpha), f64_to_bits(q_noise)]
+        __sounio_gpu_htod_f64(meta_ptrs_dptr, &ptrs_host, 9)
+        __sounio_gpu_htod_f64(meta_cfg_dptr, &cfg_host, 3)
+        let block_x: i64 = 256
+        let grid_x: i64 = (total + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_ac_ssm_scan_step(), "ac_ssm_scan_step",
+            grid_x, block_x, meta_ptrs_dptr, meta_cfg_dptr, 0, 0, total
+        )
+        if rc == 1 { return 1 }
+    }
+    var b: i64 = 0
+    while b < batch_size {
+        var i: i64 = 0
+        while i < d_state {
+            var val_acc: f64 = 0.0
+            var var_acc: f64 = 0.0
+            var k: i64 = 0
+            while k < d_state {
+                let a_ik = read_f64(a_stiefel.dptr, i * d_state + k)
+                let hv = read_f64(h_cur.val_dptr, b * d_state + k)
+                let hs = read_f64(h_cur.var_dptr, b * d_state + k)
+                val_acc = val_acc + a_ik * hv
+                var_acc = var_acc + (a_ik * a_ik) * hs
+                k = k + 1
+            }
+            let bg = read_f64(b_gain.dptr, i)
+            let uv = read_f64(u_in.val_dptr, b * d_state + i)
+            let us = read_f64(u_in.var_dptr, b * d_state + i)
+            let pv = read_f64(pireus_dptr, b * d_state + i)
+            val_acc = val_acc + bg * uv + alpha * pv
+            var_acc = var_acc + (bg * bg) * us + q_noise
+            write_f64(h_next.val_dptr, b * d_state + i, val_acc)
+            write_f64(h_next.var_dptr, b * d_state + i, var_acc)
+            i = i + 1
+        }
+        b = b + 1
+    }
+    0
+}
+
+pub fn vram_mse_nll_backward(
+    y: EpistemicVramTensor,
+    target_dptr: i64,
+    dy: EpistemicVramTensor,
+    meta_grads_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let n = y.rows * y.cols
+    if gpu_runtime_init() == 1 {
+        var grads_host: [i64; 2] = [dy.val_dptr, dy.var_dptr]
+        __sounio_gpu_htod_f64(meta_grads_dptr, &grads_host, 2)
+        let block_x: i64 = 256
+        let grid_x: i64 = (n + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_mse_nll_backward(), "mse_nll_backward",
+            grid_x, block_x, y.val_dptr, y.var_dptr, target_dptr, meta_grads_dptr, n
+        )
+        if rc == 1 { return 1 }
+    }
+    let nf = n as f64
+    let var_floor: f64 = 0.000001
+    var i: i64 = 0
+    while i < n {
+        let yv = read_f64(y.val_dptr, i)
+        let ys = read_f64(y.var_dptr, i)
+        let tv = read_f64(target_dptr, i)
+        let err = yv - tv
+        let s2 = if ys > var_floor { ys } else { var_floor }
+        let inv_s2 = 1.0 / s2
+        let dv = err * (1.0 + inv_s2) / nf
+        var ds: f64 = 0.0
+        if ys > var_floor {
+            ds = 0.5 * (inv_s2 - (err * err) * inv_s2 * inv_s2) / nf
+        }
+        write_f64(dy.val_dptr, i, dv)
+        write_f64(dy.var_dptr, i, ds)
+        i = i + 1
+    }
+    0
+}
+
+pub fn vram_stiefel_retract(
+    a: GpuTensorF64,
+    grad_a: GpuTensorF64,
+    work_sym: GpuTensorF64,
+    lr: f64,
+    meta_cfg_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let rows = a.rows
+    let cols = a.cols
+    if gpu_runtime_init() == 1 {
+        var cfg_host: [i64; 3] = [rows, cols, f64_to_bits(lr)]
+        __sounio_gpu_htod_f64(meta_cfg_dptr, &cfg_host, 3)
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_stiefel_retract(), "stiefel_retract",
+            1, 1, a.dptr, grad_a.dptr, work_sym.dptr, meta_cfg_dptr, 1
+        )
+        if rc == 1 { return 1 }
+    }
+    // 1. Symmetric tangent projection: sym = 0.5 * (A^T G + G^T A)
+    var i: i64 = 0
+    while i < cols {
+        var j: i64 = 0
+        while j < cols {
+            var acc: f64 = 0.0
+            var k: i64 = 0
+            while k < rows {
+                let a_ki = read_f64(a.dptr, k * cols + i)
+                let g_kj = read_f64(grad_a.dptr, k * cols + j)
+                let g_ki = read_f64(grad_a.dptr, k * cols + i)
+                let a_kj = read_f64(a.dptr, k * cols + j)
+                acc = acc + a_ki * g_kj + g_ki * a_kj
+                k = k + 1
+            }
+            write_f64(work_sym.dptr, i * cols + j, 0.5 * acc)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    // 2. Tangent step: A <- A - lr * (G - A * sym)
+    var r: i64 = 0
+    while r < rows {
+        var c: i64 = 0
+        while c < cols {
+            var proj: f64 = 0.0
+            var k: i64 = 0
+            while k < cols {
+                proj = proj + read_f64(a.dptr, r * cols + k) * read_f64(work_sym.dptr, k * cols + c)
+                k = k + 1
+            }
+            let grad_tan = read_f64(grad_a.dptr, r * cols + c) - proj
+            let updated = read_f64(a.dptr, r * cols + c) - lr * grad_tan
+            write_f64(a.dptr, r * cols + c, updated)
+            c = c + 1
+        }
+        r = r + 1
+    }
+    // 3. 2-pass Modified Gram-Schmidt retraction -> ||A^T A - I||_F < 1e-13
+    var pass: i64 = 0
+    while pass < 2 {
+        var col: i64 = 0
+        while col < cols {
+            var prev: i64 = 0
+            while prev < col {
+                var dot: f64 = 0.0
+                var rr: i64 = 0
+                while rr < rows {
+                    dot = dot + read_f64(a.dptr, rr * cols + prev) * read_f64(a.dptr, rr * cols + col)
+                    rr = rr + 1
+                }
+                rr = 0
+                while rr < rows {
+                    let v = read_f64(a.dptr, rr * cols + col) - dot * read_f64(a.dptr, rr * cols + prev)
+                    write_f64(a.dptr, rr * cols + col, v)
+                    rr = rr + 1
+                }
+                prev = prev + 1
+            }
+            var n2: f64 = 0.0
+            var rr: i64 = 0
+            while rr < rows {
+                let v = read_f64(a.dptr, rr * cols + col)
+                n2 = n2 + v * v
+                rr = rr + 1
+            }
+            let norm = vt_sqrt(n2)
+            if norm > 0.000000000000001 {
+                let inv = 1.0 / norm
+                rr = 0
+                while rr < rows {
+                    write_f64(a.dptr, rr * cols + col, read_f64(a.dptr, rr * cols + col) * inv)
+                    rr = rr + 1
+                }
+            }
+            col = col + 1
+        }
+        pass = pass + 1
+    }
+    0
+}
+
+pub fn vram_fill_f64(dptr: i64, val: f64, n: i64, meta_cfg_dptr: i64) -> i64 with Mut, Div, Panic {
+    if n <= 0 { return 0 }
+    if gpu_runtime_init() == 1 {
+        var cfg_host: [i64; 1] = [f64_to_bits(val)]
+        __sounio_gpu_htod_f64(meta_cfg_dptr, &cfg_host, 1)
+        let block_x: i64 = 256
+        let grid_x: i64 = (n + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_fill_f64(), "fill_f64",
+            grid_x, block_x, dptr, meta_cfg_dptr, 0, 0, n
+        )
+        if rc == 1 { return 1 }
+    }
+    var i: i64 = 0
+    while i < n {
+        write_f64(dptr, i, val)
+        i = i + 1
+    }
+    0
+}
+
+pub fn vram_sgd_clamp_f64(
+    w_dptr: i64,
+    g_dptr: i64,
+    lr: f64,
+    lo: f64,
+    hi: f64,
+    n: i64,
+    meta_cfg_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    if n <= 0 { return 0 }
+    if gpu_runtime_init() == 1 {
+        var cfg_host: [i64; 3] = [f64_to_bits(lr), f64_to_bits(lo), f64_to_bits(hi)]
+        __sounio_gpu_htod_f64(meta_cfg_dptr, &cfg_host, 3)
+        let block_x: i64 = 256
+        let grid_x: i64 = (n + block_x - 1) / block_x
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx_sgd_clamp_f64(), "sgd_clamp_f64",
+            grid_x, block_x, w_dptr, g_dptr, meta_cfg_dptr, 0, n
+        )
+        if rc == 1 { return 1 }
+    }
+    var i: i64 = 0
+    while i < n {
+        var wv = read_f64(w_dptr, i) - lr * read_f64(g_dptr, i)
+        if wv < lo { wv = lo }
+        if wv > hi { wv = hi }
+        write_f64(w_dptr, i, wv)
+        i = i + 1
+    }
+    0
+}
+
+pub fn vram_epistemic_linear_2jet_bwd(
+    h: EpistemicVramTensor,
+    c: EpistemicVramTensor,
+    dy: EpistemicVramTensor,
+    dh: EpistemicVramTensor,
+    dc_val_dptr: i64,
+    dc_var_dptr: i64,
+    meta_ptrs_dptr: i64,
+    meta_dims_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let b_dim = h.rows
+    let d_in = h.cols
+    let d_out = c.cols
+    let total_dh = b_dim * d_in
+    let total_dc = d_in * d_out
+    if gpu_runtime_init() == 1 {
+        var ptrs_host: [i64; 10] = [
+            h.val_dptr, h.var_dptr, c.val_dptr, c.var_dptr,
+            dy.val_dptr, dy.var_dptr, dh.val_dptr, dh.var_dptr,
+            dc_val_dptr, dc_var_dptr
+        ]
+        var dims_host: [i64; 3] = [b_dim, d_in, d_out]
+        __sounio_gpu_htod_f64(meta_ptrs_dptr, &ptrs_host, 10)
+        __sounio_gpu_htod_f64(meta_dims_dptr, &dims_host, 3)
+        let block_x: i64 = 256
+        let rc1 = __sounio_gpu_launch_ptx_1d(
+            ptx_epistemic_bwd_dh(), "epistemic_bwd_dh",
+            (total_dh + block_x - 1) / block_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, total_dh
+        )
+        let rc2 = __sounio_gpu_launch_ptx_1d(
+            ptx_epistemic_bwd_dc(), "epistemic_bwd_dc",
+            (total_dc + block_x - 1) / block_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, total_dc
+        )
+        if rc1 == 1 && rc2 == 1 { return 1 }
+    }
+    var b: i64 = 0
+    while b < b_dim {
+        var k: i64 = 0
+        while k < d_in {
+            let hv = read_f64(h.val_dptr, b * d_in + k)
+            var dv_acc: f64 = 0.0
+            var ds_acc: f64 = 0.0
+            var j: i64 = 0
+            while j < d_out {
+                let dyv = read_f64(dy.val_dptr, b * d_out + j)
+                let dys = read_f64(dy.var_dptr, b * d_out + j)
+                let cv = read_f64(c.val_dptr, k * d_out + j)
+                let cs = read_f64(c.var_dptr, k * d_out + j)
+                dv_acc = dv_acc + dyv * cv + 2.0 * dys * cs * hv
+                ds_acc = ds_acc + dys * cv * cv
+                j = j + 1
+            }
+            write_f64(dh.val_dptr, b * d_in + k, dv_acc)
+            write_f64(dh.var_dptr, b * d_in + k, ds_acc)
+            k = k + 1
+        }
+        b = b + 1
+    }
+    var k: i64 = 0
+    while k < d_in {
+        var j: i64 = 0
+        while j < d_out {
+            let cv = read_f64(c.val_dptr, k * d_out + j)
+            var gv_acc: f64 = 0.0
+            var gs_acc: f64 = 0.0
+            var bb: i64 = 0
+            while bb < b_dim {
+                let hv = read_f64(h.val_dptr, bb * d_in + k)
+                let hs = read_f64(h.var_dptr, bb * d_in + k)
+                let dyv = read_f64(dy.val_dptr, bb * d_out + j)
+                let dys = read_f64(dy.var_dptr, bb * d_out + j)
+                gv_acc = gv_acc + dyv * hv + 2.0 * dys * hs * cv
+                gs_acc = gs_acc + dys * hv * hv
+                bb = bb + 1
+            }
+            write_f64(dc_val_dptr, k * d_out + j, gv_acc)
+            write_f64(dc_var_dptr, k * d_out + j, gs_acc)
+            j = j + 1
+        }
+        k = k + 1
+    }
+    0
+}
+
+pub fn vram_ac_ssm_bptt_step(
+    h_cur: EpistemicVramTensor,
+    u_t: EpistemicVramTensor,
+    a_stiefel: GpuTensorF64,
+    b_gain: GpuTensorF64,
+    dh_next: EpistemicVramTensor,
+    dh_cur: EpistemicVramTensor,
+    grad_a: GpuTensorF64,
+    grad_b: GpuTensorF64,
+    meta_ptrs_dptr: i64,
+    meta_dims_dptr: i64
+) -> i64 with Mut, Div, Panic {
+    let b_dim = h_cur.rows
+    let d_state = h_cur.cols
+    let total_bd = b_dim * d_state
+    let total_dd = d_state * d_state
+    if gpu_runtime_init() == 1 {
+        var ptrs_host: [i64; 12] = [
+            h_cur.val_dptr, h_cur.var_dptr, u_t.val_dptr, u_t.var_dptr,
+            a_stiefel.dptr, b_gain.dptr, dh_next.val_dptr, dh_next.var_dptr,
+            dh_cur.val_dptr, dh_cur.var_dptr, grad_a.dptr, grad_b.dptr
+        ]
+        var dims_host: [i64; 2] = [b_dim, d_state]
+        __sounio_gpu_htod_f64(meta_ptrs_dptr, &ptrs_host, 12)
+        __sounio_gpu_htod_f64(meta_dims_dptr, &dims_host, 2)
+        let block_x: i64 = 256
+        let rc1 = __sounio_gpu_launch_ptx_1d(
+            ptx_ac_ssm_bptt_da(), "ac_ssm_bptt_da",
+            (total_dd + block_x - 1) / block_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, total_dd
+        )
+        let rc2 = __sounio_gpu_launch_ptx_1d(
+            ptx_ac_ssm_bptt_db(), "ac_ssm_bptt_db",
+            (d_state + block_x - 1) / block_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, d_state
+        )
+        let rc3 = __sounio_gpu_launch_ptx_1d(
+            ptx_ac_ssm_bptt_dh(), "ac_ssm_bptt_dh",
+            (total_bd + block_x - 1) / block_x, block_x, meta_ptrs_dptr, meta_dims_dptr, 0, 0, total_bd
+        )
+        if rc1 == 1 && rc2 == 1 && rc3 == 1 { return 1 }
+    }
+    var i: i64 = 0
+    while i < d_state {
+        var k: i64 = 0
+        while k < d_state {
+            let a_ik = read_f64(a_stiefel.dptr, i * d_state + k)
+            var g_acc: f64 = read_f64(grad_a.dptr, i * d_state + k)
+            var b: i64 = 0
+            while b < b_dim {
+                let dv = read_f64(dh_next.val_dptr, b * d_state + i)
+                let ds = read_f64(dh_next.var_dptr, b * d_state + i)
+                let hv = read_f64(h_cur.val_dptr, b * d_state + k)
+                let hs = read_f64(h_cur.var_dptr, b * d_state + k)
+                g_acc = g_acc + dv * hv + 2.0 * ds * a_ik * hs
+                b = b + 1
+            }
+            write_f64(grad_a.dptr, i * d_state + k, g_acc)
+            k = k + 1
+        }
+        let bi = read_f64(b_gain.dptr, i)
+        var gb_acc: f64 = read_f64(grad_b.dptr, i)
+        var b2: i64 = 0
+        while b2 < b_dim {
+            let dv = read_f64(dh_next.val_dptr, b2 * d_state + i)
+            let ds = read_f64(dh_next.var_dptr, b2 * d_state + i)
+            let uv = read_f64(u_t.val_dptr, b2 * d_state + i)
+            let us = read_f64(u_t.var_dptr, b2 * d_state + i)
+            gb_acc = gb_acc + dv * uv + 2.0 * ds * bi * us
+            b2 = b2 + 1
+        }
+        write_f64(grad_b.dptr, i, gb_acc)
+        i = i + 1
+    }
+    var bb: i64 = 0
+    while bb < b_dim {
+        var k: i64 = 0
+        while k < d_state {
+            var dhv: f64 = 0.0
+            var dhs: f64 = 0.0
+            var ii: i64 = 0
+            while ii < d_state {
+                let a_ik = read_f64(a_stiefel.dptr, ii * d_state + k)
+                let dv = read_f64(dh_next.val_dptr, bb * d_state + ii)
+                let ds = read_f64(dh_next.var_dptr, bb * d_state + ii)
+                dhv = dhv + dv * a_ik
+                dhs = dhs + ds * a_ik * a_ik
+                ii = ii + 1
+            }
+            write_f64(dh_cur.val_dptr, bb * d_state + k, dhv)
+            write_f64(dh_cur.var_dptr, bb * d_state + k, dhs)
+            k = k + 1
+        }
+        bb = bb + 1
+    }
+    0
+}
+
+pub fn vram_stiefel_orthogonality_residual(a: GpuTensorF64) -> f64 with Mut, Div, Panic {
+    let rows = a.rows
+    let cols = a.cols
+    let n = rows * cols
+    var host_buf: i64 = a.dptr
+    var allocated_tmp: bool = false
+    if gpu_runtime_init() == 1 {
+        host_buf = heap_alloc(n * 8)
+        __sounio_gpu_dtoh_f64(a.dptr, host_buf, n)
+        allocated_tmp = true
+    }
+    var frob_sq: f64 = 0.0
+    var i: i64 = 0
+    while i < cols {
+        var j: i64 = 0
+        while j < cols {
+            var dot: f64 = 0.0
+            var k: i64 = 0
+            while k < rows {
+                dot = dot + read_f64(host_buf, k * cols + i) * read_f64(host_buf, k * cols + j)
+                k = k + 1
+            }
+            let target = if i == j { 1.0 } else { 0.0 }
+            let diff = dot - target
+            frob_sq = frob_sq + diff * diff
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if allocated_tmp { heap_free(host_buf) }
+    vt_sqrt(frob_sq)
+}

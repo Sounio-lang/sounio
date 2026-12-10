@@ -1,0 +1,58 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: SEDENION_RECURRENCE_CERTIFIED_PASS
+use algebra::sedenion_adaptation::{SedenionAdaptationState, sedenion_recurrence_step_i64}
+use algebra::cayley_dickson::{cd_sigma}
+
+fn protected_coefficient(h: &SedenionAdaptationState, k: i64) -> i64 with Mut, Div, Panic {
+    let i = 3 ^ k
+    let j = 10 ^ k
+    (cd_sigma(3, i as i32, 4) as i64) * h.coefficients[i as usize]
+        + (cd_sigma(10, j as i32, 4) as i64) * h.coefficients[j as usize]
+}
+
+fn online_delta(error: i64) -> i64 with Div, Panic {
+    if error < 0 { return 0 - ((0 - error + 3) / 4) }
+    (error + 3) / 4
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var h = SedenionAdaptationState { coefficients: [0; 16] }
+    h.coefficients[1] = 7
+    h.coefficients[8] = 3
+    h.coefficients[2] = 11
+    var base = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        base.coefficients[k as usize] = protected_coefficient(&h, k)
+        k = k + 1
+    }
+
+    var t: i64 = 0
+    while t < 512 {
+        // The recurrent transform flips both shared slots, then the LMS
+        // update follows a teacher that alternates signs in each regime.
+        let amp = if t < 256 { 48 } else { 0 - 32 }
+        let target = if (t & 1) == 0 { amp } else { 0 - amp }
+        let prediction = (h.coefficients[15] - h.coefficients[6]) / 2
+        if (t & 255) >= 32 && prediction != target { return 1 }
+        let eta = online_delta(target - prediction)
+        let drive = (t * 17 + 3) % 13 - 6
+        if !sedenion_recurrence_step_i64(&!h, drive, eta, 33090, 64, 32768) { return 2 }
+
+        k = 0
+        while k < 16 {
+            let previous = base.coefficients[k as usize]
+            let j = 3 ^ k
+            // Independent base recurrence on the readout, without h or eta.
+            let reflected = if j == 1 || j == 8 || j == 6 || j == 15 { 0 - previous } else { previous }
+            let input = if k == 5 || k == 12 { 2 * drive } else { 0 }
+            base.coefficients[k as usize] = reflected + input
+            if protected_coefficient(&h, k) != base.coefficients[k as usize] { return 3 }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    println("SEDENION_RECURRENCE_CERTIFIED_PASS")
+    0
+}

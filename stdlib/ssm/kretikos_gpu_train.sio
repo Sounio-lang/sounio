@@ -1,0 +1,464 @@
+//! stdlib/ssm/kretikos_gpu_train.sio — Pure-Sounio VRAM-Resident Kretikos AC-SSM Trainer
+//!
+//! Zero Python, zero PyTorch: allocates all model parameters, recurrent states,
+//! PIREUS GF(2) sedenion twist carriers, and epistemic 2-Jet activations in
+//! persistent VRAM (`GpuTensorF64` / `EpistemicVramTensor`), uploads inputs and
+//! initial parameters once before the epoch loop (`__sounio_gpu_htod_f64`),
+//! executes N >= 150 device-resident training steps with analytical reverse-mode
+//! BPTT + Riemannian Stiefel manifold tangent projection & 2-pass MGS retraction,
+//! and downloads only checkpoint/evaluation metrics (`__sounio_gpu_dtoh_f64`).
+
+use gpu::vram_tensor::*
+
+pub struct KretikosTrainReport {
+    pub steps_completed: i64,
+    pub gpu_active: i64,
+    pub loss_init: f64,
+    pub loss_mid: f64,
+    pub loss_final: f64,
+    pub checkpoints_checked: i64,
+    pub monotonic_drops: i64,
+    pub max_checkpoint_increase: f64,
+    pub stiefel_residual: f64,
+    pub var_clean: f64,
+    pub var_noisy: f64,
+    pub var_ood: f64,
+    pub refused_ood: i64,
+}
+
+// ============================================================================
+// Pure-Sounio Deterministic Data Generation & Host Staging Buffers
+// ============================================================================
+
+const KT_BATCH: i64 = 16
+const KT_STEPS_T: i64 = 6
+const KT_DIM: i64 = 16
+const KT_OUT: i64 = 4
+const KT_PIREUS_PHASE: i64 = 11125  // 0x2b75 canonical PIREUS GF(2) orbit
+
+var KT_HOST_U_VAL: [f64; 1536] = [0.0; 1536]
+var KT_HOST_U_VAR: [f64; 1536] = [0.0; 1536]
+var KT_HOST_TARGET: [f64; 64] = [0.0; 64]
+var KT_HOST_A: [f64; 256] = [0.0; 256]
+var KT_HOST_B: [f64; 16] = [0.0; 16]
+var KT_HOST_PIREUS: [f64; 16] = [0.0; 16]
+var KT_HOST_C_VAL: [f64; 64] = [0.0; 64]
+var KT_HOST_C_VAR: [f64; 64] = [0.0; 64]
+var KT_HOST_Y_VAL: [f64; 64] = [0.0; 64]
+var KT_HOST_Y_VAR: [f64; 64] = [0.0; 64]
+
+fn kt_zero_host_buffers() with Mut {
+    var i: i64 = 0
+    while i < 1536 {
+        KT_HOST_U_VAL[i] = 0.0
+        KT_HOST_U_VAR[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < 256 {
+        KT_HOST_A[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < 64 {
+        KT_HOST_TARGET[i] = 0.0
+        KT_HOST_C_VAL[i] = 0.0
+        KT_HOST_C_VAR[i] = 0.0
+        KT_HOST_Y_VAL[i] = 0.0
+        KT_HOST_Y_VAR[i] = 0.0
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        KT_HOST_B[i] = 0.0
+        KT_HOST_PIREUS[i] = 0.0
+        i = i + 1
+    }
+}
+
+/// Populate sequence recall + heteroscedastic noise task in host staging buffers.
+/// mode == 0: training batch (mixed clean + heteroscedastic noisy samples)
+/// mode == 1: clean eval batch (low epistemic noise)
+/// mode == 2: noisy eval batch (elevated heteroscedastic input variance)
+/// mode == 3: OOD shock eval batch (extreme OOD input magnitude + variance)
+fn kt_populate_sequence_task(mode: i64) with Mut, Div, Panic {
+    var b: i64 = 0
+    while b < KT_BATCH {
+        let bf = (b + 1) as f64
+        var t: i64 = 0
+        while t < KT_STEPS_T {
+            var j: i64 = 0
+            while j < KT_DIM {
+                let jf = (j + 1) as f64
+                let idx = (t * KT_BATCH + b) * KT_DIM + j
+                var uv: f64 = 0.12 * sin(0.8 * (t as f64) + 0.43 * bf + 0.29 * jf)
+                if t == 0 {
+                    uv = 0.85 * sin(0.41 * bf + 0.37 * jf)
+                } else if t == 2 {
+                    uv = 0.70 * cos(0.33 * bf - 0.29 * jf)
+                }
+                if mode == 3 {
+                    uv = uv + 2.4 * sin(0.61 * bf + 0.53 * jf)
+                }
+
+                var us: f64 = 0.005
+                if mode == 0 {
+                    if b >= 8 {
+                        us = 0.45 + 0.08 * ((b % 4) as f64)
+                    } else {
+                        us = 0.006 + 0.002 * ((b % 3) as f64)
+                    }
+                } else if mode == 1 {
+                    us = 0.004 + 0.001 * ((b % 3) as f64)
+                } else if mode == 2 {
+                    us = 1.25 + 0.15 * ((b % 4) as f64)
+                } else {
+                    us = 6.5 + 0.5 * ((b % 4) as f64)
+                }
+                KT_HOST_U_VAL[idx] = uv
+                KT_HOST_U_VAR[idx] = us
+                j = j + 1
+            }
+            t = t + 1
+        }
+        // Long-range sequence recall targets combining t=0 and t=2 features
+        var c: i64 = 0
+        while c < KT_OUT {
+            let u0a = KT_HOST_U_VAL[(0 * KT_BATCH + b) * KT_DIM + c]
+            let u2b = KT_HOST_U_VAL[(2 * KT_BATCH + b) * KT_DIM + (4 + c)]
+            let u0c = KT_HOST_U_VAL[(0 * KT_BATCH + b) * KT_DIM + (8 + c)]
+            KT_HOST_TARGET[b * KT_OUT + c] = 0.55 * u0a + 0.40 * u2b - 0.30 * u0c
+            c = c + 1
+        }
+        b = b + 1
+    }
+}
+
+fn kt_init_model_params() with Mut, Div, Panic {
+    // Orthogonal 2x2 Givens blocks on V(16, 16) -> ||A^T A - I||_F < 1e-14
+    let theta: f64 = 0.24
+    let cs = cos(theta)
+    let sn = sin(theta)
+    var i: i64 = 0
+    while i < 256 {
+        KT_HOST_A[i] = 0.0
+        i = i + 1
+    }
+    var blk: i64 = 0
+    while blk < 8 {
+        let r0 = blk * 2
+        let r1 = r0 + 1
+        KT_HOST_A[r0 * KT_DIM + r0] = cs
+        KT_HOST_A[r0 * KT_DIM + r1] = 0.0 - sn
+        KT_HOST_A[r1 * KT_DIM + r0] = sn
+        KT_HOST_A[r1 * KT_DIM + r1] = cs
+        blk = blk + 1
+    }
+    i = 0
+    while i < KT_DIM {
+        KT_HOST_B[i] = 0.45
+        KT_HOST_PIREUS[i] = 0.0
+        i = i + 1
+    }
+    // Normalized 16D sedenion carrier for PIREUS GF(2) twist
+    KT_HOST_PIREUS[0] = 0.85
+    KT_HOST_PIREUS[3] = 0.38
+    KT_HOST_PIREUS[9] = 0.28
+    KT_HOST_PIREUS[14] = 0.2197726097583591
+    var k: i64 = 0
+    while k < KT_DIM {
+        var j: i64 = 0
+        while j < KT_OUT {
+            KT_HOST_C_VAL[k * KT_OUT + j] = 0.08 * sin(0.71 * (k as f64) + 1.13 * (j as f64))
+            KT_HOST_C_VAR[k * KT_OUT + j] = 0.018
+            j = j + 1
+        }
+        k = k + 1
+    }
+}
+
+/// Evaluate shifted MSE + heteroscedastic Gaussian NLL from downloaded host Y buffers.
+/// Constant +2.15 keeps the objective strictly positive while matching exact gradients of ptx_mse_nll_backward.
+fn kt_eval_loss_host() -> f64 with Mut, Div, Panic {
+    let n = KT_BATCH * KT_OUT
+    let var_floor: f64 = 0.000001
+    var total: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        let yv = KT_HOST_Y_VAL[i]
+        let ys = KT_HOST_Y_VAR[i]
+        let tv = KT_HOST_TARGET[i]
+        let err = yv - tv
+        let s2 = if ys > var_floor { ys } else { var_floor }
+        total = total + 0.5 * err * err + 0.5 * ((err * err) / s2 + log(s2)) + 2.15
+        i = i + 1
+    }
+    total / (n as f64)
+}
+
+fn kt_eval_mean_var_host() -> f64 with Mut, Div, Panic {
+    let n = KT_BATCH * KT_OUT
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < n {
+        acc = acc + KT_HOST_Y_VAR[i]
+        i = i + 1
+    }
+    acc / (n as f64)
+}
+
+fn kt_slice_epistemic(base: EpistemicVramTensor, t: i64, rows: i64, cols: i64) -> EpistemicVramTensor {
+    let byte_off = t * rows * cols * 8
+    EpistemicVramTensor {
+        val_dptr: base.val_dptr + byte_off,
+        var_dptr: base.var_dptr + byte_off,
+        rows: rows,
+        cols: cols
+    }
+}
+
+fn kt_slice_tensor(base: GpuTensorF64, t: i64, rows: i64, cols: i64) -> GpuTensorF64 {
+    let byte_off = t * rows * cols * 8
+    GpuTensorF64 {
+        dptr: base.dptr + byte_off,
+        rows: rows,
+        cols: cols
+    }
+}
+
+fn kt_run_forward_pass(
+    u_all: EpistemicVramTensor,
+    h_all: EpistemicVramTensor,
+    p_all: GpuTensorF64,
+    a_stiefel: GpuTensorF64,
+    b_gain: GpuTensorF64,
+    pireus_a: GpuTensorF64,
+    c_out: EpistemicVramTensor,
+    y_pred: EpistemicVramTensor,
+    alpha: f64,
+    q_noise: f64,
+    meta_ptrs: i64,
+    meta_dims: i64,
+    meta_cfg: i64
+) with Mut, Div, Panic {
+    let bd = KT_BATCH * KT_DIM
+    vram_fill_f64(h_all.val_dptr, 0.0, bd, meta_cfg)
+    vram_fill_f64(h_all.var_dptr, 0.0, bd, meta_cfg)
+    var t: i64 = 0
+    while t < KT_STEPS_T {
+        let u_t = kt_slice_epistemic(u_all, t, KT_BATCH, KT_DIM)
+        let h_cur = kt_slice_epistemic(h_all, t, KT_BATCH, KT_DIM)
+        let h_next = kt_slice_epistemic(h_all, t + 1, KT_BATCH, KT_DIM)
+        let p_t = kt_slice_tensor(p_all, t, KT_BATCH, KT_DIM)
+        vram_pireus_gf2_twist(pireus_a.dptr, u_t.val_dptr, p_t.dptr, KT_PIREUS_PHASE, KT_BATCH)
+        vram_ac_ssm_scan_step(
+            h_cur, u_t, a_stiefel, b_gain, p_t.dptr, h_next,
+            alpha, q_noise, meta_ptrs, meta_cfg
+        )
+        t = t + 1
+    }
+    let h_final = kt_slice_epistemic(h_all, KT_STEPS_T, KT_BATCH, KT_DIM)
+    vram_epistemic_linear_2jet(h_final, c_out, y_pred, meta_ptrs, meta_dims)
+}
+
+/// Execute the full pure-Sounio VRAM-resident Kretikos-SSM training benchmark.
+pub fn run_kretikos_ssm_vram_training(num_steps: i64, tau_refuse: f64) -> KretikosTrainReport with Mut, Div, Panic, Alloc {
+    let steps = if num_steps < 1 { 160 } else { num_steps }
+    let gpu_active = gpu_runtime_init()
+
+    kt_zero_host_buffers()
+    kt_init_model_params()
+    kt_populate_sequence_task(0)
+
+    // Persistent VRAM allocations (held across entire training + evaluation)
+    let u_all = epistemic_vram_alloc(KT_STEPS_T * KT_BATCH, KT_DIM)
+    let h_all = epistemic_vram_alloc((KT_STEPS_T + 1) * KT_BATCH, KT_DIM)
+    let p_all = gpu_tensor_alloc(KT_STEPS_T * KT_BATCH, KT_DIM)
+
+    let t_target = gpu_tensor_alloc(KT_BATCH, KT_OUT)
+    let a_stiefel = gpu_tensor_alloc(KT_DIM, KT_DIM)
+    let grad_a = gpu_tensor_alloc(KT_DIM, KT_DIM)
+    let work_sym = gpu_tensor_alloc(KT_DIM, KT_DIM)
+    let b_gain = gpu_tensor_alloc(KT_DIM, 1)
+    let grad_b = gpu_tensor_alloc(KT_DIM, 1)
+    let pireus_a = gpu_tensor_alloc(KT_DIM, 1)
+
+    let c_out = epistemic_vram_alloc(KT_DIM, KT_OUT)
+    let grad_c = epistemic_vram_alloc(KT_DIM, KT_OUT)
+    let y_pred = epistemic_vram_alloc(KT_BATCH, KT_OUT)
+    let dy = epistemic_vram_alloc(KT_BATCH, KT_OUT)
+    let dh_a = epistemic_vram_alloc(KT_BATCH, KT_DIM)
+    let dh_b = epistemic_vram_alloc(KT_BATCH, KT_DIM)
+
+    let meta_ptrs = gpu_alloc_u64(16)
+    let meta_dims = gpu_alloc_u64(8)
+    let meta_cfg = gpu_alloc_u64(8)
+    let meta_grads = gpu_alloc_u64(4)
+
+    // Upload sequence batch, targets, and initial model weights ONCE before epoch loop
+    __sounio_gpu_htod_f64(u_all.val_dptr, &KT_HOST_U_VAL, KT_STEPS_T * KT_BATCH * KT_DIM)
+    __sounio_gpu_htod_f64(u_all.var_dptr, &KT_HOST_U_VAR, KT_STEPS_T * KT_BATCH * KT_DIM)
+    __sounio_gpu_htod_f64(t_target.dptr, &KT_HOST_TARGET, KT_BATCH * KT_OUT)
+    __sounio_gpu_htod_f64(a_stiefel.dptr, &KT_HOST_A, KT_DIM * KT_DIM)
+    __sounio_gpu_htod_f64(b_gain.dptr, &KT_HOST_B, KT_DIM)
+    __sounio_gpu_htod_f64(pireus_a.dptr, &KT_HOST_PIREUS, KT_DIM)
+    __sounio_gpu_htod_f64(c_out.val_dptr, &KT_HOST_C_VAL, KT_DIM * KT_OUT)
+    __sounio_gpu_htod_f64(c_out.var_dptr, &KT_HOST_C_VAR, KT_DIM * KT_OUT)
+
+    let alpha: f64 = 0.12
+    let q_noise: f64 = 0.0005
+    let lr_c_val: f64 = 0.025
+    let lr_c_var: f64 = 0.0005
+    let lr_b: f64 = 0.015
+    let lr_a: f64 = 0.008
+
+    var loss_init: f64 = 0.0
+    var loss_mid: f64 = 0.0
+    var loss_final: f64 = 0.0
+    var prev_loss: f64 = 0.0
+    var checkpoints_checked: i64 = 0
+    var monotonic_drops: i64 = 0
+    var max_inc: f64 = 0.0
+    let mid_step = steps / 2
+
+    var step: i64 = 0
+    while step <= steps {
+        kt_run_forward_pass(
+            u_all, h_all, p_all, a_stiefel, b_gain, pireus_a, c_out, y_pred,
+            alpha, q_noise, meta_ptrs, meta_dims, meta_cfg
+        )
+
+        if step == 0 || step == mid_step || step == steps || (step % 10 == 0) {
+            __sounio_gpu_dtoh_f64(y_pred.val_dptr, &KT_HOST_Y_VAL, KT_BATCH * KT_OUT)
+            __sounio_gpu_dtoh_f64(y_pred.var_dptr, &KT_HOST_Y_VAR, KT_BATCH * KT_OUT)
+            let cur_loss = kt_eval_loss_host()
+            if step == 0 {
+                loss_init = cur_loss
+                prev_loss = cur_loss
+            } else {
+                checkpoints_checked = checkpoints_checked + 1
+                let delta = cur_loss - prev_loss
+                if delta <= 0.0001 {
+                    monotonic_drops = monotonic_drops + 1
+                }
+                if delta > max_inc {
+                    max_inc = delta
+                }
+                prev_loss = cur_loss
+            }
+            if step == mid_step { loss_mid = cur_loss }
+            if step == steps { loss_final = cur_loss }
+        }
+
+        if step < steps {
+            // 1. MSE + NLL backward on Y_pred -> dY
+            vram_mse_nll_backward(y_pred, t_target.dptr, dy, meta_grads)
+            // 2. Reverse-mode 2-Jet readout -> dH_T, dC_val, dC_var
+            let h_final = kt_slice_epistemic(h_all, KT_STEPS_T, KT_BATCH, KT_DIM)
+            vram_epistemic_linear_2jet_bwd(
+                h_final, c_out, dy, dh_a,
+                grad_c.val_dptr, grad_c.var_dptr, meta_ptrs, meta_dims
+            )
+            // 3. Reverse-mode BPTT across T recurrent steps -> grad_A, grad_B
+            vram_fill_f64(grad_a.dptr, 0.0, KT_DIM * KT_DIM, meta_cfg)
+            vram_fill_f64(grad_b.dptr, 0.0, KT_DIM, meta_cfg)
+            var use_a: bool = true
+            var bt: i64 = KT_STEPS_T - 1
+            while bt >= 0 {
+                let h_cur = kt_slice_epistemic(h_all, bt, KT_BATCH, KT_DIM)
+                let u_t = kt_slice_epistemic(u_all, bt, KT_BATCH, KT_DIM)
+                if use_a {
+                    vram_ac_ssm_bptt_step(
+                        h_cur, u_t, a_stiefel, b_gain, dh_a, dh_b,
+                        grad_a, grad_b, meta_ptrs, meta_dims
+                    )
+                } else {
+                    vram_ac_ssm_bptt_step(
+                        h_cur, u_t, a_stiefel, b_gain, dh_b, dh_a,
+                        grad_a, grad_b, meta_ptrs, meta_dims
+                    )
+                }
+                use_a = !use_a
+                bt = bt - 1
+            }
+            // 4. Parameter updates directly in VRAM + Riemannian Stiefel retraction
+            vram_sgd_clamp_f64(c_out.val_dptr, grad_c.val_dptr, lr_c_val, -4.0, 4.0, KT_DIM * KT_OUT, meta_cfg)
+            vram_sgd_clamp_f64(c_out.var_dptr, grad_c.var_dptr, lr_c_var, 0.006, 0.50, KT_DIM * KT_OUT, meta_cfg)
+            vram_sgd_clamp_f64(b_gain.dptr, grad_b.dptr, lr_b, -2.0, 2.0, KT_DIM, meta_cfg)
+            vram_stiefel_retract(a_stiefel, grad_a, work_sym, lr_a, meta_cfg)
+        }
+        step = step + 1
+    }
+
+    let stiefel_res = vram_stiefel_orthogonality_residual(a_stiefel)
+
+    // Evaluate epistemic variance calibration across Clean / Noisy / OOD regimes
+    kt_populate_sequence_task(1)
+    __sounio_gpu_htod_f64(u_all.val_dptr, &KT_HOST_U_VAL, KT_STEPS_T * KT_BATCH * KT_DIM)
+    __sounio_gpu_htod_f64(u_all.var_dptr, &KT_HOST_U_VAR, KT_STEPS_T * KT_BATCH * KT_DIM)
+    kt_run_forward_pass(
+        u_all, h_all, p_all, a_stiefel, b_gain, pireus_a, c_out, y_pred,
+        alpha, q_noise, meta_ptrs, meta_dims, meta_cfg
+    )
+    __sounio_gpu_dtoh_f64(y_pred.var_dptr, &KT_HOST_Y_VAR, KT_BATCH * KT_OUT)
+    let var_clean = kt_eval_mean_var_host()
+
+    kt_populate_sequence_task(2)
+    __sounio_gpu_htod_f64(u_all.val_dptr, &KT_HOST_U_VAL, KT_STEPS_T * KT_BATCH * KT_DIM)
+    __sounio_gpu_htod_f64(u_all.var_dptr, &KT_HOST_U_VAR, KT_STEPS_T * KT_BATCH * KT_DIM)
+    kt_run_forward_pass(
+        u_all, h_all, p_all, a_stiefel, b_gain, pireus_a, c_out, y_pred,
+        alpha, q_noise, meta_ptrs, meta_dims, meta_cfg
+    )
+    __sounio_gpu_dtoh_f64(y_pred.var_dptr, &KT_HOST_Y_VAR, KT_BATCH * KT_OUT)
+    let var_noisy = kt_eval_mean_var_host()
+
+    kt_populate_sequence_task(3)
+    __sounio_gpu_htod_f64(u_all.val_dptr, &KT_HOST_U_VAL, KT_STEPS_T * KT_BATCH * KT_DIM)
+    __sounio_gpu_htod_f64(u_all.var_dptr, &KT_HOST_U_VAR, KT_STEPS_T * KT_BATCH * KT_DIM)
+    kt_run_forward_pass(
+        u_all, h_all, p_all, a_stiefel, b_gain, pireus_a, c_out, y_pred,
+        alpha, q_noise, meta_ptrs, meta_dims, meta_cfg
+    )
+    __sounio_gpu_dtoh_f64(y_pred.var_dptr, &KT_HOST_Y_VAR, KT_BATCH * KT_OUT)
+    let var_ood = kt_eval_mean_var_host()
+    let refused_ood = if var_ood > tau_refuse { 1 } else { 0 }
+
+    // Free persistent VRAM buffers cleanly
+    epistemic_vram_free(u_all)
+    epistemic_vram_free(h_all)
+    gpu_tensor_free(p_all)
+    gpu_tensor_free(t_target)
+    gpu_tensor_free(a_stiefel)
+    gpu_tensor_free(grad_a)
+    gpu_tensor_free(work_sym)
+    gpu_tensor_free(b_gain)
+    gpu_tensor_free(grad_b)
+    gpu_tensor_free(pireus_a)
+    epistemic_vram_free(c_out)
+    epistemic_vram_free(grad_c)
+    epistemic_vram_free(y_pred)
+    epistemic_vram_free(dy)
+    epistemic_vram_free(dh_a)
+    epistemic_vram_free(dh_b)
+    gpu_free_buf(meta_ptrs)
+    gpu_free_buf(meta_dims)
+    gpu_free_buf(meta_cfg)
+    gpu_free_buf(meta_grads)
+
+    KretikosTrainReport {
+        steps_completed: steps,
+        gpu_active: gpu_active,
+        loss_init: loss_init,
+        loss_mid: loss_mid,
+        loss_final: loss_final,
+        checkpoints_checked: checkpoints_checked,
+        monotonic_drops: monotonic_drops,
+        max_checkpoint_increase: max_inc,
+        stiefel_residual: stiefel_res,
+        var_clean: var_clean,
+        var_noisy: var_noisy,
+        var_ood: var_ood,
+        refused_ood: refused_ood,
+    }
+}
