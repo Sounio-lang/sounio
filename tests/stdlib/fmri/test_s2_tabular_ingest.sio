@@ -1,0 +1,138 @@
+//@ run-pass
+//@ expect-stdout: S2_TABULAR_INGEST_OK
+// ADR-036 Station S2 verification:
+// - Exact IEEE-754 f64 <-> ISO C %.17g decimal formatting & parsing
+// - Typed tabular ingestion (TrialRtTable, RoiTimeseriesTable, CovariateTable) with SHA-256 provenance
+// - Optional 1,000,000-row streaming/chunked NumericBuffer round-trip when <in.csv> <out.csv> args passed
+
+use math::pure::{abs}
+use fmri::tabular_ingest::{
+    parse_f64_exact, format_f64_17g_into, sha256_string_hex,
+    ingest_trial_rt_csv, trial_rt_at, trial_correct_at, trial_cond_at, trial_rt_table_close,
+    trial_rt_status, trial_rt_count, trial_rt_sha256,
+    ingest_roi_timeseries_csv, roi_value_at, roi_weight_at, roi_timeseries_table_close,
+    roi_table_status, roi_table_n_tr, roi_table_n_rois,
+    ingest_covariates_csv, covariate_at, covariate_table_close,
+    covariate_table_status, covariate_table_n_rows, covariate_table_n_cols,
+    roundtrip_numeric_csv_17g
+}
+
+fn buf_to_str(buf: &[i8; 64], n: i64) -> string with Mut, Div, Panic {
+    var s = ""
+    var i: i64 = 0
+    while i < n {
+        let ch = buf[i as usize] as i64
+        s = str_concat(s, str_from_bytes_1(ch))
+        i = i + 1
+    }
+    s
+}
+
+fn str_from_bytes_1(c: i64) -> string with Panic {
+    let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    if c >= 32 && c <= 126 {
+        return str_slice(ascii, c - 32, c - 31)
+    }
+    if c == 10 { return "\n" }
+    if c == 9 { return "\t" }
+    "?"
+}
+
+fn check_17g(x: f64, expected: string) -> bool with IO, Mut, Div, Panic {
+    var out: [i8; 64] = [0; 64]
+    let n = format_f64_17g_into(x, &!out)
+    let got = buf_to_str(&out, n)
+    if !str_eq(got, expected) {
+        print("S2_FMT_MISMATCH expected="); print(expected); print(" got="); print(got); print("\n")
+        return false
+    }
+    let parsed = parse_f64_exact(got, 0, str_len(got))
+    if f64_to_bits(parsed) != f64_to_bits(x) {
+        print("S2_PARSE_BITS_MISMATCH for "); print(expected); print("\n")
+        return false
+    }
+    true
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Div, Panic {
+    // 1. Exact IEEE-754 <-> %.17g round-trip edge cases
+    if !check_17g(0.0, "0") { return 1 }
+    if !check_17g(1.0, "1") { return 2 }
+    if !check_17g(0.1, "0.10000000000000001") { return 3 }
+    if !check_17g(0.3, "0.29999999999999999") { return 4 }
+    if !check_17g(3.141592653589793, "3.1415926535897931") { return 5 }
+    if !check_17g(-12345.678901234567, "-12345.678901234567") { return 6 }
+    if !check_17g(1.2345678901234567e-5, "1.2345678901234568e-05") { return 7 }
+    if !check_17g(1.2345678901234567e20, "1.2345678901234567e+20") { return 8 }
+    if !check_17g(5.0e-324, "4.9406564584124654e-324") { return 9 }
+    if !check_17g(1.0e-4, "0.0001") { return 10 }
+
+    // 2. Typed tabular ingestion smoke tests over temp files
+    let rt_csv = "rt_sec,correct,cond\n0.425,1,1\n0.612,1,2\n0.105,0,1\n"
+    let rt_path = "/tmp/s2_unit_rt.csv"
+    var rt_buf: [i8; 256] = [0; 256]
+    let rt_len = str_len(rt_csv)
+    var i: i64 = 0
+    while i < rt_len { rt_buf[i as usize] = str_char_at(rt_csv, i); i = i + 1 }
+    if write_file(rt_path, rt_buf, rt_len) < 0 { return 11 }
+    let rt_tab = ingest_trial_rt_csv(rt_path, "rt_sec", "correct", "cond", true, "bids-events", "1.0", 1048576)
+    var rt_rc: i32 = 0
+    if trial_rt_status(&rt_tab) != 0 || trial_rt_count(&rt_tab) != 3 { rt_rc = 12 }
+    else if abs(trial_rt_at(&rt_tab, 0) - 425.0) > 1.0e-12 || trial_correct_at(&rt_tab, 2) != 0 || trial_cond_at(&rt_tab, 1) != 2 { rt_rc = 13 }
+    else if !str_eq(trial_rt_sha256(&rt_tab), sha256_string_hex(rt_csv)) { rt_rc = 14 }
+    trial_rt_table_close(rt_tab)
+    if rt_rc != 0 { return rt_rc }
+
+    let roi_csv = "insula,parietal,dmn,weight\n1000.5,2000.25,1500.125,0.85\n1001.25,1999.5,1501.0,0.92\n"
+    let roi_path = "/tmp/s2_unit_roi.csv"
+    var roi_buf: [i8; 256] = [0; 256]
+    let roi_len = str_len(roi_csv)
+    i = 0
+    while i < roi_len { roi_buf[i as usize] = str_char_at(roi_csv, i); i = i + 1 }
+    if write_file(roi_path, roi_buf, roi_len) < 0 { return 15 }
+    let roi_tab = ingest_roi_timeseries_csv(roi_path, 3, true, "conn", "22a", 1048576)
+    var roi_rc: i32 = 0
+    if roi_table_status(&roi_tab) != 0 || roi_table_n_tr(&roi_tab) != 2 || roi_table_n_rois(&roi_tab) != 3 { roi_rc = 16 }
+    else if abs(roi_value_at(&roi_tab, 1, 2) - 1501.0) > 1.0e-12 || abs(roi_weight_at(&roi_tab, 0) - 0.85) > 1.0e-12 { roi_rc = 17 }
+    roi_timeseries_table_close(roi_tab)
+    if roi_rc != 0 { return roi_rc }
+
+    let cov_csv = "age,fd,group\n24.5,0.12,1\n31.0,0.08,0\n"
+    let cov_path = "/tmp/s2_unit_cov.csv"
+    var cov_buf: [i8; 256] = [0; 256]
+    let cov_len = str_len(cov_csv)
+    i = 0
+    while i < cov_len { cov_buf[i as usize] = str_char_at(cov_csv, i); i = i + 1 }
+    if write_file(cov_path, cov_buf, cov_len) < 0 { return 18 }
+    let cov_tab = ingest_covariates_csv(cov_path, 3, "spm12", "7771", 1048576)
+    var cov_rc: i32 = 0
+    if covariate_table_status(&cov_tab) != 0 || covariate_table_n_rows(&cov_tab) != 2 || covariate_table_n_cols(&cov_tab) != 3 { cov_rc = 19 }
+    else if abs(covariate_at(&cov_tab, 0, 1) - 0.12) > 1.0e-12 || abs(covariate_at(&cov_tab, 1, 0) - 31.0) > 1.0e-12 { cov_rc = 20 }
+    covariate_table_close(cov_tab)
+    if cov_rc != 0 { return cov_rc }
+
+    // 3. Optional CLI round-trip gate: <bin> <in.csv> <out.csv>
+    if arg_count() >= 2 {
+        let in_path = get_arg(0)
+        let out_path = get_arg(1)
+        let res = roundtrip_numeric_csv_17g(in_path, out_path, 65536, 67108864)
+        if res.status != 0 {
+            print("S2_ROUNDTRIP_FAIL status="); println(res.status)
+            return 21
+        }
+        print("S2_ROUNDTRIP_ROWS="); println(res.n_rows)
+        print("S2_ROUNDTRIP_COLS="); println(res.n_cols)
+        print("S2_ROUNDTRIP_CHUNKS="); println(res.n_chunks)
+        print("S2_ROUNDTRIP_PEAK_BYTES="); println(res.peak_buffer_bytes)
+        print("S2_ROUNDTRIP_IN_BYTES="); println(res.in_bytes)
+        print("S2_ROUNDTRIP_OUT_BYTES="); println(res.out_bytes)
+        print("S2_ROUNDTRIP_IN_SHA256="); print(res.in_sha256_hex); print("\n")
+        print("S2_ROUNDTRIP_OUT_SHA256="); print(res.out_sha256_hex); print("\n")
+        if !str_eq(res.in_sha256_hex, res.out_sha256_hex) {
+            return 22
+        }
+    }
+
+    print("S2_TABULAR_INGEST_OK\n")
+    0
+}

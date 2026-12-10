@@ -1,0 +1,654 @@
+// fmri::errors_in_variables — Measurement-Error Disattenuation, SIMEX, & N-28 Lineage Refusal (ADR-036 S6 + N-28)
+//
+// Implements:
+// - SourceLineage token set & lineage_overlaps(a, b) exact provenance intersection
+// - N-28 Refusal Contract:
+//   * eiv_disattenuate_independent & eiv_simex_independent refuse with EivRefusal::SharedMeasurementLineage
+//     when lineage_overlaps(x.lineage, y.lineage) is true
+//   * Strict panic entry points (eiv_disattenuate_independent_strict, eiv_simex_independent_strict)
+//     halt loudly via panic() on shared measurement lineage
+// - Classical reliability disattenuation (beta_OLS / lambda_x) + delta-method SE
+// - Quadratic SIMEX (Cook & Stefanski 1994): B=200, zeta in {0, 0.5, 1.0, 1.5, 2.0}, extrapolated to zeta=-1
+// - Dependent-error EIV with K - 1 replicate covariance divisor (ADR-036 §6 N-28)
+//
+// References:
+// - Carroll, Ruppert, Stefanski & Crainiceanu (2006), Measurement Error in Nonlinear Models
+// - Cook & Stefanski (1994), JASA 89(428):1314-1328 (SIMEX)
+// - ADR-036 §4 (S6) & §6 (N-28)
+
+use math::pure::{abs, cos, ln, pi, sqrt, is_finite}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_new, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close
+}
+
+// ============================================================================
+// SOURCE LINEAGE & N-28 REFUSAL CONTRACT
+// ============================================================================
+
+pub struct SourceLineage {
+    pub sources: [i64; 16],
+    pub n_sources: i64,
+    pub run_id: i64,
+}
+
+pub fn lineage_empty() -> SourceLineage {
+    SourceLineage { sources: [0; 16], n_sources: 0, run_id: 0 }
+}
+
+pub fn lineage_single(source_id: i64, run_id: i64) -> SourceLineage with Mut, Panic {
+    var s = lineage_empty()
+    s.sources[0] = source_id
+    s.n_sources = 1
+    s.run_id = run_id
+    s
+}
+
+pub fn lineage_add(lin: &!SourceLineage, source_id: i64) with Mut, Panic {
+    var i: i64 = 0
+    while i < (*lin).n_sources {
+        if (*lin).sources[i as usize] == source_id { return }
+        i = i + 1
+    }
+    if (*lin).n_sources < 16 {
+        (*lin).sources[(*lin).n_sources as usize] = source_id
+        (*lin).n_sources = (*lin).n_sources + 1
+    }
+}
+
+pub fn lineage_overlaps(a: &SourceLineage, b: &SourceLineage) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < (*a).n_sources {
+        let sa = (*a).sources[i as usize]
+        var j: i64 = 0
+        while j < (*b).n_sources {
+            if sa == (*b).sources[j as usize] {
+                return true
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub enum EivRefusal {
+    Ok,
+    SharedMeasurementLineage,
+    InvalidReliability,
+    InvalidSampleSize,
+    ZeroVariance,
+}
+
+pub fn eiv_refusal_code(r: EivRefusal) -> i64 {
+    if r == EivRefusal::Ok {
+        return 0
+    }
+    if r == EivRefusal::SharedMeasurementLineage {
+        return 1
+    }
+    if r == EivRefusal::InvalidReliability {
+        return 2
+    }
+    if r == EivRefusal::InvalidSampleSize {
+        return 3
+    }
+    4
+}
+
+pub struct EivVariable {
+    pub values: [f64; 256],
+    pub n: i64,
+    pub reliability: f64,
+    pub reliability_se: f64,
+    pub error_var: f64,
+    pub lineage: SourceLineage,
+}
+
+pub fn eiv_var_new(
+    vals: &[f64; 256],
+    n: i64,
+    reliability: f64,
+    reliability_se: f64,
+    error_var: f64,
+    lineage: SourceLineage
+) -> EivVariable with Mut, Panic {
+    var out = EivVariable {
+        values: [0.0; 256],
+        n: n,
+        reliability: reliability,
+        reliability_se: reliability_se,
+        error_var: error_var,
+        lineage: lineage,
+    }
+    var i: i64 = 0
+    while i < n && i < 256 {
+        out.values[i as usize] = vals[i as usize]
+        i = i + 1
+    }
+    out
+}
+
+pub struct EivResult {
+    pub valid: bool,
+    pub refusal: EivRefusal,
+    pub refusal_code: i64,
+    pub n: i64,
+    pub naive_slope: f64,
+    pub naive_se: f64,
+    pub naive_r: f64,
+    pub corrected_slope: f64,
+    pub corrected_se: f64,
+    pub intercept: f64,
+    pub simex_gamma0: f64,
+    pub simex_gamma1: f64,
+    pub simex_gamma2: f64,
+    pub error_cov_xy: f64,
+    pub error_var_x: f64,
+}
+
+fn eiv_refused_result(refusal: EivRefusal, n: i64) -> EivResult {
+    EivResult {
+        valid: false,
+        refusal: refusal,
+        refusal_code: eiv_refusal_code(refusal),
+        n: n,
+        naive_slope: 0.0,
+        naive_se: 0.0,
+        naive_r: 0.0,
+        corrected_slope: 0.0,
+        corrected_se: 0.0,
+        intercept: 0.0,
+        simex_gamma0: 0.0,
+        simex_gamma1: 0.0,
+        simex_gamma2: 0.0,
+        error_cov_xy: 0.0,
+        error_var_x: 0.0,
+    }
+}
+
+struct OlsStats {
+    ok: bool,
+    slope: f64,
+    intercept: f64,
+    se_slope: f64,
+    r: f64,
+    var_x: f64,
+    var_y: f64,
+    cov_xy: f64,
+}
+
+fn finish_ols_stats(
+    n: i64,
+    mx: f64,
+    my: f64,
+    sxx: f64,
+    syy: f64,
+    sxy: f64,
+    rss: f64
+) -> OlsStats with Mut, Div, Panic {
+    let slope = sxy / sxx
+    let intercept = my - slope * mx
+    let s2 = rss / ((n - 2) as f64)
+    let se_slope = sqrt(s2 / sxx)
+    let r = if syy > 1.0e-30 { sxy / (sqrt(sxx) * sqrt(syy)) } else { 0.0 }
+    let df1 = (n - 1) as f64
+    OlsStats {
+        ok: true,
+        slope: slope,
+        intercept: intercept,
+        se_slope: se_slope,
+        r: r,
+        var_x: sxx / df1,
+        var_y: syy / df1,
+        cov_xy: sxy / df1,
+    }
+}
+
+fn compute_ols(x: &[f64; 256], y: &[f64; 256], n: i64) -> OlsStats with Mut, Div, Panic {
+    if n < 3 {
+        return OlsStats { ok: false, slope: 0.0, intercept: 0.0, se_slope: 0.0, r: 0.0, var_x: 0.0, var_y: 0.0, cov_xy: 0.0 }
+    }
+    var sx = 0.0
+    var sy = 0.0
+    var i: i64 = 0
+    while i < n {
+        sx = sx + x[i as usize]
+        sy = sy + y[i as usize]
+        i = i + 1
+    }
+    let nf = n as f64
+    let mx = sx / nf
+    let my = sy / nf
+    var sxx = 0.0
+    var syy = 0.0
+    var sxy = 0.0
+    i = 0
+    while i < n {
+        let dx = x[i as usize] - mx
+        let dy = y[i as usize] - my
+        sxx = sxx + dx * dx
+        syy = syy + dy * dy
+        sxy = sxy + dx * dy
+        i = i + 1
+    }
+    if sxx <= 1.0e-30 {
+        return OlsStats { ok: false, slope: 0.0, intercept: 0.0, se_slope: 0.0, r: 0.0, var_x: 0.0, var_y: 0.0, cov_xy: 0.0 }
+    }
+    let slope = sxy / sxx
+    let intercept = my - slope * mx
+    var rss = 0.0
+    i = 0
+    while i < n {
+        let res = y[i as usize] - (intercept + slope * x[i as usize])
+        rss = rss + res * res
+        i = i + 1
+    }
+    finish_ols_stats(n, mx, my, sxx, syy, sxy, rss)
+}
+
+fn compute_ols_buf(x: &NumericBuffer, y: &NumericBuffer, n: i64) -> OlsStats with Mut, Div, Panic {
+    if n < 3 {
+        return OlsStats { ok: false, slope: 0.0, intercept: 0.0, se_slope: 0.0, r: 0.0, var_x: 0.0, var_y: 0.0, cov_xy: 0.0 }
+    }
+    var sx = 0.0
+    var sy = 0.0
+    var i: i64 = 0
+    while i < n {
+        sx = sx + numeric_buffer_at(x, i)
+        sy = sy + numeric_buffer_at(y, i)
+        i = i + 1
+    }
+    let nf = n as f64
+    let mx = sx / nf
+    let my = sy / nf
+    var sxx = 0.0
+    var syy = 0.0
+    var sxy = 0.0
+    i = 0
+    while i < n {
+        let dx = numeric_buffer_at(x, i) - mx
+        let dy = numeric_buffer_at(y, i) - my
+        sxx = sxx + dx * dx
+        syy = syy + dy * dy
+        sxy = sxy + dx * dy
+        i = i + 1
+    }
+    if sxx <= 1.0e-30 {
+        return OlsStats { ok: false, slope: 0.0, intercept: 0.0, se_slope: 0.0, r: 0.0, var_x: 0.0, var_y: 0.0, cov_xy: 0.0 }
+    }
+    let slope = sxy / sxx
+    let intercept = my - slope * mx
+    var rss = 0.0
+    i = 0
+    while i < n {
+        let res = numeric_buffer_at(y, i) - (intercept + slope * numeric_buffer_at(x, i))
+        rss = rss + res * res
+        i = i + 1
+    }
+    finish_ols_stats(n, mx, my, sxx, syy, sxy, rss)
+}
+
+// ============================================================================
+// CLASSICAL RELIABILITY DISATTENUATION (REFUSES SHARED LINEAGE)
+// ============================================================================
+
+pub fn eiv_disattenuate_independent(x: &EivVariable, y: &EivVariable) -> EivResult with Mut, Div, Panic {
+    if (*x).n != (*y).n || (*x).n < 3 || (*x).n > 256 {
+        return eiv_refused_result(EivRefusal::InvalidSampleSize, (*x).n)
+    }
+    if lineage_overlaps(&(*x).lineage, &(*y).lineage) {
+        return eiv_refused_result(EivRefusal::SharedMeasurementLineage, (*x).n)
+    }
+    let lam = (*x).reliability
+    if !is_finite(lam) || lam <= 0.0 || lam > 1.0 {
+        return eiv_refused_result(EivRefusal::InvalidReliability, (*x).n)
+    }
+    let ols = compute_ols(&(*x).values, &(*y).values, (*x).n)
+    if !ols.ok {
+        return eiv_refused_result(EivRefusal::ZeroVariance, (*x).n)
+    }
+    let b_corr = ols.slope / lam
+    // Delta-method SE combining OLS slope variance and optional reliability SE
+    let term1 = ols.se_slope / lam
+    let term2 = (ols.slope * (*x).reliability_se) / (lam * lam)
+    let se_corr = sqrt(term1 * term1 + term2 * term2)
+
+    var mx = 0.0
+    var my = 0.0
+    var i: i64 = 0
+    while i < (*x).n {
+        mx = mx + (*x).values[i as usize]
+        my = my + (*y).values[i as usize]
+        i = i + 1
+    }
+    mx = mx / ((*x).n as f64)
+    my = my / ((*x).n as f64)
+
+    EivResult {
+        valid: true,
+        refusal: EivRefusal::Ok,
+        refusal_code: 0,
+        n: (*x).n,
+        naive_slope: ols.slope,
+        naive_se: ols.se_slope,
+        naive_r: ols.r,
+        corrected_slope: b_corr,
+        corrected_se: se_corr,
+        intercept: my - b_corr * mx,
+        simex_gamma0: 0.0,
+        simex_gamma1: 0.0,
+        simex_gamma2: 0.0,
+        error_cov_xy: 0.0,
+        error_var_x: if (*x).error_var > 0.0 { (*x).error_var } else { (1.0 - lam) * ols.var_x },
+    }
+}
+
+pub fn eiv_disattenuate_independent_strict(x: &EivVariable, y: &EivVariable) -> EivResult with Mut, Div, Panic {
+    if lineage_overlaps(&(*x).lineage, &(*y).lineage) {
+        panic("N-28 EIV_REFUSAL_SHARED_MEASUREMENT_LINEAGE: eiv_disattenuate_independent refused because x and y share measurement lineage")
+    }
+    let res = eiv_disattenuate_independent(x, y)
+    if !res.valid {
+        panic("eiv_disattenuate_independent_strict: estimator refused")
+    }
+    res
+}
+
+// ============================================================================
+// QUADRATIC SIMEX (COOK & STEFANSKI 1994, REFUSES SHARED LINEAGE)
+// ============================================================================
+
+fn sx_rng_next(state: &!u64) -> u64 with Mut {
+    var x = *state
+    if x == (0 as u64) { x = 0x9e3779b97f4a7c15 as u64 }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+fn sx_rng_normal(state: &!u64) -> f64 with Mut, Div, Panic {
+    let r1 = sx_rng_next(state) >> 11
+    let r2 = sx_rng_next(state) >> 11
+    var u1 = (r1 as f64) * (1.0 / 9007199254740992.0)
+    var u2 = (r2 as f64) * (1.0 / 9007199254740992.0)
+    if u1 < 1.0e-12 { u1 = 1.0e-12 }
+    if u1 > 1.0 - 1.0e-12 { u1 = 1.0 - 1.0e-12 }
+    sqrt(0.0 - 2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+}
+
+// Solve 3x3 linear system A * x = b (for quadratic fit over 5 zeta points)
+fn solve_3x3(a_in: [[f64; 3]; 3], b_in: [f64; 3]) -> [f64; 3] with Mut, Div, Panic {
+    var a = a_in
+    var b = b_in
+    var k: i64 = 0
+    while k < 3 {
+        var piv = k
+        var mx = abs(a[k as usize][k as usize])
+        var i = k + 1
+        while i < 3 {
+            if abs(a[i as usize][k as usize]) > mx {
+                mx = abs(a[i as usize][k as usize])
+                piv = i
+            }
+            i = i + 1
+        }
+        if piv != k {
+            var j: i64 = 0
+            while j < 3 {
+                let tmp = a[k as usize][j as usize]
+                a[k as usize][j as usize] = a[piv as usize][j as usize]
+                a[piv as usize][j as usize] = tmp
+                j = j + 1
+            }
+            let tb = b[k as usize]
+            b[k as usize] = b[piv as usize]
+            b[piv as usize] = tb
+        }
+        i = k + 1
+        while i < 3 {
+            let f = a[i as usize][k as usize] / a[k as usize][k as usize]
+            var j = k
+            while j < 3 {
+                a[i as usize][j as usize] = a[i as usize][j as usize] - f * a[k as usize][j as usize]
+                j = j + 1
+            }
+            b[i as usize] = b[i as usize] - f * b[k as usize]
+            i = i + 1
+        }
+        k = k + 1
+    }
+    var x: [f64; 3] = [0.0; 3]
+    k = 2
+    while k >= 0 {
+        var s = b[k as usize]
+        var j = k + 1
+        while j < 3 {
+            s = s - a[k as usize][j as usize] * x[j as usize]
+            j = j + 1
+        }
+        x[k as usize] = s / a[k as usize][k as usize]
+        k = k - 1
+    }
+    x
+}
+
+pub fn eiv_simex_independent(
+    x: &EivVariable,
+    y: &EivVariable,
+    n_boot: i64,
+    seed: u64
+) -> EivResult with Mut, Div, Panic {
+    if (*x).n != (*y).n || (*x).n < 3 || (*x).n > 256 {
+        return eiv_refused_result(EivRefusal::InvalidSampleSize, (*x).n)
+    }
+    if lineage_overlaps(&(*x).lineage, &(*y).lineage) {
+        return eiv_refused_result(EivRefusal::SharedMeasurementLineage, (*x).n)
+    }
+    let lam = (*x).reliability
+    if !is_finite(lam) || lam <= 0.0 || lam > 1.0 {
+        return eiv_refused_result(EivRefusal::InvalidReliability, (*x).n)
+    }
+    let ols = compute_ols(&(*x).values, &(*y).values, (*x).n)
+    if !ols.ok {
+        return eiv_refused_result(EivRefusal::ZeroVariance, (*x).n)
+    }
+
+    let sig_u2 = if (*x).error_var > 0.0 { (*x).error_var } else { (1.0 - lam) * ols.var_x }
+    let sig_u = sqrt(sig_u2)
+
+    let zetas: [f64; 5] = [0.0, 0.5, 1.0, 1.5, 2.0]
+    var mean_b: [f64; 5] = [0.0; 5]
+    mean_b[0] = ols.slope
+
+    var st = seed
+    var x_pert: [f64; 256] = [0.0; 256]
+    let n = (*x).n
+    let b_reps = if n_boot < 1 { 200 } else { n_boot }
+
+    var m: i64 = 1
+    while m < 5 {
+        let scale = sqrt(zetas[m as usize]) * sig_u
+        var sum_slope = 0.0
+        var b: i64 = 0
+        while b < b_reps {
+            var i: i64 = 0
+            while i < n {
+                x_pert[i as usize] = (*x).values[i as usize] + scale * sx_rng_normal(&!st)
+                i = i + 1
+            }
+            let bo = compute_ols(&x_pert, &(*y).values, n)
+            sum_slope = sum_slope + bo.slope
+            b = b + 1
+        }
+        mean_b[m as usize] = sum_slope / (b_reps as f64)
+        m = m + 1
+    }
+
+    // Fit quadratic g(zeta) = g0 + g1*zeta + g2*zeta^2 over zetas
+    var xtx: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    var xty: [f64; 3] = [0.0; 3]
+    m = 0
+    while m < 5 {
+        let z = zetas[m as usize]
+        let row: [f64; 3] = [1.0, z, z * z]
+        var r: i64 = 0
+        while r < 3 {
+            xty[r as usize] = xty[r as usize] + row[r as usize] * mean_b[m as usize]
+            var c: i64 = 0
+            while c < 3 {
+                xtx[r as usize][c as usize] = xtx[r as usize][c as usize] + row[r as usize] * row[c as usize]
+                c = c + 1
+            }
+            r = r + 1
+        }
+        m = m + 1
+    }
+    let gamma = solve_3x3(xtx, xty)
+    let b_simex = gamma[0] - gamma[1] + gamma[2]
+
+    var mx = 0.0
+    var my = 0.0
+    var i: i64 = 0
+    while i < n {
+        mx = mx + (*x).values[i as usize]
+        my = my + (*y).values[i as usize]
+        i = i + 1
+    }
+    mx = mx / (n as f64)
+    my = my / (n as f64)
+
+    EivResult {
+        valid: true,
+        refusal: EivRefusal::Ok,
+        refusal_code: 0,
+        n: n,
+        naive_slope: ols.slope,
+        naive_se: ols.se_slope,
+        naive_r: ols.r,
+        corrected_slope: b_simex,
+        corrected_se: ols.se_slope / lam,
+        intercept: my - b_simex * mx,
+        simex_gamma0: gamma[0],
+        simex_gamma1: gamma[1],
+        simex_gamma2: gamma[2],
+        error_cov_xy: 0.0,
+        error_var_x: sig_u2,
+    }
+}
+
+pub fn eiv_simex_independent_strict(
+    x: &EivVariable,
+    y: &EivVariable,
+    n_boot: i64,
+    seed: u64
+) -> EivResult with Mut, Div, Panic {
+    if lineage_overlaps(&(*x).lineage, &(*y).lineage) {
+        panic("N-28 EIV_REFUSAL_SHARED_MEASUREMENT_LINEAGE: eiv_simex_independent refused because x and y share measurement lineage")
+    }
+    let res = eiv_simex_independent(x, y, n_boot, seed)
+    if !res.valid {
+        panic("eiv_simex_independent_strict: estimator refused")
+    }
+    res
+}
+
+// ============================================================================
+// DEPENDENT-ERROR EIV WITH K - 1 COVARIANCE DIVISOR (ADR-036 §6 N-28)
+// ============================================================================
+
+// Replicate arrays x_rep[i * K + k], y_rep[i * K + k] in NumericBuffer (n rows x K replicates).
+// Computes subject means x_bar_i, y_bar_i, total sample Var(x_bar) & Cov(x_bar, y_bar),
+// within-subject replicate error variance/covariance with K - 1 divisor:
+//   sigma_u^2  = (1/n) sum_i [ 1/(K*(K-1)) sum_k (x_{ik} - x_bar_i)^2 ]
+//   sigma_uv   = (1/n) sum_i [ 1/(K*(K-1)) sum_k (x_{ik} - x_bar_i)(y_{ik} - y_bar_i) ]
+// and dependent-error corrected slope:
+//   beta_dep = (S_XY - sigma_uv) / (S_XX - sigma_u^2)
+pub fn eiv_dependent_km1(
+    x_rep: &NumericBuffer,
+    y_rep: &NumericBuffer,
+    n: i64,
+    k_rep: i64
+) -> EivResult with Alloc, Mut, Div, Panic {
+    if n < 3 || k_rep < 2 {
+        return eiv_refused_result(EivRefusal::InvalidSampleSize, n)
+    }
+
+    var xb = numeric_buffer_new(n, n * 8)
+    var yb = numeric_buffer_new(n, n * 8)
+    var sum_eu2 = 0.0
+    var sum_euv = 0.0
+    let kf = k_rep as f64
+    let km1 = (k_rep - 1) as f64
+
+    var mx_all = 0.0
+    var my_all = 0.0
+    var i: i64 = 0
+    while i < n {
+        var sx = 0.0
+        var sy = 0.0
+        var k: i64 = 0
+        while k < k_rep {
+            sx = sx + numeric_buffer_at(x_rep, i * k_rep + k)
+            sy = sy + numeric_buffer_at(y_rep, i * k_rep + k)
+            k = k + 1
+        }
+        let mx = sx / kf
+        let my = sy / kf
+        numeric_buffer_set(&!xb, i, mx)
+        numeric_buffer_set(&!yb, i, my)
+        mx_all = mx_all + mx
+        my_all = my_all + my
+
+        var wxx = 0.0
+        var wxy = 0.0
+        k = 0
+        while k < k_rep {
+            let dx = numeric_buffer_at(x_rep, i * k_rep + k) - mx
+            let dy = numeric_buffer_at(y_rep, i * k_rep + k) - my
+            wxx = wxx + dx * dx
+            wxy = wxy + dx * dy
+            k = k + 1
+        }
+        // Variance/covariance of subject mean across K replicates uses K*(K-1)
+        sum_eu2 = sum_eu2 + wxx / (kf * km1)
+        sum_euv = sum_euv + wxy / (kf * km1)
+        i = i + 1
+    }
+
+    let sig_u2 = sum_eu2 / (n as f64)
+    let sig_uv = sum_euv / (n as f64)
+    let ols = compute_ols_buf(&xb, &yb, n)
+    numeric_buffer_close(xb)
+    numeric_buffer_close(yb)
+
+    if !ols.ok {
+        return eiv_refused_result(EivRefusal::ZeroVariance, n)
+    }
+    let denom = ols.var_x - sig_u2
+    if denom <= 1.0e-12 {
+        return eiv_refused_result(EivRefusal::ZeroVariance, n)
+    }
+    let b_dep = (ols.cov_xy - sig_uv) / denom
+    mx_all = mx_all / (n as f64)
+    my_all = my_all / (n as f64)
+
+    EivResult {
+        valid: true,
+        refusal: EivRefusal::Ok,
+        refusal_code: 0,
+        n: n,
+        naive_slope: ols.slope,
+        naive_se: ols.se_slope,
+        naive_r: ols.r,
+        corrected_slope: b_dep,
+        corrected_se: ols.se_slope * (ols.var_x / denom),
+        intercept: my_all - b_dep * mx_all,
+        simex_gamma0: 0.0,
+        simex_gamma1: 0.0,
+        simex_gamma2: 0.0,
+        error_cov_xy: sig_uv,
+        error_var_x: sig_u2,
+    }
+}
