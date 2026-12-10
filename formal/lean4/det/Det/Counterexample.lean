@@ -131,11 +131,11 @@ theorem implicit_flow_needed_for_ref (ref : RefSem)
   refine ⟨B1, B2, implicitFlowWitness, fun _ _ => rfl, fun _ _ => rfl,
     witness_typed_without_implicit_flow, ?_⟩
   have ha : eval B1 Env.empty implicitFlowWitness = Val.f32 0x3F800000 := by
-    simp only [implicitFlowWitness, eval, evalList, extractF32s, B1, backendA,
-      Prim.retBase, hEq]
+    simp only [implicitFlowWitness, eval, evalList, extractBits, extractF32s, B1,
+      backendA, Prim.retBase, hEq]
   have hb : eval B2 Env.empty implicitFlowWitness = Val.f32 0x40000000 := by
-    simp only [implicitFlowWitness, eval, evalList, extractF32s, B2, backendB,
-      Prim.retBase, hNe]
+    simp only [implicitFlowWitness, eval, evalList, extractBits, extractF32s, B2,
+      backendB, Prim.retBase, hNe]
   rw [ha, hb]
   decide
 

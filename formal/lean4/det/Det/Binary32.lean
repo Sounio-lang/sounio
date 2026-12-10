@@ -333,6 +333,50 @@ theorem roundV_decode_normal (t : Tininess) (x : UInt32)
   rw [hsb, show m + 8388608 - 8388608 = m by omega]
   exact hxf
 
+/-! ## Integer, comparison, and selection contract primitives -/
+
+def i32Signed (x : UInt32) : Int :=
+  if x.toNat < 2147483648 then (x.toNat : Int) else (x.toNat : Int) - 4294967296
+
+def i32Bits (x : Int) : UInt32 :=
+  if x < 0 then UInt32.ofNat (4294967296 - x.natAbs % 4294967296)
+  else UInt32.ofNat x.toNat
+
+def i32Add (a b : UInt32) : UInt32 := UInt32.ofNat (a.toNat + b.toNat)
+
+def i32Sub (a b : UInt32) : UInt32 := UInt32.ofNat (a.toNat + 4294967296 - b.toNat)
+
+def i32Ashr (a n : UInt32) : UInt32 := i32Bits (Int.shiftRight (i32Signed a) n.toNat)
+
+def i32Shl (a n : UInt32) : UInt32 := UInt32.ofNat (a.toNat * 2 ^ n.toNat)
+
+/-- DAZ is explicit here for comparisons, even though `decode` also reads
+    exponent-zero inputs as signed zero. -/
+def dazBits (x : UInt32) : UInt32 :=
+  let f := unpack x
+  if f.e == 0 then pack ⟨f.s, 0, 0⟩ else x
+
+def compareBits (x : UInt32) : UInt32 :=
+  let y := dazBits x
+  let f := unpack y
+  if f.e == 0 && f.m == 0 then pack ⟨0, 0, 0⟩ else y
+
+def orderedKey (x : UInt32) : Nat :=
+  let y := compareBits x
+  if y.toNat < 2147483648 then 2147483648 + y.toNat else 4294967295 - y.toNat
+
+def f32Unordered (a b : UInt32) : Bool := decode a == .nan || decode b == .nan
+
+def f32Le (a b : UInt32) : Bool :=
+  if f32Unordered a b then false else orderedKey a ≤ orderedKey b
+
+def f32Ge (a b : UInt32) : Bool :=
+  if f32Unordered a b then false else orderedKey b ≤ orderedKey a
+
+def predBits (b : Bool) : UInt32 := if b then 1 else 0
+
+def selectBits (p a b : UInt32) : UInt32 := if p != 0 then a else b
+
 /-! ## Link to the `f32@Det` calculus -/
 
 /-- Concrete reference semantics for the arithmetic contract primitives.
@@ -343,6 +387,16 @@ def refSemWith (t : Tininess) (rest : RefSem) : RefSem
   | .sub, [a, b] => sub t a b
   | .mul, [a, b] => mul t a b
   | .fma, [a, b, c] => fma t a b c
+  | .bitcastF32ToI32, [a] => a
+  | .bitcastI32ToF32, [a] => a
+  | .iadd, [a, b] => i32Add a b
+  | .isub, [a, b] => i32Sub a b
+  | .ashr, [a, n] => i32Ashr a n
+  | .shl, [a, n] => i32Shl a n
+  | .cmpLe, [a, b] => predBits (f32Le a b)
+  | .cmpGe, [a, b] => predBits (f32Ge a b)
+  | .cmpUnordered, [a, b] => predBits (f32Unordered a b)
+  | .select, [p, a, b] => selectBits p a b
   | p, args => rest p args
 
 /-- `det_agree` at this reference: two backends whose contract primitives

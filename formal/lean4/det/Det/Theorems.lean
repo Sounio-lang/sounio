@@ -53,7 +53,9 @@ mutual
       ∀ {env1 env2 : Env}, EnvAgreeDet Γ env1 env2 →
       eval B1 env1 e = eval B2 env2 e
     | _, _, _, .f32Lit, _, _, _, _ => rfl
+    | _, _, _, .i32Lit, _, _, _, _ => rfl
     | _, _, _, .boolLit, _, _, _, _ => rfl
+    | _, _, _, .predLit, _, _, _, _ => rfl
     | _, _, ⟨b, .det⟩, .var hx, _, _, _, henv => henv _ b hx
     | _, _, _, .letIn (x := x) (T1 := ⟨b1, .det⟩) h1 h2, hq, _, _, henv =>
       let hv1 := det_agree_open hB1 hB2 h1 rfl henv
@@ -61,9 +63,9 @@ mutual
     | _, _, _, .letIn (x := x) (T1 := ⟨b1, .plain⟩) _ h2, hq, _, _, henv =>
       det_agree_open hB1 hB2 h2 hq (henv.extend_plain x b1 _ _)
     | _, _, _, .prim (p := p) (args := args) (q := .det) _ hargs, _, env1, env2, henv => by
-      have hlist := det_agree_list hB1 hB2 hargs rfl henv
+      have hlist := det_agree_prim_args hB1 hB2 hargs rfl henv
       simp only [eval, hlist]
-      cases extractF32s (evalList B2 env2 args) with
+      cases extractBits (evalList B2 env2 args) with
       | none => rfl
       | some bs =>
         have hp : B1.prim p bs = B2.prim p bs := (hB1 p bs).trans (hB2 p bs).symm
@@ -79,6 +81,8 @@ mutual
         | true => exact det_agree_open hB1 hB2 ht' hqb henv
         | false => exact det_agree_open hB1 hB2 he' hqb henv
       | f32 _ => rfl
+      | i32 _ => rfl
+      | pred _ => rfl
       | err => rfl
     | _, _, _, .detReduce (ord := ord) (op := op) (init := init) (xs := xs) (q := .det) _ _ hinit hxs,
         _, env1, env2, henv => by
@@ -93,7 +97,9 @@ mutual
           dsimp only
           congr 1
           exact reduceWithOrder_congr ord (fun a b => (hB1 op [a, b]).trans (hB2 op [a, b]).symm) v0 vs
+      | i32 _ => rfl
       | bool _ => rfl
+      | pred _ => rfl
       | err => rfl
     | _, _, _, .sub h1 hsub, hq, _, _, henv =>
       det_agree_open hB1 hB2 h1 (SubTy.eq_det_of_le_det hsub hq) henv
@@ -108,6 +114,18 @@ mutual
     | _, _, _, .cons h1 hs, hq, _, _, henv => by
       simp only [evalList]
       rw [det_agree_open hB1 hB2 h1 hq henv, det_agree_list hB1 hB2 hs hq henv]
+
+  theorem det_agree_prim_args {ref : RefSem} {B1 B2 : Backend}
+      (hB1 : Conf ref B1) (hB2 : Conf ref B2) :
+      ∀ {Γ : TyEnv} {es : List Term} {bs : List BaseTy} {q : DetQual},
+      HasTypePrimList Γ es bs q → q = .det →
+      ∀ {env1 env2 : Env}, EnvAgreeDet Γ env1 env2 →
+      evalList B1 env1 es = evalList B2 env2 es
+    | _, _, _, _, .nil, _, _, _, _ => rfl
+    | _, _, _, _, .cons h1 hs, hq, _, _, henv => by
+      simp only [evalList]
+      rw [det_agree_open hB1 hB2 h1 (by cases hq; rfl) henv,
+        det_agree_prim_args hB1 hB2 hs hq henv]
 end
 
 /-- Theorem 1: Cross-backend bit-identity for closed well-typed `@Det` terms. -/
@@ -144,7 +162,9 @@ private theorem hasType_vendor_plain_aux :
   | _, _, _, .vendor _, _, _, _ => rfl
   | _, _, _, .sub h1 hsub, _, _, he => SubTy.eq_plain_of_plain_le hsub (hasType_vendor_plain_aux h1 he)
   | _, _, _, .f32Lit, _, _, he => by cases he
+  | _, _, _, .i32Lit, _, _, he => by cases he
   | _, _, _, .boolLit, _, _, he => by cases he
+  | _, _, _, .predLit, _, _, he => by cases he
   | _, _, _, .var _, _, _, he => by cases he
   | _, _, _, .letIn _ _, _, _, he => by cases he
   | _, _, _, .prim _ _, _, _, he => by cases he
@@ -167,7 +187,9 @@ theorem no_forge_direct {Γ : TyEnv} {tag : Nat} {args : List Term} :
 mutual
   def replaceVendor (r : Nat → List Term → Bits) : Term → Term
     | .f32Lit b => .f32Lit b
+    | .i32Lit b => .i32Lit b
     | .boolLit b => .boolLit b
+    | .predLit b => .predLit b
     | .var x => .var x
     | .letIn x e1 e2 => .letIn x (replaceVendor r e1) (replaceVendor r e2)
     | .prim p args => .prim p (replaceVendorList r args)
@@ -194,11 +216,13 @@ mutual
       ∀ {Γ : TyEnv} {e : Term} {T : Ty},
       HasType Γ e T → HasType Γ (replaceVendor r e) T
     | _, _, _, .f32Lit => .f32Lit
+    | _, _, _, .i32Lit => .i32Lit
     | _, _, _, .boolLit => .boolLit
+    | _, _, _, .predLit => .predLit
     | _, _, _, .var hx => .var hx
     | _, _, _, .letIn h1 h2 => .letIn (no_forge_typing r h1) (no_forge_typing r h2)
     | _, _, _, .prim hlen hargs =>
-      .prim (by rw [replaceVendorList_length, hlen]) (no_forge_typing_list r hargs)
+      .prim (by rw [replaceVendorList_length, hlen]) (no_forge_typing_prim_list r hargs)
     | _, _, _, .vendor _ => .sub .f32Lit (.mk .det_le_plain)
     | _, _, _, .ite hc ht' he' =>
       .ite (no_forge_typing r hc) (no_forge_typing r ht') (no_forge_typing r he')
@@ -211,6 +235,12 @@ mutual
       HasTypeList Γ es T → HasTypeList Γ (replaceVendorList r es) T
     | _, _, _, .nil => .nil
     | _, _, _, .cons h1 hs => .cons (no_forge_typing r h1) (no_forge_typing_list r hs)
+
+  theorem no_forge_typing_prim_list (r : Nat → List Term → Bits) :
+      ∀ {Γ : TyEnv} {es : List Term} {bs : List BaseTy} {q : DetQual},
+      HasTypePrimList Γ es bs q → HasTypePrimList Γ (replaceVendorList r es) bs q
+    | _, _, _, _, .nil => .nil
+    | _, _, _, _, .cons h1 hs => .cons (no_forge_typing r h1) (no_forge_typing_prim_list r hs)
 end
 
 /- Semantic non-interference for open `@Det` terms under vendor replacement. -/
@@ -221,7 +251,9 @@ mutual
       ∀ {env1 env2 : Env}, EnvAgreeDet Γ env1 env2 →
       eval B env1 (replaceVendor r e) = eval B env2 e
     | _, _, _, .f32Lit, _, _, _, _ => rfl
+    | _, _, _, .i32Lit, _, _, _, _ => rfl
     | _, _, _, .boolLit, _, _, _, _ => rfl
+    | _, _, _, .predLit, _, _, _, _ => rfl
     | _, _, ⟨b, .det⟩, .var hx, _, _, _, henv => henv _ b hx
     | _, _, _, .letIn (x := x) (T1 := ⟨b1, .det⟩) h1 h2, hq, _, _, henv =>
       let hv1 := no_forge_eval_open B r h1 rfl henv
@@ -229,7 +261,7 @@ mutual
     | _, _, _, .letIn (x := x) (T1 := ⟨b1, .plain⟩) _ h2, hq, _, _, henv =>
       no_forge_eval_open B r h2 hq (henv.extend_plain x b1 _ _)
     | _, _, _, .prim (q := .det) _ hargs, _, env1, env2, henv => by
-      have hl := no_forge_eval_list B r hargs rfl henv
+      have hl := no_forge_eval_prim_list B r hargs rfl henv
       simp only [replaceVendor, eval, hl]
     | _, _, _, .vendor _, hq, _, _, _ => by cases hq
     | _, _, _, .ite hc ht' he', hq, env1, env2, henv => by
@@ -242,6 +274,8 @@ mutual
         | true => exact no_forge_eval_open B r ht' hqb henv
         | false => exact no_forge_eval_open B r he' hqb henv
       | f32 _ => rfl
+      | i32 _ => rfl
+      | pred _ => rfl
       | err => rfl
     | _, _, _, .detReduce (q := .det) _ _ hinit hxs, _, env1, env2, henv => by
       have hi := no_forge_eval_open B r hinit rfl henv
@@ -259,6 +293,17 @@ mutual
     | _, _, _, .cons h1 hs, hq, _, _, henv => by
       simp only [replaceVendorList, evalList]
       rw [no_forge_eval_open B r h1 hq henv, no_forge_eval_list B r hs hq henv]
+
+  theorem no_forge_eval_prim_list (B : Backend) (r : Nat → List Term → Bits) :
+      ∀ {Γ : TyEnv} {es : List Term} {bs : List BaseTy} {q : DetQual},
+      HasTypePrimList Γ es bs q → q = .det →
+      ∀ {env1 env2 : Env}, EnvAgreeDet Γ env1 env2 →
+      evalList B env1 (replaceVendorList r es) = evalList B env2 es
+    | _, _, _, _, .nil, _, _, _, _ => rfl
+    | _, _, _, _, .cons h1 hs, hq, _, _, henv => by
+      simp only [replaceVendorList, evalList]
+      rw [no_forge_eval_open B r h1 (by cases hq; rfl) henv,
+        no_forge_eval_prim_list B r hs hq henv]
 end
 
 /-- Theorem 2c (semantic non-forgeability): for any closed `@Det` term (in particular `f32@Det`),

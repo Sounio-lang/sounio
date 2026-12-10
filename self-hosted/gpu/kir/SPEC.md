@@ -86,7 +86,9 @@ kernel <name> claim=det|plain {
 One statement per line, SSA with globally unique names, every value typed:
 `%<name> <type> = <op> <operands>`. Operands are SSA values, parameters, axis variables or hex literals
 (`0x3f800000` is f32 1.0; a literal's type is the operand type of the op). Regions are `{ … }`;
-`yield` ends a reduction body.
+`yield` ends a reduction body. Scalar values in this draft are `f32`, `i32`, and `pred`; `u64` is
+parameter-only. A `pred` is the result of a comparison and is consumed by `select`; its only values are
+false and true.
 
 | Op | Meaning |
 |---|---|
@@ -94,7 +96,12 @@ One statement per line, SSA with globally unique names, every value typed:
 | `simt.map i < <n> { … }` | for each `i < n`, the body (any assignment of `i` to lanes; the body has no cross-`i` effect) |
 | `simt.load <buf> [<idx>]`, `simt.store <buf> [<idx>] <v>` | element access through the shape |
 | `det.fma<f32>`, `det.add<f32>`, `det.mul<f32>`, `det.div<f32>`, `det.sqrt<f32>` | `Det.Binary32` (fma, add, mul) and RNE div / sqrt under the contract |
-| `det.exp<f32>` | bit-for-bit the sequence in `Det.Exp.expF32`; no accuracy claim; NaN result is `0x7FC00000` |
+| `det.sub<f32>` | `Det.Binary32.sub` under the contract; every NaN result is `0x7FC00000` |
+| `det.bitcast<f32,i32>`, `det.bitcast<i32,f32>` | exact payload-preserving reinterpretation of the 32 bits, with no NaN canonicalisation: a bitcast does not create an arithmetic f32 result, so canonicalisation remains at f32 arithmetic results and stores |
+| `det.add<i32>`, `det.sub<i32>` | two's-complement wrapping 32-bit integer addition and subtraction |
+| `det.ashr<i32>`, `det.shl<i32>` | i32 arithmetic right shift and left shift by a literal amount in `0..31`, with 32-bit wrapping |
+| `det.cmp_le<f32>`, `det.cmp_ge<f32>`, `det.cmp_unordered<f32>` | f32 comparison with DAZ applied to both inputs, producing a `pred`; ordered comparisons are false for an unordered input |
+| `det.select<f32>` | select the second operand when the first `pred` is true and the third when it is false; the selected f32 bits are returned unchanged |
 | `det.cvt<u64,f32>` | RNE conversion |
 | `det.widen<wfmt,f32>` | exact widening of the variant element |
 
@@ -109,3 +116,6 @@ One statement per line, SSA with globally unique names, every value typed:
    exits are `requires`, no longer a backend accident.
 6. ABI separated from semantics; counters declared; per-dialect versions; canonical-only text for a
    stable hash; one term grammar (SSA lines + regions).
+7. (2026-12-10) The det contract surface is explicit: integer/bitcast/comparison/select primitives are
+   admitted, while derived functions such as `exp` are written from those primitives; the typed alphabet
+   is narrowed to `f32`, `i32`, and `pred` for scalar SSA values.

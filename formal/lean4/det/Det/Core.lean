@@ -5,7 +5,8 @@
   Mathlib-free, no `sorry`, no custom axioms.
 
   Design summary:
-  - Types: `f32`, `f32@Det`, `bool`, `bool@Det`.
+  - Types: `f32`, `f32@Det`, `i32`, `i32@Det`, `bool`, `bool@Det`,
+    `pred`, and `pred@Det`.
   - Subtyping: `T@Det <: T` (reflexive, upward-only); there is no rule `T -> T@Det`.
   - Floats are abstract bit patterns (`Bits := UInt32`). A reference semantics
     `ref : Prim -> List Bits -> Bits` abstracts IEEE-754 arithmetic together with
@@ -29,7 +30,9 @@ abbrev Var := Nat
 /-- Base scalar types. -/
 inductive BaseTy where
   | f32
+  | i32
   | bool
+  | pred
   deriving DecidableEq, Repr
 
 /-- Determinism qualifier: `@Det` vs plain (non-Det). -/
@@ -56,8 +59,12 @@ structure Ty where
 
 abbrev Ty.f32 : Ty := ⟨.f32, .plain⟩
 abbrev Ty.f32Det : Ty := ⟨.f32, .det⟩
+abbrev Ty.i32 : Ty := ⟨.i32, .plain⟩
+abbrev Ty.i32Det : Ty := ⟨.i32, .det⟩
 abbrev Ty.bool : Ty := ⟨.bool, .plain⟩
 abbrev Ty.boolDet : Ty := ⟨.bool, .det⟩
+abbrev Ty.pred : Ty := ⟨.pred, .plain⟩
+abbrev Ty.predDet : Ty := ⟨.pred, .det⟩
 
 /-- Qualifier subsumption: `@Det <: plain`, with no reverse rule `plain -> @Det`. -/
 inductive SubQual : DetQual → DetQual → Prop where
@@ -111,15 +118,39 @@ inductive Prim where
   | neg
   | abs
   | copysign
+  | bitcastF32ToI32
+  | bitcastI32ToF32
+  | iadd
+  | isub
+  | ashr
+  | shl
+  | cmpLe
+  | cmpGe
+  | cmpUnordered
+  | select
   deriving DecidableEq, Repr
 
 def Prim.arity : Prim → Nat
-  | .sqrt | .neg | .abs => 1
-  | .add | .sub | .mul | .div | .compare | .copysign => 2
+  | .sqrt | .neg | .abs | .bitcastF32ToI32 | .bitcastI32ToF32 => 1
+  | .add | .sub | .mul | .div | .compare | .copysign | .iadd | .isub | .ashr | .shl |
+      .cmpLe | .cmpGe | .cmpUnordered => 2
+  | .select => 3
   | .fma => 3
+
+def Prim.argBases : Prim → List BaseTy
+  | .add | .sub | .mul | .div | .compare | .copysign | .cmpLe | .cmpGe | .cmpUnordered =>
+      [.f32, .f32]
+  | .sqrt | .neg | .abs => [.f32]
+  | .fma => [.f32, .f32, .f32]
+  | .bitcastF32ToI32 => [.f32]
+  | .bitcastI32ToF32 => [.i32]
+  | .iadd | .isub | .ashr | .shl => [.i32, .i32]
+  | .select => [.pred, .f32, .f32]
 
 def Prim.retBase : Prim → BaseTy
   | .compare => .bool
+  | .bitcastF32ToI32 | .iadd | .isub | .ashr | .shl => .i32
+  | .cmpLe | .cmpGe | .cmpUnordered => .pred
   | _ => .f32
 
 /-- Fixed reduction order for `det_reduce`. -/
@@ -143,7 +174,9 @@ def Conf (ref : RefSem) (B : Backend) : Prop :=
 /-- Core calculus terms. -/
 inductive Term where
   | f32Lit (b : Bits)
+  | i32Lit (b : Bits)
   | boolLit (b : Bool)
+  | predLit (b : Bool)
   | var (x : Var)
   | letIn (x : Var) (e1 e2 : Term)
   | prim (p : Prim) (args : List Term)
@@ -155,12 +188,16 @@ inductive Term where
 /-- Runtime values. -/
 inductive Val where
   | f32 (b : Bits)
+  | i32 (b : Bits)
   | bool (b : Bool)
+  | pred (b : Bool)
   | err
   deriving DecidableEq, Repr
 
 /-- Decode a comparison result bit-pattern to `Bool`. -/
 def bitsToBool (b : Bits) : Bool := b != 0
+
+def bitsToPred (b : Bits) : Bool := b != 0
 
 /-- Runtime environment. -/
 abbrev Env := Var → Val
@@ -186,6 +223,26 @@ def extractF32s : List Val → Option (List Bits)
     | some bs => some (b :: bs)
     | none => none
   | _ :: _ => none
+
+def extractBits : List Val → Option (List Bits)
+  | [] => some []
+  | .f32 b :: rest =>
+    match extractBits rest with
+    | some bs => some (b :: bs)
+    | none => none
+  | .i32 b :: rest =>
+    match extractBits rest with
+    | some bs => some (b :: bs)
+    | none => none
+  | .bool b :: rest =>
+    match extractBits rest with
+    | some bs => some ((if b then 1 else 0) :: bs)
+    | none => none
+  | .pred b :: rest =>
+    match extractBits rest with
+    | some bs => some ((if b then 1 else 0) :: bs)
+    | none => none
+  | .err :: _ => none
 
 /-- Single deterministic pairwise pass for balanced-tree reduction. -/
 def pairPass (f : Bits → Bits → Bits) : List Bits → List Bits
@@ -264,17 +321,21 @@ theorem reduceWithOrder_congr (ord : Order) {f1 f2 : Bits → Bits → Bits}
 mutual
   def eval (B : Backend) (env : Env) : Term → Val
     | .f32Lit b => .f32 b
+    | .i32Lit b => .i32 b
     | .boolLit b => .bool b
+    | .predLit b => .pred b
     | .var x => env x
     | .letIn x e1 e2 =>
       let v1 := eval B env e1
       eval B (env.extend x v1) e2
     | .prim p args =>
-      match extractF32s (evalList B env args) with
+      match extractBits (evalList B env args) with
       | some bs =>
         match p.retBase with
         | .f32 => .f32 (B.prim p bs)
+        | .i32 => .i32 (B.prim p bs)
         | .bool => .bool (bitsToBool (B.prim p bs))
+        | .pred => .pred (bitsToPred (B.prim p bs))
       | none => .err
     | .vendor tag args =>
       match extractF32s (evalList B env args) with
@@ -301,8 +362,12 @@ mutual
   inductive HasType : TyEnv → Term → Ty → Prop where
     | f32Lit {Γ b} :
         HasType Γ (.f32Lit b) Ty.f32Det
+    | i32Lit {Γ b} :
+        HasType Γ (.i32Lit b) Ty.i32Det
     | boolLit {Γ b} :
         HasType Γ (.boolLit b) Ty.boolDet
+    | predLit {Γ b} :
+        HasType Γ (.predLit b) Ty.predDet
     | var {Γ x T} :
         Γ x = some T →
         HasType Γ (.var x) T
@@ -312,7 +377,7 @@ mutual
         HasType Γ (.letIn x e1 e2) T2
     | prim {Γ p args q} :
         args.length = p.arity →
-        HasTypeList Γ args ⟨.f32, q⟩ →
+        HasTypePrimList Γ args p.argBases q →
         HasType Γ (.prim p args) ⟨p.retBase, q⟩
     | vendor {Γ tag args} :
         HasTypeList Γ args Ty.f32 →
@@ -340,6 +405,14 @@ mutual
         HasType Γ e T →
         HasTypeList Γ es T →
         HasTypeList Γ (e :: es) T
+
+  inductive HasTypePrimList : TyEnv → List Term → List BaseTy → DetQual → Prop where
+    | nil {Γ q} :
+        HasTypePrimList Γ [] [] q
+    | cons {Γ e es b bs q} :
+        HasType Γ e ⟨b, q⟩ →
+        HasTypePrimList Γ es bs q →
+        HasTypePrimList Γ (e :: es) (b :: bs) q
 end
 
 end Det

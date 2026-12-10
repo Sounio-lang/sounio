@@ -23,12 +23,10 @@ instance (x : UInt32) : Decidable (isNaN x) := by
   unfold isNaN
   infer_instance
 
-/- The source comparisons are against a negative and a positive normal value.
-   For non-NaN binary32 patterns their unsigned bit-pattern tests are the
-   corresponding numeric comparisons; the sign tests keep the two branches
-   disjoint. -/
-def leLo (x : UInt32) : Prop := (unpack x).s = 1 ∧ loBits.toNat ≤ x.toNat
-def geHi (x : UInt32) : Prop := (unpack x).s = 0 ∧ hiBits.toNat ≤ x.toNat
+/- The source comparisons are represented by the contract comparison primitives.
+   DAZ and unordered handling therefore stay in one definition. -/
+def leLo (x : UInt32) : Prop := f32Le x loBits = true
+def geHi (x : UInt32) : Prop := f32Ge x hiBits = true
 
 instance (x : UInt32) : Decidable (leLo x) := by
   unfold leLo
@@ -44,22 +42,41 @@ def arithShiftRight1 (k : Int) : Int := Int.shiftRight k 1
    explicit.  The arithmetic branch only reaches the normal exponent range. -/
 def scaleBits (k : Int) : UInt32 := UInt32.ofNat ((k + 127) * 8388608).toNat
 
+def expRest : RefSem := fun _ _ => 0
+
+def expPrim1 (p : Prim) (a : UInt32) : UInt32 := refSemWith tininess expRest p [a]
+def expPrim2 (p : Prim) (a b : UInt32) : UInt32 := refSemWith tininess expRest p [a, b]
+def expPrim3 (p : Prim) (a b c : UInt32) : UInt32 := refSemWith tininess expRest p [a, b, c]
+
+theorem leLo_not_geHi {x : UInt32} : leLo x → ¬ geHi x := by
+  intro hlo hhi
+  unfold leLo f32Le at hlo
+  unfold geHi f32Ge at hhi
+  split at hlo <;> simp_all
+  rcases hhi with ⟨_, hhi⟩
+  have hkeys : orderedKey loBits < orderedKey hiBits := by decide
+  omega
+
 def expCore (x : UInt32) : UInt32 :=
-  let t := fma tininess x 0x3fb8aa3b 0x4b400000
-  let k : Int := (Int.ofNat t.toNat) - 0x4b400000
-  let kf := sub tininess t 0x4b400000
-  let r0 := fma tininess kf 0xbf317200 x
-  let r := fma tininess kf 0xb5bfbe8e r0
-  let p0 := fma tininess 0x3ab6da02 r 0x3c091d98
-  let p1 := fma tininess p0 r 0x3d2aaa2f
-  let p2 := fma tininess p1 r 0x3e2aaa48
-  let p3 := fma tininess p2 r 0x3f000000
-  let p := fma tininess p3 r 0x3f800000
-  let k1 := arithShiftRight1 k
-  let k2 := k - k1
-  let s1 := scaleBits k1
-  let s2 := scaleBits k2
-  mul tininess (mul tininess p s1) s2
+  let t := expPrim3 .fma x 0x3fb8aa3b 0x4b400000
+  let tu := expPrim1 .bitcastF32ToI32 t
+  let k := expPrim2 .isub tu 0x4b400000
+  let kf := expPrim2 .sub t 0x4b400000
+  let r0 := expPrim3 .fma kf 0xbf317200 x
+  let r := expPrim3 .fma kf 0xb5bfbe8e r0
+  let p0 := expPrim3 .fma 0x3ab6da02 r 0x3c091d98
+  let p1 := expPrim3 .fma p0 r 0x3d2aaa2f
+  let p2 := expPrim3 .fma p1 r 0x3e2aaa48
+  let p3 := expPrim3 .fma p2 r 0x3f000000
+  let p4 := expPrim3 .fma p3 r 0x3f800000
+  let p := expPrim3 .fma p4 r 0x3f800000
+  let k1 := expPrim2 .ashr k 1
+  let k2 := expPrim2 .isub k k1
+  let k1b := expPrim2 .iadd k1 0x0000007f
+  let k2b := expPrim2 .iadd k2 0x0000007f
+  let s1 := expPrim1 .bitcastI32ToF32 (expPrim2 .shl k1b 23)
+  let s2 := expPrim1 .bitcastI32ToF32 (expPrim2 .shl k2b 23)
+  expPrim2 .mul (expPrim2 .mul p s1) s2
 
 def expF32 (x : UInt32) : UInt32 :=
   if decode x = .nan then 0x7fc00000
@@ -81,9 +98,7 @@ theorem expF32_ge_hi (x : UInt32) (hNaN : ¬ isNaN x) (hHi : geHi x) :
     expF32 x = 0x7f800000 := by
   have hnotLo : ¬ leLo x := by
     intro hLo
-    rcases hLo with ⟨hLoSign, hLoBits⟩
-    rcases hHi with ⟨hHiSign, hHiBits⟩
-    omega
+    exact leLo_not_geHi hLo hHi
   have hNaN' : ¬ decode x = .nan := hNaN
   simp [expF32, hNaN', hnotLo, hHi]
 

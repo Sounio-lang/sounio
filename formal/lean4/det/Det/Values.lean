@@ -7,7 +7,9 @@ namespace Det
 /-- Values of a scalar base type. The error sentinel has no base type. -/
 inductive Val.HasBase : Val → BaseTy → Prop where
   | f32 (bits : Bits) : HasBase (.f32 bits) .f32
+  | i32 (bits : Bits) : HasBase (.i32 bits) .i32
   | bool (b : Bool) : HasBase (.bool b) .bool
+  | pred (b : Bool) : HasBase (.pred b) .pred
 
 /-- A runtime environment supplies values of the declared base types. -/
 def EnvTyped (Γ : TyEnv) (env : Env) : Prop :=
@@ -35,16 +37,20 @@ mutual
       ∀ {Γ : TyEnv} {e : Term} {T : Ty}, HasType Γ e T →
       ∀ {env : Env}, EnvTyped Γ env → (eval B env e).HasBase T.base
     | _, _, _, .f32Lit, _, _ => .f32 _
+    | _, _, _, .i32Lit, _, _ => .i32 _
     | _, _, _, .boolLit, _, _ => .bool _
+    | _, _, _, .predLit, _, _ => .pred _
     | _, _, _, .var hx, _, henv => henv _ _ hx
     | _, _, _, .letIn h1 h2, _, henv =>
       eval_has_base B h2 (henv.extend (eval_has_base B h1 henv))
     | _, _, _, .prim (p := p) _ hs, _, henv => by
-      obtain ⟨bs, hbs⟩ := eval_list_f32 B hs rfl henv
+      obtain ⟨bs, hbs⟩ := eval_list_prim B hs henv
       simp only [eval, hbs]
       cases p.retBase
       · exact .f32 _
+      · exact .i32 _
       · exact .bool _
+      · exact .pred _
     | _, _, _, .vendor hs, _, henv => by
       obtain ⟨bs, hbs⟩ := eval_list_f32 B hs rfl henv
       simp only [eval, hbs]
@@ -54,6 +60,8 @@ mutual
       cases h : eval B env cond with
       | err => rw [h] at hcond; cases hcond
       | f32 _ => rw [h] at hcond; cases hcond
+      | i32 _ => rw [h] at hcond; cases hcond
+      | pred _ => rw [h] at hcond; cases hcond
       | bool b =>
         cases b
         · simp only [eval, h]; exact eval_has_base B he henv
@@ -63,7 +71,9 @@ mutual
       obtain ⟨bs, hbs⟩ := eval_list_f32 B hs rfl henv
       cases h : eval B env init with
       | err => rw [h] at hv; cases hv
+      | i32 _ => rw [h] at hv; cases hv
       | bool _ => rw [h] at hv; cases hv
+      | pred _ => rw [h] at hv; cases hv
       | f32 _ => simp only [eval, h, hbs]; exact .f32 _
     | _, _, _, .sub ht (.mk _), _, henv => eval_has_base B ht henv
 
@@ -78,8 +88,29 @@ mutual
       obtain ⟨bs, hbs⟩ := eval_list_f32 B hs hb henv
       cases h : eval B _ _ with
       | err => rw [h] at hv; cases hv
+      | i32 _ => rw [h] at hv; cases hv
       | bool _ => rw [h] at hv; cases hv
+      | pred _ => rw [h] at hv; cases hv
       | f32 b => exact ⟨b :: bs, by simp only [evalList, h, extractF32s, hbs]⟩
+
+  theorem eval_list_prim (B : Backend) :
+      ∀ {Γ : TyEnv} {es : List Term} {bs : List BaseTy} {q : DetQual},
+      HasTypePrimList Γ es bs q → ∀ {env : Env}, EnvTyped Γ env →
+      ∃ values, extractBits (evalList B env es) = some values
+    | _, _, _, _, .nil, _, _ => ⟨[], rfl⟩
+    | _, _, _, _, .cons ht hs, _, henv => by
+      have hv := eval_has_base B ht henv
+      obtain ⟨values, hvalues⟩ := eval_list_prim B hs henv
+      cases h : eval B _ _ with
+      | err => rw [h] at hv; cases hv
+      | f32 b => exact ⟨b :: values, by simp only [evalList, h, extractBits, hvalues]⟩
+      | i32 b => exact ⟨b :: values, by simp only [evalList, h, extractBits, hvalues]⟩
+      | bool b =>
+        exact ⟨(if b then 1 else 0) :: values,
+          by simp only [evalList, h, extractBits, hvalues]⟩
+      | pred b =>
+        exact ⟨(if b then 1 else 0) :: values,
+          by simp only [evalList, h, extractBits, hvalues]⟩
 end
 
 /-- The precise f32 bit-identity corollary: there exists a common bit pattern,
@@ -92,7 +123,9 @@ theorem det_f32_bits {ref : RefSem} {B1 B2 : Backend}
   have he := det_agree hB1 hB2 ht
   cases h : eval B1 Env.empty e with
   | err => rw [h] at hv; cases hv
+  | i32 _ => rw [h] at hv; cases hv
   | bool _ => rw [h] at hv; cases hv
+  | pred _ => rw [h] at hv; cases hv
   | f32 b => exact ⟨b, rfl, he.symm.trans h⟩
 
 end Det

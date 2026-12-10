@@ -63,7 +63,7 @@ var g_req_lt: [i64; 16] = [0; 16]    // parameter indices with `< 0x100000000`, 
 
 // SSA symbols: name = token 0 of line sym_line (without '%' it is token 0 itself)
 var s_line: [i64; 128] = [0; 128]
-var s_ty: [i64; 128] = [0; 128]      // 0 f32, 1 u64, 2 variant
+var s_ty: [i64; 128] = [0; 128]      // 0 f32, 1 u64, 2 variant, 3 i32, 4 pred
 var s_scope: [i64; 128] = [0; 128]   // 0 grid, 1 reduce region, 2 map region
 var s_reg: [i64; 128] = [0; 128]
 var s_last: [i64; 128] = [0; 128]    // last line that uses it
@@ -79,6 +79,7 @@ var g_maxs: i64 = 0
 var g_vscal0: i64 = 0                // first VGPR of the grid scalars
 var g_vfree0: i64 = 0                // first VGPR above the div/sqrt scratch
 var g_lerr: i64 = 0                  // the lowering refused (message already printed)
+var g_contract_only: i64 = 0         // a body contains an S2 primitive without GPU lowering
 
 // ---------------------------------------------------------------- strings
 
@@ -288,6 +289,8 @@ fn ty_code(t: string) -> i64 with Mut, Panic {
     if str_eq(t, "f32") { return 0 }
     if str_eq(t, "u64") { return 1 }
     if str_eq(t, "wfmt") { return 2 }
+    if str_eq(t, "i32") { return 3 }
+    if str_eq(t, "pred") { return 4 }
     0 - 1
 }
 
@@ -505,7 +508,7 @@ fn check_decls(src: string, k0: i64) with IO, Mut, Panic, Alloc, Div {
 // ---------------------------------------------------------------- body check
 
 // operand: SSA value of the given type visible in scope, or a parameter of that type, or
-// (for f32) an 8-digit hex literal. Records the use.
+// (for f32/i32) an 8-digit hex literal. Records the use.
 fn use_operand(src: string, k: i64, t: string, want: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
     if starts_with(t, "%") {
         let si = sym_index(src, t)
@@ -517,7 +520,7 @@ fn use_operand(src: string, k: i64, t: string, want: i64, scope: i64) with IO, M
         return
     }
     if starts_with(t, "0x") {
-        if want != 0 || str_len(t) != 10 || parse_hex(t) < 0 { fail(k, "f32 literal: 0x + 8 hex digits") }
+        if (want != 0 && want != 3) || str_len(t) != 10 || parse_hex(t) < 0 { fail(k, "literal: 0x + 8 hex digits for f32 or i32") }
         return
     }
     let pi = param_index(src, t)
@@ -526,6 +529,31 @@ fn use_operand(src: string, k: i64, t: string, want: i64, scope: i64) with IO, M
     if (want == 0 && kd != 2) || (want == 1 && kd != 1) || want == 2 {
         fail(k, str_concat("type mismatch: ", t))
     }
+}
+
+fn is_contract_primitive(op: string) -> bool {
+    str_eq(op, "det.sub<f32>") || str_eq(op, "det.bitcast<f32,i32>") ||
+    str_eq(op, "det.bitcast<i32,f32>") || str_eq(op, "det.add<i32>") ||
+    str_eq(op, "det.sub<i32>") || str_eq(op, "det.ashr<i32>") ||
+    str_eq(op, "det.shl<i32>") || str_eq(op, "det.cmp_le<f32>") ||
+    str_eq(op, "det.cmp_ge<f32>") || str_eq(op, "det.cmp_unordered<f32>") ||
+    str_eq(op, "det.select<f32>")
+}
+
+fn refuse_contract_lowering(src: string) -> bool with IO, Mut, Panic, Alloc, Div {
+    var k = g_body0
+    while k < g_body1 {
+        var op = ""
+        if nt(src, k) >= 4 { op = tk(src, k, 3) }
+        if is_contract_primitive(op) {
+            print("kir0: lowering refused: contract primitive `")
+            print(op)
+            println("` is checked but has no GPU lowering in S2")
+            return true
+        }
+        k = k + 1
+    }
+    false
 }
 
 fn define(src: string, k: i64, ty: i64, scope: i64) with IO, Mut, Panic, Alloc, Div {
@@ -639,6 +667,46 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                     } else if str_eq(op, "det.widen<wfmt,f32>") {
                         if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.widen<wfmt,f32> %w`"); return }
                         use_operand(src, k, tk(src, k, 4), 2, 2)
+                    } else if str_eq(op, "det.fma<f32>") {
+                        if nt(src, k) != 7 || ty != 0 { fail(k, "expected `%v f32 = det.fma<f32> a b c`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                        use_operand(src, k, tk(src, k, 6), 0, 2)
+                    } else if str_eq(op, "det.sub<f32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.sub<f32> a b`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                    } else if str_eq(op, "det.bitcast<f32,i32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 5 || ty != 3 { fail(k, "expected `%v i32 = det.bitcast<f32,i32> a`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                    } else if str_eq(op, "det.bitcast<i32,f32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.bitcast<i32,f32> a`"); return }
+                        use_operand(src, k, tk(src, k, 4), 3, 2)
+                    } else if str_eq(op, "det.add<i32>") || str_eq(op, "det.sub<i32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 6 || ty != 3 { fail(k, "expected `%v i32 = det.add<i32>|det.sub<i32> a b`"); return }
+                        use_operand(src, k, tk(src, k, 4), 3, 2)
+                        use_operand(src, k, tk(src, k, 5), 3, 2)
+                    } else if str_eq(op, "det.ashr<i32>") || str_eq(op, "det.shl<i32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 6 || ty != 3 { fail(k, "expected `%v i32 = det.ashr<i32>|det.shl<i32> a SHIFT`"); return }
+                        use_operand(src, k, tk(src, k, 4), 3, 2)
+                        let sh = parse_dec(tk(src, k, 5))
+                        if sh < 0 || sh > 31 { fail(k, "i32 shift amount must be a literal in 0..31"); return }
+                    } else if str_eq(op, "det.cmp_le<f32>") || str_eq(op, "det.cmp_ge<f32>") || str_eq(op, "det.cmp_unordered<f32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 6 || ty != 4 { fail(k, "expected `%v pred = det.cmp_*<f32> a b`"); return }
+                        use_operand(src, k, tk(src, k, 4), 0, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                    } else if str_eq(op, "det.select<f32>") {
+                        g_contract_only = 1
+                        if nt(src, k) != 7 || ty != 0 { fail(k, "expected `%v f32 = det.select<f32> pred yes no`"); return }
+                        use_operand(src, k, tk(src, k, 4), 4, 2)
+                        use_operand(src, k, tk(src, k, 5), 0, 2)
+                        use_operand(src, k, tk(src, k, 6), 0, 2)
                     } else if str_eq(op, "det.mul<f32>") || str_eq(op, "det.add<f32>") {
                         if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.mul<f32> a b`"); return }
                         use_operand(src, k, tk(src, k, 4), 0, 2)
@@ -724,7 +792,7 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                     return
                 }
                 define(src, k, 0, 0)
-            } else if str_eq(op, "det.div<f32>") || str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") {
+            } else if str_eq(op, "det.div<f32>") || str_eq(op, "det.add<f32>") || str_eq(op, "det.mul<f32>") || str_eq(op, "det.sub<f32>") {
                 if nt(src, k) != 6 || ty != 0 { fail(k, "expected `%v f32 = det.OP<f32> a b`"); return }
                 use_operand(src, k, tk(src, k, 4), 0, 0)
                 use_operand(src, k, tk(src, k, 5), 0, 0)
@@ -741,6 +809,49 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
                     return
                 }
                 define(src, k, 0, 0)
+            } else if str_eq(op, "det.fma<f32>") {
+                if nt(src, k) != 7 || ty != 0 { fail(k, "expected `%v f32 = det.fma<f32> a b c`"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                use_operand(src, k, tk(src, k, 5), 0, 0)
+                use_operand(src, k, tk(src, k, 6), 0, 0)
+                define(src, k, 0, 0)
+            } else if str_eq(op, "det.bitcast<f32,i32>") || str_eq(op, "det.bitcast<i32,f32>") {
+                g_contract_only = 1
+                if nt(src, k) != 5 { fail(k, "expected `%v i32|f32 = det.bitcast<...> a`"); return }
+                if str_eq(op, "det.bitcast<f32,i32>") {
+                    if ty != 3 { fail(k, "bitcast<f32,i32> returns i32"); return }
+                    use_operand(src, k, tk(src, k, 4), 0, 0)
+                } else {
+                    if ty != 0 { fail(k, "bitcast<i32,f32> returns f32"); return }
+                    use_operand(src, k, tk(src, k, 4), 3, 0)
+                }
+                define(src, k, ty, 0)
+            } else if str_eq(op, "det.add<i32>") || str_eq(op, "det.sub<i32>") {
+                g_contract_only = 1
+                if nt(src, k) != 6 || ty != 3 { fail(k, "expected `%v i32 = det.add<i32>|det.sub<i32> a b`"); return }
+                use_operand(src, k, tk(src, k, 4), 3, 0)
+                use_operand(src, k, tk(src, k, 5), 3, 0)
+                define(src, k, 3, 0)
+            } else if str_eq(op, "det.ashr<i32>") || str_eq(op, "det.shl<i32>") {
+                g_contract_only = 1
+                if nt(src, k) != 6 || ty != 3 { fail(k, "expected `%v i32 = det.ashr<i32>|det.shl<i32> a SHIFT`"); return }
+                use_operand(src, k, tk(src, k, 4), 3, 0)
+                let sh = parse_dec(tk(src, k, 5))
+                if sh < 0 || sh > 31 { fail(k, "i32 shift amount must be a literal in 0..31"); return }
+                define(src, k, 3, 0)
+            } else if str_eq(op, "det.cmp_le<f32>") || str_eq(op, "det.cmp_ge<f32>") || str_eq(op, "det.cmp_unordered<f32>") {
+                g_contract_only = 1
+                if nt(src, k) != 6 || ty != 4 { fail(k, "expected `%v pred = det.cmp_*<f32> a b`"); return }
+                use_operand(src, k, tk(src, k, 4), 0, 0)
+                use_operand(src, k, tk(src, k, 5), 0, 0)
+                define(src, k, 4, 0)
+            } else if str_eq(op, "det.select<f32>") {
+                g_contract_only = 1
+                if nt(src, k) != 7 || ty != 0 { fail(k, "expected `%v f32 = det.select<f32> pred yes no`"); return }
+                use_operand(src, k, tk(src, k, 4), 4, 0)
+                use_operand(src, k, tk(src, k, 5), 0, 0)
+                use_operand(src, k, tk(src, k, 6), 0, 0)
+                define(src, k, 0, 0)
             } else if str_eq(op, "det.sqrt<f32>") {
                 if nt(src, k) != 5 || ty != 0 { fail(k, "expected `%v f32 = det.sqrt<f32> a`"); return }
                 if !starts_with(tk(src, k, 4), "%") { fail(k, "gfx1201 slice: sqrt of an SSA value"); return }
@@ -756,7 +867,7 @@ fn check_body(src: string) with IO, Mut, Panic, Alloc, Div {
     }
     if g_err != 0 { return }
     g_body1 = k
-    if nreduce != 1 || !seen_map { fail(k, "gfx1201 slice: one block_reduce and one final map"); return }
+    if !seen_map || (nreduce != 1 && g_contract_only == 0) { fail(k, "gfx1201 slice: one block_reduce and one final map, or an S2 contract-only map"); return }
     // in-place lowerings: the operand of sqrt and of widen must die on that line
     var j = g_body0
     while j < g_body1 {
@@ -1331,11 +1442,13 @@ fn lower_map_body(src: string, out: string, k: i64, lexit: i64, alt: i64) -> str
 
 fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
     var meta = false
+    var check_only = false
     var path = ""
     if arg_count() == 1 { path = get_arg(0) }
     else if arg_count() == 2 && str_eq(get_arg(0), "--meta") { meta = true; path = get_arg(1) }
+    else if arg_count() == 2 && str_eq(get_arg(0), "--check") { check_only = true; path = get_arg(1) }
     else {
-        println("usage: kir0_gfx1201 [--meta] file.kir")
+        println("usage: kir0_gfx1201 [--meta|--check] file.kir")
         return 2
     }
     let fsz = file_size(path)
@@ -1356,6 +1469,11 @@ fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
     if g_err != 0 { return 1 }
     check_body(src)
     if g_err != 0 { return 1 }
+    if check_only {
+        println("kir0: check PASS")
+        return 0
+    }
+    if refuse_contract_lowering(src) { return 1 }
     g_pass = 1
     let o1 = lower(src)
     if starts_with(o1, "ERROR") { print(o1); return 1 }
