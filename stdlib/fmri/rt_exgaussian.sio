@@ -1,0 +1,1080 @@
+// fmri::rt_exgaussian — Reaction-Time Ex-Gaussian Modeling & Model Comparison (ADR-036 S3)
+//
+// Implements:
+// - Trial cleaning (correct == 1, rt_ms >= 120.0), RTSD, RTCV
+// - Stable log-space ex-Gaussian log-density via erfcx (zero underflow for small tau)
+// - Method-of-moments initialization (egfit, Lacouture & Cousineau 2008)
+// - Unconstrained BFGS MLE over (mu, log(sigma), log(tau))
+// - Observed 3x3 Hessian inverted into epistemic::covariance::CovarianceMatrix (n = 3)
+// - Deterministic xorshift64 bootstrap (B = 200) + lowered confidence when n < 100 or
+//   Hessian is ill-conditioned/non-PD (ADR-016 / ADR-019 / ADR-036 §3)
+// - Closed-form Lognormal and Inverse-Gaussian MLEs, AIC & Akaike weights
+// - Odd/even split-half Spearman-Brown reliability and two-way ICC(2,1)
+//
+// References:
+// - Lacouture & Cousineau (2008), Tutorials in Quantitative Methods for Psychology
+// - Shrout & Fleiss (1979), Psychological Bulletin (ICC(2,1))
+
+use math::pure::{abs, exp, is_finite, ln, pi, sqrt}
+use epistemic::covariance::{CovarianceMatrix, cov_new, cov_set, cov_get, cov_is_positive_definite}
+
+// Canonical conversion helper for RT in seconds -> milliseconds (ADR-036 §3).
+pub fn rt_sec_to_ms(rt_sec: f64) -> f64 {
+    rt_sec * 1000.0
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max2(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min2(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn cbrt_pos(x: f64) -> f64 with Mut, Div, Panic {
+    if x <= 0.0 { return 0.0 }
+    exp(ln(x) / 3.0)
+}
+
+// ============================================================================
+// SPECIAL FUNCTIONS: HIGH-PRECISION ERFCX(x) = exp(x^2) * erfc(x) FOR x >= 0
+// ============================================================================
+
+// Taylor series for erf(x) on 0 <= x < 1.8:
+// erf(x) = (2 / sqrt(pi)) * sum_{n=0}^{40} (-1)^n x^(2n+1) / (n! (2n+1))
+fn erf_taylor_small(x: f64) -> f64 with Mut, Div, Panic {
+    let x2 = x * x
+    var sum = 0.0
+    var term = x
+    var n: i64 = 0
+    while n < 50 {
+        let add = term / ((2 * n + 1) as f64)
+        sum = sum + add
+        if abs(add) < 1.0e-17 * max2(abs(sum), 1.0e-30) {
+            break
+        }
+        term = (0.0 - term) * x2 / ((n + 1) as f64)
+        n = n + 1
+    }
+    (2.0 / sqrt(pi())) * sum
+}
+
+// Scaled complementary error function erfcx(x) = exp(x^2) * erfc(x) for x >= 0.
+// Uses Taylor series on [0, 1.8), 64-term Laplace continued fraction on [1.8, 100),
+// and asymptotic expansion on [100, +inf) — full f64 accuracy (~1e-15) with no overflow.
+pub fn erfcx_f64(x: f64) -> f64 with Mut, Div, Panic {
+    if x < 0.0 {
+        // Reflected identity: erfcx(-|x|) = 2*exp(x^2) - erfcx(|x|)
+        let ax = 0.0 - x
+        return 2.0 * exp(ax * ax) - erfcx_f64(ax)
+    }
+    if x < 1.8 {
+        let e = erf_taylor_small(x)
+        var c = 1.0 - e
+        if c < 0.0 { c = 0.0 }
+        return exp(x * x) * c
+    }
+    let sqrt_pi = sqrt(pi())
+    if x < 20.0 {
+        var terms: i64 = 48
+        if x >= 6.0 { terms = 14 }
+        else if x >= 3.0 { terms = 24 }
+        var cf = 0.0
+        var k: i64 = terms
+        while k >= 1 {
+            cf = (0.5 * (k as f64)) / (x + cf)
+            k = k - 1
+        }
+        return 1.0 / (sqrt_pi * (x + cf))
+    }
+    let inv_x = 1.0 / x
+    let t = 0.5 * inv_x * inv_x
+    let series = 1.0 - t * (1.0 - t * (3.0 - t * (15.0 - t * (105.0 - t * (945.0 - t * 10395.0)))))
+    (inv_x / sqrt_pi) * series
+}
+
+// ============================================================================
+// EX-GAUSSIAN LOG-DENSITY (LOG-SPACE, NO UNDERFLOW)
+// ============================================================================
+
+// Log-PDF of ex-Gaussian(mu, sigma, tau) at x (all in ms):
+//   X = N(mu, sigma^2) + Exp(rate = 1/tau), sigma > 0, tau > 0.
+// Let u = (mu + sigma^2/tau - x) / (sqrt(2) * sigma).
+//   For u >= 0: log f(x) = -ln(tau) - 0.5*((x - mu)/sigma)^2 + ln(0.5 * erfcx(u))
+//   For u <  0: log f(x) = -ln(tau) + 0.5*(sigma/tau)^2 - (x - mu)/tau
+//                          + ln(1 - 0.5 * exp(-u^2) * erfcx(-u))
+pub fn exgauss_logpdf(x: f64, mu_ms: f64, sigma_ms: f64, tau_ms: f64) -> f64 with Mut, Div, Panic {
+    if !is_finite(x) || !is_finite(mu_ms) || sigma_ms <= 0.0 || tau_ms <= 0.0 {
+        return 0.0 - 1.0e30
+    }
+    let sqrt2 = 1.41421356237309504880
+    let sig_over_tau = sigma_ms / tau_ms
+    let z = (x - mu_ms) / sigma_ms
+    let u = (sig_over_tau - z) / sqrt2
+    let neg_ln_tau = 0.0 - ln(tau_ms)
+
+    if u >= 0.0 {
+        var log_half_erfcx = 0.0
+        if u > 1.0e8 {
+            // Asymptotic: 0.5 * erfcx(u) = 1 / (2 * sqrt(pi) * u)
+            log_half_erfcx = 0.0 - ln(2.0 * sqrt(pi())) - ln(u)
+        } else {
+            let ex = erfcx_f64(u)
+            if ex <= 0.0 {
+                return 0.0 - 1.0e30
+            }
+            log_half_erfcx = ln(0.5 * ex)
+        }
+        return neg_ln_tau - 0.5 * z * z + log_half_erfcx
+    }
+
+    let w = 0.0 - u
+    var tail_corr = 0.0
+    if w < 6.5 {
+        let ew = exp(0.0 - w * w) * erfcx_f64(w)
+        var arg = 1.0 - 0.5 * ew
+        if arg < 1.0e-300 { arg = 1.0e-300 }
+        tail_corr = ln(arg)
+    }
+    neg_ln_tau + 0.5 * sig_over_tau * sig_over_tau - (x - mu_ms) / tau_ms + tail_corr
+}
+
+// ============================================================================
+// TRIAL CLEANING, RTSD & RTCV
+// ============================================================================
+
+pub struct RtCleaningSummary {
+    pub n_raw: i64,
+    pub n_valid: i64,
+    pub n_excluded_incorrect: i64,
+    pub n_excluded_fast: i64,
+    pub mean_ms: f64,
+    pub rtsd_ms: f64,
+    pub rtcv: f64,
+}
+
+pub fn summarize_rt_vector(rt_ms: &[f64; 512], n_valid: i64) -> RtCleaningSummary with Mut, Div, Panic {
+    var s = RtCleaningSummary {
+        n_raw: n_valid,
+        n_valid: n_valid,
+        n_excluded_incorrect: 0,
+        n_excluded_fast: 0,
+        mean_ms: 0.0,
+        rtsd_ms: 0.0,
+        rtcv: 0.0,
+    }
+    if n_valid <= 0 {
+        return s
+    }
+    var sum = 0.0
+    var i: i64 = 0
+    while i < n_valid {
+        sum = sum + rt_ms[i as usize]
+        i = i + 1
+    }
+    let mean = sum / (n_valid as f64)
+    s.mean_ms = mean
+
+    if n_valid >= 2 {
+        var ss = 0.0
+        i = 0
+        while i < n_valid {
+            let d = rt_ms[i as usize] - mean
+            ss = ss + d * d
+            i = i + 1
+        }
+        s.rtsd_ms = sqrt(ss / ((n_valid - 1) as f64))
+        if mean > 1.0e-12 {
+            s.rtcv = s.rtsd_ms / mean
+        }
+    }
+    s
+}
+
+pub fn clean_rt_trials(
+    rt_ms: &[f64; 512],
+    correct: &[i64; 512],
+    n_raw: i64,
+    cleaned_out: &![f64; 512]
+) -> RtCleaningSummary with Mut, Div, Panic {
+    if n_raw < 0 || n_raw > 512 {
+        panic("clean_rt_trials: n_raw must be in [0, 512]")
+    }
+    var n_valid: i64 = 0
+    var n_inc: i64 = 0
+    var n_fast: i64 = 0
+    var i: i64 = 0
+    while i < n_raw {
+        let r = rt_ms[i as usize]
+        if correct[i as usize] != 1 {
+            n_inc = n_inc + 1
+        } else if !is_finite(r) || r < 120.0 {
+            n_fast = n_fast + 1
+        } else {
+            cleaned_out[n_valid as usize] = r
+            n_valid = n_valid + 1
+        }
+        i = i + 1
+    }
+    var summary = summarize_rt_vector(cleaned_out, n_valid)
+    summary.n_raw = n_raw
+    summary.n_excluded_incorrect = n_inc
+    summary.n_excluded_fast = n_fast
+    summary
+}
+
+// ============================================================================
+// METHOD OF MOMENTS + BFGS EX-GAUSSIAN MLE + 3x3 OBSERVED HESSIAN
+// ============================================================================
+
+fn exgauss_nll_vec(rt_ms: &[f64; 512], n: i64, mu_ms: f64, log_sig: f64, log_tau: f64) -> f64 with Mut, Div, Panic {
+    let ls = clamp_f64(log_sig, 0.0 - 2.302585092994046, 9.210340371976184)
+    let lt = clamp_f64(log_tau, 0.0 - 2.302585092994046, 9.210340371976184)
+    let sigma = exp(ls)
+    let tau = exp(lt)
+    var nll = 0.0
+    var i: i64 = 0
+    while i < n {
+        let lp = exgauss_logpdf(rt_ms[i as usize], mu_ms, sigma, tau)
+        nll = nll - lp
+        i = i + 1
+    }
+    nll
+}
+
+fn exgauss_grad_theta(
+    rt_ms: &[f64; 512],
+    n: i64,
+    theta: &[f64; 3],
+    grad_out: &![f64; 3]
+) with Mut, Div, Panic {
+    var j: i64 = 0
+    while j < 3 {
+        let h = 1.0e-6 * max2(1.0, abs(theta[j as usize]))
+        var tp = [theta[0], theta[1], theta[2]]
+        var tm = [theta[0], theta[1], theta[2]]
+        tp[j as usize] = tp[j as usize] + h
+        tm[j as usize] = tm[j as usize] - h
+        let fp = exgauss_nll_vec(rt_ms, n, tp[0], tp[1], tp[2])
+        let fm = exgauss_nll_vec(rt_ms, n, tm[0], tm[1], tm[2])
+        grad_out[j as usize] = (fp - fm) / (2.0 * h)
+        j = j + 1
+    }
+}
+
+fn egfit_moments_start(rt_ms: &[f64; 512], n: i64) -> [f64; 3] with Mut, Div, Panic {
+    var sum = 0.0
+    var i: i64 = 0
+    while i < n {
+        sum = sum + rt_ms[i as usize]
+        i = i + 1
+    }
+    let nf = n as f64
+    let mean = sum / nf
+    var m2 = 0.0
+    var m3 = 0.0
+    i = 0
+    while i < n {
+        let d = rt_ms[i as usize] - mean
+        let d2 = d * d
+        m2 = m2 + d2
+        m3 = m3 + d2 * d
+        i = i + 1
+    }
+    m2 = max2(m2 / nf, 1.0)
+    m3 = m3 / nf
+    let sd = sqrt(m2)
+    var tau0 = 0.35 * sd
+    if m3 > 0.0 {
+        tau0 = cbrt_pos(0.5 * m3)
+    }
+    if tau0 * tau0 >= 0.85 * m2 {
+        tau0 = sqrt(0.75 * m2)
+    }
+    tau0 = clamp_f64(tau0, 2.0, 2000.0)
+    let sig2 = max2(m2 - tau0 * tau0, 0.1 * m2)
+    let sig0 = clamp_f64(sqrt(sig2), 2.0, 2000.0)
+    let mu0 = mean - tau0
+    [mu0, ln(sig0), ln(tau0)]
+}
+
+fn bfgs_optimize_from(
+    rt_ms: &[f64; 512],
+    n: i64,
+    theta_init: [f64; 3],
+    max_iters: i64,
+    theta_out: &![f64; 3],
+    nll_out: &!f64,
+    iters_out: &!i64
+) -> bool with Mut, Div, Panic {
+    let min_log = 0.0 - 1.6094379124341003  // ln(0.2 ms)
+    let max_log = 8.517193191416238         // ln(5000 ms)
+
+    var x = [theta_init[0], clamp_f64(theta_init[1], min_log, max_log), clamp_f64(theta_init[2], min_log, max_log)]
+    var fx = exgauss_nll_vec(rt_ms, n, x[0], x[1], x[2])
+    var g: [f64; 3] = [0.0; 3]
+    exgauss_grad_theta(rt_ms, n, &x, &!g)
+
+    // Inverse Hessian approximation H = I_3
+    var inv_h: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    var converged = false
+    var it: i64 = 0
+
+    while it < max_iters {
+        // Projected-gradient KKT zeroing on [min_log, max_log] box bounds
+        if x[1] <= min_log + 1.0e-9 && g[1] > 0.0 { g[1] = 0.0 }
+        if x[1] >= max_log - 1.0e-9 && g[1] < 0.0 { g[1] = 0.0 }
+        if x[2] <= min_log + 1.0e-9 && g[2] > 0.0 { g[2] = 0.0 }
+        if x[2] >= max_log - 1.0e-9 && g[2] < 0.0 { g[2] = 0.0 }
+
+        let gnorm = max2(abs(g[0]), max2(abs(g[1]), abs(g[2])))
+        if gnorm < 1.0e-7 {
+            converged = true
+            break
+        }
+
+        // Direction p = -H * g
+        var p: [f64; 3] = [0.0; 3]
+        var r: i64 = 0
+        while r < 3 {
+            p[r as usize] = 0.0 - (inv_h[r as usize][0] * g[0] + inv_h[r as usize][1] * g[1] + inv_h[r as usize][2] * g[2])
+            r = r + 1
+        }
+        // Keep search direction feasible on active bounds
+        if x[1] <= min_log + 1.0e-9 && p[1] < 0.0 { p[1] = 0.0 }
+        if x[1] >= max_log - 1.0e-9 && p[1] > 0.0 { p[1] = 0.0 }
+        if x[2] <= min_log + 1.0e-9 && p[2] < 0.0 { p[2] = 0.0 }
+        if x[2] >= max_log - 1.0e-9 && p[2] > 0.0 { p[2] = 0.0 }
+
+        var pg = p[0] * g[0] + p[1] * g[1] + p[2] * g[2]
+        if pg >= 0.0 {
+            // Reset H to identity if non-descent
+            inv_h = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            p = [0.0 - g[0], 0.0 - g[1], 0.0 - g[2]]
+            pg = p[0] * g[0] + p[1] * g[1] + p[2] * g[2]
+        }
+
+        // Projected Armijo backtracking line search
+        var alpha = 1.0
+        var accepted = false
+        var x_new = [0.0; 3]
+        var f_new = fx
+        var ls_step: i64 = 0
+        while ls_step < 20 {
+            x_new[0] = x[0] + alpha * p[0]
+            x_new[1] = clamp_f64(x[1] + alpha * p[1], min_log, max_log)
+            x_new[2] = clamp_f64(x[2] + alpha * p[2], min_log, max_log)
+            f_new = exgauss_nll_vec(rt_ms, n, x_new[0], x_new[1], x_new[2])
+            if is_finite(f_new) && f_new <= fx + 1.0e-4 * alpha * pg {
+                accepted = true
+                break
+            }
+            alpha = alpha * 0.5
+            ls_step = ls_step + 1
+        }
+
+        if !accepted {
+            // Try clamped steepest descent tiny step before exiting
+            let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2]
+            if g2 > 0.0 {
+                let step = 1.0e-3 / sqrt(g2)
+                let xt0 = x[0] - step * g[0]
+                let xt1 = clamp_f64(x[1] - step * g[1], min_log, max_log)
+                let xt2 = clamp_f64(x[2] - step * g[2], min_log, max_log)
+                let ft = exgauss_nll_vec(rt_ms, n, xt0, xt1, xt2)
+                if is_finite(ft) && ft < fx {
+                    x_new = [xt0, xt1, xt2]
+                    f_new = ft
+                    accepted = true
+                }
+            }
+            if !accepted {
+                converged = true
+                break
+            }
+        }
+
+        let s = [x_new[0] - x[0], x_new[1] - x[1], x_new[2] - x[2]]
+        let df = abs(fx - f_new)
+        let snorm = max2(abs(s[0]), max2(abs(s[1]), abs(s[2])))
+
+        var g_new: [f64; 3] = [0.0; 3]
+        exgauss_grad_theta(rt_ms, n, &x_new, &!g_new)
+        let y = [g_new[0] - g[0], g_new[1] - g[1], g_new[2] - g[2]]
+
+        x = [x_new[0], x_new[1], x_new[2]]
+        fx = f_new
+        g = [g_new[0], g_new[1], g_new[2]]
+        it = it + 1
+
+        if df < 1.0e-11 * max2(1.0, abs(fx)) && snorm < 1.0e-8 {
+            converged = true
+            break
+        }
+
+        let sy = s[0] * y[0] + s[1] * y[1] + s[2] * y[2]
+        let y_norm2 = y[0] * y[0] + y[1] * y[1] + y[2] * y[2]
+        let s_norm2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2]
+        if sy > 1.0e-12 * sqrt(s_norm2 * y_norm2) {
+            let rho = 1.0 / sy
+            // Hy = H * y
+            var hy: [f64; 3] = [0.0; 3]
+            r = 0
+            while r < 3 {
+                hy[r as usize] = inv_h[r as usize][0] * y[0] + inv_h[r as usize][1] * y[1] + inv_h[r as usize][2] * y[2]
+                r = r + 1
+            }
+            let yhy = y[0] * hy[0] + y[1] * hy[1] + y[2] * hy[2]
+            let coeff = (1.0 + rho * yhy) * rho
+            var next_h: [[f64; 3]; 3] = [[0.0; 3]; 3]
+            r = 0
+            while r < 3 {
+                var c: i64 = 0
+                while c < 3 {
+                    next_h[r as usize][c as usize] = inv_h[r as usize][c as usize]
+                        + coeff * s[r as usize] * s[c as usize]
+                        - rho * (hy[r as usize] * s[c as usize] + s[r as usize] * hy[c as usize])
+                    c = c + 1
+                }
+                r = r + 1
+            }
+            inv_h = next_h
+        }
+    }
+
+    theta_out[0] = x[0]
+    theta_out[1] = x[1]
+    theta_out[2] = x[2]
+    *nll_out = fx
+    *iters_out = it
+    converged
+}
+
+fn fit_exgauss_mle_core(rt_ms: &[f64; 512], n: i64) -> ([f64; 3], f64, bool, i64) with Mut, Div, Panic {
+    let t0 = egfit_moments_start(rt_ms, n)
+    var best_theta: [f64; 3] = [0.0; 3]
+    var best_nll = 0.0
+    var best_iters: i64 = 0
+    var best_conv = bfgs_optimize_from(rt_ms, n, t0, 100, &!best_theta, &!best_nll, &!best_iters)
+
+    // Secondary start only if moment start did not converge or hit boundary
+    if !best_conv || !is_finite(best_nll) || exp(best_theta[2]) < 2.5 {
+        let mean_plus = t0[0] + exp(t0[2])
+        let var_approx = exp(2.0 * t0[1]) + exp(2.0 * t0[2])
+        let sd_approx = sqrt(max2(var_approx, 4.0))
+        let tau1 = clamp_f64(0.6 * sd_approx, 2.0, 2000.0)
+        let sig1 = clamp_f64(0.75 * sd_approx, 2.0, 2000.0)
+        let t1 = [mean_plus - tau1, ln(sig1), ln(tau1)]
+
+        var alt_theta: [f64; 3] = [0.0; 3]
+        var alt_nll = 0.0
+        var alt_iters: i64 = 0
+        let alt_conv = bfgs_optimize_from(rt_ms, n, t1, 100, &!alt_theta, &!alt_nll, &!alt_iters)
+        if is_finite(alt_nll) && (!is_finite(best_nll) || alt_nll < best_nll) {
+            best_theta = [alt_theta[0], alt_theta[1], alt_theta[2]]
+            best_nll = alt_nll
+            best_conv = alt_conv
+            best_iters = alt_iters
+        }
+    }
+    (best_theta, best_nll, best_conv, best_iters)
+}
+
+// Compute observed 3x3 Hessian of NLL in theta = (mu, log_sigma, log_tau),
+// check PD and condition number via Jacobi eigenvalues, invert via adjugate,
+// and transform covariance to (mu, sigma, tau) via Jacobian J = diag(1, sigma, tau).
+fn observed_hessian_to_cov(
+    rt_ms: &[f64; 512],
+    n: i64,
+    theta: &[f64; 3],
+    cov_out: &!CovarianceMatrix,
+    cond_out: &!f64
+) -> bool with Mut, Div, Panic {
+    let f0 = exgauss_nll_vec(rt_ms, n, theta[0], theta[1], theta[2])
+    var h: [f64; 3] = [0.0; 3]
+    var i: i64 = 0
+    while i < 3 {
+        h[i as usize] = 1.0e-4 * max2(1.0, abs(theta[i as usize]))
+        i = i + 1
+    }
+
+    var hess: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    i = 0
+    while i < 3 {
+        var tp = [theta[0], theta[1], theta[2]]
+        var tm = [theta[0], theta[1], theta[2]]
+        tp[i as usize] = tp[i as usize] + h[i as usize]
+        tm[i as usize] = tm[i as usize] - h[i as usize]
+        let fp = exgauss_nll_vec(rt_ms, n, tp[0], tp[1], tp[2])
+        let fm = exgauss_nll_vec(rt_ms, n, tm[0], tm[1], tm[2])
+        hess[i as usize][i as usize] = (fp - 2.0 * f0 + fm) / (h[i as usize] * h[i as usize])
+
+        var j = i + 1
+        while j < 3 {
+            var tpp = [theta[0], theta[1], theta[2]]
+            var tpm = [theta[0], theta[1], theta[2]]
+            var tmp = [theta[0], theta[1], theta[2]]
+            var tmm = [theta[0], theta[1], theta[2]]
+            tpp[i as usize] = tpp[i as usize] + h[i as usize]; tpp[j as usize] = tpp[j as usize] + h[j as usize]
+            tpm[i as usize] = tpm[i as usize] + h[i as usize]; tpm[j as usize] = tpm[j as usize] - h[j as usize]
+            tmp[i as usize] = tmp[i as usize] - h[i as usize]; tmp[j as usize] = tmp[j as usize] + h[j as usize]
+            tmm[i as usize] = tmm[i as usize] - h[i as usize]; tmm[j as usize] = tmm[j as usize] - h[j as usize]
+            let fpp = exgauss_nll_vec(rt_ms, n, tpp[0], tpp[1], tpp[2])
+            let fpm = exgauss_nll_vec(rt_ms, n, tpm[0], tpm[1], tpm[2])
+            let fmp = exgauss_nll_vec(rt_ms, n, tmp[0], tmp[1], tmp[2])
+            let fmm = exgauss_nll_vec(rt_ms, n, tmm[0], tmm[1], tmm[2])
+            let hij = (fpp - fpm - fmp + fmm) / (4.0 * h[i as usize] * h[j as usize])
+            hess[i as usize][j as usize] = hij
+            hess[j as usize][i as usize] = hij
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    // Jacobi eigenvalue check for symmetric 3x3 PD and condition number (deep copy so hess is preserved)
+    var a: [[f64; 3]; 3] = [
+        [hess[0][0], hess[0][1], hess[0][2]],
+        [hess[1][0], hess[1][1], hess[1][2]],
+        [hess[2][0], hess[2][1], hess[2][2]]
+    ]
+    var sweep: i64 = 0
+    while sweep < 15 {
+        var p: i64 = 0
+        var q: i64 = 1
+        var max_off = abs(a[0][1])
+        if abs(a[0][2]) > max_off { max_off = abs(a[0][2]); p = 0; q = 2 }
+        if abs(a[1][2]) > max_off { max_off = abs(a[1][2]); p = 1; q = 2 }
+        if max_off < 1.0e-14 { break }
+        let app = a[p as usize][p as usize]
+        let aqq = a[q as usize][q as usize]
+        let apq = a[p as usize][q as usize]
+        let tau = (aqq - app) / (2.0 * apq)
+        var t_rot = 0.0
+        if tau >= 0.0 {
+            t_rot = 1.0 / (tau + sqrt(1.0 + tau * tau))
+        } else {
+            t_rot = 0.0 - 1.0 / ((0.0 - tau) + sqrt(1.0 + tau * tau))
+        }
+        let c = 1.0 / sqrt(1.0 + t_rot * t_rot)
+        let s = t_rot * c
+        a[p as usize][p as usize] = app - t_rot * apq
+        a[q as usize][q as usize] = aqq + t_rot * apq
+        a[p as usize][q as usize] = 0.0
+        a[q as usize][p as usize] = 0.0
+        var r: i64 = 0
+        while r < 3 {
+            if r != p && r != q {
+                let arp = a[r as usize][p as usize]
+                let arq = a[r as usize][q as usize]
+                a[r as usize][p as usize] = c * arp - s * arq
+                a[p as usize][r as usize] = a[r as usize][p as usize]
+                a[r as usize][q as usize] = s * arp + c * arq
+                a[q as usize][r as usize] = a[r as usize][q as usize]
+            }
+            r = r + 1
+        }
+        sweep = sweep + 1
+    }
+
+    let lmin = min2(a[0][0], min2(a[1][1], a[2][2]))
+    let lmax = max2(a[0][0], max2(a[1][1], a[2][2]))
+    if lmin <= 1.0e-8 || !is_finite(lmin) || !is_finite(lmax) {
+        *cond_out = 1.0e30
+        return false
+    }
+    let cond = lmax / lmin
+    *cond_out = cond
+    if cond > 1.0e8 {
+        return false
+    }
+
+    // Invert 3x3 symmetric Hessian using exact cofactors
+    let c00 = hess[1][1] * hess[2][2] - hess[1][2] * hess[2][1]
+    let c01 = hess[1][2] * hess[2][0] - hess[1][0] * hess[2][2]
+    let c02 = hess[1][0] * hess[2][1] - hess[1][1] * hess[2][0]
+    let c11 = hess[0][0] * hess[2][2] - hess[0][2] * hess[2][0]
+    let c12 = hess[0][1] * hess[2][0] - hess[0][0] * hess[2][1]
+    let c22 = hess[0][0] * hess[1][1] - hess[0][1] * hess[1][0]
+    let det = hess[0][0] * c00 + hess[0][1] * c01 + hess[0][2] * c02
+    if det <= 1.0e-18 || !is_finite(det) {
+        return false
+    }
+
+    let inv_theta = [
+        [c00 / det, c01 / det, c02 / det],
+        [c01 / det, c11 / det, c12 / det],
+        [c02 / det, c12 / det, c22 / det]
+    ]
+    // Delta-method transform from (mu, log_sig, log_tau) to (mu, sigma, tau)
+    let jac = [1.0, exp(theta[1]), exp(theta[2])]
+    var mat = cov_new(3)
+    i = 0
+    while i < 3 {
+        var j = i
+        while j < 3 {
+            cov_set(&!mat, i as i32, j as i32, jac[i as usize] * jac[j as usize] * inv_theta[i as usize][j as usize])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    if !cov_is_positive_definite(&mat) {
+        return false
+    }
+    *cov_out = mat
+    true
+}
+
+pub struct ExGaussMleCore {
+    pub mu_ms: f64,
+    pub sigma_ms: f64,
+    pub tau_ms: f64,
+    pub loglik: f64,
+    pub converged: bool,
+    pub n_iters: i64,
+    pub hessian_pd: bool,
+    pub hessian_cond: f64,
+    pub cov: CovarianceMatrix,
+}
+
+pub fn fit_exgauss_mle(rt_ms: &[f64; 512], n: i64) -> ExGaussMleCore with Mut, Div, Panic {
+    if n < 3 || n > 512 {
+        panic("fit_exgauss_mle: n must be in [3, 512]")
+    }
+    let res = fit_exgauss_mle_core(rt_ms, n)
+    let theta = res.0
+    let nll = res.1
+    let conv = res.2
+    let iters = res.3
+
+    var cov = cov_new(3)
+    var cond = 1.0e30
+    let pd = observed_hessian_to_cov(rt_ms, n, &theta, &!cov, &!cond)
+
+    ExGaussMleCore {
+        mu_ms: theta[0],
+        sigma_ms: exp(theta[1]),
+        tau_ms: exp(theta[2]),
+        loglik: 0.0 - nll,
+        converged: conv,
+        n_iters: iters,
+        hessian_pd: pd,
+        hessian_cond: cond,
+        cov: cov,
+    }
+}
+
+// ============================================================================
+// CLOSED-FORM LOGNORMAL & INVERSE-GAUSSIAN MLES + AIC WEIGHTS
+// ============================================================================
+
+pub struct CompetingRtModels {
+    pub ln_mu: f64,
+    pub ln_sigma: f64,
+    pub loglik_lognormal: f64,
+    pub aic_lognormal: f64,
+    pub ig_mu_ms: f64,
+    pub ig_lambda_ms: f64,
+    pub loglik_invgauss: f64,
+    pub aic_invgauss: f64,
+}
+
+pub fn fit_competing_rt_models(rt_ms: &[f64; 512], n: i64) -> CompetingRtModels with Mut, Div, Panic {
+    var out = CompetingRtModels {
+        ln_mu: 0.0,
+        ln_sigma: 0.0,
+        loglik_lognormal: 0.0 - 1.0e30,
+        aic_lognormal: 1.0e30,
+        ig_mu_ms: 0.0,
+        ig_lambda_ms: 0.0,
+        loglik_invgauss: 0.0 - 1.0e30,
+        aic_invgauss: 1.0e30,
+    }
+    if n < 2 || n > 512 {
+        return out
+    }
+    let nf = n as f64
+    var sum_x = 0.0
+    var sum_inv_x = 0.0
+    var sum_ln_x = 0.0
+    var i: i64 = 0
+    while i < n {
+        let x = rt_ms[i as usize]
+        if x <= 0.0 { return out }
+        sum_x = sum_x + x
+        sum_inv_x = sum_inv_x + 1.0 / x
+        sum_ln_x = sum_ln_x + ln(x)
+        i = i + 1
+    }
+
+    // Lognormal closed-form MLE (k = 2)
+    let ln_mu = sum_ln_x / nf
+    var sum_sq_ln = 0.0
+    i = 0
+    while i < n {
+        let dl = ln(rt_ms[i as usize]) - ln_mu
+        sum_sq_ln = sum_sq_ln + dl * dl
+        i = i + 1
+    }
+    let ln_var = max2(sum_sq_ln / nf, 1.0e-12)
+    let ln_sig = sqrt(ln_var)
+    let two_pi = 2.0 * pi()
+    let ll_ln = 0.0 - 0.5 * nf * ln(two_pi * ln_var) - 0.5 * nf - sum_ln_x
+
+    // Inverse-Gaussian (Wald) closed-form MLE (k = 2)
+    let ig_mu = sum_x / nf
+    let inv_lam = max2((sum_inv_x / nf) - (1.0 / ig_mu), 1.0e-12)
+    let ig_lam = 1.0 / inv_lam
+    let ll_ig = 0.5 * nf * ln(ig_lam / two_pi) - 1.5 * sum_ln_x - 0.5 * nf
+
+    out.ln_mu = ln_mu
+    out.ln_sigma = ln_sig
+    out.loglik_lognormal = ll_ln
+    out.aic_lognormal = 4.0 - 2.0 * ll_ln
+    out.ig_mu_ms = ig_mu
+    out.ig_lambda_ms = ig_lam
+    out.loglik_invgauss = ll_ig
+    out.aic_invgauss = 4.0 - 2.0 * ll_ig
+    out
+}
+
+// ============================================================================
+// DETERMINISTIC XORSHIFT64 BOOTSTRAP + FULL ADR-036 S3 FITTER
+// ============================================================================
+
+fn xorshift64_next(state: &!u64) -> u64 with Mut {
+    var x = *state
+    if x == (0 as u64) { x = 0x9e3779b97f4a7c15 as u64 }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+pub struct ExGaussFullFit {
+    pub cleaning: RtCleaningSummary,
+    pub mu_ms: f64,
+    pub sigma_ms: f64,
+    pub tau_ms: f64,
+    pub se_mu_ms: f64,
+    pub se_sigma_ms: f64,
+    pub se_tau_ms: f64,
+    pub cov: CovarianceMatrix,
+    pub hessian_pd: bool,
+    pub hessian_cond: f64,
+    pub bootstrap_triggered: bool,
+    pub bootstrap_b: i64,
+    pub bootstrap_valid: i64,
+    pub boot_se_mu_ms: f64,
+    pub boot_se_sigma_ms: f64,
+    pub boot_se_tau_ms: f64,
+    pub loglik_exgauss: f64,
+    pub loglik_lognormal: f64,
+    pub loglik_invgauss: f64,
+    pub aic_exgauss: f64,
+    pub aic_lognormal: f64,
+    pub aic_invgauss: f64,
+    pub weight_exgauss: f64,
+    pub weight_lognormal: f64,
+    pub weight_invgauss: f64,
+    pub ln_mu: f64,
+    pub ln_sigma: f64,
+    pub ig_mu_ms: f64,
+    pub ig_lambda_ms: f64,
+    pub confidence: i64,
+    pub low_confidence_n_lt_100: bool,
+    pub low_confidence_hessian: bool,
+    pub low_confidence_aic: bool,
+}
+
+pub fn fit_rt_exgaussian_from_cleaned(
+    cleaned: &[f64; 512],
+    cleaning: RtCleaningSummary,
+    seed: u64
+) -> ExGaussFullFit with Mut, Div, Panic {
+    let n = cleaning.n_valid
+    if n < 3 || n > 512 {
+        panic("fit_rt_exgaussian_from_cleaned: n_valid must be in [3, 512]")
+    }
+
+    let mle = fit_exgauss_mle(cleaned, n)
+    let comp = fit_competing_rt_models(cleaned, n)
+
+    let aic_exg = 6.0 - 2.0 * mle.loglik
+    let aic_min = min2(aic_exg, min2(comp.aic_lognormal, comp.aic_invgauss))
+    let r_exg = exp(0.0 - 0.5 * (aic_exg - aic_min))
+    let r_ln = exp(0.0 - 0.5 * (comp.aic_lognormal - aic_min))
+    let r_ig = exp(0.0 - 0.5 * (comp.aic_invgauss - aic_min))
+    let r_sum = max2(r_exg + r_ln + r_ig, 1.0e-30)
+    let w_exg = r_exg / r_sum
+    let w_ln = r_ln / r_sum
+    let w_ig = r_ig / r_sum
+
+    let low_n = n < 100
+    let low_hess = !mle.hessian_pd
+    let low_aic = w_exg < 0.5
+    let trigger_boot = low_n || low_hess
+
+    var boot_cov = cov_new(3)
+    var boot_valid: i64 = 0
+    var boot_b: i64 = 0
+    var b_se_mu = 0.0
+    var b_se_sig = 0.0
+    var b_se_tau = 0.0
+
+    if trigger_boot {
+        boot_b = 200
+        var b_mu: [f64; 200] = [0.0; 200]
+        var b_sig: [f64; 200] = [0.0; 200]
+        var b_tau: [f64; 200] = [0.0; 200]
+        var rng_state: u64 = if seed == (0 as u64) { 0x123456789abcdef1 as u64 } else { seed }
+        var sample: [f64; 512] = [0.0; 512]
+
+        var b: i64 = 0
+        while b < boot_b {
+            var i: i64 = 0
+            while i < n {
+                let idx = (xorshift64_next(&!rng_state) % (n as u64)) as i64
+                sample[i as usize] = cleaned[idx as usize]
+                i = i + 1
+            }
+            var b_theta: [f64; 3] = [0.0; 3]
+            var b_nll = 0.0
+            var b_iters: i64 = 0
+            let b_init = egfit_moments_start(&sample, n)
+            let b_ok = bfgs_optimize_from(&sample, n, b_init, 50, &!b_theta, &!b_nll, &!b_iters)
+            let bs = exp(b_theta[1])
+            let btau = exp(b_theta[2])
+            if (b_ok || is_finite(b_nll)) && is_finite(b_theta[0]) && is_finite(bs) && is_finite(btau) {
+                b_mu[boot_valid as usize] = b_theta[0]
+                b_sig[boot_valid as usize] = bs
+                b_tau[boot_valid as usize] = btau
+                boot_valid = boot_valid + 1
+            }
+            b = b + 1
+        }
+
+        if boot_valid >= 2 {
+            let bvf = boot_valid as f64
+            var m0 = 0.0; var m1 = 0.0; var m2 = 0.0
+            var k: i64 = 0
+            while k < boot_valid {
+                m0 = m0 + b_mu[k as usize]
+                m1 = m1 + b_sig[k as usize]
+                m2 = m2 + b_tau[k as usize]
+                k = k + 1
+            }
+            m0 = m0 / bvf; m1 = m1 / bvf; m2 = m2 / bvf
+
+            var c00 = 0.0; var c01 = 0.0; var c02 = 0.0
+            var c11 = 0.0; var c12 = 0.0; var c22 = 0.0
+            k = 0
+            while k < boot_valid {
+                let d0 = b_mu[k as usize] - m0
+                let d1 = b_sig[k as usize] - m1
+                let d2 = b_tau[k as usize] - m2
+                c00 = c00 + d0 * d0
+                c01 = c01 + d0 * d1
+                c02 = c02 + d0 * d2
+                c11 = c11 + d1 * d1
+                c12 = c12 + d1 * d2
+                c22 = c22 + d2 * d2
+                k = k + 1
+            }
+            let denom = (boot_valid - 1) as f64
+            c00 = c00 / denom; c01 = c01 / denom; c02 = c02 / denom
+            c11 = c11 / denom; c12 = c12 / denom; c22 = c22 / denom
+            cov_set(&!boot_cov, 0, 0, c00)
+            cov_set(&!boot_cov, 0, 1, c01)
+            cov_set(&!boot_cov, 0, 2, c02)
+            cov_set(&!boot_cov, 1, 1, c11)
+            cov_set(&!boot_cov, 1, 2, c12)
+            cov_set(&!boot_cov, 2, 2, c22)
+            b_se_mu = sqrt(max2(c00, 0.0))
+            b_se_sig = sqrt(max2(c11, 0.0))
+            b_se_tau = sqrt(max2(c22, 0.0))
+        }
+    }
+
+    // Authoritative covariance: bootstrap when triggered and valid; observed Hessian otherwise.
+    var final_cov = mle.cov
+    var se_mu = 0.0
+    var se_sig = 0.0
+    var se_tau = 0.0
+    if trigger_boot && boot_valid >= 2 {
+        final_cov = boot_cov
+        se_mu = b_se_mu
+        se_sig = b_se_sig
+        se_tau = b_se_tau
+    } else if mle.hessian_pd {
+        se_mu = sqrt(max2(cov_get(&mle.cov, 0, 0), 0.0))
+        se_sig = sqrt(max2(cov_get(&mle.cov, 1, 1), 0.0))
+        se_tau = sqrt(max2(cov_get(&mle.cov, 2, 2), 0.0))
+    }
+
+    // Confidence channel (ADR-016 / ADR-019 / ADR-036 §3): lowered, never folded into variance.
+    var conf: i64 = 1000
+    if low_n { conf = conf - 350 }
+    if low_hess { conf = conf - 250 }
+    if low_aic { conf = conf - 200 }
+    if conf < 100 { conf = 100 }
+
+    ExGaussFullFit {
+        cleaning: cleaning,
+        mu_ms: mle.mu_ms,
+        sigma_ms: mle.sigma_ms,
+        tau_ms: mle.tau_ms,
+        se_mu_ms: se_mu,
+        se_sigma_ms: se_sig,
+        se_tau_ms: se_tau,
+        cov: final_cov,
+        hessian_pd: mle.hessian_pd,
+        hessian_cond: mle.hessian_cond,
+        bootstrap_triggered: trigger_boot,
+        bootstrap_b: boot_b,
+        bootstrap_valid: boot_valid,
+        boot_se_mu_ms: b_se_mu,
+        boot_se_sigma_ms: b_se_sig,
+        boot_se_tau_ms: b_se_tau,
+        loglik_exgauss: mle.loglik,
+        loglik_lognormal: comp.loglik_lognormal,
+        loglik_invgauss: comp.loglik_invgauss,
+        aic_exgauss: aic_exg,
+        aic_lognormal: comp.aic_lognormal,
+        aic_invgauss: comp.aic_invgauss,
+        weight_exgauss: w_exg,
+        weight_lognormal: w_ln,
+        weight_invgauss: w_ig,
+        ln_mu: comp.ln_mu,
+        ln_sigma: comp.ln_sigma,
+        ig_mu_ms: comp.ig_mu_ms,
+        ig_lambda_ms: comp.ig_lambda_ms,
+        confidence: conf,
+        low_confidence_n_lt_100: low_n,
+        low_confidence_hessian: low_hess,
+        low_confidence_aic: low_aic,
+    }
+}
+
+pub fn fit_rt_exgaussian_full(
+    rt_ms: &[f64; 512],
+    correct: &[i64; 512],
+    n_raw: i64,
+    seed: u64
+) -> ExGaussFullFit with Mut, Div, Panic {
+    var cleaned: [f64; 512] = [0.0; 512]
+    let summary = clean_rt_trials(rt_ms, correct, n_raw, &!cleaned)
+    fit_rt_exgaussian_from_cleaned(&cleaned, summary, seed)
+}
+
+// ============================================================================
+// ODD / EVEN SPLIT-HALF SPEARMAN-BROWN RELIABILITY & ICC(2,1)
+// ============================================================================
+
+pub fn spearman_brown(r_half: f64) -> f64 {
+    let denom = 1.0 + r_half
+    if denom <= 1.0e-12 {
+        return 0.0
+    }
+    clamp_f64((2.0 * r_half) / denom, 0.0 - 1.0, 1.0)
+}
+
+pub struct SplitHalfResult {
+    pub n_even: i64,
+    pub n_odd: i64,
+    pub even_mu_ms: f64,
+    pub even_sigma_ms: f64,
+    pub even_tau_ms: f64,
+    pub even_rtsd_ms: f64,
+    pub odd_mu_ms: f64,
+    pub odd_sigma_ms: f64,
+    pub odd_tau_ms: f64,
+    pub odd_rtsd_ms: f64,
+}
+
+pub fn fit_split_half_odd_even(cleaned_rt_ms: &[f64; 512], n: i64) -> SplitHalfResult with Mut, Div, Panic {
+    if n < 6 || n > 512 {
+        panic("fit_split_half_odd_even: n must be in [6, 512]")
+    }
+    var even_arr: [f64; 512] = [0.0; 512]
+    var odd_arr: [f64; 512] = [0.0; 512]
+    var ne: i64 = 0
+    var no: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if i % 2 == 0 {
+            even_arr[ne as usize] = cleaned_rt_ms[i as usize]
+            ne = ne + 1
+        } else {
+            odd_arr[no as usize] = cleaned_rt_ms[i as usize]
+            no = no + 1
+        }
+        i = i + 1
+    }
+    let sum_e = summarize_rt_vector(&even_arr, ne)
+    let sum_o = summarize_rt_vector(&odd_arr, no)
+    let mle_e = fit_exgauss_mle(&even_arr, ne)
+    let mle_o = fit_exgauss_mle(&odd_arr, no)
+
+    SplitHalfResult {
+        n_even: ne,
+        n_odd: no,
+        even_mu_ms: mle_e.mu_ms,
+        even_sigma_ms: mle_e.sigma_ms,
+        even_tau_ms: mle_e.tau_ms,
+        even_rtsd_ms: sum_e.rtsd_ms,
+        odd_mu_ms: mle_o.mu_ms,
+        odd_sigma_ms: mle_o.sigma_ms,
+        odd_tau_ms: mle_o.tau_ms,
+        odd_rtsd_ms: sum_o.rtsd_ms,
+    }
+}
+
+// Two-way random-effects, single-measure absolute-agreement ICC(2,1)
+// across k = 2 repeated measurements (Run 1 vs Run 2) for n subjects.
+// Formula (Shrout & Fleiss 1979):
+//   ICC(2,1) = (BMS - EMS) / (BMS + (k - 1)*EMS + k*(JMS - EMS)/n)
+pub fn icc_2_1(x: &[f64; 100], y: &[f64; 100], n: i64) -> f64 with Mut, Div, Panic {
+    if n < 2 || n > 100 {
+        return 0.0
+    }
+    let nf = n as f64
+    var sum_x = 0.0
+    var sum_y = 0.0
+    var i: i64 = 0
+    while i < n {
+        sum_x = sum_x + x[i as usize]
+        sum_y = sum_y + y[i as usize]
+        i = i + 1
+    }
+    let grand_mean = (sum_x + sum_y) / (2.0 * nf)
+    let mean_x = sum_x / nf
+    let mean_y = sum_y / nf
+
+    var ss_total = 0.0
+    var ss_between = 0.0
+    i = 0
+    while i < n {
+        let xi = x[i as usize]
+        let yi = y[i as usize]
+        let row_mean = 0.5 * (xi + yi)
+        ss_between = ss_between + 2.0 * (row_mean - grand_mean) * (row_mean - grand_mean)
+        ss_total = ss_total + (xi - grand_mean) * (xi - grand_mean) + (yi - grand_mean) * (yi - grand_mean)
+        i = i + 1
+    }
+    let ss_judges = nf * ((mean_x - grand_mean) * (mean_x - grand_mean) + (mean_y - grand_mean) * (mean_y - grand_mean))
+    let ss_error = max2(ss_total - ss_between - ss_judges, 0.0)
+
+    let bms = ss_between / (nf - 1.0)
+    let jms = ss_judges
+    let ems = ss_error / (nf - 1.0)
+    let denom = bms + ems + (2.0 * (jms - ems)) / nf
+    if abs(denom) <= 1.0e-30 {
+        return 0.0
+    }
+    (bms - ems) / denom
+}

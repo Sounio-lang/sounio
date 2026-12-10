@@ -12459,6 +12459,24 @@ fn lower_f128_expr_callee_short(callee: &Expr) -> Name with Mut, Panic, Div, All
     ir_empty_name()
 }
 
+fn lower_natr_cd_sigma4(a: i64, b: i64, bits: i64) -> i64 with Div {
+    if a == 0 || b == 0 { return 1 }
+    if bits <= 1 { return 0 - 1 }
+    let half = 1 << (bits - 1)
+    let a_hi = if a >= half { 1 } else { 0 }
+    let b_hi = if b >= half { 1 } else { 0 }
+    let a_lo = a & (half - 1)
+    let b_lo = b & (half - 1)
+    if a_hi == 0 && b_hi == 0 { return lower_natr_cd_sigma4(a_lo, b_lo, bits - 1) }
+    if a_hi == 0 && b_hi == 1 { return lower_natr_cd_sigma4(b_lo, a_lo, bits - 1) }
+    if a_hi == 1 && b_hi == 0 {
+        if b_lo == 0 { return lower_natr_cd_sigma4(a_lo, 0, bits - 1) }
+        return 0 - lower_natr_cd_sigma4(a_lo, b_lo, bits - 1)
+    }
+    if b_lo == 0 { return 0 - lower_natr_cd_sigma4(0, a_lo, bits - 1) }
+    lower_natr_cd_sigma4(b_lo, a_lo, bits - 1)
+}
+
 fn lower_type_expr_fn_return_struct_name(te: &TypeExpr) -> Name with Mut, Panic, Div {
     if (*te).kind != TypeExprKind::TypeFn { return ir_empty_name() }
     match (*te).inner {
@@ -49156,6 +49174,160 @@ impl Lowerer {
         (lo, result)
     }
 
+    // The mark proves that all 6 masks and 3 associator basis indices are certified literals.
+    // Pack (assoc_idx, assoc_amp, packed_vp, packed_vn, packed_dp, packed_dn) at compile time,
+    // eliminating runtime associator & annihilation searches on direct certified calls.
+    fn lower_natr_certified_call_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let h_arg = match e.args {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        let u_arg = match (*h_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        let v_arg = match (*u_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        let fg_arg = match (*v_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        var cert_args = (*fg_arg).tail
+        var vals: [i64; 9] = [0; 9]
+        var k: i64 = 0
+        while k < 9 {
+            match cert_args {
+                Some(a) => {
+                    if (*a).head.kind != ExprKind::ExprIntLit {
+                        return self.lower_call_expr_generic_ref(e)
+                    }
+                    vals[k as usize] = (*a).head.int_val
+                    cert_args = (*a).tail
+                }
+                None => return self.lower_call_expr_generic_ref(e),
+            }
+            k = k + 1
+        }
+        let vp = vals[2]
+        let vn = vals[3]
+        let dp = vals[4]
+        let dn = vals[5]
+        let ta = vals[6]
+        let tb = vals[7]
+        let tc = vals[8]
+
+        let assoc_idx = ta ^ tb ^ tc
+        let s_ab = lower_natr_cd_sigma4(ta, tb, 4)
+        let s_abc = lower_natr_cd_sigma4(ta ^ tb, tc, 4)
+        let s_bc = lower_natr_cd_sigma4(tb, tc, 4)
+        let s_a_bc = lower_natr_cd_sigma4(ta, tb ^ tc, 4)
+        let assoc_amp = s_ab * s_abc - s_bc * s_a_bc
+
+        let supp = vp | vn
+        var idx_a: i64 = 0 - 1
+        var idx_b: i64 = 0 - 1
+        var i: i64 = 0
+        while i < 16 {
+            if ((supp >> i) & 1) != 0 {
+                if idx_a < 0 { idx_a = i }
+                else { idx_b = i }
+            }
+            i = i + 1
+        }
+        if idx_a < 0 || idx_b < 0 {
+            return self.lower_call_expr_generic_ref(e)
+        }
+        let sa_neg = (vn >> idx_a) & 1
+        let sb_neg = (vn >> idx_b) & 1
+        let d_ta = if ((dp >> idx_a) & 1) != 0 { 1 } else { 0 - 1 }
+        let v_sb = if sb_neg == 1 { 0 - 1 } else { 1 }
+        let sigma_neg = if (d_ta * v_sb) < 0 { 1 } else { 0 }
+
+        let packed_vp = (vp & 65535) | (idx_a << 16) | (idx_b << 20) | (1 << 24)
+        let packed_vn = (vn & 65535) | (sa_neg << 16) | (sb_neg << 17)
+        let packed_dp = (dp & 65535) | (sigma_neg << 16)
+        let packed_dn = dn & 65535
+
+        var args = natr_prepend_int_lit(e.span, packed_dn, None)
+        args = natr_prepend_int_lit(e.span, packed_dp, args)
+        args = natr_prepend_int_lit(e.span, packed_vn, args)
+        args = natr_prepend_int_lit(e.span, packed_vp, args)
+        args = natr_prepend_int_lit(e.span, assoc_amp, args)
+        args = natr_prepend_int_lit(e.span, assoc_idx, args)
+        args = Some(Box::new(ExprList { label: (*fg_arg).label, head: (*fg_arg).head, tail: args }))
+        args = Some(Box::new(ExprList { label: (*v_arg).label, head: (*v_arg).head, tail: args }))
+        args = Some(Box::new(ExprList { label: (*u_arg).label, head: (*u_arg).head, tail: args }))
+        args = Some(Box::new(ExprList { label: (*h_arg).label, head: (*h_arg).head, tail: args }))
+        var call = *e
+        call.args = args
+        self.lower_call_expr_named_plain_ref(&call, make_name("__sounio_natr_step_certified_i64"))
+    }
+
+    // The mark proves that the four masks are plain literals and annihilate.
+    // Encode each active coefficient as a five-bit (index, negative) entry.
+    // Keep the original state and step expressions, including their borrow.
+    fn lower_sedenion_certified_call_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let mut_arg = match e.args {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        let eta_arg = match (*mut_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        var mask_args = (*eta_arg).tail
+        var wp: i64 = 0
+        var wn: i64 = 0
+        var k: i64 = 0
+        while k < 4 {
+            match mask_args {
+                Some(a) => {
+                    if (*a).head.kind != ExprKind::ExprIntLit { return self.lower_call_expr_generic_ref(e) }
+                    if k == 2 { wp = (*a).head.int_val }
+                    if k == 3 { wn = (*a).head.int_val }
+                    mask_args = (*a).tail
+                }
+                None => return self.lower_call_expr_generic_ref(e),
+            }
+            k = k + 1
+        }
+        let active = wp | wn
+        var low: i64 = 0
+        var high: i64 = 0
+        var count: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            if ((active >> i) & 1) != 0 {
+                let entry = i | (((wn >> i) & 1) << 4)
+                if count < 8 { low = low | (entry << (count * 5)) }
+                else { high = high | (entry << ((count - 8) * 5)) }
+                count = count + 1
+            }
+            i = i + 1
+        }
+        // Copy an original literal node for the synthesized integer arguments.
+        let z_arg = match (*eta_arg).tail {
+            Some(a) => a,
+            None => return self.lower_call_expr_generic_ref(e),
+        }
+        var literal = (*z_arg).head
+        literal.int_val = 0
+        var args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: None }))
+        literal.int_val = high
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        literal.int_val = low
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        literal.int_val = count
+        args = Some(Box::new(ExprList { label: empty_name(), head: literal, tail: args }))
+        args = Some(Box::new(ExprList { label: (*eta_arg).label, head: (*eta_arg).head, tail: args }))
+        args = Some(Box::new(ExprList { label: (*mut_arg).label, head: (*mut_arg).head, tail: args }))
+        var call = *e
+        call.args = args
+        self.lower_call_expr_named_plain_ref(&call, make_name("__sounio_sedenion_apply_certified_i64"))
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var gum_args = &e.args
@@ -49179,6 +49351,26 @@ impl Lowerer {
         let callee_short = match e.left {
             Some(c) => lower_f128_expr_callee_short(&(*c)),
             None => ir_empty_name(),
+        }
+        if ir_name_eq_lit(callee_short, "natr_step_forward_i64") {
+            match e.left {
+                Some(callee) => {
+                    if (*callee).int_val == natr_sedenion_certified_mark() {
+                        return lo.lower_natr_certified_call_ref(e)
+                    }
+                }
+                None => {}
+            }
+        }
+        if ir_name_eq_lit(callee_short, "sedenion_adapt_step_i64") {
+            match e.left {
+                Some(callee) => {
+                    if (*callee).int_val == sedenion_annihilation_mark() {
+                        return lo.lower_sedenion_certified_call_ref(e)
+                    }
+                }
+                None => {}
+            }
         }
         if ir_name_eq_lit(callee_short, "f128_from_limbs")
             || ir_name_eq_lit(callee_short, "f128_to_lo")

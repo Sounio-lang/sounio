@@ -1,0 +1,407 @@
+//! Portable Pure-Sounio Tri-Architecture Verification Program
+//! (`x86-64 Intel Xeon` <-> `ARM64 NVIDIA Grace Cortex-X925` <-> `NVIDIA Ada L4 sm_89 PTX`)
+//!
+//! Zero OS-specific `syscall6(...)` instructions: compiles unmodified to both
+//! `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` ELF64 targets.
+//! Zero per-step heap allocations in inner 1M/125k loops so AArch64's static
+//! 64 MiB arena stays nearly unused, while cross-checking stdlib
+//! `sedenion_so4_ergodic_cross_before_{step,inverse}_i64` and `chiral_pireus_ttt_step_gated`.
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_macro_ergodic_det_i64,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+use ssm::chiral_pireus_ttt::{
+    ChiralPireusTttState,
+    chiral_pireus_ttt_init,
+    chiral_pireus_ttt_step_gated,
+    chiral_pireus_ttt_base_b0,
+    chiral_pireus_ttt_protected_max_leak,
+}
+
+fn seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn lcg_next(state: &!i64) -> i64 with Mut, Div {
+    let m: i64 = 2147483647
+    var z = ((*state) * 48271 + 12345) % m
+    if z < 0 { z = z + m }
+    *state = z
+    z
+}
+
+fn trace_hash_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = ((lo ^ w0) * 16777619) & 2147483647
+    hi = ((hi ^ w1) * 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn lift_even(v: i64, k: i64) -> i64 with Div {
+    let unit: i64 = 131072
+    let av = if v < 0 { 0 - v } else { v }
+    let ak = if k < 0 { 0 - k } else { k }
+    let whole = (av / unit) * ak
+    let rest = (av % unit) * ak
+    let rounded = 2 * (whole + (rest + unit / 2) / unit)
+    if (v < 0) != (k < 0) { 0 - rounded } else { rounded }
+}
+
+fn shear_idx(a: &![i64; 4], dst: i64, src: i64, coef: i64, sign_inv: i64) with Mut, Div {
+    let v = (*a)[src as usize]
+    let d = lift_even(v, coef)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+fn cross_idx(a: &![i64; 4], i: i64, j: i64, dst: i64, sign_inv: i64) with Mut, Div {
+    let r0 = (*a)[i as usize] % 256
+    let r1 = (*a)[j as usize] % 256
+    let d = lift_even(r0 * r1, 32)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+// Zero-allocation in-place Variant D (1,26,7,2,11,7) step / inverse
+fn fast_variant_d_step(
+    h: &!SedenionAdaptationState,
+    a: &![i64; 4],
+    b: &![i64; 4],
+    step: i64,
+    drive: i64,
+    eta: i64,
+    inverse: bool,
+) -> bool with Mut, Div {
+    let limit: i64 = 1 << 55
+    if drive < 0 - limit || drive > limit || eta < 0 - limit || eta > limit { return false }
+
+    if inverse {
+        if (step & 1) == 0 {
+            shear_idx(a, 3, 2, 0 - 43691, 0 - 1); shear_idx(a, 2, 3, 60495, 0 - 1); shear_idx(a, 3, 2, 0 - 43691, 0 - 1)
+            shear_idx(a, 0, 1, 0 - 32768, 0 - 1); shear_idx(a, 1, 0, 52429, 0 - 1); shear_idx(a, 0, 1, 0 - 32768, 0 - 1)
+            cross_idx(a, 0, 1, 3, 0 - 1)
+        } else {
+            shear_idx(a, 1, 3, 0 - 43691, 0 - 1); shear_idx(a, 3, 1, 60495, 0 - 1); shear_idx(a, 1, 3, 0 - 43691, 0 - 1)
+            shear_idx(a, 0, 2, 0 - 32768, 0 - 1); shear_idx(a, 2, 0, 52429, 0 - 1); shear_idx(a, 0, 2, 0 - 32768, 0 - 1)
+            cross_idx(a, 0, 2, 1, 0 - 1)
+        }
+        (*a)[0] = (*a)[0] - 2 * eta
+        (*b)[0] = (*b)[0] - 2 * drive
+    } else {
+        (*a)[0] = (*a)[0] + 2 * eta
+        (*b)[0] = (*b)[0] + 2 * drive
+        if (step & 1) == 0 {
+            cross_idx(a, 0, 1, 3, 1)
+            shear_idx(a, 0, 1, 0 - 32768, 1); shear_idx(a, 1, 0, 52429, 1); shear_idx(a, 0, 1, 0 - 32768, 1)
+            shear_idx(a, 3, 2, 0 - 43691, 1); shear_idx(a, 2, 3, 60495, 1); shear_idx(a, 3, 2, 0 - 43691, 1)
+        } else {
+            cross_idx(a, 0, 2, 1, 1)
+            shear_idx(a, 0, 2, 0 - 32768, 1); shear_idx(a, 2, 0, 52429, 1); shear_idx(a, 0, 2, 0 - 32768, 1)
+            shear_idx(a, 1, 3, 0 - 43691, 1); shear_idx(a, 3, 1, 60495, 1); shear_idx(a, 1, 3, 0 - 43691, 1)
+        }
+    }
+
+    // Write back into 16D SedenionAdaptationState
+    let a0 = (*a)[0]; let b0 = (*b)[0]
+    let a1 = (*a)[1]; let b1 = (*b)[1]
+    let a2 = (*a)[2]; let b2 = (*b)[2]
+    let a3 = (*a)[3]; let b3 = (*b)[3]
+    (*h).coefficients[6] = (a0 + b0) / 2
+    (*h).coefficients[15] = (b0 - a0) / 2
+    (*h).coefficients[4] = (a1 + b1) / 2
+    (*h).coefficients[13] = (a1 - b1) / 2
+    (*h).coefficients[5] = (a2 + b2) / 2
+    (*h).coefficients[12] = (b2 - a2) / 2
+    (*h).coefficients[7] = (a3 + b3) / 2
+    (*h).coefficients[14] = (a3 - b3) / 2
+    true
+}
+
+fn load_ab(h: &SedenionAdaptationState, a: &![i64; 4], b: &![i64; 4]) with Mut {
+    (*a)[0] = (*h).coefficients[6] - (*h).coefficients[15]
+    (*b)[0] = (*h).coefficients[6] + (*h).coefficients[15]
+    (*a)[1] = (*h).coefficients[4] + (*h).coefficients[13]
+    (*b)[1] = (*h).coefficients[4] - (*h).coefficients[13]
+    (*a)[2] = (*h).coefficients[5] - (*h).coefficients[12]
+    (*b)[2] = (*h).coefficients[5] + (*h).coefficients[12]
+    (*a)[3] = (*h).coefficients[7] + (*h).coefficients[14]
+    (*b)[3] = (*h).coefficients[7] - (*h).coefficients[14]
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // 0. Static + Runtime E349 Certification & Stdlib Equivalence Probe (100 steps)
+    if sedenion_so4_macro_ergodic_det_i64(1, 26, 7, 2, 11, 7) != 38937600 {
+        println("FAIL: E349 determinant mismatch")
+        return 1
+    }
+
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+
+    var h_std = seed_h
+    var h_fast = seed_h
+    var fa: [i64; 4] = [0; 4]
+    var fb: [i64; 4] = [0; 4]
+    load_ab(&h_fast, &!fa, &!fb)
+    var t: i64 = 0
+    while t < 100 {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        if !sedenion_so4_ergodic_cross_before_step_i64(&!h_std, t, drv, eta, 1, 26, 7, 2, 11, 7) { return 2 }
+        if !fast_variant_d_step(&!h_fast, &!fa, &!fb, t, drv, eta, false) { return 2 }
+        k = 0
+        while k < 16 {
+            if h_std.coefficients[k as usize] != h_fast.coefficients[k as usize] {
+                println("FAIL: stdlib vs fast_variant_d_step fwd mismatch")
+                return 2
+            }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    t = 99
+    while t >= 0 {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        if !sedenion_so4_ergodic_cross_before_inverse_i64(&!h_std, t, drv, eta, 1, 26, 7, 2, 11, 7) { return 2 }
+        if !fast_variant_d_step(&!h_fast, &!fa, &!fb, t, drv, eta, true) { return 2 }
+        t = t - 1
+    }
+    k = 0
+    while k < 16 {
+        if h_std.coefficients[k as usize] != seed_h.coefficients[k as usize] || h_fast.coefficients[k as usize] != seed_h.coefficients[k as usize] {
+            println("FAIL: stdlib probe seed recovery mismatch")
+            return 2
+        }
+        k = k + 1
+    }
+
+    // ── Workload A: Variant D 1,000,000 fwd + 1,000,000 rev ────────────────────────
+    var ro_i: [i64; 16] = [0; 16]
+    var ro_j: [i64; 16] = [0; 16]
+    var ro_li: [i64; 16] = [0; 16]
+    var ro_rj: [i64; 16] = [0; 16]
+    var seed_ro: [i64; 16] = [0; 16]
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        ro_i[k as usize] = ii
+        ro_j[k as usize] = jj
+        ro_li[k as usize] = si
+        ro_rj[k as usize] = sj
+        seed_ro[k as usize] = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        k = k + 1
+    }
+
+    let steps_a: i64 = 1000000
+    var h = seed_h
+    load_ab(&h, &!fa, &!fb)
+    var sum_drive: i64 = 0
+    var max_leak_a: i64 = 0
+    var hash_a: i64 = 2166136261
+    t = 0
+    while t < steps_a {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        sum_drive = sum_drive + drv
+        if !fast_variant_d_step(&!h, &!fa, &!fb, t, drv, eta, false) { return 3 }
+        k = 0
+        while k < 16 {
+            let w = h.coefficients[k as usize]
+            hash_a = trace_hash_step(hash_a, w)
+            let ii = ro_i[k as usize]
+            let jj = ro_j[k as usize]
+            let got_ro = ro_li[k as usize] * h.coefficients[ii as usize] + ro_rj[k as usize] * h.coefficients[jj as usize]
+            let extra = if k == 5 || k == 12 { 2 * sum_drive } else { 0 }
+            let leak = abs_i64(got_ro - (seed_ro[k as usize] + extra))
+            if leak > max_leak_a { max_leak_a = leak }
+            k = k + 1
+        }
+        t = t + 1
+    }
+
+    t = steps_a - 1
+    while t >= 0 {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        if !fast_variant_d_step(&!h, &!fa, &!fb, t, drv, eta, true) { return 4 }
+        t = t - 1
+    }
+
+    var seed_diff_a: i64 = 0
+    k = 0
+    while k < 16 {
+        if h.coefficients[k as usize] != seed_h.coefficients[k as usize] {
+            seed_diff_a = seed_diff_a + 1
+        }
+        k = k + 1
+    }
+
+    print("TRIARCH_WORKLOAD_A steps=1000000 fwd_words=16000000 fwd_hash=")
+    print_hex64(hash_a)
+    print(" max_leak="); print_int(max_leak_a)
+    print(" seed_diff="); print_int(seed_diff_a)
+    println("")
+    if max_leak_a != 0 || seed_diff_a != 0 {
+        return 5
+    }
+
+    // ── Workload B: 250-chain Chiral-PIREUS-TTT-D OOD burst + W=256 scalar rollback ──
+    var rng: i64 = 20261210
+    var ep_skip: i64 = 0
+    while ep_skip < 160 {
+        let _ = lcg_next(&!rng)
+        ep_skip = ep_skip + 1
+    }
+    var ood_drive: [i64; 250] = [0; 250]
+    var ood_eta: [i64; 250] = [0; 250]
+    t = 0
+    while t < 250 {
+        ood_drive[t as usize] = ((t * 5) & 7) - 3
+        let rv = lcg_next(&!rng)
+        let mag = 2500 + (rv % 2501)
+        ood_eta[t as usize] = if (t & 1) == 0 { mag } else { 0 - mag }
+        t = t + 1
+    }
+
+    // Build pre-OOD state h_{2000} and run full ChiralPireusTttState autonomous gated rollback on chain 0
+    var s_base = chiral_pireus_ttt_init(100000.0)
+    var s_fast_h = seed_h
+    load_ab(&s_fast_h, &!fa, &!fb)
+    t = 0
+    while t < 1000 {
+        let drv = ((t * 5) & 7) - 3
+        let probe = ((t * 3) & 3) - 1
+        if !fast_variant_d_step(&!s_fast_h, &!fa, &!fb, t, drv, probe, false) { return 6 }
+        t = t + 1
+    }
+    var sum_d_p1: i64 = 0
+    t = 0
+    while t < 1000 { sum_d_p1 = sum_d_p1 + (((t * 5) & 7) - 3); t = t + 1 }
+    var sum_d_p2: i64 = 0
+    t = 1000
+    while t < 2000 { sum_d_p2 = sum_d_p2 + (((t * 5) & 7) - 3); t = t + 1 }
+    s_fast_h.coefficients[6] = s_fast_h.coefficients[6] + sum_d_p2
+    s_fast_h.coefficients[15] = s_fast_h.coefficients[15] + sum_d_p2
+    s_base.h = s_fast_h
+    s_base.sum_drive = sum_d_p1 + sum_d_p2
+    s_base.step = 2000
+    let expected_b0 = chiral_pireus_ttt_base_b0(&s_base)
+
+    // Verify autonomous stdlib ChiralPireusTttState gated rollback on chain 0
+    var sc0 = s_base
+    var triggered: i64 = 0
+    t = 0
+    while t < 250 {
+        let st = chiral_pireus_ttt_step_gated(&!sc0, ood_drive[t as usize], ood_eta[t as usize], 250)
+        if st < 0 { return 7 }
+        if st == 2 { triggered = triggered + 1 }
+        t = t + 1
+    }
+    if triggered != 1 || chiral_pireus_ttt_protected_max_leak(&sc0) != 0 { return 8 }
+
+    // Execute all 250 parallel chains with W=256 scalar ring buffer & zero per-step heap allocations
+    var ring_d: [i64; 256] = [0; 256]
+    var ring_e: [i64; 256] = [0; 256]
+    var rb_diff_b: i64 = 0
+    var base_forget_b: i64 = 0
+    var hash_b: i64 = 2166136261
+    var c: i64 = 0
+    while c < 250 {
+        var hc = s_base.h
+        var ca: [i64; 4] = [0; 4]
+        var cb: [i64; 4] = [0; 4]
+        load_ab(&hc, &!ca, &!cb)
+        var step_c: i64 = 2000
+        var ewma_v: f64 = 0.0
+        var in_ood = false
+        var ood_len: i64 = 0
+
+        t = 0
+        while t < 250 {
+            let d_k = ood_drive[t as usize]
+            let e_k = ood_eta[t as usize]
+            if !fast_variant_d_step(&!hc, &!ca, &!cb, step_c, d_k, e_k, false) { return 9 }
+            let slot = step_c & 255
+            ring_d[slot as usize] = d_k
+            ring_e[slot as usize] = e_k
+            step_c = step_c + 1
+            let inst_sq = (e_k as f64) * (e_k as f64)
+            ewma_v = 0.90 * ewma_v + 0.10 * inst_sq
+            if in_ood || ewma_v > 100000.0 || inst_sq > 100000.0 {
+                in_ood = true
+                ood_len = ood_len + 1
+            }
+            t = t + 1
+        }
+        if !in_ood || ood_len != 250 { return 10 }
+
+        var rem: i64 = ood_len
+        while rem > 0 {
+            step_c = step_c - 1
+            let slot = step_c & 255
+            if !fast_variant_d_step(&!hc, &!ca, &!cb, step_c, ring_d[slot as usize], ring_e[slot as usize], true) { return 11 }
+            rem = rem - 1
+        }
+
+        if (hc.coefficients[6] + hc.coefficients[15]) != expected_b0 {
+            base_forget_b = base_forget_b + 1
+        }
+        k = 0
+        while k < 16 {
+            let w = hc.coefficients[k as usize]
+            if w != s_base.h.coefficients[k as usize] {
+                rb_diff_b = rb_diff_b + 1
+            }
+            if c == 0 && w != sc0.h.coefficients[k as usize] {
+                rb_diff_b = rb_diff_b + 1
+            }
+            hash_b = trace_hash_step(hash_b, w)
+            k = k + 1
+        }
+        c = c + 1
+    }
+
+    print("TRIARCH_WORKLOAD_B chains=250 ood_steps=250 post_words=4000 post_hash=")
+    print_hex64(hash_b)
+    print(" base_forget="); print_int(base_forget_b)
+    print(" rollback_diff="); print_int(rb_diff_b)
+    println("")
+    if base_forget_b != 0 || rb_diff_b != 0 {
+        return 12
+    }
+
+    println("CHIRAL_PIREUS_TTT_TRIARCH_PASS")
+    0
+}

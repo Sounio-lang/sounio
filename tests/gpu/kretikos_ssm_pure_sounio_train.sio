@@ -1,0 +1,202 @@
+//! tests/gpu/kretikos_ssm_pure_sounio_train.sio
+//!
+//! End-to-end 100% pure-Sounio GPU Phase 4 Persistent VRAM Tensor +
+//! Kretikos AC-SSM + PIREUS GF(2) + 2-Jet Epistemic Training benchmark & test.
+
+use gpu::vram_tensor::*
+use ssm::kretikos_gpu_train::*
+
+var BSS_TEST_SRC: [f64; 16] = [1.0; 16]
+var BSS_TEST_DST: [f64; 16] = [0.0; 16]
+
+fn test_slice_roundtrip(dp: i64, src: &[f64], dst: &![f64], n: i64) -> i64 with Mut, Div, Panic {
+    let rc1 = __sounio_gpu_htod_f64(dp, src, n)
+    let rc2 = __sounio_gpu_dtoh_f64(dp, dst, n)
+    if rc1 >= 0 && rc2 >= 0 { 0 } else { 1 }
+}
+
+fn test_persistent_vram_intrinsics() -> i64 with Mut, Div, Panic, Alloc {
+    let init1 = __sounio_gpu_init()
+    let init2 = __sounio_gpu_init()
+    if init1 != init2 { return 1 }
+
+    let dp = __sounio_gpu_alloc(128)
+    if dp == 0 { return 2 }
+
+    // 1. Local fixed array &[f64; 16] & &![f64; 16]
+    var src_arr: [f64; 16] = [0.0; 16]
+    var dst_arr: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 {
+        src_arr[i] = (i as f64) * 1.25 + 0.5
+        BSS_TEST_SRC[i] = (i as f64) * 2.5 - 3.0
+        i = i + 1
+    }
+    __sounio_gpu_htod_f64(dp, &src_arr, 16)
+    __sounio_gpu_dtoh_f64(dp, &!dst_arr, 16)
+    i = 0
+    while i < 16 {
+        if dst_arr[i] != src_arr[i] { return 3 }
+        i = i + 1
+    }
+
+    // 2. Global BSS [f64; 16]
+    __sounio_gpu_htod_f64(dp, &BSS_TEST_SRC, 16)
+    __sounio_gpu_dtoh_f64(dp, &!BSS_TEST_DST, 16)
+    i = 0
+    while i < 16 {
+        if BSS_TEST_DST[i] != BSS_TEST_SRC[i] { return 4 }
+        i = i + 1
+    }
+
+    // 3. SliceView &[f64] / &![f64]
+    var slice_dst: [f64; 16] = [0.0; 16]
+    if test_slice_roundtrip(dp, &src_arr, &!slice_dst, 16) != 0 { return 5 }
+    i = 0
+    while i < 16 {
+        if slice_dst[i] != src_arr[i] { return 6 }
+        i = i + 1
+    }
+
+    // 4. Heap Box<[f64; 16]>
+    let boxed = Box::new([7.5; 16])
+    var box_dst: [f64; 16] = [0.0; 16]
+    __sounio_gpu_htod_f64(dp, boxed, 16)
+    __sounio_gpu_dtoh_f64(dp, &!box_dst, 16)
+    if box_dst[0] != 7.5 || box_dst[15] != 7.5 { return 7 }
+
+    // 5. Raw heap_alloc buffer pointer
+    let raw_src = heap_alloc(128)
+    let raw_dst = heap_alloc(128)
+    i = 0
+    while i < 16 {
+        write_f64(raw_src, i, (i as f64) * 3.0 + 1.0)
+        write_f64(raw_dst, i, 0.0)
+        i = i + 1
+    }
+    __sounio_gpu_htod_f64(dp, raw_src, 16)
+    __sounio_gpu_dtoh_f64(dp, raw_dst, 16)
+    i = 0
+    while i < 16 {
+        if read_f64(raw_dst, i) != read_f64(raw_src, i) { return 8 }
+        i = i + 1
+    }
+    heap_free(raw_src)
+    heap_free(raw_dst)
+
+    if __sounio_gpu_free(dp) != 0 { return 9 }
+    0
+}
+
+fn emit_ptx_block(name: string, ptx: string) with IO {
+    print("PTX_BEGIN:")
+    println(name)
+    print(ptx)
+    print("PTX_END:")
+    println(name)
+}
+
+fn dump_all_ptx_kernels() with Mut, IO {
+    emit_ptx_block("epistemic_linear_2jet", ptx_epistemic_linear_2jet())
+    emit_ptx_block("pireus_gf2_twist", ptx_pireus_gf2_twist())
+    emit_ptx_block("ac_ssm_scan_step", ptx_ac_ssm_scan_step())
+    emit_ptx_block("mse_nll_backward", ptx_mse_nll_backward())
+    emit_ptx_block("stiefel_retract", ptx_stiefel_retract())
+    emit_ptx_block("fill_f64", ptx_fill_f64())
+    emit_ptx_block("sgd_clamp_f64", ptx_sgd_clamp_f64())
+    emit_ptx_block("epistemic_bwd_dh", ptx_epistemic_bwd_dh())
+    emit_ptx_block("epistemic_bwd_dc", ptx_epistemic_bwd_dc())
+    emit_ptx_block("ac_ssm_bptt_dh", ptx_ac_ssm_bptt_dh())
+    emit_ptx_block("ac_ssm_bptt_da", ptx_ac_ssm_bptt_da())
+    emit_ptx_block("ac_ssm_bptt_db", ptx_ac_ssm_bptt_db())
+    println("PTX_DUMPED=12")
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    if arg_count() >= 1 && str_eq(get_arg(0), "--dump-ptx") {
+        dump_all_ptx_kernels()
+        return 0
+    }
+
+    let intr_rc = test_persistent_vram_intrinsics()
+    if intr_rc != 0 {
+        print("FAIL: persistent_vram_intrinsics rc=")
+        print_int(intr_rc)
+        println("")
+        return 1
+    }
+    println("INTRINSICS_OK=1")
+
+    // Run 160 pure-Sounio training steps; tau_refuse=0.35 separates heteroscedastic noisy vs OOD shock
+    let report = run_kretikos_ssm_vram_training(160, 0.35)
+
+    print("GPU_ACTIVE=")
+    print_int(report.gpu_active)
+    println("")
+    print("STEPS_COMPLETED=")
+    print_int(report.steps_completed)
+    println("")
+    print("LOSS_INIT=")
+    print_f64(report.loss_init)
+    println("")
+    print("LOSS_MID=")
+    print_f64(report.loss_mid)
+    println("")
+    print("LOSS_FINAL=")
+    print_f64(report.loss_final)
+    println("")
+    print("CHECKPOINTS=")
+    print_int(report.checkpoints_checked)
+    println("")
+    print("MONOTONIC_DROPS=")
+    print_int(report.monotonic_drops)
+    println("")
+    print("MAX_STEP_INCREASE=")
+    print_f64(report.max_checkpoint_increase)
+    println("")
+    print("STIEFEL_RESIDUAL=")
+    print_f64(report.stiefel_residual)
+    println("")
+    print("VAR_CLEAN=")
+    print_f64(report.var_clean)
+    println("")
+    print("VAR_NOISY=")
+    print_f64(report.var_noisy)
+    println("")
+    print("VAR_OOD=")
+    print_f64(report.var_ood)
+    println("")
+    if report.refused_ood == 1 {
+        println("REFUSE_HIGH_UNCERTAINTY=1")
+    } else {
+        println("REFUSE_HIGH_UNCERTAINTY=0")
+    }
+
+    if report.steps_completed < 150 {
+        println("FAIL: steps_completed < 150")
+        return 2
+    }
+    if report.loss_final >= 0.30 * report.loss_init {
+        println("FAIL: loss_final >= 0.30 * loss_init")
+        return 3
+    }
+    if report.max_checkpoint_increase > 0.0001 {
+        println("FAIL: non-monotonic checkpoint loss increase")
+        return 4
+    }
+    if report.stiefel_residual >= 0.00000000001 {
+        println("FAIL: stiefel_residual >= 1e-11")
+        return 5
+    }
+    if report.var_noisy <= 3.0 * report.var_clean {
+        println("FAIL: var_noisy <= 3.0 * var_clean")
+        return 6
+    }
+    if report.refused_ood != 1 {
+        println("FAIL: REFUSE_HIGH_UNCERTAINTY not triggered on OOD shock")
+        return 7
+    }
+
+    println("PASS: pure-Sounio Kretikos-SSM VRAM Phase 4 benchmark")
+    0
+}

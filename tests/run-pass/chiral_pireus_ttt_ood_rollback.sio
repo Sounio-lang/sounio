@@ -1,0 +1,91 @@
+//@ run-pass
+//@ expect-stdout: CHIRAL_PIREUS_TTT_OOD_ROLLBACK_PASS
+//@ requires: madaros
+
+use ssm::chiral_pireus_ttt::{
+    chiral_pireus_ttt_init,
+    chiral_pireus_ttt_step_gated,
+    chiral_pireus_ttt_protected_max_leak,
+    chiral_pireus_ttt_base_b0,
+    chiral_pireus_ttt_dark_coord,
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var s = chiral_pireus_ttt_init(100000.0)
+
+    // Clean Phase I + Phase II: 500 nominal adaptation steps (|eta| <= 80)
+    var t: i64 = 0
+    while t < 500 {
+        let drive = ((t * 5) & 7) - 3
+        let eta = if t < 200 { ((t * 3) & 3) - 1 } else { (((t * 17) % 161) - 80) }
+        let st = chiral_pireus_ttt_step_gated(&!s, drive, eta, 250)
+        if st != 0 {
+            print("FAIL: unexpected clean status "); print_int(st); println("")
+            return 1
+        }
+        t = t + 1
+    }
+
+    if chiral_pireus_ttt_protected_max_leak(&s) != 0 {
+        println("FAIL: protected channel leak during clean regime")
+        return 2
+    }
+
+    // Record expected pre-burst state ONLY inside test assertion oracle
+    // (`ChiralPireusTttState` itself stores ZERO 16xi64 snapshots!)
+    var pre_coeffs: [i64; 16] = [0; 16]
+    var k: i64 = 0
+    while k < 16 {
+        pre_coeffs[k as usize] = s.h.coefficients[k as usize]
+        k = k + 1
+    }
+    let pre_b0 = chiral_pireus_ttt_base_b0(&s)
+    let pre_a0 = chiral_pireus_ttt_dark_coord(&s, 0)
+
+    // Phase III: 250-step 50x poisoned OOD burst (|eta| in [2500, 4500])
+    var triggered_at: i64 = 0 - 1
+    var b: i64 = 0
+    while b < 250 {
+        let drive = ((b * 3) & 7) - 3
+        let mag = 2500 + ((b * 193) % 2001)
+        let eta_ood = if (b & 1) == 0 { mag } else { 0 - mag }
+        let st = chiral_pireus_ttt_step_gated(&!s, drive, eta_ood, 250)
+        if st < 0 {
+            println("FAIL: step error in OOD burst")
+            return 3
+        }
+        if st == 2 {
+            triggered_at = b
+        }
+        b = b + 1
+    }
+
+    if triggered_at != 249 || s.ood_rollbacks != 1 || s.total_steps_rolled_back != 250 {
+        println("FAIL: variance-gated OOD rollback did not trigger properly")
+        return 4
+    }
+
+    var diff_words: i64 = 0
+    k = 0
+    while k < 16 {
+        if s.h.coefficients[k as usize] != pre_coeffs[k as usize] {
+            diff_words = diff_words + 1
+        }
+        k = k + 1
+    }
+    if diff_words != 0 {
+        print("FAIL: rollback diff_words="); print_int(diff_words); println("")
+        return 5
+    }
+    if chiral_pireus_ttt_base_b0(&s) != pre_b0 || chiral_pireus_ttt_dark_coord(&s, 0) != pre_a0 {
+        println("FAIL: base/dark readout mismatch after rollback")
+        return 6
+    }
+    if chiral_pireus_ttt_protected_max_leak(&s) != 0 {
+        println("FAIL: protected channel leak after rollback")
+        return 7
+    }
+
+    println("CHIRAL_PIREUS_TTT_OOD_ROLLBACK_PASS")
+    0
+}

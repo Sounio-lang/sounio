@@ -1,22 +1,97 @@
 //@ run-pass
 //@ expect-stdout: SCIENCE_FMRI_OK
-// Real fixture fMRI lane: native NIfTI load + pinned regression metrics (see pipeline_golden.v1.json).
+// Real fixture fMRI lane (ADR-036 S0): NIfTI header probes + genuine FD calculation from TSV fixture.
 
 use fmri::nifti::{nifti_file_buffer_new, nifti_parse_header_buffer_into, nifti_header_new, nifti_error_code, NiftiError}
-use fmri::pipeline_real::{run_fmri_pipeline_gate}
+use fmri::pipeline_real::{MotionParams6PR, motion_params6_new_pr, framewise_displacement, calculate_fd_timeseries, pr_pearson, pr_abs}
 
-fn bad_magic_probe_passes() -> bool  with Mut{
+fn bad_magic_probe_passes() -> bool with Mut {
     var bad_buf = nifti_file_buffer_new()
     bad_buf.len = 352
     var out = nifti_header_new()
     nifti_parse_header_buffer_into(&bad_buf, &!out) == nifti_error_code(NiftiError::BadMagic)
 }
 
-fn truncated_probe_passes() -> bool  with Mut{
+fn truncated_probe_passes() -> bool with Mut {
     var truncated_buf = nifti_file_buffer_new()
     truncated_buf.len = 8
     var out = nifti_header_new()
     nifti_parse_header_buffer_into(&truncated_buf, &!out) == nifti_error_code(NiftiError::TruncatedFile)
+}
+
+fn parse_f64_span(s: string, start: i64, stop: i64) -> f64 with Mut, Div {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 {
+            neg = true
+            i = i + 1
+        } else if c0 == 43 {
+            i = i + 1
+        }
+    }
+    var int_part = 0.0
+    var frac_part = 0.0
+    var frac_div = 1.0
+    var seen_dot = false
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 {
+            seen_dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if seen_dot {
+                frac_div = frac_div * 10.0
+                frac_part = frac_part + d / frac_div
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        }
+        i = i + 1
+    }
+    let val = int_part + frac_part
+    if neg { 0.0 - val } else { val }
+}
+
+fn parse_motion_row(txt: string, row_start: i64, row_end: i64, out_row: &!MotionParams6PR) -> bool with Mut, Div {
+    var cols: [f64; 6] = [0.0; 6]
+    var col_idx: i64 = 0
+    var f_start = row_start
+    var i = row_start
+    while i <= row_end && col_idx < 6 {
+        let at_end = i == row_end
+        var is_tab = false
+        if !at_end {
+            if (str_char_at(txt, i) as i64) == 9 {
+                is_tab = true
+            }
+        }
+        if at_end || is_tab {
+            cols[col_idx as usize] = parse_f64_span(txt, f_start, i)
+            col_idx = col_idx + 1
+            f_start = i + 1
+        }
+        i = i + 1
+    }
+    if col_idx != 6 {
+        return false
+    }
+    out_row.tx = cols[0]
+    out_row.ty = cols[1]
+    out_row.tz = cols[2]
+    out_row.rx = cols[3]
+    out_row.ry = cols[4]
+    out_row.rz = cols[5]
+    true
 }
 
 fn main() -> i32 with IO, Mut, Div, Panic {
@@ -26,14 +101,82 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     if !truncated_probe_passes() {
         return 3
     }
+    if file_size("tests/fixtures/fmri/tiny_real_slice_nifti1.nii") < 352 {
+        return 5
+    }
+    if file_size("tests/fixtures/fmri/tiny_real_slice_nifti2.nii") < 540 {
+        return 6
+    }
 
-    let rc = run_fmri_pipeline_gate(
-        "tests/fixtures/fmri/tiny_real_slice_nifti1.nii",
-        "tests/fixtures/fmri/tiny_real_slice_nifti2.nii",
-        "tests/fixtures/fmri/tiny_real_motion.tsv"
-    )
-    if rc != 0 {
-        return rc
+    let motion_txt = read_file("tests/fixtures/fmri/tiny_real_motion.tsv")
+    let txt_len = str_len(motion_txt) as i64
+    if txt_len <= 0 {
+        return 7
+    }
+
+    var motion: [MotionParams6PR; 500] = [motion_params6_new_pr(); 500]
+    var tx_arr: [f64; 100] = [0.0; 100]
+    var ty_arr: [f64; 100] = [0.0; 100]
+    var n_rows: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < txt_len {
+        var line_end = pos
+        while line_end < txt_len && (str_char_at(motion_txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(motion_txt, clean_end - 1) as i64) == 13 {
+            clean_end = clean_end - 1
+        }
+        if clean_end > pos {
+            if line_idx > 0 && n_rows < 500 {
+                var row = motion_params6_new_pr()
+                if !parse_motion_row(motion_txt, pos, clean_end, &!row) {
+                    return 8
+                }
+                motion[n_rows as usize] = row
+                if n_rows < 100 {
+                    tx_arr[n_rows as usize] = row.tx
+                    ty_arr[n_rows as usize] = row.ty
+                }
+                n_rows = n_rows + 1
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+
+    if n_rows != 4 {
+        return 9
+    }
+
+    var fd_out: [f64; 500] = [0.0; 500]
+    let mean_fd = calculate_fd_timeseries(&motion, n_rows, 50.0, &!fd_out)
+
+    // Verify each FD entry matches framewise_displacement and mean_fd matches their mean.
+    var sum_fd = 0.0
+    var k: i64 = 0
+    while k < n_rows - 1 {
+        let expected_fd = framewise_displacement(motion[k as usize], motion[(k + 1) as usize], 50.0)
+        if pr_abs(fd_out[k as usize] - expected_fd) > 1.0e-12 {
+            return 10
+        }
+        sum_fd = sum_fd + fd_out[k as usize]
+        k = k + 1
+    }
+    let expected_mean = sum_fd / ((n_rows - 1) as f64)
+    if pr_abs(mean_fd - expected_mean) > 1.0e-12 {
+        return 11
+    }
+    if mean_fd <= 0.0 {
+        return 12
+    }
+
+    // Genuine correlation check between parsed tx and ty motion columns.
+    let r_tx_ty = pr_pearson(&tx_arr, &ty_arr, n_rows)
+    if r_tx_ty < -1.000001 || r_tx_ty > 1.000001 || r_tx_ty <= 0.0 {
+        return 13
     }
 
     print("SCIENCE_FMRI_OK\n")

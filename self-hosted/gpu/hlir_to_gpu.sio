@@ -12,6 +12,7 @@
 // - Counterfactual mode replicates lanes across the warp.
 
 use gpu::lower_to_ptx::*
+use gpu::gpu_param_plan::*
 use gpu::kernel_ir::*
 use gpu::ptx::*
 use gpu::metal::*
@@ -1450,7 +1451,7 @@ pub(crate) fn hlir_extract_kernel_count(module: HlirModule) -> i64 {
 
 // Get the module-level index of the n-th kernel function (0-indexed).
 // Returns -1 if not found.
-fn hlir_get_kernel_index(module: HlirModule, kernel_idx: i64) -> i64 {
+pub(crate) fn hlir_get_kernel_index(module: HlirModule, kernel_idx: i64) -> i64 {
     var count: i64 = 0
     var i: i64 = 0
     while i < module.fn_count {
@@ -1506,6 +1507,13 @@ fn hlir_gpu_refuse(reason: i64) with Mut {
 
 pub fn hlir_gpu_refusal_reason() -> i64 { HLIR_GPU_REFUSE_REASON }
 pub fn hlir_gpu_refusal_is_kernel() -> bool { HLIR_GPU_REFUSE_IS_KERNEL }
+
+pub fn hlir_gpu_clear_refusal() with Mut {
+    HLIR_GPU_REFUSE_REASON = 0
+    HLIR_GPU_REFUSE_NAME_LEN = 0
+    HLIR_GPU_REFUSE_IS_KERNEL = false
+    HLIR_GPU_REFUSE_OP_KIND = 0 - 1
+}
 
 fn hlir_gpu_record_refuse_name(name: HlirName) with Mut {
     var i: i64 = 0
@@ -2615,13 +2623,13 @@ fn gpu_kernel_has_effective_ops(k: GpuKernelIr) -> bool {
 }
 
 // Convert HlirName → Name (structurally identical, different types).
-fn hlir_name_to_name(hn: HlirName) -> Name {
+pub(crate) fn hlir_name_to_name(hn: HlirName) -> Name {
     Name { buf: hn.buf, len: hn.len }
 }
 
 // Build a GpuKernelIr from an HlirFunction marked as kernel.
 // MVP: handles basic blocks with arithmetic, loads, stores, comparisons, GPU intrinsics.
-fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr with Mut, Panic, Div {
+pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr with Mut, Panic, Div {
     if func.ast_stmt_error_count > 0 {
         hlir_gpu_refuse_kernel(HLIR_GPU_REFUSE_UNLOWERED_STMT, func.name)
     }
@@ -2653,6 +2661,13 @@ fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr with Mut, Pani
             }
         }
         pi = pi + 1
+    }
+
+    // `GpuKernelIr.params` holds 8 slots. The loop above drops anything beyond
+    // that without a word; record a refusal so a 9-parameter kernel cannot
+    // lower to a silently truncated ABI.
+    if func.param_count > gpu_param_plan_cap() {
+        gpu_param_plan_record_refusal(GpuParamRefusal::GpuPlanArityOverCap)
     }
 
     // Walk all basic blocks and lower instructions + terminators
