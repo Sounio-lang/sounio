@@ -3,13 +3,16 @@
 // Pass test_s7_replication.sio stdout path as argv[1] to verify |delta| < 1e-12.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <numbers>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {

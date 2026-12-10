@@ -4,8 +4,10 @@
 // Pass test_s6_eiv_n28.sio stdout path as argv[1] to verify:
 //   - Naive OLS, classical disattenuation, and quadratic SIMEX parity.
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
