@@ -21,7 +21,7 @@ SEED = [i - (7 if i in (4, 5) else 8) for i in range(16)]
 
 def _extract_seed_ug():
     u, g = [], []
-    for ax, (i, s) in enumerate(zip(SLOTS, SIGNS)):
+    for i, s in zip(SLOTS, SIGNS):
         j = i ^ 9
         a_tw = SEED[i] + s * SEED[j]
         b_tw = SEED[i] - s * SEED[j]

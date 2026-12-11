@@ -97,6 +97,7 @@ if [ -f "$PTX_FILE" ]; then
   QUAD_X86="$WORK_DIR/chiral_pireus_ttt_quadarch_gb10.x86_64"
   "$COMPILER" compile "$ROOT_DIR/examples/aarch64_blackwell/chiral_pireus_ttt_quadarch_gb10.sio" \
     -o "$QUAD_X86"
+  chmod +x "$QUAD_X86"
   X86_LOG="$WORK_DIR/x86_cpu_fallback.log"
   SOUNIO_GPU_FORCE_CPU=1 "$QUAD_X86" "$PTX_FILE" --allow-cpu | tee "$X86_LOG"
   grep -q "QUADARCH_WORKLOAD_A steps=1000000 fwd_words=16000000 fwd_hash=373ef72f38d2463f max_leak=0 seed_diff=0" "$X86_LOG"

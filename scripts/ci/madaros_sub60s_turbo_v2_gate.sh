@@ -54,6 +54,7 @@ if grep -Fq 'MANGLED_METHOD_IDX_DIVERGED' "$uncached_log"; then
   fail "MANGLED_METHOD_IDX_DIVERGED detected during SOUNIO_IR_FN_INDEX_VERIFY=1"
 fi
 uncached_sha="$(sha256sum "$uncached_elf" | awk '{print $1}')"
+chmod +x "$uncached_elf"
 uncached_out="$("$uncached_elf")"
 
 # 2. Cold SMDC v2 populate
@@ -96,6 +97,7 @@ warm_sha="$(sha256sum "$warm_elf" | awk '{print $1}')"
 grep -Fq 'module_ir_cache: hit mode=frontend' "$warm_log" || { cat "$warm_log" >&2; fail "warm log missing frontend fast-warm hit"; }
 grep -Fq 'module_ir_cache: hit mode=seed' "$warm_log" || { cat "$warm_log" >&2; fail "warm log missing seed hit"; }
 grep -Fq 'hits=' "$warm_log" || { cat "$warm_log" >&2; fail "warm log missing IR dep hit"; }
+chmod +x "$warm_elf"
 warm_out="$("$warm_elf")"
 [[ "$warm_out" == "$uncached_out" ]] || fail "runtime output mismatch: $warm_out != $uncached_out"
 
