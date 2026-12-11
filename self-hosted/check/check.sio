@@ -5360,9 +5360,9 @@ fn checker_type_requires_precise(ty: TypeEntry) -> bool {
             || ty.knowledge_epsilon >= 0.0)
 }
 
-fn checker_is_knightian_into_precise(provided: TypeEntry, required: TypeEntry) -> bool {
+fn checker_is_knightian_into_precise(provided: TypeEntry, required: TypeEntry) -> bool with Mut, Panic, Div {
     is_epistemic_type(provided)
-        && provided.knight_set_id != 0
+        && knight_ks_effective(provided.knight_set_id, provided.knight_form_id) != 0
         && checker_type_requires_precise(required)
 }
 
@@ -11976,7 +11976,9 @@ fn checker_check_binary_with_operand_types_inplace(c: *mut Checker, e: Expr, lef
             kk_admit = false
         }
         checker_check_binary_knowledge_refusals_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add, knowledge_ident_add || kk_admit)
-        return checker_finish_binary_knowledge_result_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add)
+        let kres = checker_finish_binary_knowledge_result_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add)
+        // ADR-032 A1.3: static Knightian form of the result; may release.
+        return checker_knight_attach_form_inplace(c, e, left_ty, right_ty, kres)
     }
     if left_ty.kind == TypeKind::TyHyper && right_ty.kind == TypeKind::TyHyper {
         return checker_check_binary_hyper_path_inplace(c, e.span, e.bin_op, left_ty, right_ty)
@@ -12168,6 +12170,7 @@ fn checker_merge_ns_reassigned_inplace(c: *mut Checker) with Mut, Panic, Div, IO
         if cur_ty.kind == TypeKind::TyKnowledge {
             var forced = cur_ty
             forced.noise_set_id = 0 - 1
+            forced.knight_form_id = 0
             type_env_bind_mut(&!(*c).env, nm, forced, true)
             checker_ns_trace_emit("env_join", forced.noise_set_id)
         }
@@ -12204,8 +12207,9 @@ fn checker_merge_ns_reassigned_inplace(c: *mut Checker) with Mut, Panic, Div, IO
             var j: i64 = 0
             while j < (*c).env.count {
                 var b = type_env_get_binding(&(*c).env, j)
-                if b.ty.kind == TypeKind::TyKnowledge && b.ty.noise_set_id != (0 - 1) {
+                if b.ty.kind == TypeKind::TyKnowledge && (b.ty.noise_set_id != (0 - 1) || b.ty.knight_form_id != 0) {
                     b.ty.noise_set_id = 0 - 1
+                    b.ty.knight_form_id = 0
                     type_env_set_binding_mut(&!(*c).env, j, b)
                     checker_ns_trace_emit("env_join_overflow", 0 - 1)
                 }
@@ -12315,6 +12319,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
                 if !checker_ns_sabotage_join() {
                     joined.noise_set_id = ns_union((*c).ns_table, then_ty.noise_set_id, else_ty.noise_set_id)
                 }
+                joined.knight_form_id = 0
                 joined.knight_set_id = ns_union((*c).knight_ns_table, then_ty.knight_set_id, else_ty.knight_set_id)
                 if joined.knight_set_id != ns_empty() {
                     joined.knowledge_epsilon = 0.0 - 1.0
@@ -13464,6 +13469,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                         if !checker_ns_sabotage_join() {
                             result_ty.noise_set_id = ns_union((*c).ns_table, result_ty.noise_set_id, arm_ty.noise_set_id)
                         }
+                        result_ty.knight_form_id = 0
                         result_ty.knight_set_id = ns_union((*c).knight_ns_table, result_ty.knight_set_id, arm_ty.knight_set_id)
                         if result_ty.knight_set_id != ns_empty() {
                             result_ty.knowledge_epsilon = 0.0 - 1.0
@@ -15608,7 +15614,202 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     if ns_table_overflow_take((*c).knight_ns_table) {
         checker_report_error_at_inplace(c, e.span, 179, 0, 0, 0)
     }
+    // ADR-032 A1.3: the static linear form of a fresh source is (slot, +1).
+    // Only a `quantity` source (site 0, shared by name) releases; an
+    // occurrence(author(..)) source never does.
+    if src_id >= 0 && result.knight_set_id > 0 && k_ident.0 != 0 && k_ident.0 != 3 {
+        result.knight_form_id = kf_source_form((*c).knight_ns_table, result.knight_set_id, src_id, k_site == 0)
+        checker_knight_form_trace(c, "knight_source", result.knight_form_id)
+    }
     result
+}
+
+// ADR-032 Amendment A1.3 -- proved zero coefficients.
+//
+// Exact rational value (p, q) of a literal-only constant expression: plain
+// decimal and integer literals (decimals read as rationals from their source
+// text, see float_decimal_pack_from_source), negation, and + - * of such
+// constants. Anything else (a variable, a call, a module constant, a division,
+// a literal with a suffix or a unit) is not known: (false, 0, 1).
+var KC_N: i64 = 0
+var KC_D: i64 = 1
+
+// Exact rational value of a literal-constant expression. Returns false when
+// not a proven constant; on true the value is KC_N / KC_D. (Globals, not a
+// tuple: the recursive tuple return does not resolve in the seed checker.)
+fn checker_knight_const_rat(opt: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
+    KC_N = 0
+    KC_D = 1
+    match opt {
+        None => false
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprFloatLit {
+                if (*e).name.len != 0 || (*e).path.seg_count != 0 { return false }
+                let packed = (*e).int_val
+                if packed <= 0 { return false }
+                let kk = (packed % 128) - 1
+                let nn = packed / 128
+                if kk < 0 || kk > 18 { return false }
+                var d: i64 = 1
+                var j: i64 = 0
+                while j < kk {
+                    d = d * 10
+                    j = j + 1
+                }
+                if !kf_rat_add_pub(nn, d, 0, 1) { return false }
+                KC_N = kf_rat_n()
+                KC_D = kf_rat_d()
+                return true
+            }
+            if (*e).kind == ExprKind::ExprIntLit {
+                if (*e).name.len != 0 { return false }
+                if !kf_rat_add_pub((*e).int_val, 1, 0, 1) { return false }
+                KC_N = kf_rat_n()
+                KC_D = kf_rat_d()
+                return true
+            }
+            if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+                if !checker_knight_const_rat((*e).left) { return false }
+                KC_N = 0 - KC_N
+                return true
+            }
+            if (*e).kind == ExprKind::ExprBinary {
+                if !checker_knight_const_rat((*e).left) { return false }
+                let ln = KC_N
+                let ld = KC_D
+                if !checker_knight_const_rat((*e).right) { return false }
+                let rn = KC_N
+                let rd = KC_D
+                KC_N = 0
+                KC_D = 1
+                if (*e).bin_op == BinaryOp::OpAdd {
+                    if !kf_rat_add_pub(ln, ld, rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpSub {
+                    if !kf_rat_add_pub(ln, ld, 0 - rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpMul {
+                    if !kf_rat_mul(ln, ld, rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+// SOUNIO_NS_TRACE=1: list the sources of a Knightian form with their exact
+// coefficient and state. A released source stays listed: `Zd` (scaled by a
+// zero literal), `Zc` (cancelled on the same-identity normal form), `live`.
+fn checker_knight_form_trace(c: *mut Checker, ctx: string, f: i64) with Mut, Panic, Div, IO {
+    if !checker_ns_trace_enabled() { return }
+    print("NS_TRACE ")
+    print(ctx)
+    print(" form=")
+    print_int(f)
+    if f <= 0 {
+        print(" unknown\n")
+        return
+    }
+    var j: i64 = 0
+    let n = kf_n(f)
+    var all_zero = true
+    while j < n {
+        let slot = kf_entry_src(f, j)
+        print(" src=")
+        e035_print_ident(knight_source_name((*c).knight_sources, slot))
+        if kf_entry_rel(f, j) != 0 { print("(quantity)") } else { print("(occurrence)") }
+        print(":")
+        print_int(kf_entry_num(f, j))
+        print("/")
+        print_int(kf_entry_den(f, j))
+        let num = kf_entry_num(f, j)
+        let zk = kf_entry_zk(f, j)
+        if num != 0 {
+            print(":live")
+            all_zero = false
+        } else if zk == 1 {
+            print(":Zd")
+        } else {
+            print(":Zc")
+        }
+        j = j + 1
+    }
+    if all_zero { print(" released=1\n") } else { print(" released=0\n") }
+}
+
+// An operand that contributes no aleatory part: a constant, or a Knowledge
+// value whose only uncertainty is Knightian (its epsilon is unknown, or 0 once
+// released). Used to decide whether a released result is exactly known.
+fn checker_knight_pure_operand(ty: TypeEntry, is_k: bool) -> bool {
+    if !is_k { return true }
+    ty.knight_set_id > 0 && ty.noise_set_id == ns_empty() && ty.knowledge_epsilon <= 0.0
+}
+
+// Attach the static Knightian form to the result of a Knowledge binary
+// operation, and decide release. The form is exact over rationals:
+//   K +/- K         merge by source (quantity) or append (author occurrence)
+//   K +/- constant  unchanged (a constant shifts the centre only)
+//   constant - K    negated
+//   K * constant, constant * K   scaled by the exact rational
+// everything else (K * K, a non-literal factor, division, remainder) is
+// unknown and gets form 0, so today's refusal stands. A form whose every
+// coefficient is a proved zero is released: the result is exact (epsilon 0)
+// when nothing aleatory is mixed in, and the lowerer drops its affine terms.
+fn checker_knight_attach_form_inplace(c: *mut Checker, e: Expr, left_ty: TypeEntry, right_ty: TypeEntry, res: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    var out = res
+    out.knight_form_id = 0
+    if res.kind != TypeKind::TyKnowledge { return out }
+    if res.knight_set_id <= 0 { return out }
+    let lk = is_knowledge_type(left_ty)
+    let rk = is_knowledge_type(right_ty)
+    var lf: i64 = 0
+    var rf: i64 = 0
+    if lk { lf = kf_form_for_set(left_ty.knight_form_id, left_ty.knight_set_id) }
+    if rk { rf = kf_form_for_set(right_ty.knight_form_id, right_ty.knight_set_id) }
+    let tbl = (*c).knight_ns_table
+    let sid = res.knight_set_id
+    var f: i64 = 0
+    if e.bin_op == BinaryOp::OpAdd || e.bin_op == BinaryOp::OpSub {
+        let sgn: i64 = if e.bin_op == BinaryOp::OpSub { 0 - 1 } else { 1 }
+        if lk && rk {
+            f = kf_form_add(tbl, sgn, lf, rf, sid)
+        } else if lk {
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_for_set(lf, sid) }
+        } else if rk {
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, sgn, 1, sid) }
+        }
+    } else if e.bin_op == BinaryOp::OpMul {
+        if lk && !rk {
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_scale(tbl, lf, KC_N, KC_D, sid) }
+        } else if rk && !lk {
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, KC_N, KC_D, sid) }
+        }
+    }
+    if f <= 0 { return out }
+    out.knight_form_id = f
+    checker_knight_form_trace(c, "knight_form", f)
+    if kf_released(f, sid) {
+        // The shape key lets the lowerer find exactly this expression.
+        let shape = ast_binary_shape_hash(e.bin_op, e.left, e.right)
+        if !knight_release_mark(e.span.file_id as i64, e.span.start, e.span.end, shape) {
+            out.knight_form_id = 0
+            return out
+        }
+        if checker_knight_pure_operand(left_ty, lk) && checker_knight_pure_operand(right_ty, rk) && out.noise_set_id == ns_empty() {
+            out.knowledge_epsilon = 0.0
+            out.knowledge_epsilon_mode = 0
+        }
+    }
+    out
 }
 
 // ============================================================
@@ -21106,7 +21307,9 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     if pat.kind == PatternKind::PatBinding {
-        type_env_bind_mut(&!(*c).env, pat.name, scrut_ty, pat.is_mut)
+        var scrut_bound = scrut_ty
+        if pat.is_mut { scrut_bound.knight_form_id = 0 }
+        type_env_bind_mut(&!(*c).env, pat.name, scrut_bound, pat.is_mut)
         checker_const_int_bind_unknown_inplace(c, pat.name)
         let lin = checker_is_linear_type_inplace(c, scrut_ty)
         let track_code = checker_track_binding_inplace(c, pat.name, lin, pat.span)
@@ -21855,6 +22058,9 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     if const_pair.0 != 0 {
         checker_check_const_int_range_inplace(c, s.span, const_pair.1, bind_ty)
     }
+    // ADR-032 A1.3: a `var` can be reassigned through a reference the checker
+    // does not follow, so it never carries a proved-zero form.
+    bind_ty.knight_form_id = 0
     type_env_bind_mut(&!(*c).env, s.name, bind_ty, true)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -22256,6 +22462,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     if (*c).ns_branch_depth > 0 {
                         var forced = target_ty
                         forced.noise_set_id = 0 - 1
+                        forced.knight_form_id = 0
                         forced.knight_set_id = ns_union((*c).knight_ns_table, target_ty.knight_set_id, val_ty.knight_set_id)
                         type_env_bind_mut(&!(*c).env, (*target).name, forced, true)
                         if (*c).ns_reassigned_count < 64 {
@@ -22272,6 +22479,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     } else {
                         var rebound = target_ty
                         rebound.noise_set_id = ns_union((*c).ns_table, target_ty.noise_set_id, val_ty.noise_set_id)
+                        rebound.knight_form_id = 0
                         rebound.knight_set_id = ns_union((*c).knight_ns_table, target_ty.knight_set_id, val_ty.knight_set_id)
                         type_env_bind_mut(&!(*c).env, (*target).name, rebound, true)
                         checker_ns_trace_emit("reassign_join", rebound.noise_set_id)
@@ -23602,6 +23810,11 @@ fn print_type_name(ty: TypeEntry) with IO, Mut, Panic, Div, Alloc {
                 print_milli_ratio(ty.knowledge_epsilon)
             } else if ty.knight_set_id != 0 {
                 print(", ε=⊥")
+            }
+            // ADR-032 A1.3: every Knightian term has a proved-zero coefficient;
+            // the sources stay in the type as a trace.
+            if ty.knight_set_id != 0 && kf_released(ty.knight_form_id, ty.knight_set_id) {
+                print(" [released]")
             }
             print(">")
         }
@@ -29236,7 +29449,7 @@ fn check_return_expr_knowledge_subsumes(ontology_items: Option<Box<ItemList> >, 
     let eps_ok = epsilon_subsumes_call_boundary(
         epsilon_provided_view(provided, knowledge_meta_epsilon(pmeta), required.knowledge_epsilon_mode),
         provided.knowledge_epsilon_mode,
-        provided.knight_set_id,
+        knight_ks_effective(provided.knight_set_id, provided.knight_form_id),
         knowledge_meta_epsilon(rmeta),
         required.knowledge_epsilon_mode,
         required.knight_set_id
@@ -29292,7 +29505,7 @@ fn checker_knowledge_subsumes(c: *mut Checker, provided: TypeEntry, required: Ty
     let eps_ok = epsilon_subsumes_call_boundary(
         epsilon_provided_view(provided, knowledge_meta_epsilon(pmeta), required.knowledge_epsilon_mode),
         provided.knowledge_epsilon_mode,
-        provided.knight_set_id,
+        knight_ks_effective(provided.knight_set_id, provided.knight_form_id),
         knowledge_meta_epsilon(rmeta),
         required.knowledge_epsilon_mode,
         required.knight_set_id
@@ -29331,6 +29544,7 @@ fn checker_knowledge_epsilon_join(c: *mut Checker, a: TypeEntry, b: TypeEntry) -
         return (false, a)
     }
     var joined = a
+    joined.knight_form_id = 0
     joined.knight_set_id = ns_union((*c).knight_ns_table, a.knight_set_id, b.knight_set_id)
     if joined.knight_set_id != ns_empty() {
         joined.knowledge_epsilon = 0.0 - 1.0
@@ -39735,7 +39949,7 @@ impl Checker {
         let eps_ok = epsilon_subsumes_call_boundary(
             epsilon_provided_view(provided_ty, knowledge_meta_epsilon(pm), expected_ty.knowledge_epsilon_mode),
             provided_ty.knowledge_epsilon_mode,
-            provided_ty.knight_set_id,
+            knight_ks_effective(provided_ty.knight_set_id, provided_ty.knight_form_id),
             knowledge_meta_epsilon(rm),
             expected_ty.knowledge_epsilon_mode,
             expected_ty.knight_set_id
@@ -39851,7 +40065,7 @@ impl Checker {
                 return epsilon_subsumes_call_boundary(
                     epsilon_provided_view(got_ty, knowledge_meta_epsilon(pm), exp_ty.knowledge_epsilon_mode),
                     got_ty.knowledge_epsilon_mode,
-                    got_ty.knight_set_id,
+                    knight_ks_effective(got_ty.knight_set_id, got_ty.knight_form_id),
                     knowledge_meta_epsilon(rm),
                     exp_ty.knowledge_epsilon_mode,
                     exp_ty.knight_set_id
