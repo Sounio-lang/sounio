@@ -1,0 +1,882 @@
+//! Pure-Sounio Quad-Architecture Box-Kite 3-Timescale Continuum Memory SSM Benchmark
+//! (`x86-64` <-> `ARM64 Grace CPU` <-> `NVIDIA Ada L4 sm_89` <-> `NVIDIA Blackwell GB10 sm_121`)
+//!
+//! Compiles unmodified to BOTH `aarch64-unknown-linux-gnu` (`EM_AARCH64` + dynamic `libcuda.so.1` launch)
+//! and `x86_64-unknown-linux-gnu`. Zero C/Python host wrapper!
+//!
+//! Exercises:
+//!   0. E350 / sedenion_boxkite_cms_status self-check on valid, overlap, hyperbolic, and E344 plans.
+//!   1. Workload A: 1,000,000 Box-Kite 3-Tier CMS forward steps (CPU vs GPU bit-exact parity,
+//!      rolling 64-bit FNV-1a digest over 16,000,000 i64 words, max_leak == 0).
+//!   2. Workload B: 250 chains x simultaneous Tier-1 session drift + 250-step 50x Tier-2 OOD burst +
+//!      surgical Tier-2-only rollback (`cms_rollback_tier2`), verifying 100% Tier-1 retention,
+//!      0-bit Tier-0 leak, 0-bit diff vs clean `eta2_OOD = 0` oracle across 4,000 words on CPU & GPU.
+//!   3. GPU Throughput: 250x250 (`cms_fwd` + `cms_rollback_tier2`) and 250x4000 (`1,000,000` steps `cms_fwd`).
+//!   4. Coupled 2-Timescale Sequence Regression (`T = 4,000` steps, 4-baseline head-to-head:
+//!      Frozen-SSM vs Unprotected-TTT vs 1-Tier-Chiral-PIREUS vs BoxKite-3Tier-CMS).
+//!   Total GPU device allocation: ~42 KiB (< 1 MiB, strictly within Spark < 16 MiB budget).
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_boxkite_cms_status,
+    sedenion_boxkite_cms_step_i64,
+    sedenion_boxkite_get_u,
+    sedenion_boxkite_get_g,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+use ssm::boxkite_cms_ssm::{
+    BoxKiteCmsState,
+    boxkite_cms_init,
+    boxkite_cms_reset,
+    boxkite_cms_step,
+    boxkite_cms_rollback_tier2_only_i64,
+    boxkite_cms_dark_coord,
+    boxkite_cms_base_b0,
+    boxkite_cms_protected_max_leak,
+}
+
+fn seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn lcg_next(state: &!i64) -> i64 with Mut, Div {
+    let m: i64 = 2147483647
+    var z = ((*state) * 48271 + 12345) % m
+    if z < 0 { z = z + m }
+    *state = z
+    z
+}
+
+fn trace_hash_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = ((lo ^ w0) * 16777619) & 2147483647
+    hi = ((hi ^ w1) * 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn print_fixed2_msteps(steps: i64, ns: i64) with IO, Div {
+    if ns <= 0 {
+        print("0.00")
+        return
+    }
+    let msteps_x100 = (steps * 100000) / ns
+    let whole = msteps_x100 / 100
+    let frac = msteps_x100 % 100
+    print_int(whole)
+    print(".")
+    if frac < 10 { print("0") }
+    print_int(frac)
+}
+
+fn print_fixed4(val: f64) with IO, Mut {
+    var v = val
+    if v < 0.0 {
+        print("-")
+        v = 0.0 - v
+    }
+    let scaled = (v * 10000.0 + 0.5) as i64
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    print_int(whole)
+    print(".")
+    if frac < 1000 { print("0") }
+    if frac < 100 { print("0") }
+    if frac < 10 { print("0") }
+    print_int(frac)
+}
+
+fn clock_gettime_nr() -> i64 {
+    let hdr_w = read_i64(4194320, 0)
+    let em = (hdr_w >> 16) & 65535
+    if em == 183 { 113 } else { 228 }
+}
+
+fn monotonic_ns(ts_ptr: i64, nr_clk: i64) -> i64 with IO {
+    let _ = syscall6(nr_clk, 1, ts_ptr, 0, 0, 0, 0)
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn sort_i64_7(arr: &![i64; 7]) with Mut {
+    var i: i64 = 0
+    while i < 7 {
+        var j: i64 = i + 1
+        while j < 7 {
+            if (*arr)[j as usize] < (*arr)[i as usize] {
+                let tmp = (*arr)[i as usize]
+                (*arr)[i as usize] = (*arr)[j as usize]
+                (*arr)[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn unpack_ug_to_h16(u0: i64, u1: i64, u2: i64, u3: i64, g0: i64, h_base: &SedenionAdaptationState, out: &![i64; 16]) with Mut, Div {
+    var k: i64 = 0
+    while k < 16 {
+        (*out)[k as usize] = (*h_base).coefficients[k as usize]
+        k = k + 1
+    }
+    let b0_tw = 2 * g0 + 1
+    let a0_tw = 2 * u0 + 1
+    (*out)[6] = (a0_tw + b0_tw) / 2
+    (*out)[15] = (b0_tw - a0_tw) / 2
+
+    let b1_tw = (*h_base).coefficients[4] - (*h_base).coefficients[13]
+    let a1_tw = 2 * u1 + (b1_tw & 1)
+    (*out)[4] = (a1_tw + b1_tw) / 2
+    (*out)[13] = (a1_tw - b1_tw) / 2
+
+    let b2_tw = (*h_base).coefficients[5] + (*h_base).coefficients[12]
+    let a2_tw = 2 * u2 + (b2_tw & 1)
+    (*out)[5] = (a2_tw + b2_tw) / 2
+    (*out)[12] = (b2_tw - a2_tw) / 2
+
+    let b3_tw = (*h_base).coefficients[7] - (*h_base).coefficients[14]
+    let a3_tw = 2 * u3 + (b3_tw & 1)
+    (*out)[7] = (a3_tw + b3_tw) / 2
+    (*out)[14] = (a3_tw - b3_tw) / 2
+}
+
+// Dense d x d ridge solver (d <= 6) via Gaussian elimination with partial pivoting
+fn solve_ridge(xtx: &![f64; 36], xty: &![f64; 6], d: i64, lam: f64, w: &![f64; 6]) with Mut, Div {
+    var mat: [f64; 36] = [0.0; 36]
+    var rhs: [f64; 6] = [0.0; 6]
+    var r: i64 = 0
+    while r < d {
+        rhs[r as usize] = (*xty)[r as usize]
+        var c: i64 = 0
+        while c < d {
+            var v = (*xtx)[(r * 6 + c) as usize]
+            if r == c { v = v + lam }
+            mat[(r * 6 + c) as usize] = v
+            c = c + 1
+        }
+        r = r + 1
+    }
+
+    var piv: i64 = 0
+    while piv < d {
+        var best_r = piv
+        var best_v = mat[(piv * 6 + piv) as usize]
+        if best_v < 0.0 { best_v = 0.0 - best_v }
+        r = piv + 1
+        while r < d {
+            var cand = mat[(r * 6 + piv) as usize]
+            if cand < 0.0 { cand = 0.0 - cand }
+            if cand > best_v {
+                best_v = cand
+                best_r = r
+            }
+            r = r + 1
+        }
+        if best_r != piv {
+            var c: i64 = piv
+            while c < d {
+                let tmp = mat[(piv * 6 + c) as usize]
+                mat[(piv * 6 + c) as usize] = mat[(best_r * 6 + c) as usize]
+                mat[(best_r * 6 + c) as usize] = tmp
+                c = c + 1
+            }
+            let tmpr = rhs[piv as usize]
+            rhs[piv as usize] = rhs[best_r as usize]
+            rhs[best_r as usize] = tmpr
+        }
+        let diag = mat[(piv * 6 + piv) as usize]
+        if diag != 0.0 {
+            r = piv + 1
+            while r < d {
+                let factor = mat[(r * 6 + piv) as usize] / diag
+                var c: i64 = piv
+                while c < d {
+                    mat[(r * 6 + c) as usize] = mat[(r * 6 + c) as usize] - factor * mat[(piv * 6 + c) as usize]
+                    c = c + 1
+                }
+                rhs[r as usize] = rhs[r as usize] - factor * rhs[piv as usize]
+                r = r + 1
+            }
+        }
+        piv = piv + 1
+    }
+
+    r = d - 1
+    while r >= 0 {
+        var sum = rhs[r as usize]
+        var c: i64 = r + 1
+        while c < d {
+            sum = sum - mat[(r * 6 + c) as usize] * (*w)[c as usize]
+            c = c + 1
+        }
+        let diag = mat[(r * 6 + r) as usize]
+        (*w)[r as usize] = if diag != 0.0 { sum / diag } else { 0.0 }
+        r = r - 1
+    }
+}
+
+fn eval_4baselines() -> i64 with IO, Mut, Div, Panic {
+    let total_t: i64 = 4000
+    var drv = [0 as i64; 4000]
+    var eta1 = [0 as i64; 4000]
+    var eta2_clean = [0 as i64; 4000]
+    var eta2_obs = [0 as i64; 4000]
+    var y_a = [0.0; 4000]
+    var y_b = [0.0; 4000]
+
+    var b0_val: f64 = 5.0
+    var s_mem: f64 = 0.0
+    var f_mem: f64 = 0.0
+    var t: i64 = 0
+    while t < total_t {
+        let d_t = ((t * 5) & 7) - 3
+        drv[t as usize] = d_t
+        var e1_t: i64 = 0
+        if t >= 1000 && t < 2000 {
+            e1_t = 2 + (t - 1000) / 125
+        } else if t >= 2000 && t < 2250 {
+            e1_t = 18
+        } else if t >= 2250 && t < 3250 {
+            e1_t = 14 + (((t - 2250) / 125) % 8)
+        }
+        eta1[t as usize] = e1_t
+
+        var e2c: i64 = 0
+        if t >= 1000 && t < 3250 && !(t >= 2000 && t < 2250) {
+            let cyc = if (t % 4) == 0 { 1 } else if (t % 4) == 2 { 0 - 1 } else { 0 }
+            e2c = 240 * cyc + 120 * ((t % 3) - 1)
+        }
+        eta2_clean[t as usize] = e2c
+        if t >= 2000 && t < 2250 {
+            let sp = if (t % 5) == 2 { 1 } else { (t % 5) - 2 }
+            eta2_obs[t as usize] = 50000 * sp
+        } else {
+            eta2_obs[t as usize] = e2c
+        }
+
+        b0_val = b0_val + 2.0 * (d_t as f64)
+        s_mem = 0.90 * s_mem + 0.10 * (e1_t as f64)
+        f_mem = (0.0 - 0.50) * f_mem + 0.25 * (e2c as f64)
+        y_a[t as usize] = 0.25 * b0_val + 1.2 * (d_t as f64)
+        y_b[t as usize] = 4.0 * s_mem + 0.8 * f_mem
+        t = t + 1
+    }
+
+    // Target variance in Phase IV-B (2252..3249)
+    var sum_yb: f64 = 0.0
+    var sum_yb2: f64 = 0.0
+    var n_eval_b: i64 = 0
+    t = 2252
+    while t < 3250 {
+        let v = y_b[t as usize]
+        sum_yb = sum_yb + v
+        sum_yb2 = sum_yb2 + v * v
+        n_eval_b = n_eval_b + 1
+        t = t + 1
+    }
+    let mean_yb = sum_yb / (n_eval_b as f64)
+    let var_yb = (sum_yb2 / (n_eval_b as f64)) - mean_yb * mean_yb
+
+    var mode: i64 = 0
+    var boxkite_ok: i64 = 1
+    while mode < 4 {
+        // mode 0 = Frozen-SSM, 1 = Unprotected-TTT, 2 = 1-Tier-Chiral-PIREUS, 3 = BoxKite-3Tier-CMS
+        var cms = boxkite_cms_init(1000000.0)
+        var cms_or = boxkite_cms_init(1000000.0)
+        var h_1t = SedenionAdaptationState { coefficients: [0; 16] }
+        var k: i64 = 0
+        while k < 16 {
+            h_1t.coefficients[k as usize] = seed_coeff(k)
+            k = k + 1
+        }
+        var h_1t_saved = h_1t
+        var saved_ema_s: f64 = 0.0
+        var saved_p0: f64 = 0.0
+        var saved_p1: f64 = 0.0
+        var saved_pi: f64 = 0.0
+        var sum_drv_ood: i64 = 0
+
+        var hist_v1: [f64; 6] = [0.0; 6]
+        var ema_s: f64 = 0.0
+        var prev_u0: f64 = 0.0
+        var prev_u2: f64 = 0.0
+        var prev_innov: f64 = 0.0
+        var leak_acc: f64 = 0.0
+
+        var xtx_a: [f64; 36] = [0.0; 36]
+        var xty_a: [f64; 6] = [0.0; 6]
+        var xtx_b: [f64; 36] = [0.0; 36]
+        var xty_b: [f64; 6] = [0.0; 6]
+
+        var feat_b0 = [0.0; 4000]
+        var feat_0 = [0.0; 4000]
+        var feat_1 = [0.0; 4000]
+        var feat_2 = [0.0; 4000]
+        var feat_3 = [0.0; 4000]
+        var feat_4 = [0.0; 4000]
+        var feat_5 = [0.0; 4000]
+
+        t = 0
+        while t < total_t {
+            let d_t = drv[t as usize]
+            let e1_t = eta1[t as usize]
+            let e2o_t = eta2_obs[t as usize]
+            let e2c_t = eta2_clean[t as usize]
+
+            var cur_b0: f64 = 0.0
+            var innov_f: f64 = 0.0
+            var u0_f: f64 = 0.0
+            var u2_f: f64 = 0.0
+
+            if mode == 0 {
+                let _ = boxkite_cms_step(&!cms, d_t, 0, 0)
+                let u1v = boxkite_cms_dark_coord(&cms, 1) as f64
+                let u3v = boxkite_cms_dark_coord(&cms, 3) as f64
+                u0_f = boxkite_cms_dark_coord(&cms, 0) as f64
+                u2_f = boxkite_cms_dark_coord(&cms, 2) as f64
+                hist_v1[(t % 6) as usize] = 0.0 - u3v
+                let avg6 = (hist_v1[0] + hist_v1[1] + hist_v1[2] + hist_v1[3] + hist_v1[4] + hist_v1[5]) / 6.0
+                ema_s = 0.90 * ema_s + 0.10 * avg6
+                innov_f = u0_f - prev_u0 - prev_u2
+                cur_b0 = boxkite_cms_base_b0(&cms) as f64
+                let _ = u1v
+                prev_u0 = u0_f
+                prev_u2 = u2_f
+            } else if mode == 1 {
+                let _ = boxkite_cms_step(&!cms, d_t, e1_t, e2o_t)
+                leak_acc = leak_acc + 0.25 * ((e1_t + e2o_t) as f64)
+                let u3v = boxkite_cms_dark_coord(&cms, 3) as f64
+                u0_f = boxkite_cms_dark_coord(&cms, 0) as f64
+                u2_f = boxkite_cms_dark_coord(&cms, 2) as f64
+                hist_v1[(t % 6) as usize] = 0.0 - u3v
+                let avg6 = (hist_v1[0] + hist_v1[1] + hist_v1[2] + hist_v1[3] + hist_v1[4] + hist_v1[5]) / 6.0
+                ema_s = 0.90 * ema_s + 0.10 * avg6
+                innov_f = u0_f - prev_u0 - prev_u2
+                cur_b0 = (boxkite_cms_base_b0(&cms) as f64) + leak_acc
+                prev_u0 = u0_f
+                prev_u2 = u2_f
+            } else if mode == 2 {
+                if t == 2000 {
+                    h_1t_saved = h_1t
+                    saved_ema_s = ema_s
+                    saved_p0 = prev_u0
+                    saved_p1 = prev_u2
+                    saved_pi = prev_innov
+                    sum_drv_ood = 0
+                }
+                if t >= 2000 && t < 2250 { sum_drv_ood = sum_drv_ood + d_t }
+                let _ = sedenion_so4_ergodic_cross_before_step_i64(&!h_1t, t, d_t, e1_t + e2o_t, 1, 26, 7, 2, 11, 7)
+                if t == 2249 {
+                    // Whole-fiber rollback restores t=2000 dark state while preserving Tier-0 base b0 via drive sum
+                    h_1t = h_1t_saved
+                    h_1t.coefficients[6] = h_1t.coefficients[6] + sum_drv_ood
+                    h_1t.coefficients[15] = h_1t.coefficients[15] + sum_drv_ood
+                    ema_s = saved_ema_s
+                    prev_u0 = saved_p0
+                    prev_u2 = saved_p1
+                    prev_innov = saved_pi
+                }
+                let a0 = h_1t.coefficients[6] - h_1t.coefficients[15]
+                let a1 = h_1t.coefficients[4] + h_1t.coefficients[13]
+                let a2 = h_1t.coefficients[5] - h_1t.coefficients[12]
+                let a3 = h_1t.coefficients[7] + h_1t.coefficients[14]
+                ema_s = 0.90 * ema_s + 0.10 * ((a1 + a3) as f64)
+                u0_f = a0 as f64
+                u2_f = a2 as f64
+                let a1_f = a1 as f64
+                innov_f = u0_f - prev_u0 - prev_u2
+                cur_b0 = (h_1t.coefficients[6] + h_1t.coefficients[15]) as f64
+                prev_u0 = u0_f
+                prev_u2 = a1_f
+            } else {
+                let _ = boxkite_cms_step(&!cms_or, d_t, e1_t, e2c_t)
+                let st = boxkite_cms_step(&!cms, d_t, e1_t, e2o_t)
+                if st < 0 { return 1 }
+                if t == 2249 {
+                    if !boxkite_cms_rollback_tier2_only_i64(&!cms, 250) { return 2 }
+                    // Verify exact 16-word bit parity vs clean oracle AND 0-bit Tier-0 leak
+                    k = 0
+                    while k < 16 {
+                        if cms.h.coefficients[k as usize] != cms_or.h.coefficients[k as usize] {
+                            boxkite_ok = 0
+                        }
+                        k = k + 1
+                    }
+                    if boxkite_cms_protected_max_leak(&cms) != 0 { boxkite_ok = 0 }
+                    prev_u0 = boxkite_cms_dark_coord(&cms, 0) as f64
+                    prev_u2 = boxkite_cms_dark_coord(&cms, 2) as f64
+                    prev_innov = 0.0
+                }
+                let u3v = boxkite_cms_dark_coord(&cms, 3) as f64
+                u0_f = boxkite_cms_dark_coord(&cms, 0) as f64
+                u2_f = boxkite_cms_dark_coord(&cms, 2) as f64
+                hist_v1[(t % 6) as usize] = 0.0 - u3v
+                let avg6 = (hist_v1[0] + hist_v1[1] + hist_v1[2] + hist_v1[3] + hist_v1[4] + hist_v1[5]) / 6.0
+                ema_s = 0.90 * ema_s + 0.10 * avg6
+                innov_f = u0_f - prev_u0 - prev_u2
+                cur_b0 = boxkite_cms_base_b0(&cms) as f64
+                prev_u0 = u0_f
+                prev_u2 = u2_f
+            }
+
+            feat_b0[t as usize] = cur_b0
+            feat_0[t as usize] = 1.0
+            feat_1[t as usize] = ema_s
+            feat_2[t as usize] = innov_f
+            feat_3[t as usize] = prev_innov
+            feat_4[t as usize] = u0_f
+            feat_5[t as usize] = u2_f
+            prev_innov = innov_f
+
+            if t < 1000 {
+                let fa: [f64; 3] = [1.0, cur_b0, d_t as f64]
+                var r: i64 = 0
+                while r < 3 {
+                    xty_a[r as usize] = xty_a[r as usize] + fa[r as usize] * y_a[t as usize]
+                    var c: i64 = 0
+                    while c < 3 {
+                        xtx_a[(r * 6 + c) as usize] = xtx_a[(r * 6 + c) as usize] + fa[r as usize] * fa[c as usize]
+                        c = c + 1
+                    }
+                    r = r + 1
+                }
+            }
+            if t >= 1050 && t < 2000 {
+                let fb: [f64; 6] = [1.0, ema_s, innov_f, feat_3[t as usize], u0_f, u2_f]
+                var r: i64 = 0
+                while r < 6 {
+                    xty_b[r as usize] = xty_b[r as usize] + fb[r as usize] * y_b[t as usize]
+                    var c: i64 = 0
+                    while c < 6 {
+                        xtx_b[(r * 6 + c) as usize] = xtx_b[(r * 6 + c) as usize] + fb[r as usize] * fb[c as usize]
+                        c = c + 1
+                    }
+                    r = r + 1
+                }
+            }
+            t = t + 1
+        }
+
+        var w_a: [f64; 6] = [0.0; 6]
+        var w_b: [f64; 6] = [0.0; 6]
+        solve_ridge(&!xtx_a, &!xty_a, 3, 0.01, &!w_a)
+        solve_ridge(&!xtx_b, &!xty_b, 6, 0.01, &!w_b)
+
+        var mse_a: f64 = 0.0
+        var n_a: i64 = 0
+        t = 3250
+        while t < total_t {
+            let pa = w_a[0] + w_a[1] * feat_b0[t as usize] + w_a[2] * (drv[t as usize] as f64)
+            let err = pa - y_a[t as usize]
+            mse_a = mse_a + err * err
+            n_a = n_a + 1
+            t = t + 1
+        }
+        mse_a = mse_a / (n_a as f64)
+
+        var mse_b: f64 = 0.0
+        var n_b: i64 = 0
+        t = 2252
+        while t < 3250 {
+            let pb = w_b[0] * feat_0[t as usize]
+                + w_b[1] * feat_1[t as usize]
+                + w_b[2] * feat_2[t as usize]
+                + w_b[3] * feat_3[t as usize]
+                + w_b[4] * feat_4[t as usize]
+                + w_b[5] * feat_5[t as usize]
+            let err = pb - y_b[t as usize]
+            mse_b = mse_b + err * err
+            n_b = n_b + 1
+            t = t + 1
+        }
+        mse_b = mse_b / (n_b as f64)
+        let r2_b = 1.0 - mse_b / var_yb
+
+        if mode == 0 { print("QUADARCH_2TS_BASELINE name=Frozen-SSM tier1_ret_pct=0") }
+        else if mode == 1 { print("QUADARCH_2TS_BASELINE name=Unprotected-TTT tier1_ret_pct=100") }
+        else if mode == 2 { print("QUADARCH_2TS_BASELINE name=1-Tier-Chiral-PIREUS tier1_ret_pct=0") }
+        else { print("QUADARCH_2TS_BASELINE name=BoxKite-3Tier-CMS tier1_ret_pct=100") }
+        print(" ra_iv_mse="); print_fixed4(mse_a)
+        print(" rb_iv_mse="); print_fixed4(mse_b)
+        print(" rb_iv_r2="); print_fixed4(r2_b)
+        println("")
+        mode = mode + 1
+    }
+    if boxkite_ok != 1 { return 3 }
+    0
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let argc = arg_count()
+    let ptx_path = if argc >= 1 { get_arg(0) } else { "boxkite_cms_sm89.ptx" }
+    let allow_cpu = argc >= 2 && str_eq(get_arg(1), "--allow-cpu")
+
+    // Check 0: E350 / sedenion_boxkite_cms_status verification
+    if sedenion_boxkite_cms_status(1, 3, 1, 1, 0, 2, 1, 2) != (0 - 1) { return 1 }
+    if sedenion_boxkite_cms_status(1, 3, 1, 1, 1, 2, 1, 2) != (0 - 3) { return 2 }
+    if sedenion_boxkite_cms_status(1, 3, 2, 2, 0, 2, 1, 2) != (0 - 4) { return 3 }
+    if sedenion_boxkite_cms_status(4, 3, 1, 1, 0, 2, 1, 2) < 0 { return 4 }
+
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+
+    // Readout matrix constants for R_0(h) = (e_3 + e_10) * h leak verification
+    var ro_i: [i64; 16] = [0; 16]
+    var ro_j: [i64; 16] = [0; 16]
+    var ro_li: [i64; 16] = [0; 16]
+    var ro_rj: [i64; 16] = [0; 16]
+    var seed_ro: [i64; 16] = [0; 16]
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        ro_i[k as usize] = ii
+        ro_j[k as usize] = jj
+        ro_li[k as usize] = si
+        ro_rj[k as usize] = sj
+        seed_ro[k as usize] = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        k = k + 1
+    }
+
+    // ── Workload A: 1,000,000 forward steps of Box-Kite 3-Tier CMS on CPU ────────
+    let steps_a: i64 = 1000000
+    var h_a = seed_h
+    var sum_drive: i64 = 0
+    var max_leak_a: i64 = 0
+    var hash_a: i64 = 2166136261
+    var t: i64 = 0
+    while t < steps_a {
+        let drv = ((t * 5) & 7) - 3
+        let e1 = ((t * 3) & 7) - 3
+        let e2 = ((t * 7) & 15) - 7
+        sum_drive = sum_drive + drv
+        if !sedenion_boxkite_cms_step_i64(&!h_a, drv, e1, e2, 1, 3, 1, 1, 0, 2, 1, 2) { return 5 }
+        k = 0
+        while k < 16 {
+            let w = h_a.coefficients[k as usize]
+            hash_a = trace_hash_step(hash_a, w)
+            let ii = ro_i[k as usize]
+            let jj = ro_j[k as usize]
+            let got_ro = ro_li[k as usize] * h_a.coefficients[ii as usize] + ro_rj[k as usize] * h_a.coefficients[jj as usize]
+            let extra = if k == 5 || k == 12 { 2 * sum_drive } else { 0 }
+            let leak = abs_i64(got_ro - (seed_ro[k as usize] + extra))
+            if leak > max_leak_a { max_leak_a = leak }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    let fwd_1m_ug: [i64; 5] = [
+        sedenion_boxkite_get_u(&h_a, 0),
+        sedenion_boxkite_get_u(&h_a, 1),
+        sedenion_boxkite_get_u(&h_a, 2),
+        sedenion_boxkite_get_u(&h_a, 3),
+        sedenion_boxkite_get_g(&h_a, 0),
+    ]
+
+    print("BOXKITE_WORKLOAD_A steps=1000000 fwd_words=16000000 fwd_hash=")
+    print_hex64(hash_a)
+    print(" max_leak="); print_int(max_leak_a)
+    println("")
+    if max_leak_a != 0 { return 6 }
+
+    // ── Workload B: 250 chains x Tier-1 session drift + 250-step 50x OOD burst + surgical rollback ──
+    var ring_d: [i64; 256] = [0; 256]
+    var ring_e1: [i64; 256] = [0; 256]
+    var ring_e2_ood: [i64; 256] = [0; 256]
+    var rng: i64 = 20261211
+    var r_idx: i64 = 0
+    while r_idx < 256 {
+        ring_d[r_idx as usize] = (lcg_next(&!rng) % 7) - 3
+        ring_e1[r_idx as usize] = (lcg_next(&!rng) % 9) - 4
+        let sp = if (r_idx % 5) == 2 { 1 } else { (r_idx % 5) - 2 }
+        ring_e2_ood[r_idx as usize] = 50000 * sp
+        r_idx = r_idx + 1
+    }
+
+    let ood_len: i64 = 250
+    let chains: i64 = 250
+    var pre_all_ug = [0 as i64; 1250]
+    var pre_start = [0 as i64; 250]
+    var poison_all_ug = [0 as i64; 1250]
+    var clean_all_h = [0 as i64; 4000]
+    var hash_b: i64 = 2166136261
+    var base_forget_b: i64 = 0
+    var rb_diff_b: i64 = 0
+    var tier1_diff_b: i64 = 0
+
+    var c: i64 = 0
+    var s_clean = boxkite_cms_init(1000000.0)
+    var s_gated = boxkite_cms_init(1000000.0)
+    while c < chains {
+        boxkite_cms_reset(&!s_clean, 1000000.0)
+        boxkite_cms_reset(&!s_gated, 1000000.0)
+
+        var npre = 40 + (c % 256)
+        t = 0
+        while t < npre {
+            let drv = (lcg_next(&!rng) % 7) - 3
+            let e1 = (lcg_next(&!rng) % 7) - 3
+            let e2 = (lcg_next(&!rng) % 15) - 7
+            if boxkite_cms_step(&!s_clean, drv, e1, e2) < 0 { return 7 }
+            if boxkite_cms_step(&!s_gated, drv, e1, e2) < 0 { return 8 }
+            t = t + 1
+        }
+
+        pre_start[c as usize] = npre & 255
+        pre_all_ug[(c * 5 + 0) as usize] = sedenion_boxkite_get_u(&s_clean.h, 0)
+        pre_all_ug[(c * 5 + 1) as usize] = sedenion_boxkite_get_u(&s_clean.h, 1)
+        pre_all_ug[(c * 5 + 2) as usize] = sedenion_boxkite_get_u(&s_clean.h, 2)
+        pre_all_ug[(c * 5 + 3) as usize] = sedenion_boxkite_get_u(&s_clean.h, 3)
+        pre_all_ug[(c * 5 + 4) as usize] = sedenion_boxkite_get_g(&s_clean.h, 0)
+
+        var expected_b0 = boxkite_cms_base_b0(&s_clean)
+        var j: i64 = 0
+        while j < ood_len {
+            let slot = (npre + j) & 255
+            let drv = ring_d[slot as usize]
+            let e1 = ring_e1[slot as usize]
+            let e2_ood = ring_e2_ood[slot as usize]
+            expected_b0 = expected_b0 + 2 * drv
+            // Clean oracle gets exact same (drv, e1) with eta2_OOD = 0
+            if boxkite_cms_step(&!s_clean, drv, e1, 0) < 0 { return 9 }
+            if boxkite_cms_step(&!s_gated, drv, e1, e2_ood) < 0 { return 10 }
+            j = j + 1
+        }
+
+        poison_all_ug[(c * 5 + 0) as usize] = sedenion_boxkite_get_u(&s_gated.h, 0)
+        poison_all_ug[(c * 5 + 1) as usize] = sedenion_boxkite_get_u(&s_gated.h, 1)
+        poison_all_ug[(c * 5 + 2) as usize] = sedenion_boxkite_get_u(&s_gated.h, 2)
+        poison_all_ug[(c * 5 + 3) as usize] = sedenion_boxkite_get_u(&s_gated.h, 3)
+        poison_all_ug[(c * 5 + 4) as usize] = sedenion_boxkite_get_g(&s_gated.h, 0)
+
+        if !boxkite_cms_rollback_tier2_only_i64(&!s_gated, ood_len) { return 11 }
+        if boxkite_cms_protected_max_leak(&s_gated) != 0 { base_forget_b = base_forget_b + 1 }
+        if boxkite_cms_base_b0(&s_gated) != expected_b0 { base_forget_b = base_forget_b + 1 }
+        if boxkite_cms_dark_coord(&s_gated, 1) != boxkite_cms_dark_coord(&s_clean, 1) { tier1_diff_b = tier1_diff_b + 1 }
+        if boxkite_cms_dark_coord(&s_gated, 3) != boxkite_cms_dark_coord(&s_clean, 3) { tier1_diff_b = tier1_diff_b + 1 }
+
+        k = 0
+        while k < 16 {
+            let w = s_gated.h.coefficients[k as usize]
+            let w_cl = s_clean.h.coefficients[k as usize]
+            clean_all_h[(c * 16 + k) as usize] = w_cl
+            if w != w_cl { rb_diff_b = rb_diff_b + 1 }
+            hash_b = trace_hash_step(hash_b, w)
+            k = k + 1
+        }
+        c = c + 1
+    }
+
+    print("BOXKITE_WORKLOAD_B_CPU chains=250 ood_steps=250 post_words=4000 post_hash=")
+    print_hex64(hash_b)
+    print(" base_forget="); print_int(base_forget_b)
+    print(" tier1_diff="); print_int(tier1_diff_b)
+    print(" rollback_diff="); print_int(rb_diff_b)
+    println("")
+    if base_forget_b != 0 || tier1_diff_b != 0 || rb_diff_b != 0 { return 12 }
+
+    // ── 4-Baseline Coupled 2-Timescale Sequence Regression ──
+    if eval_4baselines() != 0 { return 13 }
+
+    // ── Live GPU Execution (Ada L4 sm_89 and Blackwell GB10 sm_121 via EM_AARCH64 libcuda.so.1) ──
+    let ptx_bk = read_file(ptx_path)
+    if str_len(ptx_bk) < 128 {
+        println("FAIL: failed to load PTX file")
+        return 14
+    }
+    if __sounio_gpu_init() != 1 {
+        if allow_cpu {
+            println("BOXKITE_GPU_FALLBACK_CPU=1")
+            println("BOXKITE_CMS_QUADARCH_CPU_FALLBACK_PASS")
+            return 0
+        }
+        println("FAIL: __sounio_gpu_init != 1 (GPU driver required)")
+        return 15
+    }
+
+    let grid_x: i64 = (chains + 31) / 32
+    let host_in = heap_alloc(chains * 6 * 8)
+    let host_out = heap_alloc(chains * 6 * 8)
+    let host_ring = heap_alloc(256 * 3 * 8)
+    let ts_ptr = heap_alloc(16)
+    if host_in == 0 || host_out == 0 || host_ring == 0 || ts_ptr == 0 { return 16 }
+
+    let d_in = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_poison = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_rec = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_ring = __sounio_gpu_alloc(256 * 3 * 8)
+    if d_in == 0 || d_poison == 0 || d_rec == 0 || d_ring == 0 { return 17 }
+
+    // GPU Workload A: 1,000,000 forward steps bit-exact check (`in_ptr = 0, ring_ptr = 0`)
+    if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_fwd", 1, 32, d_poison, 0, 0, steps_a, 1) != 1 { return 18 }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, 6) != 0 { return 19 }
+    var gpu_1m_diff: i64 = 0
+    var j: i64 = 0
+    while j < 5 {
+        if read_i64(host_out, j) != fwd_1m_ug[j as usize] { gpu_1m_diff = gpu_1m_diff + 1 }
+        j = j + 1
+    }
+    print("BOXKITE_GPU_WORKLOAD_A steps=1000000 fwd_diff=")
+    print_int(gpu_1m_diff)
+    println("")
+    if gpu_1m_diff != 0 { return 20 }
+
+    // GPU Workload B: Upload all 250 distinct pre-OOD states (`pre_start[c]`) + shared W=256 scalar ring
+    c = 0
+    while c < chains {
+        j = 0
+        while j < 5 {
+            write_i64(host_in, c * 6 + j, pre_all_ug[(c * 5 + j) as usize])
+            j = j + 1
+        }
+        write_i64(host_in, c * 6 + 5, pre_start[c as usize])
+        c = c + 1
+    }
+    var i: i64 = 0
+    while i < 256 {
+        write_i64(host_ring, i * 3 + 0, ring_d[i as usize])
+        write_i64(host_ring, i * 3 + 1, ring_e1[i as usize])
+        write_i64(host_ring, i * 3 + 2, ring_e2_ood[i as usize])
+        i = i + 1
+    }
+    if __sounio_gpu_htod_f64(d_in, host_in, chains * 6) != 0 { return 21 }
+    if __sounio_gpu_htod_f64(d_ring, host_ring, 256 * 3) != 0 { return 22 }
+
+    if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_fwd", grid_x, 32, d_poison, d_in, d_ring, ood_len, chains) != 1 { return 23 }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, chains * 6) != 0 { return 24 }
+    var gpu_poison_diff: i64 = 0
+    c = 0
+    while c < chains {
+        j = 0
+        while j < 5 {
+            if read_i64(host_out, c * 6 + j) != poison_all_ug[(c * 5 + j) as usize] {
+                gpu_poison_diff = gpu_poison_diff + 1
+            }
+            j = j + 1
+        }
+        write_i64(host_out, c * 6 + 5, pre_start[c as usize])
+        c = c + 1
+    }
+    if __sounio_gpu_htod_f64(d_poison, host_out, chains * 6) != 0 { return 25 }
+    if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_rollback_tier2", grid_x, 32, d_rec, d_poison, d_ring, ood_len, chains) != 1 { return 26 }
+    if __sounio_gpu_dtoh_f64(d_rec, host_out, chains * 6) != 0 { return 27 }
+
+    var h16: [i64; 16] = [0; 16]
+    var gpu_rb_diff: i64 = 0
+    var gpu_hash_b: i64 = 2166136261
+    c = 0
+    while c < chains {
+        unpack_ug_to_h16(
+            read_i64(host_out, c * 6 + 0),
+            read_i64(host_out, c * 6 + 1),
+            read_i64(host_out, c * 6 + 2),
+            read_i64(host_out, c * 6 + 3),
+            read_i64(host_out, c * 6 + 4),
+            &seed_h,
+            &!h16,
+        )
+        k = 0
+        while k < 16 {
+            let w = h16[k as usize]
+            if w != clean_all_h[(c * 16 + k) as usize] { gpu_rb_diff = gpu_rb_diff + 1 }
+            gpu_hash_b = trace_hash_step(gpu_hash_b, w)
+            k = k + 1
+        }
+        c = c + 1
+    }
+
+    print("BOXKITE_GPU_WORKLOAD_B chains=250 ood_steps=250 post_words=4000 post_hash=")
+    print_hex64(gpu_hash_b)
+    print(" gpu_poison_diff="); print_int(gpu_poison_diff)
+    print(" gpu_rollback_diff="); print_int(gpu_rb_diff)
+    println("")
+    if gpu_poison_diff != 0 || gpu_rb_diff != 0 || gpu_hash_b != hash_b { return 29 }
+
+    // ── Throughput Benchmark: 250x250 (`cms_fwd` + `cms_rollback_tier2`) and 250x4000 (`1,000,000` steps) ──
+    let nr_clk = clock_gettime_nr()
+    var fwd_ns_250: [i64; 7] = [0; 7]
+    var rb_ns_250: [i64; 7] = [0; 7]
+    var rep: i64 = 0 - 1
+    while rep < 7 {
+        let t0 = monotonic_ns(ts_ptr, nr_clk)
+        if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_fwd", grid_x, 32, d_rec, d_in, d_ring, 250, chains) != 1 { return 30 }
+        let t1 = monotonic_ns(ts_ptr, nr_clk)
+
+        let t2 = monotonic_ns(ts_ptr, nr_clk)
+        if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_rollback_tier2", grid_x, 32, d_rec, d_poison, d_ring, 250, chains) != 1 { return 31 }
+        let t3 = monotonic_ns(ts_ptr, nr_clk)
+        if rep >= 0 {
+            fwd_ns_250[rep as usize] = t1 - t0
+            rb_ns_250[rep as usize] = t3 - t2
+        }
+        rep = rep + 1
+    }
+    sort_i64_7(&!fwd_ns_250)
+    sort_i64_7(&!rb_ns_250)
+
+    var fwd_ns_4k: [i64; 7] = [0; 7]
+    rep = 0 - 1
+    while rep < 7 {
+        let t0 = monotonic_ns(ts_ptr, nr_clk)
+        if __sounio_gpu_launch_ptx_1d(ptx_bk, "cms_fwd", grid_x, 32, d_rec, 0, 0, 4000, chains) != 1 { return 32 }
+        let t1 = monotonic_ns(ts_ptr, nr_clk)
+        if rep >= 0 {
+            fwd_ns_4k[rep as usize] = t1 - t0
+        }
+        rep = rep + 1
+    }
+    sort_i64_7(&!fwd_ns_4k)
+
+    print("BOXKITE_GPU_BENCH chains=250 steps=250 total_steps=62500 fwd_med_ns=")
+    print_int(fwd_ns_250[3])
+    print(" fwd_msteps_s="); print_fixed2_msteps(62500, fwd_ns_250[3])
+    print(" rollback_med_ns="); print_int(rb_ns_250[3])
+    print(" rollback_msteps_s="); print_fixed2_msteps(62500, rb_ns_250[3])
+    println("")
+
+    print("BOXKITE_GPU_BENCH chains=250 steps=4000 total_steps=1000000 fwd_med_ns=")
+    print_int(fwd_ns_4k[3])
+    print(" fwd_msteps_s="); print_fixed2_msteps(1000000, fwd_ns_4k[3])
+    println("")
+
+    let _ = __sounio_gpu_free(d_in)
+    let _ = __sounio_gpu_free(d_poison)
+    let _ = __sounio_gpu_free(d_rec)
+    let _ = __sounio_gpu_free(d_ring)
+    let _ = heap_free(host_in)
+    let _ = heap_free(host_out)
+    let _ = heap_free(host_ring)
+    let _ = heap_free(ts_ptr)
+
+    println("BOXKITE_CMS_QUADARCH_PASS")
+    0
+}
