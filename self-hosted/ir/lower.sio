@@ -35646,6 +35646,20 @@ impl Lowerer {
         if (*e).kind == ExprKind::ExprIntLit {
             return false
         }
+        if (*e).kind == ExprKind::ExprCall {
+            // ADR-032 decision 22: a D22 builtin has the type of its first argument,
+            // drop_uncertainty over a Knowledge handle its value field.
+            let d22_fm = self.d22_callee_mark(e)
+            if d22_fm > 0 {
+                match (*e).args {
+                    Some(d22_fa) => {
+                        if d22_fm == 1 && self.expr_is_knowledge_operand_ref(&(*d22_fa).head) { return true }
+                        return self.expr_result_is_float_ref(&(*d22_fa).head)
+                    }
+                    None => {}
+                }
+            }
+        }
         if (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse {
             return false
         }
@@ -49533,8 +49547,99 @@ impl Lowerer {
         self.lower_call_expr_named_plain_ref(&call, make_name("__sounio_sedenion_apply_certified_i64"))
     }
 
+    // ADR-032 decision 22. The checker marks the callee of drop_uncertainty,
+    // with_method, require and require_exact (op_name); each lowers to its first
+    // argument. drop_uncertainty over a Knowledge handle reads its value field and
+    // leaves nothing else: a trace, not a zero and not a source.
+    fn d22_callee_mark(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        match (*e).left {
+            Some(c) => {
+                if (*c).kind != ExprKind::ExprIdent { return 0 }
+                if ir_name_eq_lit((*c).op_name, "__d22_drop") { return 1 }
+                if ir_name_eq_lit((*c).op_name, "__d22_method") { return 2 }
+                if ir_name_eq_lit((*c).op_name, "__d22_require") { return 3 }
+                if ir_name_eq_lit((*c).op_name, "__d22_require_exact") { return 4 }
+                0
+            }
+            None => 0,
+        }
+    }
+
+    // Run-time check for a truncation whose sources the checker could not decide:
+    // every Knowledge handle read through `.value` in the operand must carry no
+    // uncertainty (variance 0) or the program stops. Operands under a D22 builtin
+    // or any other call are not walked: a declared method or a discard is the
+    // program's answer there.
+    fn d22_emit_guard(self, e: &Expr, depth: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if depth > 16 { return lo }
+        let k = (*e).kind
+        if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name, "value") {
+            match (*e).left {
+                Some(b) => {
+                    if (*b).kind == ExprKind::ExprIdent && lo.expr_is_knowledge_operand_ref(&(*b)) {
+                        let hp = lo.lower_expr_ref(&(*b))
+                        lo = hp.0
+                        let vp = lo.kn_fget(hp.1, 1, make_name("variance"))
+                        lo = vp.0
+                        let zp = lo.emit_f64_const(0.0)
+                        lo = zp.0
+                        let gt = lo.fresh_reg()
+                        lo = gt.0
+                        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
+                        let lbl_fail = lowerer_fresh_label_mut(&! lo)
+                        let lbl_ok = lowerer_fresh_label_mut(&! lo)
+                        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
+                        lo = lo.emit(ir_jump(lbl_ok))
+                        lo = lo.emit(ir_label(lbl_fail))
+                        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
+                        lo = lo.emit(ir_label(lbl_ok))
+                    }
+                }
+                None => {}
+            }
+            return lo
+        }
+        if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+            match (*e).left {
+                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
+                None => {}
+            }
+            match (*e).right {
+                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
+                None => {}
+            }
+        }
+        lo
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        let d22_mark = lo.d22_callee_mark(e)
+        if d22_mark > 0 {
+            match (*e).args {
+                Some(d22_al) => {
+                    let d22_arg = lo.lower_expr_ref(&(*d22_al).head)
+                    lo = d22_arg.0
+                    if d22_mark == 1 && lo.expr_is_knowledge_operand_ref(&(*d22_al).head) {
+                        return lo.kn_fget(d22_arg.1, 0, make_name("value"))
+                    }
+                    return (lo, d22_arg.1)
+                }
+                None => {}
+            }
+        }
+        match (*e).left {
+            Some(d22_c) => {
+                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
+                    match (*e).args {
+                        Some(d22_ta) => { lo = lo.d22_emit_guard(&(*d22_ta).head, 0) }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
         var gum_args = &e.args
         while true {
             match *gum_args {
@@ -50791,6 +50896,21 @@ impl Lowerer {
     }
 
     fn lower_cast_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var d22_lo = self
+        let d22_to_int = match e.cast_type {
+            Some(d22_ct) => lower_type_expr_is_integer(&(*d22_ct)),
+            None => false,
+        }
+        if d22_to_int && d22_lo.opt_expr_result_is_float_ref(&e.left) {
+            match e.left {
+                Some(d22_x) => { d22_lo = d22_lo.d22_emit_guard(&(*d22_x), 0) }
+                None => {}
+            }
+        }
+        d22_lo.lower_cast_expr_inner_ref(e)
+    }
+
+    fn lower_cast_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if lower_opt_type_is_hyper(&e.cast_type) {
             print("error: Hyper<...> values (e.g. Hyper<Octonion, f64>) are not implemented on the native CPU path of this engine\n")
             print("  construction by `as`, arithmetic including multiplication, and component access would compute wrong results (P0.8.2 fail-closed)\n")

@@ -9087,6 +9087,7 @@ fn checker_track_binding_inplace(c: *mut Checker, name: Name, is_linear: bool, s
 }
 
 fn checker_ns_body_begin() with Mut {
+    d22_loc_reset()
     NS_BODY_PARAM_ACTIVE = true
     NS_BODY_PARAM_SET = ns_empty()
 }
@@ -9550,13 +9551,19 @@ fn checker_check_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, P
     // ExprKind in checker_check_expr_inplace, where ExprIntLit fell to `_` →
     // by-value check_expr → runaway recursion). StmtKind has the same exposure.
     if s.kind == StmtKind::StmtLet {
-        checker_check_let_stmt_inplace(c, s)
+        let d22_t = checker_check_let_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else if s.kind == StmtKind::StmtVar {
-        checker_check_var_stmt_inplace(c, s)
+        let d22_t = checker_check_var_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else if s.kind == StmtKind::StmtExpr {
         checker_check_expr_stmt_inplace(c, s)
     } else if s.kind == StmtKind::StmtAssign {
-        checker_check_assign_stmt_inplace(c, s)
+        let d22_t = checker_check_assign_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else {
         checker_check_stmt_bridge(c, s)
     }
@@ -10963,6 +10970,380 @@ fn checker_narrow_float_literal_operand_ty(operand_ty: TypeEntry, operand_was_fl
 // dodges the by-value check_path_expr SRET crash — then bridge to the by-value op-typing
 // tail (check_binary_with_operand_types), which is driven by the already-computed operand
 // types and never re-checks operands, so it never recurses into check_path_expr.
+// ─── ADR-032 decision 22: an integer inherits uncertainty; truncation needs a method ───
+//
+// Provenance bits of an expression (d22_bits):
+//   1  an aleatory source (A) is known to reach it        2  a Knightian source (K)
+//   4  its sources are Unknown (opaque call, parameter, overflow)
+//   8  a drop_uncertainty discarded sources on the way (a typed trace, never a source)
+//   16 every sourced part sits under with_method(..., method: m)
+// An integer derived from an uncertain quantity carries that quantity's bits; a
+// literal, a count, any Zd carries none. Truncation (integer `/` and `%`, a cast
+// of a float to an integer, floor/ceil/trunc/round) of a value with a known source
+// and no declared method is refused (E350): first-order propagation would report
+// variance 0, a false zero. Unknown sources compile to a run-time check (lower.sio,
+// d22_emit_guard). drop_uncertainty(x, reason: "...") needs its reason (E351) and
+// leaves bit 8; with_method needs interval or monte_carlo (E353); require_exact
+// refuses any bit but 16 (E352).
+// The bits of a plain local are kept in a flow-insensitive per-function table.
+var D22_LOC_NAME: [Name; 128]
+var D22_LOC_BITS: [i64; 128]
+var D22_LOC_N: i64 = 0
+var D22_LOC_OVF: i64 = 0
+var D22_REC_NAME: [Name; 8]
+var D22_REC_N: i64 = 0
+var D22_REC_ON: i64 = 0
+
+fn d22_loc_reset() with Mut {
+    D22_LOC_N = 0
+    D22_LOC_OVF = 0
+}
+
+fn d22_loc_get(n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = D22_LOC_N - 1
+    while i >= 0 {
+        if name_eq(D22_LOC_NAME[i as usize], n) { return D22_LOC_BITS[i as usize] }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn d22_loc_or(n: Name, bits: i64) with Mut, Panic, Div {
+    var i: i64 = D22_LOC_N - 1
+    while i >= 0 {
+        if name_eq(D22_LOC_NAME[i as usize], n) {
+            D22_LOC_BITS[i as usize] = D22_LOC_BITS[i as usize] | bits
+            return
+        }
+        i = i - 1
+    }
+    if D22_LOC_N >= 128 {
+        D22_LOC_OVF = 1
+        return
+    }
+    D22_LOC_NAME[D22_LOC_N as usize] = n
+    D22_LOC_BITS[D22_LOC_N as usize] = bits
+    D22_LOC_N = D22_LOC_N + 1
+}
+
+fn d22_type_bits(ty: TypeEntry) -> i64 with Mut, Panic, Div {
+    var b: i64 = 0
+    if !is_epistemic_type(ty) { return 0 }
+    if ty.noise_set_id > 0 { b = b | 1 }
+    if ty.noise_set_id < 0 { b = b | 4 }
+    if ty.knight_set_id > 0 { b = b | 2 }
+    if ty.knight_set_id < 0 { b = b | 4 }
+    b
+}
+
+fn d22_join(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    let src = (a | b) & 7
+    let disc = (a | b) & 8
+    var m: i64 = 0
+    if src != 0 {
+        let aok = (a & 16) != 0 || (a & 7) == 0
+        let bok = (b & 16) != 0 || (b & 7) == 0
+        if aok && bok { m = 16 }
+    }
+    src | disc | m
+}
+
+fn d22_rec(n: Name) with Mut, Panic, Div {
+    if D22_REC_ON == 0 { return }
+    var i: i64 = 0
+    while i < D22_REC_N {
+        if name_eq(D22_REC_NAME[i as usize], n) { return }
+        i = i + 1
+    }
+    if D22_REC_N < 8 {
+        D22_REC_NAME[D22_REC_N as usize] = n
+        D22_REC_N = D22_REC_N + 1
+    }
+}
+
+// 1 drop_uncertainty, 2 with_method, 3 require, 4 require_exact, 0 not one of them
+// (a function of that name the program defines is the program's own).
+fn d22_builtin_kind(c: *mut Checker, n: Name) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    if name_eq_lit(n, "drop_uncertainty") { k = 1 }
+    if name_eq_lit(n, "with_method") { k = 2 }
+    if name_eq_lit(n, "require") { k = 3 }
+    if name_eq_lit(n, "require_exact") { k = 4 }
+    if k == 0 { return 0 }
+    if fn_sig_table_find((*c).fn_sigs, n) >= 0 { return 0 }
+    k
+}
+
+fn d22_name_is_trunc_fn(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "floor") || name_eq_lit(n, "ceil") || name_eq_lit(n, "trunc") || name_eq_lit(n, "round")
+}
+
+fn d22_bits_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => d22_bits(c, *x, depth),
+        None => 0,
+    }
+}
+
+fn d22_bits(c: *mut Checker, e: Expr, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if depth > 24 { return 4 }
+    let k = e.kind
+    if k == ExprKind::ExprIdent {
+        let ty = type_env_lookup(&(*c).env, e.name)
+        var b: i64 = 0
+        if is_epistemic_type(ty) {
+            b = d22_type_bits(ty)
+        } else {
+            let l = d22_loc_get(e.name)
+            if l >= 0 {
+                b = l
+            } else if D22_LOC_OVF != 0 && !is_error_or_unknown(ty) && is_numeric_type(ty) {
+                b = 4
+            }
+        }
+        if (b & 7) != 0 { d22_rec(e.name) }
+        return b
+    }
+    if k == ExprKind::ExprFieldAccess {
+        if name_eq_lit(e.name, "value") { return d22_bits_opt(c, e.left, depth + 1) & 31 }
+        return 0
+    }
+    if k == ExprKind::ExprBinary {
+        return d22_join(d22_bits_opt(c, e.left, depth + 1), d22_bits_opt(c, e.right, depth + 1))
+    }
+    if k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+        return d22_bits_opt(c, e.left, depth + 1)
+    }
+    if k == ExprKind::ExprCall {
+        var cname = empty_name()
+        var named = false
+        match e.left {
+            Some(callee) => {
+                if (*callee).kind == ExprKind::ExprIdent {
+                    cname = (*callee).name
+                    named = true
+                }
+            }
+            None => {}
+        }
+        var a0: i64 = 0
+        match e.args {
+            Some(al0) => { a0 = d22_bits(c, (*al0).head, depth + 1) }
+            None => {}
+        }
+        if named {
+            let bk = d22_builtin_kind(c, cname)
+            if bk == 1 {
+                if (a0 & 15) != 0 { return 8 }
+                return 0
+            }
+            if bk == 2 {
+                if (a0 & 7) != 0 { return a0 | 16 }
+                return a0
+            }
+            if bk == 3 || bk == 4 { return a0 }
+            if d22_name_is_trunc_fn(cname) { return a0 & 15 }
+            if name_eq_lit(cname, "measure") || name_eq_lit(cname, "observe") || name_eq_lit(cname, "Knowledge") { return 1 }
+            if name_eq_lit(cname, "knight") { return 2 }
+            if name_eq_lit(cname, "print") || name_eq_lit(cname, "println") || name_eq_lit(cname, "print_int") { return 0 }
+        }
+        var acc: i64 = a0
+        var al = e.args
+        var first_seen = false
+        while true {
+            match al {
+                Some(node) => {
+                    if first_seen { acc = d22_join(acc, d22_bits(c, (*node).head, depth + 1)) }
+                    first_seen = true
+                    al = (*node).tail
+                }
+                None => break
+            }
+        }
+        // An opaque call over an uncertain argument has Unknown sources.
+        if (acc & 7) != 0 { return acc | 4 }
+        return acc & 8
+    }
+    if k == ExprKind::ExprIf || k == ExprKind::ExprMatch || k == ExprKind::ExprBlock {
+        return d22_join(d22_join(d22_bits_opt(c, e.left, depth + 1), d22_bits_opt(c, e.right, depth + 1)), d22_bits_opt(c, e.else_expr, depth + 1))
+    }
+    0
+}
+
+// Truncation site: refuse (E350) a value with a known source and no declared method.
+fn d22_check_truncation(c: *mut Checker, span: Span, bits: i64) -> bool with Mut, IO, Panic, Div, Alloc {
+    if (bits & 3) != 0 && (bits & 16) == 0 {
+        checker_report_error_at_inplace(c, span, 350, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+// Note the bits a binding or assignment gives its name. The method bit is spent.
+fn d22_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
+    if s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar {
+        match s.expr {
+            Some(x) => {
+                let b = d22_bits(c, *x, 0) & 15
+                if b != 0 { d22_loc_or(s.name, b) }
+            }
+            None => {}
+        }
+    } else if s.kind == StmtKind::StmtAssign {
+        match s.target {
+            Some(t) => {
+                if (*t).kind == ExprKind::ExprIdent {
+                    match s.expr {
+                        Some(x) => {
+                            let b = d22_bits(c, *x, 0) & 15
+                            if b != 0 { d22_loc_or((*t).name, b) }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn d22_print_sources(bits: i64) with IO, Mut, Panic, Div {
+    if (bits & 1) != 0 { print(" aleatory") }
+    if (bits & 2) != 0 { print(" knightian") }
+    if (bits & 4) != 0 { print(" unknown") }
+    if (bits & 8) != 0 { print(" already-discarded") }
+    if (bits & 15) == 0 { print(" none") }
+}
+
+// The four D22 builtins. Returns (handled, type).
+fn d22_check_builtin_call(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    var kind: i64 = 0
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent { kind = d22_builtin_kind(c, (*callee).name) }
+        }
+        None => {}
+    }
+    if kind == 0 { return (false, ty_error()) }
+    // The lowerer reads this mark: the call is the D22 builtin, not a user function.
+    match e.left {
+        Some(mark_callee) => {
+            let mark_ptr = mark_callee as *mut Expr
+            if kind == 1 { (*mark_ptr).op_name = make_name("__d22_drop") }
+            if kind == 2 { (*mark_ptr).op_name = make_name("__d22_method") }
+            if kind == 3 { (*mark_ptr).op_name = make_name("__d22_require") }
+            if kind == 4 { (*mark_ptr).op_name = make_name("__d22_require_exact") }
+        }
+        None => {}
+    }
+    let first_arg = expr_list_head(e.args)
+    let t0 = checker_check_opt_expr_inplace(c, first_arg)
+    var bits: i64 = 0
+    match first_arg {
+        Some(fx) => {
+            D22_REC_ON = 1
+            D22_REC_N = 0
+            bits = d22_bits(c, *fx, 0)
+            D22_REC_ON = 0
+        }
+        None => {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+    }
+    var sec_label = empty_name()
+    var sec_head = e
+    var has_sec = false
+    match e.args {
+        Some(al) => {
+            match (*al).tail {
+                Some(r) => {
+                    sec_label = (*r).label
+                    sec_head = (*r).head
+                    has_sec = true
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    var res_ty = t0
+    if t0.kind == TypeKind::TyKnowledge { res_ty = knowledge_inner(t0) }
+    if kind == 1 {
+        let reason_ok = has_sec && name_eq_lit(sec_label, "reason") && sec_head.kind == ExprKind::ExprStringLit && sec_head.name.len > 2
+        if !reason_ok {
+            checker_report_error_at_inplace(c, e.span, 351, 0, 0, 0)
+            return (true, ty_error())
+        }
+        // The certificate line: site, sources discarded, reason.
+        print("certificate: discard at ")
+        e035_print_noted_module()
+        print("::")
+        e035_print_noted_fn()
+        print(" span ")
+        print_int(e.span.start)
+        print("..")
+        print_int(e.span.end)
+        print(" sources:")
+        d22_print_sources(bits)
+        if D22_REC_N > 0 {
+            print(" via")
+            var ri: i64 = 0
+            while ri < D22_REC_N {
+                print(" ")
+                e035_print_ident(D22_REC_NAME[ri as usize])
+                ri = ri + 1
+            }
+        }
+        print(" reason: ")
+        e035_print_ident(sec_head.name)
+        print("\n")
+        return (true, res_ty)
+    }
+    if kind == 2 {
+        var m_ok = false
+        if has_sec && name_eq_lit(sec_label, "method") && sec_head.kind == ExprKind::ExprIdent {
+            if name_eq_lit(sec_head.name, "interval") || name_eq_lit(sec_head.name, "monte_carlo") { m_ok = true }
+        }
+        if !m_ok {
+            checker_report_error_at_inplace(c, e.span, 353, 0, 0, 0)
+            return (true, ty_error())
+        }
+        return (true, t0)
+    }
+    if kind == 3 {
+        if (bits & 2) != 0 {
+            checker_report_error_at_inplace(c, e.span, 314, 0, 0, 0)
+            return (true, ty_error())
+        }
+        return (true, t0)
+    }
+    // require_exact: no source at all, discarded or not.
+    if (bits & 15) != 0 {
+        checker_report_error_at_inplace(c, e.span, 352, 0, 0, 0)
+        return (true, ty_error())
+    }
+    (true, t0)
+}
+
+fn d22_check_trunc_call(c: *mut Checker, e: Expr) -> bool with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind != ExprKind::ExprIdent { return false }
+            if !d22_name_is_trunc_fn((*callee).name) { return false }
+        }
+        None => { return false }
+    }
+    match e.args {
+        Some(al) => {
+            let b = d22_bits(c, (*al).head, 0)
+            return d22_check_truncation(c, e.span, b)
+        }
+        None => { return false }
+    }
+    false
+}
+
 fn checker_check_binary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let left_ty = checker_check_opt_expr_inplace(c, e.left)
     let left_was_int_lit = (*c).last_literal_kind == 1
@@ -10979,7 +11360,12 @@ fn checker_check_binary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     // Call the *mut tail (returns only TypeEntry) — NOT the by-value bridge, whose
     // (Checker, TypeEntry) return became a 12MB local held across this fn's recursion
     // → N-deep stack overflow on deeply-nested exprs. The tail is non-recursive.
-    checker_check_binary_with_operand_types_inplace(c, e, narrowed_left_f, narrowed_right_f)
+    let d22_rty = checker_check_binary_with_operand_types_inplace(c, e, narrowed_left_f, narrowed_right_f)
+    if (e.bin_op == BinaryOp::OpDiv || e.bin_op == BinaryOp::OpRem) && is_integer_type(d22_rty) {
+        let d22_b = d22_join(d22_bits_opt(c, e.left, 0), d22_bits_opt(c, e.right, 0))
+        if d22_check_truncation(c, e.span, d22_b) { return ty_error() }
+    }
+    d22_rty
 }
 
 
@@ -19619,6 +20005,9 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if !checker_check_decide_call_inplace(c, e) {
         return ty_error()
     }
+    let d22_bi = d22_check_builtin_call(c, e)
+    if d22_bi.0 { return d22_bi.1 }
+    if d22_check_trunc_call(c, e) { return ty_error() }
     if checker_reject_invalid_implicit_native_builtin_arity_inplace(c, e) {
         return ty_error()
     }
@@ -21049,6 +21438,9 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 // a target the source value actually subsumes.
                 checker_check_call_arg_knowledge_boundary_inplace(c, src_ty, target_ty, e.span)
                 checker_ontology_boundary_check_call_arg_contract_inplace(c, src_ty, target_ty, e.span)
+            }
+            if is_integer_type(target_ty) && is_float_type(src_ty) {
+                if d22_check_truncation(c, e.span, d22_bits_opt(c, e.left, 0)) { return ty_error() }
             }
             if src_ty.unit_id >= 0 && target_ty.unit_id >= 0 {
                 let src_dim = (*c).units.get_dim(src_ty.unit_id)
@@ -27158,6 +27550,10 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 343 { print("sedenion SO(4) recurrence requires two disjoint literal kernel planes and supported literal angles") }
     else if code == 344 { print("sedenion SO(4) rotation mixes channels in the base readout") }
     else if code == 349 { print("non-ergodic SO(4) macro-schedule leaves stationary drift subspace") }
+    else if code == 350 { print("truncating a value that carries a source is refused without a declared method: integer division, a cast to an integer and floor/ceil/trunc/round of an uncertain value would report variance 0, a false zero; wrap the operand in with_method(x, method: interval) or discard with drop_uncertainty(x, reason: \"...\")") }
+    else if code == 351 { print("drop_uncertainty needs a reason: write drop_uncertainty(x, reason: \"why the sources may be discarded\"), a non-empty string literal") }
+    else if code == 352 { print("require_exact refuses a value with a source, Unknown sources, or a discard: the discard leaves a typed trace, not an exact value") }
+    else if code == 353 { print("with_method needs a declared method: with_method(x, method: interval) or with_method(x, method: monte_carlo)") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 335 { print("a Knightian source declares no identity: knight() needs `identity: quantity` (one unknown shared by name) or `identity: occurrence(author(\"label\"))` (one unknown per observation)") }
