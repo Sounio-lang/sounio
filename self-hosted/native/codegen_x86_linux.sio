@@ -7,6 +7,7 @@
 module native::codegen_x86_linux
 
 use parser::ast::{Name}
+use linker::ffi_library::{ffi_library_soname}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
 use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_FLOAT_REG_MARKER_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
@@ -2321,42 +2322,6 @@ fn native_v2_dynlink_lib_id_for_name(sym_buf: [i8; 384], sym_len: i64) -> i64 wi
     0
 }
 
-fn native_v2_dynlink_soname_for_lib_id(lib_id: i64) -> string {
-    // Fase 3 refinada: byte-identity é usada APENAS quando corresponde ao símbolo atual
-    // (não como override global). A tabela hard-coded serve como fallback para símbolos
-    // que não têm associação explícita via `from "library"`.
-    // Esta função retorna o soname; o loop de escrita decide se aplica byte-identity
-    // com base na correspondência entre o símbolo e a biblioteca declarada.
-    // (A preferência global foi removida; a identidade em bytes é aplicada no nível
-    // do loop de escrita, não na resolução individual do lib_id.)
-    if lib_id == 1 { return "libkl14b_probe.so" }
-    if lib_id == 2 { return "libkl14c_probe.so" }
-    if lib_id == 3 { return "libkl14d_a.so" }
-    if lib_id == 4 { return "libkl14d_b.so" }
-    if lib_id == 5 { return "libzstd.so.1" }
-    if lib_id == 6 { return "libdl.so.2" }
-    if lib_id == 8 { return "libm.so.6" }
-    if lib_id == 7 { return "libkl14d_align.so" }
-    "libkl14b_probe.so"
-}
-
-// Fase 2 (A+B): byte-identity version — reads library identity from bytes (not FNV hash)
-fn native_v2_dynlink_soname_for_bytes(buf: [i8; 256], len: i64) -> string {
-    // For Phase 2, the byte identity IS the soname (no hash translation needed)
-    // The parser provides lib_identity_buf from `from "library_name"`; this writer
-    // uses it directly, establishing the original syntax-to-codegen connection.
-    var result_bytes: [i8; 256] = [0; 256]
-    var result_len: i64 = len
-    if result_len > 255 { result_len = 255 }
-    var i: i64 = 0
-    while i < result_len {
-        result_bytes[i as usize] = buf[i as usize]
-        i = i + 1
-    }
-    // Return as a simple byte-string (simplified for design consolidation)
-    return str_from_bytes(buf, len)
-}
-
 // Unique dynlink symbol count from GOT stub relocs (order = first appearance).
 fn native_v2_dynlink_unique_count(nc: &NativeCompiler) -> i64 {
     var n: i64 = 0
@@ -2381,6 +2346,7 @@ fn native_v2_dynlink_unique_count(nc: &NativeCompiler) -> i64 {
 }
 
 // Unique DT_NEEDED lib count (order = first appearance of a lib via symbols).
+// A negative result encodes the first relocation without a library as -(index + 1).
 // Exact, never saturated: before #2533 it stopped at the cap (4), so the cap
 // check in the writer could not fire and a 5-library program silently lost
 // its 5th DT_NEEDED entry (rc=0 build, then "undefined symbol" at load).
@@ -2391,11 +2357,12 @@ fn native_v2_dynlink_unique_lib_count(nc: &NativeCompiler) -> i64 with Mut, Pani
     while i < (*nc).extern_relocs.count {
         let er = (*nc).extern_relocs.entries[i as usize]
         let lid = native_v2_dynlink_lib_id_for_name(er.sym_buf, er.sym_len)
-        if lid > 0 && lid <= native_v2_dynlink_max_lib_id() {
-            if !seen[lid as usize] {
-                seen[lid as usize] = true
-                n = n + 1
-            }
+        if lid <= 0 || lid > native_v2_dynlink_max_lib_id() || str_len(ffi_library_soname(lid)) == 0 {
+            return 0 - i - 1
+        }
+        if !seen[lid as usize] {
+            seen[lid as usize] = true
+            n = n + 1
         }
         i = i + 1
     }
@@ -2415,7 +2382,7 @@ fn native_v2_dynlink_dynstr_need(nc: &NativeCompiler) -> i64 with Mut, Panic, Di
         if lid > 0 && lid <= native_v2_dynlink_max_lib_id() {
             if !seen[lid as usize] {
                 seen[lid as usize] = true
-                need = need + str_len(native_v2_dynlink_soname_for_lib_id(lid)) + 1
+                need = need + str_len(ffi_library_soname(lid)) + 1
             }
         }
         var dup = false
@@ -20928,6 +20895,18 @@ fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler,
     let dyn_base: i64 = data_len
     let n_syms = native_v2_dynlink_unique_count(nc)
     let n_libs = native_v2_dynlink_unique_lib_count(nc)
+    if n_libs < 0 {
+        let bad_index = 0 - n_libs - 1
+        let bad = (*nc).extern_relocs.entries[bad_index as usize]
+        print("Error: native dynlink: unknown FFI library for symbol ")
+        var j: i64 = 0
+        while j < bad.sym_len {
+            print_char(bad.sym_buf[j as usize] as i64)
+            j = j + 1
+        }
+        print("\n")
+        return 30
+    }
     // Distinct rcs (25..27): 22/23 are the label/rodata refusals of the caller.
     if needs_dyn && (n_syms <= 0 || n_syms > native_v2_dynlink_max_symbols()) {
         print("Error: native dynlink: ")
@@ -21166,7 +21145,7 @@ fn native_v2_build_elf_image_into(nc: &! NativeCompiler, base_addr: i64, entry_o
                 if !seen && n_libs_w < native_v2_dynlink_max_libs() {
                     lib_ids[n_libs_w as usize] = lid
                     lib_str_off[n_libs_w as usize] = str_cursor
-                    let soname = native_v2_dynlink_soname_for_lib_id(lid)
+                    let soname = ffi_library_soname(lid)
                     if str_cursor + str_len(soname) + 1 > dynstr_len {
                         NC_DYNSTR_OVERFLOW = 1
                     } else {
