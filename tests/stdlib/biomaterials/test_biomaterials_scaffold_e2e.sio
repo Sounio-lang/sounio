@@ -1,0 +1,189 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: BIOMATERIALS_SCAFFOLD_E2E_OK
+//@ timeout: 60
+//
+// End-to-end verification of stdlib/biomaterials:
+// 1. All 4 aliphatic polyesters (PLLA, PLGA 50:50, PLGA 75:25, PCL) simulated with RK4
+//    hydrolysis + Fickian oligomer clearance + bicarbonate pH + percolation mechanics + 4x4 covariance.
+// 2. Exact mass conservation |M_solid + M_pore + M_cleared - M_0| / M_0 <= 1e-12 across all 4 polymers.
+// 3. Epistemic safety contract cases:
+//    - Case A: Thin-strut osteogenic PLLA (L_char=0.25mm) -> Accepted (0)
+//    - Case B: Thin-strut slow PCL (L_char=0.25mm) -> Accepted (0)
+//    - Case C: Thick-strut PLGA 50:50 (L_char=2.50mm) -> RefusedCytotoxicAcidosis (1)
+//    - Case D: Fast thin PLGA 50:50 in slow bone defect (tau_regen=56d) -> RefusedPrematureMechanicalCollapse (2)
+//    - Case E: Unphysical dispersity D_0 = 0.85 -> RefusedInvalidPolymerState (3)
+// 4. Emits 16-digit scientific metrics for independent C++23 twin parity (< 1e-12 rel).
+
+use math::pure::{abs, is_finite}
+use biomaterials::hydrolytic_degradation::{
+    PolymerKind, ScaffoldSpec, scaffold_spec_new, simulate_hydrolytic_degradation
+}
+use biomaterials::scaffold_mechanics::{simulate_coupled_scaffold_system}
+use biomaterials::epistemic_safety::{
+    BiomaterialRefusal, EpistemicSafetyReport,
+    biomaterial_param_cov, evaluate_scaffold_safety, biomaterial_refusal_code
+}
+use biomaterials::drug_release_pbpk::{
+    DrugElutingScaffoldSpec, DrugReleaseSafetyReport, DrugReleaseSafetyVerdict,
+    drug_spec_new, drug_param_cov, evaluate_drug_release_safety, drug_verdict_code
+}
+
+fn print_sci_16(v: f64) with Mut, Div, Panic, IO {
+    if !is_finite(v) { print("nan"); return () }
+    if v == 0.0 { print("0.0000000000000000e+0"); return () }
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    var exp10: i64 = 0
+    while x >= 10.0 {
+        x = x / 10.0
+        exp10 = exp10 + 1
+    }
+    while x < 1.0 {
+        x = x * 10.0
+        exp10 = exp10 - 1
+    }
+    var ip = x as i64
+    if ip >= 10 { ip = 9 }
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 16 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+    if exp10 >= 0 {
+        print("e+")
+        print(exp10)
+    } else {
+        print("e")
+        print(exp10)
+    }
+}
+
+fn emit_report(tag: string, spec: &ScaffoldSpec, t_end: f64, n_steps: i64, s_mn: f64, s_k2: f64, s_l: f64, s_tau: f64) -> EpistemicSafetyReport with Mut, Div, Panic, IO {
+    let deg = simulate_hydrolytic_degradation(spec, t_end, n_steps)
+    let cpl = simulate_coupled_scaffold_system(spec, t_end, n_steps)
+    let cov = biomaterial_param_cov(s_mn, s_k2, s_l, s_tau)
+    let rep = evaluate_scaffold_safety(spec, &cov, t_end, n_steps)
+
+    print("BIO_CASE="); print(tag); print("\n")
+    print("BIO_"); print(tag); print("_DEG_MN_END="); print_sci_16(deg.mn_end_kg_mol); print("\n")
+    print("BIO_"); print(tag); print("_DEG_MW_END="); print_sci_16(deg.mw_end_kg_mol); print("\n")
+    print("BIO_"); print(tag); print("_DEG_POR_END="); print_sci_16(deg.porosity_end); print("\n")
+    print("BIO_"); print(tag); print("_MASS_REL="); print_sci_16(deg.max_mass_rel_err); print("\n")
+    print("BIO_"); print(tag); print("_PH_MIN="); print_sci_16(cpl.ph_min); print("\n")
+    print("BIO_"); print(tag); print("_PH_LOW95="); print_sci_16(rep.ph_min_lower95); print("\n")
+    print("BIO_"); print(tag); print("_E_MIN="); print_sci_16(cpl.e_min_mpa); print("\n")
+    print("BIO_"); print(tag); print("_E_LOW95="); print_sci_16(rep.e_min_lower95_mpa); print("\n")
+    print("BIO_"); print(tag); print("_VERDICT="); println(rep.verdict_code)
+    rep
+}
+
+fn main() -> i32 with Mut, Div, Panic, IO {
+    // 1. PLLA thin-strut osteogenic scaffold (Accepted)
+    let spec_plla = scaffold_spec_new(PolymerKind::PLLA, 120.0, 210.0, 0.70, 0.25, 35.0, 180.0, 50.0)
+    let r_plla = emit_report("PLLA", &spec_plla, 180.0, 720, 6.0, 2.2e-5, 0.02, 4.0)
+    if r_plla.verdict_code != 0 || !r_plla.accepted { return 1 }
+    if r_plla.delta_mass_rel > 1.0e-12 { return 2 }
+
+    // 2. PCL thin-strut slow-degrading scaffold (Accepted)
+    let spec_pcl = scaffold_spec_new(PolymerKind::PCL, 80.0, 140.0, 0.60, 0.25, 35.0, 180.0, 25.0)
+    let r_pcl = emit_report("PCL", &spec_pcl, 180.0, 720, 4.0, 8.0e-6, 0.02, 4.0)
+    if r_pcl.verdict_code != 0 || !r_pcl.accepted { return 3 }
+    if r_pcl.delta_mass_rel > 1.0e-12 { return 4 }
+
+    // 3. PLGA 75:25 moderate degradation reference (4th polymer in parity suite)
+    let spec_plga75 = scaffold_spec_new(PolymerKind::PLGA_75_25, 70.0, 120.0, 0.70, 0.30, 30.0, 160.0, 10.0)
+    let r_plga75 = emit_report("PLGA7525", &spec_plga75, 120.0, 480, 3.5, 3.6e-4, 0.02, 3.0)
+    if r_plga75.verdict_code != 0 || !r_plga75.accepted { return 5 }
+    if r_plga75.delta_mass_rel > 1.0e-12 { return 6 }
+
+    // 4. Thick-strut PLGA 50:50 (L_char = 2.5 mm) -> RefusedCytotoxicAcidosis (code 1)
+    let spec_acid = scaffold_spec_new(PolymerKind::PLGA_50_50, 55.0, 95.0, 0.70, 2.50, 30.0, 160.0, 20.0)
+    let r_acid = emit_report("PLGA5050_ACID", &spec_acid, 90.0, 360, 2.5, 1.4e-3, 0.10, 3.0)
+    if r_acid.verdict_code != biomaterial_refusal_code(BiomaterialRefusal::RefusedCytotoxicAcidosis) || r_acid.accepted { return 7 }
+    if r_acid.delta_mass_rel > 1.0e-12 { return 8 }
+    if r_acid.ph_min_lower95 >= 6.20 { return 9 }
+
+    // 5. Thin fast PLGA 50:50 in slow bone defect (tau_regen = 56 d) -> RefusedPrematureMechanicalCollapse (code 2)
+    let spec_coll = scaffold_spec_new(PolymerKind::PLGA_50_50, 35.0, 60.0, 0.75, 0.20, 56.0, 150.0, 40.0)
+    let r_coll = emit_report("PLGA5050_COLLAPSE", &spec_coll, 120.0, 480, 2.0, 1.4e-3, 0.015, 5.0)
+    if r_coll.verdict_code != biomaterial_refusal_code(BiomaterialRefusal::RefusedPrematureMechanicalCollapse) || r_coll.accepted { return 10 }
+    if r_coll.delta_mass_rel > 1.0e-12 { return 11 }
+    if r_coll.ph_min_lower95 < 6.20 { return 12 }
+    if r_coll.e_min_lower95_mpa >= 40.0 { return 13 }
+
+    // 6. Unphysical dispersity D_0 = 0.85 < 1.0 -> RefusedInvalidPolymerState (code 3)
+    let spec_bad = scaffold_spec_new(PolymerKind::PLLA, 50.0, 42.5, 0.70, 0.25, 35.0, 180.0, 50.0)
+    let cov_bad = biomaterial_param_cov(2.0, 1.0e-5, 0.01, 2.0)
+    let r_bad = evaluate_scaffold_safety(&spec_bad, &cov_bad, 180.0, 720)
+    if r_bad.verdict_code != biomaterial_refusal_code(BiomaterialRefusal::RefusedInvalidPolymerState) || r_bad.accepted { return 14 }
+
+    // Cross-module consistency between standalone hydrolysis & coupled mechanics on PLLA
+    let deg_check = simulate_hydrolytic_degradation(&spec_plla, 180.0, 720)
+    let cpl_check = simulate_coupled_scaffold_system(&spec_plla, 180.0, 720)
+    if abs(deg_check.mn_end_kg_mol - cpl_check.mn_end_kg_mol) > 1.0e-12 { return 15 }
+    if abs(deg_check.ph_min - cpl_check.ph_min) > 1.0e-12 { return 16 }
+
+    // 7. Triphasic Drug-Eluting Scaffold x Local/Systemic PBPK (4 regimes)
+    // Shared PBPK parameters: V_local=0.05 L, V_plasma=3.0 L, k_abs=0.8/d, CL_sys=12 L/d,
+    // MEC_local=4.0 mg/L, MTC_local=65.0 mg/L, MTC_plasma=0.50 mg/L,
+    // t_early=3.0 d, window=[1.0, 28.0] d, T=60.0 d, n_steps=480.
+    let d_sc_safe = scaffold_spec_new(PolymerKind::PLGA_75_25, 70.0, 120.0, 0.70, 0.25, 30.0, 160.0, 10.0)
+    let d_sp_safe = drug_spec_new(d_sc_safe, 28.0, 0.10, 2.0, 0.0025, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0)
+    let dr_safe = emit_drug_report("SAFE", &d_sp_safe, 60.0, 480, 1.2, 3.6e-4, 0.012, 0.8)
+    if dr_safe.verdict_code != 0 || !dr_safe.accepted { return 17 }
+    if dr_safe.delta_drug_mass_rel > 1.0e-12 { return 18 }
+
+    // Initial burst toxicity (f_burst = 0.45, k_burst = 3.0)
+    let d_sc_burst = scaffold_spec_new(PolymerKind::PLGA_75_25, 70.0, 120.0, 0.70, 0.25, 30.0, 160.0, 10.0)
+    let d_sp_burst = drug_spec_new(d_sc_burst, 28.0, 0.45, 3.0, 0.0025, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0)
+    let dr_burst = emit_drug_report("BURST", &d_sp_burst, 60.0, 480, 1.2, 3.6e-4, 0.012, 0.8)
+    if dr_burst.verdict_code != drug_verdict_code(DrugReleaseSafetyVerdict::RefusedInitialBurstToxicity) || dr_burst.accepted { return 19 }
+    if dr_burst.delta_drug_mass_rel > 1.0e-12 { return 20 }
+
+    // Late autocatalytic bulk-erosion dump (passes day 1-3 burst, dumps ~day 14.8 > MTC!)
+    let d_sc_late = scaffold_spec_new(PolymerKind::PLGA_75_25, 90.0, 155.0, 0.70, 0.50, 30.0, 160.0, 10.0)
+    let d_sp_late = drug_spec_new(d_sc_late, 50.0, 0.05, 2.0, 0.0010, 0.85, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0)
+    let dr_late = emit_drug_report("LATE", &d_sp_late, 60.0, 480, 2.5, 3.6e-4, 0.025, 0.8)
+    if dr_late.verdict_code != drug_verdict_code(DrugReleaseSafetyVerdict::RefusedLateErosionToxicDump) || dr_late.accepted { return 21 }
+    if dr_late.c_local_early_upper95 >= 65.0 { return 22 }
+    if dr_late.delta_drug_mass_rel > 1.0e-12 { return 23 }
+
+    // Subtherapeutic trough (low dose PLLA, drops below MEC across [1, 28] d)
+    let d_sc_sub = scaffold_spec_new(PolymerKind::PLLA, 120.0, 210.0, 0.70, 0.25, 35.0, 180.0, 50.0)
+    let d_sp_sub = drug_spec_new(d_sc_sub, 6.0, 0.08, 2.0, 0.0010, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0)
+    let dr_sub = emit_drug_report("SUB", &d_sp_sub, 60.0, 480, 0.3, 2.2e-5, 0.012, 0.8)
+    if dr_sub.verdict_code != drug_verdict_code(DrugReleaseSafetyVerdict::RefusedSubtherapeuticWindow) || dr_sub.accepted { return 24 }
+    if dr_sub.delta_drug_mass_rel > 1.0e-12 { return 25 }
+
+    print("BIOMATERIALS_SCAFFOLD_E2E_OK\n")
+    0
+}
+
+fn emit_drug_report(tag: string, sp: &DrugElutingScaffoldSpec, t_end: f64, n_steps: i64, s_dose: f64, s_k2: f64, s_l: f64, s_cl: f64) -> DrugReleaseSafetyReport with Mut, Div, Panic, IO {
+    let cov = drug_param_cov(s_dose, s_k2, s_l, s_cl)
+    let rep = evaluate_drug_release_safety(sp, &cov, t_end, n_steps)
+    print("DRUG_"); print(tag); print("_EARLY="); print_sci_16(rep.c_local_early_nom); print("\n")
+    print("DRUG_"); print(tag); print("_EARLY_U95="); print_sci_16(rep.c_local_early_upper95); print("\n")
+    print("DRUG_"); print(tag); print("_LATE="); print_sci_16(rep.c_local_late_nom); print("\n")
+    print("DRUG_"); print(tag); print("_LATE_U95="); print_sci_16(rep.c_local_late_upper95); print("\n")
+    print("DRUG_"); print(tag); print("_PLASMA="); print_sci_16(rep.c_plasma_max_nom); print("\n")
+    print("DRUG_"); print(tag); print("_PLASMA_U95="); print_sci_16(rep.c_plasma_max_upper95); print("\n")
+    print("DRUG_"); print(tag); print("_WIN_MIN="); print_sci_16(rep.c_local_window_min_nom); print("\n")
+    print("DRUG_"); print(tag); print("_WIN_L95="); print_sci_16(rep.c_local_window_min_lower95); print("\n")
+    print("DRUG_"); print(tag); print("_MASS_REL="); print_sci_16(rep.delta_drug_mass_rel); print("\n")
+    print("DRUG_"); print(tag); print("_VERDICT="); println(rep.verdict_code)
+    rep
+}
