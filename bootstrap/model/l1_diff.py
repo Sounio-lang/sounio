@@ -21,6 +21,8 @@ def run(program, data, *args):
     result = subprocess.run(
         [program, *args], input=data, capture_output=True, timeout=60
     )
+    require(not result.stderr, f"{program.name} exited {result.returncode}: "
+            f"{result.stderr.decode(errors='replace').rstrip()}")
     return result.returncode, result.stdout
 
 
@@ -76,6 +78,28 @@ def regressions():
     yield "labels/unknown-after-valid-word", 1, (
         b"(word f () 1 (getb)) (word g () (((u) bogus)) (getb)) (word main () 0)"
     )
+    names = " ".join(f"v{i}" for i in range(900)).encode()
+    yield "locals/900-locals-6000-writes", 0, (
+        b"(word f ((x (u m 1))) 0 (local " + names + b")"
+        + b" (set v899 x)" * 6000 + b") (word main () 0)"
+    )
+
+
+def check_vm_fault(vm, l10_image, image_path):
+    # An ordinary assembler refusal also exits 1 with empty stdout. Induce
+    # a real execution fault and require the runner to reject the diagnostic.
+    source = b"(word main () 0 (drop (ld8 -1)))"
+    rc, image = run(vm, source, l10_image, MEMORY)
+    require(rc == 0 and image.startswith(b"SPR1"), "could not assemble VM fault control")
+    image_path.write_bytes(image)
+    try:
+        run(vm, b"", image_path, MEMORY)
+    except SystemExit as error:
+        require("exited 1: sporos: run failed: bounds" in str(error),
+                f"unexpected VM fault control result: {error}")
+    else:
+        require(False, "VM fault control was treated as an assembler result")
+    print("L1_VM_FAULT_CONTROL_PASS bounds diagnostic rejected")
 
 
 def main():
@@ -104,6 +128,7 @@ def main():
         require(run(oracle, source) == (0, l1), "Lean disagrees on the L1 image")
         l1_image = work / "l1.spb"
         l1_image.write_bytes(l1)
+        check_vm_fault(vm, l10_image, work / "vm-fault.spb")
         accepted = refused = 0
         tests = chain(((name, None, text) for name, text in witnesses()), regressions())
         for name, predicted, text in tests:
@@ -119,6 +144,9 @@ def main():
             require(actual == expected, f"{name}: VM exit {actual[0]}, "
                     f"Lean exit {expected[0]}, output lengths "
                     f"{len(actual[1])}/{len(expected[1])}")
+            if name == "locals/900-locals-6000-writes":
+                print(f"L1_LOCALS_STRESS_PASS vm_memory_bytes={MEMORY} "
+                      f"locals=900 writes=6000 output_bytes={len(actual[1])}")
             if actual[0] == 0:
                 accepted += 1
             else:

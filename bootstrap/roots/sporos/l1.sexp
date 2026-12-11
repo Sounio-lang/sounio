@@ -800,7 +800,9 @@
 ; return-stack and local slot. An emitted data address also carries its
 ; source unit (the unit is deliberately absent from SPR1).
 ;
-; A state owns three immutable lists. At a join, unchanged tails are reused.
+; The two stacks are immutable lists. Locals use a sparse binary tree over the
+; ten bits of a local index (1024 slots). Snapshots share the root and a write
+; updates only its path. A zero subtree represents unknown, unlabelled slots.
 ; All allocations for a word's analysis are released before the next word.
 
 (word cell (head tail) 1
@@ -819,9 +821,28 @@
     (set n (sub n 1)))
   p)
 
-(word list-set (p i v) 1
-  (if (eq i 0) (ret (cell v (tail-of p))))
-  (cell (head-of p) (list-set (tail-of p) (sub i 1) v)))
+(word local-child (p branch) 1 (if (eq p 0) 0 (at64 p branch)))
+
+(word local-node (p left right) 1
+  (if (band (eq left 0) (eq right 0)) (ret 0))
+  (if (band (eq left (local-child p 0)) (eq right (local-child p 1))) (ret p))
+  (cell left right))
+
+(word local-get (p i bit) 1
+  (while (ne bit 0)
+    (set p (local-child p (ne (band i bit) 0)))
+    (set bit (shr bit 1)))
+  p)
+
+(word local-set (p i bit v) 1
+  (local left right)
+  (if (eq bit 0) (ret (if (same-type p v) p v)))
+  (set left (local-child p 0))
+  (set right (local-child p 1))
+  (if (band i bit)
+    (set right (local-set right i (shr bit 1) v))
+    (set left (local-set left i (shr bit 1) v)))
+  (local-node p left right))
 
 (word join-type (a b) 1
   (local u v)
@@ -831,6 +852,20 @@
     (do (if (band (ne u 0) (ne v 0)) (exit 1))
         (set u 0)))
   (pack-type u (band (labels-of a) (labels-of b))))
+
+(word join-locals (a b bit) 1
+  (if (eq a b) (ret a))
+  (if (eq bit 0) (ret (join-type a b)))
+  (local-node a
+    (join-locals (local-child a 0) (local-child b 0) (shr bit 1))
+    (join-locals (local-child a 1) (local-child b 1) (shr bit 1))))
+
+(word same-locals (a b bit) 1
+  (if (eq a b) (ret 1))
+  (if (eq bit 0) (ret (same-type a b)))
+  (if (eq (same-locals (local-child a 0) (local-child b 0) (shr bit 1)) 0)
+    (ret 0))
+  (same-locals (local-child a 1) (local-child b 1) (shr bit 1)))
 
 (word join-list (old new) 1
   (local h t)
@@ -945,11 +980,11 @@
     (do (push-type (head-of (ld64 rs-types)))
         (st64 (tail-of (ld64 rs-types)) rs-types))
   (if (eq op 0x85) (push-type (head-of (ld64 rs-types)))
-  (if (eq op 0x86) (push-type (head-of (list-drop (ld64 local-types) imm)))
+  (if (eq op 0x86) (push-type (local-get (ld64 local-types) imm 512))
   (if (eq op 0x87)
     (do (set v (head-of (ld64 ds-types)))
         (st64 (tail-of (ld64 ds-types)) ds-types)
-        (st64 (list-set (ld64 local-types) imm v) local-types))
+        (st64 (local-set (ld64 local-types) imm 512 v) local-types))
   (if (eq op 0x8b) (call-flow imm)
   (if (eq op 0x8c)
     (do (if (ne (check-args (ld64 ds-types) (at64 w-ty-out wi) (at64 w-outs wi)) 0) (exit 1))
@@ -982,7 +1017,7 @@
   (if (eq b 0) (ret a))
   (set d (join-list (at64 a 0) (at64 b 0)))
   (set r (join-list (at64 a 1) (at64 b 1)))
-  (set l (join-list (at64 a 2) (at64 b 2)))
+  (set l (join-locals (at64 a 2) (at64 b 2) 512))
   (set s (alloc 24))
   (put64 d s 0)
   (put64 r s 1)
@@ -1002,7 +1037,7 @@
   (if (bor (eq a 0) (eq b 0)) (ret 0))
   (if (eq (same-list (at64 a 0) (at64 b 0)) 0) (ret 0))
   (if (eq (same-list (at64 a 1) (at64 b 1)) 0) (ret 0))
-  (same-list (at64 a 2) (at64 b 2)))
+  (same-locals (at64 a 2) (at64 b 2) 512))
 
 (word state-slots (p) 1
   (local n)
@@ -1030,7 +1065,7 @@
   (set head entry)
   (set remaining (add 2 (mul 5
     (add (state-slots (ld64 ds-types))
-      (add (state-slots (ld64 rs-types)) (state-slots (ld64 local-types)))))))
+      (add (state-slots (ld64 rs-types)) (ld64 nloc))))))
   (while remaining
     (restore-state head)
     (check-range wi first cond-end)
@@ -1080,10 +1115,6 @@
     (push-type (sig-type (at64 w-ty-in wi) i))
     (set i (add i 1)))
   (push-type 0)
-  (set i (ld64 nloc))
-  (while i
-    (st64 (cell 0 (ld64 local-types)) local-types)
-    (set i (sub i 1)))
   (check-range wi 0 (ld64 flow-count)))
 
 ; every local may be declared, and no two are the same
