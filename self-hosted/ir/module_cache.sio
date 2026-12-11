@@ -12,18 +12,48 @@ module ir::module_cache
 use parser::ast::*
 use ir::ir::*
 use io::env::{read_env}
+use lexer::span::{SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_CURRENT, SRCMAP_PENDING, SRCMAP_LEXED, SRCMAP_STDROOT_LEN, srcmap_begin_file, srcmap_add_line_start, srcmap_note_stdlib_root}
 
-pub let SMDC_VERSION: i64 = 1
+pub let SMDC_VERSION: i64 = 2
 pub let SMDC_MODE_INTO_ACC: i64 = 1
 pub let SMDC_MODE_DEP_BOX: i64 = 2
+pub let SMDC_MODE_SEED_ACC: i64 = 3
+pub let SMDC_MODE_TYPECHECK_CLEAN: i64 = 4
+pub let SMDC_MODE_CLEAN_FRONTEND: i64 = 5
 pub let SMDC_HEADER_BYTES: i64 = 48
-pub let SMDC_MAX_SIZE: i64 = 33554432
+pub let SMDC_CHUNK_SIZE: i64 = 262144
+pub let SMDC_MAX_SIZE: i64 = 67108864
 
-// 32 MiB BSS payload buffer (zero stack pressure; write_file references global directly).
-var SMDC_BUF: [i8; 33554432] = [0; 33554432]
+// 256 KiB BSS streaming buffer (chunked syscall6 write keeps BSS strictly
+// below 0x80000000 while supporting up to 64 MiB .smdc payloads with zero Box/heap).
+var SMDC_BUF: [i8; 262144] = [0; 262144]
+var SMDC_HDR: [i8; 48] = [0; 48]
 var SMDC_POS: i64 = 0
 var SMDC_ERR: i64 = 0
 var SMDC_TMP_SEQ: i64 = 0
+var SMDC_LAST_FAIL_REASON: i64 = 0
+var SMDC_STREAM_FD: i64 = 0 - 1
+var SMDC_STREAM_TOTAL: i64 = 0
+var SMDC_STREAM_FNV: i64 = 0
+var SMDC_STREAM_LINUX: i64 = 0
+var SMDC_STREAM_DIR: string = ""
+var SMDC_STREAM_FINAL: string = ""
+var SMDC_STREAM_TMP: string = ""
+var SMDC_STREAM_KEY_LO: i64 = 0
+var SMDC_STREAM_KEY_HI: i64 = 0
+var SMDC_STREAM_MODE: i64 = 0
+
+// O(1) lookup indices for SMDC replay (scoped to smdc_try_replay_into_acc).
+var SMDC_FN_IDX_HEAD: [i64; 32768] = [0; 32768]
+var SMDC_FN_IDX_TAIL: [i64; 32768] = [0; 32768]
+var SMDC_FN_IDX_NEXT: [i64; 16384] = [0; 16384]
+var SMDC_FN_IDX_ON: i64 = 0
+var SMDC_FN_IDX_STAMP: i64 = 0 - 1
+
+var SMDC_STR_IDX_HEAD: [i64; 32768] = [0; 32768]
+var SMDC_STR_IDX_NEXT: [i64; 16384] = [0; 16384]
+var SMDC_STR_IDX_ON: i64 = 0
+var SMDC_STR_IDX_STAMP: i64 = 0 - 1
 
 // Pre-lowering snapshot for into_acc delta extraction (sized to IR_MAX_FUNCS).
 var SMDC_PRE_FN_COUNT: i64 = 0
@@ -54,6 +84,16 @@ var SMDC_PATH_HI: [i64; 256]
 var SMDC_PATH_SET: i64 = 0
 var SMDC_TARGET_ARCH: i64 = 0
 var SMDC_TARGET_OS: i64 = 0
+var SMDC_HOST_LINUX_X86: i64 = 0
+
+// Whole-closure clean frontend fast-warm cache state (SMDC_MODE_CLEAN_FRONTEND = 5).
+var SMDC_FE_LOADED: i64 = 0
+var SMDC_FE_SEED_LO: i64 = 0
+var SMDC_FE_SEED_HI: i64 = 0
+var SMDC_FE_HAS_STDLIB: i64 = 0
+var SMDC_FE_MOD_LO: [i64; 256] = [0; 256]
+var SMDC_FE_MOD_HI: [i64; 256] = [0; 256]
+var SMDC_FE_PATHS: [string; 256] = [""; 256]
 
 // Per-compile signature hashes (computed once per multi-module compile).
 var SMDC_SIG_LO: [i64; 256]
@@ -677,6 +717,30 @@ fn smdc_hash_item_signature(h: &! SmdcHash128, it: &Item) with Mut, Panic, Div {
     if (*it).kind == ItemKind::ItemTypeAlias {
         smdc_hash_opt_type_expr(h, &(*it).type_alias_ty, false)
     }
+    if (*it).kind == ItemKind::ItemEffect {
+        match (*it).effect_def {
+            Some(ed) => {
+                smdc_hash_byte(h, 1)
+                smdc_hash_name(h, &(*ed).name)
+                smdc_hash_i64(h, (*ed).op_count)
+                var ecur = (*ed).ops
+                var ego = true
+                while ego {
+                    match ecur {
+                        Some(el) => {
+                            smdc_hash_byte(h, 1)
+                            smdc_hash_name(h, &(*el).head.name)
+                            smdc_hash_params(h, &(*el).head.params, false)
+                            smdc_hash_opt_type_expr(h, &(*el).head.ret_ty, false)
+                            ecur = (*el).tail
+                        }
+                        None => { smdc_hash_byte(h, 0); ego = false }
+                    }
+                }
+            }
+            None => { smdc_hash_byte(h, 0) }
+        }
+    }
     if (*it).kind == ItemKind::ItemUse {
         smdc_hash_ast_path(h, &(*it).use_path)
         smdc_hash_bool(h, (*it).use_glob)
@@ -792,13 +856,24 @@ pub fn smdc_set_target(arch_id: i64, os_id: i64) with Mut {
     SMDC_TARGET_OS = os_id
 }
 
-pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with Mut {
+pub fn smdc_set_host_linux_x86(v: bool) with Mut {
+    SMDC_HOST_LINUX_X86 = if v { 1 } else { 0 }
+}
+
+pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with IO, Mut, Panic, Div {
     var all_h = smdc_hash_init()
     smdc_hash_i64(&! all_h, SMDC_VERSION)
     smdc_hash_i64(&! all_h, SMDC_TARGET_ARCH)
     smdc_hash_i64(&! all_h, SMDC_TARGET_OS)
     smdc_hash_bool(&! all_h, into_acc)
     smdc_hash_i64(&! all_h, loaded)
+    smdc_hash_string(&! all_h, read_env("SOUNIO_DISABLE_MM_DCE"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_STRICT_FIELD"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_LOWER_FLOAT_MARKER"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_IR_NAME_POOL_LIMIT"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_NV2_HANDLE_LOG2"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_NATIVE_CLOSURES"))
+    smdc_hash_string(&! all_h, read_env("SOUNIO_LINUX_WORKERS"))
     SMDC_ALL_SIG_LO = all_h.lo
     SMDC_ALL_SIG_HI = all_h.hi
 }
@@ -835,7 +910,7 @@ pub fn smdc_prepare_signature_hashes(
     programs: &! [Program; 256],
     loaded: i64,
     into_acc: bool
-) with Mut, Panic, Div {
+) with IO, Mut, Panic, Div {
     smdc_prepare_signature_begin(loaded, into_acc)
     var i: i64 = 0
     while i < loaded && i < 256 {
@@ -844,6 +919,35 @@ pub fn smdc_prepare_signature_hashes(
         i = i + 1
     }
     smdc_prepare_signature_finish()
+}
+
+pub fn smdc_compute_seed_key(
+    into_acc: bool,
+    seed_items: &Option<Box<ItemList>>,
+    env_flags: i64
+) -> SmdcHash128 with IO, Mut, Panic, Div {
+    let body_h = smdc_hash_items_body(seed_items)
+    let sig_h = smdc_hash_items_signature(seed_items)
+    var h = smdc_hash_init()
+    smdc_hash_i64(&! h, SMDC_VERSION)
+    smdc_hash_i64(&! h, SMDC_MODE_SEED_ACC)
+    smdc_hash_i64(&! h, SMDC_TARGET_ARCH)
+    smdc_hash_i64(&! h, SMDC_TARGET_OS)
+    smdc_hash_bool(&! h, into_acc)
+    smdc_hash_i64(&! h, env_flags)
+    smdc_hash_i64(&! h, SMDC_ALL_SIG_LO)
+    smdc_hash_i64(&! h, SMDC_ALL_SIG_HI)
+    smdc_hash_i64(&! h, SMDC_PATH_LO[0])
+    smdc_hash_i64(&! h, SMDC_PATH_HI[0])
+    smdc_hash_i64(&! h, sig_h.lo)
+    smdc_hash_i64(&! h, sig_h.hi)
+    smdc_hash_i64(&! h, body_h.lo)
+    smdc_hash_i64(&! h, body_h.hi)
+    h
+}
+
+pub fn smdc_last_fail_reason() -> i64 with Mut {
+    SMDC_LAST_FAIL_REASON
 }
 
 pub fn smdc_compute_module_key(
@@ -923,13 +1027,22 @@ fn smdc_i64_to_str(v: i64) -> string with Mut, Panic, Div {
     str_from_bytes(out, olen)
 }
 
-fn smdc_cache_entry_path(cache_dir: string, key: SmdcHash128) -> string with Mut, Panic, Div {
+fn smdc_cache_entry_path(cache_dir: string, key: SmdcHash128, mode: i64) -> string with Mut, Panic, Div {
     let hex = smdc_key_hex(key)
+    let ext = if mode == SMDC_MODE_SEED_ACC {
+        ".smdc_seed"
+    } else if mode == SMDC_MODE_TYPECHECK_CLEAN {
+        ".smdc_tc"
+    } else if mode == SMDC_MODE_CLEAN_FRONTEND {
+        ".smdc_fe"
+    } else {
+        ".smdc"
+    }
     let dlen = str_len(cache_dir)
     if dlen > 0 && str_char_at(cache_dir, dlen - 1) == 47 {
-        return cache_dir + hex + ".smdc"
+        return cache_dir + hex + ext
     }
-    cache_dir + "/" + hex + ".smdc"
+    cache_dir + "/" + hex + ext
 }
 
 fn smdc_ensure_dir(dir_path: string, linux_x86: bool) with IO, Mut, Panic, Div {
@@ -954,29 +1067,116 @@ fn smdc_ensure_dir(dir_path: string, linux_x86: bool) with IO, Mut, Panic, Div {
 // BSS writer primitives (SMDC_BUF / SMDC_POS / SMDC_ERR)
 // ----------------------------------------------------------------------------
 
-fn smdc_w_reset() with Mut {
+fn smdc_w_stream_begin(
+    cache_dir: string,
+    key: SmdcHash128,
+    mode: i64,
+    linux_x86: bool
+) with Mut, Panic, Div {
     SMDC_POS = SMDC_HEADER_BYTES
+    SMDC_STREAM_TOTAL = SMDC_HEADER_BYTES
+    SMDC_STREAM_FNV = smdc_fnv_offset_lo()
     SMDC_ERR = 0
+    SMDC_STREAM_FD = 0 - 1
+    SMDC_STREAM_DIR = cache_dir
+    SMDC_STREAM_KEY_LO = key.lo
+    SMDC_STREAM_KEY_HI = key.hi
+    SMDC_STREAM_MODE = mode
+    SMDC_STREAM_LINUX = if linux_x86 { 1 } else { 0 }
+    SMDC_STREAM_FINAL = smdc_cache_entry_path(cache_dir, key, mode)
+    SMDC_STREAM_TMP = ""
 }
 
-fn smdc_w_u8(v: i64) with Mut, Panic {
+fn smdc_stream_hash_buf(start: i64, end_pos: i64) with Mut, Panic {
+    var h = SMDC_STREAM_FNV
+    let p = smdc_fnv_prime()
+    var i = start
+    while i < end_pos {
+        let u = (SMDC_BUF[i as usize] as i64) & 255
+        h = wrapping_mul(h ^ u, p)
+        i = i + 1
+    }
+    SMDC_STREAM_FNV = h
+}
+
+fn smdc_stream_flush() with IO, Mut, Panic, Div {
     if SMDC_ERR != 0 { return }
-    if SMDC_POS < 0 || SMDC_POS >= SMDC_MAX_SIZE {
+    if SMDC_STREAM_LINUX != 1 {
+        SMDC_LAST_FAIL_REASON = 9
         SMDC_ERR = 1
         return
     }
-    SMDC_BUF[SMDC_POS as usize] = (v & 255) as i8
-    SMDC_POS = SMDC_POS + 1
+    if SMDC_STREAM_FD < 0 {
+        smdc_ensure_dir(SMDC_STREAM_DIR, true)
+        SMDC_TMP_SEQ = SMDC_TMP_SEQ + 1
+        let pid = syscall6(39, 0, 0, 0, 0, 0, 0)
+        SMDC_STREAM_TMP = SMDC_STREAM_FINAL + ".tmp." + smdc_i64_to_str(pid) + "." + smdc_i64_to_str(SMDC_TMP_SEQ)
+        let fd = syscall6(2, SMDC_STREAM_TMP, 577, 420, 0, 0, 0)
+        if fd < 0 {
+            SMDC_LAST_FAIL_REASON = 10
+            SMDC_ERR = 1
+            return
+        }
+        SMDC_STREAM_FD = fd
+        smdc_stream_hash_buf(SMDC_HEADER_BYTES, SMDC_POS)
+    } else {
+        smdc_stream_hash_buf(0, SMDC_POS)
+    }
+    if SMDC_POS > 0 {
+        let wr = syscall6(1, SMDC_STREAM_FD, &! SMDC_BUF, SMDC_POS, 0, 0, 0)
+        if wr != SMDC_POS {
+            SMDC_LAST_FAIL_REASON = 11
+            SMDC_ERR = 1
+            return
+        }
+    }
+    SMDC_POS = 0
 }
 
-fn smdc_w_u32(v: i64) with Mut, Panic {
+fn smdc_w_u8(v: i64) with IO, Mut, Panic, Div {
+    if SMDC_ERR != 0 { return }
+    if SMDC_STREAM_TOTAL < 0 || SMDC_STREAM_TOTAL >= SMDC_MAX_SIZE {
+        SMDC_LAST_FAIL_REASON = 9
+        SMDC_ERR = 1
+        return
+    }
+    if SMDC_POS >= SMDC_CHUNK_SIZE {
+        smdc_stream_flush()
+        if SMDC_ERR != 0 { return }
+    }
+    SMDC_BUF[SMDC_POS as usize] = (v & 255) as i8
+    SMDC_POS = SMDC_POS + 1
+    SMDC_STREAM_TOTAL = SMDC_STREAM_TOTAL + 1
+}
+
+fn smdc_w_u16(v: i64) with IO, Mut, Panic, Div {
+    smdc_w_u8(v)
+    smdc_w_u8(v >> 8)
+}
+
+fn smdc_w_u32(v: i64) with IO, Mut, Panic, Div {
     smdc_w_u8(v)
     smdc_w_u8(v >> 8)
     smdc_w_u8(v >> 16)
     smdc_w_u8(v >> 24)
 }
 
-fn smdc_w_i64(v: i64) with Mut, Panic {
+fn smdc_w_var_i64(v: i64) with IO, Mut, Panic, Div {
+    if v >= 0 && v <= 250 {
+        smdc_w_u8(v)
+    } else if v >= (0 - 32768) && v <= 32767 {
+        smdc_w_u8(251)
+        smdc_w_u16(v & 65535)
+    } else if v >= (0 - 2147483648) && v <= 2147483647 {
+        smdc_w_u8(252)
+        smdc_w_u32(v & 4294967295)
+    } else {
+        smdc_w_u8(253)
+        smdc_w_i64(v)
+    }
+}
+
+fn smdc_w_i64(v: i64) with IO, Mut, Panic, Div {
     smdc_w_u8(v)
     smdc_w_u8(v >> 8)
     smdc_w_u8(v >> 16)
@@ -987,34 +1187,25 @@ fn smdc_w_i64(v: i64) with Mut, Panic {
     smdc_w_u8(v >> 56)
 }
 
-fn smdc_w_i64_at(pos: i64, v: i64) with Mut, Panic {
-    if pos < 0 || pos + 8 > SMDC_MAX_SIZE {
-        SMDC_ERR = 1
-        return
-    }
-    SMDC_BUF[(pos + 0) as usize] = (v & 255) as i8
-    SMDC_BUF[(pos + 1) as usize] = ((v >> 8) & 255) as i8
-    SMDC_BUF[(pos + 2) as usize] = ((v >> 16) & 255) as i8
-    SMDC_BUF[(pos + 3) as usize] = ((v >> 24) & 255) as i8
-    SMDC_BUF[(pos + 4) as usize] = ((v >> 32) & 255) as i8
-    SMDC_BUF[(pos + 5) as usize] = ((v >> 40) & 255) as i8
-    SMDC_BUF[(pos + 6) as usize] = ((v >> 48) & 255) as i8
-    SMDC_BUF[(pos + 7) as usize] = ((v >> 56) & 255) as i8
+fn smdc_w_hdr_i64_at(pos: i64, v: i64) with Mut, Panic {
+    SMDC_HDR[(pos + 0) as usize] = (v & 255) as i8
+    SMDC_HDR[(pos + 1) as usize] = ((v >> 8) & 255) as i8
+    SMDC_HDR[(pos + 2) as usize] = ((v >> 16) & 255) as i8
+    SMDC_HDR[(pos + 3) as usize] = ((v >> 24) & 255) as i8
+    SMDC_HDR[(pos + 4) as usize] = ((v >> 32) & 255) as i8
+    SMDC_HDR[(pos + 5) as usize] = ((v >> 40) & 255) as i8
+    SMDC_HDR[(pos + 6) as usize] = ((v >> 48) & 255) as i8
+    SMDC_HDR[(pos + 7) as usize] = ((v >> 56) & 255) as i8
 }
 
-fn smdc_w_u32_at(pos: i64, v: i64) with Mut, Panic {
-    if pos < 0 || pos + 4 > SMDC_MAX_SIZE {
-        SMDC_ERR = 1
-        return
-    }
-    SMDC_BUF[(pos + 0) as usize] = (v & 255) as i8
-    SMDC_BUF[(pos + 1) as usize] = ((v >> 8) & 255) as i8
-    SMDC_BUF[(pos + 2) as usize] = ((v >> 16) & 255) as i8
-    SMDC_BUF[(pos + 3) as usize] = ((v >> 24) & 255) as i8
+fn smdc_w_hdr_u32_at(pos: i64, v: i64) with Mut, Panic {
+    SMDC_HDR[(pos + 0) as usize] = (v & 255) as i8
+    SMDC_HDR[(pos + 1) as usize] = ((v >> 8) & 255) as i8
+    SMDC_HDR[(pos + 2) as usize] = ((v >> 16) & 255) as i8
+    SMDC_HDR[(pos + 3) as usize] = ((v >> 24) & 255) as i8
 }
 
-// Compact length-prefixed Name encoding (4-byte len + len raw bytes).
-fn smdc_w_name(n: &Name) with Mut, Panic {
+fn smdc_w_name(n: &Name) with IO, Mut, Panic, Div {
     var nlen = (*n).len
     if nlen < 0 || nlen > 384 {
         SMDC_ERR = 1
@@ -1026,6 +1217,36 @@ fn smdc_w_name(n: &Name) with Mut, Panic {
         smdc_w_u8((*n).buf[i as usize] as i64)
         i = i + 1
     }
+}
+
+fn smdc_w_str(s: string) with IO, Mut, Panic, Div {
+    let slen = str_len(s)
+    if slen < 0 || slen > 4095 {
+        SMDC_ERR = 1
+        return
+    }
+    smdc_w_u32(slen)
+    var i: i64 = 0
+    while i < slen {
+        smdc_w_u8(str_char_at(s, i) & 255)
+        i = i + 1
+    }
+}
+
+fn smdc_r_str(raw: string, pos: &! i64, limit: i64) -> string with Mut, Panic, Div {
+    let slen = smdc_r_u32(raw, pos, limit)
+    if SMDC_ERR != 0 || slen < 0 || slen > 4095 {
+        SMDC_ERR = 1
+        return ""
+    }
+    var buf: [i8; 4096] = [0; 4096]
+    var i: i64 = 0
+    while i < slen {
+        buf[i as usize] = smdc_r_u8(raw, pos, limit) as i8
+        i = i + 1
+    }
+    if SMDC_ERR != 0 { return "" }
+    str_from_bytes(buf, slen)
 }
 
 fn smdc_bits_to_f64(bits: i64) -> f64 with Mut, Panic, Div {
@@ -1094,6 +1315,19 @@ fn smdc_r_u8(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div {
     b
 }
 
+fn smdc_r_u16(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div {
+    let p = *pos
+    if p < 0 || limit < 2 || p > limit - 2 {
+        SMDC_ERR = 1
+        *pos = limit
+        return 0
+    }
+    let b0 = str_char_at(raw, p + 0) & 255
+    let b1 = str_char_at(raw, p + 1) & 255
+    *pos = p + 2
+    b0 | (b1 << 8)
+}
+
 fn smdc_r_u32(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div {
     let p = *pos
     if p < 0 || limit < 4 || p > limit - 4 {
@@ -1107,6 +1341,45 @@ fn smdc_r_u32(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div 
     let b3 = str_char_at(raw, p + 3) & 255
     *pos = p + 4
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn smdc_r_var_i64(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div {
+    let tag = smdc_r_u8(raw, pos, limit)
+    if SMDC_ERR != 0 { return 0 }
+    if tag <= 250 { return tag }
+    if tag == 251 {
+        let u = smdc_r_u16(raw, pos, limit)
+        return if u >= 32768 { u - 65536 } else { u }
+    }
+    if tag == 252 {
+        let u = smdc_r_u32(raw, pos, limit)
+        return if u >= 2147483648 { u - 4294967296 } else { u }
+    }
+    if tag == 253 {
+        return smdc_r_i64(raw, pos, limit)
+    }
+    SMDC_ERR = 1
+    0
+}
+
+fn smdc_r_skip_bytes(pos: &! i64, limit: i64, count: i64) with Mut {
+    let p = *pos
+    if p < 0 || count < 0 || p > limit - count {
+        SMDC_ERR = 1
+        *pos = limit
+        return
+    }
+    *pos = p + count
+}
+
+fn smdc_r_skip_var_i64(raw: string, pos: &! i64, limit: i64) with Mut, Panic, Div {
+    let tag = smdc_r_u8(raw, pos, limit)
+    if SMDC_ERR != 0 { return }
+    if tag <= 250 { return }
+    if tag == 251 { smdc_r_skip_bytes(pos, limit, 2); return }
+    if tag == 252 { smdc_r_skip_bytes(pos, limit, 4); return }
+    if tag == 253 { smdc_r_skip_bytes(pos, limit, 8); return }
+    SMDC_ERR = 1
 }
 
 fn smdc_r_i64(raw: string, pos: &! i64, limit: i64) -> i64 with Mut, Panic, Div {
@@ -1166,18 +1439,6 @@ fn smdc_r_skip_name(raw: string, pos: &! i64, limit: i64) with Mut, Panic, Div {
     *pos = p + len
 }
 
-fn smdc_payload_fnv_buf(start: i64, end_pos: i64) -> i64 with Mut, Panic {
-    var h = smdc_fnv_offset_lo()
-    let p = smdc_fnv_prime()
-    var i = start
-    while i < end_pos {
-        let u = (SMDC_BUF[i as usize] as i64) & 255
-        h = wrapping_mul(h ^ u, p)
-        i = i + 1
-    }
-    h
-}
-
 fn smdc_payload_fnv_str(raw: string, start: i64, end_pos: i64) -> i64 with Mut, Panic, Div {
     var h = smdc_fnv_offset_lo()
     let p = smdc_fnv_prime()
@@ -1190,17 +1451,41 @@ fn smdc_payload_fnv_str(raw: string, start: i64, end_pos: i64) -> i64 with Mut, 
     h
 }
 
+fn smdc_stream_abort_close() with IO, Mut {
+    if SMDC_STREAM_FD >= 0 {
+        let _c = syscall6(3, SMDC_STREAM_FD, 0, 0, 0, 0, 0)
+        SMDC_STREAM_FD = 0 - 1
+        let _u = syscall6(87, SMDC_STREAM_TMP, 0, 0, 0, 0, 0)
+    }
+}
+
 fn smdc_finalize_and_write(
     cache_dir: string,
     key: SmdcHash128,
     mode: i64,
     linux_x86: bool
 ) -> bool with IO, Mut, Panic, Div {
-    if SMDC_ERR != 0 || SMDC_POS < SMDC_HEADER_BYTES || SMDC_POS > SMDC_MAX_SIZE {
+    if SMDC_ERR != 0 {
+        if SMDC_LAST_FAIL_REASON == 0 { SMDC_LAST_FAIL_REASON = 8 }
+        smdc_stream_abort_close()
         return false
     }
-    let payload_len = SMDC_POS - SMDC_HEADER_BYTES
-    let fnv = smdc_payload_fnv_buf(SMDC_HEADER_BYTES, SMDC_POS)
+    if SMDC_STREAM_TOTAL < SMDC_HEADER_BYTES || SMDC_STREAM_TOTAL > SMDC_MAX_SIZE {
+        SMDC_LAST_FAIL_REASON = 9
+        smdc_stream_abort_close()
+        return false
+    }
+    if SMDC_STREAM_FD < 0 {
+        smdc_stream_hash_buf(SMDC_HEADER_BYTES, SMDC_POS)
+    } else {
+        smdc_stream_flush()
+        if SMDC_ERR != 0 {
+            smdc_stream_abort_close()
+            return false
+        }
+    }
+    let payload_len = SMDC_STREAM_TOTAL - SMDC_HEADER_BYTES
+    let fnv = SMDC_STREAM_FNV
 
     // Header (48 bytes):
     //   [0..4)   magic "SMDC" (83, 77, 68, 67)
@@ -1211,36 +1496,65 @@ fn smdc_finalize_and_write(
     //   [24..32) key_hi (i64)
     //   [32..40) payload_len (i64)
     //   [40..48) payload_fnv (i64)
-    SMDC_BUF[0] = 83 as i8
-    SMDC_BUF[1] = 77 as i8
-    SMDC_BUF[2] = 68 as i8
-    SMDC_BUF[3] = 67 as i8
-    smdc_w_u32_at(4, SMDC_VERSION)
-    smdc_w_u32_at(8, mode)
-    smdc_w_u32_at(12, 0)
-    smdc_w_i64_at(16, key.lo)
-    smdc_w_i64_at(24, key.hi)
-    smdc_w_i64_at(32, payload_len)
-    smdc_w_i64_at(40, fnv)
-    if SMDC_ERR != 0 { return false }
+    SMDC_HDR[0] = 83 as i8
+    SMDC_HDR[1] = 77 as i8
+    SMDC_HDR[2] = 68 as i8
+    SMDC_HDR[3] = 67 as i8
+    smdc_w_hdr_u32_at(4, SMDC_VERSION)
+    smdc_w_hdr_u32_at(8, mode)
+    smdc_w_hdr_u32_at(12, 0)
+    smdc_w_hdr_i64_at(16, key.lo)
+    smdc_w_hdr_i64_at(24, key.hi)
+    smdc_w_hdr_i64_at(32, payload_len)
+    smdc_w_hdr_i64_at(40, fnv)
 
     smdc_ensure_dir(cache_dir, linux_x86)
-    let final_path = smdc_cache_entry_path(cache_dir, key)
+    let final_path = smdc_cache_entry_path(cache_dir, key, mode)
+    if SMDC_STREAM_FD >= 0 {
+        let _sk = syscall6(8, SMDC_STREAM_FD, 0, 0, 0, 0, 0)
+        let hw = syscall6(1, SMDC_STREAM_FD, &! SMDC_HDR, SMDC_HEADER_BYTES, 0, 0, 0)
+        let _cl = syscall6(3, SMDC_STREAM_FD, 0, 0, 0, 0, 0)
+        SMDC_STREAM_FD = 0 - 1
+        if hw != SMDC_HEADER_BYTES {
+            SMDC_LAST_FAIL_REASON = 10
+            let _u1 = syscall6(87, SMDC_STREAM_TMP, 0, 0, 0, 0, 0)
+            return false
+        }
+        let rn = syscall6(82, SMDC_STREAM_TMP, final_path, 0, 0, 0, 0)
+        if rn < 0 {
+            SMDC_LAST_FAIL_REASON = 12
+            let _u2 = syscall6(87, SMDC_STREAM_TMP, 0, 0, 0, 0, 0)
+            return false
+        }
+        return true
+    }
+
+    var hi: i64 = 0
+    while hi < SMDC_HEADER_BYTES {
+        SMDC_BUF[hi as usize] = SMDC_HDR[hi as usize]
+        hi = hi + 1
+    }
     if !linux_x86 {
         let wr_direct = write_file(final_path, SMDC_BUF, SMDC_POS)
-        return wr_direct == SMDC_POS
+        if wr_direct != SMDC_POS {
+            SMDC_LAST_FAIL_REASON = 10
+            return false
+        }
+        return true
     }
     SMDC_TMP_SEQ = SMDC_TMP_SEQ + 1
     let pid = syscall6(39, 0, 0, 0, 0, 0, 0)
     let tmp_path = final_path + ".tmp." + smdc_i64_to_str(pid) + "." + smdc_i64_to_str(SMDC_TMP_SEQ)
     let wr = write_file(tmp_path, SMDC_BUF, SMDC_POS)
     if wr != SMDC_POS {
-        let _u1 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
+        SMDC_LAST_FAIL_REASON = 10
+        let _u3 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
         return false
     }
-    let rn = syscall6(82, tmp_path, final_path, 0, 0, 0, 0)
-    if rn < 0 {
-        let _u2 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
+    let rn2 = syscall6(82, tmp_path, final_path, 0, 0, 0, 0)
+    if rn2 < 0 {
+        SMDC_LAST_FAIL_REASON = 12
+        let _u4 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
         return false
     }
     true
@@ -1252,7 +1566,7 @@ fn smdc_verify_header_and_load(
     want_mode: i64,
     out_limit: &! i64
 ) -> (bool, string) with IO, Mut, Panic, Div {
-    let path = smdc_cache_entry_path(cache_dir, key)
+    let path = smdc_cache_entry_path(cache_dir, key, want_mode)
     let sz = file_size(path)
     if sz < SMDC_HEADER_BYTES || sz > SMDC_MAX_SIZE {
         return (false, "")
@@ -1356,7 +1670,65 @@ fn smdc_make_synthetic_name_with_suffix(orig: &Name, suffix: i64) -> Name with M
     out
 }
 
+fn smdc_name_bucket(n: &Name) -> i64 with Mut, Panic, Div {
+    var h: i64 = 5381
+    var k: i64 = 0
+    while k < (*n).len && k < 384 {
+        h = (h * 33 + ((*n).buf[k as usize] as i64) + 128) % 2147483647
+        k = k + 1
+    }
+    h & 32767
+}
+
+fn smdc_str_index_build(m: &IrModule) with Mut, Panic, Div {
+    SMDC_STR_IDX_ON = 0
+    SMDC_STR_IDX_STAMP = 0 - 1
+    let sc = (*m).string_count
+    if sc < 0 || sc > 16384 { return }
+    var b: i64 = 0
+    while b < 32768 {
+        SMDC_STR_IDX_HEAD[b as usize] = 0
+        b = b + 1
+    }
+    var i: i64 = 0
+    while i < sc {
+        let sn = (*m).string_table[i as usize]
+        let bk = smdc_name_bucket(&sn)
+        SMDC_STR_IDX_NEXT[i as usize] = SMDC_STR_IDX_HEAD[bk as usize]
+        SMDC_STR_IDX_HEAD[bk as usize] = i + 1
+        i = i + 1
+    }
+    SMDC_STR_IDX_STAMP = sc
+    SMDC_STR_IDX_ON = 1
+}
+
+fn smdc_str_index_drop() with Mut {
+    SMDC_STR_IDX_ON = 0
+    SMDC_STR_IDX_STAMP = 0 - 1
+}
+
 fn smdc_intern_string_in_module(m: &! IrModule, n: Name) -> i64 with Mut, Panic, Div {
+    if SMDC_STR_IDX_ON == 1 && (*m).string_count == SMDC_STR_IDX_STAMP {
+        let bk = smdc_name_bucket(&n)
+        var cur = SMDC_STR_IDX_HEAD[bk as usize]
+        while cur > 0 {
+            let si = cur - 1
+            if ir_name_eq((*m).string_table[si as usize], n) {
+                return si
+            }
+            cur = SMDC_STR_IDX_NEXT[si as usize]
+        }
+        if (*m).string_count < IR_MAX_STRINGS {
+            let idx = (*m).string_count
+            (*m).string_table[idx as usize] = n
+            (*m).string_count = idx + 1
+            SMDC_STR_IDX_NEXT[idx as usize] = SMDC_STR_IDX_HEAD[bk as usize]
+            SMDC_STR_IDX_HEAD[bk as usize] = idx + 1
+            SMDC_STR_IDX_STAMP = idx + 1
+            return idx
+        }
+        return 0 - 1
+    }
     var i: i64 = 0
     while i < (*m).string_count {
         if ir_name_eq((*m).string_table[i as usize], n) {
@@ -1373,11 +1745,68 @@ fn smdc_intern_string_in_module(m: &! IrModule, n: Name) -> i64 with Mut, Panic,
     0 - 1
 }
 
+fn smdc_fn_index_build(m: &IrModule) with Mut, Panic, Div {
+    SMDC_FN_IDX_ON = 0
+    SMDC_FN_IDX_STAMP = 0 - 1
+    let n = (*m).fn_count
+    if n < 0 || n > 16384 { return }
+    var b: i64 = 0
+    while b < 32768 {
+        SMDC_FN_IDX_HEAD[b as usize] = 0
+        SMDC_FN_IDX_TAIL[b as usize] = 0
+        b = b + 1
+    }
+    var fi: i64 = 0
+    while fi < n {
+        let nm = ir_function_name_at(m, fi as usize)
+        let bk = smdc_name_bucket(&nm)
+        SMDC_FN_IDX_NEXT[fi as usize] = 0
+        if SMDC_FN_IDX_HEAD[bk as usize] == 0 {
+            SMDC_FN_IDX_HEAD[bk as usize] = fi + 1
+        } else {
+            SMDC_FN_IDX_NEXT[(SMDC_FN_IDX_TAIL[bk as usize] - 1) as usize] = fi + 1
+        }
+        SMDC_FN_IDX_TAIL[bk as usize] = fi + 1
+        fi = fi + 1
+    }
+    SMDC_FN_IDX_STAMP = n
+    SMDC_FN_IDX_ON = 1
+}
+
+fn smdc_fn_index_append(fi: i64, nm: &Name) with Mut, Panic, Div {
+    if SMDC_FN_IDX_ON != 1 || fi < 0 || fi >= 16384 { return }
+    let bk = smdc_name_bucket(nm)
+    SMDC_FN_IDX_NEXT[fi as usize] = 0
+    if SMDC_FN_IDX_HEAD[bk as usize] == 0 {
+        SMDC_FN_IDX_HEAD[bk as usize] = fi + 1
+    } else {
+        SMDC_FN_IDX_NEXT[(SMDC_FN_IDX_TAIL[bk as usize] - 1) as usize] = fi + 1
+    }
+    SMDC_FN_IDX_TAIL[bk as usize] = fi + 1
+    SMDC_FN_IDX_STAMP = fi + 1
+}
+
+fn smdc_fn_index_drop() with Mut {
+    SMDC_FN_IDX_ON = 0
+    SMDC_FN_IDX_STAMP = 0 - 1
+}
+
 fn smdc_find_fn_in_module(m: &IrModule, hint_fi: i64, nm: &Name) -> i64 with Mut, Panic, Div {
     if hint_fi >= 0 && hint_fi < (*m).fn_count {
         if ir_fn_name_eq_at(m, hint_fi, nm) {
             return hint_fi
         }
+    }
+    if SMDC_FN_IDX_ON == 1 && (*m).fn_count == SMDC_FN_IDX_STAMP {
+        var cur = SMDC_FN_IDX_HEAD[smdc_name_bucket(nm) as usize]
+        while cur > 0 {
+            let fi = cur - 1
+            if ir_fn_name_eq_at(m, fi, nm) {
+                return fi
+            }
+            cur = SMDC_FN_IDX_NEXT[fi as usize]
+        }
+        return 0 - 1
     }
     var i: i64 = 0
     while i < (*m).fn_count {
@@ -1393,7 +1822,7 @@ fn smdc_encode_function(
     m: &IrModule,
     fi: i64,
     pre_str_count: i64
-) with Mut, Panic, Div {
+) with IO, Mut, Panic, Div {
     let f = ir_fn_get(m, fi as usize)
     smdc_w_name(&f.name)
     smdc_w_i64(f.instr_count)
@@ -1448,6 +1877,18 @@ fn smdc_encode_function(
         let at = ir_region_slot_r(f.region, ii)
         let op_i = IR_A_OP[at as usize]
         let op = op_i as IrOpcode
+        let bo = IR_A_BIN_OP[at as usize]
+        let uo = IR_A_UN_OP[at as usize]
+        let dst = IR_A_DST[at as usize]
+        let src1 = IR_A_SRC1[at as usize]
+        let src2 = IR_A_SRC2[at as usize]
+        let imm_i64 = IR_A_IMM_I64[at as usize]
+        let imm_f64_bits = f64_to_bits(IR_A_IMM_F64[at as usize])
+        let lid = IR_A_LABEL_ID[at as usize]
+        let fn_id = IR_A_FN_ID[at as usize]
+        let fidx = IR_A_FIELD_IDX[at as usize]
+        let iflags = IR_A_IMM_FLAGS[at as usize]
+        let src_site = IR_A_SRC_SITE[at as usize]
         let nm = ir_arena_name(at)
         let nid = IR_A_NAME_ID[at as usize]
         var id_nm = ir_empty_name()
@@ -1463,9 +1904,6 @@ fn smdc_encode_function(
         let pool_acnt = if is_sret_call { 0 } else { acnt }
         let is_fn_ref = smdc_is_direct_fn_ref_op(op)
         let is_str = op == IrOpcode::IrLoadString
-        let src_site = IR_A_SRC_SITE[at as usize]
-        let fn_id = IR_A_FN_ID[at as usize]
-        let imm_i64 = IR_A_IMM_I64[at as usize]
 
         var has_target_nm = false
         var target_nm = ir_empty_name()
@@ -1480,43 +1918,117 @@ fn smdc_encode_function(
             ext_str_nm = (*m).string_table[imm_i64 as usize]
         }
 
-        var flags: i64 = 0
-        if nm.len > 0 { flags = flags | 1 }
-        if pool_acnt > 0 { flags = flags | 2 }
-        if has_target_nm { flags = flags | 4 }
-        if has_ext_str_nm { flags = flags | 8 }
-        if src_site != 0 { flags = flags | 16 }
-        if has_diff_id_nm { flags = flags | 32 }
+        var fmask: i64 = 0
+        if dst != (0 - 1) { fmask = fmask | 1 }
+        if src1 != (0 - 1) { fmask = fmask | 2 }
+        if src2 != (0 - 1) { fmask = fmask | 4 }
+        if imm_i64 != 0 { fmask = fmask | 8 }
+        if imm_f64_bits != 0 { fmask = fmask | 16 }
+        if lid != (0 - 1) { fmask = fmask | 32 }
+        if fn_id != (0 - 1) { fmask = fmask | 64 }
+        if fidx != 0 { fmask = fmask | 128 }
+        if iflags != 0 { fmask = fmask | 256 }
+        if bo != 0 { fmask = fmask | 512 }
+        if uo != 0 { fmask = fmask | 1024 }
+        if acnt != 0 { fmask = fmask | 2048 }
+        if src_site != 0 { fmask = fmask | 4096 }
+        if nm.len > 0 { fmask = fmask | 8192 }
+        if has_diff_id_nm { fmask = fmask | 16384 }
+        var ext_flags: i64 = 0
+        if has_target_nm { ext_flags = ext_flags | 1 }
+        if has_ext_str_nm { ext_flags = ext_flags | 2 }
+        if pool_acnt > 0 { ext_flags = ext_flags | 4 }
+        if ext_flags != 0 { fmask = fmask | 32768 }
 
-        smdc_w_u32(op_i)
-        smdc_w_u8(IR_A_BIN_OP[at as usize])
-        smdc_w_u8(IR_A_UN_OP[at as usize])
-        smdc_w_u8(flags)
-        smdc_w_u32(acnt)
-        smdc_w_i64(IR_A_DST[at as usize])
-        smdc_w_i64(IR_A_SRC1[at as usize])
-        smdc_w_i64(IR_A_SRC2[at as usize])
-        smdc_w_i64(imm_i64)
-        smdc_w_i64(f64_to_bits(IR_A_IMM_F64[at as usize]))
-        smdc_w_i64(IR_A_LABEL_ID[at as usize])
-        smdc_w_i64(fn_id)
-        smdc_w_i64(IR_A_FIELD_IDX[at as usize])
-        smdc_w_i64(IR_A_IMM_FLAGS[at as usize])
-        if src_site != 0 { smdc_w_i64(src_site) }
-        if nm.len > 0 { smdc_w_name(&nm) }
-        if has_diff_id_nm { smdc_w_name(&id_nm) }
-        if has_target_nm { smdc_w_name(&target_nm) }
-        if has_ext_str_nm { smdc_w_name(&ext_str_nm) }
-        if pool_acnt > 0 {
-            let abase = IR_A_ARG_BASE[at as usize]
-            var ai: i64 = 0
-            while ai < pool_acnt {
-                smdc_w_i64(IR_ARG_POOL[(abase + ai) as usize])
-                ai = ai + 1
+        if op_i >= 0 && op_i < 255 {
+            smdc_w_u8(op_i)
+        } else {
+            smdc_w_u8(255)
+            smdc_w_u32(op_i)
+        }
+        smdc_w_u16(fmask)
+        if (fmask & 1) != 0 { smdc_w_var_i64(dst) }
+        if (fmask & 2) != 0 { smdc_w_var_i64(src1) }
+        if (fmask & 4) != 0 { smdc_w_var_i64(src2) }
+        if (fmask & 8) != 0 { smdc_w_var_i64(imm_i64) }
+        if (fmask & 16) != 0 { smdc_w_i64(imm_f64_bits) }
+        if (fmask & 32) != 0 { smdc_w_var_i64(lid) }
+        if (fmask & 64) != 0 { smdc_w_var_i64(fn_id) }
+        if (fmask & 128) != 0 { smdc_w_var_i64(fidx) }
+        if (fmask & 256) != 0 { smdc_w_var_i64(iflags) }
+        if (fmask & 512) != 0 { smdc_w_u8(bo) }
+        if (fmask & 1024) != 0 { smdc_w_u8(uo) }
+        if (fmask & 2048) != 0 { smdc_w_var_i64(acnt) }
+        if (fmask & 4096) != 0 { smdc_w_var_i64(src_site) }
+        if (fmask & 8192) != 0 { smdc_w_name(&nm) }
+        if (fmask & 16384) != 0 { smdc_w_name(&id_nm) }
+        if (fmask & 32768) != 0 {
+            smdc_w_u8(ext_flags)
+            if (ext_flags & 1) != 0 { smdc_w_name(&target_nm) }
+            if (ext_flags & 2) != 0 { smdc_w_name(&ext_str_nm) }
+            if (ext_flags & 4) != 0 {
+                let abase = IR_A_ARG_BASE[at as usize]
+                var ai: i64 = 0
+                while ai < pool_acnt {
+                    smdc_w_var_i64(IR_ARG_POOL[(abase + ai) as usize])
+                    ai = ai + 1
+                }
             }
         }
         ii = ii + 1
     }
+}
+
+fn smdc_skip_encoded_function_instrs(raw: string, pos: &! i64, limit: i64, instr_count: i64) -> bool with Mut, Panic, Div {
+    var ii: i64 = 0
+    while ii < instr_count {
+        let op_tag = smdc_r_u8(raw, pos, limit)
+        if op_tag == 255 {
+            let _op_full = smdc_r_u32(raw, pos, limit)
+        }
+        let fmask = smdc_r_u16(raw, pos, limit)
+        if SMDC_ERR != 0 { return false }
+        if (fmask & 1) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 2) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 4) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 8) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 16) != 0 { smdc_r_skip_bytes(pos, limit, 8) }
+        if (fmask & 32) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 64) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 128) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 256) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 512) != 0 { smdc_r_skip_bytes(pos, limit, 1) }
+        if (fmask & 1024) != 0 { smdc_r_skip_bytes(pos, limit, 1) }
+        var acnt: i64 = 0
+        if (fmask & 2048) != 0 {
+            acnt = smdc_r_var_i64(raw, pos, limit)
+            if SMDC_ERR != 0 || acnt < 0 || acnt > 64 {
+                SMDC_ERR = 1
+                return false
+            }
+        }
+        if (fmask & 4096) != 0 { smdc_r_skip_var_i64(raw, pos, limit) }
+        if (fmask & 8192) != 0 { smdc_r_skip_name(raw, pos, limit) }
+        if (fmask & 16384) != 0 { smdc_r_skip_name(raw, pos, limit) }
+        if SMDC_ERR != 0 { return false }
+        if (fmask & 32768) != 0 {
+            let ext_flags = smdc_r_u8(raw, pos, limit)
+            if SMDC_ERR != 0 { return false }
+            if (ext_flags & 1) != 0 { smdc_r_skip_name(raw, pos, limit) }
+            if (ext_flags & 2) != 0 { smdc_r_skip_name(raw, pos, limit) }
+            if SMDC_ERR != 0 { return false }
+            if (ext_flags & 4) != 0 {
+                var ai: i64 = 0
+                while ai < acnt {
+                    smdc_r_skip_var_i64(raw, pos, limit)
+                    if SMDC_ERR != 0 { return false }
+                    ai = ai + 1
+                }
+            }
+        }
+        ii = ii + 1
+    }
+    SMDC_ERR == 0
 }
 
 fn smdc_validate_encoded_function(raw: string, pos: &! i64, limit: i64) -> bool with Mut, Panic, Div {
@@ -1570,44 +2082,7 @@ fn smdc_validate_encoded_function(raw: string, pos: &! i64, limit: i64) -> bool 
         }
         fw = fw + 1
     }
-    var ii: i64 = 0
-    while ii < instr_count {
-        let _op_i = smdc_r_u32(raw, pos, limit)
-        let _bo = smdc_r_u8(raw, pos, limit)
-        let _uo = smdc_r_u8(raw, pos, limit)
-        let flags = smdc_r_u8(raw, pos, limit)
-        let acnt = smdc_r_u32(raw, pos, limit)
-        if SMDC_ERR != 0 || acnt < 0 || acnt > 64 {
-            SMDC_ERR = 1
-            return false
-        }
-        let _dst = smdc_r_i64(raw, pos, limit)
-        let _s1 = smdc_r_i64(raw, pos, limit)
-        let _s2 = smdc_r_i64(raw, pos, limit)
-        let _imi = smdc_r_i64(raw, pos, limit)
-        let _imf = smdc_r_i64(raw, pos, limit)
-        let _lid = smdc_r_i64(raw, pos, limit)
-        let _fid = smdc_r_i64(raw, pos, limit)
-        let _fidx = smdc_r_i64(raw, pos, limit)
-        let _iflags = smdc_r_i64(raw, pos, limit)
-        if SMDC_ERR != 0 { return false }
-        if (flags & 16) != 0 { let _ss = smdc_r_i64(raw, pos, limit) }
-        if (flags & 1) != 0 { smdc_r_skip_name(raw, pos, limit) }
-        if (flags & 32) != 0 { smdc_r_skip_name(raw, pos, limit) }
-        if (flags & 4) != 0 { smdc_r_skip_name(raw, pos, limit) }
-        if (flags & 8) != 0 { smdc_r_skip_name(raw, pos, limit) }
-        if SMDC_ERR != 0 { return false }
-        if (flags & 2) != 0 {
-            var ai: i64 = 0
-            while ai < acnt {
-                let _arg = smdc_r_i64(raw, pos, limit)
-                if SMDC_ERR != 0 { return false }
-                ai = ai + 1
-            }
-        }
-        ii = ii + 1
-    }
-    SMDC_ERR == 0
+    smdc_skip_encoded_function_instrs(raw, pos, limit, instr_count)
 }
 
 fn smdc_decode_function_header(
@@ -1684,46 +2159,48 @@ fn smdc_decode_function_instrs(
 
     var ii: i64 = 0
     while ii < ic {
-        let op_i = smdc_r_u32(raw, pos, limit)
+        let op_tag = smdc_r_u8(raw, pos, limit)
+        let op_i = if op_tag == 255 { smdc_r_u32(raw, pos, limit) } else { op_tag }
         let op = op_i as IrOpcode
-        let bo = smdc_r_u8(raw, pos, limit)
-        let uo = smdc_r_u8(raw, pos, limit)
-        let flags = smdc_r_u8(raw, pos, limit)
-        let acnt = smdc_r_u32(raw, pos, limit)
-        let dst = smdc_r_i64(raw, pos, limit)
-        let src1 = smdc_r_i64(raw, pos, limit)
-        let src2 = smdc_r_i64(raw, pos, limit)
-        var imm_i64 = smdc_r_i64(raw, pos, limit)
-        let imm_f64_bits = smdc_r_i64(raw, pos, limit)
-        let lid = smdc_r_i64(raw, pos, limit)
-        var fn_id = smdc_r_i64(raw, pos, limit)
-        let fidx = smdc_r_i64(raw, pos, limit)
-        let iflags = smdc_r_i64(raw, pos, limit)
-        var src_site: i64 = 0
-        if (flags & 16) != 0 {
-            src_site = smdc_r_i64(raw, pos, limit)
-        }
+        let fmask = smdc_r_u16(raw, pos, limit)
+        let dst = if (fmask & 1) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 - 1 }
+        let src1 = if (fmask & 2) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 - 1 }
+        let src2 = if (fmask & 4) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 - 1 }
+        var imm_i64 = if (fmask & 8) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 }
+        let imm_f64_bits = if (fmask & 16) != 0 { smdc_r_i64(raw, pos, limit) } else { 0 }
+        let lid = if (fmask & 32) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 - 1 }
+        var fn_id = if (fmask & 64) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 - 1 }
+        let fidx = if (fmask & 128) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 }
+        let iflags = if (fmask & 256) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 }
+        let bo = if (fmask & 512) != 0 { smdc_r_u8(raw, pos, limit) } else { 0 }
+        let uo = if (fmask & 1024) != 0 { smdc_r_u8(raw, pos, limit) } else { 0 }
+        let acnt = if (fmask & 2048) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 }
+        let src_site = if (fmask & 4096) != 0 { smdc_r_var_i64(raw, pos, limit) } else { 0 }
         var nm = ir_empty_name()
-        if (flags & 1) != 0 {
+        if (fmask & 8192) != 0 {
             nm = smdc_r_name(raw, pos, limit)
         }
         var id_nm = nm
-        if (flags & 32) != 0 {
+        if (fmask & 16384) != 0 {
             id_nm = smdc_r_name(raw, pos, limit)
         }
+        var ext_flags: i64 = 0
         var target_nm = ir_empty_name()
-        if (flags & 4) != 0 {
-            target_nm = smdc_r_name(raw, pos, limit)
-        }
         var ext_str_nm = ir_empty_name()
-        if (flags & 8) != 0 {
-            ext_str_nm = smdc_r_name(raw, pos, limit)
+        if (fmask & 32768) != 0 {
+            ext_flags = smdc_r_u8(raw, pos, limit)
+            if (ext_flags & 1) != 0 {
+                target_nm = smdc_r_name(raw, pos, limit)
+            }
+            if (ext_flags & 2) != 0 {
+                ext_str_nm = smdc_r_name(raw, pos, limit)
+            }
         }
 
         if remap_strings && op == IrOpcode::IrLoadString {
             if imm_i64 >= pre_str_count && imm_i64 < pre_str_count + delta_str_count {
                 imm_i64 = SMDC_STR_REMAP[(imm_i64 - pre_str_count) as usize]
-            } else if (flags & 8) != 0 {
+            } else if (ext_flags & 2) != 0 {
                 if imm_i64 < 0 || imm_i64 >= (*m).string_count || !ir_name_eq((*m).string_table[imm_i64 as usize], ext_str_nm) {
                     let resolved_si = smdc_intern_string_in_module(m, ext_str_nm)
                     if resolved_si < 0 { return false }
@@ -1732,7 +2209,7 @@ fn smdc_decode_function_instrs(
             }
         }
 
-        if remap_fn_ids && (flags & 4) != 0 {
+        if remap_fn_ids && (ext_flags & 1) != 0 {
             if fn_id >= 0 && fn_id < 16384 && SMDC_FN_REMAPPED_FLAG[fn_id as usize] != 0 {
                 let remapped = SMDC_FN_REMAP[fn_id as usize]
                 fn_id = remapped
@@ -1757,7 +2234,7 @@ fn smdc_decode_function_instrs(
         IR_A_SRC1[at as usize] = src1
         IR_A_SRC2[at as usize] = src2
         IR_A_IMM_I64[at as usize] = imm_i64
-        IR_A_IMM_F64[at as usize] = smdc_bits_to_f64(imm_f64_bits)
+        IR_A_IMM_F64[at as usize] = if imm_f64_bits != 0 { smdc_bits_to_f64(imm_f64_bits) } else { 0.0 }
         IR_A_LABEL_ID[at as usize] = lid
         IR_A_FN_ID[at as usize] = fn_id
         IR_A_FIELD_IDX[at as usize] = fidx
@@ -1771,14 +2248,14 @@ fn smdc_decode_function_instrs(
         }
         IR_A_NAME_ID[at as usize] = if id_nm.len > 0 { ir_intern_name(id_nm) } else { 0 }
 
-        if (flags & 2) != 0 && acnt > 0 {
+        if (ext_flags & 4) != 0 && acnt > 0 {
             if IR_ARG_POOL_LEN + acnt > ir_arg_pool_capacity() {
                 return false
             }
             let base = IR_ARG_POOL_LEN
             var ai: i64 = 0
             while ai < acnt {
-                IR_ARG_POOL[(base + ai) as usize] = smdc_r_i64(raw, pos, limit)
+                IR_ARG_POOL[(base + ai) as usize] = smdc_r_var_i64(raw, pos, limit)
                 ai = ai + 1
             }
             IR_ARG_POOL_LEN = base + acnt
@@ -1825,16 +2302,17 @@ pub fn smdc_record_into_acc_delta(
     acc: &IrModule,
     linux_x86: bool
 ) -> bool with IO, Mut, Panic, Div {
+    SMDC_LAST_FAIL_REASON = 0
     // Fail closed if epistemic / algebra / ontology sections unexpectedly grew in into_acc.
-    if smdc_epistemic_count_sum(&(*acc).epistemic) != SMDC_PRE_EPI_SUM { return false }
-    if (*acc).algebras.count != SMDC_PRE_ALG_COUNT { return false }
-    if (*acc).ontologies.count != SMDC_PRE_ONTO_COUNT { return false }
+    if smdc_epistemic_count_sum(&(*acc).epistemic) != SMDC_PRE_EPI_SUM { SMDC_LAST_FAIL_REASON = 1; return false }
+    if (*acc).algebras.count != SMDC_PRE_ALG_COUNT { SMDC_LAST_FAIL_REASON = 2; return false }
+    if (*acc).ontologies.count != SMDC_PRE_ONTO_COUNT { SMDC_LAST_FAIL_REASON = 3; return false }
 
     let fn_after = (*acc).fn_count
-    if fn_after < SMDC_PRE_FN_COUNT || fn_after > IR_MAX_FUNCS { return false }
-    if (*acc).string_count < SMDC_PRE_STR_COUNT || (*acc).string_count > IR_MAX_STRINGS { return false }
-    if (*acc).export_count < SMDC_PRE_EXP_COUNT || (*acc).export_count > 64 { return false }
-    if (*acc).prof_counter_count < SMDC_PRE_PROF_COUNT || (*acc).prof_counter_count > 64 { return false }
+    if fn_after < SMDC_PRE_FN_COUNT || fn_after > IR_MAX_FUNCS { SMDC_LAST_FAIL_REASON = 4; return false }
+    if (*acc).string_count < SMDC_PRE_STR_COUNT || (*acc).string_count > IR_MAX_STRINGS { SMDC_LAST_FAIL_REASON = 5; return false }
+    if (*acc).export_count < SMDC_PRE_EXP_COUNT || (*acc).export_count > 64 { SMDC_LAST_FAIL_REASON = 6; return false }
+    if (*acc).prof_counter_count < SMDC_PRE_PROF_COUNT || (*acc).prof_counter_count > 64 { SMDC_LAST_FAIL_REASON = 7; return false }
 
     SMDC_MOD_COUNT = 0
     var fi: i64 = 0
@@ -1858,7 +2336,7 @@ pub fn smdc_record_into_acc_delta(
         fi = fi + 1
     }
 
-    smdc_w_reset()
+    smdc_w_stream_begin(cache_dir, key, SMDC_MODE_INTO_ACC, linux_x86)
     smdc_w_i64(SMDC_PRE_FN_COUNT)
     smdc_w_i64(SMDC_PRE_STR_COUNT)
     smdc_w_i64(SMDC_PRE_BSS_TOTAL)
@@ -1903,7 +2381,9 @@ pub fn smdc_record_into_acc_delta(
         mi = mi + 1
     }
 
-    smdc_finalize_and_write(cache_dir, key, SMDC_MODE_INTO_ACC, linux_x86)
+    let wrote = smdc_finalize_and_write(cache_dir, key, SMDC_MODE_INTO_ACC, linux_x86)
+    if !wrote && SMDC_LAST_FAIL_REASON == 0 { SMDC_LAST_FAIL_REASON = 8 }
+    wrote
 }
 
 pub fn smdc_try_replay_into_acc(
@@ -1969,7 +2449,9 @@ pub fn smdc_try_replay_into_acc(
         return false
     }
 
-    // Pass 2: apply delta into acc.
+    // Pass 2: apply delta into acc (with O(1) fn + string lookup indices).
+    smdc_fn_index_build(&(*acc))
+    smdc_str_index_build(&(*acc))
     SMDC_ERR = 0
     pos = SMDC_HEADER_BYTES
     let _p1 = smdc_r_i64(raw, &! pos, limit)
@@ -1981,7 +2463,11 @@ pub fn smdc_try_replay_into_acc(
     while si < str_delta {
         let sname = smdc_r_name(raw, &! pos, limit)
         let mapped_si = smdc_intern_string_in_module(acc, sname)
-        if mapped_si < 0 { return false }
+        if mapped_si < 0 {
+            smdc_fn_index_drop()
+            smdc_str_index_drop()
+            return false
+        }
         SMDC_STR_REMAP[si as usize] = mapped_si
         si = si + 1
     }
@@ -2040,42 +2526,20 @@ pub fn smdc_try_replay_into_acc(
         let orig_fi = smdc_r_i64(raw, &! pos, limit)
         var f = ir_empty_function()
         smdc_decode_function_header(raw, &! pos, limit, &! f)
-        // Skip instructions in header pass.
-        var ii: i64 = 0
-        while ii < f.instr_count {
-            let _op_i = smdc_r_u32(raw, &! pos, limit)
-            let _bo = smdc_r_u8(raw, &! pos, limit)
-            let _uo = smdc_r_u8(raw, &! pos, limit)
-            let fl = smdc_r_u8(raw, &! pos, limit)
-            let acnt = smdc_r_u32(raw, &! pos, limit)
-            let _d = smdc_r_i64(raw, &! pos, limit)
-            let _s1 = smdc_r_i64(raw, &! pos, limit)
-            let _s2 = smdc_r_i64(raw, &! pos, limit)
-            let _ii64 = smdc_r_i64(raw, &! pos, limit)
-            let _if64 = smdc_r_i64(raw, &! pos, limit)
-            let _lid = smdc_r_i64(raw, &! pos, limit)
-            let _fid = smdc_r_i64(raw, &! pos, limit)
-            let _fidx = smdc_r_i64(raw, &! pos, limit)
-            let _ifl = smdc_r_i64(raw, &! pos, limit)
-            if (fl & 16) != 0 { let _ss = smdc_r_i64(raw, &! pos, limit) }
-            if (fl & 1) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-            if (fl & 32) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-            if (fl & 4) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-            if (fl & 8) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-            if (fl & 2) != 0 {
-                var ai: i64 = 0
-                while ai < acnt {
-                    let _arg = smdc_r_i64(raw, &! pos, limit)
-                    ai = ai + 1
-                }
-            }
-            ii = ii + 1
+        if !smdc_skip_encoded_function_instrs(raw, &! pos, limit, f.instr_count) {
+            smdc_fn_index_drop()
+            smdc_str_index_drop()
+            return false
         }
 
         var dst_fi: i64 = 0 - 1
         if skind == 0 {
             dst_fi = smdc_find_fn_in_module(&(*acc), orig_fi, &f.name)
-            if dst_fi < 0 { return false }
+            if dst_fi < 0 {
+                smdc_fn_index_drop()
+                smdc_str_index_drop()
+                return false
+            }
         } else {
             let is_syn = smdc_name_is_synthetic_closure_or_fxc(&f.name)
             var existing: i64 = 0 - 1
@@ -2085,7 +2549,11 @@ pub fn smdc_try_replay_into_acc(
             if existing >= 0 {
                 dst_fi = existing
             } else {
-                if (*acc).fn_count >= IR_MAX_FUNCS { return false }
+                if (*acc).fn_count >= IR_MAX_FUNCS {
+                    smdc_fn_index_drop()
+                    smdc_str_index_drop()
+                    return false
+                }
                 dst_fi = (*acc).fn_count
                 ir_fn_pool_ensure(&(*acc), dst_fi)
                 var slot_fn = ir_empty_function()
@@ -2094,9 +2562,14 @@ pub fn smdc_try_replay_into_acc(
                 } else {
                     slot_fn.name = f.name
                 }
-                if ir_function_alloc_region(&! slot_fn) != IR_ARENA_OK { return false }
+                if ir_function_alloc_region(&! slot_fn) != IR_ARENA_OK {
+                    smdc_fn_index_drop()
+                    smdc_str_index_drop()
+                    return false
+                }
                 ir_fn_set(acc, dst_fi as usize, slot_fn)
                 (*acc).fn_count = dst_fi + 1
+                smdc_fn_index_append(dst_fi, &slot_fn.name)
             }
         }
         SMDC_FN_REMAP[orig_fi as usize] = dst_fi
@@ -2121,48 +2594,26 @@ pub fn smdc_try_replay_into_acc(
         f.name = cur_slot.name
         f.region = cur_slot.region
         if keep_existing_body {
-            // Skip decoding instructions; only update metadata if needed.
-            var ii: i64 = 0
-            while ii < f.instr_count {
-                let _op_i = smdc_r_u32(raw, &! pos, limit)
-                let _bo = smdc_r_u8(raw, &! pos, limit)
-                let _uo = smdc_r_u8(raw, &! pos, limit)
-                let fl = smdc_r_u8(raw, &! pos, limit)
-                let acnt = smdc_r_u32(raw, &! pos, limit)
-                let _d = smdc_r_i64(raw, &! pos, limit)
-                let _s1 = smdc_r_i64(raw, &! pos, limit)
-                let _s2 = smdc_r_i64(raw, &! pos, limit)
-                let _ii64 = smdc_r_i64(raw, &! pos, limit)
-                let _if64 = smdc_r_i64(raw, &! pos, limit)
-                let _lid = smdc_r_i64(raw, &! pos, limit)
-                let _fid = smdc_r_i64(raw, &! pos, limit)
-                let _fidx = smdc_r_i64(raw, &! pos, limit)
-                let _ifl = smdc_r_i64(raw, &! pos, limit)
-                if (fl & 16) != 0 { let _ss = smdc_r_i64(raw, &! pos, limit) }
-                if (fl & 1) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-                if (fl & 32) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-                if (fl & 4) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-                if (fl & 8) != 0 { smdc_r_skip_name(raw, &! pos, limit) }
-                if (fl & 2) != 0 {
-                    var ai: i64 = 0
-                    while ai < acnt {
-                        let _arg = smdc_r_i64(raw, &! pos, limit)
-                        ai = ai + 1
-                    }
-                }
-                ii = ii + 1
+            if !smdc_skip_encoded_function_instrs(raw, &! pos, limit, f.instr_count) {
+                smdc_fn_index_drop()
+                smdc_str_index_drop()
+                return false
             }
             cur_slot.compile_strategy = f.compile_strategy
             cur_slot.instr_count = existing_ic
             ir_fn_set(acc, dst_fi as usize, cur_slot)
         } else {
             if !smdc_decode_function_instrs(raw, &! pos, limit, &! f, acc, pre_str_count, str_delta, true, true) {
+                smdc_fn_index_drop()
+                smdc_str_index_drop()
                 return false
             }
             ir_fn_set(acc, dst_fi as usize, f)
         }
         mi = mi + 1
     }
+    smdc_fn_index_drop()
+    smdc_str_index_drop()
     SMDC_ERR == 0
 }
 
@@ -2170,45 +2621,48 @@ pub fn smdc_try_replay_into_acc(
 // Standalone dep_box capture & replay (mode = 2, SOUNIO_MADAROS_DEP_MERGE=place)
 // ----------------------------------------------------------------------------
 
-pub fn smdc_record_dep_box(
+fn smdc_record_module_snapshot(
     cache_dir: string,
     key: SmdcHash128,
-    dep: &IrModule,
+    mode: i64,
+    extra_i64: i64,
+    m: &IrModule,
     linux_x86: bool
 ) -> bool with IO, Mut, Panic, Div {
-    // Only cache when epistemic/algebras/ontologies sections are empty (standard deps);
-    // otherwise fall through cleanly (or serialize them).
-    if smdc_epistemic_count_sum(&(*dep).epistemic) != 0 { return false }
-    if (*dep).algebras.count != 0 { return false }
-    if (*dep).ontologies.count != 0 { return false }
+    if smdc_epistemic_count_sum(&(*m).epistemic) != 0 { return false }
+    if (*m).algebras.count != 0 { return false }
+    if (*m).ontologies.count != 0 { return false }
 
-    let fnc = (*dep).fn_count
+    let fnc = (*m).fn_count
     if fnc < 0 || fnc > IR_MAX_FUNCS { return false }
-    let scnt = (*dep).string_count
+    let scnt = (*m).string_count
     if scnt < 0 || scnt > IR_MAX_STRINGS { return false }
+    if (*m).export_count < 0 || (*m).export_count > 64 { return false }
+    if (*m).prof_counter_count < 0 || (*m).prof_counter_count > 64 { return false }
 
-    smdc_w_reset()
+    smdc_w_stream_begin(cache_dir, key, mode, linux_x86)
+    smdc_w_i64(extra_i64)
     smdc_w_i64(fnc)
     smdc_w_i64(scnt)
-    smdc_w_i64((*dep).bss_total_size)
-    smdc_w_i64((*dep).export_count)
-    smdc_w_i64((*dep).prof_counter_count)
+    smdc_w_i64((*m).bss_total_size)
+    smdc_w_i64((*m).export_count)
+    smdc_w_i64((*m).prof_counter_count)
 
     var si: i64 = 0
     while si < scnt {
-        let sn = (*dep).string_table[si as usize]
+        let sn = (*m).string_table[si as usize]
         smdc_w_name(&sn)
         si = si + 1
     }
     var ei: i64 = 0
-    while ei < (*dep).export_count && ei < 64 {
-        let en = (*dep).export_names[ei as usize]
+    while ei < (*m).export_count && ei < 64 {
+        let en = (*m).export_names[ei as usize]
         smdc_w_name(&en)
         ei = ei + 1
     }
     var pi: i64 = 0
-    while pi < (*dep).prof_counter_count && pi < 64 {
-        let pc = (*dep).prof_counters[pi as usize]
+    while pi < (*m).prof_counter_count && pi < 64 {
+        let pc = (*m).prof_counters[pi as usize]
         smdc_w_i64(pc.fn_id)
         smdc_w_name(&pc.fn_name)
         smdc_w_i64(pc.counter_id)
@@ -2216,10 +2670,29 @@ pub fn smdc_record_dep_box(
     }
     var fi: i64 = 0
     while fi < fnc {
-        smdc_encode_function(dep, fi, 0)
+        smdc_encode_function(m, fi, 0)
         fi = fi + 1
     }
-    smdc_finalize_and_write(cache_dir, key, SMDC_MODE_DEP_BOX, linux_x86)
+    smdc_finalize_and_write(cache_dir, key, mode, linux_x86)
+}
+
+pub fn smdc_record_dep_box(
+    cache_dir: string,
+    key: SmdcHash128,
+    dep: &IrModule,
+    linux_x86: bool
+) -> bool with IO, Mut, Panic, Div {
+    smdc_record_module_snapshot(cache_dir, key, SMDC_MODE_DEP_BOX, 0, dep, linux_x86)
+}
+
+pub fn smdc_record_seed_acc(
+    cache_dir: string,
+    key: SmdcHash128,
+    acc: &IrModule,
+    seed_main_idx: i64,
+    linux_x86: bool
+) -> bool with IO, Mut, Panic, Div {
+    smdc_record_module_snapshot(cache_dir, key, SMDC_MODE_SEED_ACC, seed_main_idx, acc, linux_x86)
 }
 
 fn smdc_box_empty_module() -> Box<IrModule> with Mut, Panic, Div, Alloc {
@@ -2242,11 +2715,11 @@ pub fn smdc_parse_i64_env(name: string, def_val: i64) -> i64 with IO, Mut, Panic
 }
 
 pub fn smdc_cache_entry_exists(cache_dir: string, key: SmdcHash128) -> bool with IO, Mut, Panic, Div {
-    let path = smdc_cache_entry_path(cache_dir, key)
+    let path = smdc_cache_entry_path(cache_dir, key, SMDC_MODE_INTO_ACC)
     file_size(path) >= SMDC_HEADER_BYTES
 }
 
-fn smdc_decode_dep_box_into(
+fn smdc_decode_snapshot_into(
     m: &! IrModule,
     raw: string,
     limit: i64,
@@ -2257,6 +2730,7 @@ fn smdc_decode_dep_box_into(
 ) -> bool with Mut, Panic, Div, Alloc {
     SMDC_ERR = 0
     var pos: i64 = SMDC_HEADER_BYTES
+    let _extra = smdc_r_i64(raw, &! pos, limit)
     let _f = smdc_r_i64(raw, &! pos, limit)
     let _s = smdc_r_i64(raw, &! pos, limit)
     (*m).bss_total_size = smdc_r_i64(raw, &! pos, limit)
@@ -2304,17 +2778,20 @@ fn smdc_decode_dep_box_into(
     SMDC_ERR == 0
 }
 
-pub fn smdc_try_load_dep_box(
+fn smdc_try_load_module_snapshot(
     cache_dir: string,
-    key: SmdcHash128
+    key: SmdcHash128,
+    mode: i64,
+    out_extra_i64: &! i64
 ) -> Option<Box<IrModule>> with IO, Mut, Panic, Div, Alloc {
     var limit: i64 = 0
-    let hdr = smdc_verify_header_and_load(cache_dir, key, SMDC_MODE_DEP_BOX, &! limit)
+    let hdr = smdc_verify_header_and_load(cache_dir, key, mode, &! limit)
     if !hdr.0 { return None }
     let raw = hdr.1
 
     SMDC_ERR = 0
     var pos: i64 = SMDC_HEADER_BYTES
+    let extra = smdc_r_i64(raw, &! pos, limit)
     let fnc = smdc_r_i64(raw, &! pos, limit)
     let scnt = smdc_r_i64(raw, &! pos, limit)
     let _bss = smdc_r_i64(raw, &! pos, limit)
@@ -2341,10 +2818,317 @@ pub fn smdc_try_load_dep_box(
     }
     if pos != limit || SMDC_ERR != 0 { return None }
 
-    // Pass 2: materialize IrModule on Box via typed &! IrModule parameter (ADR-026).
     var mod_box = smdc_box_empty_module()
-    if !smdc_decode_dep_box_into(&! (*mod_box), raw, limit, fnc, scnt, ecnt, pcnt) {
+    if !smdc_decode_snapshot_into(&! (*mod_box), raw, limit, fnc, scnt, ecnt, pcnt) {
         return None
     }
+    *out_extra_i64 = extra
     Some(mod_box)
 }
+
+pub fn smdc_try_load_dep_box(
+    cache_dir: string,
+    key: SmdcHash128
+) -> Option<Box<IrModule>> with IO, Mut, Panic, Div, Alloc {
+    var unused_extra: i64 = 0
+    smdc_try_load_module_snapshot(cache_dir, key, SMDC_MODE_DEP_BOX, &! unused_extra)
+}
+
+pub fn smdc_try_load_seed_acc(
+    cache_dir: string,
+    key: SmdcHash128,
+    out_main_idx: &! i64
+) -> Option<Box<IrModule>> with IO, Mut, Panic, Div, Alloc {
+    smdc_try_load_module_snapshot(cache_dir, key, SMDC_MODE_SEED_ACC, out_main_idx)
+}
+
+// ----------------------------------------------------------------------------
+// Per-module clean typecheck verdict receipt (mode = 4)
+// ----------------------------------------------------------------------------
+
+pub fn smdc_items_supported_for_tc_cache(items: &Option<Box<ItemList>>) -> bool with Mut, Panic, Div {
+    var cur = *items
+    while true {
+        match cur {
+            Some(list) => {
+                let k = (*list).head.kind
+                if k != ItemKind::ItemFn &&
+                   k != ItemKind::ItemStruct &&
+                   k != ItemKind::ItemEnum &&
+                   k != ItemKind::ItemImpl &&
+                   k != ItemKind::ItemTypeAlias &&
+                   k != ItemKind::ItemUse &&
+                   k != ItemKind::ItemTrait &&
+                   k != ItemKind::ItemEffect {
+                    return false
+                }
+                cur = (*list).tail
+            }
+            None => break
+        }
+    }
+    true
+}
+
+pub fn smdc_compute_tc_all_sig(
+    programs: &! [Program; 256],
+    count: i64,
+    check_env_flags: i64
+) -> SmdcHash128 with Mut, Panic, Div {
+    var h = smdc_hash_init()
+    smdc_hash_i64(&! h, SMDC_VERSION)
+    smdc_hash_i64(&! h, SMDC_MODE_TYPECHECK_CLEAN)
+    smdc_hash_i64(&! h, 2026121002)
+    smdc_hash_i64(&! h, check_env_flags)
+    smdc_hash_i64(&! h, count)
+    var i: i64 = 0
+    while i < count && i < 256 {
+        var p: Program = (*programs)[i as usize]
+        smdc_hash_i64(&! h, i)
+        if SMDC_PATH_SET > i {
+            smdc_hash_i64(&! h, SMDC_PATH_LO[i as usize])
+            smdc_hash_i64(&! h, SMDC_PATH_HI[i as usize])
+        } else {
+            smdc_hash_ast_path(&! h, &p.module_path)
+        }
+        let sh = smdc_hash_items_signature(&p.items)
+        smdc_hash_i64(&! h, sh.lo)
+        smdc_hash_i64(&! h, sh.hi)
+        i = i + 1
+    }
+    h
+}
+
+pub fn smdc_compute_tc_module_key(
+    all_sig: SmdcHash128,
+    module_index: i64,
+    prog: &Program
+) -> SmdcHash128 with Mut, Panic, Div {
+    let sh = smdc_hash_items_signature(&(*prog).items)
+    let bh = smdc_hash_items_body(&(*prog).items)
+    var h = smdc_hash_init()
+    smdc_hash_i64(&! h, SMDC_VERSION)
+    smdc_hash_i64(&! h, SMDC_MODE_TYPECHECK_CLEAN)
+    smdc_hash_i64(&! h, all_sig.lo)
+    smdc_hash_i64(&! h, all_sig.hi)
+    smdc_hash_i64(&! h, module_index)
+    if module_index >= 0 && module_index < 256 && SMDC_PATH_SET > module_index {
+        smdc_hash_i64(&! h, SMDC_PATH_LO[module_index as usize])
+        smdc_hash_i64(&! h, SMDC_PATH_HI[module_index as usize])
+    } else {
+        var ph = smdc_hash_init()
+        smdc_hash_ast_path(&! ph, &(*prog).module_path)
+        smdc_hash_i64(&! h, ph.lo)
+        smdc_hash_i64(&! h, ph.hi)
+    }
+    smdc_hash_i64(&! h, sh.lo)
+    smdc_hash_i64(&! h, sh.hi)
+    smdc_hash_i64(&! h, bh.lo)
+    smdc_hash_i64(&! h, bh.hi)
+    h
+}
+
+pub fn smdc_try_hit_typecheck_clean(cache_dir: string, key: SmdcHash128) -> bool with IO, Mut, Panic, Div {
+    var limit: i64 = 0
+    let hdr = smdc_verify_header_and_load(cache_dir, key, SMDC_MODE_TYPECHECK_CLEAN, &! limit)
+    if !hdr.0 { return false }
+    let raw = hdr.1
+    if limit != SMDC_HEADER_BYTES + 8 { return false }
+    SMDC_ERR = 0
+    var pos: i64 = SMDC_HEADER_BYTES
+    let magic_tag = smdc_r_i64(raw, &! pos, limit)
+    SMDC_ERR == 0 && magic_tag == 1413697355
+}
+
+pub fn smdc_record_typecheck_clean(cache_dir: string, key: SmdcHash128) -> bool with IO, Mut, Panic, Div {
+    smdc_w_stream_begin(cache_dir, key, SMDC_MODE_TYPECHECK_CLEAN, SMDC_HOST_LINUX_X86 == 1)
+    smdc_w_i64(1413697355)
+    smdc_finalize_and_write(cache_dir, key, SMDC_MODE_TYPECHECK_CLEAN, SMDC_HOST_LINUX_X86 == 1)
+}
+
+pub fn smdc_cache_entry_exists_mode(cache_dir: string, key: SmdcHash128, mode: i64) -> bool with IO, Mut, Panic, Div {
+    let path = smdc_cache_entry_path(cache_dir, key, mode)
+    file_size(path) >= SMDC_HEADER_BYTES
+}
+
+fn smdc_hash_file_text_and_srcmap(path: string, register_srcmap: bool) -> (bool, SmdcHash128) with IO, Mut, Panic, Div {
+    let sz = file_size(path)
+    if sz <= 0 {
+        return (false, smdc_hash_init())
+    }
+    let txt = read_file(path)
+    let len = str_len(txt)
+    if len != sz {
+        return (false, smdc_hash_init())
+    }
+    var h = smdc_hash_init()
+    smdc_hash_i64(&! h, len)
+    if register_srcmap {
+        if srcmap_begin_file(path) <= 0 {
+            return (false, smdc_hash_init())
+        }
+        srcmap_add_line_start(0)
+    }
+    let p = smdc_fnv_prime()
+    var lo = h.lo
+    var hi = h.hi
+    var i: i64 = 0
+    while i < len {
+        let b = str_char_at(txt, i) & 255
+        lo = wrapping_mul(lo ^ b, p)
+        hi = wrapping_mul(hi ^ (b + (i & 255)), p)
+        if register_srcmap && b == 10 {
+            srcmap_add_line_start(i + 1)
+        }
+        i = i + 1
+    }
+    (true, SmdcHash128 { lo: lo, hi: hi })
+}
+
+pub fn smdc_fe_index_key(
+    cache_dir: string,
+    main_path: string,
+    target_arch: i64,
+    target_os: i64
+) -> SmdcHash128 with IO, Mut, Panic, Div {
+    var h = smdc_hash_init()
+    smdc_hash_i64(&! h, SMDC_VERSION)
+    smdc_hash_i64(&! h, SMDC_MODE_CLEAN_FRONTEND)
+    smdc_hash_string(&! h, main_path)
+    smdc_hash_string(&! h, cache_dir)
+    smdc_hash_string(&! h, read_env("SOUNIO_STDLIB_PATH"))
+    smdc_hash_string(&! h, read_env("SOUNIO_IMPORT_HYGIENE"))
+    smdc_hash_string(&! h, read_env("SOUNIO_MADAROS_DEP_MERGE"))
+    smdc_hash_string(&! h, read_env("SOUNIO_ENABLE_COMPACT_IMPORTED_IR"))
+    smdc_hash_string(&! h, read_env("SOUNIO_STRICT_FIELD"))
+    smdc_hash_i64(&! h, target_arch)
+    smdc_hash_i64(&! h, target_os)
+    h
+}
+
+pub fn smdc_srcmap_rollback(saved_n: i64, saved_pu: i64, saved_lu: i64, saved_stdlen: i64) with Mut {
+    SRCMAP_N = saved_n
+    SRCMAP_PATH_USED = saved_pu
+    SRCMAP_LS_USED = saved_lu
+    SRCMAP_CURRENT = 0
+    SRCMAP_PENDING = 0
+    SRCMAP_LEXED = 0
+    SRCMAP_STDROOT_LEN = saved_stdlen
+}
+
+pub fn smdc_note_fe_mod_key(i: i64, key: SmdcHash128) with Mut {
+    if i >= 0 && i < 256 {
+        SMDC_FE_MOD_LO[i as usize] = key.lo
+        SMDC_FE_MOD_HI[i as usize] = key.hi
+    }
+}
+
+pub fn smdc_record_clean_frontend(
+    cache_dir: string,
+    main_path: string,
+    paths: &[string; 256],
+    loaded: i64,
+    seed_key: SmdcHash128,
+    target_arch: i64,
+    target_os: i64,
+    linux_x86: bool
+) -> bool with IO, Mut, Panic, Div {
+    if loaded < 2 || loaded > 256 { return false }
+    let fe_key = smdc_fe_index_key(cache_dir, main_path, target_arch, target_os)
+    smdc_w_stream_begin(cache_dir, fe_key, SMDC_MODE_CLEAN_FRONTEND, linux_x86)
+    smdc_w_i64(loaded)
+    smdc_w_i64(if SRCMAP_STDROOT_LEN > 0 { 1 } else { 0 })
+    smdc_w_i64(seed_key.lo)
+    smdc_w_i64(seed_key.hi)
+    var i: i64 = 0
+    while i < loaded {
+        let p = (*paths)[i as usize]
+        let sh = smdc_hash_file_text_and_srcmap(p, false)
+        if !sh.0 {
+            smdc_stream_abort_close()
+            return false
+        }
+        smdc_w_str(p)
+        smdc_w_i64(sh.1.lo)
+        smdc_w_i64(sh.1.hi)
+        smdc_w_i64(SMDC_FE_MOD_LO[i as usize])
+        smdc_w_i64(SMDC_FE_MOD_HI[i as usize])
+        i = i + 1
+    }
+    smdc_finalize_and_write(cache_dir, fe_key, SMDC_MODE_CLEAN_FRONTEND, linux_x86)
+}
+
+pub fn smdc_try_load_clean_frontend(
+    cache_dir: string,
+    main_path: string,
+    target_arch: i64,
+    target_os: i64
+) -> bool with IO, Mut, Panic, Div {
+    SMDC_FE_LOADED = 0
+    let fe_key = smdc_fe_index_key(cache_dir, main_path, target_arch, target_os)
+    var limit: i64 = 0
+    let hdr = smdc_verify_header_and_load(cache_dir, fe_key, SMDC_MODE_CLEAN_FRONTEND, &! limit)
+    if !hdr.0 { return false }
+    let raw = hdr.1
+    SMDC_ERR = 0
+    var pos: i64 = SMDC_HEADER_BYTES
+    let loaded = smdc_r_i64(raw, &! pos, limit)
+    let has_stdlib = smdc_r_i64(raw, &! pos, limit)
+    let seed_lo = smdc_r_i64(raw, &! pos, limit)
+    let seed_hi = smdc_r_i64(raw, &! pos, limit)
+    if SMDC_ERR != 0 || loaded < 2 || loaded > 256 {
+        return false
+    }
+    if !smdc_cache_entry_exists_mode(cache_dir, SmdcHash128 { lo: seed_lo, hi: seed_hi }, SMDC_MODE_SEED_ACC) {
+        return false
+    }
+    let saved_n = SRCMAP_N
+    let saved_pu = SRCMAP_PATH_USED
+    let saved_lu = SRCMAP_LS_USED
+    let saved_stdlen = SRCMAP_STDROOT_LEN
+    var i: i64 = 0
+    while i < loaded {
+        let p = smdc_r_str(raw, &! pos, limit)
+        let exp_lo = smdc_r_i64(raw, &! pos, limit)
+        let exp_hi = smdc_r_i64(raw, &! pos, limit)
+        let mk_lo = smdc_r_i64(raw, &! pos, limit)
+        let mk_hi = smdc_r_i64(raw, &! pos, limit)
+        if SMDC_ERR != 0 || str_len(p) <= 0 {
+            smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
+            return false
+        }
+        if i >= 1 && !smdc_cache_entry_exists(cache_dir, SmdcHash128 { lo: mk_lo, hi: mk_hi }) {
+            smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
+            return false
+        }
+        let sh = smdc_hash_file_text_and_srcmap(p, true)
+        if !sh.0 || sh.1.lo != exp_lo || sh.1.hi != exp_hi {
+            smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
+            return false
+        }
+        SMDC_FE_PATHS[i as usize] = p
+        SMDC_FE_MOD_LO[i as usize] = mk_lo
+        SMDC_FE_MOD_HI[i as usize] = mk_hi
+        i = i + 1
+    }
+    if SMDC_ERR != 0 || pos != limit {
+        smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
+        return false
+    }
+    if has_stdlib == 1 {
+        let std_root = read_env("SOUNIO_STDLIB_PATH")
+        if str_len(std_root) > 0 {
+            srcmap_note_stdlib_root(std_root)
+        }
+    }
+    SMDC_FE_LOADED = loaded
+    SMDC_FE_SEED_LO = seed_lo
+    SMDC_FE_SEED_HI = seed_hi
+    SMDC_FE_HAS_STDLIB = has_stdlib
+    true
+}
+
+pub fn smdc_fe_loaded_count() -> i64 { SMDC_FE_LOADED }
+pub fn smdc_fe_seed_key() -> SmdcHash128 { SmdcHash128 { lo: SMDC_FE_SEED_LO, hi: SMDC_FE_SEED_HI } }
+pub fn smdc_fe_mod_key(i: i64) -> SmdcHash128 { SmdcHash128 { lo: SMDC_FE_MOD_LO[i as usize], hi: SMDC_FE_MOD_HI[i as usize] } }
+pub fn smdc_fe_path(i: i64) -> string { SMDC_FE_PATHS[i as usize] }
