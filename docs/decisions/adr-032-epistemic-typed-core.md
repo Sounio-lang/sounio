@@ -151,7 +151,7 @@ This is already the semantics of `formal/SCCore.lean`:
 
 Madaros's plain-`f64` path, which emits a variance shadow with constant `Va = Vb = 0` and no terms, contradicts it, and is to be fixed. The shadow is either emitted with its terms, or not emitted because the source sets are proved empty.
 
-### A1.3 A proved zero coefficient releases E230; a numeric zero never does
+### A1.3 A proved zero coefficient releases the Knightian precise-requirement refusal (E314); a numeric zero never does
 
 A Knightian term whose coefficient is a proved `Zd` or `Zc` stays in the type as a trace but does not block a precision requirement.
 
