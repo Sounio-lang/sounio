@@ -18,9 +18,11 @@ for mod in \
   stdlib/biomaterials/hydrolytic_degradation.sio \
   stdlib/biomaterials/scaffold_mechanics.sio \
   stdlib/biomaterials/epistemic_safety.sio \
+  stdlib/biomaterials/drug_release_pbpk.sio \
   stdlib/biomaterials/mod.sio \
   tests/stdlib/biomaterials/test_biomaterials_scaffold_e2e.sio \
-  tests/stdlib/biomaterials/refusal_strict_acidosis_witness.sio
+  tests/stdlib/biomaterials/refusal_strict_acidosis_witness.sio \
+  tests/stdlib/biomaterials/refusal_strict_late_dump_witness.sio
 do
   echo "[bio-gate] >>> check $mod"
   "$SOUC_BIN" check "$mod" >"$TMP_DIR/check.log" 2>&1 || { cat "$TMP_DIR/check.log" >&2; exit 1; }
@@ -49,6 +51,18 @@ if [[ $rc_ref -eq 0 ]]; then
   exit 1
 fi
 echo "[bio-gate] <<< refusal_strict_acidosis_witness exited $rc_ref (expected != 0) PASS"
+
+echo "[bio-gate] >>> negative strict refusal witness (refusal_strict_late_dump_witness.sio)"
+set +e
+"$SOUC_BIN" run "tests/stdlib/biomaterials/refusal_strict_late_dump_witness.sio" >"$TMP_DIR/refusal_late.out" 2>&1
+rc_late=$?
+set -e
+if [[ $rc_late -eq 0 ]]; then
+  cat "$TMP_DIR/refusal_late.out" >&2
+  echo "[bio-gate] FAIL: refusal_strict_late_dump_witness exited 0!" >&2
+  exit 1
+fi
+echo "[bio-gate] <<< refusal_strict_late_dump_witness exited $rc_late (expected != 0) PASS"
 
 TWIN_BIN=""
 if command -v g++ >/dev/null 2>&1; then

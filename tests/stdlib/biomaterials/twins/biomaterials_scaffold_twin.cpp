@@ -213,6 +213,154 @@ EpistemicOut evaluate_epistemic(const ScaffoldSpec& sp, double t_end, std::int64
     return {nom, ph_low95, e_low95, verdict};
 }
 
+struct DrugSpec {
+    ScaffoldSpec sc;
+    double dose;
+    double f_burst;
+    double k_burst;
+    double d_drug0;
+    double k_erode_max;
+    double v_local;
+    double v_plasma;
+    double k_abs;
+    double cl_sys;
+    double mec_local;
+    double mtc_local;
+    double mtc_plasma;
+    double t_early;
+    double t_eff_s;
+    double t_eff_e;
+};
+
+struct DrugSummary {
+    double early_max;
+    double late_max;
+    double plasma_max;
+    double win_min;
+    double mass_rel;
+};
+
+DrugSummary simulate_drug(const DrugSpec& sp, double t_end, std::int64_t n_steps) {
+    const double m_unit = sp.sc.poly.unit_mass;
+    const double m0 = (1.0 - sp.sc.p0) * sp.sc.poly.density;
+    const double ctot0 = m0 / m_unit;
+    const double dp0 = (sp.sc.mn0 * 1000.0) / m_unit;
+    const double ce0 = ctot0 * (1.0 - 1.0 / dp0);
+    const double dt = t_end / static_cast<double>(n_steps);
+
+    auto rhs = [&](const std::array<double, 9>& st) -> std::array<double, 9> {
+        double ce_c = std::min(std::max(0.0, st[0]), ce0);
+        double cs_c = std::max(0.0, st[1]);
+        double cm_c = std::max(0.0, st[2]);
+        double p = std::clamp(1.0 - (1.0 - sp.sc.p0) * (cs_c / ctot0), sp.sc.p0, 0.9999);
+        double ca = cm_c / std::max(p, 1.0e-4);
+        double r_sciss = ce_c * (sp.sc.poly.k1 + sp.sc.poly.k2 * std::sqrt(ca));
+        double s = std::max(0.0, 1.0 - ce_c / ce0);
+        double r_oligo = 2.8 * (std::pow(s, 1.15) + 0.02) * (cs_c / ctot0) * r_sciss;
+        double d_eff_p = sp.sc.poly.d_eff0 * std::pow(p / sp.sc.p0, 1.5);
+        double r_cl_p = ((std::numbers::pi * std::numbers::pi) * d_eff_p / (4.0 * sp.sc.l_char * sp.sc.l_char)) * cm_c;
+
+        double mn_t = (sp.sc.mn0 * (cs_c / ctot0)) / (1.0 + dp0 * s);
+        double arg = std::clamp((mn_t - 1.35 * sp.sc.poly.mn_crit) / (0.20 * sp.sc.poly.mn_crit), -60.0, 60.0);
+        double s_erode = 1.0 / (1.0 + std::exp(arg));
+
+        double ms = std::max(0.0, st[4]), mm = std::max(0.0, st[5]), ml = std::max(0.0, st[6]), mp = std::max(0.0, st[7]);
+        double r_burst = sp.k_burst * ms;
+        double r_diff = (sp.d_drug0 * std::pow(p / sp.sc.p0, 1.5) / (sp.sc.l_char * sp.sc.l_char)) * mm;
+        double r_erode = (sp.k_erode_max * s_erode + 2.0 * (r_oligo / ctot0)) * mm;
+        double r_abs = sp.k_abs * ml;
+        double r_cl_s = (sp.cl_sys / sp.v_plasma) * mp;
+        return {-r_sciss, -r_oligo, r_oligo - r_cl_p, r_cl_p, -r_burst, -(r_diff + r_erode), (r_burst + r_diff + r_erode - r_abs), (r_abs - r_cl_s), r_cl_s};
+    };
+
+    std::array<double, 9> st{ce0, ctot0, 0.0, 0.0, sp.f_burst * sp.dose, (1.0 - sp.f_burst) * sp.dose, 0.0, 0.0, 0.0};
+    double c_early = 0.0, c_late = 0.0, c_pla = 0.0, c_win = 1.0e18, max_err = 0.0;
+    bool win_seen = false;
+    for (std::int64_t step = 0; step <= n_steps; ++step) {
+        double t = static_cast<double>(step) * dt;
+        double cl = st[6] / sp.v_local;
+        double cp = st[7] / sp.v_plasma;
+        if (t <= sp.t_early + 1.0e-12) c_early = std::max(c_early, cl);
+        else c_late = std::max(c_late, cl);
+        c_pla = std::max(c_pla, cp);
+        if (t >= sp.t_eff_s - 1.0e-12 && t <= sp.t_eff_e + 1.0e-12) {
+            c_win = win_seen ? std::min(c_win, cl) : cl;
+            win_seen = true;
+        }
+        double d_tot = st[4] + st[5] + st[6] + st[7] + st[8];
+        max_err = std::max(max_err, std::abs(d_tot - sp.dose) / sp.dose);
+        if (step == n_steps) break;
+        auto k1 = rhs(st);
+        std::array<double, 9> s2{}, s3{}, s4{};
+        for (int i = 0; i < 9; ++i) s2[i] = st[i] + 0.5 * dt * k1[i];
+        auto k2 = rhs(s2);
+        for (int i = 0; i < 9; ++i) s3[i] = st[i] + 0.5 * dt * k2[i];
+        auto k3 = rhs(s3);
+        for (int i = 0; i < 9; ++i) s4[i] = st[i] + dt * k3[i];
+        auto k4 = rhs(s4);
+        const double w = dt / 6.0;
+        for (int i = 0; i < 9; ++i) st[i] += w * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+    }
+    return {c_early, c_late, c_pla, win_seen ? c_win : 0.0, max_err};
+}
+
+struct DrugOut {
+    DrugSummary nom;
+    double early_u95;
+    double late_u95;
+    double plasma_u95;
+    double win_l95;
+    int verdict;
+};
+
+DrugOut evaluate_drug(const DrugSpec& sp, double t_end, std::int64_t n_steps, std::array<double, 4> sigmas) {
+    auto nom = simulate_drug(sp, t_end, n_steps);
+    std::array<double, 4> je{}, jl{}, jp{}, jw{};
+    auto get_p = [&](int idx) {
+        if (idx == 0) return sp.dose;
+        if (idx == 1) return sp.sc.poly.k2;
+        if (idx == 2) return sp.sc.l_char;
+        return sp.cl_sys;
+    };
+    auto pert = [&](int idx, double d) {
+        DrugSpec out = sp;
+        if (idx == 0) out.dose += d;
+        else if (idx == 1) out.sc.poly.k2 += d;
+        else if (idx == 2) out.sc.l_char += d;
+        else out.cl_sys += d;
+        return out;
+    };
+    for (int i = 0; i < 4; ++i) {
+        double th = get_p(i);
+        double h = std::max(1.0e-4 * std::abs(th), 1.0e-7);
+        auto rp = simulate_drug(pert(i, h), t_end, n_steps);
+        auto rm = simulate_drug(pert(i, -h), t_end, n_steps);
+        je[i] = (rp.early_max - rm.early_max) / (2.0 * h);
+        jl[i] = (rp.late_max - rm.late_max) / (2.0 * h);
+        jp[i] = (rp.plasma_max - rm.plasma_max) / (2.0 * h);
+        jw[i] = (rp.win_min - rm.win_min) / (2.0 * h);
+    }
+    double ve = 0.0, vl = 0.0, vp = 0.0, vw = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        double v = sigmas[i] * sigmas[i];
+        ve += je[i] * je[i] * v;
+        vl += jl[i] * jl[i] * v;
+        vp += jp[i] * jp[i] * v;
+        vw += jw[i] * jw[i] * v;
+    }
+    constexpr double z95 = 1.6448536269514722;
+    double eu = nom.early_max + z95 * std::sqrt(ve);
+    double lu = nom.late_max + z95 * std::sqrt(vl);
+    double pu = nom.plasma_max + z95 * std::sqrt(vp);
+    double wl = nom.win_min - z95 * std::sqrt(vw);
+    int verdict = 0;
+    if (nom.mass_rel > 1.0e-12) verdict = 5;
+    else if (eu > sp.mtc_local) verdict = 1;
+    else if (lu > sp.mtc_local || pu > sp.mtc_plasma) verdict = 2;
+    else if (wl < sp.mec_local) verdict = 3;
+    return {nom, eu, lu, pu, wl, verdict};
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -223,7 +371,7 @@ int main(int argc, char** argv) {
     std::map<std::string, double> sio;
     std::string line;
     while (std::getline(in, line)) {
-        if (line.rfind("BIO_", 0) == 0 && line.rfind("BIO_CASE=", 0) != 0) {
+        if ((line.rfind("BIO_", 0) == 0 && line.rfind("BIO_CASE=", 0) != 0) || line.rfind("DRUG_", 0) == 0) {
             auto eq = line.find('=');
             if (eq != std::string::npos) sio[line.substr(0, eq)] = std::stod(line.substr(eq + 1));
         }
@@ -286,6 +434,58 @@ int main(int argc, char** argv) {
                   << " Mn_end=" << std::fixed << std::setprecision(4) << out.nom.mn_end
                   << " pH_min=" << out.nom.ph_min << " (low95=" << out.ph_low95 << ")"
                   << " E_min=" << out.nom.e_min << " (low95=" << out.e_low95 << ")"
+                  << " verdict=" << out.verdict << "\n";
+    }
+
+    struct DrugCfg {
+        std::string tag;
+        DrugSpec spec;
+        std::array<double, 4> sigmas;
+        int expected_verdict;
+    };
+
+    std::array<DrugCfg, 4> dcases{{
+        {"SAFE",  {{preset(PolymerKind::PLGA_75_25), 70.0, 120.0, 0.70, 0.25, 30.0, 160.0, 10.0}, 28.0, 0.10, 2.0, 0.0025, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0}, {1.2, 3.6e-4, 0.012, 0.8}, 0},
+        {"BURST", {{preset(PolymerKind::PLGA_75_25), 70.0, 120.0, 0.70, 0.25, 30.0, 160.0, 10.0}, 28.0, 0.45, 3.0, 0.0025, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0}, {1.2, 3.6e-4, 0.012, 0.8}, 1},
+        {"LATE",  {{preset(PolymerKind::PLGA_75_25), 90.0, 155.0, 0.70, 0.50, 30.0, 160.0, 10.0}, 50.0, 0.05, 2.0, 0.0010, 0.85, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0}, {2.5, 3.6e-4, 0.025, 0.8}, 2},
+        {"SUB",   {{preset(PolymerKind::PLLA),       120.0,210.0, 0.70, 0.25, 35.0, 180.0, 50.0}, 6.0,  0.08, 2.0, 0.0010, 0.05, 0.05, 3.0, 0.8, 12.0, 4.0, 65.0, 0.50, 3.0, 1.0, 28.0}, {0.3, 2.2e-5, 0.012, 0.8}, 3},
+    }};
+
+    for (const auto& dc : dcases) {
+        auto out = evaluate_drug(dc.spec, 60.0, 480, dc.sigmas);
+        if (out.verdict != dc.expected_verdict) {
+            std::cerr << "DRUG VERDICT MISMATCH " << dc.tag << " cpp=" << out.verdict << " exp=" << dc.expected_verdict << "\n";
+            return 7;
+        }
+        if (out.nom.mass_rel > 1.0e-12 || sio["DRUG_" + dc.tag + "_MASS_REL"] > 1.0e-12) {
+            std::cerr << "DRUG MASS BALANCE FAIL " << dc.tag << "\n";
+            return 8;
+        }
+        if (static_cast<int>(std::llround(sio["DRUG_" + dc.tag + "_VERDICT"])) != out.verdict) {
+            std::cerr << "DRUG SIO VERDICT MISMATCH " << dc.tag << "\n";
+            return 9;
+        }
+        std::array<std::pair<std::string, double>, 8> dmetrics{{
+            {"EARLY", out.nom.early_max}, {"EARLY_U95", out.early_u95},
+            {"LATE", out.nom.late_max}, {"LATE_U95", out.late_u95},
+            {"PLASMA", out.nom.plasma_max}, {"PLASMA_U95", out.plasma_u95},
+            {"WIN_MIN", out.nom.win_min}, {"WIN_L95", out.win_l95},
+        }};
+        for (const auto& [mk, cv] : dmetrics) {
+            std::string fk = "DRUG_" + dc.tag + "_" + mk;
+            double sv = sio.at(fk);
+            double rel = std::abs(cv - sv) / std::max(1.0e-12, std::abs(cv));
+            max_rel = std::max(max_rel, rel);
+            if (rel >= 1.0e-12) {
+                std::cerr << "MISMATCH " << fk << " cpp=" << std::setprecision(17) << cv << " sio=" << sv << " rel=" << rel << "\n";
+                return 10;
+            }
+        }
+        std::cout << "CPP_DRUG " << dc.tag
+                  << " early_u95=" << std::fixed << std::setprecision(4) << out.early_u95
+                  << " late_u95=" << out.late_u95
+                  << " plasma_u95=" << out.plasma_u95
+                  << " win_l95=" << out.win_l95
                   << " verdict=" << out.verdict << "\n";
     }
 
