@@ -3,6 +3,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$ROOT_DIR/scripts/lib/gate_assert.sh"
+gate_name "share_preflight_frontend_gate"
 MADAROS="${SOUNIO_SHARE_PREFLIGHT_MADAROS:-${MADAROS_RAW_BIN:-$ROOT_DIR/bin/madaros}}"
 WORK="$(mktemp -d /tmp/sounio-share-preflight.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
@@ -38,6 +40,8 @@ run_compile() {
 valid_line="$(run_compile valid "$ROOT_DIR/tests/multimodule/visibility_enum_pub_main.sio")"
 valid_log="$(cut -f3 <<<"$valid_line")"
 valid_rc="$(cut -f2 <<<"$valid_line")"
+require_nonempty "$valid_log" "valid compile log path"
+require_nonempty "$valid_rc" "valid compile rc"
 [[ "$valid_rc" == 0 ]] || { cat "$valid_log" >&2; fail "valid multi-module compile returned rc=$valid_rc"; }
 grep -Fq 'share-preflight: parsed_modules=' "$valid_log" || { cat "$valid_log" >&2; fail "valid compile omitted parse receipt"; }
 grep -Fq 'share-preflight: typecheck_count=1' "$valid_log" || { cat "$valid_log" >&2; fail "valid compile omitted typecheck receipt"; }
@@ -45,6 +49,8 @@ grep -Fq 'share-preflight: typecheck_count=1' "$valid_log" || { cat "$valid_log"
 invalid_line="$(run_compile private "$ROOT_DIR/tests/multimodule/visibility_fn_private_main.sio")"
 invalid_log="$(cut -f3 <<<"$invalid_line")"
 invalid_rc="$(cut -f2 <<<"$invalid_line")"
+require_nonempty "$invalid_log" "invalid compile log path"
+require_nonempty "$invalid_rc" "invalid compile rc"
 [[ "$invalid_rc" == 1 ]] || { cat "$invalid_log" >&2; fail "visibility refusal returned rc=$invalid_rc"; }
 grep -Fq 'note: preflight covers module-closure parsing' "$invalid_log" || {
   cat "$invalid_log" >&2
