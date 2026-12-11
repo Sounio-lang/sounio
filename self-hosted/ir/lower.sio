@@ -11177,6 +11177,177 @@ fn ifc_find(key: i64) -> i64 with Mut {
     0 - 1
 }
 
+// ─── ADR-032 decision 22, spec 2: which functions can carry a source ─────────
+//
+// A source (aleatory or Knightian) enters a function only through a call that
+// builds or returns an uncertain value, a parameter or local of a non-scalar
+// type, a name that is not a local of this function (a global), or a field,
+// index, struct, closure, match or iteration the walk below does not model.
+// us_fn_may_source answers false only for a body made of scalar parameters and
+// locals, literals, operators, casts to scalars, control flow and the print
+// builtins. In such a body every variance is the constant zero, so the variance
+// shadow is dead code, and a tangent clone (which feeds a unit tangent into a
+// scalar parameter) is never taken to be unsourced: the caller sets the flag to
+// 0 for a clone.
+//
+// The decision is static and flow-insensitive on purpose: a `var` assigned late
+// in a loop body reaches the top of the next iteration, so a flag set while
+// lowering (rather than before) would be wrong on the back edge.
+var US_FN_UNSOURCED: i64 = 0
+var US_DECL: [i64; 64] = [0; 64]
+var US_DECL_N: i64 = 0
+
+fn us_name_is_print_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc {
+    ir_name_eq_lit(n, "print") || ir_name_eq_lit(n, "println") || ir_name_eq_lit(n, "print_int")
+}
+
+fn us_type_is_plain_scalar(te: &TypeExpr) -> bool with Mut, Panic, Div, Alloc {
+    if (*te).kind != TypeExprKind::TypeNamed { return false }
+    match (*te).type_args {
+        Some(_) => { return false }
+        None => {}
+    }
+    if (*te).path.seg_count != 1 { return false }
+    if lower_type_expr_is_f64(te) { return true }
+    if lower_type_expr_is_integer(te) { return true }
+    let n = ir_path_first_name((*te).path)
+    ir_name_eq_lit(n, "bool") || ir_name_eq_lit(n, "char")
+}
+
+fn us_is_declared(n: Name) -> bool with Mut, Panic, Div, Alloc {
+    let id = ir_intern_name(n)
+    var i: i64 = 0
+    while i < US_DECL_N {
+        if US_DECL[i as usize] == id { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn us_opt_expr_may_source(opt: &Option<Box<Expr> >, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    match *opt {
+        Some(x) => us_expr_may_source(&(*x), depth),
+        None => false,
+    }
+}
+
+fn us_opt_block_may_source(opt: &Option<Box<Block> >, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    match *opt {
+        Some(b) => us_block_may_source(&(*b), depth),
+        None => false,
+    }
+}
+
+fn us_expr_may_source(e: &Expr, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    if depth > 48 { return true }
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprFloatLit || k == ExprKind::ExprBoolTrue
+        || k == ExprKind::ExprBoolFalse || k == ExprKind::ExprStringLit || k == ExprKind::ExprCharLit
+        || k == ExprKind::ExprBreak || k == ExprKind::ExprContinue {
+        return false
+    }
+    if k == ExprKind::ExprIdent {
+        return !us_is_declared((*e).name)
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(c) => {
+                if (*c).kind != ExprKind::ExprIdent { return true }
+                if !us_name_is_print_builtin((*c).name) { return true }
+            }
+            None => { return true }
+        }
+        var ac = &(*e).args
+        while true {
+            match *ac {
+                Some(al) => {
+                    if us_expr_may_source(&(*al).head, depth + 1) { return true }
+                    ac = &(*al).tail
+                }
+                None => break
+            }
+        }
+        return false
+    }
+    if k == ExprKind::ExprCast {
+        match (*e).cast_type {
+            Some(ct) => { if !us_type_is_plain_scalar(&(*ct)) { return true } }
+            None => { return true }
+        }
+        return us_opt_expr_may_source(&(*e).left, depth + 1)
+    }
+    if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprReturn {
+        if us_opt_expr_may_source(&(*e).left, depth + 1) { return true }
+        return us_opt_expr_may_source(&(*e).right, depth + 1)
+    }
+    if k == ExprKind::ExprIf || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop || k == ExprKind::ExprBlock {
+        // A marked block (`async`, `unsafe`, ...) is not plain control flow.
+        if k == ExprKind::ExprBlock && (*e).name.len > 0 { return true }
+        if us_opt_expr_may_source(&(*e).left, depth + 1) { return true }
+        if us_opt_expr_may_source(&(*e).right, depth + 1) { return true }
+        if us_opt_expr_may_source(&(*e).else_expr, depth + 1) { return true }
+        return us_opt_block_may_source(&(*e).block, depth + 1)
+    }
+    true
+}
+
+fn us_block_may_source(block: &Block, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    let mark = US_DECL_N
+    var cur = &(*block).stmts
+    while true {
+        match *cur {
+            Some(node) => {
+                let stmt = &(*node).head
+                if (*stmt).kind == StmtKind::StmtLet || (*stmt).kind == StmtKind::StmtVar {
+                    match (*stmt).ty {
+                        Some(t) => { if !us_type_is_plain_scalar(&(*t)) { US_DECL_N = mark; return true } }
+                        None => {}
+                    }
+                    if us_opt_expr_may_source(&(*stmt).expr, depth + 1) { US_DECL_N = mark; return true }
+                    if US_DECL_N >= 64 { US_DECL_N = mark; return true }
+                    US_DECL[US_DECL_N as usize] = ir_intern_name((*stmt).name)
+                    US_DECL_N = US_DECL_N + 1
+                } else {
+                    if us_opt_expr_may_source(&(*stmt).expr, depth + 1) { US_DECL_N = mark; return true }
+                    match (*stmt).target {
+                        Some(t) => {
+                            if (*t).kind != ExprKind::ExprIdent { US_DECL_N = mark; return true }
+                            if us_expr_may_source(&(*t), depth + 1) { US_DECL_N = mark; return true }
+                        }
+                        None => {}
+                    }
+                }
+                cur = &(*node).tail
+            }
+            _ => break,
+        }
+    }
+    US_DECL_N = mark
+    false
+}
+
+fn us_fn_may_source(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc {
+    if (*fd).is_extern || (*fd).is_kernel { return true }
+    US_DECL_N = 0
+    var pc = &(*fd).params
+    while true {
+        match *pc {
+            Some(pl) => {
+                if (*pl).head.is_self { return true }
+                if !us_type_is_plain_scalar(&(*pl).head.ty) { return true }
+                if US_DECL_N >= 64 { return true }
+                US_DECL[US_DECL_N as usize] = ir_intern_name((*pl).head.name)
+                US_DECL_N = US_DECL_N + 1
+                pc = &(*pl).tail
+            }
+            None => break
+        }
+    }
+    let r = us_block_may_source(&(*fd).body, 0)
+    US_DECL_N = 0
+    r
+}
+
 fn lowerer_lower_fn_item_mut(
     lo: &! Lowerer,
     name: Name,
@@ -11361,6 +11532,9 @@ fn lowerer_lower_fn_item_mut(
         // The hyper-dual clone carries the Hessian rows of its body.
         if TG_ACTIVE_ORD == 2 { (*lo).so_enabled = true }
     }
+    // ADR-032 decision 22, spec 2. A tangent clone lowers the body with a unit
+    // tangent in each parameter, so its parameters carry a source by construction.
+    US_FN_UNSOURCED = if TG_CLONE_FN == fn_id || us_fn_may_source(fd) { 0 } else { 1 }
     // #3546 tracks measured values stored in arrays and refuses the first lossy
     // container operation. That protects an answer someone can ask for, so it
     // runs only in a body that asks an uncertainty query or is a tangent clone.
@@ -31975,6 +32149,12 @@ impl Lowerer {
     }
 
     fn lower_expr_variance_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // ADR-032 decision 22 (spec 2): a function in which no expression can carry
+        // a source (us_fn_may_source, decided from the AST before lowering) has
+        // variance zero everywhere. No shadow is emitted for it.
+        if US_FN_UNSOURCED != 0 {
+            return (self.fo_clear_expr_sens().so_clear_expr_hess(), -1)
+        }
         if (*e).kind == ExprKind::ExprCall {
             return self.lower_call_expr_variance_ref(e)
         }
