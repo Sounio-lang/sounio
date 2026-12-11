@@ -1,6 +1,6 @@
 /-
   SCCore.lean — ADR-032 step 1: the Lean fragment of Sounio Core (SC), with
-  Amendment A1 (declared Knightian identity, release of E230 by proved
+  Amendment A1 (declared Knightian identity, release of the Knightian precise-requirement refusal (E314 in Madaros) by proved
   cancellation).
 
   Scope of this fragment (docs/compiler/SC_GRAMMAR_AND_TYPING.md §5):
@@ -85,7 +85,7 @@ inductive Src where
   deriving DecidableEq, Repr
 
 /-- A1.4 "Release applies only to quantity names, bindings, and I/O ObsKeys":
-    a proved zero coefficient on such a source releases E230. `author` keys and
+    a proved zero coefficient on such a source releases the precise-requirement refusal (E314 in Madaros). `author` keys and
     fresh residues never release. -/
 def Src.releasing : Src → Bool
   | .quantity _ => true

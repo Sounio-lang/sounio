@@ -136,7 +136,7 @@ This static/dynamic correspondence is what makes the refusals sound.
 
 Without declared identity the checker could not model cancellation: `k - k` has type `Known{k}` and is refused. Amendment A1 changes this; see §5.1. The checker is still **sound, not complete**: it may refuse a value whose sources cancel at run time, and it never accepts a value that carries a Knightian term that is not provably zero. An aleatory value passes `require`, because a GUM uncertainty is a precise bound. It does not pass `requireExact`.
 
-### 5.1 Declared Knightian identity and release of E230 (ADR-032 Amendment A1)
+### 5.1 Declared Knightian identity and release of the Knightian precise-requirement refusal (E314) (ADR-032 Amendment A1)
 
 [ADR-032 Amendment A1](../decisions/adr-032-epistemic-typed-core.md) (A1.3 and A1.4) is modelled in `formal/SCCore.lean`. Status of the Amendment: Proposed. This section states what the Lean model proves; it does not change the compiler.
 
@@ -163,7 +163,7 @@ Without declared identity the checker could not model cancellation: `k - k` has 
 | `w1_quantity_self` | `let x = knight q quantity in require (x - x)` | accepted, evaluates to 0 |
 | `w2_quantity_shared` | `require (knight q quantity - knight q quantity)` (two separate declarations) | accepted, 0 |
 | `w2_io_same` | the same `io` key on both sides | accepted, 0 |
-| `w2_io_distinct` | `io d 1` against `io d 2` | refused (E230), `imprecise` at run time |
+| `w2_io_distinct` | `io d 1` against `io d 2` | refused (E314), `imprecise` at run time |
 | `w2_author_same` | the same `author 7` on both sides | refused, `imprecise` |
 | `w3_distinct_names` | `q - r` | refused, `imprecise` |
 | `zd_scale_zero` | `require (scale 0 (knight q quantity))` | accepted, 0 |
