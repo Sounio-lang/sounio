@@ -22332,21 +22332,38 @@ fn smnc_mix_name(h1_in: i64, h2_in: i64, nm: &Name) -> (i64, i64) with Panic {
     (h1, h2)
 }
 
-fn smnc_compute_self_fp() -> (bool, i64, i64) with IO, Mut, Panic, Div {
+struct SmncSelfFpResult {
+    ok: bool,
+    lo: i64,
+    hi: i64,
+}
+
+struct SmncLoadMetaResult {
+    ok: bool,
+    fd: i64,
+    code_off: i64,
+    ro_off: i64,
+    rel_off: i64,
+    tags_off: i64,
+    code_qh: i64,
+    ro_qh: i64,
+}
+
+fn smnc_compute_self_fp() -> SmncSelfFpResult with IO, Mut, Panic, Div {
     if SMNC_SELF_FP_READY == 1 {
-        return (SMNC_SELF_FP_OK == 1, SMNC_SELF_FP_LO, SMNC_SELF_FP_HI)
+        return SmncSelfFpResult { ok: SMNC_SELF_FP_OK == 1, lo: SMNC_SELF_FP_LO, hi: SMNC_SELF_FP_HI }
     }
     SMNC_SELF_FP_READY = 1
     let fd = syscall6(2, "/proc/self/exe", 0, 0, 0, 0, 0)
     if fd < 0 {
         SMNC_SELF_FP_OK = 0
-        return (false, 0, 0)
+        return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
     }
     let exe_len = syscall6(8, fd, 0, 2, 0, 0, 0)
     if exe_len < 4096 {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
         SMNC_SELF_FP_OK = 0
-        return (false, 0, 0)
+        return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
     }
     let io_ptr = read_i64(((&! SMNC_IO_BUF as *mut i8) as i64), 0) + 32
     var h1: i64 = wrapping_mul(1469598103934665603 ^ exe_len, 6364136223846793005)
@@ -22358,7 +22375,7 @@ fn smnc_compute_self_fp() -> (bool, i64, i64) with IO, Mut, Panic, Div {
         if !smnc_pread_all_ptr(fd, io_ptr, 4096, off) {
             let _c2 = syscall6(3, fd, 0, 0, 0, 0, 0)
             SMNC_SELF_FP_OK = 0
-            return (false, 0, 0)
+            return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
         }
         let ch = smnc_hash_words_ptr(io_ptr, 4096)
         h1 = wrapping_mul(h1 ^ ch, 6364136223846793005)
@@ -22369,7 +22386,7 @@ fn smnc_compute_self_fp() -> (bool, i64, i64) with IO, Mut, Panic, Div {
     SMNC_SELF_FP_OK = 1
     SMNC_SELF_FP_LO = h1
     SMNC_SELF_FP_HI = h2
-    (true, h1, h2)
+    SmncSelfFpResult { ok: true, lo: h1, hi: h2 }
 }
 
 fn smnc_compute_global_key(nc: &NativeCompiler, target_spec: NativeTargetSpec) -> (i64, i64) with Mut, Panic, Div {
@@ -22975,39 +22992,43 @@ fn smnc_partial_replay_fn(
     true
 }
 
+fn smnc_load_meta_fail() -> SmncLoadMetaResult {
+    SmncLoadMetaResult { ok: false, fd: 0, code_off: 0, ro_off: 0, rel_off: 0, tags_off: 0, code_qh: 0, ro_qh: 0 }
+}
+
 fn smnc_try_open_and_load_meta(
     path: string,
     fp_lo: i64,
     fp_hi: i64,
     gk_lo: i64,
     gk_hi: i64
-) -> (bool, i64, i64, i64, i64, i64, i64, i64) with IO, Mut, Panic, Div {
+) -> SmncLoadMetaResult with IO, Mut, Panic, Div {
     let fd = syscall6(2, path, 0, 0, 0, 0, 0)
-    if fd < 0 { return (false, 0, 0, 0, 0, 0, 0, 0) }
+    if fd < 0 { return smnc_load_meta_fail() }
     let fsz = syscall6(8, fd, 0, 2, 0, 0, 0)
     if fsz < smnc_hdr_bytes() {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     let hdr_ptr = read_i64(((&! SMNC_HDR_WORDS as *mut i64) as i64), 0) + 32
     if !smnc_pread_all_ptr(fd, hdr_ptr, smnc_hdr_bytes(), 0) {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     let want_w0 = smnc_magic_le() | (smnc_version() << 32)
     if SMNC_HDR_WORDS[0] != want_w0 || SMNC_HDR_WORDS[16] != fsz {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     let hqh = smnc_hash_words_ptr(hdr_ptr, 136)
     if SMNC_HDR_WORDS[17] != hqh {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     if SMNC_HDR_WORDS[1] != fp_lo || SMNC_HDR_WORDS[2] != fp_hi
         || SMNC_HDR_WORDS[3] != gk_lo || SMNC_HDR_WORDS[4] != gk_hi {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     let fn_cnt = SMNC_HDR_WORDS[5]
     let c_len = SMNC_HDR_WORDS[6]
@@ -23022,7 +23043,7 @@ fn smnc_try_open_and_load_meta(
         || ds_n < 0 || ds_n > 2048
         || dec_n < 0 || dec_n > 512 {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     let code_off = smnc_hdr_bytes()
     let ro_off = smnc_align8(code_off + c_len)
@@ -23038,7 +23059,7 @@ fn smnc_try_open_and_load_meta(
     let meta_bytes = (fn_bytes * 13) + (ds_bytes * 4) + (dec_bytes * 3) + (slot_bytes * 2)
     if meta_off + meta_bytes != fsz {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
 
     var mo = meta_off
@@ -23096,7 +23117,7 @@ fn smnc_try_open_and_load_meta(
 
     if !ok || mh != SMNC_HDR_WORDS[15] {
         let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
-        return (false, 0, 0, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
     }
     SMNC_LD_FD = fd
     SMNC_LD_FN_COUNT = fn_cnt
@@ -23105,7 +23126,7 @@ fn smnc_try_open_and_load_meta(
     SMNC_LD_REL_TOT = rel_cnt
     SMNC_LD_DS_N = ds_n
     SMNC_LD_DEC_N = dec_n
-    (true, fd, code_off, ro_off, rel_off, tags_off, SMNC_HDR_WORDS[11], SMNC_HDR_WORDS[12])
+    SmncLoadMetaResult { ok: true, fd: fd, code_off: code_off, ro_off: ro_off, rel_off: rel_off, tags_off: tags_off, code_qh: SMNC_HDR_WORDS[11], ro_qh: SMNC_HDR_WORDS[12] }
 }
 
 fn smnc_try_fast_warm_load(
@@ -24120,11 +24141,11 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
 
     if smnc_on {
         let fpr = smnc_compute_self_fp()
-        if !fpr.0 {
+        if !fpr.ok {
             smnc_on = false
         } else {
-            smnc_fp_lo = fpr.1
-            smnc_fp_hi = fpr.2
+            smnc_fp_lo = fpr.lo
+            smnc_fp_hi = fpr.hi
             nc_refresh_bounds_check()
             nc_refresh_rgn_sabotage()
             nc_refresh_wide_mul_sabotage()
@@ -24146,13 +24167,13 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
             }
 
             let lmeta = smnc_try_open_and_load_meta(smnc_path, smnc_fp_lo, smnc_fp_hi, smnc_gk_lo, smnc_gk_hi)
-            if lmeta.0 {
-                smnc_ld_code_off = lmeta.2
-                smnc_ld_ro_off = lmeta.3
-                smnc_ld_rel_off = lmeta.4
-                smnc_ld_tags_off = lmeta.5
-                smnc_ld_code_qh = lmeta.6
-                smnc_ld_ro_qh = lmeta.7
+            if lmeta.ok {
+                smnc_ld_code_off = lmeta.code_off
+                smnc_ld_ro_off = lmeta.ro_off
+                smnc_ld_rel_off = lmeta.rel_off
+                smnc_ld_tags_off = lmeta.tags_off
+                smnc_ld_code_qh = lmeta.code_qh
+                smnc_ld_ro_qh = lmeta.ro_qh
 
                 var all_match = (*module).fn_count == SMNC_LD_FN_COUNT
                 if all_match {
