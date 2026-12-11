@@ -30,11 +30,15 @@ use ir::module_cache::{SmdcHash128, smdc_hash_init, smdc_reset_context, smdc_set
 // process-global because the self-hosted ABI cannot return a 256-Program
 // session by value safely; ACTIVE is the ownership/lifetime bit and is cleared
 // only after the lowering consumer's compile-end barrier.
+struct MFPreflightProgramsBox {
+    programs: [Program; 256],
+}
+
 var MF_PREFLIGHT_SHARED_ACTIVE: i64 = 0
 var MF_PREFLIGHT_SHARED_COUNT: i64 = 0
 var MF_PREFLIGHT_SHARED_VERDICT: i64 = 0
 var MF_PREFLIGHT_SHARED_PATHS: [string; 256] = [""; 256]
-var MF_PREFLIGHT_SHARED_PROGRAMS: Option<Box<[Program; 256]>> = None
+var MF_PREFLIGHT_SHARED_PROGRAMS: Option<Box<MFPreflightProgramsBox>> = None
 var MF_PREFLIGHT_SHARED_SPECIALIZED: Option<Box<ItemList>> = None
 var MF_FE_READY_TO_RECORD: i64 = 0
 var MF_FE_RECORD_SEED_LO: i64 = 0
@@ -42,11 +46,11 @@ var MF_FE_RECORD_SEED_HI: i64 = 0
 var MF_FE_RECORD_LOADED: i64 = 0
 var MF_FE_RECORD_PATHS: [string; 256] = [""; 256]
 
-fn mf_preflight_programs_box() -> Box<[Program; 256]> with Mut, Panic, Div, Alloc {
+fn mf_preflight_programs_box() -> Box<MFPreflightProgramsBox> with Mut, Panic, Div, Alloc {
     match MF_PREFLIGHT_SHARED_PROGRAMS {
         Some(bx) => bx,
         None => {
-            let bx = Box::new([mf_empty_program(); 256])
+            let bx = Box::new(MFPreflightProgramsBox { programs: [mf_empty_program(); 256] })
             MF_PREFLIGHT_SHARED_PROGRAMS = Some(bx)
             bx
         }
@@ -55,12 +59,12 @@ fn mf_preflight_programs_box() -> Box<[Program; 256]> with Mut, Panic, Div, Allo
 
 fn mf_preflight_get_program(idx: i64) -> Program with Mut, Panic, Div, Alloc {
     let bx = mf_preflight_programs_box()
-    (*bx)[idx as usize]
+    (*bx).programs[idx as usize]
 }
 
 fn mf_preflight_set_program(idx: i64, prog: Program) with Mut, Panic, Div, Alloc {
     let bx = mf_preflight_programs_box()
-    (*bx)[idx as usize] = prog
+    (*bx).programs[idx as usize] = prog
 }
 
 // TEST-ONLY: SOUNIO_IR_NAME_POOL_LIMIT=<n> lowers the IR name-id pool's id cap to
@@ -3579,7 +3583,7 @@ pub fn module_frontend_preflight_session_begin() with IO, Mut, Panic, Div {
     MF_PREFLIGHT_SHARED_ACTIVE = 0
     MF_PREFLIGHT_SHARED_COUNT = 0
     MF_PREFLIGHT_SHARED_VERDICT = 0
-    MF_PREFLIGHT_SHARED_PROGRAMS = Some(Box::new([mf_empty_program(); 256]))
+    MF_PREFLIGHT_SHARED_PROGRAMS = Some(Box::new(MFPreflightProgramsBox { programs: [mf_empty_program(); 256] }))
     MF_PREFLIGHT_SHARED_SPECIALIZED = None
     // These flags are durable across check calls. Reset once before the shared
     // load, then retain their evidence through checking and lowering.
@@ -3616,9 +3620,20 @@ pub fn module_frontend_preflight_identity_shared(
     file_paths: [string; 256],
     loaded: i64
 ) -> bool with IO, Mut, Panic, Div, Alloc {
-    let bx = mf_preflight_programs_box()
-    module_frontend_pfi_note_use_targets(&! (*bx), file_paths, loaded)
-    module_frontend_private_fn_identity_ok(&! (*bx), loaded)
+    var programs: [Program; 256] = [mf_empty_program(); 256]
+    var i: i64 = 0
+    while i < loaded && i < 256 {
+        programs[i as usize] = mf_preflight_get_program(i)
+        i = i + 1
+    }
+    module_frontend_pfi_note_use_targets(&! programs, file_paths, loaded)
+    let ok = module_frontend_private_fn_identity_ok(&! programs, loaded)
+    i = 0
+    while i < loaded && i < 256 {
+        mf_preflight_set_program(i, programs[i as usize])
+        i = i + 1
+    }
+    ok
 }
 
 pub fn module_frontend_preflight_check_single_shared(source_path: string) -> i64 with IO, Mut, Panic, Div, Alloc {
@@ -3627,12 +3642,23 @@ pub fn module_frontend_preflight_check_single_shared(source_path: string) -> i64
 }
 
 pub fn module_frontend_preflight_prepare_shared(loaded: i64) -> i64 with IO, Mut, Panic, Div, Alloc {
-    let bx = mf_preflight_programs_box()
-    module_frontend_preflight_prepare_programs(
-        &! (*bx),
+    var programs: [Program; 256] = [mf_empty_program(); 256]
+    var i: i64 = 0
+    while i < loaded && i < 256 {
+        programs[i as usize] = mf_preflight_get_program(i)
+        i = i + 1
+    }
+    let verdict = module_frontend_preflight_prepare_programs(
+        &! programs,
         loaded,
         &! MF_PREFLIGHT_SHARED_SPECIALIZED
     )
+    i = 0
+    while i < loaded && i < 256 {
+        mf_preflight_set_program(i, programs[i as usize])
+        i = i + 1
+    }
+    verdict
 }
 
 pub fn module_frontend_preflight_set_paths(
