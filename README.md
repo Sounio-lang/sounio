@@ -2,166 +2,87 @@
 topic_id: repo.frontdoor.readme
 authority: repo_only
 audience: users
-last_validated: unvalidated
-validated_by: none
+last_validated: 2026-12-12
+validated_by: Demetrios Chiuratto Agourakis
 source_of_truth: docs/governance/topic-registry.v1.json#repo.frontdoor.readme
 -->
 
 <picture>
   <source media="(max-width: 640px)" srcset="docs/assets/github/github-cover-mobile.png">
-  <img src="docs/assets/github/github-cover.png" alt="Sounio — scientific meaning, control through compilation" width="1280">
+  <img src="docs/assets/github/github-cover.png" alt="Sounio — scientific computing with explicit uncertainty, units, and effects" width="1280">
 </picture>
 
 # Sounio
 
-[English](README.md) · [Ελληνικά — ξεκινήστε εδώ](README.el.md)
+[English](README.md) · [Ελληνικά](README.el.md)
 
-**Sounio (formerly Demetrios).** Sounio was previously released as Demetrios, the former name of this language.
+**Sounio** (formerly released as *Demetrios*) is a scientific and systems programming language created by **Demetrios Chiuratto Agourakis** for scientists and engineers who need honest numerics. Its compiler, **Madaros** (`self-hosted/compiler/main.sio`), is written in Sounio and emits native machine code directly without LLVM (the earlier Rust `v0.100.0` compiler and Cranelift JIT are retired).
 
-**Scientific computing with explicit uncertainty, units and effects — powered by a self-hosted compiler.**
+> **Status: research language (pre-1.0).** APIs and semantics may change; not recommended for production use. Current guarantees: [`docs/STATUS.md`](docs/STATUS.md). Open defects and limits: [`docs/compiler/KNOWN_LIMITATIONS.md`](docs/compiler/KNOWN_LIMITATIONS.md).
 
-> **Status: research language (pre-1.0).** APIs may change; not recommended for production use. Open limits: [KNOWN_LIMITATIONS.md](docs/compiler/KNOWN_LIMITATIONS.md).
+## Why Sounio
 
-Sounio is an epistemic systems language created by **Demetrios Chiuratto Agourakis**. Its scientific abstractions and compiler are developed together: measurements carry uncertainty, quantities carry dimensions, and computations declare effects. Explore the language, the compiler and a scientific library spanning eight research domains below.
+Scientific software routinely erases measurement uncertainty, mixes statistical noise with bounded ignorance, drops physical dimensions, or hides correlation when reusing an estimate ([`FOUNDER_INTENT.md`](FOUNDER_INTENT.md)). Sounio keeps those facts in types and refuses operations that would silently fabricate precision.
 
-[Explore the science](#a-scientific-library-across-disciplines) · [Language reference](docs/spec/LANGUAGE_SPECIFICATION.md) · [Explore the compiler](#architecture) · [Start here](#get-started)
+## What Sounio guarantees today
 
-## Science expressed in the program
+Every item below is backed by code, fixtures, and ADRs in [`docs/STATUS.md`](docs/STATUS.md) (pinned against `origin/main` at `faa353fb53626fba3c6ee585a7a82ea5dd52f205`):
 
-A measurement has a value and an uncertainty. A quantity has a dimension. A computation has effects. Sounio makes these distinctions part of the program so that scientific assumptions can be inspected alongside the calculation.
+- **Separate statistical uncertainty and bounded ignorance**: `Knowledge<f64>` tracks aleatory GUM variance (`measure(val, uncertainty: sd)`) separately from bounded Knightian intervals (`knight(name, lo, hi, identity: ...)`). Unannotated runtime `f64` values cannot enter `Knowledge<f64>` arithmetic (`E313`).
+- **Declared source identity and anti-garbling**: Every Knightian source must declare `identity: quantity` (shared by name) or `identity: occurrence(author("label"))` (per observation); omitting `identity:` is refused with `E335`, and invalid `occurrence(...)` keys are refused with `E337`. Reusing correlated aleatory sources in independence-assuming arithmetic is refused with `E230`.
+- **Precision bounds and symbolic proved-zero release**: Live Knightian uncertainty or conflicting bounds on a named source cannot satisfy a precise `Knowledge` bound (`E314`), unless symbolic rational normalization proves every Knightian coefficient is zero through literal `0` scaling (`Zd`) or shared `quantity` cancellation (`Zc`; `author(...)` keys never release).
+- **Mechanized core model**: [`formal/SCCore.lean`](formal/SCCore.lean) proves type soundness and `E230`/`E314` refusal soundness for the Sounio Core fragment without `sorry`, `native_decide`, or custom axioms (kernel axioms `⊆ {propext, Quot.sound}`; full repository axiom count in [`formal/AXIOM_INVENTORY.md`](formal/AXIOM_INVENTORY.md)).
+- **Physical units and declared effects**: Base and derived unit declarations (`unit velocity = m / s`, `f64<m>`) check dimensions across bindings, arithmetic, calls, and transcendental functions (`E001`, `E325`, `E301`). Functions declare side effects (`with IO, Mut, Div, Panic, Epistemic`).
+- **Self-hosting fixed point and native targets**: Madaros compiles itself to a byte-identical fixed point (`gen2 == gen3`) on Linux `x86_64`, emits native binaries for Linux `x86_64`, Linux `aarch64`, macOS `arm64`, and cross-compiled Windows `x86_64` PE32+, and is accompanied by hand-written machine-code bootstrap roots (`bootstrap/roots/`).
 
-Explore the [scientific examples](https://github.com/Sounio-lang/sounio/tree/main/examples), the [standard library](https://github.com/Sounio-lang/sounio/tree/main/stdlib) and the [science hub](https://www.souniolang.org/science). For the language-level guide, read [units and uncertainty in Sounio](https://www.souniolang.org/learn/language/units-and-uncertainty/) — dimensional analysis and GUM uncertainty propagation. Each application should be assessed against executable evidence for the current source revision.
+## Get the toolchain and run a program
 
-## A scientific library across disciplines
-
-Sounio's standard library connects scientific domains with the language's uncertainty, units and effect systems. Explore the implementations and examples directly:
-
-| Domain | What you can explore | Start here |
-|---|---|---|
-| **Ontology & biomedical terminology** | Typed terminology, queries, reasoning, closure, EL+ and temporal models; SNOMED, GO, HPO and LOINC adapters. | [Library](stdlib/ontology/) · [Query example](examples/ontology/query_demo.sio) |
-| **PBPK & pharmacology** | Physiological models with 14/28 compartments, adaptive ODE simulation, tissue partitioning, drug interactions, fitting and uncertainty-aware workflows. | [Library](stdlib/darwin_pbpk/) · [Simulation](examples/darwin_pbpk/simulation_demo.sio) |
-| **Particle physics** | Lorentz, spinor and gauge foundations; parameters, propagators, vertices, amplitudes, decay and cross-section tools. | [Library](stdlib/particle_physics/) · [Uncertainty example](examples/particle_physics/a_mu_gum_split.sio) |
-| **Quantum computing** | Linear qubit interfaces, statevector/VQE, Born-shot uncertainty, QASM tape and CHSH experiments, with C++23 crosschecks. | [Library](stdlib/quantum/) · [H₂ VQE](demos/quantum/h2_vqe_2q.sio) · [Device runner](demos/quantum/tools/device_run.cpp) |
-| **Chemistry & hydrogen** | Kinetics, thermochemistry, equilibrium, combustion, surfaces and catalysis, including independent-oracle sources. | [Library](stdlib/chemistry/) · [Hydrogen uncertainty](examples/chemistry/h2_ignition_uq_demo.sio) |
-| **Scientific numerics & learning** | Linear algebra, ODEs, statistics, automatic differentiation, optimization, Bayesian methods and tensor/neural components. | [Linear algebra](stdlib/linalg/) · [ODEs](stdlib/ode/) · [Autodiff](stdlib/autodiff/) · [Tensors](stdlib/tensor/) |
-| **Biomedical data & imaging** | Genomics, neuroimaging, PET receptor kinetics and terminology-linked research examples. | [Genomics](stdlib/genomics/) · [fMRI](stdlib/fmri/) · [PET examples](examples/neuroreceptor_pet/) |
-| **Algebra & operator exploration** | Hypercomplex structures, EISA and scoped GPU/operator work through Pireus. | [Algebra](stdlib/algebra/) · [EISA](stdlib/eisa/) · [Pireus](tools/pireus/) |
-
-This map describes implemented source areas. Execution evidence belongs to the named example, compiler and target; the library is a research platform with coverage that varies by route. See [tests](tests/), [current CI](https://github.com/Sounio-lang/sounio/actions) and each domain's documentation for reproducible evidence.
-
-## Architecture
-
-The compiler lives in this repository alongside the language. Follow the implementation from parsing and checking through intermediate representations, lowering and emission. Backend support is described by route and by tests of the current implementation.
-
-| Explore | Source |
-|---|---|
-| Compiler implementation | [self-hosted/compiler](https://github.com/Sounio-lang/sounio/tree/main/self-hosted/compiler) |
-| Scientific library | [stdlib](https://github.com/Sounio-lang/sounio/tree/main/stdlib) |
-| Examples and experiments | [examples](https://github.com/Sounio-lang/sounio/tree/main/examples) |
-| Regression evidence | [tests](https://github.com/Sounio-lang/sounio/tree/main/tests) |
-| Architecture | [Compiler documentation](https://github.com/Sounio-lang/sounio/tree/main/docs/compiler) |
-| Language specification | [Language reference and grammar](docs/spec/LANGUAGE_SPECIFICATION.md) |
-
-### Repository map
-
-- `self-hosted/` and `bootstrap/`: compiler and bootstrap paths.
-- `stdlib/`, `tests/`, `examples/` and `demos/`: libraries, regression evidence, examples and guided demonstrations.
-- `docs/` and `artifacts/research/`: technical documentation and research assets.
-- `website/` and `site-next/`: separate website implementations; `ecosystem/` contains distributable templates.
-
-## Get started
-
-The default `bin/souc` route selects Madaros; its committed prebuilt compiler is Linux x86-64. Apple Silicon also has a separate current-source native ARM64 build and real Metal execution route integrated in [#2978](https://github.com/Sounio-lang/sounio/pull/2978); see the [macOS ARM64 guide](docs/compiler/MADAROS_MACOS_ARM64.md) for its setup and limits. A clean checkout still needs the documented native artifact before the launcher can use that route. Inspect the selected artifact before running examples.
+On **Linux `x86_64`**, `./bin/souc` materializes the committed prebuilt (`bin/madaros-linux-x86_64.gz`) automatically so `examples/hello.sio` runs immediately. Run `make build-madaros` (~75 s, ~1 GB RAM) to compile `artifacts/self-hosted/madaros` from current `self-hosted/` source, which `./bin/souc` then selects automatically and which is required for language changes landed after the last prebuilt refresh (such as ADR-032 A1.3/A1.4 `identity:`):
 
 ```sh
 git clone https://github.com/Sounio-lang/sounio.git
 cd sounio
-export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+./bin/souc run examples/hello.sio
+make build-madaros
 ./bin/souc --version
-./bin/souc info
-./bin/souc check examples/hello.sio
+./bin/souc check docs/snippets/front-door/first_program.sio
+./bin/souc run docs/snippets/front-door/first_program.sio
 ```
 
-For setup and route details, read [INSTALL.md](INSTALL.md), [Madaros status](docs/MADAROS_STATUS.md) and the [launcher](bin/souc). Historical setup notes can describe different artifacts; the selected compiler, host and source revision determine the route.
+[`docs/snippets/front-door/first_program.sio`](docs/snippets/front-door/first_program.sio):
 
-## Read the evidence
+```sio
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: variance=0.250000 iv=[10.000000, 10.500000]
 
-Source, distributed binaries, individual test lanes and remote CI are separate evidence. When reporting a result, identify the source revision, selected compiler and test route.
-
-- [Current CI](https://github.com/Sounio-lang/sounio/actions)
-- [Releases](https://github.com/Sounio-lang/sounio/releases)
-- [Open issues](https://github.com/Sounio-lang/sounio/issues)
-
-## Honest Status
-
-| Capability | Current evidence |
-|---|---|
-| Native Apple execution | Native ARM64 build and real Metal execution integrated in [#2978](https://github.com/Sounio-lang/sounio/pull/2978); see the [macOS ARM64 guide](docs/compiler/MADAROS_MACOS_ARM64.md). Linux parity and self-hosting remain separate claims. |
-| Madaros raw payload handling | Inline-array copies through raw mutable payloads are repaired in [#2995](https://github.com/Sounio-lang/sounio/pull/2995) and covered by a dedicated regression; this does not certify every payload shape or target. |
-| Scientific values through calls | Direct and stored returned `Knowledge` values preserve variance in the tested paths integrated by [#2878](https://github.com/Sounio-lang/sounio/pull/2878). |
-| Derived-unit numerical representation | Scientific parameter representation repairs integrated by [#2878](https://github.com/Sounio-lang/sounio/pull/2878). |
-| Quantum circuits and experiments | Born-law, QASM tape and CHSH routes integrated by [#2880](https://github.com/Sounio-lang/sounio/pull/2880), with classical execution evidence. |
-| Borrow and unit binding reconciliation | Integrated in [#2882](https://github.com/Sounio-lang/sounio/pull/2882); route-specific execution evidence remains separate from the merge state. |
-
-GPU/Pireus execution has evidence on scoped Spark routes. The generic GPU CLI path and each other backend require their own status; support is recorded per engine, target and source revision.
-
-This status snapshot was reconciled against `main` at `06f927dbca57` on 22 October 2026. Follow the linked changes and current CI for subsequent source, target and execution evidence.
-
-## Compiler evolution note
-
-The 2026 preprint ([doi:10.22541/au.177067589.93635741/v1](https://doi.org/10.22541/au.177067589.93635741/v1)) describes a Rust-based compiler (v0.100.0) with Cranelift and LLVM backends. That compiler is now retired. The current compiler is **Madaros**, self-hosted in Sounio, emitting native x86-64 ELF without LLVM. Cranelift and the v0.100.0 architecture are not part of the current codebase. Version numbering restarted at v0.1.0 for the self-hosted implementation; the preprint remains a historical design record, not a description of the current system.
-
-## Research and design
-
-The scientific programme connects uncertainty, order and non-associative structure with executable models. Explore [the founder’s intent](FOUNDER_INTENT.md), [the language tour](TOUR.md), [research notes](docs/research/) and [the octonion associator example](examples/octonion_168_associators.sio). Formal proof, numerical verification and empirical validation remain distinct forms of evidence.
-
-## Notion MCP in Warp
-
-Warp agents can read this workspace's Notion pages through Notion's hosted MCP server. The config is per user, not part of the compiler, and it survives a new terminal because it lives outside the repo.
-
-1. Write `~/.warp/.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "notion": {
-      "url": "https://mcp.notion.com/mcp"
-    }
-  }
+fn main() -> i64 with IO, Epistemic {
+    let reading = measure(10.0, uncertainty: 0.5)
+    let bias = knight("offset", 0.0, 0.5, identity: quantity)
+    let total = reading + bias
+    if total.variance != 0.25 { return 1 }
+    if total.iv.0 != 10.0 || total.iv.1 != 10.5 { return 1 }
+    print("variance=")
+    print(total.variance)
+    print(" iv=[")
+    print(total.iv.0)
+    print(", ")
+    print(total.iv.1)
+    println("]")
+    0
 }
 ```
 
-2. Warp detects that file without a restart. The server shows under **Settings → Agents → MCP servers**, labeled detected from Warp.
-3. The first start opens a browser sign-in. After that, credentials stay on the machine and are reused.
-4. Confirm persistence from a new shell: the same file is still there, and a Notion search still returns workspace pages. `oz mcp list` stays empty; that command lists account-shared servers, not this file.
+On **Apple Silicon (`Darwin arm64`)**, build the native `arm64` Mach-O compiler via `scripts/ci/build_madaros_macos_arm64.sh` as documented in [`docs/compiler/MADAROS_MACOS_ARM64.md`](docs/compiler/MADAROS_MACOS_ARM64.md). When invoking `./bin/souc` outside the repository root, set `SOUNIO_STDLIB_PATH` to `/absolute/path/to/sounio/stdlib`.
 
-Checked on 24 October 2026: Warp connected to Notion MCP 1.2.0 over Streamable HTTP. A new shell still read `~/.warp/.mcp.json`, and a second search for `Sounio` still returned workspace pages.
+## Where documentation, specification, and diagnostics live
 
-## Muse Code in Warp
+- **Current guarantees & planned work**: [`docs/STATUS.md`](docs/STATUS.md)
+- **Documentation index & user guides**: [`docs/README.md`](docs/README.md) · [`docs/guide/`](docs/guide/) · [`INSTALL.md`](INSTALL.md)
+- **Language specification & ADRs**: [`docs/spec/LANGUAGE_SPECIFICATION.md`](docs/spec/LANGUAGE_SPECIFICATION.md) · [`docs/compiler/SC_GRAMMAR_AND_TYPING.md`](docs/compiler/SC_GRAMMAR_AND_TYPING.md) · [`docs/decisions/README.md`](docs/decisions/README.md)
+- **Diagnostics catalog**: [`docs/reference/diagnostics.md`](https://github.com/Sounio-lang/sounio/blob/main/docs/reference/diagnostics.md) · [`docs/llm-guide/error-catalog.md`](docs/llm-guide/error-catalog.md) · `print_error_message` in [`self-hosted/check/check.sio`](self-hosted/check/check.sio)
+- **Open compiler limitations**: [`docs/compiler/KNOWN_LIMITATIONS.md`](docs/compiler/KNOWN_LIMITATIONS.md)
+- **LLM context map**: [`llms.txt`](llms.txt)
+- **Founder intent & contribution guide**: [`FOUNDER_INTENT.md`](FOUNDER_INTENT.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md)
 
-Muse Code is Meta's terminal coding agent. A Muse Code subscription is billed only while `muse` is signed in with that Meta account. It is not a model in Warp Agent Mode, and it does not draw on Warp credits. A Model API key created separately is pay-as-you-go and takes priority over the browser session, so do not export `META_API_KEY` if the run should stay on the subscription.
-
-Install and sign in from a normal terminal, not Agent Mode (`⌘I` toggles the mode):
-
-```sh
-curl -fsSL https://dev.meta.ai/install.sh | sh
-muse --version
-muse login
-```
-
-The installer puts `muse` in `~/.local/bin`. `muse login` opens a browser device-code page and stores the credential in `~/.config/muse/auth.json`. Reopen the same prompt with `/login` inside an interactive session. `muse usage` shows the plan tier and the current window. Interactive work is `muse` in the project directory. One headless prompt is `muse exec`. Recent Warp builds detect `muse` as a CLI agent; the plan still lives in the CLI login, not in Warp's model picker.
-
-For a Sounio change, give Muse its own `warp/` worktree and claim the files with `bin/sounio-coord` before it edits. Do not point it at another agent's checkout. After the run, inspect the diff and run `./bin/souc` yourself. Muse must not commit unless asked.
-
-Checked on 25 October 2026, Darwin arm64, Muse Code 1.4.13, plan **Muse Code Power Usage**:
-
-1. `muse login` saved the credential and reported Model API access verified.
-2. `muse exec --reasoning-effort minimal` returned `muse-ok`. `muse usage` then showed the Power Usage tier, with the 5-hour window still at 0%.
-3. A bounded coding run on branch `warp/muse-workflow-validate` added `sign_i64` in `stdlib/cmp/lib.sio` and three assertions in `tests/stdlib/cmp/test_cmp_stdlib.sio`. The prompt allowed only those two files. Muse edited nothing else and did not commit. The window then read 1%.
-4. `./bin/souc check` and `./bin/souc run` on that test exited 126. This checkout resolved `bin/madaros-linux-x86_64`, which cannot execute here, and `artifacts/self-hosted/madaros-arm64-macos` was absent. The committed `artifacts/self-hosted/souc-self-hosted-arm64-macos` is the old `mini_native` seed, not the Madaros launcher; after ad-hoc signing it started and then rejected lines that already existed, with confidence-gate errors. `CMP_STDLIB_OK` was not observed. A passing run still needs the native artifact in [Madaros on macOS arm64](docs/compiler/MADAROS_MACOS_ARM64.md), or a Linux x86-64 host.
-
-## Develop with Sounio
-
-Start with a reproducible issue, a focused example or a documented compiler limit. See [CONTRIBUTING.md](https://github.com/Sounio-lang/sounio/blob/main/CONTRIBUTING.md) for contribution guidance.
-
-Created by **Demetrios Chiuratto Agourakis**. See the [project credits](https://www.souniolang.org/credits) for attribution and AI disclosure. For research citation, see [CITATION.cff](CITATION.cff) ([all-versions DOI](https://doi.org/10.5281/zenodo.18190065)). Licensed under [Apache-2.0](https://github.com/Sounio-lang/sounio/blob/main/LICENSE).
+Created by **Demetrios Chiuratto Agourakis**. Research citation: [`CITATION.cff`](CITATION.cff) ([DOI 10.5281/zenodo.18190065](https://doi.org/10.5281/zenodo.18190065)). Licensed under [Apache-2.0](LICENSE).
