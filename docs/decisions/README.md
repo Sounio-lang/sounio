@@ -81,6 +81,7 @@ Grounded in: commit, artifact, or empirical result
 | 033 | One elaborator infers implicit arguments; specialization is a pass over Sounio Core | proposed | 2026-12-03 |
 | 034 | Fusion of Knowledge with identity: `fuse_seq`, `fuse_joint`, corrected partial overlap | proposed | 2026-12-05 |
 | 036 | Phase 0 of the Smyrnis fMRI analysis: measurement layer, stations, oracles (Stan admitted under ADR-009), data custody | proposed | 2026-12-08 |
+| 037 | `SC_rev` — first-class reversible computations, zero-divisor algebraic non-interference, and `O(1)` counterfactual calculus | accepted (Founder Rulings 1–3 ratified) | 2026-12-11 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -88,7 +89,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **037** (035 is held by an unpublished draft).
+The next free number is **038** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -126,6 +127,7 @@ The next free number is **037** (035 is held by an unpublished draft).
 - [ADR-033](./adr-033-sc-elaboration-and-specialization.md)
 - [ADR-034](./adr-034-knowledge-fusion-with-identity.md)
 - [ADR-036](./adr-036-fmri-smyrnis-phase0.md)
+- [ADR-037](./adr-037-reversible-counterfactual-calculus.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs
