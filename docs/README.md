@@ -34,7 +34,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.frontdoor.docs-inde
 
 ## Reference and diagnostics
 
-- [LLM diagnostic repair catalog (`llm-guide/error-catalog.md`)](llm-guide/error-catalog.md) · [MCP error catalog (`../tools/mcp/sounio_mcp/errors_catalog.py`)](../tools/mcp/sounio_mcp/errors_catalog.py) · `print_error_message` in [`../self-hosted/check/check.sio`](../self-hosted/check/check.sio) (`line 26904`; full per-code reference `docs/reference/diagnostics.md` pending in [PR #3948](https://github.com/Sounio-lang/sounio/pull/3948))
+- [LLM diagnostic repair catalog (`llm-guide/error-catalog.md`)](llm-guide/error-catalog.md) · [MCP error catalog (`../tools/mcp/sounio_mcp/errors_catalog.py`)](../tools/mcp/sounio_mcp/errors_catalog.py) · `print_error_message` in [`../self-hosted/check/check.sio`](../self-hosted/check/check.sio) (`line 27354`; full per-code reference `docs/reference/diagnostics.md` pending in [PR #3948](https://github.com/Sounio-lang/sounio/pull/3948))
 - [Knowledge reference (`reference/KNOWLEDGE_REFERENCE.md`)](reference/KNOWLEDGE_REFERENCE.md) · [Epistemic API (`reference/EPISTEMIC_API.md`)](reference/EPISTEMIC_API.md)
 - [Standard library reference (`stdlib/STDLIB_REFERENCE.md`)](stdlib/STDLIB_REFERENCE.md) · [Module organization (`stdlib/STDLIB_MODULE_ORGANIZATION.md`)](stdlib/STDLIB_MODULE_ORGANIZATION.md)
 
