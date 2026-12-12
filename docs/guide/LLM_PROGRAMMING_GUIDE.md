@@ -471,6 +471,16 @@ independence, or causal origin. Arithmetic error is not measurement uncertainty.
 Confidence, ignorance, validity, and statistical coverage need their own
 definitions. An absent channel is different from an explicit numerical zero.
 
+At commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`, compiler-checked
+`Knowledge<T>` separates aleatory sources (`measure(val, uncertainty: sd)`) from
+Knightian sources (`knight(name, lo, hi, identity: quantity | occurrence(author("...")))`),
+enforcing declared identity (`E335`, `E337`), symbolic proved-zero release (`E314`),
+anti-garbling (`E230`, `E236`), and constant-only scalar mixing (`E313`). See
+[Language Tutorial §4](tutorial.md#4-knowledge-values-sources-and-epistemic-rules)
+and [`docs/snippets/guide/`](../snippets/guide/). Decision 22 (integer uncertainty
+inheritance and `drop_uncertainty`, `E350`–`E353`, PR #3939 / train 10) and
+Decision 25 (refusing `uncertainty: 0.0`) are not yet on `main`.
+
 ### 9.2 Units, order, and numerical verification
 
 The chosen bare-unit addition/scaling fixtures failed on the pinned prebuilt.
@@ -558,7 +568,8 @@ without an explicit contract and disclosure.
 <!-- llm:section diagnostics -->
 ## 12. Repair the cause rather than silencing the checker
 
-Use the [diagnostic guide](../llm-guide/error-catalog.md). Start with the
+Use the [Compiler Diagnostics Reference](../reference/diagnostics.md) and the
+[diagnostic guide](../llm-guide/error-catalog.md). Start with the
 engine, adapter, source revision, requested stage, complete stdout/stderr,
 and earliest relevant diagnostic. A numeric error code alone is insufficient:
 different namespaces and paths reuse codes.

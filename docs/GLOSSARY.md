@@ -9,280 +9,143 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.glossary
 
 # Sounio Glossary
 
-Definitions of key terms in epistemic computing and the Sounio language.
+Definitions of key terms in Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
 
-> **Canonical epistemic API.** The checked public surface for epistemic values
-> is `epistemic::knowledge` (free-fn form: `ep_measured`, `ep_val`, `ep_std`,
-> `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov` for
-> covariance-aware GUM), anchored by
-> `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio` and
-> `tests/run-pass/ep_gum_covariance.sio`. The legacy
-> `epistemic::lib` surface (`epistemic_std`, `add_epistemic`), imported in
-> `tests/stdlib/epistemic/test_core_e2e.sio` (a `//@ run-pass` test collected by
-> `scripts/dev/run_sio_test_suite.sh`), is a legacy surface separate from the
-> canonical `epistemic::knowledge` API. `mul_epistemic` and `fuse_measurements`
-> are part of `epistemic::lib` but are not exercised by that test
-> (`fuse_measurements` is private; `mul_epistemic` is public but untested).
-> `with_confidence` operators and
-> units-as-type-parameters are aspirational in source and absent from the
-> checked public surface — see `docs/compiler/KNOWN_LIMITATIONS.md`.
+---
 
 ## A
 
 **Affine Type**
-A type that can be used at most once. Less restrictive than linear types (which must be used exactly once). Used for resources that can be dropped but not duplicated.
+A type declared with `affine struct` whose value may be used at most once; reuse is refused with `E268` (`self-hosted/check/check.sio:27116`).
+
+**Aleatory Source Set (`A`)**
+Measurement uncertainty represented by a probabilistic GUM standard deviation, created with `measure(val, uncertainty: sd)`. Tracked in `Knowledge[τ; A; K]` (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:67-70`, `self-hosted/check/noise_sets.sio`).
 
 **Algebraic Effect**
-A programming language feature that allows modeling side effects (I/O, state, exceptions) as first-class values with handlers. Sounio's effect system is based on algebraic effects.
+A tracked computational capability declared with `with Effect` (`IO`, `Mut`, `Div`, `Panic`, `Epistemic`, `Correlated`, or user `effect` declarations). Missing effects fail with `E035` (`tests/compile-fail/effect_missing.sio`); handler checks emit `E290`–`E299`.
 
-**AUC (Area Under the Curve)**
-In pharmacokinetics, the integral of drug concentration over time. A key measure of drug exposure.
-
-> Dimensions: in the checked surface, AUC is `Quantity { value, uncertainty, dim: dim_mass() × dim_length()^(-3) × dim_time()^(1) }` (concentration × time). Unit spellings such as `mg` are implemented and tested (`tests/run-pass/unit_same_add.sio`, which declares and uses only `mg`); `mL` is declared in `stdlib/units/pharmacological.sio`. The `unit Clearance = L/h` declaration syntax exists but is not yet covered by a run-pass fixture. The runtime `Quantity` form is the complementary representation.
-
----
-
-## B
-
-**Bayesian Inference**
-Statistical method for updating probability estimates based on new evidence. Supported in `stdlib.bayes`.
-
-**Bidirectional Type Inference**
-Type checking algorithm that combines type synthesis (bottom-up) and type checking (top-down). Used in Sounio's type checker.
+**Anti-Garbling (`E230`)**
+The compile-time rule refusing independence-assuming binary operations (`+`, `*`, `/`, or `-` without provably same-signed shared terms) over `Knowledge` operands that share a measurement noise source (`self-hosted/check/check.sio:20113, 27537-27554`).
 
 ---
 
 ## C
 
-**Clearance (CL)**
-Rate at which a drug is removed from the body. Typical unit: `L/h`.
+**Contest (`Contest<T>`)**
+An ADR-016 container created by `contest(x, y, ...)` holding disagreeing sources without combining them; exited explicitly via `retract(c, x, because: "...")` (`E306`, `tests/run-pass/epistemic_contest_retract.sio`).
 
-**Confidence Interval**
-Range within which the true value lies with a stated probability (e.g., 95%). In Sounio, `Epistemic.confidence` is an integer *credibility score* (0..1000; 950 ≈ 0.95) carried alongside the value — it is a point rating, not a stored interval bound or coverage probability. Gate on it with `ep_is_credible(&e, 950)`, and build interval bounds yourself from `ep_val(&e)` and `ep_std(&e)`.
-
-**Confidence Gate**
-Conditional execution based on epistemic confidence:
-```sio
-use epistemic::knowledge::{ep_is_credible}
-
-if ep_is_credible(&measurement, 950) {
-    proceed()
-} else {
-    require_review()
-}
-```
+**Correlated Effect (`with Correlated`)**
+Required when a binary `Knowledge` expression reuses the exact same variable identifier (`x + x`), otherwise refused with `E236` (`self-hosted/check/check.sio:11515-11524`).
 
 ---
 
 ## D
 
-**Dimensional Analysis**
-Checking physical dimensions (length, mass, time) for consistency. Sounio's unit system provides compile-time dimensional analysis.
+**Decision 22 (Coming in PR #3939 / train 10, not yet on `main`)**
+Integers inherit uncertainty; implicit truncation to an integer is refused without a rounding/truncation method (`E350`–`E353`); `drop_uncertainty(x, reason: "...")` explicitly discards uncertainty.
 
-**DSL (Domain-Specific Language)**
-A programming language specialized for a particular domain. MedLang is Sounio's DSL for pharmacokinetics/pharmacodynamics.
+**Decision 25 (Planned only)**
+`measure(..., uncertainty: 0.0)` will be refused; exactness must be written explicitly.
 
 ---
 
 ## E
 
-**Effect**
-A computational side effect (I/O, mutation, errors, etc.) tracked in the type system:
-```sio
-fn read_file() -> string with IO { }
-fn increment(x: &! i32) with Mut { }
-```
+**`Epistemic` (`epistemic::knowledge::Epistemic`)**
+Standard-library record `{ val: f64, variance: f64, confidence: i64 }` (`stdlib/epistemic/knowledge.sio`) with free-function GUM arithmetic (`ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov`). Distinct from the compiler-checked `Knowledge<T>` type.
 
-**Effect Handler**
-Code that defines how to interpret an effect. Allows custom behavior for effects like logging, state, or async operations.
-
-**Epistemic**
-Relating to knowledge or the process of knowing. In computing: explicitly representing what we know and our confidence in it.
-
-**Epistemic Computing**
-Computation that tracks uncertainty, confidence, and provenance alongside values. The foundational paradigm of Sounio.
-
-**Epistemic Integrity**
-The property that computational results accurately reflect the uncertainty and limitations of their inputs.
-
----
-
-## F
-
-**fMRI (Functional Magnetic Resonance Imaging)**
-Brain imaging technique measuring neural activity. Sounio provides specialized support in `stdlib.fmri`.
+**`Epistemic` Effect (`with Epistemic`)**
+Required when reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27062`).
 
 ---
 
 ## G
 
 **GUM (Guide to the Expression of Uncertainty in Measurement)**
-ISO standard for calculating and expressing measurement uncertainty. Sounio implements GUM-compliant propagation.
-
----
-
-## H
-
-**HIR (High-Level Intermediate Representation)**
-Early compiler IR close to source code. First step after type checking.
-
-**HLIR (Higher-Level Intermediate Representation)**
-Mid-level IR with polyhedral analysis. Used for loop optimization.
+JCGM 100:2008 standard for propagating variance via first-order sensitivities (`tests/run-pass/madaros_knowledge_binary_arith.sio`, `stdlib/epistemic/knowledge.sio`).
 
 ---
 
 ## K
 
-**Epistemic Type**
-Sounio's canonical epistemic value type, defined in `stdlib/epistemic/knowledge.sio`:
-```sio
-pub struct Epistemic {
-    pub val: f64,         // point estimate
-    pub variance: f64,    // sigma^2 (variance, NOT std-dev)
-    pub confidence: i64,  // 0..1000; 1000 == full knowledge
-}
-```
+**`knight(name, lo, hi, identity: ...)`**
+Constructor for a Knightian `Knowledge<f64>` value carrying bounded unknown uncertainty (`ε = ⊥`). Must specify `identity: quantity` or `identity: occurrence(author("label"))` (`E335` if omitted, `E337` for invalid occurrence keys; `self-hosted/check/check.sio:15531-15625`).
 
-Construction: `ep_measured(val, std_dev)` stores `variance = std_dev^2` and `confidence = 900`; `ep_certain(val)` stores `confidence = 1000`. Struct-literal form (e.g. `Epistemic { val: 3.0, variance: 0.25, confidence: 900 }`) is used in `tests/run-pass/ep_gum_covariance.sio` and works under both Madaros and `lean_single`.
+**Knightian Source Set (`K`)**
+Non-probabilistic bounded unknowns (`[lo, hi]`) tracked separately from aleatory sources `A` in `Knowledge[τ; A; K]` (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:67-70`, `formal/SCCore.lean`). Passing a live Knightian value to a precise requirement triggers `E314`.
 
-Arithmetic (free-fn form, portable across engines; see `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio`): `ep_add` / `ep_sub` / `ep_mul` / `ep_div` / `ep_scale` / `ep_shift` apply GUM δ-method, **uncorrelated** (covariance-aware variants `ep_add_cov` / `ep_sub_cov` / `ep_mul_cov` / `ep_div_cov` take a numeric covariance; see `tests/run-pass/ep_gum_covariance.sio`). Merge via `ep_merge` (inverse-variance weighted).
-
-`provenance` is **not** a field of `Epistemic`, and there is **no public provenance API** in the checked surface — `stdlib/epistemic/prov.sio` is a private/internal PROV model (it declares no `pub` symbols), so it cannot be imported as a user-facing module.
+**`Knowledge<T>` / `Knowledge[T; A; K; ε]`**
+Compiler-checked epistemic type tracking value, aleatory source set `A`, Knightian source set `K`, and error/confidence constraint `ε`.
 
 ---
 
 ## L
 
+**`lean_single`**
+The single-file bootstrap seed compiler (`self-hosted/compiler/lean_single.sio`, `bin/souc-lean-single-x86_64`), forced explicitly via `SOUNIO_SOUC_ENGINE=lean_single`.
+
 **Linear Type**
-A type that must be used exactly once. Useful for resources like file handles that must be properly closed. Sounio enforces linear use at check time: a `linear struct` must be consumed on every path (the checker emits `E039` for use-after-consumption and `E040` for an unconsumed linear value). The source-level `linear` keyword on a struct is part of the checked surface — see `tests/run-pass/linear_balanced_branches.sio`.
+A type declared with `linear struct` that must be consumed exactly once along every control-flow path (`E039` on reuse, `E040` on drop; `tests/run-pass/linear_balanced_branches.sio`).
 
 ---
 
 ## M
 
-**MedLang**
-Domain-specific language for pharmacokinetic/pharmacodynamic modeling, embedded in Sounio. Part of `stdlib.medlang`.
+**Madaros**
+The default self-hosted modular Sounio compiler (`self-hosted/compiler/main.sio`, invoked by `./bin/souc`).
 
-**MIR (Mid-Level Intermediate Representation)**
-SSA-form IR for optimization passes. Similar to LLVM IR.
-
-**Monte Carlo Simulation**
-Statistical technique using repeated random sampling. Supported in `stdlib.monte_carlo`.
+**`meet(a, b)`**
+ADR-016 generalized least squares fusion of measured channels extracted via `.value`, refusing inconsistent sources (`E_n > 1`) unless `consistency:` is declared (`E305`) or `meet_birge` is used (`tests/run-pass/epistemic_meet_gls.sio`).
 
 ---
 
 ## O
 
-**ODE (Ordinary Differential Equation)**
-Equation involving derivatives of a function. Common in scientific modeling. Sounio ships `stdlib::ode` as a set of submodules — `rk4.sio`, `tsit5.sio`, `bdf.sio`, `epistemic.sio`, `solver.sio`, `solvers.sio`, and `pbpk3_stable.sio` — providing RK4, RK45, Tsit5, BDF, epistemic integration, and PBPK sources. Note: `stdlib/ode/lib.sio` itself only re-exports the epistemic PK-fit functions (`epistemic_pk_fit`, `epistemic_pkpd_fit`); import the solvers from their defining submodules, not from `lib.sio` as a solver entry point: the RK4 solver lives in `ode::rk4` (`rk4_step`, `rk4_integrate`), and the adaptive (RK45) and BDF wrappers live in `ode::solver` (`solve_rk45_exp_decay`, `solve_bdf1_exp_decay`). Note that `ode::tsit5` only exports its test `main` and `ode::bdf` exports no public functions, so do not import solvers from `ode::tsit5` or `ode::bdf`. For source-tracked uncertainty propagation see `stdlib/epistemic/affine` (anchor: `tests/run-pass/affine_shared_source_add.sio`).
-
-**Ownership**
-System ensuring memory safety by tracking which part of code "owns" each value. Sounio uses affine/linear types instead of Rust's borrow checker.
+**`ObsKey`**
+Opaque observation key `(dataset_sha256, row_key)` specified in ADR-032 A1.4 and ADR-036 S2; not yet implemented on `main` (`self-hosted/check/check.sio:15553`).
 
 ---
 
 ## P
 
-**PBPK (Physiologically-Based Pharmacokinetic Model)**
-Detailed pharmacokinetic model incorporating anatomical and physiological information. Supported in `stdlib.pbpk`.
+**Proved-Zero Release (`Zd`, `Zc`)**
+ADR-032 A1.3 rule implemented in `self-hosted/check/check.sio:15627-15813`: when every Knightian term in a symbolic exact-rational linear form has coefficient `0` — either from a zero literal factor (`Zd`) or same-identity `quantity` cancellation (`Zc`) — the `E314` precise-requirement refusal is released. `occurrence(author(...))` never cancels.
 
-**PK (Pharmacokinetics)**
-Study of how the body processes drugs (absorption, distribution, metabolism, excretion).
+---
 
-**PD (Pharmacodynamics)**
-Study of drug effects on the body.
+## Q
 
-**Provenance**
-Information about where data came from: instrument, operator, timestamp, processing steps.
+**`quantity` (Knightian identity)**
+`identity: quantity` declares one unknown constant/parameter shared by name across calls and modules; conflicting bounds for the same name fail with `E314` (`self-hosted/check/check.sio:15604-15610`).
 
-**Propagation (Uncertainty)**
-Calculation of output uncertainty from input uncertainties. Automatic in Sounio via GUM formulas.
+**`Quantity` (`units::lib::Quantity`)**
+Runtime dimensioned measurement record `{ value, uncertainty, dim: UnitDim }` in `stdlib/units/lib.sio` (`tests/stdlib/units/test_units_stdlib.sio`).
 
 ---
 
 ## R
 
-**Refinement Type**
-Type with logical predicates restricting values:
-```sio
-type Positive = { x: i32 | x > 0 }
-type Even = { x: i32 | x % 2 == 0 }
-```
-
-**REPL (Read-Eval-Print Loop)**
-Interactive programming environment. Sounio provides a REPL via `souc repl`.
+**`require` vs `requireExact`**
+In Sounio Core (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:89-92`, `formal/SCCore.lean:1599-1604`), `require` admits aleatory values (`A`) and proved-zero Knightian forms while refusing live Knightian terms (`E314` in Madaros, expressed as `Knowledge[f64, ε < x]` or `require_confidence`). `requireExact` admits only `num` or `Knowledge[∅; ∅]` (neither aleatory nor Knightian uncertainty).
 
 ---
 
 ## S
 
-**SIR (Domain-Specific Intermediate Representation)**
-Specialized IR for scientific computing operations (ODEs, tensors, autodiff, GPU kernels).
-
-**SMT Solver (Satisfiability Modulo Theories)**
-Tool for checking logical formulas. Used in Sounio for verifying refinement types (via Z3).
-
-**SSA (Static Single Assignment)**
-IR form where each variable is assigned exactly once. Used in MIR and optimization passes.
-
-**Standard Uncertainty**
-One standard deviation of measurement uncertainty. In the canonical `Epistemic` struct, store as `variance = sigma^2`; access sigma via `ep_std(&e)` (which returns `sqrt(variance)`).
-
----
-
-## T
-
-**Type Inference**
-Automatic deduction of types from context. Sounio uses bidirectional type inference.
+**Sounio Core (SC)**
+Explicitly typed epistemic core representation between the checker and lowerer specified in [ADR-032](decisions/adr-032-epistemic-typed-core.md), [SC_GRAMMAR_AND_TYPING.md](compiler/SC_GRAMMAR_AND_TYPING.md), and formalized in [`formal/SCCore.lean`](../formal/SCCore.lean).
 
 ---
 
 ## U
 
-**Uncertainty**
-Quantitative measure of doubt about a measurement. In Sounio, typically represented as standard uncertainty (one standard deviation).
-
-**Uncertainty Budget**
-Breakdown of contributors to total uncertainty. Can be tracked via provenance metadata.
-
-**Uncertainty Propagation**
-See [Propagation](#p).
-
 **Units of Measure**
-Physical dimensions (meters, kilograms, seconds) carried at runtime by `Quantity` values and built with `dim_*()` constructors from `stdlib/units/lib.sio` (compatibility is checked by `dim_eq`/`quantity_is_compatible`, asserted inside `quantity_add`):
-```sio
-use units::lib::*   // dim_mass, dim_length, dim_time, quantity_new, quantity_div, ...
-
-let distance = quantity_new(100.0, 0.0, dim_length())
-let time     = quantity_new(10.0,  0.0, dim_time())
-let velocity = quantity_div(distance, time)
-// Convert: convert_m_to_cm(value), convert_celsius_to_kelvin(value), etc.
-```
-
-> Units-as-type spellings (`let distance: m = 100.0`, `unit N; fn f(x: kg) -> N`) and
-> derived unit spellings (`f64<m/s>`, `mg`) ARE part of the checked surface
-> and `mg` is tested in `tests/run-pass/unit_same_add.sio`; `mL` is declared in
-> `stdlib/units/pharmacological.sio`. The `unit Clearance = L/h`
-> and `mg*h/L` derived-declaration syntax exists but is not yet covered by a
-> run-pass fixture. The runtime `Quantity` + `quantity_new(val, unc, dim_*())`
-> form is the complementary representation for dimensions computed at runtime.
-
----
-
-## V
-
-**Volume of Distribution (V)**
-Apparent volume in which a drug distributes. Typical unit: `L` or `L/kg`.
+Dimensional tracking via runtime `units::lib::Quantity` (`stdlib/units/lib.sio`) and compile-time derived unit annotations such as `f64<m/s>` (`tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`, `E041` on unit mismatch, `E325` on unknown unit).
 
 ---
 
 ## References
 
-- **GUM**: JCGM 100:2008 - Evaluation of measurement data
-- **ISO 17025**: General requirements for testing and calibration laboratories
-- **FDA Guidance**: Population pharmacokinetics
-- **Algebraic Effects**: Plotkin & Power (2003)
-
----
-
-*For implementation details, see the [Language Guide](guide/LLM_PROGRAMMING_GUIDE.md).*
+- [Language Tutorial](guide/tutorial.md)
+- [Compiler Diagnostics Reference](reference/diagnostics.md)
+- [ADR Index](decisions/README.md)

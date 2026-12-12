@@ -9,215 +9,109 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.sounio-q
 
 # Sounio Quick Start for LLMs
 
-> **Other guides**: [Scientists' Quick Start](../QUICK_START_GUIDE.md) | [General Getting Started](getting-started.md) | [Conservative contract](MINIMUM_VIABLE_SOUNIO.md)
+> **Canonical references**: [Getting Started](../GETTING_STARTED.md) | [Language Tutorial](tutorial.md) | [Diagnostics Reference](../reference/diagnostics.md) | [LLM Programming Guide](LLM_PROGRAMMING_GUIDE.md)
 
-**TL;DR**: Sounio is NOT Rust. Effects are required. `&!` not `&mut`. `println` takes one argument. Study real `.sio` files. The committed prebuilt runs on Linux x86-64; Apple Silicon has a separate [native ARM64 route](../compiler/MADAROS_MACOS_ARM64.md).
+Sounio is **not** Rust. Every snippet below is backed by a checked file in [`docs/snippets/guide/`](../snippets/guide/).
 
-**Full syntax ref**: [docs/guide/LLM_PROGRAMMING_GUIDE.md](LLM_PROGRAMMING_GUIDE.md)
+## Core Differences from Rust
 
-## 30-Second Comparison
+| Concept | Rust | Sounio | Evidence |
+|---|---|---|---|
+| Immutable / mutable binding | `let x` / `let mut x` | `let x` / `var x` | `E003`, `self-hosted/parser/stmts.sio` |
+| Exclusive reference | `&mut T` | `&!T` | `E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio` |
+| Printing / assertions | `println!(...)` / `assert!(...)` | `println(...)` / `assert(...)` | `E043`, `tests/compile-fail/parser_rust_macro.sio` |
+| Effects | None | `with IO, Mut, Div, Panic, Epistemic` | `E035`, `tests/compile-fail/effect_missing.sio` |
+| Aleatory measurement | Manual | `measure(val, uncertainty: sd)` | `self-hosted/check/check.sio:15363` |
+| Knightian interval | Manual | `knight(name, lo, hi, identity: ...)` | `E335`, `E337`, `self-hosted/check/check.sio:15531` |
+| Bare array `&!` write | `arr[i] = v` | `(*arr)[i] = v` | `tests/run-pass/array_mut_ref.sio` |
 
-| Thing | Rust | Sounio |
-|-------|------|--------|
-| Function | `fn add(a: i32) -> i32 { }` | `fn add(a: i32) -> i32 { }` |
-| Effects | N/A | `fn div(a: f64, b: f64) -> f64 with Div, Panic { a / b }` |
-| Variable | `let x = 5;` | `let x = 5` (semicolon is accepted style, not a compile error) |
-| Mutable var | `let mut x = 5;` | `var x = 5` |
-| Arrays | `Vec<u8>` or `[u8; N]` | `[u8; N]` (fixed) + `Vec<i32>` (stdlib) |
-| Mutable ref | `&mut x` | `&!x` |
-| Closures | `\|x\| x * 2` | Named fn refs: `let f = double` |
-| Error | `Result<T, E>` | Error codes `(T, i32)` or `IntResult` |
-| Print | `println!("text")` | `println("text")` (no `!`) |
+## Working Patterns
 
-## Must-Know Rules
+### Bindings, References, and Effects
 
-### 1. Semicolons are style, not a compile error
+Snippet [`docs/snippets/guide/variables_and_refs.sio`](../snippets/guide/variables_and_refs.sio):
+
 ```sio
-let x = 5        // preferred
-let y = 5;       // accepted. Measured 2026-08-20. Not a diagnostic.
-```
+fn increment(x: &!i32) with Mut {
+    *x = *x + 1
+}
 
-### 2. Effects Are Required
-```sio
-fn divide(a: f64, b: f64) -> f64 with Div, Panic { a / b }
-fn mutate(x: &!i32) with Mut { *x = 42 }
-fn hello() with IO { println("hi") }
-```
+fn read_ref(x: &i32) -> i32 {
+    *x
+}
 
-### 3. Mutable References Use `&!`
-```sio
-fn increment(x: &!i32) with Mut { *x = *x + 1 }
-var counter: i32 = 0
-increment(&!counter)
-```
-
-### 4. Unary Minus Works
-```sio
-let neg = -42          // ✅ works on literals, variables and arguments
-let flipped = -x       // ✅ no `0 - x` workaround needed
-```
-
-### 5. Bit Shifts Take a Plain Integer
-```sio
-let shifted = byte >> 4     // ✅ plain integer amount
-let masked = byte & 15
-```
-
-### 6. No Rust Macros
-```sio
-assert(x == 5)        // ✅ Sounio
-println("hello")       // ✅ Sounio
-// assert!(x == 5)    // ❌ Rust macro
-// println!("hello")  // ❌ Rust macro
-```
-
-## What Works (verified from tests/run-pass/)
-
-### For-In Loops
-```sio
-// Source: tests/run-pass/for_in_loops.sio
-for i in 0..5 { /* 0,1,2,3,4 */ }
-for i in 0..=5 { /* 0,1,2,3,4,5 (inclusive) */ }
-for x in arr { sum = sum + x }
-for x in vec { sum = sum + x }
-// break and continue work
-```
-
-### Function References (not closures)
-```sio
-// Source: tests/run-pass/closure_fn_ref.sio
-fn square(x: i64) -> i64 { x * x }
-fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
-
-let f = square
-let r = f(7)                    // 49
-let r2 = apply(square, 5)      // 25
-
-// ❌ Closure literals are BLOCKED: |x| x * 2
-```
-
-### Enums & Match
-```sio
-// Source: tests/run-pass/native_enum_basic.sio
-enum Color { Red, Green, Blue }
-let r = Color::Red
-
-match c {
-    Color::Red => 10
-    Color::Green => 20
-    _ => 0
+fn main() -> i32 with IO, Mut {
+    let base: i32 = 10
+    var count: i32 = base + 1
+    increment(&!count)
+    println(read_ref(&count))
+    return 0
 }
 ```
 
-### Tuple Destructuring
-```sio
-// Source: tests/run-pass/tuple_destructure_let.sio
-let (a, b) = (1, 2)
-let (x, (y, z)) = (10, (20, 30))
-```
+### Generics and Function References
 
-### Imports
-```sio
-// Source: tests/run-pass/import_basic_main.sio
-use import_basic_a::{imported_add}
-```
+Snippet [`docs/snippets/guide/generics_and_fn_refs.sio`](../snippets/guide/generics_and_fn_refs.sio):
 
-### impl Blocks
 ```sio
-// Source: stdlib/collections/vec.sio
-impl IntVec {
-    fn new() -> IntVec { IntVec { data: [0; 4096], len: 0 } }
-    fn push(self: &! IntVec, val: i64) { /* ... */ }
-    fn len(self: &IntVec) -> i64 { self.len }
+fn first<T, U>(a: T, b: U) -> T {
+    a
+}
+
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() -> i32 with IO {
+    let x = first::<i64, i64>(21, 99)
+    let r = apply(double, x)
+    println(r)
+    return 0
 }
 ```
 
-## Common Patterns (Copy-Paste Ready)
+### Knowledge, Declared Identity, and Proved-Zero Release
 
-### Pattern 1: Array Processing
+- Aleatory uncertainty uses `measure(val, uncertainty: sd)`; Knightian bounds require `knight(name, lo, hi, identity: quantity | occurrence(author("label")))` (`E335` if `identity:` is omitted, `E337` for non-`author` occurrence keys).
+- Reusing a shared noise source in `+`, `*`, `/` fails with `E230` (`tests/compile-fail/ident_repeated_id_e230.sio`). Mixing `Knowledge<f64>` with a non-constant `f64` fails with `E313` (`self-hosted/check/check.sio:11443`).
+- Passing a live Knightian value to `Knowledge[f64, ε < x]` fails with `E314`, unless every Knightian term cancels symbolically via `quantity` (`Zc`) or literal `0.0 * k` (`Zd`). `occurrence(author(...))` never cancels.
+
+Snippet [`docs/snippets/guide/knight_identity_quantity_release.sio`](../snippets/guide/knight_identity_quantity_release.sio):
+
 ```sio
-fn process_bytes(data: &[u8; 256], len: i32) with Panic {
-    var i: i32 = 0
-    while i < len {
-        let byte = data[i as usize]
-        i = i + 1
+fn require_precise(v: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    v.value
+}
+
+fn main() -> i32 with IO, Epistemic {
+    let q1 = knight("lod_A", 0.0, 0.5, identity: quantity)
+    let q2 = knight("lod_A", 0.0, 0.5, identity: quantity)
+
+    // Same-identity cancellation (Zc) releases the E314 precise-requirement refusal.
+    let v1 = require_precise(q1 - q1)
+    let v2 = require_precise(q1 - q2)
+
+    // Exact decimal rational cancellation: 1/10 + 2/10 - 3/10 = 0 (Zc),
+    // so the affine interval width r3.iv.1 - r3.iv.0 is 0.0 even though IEEE binary64
+    // evaluation of 0.1*x + 0.2*x - 0.3*x is non-zero.
+    let r3 = 0.1 * q1 + 0.2 * q1 - 0.3 * q1
+    let _ = require_precise(r3)
+
+    if v1 != 0.0 || v2 != 0.0 || (r3.iv.1 - r3.iv.0) != 0.0 {
+        return 1
     }
+    println("RELEASE_OK")
+    return 0
 }
 ```
 
-### Pattern 2: Higher-Order Functions
-```sio
-// Source: tests/run-pass/closure_higher_order.sio
-fn map4(arr: [i64; 4], f: fn(i64) -> i64) -> [i64; 4] with Mut, Panic, Div {
-    var out: [i64; 4] = [0; 4]
-    var i: i64 = 0
-    while i < 4 { out[i] = f(arr[i]); i = i + 1 }
-    out
-}
+## Verify Every Edit
 
-let doubled = map4(data, dbl)
-let sum_sq = fold4(map4(data, sq), 0, add)   // chained
+```bash
+./bin/souc check file.sio
+./bin/souc run file.sio
 ```
-
-### Pattern 3: Error Codes
-```sio
-fn safe_divide(a: f64, b: f64) -> (f64, i32) with Div, Panic {
-    if b == 0.0 { (0.0, 1) }     // error
-    else { (a / b, 0) }           // success
-}
-let (result, err) = safe_divide(10.0, 0.0)
-```
-
-### Pattern 4: Struct By-Value Update (JIT workaround)
-```sio
-struct Counter { value: i32 }
-fn increment(c: Counter) -> Counter {
-    Counter { value: c.value + 1 }
-}
-var c = Counter { value: 0 }
-c = increment(c)    // reassign to propagate
-```
-
-### Pattern 5: Bare Array &! Mutation (explicit deref)
-```sio
-// Source: tests/run-pass/array_mut_ref.sio
-fn fill(arr: &![i64; 8]) with Mut, Panic {
-    (*arr)[0] = 99    // MUST use (*arr)[i] for bare arrays
-}
-var buf: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-fill(&! buf)
-```
-
-## Effect Reference
-
-| Effect | When | Example |
-|--------|------|---------|
-| `IO` | Print, file, env | `println("text")` |
-| `Mut` | Mutate `&!` refs or arrays | `*x = 42`, `arr[i] = v` |
-| `Div, Panic` | Division `/` or modulo `%` | `a / b` |
-| `Panic` | Array bounds, asserts, casts | `arr[i]`, `assert()`, `as` |
-| `Alloc` | Heap (rare) | Avoid |
-
-## Checklist
-
-1. No semicolons
-2. `&!` not `&mut`, `var` not `let mut`
-3. Effects declared (`with IO, Mut, Div, Panic`)
-4. No Rust macros — `assert()` not `assert!()`, `println()` not `println!()`
-5. Array index cast — `arr[i as usize]`
-6. Named fn refs, not closure literals
-
-## Real Sounio to Study
-
-- `tests/run-pass/hello.sio` — Hello world
-- `tests/run-pass/for_in_loops.sio` — All for-in variants
-- `tests/run-pass/closure_fn_ref.sio` — Function references
-- `tests/run-pass/closure_higher_order.sio` — map, fold, any, all
-- `tests/run-pass/native_enum_basic.sio` — Enums + match
-- `tests/run-pass/array_mut_ref.sio` — Mutable array refs
-- `stdlib/encoding/hex.sio` — Real stdlib code
-- `stdlib/collections/vec.sio` — impl blocks, IntVec
-
----
-
-**Remember**: Sounio ≠ Rust. When in doubt, check real `.sio` files.

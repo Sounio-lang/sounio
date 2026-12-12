@@ -7,59 +7,41 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.tutorial
 -->
 
-# Sounio Tutorial
+# Sounio Language Tutorial
 
-A step-by-step guide to learning Sounio, the language for epistemic computing.
+A step-by-step guide to Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
 
-> **Canonical epistemic API.** The checked public surface for epistemic values
-> is `epistemic::knowledge` (free-fn form: `ep_measured`, `ep_val`, `ep_std`,
-> `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov` for
-> covariance-aware GUM), anchored by
-> `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio` and
-> `tests/run-pass/ep_gum_covariance.sio`. The legacy
-> `epistemic::lib` surface (`epistemic_std`, `add_epistemic`) is exercised by
-> `tests/stdlib/epistemic/test_core_e2e.sio` (a `//@ run-pass` test collected by
-> `scripts/dev/run_sio_test_suite.sh`) but is a legacy surface separate from the
-> canonical `epistemic::knowledge` API. `mul_epistemic` and `fuse_measurements`
-> are part of `epistemic::lib` but are not exercised by that test
-> (`fuse_measurements` is private; `mul_epistemic` is public but untested).
-> `with_confidence` operators are not the checked public surface.
-> Derived unit annotations (`f64<m/s>`, `mol/cm3`) are closed on the ledger
-> (KL-13) and have named tests. That is not the same as `let d: m = 100.0`,
-> which default Madaros still rejects (#2752). See section 5 and
-> `docs/compiler/KNOWN_LIMITATIONS.md`.
+Every runnable or intentionally-refused code block in this tutorial corresponds to a standalone file under [`docs/snippets/guide/`](../snippets/guide/). Compiler diagnostics are indexed in [Compiler Diagnostics Reference](../reference/diagnostics.md).
 
-## Table of Contents
+## Contents
 
-1. [Getting Started](#1-getting-started)
-2. [Basic Syntax](#2-basic-syntax)
-3. [Epistemic Types](#3-epistemic-types)
-4. [Effect System](#4-effect-system)
-5. [Units of Measure](#5-units-of-measure)
-6. [Scientific Computing](#6-scientific-computing)
-7. [Advanced Features](#7-advanced-features)
+1. [Build and Run](#1-build-and-run)
+2. [Core Syntax, Types, and Ownership](#2-core-syntax-types-and-ownership)
+3. [Effects and Effect Handlers](#3-effects-and-effect-handlers)
+4. [Knowledge Values, Sources, and Epistemic Rules](#4-knowledge-values-sources-and-epistemic-rules)
+5. [Stdlib Epistemic API and Units](#5-stdlib-epistemic-api-and-units)
+6. [Coming in the Next Release and Planned Changes](#6-coming-in-the-next-release-and-planned-changes)
 
 ---
 
-## 1. Getting Started
+## 1. Build and Run
 
-The committed `bin/souc` prebuilt is a Linux x86-64 ELF. Apple Silicon has a separate current-source native ARM64 route; build and install its artifact as described in the [macOS ARM64 guide](../compiler/MADAROS_MACOS_ARM64.md) before using the launcher there. The commands below use the committed Linux prebuilt unless stated otherwise. `check` does not execute the generated program.
-
-### Installation
+The default compiler entrypoint is [`./bin/souc`](../../bin/souc), which routes to **Madaros** (the self-hosted modular compiler). On Linux x86-64, the tracked prebuilt archive `bin/madaros-linux-x86_64.gz` is materialized and SHA-256 verified against `bin/madaros-linux-x86_64.sha256` on first invocation (or explicitly via [`scripts/lib/materialize_madaros_prebuilt.sh`](../../scripts/lib/materialize_madaros_prebuilt.sh)).
 
 ```bash
-git clone https://github.com/sounio-lang/sounio.git
+git clone https://github.com/Sounio-lang/sounio.git
 cd sounio
-
-export SOUC_BIN="$(pwd)/bin/souc"
-export SOUNIO_STDLIB_PATH="$(pwd)/stdlib"
-"$SOUC_BIN" --version
-"$SOUC_BIN" check examples/hello.sio
+bash scripts/lib/materialize_madaros_prebuilt.sh
+./bin/souc --version
+./bin/souc check examples/hello.sio
+./bin/souc run examples/hello.sio
 ```
 
-### Your First Program
+- Inside the repository root, `./bin/souc` resolves `stdlib` automatically. Outside the repository root, set `export SOUNIO_STDLIB_PATH=/path/to/sounio/stdlib` (`AGENTS.md`).
+- The legacy bootstrap seed (`bin/souc-lean-single-x86_64`) can be forced explicitly with `SOUNIO_SOUC_ENGINE=lean_single` (`bin/souc:431-443`).
+- On Apple Silicon, follow [MADAROS_MACOS_ARM64.md](../compiler/MADAROS_MACOS_ARM64.md).
 
-The canonical program is `examples/hello.sio`:
+Snippet [`docs/snippets/guide/hello.sio`](../snippets/guide/hello.sio):
 
 ```sio
 fn main() -> i32 with IO {
@@ -68,491 +50,552 @@ fn main() -> i32 with IO {
 }
 ```
 
-On Linux x86-64:
+---
 
-```bash
-"$SOUC_BIN" run examples/hello.sio
+<a id="2-basic-syntax"></a>
+## 2. Core Syntax, Types, and Ownership
+
+### Bindings and References
+
+- `let` declares an immutable binding (`E003` on reassignment); `var` declares a mutable binding (`self-hosted/check/check.sio`).
+- Shared references are `&T`; exclusive (mutable) references are `&!T`, not `&mut T` (`E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio`).
+- Sounio has no Rust macros (`E043`): call `println(...)` and `assert(...)` as functions.
+- Semicolons are accepted as statement separators (`self-hosted/parser/stmts.sio`), though line-delimited style is idiomatic.
+
+Snippet [`docs/snippets/guide/variables_and_refs.sio`](../snippets/guide/variables_and_refs.sio):
+
+```sio
+fn increment(x: &!i32) with Mut {
+    *x = *x + 1
+}
+
+fn read_ref(x: &i32) -> i32 {
+    *x
+}
+
+fn main() -> i32 with IO, Mut {
+    let base: i32 = 10
+    var count: i32 = base + 1
+    increment(&!count)
+    println(read_ref(&count))
+    return 0
+}
+```
+
+### Control Flow and Fixed Arrays
+
+- `if`/`else` is an expression whose branches must agree in type (`E007`).
+- `while`, `loop { break val }`, and `for i in a..b` / `for i in a..=b` are supported (`tests/run-pass/for_in_loops.sio`).
+- When mutating a fixed-size array through an exclusive reference `&![T; N]`, write `(*arr)[i] = v` (`tests/run-pass/array_mut_ref.sio`).
+
+Snippet [`docs/snippets/guide/control_flow_and_arrays.sio`](../snippets/guide/control_flow_and_arrays.sio):
+
+```sio
+fn fill(arr: &![i64; 4]) with Mut, Panic {
+    (*arr)[0] = 10
+    (*arr)[1] = 20
+    (*arr)[2] = 30
+    (*arr)[3] = 40
+}
+
+fn main() -> i32 with IO, Mut, Panic {
+    var buf: [i64; 4] = [0; 4]
+    fill(&!buf)
+    var sum: i64 = 0
+    for i in 0..4 {
+        sum = sum + buf[i as usize]
+    }
+    print("sum=")
+    println(sum)
+    return 0
+}
+```
+
+### Structs, Methods, and Payload Enums
+
+- Methods take explicit `self: &Type` or `self: &!Type` receivers in `impl Type { ... }` blocks (`stdlib/collections/vec.sio`).
+- Non-generic enums with tuple or struct payloads compile to tagged cells under Madaros (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `tests/run-pass/enum_payload_scalar.sio`). `match` over payload enums must be exhaustive (`E280`), and `==` on a payload enum is refused (`E279`). Generic enums do not parse yet (`CHANGELOG.md`).
+
+Snippet [`docs/snippets/guide/structs_and_enums.sio`](../snippets/guide/structs_and_enums.sio):
+
+```sio
+enum Shape {
+    Rect { w: i64, h: i64 },
+    Empty,
+}
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn sum(self: &Point) -> i64 {
+        self.x + self.y
+    }
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { w, h } => w * h,
+        Shape::Empty => 0,
+    }
+}
+
+fn main() -> i32 with IO {
+    let p = Point { x: 1, y: 2 }
+    let _ = p.sum()
+    let r = Shape::Rect { w: 3, h: 4 }
+    print("area=")
+    println(area(r))
+    return 0
+}
+```
+
+### Generics and Function References
+
+- Explicit turbofish calls on generic functions (`first::<i64, i64>(...)`, `tests/run-pass/generics_multi_param.sio`) and generic struct method specialization from concrete receivers (`HeapVec::<i64>::new()`, `CHANGELOG.md`) are supported on Madaros.
+- Named function references (`fn(i64) -> i64`) are first-class (`tests/run-pass/closure_fn_ref.sio`).
+
+Snippet [`docs/snippets/guide/generics_and_fn_refs.sio`](../snippets/guide/generics_and_fn_refs.sio):
+
+```sio
+fn first<T, U>(a: T, b: U) -> T {
+    a
+}
+
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() -> i32 with IO {
+    let x = first::<i64, i64>(21, 99)
+    let r = apply(double, x)
+    println(r)
+    return 0
+}
+```
+
+### Linear Types
+
+- A `linear struct` must be consumed exactly once along every path (`tests/run-pass/linear_balanced_branches.sio`): reuse triggers `E039`, and dropping without consumption triggers `E040`.
+
+Snippet [`docs/snippets/guide/linear_resource.sio`](../snippets/guide/linear_resource.sio):
+
+```sio
+linear struct Token {
+    id: i64,
+}
+
+fn consume(t: Token) -> i64 {
+    t.id
+}
+
+fn main() -> i32 with IO {
+    let t = Token { id: 7 }
+    let id = consume(t)
+    print("token=")
+    println(id)
+    return 0
+}
 ```
 
 ---
 
-## 2. Basic Syntax
+## 3. Effects and Effect Handlers
 
-These forms are the small-program surface the claim registry marks stable (`core.syntax`, `core.execution`, `core.structs`) and that `CLAUDE.md` §7 records as enforced or accepted. Payload enum variants run on default Madaros only (KL-20; `tests/run-pass/enum_payload_*.sio`), not on lean_single. Closures are not a safe user surface.
+Named functions declare required effects with `with ...`. Missing a required effect is refused with `E035` (`tests/compile-fail/effect_missing.sio`):
 
-### Variables
+| Effect | Operations that require it |
+|---|---|
+| `IO` | `print`, `println`, `print_int`, `print_f64`, file I/O (note: `main` has an entry-point waiver for bare print builtins, `CHANGELOG.md`) |
+| `Mut` | Stores through `&!T` (`self-hosted/check/check.sio`) |
+| `Div` | `/` and `%` (`self-hosted/check/check.sio`) |
+| `Panic` | `/` and `%`, array indexing, `assert`, `panic`, `as` casts (`self-hosted/check/check.sio`) |
+| `Epistemic` | Reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27062`) |
+| `Correlated` | Reusing the exact same `Knowledge` binding in a binary expression (`E236`, `self-hosted/check/check.sio:11515-11524`) |
 
-```sio
-// Immutable by default
-let x = 42
-let name = "Sounio"
-
-// Mutable with 'var', not `let mut`
-var counter = 0
-counter = counter + 1
-
-// Type annotations
-let age: i32 = 25
-let pi: f64 = 3.14159
-```
-
-**Key difference from Rust**: Sounio uses `var` for mutable variables. Exclusive references are `&!T`, not `&mut T`. There are no Rust macros: write `println("hi")` and `assert(cond)`, not `println!` or `assert!`.
-
-### Functions
+Snippet [`docs/snippets/guide/effects_basic.sio`](../snippets/guide/effects_basic.sio):
 
 ```sio
-fn add(a: i32, b: i32) -> i32 {
+fn pure_add(a: i64, b: i64) -> i64 {
     a + b
 }
 
-fn greet() -> i32 with IO {
-    println("Hello, Sounio")
+fn safe_div(a: i64, b: i64) -> (i64, i32) with Div, Panic {
+    if b == 0 {
+        (0, 1)
+    } else {
+        (a / b, 0)
+    }
+}
+
+fn main() -> i32 with IO, Div, Panic {
+    let sum = pure_add(15, 5)
+    let (q, err) = safe_div(sum, 4)
+    if err != 0 {
+        return 1
+    }
+    print("q=")
+    println(q)
     return 0
 }
 ```
 
-`fs.read_to_string` and a `string` type are not the checked surface. Do not copy them from older drafts of this tutorial.
+### Algebraic Effect Declarations and Handlers
 
-### Control Flow
+Madaros supports user-declared `effect` blocks, `perform Effect.op(...)`, and `handle<Effect> { ... } with { on op(...) -> resume(...), return(x) -> x }` for scalar `i64` operations and answers, with linear one-shot `resume` (`E290`–`E299`, `tests/run-pass/fx2b_op_args.sio`, `docs/spec/S07_EFFECT_HANDLERS.md`).
 
-```sio
-let max = if x > y { x } else { y }
-
-var i = 0
-while i < 10 {
-    i = i + 1
-}
-
-for i in 0..10 { }
-for i in 0..=10 { }
-```
-
-### Data Structures
+Snippet [`docs/snippets/guide/effect_handlers_basic.sio`](../snippets/guide/effect_handlers_basic.sio):
 
 ```sio
-struct Point {
-    x: f64,
-    y: f64,
+effect Ask {
+    fn get(n: i64) -> i64
 }
 
-let p = Point { x: 1.0, y: 2.0 }
-
-impl Point {
-    fn get_x(self: &Point) -> f64 { self.x }
+fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
+    let r = handle<Ask> {
+        let a = perform Ask.get(1)
+        let b = perform Ask.get(2)
+        a + b
+    } with {
+        on get(n) -> resume(n * 10)
+        return(x) -> x
+    }
+    println(r)
+    return 0
 }
-
-let numbers: [i64; 5] = [1, 2, 3, 4, 5]
-let first = numbers[0]
 ```
-
-Payload-free enums are usable. Non-generic payload enums (`enum Shape { Circle(f64), Rect { w: f64, h: f64 } }`) run on default Madaros (KL-20). `enum Result<T, E> { Ok(T), Err(E) }` is not: Madaros does not parse a generic enum, and the builtin `Ok(..)`/`Err(..)` have no lowering. Do not match on `Ok(value)`.
 
 ---
 
-## 3. Epistemic Types
+## 4. Knowledge Values, Sources, and Epistemic Rules
 
-This is where Sounio shines. Every measurement in science has uncertainty—Sounio makes it explicit.
+### 4.1 Aleatory (`A`) vs Knightian (`K`) Sources
 
-### Basic Epistemic Type
+Sounio's `Knowledge` type tracks two distinct source sets (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:60-92`, `formal/SCCore.lean:6-14`):
 
-`print` and `println` take one argument. A call like `print("Mass: ", ep_val(&mass))` is `error[E010]`. `ep_std` requires the caller to declare `Mut, Div, Panic` (`error[E035]` if they are missing). Provenance is not a field of `Epistemic`; `stdlib/epistemic/prov.sio` declares no `pub` symbols.
+- **Aleatory (`A`)**: probabilistic measurement uncertainty with a GUM standard deviation, introduced by `measure(val, uncertainty: sd)` (`self-hosted/check/check.sio:15363`). Aleatory values propagate first-order variance under `+`, `-`, `*`, `/` (`tests/run-pass/madaros_knowledge_binary_arith.sio`) and satisfy precision/confidence requirements such as `Knowledge[f64, ε < 0.5]`.
+- **Knightian (`K`)**: bounded unknown quantities with no probability distribution, introduced by `knight(name, lo, hi, identity: ...)` (`self-hosted/check/check.sio:15531-15625`). A live Knightian value carries `ε = ⊥`: it passes to `Knowledge[f64, ε=⊥]` or unannotated `Knowledge<f64>`, and is refused with `E314` when passed to a precise requirement (`self-hosted/check/check.sio:5355-5367`, `tests/run-pass/epi006_knight_bottom.sio`, `tests/compile-fail/epi006_knight_upper.sio`).
+- Reading `.value` on `Knowledge<T>` requires `with Epistemic` (`E170`); casting `Knowledge<T>` directly to `T` is refused (`E171`); printing a `Knowledge<T>` directly is refused (`E310` — print `k.value`, `k.variance`, or `k.confidence` instead).
+
+Snippet [`docs/snippets/guide/knowledge_aleatory_and_bounds.sio`](../snippets/guide/knowledge_aleatory_and_bounds.sio):
 
 ```sio
-use epistemic::knowledge::{ep_measured, ep_std, ep_confidence}
-
-fn main() -> i32 with IO, Mut, Div, Panic {
-    // ep_measured stores variance = std_dev^2 and confidence = 900.
-    let mass = ep_measured(10.5, 0.2)
-    print("mass std = ")
-    print_f64(ep_std(&mass))
-    println("")
-    // ep_confidence(&mass) is 900. Do not return it from main:
-    // souc run uses that i32 as the process status (900 % 256 = 132).
-    let _ = ep_confidence(&mass)
-    return 0
+fn require_precise(k: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    k.value
 }
-```
 
-### Automatic Propagation
-
-Inside one expression, and through a *pure helper*, first-order uncertainty propagates by the GUM delta method. A pure helper is an `f64` or struct return whose body is `let`s plus a tail, with no loop, `match`, or closure (KL-11, narrowed 2026-10-13; witnesses `gum_fo_inline_helper_1706.sio` and `gum_fo_struct_helpers_1706.sio`). A general user call still drops the channel: `tests/run-pass/gum_fo_across_call.sio` keeps a `//@ known-failure`. Do not write code that assumes every function call preserves variance.
-
-The intro demo that the tour measured on Madaros is `demos/intro/demo_incerteza.sio` (`measure`, `variance_of`). The library form below is the checked `epistemic::knowledge` surface.
-
-```sio
-use epistemic::knowledge::{Epistemic, ep_mul, ep_val, ep_std}
-
-fn main() -> i32 with IO, Mut, Div, Panic {
-    // Struct-literal form: variance = std_dev^2, confidence integer 0..1000.
-    let length = Epistemic { val: 5.0, variance: 0.01, confidence: 900 }
-    let width = Epistemic { val: 3.0, variance: 0.0025, confidence: 900 }
-    // Uncorrelated GUM delta. Var(area) = w^2*Var(L) + l^2*Var(W) = 0.1525.
-    let area = ep_mul(&length, &width)
-    print("area = ")
-    print_f64(ep_val(&area))
-    print(" std = ")
-    print_f64(ep_std(&area))
-    println("")
-    return 0
+fn accept_floor(k: Knowledge[f64, ε >= 0.5]) -> f64 with Epistemic {
+    k.value
 }
-```
 
-### Confidence-Based Execution
+fn accept_exact_conf(k: Knowledge[f64, ε = 0.75]) -> f64 with Epistemic {
+    accept_floor(k)
+}
 
-```sio
-use epistemic::knowledge::{Epistemic, ep_is_credible, ep_confidence}
+fn accept_bottom(k: Knowledge[f64, ε=⊥]) -> Knowledge[f64, ε=⊥] {
+    k
+}
 
-fn administer_drug(dose: Epistemic) with IO {
-    if ep_is_credible(&dose, 950) {
-        println("high")
-    } else if ep_is_credible(&dose, 800) {
-        println("medium")
-    } else {
-        println("low")
+fn main() -> i32 with IO, Epistemic {
+    let m = measure(10.0, uncertainty: 0.1)
+    let _ = require_precise(m)
+    let _ = accept_exact_conf(Knowledge(2.0, ε = 0.75))
+    let k = knight("unk", 0.0, 1.0, identity: quantity)
+    let b = accept_bottom(k)
+    if b.iv.0 != 0.0 || b.iv.1 != 1.0 {
+        return 1
     }
-}
-```
-
-`ep_is_credible` and `ep_confidence` are the checked names. `inject`, `confirm`, and `error` are not.
-
-### Scaling Epistemic Values
-
-```sio
-use epistemic::knowledge::{Epistemic, ep_scale, ep_val}
-
-fn main() -> i32 with IO {
-    let measurement1 = Epistemic { val: 100.0, variance: 25.0, confidence: 900 }
-    let result = ep_scale(&measurement1, 2.0)
-    print_f64(ep_val(&result))
-    println("")
+    println("BOUNDS_OK")
     return 0
 }
 ```
 
-> Note: the `Source` struct with `instrument` / `calibration_date` / `operator`
-> fields, and `result.provenance.instrument`, are **not** in the checked
-> surface. A standalone provenance model exists in `stdlib/epistemic/prov.sio`
-> (private — it declares no `pub` symbols — so it cannot be imported as a
-> user-facing module); `Epistemic` itself carries only `val`, `variance`, and
-> `confidence`.
+### 4.2 Binary Arithmetic on `Knowledge<f64>`
 
-### Combining Sources: `meet`, `contest`, `retract` (Madaros)
+Two independent `Knowledge<f64>` values combine with `+`, `-`, `*`, `/` under first-order GUM variance (`tests/run-pass/madaros_knowledge_binary_arith.sio`). A mixed operation `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`) is accepted only when the `f64` operand is a compile-time constant (`self-hosted/check/check.sio:11443-11474`).
 
-Two measurements of the same quantity are fused with `meet`, which weighs them by
-generalised least squares over their GUM covariance. Sources that share a component
-(the same calibrant, the same force-field parameters) are correlated through the
-channels they share, and `meet` uses that covariance; it is never assumed away.
+Snippet [`docs/snippets/guide/knowledge_binary_arith.sio`](../snippets/guide/knowledge_binary_arith.sio):
+
+```sio
+fn main() -> i32 with IO, Mut, Div, Epistemic {
+    let x: Knowledge<f64> = measure(2.0, uncertainty: 0.1)
+    let y: Knowledge<f64> = measure(3.0, uncertainty: 0.2)
+    let sum = x + y
+    let prod = x * y
+    let scaled = 2.0 * x
+    if sum.value != 5.0 || prod.value != 6.0 || scaled.value != 4.0 {
+        return 1
+    }
+    println("ARITH_OK")
+    return 0
+}
+```
+
+### 4.3 Declared Knightian Identity (ADR-032 A1.4)
+
+Every `knight(...)` call must declare its `identity:` (`docs/decisions/adr-032-epistemic-typed-core.md:160-200`, `self-hosted/check/check.sio:15450-15557`):
+
+- **`identity: quantity`**: one unknown quantity shared by name across calls and modules. Two declarations with the same name and bounds refer to the same source; conflicting bounds, non-constant bounds, or `lo > hi` are refused with `E314` (`self-hosted/check/check.sio:15577-15610`).
+- **`identity: occurrence(author("label"))`**: one distinct unknown per observation. Arithmetic keeps the source, and two `occurrence(author(...))` calls never share identity, even with the same label.
+- **Missing identity (`E335`)**: `knight("k", 0.0, 1.0)` without `identity:` has no default and is refused (`self-hosted/check/check.sio:15548-15550`).
+- **Invalid occurrence key (`E337`)**: `occurrence(...)` accepts only `author("label")` on `main`; passing a literal, variable, or other expression is refused (`self-hosted/check/check.sio:15551-15553`). An `ObsKey` from a dataset reader `row.key` is specified in ADR-032 A1.4 / ADR-036 S2 and is not yet implemented on `main`.
+
+Refusal [`docs/snippets/guide/knight_missing_identity_e335.sio`](../snippets/guide/knight_missing_identity_e335.sio) (`error[E335]`):
+
+```sio
+fn main() -> i64 with Epistemic {
+    let x = knight("k", 0.0, 1.0)
+    let _ = x.iv.0
+    return 0
+}
+```
+
+Refusal [`docs/snippets/guide/knight_bad_occurrence_key_e337.sio`](../snippets/guide/knight_bad_occurrence_key_e337.sio) (`error[E337]`):
+
+```sio
+fn main() -> i64 with Epistemic {
+    let x = knight("k", 0.0, 1.0, identity: occurrence(42))
+    let _ = x.iv.0
+    return 0
+}
+```
+
+Refusal [`docs/snippets/guide/knight_conflicting_bounds_e314.sio`](../snippets/guide/knight_conflicting_bounds_e314.sio) (`error[E314]`):
+
+```sio
+fn main() -> i64 with Epistemic {
+    let a = knight("k", 0.0, 1.0, identity: quantity)
+    let b = knight("k", 1.0, 2.0, identity: quantity)
+    let _ = a.iv.0 + b.iv.0
+    return 0
+}
+```
+
+### 4.4 Proved-Zero Release (ADR-032 A1.3)
+
+Madaros tracks a symbolic exact-rational linear form `(source, p/q)` for Knightian expressions built from `knight(...)`, `+`, `-`, and `*` by decimal or integer literal constants (`self-hosted/check/check.sio:15627-15813`, `docs/compiler/SC_GRAMMAR_AND_TYPING.md:143`):
+
+- **Cancellation (`Zc`)**: when `identity: quantity` terms with the same name cancel to exact rational `0` (`q1 - q1`, `q1 - q2`, or `0.1 * q1 + 0.2 * q1 - 0.3 * q1`), the `E314` precise-requirement refusal is released. Decimal coefficients are parsed as exact rationals from source text, never binary64 floats (`tests/run-pass/a1_3_release_r3_decimal_rationals.sio`).
+- **Definitional zero (`Zd`)**: multiplying any Knightian value (including `occurrence(author(...))`) by literal `0.0` gives a proved-zero coefficient (`tests/run-pass/a1_3_release_zd_author.sio`).
+- **No cancellation for `occurrence(author(...))`**: `s - s` and `s1 - s2` for `occurrence(author("..."))` never merge and remain refused with `E314` (`tests/compile-fail/a1_3_refuse_author_same_binding.sio`, `tests/compile-fail/a1_3_refuse_r6_author_pair.sio`).
+- Non-linear products (`K * K`), runtime scalar factors (`E313`), division, `var` reassignments, branch joins, and opaque calls have unknown form and keep `E314`.
+
+Snippet [`docs/snippets/guide/knight_identity_quantity_release.sio`](../snippets/guide/knight_identity_quantity_release.sio):
+
+```sio
+fn require_precise(v: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    v.value
+}
+
+fn main() -> i32 with IO, Epistemic {
+    let q1 = knight("lod_A", 0.0, 0.5, identity: quantity)
+    let q2 = knight("lod_A", 0.0, 0.5, identity: quantity)
+
+    // Same-identity cancellation (Zc) releases the E314 precise-requirement refusal.
+    let v1 = require_precise(q1 - q1)
+    let v2 = require_precise(q1 - q2)
+
+    // Exact decimal rational cancellation: 1/10 + 2/10 - 3/10 = 0 (Zc),
+    // so the affine interval width r3.iv.1 - r3.iv.0 is 0.0 even though IEEE binary64
+    // evaluation of 0.1*x + 0.2*x - 0.3*x is non-zero.
+    let r3 = 0.1 * q1 + 0.2 * q1 - 0.3 * q1
+    let _ = require_precise(r3)
+
+    if v1 != 0.0 || v2 != 0.0 || (r3.iv.1 - r3.iv.0) != 0.0 {
+        return 1
+    }
+    println("RELEASE_OK")
+    return 0
+}
+```
+
+Snippet [`docs/snippets/guide/knight_identity_occurrence_zd.sio`](../snippets/guide/knight_identity_occurrence_zd.sio):
+
+```sio
+fn require_precise(v: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    v.value
+}
+
+fn main() -> i32 with IO, Epistemic {
+    let s = knight("lod", 0.0, 0.5, identity: occurrence(author("lab2/s5")))
+    // A literal 0.0 factor (Zd) gives a proved-zero coefficient without cancelling identities.
+    let v = require_precise(0.0 * s)
+    if v != 0.0 {
+        return 1
+    }
+    println("OCC_ZD_OK")
+    return 0
+}
+```
+
+Refusal [`docs/snippets/guide/knight_author_no_cancel_e314.sio`](../snippets/guide/knight_author_no_cancel_e314.sio) (`error[E314]`):
+
+```sio
+fn require_precise(v: Knowledge[f64, ε < 0.5]) -> f64 with Epistemic {
+    v.value
+}
+
+fn main() -> i64 with IO, Epistemic {
+    let s = knight("lod", 0.0, 0.5, identity: occurrence(author("lab2/s5")))
+    println(require_precise(s - s))
+    return 0
+}
+```
+
+### 4.5 `require` vs `requireExact`
+
+In Sounio Core (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:40-41, 89-92` and `formal/SCCore.lean:1599-1604`):
+
+- **`require(e)`** admits `num` and aleatory `Knowledge[A; ∅]` (as well as Knightian values whose every term has a proved-zero coefficient), because GUM variance is a precise bound. It refuses any live Knightian term or `Unknown` (`E314` in Madaros). In `.sio` source, this is written as passing `e` to a parameter typed `Knowledge[f64, ε < x]` (or `ε >= x` / `ε = x`, `self-hosted/check/check.sio:5355-5367`, `tests/run-pass/a1_3_release_r1_self_cancel.sio:16-18`) or `require_confidence(k, p)` (`self-hosted/check/check.sio:1572`).
+- **`requireExact(e)`** admits only `num` or `Knowledge[∅; ∅]` — no aleatory or Knightian source at all (`formal/SCCore.lean:1603-1604`). `requireExact` is currently an SC / Lean Core construct rather than a `.sio` surface keyword; on the `.sio` surface, exact scalar requirements accept compile-time constant `f64` operands (`self-hosted/check/check.sio:11443-11474`).
+
+### 4.6 Correlated Uncertainty (`E230`, `E236`) and Non-Constant `f64` (`E313`)
+
+- **`E230` (anti-garbling)**: independence-assuming `Knowledge` operations (`+`, `*`, `/`, or `-` where shared sources are not provably same-signed) refuse operands that share a measurement noise source (`self-hosted/check/check.sio:20113, 27537-27554`, `tests/compile-fail/ident_repeated_id_e230.sio`).
+- **`E236` (`with Correlated`)**: reusing the exact same `Knowledge` identifier in a binary arithmetic expression (`x + x`) additionally requires `with Correlated` on the enclosing function (`self-hosted/check/check.sio:11515-11550`).
+- **`E313` (non-constant `f64`)**: in `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`), the `f64` operand is exact only if it is a float literal, its negation, or a unique unshadowed module-level `let`/`const` initialized to a float literal or its negation (`self-hosted/check/check.sio:11443-11513`). Any runtime `f64` (such as a function parameter or local variable) is refused with `E313`.
+
+Refusal [`docs/snippets/guide/knowledge_shared_source_e230.sio`](../snippets/guide/knowledge_shared_source_e230.sio) (`error[E230]`):
+
+```sio
+fn id(x: Knowledge<f64>) -> Knowledge<f64> {
+    x
+}
+
+fn main() -> i64 with Epistemic {
+    let a = measure(10.0, uncertainty: 1.0)
+    let p = id(a)
+    let q = id(a)
+    let s = p + q
+    let _ = s.value
+    return 0
+}
+```
+
+Refusal [`docs/snippets/guide/knowledge_runtime_f64_e313.sio`](../snippets/guide/knowledge_runtime_f64_e313.sio) (`error[E313]`):
+
+```sio
+fn scale(k: Knowledge<f64>, s: f64) -> Knowledge<f64> {
+    k * s
+}
+
+fn main() -> i64 with Epistemic {
+    let k = measure(5.0, uncertainty: 0.1)
+    let r = scale(k, 2.0)
+    let _ = r.value
+    return 0
+}
+```
+
+### 4.7 Combining Sources: `meet`, `contest`, and `retract` (ADR-016)
+
+Measured channels extracted with `.value` fuse via generalized least squares using `meet(a, b)` (which refuses inconsistent sources at `E_n > 1` unless `consistency:` is overridden with a positive numeric literal, `E305`, or via `meet_birge`). Disagreeing sources are held in `contest(x, y, z)` and narrowed explicitly with `retract(c, y, because: "...")` (`E306`, `tests/run-pass/epistemic_meet_gls.sio`, `tests/run-pass/epistemic_contest_retract.sio`).
+
+Snippet [`docs/snippets/guide/knowledge_meet_contest.sio`](../snippets/guide/knowledge_meet_contest.sio):
 
 ```sio
 fn main() -> i32 with IO, Mut, Div, Panic, Epistemic {
     let k0 = measure(10.0, uncertainty: 0.3)
     let k1 = measure(10.4, uncertainty: 0.4)
-    let a = k0.value
-    let b = k1.value
-    let m = meet(a, b)                 // 10.144, variance 0.0576
-    print_f64(m)
-    print_f64(variance_of(m))
-    print_f64(en_of(a, b))             // 0.4: E_n at k = 2
+    let m = meet(k0.value, k1.value)
+    let _ = variance_of(m)
+    let _ = en_of(k0.value, k1.value)
+
+    let c0 = measure(1.0, uncertainty: 0.1)
+    let c1 = measure(1.3, uncertainty: 0.1)
+    let c2 = measure(0.8, uncertainty: 0.1)
+    let x = c0.value
+    let y = c1.value
+    let z = c2.value
+    let c = contest(x, y, z)
+    let c_clean = retract(c, y, because: "reference standard out of calibration")
+    let _ = meet(c_clean)
+    println("MEET_OK")
     return 0
 }
 ```
 
-`meet` refuses at run time, printing the sources and the statistic, when two
-sources are inconsistent (`E_n > 1` at `k = 2`; declare another limit with
-`consistency: 2.0`) or when a GLS weight is negative (strongly correlated sources:
-the fusion would fall outside them). `meet_birge(...)` instead expands the result by
-the Birge ratio. `birge_of(...)` and `neff_of(...)` (effective number of independent
-sources, `1ᵀR⁻¹1`) return the statistics.
-
-Sources that disagree are carried, not combined: `let c = contest(a, b, d)` has type
-`Contest<f64>` and is never used as a value. The statistics accept it
-(`birge_of(c)`), and `retract(c, d, because: "...")` is the only way out; `meet(c)`
-fuses what is left. Semantics: [ADR-016](../decisions/adr-016-epistemic-merge-and-provenance-trust.md);
-proofs: `formal/EpistemicCorr.lean`.
-
 ---
 
-## 4. Effect System
+## 5. Stdlib Epistemic API and Units
 
-Sounio tracks side effects in the type. The checked cases are `IO`, `Mut`, `Div`, and `Panic` (`effects.subtyping` and `effects.diagnostics` in the claim registry). Declare them with `with`. There is no checked `fs` module, no `http.get(url).await`, and no user-facing `effect` / `handle` block in this tutorial. Those snippets were removed because they are not backed by a `run-pass` test.
+Alongside compiler-checked `Knowledge<T>`, the standard library provides:
 
-```sio
-fn greet() -> i32 with IO {
-    println("Hello, Sounio")
-    return 0
-}
+- **`epistemic::knowledge`** (`stdlib/epistemic/knowledge.sio`): the `Epistemic { val: f64, variance: f64, confidence: i64 }` record (confidence 0..1000) and free functions `ep_measured`, `ep_certain`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, plus covariance-aware `ep_*_cov` (`tests/run-pass/ep_gum_covariance.sio`).
+- **`epistemic::affine`** (`stdlib/epistemic/affine.sio`): affine source tracking (`tests/run-pass/affine_shared_source_add.sio`).
+- **`units::lib`** (`stdlib/units/lib.sio`): runtime `Quantity { value, uncertainty, dim: UnitDim }` with `dim_*()`, `quantity_add/sub/mul/div`, and `convert_*_to_*` (`tests/stdlib/units/test_units_stdlib.sio`). Note that Madaros also supports derived unit annotations such as `f64<m/s>` and `f64<mol/cm3>` (`tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`), though bare `let d: m = 100.0` remains rejected under Madaros (`#2752`).
 
-fn increment(x: &!i32) with Mut {
-    *x = *x + 1
-}
-
-fn divide(a: i32, b: i32) -> i32 with Div, Panic {
-    if b == 0 {
-        panic("Division by zero")
-    }
-    a / b
-}
-```
-
-A function that calls another must declare at least the effects it uses. `println` needs `IO`.
-
----
-
-## 5. Units of Measure
-
-Units are a fixture-backed prototype (`units.measure` in the claim registry). They are not a finished dimensional type system, and the two engines do not agree.
-
-- **Default Madaros** does not accept the intro demo. Measured 2026-10-15: `souc check demos/intro/demo_unidades.sio` exits 1 with `error[E001]` "this binding expects a different type" (expected `f64`, found `f64`) on `let distance: m = 100.0` (#2752). The diagnostic does not name the unit.
-- **lean_single** runs that demo: `unit velocity = m / s` type-checks, and `m + s` is rejected. A multiply assigned to a derived unit is still accepted and prints a wrong-dimension number (#2751). Do not treat lean_single units as sound.
-- **KL-13 is closed** for derived declarations and derived annotations (`f64<m/s>`, `mol/cm3`), with pins `tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`, `tests/compile-fail/unit_derived_annotation_refuse_add.sio`, `tests/frontend/unit_derived_velocity_decl_current_source.sio`, and `tests/frontend/unit_f64_unit_expr_velocity_current_source.sio`. Closing KL-13 did not close #2752.
-
-The runtime `Quantity` + `dim_*()` form below is the complementary representation. It checks compatibility at runtime inside `quantity_add`, not as the static `m` / `s` spelling.
-
-### Basic Units (Quantity form)
-
-```sio
-use units::lib::*   // dim_mass, dim_length, dim_time, quantity_new, quantity_div, ...
-
-let distance = quantity_new(100.0, 0.0, dim_length())  // meters
-let time     = quantity_new(10.0,  0.0, dim_time())     // seconds
-let velocity = quantity_div(distance, time)
-
-// Runtime unit compatibility (checked by quantity_add via assert(dim_eq) /
-// quantity_is_compatible).
-let mass  = quantity_new(5.0, 0.0, dim_mass())
-let force = quantity_mul(mass, quantity_new(9.8, 0.0, dim_acceleration()))
-
-// Dimension mismatch panics at runtime inside quantity_add (assert dim_eq):
-let invalid = quantity_add(distance, time)  // runtime panic, not a compile-time error
-```
-
-### Custom Units (Quantity form)
-
-> `mg` is supported as a unit spelling and tested in `tests/run-pass/unit_same_add.sio`
-> (which declares and uses only `mg`); `mL` is declared in `stdlib/units/pharmacological.sio`.
-> The `unit Clearance = L/h`
-> and `mg*h/L` derived-declaration syntax exists but is not yet covered by a
-> run-pass fixture. The runtime `Quantity` with `dim_*()` dimensions
-> (`stdlib/units/lib.sio`) is the complementary representation.
-
-```sio
-use units::lib::*;
-
-let dose    = quantity_new(0.0005, 0.0, dim_mass())              // 500 mg = 5e-4 kg
-let volume  = quantity_new(2.5e-4, 0.0, UnitDim {
-    mass: 0, length: 3, time: 0, temperature: 0, amount: 0, current: 0, luminosity: 0,
-})                                                                 // 250 mL = 2.5e-4 m^3
-let concentration = quantity_div(dose, volume)
-
-// Units in function signatures — pass Quantity directly.
-fn calculate_clearance(dose: Quantity, auc: Quantity) -> Quantity
-    with Mut, Div, Panic
-{
-    quantity_div(dose, auc)
-}
-```
-
-### Unit Conversions
-
-```sio
-use units::lib::*   // exports both dim_* and convert_*_to_* free functions.
-
-let distance_m     = 1000.0                     // bare f64 (number space)
-let distance_cm_equiv = convert_m_to_cm(distance_m)   // 100000.0
-
-let temp_c = 25.0
-let temp_k = convert_celsius_to_kelvin(temp_c)        // 298.15
-let temp_c_equiv = convert_kelvin_to_celsius(temp_k)  // 25.0 (round-trip back to °C)
-```
-
-> `convert(value)` is not in the checked surface. The shipped conversions are
-> named free functions: `convert_m_to_cm`, `convert_kg_to_g`,
-> `convert_celsius_to_kelvin`, etc. See `stdlib/units/lib.sio`.
-
----
-
-## 6. Scientific Computing
-
-These notes name source files. They were not re-run on 2026-10-15. Do not treat a directory listing as a passing gate.
-
-### Epistemic Arithmetic
+Snippet [`docs/snippets/guide/stdlib_epistemic_api.sio`](../snippets/guide/stdlib_epistemic_api.sio):
 
 ```sio
 use epistemic::knowledge::{
-    Epistemic, ep_measured, ep_add, ep_mul, ep_sqrt_ep, ep_val, ep_std
-}
-use epistemic::propagate::{exp}
-
-// Measurements with uncertainty (canonical free-fn form).
-let x = ep_measured(10.0, 0.5)
-let y = ep_measured(5.0,  0.2)
-
-// All operations propagate uncertainty via GUM delta method.
-let sum      = ep_add(&x, &y)                  // Var(sum) = Var(x)+Var(y)  (uncorrelated)
-let product  = ep_mul(&x, &y)                  // Var(prod) = y^2 Var(x) + x^2 Var(y)  (uncorrelated)
-let sqrt_x   = ep_sqrt_ep(&x)                 // Var(sqrt(x)) = Var(x)/(4 x)
-let exp_val  = exp(x)                          // Epistemic -> Epistemic via GUM delta propagation
-
-// print takes one argument. ep_std needs Mut, Div, Panic on the caller.
-print_f64(ep_val(&sqrt_x))
-```
-
-> Note: `Knowledge::new(...)` is aspirational; the canonical constructor is
-> `Epistemic { val, variance, confidence }` (`tests/run-pass/ep_gum_covariance.sio`)
-> or `ep_measured(val, std_dev)`. Epistemic-aware `sqrt`/`exp` are provided as
-> `ep_sqrt_ep` (in `epistemic::knowledge`) and `exp` (in `epistemic::propagate`);
-> there is no `f64::exp` builtin and no scalar `*` operator on `Epistemic`.
-
-### ODE Solvers
-
-> **Source-tracked surface.** `stdlib::ode` is present in the repository as a
-> set of submodules — `rk4.sio`, `tsit5.sio`, `bdf.sio`, `epistemic.sio`,
-> `solver.sio`, `solvers.sio`, and `pbpk3_stable.sio` — that provide RK4, RK45,
-> Tsit5, BDF, epistemic integration, and PBPK sources. Note: `stdlib/ode/lib.sio`
-> itself only re-exports the epistemic PK-fit functions (`epistemic_pk_fit`,
-> `epistemic_pkpd_fit`); import the solvers from their defining submodules, not
-> from `lib.sio` as a solver entry point: the RK4 solver lives in `ode::rk4`
-> (`rk4_step`, `rk4_integrate`), and the adaptive (RK45) and BDF wrappers live in
-> `ode::solver` (`solve_rk45_exp_decay`, `solve_bdf1_exp_decay`,
-> `default_options`). Note that `ode::tsit5` only exports its test `main` and
-> `ode::bdf` exports no public functions, so do not import solvers from
-> `ode::tsit5` or `ode::bdf`. The shipped
-> source-tracked uncertainty propagation
-> lives in `stdlib/epistemic/affine` (anchor: `tests/run-pass/affine_shared_source_add.sio`,
-> `affine_product_delta.sio`).
-
-### Linear Algebra
-
-> **Source-tracked surface.** `stdlib::linalg` is present (`matrix.sio`,
-> `vector.sio`, `eigen.sio`, `factorize.sio`) with host-side matrix/vector and
-> eigendecomposition APIs. GPU-accelerated matrix primitives also live in
-> `stdlib/gpu/clifford_kernel.sio` (`cl_gpu_mul_batch`, `cd_gpu_count_tk`) and
-> `stdlib/gpu/sedenion_kernels.sio` (`sed_f3_batch`); see
-> `examples/gpu/vec_add.sio` and `examples/gpu.sio` for the canonical kernel
-> surface.
-
-### Signal Processing
-
-> **Source-tracked surface.** `stdlib::signal` is present and
-> `stdlib/signal/lib.sio` publicly re-exports FFT construction, forward/inverse
-> transforms, magnitude, phase, power spectrum, and epistemic FFT APIs. The
-> shipped GPU FFT also lives in `stdlib/gpu/fft.sio`. For general numeric
-> transforms of epistemic values (e.g. `ep_sqrt_ep`, `ep_square`, `ep_merge`,
-> `ep_*_cov` from `epistemic::knowledge`), see
-> `tests/run-pass/ep_gum_covariance.sio` — these are scalar epistemic arithmetic
-> helpers, not signal transforms; the canonical FFT/signal API is the
-> `signal::lib` re-export shown above.
-
----
-
-## 7. Advanced Features
-
-The blocks below are not the checked onboarding surface. Refinements fall back to runtime checks, and `souc run` does not enforce `where` (#2753). Closures and trait bounds are not a safe user surface. `TOUR.md` §6 measured GPU emission as an empty-body skeleton, not the kernel below. Read the status table in [programming.md](programming.md) before copying any of this section.
-
-### Refinement Types
-
-```sio
-// Refinement types add logical predicates
-type Positive = { x: i32 | x > 0 }
-type Even = { x: i32 | x % 2 == 0 }
-
-fn sqrt(x: Positive) -> f64 {
-    // Compiler ensures x > 0
-    math.sqrt(x as f64)
+    Epistemic, ep_measured, ep_add, ep_mul, ep_div, ep_merge, ep_val, ep_std, ep_is_credible
 }
 
-// ERROR at compile time
-// sqrt(-5)  // Type error: -5 is not Positive
-```
-
-### Linear Types
-
-> **Checked surface.** `linear struct FileHandle { … }` is part of the checked
-> source surface — `tests/run-pass/linear_balanced_branches.sio` uses it
-> directly, and shipped runtime code uses linear structs extensively. The
-> `linear` keyword enforces single-use ownership at check time (the checker emits
-> `E039` for use-after-consumption and `E040` for an unconsumed linear value).
-> For file handle ownership in source, see `stdlib/coordination/fleet_transaction.sio`
-> (which uses `linear struct`); for a minimal linear-struct field-access example, see
-> `tests/run-pass/linear_struct_field_access.sio`.
-
-```sio
-linear struct FileHandle {
-    fd: i32
-}
-
-fn close(handle: FileHandle) {
-    os.close(handle.fd)
-}
-
-let file = open("data.txt")
-close(file)
-// Source-tracked ownership is enforced at check time; the compiler emits E039
-// for use-after-consumption (and E040 if a linear value is left unconsumed).
-```
-
-### GPU Computing
-
-Do not copy a `kernel fn` from this tutorial. Two records disagree, and this pass did not re-run either:
-
-- `TOUR.md` §6, measured 2026-10-04: `souc build --backend gpu` emits PTX only for kernels with empty bodies.
-- `CLAUDE.md` §13, older note: `examples/kernel_vec_add.sio` was reported as valid PTX under Madaros.
-- Root `README.md`, reconciled 2026-10-11: scoped Spark evidence for GPU/Pireus; the generic GPU CLI needs its own status.
-
-### Generic Programming
-
-Generics are prototype in the claim registry. The block below is not the stable surface. Payload-bearing return types are KL-20.
-
-```sio
-// Generic functions
-fn map<T, U>(array: [T], f: fn(T) -> U) -> [U] {
-    let result = []
-    for item in array {
-        result.push(f(item))
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let dose = ep_measured(500.0, 2.5)
+    let volume = ep_measured(50.0, 0.2)
+    let conc = ep_div(&dose, &volume)
+    let sum = ep_add(&dose, &dose)
+    let prod = ep_mul(&dose, &volume)
+    let fused = ep_merge(&dose, &dose)
+    let _ = ep_val(&conc)
+    let _ = ep_std(&sum)
+    let _ = ep_val(&prod)
+    if ep_is_credible(&fused, 800) {
+        println("EP_OK")
+        return 0
     }
-    result
+    return 1
 }
+```
 
-// Generic structs
-struct Pair<T, U> {
-    first: T,
-    second: U,
-}
+Snippet [`docs/snippets/guide/units_quantity_runtime.sio`](../snippets/guide/units_quantity_runtime.sio):
 
-// Trait constraints
-trait Numeric {
-    fn add(self, other: Self) -> Self
-    fn mul(self, other: Self) -> Self
-}
+```sio
+use units::lib::*
 
-fn dot_product<T: Numeric>(a: [T], b: [T]) -> T {
-    let sum = T::zero()
-    for i in 0..a.len() {
-        sum = sum + a[i] * b[i]
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let distance = quantity_new(100.0, 0.5, dim_length())
+    let time = quantity_new(10.0, 0.1, dim_time())
+    let velocity = quantity_div(distance, time)
+    if !dim_eq(velocity.dim, dim_velocity()) {
+        return 1
     }
-    sum
+    println("UNITS_OK")
+    return 0
 }
 ```
 
 ---
 
-## Next Steps
+## 6. Coming in the Next Release and Planned Changes
 
-### Continue Learning
-- **[Programming Guide](programming.md)** - Complete reference
-- **[Standard Library](../reference/STDLIB_REFERENCE.md)** - API documentation
-- **[Examples](../../examples/)** - Real-world code
+### Coming in the Next Release (PR #3939 / train 10 — not yet on `main`)
 
-### Start Building
-- Try the [medical examples](../../examples/medlang/) for PK/PD modeling
-- Explore [GPU examples](../../examples/gpu/) for high-performance computing
-- Check [connectivity examples](../../examples/connectivity/) for brain-network analysis
+Checked on `main` (rebasing cleanly up to `99af926767`): `drop_uncertainty` and Decision 22's integer truncation refusal are not yet in `self-hosted/` on `main` (note that `E350` on `main` at `99af926767` is currently assigned to Box-Kite CMS kernel-axis checks from PR #3935). Under **Decision 22** (PR #3939 / train 10):
 
-### Get Help
-- **[FAQ](../FAQ.md)** - Common questions
-- **[Glossary](../GLOSSARY.md)** - Term definitions
-- **[GitHub Issues](https://github.com/sounio-lang/sounio/issues)** - Bug reports & questions
+- Integer types will inherit uncertainty when derived from uncertain values.
+- Implicit truncation of an uncertain value to an integer will be refused unless a rounding/truncation method is named (`E350`–`E353` in PR #3939).
+- `drop_uncertainty(x, reason: "...")` will be the explicit, audited boundary for discarding uncertainty with a stated reason.
+
+### Planned (Not Yet Implemented)
+
+- **Decision 25**: `measure(..., uncertainty: 0.0)` will be refused; exactness must be written explicitly rather than disguised as zero uncertainty. (On `main`, `measure(val, uncertainty: 0.0)` is still accepted.)
+- **Dataset `ObsKey` and `row.censored` (ADR-032 A1.4, ADR-036 S2)**: `dataset(path, sha256: ..., key: ...)` yielding unforgeable `ObsKey`s from `row.key` and `row.censored(col, lod:)` is specified in [ADR-032](../decisions/adr-032-epistemic-typed-core.md#a14-every-knightian-source-declares-its-identity) and not yet implemented (`self-hosted/check/check.sio:15550`).
 
 ---
 
-*Welcome to epistemic computing. Now go build something that knows its own uncertainty.*
+## Next
+
+- [Compiler Diagnostics Reference](../reference/diagnostics.md)
+- [Getting Started](../GETTING_STARTED.md)
+- [Cookbook](../COOKBOOK.md)
+- [FAQ](../FAQ.md)
+- [Glossary](../GLOSSARY.md)

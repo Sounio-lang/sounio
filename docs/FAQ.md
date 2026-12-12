@@ -9,34 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.faq
 
 # Frequently Asked Questions
 
-Common questions about Sounio and epistemic computing.
-
-> **Canonical epistemic API.** The checked public surface for epistemic values
-> is `epistemic::knowledge` (free-fn form: `ep_measured`, `ep_val`, `ep_std`,
-> `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov` for
-> covariance-aware GUM), anchored by
-> `tests/stdlib/epistemic/test_knowledge_madaros_import_e2e.sio` and
-> `tests/run-pass/ep_gum_covariance.sio`. The legacy
-> `epistemic::lib` surface (`epistemic_std`, `add_epistemic`) is exercised by
-> `tests/stdlib/epistemic/test_core_e2e.sio` (a `//@ run-pass` test collected by
-> `scripts/dev/run_sio_test_suite.sh`) but is a legacy surface separate from the
-> canonical `epistemic::knowledge` API. `mul_epistemic` and `fuse_measurements`
-> are part of `epistemic::lib` but are not exercised by that test
-> (`fuse_measurements` is private; `mul_epistemic` is public but untested).
-> `with_confidence` operators are not the checked public surface.
-> Units are a prototype. KL-13 closed derived annotations; default Madaros
-> still rejects `let d: m = 100.0` (#2752). They do not yet prevent every
-> dimensional error.
-
-## Table of Contents
-
-- [General](#general)
-- [Language Features](#language-features)
-- [Epistemic Computing](#epistemic-computing)
-- [Tooling](#tooling)
-- [Performance](#performance)
-- [Interoperability](#interoperability)
-- [Contributing](#contributing)
+Common questions about Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
 
 ---
 
@@ -44,421 +17,89 @@ Common questions about Sounio and epistemic computing.
 
 ### What is Sounio?
 
-Sounio is a systems programming language designed for **epistemic computing**—computation that explicitly tracks uncertainty, confidence, and provenance. It's particularly suited for scientific computing, where knowing *how confident* you are in a result is as important as the result itself.
-
-### Why create a new language?
-
-Existing languages treat uncertainty as an afterthought (manual error propagation, separate libraries). Sounio makes epistemic integrity **foundational**:
-- `Epistemic` (stdlib `epistemic::knowledge`) tracks point estimate, variance, and integer confidence 0–1000; free-fn arithmetic (`ep_add`, `ep_mul`, ...) propagates variance via GUM delta method
-- Effect system tracks computational side effects
-- Units of measure are a prototype. They reject some mismatches and still accept others (#2751, #2752)
-- First-class support for scientific workflows
+Sounio is a self-hosted scientific programming language whose compiler, **Madaros**, tracks measurement uncertainty (aleatory and Knightian), units, and effects in the type system (`self-hosted/compiler/main.sio`, `self-hosted/check/check.sio`).
 
 ### What is the maturity status?
 
-**Status: research language (pre-1.0).** APIs may change; not recommended for production use.
+**Status: research language (pre-1.0).** APIs may change; not recommended for production use (`docs/guide/LLM_PROGRAMMING_GUIDE.md:17`). Toolchain releases follow [ADR-018](decisions/adr-018-release-cycle-and-versioning.md) and `CHANGELOG.md` (`3.0.0`). Native prebuilt execution is Linux x86-64; Apple Silicon uses a separate source-built route ([`docs/compiler/MADAROS_MACOS_ARM64.md`](compiler/MADAROS_MACOS_ARM64.md)).
 
-That is the only public maturity line. It does not name a compiler version. Earlier answers to this question did, and those version strings are not restated here. Native execution of the committed prebuilt is Linux x86-64; other targets have their own notes. Feature evidence is route-specific.
+### How does Sounio differ from Rust?
 
-- Core language and science lanes are artifact-backed where a named test says so
-- GPU: not re-run on 2026-10-15. `TOUR.md` §6 measured an empty-body PTX skeleton. The root README records scoped Spark evidence only.
-- No JIT tier — Cranelift is not compiled in any checked artifact (measured 2026-08-27)
-- The repo-wide checkpoint includes self-hosted render/bootstrap proofs and the skills/dispatch wave
-- Advanced or alternate-build features such as LLVM, SMT, and LSP remain profile-dependent
-- Public docs should still track the exact artifact and gate behind each claim
-
-See [Honest Status](../README.md#honest-status) for route-specific evidence. That section is not a second maturity line.
-
-### How does Sounio compare to Rust?
-
-| Feature | Sounio | Rust |
-|---------|--------|------|
-| Memory safety | ✅ Yes | ✅ Yes |
-| Ownership system | Linear/affine types | Borrow checker |
-| Mutability syntax | `var x` | `let mut x` |
-| Reference syntax | `&!T` (exclusive) | `&mut T` |
-| Epistemic types | ✅ Built-in | ❌ Manual libraries |
-| Effect system | ✅ Algebraic effects | ❌ (traits only) |
-| Units of measure | ✅ First-class | ❌ (F# has it) |
-| Macros | 🚧 Planned | ✅ Proc macros |
-| Ecosystem | 🌱 Growing | 🌳 Mature |
-
-**When to use Sounio**: Scientific computing, uncertainty quantification, PK/PD modeling
-**When to use Rust**: General systems programming, mature ecosystem needed
+| Concept | Sounio | Rust | Evidence |
+|---|---|---|---|
+| Mutable variable | `var x` | `let mut x` | `E003`, `self-hosted/parser/stmts.sio` |
+| Exclusive reference | `&!T` | `&mut T` | `E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio` |
+| Macros | No Rust macros (`println(...)`, `assert(...)`) | `println!(...)`, `assert!(...)` | `E043`, `tests/compile-fail/parser_rust_macro.sio` |
+| Epistemic values | Built-in `Knowledge<T>` + `epistemic::knowledge` | External libraries | `self-hosted/check/check.sio`, `stdlib/epistemic/knowledge.sio` |
+| Effects | Algebraic effects (`with IO, Mut, Div, Panic, Epistemic`) | Traits / async | `E035`, `self-hosted/check/effects.sio` |
+| Resource ownership | Linear and affine structs | Borrow checker | `E039`, `E040`, `E268` |
 
 ---
 
 ## Language Features
 
-### Why `var` instead of `let mut`?
+### Does Sounio have algebraic effect handlers?
 
-Sounio emphasizes immutability-by-default more strongly:
-```sio
-let x = 10      // Immutable (like Rust's `let`)
-var y = 20      // Mutable (Rust's `let mut`)
-```
+Yes, within Madaros's current scalar `i64` handler backend (`tests/run-pass/fx2b_op_args.sio`, `docs/spec/S07_EFFECT_HANDLERS.md`). Handlers are deep with linear one-shot `resume` (`E290`–`E299`).
 
-`var` is shorter and more distinct, making mutable variables visually obvious.
+### Does Sounio support generics, traits, and payload enums?
 
-### Why `&!T` instead of `&mut T`?
-
-Consistency and clarity:
-- `&T` - shared (immutable) reference
-- `&!T` - exclusive (mutable) reference
-
-The `!` visually indicates "caution: mutation happening."
-
-### Does Sounio have macros?
-
-Not yet. Planned for post-1.0. Design goals:
-- Hygienic (like Rust)
-- Syntax-aware (not text substitution)
-- Support for DSL embedding (like MedLang)
-
-### Can I use async/await?
-
-Not as a checked user surface. `http.get(url).await` and payload `Result<Data>` are not backed by a `run-pass` test. Do not copy them. The checked effects are `IO`, `Mut`, `Div`, and `Panic`.
+- **Generic functions**: explicit turbofish calls (`first::<i64, i64>(...)`) are supported (`tests/run-pass/generics_multi_param.sio`, `docs/snippets/guide/generics_and_fn_refs.sio`).
+- **Generic struct methods**: Madaros specializes inherent `impl S<T>` methods when the receiver's concrete instance type is known (`CHANGELOG.md`).
+- **Payload enums**: non-generic payload enums compile to tagged cells under Madaros (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `E277`–`E280`, `E264`). Generic enums do not parse yet.
 
 ### Does Sounio have a package manager?
 
-Partially. Local package support is checked: `tools/sounio-pkg/sounio-pkg`
-can create, build, check, and test local packages, and the compiler has a
-gated local package-import path for packages under `packages/*`.
-
-There is no launched public package registry yet. Publishing, login, hosted
-search, and broad dependency-resolution workflows remain design/prototype
-surfaces.
+Local package support is checked: `tools/sounio-pkg/sounio-pkg` can create, build, check, and test local packages, and `./bin/souc init <name>` creates a `sounio.toml` project (`bin/souc:130-166`). There is no launched public package registry yet.
 
 ---
 
 ## Epistemic Computing
 
-### What is "epistemic computing"?
+### What is the difference between aleatory (`A`) and Knightian (`K`) uncertainty?
 
-Computing that explicitly represents **what we know** and **how well we know it**. The shipped `Epistemic` value carries a point estimate, its variance, and an integer confidence score (see the Epistemic Types section). The broader paradigm also tracks provenance (where data came from); the current `Epistemic` struct does not expose a provenance field — `stdlib/epistemic/prov.sio` is a separate, private model (no `pub` symbols).
+- **Aleatory (`A`)**: probabilistic measurement uncertainty created with `measure(val, uncertainty: sd)`. Propagates GUM first-order variance and satisfies precise bounds such as `Knowledge[f64, ε < 0.5]`.
+- **Knightian (`K`)**: bounded unknown values with no probability distribution, created with `knight(name, lo, hi, identity: ...)`. Carries `ε = ⊥` and is refused by precise requirements with `E314` unless every Knightian term has a symbolic proved-zero coefficient (`Zd` or `Zc`, ADR-032 A1.3).
 
-### Do I have to use Epistemic everywhere?
+### Why must `knight(...)` specify `identity:`?
 
-No! Use it where uncertainty matters:
-```sio
-use epistemic::knowledge::{ep_measured}
+Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15450-15557`), `knight(name, lo, hi)` without `identity:` has no default and is refused with `E335`:
 
-// Computational geometry - exact
-let angle = 90.0  // degrees
+- `identity: quantity` names one unknown shared across calls and modules (`q1 - q2` cancels with `Zc` and releases `E314`).
+- `identity: occurrence(author("label"))` names a distinct unknown per observation (never merges or cancels; `s - s` remains refused with `E314`).
+- Non-`author` occurrence keys (such as `occurrence(42)`) are refused with `E337` until dataset `ObsKey` (`row.key`, ADR-036 S2) is implemented.
 
-// Scientific measurement - uncertain (canonical free-fn form)
-let temperature = ep_measured(37.2, 0.1)
-// Note: ep_measured stores variance = std^2; Epistemic has no provenance field,
-// and provenance is NOT part of the checked public surface — stdlib/epistemic/prov.sio
-// is a private/internal PROV model (no `pub` symbols) and cannot be imported as a
-// user-facing module.
-```
+### Why did `x + x` or `k * s` fail on `Knowledge<f64>`?
 
-### How is uncertainty propagated?
+- **`E230`**: adding, multiplying, or dividing two `Knowledge` values that share an underlying measurement noise source violates independence (`tests/compile-fail/ident_repeated_id_e230.sio`). Reusing the exact same identifier also requires `with Correlated` (`E236`).
+- **`E313`**: mixing `Knowledge<f64>` with a runtime `f64` variable or parameter is refused because a plain `f64` carries no uncertainty metadata (`self-hosted/check/check.sio:11443-11513`). Only float literals, negated float literals, and unique unshadowed module-level `let`/`const` float literals are treated as exact constants.
 
-Automatically, using the **GUM** (Guide to Uncertainty in Measurement) standard:
-```sio
-use epistemic::knowledge::{Epistemic, ep_add, ep_mul}
+### What is the difference between `Knowledge<T>` and `epistemic::knowledge::Epistemic`?
 
-// Constructor (struct-literal form) — variance = std^2, confidence integer 0..1000.
-let x = Epistemic { val: 10.0, variance: 0.25, confidence: 900 }
-let y = Epistemic { val:  5.0, variance: 0.04, confidence: 900 }
+- `Knowledge<T>` (`measure`, `knight`, `Knowledge(...)`) is the compiler-checked epistemic type in `self-hosted/check/check.sio` that tracks `A` and `K` source sets, `E230`, `E313`, `E314`, `E335`, `E337`.
+- `epistemic::knowledge::Epistemic` (`stdlib/epistemic/knowledge.sio`) is the standard-library record `{ val: f64, variance: f64, confidence: i64 }` with free functions `ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, and covariance-aware `ep_*_cov`.
 
-// GUM delta method, uncorrelated: Var(X+Y) = Var(X) + Var(Y).
-let sum = ep_add(&x, &y)
-// Multiplication uses partial derivatives via ep_mul.
-let product = ep_mul(&x, &y)
-// Numerical check: Var(sum) = 0.29, Var(product) computed by ep_mul.
-```
+### What is coming in Decision 22 and Decision 25?
 
-### What if I don't know the uncertainty?
-
-Be explicit about it:
-```sio
-use epistemic::knowledge::{Epistemic}
-
-// Unknown uncertainty - encode as high-variance, low-confidence struct literal.
-let guess = Epistemic { val: 42.0, variance: 1.0e6, confidence: 500 }
-
-// Or use raw values when uncertainty truly does not matter.
-let count: i32 = 5  // Counting objects - no uncertainty
-```
-
-### Can I compare Epistemic values?
-
-Yes — compare the point values directly, and gate on confidence separately:
-```sio
-use epistemic::knowledge::{Epistemic, ep_val, ep_is_credible}
-
-let a = Epistemic { val: 10.0, variance: 1.0, confidence: 900 }
-let b = Epistemic { val: 12.0, variance: 1.0, confidence: 900 }
-
-// Deterministic comparison (point values).
-if ep_val(&a) < ep_val(&b) { }
-
-// Combined credibility gate: require both values to carry at least 0.95
-// (950/1000) confidence. ep_is_credible compares each value's integer
-// confidence score against the threshold; it does not compute the probability
-// that a < b.
-if ep_is_credible(&a, 950) && ep_is_credible(&b, 950) {
-    // proceed with the comparison as a measured assertion
-}
-```
-
-> **Note.** `if a < b with_confidence 0.95 { }` is **not** part of the checked
-> surface. The canonical equivalent uses `ep_is_credible(&e, 950)` (boolean)
-> and `ep_val(&e)` for the point comparison. See `tests/stdlib/epistemic/test_knowledge_stdlib.sio`.
+- **Coming in the next release (PR #3939 / train 10 — not yet on `main`)**: Decision 22 makes integer types inherit uncertainty, refuses implicit truncation without a rounding/truncation method (`E350`–`E353`), and adds `drop_uncertainty(x, reason: "...")`.
+- **Planned (not yet implemented)**: Decision 25 will refuse `measure(..., uncertainty: 0.0)` and require exactness to be written explicitly.
 
 ---
 
-## Tooling
+## Tooling and Building
 
-### How do I install Sounio?
+### How do I install and run Sounio?
 
 ```bash
-git clone https://github.com/sounio-lang/sounio.git
+git clone https://github.com/Sounio-lang/sounio.git
 cd sounio
-export SOUC_BIN="$(pwd)/bin/souc"
-"$SOUC_BIN" info
-"$SOUC_BIN" check examples/hello.sio
+bash scripts/lib/materialize_madaros_prebuilt.sh
+./bin/souc check examples/hello.sio
+./bin/souc run examples/hello.sio
 ```
 
-### Does the self-hosted compiler work today?
+See [Getting Started](GETTING_STARTED.md) for `SOUNIO_STDLIB_PATH`, `SOUNIO_SOUC_ENGINE=lean_single`, and Slurm build instructions via [`scripts/slurm/checks.sbatch.in`](../scripts/slurm/checks.sbatch.in).
 
-Yes. `self-hosted/compiler/main.sio` is the authoritative repo-checkpoint
-driver, and the stabilized contributor-facing modes are `--check`,
-`--ir-dump`, `--ir-roundtrip`, and `--native-compile`.
+### Where can I look up compiler error codes?
 
-The current gates use that driver to validate all 7 render fixtures and the
-`triangle_basic.sio` bootstrap-native render proof.
-
-### Is there IDE support?
-
-Work in progress:
-- **LSP** (Language Server Protocol): 80% complete
-- **VS Code extension**: Basic support
-- **Vim/Emacs**: Syntax highlighting available
-
-### How do I debug Sounio programs?
-
-```bash
-# Print debugging
-print("debug: ", value)
-
-# Compiler debugging
-souc check --show-types file.sio
-souc check --show-ast file.sio
-
-# GDB/LLDB support (when using native backend)
-souc build --debug file.sio
-gdb ./file
-```
-
-### Can I use Sounio in Jupyter notebooks?
-
-Yes! See `/home/demetrios/sounio-1/jupyter/` for setup.
-
----
-
-## Performance
-
-### Is Sounio fast?
-
-Yes. Performance comparable to Rust/C++:
-- Native code generation (ELF/Mach-O)
-- LLVM backend (experimental)
-- Fast iteration via the checked `bin/souc` artifact — AOT only, no JIT tier (measured 2026-08-27)
-- GPU acceleration for parallel workloads
-
-### Does `Epistemic` have runtime overhead?
-
-Minimal:
-- `Epistemic` is `val: f64` + `variance: f64` + `confidence: i64` (24 bytes total). See `stdlib/epistemic/knowledge.sio`.
-- Propagation adds a small, operation-dependent overhead per operation: relative to a raw `f64`, `Epistemic` carries one extra `f64` variance field and one `i64` confidence field, plus a handful of GUM δ-method arithmetic ops; the exact cost depends on the operation mix and the compiler path.
-- GPU kernels can vectorize uncertainty calculations
-
-### When should I use GPU acceleration?
-
-For data-parallel operations:
-- Matrix operations (> 1000×1000)
-- FFT on large signals (> 10,000 points)
-- Monte Carlo simulations
-- ODE systems with many particles
-
-```sio
-// Automatic GPU dispatch for large arrays
-let large_matrix = Matrix::new(5000, 5000)
-let result = large_matrix.multiply(other)  // Runs on GPU if available
-```
-
-### Can I disable uncertainty propagation for performance?
-
-Yes, compile with optimization flags:
-```bash
-souc build --release --unsafe-fast-math file.sio
-```
-
-Or use raw types where uncertainty doesn't matter:
-```sio
-let fast_computation: f64 = ...  // No Epistemic wrapper
-```
-
----
-
-## Interoperability
-
-### Can I call C/C++ code from Sounio?
-
-Yes, via Foreign Function Interface (FFI):
-```sio
-extern "C" {
-    fn c_function(x: i32) -> f64
-}
-
-fn main() {
-    let result = unsafe { c_function(42) }
-}
-```
-
-### Can I call Sounio from Python?
-
-Yes, via PyO3 bindings (experimental — not part of the checked public artifact):
-```python
-import sounio
-
-# Experimental PyO3 binding shape: sounio.Knowledge(value, uncertainty, confidence, unit, prov),
-# where uncertainty is the standard uncertainty (k=1, sigma) and confidence is an f64 in [0,1]
-# (NOT the stdlib's integer 0..1000 score). This is a standalone prototype API, not the
-# canonical stdlib surface (which uses integer confidence 0..1000 and variance = sigma**2).
-e1 = sounio.Knowledge(10.0, uncertainty=0.5, confidence=0.95)
-e2 = sounio.Knowledge(5.0,  uncertainty=0.2, confidence=0.95)
-print(f"Result: {e1.value} ± {e1.uncertainty} (conf {e1.confidence})")
-```
-
-### Can I use Rust crates?
-
-Not directly (yet). Planned for post-1.0:
-- FFI to compiled Rust libraries
-- Automatic binding generation
-- Cargo integration for dependencies
-
-### Can Sounio target WebAssembly?
-
-Experimental support:
-```bash
-souc build --target wasm32 file.sio
-```
-
-Current limitations:
-- No threading
-- Limited stdlib support
-- File I/O not available
-
----
-
-## Contributing
-
-### How can I contribute?
-
-See [CONTRIBUTING.md](../CONTRIBUTING.md). Quick start:
-- 🐛 **Bug reports**: Open an issue
-- 📝 **Documentation**: Always welcome
-- 🧪 **Tests**: Add test cases
-- ⚡ **Performance**: Benchmark & optimize
-- 🎨 **Examples**: Share your code
-
-### Where should I ask questions?
-
-- **GitHub Discussions**: General questions
-- **GitHub Issues**: Bug reports, feature requests
-- **Discord**: Real-time chat (link in repo)
-
-### What's the contribution workflow?
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Run tests: `cargo test --workspace`
-5. Run fast gate: `./scripts/dev/fast_gate.sh`
-6. Submit pull request
-
-### Do you accept papers/citations?
-
-Yes! Academic contributions welcome:
-- Algorithm implementations
-- Formal verification
-- Performance analysis
-- Domain-specific applications
-
----
-
-## Advanced Questions
-
-### How does the effect system work?
-
-Algebraic effects track side effects in types:
-```sio
-fn pure_function(x: i32) -> i32 {
-    x * 2  // No effects
-}
-
-fn impure_function() -> string with IO {
-    fs.read_to_string("file.txt")  // IO effect
-}
-```
-
-Effects are declared, not inferred. A named function must list in its `with`
-clause every effect that its body, or any function it calls, performs;
-otherwise the checker reports E035 ("effect not declared in function
-signature"). Two narrow exceptions: a closure's effects are taken from its body
-(the enclosing function must still declare them), and `main` may call the
-printing builtins without `with IO` (but not a user function marked `with IO`).
-Inference across function boundaries exists only as an opt-in experiment
-(`SOUNIO_EFFECT_INFER=1`), off by default.
-
-### What's the type inference algorithm?
-
-**Bidirectional type inference** (similar to OCaml/Haskell):
-- Synthesis: infer types bottom-up
-- Checking: verify against expected types top-down
-- Local type inference (not global like Hindley-Milner)
-
-### Can I write custom effects?
-
-Yes, within Madaros's current handler limits. Declare operations with
-`effect Name { fn op() -> i64 }`, invoke them with `perform Name.op()`, and
-handle them with `handle<Name> { ... } with { on op() -> resume(value) }`.
-Madaros implements deep handlers with linear one-shot continuations; a clause
-may also return without resuming. See the existing executable examples
-[`fx2b_op_args.sio`](../tests/run-pass/fx2b_op_args.sio) and
-[`fx5_zero_resume.sio`](../tests/run-pass/fx5_zero_resume.sio).
-
-The first implementation supports scalar `i64` operations and handler answers,
-with no captured locals in clauses and no `perform` across a function boundary.
-Generic declarations such as `effect State<S>` are not supported. The
-[handler specification](spec/S07_EFFECT_HANDLERS.md#status-2026-11-06-sio-417-p5-merged)
-records the argument, clause and nesting limits and their diagnostics.
-Undeclared effect names and a ninth distinct effect in a function signature
-produce E246. Names on the temporary hold list (`effect_name_is_held` in
-`self-hosted/check/effects.sio`) remain an exception: acceptance alone does not
-prove that such a name denotes a working effect.
-
-### Are refinement types fully supported?
-
-Experimental (requires SMT solver):
-```sio
-type Positive = { x: i32 | x > 0 }
-
-fn sqrt(x: Positive) -> f64 {
-    // Compile-time verification via Z3
-    math.sqrt(x as f64)
-}
-```
-
-The checked public artifacts currently report SMT as disabled. Treat SMT as a
-rebuild-only capability family and confirm it with `souc info` on the exact
-binary you built before documenting it as available.
-
----
-
-*Still have questions? Ask on [GitHub Discussions](https://github.com/sounio-lang/sounio/discussions)!*
+See [Compiler Diagnostics Reference](reference/diagnostics.md), generated directly from the compiler message tables, bespoke emitters, and error catalogs in this repository.

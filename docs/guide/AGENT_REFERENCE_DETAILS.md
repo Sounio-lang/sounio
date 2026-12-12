@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.agent-re
 
 # Agent reference details
 
-Snapshot of the detailed agent guide before context trimming (2026-10-30). Historical measurements retain their original dates; repository files and current compiler evidence take precedence. Daily instructions: [CLAUDE.md](../../CLAUDE.md). Links below were originally relative to the repository root.
+Historical snapshot of the detailed agent guide (2026-10-30). Daily instructions live in [`CLAUDE.md`](../../CLAUDE.md) and [`AGENTS.md`](../../AGENTS.md); current language and epistemic rules at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205` live in [`tutorial.md`](tutorial.md) and [`../reference/diagnostics.md`](../reference/diagnostics.md). Note that `./bin/souc --version` now reports the `CHANGELOG.md` toolchain version (`3.0.0 (madaros <md5>)`) rather than `Madaros v0.80.0` (`bin/souc:546-550`).
 
 # CLAUDE.md
 

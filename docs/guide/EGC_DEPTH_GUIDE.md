@@ -7,7 +7,9 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.egc-depth-guide
 -->
 
-# EGC Depth Levels D1–D6
+# EGC Depth Levels D1–D6 (Historical `lean_single` Internals Note)
+
+> **Historical note**: This document describes earlier Gen-17 `lean_single` checker internals (`EXPR_CONF`, `EXPR_BELIEF`, `EXPR_PLAUS`). For the current Madaros epistemic typed core (aleatory `A` and Knightian `K` source sets, declared identity `E335`/`E337`, proved-zero release `E314`, `E230`, `E313`, `require` vs `requireExact`), see [`tutorial.md`](tutorial.md#4-knowledge-values-sources-and-epistemic-rules), [`../decisions/adr-032-epistemic-typed-core.md`](../decisions/adr-032-epistemic-typed-core.md), and [`../compiler/SC_GRAMMAR_AND_TYPING.md`](../compiler/SC_GRAMMAR_AND_TYPING.md).
 
 **Epistemic Gradual Compilation** — how Sounio tracks what the compiler knows about every expression, and how certain that knowledge is.
 

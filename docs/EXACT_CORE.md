@@ -2,16 +2,16 @@
 topic_id: repo.docs.exact-core
 authority: repo_only
 audience: users
-last_validated: 2026-09-22
-validated_by: claude
+last_validated: unvalidated
+validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.exact-core
 -->
 
 # EXACT_CORE — the honest contract of the exact algebraic layer
 
-> The combinatorial/primitive layer is proved exactly in Lean and now **executed exactly in the
-> Sounio runtime**. The f64 path remains the analytic layer. **Algebraic exactness precedes any
-> move to float256.**
+> The combinatorial/primitive layer is proved exactly in Lean and executed in the
+> Sounio runtime (`stdlib/algebra/cayley_dickson_exact_i64.sio`). The `f64` path remains the analytic layer.
+> For the Sounio Core (SC) epistemic typed core, `require` vs `requireExact`, and ADR-032 A1.3/A1.4, see [`docs/compiler/SC_GRAMMAR_AND_TYPING.md`](compiler/SC_GRAMMAR_AND_TYPING.md), [`formal/SCCore.lean`](../formal/SCCore.lean), and [`docs/guide/tutorial.md`](guide/tutorial.md#4-knowledge-values-sources-and-epistemic-rules).
 
 ## Why this exists
 
