@@ -22,9 +22,9 @@ IR_GOLDEN_UPDATE=1 bash tests/ir-golden/run.sh
 git diff -- tests/ir-golden/*.ir
 ```
 
-The f64 fixture predicts the current first-order variance-shadow expansion for
-`m = m / 2.0`; the integer fixture predicts a no-shadow control. The captured
-integer trace currently falsifies that prediction and preserves the same
-shadow-shaped sequence, which is why the control golden is checked in rather
-than silently edited to match the prediction. The snapshots are observations
-of today's lowering, not a claim that the shadow is desirable.
+ADR-032 decision 22 (spec 2): a function whose body can carry no source gets no
+variance shadow. Both fixtures are such functions, so their goldens contain only the
+program's own arithmetic (the f64 fixture keeps its own `div` and `eq`, flags=6; the
+integer fixture has no flags=6 instruction). Before the change the goldens held the
+independent-quotient shadow on zero-variance inputs (8 and 10 exact `flags=6`
+instructions). `probes/` holds the isolation measurements.
