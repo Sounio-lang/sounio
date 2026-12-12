@@ -31,6 +31,7 @@ RETURN_CORPUS_SHA256 = "b60f72d8a6980495c4d59871afab69bd7f2d6fc8644f6baee976100e
 LOOP_IF_CORPUS_SHA256 = "12d685fdaa33ff8525b8c9ba93e0a283787dede2040fd2156120b6828e3a679b"
 LOOP_ELSE_CORPUS_SHA256 = "0e070a67b202447d60a5aba115cf93456e3cf6cdb8deeda0fefc444cf74752e9"
 LOOP_ELSE_IF_CORPUS_SHA256 = "5e093875ad16f8cf52ea619eb19fcbd3ccfacb7d73e4ddb918f3a4d78ca6a2ea"
+EXPRESSION_ELSE_IF_CORPUS_SHA256 = "c97528d9488ac1c96ef3223593671af33c2c537fb2406f171dedd5d84830299b"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -1188,6 +1189,51 @@ def check_expression_else_if(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == EXPRESSION_ELSE_IF_CORPUS_SHA256, "the published expression else-if corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_hex_literals(vm, compiler, work):
+    maximum = (1 << 63) - 1
+    minimum = -(1 << 63)
+    cases = (
+        ("hex-compact", "0x2a", expected_elf(42)),
+        ("hex-uppercase", "0X2A + 0", expected_expression_elf((42, 0, "+"))),
+        ("hex-separators-and-leading-zeroes", "0x0000_0000_0000_002A", expected_elf(42)),
+        ("hex-negative", "-0x2a + 0x54", expected_expression_elf((-42, 84, "+"))),
+        ("hex-signed-maximum", "0x7fFf_FfFf_fFfF_FfFf - 9223372036854775807 + 42",
+         expected_expression_elf((maximum, maximum, "-", 42, "+"))),
+        ("hex-signed-minimum", "-0x8000_0000_0000_0000 + 0x7fff_ffff_ffff_ffff + 43",
+         expected_expression_elf((minimum, maximum, "+", 43, "+"))),
+        ("hex-wide-comparison", "if 0x1_0000_002a == 4294967338 { 42 } else { 0 }",
+         expected_expression_elf((4294967338, 4294967338, ("if", "==", (42,), (0,))))),
+    )
+    digest = hashlib.sha256()
+    for name, body, expected in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    source = b"fn main() -> i64 { -(-0x8000_0000_0000_0000) }"
+    expected = expected_expression_elf((minimum, "neg"), unary_handler=True)
+    check_native_case(vm, compiler, None, work, "hex-minimum-negation-overflow", source,
+                      expected, 1, overflow_message("unary -"))
+
+    refused = (
+        ("hex-missing-digits", b"0x"),
+        ("hex-invalid-digit", b"0xg"),
+        ("hex-invalid-suffix", b"0x2ag"),
+        ("hex-leading-separator", b"0x_2a"),
+        ("hex-trailing-separator", b"0x2a_"),
+        ("hex-consecutive-separators", b"0x2__a"),
+        ("hex-signed-overflow", b"0x8000000000000000"),
+        ("hex-signed-underflow", b"-0x8000000000000001"),
+        ("hex-64-bit-wraparound", b"0x1000000000000002a"),
+    )
+    for name, literal in refused:
+        source = b"fn main() -> i64 { " + literal + b" }"
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1305,6 +1351,7 @@ def main():
         loop_else_accepted, loop_else_refused, loop_else_digest = check_loop_else(vm, compiler, work)
         else_if_accepted, else_if_refused, else_if_digest = check_loop_else_if(vm, compiler, work)
         value_if_accepted, value_if_refused, value_if_digest = check_expression_else_if(vm, compiler, work)
+        hex_accepted, hex_refused, hex_digest = check_hex_literals(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1344,6 +1391,8 @@ def main():
               f"expression_else_if_acceptances={value_if_accepted} expression_else_if_refusals={value_if_refused} "
               f"expression_else_if_boundary_acceptances=1 expression_else_if_overflow_checks=1 "
               f"expression_else_if_corpus_sha256={value_if_digest} "
+              f"hex_acceptances={hex_accepted} hex_refusals={hex_refused} hex_overflow_checks=1 "
+              f"hex_corpus_sha256={hex_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

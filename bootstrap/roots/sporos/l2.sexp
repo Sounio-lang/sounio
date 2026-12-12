@@ -1,7 +1,7 @@
 ; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
 ; Helpers precede main and may call only previously completed helpers.
 ; let and var bindings become visible after their initializers. Only var is writable.
-; Expressions use decimal i64 literals, locals, parentheses, checked arithmetic,
+; Expressions use integer literals, locals, parentheses, checked arithmetic,
 ; and if-else with signed comparisons. *, / and % bind tighter than + and -. Arithmetic
 ; checks signed i64 overflow. The Linux exit status observes the low eight bits of the result.
 ; The parser and code buffer complete before stdout receives any bytes.
@@ -161,9 +161,36 @@
     (set slot (add slot 1)))
   -1)
 
+(word hex-digit (c) 1
+  (if (decimal-digit c) (ret (sub c 48)))
+  (set c (bor c 32))
+  (if (band (leu 97 c) (leu c 102)) (ret (sub c 87)))
+  -1)
+
+; The 0x or 0X prefix has already been consumed.
+(word read-hex-literal (limit) 1
+  (local result digit)
+  (set result 0)
+  (set digit (hex-digit (ld64 lookahead)))
+  (if (eq digit -1) (exit 1))
+  (while (ne digit -1)
+    (if (ltu (shr (sub limit digit) 4) result) (exit 1))
+    (set result (add (shl result 4) digit))
+    (advance)
+    (set digit (hex-digit (ld64 lookahead)))
+    (if (eq (ld64 lookahead) 95)
+      (do (advance)
+          (set digit (hex-digit (ld64 lookahead)))
+          (if (eq digit -1) (exit 1)))))
+  result)
+
 (word read-literal (limit) 1
   (local result digit)
   (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
+  (if (eq (ld64 lookahead) 48)
+    (do (advance)
+        (if (eq (bor (ld64 lookahead) 32) 120)
+          (do (advance) (ret (read-hex-literal limit))))))
   (set result 0)
   (while (decimal-digit (ld64 lookahead))
     (set digit (sub (ld64 lookahead) 48))
@@ -419,7 +446,7 @@
   (if (leu 256 depth) (exit 1))
   (advance)
   (skip-space)
-  ; A decimal operand may have magnitude 2^63 only after unary minus.
+  ; A literal operand may have magnitude 2^63 only after unary minus.
   (if (decimal-digit (ld64 lookahead))
     (emit-literal (neg (read-literal 0x8000000000000000)))
     (do (unary (add depth 1))

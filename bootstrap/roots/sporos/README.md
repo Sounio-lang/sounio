@@ -82,12 +82,14 @@ return_stmt = "return" expression
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
-primary     = decimal | identifier | call | "(" expression ")" | conditional
+primary     = decimal | hexadecimal | identifier | call | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" expression comparison expression
               "{" expression "}" "else" ("{" expression "}" | conditional)
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9]+
+hexadecimal = ("0x" | "0X") hex_digit ("_"? hex_digit)*
+hex_digit   = [0-9A-Fa-f]
 identifier  = [A-Za-z_][A-Za-z_0-9]*
 ```
 
@@ -98,9 +100,10 @@ to their own function. A call targets a previously defined helper
 and requires the declared number of arguments. The opening parenthesis
 must follow the name on the same line. Arguments are evaluated left to
 right and passed as full-width i64 values on the stack. The compiler supports
-64 helpers, 256 bindings per function, and 64-byte identifiers. Unsigned
-decimal spelling ranges from zero through `i64::MAX`. A decimal operand of
-unary minus can also have magnitude 2⁶³, allowing `-9223372036854775808`.
+64 helpers, 256 bindings per function, and 64-byte identifiers. Decimal and
+hexadecimal literal magnitudes range from zero through `i64::MAX`. A literal
+operand of unary minus can also have magnitude 2⁶³, allowing
+`-9223372036854775808` and `-0x8000_0000_0000_0000`.
 Unary minus binds more tightly than multiplication, division and remainder.
 Binary operators are left associative within their precedence level.
 Signed division truncates toward zero. A nonzero remainder has the sign
@@ -124,7 +127,8 @@ and argument expressions, and a 64 KiB code buffer per function. Each
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
 mutable-local, loop, negation, division/remainder, loop-control, return, and
-single-arm loop conditional, loop `else`, and loop `else if` corpora.
+single-arm loop conditional, loop `else`, loop `else if`, and expression
+`else if` corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
