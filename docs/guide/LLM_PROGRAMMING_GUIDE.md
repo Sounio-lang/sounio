@@ -11,8 +11,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.llm-prog
 
 [Ελληνικά](LLM_PROGRAMMING_GUIDE_EL.md) · [Português](LLM_PROGRAMMING_GUIDE_PT.md)
 
-**Edition:** October 2026. **Prepared:** 2026-10-16.
-**Source baseline:** `f5b2c5850be9f3d3995719ffcade44a6d851658a`.
+**Original edition:** October 2026 (baseline `f5b2c5850be9f3d3995719ffcade44a6d851658a`, with `9. Epistemic programming` updated for `main` `99af926767`).
 
 **Status: research language (pre-1.0).** APIs may change; not recommended for production use. Do not describe Sounio as ready for production use, and do not name a compiler version in that status line.
 
@@ -471,23 +470,24 @@ independence, or causal origin. Arithmetic error is not measurement uncertainty.
 Confidence, ignorance, validity, and statistical coverage need their own
 definitions. An absent channel is different from an explicit numerical zero.
 
-At commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`, compiler-checked
+At `99af926767`, compiler-checked
 `Knowledge<T>` separates aleatory sources (`measure(val, uncertainty: sd)`) from
 Knightian sources (`knight(name, lo, hi, identity: quantity | occurrence(author("...")))`),
 enforcing declared identity (`E335`, `E337`), symbolic proved-zero release (`E314`),
 anti-garbling (`E230`, `E236`), and constant-only scalar mixing (`E313`). See
 [Language Tutorial §4](tutorial.md#4-knowledge-values-sources-and-epistemic-rules)
 and [`docs/snippets/guide/`](../snippets/guide/). Decision 22 (integer uncertainty
-inheritance and `drop_uncertainty`, `E350`–`E353`, PR #3939 / train 10) and
+inheritance and `drop_uncertainty`, `E350`–`E353`, `pending train 10 (#3949)`) and
 Decision 25 (refusing `uncertainty: 0.0`) are not yet on `main`.
 
 ### 9.2 Units, order, and numerical verification
 
-The chosen bare-unit addition/scaling fixtures failed on the pinned prebuilt.
-They remain diagnostic cases, not a working units tutorial. Use the
-specification to identify the annotation/operation contract, then require an
-execution receipt on the named profile before treating it as a working route.
-Do not switch engines without recording a different profile.
+Compile-time base and derived unit annotations (`let d: m = 100.0`, `f64<m/s>`)
+and runtime `units::lib::Quantity` work under Madaros (`tests/run-pass/unit_derived_let_binding_issue_2752.sio`,
+[`docs/snippets/guide/units_quantity_runtime.sio`](../snippets/guide/units_quantity_runtime.sio);
+dimension mismatches fail with `E001`/`E041`, unknown units with `E325`). Require an
+execution receipt on the named profile before treating new unit combinations as verified,
+and do not switch engines without recording a different profile.
 
 Preserve parenthesization where floating rounding or non-associative algebra
 matters. A transformation that is valid in an associative mathematical model
@@ -835,7 +835,7 @@ Before returning a program, verify:
 - Unrun numerical verification, Lean builds, full corpus, GPU execution,
   remote CI, publication, and human acceptance remain explicitly unclaimed.
 
-Use the delivery record in [`llms.txt`](../../llms.txt#delivery-record).
+Use the entry and attribution rules in [`llms.txt`](../../llms.txt).
 The [review and preparation record](../llm-guide/reviews/guide-preparation.md)
 describes this guide's own evidence and limitations. No generic model-success
 rate is inferred from a set of passing source fixtures.

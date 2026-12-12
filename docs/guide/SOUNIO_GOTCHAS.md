@@ -51,8 +51,8 @@ Under ADR-032 A1.4 (`self-hosted/check/check.sio:15450-15557`):
 
 ## 8. Printing `Knowledge<T>` (`E310`) or Using `as string` (`E270`)
 
-- Printing a `Knowledge<T>` directly fails with `E310`; print `k.value`, `k.variance`, or `k.confidence` instead (`self-hosted/check/check.sio:27138`).
-- `n as string` fails with `E270`; use `print_int`, `print_f64`, or `println(n)` (`self-hosted/check/check.sio:27171`).
+- Printing a `Knowledge<T>` directly fails with `E310`; print `k.value`, `k.variance`, or `k.confidence` instead (`self-hosted/check/check.sio:27189`).
+- `n as string` fails with `E270`; use `print_int`, `print_f64`, or `println(n)` (`self-hosted/check/check.sio:27223`).
 
 ## 9. Mutating Bare Array References `&![T; N]`
 

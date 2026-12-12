@@ -27,30 +27,20 @@ export SOUNIO_STDLIB_PATH="$(pwd)/stdlib"
 "$SOUC_BIN" info
 ```
 
-Current checked-artifact status:
+Current checked-artifact status (`bin/souc:546-550`):
 
-- version `Madaros v0.80.0`
+- version `3.0.0 (madaros <md5>)` (`CHANGELOG.md:8`)
 - checked host lanes:
-  - Linux `x86_64`
-  - macOS `arm64`
-  - macOS `x86_64`
+  - Linux `x86_64` (materialized prebuilt or source-built `artifacts/self-hosted/madaros`)
+  - Linux `aarch64` (`--target aarch64-linux`)
+  - macOS `arm64` (source-built via [`docs/compiler/MADAROS_MACOS_ARM64.md`](../compiler/MADAROS_MACOS_ARM64.md))
 - compatibility commands:
   - `check`
   - `compile`
   - `build`
   - `run`
   - `info`
-- Apple support is via the current self-hosted Mach-O lane, not via native-v2 completion
-- JIT is not part of the Apple support contract for this checkout
-
-There is also a separate checked GPU profile at
-`artifacts/omega/souc-bin/souc-linux-x86_64-gpu`. That profile is real and
-useful, but it is not the conservative default because it describes a different
-backend contract:
-
-- GPU codegen enabled
-- Cranelift JIT disabled
-- public PTX emission via `build --backend gpu`
+- Cranelift JIT and LLVM are not supported on the default Madaros launcher.
 
 ### 2. STDLIB reliability lane
 

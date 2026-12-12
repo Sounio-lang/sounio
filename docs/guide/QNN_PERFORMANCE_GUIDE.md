@@ -34,7 +34,7 @@ This document provides comprehensive performance analysis and optimization techn
 | **Hamilton Product** | q1 ⊗ q2 | ~200 | 16 multiplications + 6 additions |
 | **Vector Rotation** | q ⊗ v ⊗ q⁻¹ | ~600 | 2 Hamilton products + conjugate |
 
-**Implementation File**: `compiler/src/backend/native/quat_runtime.rs` (514 lines)
+**Historical Implementation File (retired Rust tree)**: `compiler/src/backend/native/quat_runtime.rs` (514 lines)
 
 ### 1.2 Batch Operation Scaling
 
@@ -98,7 +98,7 @@ TOTAL                  | 14.8K     | 59.2K        | 4.0x
 | **Batch Linear** | 4.3 | 80-120 | 20-30x | Good for batch ≥ 32 |
 | **Fully Connected** | 2.0 | 50-80 | 25-40x | Best for large batches |
 
-**GPU Kernels Implemented**: 7 kernels in `compiler/src/codegen/gpu/bio.rs:504-910`
+**Historical GPU Kernels (retired Rust tree)**: 7 kernels in `compiler/src/codegen/gpu/bio.rs:504-910`
 
 ---
 
@@ -141,8 +141,8 @@ TOTAL                  | 14.8K     | 59.2K        | 4.0x
 
 **Technique**: Combine multiple operations to reduce memory bandwidth.
 
-**Example**: Linear layer with ReLU activation
-```sio
+**Example (historical retired-API pseudocode):**
+```text
 // Unfused: 3 memory round-trips
 let h = quat_linear_fwd(w, x, b)
 let y = quat_relu(h)
@@ -182,7 +182,7 @@ Multiple tiles can stay in L1 for reuse
 
 ### 4.1 Quaternion Operation Microbenchmarks
 
-**File**: `compiler/benches/qnn_performance_bench.rs` (216 lines)
+**Historical File (retired Rust tree)**: `compiler/benches/qnn_performance_bench.rs` (216 lines)
 
 #### Conjugate
 - Input: [0.7071, 0.7071, 0.0, 0.0]
@@ -362,7 +362,7 @@ Peak Performance (FLOPs/sec)
 
 ### 7.1 Gradient Correctness
 
-**File**: `compiler/tests/qnn_gradient_correctness_test.rs` (346 lines)
+**Historical File (retired Rust tree)**: `compiler/tests/qnn_gradient_correctness_test.rs` (346 lines)
 
 All 16 gradient tests pass with finite difference validation:
 - Norm gradient: ✅
@@ -415,90 +415,9 @@ Commands for optimization:
 # profile you produced and verified with `souc info`.
 ```
 
-### 8.3 Cranelift JIT
+### 8.3 Historical JIT / Benchmark Commands (Retired — Not Present on `main`)
 
-```bash
-export SOUC_BIN="$(pwd)/bin/souc"
-"$SOUC_BIN" run examples/qnn_mnist.sio
-```
-
-Expected speedup: 1.2-1.5x over native backend due to specialization.
-
----
-
-## 9. Hardware-Specific Tuning
-
-### 9.1 x86-64 (Intel/AMD)
-
-**Available Instruction Sets**:
-- SSE4.2: 128-bit SIMD (baseline)
-- AVX: 256-bit SIMD (2x throughput)
-- AVX2: 256-bit SIMD + gather (3x throughput)
-- AVX512: 512-bit SIMD (8x throughput, limited availability)
-
-**Recommendation**: Target AVX2 (widely supported since ~2015)
-
-### 9.2 ARM (Apple Silicon M1/M2)
-
-**Features**:
-- SVE/SVE2: Scalable vector length (128-2048 bits)
-- Neon: 128-bit SIMD (baseline)
-
-**Expected Performance**: 5-10x better than scalar due to 128-bit ops
-
-### 9.3 NVIDIA GPU
-
-**Target**: RTX 3090 or newer (Tensor Cores)
-
-**Configuration**:
-```
-Block size: 256 threads (4 warps × 64 threads)
-Shared memory: 96 KB
-Registers: 255 per thread
-Grid: (batch × output_quats) / 256
-```
-
----
-
-## 10. Benchmarking Recommendations
-
-### 10.1 How to Run Benchmarks
-
-```bash
-# All quaternion benchmarks
-# From repository root
-cargo bench --bench qnn_performance_bench
-
-# Specific benchmark
-cargo bench --bench qnn_performance_bench -- quat_mul
-
-# With output
-cargo bench --bench qnn_performance_bench -- --verbose
-```
-
-### 10.2 Interpreting Results
-
-Criterion output format:
-```
-quaternion_operations/quat_mul
-                        time:   [200.5 ns 202.1 ns 204.0 ns]
-                        slope:  [200.5 ns 202.1 ns 204.0 ns]
-```
-
-- **time**: Actual measurement (95% confidence interval)
-- **slope**: Linear regression fit
-
-### 10.3 Regression Detection
-
-Criterion automatically detects performance regressions:
-```bash
-# First baseline run
-cargo bench --bench qnn_performance_bench --save-baseline main
-
-# Later runs
-cargo bench --bench qnn_performance_bench --baseline main
-# Warns if >5% slower
-```
+The earlier Rust-era commands (`"$SOUC_BIN" run examples/qnn_mnist.sio`, `cargo bench --bench qnn_performance_bench`, and files under `compiler/`) were removed with the Rust compiler tree (`79acc192e1`; no `Cargo.toml` or `examples/qnn_mnist.sio` exists on `main`). For active benchmark and compiler commands, see [`../GETTING_STARTED.md`](../GETTING_STARTED.md) and `stdlib/qnn/`.
 
 ---
 

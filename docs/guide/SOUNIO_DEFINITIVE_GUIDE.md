@@ -55,3 +55,5 @@ fn main() -> i32 with IO, Mut, Panic {
 ./bin/souc run file.sio
 python3 scripts/dev/sounio-lint.py --errors-only file.sio
 ```
+
+> **Note:** `scripts/dev/sounio-lint.py` enforces legacy pre-Madaros regex rules (flagging valid Madaros `[T; N]`, `fn<T>`, and `impl` constructs); use `./bin/souc check` as the authoritative compiler check.

@@ -17,7 +17,7 @@ Sounio is **not** Rust. Every snippet below is backed by a checked file in [`doc
 
 | Concept | Rust | Sounio | Evidence |
 |---|---|---|---|
-| Immutable / mutable binding | `let x` / `let mut x` | `let x` / `var x` | `E003`, `self-hosted/parser/stmts.sio` |
+| Immutable / mutable binding | `let x` / `let mut x` | `let x` / `var x` | `E040`, `self-hosted/parser/stmts.sio:302` (`E003` on reassigning `let`) |
 | Exclusive reference | `&mut T` | `&!T` | `E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio` |
 | Printing / assertions | `println!(...)` / `assert!(...)` | `println(...)` / `assert(...)` | `E043`, `tests/compile-fail/parser_rust_macro.sio` |
 | Effects | None | `with IO, Mut, Div, Panic, Epistemic` | `E035`, `tests/compile-fail/effect_missing.sio` |

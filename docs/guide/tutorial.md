@@ -216,7 +216,7 @@ Named functions declare required effects with `with ...`. Missing a required eff
 | `Mut` | Stores through `&!T` (`self-hosted/check/check.sio`) |
 | `Div` | `/` and `%` (`self-hosted/check/check.sio`) |
 | `Panic` | `/` and `%`, array indexing, `assert`, `panic`, `as` casts (`self-hosted/check/check.sio`) |
-| `Epistemic` | Reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27062`) |
+| `Epistemic` | Reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27113`) |
 | `Correlated` | Reusing the exact same `Knowledge` binding in a binary expression (`E236`, `self-hosted/check/check.sio:11515-11524`) |
 
 Snippet [`docs/snippets/guide/effects_basic.sio`](../snippets/guide/effects_basic.sio):
@@ -457,7 +457,7 @@ In Sounio Core (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:40-41, 89-92` and `forma
 
 ### 4.6 Correlated Uncertainty (`E230`, `E236`) and Non-Constant `f64` (`E313`)
 
-- **`E230` (anti-garbling)**: independence-assuming `Knowledge` operations (`+`, `*`, `/`, or `-` where shared sources are not provably same-signed) refuse operands that share a measurement noise source (`self-hosted/check/check.sio:20113, 27537-27554`, `tests/compile-fail/ident_repeated_id_e230.sio`).
+- **`E230` (anti-garbling)**: independence-assuming `Knowledge` operations (`+`, `*`, `/`, or `-` where shared sources are not provably same-signed) refuse operands that share a measurement noise source (`self-hosted/check/check.sio:20165, 27155`, `tests/compile-fail/ident_repeated_id_e230.sio`).
 - **`E236` (`with Correlated`)**: reusing the exact same `Knowledge` identifier in a binary arithmetic expression (`x + x`) additionally requires `with Correlated` on the enclosing function (`self-hosted/check/check.sio:11515-11550`).
 - **`E313` (non-constant `f64`)**: in `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`), the `f64` operand is exact only if it is a float literal, its negation, or a unique unshadowed module-level `let`/`const` initialized to a float literal or its negation (`self-hosted/check/check.sio:11443-11513`). Any runtime `f64` (such as a function parameter or local variable) is refused with `E313`.
 
@@ -529,7 +529,7 @@ Alongside compiler-checked `Knowledge<T>`, the standard library provides:
 
 - **`epistemic::knowledge`** (`stdlib/epistemic/knowledge.sio`): the `Epistemic { val: f64, variance: f64, confidence: i64 }` record (confidence 0..1000) and free functions `ep_measured`, `ep_certain`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, plus covariance-aware `ep_*_cov` (`tests/run-pass/ep_gum_covariance.sio`).
 - **`epistemic::affine`** (`stdlib/epistemic/affine.sio`): affine source tracking (`tests/run-pass/affine_shared_source_add.sio`).
-- **`units::lib`** (`stdlib/units/lib.sio`): runtime `Quantity { value, uncertainty, dim: UnitDim }` with `dim_*()`, `quantity_add/sub/mul/div`, and `convert_*_to_*` (`tests/stdlib/units/test_units_stdlib.sio`). Note that Madaros also supports derived unit annotations such as `f64<m/s>` and `f64<mol/cm3>` (`tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`), though bare `let d: m = 100.0` remains rejected under Madaros (`#2752`).
+- **`units::lib`** (`stdlib/units/lib.sio`): runtime `Quantity { value, uncertainty, dim: UnitDim }` with `dim_*()`, `quantity_add/sub/mul/div`, and `convert_*_to_*` (`tests/stdlib/units/test_units_stdlib.sio`). Madaros also checks compile-time base and derived unit annotations (`let distance: m = 100.0`, `f64<m/s>`, `f64<mol/cm3>`; `#2752` fixed in `4f2a392cad`, `tests/run-pass/unit_derived_let_binding_issue_2752.sio:84-86`, `tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`), refusing binding/call dimension mismatches (`E001`), arithmetic/return unit mismatches (`E041`), unknown units (`E325`), and table overflow (`E301`).
 
 Snippet [`docs/snippets/guide/stdlib_epistemic_api.sio`](../snippets/guide/stdlib_epistemic_api.sio):
 
@@ -577,13 +577,14 @@ fn main() -> i32 with IO, Mut, Div, Panic {
 
 ## 6. Coming in the Next Release and Planned Changes
 
-### Coming in the Next Release (PR #3939 / train 10 — not yet on `main`)
+### Coming in the Next Release (`pending train 10 (#3949)`)
 
-Checked on `main` (rebasing cleanly up to `99af926767`): `drop_uncertainty` and Decision 22's integer truncation refusal are not yet in `self-hosted/` on `main` (note that `E350` on `main` at `99af926767` is currently assigned to Box-Kite CMS kernel-axis checks from PR #3935). Under **Decision 22** (PR #3939 / train 10):
+`drop_uncertainty` and Decision 22's integer uncertainty rules are not yet merged onto `main` (`pending train 10 (#3949)`). Under **Decision 22** (PR `#3939` / `pending train 10 (#3949)`):
 
 - Integer types will inherit uncertainty when derived from uncertain values.
-- Implicit truncation of an uncertain value to an integer will be refused unless a rounding/truncation method is named (`E350`–`E353` in PR #3939).
+- Implicit truncation of an uncertain value to an integer will be refused unless a rounding/truncation method is named (`E350`–`E353`, `pending train 10 (#3949)`).
 - `drop_uncertainty(x, reason: "...")` will be the explicit, audited boundary for discarding uncertainty with a stated reason.
+- Train 10 (`#3949`) also places the Box-Kite CMS tier-axis/ellipticity refusal at `E354` (`pending train 10 (#3949)`).
 
 ### Planned (Not Yet Implemented)
 

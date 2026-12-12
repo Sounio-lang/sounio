@@ -26,10 +26,10 @@ This reference describes the implemented Sounio language at commit `faa353fb5362
 ## 1. Core Syntax and Types
 
 - **Bindings**: `let` is immutable (`E003` on reassignment); `var` is mutable (`self-hosted/parser/stmts.sio`).
-- **Primitives**: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `f128`, `bool`, `char`, `string` (`self-hosted/check/check.sio`, `docs/architecture/F128_F256_LADDER.md`). Signed and unsigned integer overflow traps at run time (`ADR-031`, `E300` for compile-time constants).
+- **Primitives**: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `f128`, `bool`, `char`, `string` (`self-hosted/check/check.sio`, `docs/architecture/F128_F256_LADDER.md`). Madaros Linux `x86_64` codegen emits runtime overflow trap guards for `i64`/`i32` arithmetic (`self-hosted/native/codegen_x86_linux.sio:3035-3290, 12958-15842`) and compile-time out-of-range integer constants trigger `E300`; full `ADR-031` coverage across all integer widths, division-by-zero, and `lean_single` remains marked `implementation pending` (`docs/decisions/adr-031-integer-overflow-division-and-f64-text.md:12`).
 - **Fixed arrays and dynamic arrays**: `[T; N]` for fixed arrays (`(*arr)[i] = v` for mutation through `&![T; N]`, `tests/run-pass/array_mut_ref.sio`) and `[T]` with `.push(v)` on Madaros (`CHANGELOG.md`).
 - **Structs and inherent `impl` methods**: methods take explicit `self: &T` or `self: &!T` (`stdlib/collections/vec.sio`).
-- **Payload enums**: non-generic enums with tuple or struct variants compile to tagged cells on Madaros (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `tests/run-pass/enum_payload_scalar.sio`). Matches must be exhaustive (`E280`), and `==` on payload enums is refused (`E279`). Generic enums do not parse yet (`CHANGELOG.md`).
+- **Payload enums**: non-generic enums with tuple or struct variants compile to tagged cells on Madaros (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `tests/run-pass/enum_payload_scalar.sio`), and minimal single-parameter generic payload enums (`enum E<T> { Empty, Value(T) }`) work when instantiated at a concrete 1-word scalar type (`tests/run-pass/enum_generic_payload_basic.sio`); multi-param, nested (`E264`), or uninferred (`E317`/`E318`) generic enums are refused (`docs/compiler/KNOWN_LIMITATIONS.md:463-475`). Matches must be exhaustive (`E280`), and `==` on payload enums is refused (`E279`).
 - **Generics and function references**: explicit turbofish calls (`first::<i64, i64>(...)`, `tests/run-pass/generics_multi_param.sio`) and receiver-inferred generic struct methods (`HeapVec::<i64>::new()`, `CHANGELOG.md`) are supported, along with named function references (`fn(i64) -> i64`, `tests/run-pass/closure_fn_ref.sio`).
 
 Snippet [`docs/snippets/guide/structs_and_enums.sio`](../snippets/guide/structs_and_enums.sio):
@@ -156,7 +156,7 @@ See [`docs/guide/tutorial.md`](tutorial.md#4-knowledge-values-sources-and-episte
 ## 5. Stdlib Epistemic and Units APIs
 
 - **`epistemic::knowledge`**: `Epistemic { val, variance, confidence }`, `ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov` (`docs/snippets/guide/stdlib_epistemic_api.sio`, `tests/run-pass/ep_gum_covariance.sio`).
-- **`units::lib`**: `Quantity`, `dim_*()`, `quantity_add/sub/mul/div`, `convert_*_to_*` (`docs/snippets/guide/units_quantity_runtime.sio`, `tests/stdlib/units/test_units_stdlib.sio`). Compile-time derived unit annotations (`f64<m/s>`, `f64<mol/cm3>`) are checked by Madaros (`E041`, `E325`), while bare `let d: m = 100.0` remains rejected (`#2752`).
+- **`units::lib`**: `Quantity`, `dim_*()`, `quantity_add/sub/mul/div`, `convert_*_to_*` (`docs/snippets/guide/units_quantity_runtime.sio`, `tests/stdlib/units/test_units_stdlib.sio`). Compile-time base and derived unit annotations (`let d: m = 100.0`, `f64<m/s>`, `f64<mol/cm3>`) compile and run on Madaros (`tests/run-pass/unit_derived_let_binding_issue_2752.sio:84-86`, `tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`, fixing `#2752` in `4f2a392cad`), refusing binding/call dimension mismatches (`E001`), arithmetic/return unit mismatches (`E041`, `self-hosted/check/check.sio:9955,27000`, `tests/compile-fail/diagnostic_e041_unit_meaning.sio:3`), unknown units (`E325`), and unit-table overflow (`E301`).
 
 ---
 
@@ -168,5 +168,5 @@ Local package support is available through the checked `tools/sounio-pkg/sounio-
 
 ## 7. Coming in the Next Release and Planned Work
 
-- **Coming in the next release (PR #3939 / train 10 — not yet on `main`)**: Decision 22 makes integers inherit uncertainty, refuses implicit truncation without a method (`E350`–`E353`), and adds `drop_uncertainty(x, reason: "...")`.
+- **Coming in the next release (pending train 10 (#3949))**: Decision 22 makes integer types inherit uncertainty, refuses implicit truncation without a method (`E350`–`E353`, `pending train 10 (#3949)`), and adds `drop_uncertainty(x, reason: "...")`. Train 10 (`#3949`) also assigns the Box-Kite CMS tier-axis/ellipticity refusal to `E354` (`pending train 10 (#3949)`).
 - **Planned (not yet implemented)**: Decision 25 will refuse `measure(..., uncertainty: 0.0)` and require exactness to be written explicitly. Dataset `ObsKey` (`row.key`, `row.censored`) is specified in [ADR-032 A1.4](../decisions/adr-032-epistemic-typed-core.md) / ADR-036 S2 and not yet implemented on `main` (`self-hosted/check/check.sio:15550`).

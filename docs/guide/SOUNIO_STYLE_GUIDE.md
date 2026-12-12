@@ -67,3 +67,5 @@ Check and lint every `.sio` file:
 ./bin/souc run file.sio
 python3 scripts/dev/sounio-lint.py --errors-only file.sio
 ```
+
+> **Note:** `scripts/dev/sounio-lint.py` applies legacy pre-Madaros regex heuristics (flagging `[T; N]` array repeat semicolons, `fn<T>` generics, and `impl` blocks on valid Madaros syntax); always treat `./bin/souc check` as authoritative.

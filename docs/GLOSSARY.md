@@ -16,7 +16,7 @@ Definitions of key terms in Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd
 ## A
 
 **Affine Type**
-A type declared with `affine struct` whose value may be used at most once; reuse is refused with `E268` (`self-hosted/check/check.sio:27116`).
+A type declared with `affine struct` whose value may be used at most once; reuse is refused with `E268` (`self-hosted/check/check.sio:27167`).
 
 **Aleatory Source Set (`A`)**
 Measurement uncertainty represented by a probabilistic GUM standard deviation, created with `measure(val, uncertainty: sd)`. Tracked in `Knowledge[τ; A; K]` (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:67-70`, `self-hosted/check/noise_sets.sio`).
@@ -25,7 +25,7 @@ Measurement uncertainty represented by a probabilistic GUM standard deviation, c
 A tracked computational capability declared with `with Effect` (`IO`, `Mut`, `Div`, `Panic`, `Epistemic`, `Correlated`, or user `effect` declarations). Missing effects fail with `E035` (`tests/compile-fail/effect_missing.sio`); handler checks emit `E290`–`E299`.
 
 **Anti-Garbling (`E230`)**
-The compile-time rule refusing independence-assuming binary operations (`+`, `*`, `/`, or `-` without provably same-signed shared terms) over `Knowledge` operands that share a measurement noise source (`self-hosted/check/check.sio:20113, 27537-27554`).
+The compile-time rule refusing independence-assuming binary operations (`+`, `*`, `/`, or `-` without provably same-signed shared terms) over `Knowledge` operands that share a measurement noise source (`self-hosted/check/check.sio:20165, 27155`).
 
 ---
 
@@ -41,8 +41,8 @@ Required when a binary `Knowledge` expression reuses the exact same variable ide
 
 ## D
 
-**Decision 22 (Coming in PR #3939 / train 10, not yet on `main`)**
-Integers inherit uncertainty; implicit truncation to an integer is refused without a rounding/truncation method (`E350`–`E353`); `drop_uncertainty(x, reason: "...")` explicitly discards uncertainty.
+**Decision 22 (`pending train 10 (#3949)`)**
+Integers inherit uncertainty; implicit truncation to an integer is refused without a rounding/truncation method (`E350`–`E353`, `pending train 10 (#3949)`); `drop_uncertainty(x, reason: "...")` explicitly discards uncertainty. (`#3949` also places the Box-Kite CMS tier-axis/ellipticity check at `E354`, `pending train 10 (#3949)`.)
 
 **Decision 25 (Planned only)**
 `measure(..., uncertainty: 0.0)` will be refused; exactness must be written explicitly.
@@ -55,7 +55,7 @@ Integers inherit uncertainty; implicit truncation to an integer is refused witho
 Standard-library record `{ val: f64, variance: f64, confidence: i64 }` (`stdlib/epistemic/knowledge.sio`) with free-function GUM arithmetic (`ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, `ep_*_cov`). Distinct from the compiler-checked `Knowledge<T>` type.
 
 **`Epistemic` Effect (`with Epistemic`)**
-Required when reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27062`).
+Required when reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27113`).
 
 ---
 
@@ -102,7 +102,7 @@ ADR-016 generalized least squares fusion of measured channels extracted via `.va
 ## O
 
 **`ObsKey`**
-Opaque observation key `(dataset_sha256, row_key)` specified in ADR-032 A1.4 and ADR-036 S2; not yet implemented on `main` (`self-hosted/check/check.sio:15553`).
+Opaque observation key `(dataset_sha256, row_key)` specified in ADR-032 A1.4 and ADR-036 S2; not yet implemented on `main` (`self-hosted/check/check.sio:15550`).
 
 ---
 
@@ -140,7 +140,7 @@ Explicitly typed epistemic core representation between the checker and lowerer s
 ## U
 
 **Units of Measure**
-Dimensional tracking via runtime `units::lib::Quantity` (`stdlib/units/lib.sio`) and compile-time derived unit annotations such as `f64<m/s>` (`tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`, `E041` on unit mismatch, `E325` on unknown unit).
+Dimensional tracking via runtime `units::lib::Quantity` (`stdlib/units/lib.sio`) and compile-time base/derived unit annotations such as `let d: m = 100.0` and `f64<m/s>` (`tests/run-pass/unit_derived_let_binding_issue_2752.sio`, `tests/run-pass/unit_derived_annotation_mol_per_cm3.sio`; `E001` on binding/call dimension mismatch, `E041` on arithmetic/return unit mismatch, `E325` on unknown unit, `E301` on unit-table overflow).
 
 ---
 

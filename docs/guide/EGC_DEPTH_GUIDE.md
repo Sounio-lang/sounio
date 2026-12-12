@@ -54,8 +54,8 @@ See `formal/lean4/SounioMeasConf.lean` → `belief_le_conf_le_plaus`.
 **What:** `with Epistemic(N)` enforces that every expression in the function body  
 has `EXPR_CONF ≥ N`. Default `with Epistemic` uses `N = 950`.
 
-**Usage:**
-```sio
+**Usage (historical Gen-17 `lean_single`, not active Madaros syntax):**
+```text
 fn precise(x: f64) -> f64 with Epistemic(970), Div {
     return x / 2.0   // compiler checks: all tokens here must have conf ≥ 970
 }
@@ -93,8 +93,8 @@ Epistemic subtyping: `Knowledge<T, c=1000>` is a subtype of `Knowledge<T, c=950>
 and `read_conf(gate_id)` to write/read the R15 side table at runtime.  
 When confidence drops below 950, the next call through that gate fires `UD2`.
 
-**Usage:**
-```sio
+**Usage (historical R15 monitor sketch, removed):**
+```text
 // compile with: gen17.elf prog.sio out.elf --r15-monitor
 let c = read_conf(0)       // → 1000 at startup
 update_conf(0, 900)        // degrade gate 0 below threshold
@@ -190,8 +190,8 @@ Seven-dimension packed encoding: `bits[3:0]=mass, [7:4]=length, [11:8]=time, [15
 
 **Preloaded unit systems:** SI (40+ units), CGS (erg, dyn, Gauss), Imperial (lb, ft, psi, BTU), Astronomical (AU, pc, ly, Msun), Pharmacological (mmHg, mEq, IU, mcg), Atomic (eV, MeV, GeV, u, Bohr).
 
-**Syntax:**
-```sio
+**Syntax (historical Gen-17 sketch; see `docs/snippets/guide/units_quantity_runtime.sio` and `tests/run-pass/unit_derived_let_binding_issue_2752.sio` for active Madaros units):**
+```text
 unit mg;                      // declare or re-declare a unit name
 unit furlong = 201.168 * m;   // user-defined with scale from base unit
 let dose: mg = 500.0          // type annotation → dimension tracked
@@ -210,14 +210,14 @@ let bad = 500_mg + 2.0_m      // E: unit dimension mismatch (mass ≠ length)
 Dimension propagation — `compile_multiplicative()`, `compile_additive()`.  
 `unit NAME;` parsing — Pass 0a in `compile_all()`.
 
-**Stdlib:** `stdlib/units/imperial.sio`, `cgs.sio`, `astronomical.sio`, `pharmacological.sio`, `atomic.sio`, `natural.sio`  
+**Historical Gen-17 stdlib note (`imperial.sio`, `cgs.sio`, `astronomical.sio`, `pharmacological.sio`, `atomic.sio`, and `natural.sio` are absent from `stdlib/units/`; active modules are in `stdlib/units/mod.sio` and `stdlib/units/lib.sio`)**
 **Examples:** `examples/units/pharma_dose.sio`; `examples/_attic/units/basics.sio` (quarantined 2026-10-06: its `_suffix` literals no longer resolve, E137 on both engines)
 
 ---
 
-### I/O: `read_line()`
+### I/O: `read_line()` (Historical Gen-17 `lean_single` intrinsic)
 
-```sio
+```text
 fn main() -> i32 with IO {
     let line = read_line()   // reads one line from stdin (fd=0)
     println(line)
@@ -236,7 +236,7 @@ Requires `with IO` effect — same as `read_file`.
 A function declared `with Deterministic` is statically guaranteed to never perform I/O.  
 Attempting to combine `Deterministic` and `IO` is a compile error (E080).
 
-```sio
+```text
 fn pure_compute(x: f64) -> f64 with Deterministic {
     return x * 2.0   // OK — no I/O
 }

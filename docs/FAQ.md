@@ -27,7 +27,7 @@ Sounio is a self-hosted scientific programming language whose compiler, **Madaro
 
 | Concept | Sounio | Rust | Evidence |
 |---|---|---|---|
-| Mutable variable | `var x` | `let mut x` | `E003`, `self-hosted/parser/stmts.sio` |
+| Mutable variable | `var x` | `let mut x` | `E040`, `self-hosted/parser/stmts.sio:302` (`E003` on reassigning immutable `let`) |
 | Exclusive reference | `&!T` | `&mut T` | `E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio` |
 | Macros | No Rust macros (`println(...)`, `assert(...)`) | `println!(...)`, `assert!(...)` | `E043`, `tests/compile-fail/parser_rust_macro.sio` |
 | Epistemic values | Built-in `Knowledge<T>` + `epistemic::knowledge` | External libraries | `self-hosted/check/check.sio`, `stdlib/epistemic/knowledge.sio` |
@@ -46,7 +46,7 @@ Yes, within Madaros's current scalar `i64` handler backend (`tests/run-pass/fx2b
 
 - **Generic functions**: explicit turbofish calls (`first::<i64, i64>(...)`) are supported (`tests/run-pass/generics_multi_param.sio`, `docs/snippets/guide/generics_and_fn_refs.sio`).
 - **Generic struct methods**: Madaros specializes inherent `impl S<T>` methods when the receiver's concrete instance type is known (`CHANGELOG.md`).
-- **Payload enums**: non-generic payload enums compile to tagged cells under Madaros (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `E277`–`E280`, `E264`). Generic enums do not parse yet.
+- **Payload enums**: non-generic payload enums (`docs/compiler/ENUM_PAYLOAD_LAYOUT.md`, `E277`–`E280`) and minimal single-parameter generic payload enums (`enum E<T> { Empty, Value(T) }`, instantiated concretely, `tests/run-pass/enum_generic_payload_basic.sio`) work on Madaros; multi-parameter, multi-variant, or nested generic enums are refused (`E264`, `E317`, `E318`, `docs/compiler/KNOWN_LIMITATIONS.md:463-475`).
 
 ### Does Sounio have a package manager?
 
@@ -81,7 +81,7 @@ Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15450-15557`), `knigh
 
 ### What is coming in Decision 22 and Decision 25?
 
-- **Coming in the next release (PR #3939 / train 10 — not yet on `main`)**: Decision 22 makes integer types inherit uncertainty, refuses implicit truncation without a rounding/truncation method (`E350`–`E353`), and adds `drop_uncertainty(x, reason: "...")`.
+- **Coming in the next release (`pending train 10 (#3949)`)**: Decision 22 makes integer types inherit uncertainty, refuses implicit truncation without a rounding/truncation method (`E350`–`E353`, `pending train 10 (#3949)`), and adds `drop_uncertainty(x, reason: "...")`. Train 10 (`#3949`) also assigns the Box-Kite CMS tier-axis/ellipticity refusal to `E354` (`pending train 10 (#3949)`).
 - **Planned (not yet implemented)**: Decision 25 will refuse `measure(..., uncertainty: 0.0)` and require exactness to be written explicitly.
 
 ---
