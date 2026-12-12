@@ -71,7 +71,7 @@ fn main() -> i32 with IO, Mut {
 
 ## 4. Scientific Values Today
 
-- **Aleatory uncertainty (`A`)**: `measure(val, uncertainty: sd)` creates a `Knowledge<f64>` with GUM variance and satisfies precise requirements such as `Knowledge[f64, ε < 0.5]`. Shared measurement sources in `+`, `*`, `/` are refused with `E230` (`tests/compile-fail/ident_repeated_id_e230.sio`), and mixing `Knowledge<f64>` with a non-constant `f64` is refused with `E313` (`self-hosted/check/check.sio:11443-11513`).
+- **Aleatory uncertainty (`A`)**: `measure(val, uncertainty: sd)` creates a `Knowledge<f64>` with GUM variance and satisfies precise requirements such as `Knowledge[f64, ε < 0.5]`. Shared measurement sources in `+`, `*`, `/` are refused with `E230` (`tests/compile-fail/ident_repeated_id_e230.sio`), and mixing `Knowledge<f64>` with a non-constant `f64` is refused with `E313` (`self-hosted/check/check.sio:11874-11917`).
 - **Knightian uncertainty (`K`)**: `knight(name, lo, hi, identity: quantity | occurrence(author("label")))` creates a bounded unknown (`E335` if `identity:` is omitted, `E337` if `occurrence(...)` receives anything other than `author("label")`). Passing a live Knightian value to a precise requirement fails with `E314` unless every Knightian term has a symbolic proved-zero coefficient (`Zd` or same-identity `quantity` cancellation `Zc`; `occurrence(author(...))` never cancels). See [Language Tutorial §4](tutorial.md#4-knowledge-values-sources-and-epistemic-rules).
 - **Stdlib APIs**: `epistemic::knowledge` (`Epistemic`, `ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`) and `units::lib` (`Quantity`, `dim_*()`, `quantity_div`) provide explicit library records (`tests/stdlib/units/test_units_stdlib.sio`).
 

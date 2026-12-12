@@ -11,7 +11,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.llm-prog
 
 [Ελληνικά](LLM_PROGRAMMING_GUIDE_EL.md) · [Português](LLM_PROGRAMMING_GUIDE_PT.md)
 
-**Original edition:** October 2026 (baseline `f5b2c5850be9f3d3995719ffcade44a6d851658a`, with `9. Epistemic programming` updated for `main` `99af926767`).
+**Original edition:** October 2026 (baseline `f5b2c5850be9f3d3995719ffcade44a6d851658a`, with `9. Epistemic programming` updated for `main` `e787101ea2`).
 
 **Status: research language (pre-1.0).** APIs may change; not recommended for production use. Do not describe Sounio as ready for production use, and do not name a compiler version in that status line.
 
@@ -470,15 +470,17 @@ independence, or causal origin. Arithmetic error is not measurement uncertainty.
 Confidence, ignorance, validity, and statistical coverage need their own
 definitions. An absent channel is different from an explicit numerical zero.
 
-At `99af926767`, compiler-checked
+At `e787101ea2`, compiler-checked
 `Knowledge<T>` separates aleatory sources (`measure(val, uncertainty: sd)`) from
 Knightian sources (`knight(name, lo, hi, identity: quantity | occurrence(author("...")))`),
 enforcing declared identity (`E335`, `E337`), symbolic proved-zero release (`E314`),
-anti-garbling (`E230`, `E236`), and constant-only scalar mixing (`E313`). See
+anti-garbling (`E230`, `E236`), and constant-only scalar mixing (`E313`). Decision 22
+(integer uncertainty inheritance, truncation refusal without `with_method`,
+`drop_uncertainty(x, reason: "...")`, `require_exact`, `E350`–`E353`) and Box-Kite
+CMS `E354` are on `main` since train 10 (`#3949`, `e787101ea2`). See
 [Language Tutorial §4](tutorial.md#4-knowledge-values-sources-and-epistemic-rules)
-and [`docs/snippets/guide/`](../snippets/guide/). Decision 22 (integer uncertainty
-inheritance and `drop_uncertainty`, `E350`–`E353`, `pending train 10 (#3949)`) and
-Decision 25 (refusing `uncertainty: 0.0`) are not yet on `main`.
+and [`docs/snippets/guide/`](../snippets/guide/). Decision 25 (refusing
+`uncertainty: 0.0`) is not yet on `main`.
 
 ### 9.2 Units, order, and numerical verification
 

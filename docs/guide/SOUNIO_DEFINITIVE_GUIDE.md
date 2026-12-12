@@ -43,7 +43,7 @@ fn main() -> i32 with IO, Mut, Panic {
 
 ## 2. Knowledge and Identity Summary
 
-- **Aleatory (`A`)**: `measure(val, uncertainty: sd)` (`self-hosted/check/check.sio:15363`).
+- **Aleatory (`A`)**: `measure(val, uncertainty: sd)` (`self-hosted/check/check.sio:15756`).
 - **Knightian (`K`)**: `knight(name, lo, hi, identity: quantity | occurrence(author("label")))` (`E335` if `identity:` is omitted, `E337` if `occurrence(...)` receives anything else).
 - **Proved-zero release**: symbolic exact-rational `0` coefficients (`Zd` from `0.0 * k` or `Zc` from same-identity `quantity` cancellation) release `E314`; `occurrence(author(...))` never cancels (`tests/run-pass/a1_3_release_r1_self_cancel.sio`, `tests/compile-fail/a1_3_refuse_author_same_binding.sio`).
 - **Anti-garbling and constants**: shared measurement sources in `+`, `*`, `/` raise `E230`; mixing `Knowledge<f64>` with a non-constant `f64` raises `E313`.

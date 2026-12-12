@@ -20,7 +20,7 @@ Every runnable or intentionally-refused code block in this tutorial corresponds 
 3. [Effects and Effect Handlers](#3-effects-and-effect-handlers)
 4. [Knowledge Values, Sources, and Epistemic Rules](#4-knowledge-values-sources-and-epistemic-rules)
 5. [Stdlib Epistemic API and Units](#5-stdlib-epistemic-api-and-units)
-6. [Coming in the Next Release and Planned Changes](#6-coming-in-the-next-release-and-planned-changes)
+6. [Decision 22 (`#3949`) and Planned Changes](#6-decision-22-3949-and-planned-changes)
 
 ---
 
@@ -216,8 +216,8 @@ Named functions declare required effects with `with ...`. Missing a required eff
 | `Mut` | Stores through `&!T` (`self-hosted/check/check.sio`) |
 | `Div` | `/` and `%` (`self-hosted/check/check.sio`) |
 | `Panic` | `/` and `%`, array indexing, `assert`, `panic`, `as` casts (`self-hosted/check/check.sio`) |
-| `Epistemic` | Reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27113`) |
-| `Correlated` | Reusing the exact same `Knowledge` binding in a binary expression (`E236`, `self-hosted/check/check.sio:11515-11524`) |
+| `Epistemic` | Reading `.value` on `Knowledge<T>` (`E170`, `self-hosted/check/check.sio:27512`) |
+| `Correlated` | Reusing the exact same `Knowledge` binding in a binary expression (`E236`, `self-hosted/check/check.sio:11918-11967`) |
 
 Snippet [`docs/snippets/guide/effects_basic.sio`](../snippets/guide/effects_basic.sio):
 
@@ -279,8 +279,8 @@ fn main() -> i64 with IO, Mut, Panic, Div, Alloc {
 
 Sounio's `Knowledge` type tracks two distinct source sets (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:60-92`, `formal/SCCore.lean:6-14`):
 
-- **Aleatory (`A`)**: probabilistic measurement uncertainty with a GUM standard deviation, introduced by `measure(val, uncertainty: sd)` (`self-hosted/check/check.sio:15363`). Aleatory values propagate first-order variance under `+`, `-`, `*`, `/` (`tests/run-pass/madaros_knowledge_binary_arith.sio`) and satisfy precision/confidence requirements such as `Knowledge[f64, ε < 0.5]`.
-- **Knightian (`K`)**: bounded unknown quantities with no probability distribution, introduced by `knight(name, lo, hi, identity: ...)` (`self-hosted/check/check.sio:15531-15625`). A live Knightian value carries `ε = ⊥`: it passes to `Knowledge[f64, ε=⊥]` or unannotated `Knowledge<f64>`, and is refused with `E314` when passed to a precise requirement (`self-hosted/check/check.sio:5355-5367`, `tests/run-pass/epi006_knight_bottom.sio`, `tests/compile-fail/epi006_knight_upper.sio`).
+- **Aleatory (`A`)**: probabilistic measurement uncertainty with a GUM standard deviation, introduced by `measure(val, uncertainty: sd)` (`self-hosted/check/check.sio:15756`). Aleatory values propagate first-order variance under `+`, `-`, `*`, `/` (`tests/run-pass/madaros_knowledge_binary_arith.sio`) and satisfy precision/confidence requirements such as `Knowledge[f64, ε < 0.5]`.
+- **Knightian (`K`)**: bounded unknown quantities with no probability distribution, introduced by `knight(name, lo, hi, identity: ...)` (`self-hosted/check/check.sio:15924-16010`). A live Knightian value carries `ε = ⊥`: it passes to `Knowledge[f64, ε=⊥]` or unannotated `Knowledge<f64>`, and is refused with `E314` when passed to a precise requirement (`self-hosted/check/check.sio:5355-5367`, `tests/run-pass/epi006_knight_bottom.sio`, `tests/compile-fail/epi006_knight_upper.sio`).
 - Reading `.value` on `Knowledge<T>` requires `with Epistemic` (`E170`); casting `Knowledge<T>` directly to `T` is refused (`E171`); printing a `Knowledge<T>` directly is refused (`E310` — print `k.value`, `k.variance`, or `k.confidence` instead).
 
 Snippet [`docs/snippets/guide/knowledge_aleatory_and_bounds.sio`](../snippets/guide/knowledge_aleatory_and_bounds.sio):
@@ -318,7 +318,7 @@ fn main() -> i32 with IO, Epistemic {
 
 ### 4.2 Binary Arithmetic on `Knowledge<f64>`
 
-Two independent `Knowledge<f64>` values combine with `+`, `-`, `*`, `/` under first-order GUM variance (`tests/run-pass/madaros_knowledge_binary_arith.sio`). A mixed operation `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`) is accepted only when the `f64` operand is a compile-time constant (`self-hosted/check/check.sio:11443-11474`).
+Two independent `Knowledge<f64>` values combine with `+`, `-`, `*`, `/` under first-order GUM variance (`tests/run-pass/madaros_knowledge_binary_arith.sio`). A mixed operation `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`) is accepted only when the `f64` operand is a compile-time constant (`self-hosted/check/check.sio:11874-11917`).
 
 Snippet [`docs/snippets/guide/knowledge_binary_arith.sio`](../snippets/guide/knowledge_binary_arith.sio):
 
@@ -339,12 +339,12 @@ fn main() -> i32 with IO, Mut, Div, Epistemic {
 
 ### 4.3 Declared Knightian Identity (ADR-032 A1.4)
 
-Every `knight(...)` call must declare its `identity:` (`docs/decisions/adr-032-epistemic-typed-core.md:160-200`, `self-hosted/check/check.sio:15450-15557`):
+Every `knight(...)` call must declare its `identity:` (`docs/decisions/adr-032-epistemic-typed-core.md:160-200`, `self-hosted/check/check.sio:15844-16010`):
 
-- **`identity: quantity`**: one unknown quantity shared by name across calls and modules. Two declarations with the same name and bounds refer to the same source; conflicting bounds, non-constant bounds, or `lo > hi` are refused with `E314` (`self-hosted/check/check.sio:15577-15610`).
-- **`identity: occurrence(author("label"))`**: one distinct unknown per observation. Arithmetic keeps the source, and two `occurrence(author(...))` calls never share identity, even with the same label.
-- **Missing identity (`E335`)**: `knight("k", 0.0, 1.0)` without `identity:` has no default and is refused (`self-hosted/check/check.sio:15548-15550`).
-- **Invalid occurrence key (`E337`)**: `occurrence(...)` accepts only `author("label")` on `main`; passing a literal, variable, or other expression is refused (`self-hosted/check/check.sio:15551-15553`). An `ObsKey` from a dataset reader `row.key` is specified in ADR-032 A1.4 / ADR-036 S2 and is not yet implemented on `main`.
+- **`identity: quantity`**: one unknown quantity shared by name across calls and modules. Two declarations with the same name and bounds refer to the same source; conflicting bounds, non-constant bounds, or `lo > hi` are refused with `E314` (`self-hosted/check/check.sio:15971-16001`).
+- **`identity: occurrence(author("label"))`**: one distinct unknown per observation (`self-hosted/check/check.sio:15847, 15924-15950`). Arithmetic keeps the source, and two `occurrence(author(...))` calls never share identity, even with the same label.
+- **Missing identity (`E335`)**: `knight("k", 0.0, 1.0)` without `identity:` has no default and is refused (`self-hosted/check/check.sio:15942-15943`).
+- **Invalid occurrence key (`E337`)**: `occurrence(...)` accepts only `author("label")` on `main`; passing a literal, variable, or other expression is refused (`self-hosted/check/check.sio:15945`). An `ObsKey` from a dataset reader `row.key` is specified in ADR-032 A1.4 / ADR-036 S2 and is not yet implemented on `main`.
 
 Refusal [`docs/snippets/guide/knight_missing_identity_e335.sio`](../snippets/guide/knight_missing_identity_e335.sio) (`error[E335]`):
 
@@ -379,7 +379,7 @@ fn main() -> i64 with Epistemic {
 
 ### 4.4 Proved-Zero Release (ADR-032 A1.3)
 
-Madaros tracks a symbolic exact-rational linear form `(source, p/q)` for Knightian expressions built from `knight(...)`, `+`, `-`, and `*` by decimal or integer literal constants (`self-hosted/check/check.sio:15627-15813`, `docs/compiler/SC_GRAMMAR_AND_TYPING.md:143`):
+Madaros tracks a symbolic exact-rational linear form `(source, p/q)` for Knightian expressions built from `knight(...)`, `+`, `-`, and `*` by decimal or integer literal constants (`self-hosted/check/check.sio:16160-16210`, `docs/compiler/SC_GRAMMAR_AND_TYPING.md:143`):
 
 - **Cancellation (`Zc`)**: when `identity: quantity` terms with the same name cancel to exact rational `0` (`q1 - q1`, `q1 - q2`, or `0.1 * q1 + 0.2 * q1 - 0.3 * q1`), the `E314` precise-requirement refusal is released. Decimal coefficients are parsed as exact rationals from source text, never binary64 floats (`tests/run-pass/a1_3_release_r3_decimal_rationals.sio`).
 - **Definitional zero (`Zd`)**: multiplying any Knightian value (including `occurrence(author(...))`) by literal `0.0` gives a proved-zero coefficient (`tests/run-pass/a1_3_release_zd_author.sio`).
@@ -452,14 +452,14 @@ fn main() -> i64 with IO, Epistemic {
 
 In Sounio Core (`docs/compiler/SC_GRAMMAR_AND_TYPING.md:40-41, 89-92` and `formal/SCCore.lean:1599-1604`):
 
-- **`require(e)`** admits `num` and aleatory `Knowledge[A; ∅]` (as well as Knightian values whose every term has a proved-zero coefficient), because GUM variance is a precise bound. It refuses any live Knightian term or `Unknown` (`E314` in Madaros). In `.sio` source, this is written as passing `e` to a parameter typed `Knowledge[f64, ε < x]` (or `ε >= x` / `ε = x`, `self-hosted/check/check.sio:5355-5367`, `tests/run-pass/a1_3_release_r1_self_cancel.sio:16-18`) or `require_confidence(k, p)` (`self-hosted/check/check.sio:1572`).
-- **`requireExact(e)`** admits only `num` or `Knowledge[∅; ∅]` — no aleatory or Knightian source at all (`formal/SCCore.lean:1603-1604`). `requireExact` is currently an SC / Lean Core construct rather than a `.sio` surface keyword; on the `.sio` surface, exact scalar requirements accept compile-time constant `f64` operands (`self-hosted/check/check.sio:11443-11474`).
+- **`require(e)`** admits `num`, aleatory `Knowledge[A; ∅]`, proved-zero Knightian forms, and `drop_uncertainty` traces (`tests/run-pass/d22_drop_then_truncate_passes.sio`), while refusing any live Knightian term (`E314` in Madaros). In `.sio` source, this is written as passing `e` to a parameter typed `Knowledge[f64, ε < x]` (or `ε >= x` / `ε = x`, `self-hosted/check/check.sio:5355-5367`, `tests/run-pass/a1_3_release_r1_self_cancel.sio:16-18`) or `require_confidence(k, p)` (`self-hosted/check/check.sio:1572`).
+- **`requireExact(e)` (`require_exact(x)`)** admits only exact values with no aleatory source, Knightian source, `Unknown` source, or `drop_uncertainty` trace (`formal/SCCore.lean:1603-1604`). On the `.sio` surface, `require_exact(x)` is **on `main` since train 10 (`#3949`, `e787101ea2`)** (`self-hosted/check/check.sio:11071,11330`, `E352`, `tests/compile-fail/d22_require_exact_after_drop_refused.sio`), alongside compile-time constant `f64` operands in scalar arithmetic (`self-hosted/check/check.sio:11874-11917`).
 
 ### 4.6 Correlated Uncertainty (`E230`, `E236`) and Non-Constant `f64` (`E313`)
 
-- **`E230` (anti-garbling)**: independence-assuming `Knowledge` operations (`+`, `*`, `/`, or `-` where shared sources are not provably same-signed) refuse operands that share a measurement noise source (`self-hosted/check/check.sio:20165, 27155`, `tests/compile-fail/ident_repeated_id_e230.sio`).
-- **`E236` (`with Correlated`)**: reusing the exact same `Knowledge` identifier in a binary arithmetic expression (`x + x`) additionally requires `with Correlated` on the enclosing function (`self-hosted/check/check.sio:11515-11550`).
-- **`E313` (non-constant `f64`)**: in `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`), the `f64` operand is exact only if it is a float literal, its negation, or a unique unshadowed module-level `let`/`const` initialized to a float literal or its negation (`self-hosted/check/check.sio:11443-11513`). Any runtime `f64` (such as a function parameter or local variable) is refused with `E313`.
+- **`E230` (anti-garbling)**: independence-assuming `Knowledge` operations (`+`, `*`, `/`, or `-` where shared sources are not provably same-signed) refuse operands that share a measurement noise source (`self-hosted/check/check.sio:20324, 27554`, `tests/compile-fail/ident_repeated_id_e230.sio`).
+- **`E236` (`with Correlated`)**: reusing the exact same `Knowledge` identifier in a binary arithmetic expression (`x + x`) additionally requires `with Correlated` on the enclosing function (`self-hosted/check/check.sio:11918-11967`).
+- **`E313` (non-constant `f64`)**: in `Knowledge<f64> op f64` (`+`, `-`, `*`, `/`), the `f64` operand is exact only if it is a float literal, its negation, or a unique unshadowed module-level `let`/`const` initialized to a float literal or its negation (`self-hosted/check/check.sio:11874-11917`). Any runtime `f64` (such as a function parameter or local variable) is refused with `E313`.
 
 Refusal [`docs/snippets/guide/knowledge_shared_source_e230.sio`](../snippets/guide/knowledge_shared_source_e230.sio) (`error[E230]`):
 
@@ -575,21 +575,20 @@ fn main() -> i32 with IO, Mut, Div, Panic {
 
 ---
 
-## 6. Coming in the Next Release and Planned Changes
+## 6. Decision 22 (`#3949`) and Planned Changes
 
-### Coming in the Next Release (`pending train 10 (#3949)`)
+### Decision 22 and Box-Kite `E354` (`on main since train 10 (#3949, e787101ea2)`)
 
-`drop_uncertainty` and Decision 22's integer uncertainty rules are not yet merged onto `main` (`pending train 10 (#3949)`). Under **Decision 22** (PR `#3939` / `pending train 10 (#3949)`):
+Implemented in `self-hosted/check/check.sio:10978-11330, 18534, 27611-27615` (`on main since train 10 (#3949, e787101ea2)`):
 
-- Integer types will inherit uncertainty when derived from uncertain values.
-- Implicit truncation of an uncertain value to an integer will be refused unless a rounding/truncation method is named (`E350`–`E353`, `pending train 10 (#3949)`).
-- `drop_uncertainty(x, reason: "...")` will be the explicit, audited boundary for discarding uncertainty with a stated reason.
-- Train 10 (`#3949`) also places the Box-Kite CMS tier-axis/ellipticity refusal at `E354` (`pending train 10 (#3949)`).
+- **Integer uncertainty inheritance & truncation refusal (`E350`)**: Integer values derived from uncertain quantities inherit epistemic sources. Casting a sourced float to an integer, sourced integer division/remainder, or `floor`/`ceil`/`trunc`/`round` on a sourced value is refused with `E350` unless wrapped in `with_method(x, method: interval | monte_carlo)` (`E353` on unsupported method names; `tests/compile-fail/d22_cast_sourced_refused.sio`, `tests/compile-fail/d22_int_div_sourced_refused.sio`, `tests/run-pass/d22_int_div_method_passes.sio`). Values whose sources are `Unknown` compile to a fail-closed runtime guard (`tests/run-fail/d22_unknown_runtime_fails_closed.sio`).
+- **Explicit discard (`drop_uncertainty`, `E351`, `E352`)**: `drop_uncertainty(x, reason: "...")` requires a non-empty string literal reason (`E351` if omitted, `tests/compile-fail/d22_drop_without_reason_refused.sio`), prints a `certificate: discard` line, and produces a typed trace accepted by `require` (`tests/run-pass/d22_drop_then_truncate_passes.sio`) but refused by `require_exact` (`E352`, `tests/compile-fail/d22_require_exact_after_drop_refused.sio`).
+- **Box-Kite CMS tier refusal (`E354`)**: Box-Kite CMS tiers require disjoint kernel axes and elliptic SL(2,Z) parameters (`E354`, `tests/compile-fail/sedenion_boxkite_cms_non_elliptic_e354.sio`).
 
 ### Planned (Not Yet Implemented)
 
 - **Decision 25**: `measure(..., uncertainty: 0.0)` will be refused; exactness must be written explicitly rather than disguised as zero uncertainty. (On `main`, `measure(val, uncertainty: 0.0)` is still accepted.)
-- **Dataset `ObsKey` and `row.censored` (ADR-032 A1.4, ADR-036 S2)**: `dataset(path, sha256: ..., key: ...)` yielding unforgeable `ObsKey`s from `row.key` and `row.censored(col, lod:)` is specified in [ADR-032](../decisions/adr-032-epistemic-typed-core.md#a14-every-knightian-source-declares-its-identity) and not yet implemented (`self-hosted/check/check.sio:15550`).
+- **Dataset `ObsKey` and `row.censored` (ADR-032 A1.4, ADR-036 S2)**: `dataset(path, sha256: ..., key: ...)` yielding unforgeable `ObsKey`s from `row.key` and `row.censored(col, lod:)` is specified in [ADR-032](../decisions/adr-032-epistemic-typed-core.md#a14-every-knightian-source-declares-its-identity) and not yet implemented (`self-hosted/check/check.sio:15943`).
 
 ---
 

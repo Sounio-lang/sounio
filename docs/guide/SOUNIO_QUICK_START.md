@@ -21,8 +21,8 @@ Sounio is **not** Rust. Every snippet below is backed by a checked file in [`doc
 | Exclusive reference | `&mut T` | `&!T` | `E287`, `tests/compile-fail/diagnostic_e287_mut_ref.sio` |
 | Printing / assertions | `println!(...)` / `assert!(...)` | `println(...)` / `assert(...)` | `E043`, `tests/compile-fail/parser_rust_macro.sio` |
 | Effects | None | `with IO, Mut, Div, Panic, Epistemic` | `E035`, `tests/compile-fail/effect_missing.sio` |
-| Aleatory measurement | Manual | `measure(val, uncertainty: sd)` | `self-hosted/check/check.sio:15363` |
-| Knightian interval | Manual | `knight(name, lo, hi, identity: ...)` | `E335`, `E337`, `self-hosted/check/check.sio:15531` |
+| Aleatory measurement | Manual | `measure(val, uncertainty: sd)` | `self-hosted/check/check.sio:15756` |
+| Knightian interval | Manual | `knight(name, lo, hi, identity: ...)` | `E335`, `E337`, `self-hosted/check/check.sio:15924` |
 | Bare array `&!` write | `arr[i] = v` | `(*arr)[i] = v` | `tests/run-pass/array_mut_ref.sio` |
 
 ## Working Patterns
@@ -77,7 +77,7 @@ fn main() -> i32 with IO {
 ### Knowledge, Declared Identity, and Proved-Zero Release
 
 - Aleatory uncertainty uses `measure(val, uncertainty: sd)`; Knightian bounds require `knight(name, lo, hi, identity: quantity | occurrence(author("label")))` (`E335` if `identity:` is omitted, `E337` for non-`author` occurrence keys).
-- Reusing a shared noise source in `+`, `*`, `/` fails with `E230` (`tests/compile-fail/ident_repeated_id_e230.sio`). Mixing `Knowledge<f64>` with a non-constant `f64` fails with `E313` (`self-hosted/check/check.sio:11443`).
+- Reusing a shared noise source in `+`, `*`, `/` fails with `E230` (`tests/compile-fail/ident_repeated_id_e230.sio`). Mixing `Knowledge<f64>` with a non-constant `f64` fails with `E313` (`self-hosted/check/check.sio:11874`).
 - Passing a live Knightian value to `Knowledge[f64, ε < x]` fails with `E314`, unless every Knightian term cancels symbolically via `quantity` (`Zc`) or literal `0.0 * k` (`Zd`). `occurrence(author(...))` never cancels.
 
 Snippet [`docs/snippets/guide/knight_identity_quantity_release.sio`](../snippets/guide/knight_identity_quantity_release.sio):

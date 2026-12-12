@@ -35,7 +35,7 @@ Write `println(...)` and `assert(...)` as ordinary function calls, not `println!
 
 ## 5. `knight(...)` Without `identity:` (`E335`, `E337`)
 
-Under ADR-032 A1.4 (`self-hosted/check/check.sio:15450-15557`):
+Under ADR-032 A1.4 (`self-hosted/check/check.sio:15844-15950`):
 - `knight("k", 0.0, 1.0)` without `identity:` fails with `E335` ([`docs/snippets/guide/knight_missing_identity_e335.sio`](../snippets/guide/knight_missing_identity_e335.sio)).
 - `identity: occurrence(42)` or `occurrence(var)` fails with `E337` ([`docs/snippets/guide/knight_bad_occurrence_key_e337.sio`](../snippets/guide/knight_bad_occurrence_key_e337.sio)). Only `identity: quantity` and `identity: occurrence(author("label"))` are accepted on `main`.
 
@@ -51,8 +51,8 @@ Under ADR-032 A1.4 (`self-hosted/check/check.sio:15450-15557`):
 
 ## 8. Printing `Knowledge<T>` (`E310`) or Using `as string` (`E270`)
 
-- Printing a `Knowledge<T>` directly fails with `E310`; print `k.value`, `k.variance`, or `k.confidence` instead (`self-hosted/check/check.sio:27189`).
-- `n as string` fails with `E270`; use `print_int`, `print_f64`, or `println(n)` (`self-hosted/check/check.sio:27223`).
+- Printing a `Knowledge<T>` directly fails with `E310`; print `k.value`, `k.variance`, or `k.confidence` instead (`self-hosted/check/check.sio:27588`).
+- `n as string` fails with `E270`; use `print_int`, `print_f64`, or `println(n)` (`self-hosted/check/check.sio:27626`).
 
 ## 9. Mutating Bare Array References `&![T; N]`
 

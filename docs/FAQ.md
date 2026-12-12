@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.faq
 
 # Frequently Asked Questions
 
-Common questions about Sounio at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`.
+Common questions about Sounio on `main` (`e787101ea200af73e9ba956537e55397a1a51a0b`, with snippets verified at `faa353fb53`).
 
 ---
 
@@ -63,7 +63,7 @@ Local package support is checked: `tools/sounio-pkg/sounio-pkg` can create, buil
 
 ### Why must `knight(...)` specify `identity:`?
 
-Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15450-15557`), `knight(name, lo, hi)` without `identity:` has no default and is refused with `E335`:
+Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15844-15950`), `knight(name, lo, hi)` without `identity:` has no default and is refused with `E335`:
 
 - `identity: quantity` names one unknown shared across calls and modules (`q1 - q2` cancels with `Zc` and releases `E314`).
 - `identity: occurrence(author("label"))` names a distinct unknown per observation (never merges or cancels; `s - s` remains refused with `E314`).
@@ -72,16 +72,16 @@ Under ADR-032 Amendment A1.4 (`self-hosted/check/check.sio:15450-15557`), `knigh
 ### Why did `x + x` or `k * s` fail on `Knowledge<f64>`?
 
 - **`E230`**: adding, multiplying, or dividing two `Knowledge` values that share an underlying measurement noise source violates independence (`tests/compile-fail/ident_repeated_id_e230.sio`). Reusing the exact same identifier also requires `with Correlated` (`E236`).
-- **`E313`**: mixing `Knowledge<f64>` with a runtime `f64` variable or parameter is refused because a plain `f64` carries no uncertainty metadata (`self-hosted/check/check.sio:11443-11513`). Only float literals, negated float literals, and unique unshadowed module-level `let`/`const` float literals are treated as exact constants.
+- **`E313`**: mixing `Knowledge<f64>` with a runtime `f64` variable or parameter is refused because a plain `f64` carries no uncertainty metadata (`self-hosted/check/check.sio:11874-11917`). Only float literals, negated float literals, and unique unshadowed module-level `let`/`const` float literals are treated as exact constants.
 
 ### What is the difference between `Knowledge<T>` and `epistemic::knowledge::Epistemic`?
 
 - `Knowledge<T>` (`measure`, `knight`, `Knowledge(...)`) is the compiler-checked epistemic type in `self-hosted/check/check.sio` that tracks `A` and `K` source sets, `E230`, `E313`, `E314`, `E335`, `E337`.
 - `epistemic::knowledge::Epistemic` (`stdlib/epistemic/knowledge.sio`) is the standard-library record `{ val: f64, variance: f64, confidence: i64 }` with free functions `ep_measured`, `ep_add`, `ep_mul`, `ep_div`, `ep_merge`, `ep_is_credible`, and covariance-aware `ep_*_cov`.
 
-### What is coming in Decision 22 and Decision 25?
+### What is the status of Decision 22 and Decision 25?
 
-- **Coming in the next release (`pending train 10 (#3949)`)**: Decision 22 makes integer types inherit uncertainty, refuses implicit truncation without a rounding/truncation method (`E350`–`E353`, `pending train 10 (#3949)`), and adds `drop_uncertainty(x, reason: "...")`. Train 10 (`#3949`) also assigns the Box-Kite CMS tier-axis/ellipticity refusal to `E354` (`pending train 10 (#3949)`).
+- **On `main` since train 10 (`#3949`, `e787101ea2`)**: Decision 22 makes integer types inherit uncertainty, refuses implicit float-to-integer truncation and sourced integer division without a declared method (`E350`; wrap in `with_method(x, method: interval | monte_carlo)`, checked by `E353`, `tests/compile-fail/d22_cast_sourced_refused.sio`), adds `drop_uncertainty(x, reason: "...")` (`E351` without a non-empty string reason, `tests/compile-fail/d22_drop_without_reason_refused.sio`), and exposes `require_exact(x)` (`E352` refuses sourced, `Unknown`, or discarded values, `tests/compile-fail/d22_require_exact_after_drop_refused.sio`). Train 10 (`#3949`, `e787101ea2`) also assigns the Box-Kite CMS tier-axis/ellipticity refusal to `E354` (`self-hosted/check/check.sio:18534, 27615`).
 - **Planned (not yet implemented)**: Decision 25 will refuse `measure(..., uncertainty: 0.0)` and require exactness to be written explicitly.
 
 ---
