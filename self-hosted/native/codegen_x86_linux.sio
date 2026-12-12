@@ -1249,6 +1249,10 @@ fn name_is_ffi_ceil(n: Name) -> bool with Mut, Panic, Div {
     true
 }
 
+fn name_is_qlift_rn(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "qlift_rn")
+}
+
 // pow and tgamma. Unlike sqrt/floor/ceil above these are APPROXIMATIONS -- the
 // kernels in native::math_ffi, transliterated from
 // scripts/research/pow_tgamma_oracle.py and measured there at 0.76 ulp (pow)
@@ -1647,6 +1651,7 @@ fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
     if math_id > 0 { return math_id }
     if name_eq_lit(*name, "read_line") { return 100 }
     if name_eq_lit(*name, "sample_uniform") { return 107 }
+    if name_is_qlift_rn(*name) { return 116 }
     if name_is_getpid(*name) { return 28 }
     if name_is_getppid(*name) { return 29 }
     if name_is_exit(*name) { return 30 }
@@ -1862,6 +1867,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_is___sounio_gpu_htod_f64((*func).name) { return 113 }
     if name_is___sounio_gpu_dtoh_f64((*func).name) { return 114 }
     if name_is___sounio_gpu_launch_ptx_1d((*func).name) { return 115 }
+    if name_is_qlift_rn((*func).name) { return 116 }
     0
 }
 
@@ -8992,6 +8998,27 @@ fn emit_builtin_ffi_ceil(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, 
     c
 }
 
+// qlift_rn(val_f64, scale_i64) -> i64: IEEE-754 round-to-nearest-even (.rn) lift.
+fn emit_builtin_qlift_rn(nc: NativeCompiler) -> NativeCompiler with Mut, Panic, Div {
+    var c = nc
+    c.code = emit_push_rbp(c.code)
+    c.code = emit_mov_rbp_rsp(c.code)
+    c.code = emit_mov_reg_reg(c.code, 0, 7)           // mov rax, rdi (val_f64 bits)
+    c.code = emit_movq_xmm0_rax(c.code)               // movq xmm0, rax
+    c.code = emit_byte(c.code, 0xF2)
+    c.code = emit_byte(c.code, 0x0F)
+    c.code = emit_byte(c.code, 0x10)
+    c.code = emit_byte(c.code, 0xC8)                  // movsd xmm1, xmm0
+    c.code = emit_mov_reg_reg(c.code, 0, 6)           // mov rax, rsi (scale_i64)
+    c.code = emit_cvtsi2sd_xmm0_rax(c.code)           // cvtsi2sd xmm0, rax
+    c.code = emit_mulsd_xmm0_xmm1(c.code)             // mulsd xmm0, xmm1
+    c.code = emit_roundsd_xmm0_xmm0_imm8(c.code, 8)   // roundsd xmm0, xmm0, 0x08 (.rn)
+    c.code = emit_cvtsd2si_rax_xmm0(c.code)           // cvtsd2si rax, xmm0 -> i64
+    c.code = emit_pop_rbp(c.code)
+    c.code = emit_ret(c.code)
+    c
+}
+
 // f64_to_bits / bits_to_f64 — pure IEEE-754 reinterpret. The 64-bit value is
 // identical whether read as f64 or i64, and this backend passes the argument in
 // rdi and returns in rax (same convention as emit_builtin_sqrt), so the body is
@@ -11899,6 +11926,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
     if name_is___sounio_gpu_htod_f64(name) { return 113 }
     if name_is___sounio_gpu_dtoh_f64(name) { return 114 }
     if name_is___sounio_gpu_launch_ptx_1d(name) { return 115 }
+    if name_is_qlift_rn(name) { return 116 }
     0
 }
 
@@ -12038,6 +12066,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 113 { emit_builtin_sounio_gpu_memcpy_f64_into(nc, false); return }
     if builtin_id == 114 { emit_builtin_sounio_gpu_memcpy_f64_into(nc, true); return }
     if builtin_id == 115 { emit_builtin_sounio_gpu_launch_ptx_1d_into(nc); return }
+    if builtin_id == 116 { native_v2_persist_builtin_emit_into(nc, emit_builtin_qlift_rn((*nc))); return }
 }
 
 pub fn compile_ir_function_v2(nc: NativeCompiler, func: IrFunction, machine_func: MachineFunction, fn_index: i64) -> NativeCompiler with Mut, Panic, Div, Alloc {
@@ -20574,6 +20603,15 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         return (out, true)
     }
     if a64l_name_eq(name, "f64_to_bits") || a64l_name_eq(name, "bits_to_f64") {
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "qlift_rn") {
+        out.code = a64_emit_fmov_x_to_d(out.code, A64_D0, A64_X0)
+        out.code = a64_emit_scvtf(out.code, A64_D1, A64_X1)
+        out.code = a64_emit_fmul(out.code, A64_D0, A64_D0, A64_D1)
+        out.code = a64_emit_instr(out.code, 0x1E644000 | (A64_D0 << 5) | A64_D0)
+        out.code = a64_emit_fcvtzs(out.code, A64_X0, A64_D0)
         out.code = a64_emit_ret(out.code)
         return (out, true)
     }
