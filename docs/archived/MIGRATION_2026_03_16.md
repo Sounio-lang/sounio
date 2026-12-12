@@ -1,11 +1,17 @@
 <!-- docs:meta
-topic_id: repo.docs.migration-2026-03-16
-authority: repo_only
-audience: users
+topic_id: repo.docs.archived.migration-2026-03-16
+authority: archived
+audience: maintainers
 last_validated: unvalidated
 validated_by: none
-source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.migration-2026-03-16
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.archived.migration-2026-03-16
 -->
+
+
+<!-- docs:status-note:start -->
+> Docs status: `archived`
+> This page is preserved for lineage. Start at [docs index](../README.md) for the current canonical surface for this topic.
+<!-- docs:status-note:end -->
 
 # Sounio Migration Guide — VM to devPOD (2026-03-16)
 

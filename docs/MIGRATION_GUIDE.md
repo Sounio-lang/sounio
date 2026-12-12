@@ -1,1 +1,10 @@
-Moved to docs/archived/MIGRATION_GUIDE.md; see docs/RELEASE_POLICY.md and docs/spec/LANGUAGE_SPECIFICATION.md for current edition guidance.
+<!-- docs:meta
+topic_id: repo.docs.migration-guide
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.migration-guide
+-->
+
+Moved to docs/archived/MIGRATION_GUIDE.md.

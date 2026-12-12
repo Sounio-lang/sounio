@@ -1,11 +1,17 @@
 <!-- docs:meta
-topic_id: repo.docs.migration-guide
-authority: repo_only
-audience: users
+topic_id: repo.docs.archived.migration-guide
+authority: archived
+audience: maintainers
 last_validated: unvalidated
 validated_by: none
-source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.migration-guide
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.archived.migration-guide
 -->
+
+
+<!-- docs:status-note:start -->
+> Docs status: `archived`
+> This page is preserved for lineage. Start at [docs index](../README.md) for the current canonical surface for this topic.
+<!-- docs:status-note:end -->
 
 > **Status**: Production | **Last validated**: 2026-04-12 | **Source**: `CHANGELOG.md`
 
