@@ -176,6 +176,44 @@ live="$(cd "$ROOT_DIR" && CI_EVENT_NAME=pull_request \
       CI_BASE_SHA="$root_commit" CI_HEAD_SHA=HEAD "$CLASSIFIER")"
 expect "$live" full true
 
+# Out-of-date PR (with strict branch-up-to-date off) and its merge_group entry:
+# main advancing with a compiler change must not leak into a docs-only PR's
+# diff classification, and merge_group classifies merge(main_now, pr_head).
+mq_diff_dir="$(mktemp -d)"
+(
+  set -e
+  cd "$mq_diff_dir"
+  G=(-c user.name=t -c user.email=t@t)
+  git init -q -b main .
+  mkdir -p self-hosted docs
+  echo 'fn main() {}' >self-hosted/c.sio
+  echo 'doc v1' >docs/d.md
+  git add -A; git "${G[@]}" commit -q -m base
+  base=$(git rev-parse HEAD)
+  git checkout -q -b pr "$base"
+  echo 'doc v2' >docs/d.md
+  git add -A; git "${G[@]}" commit -q -m pr-docs
+  pr_head=$(git rev-parse HEAD)
+  git checkout -q main
+  echo 'fn main() { 1 }' >self-hosted/c.sio
+  git add -A; git "${G[@]}" commit -q -m main-compiler
+  main_now=$(git rev-parse HEAD)
+  pr_out="$(CI_EVENT_NAME=pull_request CI_BASE_SHA="$main_now" CI_HEAD_SHA="$pr_head" CI_REUSE_DISABLE=1 "$CLASSIFIER")"
+  expect "$pr_out" docs true
+  expect "$pr_out" compiler false
+  expect "$pr_out" policy_compiler false
+  expect "$pr_out" full false
+  git checkout -q --detach "$main_now"
+  git "${G[@]}" merge -q --no-ff -m "Merge queue" "$pr_head"
+  mq_head=$(git rev-parse HEAD)
+  mq_out="$(CI_EVENT_NAME=merge_group CI_BASE_SHA="$main_now" CI_HEAD_SHA="$mq_head" "$CLASSIFIER")"
+  expect "$mq_out" docs true
+  expect "$mq_out" compiler false
+  expect "$mq_out" policy_compiler false
+  expect "$mq_out" full false
+)
+rm -rf "$mq_diff_dir"
+
 # Optional shell-only boundary leaves the default evaluator tests intact.
 if [[ "${1:-}" == "--classifier-only" ]]; then
   echo "impact-ci-selftest: classifier controls PASS"
