@@ -47,7 +47,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr037-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_FILES=(
-  "tests/compile-fail/adr037_e359_landauer_erasure.sio:error[E355]"
+  "tests/compile-fail/adr037_e355_landauer_erasure.sio:error[E355]"
   "tests/compile-fail/adr037_e356_self_aliasing_shear.sio:error[E356]"
   "tests/compile-fail/adr037_e357_unguarded_branch_join.sio:error[E357]"
   "tests/compile-fail/adr037_e358_lossy_f64_target.sio:error[E358]"
