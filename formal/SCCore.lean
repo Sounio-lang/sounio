@@ -1907,19 +1907,26 @@ theorem requireExact_refuses_discard (trace : DiscardTrace) :
 
 /-- D22 truncation after discard needs neither a method nor a Madaros E350 guard. -/
 theorem truncation_accepts_discard (trace : DiscardTrace) :
-    checkTruncation (.discarded trace) .omitted = .ok .accept := by
-  decide
+    checkTruncation (.discarded trace) .omitted = .ok .accept := rfl
 
 /-- Madaros E351 refuses `drop_uncertainty` without a reason. -/
 theorem discard_missing_reason_refused (center : Int) :
     dropUncertainty center "" = .error .missingReason := rfl
+
+/-- D22 retains the reason accepted by Madaros E351 in both the type and
+    value for the Madaros E352 check. -/
+theorem discard_preserves_reason (center : Int) (reason : String) (h : reason ≠ "") :
+    dropUncertainty center reason =
+      .ok (.discarded ⟨reason, h⟩, .discarded center ⟨reason, h⟩) := by
+  simp [dropUncertainty, h]
 
 /-- Madaros E353 refuses an unresolved method irrespective of source sets. -/
 theorem unknown_method_refused (t : ScalarTy) (name : String) :
     checkTruncation t (.unknown name) = .error .unknownMethod := rfl
 
 /-- D25 elaboration of a declared measurement. Literal standard uncertainty
-    zero is refused before constructing a core term (Madaros code TBD).
+    zero is refused before emitting the core constructor `Expr.gauss`
+    (Madaros code TBD).
     The integer 0 represents the literal 0.0 in this integer fragment. -/
 def measure (center : Int) (name : Nat) (sd : Int) : Except EpistemicDiagnostic Expr :=
   if sd = 0 then .error .declaredZero else .ok (.add (.lit center) (.gauss name sd))
