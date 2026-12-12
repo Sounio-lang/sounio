@@ -31,10 +31,14 @@ The gate gives evidence for the tested texts and the self-recompilation.
 
 ## Verify L2
 
-Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py` on Linux x86-64.
+Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --no-lean-single`
+on Linux x86-64 for the complete gate using independent fixture expectations.
 The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
-`spr1_check`.
+`spr1_check`. It reports `L2_NATIVE_PASS` after checking the exact ELF
+bytes, native execution, refusals, and published corpus digests.
+Omit `--no-lean-single` to also compare the historical fixtures with the
+pinned `lean_single` seed.
 
 Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --return-only`
 to check the explicit-return fixtures independently of the `lean_single`
@@ -53,9 +57,13 @@ A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
-assignments, nested loops, `break`, and `continue`. The latter two
-are allowed directly in a loop body. `break` exits the innermost enclosing
-loop and `continue` returns to its condition. Declarations, assignments,
+assignments, nested loops, conditional commands, `break`, `continue`,
+and `return`. A conditional command `if condition { ... }` executes its
+block when the signed comparison is true and has a single arm without an
+expression result. Blocks allow the same commands as the loop body.
+`break` exits the innermost enclosing loop and `continue` returns to its
+condition, including when either appears inside a conditional block.
+Declarations, assignments,
 `break`, `continue` and `return` end with a semicolon or line break.
 A statement in a loop and a `return` in a function body can also end
 immediately before the closing brace. The closing brace
@@ -64,7 +72,8 @@ by ASCII space, tab, CR or LF. The loop and expression grammar is:
 
 ```text
 loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
-loop_item   = assignment | loop | "break" | "continue" | return_stmt
+loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
+loop_if     = "if" expression comparison expression "{" loop_item* "}" [";"]
 return_stmt = "return" expression
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
@@ -108,10 +117,11 @@ expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-mutable-local, loop, negation, division/remainder, and loop-control corpora.
+mutable-local, loop, negation, division/remainder, loop-control, and return corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
-and output, including overflow diagnostics, with the committed
+and output, including overflow diagnostics, against fixture expectations.
+In differential mode, it also compares the historical cases with the committed
 `bin/souc-lean-single-x86_64` seed after checking its SHA-256 receipt. The
 refusal cases exercise shared errors and the L2 grammar and capacity limits.
 For example, L2 requires a statement separator between `continue` and a

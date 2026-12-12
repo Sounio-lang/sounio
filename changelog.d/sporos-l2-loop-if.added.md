@@ -1,0 +1,1 @@
+Bootstrap contributors can now conditionally assign, break, continue, or return inside an L2 while body using a single-arm if command. The complete L2 gate can check emitted bytes, native results, refusals, and the published corpus digests without the lean_single seed.
