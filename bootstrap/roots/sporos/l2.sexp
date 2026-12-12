@@ -15,6 +15,8 @@
 (text kw-if "if")
 (text kw-else "else")
 (text kw-while "while")
+(text kw-break "break")
+(text kw-continue "continue")
 (text overflow-prefix "sounio: integer overflow (i64 ")
 (text overflow-add "+")
 (text overflow-sub "-")
@@ -105,10 +107,14 @@
 (word if-name () 1 (streq name-buffer (ld64 name-length) kw-if))
 (word else-name () 1 (streq name-buffer (ld64 name-length) kw-else))
 (word while-name () 1 (streq name-buffer (ld64 name-length) kw-while))
+(word break-name () 1 (streq name-buffer (ld64 name-length) kw-break))
+(word continue-name () 1 (streq name-buffer (ld64 name-length) kw-continue))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
 (word reserved-name () 1
-  (bor (bor (let-name) (var-name)) (bor (while-name) (bor (if-name) (else-name)))))
+  (bor (bor (let-name) (var-name))
+    (bor (bor (if-name) (else-name))
+      (bor (while-name) (bor (break-name) (continue-name))))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -249,17 +255,29 @@
   (code-dword (neg (add (neg-stub-size) (add (binary-stubs-size) (add (ld64 code-length) 4)))))
   (code-byte 0x50))
 
+; Until the target is known, each pending disp32 holds the previous
+; site in its chain. Code offsets are stored plus one so zero ends a chain.
+(word link-branch (head) 1
+  (local offset)
+  (set offset (ld64 code-length))
+  (code-dword head)
+  (add offset 1))
+
+(word patch-branch-chain (site target) 0
+  (local offset address)
+  (while (ne site 0)
+    (set offset (sub site 1))
+    (set address (add code offset))
+    (set site (ld32 address))
+    (st32 (sub target (add offset 4)) address)))
+
 (word division-trap-head (slot) 1 (add division-trap-heads (shl slot 3)))
 
-; Before the suffix is laid out, each pending disp32 holds the previous
-; site in its chain. Code offsets are stored plus one so zero ends a chain.
 (word branch-to-division-trap (slot) 0
-  (local head offset)
+  (local head)
   (set head (division-trap-head slot))
   (code-byte 0x0f) (code-byte 0x84) ; je rel32
-  (set offset (ld64 code-length))
-  (code-dword (ld64 head))
-  (st64 (add offset 1) head))
+  (st64 (link-branch (ld64 head)) head))
 
 (word emit-division (operator) 0
   (local slot)
@@ -458,23 +476,37 @@
   (end-statement)
   (emit-local-store slot))
 
+(word jump-to (target) 0
+  (code-byte 0xe9)
+  (code-dword (sub target (add (ld64 code-length) 4))))
+
 (word read-loop (depth) 0
-  (local start false-offset)
+  (local start false-offset breaks)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
   (set start (ld64 code-length))
   (set false-offset (condition-branch depth))
+  (set breaks 0)
   (token-byte 123)
   (skip-space)
   (while (ne (ld64 lookahead) 125)
     (read-name)
-    (if (while-name) (read-loop depth) (read-assignment depth))
+    (if (while-name)
+      (read-loop depth)
+      (if (bor (break-name) (continue-name))
+        (do (skip-space)
+            (end-statement)
+            (if (break-name)
+              (do (code-byte 0xe9)
+                  (set breaks (link-branch breaks)))
+              (jump-to start)))
+        (read-assignment depth)))
     (skip-space))
   (advance)
-  ; Jump back to the condition. The false branch skips the back edge.
-  (code-byte 0xe9)
-  (code-dword (sub start (add (ld64 code-length) 4)))
+  ; Both a false condition and break exit after the back edge.
+  (jump-to start)
   (resolve-branch false-offset)
+  (patch-branch-chain breaks (ld64 code-length))
   (skip-space)
   (if (eq (ld64 lookahead) 59) (advance)))
 
@@ -650,14 +682,10 @@
   (putb 10))
 
 (word patch-division-trap (slot target message-length) 1
-  (local site offset address)
+  (local site)
   (set site (ld64 (division-trap-head slot)))
   (if (eq site 0) (ret target))
-  (while (ne site 0)
-    (set offset (sub site 1))
-    (set address (add code offset))
-    (set site (ld32 address))
-    (st32 (sub target (add offset 4)) address))
+  (patch-branch-chain site target)
   (add target (add 36 message-length)))
 
 ; The optional stubs follow the main exit sequence. Lay out the suffix

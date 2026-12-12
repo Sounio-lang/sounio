@@ -42,16 +42,18 @@ L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
 and `while` statements before its required result expression. A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
-`name = expression` and targets a visible `var`. Declarations and assignments
-end with a semicolon or line break. An assignment can also end immediately
-before the closing brace of a loop. A `while` body may be empty or contain
-assignments and nested loops. The closing brace ends the loop statement and
-can be followed by a semicolon. Tokens may be separated by ASCII space, tab,
-CR or LF. The loop and expression grammar is:
+`name = expression` and targets a visible `var`. A `while` body may contain
+assignments, nested loops, `break`, and `continue`. The latter two
+are allowed directly in a loop body. `break` exits the innermost enclosing
+loop and `continue` returns to its condition. Declarations, assignments,
+`break` and `continue` end with a semicolon or line break. A statement in
+a loop can also end immediately before its closing brace. The closing brace
+ends the loop and can be followed by a semicolon. Tokens may be separated
+by ASCII space, tab, CR or LF. The loop and expression grammar is:
 
 ```text
-loop        = "while" expression comparison expression
-              "{" (assignment | loop)* "}" [";"]
+loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
+loop_item   = assignment | loop | "break" | "continue"
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
@@ -94,12 +96,15 @@ expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-mutable-local, loop, and negation corpora.
+mutable-local, loop, negation, and division/remainder corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed
 `bin/souc-lean-single-x86_64` seed after checking its SHA-256 receipt. The
 refusal cases exercise shared errors and the L2 grammar and capacity limits.
+For example, L2 requires a statement separator between `continue` and a
+following assignment on the same line, which the pinned `lean_single`
+accepts without a separator.
 
 ## Decisions → bytes
 

@@ -24,6 +24,7 @@ PARAMETER_CORPUS_SHA256 = "d5a2895e82d7059d6522104fea3109cbe393eefa40270cc47796c
 MUTABLE_CORPUS_SHA256 = "846bfcc2086718eb28a8534eb25d04e1b001a753a77a8f1cdf81749f996fa852"
 LOOP_CORPUS_SHA256 = "fcd4792d4d99923f232e1524fa6d0ad59669ec7bd4a1fb7635f60bfbda3cccc1"
 NEGATION_CORPUS_SHA256 = "ee184f8f438696d260a57d83f554a183362ecb5c403747876cc8f7e837c3db3d"
+DIVISION_CORPUS_SHA256 = "40e4f3199e4ddc5be5a66591f7378903cca567b40e3bdcb36d085315f3e7337d"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -94,7 +95,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
     def patch_forward_jump(offset):
         struct.pack_into("<i", code, offset, len(code) - offset - 4)
 
-    def emit(items):
+    def jump_back(target):
+        code.append(0xe9)
+        code.extend(struct.pack("<i", target - (len(code) + 4)))
+
+    def emit(items, loop=None):
         for token in items:
             if isinstance(token, int):
                 code.extend(b"\x48\xb8" + struct.pack("<q", token) + b"\x50")
@@ -132,10 +137,20 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     start = len(code)
                     emit(condition)
                     false_offset = jump_if_false(relation)
-                    emit(body)
-                    code.append(0xe9)
-                    code.extend(struct.pack("<i", start - (len(code) + 4)))
+                    breaks = []
+                    emit(body, (start, breaks))
+                    jump_back(start)
                     patch_forward_jump(false_offset)
+                    for offset in breaks:
+                        patch_forward_jump(offset)
+            elif token == "break":
+                assert loop is not None
+                code.append(0xe9)
+                loop[1].append(len(code))
+                code.extend(bytes(4))
+            elif token == "continue":
+                assert loop is not None
+                jump_back(loop[0])
             elif token == "neg":
                 assert unary_handler
                 code.extend(bytes.fromhex("58 48 f7 d8 0f 80"))
@@ -739,7 +754,63 @@ def check_division(vm, compiler, souc, work):
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
         reference(souc, source, work, name, None)
-    return len(cases), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == DIVISION_CORPUS_SHA256, "the published division and remainder corpus changed")
+    return len(cases), corpus_sha256
+
+
+def check_loop_control(vm, compiler, souc, work):
+    x, y, z = ("load", 0), ("load", 1), ("load", 2)
+    store_x, store_y, store_z = ("store", 0), ("store", 1), ("store", 2)
+    maximum = (1 << 63) - 1
+    cases = (
+        ("break-skips-overflow", f"var x=0; while x<2 {{ x=42; break; x={maximum}+1; }} x",
+         (0, ("while", (x, 2), "<", (42, store_x, "break", maximum, 1, "+", store_x)), x)),
+        ("break-before-brace", "var x=42; while x>0 { break } x",
+         (42, ("while", (x, 0), ">", ("break",)), x)),
+        ("continue-rechecks-condition", "var x=0; while x<6 { x=x+1; continue; x=42; } x*7",
+         (0, ("while", (x, 6), "<", (x, 1, "+", store_x, "continue", 42, store_x)), x, 7, "*")),
+        ("continue-before-brace", "var x=0; while x<6 { x=x+1; continue } x*7",
+         (0, ("while", (x, 6), "<", (x, 1, "+", store_x, "continue")), x, 7, "*")),
+        ("break-before-newline", "var x=0; while x<2 { x=42; break\nx=0; } x",
+         (0, ("while", (x, 2), "<", (42, store_x, "break", 0, store_x)), x)),
+        ("repeated-break-sites", "var x=0; while x<2 { x=42; break; break; } x",
+         (0, ("while", (x, 2), "<", (42, store_x, "break", "break")), x)),
+        ("inner-break-outer-continue",
+         "var x=0; var y=0; while x<6 { while y<42 { y=y+7; break; } x=x+1; continue; y=0; } y",
+         (0, 0, ("while", (x, 6), "<", (
+             ("while", (y, 42), "<", (y, 7, "+", store_y, "break")),
+             x, 1, "+", store_x, "continue", 0, store_y,
+         )), y)),
+        ("inner-continue",
+         "var i=0; var j=0; var n=0; while i<6 { j=0; while j<7 { j=j+1; continue; n=99; } "
+         "n=n+j; i=i+1; } n",
+         (0, 0, 0, ("while", (x, 6), "<", (
+             0, store_y, ("while", (y, 7), "<", (y, 1, "+", store_y, "continue", 99, store_z)),
+             z, y, "+", store_z, x, 1, "+", store_x,
+         )), z)),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=True)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, 42))
+
+    refused = (
+        ("break-outside-loop", b"fn main() -> i64 { break; 42 }"),
+        ("continue-outside-loop", b"fn main() -> i64 { continue; 42 }"),
+        ("break-dead-body-assigns-let", b"fn main() -> i64 { let x=42; while 1<2 { break; x=0; } x }"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        reference(souc, source, work, name, None)
+
+    source = b"fn main() -> i64 { var x=0; while x<2 { x=42; continue x=0; } x }"
+    require(run(vm, source, compiler, MEMORY) == (1, b""),
+            "continue-missing-separator: expected L2 exit 1 with empty output")
+    reference(souc, source, work, "continue-missing-separator", 42)
+    return len(cases), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -838,6 +909,7 @@ def main():
         loop_accepted, loop_refused, loop_digest = check_loops(vm, compiler, souc, work)
         neg_accepted, neg_refused, neg_digest = check_negation(vm, compiler, souc, work)
         div_accepted, div_digest = check_division(vm, compiler, souc, work)
+        control_accepted, control_refused, control_digest = check_loop_control(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -863,6 +935,8 @@ def main():
               f"negation_overflow_checks=1 negation_boundary_acceptances=1 negation_corpus_sha256={neg_digest} "
               f"division_acceptances={div_accepted} division_refusals=2 division_runtime_checks=4 "
               f"division_scope_differences=2 division_corpus_sha256={div_digest} "
+              f"loop_control_acceptances={control_accepted} loop_control_shared_refusals={control_refused} "
+              f"loop_control_scope_refusals=1 loop_control_corpus_sha256={control_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
