@@ -1,0 +1,1 @@
+Bootstrap contributors can now use immutable local bindings in L2 expressions. A binding is visible after its initializer and can shadow an earlier name. The gate compares local lookup and initializer behavior with the committed lean_single seed and preserves the ELF bytes from the earlier slices.

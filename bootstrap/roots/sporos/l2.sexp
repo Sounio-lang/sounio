@@ -1,5 +1,6 @@
-; L2 in L1. Compile fn main() -> i64 { expression } to a Linux x86-64 ELF.
-; Expressions use decimal i64 literals, parentheses, +, -, and *. Operators
+; L2 in L1. Compile fn main() -> i64 { let* expression } to a Linux x86-64 ELF.
+; Each let binds an immutable local, visible after its initializer.
+; Expressions use decimal i64 literals, locals, parentheses, +, -, and *. Operators
 ; are left associative; * binds tighter than + and -. Arithmetic checks signed
 ; i64 overflow. The Linux exit status observes the low eight bits of the result.
 ; The parser and code buffer complete before stdout receives any bytes.
@@ -8,17 +9,32 @@
 (text kw-main "main")
 (text arrow "->")
 (text kw-i64 "i64")
+(text kw-let "let")
 (text overflow-prefix "sounio: integer overflow (i64 ")
 (data lookahead i64 1)
+(data line-break i64 1)
+(data name-buffer i8 64)
+(data name-length i64 1)
+(data pending-name i64 1)
+(data local-names i8 16384) ; 256 slots of 64 bytes
+(data local-lengths i64 256)
+(data local-count i64 1)
 (data code-length i64 1)
 (data code i8 65536)
 
 (word read-byte () (((u) input)) (getb))
 
-(word advance () 0 (st64 (read-byte) lookahead))
-
 (word whitespace (c) 1
   (bor (eq c 32) (bor (eq c 9) (bor (eq c 10) (eq c 13)))))
+
+; Track whether whitespace since the last token contained a line break.
+(word advance () 0
+  (local c)
+  (set c (ld64 lookahead))
+  (if (bor (eq c 10) (eq c 13))
+    (st64 1 line-break)
+    (if (eq (whitespace c) 0) (st64 0 line-break)))
+  (st64 (read-byte) lookahead))
 
 (word skip-space () 0
   (while (whitespace (ld64 lookahead)) (advance)))
@@ -41,6 +57,39 @@
 (word decimal-digit (c) 1
   (band (leu 48 c) (leu c 57)))
 
+(word name-start (c) 1
+  (bor (eq c 95)
+    (bor (band (leu 65 c) (leu c 90)) (band (leu 97 c) (leu c 122)))))
+
+(word read-name () 0
+  (local length c)
+  (if (eq (name-start (ld64 lookahead)) 0) (exit 1))
+  (set length 0)
+  (set c (ld64 lookahead))
+  (while (bor (name-start c) (decimal-digit c))
+    (if (leu 64 length) (exit 1))
+    (st8 c (add name-buffer length))
+    (set length (add length 1))
+    (advance)
+    (set c (ld64 lookahead)))
+  (st64 length name-length))
+
+(word let-name () 1 (streq name-buffer (ld64 name-length) kw-let))
+
+(word slot-name (slot) 1 (add local-names (shl slot 6)))
+(word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
+
+; Find the innermost binding, including shadows of earlier locals.
+(word find-local () 1
+  (local slot)
+  (set slot (ld64 local-count))
+  (while (ne slot 0)
+    (set slot (sub slot 1))
+    (if (streq name-buffer (ld64 name-length) (slot-name slot)
+          (ld64 (slot-length-address slot)))
+      (ret slot)))
+  (exit 1))
+
 (word read-literal () 1
   (local result digit)
   (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
@@ -62,6 +111,18 @@
   (st8 value (add code offset))
   (st64 (add offset 1) code-length))
 
+(word code-dword (value) 0
+  (local offset)
+  (set offset (ld64 code-length))
+  (if (ltu 65536 (add offset 4)) (exit 1))
+  (st32 value (add code offset))
+  (st64 (add offset 4) code-length))
+
+(word emit-local (slot) 0
+  ; push qword [rbp - 8 * (slot + 1)].
+  (code-byte 0xff) (code-byte 0xb5)
+  (code-dword (neg (shl (add slot 1) 3))))
+
 (word emit-literal (value) 0
   (local offset)
   (code-byte 0x48) (code-byte 0xb8) ; mov rax, imm64
@@ -77,14 +138,11 @@
 (word expression-offset () 1 (mul 3 (overflow-stub-size)))
 
 (word emit-overflow-branch (operator) 0
-  (local target offset)
+  (local target)
   (set target (mul (overflow-stub-size)
     (if (eq operator 43) 0 (if (eq operator 45) 1 2))))
   (code-byte 0x0f) (code-byte 0x80)
-  (set offset (ld64 code-length))
-  (if (ltu 65536 (add offset 4)) (exit 1))
-  (st32 (sub target (add (expression-offset) (add offset 4))) (add code offset))
-  (st64 (add offset 4) code-length))
+  (code-dword (sub target (add (expression-offset) (add (ld64 code-length) 4)))))
 
 (word emit-operator (operator) 0
   (code-byte 0x59) (code-byte 0x58) ; pop rcx; pop rax
@@ -100,12 +158,17 @@
 
 (word primary (depth) 0
   (skip-space)
+  ; read-bindings may already have scanned the first name of the tail.
+  (if (ld64 pending-name)
+    (do (st64 0 pending-name) (emit-local (find-local)) (ret)))
   (if (eq (ld64 lookahead) 40)
     (do (if (leu 256 depth) (exit 1))
         (advance)
         (expression (add depth 1))
         (token-byte 41))
-    (emit-literal (read-literal))))
+    (if (name-start (ld64 lookahead))
+      (do (read-name) (emit-local (find-local)))
+      (emit-literal (read-literal)))))
 
 (word product (depth) 0
   (primary depth)
@@ -125,6 +188,36 @@
     (product depth)
     (emit-operator operator)))
 
+(word read-binding () 0
+  (local slot length)
+  (set slot (ld64 local-count))
+  (if (leu 256 slot) (exit 1))
+  (if (eq slot 0)
+    (do (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5))) ; mov rbp, rsp
+  (skip-space)
+  (read-name)
+  (if (let-name) (exit 1))
+  (set length (ld64 name-length))
+  (copy name-buffer (slot-name slot) length)
+  (st64 length (slot-length-address slot))
+  (token-byte 61)
+  (expression 0)
+  (if (eq (ld64 lookahead) 59)
+    (advance)
+    (if (eq (ld64 line-break) 0) (exit 1)))
+  ; Its initializer left one value on the stack. Make this slot visible
+  ; only now so x in let x = x + 1 resolves to the previous binding.
+  (st64 (add slot 1) local-count))
+
+(word read-bindings () 0
+  (skip-space)
+  (while (name-start (ld64 lookahead))
+    (read-name)
+    (if (eq (let-name) 0)
+      (do (st64 1 pending-name) (ret)))
+    (read-binding)
+    (skip-space)))
+
 (word read-main () 0
   (advance)
   (skip-space)
@@ -139,6 +232,7 @@
   (skip-space)
   (expect-text kw-i64)
   (token-byte 123)
+  (read-bindings)
   (expression 0)
   (token-byte 125)
   (skip-space)

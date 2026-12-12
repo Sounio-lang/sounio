@@ -36,31 +36,36 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
 `spr1_check`.
 
-L2 accepts a single `fn main() -> i64 { expression }` followed by EOF.
-Tokens may be separated by ASCII space, tab, CR or LF. The expression
-grammar is:
+L2 accepts a single `fn main() -> i64 { ... }` followed by EOF. Its body
+consists of immutable `let` bindings followed by a result expression. A
+binding has the form `let name = expression` and ends with a semicolon or
+line break after its initializer. Tokens may be separated by ASCII space,
+tab, CR or LF. The expression grammar is:
 
 ```text
 expression = product (("+" | "-") product)*
 product    = primary ("*" primary)*
-primary    = decimal | "(" expression ")"
+primary    = decimal | identifier | "(" expression ")"
 decimal    = [0-9]+
+identifier = [A-Za-z_][A-Za-z_0-9]*
 ```
 
-Literals range from zero through `i64::MAX`. Binary operators are left
+A binding becomes visible after its initializer. Later bindings of the same
+name shadow earlier ones. The compiler supports 256 bindings and 64-byte
+identifiers. Literals range from zero through `i64::MAX`. Binary operators are left
 associative and execute with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. L2 supports
 256 nested expression parentheses and a 64 KiB expression code buffer.
 
-The gate preserves the original 100 ELF bytestrings for inputs `00` through
-`99` and their published corpus digest. For the expression cases it compares
-both emissions with independent ELF bytes derived from hand-written postfix
-instructions. It also compares native exit status and output, including
-overflow diagnostics, with the committed `bin/souc-lean-single-x86_64` seed
-after checking its SHA-256 receipt. The refusal cases exercise both compilers'
-shared errors and the stricter L2 grammar and capacity limits.
+The gate preserves the published digests of the original 100 ELFs for inputs
+`00` through `99` and the expression corpus. For the expression and local
+binding cases it compares both emissions with independent ELF bytes derived
+from hand-written postfix instructions. It also compares native exit status
+and output, including overflow diagnostics, with the committed
+`bin/souc-lean-single-x86_64` seed after checking its SHA-256 receipt. The
+refusal cases exercise shared errors and the L2 grammar and capacity limits.
 
 ## Decisions → bytes
 

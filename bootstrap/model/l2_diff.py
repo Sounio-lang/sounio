@@ -16,6 +16,9 @@ from l1_diff import MEMORY, MODEL, ROOT, SPOROS, build_l1, require, run
 # The integrated first slice published this digest in PR #3941.
 LEGACY_CORPUS_SHA256 = "f2e3ba18b4aa6da3ff9e54108f5b1a33e66548ad98d79f0a9adc857e3dda9e90"
 
+EXPRESSION_CORPUS_SHA256 = "7525c5e57c2a75a423a23227ff92e5f01f72352eff139423e4cc14d7cc5d9320"
+MAX_LOCALS = 256
+MAX_NAME_BYTES = 64
 MAX_PAREN_DEPTH = 256
 MAX_CODE_BYTES = 65536
 
@@ -43,7 +46,7 @@ def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
 
 
-def expected_expression_elf(postfix):
+def expected_expression_elf(postfix, *, local_frame=False):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
     handler = bytes.fromhex(
@@ -56,9 +59,15 @@ def expected_expression_elf(postfix):
         offsets[operator] = len(code)
         code.extend(handler + overflow_message(operator))
     entry = len(code)
+    if local_frame:
+        code.extend(bytes.fromhex("48 89 e5"))  # mov rbp, rsp
     for token in postfix:
         if isinstance(token, int):
             code.extend(b"\x48\xb8" + struct.pack("<Q", token) + b"\x50")
+        elif isinstance(token, tuple):
+            kind, slot = token
+            assert local_frame and kind == "load"
+            code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
         else:
             code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
             code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
@@ -156,7 +165,59 @@ def check_expressions(vm, compiler, souc, work):
     ):
         digest.update(check_native_case(vm, compiler, souc, work, name, source,
                                         expected_elf(status), status))
-    return len(accepted) + 2, digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == EXPRESSION_CORPUS_SHA256, "the integrated expression corpus changed")
+    return len(accepted) + 2, corpus_sha256
+
+
+def check_locals(vm, compiler, souc, work):
+    x, y = ("load", 0), ("load", 1)
+    accepted = (
+        ("local-reuse", "let x = 5; x * x", (5, x, x, "*"), 25),
+        ("local-dependencies", "let x = 6; let y = x + 1; y * x",
+         (6, x, 1, "+", y, x, "*"), 42),
+        ("local-grouped", "let total = 2 + 3 * 4; (total - 2) * 2",
+         (2, 3, 4, "*", "+", x, 2, "-", 2, "*"), 24),
+        ("local-newlines", "\nlet x = 7\nlet y = x * 6\ny\n", (7, x, 6, "*", y), 42),
+        ("local-shadow", "let x = 5; let x = x + 1; x", (5, x, 1, "+", y), 6),
+        ("local-prefix-names", "let x = 3; let x1 = 5; x1 - x", (3, 5, y, x, "-"), 2),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, status in accepted:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=True)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, status))
+
+    source = b"fn main() -> i64 { let x = 9223372036854775807 + 1; 0 }"
+    expected = expected_expression_elf((9223372036854775807, 1, "+", 0), local_frame=True)
+    check_native_case(vm, compiler, souc, work, "local-initializer-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    malformed = (
+        ("local-unbound", b"fn main() -> i64 { let x = 5; missing + x }", True),
+        ("local-forward", b"fn main() -> i64 { let x = y + 1; let y = 7; x }", True),
+        ("local-self-reference", b"fn main() -> i64 { let x = x + 1; x }", True),
+        ("local-missing-separator", b"fn main() -> i64 { let x = 5 x }", False),
+        ("local-missing-tail", b"fn main() -> i64 { let x = 5; }", False),
+        ("local-slot-limit", b"fn main() -> i64 { " + b"let x = 1; " * (MAX_LOCALS + 1) + b"x }", False),
+        ("local-name-limit", b"fn main() -> i64 { let " + b"x" * (MAX_NAME_BYTES + 1) + b" = 1; 0 }", False),
+    )
+    for name, source, check_seed in malformed:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
+
+    name = b"x" * MAX_NAME_BYTES
+    source = b"fn main() -> i64 { " + (b"let " + name + b" = 1; ") * MAX_LOCALS + name + b" }"
+    expected = expected_expression_elf((1,) * MAX_LOCALS + (("load", MAX_LOCALS - 1),),
+                                       local_frame=True)
+    require(run(vm, source, compiler, MEMORY) == (0, expected),
+            "maximum locals and name length should emit an exact ELF")
+    program = work / "local-boundaries.elf"
+    program.write_bytes(expected)
+    require(native_result(program) == (1, b"", b""), "boundary local lookup returned the wrong value")
+    return len(accepted), len(malformed), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -247,12 +308,16 @@ def main():
         digest = check_acceptances(vm, compiler, souc, work)
         expressions, expression_digest = check_expressions(vm, compiler, souc, work)
         check_boundaries(vm, compiler, work)
+        locals_accepted, locals_refused, locals_digest = check_locals(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
               f"overflow_checks={overflow_checks} boundary_acceptances=2 shared_refusals={shared} scope_refusals={excluded} "
               f"l2_only_refusals={l2_only} elf_corpus_sha256={digest} "
               f"expression_corpus_sha256={expression_digest} "
+              f"locals_acceptances={locals_accepted} locals_refusals={locals_refused} "
+              f"locals_boundary_acceptances=1 locals_overflow_checks=1 "
+              f"locals_corpus_sha256={locals_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
