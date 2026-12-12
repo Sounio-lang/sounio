@@ -1,0 +1,142 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.4em}
+\newcommand{\sha}[1]{\texttt{\detokenize{#1}}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\title{A Typed Floating-Point Contract for Bit-Identical LLM Decoding\\
+Across GPU Vendors: Apple, NVIDIA and AMD RDNA4\\ from One Self-Hosted Compiler}
+\author{Demetrios Chiuratto Agourakis\\[0.3em]
+\small Faculdade São Leopoldo Mandic, Campinas, SP, Brazil; Sounio project\\
+\small ORCID 0009-0001-8671-8878\\
+\small Correspondence: \href{mailto:demetrios@agourakis.med.br}{demetrios@agourakis.med.br}}
+\date{3 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Large language models decoded greedily on GPUs of different vendors produce different tokens, because floating-point reductions, fused operations, vendor math routines and denormal handling differ from one machine to another. Existing remedies either stay within one vendor, measure and reduce the mismatch without closing it, or remove floating point from the runtime. We define a floating-point contract, \texttt{f32@Det} (IEEE 754 binary32, round-to-nearest-even, denormals-are-zero, flush-to-zero after rounding, one fixed operation order per shape, canonical NaN \texttt{0x7FC00000}), and implement it in Sounio, a self-hosted language whose compiler emits all GPU code itself. Under this contract, greedy decoding of Qwen3-8B and Granite-3.1-8B (BF16 weights, binary32 arithmetic, 480 prompts $\times$ 128 tokens) is bit-identical in tokens, runner-up tokens, top-1 and top-2 logits and their margin on an Apple M5 Max GPU and on NVIDIA GPUs of three generations (sm\_75, sm\_86, sm\_89): 61{,}440 tokens per backend and model, zero mismatches, margin drift exactly zero. The contract's primitives match a bit-level binary32 model proved in Lean~4 on x86, NVIDIA and AMD RDNA4 silicon (106{,}992 adversarial rows, zero mismatches), with the AMD machine code produced by our own Lean-specified gfx1201 encoder and dispatched through \texttt{/dev/kfd} alone. A first kernel written in the contract's intermediate representation, RMSNorm, gives the same output file on an AMD Radeon AI PRO R9700, an NVIDIA Quadro RTX 8000 and an NVIDIA L4. A Lean noninterference theorem states that any two backends that implement the contract primitives exactly agree on every contract-typed program. Every measurement was predicted in writing before it ran; the refuted sub-predictions are reported. This version extends an earlier dated note (Zenodo, \href{https://doi.org/10.5281/zenodo.24795621}{10.5281/zenodo.24795621}).
+\end{abstract}
+
+\noindent\textbf{Keywords:} deterministic inference; floating-point reproducibility; bitwise identity; cross-vendor GPU; large language models; noninterference; Lean~4; compiler; RDNA4; PTX; Metal
+
+\section{Introduction}
+Greedy decoding is meant to be a function of the model, the prompt and the weights. On real hardware it is also a function of the vendor. A reduction tree chosen by a library, a multiply and an add fused by a shader compiler, an approximate \texttt{rsqrt}, a denormal flushed on one GPU and kept on another: each changes a low-order bit, and a low-order bit near a tie between two logits changes a token, after which the two runs diverge for good. Arguments of the form ``the model said X'' then depend on which machine said it.
+
+Three lines of work address this. Within one vendor, batch invariance removes nondeterminism caused by batch size~\cite{tm}, and fixing the reduction order as a function of shape makes linear layers bit-identical across NVIDIA Ampere, Ada and Hopper~\cite{reprofuse}. Across vendors, the mismatch has been measured and reduced but not closed~\cite{xvendor}, and static analysis can sort PTX and AMDGCN kernels into bitwise-equivalence classes without running them~\cite{yang}. A third line removes floating point from the runtime: integer-only inference gives the same bits across vendors and instruction sets~\cite{detllm,intexact}. Concurrently with our work, \emph{samebits}~\cite{samebits} reported bit-identical f32 inference in the browser on Apple, NVIDIA and Qualcomm GPUs for models of up to 0.5B parameters, using a fixed reduction tree, its own transcendental functions and an anti-fusion barrier.
+
+We take a different route. Instead of a library discipline or a change of arithmetic, we make the floating-point model part of the program's type. A value of type \texttt{f32@Det} may only be produced by contract primitives whose semantics is fixed bit for bit; the compiler emits every kernel for every vendor from one source; and a Lean theorem says that agreement on the primitives implies agreement on every contract-typed program. The contributions are:
+\begin{enumerate}
+\item The contract \texttt{f32@Det}, with the five sources of cross-vendor divergence it closes, and its NaN rule (\S\ref{sec:contract}).
+\item End-to-end decoding of two 8B model families bit-identical across Apple Metal and three NVIDIA generations, with all GPU code emitted by a self-hosted compiler and no vendor math library (\S\ref{sec:results}).
+\item The contract's primitives matched on AMD RDNA4 silicon by machine code from a Lean-specified encoder, dispatched without any AMD userspace, and a first kernel from the contract IR identical across AMD and NVIDIA (\S\ref{sec:results}).
+\item A Lean~4 noninterference theorem for the contract, with a proved binary32 reference semantics (\S\ref{sec:formal}).
+\item A measurement protocol in which every run carries a written prediction and its model before submission; refuted predictions are reported as results (\S\ref{sec:anomalies}).
+\end{enumerate}
+
+\section{The contract}\label{sec:contract}
+\paragraph{Sources of divergence.} We identify five: (i) reduction order (tree shape, lane assignment, accumulator count); (ii) fusion of multiply and add, inserted or removed by a compiler; (iii) vendor implementations of \texttt{exp}, \texttt{rsqrt}, \texttt{pow}, \texttt{sin}, \texttt{cos}, typically specified only to a few ulp; (iv) denormal handling (flush on input, flush on output, and whether tininess is detected before or after rounding); (v) NaN payloads.
+\paragraph{Definition.} \texttt{f32@Det} is IEEE 754 binary32 arithmetic~\cite{ieee} with round-to-nearest-even, denormal inputs read as zero, tiny results flushed to signed zero after rounding, and the following fixed choices:
+\begin{itemize}
+\item every reduction over $n$ elements is a function of $n$ alone: 32 logical lanes, lane $\ell$ accumulates elements $i \equiv \ell \pmod{32}$ from $+0$ by correctly rounded FMA, then a butterfly over distances 16, 8, 4, 2, 1 with correctly rounded addition;
+\item every product--sum that the source writes as FMA is one correctly rounded FMA at that position, and no other fusion is permitted;
+\item $1/\sqrt{x}$ is a correctly rounded division of 1 by a correctly rounded square root; \texttt{exp} is the language's own routine, built from contract primitives and flushing below $2^{-126}$; rotary-embedding angles come from a table computed once;
+\item every NaN that is stored or reinterpreted as bits is \texttt{0x7FC00000} (the canonical NaN of RISC-V and of WebAssembly's deterministic profile).
+\end{itemize}
+On PTX the contract maps to \texttt{.rn.ftz} on every f32 operation; on Metal to \texttt{fastMathEnabled=NO} and \texttt{precise::} functions; on RDNA4 to the FP32 flush mode of the kernel descriptor plus explicit sequences for division and square root; on x86 to MXCSR FTZ\textbar DAZ.
+
+\section{Implementation}\label{sec:impl}
+Sounio is a self-hosted language; its compiler, Madaros, is written in Sounio and reaches a byte-identical fixed point when it compiles itself. The decoding runtime (embedding, RMSNorm, rotary embedding, grouped-query attention, BF16 matrix--vector products, argmax with fixed tie-break) is written in Sounio and emits PTX text and Metal shading-language text at run time; the NVIDIA driver compiles the PTX, and no cuBLAS, cuDNN, CUTLASS or tensor-core path is used. Weights are BF16 and widened exactly by a shift.
+
+For AMD RDNA4 (gfx1201) the compiler emits machine words directly. The encoder is specified in Lean~4, with a proved encode--decode round trip and the floating-point opcodes tied to the binary32 reference; its Sounio implementation, a C++23 twin and LLVM's assembler agree byte for byte on the instruction subset used. Kernels are dispatched by writing an AQL packet to a user-mode queue created through \texttt{/dev/kfd} ioctls, with no HIP, ROCr, libhsakmt, comgr, LLVM or ELF in the chain.
+
+The RMSNorm kernel of \S\ref{sec:results} is written in \emph{kir}, a small canonical-text kernel IR whose header declares the contract (\texttt{use det 0 f32=rne,daz,ftz\_after\_round nan=0x7fc00000}) and whose reductions name their order structurally. A checker refuses non-canonical text, unknown orders, type or shape errors, and missing launch preconditions; 50 mutants of the kernel are refused. The lowering to gfx1201 reproduces, word for word, an independently hand-written target assembled by LLVM.
+
+\section{Formal layer}\label{sec:formal}
+A core calculus in Lean~4 types expressions as $\langle b, \ell\rangle$ with $\ell \in \{\mathtt{det}, \mathtt{vendor}\}$. Three results hold (axioms \texttt{propext}, \texttt{Quot.sound} only):
+\begin{itemize}
+\item \texttt{det\_agree}: for every closed well-typed $e : \langle b, \mathtt{det}\rangle$ and backends $B_1, B_2$ with $\mathrm{Conf}(\mathit{ref}, B_1)$ and $\mathrm{Conf}(\mathit{ref}, B_2)$, $\mathrm{eval}\,B_1\,e = \mathrm{eval}\,B_2\,e$, where $\mathrm{Conf}$ says that a backend computes every contract primitive exactly as the reference;
+\item \texttt{no\_forge}: no derivation gives a vendor value the type \texttt{f32@Det}, and replacing vendor subterms by arbitrary bits leaves every closed \texttt{@Det} value unchanged;
+\item \texttt{implicit\_flow\_required}: without the implicit-flow rule on conditionals, a closed \texttt{f32@Det} term whose condition is a vendor value diverges between two conforming backends; the full system rejects it.
+\end{itemize}
+This is noninterference in the sense of Volpano and Smith~\cite{vs}, with the vendor as the high input. The reference \texttt{Det.Binary32} is proved to be binary32 round-to-nearest-even with DAZ and flush after rounding for add, sub, mul and fma (axioms \texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}). The theorems concern a model: that Madaros implements the calculus is not proved, and $\mathrm{Conf}$ for each GPU is established by measurement (\S\ref{sec:results}), not by proof.
+
+\section{Measurement protocol}\label{sec:methods}
+\paragraph{Prediction first.} Every GPU run was a self-contained Slurm job whose header contained, before submission, the predicted outcome, the model behind it and named risks. A run counts as a result only when a written prediction preceded it.
+\paragraph{Decoding audit.} Each backend writes, per prompt and step, the token, the runner-up token, the raw bits of the top-1 and top-2 logits and their margin. A C++23 comparator compares two such files field by field; it refuses a single-backend file that claims identity (negative control) and reports a deliberately flipped token at its position (positive control). Only the comparator may write the identity label. The Granite prompt corpus (480 prompts) was committed with its SHA-256 before the first GPU job.
+\paragraph{Operation level.} 106{,}992 adversarial rows for add, sub, mul and fma, run through one FMA kernel by exact identities, were generated by seed; they span ordinary values, the minimum-normal boundary, the tininess window $2^{-25} < |d| \le 2^{-24}$, subnormal inputs and special values. They are compared with x86 under FTZ\textbar DAZ and under IEEE, and with the Lean model under two tininess rules.
+\paragraph{Kernel level.} 90 adversarial RMSNorm cases (both weight formats, widths 1 to 5120, special values, subnormal inputs, zero rows, grid and guard edges) are compared with an x86 reference of the kir semantics. Every kernel runs twice with different sentinels, so an element that a kernel does not write is detected, and an element that differs between the two runs is counted.
+\paragraph{Use of AI tools.} Code, job files, literature searches and drafts of this text were produced with generative AI assistants (Claude, Anthropic, including Claude Opus 5.5; OpenAI Codex) under the author's direction. Every number in this paper was checked against its run record. The author designed the contract and the experiments and is responsible for the content.
+
+\section{Results}\label{sec:results}
+\begin{table}[h]
+\small
+\begin{tabularx}{\textwidth}{@{}L{3.2cm} L{3.6cm} X@{}}
+\toprule
+Experiment & Backends & Outcome (all predicted before the runs) \\
+\midrule
+Qwen3-8B, BF16, greedy, 61{,}440 tokens & M5 Max (Metal, reference) vs L4 sm\_89 and Quadro RTX 8000 sm\_75 & 0 token, 0 runner-up, 0 top-1, top-2 and margin bit mismatches; margin drift 0; token columns identical (\sha{82b36157...}) \\
+Granite-3.1-8B, BF16, greedy, 61{,}440 tokens, one source commit & L4 sm\_89, RTX A5000 sm\_86, Quadro RTX 8000 sm\_75, M5 Max & the three CUDA files byte-identical (\sha{91c41fb7...}); the Metal file agrees on every field; drift 0 \\
+Adversarial FTZ op test, 11{,}776 cases & x86, L4, GB10 sm\_121, RTX 8000 vs M5 Max & 0 mismatches; every subnormal result $\pm 0$; approximate-math control fails \\
+Exhaustive \texttt{sqrt} ($2^{32}$ inputs), $10^9$ divisions & M5 Max & 0 non-NaN mismatches against correctly rounded \\
+Op level, 106{,}992 rows, flush and IEEE & AMD R9700 (gfx1201, KFD only), RTX 8000, A5000, x86 & 0 value and 0 NaN-class mismatches in both modes; all equal to \texttt{Det.Binary32} after rounding \\
+RMSNorm from kir, 90 cases & AMD R9700, Quadro RTX 8000, L4 & one output file on all three (\sha{6ca8244bbb77942d...}), equal to the x86 reference; 0 differences between sentinel passes \\
+\bottomrule
+\end{tabularx}
+\caption{Cross-vendor bit identity under \texttt{f32@Det}. Every binary, committed corpus and output is identified by SHA-256 in the run records.}
+\end{table}
+
+\noindent On NVIDIA the RMSNorm kernel is the runtime's PTX kernel, not yet lowered from kir: its 734 NaN outputs were canonicalised on the host, and the three cases that violate the kernel's launch preconditions were not launched. On AMD the same kernel, lowered from kir, canonicalises NaN in the kernel and writes nothing when a launch precondition is violated; that silent refusal is being replaced by a host-side refusal and a mandatory violation counter, so that an untouched output buffer can never be mistaken for a result.
+
+\section{Refuted predictions and anomalies}\label{sec:anomalies}
+We report the predictions that failed, because each carried information.
+\begin{itemize}
+\item \textbf{Metal division and square root.} Metal's default \texttt{/} and \texttt{sqrt} are specified to 2.5 and 3 ulp, and were predicted to diverge from PTX \texttt{.rn}. With fast math disabled they were correctly rounded on all $2^{32}$ square roots and $10^9$ sampled divisions on the M5 Max. The contract still requires \texttt{precise::}, because the behaviour is not in the specification.
+\item \textbf{RDNA4 tininess.} RDNA4's FP32 flush was predicted to mask the gradually underflowed result, which differs from x86 in the window $2^{-25} < |d| \le 2^{-24}$. It detects tininess after rounding, like x86 and NVIDIA: 0 differences from x86, while the predicted rule fails on exactly the 378 window rows. One proved reference therefore covers all three vendors.
+\item \textbf{NaN payloads.} Generated NaNs are \texttt{0x7FFFFFFF} on NVIDIA and \texttt{0xFFC00000} on RDNA4 and x86, which also propagate input payloads; Metal canonicalises to \texttt{0x7FC00000} and AArch64 preserves payloads. Bit identity fails silently on NaN unless the contract canonicalises, which is why it does.
+\item \textbf{RDNA4 dispatch.} A queue created without error never fetched a packet until its ring buffer was mapped executable, a requirement we found by bisection against the vendor runtime used as a measurement oracle. On gfx12 the workgroup identifier is delivered in the trap temporary register \texttt{ttmp9}, not in a user SGPR: two kernel runs that read the wrong register wrote nothing, and were diagnosed before the fix.
+\end{itemize}
+
+\section{Discussion}\label{sec:discussion}
+\paragraph{Relation to concurrent and prior work.} \emph{samebits}~\cite{samebits} and this work reach cross-vendor f32 identity independently and with mechanisms of the same family. Our first decoding evidence is dated 24 November 2026 in the public repository; samebits's first public commits are dated 1 December 2026. The two differ in setting: samebits runs in the browser through WebGPU, covers a mobile GPU and split inference, and uses models of up to 0.5B parameters; we run natively with code emitted by our own compiler, at 8B scale on two model families and three NVIDIA generations, with predictions registered before each run and a proved reference, and we cover AMD RDNA4 at operation and kernel level. Neither covers AMD decoding. ReproFuse~\cite{reprofuse} applies the same principle (shape-fixed order, IEEE FMA on vector cores) within NVIDIA and to linear layers. Integer-only inference~\cite{detllm,intexact} reaches identity by changing the arithmetic; we keep binary32. The static checker of Yang~\cite{yang} recovers bitwise equivalence after compilation; here equivalence is declared in the type before compilation and measured afterwards.
+\paragraph{What is and is not new.} Agreement of correctly rounded IEEE operations in a fixed order is what IEEE 754 promises; we do not claim it as a result. The engineering contribution is to make that promise hold end to end, across three vendors' GPUs, from one compiler and with no vendor library, under a written contract. The direction we consider novel, and have not yet demonstrated, is identity as a consequence of a type: a kernel IR whose contract annotation predicts bit identity across vendors, with every backend lowering the same IR text and held to a machine-checked semantics, so that a mismatch falsifies a backend rather than reveals an accident. The RMSNorm kernel is a first instance on one backend; a PTX lowering from the same text is the next step.
+\paragraph{Limitations.} AMD decoding is not shown. The Qwen3 prompt corpus was not preserved, so that result cannot be re-run from its inputs; the Granite corpus is committed and supersedes it. Real prompts did not reach the subnormal path, so denormal agreement rests on the adversarial tests. The decoding binary embeds its build path. The Lean theorem is about a model of the language, not about the compiler. The runners and comparators are C++23, not Sounio. Throughput is not optimised and not reported.
+
+\section{Conclusion}
+A floating-point contract written into the type of the values that cross it is enough to make 8B-parameter greedy decoding bit-identical across Apple and three generations of NVIDIA GPUs, and its primitives already agree with AMD RDNA4 silicon at the level of operations and of a full kernel. The remaining step to a result of a different kind is to lower each kernel for every vendor from one contract-typed text and to connect the compiler to the proved semantics.
+
+\section*{Data and code availability}
+All code is in \url{https://github.com/Sounio-lang/sounio} under its repository licence: decoding kernels on branch \texttt{feat/llm-backend-v2} (commits \sha{ffb7fd245f8}, \sha{6fb4dc18fe8}); Lean proofs in \texttt{formal/lean4/det} (PRs \#3736, \#3767, \#3772, \#3774); gfx1201 encoder and KFD dispatch (PRs \#3776, \#3784); NVIDIA operation-level twin (PR \#3788); kir and RMSNorm (PR \#3793, merged as \sha{4a6deae52}); NVIDIA RMSNorm runner (PR \#3801). The Granite prompt corpus is \texttt{tests/llm/data/granite\_480\_prompts.txt} (SHA-256 \sha{e14ac28d...}). Run records with job identifiers and the SHA-256 of every compared artifact are kept with the project and available from the author. The earlier version of this work is \href{https://doi.org/10.5281/zenodo.24795621}{10.5281/zenodo.24795621}.
+
+\section*{Conflicts of interest}
+The author declares no conflicts of interest.
+
+\section*{Funding}
+This research received no external funding. GPU time was provided by the author's own DARWIN cluster (Sorocaba, Brazil).
+
+\begin{thebibliography}{10}\small
+\bibitem{tm} H.~He and Thinking Machines Lab. Defeating nondeterminism in LLM inference. Thinking Machines Lab: Connectionism, 2025.
+\bibitem{reprofuse} Accelerating the mitigation of LLM inference nondeterminism across GPU architectures. arXiv:2609.25624, 2026.
+\bibitem{xvendor} Measuring and reducing cross-vendor mismatch in language models. arXiv:2610.05458, 2026.
+\bibitem{yang} Z.~Yang. Taming bitwise behavior in GPU kernels with tensor core: black-box reconstruction, compiler enforcement, and static verification. arXiv:2609.11356, 2026.
+\bibitem{detllm} Eliminating nondeterminism in LLM inference with integer-only arithmetic. \url{https://nathan.rs/posts/detllm/}, 2026.
+\bibitem{intexact} Deterministic, reproducible inference in exact integer arithmetic, and verifiable distributed inference as its consequence. arXiv:2611.13730, 2026.
+\bibitem{samebits} Cyberwael. samebits: bit-identical LLM inference on every GPU, in the browser (WebGPU). \url{https://github.com/Cyberwael/samebits}, December 2026.
+\bibitem{vs} D.~Volpano, C.~Irvine, G.~Smith. A sound type system for secure flow analysis. \emph{Journal of Computer Security} 4(2--3):167--187, 1996.
+\bibitem{ieee} IEEE Std 754-2019. IEEE Standard for Floating-Point Arithmetic. 2019.
+\bibitem{zenodo} D.~Chiuratto Agourakis. Floating-point LLM decoding, bit-identical across Apple and NVIDIA GPUs, from one self-hosted compiler. Zenodo, 2026. doi:10.5281/zenodo.24795621.
+\end{thebibliography}
+\end{document}
