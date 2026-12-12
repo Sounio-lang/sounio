@@ -34,16 +34,15 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.frontdoor.docs-inde
 
 ## Reference and diagnostics
 
-- [Diagnostics reference (`reference/diagnostics.md`)](https://github.com/Sounio-lang/sounio/blob/main/docs/reference/diagnostics.md) — compiler diagnostic codes and refusal conditions
-- [LLM diagnostic repair catalog (`llm-guide/error-catalog.md`)](llm-guide/error-catalog.md)
+- [LLM diagnostic repair catalog (`llm-guide/error-catalog.md`)](llm-guide/error-catalog.md) · [MCP error catalog (`../tools/mcp/sounio_mcp/errors_catalog.py`)](../tools/mcp/sounio_mcp/errors_catalog.py) · `print_error_message` in [`../self-hosted/check/check.sio`](../self-hosted/check/check.sio) (`line 26904`; full per-code reference `docs/reference/diagnostics.md` pending in [PR #3948](https://github.com/Sounio-lang/sounio/pull/3948))
 - [Knowledge reference (`reference/KNOWLEDGE_REFERENCE.md`)](reference/KNOWLEDGE_REFERENCE.md) · [Epistemic API (`reference/EPISTEMIC_API.md`)](reference/EPISTEMIC_API.md)
 - [Standard library reference (`stdlib/STDLIB_REFERENCE.md`)](stdlib/STDLIB_REFERENCE.md) · [Module organization (`stdlib/STDLIB_MODULE_ORGANIZATION.md`)](stdlib/STDLIB_MODULE_ORGANIZATION.md)
 
 ## Specification, decisions, and formal models
 
-- [Language specification (`spec/LANGUAGE_SPECIFICATION.md`)](spec/LANGUAGE_SPECIFICATION.md)
+- [Language specification (`spec/LANGUAGE_SPECIFICATION.md`)](spec/LANGUAGE_SPECIFICATION.md) — October 2026 baseline (epistemic typed core updated by ADR-032 A1 and [`STATUS.md`](STATUS.md))
 - [Sounio Core grammar and typing (`compiler/SC_GRAMMAR_AND_TYPING.md`)](compiler/SC_GRAMMAR_AND_TYPING.md)
-- [Architecture Decision Records (`decisions/README.md`)](decisions/README.md) — ADR-001 through ADR-036
+- [Architecture Decision Records (`decisions/README.md`)](decisions/README.md) — 35 ADRs (`ADR-001` through `ADR-034` and `ADR-036`; `ADR-035` unassigned)
 - [Lean Sounio Core model (`../formal/SCCore.lean`)](../formal/SCCore.lean) · [Formal axiom inventory (`../formal/AXIOM_INVENTORY.md`)](../formal/AXIOM_INVENTORY.md)
 
 ## Compiler, bootstrap, and contributor docs
