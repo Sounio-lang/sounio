@@ -410,6 +410,7 @@ pub enum AssignOp {
     AssignMul,
     AssignDiv,
     AssignRem,
+    AssignBitXor,
 }
 
 pub struct Stmt {
@@ -3788,5 +3789,227 @@ pub fn owl_add_axiom(t: &!OwlTable, kind: i64, first: i64, pos: i64) with Mut, P
     (*t).afirst[k as usize] = first
     (*t).apos[k as usize] = pos
     (*t).acount = k + 1
+}
+
+// ============================================================
+// ADR-037 SC_rev side tables (no new fields on FnDef / Expr / Stmt)
+// ============================================================
+
+pub fn rev_invert_call_mark() -> i64 {
+    97764834
+}
+
+pub fn rev_counterfactual_mark() -> i64 {
+    97764835
+}
+
+pub fn rev_swap_mark() -> i64 {
+    97764836
+}
+
+pub var PARSER_IN_REVERSIBLE_FN: bool = false
+pub var PARSER_NEXT_FN_REVERSIBLE: bool = false
+
+pub var REV_FN_COUNT: i64 = 0
+pub var REV_FN_HASHES: [i64; 1024] = [0; 1024]
+pub var REV_FN_START: [i64; 1024] = [0; 1024]
+pub var REV_FN_END: [i64; 1024] = [0; 1024]
+
+pub var REV_FN_SYNTH_COUNT: i64 = 0
+pub var REV_FN_SYNTH_HASHES: [i64; 1024] = [0; 1024]
+
+pub fn ast_rev_reset() with Mut {
+    REV_FN_COUNT = 0
+    REV_FN_SYNTH_COUNT = 0
+}
+
+pub fn ast_rev_mark_fn(name: Name, span: Span) with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < REV_FN_COUNT {
+        if REV_FN_HASHES[i as usize] == h && REV_FN_START[i as usize] == span.start && REV_FN_END[i as usize] == span.end {
+            return
+        }
+        i = i + 1
+    }
+    if REV_FN_COUNT < 1024 {
+        let k = REV_FN_COUNT
+        REV_FN_HASHES[k as usize] = h
+        REV_FN_START[k as usize] = span.start
+        REV_FN_END[k as usize] = span.end
+        REV_FN_COUNT = k + 1
+    }
+}
+
+pub fn ast_rev_is_fn(name: Name) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < REV_FN_COUNT {
+        if REV_FN_HASHES[i as usize] == h {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn ast_rev_is_fn_at(name: Name, span: Span) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < REV_FN_COUNT {
+        if REV_FN_HASHES[i as usize] == h && REV_FN_START[i as usize] == span.start && REV_FN_END[i as usize] == span.end {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn ast_rev_mark_synthesized(name: Name) with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < REV_FN_SYNTH_COUNT {
+        if REV_FN_SYNTH_HASHES[i as usize] == h { return }
+        i = i + 1
+    }
+    if REV_FN_SYNTH_COUNT < 1024 {
+        REV_FN_SYNTH_HASHES[REV_FN_SYNTH_COUNT as usize] = h
+        REV_FN_SYNTH_COUNT = REV_FN_SYNTH_COUNT + 1
+    }
+}
+
+pub fn ast_rev_is_synthesized(name: Name) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    var i: i64 = 0
+    while i < REV_FN_SYNTH_COUNT {
+        if REV_FN_SYNTH_HASHES[i as usize] == h { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn ast_rev_inv_name(name: Name) -> Name with Mut, Panic, Div {
+    // Prefix with "__rev_inv$" (10 bytes).
+    var out = empty_name()
+    let pfx = make_name("__rev_inv$")
+    var i: i64 = 0
+    while i < pfx.len {
+        out.buf[i as usize] = pfx.buf[i as usize]
+        i = i + 1
+    }
+    var j: i64 = 0
+    while j < name.len && (pfx.len + j) < 384 {
+        out.buf[(pfx.len + j) as usize] = name.buf[j as usize]
+        j = j + 1
+    }
+    out.len = pfx.len + j
+    out
+}
+
+pub fn ast_rev_is_inv_mangled(name: Name) -> bool with Mut, Panic, Div {
+    if name.len <= 10 { return false }
+    let pfx = make_name("__rev_inv$")
+    var i: i64 = 0
+    while i < 10 {
+        if name.buf[i as usize] != pfx.buf[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn ast_rev_unmangle_inv_name(name: Name) -> Name with Mut, Panic, Div {
+    if !ast_rev_is_inv_mangled(name) { return name }
+    var out = empty_name()
+    var i: i64 = 10
+    var j: i64 = 0
+    while i < name.len && j < 384 {
+        out.buf[j as usize] = name.buf[i as usize]
+        i = i + 1
+        j = j + 1
+    }
+    out.len = j
+    out
+}
+
+pub struct AstIfEnsureNode {
+    pub file_id: i64,
+    pub start: i64,
+    pub end: i64,
+    pub explicit: bool,
+    pub ensure_expr: Expr,
+    pub next: Option<Box<AstIfEnsureNode> >,
+}
+
+pub var AST_IF_ENSURE_HEAD: Option<Box<AstIfEnsureNode> > = None
+
+pub fn ast_if_ensure_set(span: Span, explicit: bool, expr: Expr) with Mut, Alloc {
+    let node = AstIfEnsureNode {
+        file_id: span.file_id,
+        start: span.start,
+        end: span.end,
+        explicit: explicit,
+        ensure_expr: expr,
+        next: AST_IF_ENSURE_HEAD,
+    }
+    AST_IF_ENSURE_HEAD = Some(Box::new(node))
+}
+
+pub struct AstIfEnsureLookup {
+    pub found: bool,
+    pub explicit: bool,
+    pub ensure_expr: Expr,
+}
+
+pub fn ast_if_ensure_find(span: Span) -> AstIfEnsureLookup with Mut, Panic, Div {
+    var cur = AST_IF_ENSURE_HEAD
+    while true {
+        match cur {
+            Some(node) => {
+                if (*node).file_id == span.file_id && (*node).start == span.start && (*node).end == span.end {
+                    return AstIfEnsureLookup {
+                        found: true,
+                        explicit: (*node).explicit,
+                        ensure_expr: (*node).ensure_expr,
+                    }
+                }
+                cur = (*node).next
+            }
+            None => break,
+        }
+    }
+    var dummy = Expr {
+        kind: ExprKind::ExprBoolTrue,
+        span: span,
+        int_val: 1,
+        float_val: 0.0,
+        f128_lit_lo: 0,
+        f128_lit_hi: 0,
+        f128_lit_exact: false,
+        name: empty_name(),
+        path: empty_path(),
+        bin_op: BinaryOp::OpAdd,
+        un_op: UnaryOp::OpNeg,
+        left: None,
+        right: None,
+        block: None,
+        else_expr: None,
+        args: None,
+        arms: None,
+        fields: None,
+        cast_type: None,
+        handler_block: None,
+        handler_clauses: None,
+        op_name: empty_name(),
+        closure_params: None,
+        closure_return: None,
+        closure_effects: None,
+        closure_body: None,
+        type_args: None,
+    }
+    AstIfEnsureLookup {
+        found: false,
+        explicit: false,
+        ensure_expr: dummy,
+    }
 }
 

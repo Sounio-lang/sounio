@@ -6887,6 +6887,8 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_htod_f64"))
     checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_dtoh_f64"))
     checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_launch_ptx_1d"))
+    // ADR-037 SC_rev pure round-to-nearest-even integer lifting builtin.
+    checker_bind_import_unknown_inplace(c, make_name("qlift_rn"))
 }
 
 // *mut declaration collectors — port of the by-value collect_struct_def /
@@ -8618,6 +8620,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             if (*c).multitest_count > 1 && !(*c).multitest_corrected {
                 checker_report_multitest_correction_required_inplace(c, (*fd).span, (*c).multitest_count)
             }
+            checker_check_reversible_fn_inplace(c, &(*fd))
             checker_require_current_linear_scope_consumed_inplace(c)
             checker_pop_const_scope_inplace(c)
             borrow_pop_scope_mut(&!(*c).borrows)
@@ -9245,6 +9248,7 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             if (*c).multitest_count > 1 && !(*c).multitest_corrected {
                 checker_report_multitest_correction_required_inplace(c, (*fd).span, (*c).multitest_count)
             }
+            checker_check_reversible_fn_inplace(c, &(*fd))
             checker_require_current_linear_scope_consumed_inplace(c)
             checker_pop_const_scope_inplace(c)
             borrow_pop_scope_mut(&!(*c).borrows)
@@ -9690,7 +9694,7 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
         checker_report_mismatch_inplace(c, span, 6, ty_bool(), cond_ty)
     }
     let then_ty = checker_check_opt_block_inplace(c, then_block)
-    match else_expr {
+    let res_ty = match else_expr {
         None => ty_unit()
         Some(_) => {
             let else_ty = checker_check_opt_expr_inplace(c, else_expr)
@@ -9700,6 +9704,8 @@ fn checker_check_if_fields(c: *mut Checker, span: Span, cond: Option<Box<Expr> >
             then_ty
         }
     }
+    checker_check_if_ensure_inplace(c, span)
+    res_ty
 }
 
 // Only caller-owned entries are live on the loop's zero-iteration path.
@@ -18704,7 +18710,1229 @@ fn checker_check_defer_action_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntr
     ty_error()
 }
 
+// ============================================================
+// ADR-037 SC_rev Static Checker (E351..E355 + Builtin Typing)
+// ============================================================
+
+struct RevAffine {
+    valid: bool,
+    has_sym: bool,
+    sym: Name,
+    a: i64,
+    b: i64,
+}
+
+struct RevPlace {
+    valid: bool,
+    kind: i64,   // 0 = Whole(root), 1 = Field(root, field), 2 = Index(root, field, aff)
+    root: Name,
+    field: Name,
+    aff: RevAffine,
+}
+
+// BSS scratch tables (avoiding large stack frames in Madaros).
+var REV_CHK_SEALED_NAMES: [Name; 64]
+var REV_CHK_SEALED_COUNT: i64 = 0
+
+var REV_CHK_LOCAL_NAMES: [Name; 256]
+var REV_CHK_LOCAL_TYPES: [TypeEntry; 256]
+var REV_CHK_LOCAL_COUNT: i64 = 0
+
+var REV_CHK_LET_NAMES: [Name; 256]
+var REV_CHK_LET_STMT_IDX: [i64; 256]
+var REV_CHK_LET_R_START: [i64; 256]
+var REV_CHK_LET_R_LEN: [i64; 256]
+var REV_CHK_LET_COUNT: i64 = 0
+
+var REV_CHK_LET_POOL: [RevPlace; 1024]
+var REV_CHK_LET_POOL_COUNT: i64 = 0
+
+var REV_CHK_W_LOG: [RevPlace; 1024]
+var REV_CHK_W_LOG_STMT: [i64; 1024]
+var REV_CHK_W_LOG_COUNT: i64 = 0
+
+var REV_CHK_W_CUR: [RevPlace; 1024]
+var REV_CHK_W_CUR_COUNT: i64 = 0
+
+var REV_CHK_R_CUR: [RevPlace; 1024]
+var REV_CHK_R_CUR_COUNT: i64 = 0
+
+var REV_CHK_LB: [RevPlace; 64]
+var REV_CHK_LB_COUNT: i64 = 0
+
+var REV_CHK_STMT_IDX: i64 = 0
+
+fn rev_empty_affine() -> RevAffine {
+    RevAffine { valid: false, has_sym: false, sym: empty_name(), a: 0, b: 0 }
+}
+
+fn rev_empty_place() -> RevPlace {
+    RevPlace { valid: false, kind: 0, root: empty_name(), field: empty_name(), aff: rev_empty_affine() }
+}
+
+fn rev_abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn rev_gcd_abs(x_in: i64, y_in: i64) -> i64 with Mut, Div {
+    var a = rev_abs_i64(x_in)
+    var b = rev_abs_i64(y_in)
+    while b != 0 {
+        let t = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+fn rev_extract_affine(e: &Expr) -> RevAffine with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIntLit {
+        return RevAffine { valid: true, has_sym: false, sym: empty_name(), a: 0, b: (*e).int_val }
+    }
+    if (*e).kind == ExprKind::ExprCast {
+        match (*e).left {
+            Some(inner) => return rev_extract_affine(&(*inner)),
+            None => return rev_empty_affine(),
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return RevAffine { valid: true, has_sym: true, sym: (*e).name, a: 1, b: 0 }
+    }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        let nm = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+        return RevAffine { valid: true, has_sym: true, sym: nm, a: 1, b: 0 }
+    }
+    if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => {
+                let sub = rev_extract_affine(&(*inner))
+                if !sub.valid { return sub }
+                return RevAffine { valid: true, has_sym: sub.has_sym, sym: sub.sym, a: 0 - sub.a, b: 0 - sub.b }
+            }
+            None => return rev_empty_affine(),
+        }
+    }
+    if (*e).kind == ExprKind::ExprBinary {
+        let op = (*e).bin_op
+        if op == BinaryOp::OpAdd || op == BinaryOp::OpSub || op == BinaryOp::OpMul {
+            let l_aff = match (*e).left { Some(lx) => rev_extract_affine(&(*lx)), None => rev_empty_affine() }
+            let r_aff = match (*e).right { Some(rx) => rev_extract_affine(&(*rx)), None => rev_empty_affine() }
+            if !l_aff.valid || !r_aff.valid { return rev_empty_affine() }
+            if op == BinaryOp::OpAdd || op == BinaryOp::OpSub {
+                let sign: i64 = if op == BinaryOp::OpSub { 0 - 1 } else { 1 }
+                if !l_aff.has_sym {
+                    return RevAffine {
+                        valid: true,
+                        has_sym: r_aff.has_sym,
+                        sym: r_aff.sym,
+                        a: sign * r_aff.a,
+                        b: l_aff.b + sign * r_aff.b,
+                    }
+                }
+                if !r_aff.has_sym {
+                    return RevAffine {
+                        valid: true,
+                        has_sym: true,
+                        sym: l_aff.sym,
+                        a: l_aff.a,
+                        b: l_aff.b + sign * r_aff.b,
+                    }
+                }
+                if name_eq(l_aff.sym, r_aff.sym) {
+                    let na = l_aff.a + sign * r_aff.a
+                    return RevAffine {
+                        valid: true,
+                        has_sym: na != 0,
+                        sym: if na != 0 { l_aff.sym } else { empty_name() },
+                        a: na,
+                        b: l_aff.b + sign * r_aff.b,
+                    }
+                }
+                return rev_empty_affine()
+            }
+            // OpMul: at least one operand must be constant.
+            if !l_aff.has_sym {
+                return RevAffine {
+                    valid: true,
+                    has_sym: r_aff.has_sym,
+                    sym: r_aff.sym,
+                    a: l_aff.b * r_aff.a,
+                    b: l_aff.b * r_aff.b,
+                }
+            }
+            if !r_aff.has_sym {
+                return RevAffine {
+                    valid: true,
+                    has_sym: l_aff.has_sym,
+                    sym: l_aff.sym,
+                    a: l_aff.a * r_aff.b,
+                    b: l_aff.b * r_aff.b,
+                }
+            }
+        }
+    }
+    rev_empty_affine()
+}
+
+fn rev_affine_disjoint(a1: RevAffine, a2: RevAffine) -> bool with Mut, Panic, Div {
+    if !a1.valid || !a2.valid { return false }
+    if !a1.has_sym && !a2.has_sym {
+        return a1.b != a2.b
+    }
+    if a1.has_sym && a2.has_sym && name_eq(a1.sym, a2.sym) {
+        if a1.a == a2.a {
+            return a1.b != a2.b
+        }
+        let g = rev_gcd_abs(a1.a, a2.a)
+        if g > 0 && ((a2.b - a1.b) % g) != 0 {
+            return true
+        }
+        return false
+    }
+    // Distinct symbols or constant vs symbolic: disjoint iff gcd(a1.a, a2.a) does not divide (a2.b - a1.b).
+    let g = rev_gcd_abs(a1.a, a2.a)
+    if g > 0 && ((a2.b - a1.b) % g) != 0 {
+        return true
+    }
+    false
+}
+
+fn rev_extract_place(e: &Expr) -> RevPlace with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_extract_place(&(*inner)),
+            None => return rev_empty_place(),
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return RevPlace { valid: true, kind: 0, root: (*e).name, field: empty_name(), aff: rev_empty_affine() }
+    }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        let nm = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+        return RevPlace { valid: true, kind: 0, root: nm, field: empty_name(), aff: rev_empty_affine() }
+    }
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        match (*e).left {
+            Some(base) => {
+                let bp: RevPlace = rev_extract_place(&(*base))
+                if bp.valid && bp.kind == 0 {
+                    return RevPlace { valid: true, kind: 1, root: bp.root, field: (*e).name, aff: rev_empty_affine() }
+                }
+                return bp
+            }
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIndex {
+        match (*e).left {
+            Some(base) => {
+                let bp: RevPlace = rev_extract_place(&(*base))
+                let aff = match (*e).right {
+                    Some(idx) => rev_extract_affine(&(*idx)),
+                    None => rev_empty_affine(),
+                }
+                if bp.valid && (bp.kind == 0 || bp.kind == 1) {
+                    return RevPlace { valid: true, kind: 2, root: bp.root, field: bp.field, aff: aff }
+                }
+            }
+            None => {}
+        }
+    }
+    rev_empty_place()
+}
+
+fn rev_places_overlap(p1: RevPlace, p2: RevPlace) -> bool with Mut, Panic, Div {
+    if p1.root.len == 0 || p2.root.len == 0 { return false }
+    if !name_eq(p1.root, p2.root) { return false }
+    if p1.kind == 0 || p2.kind == 0 { return true }
+    if p1.kind == 1 && p2.kind == 1 {
+        return name_eq(p1.field, p2.field)
+    }
+    if p1.kind == 1 && p2.kind == 2 {
+        if p2.field.len == 0 { return true }
+        return name_eq(p1.field, p2.field)
+    }
+    if p1.kind == 2 && p2.kind == 1 {
+        if p1.field.len == 0 { return true }
+        return name_eq(p1.field, p2.field)
+    }
+    // Both kind == 2 (Index)
+    if p1.field.len > 0 || p2.field.len > 0 {
+        if !name_eq(p1.field, p2.field) { return false }
+    }
+    !rev_affine_disjoint(p1.aff, p2.aff)
+}
+
+fn rev_chk_record_local(name: Name, ty: TypeEntry) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < REV_CHK_LOCAL_COUNT {
+        if name_eq(REV_CHK_LOCAL_NAMES[i as usize], name) {
+            REV_CHK_LOCAL_TYPES[i as usize] = ty
+            return
+        }
+        i = i + 1
+    }
+    if REV_CHK_LOCAL_COUNT < 256 {
+        REV_CHK_LOCAL_NAMES[REV_CHK_LOCAL_COUNT as usize] = name
+        REV_CHK_LOCAL_TYPES[REV_CHK_LOCAL_COUNT as usize] = ty
+        REV_CHK_LOCAL_COUNT = REV_CHK_LOCAL_COUNT + 1
+    }
+}
+
+fn rev_chk_lookup_local_type(c: *mut Checker, name: Name) -> TypeEntry with Mut, Panic, Div {
+    var i: i64 = REV_CHK_LOCAL_COUNT - 1
+    while i >= 0 {
+        if name_eq(REV_CHK_LOCAL_NAMES[i as usize], name) {
+            return REV_CHK_LOCAL_TYPES[i as usize]
+        }
+        i = i - 1
+    }
+    type_env_lookup(&(*c).env, name)
+}
+
+fn rev_chk_unwrap_ref_ty(ty: TypeEntry) -> TypeEntry with Mut, Alloc {
+    var cur = ty
+    var guard: i64 = 0
+    while guard < 8 {
+        if cur.kind == TypeKind::TyRef || cur.kind == TypeKind::TyRefMut || cur.kind == TypeKind::TyRawPtr {
+            match cur.inner {
+                Some(inner) => { cur = *inner }
+                None => break,
+            }
+        } else {
+            break
+        }
+        guard = guard + 1
+    }
+    cur
+}
+
+fn rev_chk_place_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_chk_place_type(c, &(*inner)),
+            None => return ty_unknown(),
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return rev_chk_unwrap_ref_ty(rev_chk_lookup_local_type(c, (*e).name))
+    }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        let nm = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+        return rev_chk_unwrap_ref_ty(rev_chk_lookup_local_type(c, nm))
+    }
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        match (*e).left {
+            Some(base) => {
+                let bty = rev_chk_unwrap_ref_ty(rev_chk_place_type(c, &(*base)))
+                if bty.kind == TypeKind::TyNamed {
+                    let sidx = struct_table_find((*c).structs, bty.name)
+                    if sidx >= 0 {
+                        let sinfo = struct_table_get((*c).structs, sidx)
+                        let fty = field_info_list_find(sinfo.fields, (*e).name)
+                        return rev_chk_unwrap_ref_ty(fty)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIndex {
+        match (*e).left {
+            Some(base) => {
+                let bty = rev_chk_unwrap_ref_ty(rev_chk_place_type(c, &(*base)))
+                if bty.kind == TypeKind::TyArray || bty.kind == TypeKind::TySlice || bty.kind == TypeKind::TySliceMut {
+                    match bty.inner {
+                        Some(elem) => return rev_chk_unwrap_ref_ty(*elem),
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    ty_unknown()
+}
+
+fn rev_chk_infer_simple_expr_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, Div, Alloc {
+    if (*e).kind == ExprKind::ExprIntLit { return ty_i64() }
+    if (*e).kind == ExprKind::ExprFloatLit { return ty_f64() }
+    if (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse { return ty_bool() }
+    if (*e).kind == ExprKind::ExprIdent || (*e).kind == ExprKind::ExprFieldAccess || (*e).kind == ExprKind::ExprIndex {
+        return rev_chk_place_type(c, e)
+    }
+    if (*e).kind == ExprKind::ExprArrayLit {
+        match (*e).args {
+            Some(al) => {
+                let elem_ty = rev_chk_infer_simple_expr_type(c, &(*al).head)
+                return ty_array(elem_ty, 0)
+            }
+            None => {
+                match (*e).left {
+                    Some(elem) => {
+                        let elem_ty = rev_chk_infer_simple_expr_type(c, &(*elem))
+                        return ty_array(elem_ty, 0)
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    if (*e).kind == ExprKind::ExprStructLit {
+        if (*e).path.seg_count > 0 {
+            var cur = (*e).path.segments
+            var last = Name { buf: cur.head_buf, len: cur.head_len }
+            while true {
+                match cur.tail {
+                    Some(n) => { cur = *n; last = Name { buf: cur.head_buf, len: cur.head_len } }
+                    None => break,
+                }
+            }
+            return ty_named(last)
+        }
+    }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                if (*ce).kind == ExprKind::ExprIdent {
+                    if name_eq_lit((*ce).name, "qlift_rn") { return ty_i64() }
+                    let sig_id = fn_sig_table_find_prefer_module((*c).fn_sigs, (*ce).name, (*c).current_module_id)
+                    if sig_id >= 0 {
+                        let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+                        return sig.return_type
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    ty_unknown()
+}
+
+fn rev_type_is_exact_abelian_int(ty: TypeEntry) -> bool {
+    let k = ty.kind
+    k == TypeKind::TyI64
+        || k == TypeKind::TyI128
+        || k == TypeKind::TyU64
+        || k == TypeKind::TyU128
+        || k == TypeKind::TyI32
+        || k == TypeKind::TyU32
+        || k == TypeKind::TyI8
+        || k == TypeKind::TyU8
+}
+
+fn rev_type_is_lossy_float(ty: TypeEntry) -> bool {
+    let k = ty.kind
+    k == TypeKind::TyF64 || k == TypeKind::TyF32 || k == TypeKind::TyF128 || k == TypeKind::TyF256
+}
+
+fn rev_chk_is_fma_unsafe_name(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "fma") || name_eq_lit(n, "mul_add") || name_eq_lit(n, "sample_uniform")
+}
+
+fn rev_chk_expr_has_fma_unsafe(e: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                if (*ce).kind == ExprKind::ExprIdent && rev_chk_is_fma_unsafe_name((*ce).name) {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => { if rev_chk_expr_has_fma_unsafe(&(*l)) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if rev_chk_expr_has_fma_unsafe(&(*r)) { return true } }
+        None => {}
+    }
+    var args = (*e).args
+    while true {
+        match args {
+            Some(node) => {
+                if rev_chk_expr_has_fma_unsafe(&(*node).head) { return true }
+                args = (*node).tail
+            }
+            None => break,
+        }
+    }
+    false
+}
+
+fn rev_chk_push_read(p: RevPlace) with Mut, Panic {
+    if REV_CHK_R_CUR_COUNT < 1024 {
+        REV_CHK_R_CUR[REV_CHK_R_CUR_COUNT as usize] = p
+        REV_CHK_R_CUR_COUNT = REV_CHK_R_CUR_COUNT + 1
+    }
+}
+
+fn rev_chk_push_write(p: RevPlace) with Mut, Panic {
+    if REV_CHK_W_CUR_COUNT < 1024 {
+        REV_CHK_W_CUR[REV_CHK_W_CUR_COUNT as usize] = p
+        REV_CHK_W_CUR_COUNT = REV_CHK_W_CUR_COUNT + 1
+    }
+    if REV_CHK_W_LOG_COUNT < 1024 {
+        REV_CHK_W_LOG[REV_CHK_W_LOG_COUNT as usize] = p
+        REV_CHK_W_LOG_STMT[REV_CHK_W_LOG_COUNT as usize] = REV_CHK_STMT_IDX
+        REV_CHK_W_LOG_COUNT = REV_CHK_W_LOG_COUNT + 1
+    }
+}
+
+fn rev_chk_collect_expr_reads(c: *mut Checker, e: &Expr, span: Span, check_delayed_let: bool) with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => rev_chk_collect_expr_reads(c, &(*inner), span, check_delayed_let),
+            None => {}
+        }
+        return
+    }
+    if (*e).kind == ExprKind::ExprIndex {
+        let ep: RevPlace = rev_extract_place(e)
+        if ep.valid { rev_chk_push_read(ep) }
+        match (*e).right {
+            Some(idx) => rev_chk_collect_expr_reads(c, &(*idx), span, check_delayed_let),
+            None => {}
+        }
+        return
+    }
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        let ep: RevPlace = rev_extract_place(e)
+        if ep.valid { rev_chk_push_read(ep) }
+        return
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        // Expand `let`-bound dependencies if this ident is a tracked `let`.
+        var li: i64 = REV_CHK_LET_COUNT - 1
+        while li >= 0 {
+            if name_eq(REV_CHK_LET_NAMES[li as usize], (*e).name) {
+                let st = REV_CHK_LET_R_START[li as usize]
+                let ln = REV_CHK_LET_R_LEN[li as usize]
+                let def_idx = REV_CHK_LET_STMT_IDX[li as usize]
+                var k: i64 = 0
+                while k < ln {
+                    let dep = REV_CHK_LET_POOL[(st + k) as usize]
+                    rev_chk_push_read(dep)
+                    if check_delayed_let {
+                        var wi: i64 = 0
+                        while wi < REV_CHK_W_LOG_COUNT {
+                            if REV_CHK_W_LOG_STMT[wi as usize] > def_idx && REV_CHK_W_LOG_STMT[wi as usize] < REV_CHK_STMT_IDX {
+                                if rev_places_overlap(REV_CHK_W_LOG[wi as usize], dep) {
+                                    checker_report_error_at_inplace(c, span, 352, 0, 0, 0)
+                                }
+                            }
+                            wi = wi + 1
+                        }
+                    }
+                    k = k + 1
+                }
+                return
+            }
+            li = li - 1
+        }
+        rev_chk_push_read(RevPlace { valid: true, kind: 0, root: (*e).name, field: empty_name(), aff: rev_empty_affine() })
+        return
+    }
+    match (*e).left {
+        Some(l) => rev_chk_collect_expr_reads(c, &(*l), span, check_delayed_let),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => rev_chk_collect_expr_reads(c, &(*r), span, check_delayed_let),
+        None => {}
+    }
+    var args = (*e).args
+    while true {
+        match args {
+            Some(node) => {
+                rev_chk_collect_expr_reads(c, &(*node).head, span, check_delayed_let)
+                args = (*node).tail
+            }
+            None => break,
+        }
+    }
+}
+
+fn rev_chk_exprs_syntactically_equal(a: &Expr, b: &Expr) -> bool with Mut, Panic, Div, Alloc {
+    if (*a).kind != (*b).kind { return false }
+    if (*a).kind == ExprKind::ExprIntLit { return (*a).int_val == (*b).int_val }
+    if (*a).kind == ExprKind::ExprBoolTrue || (*a).kind == ExprKind::ExprBoolFalse { return (*a).kind == (*b).kind }
+    if (*a).kind == ExprKind::ExprIdent { return name_eq((*a).name, (*b).name) }
+    if (*a).kind == ExprKind::ExprBinary {
+        if (*a).bin_op != (*b).bin_op { return false }
+        let lok = match (*a).left {
+            Some(al) => match (*b).left { Some(bl) => rev_chk_exprs_syntactically_equal(&(*al), &(*bl)), None => false },
+            None => false,
+        }
+        let rok = match (*a).right {
+            Some(ar) => match (*b).right { Some(br) => rev_chk_exprs_syntactically_equal(&(*ar), &(*br)), None => false },
+            None => false,
+        }
+        return lok && rok
+    }
+    if (*a).kind == ExprKind::ExprIndex {
+        let lok = match (*a).left {
+            Some(al) => match (*b).left { Some(bl) => rev_chk_exprs_syntactically_equal(&(*al), &(*bl)), None => false },
+            None => false,
+        }
+        let rok = match (*a).right {
+            Some(ar) => match (*b).right { Some(br) => rev_chk_exprs_syntactically_equal(&(*ar), &(*br)), None => false },
+            None => false,
+        }
+        return lok && rok
+    }
+    false
+}
+
+fn rev_chk_seal_root(e: &Expr) -> Name with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_chk_seal_root(&(*inner)),
+            None => return empty_name(),
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent { return (*e).name }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        return Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+    }
+    empty_name()
+}
+
+fn rev_chk_mark_sealed(name: Name) with Mut, Panic, Div {
+    if name.len == 0 { return }
+    var i: i64 = 0
+    while i < REV_CHK_SEALED_COUNT {
+        if name_eq(REV_CHK_SEALED_NAMES[i as usize], name) { return }
+        i = i + 1
+    }
+    if REV_CHK_SEALED_COUNT < 64 {
+        REV_CHK_SEALED_NAMES[REV_CHK_SEALED_COUNT as usize] = name
+        REV_CHK_SEALED_COUNT = REV_CHK_SEALED_COUNT + 1
+    }
+}
+
+fn rev_chk_is_sealed(name: Name) -> bool with Mut, Panic, Div {
+    if name.len == 0 { return false }
+    var i: i64 = 0
+    while i < REV_CHK_SEALED_COUNT {
+        if name_eq(REV_CHK_SEALED_NAMES[i as usize], name) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn rev_chk_expr_for_temporal_seal(c: *mut Checker, e: &Expr, in_cf: bool) with Mut, Panic, Div, Alloc, IO {
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                if (*ce).kind == ExprKind::ExprIdent {
+                    let is_cf = (*ce).int_val == rev_counterfactual_mark() || name_eq_lit((*ce).name, "counterfactual") || name_eq_lit((*ce).name, "__sounio_counterfactual")
+                    if name_eq_lit((*ce).name, "seal_irrevocable") {
+                        match expr_list_head((*e).args) {
+                            Some(arg0) => rev_chk_mark_sealed(rev_chk_seal_root(&(*arg0))),
+                            None => {}
+                        }
+                    } else if name_eq_lit((*ce).name, "rollback_revivable") && !in_cf {
+                        match expr_list_head((*e).args) {
+                            Some(arg0) => {
+                                if rev_chk_is_sealed(rev_chk_seal_root(&(*arg0))) {
+                                    checker_report_error_at_inplace(c, (*e).span, 355, 0, 0, 0)
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    var args = (*e).args
+                    while true {
+                        match args {
+                            Some(node) => {
+                                rev_chk_expr_for_temporal_seal(c, &(*node).head, in_cf || is_cf)
+                                args = (*node).tail
+                            }
+                            None => break,
+                        }
+                    }
+                    return
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => rev_chk_expr_for_temporal_seal(c, &(*l), in_cf),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => rev_chk_expr_for_temporal_seal(c, &(*r), in_cf),
+        None => {}
+    }
+    match (*e).block {
+        Some(b) => rev_chk_block_temporal_seal(c, *b, in_cf),
+        None => {}
+    }
+    match (*e).else_expr {
+        Some(ee) => rev_chk_expr_for_temporal_seal(c, &(*ee), in_cf),
+        None => {}
+    }
+    match (*e).closure_body {
+        Some(cb) => rev_chk_expr_for_temporal_seal(c, &(*cb), in_cf),
+        None => {}
+    }
+}
+
+fn rev_chk_block_temporal_seal(c: *mut Checker, blk: Block, in_cf: bool) with Mut, Panic, Div, Alloc, IO {
+    var cur = blk.stmts
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                let s = (*node).head
+                match s.expr {
+                    Some(ex) => rev_chk_expr_for_temporal_seal(c, &(*ex), in_cf),
+                    None => {}
+                }
+                match s.target {
+                    Some(tx) => rev_chk_expr_for_temporal_seal(c, &(*tx), in_cf),
+                    None => {}
+                }
+                cur = (*node).tail
+            },
+        }
+    }
+}
+
+fn rev_chk_check_write_vs_loop_bounds(c: *mut Checker, wp: RevPlace, span: Span) with Mut, Panic, Div, Alloc, IO {
+    var i: i64 = 0
+    while i < REV_CHK_LB_COUNT {
+        if rev_places_overlap(wp, REV_CHK_LB[i as usize]) {
+            checker_report_error_at_inplace(c, span, 353, 0, 0, 0)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn rev_chk_block_reversible(c: *mut Checker, blk: Block, in_cf: bool) with Mut, Panic, Div, Alloc, IO {
+    var cur = blk.stmts
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                let s = (*node).head
+                REV_CHK_STMT_IDX = REV_CHK_STMT_IDX + 1
+                if s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar {
+                    var inferred = ty_unknown()
+                    match s.ty {
+                        Some(te) => { inferred = checker_lower_type_expr_mut(c, *te) }
+                        None => {}
+                    }
+                    match s.expr {
+                        Some(ex) => {
+                            if inferred.kind == TypeKind::TyUnknown {
+                                inferred = rev_chk_infer_simple_expr_type(c, &(*ex))
+                            }
+                            if rev_chk_expr_has_fma_unsafe(&(*ex)) {
+                                checker_report_error_at_inplace(c, s.span, 354, 0, 0, 0)
+                            }
+                            rev_chk_expr_for_temporal_seal(c, &(*ex), in_cf)
+                            if s.kind == StmtKind::StmtLet {
+                                REV_CHK_R_CUR_COUNT = 0
+                                rev_chk_collect_expr_reads(c, &(*ex), s.span, false)
+                                if REV_CHK_LET_COUNT < 256 {
+                                    let li = REV_CHK_LET_COUNT
+                                    REV_CHK_LET_NAMES[li as usize] = s.name
+                                    REV_CHK_LET_STMT_IDX[li as usize] = REV_CHK_STMT_IDX
+                                    REV_CHK_LET_R_START[li as usize] = REV_CHK_LET_POOL_COUNT
+                                    var ri: i64 = 0
+                                    while ri < REV_CHK_R_CUR_COUNT && REV_CHK_LET_POOL_COUNT < 1024 {
+                                        REV_CHK_LET_POOL[REV_CHK_LET_POOL_COUNT as usize] = REV_CHK_R_CUR[ri as usize]
+                                        REV_CHK_LET_POOL_COUNT = REV_CHK_LET_POOL_COUNT + 1
+                                        ri = ri + 1
+                                    }
+                                    REV_CHK_LET_R_LEN[li as usize] = ri
+                                    REV_CHK_LET_COUNT = li + 1
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    rev_chk_record_local(s.name, inferred)
+                } else if s.kind == StmtKind::StmtAssign {
+                    if s.assign_op == AssignOp::AssignEq
+                        || s.assign_op == AssignOp::AssignMul
+                        || s.assign_op == AssignOp::AssignDiv
+                        || s.assign_op == AssignOp::AssignRem {
+                        checker_report_error_at_inplace(c, s.span, 351, 0, 0, 0)
+                    } else {
+                        match s.target {
+                            Some(tgt) => {
+                                let tgt_ty = rev_chk_place_type(c, &(*tgt))
+                                if rev_type_is_lossy_float(tgt_ty)
+                                    || (tgt_ty.kind != TypeKind::TyUnknown && tgt_ty.kind != TypeKind::TyError && !rev_type_is_exact_abelian_int(tgt_ty)) {
+                                    checker_report_error_at_inplace(c, s.span, 354, 0, 0, 0)
+                                }
+                                match s.expr {
+                                    Some(rhs) => {
+                                        if rev_chk_expr_has_fma_unsafe(&(*rhs)) {
+                                            checker_report_error_at_inplace(c, s.span, 354, 0, 0, 0)
+                                        }
+                                        let wp: RevPlace = rev_extract_place(&(*tgt))
+                                        REV_CHK_R_CUR_COUNT = 0
+                                        rev_chk_collect_expr_reads(c, &(*rhs), s.span, true)
+                                        if wp.valid {
+                                            var ri: i64 = 0
+                                            while ri < REV_CHK_R_CUR_COUNT {
+                                                if rev_places_overlap(wp, REV_CHK_R_CUR[ri as usize]) {
+                                                    checker_report_error_at_inplace(c, s.span, 352, 0, 0, 0)
+                                                    break
+                                                }
+                                                ri = ri + 1
+                                            }
+                                            rev_chk_check_write_vs_loop_bounds(c, wp, s.span)
+                                            rev_chk_push_write(wp)
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                } else if s.kind == StmtKind::StmtExpr {
+                    match s.expr {
+                        Some(ex) => rev_chk_stmt_expr_reversible(c, &(*ex), in_cf),
+                        None => {}
+                    }
+                }
+                cur = (*node).tail
+            },
+        }
+    }
+}
+
+fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mut, Panic, Div, Alloc, IO {
+    if (*ex).kind == ExprKind::ExprBreak || (*ex).kind == ExprKind::ExprContinue {
+        checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
+        return
+    }
+    if (*ex).kind == ExprKind::ExprBlock {
+        match (*ex).block {
+            Some(bk) => rev_chk_block_reversible(c, *bk, in_cf),
+            None => {}
+        }
+        return
+    }
+    if (*ex).kind == ExprKind::ExprIf {
+        let w_before = REV_CHK_W_CUR_COUNT
+        match (*ex).block {
+            Some(tb) => rev_chk_block_reversible(c, *tb, in_cf),
+            None => {}
+        }
+        match (*ex).else_expr {
+            Some(ee) => rev_chk_stmt_expr_reversible(c, &(*ee), in_cf),
+            None => {}
+        }
+        let w_after = REV_CHK_W_CUR_COUNT
+        // Check Ruling 1: W(S1 U S2) intersect R(cond) == empty unless valid explicit ensure q.
+        REV_CHK_R_CUR_COUNT = 0
+        match (*ex).left {
+            Some(cond) => rev_chk_collect_expr_reads(c, &(*cond), (*ex).span, true),
+            None => {}
+        }
+        var cond_mutated = false
+        var wi = w_before
+        while wi < w_after && !cond_mutated {
+            var ri: i64 = 0
+            while ri < REV_CHK_R_CUR_COUNT {
+                if rev_places_overlap(REV_CHK_W_CUR[wi as usize], REV_CHK_R_CUR[ri as usize]) {
+                    cond_mutated = true
+                    break
+                }
+                ri = ri + 1
+            }
+            wi = wi + 1
+        }
+        let ens = ast_if_ensure_find((*ex).span)
+        if !ens.found {
+            if cond_mutated {
+                checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
+            }
+        } else {
+            if ens.ensure_expr.kind == ExprKind::ExprBoolTrue || ens.ensure_expr.kind == ExprKind::ExprBoolFalse {
+                checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
+            } else if cond_mutated {
+                match (*ex).left {
+                    Some(cond) => {
+                        if rev_chk_exprs_syntactically_equal(&(*cond), &ens.ensure_expr) {
+                            checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        return
+    }
+    if (*ex).kind == ExprKind::ExprForIn {
+        let saved_lb = REV_CHK_LB_COUNT
+        REV_CHK_R_CUR_COUNT = 0
+        match (*ex).left {
+            Some(iter) => rev_chk_collect_expr_reads(c, &(*iter), (*ex).span, false),
+            None => {}
+        }
+        var ri: i64 = 0
+        while ri < REV_CHK_R_CUR_COUNT && REV_CHK_LB_COUNT < 64 {
+            REV_CHK_LB[REV_CHK_LB_COUNT as usize] = REV_CHK_R_CUR[ri as usize]
+            REV_CHK_LB_COUNT = REV_CHK_LB_COUNT + 1
+            ri = ri + 1
+        }
+        match (*ex).block {
+            Some(bb) => rev_chk_block_reversible(c, *bb, in_cf),
+            None => {}
+        }
+        REV_CHK_LB_COUNT = saved_lb
+        return
+    }
+    if (*ex).kind == ExprKind::ExprCall {
+        match (*ex).left {
+            Some(ce) => {
+                if (*ce).kind == ExprKind::ExprIdent {
+                    let cname = (*ce).name
+                    if name_eq_lit(cname, "swap") {
+                        let a0 = expr_list_head((*ex).args)
+                        let a1 = expr_list_second((*ex).args)
+                        match a0 {
+                            Some(x0) => match a1 {
+                                Some(x1) => {
+                                    let p0: RevPlace = rev_extract_place(&(*x0))
+                                    let p1: RevPlace = rev_extract_place(&(*x1))
+                                    if p0.valid && p1.valid {
+                                        if rev_places_overlap(p0, p1) {
+                                            checker_report_error_at_inplace(c, (*ex).span, 352, 0, 0, 0)
+                                        }
+                                        rev_chk_check_write_vs_loop_bounds(c, p0, (*ex).span)
+                                        rev_chk_check_write_vs_loop_bounds(c, p1, (*ex).span)
+                                        rev_chk_push_write(p0)
+                                        rev_chk_push_write(p1)
+                                    }
+                                }
+                                None => {}
+                            }
+                            None => {}
+                        }
+                        return
+                    }
+                    if name_eq_lit(cname, "seal_irrevocable") || name_eq_lit(cname, "rollback_revivable") {
+                        rev_chk_expr_for_temporal_seal(c, ex, in_cf)
+                        return
+                    }
+                    if (*ce).int_val == rev_counterfactual_mark() || name_eq_lit(cname, "counterfactual") || name_eq_lit(cname, "__sounio_counterfactual") {
+                        rev_chk_expr_for_temporal_seal(c, ex, true)
+                        return
+                    }
+                    if (*ce).int_val == rev_invert_call_mark() {
+                        let orig = ast_rev_unmangle_inv_name(cname)
+                        let sig_id = fn_sig_table_find_prefer_module((*c).fn_sigs, orig, (*c).current_module_id)
+                        if sig_id >= 0 {
+                            let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+                            rev_chk_call_args_footprint(c, (*ex).args, sig, (*ex).span)
+                        }
+                        return
+                    }
+                    let sig_id = fn_sig_table_find_prefer_module((*c).fn_sigs, cname, (*c).current_module_id)
+                    if sig_id >= 0 {
+                        let sig = fn_sig_table_get((*c).fn_sigs, sig_id)
+                        var has_mut = false
+                        var pi: i64 = 0
+                        while pi < sig.param_count {
+                            let pinfo = fn_param_list_get(sig.params, pi)
+                            if pinfo.ty.kind == TypeKind::TyRefMut { has_mut = true }
+                            pi = pi + 1
+                        }
+                        if has_mut && !ast_rev_is_fn(cname) {
+                            checker_report_error_at_inplace(c, (*ex).span, 351, 0, 0, 0)
+                        } else if has_mut {
+                            rev_chk_call_args_footprint(c, (*ex).args, sig, (*ex).span)
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn rev_chk_call_args_footprint(c: *mut Checker, args: Option<Box<ExprList> >, sig: FnSig, span: Span) with Mut, Panic, Div, Alloc, IO {
+    var mut_places: [RevPlace; 16] = [rev_empty_place(); 16]
+    var mut_count: i64 = 0
+    var cur = args
+    var idx: i64 = 0
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if idx < sig.param_count {
+                    let pinfo = fn_param_list_get(sig.params, idx)
+                    if pinfo.ty.kind == TypeKind::TyRefMut {
+                        let wp: RevPlace = rev_extract_place(&(*node).head)
+                        if wp.valid {
+                            var mi: i64 = 0
+                            while mi < mut_count {
+                                if rev_places_overlap(mut_places[mi as usize], wp) {
+                                    checker_report_error_at_inplace(c, span, 352, 0, 0, 0)
+                                }
+                                mi = mi + 1
+                            }
+                            if mut_count < 16 {
+                                mut_places[mut_count as usize] = wp
+                                mut_count = mut_count + 1
+                            }
+                            rev_chk_check_write_vs_loop_bounds(c, wp, span)
+                            rev_chk_push_write(wp)
+                        }
+                    }
+                }
+                cur = (*node).tail
+                idx = idx + 1
+            },
+        }
+    }
+    // Check read args against mutated args.
+    cur = args
+    idx = 0
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if idx < sig.param_count {
+                    let pinfo = fn_param_list_get(sig.params, idx)
+                    if pinfo.ty.kind != TypeKind::TyRefMut {
+                        REV_CHK_R_CUR_COUNT = 0
+                        rev_chk_collect_expr_reads(c, &(*node).head, span, true)
+                        var ri: i64 = 0
+                        while ri < REV_CHK_R_CUR_COUNT {
+                            var mi: i64 = 0
+                            while mi < mut_count {
+                                if rev_places_overlap(mut_places[mi as usize], REV_CHK_R_CUR[ri as usize]) {
+                                    checker_report_error_at_inplace(c, span, 352, 0, 0, 0)
+                                }
+                                mi = mi + 1
+                            }
+                            ri = ri + 1
+                        }
+                    }
+                }
+                cur = (*node).tail
+                idx = idx + 1
+            },
+        }
+    }
+}
+
+fn checker_check_reversible_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    if ast_rev_is_synthesized((*fd).name) { return }
+    REV_CHK_SEALED_COUNT = 0
+    REV_CHK_LOCAL_COUNT = 0
+    REV_CHK_LET_COUNT = 0
+    REV_CHK_LET_POOL_COUNT = 0
+    REV_CHK_W_LOG_COUNT = 0
+    REV_CHK_W_CUR_COUNT = 0
+    REV_CHK_R_CUR_COUNT = 0
+    REV_CHK_LB_COUNT = 0
+    REV_CHK_STMT_IDX = 0
+    var pcur = (*fd).params
+    while true {
+        match pcur {
+            None => break,
+            Some(pn) => {
+                let pty = checker_lower_type_expr_mut(c, (*pn).head.ty)
+                rev_chk_record_local((*pn).head.name, pty)
+                pcur = (*pn).tail
+            },
+        }
+    }
+    if ast_rev_is_fn_at((*fd).name, (*fd).span) {
+        rev_chk_block_reversible(c, (*fd).body, false)
+    } else {
+        rev_chk_block_temporal_seal(c, (*fd).body, false)
+    }
+}
+
+fn checker_check_if_ensure_inplace(c: *mut Checker, span: Span) with Mut, Panic, Div, Alloc, IO {
+    let ens = ast_if_ensure_find(span)
+    if ens.found {
+        let ety = checker_check_expr_inplace(c, ens.ensure_expr)
+        if !is_error_or_unknown(ety) && !is_bool_type(ety) {
+            checker_report_mismatch_inplace(c, ens.ensure_expr.span, 6, ty_bool(), ety)
+        }
+    }
+}
+
+fn rev_callee_leaf_name(callee: &Expr) -> Name with Mut, Panic, Div {
+    if (*callee).kind == ExprKind::ExprIdent { return (*callee).name }
+    if (*callee).kind == ExprKind::ExprPath {
+        var cur = (*callee).path.segments
+        var last = Name { buf: cur.head_buf, len: cur.head_len }
+        while true {
+            match cur.tail {
+                Some(n) => { cur = *n; last = Name { buf: cur.head_buf, len: cur.head_len } }
+                None => break,
+            }
+        }
+        return last
+    }
+    empty_name()
+}
+
+fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let callee_box = match e.left {
+        Some(cb) => cb,
+        None => return (false, ty_error()),
+    }
+    let cname = rev_callee_leaf_name(&(*callee_box))
+    // 1. `invert f(...)` — refuse with E354 if target is not `reversible fn`.
+    if (*callee_box).int_val == rev_invert_call_mark() {
+        let orig = ast_rev_unmangle_inv_name(cname)
+        if !ast_rev_is_fn(orig) {
+            checker_report_error_at_inplace(c, e.span, 354, 0, 0, 0)
+            checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+            return (true, ty_error())
+        }
+        return (false, ty_error())
+    }
+    if (*callee_box).kind != ExprKind::ExprIdent {
+        return (false, ty_error())
+    }
+    // 2. `qlift_rn(val_f64, scale_i64) -> i64`
+    if name_eq_lit(cname, "qlift_rn") {
+        let argc = expr_list_handle_count(expr_list_handle(e.args))
+        if argc != 2 {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+        let t0 = checker_check_opt_expr_inplace(c, expr_list_head(e.args))
+        let t1 = checker_check_opt_expr_inplace(c, expr_list_second(e.args))
+        if !is_error_or_unknown(t0) && t0.kind != TypeKind::TyF64 && t0.kind != TypeKind::TyF32 {
+            checker_report_mismatch_inplace(c, e.span, 9, ty_f64(), t0)
+        }
+        if !is_error_or_unknown(t1) && !rev_type_is_exact_abelian_int(t1) {
+            checker_report_mismatch_inplace(c, e.span, 9, ty_i64(), t1)
+        }
+        return (true, ty_i64())
+    }
+    // 3. `swap(&!a, &!b) -> ()`
+    if name_eq_lit(cname, "swap") {
+        let argc = expr_list_handle_count(expr_list_handle(e.args))
+        if argc != 2 {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+        let a0 = expr_list_head(e.args)
+        let a1 = expr_list_second(e.args)
+        let t0 = checker_check_opt_expr_inplace(c, a0)
+        let t1 = checker_check_opt_expr_inplace(c, a1)
+        let ok0 = match a0 { Some(x) => (*x).kind == ExprKind::ExprUnary && (*x).un_op == UnaryOp::OpRefMut, None => false }
+        let ok1 = match a1 { Some(x) => (*x).kind == ExprKind::ExprUnary && (*x).un_op == UnaryOp::OpRefMut, None => false }
+        if (!ok0 && t0.kind != TypeKind::TyRefMut) || (!ok1 && t1.kind != TypeKind::TyRefMut) {
+            checker_report_error_at_inplace(c, e.span, 351, 0, 0, 0)
+            return (true, ty_error())
+        }
+        let inner0 = rev_chk_unwrap_ref_ty(t0)
+        let inner1 = rev_chk_unwrap_ref_ty(t1)
+        if !checker_types_compatible_inplace(c, inner0, inner1) {
+            checker_report_mismatch_inplace(c, e.span, 9, inner0, inner1)
+        }
+        checker_release_call_arg_borrows_inplace(c, e.args, None)
+        return (true, ty_unit())
+    }
+    // 4. `seal_irrevocable(state)` & `rollback_revivable(state, ...)`
+    if name_eq_lit(cname, "seal_irrevocable") || name_eq_lit(cname, "rollback_revivable") {
+        let argc = expr_list_handle_count(expr_list_handle(e.args))
+        if argc < 1 {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+        checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+        checker_release_call_arg_borrows_inplace(c, e.args, None)
+        return (true, ty_unit())
+    }
+    // 5. `__sounio_counterfactual(state, step, observed, intervention, from, horizon, probe)`
+    //    or `counterfactual(state, step, observed, intervention, [from,] horizon, probe)`
+    if (*callee_box).int_val == rev_counterfactual_mark() || name_eq_lit(cname, "__sounio_counterfactual") || name_eq_lit(cname, "counterfactual") {
+        let argc = expr_list_handle_count(expr_list_handle(e.args))
+        if argc != 6 && argc != 7 {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+        let a_state = expr_list_head(e.args)
+        let r1 = expr_list_tail(e.args)
+        let a_step = expr_list_head(r1)
+        let r2 = expr_list_tail(r1)
+        let a_obs = expr_list_head(r2)
+        let r3 = expr_list_tail(r2)
+        let a_intv = expr_list_head(r3)
+        var r4 = expr_list_tail(r3)
+        var a_from: Option<Box<Expr> > = None
+        if argc == 7 {
+            a_from = expr_list_head(r4)
+            r4 = expr_list_tail(r4)
+        }
+        let a_horiz = expr_list_head(r4)
+        let r5 = expr_list_tail(r4)
+        let a_probe = expr_list_head(r5)
+        let _ts = checker_check_opt_expr_inplace(c, a_state)
+        let _to = checker_check_opt_expr_inplace(c, a_obs)
+        let _ti = checker_check_opt_expr_inplace(c, a_intv)
+        if argc == 7 {
+            let _tf = checker_check_opt_expr_inplace(c, a_from)
+        }
+        let _th = checker_check_opt_expr_inplace(c, a_horiz)
+        match a_step {
+            Some(sx) => {
+                let sname = rev_callee_leaf_name(&(*sx))
+                if !ast_rev_is_fn(sname) {
+                    checker_report_error_at_inplace(c, (*sx).span, 354, 0, 0, 0)
+                }
+            }
+            None => {}
+        }
+        var cf_ret_ty = ty_i64()
+        match a_probe {
+            Some(px) => {
+                if (*px).kind == ExprKind::ExprClosure {
+                    let pty = checker_check_expr_inplace(c, *px)
+                    if pty.kind == TypeKind::TyFn && pty.fn_sig_id >= 0 {
+                        let psig = fn_sig_table_get((*c).fn_sigs, pty.fn_sig_id)
+                        cf_ret_ty = psig.return_type
+                    }
+                } else {
+                    let pname = rev_callee_leaf_name(&(*px))
+                    let psig_id = checker_fn_sigs_find_inplace(c, pname)
+                    if psig_id >= 0 {
+                        let psig = fn_sig_table_get((*c).fn_sigs, psig_id)
+                        cf_ret_ty = psig.return_type
+                    }
+                }
+            }
+            None => {}
+        }
+        checker_release_call_arg_borrows_inplace(c, e.args, None)
+        return (true, cf_ret_ty)
+    }
+    (false, ty_error())
+}
+
 fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    let rev_res = checker_check_rev_call_inplace(c, e)
+    if rev_res.0 {
+        return rev_res
+    }
     if call_expr_is_box_new(e.left) {
         return (true, checker_check_box_new_expr_inplace(c, e))
     }
@@ -26952,7 +28180,52 @@ fn checker_report_warning_at_mut(c: *mut Checker, span: Span, code: i64, msg_a: 
     print("\n")
 }
 
+fn print_error_message_rev(code: i64) with IO, Mut, Panic, Div {
+    if code == 351 { print("Landauer destructive assignment inside reversible fn: use +=, -=, ^=, or swap(&!a, &!b)") }
+    else if code == 352 { print("self-aliasing or unproven array/place footprint overlap in reversible update") }
+    else if code == 353 { print("reversible branch or loop join violates predicate preservation without valid ensure postcondition") }
+    else if code == 354 { print("lossy target or non-reversible adjoint in reversible computation") }
+    else if code == 355 { print("live rollback_revivable on an irrevocably sealed Revivable<T> state outside counterfactual") }
+}
+
+fn print_error_help_rev(code: i64) with IO, Mut, Panic, Div {
+    if code == 351 {
+        print("   |\n   = help: replace destructive `=`/`*=`/`/=`/`%=` or mutating calls with `+=`, `-=`, `^=`, `swap(&!a, &!b)`, or a `reversible fn`\n")
+    }
+    else if code == 352 {
+        print("   |\n   = help: ensure the mutated target place and all RHS reads/arguments have provably disjoint footprints\n")
+    }
+    else if code == 353 {
+        print("   |\n   = help: add a distinguishing `ensure <post_cond>` on `if ... else ...`, and avoid mutating `for` bounds\n")
+    }
+    else if code == 354 {
+        print("   |\n   = help: use exact integer targets for `+=`/`-=`/`^=`, `swap(&!a, &!b)` for `f64`/`f32`, and declare target functions `reversible fn`\n")
+    }
+    else if code == 355 {
+        print("   |\n   = help: use `counterfactual { ... }` to abduct and evaluate interventions in silico instead of live `rollback_revivable`\n")
+    }
+}
+
+fn print_error_note_rev(code: i64) with IO, Mut, Panic, Div {
+    if code == 351 {
+        print("   = note: Landauer erasure destroys >= k_B T ln 2 of information and breaks O(1) bijectivity\n")
+    }
+    else if code == 352 {
+        print("   = note: self-aliasing updates cannot be inverted because the RHS reads a mutated coordinate\n")
+    }
+    else if code == 353 {
+        print("   = note: reverse execution uses the postcondition `ensure q` to select which branch inverse runs\n")
+    }
+    else if code == 354 {
+        print("   = note: non-associative IEEE floats and FMA contractions drift under repeated forward/backward inversion\n")
+    }
+    else if code == 355 {
+        print("   = note: once `seal_irrevocable` latches, live biological state cannot be rolled back; only in silico `counterfactual` abduction is permitted\n")
+    }
+}
+
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
+    if code >= 351 && code <= 355 { print_error_message_rev(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -27230,6 +28503,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
+    if code >= 351 && code <= 355 { print_error_help_rev(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -27635,6 +28909,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
+    if code >= 351 && code <= 355 { print_error_note_rev(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
@@ -28722,6 +29997,7 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "__sounio_gpu_htod_f64") { return true } // id 113 (GPU Phase 4)
     if name_eq_lit(n, "__sounio_gpu_dtoh_f64") { return true } // id 114 (GPU Phase 4)
     if name_eq_lit(n, "__sounio_gpu_launch_ptx_1d") { return true } // id 115 (GPU Phase 4)
+    if name_eq_lit(n, "qlift_rn") { return true } // id 116 (ADR-037 SC_rev)
     // read_byte/arena_mark/arena_reset/panic/untracked_counter (ids 55-59) are
     // NOT mirrored here on purpose. Each is already bound
     // checker_bind_import_unknown_inplace, arity-unchecked; adding it here too
@@ -28797,6 +30073,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "wrapping_add")
             || name_eq_lit(n, "wrapping_sub")
             || name_eq_lit(n, "wrapping_mul")
+            || name_eq_lit(n, "qlift_rn")
     }
     if argc == 3 {
         return name_eq_lit(n, "write_file")
@@ -37376,6 +38653,51 @@ impl Checker {
         (c, box_ty)
     }
 
+    fn check_rev_call_kind(self, e: Expr) -> i64 with Mut, Panic, Div {
+        match e.left {
+            Some(cb) => {
+                let cname = rev_callee_leaf_name(&(*cb))
+                if (*cb).int_val == rev_invert_call_mark() {
+                    let orig = ast_rev_unmangle_inv_name(cname)
+                    if !ast_rev_is_fn(orig) { return 1 }
+                    return 0
+                }
+                if (*cb).kind != ExprKind::ExprIdent { return 0 }
+                if name_eq_lit(cname, "qlift_rn") { return 2 }
+                if name_eq_lit(cname, "swap") || name_eq_lit(cname, "seal_irrevocable") || name_eq_lit(cname, "rollback_revivable") {
+                    return 3
+                }
+                if (*cb).int_val == rev_counterfactual_mark() || name_eq_lit(cname, "__sounio_counterfactual") || name_eq_lit(cname, "counterfactual") {
+                    return 4
+                }
+                0
+            }
+            None => 0,
+        }
+    }
+
+    fn check_rev_call_expr(self, e: Expr, rev_kind: i64) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+        if rev_kind == 1 {
+            var c = self.report_error_at(e.span, 354, 0, 0, 0)
+            c = c.check_expr_list_no_type_no_linear_consume(e.args)
+            return (c, ty_error())
+        }
+        if rev_kind == 2 {
+            let argc = expr_list_handle_count(expr_list_handle(e.args))
+            if argc != 2 {
+                return (self.report_error_at(e.span, 10, 0, 0, 0), ty_error())
+            }
+            let c = self.check_expr_list_no_type_no_linear_consume(e.args)
+            return (c, ty_i64())
+        }
+        if rev_kind == 3 {
+            let c = self.check_expr_list_no_type_no_linear_consume(e.args)
+            return (c, ty_unit())
+        }
+        let c = self.check_expr_list_no_type_no_linear_consume(e.args)
+        (c, ty_i64())
+    }
+
     fn check_call_expr(self, e: Expr) -> (Checker, TypeEntry) with Mut, Panic, Div, Alloc, IO {
         // Safety guard: ExprIndex nodes (e.right=Some) are occasionally dispatched here
         // due to a VM-level kind mismatch. ExprCall never sets e.right; ExprIndex always does.
@@ -37403,6 +38725,10 @@ impl Checker {
         if checker_expr_is_gpu_launch_descriptor_call(e) || checker_expr_is_gpu_sync_call(e) {
             let c_gpu = self.check_expr_list_no_type_no_linear_consume(e.args)
             return (c_gpu, ty_unit())
+        }
+        let rev_kind = self.check_rev_call_kind(e)
+        if rev_kind > 0 {
+            return self.check_rev_call_expr(e, rev_kind)
         }
         if call_expr_is_builtin_prove_robust(e.left) {
             return self.check_prove_robust_expr(e)
@@ -40289,10 +41615,26 @@ impl Checker {
                 if !branches_ok2 {
                     c = c.report_mismatch(e.span, 7, then_ty, else_ty)
                 }
+                let ens_bv1 = ast_if_ensure_find(e.span)
+                if ens_bv1.found {
+                    let ens_p1 = c.check_expr(ens_bv1.ensure_expr)
+                    c = ens_p1.0
+                    if !is_error_or_unknown(ens_p1.1) && !is_bool_type(ens_p1.1) {
+                        c = c.report_mismatch(ens_bv1.ensure_expr.span, 6, ty_bool(), ens_p1.1)
+                    }
+                }
                 (c, then_join_ty)
             }
             None => {
                 c.refine_cond_env = saved_cond_env
+                let ens_bv2 = ast_if_ensure_find(e.span)
+                if ens_bv2.found {
+                    let ens_p2 = c.check_expr(ens_bv2.ensure_expr)
+                    c = ens_p2.0
+                    if !is_error_or_unknown(ens_p2.1) && !is_bool_type(ens_p2.1) {
+                        c = c.report_mismatch(ens_bv2.ensure_expr.span, 6, ty_bool(), ens_p2.1)
+                    }
+                }
                 (c, ty_unit())
             }
         }
