@@ -1676,12 +1676,45 @@ fn hlir_type_kind_to_gpu(kind: HlirTypeKind) -> GpuType {
     else { GpuType::GpuI64 }
 }
 
+var HLIR_GPU_ALLOCA_SLOTS: [i64; 2048] = [0; 2048]
+var HLIR_GPU_TEMP_REG: i64 = 1024
+
+fn hlir_gpu_type_to_tag(ty: GpuType) -> i64 {
+    if ty == GpuType::GpuI64 { 1 }
+    else if ty == GpuType::GpuU64 { 2 }
+    else if ty == GpuType::GpuI32 { 3 }
+    else if ty == GpuType::GpuU32 { 4 }
+    else if ty == GpuType::GpuF64 { 5 }
+    else if ty == GpuType::GpuF32 { 6 }
+    else if ty == GpuType::GpuBool { 7 }
+    else if ty == GpuType::GpuPtr { 8 }
+    else { 9 }
+}
+
+fn hlir_gpu_tag_to_type(tag: i64) -> GpuType {
+    if tag == 1 { GpuType::GpuI64 }
+    else if tag == 2 { GpuType::GpuU64 }
+    else if tag == 3 { GpuType::GpuI32 }
+    else if tag == 4 { GpuType::GpuU32 }
+    else if tag == 5 { GpuType::GpuF64 }
+    else if tag == 6 { GpuType::GpuF32 }
+    else if tag == 7 { GpuType::GpuBool }
+    else if tag == 8 { GpuType::GpuPtr }
+    else { GpuType::GpuI64 }
+}
+
 // Map an HLIR v2 binary op tag (HLIR_BIN_*) to a GpuOpcode.
 fn hlir_bin_op_to_gpu_opcode(bin_op: i64) -> GpuOpcode {
     if bin_op == HLIR_BIN_ADD || bin_op == HLIR_BIN_FADD { GpuOpcode::GpuAdd }
     else if bin_op == HLIR_BIN_SUB || bin_op == HLIR_BIN_FSUB { GpuOpcode::GpuSub }
     else if bin_op == HLIR_BIN_MUL || bin_op == HLIR_BIN_FMUL { GpuOpcode::GpuMul }
     else if bin_op == HLIR_BIN_SDIV || bin_op == HLIR_BIN_UDIV || bin_op == HLIR_BIN_FDIV { GpuOpcode::GpuDiv }
+    else if bin_op == HLIR_BIN_AND { GpuOpcode::GpuAnd }
+    else if bin_op == HLIR_BIN_OR { GpuOpcode::GpuOr }
+    else if bin_op == HLIR_BIN_XOR { GpuOpcode::GpuXor }
+    else if bin_op == HLIR_BIN_SHL { GpuOpcode::GpuShl }
+    else if bin_op == HLIR_BIN_ASHR { GpuOpcode::GpuShra }
+    else if bin_op == HLIR_BIN_LSHR { GpuOpcode::GpuShr }
     else if bin_op == HLIR_BIN_SLT || bin_op == HLIR_BIN_ULT || bin_op == HLIR_BIN_FOLT { GpuOpcode::GpuSetpLt }
     else if bin_op == HLIR_BIN_SLE || bin_op == HLIR_BIN_ULE || bin_op == HLIR_BIN_FOLE { GpuOpcode::GpuSetpLe }
     else if bin_op == HLIR_BIN_SGT || bin_op == HLIR_BIN_UGT || bin_op == HLIR_BIN_FOGT { GpuOpcode::GpuSetpGt }
@@ -1747,6 +1780,10 @@ fn gpu_kernel_append_op(kernel: GpuKernelIr, op: GpuOp) -> GpuKernelIr with Mut,
         } else if op.opcode == GpuOpcode::GpuStoreGlobal {
             k = gpu_kernel_bump_reg(k, op.src_reg, op.ty)
             k = gpu_kernel_bump_reg(k, op.addr_reg, GpuType::GpuU64)
+        } else if op.opcode == GpuOpcode::GpuShl || op.opcode == GpuOpcode::GpuShr || op.opcode == GpuOpcode::GpuShra {
+            k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
+            k = gpu_kernel_bump_reg(k, op.lhs_reg, op.ty)
+            k = gpu_kernel_bump_reg(k, op.rhs_reg, GpuType::GpuU32)
         } else if op.opcode == GpuOpcode::GpuLoadParam {
             k = gpu_kernel_bump_reg(k, op.dst_reg, op.ty)
         } else if op.opcode == GpuOpcode::GpuBra {
@@ -1846,52 +1883,124 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
     let op_kind = instr.op_kind
 
     if op_kind == HLIR_OP_BINARY {
-        var op = gpu_op_new()
-        op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
-        op.dst_reg = instr.result
-        op.lhs_reg = instr.lhs
-        op.rhs_reg = instr.rhs
-        // Width source: for arithmetic/logical ops the HlirInstr result type IS
-        // the operand width, so use it (gives i64 for index math, f64 for
-        // vec_add_f64 — fixing the old hardcoded i32/f32). For comparisons the
-        // result type is bool, useless for width, so fall back to the op-tag map
-        // (int-compare → i64 over %rd, float-compare → f-width).
-        let is_compare = instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_FOGE
-        if is_compare {
-            if instr.bin_op >= HLIR_BIN_FOEQ && instr.bin_op <= HLIR_BIN_FOGE &&
-               (instr.ty.kind == HlirTypeKind::HlirTypeF64 || instr.ty.kind == HlirTypeKind::HlirTypeF32) {
-                op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
-            } else if instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_UGE &&
-                      (instr.ty.kind == HlirTypeKind::HlirTypeI32 || instr.ty.kind == HlirTypeKind::HlirTypeU32 ||
-                       instr.ty.kind == HlirTypeKind::HlirTypeI64 || instr.ty.kind == HlirTypeKind::HlirTypeU64) {
-                op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
-            } else {
-                op.ty = hlir_bin_op_type(instr.bin_op)
+        if instr.bin_op == HLIR_BIN_SREM || instr.bin_op == HLIR_BIN_UREM {
+            let rem_ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            let q_reg = HLIR_GPU_TEMP_REG
+            let p_reg = HLIR_GPU_TEMP_REG + 1
+            HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 2
+
+            var qop = gpu_op_new()
+            qop.opcode = GpuOpcode::GpuDiv
+            qop.dst_reg = q_reg
+            qop.lhs_reg = instr.lhs
+            qop.rhs_reg = instr.rhs
+            qop.ty = rem_ty
+            k = gpu_kernel_append_op(k, qop)
+
+            var mop = gpu_op_new()
+            mop.opcode = GpuOpcode::GpuMul
+            mop.dst_reg = p_reg
+            mop.lhs_reg = q_reg
+            mop.rhs_reg = instr.rhs
+            mop.ty = rem_ty
+            k = gpu_kernel_append_op(k, mop)
+
+            var sop = gpu_op_new()
+            sop.opcode = GpuOpcode::GpuSub
+            sop.dst_reg = instr.result
+            sop.lhs_reg = instr.lhs
+            sop.rhs_reg = p_reg
+            sop.ty = rem_ty
+            k = gpu_kernel_append_op(k, sop)
+        } else if instr.bin_op == HLIR_BIN_SHL || instr.bin_op == HLIR_BIN_ASHR || instr.bin_op == HLIR_BIN_LSHR {
+            let shift_ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            var amt_reg = instr.rhs
+            if shift_ty == GpuType::GpuI64 || shift_ty == GpuType::GpuU64 || shift_ty == GpuType::GpuB64 {
+                amt_reg = HLIR_GPU_TEMP_REG
+                HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 1
+                var cvt = gpu_op_new()
+                cvt.opcode = GpuOpcode::GpuCvt
+                cvt.dst_reg = amt_reg
+                cvt.src_reg = instr.rhs
+                cvt.dst_ty = GpuType::GpuU32
+                cvt.src_ty = GpuType::GpuU64
+                cvt.ty = GpuType::GpuU32
+                k = gpu_kernel_append_op(k, cvt)
             }
+            var op = gpu_op_new()
+            op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
+            op.dst_reg = instr.result
+            op.lhs_reg = instr.lhs
+            op.rhs_reg = amt_reg
+            op.ty = shift_ty
+            k = gpu_kernel_append_op(k, op)
         } else {
-            op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            var op = gpu_op_new()
+            op.opcode = hlir_bin_op_to_gpu_opcode(instr.bin_op)
+            op.dst_reg = instr.result
+            op.lhs_reg = instr.lhs
+            op.rhs_reg = instr.rhs
+            let is_compare = instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_FOGE
+            if is_compare {
+                if instr.bin_op >= HLIR_BIN_FOEQ && instr.bin_op <= HLIR_BIN_FOGE &&
+                   (instr.ty.kind == HlirTypeKind::HlirTypeF64 || instr.ty.kind == HlirTypeKind::HlirTypeF32) {
+                    op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+                } else if instr.bin_op >= HLIR_BIN_EQ && instr.bin_op <= HLIR_BIN_UGE &&
+                          (instr.ty.kind == HlirTypeKind::HlirTypeI32 || instr.ty.kind == HlirTypeKind::HlirTypeU32 ||
+                           instr.ty.kind == HlirTypeKind::HlirTypeI64 || instr.ty.kind == HlirTypeKind::HlirTypeU64) {
+                    op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+                } else {
+                    op.ty = hlir_bin_op_type(instr.bin_op)
+                }
+            } else {
+                op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            }
+            k = gpu_kernel_append_op(k, op)
         }
-        k = gpu_kernel_append_op(k, op)
     } else if op_kind == HLIR_OP_LOAD {
-        var op = gpu_op_new()
-        op.opcode = GpuOpcode::GpuLoadGlobal
-        op.dst_reg = instr.result
-        op.addr_reg = instr.src
-        op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
-        op.memory_space = GpuMemorySpace::GpuMemGlobal
-        k = gpu_kernel_append_op(k, op)
-    } else if op_kind == HLIR_OP_STORE {
-        var op = gpu_op_new()
-        op.opcode = GpuOpcode::GpuStoreGlobal
-        op.addr_reg = instr.store_ptr
-        op.src_reg = instr.store_value
-        if instr.ty.kind == HlirTypeKind::HlirTypeVoid {
-            op.ty = GpuType::GpuI64
+        if instr.src >= 0 && instr.src < 2048 && HLIR_GPU_ALLOCA_SLOTS[instr.src as usize] != 0 {
+            var mv = gpu_op_new()
+            mv.opcode = GpuOpcode::GpuAddImm
+            mv.dst_reg = instr.result
+            mv.lhs_reg = instr.src
+            mv.rhs_imm = 0
+            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
+                mv.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            } else {
+                mv.ty = hlir_gpu_tag_to_type(HLIR_GPU_ALLOCA_SLOTS[instr.src as usize])
+            }
+            k = gpu_kernel_append_op(k, mv)
         } else {
+            var op = gpu_op_new()
+            op.opcode = GpuOpcode::GpuLoadGlobal
+            op.dst_reg = instr.result
+            op.addr_reg = instr.src
             op.ty = hlir_type_kind_to_gpu(instr.ty.kind)
+            op.memory_space = GpuMemorySpace::GpuMemGlobal
+            k = gpu_kernel_append_op(k, op)
         }
-        op.memory_space = GpuMemorySpace::GpuMemGlobal
-        k = gpu_kernel_append_op(k, op)
+    } else if op_kind == HLIR_OP_STORE {
+        let st_ty = if instr.ty.kind == HlirTypeKind::HlirTypeVoid { GpuType::GpuI64 } else { hlir_type_kind_to_gpu(instr.ty.kind) }
+        if instr.store_ptr >= 0 && instr.store_ptr < 2048 && HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize] != 0 {
+            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
+                HLIR_GPU_ALLOCA_SLOTS[instr.store_ptr as usize] = hlir_gpu_type_to_tag(st_ty)
+            }
+            var mv = gpu_op_new()
+            mv.opcode = GpuOpcode::GpuAddImm
+            mv.dst_reg = instr.store_ptr
+            mv.lhs_reg = instr.store_value
+            mv.rhs_imm = 0
+            mv.ty = st_ty
+            k = gpu_kernel_append_op(k, mv)
+        } else {
+            var op = gpu_op_new()
+            op.opcode = GpuOpcode::GpuStoreGlobal
+            op.addr_reg = instr.store_ptr
+            op.src_reg = instr.store_value
+            op.ty = st_ty
+            op.memory_space = GpuMemorySpace::GpuMemGlobal
+            k = gpu_kernel_append_op(k, op)
+        }
     } else if op_kind == HLIR_OP_GET_ELEMENT_PTR {
         let elem_ty = hlir_type_kind_to_gpu(instr.ty.kind)
         let scale_reg = instr.result + 512
@@ -1967,10 +2076,15 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
         op.ty = hlir_type_kind_to_gpu(instr.cast_target.kind)
         k = gpu_kernel_append_op(k, op)
     } else if op_kind == HLIR_OP_ALLOCA {
-        // P0.8.1 follow-up: this used to be skipped ("map to local memory — skip in MVP"),
-        // so the slot's address register was never written and every load/store of the
-        // `var` went through garbage. Refused until the emitter places locals.
-        hlir_gpu_refuse(HLIR_GPU_REFUSE_ALLOCA)
+        if instr.result >= 0 && instr.result < 2048 {
+            var slot_tag: i64 = 9
+            if instr.ty.kind != HlirTypeKind::HlirTypeVoid {
+                slot_tag = hlir_gpu_type_to_tag(hlir_type_kind_to_gpu(instr.ty.kind))
+            }
+            HLIR_GPU_ALLOCA_SLOTS[instr.result as usize] = slot_tag
+        } else {
+            hlir_gpu_refuse(HLIR_GPU_REFUSE_ALLOCA)
+        }
     } else if op_kind == HLIR_OP_PHI {
         // Was skipped ("resolved during register allocation"); no allocator resolves it,
         // so the merged value was never written. Refused.
@@ -2264,6 +2378,39 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
             bwn.shared_addr = instr.call_args[4]
             bwn.compare_reg = instr.call_args[5]
             k = gpu_kernel_append_op(k, bwn)
+        } else if hlir_name_is_qlift_rn(cn) {
+            let val_reg = instr.call_args[0]
+            let scale_reg = instr.call_args[1]
+            let t_scale = HLIR_GPU_TEMP_REG
+            let t_prod = HLIR_GPU_TEMP_REG + 1
+            HLIR_GPU_TEMP_REG = HLIR_GPU_TEMP_REG + 2
+
+            var cs = gpu_op_new()
+            cs.opcode = GpuOpcode::GpuCvt
+            cs.dst_reg = t_scale
+            cs.src_reg = scale_reg
+            cs.dst_ty = GpuType::GpuF64
+            cs.src_ty = GpuType::GpuI64
+            cs.ty = GpuType::GpuF64
+            k = gpu_kernel_append_op(k, cs)
+
+            var mp = gpu_op_new()
+            mp.opcode = GpuOpcode::GpuMul
+            mp.dst_reg = t_prod
+            mp.lhs_reg = val_reg
+            mp.rhs_reg = t_scale
+            mp.ty = GpuType::GpuF64
+            k = gpu_kernel_append_op(k, mp)
+
+            var rni = gpu_op_new()
+            rni.opcode = GpuOpcode::GpuCvt
+            rni.dst_reg = instr.result
+            rni.src_reg = t_prod
+            rni.dst_ty = GpuType::GpuI64
+            rni.src_ty = GpuType::GpuF64
+            rni.ty = GpuType::GpuI64
+            rni.rhs_imm = 1
+            k = gpu_kernel_append_op(k, rni)
         } else {
             // Was "Other calls: skip in MVP": the call vanished from the kernel.
             hlir_gpu_refuse_call(cn)
@@ -2274,6 +2421,13 @@ fn hlir_instr_to_gpu_ops(kernel: GpuKernelIr, instr: HlirInstr) -> GpuKernelIr w
     }
 
     k
+}
+
+// "qlift_rn" (8 chars) — ADR-037 strict non-FMA IEEE-754 .rn quantization lift.
+fn hlir_name_is_qlift_rn(n: HlirName) -> bool {
+    if n.len != 8 { return false }
+    n.buf[0] == 113 as i8 && n.buf[1] == 108 as i8 && n.buf[2] == 105 as i8 && n.buf[3] == 102 as i8 &&
+    n.buf[4] == 116 as i8 && n.buf[5] == 95 as i8 && n.buf[6] == 114 as i8 && n.buf[7] == 110 as i8
 }
 
 // Check if an HlirName starts with "gpu_thread_id" (13 chars).
@@ -2633,6 +2787,24 @@ pub(crate) fn hlir_function_to_gpu_kernel(func: HlirFunction) -> GpuKernelIr wit
     if func.ast_stmt_error_count > 0 {
         hlir_gpu_refuse_kernel(HLIR_GPU_REFUSE_UNLOWERED_STMT, func.name)
     }
+    var ai: i64 = 0
+    while ai < 2048 {
+        HLIR_GPU_ALLOCA_SLOTS[ai as usize] = 0
+        ai = ai + 1
+    }
+    var max_ssa: i64 = 64
+    var mbi: i64 = 0
+    while mbi < func.block_count {
+        let mb = func.blocks[mbi as usize]
+        var mii: i64 = 0
+        while mii < mb.instr_count {
+            let mi = mb.instrs[mii as usize]
+            if mi.result > max_ssa { max_ssa = mi.result }
+            mii = mii + 1
+        }
+        mbi = mbi + 1
+    }
+    HLIR_GPU_TEMP_REG = max_ssa + 1024
     var kernel = gpu_kernel_new()
 
     // Copy kernel name

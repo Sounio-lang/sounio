@@ -1215,10 +1215,12 @@ pub fn hlir_lower_while_end(state: HlirLowerState, header_block: i64, body_block
 // Simplified while loop: handles the entire pattern for callers that
 // pre-compute the condition and body.
 pub fn hlir_lower_while(state: HlirLowerState, cond_val: i64, body_exit_block: i64, header_block: i64, body_block: i64, exit_block: i64) -> HlirLowerState with Mut, Panic {
-    // Emit back-edge from body to header
+    // Emit back-edge from body to header, then switch back to header before
+    // finalizing the header's conditional branch.
     var s = state
     s = hlir_lower_switch_to_block(s, body_exit_block)
     s = hlir_lower_branch(s, header_block)
+    s = hlir_lower_switch_to_block(s, header_block)
     // Finalize: pop loop context and switch to exit
     s = hlir_lower_while_end(s, header_block, body_block, exit_block, cond_val)
     s
@@ -2494,6 +2496,18 @@ pub fn hlir_lower_assign_target(state: HlirLowerState, target: Expr, value_id: i
     hlir_lower_report_error(s)
 }
 
+pub fn hlir_assign_op_to_binary_op(op: AssignOp) -> BinaryOp {
+    match op {
+        AssignOp::AssignAdd => BinaryOp::OpAdd,
+        AssignOp::AssignSub => BinaryOp::OpSub,
+        AssignOp::AssignMul => BinaryOp::OpMul,
+        AssignOp::AssignDiv => BinaryOp::OpDiv,
+        AssignOp::AssignRem => BinaryOp::OpRem,
+        AssignOp::AssignBitXor => BinaryOp::OpBitXor,
+        _ => BinaryOp::OpAdd,
+    }
+}
+
 pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with Mut, Panic, Div, Alloc {
     var s = state
     if stmt.kind == StmtKind::StmtLet {
@@ -2511,12 +2525,10 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
         return hlir_lower_var(s, name, ty, init_pair.1)
     }
     if stmt.kind == StmtKind::StmtAssign {
-        if stmt.assign_op != AssignOp::AssignEq && s.builder.func.is_kernel {
-            return hlir_lower_refuse_named(s, 4)
-        }
         return match stmt.target {
             Some(t) => {
                 let target_expr = *t
+                let is_compound = stmt.assign_op != AssignOp::AssignEq
                 if target_expr.kind == ExprKind::ExprFieldAccess {
                     let base_pair = hlir_lower_expr_opt(s, target_expr.left)
                     s = base_pair.0
@@ -2527,8 +2539,19 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
                     let ptr_val = field_ptr_pair.1
                     let rhs_pair = hlir_lower_expr_opt(s, stmt.expr)
                     s = rhs_pair.0
-                    let rhs_val = rhs_pair.1
-                    return hlir_lower_store(s, ptr_val, rhs_val)
+                    var store_val = rhs_pair.1
+                    if is_compound {
+                        let cur_pair = hlir_lower_load(s, ptr_val, hlir_type_i64())
+                        s = cur_pair.0
+                        let rhs_ty = hlir_lower_value_type(s, store_val)
+                        let bin_ast = hlir_assign_op_to_binary_op(stmt.assign_op)
+                        let bin_op = hlir_ast_binary_to_hlir_typed(bin_ast, hlir_type_i64(), rhs_ty)
+                        let res_ty = hlir_ast_binary_result_ty_typed(bin_ast, hlir_type_i64(), rhs_ty)
+                        let comb = hlir_lower_binary(s, bin_op, cur_pair.1, store_val, res_ty)
+                        s = comb.0
+                        store_val = comb.1
+                    }
+                    return hlir_lower_store(s, ptr_val, store_val)
                 }
                 if target_expr.kind == ExprKind::ExprIndex {
                     let base_pair = hlir_lower_expr_opt(s, target_expr.left)
@@ -2543,12 +2566,38 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
                     let ptr_val = elem_ptr_pair.1
                     let rhs_pair = hlir_lower_expr_opt(s, stmt.expr)
                     s = rhs_pair.0
-                    let rhs_val = rhs_pair.1
-                    return hlir_lower_store(s, ptr_val, rhs_val)
+                    var store_val = rhs_pair.1
+                    if is_compound {
+                        let cur_pair = hlir_lower_load(s, ptr_val, elem_ty)
+                        s = cur_pair.0
+                        let rhs_ty = hlir_lower_value_type(s, store_val)
+                        let bin_ast = hlir_assign_op_to_binary_op(stmt.assign_op)
+                        let bin_op = hlir_ast_binary_to_hlir_typed(bin_ast, elem_ty, rhs_ty)
+                        let res_ty = hlir_ast_binary_result_ty_typed(bin_ast, elem_ty, rhs_ty)
+                        let comb = hlir_lower_binary(s, bin_op, cur_pair.1, store_val, res_ty)
+                        s = comb.0
+                        store_val = comb.1
+                    }
+                    return hlir_lower_store(s, ptr_val, store_val)
                 }
                 let rhs_pair = hlir_lower_expr_opt(s, stmt.expr)
                 s = rhs_pair.0
-                let rhs_val = rhs_pair.1
+                var rhs_val = rhs_pair.1
+                if is_compound && target_expr.kind == ExprKind::ExprIdent {
+                    let tname = hlir_ast_name_to_string(target_expr.name)
+                    let cur_pair = hlir_lower_read_var(s, tname, hlir_type_i64())
+                    s = cur_pair.0
+                    var cur_ty = hlir_lower_value_type(s, cur_pair.1)
+                    if cur_ty.kind == HlirTypeKind::HlirTypeVoid { cur_ty = hlir_type_i64() }
+                    var rhs_ty = hlir_lower_value_type(s, rhs_val)
+                    if rhs_ty.kind == HlirTypeKind::HlirTypeVoid { rhs_ty = cur_ty }
+                    let bin_ast = hlir_assign_op_to_binary_op(stmt.assign_op)
+                    let bin_op = hlir_ast_binary_to_hlir_typed(bin_ast, cur_ty, rhs_ty)
+                    let res_ty = hlir_ast_binary_result_ty_typed(bin_ast, cur_ty, rhs_ty)
+                    let comb = hlir_lower_binary(s, bin_op, cur_pair.1, rhs_val, res_ty)
+                    s = comb.0
+                    rhs_val = comb.1
+                }
                 // Store an octonion through a pointer: `*pout = ah` where pout:&!Hyper<Octonion,f64>
                 // and ah is an octonion repr → write its 8 f64 components.
                 if target_expr.kind == ExprKind::ExprUnary && target_expr.un_op == UnaryOp::OpDeref && hlir_oct_is(s, rhs_val) {
@@ -2770,8 +2819,12 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
     if expr.kind == ExprKind::ExprCast {
         let src_pair = hlir_lower_expr_opt(s, expr.left)
         s = src_pair.0
+        var src_ty = hlir_lower_value_type(s, src_pair.1)
+        if src_ty.kind == HlirTypeKind::HlirTypeVoid {
+            src_ty = hlir_type_i64()
+        }
         let target_ty = hlir_type_from_ast_opt(expr.cast_type)
-        return hlir_lower_cast(s, src_pair.1, hlir_type_i64(), target_ty)
+        return hlir_lower_cast(s, src_pair.1, src_ty, target_ty)
     }
 
     // ExprContest: Contest<T> intro — zero-cost wrapper, lower the subject (expr.left)
@@ -2909,6 +2962,70 @@ pub fn hlir_lower_expr(state: HlirLowerState, expr: Expr) -> (HlirLowerState, i6
             None => {}
         }
         s = hlir_lower_loop_end(s, lb.header_block, lb.exit_block)
+        return hlir_lower_unit(s)
+    }
+
+    if expr.kind == ExprKind::ExprForIn {
+        let loop_var = hlir_ast_name_to_string(expr.name)
+        var lo_val: i64 = 0
+        var hi_val: i64 = 0
+        var inclusive = false
+        var has_range = false
+        match expr.left {
+            Some(iter_expr) => {
+                let it = *iter_expr
+                if it.kind == ExprKind::ExprRange {
+                    has_range = true
+                    inclusive = it.bin_op == BinaryOp::OpRangeInclusive
+                    let lo_pair = hlir_lower_expr_opt(s, it.left)
+                    s = lo_pair.0
+                    lo_val = lo_pair.1
+                    let hi_pair = hlir_lower_expr_opt(s, it.right)
+                    s = hi_pair.0
+                    hi_val = hi_pair.1
+                }
+            }
+            None => {}
+        }
+        if !has_range {
+            return (hlir_lower_report_error(s), HLIR_INVALID_VALUE)
+        }
+        s = hlir_scope_push(s)
+        s = hlir_lower_var(s, loop_var, hlir_type_i64(), lo_val)
+        let wb = hlir_lower_while_begin(s)
+        s = wb.state
+        let step_pair = hlir_lower_new_block(s, "for.step")
+        s = step_pair.0
+        let step_block = step_pair.1
+        s.loop_continue_block = step_block
+
+        s = hlir_lower_switch_to_block(s, wb.header_block)
+        let cur_pair = hlir_lower_read_var(s, loop_var, hlir_type_i64())
+        s = cur_pair.0
+        let cmp_op = if inclusive { HLIR_BIN_SLE } else { HLIR_BIN_SLT }
+        let cmp_pair = hlir_lower_binary(s, cmp_op, cur_pair.1, hi_val, hlir_type_bool())
+        s = cmp_pair.0
+        s = hlir_lower_cond_branch(s, cmp_pair.1, wb.body_block, wb.exit_block)
+
+        s = hlir_lower_switch_to_block(s, wb.body_block)
+        match expr.block {
+            Some(body_block) => { s = hlir_lower_block_from_ast(s, *body_block) }
+            None => {}
+        }
+        let body_exit = hlir_lower_current_block(s)
+        s = hlir_lower_branch(s, step_block)
+
+        s = hlir_lower_switch_to_block(s, step_block)
+        let step_cur = hlir_lower_read_var(s, loop_var, hlir_type_i64())
+        s = step_cur.0
+        let one_pair = hlir_lower_literal_int(s, 1, hlir_type_i64())
+        s = one_pair.0
+        let next_pair = hlir_lower_binary(s, HLIR_BIN_ADD, step_cur.1, one_pair.1, hlir_type_i64())
+        s = next_pair.0
+        s = hlir_lower_assign(s, loop_var, next_pair.1)
+
+        s = hlir_lower_while(s, cmp_pair.1, step_block, wb.header_block, wb.body_block, wb.exit_block)
+        s = hlir_scope_pop(s)
         return hlir_lower_unit(s)
     }
 
