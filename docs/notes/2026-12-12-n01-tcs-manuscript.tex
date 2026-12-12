@@ -1,0 +1,439 @@
+\documentclass[preprint,11pt]{elsarticle}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.5em}
+\emergencystretch=3em
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}[theorem]{Corollary}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\lean}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\sha}[1]{\path{#1}}
+\newcommand{\Acc}{\mathit{Accepted}}
+\newcommand{\run}{\mathit{run}}
+\newcommand{\init}{\mathit{init}}
+\newcommand{\exit}{\mathsf{exit}}
+\newcommand{\ok}{\mathsf{ok}}
+\newcommand{\stuck}{\mathsf{stuck}}
+
+\journal{Theoretical Computer Science}
+
+\begin{document}
+
+\begin{frontmatter}
+
+\title{A hand-written x86-64 bootstrap checker proved to terminate and to decide correctly on every input}
+
+\author[puc]{Demetrios Chiuratto Agourakis\corref{cor}}
+\ead{ra00358947@pucsp.edu.br}
+\cortext[cor]{Corresponding author.}
+\affiliation[puc]{organization={Pontifical Catholic University of S\~ao Paulo (PUC-SP), School of Medical and Health Sciences},
+  city={Sorocaba}, state={SP}, country={Brazil}}
+
+\begin{abstract}
+The first program of a bootstrap chain cannot be compiled by anything one already trusts, so it has to be trusted as bytes. We give a machine-checked proof about such a program. The object is a 2{,}447-byte static Linux x86-64 executable whose bytes were written directly as an annotated hexadecimal listing; no assembler or compiler produced them. It reads the file named by its argument and decides whether the file is a well-formed, well-typed program in a small stack bytecode. In Lean~4, for the committed bytes and under a model of the x86-64 subset and Linux system calls the program uses, we prove that for every input file the run reaches an exit within an explicit step bound, exits~0 exactly when a reference decoder and stack-effect checker accept the file, and exits~1 exactly when they do not. A second theorem covers the kernel refusing memory (exit~2) and a third shows the hypotheses are satisfiable. Kernel nondeterminism is an explicit oracle over which the theorems quantify. The proof ties the bytes to the listing once, discharges every decoding fact by kernel computation, proves one Hoare triple per handler of the checker, and composes an accepting direction and a bounded refusing direction, the latter covering every failing branch of the binary. The three theorems depend only on the axioms propext, Classical.choice and Quot.sound. We state what remains trusted: the machine and kernel models, validated by differential testing, and the reference checker as the definition of correctness.
+\end{abstract}
+
+\begin{keyword}
+bootstrapping \sep machine code verification \sep trusting trust \sep Lean 4 \sep total correctness \sep x86-64 \sep Hoare logic
+\end{keyword}
+
+\end{frontmatter}
+
+\section{Introduction}\label{sec:intro}
+
+A compiler is built by a compiler. Thompson's observation~\cite{thompson} is that a property of the binary that builds a system need not be visible in any source text, and that the regress ends only at a program one accepts without building it. Two lines of work shorten that regress. Diverse double-compiling~\cite{wheeler} compares the output of independent compilers. Bootstrappable builds reduce the accepted binary to a seed of a few hundred bytes and rebuild everything above it from source~\cite{guixfsb}. In both, the last object is trusted because it is small enough to be read by people.
+
+This paper replaces reading by proof for one such object. The program is the stage-1 checker of a bootstrap root of the Sounio language: a static Linux x86-64 ELF executable of 2{,}447 bytes. Its source of record is a listing of hexadecimal bytes with a comment on every line; by \emph{hand-written} we mean that no assembler, compiler or other program generated those bytes. The program opens the file named on its command line, reads it whole, decides whether it is a well-formed and well-typed program in the bytecode of the next stage, and reports the decision as its exit status. It is the gate through which every later stage of the chain must pass.
+
+Verified compilers~\cite{leroy,cakeml,cakemlbackend} establish that compiled code behaves as its source prescribes, and CakeML bootstraps its own compiler inside the logic. That route gives strong guarantees about code \emph{produced} by a verified tool. It does not apply to the first binary of a chain that, by construction, is produced by no tool. For that binary the only available statement is one about its bytes, and the statement worth having is a total one: on every input the program stops, and its verdict is the specified one. A partial-correctness statement would leave open the inputs on which a parser of untrusted data loops or reads outside its buffer, which are the inputs an adversary chooses.
+
+\paragraph{Contributions}
+\begin{enumerate}
+\item A theorem, checked by the Lean~4 kernel~\cite{lean4}, that the committed 2{,}447 bytes, run under a model of the x86-64 instructions and Linux system calls they use, terminate on every input file within an explicit bound and exit~0 exactly on the files a reference decoder and checker accept, and~1 exactly on the others (Theorem~\ref{thm:main}); together with the memory-refusal case (Theorem~\ref{thm:nomem}) and a satisfiability theorem for the hypotheses (Theorem~\ref{thm:oracle}).
+\item A treatment of kernel nondeterminism as an oracle that the theorems quantify over, with a precise statement of when a run depends on it (Section~\ref{sec:model}).
+\item A proof architecture for hand-written machine code that parses untrusted input: byte-level facts by kernel computation, one Hoare triple per handler, a single-pass reformulation of the reference checker proved equivalent to it, an accepting composition, and a \emph{bounded refusal} composition that accounts for every failing branch (Section~\ref{sec:proof}).
+\item An explicit account of what is trusted after the proof, and of how the trusted models are tested against hardware and the kernel (Sections~\ref{sec:check} and~\ref{sec:tcb}).
+\end{enumerate}
+
+\paragraph{What is not claimed}
+The Linux kernel and the processor are modelled, not verified. The theorems concern the exit status only. Correctness means agreement with a reference checker written in Lean; whether that checker defines the right notion of a well-typed program is a separate question, on which Section~\ref{sec:spec} reports one proved fact. The result is the first link of a chain, not the chain. A short dated note with the same statements was deposited earlier~\cite{note}.
+
+\section{The object}\label{sec:object}
+
+\subsection{The listing and the bytes}
+The source of record is the file \path{bootstrap/roots/sporos/sporos-stage1.hex}: 786 lines, each a run of hexadecimal byte values followed by a comment giving the file offset and the meaning of the bytes (a header field, or one instruction with its operands and the label it belongs to). The listing format admits only hexadecimal digits, white space and comments. A reference decoder of the format is a Lean function; the binary is the list of bytes it returns.
+
+The executable is an ELF64 file with one loadable segment, readable and executable, mapped at address \texttt{0x400000}; the code starts at file offset \texttt{0x78}. There is no data segment, no relocation and no dynamic linking. All working memory is obtained from the kernel at run time.
+
+\subsection{What the program does}
+The program has three phases.
+
+\emph{Loader.} It takes the path from the initial stack, opens the file read-only, maps 64~KiB of anonymous memory and reads the file into it. A read may return fewer bytes than requested; the loop accumulates them. When the region is full it is doubled with \texttt{mremap}, so there is no fixed ceiling on the file size. End of file leaves the base address and the length in two registers.
+
+\emph{Parser.} It checks the four-byte magic number, reads the header, skips the data segments, maps a table with one 64-byte entry per subroutine of the input program, and decodes every subroutine: for each instruction it validates the opcode and the presence of its immediate operand, and it records the positions of the code and of the annotations. Trailing bytes are an error.
+
+\emph{Checker.} For every subroutine it validates the annotations and then walks the code once, maintaining the heights of the two stacks of the bytecode machine in two registers and comparing them with what each instruction requires and with the annotations at jump targets. There are seventeen instruction handlers. Three small subroutines are shared: one reads a 32-bit little-endian number, one reads such a number at the cursor, one looks an annotation up.
+
+Every failure of a check jumps forward to one of two exits: status~1 (the file is refused) or status~2 (the kernel refused memory). Success is status~0. The program writes nothing; the exit status is the verdict.
+
+The instructions used are few: moves between registers and memory, zero-extending byte loads, \texttt{add}, \texttt{sub} and \texttt{xor}, \texttt{cmp} and \texttt{test}, direct jumps and conditional jumps, \texttt{call} and \texttt{ret}, \texttt{push} and \texttt{pop}, and \texttt{syscall}. The system calls are \texttt{open}, \texttt{read}, \texttt{mmap}, \texttt{mremap} and \texttt{exit}.
+
+\section{The specification}\label{sec:spec}
+
+\subsection{The bytecode}
+The input language, Sporos, is a stack machine over 64-bit words. A program is a list of subroutines (\emph{words}), a list of data segments, and the index of the main word. A word declares the number of values it takes from the data stack and the number it leaves, its number of locals, its code, and a list of \emph{annotations}: pairs of an instruction index and a \emph{height} $(d,a)$, the depths of the data stack and of the auxiliary stack on arrival at that index. Control inside a word is by jumps to instruction indices; every jump target must be annotated.
+
+The file format is binary, with one opcode byte per instruction and fixed-size little-endian immediates:
+\begin{center}\footnotesize
+\begin{tabular}{@{}l@{\ $::=$\ }l@{}}
+file & \texttt{"SPR1"}\ \ main:u32\ \ nwords:u32\ \ ndata:u32\ \ data$^*$\ \ word$^*$\\
+data & len:u32\ \ byte$^*$\\
+word & ins:u32\ \ outs:u32\ \ locals:u32\ \ ncode:u32\ \ nann:u32\ \ instr$^*$\ \ ann$^*$\\
+ann & index:u32\ \ d:u32\ \ a:u32\\
+instr & one of 57 primitives (one byte) $\mid$ \texttt{lit}\ n:u64 $\mid$ \texttt{str}\ i:u32\\
+\multicolumn{1}{l}{} & \quad$\mid$ \texttt{pick}\ n:u32
+ $\mid$ \texttt{tor} $\mid$ \texttt{fromr} $\mid$ \texttt{rfetch} $\mid$ \texttt{locget}\ i:u32 $\mid$ \texttt{locset}\ i:u32\\
+\multicolumn{1}{l}{} & \quad$\mid$ \texttt{jmp}\ t:u32 $\mid$ \texttt{jz}\ t:u32 $\mid$ \texttt{jnz}\ t:u32 $\mid$ \texttt{call}\ w:u32 $\mid$ \texttt{ret}
+\end{tabular}
+\end{center}
+The reference decoder \lean{Sporos.decode} is a total function from byte lists to optional programs. It refuses a wrong magic number, a truncated field, an unknown opcode and any trailing byte.
+
+\subsection{The reference checker}
+For a word $w$ of program $p$, a height $h$ and an instruction $i$, the function \lean{hstep} returns one of three results: the instruction is ill-typed at $h$; it is well-typed and does not fall through (\texttt{jmp}, \texttt{ret}, and the primitive \texttt{exit}); or it is well-typed and falls through with a new height. Its clauses are the expected ones: a primitive needs as many operands as it consumes; \texttt{pick}~$n$ needs $n<d$; \texttt{locget} and \texttt{locset} need a declared local; a jump needs the annotation at its target to equal the height on arrival; \texttt{call} needs the callee to exist and its inputs to be present; \texttt{ret} needs the height to be exactly $(\mathit{outs},0)$.
+
+The function \lean{infer} assigns a height to every instruction index by following fall-through from the entry height $(\mathit{ins},0)$ and switching to the annotated height at an annotated index. It is not trusted: \lean{checkWord} checks the table it returns. A word is accepted when the table has the length of the code, the code is not empty, the entry height is $(\mathit{ins},0)$, every instruction is well-typed at its height, every fall-through lands on the height the table gives for the next index, and every annotation is in range and equals the table at its index. A program is accepted (\lean{checkProg}) when all its words are, the main word exists and it takes no input.
+
+\begin{definition}\label{def:acc}
+For a list of bytes $f$,
+\[\Acc(f)\ :\Longleftrightarrow\ \exists p.\ \ \mathit{decode}(f) = \mathsf{some}\ p\ \wedge\ \mathit{checkProg}(p) = \mathsf{true},\]
+where $\mathit{decode}$ and $\mathit{checkProg}$ are \lean{Sporos.decode} and \lean{Sporos.checkProg}.
+\end{definition}
+
+\subsection{What acceptance guarantees}
+The meaning of the checker is given by a soundness theorem about the reference semantics of the bytecode, which is part of the same development (\lean{Sporos.step_safe}): in an accepted program, a step from a state whose frames agree with the height tables never fails for one of the reasons the checker is meant to exclude (underflow of either stack, an undeclared local, a jump outside the word, a call to a missing word, a missing frame), and the next state agrees with the tables again. Failures that depend on run-time values (bounds of memory accesses, division by zero) remain possible. This theorem is not used in the proof about the binary; it is what gives Definition~\ref{def:acc} its content.
+
+\subsection{A single-pass formulation}\label{sec:onepass}
+The binary does not build the table of \lean{infer}. It walks the code once and carries only the current height. The development therefore contains a second, executable formulation, \lean{walk}, which recurses over the instructions with the current height and, at each index, uses the annotated height if there is one. After a fall-through it requires the result to equal the annotation at the next index if there is one; after an instruction that does not fall through it continues from the annotation at the next index, or from $(0,0)$. A separate pass requires every annotation to be in range and to agree with the first annotation at its index.
+
+\begin{lemma}[\lean{checkProg1_eq}]\label{lem:onepass}
+The single-pass checker and the reference checker accept the same programs.
+\end{lemma}
+
+The lemma is proved in 525 lines that mention no machine. It isolates the one algorithmic idea of the binary from the proof about its bytes: the triples of Section~\ref{sec:proof} are stated against \lean{walk}, and Lemma~\ref{lem:onepass} carries the result to \lean{checkProg}.
+
+\section{The machine and kernel model}\label{sec:model}
+
+The semantics is the project's own Lean model, written for this purpose. It is small by design: it covers the instruction forms and system calls that the hand-written programs of the chain use, and it treats everything else as outside the model.
+
+\subsection{Memory and kernel}
+Memory is a list of \emph{regions}; a region has a base address, a list of bytes and a writable flag. A read or write outside every region is undefined. Well-formedness requires bases to be page-aligned and regions to be pairwise disjoint; every system call preserves it (\lean{syscall_wf}).
+
+The kernel state consists of a file system (a list of names with contents), a table of open files with read positions, the standard input, the bytes written to standard output, and an \emph{oracle}: a list of choices consumed from the front. A choice is an address at which to place a mapping, a refusal of memory, or a number of bytes to transfer. The oracle stands for everything the kernel is free to decide.
+
+The system calls are modelled by their Linux numbers and argument registers: \texttt{read}, \texttt{write} to standard output, \texttt{open} read-only, \texttt{close}, \texttt{mmap} of anonymous private memory, \texttt{munmap} of a whole mapping, \texttt{mremap} with permission to move, and \texttt{exit}. Three points matter for the theorems.
+\begin{itemize}
+\item \emph{Short reads.} A read transfers the count the oracle gives if it is positive and not larger than what is available and requested, and otherwise all it can. A read of zero bytes on a non-empty request therefore means end of file, as in Linux.
+\item \emph{Placement.} A mapping call takes the next choice. A refusal returns $-\texttt{ENOMEM}$. An address is accepted only if it is page-aligned, non-zero, below $2^{47}$ and the interval is free; fresh memory is zero. If the oracle supplies no choice or an illegal address the call is \emph{undefined}: the model does not choose for the kernel.
+\item \emph{Errors} are returned as Linux returns them, as negated error numbers in two's complement.
+\end{itemize}
+
+\subsection{Instructions}
+A machine state has sixteen registers, an instruction pointer, four flags (carry, zero, sign, overflow), the memory and the kernel state. Registers and flags hold optional values: \emph{undefined} is the value the architecture leaves unspecified, such as the flags after a shift or register \texttt{r11} after \texttt{syscall}, and reading an undefined value is itself undefined.
+
+There are 26 instruction forms. An \emph{outcome} is a state, an exit with a status, or \emph{stuck}:
+\[\mathit{Out}\ ::=\ \ok(s)\ \mid\ \exit(c)\ \mid\ \stuck.\]
+The function $\mathit{exec}$ gives the outcome of one instruction. It is stuck when it reads an undefined register or flag, accesses unmapped memory, writes to a read-only region, or makes a system call the kernel model leaves undefined. Arithmetic is modulo $2^{64}$.
+
+An \emph{image} is a partial function from addresses to an instruction and its length. The step function looks the instruction pointer up in the image and executes; an address with no instruction is stuck. The run function iterates:
+\begin{align*}\run(0,o)&=o,\\ \run(n+1,\ok(s))&=\run(n,\mathit{step}(s)),\\ \run(n+1,o)&=o\quad\text{for } o \text{ an exit or stuck}.\end{align*}
+
+\subsection{From bytes to an image}
+A decoder maps bytes at an address to an instruction form and a length, following the encodings of the manufacturer's manual. It accepts, for each form, the narrowest encoding that has the 64-bit semantics the model gives it, and refuses everything else: an encoding outside the model is not an instruction, hence stuck, never an approximation. The image of the program is the decoder applied to the 2{,}447 bytes at base \texttt{0x400000}.
+
+\subsection{The initial state}
+The initial state $\init(f,\mathit{path},\mathit{argv}_0,\mathit{stdin},\omega,\mathit{top})$ is the one the Linux loader builds from the ELF header: the load segment mapped read-only at its virtual address; the instruction pointer at the entry point; a stack region ending at $\mathit{top}$ that holds the argument count, the argument pointers and the two strings $\mathit{argv}_0$ and $\mathit{path}$; all registers zero except the stack pointer; undefined flags; and a kernel whose file system maps $\mathit{path}$ to the bytes $f$, with the given standard input and oracle $\omega$. The entry point, segment address, sizes and flags are read from the bytes of the header.
+
+\section{The theorems}\label{sec:thm}
+
+\begin{definition}\label{def:hyp}
+Let $s_0=\init(f,\mathit{path},\mathit{argv}_0,\mathit{stdin},\omega,\mathit{top})$.
+\begin{itemize}
+\item $\mathit{InitOk}$ holds when $f$, $\mathit{path}$ and $\mathit{argv}_0$ are lists of bytes, the two strings contain no zero byte, $\mathit{path}$ is shorter than 4096 bytes, $\mathit{top}$ is page-aligned and at most $2^{47}$, and the stack region lies above the code and ends at $\mathit{top}$.
+\item A state is \emph{at a memory call} when the instruction at its instruction pointer is \texttt{syscall} and register \texttt{rax} holds the number of \texttt{mmap} or \texttt{mremap}.
+\item $\mathit{OracleAdmits}(s_0)$ holds when in every state reachable from $s_0$ that is at a memory call, the kernel model defines the call (it returns a placement or $-\texttt{ENOMEM}$).
+\item $\mathit{HitsNomem}(s_0)$ holds when some state reachable from $s_0$ is at a memory call and the next choice of its oracle is a refusal.
+\item $B(f) = 10^{6} + 10^{4}\,(|f|+16)^{3}$.
+\end{itemize}
+\end{definition}
+
+\begin{theorem}[\lean{stage1_final_target}]\label{thm:main}
+For all $f$, $\mathit{path}$, $\mathit{argv}_0$, $\mathit{stdin}$, $\omega$ and $\mathit{top}$ such that $\mathit{InitOk}$ and $\mathit{OracleAdmits}(s_0)$ hold and $\mathit{HitsNomem}(s_0)$ does not:
+\begin{align*}
+\bigl(\exists k\le B(f).\ \run(k,\ok(s_0))=\exit(0)\bigr)&\iff \Acc(f),\\
+\bigl(\exists k\le B(f).\ \run(k,\ok(s_0))=\exit(1)\bigr)&\iff \lnot\Acc(f),\\
+\exists k\le B(f).\ \run(k,\ok(s_0))&\in\{\exit(0),\exit(1)\}.
+\end{align*}
+\end{theorem}
+
+\begin{theorem}[\lean{stage1_final_exit2_target}]\label{thm:nomem}
+Under $\mathit{InitOk}$ and $\mathit{OracleAdmits}(s_0)$, if $\mathit{HitsNomem}(s_0)$ holds then there is $k\le B(f)$ with \[\run(k,\ok(s_0))=\exit(2).\]
+\end{theorem}
+
+\begin{theorem}[\lean{stage1_oracle_exists_target}]\label{thm:oracle}
+Under $\mathit{InitOk}$, if $|f|\le 2^{40}$ and the address space of $s_0$ has a free page-aligned interval of the size the program requests for $f$, then there is an oracle $\omega$ for which $\mathit{OracleAdmits}(s_0)$ holds and $\mathit{HitsNomem}(s_0)$ does not.
+\end{theorem}
+
+\paragraph{Reading the statements}
+The theorems are about the committed bytes: the image is defined from them and from nothing else. The quantification is over every file $f$, including files that are not bytecode at all, and over every standard input, which the verdict must not depend on. The step bound makes termination a first-order statement and excludes the stuck outcome: within $B(f)$ steps the run is neither stuck nor still running.
+
+The two oracle hypotheses divide the kernel's behaviours exactly. If the kernel answers every memory request legally and never refuses, Theorem~\ref{thm:main} applies. If it refuses once, Theorem~\ref{thm:nomem} applies. The remaining case, a kernel that answers a memory request with an address that overlaps existing memory or lies outside the address space, is outside the model. Short reads need no hypothesis: every transfer count is admitted, and the verdict is the same for all of them.
+
+\begin{corollary}\label{cor:det}
+Under the hypotheses of Theorem~\ref{thm:main} the exit status is a function of $f$ alone: it does not depend on the path, the name of the program, the standard input, the position of the stack, or the oracle. Under the hypotheses common to Theorems~\ref{thm:main} and~\ref{thm:nomem}, status~2 occurs exactly when the kernel refuses memory.
+\end{corollary}
+
+The first part follows because both sides of each equivalence determine each other and the right-hand sides mention only $f$; the second because a run cannot exit with two statuses (\lean{run_exit_det}).
+
+Theorem~\ref{thm:oracle} answers the objection that hypotheses about every reachable state might be unsatisfiable. Its witness places each of the program's mappings in the given interval, and its proof establishes along the way that the program makes memory calls at four sites only and that no other memory call is reachable afterwards.
+
+\section{The proof}\label{sec:proof}
+
+The proof is organised so that each layer removes one kind of difficulty: first the bytes, then single instructions, then straight-line handlers, then the loops, then the two directions of the equivalence, and last the arithmetic of the bound.
+
+\subsection{Tying the bytes to the listing}\label{sec:bytes}
+The Lean development contains the bytes of the listing as generated data. Two things keep that data honest. Continuous integration regenerates it from the listing and fails on any difference. And one theorem, \lean{stage1Code_decA}, states that the reference decoder of the listing format, applied to the characters of the listing, returns exactly the byte list used in the proof. The decoder is a fold over some fifty-eight thousand characters, too large for the kernel to evaluate as one term; the theorem is proved by cutting the listing into chunks, evaluating the decoder's state transformer on each chunk by kernel computation, and composing the chunks with a lemma about the fold.
+
+The fields of the ELF header that the loader uses are then extracted from the bytes and pinned by computation: the entry point is \texttt{0x400078}, there is one program header, its flags are read and execute, its file offset is~0, its virtual address is \texttt{0x400000}, and its file and memory sizes both equal the length of the code, which is 2{,}447. The initial state of Section~\ref{sec:model} is defined from these extracted fields, so a change to a header byte changes the state the theorem is about.
+
+\subsection{Decoding facts}
+Every statement of the form ``the instruction at address $a$ is $i$ and has length $\ell$'' is a closed term, and is proved by evaluating the decoder in the kernel (\texttt{decide} with kernel reduction). These facts are grouped into records, one per handler or code region, so that a mismatch between the proof and the bytes is reported with the name of the region. No such fact is assumed. Kernel evaluation is used instead of compiled evaluation so that the compiler is not added to the trusted base (Section~\ref{sec:check}).
+
+\subsection{Triples}
+A triple for a code fragment with entry address $e$ and exit address $t$ states that from every state at $e$ that satisfies the precondition, some number of steps leads to a state at $t$ that satisfies the postcondition, which may relate the final state to the initial one~\cite{hoare}. Because the run function is deterministic and total, this is a total-correctness triple with an existential step count; a bounded variant carries an explicit bound on that count.
+
+Each of the seventeen handlers of the checker has a triple against the function \lean{hstep} of the specification:
+
+\begin{lemma}[handler triples]\label{lem:handler}
+Let $i$ be an instruction of encoded length $\ell$, and let $h=(d,a)$ and $c$ be such that \lean{hstep} accepts $i$ at $h$, with $d+2<2^{64}$, $a+1<2^{64}$ and $c+\ell<2^{64}$. From a state at the entry of the handler of $i$ in which the height registers hold $d$ and $a$, the cursor register holds $c$ and the $\ell$ bytes at $c$ are readable, the run reaches the handler's exit in a state in which the cursor is $c+\ell$ and the height registers hold the height that \lean{hstep} returns, or are unchanged if the instruction does not fall through.
+\end{lemma}
+
+A second form of each triple adds the \emph{frame}: memory is unchanged and every register outside the three named ones is preserved. The frame is what allows handlers to be composed inside a loop whose invariant mentions the rest of the state.
+
+The side conditions of the lemma are where the gap between the specification, which computes with unbounded natural numbers, and the machine, which computes modulo $2^{64}$, is closed. They are discharged in the composition from bounds on the input: the file occupies a mapping below $2^{47}$, so its length, and with it every index, count and height that the checker can derive from it, is far below $2^{64}$.
+
+Proving a triple is symbolic execution: one lemma per instruction form rewrites a step, given the decoding fact and the values of the registers it reads; the remaining work is arithmetic about addresses and the bookkeeping of which register holds what.
+
+\subsection{The walk}
+The loop invariant at the head of the code walk fixes the instruction pointer, the registers holding the current height, the cursor, the stack pointer, the entry of the current word in the table, the instruction index, the number of words and the base of the table. It links the height in the registers to the specification, by the equation $h=\mathit{ann}(i)$ if index $i$ is annotated and the fall-through height otherwise, states that the remaining encoded instructions lie in memory at the cursor, and states that the index plus the number of remaining instructions is the length of the code.
+
+One iteration is: dispatch on the opcode, the handler triple, and one of two tails. The fall-through tail compares the new height with the annotation at the next index if there is one. The other tail restarts from the annotation at the next index, or from $(0,0)$. Each re-establishes the invariant for the rest of the code. By induction on the remaining instructions, whenever \lean{walk} accepts, the run reaches the end of the word; an outer induction over the words reaches the accepting exit.
+
+\subsection{Refusal}\label{sec:refuse}
+The accepting direction alone would give partial information: it says nothing about files the specification refuses, and so nothing about termination on them. Most of the proof is the other direction.
+
+The binary has a failing forward jump at every check: in the parser, at each truncation test, at the opcode test and at the trailing-bytes test; in the checker, at the 26 tests of the annotation validation, the entry of the walk, the fall-through tail and the handlers. For each of them a \emph{bounded refusal} lemma states that if the corresponding clause of the specification fails, the run from the invariant exits with status~1 within an explicit number of steps. These compose into
+
+\begin{lemma}[\lean{walk_refuseB}]\label{lem:refuse}
+If \lean{walk} rejects the remaining code of a word with $n$ instructions and $m$ annotations from the current height, the run from the walk invariant exits with status~1 within $(n+1)\,(200+60\,(m+1))$ steps.
+\end{lemma}
+
+The parser needs more than its triples: it needs a bridge to the reference decoder in both directions. If the decoder returns a program, the bytes of the file are the encoding of that program and the parser's run fills the table accordingly. If the decoder returns nothing, the parser reaches one of its failing jumps. The second statement is proved by a classification of the run of the parser on an arbitrary byte list, following the structure of the decoder (header, data segments, each word, each instruction, each annotation). This bridge and the refusal lemmas of the parser are the largest part of the development.
+
+\subsection{Loader and oracle}
+The loader is proved against the kernel model for every oracle: one lemma for a single read with an arbitrary transfer count, one for the growth of the region, and an induction over the bytes that remain to be read. In the model every read of a non-empty remainder transfers at least one byte, and the capacity doubles at each growth; this bounds the number of iterations. A refusal at either memory site leads to the exit with status~2, which gives Theorem~\ref{thm:nomem}; the same holds at the two mappings of the parser.
+
+$\mathit{OracleAdmits}$ quantifies over all reachable states, and the proof must show that it is used only where it is needed. A reduction lemma shows that every state reachable from the entry of the checker phase is not at a memory call; from there the hypothesis holds vacuously.
+
+\subsection{The bound}
+The cost of the loader and parser on a file $f$ is at most $2000+2000\,|f|$ steps. The cost of checking a word with $n$ instructions and $m$ annotations is at most
+\[7+(m+1)\bigl(60+20(m+1)\bigr)+\bigl(30+20(m+1)\bigr)+(n+1)\bigl(200+60(m+1)\bigr)+3,\]
+quadratic in the size of the word because each annotation lookup scans the annotations of the word. The sum over the words, plus ten steps, bounds the checker. The encoded length of a program bounds $n$ and $m$ for each of its words, and a final arithmetic lemma fits the sum under $B(f)$. The bound $B$ is therefore proved and not tight: it is a cubic envelope of a quadratic cost, with constants chosen for convenience.
+
+\subsection{Composition}
+The accepting direction gives: if $\Acc(f)$, the run exits~0 within $B(f)$. The refusing direction gives: if not $\Acc(f)$, it exits~1 within $B(f)$. Both hold under the oracle hypotheses. Each equivalence of Theorem~\ref{thm:main} then follows from the two directions and the fact that a run has at most one exit status; the third clause is a case distinction on $\Acc(f)$.
+
+\subsection{Size}
+Table~\ref{tab:size} gives the size of the development. The proportions reflect the remark of Section~\ref{sec:refuse}: the largest file, which holds the oracle reduction and the refusing direction of the parser together with the bounded form of the accepting run, is more than twice the size of the handler triples and the composition of the walk taken together.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Part & Lines & Theorems\\
+\midrule
+Memory and kernel model & 466 & \\
+Instruction semantics (including a fault layer not used here) & 710 & \\
+Decoder & 329 & \\
+Bytecode format (143) and reference checker (103) & 246 & \\
+Single-pass checker and its equivalence & 525 & \\
+\midrule
+Handler triples and frames & 22{,}704 & \\
+Composition of the walk (accepting direction) & 6{,}862 & \\
+\midrule
+Image: bytes, listing, header fields, decoding facts & 329 & 38\\
+Definitions: initial state, oracle & 592 & 20\\
+Loader & 5{,}795 & 91\\
+Parser and bridge to the decoder & 12{,}367 & 131\\
+Oracle reduction; refusal of the parser; bounded accepting run & 68{,}442 & 358\\
+Refusal of the annotation validation & 1{,}618 & 19\\
+Refusal of the walk and handlers & 2{,}339 & 26\\
+Composition and bound & 1{,}485 & 13\\
+Final statements & 142 & 4\\
+\midrule
+The nine files of the last group & 93{,}109 & 700\\
+\bottomrule
+\end{tabular}
+\caption{Size of the development at the commit of Section~\ref{sec:check}. ``Theorems'' counts top-level \texttt{theorem} declarations.}\label{tab:size}
+\end{table}
+
+\section{Checking the proof}\label{sec:check}
+
+\paragraph{Kernel and axioms}
+The development is checked by Lean~4.33.0. For each of the three theorems the command that lists the axioms a declaration depends on reports exactly \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}, the three standard axioms of Lean's library. In particular none depends on \texttt{sorryAx}, which marks an admitted proof, or on \texttt{Lean.ofReduceBool}, which marks a fact established by running compiled code. The nine files contain no \texttt{sorry} and no top-level \texttt{axiom} declaration.
+
+\paragraph{Negative controls}
+The script that builds the targets and prints the axiom report is itself tested: on prepared inputs it must reject a report that contains \texttt{sorryAx}, one that contains \texttt{Lean.ofReduceBool}, one that contains an additional axiom, and one from which a theorem is missing. A gate that cannot fail is not evidence.
+
+\paragraph{Predictions}
+The statements of the three theorems were fixed and registered as build targets before they were proved. The run reported here carried its expected outcome in the header of the job file before submission: return code, the exact axiom lists, the absence of \texttt{sorry} and \texttt{axiom}, wall time and peak memory. All held. A side prediction about peak memory with fewer cores did not, and is recorded as such.
+
+\paragraph{The run}
+Repository commit \sha{5c0675427da8192030e59b9a07996ffda2eb87a9} (5 December 2026). Thirty-two cores; the proof step took 37.7 minutes with a peak resident memory of 45.2~GiB; ten targets were built with no error. The listing has SHA-256 \sha{078f3de1e5360cb50da29f817248eb4bee3b9c360a38fd741d392d8d8a825490}. The proof was first completed on 21 November 2026. The nine files are unchanged between the commit above and commit \sha{c84d41d0d94e461678763da8fcf473b3fb9f1565} (10 December 2026).
+
+\section{What remains trusted}\label{sec:tcb}
+
+Table~\ref{tab:tcb} lists what a reader must accept in order to conclude, from the proof, something about the binary on a real machine.
+
+\begin{table}[t]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright}p{3.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+Trusted & Why, and what supports it\\
+\midrule
+The Lean kernel and the three axioms & Standard. The proof uses no compiled evaluation.\\
+The reading of the theorem statements & The definitions of Section~\ref{sec:thm}, about 600 lines with the initial state.\\
+The instruction model and the decoder & 26 forms. Tested against the processor: random instances of every form are executed on the CPU and in the model, and must agree on the instruction pointer, all registers, the four flags and the memory near the stack pointer; a position the model leaves undefined is not compared; an instance the decoder refuses fails the test. A separate fuzzing test targets the decoder.\\
+The kernel model and the initial stack & Tested against Linux: random sequences of the modelled system calls are executed in child processes and in the model, with the well-formedness of memory checked at every step, and the initial stack of the model is compared with the stack of real statically linked processes.\\
+That the bytes proved are the bytes run & One kernel-checked theorem ties the data to the listing (Section~\ref{sec:bytes}); the regeneration check and the published hash tie the listing to the file.\\
+The reference checker as specification & By definition. Its meaning is supported by the soundness theorem of Section~\ref{sec:spec}.\\
+\bottomrule
+\end{tabularx}
+\caption{The trusted base after the proof.}\label{tab:tcb}
+\end{table}
+
+Two differences from the usual situation are worth stating. First, no assembler, linker or compiler is trusted, because none was used; the cost is that the model must be trusted to say what the processor does with these bytes, and for that the evidence is testing, not proof. Second, the instruction model is partial on purpose. An encoding or a situation outside the model makes the machine stuck, and Theorem~\ref{thm:main} proves that the run is never stuck. The theorem therefore includes the statement that the program stays inside the modelled subset on every input: it never executes an instruction form the model does not describe, never reads an undefined flag, never accesses unmapped memory and never writes to its own code.
+
+In addition to these tests of the models, the binary itself is tested against the specification: on hand-made files, on their truncations and single-byte corruptions, on generated programs and on corruptions of those, its exit status in the model must equal the verdict of the reference implementation. After the proof this test is redundant for the model; it remains useful as a test of the build scripts.
+
+\section{Related work}\label{sec:related}
+
+\paragraph{Metamath Zero}
+The closest design is Metamath Zero~\cite{mm0,mm0thesis}: a proof verifier small enough to be the root of trust of a formal system, delivered as an x86-64 ELF executable and specified against a model of the instruction set, the ELF format and the Linux system calls it uses. Its route to the binary is a proof-producing compiler for a purpose-built language, which is to emit the verifier together with a proof that the machine code implements the specification. In the thesis the bootstrap theorem of the verifier is described as not yet complete. The goal is larger than ours, a verifier for a logic instead of a type checker for a bytecode. The differences in what is established are that our proof is complete, that its object is hand-written bytes with no compiler in the trusted base, and that the theorem includes termination with an explicit bound and specifies the refusing exit.
+
+\paragraph{Verified machine code}
+Myreen and Gordon~\cite{myreengordon} verified Lisp interpreters in ARM, x86 and PowerPC machine code that parse, evaluate and print, using decompilation into logic. Jitawa~\cite{jitawa} is a Lisp runtime of several thousand lines of x86-64 machine code verified in HOL4, including its parser and printer; most of its code was produced by proof-producing synthesis from verified fragments, its top-level theorem is conditional on termination of the evaluation and permits an error exit on resource limits, and its input and output go through C library routines whose behaviour is assumed. Goel et al.~\cite{goel} verified x86 machine-code programs that make system calls, for a compiler-produced word-count program. Translation validation~\cite{sewell} proves that a compiled binary of the seL4 kernel refines its C source. Kennedy et al.~\cite{kennedy} assemble x86 code inside Coq and reason about it with a separation logic. Compared with these, our object is much smaller, is not the output of any tool, and is proved totally correct on arbitrary input including its system calls.
+
+\paragraph{Verified compilers and their bootstrap}
+CompCert~\cite{leroy} and CakeML~\cite{cakeml,cakemlbackend} prove compilers correct; CakeML applies its verified compiler to itself inside the logic and so obtains a verified binary of the compiler. Korban, Myreen and Pit-Claudel~\cite{korban} bootstrap a verified compiler for an imperative language in Rocq and HOL4. These results concern code produced by a verified route. They do not start from a hand-written seed, and a chain that starts from one needs both kinds of result: a proof about the seed, and verified or checked construction above it.
+
+\paragraph{Instruction-set models}
+Complete formal semantics of the user-level x86-64 instruction set exists~\cite{dasgupta}, as do authoritative models of other architectures~\cite{sail}. Our model is far smaller and is not derived from them. A small model is easy to read and to test form by form; its limitation is that agreement with the processor is tested, not inherited from a vendor specification. Replacing it by a restriction of an established model, with a proof that the restriction is faithful on the forms used, would reduce the trusted base.
+
+\paragraph{Auditing seeds}
+Bootstrappable builds keep seeds small so that people can read them~\cite{guixfsb}. Other approaches attest to a particular execution of a seed, for instance by a zero-knowledge proof of one run~\cite{hex0rs}, or report a manual audit of the bytes~\cite{helsing}. These give evidence about particular bytes or particular runs; a theorem quantifies over all inputs.
+
+\section{Limitations and further work}\label{sec:limits}
+
+\begin{itemize}
+\item \emph{The models are hypotheses.} The system-call model is not proved against the kernel, and agreement of the instruction model with processors rests on differential testing.
+\item \emph{Exit status only.} The outcome of a run carries the status and nothing else. The theorems say nothing about bytes written to standard output or standard error; the listing shows that the program writes none, but that is not part of a theorem.
+\item \emph{The file is present.} The theorems cover runs in which the file at the given path has contents $f$. The behaviour when the file cannot be opened is specified in the listing (status~1) and is not covered by these statements.
+\item \emph{A kernel that misplaces memory is outside the model.} $\mathit{OracleAdmits}$ excludes it.
+\item \emph{The bound is not tight.}
+\item \emph{One link.} The next stages of the chain, the interpreter that runs accepted programs and the assembler written in the bytecode, are specified and tested; all-input theorems of this kind for them are not proved here.
+\item \emph{Size of the proof.} Ninety-three thousand lines for 2{,}447 bytes is a poor ratio. Much of it is the explicit bookkeeping of symbolic execution, which a verification-condition generator for this model with a proved soundness theorem would remove. The refusing direction of a parser would remain the larger half: it is a case analysis over every way an input can be wrong.
+\end{itemize}
+
+Three extensions follow directly. The first is a statement about output, by adding the written bytes to the exit outcome. The second is the theorem for the next stage, where the same architecture applies and the dispatch is an indirect jump through a table, which the model already includes. The third is the open-failure case, which needs only an additional clause in the initial state.
+
+\section{Conclusion}
+
+A program that must be trusted as bytes can be given a theorem about its bytes. For a 2{,}447-byte hand-written checker, the theorem says that on every input the program stops within a stated number of steps with the verdict of a reference checker, for every legal behaviour of the kernel, and that it never leaves the fragment of the machine that the model describes. What is left to trust is stated and is small: a kernel, three axioms, a model of 26 instruction forms and eight system calls, and a definition of what should be accepted. The largest part of the work was the refusing direction: showing that every malformed input reaches a failing branch in bounded time.
+
+\section*{CRediT authorship contribution statement}
+\textbf{Demetrios Chiuratto Agourakis:} Conceptualization, Methodology, Software, Validation, Formal analysis, Investigation, Writing -- original draft, Writing -- review \& editing.
+
+\section*{Declaration of competing interest}
+The author declares no competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.
+
+\section*{Data availability}
+The listing, the Lean development, the scripts that build the proof and print the axiom report, and the differential tests are public in the repository \url{https://github.com/Sounio-lang/sounio} (Apache-2.0), at the commits given in Section~\ref{sec:check}. The proof entry point is \path{bootstrap/model/sporos_stage1_proofs.sh}. An earlier dated note with the job file, the build log and the axiom report is archived at \url{https://doi.org/10.5281/zenodo.25087234}.
+
+\section*{Funding}
+This research did not receive any specific grant from funding agencies in the public, commercial, or not-for-profit sectors. Computing time was provided by the author's own cluster.
+
+\section*{Declaration of generative AI and AI-assisted technologies in the manuscript preparation process}
+During the preparation of this work the author used Claude (Anthropic) and OpenAI Codex, under his direction, to draft the annotated byte listing and the Lean proof scripts, to prepare computing jobs, to search the literature and to draft this manuscript. Every proof is checked by the Lean kernel, not by an AI tool. The author designed the bootstrap chain, fixed the statements of the theorems before they were proved, reviewed and edited the content, checked the reported numbers against the run records, and takes full responsibility for the content of the published article.
+
+\begin{thebibliography}{99}
+
+\bibitem{thompson} K. Thompson, Reflections on trusting trust, Commun. ACM 27 (8) (1984) 761--763. \url{https://doi.org/10.1145/358198.358210}
+
+\bibitem{wheeler} D. A. Wheeler, Countering trusting trust through diverse double-compiling, in: Proc. 21st Annual Computer Security Applications Conference (ACSAC), IEEE, 2005.
+
+\bibitem{guixfsb} J. Nieuwenhuizen, L. Court\`es, The full-source bootstrap: building from source all the way down, GNU Guix blog, 2023. \url{https://guix.gnu.org/en/blog/2023/the-full-source-bootstrap-building-from-source-all-the-way-down/}
+
+\bibitem{leroy} X. Leroy, Formal verification of a realistic compiler, Commun. ACM 52 (7) (2009) 107--115. \url{https://doi.org/10.1145/1538788.1538814}
+
+\bibitem{cakeml} R. Kumar, M. O. Myreen, M. Norrish, S. Owens, CakeML: a verified implementation of ML, in: Proc. 41st ACM SIGPLAN-SIGACT Symposium on Principles of Programming Languages (POPL), ACM, 2014, pp. 179--191. \url{https://doi.org/10.1145/2535838.2535841}
+
+\bibitem{cakemlbackend} Y. K. Tan, M. O. Myreen, R. Kumar, A. Fox, S. Owens, M. Norrish, The verified CakeML compiler backend, J. Funct. Program. 29 (2019) e2. \url{https://doi.org/10.1017/S0956796818000229}
+
+\bibitem{lean4} L. de Moura, S. Ullrich, The Lean 4 theorem prover and programming language, in: Automated Deduction -- CADE 28, LNCS 12699, Springer, 2021, pp. 625--635. \url{https://doi.org/10.1007/978-3-030-79876-5_37}
+
+\bibitem{note} D. Chiuratto Agourakis, A hand-written x86-64 bootstrap checker, proved in Lean~4 to terminate and to decide correctly on every input, dated research note, Zenodo, 2026. \url{https://doi.org/10.5281/zenodo.25087234}
+
+\bibitem{hoare} C. A. R. Hoare, An axiomatic basis for computer programming, Commun. ACM 12 (10) (1969) 576--580. \url{https://doi.org/10.1145/363235.363259}
+
+\bibitem{mm0} M. Carneiro, Metamath Zero: designing a theorem prover prover, in: Intelligent Computer Mathematics (CICM), LNCS 12236, Springer, 2020, pp. 71--88.
+
+\bibitem{mm0thesis} M. Carneiro, Metamath Zero: from logic, to proof assistant, to verified compiler, PhD thesis, Carnegie Mellon University, 2022.
+
+\bibitem{myreengordon} M. O. Myreen, M. J. C. Gordon, Verified LISP implementations on ARM, x86 and PowerPC, in: Theorem Proving in Higher Order Logics (TPHOLs), LNCS 5674, Springer, 2009, pp. 359--374.
+
+\bibitem{jitawa} M. O. Myreen, J. Davis, A verified runtime for a verified theorem prover, in: Interactive Theorem Proving (ITP), LNCS 6898, Springer, 2011, pp. 265--280.
+
+\bibitem{goel} S. Goel, W. A. Hunt Jr., M. Kaufmann, S. Ghosh, Simulation and formal verification of x86 machine-code programs that make system calls, in: Formal Methods in Computer-Aided Design (FMCAD), IEEE, 2014.
+
+\bibitem{sewell} T. Sewell, M. O. Myreen, G. Klein, Translation validation for a verified OS kernel, in: Proc. 34th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI), ACM, 2013, pp. 471--482. \url{https://doi.org/10.1145/2491956.2462183}
+
+\bibitem{kennedy} A. Kennedy, N. Benton, J. B. Jensen, P.-E. Dagand, Coq: the world's best macro assembler?, in: Proc. 15th Symposium on Principles and Practice of Declarative Programming (PPDP), ACM, 2013, pp. 13--24. \url{https://doi.org/10.1145/2505879.2505897}
+
+\bibitem{korban} K. F. Korban, M. O. Myreen, C. Pit-Claudel, Bootstrapping a verified compiler for an imperative language in Rocq and HOL4, in: Certified Programs and Proofs (CPP), 2027, to appear.
+
+\bibitem{dasgupta} S. Dasgupta, D. Park, T. Kasampalis, V. S. Adve, G. Ro\c{s}u, A complete formal semantics of x86-64 user-level instruction set architecture, in: Proc. 40th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI), ACM, 2019, pp. 1133--1148. \url{https://doi.org/10.1145/3314221.3314601}
+
+\bibitem{sail} A. Armstrong, T. Bauereiss, B. Campbell, A. Reid, K. E. Gray, R. M. Norton, et al., ISA semantics for ARMv8-A, RISC-V, and CHERI-MIPS, Proc. ACM Program. Lang. 3 (POPL) (2019) 71:1--71:31. \url{https://doi.org/10.1145/3290384}
+
+\bibitem{hex0rs} W. J. Koh, hex0-rs, software repository. \url{https://github.com/weijiekoh/hex0-rs}
+
+\bibitem{helsing} Helsing, Trusting trust: building Nix from a manually verified seed, 2026. \url{https://blog.helsing.ai/posts/trusting-trust-bootstrapping-nix-from-source/}
+
+\end{thebibliography}
+
+\end{document}
