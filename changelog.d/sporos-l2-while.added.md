@@ -1,0 +1,1 @@
+Bootstrap contributors can now use while loops in L2 functions to update mutable i64 locals. L2 re-evaluates the signed comparison before each iteration and supports nested loops. The compiler checks assignments in every loop body, including bodies skipped at runtime.

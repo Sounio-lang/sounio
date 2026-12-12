@@ -14,6 +14,7 @@
 (text kw-var "var")
 (text kw-if "if")
 (text kw-else "else")
+(text kw-while "while")
 (text overflow-prefix "sounio: integer overflow (i64 ")
 (data lookahead i64 1)
 (data line-break i64 1)
@@ -93,9 +94,11 @@
 (word var-name () 1 (streq name-buffer (ld64 name-length) kw-var))
 (word if-name () 1 (streq name-buffer (ld64 name-length) kw-if))
 (word else-name () 1 (streq name-buffer (ld64 name-length) kw-else))
+(word while-name () 1 (streq name-buffer (ld64 name-length) kw-while))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
-(word reserved-name () 1 (bor (bor (let-name) (var-name)) (bor (if-name) (else-name))))
+(word reserved-name () 1
+  (bor (bor (let-name) (var-name)) (bor (while-name) (bor (if-name) (else-name)))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -260,20 +263,23 @@
   (expression depth)
   (token-byte 125))
 
-(word conditional (depth) 0
-  (local opcode false-offset end-offset)
-  (if (leu 256 depth) (exit 1))
-  (set depth (add depth 1))
+(word condition-branch (depth) 1
+  (local opcode)
   (expression depth)
   (set opcode (false-comparison))
   (expression depth)
 
-  ; Pop rhs and lhs, compare them, and branch to else when false.
+  ; Pop rhs and lhs, compare them, and branch when false.
   (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
   (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
   (code-byte 0x0f) (code-byte opcode)
-  (set false-offset (reserve-displacement))
+  (reserve-displacement))
 
+(word conditional (depth) 0
+  (local false-offset end-offset)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (set false-offset (condition-branch depth))
   (block-expression depth)
   (code-byte 0xe9)                                   ; jmp after else
   (set end-offset (reserve-displacement))
@@ -351,7 +357,7 @@
 (word end-statement () 0
   (if (eq (ld64 lookahead) 59)
     (advance)
-    (if (eq (ld64 line-break) 0) (exit 1))))
+    (if (band (eq (ld64 line-break) 0) (ne (ld64 lookahead) 125)) (exit 1))))
 
 (word read-binding (writable) 0
   (local slot length)
@@ -376,28 +382,50 @@
   (st8 writable (add local-writable slot))
   (st64 (add slot 1) local-count))
 
-(word read-assignment () 0
+(word read-assignment (depth) 0
   (local slot)
   (set slot (find-local))
   (if (eq slot -1) (exit 1))
   (if (eq (ld8 (add local-writable slot)) 0) (exit 1))
-  (advance)
-  (expression 0)
+  (token-byte 61)
+  (expression depth)
   (end-statement)
   (emit-local-store slot))
+
+(word read-loop (depth) 0
+  (local start false-offset)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (set start (ld64 code-length))
+  (set false-offset (condition-branch depth))
+  (token-byte 123)
+  (skip-space)
+  (while (ne (ld64 lookahead) 125)
+    (read-name)
+    (if (while-name) (read-loop depth) (read-assignment depth))
+    (skip-space))
+  (advance)
+  ; Jump back to the condition. The false branch skips the back edge.
+  (code-byte 0xe9)
+  (code-dword (sub start (add (ld64 code-length) 4)))
+  (resolve-branch false-offset)
+  (skip-space)
+  (if (eq (ld64 lookahead) 59) (advance)))
 
 (word read-statements () 0
   (local writable)
   (skip-space)
   (while (name-start (ld64 lookahead))
     (read-name)
-    (set writable (var-name))
-    (if (bor (let-name) writable)
-      (read-binding writable)
-      (do (skip-space)
-          (if (eq (ld64 lookahead) 61)
-            (read-assignment)
-            (do (st64 1 pending-name) (ret)))))
+    (if (while-name)
+      (read-loop 0)
+      (do (set writable (var-name))
+          (if (bor (let-name) writable)
+            (read-binding writable)
+            (do (skip-space)
+                (if (eq (ld64 lookahead) 61)
+                  (read-assignment 0)
+                  (do (st64 1 pending-name) (ret)))))))
     (skip-space)))
 
 (word read-function-name () 0

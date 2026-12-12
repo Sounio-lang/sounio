@@ -38,15 +38,20 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 
 L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
 `fn main() -> i64 { ... }` and EOF. A helper takes zero to six comma-separated
-`name: i64` parameters. Each function body contains declarations and
-assignments followed by a result expression. A declaration uses `let` for an
+`name: i64` parameters. A function body may contain declarations, assignments
+and `while` statements before its required result expression. A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
-`name = expression` and targets a visible `var`. Statements end with a
-semicolon or line break after the expression. Tokens may be separated by
-ASCII space, tab, CR or LF. The expression grammar is:
+`name = expression` and targets a visible `var`. Declarations and assignments
+end with a semicolon or line break. An assignment can also end immediately
+before the closing brace of a loop. A `while` body may be empty or contain
+assignments and nested loops. The closing brace ends the loop statement and
+can be followed by a semicolon. Tokens may be separated by ASCII space, tab,
+CR or LF. The loop and expression grammar is:
 
 ```text
+loop        = "while" expression comparison expression
+              "{" (assignment | loop)* "}" [";"]
 expression = product (("+" | "-") product)*
 product    = primary ("*" primary)*
 primary     = decimal | identifier | call | "(" expression ")" | conditional
@@ -70,13 +75,16 @@ right and passed as full-width i64 values on the stack. The compiler supports
 associative and execute with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow. Syntax errors
-and capacity limits exit 1 during compilation with empty stdout. Both arms of a conditional are checked during compilation. The native ELF
-compares signed operands and runs only the selected arm. L2 supports a
-combined depth of 256 for nested parentheses, conditionals, and argument
-expressions, and a 64 KiB expression code buffer.
+and capacity limits exit 1 during compilation with empty stdout. Both arms of
+a conditional and every loop body are checked during compilation. The native
+ELF compares signed operands, runs only the selected conditional arm and
+re-evaluates each loop condition before every iteration. L2 supports a
+combined depth of 256 for nested parentheses, conditionals, loops, and argument
+expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
-`00` through `99` and the expression, binding, conditional, and function corpora.
+`00` through `99` and the expression, binding, conditional, function, parameter,
+and mutable-local corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed

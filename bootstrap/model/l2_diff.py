@@ -21,6 +21,7 @@ LOCALS_CORPUS_SHA256 = "d506592c364826f92ecffd06f0ec7b4b989872c0d24eeb3cbf5f7a13
 IF_CORPUS_SHA256 = "10fe51bc5b455a1dbd0e85a9e7178b4beccb962f3ada52af0b0bb41a3fe95064"
 FUNCTION_CORPUS_SHA256 = "cd364bcc5e4aea5a5305c7e4041e17b1f45c70fe7dc14cda4542774a63b7c236"
 PARAMETER_CORPUS_SHA256 = "d5a2895e82d7059d6522104fea3109cbe393eefa40270cc47796ccf05c439593"
+MUTABLE_CORPUS_SHA256 = "846bfcc2086718eb28a8534eb25d04e1b001a753a77a8f1cdf81749f996fa852"
 MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
@@ -66,6 +67,16 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
     function_offsets = {}
     false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
 
+    def jump_if_false(relation):
+        code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
+        code.append(false_jump[relation])
+        offset = len(code)
+        code.extend(bytes(4))
+        return offset
+
+    def patch_forward_jump(offset):
+        struct.pack_into("<i", code, offset, len(code) - offset - 4)
+
     def emit(items):
         for token in items:
             if isinstance(token, int):
@@ -88,20 +99,26 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
                     if arity and arity[0]:
                         code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
                     code.append(0x50)
-                else:
-                    assert kind == "if"
+                elif kind == "if":
                     relation, then, otherwise = args
-                    code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
-                    code.append(false_jump[relation])
-                    false_offset = len(code)
-                    code.extend(bytes(4))
+                    false_offset = jump_if_false(relation)
                     emit(then)
                     code.append(0xe9)
                     end_offset = len(code)
                     code.extend(bytes(4))
-                    struct.pack_into("<i", code, false_offset, len(code) - false_offset - 4)
+                    patch_forward_jump(false_offset)
                     emit(otherwise)
-                    struct.pack_into("<i", code, end_offset, len(code) - end_offset - 4)
+                    patch_forward_jump(end_offset)
+                else:
+                    assert kind == "while"
+                    condition, relation, body = args
+                    start = len(code)
+                    emit(condition)
+                    false_offset = jump_if_false(relation)
+                    emit(body)
+                    code.append(0xe9)
+                    code.extend(struct.pack("<i", start - (len(code) + 4)))
+                    patch_forward_jump(false_offset)
             else:
                 code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
@@ -520,7 +537,75 @@ def check_mutable_locals(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
-    return len(fixtures), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == MUTABLE_CORPUS_SHA256, "the published mutable locals corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
+def check_loops(vm, compiler, souc, work):
+    x, y, z = ("load", 0), ("load", 1), ("load", 2)
+    store_x, store_y, store_z = ("store", 0), ("store", 1), ("store", 2)
+    big = 9223372036854775807
+    fixtures = (
+        ("while-count", "var x = 0; while x < 6 { x = x + 1; } x * 7",
+         (0, ("while", (x, 6), "<", (x, 1, "+", store_x)), x, 7, "*"), True),
+        ("while-zero-trip", f"var x = 42; while 1 > 2 {{ x = {big} + 1; }} x",
+         (42, ("while", (1, 2), ">", (big, 1, "+", store_x)), x), True),
+        ("while-nested",
+         "var i = 0; var j = 0; var s = 0; while i < 6 { "
+         "j = 0; while j < 7 { s = s + 1; j = j + 1; } i = i + 1; } s",
+         (0, 0, 0, ("while", (x, 6), "<", (
+             0, store_y, ("while", (y, 7), "<", (z, 1, "+", store_z, y, 1, "+", store_y)),
+             x, 1, "+", store_x,
+         )), z), True),
+        ("while-signed", "var x = 3; while x > 0 - 3 { x = x - 1 } x + 45",
+         (3, ("while", (x, 0, 3, "-"), ">", (x, 1, "-", store_x)), x, 45, "+"), True),
+        ("while-empty", "while 1 > 2 { }; 42", (("while", (1, 2), ">", ()), 42), False),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, local_frame in fixtures:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=local_frame)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, 42))
+
+    source = (b"fn f(n: i64) -> i64 { var x = n; while x != 42 { x = x + 7; } x } "
+              b"fn main() -> i64 { f(7) }")
+    helper = (("parameter", 1, 0), ("while", (x, 42), "!=", (x, 7, "+", store_x)), x)
+    expected = expected_expression_elf((7, ("call", "f", 1)), functions=(("f", helper),))
+    digest.update(check_native_case(vm, compiler, souc, work, "while-helper", source, expected, 42))
+
+    source = f"fn main() -> i64 {{ var x = {big}; while x > 0 {{ x = x + 1; }} x }}".encode("ascii")
+    expected = expected_expression_elf((big, ("while", (x, 0), ">", (x, 1, "+", store_x)), x),
+                                       local_frame=True)
+    check_native_case(vm, compiler, souc, work, "while-overflow", source, expected, 1,
+                      overflow_message("+"))
+
+    def nested_source(depth):
+        return b"fn main() -> i64 { " + b"while 1 > 2 { " * depth + b"} " * depth + b"42 }"
+
+    nested_body = ()
+    for _ in range(MAX_PAREN_DEPTH):
+        nested_body = (("while", (1, 2), ">", nested_body),)
+    expected = expected_expression_elf(nested_body + (42,))
+    require(run(vm, nested_source(MAX_PAREN_DEPTH), compiler, MEMORY) == (0, expected),
+            "maximum while nesting should emit an exact ELF")
+
+    refused = (
+        ("while-assign-let", b"fn main() -> i64 { let x = 1; while 1 > 2 { x = 42; } x }", True),
+        ("while-assign-unknown", b"fn main() -> i64 { var x = 1; while 1 > 2 { y = 42; } x }", True),
+        ("while-no-comparison", b"fn main() -> i64 { while 1 { } 42 }", False),
+        ("while-declaration", b"fn main() -> i64 { while 1 > 2 { var x = 0; } 42 }", False),
+        ("while-expression-statement", b"fn main() -> i64 { while 1 > 2 { 5 } 42 }", False),
+        ("while-missing-brace", b"fn main() -> i64 { while 1 > 2 {", False),
+        ("while-missing-tail", b"fn main() -> i64 { while 1 > 2 { } }", False),
+        ("while-depth-limit", nested_source(MAX_PAREN_DEPTH + 1), False),
+    )
+    for name, source, check_seed in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
+    return len(fixtures) + 1, len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -616,6 +701,7 @@ def main():
         fn_accepted, fn_refused, fn_digest = check_functions(vm, compiler, souc, work)
         arg_accepted, arg_refused, arg_digest = check_parameters(vm, compiler, souc, work)
         var_accepted, var_refused, var_digest = check_mutable_locals(vm, compiler, souc, work)
+        loop_accepted, loop_refused, loop_digest = check_loops(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -634,7 +720,10 @@ def main():
               f"parameter_acceptances={arg_accepted} parameter_refusals={arg_refused} "
               f"parameter_overflow_checks=1 parameter_corpus_sha256={arg_digest} "
               f"mutable_acceptances={var_accepted} mutable_refusals={var_refused} "
-              f"mutable_overflow_checks=1 mutable_corpus_sha256={var_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+              f"mutable_overflow_checks=1 mutable_corpus_sha256={var_digest} "
+              f"loop_acceptances={loop_accepted} loop_refusals={loop_refused} "
+              f"loop_overflow_checks=1 loop_boundary_acceptances=1 loop_corpus_sha256={loop_digest} "
+              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
 if __name__ == "__main__":
