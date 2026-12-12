@@ -59,8 +59,9 @@ annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
 and `return`. A conditional command `if condition { ... }` executes its
-block when the signed comparison is true and has a single arm without an
-expression result. Blocks allow the same commands as the loop body.
+block when the signed comparison is true. An optional braced `else` block
+executes when the comparison is false. The command has no expression result.
+Both blocks allow the same commands as the loop body.
 `break` exits the innermost enclosing loop and `continue` returns to its
 condition, including when either appears inside a conditional block.
 Declarations, assignments,
@@ -73,7 +74,8 @@ by ASCII space, tab, CR or LF. The loop and expression grammar is:
 ```text
 loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
 loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
-loop_if     = "if" expression comparison expression "{" loop_item* "}" [";"]
+loop_if     = "if" expression comparison expression "{" loop_item* "}"
+              ["else" "{" loop_item* "}"] [";"]
 return_stmt = "return" expression
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
@@ -117,7 +119,8 @@ expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-mutable-local, loop, negation, division/remainder, loop-control, and return corpora.
+mutable-local, loop, negation, division/remainder, loop-control, return, and
+single-arm loop conditional corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

@@ -493,21 +493,42 @@
 (forward read-loop (depth) 0)
 (forward read-loop-block (depth start breaks) 1)
 
+(word block-terminator () 0
+  (skip-space)
+  (if (eq (ld64 lookahead) 59) (advance)))
+
+(word scan-loop-else () 1
+  (skip-space)
+  (if (eq (ld64 lookahead) 59) (do (advance) (ret 0)))
+  (if (eq (name-start (ld64 lookahead)) 0) (ret 0))
+  (read-name)
+  (if (else-name) (ret 1))
+  ; The next command's initial name is already in name-buffer.
+  (st64 1 pending-name)
+  0)
+
 (word read-loop-if (depth start breaks) 1
-  (local false-offset)
+  (local false-offset end-offset)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
   (set false-offset (condition-branch depth))
   ; A conditional block shares its enclosing loop's control-flow targets.
   (set breaks (read-loop-block depth start breaks))
-  (resolve-branch false-offset)
+  (if (scan-loop-else)
+    (do (code-byte 0xe9)
+        (set end-offset (reserve-displacement))
+        (resolve-branch false-offset)
+        (set breaks (read-loop-block depth start breaks))
+        (resolve-branch end-offset)
+        (block-terminator))
+    (resolve-branch false-offset))
   breaks)
 
 (word read-loop-block (depth start breaks) 1
   (token-byte 123)
   (skip-space)
-  (while (ne (ld64 lookahead) 125)
-    (read-name)
+  (while (bor (ld64 pending-name) (ne (ld64 lookahead) 125))
+    (if (ld64 pending-name) (st64 0 pending-name) (read-name))
     (if (while-name)
       (read-loop depth)
       (if (if-name)
@@ -524,8 +545,6 @@
             (read-assignment depth)))))
     (skip-space))
   (advance)
-  (skip-space)
-  (if (eq (ld64 lookahead) 59) (advance))
   breaks)
 
 (word read-loop (depth) 0
@@ -538,7 +557,8 @@
   ; Both a false condition and break exit after the back edge.
   (jump-to start)
   (resolve-branch false-offset)
-  (patch-branch-chain breaks (ld64 code-length)))
+  (patch-branch-chain breaks (ld64 code-length))
+  (block-terminator))
 
 (word read-statements () 1
   (local writable has-return)
