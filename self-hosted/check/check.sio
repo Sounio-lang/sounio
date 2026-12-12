@@ -9,7 +9,7 @@ use io::env::{read_env}
 use ssm::natr_sedenion::{sedenion_basis_associator, sedenion_probe_leakage_residual, natr_signed_masks_valid, natr_orthogonal_masks_valid}
 use algebra::sedenion_adaptation::{
     sedenion_annihilation_residual, sedenion_signed_masks_valid, sedenion_recurrence_bad_output,
-    sedenion_so4_plan_status, sedenion_so4_macro_ergodic_det_i64,
+    sedenion_so4_plan_status, sedenion_so4_macro_ergodic_det_i64, sedenion_boxkite_cms_status,
 }
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
@@ -18484,6 +18484,56 @@ fn checker_check_sedenion_ergodic_inplace(c: *mut Checker, e: Expr, sig: FnSig) 
         checker_report_error_at_inplace(c, e.span, 349, 0, 0, 0)
     }
 }
+
+// Verify 3-Timescale Box-Kite Continuum Memory SSM schedule:
+//   - E343: literal axis & SL(2,Z) parameter encodings
+//   - E344: channel mix into base readout if any axis falls outside ker((e3+e10) * -)
+//   - E354: overlapping tier axes or non-elliptic SL(2,Z) parameters (k*m not in 1..3)
+fn checker_check_sedenion_boxkite_cms_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    let is_step = name_eq_lit(sig.name, "sedenion_boxkite_cms_step_i64")
+    let is_t2 = name_eq_lit(sig.name, "sedenion_boxkite_cms_inverse_tier2_i64")
+        || name_eq_lit(sig.name, "sedenion_boxkite_cms_step_tier2_only_i64")
+    if !is_step && !is_t2 { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    // Skip dynamic args: 4 for step (h, drive, eta1, eta2), 5 for tier2 ops (h, b0, u1, v1, eta2)
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    if is_t2 {
+        cursor = expr_list_tail(cursor)
+    }
+    var params: [i64; 8] = [0; 8]
+    var i: i64 = 0
+    while i < 8 {
+        match cursor {
+            None => { return }
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+                    return
+                }
+                params[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let st = sedenion_boxkite_cms_status(
+        params[0], params[1], params[2], params[3],
+        params[4], params[5], params[6], params[7],
+    )
+    if st >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, st, 0, 0)
+        return
+    }
+    if st == 0 - 2 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+    if st != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 354, 0, 0, 0)
+    }
+}
 fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c, direct_sig_id) {
         checker_report_private_fn_inplace(c, e.span, direct_sig_id)
@@ -18528,6 +18578,7 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     checker_check_sedenion_adaptation_inplace(c, e, direct_sig)
     checker_check_sedenion_recurrence_inplace(c, e, direct_sig)
     checker_check_sedenion_ergodic_inplace(c, e, direct_sig)
+    checker_check_sedenion_boxkite_cms_inplace(c, e, direct_sig)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
     if refused_unimplemented {
         ns_call_args_pop()
@@ -27561,6 +27612,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 351 { print("drop_uncertainty needs a reason: write drop_uncertainty(x, reason: \"why the sources may be discarded\"), a non-empty string literal") }
     else if code == 352 { print("require_exact refuses a value with a source, Unknown sources, or a discard: the discard leaves a typed trace, not an exact value") }
     else if code == 353 { print("with_method needs a declared method: with_method(x, method: interval) or with_method(x, method: monte_carlo)") }
+    else if code == 354 { print("Box-Kite CMS tiers require disjoint kernel axes and elliptic SL(2,Z) parameters") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
     else if code == 335 { print("a Knightian source declares no identity: knight() needs `identity: quantity` (one unknown shared by name) or `identity: occurrence(author(\"label\"))` (one unknown per observation)") }
