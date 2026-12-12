@@ -1,0 +1,364 @@
+// stdlib/epistemic/temporal_counterfactual.sio
+//
+// Temporal ADR-025 Decision-Flip EVSI & ADR-034 Chong-Mori Shared-Prefix
+// Uncomputation for ADR-037 (SC_rev) Reversible Counterfactual Calculus.
+//
+// Implements:
+//   1. ADR-025 Cantelli decision-flip fragility:
+//        eps_flip = u_s^2 / (u_s^2 + (s - t)^2)
+//      plus Euler variance attribution shares w_i = c_i * Cov(x_i, s) / u_s^2.
+//   2. Temporal ADR-025 Retrospective EVSI (Delta eps_flip):
+//      Evaluates across historical days k = 0..T-1 how remeasuring with a
+//      higher-precision assay (Enzymatic SCr u=0.05 vs Jaffe SCr u=0.20, plus
+//      CYP3A4 pharmacogenetic phenotyping) lowers downstream Day-T flip fragility.
+//   3. ADR-034 Chong-Mori Shared-Prefix Uncomputation (`fisher_chong_mori_combine`):
+//      Combines factual Fisher information I_factual, counterfactual I_cf, and
+//      shared pre-intervention prefix I_prefix(0..k-1) as:
+//        I_joint = I_factual + I_cf - I_prefix
+//      verifying zero double-counting of 0..k-1 evidence.
+
+use math::pure::{abs, max, sqrt}
+
+// ============================================================================
+// 1. ADR-025 CANTELLI DECISION-FLIP FRAGILITY & EULER ATTRIBUTION
+// ============================================================================
+
+/// Standard assay uncertainty presets (ADR-025 §4 & Station R5 clinical model).
+pub fn assay_scr_jaffe_u() -> f64 { 0.20 }
+pub fn assay_scr_enzymatic_u() -> f64 { 0.05 }
+pub fn assay_cyp3a4_untyped_u() -> f64 { 0.30 }
+pub fn assay_cyp3a4_pheno_u() -> f64 { 0.05 }
+
+/// One-sided Cantelli decision-flip fragility bound (ADR-025 §2):
+///   eps_flip = u_s^2 / (u_s^2 + (s - t)^2)
+pub fn adr025_cantelli_flip_bound(score: f64, threshold: f64, u_score: f64) -> f64 {
+    let diff = score - threshold
+    let u2 = u_score * u_score
+    let d2 = diff * diff
+    let denom = u2 + d2
+    if denom <= 0.0 {
+        return if u_score > 0.0 { 1.0 } else { 0.0 }
+    }
+    u2 / denom
+}
+
+pub struct Adr025Attribution2 {
+    pub eps_flip: f64,
+    pub score: f64,
+    pub u_score: f64,
+    pub share_a: f64,
+    pub share_b: f64,
+    pub refused: bool,
+}
+
+/// Evaluates ADR-025 Cantelli flip bound and exact 2-input Euler attribution shares
+/// for a score `s` with partial derivatives `c_a, c_b`, standard uncertainties
+/// `u_a, u_b`, covariance `cov_ab`, threshold `t`, and flip budget `budget`.
+pub fn adr025_evaluate_2input(
+    score: f64,
+    threshold: f64,
+    c_a: f64,
+    u_a: f64,
+    c_b: f64,
+    u_b: f64,
+    cov_ab: f64,
+    budget: f64
+) -> Adr025Attribution2 with Mut, Div, Panic {
+    let var_a = c_a * c_a * u_a * u_a
+    let var_b = c_b * c_b * u_b * u_b
+    let var_s = max(0.0, var_a + var_b + 2.0 * c_a * c_b * cov_ab)
+    let u_s = sqrt(var_s)
+    let eps = adr025_cantelli_flip_bound(score, threshold, u_s)
+    var share_a = 0.0
+    var share_b = 0.0
+    if var_s > 0.0 {
+        let cov_as = c_a * u_a * u_a + c_b * cov_ab
+        let cov_bs = c_b * u_b * u_b + c_a * cov_ab
+        share_a = (c_a * cov_as) / var_s
+        share_b = (c_b * cov_bs) / var_s
+    }
+    Adr025Attribution2 {
+        eps_flip: eps,
+        score: score,
+        u_score: u_s,
+        share_a: share_a,
+        share_b: share_b,
+        refused: eps > budget,
+    }
+}
+
+pub struct Adr025EvalN {
+    pub eps_flip: f64,
+    pub score: f64,
+    pub u_score: f64,
+    pub shares: [f64; 8],
+    pub refused: bool,
+}
+
+/// Evaluates ADR-025 Cantelli flip bound and Euler variance attribution across
+/// up to 8 independent measured inputs.
+pub fn adr025_evaluate_n(
+    score: f64,
+    threshold: f64,
+    n_inputs: i64,
+    sens: &[f64; 8],
+    std_u: &[f64; 8],
+    budget: f64
+) -> Adr025EvalN with Mut, Div, Panic {
+    var var_s = 0.0
+    var k: i64 = 0
+    let n = if n_inputs < 0 { 0 } else if n_inputs > 8 { 8 } else { n_inputs }
+    while k < n {
+        let term = (*sens)[k as usize] * (*std_u)[k as usize]
+        var_s = var_s + term * term
+        k = k + 1
+    }
+    let u_s = sqrt(max(0.0, var_s))
+    let eps = adr025_cantelli_flip_bound(score, threshold, u_s)
+    var shares: [f64; 8] = [0.0; 8]
+    if var_s > 0.0 {
+        k = 0
+        while k < n {
+            let term = (*sens)[k as usize] * (*std_u)[k as usize]
+            shares[k as usize] = (term * term) / var_s
+            k = k + 1
+        }
+    }
+    Adr025EvalN {
+        eps_flip: eps,
+        score: score,
+        u_score: u_s,
+        shares: shares,
+        refused: eps > budget,
+    }
+}
+
+/// ADR-025 worked example helper: Cockcroft-Gault CrCl (mL/min) and its partial
+/// sensitivities `(crcl, d_crcl/d_weight, d_crcl/d_scr)`.
+pub fn adr025_cockcroft_gault_crcl(
+    age_yr: f64,
+    weight_kg: f64,
+    scr_mg_dl: f64
+) -> (f64, f64, f64) with Div {
+    let crcl = ((140.0 - age_yr) * weight_kg) / (72.0 * scr_mg_dl)
+    let c_w = (140.0 - age_yr) / (72.0 * scr_mg_dl)
+    let c_scr = 0.0 - crcl / scr_mg_dl
+    (crcl, c_w, c_scr)
+}
+
+// ============================================================================
+// 2. TEMPORAL ADR-025 RETROSPECTIVE EVSI (Delta eps_flip ACROSS DAYS k=0..T-1)
+// ============================================================================
+
+pub struct TemporalEvsiDayResult {
+    pub day: i64,
+    pub eps_base: f64,
+    pub eps_remeas: f64,
+    pub delta_eps_flip: f64,
+    pub share_scr: f64,
+    pub share_cyp: f64,
+    pub u_base: f64,
+    pub u_remeas: f64,
+}
+
+pub struct TemporalEvsiReport {
+    pub best_day: i64,
+    pub max_delta_eps: f64,
+    pub eps_base_at_best: f64,
+    pub eps_remeas_at_best: f64,
+    pub share_scr_at_best: f64,
+    pub share_cyp_at_best: f64,
+    pub day_deltas: [f64; 32],
+    pub day_eps_base: [f64; 32],
+    pub day_eps_remeas: [f64; 32],
+    pub horizon: i64,
+}
+
+/// Evaluates Temporal ADR-025 Retrospective EVSI at a single historical day `k`:
+/// compares baseline assay pair `(u_scr_base, u_cyp_base)` against candidate
+/// remeasurement pair `(u_scr_assay, u_cyp_assay)` with Day-k -> Day-T causal
+/// sensitivities `(c_scr, c_cyp)` against downstream decision `(score, threshold)`.
+pub fn temporal_adr025_eval_day(
+    day: i64,
+    score: f64,
+    threshold: f64,
+    c_scr: f64,
+    c_cyp: f64,
+    u_scr_base: f64,
+    u_scr_assay: f64,
+    u_cyp_base: f64,
+    u_cyp_assay: f64,
+    budget: f64
+) -> TemporalEvsiDayResult with Mut, Div, Panic {
+    let base = adr025_evaluate_2input(
+        score, threshold, c_scr, u_scr_base, c_cyp, u_cyp_base, 0.0, budget
+    )
+    let rem = adr025_evaluate_2input(
+        score, threshold, c_scr, u_scr_assay, c_cyp, u_cyp_assay, 0.0, budget
+    )
+    TemporalEvsiDayResult {
+        day: day,
+        eps_base: base.eps_flip,
+        eps_remeas: rem.eps_flip,
+        delta_eps_flip: base.eps_flip - rem.eps_flip,
+        share_scr: base.share_a,
+        share_cyp: base.share_b,
+        u_base: base.u_score,
+        u_remeas: rem.u_score,
+    }
+}
+
+/// Sweeps historical intervention/measurement days `k = 0..horizon-1` (`horizon <= 32`)
+/// and returns the full Temporal ADR-025 Retrospective EVSI curve along with
+/// `best_day` (`k_evsi = argmax_k Delta eps_flip(k)`).
+pub fn temporal_adr025_retrospective_evsi(
+    day_scores: &[f64; 32],
+    threshold: f64,
+    scr_sens: &[f64; 32],
+    cyp_sens: &[f64; 32],
+    u_scr_base: f64,
+    u_scr_assay: f64,
+    u_cyp_base: f64,
+    u_cyp_assay: f64,
+    horizon: i64
+) -> TemporalEvsiReport with Mut, Div, Panic {
+    let h = if horizon < 1 { 1 } else if horizon > 32 { 32 } else { horizon }
+    var deltas: [f64; 32] = [0.0; 32]
+    var eps_b: [f64; 32] = [0.0; 32]
+    var eps_r: [f64; 32] = [0.0; 32]
+
+    var best_k: i64 = 0
+    var max_d: f64 = -1.0
+    var best_eb: f64 = 0.0
+    var best_er: f64 = 0.0
+    var best_s_scr: f64 = 0.0
+    var best_s_cyp: f64 = 0.0
+
+    var k: i64 = 0
+    while k < h {
+        let res = temporal_adr025_eval_day(
+            k,
+            (*day_scores)[k as usize],
+            threshold,
+            (*scr_sens)[k as usize],
+            (*cyp_sens)[k as usize],
+            u_scr_base,
+            u_scr_assay,
+            u_cyp_base,
+            u_cyp_assay,
+            0.05
+        )
+        deltas[k as usize] = res.delta_eps_flip
+        eps_b[k as usize] = res.eps_base
+        eps_r[k as usize] = res.eps_remeas
+        if res.delta_eps_flip > max_d {
+            max_d = res.delta_eps_flip
+            best_k = k
+            best_eb = res.eps_base
+            best_er = res.eps_remeas
+            best_s_scr = res.share_scr
+            best_s_cyp = res.share_cyp
+        }
+        k = k + 1
+    }
+
+    TemporalEvsiReport {
+        best_day: best_k,
+        max_delta_eps: max_d,
+        eps_base_at_best: best_eb,
+        eps_remeas_at_best: best_er,
+        share_scr_at_best: best_s_scr,
+        share_cyp_at_best: best_s_cyp,
+        day_deltas: deltas,
+        day_eps_base: eps_b,
+        day_eps_remeas: eps_r,
+        horizon: h,
+    }
+}
+
+// ============================================================================
+// 3. ADR-034 CHONG-MORI SHARED-PREFIX UNCOMPUTATION
+// ============================================================================
+
+pub struct ChongMoriFisherResult {
+    pub i_factual: f64,
+    pub i_cf: f64,
+    pub i_prefix: f64,
+    pub i_joint: f64,
+    pub naive_double_count: f64,
+    pub uncomputed_overlap: f64,
+    pub intervention_from_day: i64,
+    pub zero_double_count_verified: bool,
+}
+
+/// Combines factual Fisher information `I_factual = I(0..k-1) + I_obs(k..T-1)`,
+/// counterfactual Fisher information `I_cf = I(0..k-1) + I_intv(k..T-1)`, and
+/// shared pre-intervention history `I_prefix = I(0..k-1)` via Chong-Mori
+/// uncomputation (ADR-034 §4 & ADR-037 §15.2):
+///   I_joint = I_factual + I_cf - I_prefix
+/// Verifies zero double-counting of the `0..k-1` prefix.
+pub fn fisher_chong_mori_combine(
+    i_factual: f64,
+    i_cf: f64,
+    i_prefix: f64,
+    intervention_from_day: i64
+) -> ChongMoriFisherResult {
+    let i_joint = i_factual + i_cf - i_prefix
+    let naive = i_factual + i_cf
+    let incr_cf = i_cf - i_prefix
+    let incr_joint = i_joint - i_factual
+    let tol = 1.0e-12
+    let ok_nonneg = i_prefix >= 0.0 && i_factual >= i_prefix - tol && i_cf >= i_prefix - tol
+    let ok_exact = abs(incr_joint - incr_cf) <= tol && abs((naive - i_joint) - i_prefix) <= tol
+    ChongMoriFisherResult {
+        i_factual: i_factual,
+        i_cf: i_cf,
+        i_prefix: i_prefix,
+        i_joint: i_joint,
+        naive_double_count: naive,
+        uncomputed_overlap: naive - i_joint,
+        intervention_from_day: intervention_from_day,
+        zero_double_count_verified: ok_nonneg && ok_exact,
+    }
+}
+
+/// Exact Abelian integer Chong-Mori Fisher uncomputation for fixed-point SC_rev
+/// accumulators (`I_joint = I_factual + I_cf - I_prefix`, zero rounding error).
+pub fn fisher_chong_mori_combine_i64(
+    i_factual: i64,
+    i_cf: i64,
+    i_prefix: i64
+) -> i64 {
+    i_factual + i_cf - i_prefix
+}
+
+pub struct ChongMoriGaussianFusion {
+    pub mean_joint: f64,
+    pub var_joint: f64,
+    pub i_joint: f64,
+}
+
+/// Chong-Mori corrected Gaussian posterior fusion for partially overlapping
+/// branches sharing common evidence `c = (mean_c, I_c)` (ADR-034 Witness 3):
+///   I_joint    = I_a + I_b - I_c
+///   mean_joint = (I_a * mean_a + I_b * mean_b - I_c * mean_c) / I_joint
+///   var_joint  = 1 / I_joint
+pub fn chong_mori_fuse_gaussian(
+    mean_a: f64,
+    i_a: f64,
+    mean_b: f64,
+    i_b: f64,
+    mean_c: f64,
+    i_c: f64
+) -> ChongMoriGaussianFusion with Div {
+    let i_joint = i_a + i_b - i_c
+    if i_joint <= 0.0 {
+        return ChongMoriGaussianFusion { mean_joint: 0.0, var_joint: 0.0, i_joint: 0.0 }
+    }
+    let num = i_a * mean_a + i_b * mean_b - i_c * mean_c
+    ChongMoriGaussianFusion {
+        mean_joint: num / i_joint,
+        var_joint: 1.0 / i_joint,
+        i_joint: i_joint,
+    }
+}
