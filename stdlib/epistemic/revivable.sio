@@ -1,39 +1,43 @@
 // stdlib/epistemic/revivable.sio
 //
-// Revivable<T> — time-bounded reversible surgery (G10).
+// Revivable<T> — time-bounded reversible surgery (G10) + ADR-037 SC_rev Upgrade.
 //
-// A Revivable<T> value carries the current surgical state and a bounded
-// Temporal window during which the pre-surgery state can be restored.
+// A Revivable<T> value carries the current state and a bounded Temporal window
+// during which the pre-intervention state can be restored.
 //
-// WHAT THIS MODULE ACTUALLY GUARANTEES (audited 2026-07-25):
-//   1. Restoration inside the window is fp-exact, because `revivable_arm`
-//      stores the pre-surgery vector verbatim in REV_PRE and `revive`
-//      copies it back. The exactness is a property of the SNAPSHOT, not
-//      of the sedenion algebra.
-//   2. Outside the window (or after `revivable_disarm`) `revive` returns
-//      the post-surgery state. This closure is OPERATIONAL — it is the
-//      REV_ARMED flag plus a tick comparison — not an algebraic
-//      impossibility.
+// HISTORICAL AUDIT NOTE (2026-07-25) & ADR-037 §11 RESOLUTION (2026-12-11):
+//   On 2026-07-25, an audit recorded two honest defects in the pre-ADR-037 G10
+//   implementation below (`REV_PRE` / `revivable_arm` / `revive`):
+//     1. Left multiplication by a primitive zero-divisor P_* (`isZeroPair primA v`,
+//        meaning P_* * v = 0) is a singular projection, not an algebraic involution:
+//        applying P_* twice yields 0, never v.
+//     2. `revivable_arm` / `revive` below achieved fp-exact restoration solely by
+//        copying `[f64; 16]` verbatim into `REV_PRE` (O(T) / snapshot copy), while
+//        the `REV_ARMED` flag was an operational guard rather than a static proof.
 //
-// WHAT IT DOES NOT GUARANTEE — corrected over-claims:
-//   - There is NO proof of an involution `f^{-1} ∘ f = id`. In fact no
-//     such multiplicative inverse can exist on the annihilator subspace:
-//     `isZeroPair primA v` means primA·v = 0, so applying primA twice
-//     yields 0, never v. The earlier claim was not merely unproven but
-//     incompatible with the definitions.
-//   - The Lean file contains no notion of time, window, or expiry.
-//     `revive_window_well_defined` proves cardinalities (kernel = 4,
-//     complement = 79), not temporal semantics.
+//   ADR-037 §11 closes both gaps cleanly:
+//     - Projection vs Group Action Separation: Pi_clin = L_{P_*} stays a singular
+//       annihilator projection certifying non-interference (E344/E350), whereas
+//       time evolution inside/fibered over Ann_R(P_*) is a bijective Feistel /
+//       SC_rev group action (`reversible fn`) whose exact inverse `invert f`
+//       (`$rev_inv$f`) is synthesized by Madaros with ZERO snapshot buffers (`O(1)`
+//       space, proved in `formal/lean4/reversible/Bijection.lean`).
+//     - Biological Temporal Irreversibility (E355): `seal_irrevocable` latches
+//       monotonically when irreversible tissue injury occurs; live
+//       `rollback_revivable` is refused statically by `E355`, while in silico
+//       `counterfactual { ... }` rewinds in O(1) memory and restores ambient state
+//       bit-for-bit.
+//
+// BACKWARD COMPATIBILITY:
+//   All pre-ADR-037 snapshot functions (`revivable_arm`, `revivable_commit`,
+//   `revivable_in_window`, `revive`, `revivable_disarm`, `revive_exact_residual`)
+//   are preserved verbatim for existing callers. New code should use the SC_rev
+//   zero-snapshot algebraic helpers (`AlgebraicRevivable32`,
+//   `algebraic_revivable_pathion_lift`, `seal_irrevocable`, `counterfactual`).
 //
 // Required effects: `with ZD, Temporal`. Compiler enforces via error 206.
-// Formal backing (accurate scope): `alice_kernel_is_4d` and
-// `unlearning_kernel_exact` in formal/lean4/SounioSurgicalInterventions.lean
-// establish that A = e3+e10 exactly annihilates a 4-dimensional subspace,
-// i.e. the LOCALITY of the surgical subspace. They say nothing about
-// invertibility. NOTE: `revive_inverse_property` in that file states the
-// same proposition as `unlearning_kernel_exact` (since
-// `alice_kernel := annihilatorsOfA`); its name is misleading.
-// Operational benchmark: examples/zd_revivable_edit.sio.
+// Operational benchmark: examples/zd_revivable_edit.sio,
+//   tests/run-pass/adr037_r5_circ28_pathion_counterfactual.sio.
 
 // RevivableState: tracks the pre-surgery weight snapshot, the surgery
 // timestamp (abstract "session tick"), and the window size in ticks.
@@ -110,4 +114,115 @@ fn revive_exact_residual(revived: &[f64; 16], original: &[f64; 16]) -> f64 with 
         i = i + 1
     }
     s
+}
+
+// ============================================================================
+// ADR-037 §11 SC_rev ZERO-SNAPSHOT ALGEBRAIC REVIVAL HELPERS (G10 UPGRADE)
+// ============================================================================
+//
+// Unlike `REV_PRE` above, `AlgebraicRevivable32` stores ZERO historical snapshots.
+// Forward evolution (`algebraic_revivable_pathion_lift` or user `reversible fn`)
+// mutates the 32D state in place using exact two's-complement Feistel shears
+// inside the canonical 12D Ann_R(P_*) right annihilator of P_* = e_1 + e_{18}:
+//   w_0 = e_4  - e_{23},  w_1 = e_5  + e_{22},  w_2 = e_6  - e_{21},  w_3 = e_7  + e_{20}
+//   w_4 = e_8  - e_{27},  w_5 = e_9  + e_{26},  w_6 = e_{10} - e_{25}, w_7 = e_{11} + e_{24}
+//   w_8 = e_{12} - e_{31}, w_9 = e_{13} + e_{30}, w_{10} = e_{14} - e_{29}, w_{11} = e_{15} + e_{28}
+// Rewinding executes the compiler-synthesized `$rev_inv$` dual in O(1) memory.
+
+pub struct AlgebraicRevivable32 {
+    pub state: [i64; 32],
+    pub window_start: i64,
+    pub window_end: i64,
+    pub current_day: i64,
+    pub sealed: bool,
+    pub zd_basis_id: i64,
+}
+
+pub fn algebraic_revivable32_new(
+    init_state: [i64; 32],
+    window_start: i64,
+    window_end: i64,
+    zd_basis_id: i64
+) -> AlgebraicRevivable32 {
+    AlgebraicRevivable32 {
+        state: init_state,
+        window_start: window_start,
+        window_end: window_end,
+        current_day: window_start,
+        sealed: false,
+        zd_basis_id: zd_basis_id,
+    }
+}
+
+pub fn algebraic_revivable_in_window(r: &AlgebraicRevivable32, day: i64) -> bool {
+    day >= (*r).window_start && day <= (*r).window_end
+}
+
+pub fn algebraic_revivable_can_rollback(r: &AlgebraicRevivable32, day: i64) -> bool {
+    !(*r).sealed && algebraic_revivable_in_window(r, day)
+}
+
+pub fn algebraic_revivable_seal(r: &!AlgebraicRevivable32) with Mut, ZD, Temporal {
+    (*r).sealed = true
+    seal_irrevocable(&!(*r).state)
+}
+
+/// Zero-snapshot bijective 32D Pathion Ann_R(P_*) Feistel step (`O(1)` memory).
+/// Modifies ONLY the canonical right-annihilator basis vectors {w_0, w_1, w_2, w_3}
+/// for P_* = e_1 + e_{18}, preserving P_* * (s' - s) == 0 and all protected
+/// clinical coordinates {0..3, 16..19} identically.
+pub reversible fn algebraic_revivable_pathion_lift(
+    s: &![i64; 32],
+    u: i64,
+    day: i64
+) with Mut {
+    let d0 = u + (day * 17)
+    s[4] += d0
+    s[23] -= d0
+
+    let d1 = ((s[4] >> 2) ^ (day * 31)) & 0x00ffffff
+    s[5] += d1
+    s[22] += d1
+
+    let d2 = ((s[5] - s[23]) >> 3) + (u & 0x0000ffff)
+    s[6] += d2
+    s[21] -= d2
+
+    let d3 = ((s[6] ^ s[22]) & 0x00ffffff) + ((day + 1) * 13)
+    s[7] += d3
+    s[20] += d3
+}
+
+/// Advances `r.state` one algebraic step and increments `r.current_day` (zero snapshots).
+pub fn algebraic_revivable_step_fwd(r: &!AlgebraicRevivable32, u: i64) with Mut, ZD, Temporal {
+    let day = (*r).current_day
+    algebraic_revivable_pathion_lift(&!(*r).state, u, day)
+    (*r).current_day = day + 1
+}
+
+/// Rewinds `r.state` one algebraic step via Madaros-synthesized `invert` when unsealed
+/// and inside the Temporal window; returns `true` iff algebraic rollback executed.
+pub fn algebraic_revivable_try_rollback(
+    r: &!AlgebraicRevivable32,
+    u: i64
+) -> bool with Mut, ZD, Temporal {
+    let prev_day = (*r).current_day - 1
+    if !algebraic_revivable_can_rollback(r, prev_day) {
+        return false
+    }
+    invert algebraic_revivable_pathion_lift(&!(*r).state, u, prev_day)
+    (*r).current_day = prev_day
+    true
+}
+
+/// Exact coordinate-wise L1 residual between two 32D states (`0` iff bit-for-bit equal).
+pub fn algebraic_revivable_exact_diff32(a: &[i64; 32], b: &[i64; 32]) -> i64 with Mut {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 32 {
+        let d = (*a)[i as usize] - (*b)[i as usize]
+        if d < 0 { acc = acc - d } else { acc = acc + d }
+        i = i + 1
+    }
+    acc
 }

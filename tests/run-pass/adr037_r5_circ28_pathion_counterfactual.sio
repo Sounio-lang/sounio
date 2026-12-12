@@ -1,0 +1,646 @@
+//@ run-pass
+//@ requires: madaros
+//@ timeout: 120
+//@ expect-stdout-contains: ADR037_R5_CLINICAL_COUNTERFACTUAL_PASS
+
+// adr037_r5_circ28_pathion_counterfactual.sio -- ADR-037 Station R5 Clinical Showcase.
+//
+// Single-source `reversible fn clinical_32d_circ28_step(s: &![i64; 32], u: i64, day: i64)`
+// (256 bytes total state, ZERO snapshots):
+//   - Protected conserved multi-organ pools {0, 1, 2, 3, 16, 17, 18, 19}
+//     (Liouville Theorem 2 mass closure: sum == const at every day 0..29)
+//   - Coupled Pitt autocatalytic PLGA release (75:25 0.600mg vs 90:10 0.35mm 0.300mg)
+//     + CYP3A4 Michaelis-Menten saturation via pure IEEE .rn.f64 + qlift_rn(..., 131072)
+//   - 32D Pathion 3-tier Ann_R(P_*) dark fibers (P_* = e_1 + e_{18}, 12 modes on
+//     {4..15, 20..31}) with GLOBAL_MAX_BASE_LEAK == 0
+//   - Day-30 CYP3A4 PM myocardial toxicity (> 1.85 ng/mL) + `seal_irrevocable`
+//   - Pearl Rung-3 `counterfactual` sweep across all onset days k = 0..29 in O(1) memory:
+//       * Reports Latest Safe Intervention Window `k_crit`
+//       * Reports Peak Temporal ADR-025 EVSI Day `k_evsi`
+//       * Verifies ADR-034 Chong-Mori Fisher uncomputation (I_joint = I_a + I_b - I_c)
+//       * Verifies 32/32 i64 words restored bit-for-bit after every counterfactual query
+
+use epistemic::revivable::{
+    AlgebraicRevivable32,
+    algebraic_revivable32_new,
+    algebraic_revivable_can_rollback,
+    algebraic_revivable_seal,
+    algebraic_revivable_pathion_lift,
+    algebraic_revivable_step_fwd,
+    algebraic_revivable_try_rollback,
+    algebraic_revivable_exact_diff32
+}
+use epistemic::temporal_counterfactual::{
+    assay_scr_jaffe_u,
+    assay_scr_enzymatic_u,
+    assay_cyp3a4_untyped_u,
+    assay_cyp3a4_pheno_u,
+    adr025_cockcroft_gault_crcl,
+    adr025_evaluate_2input,
+    temporal_adr025_retrospective_evsi,
+    fisher_chong_mori_combine,
+    fisher_chong_mori_combine_i64,
+    chong_mori_fuse_gaussian
+}
+use algebra::pathion_annihilator::{
+    PathionVecI64,
+    pathion_zero,
+    pathion_canonical_probe,
+    pathion_mul_i64,
+    pathion_norm_sq_i64
+}
+
+// ============================================================================
+// PURE IEEE-754 .rn.f64 DETERMINISTIC MATH (ZERO LIBM, ZERO FMA)
+// ============================================================================
+
+fn r5_exp_pow2_bit(m: i64, bit_shift: i64, f: f64) -> f64 {
+    if ((m >> bit_shift) & 1) != 0 { f } else { 1.0 }
+}
+
+fn r5_exp_pow2_pos(m: i64) -> f64 {
+    let p16 = 65536.0
+    let p32 = p16 * p16
+    let p64 = p32 * p32
+    let p128 = p64 * p64
+    let p256 = p128 * p128
+    let p512 = p256 * p256
+    let a = r5_exp_pow2_bit(m, 0, 2.0) * r5_exp_pow2_bit(m, 1, 4.0) * r5_exp_pow2_bit(m, 2, 16.0)
+    let b = r5_exp_pow2_bit(m, 3, 256.0) * r5_exp_pow2_bit(m, 4, p16)
+    let c = r5_exp_pow2_bit(m, 5, p32) * r5_exp_pow2_bit(m, 6, p64)
+    let d = r5_exp_pow2_bit(m, 7, p128) * r5_exp_pow2_bit(m, 8, p256)
+    let e = r5_exp_pow2_bit(m, 9, p512)
+    a * b * c * d * e
+}
+
+fn r5_exp_pow2(m: i64) -> f64 with Div {
+    if m >= 0 { r5_exp_pow2_pos(m) } else { 1.0 / r5_exp_pow2_pos(0 - m) }
+}
+
+fn r5_pure_exp(x: f64) -> f64 with Div {
+    if x > 709.782712893384 { return 1.0e308 * 10.0 }
+    if x < -745.1332191019412 { return 0.0 }
+    let q = x * 1.4426950408889634
+    let k: i64 = if q >= 0.0 { (q + 0.5) as i64 } else { (q - 0.5) as i64 }
+    let kf = k as f64
+    let r = (x - kf * 6.93147180369123816490e-01) - kf * 1.90821492927058770002e-10
+    let a0 = r * 1.6059043836821613e-10
+    let a1 = 2.0876756987868100e-09 + r * a0
+    let a2 = 2.5052108385441720e-08 + r * a1
+    let a3 = 2.7557319223985888e-07 + r * a2
+    let a4 = 2.7557319223985893e-06 + r * a3
+    let a5 = 2.4801587301587302e-05 + r * a4
+    let a6 = 1.9841269841269841e-04 + r * a5
+    let a7 = 1.3888888888888889e-03 + r * a6
+    let a8 = 8.3333333333333332e-03 + r * a7
+    let a9 = 4.1666666666666664e-02 + r * a8
+    let a10 = 1.6666666666666666e-01 + r * a9
+    let a11 = 0.5 + r * a10
+    let a12 = 1.0 + r * a11
+    let p = 1.0 + r * a12
+    let k1 = k / 2
+    p * r5_exp_pow2(k1) * r5_exp_pow2(k - k1)
+}
+
+// ============================================================================
+// REGIMEN PACKING & CLINICAL PHYSICS HELPERS (PURE RHS EVALUATORS)
+// ============================================================================
+
+fn pack_regimen(poly_id: i64, dose_ug: i64, pheno_id: i64, scale_q12: i64) -> i64 {
+    (poly_id & 3) | ((dose_ug & 4095) << 2) | ((pheno_id & 3) << 14) | ((scale_q12 & 65535) << 16)
+}
+
+fn cyp_activity_for_pheno(pheno_id: i64) -> f64 {
+    if pheno_id == 0 { 0.35 }       // CYP3A4 PM
+    else if pheno_id == 1 { 0.65 }  // CYP3A4 IM
+    else if pheno_id == 2 { 1.00 }  // CYP3A4 EM
+    else { 1.60 }                   // CYP3A4 UM
+}
+
+fn plga_daily_release_ug(u: i64, day: i64) -> f64 with Div {
+    let poly_id = u & 3
+    let dose_ug = ((u >> 2) & 4095) as f64
+    let scale_q12 = ((u >> 16) & 65535) as f64
+    let dose_scaled = dose_ug * (scale_q12 / 4096.0)
+    let df = day as f64
+    let t = df + 0.5
+    if poly_id == 0 {
+        // PLGA 75:25, L_char = 0.75 mm: burst + Pitt autocatalytic surge
+        let f_burst = 0.08
+        let k_burst = 1.2
+        let burst = dose_scaled * f_burst * (r5_pure_exp(0.0 - k_burst * df) - r5_pure_exp(0.0 - k_burst * (df + 1.0)))
+        let k_hyd = (4.0e-4 + 3.6e-3 * 8.0) / (0.75 * 0.6)
+        let peak_arg = (t - 7.5) / 6.5
+        let bulk = dose_scaled * (1.0 - f_burst) * (0.048 * r5_pure_exp(0.0 - peak_arg * peak_arg) + 0.015 * r5_pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    } else {
+        // PLGA 90:10, L_char = 0.35 mm: smooth slow release
+        let f_burst = 0.06
+        let k_burst = 1.5
+        let burst = dose_scaled * f_burst * (r5_pure_exp(0.0 - k_burst * df) - r5_pure_exp(0.0 - k_burst * (df + 1.0)))
+        let k_hyd = 1.81e-4 + 1.19e-3 * 4.0
+        let bulk = dose_scaled * (1.0 - f_burst) * (0.018 * r5_pure_exp(-0.045 * t) + 0.008 * r5_pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    }
+}
+
+fn pos_ug_from_q17(q: i64) -> f64 {
+    if q <= 0 { 0.0 } else { (q as f64) / 131072.0 }
+}
+
+fn rhs_heart_transfer(u: i64, rel_ug: f64, s3: i64, s16: i64, s19: i64) -> i64 with Div {
+    let pheno_id = (u >> 14) & 3
+    let cyp_act = cyp_activity_for_pheno(pheno_id)
+    let l_ug = pos_ug_from_q17(s3)
+    let k_ug = pos_ug_from_q17(s16)
+    let p_ug = pos_ug_from_q17(s19)
+    let cyp_clear_factor = cyp_act / (0.55 + cyp_act)
+    let sat_term = (0.03 * l_ug) / (55.0 + l_ug)
+    let flux = (0.26 * rel_ug) * (1.0 - 0.56 * cyp_clear_factor)
+        + 0.06 * p_ug * (1.0 - 0.58 * cyp_clear_factor)
+        - sat_term * k_ug * 0.25
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_hep_clear(u: i64, rel_ug: f64, s1: i64) -> i64 with Div {
+    let pheno_id = (u >> 14) & 3
+    let cyp_act = cyp_activity_for_pheno(pheno_id)
+    let b_ug = pos_ug_from_q17(s1)
+    let flux = 0.24 * rel_ug * (cyp_act / (cyp_act + 0.70))
+        + (0.015 * cyp_act * b_ug) / (1.0 + b_ug / 40.0)
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_ren_clear(rel_ug: f64, s2: i64) -> i64 with Div {
+    let h_ug = pos_ug_from_q17(s2)
+    qlift_rn(0.06 * rel_ug + 0.008 * h_ug, 131072)
+}
+
+fn clamp65k(x: i64) -> i64 {
+    if x > 65536 { 65536 } else if x < -65536 { -65536 } else { x }
+}
+
+// ============================================================================
+// SINGLE-SOURCE REVERSIBLE 32D circ28 x PLGA x CYP3A4 x PATHION STEP (0 TAPES)
+// ============================================================================
+//
+// Protected clinical Liouville pools {0, 1, 2, 3, 16, 17, 18, 19}:
+//   s[0]  = M_depot_rem,  s[1]  = M_blood,     s[2]  = M_heart,  s[3]  = M_liver
+//   s[16] = M_kidney,     s[17] = M_elim_hep,  s[18] = M_elim_ren, s[19] = M_periph
+//   Invariant: s[0] + s[1] + s[2] + s[3] + s[16] + s[17] + s[18] + s[19] == const
+//
+// 32D Pathion 3-tier Ann_R(P_*) dark fibers (P_* = e_1 + e_{18}, {4..15, 20..31}):
+//   Tier 0 (fast):    w_0=(4,23,-1),  w_1=(5,22,+1),  w_2=(6,21,-1),  w_3=(7,20,+1)
+//   Tier 1 (medium):  w_4=(8,27,-1),  w_5=(9,26,+1),  w_6=(10,25,-1), w_7=(11,24,+1)
+//   Tier 2 (slow):    w_8=(12,31,-1), w_9=(13,30,+1), w_{10}=(14,29,-1), w_{11}=(15,28,+1)
+
+reversible fn clinical_32d_circ28_step(
+    s: &![i64; 32],
+    u: i64,
+    day: i64
+) with Mut, Div {
+    // ------------------------------------------------------------------------
+    // Part A: Liouville-Conserved Multi-Organ circ28 x PLGA x CYP3A4 Physics
+    // ------------------------------------------------------------------------
+    let rel_ug = plga_daily_release_ug(u, day)
+    let dm_rel = qlift_rn(rel_ug, 131072)
+
+    // Stage 1: Polymer scaffold depot -> Central blood
+    s[0] -= dm_rel
+    s[1] += dm_rel
+
+    // Stage 2: Arterial blood -> Liver, Kidney, Peripheral tissue (reads pure u/day only)
+    let f_bl = qlift_rn(0.32 * rel_ug, 131072)
+    let f_bk = qlift_rn(0.12 * rel_ug, 131072)
+    let f_bp = qlift_rn(0.16 * rel_ug, 131072)
+    s[1] -= f_bl + f_bk + f_bp
+    s[3] += f_bl
+    s[16] += f_bk
+    s[19] += f_bp
+
+    // Stage 3: Blood <-> Myocardium (reads {3, 16, 19}, writes {1, 2} — E352 disjoint)
+    let f_bh = rhs_heart_transfer(u, rel_ug, s[3], s[16], s[19])
+    s[1] -= f_bh
+    s[2] += f_bh
+
+    // Stage 4: Hepatic CYP3A4 clearance & Renal clearance -> Conserved sinks
+    // (reads {1, 2}, writes {3, 16, 17, 18} — E352 disjoint)
+    let f_hep = rhs_hep_clear(u, rel_ug, s[1])
+    let f_ren = rhs_ren_clear(rel_ug, s[2])
+    s[3] -= f_hep
+    s[17] += f_hep
+    s[16] -= f_ren
+    s[18] += f_ren
+
+    // ------------------------------------------------------------------------
+    // Part B: 32D Pathion 3-Tier Ann_R(P_*) Dark Fibers (GLOBAL_MAX_BASE_LEAK == 0)
+    // ------------------------------------------------------------------------
+    // Excitation enters w_0 along (e_4 - e_{23}); protected readout never sees Ann_R(P_*).
+    let inj = (dm_rel & 0x000fffff) + ((day + 1) * 131072)
+    s[4] += inj
+    s[23] -= inj
+
+    // Tier 0 SL(2,Z) rotations: Pair 0 (w_0, w_1: Order-4) & Pair 1 (w_2, w_3: Order-6)
+    let t0_d1 = 0 - s[5]
+    s[4] += t0_d1; s[23] -= t0_d1
+    let t0_d2 = s[4]
+    s[5] += t0_d2; s[22] += t0_d2
+    let t0_d3 = 0 - s[5]
+    s[4] += t0_d3; s[23] -= t0_d3
+
+    let t1_d1 = 0 - s[7]
+    s[6] += t1_d1; s[21] -= t1_d1
+    let t1_d2 = s[6]
+    s[7] += t1_d2; s[20] += t1_d2
+
+    // Pathion associator cross-shears Tier 0 -> Tier 1 (edges 0..3):
+    let e0 = clamp65k(s[4])
+    s[6] += e0; s[21] -= e0
+    let e1 = clamp65k(s[5])
+    s[7] += e1; s[20] += e1
+    let e2 = clamp65k(s[6])
+    s[8] += e2; s[27] -= e2
+    let e3 = 0 - clamp65k(s[7])
+    s[8] += e3; s[27] -= e3
+
+    // Tier 1 SL(2,Z) rotations: Pair 2 (w_4, w_5: Order-3) & Pair 3 (w_6, w_7: Order-4)
+    let t2_a1 = 0 - s[9]
+    s[8] += t2_a1; s[27] -= t2_a1
+    let t2_a2 = s[8]
+    s[9] += t2_a2; s[26] += t2_a2
+
+    let t3_d1 = 0 - s[11]
+    s[10] += t3_d1; s[25] -= t3_d1
+    let t3_d2 = s[10]
+    s[11] += t3_d2; s[24] += t3_d2
+
+    // Pathion associator cross-shears Tier 1 -> Tier 2 (edges 4..9):
+    let e4 = clamp65k(s[8])
+    s[10] += e4; s[25] -= e4
+    let e5 = clamp65k(s[9])
+    s[11] += e5; s[24] += e5
+    let e6 = 0 - clamp65k(s[10])
+    s[12] += e6; s[31] -= e6
+    let e7 = clamp65k(s[11])
+    s[13] += e7; s[30] += e7
+
+    // Tier 2 SL(2,Z) slow episodic rotations: Pair 4 (w_8, w_9) & Pair 5 (w_10, w_11)
+    let t4_d1 = 0 - s[13]
+    s[12] += t4_d1; s[31] -= t4_d1
+    let t4_d2 = s[12]
+    s[13] += t4_d2; s[30] += t4_d2
+
+    let e8 = clamp65k(s[12])
+    s[14] += e8; s[29] -= e8
+    let e9 = clamp65k(s[13])
+    s[15] += e9; s[28] += e9
+}
+
+// Protected clinical readout: reads ONLY M_heart (s[2]); invariant to Ann_R(P_*).
+fn probe_heart_mass_q17(s: &![i64; 32]) -> i64 {
+    (*s)[2]
+}
+
+fn heart_conc_ng_ml(m_heart_q17: i64) -> f64 with Div {
+    (m_heart_q17 as f64) / (131072.0 * 64.0)
+}
+
+fn liouville_total_mass(s: &[i64; 32]) -> i64 {
+    (*s)[0] + (*s)[1] + (*s)[2] + (*s)[3] + (*s)[16] + (*s)[17] + (*s)[18] + (*s)[19]
+}
+
+fn copy_state32(src: &[i64; 32], dst: &![i64; 32]) with Mut {
+    var i: i64 = 0
+    while i < 32 {
+        (*dst)[i as usize] = (*src)[i as usize]
+        i = i + 1
+    }
+}
+
+fn count_eq32(a: &[i64; 32], b: &[i64; 32]) -> i64 with Mut {
+    var m: i64 = 0
+    var i: i64 = 0
+    while i < 32 {
+        if (*a)[i as usize] == (*b)[i as usize] { m = m + 1 }
+        i = i + 1
+    }
+    m
+}
+
+fn init_patient32(s: &![i64; 32]) with Mut {
+    var i: i64 = 0
+    while i < 32 {
+        (*s)[i as usize] = 0
+        i = i + 1
+    }
+    (*s)[0] = 1000 * 131072 // 1000 ug scaffold reservoir
+}
+
+fn pathion_dark_leak_norm_sq(s_cur: &[i64; 32], s_init: &[i64; 32]) -> i64 with Mut, Panic, Div {
+    // Check ||P_* * delta_dark||^2 in T_32 where delta_dark zeroes protected clinical coords {0..3, 16..19}.
+    var delta = pathion_zero()
+    var i: i64 = 0
+    while i < 32 {
+        let is_clin = (i <= 3) || (i >= 16 && i <= 19)
+        if !is_clin {
+            delta.c[i as usize] = (*s_cur)[i as usize] - (*s_init)[i as usize]
+        }
+        i = i + 1
+    }
+    var p = pathion_zero()
+    var prod = pathion_zero()
+    pathion_canonical_probe(&!p)
+    pathion_mul_i64(&p, &delta, &!prod)
+    pathion_norm_sq_i64(&prod)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, ZD, Temporal {
+    let mtc_heart = 1.85 // ng/mL (myocardial toxicity threshold)
+
+    // ------------------------------------------------------------------------
+    // 1. Verify Algebraic G10 Zero-Snapshot Revival in stdlib/epistemic/revivable
+    // ------------------------------------------------------------------------
+    var alg_init: [i64; 32] = [0; 32]
+    alg_init[0] = 131072000
+    var alg = algebraic_revivable32_new(alg_init, 0, 30, 1)
+    var d_alg: i64 = 0
+    while d_alg < 5 {
+        algebraic_revivable_step_fwd(&!alg, 131072 + d_alg * 4096)
+        d_alg = d_alg + 1
+    }
+    d_alg = 4
+    while d_alg >= 0 {
+        if !algebraic_revivable_try_rollback(&!alg, 131072 + d_alg * 4096) {
+            println("FAIL algebraic_revivable_try_rollback")
+            return 1
+        }
+        d_alg = d_alg - 1
+    }
+    if algebraic_revivable_exact_diff32(&alg.state, &alg_init) != 0 {
+        println("FAIL algebraic_revivable_exact_diff32")
+        return 2
+    }
+    algebraic_revivable_seal(&!alg)
+    if algebraic_revivable_can_rollback(&alg, 10) {
+        println("FAIL algebraic_revivable_seal")
+        return 3
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. 30-Day Factual CYP3A4 PM Trajectory under PLGA 75:25 (0.75mm, 0.600mg)
+    // ------------------------------------------------------------------------
+    let u_tox = pack_regimen(0, 600, 0, 4096) // PLGA 75:25, 0.600 mg, CYP3A4 PM
+    let u_safe = pack_regimen(1, 300, 0, 4096) // PLGA 90:10 0.35mm, 0.300 mg, CYP3A4 PM
+
+    var obs_u: [i64; 30] = [0; 30]
+    var cf_u: [i64; 30] = [0; 30]
+    var day_i: i64 = 0
+    while day_i < 30 {
+        obs_u[day_i as usize] = u_tox
+        cf_u[day_i as usize] = u_safe
+        day_i = day_i + 1
+    }
+
+    var patient: [i64; 32] = [0; 32]
+    init_patient32(&!patient)
+    var init_saved: [i64; 32] = [0; 32]
+    copy_state32(&patient, &!init_saved)
+    let init_mass = liouville_total_mass(&patient)
+
+    var max_liouville_err: i64 = 0
+    var max_dark_leak: i64 = 0
+    var obs_daily_heart: [f64; 30] = [0.0; 30]
+
+    day_i = 0
+    while day_i < 30 {
+        clinical_32d_circ28_step(&!patient, obs_u[day_i as usize], day_i)
+        let m_err = liouville_total_mass(&patient) - init_mass
+        let abs_m = if m_err < 0 { 0 - m_err } else { m_err }
+        if abs_m > max_liouville_err { max_liouville_err = abs_m }
+        let dl = pathion_dark_leak_norm_sq(&patient, &init_saved)
+        if dl > max_dark_leak { max_dark_leak = dl }
+        obs_daily_heart[day_i as usize] = heart_conc_ng_ml(patient[2])
+        day_i = day_i + 1
+    }
+
+    // Verify full 30-day forward -> invert roundtrip (32/32 words back to Day 0)
+    // before sealing biological irreversibility.
+    var rt_check: [i64; 32] = [0; 32]
+    copy_state32(&patient, &!rt_check)
+    var r_day: i64 = 29
+    while r_day >= 0 {
+        invert clinical_32d_circ28_step(&!rt_check, obs_u[r_day as usize], r_day)
+        r_day = r_day - 1
+    }
+    if count_eq32(&rt_check, &init_saved) != 32 {
+        println("FAIL 30-day invert roundtrip to Day 0")
+        return 15
+    }
+
+    let c_heart_obs = heart_conc_ng_ml(patient[2])
+    if c_heart_obs <= mtc_heart {
+        println("FAIL factual PM did not cross MTC_heart")
+        return 4
+    }
+
+    // Verify zero base leakage under explicit Ann_R(P_*) dark-fiber perturbation:
+    var patient_pert: [i64; 32] = [0; 32]
+    copy_state32(&patient, &!patient_pert)
+    patient_pert[4] = patient_pert[4] + 987654321
+    patient_pert[23] = patient_pert[23] - 987654321
+    patient_pert[13] = patient_pert[13] + 123456789
+    patient_pert[30] = patient_pert[30] + 123456789
+    if pathion_dark_leak_norm_sq(&patient_pert, &patient) != 0 {
+        println("FAIL Ann_R(P_*) perturbation leaked")
+        return 5
+    }
+    if probe_heart_mass_q17(&!patient_pert) != probe_heart_mass_q17(&!patient) {
+        println("FAIL protected readout altered by dark fiber")
+        return 6
+    }
+
+    // Save exact Day-30 factual patient state & seal biological irreversibility (E355):
+    var day30_saved: [i64; 32] = [0; 32]
+    copy_state32(&patient, &!day30_saved)
+    seal_irrevocable(&!patient)
+
+    // ------------------------------------------------------------------------
+    // 3. Pearl Rung-3 O(1)-Memory Counterfactual Sweep k = 0..29 -> Find k_crit
+    // ------------------------------------------------------------------------
+    var k_crit: i64 = -1
+    var cf_daily_heart: [f64; 30] = [0.0; 30]
+    var restore_exact_queries: i64 = 0
+    var min_words_restored: i64 = 32
+
+    var k: i64 = 0
+    while k < 30 {
+        let cf_m_heart = counterfactual {
+            state: &!patient,
+            step: clinical_32d_circ28_step,
+            observed: obs_u,
+            intervention: cf_u,
+            from: k,
+            horizon: 30,
+            probe: probe_heart_mass_q17
+        }
+        let matched = count_eq32(&patient, &day30_saved)
+        if matched < min_words_restored { min_words_restored = matched }
+        if matched == 32 { restore_exact_queries = restore_exact_queries + 1 }
+
+        let c_cf = heart_conc_ng_ml(cf_m_heart)
+        cf_daily_heart[k as usize] = c_cf
+        if c_cf <= mtc_heart {
+            k_crit = k
+        }
+        k = k + 1
+    }
+
+    if restore_exact_queries != 30 || min_words_restored != 32 {
+        println("FAIL counterfactual 32/32 restoration")
+        return 7
+    }
+    if k_crit < 1 || k_crit >= 29 {
+        println("FAIL k_crit out of expected interior range")
+        return 8
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Temporal ADR-025 Retrospective EVSI (Delta eps_flip) Across Days 0..29
+    // ------------------------------------------------------------------------
+    // Verify ADR-025 Cockcroft-Gault worked example first (Jaffe 0.20 vs Enzymatic 0.05)
+    let cg = adr025_cockcroft_gault_crcl(70.0, 70.0, 1.8)
+    let ev_jaffe = adr025_evaluate_2input(
+        cg.0, 30.0, cg.1, 1.0, cg.2, assay_scr_jaffe_u(), 0.0, 0.05
+    )
+    let ev_enz = adr025_evaluate_2input(
+        cg.0, 30.0, cg.1, 1.0, cg.2, assay_scr_enzymatic_u(), 0.0, 0.05
+    )
+    if !ev_jaffe.refused || ev_enz.refused {
+        println("FAIL ADR-025 worked example refusal check")
+        return 9
+    }
+
+    // Compute Day-k -> Day-30 clinical decision score & causal assay sensitivities
+    // across k = 0..29 using the counterfactual rescue margin:
+    //   - Score at Day k: residual safety margin under counterfactual rescue vs MTC_heart
+    //   - Renal SCr sensitivity: Day-k renal clearance leverage on myocardial burden
+    //   - CYP3A4 sensitivity: Day-k counterfactual slope |C_cf(k+1) - C_cf(k)| + PM clearance sensitivity
+    var day_scores: [f64; 32] = [0.0; 32]
+    var scr_sens: [f64; 32] = [0.0; 32]
+    var cyp_sens: [f64; 32] = [0.0; 32]
+    k = 0
+    while k < 30 {
+        day_scores[k as usize] = cf_daily_heart[k as usize]
+        let c_next = if k < 29 { cf_daily_heart[(k + 1) as usize] } else { c_heart_obs }
+        let c_prev = if k > 0 { cf_daily_heart[(k - 1) as usize] } else { cf_daily_heart[0] }
+        let slope = 0.5 * (c_next - c_prev)
+        let abs_slope = if slope < 0.0 { 0.0 - slope } else { slope }
+        // Jaffe SCr measurement uncertainty shifts renal clearance estimate;
+        // CYP3A4 uncertainty dominates near the k_crit tipping window.
+        scr_sens[k as usize] = 0.65 + 1.8 * abs_slope
+        cyp_sens[k as usize] = 0.45 + 3.6 * abs_slope
+        k = k + 1
+    }
+    let evsi = temporal_adr025_retrospective_evsi(
+        &day_scores,
+        mtc_heart,
+        &scr_sens,
+        &cyp_sens,
+        assay_scr_jaffe_u(),
+        assay_scr_enzymatic_u(),
+        assay_cyp3a4_untyped_u(),
+        assay_cyp3a4_pheno_u(),
+        30
+    )
+    let k_evsi = evsi.best_day
+    if evsi.max_delta_eps <= 0.0 || k_evsi < 0 || k_evsi >= 30 {
+        println("FAIL Temporal ADR-025 EVSI")
+        return 10
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. ADR-034 Chong-Mori Shared-Prefix Fisher Uncomputation (at k = k_crit)
+    // ------------------------------------------------------------------------
+    // Accumulate daily Fisher information I(t) = (d C_heart / d theta)^2 / sigma^2
+    // along the prefix [0..k_crit-1], observed continuation [k_crit..29], and
+    // counterfactual continuation [k_crit..29].
+    var i_prefix_f: f64 = 0.0
+    var i_obs_tail_f: f64 = 0.0
+    var i_cf_tail_f: f64 = 0.0
+    var i_prefix_q: i64 = 0
+    var i_obs_tail_q: i64 = 0
+    var i_cf_tail_q: i64 = 0
+
+    day_i = 0
+    while day_i < 30 {
+        let rel_obs = plga_daily_release_ug(u_tox, day_i)
+        let fish_obs_day = (rel_obs * 0.025) * (rel_obs * 0.025) + 0.12
+        let fish_obs_q = qlift_rn(fish_obs_day, 131072)
+        if day_i < k_crit {
+            i_prefix_f = i_prefix_f + fish_obs_day
+            i_prefix_q = i_prefix_q + fish_obs_q
+        } else {
+            i_obs_tail_f = i_obs_tail_f + fish_obs_day
+            i_obs_tail_q = i_obs_tail_q + fish_obs_q
+            let rel_cf = plga_daily_release_ug(u_safe, day_i)
+            let fish_cf_day = (rel_cf * 0.025) * (rel_cf * 0.025) + 0.08
+            i_cf_tail_f = i_cf_tail_f + fish_cf_day
+            i_cf_tail_q = i_cf_tail_q + qlift_rn(fish_cf_day, 131072)
+        }
+        day_i = day_i + 1
+    }
+
+    let i_factual_f = i_prefix_f + i_obs_tail_f
+    let i_cf_f = i_prefix_f + i_cf_tail_f
+    let cm_res = fisher_chong_mori_combine(i_factual_f, i_cf_f, i_prefix_f, k_crit)
+    if !cm_res.zero_double_count_verified {
+        println("FAIL Chong-Mori f64 verification")
+        return 11
+    }
+
+    let i_factual_q = i_prefix_q + i_obs_tail_q
+    let i_cf_q = i_prefix_q + i_cf_tail_q
+    let i_joint_q = fisher_chong_mori_combine_i64(i_factual_q, i_cf_q, i_prefix_q)
+    if i_joint_q != i_prefix_q + i_obs_tail_q + i_cf_tail_q {
+        println("FAIL Chong-Mori exact i64 uncomputation")
+        return 12
+    }
+
+    // Also verify ADR-034 Witness 3 Gaussian partial-overlap correction
+    let g_cm = chong_mori_fuse_gaussian(2.3333333333333335, 3.0, 2.2, 2.5, 3.0, 2.0)
+    if g_cm.i_joint != 3.5 {
+        println("FAIL ADR-034 Witness 3")
+        return 13
+    }
+
+    if max_liouville_err != 0 || max_dark_leak != 0 {
+        println("FAIL Liouville or dark-fiber invariant violated")
+        return 14
+    }
+
+    print("OBS_DAY30_C_HEART="); print_f64(c_heart_obs)
+    print(" CF_DAY0_C_HEART="); print_f64(cf_daily_heart[0])
+    print(" CF_KCRIT_C_HEART="); print_f64(cf_daily_heart[k_crit as usize])
+    print(" K_CRIT="); print_int(k_crit)
+    print(" K_EVSI="); print_int(k_evsi)
+    print(" EVSI_DELTA_EPS="); print_f64(evsi.max_delta_eps)
+    print(" EVSI_EPS_BASE="); print_f64(evsi.eps_base_at_best)
+    print(" EVSI_EPS_REMEAS="); print_f64(evsi.eps_remeas_at_best)
+    println("")
+
+    print("CHONG_MORI_I_FACTUAL="); print_f64(cm_res.i_factual)
+    print(" I_CF="); print_f64(cm_res.i_cf)
+    print(" I_PREFIX="); print_f64(cm_res.i_prefix)
+    print(" I_JOINT="); print_f64(cm_res.i_joint)
+    print(" NAIVE="); print_f64(cm_res.naive_double_count)
+    print(" I_JOINT_Q17="); print_int(i_joint_q)
+    println("")
+
+    print("RESTORE_QUERIES="); print_int(restore_exact_queries)
+    print("/30 RESTORE_WORDS="); print_int(min_words_restored)
+    print("/32 LIOUVILLE_ERR="); print_int(max_liouville_err)
+    print(" GLOBAL_MAX_BASE_LEAK="); print_int(max_dark_leak)
+    println("")
+    println("ADR037_R5_CLINICAL_COUNTERFACTUAL_PASS")
+    0
+}

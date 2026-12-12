@@ -1,0 +1,1134 @@
+//! Pure-Sounio Cross-Silicon 4,096-Patient ADR-037 Station R5 Benchmark
+//! (x86_64 CPU == NVIDIA L4 sm_89 == Grace Blackwell GB10 sm_121)
+//!
+//! Executes 4,096 stratified CYP3A4 (PM/IM/EM/UM) x PLGA x circ28 x 32D Pathion
+//! 30-day forward + Pearl Rung-3 counterfactual abduction-intervention-probe-restore
+//! trajectories (`k_from = 7`, PLGA 75:25 0.600mg -> PLGA 90:10 0.35mm 0.300mg):
+//!   - CPU oracle uses Madaros-compiled `reversible fn clinical_32d_circ28_step`
+//!     + `counterfactual { ... }` (zero hand-written inverse, zero snapshots).
+//!   - GPU executes pure-Sounio dynamic PTX 7.5 via `__sounio_gpu_launch_ptx_1d`
+//!     using strict IEEE-754 `.rn.f64` (NO FMA contraction) and `cvt.rni.s64.f64`.
+//!   - Verifies 0-bit / 0-ULP 3-way parity, `GLOBAL_MAX_BASE_LEAK == 0`,
+//!     `MAX_LIOUVILLE_ERR == 0`, and `4096/4096` bit-exact 32/32 word restoration.
+
+// ============================================================================
+// PORTABLE LOW-LEVEL HELPERS (x86_64-linux & aarch64-linux)
+// ============================================================================
+
+fn host_arch_is_aarch64() -> bool {
+    let hdr_w = read_i64(4194320, 0)
+    let em = (hdr_w >> 16) & 65535
+    em == 183
+}
+
+fn clock_gettime_nr() -> i64 {
+    if host_arch_is_aarch64() { 113 } else { 228 }
+}
+
+fn monotonic_ns(ts_ptr: i64, nr_clk: i64) -> i64 with IO {
+    let _ = syscall6(nr_clk, 1, ts_ptr, 0, 0, 0, 0)
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn fnv1a_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = wrapping_mul(lo ^ w0, 16777619) & 2147483647
+    hi = wrapping_mul(hi ^ w1, 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+// ============================================================================
+// SHARED IEEE-754 CONSTANT TABLE (BIT-IDENTICAL ON CPU AND PTX)
+// ============================================================================
+
+fn init_r5_consts(consts: i64) with Mut {
+    // [0..17]: pure_exp Cody-Waite + degree-13 polynomial constants
+    write_f64(consts, 0,  bits_to_f64(0x40862e42fefa39ef)) // 709.782712893384
+    write_f64(consts, 1,  bits_to_f64(0xc0874910d52d3051)) // -745.1332191019412
+    write_f64(consts, 2,  bits_to_f64(0x7ff0000000000000)) // +inf overflow
+    write_f64(consts, 3,  bits_to_f64(0x3ff71547652b82fe)) // log2(e)
+    write_f64(consts, 4,  bits_to_f64(0x3fe62e42fefa3800)) // ln2_hi
+    write_f64(consts, 5,  bits_to_f64(0x3de7f7d1cf79abca)) // ln2_lo (matches 1.90821492927058770002e-10)
+    write_f64(consts, 6,  bits_to_f64(0x3de60900d8645261)) // 1.6059043836821613e-10
+    write_f64(consts, 7,  bits_to_f64(0x3e21eed8eff8d898)) // 2.0876756987868100e-09
+    write_f64(consts, 8,  bits_to_f64(0x3e5ae64567f544e4)) // 2.5052108385441720e-08
+    write_f64(consts, 9,  bits_to_f64(0x3e927e4fb7789f5c)) // 2.7557319223985888e-07
+    write_f64(consts, 10, bits_to_f64(0x3ec71de3a556c734)) // 2.7557319223985893e-06
+    write_f64(consts, 11, bits_to_f64(0x3efa01a01a01a01a)) // 2.4801587301587302e-05
+    write_f64(consts, 12, bits_to_f64(0x3f2a01a01a01a01a)) // 1.9841269841269841e-04
+    write_f64(consts, 13, bits_to_f64(0x3f56c16c16c16c17)) // 1.3888888888888889e-03
+    write_f64(consts, 14, bits_to_f64(0x3f81111111111111)) // 8.3333333333333332e-03
+    write_f64(consts, 15, bits_to_f64(0x3fa5555555555555)) // 4.1666666666666664e-02
+    write_f64(consts, 16, bits_to_f64(0x3fc5555555555555)) // 1.6666666666666666e-01
+    write_f64(consts, 17, 131072.0)
+
+    // [18..51]: clinical PLGA + CYP3A4 + circ28 constants
+    write_f64(consts, 18, 4096.0)
+    write_f64(consts, 19, 0.35)   // pheno 0: PM
+    write_f64(consts, 20, 0.65)   // pheno 1: IM
+    write_f64(consts, 21, 1.00)   // pheno 2: EM
+    write_f64(consts, 22, 1.60)   // pheno 3: UM
+    write_f64(consts, 23, 0.08)   // f_burst_0
+    write_f64(consts, 24, 1.20)   // k_burst_0
+    write_f64(consts, 25, (4.0e-4 + 3.6e-3 * 8.0) / (0.75 * 0.6)) // k_hyd_0
+    write_f64(consts, 26, 7.5)    // t_peak_0
+    write_f64(consts, 27, 6.5)    // width_0
+    write_f64(consts, 28, 0.048)  // amp_0
+    write_f64(consts, 29, 0.015)  // tail_0
+    write_f64(consts, 30, 0.06)   // f_burst_1
+    write_f64(consts, 31, 1.50)   // k_burst_1
+    write_f64(consts, 32, 1.81e-4 + 1.19e-3 * 4.0) // k_hyd_1
+    write_f64(consts, 33, 0.018)  // amp_1
+    write_f64(consts, 34, -0.045) // rate_1
+    write_f64(consts, 35, 0.008)  // tail_1
+    write_f64(consts, 36, 0.32)   // f_bl
+    write_f64(consts, 37, 0.12)   // f_bk
+    write_f64(consts, 38, 0.16)   // f_bp
+    write_f64(consts, 39, 0.55)   // cyp_clear_km
+    write_f64(consts, 40, 55.0)   // km_sat
+    write_f64(consts, 41, 0.03)   // sat_coeff
+    write_f64(consts, 42, 0.26)   // heart_in_coeff
+    write_f64(consts, 43, 0.56)   // heart_cyp_in
+    write_f64(consts, 44, 0.06)   // heart_p_coeff
+    write_f64(consts, 45, 0.58)   // heart_cyp_p
+    write_f64(consts, 46, 0.25)   // sat_k_coeff
+    write_f64(consts, 47, 0.24)   // hep_rel_coeff
+    write_f64(consts, 48, 0.70)   // hep_cyp_km
+    write_f64(consts, 49, 0.015)  // hep_b_coeff
+    write_f64(consts, 50, 40.0)   // hep_b_km
+    write_f64(consts, 51, 0.06)   // ren_rel_coeff
+    write_f64(consts, 52, 0.008)  // ren_h_coeff
+}
+
+// Write exact pure_exp constants [4..5] matching biomaterials_pareto_cyp3a4_design_l4_gb10.sio
+fn init_r5_consts_exact_exp(consts: i64) with Mut {
+    init_r5_consts(consts)
+    write_f64(consts, 0, 709.782712893384)
+    write_f64(consts, 1, -745.1332191019412)
+    write_f64(consts, 2, 1.0e308 * 10.0)
+    write_f64(consts, 3, 1.4426950408889634)
+    write_f64(consts, 4, 6.93147180369123816490e-01)
+    write_f64(consts, 5, 1.90821492927058770002e-10)
+    write_f64(consts, 6, 1.6059043836821613e-10)
+    write_f64(consts, 7, 2.0876756987868100e-09)
+    write_f64(consts, 8, 2.5052108385441720e-08)
+    write_f64(consts, 9, 2.7557319223985888e-07)
+    write_f64(consts, 10, 2.7557319223985893e-06)
+    write_f64(consts, 11, 2.4801587301587302e-05)
+    write_f64(consts, 12, 1.9841269841269841e-04)
+    write_f64(consts, 13, 1.3888888888888889e-03)
+    write_f64(consts, 14, 8.3333333333333332e-03)
+    write_f64(consts, 15, 4.1666666666666664e-02)
+    write_f64(consts, 16, 1.6666666666666666e-01)
+}
+
+var G_CONSTS_PTR: i64 = 0
+
+fn pure_exp_pow2_bit(m: i64, bit_shift: i64, f: f64) -> f64 {
+    if ((m >> bit_shift) & 1) != 0 { f } else { 1.0 }
+}
+
+fn pure_exp_pow2_pos(m: i64) -> f64 {
+    let p16 = 65536.0
+    let p32 = p16 * p16
+    let p64 = p32 * p32
+    let p128 = p64 * p64
+    let p256 = p128 * p128
+    let p512 = p256 * p256
+    let a = pure_exp_pow2_bit(m, 0, 2.0) * pure_exp_pow2_bit(m, 1, 4.0) * pure_exp_pow2_bit(m, 2, 16.0)
+    let b = pure_exp_pow2_bit(m, 3, 256.0) * pure_exp_pow2_bit(m, 4, p16)
+    let c = pure_exp_pow2_bit(m, 5, p32) * pure_exp_pow2_bit(m, 6, p64)
+    let d = pure_exp_pow2_bit(m, 7, p128) * pure_exp_pow2_bit(m, 8, p256)
+    let e = pure_exp_pow2_bit(m, 9, p512)
+    a * b * c * d * e
+}
+
+fn pure_exp_pow2(m: i64) -> f64 with Div {
+    if m >= 0 { pure_exp_pow2_pos(m) } else { 1.0 / pure_exp_pow2_pos(0 - m) }
+}
+
+fn pure_exp(x: f64) -> f64 with Div {
+    let c = G_CONSTS_PTR
+    if x > read_f64(c, 0) { return read_f64(c, 2) }
+    if x < read_f64(c, 1) { return 0.0 }
+    let q = x * read_f64(c, 3)
+    let k: i64 = if q >= 0.0 { (q + 0.5) as i64 } else { (q - 0.5) as i64 }
+    let kf = k as f64
+    let r = (x - kf * read_f64(c, 4)) - kf * read_f64(c, 5)
+    let a0 = r * read_f64(c, 6)
+    let a1 = read_f64(c, 7) + r * a0
+    let a2 = read_f64(c, 8) + r * a1
+    let a3 = read_f64(c, 9) + r * a2
+    let a4 = read_f64(c, 10) + r * a3
+    let a5 = read_f64(c, 11) + r * a4
+    let a6 = read_f64(c, 12) + r * a5
+    let a7 = read_f64(c, 13) + r * a6
+    let a8 = read_f64(c, 14) + r * a7
+    let a9 = read_f64(c, 15) + r * a8
+    let a10 = read_f64(c, 16) + r * a9
+    let a11 = 0.5 + r * a10
+    let a12 = 1.0 + r * a11
+    let p = 1.0 + r * a12
+    let k1 = k / 2
+    p * pure_exp_pow2(k1) * pure_exp_pow2(k - k1)
+}
+
+// ============================================================================
+// CPU REVERSIBLE 32D circ28 x PLGA x CYP3A4 x PATHION MODEL (SINGLE SOURCE)
+// ============================================================================
+
+fn pack_regimen(poly_id: i64, dose_ug: i64, pheno_id: i64, scale_q12: i64) -> i64 {
+    (poly_id & 3) | ((dose_ug & 4095) << 2) | ((pheno_id & 3) << 14) | ((scale_q12 & 65535) << 16)
+}
+
+fn cyp_act_from_u(u: i64) -> f64 {
+    let c = G_CONSTS_PTR
+    let pid = (u >> 14) & 3
+    read_f64(c, 19 + pid)
+}
+
+fn plga_release_ug(u: i64, day: i64) -> f64 with Div {
+    let c = G_CONSTS_PTR
+    let poly_id = u & 3
+    let dose_ug = ((u >> 2) & 4095) as f64
+    let scale_q12 = ((u >> 16) & 65535) as f64
+    let dose_scaled = dose_ug * (scale_q12 / read_f64(c, 18))
+    let df = day as f64
+    let t = df + 0.5
+    if poly_id == 0 {
+        let fb = read_f64(c, 23)
+        let kb = read_f64(c, 24)
+        let burst = dose_scaled * fb * (pure_exp(0.0 - kb * df) - pure_exp(0.0 - kb * (df + 1.0)))
+        let k_hyd = read_f64(c, 25)
+        let arg = (t - read_f64(c, 26)) / read_f64(c, 27)
+        let bulk = dose_scaled * (1.0 - fb) * (read_f64(c, 28) * pure_exp(0.0 - arg * arg) + read_f64(c, 29) * pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    } else {
+        let fb = read_f64(c, 30)
+        let kb = read_f64(c, 31)
+        let burst = dose_scaled * fb * (pure_exp(0.0 - kb * df) - pure_exp(0.0 - kb * (df + 1.0)))
+        let k_hyd = read_f64(c, 32)
+        let bulk = dose_scaled * (1.0 - fb) * (read_f64(c, 33) * pure_exp(read_f64(c, 34) * t) + read_f64(c, 35) * pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    }
+}
+
+fn pos_ug(q: i64) -> f64 with Div {
+    if q <= 0 { 0.0 } else { (q as f64) / read_f64(G_CONSTS_PTR, 17) }
+}
+
+fn rhs_heart(u: i64, rel_ug: f64, s3: i64, s16: i64, s19: i64) -> i64 with Div {
+    let c = G_CONSTS_PTR
+    let cyp = cyp_act_from_u(u)
+    let l_ug = pos_ug(s3)
+    let k_ug = pos_ug(s16)
+    let p_ug = pos_ug(s19)
+    let ccf = cyp / (read_f64(c, 39) + cyp)
+    let sat = (read_f64(c, 41) * l_ug) / (read_f64(c, 40) + l_ug)
+    let flux = (read_f64(c, 42) * rel_ug) * (1.0 - read_f64(c, 43) * ccf)
+        + read_f64(c, 44) * p_ug * (1.0 - read_f64(c, 45) * ccf)
+        - sat * k_ug * read_f64(c, 46)
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_hep(u: i64, rel_ug: f64, s1: i64) -> i64 with Div {
+    let c = G_CONSTS_PTR
+    let cyp = cyp_act_from_u(u)
+    let b_ug = pos_ug(s1)
+    let flux = read_f64(c, 47) * rel_ug * (cyp / (cyp + read_f64(c, 48)))
+        + (read_f64(c, 49) * cyp * b_ug) / (1.0 + b_ug / read_f64(c, 50))
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_ren(rel_ug: f64, s2: i64) -> i64 with Div {
+    let c = G_CONSTS_PTR
+    let h_ug = pos_ug(s2)
+    qlift_rn(read_f64(c, 51) * rel_ug + read_f64(c, 52) * h_ug, 131072)
+}
+
+fn clamp65k(x: i64) -> i64 {
+    if x > 65536 { 65536 } else if x < -65536 { -65536 } else { x }
+}
+
+reversible fn clinical_32d_circ28_step(
+    s: &![i64; 32],
+    u: i64,
+    day: i64
+) with Mut, Div {
+    let c = G_CONSTS_PTR
+    let rel_ug = plga_release_ug(u, day)
+    let dm_rel = qlift_rn(rel_ug, 131072)
+
+    s[0] -= dm_rel
+    s[1] += dm_rel
+
+    let f_bl = qlift_rn(read_f64(c, 36) * rel_ug, 131072)
+    let f_bk = qlift_rn(read_f64(c, 37) * rel_ug, 131072)
+    let f_bp = qlift_rn(read_f64(c, 38) * rel_ug, 131072)
+    s[1] -= f_bl + f_bk + f_bp
+    s[3] += f_bl
+    s[16] += f_bk
+    s[19] += f_bp
+
+    let f_bh = rhs_heart(u, rel_ug, s[3], s[16], s[19])
+    s[1] -= f_bh
+    s[2] += f_bh
+
+    let f_hep = rhs_hep(u, rel_ug, s[1])
+    let f_ren = rhs_ren(rel_ug, s[2])
+    s[3] -= f_hep
+    s[17] += f_hep
+    s[16] -= f_ren
+    s[18] += f_ren
+
+    // 32D Pathion 3-tier Ann_R(P_*) dark fibers (P_* = e_1 + e_{18})
+    let inj = (dm_rel & 0x000fffff) + ((day + 1) * 131072)
+    s[4] += inj
+    s[23] -= inj
+
+    let t0_d1 = 0 - s[5]
+    s[4] += t0_d1; s[23] -= t0_d1
+    let t0_d2 = s[4]
+    s[5] += t0_d2; s[22] += t0_d2
+    let t0_d3 = 0 - s[5]
+    s[4] += t0_d3; s[23] -= t0_d3
+
+    let t1_d1 = 0 - s[7]
+    s[6] += t1_d1; s[21] -= t1_d1
+    let t1_d2 = s[6]
+    s[7] += t1_d2; s[20] += t1_d2
+
+    let e0 = clamp65k(s[4])
+    s[6] += e0; s[21] -= e0
+    let e1 = clamp65k(s[5])
+    s[7] += e1; s[20] += e1
+    let e2 = clamp65k(s[6])
+    s[8] += e2; s[27] -= e2
+    let e3 = 0 - clamp65k(s[7])
+    s[8] += e3; s[27] -= e3
+
+    let t2_a1 = 0 - s[9]
+    s[8] += t2_a1; s[27] -= t2_a1
+    let t2_a2 = s[8]
+    s[9] += t2_a2; s[26] += t2_a2
+
+    let t3_d1 = 0 - s[11]
+    s[10] += t3_d1; s[25] -= t3_d1
+    let t3_d2 = s[10]
+    s[11] += t3_d2; s[24] += t3_d2
+
+    let e4 = clamp65k(s[8])
+    s[10] += e4; s[25] -= e4
+    let e5 = clamp65k(s[9])
+    s[11] += e5; s[24] += e5
+    let e6 = 0 - clamp65k(s[10])
+    s[12] += e6; s[31] -= e6
+    let e7 = clamp65k(s[11])
+    s[13] += e7; s[30] += e7
+
+    let t4_d1 = 0 - s[13]
+    s[12] += t4_d1; s[31] -= t4_d1
+    let t4_d2 = s[12]
+    s[13] += t4_d2; s[30] += t4_d2
+
+    let e8 = clamp65k(s[12])
+    s[14] += e8; s[29] -= e8
+    let e9 = clamp65k(s[13])
+    s[15] += e9; s[28] += e9
+}
+
+fn probe_heart_mass_q17(s: &![i64; 32]) -> i64 {
+    (*s)[2]
+}
+
+// Exact P_* = e_1 + e_{18} annihilator residual over the 12 canonical pairs:
+// P_* * delta_dark == 0 iff each pair (c_k, d_k, s_k) satisfies delta[d_k] == s_k * delta[c_k].
+fn dark_annihilator_leak_32(s: &[i64; 32]) -> i64 {
+    var leak: i64 = 0
+    if (*s)[23] != 0 - (*s)[4] { leak = leak + 1 }
+    if (*s)[22] != (*s)[5] { leak = leak + 1 }
+    if (*s)[21] != 0 - (*s)[6] { leak = leak + 1 }
+    if (*s)[20] != (*s)[7] { leak = leak + 1 }
+    if (*s)[27] != 0 - (*s)[8] { leak = leak + 1 }
+    if (*s)[26] != (*s)[9] { leak = leak + 1 }
+    if (*s)[25] != 0 - (*s)[10] { leak = leak + 1 }
+    if (*s)[24] != (*s)[11] { leak = leak + 1 }
+    if (*s)[31] != 0 - (*s)[12] { leak = leak + 1 }
+    if (*s)[30] != (*s)[13] { leak = leak + 1 }
+    if (*s)[29] != 0 - (*s)[14] { leak = leak + 1 }
+    if (*s)[28] != (*s)[15] { leak = leak + 1 }
+    leak
+}
+
+fn patient_scale_q12(pid: i64) -> i64 {
+    var z = wrapping_mul(pid + 1, 7046029254386353131)
+    z = wrapping_mul(z ^ (z >> 30), 0 - 4658895280553007687)
+    z = wrapping_mul(z ^ (z >> 27), 0 - 7723592293110705685)
+    z = z ^ (z >> 31)
+    let u0 = z & 511
+    let u1 = (z >> 9) & 511
+    let u2 = (z >> 18) & 511
+    let u3 = (z >> 27) & 511
+    // Centered around 4096 (= 1.000x) in [3072..5116] (~0.75x..1.25x)
+    3072 + u0 + u1 + u2 + u3
+}
+
+fn run_cpu_cohort(
+    n_patients: i64,
+    k_from: i64,
+    out_buf: i64
+) with Mut, Div, Panic {
+    var pid: i64 = 0
+    while pid < n_patients {
+        let pheno_id = pid & 3
+        let scale_q12 = patient_scale_q12(pid)
+        let u_obs = pack_regimen(0, 600, pheno_id, scale_q12)
+        let u_cf = pack_regimen(1, 300, pheno_id, scale_q12)
+
+        var obs_u: [i64; 30] = [0; 30]
+        var cf_u: [i64; 30] = [0; 30]
+        var d: i64 = 0
+        while d < 30 {
+            obs_u[d as usize] = u_obs
+            cf_u[d as usize] = u_cf
+            d = d + 1
+        }
+
+        var st: [i64; 32] = [0; 32]
+        st[0] = 1000 * 131072
+        let init_mass = st[0]
+        var max_l_err: i64 = 0
+        var max_d_leak: i64 = 0
+
+        d = 0
+        while d < 30 {
+            clinical_32d_circ28_step(&!st, obs_u[d as usize], d)
+            let tot = st[0] + st[1] + st[2] + st[3] + st[16] + st[17] + st[18] + st[19]
+            let le = if tot >= init_mass { tot - init_mass } else { init_mass - tot }
+            if le > max_l_err { max_l_err = le }
+            let dl = dark_annihilator_leak_32(&st)
+            if dl > max_d_leak { max_d_leak = dl }
+            d = d + 1
+        }
+
+        let obs_heart = st[2]
+        var saved: [i64; 32] = [0; 32]
+        var i: i64 = 0
+        while i < 32 { saved[i as usize] = st[i as usize]; i = i + 1 }
+
+        // Keep invert reachable in multi-module / dead-code pruning & exercise exact adjoint
+        if pid == 0 {
+            var rt_s: [i64; 32] = [0; 32]
+            i = 0
+            while i < 32 { rt_s[i as usize] = st[i as usize]; i = i + 1 }
+            invert clinical_32d_circ28_step(&!rt_s, obs_u[29], 29)
+            clinical_32d_circ28_step(&!rt_s, obs_u[29], 29)
+            i = 0
+            while i < 32 {
+                if rt_s[i as usize] != saved[i as usize] { max_l_err = max_l_err + 1 }
+                i = i + 1
+            }
+        }
+
+        let cf_heart = counterfactual {
+            state: &!st,
+            step: clinical_32d_circ28_step,
+            observed: obs_u,
+            intervention: cf_u,
+            from: k_from,
+            horizon: 30,
+            probe: probe_heart_mass_q17
+        }
+
+        var diff_words: i64 = 0
+        var sh: i64 = 2166136261
+        i = 0
+        while i < 32 {
+            if st[i as usize] != saved[i as usize] { diff_words = diff_words + 1 }
+            sh = fnv1a_step(sh, st[i as usize])
+            i = i + 1
+        }
+
+        let base = pid * 6
+        write_i64(out_buf, base + 0, obs_heart)
+        write_i64(out_buf, base + 1, cf_heart)
+        write_i64(out_buf, base + 2, diff_words)
+        write_i64(out_buf, base + 3, max_l_err)
+        write_i64(out_buf, base + 4, max_d_leak)
+        write_i64(out_buf, base + 5, sh)
+        pid = pid + 1
+    }
+}
+
+// ============================================================================
+// PURE-SOUNIO PTX 7.5 CODEGEN (.rn.f64 NO FMA, EXACT BIT PARITY WITH CPU)
+// ============================================================================
+
+fn ptx_emit_exp() -> string {
+    var s = ".func (.reg .f64 r_out) ptx_exp (.reg .f64 r_x, .reg .u64 r_c) {\n"
+    s = str_concat(s, "    .reg .pred %p<4>;\n    .reg .s64 %s<8>;\n    .reg .f64 %f<22>;\n")
+    s = str_concat(s, "    ld.global.f64 %f0, [r_c+0];\n    setp.gt.f64 %p0, r_x, %f0;\n    @%p0 bra L_exp_ovf;\n")
+    s = str_concat(s, "    ld.global.f64 %f0, [r_c+8];\n    setp.lt.f64 %p0, r_x, %f0;\n    @%p0 bra L_exp_unf;\n")
+    s = str_concat(s, "    ld.global.f64 %f0, [r_c+24];\n    mul.rn.f64 %f1, r_x, %f0;\n")
+    s = str_concat(s, "    setp.ge.f64 %p0, %f1, 0d0000000000000000;\n")
+    s = str_concat(s, "    add.rn.f64 %f2, %f1, 0d3fe0000000000000;\n    sub.rn.f64 %f3, %f1, 0d3fe0000000000000;\n")
+    s = str_concat(s, "    selp.f64 %f2, %f2, %f3, %p0;\n    cvt.rzi.s64.f64 %s0, %f2;\n    cvt.rn.f64.s64 %f2, %s0;\n")
+    s = str_concat(s, "    ld.global.f64 %f3, [r_c+32];\n    ld.global.f64 %f4, [r_c+40];\n")
+    s = str_concat(s, "    mul.rn.f64 %f5, %f2, %f3;\n    sub.rn.f64 %f5, r_x, %f5;\n    mul.rn.f64 %f6, %f2, %f4;\n    sub.rn.f64 %f7, %f5, %f6;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+48];\n    mul.rn.f64 %f9, %f7, %f8;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+56];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+64];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+72];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+80];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+88];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+96];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+104];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+112];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+120];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+128];\n    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, %f8, %f10;\n")
+    s = str_concat(s, "    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, 0d3fe0000000000000, %f10;\n")
+    s = str_concat(s, "    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f9, 0d3ff0000000000000, %f10;\n")
+    s = str_concat(s, "    mul.rn.f64 %f10, %f7, %f9;\n    add.rn.f64 %f11, 0d3ff0000000000000, %f10;\n")
+    s = str_concat(s, "    div.s64 %s1, %s0, 2;\n    sub.s64 %s2, %s0, %s1;\n")
+    s = str_concat(s, "    mov.s64 %s3, 0;\n    mov.f64 %f12, 0d3ff0000000000000;\n    mov.f64 %f13, 0d3ff0000000000000;\n")
+    s = str_concat(s, "L_pow2_pair:\n    setp.eq.s64 %p0, %s3, 0;\n    selp.s64 %s4, %s1, %s2, %p0;\n")
+    s = str_concat(s, "    setp.lt.s64 %p1, %s4, 0;\n    neg.s64 %s5, %s4;\n    selp.s64 %s4, %s5, %s4, %p1;\n")
+    s = str_concat(s, "    mov.f64 %f14, 0d40f0000000000000;\n    mul.rn.f64 %f15, %f14, %f14;\n")
+    s = str_concat(s, "    mul.rn.f64 %f16, %f15, %f15;\n    mul.rn.f64 %f17, %f16, %f16;\n")
+    s = str_concat(s, "    mul.rn.f64 %f18, %f17, %f17;\n    mul.rn.f64 %f19, %f18, %f18;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 1;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f20, 0d4000000000000000, 0d3ff0000000000000, %p2;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 2;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f21, 0d4010000000000000, 0d3ff0000000000000, %p2;\n    mul.rn.f64 %f20, %f20, %f21;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 4;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f21, 0d4030000000000000, 0d3ff0000000000000, %p2;\n    mul.rn.f64 %f20, %f20, %f21;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 8;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f0, 0d4070000000000000, 0d3ff0000000000000, %p2;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 16;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f21, %f14, 0d3ff0000000000000, %p2;\n    mul.rn.f64 %f0, %f0, %f21;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 32;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f1, %f15, 0d3ff0000000000000, %p2;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 64;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f21, %f16, 0d3ff0000000000000, %p2;\n    mul.rn.f64 %f1, %f1, %f21;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 128;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f2, %f17, 0d3ff0000000000000, %p2;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 256;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f21, %f18, 0d3ff0000000000000, %p2;\n    mul.rn.f64 %f2, %f2, %f21;\n")
+    s = str_concat(s, "    and.b64 %s6, %s4, 512;\n    setp.ne.s64 %p2, %s6, 0;\n    selp.f64 %f3, %f19, 0d3ff0000000000000, %p2;\n")
+    s = str_concat(s, "    mul.rn.f64 %f20, %f20, %f0;\n    mul.rn.f64 %f20, %f20, %f1;\n    mul.rn.f64 %f20, %f20, %f2;\n    mul.rn.f64 %f20, %f20, %f3;\n")
+    s = str_concat(s, "    div.rn.f64 %f21, 0d3ff0000000000000, %f20;\n    selp.f64 %f20, %f21, %f20, %p1;\n")
+    s = str_concat(s, "    selp.f64 %f12, %f20, %f12, %p0;\n    selp.f64 %f13, %f13, %f20, %p0;\n")
+    s = str_concat(s, "    add.s64 %s3, %s3, 1;\n    setp.lt.s64 %p0, %s3, 2;\n    @%p0 bra L_pow2_pair;\n")
+    s = str_concat(s, "    mul.rn.f64 %f11, %f11, %f12;\n    mul.rn.f64 r_out, %f11, %f13;\n    ret;\n")
+    s = str_concat(s, "L_exp_ovf:\n    ld.global.f64 r_out, [r_c+16];\n    ret;\n")
+    str_concat(s, "L_exp_unf:\n    mov.f64 r_out, 0d0000000000000000;\n    ret;\n}\n\n")
+}
+
+fn ptx_emit_plga_rel() -> string {
+    var s = ".func (.reg .f64 r_out) ptx_plga_rel (.reg .s64 r_u, .reg .s64 r_day, .reg .u64 r_c) {\n"
+    s = str_concat(s, "    .reg .pred %p<2>;\n    .reg .s64 %s<4>;\n    .reg .f64 %f<18>;\n")
+    s = str_concat(s, "    and.b64 %s0, r_u, 3;\n")
+    s = str_concat(s, "    shr.s64 %s1, r_u, 2;\n    and.b64 %s1, %s1, 4095;\n    cvt.rn.f64.s64 %f0, %s1;\n")
+    s = str_concat(s, "    shr.s64 %s2, r_u, 16;\n    and.b64 %s2, %s2, 65535;\n    cvt.rn.f64.s64 %f1, %s2;\n")
+    s = str_concat(s, "    ld.global.f64 %f2, [r_c+144];\n    div.rn.f64 %f1, %f1, %f2;\n    mul.rn.f64 %f0, %f0, %f1;\n")
+    s = str_concat(s, "    cvt.rn.f64.s64 %f3, r_day;\n    add.rn.f64 %f4, %f3, 0d3fe0000000000000;\n")
+    s = str_concat(s, "    setp.eq.s64 %p0, %s0, 0;\n    @!%p0 bra L_rel_poly1;\n")
+    // poly 0: PLGA 75:25
+    s = str_concat(s, "    ld.global.f64 %f5, [r_c+184];\n    ld.global.f64 %f6, [r_c+192];\n")
+    s = str_concat(s, "    mul.rn.f64 %f7, %f6, %f3;\n    sub.rn.f64 %f7, 0d0000000000000000, %f7;\n    call.uni (%f8), ptx_exp, (%f7, r_c);\n")
+    s = str_concat(s, "    add.rn.f64 %f9, %f3, 0d3ff0000000000000;\n    mul.rn.f64 %f7, %f6, %f9;\n    sub.rn.f64 %f7, 0d0000000000000000, %f7;\n    call.uni (%f9), ptx_exp, (%f7, r_c);\n")
+    s = str_concat(s, "    sub.rn.f64 %f8, %f8, %f9;\n    mul.rn.f64 %f10, %f0, %f5;\n    mul.rn.f64 %f10, %f10, %f8;\n")
+    s = str_concat(s, "    ld.global.f64 %f11, [r_c+200];\n    ld.global.f64 %f12, [r_c+208];\n    ld.global.f64 %f13, [r_c+216];\n")
+    s = str_concat(s, "    sub.rn.f64 %f14, %f4, %f12;\n    div.rn.f64 %f14, %f14, %f13;\n    mul.rn.f64 %f14, %f14, %f14;\n")
+    s = str_concat(s, "    sub.rn.f64 %f14, 0d0000000000000000, %f14;\n    call.uni (%f15), ptx_exp, (%f14, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f16, [r_c+224];\n    mul.rn.f64 %f15, %f16, %f15;\n")
+    s = str_concat(s, "    mul.rn.f64 %f14, %f11, %f4;\n    sub.rn.f64 %f14, 0d0000000000000000, %f14;\n    call.uni (%f16), ptx_exp, (%f14, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f17, [r_c+232];\n    mul.rn.f64 %f16, %f17, %f16;\n")
+    s = str_concat(s, "    add.rn.f64 %f15, %f15, %f16;\n    sub.rn.f64 %f14, 0d3ff0000000000000, %f5;\n")
+    s = str_concat(s, "    mul.rn.f64 %f14, %f0, %f14;\n    mul.rn.f64 %f14, %f14, %f15;\n")
+    s = str_concat(s, "    add.rn.f64 r_out, %f10, %f14;\n    ret;\n")
+    // poly 1: PLGA 90:10
+    s = str_concat(s, "L_rel_poly1:\n    ld.global.f64 %f5, [r_c+240];\n    ld.global.f64 %f6, [r_c+248];\n")
+    s = str_concat(s, "    mul.rn.f64 %f7, %f6, %f3;\n    sub.rn.f64 %f7, 0d0000000000000000, %f7;\n    call.uni (%f8), ptx_exp, (%f7, r_c);\n")
+    s = str_concat(s, "    add.rn.f64 %f9, %f3, 0d3ff0000000000000;\n    mul.rn.f64 %f7, %f6, %f9;\n    sub.rn.f64 %f7, 0d0000000000000000, %f7;\n    call.uni (%f9), ptx_exp, (%f7, r_c);\n")
+    s = str_concat(s, "    sub.rn.f64 %f8, %f8, %f9;\n    mul.rn.f64 %f10, %f0, %f5;\n    mul.rn.f64 %f10, %f10, %f8;\n")
+    s = str_concat(s, "    ld.global.f64 %f11, [r_c+256];\n    ld.global.f64 %f12, [r_c+264];\n    ld.global.f64 %f13, [r_c+272];\n")
+    s = str_concat(s, "    mul.rn.f64 %f14, %f13, %f4;\n    call.uni (%f15), ptx_exp, (%f14, r_c);\n    mul.rn.f64 %f15, %f12, %f15;\n")
+    s = str_concat(s, "    mul.rn.f64 %f14, %f11, %f4;\n    sub.rn.f64 %f14, 0d0000000000000000, %f14;\n    call.uni (%f16), ptx_exp, (%f14, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f17, [r_c+280];\n    mul.rn.f64 %f16, %f17, %f16;\n")
+    s = str_concat(s, "    add.rn.f64 %f15, %f15, %f16;\n    sub.rn.f64 %f14, 0d3ff0000000000000, %f5;\n")
+    s = str_concat(s, "    mul.rn.f64 %f14, %f0, %f14;\n    mul.rn.f64 %f14, %f14, %f15;\n")
+    str_concat(s, "    add.rn.f64 r_out, %f10, %f14;\n    ret;\n}\n\n")
+}
+
+fn ptx_emit_helpers() -> string {
+    var s = ".func (.reg .f64 r_out) ptx_pos_ug (.reg .s64 r_q, .reg .u64 r_c) {\n"
+    s = str_concat(s, "    .reg .pred %p<2>;\n    .reg .f64 %f<2>;\n")
+    s = str_concat(s, "    setp.le.s64 %p0, r_q, 0;\n    @%p0 bra L_pu_zero;\n")
+    s = str_concat(s, "    cvt.rn.f64.s64 %f0, r_q;\n    ld.global.f64 %f1, [r_c+136];\n    div.rn.f64 r_out, %f0, %f1;\n    ret;\n")
+    s = str_concat(s, "L_pu_zero:\n    mov.f64 r_out, 0d0000000000000000;\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .s64 r_out) ptx_qlift_rn (.reg .f64 r_val, .reg .u64 r_c) {\n")
+    s = str_concat(s, "    .reg .f64 %f<2>;\n    ld.global.f64 %f0, [r_c+136];\n    mul.rn.f64 %f1, r_val, %f0;\n    cvt.rni.s64.f64 r_out, %f1;\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .f64 r_out) ptx_cyp_act (.reg .s64 r_u, .reg .u64 r_c) {\n")
+    s = str_concat(s, "    .reg .s64 %s<2>;\n    .reg .u64 %u<2>;\n")
+    s = str_concat(s, "    shr.s64 %s0, r_u, 14;\n    and.b64 %s0, %s0, 3;\n    add.s64 %s0, %s0, 19;\n    shl.b64 %s0, %s0, 3;\n")
+    s = str_concat(s, "    cvt.u64.s64 %u0, %s0;\n    add.u64 %u0, r_c, %u0;\n    ld.global.f64 r_out, [%u0];\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .s64 r_out) ptx_rhs_heart (.reg .s64 r_u, .reg .f64 r_rel, .reg .s64 r_s3, .reg .s64 r_s16, .reg .s64 r_s19, .reg .u64 r_c) {\n")
+    s = str_concat(s, "    .reg .f64 %f<16>;\n")
+    s = str_concat(s, "    call.uni (%f0), ptx_cyp_act, (r_u, r_c);\n")
+    s = str_concat(s, "    call.uni (%f1), ptx_pos_ug, (r_s3, r_c);\n")
+    s = str_concat(s, "    call.uni (%f2), ptx_pos_ug, (r_s16, r_c);\n")
+    s = str_concat(s, "    call.uni (%f3), ptx_pos_ug, (r_s19, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f4, [r_c+312];\n    add.rn.f64 %f4, %f4, %f0;\n    div.rn.f64 %f4, %f0, %f4;\n") // ccf
+    s = str_concat(s, "    ld.global.f64 %f5, [r_c+328];\n    mul.rn.f64 %f5, %f5, %f1;\n")
+    s = str_concat(s, "    ld.global.f64 %f6, [r_c+320];\n    add.rn.f64 %f6, %f6, %f1;\n    div.rn.f64 %f5, %f5, %f6;\n") // sat
+    s = str_concat(s, "    ld.global.f64 %f6, [r_c+336];\n    mul.rn.f64 %f6, %f6, r_rel;\n")
+    s = str_concat(s, "    ld.global.f64 %f7, [r_c+344];\n    mul.rn.f64 %f7, %f7, %f4;\n    sub.rn.f64 %f7, 0d3ff0000000000000, %f7;\n    mul.rn.f64 %f6, %f6, %f7;\n")
+    s = str_concat(s, "    ld.global.f64 %f8, [r_c+352];\n    mul.rn.f64 %f8, %f8, %f3;\n")
+    s = str_concat(s, "    ld.global.f64 %f9, [r_c+360];\n    mul.rn.f64 %f9, %f9, %f4;\n    sub.rn.f64 %f9, 0d3ff0000000000000, %f9;\n    mul.rn.f64 %f8, %f8, %f9;\n")
+    s = str_concat(s, "    ld.global.f64 %f10, [r_c+368];\n    mul.rn.f64 %f10, %f5, %f2;\n    ld.global.f64 %f11, [r_c+368];\n    mul.rn.f64 %f10, %f10, %f11;\n")
+    s = str_concat(s, "    add.rn.f64 %f6, %f6, %f8;\n    sub.rn.f64 %f6, %f6, %f10;\n")
+    s = str_concat(s, "    call.uni (r_out), ptx_qlift_rn, (%f6, r_c);\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .s64 r_out) ptx_rhs_hep (.reg .s64 r_u, .reg .f64 r_rel, .reg .s64 r_s1, .reg .u64 r_c) {\n")
+    s = str_concat(s, "    .reg .f64 %f<10>;\n")
+    s = str_concat(s, "    call.uni (%f0), ptx_cyp_act, (r_u, r_c);\n")
+    s = str_concat(s, "    call.uni (%f1), ptx_pos_ug, (r_s1, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f2, [r_c+376];\n    mul.rn.f64 %f2, %f2, r_rel;\n")
+    s = str_concat(s, "    ld.global.f64 %f3, [r_c+384];\n    add.rn.f64 %f3, %f0, %f3;\n    div.rn.f64 %f3, %f0, %f3;\n    mul.rn.f64 %f2, %f2, %f3;\n")
+    s = str_concat(s, "    ld.global.f64 %f4, [r_c+392];\n    mul.rn.f64 %f4, %f4, %f0;\n    mul.rn.f64 %f4, %f4, %f1;\n")
+    s = str_concat(s, "    ld.global.f64 %f5, [r_c+400];\n    div.rn.f64 %f5, %f1, %f5;\n    add.rn.f64 %f5, 0d3ff0000000000000, %f5;\n    div.rn.f64 %f4, %f4, %f5;\n")
+    s = str_concat(s, "    add.rn.f64 %f2, %f2, %f4;\n    call.uni (r_out), ptx_qlift_rn, (%f2, r_c);\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .s64 r_out) ptx_rhs_ren (.reg .f64 r_rel, .reg .s64 r_s2, .reg .u64 r_c) {\n")
+    s = str_concat(s, "    .reg .f64 %f<6>;\n")
+    s = str_concat(s, "    call.uni (%f0), ptx_pos_ug, (r_s2, r_c);\n")
+    s = str_concat(s, "    ld.global.f64 %f1, [r_c+408];\n    mul.rn.f64 %f1, %f1, r_rel;\n")
+    s = str_concat(s, "    ld.global.f64 %f2, [r_c+416];\n    mul.rn.f64 %f2, %f2, %f0;\n")
+    s = str_concat(s, "    add.rn.f64 %f1, %f1, %f2;\n    call.uni (r_out), ptx_qlift_rn, (%f1, r_c);\n    ret;\n}\n\n")
+
+    s = str_concat(s, ".func (.reg .s64 r_out) ptx_clamp65k (.reg .s64 r_x) {\n")
+    s = str_concat(s, "    .reg .s64 %s<2>;\n    min.s64 %s0, r_x, 65536;\n    max.s64 r_out, %s0, -65536;\n    ret;\n}\n\n")
+    s
+}
+
+fn digit_to_str(d: i64) -> string {
+    if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" }
+    else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" }
+    else if d == 8 { "8" } else { "9" }
+}
+
+fn i64_to_str(n_in: i64) -> string with Mut, Div {
+    if n_in == 0 { return "0" }
+    var n = n_in
+    var neg = false
+    if n < 0 { neg = true; n = 0 - n }
+    var res = ""
+    while n > 0 {
+        res = str_concat(digit_to_str(n % 10), res)
+        n = n / 10
+    }
+    if neg { str_concat("-", res) } else { res }
+}
+
+fn ptx_emit_pair_add(ca: i64, da: i64, sgn_a: i64, val_reg: string, inv: bool) -> string with Mut, Div {
+    let off_c = i64_to_str(ca * 8)
+    let off_d = i64_to_str(da * 8)
+    let op_c = if inv { "sub.s64" } else { "add.s64" }
+    let op_d = if inv {
+        if sgn_a > 0 { "sub.s64" } else { "add.s64" }
+    } else {
+        if sgn_a > 0 { "add.s64" } else { "sub.s64" }
+    }
+    var s = str_concat("    ld.local.s64 %st0, [r_s+", str_concat(off_c, "];\n"))
+    s = str_concat(s, str_concat("    ", str_concat(op_c, str_concat(" %st0, %st0, ", str_concat(val_reg, ";\n")))))
+    s = str_concat(s, str_concat("    st.local.s64 [r_s+", str_concat(off_c, "], %st0;\n")))
+    s = str_concat(s, str_concat("    ld.local.s64 %st0, [r_s+", str_concat(off_d, "];\n")))
+    s = str_concat(s, str_concat("    ", str_concat(op_d, str_concat(" %st0, %st0, ", str_concat(val_reg, ";\n")))))
+    str_concat(s, str_concat("    st.local.s64 [r_s+", str_concat(off_d, "], %st0;\n")))
+}
+
+fn ptx_emit_step_fn(inv: bool) -> string with Mut, Div {
+    var s = if inv {
+        ".func ptx_step_inv (.reg .u64 r_s, .reg .s64 r_u, .reg .s64 r_day, .reg .u64 r_c) {\n"
+    } else {
+        ".func ptx_step_fwd (.reg .u64 r_s, .reg .s64 r_u, .reg .s64 r_day, .reg .u64 r_c) {\n"
+    }
+    s = str_concat(s, "    .reg .s64 %st<10>;\n    .reg .s64 %d<10>;\n    .reg .f64 %f<6>;\n")
+    s = str_concat(s, "    call.uni (%f0), ptx_plga_rel, (r_u, r_day, r_c);\n")
+    s = str_concat(s, "    call.uni (%d0), ptx_qlift_rn, (%f0, r_c);\n")
+
+    if !inv {
+        // Part A forward
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+0];\n    sub.s64 %st0, %st0, %d0;\n    st.local.s64 [r_s+0], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    add.s64 %st0, %st0, %d0;\n    st.local.s64 [r_s+8], %st0;\n")
+
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+288];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d1), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+296];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d2), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+304];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d3), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    add.s64 %d4, %d1, %d2;\n    add.s64 %d4, %d4, %d3;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    sub.s64 %st0, %st0, %d4;\n    st.local.s64 [r_s+8], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+24];\n    add.s64 %st0, %st0, %d1;\n    st.local.s64 [r_s+24], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+128];\n    add.s64 %st0, %st0, %d2;\n    st.local.s64 [r_s+128], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+152];\n    add.s64 %st0, %st0, %d3;\n    st.local.s64 [r_s+152], %st0;\n")
+
+        s = str_concat(s, "    ld.local.s64 %st1, [r_s+24];\n    ld.local.s64 %st2, [r_s+128];\n    ld.local.s64 %st3, [r_s+152];\n")
+        s = str_concat(s, "    call.uni (%d5), ptx_rhs_heart, (r_u, %f0, %st1, %st2, %st3, r_c);\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    sub.s64 %st0, %st0, %d5;\n    st.local.s64 [r_s+8], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+16];\n    add.s64 %st0, %st0, %d5;\n    st.local.s64 [r_s+16], %st0;\n")
+
+        s = str_concat(s, "    ld.local.s64 %st1, [r_s+8];\n    ld.local.s64 %st2, [r_s+16];\n")
+        s = str_concat(s, "    call.uni (%d6), ptx_rhs_hep, (r_u, %f0, %st1, r_c);\n")
+        s = str_concat(s, "    call.uni (%d7), ptx_rhs_ren, (%f0, %st2, r_c);\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+24];\n    sub.s64 %st0, %st0, %d6;\n    st.local.s64 [r_s+24], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+136];\n    add.s64 %st0, %st0, %d6;\n    st.local.s64 [r_s+136], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+128];\n    sub.s64 %st0, %st0, %d7;\n    st.local.s64 [r_s+128], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+144];\n    add.s64 %st0, %st0, %d7;\n    st.local.s64 [r_s+144], %st0;\n")
+
+        // Part B forward (Pathion 3-tier Ann_R(P_*))
+        s = str_concat(s, "    and.b64 %d1, %d0, 1048575;\n    add.s64 %d2, r_day, 1;\n    mul.lo.s64 %d2, %d2, 131072;\n    add.s64 %d1, %d1, %d2;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+32];\n")
+        s = str_concat(s, ptx_emit_pair_add(5, 22, 1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", false))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+56];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(6, 21, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+48];\n")
+        s = str_concat(s, ptx_emit_pair_add(7, 20, 1, "%d1", false))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+32];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(6, 21, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(7, 20, 1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+48];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+56];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n    neg.s64 %d1, %d1;\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", false))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+72];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+64];\n")
+        s = str_concat(s, ptx_emit_pair_add(9, 26, 1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+88];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(10, 25, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+80];\n")
+        s = str_concat(s, ptx_emit_pair_add(11, 24, 1, "%d1", false))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+64];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(10, 25, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+72];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(11, 24, 1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+80];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n    neg.s64 %d1, %d1;\n")
+        s = str_concat(s, ptx_emit_pair_add(12, 31, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+88];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(13, 30, 1, "%d1", false))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+104];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(12, 31, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+96];\n")
+        s = str_concat(s, ptx_emit_pair_add(13, 30, 1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+96];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(14, 29, -1, "%d1", false))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+104];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(15, 28, 1, "%d1", false))
+    } else {
+        // Exact statement-reversed adjoint of Part B then Part A
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+104];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(15, 28, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+96];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(14, 29, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+96];\n")
+        s = str_concat(s, ptx_emit_pair_add(13, 30, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+104];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(12, 31, -1, "%d1", true))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+88];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(13, 30, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+80];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n    neg.s64 %d1, %d1;\n")
+        s = str_concat(s, ptx_emit_pair_add(12, 31, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+72];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(11, 24, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+64];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(10, 25, -1, "%d1", true))
+
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+80];\n")
+        s = str_concat(s, ptx_emit_pair_add(11, 24, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+88];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(10, 25, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+64];\n")
+        s = str_concat(s, ptx_emit_pair_add(9, 26, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+72];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", true))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+56];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n    neg.s64 %d1, %d1;\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+48];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(8, 27, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(7, 20, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+32];\n    call.uni (%d1), ptx_clamp65k, (%st0);\n")
+        s = str_concat(s, ptx_emit_pair_add(6, 21, -1, "%d1", true))
+
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+48];\n")
+        s = str_concat(s, ptx_emit_pair_add(7, 20, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+56];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(6, 21, -1, "%d1", true))
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %d1, [r_s+32];\n")
+        s = str_concat(s, ptx_emit_pair_add(5, 22, 1, "%d1", true))
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+40];\n    neg.s64 %d1, %st0;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", true))
+        s = str_concat(s, "    and.b64 %d1, %d0, 1048575;\n    add.s64 %d2, r_day, 1;\n    mul.lo.s64 %d2, %d2, 131072;\n    add.s64 %d1, %d1, %d2;\n")
+        s = str_concat(s, ptx_emit_pair_add(4, 23, -1, "%d1", true))
+
+        // Part A inverse
+        s = str_concat(s, "    ld.local.s64 %st1, [r_s+8];\n    ld.local.s64 %st2, [r_s+16];\n")
+        s = str_concat(s, "    call.uni (%d6), ptx_rhs_hep, (r_u, %f0, %st1, r_c);\n")
+        s = str_concat(s, "    call.uni (%d7), ptx_rhs_ren, (%f0, %st2, r_c);\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+144];\n    sub.s64 %st0, %st0, %d7;\n    st.local.s64 [r_s+144], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+128];\n    add.s64 %st0, %st0, %d7;\n    st.local.s64 [r_s+128], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+136];\n    sub.s64 %st0, %st0, %d6;\n    st.local.s64 [r_s+136], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+24];\n    add.s64 %st0, %st0, %d6;\n    st.local.s64 [r_s+24], %st0;\n")
+
+        s = str_concat(s, "    ld.local.s64 %st1, [r_s+24];\n    ld.local.s64 %st2, [r_s+128];\n    ld.local.s64 %st3, [r_s+152];\n")
+        s = str_concat(s, "    call.uni (%d5), ptx_rhs_heart, (r_u, %f0, %st1, %st2, %st3, r_c);\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+16];\n    sub.s64 %st0, %st0, %d5;\n    st.local.s64 [r_s+16], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    add.s64 %st0, %st0, %d5;\n    st.local.s64 [r_s+8], %st0;\n")
+
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+288];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d1), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+296];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d2), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    ld.global.f64 %f1, [r_c+304];\n    mul.rn.f64 %f2, %f1, %f0;\n    call.uni (%d3), ptx_qlift_rn, (%f2, r_c);\n")
+        s = str_concat(s, "    add.s64 %d4, %d1, %d2;\n    add.s64 %d4, %d4, %d3;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+152];\n    sub.s64 %st0, %st0, %d3;\n    st.local.s64 [r_s+152], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+128];\n    sub.s64 %st0, %st0, %d2;\n    st.local.s64 [r_s+128], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+24];\n    sub.s64 %st0, %st0, %d1;\n    st.local.s64 [r_s+24], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    add.s64 %st0, %st0, %d4;\n    st.local.s64 [r_s+8], %st0;\n")
+
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+8];\n    sub.s64 %st0, %st0, %d0;\n    st.local.s64 [r_s+8], %st0;\n")
+        s = str_concat(s, "    ld.local.s64 %st0, [r_s+0];\n    add.s64 %st0, %st0, %d0;\n    st.local.s64 [r_s+0], %st0;\n")
+    }
+    str_concat(s, "    ret;\n}\n\n")
+}
+
+fn ptx_emit_kernel() -> string {
+    var s = ".visible .entry r5_cohort_kernel(\n"
+    s = str_concat(s, "    .param .u64 p_consts,\n    .param .u64 p_out,\n    .param .u64 p_k_from,\n    .param .u64 p_n_patients,\n    .param .u64 p_unused\n) {\n")
+    s = str_concat(s, "    .local .align 8 .s64 ls[32];\n    .local .align 8 .s64 lsaved[32];\n")
+    s = str_concat(s, "    .reg .pred %p<4>;\n    .reg .b32 %r<5>;\n    .reg .u64 %ru<12>;\n    .reg .s64 %rs<28>;\n")
+    s = str_concat(s, "    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n")
+    s = str_concat(s, "    mad.lo.u32 %r0, %r0, %r1, %r2;\n    cvt.s64.u32 %rs0, %r0;\n")
+    s = str_concat(s, "    ld.param.u64 %ru0, [p_n_patients];\n    cvt.s64.u64 %rs1, %ru0;\n")
+    s = str_concat(s, "    setp.ge.s64 %p0, %rs0, %rs1;\n    @%p0 bra L_kdone;\n")
+    s = str_concat(s, "    ld.param.u64 %ru1, [p_consts];\n    ld.param.u64 %ru2, [p_out];\n")
+    s = str_concat(s, "    ld.param.u64 %ru3, [p_k_from];\n    cvt.s64.u64 %rs2, %ru3;\n")
+    s = str_concat(s, "    mov.u64 %ru4, ls;\n    mov.u64 %ru5, lsaved;\n")
+
+    // Compute patient_scale_q12(pid = %rs0)
+    s = str_concat(s, "    add.s64 %rs3, %rs0, 1;\n    mul.lo.s64 %rs3, %rs3, 0x61c8864680b583eb;\n")
+    s = str_concat(s, "    shr.s64 %rs4, %rs3, 30;\n    xor.b64 %rs3, %rs3, %rs4;\n    mul.lo.s64 %rs3, %rs3, 0xbf58476d1ce4e5b9;\n")
+    s = str_concat(s, "    shr.s64 %rs4, %rs3, 27;\n    xor.b64 %rs3, %rs3, %rs4;\n    mul.lo.s64 %rs3, %rs3, 0x94d049bb133111eb;\n")
+    s = str_concat(s, "    shr.s64 %rs4, %rs3, 31;\n    xor.b64 %rs3, %rs3, %rs4;\n")
+    s = str_concat(s, "    and.b64 %rs4, %rs3, 511;\n    shr.s64 %rs5, %rs3, 9;\n    and.b64 %rs5, %rs5, 511;\n")
+    s = str_concat(s, "    shr.s64 %rs6, %rs3, 18;\n    and.b64 %rs6, %rs6, 511;\n    shr.s64 %rs7, %rs3, 27;\n    and.b64 %rs7, %rs7, 511;\n")
+    s = str_concat(s, "    add.s64 %rs4, %rs4, %rs5;\n    add.s64 %rs6, %rs6, %rs7;\n    add.s64 %rs4, %rs4, %rs6;\n    add.s64 %rs8, %rs4, 3072;\n")
+
+    // Pack u_obs (%rs9) and u_cf (%rs10)
+    s = str_concat(s, "    and.b64 %rs11, %rs0, 3;\n    shl.b64 %rs11, %rs11, 14;\n    and.b64 %rs8, %rs8, 65535;\n    shl.b64 %rs8, %rs8, 16;\n")
+    s = str_concat(s, "    mov.s64 %rs12, 600;\n    shl.b64 %rs12, %rs12, 2;\n    or.b64 %rs9, %rs12, %rs11;\n    or.b64 %rs9, %rs9, %rs8;\n")
+    s = str_concat(s, "    mov.s64 %rs12, 300;\n    shl.b64 %rs12, %rs12, 2;\n    or.b64 %rs10, 1, %rs12;\n    or.b64 %rs10, %rs10, %rs11;\n    or.b64 %rs10, %rs10, %rs8;\n")
+
+    // Init ls[0..31]
+    s = str_concat(s, "    mov.s64 %rs13, 0;\n")
+    s = str_concat(s, "L_init:\n    setp.ge.s64 %p0, %rs13, 32;\n    @%p0 bra L_init_done;\n")
+    s = str_concat(s, "    shl.b64 %rs14, %rs13, 3;\n    cvt.u64.s64 %ru6, %rs14;\n    add.u64 %ru6, %ru4, %ru6;\n")
+    s = str_concat(s, "    mov.s64 %rs15, 0;\n    st.local.s64 [%ru6], %rs15;\n    add.s64 %rs13, %rs13, 1;\n    bra L_init;\nL_init_done:\n")
+    s = str_concat(s, "    mov.s64 %rs15, 131072000;\n    st.local.s64 [%ru4+0], %rs15;\n")
+    s = str_concat(s, "    mov.s64 %rs16, 0;\n    mov.s64 %rs17, 0;\n") // max_l_err, max_d_leak
+
+    // Forward observed 0..29
+    s = str_concat(s, "    mov.s64 %rs13, 0;\n")
+    s = str_concat(s, "L_fwd_obs:\n    setp.ge.s64 %p0, %rs13, 30;\n    @%p0 bra L_fwd_obs_done;\n")
+    s = str_concat(s, "    call.uni ptx_step_fwd, (%ru4, %rs9, %rs13, %ru1);\n")
+    // Check Liouville conservation on protected 8 pools
+    s = str_concat(s, "    ld.local.s64 %rs18, [%ru4+0];\n    ld.local.s64 %rs19, [%ru4+8];\n    add.s64 %rs18, %rs18, %rs19;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+16];\n    add.s64 %rs18, %rs18, %rs19;\n    ld.local.s64 %rs19, [%ru4+24];\n    add.s64 %rs18, %rs18, %rs19;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+128];\n    add.s64 %rs18, %rs18, %rs19;\n    ld.local.s64 %rs19, [%ru4+136];\n    add.s64 %rs18, %rs18, %rs19;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+144];\n    add.s64 %rs18, %rs18, %rs19;\n    ld.local.s64 %rs19, [%ru4+152];\n    add.s64 %rs18, %rs18, %rs19;\n")
+    s = str_concat(s, "    sub.s64 %rs18, %rs18, 131072000;\n    abs.s64 %rs18, %rs18;\n    max.s64 %rs16, %rs16, %rs18;\n")
+    // Check Ann_R(P_*) dark annihilator leak across all 12 pairs
+    s = str_concat(s, "    mov.s64 %rs18, 0;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+32];\n    ld.local.s64 %rs20, [%ru4+184];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+40];\n    ld.local.s64 %rs20, [%ru4+176];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+48];\n    ld.local.s64 %rs20, [%ru4+168];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+56];\n    ld.local.s64 %rs20, [%ru4+160];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+64];\n    ld.local.s64 %rs20, [%ru4+216];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+72];\n    ld.local.s64 %rs20, [%ru4+208];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+80];\n    ld.local.s64 %rs20, [%ru4+200];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+88];\n    ld.local.s64 %rs20, [%ru4+192];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+96];\n    ld.local.s64 %rs20, [%ru4+248];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+104];\n    ld.local.s64 %rs20, [%ru4+240];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+112];\n    ld.local.s64 %rs20, [%ru4+232];\n    add.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    ld.local.s64 %rs19, [%ru4+120];\n    ld.local.s64 %rs20, [%ru4+224];\n    sub.s64 %rs19, %rs19, %rs20;\n    setp.ne.s64 %p1, %rs19, 0;\n    selp.s64 %rs21, 1, 0, %p1;\n    add.s64 %rs18, %rs18, %rs21;\n")
+    s = str_concat(s, "    max.s64 %rs17, %rs17, %rs18;\n")
+    s = str_concat(s, "    add.s64 %rs13, %rs13, 1;\n    bra L_fwd_obs;\nL_fwd_obs_done:\n")
+
+    // Save Day-30 obs_heart (%rs22) and lsaved[0..31]
+    s = str_concat(s, "    ld.local.s64 %rs22, [%ru4+16];\n")
+    s = str_concat(s, "    mov.s64 %rs13, 0;\n")
+    s = str_concat(s, "L_save:\n    setp.ge.s64 %p0, %rs13, 32;\n    @%p0 bra L_save_done;\n")
+    s = str_concat(s, "    shl.b64 %rs14, %rs13, 3;\n    cvt.u64.s64 %ru6, %rs14;\n    add.u64 %ru7, %ru4, %ru6;\n    add.u64 %ru8, %ru5, %ru6;\n")
+    s = str_concat(s, "    ld.local.s64 %rs15, [%ru7];\n    st.local.s64 [%ru8], %rs15;\n    add.s64 %rs13, %rs13, 1;\n    bra L_save;\nL_save_done:\n")
+
+    // Counterfactual Phase 1: Abduction Invert[29..k_from]
+    s = str_concat(s, "    mov.s64 %rs13, 29;\n")
+    s = str_concat(s, "L_cf_abd:\n    setp.lt.s64 %p0, %rs13, %rs2;\n    @%p0 bra L_cf_abd_done;\n")
+    s = str_concat(s, "    call.uni ptx_step_inv, (%ru4, %rs9, %rs13, %ru1);\n    sub.s64 %rs13, %rs13, 1;\n    bra L_cf_abd;\nL_cf_abd_done:\n")
+
+    // Counterfactual Phase 2: Action Forward'[k_from..29]
+    s = str_concat(s, "    mov.s64 %rs13, %rs2;\n")
+    s = str_concat(s, "L_cf_act:\n    setp.ge.s64 %p0, %rs13, 30;\n    @%p0 bra L_cf_act_done;\n")
+    s = str_concat(s, "    call.uni ptx_step_fwd, (%ru4, %rs10, %rs13, %ru1);\n    add.s64 %rs13, %rs13, 1;\n    bra L_cf_act;\nL_cf_act_done:\n")
+
+    // Counterfactual Phase 3: Probe cf_heart (%rs23)
+    s = str_concat(s, "    ld.local.s64 %rs23, [%ru4+16];\n")
+
+    // Counterfactual Phase 4: Uncompute Invert'[29..k_from] + Replay Forward[k_from..29]
+    s = str_concat(s, "    mov.s64 %rs13, 29;\n")
+    s = str_concat(s, "L_cf_unc:\n    setp.lt.s64 %p0, %rs13, %rs2;\n    @%p0 bra L_cf_unc_done;\n")
+    s = str_concat(s, "    call.uni ptx_step_inv, (%ru4, %rs10, %rs13, %ru1);\n    sub.s64 %rs13, %rs13, 1;\n    bra L_cf_unc;\nL_cf_unc_done:\n")
+    s = str_concat(s, "    mov.s64 %rs13, %rs2;\n")
+    s = str_concat(s, "L_cf_rep:\n    setp.ge.s64 %p0, %rs13, 30;\n    @%p0 bra L_cf_rep_done;\n")
+    s = str_concat(s, "    call.uni ptx_step_fwd, (%ru4, %rs9, %rs13, %ru1);\n    add.s64 %rs13, %rs13, 1;\n    bra L_cf_rep;\nL_cf_rep_done:\n")
+
+    // Compare restored ls[0..31] == lsaved[0..31] and compute FNV1a hash (%rs25)
+    s = str_concat(s, "    mov.s64 %rs24, 0;\n    mov.s64 %rs25, 2166136261;\n    mov.s64 %rs13, 0;\n")
+    s = str_concat(s, "L_chk:\n    setp.ge.s64 %p0, %rs13, 32;\n    @%p0 bra L_chk_done;\n")
+    s = str_concat(s, "    shl.b64 %rs14, %rs13, 3;\n    cvt.u64.s64 %ru6, %rs14;\n    add.u64 %ru7, %ru4, %ru6;\n    add.u64 %ru8, %ru5, %ru6;\n")
+    s = str_concat(s, "    ld.local.s64 %rs15, [%ru7];\n    ld.local.s64 %rs18, [%ru8];\n")
+    s = str_concat(s, "    setp.ne.s64 %p1, %rs15, %rs18;\n    selp.s64 %rs19, 1, 0, %p1;\n    add.s64 %rs24, %rs24, %rs19;\n")
+    // fnv1a_step(%rs25, %rs15)
+    s = str_concat(s, "    and.b64 %rs19, %rs25, 2147483647;\n    shr.s64 %rs20, %rs25, 31;\n    and.b64 %rs20, %rs20, 2147483647;\n")
+    s = str_concat(s, "    and.b64 %rs21, %rs15, 2147483647;\n    shr.s64 %rs26, %rs15, 31;\n    and.b64 %rs26, %rs26, 2147483647;\n")
+    s = str_concat(s, "    xor.b64 %rs19, %rs19, %rs21;\n    mul.lo.s64 %rs19, %rs19, 16777619;\n    and.b64 %rs19, %rs19, 2147483647;\n")
+    s = str_concat(s, "    xor.b64 %rs20, %rs20, %rs26;\n    mul.lo.s64 %rs20, %rs20, 2654435761;\n    and.b64 %rs20, %rs20, 2147483647;\n")
+    s = str_concat(s, "    shl.b64 %rs20, %rs20, 31;\n    or.b64 %rs25, %rs20, %rs19;\n")
+    s = str_concat(s, "    add.s64 %rs13, %rs13, 1;\n    bra L_chk;\nL_chk_done:\n")
+
+    // Store 6 output i64s at p_out + pid * 48
+    s = str_concat(s, "    mul.lo.s64 %rs14, %rs0, 48;\n    cvt.u64.s64 %ru6, %rs14;\n    add.u64 %ru6, %ru2, %ru6;\n")
+    s = str_concat(s, "    st.global.s64 [%ru6+0], %rs22;\n    st.global.s64 [%ru6+8], %rs23;\n")
+    s = str_concat(s, "    st.global.s64 [%ru6+16], %rs24;\n    st.global.s64 [%ru6+24], %rs16;\n")
+    s = str_concat(s, "    st.global.s64 [%ru6+32], %rs17;\n    st.global.s64 [%ru6+40], %rs25;\n")
+    str_concat(s, "L_kdone:\n    ret;\n}\n")
+}
+
+fn build_r5_ptx() -> string with Mut, Div {
+    var s = ".version 7.5\n.target sm_75\n.address_size 64\n\n"
+    s = str_concat(s, ptx_emit_exp())
+    s = str_concat(s, ptx_emit_plga_rel())
+    s = str_concat(s, ptx_emit_helpers())
+    s = str_concat(s, ptx_emit_step_fn(false))
+    s = str_concat(s, ptx_emit_step_fn(true))
+    str_concat(s, ptx_emit_kernel())
+}
+
+// ============================================================================
+// MAIN BENCHMARK & 3-WAY BIT-EXACT PARITY DRIVER
+// ============================================================================
+
+fn summarize_cohort(label: string, buf: i64, n: i64) -> (i64, i64, i64, i64) with IO, Mut, Div {
+    // Returns (cohort_hash, restored_ok, max_liouville, max_dark_leak)
+    var h: i64 = 2166136261
+    var restored: i64 = 0
+    var max_l: i64 = 0
+    var max_d: i64 = 0
+    var pheno_tox: [i64; 4] = [0; 4]
+    var pheno_rescued: [i64; 4] = [0; 4]
+    let mtc_q17: i64 = 15518924 // 1.85 * 64.0 * 131072 = 15518924.8 -> <= 15518924 safe
+
+    var pid: i64 = 0
+    while pid < n {
+        let b = pid * 6
+        let obs_h = read_i64(buf, b + 0)
+        let cf_h = read_i64(buf, b + 1)
+        let diff_w = read_i64(buf, b + 2)
+        let le = read_i64(buf, b + 3)
+        let dl = read_i64(buf, b + 4)
+        let sh = read_i64(buf, b + 5)
+        if diff_w == 0 { restored = restored + 1 }
+        if le > max_l { max_l = le }
+        if dl > max_d { max_d = dl }
+        h = fnv1a_step(h, obs_h)
+        h = fnv1a_step(h, cf_h)
+        h = fnv1a_step(h, diff_w)
+        h = fnv1a_step(h, le)
+        h = fnv1a_step(h, dl)
+        h = fnv1a_step(h, sh)
+
+        let ph = (pid & 3) as usize
+        if obs_h > mtc_q17 {
+            pheno_tox[ph] = pheno_tox[ph] + 1
+            if cf_h <= mtc_q17 {
+                pheno_rescued[ph] = pheno_rescued[ph] + 1
+            }
+        }
+        pid = pid + 1
+    }
+
+    print(label)
+    print(" cohort_hash="); print_hex64(h)
+    print(" restored="); print_int(restored); print("/"); print_int(n)
+    print(" max_liouville_err="); print_int(max_l)
+    print(" global_max_base_leak="); print_int(max_d)
+    print(" pheno_tox_rescued=[")
+    var p: i64 = 0
+    while p < 4 {
+        if p > 0 { print(",") }
+        print_int(pheno_tox[p as usize]); print("->"); print_int(pheno_rescued[p as usize])
+        p = p + 1
+    }
+    println("]")
+    (h, restored, max_l, max_d)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let ptx = build_r5_ptx()
+    var cpu_only = false
+    var ai: i64 = 0
+    while ai < arg_count() {
+        let a = get_arg(ai)
+        if str_eq(a, "--dump-ptx") { print(ptx); return 0 }
+        if str_eq(a, "--cpu-only") { cpu_only = true }
+        ai = ai + 1
+    }
+
+    let n_patients: i64 = 4096
+    let k_from: i64 = 7
+    let arch = if host_arch_is_aarch64() { "aarch64" } else { "x86_64" }
+    let nr_clk = clock_gettime_nr()
+    let ts_ptr = heap_alloc(16)
+    let consts_host = heap_alloc(64 * 8)
+    let cpu_out = heap_alloc(n_patients * 6 * 8)
+    let gpu_out = heap_alloc(n_patients * 6 * 8)
+    if ts_ptr == 0 || consts_host == 0 || cpu_out == 0 || gpu_out == 0 {
+        println("FAIL: host allocation failed")
+        return 1
+    }
+    init_r5_consts_exact_exp(consts_host)
+    G_CONSTS_PTR = consts_host
+
+    print("HOST_ARCH="); println(arch)
+    print("COHORT_N="); print_int(n_patients)
+    print(" K_FROM="); print_int(k_from); println("")
+
+    let tc0 = monotonic_ns(ts_ptr, nr_clk)
+    run_cpu_cohort(n_patients, k_from, cpu_out)
+    let tc1 = monotonic_ns(ts_ptr, nr_clk)
+    let cpu_ms = ((tc1 - tc0) as f64) / 1000000.0
+    print("CPU_WALL_MS="); print_f64(cpu_ms); println("")
+    let cpu_sum = summarize_cohort("CPU_ORACLE", cpu_out, n_patients)
+    if cpu_sum.1 != n_patients || cpu_sum.2 != 0 || cpu_sum.3 != 0 {
+        println("FAIL: CPU oracle invariant failed")
+        return 2
+    }
+
+    if cpu_only {
+        heap_free(ts_ptr); heap_free(consts_host); heap_free(cpu_out); heap_free(gpu_out)
+        println("CPU_ONLY_PASS")
+        return 0
+    }
+
+    let gpu_active = __sounio_gpu_init()
+    print("GPU_ACTIVE="); print_int(gpu_active); println("")
+    if gpu_active != 1 {
+        println("FAIL: GPU driver not active")
+        return 3
+    }
+
+    let vram_bytes = (64 + n_patients * 6) * 8
+    print("VRAM_ALLOC_BYTES="); print_int(vram_bytes); println("")
+    let d_consts = __sounio_gpu_alloc(64 * 8)
+    let d_out = __sounio_gpu_alloc(n_patients * 6 * 8)
+    if d_consts == 0 || d_out == 0 {
+        println("FAIL: __sounio_gpu_alloc failed")
+        return 4
+    }
+    if __sounio_gpu_htod_f64(d_consts, consts_host, 64) != 0 {
+        println("FAIL: __sounio_gpu_htod_f64 failed")
+        return 5
+    }
+
+    // Warmup launch (JIT compile PTX once before timing)
+    if __sounio_gpu_launch_ptx_1d(ptx, "r5_cohort_kernel", 1, 64, d_consts, d_out, k_from, 64, 0) != 1 {
+        println("FAIL: warmup PTX launch failed")
+        return 6
+    }
+
+    let grid_x = (n_patients + 63) / 64
+    let tg0 = monotonic_ns(ts_ptr, nr_clk)
+    let rc_gpu = __sounio_gpu_launch_ptx_1d(ptx, "r5_cohort_kernel", grid_x, 64, d_consts, d_out, k_from, n_patients, 0)
+    let tg1 = monotonic_ns(ts_ptr, nr_clk)
+    if rc_gpu != 1 {
+        println("FAIL: full cohort PTX launch failed")
+        return 7
+    }
+    if __sounio_gpu_dtoh_f64(d_out, gpu_out, n_patients * 6) != 0 {
+        println("FAIL: __sounio_gpu_dtoh_f64 failed")
+        return 8
+    }
+    let gpu_ms = ((tg1 - tg0) as f64) / 1000000.0
+    print("GPU_WALL_MS="); print_f64(gpu_ms); println("")
+    let gpu_sum = summarize_cohort("GPU_SILICON", gpu_out, n_patients)
+
+    var bit_diffs: i64 = 0
+    var w: i64 = 0
+    let total_words = n_patients * 6
+    while w < total_words {
+        if read_i64(cpu_out, w) != read_i64(gpu_out, w) {
+            bit_diffs = bit_diffs + 1
+            if bit_diffs == 1 {
+                print("FIRST_BIT_DIFF word="); print_int(w)
+                print(" cpu="); print_int(read_i64(cpu_out, w))
+                print(" gpu="); print_int(read_i64(gpu_out, w))
+                println("")
+            }
+        }
+        w = w + 1
+    }
+
+    print("PARITY_3WAY arch="); print(arch)
+    print(" words_checked="); print_int(total_words)
+    print(" bit_diffs="); print_int(bit_diffs)
+    print(" cpu_hash="); print_hex64(cpu_sum.0)
+    print(" gpu_hash="); print_hex64(gpu_sum.0)
+    println("")
+
+    let _ = __sounio_gpu_free(d_consts)
+    let _ = __sounio_gpu_free(d_out)
+    heap_free(ts_ptr); heap_free(consts_host); heap_free(cpu_out); heap_free(gpu_out)
+
+    if bit_diffs != 0 || cpu_sum.0 != gpu_sum.0 || gpu_sum.1 != n_patients || gpu_sum.2 != 0 || gpu_sum.3 != 0 {
+        println("FAIL: parity or restoration check failed")
+        return 9
+    }
+    println("ADR037_R5_COHORT_COUNTERFACTUAL_PASS")
+    0
+}
