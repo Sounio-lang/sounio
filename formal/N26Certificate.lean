@@ -2,29 +2,31 @@ import N26FactorModel
 
 namespace Sounio.N26
 
+variable {registry : SourceRegistry}
+
 /-- A verdict records only the evidence needed to admit its own boundary sum. -/
 structure Verdict (Outcome : Type) where
   outcome : Outcome
   used : List Assertion
 deriving DecidableEq
 
-noncomputable def usedFor (A : Authority) (x y : BoundaryInput) : List Assertion :=
+noncomputable def usedFor (A : Authority) (x y : BoundaryInput registry) : List Assertion :=
   letI := Classical.propDecidable
   if InferredDisjoint x y then [] else requiredAssertions A x y
 
 noncomputable def certifyStep {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) : Option (Verdict Outcome) :=
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) : Option (Verdict Outcome) :=
   (boundaryCombine A history x y).map fun v => ⟨judge v, usedFor A x y⟩
 
 theorem certifyStep_some {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) (v : Verdict Outcome) :
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) (v : Verdict Outcome) :
     certifyStep judge A history x y = some v ↔
       Admission A history x y ∧ v = ⟨judge (linearized 1 x.value 1 y.value), usedFor A x y⟩ := by
   classical
   by_cases h : Admission A history x y <;> simp [certifyStep, boundaryCombine, h, eq_comm]
 
 theorem certifyStep_none {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) :
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) :
     certifyStep judge A history x y = none ↔ ¬ Admission A history x y := by
   simp [certifyStep, t3c_none_iff]
 
@@ -45,7 +47,7 @@ theorem authorityFrom_agrees (A : Authority) (used : List Assertion)
     simpa [authorised, he] using hb.symm
 
 theorem T4b_no_padding {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) (v : Verdict Outcome)
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) (v : Verdict Outcome)
     (h : certifyStep judge A history x y = some v) :
     (v.used.map Assertion.pair).Nodup ∧
       (∀ a ∈ v.used, a.usable A history) ∧
@@ -59,7 +61,7 @@ theorem T4b_no_padding {Outcome : Type} (judge : FactoredValue → Outcome)
     exact ⟨nodup_dedup _, ha.2.resolve_left hd, fun _ => trivial⟩
 
 theorem T4a_sufficiency {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) (v : Verdict Outcome)
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) (v : Verdict Outcome)
     (h : certifyStep judge A history x y = some v) :
     certifyStep judge (authorityFrom v.used) history x y = some v := by
   have hused := (T4b_no_padding judge A history x y v h).2
@@ -87,7 +89,7 @@ def eraseAssertion (A : Authority) (a : Assertion) : Authority :=
   fun p => if p = a.pair then none else A p
 
 theorem T4c_dependence {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput)
+    (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry)
     (v : Verdict Outcome) (a : Assertion)
     (h : certifyStep judge A history x y = some v) (hm : a ∈ v.used) :
     certifyStep judge (eraseAssertion A a) history x y = none := by
@@ -99,16 +101,16 @@ theorem T4c_dependence {Outcome : Type} (judge : FactoredValue → Outcome)
   have hnew := ha.2.resolve_left hd _ (List.mem_map_of_mem (f := bindAssertion (eraseAssertion A _)) hp)
   simp [Assertion.usable, authorised, bindAssertion, eraseAssertion] at hnew
 
-structure Step where
+structure Step (registry : SourceRegistry) where
   events : List ScopeEvent
-  left : BoundaryInput
-  right : BoundaryInput
+  left : BoundaryInput registry
+  right : BoundaryInput registry
 
-abbrev Program := List Step
+abbrev Program (registry : SourceRegistry) := List (Step registry)
 abbrev Cert (Outcome : Type) := List (Verdict Outcome)
 
 noncomputable def certify {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority) :
-    List ScopeEvent → Program → Option (Cert Outcome)
+    List ScopeEvent → Program registry → Option (Cert Outcome)
   | _, [] => some []
   | history, step :: steps => do
     let now := history ++ step.events
@@ -120,7 +122,7 @@ noncomputable def certify {Outcome : Type} (judge : FactoredValue → Outcome) (
 -- aligned with the supplied steps, including their scope transitions.
 noncomputable def check {Outcome : Type} [DecidableEq Outcome]
     (judge : FactoredValue → Outcome) (A : Authority) :
-    List ScopeEvent → Program → Cert Outcome → Bool
+    List ScopeEvent → Program registry → Cert Outcome → Bool
   | _, [], [] => true
   | history, step :: steps, v :: vs =>
     let now := history ++ step.events
@@ -129,7 +131,7 @@ noncomputable def check {Outcome : Type} [DecidableEq Outcome]
 
 theorem T4d_check_iff {Outcome : Type} [DecidableEq Outcome]
     (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
-    (steps : Program) (c : Cert Outcome) :
+    (steps : Program registry) (c : Cert Outcome) :
     check judge A history steps c = true ↔ certify judge A history steps = some c := by
   induction steps generalizing history c with
   | nil => cases c <;> simp [check, certify]
@@ -143,18 +145,18 @@ theorem T4d_check_iff {Outcome : Type} [DecidableEq Outcome]
 
 theorem T4d_checker_sound {Outcome : Type} [DecidableEq Outcome]
     (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
-    (steps : Program) (c : Cert Outcome) (h : check judge A history steps c = true) :
+    (steps : Program registry) (c : Cert Outcome) (h : check judge A history steps c = true) :
     certify judge A history steps = some c :=
   (T4d_check_iff judge A history steps c).1 h
 
 theorem T4d_checker_complete {Outcome : Type} [DecidableEq Outcome]
     (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
-    (steps : Program) (c : Cert Outcome) (h : certify judge A history steps = some c) :
+    (steps : Program registry) (c : Cert Outcome) (h : certify judge A history steps = some c) :
     check judge A history steps c = true :=
   (T4d_check_iff judge A history steps c).2 h
 
 theorem certify_authorised {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : Authority) (history : List ScopeEvent) (steps : Program) (c : Cert Outcome)
+    (A : Authority) (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
     (h : certify judge A history steps = some c) :
     ∀ v ∈ c, ∀ a ∈ v.used, authorised A a := by
   induction steps generalizing history c with
@@ -178,7 +180,7 @@ theorem certify_authorised {Outcome : Type} (judge : FactoredValue → Outcome)
 
 theorem checker_rejects_unauthorised {Outcome : Type} [DecidableEq Outcome]
     (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
-    (steps : Program) (c : Cert Outcome) (v : Verdict Outcome) (a : Assertion)
+    (steps : Program registry) (c : Cert Outcome) (v : Verdict Outcome) (a : Assertion)
     (hv : v ∈ c) (ha : a ∈ v.used) (hu : ¬ authorised A a) :
     check judge A history steps c = false := by
   cases hc : check judge A history steps c
@@ -186,7 +188,7 @@ theorem checker_rejects_unauthorised {Outcome : Type} [DecidableEq Outcome]
   · exact False.elim (hu (certify_authorised judge A history steps c
       (T4d_checker_sound judge A history steps c hc) v hv a ha))
 
-def W4Steps : Program := [⟨[.enter 7], boundaryOne, boundaryTwo⟩, ⟨[.close 7], exactOne, exactTwo⟩]
+def W4Steps : Program boundaryRegistry := [⟨[.enter 7], boundaryOne, boundaryTwo⟩, ⟨[.close 7], exactOne, exactTwo⟩]
 def W4Judge : FactoredValue → Nat := fun v => v.label
 def W4Cert : Cert Nat := [⟨W4Judge W3Output, [W3Assertion]⟩, ⟨W4Judge W3Output, []⟩]
 

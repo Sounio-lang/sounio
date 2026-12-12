@@ -474,12 +474,24 @@ theorem t3b_runtime_disjoint (M : Model) (x y : FactoredValue)
   intro s hs
   exact Classical.byContradiction (fun hys => hd s.id (hx s hs) (hy s hys))
 
-structure BoundaryInput where
+-- All operands in one run share the same binding from IDs to sources.
+abbrev SourceRegistry := Nat → Option Source
+
+structure BoundaryInput (registry : SourceRegistry) where
   value : FactoredValue
   may : List Nat
   insts : List Nat
   may_sound : siteSupported value may
   insts_sound : instSupported value insts
+  source_sound : ∀ s, value.coef s ≠ 0 → registry s.id = some s
+
+variable {registry : SourceRegistry}
+
+theorem BoundaryInput.same_source_of_id (x y : BoundaryInput registry) (s t : Source)
+    (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) (h : s.id = t.id) : s = t := by
+  have ht := y.source_sound t hy
+  rw [← h] at ht
+  exact Option.some.inj ((x.source_sound s hx).symm.trans ht)
 
 inductive AssertionScope where
   | program
@@ -536,16 +548,16 @@ theorem assertion_after_close (A : Authority) (history later : List ScopeEvent)
   rw [ha]
   exact fun h => h.2 (List.mem_append_left later hc)
 
-def BoundaryInput.activeSources (x : BoundaryInput) : List Source :=
+def BoundaryInput.activeSources (x : BoundaryInput registry) : List Source :=
   x.value.coef.support.filter fun s => x.value.coef s ≠ 0
 
 -- Once both disjointness checks fail, cover the entire cross product of
 -- nonzero source candidates. A diagonal pair cannot be asserted independent.
-def candidatePairs (x y : BoundaryInput) : List SourcePair :=
+def candidatePairs (x y : BoundaryInput registry) : List SourcePair :=
   dedup (x.activeSources.flatMap fun s =>
     y.activeSources.map fun t => SourcePair.ofIds s.id t.id)
 
-theorem candidate_mem (x y : BoundaryInput) (s t : Source)
+theorem candidate_mem (x y : BoundaryInput registry) (s t : Source)
     (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) :
     SourcePair.ofIds s.id t.id ∈ candidatePairs x y := by
   apply (mem_dedup _ _).2
@@ -557,33 +569,33 @@ theorem candidate_mem (x y : BoundaryInput) (s t : Source)
 def bindAssertion (A : Authority) (p : SourcePair) : Assertion :=
   ⟨p, (A p).getD .program⟩
 
-def requiredAssertions (A : Authority) (x y : BoundaryInput) : List Assertion :=
+def requiredAssertions (A : Authority) (x y : BoundaryInput registry) : List Assertion :=
   (candidatePairs x y).map (bindAssertion A)
 
-def declared (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) : Prop :=
+def declared (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) : Prop :=
   ∀ a ∈ requiredAssertions A x y, a.usable A history
 
-def InferredDisjoint (x y : BoundaryInput) : Prop :=
+def InferredDisjoint (x y : BoundaryInput registry) : Prop :=
   sitesDisjoint x.may y.may ∨ sitesDisjoint x.insts y.insts
 
-def Admission (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) : Prop :=
+def Admission (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) : Prop :=
   x.value.label ≠ y.value.label ∧ (InferredDisjoint x y ∨ declared A history x y)
 
 noncomputable def boundaryCombine (A : Authority) (history : List ScopeEvent)
-    (x y : BoundaryInput) : Option FactoredValue :=
+    (x y : BoundaryInput registry) : Option FactoredValue :=
   letI := Classical.propDecidable
   if Admission A history x y then some (linearized 1 x.value 1 y.value) else none
 
-theorem t3c_none_iff (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) :
+theorem t3c_none_iff (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry) :
     boundaryCombine A history x y = none ↔ ¬ Admission A history x y := by
   simp [boundaryCombine]
 
-theorem t3c_accepts (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput)
+theorem t3c_accepts (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry)
     (h : Admission A history x y) :
     boundaryCombine A history x y = some (linearized 1 x.value 1 y.value) := by
   simp [boundaryCombine, h]
 
-theorem t3c_acceptance (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput)
+theorem t3c_acceptance (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput registry)
     (v : FactoredValue) :
     boundaryCombine A history x y = some v ↔
       Admission A history x y ∧ v = linearized 1 x.value 1 y.value := by
@@ -591,7 +603,7 @@ theorem t3c_acceptance (A : Authority) (history : List ScopeEvent) (x y : Bounda
   by_cases h : Admission A history x y <;> simp [boundaryCombine, h, eq_comm]
 
 theorem declaration_separates_ids (A : Authority) (history : List ScopeEvent)
-    (x y : BoundaryInput) (h : declared A history x y)
+    (x y : BoundaryInput registry) (h : declared A history x y)
     (s t : Source) (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) :
     s.id ≠ t.id := by
   intro he
@@ -599,15 +611,22 @@ theorem declaration_separates_ids (A : Authority) (history : List ScopeEvent)
   have hl := hp.2.2
   simpa [bindAssertion, SourcePair.ofIds, he] using hl
 
+theorem admission_separates_ids (A : Authority) (history : List ScopeEvent)
+    (x y : BoundaryInput registry) (h : Admission A history x y)
+    (s t : Source) (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) : s.id ≠ t.id := by
+  rcases h.2 with (hm | hi) | hd
+  · intro he
+    have hst := x.same_source_of_id y s t hx hy he
+    exact hm s.site (x.may_sound s hx) (hst ▸ y.may_sound t hy)
+  · intro he
+    exact hi s.id (x.insts_sound s hx) (he ▸ y.insts_sound t hy)
+  · exact declaration_separates_ids A history x y hd s t hx hy
+
 theorem boundary_model_cov_zero (A : Authority) (history : List ScopeEvent) (M : Model)
-    (x y : BoundaryInput) (h : Admission A history x y) : M.cov x.value y.value = 0 := by
-  rcases h with ⟨hl, (hm | hr) | hd⟩
-  · exact t3a_may_disjoint M _ _ _ _ x.may_sound y.may_sound hm hl
-  · exact t3b_runtime_disjoint M _ _ _ _ x.insts_sound y.insts_sound hr hl
-  · apply cov_zero_of_no_shared_source M _ _ hl
-    intro s hs
-    exact Classical.byContradiction (fun ht =>
-      declaration_separates_ids A history x y hd s s hs ht rfl)
+    (x y : BoundaryInput registry) (h : Admission A history x y) : M.cov x.value y.value = 0 := by
+  apply cov_zero_of_no_shared_source M _ _ h.1
+  intro s hs
+  exact Classical.byContradiction (fun ht => admission_separates_ids A history x y h s s hs ht rfl)
 
 -- Rational second moments give an independent specification of the cross
 -- term. The declared independence of two source noises entails zero cross
@@ -625,7 +644,7 @@ def trueCrossCov (C : SourceMoments) (M : Model) (x y : FactoredValue) : Rat :=
 -- establish independence, its only additional premises are the assertions
 -- covering the candidate source pairs.
 theorem boundary_cov_sound (A : Authority) (history : List ScopeEvent) (M : Model)
-    (x y : BoundaryInput) (v : FactoredValue) (C : SourceMoments)
+    (x y : BoundaryInput registry) (v : FactoredValue) (C : SourceMoments)
     (h : boundaryCombine A history x y = some v)
     (hinfer : InferredDisjoint x y → ∀ s t : Source,
       x.value.coef s ≠ 0 → y.value.coef t ≠ 0 → C s.id t.id = 0)
@@ -662,7 +681,7 @@ theorem boundary_cov_sound (A : Authority) (history : List ScopeEvent) (M : Mode
   simp [hz s t hs ht]
 
 theorem boundary_var_sound (A : Authority) (history : List ScopeEvent) (M : Model)
-    (x y : BoundaryInput) (v : FactoredValue) (h : boundaryCombine A history x y = some v) :
+    (x y : BoundaryInput registry) (v : FactoredValue) (h : boundaryCombine A history x y = some v) :
     M.var v = M.var x.value + M.var y.value := by
   obtain ⟨ha, rfl⟩ := (t3c_acceptance A history x y v).mp h
   have hz := boundary_model_cov_zero A history M x y ha
@@ -735,8 +754,14 @@ def boundarySourceOne : Source := ⟨10, 1, .instance⟩
 def boundarySourceTwo : Source := ⟨11, 1, .instance⟩
 def boundarySourceThree : Source := ⟨12, 1, .instance⟩
 
-def singletonInput (s : Source) (label : Nat) (insts : List Nat) (hi : s.id ∈ insts) :
-    BoundaryInput :=
+def boundaryRegistry : SourceRegistry
+  | 10 => some boundarySourceOne
+  | 11 => some boundarySourceTwo
+  | 12 => some boundarySourceThree
+  | _ => none
+
+def singletonInput (s : Source) (label : Nat) (insts : List Nat) (hi : s.id ∈ insts)
+    (hs : boundaryRegistry s.id = some s) : BoundaryInput boundaryRegistry :=
   { value := ⟨label, 0, single s 1, 0, by decide⟩
     may := [s.site]
     insts := insts
@@ -747,12 +772,16 @@ def singletonInput (s : Source) (label : Nat) (insts : List Nat) (hi : s.id ∈ 
     insts_sound := by
       intro t ht
       simp [single] at ht
-      simpa [ht] using hi }
+      simpa [ht] using hi
+    source_sound := by
+      intro t ht
+      simp [single] at ht
+      simpa [ht] using hs }
 
-def boundaryOne : BoundaryInput := singletonInput boundarySourceOne 21 [10, 11] (by decide)
-def boundaryTwo : BoundaryInput := singletonInput boundarySourceTwo 22 [10, 11] (by decide)
-def exactOne : BoundaryInput := singletonInput boundarySourceOne 21 [10] (by decide)
-def exactTwo : BoundaryInput := singletonInput boundarySourceTwo 22 [11] (by decide)
+def boundaryOne : BoundaryInput boundaryRegistry := singletonInput boundarySourceOne 21 [10, 11] (by decide) (by decide)
+def boundaryTwo : BoundaryInput boundaryRegistry := singletonInput boundarySourceTwo 22 [10, 11] (by decide) (by decide)
+def exactOne : BoundaryInput boundaryRegistry := singletonInput boundarySourceOne 21 [10] (by decide) (by decide)
+def exactTwo : BoundaryInput boundaryRegistry := singletonInput boundarySourceTwo 22 [11] (by decide) (by decide)
 def W3Pair : SourcePair := SourcePair.ofIds 10 11
 def W3Assertion : Assertion := ⟨W3Pair, .closing 7⟩
 
@@ -800,11 +829,11 @@ theorem W3_runtime_ids :
   simp [exactOne, exactTwo, singletonInput, sitesDisjoint]
 
 theorem W3_equal_labels : boundaryCombine W3Authority [.enter 7] exactOne
-    (singletonInput boundarySourceTwo 21 [11] (by decide)) = none := by
+    (singletonInput boundarySourceTwo 21 [11] (by decide) (by decide)) = none := by
   apply (t3c_none_iff ..).2
   exact fun h => h.1 rfl
 
-def sharedInput : BoundaryInput := singletonInput boundarySourceOne 23 [10, 11] (by decide)
+def sharedInput : BoundaryInput boundaryRegistry := singletonInput boundarySourceOne 23 [10, 11] (by decide) (by decide)
 
 theorem W3_shared_source :
     boundaryCombine (singletonAuthority ⟨SourcePair.ofIds 10 10, .program⟩) []
@@ -817,8 +846,8 @@ theorem W3_shared_source :
   · exact declaration_separates_ids _ _ _ _ hd boundarySourceOne boundarySourceOne
       (by decide) (by decide) rfl
 
-def twoSourceInput : BoundaryInput :=
-  { value := add boundaryTwo.value (singletonInput boundarySourceThree 23 [12] (by decide)).value
+def twoSourceInput : BoundaryInput boundaryRegistry :=
+  { value := add boundaryTwo.value (singletonInput boundarySourceThree 23 [12] (by decide) (by decide)).value
     may := [1]
     insts := [10, 11, 12]
     may_sound := by
@@ -834,6 +863,15 @@ def twoSourceInput : BoundaryInput :=
       · simp [h₁, boundarySourceTwo]
       by_cases h₂ : s = boundarySourceThree
       · simp [h₂, boundarySourceThree]
+      simp [boundaryTwo, singletonInput, add, addF, single, h₁, h₂, Rat.zero_add] at hs
+    source_sound := by
+      intro s hs
+      by_cases h₁ : s = boundarySourceTwo
+      · subst s
+        decide
+      by_cases h₂ : s = boundarySourceThree
+      · subst s
+        decide
       simp [boundaryTwo, singletonInput, add, addF, single, h₁, h₂, Rat.zero_add] at hs }
 
 theorem W3_incomplete_coverage :
