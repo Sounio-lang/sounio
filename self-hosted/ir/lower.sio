@@ -48003,6 +48003,16 @@ impl Lowerer {
             lo_tid = lo_tid.emit(ir_load_imm(dst_tid, 0))
             return (lo_tid, dst_tid)
         }
+        if name_eq_lit(callee_name, "gpu_block_id_x") {
+            let pair_bid = self.fresh_reg()
+            var lo_bid = pair_bid.0.emit(ir_load_imm(pair_bid.1, 0))
+            return (lo_bid, pair_bid.1)
+        }
+        if name_eq_lit(callee_name, "gpu_block_dim_x") {
+            let pair_bdim = self.fresh_reg()
+            var lo_bdim = pair_bdim.0.emit(ir_load_imm(pair_bdim.1, 1))
+            return (lo_bdim, pair_bdim.1)
+        }
         // First-order GUM through the call: an epistemic function (or a
         // clone, transitively) calls a registered helper through its tangent
         // clone, so the variance of the result can be taken by the chain rule.
@@ -49812,28 +49822,31 @@ impl Lowerer {
     // Only the x axis is mapped, matching the call form: the lane loop (#1512)
     // is one-dimensional, so y and z have no counter to read and keep their
     // previous behaviour rather than silently aliasing x.
-    fn expr_is_gpu_thread_id_x_ref(self, e: &Expr) -> bool with Mut, Panic, Div {
-        if (*e).kind != ExprKind::ExprFieldAccess {
-            return false
-        }
-        if !ir_name_eq_lit((*e).name, "x") {
-            return false
+    fn expr_gpu_axis_x_kind(self, e: &Expr) -> i64 with Mut, Panic, Div {
+        if (*e).kind != ExprKind::ExprFieldAccess || !ir_name_eq_lit((*e).name, "x") {
+            return 0
         }
         match (*e).left {
             Some(mid) => {
                 if (*mid).kind != ExprKind::ExprFieldAccess {
-                    return false
+                    return 0
                 }
-                if !ir_name_eq_lit((*mid).name, "thread_id") {
-                    return false
-                }
-                match (*mid).left {
+                let is_gpu = match (*mid).left {
                     Some(root) => (*root).kind == ExprKind::ExprIdent && ir_name_eq_lit((*root).name, "gpu"),
                     None => false,
                 }
+                if !is_gpu { return 0 }
+                if ir_name_eq_lit((*mid).name, "thread_id") { return 1 }
+                if ir_name_eq_lit((*mid).name, "block_id") { return 2 }
+                if ir_name_eq_lit((*mid).name, "block_dim") { return 3 }
+                0
             }
-            None => false,
+            None => 0,
         }
+    }
+
+    fn expr_is_gpu_thread_id_x_ref(self, e: &Expr) -> bool with Mut, Panic, Div {
+        self.expr_gpu_axis_x_kind(e) == 1
     }
 
     // `*mut T` from heap_alloc is the payload address. `&T` is the address of a
@@ -50375,7 +50388,8 @@ impl Lowerer {
                 None => {}
             }
         }
-        if self.expr_is_gpu_thread_id_x_ref(e) {
+        let gpu_axis_kind = self.expr_gpu_axis_x_kind(e)
+        if gpu_axis_kind == 1 {
             let pair_t = self.fresh_reg()
             var lo_t = pair_t.0
             let dst_t = pair_t.1
@@ -50383,17 +50397,16 @@ impl Lowerer {
                 lo_t = lo_t.emit(ir_copy(dst_t, LOWER_KERNEL_TID_REG))
                 return (lo_t, dst_t)
             }
-            // Outside a kernel lane loop there is no counter to read. Falling
-            // through to ordinary field access is what SEGFAULTED (rc=139) on
-            // `fn helper() -> i64 with GPU { gpu.thread_id.x }` -- the checker
-            // accepts that program, so the path is reachable and a guard that
-            // only covers the in-kernel case leaves the original defect alive.
-            // Degrade to 0 and SAY SO, mirroring gpu_thread_id_x()'s existing
-            // behaviour rather than inventing a second one.
             print("warning: gpu.thread_id.x outside a `kernel fn` reads 0")
             print(" -- inline it into the kernel body; a helper cannot see the lane counter (#1504)\n")
             lo_t = lo_t.emit(ir_load_imm(dst_t, 0))
             return (lo_t, dst_t)
+        }
+        if gpu_axis_kind == 2 || gpu_axis_kind == 3 {
+            let pair_g = self.fresh_reg()
+            let axis_val: i64 = if gpu_axis_kind == 3 { 1 } else { 0 }
+            let lo_g = pair_g.0.emit(ir_load_imm(pair_g.1, axis_val))
+            return (lo_g, pair_g.1)
         }
         let raw_mut_deref = match e.left {
             Some(base_expr_raw) => self.expr_is_raw_mut_deref_ref(&(*base_expr_raw)),

@@ -18723,6 +18723,7 @@ struct RevAffine {
 }
 
 struct RevPlace {
+    valid: bool,
     kind: i64,   // 0 = Whole(root), 1 = Field(root, field), 2 = Index(root, field, aff)
     root: Name,
     field: Name,
@@ -18766,7 +18767,7 @@ fn rev_empty_affine() -> RevAffine {
 }
 
 fn rev_empty_place() -> RevPlace {
-    RevPlace { kind: 0, root: empty_name(), field: empty_name(), aff: rev_empty_affine() }
+    RevPlace { valid: false, kind: 0, root: empty_name(), field: empty_name(), aff: rev_empty_affine() }
 }
 
 fn rev_abs_i64(x: i64) -> i64 {
@@ -18896,59 +18897,49 @@ fn rev_affine_disjoint(a1: RevAffine, a2: RevAffine) -> bool with Mut, Panic, Di
     false
 }
 
-fn rev_unwrap_place_expr(e: &Expr) -> &Expr with Mut, Panic, Div {
-    var cur = e
-    while true {
-        if (*cur).kind == ExprKind::ExprUnary
-            && ((*cur).un_op == UnaryOp::OpDeref || (*cur).un_op == UnaryOp::OpRef || (*cur).un_op == UnaryOp::OpRefMut) {
-            match (*cur).left {
-                Some(inner) => { cur = &(*inner) }
-                None => break,
-            }
-        } else {
-            break
+fn rev_extract_place(e: &Expr) -> RevPlace with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_extract_place(&(*inner)),
+            None => {}
         }
     }
-    cur
-}
-
-fn rev_extract_place(e: &Expr) -> (bool, RevPlace) with Mut, Panic, Div {
-    let u = rev_unwrap_place_expr(e)
-    if (*u).kind == ExprKind::ExprIdent {
-        return (true, RevPlace { kind: 0, root: (*u).name, field: empty_name(), aff: rev_empty_affine() })
+    if (*e).kind == ExprKind::ExprIdent {
+        return RevPlace { valid: true, kind: 0, root: (*e).name, field: empty_name(), aff: rev_empty_affine() }
     }
-    if (*u).kind == ExprKind::ExprPath && (*u).path.seg_count == 1 {
-        let nm = Name { buf: (*u).path.segments.head_buf, len: (*u).path.segments.head_len }
-        return (true, RevPlace { kind: 0, root: nm, field: empty_name(), aff: rev_empty_affine() })
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        let nm = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+        return RevPlace { valid: true, kind: 0, root: nm, field: empty_name(), aff: rev_empty_affine() }
     }
-    if (*u).kind == ExprKind::ExprFieldAccess {
-        match (*u).left {
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        match (*e).left {
             Some(base) => {
                 let bp = rev_extract_place(&(*base))
-                if bp.0 && bp.1.kind == 0 {
-                    return (true, RevPlace { kind: 1, root: bp.1.root, field: (*u).name, aff: rev_empty_affine() })
+                if bp.valid && bp.kind == 0 {
+                    return RevPlace { valid: true, kind: 1, root: bp.root, field: (*e).name, aff: rev_empty_affine() }
                 }
                 return bp
             }
             None => {}
         }
     }
-    if (*u).kind == ExprKind::ExprIndex {
-        match (*u).left {
+    if (*e).kind == ExprKind::ExprIndex {
+        match (*e).left {
             Some(base) => {
                 let bp = rev_extract_place(&(*base))
-                let aff = match (*u).right {
+                let aff = match (*e).right {
                     Some(idx) => rev_extract_affine(&(*idx)),
                     None => rev_empty_affine(),
                 }
-                if bp.0 && (bp.1.kind == 0 || bp.1.kind == 1) {
-                    return (true, RevPlace { kind: 2, root: bp.1.root, field: bp.1.field, aff: aff })
+                if bp.valid && (bp.kind == 0 || bp.kind == 1) {
+                    return RevPlace { valid: true, kind: 2, root: bp.root, field: bp.field, aff: aff }
                 }
             }
             None => {}
         }
     }
-    (false, rev_empty_place())
+    rev_empty_place()
 }
 
 fn rev_places_overlap(p1: RevPlace, p2: RevPlace) -> bool with Mut, Panic, Div {
@@ -19001,40 +18992,39 @@ fn rev_chk_lookup_local_type(c: *mut Checker, name: Name) -> TypeEntry with Mut,
 }
 
 fn rev_chk_unwrap_ref_ty(ty: TypeEntry) -> TypeEntry with Mut, Alloc {
-    var cur = ty
-    var guard: i64 = 0
-    while guard < 8 {
-        if cur.kind == TypeKind::TyRef || cur.kind == TypeKind::TyRefMut || cur.kind == TypeKind::TyRawPtr {
-            match cur.inner {
-                Some(inner) => { cur = *inner }
-                None => break,
-            }
-        } else {
-            break
+    if ty.kind == TypeKind::TyRef || ty.kind == TypeKind::TyRefMut || ty.kind == TypeKind::TyRawPtr {
+        match ty.inner {
+            Some(inner) => return rev_chk_unwrap_ref_ty(*inner),
+            None => {}
         }
-        guard = guard + 1
     }
-    cur
+    ty
 }
 
 fn rev_chk_place_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, Div, Alloc {
-    let u = rev_unwrap_place_expr(e)
-    if (*u).kind == ExprKind::ExprIdent {
-        return rev_chk_unwrap_ref_ty(rev_chk_lookup_local_type(c, (*u).name))
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_chk_place_type(c, &(*inner)),
+            None => {}
+        }
     }
-    if (*u).kind == ExprKind::ExprPath && (*u).path.seg_count == 1 {
-        let nm = Name { buf: (*u).path.segments.head_buf, len: (*u).path.segments.head_len }
+    if (*e).kind == ExprKind::ExprIdent {
+        return rev_chk_unwrap_ref_ty(rev_chk_lookup_local_type(c, (*e).name))
+    }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        let nm = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
         return rev_chk_unwrap_ref_ty(rev_chk_lookup_local_type(c, nm))
     }
-    if (*u).kind == ExprKind::ExprFieldAccess {
-        match (*u).left {
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        match (*e).left {
             Some(base) => {
                 let bty = rev_chk_unwrap_ref_ty(rev_chk_place_type(c, &(*base)))
                 if bty.kind == TypeKind::TyNamed {
                     let sidx = struct_table_find((*c).structs, bty.name)
                     if sidx >= 0 {
                         let sinfo = struct_table_get((*c).structs, sidx)
-                        let fty = field_info_list_find(sinfo.fields, (*u).name)
+                        let fty = field_info_list_find(sinfo.fields, (*e).name)
                         return rev_chk_unwrap_ref_ty(fty)
                     }
                 }
@@ -19042,8 +19032,8 @@ fn rev_chk_place_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, D
             None => {}
         }
     }
-    if (*u).kind == ExprKind::ExprIndex {
-        match (*u).left {
+    if (*e).kind == ExprKind::ExprIndex {
+        match (*e).left {
             Some(base) => {
                 let bty = rev_chk_unwrap_ref_ty(rev_chk_place_type(c, &(*base)))
                 if bty.kind == TypeKind::TyArray || bty.kind == TypeKind::TySlice || bty.kind == TypeKind::TySliceMut {
@@ -19062,7 +19052,7 @@ fn rev_chk_place_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, D
 fn rev_chk_infer_simple_expr_type(c: *mut Checker, e: &Expr) -> TypeEntry with Mut, Panic, Div, Alloc {
     if (*e).kind == ExprKind::ExprIntLit { return ty_i64() }
     if (*e).kind == ExprKind::ExprFloatLit { return ty_f64() }
-    if (*e).kind == ExprKind::ExprBoolLit { return ty_bool() }
+    if (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse { return ty_bool() }
     if (*e).kind == ExprKind::ExprIdent || (*e).kind == ExprKind::ExprFieldAccess || (*e).kind == ExprKind::ExprIndex {
         return rev_chk_place_type(c, e)
     }
@@ -19074,8 +19064,6 @@ fn rev_chk_infer_simple_expr_type(c: *mut Checker, e: &Expr) -> TypeEntry with M
             }
             None => {}
         }
-    }
-    if (*e).kind == ExprKind::ExprRepeatArray {
         match (*e).left {
             Some(elem) => {
                 let elem_ty = rev_chk_infer_simple_expr_type(c, &(*elem))
@@ -19188,26 +19176,35 @@ fn rev_chk_push_write(p: RevPlace) with Mut, Panic {
 }
 
 fn rev_chk_collect_expr_reads(c: *mut Checker, e: &Expr, span: Span, check_delayed_let: bool) with Mut, Panic, Div, Alloc, IO {
-    let u = rev_unwrap_place_expr(e)
-    if (*u).kind == ExprKind::ExprIndex {
-        let ep = rev_extract_place(u)
-        if ep.0 { rev_chk_push_read(ep.1) }
-        match (*u).right {
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => {
+                rev_chk_collect_expr_reads(c, &(*inner), span, check_delayed_let)
+                return
+            }
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIndex {
+        let ep = rev_extract_place(e)
+        if ep.valid { rev_chk_push_read(ep) }
+        match (*e).right {
             Some(idx) => rev_chk_collect_expr_reads(c, &(*idx), span, check_delayed_let),
             None => {}
         }
         return
     }
-    if (*u).kind == ExprKind::ExprFieldAccess {
-        let ep = rev_extract_place(u)
-        if ep.0 { rev_chk_push_read(ep.1) }
+    if (*e).kind == ExprKind::ExprFieldAccess {
+        let ep = rev_extract_place(e)
+        if ep.valid { rev_chk_push_read(ep) }
         return
     }
-    if (*u).kind == ExprKind::ExprIdent {
+    if (*e).kind == ExprKind::ExprIdent {
         // Expand `let`-bound dependencies if this ident is a tracked `let`.
         var li: i64 = REV_CHK_LET_COUNT - 1
         while li >= 0 {
-            if name_eq(REV_CHK_LET_NAMES[li as usize], (*u).name) {
+            if name_eq(REV_CHK_LET_NAMES[li as usize], (*e).name) {
                 let st = REV_CHK_LET_R_START[li as usize]
                 let ln = REV_CHK_LET_R_LEN[li as usize]
                 let def_idx = REV_CHK_LET_STMT_IDX[li as usize]
@@ -19232,18 +19229,18 @@ fn rev_chk_collect_expr_reads(c: *mut Checker, e: &Expr, span: Span, check_delay
             }
             li = li - 1
         }
-        rev_chk_push_read(RevPlace { kind: 0, root: (*u).name, field: empty_name(), aff: rev_empty_affine() })
+        rev_chk_push_read(RevPlace { valid: true, kind: 0, root: (*e).name, field: empty_name(), aff: rev_empty_affine() })
         return
     }
-    match (*u).left {
+    match (*e).left {
         Some(l) => rev_chk_collect_expr_reads(c, &(*l), span, check_delayed_let),
         None => {}
     }
-    match (*u).right {
+    match (*e).right {
         Some(r) => rev_chk_collect_expr_reads(c, &(*r), span, check_delayed_let),
         None => {}
     }
-    var args = (*u).args
+    var args = (*e).args
     while true {
         match args {
             Some(node) => {
@@ -19258,7 +19255,7 @@ fn rev_chk_collect_expr_reads(c: *mut Checker, e: &Expr, span: Span, check_delay
 fn rev_chk_exprs_syntactically_equal(a: &Expr, b: &Expr) -> bool with Mut, Panic, Div, Alloc {
     if (*a).kind != (*b).kind { return false }
     if (*a).kind == ExprKind::ExprIntLit { return (*a).int_val == (*b).int_val }
-    if (*a).kind == ExprKind::ExprBoolLit { return (*a).int_val == (*b).int_val }
+    if (*a).kind == ExprKind::ExprBoolTrue || (*a).kind == ExprKind::ExprBoolFalse { return true }
     if (*a).kind == ExprKind::ExprIdent { return name_eq((*a).name, (*b).name) }
     if (*a).kind == ExprKind::ExprBinary {
         if (*a).bin_op != (*b).bin_op { return false }
@@ -19287,10 +19284,16 @@ fn rev_chk_exprs_syntactically_equal(a: &Expr, b: &Expr) -> bool with Mut, Panic
 }
 
 fn rev_chk_seal_root(e: &Expr) -> Name with Mut, Panic, Div {
-    let u = rev_unwrap_place_expr(e)
-    if (*u).kind == ExprKind::ExprIdent { return (*u).name }
-    if (*u).kind == ExprKind::ExprPath && (*u).path.seg_count == 1 {
-        return Name { buf: (*u).path.segments.head_buf, len: (*u).path.segments.head_len }
+    if (*e).kind == ExprKind::ExprUnary
+        && ((*e).un_op == UnaryOp::OpDeref || (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => return rev_chk_seal_root(&(*inner)),
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent { return (*e).name }
+    if (*e).kind == ExprKind::ExprPath && (*e).path.seg_count == 1 {
+        return Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
     }
     empty_name()
 }
@@ -19476,17 +19479,17 @@ fn rev_chk_block_reversible(c: *mut Checker, blk: Block, in_cf: bool) with Mut, 
                                         let wp = rev_extract_place(&(*tgt))
                                         REV_CHK_R_CUR_COUNT = 0
                                         rev_chk_collect_expr_reads(c, &(*rhs), s.span, true)
-                                        if wp.0 {
+                                        if wp.valid {
                                             var ri: i64 = 0
                                             while ri < REV_CHK_R_CUR_COUNT {
-                                                if rev_places_overlap(wp.1, REV_CHK_R_CUR[ri as usize]) {
+                                                if rev_places_overlap(wp, REV_CHK_R_CUR[ri as usize]) {
                                                     checker_report_error_at_inplace(c, s.span, 352, 0, 0, 0)
                                                     break
                                                 }
                                                 ri = ri + 1
                                             }
-                                            rev_chk_check_write_vs_loop_bounds(c, wp.1, s.span)
-                                            rev_chk_push_write(wp.1)
+                                            rev_chk_check_write_vs_loop_bounds(c, wp, s.span)
+                                            rev_chk_push_write(wp)
                                         }
                                     }
                                     None => {}
@@ -19555,7 +19558,7 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
                 checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
             }
         } else {
-            if ens.ensure_expr.kind == ExprKind::ExprBoolLit {
+            if ens.ensure_expr.kind == ExprKind::ExprBoolTrue || ens.ensure_expr.kind == ExprKind::ExprBoolFalse {
                 checker_report_error_at_inplace(c, (*ex).span, 353, 0, 0, 0)
             } else if cond_mutated {
                 match (*ex).left {
@@ -19603,14 +19606,14 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
                                 Some(x1) => {
                                     let p0 = rev_extract_place(&(*x0))
                                     let p1 = rev_extract_place(&(*x1))
-                                    if p0.0 && p1.0 {
-                                        if rev_places_overlap(p0.1, p1.1) {
+                                    if p0.valid && p1.valid {
+                                        if rev_places_overlap(p0, p1) {
                                             checker_report_error_at_inplace(c, (*ex).span, 352, 0, 0, 0)
                                         }
-                                        rev_chk_check_write_vs_loop_bounds(c, p0.1, (*ex).span)
-                                        rev_chk_check_write_vs_loop_bounds(c, p1.1, (*ex).span)
-                                        rev_chk_push_write(p0.1)
-                                        rev_chk_push_write(p1.1)
+                                        rev_chk_check_write_vs_loop_bounds(c, p0, (*ex).span)
+                                        rev_chk_check_write_vs_loop_bounds(c, p1, (*ex).span)
+                                        rev_chk_push_write(p0)
+                                        rev_chk_push_write(p1)
                                     }
                                 }
                                 None => {}
@@ -19672,20 +19675,20 @@ fn rev_chk_call_args_footprint(c: *mut Checker, args: Option<Box<ExprList> >, si
                     let pinfo = fn_param_list_get(sig.params, idx)
                     if pinfo.ty.kind == TypeKind::TyRefMut {
                         let wp = rev_extract_place(&(*node).head)
-                        if wp.0 {
+                        if wp.valid {
                             var mi: i64 = 0
                             while mi < mut_count {
-                                if rev_places_overlap(mut_places[mi as usize], wp.1) {
+                                if rev_places_overlap(mut_places[mi as usize], wp) {
                                     checker_report_error_at_inplace(c, span, 352, 0, 0, 0)
                                 }
                                 mi = mi + 1
                             }
                             if mut_count < 16 {
-                                mut_places[mut_count as usize] = wp.1
+                                mut_places[mut_count as usize] = wp
                                 mut_count = mut_count + 1
                             }
-                            rev_chk_check_write_vs_loop_bounds(c, wp.1, span)
-                            rev_chk_push_write(wp.1)
+                            rev_chk_check_write_vs_loop_bounds(c, wp, span)
+                            rev_chk_push_write(wp)
                         }
                     }
                 }

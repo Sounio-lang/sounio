@@ -459,7 +459,7 @@ fn rev_invert_if_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
     let sp = e.span
     let orig_cond = match e.left {
         Some(cb) => *cb,
-        None => mk_expr(ExprKind::ExprBoolLit, sp),
+        None => mk_expr(ExprKind::ExprBoolTrue, sp),
     }
     let then_inv = match e.block {
         Some(tb) => rev_invert_block(*tb),
@@ -497,13 +497,7 @@ fn rev_invert_if_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
     out
 }
 
-fn rev_invert_for_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
-    let sp = e.span
-    let iv = e.name
-    let iter_expr = match e.left {
-        Some(it) => *it,
-        None => mk_expr(ExprKind::ExprRange, sp),
-    }
+fn rev_invert_for_with_iter(sp: Span, iv: Name, iter_expr: Expr, body_inv: Block) -> Expr with Mut, Panic, Div, Alloc {
     let lo_expr = match iter_expr.left {
         Some(lx) => *lx,
         None => expr_int_lit(sp, 0),
@@ -513,10 +507,6 @@ fn rev_invert_for_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
         None => expr_int_lit(sp, 0),
     }
     let is_incl = iter_expr.bin_op == BinaryOp::OpRangeInclusive
-    let body_inv = match e.block {
-        Some(bb) => rev_invert_block(*bb),
-        None => Block { stmts: None, span: sp },
-    }
     let ctr = REV_SYNTH_LOOP_CTR
     REV_SYNTH_LOOP_CTR = ctr + 1
     let lo_name = rev_synth_unique_name("__rev_lo_", ctr)
@@ -601,35 +591,61 @@ fn rev_invert_for_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
     blk_e
 }
 
+fn rev_invert_for_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    let sp = e.span
+    let iv = e.name
+    let body_inv = match e.block {
+        Some(bb) => rev_invert_block(*bb),
+        None => Block { stmts: None, span: sp },
+    }
+    match e.left {
+        Some(it) => rev_invert_for_with_iter(sp, iv, *it, body_inv),
+        None => rev_invert_for_with_iter(sp, iv, mk_expr(ExprKind::ExprRange, sp), body_inv),
+    }
+}
+
+fn rev_invert_callee_expr(callee_in: Expr) -> (bool, Expr) with Mut, Panic, Div, Alloc {
+    var callee = callee_in
+    if callee.int_val == rev_invert_call_mark() {
+        callee.int_val = 0
+        if callee.kind == ExprKind::ExprIdent {
+            callee.name = ast_rev_unmangle_inv_name(callee.name)
+        } else if callee.kind == ExprKind::ExprPath {
+            callee.path = rev_path_unmangle_last(callee.path)
+        }
+        return (true, callee)
+    }
+    var cname = empty_name()
+    if callee.kind == ExprKind::ExprIdent {
+        cname = callee.name
+    } else if callee.kind == ExprKind::ExprPath {
+        cname = rev_path_last_name(callee.path)
+    }
+    if ast_rev_is_fn(cname) {
+        callee.int_val = rev_invert_call_mark()
+        if callee.kind == ExprKind::ExprIdent {
+            callee.name = ast_rev_inv_name(callee.name)
+        } else if callee.kind == ExprKind::ExprPath {
+            callee.path = rev_path_mangle_last(callee.path)
+        }
+        return (true, callee)
+    }
+    (false, callee)
+}
+
+fn rev_set_expr_block(be_in: Expr, blk: Block) -> Expr with Mut, Panic, Div, Alloc {
+    var be = be_in
+    be.block = Some(Box::new(blk))
+    be
+}
+
 fn rev_invert_call_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
     var out = e
     match e.left {
         Some(callee_box) => {
-            var callee = *callee_box
-            if callee.int_val == rev_invert_call_mark() {
-                callee.int_val = 0
-                if callee.kind == ExprKind::ExprIdent {
-                    callee.name = ast_rev_unmangle_inv_name(callee.name)
-                } else if callee.kind == ExprKind::ExprPath {
-                    callee.path = rev_path_unmangle_last(callee.path)
-                }
-                out.left = Some(Box::new(callee))
-            } else {
-                var cname = empty_name()
-                if callee.kind == ExprKind::ExprIdent {
-                    cname = callee.name
-                } else if callee.kind == ExprKind::ExprPath {
-                    cname = rev_path_last_name(callee.path)
-                }
-                if ast_rev_is_fn(cname) {
-                    callee.int_val = rev_invert_call_mark()
-                    if callee.kind == ExprKind::ExprIdent {
-                        callee.name = ast_rev_inv_name(callee.name)
-                    } else if callee.kind == ExprKind::ExprPath {
-                        callee.path = rev_path_mangle_last(callee.path)
-                    }
-                    out.left = Some(Box::new(callee))
-                }
+            let res = rev_invert_callee_expr(*callee_box)
+            if res.0 {
+                out.left = Some(Box::new(res.1))
             }
         }
         None => {}
@@ -663,9 +679,7 @@ fn rev_invert_stmt(s: Stmt) -> Stmt with Mut, Panic, Div, Alloc {
                 } else if (*ex).kind == ExprKind::ExprBlock {
                     match (*ex).block {
                         Some(bk) => {
-                            var be = *ex
-                            be.block = Some(Box::new(rev_invert_block(*bk)))
-                            out.expr = Some(Box::new(be))
+                            out.expr = Some(Box::new(rev_set_expr_block(*ex, rev_invert_block(*bk))))
                             return out
                         }
                         None => {}

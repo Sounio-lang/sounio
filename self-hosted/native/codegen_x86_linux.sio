@@ -13967,7 +13967,7 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
     nc_emit_mov_rbp_rsp(nc)
     let has_gpu_launch = nc_gpu_func_has_device_call(func)
     let gpu_scratch_base = (*func).reg_count
-    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 64 } else { (*func).reg_count }
+    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 72 } else { (*func).reg_count }
     let frame_sz = align16(effective_reg_count * 8)
     if frame_sz > 0 {
         nc_emit_sub_rsp_imm32(nc, frame_sz)
@@ -15833,7 +15833,7 @@ pub fn native_v2_core_begin_fn_spill_into(nc: &! NativeCompiler, func: &IrFuncti
     nc_emit_mov_rbp_rsp(nc)
     let has_gpu_launch = nc_gpu_func_has_device_call(func)
     let gpu_scratch_base = (*func).reg_count
-    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 64 } else { (*func).reg_count }
+    let effective_reg_count = if has_gpu_launch { (*func).reg_count + 72 } else { (*func).reg_count }
     let frame_sz = align16(effective_reg_count * 8)
     if frame_sz > 0 {
         nc_emit_sub_rsp_imm32(nc, frame_sz)
@@ -18052,7 +18052,9 @@ fn nc_gpu_rodata_intern_row_entry(nc: &! NativeCompiler, row: i64) -> i64 with M
     let nlen = gpu_launch_row_name_len(row)
     var i: i64 = 0
     while i < nlen {
-        native_v2_rodata_append_byte_into(nc, (gpu_launch_row_name_byte(row, i) as i64) & 255)
+        var ch = (gpu_launch_row_name_byte(row, i) as i64) & 255
+        if ch == 36 { ch = 95 }
+        native_v2_rodata_append_byte_into(nc, ch)
         i = i + 1
     }
     native_v2_rodata_append_byte_into(nc, 0)
@@ -18069,9 +18071,10 @@ fn nc_gpu_emit_extern_got_call(nc: &! NativeCompiler, sym_name: string) with Mut
     add_extern_reloc(&! (*nc).extern_relocs, disp_off, nm.buf, nm.len)
 }
 
-// Resolve a slice argument in `arg_slot` to a raw host data pointer in `dst_ptr_slot`.
-// Handles bare handles, BSS raw data addresses, explicit `&cell` stack refs, and SliceView windows.
-fn nc_emit_gpu_resolve_slice_ptr_into(nc: &! NativeCompiler, arg_slot: i64, dst_ptr_slot: i64) with Mut, Panic, Div {
+// Resolve a slice argument in `arg_slot` to a raw host data pointer in `dst_ptr_slot`
+// and its actual byte length in `dst_len_slot` (from SliceView length * 8, heap array
+// payload_size, or `fallback_len_slot` for BSS globals).
+fn nc_emit_gpu_resolve_slice_ptr_into(nc: &! NativeCompiler, arg_slot: i64, dst_ptr_slot: i64, dst_len_slot: i64, fallback_len_slot: i64) with Mut, Panic, Div {
     native_v2_ref_array_resolve_base_rax_into(nc, arg_slot)
     nc_emit_mov_rbx_rax(nc)
     nc_emit_mov_rax_imm(nc, native_v2_ref_array_bss_window_end())
@@ -18088,6 +18091,21 @@ fn nc_emit_gpu_resolve_slice_ptr_into(nc: &! NativeCompiler, arg_slot: i64, dst_
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x39); nc_emit_byte(nc, 0xc8)
     let j_plain_arr = (*nc).code.len
     nc_emit_jnz_rel32(nc)
+
+    // SliceView: length at [rbx + 16] (elements -> *8 bytes).
+    nc_emit_load_rax_mem_rbx_disp32(nc, native_v2_object_header_field_flags())
+    nc_emit_shl_rax_imm8(nc, 3)
+    nc_emit_test_rax_rax(nc)
+    let j_sv_pos = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    let j_sv_ok = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+    let sv_fb_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_sv_pos + 2, sv_fb_at - (j_sv_pos + 6))
+    nc_core_load_temp_to_rax(nc, fallback_len_slot)
+    let sv_len_done = (*nc).code.len
+    nc_patch_u32_le(nc, j_sv_ok + 1, sv_len_done - (j_sv_ok + 5))
+    nc_core_store_rax_to_temp(nc, dst_len_slot)
 
     // SliceView: start_offset at [rbx + header + 8], base_handle at [rbx + header].
     // mov rax, [rbx + 40]
@@ -18106,9 +18124,23 @@ fn nc_emit_gpu_resolve_slice_ptr_into(nc: &! NativeCompiler, arg_slot: i64, dst_
     let j_done = (*nc).code.len
     nc_emit_jmp_rel32(nc)
 
-    let plain_at = (*nc).code.len
-    nc_patch_u32_le(nc, j_plain_bss + 2, plain_at - (j_plain_bss + 6))
-    nc_patch_u32_le(nc, j_plain_arr + 2, plain_at - (j_plain_arr + 6))
+    // Plain heap array: payload_size at [rbx + 8].
+    let plain_arr_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_plain_arr + 2, plain_arr_at - (j_plain_arr + 6))
+    nc_emit_load_rax_mem_rbx_disp32(nc, native_v2_object_header_field_payload_size())
+    nc_emit_test_rax_rax(nc)
+    let j_arr_le = (*nc).code.len
+    nc_emit_jle_rel32(nc)
+    let j_arr_ok = (*nc).code.len
+    nc_emit_jmp_rel32(nc)
+
+    let plain_bss_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_plain_bss + 2, plain_bss_at - (j_plain_bss + 6))
+    nc_patch_u32_le(nc, j_arr_le + 2, plain_bss_at - (j_arr_le + 6))
+    nc_core_load_temp_to_rax(nc, fallback_len_slot)
+    let len_store_at = (*nc).code.len
+    nc_patch_u32_le(nc, j_arr_ok + 1, len_store_at - (j_arr_ok + 5))
+    nc_core_store_rax_to_temp(nc, dst_len_slot)
     nc_emit_mov_rax_rbx(nc)
     nc_emit_add_rax_imm32(nc, native_v2_object_header_size())
 
@@ -18212,15 +18244,15 @@ fn nc_emit_gpu_device_launch_call_into(
     nc_emit_jnz_rel32(nc)
     if cpu_count < 32 { cpu_sites[cpu_count as usize] = j_cufunc; cpu_count = cpu_count + 1 }
 
-    // 11. Per parameter in GpuParamPlan order: resolve host_ptr, cuMemAlloc_v2, cuMemcpyHtoD_v2.
+    // 11. Per parameter in GpuParamPlan order: resolve host_ptr & byte_len, cuMemAlloc_v2, cuMemcpyHtoD_v2.
     k = 0
     while k < pcount {
         let role = gpu_launch_row_param_role(row, k)
         if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
-            nc_emit_gpu_resolve_slice_ptr_into(nc, scratch_base + k, scratch_base + 8 + k)
+            nc_emit_gpu_resolve_slice_ptr_into(nc, scratch_base + k, scratch_base + 8 + k, scratch_base + 60 + k, scratch_base + 45)
 
             nc_emit_lea_reg64_rbp_disp32(nc, 7, ir_slot_offset(scratch_base + 16 + k))
-            nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 45))
+            nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 60 + k))
             nc_core_load_temp_to_rax(nc, scratch_base + 53)
             nc_emit_call_rax(nc)
             nc_emit_test_eax_eax(nc)
@@ -18230,7 +18262,7 @@ fn nc_emit_gpu_device_launch_call_into(
 
             nc_emit_load_rbp_disp32_reg(nc, 7, ir_slot_offset(scratch_base + 16 + k))
             nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 8 + k))
-            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 45))
+            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 60 + k))
             nc_core_load_temp_to_rax(nc, scratch_base + 54)
             nc_emit_call_rax(nc)
             nc_emit_test_eax_eax(nc)
@@ -18292,7 +18324,7 @@ fn nc_emit_gpu_device_launch_call_into(
         if gpu_launch_row_param_role(row, k) == gpu_launch_role_slice_out() {
             nc_emit_load_rbp_disp32_reg(nc, 7, ir_slot_offset(scratch_base + 8 + k))
             nc_emit_load_rbp_disp32_reg(nc, 6, ir_slot_offset(scratch_base + 16 + k))
-            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 45))
+            nc_emit_load_rbp_disp32_reg(nc, 2, ir_slot_offset(scratch_base + 60 + k))
             nc_core_load_temp_to_rax(nc, scratch_base + 55)
             nc_emit_call_rax(nc)
             nc_emit_test_eax_eax(nc)
@@ -18855,6 +18887,9 @@ var A64L_DYN_SYM_COUNT: i64 = 0
 var A64L_DYN_SYM_STR_LEN: i64 = 0
 var A64L_GPU_SYM_RODATA_OFFS: [i64; 16] = [0; 16]
 var A64L_GPU_STRS_READY: i64 = 0
+var A64L_GPU_INIT_FN_OFF: i64 = -1
+var A64L_GPU_PTX_RODATA_OFF: [i64; 64] = [0; 64]
+var A64L_GPU_ENTRY_RODATA_OFF: [i64; 64] = [0; 64]
 
 var A64L_FN_OFFSETS: [i64; 16384] = [0; 16384]
 var A64L_LABEL_OFFSETS: [i64; 2048] = [0; 2048]
@@ -18899,6 +18934,13 @@ fn a64_preview_compiler_new() -> A64PreviewCompiler {
         A64L_GPU_SYM_RODATA_OFFS[g as usize] = -1
         g = g + 1
     }
+    var rg: i64 = 0
+    while rg < 64 {
+        A64L_GPU_PTX_RODATA_OFF[rg as usize] = -1
+        A64L_GPU_ENTRY_RODATA_OFF[rg as usize] = -1
+        rg = rg + 1
+    }
+    A64L_GPU_INIT_FN_OFF = -1
     A64L_RODATA_LEN = 0
     A64L_EXTERN_RELOC_COUNT = 0
     A64L_DYN_SYM_COUNT = 0
@@ -20564,6 +20606,430 @@ fn a64_preview_emit_builtin_gpu_launch_ptx_1d(c: A64PreviewCompiler) -> A64Previ
     out
 }
 
+fn a64l_rodata_intern_row_ptx(row: i64) -> i64 with Mut, Panic {
+    if row >= 0 && row < 64 && A64L_GPU_PTX_RODATA_OFF[row as usize] >= 0 {
+        return A64L_GPU_PTX_RODATA_OFF[row as usize]
+    }
+    let plen = gpu_launch_row_ptx_len(row)
+    if plen <= 0 || A64L_RODATA_LEN + plen + 1 > nc_flat_rodata_capacity() {
+        return -1
+    }
+    let off = A64L_RODATA_LEN
+    var i: i64 = 0
+    while i < plen {
+        NC_BIG_RODATA[(off + i) as usize] = gpu_launch_row_ptx_byte(row, i)
+        i = i + 1
+    }
+    NC_BIG_RODATA[(off + plen) as usize] = 0 as i8
+    A64L_RODATA_LEN = off + plen + 1
+    if row >= 0 && row < 64 {
+        A64L_GPU_PTX_RODATA_OFF[row as usize] = off
+    }
+    off
+}
+
+fn a64l_rodata_intern_row_entry(row: i64) -> i64 with Mut, Panic {
+    if row >= 0 && row < 64 && A64L_GPU_ENTRY_RODATA_OFF[row as usize] >= 0 {
+        return A64L_GPU_ENTRY_RODATA_OFF[row as usize]
+    }
+    let nlen = gpu_launch_row_name_len(row)
+    if nlen <= 0 || A64L_RODATA_LEN + nlen + 1 > nc_flat_rodata_capacity() {
+        return -1
+    }
+    let off = A64L_RODATA_LEN
+    var i: i64 = 0
+    while i < nlen {
+        var ch = gpu_launch_row_name_byte(row, i)
+        if ch == 36 as i8 { ch = 95 as i8 }
+        NC_BIG_RODATA[(off + i) as usize] = ch
+        i = i + 1
+    }
+    NC_BIG_RODATA[(off + nlen) as usize] = 0 as i8
+    A64L_RODATA_LEN = off + nlen + 1
+    if row >= 0 && row < 64 {
+        A64L_GPU_ENTRY_RODATA_OFF[row as usize] = off
+    }
+    off
+}
+
+// Resolve arg in X0 (with fallback byte length in X2) into X0 = raw host data pointer,
+// X1 = actual byte length (SliceView len*8, heap payload_size, or fallback X2).
+// Preserves X14 scratch inside caller, so only touches X0..X2, X10..X14.
+fn a64_emit_gpu_resolve_slice_x0_x1_fallback_x2(buf: CodeBuffer) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    out = a64_emit_mov(out, A64_X14, A64_X2) // default slice_bytes = fallback
+    let null_br = out.len
+    out = a64_emit_cbz(out, A64_X0, 0)
+    out = a64_emit_mov_imm64(out, A64_X10, A64L_HEAP_BYTES)
+    out = a64_emit_sub(out, A64_X10, A64_X27, A64_X10)
+
+    out = a64_emit_mov(out, A64_X11, A64_X0)
+    out = a64_emit_cmp(out, A64_X11, A64_X10)
+    let not_dir1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X11, A64_X27)
+    let is_obj_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+
+    let not_dir_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_dir1, not_dir_lbl, A64_COND_CC)
+    // Check stack cell [SP, [X26+24]) and unwrap [X0]
+    out = a64_emit_add_imm(out, A64_X13, A64_SP, 0)
+    out = a64_emit_cmp(out, A64_X11, A64_X13)
+    let no_hdr1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_ldr(out, A64_X13, A64_X26, 24)
+    out = a64_emit_cmp(out, A64_X11, A64_X13)
+    let no_hdr2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    out = a64_emit_ldr(out, A64_X11, A64_X11, 0)
+    out = a64_emit_cmp(out, A64_X11, A64_X10)
+    let no_hdr3 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X11, A64_X27)
+    let no_hdr4 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+
+    let is_obj_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, is_obj_br, is_obj_lbl, A64_COND_CC)
+    out = a64_emit_ldr(out, A64_X12, A64_X11, 0)
+    out = a64_emit_mov_imm64(out, A64_X13, native_v2_slice_descriptor())
+    out = a64_emit_cmp(out, A64_X12, A64_X13)
+    let plain_obj_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_NE, 0)
+    out = a64_emit_ldr(out, A64_X12, A64_X11, 16)
+    out = a64_emit_movz(out, A64_X13, 3, 0)
+    out = a64_emit_lsl(out, A64_X12, A64_X12, A64_X13)
+    let check_pos_br = out.len
+    out = a64_emit_b(out, 0)
+
+    let plain_obj_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, plain_obj_br, plain_obj_lbl, A64_COND_NE)
+    out = a64_emit_ldr(out, A64_X12, A64_X11, 8)
+
+    let check_pos_lbl = out.len
+    out = a64_preview_patch_b(out, check_pos_br, check_pos_lbl)
+    out = a64_emit_cmp_imm(out, A64_X12, 0)
+    let nonpos_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_LE, 0)
+    out = a64_emit_mov(out, A64_X14, A64_X12)
+
+    let resolve_ptr_lbl = out.len
+    out = patch_u32_le(out, null_br, 0xB4000000 | ((((resolve_ptr_lbl - null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out = a64_preview_patch_b_cond_raw(out, no_hdr1, resolve_ptr_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, no_hdr2, resolve_ptr_lbl, A64_COND_CS)
+    out = a64_preview_patch_b_cond_raw(out, no_hdr3, resolve_ptr_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, no_hdr4, resolve_ptr_lbl, A64_COND_CS)
+    out = a64_preview_patch_b_cond_raw(out, nonpos_br, resolve_ptr_lbl, A64_COND_LE)
+    out = a64_emit_gpu_resolve_host_ptr_x0(out)
+    out = a64_emit_mov(out, A64_X1, A64_X14)
+    out
+}
+
+fn a64_patch_branch_site(buf: CodeBuffer, pos: i64, kind: i64, aux: i64, target: i64) -> CodeBuffer with Mut, Panic, Div {
+    if kind == 0 {
+        return a64_preview_patch_b_cond_raw(buf, pos, target, aux)
+    } else if kind == 1 {
+        return patch_u32_le(buf, pos, 0xB4000000 | ((((target - pos) / 4) & 524287) << 5) | (aux & 31))
+    }
+    patch_u32_le(buf, pos, 0xB5000000 | ((((target - pos) / 4) & 524287) << 5) | (aux & 31))
+}
+
+fn a64_preview_emit_gpu_device_launch_call_into(
+    c: A64PreviewCompiler,
+    instr_slot: i64,
+    dst_vreg: i64,
+    row: i64,
+    scratch_base: i64
+) -> (A64PreviewCompiler, i64) with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let off_ptx = a64l_rodata_intern_row_ptx(row)
+    let off_entry = a64l_rodata_intern_row_entry(row)
+    if off_ptx < 0 || off_entry < 0 || A64L_GPU_INIT_FN_OFF < 0 {
+        return (out, -1)
+    }
+    let pcount = gpu_launch_row_param_count(row)
+    let ext_idx = gpu_launch_row_extent_idx(row)
+
+    var cpu_pos: [i64; 32] = [0; 32]
+    var cpu_kind: [i64; 32] = [0; 32]
+    var cpu_aux: [i64; 32] = [0; 32]
+    var cpu_count: i64 = 0
+    var cln_pos: [i64; 32] = [0; 32]
+    var cln_kind: [i64; 32] = [0; 32]
+    var cln_aux: [i64; 32] = [0; 32]
+    var cln_count: i64 = 0
+
+    // 1. Save args 0..pcount-1 to scratch slots, zero dptrs (16..23) & launched_ok (59).
+    var k: i64 = 0
+    while k < pcount {
+        let arg_vreg = ir_arena_arg_at(instr_slot, k)
+        out.code = a64_preview_emit_load_slot(out.code, A64_X9, arg_vreg)
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + k)
+        k = k + 1
+    }
+    out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+    k = 0
+    while k < 8 {
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 16 + k)
+        k = k + 1
+    }
+    out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 59)
+
+    // 2. Guard extent > 0 -> L_cpu if <= 0. Compute fallback extent_bytes & grid_x.
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + ext_idx)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 0
+        cpu_aux[cpu_count as usize] = A64_COND_LE
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_b_cond(out.code, A64_COND_LE, 0)
+    out.code = a64_emit_movz(out.code, A64_X10, 3, 0)
+    out.code = a64_emit_lsl(out.code, A64_X10, A64_X9, A64_X10)
+    out.code = a64_preview_emit_store_slot(out.code, A64_X10, scratch_base + 45)
+    out.code = a64_emit_add_imm(out.code, A64_X10, A64_X9, 255)
+    out.code = a64_emit_movz(out.code, A64_X11, 8, 0)
+    out.code = a64_emit_lsr(out.code, A64_X10, A64_X10, A64_X11)
+    out.code = a64_preview_emit_store_slot(out.code, A64_X10, scratch_base + 46)
+
+    // 3. Ensure CUDA singleton via A64L_GPU_INIT_FN_OFF -> returns X0 == 1 if GPU ready.
+    out.code = a64_emit_bl(out.code, A64L_GPU_INIT_FN_OFF - out.code.len)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 1)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 0
+        cpu_aux[cpu_count as usize] = A64_COND_NE
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 1
+        cpu_aux[cpu_count as usize] = A64_X26
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 16)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 1
+        cpu_aux[cpu_count as usize] = A64_X9
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_cbz(out.code, A64_X9, 0)
+    out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 50)
+
+    // 4. cuModuleLoadData(&cu_mod, ptx_ptr)
+    out.code = a64_preview_emit_lea_slot(out.code, A64_X0, scratch_base + 43)
+    out = a64_preview_emit_load_rodata_x9(out, off_ptx)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X9)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 56)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 2
+        cpu_aux[cpu_count as usize] = A64_X0
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // 5. cuModuleGetFunction(&cu_func, cu_mod, entry_ptr)
+    out.code = a64_preview_emit_lea_slot(out.code, A64_X0, scratch_base + 44)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X1, scratch_base + 43)
+    out = a64_preview_emit_load_rodata_x9(out, off_entry)
+    out.code = a64_emit_mov(out.code, A64_X2, A64_X9)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 64)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 2
+        cpu_aux[cpu_count as usize] = A64_X0
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // 6. Per slice param: resolve host_ptr & byte_len, cuMemAlloc_v2, cuMemcpyHtoD_v2.
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X0, scratch_base + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X2, scratch_base + 45)
+            out.code = a64_emit_gpu_resolve_slice_x0_x1_fallback_x2(out.code)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X0, scratch_base + 8 + k)
+            out.code = a64_preview_emit_store_slot(out.code, A64_X1, scratch_base + 60 + k)
+
+            out.code = a64_preview_emit_lea_slot(out.code, A64_X0, scratch_base + 16 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X1, scratch_base + 60 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+            out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 72)
+            out.code = a64_emit_blr(out.code, A64_X9)
+            out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+            if cln_count < 32 {
+                cln_pos[cln_count as usize] = out.code.len
+                cln_kind[cln_count as usize] = 2
+                cln_aux[cln_count as usize] = A64_X0
+                cln_count = cln_count + 1
+            }
+            out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+            out.code = a64_preview_emit_load_slot(out.code, A64_X0, scratch_base + 16 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X1, scratch_base + 8 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X2, scratch_base + 60 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+            out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 80)
+            out.code = a64_emit_blr(out.code, A64_X9)
+            out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+            if cln_count < 32 {
+                cln_pos[cln_count as usize] = out.code.len
+                cln_kind[cln_count as usize] = 2
+                cln_aux[cln_count as usize] = A64_X0
+                cln_count = cln_count + 1
+            }
+            out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+        }
+        k = k + 1
+    }
+
+    // 7. Pack kernelParams[0..pcount-1] in ascending memory order (slot 39..32).
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 16 + k)
+        } else {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + k)
+        }
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 24 + k)
+        out.code = a64_preview_emit_lea_slot(out.code, A64_X9, scratch_base + 24 + k)
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 39 - k)
+        k = k + 1
+    }
+
+    // 8. cuLaunchKernel(cu_func, gridX, 1, 1, 256, 1, 1, 0, NULL, &kparams[0], NULL)
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 32)
+    out.code = a64_emit_str(out.code, A64_XZR, A64_SP, 0)
+    out.code = a64_preview_emit_lea_slot(out.code, A64_X9, scratch_base + 39)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 8)
+    out.code = a64_emit_str(out.code, A64_XZR, A64_SP, 16)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X0, scratch_base + 44)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X1, scratch_base + 46)
+    out.code = a64_emit_movz(out.code, A64_X2, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X4, 256, 0)
+    out.code = a64_emit_movz(out.code, A64_X5, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X6, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X7, 0, 0)
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 96)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 32)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    if cln_count < 32 {
+        cln_pos[cln_count as usize] = out.code.len
+        cln_kind[cln_count as usize] = 2
+        cln_aux[cln_count as usize] = A64_X0
+        cln_count = cln_count + 1
+    }
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // 9. cuCtxSynchronize()
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 104)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    if cln_count < 32 {
+        cln_pos[cln_count as usize] = out.code.len
+        cln_kind[cln_count as usize] = 2
+        cln_aux[cln_count as usize] = A64_X0
+        cln_count = cln_count + 1
+    }
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // 10. DtoH for all SliceOut parameters.
+    k = 0
+    while k < pcount {
+        if gpu_launch_row_param_role(row, k) == gpu_launch_role_slice_out() {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X0, scratch_base + 8 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X1, scratch_base + 16 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X2, scratch_base + 60 + k)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+            out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 88)
+            out.code = a64_emit_blr(out.code, A64_X9)
+            out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+            if cln_count < 32 {
+                cln_pos[cln_count as usize] = out.code.len
+                cln_kind[cln_count as usize] = 2
+                cln_aux[cln_count as usize] = A64_X0
+                cln_count = cln_count + 1
+            }
+            out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+        }
+        k = k + 1
+    }
+
+    out.code = a64_emit_movz(out.code, A64_X9, 1, 0)
+    out.code = a64_preview_emit_store_slot(out.code, A64_X9, scratch_base + 59)
+
+    // L_cleanup: free any allocated CUdeviceptrs.
+    let cln_lbl = out.code.len
+    var ci: i64 = 0
+    while ci < cln_count {
+        out.code = a64_patch_branch_site(out.code, cln_pos[ci as usize], cln_kind[ci as usize], cln_aux[ci as usize], cln_lbl)
+        ci = ci + 1
+    }
+    k = 0
+    while k < pcount {
+        let role = gpu_launch_row_param_role(row, k)
+        if role == gpu_launch_role_slice_in() || role == gpu_launch_role_slice_out() {
+            out.code = a64_preview_emit_load_slot(out.code, A64_X0, scratch_base + 16 + k)
+            let skip_free = out.code.len
+            out.code = a64_emit_cbz(out.code, A64_X0, 0)
+            out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 50)
+            out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 112)
+            out.code = a64_emit_blr(out.code, A64_X9)
+            let after_free = out.code.len
+            out.code = patch_u32_le(out.code, skip_free, 0xB4000000 | ((((after_free - skip_free) / 4) & 524287) << 5) | (A64_X0 & 31))
+        }
+        k = k + 1
+    }
+
+    out.code = a64_preview_emit_load_slot(out.code, A64_X9, scratch_base + 59)
+    if cpu_count < 32 {
+        cpu_pos[cpu_count as usize] = out.code.len
+        cpu_kind[cpu_count as usize] = 1
+        cpu_aux[cpu_count as usize] = A64_X9
+        cpu_count = cpu_count + 1
+    }
+    out.code = a64_emit_cbz(out.code, A64_X9, 0)
+
+    if dst_vreg >= 0 {
+        out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+        out.code = a64_preview_emit_store_slot(out.code, A64_X9, dst_vreg)
+        if dst_vreg < 16384 {
+            A64L_IS_FLOAT_SLOT[dst_vreg as usize] = 0
+        }
+    }
+    let done_jmp = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let cpu_lbl = out.code.len
+    var fi: i64 = 0
+    while fi < cpu_count {
+        out.code = a64_patch_branch_site(out.code, cpu_pos[fi as usize], cpu_kind[fi as usize], cpu_aux[fi as usize], cpu_lbl)
+        fi = fi + 1
+    }
+    (out, done_jmp)
+}
+
 fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64PreviewCompiler, bool) with Mut, Panic, Div {
     var out = c
     if a64l_name_eq(name, "print") {
@@ -21322,7 +21788,10 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
         out.code = a64_emit_svc(out.code, 0)
         return (out, "")
     }
-    if func.reg_count > 16384 {
+    let has_gpu_launch = nc_gpu_func_has_device_call(&func)
+    let gpu_scratch_base = func.reg_count
+    let effective_reg_count = if has_gpu_launch { func.reg_count + 72 } else { func.reg_count }
+    if effective_reg_count > 16384 {
         return (out, "aarch64_vreg_overflow")
     }
 
@@ -21334,7 +21803,7 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
         fb = fb + 1
     }
 
-    out.code = a64_preview_emit_prologue(out.code, func.reg_count)
+    out.code = a64_preview_emit_prologue(out.code, effective_reg_count)
 
     let sret_shift = if func.is_sret == 1 { 1 } else { 0 }
     if sret_shift == 1 && func.sret_dest_reg >= 0 {
@@ -21841,7 +22310,14 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
             out = rec.0
             if str_len(rec.1) > 0 { return (out, rec.1) }
         } else if instr.op == IrOpcode::IrCall {
+            let gpu_row = nc_gpu_launch_row_for_fn(instr.fn_id)
             let argc = IR_A_ARG_COUNT[slot as usize]
+            var gpu_done_jmp = 0 - 1
+            if has_gpu_launch && gpu_row >= 0 && argc == gpu_launch_row_param_count(gpu_row) && argc >= 1 && argc <= 8 {
+                let gres = a64_preview_emit_gpu_device_launch_call_into(out, slot, instr.dst, gpu_row, gpu_scratch_base)
+                out = gres.0
+                gpu_done_jmp = gres.1
+            }
             let reg_argc = if argc > 8 { 8 } else { argc }
             let extra_argc = if argc > 8 { argc - 8 } else { 0 }
             let stack_bytes = if extra_argc > 0 { align16(extra_argc * 8) } else { 0 }
@@ -21879,6 +22355,9 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
                 if instr.dst < 16384 {
                     A64L_IS_FLOAT_SLOT[instr.dst as usize] = if instr.imm_flags == IR_FLOAT_REG_MARKER_FLAG { 1 } else { 0 }
                 }
+            }
+            if gpu_done_jmp >= 0 {
+                out.code = a64_preview_patch_b(out.code, gpu_done_jmp, out.code.len)
             }
         } else if instr.op == IrOpcode::IrCallSret {
             let argc = IR_A_ARG_COUNT[slot as usize]
@@ -25041,9 +25520,15 @@ fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_s
 
 fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64) with Mut, Panic, Div, Alloc {
     ELF_STRTAB_OVERFLOW = 0
+    nc_gpu_launch_reset()
+    nc_gpu_launch_bind_module_fns(module)
     var c = a64_preview_compiler_new()
     c.fn_count = (*module).fn_count
     var symbols = symbol_data_new()
+    if NC_GPU_LAUNCH_MAP_N > 0 {
+        A64L_GPU_INIT_FN_OFF = c.code.len
+        c = a64_preview_emit_builtin_gpu_init(c)
+    }
 
     var fi: i64 = 0
     while fi < (*module).fn_count {
