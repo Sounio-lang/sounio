@@ -1,0 +1,148 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{amsmath,amssymb}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+\usepackage{enumitem}
+\setlist{nosep,leftmargin=1.4em}
+\newcommand{\sha}[1]{\texttt{\detokenize{#1}}}
+
+\title{Independence of measurements as a declared, scoped assertion:\\
+a Lean~4 model that refuses undeclared combination\\
+and lists, in each verdict's certificate, the assumptions it used\\[0.4em]
+\large A dated research note (Sounio project)}
+\author{Demetrios Chiuratto Agourakis\\
+\small Sounio project --- \url{https://github.com/Sounio-lang/sounio}}
+\date{11 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+When two measured values are combined, the uncertainty of the result depends on whether their errors share a source.
+Uncertainty software either tracks shared sources automatically or takes correlations as numbers, and in both cases treats inputs it knows nothing about as independent.
+That default is an assumption nobody stated.
+We report a design, and a machine-checked model of it in Lean~4, in which the assumption cannot be made silently.
+Each value carries the sources it depends on, in its type (the creation sites it may come from, with a scope) and in its value (exact coefficients).
+At a boundary where two values meet, the combination is accepted for one of three reasons --- their possible sources are disjoint, their actual sources are disjoint, or their independence was declared --- and refused otherwise; we prove the refusal happens in exactly that case.
+A conformity verdict then carries a certificate listing the declared independence assertions it used.
+We prove the list is sufficient to reproduce the verdict, contains nothing unused, and that removing any listed assertion makes the computation refused.
+All theorems depend only on the axioms \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}.
+This is a model: the realisation in the Sounio compiler is in progress and is not claimed here.
+\end{abstract}
+
+\section{The claim, stated so that it can be refuted}
+\textbf{Claim.} To our knowledge, no published language, library or certificate format has both of the following, with machine-checked proofs:
+\begin{enumerate}
+\item combining two measured values is \emph{refused} unless their independence is established from their sources or has been \emph{declared} as a scoped assertion, and the refusal is proved to occur exactly when none of those reasons holds;
+\item each conformity verdict carries a certificate that lists the declared independence assertions it depends on, with proofs that the list is sufficient, has no padding, and that every listed assertion is necessary.
+\end{enumerate}
+A single earlier publication that meets both clauses refutes the claim.
+We claim the combination, not its parts: shared-source representations, exact elimination of sources, scoping correlation in a type, and certificate formats all have prior art (\S\ref{sec:related}).
+
+\section{The model}
+\paragraph{Sources and values.}
+A source has an identifier, a creation site and a scope (instance, window or program).
+A value has a centre, a finitely supported map from sources to exact rational coefficients, and a non-negative private variance.
+Variance and covariance are exact sums over the sources; there is no floating point in the model.
+
+\paragraph{Boundary rule.}
+A boundary input carries a set of creation sites it \emph{may} come from (a static over-approximation) and the instances it \emph{does} come from.
+Given a list $A$ of declared independence assertions, \texttt{boundaryCombine} accepts two inputs with a reason, tried in this order: may-disjoint, runtime-disjoint, declared.
+Otherwise it returns nothing.
+
+\paragraph{Certificate.}
+A program is a list of boundary steps. \texttt{run} folds over it and collects the declared assertions that were actually the reason of some step.
+\texttt{certify} returns the outcomes together with that list; \texttt{check} recomputes the run from the certificate's list alone and compares.
+
+\section{What is proved}
+\begin{table}[h]
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright}p{4.4cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+Theorem & Statement \\
+\midrule
+\texttt{t1\_linear\_propagation}, \texttt{t1\_sub\_self} & The variance of $a x + b y$ computed from the factors equals exact linear propagation; $x - x$ has variance 0 and every coefficient 0. \\
+\texttt{t2\_exact\_collapse}, \texttt{typed\_scope\_uniqueness} & Folding a set of sources of $x$ into its private variance preserves $\mathrm{var}(x)$ and every covariance with a live value that has coefficient 0 on that set; that hypothesis holds when the set is the instance sources of a closing site where no other live value was created. \\
+\texttt{t3a\_may\_disjoint}, \texttt{t3b\_runtime\_disjoint} & Disjoint may-sites, or disjoint instances, imply covariance 0. \\
+\texttt{t3c\_none\_iff} & \texttt{boundaryCombine A x y = none} if and only if the inputs are not may-disjoint, not runtime-disjoint, and not declared in $A$. \\
+\texttt{T4a\_sufficiency} & If the run under $A$ succeeds with used list $u$, the run under $u$ alone gives the same values and the same $u$. \\
+\texttt{T4b\_no\_padding} & Every assertion in $u$ is the declared reason of some step that is neither may-disjoint nor runtime-disjoint. \\
+\texttt{T4c\_dependence} & For every assertion $a$ in $u$, the run under $A$ with $a$ removed is refused. \\
+\texttt{T4d\_checker\_sound}, \texttt{T4d\_checker\_complete} & A certificate produced by \texttt{certify} passes \texttt{check}; a certificate that passes \texttt{check} is the certificate of some run. \\
+\texttt{G1}, \texttt{G2\_fold\_iff}, \texttt{G3} & A compact three-level representation (program, group, instance) gives the same variance and covariance as the map it represents; folding a group column preserves all covariances if and only if at most one live value carries that source. \\
+Witnesses \texttt{W1}--\texttt{W5} & Small concrete cases, including a two-patient pharmacokinetic shape in which the patients share exactly one program-scope source, and a forged certificate with an empty list that fails the check. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\noindent The expected outcome of each batch of theorems was written in the pull request before continuous integration ran, and held.
+One review round found a weakened statement (a model restricted to a single source), which was replaced by the general one before this note.
+
+\section{Evidence}
+\begin{table}[h]
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright}p{4.4cm} >{\raggedright\arraybackslash}X@{}}
+\toprule
+Item & Value \\
+\midrule
+Repository commit & \path{c84d41d0d94e461678763da8fcf473b3fb9f1565} (main, 10 December 2026) \\
+\texttt{N26FactorModel.lean} & 628 lines, sha256 \path{73a828ce50a49d35972bae621326286578582eede49a86d79fd9bec041dfc96a}; merged 9 December 2026 (commit \sha{88def563c788}) \\
+\texttt{N26Certificate.lean} & 545 lines, sha256 \path{720e86f1108ee4030372d7d06a3de9986667cffeb7339dd1e791ebd613a312aa}; merged 10 December 2026 (commit \sha{92418410602e}) \\
+\texttt{N26GroupModel.lean} & 441 lines, sha256 \path{5fdbc5b7205909806a68d1f9227a330dec7b88658deb19dbd01c270fb1931f4f}; merged 10 December 2026 (commit \sha{7e918ca53e1c}) \\
+Scan & zero \texttt{sorry}, zero \texttt{axiom}, zero \texttt{admit} in the three files (all under \texttt{formal/}) \\
+Axioms & \texttt{[propext, Classical.choice, Quot.sound]} for every theorem and witness, from the axiom-report step of the repository's continuous integration (\texttt{formal/AxiomReport.lean}); not re-run for this note \\
+Toolchain & Lean 4.33.0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Relation to prior work}\label{sec:related}
+\begin{itemize}
+\item \textbf{Affine arithmetic} (Comba and Stolfi~\cite{comba}; de Figueiredo and Stolfi~\cite{figueiredo}) represents each quantity as a first-degree polynomial in noise symbols; a shared symbol \emph{is} the correlation. Our coefficient map is that representation, and eliminating symbols no other live quantity shares is known in that line of work. Difference: a fresh symbol is independent by construction; nothing declares independence, nothing is refused, and there is no certificate.
+\item \textbf{Scope in the type.} The Haskell library \texttt{uncertain}~\cite{uncertain} tracks correlation inside a monad whose rank-2 type parameter keeps correlated variables from escaping. Difference: inputs are independent by default, with no refusal and no record.
+\item \textbf{A correlation statement per operation.} Calcusystem~\cite{calcusystem} lets an arithmetic operation carry whether its operands' errors are correlated. From its README, the argument is optional and the default combination is in quadrature, that is, independence assumed. We read the README, not the source.
+\item \textbf{Uncertainty calculators and libraries} that follow the GUM~\cite{gum} --- automatic tracking of shared inputs, or correlations entered as numbers --- default to independence for unrelated inputs. Early automatic error analysis states the independence assumption in prose (Stoutemyer~\cite{stoutemyer}).
+\item \textbf{The duty to document.} ISO/IEC 17025~\cite{iso17025} requires a laboratory that states conformity to document the decision rule and account for its risk; JCGM~106~\cite{jcgm106} defines the acceptance rules. Digital calibration certificates~\cite{dcc} provide machine-readable carriers: a covariance matrix and free-text statements. Difference: the documented assumption is not linked to the computation, nothing is refused, and nothing checks which assumptions a verdict used. These formats are the natural export target for our certificate's list.
+\end{itemize}
+
+\section{Limitations}
+\begin{itemize}
+\item \textbf{This is a model, not the compiler.} The functions are noncomputable in Lean (classical decidability) and the witnesses are proved by simplification, not by evaluation. No theorem connects the Sounio compiler to the model.
+\item \textbf{The language realisation is not merged.} A library type implementing the factor representation exists as an open pull request with a C++23 twin; the compiler's native uncertain type does not yet carry sources; the conformity certificate in the language does not yet carry the used list.
+\item \textbf{The checker's independence is definitional.} \texttt{check} does not call \texttt{certify}, but both use the same \texttt{run}. An implementation-diverse checker is owed.
+\item \textbf{Outcomes are abstract.} The model takes any function from values to outcomes; the JCGM~106 acceptance rule is not instantiated in it.
+\item \textbf{Declared is not true.} A declared assertion is recorded and shown, not verified: the design makes the assumption visible and necessary, it does not establish independence in the world. Disjoint sources are likewise a property of the model of sources, not of the instruments.
+\item \textbf{First order.} Propagation in the model is linear; the theorems say nothing about higher-order terms or non-smooth operations.
+\item \textbf{The literature search was bounded} (four rounds: field terms, adjacent fields, 1970s--1990s numerical-analysis vocabulary, German normative sources, public repositories). Related work was read at abstract, documentation or README level unless stated.
+\end{itemize}
+
+\section{Artifacts and dates}
+Repository \url{https://github.com/Sounio-lang/sounio} (public, Apache-2.0). Pull requests \#3881 (factor model, 9 December 2026), \#3897 (certificate, 10 December 2026), \#3907 and \#3910 (three-level model, 10 December 2026). The design decision that fixed the claim is dated 9 December 2026.
+
+\section*{Acknowledgements}
+The DARWIN cluster (Sorocaba, Brazil) provided the compute time.
+
+\section*{Declaration of generative AI use}
+Generative AI tools were used under the author's direction and verification: Claude (Anthropic), OpenAI Codex and other coding agents, for authoring the Lean proof scripts, literature search and drafting of this note. The Lean kernel, not any AI tool, checks the proofs. The author made the design decisions, set the theorem statements to be proved, reviewed the statements as merged and takes full responsibility for the content.
+
+\begin{thebibliography}{9}\small
+\bibitem{comba} J. L. D. Comba and J. Stolfi. Affine arithmetic and its applications to computer graphics. In \emph{Proc. SIBGRAPI}, 1993.
+\bibitem{figueiredo} L. H. de Figueiredo and J. Stolfi. Affine arithmetic: concepts and applications. \emph{Numerical Algorithms} 37, 147--158, 2004.
+\bibitem{uncertain} J. Le. \emph{uncertain}: manipulating numbers with inherent experimental uncertainty (module \texttt{Numeric.Uncertain.Correlated}). Hackage, 2016.
+\bibitem{calcusystem} \emph{Calcusystem}. GitHub. \url{https://github.com/not-mike-smith/Calcusystem}
+\bibitem{gum} JCGM 100:2008. \emph{Evaluation of measurement data --- Guide to the expression of uncertainty in measurement}.
+\bibitem{stoutemyer} D. R. Stoutemyer. Automatic error analysis using computer algebraic manipulation. \emph{ACM Trans. Math. Softw.} 3(1), 1977.
+\bibitem{iso17025} ISO/IEC 17025:2017. \emph{General requirements for the competence of testing and calibration laboratories}.
+\bibitem{jcgm106} JCGM 106:2012. \emph{Evaluation of measurement data --- The role of measurement uncertainty in conformity assessment}.
+\bibitem{dcc} Physikalisch-Technische Bundesanstalt. \emph{Digital Calibration Certificate (DCC)} and \emph{Digital System of Units (D-SI)} metadata model.
+\end{thebibliography}
+\end{document}
