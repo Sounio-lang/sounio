@@ -83,6 +83,7 @@ Grounded in: commit, artifact, or empirical result
 | 036 | Phase 0 of the Smyrnis fMRI analysis: measurement layer, stations, oracles (Stan admitted under ADR-009), data custody | proposed | 2026-12-08 |
 | 037 | `SC_rev` — first-class reversible computations, zero-divisor algebraic non-interference, and `O(1)` counterfactual calculus | accepted (Founder Rulings 1–3 ratified) | 2026-12-11 |
 | 038 | Selective epistemic inference, post-selection column-space sufficiency (`α × γ`), and reversible affine reachability tubes (`β`) | accepted | 2026-12-12 |
+| 039 | Anytime Ville supermartingale loops (`δ`), Pearl Rung-3 reversible abduction (`ε`), and numerical epistemic sources (`ζ`) | accepted | 2026-12-12 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -90,7 +91,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **039** (035 is held by an unpublished draft).
+The next free number is **040** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -130,6 +131,7 @@ The next free number is **039** (035 is held by an unpublished draft).
 - [ADR-036](./adr-036-fmri-smyrnis-phase0.md)
 - [ADR-037](./adr-037-reversible-counterfactual-calculus.md)
 - [ADR-038](./adr-038-selective-epistemic-inference.md)
+- [ADR-039](./adr-039-anytime-rung3-numerical-epistemics.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

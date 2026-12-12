@@ -16,6 +16,7 @@ import EpistemicJoint
 import SCCore
 import SCRev
 import SCSelective
+import SCAnytimeRung3Num
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -180,3 +181,23 @@ import N26GroupModel
 #print axioms Sounio.SCSelective.affine_backward_exact
 #print axioms Sounio.SCSelective.moore_width_doubles
 #print axioms Sounio.SCSelective.sol_corrupt_affine_disjoint_moore_overlaps
+
+-- ADR-039: Anytime Ville Supermartingales, Rung-3 Abduction, and Numerical Epistemic Sources.
+#print axioms Sounio.SCAnytimeRung3Num.fixed_horizon_optional_stopping_refused
+#print axioms Sounio.SCAnytimeRung3Num.anytime_ville_optional_stopping_accepted
+#print axioms Sounio.SCAnytimeRung3Num.optional_stopping_inflates_fixed_alpha
+#print axioms Sounio.SCAnytimeRung3Num.two_step_supermartingale_optional_stopping
+#print axioms Sounio.SCAnytimeRung3Num.ville_two_step_maximal_bound
+#print axioms Sounio.SCAnytimeRung3Num.evalue_convex_fusion_valid
+#print axioms Sounio.SCAnytimeRung3Num.product_dependent_evalue_invalid
+#print axioms Sounio.SCAnytimeRung3Num.confounded_observe_refused
+#print axioms Sounio.SCAnytimeRung3Num.unabducted_nonmodular_refused
+#print axioms Sounio.SCAnytimeRung3Num.rung3_modular_abducted_accepted
+#print axioms Sounio.SCAnytimeRung3Num.indication_confounding_paradox
+#print axioms Sounio.SCAnytimeRung3Num.rung3_abduct_intervene_exact
+#print axioms Sounio.SCAnytimeRung3Num.stripped_numerical_source_refused
+#print axioms Sounio.SCAnytimeRung3Num.tracked_numerical_source_accepted
+#print axioms Sounio.SCAnytimeRung3Num.allocator_regime_witness
+#print axioms Sounio.SCAnytimeRung3Num.compute_dominates_no_wetlab_flip
+#print axioms Sounio.SCAnytimeRung3Num.richardson_p2_cancels_leading_order
+#print axioms Sounio.SCAnytimeRung3Num.naive_discretization_mse_floor
