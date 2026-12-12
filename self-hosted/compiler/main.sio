@@ -67,7 +67,7 @@ use ir::lower::{lower_rgn_backend_opt_in}
 use ir::lower::{lower_program_function_body_from_summary_with_epistemic}
 use ir::lower::{lower_fn_tuple_arr_reset, lower_fn_tuple_f64_arrays_collect, lower_fn_tuple_f64_array_mask}
 use ir::normalize::*
-use ir::serialize::{serialize_ir_module_ref, deserialize_ir_module_ref}
+use ir::soir_v6_module::{soir_cli_encode, soir_cli_decode, soir_cli_instruction_count, soir_cli_mutate_body, SOIR_CLI_OK, SOIR_CLI_ERR_DIGEST}
 use ir::const_prop::{cp_check_load_imm, cp_empty_instrs, cp_make_test_func, cp_optimize_function}
 use ir::dce::{dce_check_nop, dce_empty_instrs, dce_make_test_func, dce_optimize_function}
 use ir::profile::*
@@ -1680,17 +1680,8 @@ fn compiler_preflight_ir_load(path: string) -> CompilerIrLoadResult with IO, Mut
     return compiler_ir_load_result_ok(*ir_result.module)
 }
 
-// #1161: --ir-dump and --ir-roundtrip run the real SOIR writer and reader,
-// ir/serialize.sio (SOIR v6), and no longer a second writer kept here. That
-// writer took its 128 KiB image by value at every call and doubled this binary
-// when imported; it now takes the image by reference.
-//
-// What SOIR v6 does not carry is refused BY NAME before anything is written,
-// so neither mode can claim a round trip over a lossy image. The fields below
-// are absent from serialize_ir_function / serialize_ir_module_ref, and the
-// reader hard-codes them (deserialize_ir_function: returns_float 0,
-// return_struct_name empty, return_fixed_array_len -1, bss_size 0,
-// first_param_is_ref 0, f128_param_mask 0).
+// Shared #1161 representability checks for the function ABI used by the
+// sectioned SOIR v6 CLI profile.
 fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, Div, Alloc {
     if (*module).bss_total_size != 0 { return "module BSS globals (bss_total_size)" }
     if (*module).export_count != 0 { return "module export table" }
@@ -1724,6 +1715,59 @@ fn compiler_soir_unrepresentable(module: &IrModule) -> string with Mut, Panic, D
         if f.bss_size != 0 { return "fn `" + nm + "`: bss_size (BSS global)" }
         if f.first_param_is_ref != 0 { return "fn `" + nm + "`: first_param_is_ref" }
         if f.f128_param_mask != 0 { return "fn `" + nm + "`: f128_param_mask" }
+        i = i + 1
+    }
+    ""
+}
+
+fn compiler_soir_cli_unrepresentable(module: &IrModule) -> string with Mut, Panic, Div, Alloc {
+    let reason = compiler_soir_unrepresentable(module)
+    if str_len(reason) > 0 { return reason }
+    if (*module).algebras.count != 0 { return "algebra table (not in the CLI graph/strings profile)" }
+    let ep = &(*module).epistemic
+    if ep.model_family_count != 0 ||
+        ep.policy_count != 0 ||
+        ep.decision_policy_count != 0 ||
+        ep.deferral_policy_count != 0 ||
+        ep.acquisition_policy_count != 0 ||
+        ep.recourse_policy_count != 0 ||
+        ep.validation_count != 0 ||
+        ep.mechanistic_report_count != 0 ||
+        ep.posterior_weights_count != 0 ||
+        ep.counterexample_count != 0 ||
+        ep.audit_count != 0 ||
+        ep.contest_count != 0 ||
+        ep.contest_witness_count != 0 ||
+        ep.robust_proof_count != 0 ||
+        ep.decision_certificate_count != 0 ||
+        ep.deferred_certificate_count != 0 ||
+        ep.deferred_reason_witness_count != 0 ||
+        ep.acquisition_plan_count != 0 ||
+        ep.acquisition_reason_witness_count != 0 ||
+        ep.recourse_plan_count != 0 ||
+        ep.recourse_reason_witness_count != 0 ||
+        ep.alternative_policy_count != 0 ||
+        ep.alternative_frontier_count != 0 ||
+        ep.alternative_candidate_count != 0 ||
+        ep.alternative_set_count != 0 ||
+        ep.alternative_reason_witness_count != 0 ||
+        ep.transition_policy_count != 0 ||
+        ep.transition_protocol_count != 0 ||
+        ep.transition_step_count != 0 ||
+        ep.transition_plan_count != 0 ||
+        ep.transition_reason_witness_count != 0 ||
+        ep.monitoring_policy_count != 0 ||
+        ep.observed_transition_count != 0 ||
+        ep.rollback_certificate_count != 0 ||
+        ep.validated_manifest_count != 0 ||
+        ep.hyper_expr_count != 0 {
+        return "epistemic metadata (not in the CLI graph/strings profile)"
+    }
+    var i: i64 = 0
+    while i < (*module).fn_count {
+        let f = ir_fn_get(module, i)
+        if f.ref_struct_param_mask != 0 { return "reference-to-struct parameter ABI (ref_struct_param_mask)" }
+        if f.wide_return_signed != 0 { return "wide-integer signed return ABI (wide_return_signed)" }
         i = i + 1
     }
     ""
@@ -2098,24 +2142,37 @@ fn run_ir_dump_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
         panic("ir-dump failed")
     }
 
+    let output_path = compiler_mode_output_path(args, "")
+    if compiler_mode_has_flag(args, "-o") || compiler_mode_has_flag(args, "--output") {
+        if str_len(output_path) == 0 || str_char_at(output_path, 0) == 45 {
+            println("error: ir-dump: missing output path")
+            panic("ir-dump failed")
+        }
+    }
+
     let ir_result = compiler_preflight_ir_load(source_path)
     if !ir_result.ok {
         compiler_print_errors(ir_result.errors)
         panic("ir-dump failed")
     }
 
-    // #1161: the real SOIR writer (ir/serialize.sio); refuse what it cannot carry.
-    let reason = compiler_soir_unrepresentable(&ir_result.module)
+    let reason = compiler_soir_cli_unrepresentable(&ir_result.module)
     if str_len(reason) > 0 {
         println("error: ir-dump: SOIR v6 cannot represent " + reason + " -- refusing (nothing written)")
         panic("ir-dump failed")
     }
     var image: [i8; 131072] = [0; 131072]
-    var image_len: i64 = 0
-    serialize_ir_module_ref(&ir_result.module, &! image, &! image_len)
+    let image_len = soir_cli_encode(&ir_result.module, &! image)
     if image_len <= 0 {
-        println("error: ir-dump: the SOIR v6 writer refused this module (a field over its limits, or an image over 131072 bytes) -- refusing (nothing written)")
+        println("error: ir-dump: the sectioned SOIR v6 writer refused this module (unsupported IR record or image over 131072 bytes) -- refusing (nothing written)")
         panic("ir-dump failed")
+    }
+    if str_len(output_path) > 0 {
+        let written = write_file(output_path, image, image_len)
+        if written != image_len {
+            println("error: ir-dump: could not write sectioned SOIR v6 to " + output_path)
+            panic("ir-dump failed")
+        }
     }
     print("ir-dump: bytes=")
     print_int(image_len)
@@ -2123,7 +2180,7 @@ fn run_ir_dump_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Al
     print_int(ir_result.module.fn_count)
     print(" strings=")
     print_int(ir_result.module.string_count)
-    print("\n")
+    print(" format=SOIR-v6 sections=2\n")
 }
 
 fn run_ir_roundtrip_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
@@ -2138,52 +2195,59 @@ fn run_ir_roundtrip_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Di
         panic("ir-roundtrip failed")
     }
 
-    // #1161: a real round trip through ir/serialize.sio. Encode the module
-    // (image A), decode a second encoding of it, encode the decoded module
-    // again (image B), and require B == A byte for byte: every field SOIR
-    // carries survived the decode. What SOIR does not carry is refused first.
-    let reason = compiler_soir_unrepresentable(&ir_result.module)
+    let reason = compiler_soir_cli_unrepresentable(&ir_result.module)
     if str_len(reason) > 0 {
         println("error: ir-roundtrip: SOIR v6 cannot represent " + reason + " -- refusing (no round trip claimed)")
         panic("ir-roundtrip failed")
     }
+    let instr_count = soir_cli_instruction_count(&ir_result.module)
+    if ir_result.module.fn_count <= 0 || instr_count <= 0 {
+        println("error: ir-roundtrip: SOIR v6 CLI profile requires a nonempty function body")
+        panic("ir-roundtrip failed")
+    }
     var image_a: [i8; 131072] = [0; 131072]
-    var len_a: i64 = 0
-    serialize_ir_module_ref(&ir_result.module, &! image_a, &! len_a)
+    let len_a = soir_cli_encode(&ir_result.module, &! image_a)
     if len_a <= 0 {
-        println("error: ir-roundtrip: the SOIR v6 writer refused this module (a field over its limits, or an image over 131072 bytes) -- refusing (no round trip claimed)")
+        println("error: ir-roundtrip: the sectioned SOIR v6 writer refused this module (unsupported IR record or image over 131072 bytes) -- refusing")
         panic("ir-roundtrip failed")
     }
     var image_in: [i8; 131072] = [0; 131072]
-    var len_in: i64 = 0
-    serialize_ir_module_ref(&ir_result.module, &! image_in, &! len_in)
+    let len_in = soir_cli_encode(&ir_result.module, &! image_in)
     if len_in != len_a || compiler_soir_first_difference(&! image_a, &! image_in, len_a) >= 0 {
         println("error: ir-roundtrip: two encodings of the same module differ -- refusing")
         panic("ir-roundtrip failed")
     }
-    // Mutation hook for scripts/ci/madaros_ir_roundtrip_gate.sh: flip the low
-    // bit of the first byte of the first function's name (header 8 + function
-    // count 8 + name length 8 = offset 24) in the image that is decoded. The
-    // round trip must notice; a verifier that cannot fail proves nothing.
-    if str_eq(read_env("SOUNIO_SABOTAGE_IR_ROUNDTRIP"), "1") && len_a > 24 {
-        let flipped = ((image_in[24] as i64) ^ 1) & 255
-        image_in[24] = flipped as i8
+    let sabotage = read_env("SOUNIO_SABOTAGE_IR_ROUNDTRIP")
+    if str_eq(sabotage, "1") || str_eq(sabotage, "checksum") {
+        soir_cli_mutate_body(&! image_in, len_in, str_eq(sabotage, "1"))
     }
-    let restored = deserialize_ir_module_ref(&image_in, len_in)
-    if restored.fn_count != ir_result.module.fn_count || restored.string_count != ir_result.module.string_count {
-        println("error: ir roundtrip: the decode refused the image or lost entries (functions " + int_to_string(restored.fn_count) + " of " + int_to_string(ir_result.module.fn_count) + ", strings " + int_to_string(restored.string_count) + " of " + int_to_string(ir_result.module.string_count) + ")")
+
+    var restored = ir_empty_module()
+    let decoded = soir_cli_decode(&image_in, len_in, &! restored)
+    if decoded != SOIR_CLI_OK {
+        if decoded == SOIR_CLI_ERR_DIGEST {
+            println("error: ir-roundtrip: section digest mismatch")
+        } else {
+            println("error: ir-roundtrip: sectioned SOIR v6 decoder refused the image (status " + int_to_string(decoded) + ")")
+        }
+        panic("ir-roundtrip failed")
+    }
+    if restored.fn_count != ir_result.module.fn_count ||
+       restored.string_count != ir_result.module.string_count ||
+       soir_cli_instruction_count(&restored) != instr_count {
+        println("error: ir-roundtrip: decoded module lost function, instruction or string entries")
         panic("ir-roundtrip failed")
     }
     var image_b: [i8; 131072] = [0; 131072]
-    var len_b: i64 = 0
-    serialize_ir_module_ref(&restored, &! image_b, &! len_b)
+    let len_b = soir_cli_encode(&restored, &! image_b)
     let diff_at = compiler_soir_first_difference(&! image_a, &! image_b, len_a)
     if len_b != len_a || diff_at >= 0 {
         println("error: ir roundtrip: the decoded module re-encodes differently (length " + int_to_string(len_b) + " vs " + int_to_string(len_a) + ", first differing byte " + int_to_string(diff_at) + ")")
         panic("ir-roundtrip failed")
     }
 
-    println(compiler_ir_roundtrip_summary(len_a, ir_result.module.fn_count))
+    println(compiler_ir_roundtrip_summary(len_a, ir_result.module.fn_count) +
+        " format=SOIR-v6 sections=2 instructions=" + int_to_string(instr_count))
 }
 
 fn run_native_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
@@ -3646,8 +3710,8 @@ fn print_help() with IO {
     println("  build <source.sio> -o <file>  Compile source to native output")
     println("  run <source.sio>       Compile source through the public run lane")
     println("  --check <source.sio>   Run multimodule parse/resolve/typecheck preflight")
-    println("  --ir-dump <source.sio> Print IR byte/function/string summary")
-    println("  --ir-roundtrip <source.sio>  Serialize + deserialize + reserialize IR")
+    println("  --ir-dump <source.sio> [-o FILE] Print SOIR v6 summary and optionally write the image")
+    println("  --ir-roundtrip <source.sio>  Roundtrip the sectioned SOIR v6 CLI profile")
     println("  --science-boundary-closure <source.sio>  Emit the raw AST module-closure report")
     println("  --native-compile <source.sio>  Compile to native output (use -o/--output to choose path)")
     println("  --emit-obj <source.sio>  Emit relocatable .o object file (use -o to choose path)")

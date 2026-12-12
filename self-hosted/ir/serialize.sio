@@ -239,7 +239,7 @@ fn ieee754_bits_to_f64(bits: i64) -> f64 with Mut, Panic, Div {
     result
 }
 
-fn read_f64(buf: &[i8; 131072], pos: i64) -> (f64, i64) with Mut, Panic, Div {
+fn soir_read_f64(buf: &[i8; 131072], pos: i64) -> (f64, i64) with Mut, Panic, Div {
     let pair = soir_read_i64(buf, pos)
     let bits = pair.0
     let next_pos = pair.1
@@ -509,7 +509,7 @@ fn read_unary_op(buf: &[i8; 131072], pos: i64) -> (UnaryOp, i64) with Mut, Panic
     (op, next_pos)
 }
 
-fn serialize_ir_instr(buf: &![i8; 131072], pos: i64, instr: IrInstr) -> i64 with Mut, Panic, Div {
+fn serialize_ir_instr(buf: &![i8; 131072], pos: i64, instr: IrInstr, sectioned: bool) -> i64 with Mut, Panic, Div {
     var p = pos
 
     if instr.arg_count < 0 || instr.arg_count > 64 {
@@ -542,6 +542,7 @@ fn serialize_ir_instr(buf: &![i8; 131072], pos: i64, instr: IrInstr) -> i64 with
 
     p = write_name(buf, p, ir_name_at(instr.name_id))
 
+    if sectioned { p = soir_write_i64(buf, p, instr.src_site) }
     p = soir_write_i64(buf, p, instr.arg_count)
     var args = instr.call_args
     var ai: i64 = 0
@@ -566,9 +567,9 @@ fn serialize_ir_instr(buf: &![i8; 131072], pos: i64, instr: IrInstr) -> i64 with
     p
 }
 
-fn deserialize_ir_instr(buf: &[i8; 131072], len: i64, pos: i64, version: i8, features: i8) -> (IrInstr, i64) with Mut, Panic, Div, Alloc {
+fn deserialize_ir_instr(buf: &[i8; 131072], len: i64, pos: i64, version: i8, features: i8, sectioned: bool) -> (IrInstr, i64) with Mut, Panic, Div, Alloc {
     var p = pos
-    let fixed_instr_size: i64 = if version >= 5 { 240 } else { 232 }
+    let fixed_instr_size: i64 = if sectioned { 248 } else if version >= 5 { 240 } else { 232 }
     if p < 0 || len < 0 || len > SOIR_MAX_SIZE || p > len - fixed_instr_size || p > SOIR_MAX_SIZE - fixed_instr_size {
         soir_note_deser_refusal()
         return (ir_instr_new(IrOpcode::IrNop), p)
@@ -593,9 +594,13 @@ fn deserialize_ir_instr(buf: &[i8; 131072], len: i64, pos: i64, version: i8, fea
     let imm_i64 = imm_i64_pair.0
     p = imm_i64_pair.1
 
-    let imm_f64_pair = read_f64(buf, p)
-    let imm_f64 = imm_f64_pair.0
-    p = imm_f64_pair.1
+    let imm_bits = soir_read_i64(buf, p)
+    // The bootstrap seed supports typed memory reads, not bits_to_f64.
+    // Read the already-decoded word through a float view without a numeric cast.
+    var float_word = imm_bits.0
+    let imm_f64 = if sectioned { read_f64(((&! float_word) as *mut i64) as *mut f64, 0) }
+                  else { ieee754_bits_to_f64(imm_bits.0) }
+    p = imm_bits.1
 
     let label_id_pair = soir_read_i64(buf, p)
     let label_id = label_id_pair.0
@@ -628,6 +633,12 @@ fn deserialize_ir_instr(buf: &[i8; 131072], len: i64, pos: i64, version: i8, fea
     let name = name_pair.0
     p = name_pair.1
 
+    var src_site: i64 = 0
+    if sectioned {
+        let source_pair = soir_read_i64(buf, p)
+        src_site = source_pair.0
+        p = source_pair.1
+    }
     let arg_count_pair = soir_read_i64(buf, p)
     let arg_count = arg_count_pair.0
     p = arg_count_pair.1
@@ -675,14 +686,14 @@ fn deserialize_ir_instr(buf: &[i8; 131072], len: i64, pos: i64, version: i8, fea
         imm_flags: imm_flags,
         bin_op: bin_op,
         un_op: un_op,
-        name_id: ir_intern_name(name), src_site: 0,
+        name_id: ir_intern_name(name), src_site: src_site,
         call_args: call_args,
         arg_count: arg_count,
     }
     (instr, p)
 }
 
-fn serialize_ir_function(buf: &![i8; 131072], pos: i64, func: IrFunction) -> i64 with Mut, Panic, Div, Alloc {
+fn serialize_ir_function(buf: &![i8; 131072], pos: i64, func: IrFunction, sectioned: bool) -> i64 with Mut, Panic, Div, Alloc {
     var p = pos
 
     p = write_name(buf, p, func.name)
@@ -751,19 +762,19 @@ fn serialize_ir_function(buf: &![i8; 131072], pos: i64, func: IrFunction) -> i64
             }
             instr.call_args = args
         }
-        p = serialize_ir_instr(buf, p, instr)
+        p = serialize_ir_instr(buf, p, instr, sectioned)
         j = j + 1
     }
 
     p
 }
 
-fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, features: i8) -> (IrFunction, i64) with Mut, Panic, Div, Alloc {
+fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, features: i8, sectioned: bool) -> (IrFunction, i64) with Mut, Panic, Div, Alloc {
     var p = pos
     // The fixed header is 696 bytes through prof_counter_id, plus the
     // hyper-algebra field introduced in v3. Refuse before the first read so a
     // truncated cache entry cannot be observed beyond its declared length.
-    let fixed_header_size: i64 = if version >= 6 { 728 } else if version >= 5 { 720 } else if version >= 3 { 704 } else { 696 }
+    let fixed_header_size: i64 = if sectioned { 736 } else if version >= 6 { 728 } else if version >= 5 { 720 } else if version >= 3 { 704 } else { 696 }
     if p < 0 || len < 0 || len > SOIR_MAX_SIZE || p > len - fixed_header_size || p > SOIR_MAX_SIZE - fixed_header_size {
         soir_note_deser_refusal()
         let empty = ir_empty_function()
@@ -788,6 +799,12 @@ fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, 
     let param_count_pair = soir_read_i64(buf, p)
     let param_count = param_count_pair.0
     p = param_count_pair.1
+
+    if sectioned && (reg_count < 0 || reg_count > 9223372036854775776 ||
+        label_count < 0 || param_count < 0 || param_count > 64) {
+        soir_note_deser_refusal()
+        return (ir_empty_function(), p)
+    }
 
     // Read param_regs array
     var param_regs: [i64; 64] = [IR_INVALID_REG; 64]
@@ -888,7 +905,7 @@ fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, 
         let empty = ir_empty_function()
         return (empty, p)
     }
-    let instr_bytes: i64 = if version >= 5 { instr_count * 240 } else { instr_count * 232 }
+    let instr_bytes: i64 = if sectioned { instr_count * 248 } else if version >= 5 { instr_count * 240 } else { instr_count * 232 }
     if p < 0 || p + instr_bytes > len || p + instr_bytes > SOIR_MAX_SIZE {
         soir_note_deser_refusal()
         let empty = ir_empty_function()
@@ -905,7 +922,7 @@ fn deserialize_ir_function(buf: &[i8; 131072], len: i64, pos: i64, version: i8, 
     }
     var j: i64 = 0
     while j < instr_count {
-        let instr_pair = deserialize_ir_instr(buf, len, p, version, features)
+        let instr_pair = deserialize_ir_instr(buf, len, p, version, features, sectioned)
         ir_arena_store(ir_region_slot_w(region, (j)), instr_pair.0)
         p = instr_pair.1
         j = j + 1
@@ -1046,7 +1063,7 @@ fn read_policy_requirement_info(buf: &[i8; 131072], pos: i64) -> (IrPolicyRequir
     let op_pair = read_compare_op(buf, p)
     let op = op_pair.0
     p = op_pair.1 + 7
-    let threshold_pair = read_f64(buf, p)
+    let threshold_pair = soir_read_f64(buf, p)
     let threshold = threshold_pair.0
     p = threshold_pair.1
     let kind_pair = soir_read_i64(buf, p)
@@ -1413,22 +1430,22 @@ fn write_mechanistic_report_info(buf: &![i8; 131072], pos: i64, info: IrMechanis
 
 fn read_mechanistic_report_info(buf: &[i8; 131072], pos: i64) -> (IrMechanisticReportInfo, i64) with Mut, Panic, Div {
     var p = pos
-    let p0 = read_f64(buf, p)
+    let p0 = soir_read_f64(buf, p)
     let latent_state_divergence = p0.0
     p = p0.1
-    let p1 = read_f64(buf, p)
+    let p1 = soir_read_f64(buf, p)
     let causal_decomposition_divergence = p1.0
     p = p1.1
-    let p2 = read_f64(buf, p)
+    let p2 = soir_read_f64(buf, p)
     let intervention_response_divergence = p2.0
     p = p2.1
-    let p3 = read_f64(buf, p)
+    let p3 = soir_read_f64(buf, p)
     let parameter_role_divergence = p3.0
     p = p3.1
-    let p4 = read_f64(buf, p)
+    let p4 = soir_read_f64(buf, p)
     let structural_explanation_distance = p4.0
     p = p4.1
-    let p5 = read_f64(buf, p)
+    let p5 = soir_read_f64(buf, p)
     let aggregate_divergence = p5.0
     p = p5.1
     (IrMechanisticReportInfo {
@@ -1474,7 +1491,7 @@ fn read_posterior_weights_info(buf: &[i8; 131072], pos: i64) -> (IrPosteriorWeig
     var weights: [f64; 16] = [0.0; 16]
     i = 0
     while i < 16 {
-        let weight_pair = read_f64(buf, p)
+        let weight_pair = soir_read_f64(buf, p)
         weights[i] = weight_pair.0
         p = weight_pair.1
         i = i + 1
@@ -1508,10 +1525,10 @@ fn read_counterexample_info(buf: &[i8; 131072], pos: i64) -> (IrCounterexampleIn
     let p2 = read_name(buf, p)
     let metric_name = p2.0
     p = p2.1
-    let p3 = read_f64(buf, p)
+    let p3 = soir_read_f64(buf, p)
     let observed_value = p3.0
     p = p3.1
-    let p4 = read_f64(buf, p)
+    let p4 = soir_read_f64(buf, p)
     let threshold_value = p4.0
     p = p4.1
     let p5 = read_name(buf, p)
@@ -1582,7 +1599,7 @@ fn read_audit_info(buf: &[i8; 131072], pos: i64) -> (IrAuditInfo, i64) with Mut,
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -1711,7 +1728,7 @@ fn read_contest_info(buf: &[i8; 131072], pos: i64) -> (IrContestInfo, i64) with 
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let value_pair = read_f64(buf, p)
+        let value_pair = soir_read_f64(buf, p)
         metric_values[i] = value_pair.0
         p = value_pair.1
         i = i + 1
@@ -1802,7 +1819,7 @@ fn read_robust_proof_info(buf: &[i8; 131072], pos: i64) -> (IrRobustProofInfo, i
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let value_pair = read_f64(buf, p)
+        let value_pair = soir_read_f64(buf, p)
         metric_values[i] = value_pair.0
         p = value_pair.1
         i = i + 1
@@ -1918,7 +1935,7 @@ fn read_decision_certificate_info(buf: &[i8; 131072], pos: i64) -> (IrDecisionCe
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -2004,7 +2021,7 @@ fn read_deferred_certificate_info(buf: &[i8; 131072], pos: i64) -> (IrDeferredCe
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -2123,7 +2140,7 @@ fn read_acquisition_plan_info(buf: &[i8; 131072], pos: i64) -> (IrAcquisitionPla
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -2242,7 +2259,7 @@ fn read_recourse_plan_info(buf: &[i8; 131072], pos: i64) -> (IrRecoursePlanInfo,
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -2481,16 +2498,16 @@ fn read_alternative_candidate_info(buf: &[i8; 131072], pos: i64) -> (IrAlternati
     let p10 = soir_read_i64(buf, p)
     let contest_id = p10.0
     p = p10.1
-    let p11 = read_f64(buf, p)
+    let p11 = soir_read_f64(buf, p)
     let intervention_cost = p11.0
     p = p11.1
-    let p12 = read_f64(buf, p)
+    let p12 = soir_read_f64(buf, p)
     let residual_tail_risk = p12.0
     p = p12.1
-    let p13 = read_f64(buf, p)
+    let p13 = soir_read_f64(buf, p)
     let mechanistic_divergence = p13.0
     p = p13.1
-    let p14 = read_f64(buf, p)
+    let p14 = soir_read_f64(buf, p)
     let admissibility_margin = p14.0
     p = p14.1
     let p15 = soir_read_i64(buf, p)
@@ -2845,7 +2862,7 @@ fn read_transition_plan_info(buf: &[i8; 131072], pos: i64) -> (IrTransitionPlanI
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -3021,7 +3038,7 @@ fn read_observed_transition_info(buf: &[i8; 131072], pos: i64) -> (IrObservedTra
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -3114,7 +3131,7 @@ fn read_rollback_certificate_info(buf: &[i8; 131072], pos: i64) -> (IrRollbackCe
     var metric_values: [f64; 8] = [0.0; 8]
     i = 0
     while i < 8 {
-        let pair = read_f64(buf, p)
+        let pair = soir_read_f64(buf, p)
         metric_values[i] = pair.0
         p = pair.1
         i = i + 1
@@ -3932,7 +3949,7 @@ pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: 
     // Write functions
     var i: i64 = 0
     while i < (*module).fn_count {
-        pos = serialize_ir_function(buf, pos, ir_fn_get(&(*module), i))
+        pos = serialize_ir_function(buf, pos, ir_fn_get(&(*module), i), false)
         i = i + 1
     }
 
@@ -3959,6 +3976,80 @@ pub fn serialize_ir_module_ref(module: &IrModule, buf: &![i8; 131072], out_len: 
     } else {
         *out_len = pos
     }
+}
+
+// D-21 phase 2: shared record codecs, not a nested LSOI stream. These
+// helpers consume an already-bounded section, never a module container.
+pub(crate) fn soir_write_graph_records(module: &IrModule, buf: &![i8; 131072], start: i64) -> i64 with Mut, Panic, Div, Alloc {
+    let before = SOIR_SER_REFUSAL_COUNT
+    var p = soir_write_i64(buf, start, (*module).fn_count)
+    var i: i64 = 0
+    while i < (*module).fn_count && SOIR_SER_REFUSAL_COUNT == before {
+        p = serialize_ir_function(buf, p, ir_fn_get(module, i), true)
+        i = i + 1
+    }
+    if SOIR_SER_REFUSAL_COUNT != before { return -1 }
+    p
+}
+
+pub(crate) fn soir_write_string_records(module: &IrModule, buf: &![i8; 131072], start: i64) -> i64 with Mut, Panic, Div {
+    let before = SOIR_SER_REFUSAL_COUNT
+    var p = soir_write_i64(buf, start, (*module).string_count)
+    var i: i64 = 0
+    while i < (*module).string_count && SOIR_SER_REFUSAL_COUNT == before {
+        p = write_name(buf, p, (*module).string_table[i])
+        i = i + 1
+    }
+    if SOIR_SER_REFUSAL_COUNT != before { return -1 }
+    p
+}
+
+// Only the CLI's throwaway empty scratch module is passed here. Keep each
+// record read inside its section and restore the legacy primitive reader's
+// synchronous limit, including on refusal.
+pub(crate) fn soir_read_graph_records(buf: &[i8; 131072], start: i64, end: i64, scratch: &! IrModule) -> bool with Mut, Panic, Div, Alloc {
+    let before = SOIR_DESER_REFUSAL_COUNT
+    let previous_limit = SOIR_DESER_ACTIVE_LIMIT
+    SOIR_DESER_ACTIVE_LIMIT = end
+    let count = soir_read_i64(buf, start)
+    var p = count.1
+    let valid_count = count.0 > 0 && count.0 <= IR_MAX_FUNCS && count.0 <= (end - p) / 736
+    var i: i64 = 0
+    var body_count: i64 = 0
+    while valid_count && i < count.0 && SOIR_DESER_REFUSAL_COUNT == before {
+        let record = deserialize_ir_function(buf, end, p, SOIR_VERSION, SOIR_FEATURES_CURRENT, true)
+        if SOIR_DESER_REFUSAL_COUNT == before {
+            ir_fn_pool_ensure(&(*scratch), i)
+            ir_fn_set(scratch, i, record.0)
+            body_count = body_count + record.0.instr_count
+            p = record.1
+            i = i + 1
+        }
+    }
+    SOIR_DESER_ACTIVE_LIMIT = previous_limit
+    if !valid_count || SOIR_DESER_REFUSAL_COUNT != before || p != end || body_count <= 0 { return false }
+    (*scratch).fn_count = count.0
+    true
+}
+
+pub(crate) fn soir_read_string_records(buf: &[i8; 131072], start: i64, end: i64, scratch: &! IrModule) -> bool with Mut, Panic, Div {
+    let before = SOIR_DESER_REFUSAL_COUNT
+    let previous_limit = SOIR_DESER_ACTIVE_LIMIT
+    SOIR_DESER_ACTIVE_LIMIT = end
+    let count = soir_read_i64(buf, start)
+    var p = count.1
+    let valid_count = count.0 >= 0 && count.0 <= IR_MAX_STRINGS && count.0 <= (end - p) / 136
+    var i: i64 = 0
+    while valid_count && i < count.0 && SOIR_DESER_REFUSAL_COUNT == before {
+        let record = read_name(buf, p)
+        (*scratch).string_table[i] = record.0
+        p = record.1
+        i = i + 1
+    }
+    SOIR_DESER_ACTIVE_LIMIT = previous_limit
+    if !valid_count || SOIR_DESER_REFUSAL_COUNT != before || p != end { return false }
+    (*scratch).string_count = count.0
+    true
 }
 
 pub fn serialize_ir_module_into(module: IrModule, out_buf: &![i8; 131072], out_len: &! i64) with Mut, Panic, Div, Alloc {
@@ -4030,7 +4121,7 @@ pub fn deserialize_ir_module_ref(buf: &[i8; 131072], len: i64) -> IrModule with 
     var module = ir_empty_module()
     var i: i64 = 0
     while i < fn_count {
-        let func_pair = deserialize_ir_function(buf, len, pos, version, features)
+        let func_pair = deserialize_ir_function(buf, len, pos, version, features, false)
         // A refused/truncated function must invalidate the whole cache entry.
         // Keeping fn_count while storing ir_empty_function() would expose a
         // partially accepted module to thin-cache consumers.

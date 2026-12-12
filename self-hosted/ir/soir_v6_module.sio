@@ -1,0 +1,215 @@
+// D-21 first consumer: sectioned SOIR v6 for the source CLI roundtrip.
+// This profile carries only the module/function graph and strings. It does
+// not install an Arena-v2 owner, replace the BSS shadow, or decode LSOI.
+module ir::soir_v6_module
+
+use ir::ir::{IrModule, IrOpcode, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_INSTRS, ir_fn_get, ir_fn_instr_count, ir_region_is_valid, ir_region_len, ir_region_slot_r, ir_arena_load, ir_name_at}
+use ir::serialize::{soir_write_graph_records, soir_write_string_records, soir_read_graph_records, soir_read_string_records}
+
+let SOIR_CLI_CAPACITY: i64 = 131072
+let SOIR_CLI_MAGIC: i64 = 1380536147 // "SOIR" as an unsigned little-endian u32.
+let SOIR_CLI_HEADER: i64 = 64
+let SOIR_CLI_DIRECTORY: i64 = 96
+let SOIR_CLI_ENTRY: i64 = 48
+let SOIR_CLI_GRAPH: i64 = 160
+// Adler-32 of the exact ASCII descriptor (no NUL):
+// SOIRv6:cli-graph-v1:le64:header64:dir48:kind1+2:critical+singleton:fn-record+src_site:adler32
+let SOIR_CLI_SCHEMA: i64 = 3569557679
+let SOIR_CLI_GRAPH_KIND: i64 = 1
+let SOIR_CLI_STRINGS_KIND: i64 = 2
+let SOIR_CLI_FLAGS: i64 = 3 // critical + singleton
+let SOIR_CLI_FUNCTION_FIXED: i64 = 736
+let SOIR_CLI_INSTR_FIXED: i64 = 248
+
+pub let SOIR_CLI_OK: i64 = 0
+pub let SOIR_CLI_ERR_MAGIC: i64 = 1
+pub let SOIR_CLI_ERR_FRAME: i64 = 2
+pub let SOIR_CLI_ERR_DIRECTORY: i64 = 3
+pub let SOIR_CLI_ERR_DIGEST: i64 = 4
+pub let SOIR_CLI_ERR_GRAPH: i64 = 5
+pub let SOIR_CLI_ERR_STRINGS: i64 = 6
+
+// Used only after a frame-level bounds check or within a planned output.
+fn soir_cli_read_word(buf: &[i8; 131072], pos: i64, width: i64) -> i64 with Mut, Panic, Div {
+    var word: i64 = 0
+    var i: i64 = 0
+    while i < width {
+        word = word | ((((*buf)[pos + i] as i64) & 255) << (i * 8))
+        i = i + 1
+    }
+    word
+}
+
+fn soir_cli_write_word(buf: &![i8; 131072], pos: i64, word: i64) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < 8 {
+        (*buf)[pos + i] = ((word >> (i * 8)) & 255) as i8
+        i = i + 1
+    }
+}
+
+// Adler-32 detects accidental corruption; it is not authentication.
+fn soir_cli_digest(buf: &[i8; 131072], start: i64, end: i64) -> i64 with Mut, Panic, Div {
+    var a: i64 = 1
+    var b: i64 = 0
+    var i = start
+    while i < end {
+        a = (a + (((*buf)[i] as i64) & 255)) % 65521
+        b = (b + a) % 65521
+        i = i + 1
+    }
+    (b << 16) | a
+}
+
+fn soir_cli_entry(buf: &![i8; 131072], pos: i64, kind: i64, start: i64, end: i64) with Mut, Panic, Div {
+    let digest = soir_cli_digest(&(*buf), start, end)
+    soir_cli_write_word(buf, pos, kind)
+    soir_cli_write_word(buf, pos + 8, 1) // section schema v1
+    soir_cli_write_word(buf, pos + 16, SOIR_CLI_FLAGS)
+    soir_cli_write_word(buf, pos + 24, start)
+    soir_cli_write_word(buf, pos + 32, end - start)
+    soir_cli_write_word(buf, pos + 40, digest)
+}
+
+pub fn soir_cli_instruction_count(module: &IrModule) -> i64 with Mut, Panic, Div {
+    var body: i64 = 0
+    var i: i64 = 0
+    while i < (*module).fn_count {
+        body = body + ir_fn_instr_count(module, i)
+        i = i + 1
+    }
+    body
+}
+
+// Exact size for the CLI graph/strings profile. Representability of fields
+// not in the profile is checked at the CLI boundary; unsupported record tags
+// or malformed records still refuse in the record writer.
+fn soir_cli_has_call_args(op: IrOpcode) -> bool {
+    op == IrOpcode::IrCall || op == IrOpcode::IrCallExtern ||
+        op == IrOpcode::IrCallIndirect || op == IrOpcode::IrCallSret
+}
+
+fn soir_cli_graph_end(module: &IrModule) -> i64 with Mut, Panic, Div {
+    if (*module).fn_count <= 0 || (*module).fn_count > IR_MAX_FUNCS { return 0 }
+    var end = SOIR_CLI_GRAPH + 8
+    var i: i64 = 0
+    var has_body = false
+    while i < (*module).fn_count {
+        let f = ir_fn_get(module, i)
+        if f.instr_count < 0 || f.instr_count > IR_MAX_INSTRS ||
+           f.reg_count < 0 || f.reg_count > 9223372036854775776 { return 0 }
+        var float_words = (f.reg_count + 31) / 32
+        if float_words > 64 { float_words = 64 }
+        end = end + SOIR_CLI_FUNCTION_FIXED + float_words * 8
+        if end > SOIR_CLI_CAPACITY { return 0 }
+        if f.instr_count > 0 && (!ir_region_is_valid(&f.region) ||
+            f.instr_count > ir_region_len(&f.region)) { return 0 }
+        var j: i64 = 0
+        while j < f.instr_count {
+            let slot = ir_region_slot_r(f.region, j)
+            if slot < 0 { return 0 }
+            let instr = ir_arena_load(slot)
+            let name = ir_name_at(instr.name_id)
+            if name.len < 0 || name.len > 128 || instr.arg_count < 0 || instr.arg_count > 64 { return 0 }
+            end = end + SOIR_CLI_INSTR_FIXED
+            // Only call-family records contain a vector after arg_count.
+            if soir_cli_has_call_args(instr.op) { end = end + instr.arg_count * 8 }
+            if end > SOIR_CLI_CAPACITY { return 0 }
+            j = j + 1
+        }
+        if f.instr_count > 0 { has_body = true }
+        i = i + 1
+    }
+    if !has_body { return 0 }
+    end
+}
+
+pub fn soir_cli_encode(module: &IrModule, buf: &![i8; 131072]) -> i64 with Mut, Panic, Div, Alloc {
+    let graph_end = soir_cli_graph_end(module)
+    let count = (*module).string_count
+    if graph_end == 0 || count < 0 || count > IR_MAX_STRINGS { return 0 }
+    let end = graph_end + 8 + count * 136
+    if end > SOIR_CLI_CAPACITY { return 0 }
+    var i: i64 = 0
+    while i < end {
+        (*buf)[i] = 0 as i8
+        i = i + 1
+    }
+    if soir_write_graph_records(module, buf, SOIR_CLI_GRAPH) != graph_end { return 0 }
+    if soir_write_string_records(module, buf, graph_end) != end { return 0 }
+
+    soir_cli_entry(buf, SOIR_CLI_HEADER, SOIR_CLI_GRAPH_KIND, SOIR_CLI_GRAPH, graph_end)
+    soir_cli_entry(buf, SOIR_CLI_HEADER + SOIR_CLI_ENTRY, SOIR_CLI_STRINGS_KIND, graph_end, end)
+    soir_cli_write_word(buf, 0, SOIR_CLI_MAGIC | (6 << 32))
+    soir_cli_write_word(buf, 8, end)
+    soir_cli_write_word(buf, 16, SOIR_CLI_HEADER)
+    soir_cli_write_word(buf, 24, SOIR_CLI_DIRECTORY)
+    soir_cli_write_word(buf, 32, 2)
+    soir_cli_write_word(buf, 40, SOIR_CLI_SCHEMA)
+    soir_cli_write_word(buf, 48, SOIR_CLI_HEADER)
+    soir_cli_write_word(buf, 56, 0)
+    end
+}
+
+fn soir_cli_matching_entry(buf: &[i8; 131072], pos: i64, kind: i64, start: i64) -> bool with Mut, Panic, Div {
+    soir_cli_read_word(buf, pos, 8) == kind &&
+        soir_cli_read_word(buf, pos + 8, 8) == 1 &&
+        soir_cli_read_word(buf, pos + 16, 8) == SOIR_CLI_FLAGS &&
+        soir_cli_read_word(buf, pos + 24, 8) == start
+}
+
+// Validate complete fixed-format directory and both checksums before decoding
+// either payload. The only destination allowed here is throwaway scratch,
+// not a live Arena/module owner. On failure the CLI must discard it.
+pub fn soir_cli_decode(buf: &[i8; 131072], len: i64, scratch: &! IrModule) -> i64 with Mut, Panic, Div, Alloc {
+    if len < 4 || len > SOIR_CLI_CAPACITY { return SOIR_CLI_ERR_FRAME }
+    if soir_cli_read_word(buf, 0, 4) != SOIR_CLI_MAGIC { return SOIR_CLI_ERR_MAGIC }
+    if len < SOIR_CLI_GRAPH { return SOIR_CLI_ERR_FRAME }
+    if soir_cli_read_word(buf, 0, 8) != (SOIR_CLI_MAGIC | (6 << 32)) ||
+       soir_cli_read_word(buf, 8, 8) != len ||
+       soir_cli_read_word(buf, 16, 8) != SOIR_CLI_HEADER ||
+       soir_cli_read_word(buf, 24, 8) != SOIR_CLI_DIRECTORY ||
+       soir_cli_read_word(buf, 32, 8) != 2 ||
+       soir_cli_read_word(buf, 40, 8) != SOIR_CLI_SCHEMA ||
+       soir_cli_read_word(buf, 48, 8) != SOIR_CLI_HEADER ||
+       soir_cli_read_word(buf, 56, 8) != 0 { return SOIR_CLI_ERR_FRAME }
+
+    let second = SOIR_CLI_HEADER + SOIR_CLI_ENTRY
+    let graph_len = soir_cli_read_word(buf, SOIR_CLI_HEADER + 32, 8)
+    let strings_len = soir_cli_read_word(buf, second + 32, 8)
+    if graph_len < 8 || graph_len > len - SOIR_CLI_GRAPH ||
+       strings_len < 8 || strings_len != len - SOIR_CLI_GRAPH - graph_len { return SOIR_CLI_ERR_DIRECTORY }
+    let graph_end = SOIR_CLI_GRAPH + graph_len
+    if !soir_cli_matching_entry(buf, SOIR_CLI_HEADER, SOIR_CLI_GRAPH_KIND, SOIR_CLI_GRAPH) ||
+       !soir_cli_matching_entry(buf, second, SOIR_CLI_STRINGS_KIND, graph_end) { return SOIR_CLI_ERR_DIRECTORY }
+    if soir_cli_digest(buf, SOIR_CLI_GRAPH, graph_end) != soir_cli_read_word(buf, SOIR_CLI_HEADER + 40, 8) ||
+       soir_cli_digest(buf, graph_end, len) != soir_cli_read_word(buf, second + 40, 8) { return SOIR_CLI_ERR_DIGEST }
+    if !soir_read_string_records(buf, graph_end, len, scratch) { return SOIR_CLI_ERR_STRINGS }
+    if !soir_read_graph_records(buf, SOIR_CLI_GRAPH, graph_end, scratch) { return SOIR_CLI_ERR_GRAPH }
+    SOIR_CLI_OK
+}
+
+// CI-only: flip the first instruction's immediate, not a framing byte. The
+// optional digest rewrite separates comparison strength from framing checks.
+pub fn soir_cli_mutate_body(buf: &![i8; 131072], len: i64, refresh_digest: bool) with Mut, Panic, Div {
+    if len < SOIR_CLI_GRAPH + 8 + SOIR_CLI_FUNCTION_FIXED + SOIR_CLI_INSTR_FIXED { return }
+    var first_fn = SOIR_CLI_GRAPH + 8
+    let graph_end = SOIR_CLI_GRAPH + soir_cli_read_word(&(*buf), SOIR_CLI_HEADER + 32, 8)
+    if graph_end > len { return }
+    var at: i64 = -1
+    while at < 0 && first_fn <= graph_end - SOIR_CLI_FUNCTION_FIXED {
+        let instr_count = soir_cli_read_word(&(*buf), first_fn + 136, 8)
+        let float_words = soir_cli_read_word(&(*buf), first_fn + 720, 8)
+        if instr_count < 0 || float_words < 0 || float_words > 64 { return }
+        let first_instr = first_fn + SOIR_CLI_FUNCTION_FIXED + float_words * 8
+        if instr_count > 0 { at = first_instr + 32 }
+        first_fn = first_instr
+    }
+    if at < 0 || at >= graph_end { return }
+    let byte = (*buf)[at] as i64
+    (*buf)[at] = ((byte ^ 1) & 255) as i8
+    if refresh_digest {
+        let digest = soir_cli_digest(&(*buf), SOIR_CLI_GRAPH, graph_end)
+        soir_cli_write_word(buf, SOIR_CLI_HEADER + 40, digest)
+    }
+}

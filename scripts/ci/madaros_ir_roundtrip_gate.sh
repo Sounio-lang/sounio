@@ -1,27 +1,9 @@
 #!/usr/bin/env bash
-# #1161: `madaros --ir-roundtrip` / `--ir-dump` must either prove a real SOIR
-# round trip or refuse with a reason -- never print OK over a lossy encoding.
-#
-# Before #1161 both modes ran a second writer in compiler/main.sio (version
-# byte 2, 40 opcodes, no call arguments / imm_flags / function fields past
-# prof_counter_id) and "round-tripped" by byte-copying the buffer and comparing
-# the copy with itself, so programs with globals or extern calls printed
-# "ir-roundtrip: OK". Both modes now run the real SOIR writer and reader,
-# ir/serialize.sio (SOIR v6): a preflight refuses, by name, what v6 does not
-# carry, and the round trip decodes the image, re-encodes the decoded module
-# and requires the two images to be byte-identical.
-#
-#   1. tests/fixtures/soir/v2_representable.sio and v6_calls_and_lets.sio (call
-#      arguments, integer lets, an extern call -- carried by v6, not by the old
-#      v2 writer): rc 0, "ir-roundtrip: OK"; and --ir-dump rc 0.
-#   2. tests/fixtures/soir/globals_extern_call.sio (BSS global + extern f64
-#      call) and tests/fixtures/soir/int_calls_roundtrip.sio (named return
-#      types): nonzero rc, "SOIR v6 cannot represent <reason>", no "OK" -- for
-#      both modes.
-#   3. Mutation: SOUNIO_SABOTAGE_IR_ROUNDTRIP=1 flips one bit of the image that
-#      is decoded (the first function name's first byte); --ir-roundtrip must
-#      report that the decoded module re-encodes differently and fail, so the
-#      verifier is shown to be able to fail.
+# ADR-028 D-21: exercise the real CLI on a nonempty SOIR v6 sectioned
+# module, not an empty shadow image or the old LSOI stream. Keep the existing
+# calls/lets positive, unsupported layout/ABI negatives, and --ir-dump control.
+# The body mutation is rechecksummed to exercise decode/re-encode comparison;
+# the digest mutation must instead be refused by the decoder.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -45,7 +27,7 @@ expect_ok() {  # <mode> <file>
   raw "$1" "$2" >"$WORK/out" 2>&1 || rc=$?
   if [[ $rc -ne 0 ]]; then tail -n 20 "$WORK/out" >&2; fail "$1 $2 exited $rc, expected 0"; fi
   if [[ "$1" == "--ir-roundtrip" ]]; then
-    grep -q "^ir-roundtrip: OK bytes=" "$WORK/out" || { tail -n 20 "$WORK/out" >&2; fail "$1 $2 printed no OK line"; }
+    grep -Eq '^ir-roundtrip: OK bytes=[1-9][0-9]* functions=[1-9][0-9]* format=SOIR-v6 sections=2 instructions=[1-9][0-9]*$' "$WORK/out" || { tail -n 20 "$WORK/out" >&2; fail "$1 $2 printed no nonempty sectioned success receipt"; }
   fi
   echo "$TAG: PASS $1 $2: $(grep -m1 '^ir-' "$WORK/out")"
 }
@@ -70,9 +52,57 @@ rc=0
 SOUNIO_SABOTAGE_IR_ROUNDTRIP=1 raw --ir-roundtrip tests/fixtures/soir/v2_representable.sio >"$WORK/out" 2>&1 || rc=$?
 if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK" "$WORK/out" || ! grep -q "the decoded module re-encodes differently" "$WORK/out"; then
   tail -n 20 "$WORK/out" >&2
-  fail "sabotaged image (first function name flipped) was not caught by the round trip (rc=$rc)"
+  fail "sabotaged image (instruction immediate flipped with fresh digest) was not caught by the round trip (rc=$rc)"
 fi
-echo "$TAG: PASS mutation: flipped name byte caught (rc=$rc): $(grep -m1 're-encodes differently' "$WORK/out")"
+echo "$TAG: PASS mutation: flipped instruction immediate caught (rc=$rc): $(grep -m1 're-encodes differently' "$WORK/out")"
+
+rc=0
+SOUNIO_SABOTAGE_IR_ROUNDTRIP=checksum raw --ir-roundtrip tests/fixtures/soir/v2_representable.sio >"$WORK/out" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || grep -q "^ir-roundtrip: OK" "$WORK/out" || ! grep -q "section digest mismatch" "$WORK/out"; then
+  tail -n 20 "$WORK/out" >&2
+  fail "bad section digest was not caught by the reader (rc=$rc)"
+fi
+echo "$TAG: PASS mutation: invalid section checksum refused (rc=$rc)"
+
+# Validate the actual binary file, not just the textual dump receipt.
+dump_fixture=tests/fixtures/soir/v6_dump_with_string.sio
+raw --ir-dump "$dump_fixture" -o "$WORK/dump.soir" >"$WORK/dump.log" 2>&1 || {
+  cat "$WORK/dump.log" >&2
+  fail "could not write sectioned dump"
+}
+[[ -s "$WORK/dump.soir" ]] || fail "--ir-dump -o produced no file"
+dump_size="$(wc -c <"$WORK/dump.soir")"
+grep -Eq "^ir-dump: bytes=$dump_size functions=[1-9][0-9]* strings=1 format=SOIR-v6 sections=2$" "$WORK/dump.log" ||
+  fail "dump summary does not match the file"
+[[ "$(od -An -tx1 -N 5 "$WORK/dump.soir" | tr -d ' \n')" == 534f495206 ]] || fail "dump file lacks SOIR v6 magic"
+raw --ir-dump "$dump_fixture" --output "$WORK/dump-repeat.soir" >"$WORK/out" 2>&1
+cmp -s "$WORK/dump.soir" "$WORK/dump-repeat.soir" || fail "repeated dump bytes differ"
+raw --native-v2-compile tests/fixtures/soir/v6_dump_reader.sio -o "$WORK/reader" >"$WORK/out" 2>&1 || {
+  cat "$WORK/out" >&2
+  fail "could not compile dump reader"
+}
+chmod +x "$WORK/reader"
+(cd "$WORK" && timeout 30 ./reader) >"$WORK/out" 2>&1 || {
+  cat "$WORK/out" >&2
+  fail "the SOIR v6 decoder rejected the dump or lost its data"
+}
+grep -Fxq SOIR_D21_DUMP_FILE_PASS "$WORK/out" || fail "dump reader did not print its success marker"
+echo "$TAG: PASS on-disk SOIR v6 dump decodes and re-encodes byte-for-byte"
+
+rc=0
+raw --ir-dump tests/fixtures/soir/globals_extern_call.sio -o "$WORK/refused.soir" >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 && ! -e "$WORK/refused.soir" ]] || fail "unrepresentable IR did not refuse before output"
+grep -Fq 'module BSS globals' "$WORK/out" || fail "diagnostic did not identify unsupported BSS"
+
+rc=0
+raw --ir-dump "$dump_fixture" -o "$WORK/nonexistent/out.soir" >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "dump reported success at an unwritable path"
+grep -Fq 'could not write sectioned SOIR v6' "$WORK/out" || fail "missing dump I/O failure diagnostic"
+
+rc=0
+raw --ir-dump "$dump_fixture" -o >"$WORK/out" 2>&1 || rc=$?
+[[ "$rc" == 1 ]] || fail "dump accepted a missing output argument"
+grep -Fq 'missing output path' "$WORK/out" || fail "missing output argument diagnostic"
 
 expect_refused --ir-roundtrip tests/fixtures/soir/globals_extern_call.sio
 expect_refused --ir-dump tests/fixtures/soir/globals_extern_call.sio
