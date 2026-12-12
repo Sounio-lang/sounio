@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two pinned ENIR executions and emit a bounded C2ReceiptV0."""
+"""Compare pinned ENIR executions; validate complete traces before projecting fields."""
 
 from __future__ import annotations
 
@@ -50,6 +50,10 @@ REQUIRED_EVENT_FIELDS = {
     "frail_branches",
     "source_span",
 }
+COMPLETION_FIELDS = {
+    "module", "module_hash", "executed_ops", "observations", "fuel_initial",
+    "fuel_left", "stop_kind", "last_write", "branch_poisoned", "frail_branches",
+}
 
 
 class EvidenceError(Exception):
@@ -88,14 +92,16 @@ def parse_expectations(values: list[str]) -> dict[str, str]:
     return expected
 
 
-def parse_artifact(path: Path) -> dict[str, Any]:
-    data = path.read_bytes()
+def parse_artifact(path: Path, data: bytes) -> dict[str, Any]:
     lines = data.decode("ascii").splitlines()
     if not lines:
         raise EvidenceError(f"empty ENIR artifact: {path}")
     header = lines[0].split("|")
-    if len(header) != 5 or header[0] != "enir":
+    if len(header) != 5 or header[:3] != ["enir", "2", "2"]:
         raise EvidenceError(f"malformed ENIR header: {path}")
+    resources = [line.split("|") for line in lines if line.startswith("resource|")]
+    if len(resources) != 1 or len(resources[0]) != 2:
+        raise EvidenceError(f"expected one ENIR fuel limit: {path}")
     type_rows = [line.split("|") for line in lines if line.startswith("type|0|")]
     if len(type_rows) != 1 or len(type_rows[0]) < 4:
         raise EvidenceError(f"missing canonical ENIR type row: {path}")
@@ -146,7 +152,7 @@ def parse_artifact(path: Path) -> dict[str, Any]:
             raise EvidenceError(f"gate value lacks canonical provenance: {path}")
         declared_events.append((ordinal, site, provenance[provenance_id], value_id))
     return {
-        "sha256": sha256_path(path),
+        "fuel_limit": int(resources[0][1]),
         "module_hash_l64": enir_hash_l64(data),
         "schema": int(header[1]),
         "stage": int(header[2]),
@@ -172,17 +178,35 @@ def parse_fields(line: str, path: Path) -> tuple[str, dict[str, str]]:
     return tag, fields
 
 
-def parse_trace(path: Path, limb_count: int) -> dict[str, Any]:
+def validate_fields(fields: dict[str, str], required: set[str], path: Path) -> None:
+    if fields.keys() != required:
+        raise EvidenceError(f"unexpected or missing fields {sorted(required ^ fields.keys())}: {path}")
+    for key, text in fields.items():
+        if key == "module":
+            continue
+        value = int(text)
+        if str(value) != text or not -(1 << 63) <= value < (1 << 63):
+            raise EvidenceError(f"noncanonical i64 in {key}: {path}")
+        if key in ("branch_poisoned", "status") and value not in (0, 1):
+            raise EvidenceError(f"invalid {key}: {path}")
+        if key == "gate_class" and value not in (0, 1, 2):
+            raise EvidenceError(f"invalid gate_class: {path}")
+        if key in ("frail_branches", "fuel_left", "executed_ops") and value < 0:
+            raise EvidenceError(f"negative {key}: {path}")
+
+
+def parse_trace(path: Path, data: bytes, limb_count: int, fuel_limit: int) -> dict[str, Any]:
     events: list[dict[str, Any]] = []
     completion: dict[str, str] | None = None
     trace_module: str | None = None
     trace_module_hash: int | None = None
-    for line in path.read_text(encoding="ascii").splitlines():
+    event_fields = REQUIRED_EVENT_FIELDS | {f"error{i}_bits" for i in range(limb_count)}
+    for line in data.decode("ascii").splitlines():
+        if completion is not None:
+            raise EvidenceError(f"row after trace completion: {path}")
         tag, fields = parse_fields(line, path)
         if tag == "enir-exec":
-            missing = sorted(REQUIRED_EVENT_FIELDS - fields.keys())
-            if missing:
-                raise EvidenceError(f"trace event omitted {','.join(missing)}: {path}")
+            validate_fields(fields, event_fields, path)
             if fields["schema"] != "2" or fields["stage"] != "2":
                 raise EvidenceError(f"trace event has unexpected schema or stage: {path}")
             event_module = fields["module"]
@@ -192,17 +216,7 @@ def parse_trace(path: Path, limb_count: int) -> dict[str, Any]:
                 trace_module_hash = event_module_hash
             elif event_module != trace_module or event_module_hash != trace_module_hash:
                 raise EvidenceError(f"trace events do not share one module identity: {path}")
-            corrections: list[str] = [fields["error0_bits"], fields["error1_bits"]]
-            for index in (2, 3):
-                key = f"error{index}_bits"
-                if index < limb_count:
-                    if key not in fields:
-                        raise EvidenceError(f"trace event omitted {key}: {path}")
-                    corrections.append(fields[key])
-                else:
-                    if key in fields:
-                        raise EvidenceError(f"trace event unexpectedly contains {key}: {path}")
-                    corrections.append("not_applicable")
+            corrections = [fields.get(f"error{i}_bits", "not_applicable") for i in range(4)]
             events.append(
                 {
                     "ordinal": int(fields["ordinal"]),
@@ -219,22 +233,26 @@ def parse_trace(path: Path, limb_count: int) -> dict[str, Any]:
                 }
             )
         elif tag == "enir-exec-ok":
-            if completion is not None:
-                raise EvidenceError(f"duplicate completion receipt: {path}")
+            validate_fields(fields, COMPLETION_FIELDS, path)
             completion = fields
         else:
             raise EvidenceError(f"unexpected trace row {tag!r}: {path}")
     if completion is None:
         raise EvidenceError(f"trace lacks completion receipt: {path}")
-    if completion.get("module") != trace_module or int(completion.get("module_hash", "-1")) != trace_module_hash:
+    if completion["stop_kind"] != "0":
+        raise EvidenceError(f"trace did not halt normally: {path}")
+    executed = int(completion["executed_ops"])
+    if (int(completion["fuel_initial"]) != fuel_limit or executed < len(events)
+            or executed + int(completion["fuel_left"]) != fuel_limit):
+        raise EvidenceError(f"trace fuel accounting mismatch: {path}")
+    if completion["module"] != trace_module or int(completion["module_hash"]) != trace_module_hash:
         raise EvidenceError(f"trace completion does not bind its event module: {path}")
-    if int(completion.get("observations", "-1")) != len(events):
+    if int(completion["observations"]) != len(events):
         raise EvidenceError(f"trace observation count mismatch: {path}")
     ordinals = [event["ordinal"] for event in events]
     if ordinals != list(range(len(events))):
         raise EvidenceError(f"trace ordinals are not canonical: {path}")
     return {
-        "sha256": sha256_path(path),
         "events": events,
         "completion": completion,
         "module": trace_module,
@@ -396,7 +414,12 @@ def compare(args: argparse.Namespace) -> int:
         "comparator": Path(args.comparator),
     }
     try:
-        identities = {key: sha256_path(path) for key, path in paths.items()}
+        # Parse only the exact bytes bound by the receipt, even if files change.
+        snapshots = {key: paths[key].read_bytes() for key in ("artifact_a", "artifact_b", "trace_a", "trace_b")}
+        identities = {
+            key: hashlib.sha256(snapshots[key]).hexdigest() if key in snapshots else sha256_path(path)
+            for key, path in paths.items()
+        }
         expected = parse_expectations(args.expect)
     except (OSError, EvidenceError) as error:
         receipt = {
@@ -445,8 +468,8 @@ def compare(args: argparse.Namespace) -> int:
     artifact_a: dict[str, Any] | None = None
     artifact_b: dict[str, Any] | None = None
     try:
-        artifact_a = parse_artifact(paths["artifact_a"])
-        artifact_b = parse_artifact(paths["artifact_b"])
+        artifact_a = parse_artifact(paths["artifact_a"], snapshots["artifact_a"])
+        artifact_b = parse_artifact(paths["artifact_b"], snapshots["artifact_b"])
         contract_a = PROFILE_CONTRACTS[args.requested_a]
         contract_b = PROFILE_CONTRACTS[args.requested_b]
     except (OSError, ValueError, KeyError, EvidenceError) as error:
@@ -493,8 +516,8 @@ def compare(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        trace_a = parse_trace(paths["trace_a"], contract_a["limbs"])
-        trace_b = parse_trace(paths["trace_b"], contract_b["limbs"])
+        trace_a = parse_trace(paths["trace_a"], snapshots["trace_a"], contract_a["limbs"], artifact_a["fuel_limit"])
+        trace_b = parse_trace(paths["trace_b"], snapshots["trace_b"], contract_b["limbs"], artifact_b["fuel_limit"])
     except (OSError, ValueError, EvidenceError) as error:
         receipt["comparison_status"] = "BLOCKED"
         receipt["classification_basis"] = f"trace evidence invalid: {error}"

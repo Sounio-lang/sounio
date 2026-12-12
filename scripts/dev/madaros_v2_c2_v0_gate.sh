@@ -200,15 +200,43 @@ tamper_must_fail artifact --artifact-b "$TMP_DIR/tamper-artifact.enir"
 
 tamper_must_fail source --source-b "$TMP_DIR/source-other.eisa"
 
-python3 - "$TMP_DIR" <<'PY'
+python3 - "$TMP_DIR" "$COMPARE" "${common_args[@]}" "${integrity_args[@]}" <<'PY'
+import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 root = Path(sys.argv[1])
 
 def load(name):
     return json.loads((root / name).read_text(encoding="ascii"))
+
+# Re-pin malformed evidence so the parser, not a stale SHA, must reject it.
+trace = (root / "run-b.trace").read_text(encoding="ascii")
+rows = trace.splitlines(keepends=True)
+for label, malformed, reason in (
+    ("early-completion", "".join(rows[:-2] + rows[-2:][::-1]), "row after trace completion"),
+    ("missing-stop", trace.replace("|stop_kind=0", ""), "missing fields"),
+    ("abnormal-stop", trace.replace("stop_kind=0", "stop_kind=1"), "did not halt normally"),
+    ("fuel", trace.replace("fuel_left=34", "fuel_left=35"), "fuel accounting mismatch"),
+    ("wrong-limit", trace.replace("fuel_initial=64", "fuel_initial=65").replace("fuel_left=34", "fuel_left=35"), "fuel accounting mismatch"),
+    ("invalid-limb", trace.replace("error2_bits=0", "error2_bits=not_applicable"), "trace evidence invalid"),
+    ("overflow", trace.replace("error2_bits=0", "error2_bits=9223372036854775808"), "noncanonical i64"),
+    ("invalid-class", trace.replace("gate_class=2", "gate_class=3"), "invalid gate_class"),
+):
+    candidate = root / f"{label}.trace"
+    data = malformed.encode("ascii")
+    candidate.write_bytes(data)
+    args = [f"trace_b={hashlib.sha256(data).hexdigest()}" if arg.startswith("trace_b=") else arg
+            for arg in sys.argv[2:]]
+    output = root / f"{label}.json"
+    subprocess.run([sys.executable, *args, "--trace-b", candidate, "--projection", "value-bits-only",
+                    "--receipt", output], check=True)
+    result = load(output)
+    assert result["integrity_status"]["status"] == "VERIFIED", label
+    assert result["comparison_status"] == "BLOCKED" and result["first_divergence"] is None, label
+    assert reason in result["classification_basis"], label
 
 positive = load("diverged.json")
 assert positive["comparison_status"] == "DIVERGED"
