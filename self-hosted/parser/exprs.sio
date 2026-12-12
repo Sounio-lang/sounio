@@ -36,6 +36,53 @@ fn exprs_string_list_append(a: StringList, b: StringList) -> StringList with Mut
     }
 }
 
+fn exprs_string_list_mangle_last(sl: StringList) -> StringList with Mut, Panic, Div, Alloc {
+    match sl.tail {
+        None => {
+            let n = Name { buf: sl.head_buf, len: sl.head_len }
+            let mn = ast_rev_inv_name(n)
+            StringList { head_buf: mn.buf, head_len: mn.len, tail: None }
+        },
+        Some(rest) => StringList {
+            head_buf: sl.head_buf,
+            head_len: sl.head_len,
+            tail: Some(Box::new(exprs_string_list_mangle_last(*rest))),
+        },
+    }
+}
+
+fn exprs_mangle_path_last(path: AstPath) -> AstPath with Mut, Panic, Div, Alloc {
+    AstPath {
+        segments: exprs_string_list_mangle_last(path.segments),
+        seg_count: path.seg_count,
+    }
+}
+
+fn exprs_mangle_invert_callee(callee_in: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    var callee = callee_in
+    if callee.kind == ExprKind::ExprIdent {
+        callee.name = ast_rev_inv_name(callee.name)
+        callee.int_val = rev_invert_call_mark()
+    } else if callee.kind == ExprKind::ExprPath {
+        callee.path = exprs_mangle_path_last(callee.path)
+        callee.int_val = rev_invert_call_mark()
+    }
+    callee
+}
+
+fn exprs_mangle_invert_expr(e_in: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    var inv_expr = e_in
+    if inv_expr.kind == ExprKind::ExprCall {
+        match inv_expr.left {
+            Some(callee_box) => {
+                inv_expr.left = Some(Box::new(exprs_mangle_invert_callee(*callee_box)))
+            }
+            None => {}
+        }
+    }
+    inv_expr
+}
+
 fn parser_is_builtin_effect_name(n: Name) -> bool with Mut, Panic, Div {
     name_eq(n, make_name("IO")) || name_eq(n, make_name("Mut")) || name_eq(n, make_name("Alloc")) || name_eq(n, make_name("Panic")) || name_eq(n, make_name("Div")) || name_eq(n, make_name("GPU")) || name_eq(n, make_name("Async")) || name_eq(n, make_name("Prob")) || name_eq(n, make_name("Epistemic")) || name_eq(n, make_name("Causal")) || name_eq(n, make_name("Network")) || name_eq(n, make_name("Sensor")) || name_eq(n, make_name("Render")) || name_eq(n, make_name("Observe")) || name_eq(n, make_name("NonAssoc")) || name_eq(n, make_name("Audit")) || name_eq(n, make_name("Hypothesis")) || name_eq(n, make_name("MultiTest")) || name_eq(n, make_name("ZD")) || name_eq(n, make_name("Witness")) || name_eq(n, make_name("Temporal")) || name_eq(n, make_name("Learn")) || name_eq(n, make_name("Chaotic")) || name_eq(n, make_name("Approx")) || name_eq(n, make_name("NaturalityG2")) || name_eq(n, make_name("Deterministic")) || name_eq(n, make_name("Perturbative")) || name_eq(n, make_name("NarrowWidthApproximation")) || name_eq(n, make_name("NonUnitary")) || name_eq(n, make_name("Correlated")) || name_eq(n, make_name("Session"))
 }
@@ -1286,6 +1333,18 @@ impl Parser {
             cond_box = parser_take_expr_box()
             p.no_struct_lit = saved_nsl
         }
+        var has_ensure = false
+        var ensure_expr = mk_expr(ExprKind::ExprBoolTrue, start)
+        if PARSER_IN_REVERSIBLE_FN && parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "ensure") {
+            p = p.advance()
+            let saved_nsl_e = p.no_struct_lit
+            p.no_struct_lit = true
+            p = p.parse_expr()
+            let ebox = parser_take_expr_box()
+            ensure_expr = *ebox
+            p.no_struct_lit = saved_nsl_e
+            has_ensure = true
+        }
         let pair2 = p.parse_block()
         p = pair2.0
         let then_block = pair2.1
@@ -1309,8 +1368,18 @@ impl Parser {
                 else_opt = Some(Box::new(else_expr))
             }
         }
+        if PARSER_IN_REVERSIBLE_FN && parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "ensure") {
+            p = p.advance()
+            p = p.parse_expr()
+            let ebox2 = parser_take_expr_box()
+            ensure_expr = *ebox2
+            has_ensure = true
+        }
 
         let span = p.span_from(start)
+        if has_ensure {
+            ast_if_ensure_set(span, true, ensure_expr)
+        }
         var e = mk_expr(ExprKind::ExprIf, span)
         e.left = Some(cond_box)
         e.block = Some(Box::new(then_block))
@@ -1700,6 +1769,32 @@ impl Parser {
         let start = self.current_span()
         let name = self.current_name()
 
+        // ADR-037 SC_rev: contextual `invert fn_name(args...)` and `call fn_name(args...)`
+        if name_eq_lit(name, "invert") && parser_peek_ahead(self, 1) == TokenKind::Ident {
+            let k2 = parser_peek_ahead(self, 2)
+            let kc2 = pt_read_kind_code(self.pos + 2)
+            if k2 == TokenKind::LParen || k2 == TokenKind::ColonColon || k2 == TokenKind::Lt || kc2 == 174 {
+                var pi = self.advance()
+                pi = pi.parse_ident_expr()
+                let inner_box = parser_take_expr_box()
+                parser_store_expr_box(Box::new(exprs_mangle_invert_expr(*inner_box)))
+                return pi
+            }
+        }
+        if PARSER_IN_REVERSIBLE_FN && name_eq_lit(name, "call") && parser_peek_ahead(self, 1) == TokenKind::Ident {
+            let k2 = parser_peek_ahead(self, 2)
+            let kc2 = pt_read_kind_code(self.pos + 2)
+            if k2 == TokenKind::LParen || k2 == TokenKind::ColonColon || k2 == TokenKind::Lt || kc2 == 174 {
+                var pc = self.advance()
+                return pc.parse_ident_expr()
+            }
+        }
+        if name_eq_lit(name, "counterfactual")
+            && parser_peek_ahead(self, 1) == TokenKind::LBrace
+            && !self.no_struct_lit {
+            return self.parse_counterfactual_brace_expr(start)
+        }
+
         // Check for path: Foo::Bar::baz or turbofish: foo::<T>(args)
         if parser_peek_ahead(self, 1) == TokenKind::ColonColon {
             let pair = self.parse_type_path()
@@ -1878,6 +1973,55 @@ impl Parser {
             parser_store_expr_box(lhs)
             p
         }
+    }
+
+    fn parse_counterfactual_brace_expr(self, start: Span) -> Parser with Mut, IO, Panic, Div, Alloc {
+        var p = self.advance()  // skip `counterfactual`
+        p = p.expect(TokenKind::LBrace)
+        let saved_nsl = p.no_struct_lit
+        p.no_struct_lit = false
+        var state_e = error_expr(start)
+        var step_e = error_expr(start)
+        var obs_e = error_expr(start)
+        var intv_e = error_expr(start)
+        var from_e = expr_int_lit(start, 0)
+        var horiz_e = error_expr(start)
+        var probe_e = error_expr(start)
+        while parser_peek(p) != TokenKind::RBrace && parser_peek(p) != TokenKind::Eof {
+            let key = p.current_name()
+            p = p.expect_ident()
+            p = p.expect(TokenKind::Colon)
+            p = p.parse_expr()
+            let val_box = parser_take_expr_box()
+            if name_eq_lit(key, "state") { state_e = *val_box }
+            else if name_eq_lit(key, "step") { step_e = *val_box }
+            else if name_eq_lit(key, "observed") { obs_e = *val_box }
+            else if name_eq_lit(key, "intervention") { intv_e = *val_box }
+            else if name_eq_lit(key, "from") { from_e = *val_box }
+            else if name_eq_lit(key, "horizon") { horiz_e = *val_box }
+            else if name_eq_lit(key, "probe") { probe_e = *val_box }
+            if parser_peek(p) == TokenKind::Comma {
+                p = p.advance()
+            }
+        }
+        p = p.expect(TokenKind::RBrace)
+        p.no_struct_lit = saved_nsl
+        let span = p.span_from(start)
+        let l7 = ExprList { label: empty_name(), head: probe_e, tail: None }
+        let l6 = ExprList { label: empty_name(), head: horiz_e, tail: Some(Box::new(l7)) }
+        let l5 = ExprList { label: empty_name(), head: from_e, tail: Some(Box::new(l6)) }
+        let l4 = ExprList { label: empty_name(), head: intv_e, tail: Some(Box::new(l5)) }
+        let l3 = ExprList { label: empty_name(), head: obs_e, tail: Some(Box::new(l4)) }
+        let l2 = ExprList { label: empty_name(), head: step_e, tail: Some(Box::new(l3)) }
+        let l1 = ExprList { label: empty_name(), head: state_e, tail: Some(Box::new(l2)) }
+        var callee = mk_expr(ExprKind::ExprIdent, start)
+        callee.name = make_name("__sounio_counterfactual")
+        callee.int_val = rev_counterfactual_mark()
+        var call = mk_expr(ExprKind::ExprCall, span)
+        call.left = Some(Box::new(callee))
+        call.args = Some(Box::new(l1))
+        parser_store_expr_box(Box::new(call))
+        p
     }
 
     // ============================================================
@@ -2415,7 +2559,7 @@ fn kaxi_op_kind_from_expr(e: Expr) -> i64 with Mut, Panic, Div, Alloc {
     -1
 }
 
-fn expr_int_lit(span: Span, value: i64) -> Expr with Mut {
+pub fn expr_int_lit(span: Span, value: i64) -> Expr with Mut {
     var e = mk_expr(ExprKind::ExprIntLit, span)
     e.int_val = value
     e

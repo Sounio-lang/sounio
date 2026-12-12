@@ -8,7 +8,7 @@ module parser::mod
 use parser::ast::*
 use lexer::cursor::{CURSOR_SOURCE}
 use lexer::token::*
-use parser::parser::{parser_peek_ahead, pt_read_start, pt_read_end, parser_report_unbalanced_brace, parser_peek, parser_at_eof, pt_read_kind, parser_new, parser_prescan_user_box, parser_reset_last_errors, parser_reset_truncated_literals, parser_set_last_errors, parser_set_tokens, parser_truncated_literal_count, parser_truncated_literal_first_line, parser_truncated_literal_longest}
+use parser::parser::{mk_expr, parser_peek_ahead, pt_read_start, pt_read_end, parser_report_unbalanced_brace, parser_peek, parser_at_eof, pt_read_kind, parser_new, parser_prescan_user_box, parser_reset_last_errors, parser_reset_truncated_literals, parser_set_last_errors, parser_set_tokens, parser_truncated_literal_count, parser_truncated_literal_first_line, parser_truncated_literal_longest}
 use parser::types::*
 use parser::exprs::*
 use parser::stmts::*
@@ -264,6 +264,606 @@ fn parser_add_top_level_item(rev: Option<Box<ItemList>>, item: Item) -> Option<B
     items
 }
 
+// ============================================================
+// ADR-037 Station R2: Syntactic Adjoint Synthesis I[[S]]
+// ============================================================
+
+var REV_SYNTH_LOOP_CTR: i64 = 0
+
+fn rev_reverse_stmt_list_loop(
+    current: Option<Box<StmtList>>,
+    acc: Option<Box<StmtList>>,
+) -> Option<Box<StmtList>> with Mut, Alloc {
+    match current {
+        None => acc,
+        Some(node) => {
+            let next = (*node).tail
+            let rev_node = StmtList { head: (*node).head, tail: acc }
+            rev_reverse_stmt_list_loop(next, Some(Box::new(rev_node)))
+        },
+    }
+}
+
+fn rev_reverse_stmt_list_opt(stmts: Option<Box<StmtList>>) -> Option<Box<StmtList>> with Mut, Alloc {
+    rev_reverse_stmt_list_loop(stmts, None)
+}
+
+fn rev_synth_unique_name(prefix: string, ctr: i64) -> Name with Mut, Panic, Div {
+    var out = make_name(prefix)
+    var digits: [i8; 24] = [0; 24]
+    var v = ctr
+    var cnt: i64 = 0
+    if v <= 0 {
+        digits[0] = 48 as i8
+        cnt = 1
+    } else {
+        while v > 0 {
+            digits[cnt as usize] = (48 + (v % 10)) as i8
+            v = v / 10
+            cnt = cnt + 1
+        }
+    }
+    var i: i64 = 0
+    while i < cnt && out.len < 383 {
+        out.buf[out.len as usize] = digits[(cnt - 1 - i) as usize]
+        out.len = out.len + 1
+        i = i + 1
+    }
+    out
+}
+
+fn rev_path_last_name(path: AstPath) -> Name with Mut, Panic, Div {
+    var cur = path.segments
+    var last = Name { buf: cur.head_buf, len: cur.head_len }
+    while true {
+        match cur.tail {
+            Some(next) => {
+                cur = *next
+                last = Name { buf: cur.head_buf, len: cur.head_len }
+            }
+            None => break,
+        }
+    }
+    last
+}
+
+fn rev_string_list_unmangle_last(sl: StringList) -> StringList with Mut, Panic, Div, Alloc {
+    match sl.tail {
+        None => {
+            let n = Name { buf: sl.head_buf, len: sl.head_len }
+            let un = ast_rev_unmangle_inv_name(n)
+            StringList { head_buf: un.buf, head_len: un.len, tail: None }
+        },
+        Some(rest) => StringList {
+            head_buf: sl.head_buf,
+            head_len: sl.head_len,
+            tail: Some(Box::new(rev_string_list_unmangle_last(*rest))),
+        },
+    }
+}
+
+fn rev_path_unmangle_last(path: AstPath) -> AstPath with Mut, Panic, Div, Alloc {
+    AstPath {
+        segments: rev_string_list_unmangle_last(path.segments),
+        seg_count: path.seg_count,
+    }
+}
+
+fn rev_string_list_mangle_last(sl: StringList) -> StringList with Mut, Panic, Div, Alloc {
+    match sl.tail {
+        None => {
+            let n = Name { buf: sl.head_buf, len: sl.head_len }
+            let mn = ast_rev_inv_name(n)
+            StringList { head_buf: mn.buf, head_len: mn.len, tail: None }
+        },
+        Some(rest) => StringList {
+            head_buf: sl.head_buf,
+            head_len: sl.head_len,
+            tail: Some(Box::new(rev_string_list_mangle_last(*rest))),
+        },
+    }
+}
+
+fn rev_path_mangle_last(path: AstPath) -> AstPath with Mut, Panic, Div, Alloc {
+    AstPath {
+        segments: rev_string_list_mangle_last(path.segments),
+        seg_count: path.seg_count,
+    }
+}
+
+fn rev_expr_list_references_name(opt: Option<Box<ExprList>>, name: Name) -> bool with Mut, Panic, Div, Alloc {
+    match opt {
+        None => false,
+        Some(node) => {
+            if rev_expr_references_name(&(*node).head, name) { return true }
+            rev_expr_list_references_name((*node).tail, name)
+        },
+    }
+}
+
+fn rev_stmt_list_references_name(opt: Option<Box<StmtList>>, name: Name) -> bool with Mut, Panic, Div, Alloc {
+    match opt {
+        None => false,
+        Some(node) => {
+            if rev_stmt_references_name(&(*node).head, name) { return true }
+            rev_stmt_list_references_name((*node).tail, name)
+        },
+    }
+}
+
+fn rev_stmt_references_name(s: &Stmt, name: Name) -> bool with Mut, Panic, Div, Alloc {
+    match (*s).expr {
+        Some(ex) => { if rev_expr_references_name(&(*ex), name) { return true } }
+        None => {}
+    }
+    match (*s).target {
+        Some(tx) => { if rev_expr_references_name(&(*tx), name) { return true } }
+        None => {}
+    }
+    false
+}
+
+fn rev_expr_references_name(e: &Expr, name: Name) -> bool with Mut, Panic, Div, Alloc {
+    if (*e).kind == ExprKind::ExprIdent {
+        if name_eq((*e).name, name) { return true }
+    } else if (*e).kind == ExprKind::ExprPath {
+        if (*e).path.seg_count == 1 {
+            let seg0 = Name { buf: (*e).path.segments.head_buf, len: (*e).path.segments.head_len }
+            if name_eq(seg0, name) { return true }
+        }
+    }
+    match (*e).left {
+        Some(l) => { if rev_expr_references_name(&(*l), name) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if rev_expr_references_name(&(*r), name) { return true } }
+        None => {}
+    }
+    if rev_expr_list_references_name((*e).args, name) { return true }
+    match (*e).block {
+        Some(b) => { if rev_stmt_list_references_name((*b).stmts, name) { return true } }
+        None => {}
+    }
+    match (*e).else_expr {
+        Some(ee) => { if rev_expr_references_name(&(*ee), name) { return true } }
+        None => {}
+    }
+    match (*e).closure_body {
+        Some(cb) => { if rev_expr_references_name(&(*cb), name) { return true } }
+        None => {}
+    }
+    false
+}
+
+fn rev_insert_let_before_first_use(inv_list: Option<Box<StmtList>>, let_stmt: Stmt) -> Option<Box<StmtList>> with Mut, Panic, Div, Alloc {
+    match inv_list {
+        None => None,
+        Some(node) => {
+            if rev_stmt_references_name(&(*node).head, let_stmt.name) {
+                return Some(Box::new(StmtList {
+                    head: let_stmt,
+                    tail: Some(node),
+                }))
+            }
+            let rest = rev_insert_let_before_first_use((*node).tail, let_stmt)
+            Some(Box::new(StmtList {
+                head: (*node).head,
+                tail: rest,
+            }))
+        },
+    }
+}
+
+fn rev_invert_if_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    let sp = e.span
+    let orig_cond = match e.left {
+        Some(cb) => *cb,
+        None => mk_expr(ExprKind::ExprBoolTrue, sp),
+    }
+    let then_inv = match e.block {
+        Some(tb) => rev_invert_block(*tb),
+        None => Block { stmts: None, span: sp },
+    }
+    var else_inv: Option<Box<Expr>> = None
+    match e.else_expr {
+        Some(ee) => {
+            if (*ee).kind == ExprKind::ExprIf {
+                let rec_if = rev_invert_if_expr(*ee)
+                else_inv = Some(Box::new(rec_if))
+            } else if (*ee).kind == ExprKind::ExprBlock {
+                match (*ee).block {
+                    Some(eb) => {
+                        let inv_eb = rev_invert_block(*eb)
+                        var be = mk_expr(ExprKind::ExprBlock, (*ee).span)
+                        be.block = Some(Box::new(inv_eb))
+                        else_inv = Some(Box::new(be))
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    let ens = ast_if_ensure_find(sp)
+    var new_cond = orig_cond
+    if ens.found {
+        new_cond = ens.ensure_expr
+    }
+    var out = mk_expr(ExprKind::ExprIf, sp)
+    out.left = Some(Box::new(new_cond))
+    out.block = Some(Box::new(then_inv))
+    out.else_expr = else_inv
+    out
+}
+
+fn rev_invert_for_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    let sp = e.span
+    let iv = e.name
+    let iter_expr = match e.left {
+        Some(it) => *it,
+        None => mk_expr(ExprKind::ExprRange, sp),
+    }
+    let lo_expr = match iter_expr.left {
+        Some(lx) => *lx,
+        None => expr_int_lit(sp, 0),
+    }
+    let hi_expr = match iter_expr.right {
+        Some(rx) => *rx,
+        None => expr_int_lit(sp, 0),
+    }
+    let is_incl = iter_expr.bin_op == BinaryOp::OpRangeInclusive
+    let body_inv = match e.block {
+        Some(bb) => rev_invert_block(*bb),
+        None => Block { stmts: None, span: sp },
+    }
+    let ctr = REV_SYNTH_LOOP_CTR
+    REV_SYNTH_LOOP_CTR = ctr + 1
+    let lo_name = rev_synth_unique_name("__rev_lo_", ctr)
+    let hi_name = rev_synth_unique_name("__rev_hi_", ctr)
+
+    let s_lo = Stmt {
+        kind: StmtKind::StmtLet,
+        span: sp,
+        name: lo_name,
+        ty: None,
+        expr: Some(Box::new(lo_expr)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
+    let s_hi = Stmt {
+        kind: StmtKind::StmtLet,
+        span: sp,
+        name: hi_name,
+        ty: None,
+        expr: Some(Box::new(hi_expr)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
+    var hi_ident = mk_expr(ExprKind::ExprIdent, sp)
+    hi_ident.name = hi_name
+    var init_expr = hi_ident
+    if !is_incl {
+        var sub_e = mk_expr(ExprKind::ExprBinary, sp)
+        sub_e.bin_op = BinaryOp::OpSub
+        sub_e.left = Some(Box::new(hi_ident))
+        sub_e.right = Some(Box::new(expr_int_lit(sp, 1)))
+        init_expr = sub_e
+    }
+    let s_iv = Stmt {
+        kind: StmtKind::StmtVar,
+        span: sp,
+        name: iv,
+        ty: None,
+        expr: Some(Box::new(init_expr)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
+    var iv_ident = mk_expr(ExprKind::ExprIdent, sp)
+    iv_ident.name = iv
+    var lo_ident = mk_expr(ExprKind::ExprIdent, sp)
+    lo_ident.name = lo_name
+    var step_stmt = Stmt {
+        kind: StmtKind::StmtAssign,
+        span: sp,
+        name: empty_name(),
+        ty: None,
+        expr: Some(Box::new(expr_int_lit(sp, 1))),
+        target: Some(Box::new(iv_ident)),
+        assign_op: AssignOp::AssignSub,
+    }
+    var body_rev = rev_reverse_stmt_list_opt(body_inv.stmts)
+    body_rev = Some(Box::new(StmtList { head: step_stmt, tail: body_rev }))
+    let while_body = Block { stmts: rev_reverse_stmt_list_opt(body_rev), span: sp }
+
+    var cond_e = mk_expr(ExprKind::ExprBinary, sp)
+    cond_e.bin_op = BinaryOp::OpGe
+    cond_e.left = Some(Box::new(iv_ident))
+    cond_e.right = Some(Box::new(lo_ident))
+    var while_e = mk_expr(ExprKind::ExprWhile, sp)
+    while_e.left = Some(Box::new(cond_e))
+    while_e.block = Some(Box::new(while_body))
+    let s_while = Stmt {
+        kind: StmtKind::StmtExpr,
+        span: sp,
+        name: empty_name(),
+        ty: None,
+        expr: Some(Box::new(while_e)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
+    let l4 = Some(Box::new(StmtList { head: s_while, tail: None }))
+    let l3 = Some(Box::new(StmtList { head: s_iv, tail: l4 }))
+    let l2 = Some(Box::new(StmtList { head: s_hi, tail: l3 }))
+    let l1 = Some(Box::new(StmtList { head: s_lo, tail: l2 }))
+    var blk_e = mk_expr(ExprKind::ExprBlock, sp)
+    blk_e.block = Some(Box::new(Block { stmts: l1, span: sp }))
+    blk_e
+}
+
+fn rev_invert_call_expr(e: Expr) -> Expr with Mut, Panic, Div, Alloc {
+    var out = e
+    match e.left {
+        Some(callee_box) => {
+            var callee = *callee_box
+            if callee.int_val == rev_invert_call_mark() {
+                callee.int_val = 0
+                if callee.kind == ExprKind::ExprIdent {
+                    callee.name = ast_rev_unmangle_inv_name(callee.name)
+                } else if callee.kind == ExprKind::ExprPath {
+                    callee.path = rev_path_unmangle_last(callee.path)
+                }
+                out.left = Some(Box::new(callee))
+            } else {
+                var cname = empty_name()
+                if callee.kind == ExprKind::ExprIdent {
+                    cname = callee.name
+                } else if callee.kind == ExprKind::ExprPath {
+                    cname = rev_path_last_name(callee.path)
+                }
+                if ast_rev_is_fn(cname) {
+                    callee.int_val = rev_invert_call_mark()
+                    if callee.kind == ExprKind::ExprIdent {
+                        callee.name = ast_rev_inv_name(callee.name)
+                    } else if callee.kind == ExprKind::ExprPath {
+                        callee.path = rev_path_mangle_last(callee.path)
+                    }
+                    out.left = Some(Box::new(callee))
+                }
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+fn rev_invert_stmt(s: Stmt) -> Stmt with Mut, Panic, Div, Alloc {
+    if s.kind == StmtKind::StmtAssign {
+        var out = s
+        if s.assign_op == AssignOp::AssignAdd {
+            out.assign_op = AssignOp::AssignSub
+        } else if s.assign_op == AssignOp::AssignSub {
+            out.assign_op = AssignOp::AssignAdd
+        }
+        return out
+    }
+    if s.kind == StmtKind::StmtExpr {
+        match s.expr {
+            Some(ex) => {
+                var out = s
+                if (*ex).kind == ExprKind::ExprIf {
+                    out.expr = Some(Box::new(rev_invert_if_expr(*ex)))
+                    return out
+                } else if (*ex).kind == ExprKind::ExprForIn {
+                    out.expr = Some(Box::new(rev_invert_for_expr(*ex)))
+                    return out
+                } else if (*ex).kind == ExprKind::ExprCall {
+                    out.expr = Some(Box::new(rev_invert_call_expr(*ex)))
+                    return out
+                } else if (*ex).kind == ExprKind::ExprBlock {
+                    match (*ex).block {
+                        Some(bk) => {
+                            var be = *ex
+                            be.block = Some(Box::new(rev_invert_block(*bk)))
+                            out.expr = Some(Box::new(be))
+                            return out
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    s
+}
+
+fn rev_invert_stmt_list(stmts: Option<Box<StmtList>>) -> Option<Box<StmtList>> with Mut, Panic, Div, Alloc {
+    var cur = stmts
+    var inv_list: Option<Box<StmtList>> = None
+    var rev_lets: Option<Box<StmtList>> = None
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                let st = (*node).head
+                if st.kind == StmtKind::StmtLet {
+                    rev_lets = Some(Box::new(StmtList { head: st, tail: rev_lets }))
+                } else {
+                    let inv_st = rev_invert_stmt(st)
+                    inv_list = Some(Box::new(StmtList { head: inv_st, tail: inv_list }))
+                }
+                cur = (*node).tail
+            },
+        }
+    }
+    var lcur = rev_lets
+    while true {
+        match lcur {
+            None => break,
+            Some(lnode) => {
+                inv_list = rev_insert_let_before_first_use(inv_list, (*lnode).head)
+                lcur = (*lnode).tail
+            },
+        }
+    }
+    inv_list
+}
+
+fn rev_invert_block(blk: Block) -> Block with Mut, Panic, Div, Alloc {
+    Block {
+        stmts: rev_invert_stmt_list(blk.stmts),
+        span: blk.span,
+    }
+}
+
+fn rev_stmt_is_tail_var_return(s: &Stmt, var_name: Name) -> bool with Mut, Panic, Div {
+    if (*s).kind != StmtKind::StmtExpr { return false }
+    match (*s).expr {
+        Some(ex) => {
+            if (*ex).kind == ExprKind::ExprIdent && name_eq((*ex).name, var_name) {
+                return true
+            }
+            if (*ex).kind == ExprKind::ExprReturn {
+                match (*ex).left {
+                    Some(rv) => {
+                        if (*rv).kind == ExprKind::ExprIdent && name_eq((*rv).name, var_name) {
+                            return true
+                        }
+                    }
+                    None => {}
+                }
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn rev_invert_fn_body(body: Block, ret_ty: Option<Box<TypeExpr>>) -> Block with Mut, Panic, Div, Alloc {
+    match ret_ty {
+        None => return rev_invert_block(body),
+        Some(_) => {}
+    }
+    match body.stmts {
+        Some(first_node) => {
+            let first_stmt = (*first_node).head
+            if first_stmt.kind == StmtKind::StmtVar {
+                var mid_rev: Option<Box<StmtList>> = None
+                var cur = (*first_node).tail
+                var last_stmt_opt: Option<Box<Stmt>> = None
+                while true {
+                    match cur {
+                        None => break,
+                        Some(n) => {
+                            match (*n).tail {
+                                None => {
+                                    last_stmt_opt = Some(Box::new((*n).head))
+                                },
+                                Some(_) => {
+                                    mid_rev = Some(Box::new(StmtList { head: (*n).head, tail: mid_rev }))
+                                },
+                            }
+                            cur = (*n).tail
+                        },
+                    }
+                }
+                match last_stmt_opt {
+                    Some(last_box) => {
+                        if rev_stmt_is_tail_var_return(&(*last_box), first_stmt.name) {
+                            let mid_fwd = rev_reverse_stmt_list_opt(mid_rev)
+                            var inv_mid = rev_invert_stmt_list(mid_fwd)
+                            var inv_rev = rev_reverse_stmt_list_opt(inv_mid)
+                            inv_rev = Some(Box::new(StmtList { head: *last_box, tail: inv_rev }))
+                            let with_tail = rev_reverse_stmt_list_opt(inv_rev)
+                            return Block {
+                                stmts: Some(Box::new(StmtList { head: first_stmt, tail: with_tail })),
+                                span: body.span,
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    rev_invert_block(body)
+}
+
+fn rev_synthesize_inverses_in_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
+    var cur = items
+    var out_rev: Option<Box<ItemList>> = None
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                let item = (*node).head
+                out_rev = Some(Box::new(ItemList { head: item, tail: out_rev }))
+                if item.kind == ItemKind::ItemFn {
+                    match item.fn_def {
+                        Some(fd) => {
+                            if ast_rev_is_fn_at((*fd).name, (*fd).span) && !ast_rev_is_synthesized((*fd).name) {
+                                let inv_name = ast_rev_inv_name((*fd).name)
+                                ast_rev_mark_synthesized(inv_name)
+                                let inv_body = rev_invert_fn_body((*fd).body, (*fd).return_type)
+                                let inv_fd = FnDef {
+                                    name: inv_name,
+                                    params: (*fd).params,
+                                    return_type: (*fd).return_type,
+                                    effects: (*fd).effects,
+                                    body: inv_body,
+                                    span: (*fd).span,
+                                    is_kernel: (*fd).is_kernel,
+                                    is_extern: (*fd).is_extern,
+                                    type_params: (*fd).type_params,
+                                }
+                                let inv_item = Item {
+                                    kind: ItemKind::ItemFn,
+                                    span: item.span,
+                                    visibility: item.visibility,
+                                    name: inv_name,
+                                    fn_def: Some(Box::new(inv_fd)),
+                                    struct_def: None,
+                                    enum_def: None,
+                                    impl_def: None,
+                                    type_alias_ty: None,
+                                    policy_def: None,
+                                    acquisition_policy_def: None,
+                                    recourse_policy_def: None,
+                                    decision_policy_def: None,
+                                    deferral_policy_def: None,
+                                    transition_policy_def: None,
+                                    transition_protocol_def: None,
+                                    monitoring_policy_def: None,
+                                    alternative_policy_def: None,
+                                    alternative_frontier_def: None,
+                                    models_def: None,
+                                    validation_def: None,
+                                    audit_def: None,
+                                    use_path: empty_path(),
+                                    use_glob: false,
+                                    use_items: None,
+                                    effect_def: None,
+                                    session_decl: None,
+                                    algebra_def: None,
+                                    study_def: None,
+                                    ontology_def: None,
+                                    trait_def: None,
+                                }
+                                out_rev = Some(Box::new(ItemList { head: inv_item, tail: out_rev }))
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                cur = (*node).tail
+            },
+        }
+    }
+    reverse_item_list_opt(out_rev)
+}
+
 fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc {
     var p = mut_p
     var rev_items_opt: Option<Box<ItemList>> = None
@@ -312,7 +912,8 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
     if p.had_error { parser_report_unbalanced_brace(p.token_count) }
     parser_set_last_errors(p.had_error, p.error_count)
     ast_gvi_dump_flush()
-    Program { module_path: empty_path(), items: reverse_item_list_opt(rev_items_opt) }
+    let fwd_items = reverse_item_list_opt(rev_items_opt)
+    Program { module_path: empty_path(), items: rev_synthesize_inverses_in_items(fwd_items) }
 }
 
 // #1156: by reference, see parser_set_tokens.
@@ -320,6 +921,9 @@ fn parse_program(tokens: &[Token; 2097152], token_count: i64) -> Program with Mu
     parse_gvi_impl_exclusion_init()
     parser_reset_last_errors()
     parser_reset_truncated_literals()
+    if GLOBAL_VAR_INIT_SUPPRESS_RESET == 0 {
+        ast_rev_reset()
+    }
     var p = parser_new()
 
     // Load tokens into module-global parser storage.
@@ -333,6 +937,9 @@ pub fn parse_program_preloaded(token_count: i64) -> Program with Mut, IO, Panic,
     parse_gvi_impl_exclusion_init()
     parser_reset_last_errors()
     parser_reset_truncated_literals()
+    if GLOBAL_VAR_INIT_SUPPRESS_RESET == 0 {
+        ast_rev_reset()
+    }
     var p = parser_new()
     p.token_count = token_count
     parser_prescan_user_box(token_count)
@@ -382,7 +989,7 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
     if p.had_error { parser_report_unbalanced_brace(p.token_count) }
     parser_set_last_errors(p.had_error, p.error_count)
     ast_gvi_dump_flush()
-    reverse_item_list_opt(rev_items_opt)
+    rev_synthesize_inverses_in_items(reverse_item_list_opt(rev_items_opt))
 }
 
 // SOUNIO_DISABLE_GLOBAL_INIT_MODULE_SCOPE=1 restores the previous bare-name RESOLUTION
@@ -420,6 +1027,7 @@ pub fn parse_items_preloaded(token_count: i64) -> Option<Box<ItemList>> with Mut
         ast_reset_global_var_inits()
         items_reset_pure_fn_reg()
         ast_reset_claims()
+        ast_rev_reset()
     }
     var p = parser_new()
     p.token_count = token_count
