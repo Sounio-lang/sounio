@@ -7,7 +7,9 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.qnn-performance-guide
 -->
 
-# Quaternionic Neural Networks (QNN) - Performance Optimization Guide
+# Quaternionic Neural Networks (QNN) - Performance Optimization Guide (Historical Rust-era Note)
+
+> **Historical note**: This document references the retired Rust compiler tree (`compiler/src/backend/native/quat_runtime.rs`, removed in `79acc192e1`) and historical 2026 benchmarks. For current QNN sources in the self-hosted stdlib, see `stdlib/qnn/` and `stdlib/nn/`.
 
 ## Overview
 

@@ -9,369 +9,58 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.sounio-g
 
 # Sounio Gotchas & Common Mistakes
 
-These are the mistakes LLMs (and humans) make writing Sounio. Learn them.
-
-**Full syntax ref**: [docs/guide/LLM_PROGRAMMING_GUIDE.md](LLM_PROGRAMMING_GUIDE.md)
-
-## 1. SEMICOLONS - The #1 Mistake
-
-### The Mistake
-```sio
-// ❌ COMPLETELY WRONG
-let x = 5;
-let y = 10;
-fn foo() -> i32 {
-    let result = x + y;
-    result;
-}
-```
-
-### Why It's Wrong
-- Sounio expressions don't end with semicolons
-- The parser treats `;` as statement separator, not terminator
-- Result type becomes `()` if you add `;`
-
-### The Fix
-```sio
-// ✅ CORRECT
-let x = 5
-let y = 10
-fn foo() -> i32 {
-    let result = x + y
-    result
-}
-```
-
----
-
-## 2. `&mut` vs `&!`
-
-### The Mistake
-```sio
-// ❌ WRONG - Rust syntax
-fn increment(x: &mut i32) with Mut {
-    *x = *x + 1
-}
-var counter: i32 = 0
-increment(&mut counter)
-```
-
-### The Fix
-```sio
-// ✅ CORRECT - Sounio uses &! (two tokens: & then !)
-fn increment(x: &!i32) with Mut {
-    *x = *x + 1
-}
-var counter: i32 = 0
-increment(&!counter)
-```
-
----
-
-## 3. MISSING EFFECTS
-
-### The Mistake
-```sio
-// ❌ WRONG - missing Mut effect
-fn set_value(x: &!i32) {
-    *x = 42  // ERROR: mutation without 'with Mut'
-}
-
-// ❌ WRONG - missing Div effect
-fn divide(a: f64, b: f64) -> f64 {
-    a / b  // ERROR: division without 'with Div, Panic'
-}
-
-// ❌ WRONG - missing IO effect
-fn say_hello() {
-    println("Hello")  // ERROR: IO without 'with IO'
-}
-```
-
-### The Fix
-```sio
-// ✅ CORRECT
-fn set_value(x: &!i32) with Mut { *x = 42 }
-fn divide(a: f64, b: f64) -> f64 with Div, Panic { a / b }
-fn say_hello() with IO { println("Hello") }
-```
-
-### Effect Reference
-| Effect | Required for |
-|--------|-------------|
-| `Mut` | `&!` mutation, array assignment |
-| `Div, Panic` | Division `/`, modulo `%` |
-| `Panic` | Array access, `assert()`, `as` casts |
-| `IO` | `print()`, `println()`, file ops |
-
----
-
-## 4. RUST MACROS DON'T EXIST
-
-### The Mistake
-```sio
-// ❌ WRONG - Rust macros
-assert!(x == 5)
-println!("hello {}", name)
-vec![1, 2, 3]
-```
-
-### The Fix
-```sio
-// ✅ CORRECT - Sounio functions (no !)
-assert(x == 5)
-println("hello")
-print(name)
-```
-
----
-
-## 5. NEGATIVE NUMBERS & UNARY MINUS
-
-Unary minus works on literals, variables and arguments; no `0 - x` workaround is needed.
-
-```sio
-let neg = -42
-let result = -x
-let value = a - (-b)  // = a + b
-```
-
----
-
-## 6. BIT SHIFTS TAKE A PLAIN INTEGER AMOUNT
-
-The shift amount is a plain integer literal or a variable of any integer type; no `u8` suffix or cast is needed.
-
-```sio
-let shifted = byte >> 4
-let masked = byte & 15
-let high = (byte >> 4) & 15
-```
-
----
-
-## 7. ARRAY SIZE MISMATCHES
-
-### The Mistake
-```sio
-// ❌ WRONG - initialization size doesn't match type
-var small_buffer: [u8; 10] = [0; 256]  // ERROR: 256 != 10!
-```
-
-### The Fix
-```sio
-// ✅ CORRECT
-var buffer: [u8; 256] = [0; 256]
-```
-
----
-
-## 8. CLOSURE LITERALS vs FUNCTION REFERENCES
-
-### The Mistake
-```sio
-// ❌ WRONG - closure literals are BLOCKED
-let doubled = numbers.iter().map(|x| x * 2).collect()
-let callback = |x| { x + 1 }
-```
-
-### Why It's Wrong
-- Sounio has NO closure literals (`|x| expr`)
-- But **named function references DO work** as first-class values
-
-### The Fix
-```sio
-// ✅ CORRECT - named function references (verified: closure_fn_ref.sio)
-fn double(x: i64) -> i64 { x * 2 }
-fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
-
-let f = double            // store fn ref in variable
-let r = f(7)              // call through variable: 14
-let r2 = apply(double, 5) // pass as argument: 10
-
-// Higher-order patterns work (verified: closure_higher_order.sio)
-fn map4(arr: [i64; 4], f: fn(i64) -> i64) -> [i64; 4] with Mut, Panic, Div {
-    var out: [i64; 4] = [0; 4]
-    var i: i64 = 0
-    while i < 4 { out[i] = f(arr[i]); i = i + 1 }
-    out
-}
-let doubled = map4(data, double)
-```
-
----
-
-## 9. METHODS ON CORE TYPES
-
-### The Mistake
-```sio
-// ❌ WRONG - core types have no methods
-let text = "hello"
-let len = text.len()
-let upper = text.to_uppercase()
-let first = arr.first()
-```
-
-### Why It's Wrong
-- Core types (`i32`, `[T;N]`, string literals) have no methods
-- But **stdlib types DO have methods** via `impl` blocks
-
-### The Fix
-```sio
-// For core types: manual loops and functions
-var i = 0
-while i < len {
-    process(array[i as usize])
-    i = i + 1
-}
-
-// For stdlib types: impl methods work (verified: stdlib/collections/vec.sio)
-impl IntVec {
-    fn len(self: &IntVec) -> i64 { self.len }
-    fn push(self: &! IntVec, val: i64) { /* ... */ }
-}
-```
-
----
-
-## 10. TYPE CASTING WITH `as`
-
-### The Mistake
-```sio
-// ❌ WRONG - missing casts
-let i: i32 = 5
-let arr: [u8; 256] = [0; 256]
-let val = arr[i]     // ERROR: needs [usize] not [i32]
-```
-
-### The Fix
-```sio
-// ✅ CORRECT
-let val = arr[i as usize]
-let u: u8 = i as u8
-```
-
----
-
-## 11. EXCEPTION HANDLING DOESN'T EXIST
-
-### The Mistake
-```sio
-// ❌ WRONG
-try {
-    let x = risky_operation()
-} catch (error) {
-    print("Error!")
-}
-```
-
-### The Fix
-```sio
-// ✅ CORRECT - return error codes
-fn divide(a: f64, b: f64) -> (f64, i32) with Div, Panic {
-    if b == 0.0 { (0.0, 1) }
-    else { (a / b, 0) }
-}
-let (result, err) = divide(10.0, 0.0)
-if err != 0 { println("division error") }
-```
-
----
-
-## 12. BARE ARRAY `&!` MUTATION BUG
-
-### The Mistake
-```sio
-// ❌ BUG - interpreter doesn't propagate bare array mutations
-fn sort_broken(arr: &![i64; 10000]) with Mut {
-    arr[0] = 99  // mutation invisible to caller!
-}
-```
-
-### Why It's Wrong
-- Known interpreter bug: bare `&![T; N]` mutations don't propagate
-- Struct wrapper pattern propagates correctly
-
-### The Fix
-```sio
-// ✅ CORRECT - wrap in struct
-struct SortBuf { data: [i64; 10000] }
-fn sort(b: &! SortBuf) with Mut {
-    b.data[0] = 99  // works correctly
-}
-
-// Also correct - explicit deref (works in JIT)
-// Source: tests/run-pass/array_mut_ref.sio
-fn fill(arr: &![i64; 8]) with Mut, Panic {
-    (*arr)[0] = 99   // explicit deref
-}
-```
-
----
-
-## 13. STRING MANIPULATION
-
-### The Mistake
-```sio
-// ❌ WRONG - strings are not dynamic objects
-let greeting = "Hello"
-greeting.push_str(" World")
-let upper = greeting.to_uppercase()
-```
-
-### The Fix
-```sio
-// ✅ CORRECT - string literals for output
-println("Hello, World!")
-
-// For mutable string data: fixed-size byte arrays
-var greeting: [i8; 64] = [0; 64]
-greeting[0] = 72   // 'H'
-greeting[1] = 101  // 'e'
-```
-
----
-
-## 14. FFI LIMITED TO MATH FUNCTIONS
-
-### The Mistake
-```sio
-// ❌ WRONG - integer FFI silently terminates
-extern "C" { fn malloc(size: i64) -> i64 }
-extern "C" { fn getpid() -> i32 }
-```
-
-### Why It's Wrong
-- Only `f64→f64` and `(f64,f64)→f64` FFI works in JIT
-- Integer FFI (`malloc`, `getpid`, etc.) **silently terminates** the program
-
-### The Fix
-```sio
-// ✅ CORRECT - supported FFI functions
-extern "C" {
-    fn sqrt(x: f64) -> f64
-    fn sin(x: f64) -> f64
-    fn pow(x: f64, y: f64) -> f64
-}
-// Full list: sqrt sin cos tan exp log floor ceil atan sinh cosh tanh
-//            asin acos cbrt round log2 log10 pow atan2
-```
-
----
-
-## Checklist Before Submitting
-
-- [ ] No semicolons in function bodies
-- [ ] `&!` not `&mut`, `var` not `let mut`
-- [ ] All effects declared (`with Mut, Div, Panic, IO`)
-- [ ] No Rust macros — `assert()` not `assert!()`, `println()` not `println!()`
-- [ ] Array sizes match — `[u8; 256] = [0; 256]`
-- [ ] Type casts explicit — `i as usize`
-- [ ] Named fn refs, not closure literals
-- [ ] Error codes not exceptions
-- [ ] Bare array `&!` mutations: use struct wrapper or explicit `(*arr)[i]`
-- [ ] FFI: only math functions (`sqrt`, `sin`, `pow`, etc.)
-
----
-
-**TL;DR**: Sounio ≠ Rust. Study `tests/run-pass/` for verified examples. Read [docs/guide/LLM_PROGRAMMING_GUIDE.md](LLM_PROGRAMMING_GUIDE.md) for full syntax reference.
+Real compiler diagnostics and syntax differences at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`. See [Compiler Diagnostics Reference](../reference/diagnostics.md) and [Language Tutorial](tutorial.md).
+
+## 1. `&mut T` vs `&!T` (`E287`)
+
+Sounio uses `&!T` for exclusive (mutable) references, not Rust's `&mut T` (`tests/compile-fail/diagnostic_e287_mut_ref.sio`).
+
+## 2. `let mut` vs `var` (`E003`, `E040`)
+
+`let` is immutable (`E003` on reassignment). Use `var` for mutable locals (`self-hosted/parser/stmts.sio`).
+
+## 3. Missing Effects (`E035`, `E170`, `E236`)
+
+Functions must declare required effects in their `with` clause (`E035`, `tests/compile-fail/effect_missing.sio`):
+- `IO` for printing and file I/O (`main` has a waiver for bare print builtins)
+- `Mut` for stores through `&!T`
+- `Div, Panic` for `/` and `%`
+- `Panic` for array indexing, `assert`, `panic`, `as` casts
+- `Epistemic` for reading `.value` on `Knowledge<T>` (`E170`)
+- `Correlated` when reusing the same `Knowledge` binding in a binary expression (`E236`)
+
+## 4. No Rust Macros (`E043`)
+
+Write `println(...)` and `assert(...)` as ordinary function calls, not `println!(...)` or `assert!(...)` (`tests/compile-fail/parser_rust_macro.sio`). Note `print`/`println` also support bare `{}` format placeholders with matching arguments (ADR-013), or single-argument printing.
+
+## 5. `knight(...)` Without `identity:` (`E335`, `E337`)
+
+Under ADR-032 A1.4 (`self-hosted/check/check.sio:15450-15557`):
+- `knight("k", 0.0, 1.0)` without `identity:` fails with `E335` ([`docs/snippets/guide/knight_missing_identity_e335.sio`](../snippets/guide/knight_missing_identity_e335.sio)).
+- `identity: occurrence(42)` or `occurrence(var)` fails with `E337` ([`docs/snippets/guide/knight_bad_occurrence_key_e337.sio`](../snippets/guide/knight_bad_occurrence_key_e337.sio)). Only `identity: quantity` and `identity: occurrence(author("label"))` are accepted on `main`.
+
+## 6. Knightian Release and `occurrence(author(...))` (`E314`)
+
+- A `quantity` source releases `E314` when all terms cancel symbolically (`q1 - q2`, `0.1 * q1 + 0.2 * q1 - 0.3 * q1`, [`docs/snippets/guide/knight_identity_quantity_release.sio`](../snippets/guide/knight_identity_quantity_release.sio)).
+- An `occurrence(author("..."))` source never cancels (`s - s` is refused with `E314`, [`docs/snippets/guide/knight_author_no_cancel_e314.sio`](../snippets/guide/knight_author_no_cancel_e314.sio)); only a literal `0.0 * s` (`Zd`) releases ([`docs/snippets/guide/knight_identity_occurrence_zd.sio`](../snippets/guide/knight_identity_occurrence_zd.sio)).
+
+## 7. Shared Measurement Sources (`E230`) and Runtime `f64` (`E313`)
+
+- Adding, multiplying, or dividing two `Knowledge` values derived from the same `measure(...)` source triggers `E230` ([`docs/snippets/guide/knowledge_shared_source_e230.sio`](../snippets/guide/knowledge_shared_source_e230.sio)).
+- Multiplying or adding a `Knowledge<f64>` with a runtime `f64` variable or parameter triggers `E313` ([`docs/snippets/guide/knowledge_runtime_f64_e313.sio`](../snippets/guide/knowledge_runtime_f64_e313.sio)); only float literals, negated literals, or unique unshadowed module-level literal constants are accepted.
+
+## 8. Printing `Knowledge<T>` (`E310`) or Using `as string` (`E270`)
+
+- Printing a `Knowledge<T>` directly fails with `E310`; print `k.value`, `k.variance`, or `k.confidence` instead (`self-hosted/check/check.sio:27138`).
+- `n as string` fails with `E270`; use `print_int`, `print_f64`, or `println(n)` (`self-hosted/check/check.sio:27171`).
+
+## 9. Mutating Bare Array References `&![T; N]`
+
+Use explicit dereference `(*arr)[i] = v` (`tests/run-pass/array_mut_ref.sio`, [`docs/snippets/guide/control_flow_and_arrays.sio`](../snippets/guide/control_flow_and_arrays.sio)).
+
+## 10. Notes on Corrected Historical Claims
+
+- Semicolons are accepted as statement separators (`self-hosted/parser/stmts.sio`), though omitted in idiomatic style.
+- Unary minus works directly on literals, variables, and expressions (`-x`, `self-hosted/parser/exprs.sio`).
+- Bit shifts (`>>`, `<<`) take ordinary integer operands (`tests/run-pass/`).
+- Generic functions with turbofish (`first::<i64, i64>`), receiver-inferred generic struct methods, non-generic payload enums (`KL-20`), and scalar `i64` effect handlers (`S07_EFFECT_HANDLERS.md`) are implemented on Madaros.
