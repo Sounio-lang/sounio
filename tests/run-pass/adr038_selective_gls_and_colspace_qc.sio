@@ -1,0 +1,242 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR038_SELECTIVE_GLS_COLSPACE_PASS
+
+// adr038_selective_gls_and_colspace_qc.sio -- ADR-038 Pillars 1 & 2 (alpha x gamma) Witness.
+// Exercises:
+//   1. Two-layer selective epistemic typing (`check_unconditioned_fuse_eligibility`):
+//      - Two-stage re-measurement: fixed-unit fresh assay (accepted) vs cohort estimand (E361 refused)
+//      - `filter_discard_sel_kind` (shared batch/calibrator error -> E362 incomplete) vs
+//        `partition_screened_sel_kind` (polyhedral boundary preserved)
+//      - Opaque non-linear selection predicate -> E363 refused
+//   2. Exact adrCov = [[1,1,0],[1,3,1],[0,1,1]] contrast orthogonality & column-space sufficiency:
+//      - Global BLUE w = [2/3,-1/3,2/3] gives var = 1/3, lee_c = [1,1,1], cov_qc = 0
+//      - Sequential scalar reduction l = [1/2,0,1/2] gives var = 1/2, cov_qc = -1/2 (E364 refused)
+//      - Rank-2 block summary B = [[1,0],[0,1],[1,0]] + cut span check (`check_colspace_regroup_3`)
+//   3. 8,000-trial Gaussian cohort Winner's Curse & QC shift-bias verification:
+//      - Screening y0 > 2.3 causes naive bias (> +0.50) & coverage collapse (< 80%),
+//        while Lee-Taylor exact survival pivot yields Uniform(0,1) mean (~0.50) & ~90% coverage.
+//      - Directional QC filter (y0 - y1 <= -0.2): global BLUE stays unbiased (~1.00),
+//        while sequential scalar estimator incurs > +0.20 selection bias.
+
+use math::pure::{abs, cos, ln, max, pi, sqrt}
+use epistemic::selective_fusion::{
+    Mat3, Vec3,
+    SEL_NONE, SEL_POLYHEDRAL, SEL_INCOMPLETE, SEL_OPAQUE,
+    check_unconditioned_fuse_eligibility,
+    check_colspace_regroup_3,
+    filter_discard_sel_kind,
+    gls_weights_3,
+    lee_taylor_polyhedral_gls_3,
+    partition_screened_sel_kind,
+    solve_lee_taylor_quantile,
+    tn_survival_pivot,
+}
+
+fn rng_step(x: i64) -> i64 {
+    var v = x
+    v = v ^ (v << 13)
+    v = v ^ ((v >> 7) & 0x01ffffffffffffff)
+    v = v ^ (v << 17)
+    v
+}
+
+fn rng_u01(x: i64) -> f64 {
+    let low = x & 0x000fffffffffffff
+    (low as f64) / 4503599627370496.0
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // Part A: Static & value-layer selective epistemic refusal witnesses (ADR-038 §2).
+    // Bits: 1 = biology eta_i, 2 = stage1 assay eps_1, 4 = stage2 assay eps_2, 8 = shared calibrator.
+    let g_ind = check_unconditioned_fuse_eligibility(4, 2, SEL_POLYHEDRAL(), false, true)
+    if g_ind.verdict_code != 0 || g_ind.shared_mask != 0 {
+        println("FAIL stage2_individual")
+        return 1
+    }
+    let g_coh = check_unconditioned_fuse_eligibility(4 | 1, 2 | 1, SEL_POLYHEDRAL(), false, true)
+    if g_coh.verdict_code != 361 || g_coh.shared_mask != 1 {
+        println("FAIL stage2_cohort_refusal")
+        return 2
+    }
+    let sk_filt = filter_discard_sel_kind(8 | 2, 8 | 4)
+    if sk_filt != SEL_INCOMPLETE() {
+        println("FAIL filter_incomplete_detect")
+        return 3
+    }
+    let g_filt = check_unconditioned_fuse_eligibility(8 | 2, 8 | 2, sk_filt, false, true)
+    if g_filt.verdict_code != 362 {
+        println("FAIL filter_incomplete_refusal")
+        return 4
+    }
+    if partition_screened_sel_kind() != SEL_POLYHEDRAL() {
+        println("FAIL partition_screened")
+        return 5
+    }
+    let g_opq = check_unconditioned_fuse_eligibility(2, 2, SEL_OPAQUE(), false, true)
+    if g_opq.verdict_code != 363 {
+        println("FAIL opaque_refusal")
+        return 6
+    }
+    // Contrast cut on global BLUE is statically admitted (`cov(f^T y, w^T y) == 0`).
+    let g_qc = check_unconditioned_fuse_eligibility(1 | 2, 1 | 2, SEL_POLYHEDRAL(), true, true)
+    if g_qc.verdict_code != 0 {
+        println("FAIL contrast_global_blue")
+        return 7
+    }
+
+    // Part B: Exact adrCov = [[1,1,0],[1,3,1],[0,1,1]] weights & column-space checks (ADR-038 §3).
+    let adr_cov = Mat3 {
+        m00: 1.0, m01: 1.0, m02: 0.0,
+        m10: 1.0, m11: 3.0, m12: 1.0,
+        m20: 0.0, m21: 1.0, m22: 1.0,
+    }
+    let gw = gls_weights_3(adr_cov)
+    if !gw.0 {
+        println("FAIL gls_inv")
+        return 8
+    }
+    let w = gw.1
+    let var_g = gw.2
+    let sigma_g = sqrt(var_g)
+    if abs(var_g - (1.0 / 3.0)) > 1.0e-12
+        || abs(w.x0 - (2.0 / 3.0)) > 1.0e-12
+        || abs(w.x1 + (1.0 / 3.0)) > 1.0e-12
+        || abs(w.x2 - (2.0 / 3.0)) > 1.0e-12 {
+        println("FAIL adr_cov_weights")
+        return 9
+    }
+
+    let qc_cut = Vec3 { x0: 1.0, x1: -1.0, x2: 0.0 }
+    // Sequential scalar summary l = [1, 0, 1] -> [0.5, 0, 0.5]: fails col(B) and cov_qc = -0.5!
+    let seq_b = Vec3 { x0: 1.0, x1: 0.0, x2: 1.0 }
+    let dummy_b1 = Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }
+    let col_seq = check_colspace_regroup_3(adr_cov, seq_b, dummy_b1, 1, qc_cut)
+    if col_seq.verdict_code != 364
+        || abs(col_seq.var_reduced - 0.5) > 1.0e-12
+        || abs(col_seq.qc_cov + 0.5) > 1.0e-12 {
+        println("FAIL seq_colspace_refusal")
+        return 10
+    }
+
+    // Rank-2 block summary spanning BLUE w = (2/3)[1,0,1] + (-1/3)[0,1,0] gives var = 1/3, cov_qc = 0,
+    // while explicitly flagging that cut `f_cut = [1,-1,0]` itself is NOT in the 2D subspace without +1 col.
+    let col_b0 = Vec3 { x0: 1.0, x1: 0.0, x2: 1.0 }
+    let col_b1 = Vec3 { x0: 0.0, x1: 1.0, x2: 0.0 }
+    let col_r2 = check_colspace_regroup_3(adr_cov, col_b0, col_b1, 2, qc_cut)
+    if col_r2.weights_resid2 > 1.0e-12
+        || abs(col_r2.var_reduced - (1.0 / 3.0)) > 1.0e-12
+        || abs(col_r2.qc_cov) > 1.0e-12
+        || col_r2.verdict_code != 364 {
+        println("FAIL rank2_summary")
+        return 11
+    }
+    // Global BLUE projection along Lee-Taylor c = [1,1,1] & zero QC bias:
+    let y_sample = Vec3 { x0: 2.6, x1: 1.9, x2: 1.4 }
+    let f_screen = Vec3 { x0: -1.0, x1: 0.0, x2: 0.0 }
+    let sel_res = lee_taylor_polyhedral_gls_3(y_sample, adr_cov, f_screen, -2.3, 1, 1, SEL_POLYHEDRAL())
+    if sel_res.verdict_code != 0
+        || abs(sel_res.lee_c0 - 1.0) > 1.0e-12
+        || abs(sel_res.lee_c1 - 1.0) > 1.0e-12
+        || abs(sel_res.lee_c2 - 1.0) > 1.0e-12 {
+        println("FAIL lee_c_ones")
+        return 12
+    }
+    let med_est = solve_lee_taylor_quantile(sel_res.theta_gls, sigma_g, sel_res.v_lo, sel_res.v_hi, 0.5)
+    if med_est >= sel_res.theta_gls {
+        println("FAIL lee_taylor_debias_direction")
+        return 13
+    }
+
+    // Part C: 8,000-trial Winner's Curse + Directional QC Cohort Benchmark.
+    var rng: i64 = 0x51a7b309c2e41107
+    var sum_naive: f64 = 0.0
+    var sum_pivot: f64 = 0.0
+    var kept: i64 = 0
+    var cov_naive: i64 = 0
+    var cov_sel: i64 = 0
+    var sum_qc_j: f64 = 0.0
+    var sum_qc_l: f64 = 0.0
+    var qc_kept: i64 = 0
+
+    var iter: i64 = 0
+    while iter < 8000 {
+        rng = rng_step(rng)
+        let u_a1 = max(rng_u01(rng), 1.0e-12)
+        rng = rng_step(rng)
+        let u_a2 = rng_u01(rng)
+        let u_noise = sqrt(-2.0 * ln(u_a1)) * cos(2.0 * pi() * u_a2)
+
+        rng = rng_step(rng)
+        let u_b1 = max(rng_u01(rng), 1.0e-12)
+        rng = rng_step(rng)
+        let u_b2 = rng_u01(rng)
+        let v_noise = sqrt(-2.0 * ln(u_b1)) * cos(2.0 * pi() * u_b2)
+
+        rng = rng_step(rng)
+        let u_c1 = max(rng_u01(rng), 1.0e-12)
+        rng = rng_step(rng)
+        let u_c2 = rng_u01(rng)
+        let t_noise = sqrt(-2.0 * ln(u_c1)) * cos(2.0 * pi() * u_c2)
+
+        let y0 = 1.0 + u_noise
+        let y1 = 1.0 + u_noise + v_noise + t_noise
+        let y2 = 1.0 + v_noise
+
+        if y0 > 2.3 {
+            let t_gls = w.x0 * y0 + w.x1 * y1 + w.x2 * y2
+            let z0 = y0 - t_gls
+            let vlo = 2.3 - z0
+            let piv = tn_survival_pivot(1.0, sigma_g, t_gls, vlo, 1.0e9)
+            if abs(t_gls - 1.0) <= 1.6448536 * sigma_g {
+                cov_naive = cov_naive + 1
+            }
+            if piv >= 0.05 && piv <= 0.95 {
+                cov_sel = cov_sel + 1
+            }
+            sum_naive = sum_naive + t_gls
+            sum_pivot = sum_pivot + piv
+            kept = kept + 1
+        }
+        if (y0 - y1) <= -0.2 {
+            let t_gls_q = w.x0 * y0 + w.x1 * y1 + w.x2 * y2
+            let t_seq_q = 0.5 * y0 + 0.5 * y2
+            sum_qc_j = sum_qc_j + t_gls_q
+            sum_qc_l = sum_qc_l + t_seq_q
+            qc_kept = qc_kept + 1
+        }
+        iter = iter + 1
+    }
+
+    let naive_mean = sum_naive / (kept as f64)
+    let pivot_mean = sum_pivot / (kept as f64)
+    let cov_naive_rate = (cov_naive as f64) / (kept as f64)
+    let cov_sel_rate = (cov_sel as f64) / (kept as f64)
+    let qc_j_mean = sum_qc_j / (qc_kept as f64)
+    let qc_l_mean = sum_qc_l / (qc_kept as f64)
+
+    if naive_mean <= 1.48 || abs(pivot_mean - 0.5) >= 0.05
+        || cov_sel_rate < 0.85 || cov_sel_rate > 0.95 || cov_naive_rate >= 0.82
+        || abs(qc_j_mean - 1.0) >= 0.06 || qc_l_mean <= 1.18 {
+        println("FAIL cohort_selective_metrics")
+        return 14
+    }
+
+    print("kept=")
+    print_int(kept)
+    print(" var_gls=0.333333 cov_qc_joint=0.000000 cov_qc_seq=-0.500000 naive_mean=")
+    print_f64(naive_mean)
+    print(" pivot_mean=")
+    print_f64(pivot_mean)
+    print(" cov_naive=")
+    print_f64(cov_naive_rate)
+    print(" cov_sel=")
+    print_f64(cov_sel_rate)
+    print(" qc_joint=")
+    print_f64(qc_j_mean)
+    print(" qc_seq=")
+    print_f64(qc_l_mean)
+    print("\n")
+    println("ADR038_SELECTIVE_GLS_COLSPACE_PASS")
+    0
+}

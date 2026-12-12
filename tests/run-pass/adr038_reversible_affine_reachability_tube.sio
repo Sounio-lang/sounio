@@ -1,0 +1,225 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR038_REVERSIBLE_AFFINE_TUBE_PASS
+
+// adr038_reversible_affine_reachability_tube.sio -- ADR-038 Pillar 3 (beta) Witness.
+// Demonstrates source-indexed i64 integer affine reachability tubes
+//   T(k) = F^k(E_0) \cap (invert F)^(T - k)(E_T)
+// through a single-source `reversible fn` bijection (`linear_pk_shear`, ZERO
+// hand-written inverse):
+//   - Common noise symbols epsilon_0, epsilon_1 cancel bit-for-bit across
+//     forward and synthesized inverse steps (width stays 416 vs Moore 1,772,096).
+//   - Under the true terminal box E_T, backward recovery restores Day 0 exactly (1000, 200)
+//     with non-empty intersections at every Day 0..6 (`true_contained=7/7`).
+//   - Under Sol's corrupted Day-6 terminal (-1000), bloated Moore intervals still overlap
+//     at Day 3 (`moore_d3_overlap=1`), whereas tight affine tubes prove empty intersection
+//     at Day 3 (`affine_d3_disjoint=1`) -- certified falsification of any connecting path.
+
+reversible fn linear_pk_shear(s: &![i64; 2], dose: i64) with Mut {
+    s[0] += 2 * s[1] + dose
+    s[1] += s[0]
+}
+
+fn iabs(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let doses: [i64; 6] = [30, 30, 45, 50, 30, 30]
+
+    // Verify ground-truth single-source reversible step + synthesized `invert` roundtrip.
+    var st_true: [i64; 2] = [1000, 200]
+    var traj0: [i64; 7] = [0; 7]
+    var traj1: [i64; 7] = [0; 7]
+    traj0[0] = st_true[0]
+    traj1[0] = st_true[1]
+    var d: i64 = 0
+    while d < 6 {
+        linear_pk_shear(&!st_true, doses[d])
+        traj0[d + 1] = st_true[0]
+        traj1[d + 1] = st_true[1]
+        d = d + 1
+    }
+
+    var st_rev: [i64; 2] = [st_true[0], st_true[1]]
+    var rd: i64 = 5
+    while rd >= 0 {
+        invert linear_pk_shear(&!st_rev, doses[rd])
+        rd = rd - 1
+    }
+    if st_rev[0] != 1000 || st_rev[1] != 200 {
+        println("FAIL ground_truth_invert")
+        return 1
+    }
+
+    // Forward propagation on:
+    //   1) Source-indexed affine forms (c0, e0, e1) via parallel `linear_pk_shear`
+    //      applied to center + noise generators: F(c0 + e0 eps0 + e1 eps1)!
+    //   2) Classical Moore intervals [lo, hi].
+    var f_c0: [i64; 14] = [0; 14]   // day*2 + lane
+    var f_e0: [i64; 14] = [0; 14]
+    var f_e1: [i64; 14] = [0; 14]
+    var mf_lo: [i64; 14] = [0; 14]
+    var mf_hi: [i64; 14] = [0; 14]
+
+    f_c0[0] = 1000
+    f_c0[1] = 200
+    f_e0[0] = 8
+    f_e0[1] = 0
+    f_e1[0] = 0
+    f_e1[1] = 4
+
+    mf_lo[0] = 992
+    mf_hi[0] = 1008
+    mf_lo[1] = 196
+    mf_hi[1] = 204
+
+    // Linear homogeneity lets us propagate each generator identically through `linear_pk_shear`!
+    var sc_f: [i64; 2] = [1000, 200]
+    var se0_f: [i64; 2] = [8, 0]
+    var se1_f: [i64; 2] = [0, 4]
+    d = 0
+    while d < 6 {
+        linear_pk_shear(&!sc_f, doses[d])
+        linear_pk_shear(&!se0_f, 0)
+        linear_pk_shear(&!se1_f, 0)
+
+        let idx = (d + 1) * 2
+        f_c0[idx] = sc_f[0]
+        f_c0[idx + 1] = sc_f[1]
+        f_e0[idx] = se0_f[0]
+        f_e0[idx + 1] = se0_f[1]
+        f_e1[idx] = se1_f[0]
+        f_e1[idx + 1] = se1_f[1]
+
+        let pidx = d * 2
+        let m0_lo = mf_lo[pidx] + 2 * mf_lo[pidx + 1] + doses[d]
+        let m0_hi = mf_hi[pidx] + 2 * mf_hi[pidx + 1] + doses[d]
+        mf_lo[idx] = m0_lo
+        mf_hi[idx] = m0_hi
+        mf_lo[idx + 1] = mf_lo[pidx + 1] + m0_lo
+        mf_hi[idx + 1] = mf_hi[pidx + 1] + m0_hi
+        d = d + 1
+    }
+
+    // Backward tubes using compiler-synthesized `invert linear_pk_shear`:
+    //   (a) True Day-6 E_T
+    //   (b) Corrupted Day-6 E_T (-1000 shift on central lane 0)
+    var bt_c0: [i64; 14] = [0; 14]
+    var bt_e0: [i64; 14] = [0; 14]
+    var bt_e1: [i64; 14] = [0; 14]
+    var bc_c0: [i64; 14] = [0; 14]
+    var bc_e0: [i64; 14] = [0; 14]
+    var bc_e1: [i64; 14] = [0; 14]
+    var mb_lo: [i64; 14] = [0; 14]
+    var mb_hi: [i64; 14] = [0; 14]
+
+    bt_c0[12] = f_c0[12]
+    bt_c0[13] = f_c0[13]
+    bt_e0[12] = f_e0[12]
+    bt_e0[13] = f_e0[13]
+    bt_e1[12] = f_e1[12]
+    bt_e1[13] = f_e1[13]
+
+    bc_c0[12] = f_c0[12] - 1000
+    bc_c0[13] = f_c0[13]
+    bc_e0[12] = f_e0[12]
+    bc_e0[13] = f_e0[13]
+    bc_e1[12] = f_e1[12]
+    bc_e1[13] = f_e1[13]
+
+    mb_lo[12] = mf_lo[12] - 1000
+    mb_hi[12] = mf_hi[12] - 1000
+    mb_lo[13] = mf_lo[13]
+    mb_hi[13] = mf_hi[13]
+
+    var sc_bt: [i64; 2] = [bt_c0[12], bt_c0[13]]
+    var se0_bt: [i64; 2] = [bt_e0[12], bt_e0[13]]
+    var se1_bt: [i64; 2] = [bt_e1[12], bt_e1[13]]
+    var sc_bc: [i64; 2] = [bc_c0[12], bc_c0[13]]
+
+    rd = 5
+    while rd >= 0 {
+        invert linear_pk_shear(&!sc_bt, doses[rd])
+        invert linear_pk_shear(&!se0_bt, 0)
+        invert linear_pk_shear(&!se1_bt, 0)
+        invert linear_pk_shear(&!sc_bc, doses[rd])
+
+        let idx = rd * 2
+        let nidx = (rd + 1) * 2
+        bt_c0[idx] = sc_bt[0]
+        bt_c0[idx + 1] = sc_bt[1]
+        bt_e0[idx] = se0_bt[0]
+        bt_e0[idx + 1] = se0_bt[1]
+        bt_e1[idx] = se1_bt[0]
+        bt_e1[idx + 1] = se1_bt[1]
+
+        bc_c0[idx] = sc_bc[0]
+        bc_c0[idx + 1] = sc_bc[1]
+        bc_e0[idx] = se0_bt[0]
+        bc_e0[idx + 1] = se0_bt[1]
+        bc_e1[idx] = se1_bt[0]
+        bc_e1[idx + 1] = se1_bt[1]
+
+        // Backward Moore interval inversion of:
+        //   x0' = x0 + 2*x1 + d,  x1' = x1 + x0'
+        //   inv: x1 = x1' - x0',  x0 = x0' - 2*x1 - d
+        let m1_lo = mb_lo[nidx + 1] - mb_hi[nidx]
+        let m1_hi = mb_hi[nidx + 1] - mb_lo[nidx]
+        mb_lo[idx + 1] = m1_lo
+        mb_hi[idx + 1] = m1_hi
+        mb_lo[idx] = mb_lo[nidx] - 2 * m1_hi - doses[rd]
+        mb_hi[idx] = mb_hi[nidx] - 2 * m1_lo - doses[rd]
+
+        rd = rd - 1
+    }
+
+    // Check 1: True terminal tube encloses ground truth across all 7 days and recovers exact [8, 0] affine root.
+    var true_contained: i64 = 0
+    var day: i64 = 0
+    while day < 7 {
+        let idx = day * 2
+        let rad_f = iabs(f_e0[idx]) + iabs(f_e1[idx])
+        let rad_b = iabs(bt_e0[idx]) + iabs(bt_e1[idx])
+        let lo_f = f_c0[idx] - rad_f
+        let hi_f = f_c0[idx] + rad_f
+        let lo_b = bt_c0[idx] - rad_b
+        let hi_b = bt_c0[idx] + rad_b
+        if lo_f <= traj0[day] && traj0[day] <= hi_f && lo_b <= traj0[day] && traj0[day] <= hi_b {
+            true_contained = true_contained + 1
+        }
+        day = day + 1
+    }
+    if true_contained != 7 || bt_c0[0] != 1000 || bt_e0[0] != 8 || bt_e1[0] != 0 {
+        println("FAIL true_tube_containment")
+        return 2
+    }
+
+    // Check 2: At Day 3 under -1000 corruption, Moore interval width bloats to 1,772,096 and falsely overlaps,
+    // while source-indexed affine reachability keeps width 416 and is strictly DISJOINT!
+    let idx3 = 6
+    let af_rad3 = iabs(f_e0[idx3]) + iabs(f_e1[idx3])
+    let af_bc_rad3 = iabs(bc_e0[idx3]) + iabs(bc_e1[idx3])
+    let af_flo3 = f_c0[idx3] - af_rad3
+    let af_fhi3 = f_c0[idx3] + af_rad3
+    let af_blo3 = bc_c0[idx3] - af_bc_rad3
+    let af_bhi3 = bc_c0[idx3] + af_bc_rad3
+
+    let affine_d3_disjoint = (af_bhi3 < af_flo3) || (af_fhi3 < af_blo3)
+    let moore_d3_overlap = (mf_lo[idx3] <= mb_hi[idx3]) && (mb_lo[idx3] <= mf_hi[idx3])
+    let moore_w3 = mb_hi[idx3] - mb_lo[idx3]
+    let affine_w3 = 2 * af_bc_rad3
+
+    if !affine_d3_disjoint || !moore_d3_overlap || moore_w3 != 1772096 || affine_w3 != 416 {
+        println("FAIL day3_affine_vs_moore_falsification")
+        return 3
+    }
+
+    print("true_contained=7/7 bt_day0=1000 affine_d3_disjoint=1 moore_d3_overlap=1 moore_d3_w=")
+    print_int(moore_w3)
+    print(" af_d3_w=")
+    print_int(affine_w3)
+    print("\n")
+    println("ADR038_REVERSIBLE_AFFINE_TUBE_PASS")
+    0
+}

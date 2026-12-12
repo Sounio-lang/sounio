@@ -15,6 +15,7 @@ import EpistemicStat
 import EpistemicJoint
 import SCCore
 import SCRev
+import SCSelective
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -165,3 +166,17 @@ import N26GroupModel
 #print axioms Sounio.SCRev.obskey_forward_invert_releases
 #print axioms Sounio.SCRev.author_forward_invert_never_releases
 #print axioms Sounio.SCRev.lint_vs_refinement_discriminant
+
+-- ADR-038: Selective Epistemic Inference, Column-Space Sufficiency, and Reachability Tubes.
+#print axioms Sounio.SCSelective.fuse_unselected_sound
+#print axioms Sounio.SCSelective.filter_discard_shared_calibrator_refused
+#print axioms Sounio.SCSelective.two_stage_individual_accepted
+#print axioms Sounio.SCSelective.two_stage_cohort_refused
+#print axioms Sounio.SCSelective.adr038_qc_contrast_zero_on_joint
+#print axioms Sounio.SCSelective.adr038_qc_contrast_nonzero_on_seq
+#print axioms Sounio.SCSelective.adr038_rank2_summary_hits_blue
+#print axioms Sounio.SCSelective.iterN_inv_cancel
+#print axioms Sounio.SCSelective.tube_disjoint_falsifies_trajectory
+#print axioms Sounio.SCSelective.affine_backward_exact
+#print axioms Sounio.SCSelective.moore_width_doubles
+#print axioms Sounio.SCSelective.sol_corrupt_affine_disjoint_moore_overlaps
