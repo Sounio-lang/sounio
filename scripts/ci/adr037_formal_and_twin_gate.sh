@@ -14,6 +14,14 @@
 #        - Core Lint pass vs Semantic Refinement fail discriminant (ADR-032 D4)
 set -euo pipefail
 
+TWIN_ONLY=0
+if [[ "${1:-}" == "--twin-only" ]]; then
+  TWIN_ONLY=1
+elif [[ -n "${1:-}" ]]; then
+  echo "usage: $0 [--twin-only]" >&2
+  exit 2
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
@@ -24,20 +32,22 @@ fi
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr037-formal-twin.XXXXXX")"
 trap 'rm -rf -- "$OUT_DIR"' EXIT
 
-AXIOM_LOG="$OUT_DIR/axiom_report.log"
-echo "== [1/2] Running Lean 4 axiom report (including formal/SCRev.lean) =="
-bash "$ROOT_DIR/scripts/ci/lean_axiom_report.sh" | tee "$AXIOM_LOG"
+if (( TWIN_ONLY == 0 )); then
+  AXIOM_LOG="$OUT_DIR/axiom_report.log"
+  echo "== [1/2] Running Lean 4 axiom report (including formal/SCRev.lean) =="
+  bash "$ROOT_DIR/scripts/ci/lean_axiom_report.sh" | tee "$AXIOM_LOG"
 
-# Enforce strict {propext, Quot.sound} policy on all Sounio.SCRev theorems.
-SC_REV_LINES="$(grep "^'Sounio\.SCRev\." "$AXIOM_LOG" || true)"
-[[ -n "$SC_REV_LINES" ]] || { echo "FAIL: no Sounio.SCRev theorems in axiom report" >&2; exit 1; }
-SC_REV_COUNT="$(printf '%s\n' "$SC_REV_LINES" | wc -l)"
-if printf '%s\n' "$SC_REV_LINES" | grep -vqE "depends on axioms: \[(propext(, Quot\.sound)?|Quot\.sound)\]|does not depend on any axioms"; then
-  echo "FAIL: Sounio.SCRev theorem uses disallowed axiom:" >&2
-  printf '%s\n' "$SC_REV_LINES" | grep -vE "depends on axioms: \[(propext(, Quot\.sound)?|Quot\.sound)\]|does not depend on any axioms" >&2
-  exit 1
+  # Enforce strict {propext, Quot.sound} policy on all Sounio.SCRev theorems.
+  SC_REV_LINES="$(grep "^'Sounio\.SCRev\." "$AXIOM_LOG" || true)"
+  [[ -n "$SC_REV_LINES" ]] || { echo "FAIL: no Sounio.SCRev theorems in axiom report" >&2; exit 1; }
+  SC_REV_COUNT="$(printf '%s\n' "$SC_REV_LINES" | wc -l)"
+  if printf '%s\n' "$SC_REV_LINES" | grep -vqE "depends on axioms: \[(propext(, Quot\.sound)?|Quot\.sound)\]|does not depend on any axioms"; then
+    echo "FAIL: Sounio.SCRev theorem uses disallowed axiom:" >&2
+    printf '%s\n' "$SC_REV_LINES" | grep -vE "depends on axioms: \[(propext(, Quot\.sound)?|Quot\.sound)\]|does not depend on any axioms" >&2
+    exit 1
+  fi
+  echo "PASS: $SC_REV_COUNT Sounio.SCRev theorems verified strictly within {propext, Quot.sound}"
 fi
-echo "PASS: $SC_REV_COUNT Sounio.SCRev theorems verified strictly within {propext, Quot.sound}"
 
 echo "== [2/2] Building and running ADR-037 C++23 reference oracle =="
 CXX_BIN="${CXX:-g++}"
