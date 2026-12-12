@@ -29,21 +29,38 @@ uses these ranges to finish each loop's analysis before checking its successor.
 The normal form of dimension exponents uses signed integers with 32-bit limbs.
 The gate gives evidence for the tested texts and the self-recompilation.
 
-## Verify the first L2 slice
+## Verify L2
 
 Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py` on Linux x86-64.
 The gate rebuilds L1 from the shipped L1₀ listing, assembles
-`bootstrap/roots/sporos/l2.sexp` with L1, and checks the generated SPR1 image
-with `spr1_check`.
+`bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
+`spr1_check`.
 
-This slice accepts exactly `fn main() -> i64 { NN }`, with the spaces shown,
-two decimal digits and immediate EOF after the closing brace. It emits a
-freestanding ELF that exits with the input value. The gate runs all 100
-supported inputs, compares both emissions of each input with an independent
-ELF description, and compares their native behavior with the committed
-`bin/souc-lean-single-x86_64` seed. The gate checks the seed against its
-SHA-256 receipt and runs it directly. It also checks malformed programs
-and inputs outside this grammar.
+L2 accepts a single `fn main() -> i64 { expression }` followed by EOF.
+Tokens may be separated by ASCII space, tab, CR or LF. The expression
+grammar is:
+
+```text
+expression = product (("+" | "-") product)*
+product    = primary ("*" primary)*
+primary    = decimal | "(" expression ")"
+decimal    = [0-9]+
+```
+
+Literals range from zero through `i64::MAX`. Binary operators are left
+associative and execute with signed 64-bit overflow checks. The freestanding
+Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
+writes the operator-specific diagnostic to stderr on overflow. Syntax errors
+and capacity limits exit 1 during compilation with empty stdout. L2 supports
+256 nested expression parentheses and a 64 KiB expression code buffer.
+
+The gate preserves the original 100 ELF bytestrings for inputs `00` through
+`99` and their published corpus digest. For the expression cases it compares
+both emissions with independent ELF bytes derived from hand-written postfix
+instructions. It also compares native exit status and output, including
+overflow diagnostics, with the committed `bin/souc-lean-single-x86_64` seed
+after checking its SHA-256 receipt. The refusal cases exercise both compilers'
+shared errors and the stricter L2 grammar and capacity limits.
 
 ## Decisions → bytes
 

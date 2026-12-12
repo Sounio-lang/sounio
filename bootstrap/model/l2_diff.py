@@ -13,15 +13,20 @@ import tempfile
 from l1_diff import MEMORY, MODEL, ROOT, SPOROS, build_l1, require, run
 
 
-def expected_elf(status):
+# The integrated first slice published this digest in PR #3941.
+LEGACY_CORPUS_SHA256 = "f2e3ba18b4aa6da3ff9e54108f5b1a33e66548ad98d79f0a9adc857e3dda9e90"
+
+MAX_PAREN_DEPTH = 256
+MAX_CODE_BYTES = 65536
+
+
+def elf_image(code, entry=0):
     # ELF64 ET_EXEC, one readable/executable PT_LOAD, no section table.
-    # The program invokes Linux exit(status).
-    code = bytes.fromhex("b8 3c 00 00 00 bf") + struct.pack("<I", status) + b"\x0f\x05"
     ident = bytes.fromhex("7f 45 4c 46 02 01 01") + bytes(9)
     base = 0x400000
     entry_offset = 120
     header = struct.pack(
-        "<16sHHIQQQIHHHHHH", ident, 2, 62, 1, base + entry_offset,
+        "<16sHHIQQQIHHHHHH", ident, 2, 62, 1, base + entry_offset + entry,
         64, 0, 0, 64, 56, 1, 0, 0, 0,
     )
     size = entry_offset + len(code)
@@ -29,9 +34,43 @@ def expected_elf(status):
     return header + segment + code
 
 
+def expected_elf(status):
+    code = bytes.fromhex("b8 3c 00 00 00 bf") + struct.pack("<I", status) + b"\x0f\x05"
+    return elf_image(code)
+
+
+def overflow_message(operator):
+    return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
+
+
+def expected_expression_elf(postfix):
+    # Encode hand-written postfix fixtures independently of the L2 parser.
+    binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
+    handler = bytes.fromhex(
+        "b8 01 00 00 00 bf 02 00 00 00 48 8d 35 13 00 00 00 "
+        "ba 21 00 00 00 0f 05 b8 3c 00 00 00 bf 01 00 00 00 0f 05"
+    )
+    offsets = {}
+    code = bytearray()
+    for operator in binary_ops:
+        offsets[operator] = len(code)
+        code.extend(handler + overflow_message(operator))
+    entry = len(code)
+    for token in postfix:
+        if isinstance(token, int):
+            code.extend(b"\x48\xb8" + struct.pack("<Q", token) + b"\x50")
+        else:
+            code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
+            code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
+            code.append(0x50)
+    code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
+    return elf_image(code, entry)
+
+
 def native_result(program):
     program.chmod(0o700)
-    return run(program, b"")
+    result = subprocess.run([program], input=b"", capture_output=True, timeout=10)
+    return result.returncode, result.stdout, result.stderr
 
 
 def pinned_lean_single():
@@ -49,7 +88,7 @@ def pinned_lean_single():
     return seed
 
 
-def reference(souc, text, work, name, expected_status):
+def reference(souc, text, work, name, expected_status, stderr=b""):
     source = work / f"{name}.sio"
     program = work / f"{name}.lean-single.elf"
     source.write_bytes(text)
@@ -65,51 +104,128 @@ def reference(souc, text, work, name, expected_status):
             f"{name}: lean_single build failed: "
             f"{(result.stdout + result.stderr).decode(errors='replace').rstrip()}")
     execution = native_result(program)
-    require(execution == (expected_status, b""),
+    require(execution == (expected_status, b"", stderr),
             f"{name}: unexpected lean_single native result {execution!r}")
     return execution
+
+
+def check_native_case(vm, compiler, souc, work, name, text, expected, exit_status, stderr=b""):
+    first = run(vm, text, compiler, MEMORY)
+    second = run(vm, text, compiler, MEMORY)
+    require(first == second == (0, expected),
+            f"{name}: emitted bytes or exit status differ from the expected ELF")
+    output = work / f"{name}.l2.elf"
+    output.write_bytes(first[1])
+    require(native_result(output) == reference(souc, text, work, name, exit_status, stderr),
+            f"{name}: native L2 and lean_single behavior differ")
+    return first[1]
 
 
 def check_acceptances(vm, compiler, souc, work):
     digest = hashlib.sha256()
     for n in range(100):
-        name = f"exit-{n:02d}"
         text = f"fn main() -> i64 {{ {n:02d} }}".encode("ascii")
-        expected = expected_elf(n)
-        first = run(vm, text, compiler, MEMORY)
-        second = run(vm, text, compiler, MEMORY)
-        require(first == second == (0, expected),
-                f"{name}: emitted bytes or exit status differ from the expected ELF")
-        output = work / f"{name}.l2.elf"
-        output.write_bytes(first[1])
-        require(native_result(output) == reference(souc, text, work, name, n),
-                f"{name}: native L2 and lean_single behavior differ")
-        digest.update(first[1])
-    return digest.hexdigest()
+        digest.update(check_native_case(vm, compiler, souc, work, f"exit-{n:02d}",
+                                        text, expected_elf(n), n))
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LEGACY_CORPUS_SHA256, "the original 00–99 ELF corpus changed")
+    return corpus_sha256
+
+
+def check_expressions(vm, compiler, souc, work):
+    accepted = (
+        ("precedence", "2 + 3 * 4", (2, 3, 4, "*", "+"), 14),
+        ("parentheses", "(2 + 3) * 4", (2, 3, "+", 4, "*"), 20),
+        ("left-associativity", "20 - 5 - 3", (20, 5, "-", 3, "-"), 12),
+        ("right-parentheses", "20 - (5 - 3)", (20, 5, 3, "-", "-"), 18),
+        ("whitespace", "\n\t2 + 3\r\n", (2, 3, "+"), 5),
+        ("negative-result", "2 - 9", (2, 9, "-"), 249),
+        ("wide-mul", "3037000499 * 3037000499", (3037000499, 3037000499, "*"), 41),
+        ("i64-max", "9223372036854775807", (9223372036854775807,), 255),
+    )
+    digest = hashlib.sha256()
+    for name, expression, postfix, status in accepted:
+        source = f"fn main() -> i64 {{ {expression} }}\n".encode("ascii")
+        digest.update(check_native_case(vm, compiler, souc, work, name, source,
+                                        expected_expression_elf(postfix), status))
+
+    # These two inputs were outside the grammar of the integrated slice.
+    for name, source, status in (
+        ("one-digit", b"fn main() -> i64 { 7 }", 7),
+        ("trailing-newline", b"fn main() -> i64 { 42 }\n", 42),
+    ):
+        digest.update(check_native_case(vm, compiler, souc, work, name, source,
+                                        expected_elf(status), status))
+    return len(accepted) + 2, digest.hexdigest()
+
+
+def check_boundaries(vm, compiler, work):
+    nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
+    source = b"fn main() -> i64 { " + nesting + b" }"
+    require(run(vm, source, compiler, MEMORY) == (0, expected_elf(42)),
+            "maximum supported nesting should compile")
+
+    # A mov-imm64/push is 11 bytes and a checked add with its literal is 23.
+    additions = (MAX_CODE_BYTES - 11) // 23
+    source = b"fn main() -> i64 { 1" + b" + 1" * additions + b" }"
+    expected = expected_expression_elf((1,) + (1, "+") * additions)
+    actual = run(vm, source, compiler, MEMORY)
+    require(actual == (0, expected), "near-capacity expression should emit an exact ELF")
+    program = work / "code-buffer-near-capacity.elf"
+    program.write_bytes(actual[1])
+    require(native_result(program) == ((additions + 1) % 256, b"", b""),
+            "near-capacity expression returned an unexpected native result")
+
+
+def check_overflows(vm, compiler, souc, work):
+    fixtures = (
+        ("i64-add-overflow", "(9223372036854775807 + 1) * 3",
+         (9223372036854775807, 1, "+", 3, "*"), "+"),
+        ("i64-sub-overflow", "0 - 9223372036854775807 - 1 - 1",
+         (0, 9223372036854775807, "-", 1, "-", 1, "-"), "-"),
+        ("i64-mul-overflow", "3037000500 * 3037000500", (3037000500, 3037000500, "*"), "*"),
+    )
+    for name, expression, postfix, operator in fixtures:
+        source = f"fn main() -> i64 {{ {expression} }}".encode("ascii")
+        check_native_case(vm, compiler, souc, work, name, source,
+                          expected_expression_elf(postfix), 1, overflow_message(operator))
+    return len(fixtures)
 
 
 def check_refusals(vm, compiler, souc, work):
-    # The three boundary cases are outside this slice. Record the behavior of
-    # the full compiler separately from cases where both compilers reject.
-    witnesses = (
-        ("non-decimal", b"fn main() -> i64 { 4x }", None),
-        ("truncated", b"fn main() -> i64 { 42", None),
-        ("invalid-expression", b"fn main() -> i64 { ? }", None),
-        ("one-digit", b"fn main() -> i64 { 7 }", 7),
-        ("trailing-newline", b"fn main() -> i64 { 42 }\n", 42),
-        ("trailing-token", b"fn main() -> i64 { 42 }!", 42),
+    malformed = (
+        ("non-decimal", b"fn main() -> i64 { 4x }"),
+        ("truncated", b"fn main() -> i64 { 42"),
+        ("invalid-expression", b"fn main() -> i64 { ? }"),
+        ("missing-operand", b"fn main() -> i64 { 2 + }"),
+        ("empty-parentheses", b"fn main() -> i64 { () }"),
+        ("i64-literal-overflow", b"fn main() -> i64 { 9223372036854775808 }"),
     )
-    shared = excluded = 0
-    for name, text, reference_status in witnesses:
+    for name, text in malformed:
+        require(run(vm, text, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        reference(souc, text, work, name, None)
+
+    strict = (
+        ("trailing-token", b"fn main() -> i64 { 42 }!", 42),
+        ("unclosed-parenthesis", b"fn main() -> i64 { (2 + 3 * 4 }", 14),
+    )
+    for name, text, reference_status in strict:
         require(run(vm, text, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
         reference(souc, text, work, name, reference_status)
-        if reference_status is None:
-            shared += 1
-        else:
-            excluded += 1
-            print(f"L2_SCOPE_REFUSAL {name} lean_single_native_exit={reference_status}")
-    return shared, excluded
+        print(f"L2_SCOPE_REFUSAL {name} lean_single_native_exit={reference_status}")
+    depth = MAX_PAREN_DEPTH + 1
+    l2_only = (
+        ("unexpected-operator", b"fn main() -> i64 { 2 + * 3 }"),
+        ("parenthesis-limit", b"fn main() -> i64 { " + b"(" * depth + b"42" + b")" * depth + b" }"),
+        # Each additional literal and checked add requires 23 code bytes.
+        ("code-buffer-limit", b"fn main() -> i64 { 1" + b" + 1" * (MAX_CODE_BYTES // 23 + 1) + b" }"),
+    )
+    for name, text in l2_only:
+        require(run(vm, text, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    return len(malformed), len(strict), len(l2_only)
 
 
 def main():
@@ -129,9 +245,14 @@ def main():
         compiler = work / "l2.spb"
         compiler.write_bytes(image)
         digest = check_acceptances(vm, compiler, souc, work)
-        shared, excluded = check_refusals(vm, compiler, souc, work)
-        print(f"L2_DIFF_PASS accepted=100 shared_refusals={shared} scope_refusals={excluded} "
-              f"elf_bytes={len(expected_elf(0))} elf_corpus_sha256={digest} "
+        expressions, expression_digest = check_expressions(vm, compiler, souc, work)
+        check_boundaries(vm, compiler, work)
+        overflow_checks = check_overflows(vm, compiler, souc, work)
+        shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
+        print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
+              f"overflow_checks={overflow_checks} boundary_acceptances=2 shared_refusals={shared} scope_refusals={excluded} "
+              f"l2_only_refusals={l2_only} elf_corpus_sha256={digest} "
+              f"expression_corpus_sha256={expression_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

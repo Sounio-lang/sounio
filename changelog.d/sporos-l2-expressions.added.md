@@ -1,0 +1,1 @@
+Bootstrap contributors can now compile parenthesized integer expressions with addition, subtraction, and multiplication in L2. The emitted Linux x86-64 ELF checks signed overflow and reports the failing operator. The differential gate also verifies that the 100 executables from the first L2 slice retain their original bytes.
