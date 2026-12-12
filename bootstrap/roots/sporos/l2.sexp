@@ -1,7 +1,7 @@
 ; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
 ; Helpers precede main and may call only previously completed helpers.
 ; let and var bindings become visible after their initializers. Only var is writable.
-; Expressions use decimal i64 literals, locals, parentheses, +, -, *, and
+; Expressions use decimal i64 literals, locals, parentheses, unary -, +, -, *, and
 ; if-else with signed comparisons. * binds tighter than + and -. Arithmetic
 ; checks signed i64 overflow. The Linux exit status observes the low eight bits of the result.
 ; The parser and code buffer complete before stdout receives any bytes.
@@ -16,6 +16,10 @@
 (text kw-else "else")
 (text kw-while "while")
 (text overflow-prefix "sounio: integer overflow (i64 ")
+(text overflow-add "+")
+(text overflow-sub "-")
+(text overflow-mul "*")
+(text overflow-neg "unary -")
 (data lookahead i64 1)
 (data line-break i64 1)
 (data name-buffer i8 64)
@@ -35,6 +39,7 @@
 (data parameter-count i64 1)
 (data helper-body i64 1)
 (data main-offset i64 1)
+(data needs-neg-overflow i64 1)
 (data code-length i64 1)
 (data code i8 65536)
 
@@ -142,13 +147,13 @@
     (set slot (add slot 1)))
   -1)
 
-(word read-literal () 1
+(word read-literal (limit) 1
   (local result digit)
   (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
   (set result 0)
   (while (decimal-digit (ld64 lookahead))
     (set digit (sub (ld64 lookahead) 48))
-    (if (ltu (divu (sub 0x7fffffffffffffff digit) 10) result) (exit 1))
+    (if (ltu (divu (sub limit digit) 10) result) (exit 1))
     (set result (add (mul result 10) digit))
     (advance))
   result)
@@ -207,17 +212,19 @@
   (st64 (add offset 8) code-length)
   (code-byte 0x50))               ; push rax
 
-; Three 69-byte overflow handlers precede the expression code in +, -, *
-; order. Near JO displacements are relative to the end of the instruction.
-(word overflow-stub-size () 1 69)
-(word expression-offset () 1 (mul 3 (overflow-stub-size)))
+; Each handler has 36 code bytes, then the overflow prefix, operator name
+; and two closing bytes. The binary handlers stay adjacent to the body, so
+; prepending a unary handler leaves their relative displacements unchanged.
+(word overflow-stub-size (operator-length) 1 (add 68 operator-length))
+(word binary-stubs-size () 1 (mul 3 (overflow-stub-size 1)))
+(word neg-stub-size () 1 (overflow-stub-size 7))
 
 (word emit-overflow-branch (operator) 0
   (local target)
-  (set target (mul (overflow-stub-size)
+  (set target (mul (overflow-stub-size 1)
     (if (eq operator 43) 0 (if (eq operator 45) 1 2))))
   (code-byte 0x0f) (code-byte 0x80)
-  (code-dword (sub target (add (expression-offset) (add (ld64 code-length) 4)))))
+  (code-dword (sub target (add (binary-stubs-size) (add (ld64 code-length) 4)))))
 
 (word emit-operator (operator) 0
   (code-byte 0x59) (code-byte 0x58) ; pop rcx; pop rax
@@ -227,6 +234,14 @@
     (do (code-byte (if (eq operator 43) 0x01 0x29))        ; add/sub rax, rcx
         (code-byte 0xc8)))
   (emit-overflow-branch operator)
+  (code-byte 0x50))
+
+(word emit-negation () 0
+  (st64 1 needs-neg-overflow)
+  (code-byte 0x58)                                   ; pop rax
+  (code-byte 0x48) (code-byte 0xf7) (code-byte 0xd8)   ; neg rax
+  (code-byte 0x0f) (code-byte 0x80)                   ; jo unary overflow
+  (code-dword (neg (add (neg-stub-size) (add (binary-stubs-size) (add (ld64 code-length) 4)))))
   (code-byte 0x50))
 
 (forward expression (depth) 0)
@@ -334,14 +349,29 @@
         (token-byte 41))
     (if (name-start (ld64 lookahead))
       (do (read-name) (named-primary depth))
-      (emit-literal (read-literal)))))
+      (emit-literal (read-literal 0x7fffffffffffffff)))))
+
+(word unary (depth) 0
+  (skip-space)
+  ; If the statement parser already read the first name, the lookahead
+  ; belongs to the token after that operand.
+  (if (bor (ld64 pending-name) (ne (ld64 lookahead) 45))
+    (do (primary depth) (ret)))
+  (if (leu 256 depth) (exit 1))
+  (advance)
+  (skip-space)
+  ; A decimal operand may have magnitude 2^63 only after unary minus.
+  (if (decimal-digit (ld64 lookahead))
+    (emit-literal (neg (read-literal 0x8000000000000000)))
+    (do (unary (add depth 1))
+        (emit-negation))))
 
 (word product (depth) 0
-  (primary depth)
+  (unary depth)
   (skip-space)
   (while (eq (ld64 lookahead) 42)
     (advance)
-    (primary depth)
+    (unary depth)
     (emit-operator 42)
     (skip-space)))
 
@@ -561,21 +591,22 @@
     (putb (ld8 (add address i)))
     (set i (add i 1))))
 
-(word emit-overflow (operator) 0
+(word emit-overflow (operator length) 0
   (putb 0xb8) (put32 1)          ; mov eax, SYS_write
   (putb 0xbf) (put32 2)          ; mov edi, STDERR_FILENO
   (putb 0x48) (putb 0x8d) (putb 0x35)
   (put32 19)                    ; lea rsi, [rip + 19], address of the message
-  (putb 0xba) (put32 33)         ; mov edx, message length
+  (putb 0xba) (put32 (add 32 length)) ; mov edx, message length
   (putb 0x0f) (putb 0x05)
   (putb 0xb8) (put32 60)         ; mov eax, SYS_exit
   (putb 0xbf) (put32 1)
   (putb 0x0f) (putb 0x05)
   (put-bytes overflow-prefix)
-  (putb operator) (putb 41) (putb 10))
+  (put-bytes operator length)
+  (putb 41) (putb 10))
 
 (word emit-elf () 0
-  (local length status)
+  (local length status entry-offset)
   (set length (ld64 code-length))
   ; An 11-byte body is a single mov-imm64 and push. Preserve the first
   ; slice's ELF for small literals, including all original 00–99 fixtures.
@@ -587,11 +618,15 @@
               (putb 0xbf) (put32 status)
               (putb 0x0f) (putb 0x05)
               (ret)))))
-  (emit-header (add (expression-offset) (add length 8))
-    (add (expression-offset) (ld64 main-offset)))
-  (emit-overflow 43)
-  (emit-overflow 45)
-  (emit-overflow 42)
+  (set entry-offset (binary-stubs-size))
+  (if (ld64 needs-neg-overflow)
+    (set entry-offset (add entry-offset (neg-stub-size))))
+  (emit-header (add entry-offset (add length 8))
+    (add entry-offset (ld64 main-offset)))
+  (if (ld64 needs-neg-overflow) (emit-overflow overflow-neg))
+  (emit-overflow overflow-add)
+  (emit-overflow overflow-sub)
+  (emit-overflow overflow-mul)
   (put-bytes code length)
   ; pop rdi; mov eax, 60 (SYS_exit); syscall.
   (putb 0x5f)

@@ -22,6 +22,7 @@ IF_CORPUS_SHA256 = "10fe51bc5b455a1dbd0e85a9e7178b4beccb962f3ada52af0b0bb41a3fe9
 FUNCTION_CORPUS_SHA256 = "cd364bcc5e4aea5a5305c7e4041e17b1f45c70fe7dc14cda4542774a63b7c236"
 PARAMETER_CORPUS_SHA256 = "d5a2895e82d7059d6522104fea3109cbe393eefa40270cc47796ccf05c439593"
 MUTABLE_CORPUS_SHA256 = "846bfcc2086718eb28a8534eb25d04e1b001a753a77a8f1cdf81749f996fa852"
+LOOP_CORPUS_SHA256 = "fcd4792d4d99923f232e1524fa6d0ad59669ec7bd4a1fb7635f60bfbda3cccc1"
 MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
@@ -52,18 +53,23 @@ def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
 
 
-def expected_expression_elf(postfix, *, local_frame=False, functions=()):
+def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
-    handler = bytes.fromhex(
-        "b8 01 00 00 00 bf 02 00 00 00 48 8d 35 13 00 00 00 "
-        "ba 21 00 00 00 0f 05 b8 3c 00 00 00 bf 01 00 00 00 0f 05"
-    )
+    def overflow_stub(operator):
+        message = overflow_message(operator)
+        return (bytes.fromhex("b8 01 00 00 00 bf 02 00 00 00 48 8d 35 13 00 00 00 ba")
+                + struct.pack("<I", len(message))
+                + bytes.fromhex("0f 05 b8 3c 00 00 00 bf 01 00 00 00 0f 05")
+                + message)
+
     offsets = {}
     code = bytearray()
+    if unary_handler:
+        code.extend(overflow_stub("unary -"))
     for operator in binary_ops:
         offsets[operator] = len(code)
-        code.extend(handler + overflow_message(operator))
+        code.extend(overflow_stub(operator))
     function_offsets = {}
     false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
 
@@ -80,7 +86,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
     def emit(items):
         for token in items:
             if isinstance(token, int):
-                code.extend(b"\x48\xb8" + struct.pack("<Q", token) + b"\x50")
+                code.extend(b"\x48\xb8" + struct.pack("<q", token) + b"\x50")
             elif isinstance(token, tuple):
                 kind, *args = token
                 if kind == "load":
@@ -119,6 +125,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
                     code.append(0xe9)
                     code.extend(struct.pack("<i", start - (len(code) + 4)))
                     patch_forward_jump(false_offset)
+            elif token == "neg":
+                assert unary_handler
+                code.extend(bytes.fromhex("58 48 f7 d8 0f 80"))
+                code.extend(struct.pack("<i", -(len(code) + 4)))
+                code.append(0x50)
             else:
                 code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
@@ -605,7 +616,52 @@ def check_loops(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
-    return len(fixtures) + 1, len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOOP_CORPUS_SHA256, "the published while corpus changed")
+    return len(fixtures) + 1, len(refused), corpus_sha256
+
+
+def check_negation(vm, compiler, souc, work):
+    minimum = -(1 << 63)
+    maximum = (1 << 63) - 1
+    cases = (
+        ("negated-product", "2 * -3 + 48", (2, -3, "*", 48, "+"), False, False),
+        ("subtract-negative", "3 - -39", (3, -39, "-"), False, False),
+        ("double-negation", "--42", (-42, "neg"), True, False),
+        ("negated-group", "-(2 + 3) + 47", (2, 3, "+", "neg", 47, "+"), True, False),
+        ("negated-local", "let x = -42; -x", (-42, ("load", 0), "neg"), True, True),
+        ("minimum-literal", f"{minimum} + {maximum} + 43", (minimum, maximum, "+", 43, "+"),
+         False, False),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, handler, frame in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, unary_handler=handler, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, 42))
+
+    source = f"fn main() -> i64 {{ -(0 - {maximum} - 1) }}".encode("ascii")
+    expected = expected_expression_elf((0, maximum, "-", 1, "-", "neg"), unary_handler=True)
+    check_native_case(vm, compiler, souc, work, "negation-overflow", source, expected, 1,
+                      overflow_message("unary -"))
+
+    source = b"fn main() -> i64 { " + b"-" * MAX_PAREN_DEPTH + b"42 }"
+    expected = expected_expression_elf((-42,) + ("neg",) * (MAX_PAREN_DEPTH - 1), unary_handler=True)
+    require(run(vm, source, compiler, MEMORY) == (0, expected),
+            "maximum unary nesting should emit an exact ELF")
+
+    refused = (
+        ("negation-missing-operand", "-", True),
+        ("negation-empty-group", "-()", True),
+        ("negative-literal-underflow", str(minimum - 1), False),
+        ("negation-depth-limit", "-" * (MAX_PAREN_DEPTH + 1) + "42", False),
+    )
+    for name, expression, check_seed in refused:
+        source = f"fn main() -> i64 {{ {expression} }}".encode("ascii")
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
+    return len(cases), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -702,6 +758,7 @@ def main():
         arg_accepted, arg_refused, arg_digest = check_parameters(vm, compiler, souc, work)
         var_accepted, var_refused, var_digest = check_mutable_locals(vm, compiler, souc, work)
         loop_accepted, loop_refused, loop_digest = check_loops(vm, compiler, souc, work)
+        neg_accepted, neg_refused, neg_digest = check_negation(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -723,6 +780,8 @@ def main():
               f"mutable_overflow_checks=1 mutable_corpus_sha256={var_digest} "
               f"loop_acceptances={loop_accepted} loop_refusals={loop_refused} "
               f"loop_overflow_checks=1 loop_boundary_acceptances=1 loop_corpus_sha256={loop_digest} "
+              f"negation_acceptances={neg_accepted} negation_refusals={neg_refused} "
+              f"negation_overflow_checks=1 negation_boundary_acceptances=1 negation_corpus_sha256={neg_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -53,7 +53,8 @@ CR or LF. The loop and expression grammar is:
 loop        = "while" expression comparison expression
               "{" (assignment | loop)* "}" [";"]
 expression = product (("+" | "-") product)*
-product    = primary ("*" primary)*
+product    = unary ("*" unary)*
+unary      = "-" unary | primary
 primary     = decimal | identifier | call | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" expression comparison expression
@@ -70,21 +71,23 @@ to their own function. A call targets a previously defined helper
 and requires the declared number of arguments. The opening parenthesis
 must follow the name on the same line. Arguments are evaluated left to
 right and passed as full-width i64 values on the stack. The compiler supports
-64 helpers, 256 bindings per function, and 64-byte identifiers. Literals range from zero through
-`i64::MAX`. Binary operators are left
-associative and execute with signed 64-bit overflow checks. The freestanding
+64 helpers, 256 bindings per function, and 64-byte identifiers. Unsigned
+decimal spelling ranges from zero through `i64::MAX`. A decimal operand of
+unary minus can also have magnitude 2⁶³, allowing `-9223372036854775808`.
+Unary minus binds more tightly than multiplication. Binary operators are left
+associative and arithmetic executes with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. Both arms of
 a conditional and every loop body are checked during compilation. The native
 ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
-combined depth of 256 for nested parentheses, conditionals, loops, and argument
+combined depth of 256 for nested parentheses, unary minus, conditionals, loops, and argument
 expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-and mutable-local corpora.
+mutable-local, and loop corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed
