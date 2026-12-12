@@ -257,4 +257,119 @@ theorem sol_corrupt_affine_disjoint_moore_overlaps :
   · decide
   · decide
 
+/-! ## 4. Pillar 4: ADR-040 Event-Preserving vs Source-Only Selective Typing & 4-Outcome Rademacher Pair -/
+
+inductive SelEventClass where
+  | unselected
+  | symmetricAncillaryContrast
+  | asymmetricLocationThreshold
+  | nonlinearOpaque
+deriving DecidableEq, Repr
+
+inductive EventFuseVerdict where
+  | accepted
+  | refusedE361CenteredAndCov
+  | refusedE365ConditionalCovOnly
+  | refusedE363Opaque
+deriving DecidableEq, Repr
+
+def admitEventPreservingFuse (ev : SelEventClass) (hasSharedSource covJustified fullMomentsJustified : Bool) :
+    EventFuseVerdict :=
+  match ev with
+  | .nonlinearOpaque => .refusedE363Opaque
+  | .symmetricAncillaryContrast =>
+      if !hasSharedSource || fullMomentsJustified || covJustified then .accepted
+      else .refusedE365ConditionalCovOnly
+  | .asymmetricLocationThreshold =>
+      if !hasSharedSource || fullMomentsJustified then .accepted
+      else .refusedE361CenteredAndCov
+  | .unselected =>
+      if !hasSharedSource || fullMomentsJustified then .accepted
+      else .refusedE361CenteredAndCov
+
+def radOutcomes : List (Int × Int) :=
+  [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+
+def condKeep (P : Int × Int → Bool) : List (Int × Int) :=
+  radOutcomes.filter P
+
+def condMean1 (xs : List (Int × Int)) : Rat :=
+  let s : Int := xs.foldl (fun acc p => acc + p.1) 0
+  (s : Rat) / (xs.length : Rat)
+
+def condMean2 (xs : List (Int × Int)) : Rat :=
+  let s : Int := xs.foldl (fun acc p => acc + p.2) 0
+  (s : Rat) / (xs.length : Rat)
+
+def condVar1 (xs : List (Int × Int)) : Rat :=
+  let m1 := condMean1 xs
+  let s : Rat := xs.foldl (fun acc p => acc + ((p.1 : Rat) - m1) * ((p.1 : Rat) - m1)) 0
+  s / (xs.length : Rat)
+
+def condVar2 (xs : List (Int × Int)) : Rat :=
+  let m2 := condMean2 xs
+  let s : Rat := xs.foldl (fun acc p => acc + ((p.2 : Rat) - m2) * ((p.2 : Rat) - m2)) 0
+  s / (xs.length : Rat)
+
+def condCov12 (xs : List (Int × Int)) : Rat :=
+  let m1 := condMean1 xs
+  let m2 := condMean2 xs
+  let s : Rat := xs.foldl (fun acc p => acc + ((p.1 : Rat) - m1) * ((p.2 : Rat) - m2)) 0
+  s / (xs.length : Rat)
+
+def thetaRad : Int := 15
+
+def eventOrGt15 (e : Int × Int) : Bool :=
+  decide (thetaRad + e.1 > 15) || decide (thetaRad + e.2 > 15)
+
+def eventEq (e : Int × Int) : Bool :=
+  decide (thetaRad + e.1 == thetaRad + e.2)
+
+theorem rademacher_prior_centered_and_uncorrelated :
+    condMean1 radOutcomes = 0 ∧
+    condMean2 radOutcomes = 0 ∧
+    condCov12 radOutcomes = 0 := by
+  decide +kernel
+
+theorem rademacher_or_gt15_breaks_mean_and_cov :
+    let kept := condKeep eventOrGt15
+    kept.length = 3 ∧
+    condMean1 kept = 1/3 ∧
+    condMean2 kept = 1/3 ∧
+    condCov12 kept = -4/9 := by
+  decide +kernel
+
+theorem rademacher_eq_preserves_mean_shifts_cov_plus1 :
+    let kept := condKeep eventEq
+    kept.length = 2 ∧
+    condMean1 kept = 0 ∧
+    condMean2 kept = 0 ∧
+    condCov12 kept = 1 ∧
+    (condVar1 kept + condVar2 kept + 2 * condCov12 kept) / 4 = 1 := by
+  decide +kernel
+
+theorem symmetric_event_pair_sum_zero (P : Int × Int → Bool) (e1 e2 : Int)
+    (hsym : P (-e1, -e2) = P (e1, e2)) :
+    (if P (e1, e2) then e1 else 0) + (if P (-e1, -e2) then -e1 else 0) = 0 ∧
+    (if P (e1, e2) then e2 else 0) + (if P (-e1, -e2) then -e2 else 0) = 0 := by
+  rw [hsym]
+  cases hp : P (e1, e2)
+  · simp [hp]
+  · simp [hp]
+    constructor <;> omega
+
+theorem no_source_only_classifier_separates_rademacher_pair :
+    ¬ ∃ f : List Nat → List Nat → Bool → Bool → EventFuseVerdict,
+      ∀ ev ds ss cj fj,
+        f ds ss cj fj = admitEventPreservingFuse ev (anyShared ds ss) cj fj := by
+  rintro ⟨f, hf⟩
+  have h1 : f [1, 2] [1, 2] true false = EventFuseVerdict.accepted := by
+    rw [hf .symmetricAncillaryContrast [1, 2] [1, 2] true false]
+    decide
+  have h2 : f [1, 2] [1, 2] true false = EventFuseVerdict.refusedE361CenteredAndCov := by
+    rw [hf .asymmetricLocationThreshold [1, 2] [1, 2] true false]
+    decide
+  rw [h1] at h2
+  cases h2
+
 end Sounio.SCSelective

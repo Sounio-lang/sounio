@@ -3,23 +3,44 @@
 //@ expect-stdout-contains: ADR040_NATIVE_EPISTEMIC_PASS
 //
 // adr040_native_selective_anytime_rung3.sio -- Positive native witness for ADR-040 (EPI40).
-// Verifies that all eight E361..E364 / E371..E374 rules allow sound epistemic programs
-// to compile natively under Madaros and execute bit-exact / quantitatively verified paths.
+// Verifies that all nine E361..E365 / E371..E374 rules allow sound epistemic programs
+// to compile natively under Madaros and execute bit-exact / quantitatively verified paths,
+// including Sol's interprocedural event-preserving Rademacher contrast (`x1 == x2`).
 
 use epistemic::correlation::{add_correlated, correlated_from_source, correlated_variance}
-use epistemic::fusion_identity::{fusion_observation, fuse_seq, fuse_joint3}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_joint2, fuse_joint3}
 use epistemic::selective_fusion::{
     drop_selection, selective_fuse_polyhedral, contrast_orthogonal,
-    certify_blue_sufficient, fixed_horizon_ci, anytime_ville_cs,
+    justify_conditional_covariance, certify_blue_sufficient, fixed_horizon_ci, anytime_ville_cs,
     observe_confounded, abduct_intervene,
     numerical_source, fuse_trajectory_numerical,
+}
+
+struct ParLeituras {
+    pub a: Fused,
+    pub b: Fused,
+}
+
+fn selecionar_iguais(par: ParLeituras) -> ParLeituras {
+    let rejeitado = ParLeituras {
+        a: fusion_observation(91, correlated_from_source(0.0, 41, 0.0, 0.0)),
+        b: fusion_observation(92, correlated_from_source(0.0, 42, 0.0, 0.0)),
+    }
+    if par.a.cv.value == par.b.cv.value {
+        par
+    } else {
+        rejeitado
+    }
+}
+
+fn fundir_candidatas_cov_ajustada(candidatas: ParLeituras) -> Fused with Mut, Div, Panic {
+    fuse_joint2(candidatas.a, candidatas.b)
 }
 
 fn close(a: f64, b: f64) -> bool { a - b < 1.0e-6 && b - a < 1.0e-6 }
 
 reversible fn pk_shear(s: &![i64; 4], dose: i64) with Mut {
-    let delta = dose * 7 + (s[0] & 255)
-    s[2] += delta
+    s[2] += dose * 7 + (s[0] & 255)
     s[3] += dose
 }
 
@@ -110,7 +131,68 @@ fn main() -> i32 with IO, Mut, Div, Panic {
     let nf = fuse_trajectory_numerical(na, nb, 0.25)
     if correlated_variance(nf.cv) < 0.56 { return 10 }
 
+    // 7. Sol's interprocedural event-preserving Rademacher contrast (x1 == x2 discharges E365 via
+    //    justify_conditional_covariance with ZERO mean adjustment; exact conditional var = 1.0)
+    let par_rad = ParLeituras {
+        a: fusion_observation(61, correlated_from_source(16.0, 1, 1.0, 1.0)),
+        b: fusion_observation(62, correlated_from_source(16.0, 2, 1.0, 1.0)),
+    }
+    let candidatas_eq = selecionar_iguais(par_rad)
+    let candidatas_cov = ParLeituras {
+        a: justify_conditional_covariance(candidatas_eq.a, 1.0),
+        b: justify_conditional_covariance(candidatas_eq.b, 1.0),
+    }
+    let res_eq = fundir_candidatas_cov_ajustada(candidatas_cov)
+    if res_eq.status != 0 || !close(res_eq.cv.value, 16.0) || !close(correlated_variance(res_eq.cv), 1.0) { return 11 }
+
+    // Verify 4-outcome Rademacher moments numerically (theta = 15.0, eps in {-1, +1}^2)
+    let e1: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    let e2: [f64; 4] = [-1.0, 1.0, -1.0, 1.0]
+    var n_or: f64 = 0.0
+    var sum_or1: f64 = 0.0
+    var sum_or2: f64 = 0.0
+    var cov_or_sum: f64 = 0.0
+    var n_eq: f64 = 0.0
+    var sum_eq1: f64 = 0.0
+    var cov_eq_sum: f64 = 0.0
+    var idx: i64 = 0
+    while idx < 4 {
+        let a = e1[idx as usize]
+        let b = e2[idx as usize]
+        if (15.0 + a > 15.0) || (15.0 + b > 15.0) {
+            n_or = n_or + 1.0
+            sum_or1 = sum_or1 + a
+            sum_or2 = sum_or2 + b
+        }
+        if 15.0 + a == 15.0 + b {
+            n_eq = n_eq + 1.0
+            sum_eq1 = sum_eq1 + a
+        }
+        idx = idx + 1
+    }
+    let mean_or1 = sum_or1 / n_or
+    let mean_or2 = sum_or2 / n_or
+    let mean_eq1 = sum_eq1 / n_eq
+    idx = 0
+    while idx < 4 {
+        let a = e1[idx as usize]
+        let b = e2[idx as usize]
+        if (15.0 + a > 15.0) || (15.0 + b > 15.0) {
+            cov_or_sum = cov_or_sum + (a - mean_or1) * (b - mean_or2)
+        }
+        if 15.0 + a == 15.0 + b {
+            cov_eq_sum = cov_eq_sum + (a - mean_eq1) * (b - mean_eq1)
+        }
+        idx = idx + 1
+    }
+    let cov_or = cov_or_sum / n_or
+    let cov_eq = cov_eq_sum / n_eq
+    if !close(mean_or1, 1.0 / 3.0) || !close(cov_or, 0.0 - 4.0 / 9.0) { return 12 }
+    if !close(mean_eq1, 0.0) || !close(cov_eq, 1.0) { return 13 }
+
     print("ADR040_NATIVE_EPISTEMIC_PASS sel_mean="); print_f64(sel_adj_mean)
+    print(" eq_cov="); print_f64(cov_eq)
+    print(" eq_var="); print_f64(correlated_variance(res_eq.cv))
     print(" ville_hw="); print_f64(ville_ci.half_width)
     print(" num_var="); print_f64(correlated_variance(nf.cv))
     println("")

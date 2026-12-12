@@ -53,9 +53,12 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_CASES=(
   "tests/compile-fail/adr040_e361_post_selection_unconditioned_fusion.sio:E361"
+  "tests/compile-fail/adr040_e361_interprocedural_rademacher_or_gt15.sio:E361"
+  "tests/compile-fail/adr040_e361_rademacher_or_gt15_cov_only_insufficient.sio:E361"
   "tests/compile-fail/adr040_e362_shared_calibrator_drop_selection.sio:E362"
   "tests/compile-fail/adr040_e363_nonlinear_polyhedral_selection.sio:E363"
   "tests/compile-fail/adr040_e364_insufficient_sequential_blue_reduction.sio:E364"
+  "tests/compile-fail/adr040_e365_interprocedural_rademacher_eq_unadjusted_cov.sio:E365"
   "tests/compile-fail/adr040_e371_adaptive_stopping_fixed_horizon_ci.sio:E371"
   "tests/compile-fail/adr040_e372_confounded_observe_as_do_intervention.sio:E372"
   "tests/compile-fail/adr040_e373_nonmodular_shared_confounder_abduction.sio:E373"
@@ -79,7 +82,7 @@ for spec in "${NEG_CASES[@]}"; do
   echo "PASS [$tag] refused pre-codegen with error[$code]"
   neg_checked=$((neg_checked + 1))
 done
-require_min_count "$neg_checked" 8 "compile-fail witnesses"
+require_min_count "$neg_checked" 11 "compile-fail witnesses"
 
 for pos_spec in \
   "tests/run-pass/adr040_native_selective_anytime_rung3.sio:ADR040_NATIVE_EPISTEMIC_PASS:" \
@@ -92,6 +95,9 @@ for pos_spec in \
   pos_log="$TMP_DIR/${tag}.compile.log"
   pos_rc="$TMP_DIR/${tag}.compile.rc"
   gate_capture_rc "$pos_rc" -- "$SOUC" compile "$pos_src" -o "$pos_bin" >"$pos_log" 2>&1
+  if [[ "$(cat "$pos_rc" 2>/dev/null || echo 1)" -ne 0 ]]; then
+    cat "$pos_log" >&2 || true
+  fi
   require_rc_file "$pos_rc" 0
   require_elf "$pos_bin" "positive witness $pos_src did not emit valid ELF"
   chmod +x "$pos_bin"
@@ -110,4 +116,4 @@ for pos_spec in \
 done
 
 gate_measured_yes
-gate_pass "neg=${neg_checked}/8 pos=2/2 trial_cpu=1/1"
+gate_pass "neg=${neg_checked}/11 pos=2/2 trial_cpu=1/1"

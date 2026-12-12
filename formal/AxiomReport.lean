@@ -201,3 +201,10 @@ import N26GroupModel
 #print axioms Sounio.SCAnytimeRung3Num.compute_dominates_no_wetlab_flip
 #print axioms Sounio.SCAnytimeRung3Num.richardson_p2_cancels_leading_order
 #print axioms Sounio.SCAnytimeRung3Num.naive_discretization_mse_floor
+
+-- ADR-040 Pillar 4: Event-Preserving vs Source-Only Selective Typing & 4-Outcome Rademacher Pair.
+#print axioms Sounio.SCSelective.rademacher_prior_centered_and_uncorrelated
+#print axioms Sounio.SCSelective.rademacher_or_gt15_breaks_mean_and_cov
+#print axioms Sounio.SCSelective.rademacher_eq_preserves_mean_shifts_cov_plus1
+#print axioms Sounio.SCSelective.symmetric_event_pair_sum_zero
+#print axioms Sounio.SCSelective.no_source_only_classifier_separates_rademacher_pair
