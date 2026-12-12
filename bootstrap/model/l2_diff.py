@@ -29,6 +29,7 @@ DIVISION_CORPUS_SHA256 = "40e4f3199e4ddc5be5a66591f7378903cca567b40e3bdcb36d0853
 LOOP_CONTROL_CORPUS_SHA256 = "6aa4809abd515503bd4ab76c79947487b3dc07eeff9d672a4f133cd287797639"
 RETURN_CORPUS_SHA256 = "b60f72d8a6980495c4d59871afab69bd7f2d6fc8644f6baee976100e4a69ac90"
 LOOP_IF_CORPUS_SHA256 = "12d685fdaa33ff8525b8c9ba93e0a283787dede2040fd2156120b6828e3a679b"
+LOOP_ELSE_CORPUS_SHA256 = "0e070a67b202447d60a5aba115cf93456e3cf6cdb8deeda0fefc444cf74752e9"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -1024,7 +1025,90 @@ def check_loop_else(vm, compiler, work):
         ("loop-else-orphan", b"fn main() -> i64 { while 1>2 { else { } } 42 }"),
         ("loop-else-after-semicolon", b"fn main() -> i64 { while 1>2 { if 1<2 { }; else { } } 42 }"),
         ("loop-else-dead-assignment", b"fn main() -> i64 { let x=42; while 1>2 { if 1<2 { } else { x=0; } } x }"),
-        ("loop-else-requires-braced-arm", b"fn main() -> i64 { while 1>2 { if 1<2 { } else if 1<2 { } } 42 }"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOOP_ELSE_CORPUS_SHA256, "the published loop-else corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_loop_else_if(vm, compiler, work):
+    x, store_x = ("load", 0), ("store", 0)
+    maximum = (1 << 63) - 1
+    cases = (
+        ("loop-else-if-skips-later-condition",
+         f"var x=0; while x<1 {{ if 1<2 {{ x=42; }} else if {maximum}+1>0 {{ x=1; }} else {{ x=2; }} }} x",
+         (0, ("while", (x, 1), "<", (
+             ("loop-if", (1, 2), "<", (42, store_x), (
+                 ("loop-if", (maximum, 1, "+", 0), ">", (1, store_x), (2, store_x)),
+             )),
+         )), x), True),
+        ("loop-else-if-selects-middle-arm",
+         "var x=0; while x<1 { if 2<1 { x=1; } else if -1<0 { x=42; } else { x=2; } } x",
+         (0, ("while", (x, 1), "<", (
+             ("loop-if", (2, 1), "<", (1, store_x), (
+                 ("loop-if", (-1, 0), "<", (42, store_x), (2, store_x)),
+             )),
+         )), x), True),
+        ("loop-else-if-selects-fallback",
+         "var x=0; while x<1 { if 2<1 { x=1; } else if 3<2 { x=2; } "
+         "else if 4<3 { x=3; } else { x=42; } } x",
+         (0, ("while", (x, 1), "<", (
+             ("loop-if", (2, 1), "<", (1, store_x), (
+                 ("loop-if", (3, 2), "<", (2, store_x), (
+                     ("loop-if", (4, 3), "<", (3, store_x), (42, store_x)),
+                 )),
+             )),
+         )), x), True),
+        ("loop-else-if-keeps-loop-targets",
+         "var i=0; while i<60 { i=i+1; if i<42 { continue } else if i==42 { break } else { return 0 } } i",
+         (0, ("while", (x, 60), "<", (
+             x, 1, "+", store_x, ("loop-if", (x, 42), "<", ("continue",), (
+                 ("loop-if", (x, 42), "==", ("break",), (0, "return")),
+             )),
+         )), x), True),
+        ("loop-else-if-falls-through-to-break",
+         "var x=42; while x>0 { if 1>2 { x=0; } else if 2>3 { x=1; } break } x",
+         (42, ("while", (x, 0), ">", (
+             ("loop-if", (1, 2), ">", (0, store_x), (("loop-if", (2, 3), ">", (1, store_x)),)),
+             "break",
+         )), x), True),
+        ("loop-else-if-returns",
+         "while 1<2 { if 1>2 { break } else if 2>3 { continue } else if 3>2 { return 42 } } 0",
+         (("while", (1, 2), "<", (
+             ("loop-if", (1, 2), ">", ("break",), (
+                 ("loop-if", (2, 3), ">", ("continue",), (
+                     ("loop-if", (3, 2), ">", (42, "return")),
+                 )),
+             )),
+         )), 0), False),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, frame in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    def chain_source(length):
+        return (b"fn main() -> i64 { while 1>2 { if 1>2 { }"
+                + b" else if 1>2 { }" * (length - 1) + b" else { } } 42 }")
+
+    chain = ()
+    for _ in range(MAX_PAREN_DEPTH - 1):
+        chain = (("loop-if", (1, 2), ">", (), chain),)
+    expected = expected_expression_elf((("while", (1, 2), ">", chain), 42))
+    check_native_case(vm, compiler, None, work, "loop-else-if-depth-boundary",
+                      chain_source(MAX_PAREN_DEPTH - 1), expected, 42)
+
+    refused = (
+        ("loop-else-if-missing-condition", b"fn main() -> i64 { while 1>2 { if 1<2 { } else if { } } 42 }"),
+        ("loop-else-if-requires-block", b"fn main() -> i64 { while 1>2 { if 1<2 { } else if 1>2 break; } 42 }"),
+        ("loop-else-if-after-semicolon", b"fn main() -> i64 { while 1>2 { if 1<2 { }; else if 1<2 { } } 42 }"),
+        ("loop-else-if-checks-dead-assignment",
+         b"fn main() -> i64 { let x=42; while 1>2 { if 1<2 { } else if 1>2 { x=0; } } x }"),
+        ("loop-else-if-depth-limit", chain_source(MAX_PAREN_DEPTH)),
     )
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
@@ -1144,6 +1228,7 @@ def main():
         return_accepted, return_refused, return_digest = check_returns(vm, compiler, souc, work)
         loop_if_accepted, loop_if_refused, loop_if_digest = check_loop_conditionals(vm, compiler, work)
         loop_else_accepted, loop_else_refused, loop_else_digest = check_loop_else(vm, compiler, work)
+        else_if_accepted, else_if_refused, else_if_digest = check_loop_else_if(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1178,6 +1263,8 @@ def main():
               f"loop_if_boundary_acceptances=1 loop_if_corpus_sha256={loop_if_digest} "
               f"loop_else_acceptances={loop_else_accepted} loop_else_refusals={loop_else_refused} "
               f"loop_else_corpus_sha256={loop_else_digest} "
+              f"loop_else_if_acceptances={else_if_accepted} loop_else_if_refusals={else_if_refused} "
+              f"loop_else_if_boundary_acceptances=1 loop_else_if_corpus_sha256={else_if_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

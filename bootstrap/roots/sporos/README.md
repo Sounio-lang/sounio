@@ -59,9 +59,10 @@ annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
 and `return`. A conditional command `if condition { ... }` executes its
-block when the signed comparison is true. An optional braced `else` block
-executes when the comparison is false. The command has no expression result.
-Both blocks allow the same commands as the loop body.
+block when the signed comparison is true. An `else if` chain tests signed
+comparisons in order and executes the first matching block. An optional
+final `else` executes if every comparison is false. The command has no
+expression result. Each block allows the same commands as the loop body.
 `break` exits the innermost enclosing loop and `continue` returns to its
 condition, including when either appears inside a conditional block.
 Declarations, assignments,
@@ -75,6 +76,7 @@ by ASCII space, tab, CR or LF. The loop and expression grammar is:
 loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
 loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
 loop_if     = "if" expression comparison expression "{" loop_item* "}"
+              ("else" "if" expression comparison expression "{" loop_item* "}")*
               ["else" "{" loop_item* "}"] [";"]
 return_stmt = "return" expression
 expression = product (("+" | "-") product)*
@@ -114,13 +116,14 @@ and capacity limits exit 1 during compilation with empty stdout. Both arms of
 a conditional and every loop body are checked during compilation. The native
 ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
-combined depth of 256 for nested parentheses, unary minus, conditionals, loops, and argument
-expressions, and a 64 KiB code buffer per function.
+combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
+and argument expressions, and a 64 KiB code buffer per function. Each
+`else if` counts as another conditional level in that budget.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
 mutable-local, loop, negation, division/remainder, loop-control, return, and
-single-arm loop conditional corpora.
+single-arm loop conditional and loop `else` corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
