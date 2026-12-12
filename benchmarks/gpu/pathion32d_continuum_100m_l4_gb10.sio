@@ -1,0 +1,1613 @@
+//! Pure-Sounio Cross-Silicon (NVIDIA L4 sm_89 + Grace Blackwell GB10 sm_121)
+//! 32D Pathion Zero-Divisor Dark-Fiber & 3-Tier Continuum Memory 100M-Step Benchmark
+//! (`benchmarks/gpu/pathion32d_continuum_100m_l4_gb10.sio`).
+//!
+//! Self-contained against `origin/main` (`algebra::cayley_dickson`, `algebra::sedenion_adaptation`):
+//!   1. Verifies exact 32D Pathion (`T_32`, `cd_sigma(a, b, 5)`) zero-divisor annihilation
+//!      for canonical max-rank probe `P_* = e_1 + e_{18}` (`dim ker = 12`, orthogonal
+//!      disjoint 2-sparse basis `{w_0 .. w_{11}}`), all 10 upper-triangular Pathion
+//!      associator shear edges `[P_*, w_j, e_s] . v_i == 4 * sgn`, E349 macro-ergodic
+//!      determinant (`38,937,600` for Variant D vs `0` for Achiral Control), E350
+//!      3-tier disjointness / ellipticity checks, and 256-step CPU forward+reverse parity.
+//!   2. Partitions the 12D dark-fiber kernel `Ann_R(P_*)` into 3 non-overlapping 4D tiers:
+//!      - Tier-1 Fast (modes `w_0..w_3`): updated every step (period 1)
+//!      - Tier-2 Medium (modes `w_4..w_7`): period-8 gated `(t & 7) == 0` + causal
+//!        Pathion associator shear `sigma_{1->2}(a1[2], a1[3])`
+//!      - Tier-3 Slow (modes `w_8..w_{11}`): period-64 gated `(t & 63) == 0` + causal
+//!        Pathion associator shear `sigma_{2->3}(a2[2], a2[3])`
+//!      Each tier executes Variant-D inverted-chirality integer `SO(4)` lifts +
+//!      cross-shear before (`(1, 26, 7) / (2, 11, 7)`), paired against an Achiral
+//!      Ballistic Control (`(1, 19, 7) / (2, 11, 7)`).
+//!   3. Runs 32 paired deterministic SplitMix64 streams x 100,000,000 (`10^8`) forward
+//!      + 100,000,000 (`10^8`) inverse steps for BOTH variants (`3.2B` fwd + `3.2B` rev
+//!      per variant = `6.4B` fwd+rev per variant, `12.8B` total stream-steps = `409.6B`
+//!      `i64` Pathion coefficient updates; `204.8B` per variant), chunked at
+//!      `10^3, 10^4, 10^5, 10^6, 10^7, 9 x 10^7` fwd and `10 x 10^7` rev (< 64 KiB VRAM).
+//!   4. Checks `10^6`-step CPU spot parity (`diffs == 0`), 4-arch 64-bit state hashes
+//!      (`FWD_STATE_HASH`, `REV_STATE_HASH`), `GLOBAL_MAX_BASE_LEAK == 0` across all
+//!      32 Pathion dimensions x 64 streams, 3-tier continuum timescale separation &
+//!      Hurst exponents `H`, and `32/32` bit-exact `10^8 -> 0` time-reversal recovery.
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    sedenion_so4_macro_ergodic_det_i64,
+}
+
+// ============================================================================
+// PORTABLE LOW-LEVEL HELPERS (x86-64 & aarch64)
+// ============================================================================
+
+fn host_arch_is_aarch64() -> bool {
+    let hdr_w = read_i64(4194320, 0)
+    let em = (hdr_w >> 16) & 65535
+    em == 183
+}
+
+fn clock_gettime_nr() -> i64 {
+    if host_arch_is_aarch64() { 113 } else { 228 }
+}
+
+fn monotonic_ns(ts_ptr: i64, nr_clk: i64) -> i64 with IO {
+    let rc = syscall6(nr_clk, 1, ts_ptr, 0, 0, 0, 0)
+    if rc < 0 { return 0 - 1 }
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 50 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+fn ln_f64(x_in: f64) -> f64 with Mut, Div {
+    if x_in <= 0.0 { return 0.0 }
+    var x = x_in
+    var k: i64 = 0
+    while x >= 2.0 {
+        x = x * 0.5
+        k = k + 1
+    }
+    while x < 1.0 {
+        x = x * 2.0
+        k = k - 1
+    }
+    let y = (x - 1.0) / (x + 1.0)
+    let y2 = y * y
+    var term = y
+    var sum = 0.0
+    var n: i64 = 1
+    while n <= 31 {
+        sum = sum + term / (n as f64)
+        term = term * y2
+        n = n + 2
+    }
+    2.0 * sum + (k as f64) * 0.693147180559945309417
+}
+
+fn log10_f64(x: f64) -> f64 with Mut, Div {
+    ln_f64(x) / 2.30258509299404568402
+}
+
+fn sort_f64_32(arr: &![f64; 32]) with Mut {
+    var i: i64 = 0
+    while i < 32 {
+        var j: i64 = i + 1
+        while j < 32 {
+            if (*arr)[j as usize] < (*arr)[i as usize] {
+                let tmp = (*arr)[i as usize]
+                (*arr)[i as usize] = (*arr)[j as usize]
+                (*arr)[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn pcat3(a: string, b: string, c: string) -> string {
+    str_concat(str_concat(a, b), c)
+}
+
+fn pcat4(a: string, b: string, c: string, d: string) -> string {
+    str_concat(str_concat(a, b), str_concat(c, d))
+}
+
+fn pcat5(s: string, a: string, b: string, c: string, d: string) -> string {
+    str_concat(s, pcat4(a, b, c, d))
+}
+
+fn n_i64_str(n: i64) -> string with Mut, Panic, Div {
+    if n == 0 { return "0" }
+    var neg = false
+    var v = n
+    if v < 0 { neg = true; v = 0 - v }
+    var rev = ""
+    while v > 0 {
+        let d = v % 10
+        let ch = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" }
+                 else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" }
+                 else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" }
+                 else { "9" }
+        rev = str_concat(ch, rev)
+        v = v / 10
+    }
+    if neg { str_concat("-", rev) } else { rev }
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn fnv1a_step(h: i64, w: i64) -> i64 {
+    let prime: i64 = 1099511628211
+    wrapping_mul(h ^ w, prime)
+}
+
+// ============================================================================
+// 32D PATHION ALGEBRA (T_32, cd_sigma(_, _, 5)) & CANONICAL ANNIHILATOR BASIS
+// ============================================================================
+
+fn pathion_sigma(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    cd_sigma(a as i32, b as i32, 5) as i64
+}
+
+fn pathion_basis_indices(k: i64) -> (i64, i64, i64) {
+    if k == 0 { return (4, 23, 0 - 1) }
+    if k == 1 { return (5, 22, 1) }
+    if k == 2 { return (6, 21, 0 - 1) }
+    if k == 3 { return (7, 20, 1) }
+    if k == 4 { return (8, 27, 0 - 1) }
+    if k == 5 { return (9, 26, 1) }
+    if k == 6 { return (10, 25, 0 - 1) }
+    if k == 7 { return (11, 24, 1) }
+    if k == 8 { return (12, 31, 0 - 1) }
+    if k == 9 { return (13, 30, 1) }
+    if k == 10 { return (14, 29, 0 - 1) }
+    if k == 11 { return (15, 28, 1) }
+    (0, 0, 0)
+}
+
+fn pathion_assoc_edge(edge_idx: i64) -> (i64, i64, i64, i64) {
+    if edge_idx == 0 { return (0, 2, 3, 1) }
+    if edge_idx == 1 { return (1, 3, 3, 1) }
+    if edge_idx == 2 { return (2, 4, 15, 1) }
+    if edge_idx == 3 { return (3, 4, 14, 0 - 1) }
+    if edge_idx == 4 { return (4, 6, 3, 1) }
+    if edge_idx == 5 { return (5, 7, 3, 1) }
+    if edge_idx == 6 { return (6, 8, 7, 0 - 1) }
+    if edge_idx == 7 { return (7, 9, 7, 1) }
+    if edge_idx == 8 { return (8, 10, 3, 1) }
+    if edge_idx == 9 { return (9, 11, 3, 1) }
+    (0, 0, 0, 0)
+}
+
+fn pathion_mul_i64(a: &[i64; 32], b: &[i64; 32], out: &![i64; 32]) with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 32 {
+        (*out)[k as usize] = 0
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < 32 {
+        let ai = (*a)[i as usize]
+        if ai != 0 {
+            var j: i64 = 0
+            while j < 32 {
+                let bj = (*b)[j as usize]
+                if bj != 0 {
+                    let idx = (i ^ j) as usize
+                    (*out)[idx] = (*out)[idx] + pathion_sigma(i, j) * ai * bj
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn pathion_associator_i64(a: &[i64; 32], b: &[i64; 32], c: &[i64; 32], out: &![i64; 32]) with Mut, Panic, Div {
+    var ab: [i64; 32] = [0; 32]
+    var bc: [i64; 32] = [0; 32]
+    var left: [i64; 32] = [0; 32]
+    var right: [i64; 32] = [0; 32]
+    pathion_mul_i64(a, b, &!ab)
+    pathion_mul_i64(b, c, &!bc)
+    pathion_mul_i64(&ab, c, &!left)
+    pathion_mul_i64(a, &bc, &!right)
+    var i: i64 = 0
+    while i < 32 {
+        (*out)[i as usize] = left[i as usize] - right[i as usize]
+        i = i + 1
+    }
+}
+
+fn verify_pathion_algebra_and_invariants() -> i64 with Mut, Panic, Div {
+    var p: [i64; 32] = [0; 32]
+    p[1] = 1
+    p[18] = 1
+
+    // 1. Verify all 12 basis vectors w_0..w_{11} satisfy P_* * w_k == 0, ||w_k||^2 == 2, w_j . w_k == 0
+    var seen_coords: i64 = 0
+    var k: i64 = 0
+    while k < 12 {
+        let idx = pathion_basis_indices(k)
+        seen_coords = seen_coords | (1 << idx.0) | (1 << idx.1)
+        var wk: [i64; 32] = [0; 32]
+        wk[idx.0 as usize] = 1
+        wk[idx.1 as usize] = idx.2
+        var prod: [i64; 32] = [0; 32]
+        pathion_mul_i64(&p, &wk, &!prod)
+        var c: i64 = 0
+        while c < 32 {
+            if prod[c as usize] != 0 { return 100 + k }
+            c = c + 1
+        }
+        var j = k + 1
+        while j < 12 {
+            let jdx = pathion_basis_indices(j)
+            var wj: [i64; 32] = [0; 32]
+            wj[jdx.0 as usize] = 1
+            wj[jdx.1 as usize] = jdx.2
+            var dot: i64 = 0
+            c = 0
+            while c < 32 { dot = dot + wk[c as usize] * wj[c as usize]; c = c + 1 }
+            if dot != 0 { return 200 + k }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    // Disjoint 24 coordinates (4..15 and 20..31)
+    var expected_coords: i64 = 0
+    k = 4
+    while k < 16 {
+        expected_coords = expected_coords | (1 << k) | (1 << (k + 16))
+        k = k + 1
+    }
+    if seen_coords != expected_coords { return 300 }
+
+    // 2. Verify all 10 upper-triangular Pathion associator shear edges [P_*, w_j, e_s] . v_i == 4 * sgn
+    var e_idx: i64 = 0
+    while e_idx < 10 {
+        let edge = pathion_assoc_edge(e_idx)
+        let j = edge.0
+        let i = edge.1
+        let s = edge.2
+        let sgn = edge.3
+        if j >= i { return 400 + e_idx }
+        let jdx = pathion_basis_indices(j)
+        var wj: [i64; 32] = [0; 32]
+        wj[jdx.0 as usize] = 1
+        wj[jdx.1 as usize] = jdx.2
+        var es: [i64; 32] = [0; 32]
+        es[s as usize] = 1
+        var assoc: [i64; 32] = [0; 32]
+        pathion_associator_i64(&p, &wj, &es, &!assoc)
+        let tidx = pathion_basis_indices(i)
+        let proj = assoc[tidx.0 as usize] - tidx.2 * assoc[tidx.1 as usize]
+        if proj != 4 * sgn { return 500 + e_idx }
+        e_idx = e_idx + 1
+    }
+
+    // 3. Verify P_* * (e_4 + e_{23}) == 2*e_5 - 2*e_{22} and bitmasks MASK_SIG1, MASK_SIG18
+    var v0: [i64; 32] = [0; 32]
+    v0[4] = 1
+    v0[23] = 1
+    var pv0: [i64; 32] = [0; 32]
+    pathion_mul_i64(&p, &v0, &!pv0)
+    k = 0
+    var mask1: i64 = 0
+    var mask18: i64 = 0
+    while k < 32 {
+        let exp_pv = if k == 5 { 2 } else if k == 22 { 0 - 2 } else { 0 }
+        if pv0[k as usize] != exp_pv { return 600 + k }
+        if pathion_sigma(1, 1 ^ k) < 0 { mask1 = mask1 | (1 << k) }
+        if pathion_sigma(18, 18 ^ k) < 0 { mask18 = mask18 | (1 << k) }
+        k = k + 1
+    }
+    if mask1 != 2523490709 || mask18 != 1019362503 { return 700 }
+
+    // 4. Verify E349 & E350 3-tier disjointness/elliptic invariants (self-contained)
+    let det_d = sedenion_so4_macro_ergodic_det_i64(1, 26, 7, 2, 11, 7)
+    let det_b = sedenion_so4_macro_ergodic_det_i64(1, 19, 7, 2, 11, 7)
+    if det_d != 38937600 || det_b != 0 { return 800 }
+    if pathion_3tier_cms_status(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 26, 7, 2, 11, 7) != 0 - 1 { return 801 }
+    if pathion_3tier_cms_status(0, 1, 2, 3, 3, 5, 6, 7, 8, 9, 10, 11, 1, 26, 7, 2, 11, 7) != 0 - 3 { return 802 } // E350 overlap
+    if pathion_3tier_cms_status(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1, 19, 7, 2, 11, 7) != 0 - 4 { return 803 } // E350 non-elliptic
+    0
+}
+
+fn pathion_3tier_cms_status(
+    t1a: i64, t1b: i64, t1c: i64, t1d: i64,
+    t2a: i64, t2b: i64, t2c: i64, t2d: i64,
+    t3a: i64, t3b: i64, t3c: i64, t3d: i64,
+    ep0: i64, ep1: i64, eang: i64,
+    op0: i64, op1: i64, oang: i64,
+) -> i64 with Mut, Div, Panic {
+    var modes: [i64; 12] = [t1a, t1b, t1c, t1d, t2a, t2b, t2c, t2d, t3a, t3b, t3c, t3d]
+    var seen: i64 = 0
+    var i: i64 = 0
+    while i < 12 {
+        let m = modes[i as usize]
+        if m < 0 || m >= 12 { return 0 - 2 }
+        if ((seen >> m) & 1) != 0 { return 0 - 3 }
+        seen = seen | (1 << m)
+        i = i + 1
+    }
+    if seen != 4095 { return 0 - 3 }
+    let det = sedenion_so4_macro_ergodic_det_i64(ep0, ep1, eang, op0, op1, oang)
+    if det <= 0 { return 0 - 4 }
+    0 - 1
+}
+
+// ============================================================================
+// SPLITMIX64 & 32D PATHION 3-TIER COORDINATE / DYNAMICS HELPERS
+// ============================================================================
+
+fn lshr64(x: i64, n: i64) -> i64 {
+    if n <= 0 { return x }
+    if n >= 64 { return 0 }
+    let one: i64 = 1
+    (x >> n) & wrapping_sub(one << (64 - n), 1)
+}
+
+fn splitmix64_mix(x_in: i64) -> i64 {
+    var z = x_in
+    z = wrapping_mul(z ^ lshr64(z, 30), 0 - 4658895280553007687) // 0xbf58476d1ce4e5b9
+    z = wrapping_mul(z ^ lshr64(z, 27), 0 - 7723592293110705685) // 0x94d049bb133111eb
+    z ^ lshr64(z, 31)
+}
+
+fn splitmix64_next(state: &!i64) -> i64 with Mut {
+    *state = wrapping_add(*state, 0 - 7046029254386353131) // 0x9e3779b97f4a7c15
+    splitmix64_mix(*state)
+}
+
+fn state_to_tiers(
+    h: &[i64; 32],
+    a1: &![i64; 4],
+    a2: &![i64; 4],
+    a3: &![i64; 4],
+) -> i64 with Mut {
+    var k: i64 = 0
+    while k < 4 {
+        let i1 = pathion_basis_indices(k)
+        (*a1)[k as usize] = (*h)[i1.0 as usize] + i1.2 * (*h)[i1.1 as usize]
+        let i2 = pathion_basis_indices(4 + k)
+        (*a2)[k as usize] = (*h)[i2.0 as usize] + i2.2 * (*h)[i2.1 as usize]
+        let i3 = pathion_basis_indices(8 + k)
+        (*a3)[k as usize] = (*h)[i3.0 as usize] + i3.2 * (*h)[i3.1 as usize]
+        k = k + 1
+    }
+    (*h)[4] + (*h)[23] // b0 = g_0 = h[4] - (-1)*h[23]
+}
+
+fn tiers_to_state(
+    a1: &[i64; 4],
+    a2: &[i64; 4],
+    a3: &[i64; 4],
+    b0: i64,
+    h: &![i64; 32],
+) with Mut, Div {
+    var k: i64 = 0
+    while k < 12 {
+        let idx = pathion_basis_indices(k)
+        let u = if k < 4 { (*a1)[k as usize] }
+                else if k < 8 { (*a2)[(k - 4) as usize] }
+                else { (*a3)[(k - 8) as usize] }
+        let g = if k == 0 { b0 } else { (*h)[idx.0 as usize] - idx.2 * (*h)[idx.1 as usize] }
+        (*h)[idx.0 as usize] = (u + g) / 2
+        (*h)[idx.1 as usize] = idx.2 * ((u - g) / 2)
+        k = k + 1
+    }
+}
+
+fn init_stream_state_32d(stream: i64, h_out: &![i64; 32]) -> i64 with Mut {
+    let gamma: i64 = 0 - 7046029254386353131
+    var rng_init = 1311768467463790320 ^ wrapping_mul(stream, gamma)
+    var k: i64 = 0
+    while k < 32 {
+        (*h_out)[k as usize] = 0
+        k = k + 1
+    }
+    // 12 annihilator pairs w_0..w_{11}
+    k = 0
+    while k < 12 {
+        let z_u = splitmix64_next(&!rng_init)
+        let z_g = splitmix64_next(&!rng_init)
+        let u0 = (z_u & 2047) - 1024
+        let g0 = (z_g & 31) - 15
+        let idx = pathion_basis_indices(k)
+        (*h_out)[idx.0 as usize] = u0 + g0
+        (*h_out)[idx.1 as usize] = idx.2 * (u0 - g0)
+        k = k + 1
+    }
+    // 8 remaining non-annihilator coordinates: 0..3, 16..19
+    var orth: [i64; 8] = [0, 1, 2, 3, 16, 17, 18, 19]
+    k = 0
+    while k < 8 {
+        let zm = splitmix64_next(&!rng_init)
+        (*h_out)[orth[k as usize] as usize] = (zm & 31) - 15
+        k = k + 1
+    }
+    let mul_in: i64 = 0 - 4658895280553007687
+    let base_in: i64 = 0 - 1149059373131770248
+    base_in ^ wrapping_mul(stream, mul_in)
+}
+
+fn lift_even_i64(v: i64, k: i64) -> i64 with Div {
+    let av = if v < 0 { 0 - v } else { v }
+    let ak = if k < 0 { 0 - k } else { k }
+    let whole = (av >> 17) * ak
+    let rest = (av & 131071) * ak
+    let rounded = 2 * (whole + ((rest + 65536) >> 17))
+    if (v < 0) != (k < 0) { 0 - rounded } else { rounded }
+}
+
+fn lift_plane_a(a: &![i64; 4], i: i64, j: i64, ang: i64, inv: bool) with Mut, Div {
+    let alpha = if ang == 1 { 0 - 32768 } else { 0 - 43691 }
+    let beta = if ang == 1 { 52429 } else { 60495 }
+    var x = (*a)[i as usize]
+    var y = (*a)[j as usize]
+    if inv {
+        x = x - lift_even_i64(y, alpha)
+        y = y - lift_even_i64(x, beta)
+        x = x - lift_even_i64(y, alpha)
+    } else {
+        x = x + lift_even_i64(y, alpha)
+        y = y + lift_even_i64(x, beta)
+        x = x + lift_even_i64(y, alpha)
+    }
+    (*a)[i as usize] = x
+    (*a)[j as usize] = y
+}
+
+fn cross_shear_a(a: &![i64; 4], i: i64, j: i64, dst: i64, inv: bool) with Mut, Div {
+    let prod = ((*a)[i as usize] % 256) * ((*a)[j as usize] % 256)
+    let delta = lift_even_i64(prod, 32)
+    if inv { (*a)[dst as usize] = (*a)[dst as usize] - delta }
+    else { (*a)[dst as usize] = (*a)[dst as usize] + delta }
+}
+
+fn cpu_tier_before(chiral: bool, a: &![i64; 4], phase: i64, eta_eff: i64, inv: bool) with Mut, Div {
+    let even = (phase & 1) == 0
+    let p0_j = if even { 1 } else { 2 }
+    let p1_i = if even { if chiral { 3 } else { 2 } } else { 1 }
+    let p1_j = if even { if chiral { 2 } else { 3 } } else { 3 }
+    if !inv {
+        (*a)[0] = (*a)[0] + eta_eff
+        cross_shear_a(a, 0, p0_j, p1_i, false)
+        lift_plane_a(a, 0, p0_j, 1, false)
+        lift_plane_a(a, p1_i, p1_j, 2, false)
+    } else {
+        lift_plane_a(a, p1_i, p1_j, 2, true)
+        lift_plane_a(a, 0, p0_j, 1, true)
+        cross_shear_a(a, 0, p0_j, p1_i, true)
+        (*a)[0] = (*a)[0] - eta_eff
+    }
+}
+
+fn cpu_cms_step(
+    chiral: bool,
+    a1: &![i64; 4],
+    a2: &![i64; 4],
+    a3: &![i64; 4],
+    b0: &!i64,
+    t: i64,
+    drive: i64,
+    eta1: i64,
+    eta2: i64,
+    eta3: i64,
+    inv: bool,
+) with Mut, Div {
+    if !inv {
+        *b0 = *b0 + 2 * drive
+        cpu_tier_before(chiral, a1, t, 2 * eta1, false)
+        if (t & 7) == 0 {
+            let sig12 = lift_even_i64(((*a1)[2] % 256) * ((*a1)[3] % 256), 32)
+            cpu_tier_before(chiral, a2, t >> 3, 2 * eta2 + sig12, false)
+        }
+        if (t & 63) == 0 {
+            let sig23 = lift_even_i64(((*a2)[2] % 256) * ((*a2)[3] % 256), 32)
+            cpu_tier_before(chiral, a3, t >> 6, 2 * eta3 + sig23, false)
+        }
+    } else {
+        if (t & 63) == 0 {
+            let sig23 = lift_even_i64(((*a2)[2] % 256) * ((*a2)[3] % 256), 32)
+            cpu_tier_before(chiral, a3, t >> 6, 2 * eta3 + sig23, true)
+        }
+        if (t & 7) == 0 {
+            let sig12 = lift_even_i64(((*a1)[2] % 256) * ((*a1)[3] % 256), 32)
+            cpu_tier_before(chiral, a2, t >> 3, 2 * eta2 + sig12, true)
+        }
+        cpu_tier_before(chiral, a1, t, 2 * eta1, true)
+        *b0 = *b0 - 2 * drive
+    }
+}
+
+// ============================================================================
+// 256-STEP CPU SELF-CHECK (FULL REVERSAL + 32D PROTECTED READOUT LEAK == 0)
+// ============================================================================
+
+fn check_cpu_256_reversible_and_leak() -> i64 with Mut, Div, Panic {
+    var v: i64 = 0
+    while v < 2 {
+        let chiral = v == 0
+        var h0: [i64; 32] = [0; 32]
+        var rng = init_stream_state_32d(7, &!h0)
+        var h = h0
+        var a1: [i64; 4] = [0; 4]
+        var a2: [i64; 4] = [0; 4]
+        var a3: [i64; 4] = [0; 4]
+        var b0 = state_to_tiers(&h, &!a1, &!a2, &!a3)
+        var sum_drive: i64 = 0
+        var drives: [i64; 256] = [0; 256]
+        var e1s: [i64; 256] = [0; 256]
+        var e2s: [i64; 256] = [0; 256]
+        var e3s: [i64; 256] = [0; 256]
+
+        var t: i64 = 0
+        while t < 256 {
+            let z = splitmix64_next(&!rng)
+            let eta1 = (z & 15) - 7
+            let drive = ((z >> 4) & 7) - 3
+            let eta2 = ((z >> 8) & 15) - 7
+            let eta3 = ((z >> 12) & 15) - 7
+            drives[t as usize] = drive
+            e1s[t as usize] = eta1
+            e2s[t as usize] = eta2
+            e3s[t as usize] = eta3
+            sum_drive = sum_drive + drive
+            cpu_cms_step(chiral, &!a1, &!a2, &!a3, &!b0, t, drive, eta1, eta2, eta3, false)
+            t = t + 1
+        }
+        tiers_to_state(&a1, &a2, &a3, b0, &!h)
+
+        // Check zero base leak across all 32 Pathion dimensions
+        var p: [i64; 32] = [0; 32]
+        p[1] = 1
+        p[18] = 1
+        var p_h0: [i64; 32] = [0; 32]
+        var p_ht: [i64; 32] = [0; 32]
+        pathion_mul_i64(&p, &h0, &!p_h0)
+        pathion_mul_i64(&p, &h, &!p_ht)
+        var k: i64 = 0
+        while k < 32 {
+            let extra = if k == 5 { 2 * sum_drive } else if k == 22 { 0 - 2 * sum_drive } else { 0 }
+            if p_ht[k as usize] != p_h0[k as usize] + extra {
+                return 100 + v * 32 + k
+            }
+            k = k + 1
+        }
+
+        // Reverse 255 -> 0
+        t = 255
+        while t >= 0 {
+            cpu_cms_step(
+                chiral, &!a1, &!a2, &!a3, &!b0, t,
+                drives[t as usize], e1s[t as usize], e2s[t as usize], e3s[t as usize], true
+            )
+            t = t - 1
+        }
+        tiers_to_state(&a1, &a2, &a3, b0, &!h)
+        k = 0
+        while k < 32 {
+            if h[k as usize] != h0[k as usize] { return 200 + v * 32 + k }
+            k = k + 1
+        }
+        v = v + 1
+    }
+    0
+}
+
+// ============================================================================
+// FAST CPU SPOT-PARITY REFERENCE (10^6 STEPS FOR STREAMS 0..3, D & B)
+// ============================================================================
+
+fn run_cpu_spot_ref(nsteps: i64, nstreams: i64, out_buf: i64) -> i64 with Mut, Div {
+    let gamma: i64 = 0 - 7046029254386353131
+    let sm_m1: i64 = 0 - 4658895280553007687
+    let sm_m2: i64 = 0 - 7723592293110705685
+    let one: i64 = 1
+    let mask30 = wrapping_sub(one << 34, 1)
+    let mask27 = wrapping_sub(one << 37, 1)
+    let mask31 = wrapping_sub(one << 33, 1)
+    var spot_hash: i64 = 0 - 3750763034362895579 // FNV offset basis 0xcbf29ce484222325
+
+    var v: i64 = 0
+    while v < 2 {
+        let chiral = v == 0
+        var s: i64 = 0
+        while s < nstreams {
+            var h0: [i64; 32] = [0; 32]
+            var rng = init_stream_state_32d(s, &!h0)
+            var a1: [i64; 4] = [0; 4]
+            var a2: [i64; 4] = [0; 4]
+            var a3: [i64; 4] = [0; 4]
+            var b0 = state_to_tiers(&h0, &!a1, &!a2, &!a3)
+
+            var t: i64 = 0
+            while t < nsteps {
+                rng = wrapping_add(rng, gamma)
+                var z = rng
+                z = wrapping_mul(z ^ ((z >> 30) & mask30), sm_m1)
+                z = wrapping_mul(z ^ ((z >> 27) & mask27), sm_m2)
+                z = z ^ ((z >> 31) & mask31)
+                let eta1 = (z & 15) - 7
+                let drv = ((z >> 4) & 7) - 3
+                let eta2 = ((z >> 8) & 15) - 7
+                let eta3 = ((z >> 12) & 15) - 7
+
+                b0 = b0 + 2 * drv
+                cpu_tier_before(chiral, &!a1, t, 2 * eta1, false)
+                if (t & 7) == 0 {
+                    let sig12 = lift_even_i64((a1[2] % 256) * (a1[3] % 256), 32)
+                    cpu_tier_before(chiral, &!a2, t >> 3, 2 * eta2 + sig12, false)
+                }
+                if (t & 63) == 0 {
+                    let sig23 = lift_even_i64((a2[2] % 256) * (a2[3] % 256), 32)
+                    cpu_tier_before(chiral, &!a3, t >> 6, 2 * eta3 + sig23, false)
+                }
+                t = t + 1
+            }
+
+            var h_out = h0
+            tiers_to_state(&a1, &a2, &a3, b0, &!h_out)
+            let slot = (v * nstreams + s) * 32
+            var k: i64 = 0
+            while k < 32 {
+                let val = h_out[k as usize]
+                write_i64(out_buf, slot + k, val)
+                spot_hash = fnv1a_step(spot_hash, val)
+                k = k + 1
+            }
+            s = s + 1
+        }
+        v = v + 1
+    }
+    spot_hash
+}
+
+// ============================================================================
+// EMBEDDED PTX 7.5 KERNELS (sm_75+ -> runs natively on L4 sm_89 & GB10 sm_121)
+// ============================================================================
+// State buffer layout per stream (72 i64 words = 576 bytes; 64 streams = 36,864 B):
+//   [0..31]  : h[0..31] (i64)
+//   [32]     : rng (u64)        (+256)
+//   [33]     : sum_drive (i64)  (+264)
+//   [34]     : sum_sq_t1 (f64)  (+272)
+//   [35]     : sum_sq_t2 (f64)  (+280)
+//   [36]     : sum_sq_t3 (f64)  (+288)
+//   [37]     : max_coord (i64)  (+296)
+//   [38]     : max_leak (i64)   (+304)
+//   [39]     : reserved (0)     (+312)
+//   [40..71] : seed_ro[0..31]   (+320 .. +568)
+// Checkpoint layout (6 decades x 64 streams x 8 words x 8 B = 24,576 B):
+//   Total VRAM = 36,864 + 24,576 = 61,440 bytes (< 64 KiB).
+
+fn ptx_sd(idx: i64) -> string {
+    if idx == 0 { "%sd0" }
+    else if idx == 1 { "%sd1" }
+    else if idx == 2 { "%sd2" }
+    else if idx == 3 { "%sd3" }
+    else if idx == 4 { "%sd4" }
+    else if idx == 5 { "%sd5" }
+    else if idx == 6 { "%sd6" }
+    else if idx == 7 { "%sd7" }
+    else if idx == 8 { "%sd8" }
+    else if idx == 9 { "%sd9" }
+    else if idx == 10 { "%sd10" }
+    else { "%sd11" }
+}
+
+fn ptx_emit_lift_even(v_reg: string, k_imm: i64, out_reg: string) -> string with Mut, Panic, Div {
+    let ak = if k_imm < 0 { 0 - k_imm } else { k_imm }
+    var s = pcat3("    abs.s64 %sd25, ", v_reg, ";\n")
+    s = str_concat(s, "    mov.b64 %ru15, %sd25;\n")
+    s = str_concat(s, "    shr.u64 %ru16, %ru15, 17;\n")
+    s = str_concat(s, "    and.b64 %ru15, %ru15, 131071;\n")
+    s = pcat4(s, "    mul.lo.u64 %ru16, %ru16, ", n_i64_str(ak), ";\n")
+    s = pcat4(s, "    mul.lo.u64 %ru15, %ru15, ", n_i64_str(ak), ";\n")
+    s = str_concat(s, "    add.u64 %ru15, %ru15, 65536;\n")
+    s = str_concat(s, "    shr.u64 %ru15, %ru15, 17;\n")
+    s = str_concat(s, "    add.u64 %ru15, %ru16, %ru15;\n")
+    s = str_concat(s, "    shl.b64 %ru15, %ru15, 1;\n")
+    s = pcat4(s, "    mov.b64 ", out_reg, ", %ru15;\n")
+    if k_imm < 0 {
+        s = pcat4(s, "    setp.gt.s64 %p8, ", v_reg, ", 0;\n")
+    } else {
+        s = pcat4(s, "    setp.lt.s64 %p8, ", v_reg, ", 0;\n")
+    }
+    s = str_concat(s, pcat4("    neg.s64 %sd26, ", out_reg, ";\n    selp.s64 ", out_reg))
+    pcat5(s, ", %sd26, ", out_reg, ", %p8;\n", "")
+}
+
+fn ptx_emit_mod256(x_reg: string, out_reg: string) -> string with Mut, Panic, Div {
+    var s = pcat3("    abs.s64 ", out_reg, ", ")
+    s = str_concat(s, x_reg)
+    s = str_concat(s, ";\n")
+    s = pcat4(s, "    and.b64 ", out_reg, ", ")
+    s = str_concat(s, out_reg)
+    s = str_concat(s, ", 255;\n")
+    s = pcat4(s, "    setp.lt.s64 %p8, ", x_reg, ", 0;\n")
+    s = str_concat(s, pcat4("    neg.s64 %sd26, ", out_reg, ";\n    selp.s64 ", out_reg))
+    pcat5(s, ", %sd26, ", out_reg, ", %p8;\n", "")
+}
+
+fn ptx_emit_lift_plane(tier_base: i64, i_idx: i64, j_idx: i64, ang: i64, inv: bool) -> string with Mut, Panic, Div {
+    let ri = ptx_sd(tier_base + i_idx)
+    let rj = ptx_sd(tier_base + j_idx)
+    let alpha = if ang == 1 { 0 - 32768 } else { 0 - 43691 }
+    let beta = if ang == 1 { 52429 } else { 60495 }
+    let op = if inv { "    sub.s64 " } else { "    add.s64 " }
+    var s = ptx_emit_lift_even(rj, alpha, "%sd24")
+    s = str_concat(s, pcat5("", op, ri, ", ", ri))
+    s = str_concat(s, ", %sd24;\n")
+    s = str_concat(s, ptx_emit_lift_even(ri, beta, "%sd24"))
+    s = str_concat(s, pcat5("", op, rj, ", ", rj))
+    s = str_concat(s, ", %sd24;\n")
+    s = str_concat(s, ptx_emit_lift_even(rj, alpha, "%sd24"))
+    s = str_concat(s, pcat5("", op, ri, ", ", ri))
+    str_concat(s, ", %sd24;\n")
+}
+
+fn ptx_emit_cross(tier_base: i64, i_idx: i64, j_idx: i64, dst_idx: i64, inv: bool) -> string with Mut, Panic, Div {
+    let ri = ptx_sd(tier_base + i_idx)
+    let rj = ptx_sd(tier_base + j_idx)
+    let rdst = ptx_sd(tier_base + dst_idx)
+    let op = if inv { "    sub.s64 " } else { "    add.s64 " }
+    var s = ptx_emit_mod256(ri, "%sd27")
+    s = str_concat(s, ptx_emit_mod256(rj, "%sd28"))
+    s = str_concat(s, "    mul.lo.s64 %sd27, %sd27, %sd28;\n")
+    s = str_concat(s, ptx_emit_lift_even("%sd27", 32, "%sd24"))
+    s = str_concat(s, pcat5("", op, rdst, ", ", rdst))
+    str_concat(s, ", %sd24;\n")
+}
+
+fn ptx_emit_rng_step(inv: bool) -> string {
+    var s = ""
+    if !inv {
+        s = "    add.u64 %ru6, %ru6, 0x9e3779b97f4a7c15;\n"
+    }
+    s = pcat5(s,
+        "    mov.u64 %ru7, %ru6;\n    shr.u64 %ru8, %ru7, 30;\n    xor.b64 %ru7, %ru7, %ru8;\n",
+        "    mul.lo.u64 %ru7, %ru7, 0xbf58476d1ce4e5b9;\n    shr.u64 %ru8, %ru7, 27;\n",
+        "    xor.b64 %ru7, %ru7, %ru8;\n    mul.lo.u64 %ru7, %ru7, 0x94d049bb133111eb;\n",
+        "    shr.u64 %ru8, %ru7, 31;\n    xor.b64 %ru7, %ru7, %ru8;\n"
+    )
+    if inv {
+        s = str_concat(s, "    sub.u64 %ru6, %ru6, 0x9e3779b97f4a7c15;\n")
+    }
+    s = pcat3(s,
+        "    and.b64 %ru8, %ru7, 15;\n    cvt.s64.u64 %sd18, %ru8;\n    sub.s64 %sd18, %sd18, 7;\n",
+        "    shr.u64 %ru8, %ru7, 4;\n    and.b64 %ru8, %ru8, 7;\n    cvt.s64.u64 %sd19, %ru8;\n    sub.s64 %sd19, %sd19, 3;\n"
+    )
+    pcat3(s,
+        "    shr.u64 %ru8, %ru7, 8;\n    and.b64 %ru8, %ru8, 15;\n    cvt.s64.u64 %sd20, %ru8;\n    sub.s64 %sd20, %sd20, 7;\n",
+        "    shr.u64 %ru8, %ru7, 12;\n    and.b64 %ru8, %ru8, 15;\n    cvt.s64.u64 %sd21, %ru8;\n    sub.s64 %sd21, %sd21, 7;\n"
+    )
+}
+
+fn ptx_emit_tier_before(
+    tier_base: i64,
+    phase_reg: string,
+    eta_eff_reg: string,
+    chiral: bool,
+    inv: bool,
+    lbl_prefix: string,
+) -> string with Mut, Panic, Div {
+    let p1_e_i = if chiral { 3 } else { 2 }
+    let p1_e_j = if chiral { 2 } else { 3 }
+    let r0 = ptx_sd(tier_base)
+    let lbl_odd = str_concat(lbl_prefix, "_odd")
+    let lbl_end = str_concat(lbl_prefix, "_end")
+    var s = ""
+    if !inv {
+        s = pcat5("    add.s64 ", r0, ", ", r0, ", ")
+        s = pcat3(s, eta_eff_reg, ";\n")
+        s = pcat4(s, "    and.b64 %sd25, ", phase_reg, ", 1;\n    setp.ne.s64 %p5, %sd25, 0;\n    @%p5 bra ")
+        s = pcat3(s, lbl_odd, ";\n")
+        s = str_concat(s, ptx_emit_cross(tier_base, 0, 1, p1_e_i, false))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 0, 1, 1, false))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, p1_e_i, p1_e_j, 2, false))
+        s = pcat5(s, "    bra ", lbl_end, ";\n", lbl_odd)
+        s = str_concat(s, ":\n")
+        s = str_concat(s, ptx_emit_cross(tier_base, 0, 2, 1, false))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 0, 2, 1, false))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 1, 3, 2, false))
+        pcat3(s, lbl_end, ":\n")
+    } else {
+        s = pcat3("    and.b64 %sd25, ", phase_reg, ", 1;\n    setp.ne.s64 %p5, %sd25, 0;\n    @%p5 bra ")
+        s = pcat3(s, lbl_odd, ";\n")
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, p1_e_i, p1_e_j, 2, true))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 0, 1, 1, true))
+        s = str_concat(s, ptx_emit_cross(tier_base, 0, 1, p1_e_i, true))
+        s = pcat5(s, "    bra ", lbl_end, ";\n", lbl_odd)
+        s = str_concat(s, ":\n")
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 1, 3, 2, true))
+        s = str_concat(s, ptx_emit_lift_plane(tier_base, 0, 2, 1, true))
+        s = str_concat(s, ptx_emit_cross(tier_base, 0, 2, 1, true))
+        s = pcat3(s, lbl_end, ":\n")
+        s = pcat4(s, "    sub.s64 ", r0, ", ")
+        s = pcat4(s, r0, ", ", eta_eff_reg)
+        str_concat(s, ";\n")
+    }
+}
+
+fn ptx_emit_tier_norm_max(tier_base: i64, sq_reg: string) -> string with Mut, Panic, Div {
+    let r0 = ptx_sd(tier_base)
+    let r1 = ptx_sd(tier_base + 1)
+    let r2 = ptx_sd(tier_base + 2)
+    let r3 = ptx_sd(tier_base + 3)
+    var s = pcat4("    cvt.rn.f64.s64 %fd3, ", r0, ";\n    cvt.rn.f64.s64 %fd4, ", r1)
+    s = pcat5(s, ";\n    cvt.rn.f64.s64 %fd5, ", r2, ";\n    cvt.rn.f64.s64 %fd6, ", r3)
+    s = str_concat(s, ";\n")
+    s = pcat5(s, "    mul.f64 ", sq_reg, ", %fd3, %fd3;\n    fma.rn.f64 ", sq_reg)
+    s = pcat5(s, ", %fd4, %fd4, ", sq_reg, ";\n    fma.rn.f64 ", sq_reg)
+    s = pcat5(s, ", %fd5, %fd5, ", sq_reg, ";\n    fma.rn.f64 ", sq_reg)
+    s = pcat3(s, ", %fd6, %fd6, ", sq_reg)
+    s = str_concat(s, ";\n")
+    s = pcat5(s, "    abs.s64 %sd25, ", r0, ";\n    max.s64 %sd16, %sd16, %sd25;\n    abs.s64 %sd25, ", r1)
+    s = str_concat(s, ";\n    max.s64 %sd16, %sd16, %sd25;\n")
+    s = pcat4(s, "    abs.s64 %sd25, ", r2, ";\n    max.s64 %sd16, %sd16, %sd25;\n    abs.s64 %sd25, ")
+    s = str_concat(s, r3)
+    str_concat(s, ";\n    max.s64 %sd16, %sd16, %sd25;\n")
+}
+
+fn ptx_emit_tier_max_only(tier_base: i64) -> string with Mut, Panic, Div {
+    let r0 = ptx_sd(tier_base)
+    let r1 = ptx_sd(tier_base + 1)
+    let r2 = ptx_sd(tier_base + 2)
+    let r3 = ptx_sd(tier_base + 3)
+    var s = pcat4("    abs.s64 %sd25, ", r0, ";\n    max.s64 %sd16, %sd16, %sd25;\n    abs.s64 %sd25, ", r1)
+    s = str_concat(s, ";\n    max.s64 %sd16, %sd16, %sd25;\n")
+    s = pcat4(s, "    abs.s64 %sd25, ", r2, ";\n    max.s64 %sd16, %sd16, %sd25;\n    abs.s64 %sd25, ")
+    s = str_concat(s, r3)
+    str_concat(s, ";\n    max.s64 %sd16, %sd16, %sd25;\n")
+}
+
+fn ptx_emit_load_state_prologue() -> string with Mut, Panic, Div {
+    var s = pcat5("",
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n    mov.u32 %r3, %tid.x;\n",
+        "    mad.lo.u32 %r1, %r1, %r2, %r3;\n    cvt.u64.u32 %ru1, %r1;\n",
+        "    setp.ge.u64 %p1, %ru1, 64;\n    @%p1 bra L_done;\n",
+        "    cvt.u64.u32 %ru2, %ctaid.x;\n"
+    )
+    s = pcat3(s,
+        "    ld.param.u64 %ru4, [p_states];\n    ld.param.u64 %ru5, [p_ckpts];\n",
+        "    mul.lo.u64 %ru14, %ru1, 576;\n    add.u64 %ru4, %ru4, %ru14;\n"
+    )
+    var k: i64 = 0
+    while k < 12 {
+        let idx = pathion_basis_indices(k)
+        let oc = n_i64_str(idx.0 * 8)
+        let od = n_i64_str(idx.1 * 8)
+        let uk = ptx_sd(k)
+        s = pcat5(s, "    ld.global.s64 %sd25, [%ru4+", oc, "];\n    ld.global.s64 %sd26, [%ru4+", od)
+        s = str_concat(s, "];\n")
+        if idx.2 > 0 {
+            s = pcat4(s, "    add.s64 ", uk, ", %sd25, %sd26;\n")
+        } else {
+            s = pcat4(s, "    sub.s64 ", uk, ", %sd25, %sd26;\n")
+        }
+        if k == 0 {
+            s = str_concat(s, "    add.s64 %sd12, %sd25, %sd26;\n")
+        }
+        k = k + 1
+    }
+    pcat4(s,
+        "    ld.global.u64 %ru6, [%ru4+256];\n    ld.global.s64 %sd15, [%ru4+264];\n",
+        "    ld.global.f64 %fd0, [%ru4+272];\n    ld.global.f64 %fd1, [%ru4+280];\n    ld.global.f64 %fd2, [%ru4+288];\n",
+        "    ld.global.s64 %sd16, [%ru4+296];\n    ld.global.s64 %sd17, [%ru4+304];\n"
+    )
+}
+
+fn ptx_emit_store_state_epilogue() -> string with Mut, Panic, Div {
+    var s = ""
+    // k = 0 uses %sd12 (b0) directly
+    s = str_concat(s, "    add.s64 %sd25, %sd0, %sd12;\n    shr.s64 %sd25, %sd25, 1;\n    st.global.s64 [%ru4+32], %sd25;\n")
+    s = str_concat(s, "    sub.s64 %sd26, %sd12, %sd0;\n    shr.s64 %sd26, %sd26, 1;\n    st.global.s64 [%ru4+184], %sd26;\n")
+    var k: i64 = 1
+    while k < 12 {
+        let idx = pathion_basis_indices(k)
+        let oc = n_i64_str(idx.0 * 8)
+        let od = n_i64_str(idx.1 * 8)
+        let uk = ptx_sd(k)
+        s = pcat5(s, "    ld.global.s64 %sd25, [%ru4+", oc, "];\n    ld.global.s64 %sd26, [%ru4+", od)
+        s = str_concat(s, "];\n")
+        if idx.2 > 0 {
+            s = str_concat(s, "    sub.s64 %sd27, %sd25, %sd26;\n")
+            s = pcat5(s, "    add.s64 %sd25, ", uk, ", %sd27;\n    shr.s64 %sd25, %sd25, 1;\n    st.global.s64 [%ru4+", oc)
+            s = str_concat(s, "], %sd25;\n")
+            s = pcat5(s, "    sub.s64 %sd26, ", uk, ", %sd27;\n    shr.s64 %sd26, %sd26, 1;\n    st.global.s64 [%ru4+", od)
+            s = str_concat(s, "], %sd26;\n")
+        } else {
+            s = str_concat(s, "    add.s64 %sd27, %sd25, %sd26;\n")
+            s = pcat5(s, "    add.s64 %sd25, ", uk, ", %sd27;\n    shr.s64 %sd25, %sd25, 1;\n    st.global.s64 [%ru4+", oc)
+            s = str_concat(s, "], %sd25;\n")
+            s = pcat5(s, "    sub.s64 %sd26, %sd27, ", uk, ";\n    shr.s64 %sd26, %sd26, 1;\n    st.global.s64 [%ru4+", od)
+            s = str_concat(s, "], %sd26;\n")
+        }
+        k = k + 1
+    }
+    s
+}
+
+fn ptx_emit_base_leak_and_ckpt() -> string {
+    var s = pcat5("",
+        "    ld.param.u64 %ru9, [p_ckpt_idx];\n    cvt.s64.u64 %sd25, %ru9;\n",
+        "    setp.lt.s64 %p2, %sd25, 0;\n    @%p2 bra L_done;\n",
+        "    mov.u64 %ru10, 0;\n",
+        "L_leak_loop:\n    setp.ge.u64 %p3, %ru10, 32;\n    @%p3 bra L_write_ckpt;\n"
+    )
+    s = pcat5(s,
+        "    cvt.u32.u64 %r4, %ru10;\n    xor.b64 %ru11, %ru10, 1;\n    shl.b64 %ru11, %ru11, 3;\n    add.u64 %ru12, %ru4, %ru11;\n    ld.global.s64 %sd25, [%ru12];\n",
+        "    mov.u64 %ru14, 2523490709;\n    shr.u64 %ru13, %ru14, %r4;\n    and.b64 %ru13, %ru13, 1;\n    setp.ne.u64 %p4, %ru13, 0;\n",
+        "    neg.s64 %sd26, %sd25;\n    selp.s64 %sd25, %sd26, %sd25, %p4;\n",
+        "    xor.b64 %ru11, %ru10, 18;\n    shl.b64 %ru11, %ru11, 3;\n    add.u64 %ru12, %ru4, %ru11;\n    ld.global.s64 %sd26, [%ru12];\n"
+    )
+    s = pcat5(s,
+        "    mov.u64 %ru14, 1019362503;\n    shr.u64 %ru13, %ru14, %r4;\n    and.b64 %ru13, %ru13, 1;\n    setp.ne.u64 %p4, %ru13, 0;\n",
+        "    neg.s64 %sd27, %sd26;\n    selp.s64 %sd26, %sd27, %sd26, %p4;\n",
+        "    add.s64 %sd25, %sd25, %sd26;\n",
+        "    shl.b64 %ru11, %ru10, 3;\n    add.u64 %ru12, %ru4, 320;\n    add.u64 %ru12, %ru12, %ru11;\n    ld.global.s64 %sd27, [%ru12];\n"
+    )
+    s = pcat5(s,
+        "    shl.b64 %sd28, %sd15, 1;\n    neg.s64 %sd29, %sd28;\n",
+        "    setp.eq.u64 %p4, %ru10, 5;\n    setp.eq.u64 %p5, %ru10, 22;\n",
+        "    selp.s64 %sd30, %sd28, 0, %p4;\n    selp.s64 %sd30, %sd29, %sd30, %p5;\n    add.s64 %sd27, %sd27, %sd30;\n",
+        "    sub.s64 %sd25, %sd25, %sd27;\n    abs.s64 %sd25, %sd25;\n    max.s64 %sd17, %sd17, %sd25;\n"
+    )
+    s = str_concat(s, "    add.u64 %ru10, %ru10, 1;\n    bra L_leak_loop;\n")
+    s = pcat5(s,
+        "L_write_ckpt:\n    st.global.s64 [%ru4+304], %sd17;\n",
+        "    mul.lo.u64 %ru11, %ru9, 64;\n    add.u64 %ru11, %ru11, %ru1;\n    shl.b64 %ru11, %ru11, 6;\n    add.u64 %ru5, %ru5, %ru11;\n",
+        "    st.global.f64 [%ru5+0], %fd0;\n    st.global.f64 [%ru5+8], %fd1;\n    st.global.f64 [%ru5+16], %fd2;\n",
+        "    st.global.f64 [%ru5+24], %fd7;\n    st.global.f64 [%ru5+32], %fd8;\n    st.global.f64 [%ru5+40], %fd9;\n"
+    )
+    str_concat(s, "    st.global.s64 [%ru5+48], %sd16;\n    st.global.s64 [%ru5+56], %sd17;\n")
+}
+
+fn ptx_emit_fwd_variant(chiral: bool, tag: string) -> string with Mut, Panic, Div {
+    let l_loop = str_concat("L_fwd_", tag)
+    let l_skip2 = str_concat("L_fskip2_", tag)
+    let l_skip3 = str_concat("L_fskip3_", tag)
+    var s = str_concat(l_loop, ":\n    setp.ge.s64 %p1, %sd13, %sd14;\n    @%p1 bra L_fwd_save;\n")
+    s = str_concat(s, ptx_emit_rng_step(false))
+    s = str_concat(s, "    add.s64 %sd15, %sd15, %sd19;\n    shl.b64 %sd25, %sd19, 1;\n    add.s64 %sd12, %sd12, %sd25;\n")
+    // Tier 1 (every step)
+    s = str_concat(s, "    shl.b64 %sd23, %sd18, 1;\n")
+    s = str_concat(s, ptx_emit_tier_before(0, "%sd13", "%sd23", chiral, false, str_concat("Lf1_", tag)))
+    s = str_concat(s, ptx_emit_tier_norm_max(0, "%fd7"))
+    // Tier 2 (period 8)
+    s = pcat4(s, "    and.b64 %sd25, %sd13, 7;\n    setp.ne.s64 %p2, %sd25, 0;\n    @%p2 bra ", l_skip2, ";\n")
+    s = str_concat(s, ptx_emit_mod256("%sd2", "%sd27"))
+    s = str_concat(s, ptx_emit_mod256("%sd3", "%sd28"))
+    s = str_concat(s, "    mul.lo.s64 %sd27, %sd27, %sd28;\n")
+    s = str_concat(s, ptx_emit_lift_even("%sd27", 32, "%sd23"))
+    s = str_concat(s, "    shl.b64 %sd25, %sd20, 1;\n    add.s64 %sd23, %sd23, %sd25;\n    shr.s64 %sd22, %sd13, 3;\n")
+    s = str_concat(s, ptx_emit_tier_before(4, "%sd22", "%sd23", chiral, false, str_concat("Lf2_", tag)))
+    s = str_concat(s, ptx_emit_tier_norm_max(4, "%fd8"))
+    s = pcat3(s, l_skip2, ":\n")
+    // Tier 3 (period 64)
+    s = pcat4(s, "    and.b64 %sd25, %sd13, 63;\n    setp.ne.s64 %p2, %sd25, 0;\n    @%p2 bra ", l_skip3, ";\n")
+    s = str_concat(s, ptx_emit_mod256("%sd6", "%sd27"))
+    s = str_concat(s, ptx_emit_mod256("%sd7", "%sd28"))
+    s = str_concat(s, "    mul.lo.s64 %sd27, %sd27, %sd28;\n")
+    s = str_concat(s, ptx_emit_lift_even("%sd27", 32, "%sd23"))
+    s = str_concat(s, "    shl.b64 %sd25, %sd21, 1;\n    add.s64 %sd23, %sd23, %sd25;\n    shr.s64 %sd22, %sd13, 6;\n")
+    s = str_concat(s, ptx_emit_tier_before(8, "%sd22", "%sd23", chiral, false, str_concat("Lf3_", tag)))
+    s = str_concat(s, ptx_emit_tier_norm_max(8, "%fd9"))
+    s = pcat3(s, l_skip3, ":\n")
+    s = str_concat(s, "    add.f64 %fd10, %fd10, %fd7;\n    add.f64 %fd11, %fd11, %fd8;\n    add.f64 %fd12, %fd12, %fd9;\n")
+    pcat4(s, "    add.s64 %sd13, %sd13, 1;\n    bra ", l_loop, ";\n")
+}
+
+fn ptx_emit_rev_variant(chiral: bool, tag: string) -> string with Mut, Panic, Div {
+    let l_loop = str_concat("L_rev_", tag)
+    let l_skip2 = str_concat("L_rskip2_", tag)
+    let l_skip3 = str_concat("L_rskip3_", tag)
+    var s = str_concat(l_loop, ":\n    setp.lt.s64 %p1, %sd13, %sd14;\n    @%p1 bra L_rev_save;\n")
+    s = str_concat(s, ptx_emit_rng_step(true))
+    // Tier 3 inverse first (period 64, reading un-rewound Tier 2 a2[2], a2[3])
+    s = pcat4(s, "    and.b64 %sd25, %sd13, 63;\n    setp.ne.s64 %p2, %sd25, 0;\n    @%p2 bra ", l_skip3, ";\n")
+    s = str_concat(s, ptx_emit_mod256("%sd6", "%sd27"))
+    s = str_concat(s, ptx_emit_mod256("%sd7", "%sd28"))
+    s = str_concat(s, "    mul.lo.s64 %sd27, %sd27, %sd28;\n")
+    s = str_concat(s, ptx_emit_lift_even("%sd27", 32, "%sd23"))
+    s = str_concat(s, "    shl.b64 %sd25, %sd21, 1;\n    add.s64 %sd23, %sd23, %sd25;\n    shr.s64 %sd22, %sd13, 6;\n")
+    s = str_concat(s, ptx_emit_tier_before(8, "%sd22", "%sd23", chiral, true, str_concat("Lr3_", tag)))
+    s = pcat3(s, l_skip3, ":\n")
+    // Tier 2 inverse second (period 8, reading un-rewound Tier 1 a1[2], a1[3])
+    s = pcat4(s, "    and.b64 %sd25, %sd13, 7;\n    setp.ne.s64 %p2, %sd25, 0;\n    @%p2 bra ", l_skip2, ";\n")
+    s = str_concat(s, ptx_emit_mod256("%sd2", "%sd27"))
+    s = str_concat(s, ptx_emit_mod256("%sd3", "%sd28"))
+    s = str_concat(s, "    mul.lo.s64 %sd27, %sd27, %sd28;\n")
+    s = str_concat(s, ptx_emit_lift_even("%sd27", 32, "%sd23"))
+    s = str_concat(s, "    shl.b64 %sd25, %sd20, 1;\n    add.s64 %sd23, %sd23, %sd25;\n    shr.s64 %sd22, %sd13, 3;\n")
+    s = str_concat(s, ptx_emit_tier_before(4, "%sd22", "%sd23", chiral, true, str_concat("Lr2_", tag)))
+    s = pcat3(s, l_skip2, ":\n")
+    // Tier 1 inverse
+    s = str_concat(s, "    shl.b64 %sd23, %sd18, 1;\n")
+    s = str_concat(s, ptx_emit_tier_before(0, "%sd13", "%sd23", chiral, true, str_concat("Lr1_", tag)))
+    s = str_concat(s, "    shl.b64 %sd25, %sd19, 1;\n    sub.s64 %sd12, %sd12, %sd25;\n    sub.s64 %sd15, %sd15, %sd19;\n")
+    pcat4(s, "    sub.s64 %sd13, %sd13, 1;\n    bra ", l_loop, ";\n")
+}
+
+fn build_pathion32d_cms_ptx() -> string with Mut, Panic, Div {
+    var s = pcat4(
+        ".version 7.5\n.target sm_75\n.address_size 64\n\n",
+        ".visible .entry pathion32d_cms_fwd(\n",
+        "    .param .u64 p_states,\n    .param .u64 p_ckpts,\n",
+        "    .param .u64 p_t_start,\n    .param .u64 p_n_steps,\n    .param .u64 p_ckpt_idx\n) {\n"
+    )
+    s = str_concat(s, "    .reg .pred %p<10>;\n    .reg .b32 %r<8>;\n    .reg .u64 %ru<20>;\n    .reg .s64 %sd<32>;\n    .reg .f64 %fd<16>;\n")
+    s = str_concat(s, ptx_emit_load_state_prologue())
+    s = str_concat(s, "    ld.param.u64 %ru9, [p_t_start];\n    ld.param.u64 %ru10, [p_n_steps];\n")
+    s = str_concat(s, "    cvt.s64.u64 %sd13, %ru9;\n    cvt.s64.u64 %sd14, %ru10;\n    add.s64 %sd14, %sd13, %sd14;\n")
+    s = str_concat(s, "    mov.f64 %fd10, 0d0000000000000000;\n    mov.f64 %fd11, 0d0000000000000000;\n    mov.f64 %fd12, 0d0000000000000000;\n")
+    s = str_concat(s, ptx_emit_tier_norm_max(0, "%fd7"))
+    s = str_concat(s, ptx_emit_tier_norm_max(4, "%fd8"))
+    s = str_concat(s, ptx_emit_tier_norm_max(8, "%fd9"))
+    s = str_concat(s, "    setp.eq.u64 %p1, %ru2, 0;\n    @%p1 bra L_fwd_d;\n    bra L_fwd_b;\n")
+    s = str_concat(s, ptx_emit_fwd_variant(true, "d"))
+    s = str_concat(s, ptx_emit_fwd_variant(false, "b"))
+    s = str_concat(s, "L_fwd_save:\n    add.f64 %fd0, %fd0, %fd10;\n    add.f64 %fd1, %fd1, %fd11;\n    add.f64 %fd2, %fd2, %fd12;\n")
+    s = str_concat(s, ptx_emit_store_state_epilogue())
+    s = str_concat(s, "    st.global.u64 [%ru4+256], %ru6;\n    st.global.s64 [%ru4+264], %sd15;\n")
+    s = str_concat(s, "    st.global.f64 [%ru4+272], %fd0;\n    st.global.f64 [%ru4+280], %fd1;\n    st.global.f64 [%ru4+288], %fd2;\n")
+    s = str_concat(s, "    st.global.s64 [%ru4+296], %sd16;\n")
+    s = str_concat(s, ptx_emit_base_leak_and_ckpt())
+    s = str_concat(s, "L_done:\n    ret;\n}\n\n")
+
+    // Reverse kernel
+    s = pcat4(s,
+        ".visible .entry pathion32d_cms_rev(\n",
+        "    .param .u64 p_states,\n    .param .u64 p_ckpts,\n",
+        "    .param .u64 p_t_start,\n    .param .u64 p_n_steps,\n    .param .u64 p_ckpt_idx\n) {\n"
+    )
+    s = str_concat(s, "    .reg .pred %p<10>;\n    .reg .b32 %r<8>;\n    .reg .u64 %ru<20>;\n    .reg .s64 %sd<32>;\n    .reg .f64 %fd<4>;\n")
+    s = str_concat(s, ptx_emit_load_state_prologue())
+    s = str_concat(s, "    ld.param.u64 %ru9, [p_t_start];\n    ld.param.u64 %ru10, [p_n_steps];\n")
+    s = str_concat(s, "    cvt.s64.u64 %sd13, %ru9;\n    cvt.s64.u64 %sd14, %ru10;\n    sub.s64 %sd14, %sd13, %sd14;\n    sub.s64 %sd13, %sd13, 1;\n")
+    s = str_concat(s, "    setp.eq.u64 %p1, %ru2, 0;\n    @%p1 bra L_rev_d;\n    bra L_rev_b;\n")
+    s = str_concat(s, ptx_emit_rev_variant(true, "d"))
+    s = str_concat(s, ptx_emit_rev_variant(false, "b"))
+    s = str_concat(s, "L_rev_save:\n")
+    s = str_concat(s, ptx_emit_store_state_epilogue())
+    s = str_concat(s, "    st.global.u64 [%ru4+256], %ru6;\n    st.global.s64 [%ru4+264], %sd15;\n")
+    str_concat(s, "L_done:\n    ret;\n}\n")
+}
+
+// ============================================================================
+// HOST-SIDE STATE PACKING, HASHING, HURST FIT & HARNESS
+// ============================================================================
+
+fn variant_label(v: i64) -> string {
+    if v == 0 { "D_pathion32d_chiral_cms" } else { "B_pathion32d_achiral_ctrl" }
+}
+
+fn tier_label(ti: i64) -> string {
+    if ti == 0 { "T1_fast_p1" } else if ti == 1 { "T2_med_p8" } else { "T3_slow_p64" }
+}
+
+fn pack_initial_state_32d(
+    buf: i64,
+    tid: i64,
+    h_init: &[i64; 32],
+    rng_in: i64,
+) with Mut, Panic, Div {
+    let base = tid * 72
+    var k: i64 = 0
+    while k < 32 {
+        write_i64(buf, base + k, (*h_init)[k as usize])
+        k = k + 1
+    }
+    write_i64(buf, base + 32, rng_in)
+    write_i64(buf, base + 33, 0)
+    write_f64(buf, base + 34, 0.0)
+    write_f64(buf, base + 35, 0.0)
+    write_f64(buf, base + 36, 0.0)
+    write_i64(buf, base + 37, 0)
+    write_i64(buf, base + 38, 0)
+    write_i64(buf, base + 39, 0)
+    k = 0
+    while k < 32 {
+        let ii = 1 ^ k
+        let jj = 18 ^ k
+        let s1 = pathion_sigma(1, ii)
+        let s18 = pathion_sigma(18, jj)
+        let sro = s1 * (*h_init)[ii as usize] + s18 * (*h_init)[jj as usize]
+        write_i64(buf, base + 40 + k, sro)
+        k = k + 1
+    }
+}
+
+fn hash_states_range(buf: i64, stride: i64, start_tid: i64, count_tid: i64) -> i64 with Mut {
+    var h: i64 = 0 - 3750763034362895579
+    var tid = start_tid
+    let end_tid = start_tid + count_tid
+    while tid < end_tid {
+        let base = tid * stride
+        var k: i64 = 0
+        while k < 32 {
+            h = fnv1a_step(h, read_i64(buf, base + k))
+            k = k + 1
+        }
+        tid = tid + 1
+    }
+    h
+}
+
+fn compute_ols_hurst(
+    log_t: &[f64; 6],
+    log_y: &[f64; 6],
+    start_idx: i64,
+    end_idx: i64,
+) -> (f64, f64) with Mut, Div {
+    let n = end_idx - start_idx
+    var mx: f64 = 0.0
+    var my: f64 = 0.0
+    var i = start_idx
+    while i < end_idx {
+        mx = mx + (*log_t)[i as usize]
+        my = my + (*log_y)[i as usize]
+        i = i + 1
+    }
+    mx = mx / (n as f64)
+    my = my / (n as f64)
+    var sxx: f64 = 0.0
+    var sxy: f64 = 0.0
+    var syy: f64 = 0.0
+    i = start_idx
+    while i < end_idx {
+        let dx = (*log_t)[i as usize] - mx
+        let dy = (*log_y)[i as usize] - my
+        sxx = sxx + dx * dx
+        sxy = sxy + dx * dy
+        syy = syy + dy * dy
+        i = i + 1
+    }
+    let h = sxy / sxx
+    let r2 = if syy > 1.0e-18 { (sxy * sxy) / (sxx * syy) } else { 1.0 }
+    (h, r2)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let ptx = build_pathion32d_cms_ptx()
+    var cpu_only = false
+    var calibrate = false
+    var ai: i64 = 0
+    while ai < arg_count() {
+        let a = get_arg(ai)
+        if str_eq(a, "--dump-ptx") {
+            print(ptx)
+            return 0
+        }
+        if str_eq(a, "--cpu-only") { cpu_only = true }
+        if str_eq(a, "--calibrate") { calibrate = true }
+        ai = ai + 1
+    }
+
+    let arch = if host_arch_is_aarch64() { "aarch64" } else { "x86_64" }
+    print("HOST_ARCH="); println(arch)
+    print("MODE="); println(if calibrate { "CALIBRATE_10M" } else { "FULL_100M" })
+
+    // 1. Algebraic 32D Pathion zero-divisor annihilation + associator edges + E349/E350 invariants
+    let alg_rc = verify_pathion_algebra_and_invariants()
+    if alg_rc != 0 {
+        print("FAIL: Pathion 32D algebra/E349/E350 check rc="); print_int(alg_rc); println("")
+        return 1
+    }
+    println("PATHION_32D_ALGEBRA_OK=1")
+    println("E349_DET_VARIANT_D=38937600")
+    println("E350_3TIER_DISJOINT_ELLIPTIC_OK=1")
+
+    let cpu_chk = check_cpu_256_reversible_and_leak()
+    if cpu_chk != 0 {
+        print("FAIL: 256-step CPU reversible/leak check rc="); print_int(cpu_chk); println("")
+        return 2
+    }
+    println("CPU_256_REVERSIBLE_LEAK0_OK=1")
+
+    let nr_clk = clock_gettime_nr()
+    let ts_ptr = heap_alloc(16)
+    if ts_ptr == 0 { return 3 }
+
+    // 2. CPU spot-parity reference at T = 10^6 steps (streams 0..3 for D and B)
+    let cpu_spot_streams: i64 = 4
+    let cpu_spot_steps: i64 = 1000000
+    let cpu_spot_buf = heap_alloc(2 * cpu_spot_streams * 32 * 8)
+    if cpu_spot_buf == 0 { return 4 }
+
+    let t_cpu0 = monotonic_ns(ts_ptr, nr_clk)
+    let cpu_spot_hash = run_cpu_spot_ref(cpu_spot_steps, cpu_spot_streams, cpu_spot_buf)
+    let t_cpu1 = monotonic_ns(ts_ptr, nr_clk)
+    print("CPU_SPOT_1M_REF streams_per_variant="); print_int(cpu_spot_streams)
+    print(" steps="); print_int(cpu_spot_steps)
+    print(" arch="); print(arch)
+    print(" wall_ms="); print_f64(((t_cpu1 - t_cpu0) as f64) / 1000000.0)
+    print(" hash=0x"); print_hex64(cpu_spot_hash)
+    println("")
+
+    if cpu_only {
+        heap_free(cpu_spot_buf)
+        heap_free(ts_ptr)
+        println("CPU_ONLY_MODE_PASS")
+        return 0
+    }
+
+    // 3. Initialize live CUDA driver (__sounio_gpu_init)
+    let gpu_active = __sounio_gpu_init()
+    print("GPU_ACTIVE="); print_int(gpu_active); println("")
+    if gpu_active != 1 {
+        println("FAIL: GPU driver not active")
+        return 5
+    }
+
+    let state_words: i64 = 64 * 72
+    let ckpt_words: i64 = 6 * 64 * 8
+    let host_states = heap_alloc(state_words * 8)
+    let host_init = heap_alloc(64 * 32 * 8)
+    let host_ckpts = heap_alloc(ckpt_words * 8)
+    let d_states = __sounio_gpu_alloc(state_words * 8)
+    let d_ckpts = __sounio_gpu_alloc(ckpt_words * 8)
+    if host_states == 0 || host_init == 0 || host_ckpts == 0 || d_states == 0 || d_ckpts == 0 {
+        println("FAIL: GPU/host buffer allocation failed")
+        return 6
+    }
+    print("VRAM_ALLOC_BYTES="); print_int((state_words + ckpt_words) * 8); println("")
+
+    var v: i64 = 0
+    while v < 2 {
+        var s: i64 = 0
+        while s < 32 {
+            var h0: [i64; 32] = [0; 32]
+            let rng_in = init_stream_state_32d(s, &!h0)
+            let tid = v * 32 + s
+            pack_initial_state_32d(host_states, tid, &h0, rng_in)
+            var k: i64 = 0
+            while k < 32 {
+                write_i64(host_init, tid * 32 + k, h0[k as usize])
+                k = k + 1
+            }
+            s = s + 1
+        }
+        v = v + 1
+    }
+    if __sounio_gpu_htod_f64(d_states, host_states, state_words) != 0 {
+        println("FAIL: HtoD initial states failed")
+        return 7
+    }
+
+    // 4. Forward pass: 10^3 (0), 10^4 (1), 10^5 (2), 10^6 (3), 10^7 (4), then 9 x 10^7 -> 10^8 (5)
+    var dec_starts: [i64; 5] = [0, 1000, 10000, 100000, 1000000]
+    var dec_lens: [i64; 5] = [1000, 9000, 90000, 900000, 9000000]
+    var parity_1m_diff: i64 = 0
+
+    let t_fwd0 = monotonic_ns(ts_ptr, nr_clk)
+    var si: i64 = 0
+    while si < 4 {
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx, "pathion32d_cms_fwd",
+            2, 32,
+            d_states, d_ckpts, dec_starts[si as usize], dec_lens[si as usize], si
+        )
+        if rc != 1 {
+            print("FAIL: fwd launch rc="); print_int(rc); println("")
+            return 8
+        }
+        si = si + 1
+    }
+
+    // Spot parity check at T = 10^6 against CPU reference (streams 0..3, D & B -> 256 words)
+    if __sounio_gpu_dtoh_f64(d_states, host_states, state_words) != 0 { return 9 }
+    v = 0
+    while v < 2 {
+        var s: i64 = 0
+        while s < cpu_spot_streams {
+            let tid = v * 32 + s
+            let cslot = (v * cpu_spot_streams + s) * 32
+            var k: i64 = 0
+            while k < 32 {
+                if read_i64(host_states, tid * 72 + k) != read_i64(cpu_spot_buf, cslot + k) {
+                    parity_1m_diff = parity_1m_diff + 1
+                }
+                k = k + 1
+            }
+            s = s + 1
+        }
+        v = v + 1
+    }
+    print("PARITY_1M_DIFF_WORDS="); print_int(parity_1m_diff); println("")
+    if parity_1m_diff != 0 {
+        println("FAIL: 10^6 GPU vs CPU spot parity mismatch")
+        return 10
+    }
+
+    // 10^6 -> 10^7 (ckpt 4)
+    let rc4 = __sounio_gpu_launch_ptx_1d(
+        ptx, "pathion32d_cms_fwd",
+        2, 32,
+        d_states, d_ckpts, dec_starts[4], dec_lens[4], 4
+    )
+    if rc4 != 1 {
+        print("FAIL: fwd 10M launch rc="); print_int(rc4); println("")
+        return 11
+    }
+    let t_fwd_10m = monotonic_ns(ts_ptr, nr_clk)
+    print("GPU_FWD_10M_WALL_MS="); print_f64(((t_fwd_10m - t_fwd0) as f64) / 1000000.0); println("")
+
+    var total_steps: i64 = 10000000
+    var n_ckpts: i64 = 5
+    var rev_chunks: i64 = 1
+
+    if !calibrate {
+        // 9 x 10^7 steps (10^7 -> 10^8, ckpt 5 at 10^8)
+        var chunk_idx: i64 = 1
+        while chunk_idx < 10 {
+            let t_start = chunk_idx * 10000000
+            let ckpt_id = if chunk_idx == 9 { 5 } else { 0 - 1 }
+            let tc0 = monotonic_ns(ts_ptr, nr_clk)
+            let rc = __sounio_gpu_launch_ptx_1d(
+                ptx, "pathion32d_cms_fwd",
+                2, 32,
+                d_states, d_ckpts, t_start, 10000000, ckpt_id
+            )
+            if rc != 1 {
+                print("FAIL: fwd 10M chunk rc="); print_int(rc); println("")
+                return 12
+            }
+            let tc1 = monotonic_ns(ts_ptr, nr_clk)
+            if chunk_idx == 1 {
+                print("GPU_FWD_SINGLE_10M_CHUNK_MS="); print_f64(((tc1 - tc0) as f64) / 1000000.0); println("")
+            }
+            print("FWD_PROGRESS steps="); print_int((chunk_idx + 1) * 10000000)
+            print(" elapsed_ms="); print_f64(((tc1 - t_fwd0) as f64) / 1000000.0); println("")
+            chunk_idx = chunk_idx + 1
+        }
+        total_steps = 100000000
+        n_ckpts = 6
+        rev_chunks = 10
+    }
+    let t_fwd1 = monotonic_ns(ts_ptr, nr_clk)
+
+    if __sounio_gpu_dtoh_f64(d_states, host_states, state_words) != 0 { return 13 }
+    let fwd_hash_all = hash_states_range(host_states, 72, 0, 64)
+    let fwd_hash_d = hash_states_range(host_states, 72, 0, 32)
+    let fwd_hash_b = hash_states_range(host_states, 72, 32, 32)
+    if __sounio_gpu_dtoh_f64(d_ckpts, host_ckpts, ckpt_words) != 0 { return 14 }
+
+    // 5. Reverse pass: total_steps -> 0 in chunks of 10^7 steps
+    let t_rev0 = monotonic_ns(ts_ptr, nr_clk)
+    var rchunk: i64 = 0
+    while rchunk < rev_chunks {
+        let t_hi = total_steps - rchunk * 10000000
+        let tr0 = monotonic_ns(ts_ptr, nr_clk)
+        let rc = __sounio_gpu_launch_ptx_1d(
+            ptx, "pathion32d_cms_rev",
+            2, 32,
+            d_states, d_ckpts, t_hi, 10000000, 0 - 1
+        )
+        if rc != 1 {
+            print("FAIL: rev chunk rc="); print_int(rc); println("")
+            return 15
+        }
+        let tr1 = monotonic_ns(ts_ptr, nr_clk)
+        if rchunk == 0 {
+            print("GPU_REV_SINGLE_10M_CHUNK_MS="); print_f64(((tr1 - tr0) as f64) / 1000000.0); println("")
+        }
+        print("REV_PROGRESS remaining_steps="); print_int(total_steps - (rchunk + 1) * 10000000)
+        print(" elapsed_ms="); print_f64(((tr1 - t_rev0) as f64) / 1000000.0); println("")
+        rchunk = rchunk + 1
+    }
+    let t_rev1 = monotonic_ns(ts_ptr, nr_clk)
+
+    if __sounio_gpu_dtoh_f64(d_states, host_states, state_words) != 0 { return 16 }
+    let rev_hash_all = hash_states_range(host_states, 72, 0, 64)
+    let rev_hash_d = hash_states_range(host_states, 72, 0, 32)
+    let rev_hash_b = hash_states_range(host_states, 72, 32, 32)
+
+    var seed_diff_d: i64 = 0
+    var seed_diff_b: i64 = 0
+    var rec_d: i64 = 0
+    var rec_b: i64 = 0
+    var tid: i64 = 0
+    while tid < 64 {
+        var sd_t: i64 = 0
+        var k: i64 = 0
+        while k < 32 {
+            let d = abs_i64(read_i64(host_states, tid * 72 + k) - read_i64(host_init, tid * 32 + k))
+            if d > 0 { sd_t = sd_t + 1 }
+            k = k + 1
+        }
+        if tid < 32 {
+            seed_diff_d = seed_diff_d + sd_t
+            if sd_t == 0 { rec_d = rec_d + 1 }
+        } else {
+            seed_diff_b = seed_diff_b + sd_t
+            if sd_t == 0 { rec_b = rec_b + 1 }
+        }
+        tid = tid + 1
+    }
+
+    let fwd_ms = ((t_fwd1 - t_fwd0) as f64) / 1000000.0
+    let rev_ms = ((t_rev1 - t_rev0) as f64) / 1000000.0
+    let tot_ms = fwd_ms + rev_ms
+    let total_stream_steps = (total_steps as f64) * 64.0
+    let fwd_msteps_s = total_stream_steps / (fwd_ms * 1000.0)
+    let rev_msteps_s = total_stream_steps / (rev_ms * 1000.0)
+    let tot_gwords_s = (total_stream_steps * 2.0 * 32.0) / (tot_ms * 1000000.0)
+
+    print("TOTAL_STEPS_PER_STREAM="); print_int(total_steps); println("")
+    print("GPU_FWD_TOTAL_MS="); print_f64(fwd_ms); println("")
+    print("GPU_REV_TOTAL_MS="); print_f64(rev_ms); println("")
+    print("GPU_FWD_MSTEPS_PER_SEC="); print_f64(fwd_msteps_s); println("")
+    print("GPU_REV_MSTEPS_PER_SEC="); print_f64(rev_msteps_s); println("")
+    print("GPU_TOTAL_G_PATHION_WORDS_PER_SEC="); print_f64(tot_gwords_s); println("")
+    print("FWD_STATE_HASH=0x"); print_hex64(fwd_hash_all); println("")
+    print("FWD_HASH_D=0x"); print_hex64(fwd_hash_d); println("")
+    print("FWD_HASH_B=0x"); print_hex64(fwd_hash_b); println("")
+    print("REV_STATE_HASH=0x"); print_hex64(rev_hash_all); println("")
+    print("REV_HASH_D=0x"); print_hex64(rev_hash_d); println("")
+    print("REV_HASH_B=0x"); print_hex64(rev_hash_b); println("")
+    print("RECOVERED_D="); print_int(rec_d); print("/32 seed_diff_d="); print_int(seed_diff_d); println("")
+    print("RECOVERED_B="); print_int(rec_b); print("/32 seed_diff_b="); print_int(seed_diff_b); println("")
+
+    // 6. Report 3-tier decade checkpoints & OLS Hurst exponents H over [10^5, 10^8]
+    var horizons: [i64; 6] = [1000, 10000, 100000, 1000000, 10000000, 100000000]
+    var global_max_leak: i64 = 0
+    var d_rms_final: f64 = 0.0
+    var b_rms_final: f64 = 0.0
+
+    v = 0
+    while v < 2 {
+        var log_t: [f64; 6] = [0.0; 6]
+        var log_rms_t1: [f64; 6] = [0.0; 6]
+        var log_rms_t2: [f64; 6] = [0.0; 6]
+        var log_rms_t3: [f64; 6] = [0.0; 6]
+        var log_rms_tot: [f64; 6] = [0.0; 6]
+        var log_end_t1: [f64; 6] = [0.0; 6]
+        var log_end_t2: [f64; 6] = [0.0; 6]
+        var log_end_t3: [f64; 6] = [0.0; 6]
+
+        var ci: i64 = 0
+        while ci < n_ckpts {
+            let th = horizons[ci as usize]
+            var rms1: [f64; 32] = [0.0; 32]
+            var rms2: [f64; 32] = [0.0; 32]
+            var rms3: [f64; 32] = [0.0; 32]
+            var rmst: [f64; 32] = [0.0; 32]
+            var end1: [f64; 32] = [0.0; 32]
+            var end2: [f64; 32] = [0.0; 32]
+            var end3: [f64; 32] = [0.0; 32]
+            var max_coord: i64 = 0
+            var max_leak: i64 = 0
+            var s: i64 = 0
+            while s < 32 {
+                let tid_c = v * 32 + s
+                let cbase = (ci * 64 + tid_c) * 8
+                let ssq1 = read_f64(host_ckpts, cbase + 0)
+                let ssq2 = read_f64(host_ckpts, cbase + 1)
+                let ssq3 = read_f64(host_ckpts, cbase + 2)
+                let esq1 = read_f64(host_ckpts, cbase + 3)
+                let esq2 = read_f64(host_ckpts, cbase + 4)
+                let esq3 = read_f64(host_ckpts, cbase + 5)
+                let mc = read_i64(host_ckpts, cbase + 6)
+                let ml = read_i64(host_ckpts, cbase + 7)
+                rms1[s as usize] = sqrt_f64(ssq1 / (th as f64))
+                rms2[s as usize] = sqrt_f64(ssq2 / (th as f64))
+                rms3[s as usize] = sqrt_f64(ssq3 / (th as f64))
+                rmst[s as usize] = sqrt_f64((ssq1 + ssq2 + ssq3) / (th as f64))
+                end1[s as usize] = sqrt_f64(esq1)
+                end2[s as usize] = sqrt_f64(esq2)
+                end3[s as usize] = sqrt_f64(esq3)
+                if mc > max_coord { max_coord = mc }
+                if ml > max_leak { max_leak = ml }
+                s = s + 1
+            }
+            if max_leak > global_max_leak { global_max_leak = max_leak }
+            sort_f64_32(&!rms1); sort_f64_32(&!rms2); sort_f64_32(&!rms3); sort_f64_32(&!rmst)
+            sort_f64_32(&!end1); sort_f64_32(&!end2); sort_f64_32(&!end3)
+            let mr1 = 0.5 * (rms1[15] + rms1[16])
+            let mr2 = 0.5 * (rms2[15] + rms2[16])
+            let mr3 = 0.5 * (rms3[15] + rms3[16])
+            let mrt = 0.5 * (rmst[15] + rmst[16])
+            let me1 = 0.5 * (end1[15] + end1[16])
+            let me2 = 0.5 * (end2[15] + end2[16])
+            let me3 = 0.5 * (end3[15] + end3[16])
+            if ci == n_ckpts - 1 {
+                if v == 0 { d_rms_final = mrt } else { b_rms_final = mrt }
+            }
+            print("CKPT variant="); print(variant_label(v))
+            print(" N="); print_int(th)
+            print(" rms_t1="); print_f64(mr1)
+            print(" rms_t2="); print_f64(mr2)
+            print(" rms_t3="); print_f64(mr3)
+            print(" rms_tot="); print_f64(mrt)
+            print(" end_t1="); print_f64(me1)
+            print(" end_t2="); print_f64(me2)
+            print(" end_t3="); print_f64(me3)
+            print(" max_coord="); print_int(max_coord)
+            print(" max_leak="); print_int(max_leak)
+            println("")
+
+            log_t[ci as usize] = log10_f64(th as f64)
+            log_rms_t1[ci as usize] = log10_f64(mr1)
+            log_rms_t2[ci as usize] = log10_f64(mr2)
+            log_rms_t3[ci as usize] = log10_f64(mr3)
+            log_rms_tot[ci as usize] = log10_f64(mrt)
+            log_end_t1[ci as usize] = log10_f64(me1)
+            log_end_t2[ci as usize] = log10_f64(me2)
+            log_end_t3[ci as usize] = log10_f64(me3)
+            ci = ci + 1
+        }
+
+        let fit_start: i64 = 2 // [10^5, 10^8] (or [10^5, 10^7] in calibrate)
+        let h_r1 = compute_ols_hurst(&log_t, &log_rms_t1, fit_start, n_ckpts)
+        let h_r2 = compute_ols_hurst(&log_t, &log_rms_t2, fit_start, n_ckpts)
+        let h_r3 = compute_ols_hurst(&log_t, &log_rms_t3, fit_start, n_ckpts)
+        let h_rt = compute_ols_hurst(&log_t, &log_rms_tot, fit_start, n_ckpts)
+        let h_e1 = compute_ols_hurst(&log_t, &log_end_t1, fit_start, n_ckpts)
+        let h_e2 = compute_ols_hurst(&log_t, &log_end_t2, fit_start, n_ckpts)
+        let h_e3 = compute_ols_hurst(&log_t, &log_end_t3, fit_start, n_ckpts)
+
+        print("HURST variant="); print(variant_label(v))
+        print(" tier="); print(tier_label(0))
+        print(" H_rms="); print_f64(h_r1.0); print(" r2_rms="); print_f64(h_r1.1)
+        print(" H_end="); print_f64(h_e1.0); print(" r2_end="); print_f64(h_e1.1); println("")
+
+        print("HURST variant="); print(variant_label(v))
+        print(" tier="); print(tier_label(1))
+        print(" H_rms="); print_f64(h_r2.0); print(" r2_rms="); print_f64(h_r2.1)
+        print(" H_end="); print_f64(h_e2.0); print(" r2_end="); print_f64(h_e2.1); println("")
+
+        print("HURST variant="); print(variant_label(v))
+        print(" tier="); print(tier_label(2))
+        print(" H_rms="); print_f64(h_r3.0); print(" r2_rms="); print_f64(h_r3.1)
+        print(" H_end="); print_f64(h_e3.0); print(" r2_end="); print_f64(h_e3.1); println("")
+
+        print("HURST variant="); print(variant_label(v))
+        print(" tier=ALL_12D_TOTAL")
+        print(" H_rms="); print_f64(h_rt.0); print(" r2_rms="); print_f64(h_rt.1); println("")
+        v = v + 1
+    }
+
+    print("FINAL_RMS_RATIO_B_OVER_D="); print_f64(b_rms_final / d_rms_final); println("")
+    print("GLOBAL_MAX_BASE_LEAK="); print_int(global_max_leak); println("")
+
+    let _ = __sounio_gpu_free(d_states)
+    let _ = __sounio_gpu_free(d_ckpts)
+    heap_free(host_states)
+    heap_free(host_init)
+    heap_free(host_ckpts)
+    heap_free(cpu_spot_buf)
+    heap_free(ts_ptr)
+
+    if parity_1m_diff != 0 || seed_diff_d != 0 || seed_diff_b != 0
+        || rec_d != 32 || rec_b != 32 || global_max_leak != 0 {
+        println("FAIL: verification check failed")
+        return 17
+    }
+    println("PURE_SOUNIO_PATHION32D_CMS_100M_PASS")
+    0
+}
