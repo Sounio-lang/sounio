@@ -9557,16 +9557,19 @@ fn checker_check_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, P
     if s.kind == StmtKind::StmtLet {
         let d22_t = checker_check_let_stmt_inplace(c, s)
         d22_note_stmt(c, s)
+        epi40_note_stmt(c, s)
         d22_t
     } else if s.kind == StmtKind::StmtVar {
         let d22_t = checker_check_var_stmt_inplace(c, s)
         d22_note_stmt(c, s)
+        epi40_note_stmt(c, s)
         d22_t
     } else if s.kind == StmtKind::StmtExpr {
         checker_check_expr_stmt_inplace(c, s)
     } else if s.kind == StmtKind::StmtAssign {
         let d22_t = checker_check_assign_stmt_inplace(c, s)
         d22_note_stmt(c, s)
+        epi40_note_stmt(c, s)
         d22_t
     } else {
         checker_check_stmt_bridge(c, s)
@@ -11003,6 +11006,7 @@ var D22_REC_ON: i64 = 0
 fn d22_loc_reset() with Mut {
     D22_LOC_N = 0
     D22_LOC_OVF = 0
+    epi40_loc_reset()
 }
 
 fn d22_loc_get(n: Name) -> i64 with Mut, Panic, Div {
@@ -12657,6 +12661,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
     }
     checker_branch_enter_inplace(c)
     checker_ns_branch_enter_inplace(c)
+    epi40_sel_enter(c, e.left, e.block, e.else_expr)
     CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
     let then_ty = checker_check_opt_block_inplace(c, e.block)
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
@@ -12732,6 +12737,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // the RESULT-value join above's counterpart for BINDINGS -- two
             // different fail-open holes, both closed at this same merge point.
             checker_merge_ns_reassigned_inplace(c)
+            epi40_sel_leave()
             // KL-8: `fn f() -> f128 { if c { 1.0 } else { 2.0 } }` — both arms are
             // float-literal tails; mark so checker_fn_body_return_compatible accepts.
             if checker_if_arms_are_float_literal_tails(e) {
@@ -12753,6 +12759,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
             // then-side ever called checker_ns_branch_enter_inplace) and
             // this call correctly decrements it back to 0 and clears the list.
             checker_merge_ns_reassigned_inplace(c)
+            epi40_sel_leave()
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_if_ctx
             ty_unit()
         }
@@ -12909,11 +12916,13 @@ fn checker_check_while_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     // if/match, deliberately NOT a per-binding fixpoint union (no such pass
     // exists, or is being added, here).
     checker_ns_branch_enter_inplace(c)
+    epi40_stop_enter(c, e.left)
     // Loop body block (via the *mut spine; its type is discarded, exactly as the
     // by-value original discards body_pair.1).
     let lv_saved = checker_loop_value_enter_inplace(c, 0)
     let _body_ty = checker_check_opt_block_inplace(c, e.block)
     let _lv_ty = checker_loop_value_leave_inplace(c, lv_saved)
+    epi40_stop_leave()
     checker_merge_ns_reassigned_inplace(c)
     checker_check_loop_consumption(c, &linear_entry, e.span)
     (*c).loop_depth = (*c).loop_depth - 1
@@ -20290,6 +20299,7 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
             None => {}
         }
         var cf_ret_ty = ty_i64()
+        EPI40_CF_DEPTH = EPI40_CF_DEPTH + 1
         match a_probe {
             Some(px) => {
                 if (*px).kind == ExprKind::ExprClosure {
@@ -20309,10 +20319,616 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
             }
             None => {}
         }
+        EPI40_CF_DEPTH = EPI40_CF_DEPTH - 1
         checker_release_call_arg_borrows_inplace(c, e.args, None)
         return (true, cf_ret_ty)
     }
     (false, ty_error())
+}
+
+// ============================================================
+// ADR-040 EPI40 Native Selective, Anytime, Rung-3, & Numerical Pass (E361..E364, E371..E374)
+// ============================================================
+
+struct Epi40Info {
+    ns: i64,
+    sel_ns: i64,
+    sel_opaque: i64,
+    stop_ns: i64,
+    flags: i64,
+}
+
+var EPI40_LOC_NAME: [Name; 128]
+var EPI40_LOC_NS: [i64; 128]
+var EPI40_LOC_SEL_NS: [i64; 128]
+var EPI40_LOC_SEL_OPAQUE: [i64; 128]
+var EPI40_LOC_STOP_NS: [i64; 128]
+var EPI40_LOC_FLAGS: [i64; 128]
+var EPI40_LOC_N: i64 = 0
+
+var EPI40_SEL_NS_STACK: [i64; 32]
+var EPI40_SEL_OPAQUE_STACK: [i64; 32]
+var EPI40_SEL_DEPTH: i64 = 0
+
+var EPI40_STOP_NS_STACK: [i64; 32]
+var EPI40_STOP_DEPTH: i64 = 0
+var EPI40_FUNC_STOP_NS: i64 = 0
+var EPI40_CF_DEPTH: i64 = 0
+
+fn epi40_zero() -> Epi40Info {
+    Epi40Info { ns: 0, sel_ns: 0, sel_opaque: 0, stop_ns: 0, flags: 0 }
+}
+
+fn epi40_loc_reset() with Mut {
+    EPI40_LOC_N = 0
+    EPI40_SEL_DEPTH = 0
+    EPI40_STOP_DEPTH = 0
+    EPI40_FUNC_STOP_NS = 0
+}
+
+fn epi40_cur_sel_ns() -> i64 with Mut, Panic, Div {
+    if EPI40_SEL_DEPTH <= 0 { return 0 }
+    EPI40_SEL_NS_STACK[(EPI40_SEL_DEPTH - 1) as usize]
+}
+
+fn epi40_cur_sel_opaque() -> i64 with Mut, Panic, Div {
+    if EPI40_SEL_DEPTH <= 0 { return 0 }
+    EPI40_SEL_OPAQUE_STACK[(EPI40_SEL_DEPTH - 1) as usize]
+}
+
+fn epi40_cur_stop_ns(c: *mut Checker) -> i64 with Mut, Panic, Div {
+    if EPI40_STOP_DEPTH <= 0 { return EPI40_FUNC_STOP_NS }
+    ns_union((*c).ns_table, EPI40_FUNC_STOP_NS, EPI40_STOP_NS_STACK[(EPI40_STOP_DEPTH - 1) as usize])
+}
+
+fn epi40_loc_find(n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = EPI40_LOC_N - 1
+    while i >= 0 {
+        if name_eq(EPI40_LOC_NAME[i as usize], n) { return i }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
+    let idx = epi40_loc_find(n)
+    if idx >= 0 {
+        EPI40_LOC_NS[idx as usize] = info.ns
+        EPI40_LOC_SEL_NS[idx as usize] = info.sel_ns
+        EPI40_LOC_SEL_OPAQUE[idx as usize] = info.sel_opaque
+        EPI40_LOC_STOP_NS[idx as usize] = info.stop_ns
+        EPI40_LOC_FLAGS[idx as usize] = info.flags
+        return
+    }
+    if EPI40_LOC_N >= 128 { return }
+    let k = EPI40_LOC_N
+    EPI40_LOC_NAME[k as usize] = n
+    EPI40_LOC_NS[k as usize] = info.ns
+    EPI40_LOC_SEL_NS[k as usize] = info.sel_ns
+    EPI40_LOC_SEL_OPAQUE[k as usize] = info.sel_opaque
+    EPI40_LOC_STOP_NS[k as usize] = info.stop_ns
+    EPI40_LOC_FLAGS[k as usize] = info.flags
+    EPI40_LOC_N = k + 1
+}
+
+fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    ns_union((*c).ns_table, a, b)
+}
+
+fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
+    Epi40Info {
+        ns: epi40_ns_join(c, a.ns, b.ns),
+        sel_ns: epi40_ns_join(c, a.sel_ns, b.sel_ns),
+        sel_opaque: a.sel_opaque | b.sel_opaque,
+        stop_ns: epi40_ns_join(c, a.stop_ns, b.stop_ns),
+        flags: (a.flags | b.flags) & 39,
+    }
+}
+
+fn epi40_eval_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> Epi40Info with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => epi40_eval(c, *x, depth),
+        None => epi40_zero(),
+    }
+}
+
+fn epi40_eval_block_tail(c: *mut Checker, opt_blk: Option<Box<Block> >, depth: i64) -> Epi40Info with Mut, Panic, Div, Alloc {
+    var acc = epi40_zero()
+    match opt_blk {
+        Some(blk) => {
+            var cur = (*blk).stmts
+            while true {
+                match cur {
+                    None => break,
+                    Some(node) => {
+                        let st = (*node).head
+                        if st.kind == StmtKind::StmtExpr {
+                            acc = epi40_join(c, acc, epi40_eval_opt(c, st.expr, depth + 1))
+                        }
+                        cur = (*node).tail
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    acc
+}
+
+fn epi40_cond_is_nonlinear_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => epi40_cond_is_nonlinear(c, *x, depth),
+        None => 0,
+    }
+}
+
+fn epi40_cond_is_nonlinear(c: *mut Checker, e: Expr, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if depth > 24 { return 0 }
+    let k = e.kind
+    if k == ExprKind::ExprBinary {
+        if e.bin_op == BinaryOp::OpMul || e.bin_op == BinaryOp::OpDiv || e.bin_op == BinaryOp::OpRem {
+            let li = epi40_eval_opt(c, e.left, depth + 1)
+            let ri = epi40_eval_opt(c, e.right, depth + 1)
+            if li.ns != 0 && ri.ns != 0 { return 1 }
+        }
+        if epi40_cond_is_nonlinear_opt(c, e.left, depth + 1) != 0 { return 1 }
+        if epi40_cond_is_nonlinear_opt(c, e.right, depth + 1) != 0 { return 1 }
+        return 0
+    }
+    if k == ExprKind::ExprUnary || k == ExprKind::ExprCast || k == ExprKind::ExprFieldAccess {
+        return epi40_cond_is_nonlinear_opt(c, e.left, depth + 1)
+    }
+    if k == ExprKind::ExprCall {
+        var cname = empty_name()
+        var named = false
+        match e.left {
+            Some(callee) => {
+                if (*callee).kind == ExprKind::ExprIdent || (*callee).kind == ExprKind::ExprPath {
+                    cname = rev_callee_leaf_name(&(*callee))
+                    named = cname.len > 0
+                }
+            }
+            None => {}
+        }
+        if named {
+            if name_eq_lit(cname, "fusion_observation")
+                || name_eq_lit(cname, "drop_uncertainty")
+                || name_eq_lit(cname, "with_method") {
+                return 0
+            }
+        }
+        var al = e.args
+        while true {
+            match al {
+                None => break,
+                Some(node) => {
+                    let ai = epi40_eval(c, (*node).head, depth + 1)
+                    if ai.ns != 0 { return 1 }
+                    al = (*node).tail
+                }
+            }
+        }
+        return 0
+    }
+    0
+}
+
+fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic, Div, Alloc {
+    if depth > 24 { return epi40_zero() }
+    let k = e.kind
+    if k == ExprKind::ExprIdent {
+        var info = epi40_zero()
+        let ty = type_env_lookup(&(*c).env, e.name)
+        if is_epistemic_type(ty) {
+            var nsid = ty.noise_set_id
+            if nsid > 0 && NS_BODY_PARAM_ACTIVE && ns_is_known_singleton_in((*c).ns_table, nsid, NS_BODY_PARAM_SET) {
+                nsid = ns_unknown()
+            }
+            info.ns = nsid
+        }
+        let li = epi40_loc_find(e.name)
+        if li >= 0 {
+            info.ns = epi40_ns_join(c, info.ns, EPI40_LOC_NS[li as usize])
+            info.sel_ns = epi40_ns_join(c, info.sel_ns, EPI40_LOC_SEL_NS[li as usize])
+            info.sel_opaque = info.sel_opaque | EPI40_LOC_SEL_OPAQUE[li as usize]
+            info.stop_ns = epi40_ns_join(c, info.stop_ns, EPI40_LOC_STOP_NS[li as usize])
+            info.flags = info.flags | EPI40_LOC_FLAGS[li as usize]
+        }
+        return info
+    }
+    if k == ExprKind::ExprFieldAccess || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+        return epi40_eval_opt(c, e.left, depth + 1)
+    }
+    if k == ExprKind::ExprBinary {
+        return epi40_join(c, epi40_eval_opt(c, e.left, depth + 1), epi40_eval_opt(c, e.right, depth + 1))
+    }
+    if k == ExprKind::ExprIf {
+        let cond_i = epi40_eval_opt(c, e.left, depth + 1)
+        let cond_nl = epi40_cond_is_nonlinear_opt(c, e.left, 0)
+        var then_i = epi40_eval_block_tail(c, e.block, depth + 1)
+        var else_i = epi40_eval_opt(c, e.else_expr, depth + 1)
+        if then_i.ns != 0 && (then_i.flags & 8) == 0 && cond_i.ns != 0 && !ns_disjoint((*c).ns_table, then_i.ns, cond_i.ns) {
+            then_i.sel_ns = epi40_ns_join(c, then_i.sel_ns, cond_i.ns)
+            then_i.sel_opaque = then_i.sel_opaque | cond_nl
+        }
+        if else_i.ns != 0 && (else_i.flags & 8) == 0 && cond_i.ns != 0 && !ns_disjoint((*c).ns_table, else_i.ns, cond_i.ns) {
+            else_i.sel_ns = epi40_ns_join(c, else_i.sel_ns, cond_i.ns)
+            else_i.sel_opaque = else_i.sel_opaque | cond_nl
+        }
+        return epi40_join(c, then_i, else_i)
+    }
+    if k == ExprKind::ExprBlock {
+        return epi40_eval_block_tail(c, e.block, depth + 1)
+    }
+    if k == ExprKind::ExprCall {
+        var cname = empty_name()
+        var named = false
+        match e.left {
+            Some(callee) => {
+                if (*callee).kind == ExprKind::ExprIdent || (*callee).kind == ExprKind::ExprPath {
+                    cname = rev_callee_leaf_name(&(*callee))
+                    named = cname.len > 0
+                }
+            }
+            None => {}
+        }
+        let a0_opt = expr_list_head(e.args)
+        let r1 = expr_list_tail(e.args)
+        let a1_opt = expr_list_head(r1)
+        if named {
+            if name_eq_lit(cname, "correlated_from_source") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                match a1_opt {
+                    Some(sid_ex) => {
+                        if (*sid_ex).kind == ExprKind::ExprIntLit && (*sid_ex).int_val >= 0 {
+                            let slot = 255 - ((*sid_ex).int_val % 64)
+                            let sns = ns_singleton((*c).ns_table, slot)
+                            i0.ns = epi40_ns_join(c, i0.ns, sns)
+                        } else {
+                            i0.ns = ns_unknown()
+                        }
+                    }
+                    None => {}
+                }
+                return i0
+            }
+            if name_eq_lit(cname, "correlated_independent") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                let slot = 128 + (e.span.start % 64)
+                let sns = ns_singleton((*c).ns_table, slot)
+                i0.ns = epi40_ns_join(c, i0.ns, sns)
+                return i0
+            }
+            if name_eq_lit(cname, "fusion_observation") {
+                return epi40_eval_opt(c, a1_opt, depth + 1)
+            }
+            if name_eq_lit(cname, "numerical_source") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                i0.flags = i0.flags | 1
+                return i0
+            }
+            if name_eq_lit(cname, "observe_confounded") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
+                joined.flags = joined.flags | 2
+                return joined
+            }
+            if name_eq_lit(cname, "selective_fuse_polyhedral") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
+                joined.sel_ns = 0
+                joined.sel_opaque = 0
+                joined.flags = joined.flags | 8
+                return joined
+            }
+            if name_eq_lit(cname, "contrast_orthogonal") || name_eq_lit(cname, "drop_selection") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                i0.sel_ns = 0
+                i0.sel_opaque = 0
+                i0.flags = i0.flags | 8
+                return i0
+            }
+            if name_eq_lit(cname, "anytime_ville_cs") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                i0.stop_ns = 0
+                i0.flags = i0.flags | 16
+                return i0
+            }
+            if name_eq_lit(cname, "fuse_seq") {
+                let ia = epi40_eval_opt(c, a0_opt, depth + 1)
+                let ib = epi40_eval_opt(c, a1_opt, depth + 1)
+                var joined = epi40_join(c, ia, ib)
+                var nonlam: i64 = 0
+                if (ia.flags & 4) != 0 || (ib.flags & 4) != 0 {
+                    nonlam = 4
+                } else if ia.ns != 0 && ib.ns != 0 && !ns_disjoint((*c).ns_table, ia.ns, ib.ns) {
+                    if ((ia.flags | ib.flags) & 32) != 0 {
+                        nonlam = 4
+                    }
+                }
+                joined.flags = joined.flags | 32 | nonlam
+                return joined
+            }
+            if name_eq_lit(cname, "fuse_joint")
+                || name_eq_lit(cname, "fuse_joint2")
+                || name_eq_lit(cname, "fuse_joint3")
+                || name_eq_lit(cname, "fuse_joint4") {
+                var acc = epi40_zero()
+                var al = e.args
+                while true {
+                    match al {
+                        None => break,
+                        Some(node) => {
+                            acc = epi40_join(c, acc, epi40_eval(c, (*node).head, depth + 1))
+                            al = (*node).tail
+                        }
+                    }
+                }
+                acc.flags = acc.flags & (0 - 1 - 36)
+                return acc
+            }
+        }
+        var acc = epi40_zero()
+        var al = e.args
+        while true {
+            match al {
+                None => break,
+                Some(node) => {
+                    acc = epi40_join(c, acc, epi40_eval(c, (*node).head, depth + 1))
+                    al = (*node).tail
+                }
+            }
+        }
+        return acc
+    }
+    epi40_zero()
+}
+
+fn epi40_expr_has_break(e: Expr, depth: i64) -> bool with Mut, Panic, Div {
+    if depth > 24 { return false }
+    if e.kind == ExprKind::ExprBreak { return true }
+    if e.kind == ExprKind::ExprBlock { return epi40_opt_block_has_break(e.block, depth + 1) }
+    if e.kind == ExprKind::ExprIf {
+        if epi40_opt_block_has_break(e.block, depth + 1) { return true }
+        match e.else_expr {
+            Some(ee) => { return epi40_expr_has_break(*ee, depth + 1) }
+            None => {}
+        }
+    }
+    false
+}
+
+fn epi40_opt_block_has_break(opt_blk: Option<Box<Block> >, depth: i64) -> bool with Mut, Panic, Div {
+    if depth > 24 { return false }
+    match opt_blk {
+        Some(blk) => {
+            var cur = (*blk).stmts
+            while true {
+                match cur {
+                    None => break,
+                    Some(node) => {
+                        let st = (*node).head
+                        if st.kind == StmtKind::StmtExpr {
+                            match st.expr {
+                                Some(ex) => { if epi40_expr_has_break(*ex, depth + 1) { return true } }
+                                None => {}
+                            }
+                        }
+                        cur = (*node).tail
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    false
+}
+
+fn epi40_sel_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >, then_blk: Option<Box<Block> >, else_opt: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
+    let ci = epi40_eval_opt(c, cond_opt, 0)
+    let cnl = epi40_cond_is_nonlinear_opt(c, cond_opt, 0)
+    let prev_ns = epi40_cur_sel_ns()
+    let prev_op = epi40_cur_sel_opaque()
+    if EPI40_SEL_DEPTH < 32 {
+        EPI40_SEL_NS_STACK[EPI40_SEL_DEPTH as usize] = epi40_ns_join(c, prev_ns, ci.ns)
+        EPI40_SEL_OPAQUE_STACK[EPI40_SEL_DEPTH as usize] = prev_op | cnl
+        EPI40_SEL_DEPTH = EPI40_SEL_DEPTH + 1
+    }
+    if (*c).loop_depth > 0 && ci.ns != 0 {
+        var has_brk = epi40_opt_block_has_break(then_blk, 0)
+        if !has_brk {
+            match else_opt {
+                Some(ee) => { has_brk = epi40_expr_has_break(*ee, 0) }
+                None => {}
+            }
+        }
+        if has_brk {
+            EPI40_FUNC_STOP_NS = epi40_ns_join(c, EPI40_FUNC_STOP_NS, ci.ns)
+        }
+    }
+}
+
+fn epi40_sel_leave() with Mut {
+    if EPI40_SEL_DEPTH > 0 {
+        EPI40_SEL_DEPTH = EPI40_SEL_DEPTH - 1
+    }
+}
+
+fn epi40_stop_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
+    let ci = epi40_eval_opt(c, cond_opt, 0)
+    let prev = if EPI40_STOP_DEPTH > 0 { EPI40_STOP_NS_STACK[(EPI40_STOP_DEPTH - 1) as usize] } else { 0 }
+    if EPI40_STOP_DEPTH < 32 {
+        EPI40_STOP_NS_STACK[EPI40_STOP_DEPTH as usize] = epi40_ns_join(c, prev, ci.ns)
+        EPI40_STOP_DEPTH = EPI40_STOP_DEPTH + 1
+    }
+    if ci.ns != 0 {
+        EPI40_FUNC_STOP_NS = epi40_ns_join(c, EPI40_FUNC_STOP_NS, ci.ns)
+    }
+}
+
+fn epi40_stop_leave() with Mut {
+    if EPI40_STOP_DEPTH > 0 {
+        EPI40_STOP_DEPTH = EPI40_STOP_DEPTH - 1
+    }
+}
+
+fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
+    var target_name = s.name
+    var has_target = (s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar)
+    if s.kind == StmtKind::StmtAssign {
+        match s.target {
+            Some(t) => {
+                if (*t).kind == ExprKind::ExprIdent {
+                    target_name = (*t).name
+                    has_target = true
+                }
+            }
+            None => {}
+        }
+    }
+    if !has_target { return }
+    var info = epi40_eval_opt(c, s.expr, 0)
+    if info.ns != 0 && (info.flags & 8) == 0 {
+        info.sel_ns = epi40_ns_join(c, info.sel_ns, epi40_cur_sel_ns())
+        info.sel_opaque = info.sel_opaque | epi40_cur_sel_opaque()
+    }
+    if info.ns != 0 && (info.flags & 16) == 0 {
+        let stop_cur = if EPI40_STOP_DEPTH > 0 { EPI40_STOP_NS_STACK[(EPI40_STOP_DEPTH - 1) as usize] } else { 0 }
+        info.stop_ns = epi40_ns_join(c, info.stop_ns, stop_cur)
+    }
+    if s.kind == StmtKind::StmtAssign {
+        let prev_i = epi40_loc_find(target_name)
+        if prev_i >= 0 {
+            let prev = Epi40Info {
+                ns: EPI40_LOC_NS[prev_i as usize],
+                sel_ns: EPI40_LOC_SEL_NS[prev_i as usize],
+                sel_opaque: EPI40_LOC_SEL_OPAQUE[prev_i as usize],
+                stop_ns: EPI40_LOC_STOP_NS[prev_i as usize],
+                flags: EPI40_LOC_FLAGS[prev_i as usize],
+            }
+            info = epi40_join(c, prev, info)
+            if (epi40_eval_opt(c, s.expr, 0).flags & 8) != 0 {
+                info.flags = info.flags | 8
+            }
+            if (epi40_eval_opt(c, s.expr, 0).flags & 16) != 0 {
+                info.flags = info.flags | 16
+            }
+        }
+    }
+    epi40_loc_set(target_name, info)
+}
+
+fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic, Div, Alloc, IO {
+    var cname = empty_name()
+    var named = false
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent || (*callee).kind == ExprKind::ExprPath {
+                cname = rev_callee_leaf_name(&(*callee))
+                named = cname.len > 0
+            }
+        }
+        None => {}
+    }
+    if !named { return }
+    let a0 = expr_list_head(e.args)
+    let r1 = expr_list_tail(e.args)
+    let a1 = expr_list_head(r1)
+    let r2 = expr_list_tail(r1)
+    let a2 = expr_list_head(r2)
+
+    // E361: post-selection unconditioned fusion over a source consulted by branch selection
+    if name_eq_lit(cname, "fuse_seq")
+        || name_eq_lit(cname, "fuse_joint")
+        || name_eq_lit(cname, "fuse_joint2")
+        || name_eq_lit(cname, "fuse_joint3")
+        || name_eq_lit(cname, "fuse_joint4") {
+        let active_sel = epi40_cur_sel_ns()
+        var al = e.args
+        while true {
+            match al {
+                None => break,
+                Some(node) => {
+                    let ai = epi40_eval(c, (*node).head, 0)
+                    let eff_sel = epi40_ns_join(c, active_sel, ai.sel_ns)
+                    if ai.ns != 0 && (ai.flags & 8) == 0 && eff_sel != 0 && !ns_disjoint((*c).ns_table, ai.ns, eff_sel) {
+                        checker_report_error_at_inplace(c, e.span, 361, 0, 0, 0)
+                        return
+                    }
+                    al = (*node).tail
+                }
+            }
+        }
+        return
+    }
+
+    // E362: drop_selection cannot sever shared calibrator or batch source overlap
+    if name_eq_lit(cname, "drop_selection") {
+        let ti = epi40_eval_opt(c, a0, 0)
+        let si = epi40_eval_opt(c, a1, 0)
+        if ti.ns != 0 && si.ns != 0 && !ns_disjoint((*c).ns_table, ti.ns, si.ns) {
+            checker_report_error_at_inplace(c, e.span, 362, 0, 0, 0)
+        }
+        return
+    }
+
+    // E363: nonlinear or opaque selection predicate cannot discharge polyhedral conditioning
+    if name_eq_lit(cname, "selective_fuse_polyhedral") {
+        let xi = epi40_eval_opt(c, a0, 0)
+        let yi = epi40_eval_opt(c, a1, 0)
+        if (epi40_cur_sel_opaque() | xi.sel_opaque | yi.sel_opaque) != 0 {
+            checker_report_error_at_inplace(c, e.span, 363, 0, 0, 0)
+        }
+        return
+    }
+
+    // E364: sequential scalar fusion reduction omits global BLUE weights outside column space
+    if name_eq_lit(cname, "certify_blue_sufficient") {
+        let si = epi40_eval_opt(c, a0, 0)
+        if (si.flags & 4) != 0 {
+            checker_report_error_at_inplace(c, e.span, 364, 0, 0, 0)
+        }
+        return
+    }
+
+    // E371: fixed-horizon epistemic confidence crosses adaptive stopping boundary
+    if name_eq_lit(cname, "fixed_horizon_ci") {
+        let ei = epi40_eval_opt(c, a0, 0)
+        let eff_stop = epi40_ns_join(c, epi40_cur_stop_ns(c), ei.stop_ns)
+        if ei.ns != 0 && (ei.flags & 16) == 0 && eff_stop != 0 && !ns_disjoint((*c).ns_table, ei.ns, eff_stop) {
+            checker_report_error_at_inplace(c, e.span, 371, 0, 0, 0)
+        }
+        return
+    }
+
+    // E372: confounded observational estimate used as causal intervention outside counterfactual
+    if name_eq_lit(cname, "intervene_do") {
+        let pi = epi40_eval_opt(c, a0, 0)
+        if (pi.flags & 2) != 0 && EPI40_CF_DEPTH == 0 {
+            checker_report_error_at_inplace(c, e.span, 372, 0, 0, 0)
+        }
+        return
+    }
+
+    // E373: non-modular structural abduction shares confounder with intervened policy
+    if name_eq_lit(cname, "abduct_intervene") {
+        let pi = epi40_eval_opt(c, a1, 0)
+        let mi = epi40_eval_opt(c, a2, 0)
+        if pi.ns != 0 && mi.ns != 0 && !ns_disjoint((*c).ns_table, pi.ns, mi.ns) {
+            checker_report_error_at_inplace(c, e.span, 373, 0, 0, 0)
+        }
+        return
+    }
+
+    // E374: trajectory fusion strips correlated numerical discretization epistemic source
+    if name_eq_lit(cname, "fuse_trajectory_iid") {
+        let ai = epi40_eval_opt(c, a0, 0)
+        let bi = epi40_eval_opt(c, a1, 0)
+        if ((ai.flags | bi.flags) & 1) != 0 {
+            checker_report_error_at_inplace(c, e.span, 374, 0, 0, 0)
+        }
+        return
+    }
 }
 
 fn checker_check_call_bridge_forms_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
@@ -21341,9 +21957,13 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
         return shadow_forms.1
     }
     if direct_sig_id >= 0 {
-        return checker_check_call_direct_sig_inplace(c, e, direct_sig_id)
+        let epi40_rty = checker_check_call_direct_sig_inplace(c, e, direct_sig_id)
+        epi40_check_call_post_args_inplace(c, e)
+        return epi40_rty
     }
-    return checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, saved_call_enum_ctx)
+    let epi40_irty = checker_check_call_indirect_with_ctx_inplace(c, e, callee_is_local_fn, saved_call_enum_ctx)
+    epi40_check_call_post_args_inplace(c, e)
+    return epi40_irty
 }
 
 
@@ -28617,8 +29237,74 @@ fn print_error_note_rev(code: i64) with IO, Mut, Panic, Div {
     }
 }
 
+fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
+    if code == 361 { print("post-selection unconditioned fusion over a source consulted by branch selection") }
+    else if code == 362 { print("drop_selection cannot sever shared calibrator or batch source overlap") }
+    else if code == 363 { print("nonlinear or opaque selection predicate cannot discharge polyhedral conditioning") }
+    else if code == 364 { print("sequential scalar fusion reduction omits global BLUE weights outside column space") }
+    else if code == 371 { print("fixed-horizon epistemic confidence crosses adaptive stopping boundary") }
+    else if code == 372 { print("confounded observational estimate used as causal intervention outside counterfactual") }
+    else if code == 373 { print("non-modular structural abduction shares confounder with intervened policy") }
+    else if code == 374 { print("trajectory fusion strips correlated numerical discretization epistemic source") }
+}
+
+fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
+    if code == 361 {
+        print("   |\n   = help: condition the fusion via `selective_fuse_polyhedral`, certify `contrast_orthogonal`, or re-measure on an independent assay\n")
+    }
+    else if code == 362 {
+        print("   |\n   = help: ensure `target` and `screened_by` share zero aleatory/batch sources in `ns_table`\n")
+    }
+    else if code == 363 {
+        print("   |\n   = help: rewrite the cohort screening guard as a linear affine inequality before calling `selective_fuse_polyhedral`\n")
+    }
+    else if code == 364 {
+        print("   |\n   = help: replace nested binary `fuse_seq` over correlated observations with multivariate `fuse_joint*`\n")
+    }
+    else if code == 371 {
+        print("   |\n   = help: lift the adaptively stopped estimator with `anytime_ville_cs` instead of `fixed_horizon_ci`\n")
+    }
+    else if code == 372 {
+        print("   |\n   = help: perform individual Rung-3 abduction via `abduct_intervene` or execute inside `counterfactual { ... }`\n")
+    }
+    else if code == 373 {
+        print("   |\n   = help: sever shared exogenous confounders between intervened policy and downstream mechanism before `abduct_intervene`\n")
+    }
+    else if code == 374 {
+        print("   |\n   = help: use `fuse_trajectory_numerical` to preserve the +1-correlated solver discretization covariance floor\n")
+    }
+}
+
+fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
+    if code == 361 {
+        print("   = note: conditioning on a reading biases E[eps | x > cut]; naive fusion under-covers under selective inference (Lee-Taylor 2016)\n")
+    }
+    else if code == 362 {
+        print("   = note: discarding rejected units does not induce independence when screened and surviving assays share a batch or calibrator\n")
+    }
+    else if code == 363 {
+        print("   = note: exact truncated-normal selective pivots require polyhedral events a^T y <= b\n")
+    }
+    else if code == 364 {
+        print("   = note: sequential binary GLS excludes negative-weight BLUE vectors (e.g. (2/3, -1/3, 2/3)) from column span(B)\n")
+    }
+    else if code == 371 {
+        print("   = note: optional stopping at tau inflates fixed-horizon Type-I error; Ville mixture supermartingales remain anytime-valid\n")
+    }
+    else if code == 372 {
+        print("   = note: observational conditioning P(Y | X = x) differs from causal P(Y | do(X = x)) when U confounds X and Y\n")
+    }
+    else if code == 373 {
+        print("   = note: Pearl Rung-3 modularity requires the policy intervention edge to be independent of downstream structural noise\n")
+    }
+    else if code == 374 {
+        print("   = note: numerical discretization error shifts all trajectory points coherently with rank-1 correlation +1 (sigma_h^2 1 1^T)\n")
+    }
+}
+
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
+    if (code >= 361 && code <= 364) || (code >= 371 && code <= 374) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -28901,6 +29587,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
+    if (code >= 361 && code <= 364) || (code >= 371 && code <= 374) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -29307,6 +29994,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
+    if (code >= 361 && code <= 364) || (code >= 371 && code <= 374) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

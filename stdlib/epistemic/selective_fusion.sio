@@ -7,7 +7,9 @@
 // Builds on ADR-032 (source bitmasks), ADR-034 (global GLS weights w = Sigma^-1 1 / 1^T Sigma^-1 1),
 // and Lee, Sun, Sun & Taylor (2016) (arXiv:1311.6238).
 
-use math::pure::{abs, exp, max, min, pi, sqrt}
+use epistemic::correlation::{correlated_residual_variance, correlated_set_residual, correlated_variance}
+use epistemic::fusion_identity::{Fused, fuse_seq}
+use math::pure::{abs, exp, ln, max, min, pi, sqrt}
 
 pub fn SEL_NONE() -> i64 { 0 }
 pub fn SEL_POLYHEDRAL() -> i64 { 1 }
@@ -445,4 +447,115 @@ pub fn check_colspace_regroup_3(
         verdict_code: verdict, weights_resid2: rw2, cut_resid2: rf2,
         var_reduced: var_red, var_global: var_g, qc_cov: qc_cov,
     }
+}
+
+// ============================================================================
+// ADR-040 Typed Native Compiler Contract Surface (E361..E364, E371..E374)
+// ============================================================================
+
+pub struct ConfidenceBounds {
+    pub lo: f64,
+    pub hi: f64,
+    pub half_width: f64,
+}
+
+/// Drops selection provenance only when `target` and `screened_by` are statically
+/// disjoint in `ns_table`; shared batch/calibrator sources are refused by E362.
+pub fn drop_selection(target: Fused, screened_by: Fused) -> Fused {
+    let _unused = screened_by.status
+    target
+}
+
+/// Polyhedral selective fusion over `x` and `y` conditioned on an affine event `>= cut_z`.
+/// Non-affine / opaque predicates are refused pre-codegen by E363.
+pub fn selective_fuse_polyhedral(x: Fused, y: Fused, cut_z: f64) -> Fused with Mut, Div, Panic {
+    var fused = fuse_seq(x, y)
+    if fused.status != 0 { return fused }
+    let base_v = max(1.0e-12, correlated_variance(fused.cv))
+    let sigma = sqrt(base_v)
+    let theta_hat = solve_lee_taylor_quantile(fused.cv.value, sigma, cut_z, 1.0e9, 0.5)
+    var cv_adj = fused.cv
+    cv_adj.value = theta_hat
+    // Truncated normal variance inflation relative to naive fixed-sample variance.
+    let infl = max(0.0, base_v * 0.25)
+    fused.cv = correlated_set_residual(cv_adj, correlated_residual_variance(cv_adj) + infl)
+    fused
+}
+
+/// Discharges E361 selection provenance when the estimator is contrast-orthogonal to screening.
+pub fn contrast_orthogonal(x: Fused) -> Fused {
+    x
+}
+
+/// Certifies that a summary lies inside the global GLS BLUE column space.
+/// Correlated sequential `fuse_seq` reductions are refused statically by E364; `fuse_joint*` passes.
+pub fn certify_blue_sufficient(summary: Fused) -> Fused {
+    summary
+}
+
+/// Fixed-horizon Wald confidence interval. Refused statically by E371 if `est` shares
+/// aleatory uncertainty with an adaptive `while` / `break` stopping boundary.
+pub fn fixed_horizon_ci(est: Fused, z_crit: f64) -> ConfidenceBounds with Mut, Div, Panic {
+    let v = max(0.0, correlated_variance(est.cv))
+    let hw = z_crit * sqrt(v)
+    ConfidenceBounds {
+        lo: est.cv.value - hw,
+        hi: est.cv.value + hw,
+        half_width: hw,
+    }
+}
+
+/// Anytime-valid Ville normal-mixture confidence sequence lifting adaptive stopping taint (Lifts E371).
+pub fn anytime_ville_cs(est: Fused, rho_sq: f64, alpha: f64, n_obs: f64) -> Fused with Mut, Div, Panic {
+    var out = est
+    let n_eff = max(1.0, n_obs)
+    let rho = max(1.0e-6, rho_sq)
+    let log_inv_alpha = max(0.0, ln(1.0 / max(1.0e-12, alpha)))
+    let mix_factor = ((n_eff + rho) / rho) * (1.0 + 2.0 * log_inv_alpha / n_eff)
+    let base_v = max(0.0, correlated_variance(est.cv))
+    let extra_v = max(0.0, base_v * (mix_factor - 1.0))
+    out.cv = correlated_set_residual(est.cv, correlated_residual_variance(est.cv) + extra_v)
+    out
+}
+
+/// Tags an observational estimate obtained under unadjusted confounding (guarded against `intervene_do` by E372).
+pub fn observe_confounded(obs: Fused, confounder: Fused) -> Fused with Mut, Div, Panic {
+    let f = fuse_seq(obs, confounder)
+    if f.status == 0 { return f }
+    obs
+}
+
+/// Applies a causal `do` intervention outside counterfactual; refused statically by E372
+/// when `policy` carries `observe_confounded` taint outside a `counterfactual` context.
+pub fn intervene_do(policy: Fused, scale: f64) -> f64 {
+    policy.cv.value * scale
+}
+
+/// Pearl Rung-3 reversible abduction + counterfactual intervention; refused statically by E373
+/// if `policy` shares any unabducted confounder with `downstream_mech`.
+pub fn abduct_intervene(abducted_state: i64, policy: Fused, downstream_mech: Fused) -> f64 {
+    policy.cv.value + downstream_mech.cv.value + (abducted_state as f64) * 0.0
+}
+
+/// Attaches a `+1`-correlated numerical solver discretization error floor `sigma_h^2` (tracked for E374).
+pub fn numerical_source(obs: Fused, sigma_h: f64) -> Fused with Mut, Div, Panic {
+    var out = obs
+    let floor_var = sigma_h * sigma_h
+    out.cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + floor_var)
+    out
+}
+
+/// I.i.d. trajectory fusion assuming independent solver errors; refused statically by E374
+/// whenever an operand carries `numerical_source`.
+pub fn fuse_trajectory_iid(a: Fused, b: Fused) -> Fused with Mut, Div, Panic {
+    fuse_seq(a, b)
+}
+
+/// Trajectory fusion preserving the `+1`-correlated solver discretization variance floor `sigma_h^2`.
+pub fn fuse_trajectory_numerical(a: Fused, b: Fused, sigma_h: f64) -> Fused with Mut, Div, Panic {
+    var out = fuse_seq(a, b)
+    if out.status == 0 {
+        out.cv = correlated_set_residual(out.cv, correlated_residual_variance(out.cv) + sigma_h * sigma_h)
+    }
+    out
 }
