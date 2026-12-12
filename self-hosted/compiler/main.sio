@@ -3216,6 +3216,7 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
         return false
     }
 
+    let _launch_kernels = gpu_launch_plan_prepare(opts.input_file)
     let output_file: string = opts.output_file
     let bridge_exit = compiler_build_native_target(opts.input_file, output_file, opts.optimize, opts.target, explicit_target, false)
     if bridge_exit != 0 {
@@ -30027,6 +30028,9 @@ fn compiler_mark_hlir_kernels_from_items(module: HlirModule, items: Option<Box<I
                 match item.fn_def {
                     Some(fd) => {
                         if (*fd).is_kernel {
+                            if ast_rev_is_fn((*fd).name) || ast_rev_is_synthesized((*fd).name) {
+                                gpu_param_plan_mark_reversible((*fd).name)
+                            }
                             out = compiler_mark_hlir_kernel_name(out, (*fd).name)
                         }
                     }
@@ -30127,6 +30131,7 @@ fn gpu_launch_role_to_i64(role: GpuParamRole) -> i64 {
     match role {
         GpuParamRole::GpuRoleExtent => gpu_launch_role_extent(),
         GpuParamRole::GpuRoleScalarF64 => gpu_launch_role_scalar_f64(),
+        GpuParamRole::GpuRoleScalarI64 => gpu_launch_role_scalar_i64(),
         GpuParamRole::GpuRoleSliceIn => gpu_launch_role_slice_in(),
         GpuParamRole::GpuRoleSliceOut => gpu_launch_role_slice_out(),
         GpuParamRole::GpuRoleNone => gpu_launch_role_none(),
@@ -30186,7 +30191,7 @@ fn ast_items_has_kernel(items: Option<Box<ItemList>>) -> bool {
 
 // Keep only `kernel fn` items so HLIR lowering for launch planning never
 // traverses host `main()` loops/arrays and avoids deep by-value stack growth.
-fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Alloc {
+fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
     match items {
         Some(list) => {
             let tail_filtered = ast_filter_kernel_items((*list).tail)
@@ -30195,6 +30200,9 @@ fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>
                 match item.fn_def {
                     Some(fn_def) => {
                         if (*fn_def).is_kernel {
+                            if ast_rev_is_fn((*fn_def).name) || ast_rev_is_synthesized((*fn_def).name) {
+                                gpu_param_plan_mark_reversible((*fn_def).name)
+                            }
                             return Some(Box::new(ItemList { head: item, tail: tail_filtered }))
                         }
                     }

@@ -1752,10 +1752,23 @@ impl Parser {
             }
         }
 
+        // Handle optional 'reversible' / 'kernel' modifiers
+        var is_reversible = false
+        if parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "reversible")
+            && (parser_peek_ahead(p, 1) == TokenKind::Fn || parser_peek_ahead(p, 1) == TokenKind::Kernel) {
+            is_reversible = true
+            p = p.advance()
+        }
+
         // Handle optional 'kernel' modifier for GPU kernel functions
         var is_kernel = false
         if parser_peek(p) == TokenKind::Kernel {
             is_kernel = true
+            p = p.advance()
+        }
+        if !is_reversible && parser_peek(p) == TokenKind::Ident && name_eq_lit(p.current_name(), "reversible")
+            && parser_peek_ahead(p, 1) == TokenKind::Fn {
+            is_reversible = true
             p = p.advance()
         }
 
@@ -1813,6 +1826,7 @@ impl Parser {
         } else if is_claim_decl {
             parse_claim_item(p, visibility)
         } else if item_kind == TokenKind::Fn {
+            PARSER_NEXT_FN_REVERSIBLE = is_reversible
             p.parse_fn_item(visibility, is_kernel, is_async)
         } else if item_kind == TokenKind::Struct {
             p.parse_struct_item(is_linear, is_affine, visibility)
@@ -2191,6 +2205,8 @@ impl Parser {
     // ============================================================
 
     fn parse_fn_item(self, visibility: Visibility, is_kernel: bool, is_async: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
+        let is_reversible = PARSER_NEXT_FN_REVERSIBLE
+        PARSER_NEXT_FN_REVERSIBLE = false
         let pfi_k = self.peek()
         if pfi_k != TokenKind::Fn {
             // Recovery: consume one token so callers never stall.
@@ -2263,7 +2279,10 @@ impl Parser {
             effects_opt = Some(Box::new(pair3.1))
         }
         // Body
+        let saved_in_rev = PARSER_IN_REVERSIBLE_FN
+        PARSER_IN_REVERSIBLE_FN = is_reversible
         let pair4 = p.parse_block()
+        PARSER_IN_REVERSIBLE_FN = saved_in_rev
         p = pair4.0
         var body = pair4.1
         if parser_peek(p) == TokenKind::With {
@@ -2278,6 +2297,9 @@ impl Parser {
         }
 
         let span = p.span_from(start)
+        if is_reversible {
+            ast_rev_mark_fn(name, span)
+        }
         // Wave10: register pure zero-arg const bodies for global element-list calls.
         // The record carries whether another module may call this fn by its bare
         // name: a private fn may not (ast_gvi_scope). Methods are not recorded.

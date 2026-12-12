@@ -15136,6 +15136,7 @@ fn lower_compound_assign_binop(op: AssignOp) -> (bool, BinaryOp) {
         AssignOp::AssignMul => (true, BinaryOp::OpMul),
         AssignOp::AssignDiv => (true, BinaryOp::OpDiv),
         AssignOp::AssignRem => (true, BinaryOp::OpRem),
+        AssignOp::AssignBitXor => (true, BinaryOp::OpBitXor),
         _ => (false, BinaryOp::OpAdd),
     }
 }
@@ -18833,6 +18834,160 @@ struct VarBinSnaps {
     hL: i64,
     sR: [i64; 64],
     hR: i64,
+}
+
+var LOWER_REV_CTR: i64 = 0
+
+fn rev_lower_unique_name(prefix: string, ctr: i64) -> Name with Mut, Panic, Div {
+    var out = make_name(prefix)
+    var digits: [i8; 24] = [0; 24]
+    var v = ctr
+    var cnt: i64 = 0
+    if v <= 0 {
+        digits[0] = 48 as i8
+        cnt = 1
+    } else {
+        while v > 0 {
+            digits[cnt as usize] = (48 + (v % 10)) as i8
+            v = v / 10
+            cnt = cnt + 1
+        }
+    }
+    var i: i64 = 0
+    while i < cnt && out.len < 383 {
+        out.buf[out.len as usize] = digits[(cnt - 1 - i) as usize]
+        out.len = out.len + 1
+        i = i + 1
+    }
+    out
+}
+
+fn rev_lower_mk_expr(kind: ExprKind, span: Span) -> Expr {
+    Expr {
+        kind: kind,
+        span: span,
+        int_val: 0,
+        float_val: 0.0,
+        f128_lit_lo: 0,
+        f128_lit_hi: 0,
+        f128_lit_exact: false,
+        name: empty_name(),
+        path: empty_path(),
+        bin_op: BinaryOp::OpAdd,
+        un_op: UnaryOp::OpNeg,
+        left: None,
+        right: None,
+        block: None,
+        else_expr: None,
+        args: None,
+        arms: None,
+        fields: None,
+        cast_type: None,
+        handler_block: None,
+        handler_clauses: None,
+        op_name: empty_name(),
+        closure_params: None,
+        closure_return: None,
+        closure_effects: None,
+        closure_body: None,
+        type_args: None,
+    }
+}
+
+fn rev_lower_callee_leaf_name(callee: &Expr) -> Name with Mut, Panic, Div {
+    if (*callee).kind == ExprKind::ExprIdent { return (*callee).name }
+    if (*callee).kind == ExprKind::ExprPath {
+        var cur = (*callee).path.segments
+        var last = Name { buf: cur.head_buf, len: cur.head_len }
+        while true {
+            match cur.tail {
+                Some(n) => { cur = *n; last = Name { buf: cur.head_buf, len: cur.head_len } }
+                None => break,
+            }
+        }
+        return last
+    }
+    empty_name()
+}
+
+fn rev_lower_unwrap_ref(e: Expr) -> Expr with Mut {
+    if e.kind == ExprKind::ExprUnary && (e.un_op == UnaryOp::OpRef || e.un_op == UnaryOp::OpRefMut) {
+        match e.left {
+            Some(inner) => return *inner,
+            None => {}
+        }
+    }
+    e
+}
+
+fn rev_lower_mk_step_call(step_name: Name, state_e: Expr, arr_e: Expr, idx_name: Name, use_time_arg: bool, span: Span) -> Stmt with Mut, Panic, Div, Alloc {
+    var idx_e = rev_lower_mk_expr(ExprKind::ExprIdent, span)
+    idx_e.name = idx_name
+    var elem_e = rev_lower_mk_expr(ExprKind::ExprIndex, span)
+    elem_e.left = Some(Box::new(arr_e))
+    elem_e.right = Some(Box::new(idx_e))
+
+    var args_tail: Option<Box<ExprList>> = None
+    if use_time_arg {
+        var t_e = rev_lower_mk_expr(ExprKind::ExprIdent, span)
+        t_e.name = idx_name
+        args_tail = Some(Box::new(ExprList { label: empty_name(), head: t_e, tail: None }))
+    }
+    let arg_u = Some(Box::new(ExprList { label: empty_name(), head: elem_e, tail: args_tail }))
+    let arg_all = Some(Box::new(ExprList { label: empty_name(), head: state_e, tail: arg_u }))
+
+    var callee = rev_lower_mk_expr(ExprKind::ExprIdent, span)
+    callee.name = step_name
+    var call = rev_lower_mk_expr(ExprKind::ExprCall, span)
+    call.left = Some(Box::new(callee))
+    call.args = arg_all
+
+    Stmt {
+        kind: StmtKind::StmtExpr,
+        span: span,
+        name: empty_name(),
+        ty: None,
+        expr: Some(Box::new(call)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
+}
+
+fn rev_lower_mk_while_step(t_name: Name, bound_name: Name, dir_down: bool, body_stmt: Stmt, span: Span) -> Stmt with Mut, Panic, Div, Alloc {
+    var t_e = rev_lower_mk_expr(ExprKind::ExprIdent, span)
+    t_e.name = t_name
+    var b_e = rev_lower_mk_expr(ExprKind::ExprIdent, span)
+    b_e.name = bound_name
+    var cond_e = rev_lower_mk_expr(ExprKind::ExprBinary, span)
+    cond_e.bin_op = if dir_down { BinaryOp::OpGe } else { BinaryOp::OpLt }
+    cond_e.left = Some(Box::new(t_e))
+    cond_e.right = Some(Box::new(b_e))
+
+    var one_e = rev_lower_mk_expr(ExprKind::ExprIntLit, span)
+    one_e.int_val = 1
+    var step_assign = Stmt {
+        kind: StmtKind::StmtAssign,
+        span: span,
+        name: empty_name(),
+        ty: None,
+        expr: Some(Box::new(one_e)),
+        target: Some(Box::new(t_e)),
+        assign_op: if dir_down { AssignOp::AssignSub } else { AssignOp::AssignAdd },
+    }
+    let l2 = Some(Box::new(StmtList { head: step_assign, tail: None }))
+    let l1 = Some(Box::new(StmtList { head: body_stmt, tail: l2 }))
+    var while_e = rev_lower_mk_expr(ExprKind::ExprWhile, span)
+    while_e.left = Some(Box::new(cond_e))
+    while_e.block = Some(Box::new(Block { stmts: l1, span: span }))
+    Stmt {
+        kind: StmtKind::StmtExpr,
+        span: span,
+        name: empty_name(),
+        ty: None,
+        expr: Some(Box::new(while_e)),
+        target: None,
+        assign_op: AssignOp::AssignEq,
+    }
 }
 
 impl Lowerer {
@@ -47848,6 +48003,16 @@ impl Lowerer {
             lo_tid = lo_tid.emit(ir_load_imm(dst_tid, 0))
             return (lo_tid, dst_tid)
         }
+        if name_eq_lit(callee_name, "gpu_block_id_x") {
+            let pair_bid = self.fresh_reg()
+            var lo_bid = pair_bid.0.emit(ir_load_imm(pair_bid.1, 0))
+            return (lo_bid, pair_bid.1)
+        }
+        if name_eq_lit(callee_name, "gpu_block_dim_x") {
+            let pair_bdim = self.fresh_reg()
+            var lo_bdim = pair_bdim.0.emit(ir_load_imm(pair_bdim.1, 1))
+            return (lo_bdim, pair_bdim.1)
+        }
         // First-order GUM through the call: an epistemic function (or a
         // clone, transitively) calls a registered helper through its tangent
         // clone, so the variance of the result can be taken by the chain rule.
@@ -49390,6 +49555,15 @@ impl Lowerer {
             || ir_name_eq_lit(callee_short, "f128_to_hi") {
             return lo.lower_f128_intrinsic_call_ref(e)
         }
+        if ir_name_eq_lit(callee_short, "swap") {
+            return lo.lower_rev_swap_call_ref(e)
+        }
+        if ir_name_eq_lit(callee_short, "seal_irrevocable") || ir_name_eq_lit(callee_short, "rollback_revivable") {
+            return lo.emit_unit()
+        }
+        if ir_name_eq_lit(callee_short, "__sounio_counterfactual") || ir_name_eq_lit(callee_short, "counterfactual") {
+            return lo.lower_rev_counterfactual_call_ref(e)
+        }
         // KL-20: `E::V(a, ..)` on a payload-carrying enum builds its tagged cell.
         match e.left {
             Some(callee_pe) => {
@@ -49440,6 +49614,202 @@ impl Lowerer {
         lo.lower_call_expr_generic_ref(e)
     }
 
+    fn lower_rev_swap_call_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let sp = e.span
+        var arg0_opt: Option<Box<Expr>> = None
+        var arg1_opt: Option<Box<Expr>> = None
+        match e.args {
+            Some(l0) => {
+                arg0_opt = Some(Box::new((*l0).head))
+                match (*l0).tail {
+                    Some(l1) => { arg1_opt = Some(Box::new((*l1).head)) }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        let place_a = match arg0_opt {
+            Some(ax) => rev_lower_unwrap_ref(*ax),
+            None => return self.emit_unit(),
+        }
+        let place_b = match arg1_opt {
+            Some(bx) => rev_lower_unwrap_ref(*bx),
+            None => return self.emit_unit(),
+        }
+        let is_float_a = self.expr_result_is_float_ref(&place_a)
+        let is_float_b = self.expr_result_is_float_ref(&place_b)
+        let pa = self.lower_expr_ref(&place_a)
+        var lo = pa.0
+        let reg_a = pa.1
+        let pb = lo.lower_expr_ref(&place_b)
+        lo = pb.0
+        let reg_b = pb.1
+
+        let ctr = LOWER_REV_CTR
+        LOWER_REV_CTR = ctr + 1
+        let name_a = rev_lower_unique_name("__rev_swp_a_", ctr)
+        let name_b = rev_lower_unique_name("__rev_swp_b_", ctr)
+        lo = lo.bind_local(name_a, reg_a, false)
+        lo = lo.bind_local_scalar_kind(name_a, if is_float_a { 2 } else { 1 })
+        lo = lo.bind_local(name_b, reg_b, false)
+        lo = lo.bind_local_scalar_kind(name_b, if is_float_b { 2 } else { 1 })
+
+        var id_a = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+        id_a.name = name_a
+        var id_b = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+        id_b.name = name_b
+        let asg_a = Stmt {
+            kind: StmtKind::StmtAssign,
+            span: sp,
+            name: empty_name(),
+            ty: None,
+            expr: Some(Box::new(id_b)),
+            target: Some(Box::new(place_a)),
+            assign_op: AssignOp::AssignEq,
+        }
+        let asg_b = Stmt {
+            kind: StmtKind::StmtAssign,
+            span: sp,
+            name: empty_name(),
+            ty: None,
+            expr: Some(Box::new(id_a)),
+            target: Some(Box::new(place_b)),
+            assign_op: AssignOp::AssignEq,
+        }
+        let r1 = lo.lower_assign_stmt_ref(&asg_a)
+        lo = r1.0
+        let r2 = lo.lower_assign_stmt_ref(&asg_b)
+        (r2.0, 0)
+    }
+
+    fn lower_rev_counterfactual_call_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        let sp = e.span
+        var args: [Expr; 7] = [rev_lower_mk_expr(ExprKind::ExprIntLit, sp); 7]
+        var argc: i64 = 0
+        var cur = e.args
+        while argc < 7 {
+            match cur {
+                Some(node) => {
+                    args[argc as usize] = (*node).head
+                    argc = argc + 1
+                    cur = (*node).tail
+                }
+                None => break,
+            }
+        }
+        if argc != 6 && argc != 7 {
+            return self.emit_unit()
+        }
+        let state_e = args[0]
+        let step_e = args[1]
+        let obs_raw = args[2]
+        let intv_raw = args[3]
+        var from_e = rev_lower_mk_expr(ExprKind::ExprIntLit, sp)
+        var horiz_e = args[4]
+        var probe_e = args[5]
+        if argc == 7 {
+            from_e = args[4]
+            horiz_e = args[5]
+            probe_e = args[6]
+        }
+
+        let step_name = rev_lower_callee_leaf_name(&step_e)
+        let inv_step_name = ast_rev_inv_name(step_name)
+        let step_fn_id = lowerer_lookup_fn_id_by_name_ref(&self, step_name)
+        var use_time_arg = true
+        if step_fn_id >= 0 && step_fn_id < self.module.fn_count {
+            let pc = ir_fn_get(&(*self.module), step_fn_id as usize).param_count
+            if pc <= 2 { use_time_arg = false }
+        }
+
+        let ctr = LOWER_REV_CTR
+        LOWER_REV_CTR = ctr + 1
+        let from_name = rev_lower_unique_name("__cf_from_", ctr)
+        let horiz_name = rev_lower_unique_name("__cf_T_", ctr)
+        let t_name = rev_lower_unique_name("__cf_t_", ctr)
+        let res_name = rev_lower_unique_name("__cf_res_", ctr)
+
+        var lo = self
+        let obs_unw = rev_lower_unwrap_ref(obs_raw)
+        var obs_e = obs_unw
+        if obs_unw.kind != ExprKind::ExprIdent {
+            let obs_name = rev_lower_unique_name("__cf_obs_", ctr)
+            let s_obs = Stmt { kind: StmtKind::StmtLet, span: sp, name: obs_name, ty: None, expr: Some(Box::new(obs_raw)), target: None, assign_op: AssignOp::AssignEq }
+            lo = lo.lower_stmt_ref(&s_obs).0
+            obs_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+            obs_e.name = obs_name
+        }
+        let intv_unw = rev_lower_unwrap_ref(intv_raw)
+        var intv_e = intv_unw
+        if intv_unw.kind != ExprKind::ExprIdent {
+            let intv_name = rev_lower_unique_name("__cf_intv_", ctr)
+            let s_intv = Stmt { kind: StmtKind::StmtLet, span: sp, name: intv_name, ty: None, expr: Some(Box::new(intv_raw)), target: None, assign_op: AssignOp::AssignEq }
+            lo = lo.lower_stmt_ref(&s_intv).0
+            intv_e = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+            intv_e.name = intv_name
+        }
+
+        let s_from = Stmt { kind: StmtKind::StmtLet, span: sp, name: from_name, ty: None, expr: Some(Box::new(from_e)), target: None, assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_from).0
+        let s_horiz = Stmt { kind: StmtKind::StmtLet, span: sp, name: horiz_name, ty: None, expr: Some(Box::new(horiz_e)), target: None, assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_horiz).0
+
+        // Init loop index `var __cf_t = __cf_T - 1`
+        var horiz_id = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+        horiz_id.name = horiz_name
+        var one_e = rev_lower_mk_expr(ExprKind::ExprIntLit, sp)
+        one_e.int_val = 1
+        var init_t_e = rev_lower_mk_expr(ExprKind::ExprBinary, sp)
+        init_t_e.bin_op = BinaryOp::OpSub
+        init_t_e.left = Some(Box::new(horiz_id))
+        init_t_e.right = Some(Box::new(one_e))
+        let s_t_init = Stmt { kind: StmtKind::StmtVar, span: sp, name: t_name, ty: None, expr: Some(Box::new(init_t_e)), target: None, assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_t_init).0
+
+        // Phase 1: Abduction Invert[T -> k]
+        let inv_obs_call = rev_lower_mk_step_call(inv_step_name, state_e, obs_e, t_name, use_time_arg, sp)
+        let w_abduct = rev_lower_mk_while_step(t_name, from_name, true, inv_obs_call, sp)
+        lo = lo.lower_stmt_ref(&w_abduct).0
+
+        // Phase 2: Action Forward'[k -> T]
+        var from_id = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+        from_id.name = from_name
+        var t_id = rev_lower_mk_expr(ExprKind::ExprIdent, sp)
+        t_id.name = t_name
+        let s_t_reset1 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_t_reset1).0
+        let fwd_intv_call = rev_lower_mk_step_call(step_name, state_e, intv_e, t_name, use_time_arg, sp)
+        let w_action = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_intv_call, sp)
+        lo = lo.lower_stmt_ref(&w_action).0
+
+        // Phase 3: Probe
+        var probe_call = rev_lower_mk_expr(ExprKind::ExprCall, sp)
+        probe_call.left = Some(Box::new(probe_e))
+        probe_call.args = Some(Box::new(ExprList { label: empty_name(), head: state_e, tail: None }))
+        let s_probe = Stmt { kind: StmtKind::StmtLet, span: sp, name: res_name, ty: None, expr: Some(Box::new(probe_call)), target: None, assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_probe).0
+        let res_reg = lo.lookup_local(res_name)
+        let res_is_float = lo.lookup_local_scalar_kind(res_name) == 2
+
+        // Phase 4: Uncompute intervention [T -> k] and replay observed [k -> T]
+        let s_t_reset2 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(init_t_e)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_t_reset2).0
+        let inv_intv_call = rev_lower_mk_step_call(inv_step_name, state_e, intv_e, t_name, use_time_arg, sp)
+        let w_uncomp = rev_lower_mk_while_step(t_name, from_name, true, inv_intv_call, sp)
+        lo = lo.lower_stmt_ref(&w_uncomp).0
+
+        let s_t_reset3 = Stmt { kind: StmtKind::StmtAssign, span: sp, name: empty_name(), ty: None, expr: Some(Box::new(from_id)), target: Some(Box::new(t_id)), assign_op: AssignOp::AssignEq }
+        lo = lo.lower_stmt_ref(&s_t_reset3).0
+        let fwd_obs_call = rev_lower_mk_step_call(step_name, state_e, obs_e, t_name, use_time_arg, sp)
+        let w_replay = rev_lower_mk_while_step(t_name, horiz_name, false, fwd_obs_call, sp)
+        lo = lo.lower_stmt_ref(&w_replay).0
+
+        if res_is_float {
+            lo = lo.emit(ir_mark_float_reg(res_reg))
+        }
+        (lo, res_reg)
+    }
+
     // `gpu.thread_id.x` is the field spelling of `gpu_thread_id_x()`.
     //
     // The checker understands the chain (checker_expr_gpu_axis_base_kind walks
@@ -49452,28 +49822,31 @@ impl Lowerer {
     // Only the x axis is mapped, matching the call form: the lane loop (#1512)
     // is one-dimensional, so y and z have no counter to read and keep their
     // previous behaviour rather than silently aliasing x.
-    fn expr_is_gpu_thread_id_x_ref(self, e: &Expr) -> bool with Mut, Panic, Div {
-        if (*e).kind != ExprKind::ExprFieldAccess {
-            return false
-        }
-        if !ir_name_eq_lit((*e).name, "x") {
-            return false
+    fn expr_gpu_axis_x_kind(self, e: &Expr) -> i64 with Mut, Panic, Div {
+        if (*e).kind != ExprKind::ExprFieldAccess || !ir_name_eq_lit((*e).name, "x") {
+            return 0
         }
         match (*e).left {
             Some(mid) => {
                 if (*mid).kind != ExprKind::ExprFieldAccess {
-                    return false
+                    return 0
                 }
-                if !ir_name_eq_lit((*mid).name, "thread_id") {
-                    return false
-                }
-                match (*mid).left {
+                let is_gpu = match (*mid).left {
                     Some(root) => (*root).kind == ExprKind::ExprIdent && ir_name_eq_lit((*root).name, "gpu"),
                     None => false,
                 }
+                if !is_gpu { return 0 }
+                if ir_name_eq_lit((*mid).name, "thread_id") { return 1 }
+                if ir_name_eq_lit((*mid).name, "block_id") { return 2 }
+                if ir_name_eq_lit((*mid).name, "block_dim") { return 3 }
+                0
             }
-            None => false,
+            None => 0,
         }
+    }
+
+    fn expr_is_gpu_thread_id_x_ref(self, e: &Expr) -> bool with Mut, Panic, Div {
+        self.expr_gpu_axis_x_kind(e) == 1
     }
 
     // `*mut T` from heap_alloc is the payload address. `&T` is the address of a
@@ -50015,7 +50388,8 @@ impl Lowerer {
                 None => {}
             }
         }
-        if self.expr_is_gpu_thread_id_x_ref(e) {
+        let gpu_axis_kind = self.expr_gpu_axis_x_kind(e)
+        if gpu_axis_kind == 1 {
             let pair_t = self.fresh_reg()
             var lo_t = pair_t.0
             let dst_t = pair_t.1
@@ -50023,17 +50397,16 @@ impl Lowerer {
                 lo_t = lo_t.emit(ir_copy(dst_t, LOWER_KERNEL_TID_REG))
                 return (lo_t, dst_t)
             }
-            // Outside a kernel lane loop there is no counter to read. Falling
-            // through to ordinary field access is what SEGFAULTED (rc=139) on
-            // `fn helper() -> i64 with GPU { gpu.thread_id.x }` -- the checker
-            // accepts that program, so the path is reachable and a guard that
-            // only covers the in-kernel case leaves the original defect alive.
-            // Degrade to 0 and SAY SO, mirroring gpu_thread_id_x()'s existing
-            // behaviour rather than inventing a second one.
             print("warning: gpu.thread_id.x outside a `kernel fn` reads 0")
             print(" -- inline it into the kernel body; a helper cannot see the lane counter (#1504)\n")
             lo_t = lo_t.emit(ir_load_imm(dst_t, 0))
             return (lo_t, dst_t)
+        }
+        if gpu_axis_kind == 2 || gpu_axis_kind == 3 {
+            let pair_g = self.fresh_reg()
+            let axis_val: i64 = if gpu_axis_kind == 3 { 1 } else { 0 }
+            let lo_g = pair_g.0.emit(ir_load_imm(pair_g.1, axis_val))
+            return (lo_g, pair_g.1)
         }
         let raw_mut_deref = match e.left {
             Some(base_expr_raw) => self.expr_is_raw_mut_deref_ref(&(*base_expr_raw)),
