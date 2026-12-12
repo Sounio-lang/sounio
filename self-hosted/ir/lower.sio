@@ -1981,6 +1981,8 @@ let LOWER_GLOBAL_SCALAR_STRING: i64 = 5
 // i8/u8, not f64 which is LOWER_GLOBAL_ELEM_F64): an address base like
 // LOWER_GLOBAL_ARRAY, and also value-copyable (emit_global_array_value_copy).
 let LOWER_GLOBAL_ARRAY_WORD: i64 = 6
+// Boolean scalar global. It is a word value, never a managed handle.
+let LOWER_GLOBAL_SCALAR_BOOL: i64 = 7
 
 // Inter-procedural FO transfer table (module-global so it survives Lowerer
 // by-value churn). Reset at each program-items lower start.
@@ -11106,7 +11108,8 @@ fn lowerer_emit_deferred_global_inits_mut(lo: &! Lowerer) with Mut, Panic, Div, 
                 if p != (0 as *mut Expr) {
                     let pair = (*lo).lower_expr_ref(&(*p))
                     (*lo) = pair.0
-                    lowerer_emit_mut(lo, ir_store_global(pair.1, slot.param_count, slot.name))
+                    let store_instr = lowerer_global_store_instr(&(*lo), pair.1, slot.param_count, slot.name)
+                    lowerer_emit_mut(lo, store_instr)
                 }
             } else if slot.returns_float != 1 {
                 // `var G: S` with no initializer: give it a zeroed struct, as
@@ -11120,7 +11123,8 @@ fn lowerer_emit_deferred_global_inits_mut(lo: &! Lowerer) with Mut, Panic, Div, 
                         // Array and nested-struct fields are handles: give them
                         // storage too, exactly as the local `var s: S` path does.
                         (*lo) = (*lo).emit_uninit_struct_array_fields(dst, st, slots)
-                        lowerer_emit_mut(lo, ir_store_global(dst, slot.param_count, slot.name))
+                        let store_instr = lowerer_global_store_instr(&(*lo), dst, slot.param_count, slot.name)
+                        lowerer_emit_mut(lo, store_instr)
                     }
                 }
             }
@@ -13185,6 +13189,7 @@ fn lower_global_elem_kind(ty_opt: &Option<Box<TypeExpr>>) -> i64 with Mut, Panic
             // Scalar integers: needed so print/println of `var G: i64` routes to
             // print_int (same SEGV class as untyped f64 → char*).
             if lower_type_expr_is_integer(&(*ty)) { return LOWER_GLOBAL_SCALAR_I64 }
+            if lower_type_expr_is_bool(&(*ty)) { return LOWER_GLOBAL_SCALAR_BOOL }
             if lower_type_expr_is_string(&(*ty)) { return LOWER_GLOBAL_SCALAR_STRING }
             0
         }
@@ -13209,6 +13214,24 @@ fn lower_global_type_table_lookup(table: &LowerGlobalTypeTable, fn_id: i64) -> i
         return (*table).elem_kinds[fn_id as usize]
     }
     0
+}
+
+// Stamp only globals whose declared type is already known to the lowering
+// table as a non-reference scalar. Unknown, aggregate, string, and reference
+// globals keep the conservative barrier. This is type provenance, never a
+// value or magnitude test.
+fn lowerer_global_store_instr(
+    lo: &Lowerer,
+    src: i64,
+    bss_offset: i64,
+    name: Name
+) -> IrInstr with Mut, Panic, Div {
+    let fn_id = lowerer_lookup_fn_id_by_name_ref(lo, name)
+    let kind = lower_global_type_table_lookup(&(*lo.global_types), fn_id)
+    if kind == LOWER_GLOBAL_SCALAR_I64 || kind == LOWER_GLOBAL_SCALAR_F64 || kind == LOWER_GLOBAL_SCALAR_BOOL {
+        return ir_store_global_nonref_scalar(src, bss_offset, name)
+    }
+    ir_store_global(src, bss_offset, name)
 }
 
 fn lowerer_record_global_type_mut(
@@ -34060,7 +34083,7 @@ impl Lowerer {
     }
 
     // Scalar kind for a module-level BSS global identified by name.
-    // Returns 2 for `var G: f64`, 1 for word-size integer scalars, else 0.
+    // Returns 2 for `var G: f64`, 1 for word-size integer/bool scalars, else 0.
     // Locals already carry scalar_kind; this is the print/println dispatch
     // fallback that #1325 did for array-element indexing only.
     fn bss_global_scalar_kind(self, name: Name) -> i64 with Mut, Panic, Div, Alloc {
@@ -34087,7 +34110,7 @@ impl Lowerer {
         if gkind == LOWER_GLOBAL_SCALAR_F64 {
             return 2
         }
-        if gkind == LOWER_GLOBAL_SCALAR_I64 {
+        if gkind == LOWER_GLOBAL_SCALAR_I64 || gkind == LOWER_GLOBAL_SCALAR_BOOL {
             return 1
         }
         if gkind == LOWER_GLOBAL_SCALAR_STRING {
@@ -41667,7 +41690,8 @@ impl Lowerer {
                             let bss_fn_id = lowerer_lookup_fn_id_by_name_ref(&lo, (*target_expr).name)
                             if bss_fn_id >= 0 && bss_fn_id < lo.module.fn_count && ir_fn_get(&(*lo.module), bss_fn_id as usize).compile_strategy == IR_STRATEGY_BSS_GLOBAL {
                                 let bss_off = ir_fn_get(&(*lo.module), bss_fn_id as usize).param_count
-                                lo = lo.emit(ir_store_global(rhs, bss_off, (*target_expr).name))
+                                let store_instr = lowerer_global_store_instr(&lo, rhs, bss_off, (*target_expr).name)
+                                lo = lo.emit(store_instr)
                                 (lo, rhs)
                             } else {
                                 lo = lo.report_error_at(11967)
@@ -41676,7 +41700,8 @@ impl Lowerer {
                         } else {
                             if lo.lookup_local_is_global((*target_expr).name) {
                                 let bss_off_local = lo.lookup_local_global_bss_offset((*target_expr).name)
-                                lo = lo.emit(ir_store_global(rhs, bss_off_local, (*target_expr).name))
+                                let store_instr = lowerer_global_store_instr(&lo, rhs, bss_off_local, (*target_expr).name)
+                                lo = lo.emit(store_instr)
                             }
                             lo = lo.emit(ir_copy(dst, rhs))
                             // A wide-integer local is `limbs` consecutive vregs: the
@@ -51076,7 +51101,7 @@ impl Lowerer {
                                 hyper_kind = ir_fn_get(&(*self.module), gfn as usize).hyper_algebra_kind
                                 local_g_kind = lower_global_type_table_lookup(&(*self.global_types), gfn)
                             }
-                            is_scalar = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64
+                            is_scalar = local_g_kind == LOWER_GLOBAL_SCALAR_I64 || local_g_kind == LOWER_GLOBAL_SCALAR_F64 || local_g_kind == LOWER_GLOBAL_SCALAR_BOOL
                             bss_off = self.lookup_local_global_bss_offset((*operand).name)
                             if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(local_g_kind) {
                                 is_agg = true
@@ -51088,7 +51113,7 @@ impl Lowerer {
                                     let gsize = ir_fn_get(&(*self.module), fn_id as usize).bss_size
                                     let hyper_kind = ir_fn_get(&(*self.module), fn_id as usize).hyper_algebra_kind
                                     let global_elem_kind = lower_global_type_table_lookup(&(*self.global_types), fn_id)
-                                    is_scalar = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64
+                                    is_scalar = global_elem_kind == LOWER_GLOBAL_SCALAR_I64 || global_elem_kind == LOWER_GLOBAL_SCALAR_F64 || global_elem_kind == LOWER_GLOBAL_SCALAR_BOOL
                                     bss_off = ir_fn_get(&(*self.module), fn_id as usize).param_count
                                     if lower_bss_slot_is_aggregate(gsize, hyper_kind) || lower_global_kind_is_array_base(global_elem_kind) {
                                         is_agg = true
