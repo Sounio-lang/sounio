@@ -38,11 +38,13 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 
 L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
 `fn main() -> i64 { ... }` and EOF. A helper takes zero to six comma-separated
-`name: i64` parameters. Each body consists of immutable `let` bindings
-followed by a result expression. A binding has the form
-`let name = expression` and ends with a semicolon or line break after its
-initializer. Tokens may be separated by ASCII space, tab, CR or LF. The
-expression grammar is:
+`name: i64` parameters. Each function body contains declarations and
+assignments followed by a result expression. A declaration uses `let` for an
+immutable local or `var` for a mutable local, with an optional `: i64`
+annotation and a required initializer. An assignment has the form
+`name = expression` and targets a visible `var`. Statements end with a
+semicolon or line break after the expression. Tokens may be separated by
+ASCII space, tab, CR or LF. The expression grammar is:
 
 ```text
 expression = product (("+" | "-") product)*
@@ -57,8 +59,9 @@ identifier  = [A-Za-z_][A-Za-z_0-9]*
 ```
 
 A binding becomes visible after its initializer. Later bindings of the same
-name shadow earlier ones and can shadow parameters. Locals and parameters
-belong to their own function. A call targets a previously defined helper
+name shadow earlier ones and can shadow parameters. A shadowing `let`
+also hides an earlier `var` from assignment. Locals and parameters belong
+to their own function. A call targets a previously defined helper
 and requires the declared number of arguments. The opening parenthesis
 must follow the name on the same line. Arguments are evaluated left to
 right and passed as full-width i64 values on the stack. The compiler supports
@@ -73,7 +76,7 @@ combined depth of 256 for nested parentheses, conditionals, and argument
 expressions, and a 64 KiB expression code buffer.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
-`00` through `99` and the expression, local binding, and conditional corpora.
+`00` through `99` and the expression, binding, conditional, and function corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed

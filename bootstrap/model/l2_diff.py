@@ -20,6 +20,7 @@ EXPRESSION_CORPUS_SHA256 = "7525c5e57c2a75a423a23227ff92e5f01f72352eff139423e4cc
 LOCALS_CORPUS_SHA256 = "d506592c364826f92ecffd06f0ec7b4b989872c0d24eeb3cbf5f7a135249a797"
 IF_CORPUS_SHA256 = "10fe51bc5b455a1dbd0e85a9e7178b4beccb962f3ada52af0b0bb41a3fe95064"
 FUNCTION_CORPUS_SHA256 = "cd364bcc5e4aea5a5305c7e4041e17b1f45c70fe7dc14cda4542774a63b7c236"
+PARAMETER_CORPUS_SHA256 = "d5a2895e82d7059d6522104fea3109cbe393eefa40270cc47796ccf05c439593"
 MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
@@ -74,6 +75,9 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
                 if kind == "load":
                     slot, = args
                     code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
+                elif kind == "store":
+                    slot, = args
+                    code.extend(bytes.fromhex("58 48 89 85") + struct.pack("<i", -8 * (slot + 1)))
                 elif kind == "parameter":
                     arity, index = args
                     code.extend(b"\xff\xb5" + struct.pack("<i", 16 + 8 * (arity - 1 - index)))
@@ -462,6 +466,60 @@ def check_parameters(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PARAMETER_CORPUS_SHA256, "the published parameter corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
+def check_mutable_locals(vm, compiler, souc, work):
+    x, y = ("load", 0), ("load", 1)
+    store_x, store_y = ("store", 0), ("store", 1)
+    fixtures = (
+        ("mutable-store", "fn main() -> i64 { var x = 1; x = 42; x }",
+         (), (1, 42, store_x, x), True, 42),
+        ("mutable-read-before-write", "fn main() -> i64 { var x = 7; x = x * 6; x }",
+         (), (7, x, 6, "*", store_x, x), True, 42),
+        ("mutable-newline", "fn main() -> i64 {\n var x: i64 = 5\n x = x + 37\n x\n}",
+         (), (5, x, 37, "+", store_x, x), True, 42),
+        ("mutable-shadow", "fn main() -> i64 { let x = 5; var x = x + 2; x = x * 6; x }",
+         (), (5, x, 2, "+", y, 6, "*", store_y, y), True, 42),
+        ("mutable-helper",
+         "fn f(x: i64) -> i64 { var y = x; y = y * 2; y } fn main() -> i64 { f(21) }",
+         (("f", (("parameter", 1, 0), x, 2, "*", store_x, x)),),
+         (21, ("call", "f", 1)), False, 42),
+        ("typed-let", "fn main() -> i64 { let x: i64 = 42; x }",
+         (), (42, x), True, 42),
+        ("mutable-two-slots",
+         "fn main() -> i64 { var x = 2; var y = x + 1; x = x * y; y = x * y; y - x }",
+         (), (2, x, 1, "+", x, y, "*", store_x, x, y, "*", store_y, y, x, "-"), True, 12),
+    )
+    digest = hashlib.sha256()
+    for name, text, functions, postfix, local_frame, status in fixtures:
+        expected = expected_expression_elf(postfix, local_frame=local_frame, functions=functions)
+        digest.update(check_native_case(vm, compiler, souc, work, name, text.encode("ascii"),
+                                        expected, status))
+
+    big = 9223372036854775807
+    source = f"fn main() -> i64 {{ var x = 0; x = {big} + 1; 42 }}".encode("ascii")
+    expected = expected_expression_elf((0, big, 1, "+", store_x, 42), local_frame=True)
+    check_native_case(vm, compiler, souc, work, "mutable-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    refused = (
+        ("assign-let", b"fn main() -> i64 { let x = 1; x = 42; x }", True),
+        ("assign-parameter", b"fn f(x: i64) -> i64 { x = 42; x } fn main() -> i64 { f(1) }", True),
+        ("assign-unknown", b"fn main() -> i64 { x = 42; x }", True),
+        ("assign-hidden-var", b"fn main() -> i64 { var x = 1; let x = 2; x = 42; x }", True),
+        ("var-unsupported-type", b"fn main() -> i64 { var x: u64 = 1; 0 }", False),
+        ("var-missing-initializer", b"fn main() -> i64 { var x: i64; 0 }", False),
+        ("assign-missing-rhs", b"fn main() -> i64 { var x = 1; x = ; x }", False),
+        ("assign-missing-tail", b"fn main() -> i64 { var x = 1; x = 42; }", False),
+    )
+    for name, source, check_seed in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
     return len(fixtures), len(refused), digest.hexdigest()
 
 
@@ -557,6 +615,7 @@ def main():
         if_accepted, if_refused, if_digest = check_conditionals(vm, compiler, souc, work)
         fn_accepted, fn_refused, fn_digest = check_functions(vm, compiler, souc, work)
         arg_accepted, arg_refused, arg_digest = check_parameters(vm, compiler, souc, work)
+        var_accepted, var_refused, var_digest = check_mutable_locals(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -573,7 +632,9 @@ def main():
               f"function_boundary_acceptances=1 function_overflow_checks=1 "
               f"function_corpus_sha256={fn_digest} "
               f"parameter_acceptances={arg_accepted} parameter_refusals={arg_refused} "
-              f"parameter_overflow_checks=1 parameter_corpus_sha256={arg_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+              f"parameter_overflow_checks=1 parameter_corpus_sha256={arg_digest} "
+              f"mutable_acceptances={var_accepted} mutable_refusals={var_refused} "
+              f"mutable_overflow_checks=1 mutable_corpus_sha256={var_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
 if __name__ == "__main__":

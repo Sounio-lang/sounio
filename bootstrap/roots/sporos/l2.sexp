@@ -1,6 +1,6 @@
 ; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
 ; Helpers precede main and may call only previously completed helpers.
-; Each let binds an immutable local, visible after its initializer.
+; let and var bindings become visible after their initializers. Only var is writable.
 ; Expressions use decimal i64 literals, locals, parentheses, +, -, *, and
 ; if-else with signed comparisons. * binds tighter than + and -. Arithmetic
 ; checks signed i64 overflow. The Linux exit status observes the low eight bits of the result.
@@ -11,6 +11,7 @@
 (text arrow "->")
 (text kw-i64 "i64")
 (text kw-let "let")
+(text kw-var "var")
 (text kw-if "if")
 (text kw-else "else")
 (text overflow-prefix "sounio: integer overflow (i64 ")
@@ -21,6 +22,7 @@
 (data pending-name i64 1)
 (data local-names i8 16384) ; 256 slots of 64 bytes
 (data local-lengths i64 256)
+(data local-writable i8 256)
 (data local-count i64 1)
 (data function-names i8 4096) ; 64 slots of 64 bytes
 (data function-lengths i64 64)
@@ -88,11 +90,12 @@
   (st64 length name-length))
 
 (word let-name () 1 (streq name-buffer (ld64 name-length) kw-let))
+(word var-name () 1 (streq name-buffer (ld64 name-length) kw-var))
 (word if-name () 1 (streq name-buffer (ld64 name-length) kw-if))
 (word else-name () 1 (streq name-buffer (ld64 name-length) kw-else))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
-(word reserved-name () 1 (bor (let-name) (bor (if-name) (else-name))))
+(word reserved-name () 1 (bor (bor (let-name) (var-name)) (bor (if-name) (else-name))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -164,10 +167,18 @@
   (st32 value (add code offset))
   (st64 (add offset 4) code-length))
 
+(word local-displacement (slot) 1 (neg (shl (add slot 1) 3)))
+
 (word emit-local (slot) 0
   ; push qword [rbp - 8 * (slot + 1)].
   (code-byte 0xff) (code-byte 0xb5)
-  (code-dword (neg (shl (add slot 1) 3))))
+  (code-dword (local-displacement slot)))
+
+(word emit-local-store (slot) 0
+  ; Pop the new value and overwrite the slot without growing the stack.
+  (code-byte 0x58)                                   ; pop rax
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0x85)  ; mov [rbp + disp32], rax
+  (code-dword (local-displacement slot)))
 
 (word emit-parameter (slot) 0
   ; The caller pushes left to right. Saved rbp and return address are
@@ -307,7 +318,7 @@
 
 (word primary (depth) 0
   (skip-space)
-  ; read-bindings may already have scanned the first name of the tail.
+  ; read-statements may already have scanned the first name of the tail.
   (if (ld64 pending-name)
     (do (st64 0 pending-name) (named-primary depth) (ret)))
   (if (eq (ld64 lookahead) 40)
@@ -337,7 +348,12 @@
     (product depth)
     (emit-operator operator)))
 
-(word read-binding () 0
+(word end-statement () 0
+  (if (eq (ld64 lookahead) 59)
+    (advance)
+    (if (eq (ld64 line-break) 0) (exit 1))))
+
+(word read-binding (writable) 0
   (local slot length)
   (set slot (ld64 local-count))
   (if (leu 256 slot) (exit 1))
@@ -349,22 +365,39 @@
   (set length (ld64 name-length))
   (copy name-buffer (slot-name slot) length)
   (st64 length (slot-length-address slot))
+  (skip-space)
+  (if (eq (ld64 lookahead) 58)
+    (do (advance) (skip-space) (expect-text kw-i64)))
   (token-byte 61)
   (expression 0)
-  (if (eq (ld64 lookahead) 59)
-    (advance)
-    (if (eq (ld64 line-break) 0) (exit 1)))
+  (end-statement)
   ; Its initializer left one value on the stack. Make this slot visible
   ; only now so x in let x = x + 1 resolves to the previous binding.
+  (st8 writable (add local-writable slot))
   (st64 (add slot 1) local-count))
 
-(word read-bindings () 0
+(word read-assignment () 0
+  (local slot)
+  (set slot (find-local))
+  (if (eq slot -1) (exit 1))
+  (if (eq (ld8 (add local-writable slot)) 0) (exit 1))
+  (advance)
+  (expression 0)
+  (end-statement)
+  (emit-local-store slot))
+
+(word read-statements () 0
+  (local writable)
   (skip-space)
   (while (name-start (ld64 lookahead))
     (read-name)
-    (if (eq (let-name) 0)
-      (do (st64 1 pending-name) (ret)))
-    (read-binding)
+    (set writable (var-name))
+    (if (bor (let-name) writable)
+      (read-binding writable)
+      (do (skip-space)
+          (if (eq (ld64 lookahead) 61)
+            (read-assignment)
+            (do (st64 1 pending-name) (ret)))))
     (skip-space)))
 
 (word read-function-name () 0
@@ -409,7 +442,7 @@
 (word read-body () 0
   (st64 0 local-count)
   (st64 0 pending-name)
-  (read-bindings)
+  (read-statements)
   (expression 0)
   (token-byte 125))
 
