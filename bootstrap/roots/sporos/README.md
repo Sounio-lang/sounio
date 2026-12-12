@@ -36,24 +36,36 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
 `spr1_check`.
 
+Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --return-only`
+to check the explicit-return fixtures independently of the `lean_single`
+seed. This mode checks refusals, exact ELF bytes, and native exit status
+and output against the fixture expectations.
+
 L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
 `fn main() -> i64 { ... }` and EOF. A helper takes zero to six comma-separated
 `name: i64` parameters. A function body may contain declarations, assignments
-and `while` statements before its required result expression. A declaration uses `let` for an
+and `while` statements before its result expression. A `return expression`
+ends the current function immediately and can appear directly in the function
+body or within a loop. A direct `return` makes the final result expression
+optional. A `return` inside a loop leaves a possible fallthrough path, which
+still requires a result expression or a direct `return` after the loop.
+A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, `break`, and `continue`. The latter two
 are allowed directly in a loop body. `break` exits the innermost enclosing
 loop and `continue` returns to its condition. Declarations, assignments,
-`break` and `continue` end with a semicolon or line break. A statement in
-a loop can also end immediately before its closing brace. The closing brace
+`break`, `continue` and `return` end with a semicolon or line break.
+A statement in a loop and a `return` in a function body can also end
+immediately before the closing brace. The closing brace
 ends the loop and can be followed by a semicolon. Tokens may be separated
 by ASCII space, tab, CR or LF. The loop and expression grammar is:
 
 ```text
 loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
-loop_item   = assignment | loop | "break" | "continue"
+loop_item   = assignment | loop | "break" | "continue" | return_stmt
+return_stmt = "return" expression
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
@@ -96,7 +108,7 @@ expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-mutable-local, loop, negation, and division/remainder corpora.
+mutable-local, loop, negation, division/remainder, and loop-control corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed

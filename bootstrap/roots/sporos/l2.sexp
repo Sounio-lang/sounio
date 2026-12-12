@@ -17,6 +17,7 @@
 (text kw-while "while")
 (text kw-break "break")
 (text kw-continue "continue")
+(text kw-return "return")
 (text overflow-prefix "sounio: integer overflow (i64 ")
 (text overflow-add "+")
 (text overflow-sub "-")
@@ -47,6 +48,7 @@
 (data main-offset i64 1)
 (data needs-neg-overflow i64 1)
 (data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
+(data return-sites i64 1)
 (data code-length i64 1)
 (data code i8 65536)
 
@@ -109,12 +111,13 @@
 (word while-name () 1 (streq name-buffer (ld64 name-length) kw-while))
 (word break-name () 1 (streq name-buffer (ld64 name-length) kw-break))
 (word continue-name () 1 (streq name-buffer (ld64 name-length) kw-continue))
+(word return-name () 1 (streq name-buffer (ld64 name-length) kw-return))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
 (word reserved-name () 1
   (bor (bor (let-name) (var-name))
     (bor (bor (if-name) (else-name))
-      (bor (while-name) (bor (break-name) (continue-name))))))
+      (bor (while-name) (bor (return-name) (bor (break-name) (continue-name)))))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -480,6 +483,13 @@
   (code-byte 0xe9)
   (code-dword (sub target (add (ld64 code-length) 4))))
 
+(word read-return (depth) 0
+  (expression depth)
+  (end-statement)
+  ; Leave the result on the stack and jump to the function's normal exit.
+  (code-byte 0xe9)
+  (st64 (link-branch (ld64 return-sites)) return-sites))
+
 (word read-loop (depth) 0
   (local start false-offset breaks)
   (if (leu 256 depth) (exit 1))
@@ -493,14 +503,16 @@
     (read-name)
     (if (while-name)
       (read-loop depth)
-      (if (bor (break-name) (continue-name))
-        (do (skip-space)
-            (end-statement)
-            (if (break-name)
-              (do (code-byte 0xe9)
-                  (set breaks (link-branch breaks)))
-              (jump-to start)))
-        (read-assignment depth)))
+      (if (return-name)
+        (read-return depth)
+        (if (bor (break-name) (continue-name))
+          (do (skip-space)
+              (end-statement)
+              (if (break-name)
+                (do (code-byte 0xe9)
+                    (set breaks (link-branch breaks)))
+                (jump-to start)))
+          (read-assignment depth))))
     (skip-space))
   (advance)
   ; Both a false condition and break exit after the back edge.
@@ -510,21 +522,25 @@
   (skip-space)
   (if (eq (ld64 lookahead) 59) (advance)))
 
-(word read-statements () 0
-  (local writable)
+(word read-statements () 1
+  (local writable has-return)
+  (set has-return 0)
   (skip-space)
   (while (name-start (ld64 lookahead))
     (read-name)
     (if (while-name)
       (read-loop 0)
-      (do (set writable (var-name))
-          (if (bor (let-name) writable)
-            (read-binding writable)
-            (do (skip-space)
-                (if (eq (ld64 lookahead) 61)
-                  (read-assignment 0)
-                  (do (st64 1 pending-name) (ret)))))))
-    (skip-space)))
+      (if (return-name)
+        (do (read-return 0) (set has-return 1))
+        (do (set writable (var-name))
+            (if (bor (let-name) writable)
+              (read-binding writable)
+              (do (skip-space)
+                  (if (eq (ld64 lookahead) 61)
+                    (read-assignment 0)
+                    (do (st64 1 pending-name) (ret has-return))))))))
+    (skip-space))
+  has-return)
 
 (word read-function-name () 0
   (expect-text kw-fn)
@@ -566,11 +582,17 @@
   (token-byte 123))
 
 (word read-body () 0
+  (local has-return)
   (st64 0 local-count)
   (st64 0 pending-name)
-  (read-statements)
-  (expression 0)
-  (token-byte 125))
+  (st64 0 return-sites)
+  (set has-return (read-statements))
+  ; A return in a loop may be skipped. Only a return directly in the
+  ; function body guarantees that reaching the closing brace is impossible.
+  (if (bor (ld64 pending-name) (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
+    (expression 0))
+  (token-byte 125)
+  (patch-branch-chain (ld64 return-sites) (ld64 code-length)))
 
 (word read-helper () 0
   (local slot length)

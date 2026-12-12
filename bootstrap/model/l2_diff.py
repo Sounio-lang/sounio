@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the L2 slice with L1 and compare its native behavior with lean_single."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ MUTABLE_CORPUS_SHA256 = "846bfcc2086718eb28a8534eb25d04e1b001a753a77a8f1cdf81749
 LOOP_CORPUS_SHA256 = "fcd4792d4d99923f232e1524fa6d0ad59669ec7bd4a1fb7635f60bfbda3cccc1"
 NEGATION_CORPUS_SHA256 = "ee184f8f438696d260a57d83f554a183362ecb5c403747876cc8f7e837c3db3d"
 DIVISION_CORPUS_SHA256 = "40e4f3199e4ddc5be5a66591f7378903cca567b40e3bdcb36d085315f3e7337d"
+LOOP_CONTROL_CORPUS_SHA256 = "6aa4809abd515503bd4ab76c79947487b3dc07eeff9d672a4f133cd287797639"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -79,6 +81,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         DIVISION_ZERO_MESSAGES["/"], DIVISION_ZERO_MESSAGES["%"],
         overflow_message("/"), overflow_message("%"),
     )}
+    return_sites = []
 
     def jump_to_division_trap(message):
         code.extend(b"\x0f\x84")
@@ -94,6 +97,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
 
     def patch_forward_jump(offset):
         struct.pack_into("<i", code, offset, len(code) - offset - 4)
+
+    def patch_returns():
+        for offset in return_sites:
+            patch_forward_jump(offset)
+        return_sites.clear()
 
     def jump_back(target):
         code.append(0xe9)
@@ -121,6 +129,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     if arity and arity[0]:
                         code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
                     code.append(0x50)
+                elif kind == "main-frame":
+                    code.extend(bytes.fromhex("48 89 e5"))
                 elif kind == "if":
                     relation, then, otherwise = args
                     false_offset = jump_if_false(relation)
@@ -151,6 +161,10 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
             elif token == "continue":
                 assert loop is not None
                 jump_back(loop[0])
+            elif token == "return":
+                code.append(0xe9)
+                return_sites.append(len(code))
+                code.extend(bytes(4))
             elif token == "neg":
                 assert unary_handler
                 code.extend(bytes.fromhex("58 48 f7 d8 0f 80"))
@@ -174,12 +188,14 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         function_offsets[function] = len(code)
         code.extend(bytes.fromhex("55 48 89 e5"))  # save rbp and create the frame
         emit(body)
+        patch_returns()
         code.extend(bytes.fromhex("58 c9 c3"))     # pop rax; leave; ret
 
     entry = len(code)
     if local_frame:
         code.extend(bytes.fromhex("48 89 e5"))    # mov rbp, rsp
     emit(postfix)
+    patch_returns()
     code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
     for message, sites in division_jumps.items():
         if sites:
@@ -238,8 +254,10 @@ def check_native_case(vm, compiler, souc, work, name, text, expected, exit_statu
             f"{name}: emitted bytes or exit status differ from the expected ELF")
     output = work / f"{name}.l2.elf"
     output.write_bytes(first[1])
-    require(native_result(output) == reference(souc, text, work, name, exit_status, stderr),
-            f"{name}: native L2 and lean_single behavior differ")
+    actual = native_result(output)
+    require(actual == (exit_status, b"", stderr), f"{name}: unexpected native L2 result {actual!r}")
+    if souc is not None:
+        reference(souc, text, work, name, exit_status, stderr)
     return first[1]
 
 
@@ -810,7 +828,57 @@ def check_loop_control(vm, compiler, souc, work):
     require(run(vm, source, compiler, MEMORY) == (1, b""),
             "continue-missing-separator: expected L2 exit 1 with empty output")
     reference(souc, source, work, "continue-missing-separator", 42)
-    return len(cases), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOOP_CONTROL_CORPUS_SHA256, "the published loop-control corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_returns(vm, compiler, souc, work):
+    maximum = (1 << 63) - 1
+    x = ("load", 0)
+    arg = ("parameter", 1, 0)
+    helper = ("f", (arg, 1, "+", ("while", (x, 42), "<", (x, 2, "*", "return")), 7))
+    fixtures = (
+        ("return-tail", "fn main() -> i64 { return 42 }", (42, "return"), (), False),
+        ("return-tail-semicolon", "fn main() -> i64 { return 42; }", (42, "return"), (), False),
+        ("return-skips-overflow", f"fn main() -> i64 {{ return 42; {maximum} + 1 }}",
+         (42, "return", maximum, 1, "+"), (), False),
+        ("return-skips-binding", "fn main() -> i64 { return 42; let x=0; x }",
+         (42, "return", ("main-frame",), 0, x), (), False),
+        ("return-from-loop", "fn main() -> i64 { while 1<2 { return 42 } 0 }",
+         (("while", (1, 2), "<", (42, "return")), 0), (), False),
+        ("return-after-nested-loop",
+         "fn main() -> i64 { while 1<2 { while 1>2 { return 0; } return 42; } 0 }",
+         (("while", (1, 2), "<", (("while", (1, 2), ">", (0, "return")), 42, "return")), 0),
+         (), False),
+        ("return-restores-helper-frame",
+         "fn f(x:i64) -> i64 { var y=x+1; while y<42 { return y*2; } 7 } "
+         "fn main() -> i64 { let a=17; f(a)+f(42)-a+16 }",
+         (17, x, ("call", "f", 1), 42, ("call", "f", 1), "+", x, "-", 16, "+"), (helper,), True),
+    )
+    digest = hashlib.sha256()
+    for name, text, postfix, functions, frame in fixtures:
+        expected = expected_expression_elf(postfix, local_frame=frame, functions=functions)
+        digest.update(check_native_case(vm, compiler, souc, work, name, text.encode("ascii"),
+                                        expected, 42))
+
+    refused = (
+        ("return-missing-expression", b"fn main() -> i64 { return; }"),
+        ("return-dead-unknown", b"fn main() -> i64 { return 42; unknown }"),
+        ("return-reserved-binding", b"fn main() -> i64 { let return=42; return }"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if souc is not None:
+            reference(souc, source, work, name, None)
+
+    source = b"fn main() -> i64 { while 1<2 { return 42; } }"
+    require(run(vm, source, compiler, MEMORY) == (1, b""),
+            "return-loop-only: L2 should require a result on the fallthrough path")
+    if souc is not None:
+        reference(souc, source, work, "return-loop-only", 42)
+    return len(fixtures), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -883,11 +951,15 @@ def check_refusals(vm, compiler, souc, work):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--return-only", action="store_true",
+                        help="run the return fixtures without using lean_single")
+    args = parser.parse_args()
     require(platform.system() == "Linux" and platform.machine() == "x86_64",
             "L2 native gate requires Linux x86-64")
     source_path = SPOROS / "l2.sexp"
     require(source_path.is_file(), "missing L2 source")
-    souc = pinned_lean_single()
+    souc = None if args.return_only else pinned_lean_single()
     vm = MODEL / "sporos_vm"
     with tempfile.TemporaryDirectory(prefix="sporos-l2-") as name:
         work = Path(name)
@@ -898,6 +970,11 @@ def main():
         require(run(MODEL / "spr1_check", image)[0] == 0, "spr1_check refused the L2 image")
         compiler = work / "l2.spb"
         compiler.write_bytes(image)
+        if args.return_only:
+            accepted, refused, corpus = check_returns(vm, compiler, None, work)
+            print(f"L2_RETURN_PASS return_acceptances={accepted} return_refusals={refused + 1} "
+                  f"return_corpus_sha256={corpus} l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+            return
         digest = check_acceptances(vm, compiler, souc, work)
         expressions, expression_digest = check_expressions(vm, compiler, souc, work)
         check_boundaries(vm, compiler, work)
@@ -910,6 +987,7 @@ def main():
         neg_accepted, neg_refused, neg_digest = check_negation(vm, compiler, souc, work)
         div_accepted, div_digest = check_division(vm, compiler, souc, work)
         control_accepted, control_refused, control_digest = check_loop_control(vm, compiler, souc, work)
+        return_accepted, return_refused, return_digest = check_returns(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -937,6 +1015,8 @@ def main():
               f"division_scope_differences=2 division_corpus_sha256={div_digest} "
               f"loop_control_acceptances={control_accepted} loop_control_shared_refusals={control_refused} "
               f"loop_control_scope_refusals=1 loop_control_corpus_sha256={control_digest} "
+              f"return_acceptances={return_accepted} return_shared_refusals={return_refused} "
+              f"return_scope_refusals=1 return_corpus_sha256={return_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
