@@ -1,8 +1,8 @@
 ; L2 in L1. Compile fn main() -> i64 { let* expression } to a Linux x86-64 ELF.
 ; Each let binds an immutable local, visible after its initializer.
-; Expressions use decimal i64 literals, locals, parentheses, +, -, and *. Operators
-; are left associative; * binds tighter than + and -. Arithmetic checks signed
-; i64 overflow. The Linux exit status observes the low eight bits of the result.
+; Expressions use decimal i64 literals, locals, parentheses, +, -, *, and
+; if-else with signed comparisons. * binds tighter than + and -. Arithmetic
+; checks signed i64 overflow. The Linux exit status observes the low eight bits of the result.
 ; The parser and code buffer complete before stdout receives any bytes.
 
 (text kw-fn "fn")
@@ -10,6 +10,8 @@
 (text arrow "->")
 (text kw-i64 "i64")
 (text kw-let "let")
+(text kw-if "if")
+(text kw-else "else")
 (text overflow-prefix "sounio: integer overflow (i64 ")
 (data lookahead i64 1)
 (data line-break i64 1)
@@ -75,6 +77,8 @@
   (st64 length name-length))
 
 (word let-name () 1 (streq name-buffer (ld64 name-length) kw-let))
+(word if-name () 1 (streq name-buffer (ld64 name-length) kw-if))
+(word else-name () 1 (streq name-buffer (ld64 name-length) kw-else))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -156,18 +160,77 @@
 
 (forward expression (depth) 0)
 
+; Return the x86-64 condition code for the branch on a false comparison.
+; The inequality opcodes use signed flags. The second byte of a two-byte
+; comparison must immediately follow the first one.
+(word false-comparison () 1
+  (local operator)
+  (skip-space)
+  (set operator (ld64 lookahead))
+  (if (bor (eq operator 61) (eq operator 33))
+    (do (advance)
+        (expect-byte 61)
+        (ret (if (eq operator 61) 0x85 0x84))))
+  (if (eq (bor (eq operator 60) (eq operator 62)) 0) (exit 1))
+  (advance)
+  (if (eq (ld64 lookahead) 61)
+    (do (advance) (ret (if (eq operator 60) 0x8f 0x8c))))
+  (if (eq operator 60) 0x8d 0x8e))
+
+; Branch offsets are relative to the byte after the disp32.
+(word reserve-displacement () 1
+  (local offset)
+  (set offset (ld64 code-length))
+  (code-dword 0)
+  offset)
+
+(word resolve-branch (offset) 0
+  (st32 (sub (ld64 code-length) (add offset 4)) (add code offset)))
+
+(word block-expression (depth) 0
+  (token-byte 123)
+  (expression depth)
+  (token-byte 125))
+
+(word conditional (depth) 0
+  (local opcode false-offset end-offset)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (expression depth)
+  (set opcode (false-comparison))
+  (expression depth)
+
+  ; Pop rhs and lhs, compare them, and branch to else when false.
+  (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
+  (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
+  (code-byte 0x0f) (code-byte opcode)
+  (set false-offset (reserve-displacement))
+
+  (block-expression depth)
+  (code-byte 0xe9)                                   ; jmp after else
+  (set end-offset (reserve-displacement))
+  (resolve-branch false-offset)
+  (skip-space)
+  (read-name)
+  (if (eq (else-name) 0) (exit 1))
+  (block-expression depth)
+  (resolve-branch end-offset))
+
+(word named-primary (depth) 0
+  (if (if-name) (conditional depth) (emit-local (find-local))))
+
 (word primary (depth) 0
   (skip-space)
   ; read-bindings may already have scanned the first name of the tail.
   (if (ld64 pending-name)
-    (do (st64 0 pending-name) (emit-local (find-local)) (ret)))
+    (do (st64 0 pending-name) (named-primary depth) (ret)))
   (if (eq (ld64 lookahead) 40)
     (do (if (leu 256 depth) (exit 1))
         (advance)
         (expression (add depth 1))
         (token-byte 41))
     (if (name-start (ld64 lookahead))
-      (do (read-name) (emit-local (find-local)))
+      (do (read-name) (named-primary depth))
       (emit-literal (read-literal)))))
 
 (word product (depth) 0
@@ -196,7 +259,7 @@
     (do (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5))) ; mov rbp, rsp
   (skip-space)
   (read-name)
-  (if (let-name) (exit 1))
+  (if (bor (let-name) (bor (if-name) (else-name))) (exit 1))
   (set length (ld64 name-length))
   (copy name-buffer (slot-name slot) length)
   (st64 length (slot-length-address slot))

@@ -17,6 +17,7 @@ from l1_diff import MEMORY, MODEL, ROOT, SPOROS, build_l1, require, run
 LEGACY_CORPUS_SHA256 = "f2e3ba18b4aa6da3ff9e54108f5b1a33e66548ad98d79f0a9adc857e3dda9e90"
 
 EXPRESSION_CORPUS_SHA256 = "7525c5e57c2a75a423a23227ff92e5f01f72352eff139423e4cc14d7cc5d9320"
+LOCALS_CORPUS_SHA256 = "d506592c364826f92ecffd06f0ec7b4b989872c0d24eeb3cbf5f7a135249a797"
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
 MAX_PAREN_DEPTH = 256
@@ -61,17 +62,38 @@ def expected_expression_elf(postfix, *, local_frame=False):
     entry = len(code)
     if local_frame:
         code.extend(bytes.fromhex("48 89 e5"))  # mov rbp, rsp
-    for token in postfix:
-        if isinstance(token, int):
-            code.extend(b"\x48\xb8" + struct.pack("<Q", token) + b"\x50")
-        elif isinstance(token, tuple):
-            kind, slot = token
-            assert local_frame and kind == "load"
-            code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
-        else:
-            code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
-            code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
-            code.append(0x50)
+    false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
+
+    def emit(items):
+        for token in items:
+            if isinstance(token, int):
+                code.extend(b"\x48\xb8" + struct.pack("<Q", token) + b"\x50")
+            elif isinstance(token, tuple):
+                kind, *args = token
+                if kind == "load":
+                    slot, = args
+                    assert local_frame
+                    code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
+                else:
+                    assert kind == "if"
+                    relation, then, otherwise = args
+                    code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
+                    code.append(false_jump[relation])
+                    false_offset = len(code)
+                    code.extend(bytes(4))
+                    emit(then)
+                    code.append(0xe9)
+                    end_offset = len(code)
+                    code.extend(bytes(4))
+                    struct.pack_into("<i", code, false_offset, len(code) - false_offset - 4)
+                    emit(otherwise)
+                    struct.pack_into("<i", code, end_offset, len(code) - end_offset - 4)
+            else:
+                code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
+                code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
+                code.append(0x50)
+
+    emit(postfix)
     code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
     return elf_image(code, entry)
 
@@ -217,7 +239,81 @@ def check_locals(vm, compiler, souc, work):
     program = work / "local-boundaries.elf"
     program.write_bytes(expected)
     require(native_result(program) == (1, b"", b""), "boundary local lookup returned the wrong value")
-    return len(accepted), len(malformed), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOCALS_CORPUS_SHA256, "the published locals corpus changed")
+    return len(accepted), len(malformed), corpus_sha256
+
+
+def check_conditionals(vm, compiler, souc, work):
+    comparisons = (
+        ("==", (2, 2), (2, 3)),
+        ("!=", (2, 3), (2, 2)),
+        ("<", (2, 3), (2, 2)),
+        ("<=", (2, 2), (3, 2)),
+        (">", (3, 2), (2, 2)),
+        (">=", (2, 2), (2, 3)),
+    )
+    fixtures = [
+        (f"relation-{index}-{outcome}", f"if {a} {relation} {b} {{ 42 }} else {{ 17 }}",
+         (a, b, ("if", relation, (42,), (17,))), status, False)
+        for index, (relation, true, false) in enumerate(comparisons)
+        for outcome, (a, b), status in (("true", true, 42), ("false", false, 17))
+    ]
+    big = 9223372036854775807
+    overflow = (big, 1, "+")
+    x, y = ("load", 0), ("load", 1)
+    fixtures.extend((
+        ("if-signed", "if 0 - 1 >= 0 { 0 } else { 23 }",
+         (0, 1, "-", 0, ("if", ">=", (0,), (23,))), 23, False),
+        ("if-nested", "if 1 != 2 { if 3 == 3 { 9 } else { 8 } } else { 7 }",
+         (1, 2, ("if", "!=", (3, 3, ("if", "==", (9,), (8,))), (7,))), 9, False),
+        ("if-skip-else", f"if 1 <= 2 {{ 17 }} else {{ {big} + 1 }}",
+         (1, 2, ("if", "<=", (17,), overflow)), 17, False),
+        ("if-skip-then", f"if 1 > 2 {{ {big} + 1 }} else {{ 31 }}",
+         (1, 2, ("if", ">", overflow, (31,))), 31, False),
+        ("if-local", "let x = 2; let y = if x == 2 { x + 3 } else { 0 }; y * 2",
+         (2, x, 2, ("if", "==", (x, 3, "+"), (0,)), y, 2, "*"), 10, True),
+    ))
+    digest = hashlib.sha256()
+    for name, body, postfix, status, local_frame in fixtures:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=local_frame)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, status))
+
+    source = f"fn main() -> i64 {{ if 1 < 2 {{ {big} + 1 }} else {{ 31 }} }}".encode("ascii")
+    expected = expected_expression_elf((1, 2, ("if", "<", overflow, (31,))))
+    check_native_case(vm, compiler, souc, work, "if-selected-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    opening = b"if 1 == 1 { "
+    closing = b" } else { 0 }"
+    nested = opening * MAX_PAREN_DEPTH + b"42" + closing * MAX_PAREN_DEPTH
+    postfix = (42,)
+    for _ in range(MAX_PAREN_DEPTH):
+        postfix = (1, 1, ("if", "==", postfix, (0,)))
+    source = b"fn main() -> i64 { " + nested + b" }"
+    expected = expected_expression_elf(postfix)
+    actual = run(vm, source, compiler, MEMORY)
+    require(actual == (0, expected), "maximum conditional nesting should emit an exact ELF")
+    program = work / "if-nesting-limit.elf"
+    program.write_bytes(actual[1])
+    require(native_result(program) == (42, b"", b""), "nested branches returned the wrong value")
+
+    refused = (
+        ("if-missing-else", b"fn main() -> i64 { if 1 < 2 { 42 } }", False),
+        ("if-single-equals", b"fn main() -> i64 { if 1 = 2 { 42 } else { 0 } }", False),
+        ("if-missing-comparison", b"fn main() -> i64 { if 1 { 42 } else { 0 } }", False),
+        ("if-unclosed-branch", b"fn main() -> i64 { if 1 < 2 { 42 else { 0 } }", False),
+        ("if-unbound-then", b"fn main() -> i64 { if 1 < 2 { missing } else { 42 } }", True),
+        ("if-unbound-dead-branch", b"fn main() -> i64 { if 1 < 2 { 42 } else { missing } }", True),
+        ("if-nesting-limit", b"fn main() -> i64 { " + opening + nested + closing + b" }", False),
+    )
+    for name, source, check_seed in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
+    return len(fixtures), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -309,6 +405,7 @@ def main():
         expressions, expression_digest = check_expressions(vm, compiler, souc, work)
         check_boundaries(vm, compiler, work)
         locals_accepted, locals_refused, locals_digest = check_locals(vm, compiler, souc, work)
+        if_accepted, if_refused, if_digest = check_conditionals(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -318,6 +415,9 @@ def main():
               f"locals_acceptances={locals_accepted} locals_refusals={locals_refused} "
               f"locals_boundary_acceptances=1 locals_overflow_checks=1 "
               f"locals_corpus_sha256={locals_digest} "
+              f"if_acceptances={if_accepted} if_refusals={if_refused} "
+              f"if_boundary_acceptances=1 if_overflow_checks=1 "
+              f"if_corpus_sha256={if_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
