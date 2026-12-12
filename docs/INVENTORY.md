@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.inventory
 
 # Docs Inventory — Area C (pruning)
 
-Pinned commit: 99af9267676e935c846841e7e18dfe2a9ab58c68 (origin/main, 2026-12-12).
+Pinned commit: e787101ea200af73e9ba956537e55397a1a51a0b (origin/main, 2026-12-12, train 10 merge).
 Inventory date: 2026-12-12, re-verified after rebase. Scope: every top-level docs
 markdown file and every docs subdirectory, Area C only.
 
@@ -20,8 +20,8 @@ an owner check. Record directories (evidence, audit, decisions, dissertation, co
 are listed as record-kept without being read through, except for two minimal
 reference checks of ADR titles cited by other files. Files owned by areas A and B are
 listed as being rewritten and were not moved or edited. The Box-Kite diagnostic is
-worded for the merged state: error-catalog records E350 while train 10 (PR #3949,
-unmerged at the pinned commit) proposes E354.
+worded for the merged state: train 10 disambiguated E350 (truncation refusal,
+decision 22) from E354 (Box-Kite).
 
 Conventions: current means the content matches the pinned commit. Stale means parts
 are wrong or outdated. Stale-needs-owner means the content is dated or unvalidated and
@@ -106,7 +106,7 @@ had not merged at the pinned commit).
 | docs/kretikos | 18a17c99ef 2026-10-12, 1 file | stale, needs owner | single features page unvalidated since October, predating the November uniqueness-hedge pass e31b87b5d6 | owner hedges or validates claims |
 | docs/ledger | 18a17c99ef 2026-10-12, 4 files | stale, needs owner | research ledger tables untouched since October, predating trains 5 through 9 | owner confirms or freezes |
 | docs/llm | 85fc136ea4 2026-12-05, 3 files plus receipts | current | dated experiment records of late November with pinned model sources, nothing falsified at the pinned commit | none |
-| docs/llm-guide | 33314e3e22 2026-12-11, 69 files | current | error catalog actively maintained through E350 for Box-Kite (docs/llm-guide/error-catalog.md:562); train 10 (PR #3949, unmerged at the pinned commit) proposes moving Box-Kite to E354 | none |
+| docs/llm-guide | 0d9e28e95d 2026-12-12, 69 files | current | error catalog records E350 truncation refusal under decision 22 (docs/llm-guide/error-catalog.md:562) and E354 for Box-Kite tiers (docs/llm-guide/error-catalog.md:566) after the train 10 disambiguation | none |
 | docs/ops | e127364b7a 2026-12-08, 5 files | stale, needs owner | seed-refresh recipe last validated 2026-08-18 while seed and gate machinery moved on; other runners unread | owner revalidates each recipe |
 | docs/papers | 9e16204242 2026-10-26, 138 files | stale, needs owner | manuscripts untouched since October, predating ADR-032 amendment A1 and December formal work | owner confirms or freezes |
 | docs/planning | e0eb7ac437 2026-12-05, 3 files | stale, needs owner | action plans dated 2026-08-20 to 2026-10-24, superseded by train procedure | owner closes or archives |
