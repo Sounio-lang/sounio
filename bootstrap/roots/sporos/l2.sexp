@@ -28,6 +28,7 @@
 (text division-by-zero "sounio: division by zero")
 (text remainder-by-zero "sounio: remainder by zero")
 (data lookahead i64 1)
+(data following-byte i64 1)
 (data line-break i64 1)
 (data name-buffer i8 64)
 (data name-length i64 1)
@@ -54,20 +55,33 @@
 
 (word read-byte () (((u) input)) (getb))
 
-(word whitespace (c) 1
-  (bor (eq c 32) (bor (eq c 9) (bor (eq c 10) (eq c 13)))))
+(word newline (c) 1 (bor (eq c 10) (eq c 13)))
+
+(word whitespace (c) 1 (bor (eq c 32) (bor (eq c 9) (newline c))))
 
 ; Track whether whitespace since the last token contained a line break.
 (word advance () 0
   (local c)
   (set c (ld64 lookahead))
-  (if (bor (eq c 10) (eq c 13))
+  (if (newline c)
     (st64 1 line-break)
     (if (eq (whitespace c) 0) (st64 0 line-break)))
-  (st64 (read-byte) lookahead))
+  (st64 (ld64 following-byte) lookahead)
+  (st64 (read-byte) following-byte))
+
+(word line-comment () 1
+  (band (eq (ld64 lookahead) 47) (eq (ld64 following-byte) 47)))
+
+(word starts-space () 1 (bor (whitespace (ld64 lookahead)) (line-comment)))
+
+(word skip-line-comment () 0
+  ; Leave the newline for advance to record as a statement separator.
+  (while (band (ne (ld64 lookahead) -1) (eq (newline (ld64 lookahead)) 0))
+    (advance)))
 
 (word skip-space () 0
-  (while (whitespace (ld64 lookahead)) (advance)))
+  (while (starts-space)
+    (if (line-comment) (skip-line-comment) (advance))))
 
 (word expect-byte (expected) 0
   (if (ne (ld64 lookahead) expected) (exit 1))
@@ -627,7 +641,7 @@
 
 (word read-function-name () 0
   (expect-text kw-fn)
-  (if (eq (whitespace (ld64 lookahead)) 0) (exit 1))
+  (if (eq (starts-space) 0) (exit 1))
   (skip-space)
   (read-name))
 
@@ -699,6 +713,7 @@
   (st64 (add slot 1) function-count))
 
 (word read-program () 0
+  (st64 (read-byte) following-byte)
   (advance)
   (skip-space)
   (st64 1 helper-body)

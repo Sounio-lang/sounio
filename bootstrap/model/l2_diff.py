@@ -34,6 +34,7 @@ LOOP_ELSE_IF_CORPUS_SHA256 = "5e093875ad16f8cf52ea619eb19fcbd3ccfacb7d73e4ddb918
 EXPRESSION_ELSE_IF_CORPUS_SHA256 = "c97528d9488ac1c96ef3223593671af33c2c537fb2406f171dedd5d84830299b"
 HEX_CORPUS_SHA256 = "50c5d83bdd3b33477bd485e2deb46878a8076ed6860cd728aaca7658f7f9bbf2"
 BIN_OCT_CORPUS_SHA256 = "c4745b27a973f7d43f39514dd53cf4c92320c0628e90500398b9783c22bd508e"
+DECIMAL_SEPARATOR_CORPUS_SHA256 = "d2bc0de72adca0cf05e3dce07d64f54f008965a6398c396b370e31f1c38d0330"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -1325,6 +1326,43 @@ def check_decimal_separators(vm, compiler, work):
         source = f"fn main() -> i64 {{ {literal} }}".encode("ascii")
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == DECIMAL_SEPARATOR_CORPUS_SHA256, "the published decimal separator corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_line_comments(vm, compiler, work):
+    x = ("load", 0)
+    division = expected_expression_elf((84, 2, "/"))
+    cases = (
+        ("comments-around-program", b"// { ignored }\nfn main() -> i64 { 42 }// at EOF", expected_elf(42)),
+        ("comment-separates-function-keyword", b"fn// name follows\nmain() -> i64 { 42 }", expected_elf(42)),
+        ("comment-adjacent-to-division", b"fn main() -> i64 { 84/2// ignored / 0\n}", division),
+        ("comment-after-division-operator", b"fn main() -> i64 { 84 / // divisor follows\n2 }", division),
+        ("comment-terminates-statements",
+         b"fn main() -> i64 { var x=40// declaration\r\nx=x+2// assignment\rx }",
+         expected_expression_elf((40, x, 2, "+", ("store", 0), x), local_frame=True)),
+        ("comment-before-else",
+         b"fn main(// no parameters\n) -> // type follows\ni64 { if 1<2 {42}// next arm\nelse {0} }",
+         expected_expression_elf((1, 2, ("if", "<", (42,), (0,))))),
+        ("empty-comment-at-eof", b"fn main() -> i64 {42}//", expected_elf(42)),
+    )
+    digest = hashlib.sha256()
+    for name, source, expected in cases:
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("comment-eof-before-close", b"fn main() -> i64 { 42 // }"),
+        ("comment-only-program", b"// fn main() -> i64 { 42 }"),
+        ("single-trailing-slash", b"fn main() -> i64 { 42 }/"),
+        ("division-eof-before-operand", b"fn main() -> i64 { 42 /"),
+        ("comment-splits-comparison-operator", b"fn main() -> i64 { if 1=// split\n=1 {42} else {0} }"),
+        ("comment-splits-radix-literal", b"fn main() -> i64 { 0x// split\n2a }"),
+        ("block-comment-out-of-scope", b"fn main() -> i64 { /* ignored */ 42 }"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1445,6 +1483,7 @@ def main():
         hex_accepted, hex_refused, hex_digest = check_hex_literals(vm, compiler, work)
         radix_accepted, radix_refused, radix_digest = check_binary_and_octal_literals(vm, compiler, work)
         decimal_accepted, decimal_refused, decimal_digest = check_decimal_separators(vm, compiler, work)
+        comment_accepted, comment_refused, comment_digest = check_line_comments(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1490,6 +1529,8 @@ def main():
               f"bin_oct_corpus_sha256={radix_digest} "
               f"decimal_separator_acceptances={decimal_accepted} decimal_separator_refusals={decimal_refused} "
               f"decimal_separator_overflow_checks=1 decimal_separator_corpus_sha256={decimal_digest} "
+              f"line_comment_acceptances={comment_accepted} line_comment_refusals={comment_refused} "
+              f"line_comment_corpus_sha256={comment_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
