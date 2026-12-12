@@ -1,0 +1,283 @@
+//! stdlib/ssm/boxkite_cms_ssm.sio — Box-Kite 3-Timescale Continuum Memory SSM
+//!
+//! Partitions a single 16 x i64 (128-byte) sedenion state `h` using the 4
+//! orthogonal basis vectors of `Ann_R(e_3 + e_10)`:
+//!   - Tier 0: 12D protected long-term core `R_0(h) = (e_3 + e_10) * h` (`Delta R_0 == 0`).
+//!   - Tier 1 (`(1, 3, 1, 1)`): Medium-timescale session fiber driven by `eta1` +
+//!     exact division-free elliptic SL(2, Z) lift (`tr = 1, det(I - M) = 1 > 0`).
+//!   - Tier 2 (`(0, 2, 1, 2)`): Fast per-token TTT fiber receiving upper-triangular
+//!     Box-Kite associator cross-shear `sigma_{1->2}(h_t) >> 3` from Tier 0 + Tier 1,
+//!     plus fast plasticity `eta2` + elliptic SL(2, Z) lift (`tr = 0, det(I - M) = 2 > 0`).
+//!   - Surgical Tier-2-Only OOD Rollback: stores ONLY a `W = 256` scalar circular ring
+//!     buffer `(drive_t, eta1_t, eta2_t)` (zero `16 x i64` checkpoints) and rewinds ONLY
+//!     Tier 2 across `K` OOD steps via local 4-word Tier-1 inverse/forward shadow replay,
+//!     preserving 100% of Tier-1 session updates while restoring Tier 2 bit-for-bit to
+//!     what it would have been with `eta2_OOD = 0`.
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_boxkite_cms_step_i64,
+    sedenion_boxkite_cms_inverse_tier2_i64,
+    sedenion_boxkite_cms_step_tier2_only_i64,
+    sedenion_boxkite_get_u,
+    sedenion_boxkite_get_g,
+}
+
+pub struct BoxKiteCmsState {
+    pub h: SedenionAdaptationState,
+    pub step: i64,
+    pub sum_drive: i64,
+    pub ring_drive: [i64; 256],
+    pub ring_eta1: [i64; 256],
+    pub ring_eta2: [i64; 256],
+    pub ring_count: i64,
+    pub ewma_var: f64,
+    pub tau_ood: f64,
+    pub in_ood_burst: bool,
+    pub ood_burst_len: i64,
+    pub ood_rollbacks: i64,
+    pub total_steps_rolled_back: i64,
+}
+
+fn cms_seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn cms_abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// Reset a `BoxKiteCmsState` in place to the canonical certified seed.
+pub fn boxkite_cms_reset(s: &!BoxKiteCmsState, tau_ood: f64) with Mut {
+    var k: i64 = 0
+    while k < 16 {
+        (*s).h.coefficients[k as usize] = cms_seed_coeff(k)
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < 256 {
+        (*s).ring_drive[i as usize] = 0
+        (*s).ring_eta1[i as usize] = 0
+        (*s).ring_eta2[i as usize] = 0
+        i = i + 1
+    }
+    (*s).step = 0
+    (*s).sum_drive = 0
+    (*s).ring_count = 0
+    (*s).ewma_var = 0.0
+    (*s).tau_ood = tau_ood
+    (*s).in_ood_burst = false
+    (*s).ood_burst_len = 0
+    (*s).ood_rollbacks = 0
+    (*s).total_steps_rolled_back = 0
+}
+
+/// Initialize and return a fresh certified 3-Timescale `BoxKiteCmsState`.
+pub fn boxkite_cms_init(tau_ood: f64) -> BoxKiteCmsState with Mut {
+    var s = BoxKiteCmsState {
+        h: SedenionAdaptationState { coefficients: [0; 16] },
+        step: 0,
+        sum_drive: 0,
+        ring_drive: [0; 256],
+        ring_eta1: [0; 256],
+        ring_eta2: [0; 256],
+        ring_count: 0,
+        ewma_var: 0.0,
+        tau_ood: tau_ood,
+        in_ood_burst: false,
+        ood_burst_len: 0,
+        ood_rollbacks: 0,
+        total_steps_rolled_back: 0,
+    }
+    boxkite_cms_reset(&!s, tau_ood)
+    s
+}
+
+/// Read the protected primary-channel scalar `b_0 = h[6] + h[15]` inside `(e_3 + e_10) * h`.
+pub fn boxkite_cms_base_b0(s: &BoxKiteCmsState) -> i64 {
+    (*s).h.coefficients[6] + (*s).h.coefficients[15]
+}
+
+/// Read exact integer dark-fiber coordinate `ax in {0, 1, 2, 3}` inside `ker((e_3 + e_10) * -)`.
+pub fn boxkite_cms_dark_coord(s: &BoxKiteCmsState, ax: i64) -> i64 {
+    sedenion_boxkite_get_u(&(*s).h, ax)
+}
+
+/// Compute maximum interference across all 16 coordinates of `(e_3 + e_10) * h`
+/// relative to the analytical zero-leakage trajectory driven solely by `sum_drive`.
+pub fn boxkite_cms_protected_max_leak(s: &BoxKiteCmsState) -> i64 with Mut, Div, Panic {
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = cms_seed_coeff(k)
+        k = k + 1
+    }
+    var max_leak: i64 = 0
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        let expected0 = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        let extra = if k == 5 || k == 12 { 2 * (*s).sum_drive } else { 0 }
+        let got = si * (*s).h.coefficients[ii as usize] + sj * (*s).h.coefficients[jj as usize]
+        let leak = cms_abs_i64(got - (expected0 + extra))
+        if leak > max_leak { max_leak = leak }
+        k = k + 1
+    }
+    max_leak
+}
+
+/// Quantize a floating-point prediction residual into a bounded integer TTT update.
+pub fn boxkite_cms_quantize_residual(residual: f64, scale: f64, clip_abs: i64) -> i64 {
+    let scaled = residual * scale
+    var q = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        0 - ((0.0 - scaled + 0.5) as i64)
+    }
+    if q > clip_abs { q = clip_abs }
+    if q < (0 - clip_abs) { q = 0 - clip_abs }
+    q
+}
+
+/// Advance one certified 3-Timescale Box-Kite CMS step `(drive, eta1, eta2)`, update
+/// the `W=256` scalar circular ring buffer, and monitor fast Tier-2 variance `tau_ood`.
+///
+/// Returns:
+///   - `0`: nominal clean regime step
+///   - `1`: OOD variance excursion active (`in_ood_burst == true`)
+///   - `-1`: algebraic execution failure
+pub fn boxkite_cms_step(s: &!BoxKiteCmsState, drive: i64, eta1: i64, eta2: i64) -> i64 with Mut, Div, Panic {
+    let ok = sedenion_boxkite_cms_step_i64(
+        &!(*s).h,
+        drive,
+        eta1,
+        eta2,
+        1, 3, 1, 1,
+        0, 2, 1, 2
+    )
+    if !ok { return 0 - 1 }
+
+    let slot = (*s).step & 255
+    (*s).ring_drive[slot as usize] = drive
+    (*s).ring_eta1[slot as usize] = eta1
+    (*s).ring_eta2[slot as usize] = eta2
+    (*s).step = (*s).step + 1
+    (*s).sum_drive = (*s).sum_drive + drive
+    if (*s).ring_count < 256 {
+        (*s).ring_count = (*s).ring_count + 1
+    }
+
+    let inst_sq = (eta2 as f64) * (eta2 as f64)
+    (*s).ewma_var = 0.90 * (*s).ewma_var + 0.10 * inst_sq
+    if (*s).in_ood_burst || (*s).ewma_var > (*s).tau_ood || inst_sq > (*s).tau_ood {
+        (*s).in_ood_burst = true
+        (*s).ood_burst_len = (*s).ood_burst_len + 1
+        return 1
+    }
+    0
+}
+
+/// Surgical Tier-2-only checkpoint-free OOD rollback:
+/// Rewinds ONLY Tier 2 `(0, 2)` across `rollback_steps` using ONLY the `W=256` scalar
+/// `(drive, eta1, eta2)` ring buffer (local 4-word Tier-1 shadow trace recomputes exact
+/// historical `sigma_{1->2}` without mutating live Tier-0/Tier-1 slots), then replays
+/// Tier 2 across the same window with `eta2_OOD = 0`.
+/// Result: 100% of Tier-1 session updates preserved AND Tier 2 restored bit-for-bit!
+pub fn boxkite_cms_rollback_tier2_only_i64(s: &!BoxKiteCmsState, rollback_steps: i64) -> bool with Mut, Div, Panic {
+    if rollback_steps < 0 || rollback_steps > 256 || rollback_steps > (*s).ring_count {
+        return false
+    }
+    if rollback_steps == 0 {
+        (*s).in_ood_burst = false
+        (*s).ood_burst_len = 0
+        (*s).ewma_var = 0.0
+        return true
+    }
+
+    var sg0 = sedenion_boxkite_get_g(&(*s).h, 0)
+    var su1 = sedenion_boxkite_get_u(&(*s).h, 1)
+    var sv1 = sedenion_boxkite_get_u(&(*s).h, 3)
+
+    let end_step = (*s).step
+    let start_step = end_step - rollback_steps
+
+    // Pass 1: unwind Tier 2 `(0, 2)` backward using local Tier-1 shadow `(sg0, su1, sv1)`.
+    var cur_step = end_step - 1
+    while cur_step >= start_step {
+        let slot = cur_step & 255
+        let d_k = (*s).ring_drive[slot as usize]
+        let e1_k = (*s).ring_eta1[slot as usize]
+        let e2_k = (*s).ring_eta2[slot as usize]
+        let ok_inv = sedenion_boxkite_cms_inverse_tier2_i64(
+            &!(*s).h,
+            sg0,
+            su1,
+            sv1,
+            e2_k,
+            1, 3, 1, 1,
+            0, 2, 1, 2
+        )
+        if !ok_inv { return false }
+
+        sv1 = sv1 + 1 * su1
+        su1 = su1 - 1 * sv1
+        su1 = su1 - e1_k
+        sg0 = sg0 - d_k
+        cur_step = cur_step - 1
+    }
+
+    // Pass 2: replay Tier 2 forward across `[start_step, end_step)` with `eta2 = 0`.
+    cur_step = start_step
+    while cur_step < end_step {
+        let slot = cur_step & 255
+        let d_k = (*s).ring_drive[slot as usize]
+        let e1_k = (*s).ring_eta1[slot as usize]
+        sg0 = sg0 + d_k
+        su1 = su1 + e1_k
+        su1 = su1 + 1 * sv1
+        sv1 = sv1 - 1 * su1
+        let ok_fwd = sedenion_boxkite_cms_step_tier2_only_i64(
+            &!(*s).h,
+            sg0,
+            su1,
+            sv1,
+            0,
+            1, 3, 1, 1,
+            0, 2, 1, 2
+        )
+        if !ok_fwd { return false }
+        (*s).ring_eta2[slot as usize] = 0
+        cur_step = cur_step + 1
+    }
+
+    (*s).ood_rollbacks = (*s).ood_rollbacks + 1
+    (*s).total_steps_rolled_back = (*s).total_steps_rolled_back + rollback_steps
+    (*s).in_ood_burst = false
+    (*s).ood_burst_len = 0
+    (*s).ewma_var = 0.0
+    true
+}
+
+/// Variance-gated autonomous surgical Tier-2 rollback: once an active Tier-2 OOD burst
+/// reaches `burst_trigger_len` steps (`<= 256`), excises the fast OOD updates across
+/// the burst window while keeping 100% of Tier-0 and Tier-1 session updates intact.
+pub fn boxkite_cms_step_gated(
+    s: &!BoxKiteCmsState,
+    drive: i64,
+    eta1: i64,
+    eta2: i64,
+    burst_trigger_len: i64,
+) -> i64 with Mut, Div, Panic {
+    let status = boxkite_cms_step(s, drive, eta1, eta2)
+    if status < 0 { return status }
+    if (*s).in_ood_burst && (*s).ood_burst_len >= burst_trigger_len {
+        let ok = boxkite_cms_rollback_tier2_only_i64(s, (*s).ood_burst_len)
+        if !ok { return 0 - 1 }
+        return 2
+    }
+    status
+}
