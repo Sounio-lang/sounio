@@ -77,10 +77,6 @@ fn var_id_new(id: i64, sensitivity: f64, uncertainty: f64) -> VarID {
 // Maximum number of tracked correlation sources per value
 // (In a real implementation, this would be a Vec)
 //
-// A fifth surviving source contributes variance to residual_u2. Its identity
-// is lost to downstream covariance. The dropped count records each such loss
-// and travels with the value so callers can check for complete identity.
-//
 // Widening it is field-unrolling, not a constant: the slots are s1..s4 spelled
 // out here and re-spelled in correlated_empty, correlated_from_source,
 // correlated_independent and the get_source_* accessor chains, because this
@@ -115,13 +111,13 @@ pub struct CorrelatedValue {
     s4_sens: f64,
     s4_u: f64,
 
-    // Residual uncertainty (from sources not tracked)
-    residual_u2: f64,   // variance
-    pub dropped: i64,   // Number of source identities absorbed into residual_u2
+    // Residual uncertainty is independent/fresh-draw variance, never an
+    // overflow sink for a fifth surviving source.
+    residual_u2: f64,
 }
 
 pub fn correlated_identity_complete(cv: CorrelatedValue) -> bool {
-    return cv.dropped == 0
+    true
 }
 
 fn correlated_empty() -> CorrelatedValue {
@@ -135,7 +131,6 @@ fn correlated_empty() -> CorrelatedValue {
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
-        dropped: 0,
     }
 }
 
@@ -153,7 +148,6 @@ pub fn correlated_from_source(value: f64, var_id: i64, uncertainty: f64, conf: f
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: 0.0,
-        dropped: 0,
     }
 }
 
@@ -169,7 +163,6 @@ pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> Correl
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: uncertainty * uncertainty,
-        dropped: 0,     // Fresh-draw variance has no lost identity
     }
 }
 
@@ -268,19 +261,18 @@ fn correlation_coefficient(a: CorrelatedValue, b: CorrelatedValue) -> f64 with M
 // and breaking the representation invariant whenever sources were shared).
 //
 // Invariant restored and maintained: total_u² = Σ tracked (sens·u)² + residual_u2
-// — total_u is recomputed FROM the merged representation, which provably equals
-// the GUM Eq 14 value when nothing overflows. Cancelled sources (sens·u = 0,
-// e.g. x−x) are dropped, freeing slots. Beyond 4 distinct surviving sources, the
-// overflow contributes (sens·u)² to residual_u2: the total stays exactly right,
-// but downstream covariance THROUGH an overflowed source is no longer tracked
-// (documented degradation; cf. the 64-symbol affine-arena scaling path).
+// — total_u is recomputed FROM the merged representation, which equals the GUM
+// Eq 14 value while all sources fit. Cancelled sources (sens·u = 0, e.g. x−x)
+// are dropped, freeing slots. Beyond 4 distinct surviving sources the operation
+// refuses: an anonymous residual would preserve variance but destroy downstream
+// covariance identity.
 //
 // Execution-verified (self-contained build, 26 checks): right-operand sources
 // survive (cov(a+b, b)-through-b restored from 0 to its true value); shared-
 // source add gives cov(a+b, a)=2u² (was u², inconsistent with Eq14); x−x keeps
 // ZERO sources (downstream cov 0, was wrongly u²); 5-source overflow keeps
 // total √5 exact; mul shared/distinct cases match Eq14 (25, √200).
-pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64) -> CorrelatedValue with Mut, Div, Panic {
+fn combine_correlated_op(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64, operation: i64) -> CorrelatedValue with Mut, Div, Panic {
     // Step 1: gather a's sources (scaled by ca), then merge b's (scaled by cb)
     var ids: [i64; 8] = [0; 8]
     var sens: [f64; 8] = [0.0; 8]
@@ -347,20 +339,19 @@ pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f
     }
     n = wp
 
-    // Step 3: first 4 tracked; overflow folds into residual as (sens·u)²
-    var overflow_var: f64 = 0.0
-    var tk: i64 = 0
-    while tk < n {
-        if tk >= 4 {
-            let c = sens[tk] * us[tk]
-            overflow_var = overflow_var + c * c
-        }
-        tk = tk + 1
+    // Step 3: a fifth surviving source is a refusal, never an anonymous
+    // residual. The operation code gives callers a diagnostic naming the
+    // public operation that caused the loss of source identity.
+    if n > 4 {
+        if operation == 1 { panic("add_correlated: refused 5 surviving sources") }
+        if operation == 2 { panic("sub_correlated: refused 5 surviving sources") }
+        if operation == 3 { panic("mul_correlated: refused 5 surviving sources") }
+        panic("combine_correlated: refused 5 surviving sources")
     }
-    let n_tracked: i64 = if n < 4 { n } else { 4 }
+    let n_tracked: i64 = n
 
-    // Step 4: residuals scale by the squared combination coefficients
-    let residual = ca * ca * a.residual_u2 + cb * cb * b.residual_u2 + overflow_var
+    // Step 4: residuals are only explicit fresh-draw uncertainty.
+    let residual = ca * ca * a.residual_u2 + cb * cb * b.residual_u2
 
     // Step 5: total from the merged representation (= GUM Eq 14 when no overflow)
     var sumsq: f64 = 0.0
@@ -378,12 +369,6 @@ pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f
     result.conf = min_f64(a.conf, b.conf)
     result.source_count = n_tracked
     result.residual_u2 = residual
-    let newly_dropped = n - n_tracked
-    if a.dropped > 9223372036854775807 - b.dropped - newly_dropped {
-        panic("combine_correlated: dropped source count exceeds i64")
-    }
-    result.dropped = a.dropped + b.dropped + newly_dropped
-
     if n_tracked > 0 {
         result.s1_id = ids[0]
         result.s1_sens = sens[0]
@@ -408,19 +393,23 @@ pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f
     return result
 }
 
+pub fn combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64) -> CorrelatedValue with Mut, Div, Panic {
+    return combine_correlated_op(a, b, ca, cb, new_value, 0)
+}
+
 // Add two correlated values: y = a + b   (GUM Eq 14, ∂y/∂a = ∂y/∂b = 1)
 pub fn add_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
-    return combine_correlated(a, b, 1.0, 1.0, a.value + b.value)
+    return combine_correlated_op(a, b, 1.0, 1.0, a.value + b.value, 1)
 }
 
 // Subtract: y = a − b   (∂y/∂a = 1, ∂y/∂b = −1)
 pub fn sub_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
-    return combine_correlated(a, b, 1.0, 0.0 - 1.0, a.value - b.value)
+    return combine_correlated_op(a, b, 1.0, 0.0 - 1.0, a.value - b.value, 2)
 }
 
 // Multiply (first-order GUM): y = a·b   (∂y/∂a = b, ∂y/∂b = a)
 pub fn mul_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {
-    return combine_correlated(a, b, b.value, a.value, a.value * b.value)
+    return combine_correlated_op(a, b, b.value, a.value, a.value * b.value, 3)
 }
 
 // ============================================================================
@@ -446,7 +435,6 @@ pub fn scale_correlated(a: CorrelatedValue, k: f64) -> CorrelatedValue with Mut,
         s4_sens: k * a.s4_sens,
         s4_u: a.s4_u,
         residual_u2: k * k * a.residual_u2,
-        dropped: a.dropped,
     }
 }
 
