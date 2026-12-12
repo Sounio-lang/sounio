@@ -29,6 +29,22 @@ uses these ranges to finish each loop's analysis before checking its successor.
 The normal form of dimension exponents uses signed integers with 32-bit limbs.
 The gate gives evidence for the tested texts and the self-recompilation.
 
+## Verify the first L2 slice
+
+Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py` on Linux x86-64.
+The gate rebuilds L1 from the shipped L1₀ listing, assembles
+`bootstrap/roots/sporos/l2.sexp` with L1, and checks the generated SPR1 image
+with `spr1_check`.
+
+This slice accepts exactly `fn main() -> i64 { NN }`, with the spaces shown,
+two decimal digits and immediate EOF after the closing brace. It emits a
+freestanding ELF that exits with the input value. The gate runs all 100
+supported inputs, compares both emissions of each input with an independent
+ELF description, and compares their native behavior with `lean_single`.
+It also checks malformed programs and inputs outside this grammar. The two
+compilers have the same tested behavior within the slice and separate
+acceptance rules outside it.
+
 ## Decisions → bytes
 
 - 24: hand-written hex, format A. This directory.
