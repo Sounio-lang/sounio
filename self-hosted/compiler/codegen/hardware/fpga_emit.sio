@@ -9,19 +9,20 @@
 // Kernel selection: the first fn whose name is not "main".
 
 pub struct FpgaBuf {
-    pub data: [i8; 16384],
+    pub data: [i8; 65536],
     pub len: i64,
 }
 
 pub fn fpga_buf_new() -> FpgaBuf {
-    FpgaBuf { data: [0; 16384], len: 0 }
+    FpgaBuf { data: [0; 65536], len: 0 }
 }
 
 pub fn fpga_buf_push(buf: &!FpgaBuf, b: i8) with Mut, Panic {
-    if buf.len >= 0 && buf.len < 16384 {
-        buf.data[buf.len as usize] = b
-        buf.len = buf.len + 1
+    if buf.len < 0 || buf.len >= 65536 {
+        panic("SIO_FPGA_EMIT_FAIL: HLS output buffer overflow")
     }
+    buf.data[buf.len as usize] = b
+    buf.len = buf.len + 1
 }
 
 pub fn fpga_buf_push_str(buf: &!FpgaBuf, s: string) with Mut, Panic, Div, Alloc {
@@ -355,8 +356,1429 @@ pub fn fpga_indent(depth: i64) -> string with Mut, Panic, Div, Alloc {
     out
 }
 
+// ---- ADR-037 §16.2 Reversible Spatial HLS helpers ----
+
+pub fn fs_is_ident_ch(c: i64) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+pub fn fs_is_num_ch(c: i64) -> bool {
+    (c >= 48 && c <= 57) || c == 46
+}
+
+pub fn fs_strip_comment(line: string) -> string with Mut, Panic, Div, Alloc {
+    let t = fs_trim(line)
+    let cpos = fs_index_of(t, "//", 0)
+    let qpos = fs_index_of(t, "\"", 0)
+    if qpos >= 0 && (cpos < 0 || qpos < cpos) {
+        return t
+    }
+    if cpos >= 0 {
+        return fs_trim(fs_sub(t, 0, cpos))
+    }
+    t
+}
+
+pub fn fs_ident_used(haystack: string, ident: string) -> bool with Mut, Panic, Div, Alloc {
+    let n = str_len(haystack)
+    let m = str_len(ident)
+    if m == 0 || n < m { return false }
+    var pos: i64 = 0
+    while pos + m <= n {
+        let hit = fs_index_of(haystack, ident, pos)
+        if hit < 0 { return false }
+        var left_ok = true
+        if hit > 0 {
+            if fs_is_ident_ch(str_char_at(haystack, hit - 1) as i64) { left_ok = false }
+        }
+        var right_ok = true
+        if hit + m < n {
+            if fs_is_ident_ch(str_char_at(haystack, hit + m) as i64) { right_ok = false }
+        }
+        if left_ok && right_ok { return true }
+        pos = hit + 1
+    }
+    false
+}
+
+pub fn fpga_is_int_literal(s: string) -> bool with Mut, Panic, Div, Alloc {
+    let t = fs_trim(s)
+    let n = str_len(t)
+    if n == 0 { return false }
+    if fs_starts(t, "0x") || fs_starts(t, "0X") {
+        if n <= 2 { return false }
+        var i: i64 = 2
+        while i < n {
+            let c = str_char_at(t, i) as i64
+            let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+            if !ok { return false }
+            i = i + 1
+        }
+        return true
+    }
+    var i: i64 = 0
+    if str_char_at(t, 0) == 45 {
+        if n == 1 { return false }
+        i = 1
+    }
+    while i < n {
+        let c = str_char_at(t, i) as i64
+        if c < 48 || c > 57 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn fpga_strip_deref_and_borrows(s: string) -> string with Mut, Panic, Div, Alloc {
+    // 1. Replace `(*ident)` with `ident`.
+    var buf1 = fpga_buf_new()
+    var n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        if i + 2 < n && str_char_at(s, i) == 40 && str_char_at(s, i + 1) == 42 {
+            var k = i + 2
+            while k < n && fs_is_ident_ch(str_char_at(s, k) as i64) {
+                k = k + 1
+            }
+            if k > i + 2 && k < n && str_char_at(s, k) == 41 {
+                var m = i + 2
+                while m < k {
+                    fpga_buf_push(&!buf1, str_char_at(s, m) as i8)
+                    m = m + 1
+                }
+                i = k + 1
+                continue
+            }
+        }
+        fpga_buf_push(&!buf1, str_char_at(s, i) as i8)
+        i = i + 1
+    }
+    let s1 = fpga_buf_to_string(buf1)
+
+    // 2. Strip `&!` borrow prefixes and `&ident` argument borrows after `(` or `,`.
+    var buf2 = fpga_buf_new()
+    n = str_len(s1)
+    i = 0
+    while i < n {
+        let c = str_char_at(s1, i) as i64
+        if c == 38 && i + 1 < n && str_char_at(s1, i + 1) == 33 {
+            var prev_ok = true
+            if i > 0 {
+                let pc = str_char_at(s1, i - 1) as i64
+                if fs_is_ident_ch(pc) || pc == 41 || pc == 93 { prev_ok = false }
+            }
+            if prev_ok {
+                i = i + 2
+                while i < n && str_char_at(s1, i) == 32 { i = i + 1 }
+                continue
+            }
+        }
+        if c == 38 && i + 1 < n && fs_is_ident_ch(str_char_at(s1, i + 1) as i64) {
+            var p = i - 1
+            while p >= 0 && str_char_at(s1, p) == 32 { p = p - 1 }
+            if p < 0 || str_char_at(s1, p) == 40 || str_char_at(s1, p) == 44 {
+                i = i + 1
+                continue
+            }
+        }
+        fpga_buf_push(&!buf2, str_char_at(s1, i) as i8)
+        i = i + 1
+    }
+    fpga_buf_to_string(buf2)
+}
+
+pub fn fpga_lower_casts(s: string) -> string with Mut, Panic, Div, Alloc {
+    var cur = fs_remove_all(s, " as usize")
+    var guard: i64 = 0
+    while guard < 32 {
+        let pos = fs_index_of(cur, " as ", 0)
+        if pos < 0 { return cur }
+        guard = guard + 1
+        let n = str_len(cur)
+        var ty_start = pos + 4
+        while ty_start < n && str_char_at(cur, ty_start) == 32 { ty_start = ty_start + 1 }
+        var ty_end = ty_start
+        while ty_end < n && fs_is_ident_ch(str_char_at(cur, ty_end) as i64) {
+            ty_end = ty_end + 1
+        }
+        let ty = fs_sub(cur, ty_start, ty_end)
+        let cty = fpga_c_base(ty)
+        if cty == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported cast type") }
+
+        var op_end = pos
+        while op_end > 0 && str_char_at(cur, op_end - 1) == 32 { op_end = op_end - 1 }
+        var op_start = op_end
+        if op_end > 0 && str_char_at(cur, op_end - 1) == 41 {
+            var depth: i64 = 0
+            var k = op_end - 1
+            while k >= 0 {
+                let ch = str_char_at(cur, k) as i64
+                if ch == 41 { depth = depth + 1 }
+                if ch == 40 {
+                    depth = depth - 1
+                    if depth == 0 {
+                        op_start = k
+                        break
+                    }
+                }
+                k = k - 1
+            }
+            while op_start > 0 && fs_is_ident_ch(str_char_at(cur, op_start - 1) as i64) {
+                op_start = op_start - 1
+            }
+        } else if op_end > 0 && str_char_at(cur, op_end - 1) == 93 {
+            var depth: i64 = 0
+            var k = op_end - 1
+            while k >= 0 {
+                let ch = str_char_at(cur, k) as i64
+                if ch == 93 { depth = depth + 1 }
+                if ch == 91 {
+                    depth = depth - 1
+                    if depth == 0 {
+                        op_start = k
+                        break
+                    }
+                }
+                k = k - 1
+            }
+            while op_start > 0 && fs_is_ident_ch(str_char_at(cur, op_start - 1) as i64) {
+                op_start = op_start - 1
+            }
+        } else {
+            while op_start > 0 {
+                let ch = str_char_at(cur, op_start - 1) as i64
+                if fs_is_ident_ch(ch) || ch == 46 {
+                    op_start = op_start - 1
+                } else {
+                    break
+                }
+            }
+        }
+        if op_start >= op_end { panic("SIO_FPGA_EMIT_FAIL: malformed cast operand") }
+        let prefix = fs_sub(cur, 0, op_start)
+        let operand = fs_sub(cur, op_start, op_end)
+        let suffix = fs_sub(cur, ty_end, n)
+        cur = str_concat(str_concat(str_concat(str_concat(prefix, "static_cast<"), cty), ">("), str_concat(operand, str_concat(")", suffix)))
+    }
+    cur
+}
+
+pub fn fpga_find_top_brace(s: string, from: i64) -> i64 with Mut, Panic, Div {
+    let n = str_len(s)
+    var pdepth: i64 = 0
+    var bdepth: i64 = 0
+    var i = from
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        if c == 40 { pdepth = pdepth + 1 }
+        else if c == 41 { pdepth = pdepth - 1 }
+        else if c == 91 { bdepth = bdepth + 1 }
+        else if c == 93 { bdepth = bdepth - 1 }
+        else if c == 123 && pdepth == 0 && bdepth == 0 { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+pub fn fpga_lower_inline_if(s: string, depth: i64) -> string with Mut, Panic, Div, Alloc {
+    if depth > 16 { panic("SIO_FPGA_EMIT_FAIL: inline if nesting too deep") }
+    let t = fs_trim(s)
+    if !fs_starts(t, "if ") { return t }
+    let ob = fpga_find_top_brace(t, 3)
+    if ob < 0 { return t }
+    let cb = fs_match(t, ob, 123, 125)
+    if cb < 0 { return t }
+    let after = fs_trim(fs_sub(t, cb + 1, str_len(t)))
+    if !fs_starts(after, "else") { return t }
+    if str_len(after) > 4 {
+        let c4 = str_char_at(after, 4) as i64
+        if c4 != 32 && c4 != 123 { return t }
+    }
+    let after_else = fs_trim(fs_sub(after, 4, str_len(after)))
+    let cond = fpga_lower_inline_if(fs_trim(fs_sub(t, 3, ob)), depth + 1)
+    let then_e = fpga_lower_inline_if(fs_trim(fs_sub(t, ob + 1, cb)), depth + 1)
+    if fs_starts(after_else, "{") {
+        let ecb = fs_match(after_else, 0, 123, 125)
+        if ecb == str_len(after_else) - 1 {
+            let else_e = fpga_lower_inline_if(fs_trim(fs_sub(after_else, 1, ecb)), depth + 1)
+            return str_concat("((" , str_concat(cond, str_concat(") ? (", str_concat(then_e, str_concat(") : (", str_concat(else_e, "))"))))))
+        }
+    } else if fs_starts(after_else, "if ") {
+        let else_e = fpga_lower_inline_if(after_else, depth + 1)
+        if !fs_starts(else_e, "if ") {
+            return str_concat("((", str_concat(cond, str_concat(") ? (", str_concat(then_e, str_concat(") : (", str_concat(else_e, "))"))))))
+        }
+    }
+    t
+}
+
+pub fn fpga_lower_expr(expr: string) -> string with Mut, Panic, Div, Alloc {
+    let e1 = fpga_strip_deref_and_borrows(expr)
+    let e2 = fpga_lower_casts(e1)
+    fpga_lower_inline_if(e2, 0)
+}
+
+pub fn fpga_rev_decl_for(name: string, type_str: string) -> string with Mut, Panic, Div, Alloc {
+    var t = fs_trim(type_str)
+    var is_mut_ref = false
+    var is_ref = false
+    if fs_starts(t, "&!") {
+        is_mut_ref = true
+        t = fs_trim(fs_sub(t, 2, str_len(t)))
+    } else if fs_starts(t, "&") {
+        is_ref = true
+        t = fs_trim(fs_sub(t, 1, str_len(t)))
+    }
+    if fs_starts(t, "[") {
+        return fpga_decl_for(name, t)
+    }
+    let base = fpga_c_base(t)
+    if base == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported type") }
+    if is_mut_ref {
+        return str_concat(str_concat(base, "& "), name)
+    }
+    if is_ref {
+        return str_concat(str_concat("const ", base), str_concat("& ", name))
+    }
+    str_concat(str_concat(base, " "), name)
+}
+
+pub fn fpga_line_is_rev_fn(t: string) -> bool with Mut, Panic, Div {
+    fs_starts(t, "reversible fn ")
+        || fs_starts(t, "kernel reversible fn ")
+        || fs_starts(t, "reversible kernel fn ")
+        || fs_starts(t, "pub reversible fn ")
+        || fs_starts(t, "pub kernel reversible fn ")
+        || fs_starts(t, "pub reversible kernel fn ")
+}
+
+pub fn fpga_line_is_any_fn(t: string) -> bool with Mut, Panic, Div {
+    fpga_line_is_rev_fn(t)
+        || fs_starts(t, "fn ")
+        || fs_starts(t, "pub fn ")
+        || fs_starts(t, "kernel fn ")
+        || fs_starts(t, "pub kernel fn ")
+}
+
+pub fn fpga_fn_sig_tail(t: string) -> string with Mut, Panic, Div, Alloc {
+    var s = fs_trim(t)
+    if fs_starts(s, "pub ") { s = fs_trim(fs_sub(s, 4, str_len(s))) }
+    if fs_starts(s, "kernel ") { s = fs_trim(fs_sub(s, 7, str_len(s))) }
+    if fs_starts(s, "reversible ") { s = fs_trim(fs_sub(s, 11, str_len(s))) }
+    if fs_starts(s, "kernel ") { s = fs_trim(fs_sub(s, 7, str_len(s))) }
+    if !fs_starts(s, "fn ") { panic("SIO_FPGA_EMIT_FAIL: expected fn header") }
+    fs_trim(fs_sub(s, 3, str_len(s)))
+}
+
+pub fn fpga_count_braces_line(raw: string) -> i64 with Mut, Panic, Div, Alloc {
+    let t = fs_strip_comment(raw)
+    let n = str_len(t)
+    var delta: i64 = 0
+    var in_str = false
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(t, i) as i64
+        if c == 34 {
+            if i == 0 || str_char_at(t, i - 1) != 92 { in_str = !in_str }
+        } else if !in_str {
+            if c == 123 { delta = delta + 1 }
+            else if c == 125 { delta = delta - 1 }
+        }
+        i = i + 1
+    }
+    delta
+}
+
+pub fn fpga_src_has_reversible_fn(src: string) -> bool with Mut, Panic, Div, Alloc {
+    let nlines = fs_line_count(src)
+    var li: i64 = 0
+    while li < nlines {
+        let t = fs_strip_comment(fs_line_at(src, li))
+        if fpga_line_is_rev_fn(t) { return true }
+        li = li + 1
+    }
+    false
+}
+
+pub fn fpga_check_forbidden_tokens(t: string) with Mut, Panic, Div, Alloc {
+    if fs_contains(t, "\"") { panic("SIO_FPGA_EMIT_FAIL: string literals outside FPGA subset") }
+    if fs_starts(t, "while ") || fs_starts(t, "while(") || t == "while" {
+        panic("SIO_FPGA_EMIT_FAIL: while outside FPGA subset (use bounded for)")
+    }
+    if fs_contains(t, "print(") || fs_contains(t, "println(") || fs_contains(t, "print_int(") || fs_contains(t, "print_f64(") {
+        panic("SIO_FPGA_EMIT_FAIL: print outside FPGA subset")
+    }
+    if fs_contains(t, "std::fma") || fs_contains(t, "fma(") {
+        panic("SIO_FPGA_EMIT_FAIL: fma prohibited in deterministic HLS")
+    }
+}
+
+pub fn fpga_find_top_op(s: string, op: string) -> i64 with Mut, Panic, Div, Alloc {
+    let n = str_len(s)
+    let m = str_len(op)
+    var pdepth: i64 = 0
+    var bdepth: i64 = 0
+    var i: i64 = 0
+    while i + m <= n {
+        let c = str_char_at(s, i) as i64
+        if c == 40 { pdepth = pdepth + 1 }
+        else if c == 41 { pdepth = pdepth - 1 }
+        else if c == 91 { bdepth = bdepth + 1 }
+        else if c == 93 { bdepth = bdepth - 1 }
+        else if pdepth == 0 && bdepth == 0 {
+            if fs_sub(s, i, i + m) == op { return i }
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// Split a line on top-level ';' (count and item access).
+pub fn fpga_semi_count(s: string) -> i64 with Mut, Panic, Div, Alloc {
+    let t = fs_trim(s)
+    if str_len(t) == 0 { return 0 }
+    let n = str_len(t)
+    var cnt: i64 = 1
+    var pdepth: i64 = 0
+    var bdepth: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(t, i) as i64
+        if c == 40 { pdepth = pdepth + 1 }
+        else if c == 41 { pdepth = pdepth - 1 }
+        else if c == 91 { bdepth = bdepth + 1 }
+        else if c == 93 { bdepth = bdepth - 1 }
+        else if c == 59 && pdepth == 0 && bdepth == 0 {
+            if i + 1 < n { cnt = cnt + 1 }
+        }
+        i = i + 1
+    }
+    cnt
+}
+
+pub fn fpga_semi_at(s: string, idx: i64) -> string with Mut, Panic, Div, Alloc {
+    let t = fs_trim(s)
+    let n = str_len(t)
+    var cur: i64 = 0
+    var start: i64 = 0
+    var pdepth: i64 = 0
+    var bdepth: i64 = 0
+    var i: i64 = 0
+    while i <= n {
+        var split = false
+        if i == n {
+            split = true
+        } else {
+            let c = str_char_at(t, i) as i64
+            if c == 40 { pdepth = pdepth + 1 }
+            else if c == 41 { pdepth = pdepth - 1 }
+            else if c == 91 { bdepth = bdepth + 1 }
+            else if c == 93 { bdepth = bdepth - 1 }
+            else if c == 59 && pdepth == 0 && bdepth == 0 { split = true }
+        }
+        if split {
+            if cur == idx { return fs_trim(fs_sub(t, start, i)) }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    ""
+}
+
+// Parse fn signature into cret, pnames, pdecls, parrays (packed with '|').
+pub struct FpgaFnSig {
+    pub name: string,
+    pub cret: string,
+    pub pnames: string,
+    pub pdecls: string,
+    pub parrays: string,
+}
+
+pub fn fpga_parse_sig(sig_line: string, is_rev: bool) -> FpgaFnSig with Mut, Panic, Div, Alloc {
+    let tail0 = fpga_fn_sig_tail(sig_line)
+    let lp = fs_index_of(tail0, "(", 0)
+    if lp < 0 { panic("SIO_FPGA_EMIT_FAIL: signature missing '('") }
+    let name = fs_trim(fs_sub(tail0, 0, lp))
+    let rp = fs_match(tail0, lp, 40, 41)
+    if rp < 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced signature") }
+    let params_str = fs_sub(tail0, lp + 1, rp)
+    var ret_sio = ""
+    let ob_hdr = fs_index_of(tail0, "{", rp)
+    let hdr_end = if ob_hdr >= 0 { ob_hdr } else { str_len(tail0) }
+    let hdr_tail = fs_sub(tail0, 0, hdr_end)
+    let arrow = fs_index_of(hdr_tail, "->", rp)
+    if arrow >= 0 {
+        var rtail = fs_sub(hdr_tail, arrow + 2, str_len(hdr_tail))
+        let wpos = fs_index_of(rtail, " with", 0)
+        if wpos >= 0 { rtail = fs_sub(rtail, 0, wpos) }
+        ret_sio = fs_trim(rtail)
+    }
+    var cret = "void"
+    if ret_sio != "" {
+        cret = fpga_c_base(ret_sio)
+        if cret == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported return type") }
+    }
+    var pnames = ""
+    var pdecls = ""
+    var parrays = ""
+    let trimmed_params = fs_trim(params_str)
+    if str_len(trimmed_params) > 0 {
+        var start: i64 = 0
+        var depth: i64 = 0
+        var i: i64 = 0
+        let n = str_len(params_str)
+        while i <= n {
+            var at_end = false
+            var is_sep = false
+            if i == n { at_end = true; is_sep = true }
+            if !at_end {
+                let c = str_char_at(params_str, i) as i64
+                if c == 91 { depth = depth + 1 }
+                if c == 93 { depth = depth - 1 }
+                if c == 44 && depth == 0 { is_sep = true }
+            }
+            if is_sep {
+                let part = fs_trim(fs_sub(params_str, start, i))
+                if str_len(part) > 0 {
+                    let colon = fs_index_of(part, ":", 0)
+                    if colon < 0 { panic("SIO_FPGA_EMIT_FAIL: parameter needs name: type") }
+                    let pname = fs_trim(fs_sub(part, 0, colon))
+                    let ptype = fs_trim(fs_sub(part, colon + 1, str_len(part)))
+                    let decl = if is_rev { fpga_rev_decl_for(pname, ptype) } else { fpga_rev_decl_for(pname, ptype) }
+                    let is_arr = fpga_decl_is_array(decl)
+                    if str_len(pnames) > 0 {
+                        pnames = str_concat(pnames, "|")
+                        pdecls = str_concat(pdecls, "|")
+                        parrays = str_concat(parrays, "|")
+                    }
+                    pnames = str_concat(pnames, pname)
+                    pdecls = str_concat(pdecls, decl)
+                    if is_arr { parrays = str_concat(parrays, "1") } else { parrays = str_concat(parrays, "0") }
+                }
+                start = i + 1
+            }
+            i = i + 1
+        }
+    }
+    FpgaFnSig { name: name, cret: cret, pnames: pnames, pdecls: pdecls, parrays: parrays }
+}
+
+pub fn fpga_join_params(pdecls: string) -> string with Mut, Panic, Div, Alloc {
+    let pc = fs_pack_count(pdecls)
+    var joined = ""
+    var j: i64 = 0
+    while j < pc {
+        if j > 0 { joined = str_concat(joined, ", ") }
+        joined = str_concat(joined, fs_pack_get(pdecls, j))
+        j = j + 1
+    }
+    joined
+}
+
+// ---- Reversible AST statement table (for syntactic adjoint synthesis) ----
+// kind: 1=LET, 2=VAR, 3=ADD_ASSIGN, 4=SUB_ASSIGN, 5=XOR_ASSIGN, 6=SWAP,
+//       7=CALL, 8=INVERT_CALL, 9=IF_OPEN, 10=ELSE, 11=IF_CLOSE, 12=FOR_OPEN, 13=FOR_CLOSE
+
+pub struct FpgaRevBody {
+    pub count: i64,
+    pub kind: [i64; 512],
+    pub lhs: [string; 512],
+    pub rhs: [string; 512],
+    pub ty: [string; 512],
+    pub end_idx: [i64; 512],
+    pub aux_idx: [i64; 512],
+}
+
+pub fn fpga_rev_body_new() -> FpgaRevBody {
+    FpgaRevBody {
+        count: 0,
+        kind: [0; 512],
+        lhs: [""; 512],
+        rhs: [""; 512],
+        ty: [""; 512],
+        end_idx: [0; 512],
+        aux_idx: [0 - 1; 512],
+    }
+}
+
+pub fn fpga_rev_push(b: &!FpgaRevBody, k: i64, l: string, r: string, t: string) -> i64 with Mut, Panic {
+    if b.count >= 512 { panic("SIO_FPGA_EMIT_FAIL: reversible fn exceeds 512 statements") }
+    let idx = b.count
+    b.kind[idx as usize] = k
+    b.lhs[idx as usize] = l
+    b.rhs[idx as usize] = r
+    b.ty[idx as usize] = t
+    b.end_idx[idx as usize] = idx
+    b.aux_idx[idx as usize] = 0 - 1
+    b.count = idx + 1
+    idx
+}
+
+pub fn fpga_parse_rev_stmt(b: &!FpgaRevBody, raw_stmt: string, rev_fns: string, blk_stack: &![i64; 64], blk_top: &!i64) with Mut, Panic, Div, Alloc {
+    let t = fs_trim(raw_stmt)
+    if str_len(t) == 0 { return }
+    fpga_check_forbidden_tokens(t)
+    if t == "break" || t == "continue" || fs_starts(t, "return ") || t == "return" {
+        panic("SIO_FPGA_EMIT_FAIL: unstructured control flow in reversible fn")
+    }
+
+    if t == "} else {" {
+        if *blk_top <= 0 { panic("SIO_FPGA_EMIT_FAIL: unmatched } else {") }
+        let if_idx = (*blk_stack)[(*blk_top - 1) as usize]
+        if b.kind[if_idx as usize] != 9 { panic("SIO_FPGA_EMIT_FAIL: else without matching if") }
+        let e_idx = fpga_rev_push(b, 10, "", "", "")
+        b.aux_idx[if_idx as usize] = e_idx
+        return
+    }
+
+    if t == "}" || fs_starts(t, "} ensure ") {
+        if *blk_top <= 0 { panic("SIO_FPGA_EMIT_FAIL: unmatched closing brace") }
+        *blk_top = *blk_top - 1
+        let open_idx = (*blk_stack)[*blk_top as usize]
+        let okind = b.kind[open_idx as usize]
+        if okind == 9 {
+            let c_idx = fpga_rev_push(b, 11, "", "", "")
+            b.end_idx[open_idx as usize] = c_idx
+            if b.aux_idx[open_idx as usize] >= 0 {
+                b.end_idx[b.aux_idx[open_idx as usize] as usize] = c_idx
+            }
+            if fs_starts(t, "} ensure ") {
+                let q = fpga_lower_expr(fs_trim(fs_sub(t, 9, str_len(t))))
+                b.rhs[open_idx as usize] = q
+            }
+            return
+        } else if okind == 12 {
+            if fs_starts(t, "} ensure ") { panic("SIO_FPGA_EMIT_FAIL: ensure only valid on if") }
+            let c_idx = fpga_rev_push(b, 13, "", "", "")
+            b.end_idx[open_idx as usize] = c_idx
+            return
+        } else {
+            panic("SIO_FPGA_EMIT_FAIL: invalid block stack state")
+        }
+    }
+
+    if fs_starts(t, "for ") && fs_contains(t, " in ") && fs_ends(t, "{") {
+        let inpos = fs_index_of(t, " in ", 0)
+        let varname = fs_trim(fs_sub(t, 4, inpos))
+        let rng = fs_trim(fs_sub(t, inpos + 4, str_len(t) - 1))
+        var is_incl: i64 = 0
+        var dots = fs_index_of(rng, "..=", 0)
+        var dlen: i64 = 3
+        if dots >= 0 {
+            is_incl = 1
+        } else {
+            dots = fs_index_of(rng, "..", 0)
+            dlen = 2
+        }
+        if dots < 0 { panic("SIO_FPGA_EMIT_FAIL: for needs A..B range") }
+        let lo = fpga_lower_expr(fs_trim(fs_sub(rng, 0, dots)))
+        let hi = fpga_lower_expr(fs_trim(fs_sub(rng, dots + dlen, str_len(rng))))
+        let f_idx = fpga_rev_push(b, 12, varname, hi, lo)
+        b.aux_idx[f_idx as usize] = is_incl
+        if *blk_top >= 64 { panic("SIO_FPGA_EMIT_FAIL: block nesting > 64") }
+        (*blk_stack)[*blk_top as usize] = f_idx
+        *blk_top = *blk_top + 1
+        return
+    }
+
+    if fs_starts(t, "if ") && fs_ends(t, "{") {
+        let cond = fpga_lower_expr(fs_trim(fs_sub(t, 3, str_len(t) - 1)))
+        let if_idx = fpga_rev_push(b, 9, cond, cond, "")
+        if *blk_top >= 64 { panic("SIO_FPGA_EMIT_FAIL: block nesting > 64") }
+        (*blk_stack)[*blk_top as usize] = if_idx
+        *blk_top = *blk_top + 1
+        return
+    }
+
+    if fs_starts(t, "let ") || fs_starts(t, "var ") {
+        let k: i64 = if fs_starts(t, "let ") { 1 } else { 2 }
+        let rest = fs_sub(t, 4, str_len(t))
+        let eq = fpga_find_top_op(rest, "=")
+        if eq < 0 { panic("SIO_FPGA_EMIT_FAIL: declaration needs initializer") }
+        let lhs = fs_sub(rest, 0, eq)
+        let colon = fs_index_of(lhs, ":", 0)
+        var nm = fs_trim(lhs)
+        var ltype = ""
+        if colon >= 0 {
+            nm = fs_trim(fs_sub(lhs, 0, colon))
+            ltype = fs_trim(fs_sub(lhs, colon + 1, str_len(lhs)))
+        }
+        let rhs = fpga_lower_expr(fs_trim(fs_sub(rest, eq + 1, str_len(rest))))
+        let _ = fpga_rev_push(b, k, nm, rhs, ltype)
+        return
+    }
+
+    if fs_starts(t, "swap(") && fs_ends(t, ")") {
+        let inner = fs_sub(t, 5, str_len(t) - 1)
+        let comma = fpga_find_top_op(inner, ",")
+        if comma < 0 { panic("SIO_FPGA_EMIT_FAIL: swap requires two arguments") }
+        let a = fpga_lower_expr(fs_trim(fs_sub(inner, 0, comma)))
+        let b_arg = fpga_lower_expr(fs_trim(fs_sub(inner, comma + 1, str_len(inner))))
+        let _ = fpga_rev_push(b, 6, a, b_arg, "")
+        return
+    }
+
+    let add_p = fpga_find_top_op(t, "+=")
+    if add_p >= 0 {
+        let l = fpga_lower_expr(fs_trim(fs_sub(t, 0, add_p)))
+        let r = fpga_lower_expr(fs_trim(fs_sub(t, add_p + 2, str_len(t))))
+        let _ = fpga_rev_push(b, 3, l, r, "")
+        return
+    }
+    let sub_p = fpga_find_top_op(t, "-=")
+    if sub_p >= 0 {
+        let l = fpga_lower_expr(fs_trim(fs_sub(t, 0, sub_p)))
+        let r = fpga_lower_expr(fs_trim(fs_sub(t, sub_p + 2, str_len(t))))
+        let _ = fpga_rev_push(b, 4, l, r, "")
+        return
+    }
+    let xor_p = fpga_find_top_op(t, "^=")
+    if xor_p >= 0 {
+        let l = fpga_lower_expr(fs_trim(fs_sub(t, 0, xor_p)))
+        let r = fpga_lower_expr(fs_trim(fs_sub(t, xor_p + 2, str_len(t))))
+        let _ = fpga_rev_push(b, 5, l, r, "")
+        return
+    }
+
+    if fpga_find_top_op(t, "*=") >= 0 || fpga_find_top_op(t, "/=") >= 0 || fpga_find_top_op(t, "%=") >= 0 {
+        panic("SIO_FPGA_EMIT_FAIL: non-Abelian update in reversible fn")
+    }
+    if fpga_find_top_op(t, "=") >= 0 {
+        panic("SIO_FPGA_EMIT_FAIL: Landauer erasure (plain assignment) in reversible fn")
+    }
+
+    var is_inv_call = false
+    var call_str = t
+    if fs_starts(call_str, "invert ") {
+        is_inv_call = true
+        call_str = fs_trim(fs_sub(call_str, 7, str_len(call_str)))
+    } else if fs_starts(call_str, "call ") {
+        call_str = fs_trim(fs_sub(call_str, 5, str_len(call_str)))
+    }
+    let clp = fs_index_of(call_str, "(", 0)
+    if clp > 0 && fs_ends(call_str, ")") {
+        let crp = fs_match(call_str, clp, 40, 41)
+        if crp == str_len(call_str) - 1 {
+            let callee = fs_trim(fs_sub(call_str, 0, clp))
+            let pat = str_concat(str_concat("|", callee), "|")
+            if !fs_contains(rev_fns, pat) {
+                panic("SIO_FPGA_EMIT_FAIL: call to non-reversible fn inside reversible fn")
+            }
+            let args = fpga_lower_expr(fs_trim(fs_sub(call_str, clp + 1, crp)))
+            let ck: i64 = if is_inv_call { 8 } else { 7 }
+            let _ = fpga_rev_push(b, ck, callee, args, "")
+            return
+        }
+    }
+
+    panic("SIO_FPGA_EMIT_FAIL: unsupported statement in reversible fn")
+}
+
+pub fn fpga_decl_let_or_var(nm: string, ltype: string, rhs: string) -> string with Mut, Panic, Div, Alloc {
+    if ltype != "" {
+        return fpga_decl_for(nm, ltype)
+    }
+    if fpga_is_int_literal(rhs) {
+        return str_concat("int64_t ", nm)
+    }
+    str_concat("auto ", nm)
+}
+
+pub fn fpga_emit_rev_stmt_atomic(out: &!FpgaBuf, b: &FpgaRevBody, idx: i64, inv: bool, depth: i64) with Mut, Panic, Div, Alloc {
+    let k = (*b).kind[idx as usize]
+    let l = (*b).lhs[idx as usize]
+    let r = (*b).rhs[idx as usize]
+    let t = (*b).ty[idx as usize]
+    let ind = fpga_indent(depth)
+    if k == 1 || k == 2 {
+        let decl = fpga_decl_let_or_var(l, t, r)
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, decl)
+        fpga_buf_push_str(out, " = ")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, ";")
+    } else if k == 3 {
+        let helper = if inv { "__sio_rev_sub(" } else { "__sio_rev_add(" }
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, helper)
+        fpga_buf_push_str(out, l)
+        fpga_buf_push_str(out, ", ")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, ");")
+    } else if k == 4 {
+        let helper = if inv { "__sio_rev_add(" } else { "__sio_rev_sub(" }
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, helper)
+        fpga_buf_push_str(out, l)
+        fpga_buf_push_str(out, ", ")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, ");")
+    } else if k == 5 {
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, l)
+        fpga_buf_push_str(out, " ^= (")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, ");")
+    } else if k == 6 {
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, "{ auto _sio_swap_tmp = ")
+        fpga_buf_push_str(out, l)
+        fpga_buf_push_str(out, "; ")
+        fpga_buf_push_str(out, l)
+        fpga_buf_push_str(out, " = ")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_str(out, "; ")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, " = _sio_swap_tmp; }")
+    } else if k == 7 || k == 8 {
+        let emit_inv_sym = (k == 7 && inv) || (k == 8 && !inv)
+        fpga_buf_push_str(out, ind)
+        fpga_buf_push_str(out, l)
+        if emit_inv_sym { fpga_buf_push_str(out, "__rev_inv") }
+        fpga_buf_push_str(out, "(")
+        fpga_buf_push_str(out, r)
+        fpga_buf_push_line(out, ");")
+    }
+}
+
+pub fn fpga_emit_rev_fwd(out: &!FpgaBuf, b: &FpgaRevBody) with Mut, Panic, Div, Alloc {
+    var bdepth: i64 = 1
+    var i: i64 = 0
+    while i < (*b).count {
+        let k = (*b).kind[i as usize]
+        if k == 9 {
+            fpga_buf_push_str(out, fpga_indent(bdepth))
+            fpga_buf_push_str(out, "if (")
+            fpga_buf_push_str(out, (*b).lhs[i as usize])
+            fpga_buf_push_line(out, ") {")
+            bdepth = bdepth + 1
+        } else if k == 10 {
+            bdepth = bdepth - 1
+            fpga_buf_push_line(out, str_concat(fpga_indent(bdepth), "} else {"))
+            bdepth = bdepth + 1
+        } else if k == 11 || k == 13 {
+            bdepth = bdepth - 1
+            fpga_buf_push_line(out, str_concat(fpga_indent(bdepth), "}"))
+        } else if k == 12 {
+            let cmp = if (*b).aux_idx[i as usize] == 1 { " <= (" } else { " < (" }
+            fpga_buf_push_str(out, fpga_indent(bdepth))
+            fpga_buf_push_str(out, "for (int64_t ")
+            fpga_buf_push_str(out, (*b).lhs[i as usize])
+            fpga_buf_push_str(out, " = (")
+            fpga_buf_push_str(out, (*b).ty[i as usize])
+            fpga_buf_push_str(out, "); ")
+            fpga_buf_push_str(out, (*b).lhs[i as usize])
+            fpga_buf_push_str(out, cmp)
+            fpga_buf_push_str(out, (*b).rhs[i as usize])
+            fpga_buf_push_str(out, "); ")
+            fpga_buf_push_str(out, (*b).lhs[i as usize])
+            fpga_buf_push_line(out, "++) {")
+            bdepth = bdepth + 1
+        } else {
+            fpga_emit_rev_stmt_atomic(out, b, i, false, bdepth)
+        }
+        i = i + 1
+    }
+}
+
+pub fn fpga_rev_span_uses_ident(b: &FpgaRevBody, s_idx: i64, e_idx: i64, ident: string) -> bool with Mut, Panic, Div, Alloc {
+    var i = s_idx
+    while i <= e_idx {
+        let k = (*b).kind[i as usize]
+        if k == 1 || k == 2 {
+            if fs_ident_used((*b).rhs[i as usize], ident) { return true }
+        } else if k == 9 {
+            // In inverse body, IF_OPEN tests rhs (ensure cond).
+            if fs_ident_used((*b).rhs[i as usize], ident) { return true }
+        } else if k == 12 {
+            if fs_ident_used((*b).ty[i as usize], ident) || fs_ident_used((*b).rhs[i as usize], ident) { return true }
+        } else if k >= 3 && k <= 8 {
+            if fs_ident_used((*b).lhs[i as usize], ident) || fs_ident_used((*b).rhs[i as usize], ident) { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn fpga_emit_rev_inv_block(out: &!FpgaBuf, b: &FpgaRevBody, lo: i64, hi: i64, bdepth: i64) with Mut, Panic, Div, Alloc {
+    // Collect top-level statements in [lo, hi) in forward order.
+    var top_start: [i64; 512] = [0; 512]
+    var top_end: [i64; 512] = [0; 512]
+    var top_n: i64 = 0
+    var i = lo
+    while i < hi {
+        let k = (*b).kind[i as usize]
+        var e = i
+        if k == 9 || k == 12 {
+            e = (*b).end_idx[i as usize]
+        }
+        top_start[top_n as usize] = i
+        top_end[top_n as usize] = e
+        top_n = top_n + 1
+        i = e + 1
+    }
+
+    // Separate into rev_lets (last let first) and slots (non-let items reversed).
+    var rev_lets: [i64; 512] = [0; 512]
+    var let_n: i64 = 0
+    var slot_s: [i64; 512] = [0; 512]
+    var slot_e: [i64; 512] = [0; 512]
+    var slot_n: i64 = 0
+
+    var ti = top_n - 1
+    while ti >= 0 {
+        let s_i = top_start[ti as usize]
+        let e_i = top_end[ti as usize]
+        let k = (*b).kind[s_i as usize]
+        if k == 1 || k == 2 {
+            rev_lets[let_n as usize] = s_i
+            let_n = let_n + 1
+        } else {
+            slot_s[slot_n as usize] = s_i
+            slot_e[slot_n as usize] = e_i
+            slot_n = slot_n + 1
+        }
+        ti = ti - 1
+    }
+
+    // Insert each let right before its first use in the reversed block.
+    var li: i64 = 0
+    while li < let_n {
+        let l_idx = rev_lets[li as usize]
+        let lname = (*b).lhs[l_idx as usize]
+        var p: i64 = 0
+        while p < slot_n {
+            if fpga_rev_span_uses_ident(b, slot_s[p as usize], slot_e[p as usize], lname) {
+                var q = slot_n
+                while q > p {
+                    slot_s[q as usize] = slot_s[(q - 1) as usize]
+                    slot_e[q as usize] = slot_e[(q - 1) as usize]
+                    q = q - 1
+                }
+                slot_s[p as usize] = l_idx
+                slot_e[p as usize] = l_idx
+                slot_n = slot_n + 1
+                break
+            }
+            p = p + 1
+        }
+        li = li + 1
+    }
+
+    // Emit slots in order.
+    var sp: i64 = 0
+    while sp < slot_n {
+        let s_i = slot_s[sp as usize]
+        let e_i = slot_e[sp as usize]
+        let k = (*b).kind[s_i as usize]
+        if k == 9 {
+            let else_i = (*b).aux_idx[s_i as usize]
+            fpga_buf_push_str(out, fpga_indent(bdepth))
+            fpga_buf_push_str(out, "if (")
+            fpga_buf_push_str(out, (*b).rhs[s_i as usize])
+            fpga_buf_push_line(out, ") {")
+            if else_i >= 0 {
+                fpga_emit_rev_inv_block(out, b, s_i + 1, else_i, bdepth + 1)
+                fpga_buf_push_line(out, str_concat(fpga_indent(bdepth), "} else {"))
+                fpga_emit_rev_inv_block(out, b, else_i + 1, e_i, bdepth + 1)
+            } else {
+                fpga_emit_rev_inv_block(out, b, s_i + 1, e_i, bdepth + 1)
+            }
+            fpga_buf_push_line(out, str_concat(fpga_indent(bdepth), "}"))
+        } else if k == 12 {
+            let init_sub = if (*b).aux_idx[s_i as usize] == 1 { ")" } else { ") - 1" }
+            fpga_buf_push_str(out, fpga_indent(bdepth))
+            fpga_buf_push_str(out, "for (int64_t ")
+            fpga_buf_push_str(out, (*b).lhs[s_i as usize])
+            fpga_buf_push_str(out, " = (")
+            fpga_buf_push_str(out, (*b).rhs[s_i as usize])
+            fpga_buf_push_str(out, init_sub)
+            fpga_buf_push_str(out, "; ")
+            fpga_buf_push_str(out, (*b).lhs[s_i as usize])
+            fpga_buf_push_str(out, " >= (")
+            fpga_buf_push_str(out, (*b).ty[s_i as usize])
+            fpga_buf_push_str(out, "); ")
+            fpga_buf_push_str(out, (*b).lhs[s_i as usize])
+            fpga_buf_push_line(out, "--) {")
+            fpga_emit_rev_inv_block(out, b, s_i + 1, e_i, bdepth + 1)
+            fpga_buf_push_line(out, str_concat(fpga_indent(bdepth), "}"))
+        } else {
+            fpga_emit_rev_stmt_atomic(out, b, s_i, true, bdepth)
+        }
+        sp = sp + 1
+    }
+}
+
+pub fn fpga_emit_helper_stmt(out: &!FpgaBuf, raw_stmt: string, cret: string, bdepth: &!i64) with Mut, Panic, Div, Alloc {
+    let t = fs_trim(raw_stmt)
+    if str_len(t) == 0 { return }
+    fpga_check_forbidden_tokens(t)
+
+    if t == "}" {
+        *bdepth = *bdepth - 1
+        fpga_buf_push_line(out, str_concat(fpga_indent(*bdepth), "}"))
+        return
+    }
+    if t == "} else {" {
+        fpga_buf_push_line(out, str_concat(fpga_indent(*bdepth - 1), "} else {"))
+        return
+    }
+    if fs_starts(t, "} else if ") && fs_ends(t, "{") {
+        let cond = fpga_lower_expr(fs_trim(fs_sub(t, 10, str_len(t) - 1)))
+        fpga_buf_push_str(out, fpga_indent(*bdepth - 1))
+        fpga_buf_push_str(out, "} else if (")
+        fpga_buf_push_str(out, cond)
+        fpga_buf_push_line(out, ") {")
+        return
+    }
+    if fs_starts(t, "for ") && fs_contains(t, " in ") && fs_ends(t, "{") {
+        let inpos = fs_index_of(t, " in ", 0)
+        let varname = fs_trim(fs_sub(t, 4, inpos))
+        let rng = fs_trim(fs_sub(t, inpos + 4, str_len(t) - 1))
+        let dots = fs_index_of(rng, "..", 0)
+        if dots < 0 { panic("SIO_FPGA_EMIT_FAIL: for needs A..B range") }
+        let lo = fpga_lower_expr(fs_trim(fs_sub(rng, 0, dots)))
+        let hi = fpga_lower_expr(fs_trim(fs_sub(rng, dots + 2, str_len(rng))))
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, "for (int64_t ")
+        fpga_buf_push_str(out, varname)
+        fpga_buf_push_str(out, " = (")
+        fpga_buf_push_str(out, lo)
+        fpga_buf_push_str(out, "); ")
+        fpga_buf_push_str(out, varname)
+        fpga_buf_push_str(out, " < (")
+        fpga_buf_push_str(out, hi)
+        fpga_buf_push_str(out, "); ")
+        fpga_buf_push_str(out, varname)
+        fpga_buf_push_line(out, "++) {")
+        *bdepth = *bdepth + 1
+        return
+    }
+    if fs_starts(t, "if ") && fs_ends(t, "{") {
+        let cond = fpga_lower_expr(fs_trim(fs_sub(t, 3, str_len(t) - 1)))
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, "if (")
+        fpga_buf_push_str(out, cond)
+        fpga_buf_push_line(out, ") {")
+        *bdepth = *bdepth + 1
+        return
+    }
+
+    // Single-line `if cond { inner }` / `else if cond { inner }` / `else { inner }`.
+    if (fs_starts(t, "if ") || fs_starts(t, "else if ") || fs_starts(t, "else ")) && fs_ends(t, "}") {
+        let ob = fpga_find_top_brace(t, 0)
+        if ob > 0 {
+            let cb = fs_match(t, ob, 123, 125)
+            if cb == str_len(t) - 1 {
+                let hdr = fs_trim(fs_sub(t, 0, ob))
+                let inner = fs_trim(fs_sub(t, ob + 1, cb))
+                var c_hdr = ""
+                if fs_starts(hdr, "if ") {
+                    c_hdr = str_concat("if (", str_concat(fpga_lower_expr(fs_trim(fs_sub(hdr, 3, str_len(hdr)))), ") { "))
+                } else if fs_starts(hdr, "else if ") {
+                    c_hdr = str_concat("else if (", str_concat(fpga_lower_expr(fs_trim(fs_sub(hdr, 8, str_len(hdr)))), ") { "))
+                } else {
+                    c_hdr = "else { "
+                }
+                let l_inner = fpga_lower_expr(inner)
+                let single_eq = fs_contains(l_inner, "=") && !fs_contains(l_inner, "==") && !fs_contains(l_inner, ">=") && !fs_contains(l_inner, "<=") && !fs_contains(l_inner, "!=")
+                fpga_buf_push_str(out, fpga_indent(*bdepth))
+                fpga_buf_push_str(out, c_hdr)
+                if fs_starts(l_inner, "return ") || single_eq || cret == "void" {
+                    fpga_buf_push_str(out, l_inner)
+                    fpga_buf_push_line(out, "; }")
+                } else {
+                    fpga_buf_push_str(out, "return ")
+                    fpga_buf_push_str(out, l_inner)
+                    fpga_buf_push_line(out, "; }")
+                }
+                return
+            }
+        }
+    }
+
+    if fs_starts(t, "var ") || fs_starts(t, "let ") {
+        let rest = fs_sub(t, 4, str_len(t))
+        let eq = fpga_find_top_op(rest, "=")
+        if eq < 0 { panic("SIO_FPGA_EMIT_FAIL: declaration needs initializer") }
+        let lhs = fs_sub(rest, 0, eq)
+        let colon = fs_index_of(lhs, ":", 0)
+        var nm = fs_trim(lhs)
+        var ltype = ""
+        if colon >= 0 {
+            nm = fs_trim(fs_sub(lhs, 0, colon))
+            ltype = fs_trim(fs_sub(lhs, colon + 1, str_len(lhs)))
+        }
+        let rhs = fpga_lower_expr(fs_trim(fs_sub(rest, eq + 1, str_len(rest))))
+        let decl = fpga_decl_let_or_var(nm, ltype, rhs)
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, decl)
+        fpga_buf_push_str(out, " = ")
+        fpga_buf_push_str(out, rhs)
+        fpga_buf_push_line(out, ";")
+        return
+    }
+    if fs_starts(t, "return ") {
+        let rv = fpga_lower_expr(fs_trim(fs_sub(t, 7, str_len(t))))
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, "return ")
+        fpga_buf_push_str(out, rv)
+        fpga_buf_push_line(out, ";")
+        return
+    }
+    let lowered = fpga_lower_expr(t)
+    let single_eq = fs_contains(lowered, "=") && !fs_contains(lowered, "==") && !fs_contains(lowered, ">=") && !fs_contains(lowered, "<=") && !fs_contains(lowered, "!=")
+    if single_eq {
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, lowered)
+        fpga_buf_push_line(out, ";")
+    } else {
+        if cret == "void" { panic("SIO_FPGA_EMIT_FAIL: bare expression in void fn") }
+        fpga_buf_push_str(out, fpga_indent(*bdepth))
+        fpga_buf_push_str(out, "return ")
+        fpga_buf_push_str(out, lowered)
+        fpga_buf_push_line(out, ";")
+    }
+}
+
+pub fn fpga_has_unclosed_delim(s: string) -> bool with Mut, Panic, Div {
+    let n = str_len(s)
+    var pd: i64 = 0
+    var bd: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let c = str_char_at(s, i) as i64
+        if c == 40 { pd = pd + 1 }
+        else if c == 41 { pd = pd - 1 }
+        else if c == 91 { bd = bd + 1 }
+        else if c == 93 { bd = bd - 1 }
+        i = i + 1
+    }
+    pd > 0 || bd > 0
+}
+
+pub fn fpga_line_starts_cont_op(nxt: string) -> bool with Mut, Panic, Div, Alloc {
+    let t = fs_trim(nxt)
+    if str_len(t) == 0 { return false }
+    fs_starts(t, "+ ") || fs_starts(t, "- ") || fs_starts(t, "* ")
+        || fs_starts(t, "/ ") || fs_starts(t, "% ")
+        || fs_starts(t, "&& ") || fs_starts(t, "|| ")
+        || fs_starts(t, "& ") || fs_starts(t, "| ") || fs_starts(t, "^ ")
+}
+
+pub fn fpga_emit_hls_reversible(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    let nlines = fs_line_count(src)
+    var fn_sig: [string; 64] = [""; 64]
+    var fn_start: [i64; 64] = [0; 64]
+    var fn_end: [i64; 64] = [0; 64]
+    var fn_is_rev: [bool; 64] = [false; 64]
+    var fn_needed: [bool; 64] = [false; 64]
+    var fn_name: [string; 64] = [""; 64]
+    var fn_inline_body: [string; 64] = [""; 64]
+    var fn_count: i64 = 0
+    var rev_fns = "|"
+
+    var li: i64 = 0
+    while li < nlines {
+        let t = fs_strip_comment(fs_line_at(src, li))
+        if fpga_line_is_any_fn(t) {
+            var sig_full = t
+            var sig_li = li
+            while !fs_contains(sig_full, "{") && sig_li + 1 < nlines {
+                sig_li = sig_li + 1
+                let nxt = fs_strip_comment(fs_line_at(src, sig_li))
+                if str_len(nxt) > 0 {
+                    sig_full = str_concat(str_concat(sig_full, " "), nxt)
+                }
+            }
+            let is_rev = fpga_line_is_rev_fn(sig_full)
+            let sig = fpga_parse_sig(sig_full, is_rev)
+            var d: i64 = fpga_count_braces_line(fs_line_at(src, sig_li))
+            let start_li = sig_li + 1
+            var cur = start_li
+            while cur < nlines && d > 0 {
+                d = d + fpga_count_braces_line(fs_line_at(src, cur))
+                cur = cur + 1
+            }
+            if d != 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced braces in function") }
+            if sig.name != "main" {
+                if fn_count >= 64 { panic("SIO_FPGA_EMIT_FAIL: too many functions (> 64)") }
+                fn_sig[fn_count as usize] = sig_full
+                if cur == start_li {
+                    // Single-line function `{ body }`.
+                    let ob = fpga_find_top_brace(sig_full, 0)
+                    let cb = fs_match(sig_full, ob, 123, 125)
+                    fn_inline_body[fn_count as usize] = fs_trim(fs_sub(sig_full, ob + 1, cb))
+                    fn_start[fn_count as usize] = sig_li
+                    fn_end[fn_count as usize] = sig_li
+                } else {
+                    fn_inline_body[fn_count as usize] = ""
+                    fn_start[fn_count as usize] = start_li
+                    fn_end[fn_count as usize] = cur - 1
+                }
+                fn_is_rev[fn_count as usize] = is_rev
+                fn_needed[fn_count as usize] = is_rev
+                fn_name[fn_count as usize] = sig.name
+                if is_rev {
+                    rev_fns = str_concat(rev_fns, str_concat(sig.name, "|"))
+                }
+                fn_count = fn_count + 1
+            }
+            li = cur
+        } else {
+            li = li + 1
+        }
+    }
+
+    // Call-graph reachability from `reversible fn`s (ignore host-only helpers used solely by `main`).
+    var changed = true
+    while changed {
+        changed = false
+        var ci: i64 = 0
+        while ci < fn_count {
+            if fn_needed[ci as usize] {
+                var cj: i64 = 0
+                while cj < fn_count {
+                    if !fn_needed[cj as usize] && !fn_is_rev[cj as usize] {
+                        let callee_call = str_concat(fn_name[cj as usize], "(")
+                        var hit = false
+                        if str_len(fn_inline_body[ci as usize]) > 0 {
+                            if fs_contains(fn_inline_body[ci as usize], callee_call) { hit = true }
+                        } else {
+                            var k = fn_start[ci as usize]
+                            let kend = fn_end[ci as usize]
+                            while k < kend && !hit {
+                                let lt = fs_strip_comment(fs_line_at(src, k))
+                                if fs_contains(lt, callee_call) { hit = true }
+                                k = k + 1
+                            }
+                        }
+                        if hit {
+                            fn_needed[cj as usize] = true
+                            changed = true
+                        }
+                    }
+                    cj = cj + 1
+                }
+            }
+            ci = ci + 1
+        }
+    }
+
+    var out = fpga_buf_new()
+    fpga_buf_push_line(&!out, "// Generated by souc --target fpga-u250 (ADR-037 §16.2 dual reversible HLS).")
+    fpga_buf_push_line(&!out, "#ifndef __SYNTHESIS__")
+    fpga_buf_push_line(&!out, "#if defined(__GNUC__) || defined(__clang__)")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic push")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic ignored \"-Wunknown-pragmas\"")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#pragma STDC FP_CONTRACT OFF")
+    fpga_buf_push_line(&!out, "#include <cstdint>")
+    fpga_buf_push_line(&!out, "#include <cstddef>")
+    fpga_buf_push_line(&!out, "#include <cmath>")
+    fpga_buf_push_line(&!out, "")
+    if fs_contains(src, "qlift_rn(") {
+        fpga_buf_push_line(&!out, "inline int64_t qlift_rn(double val, int64_t scale) {")
+        fpga_buf_push_line(&!out, "#pragma HLS INLINE")
+        fpga_buf_push_line(&!out, "    double scaled = val * static_cast<double>(scale);")
+        fpga_buf_push_line(&!out, "    return static_cast<int64_t>(std::llrint(scaled));")
+        fpga_buf_push_line(&!out, "}")
+        fpga_buf_push_line(&!out, "")
+    }
+    fpga_buf_push_line(&!out, "template <typename T, typename U>")
+    fpga_buf_push_line(&!out, "static inline void __sio_rev_add(T& lhs, U rhs) {")
+    fpga_buf_push_line(&!out, "#pragma HLS INLINE")
+    fpga_buf_push_line(&!out, "    lhs = static_cast<T>(static_cast<uint64_t>(lhs) + static_cast<uint64_t>(static_cast<T>(rhs)));")
+    fpga_buf_push_line(&!out, "}")
+    fpga_buf_push_line(&!out, "")
+    fpga_buf_push_line(&!out, "template <typename T, typename U>")
+    fpga_buf_push_line(&!out, "static inline void __sio_rev_sub(T& lhs, U rhs) {")
+    fpga_buf_push_line(&!out, "#pragma HLS INLINE")
+    fpga_buf_push_line(&!out, "    lhs = static_cast<T>(static_cast<uint64_t>(lhs) - static_cast<uint64_t>(static_cast<T>(rhs)));")
+    fpga_buf_push_line(&!out, "}")
+    fpga_buf_push_line(&!out, "")
+
+    // Forward declarations for reachable helpers & dual reversible entrypoints.
+    var fi: i64 = 0
+    while fi < fn_count {
+        if fn_needed[fi as usize] {
+            let sig = fpga_parse_sig(fn_sig[fi as usize], fn_is_rev[fi as usize])
+            let joined = fpga_join_params(sig.pdecls)
+            if fn_is_rev[fi as usize] {
+                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, sig.cret)
+                fpga_buf_push_str(&!out, " ")
+                fpga_buf_push_str(&!out, sig.name)
+                fpga_buf_push_str(&!out, "(")
+                fpga_buf_push_str(&!out, joined)
+                fpga_buf_push_line(&!out, ");")
+
+                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, sig.cret)
+                fpga_buf_push_str(&!out, " ")
+                fpga_buf_push_str(&!out, sig.name)
+                fpga_buf_push_str(&!out, "__rev_inv(")
+                fpga_buf_push_str(&!out, joined)
+                fpga_buf_push_line(&!out, ");")
+            } else {
+                fpga_buf_push_str(&!out, "static inline ")
+                fpga_buf_push_str(&!out, sig.cret)
+                fpga_buf_push_str(&!out, " ")
+                fpga_buf_push_str(&!out, sig.name)
+                fpga_buf_push_str(&!out, "(")
+                fpga_buf_push_str(&!out, joined)
+                fpga_buf_push_line(&!out, ");")
+            }
+        }
+        fi = fi + 1
+    }
+    fpga_buf_push_line(&!out, "")
+
+    // Emit reachable pure helper functions first.
+    fi = 0
+    while fi < fn_count {
+        if fn_needed[fi as usize] && !fn_is_rev[fi as usize] {
+            let sig = fpga_parse_sig(fn_sig[fi as usize], false)
+            let joined = fpga_join_params(sig.pdecls)
+            fpga_buf_push_str(&!out, "static inline ")
+            fpga_buf_push_str(&!out, sig.cret)
+            fpga_buf_push_str(&!out, " ")
+            fpga_buf_push_str(&!out, sig.name)
+            fpga_buf_push_str(&!out, "(")
+            fpga_buf_push_str(&!out, joined)
+            fpga_buf_push_line(&!out, ") {")
+            fpga_buf_push_line(&!out, "    #pragma HLS INLINE")
+            var bdepth: i64 = 1
+            if str_len(fn_inline_body[fi as usize]) > 0 {
+                let sc = fpga_semi_count(fn_inline_body[fi as usize])
+                var si: i64 = 0
+                while si < sc {
+                    fpga_emit_helper_stmt(&!out, fpga_semi_at(fn_inline_body[fi as usize], si), sig.cret, &!bdepth)
+                    si = si + 1
+                }
+            } else {
+                var k = fn_start[fi as usize]
+                let kend = fn_end[fi as usize]
+                while k < kend {
+                    var raw_t = fs_strip_comment(fs_line_at(src, k))
+                    if str_len(raw_t) > 0 {
+                        while k + 1 < kend {
+                            let nxt_t = fs_strip_comment(fs_line_at(src, k + 1))
+                            if fpga_has_unclosed_delim(raw_t) || fpga_line_starts_cont_op(nxt_t) {
+                                k = k + 1
+                                if str_len(nxt_t) > 0 {
+                                    raw_t = str_concat(str_concat(raw_t, " "), nxt_t)
+                                }
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    let sc = fpga_semi_count(raw_t)
+                    var si: i64 = 0
+                    while si < sc {
+                        fpga_emit_helper_stmt(&!out, fpga_semi_at(raw_t, si), sig.cret, &!bdepth)
+                        si = si + 1
+                    }
+                    k = k + 1
+                }
+            }
+            if bdepth != 1 { panic("SIO_FPGA_EMIT_FAIL: unbalanced braces in helper fn") }
+            fpga_buf_push_line(&!out, "}")
+            fpga_buf_push_line(&!out, "")
+        }
+        fi = fi + 1
+    }
+
+    // Emit dual forward + synthesized __rev_inv entrypoints for each reversible fn.
+    fi = 0
+    while fi < fn_count {
+        if fn_is_rev[fi as usize] {
+            let sig = fpga_parse_sig(fn_sig[fi as usize], true)
+            let joined = fpga_join_params(sig.pdecls)
+            var body = fpga_rev_body_new()
+            var blk_stack: [i64; 64] = [0; 64]
+            var blk_top: i64 = 0
+
+            var k = fn_start[fi as usize]
+            let kend = fn_end[fi as usize]
+            while k < kend {
+                var raw_t = fs_strip_comment(fs_line_at(src, k))
+                if str_len(raw_t) > 0 {
+                    while k + 1 < kend {
+                        let nxt_t = fs_strip_comment(fs_line_at(src, k + 1))
+                        if fpga_has_unclosed_delim(raw_t) || fpga_line_starts_cont_op(nxt_t) {
+                            k = k + 1
+                            if str_len(nxt_t) > 0 {
+                                raw_t = str_concat(str_concat(raw_t, " "), nxt_t)
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                let sc = fpga_semi_count(raw_t)
+                var si: i64 = 0
+                while si < sc {
+                    fpga_parse_rev_stmt(&!body, fpga_semi_at(raw_t, si), rev_fns, &!blk_stack, &!blk_top)
+                    si = si + 1
+                }
+                k = k + 1
+            }
+            if blk_top != 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced braces in reversible fn") }
+
+            // Emit forward and inverse entrypoints (pass=0 -> fwd, pass=1 -> inv).
+            var pass: i64 = 0
+            while pass < 2 {
+                fpga_buf_push_str(&!out, "extern \"C\" ")
+                fpga_buf_push_str(&!out, sig.cret)
+                fpga_buf_push_str(&!out, " ")
+                fpga_buf_push_str(&!out, sig.name)
+                if pass == 1 { fpga_buf_push_str(&!out, "__rev_inv") }
+                fpga_buf_push_str(&!out, "(")
+                fpga_buf_push_str(&!out, joined)
+                fpga_buf_push_line(&!out, ") {")
+                let pc = fs_pack_count(sig.pnames)
+                var j: i64 = 0
+                while j < pc {
+                    let pname = fs_pack_get(sig.pnames, j)
+                    if fs_pack_get(sig.parrays, j) == "1" {
+                        fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS INTERFACE m_axi port=", pname), " offset=slave bundle=gmem"))
+                        fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS ARRAY_PARTITION variable=", pname), " complete dim=1"))
+                    } else {
+                        fpga_buf_push_line(&!out, str_concat("    #pragma HLS INTERFACE s_axilite port=", pname))
+                    }
+                    j = j + 1
+                }
+                if sig.cret != "void" {
+                    fpga_buf_push_line(&!out, "    #pragma HLS INTERFACE s_axilite port=return")
+                }
+                fpga_buf_push_line(&!out, "    #pragma HLS PIPELINE II=1")
+                if pass == 0 {
+                    fpga_emit_rev_fwd(&!out, &body)
+                } else {
+                    fpga_emit_rev_inv_block(&!out, &body, 0, body.count, 1)
+                }
+                fpga_buf_push_line(&!out, "}")
+                fpga_buf_push_line(&!out, "")
+                pass = pass + 1
+            }
+        }
+        fi = fi + 1
+    }
+
+    fpga_buf_push_line(&!out, "#ifndef __SYNTHESIS__")
+    fpga_buf_push_line(&!out, "#if defined(__GNUC__) || defined(__clang__)")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic pop")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#endif")
+    out
+}
+
 // Translate one kernel source (subset v0) to Vitis HLS C++.
-pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+pub fn fpga_emit_hls_subset_v0(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
     // Phase A: locate the kernel (first fn that is not main).
     var found = false
     var kernel = ""
@@ -504,12 +1926,6 @@ pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
                     if dots < 0 { panic("SIO_FPGA_EMIT_FAIL: for needs A..B range") }
                     let lo = fs_trim(fs_sub(rng, 0, dots))
                     let hi = fs_trim(fs_sub(rng, dots + 2, str_len(rng)))
-                    var fl = "for (int64_t "
-                    fl = str_concat(str_concat(fl, varname), " = ")
-                    fl = str_concat(str_concat(fl, lo), "; ")
-                    fl = str_concat(str_concat(fl, varname), " < ")
-                    fl = str_concat(str_concat(fl, hi), "; ")
-                    fl = str_concat(str_concat(fl, varname), "++) {")
                     fpga_buf_push_str(&!out, fpga_indent(bdepth))
                     fpga_buf_push_str(&!out, "for (int64_t ")
                     fpga_buf_push_str(&!out, varname)
@@ -561,14 +1977,14 @@ pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
                     let single_eq = fs_contains(t, "=") && !fs_contains(t, "==") && !fs_contains(t, ">=") && !fs_contains(t, "<=") && !fs_contains(t, "!=")
                     if single_eq {
                         fpga_buf_push_str(&!out, fpga_indent(bdepth))
-                    fpga_buf_push_str(&!out, t)
-                    fpga_buf_push_line(&!out, ";")
+                        fpga_buf_push_str(&!out, t)
+                        fpga_buf_push_line(&!out, ";")
                     } else {
                         if cret == "void" { panic("SIO_FPGA_EMIT_FAIL: bare expression in void kernel") }
                         fpga_buf_push_str(&!out, fpga_indent(bdepth))
-                    fpga_buf_push_str(&!out, "return ")
-                    fpga_buf_push_str(&!out, t)
-                    fpga_buf_push_line(&!out, ";")
+                        fpga_buf_push_str(&!out, "return ")
+                        fpga_buf_push_str(&!out, t)
+                        fpga_buf_push_line(&!out, ";")
                     }
                 }
             }
@@ -576,6 +1992,13 @@ pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
     }
     if bdepth != 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced braces in kernel") }
     out
+}
+
+pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    if fpga_src_has_reversible_fn(src) {
+        return fpga_emit_hls_reversible(src)
+    }
+    fpga_emit_hls_subset_v0(src)
 }
 
 pub fn fpga_emit_hls(src: string) -> string with Mut, Panic, Div, Alloc {
