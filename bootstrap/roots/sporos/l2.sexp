@@ -174,39 +174,38 @@
   (if (eq prefix 120) (ret 16))
   0)
 
-; The radix prefix has already been consumed.
-(word read-prefixed-literal (limit radix) 1
-  (local result digit)
-  (set result 0)
-  (set digit (hex-digit (ld64 lookahead)))
-  (if (leu radix digit) (exit 1))
-  (while (ltu digit radix)
+; At least one digit has been consumed, so an underscore may precede the next.
+(word read-literal-tail (limit radix result) 1
+  (local digit separated)
+  (while 1
+    (set separated (eq (ld64 lookahead) 95))
+    (if separated (advance))
+    (set digit (hex-digit (ld64 lookahead)))
+    (if (leu radix digit)
+      (do (if (bor separated (decimal-digit (ld64 lookahead))) (exit 1))
+          (ret result)))
     (if (ltu (divu (sub limit digit) radix) result) (exit 1))
     (set result (add (mul result radix) digit))
-    (advance)
-    (set digit (hex-digit (ld64 lookahead)))
-    (if (eq (ld64 lookahead) 95)
-      (do (advance)
-          (set digit (hex-digit (ld64 lookahead)))
-          (if (leu radix digit) (exit 1)))))
-  (if (decimal-digit (ld64 lookahead)) (exit 1))
+    (advance))
   result)
 
+(word read-literal-digits (limit radix) 1
+  (local digit)
+  (set digit (hex-digit (ld64 lookahead)))
+  (if (leu radix digit) (exit 1))
+  (advance)
+  (read-literal-tail limit radix digit))
+
 (word read-literal (limit) 1
-  (local result digit radix)
+  (local radix)
   (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
   (if (eq (ld64 lookahead) 48)
     (do (advance)
         (set radix (literal-radix (ld64 lookahead)))
         (if (ne radix 0)
-          (do (advance) (ret (read-prefixed-literal limit radix))))))
-  (set result 0)
-  (while (decimal-digit (ld64 lookahead))
-    (set digit (sub (ld64 lookahead) 48))
-    (if (ltu (divu (sub limit digit) 10) result) (exit 1))
-    (set result (add (mul result 10) digit))
-    (advance))
-  result)
+          (do (advance) (ret (read-literal-digits limit radix))))
+        (ret (read-literal-tail limit 10 0))))
+  (read-literal-digits limit 10))
 
 ; Expressions are emitted in postfix order. Each subexpression leaves one
 ; i64 on the machine stack. pop rcx gets the right operand before pop rax

@@ -33,6 +33,7 @@ LOOP_ELSE_CORPUS_SHA256 = "0e070a67b202447d60a5aba115cf93456e3cf6cdb8deeda0fefc4
 LOOP_ELSE_IF_CORPUS_SHA256 = "5e093875ad16f8cf52ea619eb19fcbd3ccfacb7d73e4ddb918f3a4d78ca6a2ea"
 EXPRESSION_ELSE_IF_CORPUS_SHA256 = "c97528d9488ac1c96ef3223593671af33c2c537fb2406f171dedd5d84830299b"
 HEX_CORPUS_SHA256 = "50c5d83bdd3b33477bd485e2deb46878a8076ed6860cd728aaca7658f7f9bbf2"
+BIN_OCT_CORPUS_SHA256 = "c4745b27a973f7d43f39514dd53cf4c92320c0628e90500398b9783c22bd508e"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -1281,6 +1282,49 @@ def check_binary_and_octal_literals(vm, compiler, work):
         source = f"fn main() -> i64 {{ {literal} }}".encode("ascii")
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BIN_OCT_CORPUS_SHA256, "the published binary and octal corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_decimal_separators(vm, compiler, work):
+    maximum = (1 << 63) - 1
+    minimum = -(1 << 63)
+    cases = (
+        ("decimal-separated-compact", "4_2", expected_elf(42)),
+        ("decimal-separated-leading-zero", "0_0_42", expected_elf(42)),
+        ("decimal-separated-negative", "-4_2 + 8_4", expected_expression_elf((-42, 84, "+"))),
+        ("decimal-separated-i64-limits", f"{minimum:_} + {maximum:_} + 4_3",
+         expected_expression_elf((minimum, maximum, "+", 43, "+"))),
+        ("decimal-separated-wide-comparison", "if 4_294_967_338 == 0x1_0000_002a { 42 } else { 0 }",
+         expected_expression_elf((4294967338, 4294967338, ("if", "==", (42,), (0,))))),
+        ("decimal-separated-next-line-identifier", "let _42 = 4_2\n_42",
+         expected_expression_elf((42, ("load", 0)), local_frame=True)),
+    )
+    digest = hashlib.sha256()
+    for name, body, expected in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    source = f"fn main() -> i64 {{ {maximum:_} + 1 }}".encode("ascii")
+    expected = expected_expression_elf((maximum, 1, "+"))
+    check_native_case(vm, compiler, None, work, "decimal-separated-add-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    refused = (
+        ("decimal-separated-trailing", "42_"),
+        ("decimal-separated-zero-trailing", "0_"),
+        ("decimal-separated-repeated", "4__2"),
+        ("decimal-separated-next-to-letter", "4_a"),
+        ("decimal-separated-next-to-space", "4_ 2"),
+        ("decimal-separated-before-prefix", "0_x2a"),
+        ("decimal-separated-positive-overflow", f"{maximum + 1:_}"),
+        ("decimal-separated-negative-overflow", f"{minimum - 1:_}"),
+    )
+    for name, literal in refused:
+        source = f"fn main() -> i64 {{ {literal} }}".encode("ascii")
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1400,6 +1444,7 @@ def main():
         value_if_accepted, value_if_refused, value_if_digest = check_expression_else_if(vm, compiler, work)
         hex_accepted, hex_refused, hex_digest = check_hex_literals(vm, compiler, work)
         radix_accepted, radix_refused, radix_digest = check_binary_and_octal_literals(vm, compiler, work)
+        decimal_accepted, decimal_refused, decimal_digest = check_decimal_separators(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1443,6 +1488,8 @@ def main():
               f"hex_corpus_sha256={hex_digest} "
               f"bin_oct_acceptances={radix_accepted} bin_oct_refusals={radix_refused} "
               f"bin_oct_corpus_sha256={radix_digest} "
+              f"decimal_separator_acceptances={decimal_accepted} decimal_separator_refusals={decimal_refused} "
+              f"decimal_separator_overflow_checks=1 decimal_separator_corpus_sha256={decimal_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
