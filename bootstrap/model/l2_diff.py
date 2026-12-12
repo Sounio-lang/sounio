@@ -2,6 +2,7 @@
 """Build the L2 slice with L1 and compare its native behavior with lean_single."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -33,13 +34,19 @@ def native_result(program):
     return run(program, b"")
 
 
-def resolve_souc():
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1" && sounio_require_souc && printf "%s" "$SOUC_BIN"',
-         "l2_diff", ROOT / "scripts/lib/resolve_souc.sh"],
-        cwd=ROOT, capture_output=True, check=True, timeout=10,
-    )
-    return (ROOT / os.fsdecode(result.stdout)).resolve()
+def pinned_lean_single():
+    seed = ROOT / "bin/souc-lean-single-x86_64"
+    receipt = seed.with_suffix(".SeedReceipt.json")
+    require(seed.is_file() and os.access(seed, os.X_OK),
+            f"missing or non-executable lean_single seed {seed}")
+    require(receipt.is_file(), f"missing lean_single seed receipt {receipt}")
+    expected = json.loads(receipt.read_text(encoding="utf-8"))["output_seed"]
+    sha256 = hashlib.sha256(seed.read_bytes()).hexdigest()
+    require(expected["path"] == seed.relative_to(ROOT).as_posix()
+            and expected["sha256"] == sha256,
+            f"lean_single seed does not match its receipt (SHA-256 {sha256})")
+    print(f"L2_ORACLE lean_single_sha256={sha256}")
+    return seed
 
 
 def reference(souc, text, work, name, expected_status):
@@ -47,8 +54,7 @@ def reference(souc, text, work, name, expected_status):
     program = work / f"{name}.lean-single.elf"
     source.write_bytes(text)
     result = subprocess.run(
-        [souc, source, program], cwd=ROOT, capture_output=True,
-        env={**os.environ, "SOUNIO_SOUC_ENGINE": "lean_single"}, timeout=15,
+        [souc, source, program], cwd=ROOT, capture_output=True, timeout=15,
     )
     if expected_status is None:
         require(result.returncode == 1 and not program.exists(),
@@ -111,7 +117,7 @@ def main():
             "L2 native gate requires Linux x86-64")
     source_path = SPOROS / "l2.sexp"
     require(source_path.is_file(), "missing L2 source")
-    souc = resolve_souc()
+    souc = pinned_lean_single()
     vm = MODEL / "sporos_vm"
     with tempfile.TemporaryDirectory(prefix="sporos-l2-") as name:
         work = Path(name)

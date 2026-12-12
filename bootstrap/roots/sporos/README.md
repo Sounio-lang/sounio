@@ -40,10 +40,10 @@ This slice accepts exactly `fn main() -> i64 { NN }`, with the spaces shown,
 two decimal digits and immediate EOF after the closing brace. It emits a
 freestanding ELF that exits with the input value. The gate runs all 100
 supported inputs, compares both emissions of each input with an independent
-ELF description, and compares their native behavior with `lean_single`.
-It also checks malformed programs and inputs outside this grammar. The two
-compilers have the same tested behavior within the slice and separate
-acceptance rules outside it.
+ELF description, and compares their native behavior with the committed
+`bin/souc-lean-single-x86_64` seed. The gate checks the seed against its
+SHA-256 receipt and runs it directly. It also checks malformed programs
+and inputs outside this grammar.
 
 ## Decisions → bytes
 
