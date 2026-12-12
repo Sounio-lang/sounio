@@ -1,0 +1,1 @@
+Bootstrap contributors can now compile a Sounio main function returning a two-digit decimal literal to a freestanding Linux x86-64 ELF using L2 written in L1. The gate checks all 100 supported inputs against the committed lean_single seed and verifies deterministic ELF bytes.
