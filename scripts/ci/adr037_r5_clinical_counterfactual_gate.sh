@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr037_r5_clinical_counterfactual_gate.sh — ADR-037 Station R5 gate.
 # Verifies:
-#   1. Post-necrosis E355 refusal witness fails pre-codegen with error[E355].
+#   1. Post-necrosis E359 refusal witness fails pre-codegen with error[E359].
 #   2. 30-day circ28 x PLGA x CYP3A4 x 32D Pathion counterfactual witness
 #      compiles and runs cleanly (k_crit, k_evsi, Chong-Mori, 32/32 restore).
 #   3. 4,096-patient cohort CPU oracle compiles and passes with 0 leaks.
@@ -47,20 +47,20 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr037-r5-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-NEG_SRC="tests/compile-fail/adr037_r5_e355_post_necrosis_guard.sio"
-require_file "$NEG_SRC" "missing E355 witness: $NEG_SRC"
-NEG_BIN="$TMP_DIR/r5_e355.elf"
-NEG_LOG="$TMP_DIR/r5_e355.log"
-NEG_RC="$TMP_DIR/r5_e355.rc"
+NEG_SRC="tests/compile-fail/adr037_r5_e359_post_necrosis_guard.sio"
+require_file "$NEG_SRC" "missing E359 witness: $NEG_SRC"
+NEG_BIN="$TMP_DIR/r5_e359.elf"
+NEG_LOG="$TMP_DIR/r5_e359.log"
+NEG_RC="$TMP_DIR/r5_e359.rc"
 gate_capture_rc "$NEG_RC" -- "$SOUC" compile "$NEG_SRC" -o "$NEG_BIN" >"$NEG_LOG" 2>&1
 rc_val="$(cat "$NEG_RC")"
 if [[ "$rc_val" == "0" || -e "$NEG_BIN" ]]; then
   cat "$NEG_LOG" >&2 || true
   gate_fail "$NEG_SRC was not refused pre-codegen"
 fi
-hits="$(count_matches "error[E355]" "$NEG_LOG" --fixed)"
-require_min_count "$hits" 1 "error[E355] in $NEG_LOG"
-echo "PASS [adr037_r5_e355_post_necrosis_guard] refused pre-codegen with error[E355]"
+hits="$(count_matches "error[E359]" "$NEG_LOG" --fixed)"
+require_min_count "$hits" 1 "error[E359] in $NEG_LOG"
+echo "PASS [adr037_r5_e359_post_necrosis_guard] refused pre-codegen with error[E359]"
 
 POS_SRC="tests/run-pass/adr037_r5_circ28_pathion_counterfactual.sio"
 require_file "$POS_SRC" "missing R5 clinical showcase: $POS_SRC"
@@ -97,4 +97,4 @@ require_text "CPU_ONLY_PASS" "$BENCH_OUT"
 echo "PASS [adr037_r5_cohort_counterfactual --cpu-only] verified"
 
 gate_measured_yes
-gate_pass "e355=1/1 r5_clinical=1/1 cohort_cpu=1/1"
+gate_pass "e359=1/1 r5_clinical=1/1 cohort_cpu=1/1"

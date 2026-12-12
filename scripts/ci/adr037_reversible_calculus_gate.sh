@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr037_reversible_calculus_gate.sh — ADR-037 (SC_rev) Reversible & Counterfactual Core gate.
 # Verifies:
-#   1. All 5 static refusal witnesses (E351..E355) fail before codegen with exact diagnostics.
+#   1. All 5 static refusal witnesses (E355..E359) fail before codegen with exact diagnostics.
 #   2. Single-source reversible PK + qlift_rn + O(1) counterfactual clinical witness
 #      compiles to a native ELF and runs cleanly to PASS.
 
@@ -47,11 +47,11 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr037-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_FILES=(
-  "tests/compile-fail/adr037_e351_landauer_erasure.sio:error[E351]"
-  "tests/compile-fail/adr037_e352_self_aliasing_shear.sio:error[E352]"
-  "tests/compile-fail/adr037_e353_unguarded_branch_join.sio:error[E353]"
-  "tests/compile-fail/adr037_e354_lossy_f64_target.sio:error[E354]"
-  "tests/compile-fail/adr037_e355_irrevocable_seal_rollback.sio:error[E355]"
+  "tests/compile-fail/adr037_e359_landauer_erasure.sio:error[E355]"
+  "tests/compile-fail/adr037_e356_self_aliasing_shear.sio:error[E356]"
+  "tests/compile-fail/adr037_e357_unguarded_branch_join.sio:error[E357]"
+  "tests/compile-fail/adr037_e358_lossy_f64_target.sio:error[E358]"
+  "tests/compile-fail/adr037_e359_irrevocable_seal_rollback.sio:error[E359]"
 )
 
 neg_checked=0

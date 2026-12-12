@@ -354,7 +354,7 @@ struct ToyStmt {
 };
 
 inline bool core_lint_passes(const ToyStmt& stmt) {
-    // Core Lint checks E352 disjointness and slot bounds only (well-formedness).
+    // Core Lint checks E356 disjointness and slot bounds only (well-formedness).
     if (stmt.write_slot >= 16) return false;
     if (stmt.read_slot != SIZE_MAX && stmt.read_slot == stmt.write_slot) return false;
     return true;
@@ -429,7 +429,7 @@ void check_100k_pk_roundtrip() {
     }
     assert(mismatches == 0);
 
-    // BiologicalStore seal monotonicity + E355 refusal + counterfactual restoration
+    // BiologicalStore seal monotonicity + E359 refusal + counterfactual restoration
     BiologicalStore bs{initial, false};
     for (size_t t = 0; t < 64; ++t) {
         const bool ok = clinical_pk_step_fwd(bs.regs, trace[t]);
@@ -437,7 +437,7 @@ void check_100k_pk_roundtrip() {
         if (t == 32) bs.seal = true; // seal_irrevocable triggered at step 32
         assert(bs.seal == (t >= 32));
     }
-    // Live rollback refused once sealed (E355)
+    // Live rollback refused once sealed (E359)
     assert(bs.seal == true);
     // Pearl Rung-3 4-phase counterfactual executes despite seal and restores ambient store bit-exact
     const Sedenion16 ambient_before = bs.regs;
