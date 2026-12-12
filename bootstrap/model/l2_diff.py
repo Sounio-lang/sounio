@@ -19,6 +19,7 @@ LEGACY_CORPUS_SHA256 = "f2e3ba18b4aa6da3ff9e54108f5b1a33e66548ad98d79f0a9adc857e
 EXPRESSION_CORPUS_SHA256 = "7525c5e57c2a75a423a23227ff92e5f01f72352eff139423e4cc14d7cc5d9320"
 LOCALS_CORPUS_SHA256 = "d506592c364826f92ecffd06f0ec7b4b989872c0d24eeb3cbf5f7a135249a797"
 IF_CORPUS_SHA256 = "10fe51bc5b455a1dbd0e85a9e7178b4beccb962f3ada52af0b0bb41a3fe95064"
+FUNCTION_CORPUS_SHA256 = "cd364bcc5e4aea5a5305c7e4041e17b1f45c70fe7dc14cda4542774a63b7c236"
 MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
@@ -73,10 +74,15 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=()):
                 if kind == "load":
                     slot, = args
                     code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
+                elif kind == "parameter":
+                    arity, index = args
+                    code.extend(b"\xff\xb5" + struct.pack("<i", 16 + 8 * (arity - 1 - index)))
                 elif kind == "call":
-                    function, = args
+                    function, *arity = args
                     code.append(0xe8)
                     code.extend(struct.pack("<i", function_offsets[function] - (len(code) + 4)))
+                    if arity and arity[0]:
+                        code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
                     code.append(0x50)
                 else:
                     assert kind == "if"
@@ -390,6 +396,72 @@ def check_functions(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == FUNCTION_CORPUS_SHA256, "the published zero-argument function corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
+def check_parameters(vm, compiler, souc, work):
+    first, second = ("parameter", 2, 0), ("parameter", 2, 1)
+    one = ("parameter", 1, 0)
+    six = tuple(("parameter", 6, i) for i in range(6))
+    a, b, c, d, e, f = six
+    fixtures = (
+        ("argument-order",
+         "fn delta(a: i64, b: i64) -> i64 { a - b } fn main() -> i64 { delta(49, 7) }",
+         (("delta", (first, second, "-")),), (49, 7, ("call", "delta", 2)), 42),
+        ("argument-nested",
+         "fn inc(x: i64) -> i64 { x + 1 } fn scale(x: i64, y: i64) -> i64 { x * y } "
+         "fn main() -> i64 { scale(inc(5), inc(6)) }",
+         (("inc", (one, 1, "+")), ("scale", (first, second, "*"))),
+         (5, ("call", "inc", 1), 6, ("call", "inc", 1), ("call", "scale", 2)), 42),
+        ("argument-six",
+         "fn calc(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 { a + b * c - d + e * f } "
+         "fn main() -> i64 { calc(2, 3, 4, 5, 6, 7) }",
+         (("calc", (a, b, c, "*", "+", d, "-", e, f, "*", "+")),),
+         (2, 3, 4, 5, 6, 7, ("call", "calc", 6)), 51),
+        ("argument-shadow",
+         "fn f(x: i64) -> i64 { let x = x + 1; x * 2 } fn main() -> i64 { f(20) }",
+         (("f", (one, 1, "+", ("load", 0), 2, "*")),), (20, ("call", "f", 1)), 42),
+        ("argument-caller-stack",
+         "fn f(a: i64, b: i64) -> i64 { a - b } fn main() -> i64 { 100 - f(70, 12) }",
+         (("f", (first, second, "-")),), (100, 70, 12, ("call", "f", 2), "-"), 42),
+        ("argument-full-width",
+         "fn bucket(x: i64) -> i64 { if x > 4294967296 { 40 } else { if x < 0 { 2 } else { 0 } } } "
+         "fn main() -> i64 { bucket(4294967297) + bucket(0 - 1) }",
+         (("bucket", (one, 4294967296, ("if", ">", (40,), (one, 0, ("if", "<", (2,), (0,)))))),),
+         (4294967297, ("call", "bucket", 1), 0, 1, "-", ("call", "bucket", 1), "+"), 42),
+    )
+    digest = hashlib.sha256()
+    for name, text, functions, postfix, status in fixtures:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, souc, work, name, text.encode("ascii"),
+                                        expected, status))
+
+    big = 9223372036854775807
+    source = (f"fn f(a: i64, b: i64) -> i64 {{ 42 }} fn main() -> i64 {{ "
+              f"f({big} + 1, 3037000500 * 3037000500) }}").encode("ascii")
+    postfix = (big, 1, "+", 3037000500, 3037000500, "*", ("call", "f", 2))
+    expected = expected_expression_elf(postfix, functions=(("f", (42,)),))
+    check_native_case(vm, compiler, souc, work, "argument-overflow-order", source,
+                      expected, 1, overflow_message("+"))
+
+    refused = (
+        ("argument-too-few", b"fn f(x: i64) -> i64 { x } fn main() -> i64 { f() }", True),
+        ("argument-too-many", b"fn f(x: i64) -> i64 { x } fn main() -> i64 { f(1, 2) }", True),
+        ("parameter-duplicate", b"fn f(x: i64, x: i64) -> i64 { x } fn main() -> i64 { 0 }", False),
+        ("parameter-unsupported-type", b"fn f(x: i32) -> i64 { 1 } fn main() -> i64 { 0 }", False),
+        ("parameter-main", b"fn main(x: i64) -> i64 { x }", False),
+        ("argument-missing-comma", b"fn f(x: i64, y: i64) -> i64 { x } fn main() -> i64 { f(1 2) }", False),
+        ("argument-trailing-comma", b"fn f(x: i64) -> i64 { x } fn main() -> i64 { f(1,) }", False),
+        ("parameter-limit", b"fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) -> i64 { a } "
+                            b"fn main() -> i64 { 0 }", False),
+    )
+    for name, source, check_seed in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
     return len(fixtures), len(refused), digest.hexdigest()
 
 
@@ -484,6 +556,7 @@ def main():
         locals_accepted, locals_refused, locals_digest = check_locals(vm, compiler, souc, work)
         if_accepted, if_refused, if_digest = check_conditionals(vm, compiler, souc, work)
         fn_accepted, fn_refused, fn_digest = check_functions(vm, compiler, souc, work)
+        arg_accepted, arg_refused, arg_digest = check_parameters(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -498,7 +571,9 @@ def main():
               f"if_corpus_sha256={if_digest} "
               f"function_acceptances={fn_accepted} function_refusals={fn_refused} "
               f"function_boundary_acceptances=1 function_overflow_checks=1 "
-              f"function_corpus_sha256={fn_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+              f"function_corpus_sha256={fn_digest} "
+              f"parameter_acceptances={arg_accepted} parameter_refusals={arg_refused} "
+              f"parameter_overflow_checks=1 parameter_corpus_sha256={arg_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
 if __name__ == "__main__":

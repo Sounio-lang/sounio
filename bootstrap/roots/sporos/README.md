@@ -36,9 +36,10 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
 `spr1_check`.
 
-L2 accepts zero or more `fn name() -> i64 { ... }` helpers followed by
-`fn main() -> i64 { ... }` and EOF. Each body consists of immutable `let`
-bindings followed by a result expression. A binding has the form
+L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
+`fn main() -> i64 { ... }` and EOF. A helper takes zero to six comma-separated
+`name: i64` parameters. Each body consists of immutable `let` bindings
+followed by a result expression. A binding has the form
 `let name = expression` and ends with a semicolon or line break after its
 initializer. Tokens may be separated by ASCII space, tab, CR or LF. The
 expression grammar is:
@@ -47,7 +48,7 @@ expression grammar is:
 expression = product (("+" | "-") product)*
 product    = primary ("*" primary)*
 primary     = decimal | identifier | call | "(" expression ")" | conditional
-call        = identifier "(" ")"
+call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" expression comparison expression
               "{" expression "}" "else" "{" expression "}"
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
@@ -56,18 +57,20 @@ identifier  = [A-Za-z_][A-Za-z_0-9]*
 ```
 
 A binding becomes visible after its initializer. Later bindings of the same
-name shadow earlier ones. Locals belong to their own function. A call can
-target a previously defined helper, and the opening parenthesis must follow
-the name on the same line. The compiler supports 64 helpers, 256 bindings
-per function, and 64-byte identifiers. Literals range from zero through
+name shadow earlier ones and can shadow parameters. Locals and parameters
+belong to their own function. A call targets a previously defined helper
+and requires the declared number of arguments. The opening parenthesis
+must follow the name on the same line. Arguments are evaluated left to
+right and passed as full-width i64 values on the stack. The compiler supports
+64 helpers, 256 bindings per function, and 64-byte identifiers. Literals range from zero through
 `i64::MAX`. Binary operators are left
 associative and execute with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. Both arms of a conditional are checked during compilation. The native ELF
 compares signed operands and runs only the selected arm. L2 supports a
-combined depth of 256 for nested parentheses and conditionals, and a 64 KiB
-expression code buffer.
+combined depth of 256 for nested parentheses, conditionals, and argument
+expressions, and a 64 KiB expression code buffer.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, local binding, and conditional corpora.

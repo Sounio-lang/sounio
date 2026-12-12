@@ -1,4 +1,4 @@
-; L2 in L1. Compile zero-argument i64 functions to a Linux x86-64 ELF.
+; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
 ; Helpers precede main and may call only previously completed helpers.
 ; Each let binds an immutable local, visible after its initializer.
 ; Expressions use decimal i64 literals, locals, parentheses, +, -, *, and
@@ -25,7 +25,11 @@
 (data function-names i8 4096) ; 64 slots of 64 bytes
 (data function-lengths i64 64)
 (data function-offsets i64 64)
+(data function-arities i64 64)
 (data function-count i64 1)
+(data parameter-names i8 384) ; six slots of 64 bytes
+(data parameter-lengths i64 6)
+(data parameter-count i64 1)
 (data helper-body i64 1)
 (data main-offset i64 1)
 (data code-length i64 1)
@@ -102,11 +106,25 @@
     (if (streq name-buffer (ld64 name-length) (slot-name slot)
           (ld64 (slot-length-address slot)))
       (ret slot)))
-  (exit 1))
+  -1)
+
+(word parameter-name (slot) 1 (add parameter-names (shl slot 6)))
+(word parameter-length-address (slot) 1 (add parameter-lengths (shl slot 3)))
+
+(word find-parameter () 1
+  (local slot)
+  (set slot 0)
+  (while (ltu slot (ld64 parameter-count))
+    (if (streq name-buffer (ld64 name-length) (parameter-name slot)
+          (ld64 (parameter-length-address slot)))
+      (ret slot))
+    (set slot (add slot 1)))
+  -1)
 
 (word function-name (slot) 1 (add function-names (shl slot 6)))
 (word function-length-address (slot) 1 (add function-lengths (shl slot 3)))
 (word function-offset-address (slot) 1 (add function-offsets (shl slot 3)))
+(word function-arity-address (slot) 1 (add function-arities (shl slot 3)))
 
 (word find-function () 1
   (local slot)
@@ -151,10 +169,19 @@
   (code-byte 0xff) (code-byte 0xb5)
   (code-dword (neg (shl (add slot 1) 3))))
 
-(word emit-call (slot) 0
-  ; rel32 call; helpers return their i64 in rax. Push it for the expression.
+(word emit-parameter (slot) 0
+  ; The caller pushes left to right. Saved rbp and return address are
+  ; followed by the last argument at +16, then earlier arguments.
+  (code-byte 0xff) (code-byte 0xb5) ; push qword [rbp + disp32]
+  (code-dword (add 16 (shl (sub (sub (ld64 parameter-count) 1) slot) 3))))
+
+(word emit-call (slot arity) 0
+  ; rel32 call; discard the caller-owned arguments, then push the result.
   (code-byte 0xe8)
   (code-dword (sub (ld64 (function-offset-address slot)) (add (ld64 code-length) 4)))
+  (if (ne arity 0)
+    (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4)
+        (code-byte (shl arity 3)))) ; add rsp, arity * 8
   (code-byte 0x50))
 
 (word emit-literal (value) 0
@@ -246,6 +273,21 @@
   (block-expression depth)
   (resolve-branch end-offset))
 
+; The opening parenthesis has already been consumed. Parse exactly the
+; declared arity, in lexical order, before emitting the call.
+(word read-call (slot depth) 0
+  (local arity i)
+  (set arity (ld64 (function-arity-address slot)))
+  (if (ne arity 0)
+    (do (if (leu 256 depth) (exit 1))
+        (set i 0)
+        (while (ltu i arity)
+          (if (ne i 0) (token-byte 44))
+          (expression (add depth 1))
+          (set i (add i 1)))))
+  (token-byte 41)
+  (emit-call slot arity))
+
 (word named-primary (depth) 0
   (local slot)
   (if (if-name) (do (conditional depth) (ret)))
@@ -255,9 +297,13 @@
     (do (set slot (find-function))
         (if (eq slot -1) (exit 1))
         (advance)
-        (token-byte 41)
-        (emit-call slot))
-    (emit-local (find-local))))
+        (read-call slot depth)
+        (ret)))
+  (set slot (find-local))
+  (if (ne slot -1) (do (emit-local slot) (ret)))
+  (set slot (find-parameter))
+  (if (eq slot -1) (exit 1))
+  (emit-parameter slot))
 
 (word primary (depth) 0
   (skip-space)
@@ -321,12 +367,38 @@
     (read-binding)
     (skip-space)))
 
-(word read-function-header () 0
+(word read-function-name () 0
   (expect-text kw-fn)
   (if (eq (whitespace (ld64 lookahead)) 0) (exit 1))
   (skip-space)
+  (read-name))
+
+(word read-parameter () 0
+  (local slot length)
+  (set slot (ld64 parameter-count))
+  (if (leu 6 slot) (exit 1))
+  (skip-space)
   (read-name)
+  (if (bor (reserved-name) (ne (find-parameter) -1)) (exit 1))
+  (set length (ld64 name-length))
+  (copy name-buffer (parameter-name slot) length)
+  (st64 length (parameter-length-address slot))
+  (token-byte 58)
+  (skip-space)
+  (expect-text kw-i64)
+  (st64 (add slot 1) parameter-count))
+
+(word read-signature () 0
+  (st64 0 parameter-count)
   (token-byte 40)
+  (skip-space)
+  (if (ne (ld64 lookahead) 41)
+    (do (read-parameter)
+        (skip-space)
+        (while (eq (ld64 lookahead) 44)
+          (advance)
+          (read-parameter)
+          (skip-space))))
   (token-byte 41)
   (skip-space)
   (expect-text arrow)
@@ -350,6 +422,8 @@
   (copy name-buffer (function-name slot) length)
   (st64 length (function-length-address slot))
   (st64 (ld64 code-length) (function-offset-address slot))
+  (read-signature)
+  (st64 (ld64 parameter-count) (function-arity-address slot))
 
   ; push rbp; mov rbp, rsp. Saved rbp and return address belong to the caller.
   (code-byte 0x55)
@@ -364,12 +438,14 @@
   (advance)
   (skip-space)
   (st64 1 helper-body)
-  (read-function-header)
+  (read-function-name)
   (while (eq (main-name) 0)
     (read-helper)
     (skip-space)
-    (read-function-header))
+    (read-function-name))
   (st64 0 helper-body)
+  (read-signature)
+  (if (ne (ld64 parameter-count) 0) (exit 1))
   (st64 (ld64 code-length) main-offset)
   (read-body)
   (skip-space)
