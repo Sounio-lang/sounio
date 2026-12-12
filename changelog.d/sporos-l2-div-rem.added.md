@@ -1,0 +1,1 @@
+Bootstrap contributors can now use signed i64 division and remainder in L2. Division truncates toward zero. A zero divisor or the operand pair i64::MIN and -1 produces a checked runtime diagnostic and exit status 1.

@@ -23,6 +23,8 @@ FUNCTION_CORPUS_SHA256 = "cd364bcc5e4aea5a5305c7e4041e17b1f45c70fe7dc14cda454277
 PARAMETER_CORPUS_SHA256 = "d5a2895e82d7059d6522104fea3109cbe393eefa40270cc47796ccf05c439593"
 MUTABLE_CORPUS_SHA256 = "846bfcc2086718eb28a8534eb25d04e1b001a753a77a8f1cdf81749f996fa852"
 LOOP_CORPUS_SHA256 = "fcd4792d4d99923f232e1524fa6d0ad59669ec7bd4a1fb7635f60bfbda3cccc1"
+NEGATION_CORPUS_SHA256 = "ee184f8f438696d260a57d83f554a183362ecb5c403747876cc8f7e837c3db3d"
+DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
@@ -56,8 +58,8 @@ def overflow_message(operator):
 def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
-    def overflow_stub(operator):
-        message = overflow_message(operator)
+
+    def trap_stub(message):
         return (bytes.fromhex("b8 01 00 00 00 bf 02 00 00 00 48 8d 35 13 00 00 00 ba")
                 + struct.pack("<I", len(message))
                 + bytes.fromhex("0f 05 b8 3c 00 00 00 bf 01 00 00 00 0f 05")
@@ -66,12 +68,21 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
     offsets = {}
     code = bytearray()
     if unary_handler:
-        code.extend(overflow_stub("unary -"))
+        code.extend(trap_stub(overflow_message("unary -")))
     for operator in binary_ops:
         offsets[operator] = len(code)
-        code.extend(overflow_stub(operator))
+        code.extend(trap_stub(overflow_message(operator)))
     function_offsets = {}
     false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
+    division_jumps = {message: [] for message in (
+        DIVISION_ZERO_MESSAGES["/"], DIVISION_ZERO_MESSAGES["%"],
+        overflow_message("/"), overflow_message("%"),
+    )}
+
+    def jump_to_division_trap(message):
+        code.extend(b"\x0f\x84")
+        division_jumps[message].append(len(code))
+        code.extend(bytes(4))
 
     def jump_if_false(relation):
         code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
@@ -130,6 +141,15 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 code.extend(bytes.fromhex("58 48 f7 d8 0f 80"))
                 code.extend(struct.pack("<i", -(len(code) + 4)))
                 code.append(0x50)
+            elif token in DIVISION_ZERO_MESSAGES:
+                code.extend(bytes.fromhex("59 58 48 85 c9"))  # pop rcx; pop rax; test rcx, rcx
+                jump_to_division_trap(DIVISION_ZERO_MESSAGES[token])
+                code.extend(bytes.fromhex("48 83 f9 ff 75 13 48 ba"))
+                code.extend(struct.pack("<q", -(1 << 63)))
+                code.extend(bytes.fromhex("48 39 d0"))
+                jump_to_division_trap(overflow_message(token))
+                code.extend(bytes.fromhex("48 99 48 f7 f9"))  # cqo; idiv rcx
+                code.append(0x50 if token == "/" else 0x52)
             else:
                 code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
@@ -146,6 +166,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         code.extend(bytes.fromhex("48 89 e5"))    # mov rbp, rsp
     emit(postfix)
     code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
+    for message, sites in division_jumps.items():
+        if sites:
+            for offset in sites:
+                patch_forward_jump(offset)
+            code.extend(trap_stub(message))
     return elf_image(code, entry)
 
 
@@ -661,7 +686,60 @@ def check_negation(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
-    return len(cases), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == NEGATION_CORPUS_SHA256, "the published negation corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_division(vm, compiler, souc, work):
+    minimum = -(1 << 63)
+    cases = (
+        ("quotient", "84 / 2", (84, 2, "/"), False),
+        ("remainder", "87 % 45", (87, 45, "%"), False),
+        ("quotient-negative-dividend", "-85 / 2 + 84", (-85, 2, "/", 84, "+"), False),
+        ("quotient-negative-divisor", "85 / -2 + 84", (85, -2, "/", 84, "+"), False),
+        ("remainder-negative-dividend", "-85 % 2 + 43", (-85, 2, "%", 43, "+"), False),
+        ("remainder-negative-divisor", "85 % -2 + 41", (85, -2, "%", 41, "+"), False),
+        ("division-precedence", "169 / 2 * 2 % 45 + 9",
+         (169, 2, "/", 2, "*", 45, "%", 9, "+"), False),
+        ("division-shared-traps", "let x = -84; -x / 2 / 2 + 21",
+         (-84, ("load", 0), "neg", 2, "/", 2, "/", 21, "+"), True),
+        ("minimum-dividend", f"{minimum} / 2 + 4611686018427387946",
+         (minimum, 2, "/", 4611686018427387946, "+"), False),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, frame in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=frame, unary_handler="neg" in postfix)
+        digest.update(check_native_case(vm, compiler, souc, work, name, source, expected, 42))
+
+    for operator, kind in (("/", "quotient"), ("%", "remainder")):
+        source = f"fn main() -> i64 {{ let z = 0; 42 {operator} z }}".encode("ascii")
+        expected = expected_expression_elf((0, 42, ("load", 0), operator), local_frame=True)
+        check_native_case(vm, compiler, souc, work, f"{kind}-zero", source, expected, 1,
+                          DIVISION_ZERO_MESSAGES[operator])
+        source = f"fn main() -> i64 {{ {minimum} {operator} -1 }}".encode("ascii")
+        expected = expected_expression_elf((minimum, -1, operator))
+        check_native_case(vm, compiler, souc, work, f"{kind}-overflow", source, expected, 1,
+                          overflow_message(operator))
+
+        source = f"fn main() -> i64 {{ 42 {operator} 0 }}".encode("ascii")
+        name = f"{kind}-literal-zero"
+        reference(souc, source, work, name, None)
+        expected = expected_expression_elf((42, 0, operator))
+        require(run(vm, source, compiler, MEMORY) == (0, expected),
+                f"{name}: L2 should emit a checked ELF for literal zero")
+        program = work / f"{name}.l2.elf"
+        program.write_bytes(expected)
+        require(native_result(program) == (1, b"", DIVISION_ZERO_MESSAGES[operator]),
+                f"{name}: unexpected L2 native diagnostic")
+
+        source = f"fn main() -> i64 {{ 42 {operator} }}".encode("ascii")
+        name = f"{kind}-missing-operand"
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        reference(souc, source, work, name, None)
+    return len(cases), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -759,6 +837,7 @@ def main():
         var_accepted, var_refused, var_digest = check_mutable_locals(vm, compiler, souc, work)
         loop_accepted, loop_refused, loop_digest = check_loops(vm, compiler, souc, work)
         neg_accepted, neg_refused, neg_digest = check_negation(vm, compiler, souc, work)
+        div_accepted, div_digest = check_division(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -782,6 +861,8 @@ def main():
               f"loop_overflow_checks=1 loop_boundary_acceptances=1 loop_corpus_sha256={loop_digest} "
               f"negation_acceptances={neg_accepted} negation_refusals={neg_refused} "
               f"negation_overflow_checks=1 negation_boundary_acceptances=1 negation_corpus_sha256={neg_digest} "
+              f"division_acceptances={div_accepted} division_refusals=2 division_runtime_checks=4 "
+              f"division_scope_differences=2 division_corpus_sha256={div_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -53,7 +53,7 @@ CR or LF. The loop and expression grammar is:
 loop        = "while" expression comparison expression
               "{" (assignment | loop)* "}" [";"]
 expression = product (("+" | "-") product)*
-product    = unary ("*" unary)*
+product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
 primary     = decimal | identifier | call | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
@@ -74,10 +74,17 @@ right and passed as full-width i64 values on the stack. The compiler supports
 64 helpers, 256 bindings per function, and 64-byte identifiers. Unsigned
 decimal spelling ranges from zero through `i64::MAX`. A decimal operand of
 unary minus can also have magnitude 2⁶³, allowing `-9223372036854775808`.
-Unary minus binds more tightly than multiplication. Binary operators are left
-associative and arithmetic executes with signed 64-bit overflow checks. The freestanding
+Unary minus binds more tightly than multiplication, division and remainder.
+Binary operators are left associative within their precedence level.
+Signed division truncates toward zero. A nonzero remainder has the sign
+of the dividend. Division and remainder check for a zero divisor and for
+the pair `i64::MIN` and `-1` before executing the native instruction.
+L2 checks a zero divisor at runtime, including a literal zero. The gate
+also records that `lean_single` rejects a bare literal zero during compilation.
+Arithmetic executes with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
-writes the operator-specific diagnostic to stderr on overflow. Syntax errors
+writes the operator-specific diagnostic to stderr on overflow or division
+or remainder by zero. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. Both arms of
 a conditional and every loop body are checked during compilation. The native
 ELF compares signed operands, runs only the selected conditional arm and
@@ -87,7 +94,7 @@ expressions, and a 64 KiB code buffer per function.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
-mutable-local, and loop corpora.
+mutable-local, loop, and negation corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed

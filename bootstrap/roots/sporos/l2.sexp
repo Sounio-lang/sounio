@@ -1,8 +1,8 @@
 ; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
 ; Helpers precede main and may call only previously completed helpers.
 ; let and var bindings become visible after their initializers. Only var is writable.
-; Expressions use decimal i64 literals, locals, parentheses, unary -, +, -, *, and
-; if-else with signed comparisons. * binds tighter than + and -. Arithmetic
+; Expressions use decimal i64 literals, locals, parentheses, checked arithmetic,
+; and if-else with signed comparisons. *, / and % bind tighter than + and -. Arithmetic
 ; checks signed i64 overflow. The Linux exit status observes the low eight bits of the result.
 ; The parser and code buffer complete before stdout receives any bytes.
 
@@ -20,6 +20,10 @@
 (text overflow-sub "-")
 (text overflow-mul "*")
 (text overflow-neg "unary -")
+(text overflow-div "/")
+(text overflow-rem "%")
+(text division-by-zero "sounio: division by zero")
+(text remainder-by-zero "sounio: remainder by zero")
 (data lookahead i64 1)
 (data line-break i64 1)
 (data name-buffer i8 64)
@@ -40,6 +44,7 @@
 (data helper-body i64 1)
 (data main-offset i64 1)
 (data needs-neg-overflow i64 1)
+(data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
 (data code-length i64 1)
 (data code i8 65536)
 
@@ -244,6 +249,34 @@
   (code-dword (neg (add (neg-stub-size) (add (binary-stubs-size) (add (ld64 code-length) 4)))))
   (code-byte 0x50))
 
+(word division-trap-head (slot) 1 (add division-trap-heads (shl slot 3)))
+
+; Before the suffix is laid out, each pending disp32 holds the previous
+; site in its chain. Code offsets are stored plus one so zero ends a chain.
+(word branch-to-division-trap (slot) 0
+  (local head offset)
+  (set head (division-trap-head slot))
+  (code-byte 0x0f) (code-byte 0x84) ; je rel32
+  (set offset (ld64 code-length))
+  (code-dword (ld64 head))
+  (st64 (add offset 1) head))
+
+(word emit-division (operator) 0
+  (local slot)
+  (set slot (eq operator 37))
+  (code-byte 0x59) (code-byte 0x58)                   ; pop rcx; pop rax
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc9)  ; test rcx, rcx
+  (branch-to-division-trap slot)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf9) (code-byte 0xff) ; cmp rcx, -1
+  (code-byte 0x75) (code-byte 19)                    ; jne over the overflow check
+  (code-byte 0x48) (code-byte 0xba)                  ; mov rdx, i64::MIN
+  (code-dword 0) (code-dword 0x80000000)
+  (code-byte 0x48) (code-byte 0x39) (code-byte 0xd0)  ; cmp rax, rdx
+  (branch-to-division-trap (add slot 2))
+  (code-byte 0x48) (code-byte 0x99)                  ; cqo
+  (code-byte 0x48) (code-byte 0xf7) (code-byte 0xf9)  ; idiv rcx
+  (code-byte (if slot 0x52 0x50)))                   ; push remainder or quotient
+
 (forward expression (depth) 0)
 
 ; Return the x86-64 condition code for the branch on a false comparison.
@@ -367,13 +400,16 @@
         (emit-negation))))
 
 (word product (depth) 0
+  (local operator)
   (unary depth)
   (skip-space)
-  (while (eq (ld64 lookahead) 42)
+  (set operator (ld64 lookahead))
+  (while (bor (eq operator 42) (bor (eq operator 47) (eq operator 37)))
     (advance)
     (unary depth)
-    (emit-operator 42)
-    (skip-space)))
+    (if (eq operator 42) (emit-operator operator) (emit-division operator))
+    (skip-space)
+    (set operator (ld64 lookahead))))
 
 (word expression (depth) 0
   (local operator)
@@ -591,19 +627,46 @@
     (putb (ld8 (add address i)))
     (set i (add i 1))))
 
-(word emit-overflow (operator length) 0
+(word emit-trap-code (message-length) 0
   (putb 0xb8) (put32 1)          ; mov eax, SYS_write
   (putb 0xbf) (put32 2)          ; mov edi, STDERR_FILENO
   (putb 0x48) (putb 0x8d) (putb 0x35)
   (put32 19)                    ; lea rsi, [rip + 19], address of the message
-  (putb 0xba) (put32 (add 32 length)) ; mov edx, message length
+  (putb 0xba) (put32 message-length) ; mov edx, message length
   (putb 0x0f) (putb 0x05)
   (putb 0xb8) (put32 60)         ; mov eax, SYS_exit
   (putb 0xbf) (put32 1)
-  (putb 0x0f) (putb 0x05)
+  (putb 0x0f) (putb 0x05))
+
+(word emit-overflow (operator length) 0
+  (emit-trap-code (add 32 length))
   (put-bytes overflow-prefix)
   (put-bytes operator length)
   (putb 41) (putb 10))
+
+(word emit-zero-divisor (message length) 0
+  (emit-trap-code (add length 1))
+  (put-bytes message length)
+  (putb 10))
+
+(word patch-division-trap (slot target message-length) 1
+  (local site offset address)
+  (set site (ld64 (division-trap-head slot)))
+  (if (eq site 0) (ret target))
+  (while (ne site 0)
+    (set offset (sub site 1))
+    (set address (add code offset))
+    (set site (ld32 address))
+    (st32 (sub target (add offset 4)) address))
+  (add target (add 36 message-length)))
+
+; The optional stubs follow the main exit sequence. Lay out the suffix
+; before writing the ELF header, then emit only the referenced stubs.
+(word layout-division-traps (target) 1
+  (set target (patch-division-trap 0 target 25))
+  (set target (patch-division-trap 1 target 26))
+  (set target (patch-division-trap 2 target 33))
+  (patch-division-trap 3 target 33))
 
 (word emit-elf () 0
   (local length status entry-offset)
@@ -621,7 +684,7 @@
   (set entry-offset (binary-stubs-size))
   (if (ld64 needs-neg-overflow)
     (set entry-offset (add entry-offset (neg-stub-size))))
-  (emit-header (add entry-offset (add length 8))
+  (emit-header (add entry-offset (layout-division-traps (add length 8)))
     (add entry-offset (ld64 main-offset)))
   (if (ld64 needs-neg-overflow) (emit-overflow overflow-neg))
   (emit-overflow overflow-add)
@@ -631,7 +694,11 @@
   ; pop rdi; mov eax, 60 (SYS_exit); syscall.
   (putb 0x5f)
   (putb 0xb8) (put32 60)
-  (putb 0x0f) (putb 0x05))
+  (putb 0x0f) (putb 0x05)
+  (if (ld64 (division-trap-head 0)) (emit-zero-divisor division-by-zero))
+  (if (ld64 (division-trap-head 1)) (emit-zero-divisor remainder-by-zero))
+  (if (ld64 (division-trap-head 2)) (emit-overflow overflow-div))
+  (if (ld64 (division-trap-head 3)) (emit-overflow overflow-rem)))
 
 (word main () 0
   (read-program)
