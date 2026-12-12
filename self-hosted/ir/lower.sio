@@ -11177,6 +11177,177 @@ fn ifc_find(key: i64) -> i64 with Mut {
     0 - 1
 }
 
+// ─── ADR-032 decision 22, spec 2: which functions can carry a source ─────────
+//
+// A source (aleatory or Knightian) enters a function only through a call that
+// builds or returns an uncertain value, a parameter or local of a non-scalar
+// type, a name that is not a local of this function (a global), or a field,
+// index, struct, closure, match or iteration the walk below does not model.
+// us_fn_may_source answers false only for a body made of scalar parameters and
+// locals, literals, operators, casts to scalars, control flow and the print
+// builtins. In such a body every variance is the constant zero, so the variance
+// shadow is dead code, and a tangent clone (which feeds a unit tangent into a
+// scalar parameter) is never taken to be unsourced: the caller sets the flag to
+// 0 for a clone.
+//
+// The decision is static and flow-insensitive on purpose: a `var` assigned late
+// in a loop body reaches the top of the next iteration, so a flag set while
+// lowering (rather than before) would be wrong on the back edge.
+var US_FN_UNSOURCED: i64 = 0
+var US_DECL: [i64; 64] = [0; 64]
+var US_DECL_N: i64 = 0
+
+fn us_name_is_print_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc {
+    ir_name_eq_lit(n, "print") || ir_name_eq_lit(n, "println") || ir_name_eq_lit(n, "print_int")
+}
+
+fn us_type_is_plain_scalar(te: &TypeExpr) -> bool with Mut, Panic, Div, Alloc {
+    if (*te).kind != TypeExprKind::TypeNamed { return false }
+    match (*te).type_args {
+        Some(_) => { return false }
+        None => {}
+    }
+    if (*te).path.seg_count != 1 { return false }
+    if lower_type_expr_is_f64(te) { return true }
+    if lower_type_expr_is_integer(te) { return true }
+    let n = ir_path_first_name((*te).path)
+    ir_name_eq_lit(n, "bool") || ir_name_eq_lit(n, "char")
+}
+
+fn us_is_declared(n: Name) -> bool with Mut, Panic, Div, Alloc {
+    let id = ir_intern_name(n)
+    var i: i64 = 0
+    while i < US_DECL_N {
+        if US_DECL[i as usize] == id { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn us_opt_expr_may_source(opt: &Option<Box<Expr> >, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    match *opt {
+        Some(x) => us_expr_may_source(&(*x), depth),
+        None => false,
+    }
+}
+
+fn us_opt_block_may_source(opt: &Option<Box<Block> >, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    match *opt {
+        Some(b) => us_block_may_source(&(*b), depth),
+        None => false,
+    }
+}
+
+fn us_expr_may_source(e: &Expr, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    if depth > 48 { return true }
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprFloatLit || k == ExprKind::ExprBoolTrue
+        || k == ExprKind::ExprBoolFalse || k == ExprKind::ExprStringLit || k == ExprKind::ExprCharLit
+        || k == ExprKind::ExprBreak || k == ExprKind::ExprContinue {
+        return false
+    }
+    if k == ExprKind::ExprIdent {
+        return !us_is_declared((*e).name)
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(c) => {
+                if (*c).kind != ExprKind::ExprIdent { return true }
+                if !us_name_is_print_builtin((*c).name) { return true }
+            }
+            None => { return true }
+        }
+        var ac = &(*e).args
+        while true {
+            match *ac {
+                Some(al) => {
+                    if us_expr_may_source(&(*al).head, depth + 1) { return true }
+                    ac = &(*al).tail
+                }
+                None => break
+            }
+        }
+        return false
+    }
+    if k == ExprKind::ExprCast {
+        match (*e).cast_type {
+            Some(ct) => { if !us_type_is_plain_scalar(&(*ct)) { return true } }
+            None => { return true }
+        }
+        return us_opt_expr_may_source(&(*e).left, depth + 1)
+    }
+    if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprReturn {
+        if us_opt_expr_may_source(&(*e).left, depth + 1) { return true }
+        return us_opt_expr_may_source(&(*e).right, depth + 1)
+    }
+    if k == ExprKind::ExprIf || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop || k == ExprKind::ExprBlock {
+        // A marked block (`async`, `unsafe`, ...) is not plain control flow.
+        if k == ExprKind::ExprBlock && (*e).name.len > 0 { return true }
+        if us_opt_expr_may_source(&(*e).left, depth + 1) { return true }
+        if us_opt_expr_may_source(&(*e).right, depth + 1) { return true }
+        if us_opt_expr_may_source(&(*e).else_expr, depth + 1) { return true }
+        return us_opt_block_may_source(&(*e).block, depth + 1)
+    }
+    true
+}
+
+fn us_block_may_source(block: &Block, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    let mark = US_DECL_N
+    var cur = &(*block).stmts
+    while true {
+        match *cur {
+            Some(node) => {
+                let stmt = &(*node).head
+                if (*stmt).kind == StmtKind::StmtLet || (*stmt).kind == StmtKind::StmtVar {
+                    match (*stmt).ty {
+                        Some(t) => { if !us_type_is_plain_scalar(&(*t)) { US_DECL_N = mark; return true } }
+                        None => {}
+                    }
+                    if us_opt_expr_may_source(&(*stmt).expr, depth + 1) { US_DECL_N = mark; return true }
+                    if US_DECL_N >= 64 { US_DECL_N = mark; return true }
+                    US_DECL[US_DECL_N as usize] = ir_intern_name((*stmt).name)
+                    US_DECL_N = US_DECL_N + 1
+                } else {
+                    if us_opt_expr_may_source(&(*stmt).expr, depth + 1) { US_DECL_N = mark; return true }
+                    match (*stmt).target {
+                        Some(t) => {
+                            if (*t).kind != ExprKind::ExprIdent { US_DECL_N = mark; return true }
+                            if us_expr_may_source(&(*t), depth + 1) { US_DECL_N = mark; return true }
+                        }
+                        None => {}
+                    }
+                }
+                cur = &(*node).tail
+            }
+            _ => break,
+        }
+    }
+    US_DECL_N = mark
+    false
+}
+
+fn us_fn_may_source(fd: &FnDef) -> bool with Mut, Panic, Div, Alloc {
+    if (*fd).is_extern || (*fd).is_kernel { return true }
+    US_DECL_N = 0
+    var pc = &(*fd).params
+    while true {
+        match *pc {
+            Some(pl) => {
+                if (*pl).head.is_self { return true }
+                if !us_type_is_plain_scalar(&(*pl).head.ty) { return true }
+                if US_DECL_N >= 64 { return true }
+                US_DECL[US_DECL_N as usize] = ir_intern_name((*pl).head.name)
+                US_DECL_N = US_DECL_N + 1
+                pc = &(*pl).tail
+            }
+            None => break
+        }
+    }
+    let r = us_block_may_source(&(*fd).body, 0)
+    US_DECL_N = 0
+    r
+}
+
 fn lowerer_lower_fn_item_mut(
     lo: &! Lowerer,
     name: Name,
@@ -11361,6 +11532,9 @@ fn lowerer_lower_fn_item_mut(
         // The hyper-dual clone carries the Hessian rows of its body.
         if TG_ACTIVE_ORD == 2 { (*lo).so_enabled = true }
     }
+    // ADR-032 decision 22, spec 2. A tangent clone lowers the body with a unit
+    // tangent in each parameter, so its parameters carry a source by construction.
+    US_FN_UNSOURCED = if TG_CLONE_FN == fn_id || us_fn_may_source(fd) { 0 } else { 1 }
     // #3546 tracks measured values stored in arrays and refuses the first lossy
     // container operation. That protects an answer someone can ask for, so it
     // runs only in a body that asks an uncertainty query or is a tangent clone.
@@ -26243,10 +26417,14 @@ impl Lowerer {
         lo.emit_variance_add(term_l, tr_p.1)
     }
 
-    fn fo_expr_or_snap_has_sens(self, snap: [i64; 64]) -> bool with Mut {
+    // ADR-032 decision 22 (spec 2): an operand carries a source iff a channel is
+    // live in ITS OWN snapshot. The live fo_expr_sens is not read: it holds the
+    // last expression lowered, which is the right operand's snapshot at best and
+    // a previous expression's at worst.
+    fn fo_snap_has_sens(self, snap: [i64; 64]) -> bool with Mut {
         var k: i64 = 0
         while k < FO_MAX_CH {
-            if snap[k as usize] >= 0 || self.fo_expr_sens[k as usize] >= 0 {
+            if snap[k as usize] >= 0 {
                 return true
             }
             k = k + 1
@@ -31971,6 +32149,12 @@ impl Lowerer {
     }
 
     fn lower_expr_variance_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        // ADR-032 decision 22 (spec 2): a function in which no expression can carry
+        // a source (us_fn_may_source, decided from the AST before lowering) has
+        // variance zero everywhere. No shadow is emitted for it.
+        if US_FN_UNSOURCED != 0 {
+            return (self.fo_clear_expr_sens().so_clear_expr_hess(), -1)
+        }
         if (*e).kind == ExprKind::ExprCall {
             return self.lower_call_expr_variance_ref(e)
         }
@@ -32077,7 +32261,7 @@ impl Lowerer {
         let hL = (*snaps).hL
         let sR = (*snaps).sR
         let hR = (*snaps).hR
-        if lo.fo_expr_or_snap_has_sens(sL) || lo.fo_expr_or_snap_has_sens(sR) {
+        if lo.fo_snap_has_sens(sL) || lo.fo_snap_has_sens(sR) {
             if (*e).bin_op == BinaryOp::OpAdd || (*e).bin_op == BinaryOp::OpSub {
                 let is_sub = (*e).bin_op == BinaryOp::OpSub
                 if lo.so_enabled {
@@ -35461,6 +35645,20 @@ impl Lowerer {
     fn expr_result_is_float_ref(self, e: &Expr) -> bool with Mut, Panic, Div, Alloc {
         if (*e).kind == ExprKind::ExprIntLit {
             return false
+        }
+        if (*e).kind == ExprKind::ExprCall {
+            // ADR-032 decision 22: a D22 builtin has the type of its first argument,
+            // drop_uncertainty over a Knowledge handle its value field.
+            let d22_fm = self.d22_callee_mark(e)
+            if d22_fm > 0 {
+                match (*e).args {
+                    Some(d22_fa) => {
+                        if d22_fm == 1 && self.expr_is_knowledge_operand_ref(&(*d22_fa).head) { return true }
+                        return self.expr_result_is_float_ref(&(*d22_fa).head)
+                    }
+                    None => {}
+                }
+            }
         }
         if (*e).kind == ExprKind::ExprBoolTrue || (*e).kind == ExprKind::ExprBoolFalse {
             return false
@@ -49341,8 +49539,99 @@ impl Lowerer {
         self.lower_call_expr_named_plain_ref(&call, make_name("__sounio_sedenion_apply_certified_i64"))
     }
 
+    // ADR-032 decision 22. The checker marks the callee of drop_uncertainty,
+    // with_method, require and require_exact (op_name); each lowers to its first
+    // argument. drop_uncertainty over a Knowledge handle reads its value field and
+    // leaves nothing else: a trace, not a zero and not a source.
+    fn d22_callee_mark(self, e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+        match (*e).left {
+            Some(c) => {
+                if (*c).kind != ExprKind::ExprIdent { return 0 }
+                if ir_name_eq_lit((*c).op_name, "__d22_drop") { return 1 }
+                if ir_name_eq_lit((*c).op_name, "__d22_method") { return 2 }
+                if ir_name_eq_lit((*c).op_name, "__d22_require") { return 3 }
+                if ir_name_eq_lit((*c).op_name, "__d22_require_exact") { return 4 }
+                0
+            }
+            None => 0,
+        }
+    }
+
+    // Run-time check for a truncation whose sources the checker could not decide:
+    // every Knowledge handle read through `.value` in the operand must carry no
+    // uncertainty (variance 0) or the program stops. Operands under a D22 builtin
+    // or any other call are not walked: a declared method or a discard is the
+    // program's answer there.
+    fn d22_emit_guard(self, e: &Expr, depth: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        if depth > 16 { return lo }
+        let k = (*e).kind
+        if k == ExprKind::ExprFieldAccess && ir_name_eq_lit((*e).name, "value") {
+            match (*e).left {
+                Some(b) => {
+                    if (*b).kind == ExprKind::ExprIdent && lo.expr_is_knowledge_operand_ref(&(*b)) {
+                        let hp = lo.lower_expr_ref(&(*b))
+                        lo = hp.0
+                        let vp = lo.kn_fget(hp.1, 1, make_name("variance"))
+                        lo = vp.0
+                        let zp = lo.emit_f64_const(0.0)
+                        lo = zp.0
+                        let gt = lo.fresh_reg()
+                        lo = gt.0
+                        lo = lo.emit(ir_binop_typed(gt.1, vp.1, BinaryOp::OpGt, zp.1, true, true))
+                        let lbl_fail = lowerer_fresh_label_mut(&! lo)
+                        let lbl_ok = lowerer_fresh_label_mut(&! lo)
+                        lo = lo.emit(ir_branch_true(gt.1, lbl_fail))
+                        lo = lo.emit(ir_jump(lbl_ok))
+                        lo = lo.emit(ir_label(lbl_fail))
+                        lo = lo.fo_merge_panic(make_name("truncation of a value that carries uncertainty, with no declared method (ADR-032 decision 22)"))
+                        lo = lo.emit(ir_label(lbl_ok))
+                    }
+                }
+                None => {}
+            }
+            return lo
+        }
+        if k == ExprKind::ExprBinary || k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+            match (*e).left {
+                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
+                None => {}
+            }
+            match (*e).right {
+                Some(x) => { lo = lo.d22_emit_guard(&(*x), depth + 1) }
+                None => {}
+            }
+        }
+        lo
+    }
+
     fn lower_call_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
+        let d22_mark = lo.d22_callee_mark(e)
+        if d22_mark > 0 {
+            match (*e).args {
+                Some(d22_al) => {
+                    let d22_arg = lo.lower_expr_ref(&(*d22_al).head)
+                    lo = d22_arg.0
+                    if d22_mark == 1 && lo.expr_is_knowledge_operand_ref(&(*d22_al).head) {
+                        return lo.kn_fget(d22_arg.1, 0, make_name("value"))
+                    }
+                    return (lo, d22_arg.1)
+                }
+                None => {}
+            }
+        }
+        match (*e).left {
+            Some(d22_c) => {
+                if (*d22_c).kind == ExprKind::ExprIdent && (ir_name_eq_lit((*d22_c).name, "floor") || ir_name_eq_lit((*d22_c).name, "ceil") || ir_name_eq_lit((*d22_c).name, "trunc") || ir_name_eq_lit((*d22_c).name, "round")) {
+                    match (*e).args {
+                        Some(d22_ta) => { lo = lo.d22_emit_guard(&(*d22_ta).head, 0) }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
         var gum_args = &e.args
         while true {
             match *gum_args {
@@ -50599,6 +50888,21 @@ impl Lowerer {
     }
 
     fn lower_cast_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var d22_lo = self
+        let d22_to_int = match e.cast_type {
+            Some(d22_ct) => lower_type_expr_is_integer(&(*d22_ct)),
+            None => false,
+        }
+        if d22_to_int && d22_lo.opt_expr_result_is_float_ref(&e.left) {
+            match e.left {
+                Some(d22_x) => { d22_lo = d22_lo.d22_emit_guard(&(*d22_x), 0) }
+                None => {}
+            }
+        }
+        d22_lo.lower_cast_expr_inner_ref(e)
+    }
+
+    fn lower_cast_expr_inner_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if lower_opt_type_is_hyper(&e.cast_type) {
             print("error: Hyper<...> values (e.g. Hyper<Octonion, f64>) are not implemented on the native CPU path of this engine\n")
             print("  construction by `as`, arithmetic including multiplication, and component access would compute wrong results (P0.8.2 fail-closed)\n")
