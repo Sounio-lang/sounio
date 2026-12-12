@@ -438,98 +438,241 @@ theorem typed_scope_uniqueness (closing : Nat) (P : SourceSet)
   exact Classical.byContradiction (fun hcoef =>
     hnew y hy hne ⟨s, hcoef, (hP s hPs).1, (hP s hPs).2⟩)
 
-def sitesDisjoint (a b : List Nat) : Prop := ∀ n, n ∈ a → n ∉ b
+def sitesDisjoint (a b : List Nat) : Prop := ∀ n ∈ a, n ∉ b
+
 def siteSupported (x : FactoredValue) (may : List Nat) : Prop :=
   ∀ s, x.coef s ≠ 0 → s.site ∈ may
+
+def instSupported (x : FactoredValue) (insts : List Nat) : Prop :=
+  ∀ s, x.coef s ≠ 0 → s.id ∈ insts
+
+theorem cov_zero_of_no_shared_source (M : Model) (x y : FactoredValue)
+    (hxy : x.label ≠ y.label) (h : ∀ s, x.coef s ≠ 0 → y.coef s = 0) :
+    M.cov x y = 0 := by
+  have hz : rsum (fun s => x.coef s * y.coef s) M.sources =
+      rsum (fun _ => 0) M.sources := by
+    apply rsum_congr
+    intro s _
+    by_cases hx : x.coef s = 0
+    · simp [hx]
+    · simp [h s hx]
+  simp [Model.cov, hxy, hz, rsum_zero, Rat.zero_add]
 
 theorem t3a_may_disjoint (M : Model) (x y : FactoredValue)
     (mayX mayY : List Nat) (hx : siteSupported x mayX)
     (hy : siteSupported y mayY) (hd : sitesDisjoint mayX mayY)
-    (hxy : x.label ≠ y.label) :
-    M.cov x y = if x.label = y.label then x.priv else 0 := by
-  simp only [Model.cov, hxy, if_false]
-  have hz : rsum (fun s => x.coef s * y.coef s) M.sources =
-      rsum (fun _ => 0) M.sources := by
-    apply rsum_congr
-    intro s hs
-    by_cases hxs : x.coef s = 0
-    · simp [hxs]
-    · have hsx := hx s hxs
-      by_cases hys : y.coef s = 0
-      · simp [hys]
-      · have hsy := hy s hys
-        exact False.elim (hd s.site hsx hsy)
-  rw [hz, rsum_zero]
-  exact Rat.zero_add 0
-
-def instSupported (x : FactoredValue) (insts : List Nat) : Prop :=
-  ∀ s, x.coef s ≠ 0 → s.site ∈ insts
+    (hxy : x.label ≠ y.label) : M.cov x y = 0 := by
+  apply cov_zero_of_no_shared_source M x y hxy
+  intro s hs
+  exact Classical.byContradiction (fun hys => hd s.site (hx s hs) (hy s hys))
 
 theorem t3b_runtime_disjoint (M : Model) (x y : FactoredValue)
     (instX instY : List Nat) (hx : instSupported x instX)
     (hy : instSupported y instY) (hd : sitesDisjoint instX instY)
-    (hxy : x.label ≠ y.label) :
-    M.cov x y = if x.label = y.label then x.priv else 0 := by
-  simp only [Model.cov, hxy, if_false]
-  have hz : rsum (fun s => x.coef s * y.coef s) M.sources =
-      rsum (fun _ => 0) M.sources := by
-    apply rsum_congr
-    intro s hs
-    by_cases hxs : x.coef s = 0
-    · simp [hxs]
-    · have hsx := hx s hxs
-      by_cases hys : y.coef s = 0
-      · simp [hys]
-      · have hsy := hy s hys
-        exact False.elim (hd s.site hsx hsy)
-  rw [hz, rsum_zero]
-  exact Rat.zero_add 0
+    (hxy : x.label ≠ y.label) : M.cov x y = 0 := by
+  apply cov_zero_of_no_shared_source M x y hxy
+  intro s hs
+  exact Classical.byContradiction (fun hys => hd s.id (hx s hs) (hy s hys))
 
 structure BoundaryInput where
-  name : Nat
   value : FactoredValue
   may : List Nat
   insts : List Nat
   may_sound : siteSupported value may
   insts_sound : instSupported value insts
 
-def declared (A : List (Nat × Nat)) (x y : BoundaryInput) : Prop :=
-  (x.name, y.name) ∈ A ∨ (y.name, x.name) ∈ A
+inductive AssertionScope where
+  | program
+  | closing (id : Nat)
+deriving DecidableEq
 
-noncomputable def boundaryCombine (A : List (Nat × Nat)) (x y : BoundaryInput) : Option FactoredValue :=
+inductive ScopeEvent where
+  | enter (id : Nat)
+  | close (id : Nat)
+deriving DecidableEq
+
+-- The trusted program supplies events in execution order. Closing IDs are
+-- single-use, so re-entering a region needs a fresh ID.
+def ScopeOpen (history : List ScopeEvent) : AssertionScope → Prop
+  | .program => True
+  | .closing id => .enter id ∈ history ∧ .close id ∉ history
+
+structure SourcePair where
+  lo : Nat
+  hi : Nat
+  ordered : lo ≤ hi
+deriving DecidableEq
+
+def SourcePair.ofIds (a b : Nat) : SourcePair :=
+  ⟨min a b, max a b, Nat.le_trans (Nat.min_le_left a b) (Nat.le_max_left a b)⟩
+
+theorem SourcePair.ofIds_comm (a b : Nat) : ofIds a b = ofIds b a := by
+  unfold ofIds
+  simp [Nat.min_comm a b, Nat.max_comm a b]
+
+structure Assertion where
+  pair : SourcePair
+  scope : AssertionScope
+deriving DecidableEq
+
+-- Each unordered pair has at most one binding in the authority. A scoped
+-- assertion with that pair and a different lifetime is a different binding.
+abbrev Authority := SourcePair → Option AssertionScope
+
+def authorised (A : Authority) (a : Assertion) : Prop :=
+  A a.pair = some a.scope
+
+def Assertion.usable (A : Authority) (history : List ScopeEvent) (a : Assertion) : Prop :=
+  authorised A a ∧ ScopeOpen history a.scope ∧ a.pair.lo < a.pair.hi
+
+theorem assertion_outside_scope (A : Authority) (history : List ScopeEvent)
+    (a : Assertion) (h : ¬ ScopeOpen history a.scope) : ¬ a.usable A history :=
+  fun hu => h hu.2.1
+
+theorem assertion_after_close (A : Authority) (history later : List ScopeEvent)
+    (a : Assertion) (id : Nat) (ha : a.scope = .closing id)
+    (hc : .close id ∈ history) : ¬ a.usable A (history ++ later) := by
+  apply assertion_outside_scope
+  rw [ha]
+  exact fun h => h.2 (List.mem_append_left later hc)
+
+def BoundaryInput.activeSources (x : BoundaryInput) : List Source :=
+  x.value.coef.support.filter fun s => x.value.coef s ≠ 0
+
+-- Once both disjointness checks fail, cover the entire cross product of
+-- nonzero source candidates. A diagonal pair cannot be asserted independent.
+def candidatePairs (x y : BoundaryInput) : List SourcePair :=
+  dedup (x.activeSources.flatMap fun s =>
+    y.activeSources.map fun t => SourcePair.ofIds s.id t.id)
+
+theorem candidate_mem (x y : BoundaryInput) (s t : Source)
+    (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) :
+    SourcePair.ofIds s.id t.id ∈ candidatePairs x y := by
+  apply (mem_dedup _ _).2
+  apply List.mem_flatMap.mpr
+  refine ⟨s, List.mem_filter.mpr ⟨x.value.coef.support_complete s hx, by simpa using hx⟩, ?_⟩
+  exact List.mem_map.mpr
+    ⟨t, List.mem_filter.mpr ⟨y.value.coef.support_complete t hy, by simpa using hy⟩, rfl⟩
+
+def bindAssertion (A : Authority) (p : SourcePair) : Assertion :=
+  ⟨p, (A p).getD .program⟩
+
+def requiredAssertions (A : Authority) (x y : BoundaryInput) : List Assertion :=
+  (candidatePairs x y).map (bindAssertion A)
+
+def declared (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) : Prop :=
+  ∀ a ∈ requiredAssertions A x y, a.usable A history
+
+def InferredDisjoint (x y : BoundaryInput) : Prop :=
+  sitesDisjoint x.may y.may ∨ sitesDisjoint x.insts y.insts
+
+def Admission (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) : Prop :=
+  x.value.label ≠ y.value.label ∧ (InferredDisjoint x y ∨ declared A history x y)
+
+noncomputable def boundaryCombine (A : Authority) (history : List ScopeEvent)
+    (x y : BoundaryInput) : Option FactoredValue :=
   letI := Classical.propDecidable
-  if sitesDisjoint x.may y.may ∨ sitesDisjoint x.insts y.insts ∨ declared A x y then
-    some (linearized 1 x.value 1 y.value)
-  else none
+  if Admission A history x y then some (linearized 1 x.value 1 y.value) else none
 
-theorem t3c_refuses_without_reason (A : List (Nat × Nat))
-    (x y : BoundaryInput)
-    (hnm : ¬ sitesDisjoint x.may y.may)
-    (hnr : ¬ sitesDisjoint x.insts y.insts)
-    (hna : ¬ declared A x y) :
-    boundaryCombine A x y = none := by
-  simp [boundaryCombine, hnm, hnr, hna]
-
-theorem t3c_accepts_declared (A : List (Nat × Nat))
-    (x y : BoundaryInput) (ha : declared A x y) :
-    boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
-  simp [boundaryCombine, ha]
-
-theorem t3c_accepts_may_disjoint (A : List (Nat × Nat))
-    (x y : BoundaryInput) (hm : sitesDisjoint x.may y.may) :
-    boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
-  simp [boundaryCombine, hm]
-
-theorem t3c_accepts_runtime_disjoint (A : List (Nat × Nat))
-    (x y : BoundaryInput) (hi : sitesDisjoint x.insts y.insts) :
-    boundaryCombine A x y = some (linearized 1 x.value 1 y.value) := by
-  simp [boundaryCombine, hi]
-
-theorem t3c_none_iff (A : List (Nat × Nat)) (x y : BoundaryInput) :
-    boundaryCombine A x y = none ↔
-      (¬ sitesDisjoint x.may y.may ∧
-        ¬ sitesDisjoint x.insts y.insts ∧ ¬ declared A x y) := by
+theorem t3c_none_iff (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput) :
+    boundaryCombine A history x y = none ↔ ¬ Admission A history x y := by
   simp [boundaryCombine]
+
+theorem t3c_accepts (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput)
+    (h : Admission A history x y) :
+    boundaryCombine A history x y = some (linearized 1 x.value 1 y.value) := by
+  simp [boundaryCombine, h]
+
+theorem t3c_acceptance (A : Authority) (history : List ScopeEvent) (x y : BoundaryInput)
+    (v : FactoredValue) :
+    boundaryCombine A history x y = some v ↔
+      Admission A history x y ∧ v = linearized 1 x.value 1 y.value := by
+  classical
+  by_cases h : Admission A history x y <;> simp [boundaryCombine, h, eq_comm]
+
+theorem declaration_separates_ids (A : Authority) (history : List ScopeEvent)
+    (x y : BoundaryInput) (h : declared A history x y)
+    (s t : Source) (hx : x.value.coef s ≠ 0) (hy : y.value.coef t ≠ 0) :
+    s.id ≠ t.id := by
+  intro he
+  have hp := h _ (List.mem_map_of_mem (f := bindAssertion A) (candidate_mem x y s t hx hy))
+  have hl := hp.2.2
+  simpa [bindAssertion, SourcePair.ofIds, he] using hl
+
+theorem boundary_model_cov_zero (A : Authority) (history : List ScopeEvent) (M : Model)
+    (x y : BoundaryInput) (h : Admission A history x y) : M.cov x.value y.value = 0 := by
+  rcases h with ⟨hl, (hm | hr) | hd⟩
+  · exact t3a_may_disjoint M _ _ _ _ x.may_sound y.may_sound hm hl
+  · exact t3b_runtime_disjoint M _ _ _ _ x.insts_sound y.insts_sound hr hl
+  · apply cov_zero_of_no_shared_source M _ _ hl
+    intro s hs
+    exact Classical.byContradiction (fun ht =>
+      declaration_separates_ids A history x y hd s s hs ht rfl)
+
+-- Rational second moments give an independent specification of the cross
+-- term. The declared independence of two source noises entails zero cross
+-- moments in both orders. Distinct private labels exclude the private term.
+abbrev SourceMoments := Nat → Nat → Rat
+
+def Assertion.holds (C : SourceMoments) (a : Assertion) : Prop :=
+  C a.pair.lo a.pair.hi = 0 ∧ C a.pair.hi a.pair.lo = 0
+
+def trueCrossCov (C : SourceMoments) (M : Model) (x y : FactoredValue) : Rat :=
+  rsum (fun s => rsum (fun t => x.coef s * y.coef t * C s.id t.id) M.sources) M.sources +
+    if x.label = y.label then x.priv else 0
+
+-- Disjointness witnesses come from the provenance model. If they do not
+-- establish independence, its only additional premises are the assertions
+-- covering the candidate source pairs.
+theorem boundary_cov_sound (A : Authority) (history : List ScopeEvent) (M : Model)
+    (x y : BoundaryInput) (v : FactoredValue) (C : SourceMoments)
+    (h : boundaryCombine A history x y = some v)
+    (hinfer : InferredDisjoint x y → ∀ s t : Source,
+      x.value.coef s ≠ 0 → y.value.coef t ≠ 0 → C s.id t.id = 0)
+    (hassert : ¬ InferredDisjoint x y →
+      ∀ a ∈ requiredAssertions A x y, a.usable A history → a.holds C) :
+    M.cov x.value y.value = trueCrossCov C M x.value y.value := by
+  have ha := ((t3c_acceptance A history x y v).mp h).1
+  rw [boundary_model_cov_zero A history M x y ha]
+  have hz : ∀ s t : Source, x.value.coef s ≠ 0 → y.value.coef t ≠ 0 → C s.id t.id = 0 := by
+    intro s t hs ht
+    by_cases hd : InferredDisjoint x y
+    · exact hinfer hd s t hs ht
+    · have hdecl := ha.2.resolve_left hd
+      have hm := List.mem_map_of_mem (f := bindAssertion A) (candidate_mem x y s t hs ht)
+      have hh := hassert hd _ hm (hdecl _ hm)
+      by_cases hle : s.id ≤ t.id
+      · simpa [Assertion.holds, bindAssertion, SourcePair.ofIds, Nat.min_eq_left hle,
+          Nat.max_eq_right hle] using hh.1
+      · have hge := Nat.le_of_lt (Nat.lt_of_not_ge hle)
+        simpa [Assertion.holds, bindAssertion, SourcePair.ofIds, Nat.min_eq_right hge,
+          Nat.max_eq_left hge] using hh.2
+  simp only [trueCrossCov, ha.1, if_false, Rat.add_zero]
+  symm
+  rw [← rsum_zero M.sources]
+  apply rsum_congr
+  intro s _
+  rw [← rsum_zero M.sources]
+  apply rsum_congr
+  intro t _
+  by_cases hs : x.value.coef s = 0
+  · simp [hs]
+  by_cases ht : y.value.coef t = 0
+  · simp [ht]
+  simp [hz s t hs ht]
+
+theorem boundary_var_sound (A : Authority) (history : List ScopeEvent) (M : Model)
+    (x y : BoundaryInput) (v : FactoredValue) (h : boundaryCombine A history x y = some v) :
+    M.var v = M.var x.value + M.var y.value := by
+  obtain ⟨ha, rfl⟩ := (t3c_acceptance A history x y v).mp h
+  have hz := boundary_model_cov_zero A history M x y ha
+  have hz' : M.cov y.value x.value = 0 := by
+    have he : M.cov y.value x.value = M.cov x.value y.value := by
+      simp only [Model.cov, ha.1, Ne.symm ha.1, if_false, Rat.add_zero]
+      exact rsum_congr (fun s _ => Rat.mul_comm _ _)
+    rw [he, hz]
+  simpa [hz, hz', cov_self, sq, Rat.one_mul, Rat.mul_one, Rat.add_zero, Rat.zero_add] using
+    t1_linear_propagation M 1 1 x.value y.value ha.1
 
 def programSource : Source := ⟨0, 0, .program⟩
 def etaOneSource : Source := ⟨1, 1, .instance⟩
@@ -588,41 +731,127 @@ theorem W2_collapse_two :
     fPop, etaOne, etaTwo, programSource, etaOneSource, etaTwoSource,
     add, addF, scaleF, single, rsum, Rat.add_zero, Rat.zero_add, Rat.mul_zero, Rat.zero_mul]
 
-def boundaryModel : Model :=
-  { sources := [⟨10, 1, .program⟩, ⟨11, 2, .program⟩]
-    sources_nodup := by decide }
+def boundarySourceOne : Source := ⟨10, 1, .instance⟩
+def boundarySourceTwo : Source := ⟨11, 1, .instance⟩
+def boundarySourceThree : Source := ⟨12, 1, .instance⟩
 
-def boundaryOne : BoundaryInput :=
-  { name := 1
-    value := { label := 21, center := 1, coef := single ⟨10, 1, .program⟩ 1, priv := 0, priv_nonneg := by decide }
-    may := [1, 2]
-    insts := [1, 2]
-    may_sound := by intro s hs; simp [single] at hs; subst s; simp
-    insts_sound := by intro s hs; simp [single] at hs; subst s; simp }
+def singletonInput (s : Source) (label : Nat) (insts : List Nat) (hi : s.id ∈ insts) :
+    BoundaryInput :=
+  { value := ⟨label, 0, single s 1, 0, by decide⟩
+    may := [s.site]
+    insts := insts
+    may_sound := by
+      intro t ht
+      simp [single] at ht
+      simp [ht]
+    insts_sound := by
+      intro t ht
+      simp [single] at ht
+      simpa [ht] using hi }
 
-def boundaryTwo : BoundaryInput :=
-  { name := 2
-    value := { label := 22, center := 2, coef := single ⟨11, 2, .program⟩ 1, priv := 0, priv_nonneg := by decide }
-    may := [1, 2]
-    insts := [1, 2]
-    may_sound := by intro s hs; simp [single] at hs; subst s; simp
-    insts_sound := by intro s hs; simp [single] at hs; subst s; simp }
+def boundaryOne : BoundaryInput := singletonInput boundarySourceOne 21 [10, 11] (by decide)
+def boundaryTwo : BoundaryInput := singletonInput boundarySourceTwo 22 [10, 11] (by decide)
+def exactOne : BoundaryInput := singletonInput boundarySourceOne 21 [10] (by decide)
+def exactTwo : BoundaryInput := singletonInput boundarySourceTwo 22 [11] (by decide)
+def W3Pair : SourcePair := SourcePair.ofIds 10 11
+def W3Assertion : Assertion := ⟨W3Pair, .closing 7⟩
 
-theorem W3_refused : boundaryCombine [] boundaryOne boundaryTwo = none := by
-  apply t3c_refuses_without_reason
-  · intro h
-    change sitesDisjoint [1, 2] [1, 2] at h
-    exact (h 1 (by simp)) (by simp)
-  · intro h
-    change sitesDisjoint [1, 2] [1, 2] at h
-    exact (h 1 (by simp)) (by simp)
-  · simp [declared]
+def singletonAuthority (a : Assertion) : Authority :=
+  fun p => if p = a.pair then some a.scope else none
+
+def W3Authority : Authority := singletonAuthority W3Assertion
+def W3Output : FactoredValue := linearized 1 boundaryOne.value 1 boundaryTwo.value
+
+theorem W3_candidates : candidatePairs boundaryOne boundaryTwo = [W3Pair] := by decide
+
+theorem W3_not_inferred : ¬ InferredDisjoint boundaryOne boundaryTwo := by
+  simp [InferredDisjoint, boundaryOne, boundaryTwo, singletonInput, boundarySourceOne,
+    boundarySourceTwo, sitesDisjoint]
+
+theorem W3_refused : boundaryCombine (fun _ => none) [.enter 7] boundaryOne boundaryTwo = none := by
+  apply (t3c_none_iff ..).2
+  simp [Admission, W3_not_inferred, declared, requiredAssertions, W3_candidates,
+    bindAssertion, Assertion.usable, authorised]
 
 theorem W3_asserted :
-    boundaryCombine [(1, 2)] boundaryOne boundaryTwo =
-      some (linearized 1 boundaryOne.value 1 boundaryTwo.value) := by
-  apply t3c_accepts_declared
-  left
-  simp [boundaryOne, boundaryTwo]
+    boundaryCombine W3Authority [.enter 7] boundaryOne boundaryTwo = some W3Output := by
+  apply t3c_accepts
+  refine ⟨by decide, Or.inr ?_⟩
+  simp [declared, requiredAssertions, W3_candidates, bindAssertion, W3Authority, singletonAuthority,
+    W3Assertion, Assertion.usable, authorised, ScopeOpen, W3Pair, SourcePair.ofIds]
+
+theorem W3_outside_scope :
+    boundaryCombine W3Authority [.enter 8] boundaryOne boundaryTwo = none := by
+  apply (t3c_none_iff ..).2
+  simp [Admission, W3_not_inferred, declared, requiredAssertions, W3_candidates, bindAssertion,
+    W3Authority, singletonAuthority, W3Assertion, Assertion.usable, ScopeOpen]
+
+theorem W3_after_close :
+    boundaryCombine W3Authority [.enter 7, .close 7, .enter 7] boundaryOne boundaryTwo = none := by
+  apply (t3c_none_iff ..).2
+  simp [Admission, W3_not_inferred, declared, requiredAssertions, W3_candidates, bindAssertion,
+    W3Authority, singletonAuthority, W3Assertion, Assertion.usable, ScopeOpen]
+
+theorem W3_runtime_ids :
+    boundaryCombine (fun _ => none) [] exactOne exactTwo =
+      some (linearized 1 exactOne.value 1 exactTwo.value) := by
+  apply t3c_accepts
+  refine ⟨by decide, Or.inl (Or.inr ?_)⟩
+  simp [exactOne, exactTwo, singletonInput, sitesDisjoint]
+
+theorem W3_equal_labels : boundaryCombine W3Authority [.enter 7] exactOne
+    (singletonInput boundarySourceTwo 21 [11] (by decide)) = none := by
+  apply (t3c_none_iff ..).2
+  exact fun h => h.1 rfl
+
+def sharedInput : BoundaryInput := singletonInput boundarySourceOne 23 [10, 11] (by decide)
+
+theorem W3_shared_source :
+    boundaryCombine (singletonAuthority ⟨SourcePair.ofIds 10 10, .program⟩) []
+      boundaryOne sharedInput = none := by
+  apply (t3c_none_iff ..).2
+  intro h
+  rcases h.2 with (hm | hi) | hd
+  · exact hm 1 (by decide) (by decide)
+  · exact hi 10 (by decide) (by decide)
+  · exact declaration_separates_ids _ _ _ _ hd boundarySourceOne boundarySourceOne
+      (by decide) (by decide) rfl
+
+def twoSourceInput : BoundaryInput :=
+  { value := add boundaryTwo.value (singletonInput boundarySourceThree 23 [12] (by decide)).value
+    may := [1]
+    insts := [10, 11, 12]
+    may_sound := by
+      intro s hs
+      by_cases h₁ : s = boundarySourceTwo
+      · simp [h₁, boundarySourceTwo]
+      by_cases h₂ : s = boundarySourceThree
+      · simp [h₂, boundarySourceThree]
+      simp [boundaryTwo, singletonInput, add, addF, single, h₁, h₂, Rat.zero_add] at hs
+    insts_sound := by
+      intro s hs
+      by_cases h₁ : s = boundarySourceTwo
+      · simp [h₁, boundarySourceTwo]
+      by_cases h₂ : s = boundarySourceThree
+      · simp [h₂, boundarySourceThree]
+      simp [boundaryTwo, singletonInput, add, addF, single, h₁, h₂, Rat.zero_add] at hs }
+
+theorem W3_incomplete_coverage :
+    boundaryCombine W3Authority [.enter 7] boundaryOne twoSourceInput = none := by
+  apply (t3c_none_iff ..).2
+  intro h
+  rcases h.2 with (hm | hi) | hd
+  · exact hm 1 (by decide) (by decide)
+  · exact hi 10 (by decide) (by decide)
+  · have hp := candidate_mem boundaryOne twoSourceInput boundarySourceOne boundarySourceThree
+      (by decide) (by
+        simp [twoSourceInput, boundaryTwo, singletonInput, add, addF, single,
+          boundarySourceTwo, boundarySourceThree, Rat.zero_add])
+    have hu := hd _ (List.mem_map_of_mem (f := bindAssertion W3Authority) hp)
+    have hn : W3Authority (SourcePair.ofIds 10 12) = none := by decide
+    have ha := hu.1
+    change W3Authority (SourcePair.ofIds 10 12) = some _ at ha
+    rw [hn] at ha
+    contradiction
 
 end Sounio.N26

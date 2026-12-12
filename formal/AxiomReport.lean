@@ -6,6 +6,7 @@ Not a library root: it is run by `scripts/ci/lean_axiom_report.sh` in the CI
 so the job log carries the real `#print axioms` output. formal/AXIOM_INVENTORY.md
 points here instead of restating a result it cannot regenerate.
 -/
+import Lean.Elab.Print
 import OntologyELPlusClosureComplete
 import ElfLinker
 import TypeChecker
@@ -57,56 +58,30 @@ import N26GroupModel
 #print axioms Epi.resolve_identifiable
 #print axioms Epi.resolve_refuses_both
 
--- N-26 exact correlation factor model.
-#print axioms Sounio.N26.t1_linear_propagation
-#print axioms Sounio.N26.t1_sub_self
-#print axioms Sounio.N26.t2_exact_collapse
-#print axioms Sounio.N26.typed_scope_uniqueness
-#print axioms Sounio.N26.t3a_may_disjoint
-#print axioms Sounio.N26.t3b_runtime_disjoint
-#print axioms Sounio.N26.t3c_refuses_without_reason
-#print axioms Sounio.N26.t3c_accepts_declared
-#print axioms Sounio.N26.t3c_accepts_may_disjoint
-#print axioms Sounio.N26.t3c_accepts_runtime_disjoint
-#print axioms Sounio.N26.t3c_none_iff
-#print axioms Sounio.N26.W1
-#print axioms Sounio.N26.W2_cross_patient
-#print axioms Sounio.N26.W2_collapse_one
-#print axioms Sounio.N26.W2_collapse_two
-#print axioms Sounio.N26.W3_refused
-#print axioms Sounio.N26.W3_asserted
-
--- N-26 three-level group model (decision 23, station 1).
-#print axioms Sounio.N26.G1_var
-#print axioms Sounio.N26.G1_cov
-#print axioms Sounio.N26.rsum_singleton_mem
-#print axioms Sounio.N26.cov_fold_singleton
-#print axioms Sounio.N26.G2_move_up
-#print axioms Sounio.N26.G2_fold_iff
-#print axioms Sounio.N26.G2_explicit_counterexample
-#print axioms Sounio.N26.G3_aggregation_after_close
-#print axioms Sounio.N26.W5_within_patient_open
-#print axioms Sounio.N26.W5_close_two_moves_up
-#print axioms Sounio.N26.W5_fold_one_exact
-
--- N-26 T4 assertion-conditioned verdict certificates.
-#print axioms Sounio.N26.reasonOf_none_iff
-#print axioms Sounio.N26.reasonOf_may_iff
-#print axioms Sounio.N26.reasonOf_runtime_iff
-#print axioms Sounio.N26.reasonOf_declared_shape
-#print axioms Sounio.N26.removeAssertion_mem_iff
-#print axioms Sounio.N26.not_declared_removed
-#print axioms Sounio.N26.reasonOf_restrict
-#print axioms Sounio.N26.run_restrict
-#print axioms Sounio.N26.run_used_subset
-#print axioms Sounio.N26.reasonOf_declared_not_disjoint
-#print axioms Sounio.N26.T4a_sufficiency
-#print axioms Sounio.N26.T4b_no_padding
-#print axioms Sounio.N26.run_none_of_refused_step
-#print axioms Sounio.N26.T4c_dependence
-#print axioms Sounio.N26.T4d_checker_sound
-#print axioms Sounio.N26.T4d_checker_complete
-#print axioms Sounio.N26.W4
+-- Enumerate compiled declarations so helper, private, and witness theorems
+-- are all covered automatically. Other models retain their headline reports.
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let allowed := [`propext, `Classical.choice, `Quot.sound]
+  let modules := [`N26FactorModel, `N26Certificate, `N26GroupModel]
+  let mut count : Nat := 0
+  for mod in modules do
+    let some idx := env.getModuleIdx? mod | throwError "Missing N-26 module {mod}"
+    let names := (env.constants.toList.filterMap fun (name, info) =>
+      if env.getModuleIdxFor? name == some idx && (info.isTheorem || info.isAxiom) then
+        some name
+      else none).mergeSort Name.lt
+    if names.isEmpty then
+      throwError "Missing N-26 theorems in {mod}"
+    for name in names do
+      elabCommand (← `(#print axioms $(mkIdent name)))
+      let axioms ← Lean.collectAxioms name
+      for ax in axioms do
+        unless allowed.contains ax do
+          logError m!"N-26 theorem {name} depends on unexpected axiom {ax}"
+      count := count + 1
+  logInfo m!"N-26 theorem count: {count}"
 
 -- Statistical layer: E_n policy, exact on squares (ADR-016 decision 3).
 #print axioms Epi.Stat.meet_sound
