@@ -1,0 +1,1 @@
+Bootstrap contributors can now call previously defined zero-argument i64 helpers from L2 programs. Each helper has its own local bindings and preserves the caller's frame. The gate checks direct and nested calls, helper overflow, and the native entry point against the committed lean_single seed.

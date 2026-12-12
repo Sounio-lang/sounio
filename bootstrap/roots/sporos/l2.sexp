@@ -1,4 +1,5 @@
-; L2 in L1. Compile fn main() -> i64 { let* expression } to a Linux x86-64 ELF.
+; L2 in L1. Compile zero-argument i64 functions to a Linux x86-64 ELF.
+; Helpers precede main and may call only previously completed helpers.
 ; Each let binds an immutable local, visible after its initializer.
 ; Expressions use decimal i64 literals, locals, parentheses, +, -, *, and
 ; if-else with signed comparisons. * binds tighter than + and -. Arithmetic
@@ -21,6 +22,12 @@
 (data local-names i8 16384) ; 256 slots of 64 bytes
 (data local-lengths i64 256)
 (data local-count i64 1)
+(data function-names i8 4096) ; 64 slots of 64 bytes
+(data function-lengths i64 64)
+(data function-offsets i64 64)
+(data function-count i64 1)
+(data helper-body i64 1)
+(data main-offset i64 1)
 (data code-length i64 1)
 (data code i8 65536)
 
@@ -79,6 +86,9 @@
 (word let-name () 1 (streq name-buffer (ld64 name-length) kw-let))
 (word if-name () 1 (streq name-buffer (ld64 name-length) kw-if))
 (word else-name () 1 (streq name-buffer (ld64 name-length) kw-else))
+(word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
+
+(word reserved-name () 1 (bor (let-name) (bor (if-name) (else-name))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -93,6 +103,20 @@
           (ld64 (slot-length-address slot)))
       (ret slot)))
   (exit 1))
+
+(word function-name (slot) 1 (add function-names (shl slot 6)))
+(word function-length-address (slot) 1 (add function-lengths (shl slot 3)))
+(word function-offset-address (slot) 1 (add function-offsets (shl slot 3)))
+
+(word find-function () 1
+  (local slot)
+  (set slot 0)
+  (while (ltu slot (ld64 function-count))
+    (if (streq name-buffer (ld64 name-length) (function-name slot)
+          (ld64 (function-length-address slot)))
+      (ret slot))
+    (set slot (add slot 1)))
+  -1)
 
 (word read-literal () 1
   (local result digit)
@@ -126,6 +150,12 @@
   ; push qword [rbp - 8 * (slot + 1)].
   (code-byte 0xff) (code-byte 0xb5)
   (code-dword (neg (shl (add slot 1) 3))))
+
+(word emit-call (slot) 0
+  ; rel32 call; helpers return their i64 in rax. Push it for the expression.
+  (code-byte 0xe8)
+  (code-dword (sub (ld64 (function-offset-address slot)) (add (ld64 code-length) 4)))
+  (code-byte 0x50))
 
 (word emit-literal (value) 0
   (local offset)
@@ -217,7 +247,17 @@
   (resolve-branch end-offset))
 
 (word named-primary (depth) 0
-  (if (if-name) (conditional depth) (emit-local (find-local))))
+  (local slot)
+  (if (if-name) (do (conditional depth) (ret)))
+  (skip-space)
+  ; A newline can end a let initializer before the next parenthesized form.
+  (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
+    (do (set slot (find-function))
+        (if (eq slot -1) (exit 1))
+        (advance)
+        (token-byte 41)
+        (emit-call slot))
+    (emit-local (find-local))))
 
 (word primary (depth) 0
   (skip-space)
@@ -255,11 +295,11 @@
   (local slot length)
   (set slot (ld64 local-count))
   (if (leu 256 slot) (exit 1))
-  (if (eq slot 0)
-    (do (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5))) ; mov rbp, rsp
+  (if (band (eq slot 0) (eq (ld64 helper-body) 0))
+    (do (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5))) ; main: mov rbp, rsp
   (skip-space)
   (read-name)
-  (if (bor (let-name) (bor (if-name) (else-name))) (exit 1))
+  (if (reserved-name) (exit 1))
   (set length (ld64 name-length))
   (copy name-buffer (slot-name slot) length)
   (st64 length (slot-length-address slot))
@@ -281,23 +321,57 @@
     (read-binding)
     (skip-space)))
 
-(word read-main () 0
-  (advance)
-  (skip-space)
+(word read-function-header () 0
   (expect-text kw-fn)
   (if (eq (whitespace (ld64 lookahead)) 0) (exit 1))
   (skip-space)
-  (expect-text kw-main)
+  (read-name)
   (token-byte 40)
   (token-byte 41)
   (skip-space)
   (expect-text arrow)
   (skip-space)
   (expect-text kw-i64)
-  (token-byte 123)
+  (token-byte 123))
+
+(word read-body () 0
+  (st64 0 local-count)
+  (st64 0 pending-name)
   (read-bindings)
   (expression 0)
-  (token-byte 125)
+  (token-byte 125))
+
+(word read-helper () 0
+  (local slot length)
+  (set slot (ld64 function-count))
+  (if (leu 64 slot) (exit 1))
+  (if (bor (reserved-name) (ne (find-function) -1)) (exit 1))
+  (set length (ld64 name-length))
+  (copy name-buffer (function-name slot) length)
+  (st64 length (function-length-address slot))
+  (st64 (ld64 code-length) (function-offset-address slot))
+
+  ; push rbp; mov rbp, rsp. Saved rbp and return address belong to the caller.
+  (code-byte 0x55)
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5)
+  (read-body)
+  (code-byte 0x58) (code-byte 0xc9) (code-byte 0xc3) ; pop rax; leave; ret
+
+  ; Publish only after the entire body compiles, excluding recursion.
+  (st64 (add slot 1) function-count))
+
+(word read-program () 0
+  (advance)
+  (skip-space)
+  (st64 1 helper-body)
+  (read-function-header)
+  (while (eq (main-name) 0)
+    (read-helper)
+    (skip-space)
+    (read-function-header))
+  (st64 0 helper-body)
+  (st64 (ld64 code-length) main-offset)
+  (read-body)
   (skip-space)
   (if (ne (ld64 lookahead) -1) (exit 1)))
 
@@ -376,7 +450,8 @@
               (putb 0xbf) (put32 status)
               (putb 0x0f) (putb 0x05)
               (ret)))))
-  (emit-header (add (expression-offset) (add length 8)) (expression-offset))
+  (emit-header (add (expression-offset) (add length 8))
+    (add (expression-offset) (ld64 main-offset)))
   (emit-overflow 43)
   (emit-overflow 45)
   (emit-overflow 42)
@@ -387,5 +462,5 @@
   (putb 0x0f) (putb 0x05))
 
 (word main () 0
-  (read-main)
+  (read-program)
   (emit-elf))

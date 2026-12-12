@@ -18,6 +18,8 @@ LEGACY_CORPUS_SHA256 = "f2e3ba18b4aa6da3ff9e54108f5b1a33e66548ad98d79f0a9adc857e
 
 EXPRESSION_CORPUS_SHA256 = "7525c5e57c2a75a423a23227ff92e5f01f72352eff139423e4cc14d7cc5d9320"
 LOCALS_CORPUS_SHA256 = "d506592c364826f92ecffd06f0ec7b4b989872c0d24eeb3cbf5f7a135249a797"
+IF_CORPUS_SHA256 = "10fe51bc5b455a1dbd0e85a9e7178b4beccb962f3ada52af0b0bb41a3fe95064"
+MAX_HELPERS = 64
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
 MAX_PAREN_DEPTH = 256
@@ -47,7 +49,7 @@ def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
 
 
-def expected_expression_elf(postfix, *, local_frame=False):
+def expected_expression_elf(postfix, *, local_frame=False, functions=()):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
     handler = bytes.fromhex(
@@ -59,9 +61,7 @@ def expected_expression_elf(postfix, *, local_frame=False):
     for operator in binary_ops:
         offsets[operator] = len(code)
         code.extend(handler + overflow_message(operator))
-    entry = len(code)
-    if local_frame:
-        code.extend(bytes.fromhex("48 89 e5"))  # mov rbp, rsp
+    function_offsets = {}
     false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
 
     def emit(items):
@@ -72,8 +72,12 @@ def expected_expression_elf(postfix, *, local_frame=False):
                 kind, *args = token
                 if kind == "load":
                     slot, = args
-                    assert local_frame
                     code.extend(b"\xff\xb5" + struct.pack("<i", -8 * (slot + 1)))
+                elif kind == "call":
+                    function, = args
+                    code.append(0xe8)
+                    code.extend(struct.pack("<i", function_offsets[function] - (len(code) + 4)))
+                    code.append(0x50)
                 else:
                     assert kind == "if"
                     relation, then, otherwise = args
@@ -93,6 +97,15 @@ def expected_expression_elf(postfix, *, local_frame=False):
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
                 code.append(0x50)
 
+    for function, body in functions:
+        function_offsets[function] = len(code)
+        code.extend(bytes.fromhex("55 48 89 e5"))  # save rbp and create the frame
+        emit(body)
+        code.extend(bytes.fromhex("58 c9 c3"))     # pop rax; leave; ret
+
+    entry = len(code)
+    if local_frame:
+        code.extend(bytes.fromhex("48 89 e5"))    # mov rbp, rsp
     emit(postfix)
     code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
     return elf_image(code, entry)
@@ -313,6 +326,70 @@ def check_conditionals(vm, compiler, souc, work):
                 f"{name}: expected L2 exit 1 with empty output")
         if check_seed:
             reference(souc, source, work, name, None)
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == IF_CORPUS_SHA256, "the published conditional corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
+def check_functions(vm, compiler, souc, work):
+    f, g, x = ("call", "f"), ("call", "g"), ("load", 0)
+    big = 9223372036854775807
+    overflow = (big, 1, "+")
+    fixtures = (
+        ("function-call", "fn f() -> i64 { 21 } fn main() -> i64 { f() * 2 }",
+         (("f", (21,)),), (f, 2, "*"), 42, False),
+        ("function-chain", "fn f() -> i64 { 5 } fn g() -> i64 { f() + 2 } fn main() -> i64 { g() * 6 }",
+         (("f", (5,)), ("g", (f, 2, "+"))), (g, 6, "*"), 42, False),
+        ("function-frames", "fn f() -> i64 { let x = 5; x } fn main() -> i64 { let x = 9; f() + x }",
+         (("f", (5, x)),), (9, f, x, "+"), 14, True),
+        ("function-nested-frames",
+         "fn f() -> i64 { let x = 7; x } fn g() -> i64 { let x = 4; x * f() } "
+         "fn main() -> i64 { let x = 3; g() + x }",
+         (("f", (7, x)), ("g", (4, x, f, "*"))), (3, g, x, "+"), 31, True),
+        ("function-untaken-call",
+         f"fn f() -> i64 {{ {big} + 1 }} fn main() -> i64 {{ if 1 < 2 {{ 42 }} else {{ f() }} }}",
+         (("f", overflow),), (1, 2, ("if", "<", (42,), (f,))), 42, False),
+        ("function-main-entry", f"fn f() -> i64 {{ {big} + 1 }} fn main() -> i64 {{ 42 }}",
+         (("f", overflow),), (42,), 42, False),
+    )
+    digest = hashlib.sha256()
+    for name, text, functions, postfix, status, local_frame in fixtures:
+        expected = expected_expression_elf(postfix, local_frame=local_frame, functions=functions)
+        digest.update(check_native_case(vm, compiler, souc, work, name, text.encode("ascii"),
+                                        expected, status))
+
+    source = f"fn f() -> i64 {{ {big} + 1 }} fn main() -> i64 {{ f() }}".encode("ascii")
+    expected = expected_expression_elf((f,), functions=(("f", overflow),))
+    check_native_case(vm, compiler, souc, work, "function-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    helpers = tuple((f"f{i}", (i,)) for i in range(MAX_HELPERS))
+    declarations = b"".join(f"fn {name}() -> i64 {{ {body[0]} }} ".encode("ascii")
+                            for name, body in helpers)
+    last_name, (last_value,) = helpers[-1]
+    source = declarations + f"fn main() -> i64 {{ {last_name}() }}".encode("ascii")
+    expected = expected_expression_elf((("call", last_name),), functions=helpers)
+    actual = run(vm, source, compiler, MEMORY)
+    require(actual == (0, expected), "maximum helpers should emit an exact ELF")
+    program = work / "function-limit.elf"
+    program.write_bytes(actual[1])
+    require(native_result(program) == (last_value, b"", b""), "last helper returned the wrong value")
+
+    refused = (
+        ("function-unknown", b"fn main() -> i64 { missing() }", True),
+        ("function-local-isolation", b"fn f() -> i64 { x } fn main() -> i64 { let x = 9; f() }", True),
+        ("function-forward", b"fn f() -> i64 { g() } fn g() -> i64 { 1 } fn main() -> i64 { f() }", False),
+        ("function-recursion", b"fn f() -> i64 { f() } fn main() -> i64 { f() }", False),
+        ("function-duplicate", b"fn f() -> i64 { 1 } fn f() -> i64 { 2 } fn main() -> i64 { f() }", False),
+        ("function-arity", b"fn f() -> i64 { 2 } fn main() -> i64 { f(1) }", False),
+        ("function-after-main", b"fn main() -> i64 { 1 } fn f() -> i64 { 2 }", False),
+        ("function-too-many", declarations + b"fn extra() -> i64 { 1 } fn main() -> i64 { 0 }", False),
+    )
+    for name, source, check_seed in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+        if check_seed:
+            reference(souc, source, work, name, None)
     return len(fixtures), len(refused), digest.hexdigest()
 
 
@@ -406,6 +483,7 @@ def main():
         check_boundaries(vm, compiler, work)
         locals_accepted, locals_refused, locals_digest = check_locals(vm, compiler, souc, work)
         if_accepted, if_refused, if_digest = check_conditionals(vm, compiler, souc, work)
+        fn_accepted, fn_refused, fn_digest = check_functions(vm, compiler, souc, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         print(f"L2_DIFF_PASS legacy_acceptances=100 expression_acceptances={expressions} "
@@ -418,7 +496,9 @@ def main():
               f"if_acceptances={if_accepted} if_refusals={if_refused} "
               f"if_boundary_acceptances=1 if_overflow_checks=1 "
               f"if_corpus_sha256={if_digest} "
-              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+              f"function_acceptances={fn_accepted} function_refusals={fn_refused} "
+              f"function_boundary_acceptances=1 function_overflow_checks=1 "
+              f"function_corpus_sha256={fn_digest} "              f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
 if __name__ == "__main__":

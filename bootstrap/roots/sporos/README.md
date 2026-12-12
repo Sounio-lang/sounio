@@ -36,16 +36,18 @@ The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
 `spr1_check`.
 
-L2 accepts a single `fn main() -> i64 { ... }` followed by EOF. Its body
-consists of immutable `let` bindings followed by a result expression. A
-binding has the form `let name = expression` and ends with a semicolon or
-line break after its initializer. Tokens may be separated by ASCII space,
-tab, CR or LF. The expression grammar is:
+L2 accepts zero or more `fn name() -> i64 { ... }` helpers followed by
+`fn main() -> i64 { ... }` and EOF. Each body consists of immutable `let`
+bindings followed by a result expression. A binding has the form
+`let name = expression` and ends with a semicolon or line break after its
+initializer. Tokens may be separated by ASCII space, tab, CR or LF. The
+expression grammar is:
 
 ```text
 expression = product (("+" | "-") product)*
 product    = primary ("*" primary)*
-primary     = decimal | identifier | "(" expression ")" | conditional
+primary     = decimal | identifier | call | "(" expression ")" | conditional
+call        = identifier "(" ")"
 conditional = "if" expression comparison expression
               "{" expression "}" "else" "{" expression "}"
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
@@ -54,8 +56,11 @@ identifier  = [A-Za-z_][A-Za-z_0-9]*
 ```
 
 A binding becomes visible after its initializer. Later bindings of the same
-name shadow earlier ones. The compiler supports 256 bindings and 64-byte
-identifiers. Literals range from zero through `i64::MAX`. Binary operators are left
+name shadow earlier ones. Locals belong to their own function. A call can
+target a previously defined helper, and the opening parenthesis must follow
+the name on the same line. The compiler supports 64 helpers, 256 bindings
+per function, and 64-byte identifiers. Literals range from zero through
+`i64::MAX`. Binary operators are left
 associative and execute with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow. Syntax errors
@@ -65,9 +70,9 @@ combined depth of 256 for nested parentheses and conditionals, and a 64 KiB
 expression code buffer.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
-`00` through `99`, the expression corpus, and the local binding corpus. It
-compares both emissions for expression, binding, and conditional cases with
-independent ELF bytes derived from hand-written postfix instructions. It also compares native exit status
+`00` through `99` and the expression, local binding, and conditional corpora.
+It compares both emissions for acceptance cases with independent ELF bytes
+derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, with the committed
 `bin/souc-lean-single-x86_64` seed after checking its SHA-256 receipt. The
 refusal cases exercise shared errors and the L2 grammar and capacity limits.
