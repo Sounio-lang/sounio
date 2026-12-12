@@ -356,7 +356,12 @@
   (skip-space)
   (read-name)
   (if (eq (else-name) 0) (exit 1))
-  (block-expression depth)
+  (skip-space)
+  (if (eq (ld64 lookahead) 123)
+    (block-expression depth)
+    (do (read-name)
+        (if (eq (if-name) 0) (exit 1))
+        (conditional depth)))
   (resolve-branch end-offset))
 
 ; The opening parenthesis has already been consumed. Parse exactly the

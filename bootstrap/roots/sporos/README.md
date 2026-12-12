@@ -85,7 +85,7 @@ unary      = "-" unary | primary
 primary     = decimal | identifier | call | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" expression comparison expression
-              "{" expression "}" "else" "{" expression "}"
+              "{" expression "}" "else" ("{" expression "}" | conditional)
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9]+
 identifier  = [A-Za-z_][A-Za-z_0-9]*
@@ -112,9 +112,10 @@ Arithmetic executes with signed 64-bit overflow checks. The freestanding
 Linux x86-64 ELF exits with the low byte of the result, or exits 1 and
 writes the operator-specific diagnostic to stderr on overflow or division
 or remainder by zero. Syntax errors
-and capacity limits exit 1 during compilation with empty stdout. Both arms of
-a conditional and every loop body are checked during compilation. The native
-ELF compares signed operands, runs only the selected conditional arm and
+and capacity limits exit 1 during compilation with empty stdout. Every arm of
+a conditional and every loop body are checked during compilation. A conditional
+expression can chain `else if` clauses and requires a final braced `else`.
+The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
 and argument expressions, and a 64 KiB code buffer per function. Each
@@ -123,7 +124,7 @@ and argument expressions, and a 64 KiB code buffer per function. Each
 The gate preserves the published digests of the original 100 ELFs for inputs
 `00` through `99` and the expression, binding, conditional, function, parameter,
 mutable-local, loop, negation, division/remainder, loop-control, return, and
-single-arm loop conditional and loop `else` corpora.
+single-arm loop conditional, loop `else`, and loop `else if` corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

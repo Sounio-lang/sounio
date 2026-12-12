@@ -30,6 +30,7 @@ LOOP_CONTROL_CORPUS_SHA256 = "6aa4809abd515503bd4ab76c79947487b3dc07eeff9d672a4f
 RETURN_CORPUS_SHA256 = "b60f72d8a6980495c4d59871afab69bd7f2d6fc8644f6baee976100e4a69ac90"
 LOOP_IF_CORPUS_SHA256 = "12d685fdaa33ff8525b8c9ba93e0a283787dede2040fd2156120b6828e3a679b"
 LOOP_ELSE_CORPUS_SHA256 = "0e070a67b202447d60a5aba115cf93456e3cf6cdb8deeda0fefc444cf74752e9"
+LOOP_ELSE_IF_CORPUS_SHA256 = "5e093875ad16f8cf52ea619eb19fcbd3ccfacb7d73e4ddb918f3a4d78ca6a2ea"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -1113,6 +1114,80 @@ def check_loop_else_if(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOOP_ELSE_IF_CORPUS_SHA256, "the published loop else-if corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_expression_else_if(vm, compiler, work):
+    maximum = (1 << 63) - 1
+    wide = (1 << 32) + 42
+    arg = ("parameter", 1, 0)
+    helper = ("f", (arg, 1, ("if", "==", (1,), (arg, 2, ("if", "==", (wide,), (0,))))))
+    cases = (
+        ("expression-else-if-skips-late-condition",
+         f"fn main() -> i64 {{ if 1<2 {{ 42 }} else if {maximum}+1>0 {{ 0 }} else {{ 1 }} }}",
+         (1, 2, ("if", "<", (42,), (maximum, 1, "+", 0, ("if", ">", (0,), (1,))))),
+         (), False),
+        ("expression-else-if-as-product-operand",
+         "fn main() -> i64 { 2 * (if 1>2 { 100 } else if -1<0 { 21 } else { 0 }) }",
+         (2, 1, 2, ("if", ">", (100,), (-1, 0, ("if", "<", (21,), (0,)))), "*"),
+         (), False),
+        ("expression-else-if-fallback-in-local",
+         "fn main() -> i64 { let x=if 1>2 { 0 } else if 2>3 { 1 } else if 3>4 { 2 } else { 42 }; x }",
+         (1, 2, ("if", ">", (0,), (2, 3, ("if", ">", (1,), (3, 4, ("if", ">", (2,), (42,)))))),
+          ("load", 0)),
+         (), True),
+        ("expression-else-if-wide-helper-result",
+         f"fn f(n:i64) -> i64 {{ if n==1 {{ 1 }} else if n==2 {{ {wide} }} else {{ 0 }} }} "
+         f"fn main() -> i64 {{ if f(2)=={wide} {{ 42 }} else {{ 0 }} }}",
+         (2, ("call", "f", 1), wide, ("if", "==", (42,), (0,))),
+         (helper,), False),
+        ("expression-else-if-in-comparison",
+         "fn main() -> i64 { if 1>2 { 0 } else if (if 1>2 { 0 } else if 1<2 { 42 } else { 1 })==42 "
+         "{ 42 } else { 0 } }",
+         (1, 2, ("if", ">", (0,), (
+             1, 2, ("if", ">", (0,), (1, 2, ("if", "<", (42,), (1,)))),
+             42, ("if", "==", (42,), (0,)),
+         ))),
+         (), False),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, frame in cases:
+        expected = expected_expression_elf(postfix, local_frame=frame, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source.encode("ascii"), expected, 42))
+
+    source = f"fn main() -> i64 {{ if 1>2 {{ 0 }} else if 1<2 {{ {maximum}+1 }} else {{ 42 }} }}".encode("ascii")
+    expected = expected_expression_elf((
+        1, 2, ("if", ">", (0,), (1, 2, ("if", "<", (maximum, 1, "+"), (42,)))),
+    ))
+    check_native_case(vm, compiler, None, work, "expression-else-if-selected-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    def chain_source(length):
+        return (b"fn main() -> i64 { if 1>2 { 0 }"
+                + b" else if 1>2 { 0 }" * (length - 1) + b" else { 42 } }")
+
+    chain = (42,)
+    for _ in range(MAX_PAREN_DEPTH):
+        chain = (1, 2, ("if", ">", (0,), chain))
+    check_native_case(vm, compiler, None, work, "expression-else-if-depth-boundary",
+                      chain_source(MAX_PAREN_DEPTH), expected_expression_elf(chain), 42)
+
+    refused = (
+        ("expression-else-if-needs-fallback",
+         b"fn main() -> i64 { if 1<2 { 42 } else if 2<3 { 0 } }"),
+        ("expression-else-if-needs-condition",
+         b"fn main() -> i64 { if 1<2 { 42 } else if { 0 } else { 1 } }"),
+        ("expression-else-if-needs-block",
+         b"fn main() -> i64 { if 1<2 { 42 } else if 2<3 0 else { 1 } }"),
+        ("expression-else-if-checks-dead-arm",
+         b"fn main() -> i64 { if 1<2 { 42 } else if 2<3 { missing } else { 1 } }"),
+        ("expression-else-if-depth-limit", chain_source(MAX_PAREN_DEPTH + 1)),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1229,6 +1304,7 @@ def main():
         loop_if_accepted, loop_if_refused, loop_if_digest = check_loop_conditionals(vm, compiler, work)
         loop_else_accepted, loop_else_refused, loop_else_digest = check_loop_else(vm, compiler, work)
         else_if_accepted, else_if_refused, else_if_digest = check_loop_else_if(vm, compiler, work)
+        value_if_accepted, value_if_refused, value_if_digest = check_expression_else_if(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1265,6 +1341,9 @@ def main():
               f"loop_else_corpus_sha256={loop_else_digest} "
               f"loop_else_if_acceptances={else_if_accepted} loop_else_if_refusals={else_if_refused} "
               f"loop_else_if_boundary_acceptances=1 loop_else_if_corpus_sha256={else_if_digest} "
+              f"expression_else_if_acceptances={value_if_accepted} expression_else_if_refusals={value_if_refused} "
+              f"expression_else_if_boundary_acceptances=1 expression_else_if_overflow_checks=1 "
+              f"expression_else_if_corpus_sha256={value_if_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
