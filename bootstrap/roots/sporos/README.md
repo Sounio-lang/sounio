@@ -11,6 +11,23 @@ a static Linux x86-64 ELF, written by hand byte by byte in format A, like
 | `sporos.hex` | Later slices: checker, dispatch table, handlers. One file per slice, same discipline. |
 | `l1-0.sexp` | Source of record of L1₀, the seed assembler of stage 2, written in its own S-expression language (spec: `formal/Sporos/Asm.lean`). |
 | `l1-0.hex` | Its bytecode, `Prog.enc (asm l1-0.sexp)`, as an annotated format-A listing written by `sporos-asm --listing`; `seed-a` turns it into the `SPR1` file. Gate: `bootstrap/model/l1_0_diff.sh`. |
+| `l1.sexp` | Typed L1 assembler, written in L1₀. It checks the units and lower-bound provenance labels of `formal/Sporos/Asm1.lean` and emits SPR1 with the annotations erased. |
+
+## Verify L1
+
+Run `python3 bootstrap/model/l1_diff.py` from the repository root. It builds the
+Lean oracle and kernel-checks `Asm1Examples.lean`, including the raw bytecode
+signature witness W10. The gate reconstructs L1₀ from its shipped listing with
+`seed-a`, assembles L1 on `sporos_vm`, and checks the L1 image with
+`spr1_check`. Source witnesses must match the oracle's SPR1 bytes on
+acceptance or exit 1 with empty output on refusal. The final comparison is
+between L1 assembled by L1₀ and L1 assembled by that first L1 image.
+
+The self-hosted assembler keeps the L1₀ emitter and records the instruction
+ranges for conditionals and loops alongside the emitted code. The type checker
+uses these ranges to finish each loop's analysis before checking its successor.
+The normal form of dimension exponents uses signed integers with 32-bit limbs.
+The gate gives evidence for the tested texts and the self-recompilation.
 
 ## Decisions → bytes
 

@@ -166,6 +166,9 @@ lean_exe «sporos-examples» where
 lean_exe «sporos-asm» where
   root := `Sporos.AsmMain
 
+lean_exe «sporos-asm1» where
+  root := `Sporos.Asm1Main
+
 lean_exe x86run where
   root := `Bootstrap.RunHex
 
