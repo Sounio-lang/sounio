@@ -46,6 +46,11 @@ function check(w,a){
                       'SOUNIO_MADAROS_CORPUS_SHARDS: ${{ strategy.job-total }}']) {
    assert(corpus.includes(input),'corpus partition must use the actual matrix: '+input);
  }
+ const mainNightly = "github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true')))";
+ assert(corpus.includes("shard: ${{ fromJSON(("+mainNightly+") && '[0]' || '[0,1,2,3,4,5,6,7]') }}"),'nightly must measure the entire corpus');
+ assert(corpus.includes("SOUNIO_MADAROS_CORPUS_REFRESH: ${{ ("+mainNightly+") && '1' || '0' }}"),'refresh must only run on main nightly');
+ assert(corpus.includes("if: success() && ("+mainNightly+")"),'only a successful main nightly may publish the baseline');
+ assert(corpus.includes('path: tests/madaros_corpus_baseline.txt'),'missing baseline candidate upload');
  const lowering=job('madaros-current-source-deref-f64');
  const poll=lowering.indexOf('--poll-knowledge-runtime');
  const rung=lowering.indexOf('run: bash scripts/ci/madaros_fixed_point_gate.sh');
@@ -57,6 +62,9 @@ function check(w,a){
 check(workflow,action);
 if(process.argv[3]==='--selftest'){
  const mutations=[
+ [workflow.replace("&& '[0]' || '[0,1,2,3,4,5,6,7]'","&& '[0,1]' || '[0,1,2,3,4,5,6,7]'"),action],
+ [workflow.replace(/SOUNIO_MADAROS_CORPUS_REFRESH: .*/, 'SOUNIO_MADAROS_CORPUS_REFRESH: 1'),action],
+ [workflow.replace('name: Upload measured main baseline candidate\n        if: success()', 'name: Upload measured main baseline candidate\n        if: always()'),action],
  [workflow.replace('SOUNIO_MADAROS_CORPUS_SHARD: ${{ strategy.job-index }}','SOUNIO_MADAROS_CORPUS_SHARD: 0'),action],
  [workflow.replace('--poll-knowledge-runtime','true'),action],
  [workflow.replace('--wait-knowledge-runtime','true'),action],
