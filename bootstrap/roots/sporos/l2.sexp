@@ -167,30 +167,39 @@
   (if (band (leu 97 c) (leu c 102)) (ret (sub c 87)))
   -1)
 
-; The 0x or 0X prefix has already been consumed.
-(word read-hex-literal (limit) 1
+(word literal-radix (prefix) 1
+  (set prefix (bor prefix 32))
+  (if (eq prefix 98) (ret 2))
+  (if (eq prefix 111) (ret 8))
+  (if (eq prefix 120) (ret 16))
+  0)
+
+; The radix prefix has already been consumed.
+(word read-prefixed-literal (limit radix) 1
   (local result digit)
   (set result 0)
   (set digit (hex-digit (ld64 lookahead)))
-  (if (eq digit -1) (exit 1))
-  (while (ne digit -1)
-    (if (ltu (shr (sub limit digit) 4) result) (exit 1))
-    (set result (add (shl result 4) digit))
+  (if (leu radix digit) (exit 1))
+  (while (ltu digit radix)
+    (if (ltu (divu (sub limit digit) radix) result) (exit 1))
+    (set result (add (mul result radix) digit))
     (advance)
     (set digit (hex-digit (ld64 lookahead)))
     (if (eq (ld64 lookahead) 95)
       (do (advance)
           (set digit (hex-digit (ld64 lookahead)))
-          (if (eq digit -1) (exit 1)))))
+          (if (leu radix digit) (exit 1)))))
+  (if (decimal-digit (ld64 lookahead)) (exit 1))
   result)
 
 (word read-literal (limit) 1
-  (local result digit)
+  (local result digit radix)
   (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
   (if (eq (ld64 lookahead) 48)
     (do (advance)
-        (if (eq (bor (ld64 lookahead) 32) 120)
-          (do (advance) (ret (read-hex-literal limit))))))
+        (set radix (literal-radix (ld64 lookahead)))
+        (if (ne radix 0)
+          (do (advance) (ret (read-prefixed-literal limit radix))))))
   (set result 0)
   (while (decimal-digit (ld64 lookahead))
     (set digit (sub (ld64 lookahead) 48))
