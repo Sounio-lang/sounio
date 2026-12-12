@@ -7,11 +7,10 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.minimum-viable-sounio
 -->
 
-# Minimum Viable Sounio (Current Contract)
+# Minimum Viable Sounio (Historical Snapshot + Current Entrypoints)
 
-This guide is intentionally conservative. It describes what is currently validated by committed artifacts and repository gates, not the full ambition implied by the source tree.
-
-> **Snapshot date: 2026-04-22.** This file was not re-measured on 2026-10-15. For the onboarding path that was, read [`getting-started.md`](getting-started.md), [`../../TOUR.md`](../../TOUR.md), and [`../compiler/KNOWN_LIMITATIONS.md`](../compiler/KNOWN_LIMITATIONS.md). Where this snapshot disagrees with those, they win. Do not copy its gate counts as the current stdlib result.
+> **Current onboarding**: for commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205`, use [`../GETTING_STARTED.md`](../GETTING_STARTED.md), [`tutorial.md`](tutorial.md), [`../COOKBOOK.md`](../COOKBOOK.md), and [`../reference/diagnostics.md`](../reference/diagnostics.md).
+> The sections below preserve the earlier conservative gate snapshot (`v0.80.0` era) and stdlib reliability metrics synced by `scripts/ci/sync_docs_scale.py`. Where they differ from `CHANGELOG.md` (`3.0.0`) or `tutorial.md`, `CHANGELOG.md` and `tutorial.md` win.
 
 ## What is reliable right now
 
