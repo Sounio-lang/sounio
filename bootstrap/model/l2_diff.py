@@ -70,6 +70,7 @@ ADJACENT_CALL_CORPUS_SHA256 = "a7b8f5ea0e475ff99fc9976fc2ce3fe8b731598c6062a482f
 F64_CONVERSION_CORPUS_SHA256 = "abc9e72e72ad2886a0f6da313335fff8ef6b64f54057915a1e2298fa46dfe46c"
 BOOL_CAST_CORPUS_SHA256 = "42b81d4686a3327d80f0f21999e0c997ef9f0f517d11b5764e7c8296192a2b00"
 STRING_VALUE_CORPUS_SHA256 = "86429ab974a0a09d936fa094b536766385fe8c05cb56358e281228b3d66f0cbe"
+WRITE_FILE_CORPUS_SHA256 = "b74c01e29949f7011c349fcfcca46c8eae0f82d3e16fed12f511d69771bde243"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -106,6 +107,25 @@ def expected_elf(status, *, globals_size=0):
 
 def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
+
+
+def expected_write_file_code(capacity):
+    # Assembled independently with GNU as. Only the buffer capacity immediate varies.
+    template = bytearray.fromhex(
+        "41 59 41 58 5e 49 81 f9 10 32 54 76 0f 87 da 00 00 00 8b 0e 81 f9 ff 0f"
+        "00 00 0f 87 cc 00 00 00 48 81 ec 00 10 00 00 48 83 c6 04 48 89 e7 fc 85"
+        "c9 0f 84 0c 00 00 00 ac 84 c0 0f 84 a5 00 00 00 aa e2 f4 c6 07 00 48 89"
+        "e7 be 41 02 00 00 ba a4 01 00 00 b8 02 00 00 00 0f 05 48 83 f8 fc 0f 84"
+        "ef ff ff ff 48 81 c4 00 10 00 00 48 85 c0 0f 88 7f 00 00 00 48 89 c7 4c"
+        "89 c6 4c 89 ca 48 85 d2 0f 84 2c 00 00 00 b8 01 00 00 00 0f 05 48 83 f8"
+        "fc 0f 84 ef ff ff ff 48 85 c0 0f 88 21 00 00 00 0f 84 14 00 00 00 48 01"
+        "c6 48 29 c2 0f 85 d4 ff ff ff 4d 89 c8 e9 0a 00 00 00 48 c7 c0 fb ff ff"
+        "ff 49 89 c0 b8 03 00 00 00 0f 05 4d 85 c0 0f 88 09 00 00 00 48 85 c0 0f"
+        "88 16 00 00 00 4c 89 c0 e9 0e 00 00 00 48 81 c4 00 10 00 00 48 c7 c0 ea"
+        "ff ff ff 50"
+    )
+    struct.pack_into("<I", template, 8, capacity)
+    return template
 
 
 def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False,
@@ -308,6 +328,15 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.extend(b"\x48\xb8" + struct.pack("<q", value))
                     code.extend(b"\x48\x89\xe7\xb9" + struct.pack("<I", count) + b"\xfc")
                     code.extend(bytes.fromhex("f3 aa" if stride == 1 else "f3 48 ab"))
+                elif kind == "array-pointer":
+                    address, = args
+                    code.extend(b"\xba" + struct.pack("<I", address) + b"\x52")
+                elif kind == "local-array-pointer":
+                    disp, = args
+                    code.extend(bytes.fromhex("48 8d 95") + struct.pack("<i", disp) + b"\x52")
+                elif kind == "write-file":
+                    capacity, = args
+                    code.extend(expected_write_file_code(capacity))
                 elif kind == "global-scalar":
                     address, = args
                     code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
@@ -3207,6 +3236,72 @@ def check_string_values(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_write_file(vm, compiler, work):
+    array = b"var DATA:[i8;4]=[0;4]; "
+    ptr = ("array-pointer", GLOBALS_BASE)
+    index = ("global-store-address", GLOBALS_BASE, 4, 1)
+    store = ("global-store", 1)
+    write = ("write-file", 4)
+    path = ("string", b"out.bin")
+    cases = (
+        ("write-file-truncates-and-writes",
+         array + b'fn main() -> i64 with IO, Mut {DATA[0]=65; DATA[2]=-1; '
+         b'if write_file("out.bin", DATA, 3)==3 {42} else {0}}',
+         (0, index, 65, store, 2, index, -1, store,
+          path, ptr, 3, write, 3, ("if", "==", (42,), (0,))), False, 4, b"A\0\xff"),
+        ("write-file-zero-length",
+         array + b'fn main() -> i64 {if write_file("out.bin", DATA, 0)==0 {42} else {0}}',
+         (path, ptr, 0, write, 0, ("if", "==", (42,), (0,))), False, 4, b""),
+        ("write-file-invalid-length-no-truncation",
+         array + b'fn main() -> i64 {if write_file("out.bin", DATA, 5)==-22 {42} else {0}}',
+         (path, ptr, 5, write, -22, ("if", "==", (42,), (0,))), False, 4, b"previous"),
+        ("write-file-nul-in-path-no-truncation",
+         array + rb'fn main() -> i64 {if write_file("out.bin\0tail", DATA, 1)==-22 {42} else {0}}',
+         (("string", b"out.bin\0tail"), ptr, 1, write, -22, ("if", "==", (42,), (0,))), False, 4, b"previous"),
+        ("write-file-open-error",
+         array + b'fn main() -> i64 {if write_file("missing/out.bin", DATA, 3)<0 {42} else {0}}',
+         (("string", b"missing/out.bin"), ptr, 3, write, 0, ("if", "<", (42,), (0,))), False, 4, b"previous"),
+        ("write-file-local-array-and-string",
+         b'fn main() -> i64 {let data:[i8;3]=[42;3]; let p="out.bin"; '
+         b'if write_file(p, data, 3)==3 {42} else {0}}',
+         (("local-array-fill", 8, 3, 1, 42), path, ("load", 1), ("local-array-pointer", -8),
+          3, ("write-file", 3), 3, ("if", "==", (42,), (0,))), True, 0, b"***"),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, frame, storage, contents in cases:
+        expected = expected_expression_elf(postfix, local_frame=frame, globals_size=storage)
+        first = run(vm, source, compiler, MEMORY)
+        second = run(vm, source, compiler, MEMORY)
+        require(first == second == (0, expected), f"{name}: ELF differs from the expected bytes")
+
+        directory = work / name
+        directory.mkdir()
+        output = directory / "out.bin"
+        output.write_bytes(b"previous")
+        program = directory / "program.elf"
+        program.write_bytes(first[1])
+        program.chmod(0o700)
+        process = subprocess.run([program], cwd=directory, capture_output=True, timeout=10)
+        require((process.returncode, process.stdout, process.stderr) == (42, b"", b""),
+                f"{name}: unexpected native result")
+        require(output.read_bytes() == contents, f"{name}: output file differs from the expected bytes")
+        digest.update(first[1])
+
+    refused = (
+        ("write-file-nonbyte-array", b'var A:[i64;1]=[0;1]; fn main() -> i64 {write_file("out", A, 1)}'),
+        ("write-file-scalar-buffer", b'var A:i64=0; fn main() -> i64 {write_file("out", A, 1)}'),
+        ("write-file-nonstring-path", array + b"fn main() -> i64 {write_file(1, DATA, 1)}"),
+        ("write-file-noninteger-count", array + b'fn main() -> i64 {write_file("out", DATA, 1.0)}'),
+        ("write-file-io-effect", array + b'fn main() -> i64 with Mut {write_file("out", DATA, 1)}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == WRITE_FILE_CORPUS_SHA256, "the published write_file corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3366,6 +3461,7 @@ def main():
         conversion_accepted, conversion_refused, conversion_digest = check_float_conversions(vm, compiler, work)
         bool_cast_accepted, bool_cast_refused, bool_cast_digest = check_bool_casts(vm, compiler, work)
         string_value_accepted, string_value_refused, string_value_digest = check_string_values(vm, compiler, work)
+        file_accepted, file_refused, file_digest = check_write_file(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3479,6 +3575,8 @@ def main():
               f"bool_cast_corpus_sha256={bool_cast_digest} "
               f"string_value_acceptances={string_value_accepted} string_value_refusals={string_value_refused} "
               f"string_value_corpus_sha256={string_value_digest} "
+              f"write_file_acceptances={file_accepted} write_file_refusals={file_refused} "
+              f"write_file_corpus_sha256={file_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -74,6 +74,12 @@ until their scope ends. An indexed assignment requires a `var` binding.
 Scalar locals and arrays share a 1 MiB limit on live stack storage per
 function.
 
+`write_file(path, buffer, count)` requires `IO`. It takes a string path, a
+named `i8` array and an integer count, then creates or truncates the file
+and writes that many bytes. It checks the count and rejects paths with
+embedded zero bytes before opening the file. The result is the number of
+bytes requested on success or a negative errno on failure.
+
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and
@@ -236,7 +242,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, binary64 conversion, boolean cast, and string value corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, binary64 conversion, boolean cast, string value, and file output corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

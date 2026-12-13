@@ -12,6 +12,7 @@
 (text kw-i64 "i64")
 (text kw-f64 "f64")
 (text builtin-f64-to-bits "f64_to_bits")
+(text builtin-write-file "write_file")
 (text kw-i8 "i8")
 (text kw-string "string")
 (text builtin-str-len "str_len")
@@ -387,6 +388,13 @@
     (array-shape-stride (local-array-shape (bnot slot)))
     (ld64 (global-field global-strides slot))))
 
+(word emit-indexed-base (slot) 0
+  (if (lts slot 0)
+    (do (code-byte 0x48) (code-byte 0x8d) (code-byte 0x95) ; lea rdx,[rbp+disp32]
+        (code-dword (local-displacement (bnot slot))))
+    (do (code-byte 0xba) ; mov edx, base address
+        (emit-global-address slot))))
+
 (word emit-checked-index (slot) 0
   ; Pop the index and compare unsigned, so a negative index also fails.
   (code-byte 0x58)
@@ -394,11 +402,7 @@
   (code-dword (indexed-count slot))
   (code-byte 0x72) (code-byte 12)   ; jb over exit(1)
   (emit-exit-one)
-  (if (lts slot 0)
-    (do (code-byte 0x48) (code-byte 0x8d) (code-byte 0x95) ; lea rdx,[rbp+disp32]
-        (code-dword (local-displacement (bnot slot))))
-    (do (code-byte 0xba) ; mov edx, base address
-        (emit-global-address slot))))
+  (emit-indexed-base slot))
 
 (word emit-indexed-load (slot) 0
   (local stride)
@@ -853,6 +857,118 @@
   ; Both types already occupy the same eight-byte stack slot.
   (st64 0 expression-type))
 
+(forward find-indexed-binding () 1)
+
+(word write-file-jcc (opcode head) 1
+  (code-byte 0x0f) (code-byte opcode)
+  (link-branch head))
+
+(word release-write-file-path () 0
+  (code-byte 0x48) (code-byte 0x81) (code-byte 0xc4) (code-dword 4096)) ; add rsp,4096
+
+; Pop length, byte-array address and string descriptor. Return the full
+; byte count on success, or a negative errno on failure.
+(word emit-write-file (capacity) 0
+  (local invalid empty-path copy-byte bad-path open-file done empty buffer-loop
+         write-error stalled close-file keep-result)
+  (code-byte 0x41) (code-byte 0x59) ; pop r9 (requested bytes)
+  (code-byte 0x41) (code-byte 0x58) ; pop r8 (buffer)
+  (code-byte 0x5e) ; pop rsi (path descriptor)
+  (code-byte 0x49) (code-byte 0x81) (code-byte 0xf9) (code-dword capacity) ; cmp r9,capacity
+  (set invalid (write-file-jcc 0x87 0)) ; unsigned above also rejects negative lengths
+  (code-byte 0x8b) (code-byte 0x0e) ; mov ecx,[rsi]
+  (code-byte 0x81) (code-byte 0xf9) (code-dword 4095)
+  (set invalid (write-file-jcc 0x87 invalid))
+  ; The Linux pathname is NUL-terminated. Reject interior NUL before open.
+  (code-byte 0x48) (code-byte 0x81) (code-byte 0xec) (code-dword 4096)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xc6) (code-byte 4) ; skip descriptor length
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xe7) ; mov rdi,rsp
+  (code-byte 0xfc) ; cld
+  (code-byte 0x85) (code-byte 0xc9) ; test ecx,ecx
+  (set empty-path (write-file-jcc 0x84 0))
+  (set copy-byte (ld64 code-length))
+  (code-byte 0xac) ; lodsb
+  (code-byte 0x84) (code-byte 0xc0) ; test al,al
+  (set bad-path (write-file-jcc 0x84 0))
+  (code-byte 0xaa) ; stosb
+  (code-byte 0xe2) (code-byte (sub copy-byte (add (ld64 code-length) 1))) ; loop
+  (patch-branch-chain empty-path (ld64 code-length))
+  (code-byte 0xc6) (code-byte 0x07) (code-byte 0) ; terminate path
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xe7) ; mov rdi,rsp
+  (code-byte 0xbe) (code-dword 0x241) ; O_WRONLY | O_CREAT | O_TRUNC
+  (code-byte 0xba) (code-dword 0x1a4) ; 0644
+  (set open-file (ld64 code-length))
+  (code-byte 0xb8) (code-dword 2) ; SYS_open
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; EINTR
+  (patch-branch-chain (write-file-jcc 0x84 0) open-file)
+  (release-write-file-path)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set done (write-file-jcc 0x88 0))
+
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xc7) ; mov rdi,rax (fd)
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xc6) ; mov rsi,r8 (buffer)
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xca) ; mov rdx,r9 (length)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xd2)
+  (set empty (write-file-jcc 0x84 0))
+  (set buffer-loop (ld64 code-length))
+  (code-byte 0xb8) (code-dword 1) ; SYS_write
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; EINTR
+  (patch-branch-chain (write-file-jcc 0x84 0) buffer-loop)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set write-error (write-file-jcc 0x88 0))
+  (set stalled (write-file-jcc 0x84 0))
+  (code-byte 0x48) (code-byte 0x01) (code-byte 0xc6) ; advance the buffer
+  (code-byte 0x48) (code-byte 0x29) (code-byte 0xc2) ; decrement remaining bytes
+  (patch-branch-chain (write-file-jcc 0x85 0) buffer-loop)
+
+  (patch-branch-chain empty (ld64 code-length))
+  (code-byte 0x4d) (code-byte 0x89) (code-byte 0xc8) ; success: return requested bytes
+  (code-byte 0xe9)
+  (set close-file (link-branch 0))
+  (patch-branch-chain stalled (ld64 code-length))
+  (code-byte 0x48) (code-byte 0xc7) (code-byte 0xc0) (code-dword -5) ; EIO
+  (patch-branch-chain write-error (ld64 code-length))
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xc0) ; save write error in r8
+  (patch-branch-chain close-file (ld64 code-length))
+  (code-byte 0xb8) (code-dword 3) ; SYS_close, rdi still holds the descriptor
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x4d) (code-byte 0x85) (code-byte 0xc0) ; test r8,r8
+  (set keep-result (write-file-jcc 0x88 0)) ; preserve the first error
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set done (write-file-jcc 0x88 done))
+  (patch-branch-chain keep-result (ld64 code-length))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xc0) ; mov rax,r8
+  (code-byte 0xe9)
+  (set done (link-branch done))
+  (patch-branch-chain bad-path (ld64 code-length))
+  (release-write-file-path)
+  (patch-branch-chain invalid (ld64 code-length))
+  (code-byte 0x48) (code-byte 0xc7) (code-byte 0xc0) (code-dword -22) ; EINVAL
+  (patch-branch-chain done (ld64 code-length))
+  (code-byte 0x50))
+
+(word read-write-file (depth) 0
+  (local array)
+  (use-effects 4)
+  (if (leu 256 depth) (exit 1))
+  (advance)
+  (expression (add depth 1))
+  (require-expression-type 1)
+  (token-byte 44)
+  (skip-space)
+  (read-name)
+  (set array (find-indexed-binding))
+  (if (ne (indexed-stride array) 1) (exit 1))
+  (emit-indexed-base array)
+  (code-byte 0x52) ; push rdx
+  (token-byte 44)
+  (expression (add depth 1))
+  (require-expression-type 0)
+  (token-byte 41)
+  (emit-write-file (indexed-count array)))
+
 (word named-primary (depth) 0
   (local slot type)
   (if (if-name) (do (conditional depth) (ret)))
@@ -867,7 +983,9 @@
         (if (eq slot -1)
           (do (if (streq name-buffer (ld64 name-length) builtin-f64-to-bits)
                 (read-f64-bits depth)
-                (read-string-intrinsic depth))
+                (if (streq name-buffer (ld64 name-length) builtin-write-file)
+                  (read-write-file depth)
+                  (read-string-intrinsic depth)))
               (ret)))
         (set type (ld8 (add function-results slot)))
         (if (eq type 0) (exit 1))
