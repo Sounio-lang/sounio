@@ -14,6 +14,7 @@
 (text builtin-f64-to-bits "f64_to_bits")
 (text builtin-write-file "write_file")
 (text builtin-file-size "file_size")
+(text builtin-read-file "read_file")
 (text kw-i8 "i8")
 (text kw-string "string")
 (text builtin-str-len "str_len")
@@ -865,7 +866,7 @@
   (code-byte 0x0f) (code-byte opcode)
   (link-branch head))
 
-(word release-write-file-path () 0
+(word release-file-path-scratch () 0
   (code-byte 0x48) (code-byte 0x81) (code-byte 0xc4) (code-dword 4096)) ; add rsp,4096
 
 ; Pop length, byte-array address and string descriptor. Return the full
@@ -904,7 +905,7 @@
   (code-byte 0x0f) (code-byte 0x05)
   (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; EINTR
   (patch-branch-chain (emit-near-jcc 0x84 0) open-file)
-  (release-write-file-path)
+  (release-file-path-scratch)
   (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
   (set done (emit-near-jcc 0x88 0))
 
@@ -945,7 +946,7 @@
   (code-byte 0xe9)
   (set done (link-branch done))
   (patch-branch-chain bad-path (ld64 code-length))
-  (release-write-file-path)
+  (release-file-path-scratch)
   (patch-branch-chain invalid (ld64 code-length))
   (code-byte 0x48) (code-byte 0xc7) (code-byte 0xc0) (code-dword -22) ; EINVAL
   (patch-branch-chain done (ld64 code-length))
@@ -990,9 +991,9 @@
   (require-expression-type 1)
   0)
 
-; Emit a NUL-terminated path in rdi. The caller reserves scratch for strings
-; at rsp+160 and patches the returned branch chain to handle invalid paths.
-(word emit-stat-path (capacity) 1
+; Emit a NUL-terminated path in rdi. The caller reserves 4096 bytes for strings
+; at rsp+scratch-offset and patches the returned chain for invalid paths.
+(word emit-file-path (capacity scratch-offset) 1
   (local invalid empty copy-byte)
   (if capacity
     (do (code-byte 0x48) (code-byte 0x89) (code-byte 0xf7) ; mov rdi,rsi
@@ -1007,7 +1008,7 @@
   (code-byte 0x81) (code-byte 0xf9) (code-dword 4095)
   (set invalid (emit-near-jcc 0x87 0))
   (code-byte 0x48) (code-byte 0x83) (code-byte 0xc6) (code-byte 4)
-  (code-byte 0x48) (code-byte 0x8d) (code-byte 0xbc) (code-byte 0x24) (code-dword 160)
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0xbc) (code-byte 0x24) (code-dword scratch-offset)
   (code-byte 0xfc)
   (code-byte 0x85) (code-byte 0xc9) ; test ecx,ecx
   (set empty (emit-near-jcc 0x84 0))
@@ -1019,7 +1020,7 @@
   (code-byte 0xe2) (code-byte (sub copy-byte (add (ld64 code-length) 1)))
   (patch-branch-chain empty (ld64 code-length))
   (code-byte 0xc6) (code-byte 0x07) (code-byte 0) ; terminate the copied path
-  (code-byte 0x48) (code-byte 0x8d) (code-byte 0xbc) (code-byte 0x24) (code-dword 160)
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0xbc) (code-byte 0x24) (code-dword scratch-offset)
   invalid)
 
 (word emit-file-size (capacity) 0
@@ -1027,7 +1028,7 @@
   (set scratch (if capacity 160 4256))
   (code-byte 0x5e) ; pop rsi (path)
   (code-byte 0x48) (code-byte 0x81) (code-byte 0xec) (code-dword scratch)
-  (set failed (emit-stat-path capacity))
+  (set failed (emit-file-path capacity 160))
   (code-byte 0x48) (code-byte 0x89) (code-byte 0xe6) ; mov rsi,rsp (struct stat)
   (code-byte 0xb8) (code-dword 4) ; SYS_stat
   (code-byte 0x0f) (code-byte 0x05)
@@ -1046,15 +1047,128 @@
   (code-byte 0x48) (code-byte 0x81) (code-byte 0xc4) (code-dword scratch)
   (code-byte 0x50))
 
-(word read-file-size (depth) 0
+; Read a complete descriptor from Linux, preserving bytes verbatim. Each
+; nonempty result owns its mapping for the lifetime of the process.
+(word emit-read-file (capacity) 0
+  (local invalid open-file empty too-large read-next close-file finalize
+         empty-record result done)
+  (code-byte 0x5e) ; pop rsi (path)
+  (if (eq capacity 0)
+    (do (code-byte 0x48) (code-byte 0x81) (code-byte 0xec) (code-dword 4096)))
+  (set invalid (emit-file-path capacity 0))
+
+  (set open-file (ld64 code-length))
+  (code-byte 0x31) (code-byte 0xf6) ; xor esi,esi (O_RDONLY)
+  (code-byte 0xb8) (code-dword 2) ; SYS_open
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; EINTR
+  (patch-branch-chain (emit-near-jcc 0x84 0) open-file)
+  (if (eq capacity 0) (release-file-path-scratch))
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set empty (emit-near-jcc 0x88 0))
+
+  ; r12 = descriptor, r13 = mapping, r14 = bytes used including header,
+  ; r15 = usable mapping size. Keep these live across syscalls.
+  (code-byte 0x41) (code-byte 0x54) ; push r12
+  (code-byte 0x41) (code-byte 0x55) ; push r13
+  (code-byte 0x41) (code-byte 0x56) ; push r14
+  (code-byte 0x41) (code-byte 0x57) ; push r15
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xc4) ; mov r12,rax
+  (code-byte 0x41) (code-byte 0xbf) (code-dword 4096)
+  (code-byte 0x41) (code-byte 0xbe) (code-dword 4)
+  (code-byte 0x31) (code-byte 0xff) ; xor edi,edi
+  (code-byte 0x44) (code-byte 0x89) (code-byte 0xfe) ; mov esi,r15d
+  (code-byte 0xba) (code-dword 3) ; PROT_READ | PROT_WRITE
+  (code-byte 0x41) (code-byte 0xba) (code-dword 0x22) ; MAP_PRIVATE | MAP_ANONYMOUS
+  (code-byte 0x49) (code-byte 0xc7) (code-byte 0xc0) (code-dword -1)
+  (code-byte 0x45) (code-byte 0x31) (code-byte 0xc9) ; xor r9d,r9d
+  (code-byte 0xb8) (code-dword 9) ; SYS_mmap
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set too-large (emit-near-jcc 0x88 0))
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xc5) ; mov r13,rax
+
+  (set read-next (ld64 code-length))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xe7) ; mov rdi,r12
+  (code-byte 0x4b) (code-byte 0x8d) (code-byte 0x74) (code-byte 0x35) (code-byte 0)
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xfa) ; mov rdx,r15
+  (code-byte 0x4c) (code-byte 0x29) (code-byte 0xf2) ; sub rdx,r14
+  (code-byte 0x31) (code-byte 0xc0) ; SYS_read
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; EINTR
+  (patch-branch-chain (emit-near-jcc 0x84 0) read-next)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set close-file (emit-near-jcc 0x8e 0)) ; EOF or error: keep bytes already read
+  (code-byte 0x49) (code-byte 0x01) (code-byte 0xc6) ; add r14,rax
+  ; Maximum map length is header plus UINT32_MAX bytes plus one overflow byte.
+  (code-byte 0x49) (code-byte 0xb8) (code-dword 4) (code-dword 1)
+  (code-byte 0x4d) (code-byte 0x39) (code-byte 0xc6) ; cmp r14,r8
+  (set too-large (emit-near-jcc 0x84 too-large))
+  (code-byte 0x4d) (code-byte 0x39) (code-byte 0xfe) ; cmp r14,r15
+  (patch-branch-chain (emit-near-jcc 0x82 0) read-next)
+
+  ; Double the mapping, allowing it to move and clamping the new length.
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xef) ; mov rdi,r13
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xfe) ; mov rsi,r15
+  (code-byte 0x4b) (code-byte 0x8d) (code-byte 0x14) (code-byte 0x3f) ; lea rdx,[r15+r15]
+  (code-byte 0x4c) (code-byte 0x39) (code-byte 0xc2) ; cmp rdx,r8
+  (code-byte 0x49) (code-byte 0x0f) (code-byte 0x47) (code-byte 0xd0) ; cmova rdx,r8
+  (code-byte 0x41) (code-byte 0xba) (code-dword 1) ; MREMAP_MAYMOVE
+  (code-byte 0xb8) (code-dword 25) ; SYS_mremap
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set too-large (emit-near-jcc 0x88 too-large))
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xc5) ; mov r13,rax
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xd7) ; mov r15,rdx
+  (code-byte 0xe9) (patch-branch-chain (link-branch 0) read-next)
+
+  (patch-branch-chain close-file (ld64 code-length))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xe7) ; mov rdi,r12
+  (code-byte 0xb8) (code-dword 3) ; SYS_close
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x49) (code-byte 0x83) (code-byte 0xee) (code-byte 4)
+  (set finalize (emit-near-jcc 0x85 0))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xef) ; mov rdi,r13
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xfe) ; mov rsi,r15
+  (code-byte 0xb8) (code-dword 11) ; SYS_munmap for an empty result
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x4c) (code-byte 0x8d) (code-byte 0x2d) ; lea r13,[rip+empty record]
+  (set empty-record (link-branch 0))
+  (code-byte 0xe9) (set result (link-branch 0))
+  (patch-branch-chain finalize (ld64 code-length))
+  (code-byte 0x45) (code-byte 0x89) (code-byte 0x75) (code-byte 0) ; mov [r13],r14d
+  (patch-branch-chain result (ld64 code-length))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xe8) ; mov rax,r13
+  (code-byte 0x41) (code-byte 0x5f) ; pop r15
+  (code-byte 0x41) (code-byte 0x5e) ; pop r14
+  (code-byte 0x41) (code-byte 0x5d) ; pop r13
+  (code-byte 0x41) (code-byte 0x5c) ; pop r12
+  (code-byte 0xe9) (set done (link-branch 0))
+
+  (patch-branch-chain too-large (ld64 code-length))
+  (code-byte 0xbf) (code-dword 42) ; allocation failure or an unrepresentable string length
+  (code-byte 0xb8) (code-dword 60) ; SYS_exit
+  (code-byte 0x0f) (code-byte 0x05)
+  (patch-branch-chain invalid (ld64 code-length))
+  (if (eq capacity 0) (release-file-path-scratch))
+  (patch-branch-chain empty (ld64 code-length))
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x05) ; lea rax,[rip+empty record]
+  (set empty-record (link-branch empty-record))
+  (code-byte 0xe9) (set done (link-branch done))
+  (patch-branch-chain empty-record (ld64 code-length))
+  (code-dword 0)
+  (patch-branch-chain done (ld64 code-length))
+  (code-byte 0x50))
+
+(word read-file-intrinsic (depth load-contents) 0
   (local capacity)
   (use-effects 4)
   (if (leu 256 depth) (exit 1))
   (advance)
   (set capacity (read-file-path (add depth 1)))
   (token-byte 41)
-  (emit-file-size capacity)
-  (st64 0 expression-type))
+  (if load-contents (emit-read-file capacity) (emit-file-size capacity))
+  (st64 load-contents expression-type))
 
 (word named-primary (depth) 0
   (local slot type)
@@ -1073,8 +1187,10 @@
                 (if (streq name-buffer (ld64 name-length) builtin-write-file)
                   (read-write-file depth)
                   (if (streq name-buffer (ld64 name-length) builtin-file-size)
-                    (read-file-size depth)
-                    (read-string-intrinsic depth))))
+                    (read-file-intrinsic depth 0)
+                    (if (streq name-buffer (ld64 name-length) builtin-read-file)
+                      (read-file-intrinsic depth 1)
+                      (read-string-intrinsic depth)))))
               (ret)))
         (set type (ld8 (add function-results slot)))
         (if (eq type 0) (exit 1))

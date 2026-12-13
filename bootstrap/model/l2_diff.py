@@ -72,6 +72,7 @@ BOOL_CAST_CORPUS_SHA256 = "42b81d4686a3327d80f0f21999e0c997ef9f0f517d11b5764e7c8
 STRING_VALUE_CORPUS_SHA256 = "86429ab974a0a09d936fa094b536766385fe8c05cb56358e281228b3d66f0cbe"
 WRITE_FILE_CORPUS_SHA256 = "b74c01e29949f7011c349fcfcca46c8eae0f82d3e16fed12f511d69771bde243"
 FILE_SIZE_CORPUS_SHA256 = "d3e31a18e89d4b863e3745c072bee43ec6064c009534542480ce269947a7606e"
+READ_FILE_CORPUS_SHA256 = "5e4f1bea89fc0b368dc308759943e91da5b28f0ff5f29c88482a73d1059b6c34"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -147,6 +148,48 @@ def expected_file_size_code(capacity=None):
         "24 30 e9 07 00 00 00 48 c7 c0 ff ff ff ff 48 81 c4 a0 00 00 00 50 "
     )
     struct.pack_into("<I", template, 12, min(capacity, 4096))
+    return template
+
+
+def expected_read_file_code(capacity=None):
+    # GNU as encodings for the string-path and array-path variants.
+    if capacity is None:
+        return bytes.fromhex(
+            "5e 48 81 ec 00 10 00 00 8b 0e 81 f9 ff 0f 00 00 0f 87 56 01 00 00 48 83 "
+            "c6 04 48 8d bc 24 00 00 00 00 fc 85 c9 0f 84 0c 00 00 00 ac 84 c0 0f 84 "
+            "38 01 00 00 aa e2 f4 c6 07 00 48 8d bc 24 00 00 00 00 31 f6 b8 02 00 00 "
+            "00 0f 05 48 83 f8 fc 0f 84 ed ff ff ff 48 81 c4 00 10 00 00 48 85 c0 0f "
+            "88 0e 01 00 00 41 54 41 55 41 56 41 57 49 89 c4 41 bf 00 10 00 00 41 be "
+            "04 00 00 00 31 ff 44 89 fe ba 03 00 00 00 41 ba 22 00 00 00 49 c7 c0 ff "
+            "ff ff ff 45 31 c9 b8 09 00 00 00 0f 05 48 85 c0 0f 88 ba 00 00 00 49 89 "
+            "c5 4c 89 e7 4b 8d 74 35 00 4c 89 fa 4c 29 f2 31 c0 0f 05 48 83 f8 fc 0f "
+            "84 e4 ff ff ff 48 85 c0 0f 8e 51 00 00 00 49 01 c6 49 b8 04 00 00 00 01 "
+            "00 00 00 4d 39 c6 0f 84 7c 00 00 00 4d 39 fe 0f 82 bc ff ff ff 4c 89 ef "
+            "4c 89 fe 4b 8d 14 3f 4c 39 c2 49 0f 47 d0 41 ba 01 00 00 00 b8 19 00 00 "
+            "00 0f 05 48 85 c0 0f 88 4c 00 00 00 49 89 c5 49 89 d7 e9 8a ff ff ff 4c "
+            "89 e7 b8 03 00 00 00 0f 05 49 83 ee 04 0f 85 19 00 00 00 4c 89 ef 4c 89 "
+            "fe b8 0b 00 00 00 0f 05 4c 8d 2d 38 00 00 00 e9 04 00 00 00 45 89 75 00 "
+            "4c 89 e8 41 5f 41 5e 41 5d 41 5c e9 23 00 00 00 bf 2a 00 00 00 b8 3c 00 "
+            "00 00 0f 05 48 81 c4 00 10 00 00 48 8d 05 05 00 00 00 e9 04 00 00 00 00 "
+            "00 00 00 50 "
+        )
+    template = bytearray.fromhex(
+        "5e 48 89 f7 b9 10 32 54 76 31 c0 fc f2 ae 0f 85 26 01 00 00 48 89 f7 31 "
+        "f6 b8 02 00 00 00 0f 05 48 83 f8 fc 0f 84 ed ff ff ff 48 85 c0 0f 88 07 "
+        "01 00 00 41 54 41 55 41 56 41 57 49 89 c4 41 bf 00 10 00 00 41 be 04 00 "
+        "00 00 31 ff 44 89 fe ba 03 00 00 00 41 ba 22 00 00 00 49 c7 c0 ff ff ff "
+        "ff 45 31 c9 b8 09 00 00 00 0f 05 48 85 c0 0f 88 ba 00 00 00 49 89 c5 4c "
+        "89 e7 4b 8d 74 35 00 4c 89 fa 4c 29 f2 31 c0 0f 05 48 83 f8 fc 0f 84 e4 "
+        "ff ff ff 48 85 c0 0f 8e 51 00 00 00 49 01 c6 49 b8 04 00 00 00 01 00 00 "
+        "00 4d 39 c6 0f 84 7c 00 00 00 4d 39 fe 0f 82 bc ff ff ff 4c 89 ef 4c 89 "
+        "fe 4b 8d 14 3f 4c 39 c2 49 0f 47 d0 41 ba 01 00 00 00 b8 19 00 00 00 0f "
+        "05 48 85 c0 0f 88 4c 00 00 00 49 89 c5 49 89 d7 e9 8a ff ff ff 4c 89 e7 "
+        "b8 03 00 00 00 0f 05 49 83 ee 04 0f 85 19 00 00 00 4c 89 ef 4c 89 fe b8 "
+        "0b 00 00 00 0f 05 4c 8d 2d 31 00 00 00 e9 04 00 00 00 45 89 75 00 4c 89 "
+        "e8 41 5f 41 5e 41 5d 41 5c e9 1c 00 00 00 bf 2a 00 00 00 b8 3c 00 00 00 "
+        "0f 05 48 8d 05 05 00 00 00 e9 04 00 00 00 00 00 00 00 50 "
+    )
+    struct.pack_into("<I", template, 5, min(capacity, 4096))
     return template
 
 
@@ -361,6 +404,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.extend(expected_write_file_code(capacity))
                 elif kind == "file-size":
                     code.extend(expected_file_size_code(*args))
+                elif kind == "read-file":
+                    code.extend(expected_read_file_code(*args))
                 elif kind == "global-scalar":
                     address, = args
                     code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
@@ -3397,6 +3442,80 @@ def check_file_size(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_read_file(vm, compiler, work):
+    read = ("read-file",)
+    output = ("print-string",)
+    length = ("string-length",)
+    binary = b"A\0\xff"
+    large = bytes(range(256)) * 40 + b"tail"
+    fixtures = {"a": binary, "b": large, "e": b"", "page": b"P" * 4092}
+    cases = (
+        ("read-file-binary",
+         b'fn main() -> i64 with IO {print(read_file("a")); 42}',
+         (("string", b"a"), read, output, 42), False, 0, binary),
+        ("read-file-growth-preserves-earlier-read",
+         b'fn main() -> i64 {let a=read_file("b"); print(read_file("a")); print(a); 42}',
+         (("string", b"b"), read, ("string", b"a"), read, output, ("load", 0), output, 42),
+         True, 0, binary + large),
+        ("read-file-at-buffer-boundary",
+         b'fn main() -> i64 {print(read_file("page")); 42}',
+         (("string", b"page"), read, output, 42), False, 0, fixtures["page"]),
+        ("read-file-empty",
+         b'fn main() -> i64 {str_len(read_file("e"))+42}',
+         (("string", b"e"), read, length, 42, "+"), False, 0, b""),
+        ("read-file-missing",
+         b'fn main() -> i64 {str_len(read_file("missing"))+42}',
+         (("string", b"missing"), read, length, 42, "+"), False, 0, b""),
+        ("read-file-directory",
+         b'fn main() -> i64 {str_len(read_file("."))+42}',
+         (("string", b"."), read, length, 42, "+"), False, 0, b""),
+        ("read-file-embedded-nul-in-path",
+         rb'fn main() -> i64 {str_len(read_file("a\0x"))+42}',
+         (("string", b"a\0x"), read, length, 42, "+"), False, 0, b""),
+        ("read-file-global-buffer",
+         b"var P:[i8;2]=[0;2]; fn main() -> i64 {P[0]=97; print(read_file(P)); 42}",
+         (0, ("global-store-address", GLOBALS_BASE, 2, 1), 97, ("global-store", 1),
+          ("array-pointer", GLOBALS_BASE), ("read-file", 2), output, 42), False, 2, binary),
+        ("read-file-unterminated-local-buffer",
+         b"fn main() -> i64 {let p:[i8;1]=[97;1]; str_len(read_file(p))+42}",
+         (("local-array-fill", 8, 1, 1, 97), ("local-array-pointer", -8), ("read-file", 1),
+          length, 42, "+"), True, 0, b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, frame, globals_size, stdout in cases:
+        first = run(vm, source, compiler, MEMORY)
+        require(first[0] == 0, f"{name}: L2 refused a valid read_file program")
+        expected = expected_expression_elf(postfix, local_frame=frame, globals_size=globals_size)
+        second = run(vm, source, compiler, MEMORY)
+        require(first == second == (0, expected), f"{name}: ELF differs from the expected bytes")
+        directory = work / name
+        directory.mkdir()
+        for file_name, contents in fixtures.items():
+            (directory / file_name).write_bytes(contents)
+        program = directory / "program.elf"
+        program.write_bytes(first[1])
+        program.chmod(0o700)
+        process = subprocess.run([program], cwd=directory, capture_output=True, timeout=10)
+        require((process.returncode, process.stdout, process.stderr) == (42, stdout, b""),
+                f"{name}: unexpected native result")
+        digest.update(first[1])
+
+    refused = (
+        ("read-file-nonbyte-array", b"var P:[i64;1]=[0;1]; fn main() -> i64 {str_len(read_file(P))}"),
+        ("read-file-integer", b"fn main() -> i64 {str_len(read_file(1))}"),
+        ("read-file-missing-argument", b"fn main() -> i64 {str_len(read_file())}"),
+        ("read-file-extra-argument", b'fn main() -> i64 {str_len(read_file("a", 1))}'),
+        ("read-file-io-effect", b'fn main() -> i64 with Mut {str_len(read_file("a"))}'),
+        ("read-file-numeric-result", b'fn main() -> i64 {read_file("a")}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == READ_FILE_CORPUS_SHA256, "the published read_file corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3558,6 +3677,7 @@ def main():
         string_value_accepted, string_value_refused, string_value_digest = check_string_values(vm, compiler, work)
         file_accepted, file_refused, file_digest = check_write_file(vm, compiler, work)
         size_accepted, size_refused, size_digest = check_file_size(vm, compiler, work)
+        read_accepted, read_refused, read_digest = check_read_file(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3675,6 +3795,8 @@ def main():
               f"write_file_corpus_sha256={file_digest} "
               f"file_size_acceptances={size_accepted} file_size_refusals={size_refused} "
               f"file_size_corpus_sha256={size_digest} "
+              f"read_file_acceptances={read_accepted} read_file_refusals={read_refused} "
+              f"read_file_corpus_sha256={read_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

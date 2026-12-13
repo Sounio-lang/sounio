@@ -85,6 +85,12 @@ array containing a NUL-terminated Linux path. It returns the signed
 64-bit size in bytes, or `-1` for directories, invalid paths and lookup
 failures. Array scanning is bounded by the buffer and the Linux path limit.
 
+`read_file(path)` requires `IO` and accepts the same path types. It reads
+through EOF and returns a length-prefixed string with the original bytes.
+An invalid path or failed open yields an empty string. A read error returns
+the bytes already read. An allocation failure or a file too large for the
+string length field exits with status 42.
+
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and
