@@ -65,6 +65,14 @@ run_cmd do
   let env ← getEnv
   let allowed := [`propext, `Classical.choice, `Quot.sound]
   let modules := [`N26FactorModel, `N26Certificate, `N26GroupModel]
+  let root : System.FilePath := "."
+  let listed := modules.map fun name =>
+    (root / (name.toString.replace "." "/" ++ ".lean")).normalize
+  let paths ← root.walkDir (fun dir => pure (dir.fileName != some ".lake"))
+  for path in paths do
+    if path.extension == some "lean" && path.components.any (·.startsWith "N26") then
+      unless listed.contains path.normalize do
+        throwError "Unlisted N-26 audit module {path}"
   let mut count : Nat := 0
   for mod in modules do
     let some idx := env.getModuleIdx? mod | throwError "Missing N-26 module {mod}"

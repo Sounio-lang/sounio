@@ -4,14 +4,11 @@ namespace Sounio.N26
 
 /-! A three-level extension of the exact-rational N-26 factor model.
 
-The `Level` function is deliberately external to `Source`: the already proved
-factor model remains unchanged, while a grouped client can attach private,
-group, and global provenance to the same source universe.
-
-`GroupColumn` deliberately models one source per group column. A group with
-several sources, such as `eta_CL` and `eta_V`, is represented by several
-columns over the same model rather than by collapsing those sources into one
-column.
+The `Level` map describes how a group column is stored. A fold marks
+the column hidden while retaining its registered coefficient. Dropping
+that coefficient from a projected cross-covariance requires at most one
+live carrier. Aggregation uses the same boundary admission test on the
+complete lineage, including hidden columns. Labels are descriptive.
 -/
 
 inductive Level where
@@ -75,8 +72,7 @@ def CompactGroupValue.toValue (c : CompactGroupValue) : FactoredValue :=
   { label := c.label
     center := 0
     coef := c.coeff
-    priv := 0
-    priv_nonneg := by decide }
+    hidden := fun _ => false }
 
 def CompactGroupValue.promote (c : CompactGroupValue) : PromotedSparse :=
   { label := c.label
@@ -91,8 +87,7 @@ def PromotedSparse.toValue (p : PromotedSparse) : FactoredValue :=
   { label := p.label
     center := 0
     coef := p.toFinsupp
-    priv := 0
-    priv_nonneg := by decide }
+    hidden := fun _ => false }
 
 theorem promoted_toFinsupp_eq (c : CompactGroupValue) :
     c.promote.toFinsupp = c.coeff := by
@@ -159,91 +154,25 @@ def GroupColumn.fold (c : GroupColumn) (M : Model) (x : FactoredValue) : Factore
 def moveUp (x : FactoredValue) : FactoredValue := x
 
 def atMostOneOn (s : Source) (L : List FactoredValue) : Prop :=
-  ∀ x, x ∈ L → ∀ y, y ∈ L → x.label ≠ y.label →
-    x.coef s = 0 ∨ y.coef s = 0
+  ∀ x ∈ L, ∀ y ∈ L, x ≠ y → x.coef s = 0 ∨ y.coef s = 0
 
-def distinctLabels (L : List FactoredValue) : Prop :=
-  ∀ x, x ∈ L → ∀ y, y ∈ L → x ≠ y → x.label ≠ y.label
+-- This projection omits just the named column, even if the sparse storage
+-- has other hidden columns. The full model continues to use all columns.
+def projectedCov (M : Model) (s : Source) (x y : FactoredValue) : Rat :=
+  rsum (fun t => if t = s then 0 else x.coef t * y.coef t) M.sources
 
 def foldPreserves (M : Model) (s : Source) (L : List FactoredValue) : Prop :=
-  ∀ x, x ∈ L →
-    M.var (foldColumn M s x) = M.var x ∧
-      ∀ y, y ∈ L → x.label ≠ y.label →
-        M.cov (foldColumn M s x) y = M.cov x y ∧
-          M.cov y (foldColumn M s x) = M.cov y x
-
-theorem cov_comm_of_ne (M : Model) (x y : FactoredValue)
-    (hxy : x.label ≠ y.label) : M.cov x y = M.cov y x := by
-  simp only [Model.cov, hxy, Ne.symm hxy, if_false]
-  rw [rsum_congr (by
-    intro s hs
-    exact Rat.mul_comm (x.coef s) (y.coef s))]
-
-theorem cov_fold_of_zero (M : Model) (s : Source) (x y : FactoredValue)
-    (hxzero : ∀ t, inSet (singletonSet s) t → x.coef t = 0) :
-    M.cov (foldColumn M s x) y = M.cov x y ∧
-      M.cov y (foldColumn M s x) = M.cov y x := by
-  have hcoef : ∀ t, (foldColumn M s x).coef t = x.coef t := by
-    intro t
-    by_cases ht : t = s
-    · have hs0 : x.coef s = 0 := hxzero s (by simp [inSet, singletonSet])
-      simpa [foldColumn, collapse, singletonSet, ht] using hs0.symm
-    · simp [foldColumn, collapse, singletonSet, ht]
-  have hpriv : (foldColumn M s x).priv = x.priv := by
-    have hsum : rsum
-        (fun t => if (singletonSet s).mem t then sq (x.coef t) else 0) M.sources = 0 := by
-      calc
-        rsum (fun t => if (singletonSet s).mem t then sq (x.coef t) else 0) M.sources =
-            rsum (fun _ => 0) M.sources := rsum_congr (by
-              intro t ht
-              by_cases hts : (singletonSet s).mem t = true
-              · simp [inSet, hts, hxzero t hts, sq]
-              · simp [hts])
-        _ = 0 := rsum_zero M.sources
-    simp [foldColumn, collapse, hsum, Rat.add_zero]
-  constructor
-  · have hsumxy : rsum (fun t => (foldColumn M s x).coef t * y.coef t) M.sources =
-        rsum (fun t => x.coef t * y.coef t) M.sources := rsum_congr (by
-      intro t ht
-      rw [hcoef t])
-    have hlabel : (foldColumn M s x).label = x.label := rfl
-    simp only [Model.cov, hlabel, hpriv]
-    rw [hsumxy]
-  · have hsumyx : rsum (fun t => y.coef t * (foldColumn M s x).coef t) M.sources =
-        rsum (fun t => y.coef t * x.coef t) M.sources := rsum_congr (by
-      intro t ht
-      rw [hcoef t])
-    have hlabel : (foldColumn M s x).label = x.label := rfl
-    simp only [Model.cov, hlabel]
-    rw [hsumyx]
+  ∀ x ∈ L, M.var (foldColumn M s x) = M.var x ∧
+    ∀ y ∈ L, x ≠ y → projectedCov M s x y = M.cov x y
 
 theorem cov_fold_singleton (M : Model) (s : Source) (x y : FactoredValue)
-    (hxy : x.label ≠ y.label) (hs : s ∈ M.sources) :
-    M.cov (foldColumn M s x) y = M.cov x y - x.coef s * y.coef s := by
-  have hremoved : rsum
-      (fun t => if (singletonSet s).mem t then x.coef t * y.coef t else 0) M.sources =
-      x.coef s * y.coef s :=
-    rsum_singleton_mem M.sources M.sources_nodup s hs
-      (fun t => x.coef t * y.coef t)
-  have hpartition := rsum_partition (singletonSet s)
-    (fun t => x.coef t * y.coef t) M.sources
-  have hkeep : rsum
-      (fun t => if (singletonSet s).mem t then 0 else x.coef t * y.coef t) M.sources =
-      rsum (fun t => x.coef t * y.coef t) M.sources - x.coef s * y.coef s := by
-    rw [← hpartition, hremoved, Rat.add_sub_cancel]
-  simp only [Model.cov, foldColumn, collapse, hxy, if_false]
-  have hcoef : rsum
-      (fun t => (if (singletonSet s).mem t then 0 else x.coef t) * y.coef t)
-      M.sources = rsum
-      (fun t => if (singletonSet s).mem t then 0 else x.coef t * y.coef t)
-      M.sources := by
-    apply rsum_congr
-    intro t ht
-    by_cases hts : (singletonSet s).mem t
-    · simp [hts]
-    · simp [hts]
-  rw [hcoef, hkeep]
-  simp only [Rat.add_zero]
+    (hs : s ∈ M.sources) :
+    projectedCov M s x y = M.cov x y - x.coef s * y.coef s := by
+  have hp := rsum_partition (singletonSet s) (fun t => x.coef t * y.coef t) M.sources
+  rw [rsum_singleton_mem M.sources M.sources_nodup s hs] at hp
+  have hp' : projectedCov M s x y + x.coef s * y.coef s = M.cov x y := by
+    simpa [projectedCov, singletonSet, Model.cov] using hp
+  rw [← hp', Rat.add_sub_cancel]
 
 theorem G2_move_up (M : Model) (c : GroupColumn) (x y : FactoredValue) :
     M.var (moveUp x) = M.var x ∧
@@ -252,125 +181,51 @@ theorem G2_move_up (M : Model) (c : GroupColumn) (x y : FactoredValue) :
   exact ⟨rfl, rfl, rfl⟩
 
 theorem G2_fold_iff (M : Model) (c : GroupColumn) (L : List FactoredValue)
-    (hc : c.source ∈ M.sources) (hlabels : distinctLabels L) :
+    (hc : c.source ∈ M.sources) :
     foldPreserves M c.source L ↔ atMostOneOn c.source L := by
-  let s := c.source
   constructor
   · intro hp x hx y hy hxy
-    by_cases hx0 : x.coef s = 0
-    · exact Or.inl hx0
-    by_cases hy0 : y.coef s = 0
-    · exact Or.inr hy0
-    exfalso
-    have hxycov := (hp x hx).2 y hy hxy
-    have hne : x.coef s * y.coef s ≠ 0 := by
-      intro hz
-      rcases (Rat.mul_eq_zero.mp hz) with hz | hz
-      · exact hx0 hz
-      · exact hy0 hz
-    have hz : x.coef s * y.coef s = 0 := by
-      have hfold := cov_fold_singleton M s x y hxy hc
-      rw [hfold] at hxycov
-      have hcancel : - (x.coef s * y.coef s) = 0 := by
-        apply Rat.add_left_cancel (M.cov x y)
-        calc
-          M.cov x y + - (x.coef s * y.coef s) = M.cov x y := by
-            simpa [Rat.sub_eq_add_neg] using hxycov.1
-          _ = M.cov x y + 0 := (Rat.add_zero _).symm
-      have hcancel' := congrArg (fun q : Rat => -q) hcancel
-      simpa using hcancel'
-    exact hne hz
-  · intro hone x hx
-    constructor
-    · exact collapse_var M (singletonSet s) x
-    · intro y hy hxy
-      by_cases hx0 : x.coef s = 0
-      · have hxzero : ∀ t, inSet (singletonSet s) t → x.coef t = 0 := by
-          intro t hts
-          rw [(inSet_singleton_iff s t).mp hts]
-          exact hx0
-        exact cov_fold_of_zero M s x y hxzero
-      · have hy0 : y.coef s = 0 := by
-          rcases hone x hx y hy hxy with h | h
-          · exact False.elim (hx0 h)
-          · exact h
-        have hu : ∀ z, z ∈ L → z.label ≠ x.label →
-            ∀ t, inSet (singletonSet s) t → z.coef t = 0 := by
-          intro z hz hzx t hts
-          have hzs := hone x hx z hz (Ne.symm hzx)
-          rcases hzs with hzs | hzs
-          · exact False.elim (hx0 hzs)
-          · rw [(inSet_singleton_iff s t).mp hts]
-            exact hzs
-        have hc := t2_exact_collapse M (singletonSet s) L x hx hu
-        exact ⟨hc.2.1 y hy (Ne.symm hxy), hc.2.2 y hy (Ne.symm hxy)⟩
+    have he := (hp x hx).2 y hy hxy
+    rw [cov_fold_singleton M c.source x y hc, Rat.sub_eq_add_neg] at he
+    have hz : -(x.coef c.source * y.coef c.source) = 0 :=
+      Rat.add_left_cancel _ (he.trans (Rat.add_zero _).symm)
+    exact Rat.mul_eq_zero.mp (by simpa using congrArg (fun q : Rat => -q) hz)
+  · intro h x hx
+    refine ⟨rfl, ?_⟩
+    intro y hy hxy
+    rw [cov_fold_singleton M c.source x y hc]
+    rcases h x hx y hy hxy with hz | hz <;> simp [hz, Rat.sub_eq_add_neg, Rat.add_zero]
 
 theorem G2_explicit_counterexample (c : GroupColumn) :
     ∃ (M : Model) (x y : FactoredValue),
       x.label ≠ y.label ∧ x.coef c.source ≠ 0 ∧ y.coef c.source ≠ 0 ∧
-      M.cov (foldColumn M c.source x) y ≠ M.cov x y := by
-  let M : Model := { sources := [c.source], sources_nodup := by simp }
-  let x : FactoredValue :=
-    { label := 1, center := 0, coef := single c.source 1, priv := 0, priv_nonneg := by decide }
-  let y : FactoredValue :=
-    { label := 2, center := 0, coef := single c.source 1, priv := 0, priv_nonneg := by decide }
-  refine ⟨M, x, y, by simp [x, y], by
-    simp [x, single, Rat.zero_add, Rat.add_zero], by
-    simp [y, single, Rat.zero_add, Rat.add_zero], ?_⟩
-  simp [foldColumn, collapse, singletonSet, Model.cov, M, x, y, single, rsum,
-    Rat.zero_add, Rat.add_zero]
+      projectedCov M c.source x y ≠ M.cov x y := by
+  let M : Model := ⟨[c.source], by simp⟩
+  let x : FactoredValue := { label := 1, center := 0, coef := single c.source 1 }
+  let y : FactoredValue := { label := 2, center := 0, coef := single c.source 1 }
+  refine ⟨M, x, y, by simp [x, y], ?_, ?_, ?_⟩
+  · simp [x, single]
+  · simp [y, single]
+  · simp [projectedCov, Model.cov, M, x, y, single, rsum, Rat.add_zero]
 
 theorem G3_aggregation_after_close (M : Model) (c : GroupColumn)
-    (x y : FactoredValue) (a b : Rat)
-    (hc : c.source ∈ M.sources)
-    (hxy : x.label ≠ y.label)
-    (hone : atMostOneOn c.source [x, y]) :
+    (x y : FactoredValue) (a b : Rat) :
     M.var (linearized a (foldColumn M c.source x) b (foldColumn M c.source y)) =
-      M.var (linearized a x b y) := by
-  have hlabels : distinctLabels [x, y] := by
-    intro z hz w hw hzw
-    have hz' : z = x ∨ z = y := by simpa using hz
-    have hw' : w = x ∨ w = y := by simpa using hw
-    rcases hz' with rfl | rfl <;> rcases hw' with rfl | rfl
-    · exact False.elim (hzw rfl)
-    · exact hxy
-    · exact Ne.symm hxy
-    · exact False.elim (hzw rfl)
-  have hxy0 := (G2_fold_iff M c [x, y] hc hlabels).mpr hone
-  have hx := hxy0 x (by simp) |>.1
-  have hy := hxy0 y (by simp) |>.1
-  have hcross : M.cov (foldColumn M c.source x) (foldColumn M c.source y) = M.cov x y := by
-    rcases hone x (by simp) y (by simp) hxy with hx0 | hy0
-    · have hz : ∀ t, inSet (singletonSet c.source) t → x.coef t = 0 := by
-        intro t ht
-        rw [(inSet_singleton_iff c.source t).mp ht]
-        exact hx0
-      calc
-        M.cov (foldColumn M c.source x) (foldColumn M c.source y) =
-            M.cov x (foldColumn M c.source y) := (cov_fold_of_zero M c.source x
-              (foldColumn M c.source y) hz).1
-        _ = M.cov x y := ((hxy0 y (by simp)).2 x (by simp) (Ne.symm hxy)).2
-    · have hz : ∀ t, inSet (singletonSet c.source) t → y.coef t = 0 := by
-        intro t ht
-        rw [(inSet_singleton_iff c.source t).mp ht]
-        exact hy0
-      calc
-        M.cov (foldColumn M c.source x) (foldColumn M c.source y) =
-            M.cov (foldColumn M c.source x) y := (cov_fold_of_zero M c.source y
-              (foldColumn M c.source x) hz).2
-        _ = M.cov x y := ((hxy0 x (by simp)).2 y (by simp) hxy).1
-  have hcross' : M.cov (foldColumn M c.source y) (foldColumn M c.source x) = M.cov y x := by
-    calc
-      M.cov (foldColumn M c.source y) (foldColumn M c.source x) =
-          M.cov (foldColumn M c.source x) (foldColumn M c.source y) :=
-            cov_comm_of_ne M (foldColumn M c.source y) (foldColumn M c.source x) (Ne.symm hxy)
-      _ = M.cov x y := hcross
-      _ = M.cov y x := cov_comm_of_ne M x y hxy
-  rw [t1_linear_propagation M a b (foldColumn M c.source x) (foldColumn M c.source y) (by
-    simpa only [foldColumn, collapse] using hxy),
-    t1_linear_propagation M a b x y hxy]
-  rw [cov_self M (foldColumn M c.source x), cov_self M (foldColumn M c.source y),
-    cov_self M x, cov_self M y, hx, hy, hcross, hcross']
+      M.var (linearized a x b y) := rfl
+
+variable {registry : SourceRegistry}
+
+def foldInput (M : Model) (c : GroupColumn) (x : BoundaryInput registry) :
+    BoundaryInput registry :=
+  { x with value := foldColumn M c.source x.value }
+
+/-- Folded and open operands take the same admission path and produce the
+    same aggregate. The aggregate's full lineage includes the folded column. -/
+theorem G3_gated_aggregation_after_close (M : Model) (c : GroupColumn)
+    (A : Authority) (history : List ScopeEvent) (scope : ScopeBindings)
+    (x y : BoundaryInput registry) :
+    boundaryCombine A history scope (foldInput M c x) (foldInput M c y) =
+      boundaryCombine A history scope x y := rfl
 
 /-! W5: two patients, two samples, a global population factor, group-level
 patient effects, and private sample noise. -/
@@ -384,8 +239,11 @@ def w5Levels : Source → Level := fun s =>
     if s = w5EtaOne then .groupLevel 1 else
       if s = w5EtaTwo then .groupLevel 2 else .privateLevel
 
+def w5Private (id : Nat) : Source := ⟨id, id, .instance⟩
+
 def w5Model : Model :=
-  { sources := [w5Global, w5EtaOne, w5EtaTwo]
+  { sources := [w5Global, w5EtaOne, w5EtaTwo,
+      w5Private 1001, w5Private 1002, w5Private 2001, w5Private 2002]
     sources_nodup := by decide }
 
 def w5GroupedModel : ThreeLevelModel :=
@@ -404,17 +262,15 @@ theorem W5_levels :
         w5GroupedModel.level w5EtaTwo = .groupLevel 2 := by
   simp [w5GroupedModel, w5Levels, w5Global, w5EtaOne, w5EtaTwo]
 
-def w5Value (label : Nat) (eta : Source) : FactoredValue :=
+def w5Value (label privateId : Nat) (eta : Source) : FactoredValue :=
   { label := label
     center := 0
-    coef := addF (single w5Global 1) (single eta 1)
-    priv := 1
-    priv_nonneg := by decide }
+    coef := addF (addF (single w5Global 1) (single eta 1)) (single (w5Private privateId) 1) }
 
-def w5P1S1 : FactoredValue := w5Value 101 w5EtaOne
-def w5P1S2 : FactoredValue := w5Value 102 w5EtaOne
-def w5P2S1 : FactoredValue := w5Value 201 w5EtaTwo
-def w5P2S2 : FactoredValue := w5Value 202 w5EtaTwo
+def w5P1S1 : FactoredValue := w5Value 101 1001 w5EtaOne
+def w5P1S2 : FactoredValue := w5Value 102 1002 w5EtaOne
+def w5P2S1 : FactoredValue := w5Value 201 2001 w5EtaTwo
+def w5P2S2 : FactoredValue := w5Value 202 2002 w5EtaTwo
 
 theorem w5_one_add_one : (1 : Rat) + 1 = 2 := by
   rw [Rat.add_def']
@@ -422,10 +278,7 @@ theorem w5_one_add_one : (1 : Rat) + 1 = 2 := by
 
 theorem W5_within_patient_open :
     w5Model.cov w5P1S1 w5P1S2 = 2 ∧
-      w5Model.cov w5P2S1 w5P2S2 = 2 := by
-  simp [Model.cov, w5Model, w5P1S1, w5P1S2, w5P2S1, w5P2S2, w5Value,
-    w5Global, w5EtaOne, w5EtaTwo, addF, single, rsum, Rat.add_zero,
-    Rat.zero_add, Rat.mul_one, Rat.one_mul, w5_one_add_one]
+      w5Model.cov w5P2S1 w5P2S2 = 2 := by decide +kernel
 
 theorem W5_close_two_moves_up :
     moveUp w5P1S1 = w5P1S1 ∧ moveUp w5P1S2 = w5P1S2 ∧
@@ -437,5 +290,14 @@ theorem W5_fold_one_exact :
     w5Model.var (w5ColumnOne.fold w5Model w5P1S1) =
       w5Model.var w5P1S1 := by
   exact collapse_var w5Model (singletonSet w5EtaOne) w5P1S1
+
+def groupWitnessColumn : GroupColumn :=
+  ⟨fun _ => .groupLevel 1, 1, boundarySourceOne, rfl⟩
+
+theorem W5_group_fold_shared_refused :
+    boundaryCombine W3Authority [.enter 7] W3Scope
+      (foldInput boundaryModel groupWitnessColumn boundaryOne) (boundaryOne.relabel 42) = none :=
+  boundary_shared_refused _ _ _ _ _ boundarySourceOne boundarySourceOne
+    (by decide +kernel) (by decide +kernel) rfl
 
 end Sounio.N26
