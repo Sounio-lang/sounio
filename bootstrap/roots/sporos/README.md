@@ -102,7 +102,8 @@ string for an out-of-range index. Argument bytes are preserved verbatim.
 
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
-explicit `return`. Boolean helper results are normalized to 0 or 1 and
+explicit `return`. A terminal `if` needs no trailing value when every arm
+returns and a final `else` covers the remaining path. Boolean helper results are normalized to 0 or 1 and
 are available in conditions, boolean arguments, and boolean result expressions.
 A boolean argument is evaluated with the same comparison and short-circuit
 rules as a condition. A helper

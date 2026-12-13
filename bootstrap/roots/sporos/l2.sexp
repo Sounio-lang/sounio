@@ -112,6 +112,7 @@
 (data needs-neg-overflow i64 1)
 (data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
 (data return-sites i64 1)
+(data command-exits i64 1)
 (data code-length i64 1)
 (data code i8 33554432)
 
@@ -1951,7 +1952,8 @@
   0)
 
 (word finish-command-if (depth start breaks false-sites) 1
-  (local end-offset)
+  (local end-offset then-exits)
+  (set then-exits (ld64 command-exits))
   (if (scan-loop-else)
     (do (code-byte 0xe9)
         (set end-offset (reserve-displacement))
@@ -1963,8 +1965,10 @@
           (do (read-name)
               (if (eq (if-name) 0) (exit 1))
               (set breaks (read-loop-if depth start breaks))))
-        (resolve-branch end-offset))
-    (patch-branch-chain false-sites (ld64 code-length)))
+        (resolve-branch end-offset)
+        (st64 (band then-exits (ld64 command-exits)) command-exits))
+    (do (patch-branch-chain false-sites (ld64 code-length))
+        (st64 0 command-exits)))
   breaks)
 
 (word read-loop-if (depth start breaks) 1
@@ -1976,7 +1980,7 @@
   (set breaks (read-loop-block depth start breaks))
   (finish-command-if depth start breaks false-sites))
 
-(word read-command-contents (depth start breaks) 1
+(word read-command-contents (depth start breaks exits) 1
   (local base writable)
   (set base (ld64 local-count))
   (skip-space)
@@ -1988,13 +1992,15 @@
       (if (while-name)
         (read-loop depth)
         (if (if-name)
-          (set breaks (read-loop-if depth start breaks))
+          (do (set breaks (read-loop-if depth start breaks))
+              (set exits (bor exits (ld64 command-exits))))
           (if (return-name)
-            (read-return depth)
+            (do (read-return depth) (set exits 1))
             (if (bor (break-name) (continue-name))
               (do (skip-space)
                   (if (eq start -1) (exit 1))
                   (end-statement)
+                  (set exits 1)
                   (emit-local-cleanup (ld64 loop-local-base))
                   (if (break-name)
                     (do (code-byte 0xe9)
@@ -2005,11 +2011,12 @@
   (advance)
   (emit-local-cleanup base)
   (st64 base local-count)
+  (st64 exits command-exits)
   breaks)
 
 (word read-loop-block (depth start breaks) 1
   (token-byte 123)
-  (read-command-contents depth start breaks))
+  (read-command-contents depth start breaks 0))
 
 (forward read-body-if (depth) 1)
 
@@ -2046,8 +2053,9 @@
   (set depth (add depth 1))
   (set false-sites (condition-branches depth))
   (token-byte 123)
+  (st64 0 command-exits)
   (if (scan-first-if-arm depth)
-    (do (drop (read-command-contents depth -1 0))
+    (do (drop (read-command-contents depth -1 0 (ld64 command-exits)))
         (drop (finish-command-if depth -1 0 false-sites))
         (ret 1)))
   (expression depth)
@@ -2080,7 +2088,8 @@
     (if (eq (try-command-call 0 (eq (ld64 returns-value) 0)) 0)
       (if (if-name)
         (if (eq (read-body-if 0) 0)
-          (do (st64 1 pending-primary) (ret has-return)))
+          (do (st64 1 pending-primary) (ret has-return))
+          (set has-return (bor has-return (ld64 command-exits))))
         (if (while-name)
           (read-loop 0)
           (if (return-name)
@@ -2188,8 +2197,8 @@
   (st64 0 pending-primary)
   (st64 0 return-sites)
   (set has-return (read-statements))
-  ; A return in a loop may be skipped. Only a return directly in the
-  ; function body guarantees that reaching the closing brace is impossible.
+  ; A loop can be skipped. Accept a body without a tail expression only
+  ; when its statements guarantee that every path returns.
   (if (ld64 returns-value)
     (if (bor (bor (ld64 pending-name) (ld64 pending-primary))
           (bor (eq has-return 0) (ne (ld64 lookahead) 125)))

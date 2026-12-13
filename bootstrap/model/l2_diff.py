@@ -75,6 +75,7 @@ FILE_SIZE_CORPUS_SHA256 = "d3e31a18e89d4b863e3745c072bee43ec6064c009534542480ce2
 READ_FILE_CORPUS_SHA256 = "5e4f1bea89fc0b368dc308759943e91da5b28f0ff5f29c88482a73d1059b6c34"
 STRING_INDEX_CORPUS_SHA256 = "ad363432a7a2f698034c580e576ae4175c3e2e1eda440604da16a8420b7d95ef"
 ARGV_CORPUS_SHA256 = "28ca47ee71a91f60f8b53e88d9b1e33f12073243f96f17c2f6c90018a063d78c"
+EXHAUSTIVE_RETURN_CORPUS_SHA256 = "b846c87499d5d0b83f9c0aee6d59aa2df4ade2e28d91e0439d3b3d20ec4e9435"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -3665,6 +3666,46 @@ def check_argv(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_exhaustive_returns(vm, compiler, work):
+    pick = ("loop-if", (1, 2), "<", (42, "return"), (0, "return"))
+    second = ("loop-if", (2, 3), "<", (42, "return"), (0, "return"))
+    cases = (
+        ("returns-both-branches",
+         b"fn main() -> i64 {if 1<2 {return 42} else {return 0}}", (pick,), ()),
+        ("returns-else-if-chain",
+         b"fn main() -> i64 {if 1>2 {return 0} else if 2<3 {return 42} else {return 0}}",
+         (("loop-if", (1, 2), ">", (0, "return"), (second,)),), ()),
+        ("returns-nested-first-command",
+         b"fn main() -> i64 {if 1<2 {if 2<3 {return 42} else {return 0}} else {return 0}}",
+         (("loop-if", (1, 2), "<", (second,), (0, "return")),), ()),
+        ("returns-from-helper",
+         b"fn f(x:i64) -> i64 {if x<2 {return 42} else {return 0}} fn main() -> i64 {f(1)}",
+         (1, ("call", "f", 1)),
+         (("f", (("loop-if", (("parameter", 1, 0), 2), "<", (42, "return"), (0, "return")),)),)),
+        ("returns-else-selected",
+         b"fn main() -> i64 {if 1>2 {return 0} else {return 42}}",
+         (("loop-if", (1, 2), ">", (0, "return"), (42, "return")),), ()),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+    refused = (
+        ("returns-without-else", b"fn main() -> i64 {if 1<2 {return 42}}"),
+        ("returns-missing-chain-else", b"fn main() -> i64 {if 1<2 {return 42} else if 2<3 {return 0}}"),
+        ("returns-missing-nested-else", b"fn main() -> i64 {if 1<2 {if 2<3 {return 42}} else {return 0}}"),
+        ("returns-one-arm-falls-through", b"fn main() -> i64 {if 1<2 {let x=0;} else {return 42}}"),
+        ("returns-loop-may-not-run",
+         b"fn main() -> i64 {while 1<2 {if 2<3 {return 0} else {return 42}}}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == EXHAUSTIVE_RETURN_CORPUS_SHA256, "the published exhaustive return corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3829,6 +3870,7 @@ def main():
         read_accepted, read_refused, read_digest = check_read_file(vm, compiler, work)
         index_accepted, index_refused, index_digest = check_string_indexes(vm, compiler, work)
         argv_accepted, argv_refused, argv_digest = check_argv(vm, compiler, work)
+        exhaustive_accepted, exhaustive_refused, exhaustive_digest = check_exhaustive_returns(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3952,6 +3994,8 @@ def main():
               f"string_index_corpus_sha256={index_digest} "
               f"argv_acceptances={argv_accepted} argv_refusals={argv_refused} "
               f"argv_corpus_sha256={argv_digest} "
+              f"exhaustive_return_acceptances={exhaustive_accepted} exhaustive_return_refusals={exhaustive_refused} "
+              f"exhaustive_return_corpus_sha256={exhaustive_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
