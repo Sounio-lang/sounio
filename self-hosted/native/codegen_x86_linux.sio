@@ -39,7 +39,7 @@ use ir::opt_strategy::{ir_opt_apply_strategy}
 // with the 18 native:: module imports already present here (~2000+ symbols).
 use io::trace::{io_trace_append_byte, io_trace_append_string, io_trace_append_json_string, io_trace_bool_string, io_trace_i64_string, io_write_bytes_to_file}
 use io::env::{read_env}
-use ir::ir::{ir_arena_arg_at, ir_arena_load, ir_arena_name, ir_arena_report_violation, ir_arena_store, ir_binop, ir_call, ir_float_bits_capacity, ir_float_bits_get, ir_fn_get, ir_function_name_at, ir_instr_new, ir_intern_name, ir_load_imm, ir_name_at, ir_name_from_bytes, ir_reg_list_single, ir_region_slot_r, ir_region_slot_w, ir_return}
+use ir::ir::{ir_arena_arg_at, ir_arena_load, ir_arena_name, ir_arena_report_violation, ir_arena_store, ir_binop, ir_call, ir_float_bits_capacity, ir_float_bits_get, ir_fn_get, ir_function_name_at, ir_instr_new, ir_intern_name, ir_load_imm, ir_name_at, ir_name_from_bytes, ir_reg_list_single, ir_region_slot_r, ir_region_slot_w, ir_return, IR_A_OP, IR_A_DST, IR_A_SRC1, IR_A_SRC2, IR_A_IMM_I64, IR_A_IMM_F64, IR_A_LABEL_ID, IR_A_FN_ID, IR_A_FIELD_IDX, IR_A_IMM_FLAGS, IR_A_BIN_OP, IR_A_UN_OP, IR_A_NAME_ID, IR_A_NAME_LEN, IR_A_ARG_COUNT, IR_A_ARG_BASE, IR_ARG_POOL, IR_FLOAT_BITS_TRUSTED}
 use native::lower_ir::{emit_evex_pd_rr_full}
 use parser::ast::{empty_name, make_name, name_eq, name_eq_lit}
 use gpu::gpu_launch_plan::{gpu_launch_role_extent, gpu_launch_role_scalar_f64, gpu_launch_role_slice_in, gpu_launch_role_slice_out, gpu_launch_table_eligible_count, gpu_launch_lookup_eligible_row, gpu_launch_row_param_count, gpu_launch_row_param_role, gpu_launch_row_extent_idx, gpu_launch_row_name_len, gpu_launch_row_name_byte, gpu_launch_row_ptx_len, gpu_launch_row_ptx_byte}
@@ -117,6 +117,21 @@ var NC_RGN_ENV_CHECKED: i64 = 0
 var NC_WIDE_ENV_CHECKED: i64 = 0
 var NC_IEEE_ENV_CHECKED: i64 = 0
 var NC_BOUNDS_ENV_CHECKED: i64 = 0
+var NV2_PROF_TS: [i64; 2] = [0; 2]
+
+fn nv2_prof_now_ns() -> i64 with IO, Mut {
+    let rc = syscall6(228, 1, &! NV2_PROF_TS, 0, 0, 0, 0)
+    if rc < 0 { return 0 }
+    NV2_PROF_TS[0] * 1000000000 + NV2_PROF_TS[1]
+}
+
+fn nv2_prof_print_ms(label: string, ns: i64) with IO, Panic, Div {
+    print("nv2_profile: ")
+    print(label)
+    print("_ms=")
+    print_int(ns / 1000000)
+    print("\n")
+}
 
 fn nc_note_label_overflow(nc: &! NativeCompiler) with Mut, Panic {
     (*nc).label_overflow = true
@@ -18800,6 +18815,18 @@ let A64L_HEAP_BYTES: i64 = 67108864
 let A64L_PACKED_I8_DESC: i64 = 1001
 let A64L_PACKED_U8_DESC: i64 = 1002
 
+var A64L_RODATA_LEN: i64 = 0
+var A64L_EXTERN_RELOC_OFFS: [i64; 512] = [0; 512]
+var A64L_EXTERN_RELOC_SYMS: [i64; 512] = [0; 512]
+var A64L_EXTERN_RELOC_COUNT: i64 = 0
+var A64L_DYN_SYM_NAMES: [i8; 4096] = [0; 4096]
+var A64L_DYN_SYM_OFFS: [i64; 64] = [0; 64]
+var A64L_DYN_SYM_LENS: [i64; 64] = [0; 64]
+var A64L_DYN_SYM_COUNT: i64 = 0
+var A64L_DYN_SYM_STR_LEN: i64 = 0
+var A64L_GPU_SYM_RODATA_OFFS: [i64; 16] = [0; 16]
+var A64L_GPU_STRS_READY: i64 = 0
+
 var A64L_FN_OFFSETS: [i64; 16384] = [0; 16384]
 var A64L_LABEL_OFFSETS: [i64; 2048] = [0; 2048]
 var A64L_LABEL_PATCH_OFFSETS: [i64; 8192] = [0; 8192]
@@ -18838,6 +18865,16 @@ fn a64_preview_compiler_new() -> A64PreviewCompiler {
         A64L_FN_OFFSETS[i as usize] = -1
         i = i + 1
     }
+    var g: i64 = 0
+    while g < 16 {
+        A64L_GPU_SYM_RODATA_OFFS[g as usize] = -1
+        g = g + 1
+    }
+    A64L_RODATA_LEN = 0
+    A64L_EXTERN_RELOC_COUNT = 0
+    A64L_DYN_SYM_COUNT = 0
+    A64L_DYN_SYM_STR_LEN = 0
+    A64L_GPU_STRS_READY = 0
     A64PreviewCompiler {
         code: code_buffer_new(),
         fn_count: 0,
@@ -19110,6 +19147,155 @@ fn a64_preview_patch_adrp_add(buf: CodeBuffer, at: i64, pc_va: i64, target_va: i
     var out = patch_u32_le(buf, at, adrp_word)
     let add_word = 0x91000000 | (lo12 << 10) | ((rd & 31) << 5) | (rd & 31)
     patch_u32_le(out, at + 4, add_word)
+}
+
+fn a64_preview_patch_adrp_ldr(buf: CodeBuffer, at: i64, pc_va: i64, target_va: i64, rd: i64) -> CodeBuffer with Mut, Panic, Div {
+    let target_page = target_va >> 12
+    let pc_page = pc_va >> 12
+    let page_off = target_page - pc_page
+    let lo12 = target_va & 4095
+    let adrp_word = 0x90000000 | ((page_off & 3) << 29) | (((page_off >> 2) & 524287) << 5) | (rd & 31)
+    var out = patch_u32_le(buf, at, adrp_word)
+    let ldr_word = 0xF9400000 | (((lo12 / 8) & 4095) << 10) | ((rd & 31) << 5) | (rd & 31)
+    patch_u32_le(out, at + 4, ldr_word)
+}
+
+fn a64l_rodata_append_bytes(bytes: [i8; 384], len: i64) -> (i64, string) with Mut, Panic {
+    if len < 0 || A64L_RODATA_LEN + len + 1 > nc_flat_rodata_capacity() {
+        return (-1, "aarch64_rodata_overflow")
+    }
+    let off = A64L_RODATA_LEN
+    var i: i64 = 0
+    while i < len {
+        NC_BIG_RODATA[(off + i) as usize] = bytes[i as usize]
+        i = i + 1
+    }
+    NC_BIG_RODATA[(off + len) as usize] = 0 as i8
+    A64L_RODATA_LEN = off + len + 1
+    (off, "")
+}
+
+fn a64l_rodata_append_str(s: string) -> (i64, string) with Mut, Panic {
+    let len = str_len(s)
+    if len < 0 || A64L_RODATA_LEN + len + 1 > nc_flat_rodata_capacity() {
+        return (-1, "aarch64_rodata_overflow")
+    }
+    let off = A64L_RODATA_LEN
+    var i: i64 = 0
+    while i < len {
+        NC_BIG_RODATA[(off + i) as usize] = str_char_at(s, i) as i8
+        i = i + 1
+    }
+    NC_BIG_RODATA[(off + len) as usize] = 0 as i8
+    A64L_RODATA_LEN = off + len + 1
+    (off, "")
+}
+
+fn a64l_rodata_append_name(nm: Name) -> (i64, string) with Mut, Panic {
+    a64l_rodata_append_bytes(nm.buf, nm.len)
+}
+
+fn a64l_intern_dyn_sym_name(sym_buf: [i8; 384], sym_len: i64) -> i64 with Mut, Panic {
+    var s: i64 = 0
+    while s < A64L_DYN_SYM_COUNT {
+        if A64L_DYN_SYM_LENS[s as usize] == sym_len {
+            let off = A64L_DYN_SYM_OFFS[s as usize]
+            var eq = true
+            var j: i64 = 0
+            while j < sym_len {
+                if A64L_DYN_SYM_NAMES[(off + j) as usize] != sym_buf[j as usize] {
+                    eq = false
+                    break
+                }
+                j = j + 1
+            }
+            if eq { return s }
+        }
+        s = s + 1
+    }
+    if A64L_DYN_SYM_COUNT >= 64 || A64L_DYN_SYM_STR_LEN + sym_len + 1 > 4096 {
+        return -1
+    }
+    let idx = A64L_DYN_SYM_COUNT
+    let off = A64L_DYN_SYM_STR_LEN
+    var k: i64 = 0
+    while k < sym_len {
+        A64L_DYN_SYM_NAMES[(off + k) as usize] = sym_buf[k as usize]
+        k = k + 1
+    }
+    A64L_DYN_SYM_NAMES[(off + sym_len) as usize] = 0 as i8
+    A64L_DYN_SYM_OFFS[idx as usize] = off
+    A64L_DYN_SYM_LENS[idx as usize] = sym_len
+    A64L_DYN_SYM_STR_LEN = off + sym_len + 1
+    A64L_DYN_SYM_COUNT = idx + 1
+    idx
+}
+
+fn a64l_intern_dyn_sym_str(s: string) -> i64 with Mut, Panic {
+    var buf: [i8; 384] = [0; 384]
+    let len = str_len(s)
+    if len <= 0 || len >= 384 { return -1 }
+    var i: i64 = 0
+    while i < len {
+        buf[i as usize] = str_char_at(s, i) as i8
+        i = i + 1
+    }
+    a64l_intern_dyn_sym_name(buf, len)
+}
+
+fn a64l_record_extern_reloc(adrp_at: i64, sym_id: i64) -> bool with Mut, Panic {
+    if sym_id < 0 || A64L_EXTERN_RELOC_COUNT >= 512 { return false }
+    let idx = A64L_EXTERN_RELOC_COUNT
+    A64L_EXTERN_RELOC_OFFS[idx as usize] = adrp_at
+    A64L_EXTERN_RELOC_SYMS[idx as usize] = sym_id
+    A64L_EXTERN_RELOC_COUNT = idx + 1
+    true
+}
+
+fn a64_preview_emit_load_rodata_x9(c: A64PreviewCompiler, rodata_off: i64) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    out.code = a64_emit_adrp(out.code, A64_X9, 0)
+    let adrp_at = out.code.len - 4
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
+    let rec = a64_preview_record_data_patch(out, adrp_at, rodata_off)
+    rec.0
+}
+
+fn a64_preview_emit_got_call(buf: CodeBuffer, sym_name: string, is_tail: bool) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    let sym_id = a64l_intern_dyn_sym_str(sym_name)
+    out = a64_emit_adrp(out, A64_X16, 0)
+    let adrp_at = out.len - 4
+    out = a64_emit_ldr(out, A64_X16, A64_X16, 0)
+    let _ok = a64l_record_extern_reloc(adrp_at, sym_id)
+    if is_tail {
+        out = a64_emit_br(out, A64_X16)
+    } else {
+        out = a64_emit_blr(out, A64_X16)
+    }
+    out
+}
+
+fn a64_gpu_ensure_rodata_strs() -> bool with Mut, Panic {
+    if A64L_GPU_STRS_READY != 0 { return true }
+    var i: i64 = 0
+    while i < 11 {
+        let r = a64l_rodata_append_str(nc_gpu_driver_sym_name(i))
+        if str_len(r.1) > 0 { return false }
+        A64L_GPU_SYM_RODATA_OFFS[i as usize] = r.0
+        i = i + 1
+    }
+    let r11 = a64l_rodata_append_str("libcuda.so.1")
+    if str_len(r11.1) > 0 { return false }
+    A64L_GPU_SYM_RODATA_OFFS[11] = r11.0
+    let r12 = a64l_rodata_append_str("SOUNIO_GPU_FORCE_CPU")
+    if str_len(r12.1) > 0 { return false }
+    A64L_GPU_SYM_RODATA_OFFS[12] = r12.0
+    let r13 = a64l_rodata_append_str("")
+    if str_len(r13.1) > 0 { return false }
+    A64L_GPU_SYM_RODATA_OFFS[13] = r13.0
+    A64L_GPU_STRS_READY = 1
+    true
 }
 
 fn a64_preview_mir_op_name(opcode: i64) -> string {
@@ -19451,6 +19637,904 @@ fn a64_preview_emit_builtin_print_f64(c: A64PreviewCompiler) -> A64PreviewCompil
     out
 }
 
+fn a64_preview_emit_builtin_get_arg(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
+    let z26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let neg_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 0)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+    let ge_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 8)
+    out.code = a64_emit_ldr_idx8(out.code, A64_X0, A64_X9, A64_X0)
+    let null_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_ret(out.code)
+
+    let empty_lbl = out.code.len
+    out.code = patch_u32_le(out.code, z26_br, 0xB4000000 | ((((empty_lbl - z26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, neg_br, empty_lbl, A64_COND_LT)
+    out.code = a64_preview_patch_b_cond_raw(out.code, ge_br, empty_lbl, A64_COND_GE)
+    out.code = patch_u32_le(out.code, null_br, 0xB4000000 | ((((empty_lbl - null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out = a64_preview_emit_load_rodata_x9(out, empty_off)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_str_concat(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
+    out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+    out.code = a64_emit_stp_pre(out.code, A64_X21, A64_X22, A64_SP, -16)
+    out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+    out.code = a64_emit_mov(out.code, A64_X20, A64_X1)
+    out.code = a64_emit_movz(out.code, A64_X21, 0, 0)
+    let a_null_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X19, 0)
+    let la_loop = out.code.len
+    out.code = a64_emit_add(out.code, A64_X9, A64_X19, A64_X21)
+    out.code = a64_emit_ldrb(out.code, A64_X10, A64_X9, 0)
+    let la_done_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X10, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X21, A64_X21, 1)
+    out.code = a64_emit_b(out.code, la_loop - out.code.len)
+    let a_done_lbl = out.code.len
+    out.code = patch_u32_le(out.code, a_null_br, 0xB4000000 | ((((a_done_lbl - a_null_br) / 4) & 524287) << 5) | (A64_X19 & 31))
+    out.code = patch_u32_le(out.code, la_done_br, 0xB4000000 | ((((a_done_lbl - la_done_br) / 4) & 524287) << 5) | (A64_X10 & 31))
+
+    out.code = a64_emit_movz(out.code, A64_X22, 0, 0)
+    let b_null_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X20, 0)
+    let lb_loop = out.code.len
+    out.code = a64_emit_add(out.code, A64_X9, A64_X20, A64_X22)
+    out.code = a64_emit_ldrb(out.code, A64_X10, A64_X9, 0)
+    let lb_done_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X10, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X22, A64_X22, 1)
+    out.code = a64_emit_b(out.code, lb_loop - out.code.len)
+    let b_done_lbl = out.code.len
+    out.code = patch_u32_le(out.code, b_null_br, 0xB4000000 | ((((b_done_lbl - b_null_br) / 4) & 524287) << 5) | (A64_X20 & 31))
+    out.code = patch_u32_le(out.code, lb_done_br, 0xB4000000 | ((((b_done_lbl - lb_done_br) / 4) & 524287) << 5) | (A64_X10 & 31))
+
+    out.code = a64_emit_add(out.code, A64_X1, A64_X21, A64_X22)
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_X1, 1)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, 4095)
+    out.code = a64_emit_add(out.code, A64_X1, A64_X1, A64_X9)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4096)
+    out.code = a64_emit_and(out.code, A64_X1, A64_X1, A64_X9)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
+    out.code = a64_emit_movz(out.code, A64_X5, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 222, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4095)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+    let mmap_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_CS, 0)
+
+    out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+    let ca_loop = out.code.len
+    out.code = a64_emit_cmp(out.code, A64_X9, A64_X21)
+    let ca_done_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_add(out.code, A64_X10, A64_X19, A64_X9)
+    out.code = a64_emit_ldrb(out.code, A64_X11, A64_X10, 0)
+    out.code = a64_emit_add(out.code, A64_X12, A64_X0, A64_X9)
+    out.code = a64_emit_strb(out.code, A64_X11, A64_X12, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 1)
+    out.code = a64_emit_b(out.code, ca_loop - out.code.len)
+    let ca_done_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, ca_done_br, ca_done_lbl, A64_COND_GE)
+
+    out.code = a64_emit_movz(out.code, A64_X9, 0, 0)
+    let cb_loop = out.code.len
+    out.code = a64_emit_cmp(out.code, A64_X9, A64_X22)
+    let cb_done_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_add(out.code, A64_X10, A64_X20, A64_X9)
+    out.code = a64_emit_ldrb(out.code, A64_X11, A64_X10, 0)
+    out.code = a64_emit_add(out.code, A64_X12, A64_X21, A64_X9)
+    out.code = a64_emit_add(out.code, A64_X12, A64_X0, A64_X12)
+    out.code = a64_emit_strb(out.code, A64_X11, A64_X12, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 1)
+    out.code = a64_emit_b(out.code, cb_loop - out.code.len)
+    let cb_done_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, cb_done_br, cb_done_lbl, A64_COND_GE)
+
+    out.code = a64_emit_add(out.code, A64_X12, A64_X21, A64_X22)
+    out.code = a64_emit_add(out.code, A64_X12, A64_X0, A64_X12)
+    out.code = a64_emit_strb(out.code, A64_XZR, A64_X12, 0)
+    out.code = a64_emit_ldp_post(out.code, A64_X21, A64_X22, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+
+    let mmap_fail_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, mmap_fail_br, mmap_fail_lbl, A64_COND_CS)
+    out = a64_preview_emit_load_rodata_x9(out, empty_off)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+    out.code = a64_emit_ldp_post(out.code, A64_X21, A64_X22, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_read_file(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let empty_off = A64L_GPU_SYM_RODATA_OFFS[13]
+    out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+    out.code = a64_emit_stp_pre(out.code, A64_X21, A64_X22, A64_SP, -16)
+    let null_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -100)
+    out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 56, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let open_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+    out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+
+    out.code = a64_emit_movz(out.code, A64_X1, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 2, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 62, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let seek_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+    out.code = a64_emit_mov(out.code, A64_X20, A64_X0)
+
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_movz(out.code, A64_X1, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 62, 0)
+    out.code = a64_emit_svc(out.code, 0)
+
+    out.code = a64_emit_add_imm(out.code, A64_X1, A64_X20, 1)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, 4095)
+    out.code = a64_emit_add(out.code, A64_X1, A64_X1, A64_X9)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4096)
+    out.code = a64_emit_and(out.code, A64_X1, A64_X1, A64_X9)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
+    out.code = a64_emit_movz(out.code, A64_X5, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 222, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4095)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+    let mmap_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_CS, 0)
+    out.code = a64_emit_mov(out.code, A64_X21, A64_X0)
+    out.code = a64_emit_movz(out.code, A64_X22, 0, 0)
+
+    let rloop = out.code.len
+    out.code = a64_emit_cmp(out.code, A64_X22, A64_X20)
+    let rdone_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_add(out.code, A64_X1, A64_X21, A64_X22)
+    out.code = a64_emit_sub(out.code, A64_X2, A64_X20, A64_X22)
+    out.code = a64_emit_movz(out.code, A64_X8, 63, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let rerr_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LE, 0)
+    out.code = a64_emit_add(out.code, A64_X22, A64_X22, A64_X0)
+    out.code = a64_emit_b(out.code, rloop - out.code.len)
+
+    let rdone_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, rdone_br, rdone_lbl, A64_COND_GE)
+    out.code = a64_preview_patch_b_cond_raw(out.code, rerr_br, rdone_lbl, A64_COND_LE)
+    out.code = a64_emit_add(out.code, A64_X9, A64_X21, A64_X22)
+    out.code = a64_emit_strb(out.code, A64_XZR, A64_X9, 0)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_movz(out.code, A64_X8, 57, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X21)
+    out.code = a64_emit_ldp_post(out.code, A64_X21, A64_X22, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+
+    let close_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, seek_fail_br, close_lbl, A64_COND_LT)
+    out.code = a64_preview_patch_b_cond_raw(out.code, mmap_fail_br, close_lbl, A64_COND_CS)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_movz(out.code, A64_X8, 57, 0)
+    out.code = a64_emit_svc(out.code, 0)
+
+    let empty_lbl = out.code.len
+    out.code = patch_u32_le(out.code, null_br, 0xB4000000 | ((((empty_lbl - null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, open_fail_br, empty_lbl, A64_COND_LT)
+    out = a64_preview_emit_load_rodata_x9(out, empty_off)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+    out.code = a64_emit_ldp_post(out.code, A64_X21, A64_X22, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_emit_gpu_fnv1a_x0_to_x9(buf: CodeBuffer) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    out = a64_emit_mov_imm64(out, A64_X9, -3750763034362895579)
+    let null_br = out.len
+    out = a64_emit_cbz(out, A64_X0, 0)
+    out = a64_emit_mov(out, A64_X10, A64_X0)
+    out = a64_emit_mov_imm64(out, A64_X12, 1099511628211)
+    let lloop = out.len
+    out = a64_emit_ldrb(out, A64_X11, A64_X10, 0)
+    let done_br = out.len
+    out = a64_emit_cbz(out, A64_X11, 0)
+    out = a64_emit_eor(out, A64_X9, A64_X9, A64_X11)
+    out = a64_emit_mul(out, A64_X9, A64_X9, A64_X12)
+    out = a64_emit_add_imm(out, A64_X10, A64_X10, 1)
+    out = a64_emit_b(out, lloop - out.len)
+    let ldone = out.len
+    out = patch_u32_le(out, null_br, 0xB4000000 | ((((ldone - null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out = patch_u32_le(out, done_br, 0xB4000000 | ((((ldone - done_br) / 4) & 524287) << 5) | (A64_X11 & 31))
+    out
+}
+
+fn a64_emit_gpu_resolve_host_ptr_x0(buf: CodeBuffer) -> CodeBuffer with Mut, Panic, Div {
+    var out = buf
+    let null_br = out.len
+    out = a64_emit_cbz(out, A64_X0, 0)
+    out = a64_emit_mov_imm64(out, A64_X10, A64L_HEAP_BYTES)
+    out = a64_emit_sub(out, A64_X10, A64_X27, A64_X10)
+
+    out = a64_emit_cmp(out, A64_X0, A64_X10)
+    let not_heap1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X0, A64_X27)
+    let is_heap_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+
+    let not_heap_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_heap1, not_heap_lbl, A64_COND_CC)
+    out = a64_emit_mov_imm64(out, A64_X11, BSS_BASE_LINUX)
+    out = a64_emit_cmp(out, A64_X0, A64_X11)
+    let not_bss1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_mov_imm64(out, A64_X12, 2147483648)
+    out = a64_emit_cmp(out, A64_X0, A64_X12)
+    let is_bss_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+
+    let stack_or_mmap_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_bss1, stack_or_mmap_lbl, A64_COND_CC)
+    out = a64_emit_add_imm(out, A64_X13, A64_SP, 0)
+    out = a64_emit_cmp(out, A64_X0, A64_X13)
+    let below_sp_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_ldr(out, A64_X13, A64_X26, 24)
+    out = a64_emit_cmp(out, A64_X0, A64_X13)
+    let above_sp_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+
+    // Stack pointer &local: inspect [X0] to unwrap array/SliceView/Box/BSS ref if present
+    out = a64_emit_ldr(out, A64_X13, A64_X0, 0)
+    out = a64_emit_cmp(out, A64_X13, A64_X10)
+    let st_not_heap1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X13, A64_X27)
+    let st_not_heap2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    out = a64_emit_mov(out, A64_X0, A64_X13)
+    let st_to_heap_br = out.len
+    out = a64_emit_b(out, 0)
+
+    let st_chk_bss = out.len
+    out = a64_preview_patch_b_cond_raw(out, st_not_heap1, st_chk_bss, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, st_not_heap2, st_chk_bss, A64_COND_CS)
+    out = a64_emit_cmp(out, A64_X13, A64_X11)
+    let st_not_bss1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_mov_imm64(out, A64_X12, 2147483648)
+    out = a64_emit_cmp(out, A64_X13, A64_X12)
+    let st_not_bss2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    out = a64_emit_mov(out, A64_X0, A64_X13)
+    let st_bss_done_br = out.len
+    out = a64_emit_b(out, 0)
+
+    let is_heap_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, is_heap_br, is_heap_lbl, A64_COND_CC)
+    out = a64_preview_patch_b(out, st_to_heap_br, is_heap_lbl)
+    out = a64_emit_ldr(out, A64_X11, A64_X0, 0)
+    out = a64_emit_mov_imm64(out, A64_X12, native_v2_slice_descriptor())
+    out = a64_emit_cmp(out, A64_X11, A64_X12)
+    let not_slice_br = out.len
+    out = a64_emit_b_cond(out, A64_COND_NE, 0)
+    out = a64_emit_ldr(out, A64_X0, A64_X0, 32)
+    out = a64_emit_cmp(out, A64_X0, A64_X10)
+    let sl_done1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X0, A64_X27)
+    let sl_done2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    out = a64_emit_add_imm(out, A64_X0, A64_X0, 32)
+    let sl_done_br = out.len
+    out = a64_emit_b(out, 0)
+
+    let not_slice_lbl = out.len
+    out = a64_preview_patch_b_cond_raw(out, not_slice_br, not_slice_lbl, A64_COND_NE)
+    out = a64_emit_add_imm(out, A64_X0, A64_X0, 32)
+    out = a64_emit_ldr(out, A64_X13, A64_X0, 0)
+    out = a64_emit_cmp(out, A64_X13, A64_X10)
+    let bx_done1 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CC, 0)
+    out = a64_emit_cmp(out, A64_X13, A64_X27)
+    let bx_done2 = out.len
+    out = a64_emit_b_cond(out, A64_COND_CS, 0)
+    out = a64_emit_add_imm(out, A64_X0, A64_X13, 32)
+
+    let done_lbl = out.len
+    out = patch_u32_le(out, null_br, 0xB4000000 | ((((done_lbl - null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out = a64_preview_patch_b_cond_raw(out, is_bss_br, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, below_sp_br, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, above_sp_br, done_lbl, A64_COND_CS)
+    out = a64_preview_patch_b_cond_raw(out, st_not_bss1, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, st_not_bss2, done_lbl, A64_COND_CS)
+    out = a64_preview_patch_b(out, st_bss_done_br, done_lbl)
+    out = a64_preview_patch_b_cond_raw(out, sl_done1, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, sl_done2, done_lbl, A64_COND_CS)
+    out = a64_preview_patch_b(out, sl_done_br, done_lbl)
+    out = a64_preview_patch_b_cond_raw(out, bx_done1, done_lbl, A64_COND_CC)
+    out = a64_preview_patch_b_cond_raw(out, bx_done2, done_lbl, A64_COND_CS)
+    out
+}
+
+fn a64_preview_emit_builtin_gpu_init(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+    out.code = a64_emit_add_imm(out.code, A64_FP, A64_SP, 0)
+    out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 16)
+
+    let no_x26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X19, A64_X26, 16)
+    let need_alloc_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X19, 0)
+
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X19, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 1)
+    let already_ok_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 0)
+    let already_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LT, 0)
+    let have_ctx_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let alloc_ctx_lbl = out.code.len
+    out.code = patch_u32_le(out.code, need_alloc_br, 0xB4000000 | ((((alloc_ctx_lbl - need_alloc_br) / 4) & 524287) << 5) | (A64_X19 & 31))
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X1, 4096, 0)
+    out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
+    out.code = a64_emit_movz(out.code, A64_X5, 0, 0)
+    out.code = a64_emit_movz(out.code, A64_X8, 222, 0)
+    out.code = a64_emit_svc(out.code, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X9, -4095)
+    out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+    let mmap_fail_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_CS, 0)
+    out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+    out.code = a64_emit_str(out.code, A64_X19, A64_X26, 16)
+
+    let have_ctx_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, have_ctx_br, have_ctx_lbl)
+    // Check SOUNIO_GPU_FORCE_CPU=1 via getenv
+    out = a64_preview_emit_load_rodata_x9(out, A64L_GPU_SYM_RODATA_OFFS[12])
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+    out.code = a64_preview_emit_got_call(out.code, "getenv", false)
+    let env_null_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_ldrb(out.code, A64_X9, A64_X0, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 49)
+    let force_cpu_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_EQ, 0)
+
+    let load_cuda_lbl = out.code.len
+    out.code = patch_u32_le(out.code, env_null_br, 0xB4000000 | ((((load_cuda_lbl - env_null_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out = a64_preview_emit_load_rodata_x9(out, A64L_GPU_SYM_RODATA_OFFS[11])
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X9)
+    out.code = a64_emit_movz(out.code, A64_X1, 1, 0)
+    out.code = a64_preview_emit_got_call(out.code, "dlopen", false)
+    let dlopen_fail_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_mov(out.code, A64_X20, A64_X0)
+    out.code = a64_emit_str(out.code, A64_X20, A64_X19, 8)
+
+    var sym_fail_brs: [i64; 11] = [0; 11]
+    var si: i64 = 0
+    while si < 11 {
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X20)
+        out = a64_preview_emit_load_rodata_x9(out, A64L_GPU_SYM_RODATA_OFFS[si as usize])
+        out.code = a64_emit_mov(out.code, A64_X1, A64_X9)
+        out.code = a64_preview_emit_got_call(out.code, "dlsym", false)
+        sym_fail_brs[si as usize] = out.code.len
+        out.code = a64_emit_cbz(out.code, A64_X0, 0)
+        out.code = a64_emit_str(out.code, A64_X0, A64_X19, 32 + si * 8)
+        si = si + 1
+    }
+
+    // cuInit(0)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X19, 32)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let cuinit_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // cuDeviceGet(&dev, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X0, A64_SP, 0)
+    out.code = a64_emit_movz(out.code, A64_X1, 0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X19, 40)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let cudev_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+    out.code = a64_emit_ldr_w(out.code, A64_X9, A64_SP, 0)
+    out.code = a64_emit_str(out.code, A64_X9, A64_X19, 16)
+
+    // cuCtxCreate_v2(&ctx, 0, dev)
+    out.code = a64_emit_add_imm(out.code, A64_X0, A64_SP, 8)
+    out.code = a64_emit_movz(out.code, A64_X1, 0, 0)
+    out.code = a64_emit_ldr_w(out.code, A64_X2, A64_X19, 16)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X19, 48)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let cuctx_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_SP, 8)
+    out.code = a64_emit_str(out.code, A64_X9, A64_X19, 24)
+
+    out.code = a64_emit_movz(out.code, A64_X9, 1, 0)
+    out.code = a64_emit_str(out.code, A64_X9, A64_X19, 0)
+
+    let ok_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, already_ok_br, ok_lbl, A64_COND_EQ)
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    let epilogue_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let force_cpu_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, force_cpu_br, force_cpu_lbl, A64_COND_EQ)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -10)
+    out.code = a64_emit_str(out.code, A64_X0, A64_X19, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    let fcpu_ep_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let fail_lbl = out.code.len
+    out.code = patch_u32_le(out.code, dlopen_fail_br, 0xB4000000 | ((((fail_lbl - dlopen_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    si = 0
+    while si < 11 {
+        let fb = sym_fail_brs[si as usize]
+        out.code = patch_u32_le(out.code, fb, 0xB4000000 | ((((fail_lbl - fb) / 4) & 524287) << 5) | (A64_X0 & 31))
+        si = si + 1
+    }
+    out.code = patch_u32_le(out.code, cuinit_fail_br, 0xB5000000 | ((((fail_lbl - cuinit_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = patch_u32_le(out.code, cudev_fail_br, 0xB5000000 | ((((fail_lbl - cudev_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = patch_u32_le(out.code, cuctx_fail_br, 0xB5000000 | ((((fail_lbl - cuctx_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    out.code = a64_emit_str(out.code, A64_X0, A64_X19, 0)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    let fail_ep_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let already_fail_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, already_fail_br, already_fail_lbl, A64_COND_LT)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    let af_ep_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let no_x26_lbl = out.code.len
+    out.code = patch_u32_le(out.code, no_x26_br, 0xB4000000 | ((((no_x26_lbl - no_x26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, mmap_fail_br, no_x26_lbl, A64_COND_CS)
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+
+    let epilogue_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, epilogue_br, epilogue_lbl)
+    out.code = a64_preview_patch_b(out.code, fcpu_ep_br, epilogue_lbl)
+    out.code = a64_preview_patch_b(out.code, fail_ep_br, epilogue_lbl)
+    out.code = a64_preview_patch_b(out.code, af_ep_br, epilogue_lbl)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_gpu_alloc(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+    out.code = a64_emit_add_imm(out.code, A64_FP, A64_SP, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 16)
+    out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
+    let le0_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LE, 0)
+    let z26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 16)
+    let zctx_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X9, 0)
+    out.code = a64_emit_ldr(out.code, A64_X10, A64_X9, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X10, 1)
+    let noinit_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+
+    out.code = a64_emit_str(out.code, A64_XZR, A64_SP, 0)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
+    out.code = a64_emit_add_imm(out.code, A64_X0, A64_SP, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 72)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let rc_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X0, A64_SP, 0)
+    let ok_ep_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let zero_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, le0_br, zero_lbl, A64_COND_LE)
+    out.code = patch_u32_le(out.code, z26_br, 0xB4000000 | ((((zero_lbl - z26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = patch_u32_le(out.code, zctx_br, 0xB4000000 | ((((zero_lbl - zctx_br) / 4) & 524287) << 5) | (A64_X9 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, noinit_br, zero_lbl, A64_COND_NE)
+    out.code = patch_u32_le(out.code, rc_fail_br, 0xB5000000 | ((((zero_lbl - rc_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+
+    let ep_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, ok_ep_br, ep_lbl)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_gpu_free(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    let zptr_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    let z26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 16)
+    let zctx_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X9, 0)
+    out.code = a64_emit_ldr(out.code, A64_X10, A64_X9, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X10, 1)
+    let noinit_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+
+    out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 112)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let rc_ok_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    out.code = a64_emit_ret(out.code)
+
+    let zero_lbl = out.code.len
+    out.code = patch_u32_le(out.code, zptr_br, 0xB4000000 | ((((zero_lbl - zptr_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = patch_u32_le(out.code, z26_br, 0xB4000000 | ((((zero_lbl - z26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = patch_u32_le(out.code, zctx_br, 0xB4000000 | ((((zero_lbl - zctx_br) / 4) & 524287) << 5) | (A64_X9 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, noinit_br, zero_lbl, A64_COND_NE)
+    out.code = patch_u32_le(out.code, rc_ok_br, 0xB4000000 | ((((zero_lbl - rc_ok_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_gpu_memcpy(c: A64PreviewCompiler, is_htod: bool) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+    out.code = a64_emit_add_imm(out.code, A64_FP, A64_SP, 0)
+    out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+
+    out.code = a64_emit_cmp_imm(out.code, A64_X2, 0)
+    let cnt_le0_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_LE, 0)
+    let z0_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    let z1_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X1, 0)
+    let z26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 16)
+    let zctx_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X9, 0)
+    out.code = a64_emit_ldr(out.code, A64_X10, A64_X9, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X10, 1)
+    let noinit_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+
+    // Both __sounio_gpu_htod_f64 and __sounio_gpu_dtoh_f64 take (dptr, host_ptr, count)
+    out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X1)
+    out.code = a64_emit_movz(out.code, A64_X9, 3, 0)
+    out.code = a64_emit_lsl(out.code, A64_X20, A64_X2, A64_X9)
+    out.code = a64_emit_gpu_resolve_host_ptr_x0(out.code)
+    let hnull_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X26, 16)
+    if is_htod {
+        out.code = a64_emit_mov(out.code, A64_X1, A64_X0)
+        out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+        out.code = a64_emit_mov(out.code, A64_X2, A64_X20)
+        out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 80)
+    } else {
+        out.code = a64_emit_mov(out.code, A64_X1, A64_X19)
+        out.code = a64_emit_mov(out.code, A64_X2, A64_X20)
+        out.code = a64_emit_ldr(out.code, A64_X9, A64_X9, 88)
+    }
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let rc_ok_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X0, 0)
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    let ep_fail_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let zero_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, cnt_le0_br, zero_lbl, A64_COND_LE)
+    out.code = patch_u32_le(out.code, rc_ok_br, 0xB4000000 | ((((zero_lbl - rc_ok_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+    let ep_ok_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let err_lbl = out.code.len
+    out.code = patch_u32_le(out.code, z0_br, 0xB4000000 | ((((err_lbl - z0_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = patch_u32_le(out.code, z1_br, 0xB4000000 | ((((err_lbl - z1_br) / 4) & 524287) << 5) | (A64_X1 & 31))
+    out.code = patch_u32_le(out.code, z26_br, 0xB4000000 | ((((err_lbl - z26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = patch_u32_le(out.code, zctx_br, 0xB4000000 | ((((err_lbl - zctx_br) / 4) & 524287) << 5) | (A64_X9 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, noinit_br, err_lbl, A64_COND_NE)
+    out.code = patch_u32_le(out.code, hnull_br, 0xB4000000 | ((((err_lbl - hnull_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+
+    let ep_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, ep_fail_br, ep_lbl)
+    out.code = a64_preview_patch_b(out.code, ep_ok_br, ep_lbl)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
+fn a64_preview_emit_builtin_gpu_launch_ptx_1d(c: A64PreviewCompiler) -> A64PreviewCompiler with Mut, Panic, Div {
+    var out = c
+    let _ok = a64_gpu_ensure_rodata_strs()
+    out.code = a64_emit_stp_pre(out.code, A64_FP, A64_LR, A64_SP, -16)
+    out.code = a64_emit_add_imm(out.code, A64_FP, A64_SP, 0)
+    out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+    out.code = a64_emit_stp_pre(out.code, A64_X21, A64_X22, A64_SP, -16)
+    out.code = a64_emit_stp_pre(out.code, A64_X23, A64_X24, A64_SP, -16)
+    out.code = a64_emit_sub_imm(out.code, A64_SP, A64_SP, 128)
+
+    out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+    out.code = a64_emit_mov(out.code, A64_X20, A64_X1)
+    out.code = a64_emit_mov(out.code, A64_X21, A64_X2)
+    out.code = a64_emit_mov(out.code, A64_X22, A64_X3)
+    out.code = a64_emit_cmp_imm(out.code, A64_X21, 0)
+    out.code = a64_emit_b_cond(out.code, A64_COND_GT, 8)
+    out.code = a64_emit_movz(out.code, A64_X21, 1, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X22, 0)
+    out.code = a64_emit_b_cond(out.code, A64_COND_GT, 8)
+    out.code = a64_emit_movz(out.code, A64_X22, 1, 0)
+
+    out.code = a64_emit_str(out.code, A64_X4, A64_SP, 88)
+    out.code = a64_emit_str(out.code, A64_X5, A64_SP, 96)
+    out.code = a64_emit_str(out.code, A64_X6, A64_SP, 104)
+    out.code = a64_emit_str(out.code, A64_X7, A64_SP, 112)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_FP, 16)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 120)
+
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 88)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 48)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 96)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 56)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 104)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 64)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 112)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 72)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 120)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 80)
+
+    out.code = a64_emit_str(out.code, A64_XZR, A64_SP, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_SP, 48)
+    out.code = a64_emit_str(out.code, A64_X9, A64_SP, 8)
+    out.code = a64_emit_str(out.code, A64_XZR, A64_SP, 16)
+
+    let z26_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X26, 0)
+    out.code = a64_emit_ldr(out.code, A64_X23, A64_X26, 16)
+    let zctx_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X23, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 0)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 1)
+    let noinit_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+    let zptx_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X19, 0)
+    let zname_br = out.code.len
+    out.code = a64_emit_cbz(out.code, A64_X20, 0)
+
+    // Compute FNV-1a hashes of ptx_str (X19) and kernel_name (X20) -> X14, X15
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_gpu_fnv1a_x0_to_x9(out.code)
+    out.code = a64_emit_mov(out.code, A64_X14, A64_X9)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X20)
+    out.code = a64_emit_gpu_fnv1a_x0_to_x9(out.code)
+    out.code = a64_emit_mov(out.code, A64_X15, A64_X9)
+
+    // Scan mod_cache[0..min(count, 64)] starting at X23 + 128
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 120)
+    out.code = a64_emit_cmp_imm(out.code, A64_X9, 64)
+    out.code = a64_emit_b_cond(out.code, A64_COND_LE, 8)
+    out.code = a64_emit_movz(out.code, A64_X9, 64, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X10, A64_X23, 128)
+    out.code = a64_emit_movz(out.code, A64_X11, 0, 0)
+
+    let scan_loop = out.code.len
+    out.code = a64_emit_cmp(out.code, A64_X11, A64_X9)
+    let cache_miss_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_ldr(out.code, A64_X12, A64_X10, 0)
+    out.code = a64_emit_cmp(out.code, A64_X12, A64_X14)
+    let next_cand1_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+    out.code = a64_emit_ldr(out.code, A64_X12, A64_X10, 8)
+    out.code = a64_emit_cmp(out.code, A64_X12, A64_X15)
+    let next_cand2_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_NE, 0)
+    out.code = a64_emit_ldr(out.code, A64_X24, A64_X10, 24)
+    let cache_hit_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let next_cand_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, next_cand1_br, next_cand_lbl, A64_COND_NE)
+    out.code = a64_preview_patch_b_cond_raw(out.code, next_cand2_br, next_cand_lbl, A64_COND_NE)
+    out.code = a64_emit_add_imm(out.code, A64_X10, A64_X10, 32)
+    out.code = a64_emit_add_imm(out.code, A64_X11, A64_X11, 1)
+    out.code = a64_emit_b(out.code, scan_loop - out.code.len)
+
+    // Cache miss: cuModuleLoadData(&cu_mod, ptx_str)
+    let cache_miss_lbl = out.code.len
+    out.code = a64_preview_patch_b_cond_raw(out.code, cache_miss_br, cache_miss_lbl, A64_COND_GE)
+    out.code = a64_emit_add_imm(out.code, A64_X0, A64_SP, 24)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X19)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 56)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let mod_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // cuModuleGetFunction(&cu_func, cu_mod, kernel_name)
+    out.code = a64_emit_add_imm(out.code, A64_X0, A64_SP, 32)
+    out.code = a64_emit_ldr(out.code, A64_X1, A64_SP, 24)
+    out.code = a64_emit_mov(out.code, A64_X2, A64_X20)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 64)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let fn_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X24, A64_SP, 32)
+
+    // Store into mod_cache if count < 64 (recompute hashes safely around BLR)
+    out.code = a64_emit_ldr(out.code, A64_X11, A64_X23, 120)
+    out.code = a64_emit_cmp_imm(out.code, A64_X11, 64)
+    let cache_full_br = out.code.len
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 0)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X19)
+    out.code = a64_emit_gpu_fnv1a_x0_to_x9(out.code)
+    out.code = a64_emit_mov(out.code, A64_X14, A64_X9)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X20)
+    out.code = a64_emit_gpu_fnv1a_x0_to_x9(out.code)
+    out.code = a64_emit_mov(out.code, A64_X15, A64_X9)
+    out.code = a64_emit_ldr(out.code, A64_X11, A64_X23, 120)
+    out.code = a64_emit_movz(out.code, A64_X9, 5, 0)
+    out.code = a64_emit_lsl(out.code, A64_X10, A64_X11, A64_X9)
+    out.code = a64_emit_add_imm(out.code, A64_X12, A64_X23, 128)
+    out.code = a64_emit_add(out.code, A64_X10, A64_X12, A64_X10)
+    out.code = a64_emit_str(out.code, A64_X14, A64_X10, 0)
+    out.code = a64_emit_str(out.code, A64_X15, A64_X10, 8)
+    out.code = a64_emit_ldr(out.code, A64_X12, A64_SP, 24)
+    out.code = a64_emit_str(out.code, A64_X12, A64_X10, 16)
+    out.code = a64_emit_str(out.code, A64_X24, A64_X10, 24)
+    out.code = a64_emit_add_imm(out.code, A64_X11, A64_X11, 1)
+    out.code = a64_emit_str(out.code, A64_X11, A64_X23, 120)
+
+    // Launch cuLaunchKernel(X24, gridX, 1, 1, blockX, 1, 1, 0, [SP+0]=0, [SP+8]=&params, [SP+16]=0)
+    let launch_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, cache_hit_br, launch_lbl)
+    out.code = a64_preview_patch_b_cond_raw(out.code, cache_full_br, launch_lbl, A64_COND_GE)
+    out.code = a64_emit_mov(out.code, A64_X0, A64_X24)
+    out.code = a64_emit_mov(out.code, A64_X1, A64_X21)
+    out.code = a64_emit_movz(out.code, A64_X2, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X3, 1, 0)
+    out.code = a64_emit_mov(out.code, A64_X4, A64_X22)
+    out.code = a64_emit_movz(out.code, A64_X5, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X6, 1, 0)
+    out.code = a64_emit_movz(out.code, A64_X7, 0, 0)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 96)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let launch_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    // cuCtxSynchronize()
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X23, 104)
+    out.code = a64_emit_blr(out.code, A64_X9)
+    out.code = a64_emit_mov_w(out.code, A64_X0, A64_X0)
+    let sync_fail_br = out.code.len
+    out.code = a64_emit_cbnz(out.code, A64_X0, 0)
+
+    out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
+    let ep_ok_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let mod_fail_lbl = out.code.len
+    out.code = patch_u32_le(out.code, mod_fail_br, 0xB5000000 | ((((mod_fail_lbl - mod_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    let ep_mfail_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let fn_fail_lbl = out.code.len
+    out.code = patch_u32_le(out.code, fn_fail_br, 0xB5000000 | ((((fn_fail_lbl - fn_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    let ep_ffail_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let l_fail_lbl = out.code.len
+    out.code = patch_u32_le(out.code, launch_fail_br, 0xB5000000 | ((((l_fail_lbl - launch_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = patch_u32_le(out.code, sync_fail_br, 0xB5000000 | ((((l_fail_lbl - sync_fail_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+    out.code = a64_emit_mov_imm64(out.code, A64_X0, -1)
+    let ep_lfail_br = out.code.len
+    out.code = a64_emit_b(out.code, 0)
+
+    let init_fail_lbl = out.code.len
+    out.code = patch_u32_le(out.code, z26_br, 0xB4000000 | ((((init_fail_lbl - z26_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+    out.code = patch_u32_le(out.code, zctx_br, 0xB4000000 | ((((init_fail_lbl - zctx_br) / 4) & 524287) << 5) | (A64_X23 & 31))
+    out.code = a64_preview_patch_b_cond_raw(out.code, noinit_br, init_fail_lbl, A64_COND_NE)
+    out.code = patch_u32_le(out.code, zptx_br, 0xB4000000 | ((((init_fail_lbl - zptx_br) / 4) & 524287) << 5) | (A64_X19 & 31))
+    out.code = patch_u32_le(out.code, zname_br, 0xB4000000 | ((((init_fail_lbl - zname_br) / 4) & 524287) << 5) | (A64_X20 & 31))
+    out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+
+    let ep_lbl = out.code.len
+    out.code = a64_preview_patch_b(out.code, ep_ok_br, ep_lbl)
+    out.code = a64_preview_patch_b(out.code, ep_mfail_br, ep_lbl)
+    out.code = a64_preview_patch_b(out.code, ep_ffail_br, ep_lbl)
+    out.code = a64_preview_patch_b(out.code, ep_lfail_br, ep_lbl)
+    out.code = a64_emit_add_imm(out.code, A64_SP, A64_SP, 128)
+    out.code = a64_emit_ldp_post(out.code, A64_X23, A64_X24, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X21, A64_X22, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
+    out.code = a64_emit_ldp_post(out.code, A64_FP, A64_LR, A64_SP, 16)
+    out.code = a64_emit_ret(out.code)
+    out
+}
+
 fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64PreviewCompiler, bool) with Mut, Panic, Div {
     var out = c
     if a64l_name_eq(name, "print") {
@@ -19509,23 +20593,91 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         out.code = a64_emit_cmp_imm(out.code, A64_X0, 0)
         out.code = a64_emit_b_cond(out.code, A64_COND_GT, 8)
         out.code = a64_emit_movz(out.code, A64_X0, 16, 0)
-        out.code = a64_emit_add_imm(out.code, A64_X9, A64_X0, 15)
-        out.code = a64_emit_mov_imm64(out.code, A64_X10, -16)
-        out.code = a64_emit_and(out.code, A64_X9, A64_X9, A64_X10)
-        out.code = a64_emit_add(out.code, A64_X11, A64_X28, A64_X9)
-        out.code = a64_emit_cmp(out.code, A64_X11, A64_X27)
-        out.code = a64_emit_b_cond(out.code, A64_COND_LS, 12)
+        out.code = a64_emit_stp_pre(out.code, A64_X19, A64_X20, A64_SP, -16)
+        out.code = a64_emit_mov(out.code, A64_X19, A64_X0)
+        out.code = a64_emit_add_imm(out.code, A64_X1, A64_X0, 16)
+        out.code = a64_emit_mov_imm64(out.code, A64_X9, 4095)
+        out.code = a64_emit_add(out.code, A64_X1, A64_X1, A64_X9)
+        out.code = a64_emit_mov_imm64(out.code, A64_X9, -4096)
+        out.code = a64_emit_and(out.code, A64_X1, A64_X1, A64_X9)
+        out.code = a64_emit_mov(out.code, A64_X20, A64_X1)
         out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
+        out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
+        out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
+        out.code = a64_emit_movz(out.code, A64_X5, 0, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 222, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        out.code = a64_emit_mov_imm64(out.code, A64_X9, -4095)
+        out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
+        let fail_br = out.code.len
+        out.code = a64_emit_b_cond(out.code, A64_COND_CS, 0)
+        out.code = a64_emit_str(out.code, A64_X19, A64_X0, 0)
+        out.code = a64_emit_str(out.code, A64_X20, A64_X0, 8)
+        out.code = a64_emit_add_imm(out.code, A64_X0, A64_X0, 16)
+        out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
         out.code = a64_emit_ret(out.code)
-        out.code = a64_emit_mov(out.code, A64_X0, A64_X28)
-        out.code = a64_emit_mov(out.code, A64_X28, A64_X11)
+        let fail_lbl = out.code.len
+        out.code = a64_preview_patch_b_cond_raw(out.code, fail_br, fail_lbl, A64_COND_CS)
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ldp_post(out.code, A64_X19, A64_X20, A64_SP, 16)
         out.code = a64_emit_ret(out.code)
         return (out, true)
     }
     if a64l_name_eq(name, "heap_free") || a64l_name_eq(name, "free") || a64l_name_eq(name, "ffi_free") {
+        let z_br = out.code.len
+        out.code = a64_emit_cbz(out.code, A64_X0, 0)
+        out.code = a64_emit_sub_imm(out.code, A64_X0, A64_X0, 16)
+        out.code = a64_emit_ldr(out.code, A64_X1, A64_X0, 8)
+        out.code = a64_emit_cmp_imm(out.code, A64_X1, 0)
+        let le_br = out.code.len
+        out.code = a64_emit_b_cond(out.code, A64_COND_LE, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 215, 0)
+        out.code = a64_emit_svc(out.code, 0)
+        let done_lbl = out.code.len
+        out.code = patch_u32_le(out.code, z_br, 0xB4000000 | ((((done_lbl - z_br) / 4) & 524287) << 5) | (A64_X0 & 31))
+        out.code = a64_preview_patch_b_cond_raw(out.code, le_br, done_lbl, A64_COND_LE)
         out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
         out.code = a64_emit_ret(out.code)
         return (out, true)
+    }
+    if a64l_name_eq(name, "arg_count") || a64l_name_eq(name, "get_arg_count") {
+        let z_br = out.code.len
+        out.code = a64_emit_cbz(out.code, A64_X26, 0)
+        out.code = a64_emit_ldr(out.code, A64_X0, A64_X26, 0)
+        out.code = a64_emit_ret(out.code)
+        let zero_lbl = out.code.len
+        out.code = patch_u32_le(out.code, z_br, 0xB4000000 | ((((zero_lbl - z_br) / 4) & 524287) << 5) | (A64_X26 & 31))
+        out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
+        out.code = a64_emit_ret(out.code)
+        return (out, true)
+    }
+    if a64l_name_eq(name, "get_arg") {
+        return (a64_preview_emit_builtin_get_arg(out), true)
+    }
+    if a64l_name_eq(name, "str_concat") {
+        return (a64_preview_emit_builtin_str_concat(out), true)
+    }
+    if a64l_name_eq(name, "read_file") {
+        return (a64_preview_emit_builtin_read_file(out), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_init") {
+        return (a64_preview_emit_builtin_gpu_init(out), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_alloc") {
+        return (a64_preview_emit_builtin_gpu_alloc(out), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_free") {
+        return (a64_preview_emit_builtin_gpu_free(out), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_htod_f64") {
+        return (a64_preview_emit_builtin_gpu_memcpy(out, true), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_dtoh_f64") {
+        return (a64_preview_emit_builtin_gpu_memcpy(out, false), true)
+    }
+    if a64l_name_eq(name, "__sounio_gpu_launch_ptx_1d") {
+        return (a64_preview_emit_builtin_gpu_launch_ptx_1d(out), true)
     }
     if a64l_name_eq(name, "read_i64") || a64l_name_eq(name, "read_f64") {
         out.code = a64_emit_ldr_idx8(out.code, A64_X0, A64_X0, A64_X1)
@@ -19549,7 +20701,7 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         out.code = a64_emit_fcmp(out.code, A64_D0, A64_D1)
         out.code = a64_emit_b_cond(out.code, A64_COND_GE, 16)
         out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
-        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 94, 0)
         out.code = a64_emit_svc(out.code, 0)
         out.code = a64_emit_ldr(out.code, A64_X0, A64_X0, 32)
         out.code = a64_emit_ret(out.code)
@@ -19558,19 +20710,19 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
     if a64l_name_eq(name, "assert") {
         out.code = a64_emit_cbnz(out.code, A64_X0, 16)
         out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
-        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 94, 0)
         out.code = a64_emit_svc(out.code, 0)
         out.code = a64_emit_ret(out.code)
         return (out, true)
     }
     if a64l_name_eq(name, "panic") || a64l_name_eq(name, "__int_overflow") || a64l_name_eq(name, "abort") || a64l_name_eq(name, "ffi_abort") {
         out.code = a64_emit_movz(out.code, A64_X0, 1, 0)
-        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 94, 0)
         out.code = a64_emit_svc(out.code, 0)
         return (out, true)
     }
     if a64l_name_eq(name, "exit") || a64l_name_eq(name, "ffi_exit") {
-        out.code = a64_emit_movz(out.code, A64_X8, 93, 0)
+        out.code = a64_emit_movz(out.code, A64_X8, 94, 0)
         out.code = a64_emit_svc(out.code, 0)
         return (out, true)
     }
@@ -19670,6 +20822,18 @@ fn a64_preview_emit_linux_builtin(c: A64PreviewCompiler, name: Name) -> (A64Prev
         out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
         out.code = a64_emit_ret(out.code)
         return (out, true)
+    }
+    let dyn_lid = native_v2_dynlink_lib_id_for_name(name.buf, name.len)
+    if dyn_lid == 6 {
+        let sym_id = a64l_intern_dyn_sym_name(name.buf, name.len)
+        if sym_id >= 0 {
+            out.code = a64_emit_adrp(out.code, A64_X16, 0)
+            let adrp_at = out.code.len - 4
+            out.code = a64_emit_ldr(out.code, A64_X16, A64_X16, 0)
+            let _ok = a64l_record_extern_reloc(adrp_at, sym_id)
+            out.code = a64_emit_br(out.code, A64_X16)
+            return (out, true)
+        }
     }
     (out, false)
 }
@@ -19918,16 +21082,14 @@ fn a64_preview_emit_machine_instr(c: A64PreviewCompiler, instr: MachineInstr) ->
         return (out, "")
     }
     if instr.opcode == MIR_OP_LOAD_DATA_ADDR {
-        if instr.name.len < 0 || out.rodata.len + instr.name.len + 1 > 8192 {
-            return (out, "aarch64_rodata_overflow")
+        let ra = a64l_rodata_append_bytes(instr.name.buf, instr.name.len)
+        if str_len(ra.1) > 0 {
+            return (out, ra.1)
         }
-        var ro = out.rodata
-        ro = string_table_add(ro, instr.name.buf, instr.name.len)
-        out.rodata = ro
         out.code = a64_emit_adrp(out.code, A64_X9, 0)
         let adrp_at = out.code.len - 4
         out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
-        let rec = a64_preview_record_data_patch(out, adrp_at, ro.last_offset)
+        let rec = a64_preview_record_data_patch(out, adrp_at, ra.0)
         out = rec.0
         if str_len(rec.1) > 0 { return (out, rec.1) }
         out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst.value)
@@ -20182,11 +21344,12 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
                     slen = slen + 1
                     sbuf[slen as usize] = 10 as i8
                     slen = slen + 1
-                    out.rodata = string_table_add(out.rodata, sbuf, slen)
+                    let ra = a64l_rodata_append_bytes(sbuf, slen)
+                    if str_len(ra.1) > 0 { return (out, ra.1) }
                     out.code = a64_emit_adrp(out.code, A64_X9, 0)
                     let adrp_at = out.code.len - 4
                     out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
-                    let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+                    let rec = a64_preview_record_data_patch(out, adrp_at, ra.0)
                     out = rec.0
                     if str_len(rec.1) > 0 { return (out, rec.1) }
                     out.code = a64_emit_mov(out.code, A64_X1, A64_X9)
@@ -20235,14 +21398,14 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
         } else if instr.op == IrOpcode::IrLoadString {
             let nid = IR_A_NAME_ID[slot as usize]
             let nm = if nid > 0 { ir_name_at(nid) } else { ir_arena_name(slot) }
-            if nm.len < 0 || out.rodata.len + nm.len + 1 > 8192 {
-                return (out, "aarch64_rodata_overflow")
+            let ra = a64l_rodata_append_bytes(nm.buf, nm.len)
+            if str_len(ra.1) > 0 {
+                return (out, ra.1)
             }
-            out.rodata = string_table_add(out.rodata, nm.buf, nm.len)
             out.code = a64_emit_adrp(out.code, A64_X9, 0)
             let adrp_at = out.code.len - 4
             out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
-            let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+            let rec = a64_preview_record_data_patch(out, adrp_at, ra.0)
             out = rec.0
             if str_len(rec.1) > 0 { return (out, rec.1) }
             out.code = a64_preview_emit_store_slot(out.code, A64_X9, instr.dst)
@@ -20417,6 +21580,7 @@ fn a64_preview_compile_ir_function(c: A64PreviewCompiler, func: IrFunction, fn_i
             var desc_val: i64 = 0
             if instr.label_id == IR_ALLOC_SLICE_VIEW {
                 payload_bytes = 24
+                desc_val = native_v2_slice_descriptor()
             } else if elem_count > 0 && (instr.label_id == IR_ALLOC_PACKED_I8 || instr.label_id == IR_ALLOC_PACKED_U8) {
                 payload_bytes = ((elem_count + 7) / 8) * 8
                 desc_val = if instr.label_id == IR_ALLOC_PACKED_I8 { A64L_PACKED_I8_DESC } else { A64L_PACKED_U8_DESC }
@@ -20764,8 +21928,10 @@ fn a64_preview_emit_entry_trampoline_macos(c: A64PreviewCompiler, main_fn_index:
 fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrModule, main_fn_index: i64) -> (A64PreviewCompiler, string) with Mut, Panic, Div {
     var out = c
     out.entry_offset = out.code.len
+    // Capture Linux _start stack before anything modifies SP: [SP]=argc, [SP+8]=argv[0], [SP+16]=argv[1]
+    out.code = a64_emit_add_imm(out.code, A64_X19, A64_SP, 0)
     out.code = a64_emit_movz(out.code, A64_X0, 0, 0)
-    out.code = a64_emit_mov_imm64(out.code, A64_X1, A64L_HEAP_BYTES)
+    out.code = a64_emit_mov_imm64(out.code, A64_X1, A64L_HEAP_BYTES + 4096)
     out.code = a64_emit_movz(out.code, A64_X2, 3, 0)
     out.code = a64_emit_movz(out.code, A64_X3, 34, 0)
     out.code = a64_emit_mov_imm64(out.code, A64_X4, -1)
@@ -20776,15 +21942,34 @@ fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrMod
     out.code = a64_emit_cmp(out.code, A64_X0, A64_X9)
     let mmap_ok_br = out.code.len
     out.code = a64_emit_b_cond(out.code, A64_COND_CC, 0)
+    out.code = a64_emit_movz(out.code, A64_X26, 0, 0)
     out.code = a64_emit_movz(out.code, A64_X28, 0, 0)
     out.code = a64_emit_movz(out.code, A64_X27, 0, 0)
     let mmap_fail_done = out.code.len
     out.code = a64_emit_b(out.code, 0)
     let mmap_ok_lbl = out.code.len
     out.code = a64_preview_patch_b_cond_raw(out.code, mmap_ok_br, mmap_ok_lbl, A64_COND_CC)
-    out.code = a64_emit_mov(out.code, A64_X28, A64_X0)
+    // X26 = 4096-byte control page: [0]=argc_user, [8]=&argv[1], [16]=gpu_ctx, [24]=sp_at_entry, [32]=envp
+    out.code = a64_emit_mov(out.code, A64_X26, A64_X0)
+    out.code = a64_emit_movz(out.code, A64_X9, 4096, 0)
+    out.code = a64_emit_add(out.code, A64_X28, A64_X0, A64_X9)
     out.code = a64_emit_mov_imm64(out.code, A64_X9, A64L_HEAP_BYTES)
     out.code = a64_emit_add(out.code, A64_X27, A64_X28, A64_X9)
+    out.code = a64_emit_ldr(out.code, A64_X9, A64_X19, 0)
+    out.code = a64_emit_sub_imm(out.code, A64_X10, A64_X9, 1)
+    out.code = a64_emit_cmp_imm(out.code, A64_X10, 0)
+    out.code = a64_emit_b_cond(out.code, A64_COND_GE, 8)
+    out.code = a64_emit_movz(out.code, A64_X10, 0, 0)
+    out.code = a64_emit_str(out.code, A64_X10, A64_X26, 0)
+    out.code = a64_emit_add_imm(out.code, A64_X11, A64_X19, 16)
+    out.code = a64_emit_str(out.code, A64_X11, A64_X26, 8)
+    out.code = a64_emit_str(out.code, A64_XZR, A64_X26, 16)
+    out.code = a64_emit_str(out.code, A64_X19, A64_X26, 24)
+    out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 2)
+    out.code = a64_emit_movz(out.code, A64_X10, 3, 0)
+    out.code = a64_emit_lsl(out.code, A64_X9, A64_X9, A64_X10)
+    out.code = a64_emit_add(out.code, A64_X9, A64_X19, A64_X9)
+    out.code = a64_emit_str(out.code, A64_X9, A64_X26, 32)
     let mmap_done_lbl = out.code.len
     out.code = a64_preview_patch_b(out.code, mmap_fail_done, mmap_done_lbl)
 
@@ -20794,14 +21979,14 @@ fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrMod
         if f.compile_strategy == IR_STRATEGY_BSS_GLOBAL && f.returns_float == 1 {
             let stride = if f.hyper_algebra_kind == 1 || f.hyper_algebra_kind == 17 { 1 } else { 8 }
             if f.prof_counter_id == BSS_INIT_STRING_MAGIC && f.return_struct_name.len > 0 {
-                if out.rodata.len + f.return_struct_name.len + 1 > 8192 {
-                    return (out, "aarch64_rodata_overflow")
+                let ra = a64l_rodata_append_bytes(f.return_struct_name.buf, f.return_struct_name.len)
+                if str_len(ra.1) > 0 {
+                    return (out, ra.1)
                 }
-                out.rodata = string_table_add(out.rodata, f.return_struct_name.buf, f.return_struct_name.len)
                 out.code = a64_emit_adrp(out.code, A64_X9, 0)
                 let adrp_at = out.code.len - 4
                 out.code = a64_emit_add_imm(out.code, A64_X9, A64_X9, 0)
-                let rec = a64_preview_record_data_patch(out, adrp_at, out.rodata.last_offset)
+                let rec = a64_preview_record_data_patch(out, adrp_at, ra.0)
                 out = rec.0
                 if str_len(rec.1) > 0 { return (out, rec.1) }
                 out.code = a64_emit_mov_imm64(out.code, A64_X10, BSS_BASE_LINUX + f.param_count)
@@ -20848,7 +22033,7 @@ fn a64_preview_emit_entry_trampoline_linux(c: A64PreviewCompiler, module: &IrMod
     let rec = a64_preview_record_call_patch(out, patch_offset, main_fn_index)
     out = rec.0
     if str_len(rec.1) > 0 { return (out, rec.1) }
-    out.code = a64_emit_mov_imm64(out.code, A64_X8, 93)
+    out.code = a64_emit_mov_imm64(out.code, A64_X8, 94)
     out.code = a64_emit_svc(out.code, 0)
     (out, "")
 }
@@ -20906,6 +22091,1447 @@ fn native_v2_file_emit_phdr(pos: i64, p_type: i64, flags: i64, offset: i64, vadd
     native_v2_file_put_u64(pos + 32, filesz)
     native_v2_file_put_u64(pos + 40, memsz)
     native_v2_file_put_u64(pos + 48, align)
+}
+
+// ============================================================================
+// .smnc: Zero-Box, syscall6-Streamed Per-Function Relocatable Native Cache
+// ============================================================================
+
+fn smnc_version() -> i64 { 1 }
+fn smnc_magic_le() -> i64 { 1129205075 }
+fn smnc_hdr_bytes() -> i64 { 144 }
+fn smnc_buf_tags_off() -> i64 { 16777216 }
+fn smnc_buf_ro_off() -> i64 { 23068672 }
+fn smnc_buf_rel_base() -> i64 { 27262976 }
+var SMNC_IO_BUF: [i8; 4096] = [0; 4096]
+var SMNC_ZERO64: [i8; 64] = [0; 64]
+var SMNC_HDR_WORDS: [i64; 32] = [0; 32]
+var SMNC_SELF_FP_READY: i64 = 0
+var SMNC_SELF_FP_OK: i64 = 0
+var SMNC_SELF_FP_LO: i64 = 0
+var SMNC_SELF_FP_HI: i64 = 0
+var SMNC_TMP_SEQ: i64 = 0
+var SMNC_PTR_CODE: i64 = 0
+var SMNC_PTR_RODATA: i64 = 0
+var SMNC_PTR_DATA: i64 = 0
+var SMNC_PTR_ELF: i64 = 0
+var SMNC_PTR_REL_OFF: i64 = 0
+var SMNC_PTR_REL_KIND: i64 = 0
+var SMNC_PTR_REL_ISFN: i64 = 0
+var SMNC_PTR_REL_TGT: i64 = 0
+
+var SMNC_CUR_IR_LO: [i64; 16384] = [0; 16384]
+var SMNC_CUR_IR_HI: [i64; 16384] = [0; 16384]
+var SMNC_CUR_CODE_OFF: [i64; 16384] = [0; 16384]
+var SMNC_CUR_CODE_LEN: [i64; 16384] = [0; 16384]
+var SMNC_CUR_CODE_QHASH: [i64; 16384] = [0; 16384]
+var SMNC_CUR_RO_OFF: [i64; 16384] = [0; 16384]
+var SMNC_CUR_RO_LEN: [i64; 16384] = [0; 16384]
+var SMNC_CUR_REL_OFF: [i64; 16384] = [0; 16384]
+var SMNC_CUR_REL_CNT: [i64; 16384] = [0; 16384]
+var SMNC_CUR_PRE_MASK: [i64; 16384] = [0; 16384]
+var SMNC_CUR_DS_START: [i64; 16384] = [0; 16384]
+var SMNC_CUR_DS_CNT: [i64; 16384] = [0; 16384]
+var SMNC_CUR_FLAGS: [i64; 16384] = [0; 16384]
+var SMNC_CUR_DS_KIND: [i64; 2048] = [0; 2048]
+var SMNC_CUR_DS_VAL: [i64; 2048] = [0; 2048]
+var SMNC_CUR_DS_RO_OFF: [i64; 2048] = [0; 2048]
+var SMNC_CUR_DS_LEN: [i64; 2048] = [0; 2048]
+var SMNC_CUR_DS_N: i64 = 0
+var SMNC_CUR_SLOT_OFF: [i64; 32] = [0; 32]
+var SMNC_CUR_SLOT_LEN: [i64; 32] = [0; 32]
+
+var SMNC_LD_IR_LO: [i64; 16384] = [0; 16384]
+var SMNC_LD_IR_HI: [i64; 16384] = [0; 16384]
+var SMNC_LD_CODE_OFF: [i64; 16384] = [0; 16384]
+var SMNC_LD_CODE_LEN: [i64; 16384] = [0; 16384]
+var SMNC_LD_CODE_QHASH: [i64; 16384] = [0; 16384]
+var SMNC_LD_RO_OFF: [i64; 16384] = [0; 16384]
+var SMNC_LD_RO_LEN: [i64; 16384] = [0; 16384]
+var SMNC_LD_REL_OFF: [i64; 16384] = [0; 16384]
+var SMNC_LD_REL_CNT: [i64; 16384] = [0; 16384]
+var SMNC_LD_PRE_MASK: [i64; 16384] = [0; 16384]
+var SMNC_LD_DS_START: [i64; 16384] = [0; 16384]
+var SMNC_LD_DS_CNT: [i64; 16384] = [0; 16384]
+var SMNC_LD_FLAGS: [i64; 16384] = [0; 16384]
+var SMNC_LD_DS_KIND: [i64; 2048] = [0; 2048]
+var SMNC_LD_DS_VAL: [i64; 2048] = [0; 2048]
+var SMNC_LD_DS_RO_OFF: [i64; 2048] = [0; 2048]
+var SMNC_LD_DS_LEN: [i64; 2048] = [0; 2048]
+var SMNC_LD_DEC_BYTES: [i64; 512] = [0; 512]
+var SMNC_LD_DEC_OFF: [i64; 512] = [0; 512]
+var SMNC_LD_DEC_LEN: [i64; 512] = [0; 512]
+var SMNC_LD_SLOT_OFF: [i64; 32] = [0; 32]
+var SMNC_LD_SLOT_LEN: [i64; 32] = [0; 32]
+var SMNC_MAP_HEAD: [i64; 32768] = [0; 32768]
+var SMNC_MAP_NEXT: [i64; 16384] = [0; 16384]
+
+var SMNC_LD_FD: i64 = -1
+var SMNC_LD_FN_COUNT: i64 = 0
+var SMNC_LD_CODE_LEN_TOT: i64 = 0
+var SMNC_LD_RO_LEN_TOT: i64 = 0
+var SMNC_LD_REL_TOT: i64 = 0
+var SMNC_LD_DS_N: i64 = 0
+var SMNC_LD_DEC_N: i64 = 0
+var SMNC_PARTIAL_CORRUPT: i64 = 0
+var SMNC_RUN_ACTIVE: i64 = 0
+var SMNC_RUN_DST_CODE: i64 = 0
+var SMNC_RUN_SRC_CODE: i64 = 0
+var SMNC_RUN_LEN: i64 = 0
+var SMNC_RUN_FN_START: i64 = 0
+var SMNC_RUN_FN_END: i64 = 0
+
+var SMNC_PTR_PROBE: [i64; 2] = [0; 2]
+var SMNC_PTR_PROBE_MODE: i64 = 0
+
+fn smnc_raw_buf_ptr(slot_addr: i64) -> i64 with IO, Mut, Panic, Div {
+    if SMNC_PTR_PROBE_MODE == 0 {
+        SMNC_PTR_PROBE[0] = 6002496178223018050
+        let probe_slot = ((&! SMNC_PTR_PROBE as *mut i64) as i64)
+        if read_i64(probe_slot, 0) == 6002496178223018050 {
+            SMNC_PTR_PROBE_MODE = 1
+        } else {
+            SMNC_PTR_PROBE_MODE = 2
+        }
+    }
+    if SMNC_PTR_PROBE_MODE == 1 {
+        return slot_addr
+    }
+    read_i64(slot_addr, 0) + 32
+}
+
+fn smnc_init_bss_ptrs() with IO, Mut, Panic, Div {
+    SMNC_PTR_CODE = smnc_raw_buf_ptr(((&! NC_BIG_CODE as *mut i8) as i64))
+    SMNC_PTR_RODATA = smnc_raw_buf_ptr(((&! NC_BIG_RODATA as *mut i8) as i64))
+    SMNC_PTR_DATA = smnc_raw_buf_ptr(((&! NC_BIG_DATA as *mut i8) as i64))
+    SMNC_PTR_ELF = smnc_raw_buf_ptr(((&! NC_BIG_ELF as *mut i8) as i64))
+    SMNC_PTR_REL_OFF = smnc_raw_buf_ptr(((&! NC_FLAT_RELOC_OFFSETS as *mut i64) as i64))
+    SMNC_PTR_REL_KIND = smnc_raw_buf_ptr(((&! NC_FLAT_RELOC_KIND_CODES as *mut i64) as i64))
+    SMNC_PTR_REL_ISFN = smnc_raw_buf_ptr(((&! NC_FLAT_RELOC_IS_FUNCTIONS as *mut i64) as i64))
+    SMNC_PTR_REL_TGT = smnc_raw_buf_ptr(((&! NC_FLAT_RELOC_TARGET_INDICES as *mut i64) as i64))
+}
+
+fn smnc_align8(n: i64) -> i64 {
+    let x = n + 7
+    x - (x & 7)
+}
+
+fn smnc_write_all_ptr(fd: i64, ptr: i64, total_len: i64) -> bool with IO {
+    var pos: i64 = 0
+    while pos < total_len {
+        var chunk = total_len - pos
+        if chunk > 67108864 { chunk = 67108864 }
+        let wr = syscall6(1, fd, ptr + pos, chunk, 0, 0, 0)
+        if wr == -4 {
+            // EINTR: retry
+        } else if wr <= 0 {
+            return false
+        } else {
+            pos = pos + wr
+        }
+    }
+    true
+}
+
+fn smnc_pread_all_ptr(fd: i64, ptr: i64, total_len: i64, file_off: i64) -> bool with IO {
+    var pos: i64 = 0
+    while pos < total_len {
+        var chunk = total_len - pos
+        if chunk > 67108864 { chunk = 67108864 }
+        let rd = syscall6(17, fd, ptr + pos, chunk, file_off + pos, 0, 0)
+        if rd == -4 {
+            // EINTR: retry
+        } else if rd <= 0 {
+            return false
+        } else {
+            pos = pos + rd
+        }
+    }
+    true
+}
+
+fn smnc_write_zero_pad(fd: i64, pad_len: i64) -> bool with IO, Mut, Panic, Div {
+    if pad_len <= 0 { return true }
+    let zptr = smnc_raw_buf_ptr(((&! SMNC_ZERO64 as *mut i8) as i64))
+    smnc_write_all_ptr(fd, zptr, pad_len)
+}
+
+fn smnc_hash_words_ptr(ptr: i64, byte_len: i64) -> i64 with IO, Panic, Div {
+    var h: i64 = 1469598103934665603
+    let nq = byte_len >> 3
+    var wi: i64 = 0
+    while wi < nq {
+        let w = read_i64(ptr, wi)
+        h = wrapping_mul(h ^ w, 6364136223846793005)
+        h = h ^ (h >> 33)
+        wi = wi + 1
+    }
+    let tail = byte_len & 7
+    if tail != 0 {
+        if byte_len >= 8 {
+            let last_w = read_i64(ptr + byte_len - 8, 0)
+            h = wrapping_mul(h ^ last_w, 6364136223846793005)
+            h = h ^ (h >> 33)
+        } else {
+            let raw_w = read_i64(ptr, 0)
+            let mask = (1 << (tail * 8)) - 1
+            h = wrapping_mul(h ^ (raw_w & mask), 6364136223846793005)
+            h = h ^ (h >> 33)
+        }
+    }
+    h
+}
+
+fn smnc_i64_to_str(v: i64) -> string with Mut, Panic, Div {
+    if v == 0 { return "0" }
+    var buf: [i8; 32] = [0; 32]
+    var x = if v < 0 { 0 - v } else { v }
+    var pos: i64 = 0
+    while x > 0 && pos < 31 {
+        buf[pos as usize] = (48 + (x % 10)) as i8
+        x = x / 10
+        pos = pos + 1
+    }
+    var out: [i8; 32] = [0; 32]
+    var olen: i64 = 0
+    if v < 0 {
+        out[0] = 45 as i8
+        olen = 1
+    }
+    var k = pos - 1
+    while k >= 0 {
+        out[olen as usize] = buf[k as usize]
+        olen = olen + 1
+        k = k - 1
+    }
+    str_from_bytes(out, olen)
+}
+
+fn smnc_hex128(lo: i64, hi: i64) -> string with Mut, Panic, Div {
+    var out: [i8; 33] = [0; 33]
+    var i: i64 = 0
+    while i < 16 {
+        let nib1 = (lo >> ((15 - i) * 4)) & 15
+        out[i as usize] = (if nib1 < 10 { 48 + nib1 } else { 87 + nib1 }) as i8
+        let nib2 = (hi >> ((15 - i) * 4)) & 15
+        out[(16 + i) as usize] = (if nib2 < 10 { 48 + nib2 } else { 87 + nib2 }) as i8
+        i = i + 1
+    }
+    str_from_bytes(out, 32)
+}
+
+fn smnc_ensure_dir(dir_path: string) with IO, Mut, Panic, Div {
+    let n = str_len(dir_path)
+    if n <= 0 || n > 1020 { return }
+    var buf: [i8; 1024] = [0; 1024]
+    var i: i64 = 0
+    while i < n {
+        let ch = str_char_at(dir_path, i)
+        buf[i as usize] = ch as i8
+        if ch == 47 && i > 0 {
+            let prefix = str_from_bytes(buf, i)
+            let _rc = syscall6(83, prefix, 493, 0, 0, 0, 0)
+        }
+        i = i + 1
+    }
+    let _rc2 = syscall6(83, dir_path, 493, 0, 0, 0, 0)
+}
+
+fn smnc_mix_name(h1_in: i64, h2_in: i64, nm: &Name) -> (i64, i64) with Panic {
+    let n = (*nm).len
+    var h1 = wrapping_mul(h1_in ^ n, 6364136223846793005)
+    var h2 = wrapping_mul(h2_in ^ (n + 1442695040888963407), 1099511628211)
+    var i: i64 = 0
+    while i < n && i < 384 {
+        let b = ((*nm).buf[i as usize] as i64) & 255
+        h1 = wrapping_mul(h1 ^ b, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ (b + 1315423911), 1099511628211)
+        i = i + 1
+    }
+    (h1, h2)
+}
+
+struct SmncSelfFpResult {
+    ok: bool,
+    lo: i64,
+    hi: i64,
+}
+
+struct SmncLoadMetaResult {
+    ok: bool,
+    fd: i64,
+    code_off: i64,
+    ro_off: i64,
+    rel_off: i64,
+    tags_off: i64,
+    code_qh: i64,
+    ro_qh: i64,
+}
+
+fn smnc_compute_self_fp() -> SmncSelfFpResult with IO, Mut, Panic, Div {
+    if SMNC_SELF_FP_READY == 1 {
+        return SmncSelfFpResult { ok: SMNC_SELF_FP_OK == 1, lo: SMNC_SELF_FP_LO, hi: SMNC_SELF_FP_HI }
+    }
+    SMNC_SELF_FP_READY = 1
+    let fd = syscall6(2, "/proc/self/exe", 0, 0, 0, 0, 0)
+    if fd < 0 {
+        SMNC_SELF_FP_OK = 0
+        return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
+    }
+    let exe_len = syscall6(8, fd, 0, 2, 0, 0, 0)
+    if exe_len < 4096 {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        SMNC_SELF_FP_OK = 0
+        return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
+    }
+    let io_ptr = smnc_raw_buf_ptr(((&! SMNC_IO_BUF as *mut i8) as i64))
+    var h1: i64 = wrapping_mul(1469598103934665603 ^ exe_len, 6364136223846793005)
+    var h2: i64 = wrapping_mul(78934123491234123 ^ smnc_version(), 1099511628211)
+    let span = exe_len - 4096
+    var si: i64 = 0
+    while si < 32 {
+        let off = if si == 31 { span } else { (span * si) / 31 }
+        if !smnc_pread_all_ptr(fd, io_ptr, 4096, off) {
+            let _c2 = syscall6(3, fd, 0, 0, 0, 0, 0)
+            SMNC_SELF_FP_OK = 0
+            return SmncSelfFpResult { ok: false, lo: 0, hi: 0 }
+        }
+        let ch = smnc_hash_words_ptr(io_ptr, 4096)
+        h1 = wrapping_mul(h1 ^ ch, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ ch ^ si ^ 1442695040888963407, 1099511628211)
+        si = si + 1
+    }
+    let _c3 = syscall6(3, fd, 0, 0, 0, 0, 0)
+    SMNC_SELF_FP_OK = 1
+    SMNC_SELF_FP_LO = h1
+    SMNC_SELF_FP_HI = h2
+    SmncSelfFpResult { ok: true, lo: h1, hi: h2 }
+}
+
+fn smnc_compute_global_key(nc: &NativeCompiler, target_spec: NativeTargetSpec) -> (i64, i64) with Mut, Panic, Div {
+    var h1: i64 = 1469598103934665603
+    var h2: i64 = 78934123491234123
+    h1 = wrapping_mul(h1 ^ smnc_version(), 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ target_spec.arch_id, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ target_spec.os_id, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_HANDLE_CAPACITY, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ IR_FLOAT_BITS_TRUSTED, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_BOUNDS_CHECK, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_RGN_SABOTAGE, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_WIDE_MUL_SABOTAGE, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_IEEE_F64_SABOTAGE, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_DYNLINK_THUNK_SABOTAGE, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*nc).runtime_context_slot_offset, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*nc).prof_counter_data_base, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_RGN_BARRIER_FN, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_RGN_MARK_ALL_FN, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_RGN_BARRIER_SLOT, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (if NC_HAS_SLICE_VIEWS { 1 } else { 0 }), 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (if NC_HAS_REF_LENGTHS { 1 } else { 0 }), 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ NC_SLICE_GLOBAL_COUNT, 6364136223846793005)
+    h2 = wrapping_mul(h2 ^ h1 ^ 1442695040888963407, 1099511628211)
+    var si: i64 = 0
+    while si < NC_SLICE_GLOBAL_COUNT && si < 16384 {
+        h1 = wrapping_mul(h1 ^ NC_SLICE_GLOBAL_BASE[si as usize], 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ NC_SLICE_GLOBAL_LEN[si as usize], 1099511628211)
+        si = si + 1
+    }
+    h1 = wrapping_mul(h1 ^ NC_GPU_LAUNCH_MAP_N, 6364136223846793005)
+    var gi: i64 = 0
+    while gi < NC_GPU_LAUNCH_MAP_N && gi < 64 {
+        h1 = wrapping_mul(h1 ^ NC_GPU_LAUNCH_FN_IDS[gi as usize], 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ NC_GPU_LAUNCH_ROW_IDS[gi as usize], 1099511628211)
+        gi = gi + 1
+    }
+    (h1, h2)
+}
+
+fn smnc_compute_program_key(fp_lo: i64, fp_hi: i64, arch_id: i64, os_id: i64, module: &IrModule) -> (i64, i64) with Mut, Panic, Div {
+    var h1: i64 = wrapping_mul(1469598103934665603 ^ fp_lo, 6364136223846793005)
+    var h2: i64 = wrapping_mul(78934123491234123 ^ fp_hi, 1099511628211)
+    h1 = wrapping_mul(h1 ^ arch_id, 6364136223846793005)
+    h2 = wrapping_mul(h2 ^ os_id, 1099511628211)
+    let large_flag = if (*module).fn_count > 512 { 1 } else { 0 }
+    h1 = wrapping_mul(h1 ^ large_flag, 6364136223846793005)
+    if (*module).fn_count > 0 {
+        let f0 = ir_fn_get(module, 0)
+        let r0 = smnc_mix_name(h1, h2, &f0.name)
+        h1 = r0.0; h2 = r0.1
+    }
+    let mi = find_main_index(module)
+    if mi >= 0 && mi < (*module).fn_count {
+        let fm = ir_fn_get(module, mi as usize)
+        let rm = smnc_mix_name(h1, h2, &fm.name)
+        h1 = rm.0; h2 = rm.1
+    }
+    (h1, h2)
+}
+
+fn smnc_entry_path(cache_dir: string, prog_lo: i64, prog_hi: i64) -> string with Mut, Panic, Div {
+    let hex = smnc_hex128(prog_lo, prog_hi)
+    let n = str_len(cache_dir)
+    if n > 0 && str_char_at(cache_dir, n - 1) == 47 {
+        return cache_dir + "smnc_" + hex + ".smncb"
+    }
+    cache_dir + "/smnc_" + hex + ".smncb"
+}
+
+fn smnc_hash_fn_ir(func: &IrFunction) -> (i64, i64) with Mut, Panic, Div {
+    var h1: i64 = 1469598103934665603
+    var h2: i64 = 78934123491234123
+    let rn = smnc_mix_name(h1, h2, &(*func).name)
+    h1 = rn.0; h2 = rn.1
+    let rs = smnc_mix_name(h1, h2, &(*func).return_struct_name)
+    h1 = rs.0; h2 = rs.1
+    h1 = wrapping_mul(h1 ^ (*func).instr_count, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).reg_count, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).label_count, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).param_count, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).compile_strategy, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).returns_float, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).return_kn_value_float, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).return_fixed_array_len, 6364136223846793005)
+    h1 = wrapping_mul(h1 ^ (*func).prof_counter_id, 6364136223846793005)
+    h2 = wrapping_mul(h2 ^ (*func).hyper_algebra_kind, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).is_sret, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).sret_dest_reg, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).bss_size, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).first_param_is_ref, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).f128_param_mask, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).wide_param_limbs, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).wide_return_bits, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).wide_return_signed, 1099511628211)
+    h2 = wrapping_mul(h2 ^ (*func).ref_struct_param_mask, 1099511628211)
+    var pbound = (*func).param_count
+    if pbound < 0 { pbound = 0 }
+    if pbound > 64 { pbound = 64 }
+    var pi: i64 = 0
+    while pi < pbound {
+        let pr = (*func).param_regs[pi as usize]
+        h1 = wrapping_mul(h1 ^ pr, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ pr ^ pi, 1099511628211)
+        pi = pi + 1
+    }
+    var fw: i64 = 0
+    while fw < 64 {
+        let fb = (*func).float_reg_bits[fw as usize]
+        if fb != 0 {
+            h1 = wrapping_mul(h1 ^ ((fw << 32) | fb), 6364136223846793005)
+            h2 = wrapping_mul(h2 ^ fb, 1099511628211)
+        }
+        fw = fw + 1
+    }
+    var ii: i64 = 0
+    let ic = (*func).instr_count
+    while ii < ic {
+        let at = ir_region_slot_r((*func).region, ii)
+        let op_i = IR_A_OP[at as usize]
+        let dst = IR_A_DST[at as usize]
+        let src1 = IR_A_SRC1[at as usize]
+        let src2 = IR_A_SRC2[at as usize]
+        let imm_i = IR_A_IMM_I64[at as usize]
+        let imm_f = f64_to_bits(IR_A_IMM_F64[at as usize])
+        let lid = IR_A_LABEL_ID[at as usize]
+        let fn_id = IR_A_FN_ID[at as usize]
+        let fidx = IR_A_FIELD_IDX[at as usize]
+        let iflags = IR_A_IMM_FLAGS[at as usize]
+        let bo = IR_A_BIN_OP[at as usize]
+        let uo = IR_A_UN_OP[at as usize]
+        let acnt = IR_A_ARG_COUNT[at as usize]
+        let ssite = IR_A_SRC_SITE[at as usize]
+
+        h1 = wrapping_mul(h1 ^ op_i, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ dst, 1099511628211)
+        h1 = wrapping_mul(h1 ^ src1, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ src2, 1099511628211)
+        h1 = wrapping_mul(h1 ^ imm_i, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ imm_f, 1099511628211)
+        h1 = wrapping_mul(h1 ^ lid, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ fn_id, 1099511628211)
+        h1 = wrapping_mul(h1 ^ fidx, 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ iflags, 1099511628211)
+        h1 = wrapping_mul(h1 ^ ((bo << 16) | uo), 6364136223846793005)
+        h2 = wrapping_mul(h2 ^ ((acnt << 24) ^ ssite), 1099511628211)
+
+        let nid = IR_A_NAME_ID[at as usize]
+        if nid > 0 || IR_A_NAME_LEN[at as usize] > 0 {
+            let eff_nm = if nid > 0 { ir_name_at(nid) } else { ir_arena_name(at) }
+            let rm2 = smnc_mix_name(h1, h2, &eff_nm)
+            h1 = rm2.0; h2 = rm2.1
+        }
+        if acnt > 0 && (op_i as IrOpcode) != IrOpcode::IrCallSret {
+            let abase = IR_A_ARG_BASE[at as usize]
+            var ai: i64 = 0
+            while ai < acnt {
+                let av = IR_ARG_POOL[(abase + ai) as usize]
+                h1 = wrapping_mul(h1 ^ av, 6364136223846793005)
+                h2 = wrapping_mul(h2 ^ av ^ ai, 1099511628211)
+                ai = ai + 1
+            }
+        }
+        ii = ii + 1
+    }
+    (h1, h2)
+}
+
+fn smnc_slot_get_off(nc: &NativeCompiler, s: i64) -> i64 with Panic {
+    if s == 0 { return (*nc).alloc_fail_arena_explain_off }
+    if s == 1 { return (*nc).alloc_fail_handles_explain_off }
+    if s == 2 { return NC_ALLOC_FAIL_ARENA_PREFIX_OFF }
+    if s == 3 { return NC_ALLOC_FAIL_HANDLES_PREFIX_OFF }
+    if s == 4 { return NC_ALLOC_FAIL_BYTES_SUFFIX_OFF }
+    if s == 5 { return NC_ALLOC_FAIL_SEQ_LINE_OFF }
+    if s >= 6 && s < 22 { return NC_OVF_MSG_OFF[(s - 6) as usize] }
+    -1
+}
+
+fn smnc_slot_get_len(nc: &NativeCompiler, s: i64) -> i64 with Panic {
+    if s == 0 { return (*nc).alloc_fail_arena_explain_len }
+    if s == 1 { return (*nc).alloc_fail_handles_explain_len }
+    if s == 2 { return NC_ALLOC_FAIL_ARENA_PREFIX_LEN }
+    if s == 3 { return NC_ALLOC_FAIL_HANDLES_PREFIX_LEN }
+    if s == 4 { return NC_ALLOC_FAIL_BYTES_SUFFIX_LEN }
+    if s == 5 { return NC_ALLOC_FAIL_SEQ_LINE_LEN }
+    if s >= 6 && s < 22 { return NC_OVF_MSG_LEN[(s - 6) as usize] }
+    0
+}
+
+fn smnc_slot_set(nc: &! NativeCompiler, s: i64, off: i64, len: i64) with Mut, Panic {
+    if s == 0 { (*nc).alloc_fail_arena_explain_off = off; (*nc).alloc_fail_arena_explain_len = len; return }
+    if s == 1 { (*nc).alloc_fail_handles_explain_off = off; (*nc).alloc_fail_handles_explain_len = len; return }
+    if s == 2 { NC_ALLOC_FAIL_ARENA_PREFIX_OFF = off; NC_ALLOC_FAIL_ARENA_PREFIX_LEN = len; return }
+    if s == 3 { NC_ALLOC_FAIL_HANDLES_PREFIX_OFF = off; NC_ALLOC_FAIL_HANDLES_PREFIX_LEN = len; return }
+    if s == 4 { NC_ALLOC_FAIL_BYTES_SUFFIX_OFF = off; NC_ALLOC_FAIL_BYTES_SUFFIX_LEN = len; return }
+    if s == 5 { NC_ALLOC_FAIL_SEQ_LINE_OFF = off; NC_ALLOC_FAIL_SEQ_LINE_LEN = len; return }
+    if s >= 6 && s < 22 {
+        NC_OVF_MSG_OFF[(s - 6) as usize] = off
+        NC_OVF_MSG_LEN[(s - 6) as usize] = len
+    }
+}
+
+fn smnc_cur_slot_mask(nc: &NativeCompiler) -> i64 with Panic {
+    var mask: i64 = 0
+    var s: i64 = 0
+    while s < 22 {
+        if smnc_slot_get_off(nc, s) >= 0 {
+            mask = mask | (1 << s)
+        }
+        s = s + 1
+    }
+    mask
+}
+
+fn smnc_find_cur_dec_idx(bytes_val: i64) -> i64 with Panic {
+    var k: i64 = 0
+    while k < NC_ALLOC_FAIL_DEC_N {
+        if NC_ALLOC_FAIL_DEC_BYTES[k as usize] == bytes_val {
+            return k
+        }
+        k = k + 1
+    }
+    -1
+}
+
+fn smnc_set_cur_rel_tag(rel_idx: i64, tag: i64) with Mut, Panic {
+    let pos = rel_idx * 2
+    if pos + 1 < smnc_buf_tags_off() {
+        NC_BIG_ELF[pos as usize] = (tag & 255) as i8
+        NC_BIG_ELF[(pos + 1) as usize] = ((tag >> 8) & 255) as i8
+    }
+}
+
+fn smnc_get_elf_rel_tag(base_byte_off: i64, rel_idx: i64) -> i64 with Panic {
+    let pos = base_byte_off + (rel_idx * 2)
+    let lo = (NC_BIG_ELF[pos as usize] as i64) & 255
+    let hi = (NC_BIG_ELF[(pos + 1) as usize] as i64) & 255
+    lo | (hi << 8)
+}
+
+fn smnc_record_compiled_fn(
+    nc: &NativeCompiler,
+    func: &IrFunction,
+    fi: i64,
+    compile_ok: bool,
+    pre_code_len: i64,
+    pre_rodata_len: i64,
+    pre_flat_relocs: i64,
+    pre_inline_relocs: i64,
+    pre_extern_relocs: i64,
+    pre_flat_data_len: i64,
+    pre_inline_data_len: i64,
+    pre_stack_maps: i64,
+    pre_dec_n: i64,
+    pre_slot_mask: i64
+) -> bool with IO, Mut, Panic, Div {
+    let code_end = (*nc).code.len
+    let ro_end = (*nc).flat_rodata_len
+    let rel_end = (*nc).flat_reloc_count
+    let fn_code_len = code_end - pre_code_len
+    let fn_ro_len = ro_end - pre_rodata_len
+    let fn_rel_cnt = rel_end - pre_flat_relocs
+
+    SMNC_CUR_CODE_OFF[fi as usize] = pre_code_len
+    SMNC_CUR_CODE_LEN[fi as usize] = fn_code_len
+    SMNC_CUR_CODE_QHASH[fi as usize] = if fn_code_len > 0 { smnc_hash_words_ptr(SMNC_PTR_CODE + pre_code_len, fn_code_len) } else { 0 }
+    SMNC_CUR_RO_OFF[fi as usize] = pre_rodata_len
+    SMNC_CUR_RO_LEN[fi as usize] = fn_ro_len
+    SMNC_CUR_REL_OFF[fi as usize] = pre_flat_relocs
+    SMNC_CUR_REL_CNT[fi as usize] = fn_rel_cnt
+    SMNC_CUR_PRE_MASK[fi as usize] = pre_slot_mask
+
+    let ds_start = SMNC_CUR_DS_N
+    SMNC_CUR_DS_START[fi as usize] = ds_start
+    SMNC_CUR_DS_CNT[fi as usize] = 0
+    SMNC_CUR_FLAGS[fi as usize] = 0
+
+    let safe_base = compile_ok
+        && !nc_gpu_func_has_device_call(func)
+        && !(*nc).code_overflow
+        && !(*nc).reloc_overflow
+        && !(*nc).label_overflow
+        && ELF_STRTAB_OVERFLOW == 0
+        && (*nc).relocs.count == pre_inline_relocs
+        && (*nc).extern_relocs.count == pre_extern_relocs
+        && (*nc).flat_data_len == pre_flat_data_len
+        && (*nc).data.len == pre_inline_data_len
+        && (*nc).stack_map_record_count == pre_stack_maps
+        && code_end >= pre_code_len
+        && ro_end >= pre_rodata_len
+        && rel_end >= pre_flat_relocs
+        && (rel_end * 2) < smnc_buf_tags_off()
+    if !safe_base {
+        return false
+    }
+
+    var s: i64 = 0
+    while s < 22 {
+        let was = (pre_slot_mask >> s) & 1
+        let now_off = smnc_slot_get_off(nc, s)
+        if was == 0 && now_off >= 0 {
+            if now_off < pre_rodata_len || SMNC_CUR_DS_N >= 2048 {
+                SMNC_CUR_DS_N = ds_start
+                return false
+            }
+            let dsi = SMNC_CUR_DS_N
+            SMNC_CUR_DS_KIND[dsi as usize] = s
+            SMNC_CUR_DS_VAL[dsi as usize] = 0
+            SMNC_CUR_DS_RO_OFF[dsi as usize] = now_off - pre_rodata_len
+            SMNC_CUR_DS_LEN[dsi as usize] = smnc_slot_get_len(nc, s)
+            SMNC_CUR_DS_N = dsi + 1
+        }
+        s = s + 1
+    }
+
+    var dk = pre_dec_n
+    while dk < NC_ALLOC_FAIL_DEC_N {
+        let doff = NC_ALLOC_FAIL_DEC_OFF[dk as usize]
+        if doff < pre_rodata_len || SMNC_CUR_DS_N >= 2048 {
+            SMNC_CUR_DS_N = ds_start
+            return false
+        }
+        let dsi2 = SMNC_CUR_DS_N
+        SMNC_CUR_DS_KIND[dsi2 as usize] = 22
+        SMNC_CUR_DS_VAL[dsi2 as usize] = NC_ALLOC_FAIL_DEC_BYTES[dk as usize]
+        SMNC_CUR_DS_RO_OFF[dsi2 as usize] = doff - pre_rodata_len
+        SMNC_CUR_DS_LEN[dsi2 as usize] = NC_ALLOC_FAIL_DEC_LEN[dk as usize]
+        SMNC_CUR_DS_N = dsi2 + 1
+        dk = dk + 1
+    }
+    SMNC_CUR_DS_CNT[fi as usize] = SMNC_CUR_DS_N - ds_start
+
+    var ri = pre_flat_relocs
+    while ri < rel_end {
+        let kind = NC_FLAT_RELOC_KIND_CODES[ri as usize]
+        let tgt = NC_FLAT_RELOC_TARGET_INDICES[ri as usize]
+        if kind < 1 || kind > 4 {
+            SMNC_CUR_DS_N = ds_start
+            return false
+        }
+        var tag: i64 = 0
+        if kind == 2 && tgt < pre_rodata_len {
+            var matched = false
+            var ss: i64 = 0
+            while ss < 22 {
+                if smnc_slot_get_off(nc, ss) == tgt {
+                    tag = 10 + ss
+                    matched = true
+                    break
+                }
+                ss = ss + 1
+            }
+            if !matched {
+                var k: i64 = 0
+                while k < NC_ALLOC_FAIL_DEC_N {
+                    if NC_ALLOC_FAIL_DEC_OFF[k as usize] == tgt {
+                        tag = 100 + k
+                        matched = true
+                        break
+                    }
+                    k = k + 1
+                }
+            }
+            if !matched {
+                SMNC_CUR_DS_N = ds_start
+                return false
+            }
+        }
+        smnc_set_cur_rel_tag(ri, tag)
+        ri = ri + 1
+    }
+    SMNC_CUR_FLAGS[fi as usize] = 1
+    true
+}
+
+fn smnc_map_build(ld_fn_count: i64) with Mut, Panic {
+    var b: i64 = 0
+    while b < 32768 {
+        SMNC_MAP_HEAD[b as usize] = -1
+        b = b + 1
+    }
+    var i: i64 = 0
+    while i < ld_fn_count && i < 16384 {
+        let lo = SMNC_LD_IR_LO[i as usize]
+        let bucket = (lo ^ (lo >> 17) ^ (lo >> 34)) & 32767
+        SMNC_MAP_NEXT[i as usize] = SMNC_MAP_HEAD[bucket as usize]
+        SMNC_MAP_HEAD[bucket as usize] = i
+        i = i + 1
+    }
+}
+
+fn smnc_partial_precond_ok(
+    nc: &NativeCompiler,
+    ld_idx: i64,
+    ld_tags_off: i64
+) -> bool with Mut, Panic, Div {
+    if (SMNC_LD_FLAGS[ld_idx as usize] & 1) == 0 { return false }
+    let dstart = SMNC_LD_DS_START[ld_idx as usize]
+    let dcnt = SMNC_LD_DS_CNT[ld_idx as usize]
+    var di: i64 = 0
+    while di < dcnt {
+        let dk = SMNC_LD_DS_KIND[(dstart + di) as usize]
+        if dk < 22 {
+            if smnc_slot_get_off(nc, dk) >= 0 { return false }
+        } else {
+            let bval = SMNC_LD_DS_VAL[(dstart + di) as usize]
+            if smnc_find_cur_dec_idx(bval) >= 0 { return false }
+            if NC_ALLOC_FAIL_DEC_N >= NC_ALLOC_FAIL_DEC_CAP { return false }
+        }
+        di = di + 1
+    }
+    let rel_start = SMNC_LD_REL_OFF[ld_idx as usize]
+    let rel_cnt = SMNC_LD_REL_CNT[ld_idx as usize]
+    var r: i64 = 0
+    while r < rel_cnt {
+        let tag = smnc_get_elf_rel_tag(ld_tags_off, rel_start + r)
+        if tag >= 10 && tag < 32 {
+            if smnc_slot_get_off(nc, tag - 10) < 0 { return false }
+        } else if tag >= 100 {
+            let dec_k = tag - 100
+            if dec_k >= SMNC_LD_DEC_N { return false }
+            if smnc_find_cur_dec_idx(SMNC_LD_DEC_BYTES[dec_k as usize]) < 0 { return false }
+        }
+        r = r + 1
+    }
+    true
+}
+
+fn smnc_map_find_match(nc: &NativeCompiler, ir_lo: i64, ir_hi: i64, ld_tags_off: i64) -> i64 with Mut, Panic, Div {
+    let bucket = (ir_lo ^ (ir_lo >> 17) ^ (ir_lo >> 34)) & 32767
+    var cur = SMNC_MAP_HEAD[bucket as usize]
+    while cur >= 0 {
+        if SMNC_LD_IR_LO[cur as usize] == ir_lo && SMNC_LD_IR_HI[cur as usize] == ir_hi {
+            if smnc_partial_precond_ok(nc, cur, ld_tags_off) {
+                return cur
+            }
+        }
+        cur = SMNC_MAP_NEXT[cur as usize]
+    }
+    -1
+}
+
+fn smnc_run_flush(ld_code_blob_off: i64) with IO, Mut, Panic, Div {
+    if SMNC_RUN_ACTIVE == 0 { return }
+    if SMNC_RUN_LEN > 0 && SMNC_LD_FD >= 0 {
+        if !smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_CODE + SMNC_RUN_DST_CODE, SMNC_RUN_LEN, ld_code_blob_off + SMNC_RUN_SRC_CODE) {
+            SMNC_PARTIAL_CORRUPT = 1
+        } else {
+            var k = SMNC_RUN_FN_START
+            while k < SMNC_RUN_FN_END {
+                let clen = SMNC_CUR_CODE_LEN[k as usize]
+                if clen > 0 {
+                    let qh = smnc_hash_words_ptr(SMNC_PTR_CODE + SMNC_CUR_CODE_OFF[k as usize], clen)
+                    if qh != SMNC_CUR_CODE_QHASH[k as usize] {
+                        SMNC_PARTIAL_CORRUPT = 1
+                        break
+                    }
+                }
+                k = k + 1
+            }
+        }
+    }
+    SMNC_RUN_ACTIVE = 0
+    SMNC_RUN_LEN = 0
+}
+
+fn smnc_partial_replay_fn(
+    nc: &! NativeCompiler,
+    func: &IrFunction,
+    fi: i64,
+    ld_idx: i64,
+    ld_code_blob_off: i64,
+    ld_ro_base: i64,
+    ld_rel_off_ptr: i64,
+    ld_rel_kind_ptr: i64,
+    ld_rel_isfn_ptr: i64,
+    ld_rel_tgt_ptr: i64,
+    ld_tags_off: i64
+) -> bool with IO, Mut, Panic, Div {
+    let cur_code_start = (*nc).code.len
+    let cur_ro_start = (*nc).flat_rodata_len
+    let cur_rel_start = (*nc).flat_reloc_count
+    let fn_code_len = SMNC_LD_CODE_LEN[ld_idx as usize]
+    let fn_ro_len = SMNC_LD_RO_LEN[ld_idx as usize]
+    let fn_rel_cnt = SMNC_LD_REL_CNT[ld_idx as usize]
+    if cur_code_start + fn_code_len > nc_code_capacity_bytes() { return false }
+    if cur_ro_start + fn_ro_len > nc_flat_rodata_capacity() { return false }
+    if cur_rel_start + fn_rel_cnt > nc_flat_reloc_capacity() { return false }
+    if (cur_rel_start + fn_rel_cnt) * 2 >= smnc_buf_tags_off() { return false }
+
+    let pre_mask = smnc_cur_slot_mask(nc)
+    let ds_start = SMNC_CUR_DS_N
+    let ld_ds_s = SMNC_LD_DS_START[ld_idx as usize]
+    let ld_ds_c = SMNC_LD_DS_CNT[ld_idx as usize]
+    if ds_start + ld_ds_c > 2048 { return false }
+
+    let src_ro_start = SMNC_LD_RO_OFF[ld_idx as usize]
+    var rbi: i64 = 0
+    while rbi < fn_ro_len {
+        NC_BIG_RODATA[(cur_ro_start + rbi) as usize] = NC_BIG_ELF[(ld_ro_base + src_ro_start + rbi) as usize]
+        rbi = rbi + 1
+    }
+    (*nc).flat_rodata_len = cur_ro_start + fn_ro_len
+    (*nc).rodata_overflow_bytes_attempted = (*nc).rodata_overflow_bytes_attempted + fn_ro_len
+
+    var di: i64 = 0
+    while di < ld_ds_c {
+        let dk = SMNC_LD_DS_KIND[(ld_ds_s + di) as usize]
+        let dv = SMNC_LD_DS_VAL[(ld_ds_s + di) as usize]
+        let dro = SMNC_LD_DS_RO_OFF[(ld_ds_s + di) as usize]
+        let dlen = SMNC_LD_DS_LEN[(ld_ds_s + di) as usize]
+        if dk < 22 {
+            smnc_slot_set(nc, dk, cur_ro_start + dro, dlen)
+        } else {
+            let slot = NC_ALLOC_FAIL_DEC_N
+            NC_ALLOC_FAIL_DEC_BYTES[slot as usize] = dv
+            NC_ALLOC_FAIL_DEC_OFF[slot as usize] = cur_ro_start + dro
+            NC_ALLOC_FAIL_DEC_LEN[slot as usize] = dlen
+            NC_ALLOC_FAIL_DEC_LAST_OFF = cur_ro_start + dro
+            NC_ALLOC_FAIL_DEC_LAST_LEN = dlen
+            NC_ALLOC_FAIL_DEC_N = slot + 1
+        }
+        SMNC_CUR_DS_KIND[SMNC_CUR_DS_N as usize] = dk
+        SMNC_CUR_DS_VAL[SMNC_CUR_DS_N as usize] = dv
+        SMNC_CUR_DS_RO_OFF[SMNC_CUR_DS_N as usize] = dro
+        SMNC_CUR_DS_LEN[SMNC_CUR_DS_N as usize] = dlen
+        SMNC_CUR_DS_N = SMNC_CUR_DS_N + 1
+        di = di + 1
+    }
+
+    let old_code_start = SMNC_LD_CODE_OFF[ld_idx as usize]
+    let old_ro_start = src_ro_start
+    let src_rel_start = SMNC_LD_REL_OFF[ld_idx as usize]
+    let code_delta = cur_code_start - old_code_start
+    let ro_delta = cur_ro_start - old_ro_start
+    var ri: i64 = 0
+    while ri < fn_rel_cnt {
+        let sr = src_rel_start + ri
+        let dr = cur_rel_start + ri
+        let p_off = read_i64(ld_rel_off_ptr, sr) + code_delta
+        let r_kind = read_i64(ld_rel_kind_ptr, sr)
+        let r_isfn = read_i64(ld_rel_isfn_ptr, sr)
+        var r_tgt = read_i64(ld_rel_tgt_ptr, sr)
+        let old_tag = smnc_get_elf_rel_tag(ld_tags_off, sr)
+        var new_tag = old_tag
+        if r_kind == 2 {
+            if old_tag == 0 {
+                r_tgt = r_tgt + ro_delta
+            } else if old_tag >= 10 && old_tag < 32 {
+                r_tgt = smnc_slot_get_off(nc, old_tag - 10)
+            } else if old_tag >= 100 {
+                let bval = SMNC_LD_DEC_BYTES[(old_tag - 100) as usize]
+                let cur_dk = smnc_find_cur_dec_idx(bval)
+                r_tgt = NC_ALLOC_FAIL_DEC_OFF[cur_dk as usize]
+                new_tag = 100 + cur_dk
+            }
+        }
+        NC_FLAT_RELOC_OFFSETS[dr as usize] = p_off
+        NC_FLAT_RELOC_KIND_CODES[dr as usize] = r_kind
+        NC_FLAT_RELOC_IS_FUNCTIONS[dr as usize] = r_isfn
+        NC_FLAT_RELOC_TARGET_INDICES[dr as usize] = r_tgt
+        smnc_set_cur_rel_tag(dr, new_tag)
+        ri = ri + 1
+    }
+    (*nc).flat_reloc_count = cur_rel_start + fn_rel_cnt
+    (*nc).reloc_overflow_count_attempted = (*nc).reloc_overflow_count_attempted + fn_rel_cnt
+
+    native_compiler_set_fn_offset(nc, fi, cur_code_start)
+    native_compiler_add_symbol_func_ref(nc, fi, func)
+    (*nc).code.len = cur_code_start + fn_code_len
+    (*nc).code_overflow_bytes_attempted = (*nc).code_overflow_bytes_attempted + fn_code_len
+
+    SMNC_CUR_CODE_OFF[fi as usize] = cur_code_start
+    SMNC_CUR_CODE_LEN[fi as usize] = fn_code_len
+    SMNC_CUR_CODE_QHASH[fi as usize] = SMNC_LD_CODE_QHASH[ld_idx as usize]
+    SMNC_CUR_RO_OFF[fi as usize] = cur_ro_start
+    SMNC_CUR_RO_LEN[fi as usize] = fn_ro_len
+    SMNC_CUR_REL_OFF[fi as usize] = cur_rel_start
+    SMNC_CUR_REL_CNT[fi as usize] = fn_rel_cnt
+    SMNC_CUR_PRE_MASK[fi as usize] = pre_mask
+    SMNC_CUR_DS_START[fi as usize] = ds_start
+    SMNC_CUR_DS_CNT[fi as usize] = ld_ds_c
+    SMNC_CUR_FLAGS[fi as usize] = 1
+
+    if fn_code_len > 0 {
+        if SMNC_RUN_ACTIVE == 1
+            && SMNC_RUN_FN_END == fi
+            && cur_code_start == SMNC_RUN_DST_CODE + SMNC_RUN_LEN
+            && old_code_start == SMNC_RUN_SRC_CODE + SMNC_RUN_LEN {
+            SMNC_RUN_LEN = SMNC_RUN_LEN + fn_code_len
+            SMNC_RUN_FN_END = fi + 1
+        } else {
+            smnc_run_flush(ld_code_blob_off)
+            SMNC_RUN_ACTIVE = 1
+            SMNC_RUN_DST_CODE = cur_code_start
+            SMNC_RUN_SRC_CODE = old_code_start
+            SMNC_RUN_LEN = fn_code_len
+            SMNC_RUN_FN_START = fi
+            SMNC_RUN_FN_END = fi + 1
+        }
+    }
+    true
+}
+
+fn smnc_load_meta_fail() -> SmncLoadMetaResult {
+    SmncLoadMetaResult { ok: false, fd: 0, code_off: 0, ro_off: 0, rel_off: 0, tags_off: 0, code_qh: 0, ro_qh: 0 }
+}
+
+fn smnc_try_open_and_load_meta(
+    path: string,
+    fp_lo: i64,
+    fp_hi: i64,
+    gk_lo: i64,
+    gk_hi: i64
+) -> SmncLoadMetaResult with IO, Mut, Panic, Div {
+    let fd = syscall6(2, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return smnc_load_meta_fail() }
+    let fsz = syscall6(8, fd, 0, 2, 0, 0, 0)
+    if fsz < smnc_hdr_bytes() {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    let hdr_ptr = smnc_raw_buf_ptr(((&! SMNC_HDR_WORDS as *mut i64) as i64))
+    if !smnc_pread_all_ptr(fd, hdr_ptr, smnc_hdr_bytes(), 0) {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    let want_w0 = smnc_magic_le() | (smnc_version() << 32)
+    if SMNC_HDR_WORDS[0] != want_w0 || SMNC_HDR_WORDS[16] != fsz {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    let hqh = smnc_hash_words_ptr(hdr_ptr, 136)
+    if SMNC_HDR_WORDS[17] != hqh {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    if SMNC_HDR_WORDS[1] != fp_lo || SMNC_HDR_WORDS[2] != fp_hi
+        || SMNC_HDR_WORDS[3] != gk_lo || SMNC_HDR_WORDS[4] != gk_hi {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    let fn_cnt = SMNC_HDR_WORDS[5]
+    let c_len = SMNC_HDR_WORDS[6]
+    let r_len = SMNC_HDR_WORDS[7]
+    let rel_cnt = SMNC_HDR_WORDS[8]
+    let ds_n = SMNC_HDR_WORDS[9]
+    let dec_n = SMNC_HDR_WORDS[10]
+    if fn_cnt <= 0 || fn_cnt > IR_MAX_FUNCS
+        || c_len < 0 || c_len > nc_code_capacity_bytes()
+        || r_len < 0 || r_len > nc_flat_rodata_capacity()
+        || rel_cnt < 0 || rel_cnt > nc_flat_reloc_capacity()
+        || ds_n < 0 || ds_n > 2048
+        || dec_n < 0 || dec_n > 512 {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    let code_off = smnc_hdr_bytes()
+    let ro_off = smnc_align8(code_off + c_len)
+    let rel_off = smnc_align8(ro_off + r_len)
+    let rel_bytes = rel_cnt * 8
+    let tags_off = rel_off + (rel_bytes * 4)
+    let tags_bytes = rel_cnt * 2
+    let meta_off = smnc_align8(tags_off + tags_bytes)
+    let fn_bytes = fn_cnt * 8
+    let ds_bytes = ds_n * 8
+    let dec_bytes = dec_n * 8
+    let slot_bytes = 22 * 8
+    let meta_bytes = (fn_bytes * 13) + (ds_bytes * 4) + (dec_bytes * 3) + (slot_bytes * 2)
+    if meta_off + meta_bytes != fsz {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+
+    var mo = meta_off
+    var ok = true
+    var mh: i64 = 1469598103934665603
+    let p0 = smnc_raw_buf_ptr(((&! SMNC_LD_IR_LO as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p0, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p0, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p1 = smnc_raw_buf_ptr(((&! SMNC_LD_IR_HI as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p1, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p1, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p2 = smnc_raw_buf_ptr(((&! SMNC_LD_CODE_OFF as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p2, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p2, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p3 = smnc_raw_buf_ptr(((&! SMNC_LD_CODE_LEN as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p3, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p3, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p4 = smnc_raw_buf_ptr(((&! SMNC_LD_CODE_QHASH as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p4, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p4, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p5 = smnc_raw_buf_ptr(((&! SMNC_LD_RO_OFF as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p5, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p5, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p6 = smnc_raw_buf_ptr(((&! SMNC_LD_RO_LEN as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p6, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p6, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p7 = smnc_raw_buf_ptr(((&! SMNC_LD_REL_OFF as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p7, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p7, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p8 = smnc_raw_buf_ptr(((&! SMNC_LD_REL_CNT as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p8, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p8, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p9 = smnc_raw_buf_ptr(((&! SMNC_LD_PRE_MASK as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p9, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p9, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p10 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_START as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p10, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p10, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p11 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_CNT as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p11, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p11, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+    let p12 = smnc_raw_buf_ptr(((&! SMNC_LD_FLAGS as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, p12, fn_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(p12, fn_bytes), 6364136223846793005); mo = mo + fn_bytes
+
+    if ds_n > 0 {
+        let d0 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_KIND as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, d0, ds_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d0, ds_bytes), 6364136223846793005); mo = mo + ds_bytes
+        let d1 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_VAL as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, d1, ds_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d1, ds_bytes), 6364136223846793005); mo = mo + ds_bytes
+        let d2 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_RO_OFF as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, d2, ds_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d2, ds_bytes), 6364136223846793005); mo = mo + ds_bytes
+        let d3 = smnc_raw_buf_ptr(((&! SMNC_LD_DS_LEN as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, d3, ds_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d3, ds_bytes), 6364136223846793005); mo = mo + ds_bytes
+    }
+    if dec_n > 0 {
+        let e0 = smnc_raw_buf_ptr(((&! SMNC_LD_DEC_BYTES as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, e0, dec_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e0, dec_bytes), 6364136223846793005); mo = mo + dec_bytes
+        let e1 = smnc_raw_buf_ptr(((&! SMNC_LD_DEC_OFF as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, e1, dec_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e1, dec_bytes), 6364136223846793005); mo = mo + dec_bytes
+        let e2 = smnc_raw_buf_ptr(((&! SMNC_LD_DEC_LEN as *mut i64) as i64))
+        ok = ok && smnc_pread_all_ptr(fd, e2, dec_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e2, dec_bytes), 6364136223846793005); mo = mo + dec_bytes
+    }
+    let s0 = smnc_raw_buf_ptr(((&! SMNC_LD_SLOT_OFF as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, s0, slot_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(s0, slot_bytes), 6364136223846793005); mo = mo + slot_bytes
+    let s1 = smnc_raw_buf_ptr(((&! SMNC_LD_SLOT_LEN as *mut i64) as i64))
+    ok = ok && smnc_pread_all_ptr(fd, s1, slot_bytes, mo); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(s1, slot_bytes), 6364136223846793005)
+
+    if !ok || mh != SMNC_HDR_WORDS[15] {
+        let _c = syscall6(3, fd, 0, 0, 0, 0, 0)
+        return smnc_load_meta_fail()
+    }
+    SMNC_LD_FD = fd
+    SMNC_LD_FN_COUNT = fn_cnt
+    SMNC_LD_CODE_LEN_TOT = c_len
+    SMNC_LD_RO_LEN_TOT = r_len
+    SMNC_LD_REL_TOT = rel_cnt
+    SMNC_LD_DS_N = ds_n
+    SMNC_LD_DEC_N = dec_n
+    SmncLoadMetaResult { ok: true, fd: fd, code_off: code_off, ro_off: ro_off, rel_off: rel_off, tags_off: tags_off, code_qh: SMNC_HDR_WORDS[11], ro_qh: SMNC_HDR_WORDS[12] }
+}
+
+fn smnc_try_fast_warm_load(
+    nc: &! NativeCompiler,
+    module: &IrModule,
+    fd: i64,
+    code_off: i64,
+    ro_off: i64,
+    rel_off: i64,
+    tags_off: i64,
+    want_code_qh: i64,
+    want_ro_qh: i64,
+    empty_stubs_out: &! i64,
+    bss_cnt_out: &! i64
+) -> bool with IO, Mut, Panic, Div {
+    let c_len = SMNC_LD_CODE_LEN_TOT
+    let r_len = SMNC_LD_RO_LEN_TOT
+    let rel_cnt = SMNC_LD_REL_TOT
+    let rel_bytes = rel_cnt * 8
+    let tags_bytes = rel_cnt * 2
+    if c_len > nc_code_capacity_bytes() || r_len > nc_flat_rodata_capacity() || rel_cnt > nc_flat_reloc_capacity() {
+        return false
+    }
+    if tags_bytes > smnc_buf_tags_off() { return false }
+
+    if c_len > 0 && !smnc_pread_all_ptr(fd, SMNC_PTR_CODE, c_len, code_off) { return false }
+    if r_len > 0 && !smnc_pread_all_ptr(fd, SMNC_PTR_RODATA, r_len, ro_off) { return false }
+    if rel_bytes > 0 {
+        if !smnc_pread_all_ptr(fd, SMNC_PTR_REL_OFF, rel_bytes, rel_off) { return false }
+        if !smnc_pread_all_ptr(fd, SMNC_PTR_REL_KIND, rel_bytes, rel_off + rel_bytes) { return false }
+        if !smnc_pread_all_ptr(fd, SMNC_PTR_REL_ISFN, rel_bytes, rel_off + rel_bytes * 2) { return false }
+        if !smnc_pread_all_ptr(fd, SMNC_PTR_REL_TGT, rel_bytes, rel_off + rel_bytes * 3) { return false }
+        if !smnc_pread_all_ptr(fd, SMNC_PTR_ELF, tags_bytes, tags_off) { return false }
+    }
+    let act_code_qh = if c_len > 0 { smnc_hash_words_ptr(SMNC_PTR_CODE, c_len) } else { 0 }
+    if act_code_qh != want_code_qh { return false }
+    let act_ro_qh = if r_len > 0 { smnc_hash_words_ptr(SMNC_PTR_RODATA, r_len) } else { 0 }
+    if act_ro_qh != want_ro_qh { return false }
+    var act_rel_qh: i64 = 1469598103934665603
+    if rel_bytes > 0 {
+        act_rel_qh = wrapping_mul(act_rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_OFF, rel_bytes), 6364136223846793005)
+        act_rel_qh = wrapping_mul(act_rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_KIND, rel_bytes), 6364136223846793005)
+        act_rel_qh = wrapping_mul(act_rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_ISFN, rel_bytes), 6364136223846793005)
+        act_rel_qh = wrapping_mul(act_rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_TGT, rel_bytes), 6364136223846793005)
+    }
+    if act_rel_qh != SMNC_HDR_WORDS[13] { return false }
+    let act_tags_qh = if tags_bytes > 0 { smnc_hash_words_ptr(SMNC_PTR_ELF, tags_bytes) } else { 0 }
+    if act_tags_qh != SMNC_HDR_WORDS[14] { return false }
+
+    (*nc).code.len = c_len
+    (*nc).code_overflow_bytes_attempted = c_len
+    (*nc).flat_rodata_len = r_len
+    (*nc).rodata_overflow_bytes_attempted = r_len
+    (*nc).flat_reloc_count = rel_cnt
+    (*nc).reloc_overflow_count_attempted = rel_cnt
+
+    var s: i64 = 0
+    while s < 22 {
+        smnc_slot_set(nc, s, SMNC_LD_SLOT_OFF[s as usize], SMNC_LD_SLOT_LEN[s as usize])
+        s = s + 1
+    }
+    NC_ALLOC_FAIL_DEC_N = SMNC_LD_DEC_N
+    var dk: i64 = 0
+    while dk < SMNC_LD_DEC_N {
+        NC_ALLOC_FAIL_DEC_BYTES[dk as usize] = SMNC_LD_DEC_BYTES[dk as usize]
+        NC_ALLOC_FAIL_DEC_OFF[dk as usize] = SMNC_LD_DEC_OFF[dk as usize]
+        NC_ALLOC_FAIL_DEC_LEN[dk as usize] = SMNC_LD_DEC_LEN[dk as usize]
+        NC_ALLOC_FAIL_DEC_LAST_OFF = SMNC_LD_DEC_OFF[dk as usize]
+        NC_ALLOC_FAIL_DEC_LAST_LEN = SMNC_LD_DEC_LEN[dk as usize]
+        dk = dk + 1
+    }
+
+    var fi: i64 = 0
+    var es: i64 = 0
+    var bc: i64 = 0
+    while fi < (*module).fn_count {
+        let fb = ir_fn_get(module, fi as usize)
+        if fb.compile_strategy == 99 { bc = bc + 1 }
+        if native_v2_empty_stub_would_fabricate(&fb) {
+            es = es + 1
+            print("NATIVE_REFUSAL kind=empty_stub_ud2 fn=")
+            print_int(fi)
+            print(" name=")
+            print(str_from_bytes(fb.name.buf, fb.name.len))
+            print(" reason=missing_lowered_body\n")
+        }
+        native_compiler_set_fn_offset(nc, fi, SMNC_LD_CODE_OFF[fi as usize])
+        native_compiler_add_symbol_func_ref(nc, fi, &fb)
+        fi = fi + 1
+    }
+    *empty_stubs_out = es
+    *bss_cnt_out = bc
+    true
+}
+
+fn smnc_save_bundle(
+    cache_dir: string,
+    path: string,
+    nc: &NativeCompiler,
+    fn_cnt: i64,
+    fp_lo: i64,
+    fp_hi: i64,
+    gk_lo: i64,
+    gk_hi: i64
+) -> bool with IO, Mut, Panic, Div {
+    let c_len = (*nc).code.len
+    let r_len = (*nc).flat_rodata_len
+    let rel_cnt = (*nc).flat_reloc_count
+    let ds_n = SMNC_CUR_DS_N
+    let dec_n = NC_ALLOC_FAIL_DEC_N
+    if fn_cnt <= 0 || fn_cnt > IR_MAX_FUNCS || ds_n < 0 || ds_n > 2048 || dec_n < 0 || dec_n > 512 || (rel_cnt * 2) >= smnc_buf_tags_off() {
+        return false
+    }
+    var s: i64 = 0
+    while s < 22 {
+        SMNC_CUR_SLOT_OFF[s as usize] = smnc_slot_get_off(nc, s)
+        SMNC_CUR_SLOT_LEN[s as usize] = smnc_slot_get_len(nc, s)
+        s = s + 1
+    }
+
+    let code_off = smnc_hdr_bytes()
+    let code_pad = smnc_align8(c_len) - c_len
+    let ro_off = smnc_align8(code_off + c_len)
+    let ro_pad = smnc_align8(r_len) - r_len
+    let rel_off = smnc_align8(ro_off + r_len)
+    let rel_bytes = rel_cnt * 8
+    let tags_off = rel_off + (rel_bytes * 4)
+    let tags_bytes = rel_cnt * 2
+    let tags_pad = smnc_align8(tags_bytes) - tags_bytes
+    let meta_off = smnc_align8(tags_off + tags_bytes)
+    let fn_bytes = fn_cnt * 8
+    let ds_bytes = ds_n * 8
+    let dec_bytes = dec_n * 8
+    let slot_bytes = 22 * 8
+    let bundle_size = meta_off + (fn_bytes * 13) + (ds_bytes * 4) + (dec_bytes * 3) + (slot_bytes * 2)
+
+    let code_qh = if c_len > 0 { smnc_hash_words_ptr(SMNC_PTR_CODE, c_len) } else { 0 }
+    let ro_qh = if r_len > 0 { smnc_hash_words_ptr(SMNC_PTR_RODATA, r_len) } else { 0 }
+    var rel_qh: i64 = 1469598103934665603
+    if rel_bytes > 0 {
+        rel_qh = wrapping_mul(rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_OFF, rel_bytes), 6364136223846793005)
+        rel_qh = wrapping_mul(rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_KIND, rel_bytes), 6364136223846793005)
+        rel_qh = wrapping_mul(rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_ISFN, rel_bytes), 6364136223846793005)
+        rel_qh = wrapping_mul(rel_qh ^ smnc_hash_words_ptr(SMNC_PTR_REL_TGT, rel_bytes), 6364136223846793005)
+    }
+    let tags_qh = if tags_bytes > 0 { smnc_hash_words_ptr(SMNC_PTR_ELF, tags_bytes) } else { 0 }
+
+    smnc_ensure_dir(cache_dir)
+    SMNC_TMP_SEQ = SMNC_TMP_SEQ + 1
+    let pid = syscall6(39, 0, 0, 0, 0, 0, 0)
+    let tmp_path = path + ".tmp." + smnc_i64_to_str(pid) + "." + smnc_i64_to_str(SMNC_TMP_SEQ)
+    let fd = syscall6(2, tmp_path, 577, 420, 0, 0, 0)
+    if fd < 0 { return false }
+
+    let hdr_ptr = smnc_raw_buf_ptr(((&! SMNC_HDR_WORDS as *mut i64) as i64))
+    var ok = smnc_write_all_ptr(fd, hdr_ptr, smnc_hdr_bytes())
+    if ok && c_len > 0 { ok = smnc_write_all_ptr(fd, SMNC_PTR_CODE, c_len) }
+    if ok && code_pad > 0 { ok = smnc_write_zero_pad(fd, code_pad) }
+    if ok && r_len > 0 { ok = smnc_write_all_ptr(fd, SMNC_PTR_RODATA, r_len) }
+    if ok && ro_pad > 0 { ok = smnc_write_zero_pad(fd, ro_pad) }
+    if ok && rel_bytes > 0 {
+        ok = ok && smnc_write_all_ptr(fd, SMNC_PTR_REL_OFF, rel_bytes)
+        ok = ok && smnc_write_all_ptr(fd, SMNC_PTR_REL_KIND, rel_bytes)
+        ok = ok && smnc_write_all_ptr(fd, SMNC_PTR_REL_ISFN, rel_bytes)
+        ok = ok && smnc_write_all_ptr(fd, SMNC_PTR_REL_TGT, rel_bytes)
+        ok = ok && smnc_write_all_ptr(fd, SMNC_PTR_ELF, tags_bytes)
+    }
+    if ok && tags_pad > 0 { ok = smnc_write_zero_pad(fd, tags_pad) }
+
+    var mh: i64 = 1469598103934665603
+    if ok {
+        let q0 = smnc_raw_buf_ptr(((&! SMNC_CUR_IR_LO as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q0, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q0, fn_bytes), 6364136223846793005)
+        let q1 = smnc_raw_buf_ptr(((&! SMNC_CUR_IR_HI as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q1, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q1, fn_bytes), 6364136223846793005)
+        let q2 = smnc_raw_buf_ptr(((&! SMNC_CUR_CODE_OFF as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q2, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q2, fn_bytes), 6364136223846793005)
+        let q3 = smnc_raw_buf_ptr(((&! SMNC_CUR_CODE_LEN as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q3, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q3, fn_bytes), 6364136223846793005)
+        let q4 = smnc_raw_buf_ptr(((&! SMNC_CUR_CODE_QHASH as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q4, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q4, fn_bytes), 6364136223846793005)
+        let q5 = smnc_raw_buf_ptr(((&! SMNC_CUR_RO_OFF as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q5, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q5, fn_bytes), 6364136223846793005)
+        let q6 = smnc_raw_buf_ptr(((&! SMNC_CUR_RO_LEN as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q6, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q6, fn_bytes), 6364136223846793005)
+        let q7 = smnc_raw_buf_ptr(((&! SMNC_CUR_REL_OFF as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q7, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q7, fn_bytes), 6364136223846793005)
+        let q8 = smnc_raw_buf_ptr(((&! SMNC_CUR_REL_CNT as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q8, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q8, fn_bytes), 6364136223846793005)
+        let q9 = smnc_raw_buf_ptr(((&! SMNC_CUR_PRE_MASK as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q9, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q9, fn_bytes), 6364136223846793005)
+        let q10 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_START as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q10, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q10, fn_bytes), 6364136223846793005)
+        let q11 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_CNT as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q11, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q11, fn_bytes), 6364136223846793005)
+        let q12 = smnc_raw_buf_ptr(((&! SMNC_CUR_FLAGS as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, q12, fn_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(q12, fn_bytes), 6364136223846793005)
+
+        if ds_n > 0 {
+            let d0 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_KIND as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, d0, ds_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d0, ds_bytes), 6364136223846793005)
+            let d1 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_VAL as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, d1, ds_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d1, ds_bytes), 6364136223846793005)
+            let d2 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_RO_OFF as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, d2, ds_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d2, ds_bytes), 6364136223846793005)
+            let d3 = smnc_raw_buf_ptr(((&! SMNC_CUR_DS_LEN as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, d3, ds_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(d3, ds_bytes), 6364136223846793005)
+        }
+        if dec_n > 0 {
+            let e0 = smnc_raw_buf_ptr(((&! NC_ALLOC_FAIL_DEC_BYTES as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, e0, dec_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e0, dec_bytes), 6364136223846793005)
+            let e1 = smnc_raw_buf_ptr(((&! NC_ALLOC_FAIL_DEC_OFF as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, e1, dec_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e1, dec_bytes), 6364136223846793005)
+            let e2 = smnc_raw_buf_ptr(((&! NC_ALLOC_FAIL_DEC_LEN as *mut i64) as i64))
+            ok = ok && smnc_write_all_ptr(fd, e2, dec_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(e2, dec_bytes), 6364136223846793005)
+        }
+        let s0 = smnc_raw_buf_ptr(((&! SMNC_CUR_SLOT_OFF as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, s0, slot_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(s0, slot_bytes), 6364136223846793005)
+        let s1 = smnc_raw_buf_ptr(((&! SMNC_CUR_SLOT_LEN as *mut i64) as i64))
+        ok = ok && smnc_write_all_ptr(fd, s1, slot_bytes); mh = wrapping_mul(mh ^ smnc_hash_words_ptr(s1, slot_bytes), 6364136223846793005)
+    }
+
+    if ok {
+        SMNC_HDR_WORDS[0] = smnc_magic_le() | (smnc_version() << 32)
+        SMNC_HDR_WORDS[1] = fp_lo
+        SMNC_HDR_WORDS[2] = fp_hi
+        SMNC_HDR_WORDS[3] = gk_lo
+        SMNC_HDR_WORDS[4] = gk_hi
+        SMNC_HDR_WORDS[5] = fn_cnt
+        SMNC_HDR_WORDS[6] = c_len
+        SMNC_HDR_WORDS[7] = r_len
+        SMNC_HDR_WORDS[8] = rel_cnt
+        SMNC_HDR_WORDS[9] = ds_n
+        SMNC_HDR_WORDS[10] = dec_n
+        SMNC_HDR_WORDS[11] = code_qh
+        SMNC_HDR_WORDS[12] = ro_qh
+        SMNC_HDR_WORDS[13] = rel_qh
+        SMNC_HDR_WORDS[14] = tags_qh
+        SMNC_HDR_WORDS[15] = mh
+        SMNC_HDR_WORDS[16] = bundle_size
+        SMNC_HDR_WORDS[17] = smnc_hash_words_ptr(hdr_ptr, 136)
+        let _sk = syscall6(8, fd, 0, 0, 0, 0, 0)
+        ok = smnc_write_all_ptr(fd, hdr_ptr, smnc_hdr_bytes())
+    }
+    let _cl = syscall6(3, fd, 0, 0, 0, 0, 0)
+    if !ok {
+        let _u1 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
+        return false
+    }
+    let rn = syscall6(82, tmp_path, path, 0, 0, 0, 0)
+    if rn < 0 {
+        let _u2 = syscall6(87, tmp_path, 0, 0, 0, 0, 0)
+        return false
+    }
+    true
+}
+
+fn native_v2_write_elf_direct_linux(
+    output_path: string,
+    nc: &! NativeCompiler,
+    base_addr: i64,
+    entry_offset: i64,
+    text_offset: i64,
+    code_len: i64,
+    rodata_offset: i64,
+    rodata_len: i64,
+    rodata_vaddr: i64,
+    text_vaddr: i64,
+    data_offset: i64,
+    data_len: i64,
+    data_vaddr: i64,
+    phnum: i64,
+    data_payload: i64,
+    nv2_prof_on: bool
+) -> i32 with IO, Mut, Panic, Div {
+    if data_payload > 8192 || rodata_len <= 0 { return -1 }
+    let t0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+    var zi: i64 = 0
+    while zi < 16384 {
+        NC_BIG_ELF[zi as usize] = 0 as i8
+        zi = zi + 1
+    }
+    native_v2_file_put_u8(0, 127)
+    native_v2_file_put_u8(1, 69)
+    native_v2_file_put_u8(2, 76)
+    native_v2_file_put_u8(3, 70)
+    native_v2_file_put_u8(4, 2)
+    native_v2_file_put_u8(5, 1)
+    native_v2_file_put_u8(6, 1)
+    native_v2_file_put_u16(16, 2)
+    native_v2_file_put_u16(18, 62)
+    native_v2_file_put_u32(20, 1)
+    native_v2_file_put_u64(24, base_addr + text_offset + entry_offset)
+    native_v2_file_put_u64(32, 64)
+    native_v2_file_put_u64(40, 0)
+    native_v2_file_put_u32(48, 0)
+    native_v2_file_put_u16(52, 64)
+    native_v2_file_put_u16(54, 56)
+    native_v2_file_put_u16(56, phnum)
+    native_v2_file_put_u16(58, 64)
+    native_v2_file_put_u16(60, 0)
+    native_v2_file_put_u16(62, 0)
+
+    var phoff: i64 = 64
+    native_v2_file_emit_phdr(phoff, 1, 5, text_offset, text_vaddr, code_len, code_len, 4096)
+    phoff = phoff + 56
+    if rodata_len > 0 {
+        native_v2_file_emit_phdr(phoff, 1, 4, rodata_offset, rodata_vaddr, rodata_len, rodata_len, 4096)
+        phoff = phoff + 56
+    }
+    if data_payload > 0 {
+        native_v2_file_emit_phdr(phoff, 1, 6, data_offset, data_vaddr, data_payload, data_payload, 4096)
+        phoff = phoff + 56
+    }
+    if (*nc).bss_total_size > 0 {
+        native_v2_file_emit_phdr(phoff, 1, 6, 0, BSS_BASE_LINUX, 0, (*nc).bss_total_size, 4096)
+        phoff = phoff + 56
+    }
+    native_v2_file_emit_phdr(phoff, 0x6474e551, 6, 0, 0, 0, 0, 16)
+
+    if NC_BIG_ELF[0 as usize] != (0x7f as i8) { return 14 }
+    if NC_BIG_ELF[1 as usize] != (0x45 as i8) { return 15 }
+    if NC_BIG_ELF[2 as usize] != (0x4c as i8) { return 16 }
+    if NC_BIG_ELF[3 as usize] != (0x46 as i8) { return 17 }
+
+    let fd = syscall6(2, output_path, 577, 493, 0, 0, 0)
+    if fd < 0 { return 18 }
+
+    smnc_init_bss_ptrs()
+    let t1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+    var ok = smnc_write_all_ptr(fd, SMNC_PTR_ELF, text_offset)
+    if ok && code_len > 0 {
+        ok = smnc_write_all_ptr(fd, SMNC_PTR_CODE, code_len)
+    }
+    let pad1 = rodata_offset - (text_offset + code_len)
+    if ok && pad1 > 0 {
+        ok = smnc_write_all_ptr(fd, SMNC_PTR_ELF + 4096, pad1)
+    }
+    if ok && rodata_len > 0 {
+        ok = smnc_write_all_ptr(fd, SMNC_PTR_RODATA, rodata_len)
+    }
+    if ok && data_payload > 0 {
+        let pad2 = data_offset - (rodata_offset + rodata_len)
+        if pad2 > 0 {
+            ok = smnc_write_all_ptr(fd, SMNC_PTR_ELF + 4096, pad2)
+        }
+        if ok {
+            var di: i64 = 0
+            if (*nc).flat_data_len > 0 {
+                while di < data_len {
+                    NC_BIG_ELF[(8192 + di) as usize] = NC_BIG_DATA[di as usize]
+                    di = di + 1
+                }
+            } else {
+                while di < data_len {
+                    var db: i8 = 0 as i8
+                    if di < (*nc).data.len {
+                        db = (*nc).data.bytes[di as usize]
+                    }
+                    NC_BIG_ELF[(8192 + di) as usize] = db
+                    di = di + 1
+                }
+            }
+            ok = smnc_write_all_ptr(fd, SMNC_PTR_ELF + 8192, data_payload)
+        }
+    }
+    let _cl = syscall6(3, fd, 0, 0, 0, 0, 0)
+    let t2 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+    if nv2_prof_on {
+        nv2_prof_print_ms("elf_zero", t1 - t0)
+        nv2_prof_print_ms("elf_build", 0)
+        nv2_prof_print_ms("elf_write", t2 - t1)
+        print("nv2_profile: direct_elf=1 code_len=")
+        print_int(code_len)
+        print(" rodata_len=")
+        print_int(rodata_len)
+        print(" data_len=")
+        print_int(data_payload)
+        print(" flat_relocs=")
+        print_int((*nc).flat_reloc_count)
+        print(" extern_relocs=")
+        print_int((*nc).extern_relocs.count)
+        print("\n")
+    }
+    if !ok { return 18 }
+    0
 }
 
 fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler, entry_offset: i64, base_addr: i64) -> i32 with IO, Mut, Panic, Div {
@@ -21009,14 +23635,23 @@ fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler,
     }
     if file_len <= 64 || file_len > nc_elf_capacity_bytes() { return 13 }
 
+    let nv2_prof_on = str_eq(read_env("SOUNIO_NV2_PROFILE"), "1")
+    if (*nc).target_os_id != 3 && !needs_dyn && (*nc).flat_rodata_len > 0 && data_payload <= 8192 {
+        let direct_rc = native_v2_write_elf_direct_linux(output_path, nc, base_addr, entry_offset, text_offset, code_len, rodata_offset, rodata_len, rodata_vaddr, text_vaddr, data_offset, data_len, data_vaddr, phnum, data_payload, nv2_prof_on)
+        if direct_rc == 0 { return 0 }
+        if direct_rc != -1 { return direct_rc }
+    }
+    let t_elf_z0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     var zi: i64 = 0
     while zi < file_len {
         NC_BIG_ELF[zi as usize] = 0 as i8
         zi = zi + 1
     }
+    let t_elf_z1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
 
     NC_DYNSTR_OVERFLOW = 0
     native_v2_build_elf_image_into(nc, base_addr, entry_offset, text_offset, code_len, rodata_offset, rodata_len, rodata_vaddr, text_vaddr, data_offset, data_len, data_vaddr, phnum, needs_dyn, interp_off, interp_len, dynstr_rel, dynstr_len, dynsym_rel, dynsym_entsize, dynsym_count, hash_rel, rela_rel, rela_entsize, rela_count, got_rel, got_size, dynamic_rel, dynamic_entsize, dynamic_count, data_payload)
+    let t_elf_b1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     if NC_DYNSTR_OVERFLOW != 0 {
         print("Error: native dynlink: .dynstr writes exceed the ")
         print_int(dynstr_len)
@@ -21028,7 +23663,27 @@ fn native_v2_write_min_elf64_to_file(output_path: string, nc: &! NativeCompiler,
     if NC_BIG_ELF[1 as usize] != (0x45 as i8) { return 15 }
     if NC_BIG_ELF[2 as usize] != (0x4c as i8) { return 16 }
     if NC_BIG_ELF[3 as usize] != (0x46 as i8) { return 17 }
-    if write_file(output_path, NC_BIG_ELF, file_len) < 0 { return 18 }
+    let wr_rc = write_file(output_path, NC_BIG_ELF, file_len)
+    let t_elf_w1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+    if nv2_prof_on {
+        nv2_prof_print_ms("elf_zero", t_elf_z1 - t_elf_z0)
+        nv2_prof_print_ms("elf_build", t_elf_b1 - t_elf_z1)
+        nv2_prof_print_ms("elf_write", t_elf_w1 - t_elf_b1)
+        print("nv2_profile: code_len=")
+        print_int(code_len)
+        print(" rodata_len=")
+        print_int(rodata_len)
+        print(" data_len=")
+        print_int(data_payload)
+        print(" file_len=")
+        print_int(file_len)
+        print(" flat_relocs=")
+        print_int((*nc).flat_reloc_count)
+        print(" extern_relocs=")
+        print_int((*nc).extern_relocs.count)
+        print("\n")
+    }
+    if wr_rc < 0 { return 18 }
     0
 }
 
@@ -21458,13 +24113,166 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
     nc_configure_handles_from_env()
     native_v2_trace_module_ir_ref(module)
 
+    let nv2_prof_on = str_eq(read_env("SOUNIO_NV2_PROFILE"), "1")
+    let t_p0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     var nc = compiler_new()
+    let t_p_new = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     x86_compile_module_streaming_begin_into(&! nc, module)
+    let t_p_begin = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     var fi: i64 = 0
     var compile_ok = true
     var bss_count: i64 = 0
     var empty_stub_refusal_count: i64 = 0
+    var ns_fn_get: i64 = 0
+    var ns_fn_compile: i64 = 0
+    var ns_arena_reset: i64 = 0
     let arena_trace_enabled = str_len(read_env("SOUNIO_NV2_ARENA_TRACE")) > 0
+
+    smnc_init_bss_ptrs()
+    SMNC_CUR_DS_N = 0
+    SMNC_LD_FD = -1
+    SMNC_PARTIAL_CORRUPT = 0
+    SMNC_RUN_ACTIVE = 0
+    SMNC_RUN_LEN = 0
+
+    var smnc_dir = read_env("SOUNIO_NATIVE_CODE_CACHE_DIR")
+    if str_len(smnc_dir) == 0 {
+        smnc_dir = read_env("SOUNIO_MODULE_IR_CACHE_DIR")
+    }
+    let smnc_disable = read_env("SOUNIO_NATIVE_CODE_CACHE")
+    let smnc_trace = str_eq(read_env("SOUNIO_NATIVE_CODE_CACHE_TRACE"), "1") || str_eq(read_env("SOUNIO_MODULE_IR_CACHE_TRACE"), "1")
+    var smnc_on = str_len(smnc_dir) > 0 && !str_eq(smnc_disable, "0") && (*module).fn_count > 0 && (*module).fn_count <= IR_MAX_FUNCS
+    var smnc_fp_lo: i64 = 0
+    var smnc_fp_hi: i64 = 0
+    var smnc_gk_lo: i64 = 0
+    var smnc_gk_hi: i64 = 0
+    var smnc_path = ""
+    var smnc_mode: i64 = 0
+    var smnc_hits: i64 = 0
+    var smnc_misses: i64 = 0
+    var smnc_writes: i64 = 0
+    var smnc_ld_code_off: i64 = 0
+    var smnc_ld_ro_off: i64 = 0
+    var smnc_ld_rel_off: i64 = 0
+    var smnc_ld_tags_off: i64 = 0
+    var smnc_ld_code_qh: i64 = 0
+    var smnc_ld_ro_qh: i64 = 0
+
+    if smnc_on {
+        let fpr = smnc_compute_self_fp()
+        if !fpr.ok {
+            smnc_on = false
+        } else {
+            smnc_fp_lo = fpr.lo
+            smnc_fp_hi = fpr.hi
+            nc_refresh_bounds_check()
+            nc_refresh_rgn_sabotage()
+            nc_refresh_wide_mul_sabotage()
+            nc_refresh_ieee_f64_sabotage()
+            let gkr = smnc_compute_global_key(&nc, target_spec)
+            smnc_gk_lo = gkr.0
+            smnc_gk_hi = gkr.1
+            let pkr = smnc_compute_program_key(smnc_fp_lo, smnc_fp_hi, target_spec.arch_id, target_spec.os_id, module)
+            smnc_path = smnc_entry_path(smnc_dir, pkr.0, pkr.1)
+
+            var hfi: i64 = 0
+            while hfi < (*module).fn_count {
+                let hfb = ir_fn_get(&(*module), hfi as usize)
+                let hr = smnc_hash_fn_ir(&hfb)
+                SMNC_CUR_IR_LO[hfi as usize] = hr.0
+                SMNC_CUR_IR_HI[hfi as usize] = hr.1
+                SMNC_CUR_FLAGS[hfi as usize] = 0
+                hfi = hfi + 1
+            }
+
+            let lmeta = smnc_try_open_and_load_meta(smnc_path, smnc_fp_lo, smnc_fp_hi, smnc_gk_lo, smnc_gk_hi)
+            if lmeta.ok {
+                smnc_ld_code_off = lmeta.code_off
+                smnc_ld_ro_off = lmeta.ro_off
+                smnc_ld_rel_off = lmeta.rel_off
+                smnc_ld_tags_off = lmeta.tags_off
+                smnc_ld_code_qh = lmeta.code_qh
+                smnc_ld_ro_qh = lmeta.ro_qh
+
+                var all_match = (*module).fn_count == SMNC_LD_FN_COUNT
+                if all_match {
+                    var mi: i64 = 0
+                    while mi < (*module).fn_count {
+                        if SMNC_CUR_IR_LO[mi as usize] != SMNC_LD_IR_LO[mi as usize]
+                            || SMNC_CUR_IR_HI[mi as usize] != SMNC_LD_IR_HI[mi as usize]
+                            || (SMNC_LD_FLAGS[mi as usize] & 1) == 0 {
+                            all_match = false
+                            break
+                        }
+                        mi = mi + 1
+                    }
+                }
+                if all_match {
+                    if smnc_try_fast_warm_load(&! nc, module, SMNC_LD_FD, smnc_ld_code_off, smnc_ld_ro_off, smnc_ld_rel_off, smnc_ld_tags_off, smnc_ld_code_qh, smnc_ld_ro_qh, &! empty_stub_refusal_count, &! bss_count) {
+                        smnc_mode = 1
+                        smnc_hits = (*module).fn_count
+                    } else {
+                        let _cl1 = syscall6(3, SMNC_LD_FD, 0, 0, 0, 0, 0)
+                        SMNC_LD_FD = -1
+                        nc = compiler_new()
+                        x86_compile_module_streaming_begin_into(&! nc, module)
+                    }
+                }
+                if smnc_mode == 0 && SMNC_LD_FD >= 0 {
+                    let lrel_bytes = SMNC_LD_REL_TOT * 8
+                    let ltags_bytes = SMNC_LD_REL_TOT * 2
+                    let lro_bytes = SMNC_LD_RO_LEN_TOT
+                    let need_end = smnc_buf_rel_base() + (lrel_bytes * 4)
+                    if smnc_buf_tags_off() + ltags_bytes <= smnc_buf_ro_off()
+                        && smnc_buf_ro_off() + lro_bytes <= smnc_buf_rel_base()
+                        && need_end <= nc_elf_capacity_bytes() {
+                        var pok = true
+                        if ltags_bytes > 0 {
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_tags_off(), ltags_bytes, smnc_ld_tags_off)
+                        }
+                        if lro_bytes > 0 {
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_ro_off(), lro_bytes, smnc_ld_ro_off)
+                        }
+                        if lrel_bytes > 0 {
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_rel_base(), lrel_bytes, smnc_ld_rel_off)
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes, lrel_bytes, smnc_ld_rel_off + lrel_bytes)
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes * 2, lrel_bytes, smnc_ld_rel_off + lrel_bytes * 2)
+                            pok = pok && smnc_pread_all_ptr(SMNC_LD_FD, SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes * 3, lrel_bytes, smnc_ld_rel_off + lrel_bytes * 3)
+                        }
+                        if pok {
+                            let pq_tags = if ltags_bytes > 0 { smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_tags_off(), ltags_bytes) } else { 0 }
+                            let pq_ro = if lro_bytes > 0 { smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_ro_off(), lro_bytes) } else { 0 }
+                            var pq_rel: i64 = 1469598103934665603
+                            if lrel_bytes > 0 {
+                                pq_rel = wrapping_mul(pq_rel ^ smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_rel_base(), lrel_bytes), 6364136223846793005)
+                                pq_rel = wrapping_mul(pq_rel ^ smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes, lrel_bytes), 6364136223846793005)
+                                pq_rel = wrapping_mul(pq_rel ^ smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes * 2, lrel_bytes), 6364136223846793005)
+                                pq_rel = wrapping_mul(pq_rel ^ smnc_hash_words_ptr(SMNC_PTR_ELF + smnc_buf_rel_base() + lrel_bytes * 3, lrel_bytes), 6364136223846793005)
+                            }
+                            if pq_tags == SMNC_HDR_WORDS[14] && pq_ro == smnc_ld_ro_qh && pq_rel == SMNC_HDR_WORDS[13] {
+                                smnc_map_build(SMNC_LD_FN_COUNT)
+                                smnc_mode = 2
+                            }
+                        }
+                    }
+                    if smnc_mode == 0 && SMNC_LD_FD >= 0 {
+                        let _cl2 = syscall6(3, SMNC_LD_FD, 0, 0, 0, 0, 0)
+                        SMNC_LD_FD = -1
+                    }
+                }
+            }
+        }
+    }
+
+    let ld_rel_bytes_p = SMNC_LD_REL_TOT * 8
+    let ld_rel_off_ptr = SMNC_PTR_ELF + smnc_buf_rel_base()
+    let ld_rel_kind_ptr = ld_rel_off_ptr + ld_rel_bytes_p
+    let ld_rel_isfn_ptr = ld_rel_kind_ptr + ld_rel_bytes_p
+    let ld_rel_tgt_ptr = ld_rel_isfn_ptr + ld_rel_bytes_p
+
+    if smnc_mode == 1 {
+        fi = (*module).fn_count
+    }
     while fi < (*module).fn_count {
         // Per-function Box-arena window: everything compile_ir_function_v2_
         // from_ir_into Box-allocates (machine-IR scratch, reg lists, …) is
@@ -21500,7 +24308,9 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
             print_int(__pool_refill_bytes())
             print("\n")
         }
+        let t_f0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
         let fn_body = ir_fn_get(&(*module), fi as usize)
+        let t_f1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
         if fn_body.compile_strategy == 99 {
             bss_count = bss_count + 1
         }
@@ -21512,19 +24322,115 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
             print(str_from_bytes(fn_body.name.buf, fn_body.name.len))
             print(" reason=missing_lowered_body\n")
         }
-        if !compile_ir_function_v2_from_ir_into(&! nc, &fn_body, fi) {
-            if native_v2_ir_trace_enabled() {
-                print("NV2_IR unsupported fn=")
-                print_int(fi)
-                print(" name=")
-                print(str_from_bytes(fn_body.name.buf, fn_body.name.len))
-                print("\n")
+        var fn_replayed = false
+        if smnc_mode == 2 {
+            let match_idx = smnc_map_find_match(&nc, SMNC_CUR_IR_LO[fi as usize], SMNC_CUR_IR_HI[fi as usize], smnc_buf_tags_off())
+            if match_idx >= 0 {
+                if smnc_partial_replay_fn(&! nc, &fn_body, fi, match_idx, smnc_ld_code_off, smnc_buf_ro_off(), ld_rel_off_ptr, ld_rel_kind_ptr, ld_rel_isfn_ptr, ld_rel_tgt_ptr, smnc_buf_tags_off()) {
+                    fn_replayed = true
+                    smnc_hits = smnc_hits + 1
+                }
             }
-            compile_ok = false
         }
+        if !fn_replayed {
+            if smnc_mode == 2 {
+                smnc_run_flush(smnc_ld_code_off)
+                if SMNC_PARTIAL_CORRUPT != 0 {
+                    __arena_reset(cg_arena_mark)
+                    break
+                }
+            }
+            let pre_code_len = nc.code.len
+            let pre_rodata_len = nc.flat_rodata_len
+            let pre_flat_relocs = nc.flat_reloc_count
+            let pre_inline_relocs = nc.relocs.count
+            let pre_extern_relocs = nc.extern_relocs.count
+            let pre_flat_data_len = nc.flat_data_len
+            let pre_inline_data_len = nc.data.len
+            let pre_stack_maps = nc.stack_map_record_count
+            let pre_dec_n = NC_ALLOC_FAIL_DEC_N
+            let pre_slot_mask = if smnc_on { smnc_cur_slot_mask(&nc) } else { 0 }
+            let fn_ok = compile_ir_function_v2_from_ir_into(&! nc, &fn_body, fi)
+            if !fn_ok {
+                if native_v2_ir_trace_enabled() {
+                    print("NV2_IR unsupported fn=")
+                    print_int(fi)
+                    print(" name=")
+                    print(str_from_bytes(fn_body.name.buf, fn_body.name.len))
+                    print("\n")
+                }
+                compile_ok = false
+            }
+            if smnc_on {
+                smnc_misses = smnc_misses + 1
+                let rec_ok = smnc_record_compiled_fn(&nc, &fn_body, fi, fn_ok, pre_code_len, pre_rodata_len, pre_flat_relocs, pre_inline_relocs, pre_extern_relocs, pre_flat_data_len, pre_inline_data_len, pre_stack_maps, pre_dec_n, pre_slot_mask)
+                if rec_ok { smnc_writes = smnc_writes + 1 }
+            }
+        }
+        let t_f2 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
         __arena_reset(cg_arena_mark)
+        let t_f3 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+        if nv2_prof_on {
+            ns_fn_get = ns_fn_get + (t_f1 - t_f0)
+            ns_fn_compile = ns_fn_compile + (t_f2 - t_f1)
+            ns_arena_reset = ns_arena_reset + (t_f3 - t_f2)
+        }
         fi = fi + 1
     }
+    if smnc_mode == 2 {
+        smnc_run_flush(smnc_ld_code_off)
+    }
+    if SMNC_LD_FD >= 0 {
+        let _cl_ld = syscall6(3, SMNC_LD_FD, 0, 0, 0, 0, 0)
+        SMNC_LD_FD = -1
+    }
+    if SMNC_PARTIAL_CORRUPT != 0 {
+        nc = compiler_new()
+        x86_compile_module_streaming_begin_into(&! nc, module)
+        SMNC_CUR_DS_N = 0
+        SMNC_PARTIAL_CORRUPT = 0
+        smnc_mode = 0
+        smnc_on = false
+        smnc_hits = 0
+        smnc_misses = (*module).fn_count
+        smnc_writes = 0
+        bss_count = 0
+        empty_stub_refusal_count = 0
+        compile_ok = true
+        fi = 0
+        while fi < (*module).fn_count {
+            let cg_arena_mark2 = __arena_mark()
+            let fb2 = ir_fn_get(&(*module), fi as usize)
+            if fb2.compile_strategy == 99 { bss_count = bss_count + 1 }
+            if native_v2_empty_stub_would_fabricate(&fb2) {
+                empty_stub_refusal_count = empty_stub_refusal_count + 1
+            }
+            if !compile_ir_function_v2_from_ir_into(&! nc, &fb2, fi) {
+                compile_ok = false
+            }
+            __arena_reset(cg_arena_mark2)
+            fi = fi + 1
+        }
+    }
+    if smnc_on && smnc_mode != 1 && compile_ok && empty_stub_refusal_count == 0
+        && !nc.code_overflow && !nc.reloc_overflow && !nc.label_overflow
+        && ELF_STRTAB_OVERFLOW == 0 && !nc.data_overflow
+        && nc.rodata_overflow_bytes_attempted <= nc_flat_rodata_capacity()
+        && nc.extern_relocs.count == 0 {
+        let _saved = smnc_save_bundle(smnc_dir, smnc_path, &nc, (*module).fn_count, smnc_fp_lo, smnc_fp_hi, smnc_gk_lo, smnc_gk_hi)
+    }
+    if smnc_trace {
+        print("native_code_cache: mode=")
+        print_int(smnc_mode)
+        print(" hits=")
+        print_int(smnc_hits)
+        print(" misses=")
+        print_int(smnc_misses)
+        print(" writes=")
+        print_int(smnc_writes)
+        print("\n")
+    }
+    let t_p_loop = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     if empty_stub_refusal_count > 0 {
         print("NATIVE_REFUSAL_SUMMARY empty_stub_ud2=")
         print_int(empty_stub_refusal_count)
@@ -21558,6 +24464,7 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
     // Publish descriptor and GC-state storage for the actual frontend route.
     // Core-IR deliberately contributes zero stack-map records until it emits
     // root locations precise enough to authorize collection and retry.
+    let t_p_rt0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     native_v2_emit_runtime_metadata_into(&! nc)
     var final_data = nc.data
     if final_data.len < runtime_context_global_slot_size() {
@@ -21574,11 +24481,14 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
         print("error[E221]: no main -- refusing to write an executable with no entry point\n")
         return 24
     }
+    let t_p_tr0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     emit_entry_trampoline_with_global_inits_into(&! nc, module, main_idx)
     let patched_rodata_file_offset = align_page(text_file_offset + nc.code.len)
     let patched_eff_rodata_len = if nc.flat_rodata_len > 0 { nc.flat_rodata_len } else { nc.rodata.len }
     let patched_data_file_offset = align_page(patched_rodata_file_offset + patched_eff_rodata_len)
+    let t_p_rel0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     apply_relocations_into(&! nc, patched_rodata_file_offset, patched_data_file_offset)
+    let t_p_rel1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     let entry = trampoline_offset(&nc)
     nc.bss_total_size = (*module).bss_total_size
     if nc.bss_total_size < 8 { nc.bss_total_size = 8 }
@@ -21650,7 +24560,22 @@ pub fn compile_native_v2_preview_to_file(module: &IrModule, target_spec: NativeT
         print(" (raise nc_flat_rodata_capacity)\n")
         return 23
     }
+    let t_p_elf0 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
     let elf_rc = native_v2_write_min_elf64_to_file(output_path, &! nc, entry, nc_elf_base_addr())
+    let t_p_elf1 = if nv2_prof_on { nv2_prof_now_ns() } else { 0 }
+    if nv2_prof_on {
+        nv2_prof_print_ms("compiler_new", t_p_new - t_p0)
+        nv2_prof_print_ms("streaming_begin", t_p_begin - t_p_new)
+        nv2_prof_print_ms("fn_loop_total", t_p_loop - t_p_begin)
+        nv2_prof_print_ms("fn_get", ns_fn_get)
+        nv2_prof_print_ms("fn_compile", ns_fn_compile)
+        nv2_prof_print_ms("arena_reset", ns_arena_reset)
+        nv2_prof_print_ms("rt_metadata", t_p_tr0 - t_p_rt0)
+        nv2_prof_print_ms("trampoline", t_p_rel0 - t_p_tr0)
+        nv2_prof_print_ms("apply_relocs", t_p_rel1 - t_p_rel0)
+        nv2_prof_print_ms("write_min_elf", t_p_elf1 - t_p_elf0)
+        nv2_prof_print_ms("nv2_total", t_p_elf1 - t_p0)
+    }
     if elf_rc == 0 {
         let map_path = read_env("SOUNIO_NV2_SYMBOL_MAP")
         if str_len(map_path) > 0 {
@@ -21718,6 +24643,364 @@ fn native_v2_write_symbol_map(path: string, module: &IrModule, fn_count: i64) ->
 // finalizer. Only the result narrowing is local (this file's 128 KiB
 // NativeCompileResult contract, with a loud refusal past it instead of a
 // silent truncate). Unsupported opcodes surface as named backend errors.
+fn a64l_elf_put_cstr(pos: i64, s: string) -> i64 with Mut, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n && (pos + i) < nc_elf_capacity_bytes() {
+        NC_BIG_ELF[(pos + i) as usize] = str_char_at(s, i) as i8
+        i = i + 1
+    }
+    if (pos + n) < nc_elf_capacity_bytes() {
+        NC_BIG_ELF[(pos + n) as usize] = 0 as i8
+    }
+    pos + n + 1
+}
+
+fn a64l_elf_emit_shdr(pos: i64, sh_name: i64, sh_type: i64, sh_flags: i64, sh_addr: i64, sh_offset: i64, sh_size: i64, sh_link: i64, sh_info: i64, sh_align: i64, sh_entsize: i64) with Mut, Panic, Div {
+    native_v2_file_put_u32(pos, sh_name)
+    native_v2_file_put_u32(pos + 4, sh_type)
+    native_v2_file_put_u64(pos + 8, sh_flags)
+    native_v2_file_put_u64(pos + 16, sh_addr)
+    native_v2_file_put_u64(pos + 24, sh_offset)
+    native_v2_file_put_u64(pos + 32, sh_size)
+    native_v2_file_put_u32(pos + 40, sh_link)
+    native_v2_file_put_u32(pos + 44, sh_info)
+    native_v2_file_put_u64(pos + 48, sh_align)
+    native_v2_file_put_u64(pos + 56, sh_entsize)
+}
+
+fn a64l_align8(v: i64) -> i64 with Div {
+    ((v + 7) / 8) * 8
+}
+
+fn a64_linux_write_custom_elf_into_nc_big_elf(c: A64PreviewCompiler, bss_total_size: i64) -> (string, i64) with Mut, Panic, Div {
+    var out_c = c
+    let needs_dyn = A64L_EXTERN_RELOC_COUNT > 0
+    let base_addr = nc_a64_preview_elf_base_addr()
+    let text_offset: i64 = 4096
+    let text_vaddr = base_addr + text_offset
+    let code_len = out_c.code.len
+    let rodata_len = A64L_RODATA_LEN
+    let rodata_offset = if rodata_len > 0 { align_page(text_offset + code_len) } else { 0 }
+    let rodata_vaddr = if rodata_len > 0 { base_addr + rodata_offset } else { 0 }
+
+    var dynstr_rel: i64 = 0
+    var dynstr_len: i64 = 0
+    var libdl_off: i64 = 0
+    var libc_off: i64 = 0
+    var sym_dynstr_offs: [i64; 64] = [0; 64]
+    var dynsym_rel: i64 = 0
+    var dynsym_count: i64 = 0
+    var hash_rel: i64 = 0
+    var hash_size: i64 = 0
+    var rela_rel: i64 = 0
+    var rela_count: i64 = 0
+    var got_rel: i64 = 0
+    var got_size: i64 = 0
+    var dynamic_rel: i64 = 0
+    var dynamic_size: i64 = 0
+    var data_payload: i64 = 0
+    var data_offset: i64 = 0
+    var data_vaddr: i64 = 0
+
+    if needs_dyn {
+        dynstr_rel = 0
+        var str_cur: i64 = 1
+        libdl_off = str_cur
+        str_cur = str_cur + 11
+        libc_off = str_cur
+        str_cur = str_cur + 10
+        var si: i64 = 0
+        while si < A64L_DYN_SYM_COUNT {
+            sym_dynstr_offs[si as usize] = str_cur
+            str_cur = str_cur + A64L_DYN_SYM_LENS[si as usize] + 1
+            si = si + 1
+        }
+        dynstr_len = str_cur
+        dynsym_rel = a64l_align8(dynstr_rel + dynstr_len)
+        dynsym_count = 1 + A64L_DYN_SYM_COUNT
+        hash_rel = a64l_align8(dynsym_rel + dynsym_count * 24)
+        hash_size = (3 + dynsym_count) * 4
+        rela_rel = a64l_align8(hash_rel + hash_size)
+        rela_count = A64L_DYN_SYM_COUNT
+        got_rel = a64l_align8(rela_rel + rela_count * 24)
+        got_size = A64L_DYN_SYM_COUNT * 8
+        dynamic_rel = a64l_align8(got_rel + got_size)
+        dynamic_size = 11 * 16
+        data_payload = dynamic_rel + dynamic_size
+        let after_ro = if rodata_len > 0 { rodata_offset + rodata_len } else { text_offset + code_len }
+        data_offset = align_page(after_ro)
+        data_vaddr = base_addr + data_offset
+    }
+
+    let bss_aligned = if bss_total_size > 0 { align_page(bss_total_size) } else { 0 }
+    if needs_dyn && (data_vaddr + data_payload) >= BSS_BASE_LINUX {
+        return ("native_v2_aarch64_elf_overlaps_bss", 0)
+    }
+
+    var di: i64 = 0
+    while di < out_c.data_patch_count {
+        let at = A64L_DATA_PATCH_OFFSETS[di as usize]
+        let target_vaddr = rodata_vaddr + A64L_DATA_PATCH_RODATA[di as usize]
+        out_c.code = a64_preview_patch_adrp_add(out_c.code, at, text_vaddr + at, target_vaddr, A64_X9)
+        di = di + 1
+    }
+    var fni: i64 = 0
+    while fni < out_c.fnref_patch_count {
+        let at = A64L_FNREF_PATCH_OFFSETS[fni as usize]
+        let tfn = A64L_FNREF_PATCH_TARGETS[fni as usize]
+        if tfn >= 0 && tfn < out_c.fn_count && A64L_FN_OFFSETS[tfn as usize] >= 0 {
+            let target_vaddr = text_vaddr + A64L_FN_OFFSETS[tfn as usize]
+            out_c.code = a64_preview_patch_adrp_add(out_c.code, at, text_vaddr + at, target_vaddr, A64_X9)
+        }
+        fni = fni + 1
+    }
+    if needs_dyn {
+        var ri: i64 = 0
+        while ri < A64L_EXTERN_RELOC_COUNT {
+            let at = A64L_EXTERN_RELOC_OFFS[ri as usize]
+            let sym_id = A64L_EXTERN_RELOC_SYMS[ri as usize]
+            let got_slot_vaddr = data_vaddr + got_rel + sym_id * 8
+            out_c.code = a64_preview_patch_adrp_ldr(out_c.code, at, text_vaddr + at, got_slot_vaddr, A64_X16)
+            ri = ri + 1
+        }
+    }
+
+    var phnum: i64 = 3
+    if rodata_len > 0 { phnum = phnum + 1 }
+    if needs_dyn { phnum = phnum + 4 }
+    if bss_aligned > 0 { phnum = phnum + 1 }
+
+    let interp_off: i64 = 64 + phnum * 56
+    let interp_len: i64 = 27
+    let page0_end = if needs_dyn { interp_off + interp_len } else { 64 + phnum * 56 }
+    if page0_end > 4096 {
+        return ("native_v2_aarch64_phdr_overflow", 0)
+    }
+
+    let data_end = if needs_dyn {
+        data_offset + data_payload
+    } else if rodata_len > 0 {
+        rodata_offset + rodata_len
+    } else {
+        text_offset + code_len
+    }
+
+    var shnum: i64 = 3
+    if rodata_len > 0 { shnum = shnum + 1 }
+    if needs_dyn { shnum = shnum + 7 }
+    if bss_aligned > 0 { shnum = shnum + 1 }
+
+    let shstrtab_off = data_end
+    let max_file_len = shstrtab_off + 256 + shnum * 64
+    if max_file_len > nc_elf_capacity_bytes() {
+        return ("native_v2_aarch64_elf_too_large", 0)
+    }
+    var zi: i64 = 0
+    while zi < max_file_len {
+        NC_BIG_ELF[zi as usize] = 0 as i8
+        zi = zi + 1
+    }
+
+    var shstr_cur = shstrtab_off + 1
+    let shn_text = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".text")
+    let shn_rodata = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".rodata")
+    let shn_interp = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".interp")
+    let shn_dynstr = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".dynstr")
+    let shn_dynsym = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".dynsym")
+    let shn_hash = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".hash")
+    let shn_rela = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".rela.dyn")
+    let shn_got = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".got")
+    let shn_dynamic = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".dynamic")
+    let shn_bss = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".bss")
+    let shn_shstrtab = shstr_cur - shstrtab_off
+    shstr_cur = a64l_elf_put_cstr(shstr_cur, ".shstrtab")
+    let shstrtab_len = shstr_cur - shstrtab_off
+    let shoff = a64l_align8(shstr_cur)
+    let file_len = shoff + shnum * 64
+    let shstrndx = shnum - 1
+
+    native_v2_file_put_u8(0, 0x7f)
+    native_v2_file_put_u8(1, 0x45)
+    native_v2_file_put_u8(2, 0x4c)
+    native_v2_file_put_u8(3, 0x46)
+    native_v2_file_put_u8(4, 2)
+    native_v2_file_put_u8(5, 1)
+    native_v2_file_put_u8(6, 1)
+    native_v2_file_put_u16(16, 2)
+    native_v2_file_put_u16(18, elf_machine_aarch64())
+    native_v2_file_put_u32(20, 1)
+    native_v2_file_put_u64(24, text_vaddr + out_c.entry_offset)
+    native_v2_file_put_u64(32, 64)
+    native_v2_file_put_u64(40, shoff)
+    native_v2_file_put_u32(48, 0)
+    native_v2_file_put_u16(52, 64)
+    native_v2_file_put_u16(54, 56)
+    native_v2_file_put_u16(56, phnum)
+    native_v2_file_put_u16(58, 64)
+    native_v2_file_put_u16(60, shnum)
+    native_v2_file_put_u16(62, shstrndx)
+
+    var phoff: i64 = 64
+    if needs_dyn {
+        native_v2_file_emit_phdr(phoff, 6, 4, 64, base_addr + 64, phnum * 56, phnum * 56, 8)
+        phoff = phoff + 56
+        native_v2_file_emit_phdr(phoff, 3, 4, interp_off, base_addr + interp_off, interp_len, interp_len, 1)
+        phoff = phoff + 56
+    }
+    native_v2_file_emit_phdr(phoff, 1, 4, 0, base_addr, page0_end, page0_end, 4096)
+    phoff = phoff + 56
+    native_v2_file_emit_phdr(phoff, 1, 5, text_offset, text_vaddr, code_len, code_len, 4096)
+    phoff = phoff + 56
+    if rodata_len > 0 {
+        native_v2_file_emit_phdr(phoff, 1, 4, rodata_offset, rodata_vaddr, rodata_len, rodata_len, 4096)
+        phoff = phoff + 56
+    }
+    if needs_dyn {
+        native_v2_file_emit_phdr(phoff, 1, 6, data_offset, data_vaddr, data_payload, data_payload, 4096)
+        phoff = phoff + 56
+    }
+    if bss_aligned > 0 {
+        native_v2_file_emit_phdr(phoff, 1, 6, 0, BSS_BASE_LINUX, 0, bss_aligned, 4096)
+        phoff = phoff + 56
+    }
+    if needs_dyn {
+        native_v2_file_emit_phdr(phoff, 2, 6, data_offset + dynamic_rel, data_vaddr + dynamic_rel, dynamic_size, dynamic_size, 8)
+        phoff = phoff + 56
+    }
+    native_v2_file_emit_phdr(phoff, 1685382481, 6, 0, 0, 0, 0, 16)
+
+    var ci: i64 = 0
+    while ci < code_len {
+        NC_BIG_ELF[(text_offset + ci) as usize] = NC_BIG_CODE[ci as usize]
+        ci = ci + 1
+    }
+    var rbi: i64 = 0
+    while rbi < rodata_len {
+        NC_BIG_ELF[(rodata_offset + rbi) as usize] = NC_BIG_RODATA[rbi as usize]
+        rbi = rbi + 1
+    }
+
+    if needs_dyn {
+        let _ip = a64l_elf_put_cstr(interp_off, "/lib/ld-linux-aarch64.so.1")
+        let dynstr_off = data_offset + dynstr_rel
+        let _dl = a64l_elf_put_cstr(dynstr_off + libdl_off, "libdl.so.2")
+        let _lc = a64l_elf_put_cstr(dynstr_off + libc_off, "libc.so.6")
+        var si: i64 = 0
+        while si < A64L_DYN_SYM_COUNT {
+            let src_off = A64L_DYN_SYM_OFFS[si as usize]
+            let slen = A64L_DYN_SYM_LENS[si as usize]
+            let dst_off = dynstr_off + sym_dynstr_offs[si as usize]
+            var bi: i64 = 0
+            while bi < slen {
+                NC_BIG_ELF[(dst_off + bi) as usize] = A64L_DYN_SYM_NAMES[(src_off + bi) as usize]
+                bi = bi + 1
+            }
+            NC_BIG_ELF[(dst_off + slen) as usize] = 0 as i8
+            si = si + 1
+        }
+
+        let dynsym_off = data_offset + dynsym_rel
+        si = 0
+        while si < A64L_DYN_SYM_COUNT {
+            let ent = dynsym_off + (1 + si) * 24
+            native_v2_file_put_u32(ent, sym_dynstr_offs[si as usize])
+            native_v2_file_put_u8(ent + 4, 0x12)
+            si = si + 1
+        }
+
+        let hash_off = data_offset + hash_rel
+        native_v2_file_put_u32(hash_off, 1)
+        native_v2_file_put_u32(hash_off + 4, dynsym_count)
+        native_v2_file_put_u32(hash_off + 8, if dynsym_count > 1 { 1 } else { 0 })
+        var hi: i64 = 0
+        while hi < dynsym_count {
+            let nxt = if hi > 0 && (hi + 1) < dynsym_count { hi + 1 } else { 0 }
+            native_v2_file_put_u32(hash_off + 12 + hi * 4, nxt)
+            hi = hi + 1
+        }
+
+        let rela_off = data_offset + rela_rel
+        si = 0
+        while si < A64L_DYN_SYM_COUNT {
+            let ent = rela_off + si * 24
+            native_v2_file_put_u64(ent, data_vaddr + got_rel + si * 8)
+            native_v2_file_put_u64(ent + 8, ((1 + si) << 32) | 1025)
+            native_v2_file_put_u64(ent + 16, 0)
+            si = si + 1
+        }
+
+        let dyn_off = data_offset + dynamic_rel
+        native_v2_file_put_u64(dyn_off + 0, 1)
+        native_v2_file_put_u64(dyn_off + 8, libdl_off)
+        native_v2_file_put_u64(dyn_off + 16, 1)
+        native_v2_file_put_u64(dyn_off + 24, libc_off)
+        native_v2_file_put_u64(dyn_off + 32, 4)
+        native_v2_file_put_u64(dyn_off + 40, data_vaddr + hash_rel)
+        native_v2_file_put_u64(dyn_off + 48, 5)
+        native_v2_file_put_u64(dyn_off + 56, data_vaddr + dynstr_rel)
+        native_v2_file_put_u64(dyn_off + 64, 6)
+        native_v2_file_put_u64(dyn_off + 72, data_vaddr + dynsym_rel)
+        native_v2_file_put_u64(dyn_off + 80, 10)
+        native_v2_file_put_u64(dyn_off + 88, dynstr_len)
+        native_v2_file_put_u64(dyn_off + 96, 11)
+        native_v2_file_put_u64(dyn_off + 104, 24)
+        native_v2_file_put_u64(dyn_off + 112, 7)
+        native_v2_file_put_u64(dyn_off + 120, data_vaddr + rela_rel)
+        native_v2_file_put_u64(dyn_off + 128, 8)
+        native_v2_file_put_u64(dyn_off + 136, rela_count * 24)
+        native_v2_file_put_u64(dyn_off + 144, 9)
+        native_v2_file_put_u64(dyn_off + 152, 24)
+        native_v2_file_put_u64(dyn_off + 160, 0)
+        native_v2_file_put_u64(dyn_off + 168, 0)
+    }
+
+    var sh_cur: i64 = 0
+    a64l_elf_emit_shdr(shoff + sh_cur * 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_cur = sh_cur + 1
+    a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_text, 1, 6, text_vaddr, text_offset, code_len, 0, 0, 16, 0)
+    sh_cur = sh_cur + 1
+    if rodata_len > 0 {
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_rodata, 1, 2, rodata_vaddr, rodata_offset, rodata_len, 0, 0, 8, 0)
+        sh_cur = sh_cur + 1
+    }
+    if needs_dyn {
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_interp, 1, 2, base_addr + interp_off, interp_off, interp_len, 0, 0, 1, 0)
+        sh_cur = sh_cur + 1
+        let sec_dynstr = sh_cur
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_dynstr, 3, 2, data_vaddr + dynstr_rel, data_offset + dynstr_rel, dynstr_len, 0, 0, 1, 0)
+        sh_cur = sh_cur + 1
+        let sec_dynsym = sh_cur
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_dynsym, 11, 2, data_vaddr + dynsym_rel, data_offset + dynsym_rel, dynsym_count * 24, sec_dynstr, 1, 8, 24)
+        sh_cur = sh_cur + 1
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_hash, 5, 2, data_vaddr + hash_rel, data_offset + hash_rel, hash_size, sec_dynsym, 0, 4, 4)
+        sh_cur = sh_cur + 1
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_rela, 4, 2, data_vaddr + rela_rel, data_offset + rela_rel, rela_count * 24, sec_dynsym, 0, 8, 24)
+        sh_cur = sh_cur + 1
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_got, 1, 3, data_vaddr + got_rel, data_offset + got_rel, got_size, 0, 0, 8, 8)
+        sh_cur = sh_cur + 1
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_dynamic, 6, 3, data_vaddr + dynamic_rel, data_offset + dynamic_rel, dynamic_size, sec_dynstr, 0, 8, 16)
+        sh_cur = sh_cur + 1
+    }
+    if bss_aligned > 0 {
+        a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_bss, 8, 3, BSS_BASE_LINUX, data_end, bss_aligned, 0, 0, 16, 0)
+        sh_cur = sh_cur + 1
+    }
+    a64l_elf_emit_shdr(shoff + sh_cur * 64, shn_shstrtab, 3, 0, 0, shstrtab_off, shstrtab_len, 0, 0, 1, 0)
+
+    ("", file_len)
+}
+
 fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64) with Mut, Panic, Div, Alloc {
     ELF_STRTAB_OVERFLOW = 0
     var c = a64_preview_compiler_new()
@@ -21746,6 +25029,19 @@ fn compile_aarch64_linux_elf_into_nc_big_elf(module: &IrModule) -> (string, i64)
         return ("native_v2_unsupported_opcode:" + tr.1, 0)
     }
     c = a64_preview_patch_calls(c)
+
+    if A64L_EXTERN_RELOC_COUNT > 0 || A64L_RODATA_LEN > 8192 {
+        return a64_linux_write_custom_elf_into_nc_big_elf(c, (*module).bss_total_size)
+    }
+
+    var ro_tbl = string_table_new()
+    var rci: i64 = 0
+    while rci < A64L_RODATA_LEN {
+        ro_tbl.bytes[rci as usize] = NC_BIG_RODATA[rci as usize]
+        rci = rci + 1
+    }
+    ro_tbl.len = A64L_RODATA_LEN
+    c.rodata = ro_tbl
 
     let text_vaddr = nc_a64_preview_elf_base_addr() + 4096
     let rodata_vaddr = nc_a64_preview_elf_base_addr() + align_page(4096 + c.code.len)

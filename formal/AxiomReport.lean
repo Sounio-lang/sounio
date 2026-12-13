@@ -14,6 +14,7 @@ import EpistemicSafety
 import EpistemicStat
 import EpistemicJoint
 import SCCore
+import SCRev
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -146,3 +147,21 @@ import N26GroupModel
 #print axioms SCCore.w2_author_same
 #print axioms SCCore.w3_distinct_names
 #print axioms SCCore.zd_scale_zero
+
+-- ADR-037 Station R4: SC_rev reversible & counterfactual calculus.
+#print axioms Sounio.SCRev.affine_disjoint_sound
+#print axioms Sounio.SCRev.affineDisjoint_bool_sound
+#print axioms Sounio.SCRev.place_disjoint_sound
+#print axioms Sounio.SCRev.sc_rev_involution
+#print axioms Sounio.SCRev.sc_rev_bijection
+#print axioms Sounio.SCRev.sc_rev_bijection_rev
+#print axioms Sounio.SCRev.evalRev_preserves_disjoint_cond
+#print axioms Sounio.SCRev.qlift_rn_determinism
+#print axioms Sounio.SCRev.temporal_seal_monotone
+#print axioms Sounio.SCRev.rollback_refused_when_sealed
+#print axioms Sounio.SCRev.counterfactual_store_preservation
+#print axioms Sounio.SCRev.zd_clinical_noninterference
+#print axioms Sounio.SCRev.zd_sedenion_noninterference
+#print axioms Sounio.SCRev.obskey_forward_invert_releases
+#print axioms Sounio.SCRev.author_forward_invert_never_releases
+#print axioms Sounio.SCRev.lint_vs_refinement_discriminant

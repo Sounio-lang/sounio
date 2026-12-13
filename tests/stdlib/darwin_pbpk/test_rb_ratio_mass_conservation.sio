@@ -1,0 +1,69 @@
+//@ run-pass
+//@ expect-stdout: RB_RATIO_MASS_CONSERVATION_OK
+// Regression test for tsit5_pbpk14 rb_ratio mass conservation:
+// When cl_hepatic == 0 and cl_renal == 0, total drug mass in the 14-compartment
+// system must be conserved across t = 168 h regardless of rb_ratio, while
+// preserving C_blood,venous = C_tissue * rb_ratio / Kp in every tissue flux.
+
+use darwin_pbpk::tsit5_pbpk14::*
+
+fn abs_err(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+fn check_mass_conserved(rb: f64, dose_mg: f64, t_end: f64) -> bool with IO, Mut, Div, Panic {
+    var prm = default_pbpk_params()
+    prm.cl_hepatic = 0.0
+    prm.cl_renal = 0.0
+    prm.rb_ratio = rb
+
+    let sol = solve_pbpk14(dose_mg, t_end, prm, tight_ode_config())
+    if !sol.success { return false }
+
+    let m_end = pbpk_state_total_mass(sol.state_final, prm)
+    let rel_err = abs_err(m_end - dose_mg) / dose_mg
+    print("rb_ratio=")
+    print_f64(rb)
+    print(" m_end=")
+    print_f64(m_end)
+    print(" rel_err=")
+    print_f64(rel_err)
+    println("")
+
+    return rel_err < 1.0e-11
+}
+
+fn check_ode_rhs_mass_neutral(rb: f64) -> bool with Mut, Div, Panic {
+    var prm = default_pbpk_params()
+    prm.cl_hepatic = 0.0
+    prm.cl_renal = 0.0
+    prm.rb_ratio = rb
+
+    var st = pbpk_state_zero()
+    st.blood = 1.7
+    st.liver = 2.4
+    st.kidney = 0.9
+    st.brain = 0.2
+    st.adipose = 0.5
+    st.muscle = 0.8
+
+    let d = pbpk_ode(st, 0.0, prm)
+    let dm_dt = pbpk_state_total_mass(d, prm)
+    return abs_err(dm_dt) < 1.0e-12
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let dose = 5.0
+    let t_end = 168.0
+
+    if !check_ode_rhs_mass_neutral(0.58) { return 1 }
+    if !check_ode_rhs_mass_neutral(1.0)  { return 2 }
+    if !check_ode_rhs_mass_neutral(36.0) { return 3 }
+
+    if !check_mass_conserved(0.58, dose, t_end) { return 4 }
+    if !check_mass_conserved(1.0, dose, t_end)  { return 5 }
+
+    println("RB_RATIO_MASS_CONSERVATION_OK")
+    0
+}
