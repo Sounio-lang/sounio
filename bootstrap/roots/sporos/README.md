@@ -45,15 +45,21 @@ to check the explicit-return fixtures independently of the `lean_single`
 seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
-L2 accepts zero or more global array declarations, then zero or more
+L2 accepts zero or more global declarations, then zero or more
 `fn name(...) -> i64 { ... }` helpers, followed by `fn main() -> i64 { ... }`
-and EOF. A global declaration has the form `var NAME: [i8; N] = [0; N]`
-or uses `i64` in place of `i8`. The lengths must agree and be positive.
-The compiler supports up to 256 arrays and 1 GiB of total zero-filled
-storage. Storage uses a separate writable ELF load segment with zero file
-bytes. An indexed read `NAME[expression]` returns an `i64` and exits with
-status 1 on an index outside the array. Byte elements are sign-extended.
-The current array operations cover declarations and reads.
+and EOF. A scalar global has the form `var NAME: i64 = value` and can be
+read or assigned from any function. An array global has the form
+`var NAME: [i8; N] = [value; M]` or uses `i64` elements. Both lengths must
+be positive. A zero initializer may use any `M` up to `N`. Other values
+require `M = N`. Initializer values support signed integer literals and
+checked addition and subtraction of literals.
+
+The compiler supports up to 1024 globals and 1 GiB of storage. The ELF
+maps a separate writable, zero-filled segment with zero file bytes and
+fills nonzero initializers at entry. An indexed read `NAME[expression]`
+returns an `i64` and exits with status 1 on an index outside the array.
+Byte elements are sign-extended. The current array operations cover
+declarations and reads.
 
 A helper takes zero to six comma-separated
 `name: i64` parameters. A function body may contain declarations, assignments
@@ -151,7 +157,7 @@ mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
-corpora.
+corpora, and the zero-filled global array corpus.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

@@ -38,6 +38,7 @@ DECIMAL_SEPARATOR_CORPUS_SHA256 = "d2bc0de72adca0cf05e3dce07d64f54f008965a6398c3
 LINE_COMMENT_CORPUS_SHA256 = "10936b3d3194490a0be1b6a4d4dc7712ba9799605ec42e6e93457e38641feae9"
 BLOCK_COMMENT_CORPUS_SHA256 = "f82381b84e93de3cf0a47be8956beddb904eaea01565415e4dde51b4a0be901b"
 CONDITION_AND_CORPUS_SHA256 = "dc9b47baa7d60381e659919f98896efb675934c357ffe4502edd09572a610540"
+GLOBAL_ARRAY_CORPUS_SHA256 = "99c5ab1673a3f4ba4a2dbb06b2a8887255eafd5571d63cb639a15bf3427af46d"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -159,6 +160,18 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.append(0x50)
                 elif kind == "main-frame":
                     code.extend(bytes.fromhex("48 89 e5"))
+                elif kind == "global-fill":
+                    address, count, stride, value = args
+                    code.extend(b"\x48\xb8" + struct.pack("<q", value))
+                    code.extend(b"\xbf" + struct.pack("<I", address))
+                    code.extend(b"\xb9" + struct.pack("<I", count) + b"\xfc")
+                    code.extend(bytes.fromhex("f3 aa" if stride == 1 else "f3 48 ab"))
+                elif kind == "global-scalar":
+                    address, = args
+                    code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
+                elif kind == "global-scalar-store":
+                    address, = args
+                    code.extend(b"\x58\xba" + struct.pack("<I", address) + b"\x48\x89\x02")
                 elif kind == "global-load":
                     address, count, stride = args
                     code.extend(b"\x58\x48\x3d" + struct.pack("<I", count))
@@ -1504,12 +1517,70 @@ def check_global_arrays(vm, compiler, work):
         check_native_case(vm, compiler, None, work, name, source, expected, 1)
 
     refused = (
-        ("global-array-nonzero-initializer", b"var A: [i8; 2] = [1; 2]\nfn main() -> i64 {42}"),
+        ("global-array-byte-initializer-out-of-range", b"var A: [i8; 2] = [128; 2]\nfn main() -> i64 {42}"),
         ("global-array-length-mismatch", b"var A: [i8; 2] = [0; 3]\nfn main() -> i64 {42}"),
         ("global-array-zero-length", b"var A: [i8; 0] = [0; 0]\nfn main() -> i64 {42}"),
         ("global-array-too-large", b"var A: [i64; 134217729] = [0; 134217729]\nfn main() -> i64 {42}"),
         ("global-array-duplicate", src + src + b"fn main() -> i64 {42}"),
         ("global-array-requires-index", src + b"fn main() -> i64 {SRC}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == GLOBAL_ARRAY_CORPUS_SHA256, "the published zero-filled array corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_global_initializers(vm, compiler, work):
+    scalar = ("global-scalar", GLOBALS_BASE)
+    store = ("global-scalar-store", GLOBALS_BASE)
+    cases = (
+        ("global-scalar-zero", b"var N: i64 = 0\nfn main() -> i64 {N + 42}",
+         expected_expression_elf((scalar, 42, "+"), globals_size=8)),
+        ("global-scalar-initialized", b"var N: i64 = -3; fn main() -> i64 {N + 45}",
+         expected_expression_elf((("global-fill", GLOBALS_BASE, 1, 8, -3),
+                                  scalar, 45, "+"), globals_size=8)),
+        ("global-scalar-constant-sum", b"var N: i64 = 0 - 1 + 44 - 1; fn main() -> i64 {N}",
+         expected_expression_elf((("global-fill", GLOBALS_BASE, 1, 8, 42), scalar), globals_size=8)),
+        ("global-scalar-helper-writes",
+         b"var N: i64 = 40; fn inc() -> i64 {N=N+1; N} fn main() -> i64 {N=inc(); N=inc(); N}",
+         expected_expression_elf((("global-fill", GLOBALS_BASE, 1, 8, 40),
+                                  ("call", "inc"), store, ("call", "inc"), store, scalar),
+                                 globals_size=8,
+                                 functions=(("inc", (scalar, 1, "+", store, scalar)),))),
+        ("global-scalar-local-shadow",
+         b"var N: i64 = 7; fn main() -> i64 { var N=0; N=42; N }",
+         expected_expression_elf((("global-fill", GLOBALS_BASE, 1, 8, 7), ("main-frame",),
+                                  0, 42, ("store", 0), ("load", 0)), globals_size=8)),
+        ("global-array-repeated-values",
+         b"var A: [i8; 3] = [-2; 3]; var B: [i64; 2] = [44; 2]\nfn main() -> i64 {A[2]+B[1]}",
+         expected_expression_elf((("global-fill", GLOBALS_BASE, 3, 1, -2),
+                                  ("global-fill", GLOBALS_BASE + 8, 2, 8, 44),
+                                  2, ("global-load", GLOBALS_BASE, 3, 1),
+                                  1, ("global-load", GLOBALS_BASE + 8, 2, 8), "+"), globals_size=24)),
+        ("global-array-short-zero-fill", b"var A: [i64; 64] = [0; 32]\nfn main() -> i64 {A[63]+42}",
+         expected_expression_elf((63, ("global-load", GLOBALS_BASE, 64, 8), 42, "+"), globals_size=512)),
+    )
+    digest = hashlib.sha256()
+    for name, source, expected in cases:
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    def declarations(count):
+        return b"".join(f"var G{i}: i64 = 0\n".encode("ascii") for i in range(count))
+
+    check_native_case(vm, compiler, None, work, "global-count-boundary",
+                      declarations(1024) + b"fn main() -> i64 {42}",
+                      expected_elf(42, globals_size=1024 * 8), 42)
+    refused = (
+        ("scalar-rejects-index", b"var N: i64 = 1; fn main() -> i64 {N[0]}"),
+        ("scalar-initializer-unknown-name", b"var N: i64 = 1+x; fn main() -> i64 {42}"),
+        ("scalar-initializer-add-overflow", b"var N: i64 = 9223372036854775807+1; fn main() -> i64 {42}"),
+        ("scalar-initializer-sub-overflow", b"var N: i64 = -9223372036854775808-1; fn main() -> i64 {42}"),
+        ("scalar-immutable-shadow", b"var N: i64 = 1; fn main() -> i64 {let N=2; N=42; N}"),
+        ("scalar-parameter-shadow", b"var N: i64 = 1; fn f(N:i64) -> i64 {N=42; N} fn main() -> i64 {42}"),
+        ("global-array-short-nonzero-fill", b"var A: [i64; 64] = [1; 32]\nfn main() -> i64 {42}"),
+        ("global-count-over-limit", declarations(1025) + b"fn main() -> i64 {42}"),
     )
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
@@ -1638,6 +1709,7 @@ def main():
         block_accepted, block_refused, block_digest = check_block_comments(vm, compiler, work)
         and_accepted, and_refused, and_digest = check_condition_and(vm, compiler, work)
         array_accepted, array_refused, array_digest = check_global_arrays(vm, compiler, work)
+        init_accepted, init_refused, init_digest = check_global_initializers(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1691,6 +1763,8 @@ def main():
               f"condition_and_overflow_checks=1 condition_and_corpus_sha256={and_digest} "
               f"global_array_acceptances={array_accepted} global_array_refusals={array_refused} "
               f"global_array_bounds_checks=2 global_array_corpus_sha256={array_digest} "
+              f"global_initializer_acceptances={init_accepted} global_initializer_refusals={init_refused} "
+              f"global_initializer_boundary_acceptances=1 global_initializer_corpus_sha256={init_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

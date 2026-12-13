@@ -46,11 +46,12 @@
 (data parameter-names i8 384) ; six slots of 64 bytes
 (data parameter-lengths i64 6)
 (data parameter-count i64 1)
-(data global-names i8 16384) ; 256 slots of 64 bytes
-(data global-name-lengths i64 256)
-(data global-counts i64 256)
-(data global-strides i64 256)
-(data global-offsets i64 256)
+(data global-names i8 65536) ; 1024 slots of 64 bytes
+(data global-name-lengths i64 1024)
+(data global-counts i64 1024) ; zero identifies a scalar
+(data global-strides i64 1024)
+(data global-offsets i64 1024)
+(data global-values i64 1024)
 (data global-count i64 1)
 (data globals-size i64 1)
 (data helper-body i64 1)
@@ -190,6 +191,8 @@
 (word global-name (slot) 1 (add global-names (shl slot 6)))
 (word global-field (base slot) 1 (add base (shl slot 3)))
 (word globals-base () 1 0x500000)
+(word global-address (slot) 1
+  (add (globals-base) (ld64 (global-field global-offsets slot))))
 
 (word find-global () 1
   (local slot)
@@ -291,12 +294,21 @@
   (code-byte 0xbf) (code-dword 1)
   (code-byte 0x0f) (code-byte 0x05)
   (code-byte 0xba) ; mov edx, base address
-  (code-dword (add (globals-base) (ld64 (global-field global-offsets slot))))
+  (code-dword (global-address slot))
   (code-byte 0x48)
   (if (eq stride 1)
     (do (code-byte 0x0f) (code-byte 0xbe) (code-byte 0x04) (code-byte 0x02)) ; movsx rax, [rdx+rax]
     (do (code-byte 0x8b) (code-byte 0x04) (code-byte 0xc2))) ; mov rax, [rdx+rax*8]
   (code-byte 0x50))
+
+(word emit-scalar-load (slot) 0
+  (code-byte 0xba) (code-dword (global-address slot)) ; mov edx, address
+  (code-byte 0xff) (code-byte 0x32)) ; push qword [rdx]
+
+(word emit-scalar-store (slot) 0
+  (code-byte 0x58)
+  (code-byte 0xba) (code-dword (global-address slot))
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0x02)) ; mov [rdx], rax
 
 (word local-displacement (slot) 1 (neg (shl (add slot 1) 3)))
 
@@ -326,14 +338,35 @@
         (code-byte (shl arity 3)))) ; add rsp, arity * 8
   (code-byte 0x50))
 
-(word emit-literal (value) 0
+(word emit-rax-literal (value) 0
   (local offset)
   (code-byte 0x48) (code-byte 0xb8) ; mov rax, imm64
   (set offset (ld64 code-length))
   (if (ltu 65536 (add offset 8)) (exit 1))
   (st64 value (add code offset))
-  (st64 (add offset 8) code-length)
+  (st64 (add offset 8) code-length))
+
+(word emit-literal (value) 0
+  (emit-rax-literal value)
   (code-byte 0x50))               ; push rax
+
+(word emit-global-initializers () 0
+  (local slot value count stride)
+  (set slot 0)
+  (while (ltu slot (ld64 global-count))
+    (set value (ld64 (global-field global-values slot)))
+    (if (ne value 0)
+      (do (set count (ld64 (global-field global-counts slot)))
+          (set stride (ld64 (global-field global-strides slot)))
+          (emit-rax-literal value)
+          (code-byte 0xbf) (code-dword (global-address slot)) ; mov edi, address
+          (code-byte 0xb9) (code-dword (if count count 1)) ; mov ecx, length
+          (code-byte 0xfc) ; cld
+          (code-byte 0xf3) ; rep
+          (if (eq stride 1)
+            (code-byte 0xaa) ; stosb
+            (do (code-byte 0x48) (code-byte 0xab))))) ; stosq
+    (set slot (add slot 1))))
 
 ; Each handler has 36 code bytes, then the overflow prefix, operator name
 ; and two closing bytes. The binary handlers stay adjacent to the body, so
@@ -513,7 +546,10 @@
   (set slot (find-parameter))
   (if (ne slot -1) (do (emit-parameter slot) (ret)))
   (set slot (find-global))
-  (if (bor (eq slot -1) (leu 256 depth)) (exit 1))
+  (if (eq slot -1) (exit 1))
+  (if (eq (ld64 (global-field global-counts slot)) 0)
+    (do (emit-scalar-load slot) (ret)))
+  (if (leu 256 depth) (exit 1))
   (token-byte 91)
   (expression (add depth 1))
   (token-byte 93)
@@ -598,14 +634,19 @@
   (st64 (add slot 1) local-count))
 
 (word read-assignment (depth) 0
-  (local slot)
+  (local slot global)
   (set slot (find-local))
-  (if (eq slot -1) (exit 1))
-  (if (eq (ld8 (add local-writable slot)) 0) (exit 1))
+  (set global (eq slot -1))
+  (if global
+    (do (if (ne (find-parameter) -1) (exit 1))
+        (set slot (find-global))
+        (if (eq slot -1) (exit 1))
+        (if (ne (ld64 (global-field global-counts slot)) 0) (exit 1)))
+    (if (eq (ld8 (add local-writable slot)) 0) (exit 1)))
   (token-byte 61)
   (expression depth)
   (end-statement)
-  (emit-local-store slot))
+  (if global (emit-scalar-store slot) (emit-local-store slot)))
 
 (word jump-to (target) 0
   (code-byte 0xe9)
@@ -786,16 +827,36 @@
   ; Publish only after the entire body compiles, excluding recursion.
   (st64 (add slot 1) function-count))
 
-(word read-global-array () 0
-  (local slot stride count offset size)
-  (set slot (ld64 global-count))
-  (if (leu 256 slot) (exit 1))
+(word read-global-integer () 1
   (skip-space)
-  (read-name)
-  (if (bor (reserved-name) (bor (main-name) (ne (find-global) -1))) (exit 1))
-  (copy name-buffer (global-name slot) (ld64 name-length))
-  (st64 (ld64 name-length) (global-field global-name-lengths slot))
-  (token-byte 58)
+  (if (eq (ld64 lookahead) 45)
+    (do (advance)
+        (skip-space)
+        (ret (neg (read-literal 0x8000000000000000)))))
+  (read-literal 0x7fffffffffffffff))
+
+(word read-global-initializer () 1
+  (local value right result operator signs)
+  (set value (read-global-integer))
+  (skip-space)
+  (set operator (ld64 lookahead))
+  (while (bor (eq operator 43) (eq operator 45))
+    (advance)
+    (set right (read-global-integer))
+    (if (eq operator 43)
+      (do (set result (add value right))
+          (set signs (bxor right result)))
+      (do (set result (sub value right))
+          (set signs (bxor value right))))
+    ; Signed overflow means the high bit is set in both XORs.
+    (if (lts (band (bxor value result) signs) 0) (exit 1))
+    (set value result)
+    (skip-space)
+    (set operator (ld64 lookahead)))
+  value)
+
+(word read-global-array-type (slot) 0
+  (local count stride)
   (token-byte 91)
   (skip-space)
   (read-name)
@@ -808,23 +869,47 @@
   (set count (read-literal 1073741824))
   (if (eq count 0) (exit 1))
   (token-byte 93)
+  (st64 count (global-field global-counts slot))
+  (st64 stride (global-field global-strides slot)))
+
+(word read-global () 0
+  (local slot stride count offset size value repeat-count)
+  (set slot (ld64 global-count))
+  (if (leu 1024 slot) (exit 1))
+  (skip-space)
+  (read-name)
+  (if (bor (reserved-name) (bor (main-name) (ne (find-global) -1))) (exit 1))
+  (copy name-buffer (global-name slot) (ld64 name-length))
+  (st64 (ld64 name-length) (global-field global-name-lengths slot))
+  (token-byte 58)
+  (skip-space)
+  (if (eq (ld64 lookahead) 91)
+    (read-global-array-type slot)
+    (do (read-name)
+        (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
+        (st64 8 (global-field global-strides slot))))
+  (set stride (ld64 (global-field global-strides slot)))
+  (set count (ld64 (global-field global-counts slot)))
   (token-byte 61)
-  (token-byte 91)
-  (skip-space)
-  (if (ne (read-literal 0x7fffffffffffffff) 0) (exit 1))
-  (token-byte 59)
-  (skip-space)
-  (if (ne (read-literal 1073741824) count) (exit 1))
-  (token-byte 93)
+  (if count (token-byte 91))
+  (set value (read-global-initializer))
+  (if (band (eq stride 1) (bor (lts value -128) (lts 127 value))) (exit 1))
+  (if count
+    (do (token-byte 59)
+        (skip-space)
+        (set repeat-count (read-literal 1073741824))
+        ; A short zero fill is indistinguishable from the BSS zero tail.
+        (if (bor (eq repeat-count 0) (ltu count repeat-count)) (exit 1))
+        (if (band (ne value 0) (ne count repeat-count)) (exit 1))
+        (token-byte 93)))
   (skip-space)
   (end-statement)
   (set offset (ld64 globals-size))
   (if (eq stride 8) (set offset (band (add offset 7) (bnot 7))))
-  (set size (add offset (mul stride count)))
+  (set size (add offset (mul stride (if count count 1))))
   (if (ltu 1073741824 size) (exit 1))
-  (st64 count (global-field global-counts slot))
-  (st64 stride (global-field global-strides slot))
   (st64 offset (global-field global-offsets slot))
+  (st64 value (global-field global-values slot))
   (st64 size globals-size)
   (st64 (add slot 1) global-count))
 
@@ -834,7 +919,7 @@
   (skip-space)
   (read-name)
   (while (var-name)
-    (read-global-array)
+    (read-global)
     (skip-space)
     (read-name))
   (st64 1 helper-body)
@@ -848,6 +933,7 @@
   (read-signature)
   (if (ne (ld64 parameter-count) 0) (exit 1))
   (st64 (ld64 code-length) main-offset)
+  (emit-global-initializers)
   (read-body)
   (skip-space)
   (if (ne (ld64 lookahead) -1) (exit 1)))
