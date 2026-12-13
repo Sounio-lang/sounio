@@ -63,7 +63,7 @@ an element or evaluating the right side of an indexed assignment. Byte
 reads sign-extend to `i64`; byte assignments require a value from -128
 through 127. A failed check exits with status 1.
 
-A helper takes zero to six comma-separated `name: i64` parameters. A helper
+A helper takes zero to six comma-separated parameters of type `i64` or `string`. A helper
 with `-> i64` or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and
 are available in conditions and boolean result expressions. A helper
@@ -71,6 +71,10 @@ without a return type runs for its effects
 and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
 function still leaves a possible fallthrough path that requires a value.
+A string argument is a quoted literal or a string parameter of the calling
+helper. Use `str_len(s)` to count its bytes and `str_char_at(s, i)` to read a
+sign-extended byte. A negative index or an index at or beyond the length
+exits with status 1. The byte count includes embedded zero bytes.
 
 An optional `with` clause accepts `Mut`, `Panic`, `IO`, and `Div`. An explicit
 clause must cover global writes (`Mut`), `print` (`IO`), and the effects of every
@@ -78,8 +82,7 @@ called helper. L2 propagates effects through unannotated callers until they
 stabilize across the call graph. `Panic` and `Div` enter this check through
 explicit clauses. Native arithmetic and bounds checks still apply at runtime.
 The statement `print("...")` writes a string literal to stdout without
-adding a newline. It accepts `\n`, `\r`, `\t`, `\0`, `\"`, `\\`,
-and `\xHH` escapes. The native write loop retries interrupted writes
+adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
 and advances the buffer after a partial write.
 A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
@@ -152,7 +155,7 @@ to their own function. L2 reads all helper signatures before emitting bodies.
 A call can target any helper, including itself or one defined later, and
 requires the declared number of arguments. The opening parenthesis must
 follow the name on the same line. Arguments are evaluated left to
-right and passed as full-width i64 values on the stack. The compiler supports
+right and passed in one stack slot each. The compiler supports
 64 helpers, 256 bindings per function, and 64-byte identifiers. Decimal, binary,
 octal, and hexadecimal literal magnitudes range from zero through `i64::MAX`.
 One underscore may separate any two consecutive digits in the literal's base.
@@ -166,7 +169,8 @@ Shifts bind between arithmetic and bitwise AND. Left shift retains the
 low 64 bits, and signed right shift preserves the sign bit. L2 exits with
 status 1 on a shift count outside 0 through 63. The `as i64` cast can
 follow an operand on the same line. It preserves the value of an integer
-operand, including an already sign-extended byte load.
+operand, including an already sign-extended byte load. The `as i8` cast keeps
+the low byte and sign-extends it back to the stack width.
 Signed division truncates toward zero. A nonzero remainder has the sign
 of the dividend. Division and remainder check for a zero divisor and for
 the pair `i64::MIN` and `-1` before executing the native instruction.
@@ -199,7 +203,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, and boolean comparison corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, and string parameter corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

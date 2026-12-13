@@ -50,6 +50,7 @@ BLOCK_LOCAL_CORPUS_SHA256 = "f78621bd808aab9af6aab101cb7762ed5aa7b199a3e511ccf7c
 PRINT_NOT_CORPUS_SHA256 = "592e74fb46525dd2adbd7477a717f5f19a4dc948ed6ba963c6429e888cdcb70d"
 FORWARD_CALL_CORPUS_SHA256 = "6a90c3f9ad9e398e90440b1b131d507b55e51d26cf779554ad835ba7507b8c82"
 BOOL_COMPARISON_CORPUS_SHA256 = "d433b209b6f8f5521a7678492f9a6a3502562fb9bf81939623927a02533b749e"
+STRING_PARAMETER_CORPUS_SHA256 = "e08ff20e3aaf464f4c1db88a8fdf055f2e9b97b518f49841cd40f2a35a732bd3"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -195,6 +196,21 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind == "drop-locals":
                     count, = args
                     code.extend(b"\x48\x81\xc4" + struct.pack("<I", 8 * count))
+                elif kind == "string":
+                    message, = args
+                    record = struct.pack("<I", len(message)) + message
+                    code.extend(b"\xe9" + struct.pack("<i", len(record)))
+                    start = len(code)
+                    code.extend(record)
+                    code.extend(b"\x48\x8d\x05" + struct.pack("<i", start - len(code) - 7))
+                    code.append(0x50)
+                elif kind == "string-length":
+                    code.extend(bytes.fromhex("58 8b 00 50"))
+                elif kind == "string-byte":
+                    code.extend(bytes.fromhex("59 58 8b 10 48 39 d1 72 0c") + exit_failure)
+                    code.extend(bytes.fromhex("48 0f be 44 08 04 50"))
+                elif kind == "truncate-byte":
+                    code.extend(bytes.fromhex("58 48 0f be c0 50"))
                 elif kind == "print":
                     message, = args
                     code.extend(b"\xe9" + struct.pack("<i", len(message)))
@@ -2162,6 +2178,61 @@ def check_bool_comparisons(vm, compiler, work):
     return len(tests), len(refused), corpus_sha256
 
 
+def check_string_parameters(vm, compiler, work):
+    param = ("parameter", 1, 0)
+    string_length, string_byte, truncate = ("string-length",), ("string-byte",), ("truncate-byte",)
+    byte_at = (param, 2, string_byte)
+    fixtures = (
+        ("string-forward-with-nul",
+         rb'fn relay(s: string) -> i64 {inspect(s)} fn inspect(s: string) -> i64 '
+         rb'{if str_len(s) == 3 && str_char_at(s, 1) == 0 {str_char_at(s, 2)} else {0}} '
+         rb'fn main() -> i64 {relay("x\0\x2a")}',
+         (("relay", (param, ("call", "inspect", 1))),
+          ("inspect", (("if", (((param, string_length, 3), "=="),
+                               ((param, 1, string_byte, 0), "==")), byte_at, (0,)),))),
+         (("string", b"x\0*"), ("call", "relay", 1)), 42),
+        ("string-mixed-arguments",
+         b'fn at(n: i64, s: string, bias: i64) -> i64 {str_char_at(s, n) + bias} '
+         b'fn main() -> i64 {at(1, "a)", 1)}',
+         (("at", (("parameter", 3, 1), ("parameter", 3, 0), string_byte,
+                  ("parameter", 3, 2), "+")),),
+         (1, ("string", b"a)"), 1, ("call", "at", 3)), 42),
+        ("string-empty", b'fn main() -> i64 {str_len("") + 42}', (),
+         (("string", b""), string_length, 42, "+"), 42),
+        ("string-signed-byte", rb'fn main() -> i64 {if str_char_at("\xff", 0) == -1 {42} else {0}}',
+         (), (("string", b"\xff"), 0, string_byte, -1, ("if", "==", (42,), (0,))), 42),
+        ("string-index-negative", b'fn main() -> i64 {str_char_at("*", -1)}',
+         (), (("string", b"*"), -1, string_byte), 1),
+        ("string-index-at-end", b'fn main() -> i64 {str_char_at("*", 1)}',
+         (), (("string", b"*"), 1, string_byte), 1),
+        ("narrow-cast-sign-extends", b'fn main() -> i64 {if (511 as i8) == -1 {42} else {0}}',
+         (), (511, truncate, -1, ("if", "==", (42,), (0,))), 42),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, status in fixtures:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, status))
+
+    refused = (
+        ("integer-as-string", b'fn f(s: string) -> i64 {str_len(s)} fn main() -> i64 {f(42)}'),
+        ("string-as-integer", b'fn f(n: i64) -> i64 {n} fn main() -> i64 {f("*")}'),
+        ("string-parameter-as-integer",
+         b'fn f(s: string) -> i64 {s + 1} fn main() -> i64 {f("*")}'),
+        ("string-shadowed-by-local",
+         b'fn f(s: string) -> i64 {let s = 0; str_len(s)} fn main() -> i64 {f("*")}'),
+        ("string-length-wrong-arity", b'fn main() -> i64 {str_len("*", 0)}'),
+        ("string-byte-index-type", b'fn main() -> i64 {str_char_at("*", "*")}'),
+        ("string-byte-no-index", b'fn main() -> i64 {str_char_at("*")}'),
+        ("string-unsupported-escape", rb'fn main() -> i64 {str_len("\q")}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == STRING_PARAMETER_CORPUS_SHA256, "the published string parameter corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2294,6 +2365,7 @@ def main():
         print_accepted, print_refused, print_digest = check_print_and_not(vm, compiler, work)
         forward_accepted, forward_refused, forward_digest = check_forward_calls(vm, compiler, work)
         compare_accepted, compare_refused, compare_digest = check_bool_comparisons(vm, compiler, work)
+        string_accepted, string_refused, string_digest = check_string_parameters(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2369,6 +2441,8 @@ def main():
               f"forward_corpus_sha256={forward_digest} "
               f"bool_comparison_acceptances={compare_accepted} bool_comparison_refusals={compare_refused} "
               f"bool_comparison_corpus_sha256={compare_digest} "
+              f"string_acceptances={string_accepted} string_refusals={string_refused} "
+              f"string_corpus_sha256={string_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

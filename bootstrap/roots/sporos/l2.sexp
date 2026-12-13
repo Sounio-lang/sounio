@@ -11,6 +11,9 @@
 (text arrow "->")
 (text kw-i64 "i64")
 (text kw-i8 "i8")
+(text kw-string "string")
+(text builtin-str-len "str_len")
+(text builtin-str-char-at "str_char_at")
 (text kw-as "as")
 (text kw-usize "usize")
 (text kw-bool "bool")
@@ -58,6 +61,7 @@
 (data function-lengths i64 64)
 (data function-offsets i64 64)
 (data function-arities i64 64)
+(data function-parameter-types i8 512) ; 64 rows of eight bytes
 (data function-results i8 64)
 (data function-effects i8 65) ; includes main at the end
 (data function-declared-effects i8 65)
@@ -70,6 +74,7 @@
 (data parameter-names i8 384) ; six slots of 64 bytes
 (data parameter-lengths i64 6)
 (data parameter-count i64 1)
+(data parameter-types i8 6) ; zero for i64, one for string
 (data global-names i8 65536) ; 1024 slots of 64 bytes
 (data global-name-lengths i64 1024)
 (data global-counts i64 1024) ; zero identifies a scalar
@@ -679,17 +684,20 @@
     (exit 1))
   (st64 (bor (ld64 used-effects) effects) used-effects))
 
+(forward read-string-argument () 0)
+
 ; The opening parenthesis has already been consumed. Parse exactly the
 ; declared arity, in lexical order, before emitting the call.
 (word read-call (slot depth) 0
-  (local arity i)
+  (local arity i types)
   (set arity (ld64 (function-arity-address slot)))
+  (set types (add function-parameter-types (shl slot 3)))
   (if (ne arity 0)
     (do (if (leu 256 depth) (exit 1))
         (set i 0)
         (while (ltu i arity)
           (if (ne i 0) (token-byte 44))
-          (expression (add depth 1))
+          (if (ld8 (add types i)) (read-string-argument) (expression (add depth 1)))
           (set i (add i 1)))))
   (token-byte 41)
   (emit-call slot arity))
@@ -711,6 +719,29 @@
   ; A Linux x86-64 usize preserves the bits of the i64 index.
   (token-byte 93))
 
+(word read-string-intrinsic (depth) 0
+  (local length-only)
+  (if (leu 256 depth) (exit 1))
+  (set length-only (streq name-buffer (ld64 name-length) builtin-str-len))
+  (if (eq (bor length-only (streq name-buffer (ld64 name-length) builtin-str-char-at)) 0)
+    (exit 1))
+  (advance)
+  (read-string-argument)
+  (if (eq length-only 0)
+    (do (token-byte 44)
+        (expression (add depth 1))))
+  (token-byte 41)
+  (if length-only
+    (do (code-byte 0x58) (code-byte 0x8b) (code-byte 0) (code-byte 0x50)) ; pop rax; mov eax,[rax]; push rax
+    (do (code-byte 0x59) (code-byte 0x58) ; pop rcx (index); pop rax (record)
+        (code-byte 0x8b) (code-byte 0x10) ; mov edx,[rax] (length)
+        (code-byte 0x48) (code-byte 0x39) (code-byte 0xd1) ; cmp rcx,rdx
+        (code-byte 0x72) (code-byte 12) ; unsigned below also rules out negative indices
+        (emit-exit-one)
+        (code-byte 0x48) (code-byte 0x0f) (code-byte 0xbe)
+        (code-byte 0x44) (code-byte 0x08) (code-byte 4) ; movsx rax,byte [rax+rcx+4]
+        (code-byte 0x50))))
+
 (word named-primary (depth) 0
   (local slot)
   (if (if-name) (do (conditional depth) (ret)))
@@ -718,7 +749,7 @@
   ; A newline can end a let initializer before the next parenthesized form.
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
     (do (set slot (find-function))
-        (if (eq slot -1) (exit 1))
+        (if (eq slot -1) (do (read-string-intrinsic depth) (ret)))
         (if (ne (ld8 (add function-results slot)) 1) (exit 1))
         (advance)
         (read-call slot depth)
@@ -726,7 +757,10 @@
   (set slot (find-local))
   (if (ne slot -1) (do (emit-local slot) (ret)))
   (set slot (find-parameter))
-  (if (ne slot -1) (do (emit-parameter slot) (ret)))
+  (if (ne slot -1)
+    (do (if (ld8 (add parameter-types slot)) (exit 1))
+        (emit-parameter slot)
+        (ret)))
   (set slot (find-global))
   (if (eq slot -1) (exit 1))
   (if (eq (ld64 (global-field global-counts slot)) 0)
@@ -770,11 +804,14 @@
   (while (band (eq (ld64 line-break) 0) (byte-pair 97 115))
     (read-cast-type)
     (skip-space)
-    (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
-      (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
-          ; usize is supported at the end of a checked index only.
-          (if (ne (ld64 lookahead) 93) (exit 1))
-          (ret)))))
+    (if (streq name-buffer (ld64 name-length) kw-i8)
+      (do (code-byte 0x58) (code-byte 0x48) (code-byte 0x0f)
+          (code-byte 0xbe) (code-byte 0xc0) (code-byte 0x50)) ; sign-extend al to rax
+      (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
+        (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
+            ; usize is supported at the end of a checked index only.
+            (if (ne (ld64 lookahead) 93) (exit 1))
+            (ret))))))
 
 (word product (depth) 0
   (local operator)
@@ -883,22 +920,51 @@
   (code-byte 0x0f) (code-byte 0x85)
   (code-dword (sub retry (add (ld64 code-length) 4))))
 
-; After parsing the literal into the mapped code segment, skip over its
-; bytes and write them from that location. No heap or stack data is needed.
-(word read-print () 0
-  (local start skip-offset c length)
-  (use-effects 4)
-  (token-byte 34)
-  (code-byte 0xe9)
-  (set skip-offset (reserve-displacement))
-  (set start (ld64 code-length))
+(word read-quoted-bytes () 0
+  (local c)
   (while (ne (ld64 lookahead) 34)
     (set c (ld64 lookahead))
     (if (bor (eq c -1) (newline c)) (exit 1))
     (advance)
     (if (eq c 92) (set c (read-escaped-byte)))
     (code-byte c))
+  (advance))
+
+; A string value occupies one stack slot. It points to a read-only
+; record with a 32-bit byte count followed by the exact literal bytes.
+(word read-string-argument () 0
+  (local slot skip-offset start)
+  (skip-space)
+  (if (ne (ld64 lookahead) 34)
+    (do (read-name)
+        (if (ne (find-local) -1) (exit 1))
+        (set slot (find-parameter))
+        (if (eq slot -1) (exit 1))
+        (if (eq (ld8 (add parameter-types slot)) 0) (exit 1))
+        (emit-parameter slot)
+        (ret)))
   (advance)
+  (code-byte 0xe9)
+  (set skip-offset (reserve-displacement))
+  (set start (ld64 code-length))
+  (code-dword 0)
+  (read-quoted-bytes)
+  (st32 (sub (ld64 code-length) (add start 4)) (add code start))
+  (resolve-branch skip-offset)
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x05) ; lea rax,[rip+disp32]
+  (code-dword (sub start (add (ld64 code-length) 4)))
+  (code-byte 0x50))
+
+; After parsing the literal into the mapped code segment, skip over its
+; bytes and write them from that location. No heap or stack data is needed.
+(word read-print () 0
+  (local start skip-offset length)
+  (use-effects 4)
+  (token-byte 34)
+  (code-byte 0xe9)
+  (set skip-offset (reserve-displacement))
+  (set start (ld64 code-length))
+  (read-quoted-bytes)
   (token-byte 41)
   (set length (sub (ld64 code-length) start))
   (resolve-branch skip-offset)
@@ -1193,7 +1259,11 @@
   (st64 length (parameter-length-address slot))
   (token-byte 58)
   (skip-space)
-  (expect-text kw-i64)
+  (read-name)
+  (if (streq name-buffer (ld64 name-length) kw-i64)
+    (st8 0 (add parameter-types slot))
+    (do (if (eq (streq name-buffer (ld64 name-length) kw-string) 0) (exit 1))
+        (st8 1 (add parameter-types slot))))
   (st64 (add slot 1) parameter-count))
 
 (word read-effect () 0
@@ -1422,6 +1492,7 @@
     (st64 length (function-length-address slot))
     (read-signature)
     (st64 (ld64 parameter-count) (function-arity-address slot))
+    (copy parameter-types (add function-parameter-types (shl slot 3)) (ld64 parameter-count))
     (st8 (ld64 returns-value) (add function-results slot))
     (st64 (add slot 1) function-count)
     (skip-body)
