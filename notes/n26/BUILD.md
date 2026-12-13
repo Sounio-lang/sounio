@@ -35,3 +35,12 @@ DONE ./notes/n26/n26-note.pdf
 |---|---|
 | n26-note.tex | a5ef80c1dfd99e039a78cf89013f6cb2340edf42eabded8ce0278512f9587bf8 |
 | n26-note.pdf | 811b05862adfa78ccfce7d4ddc986b7a56568423bdb730b9e3db0fb55abf2861 |
+
+## Revision 4 (2026-12-13, authorship)
+- Founder's choice: Dionisio Chiuratto Agourakis added as co-author (Sounio Language Project); first author's affiliation as in N-01 v3; author-contributions section added.
+- 6 pages, no undefined references, no overfull boxes.
+
+| file | sha256 |
+|---|---|
+| n26-note.tex | 56386f19de6c706a675e0e9499c8a9e5a2fb8706f57334cb17c645d71c27a7e9 |
+| n26-note.pdf | ee46ff1cdbd3789ecaa3cd3212c5efc5988a983c212e832236b6537d8695fb71 (md5 8d052d138489f9113bdcd8461e76d066) |
