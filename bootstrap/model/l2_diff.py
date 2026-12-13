@@ -41,6 +41,7 @@ CONDITION_AND_CORPUS_SHA256 = "dc9b47baa7d60381e659919f98896efb675934c357ffe4502
 GLOBAL_ARRAY_CORPUS_SHA256 = "99c5ab1673a3f4ba4a2dbb06b2a8887255eafd5571d63cb639a15bf3427af46d"
 GLOBAL_INITIALIZER_CORPUS_SHA256 = "c05d7cca73deb772f18aa217bb7551293136f25de15d74f2ab5b7b57e0cba539"
 INDEXED_STORE_CORPUS_SHA256 = "5304af6d2242b733c72933ddc394fc754725367b33d31ffc86db40894f79f14b"
+UNIT_HELPER_CORPUS_SHA256 = "af15374e2c9071ee9f399354869e9103e377e769f5de9c170596bfb61698ff90"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -80,6 +81,7 @@ def overflow_message(operator):
 def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False, globals_size=0):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
+    bitwise_ops = {"&": "48 21 c8", "^": "48 31 c8", "|": "48 09 c8"}
 
     def trap_stub(message):
         return (bytes.fromhex("b8 01 00 00 00 bf 02 00 00 00 48 8d 35 13 00 00 00 ba")
@@ -254,6 +256,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 jump_to_division_trap(overflow_message(token))
                 code.extend(bytes.fromhex("48 99 48 f7 f9"))  # cqo; idiv rcx
                 code.append(0x50 if token == "/" else 0x52)
+            elif token in bitwise_ops:
+                code.extend(bytes.fromhex("59 58 " + bitwise_ops[token] + " 50"))
             else:
                 code.extend(bytes.fromhex("59 58 " + binary_ops[token] + " 0f 80"))
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
@@ -1715,6 +1719,41 @@ def check_unit_helpers(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == UNIT_HELPER_CORPUS_SHA256, "the published unit helper corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_bitwise(vm, compiler, work):
+    cases = (
+        ("bitwise-or", "34|10", (34, 10, "|")),
+        ("bitwise-and", "58&47", (58, 47, "&")),
+        ("bitwise-xor", "63^21", (63, 21, "^")),
+        ("bitwise-precedence", "(32 | 2 ^ 9 & 11) - 1",
+         (32, 2, 9, 11, "&", "^", "|", 1, "-")),
+        ("bitwise-after-arithmetic", "40+2 & 63", (40, 2, "+", 63, "&")),
+        ("bitwise-full-width", "if -1 & 0x1_0000_002a == 4294967338 {42} else {0}",
+         (-1, 4294967338, "&", 4294967338, ("if", "==", (42,), (0,)))),
+        ("bitwise-and-short-circuit", "if 43&42==42&&32|10==42 {42} else {0}",
+         (("if", (((43, 42, "&", 42), "=="), ((32, 10, "|", 42), "==")), (42,), (0,)),)),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        digest.update(check_native_case(vm, compiler, None, work, name, source,
+                                        expected_expression_elf(postfix), 42))
+
+    refused = (
+        ("bitwise-missing-right", "42|"),
+        ("bitwise-logical-or-out-of-scope", "if 1<2 || 2<3 {42} else {0}"),
+        ("bitwise-logical-and-needs-comparisons", "42&&2"),
+        ("bitwise-duplicate-xor", "42^^2"),
+        ("bitwise-unknown-value", "42|missing"),
+    )
+    for name, body in refused:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1842,6 +1881,7 @@ def main():
         init_accepted, init_refused, init_digest = check_global_initializers(vm, compiler, work)
         store_accepted, store_refused, store_checks, store_digest = check_indexed_stores(vm, compiler, work)
         unit_accepted, unit_refused, unit_digest = check_unit_helpers(vm, compiler, work)
+        bitwise_accepted, bitwise_refused, bitwise_digest = check_bitwise(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1901,6 +1941,8 @@ def main():
               f"indexed_store_runtime_checks={store_checks} indexed_store_corpus_sha256={store_digest} "
               f"unit_helper_acceptances={unit_accepted} unit_helper_refusals={unit_refused} "
               f"unit_helper_corpus_sha256={unit_digest} "
+              f"bitwise_acceptances={bitwise_accepted} bitwise_refusals={bitwise_refused} "
+              f"bitwise_corpus_sha256={bitwise_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

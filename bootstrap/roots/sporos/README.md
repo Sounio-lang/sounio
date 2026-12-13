@@ -105,7 +105,10 @@ loop_if     = "if" condition "{" loop_item* "}"
               ("else" "if" condition "{" loop_item* "}")*
               ["else" "{" loop_item* "}"] [";"]
 return_stmt = "return" expression
-expression = product (("+" | "-") product)*
+expression = bit_xor ("|" bit_xor)*
+bit_xor    = bit_and ("^" bit_and)*
+bit_and    = additive ("&" additive)*
+additive   = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
 primary     = decimal | binary | octal | hexadecimal | identifier | call
@@ -138,6 +141,8 @@ A literal operand of unary minus can also have magnitude 2⁶³, allowing
 `-9223372036854775808` and `-0x8000_0000_0000_0000`.
 Unary minus binds more tightly than multiplication, division and remainder.
 Binary operators are left associative within their precedence level.
+The bitwise operators `&`, `^`, and `|` operate on all 64 bits, in that
+order of precedence, below arithmetic and above comparisons.
 Signed division truncates toward zero. A nonzero remainder has the sign
 of the dividend. Division and remainder check for a zero divisor and for
 the pair `i64::MIN` and `-1` before executing the native instruction.
@@ -165,7 +170,8 @@ mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
-corpora, as well as the global array, initializer, and indexed store corpora.
+corpora, as well as the global array, initializer, indexed store, and
+unit helper corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

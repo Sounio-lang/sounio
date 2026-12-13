@@ -650,7 +650,7 @@
     (skip-space)
     (set operator (ld64 lookahead))))
 
-(word expression (depth) 0
+(word additive (depth) 0
   (local operator)
   (product depth)
   (while (bor (eq (ld64 lookahead) 43) (eq (ld64 lookahead) 45))
@@ -658,6 +658,32 @@
     (advance)
     (product depth)
     (emit-operator operator)))
+
+(word emit-bitwise (opcode) 0
+  (code-byte 0x59) (code-byte 0x58) ; pop rcx; pop rax
+  (code-byte 0x48) (code-byte opcode) (code-byte 0xc8)
+  (code-byte 0x50)) ; push rax
+
+(word bitwise-and (depth) 0
+  (additive depth)
+  (while (band (eq (ld64 lookahead) 38) (ne (ld64 following-byte) 38))
+    (advance)
+    (additive depth)
+    (emit-bitwise 0x21)))
+
+(word bitwise-xor (depth) 0
+  (bitwise-and depth)
+  (while (eq (ld64 lookahead) 94)
+    (advance)
+    (bitwise-and depth)
+    (emit-bitwise 0x31)))
+
+(word expression (depth) 0
+  (bitwise-xor depth)
+  (while (band (eq (ld64 lookahead) 124) (ne (ld64 following-byte) 124))
+    (advance)
+    (bitwise-xor depth)
+    (emit-bitwise 0x09)))
 
 (word end-statement () 0
   (if (eq (ld64 lookahead) 59)
