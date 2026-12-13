@@ -49,10 +49,11 @@ Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --code-capacity-only`
 to compare the ELF just inside the 32 MiB code limit byte for byte, execute
 it, and verify that a program just beyond the limit is refused.
 
-L2 accepts global declarations and `fn name(...)` helpers in source order,
-followed by `fn main() -> i64 { ... }` and EOF. Global names are visible
-after their declaration. A scalar global has the form `var NAME: i64 = value` and can be
-read or assigned from any function. An array global has the form
+L2 collects global declarations and helper signatures before emitting function
+bodies. A helper can access globals declared later in the file. Global storage
+and initializers follow declaration order. The file ends with
+`fn main() -> i64 { ... }`. A scalar global has the form
+`var NAME: i64 = value` and can be read or assigned from any function. An array global has the form
 `var NAME: [i8; N] = [value; M]` or uses `i64` elements. Both lengths must
 be positive. A zero initializer may use any `M` up to `N`. Other values
 require `M = N`. Initializer values support signed integer literals and
@@ -221,7 +222,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, and assignment syntax corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, and forward global corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

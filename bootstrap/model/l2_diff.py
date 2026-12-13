@@ -61,6 +61,7 @@ BOOL_GROUP_CORPUS_SHA256 = "4fdba3c93b32272897d1d8a79672aa6e9e5cd0063f0e2dd93071
 PRINT_CHAR_CORPUS_SHA256 = "0a547b4a1ccdb80e3bcfa44d60126667200719087263650b24110510e04f13b0"
 ASSIGNMENT_SYNTAX_CORPUS_SHA256 = "5274324ecb100720f42ebbcf86a887dd9ee372b3c4d23ba58cff55607c9a4b71"
 LARGE_ELF_CORPUS_SHA256 = "2ef58d9f35482182e36ad009208db50453140b70d62970e578503196ff71dab7"
+FORWARD_GLOBAL_CORPUS_SHA256 = "cfc0e844030ee0471c1f2bcacf74fa4b74e288fad09db32cfed1af49af24e1fa"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -2749,6 +2750,56 @@ def check_code_capacity(vm, compiler, work):
     return frame_bytes + repetitions * stride, hashlib.sha256(actual[1]).hexdigest()
 
 
+def check_forward_globals(vm, compiler, work):
+    scalar = ("global-scalar", GLOBALS_BASE)
+    scalar_store = ("global-scalar-store", GLOBALS_BASE)
+    byte_load = ("global-load", GLOBALS_BASE, 2, 1)
+    aligned_scalar = ("global-scalar", GLOBALS_BASE + 8)
+    cases = (
+        ("forward-global-initialized-scalar",
+         b"fn inc() -> i64 with Mut {N=N+39; N} var N:i64=3; fn main() -> i64 with Mut {inc()}",
+         (("inc", (scalar, 39, "+", scalar_store, scalar)),),
+         (("global-fill", GLOBALS_BASE, 1, 8, 3), ("call", "inc")), 8, 42),
+        ("forward-globals-interleaved",
+         b"fn calc() -> i64 {A[1]+N} var A:[i8;2]=[-1;2]\n"
+         b"/* between declarations */ fn adjust() -> i64 {calc()+1} "
+         b"var N:i64=42; fn main() -> i64 {adjust()}",
+         (("calc", (1, byte_load, aligned_scalar, "+")), ("adjust", (("call", "calc"), 1, "+"))),
+         (("global-fill", GLOBALS_BASE, 2, 1, -1), ("global-fill", GLOBALS_BASE + 8, 1, 8, 42),
+          ("call", "adjust")), 16, 42),
+        ("forward-global-indexed-write",
+         b"fn set(x:i64) with Mut {B[0 as usize]=x;} var B:[i64;1]=[0;1]; "
+         b"fn main() -> i64 with Mut {set(42); B[0]}",
+         (("set", (0, ("global-store-address", GLOBALS_BASE, 1, 8), ("parameter", 1, 0),
+                   ("global-store", 8)), False),),
+         (42, ("unit-call", "set", 1), 0, ("global-load", GLOBALS_BASE, 1, 8)), 8, 42),
+        ("forward-global-array-bounds",
+         b"fn f() -> i64 {A[2]} var A:[i8;2]=[0;2]; fn main() -> i64 {f()}",
+         (("f", (2, byte_load)),), (("call", "f"),), 2, 1),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, storage, status in cases:
+        expected = expected_expression_elf(postfix, functions=functions, globals_size=storage)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, status))
+
+    refused = (
+        ("forward-global-is-not-scalar",
+         b"fn f() -> i64 {A} var A:[i64;1]=[0;1]; fn main() -> i64 {f()}"),
+        ("forward-global-missing-effect",
+         b"fn f() with Panic {N=42;} var N:i64=0; fn main() -> i64 {42}"),
+        ("forward-global-duplicate",
+         b"fn f() -> i64 {N} var N:i64=0; var N:i64=1; fn main() -> i64 {f()}"),
+        ("forward-global-call-collision",
+         b"fn f() -> i64 {N} var N:i64=0; fn N() -> i64 {42} fn main() -> i64 {f()}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == FORWARD_GLOBAL_CORPUS_SHA256, "the published forward global corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2899,6 +2950,7 @@ def main():
         assignment_accepted, assignment_refused, assignment_digest = check_assignment_syntax(vm, compiler, work)
         large_elf_digest = check_large_elf_layout(vm, compiler, work)
         check_large_call_table(vm, compiler, work)
+        forward_data_accepted, forward_data_refused, forward_data_digest = check_forward_globals(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2994,6 +3046,8 @@ def main():
               f"assignment_syntax_acceptances={assignment_accepted} assignment_syntax_refusals={assignment_refused} "
               f"assignment_syntax_corpus_sha256={assignment_digest} "
               f"large_call_acceptances=1 large_elf_acceptances=2 large_elf_corpus_sha256={large_elf_digest} "
+              f"forward_global_acceptances={forward_data_accepted} forward_global_refusals={forward_data_refused} "
+              f"forward_global_corpus_sha256={forward_data_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -89,6 +89,8 @@
 (data global-offsets i64 1024)
 (data global-values i64 1024)
 (data global-fixups i64 1024)
+(data global-source-ends i64 1024)
+(data next-global-to-skip i64 1)
 (data global-count i64 1)
 (data globals-size i64 1)
 (data helper-body i64 1)
@@ -1730,23 +1732,33 @@
   (st64 offset (global-field global-offsets slot))
   (st64 value (global-field global-values slot))
   (st64 size globals-size)
+  ; source-position includes the two prefetched bytes whenever present.
+  (st64 (sub (ld64 source-position)
+            (add (ne (ld64 lookahead) -1) (ne (ld64 following-byte) -1)))
+    (global-field global-source-ends slot))
   (st64 (add slot 1) global-count))
 
-(word read-next-function-name () 0
-  (skip-space)
-  (read-name)
-  (while (var-name)
-    (read-global)
-    (skip-space)
-    (read-name))
-  (read-function-name))
-
-(word rewind-source () 0
-  (st64 0 source-position)
+(word seek-source (position) 0
+  (st64 position source-position)
   (st64 0 lookahead)
   (st64 0 line-break)
   (st64 (read-byte) following-byte)
   (advance))
+
+(word read-next-function-name (collect-globals) 0
+  (local slot)
+  (skip-space)
+  (read-name)
+  (while (var-name)
+    (if collect-globals
+      (read-global)
+      (do (set slot (ld64 next-global-to-skip))
+          (if (leu (ld64 global-count) slot) (exit 1))
+          (seek-source (ld64 (global-field global-source-ends slot)))
+          (st64 (add slot 1) next-global-to-skip)))
+    (skip-space)
+    (read-name))
+  (read-function-name))
 
 ; Skip strings and comments as single lexical regions. Body syntax and
 ; string escapes are validated during emission.
@@ -1777,7 +1789,7 @@
 
 (word collect-signatures () 0
   (local slot length)
-  (read-next-function-name)
+  (read-next-function-name 1)
   (while (eq (main-name) 0)
     (set slot (ld64 function-count))
     (if (leu 2048 slot) (exit 1))
@@ -1791,13 +1803,10 @@
     (st8 (ld64 returns-value) (add function-results slot))
     (st64 (add slot 1) function-count)
     (skip-body)
-    (read-next-function-name))
+    (read-next-function-name 1))
   (read-main-signature)
   (skip-body)
-  (check-source-end)
-  ; Replay global declarations at their original source locations.
-  (st64 0 global-count)
-  (st64 0 globals-size))
+  (check-source-end))
 
 (word resolve-calls () 0
   (local call site slot)
@@ -1832,14 +1841,14 @@
 
 (word read-program () 0
   (load-source)
-  (rewind-source)
+  (seek-source 0)
   (collect-signatures)
-  (rewind-source)
+  (seek-source 0)
   (st64 1 helper-body)
-  (read-next-function-name)
+  (read-next-function-name 0)
   (while (eq (main-name) 0)
     (read-helper)
-    (read-next-function-name))
+    (read-next-function-name 0))
   (st64 0 helper-body)
   (read-main-signature)
   (st64 (ld64 function-count) current-function)
