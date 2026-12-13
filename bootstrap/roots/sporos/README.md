@@ -175,11 +175,13 @@ A call can target any helper, including itself or one defined later, and
 requires the declared number of arguments. The opening parenthesis must
 follow the name on the same line. Arguments are evaluated left to
 right and passed in one stack slot each. The compiler supports
-2,048 helpers, 256 bindings per function, and 64-byte identifiers. Decimal, binary,
-octal, and hexadecimal literal magnitudes range from zero through `i64::MAX`.
-One underscore may separate any two consecutive digits in the literal's base.
-A literal operand of unary minus can also have magnitude 2⁶³, allowing
-`-9223372036854775808` and `-0x8000_0000_0000_0000`.
+2,048 helpers, 256 bindings per function, and 64-byte identifiers. Decimal
+integer literals range from zero through `i64::MAX`. Binary, octal, and
+hexadecimal literals can spell any 64-bit pattern, interpreted as a signed
+`i64`. One underscore may separate any two consecutive digits in the
+literal's base. A literal directly after unary minus is a magnitude
+limited to 2⁶³, allowing `-9223372036854775808` and
+`-0x8000_0000_0000_0000`.
 Unary minus binds more tightly than multiplication, division and remainder.
 Binary operators are left associative within their precedence level.
 The bitwise operators `&`, `^`, and `|` operate on all 64 bits, in that
@@ -230,7 +232,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, and local array corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, and radix bit pattern corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

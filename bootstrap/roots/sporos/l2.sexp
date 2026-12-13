@@ -295,6 +295,9 @@
   (if (eq prefix 120) (ret 16))
   0)
 
+(word number-radix () 1
+  (if (eq (ld64 lookahead) 48) (literal-radix (ld64 following-byte)) 0))
+
 ; At least one digit has been consumed, so an underscore may precede the next.
 (word read-literal-tail (limit radix result) 1
   (local digit separated)
@@ -953,7 +956,9 @@
 
 (word read-number (limit negative) 0
   (local radix whole remainder denominator digit bits)
-  (set radix (if (eq (ld64 lookahead) 48) (literal-radix (ld64 following-byte)) 0))
+  (set radix (number-radix))
+  ; A based literal without unary minus can spell any i64 bit pattern.
+  (if (band (ne radix 0) (eq negative 0)) (set limit -1))
   (set whole (read-literal limit))
   (if (ne (ld64 lookahead) 46)
     (do (emit-literal (if negative (neg whole) whole)) (ret)))
@@ -1780,7 +1785,7 @@
     (do (advance)
         (skip-space)
         (ret (neg (read-literal 0x8000000000000000)))))
-  (read-literal 0x7fffffffffffffff))
+  (read-literal (if (number-radix) -1 0x7fffffffffffffff)))
 
 (word read-constant-initializer () 1
   (local value right result operator signs)
