@@ -111,9 +111,11 @@ loop_if     = "if" condition "{" loop_item* "}"
 return_stmt = "return" expression
 expression = bit_xor ("|" bit_xor)*
 bit_xor    = bit_and ("^" bit_and)*
-bit_and    = additive ("&" additive)*
+bit_and    = shift ("&" shift)*
+shift      = additive (("<<" | ">>") additive)*
 additive   = product (("+" | "-") product)*
-product    = unary (("*" | "/" | "%") unary)*
+product    = cast (("*" | "/" | "%") cast)*
+cast       = unary ("as" "i64")*
 unary      = "-" unary | primary
 primary     = decimal | binary | octal | hexadecimal | identifier | call
               | identifier index | "(" expression ")" | conditional
@@ -147,6 +149,11 @@ Unary minus binds more tightly than multiplication, division and remainder.
 Binary operators are left associative within their precedence level.
 The bitwise operators `&`, `^`, and `|` operate on all 64 bits, in that
 order of precedence, below arithmetic and above comparisons.
+Shifts bind between arithmetic and bitwise AND. Left shift retains the
+low 64 bits, and signed right shift preserves the sign bit. L2 exits with
+status 1 on a shift count outside 0 through 63. The `as i64` cast can
+follow an operand on the same line. It preserves the value of an integer
+operand, including an already sign-extended byte load.
 Signed division truncates toward zero. A nonzero remainder has the sign
 of the dividend. Division and remainder check for a zero divisor and for
 the pair `i64::MIN` and `-1` before executing the native instruction.
@@ -175,7 +182,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
-unit helper corpora, plus the bitwise expression corpus.
+unit helper corpora, plus the bitwise expression and body conditional corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

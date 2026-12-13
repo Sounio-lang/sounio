@@ -43,6 +43,7 @@ GLOBAL_INITIALIZER_CORPUS_SHA256 = "c05d7cca73deb772f18aa217bb7551293136f25de15d
 INDEXED_STORE_CORPUS_SHA256 = "5304af6d2242b733c72933ddc394fc754725367b33d31ffc86db40894f79f14b"
 UNIT_HELPER_CORPUS_SHA256 = "af15374e2c9071ee9f399354869e9103e377e769f5de9c170596bfb61698ff90"
 BITWISE_CORPUS_SHA256 = "f74388b19a5f59331028158d8b63ae734e63df4eb29f74fe6e9b6360d62acab6"
+BODY_IF_CORPUS_SHA256 = "55ae5316d7a4b2db08785312118491e14dca9e997d585d17c26eedb45c4b6adf"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -257,6 +258,10 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 jump_to_division_trap(overflow_message(token))
                 code.extend(bytes.fromhex("48 99 48 f7 f9"))  # cqo; idiv rcx
                 code.append(0x50 if token == "/" else 0x52)
+            elif token in ("<<", ">>"):
+                code.extend(bytes.fromhex("59 58 48 83 f9 40 72 0c"))
+                code.extend(exit_failure)
+                code.extend(bytes.fromhex("48 d3 e0 50" if token == "<<" else "48 d3 f8 50"))
             elif token in bitwise_ops:
                 code.extend(bytes.fromhex("59 58 " + bitwise_ops[token] + " 50"))
             else:
@@ -1661,7 +1666,7 @@ def check_indexed_stores(vm, compiler, work):
         ("indexed-write-to-scalar", b"var A: i64=0; fn main() -> i64 {A[0]=42; 42}"),
         ("indexed-write-to-shadow", array64 + b"fn main() -> i64 {var A=0; A[0]=42; 42}"),
         ("indexed-write-missing-value", array64 + b"fn main() -> i64 {A[0]=; 42}"),
-        ("indexed-cast-requires-usize", array64 + b"fn main() -> i64 {A[0 as i64]}"),
+        ("indexed-cast-unsupported-target", array64 + b"fn main() -> i64 {A[0 as i32]}"),
         ("indexed-cast-respects-token-boundary", array64 + b"fn main() -> i64 {A[0 asusize]}"),
     )
     for name, source in refused:
@@ -1806,7 +1811,49 @@ def check_body_conditionals(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
-    return len(cases), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BODY_IF_CORPUS_SHA256, "the published body conditional corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_shifts_and_casts(vm, compiler, work):
+    cases = (
+        ("shift-left", b"fn main() -> i64 {21 << 1}", (21, 1, "<<"), 0),
+        ("shift-right-signed", b"fn main() -> i64 {(-3 >> 1) + 44}", (-3, 1, ">>", 44, "+"), 0),
+        ("shift-precedence", b"fn main() -> i64 {1+20<<1 & 63}", (1, 20, "+", 1, "<<", 63, "&"), 0),
+        ("shift-boundary-and-associativity", b"fn main() -> i64 {(-1 << 63 >> 63) + 43}",
+         (-1, 63, "<<", 63, ">>", 43, "+"), 0),
+        ("shift-in-comparison", b"fn main() -> i64 {if 84>>1<=42 {42} else {0}}",
+         (84, 1, ">>", 42, ("if", "<=", (42,), (0,))), 0),
+        ("cast-i8-load-to-i64",
+         b"var A:[i8;1]=[-2;1]; fn main() -> i64 {(A[0 as usize] as i64 >> 0) + 44}",
+         (("global-fill", GLOBALS_BASE, 1, 1, -2), 0, ("global-load", GLOBALS_BASE, 1, 1),
+          0, ">>", 44, "+"), 1),
+        ("cast-after-pending-global-load", b"var A:[i64;1]=[42;1]; fn main() -> i64 {A[0] as i64}",
+         (("global-fill", GLOBALS_BASE, 1, 8, 42), 0, ("global-load", GLOBALS_BASE, 1, 8)), 8),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, storage in cases:
+        expected = expected_expression_elf(postfix, globals_size=storage)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    runtime_refused = (("shift-negative-count", ">>", -1), ("shift-count-equals-width", "<<", 64))
+    for name, operator, count in runtime_refused:
+        source = f"fn main() -> i64 {{42 {operator} {count}}}".encode("ascii")
+        expected = expected_expression_elf((42, count, operator))
+        check_native_case(vm, compiler, None, work, name, source, expected, 1)
+
+    refused = (
+        ("shift-missing-right", b"fn main() -> i64 {42 >>}"),
+        ("shift-split-token", b"fn main() -> i64 {21 </* gap */< 1}"),
+        ("cast-unsupported-target", b"fn main() -> i64 {42 as i32}"),
+        ("cast-usize-outside-index", b"fn main() -> i64 {42 as usize}"),
+        ("cast-usize-nonterminal", b"var A:[i64;2]=[0;2]; fn main() -> i64 {A[0 as usize+1]}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    return len(cases), len(refused), len(runtime_refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -1935,6 +1982,7 @@ def main():
         unit_accepted, unit_refused, unit_digest = check_unit_helpers(vm, compiler, work)
         bitwise_accepted, bitwise_refused, bitwise_digest = check_bitwise(vm, compiler, work)
         body_if_accepted, body_if_refused, body_if_digest = check_body_conditionals(vm, compiler, work)
+        shift_accepted, shift_refused, shift_runtime, shift_digest = check_shifts_and_casts(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1998,6 +2046,8 @@ def main():
               f"bitwise_corpus_sha256={bitwise_digest} "
               f"body_if_acceptances={body_if_accepted} body_if_refusals={body_if_refused} "
               f"body_if_corpus_sha256={body_if_digest} "
+              f"shift_cast_acceptances={shift_accepted} shift_cast_refusals={shift_refused} "
+              f"shift_cast_runtime_checks={shift_runtime} shift_cast_corpus_sha256={shift_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

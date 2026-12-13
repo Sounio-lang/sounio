@@ -577,16 +577,19 @@
   (use-effects (ld8 (add function-effects slot)))
   (emit-call slot arity))
 
+(word read-cast-type () 0
+  (read-name)
+  (if (eq (streq name-buffer (ld64 name-length) kw-as) 0) (exit 1))
+  (skip-space)
+  (read-name))
+
 (word read-global-index (depth) 0
   (if (leu 256 depth) (exit 1))
   (token-byte 91)
   (expression (add depth 1))
   (skip-space)
   (if (name-start (ld64 lookahead))
-    (do (read-name)
-        (if (eq (streq name-buffer (ld64 name-length) kw-as) 0) (exit 1))
-        (skip-space)
-        (read-name)
+    (do (read-cast-type)
         (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))))
   ; A Linux x86-64 usize preserves the bits of the i64 index.
   (token-byte 93))
@@ -644,14 +647,26 @@
     (do (unary (add depth 1))
         (emit-negation))))
 
+(word cast-operand (depth) 0
+  (unary depth)
+  (skip-space)
+  (while (band (eq (ld64 line-break) 0) (byte-pair 97 115))
+    (read-cast-type)
+    (skip-space)
+    (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
+      (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
+          ; usize is supported at the end of a checked index only.
+          (if (ne (ld64 lookahead) 93) (exit 1))
+          (ret)))))
+
 (word product (depth) 0
   (local operator)
-  (unary depth)
+  (cast-operand depth)
   (skip-space)
   (set operator (ld64 lookahead))
   (while (bor (eq operator 42) (bor (eq operator 47) (eq operator 37)))
     (advance)
-    (unary depth)
+    (cast-operand depth)
     (if (eq operator 42) (emit-operator operator) (emit-division operator))
     (skip-space)
     (set operator (ld64 lookahead))))
@@ -670,11 +685,29 @@
   (code-byte 0x48) (code-byte opcode) (code-byte 0xc8)
   (code-byte 0x50)) ; push rax
 
-(word bitwise-and (depth) 0
+(word emit-shift (operator) 0
+  (code-byte 0x59) (code-byte 0x58) ; pop count, then value
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf9) (code-byte 64) ; cmp rcx, 64
+  (code-byte 0x72) (code-byte 12) ; unsigned count below width
+  (emit-exit-one)
+  (code-byte 0x48) (code-byte 0xd3)
+  (code-byte (if (eq operator 60) 0xe0 0xf8)) ; shl or sar
+  (code-byte 0x50))
+
+(word shifts (depth) 0
+  (local operator)
   (additive depth)
+  (while (bor (byte-pair 60 60) (byte-pair 62 62))
+    (set operator (ld64 lookahead))
+    (advance) (advance)
+    (additive depth)
+    (emit-shift operator)))
+
+(word bitwise-and (depth) 0
+  (shifts depth)
   (while (band (eq (ld64 lookahead) 38) (ne (ld64 following-byte) 38))
     (advance)
-    (additive depth)
+    (shifts depth)
     (emit-bitwise 0x21)))
 
 (word bitwise-xor (depth) 0
