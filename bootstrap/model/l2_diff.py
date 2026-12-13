@@ -59,6 +59,7 @@ PRINT_INT_CORPUS_SHA256 = "dd965918db80b5a8612b2c019aacaa77b60aba14f3aea3c772536
 BOOL_LOCAL_CORPUS_SHA256 = "f8fd0f6975853b5cd9a8988b6629eb1d64c6c080b47ccdbd04d8f8b2ed85afe9"
 BOOL_GROUP_CORPUS_SHA256 = "4fdba3c93b32272897d1d8a79672aa6e9e5cd0063f0e2dd93071d9e37a933e7c"
 PRINT_CHAR_CORPUS_SHA256 = "0a547b4a1ccdb80e3bcfa44d60126667200719087263650b24110510e04f13b0"
+ASSIGNMENT_SYNTAX_CORPUS_SHA256 = "5274324ecb100720f42ebbcf86a887dd9ee372b3c4d23ba58cff55607c9a4b71"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -2632,6 +2633,53 @@ def check_print_char(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_assignment_syntax(vm, compiler, work):
+    array = b"var A: [i64; 1] = [0; 1]; "
+    address = ("global-store-address", GLOBALS_BASE, 1, 8)
+    load = ("global-load", GLOBALS_BASE, 1, 8)
+    store = ("global-store", 8)
+    flag = (((1,), "bool"),)
+    write = (0, address, 42, store)
+    cases = (
+        ("indexed-command-followed-by-return",
+         array + b"fn set() with Mut {if true {A[0]=42  return} A[0]=0;} "
+         b"fn main() -> i64 with Mut {set(); A[0]}",
+         (("set", (("loop-if", (), flag, (*write, "return")), 0, address, 0, store), False),),
+         (("unit-call", "set"), 0, load), 42),
+        ("indexed-command-followed-by-indexed-command",
+         array + b"fn main() -> i64 {if true {A[0]=21 A[0]=A[0]*2} A[0]}",
+         (), (("loop-if", (), flag, (0, address, 21, store, 0, address, 0, load, 2, "*", store)),
+              0, load), 42),
+        ("indexed-command-bounds-first",
+         array + b"fn main() -> i64 {if true {A[-1]=1/0  return 42} 42}",
+         (), (("loop-if", (), flag, (-1, address, 1, 0, "/", store, 42, "return")), 42), 1),
+        ("parameter-equality-tail",
+         array + b"fn same(x: i64) -> bool {x == 42} fn main() -> i64 {if same(42) {42} else {0}}",
+         (("same", (("bool-value", (((("parameter", 1, 0), 42), "=="),)),)),),
+         (("if", (((42, ("call", "same", 1)), "bool"),), (42,), (0,)),), 42),
+        ("indexed-equality-tail",
+         array + b"fn empty() -> bool {A[0] == 0} fn main() -> i64 {if empty() {42} else {0}}",
+         (("empty", (("bool-value", (((0, load, 0), "=="),)),)),),
+         (("if", ((((("call", "empty"),), "bool"),)), (42,), (0,)),), 42),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, status in cases:
+        expected = expected_expression_elf(postfix, functions=functions, globals_size=8)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, status))
+
+    refused = (
+        ("indexed-command-needs-gap", array + b"fn main() -> i64 {if true {A[0]=42return 42} 42}"),
+        ("indexed-command-needs-top-level-separator", array + b"fn main() -> i64 {A[0]=42 A[0]}"),
+        ("indexed-command-unknown-statement", array + b"fn main() -> i64 {if true {A[0]=42 garbage} 42}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == ASSIGNMENT_SYNTAX_CORPUS_SHA256, "the published assignment syntax corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2773,6 +2821,7 @@ def main():
         bool_local_accepted, bool_local_refused, bool_local_digest = check_bool_locals(vm, compiler, work)
         group_accepted, group_refused, group_digest = check_bool_groups(vm, compiler, work)
         char_accepted, char_refused, char_digest = check_print_char(vm, compiler, work)
+        assignment_accepted, assignment_refused, assignment_digest = check_assignment_syntax(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2865,6 +2914,8 @@ def main():
               f"bool_group_corpus_sha256={group_digest} "
               f"print_char_acceptances={char_accepted} print_char_refusals={char_refused} "
               f"print_char_corpus_sha256={char_digest} "
+              f"assignment_syntax_acceptances={assignment_accepted} assignment_syntax_refusals={assignment_refused} "
+              f"assignment_syntax_corpus_sha256={assignment_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

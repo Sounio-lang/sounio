@@ -1295,13 +1295,22 @@
   (if (eq (ld64 (global-field global-counts slot)) 0) (exit 1))
   slot)
 
+(word assignment-start () 1
+  (band (eq (ld64 lookahead) 61) (ne (ld64 following-byte) 61)))
+
+(word end-assignment (depth) 0
+  ; Command blocks can continue with another whitespace-separated command.
+  (if (eq (band (ne depth 0) (band (name-start (ld64 lookahead))
+                (whitespace (ld8 (add source-bytes (sub (ld64 source-position) 3)))))) 0)
+    (end-statement)))
+
 (word read-indexed-store (slot depth) 0
   (use-effects 1)
   (token-byte 61)
   (emit-indexed-store-address slot)
   (expression depth)
   (require-expression-type 0)
-  (end-statement)
+  (end-assignment depth)
   (emit-indexed-store slot))
 
 (word read-assignment (depth) 0
@@ -1326,10 +1335,7 @@
   (if (eq type 3)
     (read-bool-expression depth)
     (do (expression depth) (require-expression-type type)))
-  ; Command blocks can continue with another whitespace-separated command.
-  (if (eq (band (ne depth 0) (band (name-start (ld64 lookahead))
-                (whitespace (ld8 (add source-bytes (sub (ld64 source-position) 3)))))) 0)
-    (end-statement))
+  (end-assignment depth)
   (if global (emit-scalar-store slot) (emit-local-store slot)))
 
 (word jump-to (target) 0
@@ -1441,7 +1447,7 @@
     (do (set slot (indexed-global))
         (read-global-index depth)
         (skip-space)
-        (if (eq (ld64 lookahead) 61)
+        (if (assignment-start)
           (do (read-indexed-store slot depth) (ret 1)))
         (emit-global-load slot)
         (st64 1 pending-primary)
@@ -1449,7 +1455,7 @@
   (st64 1 pending-name)
   (bor (bor (bor (let-name) (var-name)) (bor (while-name) (return-name)))
     (bor (bor (break-name) (continue-name))
-      (bor (eq (ld64 lookahead) 61) (ne (unit-call-slot) -1)))))
+      (bor (assignment-start) (ne (unit-call-slot) -1)))))
 
 (word read-body-if (depth) 1
   (local false-sites)
@@ -1500,13 +1506,13 @@
                 (if (bor (let-name) writable)
                   (read-binding writable 0)
                   (do (skip-space)
-                      (if (eq (ld64 lookahead) 61)
+                      (if (assignment-start)
                         (read-assignment 0)
                         (if (eq (ld64 lookahead) 91)
                           (do (set slot (indexed-global))
                               (read-global-index 0)
                               (skip-space)
-                              (if (eq (ld64 lookahead) 61)
+                              (if (assignment-start)
                                 (read-indexed-store slot 0)
                                 (do (emit-global-load slot)
                                     (st64 1 pending-primary)
