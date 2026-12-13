@@ -208,7 +208,7 @@ theorem G2_explicit_counterexample (c : GroupColumn) :
   · simp [y, single]
   · simp [projectedCov, Model.cov, M, x, y, single, rsum, Rat.add_zero]
 
-theorem G3_aggregation_after_close (M : Model) (c : GroupColumn)
+theorem linearized_after_fold (M : Model) (c : GroupColumn)
     (x y : FactoredValue) (a b : Rat) :
     M.var (linearized a (foldColumn M c.source x) b (foldColumn M c.source y)) =
       M.var (linearized a x b y) := rfl
@@ -221,11 +221,20 @@ def foldInput (M : Model) (c : GroupColumn) (x : BoundaryInput registry) :
 
 /-- Folded and open operands take the same admission path and produce the
     same aggregate. The aggregate's full lineage includes the folded column. -/
-theorem G3_gated_aggregation_after_close (M : Model) (c : GroupColumn)
+theorem G3_aggregation_after_close (M : Model) (c : GroupColumn)
     (A : Authority) (history : List ScopeEvent) (scope : ScopeBindings)
     (x y : BoundaryInput registry) :
     boundaryCombine A history scope (foldInput M c x) (foldInput M c y) =
       boundaryCombine A history scope x y := rfl
+
+theorem G3_gated_aggregation_after_close (M : Model) (c : GroupColumn)
+    (A : Authority) (history : List ScopeEvent) (scope : ScopeBindings)
+    (x y : BoundaryInput registry) (v : FactoredValue)
+    (h : boundaryCombine A history scope x y = some v) :
+    boundaryCombine A history scope (foldInput M c x) (foldInput M c y) = some v ∧
+      M.var v = M.var x.value + M.var y.value :=
+  ⟨(G3_aggregation_after_close M c A history scope x y).trans h,
+    boundary_model_var_sum A history scope M x y v h⟩
 
 /-! W5: two patients, two samples, a global population factor, group-level
 patient effects, and private sample noise. -/
