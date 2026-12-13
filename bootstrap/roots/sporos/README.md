@@ -49,6 +49,30 @@ Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --code-capacity-only`
 to compare the ELF just inside the 32 MiB code limit byte for byte, execute
 it, and verify that a program just beyond the limit is refused.
 
+### Verify the whole-source bootstrap
+
+Prepare an input packet from the repository root, then run the verification
+on a Linux x86-64 CPU worker with the packet staged in worker-local scratch.
+Both paths below must be new directories.
+
+```sh
+MSIZE=268435456 python3 bootstrap/model/l2_ddc.py prepare /path/to/packet
+python3 /path/to/packet/l2_ddc.py verify /path/to/packet /path/to/results
+```
+
+Preparation checks the L1 fixed point, validates the L2 SPR1 image and
+compiles the full `lean_single.sio` twice for byte equality. The reference
+seed defaults to `bin/souc-lean-single-x86_64`. An archived seed can be
+supplied with `--seed` and `--seed-receipt`. Verification compiles the
+same source with the reference seed and the L2-built compiler, compares
+the results byte for byte, then repeats through generation 7. The gate
+records function intervals from `--debug-fn-map` and checks that enabling
+the map leaves the ELF bytes unchanged. It writes `receipt.json` and
+`function-intervals.tsv` to the results directory. The independent
+`l2_diff.py --no-lean-single` gate covers the L2 language corpus.
+
+### Supported source
+
 L2 collects global declarations and helper signatures before emitting function
 bodies. A helper can access globals declared later in the file. Global storage
 and initializers follow declaration order. The file ends with
