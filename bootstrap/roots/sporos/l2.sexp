@@ -611,35 +611,6 @@
 
 (forward read-call (slot depth) 0)
 
-; A bool literal, local, parameter, or bool-returning call leaves a canonical value.
-; Otherwise retain the scanned name for the ordinary integer expression.
-(word read-bool-atom (depth) 1
-  (local slot)
-  (skip-space)
-  (if (ld64 pending-primary) (ret 0))
-  (if (eq (bor (ld64 pending-name) (name-start (ld64 lookahead))) 0) (ret 0))
-  (if (ld64 pending-name) (st64 0 pending-name) (read-name))
-  (if (streq name-buffer (ld64 name-length) kw-true)
-    (do (emit-literal 1) (ret 1)))
-  (if (streq name-buffer (ld64 name-length) kw-false)
-    (do (emit-literal 0) (ret 1)))
-  (skip-space)
-  (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
-    (do (set slot (find-function))
-        (if (ne slot -1)
-          (if (eq (ld8 (add function-results slot)) 2)
-            (do (advance) (read-call slot depth) (ret 1)))))
-    (do (set slot (find-local))
-        (if (ne slot -1)
-          (if (eq (ld8 (add local-types slot)) 3)
-            (do (emit-local slot) (ret 1)))
-          (do (set slot (find-parameter))
-              (if (ne slot -1)
-                (if (eq (ld8 (add parameter-types slot)) 3)
-                  (do (emit-parameter slot) (ret 1))))))))
-  (st64 1 pending-name)
-  0)
-
 (word bool-prefix-level (level) 1
   (skip-space)
   (while (band (eq (ld64 lookahead) 33) (ne (ld64 following-byte) 61))
@@ -688,12 +659,6 @@
   (read-inferred-expression (add depth 1))
   (token-byte 41))
 
-(word read-bool-operand (depth) 0
-  (skip-space)
-  (if (eq (ld64 lookahead) 40)
-    (do (read-group depth) (require-expression-type 3))
-    (if (eq (read-bool-atom depth) 0) (exit 1))))
-
 (word emit-integer-comparison (opcode false-sites) 1
   (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
   (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
@@ -705,26 +670,26 @@
 (word condition-branch (depth false-sites allow-number) 1
   (local opcode level right-level type)
   (set level (bool-prefix-level depth))
-  (if (eq (read-bool-atom level) 0)
-    (do (expression level)
-        (set type (ld64 expression-type))
-        (if (ne type 3)
-          (do (if (ne level depth) (exit 1))
-              (if (band allow-number
-                    (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
-                             (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
-                (ret -1))
-              (set opcode (false-comparison))
-              (expression depth)
-              (require-expression-type type)
-              (ret (if (eq type 2) (emit-float-condition opcode false-sites)
-                                   (emit-integer-comparison opcode false-sites)))))))
+  (expression level)
+  (set type (ld64 expression-type))
+  (if (ne type 3)
+    (do (if (ne level depth) (exit 1))
+        (if (band allow-number
+              (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
+                       (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
+          (ret -1))
+        (set opcode (false-comparison))
+        (expression depth)
+        (require-expression-type type)
+        (ret (if (eq type 2) (emit-float-condition opcode false-sites)
+                             (emit-integer-comparison opcode false-sites)))))
   (skip-space)
   (if (bor (byte-pair 61 61) (byte-pair 33 61))
     (do (set opcode (false-comparison))
         (flip-bool-if-negated depth level)
         (set right-level (bool-prefix-level depth))
-        (read-bool-operand right-level)
+        (expression right-level)
+        (require-expression-type 3)
         (flip-bool-if-negated depth right-level)
         (skip-space)
         (ret (emit-integer-comparison opcode false-sites))))
@@ -891,6 +856,10 @@
 (word named-primary (depth) 0
   (local slot type)
   (if (if-name) (do (conditional depth) (ret)))
+  (if (streq name-buffer (ld64 name-length) kw-true)
+    (do (st64 3 expression-type) (emit-literal 1) (ret)))
+  (if (streq name-buffer (ld64 name-length) kw-false)
+    (do (st64 3 expression-type) (emit-literal 0) (ret)))
   (skip-space)
   ; A newline can end a let initializer before the next parenthesized form.
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
@@ -901,10 +870,10 @@
                 (read-string-intrinsic depth))
               (ret)))
         (set type (ld8 (add function-results slot)))
-        (if (eq (bor (eq type 1) (eq type 3)) 0) (exit 1))
+        (if (eq type 0) (exit 1))
         (advance)
         (read-call slot depth)
-        (st64 (if (eq type 3) 2 0) expression-type)
+        (st64 (if (eq type 1) 0 (if (eq type 2) 3 2)) expression-type)
         (ret)))
   (set slot (find-local))
   (if (ne slot -1)
@@ -913,13 +882,12 @@
               (emit-indexed-load (bnot slot))
               (ret)))
         (set type (ld8 (add local-types slot)))
-        (if (eq type 3) (exit 1))
         (st64 type expression-type)
         (emit-local slot) (ret)))
   (set slot (find-parameter))
   (if (ne slot -1)
     (do (set type (ld8 (add parameter-types slot)))
-        (if (ne (band type 1) 0) (exit 1)) ; string and bool are separate expression forms
+        (if (eq type 1) (exit 1)) ; strings have separate argument syntax
         (st64 type expression-type)
         (emit-parameter slot)
         (ret)))
@@ -1041,11 +1009,14 @@
     (skip-space)
     (if (streq name-buffer (ld64 name-length) kw-f64)
       (cast-to-f64)
-      (do (require-expression-type 0)
-          (if (streq name-buffer (ld64 name-length) kw-i8)
-            (do (code-byte 0x58) (code-byte 0x48) (code-byte 0x0f)
-                (code-byte 0xbe) (code-byte 0xc0) (code-byte 0x50)) ; sign-extend al to rax
-            (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
+      (if (streq name-buffer (ld64 name-length) kw-i64)
+        (do (if (eq (ld64 expression-type) 3)
+              (st64 0 expression-type) ; bool uses canonical 0 or 1 on the stack
+              (require-expression-type 0)))
+        (do (require-expression-type 0)
+            (if (streq name-buffer (ld64 name-length) kw-i8)
+              (do (code-byte 0x58) (code-byte 0x48) (code-byte 0x0f)
+                  (code-byte 0xbe) (code-byte 0xc0) (code-byte 0x50)) ; sign-extend al to rax
               (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
                   ; usize is supported at the end of a checked index only.
                   (if (ne (ld64 lookahead) 93) (exit 1))

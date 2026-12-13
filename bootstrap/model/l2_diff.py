@@ -68,6 +68,7 @@ LOCAL_ARRAY_CORPUS_SHA256 = "90acb032daeb84e712334ffdadb6153b1d7d949823bc594c545
 RADIX_MASK_CORPUS_SHA256 = "45fcff5ddc379c436a1725ae9d0c764e94a19081f04b2804c915ef7753dc87eb"
 ADJACENT_CALL_CORPUS_SHA256 = "a7b8f5ea0e475ff99fc9976fc2ce3fe8b731598c6062a482f2c0d7d854999684"
 F64_CONVERSION_CORPUS_SHA256 = "abc9e72e72ad2886a0f6da313335fff8ef6b64f54057915a1e2298fa46dfe46c"
+BOOL_CAST_CORPUS_SHA256 = "42b81d4686a3327d80f0f21999e0c997ef9f0f517d11b5764e7c8296192a2b00"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -3115,6 +3116,47 @@ def check_float_conversions(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_bool_casts(vm, compiler, work):
+    parameter = ("parameter", 1, 0)
+    truth = (((1,), "bool"),)
+    cases = (
+        ("bool-call-to-i64-into-binding",
+         b"fn matched(v:i64) -> bool {v==42} fn main() -> i64 {let hit=matched(42) as i64; "
+         b"let miss=matched(0) as i64; hit*42+miss}",
+         (("matched", (("bool-value", (((parameter, 42), "=="),)),)),),
+         (42, ("call", "matched", 1), 0, ("call", "matched", 1),
+          ("load", 0), 42, "*", ("load", 1), "+"), True),
+        ("bool-literal-to-i64-precedence",
+         b"fn main() -> i64 {if true as i64 == 1 {42 + false as i64} else {0}}",
+         (), (1, 1, ("if", "==", (42, 0, "+"), (0,))), False),
+        ("bool-param-to-i64", b"fn f(b:bool) -> i64 {b as i64} fn main() -> i64 {f(true)+41}",
+         (("f", (parameter,)),), (("bool-value", truth), ("call", "f", 1), 41, "+"), False),
+        ("bool-local-to-i64", b"fn main() -> i64 {let yes = true; yes as i64 + 41}",
+         (), (("bool-value", truth), ("load", 0), 41, "+"), True),
+        ("bool-comparison-group-to-i64", b"fn main() -> i64 {(120 < 130) as i64 * 42}",
+         (), (("bool-value", (((120, 130), "<"),)), 42, "*"), False),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("bool-no-implicit-arithmetic", b"fn main() -> i64 {true+42}"),
+        ("bool-no-implicit-comparison", b"fn main() -> i64 {if false == 0 {42} else {0}}"),
+        ("bool-no-implicit-return", b"fn main() -> i64 {false}"),
+        ("i64-no-bool-cast", b"fn main() -> i64 {(42 as bool) as i64}"),
+        ("bool-no-direct-i8-cast", b"fn main() -> i64 {true as i8}"),
+        ("bool-not-applied-to-cast-integer", b"fn main() -> i64 {if !true as i64 == 1 {42} else {0}}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_CAST_CORPUS_SHA256, "the published boolean cast corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3272,6 +3314,7 @@ def main():
         radix_mask_accepted, radix_mask_refused, radix_mask_digest = check_radix_bit_patterns(vm, compiler, work)
         adjacent_call_accepted, adjacent_call_refused, adjacent_call_digest = check_adjacent_calls(vm, compiler, work)
         conversion_accepted, conversion_refused, conversion_digest = check_float_conversions(vm, compiler, work)
+        bool_cast_accepted, bool_cast_refused, bool_cast_digest = check_bool_casts(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3381,6 +3424,8 @@ def main():
               f"adjacent_call_corpus_sha256={adjacent_call_digest} "
               f"f64_conversion_acceptances={conversion_accepted} f64_conversion_refusals={conversion_refused} "
               f"f64_conversion_corpus_sha256={conversion_digest} "
+              f"bool_cast_acceptances={bool_cast_accepted} bool_cast_refusals={bool_cast_refused} "
+              f"bool_cast_corpus_sha256={bool_cast_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

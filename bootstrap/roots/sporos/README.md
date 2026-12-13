@@ -190,7 +190,8 @@ Shifts bind between arithmetic and bitwise AND. Left shift retains the
 low 64 bits, and signed right shift preserves the sign bit. L2 exits with
 status 1 on a shift count outside 0 through 63. The `as i64` cast can
 follow an operand on the same line. It preserves the value of an integer
-operand, including an already sign-extended byte load. The `as i8` cast keeps
+operand, including an already sign-extended byte load. On a boolean source,
+`as i64` yields 0 for false and 1 for true. The `as i8` cast keeps
 the low byte and sign-extends it back to the stack width.
 Fixed-point decimal `f64` literals have a decimal point followed by one to
 18 digits. Decimal literals are rounded to IEEE 754 binary64 with ties to
@@ -235,7 +236,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, and binary64 conversion corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, binary64 conversion, and boolean cast corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
