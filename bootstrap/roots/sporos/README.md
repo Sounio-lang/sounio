@@ -197,6 +197,9 @@ Fixed-point decimal `f64` literals have a decimal point followed by one to
 even. `f64` operands support `+`, `-`, `*`, `/`, unary minus, and the same
 six comparisons as integers. Operations and comparisons require operands
 of the same type. With an unordered operand, only `!=` is true.
+`as f64` converts a signed integer to binary64 with nearest-even rounding.
+On a binary64 operand it preserves the value. `f64_to_bits(x)` returns the
+binary64 bit pattern as an `i64`, including the sign of zero.
 Signed division truncates toward zero. A nonzero remainder has the sign
 of the dividend. Division and remainder check for a zero divisor and for
 the pair `i64::MIN` and `-1` before executing the native instruction.
@@ -232,7 +235,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, and adjacent call corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, and binary64 conversion corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

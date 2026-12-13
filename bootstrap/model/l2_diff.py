@@ -67,6 +67,7 @@ PRINT_STRING_CORPUS_SHA256 = "a7ff7b2239a0a292d36bf4fb1f87f028a4a364d264b6308df2
 LOCAL_ARRAY_CORPUS_SHA256 = "90acb032daeb84e712334ffdadb6153b1d7d949823bc594c54567e0c80d8b2ba"
 RADIX_MASK_CORPUS_SHA256 = "45fcff5ddc379c436a1725ae9d0c764e94a19081f04b2804c915ef7753dc87eb"
 ADJACENT_CALL_CORPUS_SHA256 = "a7b8f5ea0e475ff99fc9976fc2ce3fe8b731598c6062a482f2c0d7d854999684"
+F64_CONVERSION_CORPUS_SHA256 = "abc9e72e72ad2886a0f6da313335fff8ef6b64f54057915a1e2298fa46dfe46c"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -340,6 +341,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     opcode = {"+": 0x58, "-": 0x5c, "*": 0x59, "/": 0x5e}[operator]
                     code.extend(float_operands + bytes((0xf2, 0x0f, opcode, 0xc1)))
                     code.extend(bytes.fromhex("66 48 0f 7e c0 50"))
+                elif kind == "i64-to-f64":
+                    code.extend(bytes.fromhex("58 f2 48 0f 2a c0 66 48 0f 7e c0 50"))
                 elif kind == "f64-neg":
                     code.extend(bytes.fromhex("48 0f ba 3c 24 3f"))
                 elif kind == "bool-flip":
@@ -3068,6 +3071,50 @@ def check_adjacent_calls(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_float_conversions(vm, compiler, work):
+    minimum, maximum = -(1 << 63), (1 << 63) - 1
+    cast = ("i64-to-f64",)
+
+    def bits(value):
+        return struct.unpack("<q", struct.pack("<d", value))[0]
+
+    cases = (
+        ("i64-to-f64-round-positive", b"f64_to_bits(9007199254740993 as f64) == 0x4340000000000000",
+         (9007199254740993, cast, bits(float(9007199254740993)))),
+        ("i64-to-f64-round-negative", b"f64_to_bits(-9007199254740995 as f64) == 0xc340000000000002",
+         (-9007199254740995, cast, bits(float(-9007199254740995)))),
+        ("i64-to-f64-maximum", b"f64_to_bits(9223372036854775807 as f64) == 0x43e0000000000000",
+         (maximum, cast, bits(float(maximum)))),
+        ("i64-to-f64-minimum", b"f64_to_bits(-9223372036854775808 as f64) == 0xc3e0000000000000",
+         (minimum, cast, bits(float(minimum)))),
+        ("f64-to-bits-negative-zero", b"f64_to_bits(-0.0) == 0x8000000000000000",
+         (("f64-literal", "-0.0"), bits(-0.0))),
+        ("f64-to-bits-infinity", b"f64_to_bits(1.0 / 0.0) == 0x7ff0000000000000",
+         (("f64-literal", "1.0"), ("f64-literal", "0.0"), ("f64-op", "/"), bits(float("inf")))),
+        ("f64-identity-cast", b"f64_to_bits(1.5 as f64) == 0x3ff8000000000000",
+         (("f64-literal", "1.5"), bits(1.5))),
+    )
+    digest = hashlib.sha256()
+    for name, condition, operands in cases:
+        source = b"fn main() -> i64 {if " + condition + b" {42} else {0}}"
+        expected = expected_expression_elf((*operands, ("if", "==", (42,), (0,))))
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("f64-to-bits-requires-f64", b"fn main() -> i64 {f64_to_bits(42)}"),
+        ("f64-to-bits-no-argument", b"fn main() -> i64 {f64_to_bits()}"),
+        ("f64-to-bits-extra-argument", b"fn main() -> i64 {f64_to_bits(1.0, 2.0)}"),
+        ("f64-cast-rejects-bool", b"fn main() -> i64 {f64_to_bits((true) as f64)}"),
+        ("f64-to-i64-numeric-cast-unsupported", b"fn main() -> i64 {42.0 as i64}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == F64_CONVERSION_CORPUS_SHA256, "the published f64 conversion corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3224,6 +3271,7 @@ def main():
         local_array_accepted, local_array_refused, local_array_digest = check_local_arrays(vm, compiler, work)
         radix_mask_accepted, radix_mask_refused, radix_mask_digest = check_radix_bit_patterns(vm, compiler, work)
         adjacent_call_accepted, adjacent_call_refused, adjacent_call_digest = check_adjacent_calls(vm, compiler, work)
+        conversion_accepted, conversion_refused, conversion_digest = check_float_conversions(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3331,6 +3379,8 @@ def main():
               f"radix_mask_corpus_sha256={radix_mask_digest} "
               f"adjacent_call_acceptances={adjacent_call_accepted} adjacent_call_refusals={adjacent_call_refused} "
               f"adjacent_call_corpus_sha256={adjacent_call_digest} "
+              f"f64_conversion_acceptances={conversion_accepted} f64_conversion_refusals={conversion_refused} "
+              f"f64_conversion_corpus_sha256={conversion_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

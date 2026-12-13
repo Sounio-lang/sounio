@@ -11,6 +11,7 @@
 (text arrow "->")
 (text kw-i64 "i64")
 (text kw-f64 "f64")
+(text builtin-f64-to-bits "f64_to_bits")
 (text kw-i8 "i8")
 (text kw-string "string")
 (text builtin-str-len "str_len")
@@ -878,6 +879,15 @@
         (code-byte 0x44) (code-byte 0x08) (code-byte 4) ; movsx rax,byte [rax+rcx+4]
         (code-byte 0x50))))
 
+(word read-f64-bits (depth) 0
+  (if (leu 256 depth) (exit 1))
+  (advance)
+  (expression (add depth 1))
+  (require-expression-type 2)
+  (token-byte 41)
+  ; Both types already occupy the same eight-byte stack slot.
+  (st64 0 expression-type))
+
 (word named-primary (depth) 0
   (local slot type)
   (if (if-name) (do (conditional depth) (ret)))
@@ -885,7 +895,11 @@
   ; A newline can end a let initializer before the next parenthesized form.
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
     (do (set slot (find-function))
-        (if (eq slot -1) (do (read-string-intrinsic depth) (ret)))
+        (if (eq slot -1)
+          (do (if (streq name-buffer (ld64 name-length) builtin-f64-to-bits)
+                (read-f64-bits depth)
+                (read-string-intrinsic depth))
+              (ret)))
         (set type (ld8 (add function-results slot)))
         (if (eq (bor (eq type 1) (eq type 3)) 0) (exit 1))
         (advance)
@@ -1010,21 +1024,32 @@
               (code-byte 0x3c) (code-byte 0x24) (code-byte 63)) ; btc qword [rsp],63
           (emit-negation)))))
 
+(word cast-to-f64 () 0
+  (if (eq (ld64 expression-type) 2) (ret))
+  (require-expression-type 0)
+  (code-byte 0x58) ; pop rax
+  (code-byte 0xf2) (code-byte 0x48) (code-byte 0x0f) (code-byte 0x2a) (code-byte 0xc0) ; cvtsi2sd xmm0,rax
+  (code-byte 0x66) (code-byte 0x48) (code-byte 0x0f) (code-byte 0x7e) (code-byte 0xc0) ; movq rax,xmm0
+  (code-byte 0x50)
+  (st64 2 expression-type))
+
 (word cast-operand (depth) 0
   (unary depth)
   (skip-space)
   (while (band (eq (ld64 line-break) 0) (byte-pair 97 115))
-    (require-expression-type 0)
     (read-cast-type)
     (skip-space)
-    (if (streq name-buffer (ld64 name-length) kw-i8)
-      (do (code-byte 0x58) (code-byte 0x48) (code-byte 0x0f)
-          (code-byte 0xbe) (code-byte 0xc0) (code-byte 0x50)) ; sign-extend al to rax
-      (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
-        (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
-            ; usize is supported at the end of a checked index only.
-            (if (ne (ld64 lookahead) 93) (exit 1))
-            (ret))))))
+    (if (streq name-buffer (ld64 name-length) kw-f64)
+      (cast-to-f64)
+      (do (require-expression-type 0)
+          (if (streq name-buffer (ld64 name-length) kw-i8)
+            (do (code-byte 0x58) (code-byte 0x48) (code-byte 0x0f)
+                (code-byte 0xbe) (code-byte 0xc0) (code-byte 0x50)) ; sign-extend al to rax
+            (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0)
+              (do (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))
+                  ; usize is supported at the end of a checked index only.
+                  (if (ne (ld64 lookahead) 93) (exit 1))
+                  (ret))))))))
 
 (word emit-float-arithmetic (operator) 0
   (local opcode)
