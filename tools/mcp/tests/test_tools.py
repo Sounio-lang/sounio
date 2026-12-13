@@ -5,7 +5,7 @@ import json
 import pytest
 from jsonschema import Draft202012Validator
 
-from sounio_mcp.check import sounio_check
+from sounio_mcp.check import has_error_diagnostics, sounio_check
 from sounio_mcp.compile import sounio_compile
 from sounio_mcp.errors_catalog import ERROR_CATALOG, get_error_doc
 from sounio_mcp.run import sounio_run
@@ -30,6 +30,19 @@ async def test_sounio_check_shared_schema_envelope_validates() -> None:
     with open(schema_path, encoding="utf-8") as handle:
         schema = json.load(handle)
     Draft202012Validator(schema).validate(result["diagnostic_envelope"])
+
+
+def test_check_validity_treats_warnings_as_non_fatal() -> None:
+    assert has_error_diagnostics([]) is False
+    assert has_error_diagnostics([{"severity": "warning", "lsp_severity": 2}]) is False
+    assert has_error_diagnostics([{"severity": "info"}, {"severity": "hint"}]) is False
+    assert has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
+
+
+@pytest.mark.asyncio
+async def test_sounio_check_hello_is_valid_despite_advisory_warnings() -> None:
+    result = await sounio_check("tools/mcp/tests/fixtures/mcp_hello.sio")
+    assert result["valid"] is True
 
 
 @pytest.mark.asyncio
