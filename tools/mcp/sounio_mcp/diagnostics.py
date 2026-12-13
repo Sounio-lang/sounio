@@ -148,7 +148,6 @@ def _to_shared_diagnostic(raw: dict[str, Any]) -> dict[str, Any]:
 
     range_raw = raw.get("range")
     if not isinstance(range_raw, dict):
-        range_raw = {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
         line = raw.get("line", 1)
         column = raw.get("column", 1)
         line_zero = int(line) - 1 if isinstance(line, int) and line > 0 else 0
