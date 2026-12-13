@@ -530,12 +530,10 @@
     (set false-sites (condition-branch depth false-sites)))
   false-sites)
 
-(word conditional (depth) 0
-  (local false-sites end-offset)
-  (if (leu 256 depth) (exit 1))
-  (set depth (add depth 1))
-  (set false-sites (condition-branches depth))
-  (block-expression depth)
+(forward conditional (depth) 0)
+
+(word finish-value-if (depth false-sites) 0
+  (local end-offset)
   (code-byte 0xe9)                                   ; jmp after else
   (set end-offset (reserve-displacement))
   (patch-branch-chain false-sites (ld64 code-length))
@@ -549,6 +547,14 @@
         (if (eq (if-name) 0) (exit 1))
         (conditional depth)))
   (resolve-branch end-offset))
+
+(word conditional (depth) 0
+  (local false-sites)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (set false-sites (condition-branches depth))
+  (block-expression depth)
+  (finish-value-if depth false-sites))
 
 (word use-effects (effects) 0
   (if (band (ld64 explicit-effects) (ne (band effects (bnot (ld64 declared-effects))) 0))
@@ -690,13 +696,19 @@
     (advance)
     (if (band (eq (ld64 line-break) 0) (ne (ld64 lookahead) 125)) (exit 1))))
 
-(word try-unit-call (depth) 1
+(word unit-call-slot () 1
   (local slot)
   (skip-space)
-  (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret 0))
+  (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret -1))
   (set slot (find-function))
+  (if (eq slot -1) (ret -1))
+  (if (ld8 (add function-results slot)) (ret -1))
+  slot)
+
+(word try-unit-call (depth) 1
+  (local slot)
+  (set slot (unit-call-slot))
   (if (eq slot -1) (ret 0))
-  (if (ld8 (add function-results slot)) (ret 0))
   (advance)
   (read-call slot depth)
   (skip-space)
@@ -777,6 +789,7 @@
 
 (forward read-loop (depth) 0)
 (forward read-loop-block (depth start breaks) 1)
+(forward read-loop-if (depth start breaks) 1)
 
 (word block-terminator () 0
   (skip-space)
@@ -792,13 +805,8 @@
   (st64 1 pending-name)
   0)
 
-(word read-loop-if (depth start breaks) 1
-  (local false-sites end-offset)
-  (if (leu 256 depth) (exit 1))
-  (set depth (add depth 1))
-  (set false-sites (condition-branches depth))
-  ; A conditional block shares its enclosing loop's control-flow targets.
-  (set breaks (read-loop-block depth start breaks))
+(word finish-command-if (depth start breaks false-sites) 1
+  (local end-offset)
   (if (scan-loop-else)
     (do (code-byte 0xe9)
         (set end-offset (reserve-displacement))
@@ -814,8 +822,16 @@
     (patch-branch-chain false-sites (ld64 code-length)))
   breaks)
 
-(word read-loop-block (depth start breaks) 1
-  (token-byte 123)
+(word read-loop-if (depth start breaks) 1
+  (local false-sites)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (set false-sites (condition-branches depth))
+  ; A conditional block shares its enclosing loop's control-flow targets.
+  (set breaks (read-loop-block depth start breaks))
+  (finish-command-if depth start breaks false-sites))
+
+(word read-command-contents (depth start breaks) 1
   (skip-space)
   (while (bor (ld64 pending-name) (ne (ld64 lookahead) 125))
     (if (ld64 pending-name) (st64 0 pending-name) (read-name))
@@ -827,6 +843,7 @@
           (read-return depth)
           (if (bor (break-name) (continue-name))
             (do (skip-space)
+                (if (eq start -1) (exit 1))
                 (end-statement)
                 (if (break-name)
                   (do (code-byte 0xe9)
@@ -836,6 +853,54 @@
     (skip-space))
   (advance)
   breaks)
+
+(word read-loop-block (depth start breaks) 1
+  (token-byte 123)
+  (read-command-contents depth start breaks))
+
+(forward read-body-if (depth) 1)
+
+; A body-level if can be a command or the first operand of its final value.
+; Classify the first item, retaining any scanned name or emitted operand.
+(word scan-first-if-arm (depth) 1
+  (local slot)
+  (skip-space)
+  (if (eq (ld64 lookahead) 125) (ret 1))
+  (if (eq (name-start (ld64 lookahead)) 0) (ret 0))
+  (read-name)
+  (if (if-name)
+    (do (if (read-body-if depth) (ret 1))
+        (st64 1 pending-primary)
+        (ret 0)))
+  (skip-space)
+  (if (eq (ld64 lookahead) 91)
+    (do (set slot (indexed-global))
+        (read-global-index depth)
+        (skip-space)
+        (if (eq (ld64 lookahead) 61)
+          (do (read-indexed-store slot depth) (ret 1)))
+        (emit-global-load slot)
+        (st64 1 pending-primary)
+        (ret 0)))
+  (st64 1 pending-name)
+  (bor (bor (while-name) (return-name))
+    (bor (bor (break-name) (continue-name))
+      (bor (eq (ld64 lookahead) 61) (ne (unit-call-slot) -1)))))
+
+(word read-body-if (depth) 1
+  (local false-sites)
+  (if (leu 256 depth) (exit 1))
+  (set depth (add depth 1))
+  (set false-sites (condition-branches depth))
+  (token-byte 123)
+  (if (scan-first-if-arm depth)
+    (do (drop (read-command-contents depth -1 0))
+        (drop (finish-command-if depth -1 0 false-sites))
+        (ret 1)))
+  (expression depth)
+  (token-byte 125)
+  (finish-value-if depth false-sites)
+  0)
 
 (word read-loop (depth) 0
   (local start false-sites breaks)
@@ -854,29 +919,32 @@
   (local writable has-return slot)
   (set has-return 0)
   (skip-space)
-  (while (name-start (ld64 lookahead))
-    (read-name)
+  (while (bor (ld64 pending-name) (name-start (ld64 lookahead)))
+    (if (ld64 pending-name) (st64 0 pending-name) (read-name))
     (if (eq (try-unit-call 0) 0)
-      (if (while-name)
-        (read-loop 0)
-        (if (return-name)
-          (do (read-return 0) (set has-return 1))
-          (do (set writable (var-name))
-              (if (bor (let-name) writable)
-                (read-binding writable)
-                (do (skip-space)
-                    (if (eq (ld64 lookahead) 61)
-                      (read-assignment 0)
-                      (if (eq (ld64 lookahead) 91)
-                        (do (set slot (indexed-global))
-                            (read-global-index 0)
-                            (skip-space)
-                            (if (eq (ld64 lookahead) 61)
-                              (read-indexed-store slot 0)
-                              (do (emit-global-load slot)
-                                  (st64 1 pending-primary)
-                                  (ret has-return))))
-                        (do (st64 1 pending-name) (ret has-return))))))))))
+      (if (if-name)
+        (if (eq (read-body-if 0) 0)
+          (do (st64 1 pending-primary) (ret has-return)))
+        (if (while-name)
+          (read-loop 0)
+          (if (return-name)
+            (do (read-return 0) (set has-return 1))
+            (do (set writable (var-name))
+                (if (bor (let-name) writable)
+                  (read-binding writable)
+                  (do (skip-space)
+                      (if (eq (ld64 lookahead) 61)
+                        (read-assignment 0)
+                        (if (eq (ld64 lookahead) 91)
+                          (do (set slot (indexed-global))
+                              (read-global-index 0)
+                              (skip-space)
+                              (if (eq (ld64 lookahead) 61)
+                                (read-indexed-store slot 0)
+                                (do (emit-global-load slot)
+                                    (st64 1 pending-primary)
+                                    (ret has-return))))
+                          (do (st64 1 pending-name) (ret has-return)))))))))))
     (skip-space))
   has-return)
 
@@ -1035,7 +1103,8 @@
   (if (leu 1024 slot) (exit 1))
   (skip-space)
   (read-name)
-  (if (bor (reserved-name) (bor (main-name) (ne (find-global) -1))) (exit 1))
+  (if (bor (reserved-name) (bor (main-name)
+        (bor (ne (find-global) -1) (ne (find-function) -1)))) (exit 1))
   (copy name-buffer (global-name slot) (ld64 name-length))
   (st64 (ld64 name-length) (global-field global-name-lengths slot))
   (token-byte 58)
@@ -1070,22 +1139,23 @@
   (st64 size globals-size)
   (st64 (add slot 1) global-count))
 
-(word read-program () 0
-  (st64 (read-byte) following-byte)
-  (advance)
+(word read-next-function-name () 0
   (skip-space)
   (read-name)
   (while (var-name)
     (read-global)
     (skip-space)
     (read-name))
+  (read-function-name))
+
+(word read-program () 0
+  (st64 (read-byte) following-byte)
+  (advance)
   (st64 1 helper-body)
-  (read-function-name)
+  (read-next-function-name)
   (while (eq (main-name) 0)
     (read-helper)
-    (skip-space)
-    (read-name)
-    (read-function-name))
+    (read-next-function-name))
   (st64 0 helper-body)
   (read-signature)
   (if (bor (ne (ld64 parameter-count) 0) (eq (ld64 returns-value) 0)) (exit 1))

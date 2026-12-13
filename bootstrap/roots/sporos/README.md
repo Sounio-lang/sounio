@@ -45,9 +45,9 @@ to check the explicit-return fixtures independently of the `lean_single`
 seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
-L2 accepts zero or more global declarations, then zero or more
-`fn name(...)` helpers, followed by `fn main() -> i64 { ... }`
-and EOF. A scalar global has the form `var NAME: i64 = value` and can be
+L2 accepts global declarations and `fn name(...)` helpers in source order,
+followed by `fn main() -> i64 { ... }` and EOF. Global names are visible
+after their declaration. A scalar global has the form `var NAME: i64 = value` and can be
 read or assigned from any function. An array global has the form
 `var NAME: [i8; N] = [value; M]` or uses `i64` elements. Both lengths must
 be positive. A zero initializer may use any `M` up to `N`. Other values
@@ -80,11 +80,15 @@ immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
-and `return`. A conditional command `if condition { ... }` executes its
+and `return`. A conditional command `if condition { ... }` can also appear
+directly in a function body. It executes its
 block when the signed comparison is true. An `else if` chain tests signed
 comparisons in order and executes the first matching block. An optional
 final `else` executes if every comparison is false. The command has no
-expression result. Each block allows the same commands as the loop body.
+expression result. In a function body, the first item of the first arm
+distinguishes the command form from a value-producing expression. Command
+blocks support assignments, calls returning no value, nested control flow,
+and `return`. `break` and `continue` require an enclosing loop.
 `break` exits the innermost enclosing loop and `continue` returns to its
 condition, including when either appears inside a conditional block.
 Declarations, assignments,
@@ -171,7 +175,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
-unit helper corpora.
+unit helper corpora, plus the bitwise expression corpus.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

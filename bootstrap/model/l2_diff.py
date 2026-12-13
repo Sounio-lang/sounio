@@ -42,6 +42,7 @@ GLOBAL_ARRAY_CORPUS_SHA256 = "99c5ab1673a3f4ba4a2dbb06b2a8887255eafd5571d63cb639
 GLOBAL_INITIALIZER_CORPUS_SHA256 = "c05d7cca73deb772f18aa217bb7551293136f25de15d74f2ab5b7b57e0cba539"
 INDEXED_STORE_CORPUS_SHA256 = "5304af6d2242b733c72933ddc394fc754725367b33d31ffc86db40894f79f14b"
 UNIT_HELPER_CORPUS_SHA256 = "af15374e2c9071ee9f399354869e9103e377e769f5de9c170596bfb61698ff90"
+BITWISE_CORPUS_SHA256 = "f74388b19a5f59331028158d8b63ae734e63df4eb29f74fe6e9b6360d62acab6"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -1024,7 +1025,6 @@ def check_loop_conditionals(vm, compiler, work):
         ("loop-if-checks-dead-assignment", b"fn main() -> i64 { let x=42; while 1>2 { if 1>2 { x=0; } } x }"),
         ("loop-if-expression-as-command", b"fn main() -> i64 { while 1>2 { if 1>2 { 0 } } 42 }"),
         ("loop-if-missing-braces", b"fn main() -> i64 { while 1>2 { if 1>2 break; } 42 }"),
-        ("loop-if-command-outside-loop", b"fn main() -> i64 { if 1<2 { return 42; } 0 }"),
         ("loop-if-depth-limit", nested_source(MAX_PAREN_DEPTH)),
     )
     for name, source in refused:
@@ -1754,6 +1754,58 @@ def check_bitwise(vm, compiler, work):
         source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BITWISE_CORPUS_SHA256, "the published bitwise corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_body_conditionals(vm, compiler, work):
+    x, store_x = ("load", 0), ("store", 0)
+    load = ("global-scalar", GLOBALS_BASE)
+    store = ("global-scalar-store", GLOBALS_BASE)
+    array_load = ("global-load", GLOBALS_BASE, 1, 8)
+    array_store = ("global-store-address", GLOBALS_BASE, 1, 8)
+    cases = (
+        ("body-if-guard-taken", b"fn main() -> i64 { if 1<2 {return 42} 0 }",
+         (("loop-if", (1, 2), "<", (42, "return")), 0), (), 0, False),
+        ("body-if-guard-falls-through", b"fn main() -> i64 { if 1>2 {return 0} 42 }",
+         (("loop-if", (1, 2), ">", (0, "return")), 42), (), 0, False),
+        ("body-if-guard-followed-by-local", b"fn main() -> i64 {if 1>2 {return 0}\nlet x=42; x}",
+         (("loop-if", (1, 2), ">", (0, "return")), ("main-frame",), 42, x), (), 0, False),
+        ("body-if-local-mutation", b"fn main() -> i64 {var x=0; if 1>2 {x=1;} else {x=42;} x}",
+         (0, ("loop-if", (1, 2), ">", (1, store_x), (42, store_x)), x), (), 0, True),
+        ("body-if-indexed-mutation", b"var A:[i64;1]=[0;1]; fn main() -> i64 {if 1<2 {A[0]=42;} A[0]}",
+         (("loop-if", (1, 2), "<", (0, array_store, 42, ("global-store", 8))), 0, array_load),
+         (), 8, False),
+        ("body-if-nested-command", b"fn main() -> i64 {if 1<2 {if 3>2 {return 42} return 1;} 0}",
+         (("loop-if", (1, 2), "<", (("loop-if", (3, 2), ">", (42, "return")), 1, "return")), 0),
+         (), 0, False),
+        ("body-if-value-index-then-arithmetic",
+         b"var A:[i64;1]=[21;1]; fn main() -> i64 {if 1<2 {A[0]} else {0} * 2}",
+         (("global-fill", GLOBALS_BASE, 1, 8, 21), 1, 2,
+          ("if", "<", (0, array_load), (0,)), 2, "*"), (), 8, False),
+        ("body-if-call-and-interleaved-global",
+         b"fn earlier() -> i64 {42} var N:i64=0; fn set() with Mut {N=earlier();} "
+         b"fn main() -> i64 {if 1<2 {set();} N}",
+         (("loop-if", (1, 2), "<", (("unit-call", "set"),)), load),
+         (("earlier", (42,)), ("set", (("call", "earlier"), store), False)), 8, False),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, storage, frame in cases:
+        expected = expected_expression_elf(postfix, globals_size=storage, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("body-if-break-outside-loop", b"fn main() -> i64 {if 1<2 {break;} 42}"),
+        ("body-if-continue-outside-loop", b"fn main() -> i64 {if 1<2 {continue;} 42}"),
+        ("body-if-missing-fallthrough-value", b"fn main() -> i64 {if 1<2 {return 42;}}"),
+        ("body-if-mixed-arms", b"fn main() -> i64 {if 1<2 {return 42;} else {0} 42}"),
+        ("body-if-malformed-dead-arm", b"fn main() -> i64 {if 1>2 {return missing;} 42}"),
+        ("global-conflicts-with-earlier-helper", b"fn f() -> i64 {1} var f:i64=0; fn main() -> i64 {42}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1882,6 +1934,7 @@ def main():
         store_accepted, store_refused, store_checks, store_digest = check_indexed_stores(vm, compiler, work)
         unit_accepted, unit_refused, unit_digest = check_unit_helpers(vm, compiler, work)
         bitwise_accepted, bitwise_refused, bitwise_digest = check_bitwise(vm, compiler, work)
+        body_if_accepted, body_if_refused, body_if_digest = check_body_conditionals(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1943,6 +1996,8 @@ def main():
               f"unit_helper_corpus_sha256={unit_digest} "
               f"bitwise_acceptances={bitwise_accepted} bitwise_refusals={bitwise_refused} "
               f"bitwise_corpus_sha256={bitwise_digest} "
+              f"body_if_acceptances={body_if_accepted} body_if_refusals={body_if_refused} "
+              f"body_if_corpus_sha256={body_if_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
