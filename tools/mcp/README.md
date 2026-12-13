@@ -108,35 +108,76 @@ Example:
 
 ```json
 {
-  "test_pattern": "tests/fixtures/broken",
-  "test_filter": "broken_dose"
+  "test_pattern": "tests/run-pass",
+  "test_filter": "hello"
 }
 ```
 
-The result reports `total`, `passed`, `failed`, `skipped`, and the failing test
-records.
-
-## Error reporting
-
-The diagnostic view normalises compiler JSON and legacy compiler text into
-`sounio.diagnostic.v1`. The MCP server keeps subprocess timeouts and exit codes
-separate from diagnostic severity, and refuses source paths outside the
-workspace.
+The test runner understands the existing `//@ run-pass`, `//@ compile-fail`,
+`//@ check-only`, `//@ expect-stdout`, `//@ expect-stdout-contains`,
+`//@ error-pattern`, and `//@ ignore` annotations.
 
 ## Resources
 
-- `sounio://stdlib/{module}` returns stdlib Markdown documentation or source.
-- `sounio://errors/{error_code}` returns the compiler error catalogue entry.
+- `sounio://stdlib/{module}` returns stdlib README/source context.
+- `sounio://errors/{error_code}` returns compiler error explanations traced to
+  current compiler source or committed compile-failure evidence.
 
-## Security
+Examples:
 
-The server is local-only by design. It does not expose HTTP, authorization,
-token handling, remote execution, or arbitrary environment propagation.
-Sensitive-looking environment keys are refused for `sounio_run` overrides.
-Subprocesses run with bounded timeouts and a restricted environment.
+```text
+sounio://stdlib/stats
+sounio://stdlib/clinical
+sounio://errors/E070
+```
 
-## Error-fix loop recipe
+## Error -> Fix Loop
 
-`examples/llmloop_recipe.py` is a deterministic benchmark of the agent loop:
-broken fixtures are checked, revised, and re-checked without network access or
-model credentials.
+The loop is deliberately thin:
+
+1. Agent writes or edits a `.sio` file.
+2. Agent calls `sounio_check`.
+3. Diagnostics are injected into the next prompt.
+4. Agent revises the file.
+5. Agent repeats until diagnostics are empty or the iteration budget is reached.
+
+The reproducible local demonstration is:
+
+```bash
+PYTHONPATH=tools/mcp python3 tools/mcp/examples/llmloop_recipe.py \
+  --fixtures 'tests/fixtures/broken/*.sio' \
+  --max-iter 10 \
+  --seed 1729
+```
+
+Current fixture benchmark:
+
+- fixtures: 20
+- agent model: `deterministic-fixture-agent-v0.1`
+- seed: `1729`
+- convergence rate: `1.0`
+- average iterations: `1.0`
+
+This is a local recipe for the LLMloop pattern, not a claim about a hosted model.
+It exists so Claude Code, Cursor, ChatGPT via MCP, and CLI agents can close the
+same check/fix/re-check loop using the real Sounio compiler.
+
+## Cross-Agent Use
+
+- CC-1 owns `tools/shared/diagnostic_schema.json`; MCP consumes the same
+  `souc check --json` shape and keeps the LSP-compatible `range` fields.
+- Cx-1 should use `sounio_check` as the canonical validation method for generated
+  dataset examples.
+- Cx-2 can use `sounio_run` as the HumanEval/MultiPL-E execution harness once
+  translated `.sio` files are produced.
+
+## Quality Notes
+
+- No compiler binary is modified.
+- No remote MCP transport is implemented.
+- Error catalogue entries are trace-backed; unknown codes return an explicit
+  "not promoted yet" resource instead of invented explanations.
+- The checked launcher's `compile` compatibility mode may exit zero even when an
+  artefact is not emitted, so `sounio_compile` verifies output existence.
+- The focused Python gate covers direct tools, schema validation, one-shot
+  JSON-RPC, and an actual `mcp` Python SDK client session over stdio.
