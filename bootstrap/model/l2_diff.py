@@ -58,6 +58,7 @@ BOOL_PARAMETER_CORPUS_SHA256 = "f17b2c7e7044014abd66c2f9caf0a971e45a67b5ac237c4c
 PRINT_INT_CORPUS_SHA256 = "dd965918db80b5a8612b2c019aacaa77b60aba14f3aea3c7725366f869c84fec"
 BOOL_LOCAL_CORPUS_SHA256 = "f8fd0f6975853b5cd9a8988b6629eb1d64c6c080b47ccdbd04d8f8b2ed85afe9"
 BOOL_GROUP_CORPUS_SHA256 = "4fdba3c93b32272897d1d8a79672aa6e9e5cd0063f0e2dd93071d9e37a933e7c"
+PRINT_CHAR_CORPUS_SHA256 = "0a547b4a1ccdb80e3bcfa44d60126667200719087263650b24110510e04f13b0"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -270,6 +271,10 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         write_stdout_all()
                 elif kind == "print-int":
                     print_decimal()
+                elif kind == "print-char":
+                    code.extend(bytes.fromhex("48 89 e6 ba 01 00 00 00 bf 01 00 00 00"))
+                    write_stdout_all()
+                    code.extend(bytes.fromhex("48 83 c4 08"))
                 elif kind == "global-fill":
                     address, count, stride, value = args
                     code.extend(b"\x48\xb8" + struct.pack("<q", value))
@@ -2595,6 +2600,38 @@ def check_bool_groups(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_print_char(vm, compiler, work):
+    write_byte = ("print-char",)
+    cases = (
+        ("print-char-low-byte",
+         b"fn main() -> i64 {print_char(321); print_char(256); print_char(-1); 42}",
+         (), (321, write_byte, 256, write_byte, -1, write_byte, 42), False, b"A\0\xff"),
+        ("print-char-keeps-local",
+         b"fn out(x: i64) with IO {print_char(x);} "
+         b"fn main() -> i64 with IO {let x = 42; out(x); x}",
+         (("out", (("parameter", 1, 0), write_byte), False),),
+         (42, ("load", 0), ("unit-call", "out", 1), ("load", 0)), True, b"*"),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("print-char-no-argument", b"fn main() -> i64 {print_char(); 42}"),
+        ("print-char-extra-argument", b"fn main() -> i64 {print_char(1, 2); 42}"),
+        ("print-char-float", b"fn main() -> i64 {print_char(1.0); 42}"),
+        ("print-char-value", b"fn main() -> i64 {let x = print_char(1); 42}"),
+        ("print-char-io-effect", b"fn main() -> i64 with Mut {print_char(1); 42}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PRINT_CHAR_CORPUS_SHA256, "the published print_char corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2735,6 +2772,7 @@ def main():
         print_int_accepted, print_int_refused, print_int_digest = check_print_int(vm, compiler, work)
         bool_local_accepted, bool_local_refused, bool_local_digest = check_bool_locals(vm, compiler, work)
         group_accepted, group_refused, group_digest = check_bool_groups(vm, compiler, work)
+        char_accepted, char_refused, char_digest = check_print_char(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2825,6 +2863,8 @@ def main():
               f"bool_local_corpus_sha256={bool_local_digest} "
               f"bool_group_acceptances={group_accepted} bool_group_refusals={group_refused} "
               f"bool_group_corpus_sha256={group_digest} "
+              f"print_char_acceptances={char_accepted} print_char_refusals={char_refused} "
+              f"print_char_corpus_sha256={char_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

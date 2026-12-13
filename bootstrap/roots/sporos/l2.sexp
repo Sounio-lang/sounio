@@ -27,6 +27,7 @@
 (text effect-div "Div")
 (text kw-print "print")
 (text kw-print-int "print_int")
+(text kw-print-char "print_char")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -209,13 +210,14 @@
 (word return-name () 1 (streq name-buffer (ld64 name-length) kw-return))
 (word print-name () 1 (streq name-buffer (ld64 name-length) kw-print))
 (word print-int-name () 1 (streq name-buffer (ld64 name-length) kw-print-int))
+(word print-char-name () 1 (streq name-buffer (ld64 name-length) kw-print-char))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
 (word reserved-name () 1
   (bor (bor (let-name) (var-name))
     (bor (bor (if-name) (else-name))
       (bor (bor (while-name) (bor (return-name) (bor (break-name) (continue-name))))
-        (bor (bor (print-name) (print-int-name))
+        (bor (bor (print-name) (bor (print-int-name) (print-char-name)))
           (bor (streq name-buffer (ld64 name-length) kw-true)
                (streq name-buffer (ld64 name-length) kw-false)))))))
 
@@ -1151,13 +1153,21 @@
   (emit-write-all)
   (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4) (code-byte 24))
 
-(word read-print-int (depth) 0
+(word emit-print-character () 0
+  ; The argument is already on the stack. Write its low byte in place.
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xe6) ; mov rsi,rsp
+  (code-byte 0xba) (code-dword 1)
+  (code-byte 0xbf) (code-dword 1)
+  (emit-write-all)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4) (code-byte 8))
+
+(word read-print-number (depth byte-only) 0
   (use-effects 4)
   (if (leu 256 depth) (exit 1))
   (expression (add depth 1))
   (require-expression-type 0)
   (token-byte 41)
-  (emit-print-integer))
+  (if byte-only (emit-print-character) (emit-print-integer)))
 
 (word read-quoted-bytes () 0
   (local c)
@@ -1215,6 +1225,7 @@
   (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret -1))
   (if (print-name) (ret -2))
   (if (print-int-name) (ret -3))
+  (if (print-char-name) (ret -4))
   (set slot (find-function))
   (if (eq slot -1) (ret -1))
   (if (ld8 (add function-results slot)) (ret -1))
@@ -1227,7 +1238,9 @@
   (advance)
   (if (eq slot -2)
     (read-print)
-    (if (eq slot -3) (read-print-int depth) (read-call slot depth)))
+    (if (bor (eq slot -3) (eq slot -4))
+      (read-print-number depth (eq slot -4))
+      (read-call slot depth)))
   (skip-space)
   (end-statement)
   1)
