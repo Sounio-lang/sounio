@@ -62,6 +62,7 @@ PRINT_CHAR_CORPUS_SHA256 = "0a547b4a1ccdb80e3bcfa44d60126667200719087263650b2411
 ASSIGNMENT_SYNTAX_CORPUS_SHA256 = "5274324ecb100720f42ebbcf86a887dd9ee372b3c4d23ba58cff55607c9a4b71"
 LARGE_ELF_CORPUS_SHA256 = "2ef58d9f35482182e36ad009208db50453140b70d62970e578503196ff71dab7"
 FORWARD_GLOBAL_CORPUS_SHA256 = "cfc0e844030ee0471c1f2bcacf74fa4b74e288fad09db32cfed1af49af24e1fa"
+DISCARD_CALL_CORPUS_SHA256 = "fac684f05df37d95a64ecbbcaf59cf772153f66e1d31f8245da68483633df555"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -246,6 +247,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.append(0x50)
                 elif kind == "main-frame":
                     code.extend(bytes.fromhex("48 89 e5"))
+                elif kind == "discard-result":
+                    code.append(0x58)
                 elif kind == "drop-locals":
                     count, = args
                     code.extend(b"\x48\x81\xc4" + struct.pack("<I", 8 * count))
@@ -2800,6 +2803,67 @@ def check_forward_globals(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_discarded_calls(vm, compiler, work):
+    discard = ("discard-result",)
+    report = ("report", (("parameter", 1, 0), ("print-int",), 0))
+    truth = (((1,), "bool"),)
+    value = ("value", (40,))
+    cases = (
+        ("discard-value-call-in-unit-body",
+         b"fn wrap() with IO {if true {report(42)}} "
+         b"fn report(n:i64) -> i64 with IO {print_int(n); 0} "
+         b"fn main() -> i64 with IO {wrap(); 42}",
+         (("wrap", (("loop-if", (), truth, (42, ("call", "report", 1), discard)),), False), report),
+         (("unit-call", "wrap"), 42), b"42"),
+        ("discard-value-call-in-command-loop",
+         b"fn value() -> i64 {40} fn main() -> i64 {while false {value()} 42}",
+         (value,), (("while", (), (((0,), "bool"),), (("call", "value"), discard)), 42), b""),
+        ("discard-value-call-in-if-without-else",
+         b"fn value() -> i64 {40} fn main() -> i64 {if true {value()} 42}",
+         (value,), (("loop-if", (), truth, (("call", "value"), discard)), 42), b""),
+        ("discard-after-explicit-separator",
+         b"fn value() -> i64 {40} fn main() -> i64 {value(); value()+2}",
+         (value,), (("call", "value"), discard, ("call", "value"), 2, "+"), b""),
+        ("discard-after-newline",
+         b'fn span(s:string, n:i64) -> i64 {str_len(s)+n} '
+         b'fn main() -> i64 {span(")", (1+1) /* ) */)\n42}',
+         (("span", (("parameter", 2, 0), ("string-length",), ("parameter", 2, 1), "+")),),
+         (("string", b")"), 1, 1, "+", ("call", "span", 2), discard, 42), b""),
+        ("value-call-continues-after-newline",
+         b"fn value() -> i64 {40} fn main() -> i64 {value()\n + 2}",
+         (value,), (("call", "value"), 2, "+"), b""),
+        ("value-call-is-conditional-tail",
+         b"fn value() -> i64 {42} fn main() -> i64 {if true {value()} else {0}}",
+         (("value", (42,)),), (("if", truth, (("call", "value"),), (0,)),), b""),
+        ("discard-bool-and-f64-results",
+         b"fn yes() -> bool {true} fn decimal() -> f64 {1.5} "
+         b"fn main() -> i64 {yes(); decimal(); 42}",
+         (("yes", (("bool-value", truth),)), ("decimal", (("f64-literal", "1.5"),))),
+         (("call", "yes"), discard, ("call", "decimal"), discard, 42), b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("discard-value-call-needs-separator",
+         b"fn f() -> i64 {1} fn main() -> i64 {f() 42}"),
+        ("discard-value-call-still-checks-arity",
+         b"fn f(x:i64) -> i64 {x} fn main() -> i64 {f(); 42}"),
+        ("discard-value-call-still-checks-effects",
+         b"fn f() -> i64 with IO {0} fn main() -> i64 with Mut {f(); 42}"),
+        ("discarded-call-leaves-no-result",
+         b"fn f() -> i64 {42} fn main() -> i64 {f();}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == DISCARD_CALL_CORPUS_SHA256, "the published discarded call corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2951,6 +3015,7 @@ def main():
         large_elf_digest = check_large_elf_layout(vm, compiler, work)
         check_large_call_table(vm, compiler, work)
         forward_data_accepted, forward_data_refused, forward_data_digest = check_forward_globals(vm, compiler, work)
+        discard_accepted, discard_refused, discard_digest = check_discarded_calls(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3048,6 +3113,8 @@ def main():
               f"large_call_acceptances=1 large_elf_acceptances=2 large_elf_corpus_sha256={large_elf_digest} "
               f"forward_global_acceptances={forward_data_accepted} forward_global_refusals={forward_data_refused} "
               f"forward_global_corpus_sha256={forward_data_digest} "
+              f"discard_call_acceptances={discard_accepted} discard_call_refusals={discard_refused} "
+              f"discard_call_corpus_sha256={discard_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

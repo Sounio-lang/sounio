@@ -1230,7 +1230,50 @@
   (resolve-branch skip-offset)
   (if length (emit-print-write start length)))
 
-(word unit-call-slot () 1
+(forward skip-delimited (opening closing) 0)
+
+(word lookahead-position () 1
+  (sub (ld64 source-position)
+       (add (ne (ld64 lookahead) -1) (ne (ld64 following-byte) -1))))
+
+(word next-is-else () 1
+  (local position end byte)
+  (set position (lookahead-position))
+  (set end (add position 4))
+  (if (ltu (ld64 source-size) end) (ret 0))
+  (if (eq (streq (add source-bytes position) 4 kw-else) 0) (ret 0))
+  (if (eq end (ld64 source-size)) (ret 1))
+  (set byte (ld8 (add source-bytes end)))
+  (eq (bor (name-start byte) (decimal-digit byte)) 0))
+
+; Classify a value call without consuming lexer state or emitting its arguments.
+(word call-has-command-terminator (if-arm) 1
+  (local position first second newline-after terminates byte)
+  (set position (ld64 source-position))
+  (set first (ld64 lookahead))
+  (set second (ld64 following-byte))
+  (set newline-after (ld64 line-break))
+  (advance) ; (
+  (skip-delimited 40 41)
+  (skip-space)
+  (set byte (ld64 lookahead))
+  (set terminates (bor (eq byte 59)
+    (band (ld64 line-break)
+      (bor (bor (name-start byte) (decimal-digit byte))
+           (bor (eq byte 40) (band (eq byte 33) (ne (ld64 following-byte) 61)))))))
+  ; A value if needs an else. Without one, a bare call in the arm
+  ; is a command even when the enclosing function returns a value.
+  (if (band if-arm (eq byte 125))
+    (do (advance)
+        (skip-space)
+        (set terminates (eq (next-is-else) 0))))
+  (st64 position source-position)
+  (st64 first lookahead)
+  (st64 second following-byte)
+  (st64 newline-after line-break)
+  terminates)
+
+(word command-call-slot (command-only if-arm) 1
   (local slot)
   (skip-space)
   (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret -1))
@@ -1239,19 +1282,21 @@
   (if (print-char-name) (ret -4))
   (set slot (find-function))
   (if (eq slot -1) (ret -1))
-  (if (ld8 (add function-results slot)) (ret -1))
+  (if (band (eq command-only 0) (ne (ld8 (add function-results slot)) 0))
+    (if (eq (call-has-command-terminator if-arm) 0) (ret -1)))
   slot)
 
-(word try-unit-call (depth) 1
+(word try-command-call (depth command-only) 1
   (local slot)
-  (set slot (unit-call-slot))
+  (set slot (command-call-slot command-only 0))
   (if (eq slot -1) (ret 0))
   (advance)
   (if (eq slot -2)
     (read-print)
     (if (bor (eq slot -3) (eq slot -4))
       (read-print-number depth (eq slot -4))
-      (read-call slot depth)))
+      (do (read-call slot depth)
+          (if (ld8 (add function-results slot)) (code-byte 0x58))))) ; pop discarded result
   (skip-space)
   (end-statement)
   1)
@@ -1428,7 +1473,7 @@
                     (do (code-byte 0xe9)
                         (set breaks (link-branch breaks)))
                     (jump-to start)))
-              (if (eq (try-unit-call depth) 0) (read-assignment depth)))))))
+              (if (eq (try-command-call depth 1) 0) (read-assignment depth)))))))
     (skip-space))
   (advance)
   (emit-local-cleanup base)
@@ -1466,7 +1511,7 @@
   (st64 1 pending-name)
   (bor (bor (bor (let-name) (var-name)) (bor (while-name) (return-name)))
     (bor (bor (break-name) (continue-name))
-      (bor (assignment-start) (ne (unit-call-slot) -1)))))
+      (bor (assignment-start) (ne (command-call-slot (eq (ld64 returns-value) 0) 1) -1)))))
 
 (word read-body-if (depth) 1
   (local false-sites)
@@ -1505,7 +1550,7 @@
   (skip-space)
   (while (bor (ld64 pending-name) (name-start (ld64 lookahead)))
     (if (ld64 pending-name) (st64 0 pending-name) (read-name))
-    (if (eq (try-unit-call 0) 0)
+    (if (eq (try-command-call 0 (eq (ld64 returns-value) 0)) 0)
       (if (if-name)
         (if (eq (read-body-if 0) 0)
           (do (st64 1 pending-primary) (ret has-return)))
@@ -1732,10 +1777,7 @@
   (st64 offset (global-field global-offsets slot))
   (st64 value (global-field global-values slot))
   (st64 size globals-size)
-  ; source-position includes the two prefetched bytes whenever present.
-  (st64 (sub (ld64 source-position)
-            (add (ne (ld64 lookahead) -1) (ne (ld64 following-byte) -1)))
-    (global-field global-source-ends slot))
+  (st64 (lookahead-position) (global-field global-source-ends slot))
   (st64 (add slot 1) global-count))
 
 (word seek-source (position) 0
@@ -1762,7 +1804,7 @@
 
 ; Skip strings and comments as single lexical regions. Body syntax and
 ; string escapes are validated during emission.
-(word skip-body () 0
+(word skip-delimited (opening closing) 0
   (local depth byte)
   (set depth 1)
   (while depth
@@ -1770,8 +1812,8 @@
     (set byte (ld64 lookahead))
     (if (eq byte -1) (exit 1))
     (advance)
-    (if (eq byte 123) (set depth (add depth 1)))
-    (if (eq byte 125) (set depth (sub depth 1)))
+    (if (eq byte opening) (set depth (add depth 1)))
+    (if (eq byte closing) (set depth (sub depth 1)))
     (if (eq byte 34)
       (do (while (ne (ld64 lookahead) 34)
             (if (eq (ld64 lookahead) 92) (advance))
@@ -1802,10 +1844,10 @@
     (copy parameter-types (add function-parameter-types (shl slot 5)) (ld64 parameter-count))
     (st8 (ld64 returns-value) (add function-results slot))
     (st64 (add slot 1) function-count)
-    (skip-body)
+    (skip-delimited 123 125)
     (read-next-function-name 1))
   (read-main-signature)
-  (skip-body)
+  (skip-delimited 123 125)
   (check-source-end))
 
 (word resolve-calls () 0

@@ -106,8 +106,10 @@ comparisons in order and executes the first matching block. An optional
 final `else` executes if every comparison is false. The command has no
 expression result. In a function body, the first item of the first arm
 distinguishes the command form from a value-producing expression. Command
-blocks support declarations, assignments, calls returning no value, nested
-control flow, and `return`. `break` and `continue` require an enclosing loop.
+blocks support declarations, assignments, calls, nested control flow, and
+`return`. Calls used as commands discard any result. A semicolon or a
+newline before the next statement also separates a call command from the
+expression that supplies a function's result. `break` and `continue` require an enclosing loop.
 `break` exits the innermost enclosing loop and `continue` returns to its
 condition, including when either appears inside a conditional block.
 Declarations, assignments,
@@ -222,7 +224,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, and forward global corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, and discarded call corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
