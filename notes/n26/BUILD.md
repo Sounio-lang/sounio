@@ -1,0 +1,19 @@
+# Build of the N-26 priority note
+
+- Toolchain: Tectonic 0.17.0 (XeTeX-based, fetches the Latin Modern fonts on first run); packages: geometry, lmodern, amsmath, booktabs, enumitem, hyperref, xurl, microtype.
+- Build, from the worktree root:
+
+      cd notes/n26 && tectonic -X compile n26-note.tex
+
+- Result: 5 pages, no overfull-box or undefined-reference warnings at the last build.
+- Source commit of the Lean files: afe73dd88a3692c41cdb9759341974ac016e8664 (worktree clean apart from untracked `.enola/` and `notes/n26/`). Nothing was committed, no PR or issue was opened.
+- Lean was not run locally. Axiom facts come from the CI log of run 49134533432, job "Lean Proofs" (id 151145664853).
+
+| file | sha256 |
+|---|---|
+| n26-note.tex | a012411c9e7f8b13be3f24ee37fcf9829435e144390de460c20eb3e29d3a42cb |
+| n26-note.pdf | 1cd9c86c11e102aa82b198e26a891e905a39ed5fc24030339c70724221d070fe |
+
+Open items for the founder: confirm the wording of clause (1) (the theorem is a conjunction, see the note's Section 1); confirm the AI-use declaration.
+
+DONE ./notes/n26/n26-note.pdf
