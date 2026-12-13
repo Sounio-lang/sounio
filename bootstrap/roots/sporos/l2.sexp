@@ -400,7 +400,7 @@
   (expression depth)
   (token-byte 125))
 
-(word condition-branch (depth) 1
+(word condition-branch (depth false-sites) 1
   (local opcode)
   (expression depth)
   (set opcode (false-comparison))
@@ -410,17 +410,26 @@
   (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
   (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
   (code-byte 0x0f) (code-byte opcode)
-  (reserve-displacement))
+  (link-branch false-sites))
+
+; Each false comparison skips all subsequent operands of the conjunction.
+(word condition-branches (depth) 1
+  (local false-sites)
+  (set false-sites (condition-branch depth 0))
+  (while (byte-pair 38 38)
+    (advance) (advance)
+    (set false-sites (condition-branch depth false-sites)))
+  false-sites)
 
 (word conditional (depth) 0
-  (local false-offset end-offset)
+  (local false-sites end-offset)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
-  (set false-offset (condition-branch depth))
+  (set false-sites (condition-branches depth))
   (block-expression depth)
   (code-byte 0xe9)                                   ; jmp after else
   (set end-offset (reserve-displacement))
-  (resolve-branch false-offset)
+  (patch-branch-chain false-sites (ld64 code-length))
   (skip-space)
   (read-name)
   (if (eq (else-name) 0) (exit 1))
@@ -581,16 +590,16 @@
   0)
 
 (word read-loop-if (depth start breaks) 1
-  (local false-offset end-offset)
+  (local false-sites end-offset)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
-  (set false-offset (condition-branch depth))
+  (set false-sites (condition-branches depth))
   ; A conditional block shares its enclosing loop's control-flow targets.
   (set breaks (read-loop-block depth start breaks))
   (if (scan-loop-else)
     (do (code-byte 0xe9)
         (set end-offset (reserve-displacement))
-        (resolve-branch false-offset)
+        (patch-branch-chain false-sites (ld64 code-length))
         (skip-space)
         (if (eq (ld64 lookahead) 123)
           (do (set breaks (read-loop-block depth start breaks))
@@ -599,7 +608,7 @@
               (if (eq (if-name) 0) (exit 1))
               (set breaks (read-loop-if depth start breaks))))
         (resolve-branch end-offset))
-    (resolve-branch false-offset))
+    (patch-branch-chain false-sites (ld64 code-length)))
   breaks)
 
 (word read-loop-block (depth start breaks) 1
@@ -626,15 +635,15 @@
   breaks)
 
 (word read-loop (depth) 0
-  (local start false-offset breaks)
+  (local start false-sites breaks)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
   (set start (ld64 code-length))
-  (set false-offset (condition-branch depth))
+  (set false-sites (condition-branches depth))
   (set breaks (read-loop-block depth start 0))
   ; Both a false condition and break exit after the back edge.
   (jump-to start)
-  (resolve-branch false-offset)
+  (patch-branch-chain false-sites (ld64 code-length))
   (patch-branch-chain breaks (ld64 code-length))
   (block-terminator))
 

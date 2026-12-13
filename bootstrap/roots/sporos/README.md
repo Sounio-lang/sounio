@@ -77,10 +77,10 @@ end of a line comment, can separate statements. The loop and expression
 grammar is:
 
 ```text
-loop        = "while" expression comparison expression "{" loop_item* "}" [";"]
+loop        = "while" condition "{" loop_item* "}" [";"]
 loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
-loop_if     = "if" expression comparison expression "{" loop_item* "}"
-              ("else" "if" expression comparison expression "{" loop_item* "}")*
+loop_if     = "if" condition "{" loop_item* "}"
+              ("else" "if" condition "{" loop_item* "}")*
               ["else" "{" loop_item* "}"] [";"]
 return_stmt = "return" expression
 expression = product (("+" | "-") product)*
@@ -88,8 +88,9 @@ product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
 primary     = decimal | binary | octal | hexadecimal | identifier | call | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
-conditional = "if" expression comparison expression
-              "{" expression "}" "else" ("{" expression "}" | conditional)
+conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | conditional)
+condition   = test ("&&" test)*
+test        = expression comparison expression
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9] ("_"? [0-9])*
 binary      = ("0b" | "0B") [01] ("_"? [01])*
@@ -125,6 +126,9 @@ or remainder by zero. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. Every arm of
 a conditional and every loop body are checked during compilation. A conditional
 expression can chain `else if` clauses and requires a final braced `else`.
+Conditions in `if` and `while` can join comparisons with `&&`. All
+operands are checked at compile time. The ELF evaluates them left to right
+and stops at the first false comparison.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
@@ -136,7 +140,7 @@ The gate preserves the published digests of the original 100 ELFs for inputs
 mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
-literal corpora, as well as the line comment corpus.
+literal corpora, as well as the line and block comment corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

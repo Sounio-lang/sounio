@@ -36,6 +36,7 @@ HEX_CORPUS_SHA256 = "50c5d83bdd3b33477bd485e2deb46878a8076ed6860cd728aaca7658f7f
 BIN_OCT_CORPUS_SHA256 = "c4745b27a973f7d43f39514dd53cf4c92320c0628e90500398b9783c22bd508e"
 DECIMAL_SEPARATOR_CORPUS_SHA256 = "d2bc0de72adca0cf05e3dce07d64f54f008965a6398c396b370e31f1c38d0330"
 LINE_COMMENT_CORPUS_SHA256 = "10936b3d3194490a0be1b6a4d4dc7712ba9799605ec42e6e93457e38641feae9"
+BLOCK_COMMENT_CORPUS_SHA256 = "f82381b84e93de3cf0a47be8956beddb904eaea01565415e4dde51b4a0be901b"
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -107,6 +108,18 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
     def patch_forward_jump(offset):
         struct.pack_into("<i", code, offset, len(code) - offset - 4)
 
+    def false_branches(relation, operands=()):
+        comparisons = ((operands, relation),) if isinstance(relation, str) else relation
+        branches = []
+        for values, operator in comparisons:
+            emit(values)
+            branches.append(jump_if_false(operator))
+        return branches
+
+    def patch_forward_jumps(offsets):
+        for offset in offsets:
+            patch_forward_jump(offset)
+
     def patch_returns():
         for offset in return_sites:
             patch_forward_jump(offset)
@@ -142,38 +155,36 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.extend(bytes.fromhex("48 89 e5"))
                 elif kind == "loop-if":
                     condition, relation, body, *otherwise = args
-                    emit(condition)
-                    false_offset = jump_if_false(relation)
+                    false_offsets = false_branches(relation, condition)
                     emit(body, loop)
                     if otherwise:
                         code.append(0xe9)
                         end_offset = len(code)
                         code.extend(bytes(4))
-                        patch_forward_jump(false_offset)
+                        patch_forward_jumps(false_offsets)
                         emit(otherwise[0], loop)
                         patch_forward_jump(end_offset)
                     else:
-                        patch_forward_jump(false_offset)
+                        patch_forward_jumps(false_offsets)
                 elif kind == "if":
                     relation, then, otherwise = args
-                    false_offset = jump_if_false(relation)
+                    false_offsets = false_branches(relation)
                     emit(then)
                     code.append(0xe9)
                     end_offset = len(code)
                     code.extend(bytes(4))
-                    patch_forward_jump(false_offset)
+                    patch_forward_jumps(false_offsets)
                     emit(otherwise)
                     patch_forward_jump(end_offset)
                 else:
                     assert kind == "while"
                     condition, relation, body = args
                     start = len(code)
-                    emit(condition)
-                    false_offset = jump_if_false(relation)
+                    false_offsets = false_branches(relation, condition)
                     breaks = []
                     emit(body, (start, breaks))
                     jump_back(start)
-                    patch_forward_jump(false_offset)
+                    patch_forward_jumps(false_offsets)
                     for offset in breaks:
                         patch_forward_jump(offset)
             elif token == "break":
@@ -1402,6 +1413,54 @@ def check_block_comments(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BLOCK_COMMENT_CORPUS_SHA256, "the published block comment corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_condition_and(vm, compiler, work):
+    x, store_x = ("load", 0), ("store", 0)
+    maximum = (1 << 63) - 1
+    overflow_test = ((maximum, 1, "+", 0), ">")
+    cases = (
+        ("and-both-true", "if -1<0&&2==2 {42} else {0}",
+         (("if", (((-1, 0), "<"), ((2, 2), "==")), (42,), (0,)),), False),
+        ("and-skips-right-overflow", f"if 1>2 && {maximum}+1>0 {{0}} else {{42}}",
+         (("if", (((1, 2), ">"), overflow_test), (0,), (42,)),), False),
+        ("and-skips-third-after-false-second", f"if 1<2 && 2>3 && {maximum}+1>0 {{0}} else {{42}}",
+         (("if", (((1, 2), "<"), ((2, 3), ">"), overflow_test), (0,), (42,)),), False),
+        ("and-guarded-division", "if 0!=0 && /* skip */ 42/0>0 {0} else {42}",
+         (("if", (((0, 0), "!="), ((42, 0, "/", 0), ">")), (0,), (42,)),), False),
+        ("and-in-while", "var x=0; while x<6 && x<8 {x=x+1;} x*7",
+         (0, ("while", (), (((x, 6), "<"), ((x, 8), "<")), (x, 1, "+", store_x)), x, 7, "*"), True),
+        ("and-in-loop-if", "while 1<2 {if 2>1 && 0!=0 {return 0;} else {return 42;}} 1",
+         (("while", (1, 2), "<", (
+             ("loop-if", (), (((2, 1), ">"), ((0, 0), "!=")), (0, "return"), (42, "return")),
+         )), 1), False),
+    )
+    digest = hashlib.sha256()
+    for name, body, postfix, frame in cases:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        expected = expected_expression_elf(postfix, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    source = f"fn main() -> i64 {{ if 1<2 && {maximum}+1>0 {{42}} else {{0}} }}".encode("ascii")
+    expected = expected_expression_elf((("if", (((1, 2), "<"), overflow_test), (42,), (0,)),))
+    check_native_case(vm, compiler, None, work, "and-evaluates-right-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    refused = (
+        ("and-single-ampersand", "if 1<2 & 2<3 {42} else {0}"),
+        ("and-split-token", "if 1<2 &/* split */& 2<3 {42} else {0}"),
+        ("and-missing-right", "if 1<2 && {42} else {0}"),
+        ("and-needs-comparisons", "if 1<2 && 3 {42} else {0}"),
+        ("and-dead-unbound-name", "if 1>2 && missing<3 {42} else {0}"),
+        ("and-not-an-integer-expression", "1 && 2"),
+    )
+    for name, body in refused:
+        source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1524,6 +1583,7 @@ def main():
         decimal_accepted, decimal_refused, decimal_digest = check_decimal_separators(vm, compiler, work)
         comment_accepted, comment_refused, comment_digest = check_line_comments(vm, compiler, work)
         block_accepted, block_refused, block_digest = check_block_comments(vm, compiler, work)
+        and_accepted, and_refused, and_digest = check_condition_and(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1573,6 +1633,8 @@ def main():
               f"line_comment_corpus_sha256={comment_digest} "
               f"block_comment_acceptances={block_accepted} block_comment_refusals={block_refused} "
               f"block_comment_corpus_sha256={block_digest} "
+              f"condition_and_acceptances={and_accepted} condition_and_refusals={and_refused} "
+              f"condition_and_overflow_checks=1 condition_and_corpus_sha256={and_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
