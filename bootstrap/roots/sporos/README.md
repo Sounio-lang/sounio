@@ -45,8 +45,17 @@ to check the explicit-return fixtures independently of the `lean_single`
 seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
-L2 accepts zero or more `fn name(...) -> i64 { ... }` helpers followed by
-`fn main() -> i64 { ... }` and EOF. A helper takes zero to six comma-separated
+L2 accepts zero or more global array declarations, then zero or more
+`fn name(...) -> i64 { ... }` helpers, followed by `fn main() -> i64 { ... }`
+and EOF. A global declaration has the form `var NAME: [i8; N] = [0; N]`
+or uses `i64` in place of `i8`. The lengths must agree and be positive.
+The compiler supports up to 256 arrays and 1 GiB of total zero-filled
+storage. Storage uses a separate writable ELF load segment with zero file
+bytes. An indexed read `NAME[expression]` returns an `i64` and exits with
+status 1 on an index outside the array. Byte elements are sign-extended.
+The current array operations cover declarations and reads.
+
+A helper takes zero to six comma-separated
 `name: i64` parameters. A function body may contain declarations, assignments
 and `while` statements before its result expression. A `return expression`
 ends the current function immediately and can appear directly in the function
@@ -86,7 +95,8 @@ return_stmt = "return" expression
 expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
-primary     = decimal | binary | octal | hexadecimal | identifier | call | "(" expression ")" | conditional
+primary     = decimal | binary | octal | hexadecimal | identifier | call
+              | identifier "[" expression "]" | "(" expression ")" | conditional
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | conditional)
 condition   = test ("&&" test)*
@@ -140,7 +150,8 @@ The gate preserves the published digests of the original 100 ELFs for inputs
 mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
-literal corpora, as well as the line and block comment corpora.
+literal corpora, as well as the line comment, block comment, and conjunction
+corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

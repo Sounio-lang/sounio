@@ -10,6 +10,7 @@
 (text kw-main "main")
 (text arrow "->")
 (text kw-i64 "i64")
+(text kw-i8 "i8")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -45,6 +46,13 @@
 (data parameter-names i8 384) ; six slots of 64 bytes
 (data parameter-lengths i64 6)
 (data parameter-count i64 1)
+(data global-names i8 16384) ; 256 slots of 64 bytes
+(data global-name-lengths i64 256)
+(data global-counts i64 256)
+(data global-strides i64 256)
+(data global-offsets i64 256)
+(data global-count i64 1)
+(data globals-size i64 1)
 (data helper-body i64 1)
 (data main-offset i64 1)
 (data needs-neg-overflow i64 1)
@@ -179,6 +187,20 @@
     (set slot (add slot 1)))
   -1)
 
+(word global-name (slot) 1 (add global-names (shl slot 6)))
+(word global-field (base slot) 1 (add base (shl slot 3)))
+(word globals-base () 1 0x500000)
+
+(word find-global () 1
+  (local slot)
+  (set slot 0)
+  (while (ltu slot (ld64 global-count))
+    (if (streq name-buffer (ld64 name-length) (global-name slot)
+          (ld64 (global-field global-name-lengths slot)))
+      (ret slot))
+    (set slot (add slot 1)))
+  -1)
+
 (word function-name (slot) 1 (add function-names (shl slot 6)))
 (word function-length-address (slot) 1 (add function-lengths (shl slot 3)))
 (word function-offset-address (slot) 1 (add function-offsets (shl slot 3)))
@@ -256,6 +278,25 @@
   (if (ltu 65536 (add offset 4)) (exit 1))
   (st32 value (add code offset))
   (st64 (add offset 4) code-length))
+
+(word emit-global-load (slot) 0
+  (local stride)
+  (set stride (ld64 (global-field global-strides slot)))
+  ; Pop the index and compare unsigned, so a negative index also fails.
+  (code-byte 0x58)
+  (code-byte 0x48) (code-byte 0x3d) ; cmp rax, imm32
+  (code-dword (ld64 (global-field global-counts slot)))
+  (code-byte 0x72) (code-byte 12)   ; jb over exit(1)
+  (code-byte 0xb8) (code-dword 60)
+  (code-byte 0xbf) (code-dword 1)
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0xba) ; mov edx, base address
+  (code-dword (add (globals-base) (ld64 (global-field global-offsets slot))))
+  (code-byte 0x48)
+  (if (eq stride 1)
+    (do (code-byte 0x0f) (code-byte 0xbe) (code-byte 0x04) (code-byte 0x02)) ; movsx rax, [rdx+rax]
+    (do (code-byte 0x8b) (code-byte 0x04) (code-byte 0xc2))) ; mov rax, [rdx+rax*8]
+  (code-byte 0x50))
 
 (word local-displacement (slot) 1 (neg (shl (add slot 1) 3)))
 
@@ -470,8 +511,13 @@
   (set slot (find-local))
   (if (ne slot -1) (do (emit-local slot) (ret)))
   (set slot (find-parameter))
-  (if (eq slot -1) (exit 1))
-  (emit-parameter slot))
+  (if (ne slot -1) (do (emit-parameter slot) (ret)))
+  (set slot (find-global))
+  (if (bor (eq slot -1) (leu 256 depth)) (exit 1))
+  (token-byte 91)
+  (expression (add depth 1))
+  (token-byte 93)
+  (emit-global-load slot))
 
 (word primary (depth) 0
   (skip-space)
@@ -668,7 +714,7 @@
   has-return)
 
 (word read-function-name () 0
-  (expect-text kw-fn)
+  (if (eq (streq name-buffer (ld64 name-length) kw-fn) 0) (exit 1))
   (if (eq (starts-space) 0) (exit 1))
   (skip-space)
   (read-name))
@@ -723,7 +769,7 @@
   (local slot length)
   (set slot (ld64 function-count))
   (if (leu 64 slot) (exit 1))
-  (if (bor (reserved-name) (ne (find-function) -1)) (exit 1))
+  (if (bor (reserved-name) (bor (ne (find-function) -1) (ne (find-global) -1))) (exit 1))
   (set length (ld64 name-length))
   (copy name-buffer (function-name slot) length)
   (st64 length (function-length-address slot))
@@ -740,15 +786,63 @@
   ; Publish only after the entire body compiles, excluding recursion.
   (st64 (add slot 1) function-count))
 
+(word read-global-array () 0
+  (local slot stride count offset size)
+  (set slot (ld64 global-count))
+  (if (leu 256 slot) (exit 1))
+  (skip-space)
+  (read-name)
+  (if (bor (reserved-name) (bor (main-name) (ne (find-global) -1))) (exit 1))
+  (copy name-buffer (global-name slot) (ld64 name-length))
+  (st64 (ld64 name-length) (global-field global-name-lengths slot))
+  (token-byte 58)
+  (token-byte 91)
+  (skip-space)
+  (read-name)
+  (if (streq name-buffer (ld64 name-length) kw-i8)
+    (set stride 1)
+    (do (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
+        (set stride 8)))
+  (token-byte 59)
+  (skip-space)
+  (set count (read-literal 1073741824))
+  (if (eq count 0) (exit 1))
+  (token-byte 93)
+  (token-byte 61)
+  (token-byte 91)
+  (skip-space)
+  (if (ne (read-literal 0x7fffffffffffffff) 0) (exit 1))
+  (token-byte 59)
+  (skip-space)
+  (if (ne (read-literal 1073741824) count) (exit 1))
+  (token-byte 93)
+  (skip-space)
+  (end-statement)
+  (set offset (ld64 globals-size))
+  (if (eq stride 8) (set offset (band (add offset 7) (bnot 7))))
+  (set size (add offset (mul stride count)))
+  (if (ltu 1073741824 size) (exit 1))
+  (st64 count (global-field global-counts slot))
+  (st64 stride (global-field global-strides slot))
+  (st64 offset (global-field global-offsets slot))
+  (st64 size globals-size)
+  (st64 (add slot 1) global-count))
+
 (word read-program () 0
   (st64 (read-byte) following-byte)
   (advance)
   (skip-space)
+  (read-name)
+  (while (var-name)
+    (read-global-array)
+    (skip-space)
+    (read-name))
   (st64 1 helper-body)
   (read-function-name)
   (while (eq (main-name) 0)
     (read-helper)
     (skip-space)
+    (read-name)
     (read-function-name))
   (st64 0 helper-body)
   (read-signature)
@@ -767,11 +861,13 @@
   (put16 (shr x 16)))
 
 (word emit-header (body-length start) 0
-  (local base ehsize phsize entry size)
+  (local base ehsize phsize entry size segments storage)
   (set base 0x400000)
   (set ehsize 64)
   (set phsize 56)
-  (set entry (add ehsize phsize))
+  (set storage (ld64 globals-size))
+  (set segments (if storage 2 1))
+  (set entry (add ehsize (mul phsize segments)))
   (set size (add entry body-length))
 
   ; ELF identification and header.
@@ -787,7 +883,7 @@
   (put32 0)
   (put16 ehsize)
   (put16 phsize)
-  (put16 1)
+  (put16 segments)
   (put16 0) (put16 0) (put16 0)
 
   ; Map the entire file in one readable and executable PT_LOAD.
@@ -798,7 +894,12 @@
   (putn base)
   (putn size)
   (putn size)
-  (putn 4096))
+  (putn 4096)
+  ; A file-size-zero RW segment maps the arrays as demand-zero memory.
+  (if storage
+    (do (put32 1) (put32 6)
+        (putn 0) (putn (globals-base)) (putn (globals-base))
+        (putn 0) (putn storage) (putn 4096))))
 
 (word put-bytes (address length) 0
   (local i)

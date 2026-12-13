@@ -37,6 +37,8 @@ BIN_OCT_CORPUS_SHA256 = "c4745b27a973f7d43f39514dd53cf4c92320c0628e90500398b9783
 DECIMAL_SEPARATOR_CORPUS_SHA256 = "d2bc0de72adca0cf05e3dce07d64f54f008965a6398c396b370e31f1c38d0330"
 LINE_COMMENT_CORPUS_SHA256 = "10936b3d3194490a0be1b6a4d4dc7712ba9799605ec42e6e93457e38641feae9"
 BLOCK_COMMENT_CORPUS_SHA256 = "f82381b84e93de3cf0a47be8956beddb904eaea01565415e4dde51b4a0be901b"
+CONDITION_AND_CORPUS_SHA256 = "dc9b47baa7d60381e659919f98896efb675934c357ffe4502edd09572a610540"
+GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
 MAX_LOCALS = 256
@@ -45,30 +47,34 @@ MAX_PAREN_DEPTH = 256
 MAX_CODE_BYTES = 65536
 
 
-def elf_image(code, entry=0):
-    # ELF64 ET_EXEC, one readable/executable PT_LOAD, no section table.
+def elf_image(code, entry=0, *, globals_size=0):
+    # ELF64 ET_EXEC, readable/executable code and optional zero-filled RW data.
     ident = bytes.fromhex("7f 45 4c 46 02 01 01") + bytes(9)
     base = 0x400000
-    entry_offset = 120
+    segment_count = 2 if globals_size else 1
+    entry_offset = 64 + segment_count * 56
     header = struct.pack(
         "<16sHHIQQQIHHHHHH", ident, 2, 62, 1, base + entry_offset + entry,
-        64, 0, 0, 64, 56, 1, 0, 0, 0,
+        64, 0, 0, 64, 56, segment_count, 0, 0, 0,
     )
     size = entry_offset + len(code)
     segment = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 4096)
+    if globals_size:
+        segment += struct.pack("<IIQQQQQQ", 1, 6, 0, GLOBALS_BASE, GLOBALS_BASE,
+                               0, globals_size, 4096)
     return header + segment + code
 
 
-def expected_elf(status):
+def expected_elf(status, *, globals_size=0):
     code = bytes.fromhex("b8 3c 00 00 00 bf") + struct.pack("<I", status) + b"\x0f\x05"
-    return elf_image(code)
+    return elf_image(code, globals_size=globals_size)
 
 
 def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
 
 
-def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False):
+def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False, globals_size=0):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
 
@@ -153,6 +159,13 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.append(0x50)
                 elif kind == "main-frame":
                     code.extend(bytes.fromhex("48 89 e5"))
+                elif kind == "global-load":
+                    address, count, stride = args
+                    code.extend(b"\x58\x48\x3d" + struct.pack("<I", count))
+                    code.extend(bytes.fromhex("72 0c b8 3c 00 00 00 bf 01 00 00 00 0f 05"))
+                    code.extend(b"\xba" + struct.pack("<I", address))
+                    instruction = "48 0f be 04 02" if stride == 1 else "48 8b 04 c2"
+                    code.extend(bytes.fromhex(instruction + " 50"))
                 elif kind == "loop-if":
                     condition, relation, body, *otherwise = args
                     false_offsets = false_branches(relation, condition)
@@ -236,7 +249,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
             for offset in sites:
                 patch_forward_jump(offset)
             code.extend(trap_stub(message))
-    return elf_image(code, entry)
+    return elf_image(code, entry, globals_size=globals_size)
 
 
 def native_result(program):
@@ -1461,6 +1474,46 @@ def check_condition_and(vm, compiler, work):
         source = f"fn main() -> i64 {{ {body} }}".encode("ascii")
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == CONDITION_AND_CORPUS_SHA256, "the published conjunction corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_global_arrays(vm, compiler, work):
+    src = b"var SRC: [i8; 16777216] = [0; 16777216]\n"
+    byte_load = ("global-load", GLOBALS_BASE, 16777216, 1)
+    cases = (
+        ("global-array-declaration", src + b"fn main() -> i64 {42}",
+         expected_elf(42, globals_size=16777216)),
+        ("global-array-final-byte", src + b"fn main() -> i64 { SRC[16777215] + 42 }",
+         expected_expression_elf((16777215, byte_load, 42, "+"), globals_size=16777216)),
+        ("global-array-in-helper",
+         b"var B: [i8; 3] = [0; 3]; var A: [i64; 2] = [0; 2]\n"
+         b"fn read(n: i64) -> i64 { A[n] } fn main() -> i64 { read(1) + 42 }",
+         expected_expression_elf((1, ("call", "read", 1), 42, "+"), globals_size=24,
+                                 functions=(("read", (("parameter", 1, 0),
+                                                       ("global-load", GLOBALS_BASE + 8, 2, 8))),))),
+    )
+    digest = hashlib.sha256()
+    for name, source, expected in cases:
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    for name, index in (("global-array-negative-index", -1), ("global-array-past-end", 16777216)):
+        source = src + f"fn main() -> i64 {{ SRC[{index}] }}".encode("ascii")
+        expected = expected_expression_elf((index, byte_load), globals_size=16777216)
+        check_native_case(vm, compiler, None, work, name, source, expected, 1)
+
+    refused = (
+        ("global-array-nonzero-initializer", b"var A: [i8; 2] = [1; 2]\nfn main() -> i64 {42}"),
+        ("global-array-length-mismatch", b"var A: [i8; 2] = [0; 3]\nfn main() -> i64 {42}"),
+        ("global-array-zero-length", b"var A: [i8; 0] = [0; 0]\nfn main() -> i64 {42}"),
+        ("global-array-too-large", b"var A: [i64; 134217729] = [0; 134217729]\nfn main() -> i64 {42}"),
+        ("global-array-duplicate", src + src + b"fn main() -> i64 {42}"),
+        ("global-array-requires-index", src + b"fn main() -> i64 {SRC}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -1584,6 +1637,7 @@ def main():
         comment_accepted, comment_refused, comment_digest = check_line_comments(vm, compiler, work)
         block_accepted, block_refused, block_digest = check_block_comments(vm, compiler, work)
         and_accepted, and_refused, and_digest = check_condition_and(vm, compiler, work)
+        array_accepted, array_refused, array_digest = check_global_arrays(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1635,6 +1689,8 @@ def main():
               f"block_comment_corpus_sha256={block_digest} "
               f"condition_and_acceptances={and_accepted} condition_and_refusals={and_refused} "
               f"condition_and_overflow_checks=1 condition_and_corpus_sha256={and_digest} "
+              f"global_array_acceptances={array_accepted} global_array_refusals={array_refused} "
+              f"global_array_bounds_checks=2 global_array_corpus_sha256={array_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
