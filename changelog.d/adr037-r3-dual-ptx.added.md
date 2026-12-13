@@ -1,0 +1,1 @@
+Synthesize dual forward (`f`) and inverse (`__rev_inv_f`) CUDA PTX kernels with strict non-FMA IEEE-754 `.rn.f64` rounding (`qlift_rn`, zero `fma.`) from a single `kernel reversible fn` in Madaros, and wire host/device dispatch on `x86_64` and `aarch64` (`L4 sm_89`, `RTX A5000 sm_86`, `GB10 sm_121`).

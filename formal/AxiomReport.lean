@@ -15,6 +15,8 @@ import EpistemicStat
 import EpistemicJoint
 import SCCore
 import SCRev
+import SCSelective
+import SCAnytimeRung3Num
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -165,3 +167,44 @@ import N26GroupModel
 #print axioms Sounio.SCRev.obskey_forward_invert_releases
 #print axioms Sounio.SCRev.author_forward_invert_never_releases
 #print axioms Sounio.SCRev.lint_vs_refinement_discriminant
+
+-- ADR-038: Selective Epistemic Inference, Column-Space Sufficiency, and Reachability Tubes.
+#print axioms Sounio.SCSelective.fuse_unselected_sound
+#print axioms Sounio.SCSelective.filter_discard_shared_calibrator_refused
+#print axioms Sounio.SCSelective.two_stage_individual_accepted
+#print axioms Sounio.SCSelective.two_stage_cohort_refused
+#print axioms Sounio.SCSelective.adr038_qc_contrast_zero_on_joint
+#print axioms Sounio.SCSelective.adr038_qc_contrast_nonzero_on_seq
+#print axioms Sounio.SCSelective.adr038_rank2_summary_hits_blue
+#print axioms Sounio.SCSelective.iterN_inv_cancel
+#print axioms Sounio.SCSelective.tube_disjoint_falsifies_trajectory
+#print axioms Sounio.SCSelective.affine_backward_exact
+#print axioms Sounio.SCSelective.moore_width_doubles
+#print axioms Sounio.SCSelective.sol_corrupt_affine_disjoint_moore_overlaps
+
+-- ADR-039: Anytime Ville Supermartingales, Rung-3 Abduction, and Numerical Epistemic Sources.
+#print axioms Sounio.SCAnytimeRung3Num.fixed_horizon_optional_stopping_refused
+#print axioms Sounio.SCAnytimeRung3Num.anytime_ville_optional_stopping_accepted
+#print axioms Sounio.SCAnytimeRung3Num.optional_stopping_inflates_fixed_alpha
+#print axioms Sounio.SCAnytimeRung3Num.two_step_supermartingale_optional_stopping
+#print axioms Sounio.SCAnytimeRung3Num.ville_two_step_maximal_bound
+#print axioms Sounio.SCAnytimeRung3Num.evalue_convex_fusion_valid
+#print axioms Sounio.SCAnytimeRung3Num.product_dependent_evalue_invalid
+#print axioms Sounio.SCAnytimeRung3Num.confounded_observe_refused
+#print axioms Sounio.SCAnytimeRung3Num.unabducted_nonmodular_refused
+#print axioms Sounio.SCAnytimeRung3Num.rung3_modular_abducted_accepted
+#print axioms Sounio.SCAnytimeRung3Num.indication_confounding_paradox
+#print axioms Sounio.SCAnytimeRung3Num.rung3_abduct_intervene_exact
+#print axioms Sounio.SCAnytimeRung3Num.stripped_numerical_source_refused
+#print axioms Sounio.SCAnytimeRung3Num.tracked_numerical_source_accepted
+#print axioms Sounio.SCAnytimeRung3Num.allocator_regime_witness
+#print axioms Sounio.SCAnytimeRung3Num.compute_dominates_no_wetlab_flip
+#print axioms Sounio.SCAnytimeRung3Num.richardson_p2_cancels_leading_order
+#print axioms Sounio.SCAnytimeRung3Num.naive_discretization_mse_floor
+
+-- ADR-040 Pillar 4: Event-Preserving vs Source-Only Selective Typing & 4-Outcome Rademacher Pair.
+#print axioms Sounio.SCSelective.rademacher_prior_centered_and_uncorrelated
+#print axioms Sounio.SCSelective.rademacher_or_gt15_breaks_mean_and_cov
+#print axioms Sounio.SCSelective.rademacher_eq_preserves_mean_shifts_cov_plus1
+#print axioms Sounio.SCSelective.symmetric_event_pair_sum_zero
+#print axioms Sounio.SCSelective.no_source_only_classifier_separates_rademacher_pair

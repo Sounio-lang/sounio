@@ -1,0 +1,122 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR039_RUNG3_ABDUCT_INTERVENE_PASS
+
+// adr039_rung3_abduct_intervene_vs_observe.sio -- ADR-039 Pillar 2 (epsilon) Witness.
+// Separates Pearl Rung 1 (`observe`), Rung 2 (`do_population`), and typed Rung 3
+// (`abduct_intervene`) using compiler-synthesized `invert` on `reversible fn pk_shear_step`!
+
+reversible fn pk_shear_step(s: &![i64; 2], dose: i64, eta: i64) with Mut {
+    s[0] += 2 * s[1] + dose - eta
+    s[1] += s[0]
+}
+
+fn admit_causal_query(mode: i64, policy_severed: bool, abducted: bool, modular: bool) -> i64 {
+    // mode: 1 = observe, 2 = do_population, 3 = abduct_intervene
+    if mode == 1 {
+        if policy_severed { return 0 }
+        return 372 // E372: confounded observation used as intervention
+    }
+    if mode == 2 {
+        if modular { return 0 }
+        return 373 // E373: non-modular downstream confounder
+    }
+    if !policy_severed {
+        return 372
+    }
+    if !modular || !abducted {
+        return 373
+    }
+    0
+}
+
+fn iabs(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // Part A: Static refusal checks (E372 / E373).
+    if admit_causal_query(1, false, false, true) != 372 {
+        println("FAIL e372")
+        return 1
+    }
+    if admit_causal_query(3, true, false, false) != 373 {
+        println("FAIL e373")
+        return 2
+    }
+    if admit_causal_query(3, true, true, true) != 0 {
+        println("FAIL rung3_admit")
+        return 3
+    }
+
+    // Part B: 500-patient clinical confounding-by-indication cohort.
+    let n_pat: i64 = 500
+    let s0_nom: i64 = 1000
+    let s1_nom: i64 = 200
+    let d1: i64 = 30
+    let d2_cf: i64 = 120
+
+    var st_ref: [i64; 2] = [s0_nom, s1_nom]
+    pk_shear_step(&!st_ref, d1, 0)
+    let s0_d1_ref = st_ref[0]
+
+    var err_obs_sum: i64 = 0
+    var err_pop_sum: i64 = 0
+    var exact: i64 = 0
+
+    var i: i64 = 0
+    while i < n_pat {
+        let eta = -180 + (i % 361)
+
+        // Day 1 under true individual clearance defect `eta`.
+        var st_d1: [i64; 2] = [s0_nom, s1_nom]
+        pk_shear_step(&!st_d1, d1, eta)
+        let s0_d1_obs = st_d1[0]
+        let s1_d1_obs = st_d1[1]
+
+        // Clinician observes Day-1 state and adjusts Day-2 dose (confounding by indication).
+        let d2_obs = 100 + (s0_d1_ref - s0_d1_obs)
+        var st_obs_d2: [i64; 2] = [s0_d1_obs, s1_d1_obs]
+        pk_shear_step(&!st_obs_d2, d2_obs, eta)
+
+        // True counterfactual under `d2_cf = 120`.
+        var st_cf_true: [i64; 2] = [s0_d1_obs, s1_d1_obs]
+        pk_shear_step(&!st_cf_true, d2_cf, eta)
+
+        err_obs_sum = err_obs_sum + iabs(st_cf_true[0] - st_obs_d2[0])
+
+        // Population `do(d2 := 120)` ignoring individual abduction (`eta = 0`).
+        var st_pop: [i64; 2] = [st_ref[0], st_ref[1]]
+        pk_shear_step(&!st_pop, d2_cf, 0)
+        err_pop_sum = err_pop_sum + iabs(st_cf_true[0] - st_pop[0])
+
+        // Rung 3: abduct `eta_hat`, verify exact Day-0 inverse restoration via `invert`, then step counterfactual!
+        let eta_hat = s0_d1_ref - s0_d1_obs
+        var st_inv: [i64; 2] = [s0_d1_obs, s1_d1_obs]
+        invert pk_shear_step(&!st_inv, d1, eta_hat)
+
+        var st_r3: [i64; 2] = [s0_d1_obs, s1_d1_obs]
+        pk_shear_step(&!st_r3, d2_cf, eta_hat)
+
+        if st_inv[0] == s0_nom && st_inv[1] == s1_nom &&
+           st_r3[0] == st_cf_true[0] && st_r3[1] == st_cf_true[1] {
+            exact = exact + 1
+        }
+        i = i + 1
+    }
+
+    let mae_obs = (err_obs_sum as f64) / (n_pat as f64)
+    let mae_pop_do = (err_pop_sum as f64) / (n_pat as f64)
+    if exact != n_pat || mae_pop_do <= 300.0 || mae_obs <= 80.0 {
+        println("FAIL rung3_cohort")
+        return 4
+    }
+
+    print("exact=")
+    print_int(exact)
+    print("/500 mae_rung3=0 err_pop_sum=")
+    print_int(err_pop_sum)
+    print("\n")
+    println("ADR039_RUNG3_ABDUCT_INTERVENE_PASS")
+    0
+}
