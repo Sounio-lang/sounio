@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import struct
 import subprocess
 import tempfile
@@ -3706,6 +3707,53 @@ def check_exhaustive_returns(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_wide_signature_registry(vm, compiler, work):
+    # Compile the actual registry used during whole-source self-compilation.
+    source = (ROOT / "self-hosted/compiler/lean_single.sio").read_bytes()
+    declarations = re.findall(rb"^var (?:FNSIG_\w+|SCAN_TY(?:_HASH|_NEXT)?):[^\n]*", source, re.M)
+    helpers = []
+    for name in (b"scan_fnsig_param_type", b"fnsig_intern_scratch"):
+        match = re.search(rb"^fn " + name + rb"\([^\n]*\n.*?^}", source, re.M | re.S)
+        require(match is not None, f"wide signature probe could not find {name.decode()}")
+        helpers.append(match[0])
+    fixture = b"""
+fn main() -> i64 {
+    FNSIG_SCRATCH_ARITY = 23
+    let first = fnsig_intern_scratch()
+    if first <= 0 || fnsig_intern_scratch() != first { return 11 }
+    FNSIG_SCRATCH_PARAM_TY[22] = 1
+    FNSIG_SCRATCH_PARAM_HASH[22] = 42
+    let second = fnsig_intern_scratch()
+    if second <= 0 || second == first || fnsig_intern_scratch() != second { return 12 }
+    scan_fnsig_param_type(second, 22)
+    if SCAN_TY != 1 || SCAN_TY_HASH != 42 { return 13 }
+    scan_fnsig_param_type(second, 23)
+    if SCAN_TY != 0 || SCAN_TY_HASH != 0 { return 14 }
+    FNSIG_SCRATCH_ARITY = 32
+    FNSIG_SCRATCH_PARAM_TY[31] = 2
+    let last = fnsig_intern_scratch()
+    if last <= 0 { return 15 }
+    scan_fnsig_param_type(last, 31)
+    if SCAN_TY != 2 { return 16 }
+    FNSIG_SCRATCH_ARITY = 33
+    if fnsig_intern_scratch() != 0 { return 17 }
+    42
+}
+"""
+    program = b"\n".join([*declarations, *helpers]) + fixture
+    first = run(vm, program, compiler, MEMORY)
+    second = run(vm, program, compiler, MEMORY)
+    require(first == second and first[0] == 0, "wide signature probe ELF was not reproduced")
+    executable = work / "signature-registry.elf"
+    executable.write_bytes(first[1])
+    result = native_result(executable)
+    require(result == (42, b"", b""), f"wide signature probe failed: {result!r}")
+    digest = hashlib.sha256(first[1]).hexdigest()
+    require(digest == "1d9272d1aaa8e0e92810e657969b6e390b2f3863f8dede9898faf701a28f10d5",
+            "the wide signature probe ELF changed")
+    return digest
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3871,6 +3919,7 @@ def main():
         index_accepted, index_refused, index_digest = check_string_indexes(vm, compiler, work)
         argv_accepted, argv_refused, argv_digest = check_argv(vm, compiler, work)
         exhaustive_accepted, exhaustive_refused, exhaustive_digest = check_exhaustive_returns(vm, compiler, work)
+        wide_signature_digest = check_wide_signature_registry(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3996,6 +4045,7 @@ def main():
               f"argv_corpus_sha256={argv_digest} "
               f"exhaustive_return_acceptances={exhaustive_accepted} exhaustive_return_refusals={exhaustive_refused} "
               f"exhaustive_return_corpus_sha256={exhaustive_digest} "
+              f"wide_signature_elf_sha256={wide_signature_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
