@@ -17,6 +17,7 @@ import SCCore
 import SCRev
 import SCSelective
 import SCAnytimeRung3Num
+import SCNonCommutativeTriad
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -208,3 +209,21 @@ import N26GroupModel
 #print axioms Sounio.SCSelective.rademacher_eq_preserves_mean_shifts_cov_plus1
 #print axioms Sounio.SCSelective.symmetric_event_pair_sum_zero
 #print axioms Sounio.SCSelective.no_source_only_classifier_separates_rademacher_pair
+
+-- ADR-041: Non-Commutative Epistemic Triad (η × θ × ι).
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_prior_uncorrelated
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_chained_colliders_marginals_intact
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_chained_colliders_cov13_plus1
+#print axioms Sounio.SCNonCommutativeTriad.disconnected_symmetric_filters_preserve_cov0
+#print axioms Sounio.SCNonCommutativeTriad.moralReach_cut_by_mediator
+#print axioms Sounio.SCNonCommutativeTriad.no_flat_mask_separates_chain_from_disconnected
+#print axioms Sounio.SCNonCommutativeTriad.stratify_mediator_restores_cov0
+#print axioms Sounio.SCNonCommutativeTriad.jensen_reciprocal_bias_exceeds_se
+#print axioms Sounio.SCNonCommutativeTriad.mendelian_mixture_saturates_cantelli_exact
+#print axioms Sounio.SCNonCommutativeTriad.rare_mendelian_gaussian_fails_cantelli_catches
+#print axioms Sounio.SCNonCommutativeTriad.pireus_ptx_day4_day5_deadzone_coalescence
+#print axioms Sounio.SCNonCommutativeTriad.pireus_q17_scale_eliminates_deadzone
+#print axioms Sounio.SCNonCommutativeTriad.reversible_transcript_bijection
+#print axioms Sounio.SCNonCommutativeTriad.reversible_transcript_unique_single_fault
+#print axioms Sounio.SCNonCommutativeTriad.sumWeightedErr_le_sumL1Eps
+#print axioms Sounio.SCNonCommutativeTriad.backward_quant_tube_decision_invariance

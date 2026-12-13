@@ -1891,6 +1891,13 @@ var EPI40_FN_REQ_MEAN_MASK: [i64; 256] = [0; 256]
 var EPI40_FN_REQ_COV_MASK: [i64; 256] = [0; 256]
 var EPI40_FN_COUNT: i64 = 0
 
+var EPI41_FN_CLIQUE_NS: [i64; 2048] = [0; 2048]
+var EPI41_FN_CLIQUE_N: [i64; 256] = [0; 256]
+var EPI41_FN_RET_FLD_NAME: [Name; 1024]
+var EPI41_FN_RET_FLD_NS: [i64; 1024] = [0; 1024]
+var EPI41_FN_RET_FLD_FLAGS: [i64; 1024] = [0; 1024]
+var EPI41_FN_RET_FLD_N: [i64; 256] = [0; 256]
+
 fn epi40_summary_reset() with Mut {
     EPI40_FN_COUNT = 0
 }
@@ -20344,7 +20351,7 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
 }
 
 // ============================================================
-// ADR-040 EPI40 Native Selective, Anytime, Rung-3, & Numerical Pass (E361..E365, E371..E374)
+// ADR-040 EPI40 & ADR-041 (η × θ × ι) Native Epistemic Pass (E361..E365, E371..E379)
 // ============================================================
 
 struct Epi40Info {
@@ -20352,7 +20359,12 @@ struct Epi40Info {
     sel_ns: i64,
     sel_class: i64, // 0=none, 1=symmetric ancillary contrast, 2=asymmetric location threshold, 3=nonlinear/opaque
     stop_ns: i64,
-    flags: i64,     // bit0=1:num_src, bit1=2:conf_obs, bit2=4:nonlaminar_seq, bit3=8:sel_ok, bit4=16:ville_ok, bit5=32:seq_fused, bit6=64:cov_ok
+    flags: i64,     // bit0=1:num_src, bit1=2:conf_obs, bit2=4:nonlaminar_seq, bit3=8:sel_ok, bit4=16:ville_ok, bit5=32:seq_fused, bit6=64:cov_ok,
+                    // bit7=128:HET_COLLAPSED, bit8=256:POP_MEAN_ESTIMAND, bit9=512:HET_UNSTRATIFIED, bit10=1024:QLIFT_DAMPED
+    moral_mask: i64,
+    strat_ns: i64,
+    group_id: i64,
+    q_frac: i64,
 }
 
 var EPI40_LOC_NAME: [Name; 128]
@@ -20361,7 +20373,38 @@ var EPI40_LOC_SEL_NS: [i64; 128]
 var EPI40_LOC_SEL_CLASS: [i64; 128]
 var EPI40_LOC_STOP_NS: [i64; 128]
 var EPI40_LOC_FLAGS: [i64; 128]
+var EPI41_LOC_MORAL_MASK: [i64; 128] = [0; 128]
+var EPI41_LOC_STRAT_NS: [i64; 128] = [0; 128]
+var EPI41_LOC_GROUP_ID: [i64; 128] = [-1; 128]
+var EPI41_LOC_Q_FRAC: [i64; 128] = [-1; 128]
 var EPI40_LOC_N: i64 = 0
+
+var EPI41_FLD_VAR: [Name; 128]
+var EPI41_FLD_NAME: [Name; 128]
+var EPI41_FLD_NS: [i64; 128] = [0; 128]
+var EPI41_FLD_SEL_NS: [i64; 128] = [0; 128]
+var EPI41_FLD_SEL_CLASS: [i64; 128] = [0; 128]
+var EPI41_FLD_STOP_NS: [i64; 128] = [0; 128]
+var EPI41_FLD_FLAGS: [i64; 128] = [0; 128]
+var EPI41_FLD_MORAL_MASK: [i64; 128] = [0; 128]
+var EPI41_FLD_STRAT_NS: [i64; 128] = [0; 128]
+var EPI41_FLD_GROUP_ID: [i64; 128] = [-1; 128]
+var EPI41_FLD_Q_FRAC: [i64; 128] = [-1; 128]
+var EPI41_FLD_N: i64 = 0
+
+var EPI41_CLIQUE_NS: [i64; 64] = [0; 64]
+var EPI41_CLIQUE_N: i64 = 0
+var EPI41_ACTIVE_CLIQUE_STACK: [i64; 32] = [0; 32]
+var EPI41_GUARD_CLIQUE_MASK: i64 = 0
+var EPI41_CUR_FN_RET_CLIQUE_MASK: i64 = 0
+
+var EPI41_SEALED_GROUPS: [i64; 32] = [-1; 32]
+var EPI41_SEALED_N: i64 = 0
+
+var EPI41_CUR_FN_RET_FLD_NAME: [Name; 4]
+var EPI41_CUR_FN_RET_FLD_NS: [i64; 4] = [0; 4]
+var EPI41_CUR_FN_RET_FLD_FLAGS: [i64; 4] = [0; 4]
+var EPI41_CUR_FN_RET_FLD_N: i64 = 0
 
 var EPI40_SEL_NS_STACK: [i64; 32]
 var EPI40_SEL_CLASS_STACK: [i64; 32]
@@ -20379,7 +20422,17 @@ var EPI40_CUR_FN_REQ_MEAN_MASK: i64 = 0
 var EPI40_CUR_FN_REQ_COV_MASK: i64 = 0
 
 fn epi40_zero() -> Epi40Info {
-    Epi40Info { ns: 0, sel_ns: 0, sel_class: 0, stop_ns: 0, flags: 0 }
+    Epi40Info {
+        ns: 0,
+        sel_ns: 0,
+        sel_class: 0,
+        stop_ns: 0,
+        flags: 0,
+        moral_mask: 0,
+        strat_ns: 0,
+        group_id: 0 - 1,
+        q_frac: 0 - 1,
+    }
 }
 
 fn epi40_class_join(a: i64, b: i64) -> i64 {
@@ -20388,6 +20441,12 @@ fn epi40_class_join(a: i64, b: i64) -> i64 {
 
 fn epi40_loc_reset() with Mut {
     EPI40_LOC_N = 0
+    EPI41_FLD_N = 0
+    EPI41_CLIQUE_N = 0
+    EPI41_GUARD_CLIQUE_MASK = 0
+    EPI41_CUR_FN_RET_CLIQUE_MASK = 0
+    EPI41_CUR_FN_RET_FLD_N = 0
+    EPI41_SEALED_N = 0
     EPI40_SEL_DEPTH = 0
     EPI40_STOP_DEPTH = 0
     EPI40_FUNC_STOP_NS = 0
@@ -20434,6 +20493,186 @@ fn epi40_is_intrinsic_boundary_fn(n: Name) -> bool with Mut, Panic, Div {
         || name_eq_lit(n, "numerical_source")
         || name_eq_lit(n, "fuse_trajectory_iid")
         || name_eq_lit(n, "fuse_trajectory_numerical")
+        || name_eq_lit(n, "assert_independent_pair")
+        || name_eq_lit(n, "stratify_mediator")
+        || name_eq_lit(n, "stratify_pair_by_mediator")
+        || name_eq_lit(n, "group_unit_observation")
+        || name_eq_lit(n, "seal_fold_group")
+        || name_eq_lit(n, "mean_across_groups")
+        || name_eq_lit(n, "map_groups_nonlinear_inv")
+        || name_eq_lit(n, "nonlinear_reciprocal_exposure")
+        || name_eq_lit(n, "jensen_transport")
+        || name_eq_lit(n, "decide_gaussian_tail")
+        || name_eq_lit(n, "decide_individual_safety")
+        || name_eq_lit(n, "decide_cantelli_safety")
+        || name_eq_lit(n, "stratify_ontology_evsi")
+        || name_eq_lit(n, "q_lane_from_int")
+        || name_eq_lit(n, "q_inject_scaled")
+        || name_eq_lit(n, "qlift_damped_lane")
+        || name_eq_lit(n, "attach_reversible_transcript")
+        || name_eq_lit(n, "certify_forensic_unique")
+        || name_eq_lit(n, "adjoint_quant_tube_safe")
+}
+
+fn epi41_intern_clique(ns: i64) -> i64 with Mut, Panic, Div {
+    if ns <= 0 { return 0 }
+    var i: i64 = 0
+    while i < EPI41_CLIQUE_N {
+        if EPI41_CLIQUE_NS[i as usize] == ns {
+            return ((1 as i64) << (i as u8)) as i64
+        }
+        i = i + 1
+    }
+    if EPI41_CLIQUE_N >= 62 { return 0 }
+    let idx = EPI41_CLIQUE_N
+    EPI41_CLIQUE_NS[idx as usize] = ns
+    EPI41_CLIQUE_N = idx + 1
+    ((1 as i64) << (idx as u8)) as i64
+}
+
+fn epi41_cur_clique_mask() -> i64 with Mut, Panic, Div {
+    let top = if EPI40_SEL_DEPTH > 0 { EPI41_ACTIVE_CLIQUE_STACK[(EPI40_SEL_DEPTH - 1) as usize] } else { 0 }
+    top | EPI41_GUARD_CLIQUE_MASK
+}
+
+fn epi41_seal_find(gid: i64) -> bool with Mut, Panic, Div {
+    if gid < 0 { return false }
+    var i: i64 = 0
+    while i < EPI41_SEALED_N {
+        if EPI41_SEALED_GROUPS[i as usize] == gid { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn epi41_seal_add(gid: i64) with Mut, Panic, Div {
+    if gid < 0 || epi41_seal_find(gid) { return }
+    if EPI41_SEALED_N >= 32 { return }
+    EPI41_SEALED_GROUPS[EPI41_SEALED_N as usize] = gid
+    EPI41_SEALED_N = EPI41_SEALED_N + 1
+}
+
+fn epi41_int_lit_val(opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Panic, Div {
+    match opt {
+        Some(ex) => {
+            if (*ex).kind == ExprKind::ExprIntLit {
+                return (true, (*ex).int_val)
+            }
+        }
+        None => {}
+    }
+    (false, 0 - 1)
+}
+
+fn epi41_fld_find(vname: Name, fname: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = EPI41_FLD_N - 1
+    while i >= 0 {
+        if name_eq(EPI41_FLD_VAR[i as usize], vname) && name_eq(EPI41_FLD_NAME[i as usize], fname) {
+            return i
+        }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn epi41_fld_set(vname: Name, fname: Name, info: Epi40Info) with Mut, Panic, Div {
+    let idx = epi41_fld_find(vname, fname)
+    if idx >= 0 {
+        EPI41_FLD_NS[idx as usize] = info.ns
+        EPI41_FLD_SEL_NS[idx as usize] = info.sel_ns
+        EPI41_FLD_SEL_CLASS[idx as usize] = info.sel_class
+        EPI41_FLD_STOP_NS[idx as usize] = info.stop_ns
+        EPI41_FLD_FLAGS[idx as usize] = info.flags
+        EPI41_FLD_MORAL_MASK[idx as usize] = info.moral_mask
+        EPI41_FLD_STRAT_NS[idx as usize] = info.strat_ns
+        EPI41_FLD_GROUP_ID[idx as usize] = info.group_id
+        EPI41_FLD_Q_FRAC[idx as usize] = info.q_frac
+        return
+    }
+    if EPI41_FLD_N >= 128 { return }
+    let k = EPI41_FLD_N
+    EPI41_FLD_VAR[k as usize] = vname
+    EPI41_FLD_NAME[k as usize] = fname
+    EPI41_FLD_NS[k as usize] = info.ns
+    EPI41_FLD_SEL_NS[k as usize] = info.sel_ns
+    EPI41_FLD_SEL_CLASS[k as usize] = info.sel_class
+    EPI41_FLD_STOP_NS[k as usize] = info.stop_ns
+    EPI41_FLD_FLAGS[k as usize] = info.flags
+    EPI41_FLD_MORAL_MASK[k as usize] = info.moral_mask
+    EPI41_FLD_STRAT_NS[k as usize] = info.strat_ns
+    EPI41_FLD_GROUP_ID[k as usize] = info.group_id
+    EPI41_FLD_Q_FRAC[k as usize] = info.q_frac
+    EPI41_FLD_N = k + 1
+}
+
+fn epi41_fld_get(idx: i64) -> Epi40Info with Mut, Panic, Div {
+    Epi40Info {
+        ns: EPI41_FLD_NS[idx as usize],
+        sel_ns: EPI41_FLD_SEL_NS[idx as usize],
+        sel_class: EPI41_FLD_SEL_CLASS[idx as usize],
+        stop_ns: EPI41_FLD_STOP_NS[idx as usize],
+        flags: EPI41_FLD_FLAGS[idx as usize],
+        moral_mask: EPI41_FLD_MORAL_MASK[idx as usize],
+        strat_ns: EPI41_FLD_STRAT_NS[idx as usize],
+        group_id: EPI41_FLD_GROUP_ID[idx as usize],
+        q_frac: EPI41_FLD_Q_FRAC[idx as usize],
+    }
+}
+
+fn epi41_subst_param_ns(c: *mut Checker, fns: i64, arg_ns: [i64; 16], argc: i64) -> i64 with Mut, Panic, Div {
+    if fns <= 0 { return fns }
+    var resid = fns
+    var p: i64 = 0
+    while p < 16 {
+        let pns = ns_singleton((*c).ns_table, 176 + p)
+        if !ns_disjoint((*c).ns_table, fns, pns) {
+            resid = ns_without((*c).ns_table, resid, pns)
+        }
+        p = p + 1
+    }
+    p = 0
+    while p < argc && p < 16 {
+        let pns = ns_singleton((*c).ns_table, 176 + p)
+        if !ns_disjoint((*c).ns_table, fns, pns) {
+            resid = epi40_ns_join(c, resid, arg_ns[p as usize])
+        }
+        p = p + 1
+    }
+    resid
+}
+
+fn epi41_is_morally_coupled(c: *mut Checker, ai: Epi40Info, bi: Epi40Info) -> bool with Mut, Panic, Div {
+    if ai.ns <= 0 || bi.ns <= 0 { return false }
+    let cut = epi40_ns_join(c, ai.strat_ns, bi.strat_ns)
+    let a0 = if cut != 0 { ns_without((*c).ns_table, ai.ns, cut) } else { ai.ns }
+    let b0 = if cut != 0 { ns_without((*c).ns_table, bi.ns, cut) } else { bi.ns }
+    if a0 <= 0 || b0 <= 0 { return false }
+    let cmask = epi41_cur_clique_mask() | ai.moral_mask | bi.moral_mask
+    if cmask == 0 { return false }
+    var reach = a0
+    var changed = true
+    var iter: i64 = 0
+    while changed && iter < 64 {
+        changed = false
+        var cid: i64 = 0
+        while cid < EPI41_CLIQUE_N && cid < 62 {
+            let bit = ((1 as i64) << (cid as u8)) as i64
+            if (cmask & bit) != 0 {
+                let raw_c = EPI41_CLIQUE_NS[cid as usize]
+                let eff_c = if cut != 0 { ns_without((*c).ns_table, raw_c, cut) } else { raw_c }
+                if eff_c > 0 && !ns_disjoint((*c).ns_table, reach, eff_c) {
+                    let next_r = epi40_ns_join(c, reach, eff_c)
+                    if next_r != reach {
+                        reach = next_r
+                        changed = true
+                    }
+                }
+            }
+            cid = cid + 1
+        }
+        iter = iter + 1
+    }
+    !ns_disjoint((*c).ns_table, reach, b0)
 }
 
 fn epi40_fn_find(n: Name) -> i64 with Mut, Panic, Div {
@@ -20534,6 +20773,10 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
         EPI40_LOC_SEL_CLASS[idx as usize] = info.sel_class
         EPI40_LOC_STOP_NS[idx as usize] = info.stop_ns
         EPI40_LOC_FLAGS[idx as usize] = info.flags
+        EPI41_LOC_MORAL_MASK[idx as usize] = info.moral_mask
+        EPI41_LOC_STRAT_NS[idx as usize] = info.strat_ns
+        EPI41_LOC_GROUP_ID[idx as usize] = info.group_id
+        EPI41_LOC_Q_FRAC[idx as usize] = info.q_frac
         return
     }
     if EPI40_LOC_N >= 128 { return }
@@ -20544,6 +20787,10 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
     EPI40_LOC_SEL_CLASS[k as usize] = info.sel_class
     EPI40_LOC_STOP_NS[k as usize] = info.stop_ns
     EPI40_LOC_FLAGS[k as usize] = info.flags
+    EPI41_LOC_MORAL_MASK[k as usize] = info.moral_mask
+    EPI41_LOC_STRAT_NS[k as usize] = info.strat_ns
+    EPI41_LOC_GROUP_ID[k as usize] = info.group_id
+    EPI41_LOC_Q_FRAC[k as usize] = info.q_frac
     EPI40_LOC_N = k + 1
 }
 
@@ -20558,6 +20805,10 @@ fn epi40_bind_param(c: *mut Checker, n: Name, param_index: i64) with Mut, Panic,
         info.sel_class = EPI40_LOC_SEL_CLASS[li as usize]
         info.stop_ns = EPI40_LOC_STOP_NS[li as usize]
         info.flags = EPI40_LOC_FLAGS[li as usize]
+        info.moral_mask = EPI41_LOC_MORAL_MASK[li as usize]
+        info.strat_ns = EPI41_LOC_STRAT_NS[li as usize]
+        info.group_id = EPI41_LOC_GROUP_ID[li as usize]
+        info.q_frac = EPI41_LOC_Q_FRAC[li as usize]
     } else {
         info.ns = pns
     }
@@ -20571,9 +20822,9 @@ fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
 }
 
 fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
-    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0
-    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0
-    let taint = (a.flags | b.flags) & 39
+    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0
+    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0
+    let taint = (a.flags | b.flags) & 1959
     let clear = if a_empty { b.flags & 88 } else if b_empty { a.flags & 88 } else { (a.flags & b.flags) & 88 }
     Epi40Info {
         ns: epi40_ns_join(c, a.ns, b.ns),
@@ -20581,6 +20832,10 @@ fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut
         sel_class: epi40_class_join(a.sel_class, b.sel_class),
         stop_ns: epi40_ns_join(c, a.stop_ns, b.stop_ns),
         flags: taint | clear,
+        moral_mask: a.moral_mask | b.moral_mask,
+        strat_ns: epi40_ns_join(c, a.strat_ns, b.strat_ns),
+        group_id: if a.group_id >= 0 { a.group_id } else { b.group_id },
+        q_frac: if a.q_frac >= 0 { a.q_frac } else { b.q_frac },
     }
 }
 
@@ -20839,6 +21094,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             info.sel_class = epi40_class_join(info.sel_class, EPI40_LOC_SEL_CLASS[li as usize])
             info.stop_ns = epi40_ns_join(c, info.stop_ns, EPI40_LOC_STOP_NS[li as usize])
             info.flags = info.flags | EPI40_LOC_FLAGS[li as usize]
+            info.moral_mask = info.moral_mask | EPI41_LOC_MORAL_MASK[li as usize]
+            info.strat_ns = epi40_ns_join(c, info.strat_ns, EPI41_LOC_STRAT_NS[li as usize])
+            if EPI41_LOC_GROUP_ID[li as usize] >= 0 { info.group_id = EPI41_LOC_GROUP_ID[li as usize] }
+            if EPI41_LOC_Q_FRAC[li as usize] >= 0 { info.q_frac = EPI41_LOC_Q_FRAC[li as usize] }
         }
         return info
     }
@@ -20852,6 +21111,17 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             || name_eq_lit(e.name, "offending_b")
             || name_eq_lit(e.name, "source_count") {
             return epi40_zero()
+        }
+        match e.left {
+            Some(bx) => {
+                if (*bx).kind == ExprKind::ExprIdent {
+                    let fidx_fld = epi41_fld_find((*bx).name, e.name)
+                    if fidx_fld >= 0 {
+                        return epi41_fld_get(fidx_fld)
+                    }
+                }
+            }
+            None => {}
         }
         return epi40_eval_opt(c, e.left, depth + 1)
     }
@@ -20892,11 +21162,15 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
     if k == ExprKind::ExprIf {
         let cond_i = epi40_eval_opt(c, e.left, depth + 1)
         let cond_cls = epi40_classify_cond_opt(c, e.left)
+        let cond_cm = if ns_has_multi_sources((*c).ns_table, cond_i.ns) { epi41_intern_clique(cond_i.ns) } else { 0 }
         var then_i = epi40_eval_block_tail(c, e.block, depth + 1)
         var else_i = epi40_eval_opt(c, e.else_expr, depth + 1)
         if then_i.ns != 0 && (then_i.flags & 8) == 0 && cond_i.ns != 0 && !ns_disjoint((*c).ns_table, then_i.ns, cond_i.ns) {
             then_i.sel_ns = epi40_ns_join(c, then_i.sel_ns, cond_i.ns)
             then_i.sel_class = epi40_class_join(then_i.sel_class, cond_cls)
+            then_i.moral_mask = then_i.moral_mask | cond_cm
+        } else if then_i.ns != 0 && cond_cm != 0 {
+            then_i.moral_mask = then_i.moral_mask | cond_cm
         }
         if else_i.ns != 0 && (else_i.flags & 8) == 0 && cond_i.ns != 0 && !ns_disjoint((*c).ns_table, else_i.ns, cond_i.ns) {
             else_i.sel_ns = epi40_ns_join(c, else_i.sel_ns, cond_i.ns)
@@ -20922,6 +21196,12 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
         let a0_opt = expr_list_head(e.args)
         let r1 = expr_list_tail(e.args)
         let a1_opt = expr_list_head(r1)
+        let r2 = expr_list_tail(r1)
+        let a2_opt = expr_list_head(r2)
+        let r3 = expr_list_tail(r2)
+        let a3_opt = expr_list_head(r3)
+        let r4 = expr_list_tail(r3)
+        let a4_opt = expr_list_head(r4)
         if named {
             if name_eq_lit(cname, "correlated_from_source") {
                 var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
@@ -21017,14 +21297,93 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 acc.flags = acc.flags & (0 - 1 - 36)
                 return acc
             }
+            if name_eq_lit(cname, "stratify_mediator") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                let mi = epi40_eval_opt(c, a1_opt, depth + 1)
+                i0.strat_ns = epi40_ns_join(c, i0.strat_ns, mi.ns)
+                return i0
+            }
+            if name_eq_lit(cname, "stratify_pair_by_mediator") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
+                let mi = epi40_eval_opt(c, a2_opt, depth + 1)
+                joined.strat_ns = epi40_ns_join(c, joined.strat_ns, mi.ns)
+                return joined
+            }
+            if name_eq_lit(cname, "group_unit_observation") {
+                var si = epi40_eval_opt(c, a4_opt, depth + 1)
+                si.flags = si.flags | 512
+                let gpair = epi41_int_lit_val(a3_opt)
+                if gpair.0 && gpair.1 >= 0 {
+                    si.group_id = gpair.1
+                }
+                return si
+            }
+            if name_eq_lit(cname, "seal_fold_group") {
+                var oi = epi40_eval_opt(c, a0_opt, depth + 1)
+                oi.group_id = 0 - 1
+                oi.flags = oi.flags | 512
+                return oi
+            }
+            if name_eq_lit(cname, "mean_across_groups") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
+                joined.flags = joined.flags | 128 | 256
+                joined.group_id = 0 - 1
+                return joined
+            }
+            if name_eq_lit(cname, "map_groups_nonlinear_inv") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a1_opt, depth + 1), epi40_eval_opt(c, a2_opt, depth + 1))
+                joined.flags = joined.flags & (0 - 1 - 128)
+                return joined
+            }
+            if name_eq_lit(cname, "jensen_transport") {
+                var xi = epi40_eval_opt(c, a0_opt, depth + 1)
+                xi.flags = xi.flags & (0 - 1 - 128)
+                return xi
+            }
+            if name_eq_lit(cname, "stratify_ontology_evsi") {
+                var ti = epi40_eval_opt(c, a0_opt, depth + 1)
+                let mi = epi40_eval_opt(c, a1_opt, depth + 1)
+                ti.strat_ns = epi40_ns_join(c, ti.strat_ns, mi.ns)
+                ti.flags = ti.flags & (0 - 1 - 896)
+                return ti
+            }
+            if name_eq_lit(cname, "q_lane_from_int") {
+                var vi = epi40_eval_opt(c, a0_opt, depth + 1)
+                let fpair = epi41_int_lit_val(a1_opt)
+                if fpair.0 && fpair.1 >= 0 { vi.q_frac = fpair.1 }
+                return vi
+            }
+            if name_eq_lit(cname, "q_inject_scaled") {
+                var li = epi40_eval_opt(c, a0_opt, depth + 1)
+                let fpair = epi41_int_lit_val(a1_opt)
+                if fpair.0 && fpair.1 >= 0 { li.q_frac = fpair.1 }
+                return li
+            }
+            if name_eq_lit(cname, "qlift_damped_lane") {
+                var vi = epi40_eval_opt(c, a0_opt, depth + 1)
+                vi.flags = vi.flags | 1024
+                return vi
+            }
+            if name_eq_lit(cname, "attach_reversible_transcript") {
+                var si = epi40_eval_opt(c, a0_opt, depth + 1)
+                si.flags = si.flags & (0 - 1 - 1024)
+                return si
+            }
         }
         var acc = epi40_zero()
+        var arg_ns: [i64; 16] = [0; 16]
+        var argc: i64 = 0
         var al = e.args
         while true {
             match al {
                 None => break,
                 Some(node) => {
-                    acc = epi40_join(c, acc, epi40_eval(c, (*node).head, depth + 1))
+                    let ai = epi40_eval(c, (*node).head, depth + 1)
+                    if argc < 16 {
+                        arg_ns[argc as usize] = ai.ns
+                        argc = argc + 1
+                    }
+                    acc = epi40_join(c, acc, ai)
                     al = (*node).tail
                 }
             }
@@ -21036,6 +21395,16 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 if rcls > 0 && acc.ns != 0 && (acc.flags & 8) == 0 {
                     acc.sel_ns = epi40_ns_join(c, acc.sel_ns, acc.ns)
                     acc.sel_class = epi40_class_join(acc.sel_class, rcls)
+                }
+                let fcn = EPI41_FN_CLIQUE_N[fidx as usize]
+                var ci_idx: i64 = 0
+                while ci_idx < fcn && ci_idx < 8 {
+                    let raw_c = EPI41_FN_CLIQUE_NS[(fidx * 8 + ci_idx) as usize]
+                    let inst_c = epi41_subst_param_ns(c, raw_c, arg_ns, argc)
+                    if inst_c > 0 {
+                        acc.moral_mask = acc.moral_mask | epi41_intern_clique(inst_c)
+                    }
+                    ci_idx = ci_idx + 1
                 }
             }
         }
@@ -21129,9 +21498,12 @@ fn epi40_sel_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >, then_blk: Opti
     let ccl = epi40_classify_cond_opt(c, cond_opt)
     let prev_ns = epi40_cur_sel_ns()
     let prev_cl = epi40_cur_sel_class()
+    let prev_cm = if EPI40_SEL_DEPTH > 0 { EPI41_ACTIVE_CLIQUE_STACK[(EPI40_SEL_DEPTH - 1) as usize] } else { 0 }
+    let cond_cm = if ns_has_multi_sources((*c).ns_table, ci.ns) { epi41_intern_clique(ci.ns) } else { 0 }
     if EPI40_SEL_DEPTH < 32 {
         EPI40_SEL_NS_STACK[EPI40_SEL_DEPTH as usize] = epi40_ns_join(c, prev_ns, ci.ns)
         EPI40_SEL_CLASS_STACK[EPI40_SEL_DEPTH as usize] = epi40_class_join(prev_cl, ccl)
+        EPI41_ACTIVE_CLIQUE_STACK[EPI40_SEL_DEPTH as usize] = prev_cm | cond_cm
         EPI40_SEL_DEPTH = EPI40_SEL_DEPTH + 1
     }
     if (*c).loop_depth > 0 && ci.ns != 0 {
@@ -21149,6 +21521,7 @@ fn epi40_sel_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >, then_blk: Opti
     if ci.ns != 0 && epi40_type_carries_obs(c, (*c).current_return_type, 0) && epi40_opt_block_has_return(then_blk, 0) {
         EPI40_FUNC_GUARD_SEL_NS = epi40_ns_join(c, EPI40_FUNC_GUARD_SEL_NS, ci.ns)
         EPI40_FUNC_GUARD_SEL_CLASS = epi40_class_join(EPI40_FUNC_GUARD_SEL_CLASS, ccl)
+        EPI41_GUARD_CLIQUE_MASK = EPI41_GUARD_CLIQUE_MASK | cond_cm
     }
 }
 
@@ -21176,6 +21549,188 @@ fn epi40_stop_leave() with Mut {
     }
 }
 
+fn epi41_bind_stmt_struct_fields(c: *mut Checker, target_name: Name, opt: Option<Box<Expr> >, act_cm: i64) with Mut, Panic, Div, Alloc {
+    match opt {
+        None => {}
+        Some(bx) => {
+            let ex = *bx
+            if ex.kind == ExprKind::ExprStructLit {
+                var cur = ex.fields
+                while true {
+                    match cur {
+                        None => break,
+                        Some(node) => {
+                            var fi = epi40_eval(c, (*node).head.value, 0)
+                            if fi.ns != 0 && (fi.flags & 8) == 0 && act_cm != 0 {
+                                fi.moral_mask = fi.moral_mask | act_cm
+                            }
+                            epi41_fld_set(target_name, (*node).head.name, fi)
+                            cur = (*node).tail
+                        }
+                    }
+                }
+                return
+            }
+            if ex.kind == ExprKind::ExprCall {
+                var cname = empty_name()
+                var named = false
+                match ex.left {
+                    Some(callee) => {
+                        if (*callee).kind == ExprKind::ExprIdent || (*callee).kind == ExprKind::ExprPath {
+                            cname = rev_callee_leaf_name(&(*callee))
+                            named = cname.len > 0
+                        }
+                    }
+                    None => {}
+                }
+                if named {
+                    let fidx = epi40_fn_find(cname)
+                    if fidx >= 0 && EPI41_FN_RET_FLD_N[fidx as usize] > 0 {
+                        var arg_ns: [i64; 16] = [0; 16]
+                        var argc: i64 = 0
+                        var al = ex.args
+                        while true {
+                            match al {
+                                None => break,
+                                Some(node) => {
+                                    let ai = epi40_eval(c, (*node).head, 0)
+                                    if argc < 16 {
+                                        arg_ns[argc as usize] = ai.ns
+                                        argc = argc + 1
+                                    }
+                                    al = (*node).tail
+                                }
+                            }
+                        }
+                        var inst_mask: i64 = act_cm
+                        let fcn = EPI41_FN_CLIQUE_N[fidx as usize]
+                        var ci_idx: i64 = 0
+                        while ci_idx < fcn && ci_idx < 8 {
+                            let raw_c = EPI41_FN_CLIQUE_NS[(fidx * 8 + ci_idx) as usize]
+                            let inst_c = epi41_subst_param_ns(c, raw_c, arg_ns, argc)
+                            if inst_c > 0 {
+                                inst_mask = inst_mask | epi41_intern_clique(inst_c)
+                            }
+                            ci_idx = ci_idx + 1
+                        }
+                        let rfn = EPI41_FN_RET_FLD_N[fidx as usize]
+                        var fj: i64 = 0
+                        while fj < rfn && fj < 4 {
+                            let fns = EPI41_FN_RET_FLD_NS[(fidx * 4 + fj) as usize]
+                            var fi = epi40_zero()
+                            fi.ns = epi41_subst_param_ns(c, fns, arg_ns, argc)
+                            fi.flags = EPI41_FN_RET_FLD_FLAGS[(fidx * 4 + fj) as usize]
+                            if fi.ns != 0 {
+                                fi.moral_mask = inst_mask
+                            }
+                            epi41_fld_set(target_name, EPI41_FN_RET_FLD_NAME[(fidx * 4 + fj) as usize], fi)
+                            fj = fj + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn epi41_capture_ret_struct(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) with Mut, Panic, Div, Alloc {
+    if depth > 12 { return }
+    match opt {
+        None => {}
+        Some(bx) => {
+            let ex = *bx
+            if ex.kind == ExprKind::ExprReturn {
+                epi41_capture_ret_struct(c, ex.left, depth + 1)
+                return
+            }
+            if ex.kind == ExprKind::ExprBlock {
+                match ex.block {
+                    Some(blk) => {
+                        var cur = (*blk).stmts
+                        while true {
+                            match cur {
+                                None => break,
+                                Some(node) => {
+                                    let st = (*node).head
+                                    if st.kind == StmtKind::StmtExpr {
+                                        epi41_capture_ret_struct(c, st.expr, depth + 1)
+                                    }
+                                    cur = (*node).tail
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                return
+            }
+            if ex.kind == ExprKind::ExprIf {
+                match ex.block {
+                    Some(blk) => {
+                        var cur = (*blk).stmts
+                        while true {
+                            match cur {
+                                None => break,
+                                Some(node) => {
+                                    let st = (*node).head
+                                    if st.kind == StmtKind::StmtExpr {
+                                        epi41_capture_ret_struct(c, st.expr, depth + 1)
+                                    }
+                                    cur = (*node).tail
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+                epi41_capture_ret_struct(c, ex.else_expr, depth + 1)
+                return
+            }
+            if ex.kind == ExprKind::ExprStructLit {
+                var param_hits: i64 = 0
+                var tmp_names: [Name; 4] = [empty_name(); 4]
+                var tmp_ns: [i64; 4] = [0; 4]
+                var tmp_flags: [i64; 4] = [0; 4]
+                var n: i64 = 0
+                var cur = ex.fields
+                while true {
+                    match cur {
+                        None => break,
+                        Some(node) => {
+                            if n < 4 {
+                                let fi = epi40_eval(c, (*node).head.value, 0)
+                                tmp_names[n as usize] = (*node).head.name
+                                tmp_ns[n as usize] = fi.ns
+                                tmp_flags[n as usize] = fi.flags
+                                var p: i64 = 0
+                                while p < 16 {
+                                    if fi.ns > 0 && !ns_disjoint((*c).ns_table, fi.ns, ns_singleton((*c).ns_table, 176 + p)) {
+                                        param_hits = param_hits + 1
+                                        break
+                                    }
+                                    p = p + 1
+                                }
+                                n = n + 1
+                            }
+                            cur = (*node).tail
+                        }
+                    }
+                }
+                if param_hits > 0 && (EPI41_CUR_FN_RET_FLD_N == 0 || param_hits >= EPI41_CUR_FN_RET_FLD_N) {
+                    var j: i64 = 0
+                    while j < n && j < 4 {
+                        EPI41_CUR_FN_RET_FLD_NAME[j as usize] = tmp_names[j as usize]
+                        EPI41_CUR_FN_RET_FLD_NS[j as usize] = tmp_ns[j as usize]
+                        EPI41_CUR_FN_RET_FLD_FLAGS[j as usize] = tmp_flags[j as usize]
+                        j = j + 1
+                    }
+                    EPI41_CUR_FN_RET_FLD_N = n
+                }
+            }
+        }
+    }
+}
+
 fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
     var target_name = s.name
     var has_target = (s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar)
@@ -21192,12 +21747,16 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
     }
     if !has_target { return }
     var info = epi40_eval_opt(c, s.expr, 0)
+    let act_cm = epi41_cur_clique_mask()
     if info.ns != 0 && (info.flags & 8) == 0 {
         let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
         if active_sel != 0 && !ns_disjoint((*c).ns_table, info.ns, active_sel) {
             info.sel_ns = epi40_ns_join(c, info.sel_ns, active_sel)
             let active_cls = epi40_class_join(epi40_cur_sel_class(), EPI40_FUNC_GUARD_SEL_CLASS)
             info.sel_class = epi40_class_join(info.sel_class, active_cls)
+        }
+        if act_cm != 0 {
+            info.moral_mask = info.moral_mask | act_cm
         }
     }
     if info.ns != 0 && (info.flags & 16) == 0 {
@@ -21213,6 +21772,10 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
                 sel_class: EPI40_LOC_SEL_CLASS[prev_i as usize],
                 stop_ns: EPI40_LOC_STOP_NS[prev_i as usize],
                 flags: EPI40_LOC_FLAGS[prev_i as usize],
+                moral_mask: EPI41_LOC_MORAL_MASK[prev_i as usize],
+                strat_ns: EPI41_LOC_STRAT_NS[prev_i as usize],
+                group_id: EPI41_LOC_GROUP_ID[prev_i as usize],
+                q_frac: EPI41_LOC_Q_FRAC[prev_i as usize],
             }
             let rhs_flags = info.flags
             info = epi40_join(c, prev, info)
@@ -21222,6 +21785,7 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
         }
     }
     epi40_loc_set(target_name, info)
+    epi41_bind_stmt_struct_fields(c, target_name, s.expr, act_cm)
 }
 
 fn epi40_note_return(c: *mut Checker, opt: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
@@ -21234,24 +21798,63 @@ fn epi40_note_return(c: *mut Checker, opt: Option<Box<Expr> >) with Mut, Panic, 
             rcls = epi40_class_join(rcls, epi40_class_join(epi40_cur_sel_class(), EPI40_FUNC_GUARD_SEL_CLASS))
         }
         EPI40_CUR_FN_RET_SEL_CLASS = epi40_class_join(EPI40_CUR_FN_RET_SEL_CLASS, rcls)
+        EPI41_CUR_FN_RET_CLIQUE_MASK = EPI41_CUR_FN_RET_CLIQUE_MASK | ri.moral_mask | epi41_cur_clique_mask()
     }
+    epi41_capture_ret_struct(c, opt, 0)
 }
 
 fn epi40_finish_fn_summary(c: *mut Checker, fn_name: Name, body: Block) with Mut, Panic, Div, Alloc {
     if epi40_in_epistemic_stdlib(c) { return }
     if epi40_is_intrinsic_boundary_fn(fn_name) { return }
     var ret_cls = EPI40_CUR_FN_RET_SEL_CLASS
+    var ret_cm = EPI41_CUR_FN_RET_CLIQUE_MASK | EPI41_GUARD_CLIQUE_MASK
     if epi40_type_carries_obs(c, (*c).current_return_type, 0) {
         let ti = epi40_eval_block_direct(c, body, 0)
         if ti.ns != 0 && (ti.flags & 8) == 0 {
             ret_cls = epi40_class_join(ret_cls, ti.sel_class)
+            ret_cm = ret_cm | ti.moral_mask
             if EPI40_FUNC_GUARD_SEL_NS != 0 && !ns_disjoint((*c).ns_table, ti.ns, EPI40_FUNC_GUARD_SEL_NS) {
                 ret_cls = epi40_class_join(ret_cls, EPI40_FUNC_GUARD_SEL_CLASS)
             }
         }
+        var cur = body.stmts
+        while true {
+            match cur {
+                None => break,
+                Some(node) => {
+                    let st = (*node).head
+                    if st.kind == StmtKind::StmtExpr {
+                        epi41_capture_ret_struct(c, st.expr, 0)
+                    }
+                    cur = (*node).tail
+                }
+            }
+        }
     }
-    if ret_cls > 0 || EPI40_CUR_FN_REQ_MEAN_MASK != 0 || EPI40_CUR_FN_REQ_COV_MASK != 0 {
+    if ret_cls > 0 || ret_cm != 0 || EPI41_CUR_FN_RET_FLD_N > 0 || EPI40_CUR_FN_REQ_MEAN_MASK != 0 || EPI40_CUR_FN_REQ_COV_MASK != 0 {
         epi40_fn_set(fn_name, ret_cls, EPI40_CUR_FN_REQ_MEAN_MASK, EPI40_CUR_FN_REQ_COV_MASK)
+        let fidx = epi40_fn_find(fn_name)
+        if fidx >= 0 {
+            var fn_cn: i64 = 0
+            var cid: i64 = 0
+            while cid < EPI41_CLIQUE_N && cid < 62 && fn_cn < 8 {
+                let bit = ((1 as i64) << (cid as u8)) as i64
+                if (ret_cm & bit) != 0 && EPI41_CLIQUE_NS[cid as usize] > 0 {
+                    EPI41_FN_CLIQUE_NS[(fidx * 8 + fn_cn) as usize] = EPI41_CLIQUE_NS[cid as usize]
+                    fn_cn = fn_cn + 1
+                }
+                cid = cid + 1
+            }
+            EPI41_FN_CLIQUE_N[fidx as usize] = fn_cn
+            var fj: i64 = 0
+            while fj < EPI41_CUR_FN_RET_FLD_N && fj < 4 {
+                EPI41_FN_RET_FLD_NAME[(fidx * 4 + fj) as usize] = EPI41_CUR_FN_RET_FLD_NAME[fj as usize]
+                EPI41_FN_RET_FLD_NS[(fidx * 4 + fj) as usize] = EPI41_CUR_FN_RET_FLD_NS[fj as usize]
+                EPI41_FN_RET_FLD_FLAGS[(fidx * 4 + fj) as usize] = EPI41_CUR_FN_RET_FLD_FLAGS[fj as usize]
+                fj = fj + 1
+            }
+            EPI41_FN_RET_FLD_N[fidx as usize] = EPI41_CUR_FN_RET_FLD_N
+        }
     }
 }
 
@@ -21293,6 +21896,14 @@ fn epi40_check_fusion_operand_inplace(c: *mut Checker, span: Span, ai: Epi40Info
     false
 }
 
+fn epi41_check_sealed_arg_inplace(c: *mut Checker, span: Span, ai: Epi40Info) -> bool with Mut, Panic, Div, Alloc, IO {
+    if ai.group_id >= 0 && epi41_seal_find(ai.group_id) {
+        checker_report_error_at_inplace(c, span, 378, 0, 0, 0)
+        return true
+    }
+    false
+}
+
 fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic, Div, Alloc, IO {
     if epi40_in_epistemic_stdlib(c) { return }
     var cname = empty_name()
@@ -21312,8 +21923,39 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     let a1 = expr_list_head(r1)
     let r2 = expr_list_tail(r1)
     let a2 = expr_list_head(r2)
+    let r3 = expr_list_tail(r2)
+    let a3 = expr_list_head(r3)
 
-    // E361 / E365: post-selection unconditioned fusion (asymmetric threshold vs symmetric ancillary contrast)
+    // E378: sealed N-26 group-level sources cannot be re-referenced after seal_fold_group
+    if name_eq_lit(cname, "seal_fold_group") {
+        let oi = epi40_eval_opt(c, a0, 0)
+        let gpair = epi41_int_lit_val(a1)
+        if epi41_check_sealed_arg_inplace(c, e.span, oi) { return }
+        if gpair.0 && epi41_seal_find(gpair.1) {
+            checker_report_error_at_inplace(c, e.span, 378, 0, 0, 0)
+            return
+        }
+        if gpair.0 { epi41_seal_add(gpair.1) }
+        return
+    }
+    if name_eq_lit(cname, "group_unit_observation") {
+        let gpair = epi41_int_lit_val(a3)
+        if gpair.0 && epi41_seal_find(gpair.1) {
+            checker_report_error_at_inplace(c, e.span, 378, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "add_correlated")
+        || name_eq_lit(cname, "combine_correlated")
+        || name_eq_lit(cname, "mean_across_groups") {
+        let ai = epi40_eval_opt(c, a0, 0)
+        let bi = epi40_eval_opt(c, a1, 0)
+        if epi41_check_sealed_arg_inplace(c, e.span, ai) { return }
+        if epi41_check_sealed_arg_inplace(c, e.span, bi) { return }
+        return
+    }
+
+    // E361 / E365 / E378: post-selection unconditioned fusion & sealed-group check
     if name_eq_lit(cname, "fuse_seq")
         || name_eq_lit(cname, "fuse_joint")
         || name_eq_lit(cname, "fuse_joint2")
@@ -21325,6 +21967,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
                 None => break,
                 Some(node) => {
                     let ai = epi40_eval(c, (*node).head, 0)
+                    if epi41_check_sealed_arg_inplace(c, e.span, ai) { return }
                     if epi40_check_fusion_operand_inplace(c, e.span, ai, true, true) {
                         return
                     }
@@ -21383,12 +22026,68 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         return
     }
 
-    // E373: non-modular structural abduction shares confounder with intervened policy
+    // E373 / E375: non-modular structural abduction (direct shared confounder E373 vs collider-induced moral coupling E375)
     if name_eq_lit(cname, "abduct_intervene") {
         let pi = epi40_eval_opt(c, a1, 0)
         let mi = epi40_eval_opt(c, a2, 0)
         if pi.ns != 0 && mi.ns != 0 && !ns_disjoint((*c).ns_table, pi.ns, mi.ns) {
             checker_report_error_at_inplace(c, e.span, 373, 0, 0, 0)
+        } else if epi41_is_morally_coupled(c, pi, mi) {
+            checker_report_error_at_inplace(c, e.span, 375, 0, 0, 0)
+        }
+        return
+    }
+
+    // E375: conditional independence check across transitive/escaped collider cliques
+    if name_eq_lit(cname, "assert_independent_pair") {
+        let ai = epi40_eval_opt(c, a0, 0)
+        let bi = epi40_eval_opt(c, a1, 0)
+        if ai.ns != 0 && bi.ns != 0 && (!ns_disjoint((*c).ns_table, ai.ns, bi.ns) || epi41_is_morally_coupled(c, ai, bi)) {
+            checker_report_error_at_inplace(c, e.span, 375, 0, 0, 0)
+        }
+        return
+    }
+
+    // E376: nonlinear evaluation over collapsed group heterogeneity without Jensen transport
+    if name_eq_lit(cname, "nonlinear_reciprocal_exposure") {
+        let cli = epi40_eval_opt(c, a1, 0)
+        if (cli.flags & 128) != 0 {
+            checker_report_error_at_inplace(c, e.span, 376, 0, 0, 0)
+        }
+        return
+    }
+
+    // E377: ecological fallacy (pop-mean estimand in individual Decide) & sub-Cantelli Gaussian tail on Mendelian mixture
+    if name_eq_lit(cname, "decide_individual_safety") {
+        let xi = epi40_eval_opt(c, a0, 0)
+        if (xi.flags & 256) != 0 {
+            checker_report_error_at_inplace(c, e.span, 377, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "decide_gaussian_tail") {
+        let xi = epi40_eval_opt(c, a0, 0)
+        if (xi.flags & 768) != 0 {
+            checker_report_error_at_inplace(c, e.span, 377, 0, 0, 0)
+        }
+        return
+    }
+
+    // E379: FixedQ dimensional scale mismatch & unwitnessed qlift_rn quantization deadzone in forensic lane
+    if name_eq_lit(cname, "q_inject_scaled") {
+        let li = epi40_eval_opt(c, a0, 0)
+        let lf = epi41_int_lit_val(a1)
+        let ii = epi40_eval_opt(c, a2, 0)
+        let inf = epi41_int_lit_val(a3)
+        if !lf.0 || !inf.0 || (lf.1 != inf.1) || (li.q_frac >= 0 && li.q_frac != lf.1) || (ii.q_frac >= 0 && ii.q_frac != inf.1) {
+            checker_report_error_at_inplace(c, e.span, 379, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "certify_forensic_unique") {
+        let si = epi40_eval_opt(c, a0, 0)
+        if (si.flags & 1024) != 0 {
+            checker_report_error_at_inplace(c, e.span, 379, 0, 0, 0)
         }
         return
     }
@@ -29749,6 +30448,11 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 372 { print("confounded observational estimate used as causal intervention outside counterfactual") }
     else if code == 373 { print("non-modular structural abduction shares confounder with intervened policy") }
     else if code == 374 { print("trajectory fusion strips correlated numerical discretization epistemic source") }
+    else if code == 375 { print("collider-induced moral coupling violates conditional independence or causal modularity") }
+    else if code == 376 { print("nonlinear operator applied to collapsed group heterogeneity without Jensen curvature transport") }
+    else if code == 377 { print("individual safety decision uses collapsed population-mean estimand or unstratified Gaussian tail") }
+    else if code == 378 { print("post-fold reference to sealed group-level source loses cross-observation covariance") }
+    else if code == 379 { print("fixed-point scale mismatch or unwitnessed qlift_rn quantization deadzone in reversible forensic lane") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -29778,6 +30482,21 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 374 {
         print("   |\n   = help: use `fuse_trajectory_numerical` to preserve the +1-correlated solver discretization covariance floor\n")
+    }
+    else if code == 375 {
+        print("   |\n   = help: cut the induced moral collider path by stratifying the mediator via `stratify_mediator` or `stratify_ontology_evsi`\n")
+    }
+    else if code == 376 {
+        print("   |\n   = help: evaluate unit-first via `map_groups_nonlinear_inv` or certify convexity bounds via `jensen_transport`\n")
+    }
+    else if code == 377 {
+        print("   |\n   = help: use `decide_cantelli_safety` with uncollapsed heterogeneity or stratify phenotypes via `stratify_ontology_evsi`\n")
+    }
+    else if code == 378 {
+        print("   |\n   = help: combine all visits/observations belonging to `group_id` before calling `seal_fold_group`\n")
+    }
+    else if code == 379 {
+        print("   |\n   = help: lift inputs to the lane FixedQ width via `q_lane_from_int` and witness forensic uniqueness with `attach_reversible_transcript`\n")
     }
 }
 
@@ -29809,11 +30528,26 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 374 {
         print("   = note: numerical discretization error shifts all trajectory points coherently with rank-1 correlation +1 (sigma_h^2 1 1^T)\n")
     }
+    else if code == 375 {
+        print("   = note: conditioning on chained colliders {U1+U2=0, U2+U3=0} preserves marginals yet forces Cov(U1, U3 | E) = +1 even when U2 is dropped on return\n")
+    }
+    else if code == 376 {
+        print("   = note: collapsing PM/UM variance into pop-mean CL gives C(E[CL]) = 6 vs true E[C(CL)] = 8 (Jensen gap^2 exceeds 44x SE^2 at N=100)\n")
+    }
+    else if code == 377 {
+        print("   = note: binary Mendelian mixtures saturate Cantelli equality at rare alleles (p=1/200 passes Gaussian 2*sigma while Cantelli flags 0.12419 > p)\n")
+    }
+    else if code == 378 {
+        print("   = note: cov_fold_singleton drops -x.coef(s)*y.coef(s) if a sealed group source re-enters outside lexical scope\n")
+    }
+    else if code == 379 {
+        print("   = note: sub-ULP injection lets qlift_rn quantize 54*52429 and 56*52429 into the same bucket 22 (-8 + 74 == -10 + 76 == 66)\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 374) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -30096,7 +30830,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 374) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -30503,7 +31237,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 374) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
