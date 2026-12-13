@@ -45,6 +45,7 @@ UNIT_HELPER_CORPUS_SHA256 = "af15374e2c9071ee9f399354869e9103e377e769f5de9c17059
 BITWISE_CORPUS_SHA256 = "f74388b19a5f59331028158d8b63ae734e63df4eb29f74fe6e9b6360d62acab6"
 BODY_IF_CORPUS_SHA256 = "55ae5316d7a4b2db08785312118491e14dca9e997d585d17c26eedb45c4b6adf"
 SHIFT_CAST_CORPUS_SHA256 = "c330a1071065e2e66f0ce6288bea0941d6fed001a2a643d614b9ad5c83e43c1f"
+BOOL_OR_CORPUS_SHA256 = "9d2c3a8d366abb778ae42acd479d8bd519276810a249041317615ac03eb94769"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -184,6 +185,9 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.append(0x50)
                 elif kind == "main-frame":
                     code.extend(bytes.fromhex("48 89 e5"))
+                elif kind == "drop-locals":
+                    count, = args
+                    code.extend(b"\x48\x81\xc4" + struct.pack("<I", 8 * count))
                 elif kind == "global-fill":
                     address, count, stride, value = args
                     code.extend(b"\x48\xb8" + struct.pack("<q", value))
@@ -778,7 +782,6 @@ def check_loops(vm, compiler, souc, work):
         ("while-assign-let", b"fn main() -> i64 { let x = 1; while 1 > 2 { x = 42; } x }", True),
         ("while-assign-unknown", b"fn main() -> i64 { var x = 1; while 1 > 2 { y = 42; } x }", True),
         ("while-no-comparison", b"fn main() -> i64 { while 1 { } 42 }", False),
-        ("while-declaration", b"fn main() -> i64 { while 1 > 2 { var x = 0; } 42 }", False),
         ("while-expression-statement", b"fn main() -> i64 { while 1 > 2 { 5 } 42 }", False),
         ("while-missing-brace", b"fn main() -> i64 { while 1 > 2 {", False),
         ("while-missing-tail", b"fn main() -> i64 { while 1 > 2 { } }", False),
@@ -1939,6 +1942,60 @@ def check_bool_and_or(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_OR_CORPUS_SHA256, "the published boolean corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_block_locals(vm, compiler, work):
+    x, y, z, t = (("load", slot) for slot in range(4))
+    store_x, store_y = ("store", 0), ("store", 1)
+    drop_one, drop_two = ("drop-locals", 1), ("drop-locals", 2)
+    cases = (
+        ("block-shadow", b"fn main() -> i64 {var x=2; var y=0; if 1<2 {let x=x+38; y=x;} x+y}",
+         (2, 0, ("loop-if", (1, 2), "<", (x, 38, "+", z, store_y, drop_one)), x, y, "+"),
+         (), True),
+        ("block-loop-reuses-slot", b"fn main() -> i64 {var x=0; var y=0; "
+                                    b"while x<6 {x=x+1; let n=x*2; y=y+n;} y}",
+         (0, 0, ("while", (x, 6), "<", (x, 1, "+", store_x, x, 2, "*", y, z, "+", store_y, drop_one)), y),
+         (), True),
+        ("continue-restores-loop-base", b"fn main() -> i64 {var i=0; var s=0; "
+                                         b"while i<6 {i=i+1; let x=i*2; "
+                                         b"if i<6 {let z=x; s=s+z; continue;} s=s+x;} s}",
+         (0, 0, ("while", (x, 6), "<", (
+             x, 1, "+", store_x, x, 2, "*",
+             ("loop-if", (x, 6), "<", (z, y, t, "+", store_y, drop_two, "continue", drop_one)),
+             y, z, "+", store_y, drop_one,
+         )), y), (), True),
+        ("break-preserves-enclosing-locals", b"fn main() -> i64 {var n=0; "
+                                             b"while n<1 {let a=40; while 1<2 {let b=2; n=a+b; break;} "
+                                             b"let c=a+2; n=c;} n}",
+         (0, ("while", (x, 1), "<", (
+             40, ("while", (1, 2), "<", (2, y, z, "+", store_x, drop_one, "break", drop_one)),
+             y, 2, "+", z, store_x, drop_two,
+         )), x), (), True),
+        ("block-main-frame-reuse", b"fn main() -> i64 {if 1<2 {var x=1;} var y=42; y}",
+         (("loop-if", (1, 2), "<", (("main-frame",), 1, drop_one)), ("main-frame",), 42, x),
+         (), False),
+        ("block-return-unwinds-helper", b"fn f() -> i64 {if 1<2 {let x=42; return x;} 0} "
+                                         b"fn main() -> i64 {f()}",
+         (("call", "f"),),
+         (("f", (("loop-if", (1, 2), "<", (42, x, "return", drop_one)), 0)),), False),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, frame in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("block-local-does-not-escape", b"fn main() -> i64 {if 1<2 {let x=42;} x}"),
+        ("block-immutable-shadow", b"fn main() -> i64 {var x=0; if 1<2 {let x=1; x=42;} x}"),
+        ("block-sibling-does-not-see-local", b"fn main() -> i64 {var y=0; if 1<2 {let x=42;} else {y=x;} y}"),
+        ("loop-local-does-not-escape", b"fn main() -> i64 {while 1>2 {let x=42;} x}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -2070,6 +2127,7 @@ def main():
         body_if_accepted, body_if_refused, body_if_digest = check_body_conditionals(vm, compiler, work)
         shift_accepted, shift_refused, shift_runtime, shift_digest = check_shifts_and_casts(vm, compiler, work)
         bool_accepted, bool_refused, bool_digest = check_bool_and_or(vm, compiler, work)
+        scope_accepted, scope_refused, scope_digest = check_block_locals(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2137,6 +2195,8 @@ def main():
               f"shift_cast_runtime_checks={shift_runtime} shift_cast_corpus_sha256={shift_digest} "
               f"bool_or_acceptances={bool_accepted} bool_or_refusals={bool_refused} "
               f"bool_or_overflow_checks=1 bool_or_corpus_sha256={bool_digest} "
+              f"block_local_acceptances={scope_accepted} block_local_refusals={scope_refused} "
+              f"block_local_corpus_sha256={scope_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

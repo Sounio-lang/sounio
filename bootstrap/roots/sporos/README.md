@@ -89,8 +89,8 @@ comparisons in order and executes the first matching block. An optional
 final `else` executes if every comparison is false. The command has no
 expression result. In a function body, the first item of the first arm
 distinguishes the command form from a value-producing expression. Command
-blocks support assignments, calls returning no value, nested control flow,
-and `return`. `break` and `continue` require an enclosing loop.
+blocks support declarations, assignments, calls returning no value, nested
+control flow, and `return`. `break` and `continue` require an enclosing loop.
 `break` exits the innermost enclosing loop and `continue` returns to its
 condition, including when either appears inside a conditional block.
 Declarations, assignments,
@@ -106,7 +106,7 @@ grammar is:
 
 ```text
 loop        = "while" condition "{" loop_item* "}" [";"]
-loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
+loop_item   = declaration | assignment | loop | loop_if | "break" | "continue" | return_stmt
 loop_if     = "if" condition "{" loop_item* "}"
               ("else" "if" condition "{" loop_item* "}")*
               ["else" "{" loop_item* "}"] [";"]
@@ -137,7 +137,10 @@ hex_digit   = [0-9A-Fa-f]
 identifier  = [A-Za-z_][A-Za-z_0-9]*
 ```
 
-A binding becomes visible after its initializer. Later bindings of the same
+A binding becomes visible after its initializer and remains visible through
+the end of its block. Leaving a block releases its stack slots. A loop
+transfer releases only slots created since entry to the target loop body.
+Later bindings of the same
 name shadow earlier ones and can shadow parameters. A shadowing `let`
 also hides an earlier `var` from assignment. Locals and parameters belong
 to their own function. A call targets a previously defined helper
@@ -187,7 +190,8 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
-unit helper corpora, plus the bitwise expression and body conditional corpora.
+unit helper corpora, plus the bitwise expression, body conditional, shift,
+and boolean corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

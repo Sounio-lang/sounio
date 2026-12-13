@@ -47,6 +47,7 @@
 (data local-lengths i64 256)
 (data local-writable i8 256)
 (data local-count i64 1)
+(data loop-local-base i64 1)
 (data function-names i8 4096) ; 64 slots of 64 bytes
 (data function-lengths i64 64)
 (data function-offsets i64 64)
@@ -806,7 +807,7 @@
   (end-statement)
   1)
 
-(word read-binding (writable) 0
+(word read-binding (writable depth) 0
   (local slot length)
   (set slot (ld64 local-count))
   (if (leu 256 slot) (exit 1))
@@ -822,12 +823,19 @@
   (if (eq (ld64 lookahead) 58)
     (do (advance) (skip-space) (expect-text kw-i64)))
   (token-byte 61)
-  (expression 0)
+  (expression depth)
   (end-statement)
   ; Its initializer left one value on the stack. Make this slot visible
   ; only now so x in let x = x + 1 resolves to the previous binding.
   (st8 writable (add local-writable slot))
   (st64 (add slot 1) local-count))
+
+(word emit-local-cleanup (base) 0
+  (local count)
+  (set count (sub (ld64 local-count) base))
+  (if count
+    (do (code-byte 0x48) (code-byte 0x81) (code-byte 0xc4) ; add rsp, imm32
+        (code-dword (shl count 3)))))
 
 (word indexed-global () 1
   (local slot)
@@ -923,26 +931,34 @@
   (finish-command-if depth start breaks false-sites))
 
 (word read-command-contents (depth start breaks) 1
+  (local base writable)
+  (set base (ld64 local-count))
   (skip-space)
   (while (bor (ld64 pending-name) (ne (ld64 lookahead) 125))
     (if (ld64 pending-name) (st64 0 pending-name) (read-name))
-    (if (while-name)
-      (read-loop depth)
-      (if (if-name)
-        (set breaks (read-loop-if depth start breaks))
-        (if (return-name)
-          (read-return depth)
-          (if (bor (break-name) (continue-name))
-            (do (skip-space)
-                (if (eq start -1) (exit 1))
-                (end-statement)
-                (if (break-name)
-                  (do (code-byte 0xe9)
-                      (set breaks (link-branch breaks)))
-                  (jump-to start)))
-            (if (eq (try-unit-call depth) 0) (read-assignment depth))))))
+    (set writable (var-name))
+    (if (bor (let-name) writable)
+      (read-binding writable depth)
+      (if (while-name)
+        (read-loop depth)
+        (if (if-name)
+          (set breaks (read-loop-if depth start breaks))
+          (if (return-name)
+            (read-return depth)
+            (if (bor (break-name) (continue-name))
+              (do (skip-space)
+                  (if (eq start -1) (exit 1))
+                  (end-statement)
+                  (emit-local-cleanup (ld64 loop-local-base))
+                  (if (break-name)
+                    (do (code-byte 0xe9)
+                        (set breaks (link-branch breaks)))
+                    (jump-to start)))
+              (if (eq (try-unit-call depth) 0) (read-assignment depth)))))))
     (skip-space))
   (advance)
+  (emit-local-cleanup base)
+  (st64 base local-count)
   breaks)
 
 (word read-loop-block (depth start breaks) 1
@@ -974,7 +990,7 @@
         (st64 1 pending-primary)
         (ret 0)))
   (st64 1 pending-name)
-  (bor (bor (while-name) (return-name))
+  (bor (bor (bor (let-name) (var-name)) (bor (while-name) (return-name)))
     (bor (bor (break-name) (continue-name))
       (bor (eq (ld64 lookahead) 61) (ne (unit-call-slot) -1)))))
 
@@ -994,12 +1010,15 @@
   0)
 
 (word read-loop (depth) 0
-  (local start false-sites breaks)
+  (local start false-sites breaks outer-loop-base)
   (if (leu 256 depth) (exit 1))
   (set depth (add depth 1))
   (set start (ld64 code-length))
   (set false-sites (condition-branches depth))
+  (set outer-loop-base (ld64 loop-local-base))
+  (st64 (ld64 local-count) loop-local-base)
   (set breaks (read-loop-block depth start 0))
+  (st64 outer-loop-base loop-local-base)
   ; Both a false condition and break exit after the back edge.
   (jump-to start)
   (patch-branch-chain false-sites (ld64 code-length))
@@ -1022,7 +1041,7 @@
             (do (read-return 0) (set has-return 1))
             (do (set writable (var-name))
                 (if (bor (let-name) writable)
-                  (read-binding writable)
+                  (read-binding writable 0)
                   (do (skip-space)
                       (if (eq (ld64 lookahead) 61)
                         (read-assignment 0)
