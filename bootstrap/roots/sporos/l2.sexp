@@ -72,9 +72,11 @@
 (data function-declared-effects i8 2049)
 (data current-function i64 1)
 (data call-count i64 1)
-(data call-sites i8 65536)
-(data call-callers i64 16384)
-(data call-targets i64 16384)
+; The 4 MiB source buffer bounds the number of calls. Even a() needs
+; three bytes, so 2^21 records suffice. Each record has a code offset
+; and a packed pair of 12-bit helper slots, including main.
+(data call-sites i8 8388608)
+(data call-edges i8 8388608)
 (data function-count i64 1)
 (data parameter-names i8 2048) ; 32 slots of 64 bytes
 (data parameter-lengths i64 32)
@@ -86,6 +88,7 @@
 (data global-strides i64 1024)
 (data global-offsets i64 1024)
 (data global-values i64 1024)
+(data global-fixups i64 1024)
 (data global-count i64 1)
 (data globals-size i64 1)
 (data helper-body i64 1)
@@ -98,7 +101,7 @@
 (data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
 (data return-sites i64 1)
 (data code-length i64 1)
-(data code i8 65536)
+(data code i8 33554432)
 
 (word load-source () 0
   (local size byte)
@@ -250,10 +253,6 @@
 
 (word global-name (slot) 1 (add global-names (shl slot 6)))
 (word global-field (base slot) 1 (add base (shl slot 3)))
-(word globals-base () 1 0x500000)
-(word global-address (slot) 1
-  (add (globals-base) (ld64 (global-field global-offsets slot))))
-
 (word find-global () 1
   (local slot)
   (set slot 0)
@@ -328,17 +327,19 @@
 ; Expressions are emitted in postfix order. Each subexpression leaves one
 ; i64 on the machine stack. pop rcx gets the right operand before pop rax
 ; gets the left operand, which fixes subtraction direction.
+(word code-capacity () 1 33554432) ; keep in sync with code
+
 (word code-byte (value) 0
   (local offset)
   (set offset (ld64 code-length))
-  (if (leu 65536 offset) (exit 1))
+  (if (leu (code-capacity) offset) (exit 1))
   (st8 value (add code offset))
   (st64 (add offset 1) code-length))
 
 (word code-dword (value) 0
   (local offset)
   (set offset (ld64 code-length))
-  (if (ltu 65536 (add offset 4)) (exit 1))
+  (if (ltu (code-capacity) (add offset 4)) (exit 1))
   (st32 value (add code offset))
   (st64 (add offset 4) code-length))
 
@@ -346,6 +347,15 @@
   (code-byte 0xb8) (code-dword 60)
   (code-byte 0xbf) (code-dword 1)
   (code-byte 0x0f) (code-byte 0x05))
+
+(forward link-branch (head) 1)
+
+; The data address depends on the final executable segment length.
+; Keep each global's immediate sites linked until the ELF layout is known.
+(word emit-global-address (slot) 0
+  (local head)
+  (set head (global-field global-fixups slot))
+  (st64 (link-branch (ld64 head)) head))
 
 (word emit-checked-index (slot) 0
   ; Pop the index and compare unsigned, so a negative index also fails.
@@ -355,7 +365,7 @@
   (code-byte 0x72) (code-byte 12)   ; jb over exit(1)
   (emit-exit-one)
   (code-byte 0xba) ; mov edx, base address
-  (code-dword (global-address slot)))
+  (emit-global-address slot))
 
 (word emit-global-load (slot) 0
   (local stride)
@@ -385,12 +395,12 @@
     (do (code-byte 0x48) (code-byte 0x89) (code-byte 0x02))))
 
 (word emit-scalar-load (slot) 0
-  (code-byte 0xba) (code-dword (global-address slot)) ; mov edx, address
+  (code-byte 0xba) (emit-global-address slot) ; mov edx, address
   (code-byte 0xff) (code-byte 0x32)) ; push qword [rdx]
 
 (word emit-scalar-store (slot) 0
   (code-byte 0x58)
-  (code-byte 0xba) (code-dword (global-address slot))
+  (code-byte 0xba) (emit-global-address slot)
   (code-byte 0x48) (code-byte 0x89) (code-byte 0x02)) ; mov [rdx], rax
 
 (word local-displacement (slot) 1 (neg (shl (add slot 1) 3)))
@@ -418,11 +428,10 @@
 (word emit-call (slot arity) 0
   (local call stack-bytes)
   (set call (ld64 call-count))
-  ; Every call uses at least five bytes of the 64 KiB code buffer.
+  (if (leu 2097152 call) (exit 1))
   (code-byte 0xe8)
   (st32 (ld64 code-length) (add call-sites (shl call 2)))
-  (st64 (ld64 current-function) (add call-callers (shl call 3)))
-  (st64 slot (add call-targets (shl call 3)))
+  (st32 (bor (shl (ld64 current-function) 12) slot) (add call-edges (shl call 2)))
   (st64 (add call 1) call-count)
   (code-dword 0)
   (set stack-bytes (shl arity 3))
@@ -437,7 +446,7 @@
   (local offset)
   (code-byte 0x48) (code-byte 0xb8) ; mov rax, imm64
   (set offset (ld64 code-length))
-  (if (ltu 65536 (add offset 8)) (exit 1))
+  (if (ltu (code-capacity) (add offset 8)) (exit 1))
   (st64 value (add code offset))
   (st64 (add offset 8) code-length))
 
@@ -454,7 +463,7 @@
       (do (set count (ld64 (global-field global-counts slot)))
           (set stride (ld64 (global-field global-strides slot)))
           (emit-rax-literal value)
-          (code-byte 0xbf) (code-dword (global-address slot)) ; mov edi, address
+          (code-byte 0xbf) (emit-global-address slot) ; mov edi, address
           (code-byte 0xb9) (code-dword (if count count 1)) ; mov ecx, length
           (code-byte 0xfc) ; cld
           (code-byte 0xf3) ; rep
@@ -1795,21 +1804,22 @@
   (set call 0)
   (while (ltu call (ld64 call-count))
     (set site (ld32 (add call-sites (shl call 2))))
-    (set slot (ld64 (add call-targets (shl call 3))))
+    (set slot (band (ld32 (add call-edges (shl call 2))) 4095))
     (st32 (sub (ld64 (function-offset-address slot)) (add site 4)) (add code site))
     (set call (add call 1))))
 
 ; Effects grow monotonically on unannotated callers. Explicit rows are
 ; contracts, even on recursive edges and in unreachable code.
 (word check-call-effects () 0
-  (local changed call caller target declared required effects combined)
+  (local changed call edge caller target declared required effects combined)
   (set changed 1)
   (while changed
     (set changed 0)
     (set call 0)
     (while (ltu call (ld64 call-count))
-      (set caller (ld64 (add call-callers (shl call 3))))
-      (set target (ld64 (add call-targets (shl call 3))))
+      (set edge (ld32 (add call-edges (shl call 2))))
+      (set caller (shr edge 12))
+      (set target (band edge 4095))
       (set declared (ld8 (add function-declared-effects caller)))
       (set required (ld8 (add function-effects target)))
       (if declared
@@ -1849,8 +1859,20 @@
   (put16 x)
   (put16 (shr x 16)))
 
+(word relocate-globals (base) 0
+  (local slot site immediate address)
+  (set slot 0)
+  (while (ltu slot (ld64 global-count))
+    (set address (add base (ld64 (global-field global-offsets slot))))
+    (set site (ld64 (global-field global-fixups slot)))
+    (while site
+      (set immediate (add code (sub site 1)))
+      (set site (ld32 immediate))
+      (st32 address immediate))
+    (set slot (add slot 1))))
+
 (word emit-header (body-length start) 0
-  (local base ehsize phsize entry size segments storage)
+  (local base ehsize phsize entry size segments storage data-base)
   (set base 0x400000)
   (set ehsize 64)
   (set phsize 56)
@@ -1858,6 +1880,10 @@
   (set segments (if storage 2 1))
   (set entry (add ehsize (mul phsize segments)))
   (set size (add entry body-length))
+  (if storage
+    (do (set data-base (band (add (add base size) 4095) (bnot 4095)))
+        (if (ltu data-base 0x500000) (set data-base 0x500000))
+        (relocate-globals data-base)))
 
   ; ELF identification and header.
   (put32 0x464c457f)
@@ -1887,7 +1913,7 @@
   ; A file-size-zero RW segment maps the arrays as demand-zero memory.
   (if storage
     (do (put32 1) (put32 6)
-        (putn 0) (putn (globals-base)) (putn (globals-base))
+        (putn 0) (putn data-base) (putn data-base)
         (putn 0) (putn storage) (putn 4096))))
 
 (word put-bytes (address length) 0

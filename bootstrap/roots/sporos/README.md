@@ -45,6 +45,10 @@ to check the explicit-return fixtures independently of the `lean_single`
 seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
+Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --code-capacity-only`
+to compare the ELF just inside the 32 MiB code limit byte for byte, execute
+it, and verify that a program just beyond the limit is refused.
+
 L2 accepts global declarations and `fn name(...)` helpers in source order,
 followed by `fn main() -> i64 { ... }` and EOF. Global names are visible
 after their declaration. A scalar global has the form `var NAME: i64 = value` and can be
@@ -204,7 +208,9 @@ group a boolean or numeric expression. A leading `!` can negate a boolean group.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
-and argument expressions, a 4 MiB source buffer and a 64 KiB program code buffer. Each
+and argument expressions, a 4 MiB source buffer and a 32 MiB program code buffer. Global storage
+starts at `0x500000` or the first page after the executable segment, whichever
+address is higher. Each
 `else if` counts as another conditional level in that budget.
 
 The gate preserves the published digests of the original 100 ELFs for inputs

@@ -60,6 +60,7 @@ BOOL_LOCAL_CORPUS_SHA256 = "f8fd0f6975853b5cd9a8988b6629eb1d64c6c080b47ccdbd04d8
 BOOL_GROUP_CORPUS_SHA256 = "4fdba3c93b32272897d1d8a79672aa6e9e5cd0063f0e2dd93071d9e37a933e7c"
 PRINT_CHAR_CORPUS_SHA256 = "0a547b4a1ccdb80e3bcfa44d60126667200719087263650b24110510e04f13b0"
 ASSIGNMENT_SYNTAX_CORPUS_SHA256 = "5274324ecb100720f42ebbcf86a887dd9ee372b3c4d23ba58cff55607c9a4b71"
+LARGE_ELF_CORPUS_SHA256 = "2ef58d9f35482182e36ad009208db50453140b70d62970e578503196ff71dab7"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -67,10 +68,11 @@ MAX_PARAMETERS = 32
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
 MAX_PAREN_DEPTH = 256
-MAX_CODE_BYTES = 65536
+LEGACY_CODE_BYTES = 65536
+CODE_CAPACITY = 32 * 1024 * 1024
 
 
-def elf_image(code, entry=0, *, globals_size=0):
+def elf_image(code, entry=0, *, globals_size=0, globals_base=GLOBALS_BASE):
     # ELF64 ET_EXEC, readable/executable code and optional zero-filled RW data.
     ident = bytes.fromhex("7f 45 4c 46 02 01 01") + bytes(9)
     base = 0x400000
@@ -83,7 +85,7 @@ def elf_image(code, entry=0, *, globals_size=0):
     size = entry_offset + len(code)
     segment = struct.pack("<IIQQQQQQ", 1, 5, 0, base, base, size, size, 4096)
     if globals_size:
-        segment += struct.pack("<IIQQQQQQ", 1, 6, 0, GLOBALS_BASE, GLOBALS_BASE,
+        segment += struct.pack("<IIQQQQQQ", 1, 6, 0, globals_base, globals_base,
                                0, globals_size, 4096)
     return header + segment + code
 
@@ -97,7 +99,8 @@ def overflow_message(operator):
     return f"sounio: integer overflow (i64 {operator})\n".encode("ascii")
 
 
-def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False, globals_size=0):
+def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False,
+                            globals_size=0, globals_base=GLOBALS_BASE):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
     bitwise_ops = {"&": "48 21 c8", "^": "48 31 c8", "|": "48 09 c8"}
@@ -421,7 +424,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
             code.extend(trap_stub(message))
     for offset, function in call_sites:
         struct.pack_into("<i", code, offset, function_offsets[function] - (offset + 4))
-    return elf_image(code, entry, globals_size=globals_size)
+    return elf_image(code, entry, globals_size=globals_size, globals_base=globals_base)
 
 
 def native_result(program):
@@ -2680,14 +2683,80 @@ def check_assignment_syntax(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_large_elf_layout(vm, compiler, work):
+    def expected_for_padding(padding, globals_base):
+        scalar = ("global-scalar", globals_base)
+        array = globals_base + 8
+        load = ("global-load", array, 1, 8)
+        helper_outputs = (
+            ("first", (("call", "last"),)),
+            ("pad", (("print", padding),), False),
+            ("last", (scalar, 25, "+", ("global-scalar-store", globals_base),
+                      0, ("global-store-address", array, 1, 8), 0, load, 2, "*",
+                      ("global-store", 8), scalar, 0, load, "+")),
+        )
+        return expected_expression_elf(
+            (("global-fill", globals_base, 1, 8, 7), ("global-fill", array, 1, 8, 5),
+             ("call", "first")),
+            functions=helper_outputs, globals_size=16, globals_base=globals_base,
+        )
+
+    legacy_span = GLOBALS_BASE - 0x400000
+    overhead = len(expected_for_padding(b"x", GLOBALS_BASE)) - 1
+    digest = hashlib.sha256()
+    for overhang, globals_base in ((0, GLOBALS_BASE), (1, GLOBALS_BASE + 4096)):
+        padding = b"x" * (legacy_span + overhang - overhead)
+        source = (b"var N: i64 = 7; var A: [i64;1] = [5;1]; "
+                  b"fn first() -> i64 {last()} fn pad() {print(\"" + padding + b"\");} "
+                  b"fn last() -> i64 {N=N+25; A[0]=A[0]*2; N+A[0]} "
+                  b"fn main() -> i64 {first()}")
+        expected = expected_for_padding(padding, globals_base)
+        require(len(expected) == legacy_span + overhang, "large ELF fixture crossed the wrong boundary")
+        digest.update(check_native_case(vm, compiler, None, work, f"large-elf-overhang-{overhang}",
+                                        source, expected, 42))
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LARGE_ELF_CORPUS_SHA256, "the published large ELF corpus changed")
+    return corpus_sha256
+
+
+def check_large_call_table(vm, compiler, work):
+    count = 16385
+    source = b"fn noop() {} fn main() -> i64 {" + b"noop();" * count + b"42}"
+    expected = expected_expression_elf((("unit-call", "noop"),) * count + (42,),
+                                       functions=(("noop", (), False),))
+    check_native_case(vm, compiler, None, work, "large-call-table", source, expected, 42)
+
+
+def check_code_capacity(vm, compiler, work):
+    statement = (0, ("print-int",))
+    empty = len(expected_expression_elf((42,), functions=(("pad", (), False),)))
+    single = len(expected_expression_elf((42,), functions=(("pad", statement, False),)))
+    # The compiler's body buffer includes the six-byte helper frame and
+    # eleven-byte main result. The ELF header and trap stubs are emitted later.
+    frame_bytes = 17
+    stride = single - empty
+    repetitions = (CODE_CAPACITY - frame_bytes) // stride
+    prefix = b"fn pad() {" + b"print_int(0);" * repetitions
+    suffix = b"} fn main() -> i64 {42}"
+    actual = run(vm, prefix + suffix, compiler, MEMORY)
+    expected = expected_expression_elf((42,), functions=(("pad", statement * repetitions, False),))
+    require(actual == (0, expected), "ELF just inside the program code limit differed from the expected ELF")
+    program = work / "code-limit.elf"
+    program.write_bytes(actual[1])
+    require(native_result(program) == (42, b"", b""), "large ELF returned an unexpected result")
+    require(run(vm, prefix + b"print_int(0);" + suffix, compiler, MEMORY) == (1, b""),
+            "program beyond the code capacity did not exit 1 with empty output")
+    return frame_bytes + repetitions * stride, hashlib.sha256(actual[1]).hexdigest()
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
     require(run(vm, source, compiler, MEMORY) == (0, expected_elf(42)),
             "maximum supported nesting should compile")
 
-    # A mov-imm64/push is 11 bytes and a checked add with its literal is 23.
-    additions = (MAX_CODE_BYTES - 11) // 23
+    # Keep the exact-code regression at the old 64 KiB boundary.
+    additions = (LEGACY_CODE_BYTES - 11) // 23
     source = b"fn main() -> i64 { 1" + b" + 1" * additions + b" }"
     expected = expected_expression_elf((1,) + (1, "+") * additions)
     actual = run(vm, source, compiler, MEMORY)
@@ -2741,8 +2810,6 @@ def check_refusals(vm, compiler, souc, work):
     l2_only = (
         ("unexpected-operator", b"fn main() -> i64 { 2 + * 3 }"),
         ("parenthesis-limit", b"fn main() -> i64 { " + b"(" * depth + b"42" + b")" * depth + b" }"),
-        # Each additional literal and checked add requires 23 code bytes.
-        ("code-buffer-limit", b"fn main() -> i64 { 1" + b" + 1" * (MAX_CODE_BYTES // 23 + 1) + b" }"),
     )
     for name, text in l2_only:
         require(run(vm, text, compiler, MEMORY) == (1, b""),
@@ -2752,8 +2819,11 @@ def check_refusals(vm, compiler, souc, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--return-only", action="store_true",
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--return-only", action="store_true",
                         help="run the return fixtures without using lean_single")
+    subset.add_argument("--code-capacity-only", action="store_true",
+                        help="check both sides of the 32 MiB code limit without using lean_single")
     parser.add_argument("--no-lean-single", action="store_true",
                         help="run the complete L2 gate against independent fixture expectations")
     args = parser.parse_args()
@@ -2761,7 +2831,7 @@ def main():
             "L2 native gate requires Linux x86-64")
     source_path = SPOROS / "l2.sexp"
     require(source_path.is_file(), "missing L2 source")
-    souc = None if args.return_only or args.no_lean_single else pinned_lean_single()
+    souc = None if args.return_only or args.code_capacity_only or args.no_lean_single else pinned_lean_single()
     vm = MODEL / "sporos_vm"
     with tempfile.TemporaryDirectory(prefix="sporos-l2-") as name:
         work = Path(name)
@@ -2772,6 +2842,11 @@ def main():
         require(run(MODEL / "spr1_check", image)[0] == 0, "spr1_check refused the L2 image")
         compiler = work / "l2.spb"
         compiler.write_bytes(image)
+        if args.code_capacity_only:
+            size, corpus = check_code_capacity(vm, compiler, work)
+            print(f"L2_CODE_CAPACITY_PASS accepted_code_bytes={size} "
+                  f"elf_sha256={corpus} l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
+            return
         if args.return_only:
             accepted, refused, corpus = check_returns(vm, compiler, None, work)
             print(f"L2_RETURN_PASS return_acceptances={accepted} return_refusals={refused + 1} "
@@ -2822,6 +2897,8 @@ def main():
         group_accepted, group_refused, group_digest = check_bool_groups(vm, compiler, work)
         char_accepted, char_refused, char_digest = check_print_char(vm, compiler, work)
         assignment_accepted, assignment_refused, assignment_digest = check_assignment_syntax(vm, compiler, work)
+        large_elf_digest = check_large_elf_layout(vm, compiler, work)
+        check_large_call_table(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2916,6 +2993,7 @@ def main():
               f"print_char_corpus_sha256={char_digest} "
               f"assignment_syntax_acceptances={assignment_accepted} assignment_syntax_refusals={assignment_refused} "
               f"assignment_syntax_corpus_sha256={assignment_digest} "
+              f"large_call_acceptances=1 large_elf_acceptances=2 large_elf_corpus_sha256={large_elf_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
