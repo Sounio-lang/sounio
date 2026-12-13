@@ -72,11 +72,11 @@ and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
 function still leaves a possible fallthrough path that requires a value.
 
-An optional `with` clause accepts `Mut`, `Panic`, and `IO`. An explicit clause
-must cover global writes (`Mut`), `print` (`IO`), and the effects reported by each called
-helper. A helper without a clause infers these effects from its body. The
-existing native arithmetic and bounds checks retain their runtime behavior
-independently of this limited effect check.
+An optional `with` clause accepts `Mut`, `Panic`, `IO`, and `Div`. An explicit
+clause must cover global writes (`Mut`), `print` (`IO`), and the effects of every
+called helper. L2 propagates effects through unannotated callers until they
+stabilize across the call graph. `Panic` and `Div` enter this check through
+explicit clauses. Native arithmetic and bounds checks still apply at runtime.
 The statement `print("...")` writes a string literal to stdout without
 adding a newline. It accepts `\n`, `\r`, `\t`, `\0`, `\"`, `\\`,
 and `\xHH` escapes. The native write loop retries interrupted writes
@@ -147,9 +147,10 @@ transfer releases only slots created since entry to the target loop body.
 Later bindings of the same
 name shadow earlier ones and can shadow parameters. A shadowing `let`
 also hides an earlier `var` from assignment. Locals and parameters belong
-to their own function. A call targets a previously defined helper
-and requires the declared number of arguments. The opening parenthesis
-must follow the name on the same line. Arguments are evaluated left to
+to their own function. L2 reads all helper signatures before emitting bodies.
+A call can target any helper, including itself or one defined later, and
+requires the declared number of arguments. The opening parenthesis must
+follow the name on the same line. Arguments are evaluated left to
 right and passed as full-width i64 values on the stack. The compiler supports
 64 helpers, 256 bindings per function, and 64-byte identifiers. Decimal, binary,
 octal, and hexadecimal literal magnitudes range from zero through `i64::MAX`.
@@ -185,7 +186,7 @@ operator evaluates its operands from left to right with short-circuiting.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
-and argument expressions, and a 64 KiB code buffer per function. Each
+and argument expressions, a 4 MiB source buffer and a 64 KiB program code buffer. Each
 `else if` counts as another conditional level in that budget.
 
 The gate preserves the published digests of the original 100 ELFs for inputs
@@ -196,7 +197,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, and scoped local corpora.
+boolean, scoped local, print and negation, and forward-call corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

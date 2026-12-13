@@ -47,6 +47,8 @@ BODY_IF_CORPUS_SHA256 = "55ae5316d7a4b2db08785312118491e14dca9e997d585d17c26eedb
 SHIFT_CAST_CORPUS_SHA256 = "c330a1071065e2e66f0ce6288bea0941d6fed001a2a643d614b9ad5c83e43c1f"
 BOOL_OR_CORPUS_SHA256 = "9d2c3a8d366abb778ae42acd479d8bd519276810a249041317615ac03eb94769"
 BLOCK_LOCAL_CORPUS_SHA256 = "f78621bd808aab9af6aab101cb7762ed5aa7b199a3e511ccf7c934ada7e400de"
+PRINT_NOT_CORPUS_SHA256 = "592e74fb46525dd2adbd7477a717f5f19a4dc948ed6ba963c6429e888cdcb70d"
+FORWARD_CALL_CORPUS_SHA256 = "6a90c3f9ad9e398e90440b1b131d507b55e51d26cf779554ad835ba7507b8c82"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -102,6 +104,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         offsets[operator] = len(code)
         code.extend(trap_stub(overflow_message(operator)))
     function_offsets = {}
+    call_sites = []
     false_jump = {"==": 0x85, "!=": 0x84, "<": 0x8d, "<=": 0x8f, ">": 0x8e, ">=": 0x8c}
     division_jumps = {message: [] for message in (
         DIVISION_ZERO_MESSAGES["/"], DIVISION_ZERO_MESSAGES["%"],
@@ -180,7 +183,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind in ("call", "unit-call"):
                     function, *arity = args
                     code.append(0xe8)
-                    code.extend(struct.pack("<i", function_offsets[function] - (len(code) + 4)))
+                    call_sites.append((len(code), function))
+                    code.extend(bytes(4))
                     if arity and arity[0]:
                         code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
                     if kind == "call":
@@ -336,6 +340,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
             for offset in sites:
                 patch_forward_jump(offset)
             code.extend(trap_stub(message))
+    for offset, function in call_sites:
+        struct.pack_into("<i", code, offset, function_offsets[function] - (offset + 4))
     return elf_image(code, entry, globals_size=globals_size)
 
 
@@ -610,8 +616,6 @@ def check_functions(vm, compiler, souc, work):
     refused = (
         ("function-unknown", b"fn main() -> i64 { missing() }", True),
         ("function-local-isolation", b"fn f() -> i64 { x } fn main() -> i64 { let x = 9; f() }", True),
-        ("function-forward", b"fn f() -> i64 { g() } fn g() -> i64 { 1 } fn main() -> i64 { f() }", False),
-        ("function-recursion", b"fn f() -> i64 { f() } fn main() -> i64 { f() }", False),
         ("function-duplicate", b"fn f() -> i64 { 1 } fn f() -> i64 { 2 } fn main() -> i64 { f() }", False),
         ("function-arity", b"fn f() -> i64 { 2 } fn main() -> i64 { f(1) }", False),
         ("function-after-main", b"fn main() -> i64 { 1 } fn f() -> i64 { 2 }", False),
@@ -2057,7 +2061,62 @@ def check_print_and_not(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
-    return len(cases), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PRINT_NOT_CORPUS_SHA256, "the published print and negation corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_forward_calls(vm, compiler, work):
+    f, g, h = (("call", name) for name in ("f", "g", "h"))
+    x = ("parameter", 1, 0)
+    unit_g, unit_h = ("unit-call", "g"), ("unit-call", "h")
+    cases = (
+        ("forward-argument", b"fn f() -> i64 {g(42)} fn g(x: i64) -> i64 {x} fn main() -> i64 {f()}",
+         (("f", (42, ("call", "g", 1))), ("g", (x,))), (f,), b""),
+        ("forward-bool", b"fn f() -> i64 {if g() {42} else {0}} "
+                         b"fn g() -> bool {true} fn main() -> i64 {f()}",
+         (("f", (("if", (((g,), "bool"),), (42,), (0,)),)),
+          ("g", (("bool-value", (((1,), "bool"),)),))), (f,), b""),
+        ("forward-transitive-io",
+         rb'fn f() with IO {g();} fn g() {h();} fn h() { /* } /* { */ */ print("{\"}"); } '
+         b'fn main() -> i64 with IO {f(); 42}',
+         (("f", (unit_g,), False), ("g", (unit_h,), False), ("h", (("print", b'{"}'),), False)),
+         (("unit-call", "f"), 42), b'{"}'),
+        ("forward-mutual-recursion",
+         b"fn f(x: i64) -> i64 {if x == 0 {42} else {g(x - 1)}} "
+         b"fn g(x: i64) -> i64 {f(x - 1)} fn main() -> i64 {f(2)}",
+         (("f", (x, 0, ("if", "==", (42,), (x, 1, "-", ("call", "g", 1))))),
+          ("g", (x, 1, "-", ("call", "f", 1)))), (2, ("call", "f", 1)), b""),
+        ("forward-declared-div",
+         b"fn f() -> i64 with Div {g()} fn g() -> i64 with Div {h()} "
+         b"fn h() -> i64 {84 / 2} fn main() -> i64 with Div {f()}",
+         (("f", (g,)), ("g", (h,)), ("h", (84, 2, "/"))), (f,), b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("forward-wrong-arity",
+         b"fn f() -> i64 {g()} fn g(x: i64) -> i64 {x} fn main() -> i64 {f()}"),
+        ("forward-unit-as-value",
+         b"fn f() -> i64 {g()} fn g() {} fn main() -> i64 {f()}"),
+        ("forward-missing-effect",
+         b'fn f() with Mut {g();} fn g() {h();} fn h() {print("no");} fn main() -> i64 {f(); 42}'),
+        ("forward-recursive-missing-effect",
+         b'fn f() with Mut {g();} fn g() {f(); print("no");} fn main() -> i64 {42}'),
+        ("forward-div-excluded",
+         b'fn f() -> i64 with Mut {g()} fn g() -> i64 with Div {42} fn main() -> i64 {f()}'),
+        ("forward-global-name-collision",
+         b"fn f() -> i64 {1} var f: i64 = 42; fn main() -> i64 {f()}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == FORWARD_CALL_CORPUS_SHA256, "the published forward-call corpus changed")
+    return len(cases), len(refused), corpus_sha256
 
 
 def check_boundaries(vm, compiler, work):
@@ -2190,6 +2249,7 @@ def main():
         bool_accepted, bool_refused, bool_digest = check_bool_and_or(vm, compiler, work)
         scope_accepted, scope_refused, scope_digest = check_block_locals(vm, compiler, work)
         print_accepted, print_refused, print_digest = check_print_and_not(vm, compiler, work)
+        forward_accepted, forward_refused, forward_digest = check_forward_calls(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2261,6 +2321,8 @@ def main():
               f"block_local_corpus_sha256={scope_digest} "
               f"print_not_acceptances={print_accepted} print_not_refusals={print_refused} "
               f"print_not_corpus_sha256={print_digest} "
+              f"forward_acceptances={forward_accepted} forward_refusals={forward_refused} "
+              f"forward_corpus_sha256={forward_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

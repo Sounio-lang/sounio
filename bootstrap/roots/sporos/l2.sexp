@@ -1,5 +1,5 @@
 ; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
-; Helpers precede main and may call only previously completed helpers.
+; Helpers precede main. Collect signatures before emitting any function body.
 ; let and var bindings become visible after their initializers. Only var is writable.
 ; Expressions use integer literals, locals, parentheses, checked arithmetic,
 ; and if-else with signed comparisons. *, / and % bind tighter than + and -. Arithmetic
@@ -20,6 +20,7 @@
 (text effect-mut "Mut")
 (text effect-panic "Panic")
 (text effect-io "IO")
+(text effect-div "Div")
 (text kw-print "print")
 (text kw-let "let")
 (text kw-var "var")
@@ -38,6 +39,9 @@
 (text overflow-rem "%")
 (text division-by-zero "sounio: division by zero")
 (text remainder-by-zero "sounio: remainder by zero")
+(data source-bytes i8 4194304)
+(data source-size i64 1)
+(data source-position i64 1)
 (data lookahead i64 1)
 (data following-byte i64 1)
 (data line-break i64 1)
@@ -55,7 +59,13 @@
 (data function-offsets i64 64)
 (data function-arities i64 64)
 (data function-results i8 64)
-(data function-effects i8 64)
+(data function-effects i8 65) ; includes main at the end
+(data function-declared-effects i8 65)
+(data current-function i64 1)
+(data call-count i64 1)
+(data call-sites i8 65536)
+(data call-callers i8 16384)
+(data call-targets i8 16384)
 (data function-count i64 1)
 (data parameter-names i8 384) ; six slots of 64 bytes
 (data parameter-lengths i64 6)
@@ -80,7 +90,23 @@
 (data code-length i64 1)
 (data code i8 65536)
 
-(word read-byte () (((u) input)) (getb))
+(word load-source () 0
+  (local size byte)
+  (set size 0)
+  (set byte (getb))
+  (while (ne byte -1)
+    (if (leu 4194304 size) (exit 1))
+    (st8 byte (add source-bytes size))
+    (set size (add size 1))
+    (set byte (getb)))
+  (st64 size source-size))
+
+(word read-byte () 1
+  (local position)
+  (set position (ld64 source-position))
+  (if (eq position (ld64 source-size)) (ret -1))
+  (st64 (add position 1) source-position)
+  (band (ld8 (add source-bytes position)) 255))
 
 (word newline (c) 1 (bor (eq c 10) (eq c 13)))
 
@@ -375,9 +401,15 @@
   (code-dword (add 16 (shl (sub (sub (ld64 parameter-count) 1) slot) 3))))
 
 (word emit-call (slot arity) 0
-  ; rel32 call; discard caller-owned arguments and push any i64 result.
+  (local call)
+  (set call (ld64 call-count))
+  ; Every call uses at least five bytes of the 64 KiB code buffer.
   (code-byte 0xe8)
-  (code-dword (sub (ld64 (function-offset-address slot)) (add (ld64 code-length) 4)))
+  (st32 (ld64 code-length) (add call-sites (shl call 2)))
+  (st8 (ld64 current-function) (add call-callers call))
+  (st8 slot (add call-targets call))
+  (st64 (add call 1) call-count)
+  (code-dword 0)
   (if (ne arity 0)
     (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4)
         (code-byte (shl arity 3)))) ; add rsp, arity * 8
@@ -647,7 +679,6 @@
           (expression (add depth 1))
           (set i (add i 1)))))
   (token-byte 41)
-  (use-effects (ld8 (add function-effects slot)))
   (emit-call slot arity))
 
 (word read-cast-type () 0
@@ -1158,7 +1189,8 @@
   (read-name)
   (set flag (if (streq name-buffer (ld64 name-length) effect-mut) 1
               (if (streq name-buffer (ld64 name-length) effect-panic) 2
-                (if (streq name-buffer (ld64 name-length) effect-io) 4 0))))
+                (if (streq name-buffer (ld64 name-length) effect-io) 4
+                  (if (streq name-buffer (ld64 name-length) effect-div) 8 0)))))
   (if (bor (eq flag 0) (ne (band (ld64 declared-effects) flag) 0)) (exit 1))
   (st64 (bor (ld64 declared-effects) flag) declared-effects)
   (skip-space))
@@ -1214,17 +1246,17 @@
   (token-byte 125)
   (patch-branch-chain (ld64 return-sites) (ld64 code-length)))
 
+(word save-effects (slot) 0
+  (st8 (ld64 declared-effects) (add function-declared-effects slot))
+  (st8 (bor (ld64 declared-effects) (ld64 used-effects)) (add function-effects slot)))
+
 (word read-helper () 0
-  (local slot length)
-  (set slot (ld64 function-count))
-  (if (leu 64 slot) (exit 1))
-  (if (bor (reserved-name) (bor (ne (find-function) -1) (ne (find-global) -1))) (exit 1))
-  (set length (ld64 name-length))
-  (copy name-buffer (function-name slot) length)
-  (st64 length (function-length-address slot))
+  (local slot)
+  (set slot (find-function))
+  (if (eq slot -1) (exit 1))
+  (st64 slot current-function)
   (st64 (ld64 code-length) (function-offset-address slot))
   (read-signature)
-  (st64 (ld64 parameter-count) (function-arity-address slot))
 
   ; push rbp; mov rbp, rsp. Saved rbp and return address belong to the caller.
   (code-byte 0x55)
@@ -1232,11 +1264,7 @@
   (read-body)
   (if (ld64 returns-value) (code-byte 0x58))
   (code-byte 0xc9) (code-byte 0xc3) ; leave; ret
-  (st8 (ld64 returns-value) (add function-results slot))
-  (st8 (bor (ld64 declared-effects) (ld64 used-effects)) (add function-effects slot))
-
-  ; Publish only after the entire body compiles, excluding recursion.
-  (st64 (add slot 1) function-count))
+  (save-effects slot))
 
 (word read-global-integer () 1
   (skip-space)
@@ -1299,6 +1327,7 @@
     (read-global-array-type slot)
     (do (read-name)
         (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
+        (st64 0 (global-field global-counts slot))
         (st64 8 (global-field global-strides slot))))
   (set stride (ld64 (global-field global-strides slot)))
   (set count (ld64 (global-field global-counts slot)))
@@ -1334,22 +1363,113 @@
     (read-name))
   (read-function-name))
 
-(word read-program () 0
+(word rewind-source () 0
+  (st64 0 source-position)
+  (st64 0 lookahead)
+  (st64 0 line-break)
   (st64 (read-byte) following-byte)
-  (advance)
+  (advance))
+
+; Skip strings and comments as single lexical regions. Body syntax and
+; string escapes are validated during emission.
+(word skip-body () 0
+  (local depth byte)
+  (set depth 1)
+  (while depth
+    (skip-space)
+    (set byte (ld64 lookahead))
+    (if (eq byte -1) (exit 1))
+    (advance)
+    (if (eq byte 123) (set depth (add depth 1)))
+    (if (eq byte 125) (set depth (sub depth 1)))
+    (if (eq byte 34)
+      (do (while (ne (ld64 lookahead) 34)
+            (if (eq (ld64 lookahead) 92) (advance))
+            (if (eq (ld64 lookahead) -1) (exit 1))
+            (advance))
+          (advance)))))
+
+(word read-main-signature () 0
+  (read-signature)
+  (if (bor (ne (ld64 parameter-count) 0) (ne (ld64 returns-value) 1)) (exit 1)))
+
+(word check-source-end () 0
+  (skip-space)
+  (if (ne (ld64 lookahead) -1) (exit 1)))
+
+(word collect-signatures () 0
+  (local slot length)
+  (read-next-function-name)
+  (while (eq (main-name) 0)
+    (set slot (ld64 function-count))
+    (if (leu 64 slot) (exit 1))
+    (if (bor (reserved-name) (bor (ne (find-function) -1) (ne (find-global) -1))) (exit 1))
+    (set length (ld64 name-length))
+    (copy name-buffer (function-name slot) length)
+    (st64 length (function-length-address slot))
+    (read-signature)
+    (st64 (ld64 parameter-count) (function-arity-address slot))
+    (st8 (ld64 returns-value) (add function-results slot))
+    (st64 (add slot 1) function-count)
+    (skip-body)
+    (read-next-function-name))
+  (read-main-signature)
+  (skip-body)
+  (check-source-end)
+  ; Replay global declarations at their original source locations.
+  (st64 0 global-count)
+  (st64 0 globals-size))
+
+(word resolve-calls () 0
+  (local call site slot)
+  (set call 0)
+  (while (ltu call (ld64 call-count))
+    (set site (ld32 (add call-sites (shl call 2))))
+    (set slot (ld8 (add call-targets call)))
+    (st32 (sub (ld64 (function-offset-address slot)) (add site 4)) (add code site))
+    (set call (add call 1))))
+
+; Effects grow monotonically on unannotated callers. Explicit rows are
+; contracts, even on recursive edges and in unreachable code.
+(word check-call-effects () 0
+  (local changed call caller target declared required effects combined)
+  (set changed 1)
+  (while changed
+    (set changed 0)
+    (set call 0)
+    (while (ltu call (ld64 call-count))
+      (set caller (ld8 (add call-callers call)))
+      (set target (ld8 (add call-targets call)))
+      (set declared (ld8 (add function-declared-effects caller)))
+      (set required (ld8 (add function-effects target)))
+      (if declared
+        (if (ne (band required (bnot declared)) 0) (exit 1))
+        (do (set effects (ld8 (add function-effects caller)))
+            (set combined (bor effects required))
+            (if (ne effects combined)
+              (do (st8 combined (add function-effects caller)) (set changed 1)))))
+      (set call (add call 1)))))
+
+(word read-program () 0
+  (load-source)
+  (rewind-source)
+  (collect-signatures)
+  (rewind-source)
   (st64 1 helper-body)
   (read-next-function-name)
   (while (eq (main-name) 0)
     (read-helper)
     (read-next-function-name))
   (st64 0 helper-body)
-  (read-signature)
-  (if (bor (ne (ld64 parameter-count) 0) (ne (ld64 returns-value) 1)) (exit 1))
+  (read-main-signature)
+  (st64 (ld64 function-count) current-function)
   (st64 (ld64 code-length) main-offset)
   (emit-global-initializers)
   (read-body)
-  (skip-space)
-  (if (ne (ld64 lookahead) -1) (exit 1)))
+  (check-source-end)
+  (save-effects (ld64 current-function))
+  (check-call-effects)
+  (resolve-calls))
 
 (word put16 (x) 0
   (putb x)
