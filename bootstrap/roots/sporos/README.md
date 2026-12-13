@@ -63,10 +63,12 @@ an element or evaluating the right side of an indexed assignment. Byte
 reads sign-extend to `i64`; byte assignments require a value from -128
 through 127. A failed check exits with status 1.
 
-A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, or `string`.
+A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and
-are available in conditions and boolean result expressions. A helper
+are available in conditions, boolean arguments, and boolean result expressions.
+A boolean argument is evaluated with the same comparison and short-circuit
+rules as a condition. A helper
 without a return type runs for its effects
 and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
@@ -209,7 +211,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, and f64 corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, and boolean parameter corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

@@ -54,6 +54,7 @@ STRING_PARAMETER_CORPUS_SHA256 = "e08ff20e3aaf464f4c1db88a8fdf055f2e9b97b518f498
 HELPER_CAPACITY_CORPUS_SHA256 = "72c67a1fead4dd77393fdf3e0d9937dced06d42958bfad26aba1b262cc4f68a6"
 PARAMETER_CAPACITY_CORPUS_SHA256 = "1c5ec5d5968db4a750d8653669f00dba57a5b42d4efec9694a601317adcb7b81"
 F64_CORPUS_SHA256 = "f8e1e9dd300632adb3f91845e2e0b8b97573ae73a8dd8ee4cf369a52ab06943c"
+BOOL_PARAMETER_CORPUS_SHA256 = "f17b2c7e7044014abd66c2f9caf0a971e45a67b5ac237c4cf110ec99e1811975"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -2361,6 +2362,8 @@ def check_f64(vm, compiler, work):
          b"fn f(x: f64) -> f64 {x} fn main() -> i64 {if f(1) == 1.0 {42} else {0}}"),
         ("f64-invalid-assignment", b"fn main() -> i64 {var x = 0; x = 1.0; 42}"),
         ("f64-invalid-index", b"var A: [i64; 2] = [0; 2]; fn main() -> i64 {A[1.0]}"),
+        ("f64-parameter-is-not-string",
+         b"fn f(s: string) -> i64 {str_len(s)} fn k(x: f64) -> i64 {f(x)} fn main() -> i64 {k(1.0)}"),
     )
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
@@ -2368,6 +2371,58 @@ def check_f64(vm, compiler, work):
     corpus_sha256 = digest.hexdigest()
     require(corpus_sha256 == F64_CORPUS_SHA256, "the published f64 corpus changed")
     return len(fixtures), len(refused), corpus_sha256
+
+
+def check_bool_parameters(vm, compiler, work):
+    flag = ("parameter", 1, 0)
+    value = ("parameter", 2, 0)
+    flag2 = ("parameter", 2, 1)
+    pick = ("pick", (("if", (((flag,), "bool"),), (42,), (0,)),))
+    cases = (
+        ("bool-parameter-forward",
+         b"fn relay(b: bool) -> i64 {pick(!b)} fn pick(p: bool) -> i64 {if p {42} else {0}} "
+         b"fn main() -> i64 {relay(false)}",
+         (("relay", (("bool-value", (((flag,), "bool-not"),)), ("call", "pick", 1))), pick),
+         (("bool-value", (((0,), "bool"),)), ("call", "relay", 1))),
+        ("bool-parameter-comparison",
+         b"fn pick(n: i64, p: bool) -> i64 {if p == true {n} else {0}} "
+         b"fn main() -> i64 {pick(42, 4 < 5 && true)}",
+         (("pick", (("if", (((flag2, 1), "=="),), (value,), (0,)),)),),
+         (42, ("bool-value", (((4, 5), "<"), ((1,), "bool"))), ("call", "pick", 2))),
+        ("bool-parameter-short-circuit",
+         b"fn pick(p: bool) -> i64 {if p {42} else {0}} "
+         b"fn main() -> i64 {pick(true || 1 / 0 == 0)}",
+         (pick,),
+         (("bool-value", ("or", (((1,), "bool"),), (((1, 0, "/", 0), "=="),))),
+          ("call", "pick", 1))),
+        ("bool-parameter-through-bool-return",
+         b"fn same(p: bool) -> bool {p} fn pick(p: bool) -> i64 {if p {42} else {0}} "
+         b"fn main() -> i64 {pick(same(true))}",
+         (("same", (("bool-value", (((flag,), "bool"),)),)), pick),
+         (("bool-value", (((
+             ("bool-value", (((1,), "bool"),)), ("call", "same", 1)), "bool"),)), ("call", "pick", 1))),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("plain-integer-is-not-bool",
+         b"fn f(p: bool) -> i64 {if p {42} else {0}} fn main() -> i64 {f(1)}"),
+        ("bool-parameter-is-not-integer",
+         b"fn f(p: bool) -> i64 {p + 42} fn main() -> i64 {f(true)}"),
+        ("bool-parameter-shadowed",
+         b"fn f(p: bool) -> i64 {let p = 1; if p {42} else {0}} fn main() -> i64 {f(false)}"),
+        ("bool-parameter-is-not-string",
+         b"fn f(s: string) -> i64 {str_len(s)} fn k(p: bool) -> i64 {f(p)} fn main() -> i64 {k(true)}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_PARAMETER_CORPUS_SHA256, "the published boolean parameter corpus changed")
+    return len(cases), len(refused), corpus_sha256
 
 
 def check_boundaries(vm, compiler, work):
@@ -2506,6 +2561,7 @@ def main():
         capacity_refused, capacity_digest = check_helper_capacity(vm, compiler, work)
         arity_digest = check_parameter_capacity(vm, compiler, work)
         float_accepted, float_refused, float_digest = check_f64(vm, compiler, work)
+        bool_param_accepted, bool_param_refused, bool_param_digest = check_bool_parameters(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2588,6 +2644,8 @@ def main():
               f"parameter_capacity={MAX_PARAMETERS} parameter_capacity_corpus_sha256={arity_digest} "
               f"f64_acceptances={float_accepted} f64_refusals={float_refused} "
               f"f64_corpus_sha256={float_digest} "
+              f"bool_parameter_acceptances={bool_param_accepted} bool_parameter_refusals={bool_param_refused} "
+              f"bool_parameter_corpus_sha256={bool_param_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

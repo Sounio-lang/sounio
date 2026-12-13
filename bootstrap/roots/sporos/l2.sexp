@@ -77,7 +77,7 @@
 (data parameter-names i8 2048) ; 32 slots of 64 bytes
 (data parameter-lengths i64 32)
 (data parameter-count i64 1)
-(data parameter-types i8 32) ; 0 = i64, 1 = string, 2 = f64
+(data parameter-types i8 32) ; 0 = i64, 1 = string, 2 = f64, 3 = bool
 (data global-names i8 65536) ; 1024 slots of 64 bytes
 (data global-name-lengths i64 1024)
 (data global-counts i64 1024) ; zero identifies a scalar
@@ -567,7 +567,7 @@
 
 (forward read-call (slot depth) 0)
 
-; A bool literal or bool-returning call already leaves a canonical value.
+; A bool literal, parameter, or bool-returning call leaves a canonical value.
 ; Otherwise retain the scanned name for the ordinary integer expression.
 (word read-bool-atom (depth) 1
   (local slot)
@@ -584,7 +584,12 @@
     (do (set slot (find-function))
         (if (ne slot -1)
           (if (eq (ld8 (add function-results slot)) 2)
-            (do (advance) (read-call slot depth) (ret 1))))))
+            (do (advance) (read-call slot depth) (ret 1)))))
+    (if (eq (find-local) -1)
+      (do (set slot (find-parameter))
+          (if (ne slot -1)
+            (if (eq (ld8 (add parameter-types slot)) 3)
+              (do (emit-parameter slot) (ret 1)))))))
   (st64 1 pending-name)
   0)
 
@@ -680,12 +685,8 @@
   (patch-branch-chain true-sites (ld64 code-length))
   false-sites)
 
-(word result-expression (depth) 0
+(word read-bool-expression (depth) 0
   (local false-sites end-offset)
-  (if (ne (ld64 returns-value) 2)
-    (do (expression depth)
-        (require-expression-type (if (eq (ld64 returns-value) 3) 2 0))
-        (ret)))
   (set false-sites (condition-branches depth))
   (emit-literal 1)
   (code-byte 0xe9)
@@ -693,6 +694,12 @@
   (patch-branch-chain false-sites (ld64 code-length))
   (emit-literal 0)
   (resolve-branch end-offset))
+
+(word result-expression (depth) 0
+  (if (eq (ld64 returns-value) 2)
+    (read-bool-expression depth)
+    (do (expression depth)
+        (require-expression-type (if (eq (ld64 returns-value) 3) 2 0)))))
 
 (forward conditional (depth) 0)
 
@@ -743,7 +750,9 @@
           (set type (ld8 (add types i)))
           (if (eq type 1)
             (read-string-argument)
-            (do (expression (add depth 1)) (require-expression-type type)))
+            (if (eq type 3)
+              (read-bool-expression (add depth 1))
+              (do (expression (add depth 1)) (require-expression-type type))))
           (set i (add i 1)))))
   (token-byte 41)
   (emit-call slot arity))
@@ -812,7 +821,7 @@
   (set slot (find-parameter))
   (if (ne slot -1)
     (do (set type (ld8 (add parameter-types slot)))
-        (if (eq type 1) (exit 1))
+        (if (ne (band type 1) 0) (exit 1)) ; string and bool are separate expression forms
         (st64 type expression-type)
         (emit-parameter slot)
         (ret)))
@@ -1085,7 +1094,7 @@
         (if (ne (find-local) -1) (exit 1))
         (set slot (find-parameter))
         (if (eq slot -1) (exit 1))
-        (if (eq (ld8 (add parameter-types slot)) 0) (exit 1))
+        (if (ne (ld8 (add parameter-types slot)) 1) (exit 1))
         (emit-parameter slot)
         (ret)))
   (advance)
@@ -1421,8 +1430,10 @@
     (st8 0 (add parameter-types slot))
     (if (streq name-buffer (ld64 name-length) kw-string)
       (st8 1 (add parameter-types slot))
-      (do (if (eq (streq name-buffer (ld64 name-length) kw-f64) 0) (exit 1))
-          (st8 2 (add parameter-types slot)))))
+      (if (streq name-buffer (ld64 name-length) kw-f64)
+        (st8 2 (add parameter-types slot))
+        (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
+            (st8 3 (add parameter-types slot))))))
   (st64 (add slot 1) parameter-count))
 
 (word read-effect () 0
