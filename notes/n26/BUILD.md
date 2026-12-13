@@ -17,3 +17,12 @@
 Open items for the founder: confirm the wording of clause (1) (the theorem is a conjunction, see the note's Section 1); confirm the AI-use declaration.
 
 DONE ./notes/n26/n26-note.pdf
+
+## Revision 2 (2026-12-13, founder decision)
+- Clause (1) now states the theorem's conjunction (no shared registered source AND every cross pair covered by an authorised in-scope assertion); AI-use declaration confirmed by the founder.
+- Built with latexmk/pdflatex (TeX Live), 5 pages, no undefined references.
+
+| file | sha256 |
+|---|---|
+| n26-note.tex | b33dfbf4a213b472d6b0fcff1e80aa39f754fbc1b35bcafda789664cf6783988 |
+| n26-note.pdf | 610da38423560c1ab4c180307be91529cfd41a820cbe9e740ead44ee2941b658 |
