@@ -88,8 +88,8 @@ clause must cover global writes (`Mut`), output with `print`, `print_int`, and `
 called helper. L2 propagates effects through unannotated callers until they
 stabilize across the call graph. `Panic` and `Div` enter this check through
 explicit clauses. Native arithmetic and bounds checks still apply at runtime.
-The statement `print("...")` writes a string literal to stdout without
-adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
+The statement `print(s)` writes a string literal or a string parameter to
+stdout without adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
 and advances the buffer after a partial write. The statement `print_int(x)`
 writes the signed decimal representation of an `i64`. The statement
 `print_char(x)` writes its low byte, including zero or a byte above 127.
@@ -224,7 +224,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, and discarded call corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, and string output corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

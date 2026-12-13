@@ -63,6 +63,7 @@ ASSIGNMENT_SYNTAX_CORPUS_SHA256 = "5274324ecb100720f42ebbcf86a887dd9ee372b3c4d23
 LARGE_ELF_CORPUS_SHA256 = "2ef58d9f35482182e36ad009208db50453140b70d62970e578503196ff71dab7"
 FORWARD_GLOBAL_CORPUS_SHA256 = "cfc0e844030ee0471c1f2bcacf74fa4b74e288fad09db32cfed1af49af24e1fa"
 DISCARD_CALL_CORPUS_SHA256 = "fac684f05df37d95a64ecbbcaf59cf772153f66e1d31f8245da68483633df555"
+PRINT_STRING_CORPUS_SHA256 = "a7ff7b2239a0a292d36bf4fb1f87f028a4a364d264b6308df200cf4848650b35"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -277,6 +278,12 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.extend(struct.pack("<i", start - len(code) - 4))
                         code.extend(b"\xba" + struct.pack("<I", len(message)))
                         write_stdout_all()
+                elif kind == "print-string":
+                    code.extend(bytes.fromhex("5e 8b 16 48 83 c6 04 85 d2 0f 84"))
+                    empty = len(code)
+                    code.extend(bytes.fromhex("00 00 00 00 bf 01 00 00 00"))
+                    write_stdout_all()
+                    patch_forward_jump(empty)
                 elif kind == "print-int":
                     print_decimal()
                 elif kind == "print-char":
@@ -2864,6 +2871,48 @@ def check_discarded_calls(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_print_string(vm, compiler, work):
+    output = ("print-string",)
+    say = ("say", (("parameter", 1, 0), output), False)
+    cases = (
+        ("print-forwarded-string-bytes",
+         rb'fn relay(s: string) with IO {say(s);} fn say(msg: string) with IO {print(msg);} '
+         rb'fn main() -> i64 with IO {relay("A\0\xff"); 42}',
+         (("relay", (("parameter", 1, 0), ("unit-call", "say", 1)), False), say),
+         (("string", b"A\0\xff"), ("unit-call", "relay", 1), 42), b"A\0\xff"),
+        ("print-empty-string-parameter",
+         b'fn say(msg: string) {print(msg);} fn main() -> i64 with IO {say(""); print("done"); 42}',
+         (say,),
+         (("string", b""), ("unit-call", "say", 1), ("print", b"done"), 42), b"done"),
+        ("print-string-retains-integer-parameter",
+         b'fn say(msg: string, n: i64) -> i64 with IO {print(msg); n} '
+         b'fn main() -> i64 with IO {say("answer", 42)}',
+         (("say", (("parameter", 2, 0), output, ("parameter", 2, 1))),),
+         (("string", b"answer"), 42, ("call", "say", 2)), b"answer"),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("print-string-rejects-i64-parameter",
+         b'fn say(n: i64) {print(n);} fn main() -> i64 {say(42); 42}'),
+        ("print-string-rejects-shadowed-parameter",
+         b'fn say(s: string) {let s = 42; print(s);} fn main() -> i64 {say("a"); 42}'),
+        ("print-string-rejects-extra-argument",
+         b'fn say(s: string) {print(s, s);} fn main() -> i64 {say("a"); 42}'),
+        ("print-string-requires-io",
+         b'fn say(s: string) with Mut {print(s);} fn main() -> i64 {say("a"); 42}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PRINT_STRING_CORPUS_SHA256, "the published print string corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3016,6 +3065,7 @@ def main():
         check_large_call_table(vm, compiler, work)
         forward_data_accepted, forward_data_refused, forward_data_digest = check_forward_globals(vm, compiler, work)
         discard_accepted, discard_refused, discard_digest = check_discarded_calls(vm, compiler, work)
+        string_output_accepted, string_output_refused, string_output_digest = check_print_string(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3115,6 +3165,8 @@ def main():
               f"forward_global_corpus_sha256={forward_data_digest} "
               f"discard_call_acceptances={discard_accepted} discard_call_refusals={discard_refused} "
               f"discard_call_corpus_sha256={discard_digest} "
+              f"print_string_acceptances={string_output_accepted} print_string_refusals={string_output_refused} "
+              f"print_string_corpus_sha256={string_output_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

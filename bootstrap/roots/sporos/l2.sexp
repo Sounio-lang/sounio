@@ -1215,12 +1215,30 @@
   (code-dword (sub start (add (ld64 code-length) 4)))
   (code-byte 0x50))
 
+(word emit-print-string-parameter () 0
+  (local empty)
+  (code-byte 0x5e) ; pop rsi, record pointer
+  (code-byte 0x8b) (code-byte 0x16) ; mov edx,[rsi]
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xc6) (code-byte 4) ; skip the length
+  (code-byte 0x85) (code-byte 0xd2) ; test edx,edx
+  (code-byte 0x0f) (code-byte 0x84)
+  (set empty (reserve-displacement))
+  (code-byte 0xbf) (code-dword 1)
+  (emit-write-all)
+  (resolve-branch empty))
+
 ; After parsing the literal into the mapped code segment, skip over its
 ; bytes and write them from that location. No heap or stack data is needed.
 (word read-print () 0
   (local start skip-offset length)
   (use-effects 4)
-  (token-byte 34)
+  (skip-space)
+  (if (ne (ld64 lookahead) 34)
+    (do (read-string-argument)
+        (token-byte 41)
+        (emit-print-string-parameter)
+        (ret)))
+  (advance)
   (code-byte 0xe9)
   (set skip-offset (reserve-displacement))
   (set start (ld64 code-length))
