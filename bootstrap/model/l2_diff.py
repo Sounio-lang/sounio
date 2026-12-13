@@ -55,6 +55,7 @@ HELPER_CAPACITY_CORPUS_SHA256 = "72c67a1fead4dd77393fdf3e0d9937dced06d42958bfad2
 PARAMETER_CAPACITY_CORPUS_SHA256 = "1c5ec5d5968db4a750d8653669f00dba57a5b42d4efec9694a601317adcb7b81"
 F64_CORPUS_SHA256 = "f8e1e9dd300632adb3f91845e2e0b8b97573ae73a8dd8ee4cf369a52ab06943c"
 BOOL_PARAMETER_CORPUS_SHA256 = "f17b2c7e7044014abd66c2f9caf0a971e45a67b5ac237c4cf110ec99e1811975"
+PRINT_INT_CORPUS_SHA256 = "dd965918db80b5a8612b2c019aacaa77b60aba14f3aea3c7725366f869c84fec"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -182,6 +183,31 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         code.append(0xe9)
         code.extend(struct.pack("<i", target - (len(code) + 4)))
 
+    def write_stdout_all():
+        retry = len(code)
+        code.extend(bytes.fromhex("b8 01 00 00 00 0f 05 48 83 f8 fc 0f 84"))
+        code.extend(struct.pack("<i", retry - len(code) - 4))
+        code.extend(bytes.fromhex("48 85 c0 7f 0c") + exit_failure)
+        code.extend(bytes.fromhex("48 01 c6 48 29 c2 0f 85"))
+        code.extend(struct.pack("<i", retry - len(code) - 4))
+
+    def print_decimal():
+        code.extend(bytes.fromhex("58 48 83 ec 18 48 8d 74 24 18 49 89 c0 48 85 c0 0f 89"))
+        absolute = len(code)
+        code.extend(bytes.fromhex("00 00 00 00 48 f7 d8"))
+        patch_forward_jump(absolute)
+        code.extend(bytes.fromhex("b9 0a 00 00 00"))
+        next_digit = len(code)
+        code.extend(bytes.fromhex("31 d2 48 f7 f1 80 c2 30 48 ff ce 88 16 48 85 c0 0f 85"))
+        code.extend(struct.pack("<i", next_digit - len(code) - 4))
+        code.extend(bytes.fromhex("4d 85 c0 0f 89"))
+        positive = len(code)
+        code.extend(bytes.fromhex("00 00 00 00 48 ff ce c6 06 2d"))
+        patch_forward_jump(positive)
+        code.extend(bytes.fromhex("48 8d 54 24 18 48 29 f2 bf 01 00 00 00"))
+        write_stdout_all()
+        code.extend(bytes.fromhex("48 83 c4 18"))
+
     def emit(items, loop=None):
         for token in items:
             if isinstance(token, int):
@@ -239,12 +265,9 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.extend(bytes.fromhex("bf 01 00 00 00 48 8d 35"))
                         code.extend(struct.pack("<i", start - len(code) - 4))
                         code.extend(b"\xba" + struct.pack("<I", len(message)))
-                        retry = len(code)
-                        code.extend(bytes.fromhex("b8 01 00 00 00 0f 05 48 83 f8 fc 0f 84"))
-                        code.extend(struct.pack("<i", retry - len(code) - 4))
-                        code.extend(bytes.fromhex("48 85 c0 7f 0c") + exit_failure)
-                        code.extend(bytes.fromhex("48 01 c6 48 29 c2 0f 85"))
-                        code.extend(struct.pack("<i", retry - len(code) - 4))
+                        write_stdout_all()
+                elif kind == "print-int":
+                    print_decimal()
                 elif kind == "global-fill":
                     address, count, stride, value = args
                     code.extend(b"\x48\xb8" + struct.pack("<q", value))
@@ -2425,6 +2448,49 @@ def check_bool_parameters(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_print_int(vm, compiler, work):
+    integer = ("print-int",)
+    minimum, maximum = -(1 << 63), (1 << 63) - 1
+    samples = (0, -1, 7, 10, -100, maximum, minimum)
+    args = b'print("|"); '.join(f"print_int({value}); ".encode("ascii") for value in samples)
+    printed = tuple(item for i, value in enumerate(samples)
+                    for item in ((("print", b"|"),) if i else ()) + (value, integer))
+    cases = (
+        ("print-int-decimal-boundaries", b"fn main() -> i64 {" + args + b"42}",
+         (), (*printed, 42), False, "|".join(map(str, samples)).encode("ascii")),
+        ("print-int-helper-stack",
+         b"fn say(n: i64) with IO {let x = n + 1; print_int(x * 2); print_int(x);} "
+         b"fn main() -> i64 with IO {let y = 42; say(y); y}",
+         (("say", (("parameter", 1, 0), 1, "+", ("load", 0), 2, "*", integer,
+                   ("load", 0), integer), False),),
+         (42, ("load", 0), ("unit-call", "say", 1), ("load", 0)),
+         True, b"8643"),
+        ("print-int-untaken",
+         b"fn main() -> i64 {if false {print_int(7);} 42}",
+         (), (("loop-if", (), (((0,), "bool"),), (7, integer)), 42), False, b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("print-int-no-argument", b"fn main() -> i64 {print_int(); 42}"),
+        ("print-int-extra-argument", b"fn main() -> i64 {print_int(1, 2); 42}"),
+        ("print-int-float", b"fn main() -> i64 {print_int(1.0); 42}"),
+        ("print-int-value", b"fn main() -> i64 {let x = print_int(1); 42}"),
+        ("print-int-io-effect", b"fn main() -> i64 with Mut {print_int(1); 42}"),
+        ("print-int-io-inferred",
+         b"fn talk() {print_int(1);} fn main() -> i64 with Mut {talk(); 42}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PRINT_INT_CORPUS_SHA256, "the published print_int corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2562,6 +2628,7 @@ def main():
         arity_digest = check_parameter_capacity(vm, compiler, work)
         float_accepted, float_refused, float_digest = check_f64(vm, compiler, work)
         bool_param_accepted, bool_param_refused, bool_param_digest = check_bool_parameters(vm, compiler, work)
+        print_int_accepted, print_int_refused, print_int_digest = check_print_int(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2646,6 +2713,8 @@ def main():
               f"f64_corpus_sha256={float_digest} "
               f"bool_parameter_acceptances={bool_param_accepted} bool_parameter_refusals={bool_param_refused} "
               f"bool_parameter_corpus_sha256={bool_param_digest} "
+              f"print_int_acceptances={print_int_accepted} print_int_refusals={print_int_refused} "
+              f"print_int_corpus_sha256={print_int_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

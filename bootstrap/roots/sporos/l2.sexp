@@ -26,6 +26,7 @@
 (text effect-io "IO")
 (text effect-div "Div")
 (text kw-print "print")
+(text kw-print-int "print_int")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -207,13 +208,14 @@
 (word continue-name () 1 (streq name-buffer (ld64 name-length) kw-continue))
 (word return-name () 1 (streq name-buffer (ld64 name-length) kw-return))
 (word print-name () 1 (streq name-buffer (ld64 name-length) kw-print))
+(word print-int-name () 1 (streq name-buffer (ld64 name-length) kw-print-int))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
 (word reserved-name () 1
   (bor (bor (let-name) (var-name))
     (bor (bor (if-name) (else-name))
       (bor (bor (while-name) (bor (return-name) (bor (break-name) (continue-name))))
-        (bor (print-name)
+        (bor (bor (print-name) (print-int-name))
           (bor (streq name-buffer (ld64 name-length) kw-true)
                (streq name-buffer (ld64 name-length) kw-false)))))))
 
@@ -1054,12 +1056,8 @@
   (if (bor (eq high -1) (eq low -1)) (exit 1))
   (bor (shl high 4) low))
 
-(word emit-print-write (start length) 0
+(word emit-write-all () 0
   (local retry)
-  (code-byte 0xbf) (code-dword 1) ; stdout
-  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x35) ; lea rsi, [rip + disp32]
-  (code-dword (sub start (add (ld64 code-length) 4)))
-  (code-byte 0xba) (code-dword length)
   (set retry (ld64 code-length))
   (code-byte 0xb8) (code-dword 1) ; SYS_write
   (code-byte 0x0f) (code-byte 0x05)
@@ -1073,6 +1071,56 @@
   (code-byte 0x48) (code-byte 0x29) (code-byte 0xc2) ; subtract bytes written
   (code-byte 0x0f) (code-byte 0x85)
   (code-dword (sub retry (add (ld64 code-length) 4))))
+
+(word emit-print-write (start length) 0
+  (code-byte 0xbf) (code-dword 1) ; stdout
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x35) ; lea rsi, [rip + disp32]
+  (code-dword (sub start (add (ld64 code-length) 4)))
+  (code-byte 0xba) (code-dword length)
+  (emit-write-all))
+
+; Pop an i64 and format its unsigned magnitude backwards in 24 bytes.
+; Unsigned division also handles the magnitude of i64::MIN.
+(word emit-print-integer () 0
+  (local nonnegative digits positive)
+  (code-byte 0x58) ; pop rax
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xec) (code-byte 24) ; reserve buffer
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x74) (code-byte 0x24) (code-byte 24) ; rsi = end
+  (code-byte 0x49) (code-byte 0x89) (code-byte 0xc0) ; preserve original sign in r8
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (code-byte 0x0f) (code-byte 0x89) ; jns past negation
+  (set nonnegative (reserve-displacement))
+  (code-byte 0x48) (code-byte 0xf7) (code-byte 0xd8) ; neg rax
+  (resolve-branch nonnegative)
+  (code-byte 0xb9) (code-dword 10)
+  (set digits (ld64 code-length))
+  (code-byte 0x31) (code-byte 0xd2) ; xor edx,edx
+  (code-byte 0x48) (code-byte 0xf7) (code-byte 0xf1) ; div rcx
+  (code-byte 0x80) (code-byte 0xc2) (code-byte 48) ; dl = ASCII digit
+  (code-byte 0x48) (code-byte 0xff) (code-byte 0xce) ; dec rsi
+  (code-byte 0x88) (code-byte 0x16) ; mov [rsi],dl
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (code-byte 0x0f) (code-byte 0x85)
+  (code-dword (sub digits (add (ld64 code-length) 4)))
+  (code-byte 0x4d) (code-byte 0x85) (code-byte 0xc0) ; test r8,r8
+  (code-byte 0x0f) (code-byte 0x89)
+  (set positive (reserve-displacement))
+  (code-byte 0x48) (code-byte 0xff) (code-byte 0xce) ; dec rsi
+  (code-byte 0xc6) (code-byte 0x06) (code-byte 45) ; prepend '-'
+  (resolve-branch positive)
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x54) (code-byte 0x24) (code-byte 24)
+  (code-byte 0x48) (code-byte 0x29) (code-byte 0xf2) ; length = end - rsi
+  (code-byte 0xbf) (code-dword 1)
+  (emit-write-all)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4) (code-byte 24))
+
+(word read-print-int (depth) 0
+  (use-effects 4)
+  (if (leu 256 depth) (exit 1))
+  (expression (add depth 1))
+  (require-expression-type 0)
+  (token-byte 41)
+  (emit-print-integer))
 
 (word read-quoted-bytes () 0
   (local c)
@@ -1129,6 +1177,7 @@
   (skip-space)
   (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret -1))
   (if (print-name) (ret -2))
+  (if (print-int-name) (ret -3))
   (set slot (find-function))
   (if (eq slot -1) (ret -1))
   (if (ld8 (add function-results slot)) (ret -1))
@@ -1139,7 +1188,9 @@
   (set slot (unit-call-slot))
   (if (eq slot -1) (ret 0))
   (advance)
-  (if (eq slot -2) (read-print) (read-call slot depth))
+  (if (eq slot -2)
+    (read-print)
+    (if (eq slot -3) (read-print-int depth) (read-call slot depth)))
   (skip-space)
   (end-statement)
   1)
