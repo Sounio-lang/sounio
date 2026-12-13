@@ -56,6 +56,7 @@ PARAMETER_CAPACITY_CORPUS_SHA256 = "1c5ec5d5968db4a750d8653669f00dba57a5b42d4efe
 F64_CORPUS_SHA256 = "f8e1e9dd300632adb3f91845e2e0b8b97573ae73a8dd8ee4cf369a52ab06943c"
 BOOL_PARAMETER_CORPUS_SHA256 = "f17b2c7e7044014abd66c2f9caf0a971e45a67b5ac237c4cf110ec99e1811975"
 PRINT_INT_CORPUS_SHA256 = "dd965918db80b5a8612b2c019aacaa77b60aba14f3aea3c7725366f869c84fec"
+BOOL_LOCAL_CORPUS_SHA256 = "f8fd0f6975853b5cd9a8988b6629eb1d64c6c080b47ccdbd04d8f8b2ed85afe9"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -2491,6 +2492,55 @@ def check_print_int(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_bool_locals(vm, compiler, work):
+    b = ("load", 0)
+    pick_test = ("if", (((b,), "bool"),), (42,), (0,))
+    param = ("parameter", 1, 0)
+    cases = (
+        ("bool-local-inferred-comparison",
+         b"fn main() -> i64 {let from_parent = (4 % 2) == 0; if from_parent {42} else {0}}",
+         (), (("bool-value", (((4, 2, "%", 0), "=="),)), pick_test)),
+        ("bool-local-mutable",
+         b"fn pick(p: bool) -> i64 {if p {42} else {0}} "
+         b"fn main() -> i64 {var flag: bool = false; flag = !flag && true; pick(flag)}",
+         (("pick", (("if", (((param,), "bool"),), (42,), (0,)),)),),
+         (("bool-value", (((0,), "bool"),)),
+          ("bool-value", (((b,), "bool-not"), ((1,), "bool"))), ("store", 0),
+          ("bool-value", (((b,), "bool"),)), ("call", "pick", 1))),
+        ("bool-local-short-circuit",
+         b"fn main() -> i64 {let flag = true || 1 / 0 == 0; if flag {42} else {0}}",
+         (), (("bool-value", ("or", (((1,), "bool"),), (((1, 0, "/", 0), "=="),))), pick_test)),
+        ("bool-local-inferred-f64-comparison",
+         b"fn main() -> i64 {let flag = 1.0 != 2.0; if flag {42} else {0}}",
+         (), (("bool-value", (((("f64-literal", "1.0"), ("f64-literal", "2.0")),
+                               ("f64", "!=")),)), pick_test)),
+        ("bool-local-shadow-evaluates-initializer",
+         b"fn main() -> i64 {let p = false; let p = !p; if p {42} else {0}}",
+         (), (("bool-value", (((0,), "bool"),)), ("bool-value", (((b,), "bool-not"),)),
+              ("if", (((("load", 1),), "bool"),), (42,), (0,)))),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=True)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("bool-local-annotation-rejects-integer", b"fn main() -> i64 {let p: bool = 1; 42}"),
+        ("bool-local-no-int-result", b"fn main() -> i64 {let p = true; p}"),
+        ("bool-local-no-int-arithmetic", b"fn main() -> i64 {let p = true; p + 42}"),
+        ("bool-local-no-int-assignment", b"fn main() -> i64 {var p = true; p = 1; 42}"),
+        ("bool-local-no-bool-into-int", b"fn main() -> i64 {var p = 0; p = true; 42}"),
+        ("bool-local-immutable", b"fn main() -> i64 {let p = true; p = false; 42}"),
+        ("bool-local-int-shadow", b"fn main() -> i64 {let p = true; let p = 1; if p {42} else {0}}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_LOCAL_CORPUS_SHA256, "the published boolean local corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2629,6 +2679,7 @@ def main():
         float_accepted, float_refused, float_digest = check_f64(vm, compiler, work)
         bool_param_accepted, bool_param_refused, bool_param_digest = check_bool_parameters(vm, compiler, work)
         print_int_accepted, print_int_refused, print_int_digest = check_print_int(vm, compiler, work)
+        bool_local_accepted, bool_local_refused, bool_local_digest = check_bool_locals(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2715,6 +2766,8 @@ def main():
               f"bool_parameter_corpus_sha256={bool_param_digest} "
               f"print_int_acceptances={print_int_accepted} print_int_refusals={print_int_refused} "
               f"print_int_corpus_sha256={print_int_digest} "
+              f"bool_local_acceptances={bool_local_accepted} bool_local_refusals={bool_local_refused} "
+              f"bool_local_corpus_sha256={bool_local_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

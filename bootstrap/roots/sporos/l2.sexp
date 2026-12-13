@@ -58,7 +58,7 @@
 (data local-lengths i64 256)
 (data local-writable i8 256)
 (data local-types i8 256)
-(data expression-type i64 1) ; 0 = i64, 2 = f64, matching parameter type tags
+(data expression-type i64 1) ; 0 = i64, 2 = f64, 3 = bool, matching parameter type tags
 (data local-count i64 1)
 (data loop-local-base i64 1)
 (data function-names i8 131072) ; 2048 slots of 64 bytes
@@ -569,7 +569,7 @@
 
 (forward read-call (slot depth) 0)
 
-; A bool literal, parameter, or bool-returning call leaves a canonical value.
+; A bool literal, local, parameter, or bool-returning call leaves a canonical value.
 ; Otherwise retain the scanned name for the ordinary integer expression.
 (word read-bool-atom (depth) 1
   (local slot)
@@ -587,11 +587,14 @@
         (if (ne slot -1)
           (if (eq (ld8 (add function-results slot)) 2)
             (do (advance) (read-call slot depth) (ret 1)))))
-    (if (eq (find-local) -1)
-      (do (set slot (find-parameter))
-          (if (ne slot -1)
-            (if (eq (ld8 (add parameter-types slot)) 3)
-              (do (emit-parameter slot) (ret 1)))))))
+    (do (set slot (find-local))
+        (if (ne slot -1)
+          (if (eq (ld8 (add local-types slot)) 3)
+            (do (emit-local slot) (ret 1)))
+          (do (set slot (find-parameter))
+              (if (ne slot -1)
+                (if (eq (ld8 (add parameter-types slot)) 3)
+                  (do (emit-parameter slot) (ret 1))))))))
   (st64 1 pending-name)
   0)
 
@@ -635,7 +638,9 @@
   (code-byte 0x0f) (code-byte 0x84)
   (link-branch false-sites))
 
-(word condition-branch (depth false-sites) 1
+; In an inferred initializer, a plain numeric operand is also a value.
+; Return -1 with that operand already emitted, before making any branch.
+(word condition-branch (depth false-sites allow-number) 1
   (local opcode level right-level type)
   (set level (bool-prefix-level depth))
   (if (read-bool-atom level)
@@ -654,6 +659,10 @@
     (do (if (ne level depth) (exit 1))
         (expression depth)
         (set type (ld64 expression-type))
+        (if (band allow-number
+              (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
+                       (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
+          (ret -1))
         (set opcode (false-comparison))
         (expression depth)
         (require-expression-type type)
@@ -666,36 +675,45 @@
   (link-branch false-sites))
 
 ; Each false comparison skips all subsequent operands of the conjunction.
-(word conjunction-branches (depth) 1
-  (local false-sites)
-  (set false-sites (condition-branch depth 0))
+(word conjunction-branches (depth false-sites) 1
   (while (byte-pair 38 38)
     (advance) (advance)
-    (set false-sites (condition-branch depth false-sites)))
+    (set false-sites (condition-branch depth false-sites 0)))
   false-sites)
 
-(word condition-branches (depth) 1
+(word finish-condition (depth first) 1
   (local false-sites true-sites)
   (set true-sites 0)
-  (set false-sites (conjunction-branches depth))
+  (set false-sites (conjunction-branches depth first))
   (while (byte-pair 124 124)
     (advance) (advance)
     (code-byte 0xe9)
     (set true-sites (link-branch true-sites))
     (patch-branch-chain false-sites (ld64 code-length))
-    (set false-sites (conjunction-branches depth)))
+    (set false-sites (conjunction-branches depth (condition-branch depth 0 0))))
   (patch-branch-chain true-sites (ld64 code-length))
   false-sites)
 
-(word read-bool-expression (depth) 0
-  (local false-sites end-offset)
-  (set false-sites (condition-branches depth))
+(word condition-branches (depth) 1
+  (finish-condition depth (condition-branch depth 0 0)))
+
+(word emit-bool-value (false-sites) 0
+  (local end-offset)
   (emit-literal 1)
   (code-byte 0xe9)
   (set end-offset (reserve-displacement))
   (patch-branch-chain false-sites (ld64 code-length))
   (emit-literal 0)
-  (resolve-branch end-offset))
+  (resolve-branch end-offset)
+  (st64 3 expression-type))
+
+(word read-bool-expression (depth) 0
+  (emit-bool-value (condition-branches depth)))
+
+(word read-inferred-expression (depth) 0
+  (local first)
+  (set first (condition-branch depth 0 1))
+  (if (ne first -1) (emit-bool-value (finish-condition depth first))))
 
 (word result-expression (depth) 0
   (if (eq (ld64 returns-value) 2)
@@ -818,7 +836,9 @@
         (ret)))
   (set slot (find-local))
   (if (ne slot -1)
-    (do (st64 (ld8 (add local-types slot)) expression-type)
+    (do (set type (ld8 (add local-types slot)))
+        (if (eq type 3) (exit 1))
+        (st64 type expression-type)
         (emit-local slot) (ret)))
   (set slot (find-parameter))
   (if (ne slot -1)
@@ -1213,11 +1233,16 @@
     (do (advance) (skip-space) (read-name)
         (if (streq name-buffer (ld64 name-length) kw-i64)
           (set type 0)
-          (do (if (eq (streq name-buffer (ld64 name-length) kw-f64) 0) (exit 1))
-              (set type 2)))))
+          (if (streq name-buffer (ld64 name-length) kw-f64)
+            (set type 2)
+            (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
+                (set type 3))))))
   (token-byte 61)
-  (expression depth)
-  (if (ne type -1) (require-expression-type type))
+  (if (eq type -1)
+    (read-inferred-expression depth)
+    (if (eq type 3)
+      (read-bool-expression depth)
+      (do (expression depth) (require-expression-type type))))
   (end-statement)
   (st8 (ld64 expression-type) (add local-types slot))
   ; Its initializer left one value on the stack. Make this slot visible
@@ -1250,7 +1275,7 @@
   (emit-indexed-store slot))
 
 (word read-assignment (depth) 0
-  (local slot global)
+  (local slot global type)
   (skip-space)
   (if (eq (ld64 lookahead) 91)
     (do (set slot (indexed-global))
@@ -1266,9 +1291,11 @@
         (if (eq slot -1) (exit 1))
         (if (ne (ld64 (global-field global-counts slot)) 0) (exit 1)))
     (if (eq (ld8 (add local-writable slot)) 0) (exit 1)))
+  (set type (if global 0 (ld8 (add local-types slot))))
   (token-byte 61)
-  (expression depth)
-  (require-expression-type (if global 0 (ld8 (add local-types slot))))
+  (if (eq type 3)
+    (read-bool-expression depth)
+    (do (expression depth) (require-expression-type type)))
   ; Command blocks can continue with another whitespace-separated command.
   (if (eq (band (ne depth 0) (band (name-start (ld64 lookahead))
                 (whitespace (ld8 (add source-bytes (sub (ld64 source-position) 3)))))) 0)

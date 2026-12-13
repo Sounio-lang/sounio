@@ -88,7 +88,7 @@ adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and
 and advances the buffer after a partial write. The statement `print_int(x)`
 writes the signed decimal representation of an `i64`, also without a newline.
 A declaration uses `let` for an
-immutable local or `var` for a mutable local, with an optional `: i64` or `: f64`
+immutable local or `var` for a mutable local, with an optional `: i64`, `: f64`, or `: bool`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
@@ -212,7 +212,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, and integer output corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, and boolean local corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
