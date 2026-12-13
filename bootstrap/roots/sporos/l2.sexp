@@ -69,19 +69,38 @@
   (st64 (ld64 following-byte) lookahead)
   (st64 (read-byte) following-byte))
 
-(word line-comment () 1
-  (band (eq (ld64 lookahead) 47) (eq (ld64 following-byte) 47)))
+(word byte-pair (first second) 1
+  (band (eq (ld64 lookahead) first) (eq (ld64 following-byte) second)))
 
-(word starts-space () 1 (bor (whitespace (ld64 lookahead)) (line-comment)))
+(word starts-space () 1
+  (bor (whitespace (ld64 lookahead)) (bor (byte-pair 47 47) (byte-pair 47 42))))
 
 (word skip-line-comment () 0
   ; Leave the newline for advance to record as a statement separator.
   (while (band (ne (ld64 lookahead) -1) (eq (newline (ld64 lookahead)) 0))
     (advance)))
 
+(word skip-block-comment () 0
+  (local depth saw-newline)
+  (set depth 1)
+  (set saw-newline (ld64 line-break))
+  (advance) (advance)
+  (while (ne depth 0)
+    (if (eq (ld64 lookahead) -1) (exit 1))
+    (if (byte-pair 47 42)
+      (do (set depth (add depth 1)) (advance) (advance))
+      (if (byte-pair 42 47)
+        (do (set depth (sub depth 1)) (advance) (advance))
+        (do (set saw-newline (bor saw-newline (newline (ld64 lookahead))))
+            (advance)))))
+  ; Comment contents are whitespace, including any embedded newlines.
+  (st64 saw-newline line-break))
+
 (word skip-space () 0
   (while (starts-space)
-    (if (line-comment) (skip-line-comment) (advance))))
+    (if (byte-pair 47 47)
+      (skip-line-comment)
+      (if (byte-pair 47 42) (skip-block-comment) (advance)))))
 
 (word expect-byte (expected) 0
   (if (ne (ld64 lookahead) expected) (exit 1))
