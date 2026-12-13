@@ -11,6 +11,8 @@
 (text arrow "->")
 (text kw-i64 "i64")
 (text kw-i8 "i8")
+(text kw-as "as")
+(text kw-usize "usize")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -34,6 +36,7 @@
 (data name-buffer i8 64)
 (data name-length i64 1)
 (data pending-name i64 1)
+(data pending-primary i64 1)
 (data local-names i8 16384) ; 256 slots of 64 bytes
 (data local-lengths i64 256)
 (data local-writable i8 256)
@@ -282,24 +285,47 @@
   (st32 value (add code offset))
   (st64 (add offset 4) code-length))
 
-(word emit-global-load (slot) 0
-  (local stride)
-  (set stride (ld64 (global-field global-strides slot)))
+(word emit-exit-one () 0
+  (code-byte 0xb8) (code-dword 60)
+  (code-byte 0xbf) (code-dword 1)
+  (code-byte 0x0f) (code-byte 0x05))
+
+(word emit-checked-index (slot) 0
   ; Pop the index and compare unsigned, so a negative index also fails.
   (code-byte 0x58)
   (code-byte 0x48) (code-byte 0x3d) ; cmp rax, imm32
   (code-dword (ld64 (global-field global-counts slot)))
   (code-byte 0x72) (code-byte 12)   ; jb over exit(1)
-  (code-byte 0xb8) (code-dword 60)
-  (code-byte 0xbf) (code-dword 1)
-  (code-byte 0x0f) (code-byte 0x05)
+  (emit-exit-one)
   (code-byte 0xba) ; mov edx, base address
-  (code-dword (global-address slot))
+  (code-dword (global-address slot)))
+
+(word emit-global-load (slot) 0
+  (local stride)
+  (set stride (ld64 (global-field global-strides slot)))
+  (emit-checked-index slot)
   (code-byte 0x48)
   (if (eq stride 1)
     (do (code-byte 0x0f) (code-byte 0xbe) (code-byte 0x04) (code-byte 0x02)) ; movsx rax, [rdx+rax]
     (do (code-byte 0x8b) (code-byte 0x04) (code-byte 0xc2))) ; mov rax, [rdx+rax*8]
   (code-byte 0x50))
+
+(word emit-indexed-store-address (slot) 0
+  (emit-checked-index slot)
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x14) ; lea rdx, [rdx+rax*stride]
+  (code-byte (if (eq (ld64 (global-field global-strides slot)) 1) 0x02 0xc2))
+  (code-byte 0x52))
+
+(word emit-indexed-store (slot) 0
+  (code-byte 0x58) (code-byte 0x5a) ; pop value and address
+  (if (eq (ld64 (global-field global-strides slot)) 1)
+    (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0x80) ; cmp rax, -128
+        (code-byte 0x7c) (code-byte 6) ; jl to exit(1)
+        (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0x7f) ; cmp rax, 127
+        (code-byte 0x7e) (code-byte 12) ; jle over exit(1)
+        (emit-exit-one)
+        (code-byte 0x88) (code-byte 0x02))
+    (do (code-byte 0x48) (code-byte 0x89) (code-byte 0x02))))
 
 (word emit-scalar-load (slot) 0
   (code-byte 0xba) (code-dword (global-address slot)) ; mov edx, address
@@ -530,6 +556,20 @@
   (token-byte 41)
   (emit-call slot arity))
 
+(word read-global-index (depth) 0
+  (if (leu 256 depth) (exit 1))
+  (token-byte 91)
+  (expression (add depth 1))
+  (skip-space)
+  (if (name-start (ld64 lookahead))
+    (do (read-name)
+        (if (eq (streq name-buffer (ld64 name-length) kw-as) 0) (exit 1))
+        (skip-space)
+        (read-name)
+        (if (eq (streq name-buffer (ld64 name-length) kw-usize) 0) (exit 1))))
+  ; A Linux x86-64 usize preserves the bits of the i64 index.
+  (token-byte 93))
+
 (word named-primary (depth) 0
   (local slot)
   (if (if-name) (do (conditional depth) (ret)))
@@ -549,14 +589,12 @@
   (if (eq slot -1) (exit 1))
   (if (eq (ld64 (global-field global-counts slot)) 0)
     (do (emit-scalar-load slot) (ret)))
-  (if (leu 256 depth) (exit 1))
-  (token-byte 91)
-  (expression (add depth 1))
-  (token-byte 93)
+  (read-global-index depth)
   (emit-global-load slot))
 
 (word primary (depth) 0
   (skip-space)
+  (if (ld64 pending-primary) (do (st64 0 pending-primary) (ret)))
   ; read-statements may already have scanned the first name of the tail.
   (if (ld64 pending-name)
     (do (st64 0 pending-name) (named-primary depth) (ret)))
@@ -573,7 +611,7 @@
   (skip-space)
   ; If the statement parser already read the first name, the lookahead
   ; belongs to the token after that operand.
-  (if (bor (ld64 pending-name) (ne (ld64 lookahead) 45))
+  (if (bor (bor (ld64 pending-name) (ld64 pending-primary)) (ne (ld64 lookahead) 45))
     (do (primary depth) (ret)))
   (if (leu 256 depth) (exit 1))
   (advance)
@@ -633,8 +671,29 @@
   (st8 writable (add local-writable slot))
   (st64 (add slot 1) local-count))
 
+(word indexed-global () 1
+  (local slot)
+  (if (bor (ne (find-local) -1) (ne (find-parameter) -1)) (exit 1))
+  (set slot (find-global))
+  (if (eq slot -1) (exit 1))
+  (if (eq (ld64 (global-field global-counts slot)) 0) (exit 1))
+  slot)
+
+(word read-indexed-store (slot depth) 0
+  (token-byte 61)
+  (emit-indexed-store-address slot)
+  (expression depth)
+  (end-statement)
+  (emit-indexed-store slot))
+
 (word read-assignment (depth) 0
   (local slot global)
+  (skip-space)
+  (if (eq (ld64 lookahead) 91)
+    (do (set slot (indexed-global))
+        (read-global-index depth)
+        (read-indexed-store slot depth)
+        (ret)))
   (set slot (find-local))
   (set global (eq slot -1))
   (if global
@@ -735,7 +794,7 @@
   (block-terminator))
 
 (word read-statements () 1
-  (local writable has-return)
+  (local writable has-return slot)
   (set has-return 0)
   (skip-space)
   (while (name-start (ld64 lookahead))
@@ -750,7 +809,16 @@
               (do (skip-space)
                   (if (eq (ld64 lookahead) 61)
                     (read-assignment 0)
-                    (do (st64 1 pending-name) (ret has-return))))))))
+                    (if (eq (ld64 lookahead) 91)
+                      (do (set slot (indexed-global))
+                          (read-global-index 0)
+                          (skip-space)
+                          (if (eq (ld64 lookahead) 61)
+                            (read-indexed-store slot 0)
+                            (do (emit-global-load slot)
+                                (st64 1 pending-primary)
+                                (ret has-return))))
+                      (do (st64 1 pending-name) (ret has-return)))))))))
     (skip-space))
   has-return)
 
@@ -797,11 +865,13 @@
   (local has-return)
   (st64 0 local-count)
   (st64 0 pending-name)
+  (st64 0 pending-primary)
   (st64 0 return-sites)
   (set has-return (read-statements))
   ; A return in a loop may be skipped. Only a return directly in the
   ; function body guarantees that reaching the closing brace is impossible.
-  (if (bor (ld64 pending-name) (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
+  (if (bor (bor (ld64 pending-name) (ld64 pending-primary))
+        (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
     (expression 0))
   (token-byte 125)
   (patch-branch-chain (ld64 return-sites) (ld64 code-length)))

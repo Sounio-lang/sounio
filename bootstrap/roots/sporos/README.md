@@ -56,10 +56,12 @@ checked addition and subtraction of literals.
 
 The compiler supports up to 1024 globals and 1 GiB of storage. The ELF
 maps a separate writable, zero-filled segment with zero file bytes and
-fills nonzero initializers at entry. An indexed read `NAME[expression]`
-returns an `i64` and exits with status 1 on an index outside the array.
-Byte elements are sign-extended. The current array operations cover
-declarations and reads.
+fills nonzero initializers at entry. Global arrays support indexed reads
+and assignments. An index can end with `as usize`, as in
+`NAME[(base + i) as usize]`. The native code checks bounds before reading
+an element or evaluating the right side of an indexed assignment. Byte
+reads sign-extend to `i64`; byte assignments require a value from -128
+through 127. A failed check exits with status 1.
 
 A helper takes zero to six comma-separated
 `name: i64` parameters. A function body may contain declarations, assignments
@@ -102,7 +104,8 @@ expression = product (("+" | "-") product)*
 product    = unary (("*" | "/" | "%") unary)*
 unary      = "-" unary | primary
 primary     = decimal | binary | octal | hexadecimal | identifier | call
-              | identifier "[" expression "]" | "(" expression ")" | conditional
+              | identifier index | "(" expression ")" | conditional
+index       = "[" expression ["as" "usize"] "]"
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | conditional)
 condition   = test ("&&" test)*
@@ -157,7 +160,7 @@ mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
-corpora, and the zero-filled global array corpus.
+corpora, as well as the global array and initializer corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

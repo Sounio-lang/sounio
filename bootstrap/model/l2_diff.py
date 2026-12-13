@@ -39,6 +39,7 @@ LINE_COMMENT_CORPUS_SHA256 = "10936b3d3194490a0be1b6a4d4dc7712ba9799605ec42e6e93
 BLOCK_COMMENT_CORPUS_SHA256 = "f82381b84e93de3cf0a47be8956beddb904eaea01565415e4dde51b4a0be901b"
 CONDITION_AND_CORPUS_SHA256 = "dc9b47baa7d60381e659919f98896efb675934c357ffe4502edd09572a610540"
 GLOBAL_ARRAY_CORPUS_SHA256 = "99c5ab1673a3f4ba4a2dbb06b2a8887255eafd5571d63cb639a15bf3427af46d"
+GLOBAL_INITIALIZER_CORPUS_SHA256 = "c05d7cca73deb772f18aa217bb7551293136f25de15d74f2ab5b7b57e0cba539"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -99,6 +100,7 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         overflow_message("/"), overflow_message("%"),
     )}
     return_sites = []
+    exit_failure = bytes.fromhex("b8 3c 00 00 00 bf 01 00 00 00 0f 05")
 
     def jump_to_division_trap(message):
         code.extend(b"\x0f\x84")
@@ -172,13 +174,24 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind == "global-scalar-store":
                     address, = args
                     code.extend(b"\x58\xba" + struct.pack("<I", address) + b"\x48\x89\x02")
-                elif kind == "global-load":
+                elif kind in ("global-load", "global-store-address"):
                     address, count, stride = args
                     code.extend(b"\x58\x48\x3d" + struct.pack("<I", count))
-                    code.extend(bytes.fromhex("72 0c b8 3c 00 00 00 bf 01 00 00 00 0f 05"))
+                    code.extend(b"\x72\x0c" + exit_failure)
                     code.extend(b"\xba" + struct.pack("<I", address))
-                    instruction = "48 0f be 04 02" if stride == 1 else "48 8b 04 c2"
-                    code.extend(bytes.fromhex(instruction + " 50"))
+                    if kind == "global-load":
+                        instruction = "48 0f be 04 02" if stride == 1 else "48 8b 04 c2"
+                        code.extend(bytes.fromhex(instruction + " 50"))
+                    else:
+                        code.extend(bytes.fromhex("48 8d 14 02 52" if stride == 1 else "48 8d 14 c2 52"))
+                elif kind == "global-store":
+                    stride, = args
+                    code.extend(b"\x58\x5a")
+                    if stride == 1:
+                        code.extend(bytes.fromhex("48 83 f8 80 7c 06 48 83 f8 7f 7e 0c"))
+                        code.extend(exit_failure + b"\x88\x02")
+                    else:
+                        code.extend(bytes.fromhex("48 89 02"))
                 elif kind == "loop-if":
                     condition, relation, body, *otherwise = args
                     false_offsets = false_branches(relation, condition)
@@ -1585,7 +1598,68 @@ def check_global_initializers(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
-    return len(cases), len(refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == GLOBAL_INITIALIZER_CORPUS_SHA256, "the published global initializer corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_indexed_stores(vm, compiler, work):
+    array64 = b"var A: [i64; 2] = [0; 2]; "
+    array8 = b"var A: [i8; 2] = [0; 2]; "
+    ptr64, load64 = ("global-store-address", GLOBALS_BASE, 2, 8), ("global-load", GLOBALS_BASE, 2, 8)
+    ptr8, load8 = ("global-store-address", GLOBALS_BASE, 2, 1), ("global-load", GLOBALS_BASE, 2, 1)
+    store64, store8 = ("global-store", 8), ("global-store", 1)
+    i = ("load", 0)
+    cases = (
+        ("indexed-store-and-tail-subtraction",
+         array64 + b"fn main() -> i64 {A[1]=45; A[1]-3}",
+         (1, ptr64, 45, store64, 1, load64, 3, "-"), 16),
+        ("indexed-store-byte-sign",
+         array8 + b"fn main() -> i64 {A[1]=-128; A[1]+170}",
+         (1, ptr8, -128, store8, 1, load8, 170, "+"), 2),
+        ("indexed-usize-loop-copy",
+         array64 + b"var B: [i64; 2] = [21; 2]; fn main() -> i64 {var i=0;"
+                   b" while i<2 {A[(0+i) as usize]=B[i as usize]; i=i+1;} A[0]+A[1]}",
+         (("global-fill", GLOBALS_BASE + 16, 2, 8, 21), ("main-frame",), 0,
+          ("while", (i, 2), "<", (0, i, "+", ptr64, i, ("global-load", GLOBALS_BASE + 16, 2, 8),
+                                   store64, i, 1, "+", ("store", 0))), 0, load64, 1, load64, "+"), 32),
+        ("indexed-load-then-multiply",
+         b"var A: [i64; 1] = [21; 1]; fn main() -> i64 {A[0 as usize]*2}",
+         (("global-fill", GLOBALS_BASE, 1, 8, 21), 0, ("global-load", GLOBALS_BASE, 1, 8), 2, "*"), 8),
+        ("indexed-store-full-i64",
+         array64 + b"fn main() -> i64 {A[1]=4294967338; if A[1]==4294967338 {42} else {0}}",
+         (1, ptr64, 4294967338, store64, 1, load64, 4294967338, ("if", "==", (42,), (0,))), 16),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, storage in cases:
+        expected = expected_expression_elf(postfix, globals_size=storage)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    checks = (
+        ("indexed-write-checks-before-rhs", array64 + b"fn main() -> i64 {A[-1 as usize]=1/0; 42}",
+         (-1, ptr64, 1, 0, "/", store64, 42), 16),
+        ("indexed-write-past-end", array64 + b"fn main() -> i64 {A[2]=42; 42}",
+         (2, ptr64, 42, store64, 42), 16),
+        ("indexed-byte-overflow", array8 + b"fn main() -> i64 {A[0]=128; 42}",
+         (0, ptr8, 128, store8, 42), 2),
+        ("indexed-byte-underflow", array8 + b"fn main() -> i64 {A[0]=-129; 42}",
+         (0, ptr8, -129, store8, 42), 2),
+    )
+    for name, source, postfix, storage in checks:
+        expected = expected_expression_elf(postfix, globals_size=storage)
+        check_native_case(vm, compiler, None, work, name, source, expected, 1)
+
+    refused = (
+        ("indexed-write-to-scalar", b"var A: i64=0; fn main() -> i64 {A[0]=42; 42}"),
+        ("indexed-write-to-shadow", array64 + b"fn main() -> i64 {var A=0; A[0]=42; 42}"),
+        ("indexed-write-missing-value", array64 + b"fn main() -> i64 {A[0]=; 42}"),
+        ("indexed-cast-requires-usize", array64 + b"fn main() -> i64 {A[0 as i64]}"),
+        ("indexed-cast-respects-token-boundary", array64 + b"fn main() -> i64 {A[0 asusize]}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    return len(cases), len(refused), len(checks), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -1710,6 +1784,7 @@ def main():
         and_accepted, and_refused, and_digest = check_condition_and(vm, compiler, work)
         array_accepted, array_refused, array_digest = check_global_arrays(vm, compiler, work)
         init_accepted, init_refused, init_digest = check_global_initializers(vm, compiler, work)
+        store_accepted, store_refused, store_checks, store_digest = check_indexed_stores(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1765,6 +1840,8 @@ def main():
               f"global_array_bounds_checks=2 global_array_corpus_sha256={array_digest} "
               f"global_initializer_acceptances={init_accepted} global_initializer_refusals={init_refused} "
               f"global_initializer_boundary_acceptances=1 global_initializer_corpus_sha256={init_digest} "
+              f"indexed_store_acceptances={store_accepted} indexed_store_refusals={store_refused} "
+              f"indexed_store_runtime_checks={store_checks} indexed_store_corpus_sha256={store_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
