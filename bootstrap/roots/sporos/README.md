@@ -96,6 +96,10 @@ A string can be indexed with `s[i]` or `s[i as usize]`. Like
 byte to `i64`. A negative index or an index at or beyond the byte length
 exits with status 1.
 
+`arg_count()` returns the number of arguments excluding the executable.
+`get_arg(i)` returns the zero-based argument as a string, or the empty
+string for an out-of-range index. Argument bytes are preserved verbatim.
+
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and

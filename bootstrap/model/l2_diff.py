@@ -74,6 +74,7 @@ WRITE_FILE_CORPUS_SHA256 = "b74c01e29949f7011c349fcfcca46c8eae0f82d3e16fed12f511
 FILE_SIZE_CORPUS_SHA256 = "d3e31a18e89d4b863e3745c072bee43ec6064c009534542480ce269947a7606e"
 READ_FILE_CORPUS_SHA256 = "5e4f1bea89fc0b368dc308759943e91da5b28f0ff5f29c88482a73d1059b6c34"
 STRING_INDEX_CORPUS_SHA256 = "ad363432a7a2f698034c580e576ae4175c3e2e1eda440604da16a8420b7d95ef"
+ARGV_CORPUS_SHA256 = "28ca47ee71a91f60f8b53e88d9b1e33f12073243f96f17c2f6c90018a063d78c"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -194,8 +195,26 @@ def expected_read_file_code(capacity=None):
     return template
 
 
+def expected_argv_start(entry, start, address):
+    # GNU as encoding. Resolve the metadata address and jump back to main.
+    code = bytearray.fromhex(
+        "bb 10 32 54 76 4c 8b 24 24 4d 85 e4 0f 84 ab 00 00 00 49 ff cc 0f 84 a2 "
+        "00 00 00 4c 89 23 4c 8d 6c 24 10 4e 8d 34 e5 00 00 00 00 45 31 ff fc 4b "
+        "8b 7c fd 00 48 83 c9 ff 31 c0 f2 ae 48 f7 d1 4d 8d 74 0e 03 49 ff c7 4d "
+        "39 e7 0f 82 df ff ff ff 31 ff 4c 89 f6 ba 03 00 00 00 41 ba 22 00 00 00 "
+        "49 c7 c0 ff ff ff ff 45 31 c9 b8 09 00 00 00 0f 05 48 85 c0 0f 88 48 00 "
+        "00 00 48 89 43 08 4e 8d 34 e0 45 31 ff 4b 8b 74 fd 00 4e 89 34 f8 49 8d "
+        "7e 04 31 c9 8a 14 0e 84 d2 0f 84 0b 00 00 00 88 14 0f 48 ff c1 e9 ea ff "
+        "ff ff 41 89 0e 4c 8d 34 0f 49 ff c7 4d 39 e7 0f 82 c8 ff ff ff e9 00 00 "
+        "00 00 bf 2a 00 00 00 b8 3c 00 00 00 0f 05 "
+    )
+    struct.pack_into("<I", code, 1, address)
+    struct.pack_into("<i", code, 0xbe, entry - (start + 0xc2))
+    return code
+
+
 def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_handler=False,
-                            globals_size=0, globals_base=GLOBALS_BASE):
+                            globals_size=0, globals_base=GLOBALS_BASE, argv=False):
     # Encode hand-written postfix fixtures independently of the L2 parser.
     binary_ops = {"+": "48 01 c8", "-": "48 29 c8", "*": "48 0f af c1"}
     bitwise_ops = {"&": "48 21 c8", "^": "48 31 c8", "|": "48 09 c8"}
@@ -206,6 +225,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 + bytes.fromhex("0f 05 b8 3c 00 00 00 bf 01 00 00 00 0f 05")
                 + message)
 
+    argv_offset = (globals_size + 7) & ~7
+    argv_address = globals_base + argv_offset
     offsets = {}
     code = bytearray()
     if unary_handler:
@@ -407,6 +428,16 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.extend(expected_file_size_code(*args))
                 elif kind == "read-file":
                     code.extend(expected_read_file_code(*args))
+                elif kind in ("arg-count", "get-arg"):
+                    assert argv
+                    code.extend(b"\xba" + struct.pack("<I", argv_address))
+                    if kind == "arg-count":
+                        code.extend(bytes.fromhex("ff 32"))
+                    else:
+                        code.extend(bytes.fromhex(
+                            "59 48 3b 0a 0f 83 0d 00 00 00 48 8b 42 08 48 8b 04 c8 e9 10 00 00 00 "
+                            "48 8d 05 05 00 00 00 e9 04 00 00 00 00 00 00 00 50"
+                        ))
                 elif kind == "global-scalar":
                     address, = args
                     code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
@@ -544,6 +575,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
     emit(postfix)
     patch_returns()
     code.extend(bytes.fromhex("5f b8 3c 00 00 00 0f 05"))
+    if argv:
+        start = len(code)
+        code.extend(expected_argv_start(entry, start, argv_address))
+        entry = start
+        globals_size = argv_offset + 16
     for message, sites in division_jumps.items():
         if sites:
             for offset in sites:
@@ -3565,6 +3601,70 @@ def check_read_file(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_argv(vm, compiler, work):
+    count = ("arg-count",)
+    get = ("get-arg",)
+    output = ("print-string",)
+    length = ("string-length",)
+    load = ("load", 0)
+    pick = ("if", "==", (42,), (0,))
+    large = b"x" * 65537
+    cases = (
+        ("argv-count-no-arguments", b"fn main() -> i64 {if arg_count()==0 {42} else {0}}",
+         (), (count, 0, pick), (), False, 0, b""),
+        ("argv-count-excludes-name", b"fn main() -> i64 {if arg_count()==3 {42} else {0}}",
+         (b"abc", b"", b"d"), (count, 3, pick), (), False, 0, b""),
+        ("argv-copy-and-retain",
+         b'fn main() -> i64 {let first=get_arg(0); print(get_arg(1)); print(first); 42}',
+         (b"a b\xff", b"\xc3\xa7"),
+         (0, get, 1, get, output, load, output, 42), (), True, 0, b"\xc3\xa7a b\xff"),
+        ("argv-empty-argument", b'fn main() -> i64 {str_len(get_arg(1))+42}',
+         (b"not empty", b""), (1, get, length, 42, "+"), (), False, 0, b""),
+        ("argv-negative", b'fn main() -> i64 {str_len(get_arg(0-1))+42}',
+         (b"abc",), (0, 1, "-", get, length, 42, "+"), (), False, 0, b""),
+        ("argv-past-end", b'fn main() -> i64 {str_len(get_arg(arg_count()))+42}',
+         (b"abc",), (count, get, length, 42, "+"), (), False, 0, b""),
+        ("argv-no-arguments-lookup", b'fn main() -> i64 {str_len(get_arg(0))+42}',
+         (), (0, get, length, 42, "+"), (), False, 0, b""),
+        ("argv-helper-with-existing-globals",
+         b'var B:[i8;1]=[42;1]; fn f(i:i64) -> i64 {str_len(get_arg(i))} '
+         b'fn main() -> i64 {if f(0)==65537 {B[0]} else {0}}',
+         (large,), (("global-fill", GLOBALS_BASE, 1, 1, 42), 0, ("call", "f", 1), 65537,
+                    ("if", "==", (0, ("global-load", GLOBALS_BASE, 1, 1)), (0,))),
+         (("f", (("parameter", 1, 0), get, length)),), False, 1, b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, arguments, postfix, functions, frame, storage, stdout in cases:
+        first = run(vm, source, compiler, MEMORY)
+        require(first[0] == 0, f"{name}: L2 refused a valid argv program")
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame,
+                                           globals_size=storage, argv=True)
+        second = run(vm, source, compiler, MEMORY)
+        require(first == second == (0, expected), f"{name}: ELF differs from the expected bytes")
+        program = work / f"{name}.elf"
+        program.write_bytes(first[1])
+        program.chmod(0o700)
+        process = subprocess.run([program, *arguments], capture_output=True,
+                                 env={"SPOROS_ARGV_SENTINEL": "not an argument"}, timeout=10)
+        require((process.returncode, process.stdout, process.stderr) == (42, stdout, b""),
+                f"{name}: unexpected native result")
+        digest.update(first[1])
+
+    refused = (
+        ("argv-count-extra-argument", b"fn main() -> i64 {arg_count(0)}"),
+        ("argv-get-missing-argument", b"fn main() -> i64 {str_len(get_arg())}"),
+        ("argv-get-extra-argument", b"fn main() -> i64 {str_len(get_arg(0, 1))}"),
+        ("argv-get-noninteger-index", b"fn main() -> i64 {str_len(get_arg(true))}"),
+        ("argv-get-numeric-result", b"fn main() -> i64 {get_arg(0)}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == ARGV_CORPUS_SHA256, "the published argv corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3728,6 +3828,7 @@ def main():
         size_accepted, size_refused, size_digest = check_file_size(vm, compiler, work)
         read_accepted, read_refused, read_digest = check_read_file(vm, compiler, work)
         index_accepted, index_refused, index_digest = check_string_indexes(vm, compiler, work)
+        argv_accepted, argv_refused, argv_digest = check_argv(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3849,6 +3950,8 @@ def main():
               f"read_file_corpus_sha256={read_digest} "
               f"string_index_acceptances={index_accepted} string_index_refusals={index_refused} "
               f"string_index_corpus_sha256={index_digest} "
+              f"argv_acceptances={argv_accepted} argv_refusals={argv_refused} "
+              f"argv_corpus_sha256={argv_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

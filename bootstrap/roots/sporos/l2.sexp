@@ -15,6 +15,8 @@
 (text builtin-write-file "write_file")
 (text builtin-file-size "file_size")
 (text builtin-read-file "read_file")
+(text builtin-arg-count "arg_count")
+(text builtin-get-arg "get_arg")
 (text kw-i8 "i8")
 (text kw-string "string")
 (text builtin-str-len "str_len")
@@ -105,6 +107,8 @@
 (data declared-effects i64 1)
 (data used-effects i64 1)
 (data main-offset i64 1)
+(data argv-fixups i64 1)
+(data argv-offset i64 1)
 (data needs-neg-overflow i64 1)
 (data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
 (data return-sites i64 1)
@@ -1173,6 +1177,105 @@
   (if load-contents (emit-read-file capacity) (emit-file-size capacity))
   (st64 load-contents expression-type))
 
+(word emit-argv-address () 0
+  (st64 (link-branch (ld64 argv-fixups)) argv-fixups))
+
+(word read-argv-intrinsic (depth indexed) 0
+  (local absent empty-record done)
+  (if (leu 256 depth) (exit 1))
+  (advance)
+  (if indexed
+    (do (expression (add depth 1)) (require-expression-type 0)))
+  (token-byte 41)
+  (st64 indexed expression-type)
+  (code-byte 0xba) (emit-argv-address) ; mov edx, metadata address
+  (if (eq indexed 0)
+    (do (code-byte 0xff) (code-byte 0x32) (ret))) ; push [rdx] (argc)
+  (code-byte 0x59) ; pop rcx (index)
+  (code-byte 0x48) (code-byte 0x3b) (code-byte 0x0a) ; cmp rcx,[rdx]
+  (set absent (emit-near-jcc 0x83 0)) ; unsigned comparison also rejects negative indices
+  (code-byte 0x48) (code-byte 0x8b) (code-byte 0x42) (code-byte 8) ; mov rax,[rdx+8]
+  (code-byte 0x48) (code-byte 0x8b) (code-byte 0x04) (code-byte 0xc8) ; mov rax,[rax+rcx*8]
+  (code-byte 0xe9) (set done (link-branch 0))
+  (patch-branch-chain absent (ld64 code-length))
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x05) ; lea rax,[rip+empty record]
+  (set empty-record (link-branch 0))
+  (code-byte 0xe9) (set done (link-branch done))
+  (patch-branch-chain empty-record (ld64 code-length))
+  (code-dword 0)
+  (patch-branch-chain done (ld64 code-length))
+  (code-byte 0x50))
+
+; Enter with the Linux process stack untouched. Build one mapping containing
+; the argument pointer table followed by length-prefixed copies of its bytes.
+(word emit-argv-start () 0
+  (local enter start-main measure allocation-failed copy-arg copy-byte end-arg)
+  (set start-main (ld64 main-offset))
+  (st64 (ld64 code-length) main-offset)
+  (code-byte 0xbb) (emit-argv-address) ; mov ebx, metadata address
+  (code-byte 0x4c) (code-byte 0x8b) (code-byte 0x24) (code-byte 0x24) ; mov r12,[rsp]
+  (code-byte 0x4d) (code-byte 0x85) (code-byte 0xe4) ; test r12,r12
+  (set enter (emit-near-jcc 0x84 0))
+  (code-byte 0x49) (code-byte 0xff) (code-byte 0xcc) ; dec r12 (exclude executable name)
+  (set enter (emit-near-jcc 0x84 enter))
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0x23) ; mov [rbx],r12
+  (code-byte 0x4c) (code-byte 0x8d) (code-byte 0x6c) (code-byte 0x24) (code-byte 16) ; argv+1
+  (code-byte 0x4e) (code-byte 0x8d) (code-byte 0x34) (code-byte 0xe5) (code-dword 0) ; r14 = 8 * argc
+  (code-byte 0x45) (code-byte 0x31) (code-byte 0xff) ; xor r15d,r15d
+  (code-byte 0xfc) ; cld
+
+  ; Measure the full table and all argument records before mapping.
+  (set measure (ld64 code-length))
+  (code-byte 0x4b) (code-byte 0x8b) (code-byte 0x7c) (code-byte 0xfd) (code-byte 0)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xc9) (code-byte 0xff) ; or rcx,-1
+  (code-byte 0x31) (code-byte 0xc0) ; xor eax,eax
+  (code-byte 0xf2) (code-byte 0xae) ; repne scasb
+  (code-byte 0x48) (code-byte 0xf7) (code-byte 0xd1) ; not rcx (length plus NUL)
+  (code-byte 0x4d) (code-byte 0x8d) (code-byte 0x74) (code-byte 0x0e) (code-byte 3)
+  (code-byte 0x49) (code-byte 0xff) (code-byte 0xc7) ; inc r15
+  (code-byte 0x4d) (code-byte 0x39) (code-byte 0xe7) ; cmp r15,r12
+  (patch-branch-chain (emit-near-jcc 0x82 0) measure)
+
+  (code-byte 0x31) (code-byte 0xff)
+  (code-byte 0x4c) (code-byte 0x89) (code-byte 0xf6) ; mov rsi,r14
+  (code-byte 0xba) (code-dword 3) ; PROT_READ | PROT_WRITE
+  (code-byte 0x41) (code-byte 0xba) (code-dword 0x22) ; MAP_PRIVATE | MAP_ANONYMOUS
+  (code-byte 0x49) (code-byte 0xc7) (code-byte 0xc0) (code-dword -1)
+  (code-byte 0x45) (code-byte 0x31) (code-byte 0xc9)
+  (code-byte 0xb8) (code-dword 9) ; SYS_mmap
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (set allocation-failed (emit-near-jcc 0x88 0))
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0x43) (code-byte 8) ; store table base
+  (code-byte 0x4e) (code-byte 0x8d) (code-byte 0x34) (code-byte 0xe0) ; r14 = first record
+  (code-byte 0x45) (code-byte 0x31) (code-byte 0xff)
+
+  (set copy-arg (ld64 code-length))
+  (code-byte 0x4b) (code-byte 0x8b) (code-byte 0x74) (code-byte 0xfd) (code-byte 0)
+  (code-byte 0x4e) (code-byte 0x89) (code-byte 0x34) (code-byte 0xf8) ; save record pointer
+  (code-byte 0x49) (code-byte 0x8d) (code-byte 0x7e) (code-byte 4) ; reserve length
+  (code-byte 0x31) (code-byte 0xc9)
+  (set copy-byte (ld64 code-length))
+  (code-byte 0x8a) (code-byte 0x14) (code-byte 0x0e) ; mov dl,[rsi+rcx]
+  (code-byte 0x84) (code-byte 0xd2) ; test dl,dl
+  (set end-arg (emit-near-jcc 0x84 0))
+  (code-byte 0x88) (code-byte 0x14) (code-byte 0x0f) ; mov [rdi+rcx],dl
+  (code-byte 0x48) (code-byte 0xff) (code-byte 0xc1) ; inc rcx
+  (code-byte 0xe9) (patch-branch-chain (link-branch 0) copy-byte)
+  (patch-branch-chain end-arg (ld64 code-length))
+  (code-byte 0x41) (code-byte 0x89) (code-byte 0x0e) ; mov [r14],ecx
+  (code-byte 0x4c) (code-byte 0x8d) (code-byte 0x34) (code-byte 0x0f) ; next record
+  (code-byte 0x49) (code-byte 0xff) (code-byte 0xc7)
+  (code-byte 0x4d) (code-byte 0x39) (code-byte 0xe7)
+  (patch-branch-chain (emit-near-jcc 0x82 0) copy-arg)
+
+  (patch-branch-chain enter (ld64 code-length))
+  (code-byte 0xe9) (patch-branch-chain (link-branch 0) start-main)
+  (patch-branch-chain allocation-failed (ld64 code-length))
+  (code-byte 0xbf) (code-dword 42)
+  (code-byte 0xb8) (code-dword 60) ; SYS_exit
+  (code-byte 0x0f) (code-byte 0x05))
+
 (word named-primary (depth) 0
   (local slot type)
   (if (if-name) (do (conditional depth) (ret)))
@@ -1193,7 +1296,11 @@
                     (read-file-intrinsic depth 0)
                     (if (streq name-buffer (ld64 name-length) builtin-read-file)
                       (read-file-intrinsic depth 1)
-                      (read-string-intrinsic depth)))))
+                      (if (streq name-buffer (ld64 name-length) builtin-arg-count)
+                        (read-argv-intrinsic depth 0)
+                        (if (streq name-buffer (ld64 name-length) builtin-get-arg)
+                          (read-argv-intrinsic depth 1)
+                          (read-string-intrinsic depth)))))))
               (ret)))
         (set type (ld8 (add function-results slot)))
         (if (eq type 0) (exit 1))
@@ -2335,17 +2442,21 @@
   (put16 x)
   (put16 (shr x 16)))
 
+(word relocate-address (site address) 0
+  (local immediate)
+  (while site
+    (set immediate (add code (sub site 1)))
+    (set site (ld32 immediate))
+    (st32 address immediate)))
+
 (word relocate-globals (base) 0
-  (local slot site immediate address)
+  (local slot)
   (set slot 0)
   (while (ltu slot (ld64 global-count))
-    (set address (add base (ld64 (global-field global-offsets slot))))
-    (set site (ld64 (global-field global-fixups slot)))
-    (while site
-      (set immediate (add code (sub site 1)))
-      (set site (ld32 immediate))
-      (st32 address immediate))
-    (set slot (add slot 1))))
+    (relocate-address (ld64 (global-field global-fixups slot))
+      (add base (ld64 (global-field global-offsets slot))))
+    (set slot (add slot 1)))
+  (relocate-address (ld64 argv-fixups) (add base (ld64 argv-offset))))
 
 (word emit-header (body-length start) 0
   (local base ehsize phsize entry size segments storage data-base)
@@ -2449,20 +2560,26 @@
               (putb 0xbf) (put32 status)
               (putb 0x0f) (putb 0x05)
               (ret)))))
+  ; End main before the optional entry trampoline so fallthrough and
+  ; explicit returns share the same exit.
+  (code-byte 0x5f)
+  (code-byte 0xb8) (code-dword 60)
+  (code-byte 0x0f) (code-byte 0x05)
+  (if (ld64 argv-fixups)
+    (do (st64 (band (add (ld64 globals-size) 7) (bnot 7)) argv-offset)
+        (st64 (add (ld64 argv-offset) 16) globals-size)
+        (emit-argv-start)))
+  (set length (ld64 code-length))
   (set entry-offset (binary-stubs-size))
   (if (ld64 needs-neg-overflow)
     (set entry-offset (add entry-offset (neg-stub-size))))
-  (emit-header (add entry-offset (layout-division-traps (add length 8)))
+  (emit-header (add entry-offset (layout-division-traps length))
     (add entry-offset (ld64 main-offset)))
   (if (ld64 needs-neg-overflow) (emit-overflow overflow-neg))
   (emit-overflow overflow-add)
   (emit-overflow overflow-sub)
   (emit-overflow overflow-mul)
   (put-bytes code length)
-  ; pop rdi; mov eax, 60 (SYS_exit); syscall.
-  (putb 0x5f)
-  (putb 0xb8) (put32 60)
-  (putb 0x0f) (putb 0x05)
   (if (ld64 (division-trap-head 0)) (emit-zero-divisor division-by-zero))
   (if (ld64 (division-trap-head 1)) (emit-zero-divisor remainder-by-zero))
   (if (ld64 (division-trap-head 2)) (emit-overflow overflow-div))
