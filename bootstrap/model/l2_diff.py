@@ -57,6 +57,7 @@ F64_CORPUS_SHA256 = "f8e1e9dd300632adb3f91845e2e0b8b97573ae73a8dd8ee4cf369a52ab0
 BOOL_PARAMETER_CORPUS_SHA256 = "f17b2c7e7044014abd66c2f9caf0a971e45a67b5ac237c4cf110ec99e1811975"
 PRINT_INT_CORPUS_SHA256 = "dd965918db80b5a8612b2c019aacaa77b60aba14f3aea3c7725366f869c84fec"
 BOOL_LOCAL_CORPUS_SHA256 = "f8fd0f6975853b5cd9a8988b6629eb1d64c6c080b47ccdbd04d8f8b2ed85afe9"
+BOOL_GROUP_CORPUS_SHA256 = "4fdba3c93b32272897d1d8a79672aa6e9e5cd0063f0e2dd93071d9e37a933e7c"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -2541,6 +2542,59 @@ def check_bool_locals(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_bool_groups(vm, compiler, work):
+    truth, false = (((1,), "bool"),), (((0,), "bool"),)
+    division_trap = (((1, 0, "/", 0), "=="),)
+    choice = ("bool-value", ("or", false, truth))
+    inner_trap = ("bool-value", division_trap)
+    skipped = ("bool-value", ("or", truth, (((inner_trap,), "bool"),)))
+    negated = ("bool-value", ("or", false, (((1, 2), "=="),)))
+    comparison = ("bool-value", (((5, 4), ">"),))
+    arg = ("parameter", 1, 0)
+    cases = (
+        ("bool-group-short-circuit",
+         b"fn main() -> i64 {if true && (false || true) && (true || (1 / 0 == 0)) {42} else {0}}",
+         (), (("if", (*truth, ((choice,), "bool"), ((skipped,), "bool")), (42,), (0,)),), False),
+        ("bool-group-negation",
+         b"fn main() -> i64 {if !(false || 1 == 2) {42} else {0}}",
+         (), (("if", (((negated,), "bool-not"),), (42,), (0,)),), False),
+        ("bool-group-equality",
+         b"fn main() -> i64 {if (5 > 4) == (false || true) {42} else {0}}",
+         (), (("if", (((comparison, choice), "=="),), (42,), (0,)),), False),
+        ("bool-group-inferred-local",
+         b"fn main() -> i64 {let flag = (false || true); if flag {42} else {0}}",
+         (), (("bool-value", (((choice,), "bool"),)), ("if", (((("load", 0),), "bool"),), (42,), (0,))), True),
+        ("bool-group-parameter",
+         b"fn f(p: bool) -> i64 {if p {42} else {0}} fn main() -> i64 {f((5 > 4))}",
+         (("f", (("if", (((arg,), "bool"),), (42,), (0,)),)),),
+         (("bool-value", (((comparison,), "bool"),)), ("call", "f", 1)), False),
+        ("numeric-group-operands",
+         b"fn main() -> i64 {if (1 + 2) * (7 - 2) == (15) {42} else {0}}",
+         (), (1, 2, "+", 7, 2, "-", "*", 15, ("if", "==", (42,), (0,))), False),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("bool-group-unclosed", b"fn main() -> i64 {if (true || false {42} else {0}}"),
+        ("bool-group-empty", b"fn main() -> i64 {if () {42} else {0}}"),
+        ("bool-group-missing-rhs", b"fn main() -> i64 {if (true &&) {42} else {0}}"),
+        ("bool-group-numeric-condition", b"fn main() -> i64 {if true && (42) {42} else {0}}"),
+        ("bool-group-numeric-negation", b"fn main() -> i64 {if !(42) {42} else {0}}"),
+        ("bool-group-mixed-equality", b"fn main() -> i64 {if (true) == (1) {42} else {0}}"),
+        ("bool-group-mixed-add", b"fn main() -> i64 {if (true) + (false) == (true) {42} else {0}}"),
+        ("bool-group-arithmetic-negation", b"fn main() -> i64 {if -(true) == false {42} else {0}}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_GROUP_CORPUS_SHA256, "the published grouped boolean corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2680,6 +2734,7 @@ def main():
         bool_param_accepted, bool_param_refused, bool_param_digest = check_bool_parameters(vm, compiler, work)
         print_int_accepted, print_int_refused, print_int_digest = check_print_int(vm, compiler, work)
         bool_local_accepted, bool_local_refused, bool_local_digest = check_bool_locals(vm, compiler, work)
+        group_accepted, group_refused, group_digest = check_bool_groups(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2768,6 +2823,8 @@ def main():
               f"print_int_corpus_sha256={print_int_digest} "
               f"bool_local_acceptances={bool_local_accepted} bool_local_refusals={bool_local_refused} "
               f"bool_local_corpus_sha256={bool_local_digest} "
+              f"bool_group_acceptances={group_accepted} bool_group_refusals={group_refused} "
+              f"bool_group_corpus_sha256={group_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -638,40 +638,57 @@
   (code-byte 0x0f) (code-byte 0x84)
   (link-branch false-sites))
 
+(forward read-inferred-expression (depth) 0)
+
+(word read-group (depth) 0
+  (if (leu 256 depth) (exit 1))
+  (advance) ; (
+  (read-inferred-expression (add depth 1))
+  (token-byte 41))
+
+(word read-bool-operand (depth) 0
+  (skip-space)
+  (if (eq (ld64 lookahead) 40)
+    (do (read-group depth) (require-expression-type 3))
+    (if (eq (read-bool-atom depth) 0) (exit 1))))
+
+(word emit-integer-comparison (opcode false-sites) 1
+  (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
+  (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
+  (code-byte 0x0f) (code-byte opcode)
+  (link-branch false-sites))
+
 ; In an inferred initializer, a plain numeric operand is also a value.
 ; Return -1 with that operand already emitted, before making any branch.
 (word condition-branch (depth false-sites allow-number) 1
   (local opcode level right-level type)
   (set level (bool-prefix-level depth))
-  (if (read-bool-atom level)
-    (do (skip-space)
-        (if (bor (byte-pair 61 61) (byte-pair 33 61))
-          (do (set opcode (false-comparison))
-              (flip-bool-if-negated depth level)
-              (set right-level (bool-prefix-level depth))
-              (if (eq (read-bool-atom right-level) 0) (exit 1))
-              (flip-bool-if-negated depth right-level)
-              (skip-space))
-          (do (code-byte 0x58)
-              (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
-              (code-byte 0x0f) (code-byte (if (band (sub level depth) 1) 0x85 0x84))
-              (ret (link-branch false-sites)))))
-    (do (if (ne level depth) (exit 1))
-        (expression depth)
+  (if (eq (read-bool-atom level) 0)
+    (do (expression level)
         (set type (ld64 expression-type))
-        (if (band allow-number
-              (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
-                       (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
-          (ret -1))
-        (set opcode (false-comparison))
-        (expression depth)
-        (require-expression-type type)
-        (if (eq type 2) (ret (emit-float-condition opcode false-sites)))))
-
-  ; Pop rhs and lhs, compare them, and branch when false.
-  (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
-  (code-byte 0x48) (code-byte 0x39) (code-byte 0xc8)   ; cmp rax, rcx
-  (code-byte 0x0f) (code-byte opcode)
+        (if (ne type 3)
+          (do (if (ne level depth) (exit 1))
+              (if (band allow-number
+                    (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
+                             (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
+                (ret -1))
+              (set opcode (false-comparison))
+              (expression depth)
+              (require-expression-type type)
+              (ret (if (eq type 2) (emit-float-condition opcode false-sites)
+                                   (emit-integer-comparison opcode false-sites)))))))
+  (skip-space)
+  (if (bor (byte-pair 61 61) (byte-pair 33 61))
+    (do (set opcode (false-comparison))
+        (flip-bool-if-negated depth level)
+        (set right-level (bool-prefix-level depth))
+        (read-bool-operand right-level)
+        (flip-bool-if-negated depth right-level)
+        (skip-space)
+        (ret (emit-integer-comparison opcode false-sites))))
+  (code-byte 0x58)
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
+  (code-byte 0x0f) (code-byte (if (band (sub level depth) 1) 0x85 0x84))
   (link-branch false-sites))
 
 ; Each false comparison skips all subsequent operands of the conjunction.
@@ -922,10 +939,7 @@
   (if (ld64 pending-name)
     (do (st64 0 pending-name) (named-primary depth) (ret)))
   (if (eq (ld64 lookahead) 40)
-    (do (if (leu 256 depth) (exit 1))
-        (advance)
-        (expression (add depth 1))
-        (token-byte 41))
+    (read-group depth)
     (if (name-start (ld64 lookahead))
       (do (read-name) (named-primary depth))
       (read-number 0x7fffffffffffffff 0))))
@@ -943,6 +957,7 @@
   (if (decimal-digit (ld64 lookahead))
     (do (st64 0 expression-type) (read-number 0x8000000000000000 1))
     (do (unary (add depth 1))
+        (if (eq (ld64 expression-type) 3) (exit 1))
         (if (eq (ld64 expression-type) 2)
           (do (code-byte 0x48) (code-byte 0x0f) (code-byte 0xba)
               (code-byte 0x3c) (code-byte 0x24) (code-byte 63)) ; btc qword [rsp],63
@@ -981,6 +996,7 @@
   (skip-space)
   (set operator (ld64 lookahead))
   (while (bor (eq operator 42) (bor (eq operator 47) (eq operator 37)))
+    (if (eq type 3) (exit 1))
     (advance)
     (cast-operand depth)
     (require-expression-type type)
@@ -996,6 +1012,7 @@
   (product depth)
   (set type (ld64 expression-type))
   (while (bor (eq (ld64 lookahead) 43) (eq (ld64 lookahead) 45))
+    (if (eq type 3) (exit 1))
     (set operator (ld64 lookahead))
     (advance)
     (product depth)

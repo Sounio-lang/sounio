@@ -138,7 +138,7 @@ conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | con
 condition   = conjunction ("||" conjunction)*
 conjunction = test ("&&" test)*
 test        = expression comparison expression | bool_operand [("==" | "!=") bool_operand]
-bool_operand = "!"* ("true" | "false" | bool_call)
+bool_operand = "!"* ("true" | "false" | bool_call | bool_name | "(" condition ")")
 bool_call   = call
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9] ("_"? [0-9])*
@@ -197,7 +197,8 @@ and boolean helper calls with `&&` and `||`. Both operands of boolean equality
 (`==`) and inequality (`!=`) must be boolean literals or boolean helper calls,
 optionally negated by `!`. Negation binds before comparison, then `&&` and
 `||`. All operands are checked during compilation. At runtime `&&` and `||`
-short-circuit, and operands are evaluated from left to right.
+short-circuit, and operands are evaluated from left to right. Parentheses
+group a boolean or numeric expression. A leading `!` can negate a boolean group.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
@@ -212,7 +213,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, and boolean local corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, and grouped boolean corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
