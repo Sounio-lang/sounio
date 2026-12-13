@@ -71,6 +71,7 @@ F64_CONVERSION_CORPUS_SHA256 = "abc9e72e72ad2886a0f6da313335fff8ef6b64f54057915a
 BOOL_CAST_CORPUS_SHA256 = "42b81d4686a3327d80f0f21999e0c997ef9f0f517d11b5764e7c8296192a2b00"
 STRING_VALUE_CORPUS_SHA256 = "86429ab974a0a09d936fa094b536766385fe8c05cb56358e281228b3d66f0cbe"
 WRITE_FILE_CORPUS_SHA256 = "b74c01e29949f7011c349fcfcca46c8eae0f82d3e16fed12f511d69771bde243"
+FILE_SIZE_CORPUS_SHA256 = "d3e31a18e89d4b863e3745c072bee43ec6064c009534542480ce269947a7606e"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -125,6 +126,27 @@ def expected_write_file_code(capacity):
         "ff ff ff 50"
     )
     struct.pack_into("<I", template, 8, capacity)
+    return template
+
+
+def expected_file_size_code(capacity=None):
+    # GNU as encoding of the bounded path conversion and Linux x86-64 stat.
+    if capacity is None:
+        return bytes.fromhex(
+            "5e 48 81 ec a0 10 00 00 8b 0e 81 f9 ff 0f 00 00 0f 87 5d 00 00 00 48 83 "
+            "c6 04 48 8d bc 24 a0 00 00 00 fc 85 c9 0f 84 0c 00 00 00 ac 84 c0 0f 84 "
+            "3f 00 00 00 aa e2 f4 c6 07 00 48 8d bc 24 a0 00 00 00 48 89 e6 b8 04 00 "
+            "00 00 0f 05 48 85 c0 0f 88 1e 00 00 00 8b 44 24 18 25 00 f0 00 00 3d 00 "
+            "40 00 00 0f 84 0a 00 00 00 48 8b 44 24 30 e9 07 00 00 00 48 c7 c0 ff ff "
+            "ff ff 48 81 c4 a0 10 00 00 50 "
+        )
+    template = bytearray.fromhex(
+        "5e 48 81 ec a0 00 00 00 48 89 f7 b9 10 32 54 76 31 c0 fc f2 ae 0f 85 34 "
+        "00 00 00 48 89 f7 48 89 e6 b8 04 00 00 00 0f 05 48 85 c0 0f 88 1e 00 00 "
+        "00 8b 44 24 18 25 00 f0 00 00 3d 00 40 00 00 0f 84 0a 00 00 00 48 8b 44 "
+        "24 30 e9 07 00 00 00 48 c7 c0 ff ff ff ff 48 81 c4 a0 00 00 00 50 "
+    )
+    struct.pack_into("<I", template, 12, min(capacity, 4096))
     return template
 
 
@@ -337,6 +359,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind == "write-file":
                     capacity, = args
                     code.extend(expected_write_file_code(capacity))
+                elif kind == "file-size":
+                    code.extend(expected_file_size_code(*args))
                 elif kind == "global-scalar":
                     address, = args
                     code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
@@ -3302,6 +3326,77 @@ def check_write_file(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_file_size(vm, compiler, work):
+    size = ("file-size",)
+    match = ("if", "==", (42,), (0,))
+    global_path = b"var P:[i8;2]=[0;2]; "
+    set_global = (0, ("global-store-address", GLOBALS_BASE, 2, 1), 97, ("global-store", 1))
+    cases = (
+        ("file-size-string", b'fn main() -> i64 with IO {if file_size("a")==3 {42} else {0}}',
+         (("string", b"a"), size, 3, match), False, 0),
+        ("file-size-empty-file", b'fn main() -> i64 {if file_size("empty")==0 {42} else {0}}',
+         (("string", b"empty"), size, 0, match), False, 0),
+        ("file-size-sparse",
+         b'fn main() -> i64 {if file_size("sparse")==4294967303 {42} else {0}}',
+         (("string", b"sparse"), size, 4294967303, match), False, 0),
+        ("file-size-missing", b'fn main() -> i64 {if file_size("absent")==-1 {42} else {0}}',
+         (("string", b"absent"), size, -1, match), False, 0),
+        ("file-size-directory", b'fn main() -> i64 {if file_size(".")==-1 {42} else {0}}',
+         (("string", b"."), size, -1, match), False, 0),
+        ("file-size-interior-nul", rb'fn main() -> i64 {if file_size("a\0b")==-1 {42} else {0}}',
+         (("string", b"a\0b"), size, -1, match), False, 0),
+        ("file-size-global-buffer",
+         global_path + b"fn main() -> i64 with IO, Mut {P[0]=97; if file_size(P)==3 {42} else {0}}",
+         (*set_global, ("array-pointer", GLOBALS_BASE), ("file-size", 2), 3, match), False, 2),
+        ("file-size-unterminated-buffer",
+         b"var P:[i8;1]=[97;1]; fn main() -> i64 {if file_size(P)==-1 {42} else {0}}",
+         (("global-fill", GLOBALS_BASE, 1, 1, 97), ("array-pointer", GLOBALS_BASE),
+          ("file-size", 1), -1, match), False, 1),
+        ("file-size-local-buffer",
+         global_path + b"fn main() -> i64 {var P:[i8;2]=[0;2]; P[0]=97; if file_size(P)==3 {42} else {0}}",
+         (("local-array-fill", 8, 2, 1, 0), 0, ("local-array-address", -8, 2, 1),
+          97, ("global-store", 1), ("local-array-pointer", -8), ("file-size", 2), 3, match), True, 2),
+        ("file-size-string-shadows-array",
+         global_path + b'fn main() -> i64 {let P="a"; if file_size(P)==3 {42} else {0}}',
+         (("string", b"a"), ("load", 0), size, 3, match), True, 2),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, frame, globals_size in cases:
+        expected = expected_expression_elf(postfix, local_frame=frame, globals_size=globals_size)
+        first = run(vm, source, compiler, MEMORY)
+        second = run(vm, source, compiler, MEMORY)
+        require(first == second == (0, expected), f"{name}: ELF differs from the expected bytes")
+
+        directory = work / name
+        directory.mkdir()
+        (directory / "a").write_bytes(b"abc")
+        (directory / "empty").touch()
+        if name == "file-size-sparse":
+            with (directory / "sparse").open("wb") as sparse:
+                sparse.truncate(4294967303)
+        program = directory / "program.elf"
+        program.write_bytes(first[1])
+        program.chmod(0o700)
+        process = subprocess.run([program], cwd=directory, capture_output=True, timeout=10)
+        require((process.returncode, process.stdout, process.stderr) == (42, b"", b""),
+                f"{name}: unexpected native result")
+        digest.update(first[1])
+
+    refused = (
+        ("file-size-nonbyte-array", b"var P:[i64;1]=[0;1]; fn main() -> i64 {file_size(P)}"),
+        ("file-size-integer", b"fn main() -> i64 {file_size(1)}"),
+        ("file-size-missing-argument", b"fn main() -> i64 {file_size()}"),
+        ("file-size-extra-argument", b'fn main() -> i64 {file_size("a", 1)}'),
+        ("file-size-io-effect", b'fn main() -> i64 with Mut {file_size("a")}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == FILE_SIZE_CORPUS_SHA256, "the published file_size corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3462,6 +3557,7 @@ def main():
         bool_cast_accepted, bool_cast_refused, bool_cast_digest = check_bool_casts(vm, compiler, work)
         string_value_accepted, string_value_refused, string_value_digest = check_string_values(vm, compiler, work)
         file_accepted, file_refused, file_digest = check_write_file(vm, compiler, work)
+        size_accepted, size_refused, size_digest = check_file_size(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3577,6 +3673,8 @@ def main():
               f"string_value_corpus_sha256={string_value_digest} "
               f"write_file_acceptances={file_accepted} write_file_refusals={file_refused} "
               f"write_file_corpus_sha256={file_digest} "
+              f"file_size_acceptances={size_accepted} file_size_refusals={size_refused} "
+              f"file_size_corpus_sha256={size_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

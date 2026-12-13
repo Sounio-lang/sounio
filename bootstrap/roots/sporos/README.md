@@ -80,6 +80,11 @@ and writes that many bytes. It checks the count and rejects paths with
 embedded zero bytes before opening the file. The result is the number of
 bytes requested on success or a negative errno on failure.
 
+`file_size(path)` requires `IO`. It accepts a string or a named `i8`
+array containing a NUL-terminated Linux path. It returns the signed
+64-bit size in bytes, or `-1` for directories, invalid paths and lookup
+failures. Array scanning is bounded by the buffer and the Linux path limit.
+
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and

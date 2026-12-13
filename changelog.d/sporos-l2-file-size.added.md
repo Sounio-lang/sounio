@@ -1,0 +1,1 @@
+The Sporos L2 bootstrap compiler supports Linux file_size for string paths and NUL-terminated byte arrays. The result is a 64-bit file size in bytes, or -1 for directories, invalid paths and lookup failures.
