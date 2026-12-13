@@ -65,8 +65,14 @@ fills nonzero initializers at entry. Global arrays support indexed reads
 and assignments. An index can end with `as usize`, as in
 `NAME[(base + i) as usize]`. The native code checks bounds before reading
 an element or evaluating the right side of an indexed assignment. Byte
-reads sign-extend to `i64`; byte assignments require a value from -128
+reads sign-extend to `i64`. Byte assignments require a value from -128
 through 127. A failed check exits with status 1.
+
+A local array has the same `[i8; N]` or `[i64; N]` type and repeated
+initializer syntax. Each call owns its local arrays, which live on the stack
+until their scope ends. An indexed assignment requires a `var` binding.
+Scalar locals and arrays share a 1 MiB limit on live stack storage per
+function.
 
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
@@ -224,7 +230,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, and string output corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, and local array corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

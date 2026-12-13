@@ -64,6 +64,7 @@ LARGE_ELF_CORPUS_SHA256 = "2ef58d9f35482182e36ad009208db50453140b70d62970e578503
 FORWARD_GLOBAL_CORPUS_SHA256 = "cfc0e844030ee0471c1f2bcacf74fa4b74e288fad09db32cfed1af49af24e1fa"
 DISCARD_CALL_CORPUS_SHA256 = "fac684f05df37d95a64ecbbcaf59cf772153f66e1d31f8245da68483633df555"
 PRINT_STRING_CORPUS_SHA256 = "a7ff7b2239a0a292d36bf4fb1f87f028a4a364d264b6308df200cf4848650b35"
+LOCAL_ARRAY_CORPUS_SHA256 = "90acb032daeb84e712334ffdadb6153b1d7d949823bc594c54567e0c80d8b2ba"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -296,18 +297,27 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     code.extend(b"\xbf" + struct.pack("<I", address))
                     code.extend(b"\xb9" + struct.pack("<I", count) + b"\xfc")
                     code.extend(bytes.fromhex("f3 aa" if stride == 1 else "f3 48 ab"))
+                elif kind == "local-array-fill":
+                    size, count, stride, value = args
+                    code.extend(b"\x48\x81\xec" + struct.pack("<I", size))
+                    code.extend(b"\x48\xb8" + struct.pack("<q", value))
+                    code.extend(b"\x48\x89\xe7\xb9" + struct.pack("<I", count) + b"\xfc")
+                    code.extend(bytes.fromhex("f3 aa" if stride == 1 else "f3 48 ab"))
                 elif kind == "global-scalar":
                     address, = args
                     code.extend(b"\xba" + struct.pack("<I", address) + b"\xff\x32")
                 elif kind == "global-scalar-store":
                     address, = args
                     code.extend(b"\x58\xba" + struct.pack("<I", address) + b"\x48\x89\x02")
-                elif kind in ("global-load", "global-store-address"):
+                elif kind in ("global-load", "global-store-address", "local-array-load", "local-array-address"):
                     address, count, stride = args
                     code.extend(b"\x58\x48\x3d" + struct.pack("<I", count))
                     code.extend(b"\x72\x0c" + exit_failure)
-                    code.extend(b"\xba" + struct.pack("<I", address))
-                    if kind == "global-load":
+                    if kind.startswith("local"):
+                        code.extend(bytes.fromhex("48 8d 95") + struct.pack("<i", address))
+                    else:
+                        code.extend(b"\xba" + struct.pack("<I", address))
+                    if kind in ("global-load", "local-array-load"):
                         instruction = "48 0f be 04 02" if stride == 1 else "48 8b 04 c2"
                         code.extend(bytes.fromhex(instruction + " 50"))
                     else:
@@ -2913,6 +2923,72 @@ def check_print_string(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_local_arrays(vm, compiler, work):
+    fill = ("local-array-fill", 16, 2, 8, 0)
+    address = ("local-array-address", -16, 2, 8)
+    load = ("local-array-load", -16, 2, 8)
+    store = ("global-store", 8)
+    i = ("load", 0)
+    release_array = ("drop-locals", 2)
+    parameter = ("parameter", 1, 0)
+    cases = (
+        ("local-array-scalar-offsets",
+         b"fn main() -> i64 {let x=10; var a:[i64;2]=[1;2]; let y=7; a[1]=25; x+y+a[1]}",
+         (), (10, ("local-array-fill", 16, 2, 8, 1), 7,
+              1, ("local-array-address", -24, 2, 8), 25, store,
+              i, ("load", 3), "+", 1, ("local-array-load", -24, 2, 8), "+"), True, 42),
+        ("local-byte-array-sign",
+         b"fn main() -> i64 {let a:[i8;3]=[-1;3]; 43+a[2]}",
+         (), (("local-array-fill", 8, 3, 1, -1), 43, 2, ("local-array-load", -8, 3, 1), "+"),
+         True, 42),
+        ("local-byte-array-store",
+         b"fn main() -> i64 {var a:[i8;3]=[0;1]; a[2]=0xfe as i8; 44+a[2]}",
+         (), (("local-array-fill", 8, 3, 1, 0), 2, ("local-array-address", -8, 3, 1),
+              254, ("truncate-byte",), ("global-store", 1), 44, 2,
+              ("local-array-load", -8, 3, 1), "+"), True, 42),
+        ("local-array-loop-cleanup",
+         b"fn main() -> i64 {var i=0; while i<3 {var a:[i64;2]=[0;1]; a[0]=i; i=i+1; "
+         b"if i<3 {continue;} break;} let last=39; last+i}",
+         (), (0, ("while", (i, 3), "<",
+                  (fill, 0, ("local-array-address", -24, 2, 8), i, store, i, 1, "+", ("store", 0),
+                   ("loop-if", (i, 3), "<", (release_array, "continue")),
+                   release_array, "break", release_array)), 39, ("load", 1), i, "+"), True, 42),
+        ("local-array-recursive-frame",
+         b"fn total(n:i64) -> i64 {var a:[i64;2]=[0;2]; a[0]=n; "
+         b"if n>0 {return total(n-1)+a[0]} return a[0]} fn main() -> i64 {total(8)+6}",
+         (("total", (fill, 0, address, parameter, store,
+                     ("loop-if", (parameter, 0), ">", (
+                         parameter, 1, "-", ("call", "total", 1), 0, load, "+", "return")),
+                     0, load, "return")),), (8, ("call", "total", 1), 6, "+"), False, 42),
+        ("local-array-bounds-first",
+         b"fn main() -> i64 {var a:[i64;2]=[0;2]; a[-1]=1/0; 42}",
+         (), (fill, -1, address, 1, 0, "/", store, 42), True, 1),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame, status in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, status))
+
+    refused = (
+        ("local-array-immutable", b"fn main() -> i64 {let a:[i64;1]=[0;1]; a[0]=42; a[0]}"),
+        ("local-array-no-scalar-conversion", b"fn main() -> i64 {var a:[i64;1]=[0;1]; a}"),
+        ("local-array-no-whole-assignment", b"fn main() -> i64 {var a:[i64;1]=[0;1]; a=42; 42}"),
+        ("local-array-no-bool-index", b"fn main() -> i64 {var a:[i64;1]=[0;1]; a[(true)]}"),
+        ("local-array-invalid-initializer", b"fn main() -> i64 {var a:[i64;2]=[1;1]; 42}"),
+        ("local-array-invalid-byte", b"fn main() -> i64 {var a:[i8;1]=[128;1]; 42}"),
+        ("local-array-zero-length", b"fn main() -> i64 {var a:[i64;0]=[0;0]; 42}"),
+        ("local-array-frame-limit", b"fn main() -> i64 {let x=42; var a:[i64;131072]=[0;1]; x}"),
+        ("local-scalar-shadows-array",
+         b"var a:[i64;1]=[42;1]; fn main() -> i64 {let a=0; a[0]}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == LOCAL_ARRAY_CORPUS_SHA256, "the published local array corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3066,6 +3142,7 @@ def main():
         forward_data_accepted, forward_data_refused, forward_data_digest = check_forward_globals(vm, compiler, work)
         discard_accepted, discard_refused, discard_digest = check_discarded_calls(vm, compiler, work)
         string_output_accepted, string_output_refused, string_output_digest = check_print_string(vm, compiler, work)
+        local_array_accepted, local_array_refused, local_array_digest = check_local_arrays(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3167,6 +3244,8 @@ def main():
               f"discard_call_corpus_sha256={discard_digest} "
               f"print_string_acceptances={string_output_accepted} print_string_refusals={string_output_refused} "
               f"print_string_corpus_sha256={string_output_digest} "
+              f"local_array_acceptances={local_array_accepted} local_array_refusals={local_array_refused} "
+              f"local_array_corpus_sha256={local_array_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

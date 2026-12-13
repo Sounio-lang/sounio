@@ -59,6 +59,8 @@
 (data local-lengths i64 256)
 (data local-writable i8 256)
 (data local-types i8 256)
+(data local-frame-ends i64 256)
+(data local-array-shapes i64 256) ; zero for scalar bindings
 (data expression-type i64 1) ; 0 = i64, 2 = f64, 3 = bool, matching parameter type tags
 (data local-count i64 1)
 (data loop-local-base i64 1)
@@ -359,19 +361,44 @@
   (set head (global-field global-fixups slot))
   (st64 (link-branch (ld64 head)) head))
 
+(word local-frame-size (bindings) 1
+  (if bindings (ld64 (add local-frame-ends (shl (sub bindings 1) 3))) 0))
+
+(word local-displacement (slot) 1 (neg (local-frame-size (add slot 1))))
+
+(word local-array-shape (slot) 1 (ld64 (add local-array-shapes (shl slot 3))))
+
+; Shapes record the element count and whether the elements are i64.
+(word array-shape-count (shape) 1 (shr shape 1))
+(word array-shape-stride (shape) 1 (if (band shape 1) 8 1))
+
+; Array operands use the global slot number or the complement of the local slot number.
+(word indexed-count (slot) 1
+  (if (lts slot 0)
+    (array-shape-count (local-array-shape (bnot slot)))
+    (ld64 (global-field global-counts slot))))
+
+(word indexed-stride (slot) 1
+  (if (lts slot 0)
+    (array-shape-stride (local-array-shape (bnot slot)))
+    (ld64 (global-field global-strides slot))))
+
 (word emit-checked-index (slot) 0
   ; Pop the index and compare unsigned, so a negative index also fails.
   (code-byte 0x58)
   (code-byte 0x48) (code-byte 0x3d) ; cmp rax, imm32
-  (code-dword (ld64 (global-field global-counts slot)))
+  (code-dword (indexed-count slot))
   (code-byte 0x72) (code-byte 12)   ; jb over exit(1)
   (emit-exit-one)
-  (code-byte 0xba) ; mov edx, base address
-  (emit-global-address slot))
+  (if (lts slot 0)
+    (do (code-byte 0x48) (code-byte 0x8d) (code-byte 0x95) ; lea rdx,[rbp+disp32]
+        (code-dword (local-displacement (bnot slot))))
+    (do (code-byte 0xba) ; mov edx, base address
+        (emit-global-address slot))))
 
-(word emit-global-load (slot) 0
+(word emit-indexed-load (slot) 0
   (local stride)
-  (set stride (ld64 (global-field global-strides slot)))
+  (set stride (indexed-stride slot))
   (emit-checked-index slot)
   (code-byte 0x48)
   (if (eq stride 1)
@@ -382,12 +409,12 @@
 (word emit-indexed-store-address (slot) 0
   (emit-checked-index slot)
   (code-byte 0x48) (code-byte 0x8d) (code-byte 0x14) ; lea rdx, [rdx+rax*stride]
-  (code-byte (if (eq (ld64 (global-field global-strides slot)) 1) 0x02 0xc2))
+  (code-byte (if (eq (indexed-stride slot) 1) 0x02 0xc2))
   (code-byte 0x52))
 
 (word emit-indexed-store (slot) 0
   (code-byte 0x58) (code-byte 0x5a) ; pop value and address
-  (if (eq (ld64 (global-field global-strides slot)) 1)
+  (if (eq (indexed-stride slot) 1)
     (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0x80) ; cmp rax, -128
         (code-byte 0x7c) (code-byte 6) ; jl to exit(1)
         (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0x7f) ; cmp rax, 127
@@ -405,10 +432,8 @@
   (code-byte 0xba) (emit-global-address slot)
   (code-byte 0x48) (code-byte 0x89) (code-byte 0x02)) ; mov [rdx], rax
 
-(word local-displacement (slot) 1 (neg (shl (add slot 1) 3)))
-
 (word emit-local (slot) 0
-  ; push qword [rbp - 8 * (slot + 1)].
+  ; push qword [rbp + disp32].
   (code-byte 0xff) (code-byte 0xb5)
   (code-dword (local-displacement slot)))
 
@@ -813,7 +838,7 @@
   (skip-space)
   (read-name))
 
-(word read-global-index (depth) 0
+(word read-index (depth) 0
   (if (leu 256 depth) (exit 1))
   (token-byte 91)
   (expression (add depth 1))
@@ -866,7 +891,11 @@
         (ret)))
   (set slot (find-local))
   (if (ne slot -1)
-    (do (set type (ld8 (add local-types slot)))
+    (do (if (local-array-shape slot)
+          (do (read-index depth)
+              (emit-indexed-load (bnot slot))
+              (ret)))
+        (set type (ld8 (add local-types slot)))
         (if (eq type 3) (exit 1))
         (st64 type expression-type)
         (emit-local slot) (ret)))
@@ -881,8 +910,8 @@
   (if (eq slot -1) (exit 1))
   (if (eq (ld64 (global-field global-counts slot)) 0)
     (do (emit-scalar-load slot) (ret)))
-  (read-global-index depth)
-  (emit-global-load slot))
+  (read-index depth)
+  (emit-indexed-load slot))
 
 ; Round the exact rational as one binary64 value. The denominator is at
 ; most 10^18, so doubling a remainder never overflows. A rounding carry
@@ -1319,8 +1348,22 @@
   (end-statement)
   1)
 
+(forward read-array-shape () 1)
+(forward read-array-fill (count stride) 1)
+
+(word emit-local-array-fill (size count stride value) 0
+  (code-byte 0x48) (code-byte 0x81) (code-byte 0xec) ; sub rsp, imm32
+  (code-dword size)
+  (emit-rax-literal value)
+  (code-byte 0x48) (code-byte 0x89) (code-byte 0xe7) ; mov rdi,rsp
+  (code-byte 0xb9) (code-dword count)
+  (code-byte 0xfc) (code-byte 0xf3) ; cld; rep
+  (if (eq stride 1)
+    (code-byte 0xaa) ; stosb
+    (do (code-byte 0x48) (code-byte 0xab)))) ; stosq
+
 (word read-binding (writable depth) 0
-  (local slot length type)
+  (local slot type shape size count stride value frame-end)
   (set slot (ld64 local-count))
   (if (leu 256 slot) (exit 1))
   (if (band (eq slot 0) (eq (ld64 helper-body) 0))
@@ -1328,45 +1371,65 @@
   (skip-space)
   (read-name)
   (if (reserved-name) (exit 1))
-  (set length (ld64 name-length))
-  (copy name-buffer (slot-name slot) length)
-  (st64 length (slot-length-address slot))
+  (copy name-buffer (slot-name slot) (ld64 name-length))
+  (st64 (ld64 name-length) (slot-length-address slot))
   (skip-space)
   (set type -1)
+  (set shape 0)
   (if (eq (ld64 lookahead) 58)
-    (do (advance) (skip-space) (read-name)
-        (if (streq name-buffer (ld64 name-length) kw-i64)
-          (set type 0)
-          (if (streq name-buffer (ld64 name-length) kw-f64)
-            (set type 2)
-            (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
-                (set type 3))))))
+    (do (advance) (skip-space)
+        (if (eq (ld64 lookahead) 91)
+          (set shape (read-array-shape))
+          (do (read-name)
+              (if (streq name-buffer (ld64 name-length) kw-i64)
+                (set type 0)
+                (if (streq name-buffer (ld64 name-length) kw-f64)
+                  (set type 2)
+                  (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
+                      (set type 3))))))))
   (token-byte 61)
-  (if (eq type -1)
-    (read-inferred-expression depth)
-    (if (eq type 3)
-      (read-bool-expression depth)
-      (do (expression depth) (require-expression-type type))))
+  (if shape
+    (do (set count (array-shape-count shape))
+        (set stride (array-shape-stride shape))
+        (set size (band (add (mul count stride) 7) (bnot 7)))
+        (set value (read-array-fill count stride))
+        (set type 0)
+        (skip-space))
+    (do (set size 8)
+        (if (eq type -1)
+          (read-inferred-expression depth)
+          (if (eq type 3)
+            (read-bool-expression depth)
+            (do (expression depth) (require-expression-type type))))
+        (set type (ld64 expression-type))))
   (end-statement)
-  (st8 (ld64 expression-type) (add local-types slot))
-  ; Its initializer left one value on the stack. Make this slot visible
-  ; only now so x in let x = x + 1 resolves to the previous binding.
+  (set frame-end (add (local-frame-size slot) size))
+  (if (ltu 1048576 frame-end) (exit 1))
+  (if shape (emit-local-array-fill size count stride value))
+  (st64 frame-end (add local-frame-ends (shl slot 3)))
+  (st64 shape (add local-array-shapes (shl slot 3)))
+  (st8 type (add local-types slot))
+  ; Publish the binding only after its initializer has been emitted.
   (st8 writable (add local-writable slot))
   (st64 (add slot 1) local-count))
 
 (word emit-local-cleanup (base) 0
-  (local count)
-  (set count (sub (ld64 local-count) base))
-  (if count
+  (local bytes)
+  (set bytes (sub (local-frame-size (ld64 local-count)) (local-frame-size base)))
+  (if bytes
     (do (code-byte 0x48) (code-byte 0x81) (code-byte 0xc4) ; add rsp, imm32
-        (code-dword (shl count 3)))))
+        (code-dword bytes))))
 
-(word indexed-global () 1
+(word find-indexed-binding () 1
   (local slot)
-  (if (bor (ne (find-local) -1) (ne (find-parameter) -1)) (exit 1))
+  (set slot (find-local))
+  (if (ne slot -1)
+    (do (if (eq (local-array-shape slot) 0) (exit 1))
+        (ret (bnot slot))))
+  (if (ne (find-parameter) -1) (exit 1))
   (set slot (find-global))
   (if (eq slot -1) (exit 1))
-  (if (eq (ld64 (global-field global-counts slot)) 0) (exit 1))
+  (if (eq (indexed-count slot) 0) (exit 1))
   slot)
 
 (word assignment-start () 1
@@ -1379,7 +1442,9 @@
     (end-statement)))
 
 (word read-indexed-store (slot depth) 0
-  (use-effects 1)
+  (if (lts slot 0)
+    (if (eq (ld8 (add local-writable (bnot slot))) 0) (exit 1))
+    (use-effects 1))
   (token-byte 61)
   (emit-indexed-store-address slot)
   (expression depth)
@@ -1391,8 +1456,8 @@
   (local slot global type)
   (skip-space)
   (if (eq (ld64 lookahead) 91)
-    (do (set slot (indexed-global))
-        (read-global-index depth)
+    (do (set slot (find-indexed-binding))
+        (read-index depth)
         (read-indexed-store slot depth)
         (ret)))
   (set slot (find-local))
@@ -1403,7 +1468,7 @@
         (set slot (find-global))
         (if (eq slot -1) (exit 1))
         (if (ne (ld64 (global-field global-counts slot)) 0) (exit 1)))
-    (if (eq (ld8 (add local-writable slot)) 0) (exit 1)))
+    (if (bor (eq (ld8 (add local-writable slot)) 0) (ne (local-array-shape slot) 0)) (exit 1)))
   (set type (if global 0 (ld8 (add local-types slot))))
   (token-byte 61)
   (if (eq type 3)
@@ -1518,12 +1583,12 @@
         (ret 0)))
   (skip-space)
   (if (eq (ld64 lookahead) 91)
-    (do (set slot (indexed-global))
-        (read-global-index depth)
+    (do (set slot (find-indexed-binding))
+        (read-index depth)
         (skip-space)
         (if (assignment-start)
           (do (read-indexed-store slot depth) (ret 1)))
-        (emit-global-load slot)
+        (emit-indexed-load slot)
         (st64 1 pending-primary)
         (ret 0)))
   (st64 1 pending-name)
@@ -1583,12 +1648,12 @@
                       (if (assignment-start)
                         (read-assignment 0)
                         (if (eq (ld64 lookahead) 91)
-                          (do (set slot (indexed-global))
-                              (read-global-index 0)
+                          (do (set slot (find-indexed-binding))
+                              (read-index 0)
                               (skip-space)
                               (if (assignment-start)
                                 (read-indexed-store slot 0)
-                                (do (emit-global-load slot)
+                                (do (emit-indexed-load slot)
                                     (st64 1 pending-primary)
                                     (ret has-return))))
                           (do (st64 1 pending-name) (ret has-return)))))))))))
@@ -1709,7 +1774,7 @@
   (code-byte 0xc9) (code-byte 0xc3) ; leave; ret
   (save-effects slot))
 
-(word read-global-integer () 1
+(word read-constant-integer () 1
   (skip-space)
   (if (eq (ld64 lookahead) 45)
     (do (advance)
@@ -1717,14 +1782,14 @@
         (ret (neg (read-literal 0x8000000000000000)))))
   (read-literal 0x7fffffffffffffff))
 
-(word read-global-initializer () 1
+(word read-constant-initializer () 1
   (local value right result operator signs)
-  (set value (read-global-integer))
+  (set value (read-constant-integer))
   (skip-space)
   (set operator (ld64 lookahead))
   (while (bor (eq operator 43) (eq operator 45))
     (advance)
-    (set right (read-global-integer))
+    (set right (read-constant-integer))
     (if (eq operator 43)
       (do (set result (add value right))
           (set signs (bxor right result)))
@@ -1737,7 +1802,7 @@
     (set operator (ld64 lookahead)))
   value)
 
-(word read-global-array-type (slot) 0
+(word read-array-shape () 1
   (local count stride)
   (token-byte 91)
   (skip-space)
@@ -1751,11 +1816,24 @@
   (set count (read-literal 1073741824))
   (if (eq count 0) (exit 1))
   (token-byte 93)
-  (st64 count (global-field global-counts slot))
-  (st64 stride (global-field global-strides slot)))
+  (bor (shl count 1) (eq stride 8)))
+
+(word read-array-fill (count stride) 1
+  (local value repeats)
+  (token-byte 91)
+  (set value (read-constant-initializer))
+  (if (band (eq stride 1) (bor (lts value -128) (lts 127 value))) (exit 1))
+  (token-byte 59)
+  (skip-space)
+  (set repeats (read-literal 1073741824))
+  ; A short zero fill is equivalent to a full zero fill.
+  (if (bor (eq repeats 0) (ltu count repeats)) (exit 1))
+  (if (band (ne value 0) (ne count repeats)) (exit 1))
+  (token-byte 93)
+  value)
 
 (word read-global () 0
-  (local slot stride count offset size value repeat-count)
+  (local slot stride count shape offset size value)
   (set slot (ld64 global-count))
   (if (leu 1024 slot) (exit 1))
   (skip-space)
@@ -1766,26 +1844,18 @@
   (st64 (ld64 name-length) (global-field global-name-lengths slot))
   (token-byte 58)
   (skip-space)
+  (set count 0)
+  (set stride 8)
   (if (eq (ld64 lookahead) 91)
-    (read-global-array-type slot)
+    (do (set shape (read-array-shape))
+        (set count (array-shape-count shape))
+        (set stride (array-shape-stride shape)))
     (do (read-name)
-        (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
-        (st64 0 (global-field global-counts slot))
-        (st64 8 (global-field global-strides slot))))
-  (set stride (ld64 (global-field global-strides slot)))
-  (set count (ld64 (global-field global-counts slot)))
+        (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))))
   (token-byte 61)
-  (if count (token-byte 91))
-  (set value (read-global-initializer))
-  (if (band (eq stride 1) (bor (lts value -128) (lts 127 value))) (exit 1))
-  (if count
-    (do (token-byte 59)
-        (skip-space)
-        (set repeat-count (read-literal 1073741824))
-        ; A short zero fill is indistinguishable from the BSS zero tail.
-        (if (bor (eq repeat-count 0) (ltu count repeat-count)) (exit 1))
-        (if (band (ne value 0) (ne count repeat-count)) (exit 1))
-        (token-byte 93)))
+  (set value (if count (read-array-fill count stride) (read-constant-initializer)))
+  (st64 count (global-field global-counts slot))
+  (st64 stride (global-field global-strides slot))
   (skip-space)
   (end-statement)
   (set offset (ld64 globals-size))
