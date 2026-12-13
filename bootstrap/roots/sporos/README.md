@@ -46,7 +46,7 @@ seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
 L2 accepts zero or more global declarations, then zero or more
-`fn name(...) -> i64 { ... }` helpers, followed by `fn main() -> i64 { ... }`
+`fn name(...)` helpers, followed by `fn main() -> i64 { ... }`
 and EOF. A scalar global has the form `var NAME: i64 = value` and can be
 read or assigned from any function. An array global has the form
 `var NAME: [i8; N] = [value; M]` or uses `i64` elements. Both lengths must
@@ -63,13 +63,18 @@ an element or evaluating the right side of an indexed assignment. Byte
 reads sign-extend to `i64`; byte assignments require a value from -128
 through 127. A failed check exits with status 1.
 
-A helper takes zero to six comma-separated
-`name: i64` parameters. A function body may contain declarations, assignments
-and `while` statements before its result expression. A `return expression`
-ends the current function immediately and can appear directly in the function
-body or within a loop. A direct `return` makes the final result expression
-optional. A `return` inside a loop leaves a possible fallthrough path, which
-still requires a result expression or a direct `return` after the loop.
+A helper takes zero to six comma-separated `name: i64` parameters. A helper
+with `-> i64` supplies a value through a final expression or explicit
+`return expression`. A helper without a return type runs for its effects
+and is called as a statement. It may fall through its body or use bare
+`return`, including inside a loop. A return inside a loop in a value-returning
+function still leaves a possible fallthrough path that requires a value.
+
+An optional `with` clause accepts `Mut` and `Panic`. An explicit clause
+must cover global writes (`Mut`) and the effects reported by each called
+helper. A helper without a clause infers these effects from its body. The
+existing native arithmetic and bounds checks retain their runtime behavior
+independently of this limited effect check.
 A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
@@ -160,7 +165,7 @@ mutable-local, loop, negation, division/remainder, loop-control, return, and
 single-arm loop conditional, loop `else`, loop `else if`, and expression
 `else if` corpora and the hexadecimal, binary, octal, and separated decimal
 literal corpora, as well as the line comment, block comment, and conjunction
-corpora, as well as the global array and initializer corpora.
+corpora, as well as the global array, initializer, and indexed store corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

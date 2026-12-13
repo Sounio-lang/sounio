@@ -40,6 +40,7 @@ BLOCK_COMMENT_CORPUS_SHA256 = "f82381b84e93de3cf0a47be8956beddb904eaea01565415e4
 CONDITION_AND_CORPUS_SHA256 = "dc9b47baa7d60381e659919f98896efb675934c357ffe4502edd09572a610540"
 GLOBAL_ARRAY_CORPUS_SHA256 = "99c5ab1673a3f4ba4a2dbb06b2a8887255eafd5571d63cb639a15bf3427af46d"
 GLOBAL_INITIALIZER_CORPUS_SHA256 = "c05d7cca73deb772f18aa217bb7551293136f25de15d74f2ab5b7b57e0cba539"
+INDEXED_STORE_CORPUS_SHA256 = "5304af6d2242b733c72933ddc394fc754725367b33d31ffc86db40894f79f14b"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -153,13 +154,14 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind == "parameter":
                     arity, index = args
                     code.extend(b"\xff\xb5" + struct.pack("<i", 16 + 8 * (arity - 1 - index)))
-                elif kind == "call":
+                elif kind in ("call", "unit-call"):
                     function, *arity = args
                     code.append(0xe8)
                     code.extend(struct.pack("<i", function_offsets[function] - (len(code) + 4)))
                     if arity and arity[0]:
                         code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
-                    code.append(0x50)
+                    if kind == "call":
+                        code.append(0x50)
                 elif kind == "main-frame":
                     code.extend(bytes.fromhex("48 89 e5"))
                 elif kind == "global-fill":
@@ -257,12 +259,14 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 code.extend(struct.pack("<i", offsets[token] - (len(code) + 4)))
                 code.append(0x50)
 
-    for function, body in functions:
+    for function, body, *returns_value in functions:
         function_offsets[function] = len(code)
         code.extend(bytes.fromhex("55 48 89 e5"))  # save rbp and create the frame
         emit(body)
         patch_returns()
-        code.extend(bytes.fromhex("58 c9 c3"))     # pop rax; leave; ret
+        if not returns_value or returns_value[0]:
+            code.append(0x58)                     # pop rax
+        code.extend(bytes.fromhex("c9 c3"))        # leave; ret
 
     entry = len(code)
     if local_frame:
@@ -1659,7 +1663,59 @@ def check_indexed_stores(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
-    return len(cases), len(refused), len(checks), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == INDEXED_STORE_CORPUS_SHA256, "the published indexed store corpus changed")
+    return len(cases), len(refused), len(checks), corpus_sha256
+
+
+def check_unit_helpers(vm, compiler, work):
+    scalar = ("global-scalar", GLOBALS_BASE)
+    store = ("global-scalar-store", GLOBALS_BASE)
+    parameter = ("parameter", 1, 0)
+    cases = (
+        ("unit-empty", b"fn noop() {} fn main() -> i64 {noop(); 42}",
+         (("unit-call", "noop"), 42), (("noop", (), False),), 0),
+        ("unit-explicit-mutation", b"var N: i64=0; fn set_value(v:i64) with Mut {N=v;} "
+                                   b"fn main() -> i64 {set_value(42); N}",
+         (42, ("unit-call", "set_value", 1), scalar), (("set_value", (parameter, store), False),), 8),
+        ("unit-early-return", b"var N: i64=0; fn set_value(v:i64) with Mut {N=v; return; N=0;} "
+                              b"fn main() -> i64 {set_value(42); N}",
+         (42, ("unit-call", "set_value", 1), scalar),
+         (("set_value", (parameter, store, "return", 0, store), False),), 8),
+        ("unit-call-in-loop", b"var N: i64=0; fn step() with Mut {N=N+7;} "
+                              b"fn main() -> i64 {while N<42 {step();} N}",
+         (("while", (scalar, 42), "<", (("unit-call", "step"),)), scalar),
+         (("step", (scalar, 7, "+", store), False),), 8),
+        ("unit-then-value-call", b"var N: i64=0; fn set_value(v:i64) with Mut {N=v;} "
+                                 b"fn get() -> i64 with Panic, Mut {set_value(42); N} "
+                                 b"fn main() -> i64 {get()}",
+         (("call", "get"),),
+         (("set_value", (parameter, store), False), ("get", (42, ("unit-call", "set_value", 1), scalar))), 8),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, storage in cases:
+        expected = expected_expression_elf(postfix, globals_size=storage, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("unit-as-value", b"fn noop() {} fn main() -> i64 {noop()+42}"),
+        ("unit-initializer-value", b"fn noop() {} fn main() -> i64 {let x=noop(); 42}"),
+        ("unit-wrong-arity", b"fn noop() {} fn main() -> i64 {noop(1); 42}"),
+        ("unit-valued-return", b"fn noop() {return 42;} fn main() -> i64 {42}"),
+        ("unit-valued-tail", b"fn noop() {42} fn main() -> i64 {42}"),
+        ("unit-main", b"fn main() {}"),
+        ("unit-unknown-effect", b"fn noop() with Unknown {} fn main() -> i64 {42}"),
+        ("unit-duplicate-effect", b"fn noop() with Mut, Mut {} fn main() -> i64 {42}"),
+        ("unit-missing-mut-effect", b"var N:i64=0; fn f() with Panic {N=42;} fn main() -> i64 {42}"),
+        ("unit-missing-inferred-mutation", b"var N:i64=0; fn step() {N=42;} "
+                                           b"fn relay() {step();} "
+                                           b"fn f() with Panic {relay();} fn main() -> i64 {42}"),
+        ("unit-missing-callee-panic", b"fn f() with Panic {} fn g() with Mut {f();} fn main() -> i64 {42}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    return len(cases), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -1785,6 +1841,7 @@ def main():
         array_accepted, array_refused, array_digest = check_global_arrays(vm, compiler, work)
         init_accepted, init_refused, init_digest = check_global_initializers(vm, compiler, work)
         store_accepted, store_refused, store_checks, store_digest = check_indexed_stores(vm, compiler, work)
+        unit_accepted, unit_refused, unit_digest = check_unit_helpers(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -1842,6 +1899,8 @@ def main():
               f"global_initializer_boundary_acceptances=1 global_initializer_corpus_sha256={init_digest} "
               f"indexed_store_acceptances={store_accepted} indexed_store_refusals={store_refused} "
               f"indexed_store_runtime_checks={store_checks} indexed_store_corpus_sha256={store_digest} "
+              f"unit_helper_acceptances={unit_accepted} unit_helper_refusals={unit_refused} "
+              f"unit_helper_corpus_sha256={unit_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

@@ -1,0 +1,1 @@
+Bootstrap contributors can now call L2 helpers that return no value and use a bare return to leave them early. Signatures can declare Mut and Panic, and L2 checks that explicit clauses cover global writes and the effects of called helpers.

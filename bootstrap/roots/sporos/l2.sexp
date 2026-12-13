@@ -13,6 +13,9 @@
 (text kw-i8 "i8")
 (text kw-as "as")
 (text kw-usize "usize")
+(text kw-with "with")
+(text effect-mut "Mut")
+(text effect-panic "Panic")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -45,6 +48,8 @@
 (data function-lengths i64 64)
 (data function-offsets i64 64)
 (data function-arities i64 64)
+(data function-results i8 64)
+(data function-effects i8 64)
 (data function-count i64 1)
 (data parameter-names i8 384) ; six slots of 64 bytes
 (data parameter-lengths i64 6)
@@ -58,6 +63,10 @@
 (data global-count i64 1)
 (data globals-size i64 1)
 (data helper-body i64 1)
+(data returns-value i64 1)
+(data explicit-effects i64 1)
+(data declared-effects i64 1)
+(data used-effects i64 1)
 (data main-offset i64 1)
 (data needs-neg-overflow i64 1)
 (data division-trap-heads i64 4) ; zero-divisor for / and %, then overflow for / and %
@@ -356,13 +365,13 @@
   (code-dword (add 16 (shl (sub (sub (ld64 parameter-count) 1) slot) 3))))
 
 (word emit-call (slot arity) 0
-  ; rel32 call; discard the caller-owned arguments, then push the result.
+  ; rel32 call; discard caller-owned arguments and push any i64 result.
   (code-byte 0xe8)
   (code-dword (sub (ld64 (function-offset-address slot)) (add (ld64 code-length) 4)))
   (if (ne arity 0)
     (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4)
         (code-byte (shl arity 3)))) ; add rsp, arity * 8
-  (code-byte 0x50))
+  (if (ld8 (add function-results slot)) (code-byte 0x50)))
 
 (word emit-rax-literal (value) 0
   (local offset)
@@ -541,6 +550,11 @@
         (conditional depth)))
   (resolve-branch end-offset))
 
+(word use-effects (effects) 0
+  (if (band (ld64 explicit-effects) (ne (band effects (bnot (ld64 declared-effects))) 0))
+    (exit 1))
+  (st64 (bor (ld64 used-effects) effects) used-effects))
+
 ; The opening parenthesis has already been consumed. Parse exactly the
 ; declared arity, in lexical order, before emitting the call.
 (word read-call (slot depth) 0
@@ -554,6 +568,7 @@
           (expression (add depth 1))
           (set i (add i 1)))))
   (token-byte 41)
+  (use-effects (ld8 (add function-effects slot)))
   (emit-call slot arity))
 
 (word read-global-index (depth) 0
@@ -578,6 +593,7 @@
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
     (do (set slot (find-function))
         (if (eq slot -1) (exit 1))
+        (if (eq (ld8 (add function-results slot)) 0) (exit 1))
         (advance)
         (read-call slot depth)
         (ret)))
@@ -648,6 +664,19 @@
     (advance)
     (if (band (eq (ld64 line-break) 0) (ne (ld64 lookahead) 125)) (exit 1))))
 
+(word try-unit-call (depth) 1
+  (local slot)
+  (skip-space)
+  (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret 0))
+  (set slot (find-function))
+  (if (eq slot -1) (ret 0))
+  (if (ld8 (add function-results slot)) (ret 0))
+  (advance)
+  (read-call slot depth)
+  (skip-space)
+  (end-statement)
+  1)
+
 (word read-binding (writable) 0
   (local slot length)
   (set slot (ld64 local-count))
@@ -680,6 +709,7 @@
   slot)
 
 (word read-indexed-store (slot depth) 0
+  (use-effects 1)
   (token-byte 61)
   (emit-indexed-store-address slot)
   (expression depth)
@@ -698,6 +728,7 @@
   (set global (eq slot -1))
   (if global
     (do (if (ne (find-parameter) -1) (exit 1))
+        (use-effects 1)
         (set slot (find-global))
         (if (eq slot -1) (exit 1))
         (if (ne (ld64 (global-field global-counts slot)) 0) (exit 1)))
@@ -712,7 +743,7 @@
   (code-dword (sub target (add (ld64 code-length) 4))))
 
 (word read-return (depth) 0
-  (expression depth)
+  (if (ld64 returns-value) (expression depth) (skip-space))
   (end-statement)
   ; Leave the result on the stack and jump to the function's normal exit.
   (code-byte 0xe9)
@@ -775,7 +806,7 @@
                   (do (code-byte 0xe9)
                       (set breaks (link-branch breaks)))
                   (jump-to start)))
-            (read-assignment depth)))))
+            (if (eq (try-unit-call depth) 0) (read-assignment depth))))))
     (skip-space))
   (advance)
   breaks)
@@ -799,26 +830,27 @@
   (skip-space)
   (while (name-start (ld64 lookahead))
     (read-name)
-    (if (while-name)
-      (read-loop 0)
-      (if (return-name)
-        (do (read-return 0) (set has-return 1))
-        (do (set writable (var-name))
-            (if (bor (let-name) writable)
-              (read-binding writable)
-              (do (skip-space)
-                  (if (eq (ld64 lookahead) 61)
-                    (read-assignment 0)
-                    (if (eq (ld64 lookahead) 91)
-                      (do (set slot (indexed-global))
-                          (read-global-index 0)
-                          (skip-space)
-                          (if (eq (ld64 lookahead) 61)
-                            (read-indexed-store slot 0)
-                            (do (emit-global-load slot)
-                                (st64 1 pending-primary)
-                                (ret has-return))))
-                      (do (st64 1 pending-name) (ret has-return)))))))))
+    (if (eq (try-unit-call 0) 0)
+      (if (while-name)
+        (read-loop 0)
+        (if (return-name)
+          (do (read-return 0) (set has-return 1))
+          (do (set writable (var-name))
+              (if (bor (let-name) writable)
+                (read-binding writable)
+                (do (skip-space)
+                    (if (eq (ld64 lookahead) 61)
+                      (read-assignment 0)
+                      (if (eq (ld64 lookahead) 91)
+                        (do (set slot (indexed-global))
+                            (read-global-index 0)
+                            (skip-space)
+                            (if (eq (ld64 lookahead) 61)
+                              (read-indexed-store slot 0)
+                              (do (emit-global-load slot)
+                                  (st64 1 pending-primary)
+                                  (ret has-return))))
+                        (do (st64 1 pending-name) (ret has-return))))))))))
     (skip-space))
   has-return)
 
@@ -843,8 +875,22 @@
   (expect-text kw-i64)
   (st64 (add slot 1) parameter-count))
 
+(word read-effect () 0
+  (local flag)
+  (skip-space)
+  (read-name)
+  (set flag (if (streq name-buffer (ld64 name-length) effect-mut) 1
+              (if (streq name-buffer (ld64 name-length) effect-panic) 2 0)))
+  (if (bor (eq flag 0) (ne (band (ld64 declared-effects) flag) 0)) (exit 1))
+  (st64 (bor (ld64 declared-effects) flag) declared-effects)
+  (skip-space))
+
 (word read-signature () 0
   (st64 0 parameter-count)
+  (st64 0 returns-value)
+  (st64 0 explicit-effects)
+  (st64 0 declared-effects)
+  (st64 0 used-effects)
   (token-byte 40)
   (skip-space)
   (if (ne (ld64 lookahead) 41)
@@ -856,9 +902,19 @@
           (skip-space))))
   (token-byte 41)
   (skip-space)
-  (expect-text arrow)
-  (skip-space)
-  (expect-text kw-i64)
+  (if (eq (ld64 lookahead) 45)
+    (do (expect-text arrow)
+        (skip-space)
+        (read-name)
+        (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
+        (st64 1 returns-value)
+        (skip-space)))
+  (if (name-start (ld64 lookahead))
+    (do (read-name)
+        (if (eq (streq name-buffer (ld64 name-length) kw-with) 0) (exit 1))
+        (st64 1 explicit-effects)
+        (read-effect)
+        (while (eq (ld64 lookahead) 44) (advance) (read-effect))))
   (token-byte 123))
 
 (word read-body () 0
@@ -870,9 +926,11 @@
   (set has-return (read-statements))
   ; A return in a loop may be skipped. Only a return directly in the
   ; function body guarantees that reaching the closing brace is impossible.
-  (if (bor (bor (ld64 pending-name) (ld64 pending-primary))
-        (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
-    (expression 0))
+  (if (ld64 returns-value)
+    (if (bor (bor (ld64 pending-name) (ld64 pending-primary))
+          (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
+      (expression 0))
+    (if (bor (ld64 pending-name) (ld64 pending-primary)) (exit 1)))
   (token-byte 125)
   (patch-branch-chain (ld64 return-sites) (ld64 code-length)))
 
@@ -892,7 +950,10 @@
   (code-byte 0x55)
   (code-byte 0x48) (code-byte 0x89) (code-byte 0xe5)
   (read-body)
-  (code-byte 0x58) (code-byte 0xc9) (code-byte 0xc3) ; pop rax; leave; ret
+  (if (ld64 returns-value) (code-byte 0x58))
+  (code-byte 0xc9) (code-byte 0xc3) ; leave; ret
+  (st8 (ld64 returns-value) (add function-results slot))
+  (st8 (bor (ld64 declared-effects) (ld64 used-effects)) (add function-effects slot))
 
   ; Publish only after the entire body compiles, excluding recursion.
   (st64 (add slot 1) function-count))
@@ -1001,7 +1062,7 @@
     (read-function-name))
   (st64 0 helper-body)
   (read-signature)
-  (if (ne (ld64 parameter-count) 0) (exit 1))
+  (if (bor (ne (ld64 parameter-count) 0) (eq (ld64 returns-value) 0)) (exit 1))
   (st64 (ld64 code-length) main-offset)
   (emit-global-initializers)
   (read-body)
