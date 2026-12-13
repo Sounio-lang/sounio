@@ -53,6 +53,7 @@ BOOL_COMPARISON_CORPUS_SHA256 = "d433b209b6f8f5521a7678492f9a6a3502562fb9bf81939
 STRING_PARAMETER_CORPUS_SHA256 = "e08ff20e3aaf464f4c1db88a8fdf055f2e9b97b518f49841cd40f2a35a732bd3"
 HELPER_CAPACITY_CORPUS_SHA256 = "72c67a1fead4dd77393fdf3e0d9937dced06d42958bfad26aba1b262cc4f68a6"
 PARAMETER_CAPACITY_CORPUS_SHA256 = "1c5ec5d5968db4a750d8653669f00dba57a5b42d4efec9694a601317adcb7b81"
+F64_CORPUS_SHA256 = "f8e1e9dd300632adb3f91845e2e0b8b97573ae73a8dd8ee4cf369a52ab06943c"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -123,8 +124,18 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         division_jumps[message].append(len(code))
         code.extend(bytes(4))
 
+    float_operands = bytes.fromhex("59 58 66 48 0f 6e c0 66 48 0f 6e c9")
+
     def jump_if_false(relation):
-        if relation in ("bool", "bool-not"):
+        if isinstance(relation, tuple):
+            kind, operator = relation
+            assert kind == "f64"
+            setcc = {"==": 0x94, "!=": 0x95, "<": 0x92, "<=": 0x96, ">": 0x97, ">=": 0x93}
+            code.extend(float_operands + bytes.fromhex("66 0f 2e c1 0f"))
+            code.extend((setcc[operator], 0xc0, 0x0f, 0x9a if operator == "!=" else 0x9b, 0xc1))
+            code.extend((0x08 if operator == "!=" else 0x20, 0xc8))
+            code.extend(bytes.fromhex("84 c0 0f 84"))
+        elif relation in ("bool", "bool-not"):
             code.extend(bytes.fromhex("58 48 85 c0 0f"))
             code.append(0x84 if relation == "bool" else 0x85)
         else:
@@ -263,6 +274,16 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.extend(exit_failure + b"\x88\x02")
                     else:
                         code.extend(bytes.fromhex("48 89 02"))
+                elif kind == "f64-literal":
+                    literal, = args
+                    code.extend(b"\x48\xb8" + struct.pack("<d", float(literal)) + b"\x50")
+                elif kind == "f64-op":
+                    operator, = args
+                    opcode = {"+": 0x58, "-": 0x5c, "*": 0x59, "/": 0x5e}[operator]
+                    code.extend(float_operands + bytes((0xf2, 0x0f, opcode, 0xc1)))
+                    code.extend(bytes.fromhex("66 48 0f 7e c0 50"))
+                elif kind == "f64-neg":
+                    code.extend(bytes.fromhex("48 0f ba 3c 24 3f"))
                 elif kind == "bool-flip":
                     code.extend(bytes.fromhex("48 83 34 24 01"))
                 elif kind == "bool-value":
@@ -2278,6 +2299,77 @@ def check_parameter_capacity(vm, compiler, work):
     return corpus_sha256
 
 
+def check_f64(vm, compiler, work):
+    def literal(value):
+        return ("f64-literal", value)
+
+    def op(operator):
+        return ("f64-op", operator)
+
+    def case_if(operands, operator, true=42, false=0):
+        return (("if", ((operands, ("f64", operator)),), (true,), (false,)),)
+
+    x, n = ("load", 0), ("load", 1)
+    save_x, save_n = ("store", 0), ("store", 1)
+    scale = (("scale", (
+        ("parameter", 2, 0), ("parameter", 2, 1),
+        ("while", (n, 0), ">", (x, literal("2.0"), op("*"), save_x, n, 1, "-", save_n)),
+        ("while", (n, 0), "<", (x, literal("2.0"), op("/"), save_x, n, 1, "+", save_n)),
+        x, "return",
+    )),)
+    scale_decl = (b"fn scale(v: f64, n: i64) -> f64 with Mut, Panic, Div { "
+                  b"var r = v; var k = n; while k > 0 {r = r * 2.0  k = k - 1} "
+                  b"while k < 0 {r = r / 2.0  k = k + 1} return r } ")
+    result = (literal("1.25"), 3, ("call", "scale", 2),
+              literal("8.0"), -2, ("call", "scale", 2), op("+"), literal("12.0"))
+    nan = (literal("0.0"), literal("0.0"), op("/"))
+    fixtures = (
+        ("f64-scale",
+         scale_decl + b"fn main() -> i64 {if scale(1.25, 3) + scale(8.0, -2) == 12.0 {42} else {0}}",
+         scale, case_if(result, "==")),
+        ("f64-rounded-decimal", b"fn main() -> i64 {if 0.1 + 0.2 > 0.3 {42} else {0}}",
+         (), case_if((literal("0.1"), literal("0.2"), op("+"), literal("0.3")), ">")),
+        ("f64-large-rounding",
+         b"fn main() -> i64 {if 9007199254740993.0 == 9007199254740992.0 {42} else {0}}",
+         (), case_if((literal("9007199254740993.0"), literal("9007199254740992.0")), "==")),
+        ("f64-small-fraction", b"fn main() -> i64 {if 0.000000000000000001 > 0.0 {42} else {0}}",
+         (), case_if((literal("0.000000000000000001"), literal("0.0")), ">")),
+        ("f64-nan-not-equal", b"fn main() -> i64 {if 0.0 / 0.0 != 0.0 {42} else {0}}",
+         (), case_if((*nan, literal("0.0")), "!=")),
+        ("f64-nan-unordered", b"fn main() -> i64 {if 0.0 / 0.0 <= 0.0 {0} else {42}}",
+         (), case_if((*nan, literal("0.0")), "<=", true=0, false=42)),
+        ("f64-negated-binding",
+         b"fn f(x: f64) -> f64 { let y: f64 = -(x - 1.0); y } "
+         b"fn main() -> i64 {if f(4.0) == -3.0 {42} else {0}}",
+         (("f", (("parameter", 1, 0), literal("1.0"), op("-"), ("f64-neg",), x)),),
+         case_if((literal("4.0"), ("call", "f", 1), literal("-3.0")), "==")),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix in fixtures:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("f64-main-result", b"fn main() -> i64 {1.0}"),
+        ("f64-mixed-add", b"fn main() -> i64 {if 1.0 + 1 == 2.0 {42} else {0}}"),
+        ("f64-mixed-compare", b"fn main() -> i64 {if 1 == 1.0 {42} else {0}}"),
+        ("f64-mismatched-branches", b"fn main() -> i64 {if true {1.0} else {42}}"),
+        ("f64-remainder", b"fn main() -> i64 {if 2.0 % 1.0 == 0.0 {42} else {0}}"),
+        ("f64-bitwise", b"fn main() -> i64 {if 2.0 | 1 == 0 {42} else {0}}"),
+        ("f64-fraction-required", b"fn main() -> i64 {if 42. == 42.0 {42} else {0}}"),
+        ("f64-integer-argument",
+         b"fn f(x: f64) -> f64 {x} fn main() -> i64 {if f(1) == 1.0 {42} else {0}}"),
+        ("f64-invalid-assignment", b"fn main() -> i64 {var x = 0; x = 1.0; 42}"),
+        ("f64-invalid-index", b"var A: [i64; 2] = [0; 2]; fn main() -> i64 {A[1.0]}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == F64_CORPUS_SHA256, "the published f64 corpus changed")
+    return len(fixtures), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2413,6 +2505,7 @@ def main():
         string_accepted, string_refused, string_digest = check_string_parameters(vm, compiler, work)
         capacity_refused, capacity_digest = check_helper_capacity(vm, compiler, work)
         arity_digest = check_parameter_capacity(vm, compiler, work)
+        float_accepted, float_refused, float_digest = check_f64(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2493,6 +2586,8 @@ def main():
               f"helper_capacity={MAX_HELPERS} helper_capacity_refusals={capacity_refused} "
               f"helper_capacity_corpus_sha256={capacity_digest} "
               f"parameter_capacity={MAX_PARAMETERS} parameter_capacity_corpus_sha256={arity_digest} "
+              f"f64_acceptances={float_accepted} f64_refusals={float_refused} "
+              f"f64_corpus_sha256={float_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

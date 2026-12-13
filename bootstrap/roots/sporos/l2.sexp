@@ -10,6 +10,7 @@
 (text kw-main "main")
 (text arrow "->")
 (text kw-i64 "i64")
+(text kw-f64 "f64")
 (text kw-i8 "i8")
 (text kw-string "string")
 (text builtin-str-len "str_len")
@@ -55,6 +56,8 @@
 (data local-names i8 16384) ; 256 slots of 64 bytes
 (data local-lengths i64 256)
 (data local-writable i8 256)
+(data local-types i8 256)
+(data expression-type i64 1) ; 0 = i64, 2 = f64, matching parameter type tags
 (data local-count i64 1)
 (data loop-local-base i64 1)
 (data function-names i8 131072) ; 2048 slots of 64 bytes
@@ -74,7 +77,7 @@
 (data parameter-names i8 2048) ; 32 slots of 64 bytes
 (data parameter-lengths i64 32)
 (data parameter-count i64 1)
-(data parameter-types i8 32) ; zero for i64, one for string
+(data parameter-types i8 32) ; 0 = i64, 1 = string, 2 = f64
 (data global-names i8 65536) ; 1024 slots of 64 bytes
 (data global-name-lengths i64 1024)
 (data global-counts i64 1024) ; zero identifies a scalar
@@ -405,6 +408,9 @@
   (code-byte 0xff) (code-byte 0xb5) ; push qword [rbp + disp32]
   (code-dword (add 16 (shl (sub (sub (ld64 parameter-count) 1) slot) 3))))
 
+(word require-expression-type (type) 0
+  (if (ne (ld64 expression-type) type) (exit 1)))
+
 (word emit-call (slot arity) 0
   (local call stack-bytes)
   (set call (ld64 call-count))
@@ -596,8 +602,34 @@
   (if (band (sub level depth) 1)
     (do (code-byte 0x48) (code-byte 0x83) (code-byte 0x34) (code-byte 0x24) (code-byte 1))))
 
+(word emit-float-operands () 0
+  (code-byte 0x59) (code-byte 0x58) ; pop rcx, then rax
+  (code-byte 0x66) (code-byte 0x48) (code-byte 0x0f) (code-byte 0x6e) (code-byte 0xc0)
+  (code-byte 0x66) (code-byte 0x48) (code-byte 0x0f) (code-byte 0x6e) (code-byte 0xc9))
+
+(word float-setcc (opcode) 1
+  (if (eq opcode 0x85) (ret 0x94))
+  (if (eq opcode 0x84) (ret 0x95))
+  (if (eq opcode 0x8d) (ret 0x92))
+  (if (eq opcode 0x8f) (ret 0x96))
+  (if (eq opcode 0x8e) (ret 0x97))
+  0x93)
+
+(word emit-float-condition (opcode false-sites) 1
+  (local unequal)
+  (set unequal (eq opcode 0x84))
+  (emit-float-operands)
+  (code-byte 0x66) (code-byte 0x0f) (code-byte 0x2e) (code-byte 0xc1) ; ucomisd xmm0,xmm1
+  (code-byte 0x0f) (code-byte (float-setcc opcode)) (code-byte 0xc0)
+  ; For NaN, only != is true. PF reports unordered.
+  (code-byte 0x0f) (code-byte (if unequal 0x9a 0x9b)) (code-byte 0xc1)
+  (code-byte (if unequal 0x08 0x20)) (code-byte 0xc8)
+  (code-byte 0x84) (code-byte 0xc0)
+  (code-byte 0x0f) (code-byte 0x84)
+  (link-branch false-sites))
+
 (word condition-branch (depth false-sites) 1
-  (local opcode level right-level)
+  (local opcode level right-level type)
   (set level (bool-prefix-level depth))
   (if (read-bool-atom level)
     (do (skip-space)
@@ -614,8 +646,11 @@
               (ret (link-branch false-sites)))))
     (do (if (ne level depth) (exit 1))
         (expression depth)
+        (set type (ld64 expression-type))
         (set opcode (false-comparison))
-        (expression depth)))
+        (expression depth)
+        (require-expression-type type)
+        (if (eq type 2) (ret (emit-float-condition opcode false-sites)))))
 
   ; Pop rhs and lhs, compare them, and branch when false.
   (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax
@@ -647,7 +682,10 @@
 
 (word result-expression (depth) 0
   (local false-sites end-offset)
-  (if (ne (ld64 returns-value) 2) (do (expression depth) (ret)))
+  (if (ne (ld64 returns-value) 2)
+    (do (expression depth)
+        (require-expression-type (if (eq (ld64 returns-value) 3) 2 0))
+        (ret)))
   (set false-sites (condition-branches depth))
   (emit-literal 1)
   (code-byte 0xe9)
@@ -659,7 +697,8 @@
 (forward conditional (depth) 0)
 
 (word finish-value-if (depth false-sites) 0
-  (local end-offset)
+  (local end-offset type)
+  (set type (ld64 expression-type))
   (code-byte 0xe9)                                   ; jmp after else
   (set end-offset (reserve-displacement))
   (patch-branch-chain false-sites (ld64 code-length))
@@ -672,6 +711,7 @@
     (do (read-name)
         (if (eq (if-name) 0) (exit 1))
         (conditional depth)))
+  (require-expression-type type)
   (resolve-branch end-offset))
 
 (word conditional (depth) 0
@@ -692,7 +732,7 @@
 ; The opening parenthesis has already been consumed. Parse exactly the
 ; declared arity, in lexical order, before emitting the call.
 (word read-call (slot depth) 0
-  (local arity i types)
+  (local arity i types type)
   (set arity (ld64 (function-arity-address slot)))
   (set types (add function-parameter-types (shl slot 5)))
   (if (ne arity 0)
@@ -700,7 +740,10 @@
         (set i 0)
         (while (ltu i arity)
           (if (ne i 0) (token-byte 44))
-          (if (ld8 (add types i)) (read-string-argument) (expression (add depth 1)))
+          (set type (ld8 (add types i)))
+          (if (eq type 1)
+            (read-string-argument)
+            (do (expression (add depth 1)) (require-expression-type type)))
           (set i (add i 1)))))
   (token-byte 41)
   (emit-call slot arity))
@@ -715,6 +758,7 @@
   (if (leu 256 depth) (exit 1))
   (token-byte 91)
   (expression (add depth 1))
+  (require-expression-type 0)
   (skip-space)
   (if (name-start (ld64 lookahead))
     (do (read-cast-type)
@@ -732,8 +776,10 @@
   (read-string-argument)
   (if (eq length-only 0)
     (do (token-byte 44)
-        (expression (add depth 1))))
+        (expression (add depth 1))
+        (require-expression-type 0)))
   (token-byte 41)
+  (st64 0 expression-type)
   (if length-only
     (do (code-byte 0x58) (code-byte 0x8b) (code-byte 0) (code-byte 0x50)) ; pop rax; mov eax,[rax]; push rax
     (do (code-byte 0x59) (code-byte 0x58) ; pop rcx (index); pop rax (record)
@@ -746,22 +792,28 @@
         (code-byte 0x50))))
 
 (word named-primary (depth) 0
-  (local slot)
+  (local slot type)
   (if (if-name) (do (conditional depth) (ret)))
   (skip-space)
   ; A newline can end a let initializer before the next parenthesized form.
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
     (do (set slot (find-function))
         (if (eq slot -1) (do (read-string-intrinsic depth) (ret)))
-        (if (ne (ld8 (add function-results slot)) 1) (exit 1))
+        (set type (ld8 (add function-results slot)))
+        (if (eq (bor (eq type 1) (eq type 3)) 0) (exit 1))
         (advance)
         (read-call slot depth)
+        (st64 (if (eq type 3) 2 0) expression-type)
         (ret)))
   (set slot (find-local))
-  (if (ne slot -1) (do (emit-local slot) (ret)))
+  (if (ne slot -1)
+    (do (st64 (ld8 (add local-types slot)) expression-type)
+        (emit-local slot) (ret)))
   (set slot (find-parameter))
   (if (ne slot -1)
-    (do (if (ld8 (add parameter-types slot)) (exit 1))
+    (do (set type (ld8 (add parameter-types slot)))
+        (if (eq type 1) (exit 1))
+        (st64 type expression-type)
         (emit-parameter slot)
         (ret)))
   (set slot (find-global))
@@ -771,9 +823,70 @@
   (read-global-index depth)
   (emit-global-load slot))
 
+; Round the exact rational as one binary64 value. The denominator is at
+; most 10^18, so doubling a remainder never overflows. A rounding carry
+; into the exponent is handled by the final integer addition.
+(word decimal-float-bits (whole remainder denominator) 1
+  (local exponent temp shift mantissa fraction midpoint rounded)
+  (if (eq (bor whole remainder) 0) (ret 0))
+  (set exponent 0)
+  (if whole
+    (do (set temp whole)
+        (while (ltu 1 temp)
+          (set temp (shr temp 1))
+          (set exponent (add exponent 1))))
+    (do (while (ltu remainder denominator)
+          (set remainder (shl remainder 1))
+          (set exponent (sub exponent 1)))
+        (set remainder (sub remainder denominator))
+        (set whole 1)))
+  (if (lts 52 exponent)
+    (do (set shift (sub exponent 52))
+        (set mantissa (shr whole shift))
+        (set fraction (sub whole (shl mantissa shift)))
+        (set midpoint (shl 1 (sub shift 1)))
+        (set rounded (bor (ltu midpoint fraction)
+                          (band (eq fraction midpoint)
+                                (bor (ne remainder 0) (band mantissa 1))))))
+    (do (set shift (if (lts exponent 0) 52 (sub 52 exponent)))
+        (set mantissa whole)
+        (while shift
+          (set remainder (shl remainder 1))
+          (set fraction (leu denominator remainder))
+          (if fraction (set remainder (sub remainder denominator)))
+          (set mantissa (bor (shl mantissa 1) fraction))
+          (set shift (sub shift 1)))
+        (set remainder (shl remainder 1))
+        (set rounded (bor (ltu denominator remainder)
+                          (band (eq denominator remainder) (band mantissa 1))))))
+  (add (shl (add exponent 1023) 52) (sub (add mantissa rounded) 4503599627370496)))
+
+(word read-number (limit negative) 0
+  (local radix whole remainder denominator digit bits)
+  (set radix (if (eq (ld64 lookahead) 48) (literal-radix (ld64 following-byte)) 0))
+  (set whole (read-literal limit))
+  (if (ne (ld64 lookahead) 46)
+    (do (emit-literal (if negative (neg whole) whole)) (ret)))
+  (if radix (exit 1))
+  (advance)
+  (if (eq (decimal-digit (ld64 lookahead)) 0) (exit 1))
+  (set remainder 0)
+  (set denominator 1)
+  (while (decimal-digit (ld64 lookahead))
+    (if (eq denominator 1000000000000000000) (exit 1))
+    (set digit (sub (ld64 lookahead) 48))
+    (set remainder (add (mul remainder 10) digit))
+    (set denominator (mul denominator 10))
+    (advance))
+  (if (name-start (ld64 lookahead)) (exit 1))
+  (set bits (decimal-float-bits whole remainder denominator))
+  (st64 2 expression-type)
+  (emit-literal (bor bits (shl negative 63))))
+
 (word primary (depth) 0
   (skip-space)
   (if (ld64 pending-primary) (do (st64 0 pending-primary) (ret)))
+  (st64 0 expression-type)
   ; read-statements may already have scanned the first name of the tail.
   (if (ld64 pending-name)
     (do (st64 0 pending-name) (named-primary depth) (ret)))
@@ -784,7 +897,7 @@
         (token-byte 41))
     (if (name-start (ld64 lookahead))
       (do (read-name) (named-primary depth))
-      (emit-literal (read-literal 0x7fffffffffffffff)))))
+      (read-number 0x7fffffffffffffff 0))))
 
 (word unary (depth) 0
   (skip-space)
@@ -797,14 +910,18 @@
   (skip-space)
   ; A literal operand may have magnitude 2^63 only after unary minus.
   (if (decimal-digit (ld64 lookahead))
-    (emit-literal (neg (read-literal 0x8000000000000000)))
+    (do (st64 0 expression-type) (read-number 0x8000000000000000 1))
     (do (unary (add depth 1))
-        (emit-negation))))
+        (if (eq (ld64 expression-type) 2)
+          (do (code-byte 0x48) (code-byte 0x0f) (code-byte 0xba)
+              (code-byte 0x3c) (code-byte 0x24) (code-byte 63)) ; btc qword [rsp],63
+          (emit-negation)))))
 
 (word cast-operand (depth) 0
   (unary depth)
   (skip-space)
   (while (band (eq (ld64 line-break) 0) (byte-pair 97 115))
+    (require-expression-type 0)
     (read-cast-type)
     (skip-space)
     (if (streq name-buffer (ld64 name-length) kw-i8)
@@ -816,26 +933,43 @@
             (if (ne (ld64 lookahead) 93) (exit 1))
             (ret))))))
 
+(word emit-float-arithmetic (operator) 0
+  (local opcode)
+  (set opcode (if (eq operator 43) 0x58
+                (if (eq operator 45) 0x5c
+                  (if (eq operator 42) 0x59 0x5e))))
+  (emit-float-operands)
+  (code-byte 0xf2) (code-byte 0x0f) (code-byte opcode) (code-byte 0xc1)
+  (code-byte 0x66) (code-byte 0x48) (code-byte 0x0f) (code-byte 0x7e) (code-byte 0xc0)
+  (code-byte 0x50))
+
 (word product (depth) 0
-  (local operator)
+  (local operator type)
   (cast-operand depth)
+  (set type (ld64 expression-type))
   (skip-space)
   (set operator (ld64 lookahead))
   (while (bor (eq operator 42) (bor (eq operator 47) (eq operator 37)))
     (advance)
     (cast-operand depth)
-    (if (eq operator 42) (emit-operator operator) (emit-division operator))
+    (require-expression-type type)
+    (if type
+      (do (if (eq operator 37) (exit 1))
+          (emit-float-arithmetic operator))
+      (if (eq operator 42) (emit-operator operator) (emit-division operator)))
     (skip-space)
     (set operator (ld64 lookahead))))
 
 (word additive (depth) 0
-  (local operator)
+  (local operator type)
   (product depth)
+  (set type (ld64 expression-type))
   (while (bor (eq (ld64 lookahead) 43) (eq (ld64 lookahead) 45))
     (set operator (ld64 lookahead))
     (advance)
     (product depth)
-    (emit-operator operator)))
+    (require-expression-type type)
+    (if type (emit-float-arithmetic operator) (emit-operator operator))))
 
 (word emit-bitwise (opcode) 0
   (code-byte 0x59) (code-byte 0x58) ; pop rcx; pop rax
@@ -857,28 +991,36 @@
   (while (bor (byte-pair 60 60) (byte-pair 62 62))
     (set operator (ld64 lookahead))
     (advance) (advance)
+    (require-expression-type 0)
     (additive depth)
+    (require-expression-type 0)
     (emit-shift operator)))
 
 (word bitwise-and (depth) 0
   (shifts depth)
   (while (band (eq (ld64 lookahead) 38) (ne (ld64 following-byte) 38))
     (advance)
+    (require-expression-type 0)
     (shifts depth)
+    (require-expression-type 0)
     (emit-bitwise 0x21)))
 
 (word bitwise-xor (depth) 0
   (bitwise-and depth)
   (while (eq (ld64 lookahead) 94)
     (advance)
+    (require-expression-type 0)
     (bitwise-and depth)
+    (require-expression-type 0)
     (emit-bitwise 0x31)))
 
 (word expression (depth) 0
   (bitwise-xor depth)
   (while (band (eq (ld64 lookahead) 124) (ne (ld64 following-byte) 124))
     (advance)
+    (require-expression-type 0)
     (bitwise-xor depth)
+    (require-expression-type 0)
     (emit-bitwise 0x09)))
 
 (word end-statement () 0
@@ -994,7 +1136,7 @@
   1)
 
 (word read-binding (writable depth) 0
-  (local slot length)
+  (local slot length type)
   (set slot (ld64 local-count))
   (if (leu 256 slot) (exit 1))
   (if (band (eq slot 0) (eq (ld64 helper-body) 0))
@@ -1006,11 +1148,18 @@
   (copy name-buffer (slot-name slot) length)
   (st64 length (slot-length-address slot))
   (skip-space)
+  (set type -1)
   (if (eq (ld64 lookahead) 58)
-    (do (advance) (skip-space) (expect-text kw-i64)))
+    (do (advance) (skip-space) (read-name)
+        (if (streq name-buffer (ld64 name-length) kw-i64)
+          (set type 0)
+          (do (if (eq (streq name-buffer (ld64 name-length) kw-f64) 0) (exit 1))
+              (set type 2)))))
   (token-byte 61)
   (expression depth)
+  (if (ne type -1) (require-expression-type type))
   (end-statement)
+  (st8 (ld64 expression-type) (add local-types slot))
   ; Its initializer left one value on the stack. Make this slot visible
   ; only now so x in let x = x + 1 resolves to the previous binding.
   (st8 writable (add local-writable slot))
@@ -1036,6 +1185,7 @@
   (token-byte 61)
   (emit-indexed-store-address slot)
   (expression depth)
+  (require-expression-type 0)
   (end-statement)
   (emit-indexed-store slot))
 
@@ -1058,7 +1208,11 @@
     (if (eq (ld8 (add local-writable slot)) 0) (exit 1)))
   (token-byte 61)
   (expression depth)
-  (end-statement)
+  (require-expression-type (if global 0 (ld8 (add local-types slot))))
+  ; Command blocks can continue with another whitespace-separated command.
+  (if (eq (band (ne depth 0) (band (name-start (ld64 lookahead))
+                (whitespace (ld8 (add source-bytes (sub (ld64 source-position) 3)))))) 0)
+    (end-statement))
   (if global (emit-scalar-store slot) (emit-local-store slot)))
 
 (word jump-to (target) 0
@@ -1265,8 +1419,10 @@
   (read-name)
   (if (streq name-buffer (ld64 name-length) kw-i64)
     (st8 0 (add parameter-types slot))
-    (do (if (eq (streq name-buffer (ld64 name-length) kw-string) 0) (exit 1))
-        (st8 1 (add parameter-types slot))))
+    (if (streq name-buffer (ld64 name-length) kw-string)
+      (st8 1 (add parameter-types slot))
+      (do (if (eq (streq name-buffer (ld64 name-length) kw-f64) 0) (exit 1))
+          (st8 2 (add parameter-types slot)))))
   (st64 (add slot 1) parameter-count))
 
 (word read-effect () 0
@@ -1304,8 +1460,10 @@
         (read-name)
         (if (streq name-buffer (ld64 name-length) kw-i64)
           (st64 1 returns-value)
-          (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
-              (st64 2 returns-value)))
+          (if (streq name-buffer (ld64 name-length) kw-bool)
+            (st64 2 returns-value)
+            (do (if (eq (streq name-buffer (ld64 name-length) kw-f64) 0) (exit 1))
+                (st64 3 returns-value))))
         (skip-space)))
   (if (name-start (ld64 lookahead))
     (do (read-name)

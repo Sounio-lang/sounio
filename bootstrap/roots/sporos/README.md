@@ -63,8 +63,8 @@ an element or evaluating the right side of an indexed assignment. Byte
 reads sign-extend to `i64`; byte assignments require a value from -128
 through 127. A failed check exits with status 1.
 
-A helper takes zero to 32 comma-separated parameters of type `i64` or `string`. A helper
-with `-> i64` or `-> bool` supplies a value through a final expression or
+A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, or `string`.
+A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and
 are available in conditions and boolean result expressions. A helper
 without a return type runs for its effects
@@ -85,7 +85,7 @@ The statement `print("...")` writes a string literal to stdout without
 adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
 and advances the buffer after a partial write.
 A declaration uses `let` for an
-immutable local or `var` for a mutable local, with an optional `: i64`
+immutable local or `var` for a mutable local, with an optional `: i64` or `: f64`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
@@ -103,7 +103,8 @@ condition, including when either appears inside a conditional block.
 Declarations, assignments,
 `break`, `continue` and `return` end with a semicolon or line break.
 A statement in a loop and a `return` in a function body can also end
-immediately before the closing brace. The closing brace
+immediately before the closing brace. An assignment in a command block can
+be followed by a whitespace-separated command on the same line. The closing brace
 ends the loop and can be followed by a semicolon. Tokens may be separated
 by ASCII space, tab, CR or LF. A `//` comment between tokens runs to the next
 CR, LF or end of input. Block comments use `/* ... */`, may nest, and must
@@ -171,6 +172,11 @@ status 1 on a shift count outside 0 through 63. The `as i64` cast can
 follow an operand on the same line. It preserves the value of an integer
 operand, including an already sign-extended byte load. The `as i8` cast keeps
 the low byte and sign-extends it back to the stack width.
+Fixed-point decimal `f64` literals have a decimal point followed by one to
+18 digits. Decimal literals are rounded to IEEE 754 binary64 with ties to
+even. `f64` operands support `+`, `-`, `*`, `/`, unary minus, and the same
+six comparisons as integers. Operations and comparisons require operands
+of the same type. With an unordered operand, only `!=` is true.
 Signed division truncates toward zero. A nonzero remainder has the sign
 of the dividend. Division and remainder check for a zero divisor and for
 the pair `i64::MIN` and `-1` before executing the native instruction.
@@ -203,7 +209,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, and parameter capacity corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, and f64 corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
