@@ -62,7 +62,7 @@
 (data local-types i8 256)
 (data local-frame-ends i64 256)
 (data local-array-shapes i64 256) ; zero for scalar bindings
-(data expression-type i64 1) ; 0 = i64, 2 = f64, 3 = bool, matching parameter type tags
+(data expression-type i64 1) ; 0 = i64, 1 = string, 2 = f64, 3 = bool
 (data local-count i64 1)
 (data loop-local-base i64 1)
 (data function-names i8 131072) ; 2048 slots of 64 bytes
@@ -665,19 +665,20 @@
   (code-byte 0x0f) (code-byte opcode)
   (link-branch false-sites))
 
-; In an inferred initializer, a plain numeric operand is also a value.
+; In an inferred initializer, a plain non-boolean operand is also a value.
 ; Return -1 with that operand already emitted, before making any branch.
-(word condition-branch (depth false-sites allow-number) 1
+(word condition-branch (depth false-sites allow-value) 1
   (local opcode level right-level type)
   (set level (bool-prefix-level depth))
   (expression level)
   (set type (ld64 expression-type))
   (if (ne type 3)
     (do (if (ne level depth) (exit 1))
-        (if (band allow-number
+        (if (band allow-value
               (eq (bor (bor (byte-pair 61 61) (byte-pair 33 61))
                        (bor (eq (ld64 lookahead) 60) (eq (ld64 lookahead) 62))) 0))
           (ret -1))
+        (if (eq type 1) (exit 1))
         (set opcode (false-comparison))
         (expression depth)
         (require-expression-type type)
@@ -778,7 +779,7 @@
     (exit 1))
   (st64 (bor (ld64 used-effects) effects) used-effects))
 
-(forward read-string-argument () 0)
+(forward emit-string-literal () 0)
 
 ; The opening parenthesis has already been consumed. Parse exactly the
 ; declared arity, in lexical order, before emitting the call.
@@ -792,11 +793,9 @@
         (while (ltu i arity)
           (if (ne i 0) (token-byte 44))
           (set type (ld8 (add types i)))
-          (if (eq type 1)
-            (read-string-argument)
-            (if (eq type 3)
-              (read-bool-expression (add depth 1))
-              (do (expression (add depth 1)) (require-expression-type type))))
+          (if (eq type 3)
+            (read-bool-expression (add depth 1))
+            (do (expression (add depth 1)) (require-expression-type type)))
           (set i (add i 1)))))
   (token-byte 41)
   (emit-call slot arity))
@@ -826,7 +825,8 @@
   (if (eq (bor length-only (streq name-buffer (ld64 name-length) builtin-str-char-at)) 0)
     (exit 1))
   (advance)
-  (read-string-argument)
+  (expression (add depth 1))
+  (require-expression-type 1)
   (if (eq length-only 0)
     (do (token-byte 44)
         (expression (add depth 1))
@@ -887,7 +887,6 @@
   (set slot (find-parameter))
   (if (ne slot -1)
     (do (set type (ld8 (add parameter-types slot)))
-        (if (eq type 1) (exit 1)) ; strings have separate argument syntax
         (st64 type expression-type)
         (emit-parameter slot)
         (ret)))
@@ -967,6 +966,7 @@
   ; read-statements may already have scanned the first name of the tail.
   (if (ld64 pending-name)
     (do (st64 0 pending-name) (named-primary depth) (ret)))
+  (if (eq (ld64 lookahead) 34) (do (emit-string-literal) (ret)))
   (if (eq (ld64 lookahead) 40)
     (read-group depth)
     (if (name-start (ld64 lookahead))
@@ -986,7 +986,7 @@
   (if (decimal-digit (ld64 lookahead))
     (do (st64 0 expression-type) (read-number 0x8000000000000000 1))
     (do (unary (add depth 1))
-        (if (eq (ld64 expression-type) 3) (exit 1))
+        (if (band (ld64 expression-type) 1) (exit 1)) ; only i64 and f64 are numeric
         (if (eq (ld64 expression-type) 2)
           (do (code-byte 0x48) (code-byte 0x0f) (code-byte 0xba)
               (code-byte 0x3c) (code-byte 0x24) (code-byte 63)) ; btc qword [rsp],63
@@ -1039,7 +1039,7 @@
   (skip-space)
   (set operator (ld64 lookahead))
   (while (bor (eq operator 42) (bor (eq operator 47) (eq operator 37)))
-    (if (eq type 3) (exit 1))
+    (if (band type 1) (exit 1))
     (advance)
     (cast-operand depth)
     (require-expression-type type)
@@ -1055,7 +1055,7 @@
   (product depth)
   (set type (ld64 expression-type))
   (while (bor (eq (ld64 lookahead) 43) (eq (ld64 lookahead) 45))
-    (if (eq type 3) (exit 1))
+    (if (band type 1) (exit 1))
     (set operator (ld64 lookahead))
     (advance)
     (product depth)
@@ -1222,17 +1222,8 @@
 
 ; A string value occupies one stack slot. It points to a read-only
 ; record with a 32-bit byte count followed by the exact literal bytes.
-(word read-string-argument () 0
-  (local slot skip-offset start)
-  (skip-space)
-  (if (ne (ld64 lookahead) 34)
-    (do (read-name)
-        (if (ne (find-local) -1) (exit 1))
-        (set slot (find-parameter))
-        (if (eq slot -1) (exit 1))
-        (if (ne (ld8 (add parameter-types slot)) 1) (exit 1))
-        (emit-parameter slot)
-        (ret)))
+(word emit-string-literal () 0
+  (local skip-offset start)
   (advance)
   (code-byte 0xe9)
   (set skip-offset (reserve-displacement))
@@ -1243,9 +1234,10 @@
   (resolve-branch skip-offset)
   (code-byte 0x48) (code-byte 0x8d) (code-byte 0x05) ; lea rax,[rip+disp32]
   (code-dword (sub start (add (ld64 code-length) 4)))
-  (code-byte 0x50))
+  (code-byte 0x50)
+  (st64 1 expression-type))
 
-(word emit-print-string-parameter () 0
+(word emit-print-string () 0
   (local empty)
   (code-byte 0x5e) ; pop rsi, record pointer
   (code-byte 0x8b) (code-byte 0x16) ; mov edx,[rsi]
@@ -1259,14 +1251,16 @@
 
 ; After parsing the literal into the mapped code segment, skip over its
 ; bytes and write them from that location. No heap or stack data is needed.
-(word read-print () 0
+(word read-print (depth) 0
   (local start skip-offset length)
   (use-effects 4)
   (skip-space)
   (if (ne (ld64 lookahead) 34)
-    (do (read-string-argument)
+    (do (if (leu 256 depth) (exit 1))
+        (expression (add depth 1))
+        (require-expression-type 1)
         (token-byte 41)
-        (emit-print-string-parameter)
+        (emit-print-string)
         (ret)))
   (advance)
   (code-byte 0xe9)
@@ -1347,7 +1341,7 @@
   (if (eq slot -1) (ret 0))
   (advance)
   (if (eq slot -2)
-    (read-print)
+    (read-print depth)
     (if (bor (eq slot -3) (eq slot -4))
       (read-print-number depth (eq slot -4))
       (do (read-call slot depth)
@@ -1393,8 +1387,10 @@
                 (set type 0)
                 (if (streq name-buffer (ld64 name-length) kw-f64)
                   (set type 2)
-                  (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
-                      (set type 3))))))))
+                  (if (streq name-buffer (ld64 name-length) kw-string)
+                    (set type 1)
+                    (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
+                        (set type 3)))))))))
   (token-byte 61)
   (if shape
     (do (set count (array-shape-count shape))

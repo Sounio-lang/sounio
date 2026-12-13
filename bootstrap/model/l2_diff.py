@@ -69,6 +69,7 @@ RADIX_MASK_CORPUS_SHA256 = "45fcff5ddc379c436a1725ae9d0c764e94a19081f04b2804c915
 ADJACENT_CALL_CORPUS_SHA256 = "a7b8f5ea0e475ff99fc9976fc2ce3fe8b731598c6062a482f2c0d7d854999684"
 F64_CONVERSION_CORPUS_SHA256 = "abc9e72e72ad2886a0f6da313335fff8ef6b64f54057915a1e2298fa46dfe46c"
 BOOL_CAST_CORPUS_SHA256 = "42b81d4686a3327d80f0f21999e0c997ef9f0f517d11b5764e7c8296192a2b00"
+STRING_VALUE_CORPUS_SHA256 = "86429ab974a0a09d936fa094b536766385fe8c05cb56358e281228b3d66f0cbe"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -3157,6 +3158,55 @@ def check_bool_casts(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_string_values(vm, compiler, work):
+    def literal(message):
+        return ("string", message)
+
+    output = ("print-string",)
+    length = ("string-length",)
+    load = ("load", 0)
+    choice = ("if", "==", (literal(b"division by zero"),), (literal(b"remainder by zero"),))
+    cases = (
+        ("string-conditional-local-to-helper",
+         b'fn say(s:string) with IO {print(s);} fn main() -> i64 with IO {let op=29; '
+         b'let reason=if op==20 {"division by zero"} else {"remainder by zero"}; say(reason); 42}',
+         (("say", (("parameter", 1, 0), output), False),),
+         (29, load, 20, choice, ("load", 1), ("unit-call", "say", 1), 42), True, b"remainder by zero"),
+        ("string-assignment-and-empty-branch",
+         rb'fn main() -> i64 {var message:string = ""; '
+         rb'message = if false {""} else {"a\0\xff"}; print(message); str_len(message)+39}',
+         (), (literal(b""), ("if", (((0,), "bool"),), (literal(b""),), (literal(b"a\0\xff"),)),
+              ("store", 0), load, output, load, length, 39, "+"), True, b"a\0\xff"),
+        ("string-conditional-direct-argument",
+         b'fn main() -> i64 {str_len(if true {"ab"} else {"."})+40}',
+         (), (("if", (((1,), "bool"),), (literal(b"ab"),), (literal(b"."),)), length, 40, "+"), False, b""),
+        ("string-local-shadow-and-index",
+         b'fn f(s:string) -> i64 {let s = "Z"; str_char_at(s,0)-48} fn main() -> i64 {f("b")}',
+         (("f", (literal(b"Z"), load, 0, ("string-byte",), 48, "-")),),
+         (literal(b"b"), ("call", "f", 1)), False, b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("string-incompatible-arms", b'fn main() -> i64 {let s = if true {"a"} else {1}; 42}'),
+        ("string-incompatible-assignment", b'fn main() -> i64 {var s = "a"; s = 42; 42}'),
+        ("string-no-implicit-arithmetic", b'fn main() -> i64 {"a"+"b"}'),
+        ("string-no-address-comparison", b'fn main() -> i64 {if "a"=="a" {42} else {0}}'),
+        ("string-no-numeric-negation", b'fn main() -> i64 {let s = -"a"; 42}'),
+        ("string-no-numeric-result", b'fn main() -> i64 {"a"}'),
+        ("string-no-direct-condition", b'fn main() -> i64 {if "a" {42} else {0}}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == STRING_VALUE_CORPUS_SHA256, "the published string value corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3315,6 +3365,7 @@ def main():
         adjacent_call_accepted, adjacent_call_refused, adjacent_call_digest = check_adjacent_calls(vm, compiler, work)
         conversion_accepted, conversion_refused, conversion_digest = check_float_conversions(vm, compiler, work)
         bool_cast_accepted, bool_cast_refused, bool_cast_digest = check_bool_casts(vm, compiler, work)
+        string_value_accepted, string_value_refused, string_value_digest = check_string_values(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3426,6 +3477,8 @@ def main():
               f"f64_conversion_corpus_sha256={conversion_digest} "
               f"bool_cast_acceptances={bool_cast_accepted} bool_cast_refusals={bool_cast_refused} "
               f"bool_cast_corpus_sha256={bool_cast_digest} "
+              f"string_value_acceptances={string_value_accepted} string_value_refusals={string_value_refused} "
+              f"string_value_corpus_sha256={string_value_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

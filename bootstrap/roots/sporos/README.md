@@ -84,8 +84,9 @@ without a return type runs for its effects
 and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
 function still leaves a possible fallthrough path that requires a value.
-A string argument is a quoted literal or a string parameter of the calling
-helper. Use `str_len(s)` to count its bytes and `str_char_at(s, i)` to read a
+String values can come from literals, parameters, bindings, or a conditional
+whose branches both produce strings. Use `str_len(s)` to count its bytes and
+`str_char_at(s, i)` to read a
 sign-extended byte. A negative index or an index at or beyond the length
 exits with status 1. The byte count includes embedded zero bytes.
 
@@ -94,14 +95,13 @@ clause must cover global writes (`Mut`), output with `print`, `print_int`, and `
 called helper. L2 propagates effects through unannotated callers until they
 stabilize across the call graph. `Panic` and `Div` enter this check through
 explicit clauses. Native arithmetic and bounds checks still apply at runtime.
-The statement `print(s)` writes a string literal or a string parameter to
-stdout without adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
+The statement `print(s)` writes a string value to stdout without adding a newline. String literals accept `\n`, `\r`, `\t`, `\0`, `\"`, `\\`, and `\xHH` escapes. The native write loop retries interrupted writes
 and advances the buffer after a partial write. The statement `print_int(x)`
 writes the signed decimal representation of an `i64`. The statement
 `print_char(x)` writes its low byte, including zero or a byte above 127.
 Both statements write only the requested bytes.
 A declaration uses `let` for an
-immutable local or `var` for a mutable local, with an optional `: i64`, `: f64`, or `: bool`
+immutable local or `var` for a mutable local, with an optional `: i64`, `: f64`, `: bool`, or `: string`
 annotation and a required initializer. An assignment has the form
 `name = expression` and targets a visible `var`. A `while` body may contain
 assignments, nested loops, conditional commands, `break`, `continue`,
@@ -236,7 +236,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, binary64 conversion, and boolean cast corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, adjacent call, binary64 conversion, boolean cast, and string value corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
