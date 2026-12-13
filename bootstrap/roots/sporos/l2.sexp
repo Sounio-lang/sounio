@@ -574,27 +574,40 @@
   (st64 1 pending-name)
   0)
 
-(word condition-branch (depth false-sites) 1
-  (local opcode level negated)
-  (set level depth)
-  (set negated 0)
+(word bool-prefix-level (level) 1
   (skip-space)
   (while (band (eq (ld64 lookahead) 33) (ne (ld64 following-byte) 61))
     (if (leu 256 level) (exit 1))
     (set level (add level 1))
-    (set negated (bxor negated 1))
     (advance)
     (skip-space))
+  level)
+
+(word flip-bool-if-negated (depth level) 0
+  ; xor qword [rsp], 1
+  (if (band (sub level depth) 1)
+    (do (code-byte 0x48) (code-byte 0x83) (code-byte 0x34) (code-byte 0x24) (code-byte 1))))
+
+(word condition-branch (depth false-sites) 1
+  (local opcode level right-level)
+  (set level (bool-prefix-level depth))
   (if (read-bool-atom level)
     (do (skip-space)
-        (code-byte 0x58)
-        (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
-        (code-byte 0x0f) (code-byte (if negated 0x85 0x84))
-        (ret (link-branch false-sites))))
-  (if (ne level depth) (exit 1))
-  (expression depth)
-  (set opcode (false-comparison))
-  (expression depth)
+        (if (bor (byte-pair 61 61) (byte-pair 33 61))
+          (do (set opcode (false-comparison))
+              (flip-bool-if-negated depth level)
+              (set right-level (bool-prefix-level depth))
+              (if (eq (read-bool-atom right-level) 0) (exit 1))
+              (flip-bool-if-negated depth right-level)
+              (skip-space))
+          (do (code-byte 0x58)
+              (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
+              (code-byte 0x0f) (code-byte (if (band (sub level depth) 1) 0x85 0x84))
+              (ret (link-branch false-sites)))))
+    (do (if (ne level depth) (exit 1))
+        (expression depth)
+        (set opcode (false-comparison))
+        (expression depth)))
 
   ; Pop rhs and lhs, compare them, and branch when false.
   (code-byte 0x59) (code-byte 0x58)                    ; pop rcx; pop rax

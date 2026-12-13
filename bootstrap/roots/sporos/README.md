@@ -130,7 +130,8 @@ call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | conditional)
 condition   = conjunction ("||" conjunction)*
 conjunction = test ("&&" test)*
-test        = expression comparison expression | "true" | "false" | bool_call
+test        = expression comparison expression | bool_operand [("==" | "!=") bool_operand]
+bool_operand = "!"* ("true" | "false" | bool_call)
 bool_call   = call
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9] ("_"? [0-9])*
@@ -179,10 +180,11 @@ and capacity limits exit 1 during compilation with empty stdout. Every arm of
 a conditional and every loop body are checked during compilation. A conditional
 expression can chain `else if` clauses and requires a final braced `else`.
 Conditions and boolean results can join comparisons, boolean literals,
-and boolean helper calls with `&&` and `||`. A leading `!` negates a
-boolean literal or helper call. All operands are checked at
-compile time. At runtime, `&&` has higher precedence than `||`, and each
-operator evaluates its operands from left to right with short-circuiting.
+and boolean helper calls with `&&` and `||`. Both operands of boolean equality
+(`==`) and inequality (`!=`) must be boolean literals or boolean helper calls,
+optionally negated by `!`. Negation binds before comparison, then `&&` and
+`||`. All operands are checked during compilation. At runtime `&&` and `||`
+short-circuit, and operands are evaluated from left to right.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,
@@ -197,7 +199,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, and forward-call corpora.
+boolean, scoped local, print and negation, forward-call, and boolean comparison corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.

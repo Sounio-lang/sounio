@@ -49,6 +49,7 @@ BOOL_OR_CORPUS_SHA256 = "9d2c3a8d366abb778ae42acd479d8bd519276810a249041317615ac
 BLOCK_LOCAL_CORPUS_SHA256 = "f78621bd808aab9af6aab101cb7762ed5aa7b199a3e511ccf7c934ada7e400de"
 PRINT_NOT_CORPUS_SHA256 = "592e74fb46525dd2adbd7477a717f5f19a4dc948ed6ba963c6429e888cdcb70d"
 FORWARD_CALL_CORPUS_SHA256 = "6a90c3f9ad9e398e90440b1b131d507b55e51d26cf779554ad835ba7507b8c82"
+BOOL_COMPARISON_CORPUS_SHA256 = "d433b209b6f8f5521a7678492f9a6a3502562fb9bf81939623927a02533b749e"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -239,6 +240,8 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.extend(exit_failure + b"\x88\x02")
                     else:
                         code.extend(bytes.fromhex("48 89 02"))
+                elif kind == "bool-flip":
+                    code.extend(bytes.fromhex("48 83 34 24 01"))
                 elif kind == "bool-value":
                     condition, = args
                     failures = false_branches(condition)
@@ -2119,6 +2122,46 @@ def check_forward_calls(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_bool_comparisons(vm, compiler, work):
+    p = ("call", "p")
+    true = ("p", (("bool-value", (((1,), "bool"),)),))
+    false = ("p", (("bool-value", (((0,), "bool"),)),))
+    flip = ("bool-flip",)
+    tests = (
+        ("bool-call-equal", b"fn p() -> bool {false} fn main() -> i64 {if p() == false {42} else {0}}",
+         (false,), (((p, 0), "=="),)),
+        ("bool-call-not-equal", b"fn p() -> bool {true} fn main() -> i64 {if false != p() {42} else {0}}",
+         (true,), (((0, p), "!="),)),
+        ("bool-negations-before-equality",
+         b"fn p() -> bool {true} fn main() -> i64 {if !p() == !true {42} else {0}}",
+         (true,), (((p, flip, 1, flip), "=="),)),
+        ("bool-equality-precedence",
+         b"fn p() -> bool {false} fn main() -> i64 {if true == true && p() == false {42} else {0}}",
+         (false,), (((1, 1), "=="), ((p, 0), "=="))),
+        ("bool-equality-as-result",
+         b"fn p() -> bool {true != false} fn main() -> i64 {if p() {42} else {0}}",
+         (("p", (("bool-value", (((1, 0), "!="),)),)),), (((p,), "bool"),)),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, relation in tests:
+        expected = expected_expression_elf((("if", relation, (42,), (0,)),), functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    refused = (
+        ("bool-equality-with-integer", b"fn main() -> i64 {if false == 0 {42} else {0}}"),
+        ("integer-equality-with-bool", b"fn main() -> i64 {if 0 == false {42} else {0}}"),
+        ("bool-ordering", b"fn main() -> i64 {if false < true {42} else {0}}"),
+        ("bool-equality-missing-operand", b"fn main() -> i64 {if false != {42} else {0}}"),
+        ("bool-chained-equality", b"fn main() -> i64 {if false == true == false {42} else {0}}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BOOL_COMPARISON_CORPUS_SHA256, "the published boolean comparison corpus changed")
+    return len(tests), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2250,6 +2293,7 @@ def main():
         scope_accepted, scope_refused, scope_digest = check_block_locals(vm, compiler, work)
         print_accepted, print_refused, print_digest = check_print_and_not(vm, compiler, work)
         forward_accepted, forward_refused, forward_digest = check_forward_calls(vm, compiler, work)
+        compare_accepted, compare_refused, compare_digest = check_bool_comparisons(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2323,6 +2367,8 @@ def main():
               f"print_not_corpus_sha256={print_digest} "
               f"forward_acceptances={forward_accepted} forward_refusals={forward_refused} "
               f"forward_corpus_sha256={forward_digest} "
+              f"bool_comparison_acceptances={compare_accepted} bool_comparison_refusals={compare_refused} "
+              f"bool_comparison_corpus_sha256={compare_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
