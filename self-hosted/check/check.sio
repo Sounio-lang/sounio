@@ -1897,6 +1897,7 @@ var EPI41_FN_RET_FLD_NAME: [Name; 1024]
 var EPI41_FN_RET_FLD_NS: [i64; 1024] = [0; 1024]
 var EPI41_FN_RET_FLD_FLAGS: [i64; 1024] = [0; 1024]
 var EPI41_FN_RET_FLD_N: [i64; 256] = [0; 256]
+var EPI42_FN_RET_REFUSED_KIND: [i64; 256] = [0; 256]
 
 fn epi40_summary_reset() with Mut {
     EPI40_FN_COUNT = 0
@@ -8615,6 +8616,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
+            epi42_check_unconsumed_refused_inplace(c)
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -9247,6 +9249,7 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
+            epi42_check_unconsumed_refused_inplace(c)
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -9533,6 +9536,9 @@ fn checker_check_stmts_inplace(c: *mut Checker, opt: Option<Box<StmtList> >) -> 
                 }
                 CHECK_EXPECTED_MONO_ENUM_IDX = if is_tail_expr { saved_tail_ctx } else { 0 - 1 }
                 last_ty = checker_check_stmt_inplace(c, (*list).head)
+                if !is_tail_expr && (*list).head.kind == StmtKind::StmtExpr {
+                    epi42_check_discarded_stmt_expr_inplace(c, (*list).head)
+                }
                 CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
                 // Capture the escape provenance of the block's TAIL expression
                 // (the value the block/function yields) while the AST is still live;
@@ -20351,7 +20357,7 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
 }
 
 // ============================================================
-// ADR-040 EPI40 & ADR-041 (η × θ × ι) Native Epistemic Pass (E361..E365, E371..E379)
+// ADR-040 EPI40, ADR-041 (η × θ × ι), & ADR-042 (κ × λ × μ) Native Epistemic Pass (E361..E365, E371..E379, E381..E385)
 // ============================================================
 
 struct Epi40Info {
@@ -20360,11 +20366,19 @@ struct Epi40Info {
     sel_class: i64, // 0=none, 1=symmetric ancillary contrast, 2=asymmetric location threshold, 3=nonlinear/opaque
     stop_ns: i64,
     flags: i64,     // bit0=1:num_src, bit1=2:conf_obs, bit2=4:nonlaminar_seq, bit3=8:sel_ok, bit4=16:ville_ok, bit5=32:seq_fused, bit6=64:cov_ok,
-                    // bit7=128:HET_COLLAPSED, bit8=256:POP_MEAN_ESTIMAND, bit9=512:HET_UNSTRATIFIED, bit10=1024:QLIFT_DAMPED
+                    // bit7=128:HET_COLLAPSED, bit8=256:POP_MEAN_ESTIMAND, bit9=512:HET_UNSTRATIFIED, bit10=1024:QLIFT_DAMPED,
+                    // bit11=2048:TAPE_PRIMAL, bit12=4096:RAW_STE, bit13=8192:CLARKE_TUBE, bit14=16384:CLARKE_STRADDLES_ZERO, bit15=32768:CLARKE_NONZERO_CERT
     moral_mask: i64,
     strat_ns: i64,
     group_id: i64,
     q_frac: i64,
+    refused_kind: i64,
+    syndrome_order: i64,
+    t_now: i64,
+    t_seal: i64,
+    clarke_lo: i64,
+    clarke_hi: i64,
+    has_clarke_bounds: bool,
 }
 
 var EPI40_LOC_NAME: [Name; 128]
@@ -20377,6 +20391,13 @@ var EPI41_LOC_MORAL_MASK: [i64; 128] = [0; 128]
 var EPI41_LOC_STRAT_NS: [i64; 128] = [0; 128]
 var EPI41_LOC_GROUP_ID: [i64; 128] = [-1; 128]
 var EPI41_LOC_Q_FRAC: [i64; 128] = [-1; 128]
+var EPI42_LOC_REFUSED_KIND: [i64; 128] = [0; 128]
+var EPI42_LOC_SYNDROME_ORD: [i64; 128] = [0; 128]
+var EPI42_LOC_T_NOW: [i64; 128] = [-1; 128]
+var EPI42_LOC_T_SEAL: [i64; 128] = [-1; 128]
+var EPI42_LOC_CLARKE_LO: [i64; 128] = [0; 128]
+var EPI42_LOC_CLARKE_HI: [i64; 128] = [0; 128]
+var EPI42_LOC_HAS_CLARKE: [bool; 128] = [false; 128]
 var EPI40_LOC_N: i64 = 0
 
 var EPI41_FLD_VAR: [Name; 128]
@@ -20406,6 +20427,17 @@ var EPI41_CUR_FN_RET_FLD_NS: [i64; 4] = [0; 4]
 var EPI41_CUR_FN_RET_FLD_FLAGS: [i64; 4] = [0; 4]
 var EPI41_CUR_FN_RET_FLD_N: i64 = 0
 
+var EPI42_PEND_NAME: [Name; 32]
+var EPI42_PEND_KIND: [i64; 32] = [0; 32]
+var EPI42_PEND_SPAN: [Span; 32]
+var EPI42_PEND_CONSUMED: [bool; 32] = [false; 32]
+var EPI42_PEND_N: i64 = 0
+var EPI42_CUR_FN_RET_REFUSED_KIND: i64 = 0
+var EPI42_CONST_NAME: [Name; 256]
+var EPI42_CONST_VAL: [i64; 256] = [0; 256]
+var EPI42_CONST_OK: [bool; 256] = [false; 256]
+var EPI42_CONST_N: i64 = 0
+
 var EPI40_SEL_NS_STACK: [i64; 32]
 var EPI40_SEL_CLASS_STACK: [i64; 32]
 var EPI40_SEL_DEPTH: i64 = 0
@@ -20432,6 +20464,13 @@ fn epi40_zero() -> Epi40Info {
         strat_ns: 0,
         group_id: 0 - 1,
         q_frac: 0 - 1,
+        refused_kind: 0,
+        syndrome_order: 0,
+        t_now: 0 - 1,
+        t_seal: 0 - 1,
+        clarke_lo: 0,
+        clarke_hi: 0,
+        has_clarke_bounds: false,
     }
 }
 
@@ -20447,6 +20486,9 @@ fn epi40_loc_reset() with Mut {
     EPI41_CUR_FN_RET_CLIQUE_MASK = 0
     EPI41_CUR_FN_RET_FLD_N = 0
     EPI41_SEALED_N = 0
+    EPI42_PEND_N = 0
+    EPI42_CUR_FN_RET_REFUSED_KIND = 0
+    EPI42_CONST_N = 0
     EPI40_SEL_DEPTH = 0
     EPI40_STOP_DEPTH = 0
     EPI40_FUNC_STOP_NS = 0
@@ -20512,6 +20554,27 @@ fn epi40_is_intrinsic_boundary_fn(n: Name) -> bool with Mut, Panic, Div {
         || name_eq_lit(n, "attach_reversible_transcript")
         || name_eq_lit(n, "certify_forensic_unique")
         || name_eq_lit(n, "adjoint_quant_tube_safe")
+        || name_eq_lit(n, "pack_obs_syndrome")
+        || name_eq_lit(n, "syndrome2_mix_step")
+        || name_eq_lit(n, "witness_syndrome_1moment_only")
+        || name_eq_lit(n, "witness_syndrome_2moment")
+        || name_eq_lit(n, "decode_syndrome_o1")
+        || name_eq_lit(n, "tape_allocated_primal")
+        || name_eq_lit(n, "qlift_jump_margin")
+        || name_eq_lit(n, "adjoint_o1_raw_ste")
+        || name_eq_lit(n, "adjoint_o1_clarke_step")
+        || name_eq_lit(n, "clarke_tube_literal")
+        || name_eq_lit(n, "clarke_join")
+        || name_eq_lit(n, "certify_descent_step")
+        || name_eq_lit(n, "refuse_moral_collider")
+        || name_eq_lit(n, "refuse_mendelian_tail")
+        || name_eq_lit(n, "refuse_tube_straddle")
+        || name_eq_lit(n, "refuse_clarke_ambiguity")
+        || name_eq_lit(n, "unwrap_or_default_dose")
+        || name_eq_lit(n, "prescribe_mediator_stratification")
+        || name_eq_lit(n, "prescribe_el_genotyping")
+        || name_eq_lit(n, "prescribe_optimal_tdm_window")
+        || name_eq_lit(n, "prescribe_precision_refinement")
 }
 
 fn epi41_intern_clique(ns: i64) -> i64 with Mut, Panic, Div {
@@ -20562,6 +20625,184 @@ fn epi41_int_lit_val(opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Panic, Di
         None => {}
     }
     (false, 0 - 1)
+}
+
+fn epi42_signed_int_lit_val(opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Panic, Div {
+    match opt {
+        Some(ex) => {
+            if (*ex).kind == ExprKind::ExprIntLit {
+                return (true, (*ex).int_val)
+            }
+            if (*ex).kind == ExprKind::ExprUnary && (*ex).un_op == UnaryOp::OpNeg {
+                match (*ex).left {
+                    Some(inner) => {
+                        if (*inner).kind == ExprKind::ExprIntLit {
+                            return (true, 0 - (*inner).int_val)
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    (false, 0)
+}
+
+fn epi42_const_find(n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = EPI42_CONST_N - 1
+    while i >= 0 {
+        if name_eq(EPI42_CONST_NAME[i as usize], n) { return i }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn epi42_const_set(n: Name, ok: bool, val: i64) with Mut, Panic, Div {
+    let idx = epi42_const_find(n)
+    if idx >= 0 {
+        EPI42_CONST_OK[idx as usize] = ok
+        EPI42_CONST_VAL[idx as usize] = val
+        return
+    }
+    if !ok { return }
+    if EPI42_CONST_N >= 256 { return }
+    let k = EPI42_CONST_N
+    EPI42_CONST_NAME[k as usize] = n
+    EPI42_CONST_OK[k as usize] = true
+    EPI42_CONST_VAL[k as usize] = val
+    EPI42_CONST_N = k + 1
+}
+
+fn epi42_const_int_val_d(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> (bool, i64) with Mut, Panic, Div, Alloc {
+    if depth > 16 { return (false, 0) }
+    match opt {
+        None => (false, 0),
+        Some(ex) => {
+            let e = *ex
+            if e.kind == ExprKind::ExprIntLit {
+                return (true, e.int_val)
+            }
+            if e.kind == ExprKind::ExprIdent {
+                let cidx = epi42_const_find(e.name)
+                if cidx >= 0 {
+                    return (EPI42_CONST_OK[cidx as usize], EPI42_CONST_VAL[cidx as usize])
+                }
+                let gpair = checker_global_const_int(e.name)
+                if gpair.0 { return gpair }
+                return checker_const_int_lookup_mut(c, e.name)
+            }
+            if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpNeg {
+                let ip = epi42_const_int_val_d(c, e.left, depth + 1)
+                if ip.0 && ip.1 != (0 - 9223372036854775807) - 1 {
+                    return (true, 0 - ip.1)
+                }
+                return (false, 0)
+            }
+            if e.kind == ExprKind::ExprBinary {
+                let lp = epi42_const_int_val_d(c, e.left, depth + 1)
+                let rp = epi42_const_int_val_d(c, e.right, depth + 1)
+                if lp.0 && rp.0 && checker_const_int_op_fits(e.bin_op, lp.1, rp.1) {
+                    if e.bin_op == BinaryOp::OpAdd { return (true, lp.1 + rp.1) }
+                    if e.bin_op == BinaryOp::OpSub { return (true, lp.1 - rp.1) }
+                    if e.bin_op == BinaryOp::OpMul { return (true, lp.1 * rp.1) }
+                    if e.bin_op == BinaryOp::OpDiv { return (true, lp.1 / rp.1) }
+                    if e.bin_op == BinaryOp::OpRem { return (true, lp.1 % rp.1) }
+                }
+                return (false, 0)
+            }
+            (false, 0)
+        }
+    }
+}
+
+fn epi42_const_int_val(c: *mut Checker, opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Panic, Div, Alloc {
+    epi42_const_int_val_d(c, opt, 0)
+}
+
+fn epi42_pend_find(n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = EPI42_PEND_N - 1
+    while i >= 0 {
+        if name_eq(EPI42_PEND_NAME[i as usize], n) { return i }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn epi42_pend_push(n: Name, kind: i64, span: Span) with Mut, Panic, Div {
+    if kind <= 0 { return }
+    let idx = epi42_pend_find(n)
+    if idx >= 0 {
+        EPI42_PEND_KIND[idx as usize] = kind
+        EPI42_PEND_SPAN[idx as usize] = span
+        EPI42_PEND_CONSUMED[idx as usize] = false
+        return
+    }
+    if EPI42_PEND_N >= 32 { return }
+    let k = EPI42_PEND_N
+    EPI42_PEND_NAME[k as usize] = n
+    EPI42_PEND_KIND[k as usize] = kind
+    EPI42_PEND_SPAN[k as usize] = span
+    EPI42_PEND_CONSUMED[k as usize] = false
+    EPI42_PEND_N = k + 1
+}
+
+fn epi42_mark_ident_consumed(opt: Option<Box<Expr> >) with Mut, Panic, Div {
+    match opt {
+        Some(ex) => {
+            if (*ex).kind == ExprKind::ExprIdent {
+                let idx = epi42_pend_find((*ex).name)
+                if idx >= 0 {
+                    EPI42_PEND_CONSUMED[idx as usize] = true
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn epi42_mark_block_tail_consumed(opt_blk: Option<Box<Block> >) with Mut, Panic, Div {
+    match opt_blk {
+        Some(blk) => {
+            var cur = (*blk).stmts
+            while true {
+                match cur {
+                    None => break,
+                    Some(node) => {
+                        match (*node).tail {
+                            None => {
+                                if (*node).head.kind == StmtKind::StmtExpr {
+                                    epi42_mark_ident_consumed((*node).head.expr)
+                                }
+                                break
+                            }
+                            Some(_) => { cur = (*node).tail }
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn epi42_check_unconsumed_refused_inplace(c: *mut Checker) with Mut, Panic, Div, Alloc, IO {
+    if epi40_in_epistemic_stdlib(c) { return }
+    var i: i64 = 0
+    while i < EPI42_PEND_N {
+        if !EPI42_PEND_CONSUMED[i as usize] && EPI42_PEND_KIND[i as usize] > 0 {
+            checker_report_error_at_inplace(c, EPI42_PEND_SPAN[i as usize], 383, 0, 0, 0)
+        }
+        i = i + 1
+    }
+}
+
+fn epi42_check_discarded_stmt_expr_inplace(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
+    if epi40_in_epistemic_stdlib(c) { return }
+    let ei = epi40_eval_opt(c, s.expr, 0)
+    if ei.refused_kind > 0 {
+        checker_report_error_at_inplace(c, s.span, 383, 0, 0, 0)
+    }
 }
 
 fn epi41_fld_find(vname: Name, fname: Name) -> i64 with Mut, Panic, Div {
@@ -20616,6 +20857,13 @@ fn epi41_fld_get(idx: i64) -> Epi40Info with Mut, Panic, Div {
         strat_ns: EPI41_FLD_STRAT_NS[idx as usize],
         group_id: EPI41_FLD_GROUP_ID[idx as usize],
         q_frac: EPI41_FLD_Q_FRAC[idx as usize],
+        refused_kind: 0,
+        syndrome_order: 0,
+        t_now: 0 - 1,
+        t_seal: 0 - 1,
+        clarke_lo: 0,
+        clarke_hi: 0,
+        has_clarke_bounds: false,
     }
 }
 
@@ -20720,7 +20968,8 @@ fn epi40_type_carries_obs(c: *mut Checker, ty: TypeEntry, depth: i64) -> bool wi
     if ty.kind == TypeKind::TyNamed {
         if name_eq_lit(ty.name, "Fused")
             || name_eq_lit(ty.name, "CorrelatedValue")
-            || name_eq_lit(ty.name, "FusionObservation") {
+            || name_eq_lit(ty.name, "FusionObservation")
+            || name_eq_lit(ty.name, "RefusedObligation") {
             return true
         }
         let sidx = struct_table_find((*c).structs, ty.name)
@@ -20777,6 +21026,13 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
         EPI41_LOC_STRAT_NS[idx as usize] = info.strat_ns
         EPI41_LOC_GROUP_ID[idx as usize] = info.group_id
         EPI41_LOC_Q_FRAC[idx as usize] = info.q_frac
+        EPI42_LOC_REFUSED_KIND[idx as usize] = info.refused_kind
+        EPI42_LOC_SYNDROME_ORD[idx as usize] = info.syndrome_order
+        EPI42_LOC_T_NOW[idx as usize] = info.t_now
+        EPI42_LOC_T_SEAL[idx as usize] = info.t_seal
+        EPI42_LOC_CLARKE_LO[idx as usize] = info.clarke_lo
+        EPI42_LOC_CLARKE_HI[idx as usize] = info.clarke_hi
+        EPI42_LOC_HAS_CLARKE[idx as usize] = info.has_clarke_bounds
         return
     }
     if EPI40_LOC_N >= 128 { return }
@@ -20791,6 +21047,13 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
     EPI41_LOC_STRAT_NS[k as usize] = info.strat_ns
     EPI41_LOC_GROUP_ID[k as usize] = info.group_id
     EPI41_LOC_Q_FRAC[k as usize] = info.q_frac
+    EPI42_LOC_REFUSED_KIND[k as usize] = info.refused_kind
+    EPI42_LOC_SYNDROME_ORD[k as usize] = info.syndrome_order
+    EPI42_LOC_T_NOW[k as usize] = info.t_now
+    EPI42_LOC_T_SEAL[k as usize] = info.t_seal
+    EPI42_LOC_CLARKE_LO[k as usize] = info.clarke_lo
+    EPI42_LOC_CLARKE_HI[k as usize] = info.clarke_hi
+    EPI42_LOC_HAS_CLARKE[k as usize] = info.has_clarke_bounds
     EPI40_LOC_N = k + 1
 }
 
@@ -20809,6 +21072,13 @@ fn epi40_bind_param(c: *mut Checker, n: Name, param_index: i64) with Mut, Panic,
         info.strat_ns = EPI41_LOC_STRAT_NS[li as usize]
         info.group_id = EPI41_LOC_GROUP_ID[li as usize]
         info.q_frac = EPI41_LOC_Q_FRAC[li as usize]
+        info.refused_kind = EPI42_LOC_REFUSED_KIND[li as usize]
+        info.syndrome_order = EPI42_LOC_SYNDROME_ORD[li as usize]
+        info.t_now = EPI42_LOC_T_NOW[li as usize]
+        info.t_seal = EPI42_LOC_T_SEAL[li as usize]
+        info.clarke_lo = EPI42_LOC_CLARKE_LO[li as usize]
+        info.clarke_hi = EPI42_LOC_CLARKE_HI[li as usize]
+        info.has_clarke_bounds = EPI42_LOC_HAS_CLARKE[li as usize]
     } else {
         info.ns = pns
     }
@@ -20822,10 +21092,10 @@ fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
 }
 
 fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
-    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0
-    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0
-    let taint = (a.flags | b.flags) & 1959
-    let clear = if a_empty { b.flags & 88 } else if b_empty { a.flags & 88 } else { (a.flags & b.flags) & 88 }
+    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0 && a.refused_kind == 0 && a.syndrome_order == 0
+    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0 && b.refused_kind == 0 && b.syndrome_order == 0
+    let taint = (a.flags | b.flags) & 24487
+    let clear = if a_empty { b.flags & 41048 } else if b_empty { a.flags & 41048 } else { (a.flags & b.flags) & 41048 }
     Epi40Info {
         ns: epi40_ns_join(c, a.ns, b.ns),
         sel_ns: epi40_ns_join(c, a.sel_ns, b.sel_ns),
@@ -20836,6 +21106,13 @@ fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut
         strat_ns: epi40_ns_join(c, a.strat_ns, b.strat_ns),
         group_id: if a.group_id >= 0 { a.group_id } else { b.group_id },
         q_frac: if a.q_frac >= 0 { a.q_frac } else { b.q_frac },
+        refused_kind: if a.refused_kind > 0 { a.refused_kind } else { b.refused_kind },
+        syndrome_order: if a.syndrome_order > b.syndrome_order { a.syndrome_order } else { b.syndrome_order },
+        t_now: if a.t_now >= 0 { a.t_now } else { b.t_now },
+        t_seal: if a.t_seal >= 0 { a.t_seal } else { b.t_seal },
+        clarke_lo: if a.has_clarke_bounds { a.clarke_lo } else { b.clarke_lo },
+        clarke_hi: if a.has_clarke_bounds { a.clarke_hi } else { b.clarke_hi },
+        has_clarke_bounds: a.has_clarke_bounds && b.has_clarke_bounds,
     }
 }
 
@@ -21098,6 +21375,15 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             info.strat_ns = epi40_ns_join(c, info.strat_ns, EPI41_LOC_STRAT_NS[li as usize])
             if EPI41_LOC_GROUP_ID[li as usize] >= 0 { info.group_id = EPI41_LOC_GROUP_ID[li as usize] }
             if EPI41_LOC_Q_FRAC[li as usize] >= 0 { info.q_frac = EPI41_LOC_Q_FRAC[li as usize] }
+            if EPI42_LOC_REFUSED_KIND[li as usize] > 0 { info.refused_kind = EPI42_LOC_REFUSED_KIND[li as usize] }
+            if EPI42_LOC_SYNDROME_ORD[li as usize] > 0 { info.syndrome_order = EPI42_LOC_SYNDROME_ORD[li as usize] }
+            if EPI42_LOC_T_NOW[li as usize] >= 0 { info.t_now = EPI42_LOC_T_NOW[li as usize] }
+            if EPI42_LOC_T_SEAL[li as usize] >= 0 { info.t_seal = EPI42_LOC_T_SEAL[li as usize] }
+            if EPI42_LOC_HAS_CLARKE[li as usize] {
+                info.clarke_lo = EPI42_LOC_CLARKE_LO[li as usize]
+                info.clarke_hi = EPI42_LOC_CLARKE_HI[li as usize]
+                info.has_clarke_bounds = true
+            }
         }
         return info
     }
@@ -21123,7 +21409,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             }
             None => {}
         }
-        return epi40_eval_opt(c, e.left, depth + 1)
+        var fi = epi40_eval_opt(c, e.left, depth + 1)
+        fi.refused_kind = 0
+        fi.syndrome_order = 0
+        return fi
     }
     if k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
         return epi40_eval_opt(c, e.left, depth + 1)
@@ -21157,7 +21446,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
         return acc
     }
     if k == ExprKind::ExprBinary {
-        return epi40_join(c, epi40_eval_opt(c, e.left, depth + 1), epi40_eval_opt(c, e.right, depth + 1))
+        var bi = epi40_join(c, epi40_eval_opt(c, e.left, depth + 1), epi40_eval_opt(c, e.right, depth + 1))
+        bi.refused_kind = 0
+        bi.syndrome_order = 0
+        return bi
     }
     if k == ExprKind::ExprIf {
         let cond_i = epi40_eval_opt(c, e.left, depth + 1)
@@ -21369,6 +21661,108 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 si.flags = si.flags & (0 - 1 - 1024)
                 return si
             }
+            if name_eq_lit(cname, "witness_syndrome_1moment_only") {
+                var si = epi40_zero()
+                si.syndrome_order = 1
+                return si
+            }
+            if name_eq_lit(cname, "witness_syndrome_2moment") {
+                var si = epi40_zero()
+                si.syndrome_order = 2
+                return si
+            }
+            if name_eq_lit(cname, "tape_allocated_primal") {
+                var si = epi40_zero()
+                si.flags = si.flags | 2048
+                return si
+            }
+            if name_eq_lit(cname, "adjoint_o1_raw_ste") {
+                var ci = epi40_zero()
+                ci.flags = 8192 | 4096
+                return ci
+            }
+            if name_eq_lit(cname, "adjoint_o1_clarke_step") {
+                var ci = epi40_zero()
+                ci.flags = 8192
+                let sp = epi42_const_int_val(c, a2_opt)
+                let jp = epi42_const_int_val(c, a3_opt)
+                if sp.0 && jp.0 {
+                    let rad = if jp.1 >= 0 { jp.1 } else { 0 - jp.1 }
+                    let lo = sp.1 - rad
+                    let hi = sp.1 + rad
+                    ci.clarke_lo = lo
+                    ci.clarke_hi = hi
+                    ci.has_clarke_bounds = true
+                    if lo <= 0 && hi >= 0 {
+                        ci.flags = ci.flags | 16384
+                    } else {
+                        ci.flags = ci.flags | 32768
+                    }
+                } else {
+                    ci.flags = ci.flags | 32768
+                }
+                return ci
+            }
+            if name_eq_lit(cname, "clarke_tube_literal") {
+                var ci = epi40_zero()
+                ci.flags = 8192
+                let lp = epi42_const_int_val(c, a0_opt)
+                let hp = epi42_const_int_val(c, a1_opt)
+                if lp.0 && hp.0 {
+                    ci.clarke_lo = lp.1
+                    ci.clarke_hi = hp.1
+                    ci.has_clarke_bounds = true
+                    if lp.1 <= 0 && hp.1 >= 0 {
+                        ci.flags = ci.flags | 16384
+                    } else {
+                        ci.flags = ci.flags | 32768
+                    }
+                } else {
+                    ci.flags = ci.flags | 32768
+                }
+                return ci
+            }
+            if name_eq_lit(cname, "clarke_join") {
+                let ia = epi40_eval_opt(c, a0_opt, depth + 1)
+                let ib = epi40_eval_opt(c, a1_opt, depth + 1)
+                var ci = epi40_zero()
+                ci.flags = ((ia.flags | ib.flags) & 4096) | 8192
+                if (ci.flags & 4096) != 0 {
+                    return ci
+                }
+                if ia.has_clarke_bounds && ib.has_clarke_bounds {
+                    let lo = ia.clarke_lo + ib.clarke_lo
+                    let hi = ia.clarke_hi + ib.clarke_hi
+                    ci.clarke_lo = lo
+                    ci.clarke_hi = hi
+                    ci.has_clarke_bounds = true
+                    if lo <= 0 && hi >= 0 {
+                        ci.flags = ci.flags | 16384
+                    } else {
+                        ci.flags = ci.flags | 32768
+                    }
+                } else if ((ia.flags | ib.flags) & 16384) != 0 && ((ia.flags & ib.flags) & 32768) == 0 {
+                    ci.flags = ci.flags | 16384
+                } else {
+                    ci.flags = ci.flags | 32768
+                }
+                return ci
+            }
+            if name_eq_lit(cname, "refuse_moral_collider")
+                || name_eq_lit(cname, "refuse_mendelian_tail")
+                || name_eq_lit(cname, "refuse_tube_straddle")
+                || name_eq_lit(cname, "refuse_clarke_ambiguity") {
+                var ri = epi40_zero()
+                if name_eq_lit(cname, "refuse_moral_collider") { ri.refused_kind = 1 }
+                else if name_eq_lit(cname, "refuse_mendelian_tail") { ri.refused_kind = 2 }
+                else if name_eq_lit(cname, "refuse_tube_straddle") { ri.refused_kind = 3 }
+                else { ri.refused_kind = 4 }
+                let tn = epi42_const_int_val(c, a0_opt)
+                let ts = epi42_const_int_val(c, a1_opt)
+                if tn.0 { ri.t_now = tn.1 }
+                if ts.0 { ri.t_seal = ts.1 }
+                return ri
+            }
         }
         var acc = epi40_zero()
         var arg_ns: [i64; 16] = [0; 16]
@@ -21388,6 +21782,8 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 }
             }
         }
+        acc.refused_kind = 0
+        acc.syndrome_order = 0
         if named {
             let fidx = epi40_fn_find(cname)
             if fidx >= 0 {
@@ -21405,6 +21801,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                         acc.moral_mask = acc.moral_mask | epi41_intern_clique(inst_c)
                     }
                     ci_idx = ci_idx + 1
+                }
+                let rk = EPI42_FN_RET_REFUSED_KIND[fidx as usize]
+                if rk > 0 {
+                    acc.refused_kind = rk
                 }
             }
         }
@@ -21731,7 +22131,7 @@ fn epi41_capture_ret_struct(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64
     }
 }
 
-fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
+fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
     var target_name = s.name
     var has_target = (s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar)
     if s.kind == StmtKind::StmtAssign {
@@ -21746,7 +22146,31 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
         }
     }
     if !has_target { return }
+    let cval = epi42_const_int_val(c, s.expr)
+    epi42_const_set(target_name, cval.0, cval.1)
     var info = epi40_eval_opt(c, s.expr, 0)
+    if !epi40_in_epistemic_stdlib(c) {
+        if s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar {
+            epi42_mark_ident_consumed(s.expr)
+            if info.refused_kind > 0 {
+                if name_eq_lit(target_name, "_") {
+                    checker_report_error_at_inplace(c, s.span, 383, 0, 0, 0)
+                } else {
+                    epi42_pend_push(target_name, info.refused_kind, s.span)
+                }
+            }
+        } else if s.kind == StmtKind::StmtAssign {
+            let pidx = epi42_pend_find(target_name)
+            if pidx >= 0 && !EPI42_PEND_CONSUMED[pidx as usize] && EPI42_PEND_KIND[pidx as usize] > 0 {
+                EPI42_PEND_CONSUMED[pidx as usize] = true
+                checker_report_error_at_inplace(c, s.span, 383, 0, 0, 0)
+            }
+            epi42_mark_ident_consumed(s.expr)
+            if info.refused_kind > 0 {
+                epi42_pend_push(target_name, info.refused_kind, s.span)
+            }
+        }
+    }
     let act_cm = epi41_cur_clique_mask()
     if info.ns != 0 && (info.flags & 8) == 0 {
         let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
@@ -21776,6 +22200,13 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
                 strat_ns: EPI41_LOC_STRAT_NS[prev_i as usize],
                 group_id: EPI41_LOC_GROUP_ID[prev_i as usize],
                 q_frac: EPI41_LOC_Q_FRAC[prev_i as usize],
+                refused_kind: EPI42_LOC_REFUSED_KIND[prev_i as usize],
+                syndrome_order: EPI42_LOC_SYNDROME_ORD[prev_i as usize],
+                t_now: EPI42_LOC_T_NOW[prev_i as usize],
+                t_seal: EPI42_LOC_T_SEAL[prev_i as usize],
+                clarke_lo: EPI42_LOC_CLARKE_LO[prev_i as usize],
+                clarke_hi: EPI42_LOC_CLARKE_HI[prev_i as usize],
+                has_clarke_bounds: EPI42_LOC_HAS_CLARKE[prev_i as usize],
             }
             let rhs_flags = info.flags
             info = epi40_join(c, prev, info)
@@ -21791,6 +22222,10 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
 fn epi40_note_return(c: *mut Checker, opt: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
     if epi40_in_epistemic_stdlib(c) { return }
     let ri = epi40_eval_opt(c, opt, 0)
+    if ri.refused_kind > 0 {
+        EPI42_CUR_FN_RET_REFUSED_KIND = ri.refused_kind
+        epi42_mark_ident_consumed(opt)
+    }
     if ri.ns != 0 && (ri.flags & 8) == 0 {
         var rcls = ri.sel_class
         let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
@@ -21808,8 +22243,13 @@ fn epi40_finish_fn_summary(c: *mut Checker, fn_name: Name, body: Block) with Mut
     if epi40_is_intrinsic_boundary_fn(fn_name) { return }
     var ret_cls = EPI40_CUR_FN_RET_SEL_CLASS
     var ret_cm = EPI41_CUR_FN_RET_CLIQUE_MASK | EPI41_GUARD_CLIQUE_MASK
+    var ret_rk = EPI42_CUR_FN_RET_REFUSED_KIND
     if epi40_type_carries_obs(c, (*c).current_return_type, 0) {
         let ti = epi40_eval_block_direct(c, body, 0)
+        if ti.refused_kind > 0 {
+            if ret_rk == 0 { ret_rk = ti.refused_kind }
+            epi42_mark_block_tail_consumed(Some(Box::new(body)))
+        }
         if ti.ns != 0 && (ti.flags & 8) == 0 {
             ret_cls = epi40_class_join(ret_cls, ti.sel_class)
             ret_cm = ret_cm | ti.moral_mask
@@ -21831,10 +22271,11 @@ fn epi40_finish_fn_summary(c: *mut Checker, fn_name: Name, body: Block) with Mut
             }
         }
     }
-    if ret_cls > 0 || ret_cm != 0 || EPI41_CUR_FN_RET_FLD_N > 0 || EPI40_CUR_FN_REQ_MEAN_MASK != 0 || EPI40_CUR_FN_REQ_COV_MASK != 0 {
+    if ret_cls > 0 || ret_cm != 0 || ret_rk > 0 || EPI41_CUR_FN_RET_FLD_N > 0 || EPI40_CUR_FN_REQ_MEAN_MASK != 0 || EPI40_CUR_FN_REQ_COV_MASK != 0 {
         epi40_fn_set(fn_name, ret_cls, EPI40_CUR_FN_REQ_MEAN_MASK, EPI40_CUR_FN_REQ_COV_MASK)
         let fidx = epi40_fn_find(fn_name)
         if fidx >= 0 {
+            EPI42_FN_RET_REFUSED_KIND[fidx as usize] = ret_rk
             var fn_cn: i64 = 0
             var cid: i64 = 0
             while cid < EPI41_CLIQUE_N && cid < 62 && fn_cn < 8 {
@@ -21925,6 +22366,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     let a2 = expr_list_head(r2)
     let r3 = expr_list_tail(r2)
     let a3 = expr_list_head(r3)
+    let r4 = expr_list_tail(r3)
+    let a4 = expr_list_head(r4)
+    let r5 = expr_list_tail(r4)
+    let a5 = expr_list_head(r5)
 
     // E378: sealed N-26 group-level sources cannot be re-referenced after seal_fold_group
     if name_eq_lit(cname, "seal_fold_group") {
@@ -22098,6 +22543,136 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let bi = epi40_eval_opt(c, a1, 0)
         if ((ai.flags | bi.flags) & 1) != 0 {
             checker_report_error_at_inplace(c, e.span, 374, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-042 E381: O(1) reversible adjoint requires a `reversible fn` kernel and zero activation tape
+    if name_eq_lit(cname, "adjoint_o1_raw_ste") || name_eq_lit(cname, "adjoint_o1_clarke_step") {
+        var step_ok = false
+        match a0 {
+            Some(sx) => {
+                let sname = rev_callee_leaf_name(&(*sx))
+                if ast_rev_is_fn(sname) { step_ok = true }
+            }
+            None => {}
+        }
+        let st_i = epi40_eval_opt(c, a1, 0)
+        if !step_ok || (st_i.flags & 2048) != 0 {
+            checker_report_error_at_inplace(c, e.span, 381, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-042 E382: raw STE or zero-straddling Clarke quantization tube refused at descent certification
+    if name_eq_lit(cname, "certify_descent_step") {
+        let gi = epi40_eval_opt(c, a0, 0)
+        if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+            checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-042 E383: fallback dose on RefusedObligation forbidden
+    if name_eq_lit(cname, "unwrap_or_default_dose") {
+        epi42_mark_ident_consumed(a0)
+        checker_report_error_at_inplace(c, e.span, 383, 0, 0, 0)
+        return
+    }
+
+    // ADR-042 E384 / E382: mechanism-matched constructive prescription strictly before seal_irrevocable
+    if name_eq_lit(cname, "prescribe_mediator_stratification")
+        || name_eq_lit(cname, "prescribe_el_genotyping")
+        || name_eq_lit(cname, "prescribe_optimal_tdm_window")
+        || name_eq_lit(cname, "prescribe_precision_refinement") {
+        epi42_mark_ident_consumed(a0)
+        let ri = epi40_eval_opt(c, a0, 0)
+        if name_eq_lit(cname, "prescribe_mediator_stratification") {
+            let dt = epi42_const_int_val(c, a2)
+            let tn = epi42_const_int_val(c, a3)
+            let ts = epi42_const_int_val(c, a4)
+            var bad = ri.refused_kind != 1
+            if dt.0 && tn.0 && ts.0 {
+                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
+                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            }
+            if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
+            return
+        }
+        if name_eq_lit(cname, "prescribe_el_genotyping") {
+            let evsi = epi42_const_int_val(c, a2)
+            let dt = epi42_const_int_val(c, a3)
+            let tn = epi42_const_int_val(c, a4)
+            let ts = epi42_const_int_val(c, a5)
+            var bad = ri.refused_kind != 2
+            if evsi.0 && evsi.1 <= 0 { bad = true }
+            if dt.0 && tn.0 && ts.0 {
+                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
+                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            }
+            if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
+            return
+        }
+        if name_eq_lit(cname, "prescribe_optimal_tdm_window") {
+            let gi = epi40_eval_opt(c, a1, 0)
+            if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+                checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
+                return
+            }
+            let cand = epi42_const_int_val(c, a2)
+            let dt = epi42_const_int_val(c, a3)
+            let tn = epi42_const_int_val(c, a4)
+            let ts = epi42_const_int_val(c, a5)
+            var bad = ri.refused_kind != 3
+            if cand.0 && dt.0 && tn.0 && ts.0 {
+                if dt.1 < 0 || cand.1 < tn.1 || (cand.1 + dt.1 >= ts.1) { bad = true }
+                if ri.t_seal >= 0 && (cand.1 + dt.1 >= ri.t_seal) { bad = true }
+            }
+            if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
+            return
+        }
+        // prescribe_precision_refinement
+        let bits = epi42_const_int_val(c, a1)
+        let dt = epi42_const_int_val(c, a2)
+        let tn = epi42_const_int_val(c, a3)
+        let ts = epi42_const_int_val(c, a4)
+        var bad = ri.refused_kind != 4
+        if bits.0 && bits.1 <= 0 { bad = true }
+        if dt.0 && tn.0 && ts.0 {
+            if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
+            if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+        }
+        if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
+        return
+    }
+
+    // ADR-042 E385: Injective packing, signed i64 non-overflow, and 2-moment witness for O(1) decode
+    if name_eq_lit(cname, "pack_obs_syndrome") {
+        let ps = epi42_const_int_val(c, a2)
+        let sp = epi42_const_int_val(c, a3)
+        if !ps.0 || !sp.0 || ps.1 <= 0 || sp.1 < 0 || ps.1 <= 2 * sp.1 {
+            checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "witness_syndrome_2moment") {
+        let ht = epi42_const_int_val(c, a2)
+        let ma = epi42_const_int_val(c, a3)
+        if !ht.0 || !ma.0 || ht.1 <= 0 || ma.1 <= 0 {
+            checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
+            return
+        }
+        let tri = (ht.1 * (ht.1 + 1)) / 2 + 1
+        let max_lim = 4611686018427387904 / tri
+        if ma.1 >= max_lim {
+            checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "decode_syndrome_o1") {
+        let wi = epi40_eval_opt(c, a0, 0)
+        if wi.syndrome_order != 2 {
+            checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
         }
         return
     }
@@ -30453,6 +31028,11 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 377 { print("individual safety decision uses collapsed population-mean estimand or unstratified Gaussian tail") }
     else if code == 378 { print("post-fold reference to sealed group-level source loses cross-observation covariance") }
     else if code == 379 { print("fixed-point scale mismatch or unwitnessed qlift_rn quantization deadzone in reversible forensic lane") }
+    else if code == 381 { print("non-reversible primal or dynamic activation tape inside O(1) reversible adjoint") }
+    else if code == 382 { print("uncertified straight-through gradient or zero-straddling Clarke quantization tube in descent/window certification") }
+    else if code == 383 { print("linear RefusedObligation dropped silently or bypassed via uncertified fallback dose") }
+    else if code == 384 { print("prescription mechanism mismatch for RefusedObligation or futile post-seal assay turnaround") }
+    else if code == 385 { print("non-injective syndrome packing, missing second moment, or i64 syndrome overflow risk in O(1) forensic decode") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -30497,6 +31077,21 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 379 {
         print("   |\n   = help: lift inputs to the lane FixedQ width via `q_lane_from_int` and witness forensic uniqueness with `attach_reversible_transcript`\n")
+    }
+    else if code == 381 {
+        print("   |\n   = help: pass a pure `reversible fn` kernel with stack/register state instead of a `tape_allocated_primal` trace\n")
+    }
+    else if code == 382 {
+        print("   |\n   = help: propagate `adjoint_o1_clarke_step` + `clarke_join` intervals that strictly exclude zero (`0 not in [lo, hi]`)\n")
+    }
+    else if code == 383 {
+        print("   |\n   = help: consume every `RefusedObligation` with a matching `prescribe_*` eliminator or return it explicitly\n")
+    }
+    else if code == 384 {
+        print("   |\n   = help: match `MendelianTail -> prescribe_el_genotyping`, `TubeStraddle -> prescribe_optimal_tdm_window`, with arrival < `t_seal`\n")
+    }
+    else if code == 385 {
+        print("   |\n   = help: pack with `pack_stride > 2*span`, verify `T*(T+1)/2 * max_abs < 2^62`, and supply a 2-moment `witness_syndrome_2moment`\n")
     }
 }
 
@@ -30543,11 +31138,26 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 379 {
         print("   = note: sub-ULP injection lets qlift_rn quantize 54*52429 and 56*52429 into the same bucket 22 (-8 + 74 == -10 + 76 == 66)\n")
     }
+    else if code == 381 {
+        print("   = note: O(1)-memory Feistel adjoint reconstructs primal states via invert without retaining O(T) activation tapes\n")
+    }
+    else if code == 382 {
+        print("   = note: near a qlift_rn half-ULP boundary, STE can report +1 while discrete ΔL flips sign to -4; Clarke intervals enclose every jump\n")
+    }
+    else if code == 383 {
+        print("   = note: silent discards or mean-dose fallbacks expose rare CYP3A4 PM patients (e.g. 30 > 9) without warning\n")
+    }
+    else if code == 384 {
+        print("   = note: an assay arriving at t_now + dt >= t_seal cannot act before irreversible necrosis/hydrolysis latches (E359)\n")
+    }
+    else if code == 385 {
+        print("   = note: two-moment i64 syndromes (R0, R1) locate single-day edits in one closed-form division t* = R1 / R0 without search\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -30830,7 +31440,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -31237,7 +31847,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

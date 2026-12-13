@@ -28,6 +28,7 @@ lean_lib Sounio where
              `SCSelective,
              `SCAnytimeRung3Num,
              `SCNonCommutativeTriad,
+             `SCCyberneticLoop,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

@@ -18,6 +18,7 @@ import SCRev
 import SCSelective
 import SCAnytimeRung3Num
 import SCNonCommutativeTriad
+import SCCyberneticLoop
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -227,3 +228,21 @@ import N26GroupModel
 #print axioms Sounio.SCNonCommutativeTriad.reversible_transcript_unique_single_fault
 #print axioms Sounio.SCNonCommutativeTriad.sumWeightedErr_le_sumL1Eps
 #print axioms Sounio.SCNonCommutativeTriad.backward_quant_tube_decision_invariance
+
+-- ADR-042: Closed-Loop Cybernetic Epistemics (κ × λ × μ).
+#print axioms Sounio.SCCyberneticLoop.packObs_injective_in_band
+#print axioms Sounio.SCCyberneticLoop.packObs_noninjective_counterexample
+#print axioms Sounio.SCCyberneticLoop.syndrome2_rev_involution
+#print axioms Sounio.SCCyberneticLoop.syndrome2_o1_unique_single_fault
+#print axioms Sounio.SCCyberneticLoop.sol_day4_o1_closed_form_recovery
+#print axioms Sounio.SCCyberneticLoop.one_moment_syndrome_ambiguous_time
+#print axioms Sounio.SCCyberneticLoop.two_fault_linear_spoof_caught_by_nonlinear_pireus
+#print axioms Sounio.SCCyberneticLoop.feistel_rev_adjoint_primal_exact
+#print axioms Sounio.SCCyberneticLoop.qlift_no_jump_within_margin
+#print axioms Sounio.SCCyberneticLoop.ste_sign_flip_counterexample
+#print axioms Sounio.SCCyberneticLoop.clarke_quant_tube_encloses_discrete_diff
+#print axioms Sounio.SCCyberneticLoop.clarke_amortized_jump_preserves_sign
+#print axioms Sounio.SCCyberneticLoop.mean_fallback_poisons_rare_mendelian_pm
+#print axioms Sounio.SCCyberneticLoop.tdm_without_genotyping_preserves_mendelian_tail
+#print axioms Sounio.SCCyberneticLoop.optimal_tdm_window_separates_straddling_curves
+#print axioms Sounio.SCCyberneticLoop.post_seal_prescription_futile
