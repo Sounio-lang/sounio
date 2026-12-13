@@ -66,7 +66,7 @@ while IFS=$'\t' read -r id group kind input status stdout stderr product args be
     data=/dev/null
     case $kind in
         compile) data=$work/blobs/$input; cmd=("$vm" "$work/l2.spb" 268435456) ;;
-        seed) rm -f seed.elf; cmd=("$seed" "$work/blobs/$input" "$PWD/seed.elf") ;;
+        seed) rm -f seed.elf; cmd=("$seed" "../../blobs/$input" "../seed.elf") ;;
         native|seedrun)
             exe=$input
             [[ $kind == native ]] || exe=seed.elf
@@ -118,6 +118,7 @@ if [[ -n ${L2_EVIDENCE_DIR:-} ]]; then
     cp ../cpp/observed.tsv "$L2_EVIDENCE_DIR/cpp.tsv"; cp ../cpp/streams.tsv "$L2_EVIDENCE_DIR/cpp-streams.tsv"
 fi
 cmp observed.tsv ../cpp/observed.tsv
+cmp streams.tsv ../cpp/streams.tsv
 [[ $cpp_rc == 0 && $sio_rc == 0 ]] || { echo "C++ status $cpp_rc, Sounio status $sio_rc" >&2; exit 1; }
 case $mode in
     --return-only) verdict=L2_RETURN_PASS ;;

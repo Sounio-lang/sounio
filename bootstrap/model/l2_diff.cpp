@@ -136,7 +136,7 @@ int main(int argc, char** argv) try {
             args = {argv[4], argv[5], "268435456"};
         } else if (kind == "seed") {
             fs::remove("seed.elf");
-            args = {argv[6], (blobs / input).string(), fs::absolute("seed.elf").string()};
+            args = {argv[6], "../../blobs/" + input, "../seed.elf"};
         } else {
             require(kind == "native" || kind == "seedrun", "unknown operation");
             auto exe = fs::absolute(seed ? "seed.elf" : input);
