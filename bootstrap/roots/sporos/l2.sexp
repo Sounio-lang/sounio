@@ -1,4 +1,4 @@
-; L2 in L1. Compile i64 functions with up to six parameters to Linux x86-64 ELF.
+; L2 in L1. Compile i64 functions with up to 32 parameters to Linux x86-64 ELF.
 ; Helpers precede main. Collect signatures before emitting any function body.
 ; let and var bindings become visible after their initializers. Only var is writable.
 ; Expressions use integer literals, locals, parentheses, checked arithmetic,
@@ -57,24 +57,24 @@
 (data local-writable i8 256)
 (data local-count i64 1)
 (data loop-local-base i64 1)
-(data function-names i8 4096) ; 64 slots of 64 bytes
-(data function-lengths i64 64)
-(data function-offsets i64 64)
-(data function-arities i64 64)
-(data function-parameter-types i8 512) ; 64 rows of eight bytes
-(data function-results i8 64)
-(data function-effects i8 65) ; includes main at the end
-(data function-declared-effects i8 65)
+(data function-names i8 131072) ; 2048 slots of 64 bytes
+(data function-lengths i64 2048)
+(data function-offsets i64 2048)
+(data function-arities i64 2048)
+(data function-parameter-types i8 65536) ; 2048 rows of 32 bytes
+(data function-results i8 2048)
+(data function-effects i8 2049) ; includes main at the end
+(data function-declared-effects i8 2049)
 (data current-function i64 1)
 (data call-count i64 1)
 (data call-sites i8 65536)
-(data call-callers i8 16384)
-(data call-targets i8 16384)
+(data call-callers i64 16384)
+(data call-targets i64 16384)
 (data function-count i64 1)
-(data parameter-names i8 384) ; six slots of 64 bytes
-(data parameter-lengths i64 6)
+(data parameter-names i8 2048) ; 32 slots of 64 bytes
+(data parameter-lengths i64 32)
 (data parameter-count i64 1)
-(data parameter-types i8 6) ; zero for i64, one for string
+(data parameter-types i8 32) ; zero for i64, one for string
 (data global-names i8 65536) ; 1024 slots of 64 bytes
 (data global-name-lengths i64 1024)
 (data global-counts i64 1024) ; zero identifies a scalar
@@ -406,18 +406,21 @@
   (code-dword (add 16 (shl (sub (sub (ld64 parameter-count) 1) slot) 3))))
 
 (word emit-call (slot arity) 0
-  (local call)
+  (local call stack-bytes)
   (set call (ld64 call-count))
   ; Every call uses at least five bytes of the 64 KiB code buffer.
   (code-byte 0xe8)
   (st32 (ld64 code-length) (add call-sites (shl call 2)))
-  (st8 (ld64 current-function) (add call-callers call))
-  (st8 slot (add call-targets call))
+  (st64 (ld64 current-function) (add call-callers (shl call 3)))
+  (st64 slot (add call-targets (shl call 3)))
   (st64 (add call 1) call-count)
   (code-dword 0)
-  (if (ne arity 0)
-    (do (code-byte 0x48) (code-byte 0x83) (code-byte 0xc4)
-        (code-byte (shl arity 3)))) ; add rsp, arity * 8
+  (set stack-bytes (shl arity 3))
+  (if stack-bytes
+    (do (code-byte 0x48) ; add rsp, arity * 8
+        (if (ltu stack-bytes 128)
+          (do (code-byte 0x83) (code-byte 0xc4) (code-byte stack-bytes))
+          (do (code-byte 0x81) (code-byte 0xc4) (code-dword stack-bytes)))))
   (if (ld8 (add function-results slot)) (code-byte 0x50)))
 
 (word emit-rax-literal (value) 0
@@ -691,7 +694,7 @@
 (word read-call (slot depth) 0
   (local arity i types)
   (set arity (ld64 (function-arity-address slot)))
-  (set types (add function-parameter-types (shl slot 3)))
+  (set types (add function-parameter-types (shl slot 5)))
   (if (ne arity 0)
     (do (if (leu 256 depth) (exit 1))
         (set i 0)
@@ -1250,7 +1253,7 @@
 (word read-parameter () 0
   (local slot length)
   (set slot (ld64 parameter-count))
-  (if (leu 6 slot) (exit 1))
+  (if (leu 32 slot) (exit 1))
   (skip-space)
   (read-name)
   (if (bor (reserved-name) (ne (find-parameter) -1)) (exit 1))
@@ -1485,14 +1488,14 @@
   (read-next-function-name)
   (while (eq (main-name) 0)
     (set slot (ld64 function-count))
-    (if (leu 64 slot) (exit 1))
+    (if (leu 2048 slot) (exit 1))
     (if (bor (reserved-name) (bor (ne (find-function) -1) (ne (find-global) -1))) (exit 1))
     (set length (ld64 name-length))
     (copy name-buffer (function-name slot) length)
     (st64 length (function-length-address slot))
     (read-signature)
     (st64 (ld64 parameter-count) (function-arity-address slot))
-    (copy parameter-types (add function-parameter-types (shl slot 3)) (ld64 parameter-count))
+    (copy parameter-types (add function-parameter-types (shl slot 5)) (ld64 parameter-count))
     (st8 (ld64 returns-value) (add function-results slot))
     (st64 (add slot 1) function-count)
     (skip-body)
@@ -1509,7 +1512,7 @@
   (set call 0)
   (while (ltu call (ld64 call-count))
     (set site (ld32 (add call-sites (shl call 2))))
-    (set slot (ld8 (add call-targets call)))
+    (set slot (ld64 (add call-targets (shl call 3))))
     (st32 (sub (ld64 (function-offset-address slot)) (add site 4)) (add code site))
     (set call (add call 1))))
 
@@ -1522,8 +1525,8 @@
     (set changed 0)
     (set call 0)
     (while (ltu call (ld64 call-count))
-      (set caller (ld8 (add call-callers call)))
-      (set target (ld8 (add call-targets call)))
+      (set caller (ld64 (add call-callers (shl call 3))))
+      (set target (ld64 (add call-targets (shl call 3))))
       (set declared (ld8 (add function-declared-effects caller)))
       (set required (ld8 (add function-effects target)))
       (if declared

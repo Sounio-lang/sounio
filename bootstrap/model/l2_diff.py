@@ -51,9 +51,12 @@ PRINT_NOT_CORPUS_SHA256 = "592e74fb46525dd2adbd7477a717f5f19a4dc948ed6ba963c6429
 FORWARD_CALL_CORPUS_SHA256 = "6a90c3f9ad9e398e90440b1b131d507b55e51d26cf779554ad835ba7507b8c82"
 BOOL_COMPARISON_CORPUS_SHA256 = "d433b209b6f8f5521a7678492f9a6a3502562fb9bf81939623927a02533b749e"
 STRING_PARAMETER_CORPUS_SHA256 = "e08ff20e3aaf464f4c1db88a8fdf055f2e9b97b518f49841cd40f2a35a732bd3"
+HELPER_CAPACITY_CORPUS_SHA256 = "72c67a1fead4dd77393fdf3e0d9937dced06d42958bfad26aba1b262cc4f68a6"
+PARAMETER_CAPACITY_CORPUS_SHA256 = "1c5ec5d5968db4a750d8653669f00dba57a5b42d4efec9694a601317adcb7b81"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
-MAX_HELPERS = 64
+MAX_HELPERS = 2048
+MAX_PARAMETERS = 32
 MAX_LOCALS = 256
 MAX_NAME_BYTES = 64
 MAX_PAREN_DEPTH = 256
@@ -188,7 +191,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                     call_sites.append((len(code), function))
                     code.extend(bytes(4))
                     if arity and arity[0]:
-                        code.extend(bytes((0x48, 0x83, 0xc4, 8 * arity[0])))
+                        stack_bytes = 8 * arity[0]
+                        if stack_bytes < 128:
+                            code.extend(b"\x48\x83\xc4" + bytes((stack_bytes,)))
+                        else:
+                            code.extend(b"\x48\x81\xc4" + struct.pack("<i", stack_bytes))
                     if kind == "call":
                         code.append(0x50)
                 elif kind == "main-frame":
@@ -620,25 +627,12 @@ def check_functions(vm, compiler, souc, work):
     check_native_case(vm, compiler, souc, work, "function-overflow", source,
                       expected, 1, overflow_message("+"))
 
-    helpers = tuple((f"f{i}", (i,)) for i in range(MAX_HELPERS))
-    declarations = b"".join(f"fn {name}() -> i64 {{ {body[0]} }} ".encode("ascii")
-                            for name, body in helpers)
-    last_name, (last_value,) = helpers[-1]
-    source = declarations + f"fn main() -> i64 {{ {last_name}() }}".encode("ascii")
-    expected = expected_expression_elf((("call", last_name),), functions=helpers)
-    actual = run(vm, source, compiler, MEMORY)
-    require(actual == (0, expected), "maximum helpers should emit an exact ELF")
-    program = work / "function-limit.elf"
-    program.write_bytes(actual[1])
-    require(native_result(program) == (last_value, b"", b""), "last helper returned the wrong value")
-
     refused = (
         ("function-unknown", b"fn main() -> i64 { missing() }", True),
         ("function-local-isolation", b"fn f() -> i64 { x } fn main() -> i64 { let x = 9; f() }", True),
         ("function-duplicate", b"fn f() -> i64 { 1 } fn f() -> i64 { 2 } fn main() -> i64 { f() }", False),
         ("function-arity", b"fn f() -> i64 { 2 } fn main() -> i64 { f(1) }", False),
         ("function-after-main", b"fn main() -> i64 { 1 } fn f() -> i64 { 2 }", False),
-        ("function-too-many", declarations + b"fn extra() -> i64 { 1 } fn main() -> i64 { 0 }", False),
     )
     for name, source, check_seed in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
@@ -703,8 +697,6 @@ def check_parameters(vm, compiler, souc, work):
         ("parameter-main", b"fn main(x: i64) -> i64 { x }", False),
         ("argument-missing-comma", b"fn f(x: i64, y: i64) -> i64 { x } fn main() -> i64 { f(1 2) }", False),
         ("argument-trailing-comma", b"fn f(x: i64) -> i64 { x } fn main() -> i64 { f(1,) }", False),
-        ("parameter-limit", b"fn f(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64) -> i64 { a } "
-                            b"fn main() -> i64 { 0 }", False),
     )
     for name, source, check_seed in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
@@ -2233,6 +2225,59 @@ def check_string_parameters(vm, compiler, work):
     return len(fixtures), len(refused), corpus_sha256
 
 
+def check_helper_capacity(vm, compiler, work):
+    # Both the forward target and its caller through main exceed a byte-wide slot.
+    padding = b"".join(f"fn f{i}() {{}} ".encode("ascii") for i in range(MAX_HELPERS - 2))
+    declarations = b"fn first() -> i64 {last()} " + padding + b"fn last() -> i64 with Panic {42} "
+    functions = (("first", (("call", "last"),)),
+                 *((f"f{i}", (), False) for i in range(MAX_HELPERS - 2)),
+                 ("last", (42,)))
+    expected = expected_expression_elf((("call", "first"),), functions=functions)
+    accepted = declarations + b"fn main() -> i64 with Panic {first()}"
+    emitted = check_native_case(vm, compiler, None, work, "maximum-helpers", accepted, expected, 42)
+
+    high_slots = b"".join(f"fn g{i}() {{}} ".encode("ascii") for i in range(257))
+    refused = (
+        ("helper-capacity-exceeded", declarations + b"fn extra() {} fn main() -> i64 {42}"),
+        ("wide-caller-requires-effect",
+         b'fn noisy() with IO {} ' + high_slots
+         + b'fn silent() with Mut {noisy();} fn main() -> i64 {42}'),
+        ("wide-target-requires-effect",
+         b'fn silent() with Mut {noisy();} ' + high_slots
+         + b'fn noisy() with IO {} fn main() -> i64 {42}'),
+        ("wide-main-requires-effect", high_slots
+         + b'fn noisy() with IO {} fn main() -> i64 with Mut {noisy(); 42}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = hashlib.sha256(emitted).hexdigest()
+    require(corpus_sha256 == HELPER_CAPACITY_CORPUS_SHA256, "the published maximum-helper ELF changed")
+    return len(refused), corpus_sha256
+
+
+def check_parameter_capacity(vm, compiler, work):
+    digest = hashlib.sha256()
+    for count in (7, 15, 16, MAX_PARAMETERS):
+        params = ", ".join(f"a{i}: i64" for i in range(count))
+        values = tuple(range(1, count + 1))
+        args = ", ".join(map(str, values))
+        source = (f"fn f({params}) -> i64 {{ a0 - a{count - 1} }} "
+                  f"fn main() -> i64 {{ {43 - count} - f({args}) }}").encode("ascii")
+        body = (("parameter", count, 0), ("parameter", count, count - 1), "-")
+        postfix = (43 - count, *values, ("call", "f", count), "-")
+        expected = expected_expression_elf(postfix, functions=(("f", body),))
+        digest.update(check_native_case(vm, compiler, None, work, f"arity-{count}", source, expected, 42))
+
+    params = ", ".join(f"a{i}: i64" for i in range(MAX_PARAMETERS + 1))
+    too_wide = f"fn f({params}) -> i64 {{ a0 }} fn main() -> i64 {{ 42 }}".encode("ascii")
+    require(run(vm, too_wide, compiler, MEMORY) == (1, b""),
+            "parameter capacity exceeded: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == PARAMETER_CAPACITY_CORPUS_SHA256, "the published wide-call corpus changed")
+    return corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -2366,6 +2411,8 @@ def main():
         forward_accepted, forward_refused, forward_digest = check_forward_calls(vm, compiler, work)
         compare_accepted, compare_refused, compare_digest = check_bool_comparisons(vm, compiler, work)
         string_accepted, string_refused, string_digest = check_string_parameters(vm, compiler, work)
+        capacity_refused, capacity_digest = check_helper_capacity(vm, compiler, work)
+        arity_digest = check_parameter_capacity(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2443,6 +2490,9 @@ def main():
               f"bool_comparison_corpus_sha256={compare_digest} "
               f"string_acceptances={string_accepted} string_refusals={string_refused} "
               f"string_corpus_sha256={string_digest} "
+              f"helper_capacity={MAX_HELPERS} helper_capacity_refusals={capacity_refused} "
+              f"helper_capacity_corpus_sha256={capacity_digest} "
+              f"parameter_capacity={MAX_PARAMETERS} parameter_capacity_corpus_sha256={arity_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
