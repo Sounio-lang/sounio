@@ -46,6 +46,7 @@ BITWISE_CORPUS_SHA256 = "f74388b19a5f59331028158d8b63ae734e63df4eb29f74fe6e9b636
 BODY_IF_CORPUS_SHA256 = "55ae5316d7a4b2db08785312118491e14dca9e997d585d17c26eedb45c4b6adf"
 SHIFT_CAST_CORPUS_SHA256 = "c330a1071065e2e66f0ce6288bea0941d6fed001a2a643d614b9ad5c83e43c1f"
 BOOL_OR_CORPUS_SHA256 = "9d2c3a8d366abb778ae42acd479d8bd519276810a249041317615ac03eb94769"
+BLOCK_LOCAL_CORPUS_SHA256 = "f78621bd808aab9af6aab101cb7762ed5aa7b199a3e511ccf7c934ada7e400de"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -115,8 +116,9 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         code.extend(bytes(4))
 
     def jump_if_false(relation):
-        if relation == "bool":
-            code.extend(bytes.fromhex("58 48 85 c0 0f 84"))
+        if relation in ("bool", "bool-not"):
+            code.extend(bytes.fromhex("58 48 85 c0 0f"))
+            code.append(0x84 if relation == "bool" else 0x85)
         else:
             code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
             code.append(false_jump[relation])
@@ -188,6 +190,21 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                 elif kind == "drop-locals":
                     count, = args
                     code.extend(b"\x48\x81\xc4" + struct.pack("<I", 8 * count))
+                elif kind == "print":
+                    message, = args
+                    code.extend(b"\xe9" + struct.pack("<i", len(message)))
+                    start = len(code)
+                    code.extend(message)
+                    if message:
+                        code.extend(bytes.fromhex("bf 01 00 00 00 48 8d 35"))
+                        code.extend(struct.pack("<i", start - len(code) - 4))
+                        code.extend(b"\xba" + struct.pack("<I", len(message)))
+                        retry = len(code)
+                        code.extend(bytes.fromhex("b8 01 00 00 00 0f 05 48 83 f8 fc 0f 84"))
+                        code.extend(struct.pack("<i", retry - len(code) - 4))
+                        code.extend(bytes.fromhex("48 85 c0 7f 0c") + exit_failure)
+                        code.extend(bytes.fromhex("48 01 c6 48 29 c2 0f 85"))
+                        code.extend(struct.pack("<i", retry - len(code) - 4))
                 elif kind == "global-fill":
                     address, count, stride, value = args
                     code.extend(b"\x48\xb8" + struct.pack("<q", value))
@@ -366,7 +383,7 @@ def reference(souc, text, work, name, expected_status, stderr=b""):
     return execution
 
 
-def check_native_case(vm, compiler, souc, work, name, text, expected, exit_status, stderr=b""):
+def check_native_case(vm, compiler, souc, work, name, text, expected, exit_status, stderr=b"", *, stdout=b""):
     first = run(vm, text, compiler, MEMORY)
     second = run(vm, text, compiler, MEMORY)
     require(first == second == (0, expected),
@@ -374,7 +391,7 @@ def check_native_case(vm, compiler, souc, work, name, text, expected, exit_statu
     output = work / f"{name}.l2.elf"
     output.write_bytes(first[1])
     actual = native_result(output)
-    require(actual == (exit_status, b"", stderr), f"{name}: unexpected native L2 result {actual!r}")
+    require(actual == (exit_status, stdout, stderr), f"{name}: unexpected native L2 result {actual!r}")
     if souc is not None:
         reference(souc, text, work, name, exit_status, stderr)
     return first[1]
@@ -1996,6 +2013,50 @@ def check_block_locals(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == BLOCK_LOCAL_CORPUS_SHA256, "the published scoped local corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
+def check_print_and_not(vm, compiler, work):
+    escaped = b"line\n\r\t\0\"\\!"
+    no = ("no", (("bool-value", (((0,), "bool"),)),))
+    cases = (
+        ("print-escaped-exact-bytes", rb'fn main() -> i64 {print("line\n\r\t\0\"\\\x21"); 42}',
+         (("print", escaped), 42), (), escaped),
+        ("print-empty", b'fn main() -> i64 {print(""); 42}',
+         (("print", b""), 42), (), b""),
+        ("print-under-negated-call", b'fn no() -> bool {false} fn main() -> i64 with IO '
+                                    b'{if !no() {print("yes");} 42}',
+         (("loop-if", (), (((("call", "no"),), "bool-not"),), (("print", b"yes"),)), 42),
+         (no,), b"yes"),
+        ("print-short-circuited", b'fn main() -> i64 {if !true && true {print("dead");} 42}',
+         (("loop-if", (), (((1,), "bool-not"), ((1,), "bool")), (("print", b"dead"),)), 42), (), b""),
+        ("print-recognized-first-branch", b'fn say() with IO {print("one");} '
+                                          b'fn main() -> i64 with IO {if !!true {say();} else {print("dead");} 42}',
+         (("loop-if", (), (((1,), "bool"),), (("unit-call", "say"),), (("print", b"dead"),)), 42),
+         (("say", (("print", b"one"),), False),), b"one"),
+        ("not-return", b'fn invert() -> bool {return !false} fn main() -> i64 {if invert() {42} else {0}}',
+         (("if", (((("call", "invert"),), "bool"),), (42,), (0,)),),
+         (("invert", (("bool-value", (((0,), "bool-not"),)), "return")),), b""),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("print-unknown-escape", rb'fn main() -> i64 {print("\q"); 42}'),
+        ("print-truncated-hex-escape", rb'fn main() -> i64 {print("\x1"); 42}'),
+        ("print-open-string", b'fn main() -> i64 {print("open'),
+        ("print-literal-only", b'fn main() -> i64 {print(42); 42}'),
+        ("print-requires-io", b'fn main() -> i64 with Mut {print("no"); 42}'),
+        ("print-propagates-io", b'fn p() {print("no");} fn main() -> i64 with Mut {p(); 42}'),
+        ("not-needs-boolean", b'fn main() -> i64 {if !42 {0} else {42}}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
     return len(cases), len(refused), digest.hexdigest()
 
 
@@ -2128,6 +2189,7 @@ def main():
         shift_accepted, shift_refused, shift_runtime, shift_digest = check_shifts_and_casts(vm, compiler, work)
         bool_accepted, bool_refused, bool_digest = check_bool_and_or(vm, compiler, work)
         scope_accepted, scope_refused, scope_digest = check_block_locals(vm, compiler, work)
+        print_accepted, print_refused, print_digest = check_print_and_not(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2197,6 +2259,8 @@ def main():
               f"bool_or_overflow_checks=1 bool_or_corpus_sha256={bool_digest} "
               f"block_local_acceptances={scope_accepted} block_local_refusals={scope_refused} "
               f"block_local_corpus_sha256={scope_digest} "
+              f"print_not_acceptances={print_accepted} print_not_refusals={print_refused} "
+              f"print_not_corpus_sha256={print_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

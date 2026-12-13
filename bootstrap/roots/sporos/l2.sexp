@@ -19,6 +19,8 @@
 (text kw-with "with")
 (text effect-mut "Mut")
 (text effect-panic "Panic")
+(text effect-io "IO")
+(text kw-print "print")
 (text kw-let "let")
 (text kw-var "var")
 (text kw-if "if")
@@ -170,14 +172,16 @@
 (word break-name () 1 (streq name-buffer (ld64 name-length) kw-break))
 (word continue-name () 1 (streq name-buffer (ld64 name-length) kw-continue))
 (word return-name () 1 (streq name-buffer (ld64 name-length) kw-return))
+(word print-name () 1 (streq name-buffer (ld64 name-length) kw-print))
 (word main-name () 1 (streq name-buffer (ld64 name-length) kw-main))
 
 (word reserved-name () 1
   (bor (bor (let-name) (var-name))
     (bor (bor (if-name) (else-name))
       (bor (bor (while-name) (bor (return-name) (bor (break-name) (continue-name))))
-        (bor (streq name-buffer (ld64 name-length) kw-true)
-             (streq name-buffer (ld64 name-length) kw-false))))))
+        (bor (print-name)
+          (bor (streq name-buffer (ld64 name-length) kw-true)
+               (streq name-buffer (ld64 name-length) kw-false)))))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -539,13 +543,23 @@
   0)
 
 (word condition-branch (depth false-sites) 1
-  (local opcode)
-  (if (read-bool-atom depth)
+  (local opcode level negated)
+  (set level depth)
+  (set negated 0)
+  (skip-space)
+  (while (band (eq (ld64 lookahead) 33) (ne (ld64 following-byte) 61))
+    (if (leu 256 level) (exit 1))
+    (set level (add level 1))
+    (set negated (bxor negated 1))
+    (advance)
+    (skip-space))
+  (if (read-bool-atom level)
     (do (skip-space)
         (code-byte 0x58)
         (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
-        (code-byte 0x0f) (code-byte 0x84)
+        (code-byte 0x0f) (code-byte (if negated 0x85 0x84))
         (ret (link-branch false-sites))))
+  (if (ne level depth) (exit 1))
   (expression depth)
   (set opcode (false-comparison))
   (expression depth)
@@ -788,10 +802,69 @@
     (advance)
     (if (band (eq (ld64 line-break) 0) (ne (ld64 lookahead) 125)) (exit 1))))
 
+(word read-escaped-byte () 1
+  (local c high low)
+  (set c (ld64 lookahead))
+  (advance)
+  (if (eq c 110) (ret 10))
+  (if (eq c 114) (ret 13))
+  (if (eq c 116) (ret 9))
+  (if (eq c 48) (ret 0))
+  (if (bor (eq c 34) (eq c 92)) (ret c))
+  (if (ne c 120) (exit 1))
+  (set high (hex-digit (ld64 lookahead)))
+  (advance)
+  (set low (hex-digit (ld64 lookahead)))
+  (advance)
+  (if (bor (eq high -1) (eq low -1)) (exit 1))
+  (bor (shl high 4) low))
+
+(word emit-print-write (start length) 0
+  (local retry)
+  (code-byte 0xbf) (code-dword 1) ; stdout
+  (code-byte 0x48) (code-byte 0x8d) (code-byte 0x35) ; lea rsi, [rip + disp32]
+  (code-dword (sub start (add (ld64 code-length) 4)))
+  (code-byte 0xba) (code-dword length)
+  (set retry (ld64 code-length))
+  (code-byte 0xb8) (code-dword 1) ; SYS_write
+  (code-byte 0x0f) (code-byte 0x05)
+  (code-byte 0x48) (code-byte 0x83) (code-byte 0xf8) (code-byte 0xfc) ; cmp rax, -EINTR
+  (code-byte 0x0f) (code-byte 0x84)
+  (code-dword (sub retry (add (ld64 code-length) 4)))
+  (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0)
+  (code-byte 0x7f) (code-byte 12) ; positive write count
+  (emit-exit-one)
+  (code-byte 0x48) (code-byte 0x01) (code-byte 0xc6) ; advance buffer
+  (code-byte 0x48) (code-byte 0x29) (code-byte 0xc2) ; subtract bytes written
+  (code-byte 0x0f) (code-byte 0x85)
+  (code-dword (sub retry (add (ld64 code-length) 4))))
+
+; After parsing the literal into the mapped code segment, skip over its
+; bytes and write them from that location. No heap or stack data is needed.
+(word read-print () 0
+  (local start skip-offset c length)
+  (use-effects 4)
+  (token-byte 34)
+  (code-byte 0xe9)
+  (set skip-offset (reserve-displacement))
+  (set start (ld64 code-length))
+  (while (ne (ld64 lookahead) 34)
+    (set c (ld64 lookahead))
+    (if (bor (eq c -1) (newline c)) (exit 1))
+    (advance)
+    (if (eq c 92) (set c (read-escaped-byte)))
+    (code-byte c))
+  (advance)
+  (token-byte 41)
+  (set length (sub (ld64 code-length) start))
+  (resolve-branch skip-offset)
+  (if length (emit-print-write start length)))
+
 (word unit-call-slot () 1
   (local slot)
   (skip-space)
   (if (bor (ne (ld64 lookahead) 40) (ld64 line-break)) (ret -1))
+  (if (print-name) (ret -2))
   (set slot (find-function))
   (if (eq slot -1) (ret -1))
   (if (ld8 (add function-results slot)) (ret -1))
@@ -802,7 +875,7 @@
   (set slot (unit-call-slot))
   (if (eq slot -1) (ret 0))
   (advance)
-  (read-call slot depth)
+  (if (eq slot -2) (read-print) (read-call slot depth))
   (skip-space)
   (end-statement)
   1)
@@ -1084,7 +1157,8 @@
   (skip-space)
   (read-name)
   (set flag (if (streq name-buffer (ld64 name-length) effect-mut) 1
-              (if (streq name-buffer (ld64 name-length) effect-panic) 2 0)))
+              (if (streq name-buffer (ld64 name-length) effect-panic) 2
+                (if (streq name-buffer (ld64 name-length) effect-io) 4 0))))
   (if (bor (eq flag 0) (ne (band (ld64 declared-effects) flag) 0)) (exit 1))
   (st64 (bor (ld64 declared-effects) flag) declared-effects)
   (skip-space))

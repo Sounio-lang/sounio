@@ -72,11 +72,15 @@ and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
 function still leaves a possible fallthrough path that requires a value.
 
-An optional `with` clause accepts `Mut` and `Panic`. An explicit clause
-must cover global writes (`Mut`) and the effects reported by each called
+An optional `with` clause accepts `Mut`, `Panic`, and `IO`. An explicit clause
+must cover global writes (`Mut`), `print` (`IO`), and the effects reported by each called
 helper. A helper without a clause infers these effects from its body. The
 existing native arithmetic and bounds checks retain their runtime behavior
 independently of this limited effect check.
+The statement `print("...")` writes a string literal to stdout without
+adding a newline. It accepts `\n`, `\r`, `\t`, `\0`, `\"`, `\\`,
+and `\xHH` escapes. The native write loop retries interrupted writes
+and advances the buffer after a partial write.
 A declaration uses `let` for an
 immutable local or `var` for a mutable local, with an optional `: i64`
 annotation and a required initializer. An assignment has the form
@@ -174,7 +178,8 @@ and capacity limits exit 1 during compilation with empty stdout. Every arm of
 a conditional and every loop body are checked during compilation. A conditional
 expression can chain `else if` clauses and requires a final braced `else`.
 Conditions and boolean results can join comparisons, boolean literals,
-and boolean helper calls with `&&` and `||`. All operands are checked at
+and boolean helper calls with `&&` and `||`. A leading `!` negates a
+boolean literal or helper call. All operands are checked at
 compile time. At runtime, `&&` has higher precedence than `||`, and each
 operator evaluates its operands from left to right with short-circuiting.
 The native ELF compares signed operands, runs only the selected conditional arm and
@@ -191,7 +196,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-and boolean corpora.
+boolean, and scoped local corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
