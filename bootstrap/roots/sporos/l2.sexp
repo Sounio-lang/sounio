@@ -1288,6 +1288,13 @@
   (sub (ld64 source-position)
        (add (ne (ld64 lookahead) -1) (ne (ld64 following-byte) -1))))
 
+(word end-command (depth) 0
+  ; Inside a command block, whitespace can separate adjacent commands.
+  (if (band (ne depth 0) (name-start (ld64 lookahead)))
+    (if (whitespace (ld8 (add source-bytes (sub (lookahead-position) 1))))
+      (ret)))
+  (end-statement))
+
 (word next-is-else () 1
   (local position end byte)
   (set position (lookahead-position))
@@ -1350,7 +1357,7 @@
       (do (read-call slot depth)
           (if (ld8 (add function-results slot)) (code-byte 0x58))))) ; pop discarded result
   (skip-space)
-  (end-statement)
+  (end-command depth)
   1)
 
 (forward read-array-shape () 1)
@@ -1440,12 +1447,6 @@
 (word assignment-start () 1
   (band (eq (ld64 lookahead) 61) (ne (ld64 following-byte) 61)))
 
-(word end-assignment (depth) 0
-  ; Command blocks can continue with another whitespace-separated command.
-  (if (eq (band (ne depth 0) (band (name-start (ld64 lookahead))
-                (whitespace (ld8 (add source-bytes (sub (ld64 source-position) 3)))))) 0)
-    (end-statement)))
-
 (word read-indexed-store (slot depth) 0
   (if (lts slot 0)
     (if (eq (ld8 (add local-writable (bnot slot))) 0) (exit 1))
@@ -1454,7 +1455,7 @@
   (emit-indexed-store-address slot)
   (expression depth)
   (require-expression-type 0)
-  (end-assignment depth)
+  (end-command depth)
   (emit-indexed-store slot))
 
 (word read-assignment (depth) 0
@@ -1479,7 +1480,7 @@
   (if (eq type 3)
     (read-bool-expression depth)
     (do (expression depth) (require-expression-type type)))
-  (end-assignment depth)
+  (end-command depth)
   (if global (emit-scalar-store slot) (emit-local-store slot)))
 
 (word jump-to (target) 0

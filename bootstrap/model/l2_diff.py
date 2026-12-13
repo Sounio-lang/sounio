@@ -66,6 +66,7 @@ DISCARD_CALL_CORPUS_SHA256 = "fac684f05df37d95a64ecbbcaf59cf772153f66e1d31f8245d
 PRINT_STRING_CORPUS_SHA256 = "a7ff7b2239a0a292d36bf4fb1f87f028a4a364d264b6308df200cf4848650b35"
 LOCAL_ARRAY_CORPUS_SHA256 = "90acb032daeb84e712334ffdadb6153b1d7d949823bc594c54567e0c80d8b2ba"
 RADIX_MASK_CORPUS_SHA256 = "45fcff5ddc379c436a1725ae9d0c764e94a19081f04b2804c915ef7753dc87eb"
+ADJACENT_CALL_CORPUS_SHA256 = "a7b8f5ea0e475ff99fc9976fc2ce3fe8b731598c6062a482f2c0d7d854999684"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -3027,6 +3028,46 @@ def check_radix_bit_patterns(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_adjacent_calls(vm, compiler, work):
+    scalar = ("global-scalar", GLOBALS_BASE)
+    i = ("load", 0)
+    truth = (((1,), "bool"),)
+    cases = (
+        ("loop-call-before-assignment",
+         b"var N:i64=0; fn step() {N=N+14;} "
+         b"fn main() -> i64 {var i=0; while i<3 {step() i=i+1} N}",
+         (("step", (scalar, 14, "+", ("global-scalar-store", GLOBALS_BASE)), False),),
+         (0, ("while", (i, 3), "<", (("unit-call", "step"), i, 1, "+", ("store", 0))), scalar),
+         True, 8, b""),
+        ("loop-discarded-call-before-return",
+         b"fn f() -> i64 {7} fn main() -> i64 {while true {f() return 42} 0}",
+         (("f", (7,)),),
+         (("while", (), truth, (("call", "f"), ("discard-result",), 42, "return")), 0),
+         False, 0, b""),
+        ("adjacent-output-commands-in-arm",
+         b'fn main() -> i64 {if true {print("a") print_char(98)} 42}',
+         (), (("loop-if", (), truth, (("print", b"a"), 98, ("print-char",))), 42),
+         False, 0, b"ab"),
+    )
+    digest = hashlib.sha256()
+    for name, source, functions, postfix, frame, storage, stdout in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame,
+                                           globals_size=storage)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42, stdout=stdout))
+
+    refused = (
+        ("adjacent-call-needs-gap", b"fn f() {} fn main() -> i64 {while true {f()return 42} 0}"),
+        ("adjacent-top-level-needs-separator", b"fn f() {} fn main() -> i64 {f() return 42}"),
+        ("adjacent-call-needs-command", b"fn f() {} fn main() -> i64 {while true {f() unknown} 0}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == ADJACENT_CALL_CORPUS_SHA256, "the published adjacent call corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_boundaries(vm, compiler, work):
     nesting = b"(" * MAX_PAREN_DEPTH + b"42" + b")" * MAX_PAREN_DEPTH
     source = b"fn main() -> i64 { " + nesting + b" }"
@@ -3182,6 +3223,7 @@ def main():
         string_output_accepted, string_output_refused, string_output_digest = check_print_string(vm, compiler, work)
         local_array_accepted, local_array_refused, local_array_digest = check_local_arrays(vm, compiler, work)
         radix_mask_accepted, radix_mask_refused, radix_mask_digest = check_radix_bit_patterns(vm, compiler, work)
+        adjacent_call_accepted, adjacent_call_refused, adjacent_call_digest = check_adjacent_calls(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3287,6 +3329,8 @@ def main():
               f"local_array_corpus_sha256={local_array_digest} "
               f"radix_mask_acceptances={radix_mask_accepted} radix_mask_refusals={radix_mask_refused} "
               f"radix_mask_corpus_sha256={radix_mask_digest} "
+              f"adjacent_call_acceptances={adjacent_call_accepted} adjacent_call_refusals={adjacent_call_refused} "
+              f"adjacent_call_corpus_sha256={adjacent_call_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

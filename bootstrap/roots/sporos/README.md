@@ -121,8 +121,8 @@ condition, including when either appears inside a conditional block.
 Declarations, assignments,
 `break`, `continue` and `return` end with a semicolon or line break.
 A statement in a loop and a `return` in a function body can also end
-immediately before the closing brace. A scalar or indexed assignment in a command block
-can be followed by a whitespace-separated command on the same line. The closing brace
+immediately before the closing brace. In a command block, a call or an
+assignment can be followed by a whitespace-separated command on the same line. The closing brace
 ends the loop and can be followed by a semicolon. Tokens may be separated
 by ASCII space, tab, CR or LF. A `//` comment between tokens runs to the next
 CR, LF or end of input. Block comments use `/* ... */`, may nest, and must
@@ -232,7 +232,7 @@ single-arm loop conditional, loop `else`, loop `else if`, and expression
 literal corpora, as well as the line comment, block comment, and conjunction
 corpora, as well as the global array, initializer, indexed store, and
 unit helper corpora, plus the bitwise expression, body conditional, shift,
-boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, and radix bit pattern corpora.
+boolean, scoped local, print and negation, forward-call, boolean comparison, string parameter, helper capacity, parameter capacity, f64, boolean parameter, integer output, boolean local, grouped boolean, byte output, assignment syntax, forward global, discarded call, string output, local array, radix bit pattern, and adjacent call corpora.
 It compares both emissions for acceptance cases with independent ELF bytes
 derived from hand-written postfix instructions. It also compares native exit status
 and output, including overflow diagnostics, against fixture expectations.
