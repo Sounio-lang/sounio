@@ -14,3 +14,9 @@ unit coverage, and an end-to-end regression test asserts
 `sounio_check` on the `mcp_hello.sio` fixture is valid despite the
 advisory warnings. This restores `test_sounio_run_hello` and
 `test_sounio_run_rejects_secret_env` on the committed prebuilt.
+
+The legacy text parser now prefers an explicit `error`/`warning` prefix when
+one is present, so an error message that merely contains the word "warning"
+cannot be misclassified as advisory. Deterministic mocked checks cover
+warning-only success, error text containing "warning", nonzero exits, and
+timeouts.
