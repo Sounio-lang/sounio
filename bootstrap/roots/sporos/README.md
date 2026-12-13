@@ -31,21 +31,28 @@ The gate gives evidence for the tested texts and the self-recompilation.
 
 ## Verify L2
 
-Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --no-lean-single`
+Run `MSIZE=268435456 bash bootstrap/model/l2_diff.sh --no-lean-single`
 on Linux x86-64 for the complete gate using independent fixture expectations.
 The gate rebuilds L1 from the shipped L1₀ listing, assembles
 `bootstrap/roots/sporos/l2.sexp` with L1, and checks its SPR1 image with
 `spr1_check`. It reports `L2_NATIVE_PASS` after checking the exact ELF
-bytes, native execution, refusals, and published corpus digests.
+digests, native execution and refusals. Madaros compiles the Sounio verifier.
+A C++23 twin repeats each observation and the gate compares both transcripts.
+The ordered fixtures in `bootstrap/model/l2-corpus/cases.tsv` record the
+case ID, group, operation, input, exit, stdout and stderr digests, product,
+arguments, initial and final files, and environment. Content addresses in
+`inputs.tar.gz` identify source and fixture bytes. The expectations come
+from a passing run of the independently encoded ELF fixtures at
+`2f365b940d8b827d71dde43e01dcdf7281a951e3`.
 Omit `--no-lean-single` to also compare the historical fixtures with the
 pinned `lean_single` seed.
 
-Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --return-only`
+Run `MSIZE=268435456 bash bootstrap/model/l2_diff.sh --return-only`
 to check the explicit-return fixtures independently of the `lean_single`
 seed. This mode checks refusals, exact ELF bytes, and native exit status
 and output against the fixture expectations.
 
-Run `MSIZE=268435456 python3 bootstrap/model/l2_diff.py --code-capacity-only`
+Run `MSIZE=268435456 bash bootstrap/model/l2_diff.sh --code-capacity-only`
 to compare the ELF just inside the 32 MiB code limit byte for byte, execute
 it, and verify that a program just beyond the limit is refused.
 
@@ -56,8 +63,8 @@ on a Linux x86-64 CPU worker with the packet staged in worker-local scratch.
 Both paths below must be new directories.
 
 ```sh
-MSIZE=268435456 python3 bootstrap/model/l2_ddc.py prepare /path/to/packet
-python3 /path/to/packet/l2_ddc.py verify /path/to/packet /path/to/results
+MSIZE=268435456 bash bootstrap/model/l2_ddc.sh prepare /path/to/packet
+bash /path/to/packet/l2_ddc.sh verify /path/to/packet /path/to/results
 ```
 
 Preparation checks the L1 fixed point, validates the L2 SPR1 image and
@@ -69,7 +76,7 @@ the results byte for byte, then repeats through generation 7. The gate
 records function intervals from `--debug-fn-map` and checks that enabling
 the map leaves the ELF bytes unchanged. It writes `receipt.json` and
 `function-intervals.tsv` to the results directory. The independent
-`l2_diff.py --no-lean-single` gate covers the L2 language corpus.
+`l2_diff.sh --no-lean-single` gate covers the L2 language corpus.
 
 ### Supported source
 
