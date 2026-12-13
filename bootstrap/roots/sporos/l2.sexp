@@ -824,6 +824,16 @@
   ; A Linux x86-64 usize preserves the bits of the i64 index.
   (token-byte 93))
 
+(word emit-string-byte () 0
+  (code-byte 0x59) (code-byte 0x58) ; pop rcx (index); pop rax (record)
+  (code-byte 0x8b) (code-byte 0x10) ; mov edx,[rax] (length)
+  (code-byte 0x48) (code-byte 0x39) (code-byte 0xd1) ; cmp rcx,rdx
+  (code-byte 0x72) (code-byte 12) ; unsigned below also rules out negative indices
+  (emit-exit-one)
+  (code-byte 0x48) (code-byte 0x0f) (code-byte 0xbe)
+  (code-byte 0x44) (code-byte 0x08) (code-byte 4) ; movsx rax,byte [rax+rcx+4]
+  (code-byte 0x50))
+
 (word read-string-intrinsic (depth) 0
   (local length-only)
   (if (leu 256 depth) (exit 1))
@@ -841,14 +851,7 @@
   (st64 0 expression-type)
   (if length-only
     (do (code-byte 0x58) (code-byte 0x8b) (code-byte 0) (code-byte 0x50)) ; pop rax; mov eax,[rax]; push rax
-    (do (code-byte 0x59) (code-byte 0x58) ; pop rcx (index); pop rax (record)
-        (code-byte 0x8b) (code-byte 0x10) ; mov edx,[rax] (length)
-        (code-byte 0x48) (code-byte 0x39) (code-byte 0xd1) ; cmp rcx,rdx
-        (code-byte 0x72) (code-byte 12) ; unsigned below also rules out negative indices
-        (emit-exit-one)
-        (code-byte 0x48) (code-byte 0x0f) (code-byte 0xbe)
-        (code-byte 0x44) (code-byte 0x08) (code-byte 4) ; movsx rax,byte [rax+rcx+4]
-        (code-byte 0x50))))
+    (emit-string-byte)))
 
 (word read-f64-bits (depth) 0
   (if (leu 256 depth) (exit 1))
@@ -1296,12 +1299,20 @@
       (do (read-name) (named-primary depth))
       (read-number 0x7fffffffffffffff 0))))
 
+(word postfix (depth) 0
+  (primary depth)
+  (skip-space)
+  (if (eq (ld64 lookahead) 91)
+    (do (require-expression-type 1)
+        (read-index depth)
+        (emit-string-byte))))
+
 (word unary (depth) 0
   (skip-space)
   ; If the statement parser already read the first name, the lookahead
   ; belongs to the token after that operand.
   (if (bor (bor (ld64 pending-name) (ld64 pending-primary)) (ne (ld64 lookahead) 45))
-    (do (primary depth) (ret)))
+    (do (postfix depth) (ret)))
   (if (leu 256 depth) (exit 1))
   (advance)
   (skip-space)
@@ -1908,9 +1919,9 @@
         (st64 1 pending-primary)
         (ret 0)))
   (skip-space)
-  (if (eq (ld64 lookahead) 91)
-    (do (set slot (find-indexed-binding))
-        (read-index depth)
+  (set slot (if (eq (ld64 lookahead) 91) (find-optional-indexed-binding) 1024))
+  (if (ne slot 1024)
+    (do (read-index depth)
         (skip-space)
         (if (assignment-start)
           (do (read-indexed-store slot depth) (ret 1)))
@@ -1971,11 +1982,11 @@
                 (if (bor (let-name) writable)
                   (read-binding writable 0)
                   (do (skip-space)
+                      (set slot (if (eq (ld64 lookahead) 91) (find-optional-indexed-binding) 1024))
                       (if (assignment-start)
                         (read-assignment 0)
-                        (if (eq (ld64 lookahead) 91)
-                          (do (set slot (find-indexed-binding))
-                              (read-index 0)
+                        (if (ne slot 1024)
+                          (do (read-index 0)
                               (skip-space)
                               (if (assignment-start)
                                 (read-indexed-store slot 0)

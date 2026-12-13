@@ -91,6 +91,11 @@ An invalid path or failed open yields an empty string. A read error returns
 the bytes already read. An allocation failure or a file too large for the
 string length field exits with status 42.
 
+A string can be indexed with `s[i]` or `s[i as usize]`. Like
+`str_char_at(s, i)`, it uses a zero-based byte index and sign-extends the
+byte to `i64`. A negative index or an index at or beyond the byte length
+exits with status 1.
+
 A helper takes zero to 32 comma-separated parameters of type `i64`, `f64`, `bool`, or `string`.
 A helper with `-> i64`, `-> f64`, or `-> bool` supplies a value through a final expression or
 explicit `return`. Boolean helper results are normalized to 0 or 1 and

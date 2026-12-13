@@ -73,6 +73,7 @@ STRING_VALUE_CORPUS_SHA256 = "86429ab974a0a09d936fa094b536766385fe8c05cb56358e28
 WRITE_FILE_CORPUS_SHA256 = "b74c01e29949f7011c349fcfcca46c8eae0f82d3e16fed12f511d69771bde243"
 FILE_SIZE_CORPUS_SHA256 = "d3e31a18e89d4b863e3745c072bee43ec6064c009534542480ce269947a7606e"
 READ_FILE_CORPUS_SHA256 = "5e4f1bea89fc0b368dc308759943e91da5b28f0ff5f29c88482a73d1059b6c34"
+STRING_INDEX_CORPUS_SHA256 = "ad363432a7a2f698034c580e576ae4175c3e2e1eda440604da16a8420b7d95ef"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 2048
@@ -3305,6 +3306,54 @@ def check_string_values(vm, compiler, work):
     return len(cases), len(refused), corpus_sha256
 
 
+def check_string_indexes(vm, compiler, work):
+    index = ("string-byte",)
+    load = ("load", 0)
+    cases = (
+        ("string-index-local",
+         b'fn main() -> i64 {let s="*x"; s[0 as usize]}',
+         (("string", b"*x"), load, 0, index), (), True, 42),
+        ("string-index-parameter",
+         b'fn f(s:string) -> i64 {s[1]} fn main() -> i64 {f("x*")}',
+         (("string", b"x*"), ("call", "f", 1)),
+         (("f", (("parameter", 1, 0), 1, index)),), False, 42),
+        ("string-index-literal-nul",
+         rb'fn main() -> i64 {"x\0*"[1]+42}',
+         (("string", b"x\0*"), 1, index, 42, "+"), (), False, 42),
+        ("string-index-signed-byte",
+         rb'fn main() -> i64 {("\xff")[0]+43}',
+         (("string", b"\xff"), 0, index, 43, "+"), (), False, 42),
+        ("string-index-in-if-arm",
+         b'fn main() -> i64 {let s="*"; if true {s[0]} else {0}}',
+         (("string", b"*"), ("if", (((1,), "bool"),), (load, 0, index), (0,))), (), True, 42),
+        ("string-index-negative",
+         b'fn main() -> i64 {"*"[0-1]}',
+         (("string", b"*"), 0, 1, "-", index), (), False, 1),
+        ("string-index-at-length",
+         b'fn main() -> i64 {"*"[1]}',
+         (("string", b"*"), 1, index), (), False, 1),
+        ("string-index-empty",
+         b'fn main() -> i64 {""[0]}',
+         (("string", b""), 0, index), (), False, 1),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions, frame, status in cases:
+        expected = expected_expression_elf(postfix, functions=functions, local_frame=frame)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, status))
+    refused = (
+        ("string-index-float", b'fn main() -> i64 {"*"[0.0]}'),
+        ("string-index-bool", b'fn main() -> i64 {"*"[false]}'),
+        ("string-index-integer-base", b'fn main() -> i64 {42[0]}'),
+        ("string-index-assignment", b'fn main() -> i64 {var s="*"; s[0]=0; 42}'),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == STRING_INDEX_CORPUS_SHA256, "the published string indexing corpus changed")
+    return len(cases), len(refused), corpus_sha256
+
+
 def check_write_file(vm, compiler, work):
     array = b"var DATA:[i8;4]=[0;4]; "
     ptr = ("array-pointer", GLOBALS_BASE)
@@ -3678,6 +3727,7 @@ def main():
         file_accepted, file_refused, file_digest = check_write_file(vm, compiler, work)
         size_accepted, size_refused, size_digest = check_file_size(vm, compiler, work)
         read_accepted, read_refused, read_digest = check_read_file(vm, compiler, work)
+        index_accepted, index_refused, index_digest = check_string_indexes(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -3797,6 +3847,8 @@ def main():
               f"file_size_corpus_sha256={size_digest} "
               f"read_file_acceptances={read_accepted} read_file_refusals={read_refused} "
               f"read_file_corpus_sha256={read_digest} "
+              f"string_index_acceptances={index_accepted} string_index_refusals={index_refused} "
+              f"string_index_corpus_sha256={index_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 
