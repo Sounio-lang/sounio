@@ -26,3 +26,12 @@ DONE ./notes/n26/n26-note.pdf
 |---|---|
 | n26-note.tex | b33dfbf4a213b472d6b0fcff1e80aa39f754fbc1b35bcafda789664cf6783988 |
 | n26-note.pdf | 610da38423560c1ab4c180307be91529cfd41a820cbe9e740ead44ee2941b658 |
+
+## Revision 3 (2026-12-13, after the two-agent check)
+- Fixed: checker wording in clause (2), abstract and condition (d) (replay is under the listed assertions, CE:158); GTC messages (lib.py:4706-4733 at v1.5.1); search-protocol languages per round and per-agent verdicts; t3c_none_iff provenance; group-model prose (fold, not close); arXiv/OSDI DOIs.
+- Built with latexmk/pdflatex, 5 pages, no undefined references, no overfull boxes.
+
+| file | sha256 |
+|---|---|
+| n26-note.tex | a5ef80c1dfd99e039a78cf89013f6cb2340edf42eabded8ce0278512f9587bf8 |
+| n26-note.pdf | 811b05862adfa78ccfce7d4ddc986b7a56568423bdb730b9e3db0fb55abf2861 |
