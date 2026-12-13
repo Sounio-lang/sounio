@@ -64,8 +64,10 @@ reads sign-extend to `i64`; byte assignments require a value from -128
 through 127. A failed check exits with status 1.
 
 A helper takes zero to six comma-separated `name: i64` parameters. A helper
-with `-> i64` supplies a value through a final expression or explicit
-`return expression`. A helper without a return type runs for its effects
+with `-> i64` or `-> bool` supplies a value through a final expression or
+explicit `return`. Boolean helper results are normalized to 0 or 1 and
+are available in conditions and boolean result expressions. A helper
+without a return type runs for its effects
 and is called as a statement. It may fall through its body or use bare
 `return`, including inside a loop. A return inside a loop in a value-returning
 function still leaves a possible fallthrough path that requires a value.
@@ -108,7 +110,7 @@ loop_item   = assignment | loop | loop_if | "break" | "continue" | return_stmt
 loop_if     = "if" condition "{" loop_item* "}"
               ("else" "if" condition "{" loop_item* "}")*
               ["else" "{" loop_item* "}"] [";"]
-return_stmt = "return" expression
+return_stmt = "return" [expression | condition]
 expression = bit_xor ("|" bit_xor)*
 bit_xor    = bit_and ("^" bit_and)*
 bit_and    = shift ("&" shift)*
@@ -122,8 +124,10 @@ primary     = decimal | binary | octal | hexadecimal | identifier | call
 index       = "[" expression ["as" "usize"] "]"
 call        = identifier "(" [expression ("," expression)*] ")"
 conditional = "if" condition "{" expression "}" "else" ("{" expression "}" | conditional)
-condition   = test ("&&" test)*
-test        = expression comparison expression
+condition   = conjunction ("||" conjunction)*
+conjunction = test ("&&" test)*
+test        = expression comparison expression | "true" | "false" | bool_call
+bool_call   = call
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 decimal     = [0-9] ("_"? [0-9])*
 binary      = ("0b" | "0B") [01] ("_"? [01])*
@@ -166,9 +170,10 @@ or remainder by zero. Syntax errors
 and capacity limits exit 1 during compilation with empty stdout. Every arm of
 a conditional and every loop body are checked during compilation. A conditional
 expression can chain `else if` clauses and requires a final braced `else`.
-Conditions in `if` and `while` can join comparisons with `&&`. All
-operands are checked at compile time. The ELF evaluates them left to right
-and stops at the first false comparison.
+Conditions and boolean results can join comparisons, boolean literals,
+and boolean helper calls with `&&` and `||`. All operands are checked at
+compile time. At runtime, `&&` has higher precedence than `||`, and each
+operator evaluates its operands from left to right with short-circuiting.
 The native ELF compares signed operands, runs only the selected conditional arm and
 re-evaluates each loop condition before every iteration. L2 supports a
 combined depth of 256 for nested parentheses, unary minus, conditionals, loops,

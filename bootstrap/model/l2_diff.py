@@ -44,6 +44,7 @@ INDEXED_STORE_CORPUS_SHA256 = "5304af6d2242b733c72933ddc394fc754725367b33d31ffc8
 UNIT_HELPER_CORPUS_SHA256 = "af15374e2c9071ee9f399354869e9103e377e769f5de9c170596bfb61698ff90"
 BITWISE_CORPUS_SHA256 = "f74388b19a5f59331028158d8b63ae734e63df4eb29f74fe6e9b6360d62acab6"
 BODY_IF_CORPUS_SHA256 = "55ae5316d7a4b2db08785312118491e14dca9e997d585d17c26eedb45c4b6adf"
+SHIFT_CAST_CORPUS_SHA256 = "c330a1071065e2e66f0ce6288bea0941d6fed001a2a643d614b9ad5c83e43c1f"
 GLOBALS_BASE = 0x500000
 DIVISION_ZERO_MESSAGES = {"/": b"sounio: division by zero\n", "%": b"sounio: remainder by zero\n"}
 MAX_HELPERS = 64
@@ -113,8 +114,11 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         code.extend(bytes(4))
 
     def jump_if_false(relation):
-        code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
-        code.append(false_jump[relation])
+        if relation == "bool":
+            code.extend(bytes.fromhex("58 48 85 c0 0f 84"))
+        else:
+            code.extend(bytes.fromhex("59 58 48 39 c8 0f"))
+            code.append(false_jump[relation])
         offset = len(code)
         code.extend(bytes(4))
         return offset
@@ -123,6 +127,18 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
         struct.pack_into("<i", code, offset, len(code) - offset - 4)
 
     def false_branches(relation, operands=()):
+        if isinstance(relation, tuple) and relation[0] == "or":
+            true_offsets = []
+            groups = relation[1:]
+            for group in groups[:-1]:
+                failures = false_branches(group)
+                code.append(0xe9)
+                true_offsets.append(len(code))
+                code.extend(bytes(4))
+                patch_forward_jumps(failures)
+            failures = false_branches(groups[-1])
+            patch_forward_jumps(true_offsets)
+            return failures
         comparisons = ((operands, relation),) if isinstance(relation, str) else relation
         branches = []
         for values, operator in comparisons:
@@ -198,6 +214,16 @@ def expected_expression_elf(postfix, *, local_frame=False, functions=(), unary_h
                         code.extend(exit_failure + b"\x88\x02")
                     else:
                         code.extend(bytes.fromhex("48 89 02"))
+                elif kind == "bool-value":
+                    condition, = args
+                    failures = false_branches(condition)
+                    emit((1,))
+                    code.append(0xe9)
+                    end = len(code)
+                    code.extend(bytes(4))
+                    patch_forward_jumps(failures)
+                    emit((0,))
+                    patch_forward_jump(end)
                 elif kind == "loop-if":
                     condition, relation, body, *otherwise = args
                     false_offsets = false_branches(relation, condition)
@@ -1750,7 +1776,6 @@ def check_bitwise(vm, compiler, work):
 
     refused = (
         ("bitwise-missing-right", "42|"),
-        ("bitwise-logical-or-out-of-scope", "if 1<2 || 2<3 {42} else {0}"),
         ("bitwise-logical-and-needs-comparisons", "42&&2"),
         ("bitwise-duplicate-xor", "42^^2"),
         ("bitwise-unknown-value", "42|missing"),
@@ -1853,7 +1878,68 @@ def check_shifts_and_casts(vm, compiler, work):
     for name, source in refused:
         require(run(vm, source, compiler, MEMORY) == (1, b""),
                 f"{name}: expected L2 exit 1 with empty output")
-    return len(cases), len(refused), len(runtime_refused), digest.hexdigest()
+    corpus_sha256 = digest.hexdigest()
+    require(corpus_sha256 == SHIFT_CAST_CORPUS_SHA256, "the published shift and cast corpus changed")
+    return len(cases), len(refused), len(runtime_refused), corpus_sha256
+
+
+def check_bool_and_or(vm, compiler, work):
+    maximum = (1 << 63) - 1
+    n = ("parameter", 1, 0)
+    probe = ("probe", (
+        ("loop-if", (), ("or", (((n, 0), "<"),), (((n, 2), "=="),)), (
+            ("bool-value", (((1,), "bool"),)), "return",
+        )),
+        ("bool-value", (((n, 3), "=="),)), "return",
+    ))
+    cases = (
+        ("or-skips-right-overflow",
+         f"fn main() -> i64 {{if 1<2 || {maximum}+1>0 {{42}} else {{0}}}}".encode("ascii"),
+         (("if", ("or", (((1, 2), "<"),), (((maximum, 1, "+", 0), ">"),)), (42,), (0,)),), ()),
+        ("or-respects-and-precedence",
+         b"fn main() -> i64 {if 1<2 || 1>2 && 2>3 {42} else {0}}",
+         (("if", ("or", (((1, 2), "<"),), (((1, 2), ">"), ((2, 3), ">"))), (42,), (0,)),), ()),
+        ("or-selects-final-group",
+         b"fn main() -> i64 {if 1<2 && 2>3 || false || 2==2 {42} else {0}}",
+         (("if", ("or", (((1, 2), "<"), ((2, 3), ">")), (((0,), "bool"),), (((2, 2), "=="),)),
+           (42,), (0,)),), ()),
+        ("bool-returns-and-calls",
+         b"fn probe(n:i64) -> bool {if n<0 || n==2 {return true} return n==3} "
+         b"fn main() -> i64 {if probe(3) && probe(-1) && probe(2) && probe(4) {0} else {42}}",
+         (("if", tuple(((value, ("call", "probe", 1)), "bool") for value in (3, -1, 2, 4)),
+           (0,), (42,)),), (probe,)),
+        ("bool-tail-call",
+         b"fn no() -> bool {false} fn relay() -> bool {no()} "
+         b"fn main() -> i64 {if relay() {0} else {42}}",
+         (("if", (((("call", "relay"),), "bool"),), (0,), (42,)),),
+         (("no", (("bool-value", (((0,), "bool"),)),)),
+          ("relay", (("bool-value", (((("call", "no"),), "bool"),)),)))),
+    )
+    digest = hashlib.sha256()
+    for name, source, postfix, functions in cases:
+        expected = expected_expression_elf(postfix, functions=functions)
+        digest.update(check_native_case(vm, compiler, None, work, name, source, expected, 42))
+
+    source = f"fn main() -> i64 {{if 1>2 || {maximum}+1>0 {{42}} else {{0}}}}".encode("ascii")
+    expected = expected_expression_elf((
+        ("if", ("or", (((1, 2), ">"),), (((maximum, 1, "+", 0), ">"),)), (42,), (0,)),
+    ))
+    check_native_case(vm, compiler, None, work, "or-evaluated-overflow", source,
+                      expected, 1, overflow_message("+"))
+
+    refused = (
+        ("or-needs-right-operand", b"fn main() -> i64 {if 1<2 || {42} else {0}}"),
+        ("or-checks-short-circuited-names", b"fn main() -> i64 {if 1<2 || missing<0 {42} else {0}}"),
+        ("bool-rejects-integer-return", b"fn f() -> bool {return 42} fn main() -> i64 {42}"),
+        ("bool-rejects-integer-call", b"fn f() -> i64 {1} fn main() -> i64 {if f() {42} else {0}}"),
+        ("bool-call-not-i64", b"fn f() -> bool {true} fn main() -> i64 {f()+41}"),
+        ("bool-literal-not-i64", b"fn main() -> i64 {true}"),
+        ("bool-main", b"fn main() -> bool {true}"),
+    )
+    for name, source in refused:
+        require(run(vm, source, compiler, MEMORY) == (1, b""),
+                f"{name}: expected L2 exit 1 with empty output")
+    return len(cases), len(refused), digest.hexdigest()
 
 
 def check_boundaries(vm, compiler, work):
@@ -1983,6 +2069,7 @@ def main():
         bitwise_accepted, bitwise_refused, bitwise_digest = check_bitwise(vm, compiler, work)
         body_if_accepted, body_if_refused, body_if_digest = check_body_conditionals(vm, compiler, work)
         shift_accepted, shift_refused, shift_runtime, shift_digest = check_shifts_and_casts(vm, compiler, work)
+        bool_accepted, bool_refused, bool_digest = check_bool_and_or(vm, compiler, work)
         overflow_checks = check_overflows(vm, compiler, souc, work)
         shared, excluded, l2_only = check_refusals(vm, compiler, souc, work)
         verdict = "L2_NATIVE_PASS" if souc is None else "L2_DIFF_PASS"
@@ -2048,6 +2135,8 @@ def main():
               f"body_if_corpus_sha256={body_if_digest} "
               f"shift_cast_acceptances={shift_accepted} shift_cast_refusals={shift_refused} "
               f"shift_cast_runtime_checks={shift_runtime} shift_cast_corpus_sha256={shift_digest} "
+              f"bool_or_acceptances={bool_accepted} bool_or_refusals={bool_refused} "
+              f"bool_or_overflow_checks=1 bool_or_corpus_sha256={bool_digest} "
               f"l2_spr1_sha256={hashlib.sha256(image).hexdigest()}")
 
 

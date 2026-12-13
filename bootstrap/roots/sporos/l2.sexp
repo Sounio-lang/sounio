@@ -13,6 +13,9 @@
 (text kw-i8 "i8")
 (text kw-as "as")
 (text kw-usize "usize")
+(text kw-bool "bool")
+(text kw-true "true")
+(text kw-false "false")
 (text kw-with "with")
 (text effect-mut "Mut")
 (text effect-panic "Panic")
@@ -171,7 +174,9 @@
 (word reserved-name () 1
   (bor (bor (let-name) (var-name))
     (bor (bor (if-name) (else-name))
-      (bor (while-name) (bor (return-name) (bor (break-name) (continue-name)))))))
+      (bor (bor (while-name) (bor (return-name) (bor (break-name) (continue-name))))
+        (bor (streq name-buffer (ld64 name-length) kw-true)
+             (streq name-buffer (ld64 name-length) kw-false))))))
 
 (word slot-name (slot) 1 (add local-names (shl slot 6)))
 (word slot-length-address (slot) 1 (add local-lengths (shl slot 3)))
@@ -509,8 +514,37 @@
   (expression depth)
   (token-byte 125))
 
+(forward read-call (slot depth) 0)
+
+; A bool literal or bool-returning call already leaves a canonical value.
+; Otherwise retain the scanned name for the ordinary integer expression.
+(word read-bool-atom (depth) 1
+  (local slot)
+  (skip-space)
+  (if (ld64 pending-primary) (ret 0))
+  (if (eq (bor (ld64 pending-name) (name-start (ld64 lookahead))) 0) (ret 0))
+  (if (ld64 pending-name) (st64 0 pending-name) (read-name))
+  (if (streq name-buffer (ld64 name-length) kw-true)
+    (do (emit-literal 1) (ret 1)))
+  (if (streq name-buffer (ld64 name-length) kw-false)
+    (do (emit-literal 0) (ret 1)))
+  (skip-space)
+  (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
+    (do (set slot (find-function))
+        (if (ne slot -1)
+          (if (eq (ld8 (add function-results slot)) 2)
+            (do (advance) (read-call slot depth) (ret 1))))))
+  (st64 1 pending-name)
+  0)
+
 (word condition-branch (depth false-sites) 1
   (local opcode)
+  (if (read-bool-atom depth)
+    (do (skip-space)
+        (code-byte 0x58)
+        (code-byte 0x48) (code-byte 0x85) (code-byte 0xc0) ; test rax, rax
+        (code-byte 0x0f) (code-byte 0x84)
+        (ret (link-branch false-sites))))
   (expression depth)
   (set opcode (false-comparison))
   (expression depth)
@@ -522,13 +556,37 @@
   (link-branch false-sites))
 
 ; Each false comparison skips all subsequent operands of the conjunction.
-(word condition-branches (depth) 1
+(word conjunction-branches (depth) 1
   (local false-sites)
   (set false-sites (condition-branch depth 0))
   (while (byte-pair 38 38)
     (advance) (advance)
     (set false-sites (condition-branch depth false-sites)))
   false-sites)
+
+(word condition-branches (depth) 1
+  (local false-sites true-sites)
+  (set true-sites 0)
+  (set false-sites (conjunction-branches depth))
+  (while (byte-pair 124 124)
+    (advance) (advance)
+    (code-byte 0xe9)
+    (set true-sites (link-branch true-sites))
+    (patch-branch-chain false-sites (ld64 code-length))
+    (set false-sites (conjunction-branches depth)))
+  (patch-branch-chain true-sites (ld64 code-length))
+  false-sites)
+
+(word result-expression (depth) 0
+  (local false-sites end-offset)
+  (if (ne (ld64 returns-value) 2) (do (expression depth) (ret)))
+  (set false-sites (condition-branches depth))
+  (emit-literal 1)
+  (code-byte 0xe9)
+  (set end-offset (reserve-displacement))
+  (patch-branch-chain false-sites (ld64 code-length))
+  (emit-literal 0)
+  (resolve-branch end-offset))
 
 (forward conditional (depth) 0)
 
@@ -602,7 +660,7 @@
   (if (band (eq (ld64 lookahead) 40) (eq (ld64 line-break) 0))
     (do (set slot (find-function))
         (if (eq slot -1) (exit 1))
-        (if (eq (ld8 (add function-results slot)) 0) (exit 1))
+        (if (ne (ld8 (add function-results slot)) 1) (exit 1))
         (advance)
         (read-call slot depth)
         (ret)))
@@ -814,7 +872,7 @@
   (code-dword (sub target (add (ld64 code-length) 4))))
 
 (word read-return (depth) 0
-  (if (ld64 returns-value) (expression depth) (skip-space))
+  (if (ld64 returns-value) (result-expression depth) (skip-space))
   (end-statement)
   ; Leave the result on the stack and jump to the function's normal exit.
   (code-byte 0xe9)
@@ -1033,8 +1091,10 @@
     (do (expect-text arrow)
         (skip-space)
         (read-name)
-        (if (eq (streq name-buffer (ld64 name-length) kw-i64) 0) (exit 1))
-        (st64 1 returns-value)
+        (if (streq name-buffer (ld64 name-length) kw-i64)
+          (st64 1 returns-value)
+          (do (if (eq (streq name-buffer (ld64 name-length) kw-bool) 0) (exit 1))
+              (st64 2 returns-value)))
         (skip-space)))
   (if (name-start (ld64 lookahead))
     (do (read-name)
@@ -1056,7 +1116,7 @@
   (if (ld64 returns-value)
     (if (bor (bor (ld64 pending-name) (ld64 pending-primary))
           (bor (eq has-return 0) (ne (ld64 lookahead) 125)))
-      (expression 0))
+      (result-expression 0))
     (if (bor (ld64 pending-name) (ld64 pending-primary)) (exit 1)))
   (token-byte 125)
   (patch-branch-chain (ld64 return-sites) (ld64 code-length)))
@@ -1191,7 +1251,7 @@
     (read-next-function-name))
   (st64 0 helper-body)
   (read-signature)
-  (if (bor (ne (ld64 parameter-count) 0) (eq (ld64 returns-value) 0)) (exit 1))
+  (if (bor (ne (ld64 parameter-count) 0) (ne (ld64 returns-value) 1)) (exit 1))
   (st64 (ld64 code-length) main-offset)
   (emit-global-initializers)
   (read-body)
