@@ -15,7 +15,7 @@ export const EFFECTS_FAQ = [
   {
     question: 'Does Sounio have algebraic effects?',
     answer:
-      'A declared effect is checked in the signature when the name is not held. Madaros handlers are deep and linear one-shot, with the limits named on this page. Multi-shot handlers are not a goal.',
+      "Yes, in a limited form. Sounio's default Madaros compiler checks declared effects in function signatures and implements deep effect handlers whose continuations resume at most once. Multi-shot continuations and row-polymorphic effects are not supported. Handlers are restricted to a subset: scalar integer values, with the perform inside the handled body.",
   },
   {
     question: 'Which effects are checked?',
