@@ -30,6 +30,7 @@ lean_lib Sounio where
              `SCNonCommutativeTriad,
              `SCCyberneticLoop,
              `SCReversibleAffineDoob,
+             `SCSpatialReproducibleFpga,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

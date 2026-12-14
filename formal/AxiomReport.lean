@@ -21,6 +21,7 @@ import SCAnytimeRung3Num
 import SCNonCommutativeTriad
 import SCCyberneticLoop
 import SCReversibleAffineDoob
+import SCSpatialReproducibleFpga
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -248,3 +249,20 @@ run_cmd do
 #print axioms Sounio.SCReversibleAffineDoob.set_contraction_stopping_time_invariant
 #print axioms Sounio.SCReversibleAffineDoob.autocatalytic_mean_seal_fails_fast_tail
 #print axioms Sounio.SCReversibleAffineDoob.lower_seal_envelope_sound
+
+-- ADR-044: Verified Spatial Compilation of Reproducible Floating-Point Reductions.
+#print axioms Sounio.SCSpatialReproducibleFpga.mii_lower_bound_sound
+#print axioms Sounio.SCSpatialReproducibleFpga.fadd32_250mhz_ii1_infeasible
+#print axioms Sounio.SCSpatialReproducibleFpga.bram_4read_2port_ii1_infeasible
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch_carry_deferred_ii1_feasible
+#print axioms Sounio.SCSpatialReproducibleFpga.f32_two_limb_split_exact
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch10_no_i64_overflow_2p30
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch10_merge_comm
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch10_merge_assoc
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch10_merge_val_hom
+#print axioms Sounio.SCSpatialReproducibleFpga.evalTree10_eq_evalList10
+#print axioms Sounio.SCSpatialReproducibleFpga.evalList10_perm
+#print axioms Sounio.SCSpatialReproducibleFpga.kulisch_tree_partition_invariance
+#print axioms Sounio.SCSpatialReproducibleFpga.interleaved_float_breaks_reproducibility
+#print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
+#print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp

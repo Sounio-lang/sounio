@@ -8617,6 +8617,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
             epi42_check_unconsumed_refused_inplace(c)
+            spatial_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -9250,6 +9251,7 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             let body_ty = checker_check_block_inplace(c, (*fd).body)
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
             epi42_check_unconsumed_refused_inplace(c)
+            spatial_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -20187,6 +20189,627 @@ fn checker_check_reversible_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Pa
         rev_chk_block_reversible(c, (*fd).body, false)
     } else {
         rev_chk_block_temporal_seal(c, (*fd).body, false)
+    }
+}
+
+// ============================================================
+// ADR-044: Spatial initiation interval (RecMII/ResMII) and
+// reproducible / exact-rounded reduction checker (E391..E394).
+// ============================================================
+
+var SPATIAL_LOC_COUNT: i64 = 0
+var SPATIAL_LOC_HASH: [i64; 128] = [0; 128]
+var SPATIAL_LOC_KIND: [i64; 128] = [0; 128]  // 0=other, 1=i64, 2=f32, 3=f64, 4=arr_i64, 5=arr_f32, 6=arr_f64, 7=Kulisch
+var SPATIAL_LOC_LEN: [i64; 128] = [0; 128]
+
+var SPATIAL_ARR_COUNT: i64 = 0
+var SPATIAL_ARR_HASH: [i64; 32] = [0; 32]
+var SPATIAL_ARR_LEN: [i64; 32] = [0; 32]
+var SPATIAL_ARR_ACCESS: [i64; 32] = [0; 32]
+
+var SPATIAL_CUR_MAX_REC_MII: i64 = 1
+var SPATIAL_CUR_WORST_LAT: i64 = 1
+var SPATIAL_CUR_WORST_DIST: i64 = 1
+var SPATIAL_CUR_MAX_RES_MII: i64 = 1
+var SPATIAL_CUR_WORST_ACCESSES: i64 = 0
+var SPATIAL_CUR_ROUND_OUTSIDE_LOOP: i64 = 0
+var SPATIAL_CUR_E393_REPORTED: bool = false
+var SPATIAL_CUR_E394_REPORTED: bool = false
+
+fn spatial_scalar_kind(c: *mut Checker, ty: TypeEntry) -> i64 with Mut, Panic, Div {
+    var t = ty
+    if t.kind == TypeKind::TyRef || t.kind == TypeKind::TyRefMut {
+        match t.inner {
+            Some(inn) => { t = *inn }
+            None => {}
+        }
+    }
+    if t.kind == TypeKind::TyF32 { return 2 }
+    if t.kind == TypeKind::TyF64 { return 3 }
+    if t.kind == TypeKind::TyI64 || t.kind == TypeKind::TyI32 || t.kind == TypeKind::TyU64 || t.kind == TypeKind::TyU32 { return 1 }
+    if t.kind == TypeKind::TyNamed && name_eq_lit(t.name, "KulischF32Acc") { return 7 }
+    if t.kind == TypeKind::TyArray {
+        match t.inner {
+            Some(el) => {
+                let ek = (*el).kind
+                if ek == TypeKind::TyF32 { return 5 }
+                if ek == TypeKind::TyF64 { return 6 }
+                return 4
+            }
+            None => { return 4 }
+        }
+    }
+    0
+}
+
+fn spatial_array_len(ty: TypeEntry) -> i64 with Panic {
+    var t = ty
+    if t.kind == TypeKind::TyRef || t.kind == TypeKind::TyRefMut {
+        match t.inner {
+            Some(inn) => { t = *inn }
+            None => {}
+        }
+    }
+    if t.kind == TypeKind::TyArray { return t.array_size }
+    0
+}
+
+fn spatial_record_local(nm: Name, kind: i64, alen: i64) with Mut, Panic, Div {
+    let h = ast_name_hash(nm)
+    var i: i64 = 0
+    while i < SPATIAL_LOC_COUNT {
+        if SPATIAL_LOC_HASH[i as usize] == h {
+            SPATIAL_LOC_KIND[i as usize] = kind
+            SPATIAL_LOC_LEN[i as usize] = alen
+            return
+        }
+        i = i + 1
+    }
+    if SPATIAL_LOC_COUNT < 128 {
+        let k = SPATIAL_LOC_COUNT
+        SPATIAL_LOC_HASH[k as usize] = h
+        SPATIAL_LOC_KIND[k as usize] = kind
+        SPATIAL_LOC_LEN[k as usize] = alen
+        SPATIAL_LOC_COUNT = k + 1
+    }
+}
+
+fn spatial_lookup_kind(nm: Name) -> i64 with Mut, Panic, Div {
+    let h = ast_name_hash(nm)
+    var i: i64 = 0
+    while i < SPATIAL_LOC_COUNT {
+        if SPATIAL_LOC_HASH[i as usize] == h { return SPATIAL_LOC_KIND[i as usize] }
+        i = i + 1
+    }
+    0
+}
+
+fn spatial_lookup_len(nm: Name) -> i64 with Mut, Panic, Div {
+    let h = ast_name_hash(nm)
+    var i: i64 = 0
+    while i < SPATIAL_LOC_COUNT {
+        if SPATIAL_LOC_HASH[i as usize] == h { return SPATIAL_LOC_LEN[i as usize] }
+        i = i + 1
+    }
+    0
+}
+
+fn spatial_bump_arr_access(nm: Name) with Mut, Panic, Div {
+    let lk = spatial_lookup_kind(nm)
+    if lk < 4 || lk > 6 { return }
+    let alen = spatial_lookup_len(nm)
+    // Register-partitioned arrays (len <= 16, e.g. Kulisch limbs[10]) map to FFs with zero BRAM contention.
+    if alen > 0 && alen <= 16 { return }
+    let h = ast_name_hash(nm)
+    var i: i64 = 0
+    while i < SPATIAL_ARR_COUNT {
+        if SPATIAL_ARR_HASH[i as usize] == h {
+            SPATIAL_ARR_ACCESS[i as usize] = SPATIAL_ARR_ACCESS[i as usize] + 1
+            return
+        }
+        i = i + 1
+    }
+    if SPATIAL_ARR_COUNT < 32 {
+        let k = SPATIAL_ARR_COUNT
+        SPATIAL_ARR_HASH[k as usize] = h
+        SPATIAL_ARR_LEN[k as usize] = alen
+        SPATIAL_ARR_ACCESS[k as usize] = 1
+        SPATIAL_ARR_COUNT = k + 1
+    }
+}
+
+fn spatial_expr_mentions_ident(e: &Expr, target: Name) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprIdent {
+        return name_eq((*e).name, target)
+    }
+    var hit = false
+    match (*e).left {
+        Some(l) => { if spatial_expr_mentions_ident(&(*l), target) { hit = true } }
+        None => {}
+    }
+    if !hit {
+        match (*e).right {
+            Some(r) => { if spatial_expr_mentions_ident(&(*r), target) { hit = true } }
+            None => {}
+        }
+    }
+    if !hit {
+        match (*e).else_expr {
+            Some(el) => { if spatial_expr_mentions_ident(&(*el), target) { hit = true } }
+            None => {}
+        }
+    }
+    if !hit {
+        var cur = (*e).args
+        while true {
+            match cur {
+                None => break,
+                Some(n) => {
+                    if spatial_expr_mentions_ident(&(*n).head, target) { return true }
+                    cur = (*n).tail
+                }
+            }
+        }
+    }
+    hit
+}
+
+fn spatial_expr_has_mul(e: &Expr) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpMul || (*e).bin_op == BinaryOp::OpUMul || (*e).bin_op == BinaryOp::OpMulI32 {
+            return true
+        }
+    }
+    var hit = false
+    match (*e).left {
+        Some(l) => { if spatial_expr_has_mul(&(*l)) { hit = true } }
+        None => {}
+    }
+    if !hit {
+        match (*e).right {
+            Some(r) => { if spatial_expr_has_mul(&(*r)) { hit = true } }
+            None => {}
+        }
+    }
+    hit
+}
+
+fn spatial_expr_has_rem(e: &Expr) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprBinary && ((*e).bin_op == BinaryOp::OpRem || (*e).bin_op == BinaryOp::OpURem) {
+        return true
+    }
+    var hit = false
+    match (*e).left {
+        Some(l) => { if spatial_expr_has_rem(&(*l)) { hit = true } }
+        None => {}
+    }
+    if !hit {
+        match (*e).right {
+            Some(r) => { if spatial_expr_has_rem(&(*r)) { hit = true } }
+            None => {}
+        }
+    }
+    hit
+}
+
+fn spatial_expr_const_sub_dist(e: &Expr, arr_nm: Name) -> i64 with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIndex {
+        match (*e).left {
+            Some(base) => {
+                if (*base).kind == ExprKind::ExprIdent && name_eq((*base).name, arr_nm) {
+                    match (*e).right {
+                        Some(idx) => {
+                            if (*idx).kind == ExprKind::ExprBinary && (*idx).bin_op == BinaryOp::OpSub {
+                                match (*idx).right {
+                                    Some(rhs_d) => {
+                                        if (*rhs_d).kind == ExprKind::ExprIntLit && (*rhs_d).int_val > 0 {
+                                            return (*rhs_d).int_val
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    return 1
+                }
+            }
+            None => {}
+        }
+    }
+    var d: i64 = 0
+    match (*e).left {
+        Some(l) => {
+            let dl = spatial_expr_const_sub_dist(&(*l), arr_nm)
+            if dl > d { d = dl }
+        }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => {
+            let dr = spatial_expr_const_sub_dist(&(*r), arr_nm)
+            if dr > d { d = dr }
+        }
+        None => {}
+    }
+    d
+}
+
+fn spatial_lat_for_kind(kind: i64, has_mul: bool, mhz: i64) -> i64 {
+    if kind == 2 || kind == 5 {
+        if mhz >= 300 { return 10 }
+        if mhz > 200 { return 8 }
+        return 7
+    }
+    if kind == 3 || kind == 6 {
+        if mhz >= 300 { return 12 }
+        if mhz > 200 { return 9 }
+        return 8
+    }
+    if kind == 1 || kind == 4 {
+        if has_mul {
+            if mhz > 300 { return 5 }
+            return 3
+        }
+        if mhz > 350 { return 2 }
+        return 1
+    }
+    if kind == 7 {
+        if mhz > 350 { return 2 }
+        return 1
+    }
+    1
+}
+
+fn spatial_record_rec_bound(lat: i64, dist: i64) with Mut, Div {
+    let d = if dist <= 0 { 1 } else { dist }
+    let r = (lat + d - 1) / d
+    if r > SPATIAL_CUR_MAX_REC_MII {
+        SPATIAL_CUR_MAX_REC_MII = r
+        SPATIAL_CUR_WORST_LAT = lat
+        SPATIAL_CUR_WORST_DIST = d
+    }
+}
+
+fn spatial_chk_expr_inplace(c: *mut Checker, e: &Expr, loop_depth: i64, tier: i64, mhz: i64, ports: i64, unroll: i64) with Mut, Panic, Div, Alloc, IO {
+    let k = (*e).kind
+    if k == ExprKind::ExprForIn || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop {
+        if k == ExprKind::ExprForIn {
+            spatial_record_local((*e).name, 1, 0)
+        }
+        match (*e).left {
+            Some(l) => spatial_chk_expr_inplace(c, &(*l), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        let saved_arr_count = SPATIAL_ARR_COUNT
+        if loop_depth == 0 {
+            SPATIAL_ARR_COUNT = 0
+        }
+        match (*e).block {
+            Some(bb) => spatial_chk_block_inplace(c, &(*bb), loop_depth + 1, tier, mhz, ports, unroll),
+            None => {}
+        }
+        if loop_depth == 0 {
+            var ai: i64 = 0
+            while ai < SPATIAL_ARR_COUNT {
+                let accs = SPATIAL_ARR_ACCESS[ai as usize] * unroll
+                let rm = (accs + ports - 1) / ports
+                if rm > SPATIAL_CUR_MAX_RES_MII {
+                    SPATIAL_CUR_MAX_RES_MII = rm
+                    SPATIAL_CUR_WORST_ACCESSES = accs
+                }
+                ai = ai + 1
+            }
+            SPATIAL_ARR_COUNT = saved_arr_count
+        }
+        return
+    }
+
+    if k == ExprKind::ExprBlock {
+        match (*e).block {
+            Some(bb) => spatial_chk_block_inplace(c, &(*bb), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        return
+    }
+
+    if k == ExprKind::ExprIf {
+        match (*e).left {
+            Some(cond) => spatial_chk_expr_inplace(c, &(*cond), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        match (*e).block {
+            Some(tb) => spatial_chk_block_inplace(c, &(*tb), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        match (*e).else_expr {
+            Some(ee) => spatial_chk_expr_inplace(c, &(*ee), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        return
+    }
+
+    if k == ExprKind::ExprCast {
+        match (*e).left {
+            Some(l) => spatial_chk_expr_inplace(c, &(*l), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        if tier == 3 && !SPATIAL_CUR_E394_REPORTED {
+            match (*e).cast_type {
+                Some(te) => {
+                    let cty = checker_lower_type_expr_mut(c, *te)
+                    if cty.kind == TypeKind::TyF32 || cty.kind == TypeKind::TyF64 {
+                        checker_report_error_at_inplace(c, (*e).span, 394, 0, 0, 0)
+                        SPATIAL_CUR_E394_REPORTED = true
+                    }
+                }
+                None => {}
+            }
+        }
+        return
+    }
+
+    if k == ExprKind::ExprIndex {
+        match (*e).left {
+            Some(base) => {
+                if loop_depth > 0 && (*base).kind == ExprKind::ExprIdent {
+                    spatial_bump_arr_access((*base).name)
+                }
+                spatial_chk_expr_inplace(c, &(*base), loop_depth, tier, mhz, ports, unroll)
+            }
+            None => {}
+        }
+        match (*e).right {
+            Some(idx) => spatial_chk_expr_inplace(c, &(*idx), loop_depth, tier, mhz, ports, unroll),
+            None => {}
+        }
+        return
+    }
+
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cname = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cname, "kulisch_f32_add_bits") || name_eq_lit(cname, "kulisch_f32_merge") {
+                    if loop_depth > 0 {
+                        spatial_record_rec_bound(spatial_lat_for_kind(7, false, mhz), 1)
+                    }
+                } else if name_eq_lit(cname, "kulisch_f32_to_bits_rn") {
+                    if loop_depth > 0 {
+                        if tier == 3 && !SPATIAL_CUR_E394_REPORTED {
+                            checker_report_error_at_inplace(c, (*e).span, 394, 0, 0, 0)
+                            SPATIAL_CUR_E394_REPORTED = true
+                        }
+                    } else {
+                        SPATIAL_CUR_ROUND_OUTSIDE_LOOP = SPATIAL_CUR_ROUND_OUTSIDE_LOOP + 1
+                    }
+                } else if name_eq_lit(cname, "kahan_f32_add") || name_eq_lit(cname, "twosum_f32") {
+                    if tier == 3 && !SPATIAL_CUR_E394_REPORTED {
+                        checker_report_error_at_inplace(c, (*e).span, 394, 0, 0, 0)
+                        SPATIAL_CUR_E394_REPORTED = true
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    match (*e).left {
+        Some(l) => spatial_chk_expr_inplace(c, &(*l), loop_depth, tier, mhz, ports, unroll),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => spatial_chk_expr_inplace(c, &(*r), loop_depth, tier, mhz, ports, unroll),
+        None => {}
+    }
+    var cur = (*e).args
+    while true {
+        match cur {
+            None => break,
+            Some(n) => {
+                spatial_chk_expr_inplace(c, &(*n).head, loop_depth, tier, mhz, ports, unroll)
+                cur = (*n).tail
+            }
+        }
+    }
+}
+
+fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier: i64, mhz: i64, ports: i64, unroll: i64) with Mut, Panic, Div, Alloc, IO {
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    var vk: i64 = 1
+                    var vlen: i64 = 0
+                    match st.ty {
+                        Some(te) => {
+                            let lty = checker_lower_type_expr_mut(c, *te)
+                            vk = spatial_scalar_kind(c, lty)
+                            vlen = spatial_array_len(lty)
+                        }
+                        None => {
+                            match st.expr {
+                                Some(init) => {
+                                    if (*init).kind == ExprKind::ExprFloatLit { vk = 3 }
+                                    else if (*init).kind == ExprKind::ExprCall {
+                                        match (*init).left {
+                                            Some(ce) => {
+                                                if name_eq_lit(rev_callee_leaf_name(&(*ce)), "kulisch_f32_zero") {
+                                                    vk = 7
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    spatial_record_local(st.name, vk, vlen)
+                    match st.expr {
+                        Some(ie) => spatial_chk_expr_inplace(c, &(*ie), loop_depth, tier, mhz, ports, unroll),
+                        None => {}
+                    }
+                } else if st.kind == StmtKind::StmtExpr {
+                    match st.expr {
+                        Some(ee) => spatial_chk_expr_inplace(c, &(*ee), loop_depth, tier, mhz, ports, unroll),
+                        None => {}
+                    }
+                } else if st.kind == StmtKind::StmtAssign {
+                    if loop_depth > 0 {
+                        match st.target {
+                            Some(tgt) => {
+                                if (*tgt).kind == ExprKind::ExprIdent {
+                                    let tk = spatial_lookup_kind((*tgt).name)
+                                    var is_rec = st.assign_op != AssignOp::AssignEq
+                                    var has_mul = st.assign_op == AssignOp::AssignMul
+                                    match st.expr {
+                                        Some(rhs) => {
+                                            if spatial_expr_mentions_ident(&(*rhs), (*tgt).name) { is_rec = true }
+                                            if spatial_expr_has_mul(&(*rhs)) { has_mul = true }
+                                        }
+                                        None => {}
+                                    }
+                                    if is_rec {
+                                        spatial_record_rec_bound(spatial_lat_for_kind(tk, has_mul, mhz), 1)
+                                        if (tk == 2 || tk == 3) && tier >= 2 && !SPATIAL_CUR_E393_REPORTED {
+                                            checker_report_error_at_inplace(c, st.span, 393, 0, 0, 0)
+                                            SPATIAL_CUR_E393_REPORTED = true
+                                        }
+                                    }
+                                } else if (*tgt).kind == ExprKind::ExprIndex {
+                                    match (*tgt).left {
+                                        Some(arr) => {
+                                            if (*arr).kind == ExprKind::ExprIdent {
+                                                let ak = spatial_lookup_kind((*arr).name)
+                                                var cyc = false
+                                                match (*tgt).right {
+                                                    Some(idx) => {
+                                                        if spatial_expr_has_rem(&(*idx)) { cyc = true }
+                                                    }
+                                                    None => {}
+                                                }
+                                                var dist: i64 = 0
+                                                var has_mul = st.assign_op == AssignOp::AssignMul
+                                                match st.expr {
+                                                    Some(rhs) => {
+                                                        dist = spatial_expr_const_sub_dist(&(*rhs), (*arr).name)
+                                                        if spatial_expr_has_mul(&(*rhs)) { has_mul = true }
+                                                    }
+                                                    None => {}
+                                                }
+                                                if st.assign_op != AssignOp::AssignEq && dist == 0 { dist = 1 }
+                                                if dist > 0 || cyc {
+                                                    let d_eff = if dist > 0 { dist } else { 1 }
+                                                    spatial_record_rec_bound(spatial_lat_for_kind(ak, has_mul, mhz), d_eff)
+                                                    if (ak == 5 || ak == 6) && tier >= 2 && !SPATIAL_CUR_E393_REPORTED {
+                                                        checker_report_error_at_inplace(c, st.span, 393, 0, 0, 0)
+                                                        SPATIAL_CUR_E393_REPORTED = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    match st.target {
+                        Some(tgt) => spatial_chk_expr_inplace(c, &(*tgt), loop_depth, tier, mhz, ports, unroll),
+                        None => {}
+                    }
+                    match st.expr {
+                        Some(rhs) => spatial_chk_expr_inplace(c, &(*rhs), loop_depth, tier, mhz, ports, unroll),
+                        None => {}
+                    }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+}
+
+fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    let sp_idx = ast_spatial_find_at((*fd).name, (*fd).span)
+    if sp_idx < 0 { return }
+    let req_ii = ast_spatial_ii(sp_idx)
+    let mhz = ast_spatial_mhz(sp_idx)
+    let ports = ast_spatial_ports(sp_idx)
+    let unroll = ast_spatial_unroll(sp_idx)
+    let tier = ast_spatial_tier(sp_idx)
+
+    SPATIAL_LOC_COUNT = 0
+    SPATIAL_ARR_COUNT = 0
+    SPATIAL_CUR_MAX_REC_MII = 1
+    SPATIAL_CUR_WORST_LAT = 1
+    SPATIAL_CUR_WORST_DIST = 1
+    SPATIAL_CUR_MAX_RES_MII = 1
+    SPATIAL_CUR_WORST_ACCESSES = 0
+    SPATIAL_CUR_ROUND_OUTSIDE_LOOP = 0
+    SPATIAL_CUR_E393_REPORTED = false
+    SPATIAL_CUR_E394_REPORTED = false
+
+    var pcur = (*fd).params
+    while true {
+        match pcur {
+            None => break,
+            Some(pn) => {
+                let pty = checker_lower_type_expr_mut(c, (*pn).head.ty)
+                spatial_record_local((*pn).head.name, spatial_scalar_kind(c, pty), spatial_array_len(pty))
+                pcur = (*pn).tail
+            }
+        }
+    }
+
+    spatial_chk_block_inplace(c, &(*fd).body, 0, tier, mhz, ports, unroll)
+
+    if tier == 3 && SPATIAL_CUR_ROUND_OUTSIDE_LOOP > 1 && !SPATIAL_CUR_E394_REPORTED {
+        checker_report_error_at_inplace(c, (*fd).span, 394, 0, 0, 0)
+        SPATIAL_CUR_E394_REPORTED = true
+    }
+
+    let min_ii = if SPATIAL_CUR_MAX_REC_MII > SPATIAL_CUR_MAX_RES_MII { SPATIAL_CUR_MAX_REC_MII } else { SPATIAL_CUR_MAX_RES_MII }
+    if req_ii > 0 && req_ii < SPATIAL_CUR_MAX_REC_MII {
+        checker_report_error_at_inplace(c, (*fd).span, 391, 0, 0, 0)
+        print("   requested II         ")
+        print_int(req_ii)
+        print("\n   recurrence bound     ")
+        print_int(SPATIAL_CUR_MAX_REC_MII)
+        print(" (latency=")
+        print_int(SPATIAL_CUR_WORST_LAT)
+        print(", distance=")
+        print_int(SPATIAL_CUR_WORST_DIST)
+        print(", clock=")
+        print_int(mhz)
+        print(" MHz)\n   resource bound       ")
+        print_int(SPATIAL_CUR_MAX_RES_MII)
+        print("\n   minimum feasible II  >= ")
+        print_int(min_ii)
+        print("\n")
+    } else if req_ii > 0 && req_ii < SPATIAL_CUR_MAX_RES_MII {
+        checker_report_error_at_inplace(c, (*fd).span, 392, 0, 0, 0)
+        print("   requested II         ")
+        print_int(req_ii)
+        print("\n   recurrence bound     ")
+        print_int(SPATIAL_CUR_MAX_REC_MII)
+        print("\n   resource bound       ")
+        print_int(SPATIAL_CUR_MAX_RES_MII)
+        print(" (accesses/iter=")
+        print_int(SPATIAL_CUR_WORST_ACCESSES)
+        print(", ports=")
+        print_int(ports)
+        print(")\n   minimum feasible II  >= ")
+        print_int(min_ii)
+        print("\n")
     }
 }
 
@@ -31251,6 +31874,10 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 387 { print("unmeasured dark compartment unwrapped as point value or extracted without strip contraction and meet certification") }
     else if code == 388 { print("preferential sampling bias from endogenous observation clock on persistent process without Doob martingale innovation") }
     else if code == 389 { print("prescription turnaround checked against mean percolation time instead of certified lower seal envelope") }
+    else if code == 391 { print("requested initiation interval is infeasible due to loop-carried operator latency recurrence") }
+    else if code == 392 { print("requested initiation interval is infeasible due to memory bank port contention") }
+    else if code == 393 { print("@reproducible reduction contains tree-dependent or cyclic-interleaved floating-point accumulation") }
+    else if code == 394 { print("@exact_rounded reduction performs mid-loop double rounding or lossy compensated arithmetic") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -31322,6 +31949,18 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 389 {
         print("   |\n   = help: construct a certified lower envelope via `autocatalytic_seal_horizon` / `seal_envelope_literal` with `t_now + dt < env.lo_day`\n")
+    }
+    else if code == 391 {
+        print("   |\n   = help: replace the loop-carried float/multiplier recurrence with carry-deferred `KulischF32Acc` (`RecMII = 1`) or raise `@pipeline(ii = ...)`\n")
+    }
+    else if code == 392 {
+        print("   |\n   = help: partition small arrays (`len <= 16`) completely into registers, reduce unroll factor, or raise `@memory_ports` / `@pipeline(ii = ...)`\n")
+    }
+    else if code == 393 {
+        print("   |\n   = help: accumulate IEEE-754 bits into an associative carry-deferred `KulischF32Acc` instead of sequential/interleaved `f32`/`f64` updates\n")
+    }
+    else if code == 394 {
+        print("   |\n   = help: hoist `kulisch_f32_to_bits_rn` out of loops so exact superaccumulation runs to a single epilogue rounding\n")
     }
 }
 
@@ -31395,11 +32034,23 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 389 {
         print("   = note: an autocatalytic PLLA/PLGA tail T_seal = 5 still breaches before mean(T_seal) = 7 under turnaround t_now + dt = 6\n")
     }
+    else if code == 391 {
+        print("   = note: a 250 MHz IEEE-754 f32 adder takes ~8 cycles per dependent iteration (RecMII = ceil(8/1) = 8), making II=1 physically impossible\n")
+    }
+    else if code == 392 {
+        print("   = note: unpartitioned dual-port BRAM limits throughput to ceil(accesses_per_iter * unroll / 2) cycles per iteration\n")
+    }
+    else if code == 393 {
+        print("   = note: under non-associative RNE, `[2^24, -2^24, 1, 1]` yields 2.0 sequentially vs 0.0 when interleaved across 2 lanes\n")
+    }
+    else if code == 394 {
+        print("   = note: double rounding mid-loop collapses `1.0 + 2^-24 + 2^-24` to `1.0`, whereas single post-loop RNE produces exact `1.0 + 2^-23`\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -31682,7 +32333,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -32089,7 +32740,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

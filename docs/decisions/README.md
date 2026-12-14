@@ -140,6 +140,7 @@ The next free number is **044** (035 is held by an unpublished draft).
 - [ADR-041](./adr-041-noncommutative-epistemic-triad.md)
 - [ADR-042](./adr-042-closed-loop-cybernetic-epistemics.md)
 - [ADR-043](./adr-043-reversible-affine-contractors-and-endogenous-clocks.md)
+- [ADR-044](./adr-044-verified-spatial-reproducible-fpga-reductions.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

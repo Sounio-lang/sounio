@@ -1994,7 +1994,545 @@ pub fn fpga_emit_hls_subset_v0(src: string) -> FpgaBuf with Mut, Panic, Div, All
     out
 }
 
+pub fn fpga_src_has_spatial_contract(src: string) -> bool with Mut, Panic, Div, Alloc {
+    let nlines = fs_line_count(src)
+    var li: i64 = 0
+    while li < nlines {
+        let t = fs_strip_comment(fs_line_at(src, li))
+        if fs_starts(t, "@pipeline")
+            || fs_starts(t, "@clock")
+            || fs_starts(t, "@memory_ports")
+            || fs_starts(t, "@unroll")
+            || fs_starts(t, "@reproducible")
+            || fs_starts(t, "@exact_rounded") {
+            return true
+        }
+        li = li + 1
+    }
+    false
+}
+
+pub fn fpga_file_has_spatial_contract(path: string) -> bool with IO, Mut, Panic, Div, Alloc {
+    let src = read_file(path)
+    if str_len(src) == 0 { return false }
+    fpga_src_has_spatial_contract(src)
+}
+
+fn fpga_extract_attr_int(line: string, fallback: i64) -> i64 with Mut, Panic, Div, Alloc {
+    let lp = fs_index_of(line, "(", 0)
+    if lp < 0 { return fallback }
+    let rp = fs_match(line, lp, 40, 41)
+    if rp < 0 { return fallback }
+    let inner = fs_sub(line, lp + 1, rp)
+    var val: i64 = 0
+    var have = false
+    var i: i64 = 0
+    let n = str_len(inner)
+    while i < n {
+        let c = str_char_at(inner, i)
+        if c >= 48 && c <= 57 {
+            if !have { val = 0; have = true }
+            val = val * 10 + (c - 48)
+        }
+        i = i + 1
+    }
+    if have { val } else { fallback }
+}
+
+fn fpga_strip_ref_prefix(t: string) -> string with Mut, Panic, Div, Alloc {
+    var s = fs_trim(t)
+    if fs_starts(s, "&!") {
+        return fs_trim(fs_sub(s, 2, str_len(s)))
+    }
+    if fs_starts(s, "&mut ") {
+        return fs_trim(fs_sub(s, 5, str_len(s)))
+    }
+    if fs_starts(s, "&") {
+        return fs_trim(fs_sub(s, 1, str_len(s)))
+    }
+    s
+}
+
+fn fpga_spatial_array_depth(type_str: string) -> string with Mut, Panic, Div, Alloc {
+    let t = fpga_strip_ref_prefix(type_str)
+    if !fs_starts(t, "[") { return "1" }
+    let close = fs_match(t, 0, 91, 93)
+    if close < 0 { return "1" }
+    let inner = fs_sub(t, 1, close)
+    var last_semi = 0 - 1
+    var i: i64 = 0
+    while i < str_len(inner) {
+        if str_char_at(inner, i) == 59 { last_semi = i }
+        i = i + 1
+    }
+    if last_semi < 0 { return "1" }
+    fs_trim(fs_sub(inner, last_semi + 1, str_len(inner)))
+}
+
+fn fpga_int_to_str(v: i64) -> string with Mut, Panic, Div, Alloc {
+    if v == 0 { return "0" }
+    var neg = false
+    var n = v
+    if n < 0 {
+        neg = true
+        n = 0 - n
+    }
+    var out = ""
+    while n > 0 {
+        let d = n % 10
+        out = str_concat(fpga_char_to_str(48 + d), out)
+        n = n / 10
+    }
+    if neg { return str_concat("-", out) }
+    out
+}
+
+fn fpga_spatial_is_array(type_str: string) -> bool with Mut, Panic, Div, Alloc {
+    let clean = fpga_strip_ref_prefix(type_str)
+    fs_starts(clean, "[")
+}
+
+fn fpga_spatial_cdecl(name: string, type_str: string) -> string with Mut, Panic, Div, Alloc {
+    let clean = fpga_strip_ref_prefix(type_str)
+    if fs_starts(clean, "[") {
+        let inner = fs_sub(clean, 1, fs_match(clean, 0, 91, 93))
+        var semi = 0 - 1
+        var i: i64 = 0
+        while i < str_len(inner) {
+            if str_char_at(inner, i) == 59 { semi = i }
+            i = i + 1
+        }
+        let elem = fs_trim(fs_sub(inner, 0, semi))
+        let cbase = fpga_c_base(elem)
+        if cbase == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported spatial array element type") }
+        return str_concat(str_concat(cbase, " *"), name)
+    }
+    let cbase = fpga_c_base(clean)
+    if cbase == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported spatial scalar type") }
+    str_concat(str_concat(cbase, " "), name)
+}
+
+fn fpga_emit_kulisch_hls_preamble(out: &!FpgaBuf) with Mut, Panic, Div, Alloc {
+    fpga_buf_push_line(out, "struct KulischF32Acc {")
+    fpga_buf_push_line(out, "    int64_t limbs[10];")
+    fpga_buf_push_line(out, "    int64_t nan_flag;")
+    fpga_buf_push_line(out, "    int64_t pos_inf;")
+    fpga_buf_push_line(out, "    int64_t neg_inf;")
+    fpga_buf_push_line(out, "    int64_t all_neg_zero;")
+    fpga_buf_push_line(out, "};")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static inline KulischF32Acc kulisch_f32_zero() {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE")
+    fpga_buf_push_line(out, "    KulischF32Acc a;")
+    fpga_buf_push_line(out, "#pragma HLS ARRAY_PARTITION variable=a.limbs complete dim=1")
+    fpga_buf_push_line(out, "    for (int c = 0; c < 10; ++c) {")
+    fpga_buf_push_line(out, "#pragma HLS UNROLL")
+    fpga_buf_push_line(out, "        a.limbs[c] = 0;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    a.nan_flag = 0;")
+    fpga_buf_push_line(out, "    a.pos_inf = 0;")
+    fpga_buf_push_line(out, "    a.neg_inf = 0;")
+    fpga_buf_push_line(out, "    a.all_neg_zero = 0;")
+    fpga_buf_push_line(out, "    return a;")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static inline void kulisch_f32_add_bits(KulischF32Acc& acc, int64_t bits32) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE")
+    fpga_buf_push_line(out, "    uint32_t b = static_cast<uint32_t>(bits32 & 0xFFFFFFFFLL);")
+    fpga_buf_push_line(out, "    uint32_t sign = (b >> 31) & 1U;")
+    fpga_buf_push_line(out, "    uint32_t exp = (b >> 23) & 255U;")
+    fpga_buf_push_line(out, "    uint32_t frac = b & 0x7FFFFFU;")
+    fpga_buf_push_line(out, "    if (exp == 255U) {")
+    fpga_buf_push_line(out, "        if (frac != 0U) acc.nan_flag = 1;")
+    fpga_buf_push_line(out, "        else if (sign == 0U) acc.pos_inf = 1;")
+    fpga_buf_push_line(out, "        else acc.neg_inf = 1;")
+    fpga_buf_push_line(out, "        return;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    if (exp == 0U && frac == 0U) {")
+    fpga_buf_push_line(out, "        if (sign == 1U) {")
+    fpga_buf_push_line(out, "            if (acc.all_neg_zero == 0) acc.all_neg_zero = 1;")
+    fpga_buf_push_line(out, "        } else {")
+    fpga_buf_push_line(out, "            acc.all_neg_zero = 2;")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        return;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    acc.all_neg_zero = 2;")
+    fpga_buf_push_line(out, "    uint64_t mant = (exp == 0U) ? static_cast<uint64_t>(frac) : (0x800000ULL | static_cast<uint64_t>(frac));")
+    fpga_buf_push_line(out, "    int sh = (exp == 0U) ? 0 : static_cast<int>(exp) - 1;")
+    fpga_buf_push_line(out, "    int c_lo = sh >> 5;")
+    fpga_buf_push_line(out, "    int rem = sh & 31;")
+    fpga_buf_push_line(out, "    uint64_t shifted = mant << rem;")
+    fpga_buf_push_line(out, "    int64_t s = sign ? -1LL : 1LL;")
+    fpga_buf_push_line(out, "    int64_t lo_val = s * static_cast<int64_t>(shifted & 0xFFFFFFFFULL);")
+    fpga_buf_push_line(out, "    int64_t hi_val = s * static_cast<int64_t>(shifted >> 32);")
+    fpga_buf_push_line(out, "    for (int c = 0; c < 10; ++c) {")
+    fpga_buf_push_line(out, "#pragma HLS UNROLL")
+    fpga_buf_push_line(out, "        int64_t d = (c == c_lo) ? lo_val : ((c == c_lo + 1) ? hi_val : 0LL);")
+    fpga_buf_push_line(out, "        acc.limbs[c] += d;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static inline int64_t kulisch_floor_div_pow32(int64_t x) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE")
+    fpga_buf_push_line(out, "    const int64_t base = 4294967296LL;")
+    fpga_buf_push_line(out, "    int64_t q = x / base;")
+    fpga_buf_push_line(out, "    int64_t r = x % base;")
+    fpga_buf_push_line(out, "    return (r < 0) ? (q - 1) : q;")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+    fpga_buf_push_line(out, "static int64_t kulisch_f32_to_bits_rn(const KulischF32Acc& acc) {")
+    fpga_buf_push_line(out, "#pragma HLS INLINE off")
+    fpga_buf_push_line(out, "    if (acc.nan_flag != 0 || (acc.pos_inf != 0 && acc.neg_inf != 0)) return 0x7FC00000LL;")
+    fpga_buf_push_line(out, "    if (acc.pos_inf != 0) return 0x7F800000LL;")
+    fpga_buf_push_line(out, "    if (acc.neg_inf != 0) return 0xFF800000LL;")
+    fpga_buf_push_line(out, "    const int64_t base = 4294967296LL;")
+    fpga_buf_push_line(out, "    uint32_t w[10];")
+    fpga_buf_push_line(out, "    int64_t carry = 0;")
+    fpga_buf_push_line(out, "    for (int i = 0; i < 10; ++i) {")
+    fpga_buf_push_line(out, "        int64_t s = acc.limbs[i] + carry;")
+    fpga_buf_push_line(out, "        int64_t q = kulisch_floor_div_pow32(s);")
+    fpga_buf_push_line(out, "        w[i] = static_cast<uint32_t>(s - q * base);")
+    fpga_buf_push_line(out, "        carry = q;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    uint32_t sign = 0U;")
+    fpga_buf_push_line(out, "    if (carry < 0) {")
+    fpga_buf_push_line(out, "        sign = 1U;")
+    fpga_buf_push_line(out, "        int64_t borrow = 0;")
+    fpga_buf_push_line(out, "        for (int i = 0; i < 10; ++i) {")
+    fpga_buf_push_line(out, "            int64_t t = -static_cast<int64_t>(w[i]) + borrow;")
+    fpga_buf_push_line(out, "            int64_t q = kulisch_floor_div_pow32(t);")
+    fpga_buf_push_line(out, "            w[i] = static_cast<uint32_t>(t - q * base);")
+    fpga_buf_push_line(out, "            borrow = q;")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        carry = -carry + borrow;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    if (carry > 0) return static_cast<int64_t>((sign << 31) | 0x7F800000U);")
+    fpga_buf_push_line(out, "    int top = 9;")
+    fpga_buf_push_line(out, "    while (top >= 0 && w[top] == 0U) --top;")
+    fpga_buf_push_line(out, "    if (top < 0) return (acc.all_neg_zero == 1) ? 0x80000000LL : 0LL;")
+    fpga_buf_push_line(out, "    int bit_hi = 31;")
+    fpga_buf_push_line(out, "    uint32_t hi_word = w[top];")
+    fpga_buf_push_line(out, "    while (bit_hi > 0 && ((hi_word >> bit_hi) & 1U) == 0U) --bit_hi;")
+    fpga_buf_push_line(out, "    int msb = top * 32 + bit_hi;")
+    fpga_buf_push_line(out, "    if (msb >= 277) return static_cast<int64_t>((sign << 31) | 0x7F800000U);")
+    fpga_buf_push_line(out, "    if (msb < 23) return static_cast<int64_t>((sign << 31) | w[0]);")
+    fpga_buf_push_line(out, "    int exp_out = msb - 22;")
+    fpga_buf_push_line(out, "    int shift = msb - 23;")
+    fpga_buf_push_line(out, "    uint32_t sig24 = 0U;")
+    fpga_buf_push_line(out, "    for (int b = 23; b >= 0; --b) {")
+    fpga_buf_push_line(out, "        int pos = shift + b;")
+    fpga_buf_push_line(out, "        uint32_t bit = (w[pos >> 5] >> (pos & 31)) & 1U;")
+    fpga_buf_push_line(out, "        sig24 = (sig24 << 1) | bit;")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    if (shift > 0) {")
+    fpga_buf_push_line(out, "        int rpos = shift - 1;")
+    fpga_buf_push_line(out, "        uint32_t round_bit = (w[rpos >> 5] >> (rpos & 31)) & 1U;")
+    fpga_buf_push_line(out, "        uint32_t sticky = 0U;")
+    fpga_buf_push_line(out, "        int full = rpos >> 5;")
+    fpga_buf_push_line(out, "        int rem_b = rpos & 31;")
+    fpga_buf_push_line(out, "        for (int li = 0; li < full; ++li) {")
+    fpga_buf_push_line(out, "            if (w[li] != 0U) sticky = 1U;")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        if (rem_b > 0 && full < 10) {")
+    fpga_buf_push_line(out, "            uint32_t mask = (1U << rem_b) - 1U;")
+    fpga_buf_push_line(out, "            if ((w[full] & mask) != 0U) sticky = 1U;")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "        if (round_bit != 0U && (sticky != 0U || (sig24 & 1U) != 0U)) {")
+    fpga_buf_push_line(out, "            sig24 += 1U;")
+    fpga_buf_push_line(out, "            if (sig24 == 0x1000000U) {")
+    fpga_buf_push_line(out, "                sig24 = 0x800000U;")
+    fpga_buf_push_line(out, "                exp_out += 1;")
+    fpga_buf_push_line(out, "            }")
+    fpga_buf_push_line(out, "        }")
+    fpga_buf_push_line(out, "    }")
+    fpga_buf_push_line(out, "    if (exp_out >= 255) return static_cast<int64_t>((sign << 31) | 0x7F800000U);")
+    fpga_buf_push_line(out, "    return static_cast<int64_t>((sign << 31) | (static_cast<uint32_t>(exp_out) << 23) | (sig24 & 0x7FFFFFU));")
+    fpga_buf_push_line(out, "}")
+    fpga_buf_push_line(out, "")
+}
+
+pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    let nlines = fs_line_count(src)
+    var found = false
+    var kernel = ""
+    var sig_line = ""
+    var body_li: i64 = 0
+    var req_ii: i64 = 1
+    var req_mhz: i64 = 250
+    var li: i64 = 0
+    while li < nlines && !found {
+        let t = fs_strip_comment(fs_line_at(src, li))
+        if fs_starts(t, "@pipeline") {
+            req_ii = fpga_extract_attr_int(t, 1)
+        } else if fs_starts(t, "@clock") {
+            req_mhz = fpga_extract_attr_int(t, 250)
+        } else if fs_starts(t, "pub fn ") || fs_starts(t, "fn ") {
+            var s = t
+            if fs_starts(s, "pub ") { s = fs_trim(fs_sub(s, 4, str_len(s))) }
+            let lp = fs_index_of(s, "(", 0)
+            let name = fs_trim(fs_sub(s, 3, lp))
+            if name != "main" {
+                found = true
+                kernel = name
+                sig_line = s
+                body_li = li + 1
+            } else {
+                req_ii = 1
+                req_mhz = 250
+            }
+        }
+        li = li + 1
+    }
+    if !found { panic("SIO_FPGA_EMIT_FAIL: no spatial kernel fn found (first non-main fn)") }
+
+    let lp = fs_index_of(sig_line, "(", 0)
+    let rp = fs_match(sig_line, lp, 40, 41)
+    if rp < 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced spatial signature") }
+    let params_str = fs_sub(sig_line, lp + 1, rp)
+    var ret_sio = ""
+    let arrow = fs_index_of(sig_line, "->", rp)
+    if arrow >= 0 {
+        var tail = fs_sub(sig_line, arrow + 2, str_len(sig_line))
+        let wpos = fs_index_of(tail, " with", 0)
+        if wpos >= 0 { tail = fs_sub(tail, 0, wpos) }
+        tail = fs_trim(tail)
+        if fs_ends(tail, "{") { tail = fs_trim(fs_sub(tail, 0, str_len(tail) - 1)) }
+        ret_sio = tail
+    }
+    var cret = "void"
+    if ret_sio != "" {
+        cret = fpga_c_base(ret_sio)
+        if cret == "" { panic("SIO_FPGA_EMIT_FAIL: unsupported spatial return type") }
+    }
+
+    var pnames = ""
+    var pdecls = ""
+    var parrays = ""
+    var pdepths = ""
+    let trimmed_params = fs_trim(params_str)
+    if str_len(trimmed_params) > 0 {
+        var start: i64 = 0
+        var depth: i64 = 0
+        var i: i64 = 0
+        let n = str_len(params_str)
+        while i <= n {
+            var at_end = false
+            var is_sep = false
+            if i == n { at_end = true; is_sep = true }
+            if !at_end {
+                let c = str_char_at(params_str, i)
+                if c == 91 { depth = depth + 1 }
+                if c == 93 { depth = depth - 1 }
+                if c == 44 && depth == 0 { is_sep = true }
+            }
+            if is_sep {
+                let part = fs_trim(fs_sub(params_str, start, i))
+                let colon = fs_index_of(part, ":", 0)
+                if colon < 0 { panic("SIO_FPGA_EMIT_FAIL: parameter needs name: type") }
+                let pname = fs_trim(fs_sub(part, 0, colon))
+                let ptype = fs_trim(fs_sub(part, colon + 1, str_len(part)))
+                let cdecl = fpga_spatial_cdecl(pname, ptype)
+                let is_arr = fpga_spatial_is_array(ptype)
+                let adepth = fpga_spatial_array_depth(ptype)
+                if str_len(pnames) > 0 {
+                    pnames = str_concat(pnames, "|")
+                    pdecls = str_concat(pdecls, "|")
+                    parrays = str_concat(parrays, "|")
+                    pdepths = str_concat(pdepths, "|")
+                }
+                pnames = str_concat(pnames, pname)
+                pdecls = str_concat(pdecls, cdecl)
+                if is_arr { parrays = str_concat(parrays, "1") } else { parrays = str_concat(parrays, "0") }
+                pdepths = str_concat(pdepths, adepth)
+                start = i + 1
+            }
+            i = i + 1
+        }
+    }
+
+    var out = fpga_buf_new()
+    fpga_buf_push_line(&!out, "// Generated by souc --target fpga-u250 (ADR-044 verified spatial Kulisch HLS).")
+    fpga_buf_push_str(&!out, "// Kernel: ")
+    fpga_buf_push_str(&!out, kernel)
+    fpga_buf_push_str(&!out, " | II=")
+    fpga_buf_push_str(&!out, fpga_int_to_str(req_ii))
+    fpga_buf_push_str(&!out, " @ ")
+    fpga_buf_push_str(&!out, fpga_int_to_str(req_mhz))
+    fpga_buf_push_line(&!out, " MHz")
+    fpga_buf_push_line(&!out, "#ifndef __SYNTHESIS__")
+    fpga_buf_push_line(&!out, "#if defined(__GNUC__) || defined(__clang__)")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic push")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic ignored \"-Wunknown-pragmas\"")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#pragma STDC FP_CONTRACT OFF")
+    fpga_buf_push_line(&!out, "#include <cstdint>")
+    fpga_buf_push_line(&!out, "#include <cstddef>")
+    fpga_buf_push_line(&!out, "")
+    fpga_emit_kulisch_hls_preamble(&!out)
+
+    var sig = "extern \"C\" "
+    sig = str_concat(str_concat(str_concat(sig, cret), " "), kernel)
+    sig = str_concat(sig, "(")
+    let pc = fs_pack_count(pnames)
+    var j: i64 = 0
+    var joined = ""
+    while j < pc {
+        if j > 0 { joined = str_concat(joined, ", ") }
+        joined = str_concat(joined, fs_pack_get(pdecls, j))
+        j = j + 1
+    }
+    fpga_buf_push_str(&!out, sig)
+    fpga_buf_push_str(&!out, joined)
+    fpga_buf_push_line(&!out, ") {")
+    j = 0
+    var gidx: i64 = 0
+    while j < pc {
+        let pname = fs_pack_get(pnames, j)
+        if fs_pack_get(parrays, j) == "1" {
+            let d = fs_pack_get(pdepths, j)
+            fpga_buf_push_str(&!out, "    #pragma HLS INTERFACE m_axi port=")
+            fpga_buf_push_str(&!out, pname)
+            fpga_buf_push_str(&!out, " offset=slave bundle=gmem")
+            fpga_buf_push_str(&!out, fpga_int_to_str(gidx))
+            fpga_buf_push_str(&!out, " depth=")
+            fpga_buf_push_line(&!out, d)
+            gidx = gidx + 1
+        } else {
+            fpga_buf_push_line(&!out, str_concat("    #pragma HLS INTERFACE s_axilite port=", pname))
+        }
+        j = j + 1
+    }
+    fpga_buf_push_line(&!out, "    #pragma HLS INTERFACE s_axilite port=return")
+
+    var bdepth: i64 = 1
+    var first_for = true
+    li = body_li
+    while li < nlines && bdepth > 0 {
+        var t = fs_trim(fs_strip_comment(fs_line_at(src, li)))
+        li = li + 1
+        if str_len(t) > 0 {
+            t = fs_remove_all(t, " as usize")
+            t = fs_remove_all(t, "&!")
+            t = fs_remove_all(t, "&")
+            if t == "}" {
+                bdepth = bdepth - 1
+                fpga_buf_push_line(&!out, str_concat(fpga_indent(bdepth), "}"))
+            } else if t == "} else {" {
+                fpga_buf_push_line(&!out, str_concat(fpga_indent(bdepth - 1), "} else {"))
+            } else if fs_starts(t, "for ") && fs_contains(t, " in ") && fs_ends(t, "{") {
+                let inpos = fs_index_of(t, " in ", 0)
+                let varname = fs_trim(fs_sub(t, 4, inpos))
+                let rng = fs_trim(fs_sub(t, inpos + 4, str_len(t) - 1))
+                let dots = fs_index_of(rng, "..", 0)
+                let lo = fs_trim(fs_sub(rng, 0, dots))
+                let hi = fs_trim(fs_sub(rng, dots + 2, str_len(rng)))
+                fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                fpga_buf_push_str(&!out, "for (int64_t ")
+                fpga_buf_push_str(&!out, varname)
+                fpga_buf_push_str(&!out, " = ")
+                fpga_buf_push_str(&!out, lo)
+                fpga_buf_push_str(&!out, "; ")
+                fpga_buf_push_str(&!out, varname)
+                fpga_buf_push_str(&!out, " < ")
+                fpga_buf_push_str(&!out, hi)
+                fpga_buf_push_str(&!out, "; ++")
+                fpga_buf_push_str(&!out, varname)
+                fpga_buf_push_line(&!out, ") {")
+                if first_for {
+                    fpga_buf_push_str(&!out, fpga_indent(bdepth + 1))
+                    fpga_buf_push_str(&!out, "#pragma HLS PIPELINE II=")
+                    fpga_buf_push_line(&!out, fpga_int_to_str(req_ii))
+                    first_for = false
+                }
+                bdepth = bdepth + 1
+            } else if fs_starts(t, "if ") && fs_ends(t, "{") {
+                let cond = fs_trim(fs_sub(t, 3, str_len(t) - 1))
+                fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                fpga_buf_push_str(&!out, "if (")
+                fpga_buf_push_str(&!out, cond)
+                fpga_buf_push_line(&!out, ") {")
+                bdepth = bdepth + 1
+            } else if fs_starts(t, "var ") || fs_starts(t, "let ") {
+                let rest = fs_sub(t, 4, str_len(t))
+                let eq = fs_index_of(rest, "=", 0)
+                let lhs = fs_trim(fs_sub(rest, 0, eq))
+                let colon = fs_index_of(lhs, ":", 0)
+                var nm = lhs
+                var decl = ""
+                let rhs = fs_trim(fs_sub(rest, eq + 1, str_len(rest)))
+                if colon >= 0 {
+                    nm = fs_trim(fs_sub(lhs, 0, colon))
+                    let ltype = fs_trim(fs_sub(lhs, colon + 1, str_len(lhs)))
+                    if ltype == "KulischF32Acc" {
+                        decl = str_concat("KulischF32Acc ", nm)
+                    } else {
+                        decl = fpga_decl_for(nm, ltype)
+                    }
+                } else if fs_contains(rhs, "kulisch_f32_zero") {
+                    decl = str_concat("KulischF32Acc ", nm)
+                } else {
+                    decl = str_concat("int64_t ", nm)
+                }
+                fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                fpga_buf_push_str(&!out, decl)
+                fpga_buf_push_str(&!out, " = ")
+                fpga_buf_push_str(&!out, rhs)
+                fpga_buf_push_line(&!out, ";")
+                if fs_starts(decl, "KulischF32Acc ") {
+                    fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                    fpga_buf_push_str(&!out, "#pragma HLS ARRAY_PARTITION variable=")
+                    fpga_buf_push_str(&!out, nm)
+                    fpga_buf_push_line(&!out, ".limbs complete dim=1")
+                }
+            } else {
+                let single_eq = fs_contains(t, "=") && !fs_contains(t, "==") && !fs_contains(t, ">=") && !fs_contains(t, "<=") && !fs_contains(t, "!=")
+                if single_eq || fs_contains(t, "(") {
+                    if !single_eq && bdepth == 1 && li == nlines && cret != "void" {
+                        fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                        fpga_buf_push_str(&!out, "return ")
+                        fpga_buf_push_str(&!out, t)
+                        fpga_buf_push_line(&!out, ";")
+                    } else if !single_eq && bdepth == 1 && li < nlines {
+                        let next_t = fs_trim(fs_strip_comment(fs_line_at(src, li)))
+                        if next_t == "}" && cret != "void" && !fs_contains(t, "_add_bits(") && !fs_contains(t, "_merge(") {
+                            fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                            fpga_buf_push_str(&!out, "return ")
+                            fpga_buf_push_str(&!out, t)
+                            fpga_buf_push_line(&!out, ";")
+                        } else {
+                            fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                            fpga_buf_push_str(&!out, t)
+                            fpga_buf_push_line(&!out, ";")
+                        }
+                    } else {
+                        fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                        fpga_buf_push_str(&!out, t)
+                        fpga_buf_push_line(&!out, ";")
+                    }
+                } else {
+                    if cret == "void" { panic("SIO_FPGA_EMIT_FAIL: bare expression in void spatial kernel") }
+                    fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                    fpga_buf_push_str(&!out, "return ")
+                    fpga_buf_push_str(&!out, t)
+                    fpga_buf_push_line(&!out, ";")
+                }
+            }
+        }
+    }
+    if bdepth != 0 { panic("SIO_FPGA_EMIT_FAIL: unbalanced braces in spatial kernel") }
+    fpga_buf_push_line(&!out, "#ifndef __SYNTHESIS__")
+    fpga_buf_push_line(&!out, "#if defined(__GNUC__) || defined(__clang__)")
+    fpga_buf_push_line(&!out, "#pragma GCC diagnostic pop")
+    fpga_buf_push_line(&!out, "#endif")
+    fpga_buf_push_line(&!out, "#endif")
+    out
+}
+
 pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    if fpga_src_has_spatial_contract(src) {
+        return fpga_emit_hls_spatial(src)
+    }
     if fpga_src_has_reversible_fn(src) {
         return fpga_emit_hls_reversible(src)
     }

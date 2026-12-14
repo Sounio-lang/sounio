@@ -95,7 +95,7 @@ use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
 use gpu::ptx::*
 use gpu::kaxi_to_ptx::*
-use compiler::codegen::hardware::fpga_emit::{fpga_emit_file}
+use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract}
 use gpu::metal::*
 use gpu::cuda_tile::*
 use gpu::kaxi_backend::{kaxi_asm_to_string}
@@ -3151,9 +3151,15 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     // capability as the actual compile, without relaxing Linux/check defaults.
     let requested_target = compiler_mode_option_string(args, "-t", "--target", "native")
     if str_eq(requested_target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 subset v0): emit Vitis HLS C++
-        // for the first non-main fn; outside-subset input fails loudly with
-        // SIO_FPGA_EMIT_FAIL from the emitter. No native object is produced.
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044):
+        // Spatial-contract kernels run full typecheck + RecMII/ResMII/reproducibility
+        // verification before emitting Vitis HLS C++.
+        if fpga_file_has_spatial_contract(source_path) {
+            if !compiler_visibility_preflight_with_handoff(source_path) {
+                println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+                panic("fpga-u250 spatial contract check failed")
+            }
+        }
         fpga_emit_file(source_path, out_path)
         print("native_v2_compile: emitted path=")
         print(out_path)
@@ -5212,9 +5218,19 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
     }
 
     if str_eq(opts.target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 subset v0): emit Vitis HLS C++
-        // for the first non-main fn; outside-subset input fails loudly with
-        // SIO_FPGA_EMIT_FAIL from the emitter. No native object is produced.
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044):
+        if fpga_file_has_spatial_contract(opts.input_file) {
+            if !compiler_visibility_preflight_with_handoff(opts.input_file) {
+                println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+                var fpga_errors = compile_errors_new()
+                fpga_errors = compile_errors_push(fpga_errors, "error: preflight failed (spatial/reproducibility contract check — see run_check_mode output above)")
+                return CompileResult {
+                    success: false,
+                    errors: fpga_errors,
+                    output: "",
+                }
+            }
+        }
         var fpga_output = opts.output_file
         if str_len(fpga_output) == 0 { fpga_output = "fpga_kernel.cpp" }
         fpga_emit_file(opts.input_file, fpga_output)
