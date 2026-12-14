@@ -32,8 +32,13 @@ function assertExamples() {
   if (effect !== '/zh/learn/compiler/effect-system/') {
     errors.push(`expected zh effect-system to self-canonicalize, got ${effect}`);
   }
-  if (isIndexableUrl('/zh/learn/compiler/effect-system/')) {
-    errors.push('zh effect-system stub is not a translation of the checker page');
+  if (!isIndexableUrl('/zh/learn/compiler/effect-system/')) {
+    errors.push('zh effect-system is a translation of the checker page and must be indexable');
+  }
+  for (const stub of ['/pt/', '/el/', '/ja/', '/es/', '/zh-hk/']) {
+    if (isIndexableUrl(stub + 'learn/compiler/effect-system/')) {
+      errors.push(stub + 'learn/compiler/effect-system/ is still the previous short page and must stay noindex');
+    }
   }
   const units = canonicalPathname('/zh-hk/learn/language/units-and-uncertainty/');
   if (units !== '/zh-hk/learn/language/units-and-uncertainty/') {
@@ -44,7 +49,7 @@ function assertExamples() {
   }
   const effectCodes = hreflangLinks('/learn/compiler/effect-system/').map((link) => link.hreflang);
   const effectDefault = hreflangLinks('/learn/compiler/effect-system/').find((link) => link.hreflang === 'x-default');
-  if (effectCodes.includes('zh-CN') || effectCodes.includes('zh') || !effectCodes.includes('en') || effectDefault?.href !== absoluteUrl('/learn/compiler/effect-system/')) {
+  if (effectCodes.join(',') !== 'en,zh-CN,x-default' || effectDefault?.href !== absoluteUrl('/learn/compiler/effect-system/')) {
     errors.push(`effect-system hreflang codes drifted: ${effectCodes.join(',')}`);
   }
   const effectsDefault = hreflangLinks('/learn/effects/').find((link) => link.hreflang === 'x-default');
