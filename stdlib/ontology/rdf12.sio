@@ -1,0 +1,209 @@
+// stdlib/ontology/rdf12.sio
+//
+// RDF 1.2 data-model primitives.
+//
+// Scope: version labels, directional language-tagged strings, triple terms and
+// reification, and the SPARQL 1.2 helper predicates that operate on them. This
+// is deliberately not a complete RDF parser, serializer, or SPARQL engine.
+// IRIs, lexical values and language tags keep the ontology module's integer
+// identifiers. Language-tag identifiers are compared case-insensitively by the
+// owning string table, as required for RDF 1.2 literal-term identity.
+
+use ontology::model::{IRI, iri_new, iri_equals}
+
+// Version labels. SPARQL "1.2-basic" shares the syntax level of 1.2 but
+// excludes triple terms and triple patterns in subject/object position.
+pub const RDF_VERSION_1_1: i64 = 1
+pub const RDF_VERSION_1_2: i64 = 2
+pub const RDF_VERSION_1_2_BASIC: i64 = 3
+
+// RDF term kinds.
+pub const TERM_IRI: i64 = 0
+pub const TERM_BLANK_NODE: i64 = 1
+pub const TERM_LITERAL: i64 = 2
+pub const TERM_TRIPLE: i64 = 3
+
+// Directional language-tagged string directions. Zero means no direction.
+pub const DIRECTION_NONE: i64 = 0
+pub const DIRECTION_LTR: i64 = 1
+pub const DIRECTION_RTL: i64 = 2
+
+// ============================================================================
+// VERSION POLICY
+// ============================================================================
+
+pub fn rdf_version_label_valid(version_id: i64) -> bool {
+    version_id == RDF_VERSION_1_1 || version_id == RDF_VERSION_1_2 || version_id == RDF_VERSION_1_2_BASIC
+}
+
+pub fn rdf_version_supports_triple_terms(version_id: i64) -> bool {
+    version_id == RDF_VERSION_1_2
+}
+
+pub fn rdf_version_supports_direction(version_id: i64) -> bool {
+    version_id == RDF_VERSION_1_2
+}
+
+pub fn rdf_version_supports_version_directive(version_id: i64) -> bool {
+    version_id == RDF_VERSION_1_2 || version_id == RDF_VERSION_1_2_BASIC
+}
+
+// ============================================================================
+// DIRECTIONAL LITERALS
+// ============================================================================
+
+pub struct DirectionalLiteral {
+    // Lexical-value identifier in the owning string table.
+    pub value_id: i64,
+    // Datatype IRI identifier.
+    pub datatype: i64,
+    // BCP 47 language-tag identifier (zero means no language tag).
+    pub language_id: i64,
+    // DIRECTION_LTR, DIRECTION_RTL, or DIRECTION_NONE.
+    pub direction: i64,
+}
+
+pub fn direction_valid(direction: i64) -> bool {
+    direction == DIRECTION_LTR || direction == DIRECTION_RTL
+}
+
+pub fn directional_literal_valid(literal: &DirectionalLiteral) -> bool {
+    literal.value_id >= 0 && literal.datatype >= 0 && literal.language_id >= 0 && direction_valid(literal.direction)
+}
+
+pub fn directional_literal_new(value_id: i64, datatype: i64, language_id: i64, direction: i64) -> DirectionalLiteral {
+    DirectionalLiteral {
+        value_id: value_id,
+        datatype: datatype,
+        language_id: language_id,
+        direction: direction,
+    }
+}
+
+// RDF 1.2 literal-term equality. Lexical value, datatype, language tag and
+// direction must all agree. The owning string table compares language tags
+// case-insensitively; two tags that differ only by case are the same tag.
+pub fn directional_literal_same_term(a: &DirectionalLiteral, b: &DirectionalLiteral) -> bool {
+    a.value_id == b.value_id && a.datatype == b.datatype && a.language_id == b.language_id && a.direction == b.direction
+}
+
+pub fn langdir(literal: &DirectionalLiteral) -> i64 {
+    literal.direction
+}
+
+pub fn haslangdir(literal: &DirectionalLiteral) -> bool {
+    direction_valid(literal.direction)
+}
+
+pub fn haslang(literal: &DirectionalLiteral) -> bool {
+    literal.language_id != 0
+}
+
+pub fn lang(literal: &DirectionalLiteral) -> i64 {
+    literal.language_id
+}
+
+pub fn datatype(literal: &DirectionalLiteral) -> i64 {
+    literal.datatype
+}
+
+pub fn lexical_value(literal: &DirectionalLiteral) -> i64 {
+    literal.value_id
+}
+
+// SPARQL 1.2 STRLANGDIR constructor. Callers that accept external input must
+// validate the returned literal with directional_literal_valid before use.
+pub fn strlangdir(value_id: i64, datatype: i64, language_id: i64, direction: i64) -> DirectionalLiteral {
+    directional_literal_new(value_id, datatype, language_id, direction)
+}
+
+// ============================================================================
+// TRIPLE TERMS AND REIFICATION
+// ============================================================================
+
+// A triple term is an RDF triple used in the object position of a reifying
+// triple. Its own object may be an IRI, blank node, or literal. Nesting a
+// triple term as that object's value is outside this module's current subset.
+pub struct TripleTerm {
+    pub subject: IRI,
+    pub predicate: IRI,
+    pub object_kind: i64,
+    pub object_iri: IRI,
+    pub object_literal: DirectionalLiteral,
+}
+
+pub fn triple_term_object_valid(term: &TripleTerm) -> bool {
+    if term.object_kind == TERM_IRI || term.object_kind == TERM_BLANK_NODE {
+        return term.object_iri.id >= 0
+    }
+    if term.object_kind == TERM_LITERAL {
+        return directional_literal_valid(&term.object_literal)
+    }
+    false
+}
+
+pub fn triple_term_iri(subject: IRI, predicate: IRI, object: IRI) -> TripleTerm {
+    TripleTerm {
+        subject: subject,
+        predicate: predicate,
+        object_kind: TERM_IRI,
+        object_iri: object,
+        object_literal: directional_literal_new(0, 0, 0, DIRECTION_NONE),
+    }
+}
+
+pub fn triple_term_blank(subject: IRI, predicate: IRI, blank_id: i64) -> TripleTerm {
+    TripleTerm {
+        subject: subject,
+        predicate: predicate,
+        object_kind: TERM_BLANK_NODE,
+        object_iri: iri_new(blank_id),
+        object_literal: directional_literal_new(0, 0, 0, DIRECTION_NONE),
+    }
+}
+
+pub fn triple_term_literal(subject: IRI, predicate: IRI, literal: DirectionalLiteral) -> TripleTerm {
+    TripleTerm {
+        subject: subject,
+        predicate: predicate,
+        object_kind: TERM_LITERAL,
+        object_iri: iri_new(0),
+        object_literal: literal,
+    }
+}
+
+pub fn triple_term_same_term(a: &TripleTerm, b: &TripleTerm) -> bool {
+    if !iri_equals(&a.subject, &b.subject) || !iri_equals(&a.predicate, &b.predicate) || a.object_kind != b.object_kind {
+        return false
+    }
+    if a.object_kind == TERM_LITERAL {
+        return directional_literal_same_term(&a.object_literal, &b.object_literal)
+    }
+    iri_equals(&a.object_iri, &b.object_iri)
+}
+
+pub fn is_triple(term_kind: i64) -> bool {
+    term_kind == TERM_TRIPLE
+}
+
+pub struct Reification {
+    pub reifier: IRI,
+    pub statement: TripleTerm,
+}
+
+// rdf:reifies statement constructor. The reifier identifies the resource whose
+// provenance or belief is described by subsequent statements.
+pub fn rdf_reifies(reifier: IRI, statement: TripleTerm) -> Reification {
+    Reification {
+        reifier: reifier,
+        statement: statement,
+    }
+}
+
+pub fn reification_valid(reification: &Reification) -> bool {
+    reification.reifier.id >= 0 && triple_term_object_valid(&reification.statement)
+}
+
+pub fn reification_same_term(a: &Reification, b: &Reification) -> bool {
+    iri_equals(&a.reifier, &b.reifier) && triple_term_same_term(&a.statement, &b.statement)
+}
