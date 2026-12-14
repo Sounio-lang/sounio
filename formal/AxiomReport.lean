@@ -20,6 +20,7 @@ import SCSelective
 import SCAnytimeRung3Num
 import SCNonCommutativeTriad
 import SCCyberneticLoop
+import SCReversibleAffineDoob
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -229,3 +230,21 @@ run_cmd do
 #print axioms Sounio.SCCyberneticLoop.tdm_without_genotyping_preserves_mendelian_tail
 #print axioms Sounio.SCCyberneticLoop.optimal_tdm_window_separates_straddling_curves
 #print axioms Sounio.SCCyberneticLoop.post_seal_prescription_futile
+
+-- ADR-043: Reversible Affine Contractors, Endogenous Clock Filtration & Doob Discharge, and Lower-Seal Envelopes (ξ × ν × ο).
+#print axioms Sounio.SCReversibleAffineDoob.pkDepotStep_inv_left
+#print axioms Sounio.SCReversibleAffineDoob.pkDepotStep_inv_right
+#print axioms Sounio.SCReversibleAffineDoob.ediv2_chebyshev_bounds
+#print axioms Sounio.SCReversibleAffineDoob.affine1_interval_sound
+#print axioms Sounio.SCReversibleAffineDoob.naive_ia_admits_negative_dark_mass
+#print axioms Sounio.SCReversibleAffineDoob.dark_depot_exact_preimage_15_16_17
+#print axioms Sounio.SCReversibleAffineDoob.bidirectional_disjoint_meet_falsifies_all
+#print axioms Sounio.SCReversibleAffineDoob.dropped_ulp_radius_false_falsification
+#print axioms Sounio.SCReversibleAffineDoob.strut_fracture_day1_day2_contradiction
+#print axioms Sounio.SCReversibleAffineDoob.preferential_clock_fixed_days_centered
+#print axioms Sounio.SCReversibleAffineDoob.preferential_clock_induces_bias_and_cov
+#print axioms Sounio.SCReversibleAffineDoob.doob_fresh_innovation_zero_mean
+#print axioms Sounio.SCReversibleAffineDoob.doob_kalman_projected_innovation_zero_mean
+#print axioms Sounio.SCReversibleAffineDoob.set_contraction_stopping_time_invariant
+#print axioms Sounio.SCReversibleAffineDoob.autocatalytic_mean_seal_fails_fast_tail
+#print axioms Sounio.SCReversibleAffineDoob.lower_seal_envelope_sound

@@ -20357,7 +20357,7 @@ fn checker_check_rev_call_inplace(c: *mut Checker, e: Expr) -> (bool, TypeEntry)
 }
 
 // ============================================================
-// ADR-040 EPI40, ADR-041 (η × θ × ι), & ADR-042 (κ × λ × μ) Native Epistemic Pass (E361..E365, E371..E379, E381..E385)
+// ADR-040..043 Native Epistemic Pass (`EPI40..43`: E361..E365, E371..E379, E381..E389)
 // ============================================================
 
 struct Epi40Info {
@@ -20368,6 +20368,8 @@ struct Epi40Info {
     flags: i64,     // bit0=1:num_src, bit1=2:conf_obs, bit2=4:nonlaminar_seq, bit3=8:sel_ok, bit4=16:ville_ok, bit5=32:seq_fused, bit6=64:cov_ok,
                     // bit7=128:HET_COLLAPSED, bit8=256:POP_MEAN_ESTIMAND, bit9=512:HET_UNSTRATIFIED, bit10=1024:QLIFT_DAMPED,
                     // bit11=2048:TAPE_PRIMAL, bit12=4096:RAW_STE, bit13=8192:CLARKE_TUBE, bit14=16384:CLARKE_STRADDLES_ZERO, bit15=32768:CLARKE_NONZERO_CERT
+                    // bit16=65536:AFFINE_DROPPED_ULP, bit17=131072:LATENT_UNCONTRACTED, bit18=262144:MEET_CERTIFIED,
+                    // bit19=524288:MEAN_ONLY_SEAL, bit20=1048576:ENDOGENOUS_CLOCK, bit21=2097152:PREFERENTIAL_CLOCK_BIASED, bit22=4194304:LOWER_SEAL_CERT
     moral_mask: i64,
     strat_ns: i64,
     group_id: i64,
@@ -20379,6 +20381,9 @@ struct Epi40Info {
     clarke_lo: i64,
     clarke_hi: i64,
     has_clarke_bounds: bool,
+    filt_ns: i64,
+    persist_ns: i64,
+    seal_lo: i64,
 }
 
 var EPI40_LOC_NAME: [Name; 128]
@@ -20398,6 +20403,9 @@ var EPI42_LOC_T_SEAL: [i64; 128] = [-1; 128]
 var EPI42_LOC_CLARKE_LO: [i64; 128] = [0; 128]
 var EPI42_LOC_CLARKE_HI: [i64; 128] = [0; 128]
 var EPI42_LOC_HAS_CLARKE: [bool; 128] = [false; 128]
+var EPI43_LOC_FILT_NS: [i64; 128] = [0; 128]
+var EPI43_LOC_PERSIST_NS: [i64; 128] = [0; 128]
+var EPI43_LOC_SEAL_LO: [i64; 128] = [-1; 128]
 var EPI40_LOC_N: i64 = 0
 
 var EPI41_FLD_VAR: [Name; 128]
@@ -20471,6 +20479,9 @@ fn epi40_zero() -> Epi40Info {
         clarke_lo: 0,
         clarke_hi: 0,
         has_clarke_bounds: false,
+        filt_ns: 0,
+        persist_ns: 0,
+        seal_lo: 0 - 1,
     }
 }
 
@@ -20575,6 +20586,30 @@ fn epi40_is_intrinsic_boundary_fn(n: Name) -> bool with Mut, Panic, Div {
         || name_eq_lit(n, "prescribe_el_genotyping")
         || name_eq_lit(n, "prescribe_optimal_tdm_window")
         || name_eq_lit(n, "prescribe_precision_refinement")
+        || name_eq_lit(n, "pk_depot_step")
+        || name_eq_lit(n, "exact_affine_point")
+        || name_eq_lit(n, "latent_affine_prior")
+        || name_eq_lit(n, "drop_ulp_radius")
+        || name_eq_lit(n, "affine_add")
+        || name_eq_lit(n, "affine_sub")
+        || name_eq_lit(n, "affine_ediv2")
+        || name_eq_lit(n, "affine_int_bounds")
+        || name_eq_lit(n, "contract_affine_fwd")
+        || name_eq_lit(n, "contract_affine_bwd")
+        || name_eq_lit(n, "contract_strip_obs_at_clock")
+        || name_eq_lit(n, "falsify_bidirectional_meet")
+        || name_eq_lit(n, "certify_nonempty_meet")
+        || name_eq_lit(n, "unwrap_dark_point_unchecked")
+        || name_eq_lit(n, "extract_dark_bounds_checked")
+        || name_eq_lit(n, "persistent_kinetic_process")
+        || name_eq_lit(n, "adaptive_tdm_clock")
+        || name_eq_lit(n, "sample_persistent_at")
+        || name_eq_lit(n, "fresh_assay_innovation_at")
+        || name_eq_lit(n, "project_doob_innovation")
+        || name_eq_lit(n, "mean_only_seal_horizon")
+        || name_eq_lit(n, "autocatalytic_seal_horizon")
+        || name_eq_lit(n, "seal_envelope_literal")
+        || name_eq_lit(n, "prescribe_before_endogenous_seal")
 }
 
 fn epi41_intern_clique(ns: i64) -> i64 with Mut, Panic, Div {
@@ -20864,6 +20899,9 @@ fn epi41_fld_get(idx: i64) -> Epi40Info with Mut, Panic, Div {
         clarke_lo: 0,
         clarke_hi: 0,
         has_clarke_bounds: false,
+        filt_ns: 0,
+        persist_ns: 0,
+        seal_lo: 0 - 1,
     }
 }
 
@@ -21033,6 +21071,9 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
         EPI42_LOC_CLARKE_LO[idx as usize] = info.clarke_lo
         EPI42_LOC_CLARKE_HI[idx as usize] = info.clarke_hi
         EPI42_LOC_HAS_CLARKE[idx as usize] = info.has_clarke_bounds
+        EPI43_LOC_FILT_NS[idx as usize] = info.filt_ns
+        EPI43_LOC_PERSIST_NS[idx as usize] = info.persist_ns
+        EPI43_LOC_SEAL_LO[idx as usize] = info.seal_lo
         return
     }
     if EPI40_LOC_N >= 128 { return }
@@ -21054,6 +21095,9 @@ fn epi40_loc_set(n: Name, info: Epi40Info) with Mut, Panic, Div {
     EPI42_LOC_CLARKE_LO[k as usize] = info.clarke_lo
     EPI42_LOC_CLARKE_HI[k as usize] = info.clarke_hi
     EPI42_LOC_HAS_CLARKE[k as usize] = info.has_clarke_bounds
+    EPI43_LOC_FILT_NS[k as usize] = info.filt_ns
+    EPI43_LOC_PERSIST_NS[k as usize] = info.persist_ns
+    EPI43_LOC_SEAL_LO[k as usize] = info.seal_lo
     EPI40_LOC_N = k + 1
 }
 
@@ -21079,6 +21123,9 @@ fn epi40_bind_param(c: *mut Checker, n: Name, param_index: i64) with Mut, Panic,
         info.clarke_lo = EPI42_LOC_CLARKE_LO[li as usize]
         info.clarke_hi = EPI42_LOC_CLARKE_HI[li as usize]
         info.has_clarke_bounds = EPI42_LOC_HAS_CLARKE[li as usize]
+        info.filt_ns = EPI43_LOC_FILT_NS[li as usize]
+        info.persist_ns = EPI43_LOC_PERSIST_NS[li as usize]
+        info.seal_lo = EPI43_LOC_SEAL_LO[li as usize]
     } else {
         info.ns = pns
     }
@@ -21092,10 +21139,10 @@ fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
 }
 
 fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
-    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0 && a.refused_kind == 0 && a.syndrome_order == 0
-    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0 && b.refused_kind == 0 && b.syndrome_order == 0
-    let taint = (a.flags | b.flags) & 24487
-    let clear = if a_empty { b.flags & 41048 } else if b_empty { a.flags & 41048 } else { (a.flags & b.flags) & 41048 }
+    let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0 && a.refused_kind == 0 && a.syndrome_order == 0 && a.filt_ns == 0 && a.persist_ns == 0 && a.seal_lo < 0
+    let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0 && b.refused_kind == 0 && b.syndrome_order == 0 && b.filt_ns == 0 && b.persist_ns == 0 && b.seal_lo < 0
+    let taint = (a.flags | b.flags) & 3891111
+    let clear = if a_empty { b.flags & 4497496 } else if b_empty { a.flags & 4497496 } else { (a.flags & b.flags) & 4497496 }
     Epi40Info {
         ns: epi40_ns_join(c, a.ns, b.ns),
         sel_ns: epi40_ns_join(c, a.sel_ns, b.sel_ns),
@@ -21113,6 +21160,9 @@ fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut
         clarke_lo: if a.has_clarke_bounds { a.clarke_lo } else { b.clarke_lo },
         clarke_hi: if a.has_clarke_bounds { a.clarke_hi } else { b.clarke_hi },
         has_clarke_bounds: a.has_clarke_bounds && b.has_clarke_bounds,
+        filt_ns: epi40_ns_join(c, a.filt_ns, b.filt_ns),
+        persist_ns: epi40_ns_join(c, a.persist_ns, b.persist_ns),
+        seal_lo: if a.seal_lo >= 0 && b.seal_lo >= 0 { if a.seal_lo < b.seal_lo { a.seal_lo } else { b.seal_lo } } else if a.seal_lo >= 0 { a.seal_lo } else { b.seal_lo },
     }
 }
 
@@ -21384,6 +21434,9 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 info.clarke_hi = EPI42_LOC_CLARKE_HI[li as usize]
                 info.has_clarke_bounds = true
             }
+            info.filt_ns = epi40_ns_join(c, info.filt_ns, EPI43_LOC_FILT_NS[li as usize])
+            info.persist_ns = epi40_ns_join(c, info.persist_ns, EPI43_LOC_PERSIST_NS[li as usize])
+            if EPI43_LOC_SEAL_LO[li as usize] >= 0 { info.seal_lo = EPI43_LOC_SEAL_LO[li as usize] }
         }
         return info
     }
@@ -21468,7 +21521,12 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             else_i.sel_ns = epi40_ns_join(c, else_i.sel_ns, cond_i.ns)
             else_i.sel_class = epi40_class_join(else_i.sel_class, cond_cls)
         }
-        return epi40_join(c, then_i, else_i)
+        var out_i = epi40_join(c, then_i, else_i)
+        if cond_i.ns != 0 {
+            out_i.filt_ns = epi40_ns_join(c, out_i.filt_ns, cond_i.ns)
+            out_i.flags = out_i.flags | 1048576
+        }
+        return out_i
     }
     if k == ExprKind::ExprBlock {
         return epi40_eval_block_tail(c, e.block, depth + 1)
@@ -21762,6 +21820,90 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 if tn.0 { ri.t_now = tn.1 }
                 if ts.0 { ri.t_seal = ts.1 }
                 return ri
+            }
+            if name_eq_lit(cname, "latent_affine_prior") {
+                var zi = epi40_zero()
+                zi.flags = 131072
+                return zi
+            }
+            if name_eq_lit(cname, "drop_ulp_radius") {
+                var zi = epi40_eval_opt(c, a0_opt, depth + 1)
+                zi.flags = zi.flags | 65536
+                return zi
+            }
+            if name_eq_lit(cname, "contract_affine_fwd") || name_eq_lit(cname, "contract_affine_bwd") {
+                return epi40_join(c, epi40_eval_opt(c, a1_opt, depth + 1), epi40_eval_opt(c, a2_opt, depth + 1))
+            }
+            if name_eq_lit(cname, "contract_strip_obs_at_clock") {
+                let oi = epi40_eval_opt(c, a0_opt, depth + 1)
+                var ti = epi40_eval_opt(c, a1_opt, depth + 1)
+                ti.flags = (ti.flags | (oi.flags & 65536)) & (0 - 1 - 131072)
+                return ti
+            }
+            if name_eq_lit(cname, "certify_nonempty_meet") {
+                var ti = epi40_eval_opt(c, a0_opt, depth + 1)
+                let mi = epi40_eval_opt(c, a1_opt, depth + 1)
+                ti.flags = ti.flags | (mi.flags & 65536) | 262144
+                return ti
+            }
+            if name_eq_lit(cname, "persistent_kinetic_process") {
+                var oi = epi40_eval_opt(c, a0_opt, depth + 1)
+                oi.persist_ns = oi.ns
+                return oi
+            }
+            if name_eq_lit(cname, "adaptive_tdm_clock") {
+                let ti = epi40_eval_opt(c, a0_opt, depth + 1)
+                var ci = epi40_zero()
+                ci.filt_ns = epi40_ns_join(c, ti.ns, epi40_cur_sel_ns())
+                ci.flags = 1048576
+                return ci
+            }
+            if name_eq_lit(cname, "sample_persistent_at") {
+                var oi = epi40_eval_opt(c, a0_opt, depth + 1)
+                let ci = epi40_eval_opt(c, a1_opt, depth + 1)
+                let eff_persist = if oi.persist_ns != 0 { oi.persist_ns } else { oi.ns }
+                let eff_filt = epi40_ns_join(c, ci.filt_ns, epi40_cur_sel_ns())
+                let endo = (ci.flags & 1048576) != 0 || eff_filt != 0
+                if endo {
+                    if eff_filt == 0 || eff_persist == 0 || !ns_disjoint((*c).ns_table, eff_filt, eff_persist) {
+                        oi.flags = oi.flags | 2097152
+                    }
+                    oi.filt_ns = epi40_ns_join(c, oi.filt_ns, eff_filt)
+                }
+                return oi
+            }
+            if name_eq_lit(cname, "fresh_assay_innovation_at") {
+                var fi = epi40_eval_opt(c, a0_opt, depth + 1)
+                let ci = epi40_eval_opt(c, a1_opt, depth + 1)
+                let eff_filt = epi40_ns_join(c, ci.filt_ns, epi40_cur_sel_ns())
+                if eff_filt != 0 && fi.ns != 0 && !ns_disjoint((*c).ns_table, eff_filt, fi.ns) {
+                    fi.flags = fi.flags | 2097152
+                }
+                return fi
+            }
+            if name_eq_lit(cname, "project_doob_innovation") {
+                var si = epi40_eval_opt(c, a0_opt, depth + 1)
+                si.flags = si.flags & (0 - 1 - 2097152)
+                return si
+            }
+            if name_eq_lit(cname, "mean_only_seal_horizon") {
+                var si = epi40_zero()
+                si.flags = 524288
+                si.seal_lo = 0 - 1
+                return si
+            }
+            if name_eq_lit(cname, "autocatalytic_seal_horizon") {
+                var si = epi40_zero()
+                si.flags = 4194304
+                si.seal_lo = 0 - 1
+                return si
+            }
+            if name_eq_lit(cname, "seal_envelope_literal") {
+                var si = epi40_zero()
+                si.flags = 4194304
+                let lp = epi42_const_int_val(c, a0_opt)
+                if lp.0 { si.seal_lo = lp.1 }
+                return si
             }
         }
         var acc = epi40_zero()
@@ -22171,6 +22313,11 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
             }
         }
     }
+    let act_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
+    if act_sel != 0 {
+        info.filt_ns = epi40_ns_join(c, info.filt_ns, act_sel)
+        info.flags = info.flags | 1048576
+    }
     let act_cm = epi41_cur_clique_mask()
     if info.ns != 0 && (info.flags & 8) == 0 {
         let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
@@ -22207,6 +22354,9 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
                 clarke_lo: EPI42_LOC_CLARKE_LO[prev_i as usize],
                 clarke_hi: EPI42_LOC_CLARKE_HI[prev_i as usize],
                 has_clarke_bounds: EPI42_LOC_HAS_CLARKE[prev_i as usize],
+                filt_ns: EPI43_LOC_FILT_NS[prev_i as usize],
+                persist_ns: EPI43_LOC_PERSIST_NS[prev_i as usize],
+                seal_lo: EPI43_LOC_SEAL_LO[prev_i as usize],
             }
             let rhs_flags = info.flags
             info = epi40_join(c, prev, info)
@@ -22315,6 +22465,10 @@ fn epi40_record_consumer_param_masks(c: *mut Checker, ai: Epi40Info, need_mean: 
 
 fn epi40_check_fusion_operand_inplace(c: *mut Checker, span: Span, ai: Epi40Info, check_mean: bool, check_cov: bool) -> bool with Mut, Panic, Div, Alloc, IO {
     epi40_record_consumer_param_masks(c, ai, check_mean, check_cov)
+    if (ai.flags & 2097152) != 0 && (ai.flags & 8) == 0 {
+        checker_report_error_at_inplace(c, span, 388, 0, 0, 0)
+        return true
+    }
     let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
     let eff_sel = epi40_ns_join(c, active_sel, ai.sel_ns)
     if ai.ns != 0 && (ai.flags & 8) == 0 && eff_sel != 0 && !ns_disjoint((*c).ns_table, ai.ns, eff_sel) {
@@ -22673,6 +22827,66 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let wi = epi40_eval_opt(c, a0, 0)
         if wi.syndrome_order != 2 {
             checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-043 E386: Reversible affine contractor requires `reversible fn` kernel & intact ULP radius
+    if name_eq_lit(cname, "contract_affine_fwd")
+        || name_eq_lit(cname, "contract_affine_bwd")
+        || name_eq_lit(cname, "falsify_bidirectional_meet") {
+        var step_ok = false
+        match a0 {
+            Some(sx) => {
+                let sname = rev_callee_leaf_name(&(*sx))
+                if ast_rev_is_fn(sname) { step_ok = true }
+            }
+            None => {}
+        }
+        let z1 = epi40_eval_opt(c, a1, 0)
+        let z2 = epi40_eval_opt(c, a2, 0)
+        if !step_ok {
+            checker_report_error_at_inplace(c, e.span, 386, 0, 0, 0)
+            return
+        }
+        if !name_eq_lit(cname, "contract_affine_fwd") {
+            if (z1.flags & 65536) != 0 || (z2.flags & 65536) != 0 {
+                checker_report_error_at_inplace(c, e.span, 386, 0, 0, 0)
+                return
+            }
+        }
+        return
+    }
+
+    // ADR-043 E387: Unmeasured dark compartment extraction requires strip contraction and meet certification
+    if name_eq_lit(cname, "unwrap_dark_point_unchecked")
+        || name_eq_lit(cname, "extract_dark_bounds_checked") {
+        let zi = epi40_eval_opt(c, a0, 0)
+        if (zi.flags & 131072) != 0 || (zi.flags & 262144) == 0 {
+            checker_report_error_at_inplace(c, e.span, 387, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-043 E389 / E384: Pre-seal prescription requires certified lower seal envelope and early arrival
+    if name_eq_lit(cname, "prescribe_before_endogenous_seal") {
+        epi42_mark_ident_consumed(a0)
+        let ri = epi40_eval_opt(c, a0, 0)
+        let ak = epi42_const_int_val(c, a1)
+        let dt = epi42_const_int_val(c, a3)
+        let tn = epi42_const_int_val(c, a4)
+        let ei = epi40_eval_opt(c, a5, 0)
+        var bad384 = ri.refused_kind <= 0
+        if ak.0 && ri.refused_kind != ak.1 { bad384 = true }
+        if bad384 {
+            checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0)
+            return
+        }
+        var bad389 = (ei.flags & 524288) != 0 || (ei.flags & 4194304) == 0
+        if dt.0 && dt.1 < 0 { bad389 = true }
+        if dt.0 && tn.0 && ei.seal_lo >= 0 && (tn.1 + dt.1 >= ei.seal_lo) { bad389 = true }
+        if bad389 {
+            checker_report_error_at_inplace(c, e.span, 389, 0, 0, 0)
         }
         return
     }
@@ -31033,6 +31247,10 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 383 { print("linear RefusedObligation dropped silently or bypassed via uncertified fallback dose") }
     else if code == 384 { print("prescription mechanism mismatch for RefusedObligation or futile post-seal assay turnaround") }
     else if code == 385 { print("non-injective syndrome packing, missing second moment, or i64 syndrome overflow risk in O(1) forensic decode") }
+    else if code == 386 { print("non-reversible kernel or stripped ULP quantization radius in bidirectional affine contractor") }
+    else if code == 387 { print("unmeasured dark compartment unwrapped as point value or extracted without strip contraction and meet certification") }
+    else if code == 388 { print("preferential sampling bias from endogenous observation clock on persistent process without Doob martingale innovation") }
+    else if code == 389 { print("prescription turnaround checked against mean percolation time instead of certified lower seal envelope") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -31092,6 +31310,18 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 385 {
         print("   |\n   = help: pack with `pack_stride > 2*span`, verify `T*(T+1)/2 * max_abs < 2^62`, and supply a 2-moment `witness_syndrome_2moment`\n")
+    }
+    else if code == 386 {
+        print("   |\n   = help: pass a pure `reversible fn` step and keep the `affine_ediv2` ULP remainder intact (remove `drop_ulp_radius`)\n")
+    }
+    else if code == 387 {
+        print("   |\n   = help: narrow the latent zonotope via `contract_strip_obs_at_clock` and certify overlap via `certify_nonempty_meet` before `extract_dark_bounds_checked`\n")
+    }
+    else if code == 388 {
+        print("   |\n   = help: project the adapted reading onto a Doob martingale innovation via `project_doob_innovation` or use orthogonal `fresh_assay_innovation_at`\n")
+    }
+    else if code == 389 {
+        print("   |\n   = help: construct a certified lower envelope via `autocatalytic_seal_horizon` / `seal_envelope_literal` with `t_now + dt < env.lo_day`\n")
     }
 }
 
@@ -31153,11 +31383,23 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 385 {
         print("   = note: two-moment i64 syndromes (R0, R1) locate single-day edits in one closed-form division t* = R1 / R0 without search\n")
     }
+    else if code == 386 {
+        print("   = note: omitting the half-ULP slack (R = 0 vs R = 9 in 16x coords) falsely excludes valid realizations such as d0 = 15, p2 = 13\n")
+    }
+    else if code == 387 {
+        print("   = note: dark depot compartments remain identifiable only as contracted outer bounds after bidirectional forward/backward consistency holds\n")
+    }
+    else if code == 388 {
+        print("   = note: even with zero discarded patients, endogenous clock tau(x1 > 10) in {2,3} shifts E[err_tau] and Cov(err1, err_tau) from 0 to +1/2\n")
+    }
+    else if code == 389 {
+        print("   = note: an autocatalytic PLLA/PLGA tail T_seal = 5 still breaches before mean(T_seal) = 7 under turnaround t_now + dt = 6\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -31440,7 +31682,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -31847,7 +32089,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 385) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

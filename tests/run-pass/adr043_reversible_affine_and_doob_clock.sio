@@ -1,0 +1,112 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR043_REVERSIBLE_AFFINE_DOOB_PASS
+//
+// adr043_reversible_affine_and_doob_clock.sio -- Positive native witness for ADR-043 (ξ × ν × ο).
+// Verifies:
+//   1. `ξ` (`1A`): Exact reversible bijection (`pk_depot_step` + `invert`) & `AffineZ4` bounds:
+//      Day-1 depot bounds stay `[0, 15]` (no negative mass vs `-5` naive IA); Day-2 sparse venous
+//      draw `p2 in [13, 14]` on endogenous clock `tau` contracts unmeasured `d0 in [0, 20] -> [15, 17]`.
+//      Coating-fracture anomaly (`p1 in [4, 5]`, `p2 in [13, 14]`, `d2 in [0, 6]`) triggers
+//      `falsify_bidirectional_meet(...).disjoint == true` (`[4, 6] ∩ [7, 11] = empty`) without Monte Carlo.
+//   2. `ν` (`2-Hybrid`): Both Doob-orthogonal controls pass `E388` (`fresh_assay_innovation_at`
+//      with disjoint source & `project_doob_innovation` removing conditional drift under `tau`).
+//   3. `ο`: Endogenous autocatalytic `autocatalytic_seal_horizon` yields `lo_day = 5`, safely
+//      discharging `prescribe_before_endogenous_seal` when `t_now=2 + dt=2 = 4 < 5`.
+
+use epistemic::correlation::{add_correlated, correlated_from_source}
+use epistemic::fusion_identity::{fusion_observation, fuse_joint2}
+use epistemic::cybernetic_loop::{refuse_mendelian_tail}
+use epistemic::reversible_affine_doob::*
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // 1. Pillar ξ (`1A`): Reversible bijection + affine zonotope dark-compartment contraction
+    var s_fwd: [i64; 2] = [0, 16]
+    pk_depot_step(&!s_fwd)
+    pk_depot_step(&!s_fwd)
+    if s_fwd[0] != 14 {
+        return 1
+    }
+    invert pk_depot_step(&!s_fwd)
+    invert pk_depot_step(&!s_fwd)
+    if s_fwd[0] != 0 || s_fwd[1] != 16 {
+        return 2
+    }
+
+    let p0 = exact_affine_point(0, 16)
+    let d0 = latent_affine_prior(0, 20, 1, 16)
+    let st1 = contract_affine_fwd(pk_depot_step, p0, d0)
+    let d1_bounds = affine_int_bounds(st1.1)
+    if d1_bounds.lo != 0 || d1_bounds.hi != 15 {
+        return 3
+    }
+    let st2 = contract_affine_fwd(pk_depot_step, st1.0, st1.1)
+
+    // Observation on Day 2 (`p2 in [13, 14]`) triggered at endogenous clinical clock `tau`
+    let x1 = fusion_observation(1, correlated_from_source(16.0, 1, 1.0, 1.0))
+    let tau: i64 = if x1.cv.value > 10.0 { 2 } else { 3 }
+    let d_post = contract_strip_obs_at_clock(st2.0, d0, 13, 14, tau)
+    let p2_obs = exact_affine_point(13, 16)
+    let valid_meet = falsify_bidirectional_meet(pk_depot_step, st2.0, p2_obs)
+    if valid_meet.disjoint {
+        return 4
+    }
+    let d_cert = certify_nonempty_meet(d_post, valid_meet)
+    let dark_ok = extract_dark_bounds_checked(d_cert)
+    if dark_ok.lo != 15 || dark_ok.hi != 17 {
+        return 5
+    }
+
+    // Coating-fracture falsification via backward `contract_affine_bwd` meet
+    let d0_frac = contract_strip_obs_at_clock(st1.0, d0, 4, 5, 1)
+    let st1_frac = contract_affine_fwd(pk_depot_step, p0, d0_frac)
+    let p2_bad = latent_affine_prior(13, 14, 2, 16)
+    let d2_bad = latent_affine_prior(0, 6, 3, 16)
+    let st1_bwd = contract_affine_bwd(pk_depot_step, p2_bad, d2_bad)
+    let frac_meet = falsify_bidirectional_meet(pk_depot_step, st1_frac.0, st1_bwd.0)
+    if !frac_meet.disjoint {
+        return 6
+    }
+
+    // 2. Pillar ν (`2-Hybrid`): Doob Positive Controls 1 & 2 pass cleanly under `tau`
+    let fresh_noise = fusion_observation(2, correlated_from_source(15.5, 2, 1.0, 1.0))
+    let u_fresh = fresh_assay_innovation_at(fresh_noise, tau)
+    let fused_fresh = fuse_joint2(x1, u_fresh)
+
+    let x_follow_raw = fusion_observation(3, add_correlated(
+        correlated_from_source(8.0, 1, 0.5, 1.0),
+        correlated_from_source(9.0, 3, 1.0, 1.0)
+    ))
+    let proc = persistent_kinetic_process(x_follow_raw)
+    let x_adapt = sample_persistent_at(proc, tau)
+    let innov = project_doob_innovation(x_adapt, x1, 0.5)
+    let fused_doob = fuse_joint2(x1, innov)
+    if fused_fresh.cv.value <= 0.0 || fused_doob.cv.value <= 0.0 {
+        return 7
+    }
+
+    // 3. Pillar ο: Autocatalytic lower seal envelope over contracted polymer bounds `[15, 17]`
+    let seal_env = autocatalytic_seal_horizon(dark_ok, 27, 2)
+    let seal_lit = seal_envelope_literal(seal_env.lo_day, seal_env.mean_day, seal_env.hi_day)
+    if seal_lit.lo_day != 5 {
+        return 8
+    }
+    let r_mend = refuse_mendelian_tail(2, 7, 124191, 5000)
+    let rx_safe = prescribe_before_endogenous_seal(r_mend, 2, 3422, 2, 2, seal_lit)
+    if rx_safe.pre_seal_margin <= 0 {
+        return 9
+    }
+
+    print("ADR043_REVERSIBLE_AFFINE_DOOB_PASS dark_lo=")
+    print_int(dark_ok.lo)
+    print(" dark_hi=")
+    print_int(dark_ok.hi)
+    print(" frac_disjoint=")
+    print_int(if frac_meet.disjoint { 1 } else { 0 })
+    print(" seal_lo=")
+    print_int(seal_lit.lo_day)
+    print(" margin=")
+    print_int(rx_safe.pre_seal_margin)
+    println("")
+    0
+}

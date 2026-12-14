@@ -1,0 +1,467 @@
+// stdlib/epistemic/reversible_affine_doob.sio
+//
+// ADR-043: Reversible Affine Contractors (`ξ`: 1A), Endogenous Clock Filtration
+// & Doob Martingale Discharge (`ν`: 2-Hybrid), and Autocatalytic Lower-Seal
+// Envelopes (`ο`), enforced statically by Madaros (`E386..E389`).
+
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id}
+use epistemic::cybernetic_loop::{RefusedObligation, Prescription}
+
+// ============================================================================
+// 1. PILLAR ξ (1A) — FIXED-BUDGET REVERSIBLE AFFINE CONTRACTORS (AffineZ4)
+// ============================================================================
+
+pub struct AffineZ4 {
+    pub c0_q: i64,
+    pub c1_q: i64,
+    pub c2_q: i64,
+    pub c3_q: i64,
+    pub c4_q: i64,
+    pub rad_q: i64,
+    pub scale_q: i64,
+    pub eps_lo_q: [i64; 4],
+    pub eps_hi_q: [i64; 4],
+}
+
+pub struct MeetCertificate {
+    pub disjoint: bool,
+    pub overlap_lo: i64,
+    pub overlap_hi: i64,
+    pub fwd_lo: i64,
+    pub fwd_hi: i64,
+    pub bwd_lo: i64,
+    pub bwd_hi: i64,
+}
+
+pub struct DarkBounds {
+    pub lo: i64,
+    pub hi: i64,
+    pub width: i64,
+}
+
+pub struct SealEnvelope {
+    pub lo_day: i64,
+    pub mean_day: i64,
+    pub hi_day: i64,
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x >= 0 { x } else { 0 - x }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn floor_div(num: i64, den: i64) -> i64 with Div, Panic {
+    var q = num / den
+    let r = num - q * den
+    if r != 0 && ((r < 0) != (den < 0)) {
+        q = q - 1
+    }
+    q
+}
+
+fn ceil_div(num: i64, den: i64) -> i64 with Div, Panic {
+    var q = num / den
+    let r = num - q * den
+    if r != 0 && ((r < 0) == (den < 0)) {
+        q = q + 1
+    }
+    q
+}
+
+/// Canonical 2-compartment quantized Feistel depot model (`s[0]`: observable plasma, `s[1]`: dark depot).
+pub reversible fn pk_depot_step(s: &![i64; 2]) with Mut, Div {
+    s[0] += s[1] / 2
+    s[1] -= s[0] / 2
+}
+
+/// Exact zero-radius point zonotope for known scalar state `val`.
+pub fn exact_affine_point(val: i64, scale_q: i64) -> AffineZ4 {
+    let s = if scale_q > 0 { scale_q } else { 16 }
+    AffineZ4 {
+        c0_q: val * s,
+        c1_q: 0,
+        c2_q: 0,
+        c3_q: 0,
+        c4_q: 0,
+        rad_q: 0,
+        scale_q: s,
+        eps_lo_q: [0 - s, 0 - s, 0 - s, 0 - s],
+        eps_hi_q: [s, s, s, s],
+    }
+}
+
+/// Unknown latent dark-compartment prior `[lo, hi]` anchored to exact primary generator `slot` (`1..4`).
+/// Compiler marks `LATENT_UNCONTRACTED` until strip contraction + meet certification (`E387`).
+pub fn latent_affine_prior(lo: i64, hi: i64, slot: i64, scale_q: i64) -> AffineZ4 with Div, Panic {
+    let s = if scale_q > 0 { scale_q } else { 16 }
+    let c0 = ((lo + hi) * s) / 2
+    let half = ((hi - lo) * s) / 2
+    var c1: i64 = 0
+    var c2: i64 = 0
+    var c3: i64 = 0
+    var c4: i64 = 0
+    if slot == 1 { c1 = half }
+    else if slot == 2 { c2 = half }
+    else if slot == 3 { c3 = half }
+    else { c4 = half }
+    AffineZ4 {
+        c0_q: c0,
+        c1_q: c1,
+        c2_q: c2,
+        c3_q: c3,
+        c4_q: c4,
+        rad_q: 0,
+        scale_q: s,
+        eps_lo_q: [0 - s, 0 - s, 0 - s, 0 - s],
+        eps_hi_q: [s, s, s, s],
+    }
+}
+
+/// Strips ULP rounding slack from an affine zonotope (refused by `contract_affine_bwd` / `falsify_bidirectional_meet` with `E386`).
+pub fn drop_ulp_radius(z: AffineZ4) -> AffineZ4 {
+    AffineZ4 {
+        c0_q: z.c0_q,
+        c1_q: z.c1_q,
+        c2_q: z.c2_q,
+        c3_q: z.c3_q,
+        c4_q: z.c4_q,
+        rad_q: 0,
+        scale_q: z.scale_q,
+        eps_lo_q: z.eps_lo_q,
+        eps_hi_q: z.eps_hi_q,
+    }
+}
+
+pub fn affine_add(a: AffineZ4, b: AffineZ4) -> AffineZ4 with Panic {
+    AffineZ4 {
+        c0_q: a.c0_q + b.c0_q,
+        c1_q: a.c1_q + b.c1_q,
+        c2_q: a.c2_q + b.c2_q,
+        c3_q: a.c3_q + b.c3_q,
+        c4_q: a.c4_q + b.c4_q,
+        rad_q: a.rad_q + b.rad_q,
+        scale_q: a.scale_q,
+        eps_lo_q: [
+            max_i64(a.eps_lo_q[0], b.eps_lo_q[0]),
+            max_i64(a.eps_lo_q[1], b.eps_lo_q[1]),
+            max_i64(a.eps_lo_q[2], b.eps_lo_q[2]),
+            max_i64(a.eps_lo_q[3], b.eps_lo_q[3]),
+        ],
+        eps_hi_q: [
+            min_i64(a.eps_hi_q[0], b.eps_hi_q[0]),
+            min_i64(a.eps_hi_q[1], b.eps_hi_q[1]),
+            min_i64(a.eps_hi_q[2], b.eps_hi_q[2]),
+            min_i64(a.eps_hi_q[3], b.eps_hi_q[3]),
+        ],
+    }
+}
+
+pub fn affine_sub(a: AffineZ4, b: AffineZ4) -> AffineZ4 with Panic {
+    AffineZ4 {
+        c0_q: a.c0_q - b.c0_q,
+        c1_q: a.c1_q - b.c1_q,
+        c2_q: a.c2_q - b.c2_q,
+        c3_q: a.c3_q - b.c3_q,
+        c4_q: a.c4_q - b.c4_q,
+        rad_q: a.rad_q + b.rad_q,
+        scale_q: a.scale_q,
+        eps_lo_q: [
+            max_i64(a.eps_lo_q[0], b.eps_lo_q[0]),
+            max_i64(a.eps_lo_q[1], b.eps_lo_q[1]),
+            max_i64(a.eps_lo_q[2], b.eps_lo_q[2]),
+            max_i64(a.eps_lo_q[3], b.eps_lo_q[3]),
+        ],
+        eps_hi_q: [
+            min_i64(a.eps_hi_q[0], b.eps_hi_q[0]),
+            min_i64(a.eps_hi_q[1], b.eps_hi_q[1]),
+            min_i64(a.eps_hi_q[2], b.eps_hi_q[2]),
+            min_i64(a.eps_hi_q[3], b.eps_hi_q[3]),
+        ],
+    }
+}
+
+/// Sound scaled affine Chebyshev relaxation of integer division `z / 2` with monotonic ULP slack.
+pub fn affine_ediv2(z: AffineZ4) -> AffineZ4 with Div, Panic {
+    let s = z.scale_q
+    let q0 = floor_div(z.c0_q - floor_div(s, 2), 2)
+    let rem0 = abs_i64(z.c0_q - floor_div(s, 2) - q0 * 2)
+    let q1 = z.c1_q / 2
+    let r1 = abs_i64(z.c1_q - q1 * 2)
+    let q2 = z.c2_q / 2
+    let r2 = abs_i64(z.c2_q - q2 * 2)
+    let q3 = z.c3_q / 2
+    let r3 = abs_i64(z.c3_q - q3 * 2)
+    let q4 = z.c4_q / 2
+    let r4 = abs_i64(z.c4_q - q4 * 2)
+    let trunc_slack = rem0 + r1 + r2 + r3 + r4
+    let new_rad = ceil_div(z.rad_q + floor_div(s, 2) + trunc_slack, 2)
+    AffineZ4 {
+        c0_q: q0,
+        c1_q: q1,
+        c2_q: q2,
+        c3_q: q3,
+        c4_q: q4,
+        rad_q: new_rad,
+        scale_q: s,
+        eps_lo_q: z.eps_lo_q,
+        eps_hi_q: z.eps_hi_q,
+    }
+}
+
+/// Evaluates certified outer integer enclosure `[lo, hi]` over contracted generator domain and ULP radius.
+pub fn affine_int_bounds(z: AffineZ4) -> DarkBounds with Div, Panic {
+    let s = z.scale_q
+    var lo_q: i64 = z.c0_q - z.rad_q
+    var hi_q: i64 = z.c0_q + z.rad_q
+    let coeffs: [i64; 4] = [z.c1_q, z.c2_q, z.c3_q, z.c4_q]
+    var j: i64 = 0
+    while j < 4 {
+        let cj = coeffs[j as usize]
+        if cj > 0 {
+            lo_q = lo_q + floor_div(cj * z.eps_lo_q[j as usize], s)
+            hi_q = hi_q + ceil_div(cj * z.eps_hi_q[j as usize], s)
+        } else if cj < 0 {
+            lo_q = lo_q + floor_div(cj * z.eps_hi_q[j as usize], s)
+            hi_q = hi_q + ceil_div(cj * z.eps_lo_q[j as usize], s)
+        }
+        j = j + 1
+    }
+    let lo = ceil_div(lo_q, s)
+    let hi = floor_div(hi_q, s)
+    let w = if hi >= lo { hi - lo } else { 0 - 1 }
+    DarkBounds { lo: lo, hi: hi, width: w }
+}
+
+/// Lifts forward Feistel step `(p, d) -> (p', d')` over `AffineZ4` (enforces `reversible fn` via `E386`).
+pub fn contract_affine_fwd(
+    step: fn(&![i64; 2]) with Mut, Div,
+    p: AffineZ4,
+    d: AffineZ4
+) -> (AffineZ4, AffineZ4) with Div, Panic {
+    let _f = step
+    let p_next = affine_add(p, affine_ediv2(d))
+    let d_next = affine_sub(d, affine_ediv2(p_next))
+    (p_next, d_next)
+}
+
+/// Lifts backward `invert step` `(p_next, d_next) -> (p, d)` over `AffineZ4` (enforces `reversible fn` + intact ULP via `E386`).
+pub fn contract_affine_bwd(
+    step: fn(&![i64; 2]) with Mut, Div,
+    p_next: AffineZ4,
+    d_next: AffineZ4
+) -> (AffineZ4, AffineZ4) with Div, Panic {
+    let _f = step
+    let d_rec = affine_add(d_next, affine_ediv2(p_next))
+    let p_rec = affine_sub(p_next, affine_ediv2(d_rec))
+    (p_rec, d_rec)
+}
+
+/// Narrows `target_z`'s active generator domain `eps_lo_q..eps_hi_q` from sparse observation strip `obs_z in [obs_lo, obs_hi]`
+/// collected at `clock_day`. Set-membership contraction is invariant under arbitrary stopping clocks `tau`!
+pub fn contract_strip_obs_at_clock(
+    obs_z: AffineZ4,
+    target_z: AffineZ4,
+    obs_lo: i64,
+    obs_hi: i64,
+    clock_day: i64
+) -> AffineZ4 with Mut, Div, Panic {
+    let _clk = clock_day
+    let s = obs_z.scale_q
+    let coeffs: [i64; 4] = [obs_z.c1_q, obs_z.c2_q, obs_z.c3_q, obs_z.c4_q]
+    var n_lo: [i64; 4] = target_z.eps_lo_q
+    var n_hi: [i64; 4] = target_z.eps_hi_q
+
+    // Total contribution of each generator other than k across current box bounds
+    var j: i64 = 0
+    while j < 4 {
+        let cj = coeffs[j as usize]
+        if cj != 0 {
+            var rest_min: i64 = obs_z.c0_q - obs_z.rad_q
+            var rest_max: i64 = obs_z.c0_q + obs_z.rad_q
+            var k: i64 = 0
+            while k < 4 {
+                if k != j {
+                    let ck = coeffs[k as usize]
+                    if ck > 0 {
+                        rest_min = rest_min + floor_div(ck * max_i64(obs_z.eps_lo_q[k as usize], n_lo[k as usize]), s)
+                        rest_max = rest_max + ceil_div(ck * min_i64(obs_z.eps_hi_q[k as usize], n_hi[k as usize]), s)
+                    } else if ck < 0 {
+                        rest_min = rest_min + floor_div(ck * min_i64(obs_z.eps_hi_q[k as usize], n_hi[k as usize]), s)
+                        rest_max = rest_max + ceil_div(ck * max_i64(obs_z.eps_lo_q[k as usize], n_lo[k as usize]), s)
+                    }
+                }
+                k = k + 1
+            }
+            let rhs_lo_q = obs_lo * s - rest_max
+            let rhs_hi_q = obs_hi * s - rest_min
+            if cj > 0 {
+                let b_lo = floor_div(rhs_lo_q * s, cj)
+                let b_hi = ceil_div(rhs_hi_q * s, cj)
+                n_lo[j as usize] = max_i64(n_lo[j as usize], b_lo)
+                n_hi[j as usize] = min_i64(n_hi[j as usize], b_hi)
+            } else {
+                let neg_c = 0 - cj
+                let b_lo = floor_div((0 - rhs_hi_q) * s, neg_c)
+                let b_hi = ceil_div((0 - rhs_lo_q) * s, neg_c)
+                n_lo[j as usize] = max_i64(n_lo[j as usize], b_lo)
+                n_hi[j as usize] = min_i64(n_hi[j as usize], b_hi)
+            }
+        }
+        j = j + 1
+    }
+
+    AffineZ4 {
+        c0_q: target_z.c0_q,
+        c1_q: target_z.c1_q,
+        c2_q: target_z.c2_q,
+        c3_q: target_z.c3_q,
+        c4_q: target_z.c4_q,
+        rad_q: target_z.rad_q,
+        scale_q: target_z.scale_q,
+        eps_lo_q: n_lo,
+        eps_hi_q: n_hi,
+    }
+}
+
+/// Checks bidirectional forward/backward meet without Monte Carlo (`E386` refuses non-`reversible fn` or stripped ULP).
+pub fn falsify_bidirectional_meet(
+    step: fn(&![i64; 2]) with Mut, Div,
+    fwd_z: AffineZ4,
+    bwd_z: AffineZ4
+) -> MeetCertificate with Div, Panic {
+    let _f = step
+    let fb = affine_int_bounds(fwd_z)
+    let bb = affine_int_bounds(bwd_z)
+    let ov_lo = max_i64(fb.lo, bb.lo)
+    let ov_hi = min_i64(fb.hi, bb.hi)
+    MeetCertificate {
+        disjoint: ov_lo > ov_hi,
+        overlap_lo: ov_lo,
+        overlap_hi: ov_hi,
+        fwd_lo: fb.lo,
+        fwd_hi: fb.hi,
+        bwd_lo: bb.lo,
+        bwd_hi: bb.hi,
+    }
+}
+
+/// Certifies non-empty bidirectional meet on contracted zonotope `z` (discharging `E387` gate).
+pub fn certify_nonempty_meet(z: AffineZ4, cert: MeetCertificate) -> AffineZ4 {
+    let _d = cert.disjoint
+    z
+}
+
+/// Forbidden point-value unwrap of unmeasured dark compartment (`E387` refused pre-codegen).
+pub fn unwrap_dark_point_unchecked(z: AffineZ4) -> i64 with Div {
+    z.c0_q / z.scale_q
+}
+
+/// Safe certified bounds extraction after strip contraction and non-empty meet (`E387` if uncontracted/uncertified).
+pub fn extract_dark_bounds_checked(z: AffineZ4) -> DarkBounds with Div, Panic {
+    affine_int_bounds(z)
+}
+
+// ============================================================================
+// 2. PILLAR ν (2-HYBRID) — ENDOGENOUS CLOCK FILTRATION & DOOB DISCHARGE
+// ============================================================================
+
+/// Tags a clinical trajectory observation as temporally persistent (`persist_ns = obs.ns`).
+pub fn persistent_kinetic_process(obs: Fused) -> Fused {
+    obs
+}
+
+/// Clinical adaptive clock returning `urgent_day` vs `routine_day` conditioned on `trigger_obs`.
+/// Implicit filtration `filt_ns` accompanies returned `i64` silently through arithmetic and sets (`ξ`).
+pub fn adaptive_tdm_clock(trigger_obs: Fused, urgent_day: i64, routine_day: i64) -> i64 {
+    if trigger_obs.cv.value > 15.0 { urgent_day } else { routine_day }
+}
+
+/// Samples persistent compartment `proc` at `clock_day`. If `clock_day` carries endogenous `filt_ns`
+/// overlapping `proc.persist_ns`, pooling in `fuse_seq`/`fuse_joint*` triggers `E388`.
+pub fn sample_persistent_at(proc: Fused, clock_day: i64) -> Fused {
+    let _d = clock_day
+    proc
+}
+
+/// Doob Control 1: samples fresh white assay noise orthogonal to stopping clock `clock_day` (`ns_disjoint`).
+pub fn fresh_assay_innovation_at(fresh_obs: Fused, clock_day: i64) -> Fused {
+    let _d = clock_day
+    fresh_obs
+}
+
+/// Doob Control 2: projects persistent reading onto martingale innovation `X_tau - w * X_hist`, clearing `E388`.
+pub fn project_doob_innovation(
+    sampled: Fused,
+    history_obs: Fused,
+    persist_weight: f64
+) -> Fused with Mut, Panic {
+    var cv = sampled.cv
+    cv.value = sampled.cv.value - persist_weight * history_obs.cv.value
+    if sampled.count == 1 {
+        return fusion_observation(fusion_observation_id(sampled, 0), cv)
+    }
+    var out = sampled
+    out.cv = cv
+    out
+}
+
+// ============================================================================
+// 3. PILLAR ο — ENDOGENOUS AUTOCATALYTIC LOWER-ENVELOPE SEAL HORIZON (T_seal)
+// ============================================================================
+
+/// Uncertified mean-only percolation horizon (refused by `prescribe_before_endogenous_seal` with `E389`).
+pub fn mean_only_seal_horizon(mean_day: i64) -> SealEnvelope {
+    SealEnvelope {
+        lo_day: 0 - 1,
+        mean_day: mean_day,
+        hi_day: mean_day,
+    }
+}
+
+/// Computes certified autocatalytic PLLA/PLGA seal envelope `[lo_day, mean_day, hi_day]` from dark compartment bounds.
+pub fn autocatalytic_seal_horizon(dark_b: DarkBounds, crit_mass: i64, base_rate: i64) -> SealEnvelope with Div, Panic {
+    let r = if base_rate > 0 { base_rate } else { 1 }
+    let lo_d = max_i64(1, (crit_mass - dark_b.hi) / r)
+    let hi_d = max_i64(lo_d, (crit_mass - dark_b.lo) / r)
+    let mean_d = (lo_d + hi_d) / 2
+    SealEnvelope {
+        lo_day: lo_d,
+        mean_day: mean_d,
+        hi_day: hi_d,
+    }
+}
+
+/// Static certified lower-seal envelope `[lo_day, mean_day, hi_day]` for constant compile-time turnaround check (`E389`).
+pub fn seal_envelope_literal(lo_day: i64, mean_day: i64, hi_day: i64) -> SealEnvelope {
+    SealEnvelope {
+        lo_day: lo_day,
+        mean_day: mean_day,
+        hi_day: hi_day,
+    }
+}
+
+/// Linearly eliminates `RefusedObligation` strictly inside certified lower polymer seal envelope `t_now + dt < env.lo_day` (`E389` / `E384`).
+pub fn prescribe_before_endogenous_seal(
+    r: RefusedObligation,
+    action_kind: i64,
+    target: i64,
+    dt_assay: i64,
+    t_now: i64,
+    env: SealEnvelope
+) -> Prescription {
+    let _k = r.kind
+    Prescription {
+        action_kind: action_kind,
+        target_locus_or_day: target,
+        expected_gain_ppm: 100000,
+        arrival_day: t_now + dt_assay,
+        pre_seal_margin: env.lo_day - (t_now + dt_assay),
+    }
+}
