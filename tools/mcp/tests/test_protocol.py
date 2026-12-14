@@ -10,11 +10,11 @@ from jsonschema import Draft202012Validator
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from sounio_mcp.server import _dispatch_jsonrpc_line, _tool_descriptors
+import sounio_mcp.server as server_module
 
 
 def test_one_shot_jsonrpc_returns_structured_content() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -35,7 +35,7 @@ def test_one_shot_jsonrpc_returns_structured_content() -> None:
 
 
 def test_jsonrpc_initialized_notification_is_silent() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
     )
     assert response is None
@@ -94,7 +94,7 @@ def _modern_meta(version: str = "2026-07-28") -> dict[str, object]:
 
 
 def test_server_discover_returns_dual_era_contract() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -115,7 +115,7 @@ def test_server_discover_returns_dual_era_contract() -> None:
 
 
 def test_modern_unknown_protocol_version_returns_supported_versions() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -135,8 +135,8 @@ def test_modern_unknown_protocol_version_returns_supported_versions() -> None:
     }
 
 
-def test_modern_request_requires_client_metadata() -> None:
-    response = _dispatch_jsonrpc_line(
+def test_modern_request_requires_client_capabilities() -> None:
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -145,6 +145,10 @@ def test_modern_request_requires_client_metadata() -> None:
                 "params": {
                     "_meta": {
                         "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "protocol-test",
+                            "version": "1.0",
+                        },
                     }
                 },
             }
@@ -155,7 +159,7 @@ def test_modern_request_requires_client_metadata() -> None:
 
 
 def test_modern_tools_list_and_call_include_result_type_and_schemas() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -174,7 +178,7 @@ def test_modern_tools_list_and_call_include_result_type_and_schemas() -> None:
         Draft202012Validator.check_schema(tool["inputSchema"])
         Draft202012Validator.check_schema(tool["outputSchema"])
 
-    call = _dispatch_jsonrpc_line(
+    call = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -198,7 +202,7 @@ def test_modern_tools_list_and_call_include_result_type_and_schemas() -> None:
 
 
 def test_unknown_tool_is_invalid_params() -> None:
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -214,8 +218,6 @@ def test_unknown_tool_is_invalid_params() -> None:
 
 @pytest.mark.parametrize("tool_name", ["sounio_run", "sounio_compile"])
 def test_tool_execution_errors_set_iserror(monkeypatch: pytest.MonkeyPatch, tool_name: str) -> None:
-    import sounio_mcp.server as server_module
-
     async def fake_tool(*args: object) -> dict[str, object]:
         return {"status": "runtime_error"}
 
@@ -223,7 +225,7 @@ def test_tool_execution_errors_set_iserror(monkeypatch: pytest.MonkeyPatch, tool
         monkeypatch.setattr(server_module, "run_tool", fake_tool)
     else:
         monkeypatch.setattr(server_module, "compile_tool", fake_tool)
-    response = _dispatch_jsonrpc_line(
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -260,8 +262,8 @@ def test_output_schemas_match_live_tool_results(
     schema_key: str,
     expected_is_error: bool,
 ) -> None:
-    schemas = {tool["name"]: tool["outputSchema"] for tool in _tool_descriptors()}
-    response = _dispatch_jsonrpc_line(
+    schemas = {tool["name"]: tool["outputSchema"] for tool in server_module._tool_descriptors()}
+    response = server_module._dispatch_jsonrpc_line(
         json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -279,3 +281,225 @@ def test_output_schemas_match_live_tool_results(
     result = response["result"]
     assert result["isError"] is expected_is_error
     Draft202012Validator(schemas[schema_key]).validate(result["structuredContent"])
+
+
+def _modern_meta_without_client_info() -> dict[str, object]:
+    return {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+
+def test_modern_request_without_client_info_is_accepted() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "server/discover",
+                "params": {"_meta": _modern_meta_without_client_info()},
+            }
+        )
+    )
+    assert response is not None
+    assert response["result"]["resultType"] == "complete"
+    assert response["result"]["supportedVersions"] == ["2026-07-28", "2025-11-25"]
+
+
+def test_modern_client_info_must_be_object_when_supplied() -> None:
+    meta = _modern_meta_without_client_info()
+    meta["io.modelcontextprotocol/clientInfo"] = "not-an-object"
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "server/discover",
+                "params": {"_meta": meta},
+            }
+        )
+    )
+    assert response is not None
+    assert response["error"]["code"] == -32602
+
+
+def test_legacy_progress_token_metadata_stays_on_legacy_path() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/list",
+                "params": {"_meta": {"progressToken": "tok-1"}},
+            }
+        )
+    )
+    assert response is not None
+    result = response["result"]
+    assert "resultType" not in result
+    assert {tool["name"] for tool in result["tools"]} == {
+        "sounio_compile",
+        "sounio_check",
+        "sounio_run",
+        "sounio_test",
+    }
+
+
+def test_modern_ping_includes_result_type() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "ping",
+                "params": {"_meta": _modern_meta()},
+            }
+        )
+    )
+    assert response is not None
+    assert response["result"] == {"resultType": "complete"}
+
+
+def test_legacy_ping_returns_empty_result() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps({"jsonrpc": "2.0", "id": 22, "method": "ping"})
+    )
+    assert response is not None
+    assert response["result"] == {}
+
+
+def test_unknown_method_is_method_not_found() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "sounio/unknown",
+                "params": {"_meta": _modern_meta()},
+            }
+        )
+    )
+    assert response is not None
+    assert response["error"]["code"] == -32601
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {},
+        {"source_path": 42},
+        {"source_path": "examples/hello.sio", "args": "not-an-array"},
+        {"source_path": "examples/hello.sio", "args": ["ok", 7]},
+        {"source_path": "examples/hello.sio", "timeout_sec": "bad"},
+        {"source_path": "examples/hello.sio", "timeout_sec": True},
+        {"source_path": "examples/hello.sio", "env": "bad"},
+        {"source_path": "examples/hello.sio", "env": {"KEY": 1}},
+    ],
+)
+def test_invalid_run_arguments_rejected_without_invocation(
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
+) -> None:
+    invoked: list[object] = []
+
+    async def fake_run(*args: object) -> dict[str, object]:
+        invoked.append(args)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server_module, "run_tool", fake_run)
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "tools/call",
+                "params": {
+                    "_meta": _modern_meta(),
+                    "name": "sounio_run",
+                    "arguments": arguments,
+                },
+            }
+        )
+    )
+    assert response is not None
+    assert response["error"]["code"] == -32602
+    assert invoked == []
+
+
+def test_invalid_arguments_rejected_on_legacy_path_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoked: list[object] = []
+
+    async def fake_run(*args: object) -> dict[str, object]:
+        invoked.append(args)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server_module, "run_tool", fake_run)
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 25,
+                "method": "tools/call",
+                "params": {
+                    "name": "sounio_run",
+                    "arguments": {"source_path": "examples/hello.sio", "args": "bad"},
+                },
+            }
+        )
+    )
+    assert response is not None
+    assert response["error"]["code"] == -32602
+    assert invoked == []
+
+
+def test_omitted_optional_arguments_keep_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoked: list[object] = []
+
+    async def fake_run(*args: object) -> dict[str, object]:
+        invoked.append(args)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server_module, "run_tool", fake_run)
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "tools/call",
+                "params": {
+                    "_meta": _modern_meta(),
+                    "name": "sounio_run",
+                    "arguments": {"source_path": "examples/hello.sio"},
+                },
+            }
+        )
+    )
+    assert response is not None
+    assert response["result"]["isError"] is False
+    assert invoked == [("examples/hello.sio", None, 30, None)]
+
+
+def test_check_resolution_error_matches_output_schema() -> None:
+    schemas = {tool["name"]: tool["outputSchema"] for tool in server_module._tool_descriptors()}
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 27,
+                "method": "tools/call",
+                "params": {
+                    "_meta": _modern_meta(),
+                    "name": "sounio_check",
+                    "arguments": {"source_path": "does/not/exist.sio"},
+                },
+            }
+        )
+    )
+    assert response is not None
+    result = response["result"]
+    assert result["structuredContent"]["valid"] is False
+    assert result["structuredContent"]["returncode"] is None
+    Draft202012Validator(schemas["sounio_check"]).validate(result["structuredContent"])

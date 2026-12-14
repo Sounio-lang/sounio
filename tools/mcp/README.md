@@ -31,16 +31,23 @@ The stdio server is dual-era:
 
 - **Modern MCP (`2026-07-28`)**: clients may probe `server/discover`, then send
   self-contained requests carrying the required
-  `_meta["io.modelcontextprotocol/protocolVersion"]`, `clientInfo`, and
-  `clientCapabilities` fields. There is no initialization handshake.
+  `_meta["io.modelcontextprotocol/protocolVersion"]` and
+  `_meta["io.modelcontextprotocol/clientCapabilities"]` fields
+  (`clientInfo` is optional but must be an object when supplied). There is no
+  initialization handshake.
 - **Legacy MCP (`2025-11-25`)**: clients may continue to call `initialize` and
-  use the handshake-based flow.
+  use the handshake-based flow. `_meta` without modern protocol keys — for
+  example a bare `progressToken` — stays on the legacy path.
 
 `server/discover` reports both supported revisions. Unsupported modern versions
 receive `UnsupportedProtocolVersionError` (`-32022`) with the supported list.
 Every tool descriptor includes JSON Schema 2020-12 `inputSchema` and
-`outputSchema`; tool execution failures use `isError: true`, while malformed
-requests remain JSON-RPC errors.
+`outputSchema`; `tools/call` arguments are validated against the advertised
+`inputSchema` for both eras — the schemas are era-independent, so a
+schema-validating client and a direct wire client observe the same acceptance
+decision. Malformed arguments receive `-32602` without invoking the tool,
+unknown methods receive `-32601`, and tool execution failures use
+`isError: true`. Modern `ping` returns `resultType: complete`.
 
 ## Tools
 

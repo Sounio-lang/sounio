@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -51,6 +52,44 @@ async def test_sounio_compile_rejects_unknown_target() -> None:
     result = await sounio_compile("examples/hello.sio", target="amiga")
     assert result["status"] == "error"
     assert "unsupported target" in result["stderr"]
+
+
+@pytest.mark.asyncio
+async def test_sounio_compile_nonzero_exit_with_artifact_is_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sounio_mcp.compile as compile_module
+    from sounio_mcp.common import CommandResult
+
+    async def fake_check(source_path: str) -> dict[str, object]:
+        return {
+            "valid": True,
+            "stdout": "",
+            "stderr": "",
+            "diagnostics": [],
+            "duration_ms": 0,
+        }
+
+    async def fake_run_command(
+        args: object, *, timeout_sec: int = 60, **kwargs: object
+    ) -> CommandResult:
+        argv = list(args)  # type: ignore[arg-type]
+        output_path = Path(argv[argv.index("-o") + 1])
+        output_path.write_bytes(b"partial-artifact")
+        return CommandResult(
+            args=tuple(str(arg) for arg in argv),
+            returncode=1,
+            stdout="",
+            stderr="souc compile failed after writing a partial artefact",
+            duration_ms=1,
+        )
+
+    monkeypatch.setattr(compile_module, "sounio_check", fake_check)
+    monkeypatch.setattr(compile_module, "run_command", fake_run_command)
+    result = await sounio_compile("examples/hello.sio")
+    assert result["status"] == "error"
+    assert result["output_path"] is None
+    assert result["returncode"] == 1
 
 
 @pytest.mark.asyncio

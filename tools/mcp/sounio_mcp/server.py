@@ -35,6 +35,10 @@ class InvalidParamsError(ValueError):
     """A request violates the method-specific MCP parameter contract."""
 
 
+class MethodNotFoundError(ValueError):
+    """The request asked for a method this server does not implement."""
+
+
 class UnsupportedProtocolVersionError(ValueError):
     """The request asked for a protocol revision this server does not support."""
 
@@ -187,6 +191,8 @@ def _dispatch_jsonrpc_line(line: str) -> dict[str, Any] | None:
         return None
     try:
         result = _handle_method(method, request.get("params", {}))
+    except MethodNotFoundError as exc:
+        return _error_response(request_id, -32601, str(exc))
     except InvalidParamsError as exc:
         return _error_response(request_id, -32602, str(exc))
     except UnsupportedProtocolVersionError as exc:
@@ -198,19 +204,32 @@ def _dispatch_jsonrpc_line(line: str) -> dict[str, Any] | None:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+_MODERN_META_KEYS = (META_PROTOCOL_VERSION, META_CLIENT_INFO, META_CLIENT_CAPABILITIES)
+
+
 def _modern_protocol_version(params: object) -> str | None:
-    """Validate modern request metadata, returning its supported version if present."""
+    """Validate modern request metadata, returning its supported version if present.
+
+    Modern validation applies only when ``_meta`` carries modern protocol keys;
+    legacy metadata such as a bare ``progressToken`` stays on the legacy path.
+    The protocol version and client capabilities are required for modern
+    requests; client identity is optional per the 2026-07-28 schema but must be
+    an object when supplied.
+    """
 
     if not isinstance(params, dict) or "_meta" not in params:
         return None
     meta = params.get("_meta")
     if not isinstance(meta, dict):
         raise InvalidParamsError("_meta must be an object")
+    if not any(key in meta for key in _MODERN_META_KEYS):
+        return None
     version = meta.get(META_PROTOCOL_VERSION)
     if not isinstance(version, str):
         raise InvalidParamsError(f"_meta.{META_PROTOCOL_VERSION} must be a string")
-    if not isinstance(meta.get(META_CLIENT_INFO), dict):
-        raise InvalidParamsError(f"_meta.{META_CLIENT_INFO} must be an object")
+    client_info = meta.get(META_CLIENT_INFO)
+    if client_info is not None and not isinstance(client_info, dict):
+        raise InvalidParamsError(f"_meta.{META_CLIENT_INFO} must be an object when supplied")
     if not isinstance(meta.get(META_CLIENT_CAPABILITIES), dict):
         raise InvalidParamsError(f"_meta.{META_CLIENT_CAPABILITIES} must be an object")
     if version != MODERN_PROTOCOL_VERSION:
@@ -252,7 +271,7 @@ def _handle_method(method: str, params: object) -> dict[str, Any]:
             raise InvalidParamsError("server/discover requires modern request _meta")
         return _discover_result()
     if method == "ping":
-        return {}
+        return {"resultType": "complete"} if modern is not None else {}
     if method == "tools/list":
         result: dict[str, Any] = {"tools": _tool_descriptors()}
         if modern is not None:
@@ -287,7 +306,7 @@ def _handle_method(method: str, params: object) -> dict[str, Any]:
         return result
     if method == "resources/read":
         return _read_resource(params, modern is not None)
-    raise InvalidParamsError(f"unknown method: {method}")
+    raise MethodNotFoundError(f"unknown method: {method}")
 
 
 def _error_response(
@@ -486,6 +505,77 @@ def _tool_descriptors() -> list[dict[str, Any]]:
     ]
 
 
+_TOOL_ARGUMENT_SPEC: dict[str, dict[str, frozenset[str]]] = {
+    "sounio_compile": {
+        "required": frozenset({"source_path"}),
+        "strings": frozenset({"source_path", "target", "optimization"}),
+        "string_lists": frozenset(),
+        "integers": frozenset(),
+        "string_maps": frozenset(),
+    },
+    "sounio_check": {
+        "required": frozenset({"source_path"}),
+        "strings": frozenset({"source_path"}),
+        "string_lists": frozenset(),
+        "integers": frozenset(),
+        "string_maps": frozenset(),
+    },
+    "sounio_run": {
+        "required": frozenset({"source_path"}),
+        "strings": frozenset({"source_path"}),
+        "string_lists": frozenset({"args"}),
+        "integers": frozenset({"timeout_sec"}),
+        "string_maps": frozenset({"env"}),
+    },
+    "sounio_test": {
+        "required": frozenset(),
+        "strings": frozenset({"test_pattern", "test_filter"}),
+        "string_lists": frozenset(),
+        "integers": frozenset(),
+        "string_maps": frozenset(),
+    },
+}
+
+
+def _validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
+    """Enforce the advertised inputSchema types before invoking a tool.
+
+    Applies to both protocol eras: the advertised schemas are era-independent,
+    so a schema-validating client and a direct wire client must observe the
+    same acceptance decision for the same invocation.
+    """
+
+    spec = _TOOL_ARGUMENT_SPEC[name]
+    for key in sorted(spec["required"]):
+        if key not in arguments:
+            raise InvalidParamsError(f"tools/call arguments.{key} is required for {name}")
+    for key in sorted(spec["strings"]):
+        value = arguments.get(key)
+        if value is not None and not isinstance(value, str):
+            raise InvalidParamsError(f"tools/call arguments.{key} must be a string")
+    for key in sorted(spec["string_lists"]):
+        value = arguments.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise InvalidParamsError(f"tools/call arguments.{key} must be an array of strings")
+    for key in sorted(spec["integers"]):
+        value = arguments.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+    for key in sorted(spec["string_maps"]):
+        value = arguments.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict) or not all(
+            isinstance(map_key, str) and isinstance(map_value, str)
+            for map_key, map_value in value.items()
+        ):
+            raise InvalidParamsError(f"tools/call arguments.{key} must be an object of strings")
+
+
 def _call_tool(params: object, modern: bool) -> dict[str, Any]:
     if not isinstance(params, dict):
         raise InvalidParamsError("tools/call params must be an object")
@@ -495,6 +585,9 @@ def _call_tool(params: object, modern: bool) -> dict[str, Any]:
         raise InvalidParamsError("tools/call params.name must be a string")
     if not isinstance(arguments, dict):
         raise InvalidParamsError("tools/call params.arguments must be an object")
+    if name not in _TOOL_ARGUMENT_SPEC:
+        raise InvalidParamsError(f"unknown tool: {name}")
+    _validate_tool_arguments(name, arguments)
 
     if name == "sounio_compile":
         result = asyncio.run(

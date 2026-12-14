@@ -97,7 +97,12 @@ async def sounio_compile(
     args: list[str | Path] = [souc, "compile", source, "-o", output_path, *TARGET_FLAGS[target]]
     result = await run_command(args, timeout_sec=60)
     diagnostics = diagnostics_from_text(result.stdout + "\n" + result.stderr)
-    ok = output_path.exists() and output_path.stat().st_size > 0 and not result.timed_out
+    ok = (
+        output_path.exists()
+        and output_path.stat().st_size > 0
+        and not result.timed_out
+        and result.returncode == 0
+    )
     return {
         "status": "ok" if ok else "error",
         "output_path": str(output_path) if ok else None,
