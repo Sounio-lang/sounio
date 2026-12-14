@@ -1,4 +1,12 @@
-[... earlier output omitted: 9 lines, 478 characters dropped from the start ...]
+/**
+ * English search-appearance gate.
+ *
+ * An indexable English page fails when its <title> is outside 30–60
+ * characters or its meta description is outside 70–160. A non-indexable
+ * English page still only warns when the title is longer than 60 or the
+ * description is longer than 155. Non-English pages are not length-checked.
+ * Pages listed in src/lib/search-appearance.mjs must match that copy.
+ * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
  * /learn/getting-started/. /language/ carries one ComputerLanguage whose
