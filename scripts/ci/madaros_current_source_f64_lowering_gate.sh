@@ -19,16 +19,17 @@ write_knowledge_receipt() {
 
 knowledge_runtime_worker() {
   set -euo pipefail
+  local driver_only="${1:-}"
   local gate_dir="${SOUNIO_MADAROS_F64_LOWERING_GATE_DIR:?}"
   local madaros_bin="${MADAROS_BIN:?}"
-  local gate_script="${SOUNIO_MADAROS_F64_LOWERING_KNOWLEDGE_RUNTIME_SCRIPT:?}"
+  local gate_script="${SOUNIO_MADAROS_F64_LOWERING_KNOWLEDGE_RUNTIME_SCRIPT:-}"
   local overall_rc=0 build_rc=0 verify_rc=0 gate_rc=0 driver driver_sha resolver_dir receipt_written=0
   gate_dir="$gate_dir/knowledge-runtime-threshold"
   mkdir -p "$gate_dir" || exit 65
   trap '[[ "$receipt_written" == 1 ]] || write_knowledge_receipt "$gate_dir" FAIL 1 || true' EXIT
 
   if [[ "$gate_script" != /* ]]; then gate_script="$ROOT_DIR/$gate_script"; fi
-  if [[ ! -f "$gate_script" || ! -x "$madaros_bin" ]]; then
+  if [[ ! -x "$madaros_bin" || ( "$driver_only" != driver-only && ! -f "$gate_script" ) ]]; then
     echo "missing knowledge-runtime gate script or compiler" > "$gate_dir/worker.error"
     overall_rc=1
   fi
@@ -66,6 +67,8 @@ knowledge_runtime_worker() {
   if (( overall_rc == 0 )); then
     driver_sha="$(sha256sum "$driver" | cut -d ' ' -f1)"
     printf '%s  %s\n' "$driver_sha" "$driver" > "$gate_dir/driver.sha256"
+  fi
+  if [[ "$driver_only" != driver-only ]] && (( overall_rc == 0 )); then
     timeout 600 bash "$gate_script" "$driver" "$gate_dir/source.sha256" "$driver_sha" \
       > "$gate_dir/matrix.log" 2>&1 || gate_rc=$?
     cat "$gate_dir/matrix.log"
@@ -144,6 +147,7 @@ wait_knowledge_runtime() {
 
 case "${1:-}" in
   --knowledge-runtime-worker) knowledge_runtime_worker; exit $? ;;
+  --build-knowledge-driver) knowledge_runtime_worker driver-only; exit $? ;;
   --start-knowledge-runtime) start_knowledge_runtime; exit $? ;;
   --poll-knowledge-runtime) wait_knowledge_runtime poll; exit $? ;;
   --wait-knowledge-runtime) wait_knowledge_runtime; exit $? ;;

@@ -2,544 +2,476 @@ import N26FactorModel
 
 namespace Sounio.N26
 
-inductive Reason where
-  | mayDisjoint
-  | runtimeDisjoint
-  | declared (a : Nat × Nat)
-deriving DecidableEq
+variable {registry : SourceRegistry}
 
-noncomputable def reasonOf (A : List (Nat × Nat)) (x y : BoundaryInput) : Option Reason :=
-  letI := Classical.propDecidable
-  if sitesDisjoint x.may y.may then
-    some .mayDisjoint
-  else if sitesDisjoint x.insts y.insts then
-    some .runtimeDisjoint
-  else if declared A x y then
-    if (x.name, y.name) ∈ A then
-      some (.declared (x.name, y.name))
-    else
-      some (.declared (y.name, x.name))
-  else none
+structure AssertionUse where
+  assertion : Assertion
+  history : List ScopeEvent
 
-def sameAssertion (p a : Nat × Nat) : Prop :=
-  p = a ∨ p = (a.2, a.1)
+def AssertionUse.valid (A : Authority) (u : AssertionUse) : Prop :=
+  u.assertion.usable A u.history
 
-noncomputable def removeAssertion (A : List (Nat × Nat)) (a : Nat × Nat) :
-    List (Nat × Nat) :=
-  letI := Classical.propDecidable
-  match A with
-  | [] => []
-  | p :: ps =>
-      if sameAssertion p a then removeAssertion ps a else p :: removeAssertion ps a
+instance (A : Authority) (u : AssertionUse) : Decidable (u.valid A) :=
+  inferInstanceAs (Decidable (u.assertion.usable A u.history))
 
-theorem reasonOf_none_iff (A : List (Nat × Nat)) (x y : BoundaryInput) :
-    reasonOf A x y = none ↔ boundaryCombine A x y = none := by
-  classical
-  by_cases hm : sitesDisjoint x.may y.may
-  · simp [reasonOf, boundaryCombine, hm]
-  by_cases hi : sitesDisjoint x.insts y.insts
-  · simp [reasonOf, boundaryCombine, hm, hi]
-  by_cases ha : declared A x y
-  · by_cases hxy : (x.name, y.name) ∈ A
-    · simp [reasonOf, boundaryCombine, hm, hi, ha, hxy]
-    · simp [reasonOf, boundaryCombine, hm, hi, ha, hxy]
-  · simp [reasonOf, boundaryCombine, hm, hi, ha]
+/-- The trusted program expands references to previously constructed derivations.
+    A replay reads the scope at each use, even when that scope has since closed. -/
+inductive Derivation (registry : SourceRegistry) where
+  | input (x : BoundaryInput registry)
+  | sum (history : List ScopeEvent) (scope : ScopeBindings) (left right : Derivation registry)
 
-theorem reasonOf_may_iff (A : List (Nat × Nat)) (x y : BoundaryInput) :
-    reasonOf A x y = some .mayDisjoint ↔ sitesDisjoint x.may y.may := by
-  classical
-  by_cases hm : sitesDisjoint x.may y.may
-  · simp [reasonOf, hm]
-  · by_cases hi : sitesDisjoint x.insts y.insts
-    · simp [reasonOf, hm, hi]
-    · by_cases ha : declared A x y
-      · by_cases hxy : (x.name, y.name) ∈ A <;>
-          simp [reasonOf, hm, hi, ha, hxy]
-      · simp [reasonOf, hm, hi, ha]
+def Derivation.value : Derivation registry → BoundaryInput registry
+  | .input x => x
+  | .sum _ _ left right => left.value.combine right.value
 
-theorem reasonOf_runtime_iff (A : List (Nat × Nat)) (x y : BoundaryInput) :
-    reasonOf A x y = some .runtimeDisjoint ↔
-      ¬ sitesDisjoint x.may y.may ∧ sitesDisjoint x.insts y.insts := by
-  classical
-  by_cases hm : sitesDisjoint x.may y.may
-  · simp [reasonOf, hm]
-  · by_cases hi : sitesDisjoint x.insts y.insts
-    · simp [reasonOf, hm, hi]
-    · by_cases ha : declared A x y
-      · by_cases hxy : (x.name, y.name) ∈ A <;>
-          simp [reasonOf, hm, hi, ha, hxy]
-      · simp [reasonOf, hm, hi, ha]
+def Derivation.history : Derivation registry → List ScopeEvent
+  | .input _ => []
+  | .sum history _ _ _ => history
 
-theorem reasonOf_declared_shape (A : List (Nat × Nat)) (x y : BoundaryInput)
-    (a : Nat × Nat) (h : reasonOf A x y = some (.declared a)) :
-    (a = (x.name, y.name) ∧ (x.name, y.name) ∈ A) ∨
-      (a = (y.name, x.name) ∧ (y.name, x.name) ∈ A) := by
-  classical
-  by_cases hm : sitesDisjoint x.may y.may
-  · simp [reasonOf, hm] at h
-  by_cases hi : sitesDisjoint x.insts y.insts
-  · simp [reasonOf, hm, hi] at h
-  by_cases ha : declared A x y
-  · by_cases hxy : (x.name, y.name) ∈ A
-    · simp [reasonOf, hm, hi, ha, hxy] at h
-      exact Or.inl ⟨h.symm, hxy⟩
-    · simp [reasonOf, hm, hi, ha, hxy] at h
-      change (x.name, y.name) ∈ A ∨ (y.name, x.name) ∈ A at ha
-      exact Or.inr ⟨h.symm, ha.resolve_left hxy⟩
-  · simp [reasonOf, hm, hi, ha] at h
+def Derivation.uses : Derivation registry → List AssertionUse
+  | .input _ => []
+  | .sum history scope left right =>
+    left.uses ++ right.uses ++
+      (requiredAssertions scope left.value right.value).map (fun a => ⟨a, history⟩)
 
-theorem removeAssertion_mem_iff (A : List (Nat × Nat)) (a p : Nat × Nat) :
-    p ∈ removeAssertion A a ↔ p ∈ A ∧ ¬ sameAssertion p a := by
-  classical
-  induction A with
-  | nil => simp [removeAssertion]
-  | cons q qs ih =>
-    by_cases hq : sameAssertion q a
-    · have hrem : removeAssertion (q :: qs) a = removeAssertion qs a := by
-        simp [removeAssertion, hq]
-      rw [hrem, ih]
-      simp only [List.mem_cons]
-      constructor
-      · intro h
-        exact ⟨Or.inr h.1, h.2⟩
-      · rintro ⟨h | h, hp⟩
-        · exact (hp (h ▸ hq)).elim
-        · exact ⟨h, hp⟩
-    · have hrem : removeAssertion (q :: qs) a = q :: removeAssertion qs a := by
-        simp [removeAssertion, hq]
-      rw [hrem]
-      simp only [List.mem_cons]
-      rw [ih]
-      constructor
-      · intro h
-        rcases h with h | ⟨h, hp⟩
-        · exact ⟨Or.inl h, by intro hq'; exact hq (h ▸ hq')⟩
-        · exact ⟨Or.inr h, hp⟩
-      · rintro ⟨h | h, hp⟩
-        · exact Or.inl h
-        · exact Or.inr ⟨h, hp⟩
+def Derivation.used (d : Derivation registry) : List Assertion :=
+  dedup (d.uses.map AssertionUse.assertion)
 
-theorem not_declared_removed (A : List (Nat × Nat)) (a : Nat × Nat)
-    (x y : BoundaryInput)
-    (hshape : (a = (x.name, y.name) ∧ (x.name, y.name) ∈ A) ∨
-      (a = (y.name, x.name) ∧ (y.name, x.name) ∈ A)) :
-    ¬ declared (removeAssertion A a) x y := by
-  classical
-  intro hdecl
-  change (x.name, y.name) ∈ removeAssertion A a ∨
-    (y.name, x.name) ∈ removeAssertion A a at hdecl
-  rcases hshape with hxy | hyx
-  · rcases hdecl with hdecl | hdecl
-    · have hmem := (removeAssertion_mem_iff A a _).mp hdecl
-      exact hmem.2 (Or.inl (hxy.1 ▸ rfl))
-    · have hmem := (removeAssertion_mem_iff A a _).mp hdecl
-      exact hmem.2 (Or.inr (hxy.1 ▸ rfl))
-  · rcases hdecl with hdecl | hdecl
-    · have hmem := (removeAssertion_mem_iff A a _).mp hdecl
-      exact hmem.2 (Or.inr (hyx.1 ▸ rfl))
-    · have hmem := (removeAssertion_mem_iff A a _).mp hdecl
-      exact hmem.2 (Or.inl (hyx.1 ▸ rfl))
+def Derivation.shape : Derivation registry → Prop
+  | .input _ => True
+  | .sum history _ left right =>
+    left.shape ∧ right.shape ∧ BoundaryShape history left.value right.value
 
-theorem reasonOf_restrict (A B : List (Nat × Nat)) (x y : BoundaryInput)
-    (r : Reason) (hsub : ∀ p ∈ B, p ∈ A)
-    (hr : reasonOf A x y = some r)
-    (hused : ∀ a, r = .declared a → a ∈ B) :
-    reasonOf B x y = some r := by
-  classical
-  cases r with
-  | mayDisjoint =>
-    have hm := (reasonOf_may_iff A x y).mp hr
-    simp [reasonOf, hm]
-  | runtimeDisjoint =>
-    have hri := (reasonOf_runtime_iff A x y).mp hr
-    simp [reasonOf, hri.1, hri.2]
-  | declared a =>
-    have hshape := reasonOf_declared_shape A x y a hr
-    have hm : ¬ sitesDisjoint x.may y.may := by
-      intro hm
-      have hmay : reasonOf A x y = some .mayDisjoint :=
-        (reasonOf_may_iff A x y).mpr hm
-      rw [hr] at hmay
-      simpa using hmay
-    have hi : ¬ sitesDisjoint x.insts y.insts := by
-      intro hi
-      have hrt : reasonOf A x y = some .runtimeDisjoint :=
-        (reasonOf_runtime_iff A x y).mpr ⟨hm, hi⟩
-      rw [hr] at hrt
-      simpa using hrt
-    rcases hshape with hxy | hyx
-    · have hmem : (x.name, y.name) ∈ B := by
-        rw [← hxy.1]
-        exact hused a rfl
-      simp [reasonOf, hm, hi, hmem]
-      exact ⟨Or.inl hmem, hxy.1.symm⟩
-    · have hmem : (y.name, x.name) ∈ B := by
-        rw [← hyx.1]
-        exact hused a rfl
-      by_cases hfirst : (x.name, y.name) ∈ B
-      · have hfirstA := hsub _ hfirst
-        have heq : (x.name, y.name) = a := by
-          simpa [reasonOf, hm, hi, hfirstA, declared] using hr
-        simp [reasonOf, hm, hi, hfirst]
-        exact ⟨Or.inl hfirst, heq⟩
-      · simp [reasonOf, hm, hi, hfirst, hmem]
-        exact ⟨Or.inr hmem, hyx.1.symm⟩
+instance derivationShapeDecidable (d : Derivation registry) : Decidable d.shape :=
+  match d with
+  | .input _ => inferInstanceAs (Decidable True)
+  | .sum history _ left right =>
+    letI := derivationShapeDecidable left
+    letI := derivationShapeDecidable right
+    inferInstanceAs (Decidable (left.shape ∧ right.shape ∧ BoundaryShape history left.value right.value))
 
-abbrev Program := List (BoundaryInput × BoundaryInput)
+def Derivation.admitted (A : Authority) (d : Derivation registry) : Prop :=
+  d.shape ∧ ∀ u ∈ d.uses, u.valid A
 
-def assertionOf : Option Reason → List (Nat × Nat)
-  | some (.declared a) => [a]
-  | _ => []
+instance (A : Authority) (d : Derivation registry) : Decidable (d.admitted A) :=
+  inferInstanceAs (Decidable (d.shape ∧ ∀ u ∈ d.uses, u.valid A))
 
-noncomputable def run (A : List (Nat × Nat)) : Program →
-    Option (List FactoredValue × List (Nat × Nat))
-  | [] => some ([], [])
-  | (x, y) :: steps =>
-      match boundaryCombine A x y, run A steps with
-      | some v, some (vs, used) =>
-          some (v :: vs, dedup (assertionOf (reasonOf A x y) ++ used))
-      | _, _ => none
-
-theorem run_restrict :
-    ∀ (A B : List (Nat × Nat)) (steps : Program) (vs : List FactoredValue)
-      (u : List (Nat × Nat)),
-      run A steps = some (vs, u) →
-      (∀ p ∈ B, p ∈ A) →
-      (∀ p ∈ u, p ∈ B) →
-      run B steps = some (vs, u) := by
-  intro A B steps
-  induction steps with
-  | nil =>
-    intro vs u h hsub hu
-    simp [run] at h ⊢
-    cases h
-    exact ⟨by assumption, by assumption⟩
-  | cons xy rest ih =>
-    rcases xy with ⟨x, y⟩
-    intro vs u h hsub hu
-    simp only [run] at h ⊢
-    cases hbcA : boundaryCombine A x y with
-    | none => simp [hbcA] at h
-    | some v =>
-      cases hrestA : run A rest with
-      | none => simp [hbcA, hrestA] at h
-      | some pair =>
-        rcases pair with ⟨vtail, utail⟩
-        cases hreason : reasonOf A x y with
-        | none =>
-          have hnone : reasonOf A x y ≠ none := by
-            intro hnone
-            have hbcNone := (reasonOf_none_iff A x y).mp hnone
-            rw [hbcA] at hbcNone
-            contradiction
-          exact (hnone hreason).elim
-        | some r =>
-          simp [hbcA, hrestA, hreason] at h
-          rcases h with ⟨rfl, rfl⟩
-          have husedB : ∀ a, r = .declared a → a ∈ B := by
-            intro a ha
-            cases r with
-            | mayDisjoint => cases ha
-            | runtimeDisjoint => cases ha
-            | declared b =>
-              cases ha
-              apply hu
-              apply (mem_dedup a _).mpr
-              exact List.mem_append_left _ (by simp [assertionOf])
-          have hrunTail := ih vtail utail hrestA hsub (by
-            intro a ha
-            apply hu
-            apply (mem_dedup a _).mpr
-            exact List.mem_append_right _ ha)
-          have hsubReason := reasonOf_restrict A B x y r hsub (by simpa [hreason]) husedB
-          have hbcB0 : boundaryCombine B x y =
-              some (linearized 1 x.value 1 y.value) := by
-            cases r with
-            | mayDisjoint =>
-              exact t3c_accepts_may_disjoint B x y
-                ((reasonOf_may_iff B x y).mp (by simpa using hsubReason))
-            | runtimeDisjoint =>
-              exact t3c_accepts_runtime_disjoint B x y
-                ((reasonOf_runtime_iff B x y).mp (by simpa using hsubReason)).2
-            | declared a =>
-              have hs := reasonOf_declared_shape B x y a (by simpa using hsubReason)
-              exact t3c_accepts_declared B x y (by
-                rcases hs with hs | hs
-                · exact Or.inl hs.2
-                · exact Or.inr hs.2)
-          have hbcA' : boundaryCombine A x y =
-              some (linearized 1 x.value 1 y.value) := by
-            cases r with
-            | mayDisjoint =>
-              exact t3c_accepts_may_disjoint A x y
-                ((reasonOf_may_iff A x y).mp (by simpa [hreason]))
-            | runtimeDisjoint =>
-              exact t3c_accepts_runtime_disjoint A x y
-                ((reasonOf_runtime_iff A x y).mp (by simpa [hreason])).2
-            | declared a =>
-              have hs := reasonOf_declared_shape A x y a (by simpa [hreason])
-              exact t3c_accepts_declared A x y (by
-                rcases hs with hs | hs
-                · exact Or.inl hs.2
-                · exact Or.inr hs.2)
-          rw [hbcA'] at hbcA
-          cases hbcA
-          simp [hbcB0, hrunTail, hsubReason]
-
-theorem run_used_subset :
-    ∀ (A : List (Nat × Nat)) (steps : Program) (vs : List FactoredValue)
-      (u : List (Nat × Nat)),
-      run A steps = some (vs, u) → ∀ p ∈ u, p ∈ A := by
-  intro A steps
-  induction steps with
-  | nil =>
-    intro vs u h p hp
-    simp [run] at h
-    rcases h with ⟨rfl, rfl⟩
-    simp at hp
-  | cons xy rest ih =>
-    rcases xy with ⟨x, y⟩
-    intro vs u h p hp
-    cases hbcA : boundaryCombine A x y with
-    | none => simp [run, hbcA] at h
-    | some v =>
-      cases hrestA : run A rest with
-      | none => simp [run, hbcA, hrestA] at h
-      | some pair =>
-        rcases pair with ⟨vtail, utail⟩
-        cases hreason : reasonOf A x y with
-        | none =>
-          have hnone : reasonOf A x y ≠ none := by
-            intro hnone
-            have hbcNone := (reasonOf_none_iff A x y).mp hnone
-            rw [hbcA] at hbcNone
-            contradiction
-          exact (hnone hreason).elim
-        | some r =>
-          simp [run, hbcA, hrestA, hreason] at h
-          rcases h with ⟨rfl, rfl⟩
-          have hp' := (mem_dedup p _).mp hp
-          rcases List.mem_append.mp hp' with hp' | hp'
-          · cases r with
-            | mayDisjoint => simp [assertionOf] at hp'
-            | runtimeDisjoint => simp [assertionOf] at hp'
-            | declared a =>
-              simp [assertionOf] at hp'
-              have hs := reasonOf_declared_shape A x y a (by simpa [hreason])
-              rcases hs with hs | hs
-              · rw [hp', hs.1]
-                exact hs.2
-              · rw [hp', hs.1]
-                exact hs.2
-          · exact ih vtail utail hrestA p hp'
-
-theorem reasonOf_declared_not_disjoint (A : List (Nat × Nat))
-    (x y : BoundaryInput) (a : Nat × Nat)
-    (h : reasonOf A x y = some (.declared a)) :
-    ¬ sitesDisjoint x.may y.may ∧ ¬ sitesDisjoint x.insts y.insts := by
+theorem Derivation.sum_admitted (A : Authority) (history : List ScopeEvent) (scope : ScopeBindings)
+    (left right : Derivation registry) :
+    (Derivation.sum history scope left right).admitted A ↔
+      left.admitted A ∧ right.admitted A ∧ Admission A history scope left.value right.value := by
+  simp only [Derivation.admitted, Derivation.shape, Derivation.uses, List.mem_append,
+    List.mem_map, or_imp, forall_and, forall_exists_index, and_imp,
+    AssertionUse.valid, Admission, declared]
   constructor
-  · intro hm
-    have hmay : reasonOf A x y = some .mayDisjoint :=
-      (reasonOf_may_iff A x y).mpr hm
-    rw [h] at hmay
-    simpa using hmay
-  · intro hi
-    have hrt : reasonOf A x y = some .runtimeDisjoint :=
-      (reasonOf_runtime_iff A x y).mpr ⟨(by
-        intro hm
-        have hmay : reasonOf A x y = some .mayDisjoint :=
-          (reasonOf_may_iff A x y).mpr hm
-        rw [h] at hmay
-        simpa using hmay), hi⟩
-    rw [h] at hrt
-    simpa using hrt
+  · rintro ⟨⟨hl, hr, hb⟩, ⟨hlu, hru⟩, hc⟩
+    exact ⟨⟨hl, hlu⟩, ⟨hr, hru⟩, hb, fun a ha => hc _ a ha rfl⟩
+  · rintro ⟨⟨hl, hlu⟩, ⟨hr, hru⟩, hb, hc⟩
+    refine ⟨⟨hl, hr, hb⟩, ⟨hlu, hru⟩, ?_⟩
+    rintro _ a ha rfl
+    exact hc a ha
 
-theorem T4a_sufficiency (A : List (Nat × Nat)) (steps : Program)
-    (vs : List FactoredValue) (u : List (Nat × Nat))
-    (h : run A steps = some (vs, u)) :
-    run u steps = some (vs, u) := by
-  exact run_restrict A u steps vs u h (run_used_subset A steps vs u h) (by
-    intro p hp
-    exact hp)
+def replay (A : Authority) : Derivation registry → Option (BoundaryInput registry)
+  | .input x => some x
+  | .sum history scope left right => do
+    let x ← replay A left
+    let y ← replay A right
+    let _ ← boundaryCombine A history scope x y
+    return x.combine y
 
-theorem T4b_no_padding (A : List (Nat × Nat)) (steps : Program)
-    (vs : List FactoredValue) (u : List (Nat × Nat))
-    (h : run A steps = some (vs, u)) :
-    ∀ a ∈ u, ∃ (x y : BoundaryInput),
-      ((x, y) : BoundaryInput × BoundaryInput) ∈ steps ∧
-      reasonOf A x y = some (.declared a) ∧
-      ¬ sitesDisjoint x.may y.may ∧ ¬ sitesDisjoint x.insts y.insts := by
-  revert vs u
-  induction steps with
-  | nil =>
-    intro vs u h a ha
-    simp [run] at h
-    rcases h with ⟨rfl, rfl⟩
-    simp at ha
-  | cons xy rest ih =>
-    rcases xy with ⟨x, y⟩
-    intro vs u h a ha
-    cases hbcA : boundaryCombine A x y with
-    | none => simp [run, hbcA] at h
-    | some v =>
-      cases hrestA : run A rest with
-      | none => simp [run, hbcA, hrestA] at h
-      | some pair =>
-        rcases pair with ⟨vtail, utail⟩
-        cases hreason : reasonOf A x y with
-        | none =>
-          have hnone : reasonOf A x y ≠ none := by
-            intro hnone
-            have hbcNone := (reasonOf_none_iff A x y).mp hnone
-            rw [hbcA] at hbcNone
-            contradiction
-          exact (hnone hreason).elim
-        | some r =>
-          simp [run, hbcA, hrestA, hreason] at h
-          rcases h with ⟨rfl, rfl⟩
-          have ha' := (mem_dedup a _).mp ha
-          rcases List.mem_append.mp ha' with ha' | ha'
-          · cases r with
-            | mayDisjoint => simp [assertionOf] at ha'
-            | runtimeDisjoint => simp [assertionOf] at ha'
-            | declared b =>
-              simp [assertionOf] at ha'
-              refine ⟨x, y, by simp, ?_, ?_, ?_⟩
-              · rw [ha']
-                exact hreason
-              · exact (reasonOf_declared_not_disjoint A x y b hreason).1
-              · exact (reasonOf_declared_not_disjoint A x y b hreason).2
-          · rcases ih vtail utail hrestA a ha' with ⟨x', y', hmem', hr', hmay', hrun'⟩
-            exact ⟨x', y', by simp [hmem'], hr', hmay', hrun'⟩
+theorem replay_eq (A : Authority) (d : Derivation registry) :
+    replay A d = if d.admitted A then some d.value else none := by
+  induction d with
+  | input x => simp [replay, Derivation.admitted, Derivation.shape, Derivation.uses, Derivation.value]
+  | sum history scope left right hl hr =>
+    rw [replay, hl, hr]
+    by_cases hleft : left.admitted A <;> by_cases hright : right.admitted A <;>
+      simp [Derivation.sum_admitted, Derivation.value, boundaryCombine, hleft, hright]
+    by_cases h : Admission A history scope left.value right.value <;> simp [h]
 
-theorem run_none_of_refused_step (A : List (Nat × Nat)) :
-    ∀ (steps : Program) (x y : BoundaryInput),
-      (x, y) ∈ steps → boundaryCombine A x y = none → run A steps = none := by
-  intro steps
-  induction steps with
-  | nil =>
-    intro x y hmem hnone
-    simp at hmem
-  | cons xy rest ih =>
-    rcases xy with ⟨z, w⟩
-    intro x y hmem hnone
-    rcases (List.mem_cons.mp hmem) with hmem | hmem
-    · cases hmem
-      simp [run, hnone]
-    · cases hhead : boundaryCombine A z w with
-      | none => simp [run, hhead]
-      | some v =>
-        have hrestNone := ih x y hmem hnone
-        simp [run, hhead, hrestNone]
+theorem Derivation.mem_used (d : Derivation registry) (a : Assertion) :
+    a ∈ d.used ↔ ∃ u ∈ d.uses, u.assertion = a := by
+  simp [Derivation.used, mem_dedup, List.mem_map]
 
-theorem T4c_dependence (A : List (Nat × Nat)) (steps : Program)
-    (vs : List FactoredValue) (u : List (Nat × Nat))
-    (h : run A steps = some (vs, u)) :
-    ∀ a ∈ u, run (removeAssertion A a) steps = none := by
-  intro a ha
-  rcases T4b_no_padding A steps vs u h a ha with
-    ⟨x, y, hstep, hreason, hmay, hruntime⟩
-  have hshape := reasonOf_declared_shape A x y a hreason
-  have hnotdecl : ¬ declared (removeAssertion A a) x y :=
-    not_declared_removed A a x y hshape
-  have hnone : boundaryCombine (removeAssertion A a) x y = none :=
-    t3c_refuses_without_reason (removeAssertion A a) x y hmay hruntime hnotdecl
-  exact run_none_of_refused_step (removeAssertion A a) steps x y hstep hnone
+theorem Derivation.used_authorised (A : Authority) (d : Derivation registry)
+    (h : d.admitted A) (a : Assertion) (ha : a ∈ d.used) : authorised A a := by
+  obtain ⟨u, hu, rfl⟩ := (d.mem_used a).mp ha
+  exact (h.2 u hu).1
 
+theorem Derivation.admitted_of_cover (A B : Authority) (d : Derivation registry)
+    (h : d.admitted A) (cover : ∀ a ∈ d.used, authorised B a) : d.admitted B :=
+  ⟨h.1, fun u hu => ⟨cover _ ((d.mem_used _).2 ⟨u, hu, rfl⟩), (h.2 u hu).2⟩⟩
+
+def authorityFrom (used : List Assertion) : Authority := used
+
+def eraseAssertion (A : Authority) (a : Assertion) : Authority :=
+  A.filter fun b => b ≠ a
+
+theorem Derivation.erase_refused (A : Authority) (d : Derivation registry) (a : Assertion)
+    (ha : a ∈ d.used) : ¬ d.admitted (eraseAssertion A a) := by
+  intro h
+  have hm := d.used_authorised _ h a ha
+  simp [authorised, eraseAssertion] at hm
+
+structure Verdict (Outcome : Type) where
+  outcome : Outcome
+  history : List ScopeEvent
+  used : List Assertion
+deriving DecidableEq, Repr
 
 structure Cert (Outcome : Type) where
-  outcomes : List Outcome
-  used : List (Nat × Nat)
+  initial : List ScopeEvent
+  verdicts : List (Verdict Outcome)
+deriving DecidableEq, Repr
 
-noncomputable def certify {Outcome : Type} (judge : FactoredValue → Outcome)
-    (A : List (Nat × Nat)) (steps : Program) : Option (Cert Outcome) :=
-  match run A steps with
-  | none => none
-  | some (vs, used) => some { outcomes := vs.map judge, used := used }
+def Derivation.verdict {Outcome : Type} (judge : FactoredValue → Outcome)
+    (d : Derivation registry) : Verdict Outcome :=
+  ⟨judge d.value.value, d.history, d.used⟩
 
-noncomputable def check {Outcome : Type} [DecidableEq Outcome]
-    (judge : FactoredValue → Outcome) (steps : Program) (cert : Cert Outcome) : Bool :=
-  match run cert.used steps with
-  | none => false
-  | some (vs, used) => decide (vs.map judge = cert.outcomes ∧ used = cert.used)
+def certifyStep {Outcome : Type} (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) : Option (Verdict Outcome) :=
+  if d.admitted A then some (d.verdict judge) else none
+
+theorem certifyStep_some {Outcome : Type} (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) (v : Verdict Outcome) :
+    certifyStep judge A d = some v ↔ d.admitted A ∧ d.verdict judge = v := by
+  by_cases h : d.admitted A <;> simp [certifyStep, h]
+
+theorem replay_verdict_sufficiency {Outcome : Type} (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) (v : Verdict Outcome)
+    (h : certifyStep judge A d = some v) :
+    certifyStep judge (authorityFrom v.used) d = some v := by
+  obtain ⟨hd, rfl⟩ := (certifyStep_some ..).1 h
+  exact (certifyStep_some ..).2 ⟨d.admitted_of_cover A _ hd (fun _ ha => ha), rfl⟩
+
+theorem certifyStep_none {Outcome : Type} (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) :
+    certifyStep judge A d = none ↔ ¬ d.admitted A := by
+  by_cases h : d.admitted A <;> simp [certifyStep, h]
+
+-- The supplied declarations undergo authorisation, then replay checks scope
+-- at each recorded use. Comparing with the derivation's exact used list
+-- rejects padding and makes certificate order deterministic.
+def checkStep {Outcome : Type} [DecidableEq Outcome] (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) (v : Verdict Outcome) : Bool :=
+  decide (∀ a ∈ v.used, authorised A a) &&
+    match replay (authorityFrom v.used) d with
+    | none => false
+    | some result =>
+      decide (v.history = d.history) &&
+      decide (v.used = d.used) &&
+      decide (v.outcome = judge result.value)
+
+theorem checkStep_iff {Outcome : Type} [DecidableEq Outcome] (judge : FactoredValue → Outcome)
+    (A : Authority) (d : Derivation registry) (v : Verdict Outcome) :
+    checkStep judge A d v = true ↔ certifyStep judge A d = some v := by
+  rw [certifyStep_some]
+  cases v with
+  | mk outcome history used =>
+    rw [checkStep, replay_eq]
+    by_cases hr : d.admitted (authorityFrom used)
+    · simp only [Verdict.used, hr, if_true, Bool.and_eq_true, decide_eq_true_eq, Verdict.history,
+        Verdict.outcome, Derivation.verdict, Verdict.mk.injEq]
+      constructor
+      · rintro ⟨ha, ⟨hh, rfl⟩, ho⟩
+        exact ⟨d.admitted_of_cover _ A hr ha, ho.symm, hh.symm, rfl⟩
+      · rintro ⟨h, rfl, rfl, rfl⟩
+        exact ⟨d.used_authorised A h, ⟨rfl, rfl⟩, rfl⟩
+    · simp only [Verdict.used, hr, if_false, Bool.and_false, Bool.false_eq_true, false_iff]
+      rintro ⟨h, he⟩
+      have hu := congrArg Verdict.used he
+      change d.used = used at hu
+      subst used
+      exact hr (d.admitted_of_cover A _ h (fun _ ha => ha))
+
+inductive Operand (registry : SourceRegistry) where
+  | input (x : BoundaryInput registry)
+  | prior (index : Nat)
+
+def Operand.resolve (prior : List (Derivation registry)) :
+    Operand registry → Option (Derivation registry)
+  | .input x => some (.input x)
+  | .prior index => prior[index]?
+
+structure Step (registry : SourceRegistry) where
+  events : List ScopeEvent
+  scope : ScopeBindings
+  left : Operand registry
+  right : Operand registry
+
+abbrev Program (registry : SourceRegistry) := List (Step registry)
+
+-- Step events are supplied oldest first. Prior reference 0 is the immediately
+-- preceding result. An invalid reference or invalid trace refuses the program.
+def resolveSteps (history : List ScopeEvent) (prior : List (Derivation registry)) :
+    Program registry → Option (List (Derivation registry))
+  | [] => some []
+  | step :: steps => do
+    let now := step.events.reverse ++ history
+    if ¬ HistoryWF now then none else
+      let left ← step.left.resolve prior
+      let right ← step.right.resolve prior
+      let d := Derivation.sum now step.scope left right
+      let ds ← resolveSteps now (d :: prior) steps
+      return d :: ds
+
+def Program.resolve (history : List ScopeEvent) (steps : Program registry) :
+    Option (List (Derivation registry)) :=
+  if HistoryWF history then resolveSteps history [] steps else none
+
+def run {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority) :
+    List (Derivation registry) → Option (List (Verdict Outcome))
+  | [] => some []
+  | d :: ds => do
+    let v ← certifyStep judge A d
+    let vs ← run judge A ds
+    return v :: vs
+
+def checkRun {Outcome : Type} [DecidableEq Outcome] (judge : FactoredValue → Outcome)
+    (A : Authority) : List (Derivation registry) → List (Verdict Outcome) → Bool
+  | [], [] => true
+  | d :: ds, v :: vs => checkStep judge A d v && checkRun judge A ds vs
+  | _, _ => false
+
+def certify {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (history : List ScopeEvent) (steps : Program registry) : Option (Cert Outcome) := do
+  let ds ← Program.resolve history steps
+  let vs ← run judge A ds
+  return ⟨history, vs⟩
+
+def check {Outcome : Type} [DecidableEq Outcome] (judge : FactoredValue → Outcome)
+    (A : Authority) (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome) : Bool :=
+  decide (c.initial = history) &&
+    match Program.resolve history steps with
+    | none => false
+    | some ds => checkRun judge A ds c.verdicts
+
+theorem checkRun_iff {Outcome : Type} [DecidableEq Outcome] (judge : FactoredValue → Outcome)
+    (A : Authority) (ds : List (Derivation registry)) (vs : List (Verdict Outcome)) :
+    checkRun judge A ds vs = true ↔ run judge A ds = some vs := by
+  induction ds generalizing vs with
+  | nil => cases vs <;> simp [checkRun, run]
+  | cons d ds ih =>
+    cases hs : certifyStep judge A d <;> cases ht : run judge A ds <;>
+      cases vs <;> simp [checkRun, checkStep_iff, run, hs, ht, ih]
+
+theorem T4d_check_iff {Outcome : Type} [DecidableEq Outcome]
+    (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
+    (steps : Program registry) (c : Cert Outcome) :
+    check judge A history steps c = true ↔ certify judge A history steps = some c := by
+  cases c
+  cases hr : Program.resolve history steps with
+  | none => simp [check, certify, hr]
+  | some ds =>
+    cases ht : run judge A ds <;> simp [check, certify, hr, ht, checkRun_iff, and_comm]
+    intro _
+    exact eq_comm
 
 theorem T4d_checker_sound {Outcome : Type} [DecidableEq Outcome]
-    (judge : FactoredValue → Outcome) (A : List (Nat × Nat)) (steps : Program)
-    (c : Cert Outcome)
-    (hcert : certify judge A steps = some c) :
-    check judge steps c = true := by
-  cases hrun : run A steps with
-  | none => simp [certify, hrun] at hcert
-  | some pair =>
-    rcases pair with ⟨vs, u⟩
-    have hc : { outcomes := vs.map judge, used := u } = c := by
-      apply Option.some.inj
-      simpa [certify, hrun] using hcert
-    subst c
-    have hstable := T4a_sufficiency A steps vs u hrun
-    simp [check, hstable]
+    (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
+    (steps : Program registry) (c : Cert Outcome) (h : check judge A history steps c = true) :
+    certify judge A history steps = some c := (T4d_check_iff ..).1 h
 
 theorem T4d_checker_complete {Outcome : Type} [DecidableEq Outcome]
-    (judge : FactoredValue → Outcome) (steps : Program) (c : Cert Outcome)
-    (hcheck : check judge steps c = true) :
-    ∃ (A : List (Nat × Nat)) (vs : List FactoredValue) (u : List (Nat × Nat)),
-      run A steps = some (vs, u) ∧
-      certify judge A steps = some c ∧
-      c.outcomes = vs.map judge := by
-  cases hrun : run c.used steps with
-  | none => simp [check, hrun] at hcheck
-  | some pair =>
-    rcases pair with ⟨vs, u⟩
-    have hparts : vs.map judge = c.outcomes ∧ u = c.used := by
-      simpa [check, hrun] using hcheck
-    rcases hparts with ⟨hout, hused⟩
-    refine ⟨c.used, vs, c.used, ?_, ?_, ?_⟩
-    · simpa [hused] using hrun
-    · simp [certify, hrun, hused, hout]
-    · exact hout.symm
+    (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
+    (steps : Program registry) (c : Cert Outcome) (h : certify judge A history steps = some c) :
+    check judge A history steps c = true := (T4d_check_iff ..).2 h
 
-def W4Steps : Program := [(boundaryOne, boundaryTwo)]
+theorem run_success_cons {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (d : Derivation registry) (ds : List (Derivation registry)) (vs : List (Verdict Outcome))
+    (h : run judge A (d :: ds) = some vs) :
+    ∃ tail, d.admitted A ∧ run judge A ds = some tail ∧ vs = d.verdict judge :: tail := by
+  by_cases hd : d.admitted A
+  · cases ht : run judge A ds with
+    | none => simp [run, certifyStep, hd, ht] at h
+    | some tail =>
+      exact ⟨tail, hd, rfl, by simpa [run, certifyStep, hd, ht] using h.symm⟩
+  · simp [run, certifyStep, hd] at h
 
-def W4Judge : FactoredValue → Nat := fun v => v.label
+theorem certify_resolved {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
+    (h : certify judge A history steps = some c) :
+    ∃ ds, Program.resolve history steps = some ds ∧
+      run judge A ds = some c.verdicts ∧ c.initial = history := by
+  cases hr : Program.resolve history steps with
+  | none => simp [certify, hr] at h
+  | some ds =>
+    cases hv : run judge A ds with
+    | none => simp [certify, hr, hv] at h
+    | some vs =>
+      have hc : c = ⟨history, vs⟩ := by simpa [certify, hr, hv] using h.symm
+      subst c
+      exact ⟨ds, rfl, hv, rfl⟩
 
-def W4Outcome : Nat := (linearized 1 boundaryOne.value 1 boundaryTwo.value).label
+theorem run_restrict {Outcome : Type} (judge : FactoredValue → Outcome) (A B : Authority)
+    (ds : List (Derivation registry)) (vs : List (Verdict Outcome))
+    (h : run judge A ds = some vs)
+    (cover : ∀ v ∈ vs, ∀ a ∈ v.used, authorised B a) :
+    run judge B ds = some vs := by
+  induction ds generalizing vs with
+  | nil => simpa [run] using h
+  | cons d ds ih =>
+    obtain ⟨tail, hd, ht, rfl⟩ := run_success_cons judge A d ds vs h
+    have hb := d.admitted_of_cover A B hd (cover (d.verdict judge) (by simp))
+    have hr := ih tail ht (fun v hv => cover v (by simp [hv]))
+    simp [run, certifyStep, hb, hr]
+
+def Cert.used {Outcome : Type} (c : Cert Outcome) : List Assertion :=
+  dedup (c.verdicts.flatMap Verdict.used)
+
+theorem T4a_sufficiency {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
+    (h : certify judge A history steps = some c) :
+    certify judge (authorityFrom c.used) history steps = some c := by
+  obtain ⟨ds, hd, hr, hh⟩ := certify_resolved judge A history steps c h
+  have hrun := run_restrict judge A (authorityFrom c.used) ds c.verdicts hr (by
+    intro v hv a ha
+    exact (mem_dedup _ _).mpr (List.mem_flatMap.mpr ⟨v, hv, ha⟩))
+  cases c
+  simp_all [certify]
+
+theorem run_verdict_origin {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (ds : List (Derivation registry)) (vs : List (Verdict Outcome))
+    (h : run judge A ds = some vs) (v : Verdict Outcome) (hv : v ∈ vs) :
+    ∃ d ∈ ds, d.admitted A ∧ d.verdict judge = v := by
+  induction ds generalizing vs with
+  | nil =>
+    have he : [] = vs := by simpa [run] using h
+    subst vs
+    simp at hv
+  | cons d ds ih =>
+    obtain ⟨tail, hd, ht, rfl⟩ := run_success_cons judge A d ds vs h
+    rcases List.mem_cons.mp hv with he | htmem
+    · exact ⟨d, by simp, hd, he.symm⟩
+    · obtain ⟨e, he, hs, hv⟩ := ih tail ht htmem
+      exact ⟨e, by simp [he], hs, hv⟩
+
+theorem run_verdict_index {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (ds : List (Derivation registry)) (vs : List (Verdict Outcome))
+    (h : run judge A ds = some vs) (i : Nat) (v : Verdict Outcome) (hv : vs[i]? = some v) :
+    ∃ d, ds[i]? = some d ∧ d.admitted A ∧ d.verdict judge = v := by
+  induction ds generalizing vs i with
+  | nil =>
+    have he : [] = vs := by simpa [run] using h
+    subst vs
+    simp at hv
+  | cons d ds ih =>
+    obtain ⟨tail, hd, ht, rfl⟩ := run_success_cons judge A d ds vs h
+    cases i with
+    | zero => exact ⟨d, rfl, hd, by simpa using hv⟩
+    | succ n =>
+      obtain ⟨e, he, ha, hv'⟩ := ih tail ht n (by simpa using hv)
+      exact ⟨e, by simpa using he, ha, hv'⟩
+
+theorem T4b_no_padding {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
+    (h : certify judge A history steps = some c) (v : Verdict Outcome) (hv : v ∈ c.verdicts) :
+    ∃ ds d, Program.resolve history steps = some ds ∧ d ∈ ds ∧ d.verdict judge = v ∧
+      v.used.Nodup ∧ (∀ a ∈ v.used, authorised A a) ∧
+      (∀ a, a ∈ v.used ↔ ∃ u ∈ d.uses, u.assertion = a) := by
+  obtain ⟨ds, hd, hr, _⟩ := certify_resolved judge A history steps c h
+  obtain ⟨d, hm, ha, rfl⟩ := run_verdict_origin judge A ds c.verdicts hr v hv
+  exact ⟨ds, d, hd, hm, rfl, nodup_dedup _, d.used_authorised A ha, d.mem_used⟩
+
+theorem run_refused_member {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (ds : List (Derivation registry)) (d : Derivation registry)
+    (hd : d ∈ ds) (h : ¬ d.admitted A) : run judge A ds = none := by
+  cases hr : run judge A ds with
+  | none => rfl
+  | some vs =>
+    exfalso
+    induction ds generalizing vs with
+    | nil => simp at hd
+    | cons e ds ih =>
+      obtain ⟨tail, he, ht, _⟩ := run_success_cons judge A e ds vs hr
+      rcases List.mem_cons.mp hd with rfl | hm
+      · exact h he
+      · exact ih hm tail ht
+
+-- Necessity is for admission of the specified derivation, including a judge
+-- that is constant on all admitted results.
+theorem T4c_dependence {Outcome : Type} (judge : FactoredValue → Outcome) (A : Authority)
+    (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
+    (h : certify judge A history steps = some c)
+    (v : Verdict Outcome) (hv : v ∈ c.verdicts) (a : Assertion) (ha : a ∈ v.used) :
+    certify judge (eraseAssertion A a) history steps = none := by
+  obtain ⟨ds, d, hr, hd, rfl, _⟩ := T4b_no_padding judge A history steps c h v hv
+  have hn := run_refused_member judge _ ds d hd (d.erase_refused A a ha)
+  simp [certify, hr, hn]
+
+theorem certify_authorised {Outcome : Type} (judge : FactoredValue → Outcome)
+    (A : Authority) (history : List ScopeEvent) (steps : Program registry) (c : Cert Outcome)
+    (h : certify judge A history steps = some c) :
+    ∀ v ∈ c.verdicts, ∀ a ∈ v.used, authorised A a := by
+  intro v hv
+  obtain ⟨_, _, _, _, _, _, ha, _⟩ := T4b_no_padding judge A history steps c h v hv
+  exact ha
+
+theorem checker_rejects_unauthorised {Outcome : Type} [DecidableEq Outcome]
+    (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
+    (steps : Program registry) (c : Cert Outcome) (v : Verdict Outcome) (a : Assertion)
+    (hv : v ∈ c.verdicts) (ha : a ∈ v.used) (hu : ¬ authorised A a) :
+    check judge A history steps c = false := by
+  cases hc : check judge A history steps c
+  · rfl
+  · exact False.elim (hu (certify_authorised judge A history steps c
+      (T4d_checker_sound judge A history steps c hc) v hv a ha))
+
+theorem checker_binds_initial_history {Outcome : Type} [DecidableEq Outcome]
+    (judge : FactoredValue → Outcome) (A : Authority) (history : List ScopeEvent)
+    (steps : Program registry) (c : Cert Outcome) (h : check judge A history steps c = true) :
+    c.initial = history := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1
+
+def W4Judge : FactoredValue → Nat := fun x => x.label
+
+def W4Pair13 : Assertion := ⟨SourcePair.ofIds 10 12, .program⟩
+def W4Pair23 : Assertion := ⟨SourcePair.ofIds 11 12, .program⟩
+def W4Authority : Authority := [W3Assertion, W4Pair13, W4Pair23]
+
+def W4Steps : Program boundaryRegistry :=
+  [⟨[.enter 7], W3Scope, .input boundaryOne, .input boundaryTwo⟩,
+   ⟨[.close 7], fun _ => .program, .prior 0, .input boundaryThree⟩]
 
 def W4Cert : Cert Nat :=
-  { outcomes := [W4Outcome]
-    used := [(1, 2)] }
+  ⟨[], [⟨44, [.enter 7], [W3Assertion]⟩,
+        ⟨68, [.close 7, .enter 7], [W3Assertion, W4Pair13, W4Pair23]⟩]⟩
 
-def W4Forged : Cert Nat :=
-  { outcomes := [W4Outcome]
-    used := [] }
+theorem W4 : certify W4Judge W4Authority [] W4Steps = some W4Cert ∧
+    check W4Judge W4Authority [] W4Steps W4Cert = true := by decide +kernel
 
-theorem W4 :
-    certify W4Judge [(1, 2)] W4Steps = some W4Cert ∧
-      check W4Judge W4Steps W4Cert = true ∧
-      run [] W4Steps = none ∧
-      check W4Judge W4Steps W4Forged = false := by
-  have hdecl : declared [(1, 2)] boundaryOne boundaryTwo := by
-    left
-    simp [boundaryOne, boundaryTwo]
-  have hnot : ¬ sitesDisjoint [1, 2] [1, 2] := by
-    intro hs
-    exact (hs 1 (by simp)) (by simp)
-  have hreason : reasonOf [(1, 2)] boundaryOne boundaryTwo = some (.declared (1, 2)) := by
-    simp [reasonOf, boundaryOne, boundaryTwo, declared, hnot]
-  have hbc := t3c_accepts_declared [(1, 2)] boundaryOne boundaryTwo hdecl
-  have hrun : run [(1, 2)] W4Steps =
-      some ([linearized 1 boundaryOne.value 1 boundaryTwo.value], [(1, 2)]) := by
-    change (match boundaryCombine [(1, 2)] boundaryOne boundaryTwo, some ([], []) with
-      | some v, some (vs, used) =>
-          some (v :: vs, dedup (assertionOf (reasonOf [(1, 2)] boundaryOne boundaryTwo) ++ used))
-      | _, _ => none) = _
-    rw [hbc, hreason]
-    simp [assertionOf, dedup]
-  have hrunNone : run [] W4Steps = none := by
-    simp [run, W4Steps, W3_refused]
-  have hcert : certify W4Judge [(1, 2)] W4Steps = some W4Cert := by
-    simp [certify, hrun, W4Cert, W4Outcome, W4Judge]
-  refine ⟨hcert, ?_, hrunNone, ?_⟩
-  · exact T4d_checker_sound W4Judge [(1, 2)] W4Steps W4Cert hcert
-  · simp [check, W4Forged, hrunNone]
+theorem W4_unauthorised : check W4Judge [W4Pair13, W4Pair23] [] W4Steps W4Cert = false := by
+  decide +kernel
+
+theorem W4_missing_evidence : check W4Judge W4Authority [] W4Steps
+    ⟨[], [⟨44, [.enter 7], [W3Assertion]⟩,
+          ⟨68, [.close 7, .enter 7], [W4Pair13, W4Pair23]⟩]⟩ = false := by decide +kernel
+
+theorem W4_reversed :
+    certifyStep W4Judge W3Authority
+      (.sum [.enter 7] W3Scope (.input boundaryTwo) (.input boundaryOne)) =
+        some ⟨44, [.enter 7], [W3Assertion]⟩ := by decide +kernel
+
+theorem W4_history_substitution : check W4Judge W4Authority [.enter 99] W4Steps W4Cert = false := by
+  decide +kernel
+
+theorem W4_scope_reuse :
+    certify W4Judge W4Authority []
+      [⟨[.enter 7, .close 7, .enter 7], W3Scope, .input boundaryOne, .input boundaryTwo⟩] =
+      none := by decide +kernel
+
+theorem W4_distinct_scopes :
+    check W4Judge [W3Assertion, ⟨W3Pair, .closing 8⟩] []
+      [⟨[.enter 7], W3Scope, .input boundaryOne, .input boundaryTwo⟩,
+       ⟨[.close 7, .enter 8], fun _ => .closing 8, .input boundaryTwo, .input boundaryOne⟩]
+      ⟨[], [⟨44, [.enter 7], [W3Assertion]⟩,
+            ⟨44, [.enter 8, .close 7, .enter 7], [⟨W3Pair, .closing 8⟩]⟩]⟩ = true := by
+  decide +kernel
+
+theorem W4_outside_scope :
+    check W4Judge W3Authority []
+      [⟨[.enter 8], W3Scope, .input boundaryOne, .input boundaryTwo⟩]
+      ⟨[], [⟨44, [.enter 8], W3Authority⟩]⟩ = false := by decide +kernel
 
 end Sounio.N26
