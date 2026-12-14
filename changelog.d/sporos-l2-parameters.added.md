@@ -1,0 +1,1 @@
+Bootstrap contributors can now declare up to six i64 parameters on an L2 helper and pass expressions as arguments. Calls evaluate arguments from left to right, preserve all 64 bits of each value, and refuse source with the wrong number of arguments.

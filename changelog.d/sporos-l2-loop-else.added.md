@@ -1,0 +1,1 @@
+Bootstrap contributors can now add a braced else arm to an if command inside an L2 while body. Exactly one arm executes, and break, continue, and return keep their enclosing loop or function targets in either arm.
