@@ -22,6 +22,7 @@ import { parse } from 'parse5';
 import { CHINESE_SEARCH, EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, SPANISH_SEARCH, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
+import { EFFECT_CHECKER_ALGEBRAIC_FAQ } from '../src/lib/effect-system-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
 import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, computerLanguage } from '../src/lib/structured-data.mjs';
 import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
@@ -159,6 +160,24 @@ function visibleProse(html) {
   const parts = [];
   collectVisibleText(parse(html), parts);
   return parts.join(' ').replace(/\s+/g, ' ');
+}
+
+function collectH2Texts(node, found) {
+  if (!node || typeof node !== 'object') return;
+  if (node.nodeName === 'h2') {
+    const parts = [];
+    collectVisibleText(node, parts);
+    found.push(parts.join(' ').replace(/\s+/g, ' ').trim());
+    return;
+  }
+  for (const child of node.childNodes ?? []) collectH2Texts(child, found);
+  if (node.content) collectH2Texts(node.content, found);
+}
+
+function h2Texts(html) {
+  const found = [];
+  collectH2Texts(parse(html), found);
+  return found;
 }
 
 function titleOf(html) {
@@ -770,11 +789,43 @@ for await (const file of walk(dist)) {
     if (article?.headline === expected.title) {
       errors.push(`${route}: TechArticle headline repeats the search title`);
     }
-    if (blocks.some((block) => block['@type'] === 'FAQPage')) {
-      errors.push(`${route}: FAQPage is present`);
+    const checkerFaqBlocks = blocks.filter((block) => block['@type'] === 'FAQPage');
+    if (checkerFaqBlocks.length !== 1) {
+      errors.push(`${route}: expected one FAQPage, found ${checkerFaqBlocks.length}`);
+    } else {
+      const entities = checkerFaqBlocks[0].mainEntity ?? [];
+      const entity = entities[0];
+      if (
+        entities.length !== 1
+        || entity?.name !== EFFECT_CHECKER_ALGEBRAIC_FAQ.question
+        || entity?.acceptedAnswer?.text !== EFFECT_CHECKER_ALGEBRAIC_FAQ.answer
+      ) {
+        errors.push(`${route}: FAQPage does not match the algebraic-effects source strings`);
+      }
     }
-    if (!visibleProse(html).includes('no handler backend')) {
-      errors.push(`${route}: handler-backend sentence is missing`);
+    const algebraicWords = EFFECT_CHECKER_ALGEBRAIC_FAQ.answer.split(/\s+/).filter(Boolean).length;
+    if (algebraicWords < 40 || algebraicWords > 60) {
+      errors.push(`${route}: algebraic-effects answer is ${algebraicWords} words, expected 40-60`);
+    }
+    if (/\b(only|first|unique)\b/i.test(EFFECT_CHECKER_ALGEBRAIC_FAQ.answer)) {
+      errors.push(`${route}: algebraic-effects answer uses only/first/unique`);
+    }
+    const checkerH2s = h2Texts(html);
+    if (!checkerH2s.includes(EFFECT_CHECKER_ALGEBRAIC_FAQ.question)) {
+      errors.push(`${route}: H2 "${EFFECT_CHECKER_ALGEBRAIC_FAQ.question}" is missing`);
+    }
+    if (!visibleProse(html).includes(EFFECT_CHECKER_ALGEBRAIC_FAQ.answer)) {
+      errors.push(`${route}: algebraic-effects answer is not visible`);
+    }
+    if (visibleProse(html).includes('no handler backend')) {
+      errors.push(`${route}: stale "no handler backend" sentence is back`);
+    }
+    for (const rel of [
+      'tests/run-pass/fx4_resume.sio',
+      'tests/compile-fail/fx7_double_resume.sio',
+      'docs/spec/S07_EFFECT_HANDLERS.md',
+    ]) {
+      if (!html.includes(rel)) errors.push(`${route}: missing evidence path ${rel}`);
     }
     if (JSON.stringify(article?.author) !== JSON.stringify(EFFECT_CHECKER_PAGE.author)) {
       errors.push(`${route}: TechArticle author ${JSON.stringify(article?.author)}`);
