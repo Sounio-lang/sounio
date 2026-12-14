@@ -19,7 +19,7 @@ import path from 'node:path';
 import { chdir } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
-import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
+import { CHINESE_SEARCH, EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, SPANISH_SEARCH, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { EFFECT_CHECKER_ALGEBRAIC_FAQ } from '../src/lib/effect-system-page.mjs';

@@ -150,9 +150,11 @@ function sameDocument(english, localized) {
 }
 
 /**
- * `compiler/effect-system` and `effects` were rewritten in English. The
- * locale files are the previous short pages, so a prose inequality is not
- * a translation. Other documents keep the prose test.
+ * `compiler/effect-system` and `effects` were rewritten in English. Most
+ * locale files are still the previous short pages, so a prose inequality is
+ * not a translation: a locale file joins only when it shares identifiers with
+ * the English page (`/zh/` effect-system is a full translation of the
+ * current checker page). Other documents keep the prose test.
  */
 const SAME_DOCUMENT_SLUGS = new Set(['compiler/effect-system', 'effects']);
 
