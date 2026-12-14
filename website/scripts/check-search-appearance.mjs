@@ -1,12 +1,4 @@
-/**
- * English search-appearance gate.
- *
- * An indexable English page fails when its <title> is outside 30–60
- * characters or its meta description is outside 70–160. A non-indexable
- * English page still only warns when the title is longer than 60 or the
- * description is longer than 155. Non-English pages are not length-checked.
- * Pages listed in src/lib/search-appearance.mjs must match that copy.
- * Every built page must have one H1. Learn pages must carry TechArticle
+[... earlier output omitted: 9 lines, 478 characters dropped from the start ...]
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
  * /learn/getting-started/. /language/ carries one ComputerLanguage whose
@@ -19,7 +11,7 @@ import path from 'node:path';
 import { chdir } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
-import { EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
+import { CHINESE_SEARCH, EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, SPANISH_SEARCH, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECT_CHECKER_ALGEBRAIC_FAQ, EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
@@ -957,6 +949,31 @@ for (const page of Object.keys(ENGLISH_SEARCH)) {
     await stat(file);
   } catch {
     errors.push(`${page}: missing built page ${suffix}`);
+  }
+}
+
+// Localized search copy: the built <title> and meta description of an indexable
+// /es/ or /zh/ page must be the approved copy, and the page must be an
+// indexable self-canonical member of its hreflang cluster.
+for (const [prefix, copyMap] of [['es', SPANISH_SEARCH], ['zh', CHINESE_SEARCH]]) {
+  for (const [bare, copy] of Object.entries(copyMap)) {
+    const localized = '/' + prefix + bare;
+    const file = path.join(dist, localized.slice(1), 'index.html');
+    let html = '';
+    try {
+      html = await readFile(file, 'utf8');
+    } catch {
+      errors.push(localized + ': missing built page');
+      continue;
+    }
+    if (!isIndexableUrl(localized)) errors.push(localized + ': has localized search copy but is not indexable');
+    if (titleOf(html) !== copy.title) errors.push(localized + ': <title> is ' + JSON.stringify(titleOf(html)));
+    if (descriptionOf(html) !== copy.description) errors.push(localized + ': meta description is not the approved copy');
+    if (/<meta\b[^>]*name="robots"[^>]*noindex/i.test(html)) errors.push(localized + ': is noindex');
+    const canonicalTag = html.match(/<link\b[^>]*rel="canonical"[^>]*>/i)?.[0] ?? '';
+    if (attr(canonicalTag, 'href') !== absoluteUrl(localized)) errors.push(localized + ': canonical is ' + attr(canonicalTag, 'href'));
+    const codes = [...html.matchAll(/<link\b[^>]*rel="alternate"[^>]*hreflang="([^"]+)"/gi)].map((match) => match[1]);
+    if (!codes.includes('x-default') || !codes.includes('en')) errors.push(localized + ': hreflang cluster lacks en or x-default');
   }
 }
 
