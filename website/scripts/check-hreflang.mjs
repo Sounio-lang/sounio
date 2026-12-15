@@ -28,16 +28,13 @@ function assertExamples() {
   const packages = canonicalPathname('/es/packages/');
   if (packages !== '/es/packages/') errors.push(`expected /es/packages/ to self-canonicalize, got ${packages}`);
   if (isIndexableUrl('/es/packages/')) errors.push('/es/packages/ is not a Spanish translation and must be noindex');
-  const effect = canonicalPathname('/zh/learn/compiler/effect-system/');
-  if (effect !== '/zh/learn/compiler/effect-system/') {
-    errors.push(`expected zh effect-system to self-canonicalize, got ${effect}`);
-  }
-  if (!isIndexableUrl('/zh/learn/compiler/effect-system/')) {
-    errors.push('zh effect-system is a translation of the checker page and must be indexable');
-  }
-  for (const stub of ['/pt/', '/el/', '/ja/', '/es/', '/zh-hk/']) {
-    if (isIndexableUrl(stub + 'learn/compiler/effect-system/')) {
-      errors.push(stub + 'learn/compiler/effect-system/ is still the previous short page and must stay noindex');
+  for (const locale of ['pt', 'el', 'zh', 'ja', 'es', 'zh-hk']) {
+    const effectUrl = `/${locale}/learn/compiler/effect-system/`;
+    if (canonicalPathname(effectUrl) !== effectUrl) {
+      errors.push(`expected ${effectUrl} to self-canonicalize, got ${canonicalPathname(effectUrl)}`);
+    }
+    if (!isIndexableUrl(effectUrl)) {
+      errors.push(`${effectUrl} is a translation of the checker page and must be indexable`);
     }
   }
   const units = canonicalPathname('/zh-hk/learn/language/units-and-uncertainty/');
@@ -49,7 +46,8 @@ function assertExamples() {
   }
   const effectCodes = hreflangLinks('/learn/compiler/effect-system/').map((link) => link.hreflang);
   const effectDefault = hreflangLinks('/learn/compiler/effect-system/').find((link) => link.hreflang === 'x-default');
-  if (effectCodes.join(',') !== 'en,zh-CN,x-default' || effectDefault?.href !== absoluteUrl('/learn/compiler/effect-system/')) {
+  const effectExpected = 'en,pt-BR,el,zh-CN,ja,es,zh-HK,x-default';
+  if (effectCodes.join(',') !== effectExpected || effectDefault?.href !== absoluteUrl('/learn/compiler/effect-system/')) {
     errors.push(`effect-system hreflang codes drifted: ${effectCodes.join(',')}`);
   }
   const effectsDefault = hreflangLinks('/learn/effects/').find((link) => link.hreflang === 'x-default');
