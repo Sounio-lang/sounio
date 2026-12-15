@@ -281,7 +281,78 @@ pub fn sedenion_so4_cross_before_inverse_i64(h: &!SedenionAdaptationState, drive
     sedenion_so4_apply_i64(h, drive, eta, plane0, plane1, angles, 6)
 }
 
+// Symmetric lifting with a common Q20 denominator. Rescaling Q18 by four
+// is exact. Splitting the product keeps signed-55-bit physical inputs safe.
+fn sedenion_d_increment(v: i64, magnitude: i64) -> i64 with Div, Panic {
+    let av = if v < 0 { 0 - v } else { v }
+    let whole = (av / 2097152) * magnitude
+    let tail = (av % 2097152) * magnitude
+    let d = 2 * (whole + (tail + 1048576) / 2097152)
+    if v < 0 { 0 - d } else { d }
+}
+
+// An even source for 2/3 has an earlier witness than D's usual odd source.
+// Never assume the parity of a caller-supplied state.
+fn sedenion_d_two_thirds(v: i64, cap: i64) -> i64 with Div, Panic {
+    let bound = if (v & 1) == 0 && cap > 262143 { 262143 } else { cap }
+    let small = v >= 0 - bound && v <= bound
+    sedenion_d_increment(v, if small { 4 * 174763 } else { 699051 })
+}
+
+// Gains -1/2 and 12/13 are exact rescalings. The other three decisions
+// use the current source of each shear. Undoing in reverse order restores
+// that same source, including when the last shear crosses a threshold.
+fn sedenion_d_planes(a: &!SedenionSO4Scratch, j: usize, k: usize, sign: i64,
+    direction: i64, cap45: i64, cap23: i64) with Mut, Div, Panic {
+    var x = a.a_twice[0]
+    var y = a.a_twice[j]
+    x = x - direction * sedenion_d_increment(y, 524288)
+    let small = x >= 0 - cap45 && x <= cap45
+    y = y + direction * sedenion_d_increment(x, if small { 4 * 209715 } else { 838861 })
+    x = x - direction * sedenion_d_increment(y, 524288)
+    a.a_twice[0] = x
+    a.a_twice[j] = y
+
+    var u = a.a_twice[k]
+    var v = a.a_twice[3]
+    u = u + direction * sign * sedenion_d_two_thirds(v, cap23)
+    v = v - direction * sign * sedenion_d_increment(u, 967916)
+    u = u + direction * sign * sedenion_d_two_thirds(v, cap23)
+    a.a_twice[k] = u
+    a.a_twice[3] = v
+}
+
+// D, live cross-before gain 2/32. The cross increment depends only on
+// plane zero, so it can be reconstructed after undoing both planes.
+fn sedenion_d_update(a: &!SedenionSO4Scratch, odd: bool, drive: i64, eta: i64,
+    inverse: bool, cap45: i64, cap23: i64) with Mut, Div, Panic {
+    let j = (if odd { 2 } else { 1 }) as usize
+    let k = (if odd { 1 } else { 2 }) as usize
+    let sign: i64 = if odd { 0 - 1 } else { 1 }
+    if inverse {
+        sedenion_d_planes(a, j, k, sign, 0 - 1, cap45, cap23)
+    } else {
+        a.a_twice[0] = a.a_twice[0] + 2 * eta
+        a.b_twice[0] = a.b_twice[0] + 2 * drive
+    }
+    let product = (a.a_twice[0] % 256) * (a.a_twice[j] % 256)
+    let delta = sedenion_lift_even(product, 2)
+    if inverse {
+        a.a_twice[k] = a.a_twice[k] - delta
+        a.a_twice[0] = a.a_twice[0] - 2 * eta
+        a.b_twice[0] = a.b_twice[0] - 2 * drive
+    } else {
+        a.a_twice[k] = a.a_twice[k] + delta
+        sedenion_d_planes(a, j, k, sign, 1, cap45, cap23)
+    }
+}
+
 fn sedenion_so4_apply_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, plane0: i64, plane1: i64, angles: i64, mode: i64) -> bool with Mut, Div, Panic {
+    sedenion_so4_apply_bounded(h, drive, eta, plane0, plane1, angles, mode, 0, 0)
+}
+
+fn sedenion_so4_apply_bounded(h: &!SedenionAdaptationState, drive: i64, eta: i64,
+    plane0: i64, plane1: i64, angles: i64, mode: i64, cap45: i64, cap23: i64) -> bool with Mut, Div, Panic {
     if sedenion_so4_plan_status(plane0, plane1, angles) != 0 - 1 { return false }
     let limit: i64 = 1 << 55
     if drive < 0 - limit || drive > limit || eta < 0 - limit || eta > limit { return false }
@@ -302,7 +373,11 @@ fn sedenion_so4_apply_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, pl
         a.b_twice[k as usize] = x - sy
         k = k + 1
     }
-    if mode == 2 || mode == 4 || mode == 6 {
+    if mode == 7 || mode == 8 {
+        // Also enforce the exact maxima for indirect calls and older checkers.
+        if cap45 < 0 || cap45 > 262148 || cap23 < 0 || cap23 > 262146 { return false }
+        sedenion_d_update(&!a, plane0 == 2, drive, eta, mode == 8, cap45, cap23)
+    } else if mode == 2 || mode == 4 || mode == 6 {
         sedenion_lift_plane(&!a, plane1, angles / 3, true)
         if mode == 4 { sedenion_so4_cross_shear(&!a, plane0, plane1, true) }
         sedenion_lift_plane(&!a, plane0, angles % 3, true)
@@ -347,6 +422,26 @@ fn sedenion_so4_apply_i64(h: &!SedenionAdaptationState, drive: i64, eta: i64, pl
         k = k + 1
     }
     true
+}
+
+// Fixed D schedule. Direct calls certify both cutoffs with E355.
+// Use (262148, 262146) for maximal Q18 coverage or (0, 0) for Q20.
+pub fn sedenion_d_mixed_step_i64(h: &!SedenionAdaptationState, step: i64, drive: i64,
+    eta: i64, cap45: i64, cap23: i64) -> bool with Mut, Div, Panic {
+    if (step & 1) == 0 {
+        sedenion_so4_apply_bounded(h, drive, eta, 1, 19, 7, 7, cap45, cap23)
+    } else {
+        sedenion_so4_apply_bounded(h, drive, eta, 2, 11, 7, 7, cap45, cap23)
+    }
+}
+
+pub fn sedenion_d_mixed_inverse_i64(h: &!SedenionAdaptationState, step: i64, drive: i64,
+    eta: i64, cap45: i64, cap23: i64) -> bool with Mut, Div, Panic {
+    if (step & 1) == 0 {
+        sedenion_so4_apply_bounded(h, drive, eta, 1, 19, 7, 8, cap45, cap23)
+    } else {
+        sedenion_so4_apply_bounded(h, drive, eta, 2, 11, 7, 8, cap45, cap23)
+    }
 }
 
 struct SedenionSO4Csd {
