@@ -1028,6 +1028,15 @@ for await (const file of walk(dist)) {
   if (bare === '/') {
     const app = software[0];
     if (app && app.description !== expected.description) errors.push(`${route}: SoftwareApplication description drifted from the meta description`);
+    // Acceptance: the built English home title carries the query phrase and
+    // stays inside the snippet width. og:title and twitter:title follow it.
+    if (!title.includes('Sounio') || !title.includes('programming language') || title.length > 60) {
+      errors.push(`${route}: home <title> must contain "Sounio" and "programming language" and be 60 characters or fewer (${title.length}): ${JSON.stringify(title)}`);
+    }
+    const ogTitle = decode(attr(html.match(/<meta\b[^>]*property="og:title"[^>]*>/i)?.[0] ?? '', 'content'));
+    const twitterTitle = decode(attr(html.match(/<meta\b[^>]*name="twitter:title"[^>]*>/i)?.[0] ?? '', 'content'));
+    if (ogTitle !== title) errors.push(`${route}: og:title is not the home title`);
+    if (twitterTitle !== title) errors.push(`${route}: twitter:title is not the home title`);
   }
 }
 

@@ -13,9 +13,12 @@ import { UNCERTAINTY_EN } from './uncertainty-page.mjs';
  */
 export const ENGLISH_SEARCH = {
   '/': {
-    title: 'Sounio, a programming language: units, uncertainty',
+    // Query phrase first, with nothing between the two words. "Epistemic
+    // state" is the type-system distinction; uncertainty is named in the
+    // description, where units of measure fit as well.
+    title: 'Sounio programming language: units and epistemic state',
     description:
-      'Metres added to seconds is refused before the program runs, and a Knowledge value carries a standard uncertainty. Sounio 3.0 (pre-release).',
+      'The Sounio programming language checks units of measure, uncertainty and epistemic state in the type system. Sounio 3.0 (pre-release).',
   },
   '/learn/': {
     title: 'Sounio guides: effect system, units, and uncertainty',
