@@ -1,11 +1,41 @@
 //! Command-line adapter for the streaming theorem checker.
+use theorem::lrat_streaming::{lrat_stream_check_files, lrat_stream_hint_count}
 
-use theorem::lrat_streaming::{lrat_stream_check_files}
+var CLOCK_BUF: [u8; 16] = [0; 16]
 
-fn main() -> i32 with IO, Alloc, Mut {
-    if arg_count() < 2 {
+fn clock_word(off: i64) -> i64 with Panic {
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        let byte_value = (CLOCK_BUF[(off + i) as usize] as i64) & 255
+        acc = acc | (byte_value << (i * 8))
+        i = i + 1
+    }
+    return acc
+}
+
+fn monotonic_ns() -> i64 with IO, Mut, Panic {
+    // Linux x86-64 clock_gettime(CLOCK_MONOTONIC, &ts)
+    let rc = syscall6(228, 1, &!CLOCK_BUF, 0, 0, 0, 0)
+    if rc != 0 { return -1 }
+    return clock_word(0) * 1000000000 + clock_word(8)
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic {
+    if arg_count() != 2 {
         println("usage: lrat_streaming_cli <cnf> <lrat>")
         return 2
     }
-    return lrat_stream_check_files(get_arg(0), get_arg(1)) as i32
+    let cnf = get_arg(0)
+    let proof = get_arg(1)
+    let start = monotonic_ns()
+    let result = lrat_stream_check_files(cnf, proof)
+    let stop = monotonic_ns()
+    if start < 0 || stop <= start { return 3 }
+    print("METRIC hints=")
+    print_int(lrat_stream_hint_count())
+    print(" check_ns=")
+    print_int(stop - start)
+    println("")
+    return result as i32
 }

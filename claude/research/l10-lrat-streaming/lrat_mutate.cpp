@@ -1,6 +1,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,12 +79,14 @@ bool write_mutation(const std::string &input_path, const std::string &output_pat
   }
   if (lines.empty()) return false;
 
-  const std::uint64_t kind = seed % 6;
-  if (kind == 4) {
+  const auto kind = seed % 6;
+  std::mt19937_64 rng(seed);
+  if (kind >= 4) {
+    if (source.size() < 2) return false;
     std::ofstream output(output_path, std::ios::binary);
-    if (!output) return false;
-    const std::size_t keep = source.size() / 2;
-    output.write(source.data(), static_cast<std::streamsize>(keep));
+    if (kind == 4) output.write(source.data(), 1 + rng() % (source.size() - 1));
+    else output << source << "junk-" << seed << "\n";
+    output.close();
     return static_cast<bool>(output);
   }
 
@@ -96,11 +99,14 @@ bool write_mutation(const std::string &input_path, const std::string &output_pat
     std::size_t hint_begin = 0;
     std::size_t hint_end = 0;
     if (add_line(fields, id_index, clause_begin, clause_end, hint_begin, hint_end)) {
+      if (kind == 2 && clause_end == clause_begin) continue;
+      if (kind != 2 && hint_end == hint_begin) continue;
+      if (kind == 1 && (hint_end - hint_begin < 2 || fields[hint_begin] == fields[hint_begin + 1])) continue;
       candidates.push_back(index);
     }
   }
   if (candidates.empty()) return false;
-  const std::size_t selected = candidates[static_cast<std::size_t>(seed % candidates.size())];
+  const std::size_t selected = candidates[static_cast<std::size_t>(rng() % candidates.size())];
   auto fields = split(lines[selected]);
   std::size_t id_index = 0;
   std::size_t clause_begin = 0;
@@ -109,40 +115,27 @@ bool write_mutation(const std::string &input_path, const std::string &output_pat
   std::size_t hint_end = 0;
   if (!add_line(fields, id_index, clause_begin, clause_end, hint_begin, hint_end)) return false;
 
-  if (kind == 0 || kind == 1) {
-    const std::size_t count = hint_end - hint_begin;
-    if (kind == 0) {
-      if (count != 0) fields.erase(fields.begin() + static_cast<std::ptrdiff_t>(hint_end - 1));
-    } else if (count >= 2) {
-      std::swap(fields[hint_begin], fields[hint_begin + 1]);
-    } else {
-      fields.push_back("junk");
-    }
-  } else if (kind == 2) {
-    std::size_t target = clause_begin;
-    if (target == clause_end) target = hint_begin;
-    if (target < hint_end) {
-      std::int64_t value = 0;
-      if (parse_integer(fields[target], value) && value != 0) {
-        fields[target] = std::to_string(-value);
-      }
-    }
-  } else if (kind == 3) {
-    if (hint_begin < hint_end) {
-      std::int64_t value = 0;
-      if (parse_integer(fields[hint_begin], value)) fields[hint_begin] = std::to_string(value + 1);
-    } else {
-      fields.push_back("junk");
-    }
+  if (kind == 0) {
+    fields.erase(fields.begin() + hint_begin + rng() % (hint_end - hint_begin));
+  } else if (kind == 1) {
+    auto i = hint_begin + rng() % (hint_end - hint_begin);
+    auto j = hint_begin + rng() % (hint_end - hint_begin);
+    while (fields[i] == fields[j]) j = (j + 1 == hint_end) ? hint_begin : j + 1;
+    std::swap(fields[i], fields[j]);
   } else {
-    lines[selected] = join(fields);
+    // Flip a candidate literal, or perturb an addition / referenced clause ID.
+    const auto target = kind == 2 ? clause_begin + rng() % (clause_end - clause_begin)
+        : (rng() % 2 ? id_index : hint_begin + rng() % (hint_end - hint_begin));
+    std::int64_t value = 0;
+    if (!parse_integer(fields[target], value) || value == INT64_MIN || value == INT64_MAX) return false;
+    fields[target] = std::to_string(kind == 2 ? -value : value + 1);
   }
-  if (kind != 4) lines[selected] = join(fields);
+  lines[selected] = join(fields);
 
   std::ofstream output(output_path, std::ios::binary);
   if (!output) return false;
   for (const auto &line : lines) output << line << '\n';
-  if (kind == 5) output << "junk\n";
+  output.close();
   return static_cast<bool>(output);
 }
 

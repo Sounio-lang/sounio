@@ -1,6 +1,7 @@
 #include "lrat_twin.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -319,6 +320,7 @@ Verdict check_files(const std::string &cnf_path, const std::string &proof_path) 
 #ifndef LRAT_TWIN_NO_MAIN
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
+  const auto start = std::chrono::steady_clock::now();
   const auto verdict = l10::lrat::check_files(argv[1], argv[2]);
   if (verdict.code == l10::lrat::VerdictCode::Verified) {
     std::cout << "VERIFIED\n";
@@ -327,7 +329,10 @@ int main(int argc, char **argv) {
   } else {
     std::cout << "MALFORMED step=" << verdict.step << " reason=" << verdict.reason << "\n";
   }
+  std::cout.flush();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
   std::cout << "METRIC hints=" << verdict.hint_count
+            << " check_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
             << " peak_live=" << verdict.peak_live_clauses
             << " proof_bytes=" << verdict.proof_bytes << "\n";
   return static_cast<int>(verdict.code);
