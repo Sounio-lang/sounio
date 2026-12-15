@@ -6,6 +6,12 @@ mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
 gates=(current robust)
 extra=()
+scenes=(clean spike step plateau)
+if [[ ${3:-} == --dual ]]; then
+  gates=(provisional dual)
+  scenes=(ababc ababc16 ababc64)
+  extra=(--dual)
+fi
 if [[ ${3:-} == --provisional ]]; then
   gates=(robust provisional)
   extra=(--provisional)
@@ -41,17 +47,20 @@ case $1 in
     "$MADAROS" --native-v2-compile "$src" "$dir/events"
     chmod +x "$dir/events"
     for gate in "${gates[@]}"; do
-      for scene in clean spike step plateau; do
+      for scene in "${scenes[@]}"; do
         opts=(--emit-pireus-d-persistent --generalize --direct2d --adaptive --dispersion "--gate-$scene")
         if [[ $gate != current ]]; then opts+=(--robust-gate); fi
         if [[ $gate == provisional ]]; then opts+=(--provisional); fi
+        if [[ $gate == dual ]]; then opts+=(--provisional --dual-gate); fi
         "$MADAROS" "${opts[@]}" >"$dir/$gate-$scene-normal.ptx"
         "$MADAROS" "${opts[@]}" --stress >"$dir/$gate-$scene-stress.ptx"
       done
     done
     ;;
   oracle|scores)
-    gcc -O3 -fopenmp "$here/gate_$1.c" -lm -o "$dir/$1"
+    src=gate_$1.c
+    if [[ $1 == scores && ${3:-} == --dual ]]; then src=dual_scores.c; fi
+    gcc -O3 -fopenmp "$here/$src" -lm -o "$dir/$1"
     cd "$dir"
     "./$1" "${extra[@]}"
     ;;
@@ -60,6 +69,24 @@ case $1 in
     trap 'rm -rf "$scratch"' EXIT
     cd "$scratch"
     if [[ $1 == controls ]]; then
+      if [[ ${3:-} == --dual ]]; then
+        # Force one-bit faults on rejected state and on the first swap.
+        for word in 6 7 15 16; do
+          window=95
+          case $word in
+            6|7) window=113; reg=a$((word-6)); marker='mov.s64 %a1, %mix;'; pred= ;;
+            15) reg=count; marker='audit_tiers:'; pred=@%reject ;;
+            16) reg=evidence; marker='audit_tiers:'; pred=@%reject ;;
+          esac
+          sed "/$marker/a\\    $pred xor.b64 %$reg, %$reg, 1;" "$dir/dual-ababc-normal.ptx" >grid-pure-normal.ptx
+          rc=0
+          "$dir/events" --gate-sweep <"$dir/dual-ababc.bin" >check.log || rc=$?
+          test "$rc" = 9
+          grep -Fx "CPU_DIFF window lane word $window 0 $word" check.log
+        done
+        echo CONTROLS_PASS
+        exit 0
+      fi
       for word in 6 8 10 18; do
         p=grid-pure-normal.ptx
         cp "$dir/${gates[1]}-spike-normal.ptx" "$p"
@@ -91,8 +118,11 @@ case $1 in
       echo CONTROLS_PASS
       exit 0
     fi
-    scenes=(clean spike step plateau)
-    if [[ $1 == reverse ]]; then gates=("${gates[1]}" "${gates[0]}"); scenes=(plateau step spike clean); fi
+    if [[ $1 == reverse ]]; then
+      gates=("${gates[1]}" "${gates[0]}")
+      if [[ ${3:-} == --dual ]]; then scenes=(ababc64 ababc16 ababc)
+      else scenes=(plateau step spike clean); fi
+    fi
     for scene in "${scenes[@]}"; do
       for gate in "${gates[@]}"; do
         m=$gate-$scene

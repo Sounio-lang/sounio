@@ -444,7 +444,7 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool, sweep: bool, dispersion: bool, phases: bool, scenario: i64, robust: bool, provisional: bool) with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool, sweep: bool, dispersion: bool, phases: bool, scenario: i64, robust: bool, provisional: bool, dual: bool) with IO, Mut, Panic, Div, Alloc {
     let planes = fixed || adaptive || direct
     let tiers = scalar || planes || bare
     assert(!dispersion || (sweep && adaptive))
@@ -452,6 +452,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     assert(scenario == 0 || (direct && dispersion && !phases))
     assert(!robust || scenario > 0)
     assert(!provisional || robust)
+    assert(!dual || (provisional && scenario >= 5))
     assert(!sweep || planes || bare)
     if planes || bare {
         assert(!(planes && bare))
@@ -562,7 +563,10 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    ready_d:")
     // Cached audit readouts never drive the next window.
     if direct {
-        if provisional { println("    add.s64 %session, %a0, %a1;") }
+        if dual {
+            println("    setp.gt.s64 %p, %count, 0;")
+            println("    selp.s64 %session, %a1, %a0, %p;")
+        } else if provisional { println("    add.s64 %session, %a0, %a1;") }
         else { println("    mov.s64 %session, %a0;") }
         println("    mov.s64 %weight, %a3;")
     } else if planes {
@@ -698,7 +702,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    finish_d:")
     println("    setp.ne.u32 %reject, %status, 0;")
     if planes {
-        gpu_boxkite_finish(direct, provisional)
+        gpu_boxkite_finish(direct, provisional, dual)
     } else {
         println("    st.global.s64 [%in+0], %a0;")
         println("    @%reject mov.b64 %a0, %saved0;")
@@ -723,7 +727,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
         }
         println("    st.global.s64 [%in+80], %b0;")
         println("    st.global.s64 [%in+40], %weight;")
-        if tiers { gpu_d_consolidate(false, false, false) }
+        if tiers { gpu_d_consolidate(false, false, false, false) }
     }
     println("    @%reject mov.b64 %weight, %saved5;")
     println("    st.global.s64 [%out+40], %weight;")
@@ -771,8 +775,58 @@ fn gpu_d_regimes() with IO {
 // Accumulate four accepted window sums with same-sign mean shift >=32.
 // Rejections bypass every session and pending-evidence store. At commit,
 // transfer the rounded mean to the session and clear the fast correction.
-fn gpu_d_consolidate(planes: bool, direct: bool, provisional: bool) with IO {
+fn gpu_d_consolidate(planes: bool, direct: bool, provisional: bool, dual: bool) with IO {
     println("    @%reject bra audit_tiers;")
+    if dual {
+        // Difference of frozen level losses SSE0 - SSE1 from the common sum.
+        // Count 1 means a new proposal, 2..32 record held-out wins.
+        println("    .reg .b64 %d0, %d1, %next_level;")
+        println("    mul.lo.s64 %d0, %a0, %len;")
+        println("    sub.s64 %d0, %observed, %d0;")
+        println("    mul.lo.s64 %d1, %a1, %len;")
+        println("    sub.s64 %d1, %observed, %d1;")
+        println("    add.s64 %mix, %d0, %d1;")
+        println("    sub.s64 %abs, %a1, %a0;")
+        println("    mul.lo.s64 %evidence, %mix, %abs;")
+        println("    abs.s64 %d0, %d0;")
+        println("    abs.s64 %d1, %d1;")
+        println("    min.s64 %abs, %d0, %d1;")
+        println("    shl.b64 %mix, %len, 5;")
+        println("    setp.lt.s64 %p, %abs, %mix;")
+        println("    @%p bra choose_known;")
+        println("    abs.s64 %abs, %observed;")
+        println("    shr.u64 %mix, %len, 1;")
+        println("    add.s64 %abs, %abs, %mix;")
+        println("    div.u64 %a1, %abs, %len;")
+        println("    setp.lt.s64 %p, %observed, 0;")
+        println("    @%p neg.s64 %a1, %a1;")
+        println("    mov.s64 %count, 1;")
+        println("    bra choose_done;")
+        println("    choose_known:")
+        println("    setp.gt.s64 %p, %evidence, 0;")
+        println("    @!%p mov.s64 %count, 0;")
+        println("    @!%p bra choose_done;")
+        println("    max.s64 %count, %count, 1;")
+        println("    add.s64 %count, %count, 1;")
+        println("    setp.lt.s64 %p, %count, 33;")
+        println("    @%p bra choose_done;")
+        println("    mov.s64 %mix, %a0;")
+        println("    mov.s64 %a0, %a1;")
+        println("    mov.s64 %a1, %mix;")
+        println("    mov.s64 %count, 0;")
+        println("    choose_done:")
+        println("    setp.gt.s64 %p, %count, 0;")
+        println("    selp.s64 %next_level, %a1, %a0, %p;")
+        println("    setp.ne.s64 %p, %session, %next_level;")
+        println("    @%p mov.s64 %a2, 0;")
+        println("    @%p mov.s64 %a3, 0;")
+        println("    @%p mov.s64 %weight, 0;")
+        println("    mov.s64 %session, %next_level;")
+        println("    st.global.s64 [%out+0], %a0;")
+        println("    st.global.s64 [%out+8], %a1;")
+        println("    st.global.s64 [%out+56], %session;")
+        println("    bra store_streak;")
+    }
     if provisional {
         // Session is immutable. Retire the overlay only on accepted evidence.
         println("    setp.eq.s64 %p, %a1, 0;")
@@ -855,7 +909,7 @@ fn gpu_boxkite_fast_read() with IO {
     println("    sub.s64 %weight, %weight, %a2;")
 }
 
-fn gpu_boxkite_finish(direct: bool, provisional: bool) with IO {
+fn gpu_boxkite_finish(direct: bool, provisional: bool, dual: bool) with IO {
     println("    st.global.s64 [%in+0], %a0;")
     println("    st.global.s64 [%in+8], %a1;")
     println("    st.global.s64 [%in+16], %a2;")
@@ -867,7 +921,7 @@ fn gpu_boxkite_finish(direct: bool, provisional: bool) with IO {
     println("    setp.eq.u32 %p, %window, 0;")
     println("    @%p st.global.s64 [%out+0], %a0;")
     println("    @%p st.global.s64 [%out+8], %a1;")
-    gpu_d_consolidate(true, direct, provisional)
+    gpu_d_consolidate(true, direct, provisional, dual)
     println("    st.global.s64 [%out+16], %a2;")
     println("    st.global.s64 [%out+24], %a3;")
     println("    st.global.s64 [%in+48], %a0;")
@@ -952,7 +1006,26 @@ fn gpu_gate_stimulus(scenario: i64, stress: bool, robust: bool) with IO {
     println("    setp.eq.u32 %burst, %age, 0;")
     if scenario == 1 { println("    mov.s64 %pulse, 0;") }
     if scenario == 2 { println("    setp.lt.u32 %burst, %age, %span;") }
-    if scenario >= 3 {
+    if scenario >= 5 {
+        println("    setp.ge.u32 %p, %window, 80;")
+        println("    setp.lt.and.u32 %p, %window, 144, %p;")
+        println("    setp.ge.or.u32 %p, %window, 224, %p;")
+        println("    @%p mov.s64 %bias, %pulse;")
+        println("    setp.ge.u32 %p, %window, 288;")
+        println("    @%p add.s64 %bias, %bias, %pulse;")
+        println("    setp.eq.u32 %burst, %window, 95;")
+        println("    setp.eq.or.u32 %burst, %window, 245, %burst;")
+        if scenario > 5 {
+            if scenario == 6 { println("    mov.u32 %span, 16;") }
+            else { println("    mov.u32 %span, 64;") }
+            println("    sub.u32 %age, %window, 8;")
+            println("    setp.lt.u32 %p, %age, %span;")
+            println("    sub.u32 %age, %window, 152;")
+            println("    setp.lt.or.u32 %p, %age, %span, %p;")
+            println("    @%p mov.s64 %bias, %pulse;")
+        }
+        println("    mov.s64 %pulse, 4096;")
+    } else if scenario >= 3 {
         println("    setp.gt.u32 %p, %window, 64;")
         if scenario == 4 { println("    setp.le.and.u32 %p, %age, %span, %p;") }
         println("    @%p mov.s64 %bias, %pulse;")

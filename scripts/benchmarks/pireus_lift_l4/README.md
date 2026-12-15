@@ -552,3 +552,49 @@ and exactly equal to it, respectively. Output includes the fast correction.
 Missing crossings use -1. RMSE intervals are the first complete window,
 windows 1–4 and windows 5–16. The raw SSE columns use the same scoring
 intervals for other scenarios, but only plateaus have a return event.
+
+### Paired session and challenger
+
+Use the rebuilt Madaros as above. Run the device stages on the L4.
+
+```bash
+set -e
+b=scripts/benchmarks/pireus_lift_l4
+d=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$b/gate_sweep.sh" build "$d" --dual
+"$b/gate_sweep.sh" oracle "$d" --dual
+for task in run reverse controls; do
+  "$b/gate_sweep.sh" "$task" "$d" --dual >"$d/$task.log"
+done
+"$b/gate_sweep.sh" scores "$d" --dual >"$d/stats.csv"
+awk -f "$b/dual_summary.awk" "$d/stats.csv"
+awk -v dual=1 -f "$b/generalize_timing.awk" "$d/run.log" "$d/reverse.log"
+```
+
+Both frozen levels H0 (session) and H1 (alternative) predict the same
+window before selection. The CPU accumulates both squared losses. PTX
+computes SSE0 minus SSE1 as (H1 − H0) × (2 sum(y − core) − n(H0 + H1)).
+The active level also has the usual online fast correction for delivered
+predictions. Its squared error is reported separately in word 17.
+
+For accepted windows with mean at least 32 units from both levels,
+replace H1 with the rounded mean and activate it for the next window.
+Otherwise choose the lower loss, ties to H0. Switching levels clears fast
+state. Promote after 32 consecutive accepted H1 wins by swapping the
+two levels. A rejected window preserves both levels, the fast state,
+scale, loss difference (word 16) and count (word 15, zero for H0 and
+one plus wins for H1). A new proposal starts at zero wins. The swap
+retains the previous session until the next replacement. This is a
+two-slot experiment with no immutable session guarantee across promotions.
+The original four-layer policy remains available with --provisional.
+
+Window indices are zero-based. For amplitude h in 64,128,256,512,1024
+the levels are 0,h,0,h,2h starting at 0,80,144,224,288. Optional false
+B plateaus start at 8 and 152 for 16 or 64 full windows. Last-sample
++4096 outliers at 95 and 245 test rollback. All scenarios share the same
+1012 streams, noise scales and batch shapes. The scorer writes decisions.csv
+in the run directory. Stats columns for A and B are SSE for the first,
+first four and second through fourth windows after each return. The
+summary pools by sample count. Near means the selected level at the end
+of the first return window is within 16 units. Timing uses the same
+84 synchronized groups per cell as the provisional experiment.

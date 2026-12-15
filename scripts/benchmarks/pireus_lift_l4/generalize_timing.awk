@@ -9,7 +9,7 @@ $1=="MODEL" { order=$2; model=$3 }
     if ($2>=2) times[k,++n[k]]=$4
 }
 END {
-    models=gates?8:phases?7:6
+    models=dual?6:gates?8:phases?7:6
     if (bad || passes!=2*models || length(seen)!=368*models || length(n)!=4*models) exit 1
     print "model,lanes,method,median_host_ns,gsteps_s"
     for (k in n) {
