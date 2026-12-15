@@ -153,3 +153,42 @@ factor. Both products have 32-bit operands and 64-bit results. The probe
 compares 392 mixed increments with arbitrary-precision integer Q20 before
 testing trajectories. It includes both parities and both signs near the
 cutoffs, the high-word transition and the state bounds.
+
+### Complete native D benchmark on L4
+
+For the fixed D schedule use the following from the repository root.
+The build needs a current x86-64 Linux Madaros, GCC and OpenMP. The GPU
+run needs the NVIDIA driver. Neither command needs Python.
+
+```bash
+bench=scripts/benchmarks/pireus_lift_l4
+work=$(mktemp -d)
+MADAROS=/absolute/path/to/madaros "$bench/native_d.sh" build "$work"
+"$bench/native_d.sh" run "$work"
+```
+
+For a separate L4 worker, transfer the working directory and use the
+same benchmark scripts there. The independent C oracle runs only at
+build time. The ELF compiled from benchmarks/gpu/pireus_d_native_l4.sio
+reads its 122880-byte little-endian i64 reference on stdin. All device
+launches, copies, checks and timings are performed in Sounio.
+
+Madaros `--emit-pireus-d-kernel` emits a complete sm_89 PTX module with
+`lift_fwd` and `lift_rev`. The default is optimized Q20. Add
+`--guarded-q18` for the E355-bounded increments and `--stress` for the
+threshold-crossing initial state. The emitter owns the centered SplitMix64
+drive, chiral schedule, cross-before shear, state checks and reversal.
+This is an explicit specialization of D at gain 2/32. The previous
+block emitter and Python harness remain available for historical comparisons.
+The SHA-256 manifest pins the four PTX files from job 39240 and the packed
+oracle. The optional trace pointer in the historical ABI is reserved for
+one chain only. This benchmark always passes zero.
+
+Both methods check 256 streams at five horizons per panel and verify the
+six-word records again after every timed launch and inverse. Mode 0 is Q20
+and mode 1 is guarded Q18. NS rows give chains, mode, forward and reverse
+CUDA event nanoseconds, then synchronized host nanoseconds in the same
+order. Host intervals include event instrumentation. Both exclude output
+download and validation. The summary uses 21 measurements per method
+after two warmups, alternating the launch order. Round-trip throughput
+uses two million updates divided by the median of paired durations.

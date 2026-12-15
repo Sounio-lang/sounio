@@ -53,3 +53,13 @@ void run(I *out,I *stats,I stress0,I stress3) {
         }
     }
 }
+
+#ifdef PIREUS_STANDALONE
+#include <stdio.h>
+// Native host layout [panel][stream][checkpoint][a0,a1,a2,a3,b0,status].
+int main(void) {
+    static I out[2][256][5][6], stats[512][4];
+    run(&out[0][0][0][0], &stats[0][0], 262149, 262147);
+    return fwrite(out, sizeof(out), 1, stdout) != 1;
+}
+#endif

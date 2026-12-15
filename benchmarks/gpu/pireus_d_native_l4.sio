@@ -1,0 +1,130 @@
+// Linux x86-64. Read the independent Q20 oracle from stdin.
+// CUDA event timing, with a synchronized host clock as a second measurement.
+use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_d2h,
+    ce_arg, ce_launch_raw, ce_event_create, ce_event_record, ce_event_elapsed_ms}
+use hetero::probe_cuda::{pb_cstr}
+
+fn d_params(dst: i64, src: i64, steps: i64, n: i64) -> *mut u8 with Alloc, Mut {
+    let p = heap_alloc(40)
+    write_i64(p as *mut i64, 0, ce_arg(dst) as i64)
+    write_i64(p as *mut i64, 1, ce_arg(src) as i64)
+    write_i64(p as *mut i64, 2, ce_arg(0) as i64)
+    write_i64(p as *mut i64, 3, ce_arg(steps) as i64)
+    write_i64(p as *mut i64, 4, ce_arg(n) as i64)
+    p
+}
+
+fn d_time(g: &CudaExec, kernel: i64, grid: i64, params: *mut u8, a: i64, b: i64) -> i64 with Mut, Alloc, Panic, Div {
+    if ce_event_record(g, a) != 0 { return 0 }
+    if ce_launch_raw(g, kernel, grid, 32, params) != 0 { return 0 }
+    if ce_event_record(g, b) != 0 { return 0 }
+    (ce_event_elapsed_ms(g, a, b) * 1000000.0) as i64
+}
+fn d_clock(ts: i64) -> i64 with IO, Mut {
+    if syscall6(228, 1, ts, 0, 0, 0, 0) != 0 { return 0 - 1 }
+    read_i64(ts, 0) * 1000000000 + read_i64(ts, 1)
+}
+
+fn d_compare(g: &CudaExec, dev: i64, host: i64, expected: i64, n: i64, checkpoint: i64, stress: bool) -> bool with Alloc, Mut, Panic, Div {
+    if ce_d2h(g, host as *mut u8, dev, n * 48) != 0 { return false }
+    var origin: [i64; 6] = [0; 6]
+    origin[0] = if stress { 262149 } else { 0 - 9 }
+    origin[1] = 2
+    origin[2] = 0 - 6
+    origin[3] = if stress { 262147 } else { 5 }
+    origin[4] = 5
+    var i: i64 = 0
+    while i < n {
+        var j: i64 = 0
+        while j < 6 {
+            var want = origin[j as usize]
+            if checkpoint >= 0 {
+                want = read_i64(expected, ((i % 256) * 5 + checkpoint) * 6 + j)
+            }
+            if read_i64(host, i * 6 + j) != want { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn d_panel(g: &CudaExec, stress: bool, expected: i64, fwd: i64, rev: i64, host: i64, ts: i64) -> bool with IO, Mut, Div, Panic, Alloc {
+    let fixed = read_file(if stress { "pure-stress.ptx" } else { "pure-normal.ptx" })
+    let mixed = read_file(if stress { "native-stress.ptx" } else { "native-normal.ptx" })
+    if str_len(fixed) < 1000 || str_len(mixed) < 1000 { return false }
+    let m0 = ce_module(g, pb_cstr(fixed))
+    let m1 = ce_module(g, pb_cstr(mixed))
+    if m0 == 0 || m1 == 0 { println("MODULE_FAIL"); return false }
+    let f0 = ce_function(g, m0, "lift_fwd")
+    let f1 = ce_function(g, m1, "lift_fwd")
+    let r0 = ce_function(g, m0, "lift_rev")
+    let r1 = ce_function(g, m1, "lift_rev")
+    let a = ce_event_create(g)
+    let b = ce_event_create(g)
+    if a == 0 || b == 0 || f0 == 0 || f1 == 0 || r0 == 0 || r1 == 0 { return false }
+    var horizons: [i64; 7] = [1, 250, 4000, 1000000, 10000000, 4000, 250]
+    var h: i64 = 0
+    while h < 7 {
+        let n = if h == 5 { 250 } else if h == 6 { 4000 } else { 256 }
+        let steps = horizons[h as usize]
+        let idx = if h == 5 { 2 } else if h == 6 { 1 } else { h }
+        let grid = (n + 31) / 32
+        let reps = if h < 5 { 1 } else { 23 }
+        let pf = d_params(fwd, 0, steps, n)
+        let pr = d_params(rev, fwd, steps, n)
+        var rep: i64 = 0
+        while rep < reps {
+            var order: i64 = 0
+            while order < 2 {
+                let mode = (rep + order) & 1
+                let ff = if mode == 0 { f0 } else { f1 }
+                let rr_fn = if mode == 0 { r0 } else { r1 }
+                let start = d_clock(ts)
+                let rf = d_time(g, ff, grid, pf, a, b)
+                let middle = d_clock(ts)
+                if rf <= 0 { println("FWD_FAIL"); return false }
+                let back = d_clock(ts)
+                let rr = d_time(g, rr_fn, grid, pr, a, b)
+                let stop = d_clock(ts)
+                if rr <= 0 || start < 0 || middle <= start || back < 0 || stop <= back { return false }
+                if !d_compare(g, fwd, host, expected, n, idx, stress) { println("CPU_DIFF"); return false }
+                if !d_compare(g, rev, host, expected, n, 0 - 1, stress) { println("REV_DIFF"); return false }
+                if rep >= 2 {
+                    print("NS "); print_int(n); print(" "); print_int(mode)
+                    print(" "); print_int(rf); print(" "); print_int(rr)
+                    print(" "); print_int(middle - start); print(" "); print_int(stop - back); println("")
+                }
+                order = order + 1
+            }
+            rep = rep + 1
+        }
+        print("PASS "); print_int(n); print(" "); print_int(steps); println("")
+        h = h + 1
+    }
+    true
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let expected = heap_alloc(122880) as i64
+    let host = heap_alloc(192000) as i64
+    let ts = heap_alloc(16) as i64
+    if expected == 0 || host == 0 || ts == 0 { return 1 }
+    var done: i64 = 0
+    while done < 122880 {
+        let got = syscall6(0, 0, expected + done, 122880 - done, 0, 0, 0)
+        if got <= 0 { println("ORACLE_SHORT"); return 2 }
+        done = done + got
+    }
+    let gpu = ce_open()
+    if !gpu.ok { println("NO_GPU"); return 3 }
+    let fwd = ce_alloc(&gpu, 192000)
+    let rev = ce_alloc(&gpu, 192000)
+    if fwd == 0 || rev == 0 { return 4 }
+    println("NORMAL")
+    if !d_panel(&gpu, false, expected, fwd, rev, host, ts) { return 5 }
+    println("STRESS")
+    if !d_panel(&gpu, true, expected + 61440, fwd, rev, host, ts) { return 6 }
+    println("NATIVE_D_PASS")
+    0
+}

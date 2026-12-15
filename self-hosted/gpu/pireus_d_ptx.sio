@@ -3,16 +3,17 @@
 // that forward and inverse use exactly the same rounding and guards.
 use algebra::sedenion_adaptation::{sedenion_q18_q20_witness}
 
-fn gpu_d_increment(name: string, guarded: bool, k18: i64, k20: i64, cap: i64, odd_cap: i64) with IO, Mut, Panic, Div, Alloc {
-    print("// D_LIFT ")
-    if guarded { print("mixed_") } else { print("pure_") }
-    print(name)
-    println("")
-    println("{")
+fn gpu_d_increment(name: string, src: string, guarded: bool, k18: i64, k20: i64, cap: i64, odd_cap: i64) with IO, Mut, Panic, Div, Alloc {
+    if src == "%d_src" {
+        print("// D_LIFT ")
+        if guarded { print("mixed_") } else { print("pure_") }
+        println(name)
+    }
+    if src == "%d_src" { println("{") } else { println("    {") }
     println("    .reg .pred neg, small;")
     println("    .reg .b64 mag, q, tmp;")
     println("    .reg .b32 lo, hi, k, limit;")
-    println("    abs.s64 mag, %d_src;")
+    print("    abs.s64 mag, "); print(src); println(";")
     if k20 == 524288 {
         println("    add.u64 q, mag, 2;")
         println("    shr.u64 q, q, 2;")
@@ -57,25 +58,385 @@ fn gpu_d_increment(name: string, guarded: bool, k18: i64, k20: i64, cap: i64, od
     }
     println("    shl.b64 q, q, 1;")
     println("    neg.s64 tmp, q;")
-    println("    setp.lt.s64 neg, %d_src, 0;")
+    print("    setp.lt.s64 neg, "); print(src); println(", 0;")
     println("    selp.b64 %delta, tmp, q, neg;")
     println("}")
 }
 
 fn gpu_d_blocks(guarded: bool) with IO, Mut, Panic, Div, Alloc {
-    gpu_d_increment("half", guarded, 131072, 524288, 0, 0)
-    gpu_d_increment("four_fifths", guarded, 209715, 838861, 262148, 262148)
-    gpu_d_increment("two_thirds", guarded, 174763, 699051, 262143, 262146)
-    gpu_d_increment("twelve_thirteenths", guarded, 241979, 967916, 0, 0)
+    gpu_d_increment("half", "%d_src", guarded, 131072, 524288, 0, 0)
+    gpu_d_increment("four_fifths", "%d_src", guarded, 209715, 838861, 262148, 262148)
+    gpu_d_increment("two_thirds", "%d_src", guarded, 174763, 699051, 262143, 262146)
+    gpu_d_increment("twelve_thirteenths", "%d_src", guarded, 241979, 967916, 0, 0)
 }
 
-pub fn gpu_emit_pireus_d_ptx() with IO, Mut, Panic, Div, Alloc {
+fn gpu_d_prove() with IO, Mut, Panic, Div, Alloc {
     // Use the same integer proof as E355 before emitting any device code.
     if sedenion_q18_q20_witness(209715, 838861, 2, 262148) != 0
         || sedenion_q18_q20_witness(174763, 699051, 0, 262143) != 0
         || sedenion_q18_q20_witness(174763, 699051, 1, 262146) != 0 {
         panic("E355: invalid D lift bounds")
     }
+}
+
+pub fn gpu_emit_pireus_d_ptx() with IO, Mut, Panic, Div, Alloc {
+    gpu_d_prove()
     gpu_d_blocks(true)
     gpu_d_blocks(false)
+}
+
+// Fixed D schedule for the sm_89 benchmark. The cross reads plane zero
+// before both rotations and can be undone after both inverse rotations.
+fn gpu_d_apply(dst: string, subtract: bool) with IO {
+    if subtract { print("    sub.s64 ") } else { print("    add.s64 ") }
+    print(dst); print(", "); print(dst); println(", %delta;")
+}
+
+fn gpu_d_cross(j: string, k: string, inverse: bool) with IO {
+    println("    abs.s64 %mag, %a0;")
+    println("    and.b64 %q, %mag, 255;")
+    println("    neg.s64 %qn, %q;")
+    println("    setp.lt.s64 %neg, %a0, 0;")
+    println("    selp.b64 %h0, %qn, %q, %neg;")
+    print("    abs.s64 %mag, "); print(j); println(";")
+    println("    and.b64 %q, %mag, 255;")
+    println("    neg.s64 %qn, %q;")
+    print("    setp.lt.s64 %neg, "); print(j); println(", 0;")
+    println("    selp.b64 %h1, %qn, %q, %neg;")
+    println("    mul.lo.s64 %rem, %h0, %h1;")
+    println("    abs.s64 %mag, %rem;")
+    println("    mul.lo.u64 %mag, %mag, 2;")
+    println("    add.u64 %mag, %mag, 65536;")
+    println("    shr.u64 %q, %mag, 17;")
+    println("    shl.b64 %q, %q, 1;")
+    println("    neg.s64 %qn, %q;")
+    println("    setp.lt.s64 %neg, %rem, 0;")
+    println("    selp.b64 %delta, %qn, %q, %neg;")
+    gpu_d_apply(k, inverse)
+}
+
+fn gpu_d_plane(x: string, y: string, first: bool, subtract: bool, guarded: bool) with IO, Mut, Panic, Div, Alloc {
+    var i: i64 = 0
+    while i < 3 {
+        if i == 1 {
+            if first { gpu_d_increment("", x, guarded, 209715, 838861, 262148, 262148) }
+            else { gpu_d_increment("", x, guarded, 241979, 967916, 0, 0) }
+            gpu_d_apply(y, !subtract)
+        } else {
+            if first { gpu_d_increment("", y, guarded, 131072, 524288, 0, 0) }
+            else { gpu_d_increment("", y, guarded, 174763, 699051, 262143, 262146) }
+            gpu_d_apply(x, subtract)
+        }
+        i = i + 1
+    }
+}
+
+fn gpu_d_phase(odd: bool, inverse: bool, guarded: bool) with IO, Mut, Panic, Div, Alloc {
+    let j = if odd { "%a2" } else { "%a1" }
+    let k = if odd { "%a1" } else { "%a2" }
+    if inverse {
+        gpu_d_plane(k, "%a3", false, !odd, guarded)
+        gpu_d_plane("%a0", j, true, false, guarded)
+        gpu_d_cross(j, k, true)
+    } else {
+        gpu_d_cross(j, k, false)
+        gpu_d_plane("%a0", j, true, true, guarded)
+        gpu_d_plane(k, "%a3", false, odd, guarded)
+    }
+}
+
+// Counter-based centered drive, 256 streams with disjoint million-step blocks.
+fn gpu_d_drive() with IO {
+    println("    and.b32 %u32, %t, 1;")
+    println("    setp.ne.u32 %odd, %u32, 0;")
+    println("    cvt.u64.u32 %rng, %t;")
+    println("    add.u64 %rng, %rng, 1;")
+    println("    add.u64 %rng, %rng, %seed64;")
+    println("    shr.u32 %block, %seedoff, 5;")
+    println("    mul.wide.u32 %mix, %block, 288000000;")
+    println("    add.u64 %rng, %rng, %mix;")
+    println("    div.u32 %block, %t, 1000000;")
+    println("    mul.wide.u32 %mix, %block, 31000000;")
+    println("    add.u64 %rng, %rng, %mix;")
+    println("    mul.lo.u64 %rng, %rng, 0x9e3779b97f4a7c15;")
+    println("    shr.u64 %mix, %rng, 30;")
+    println("    xor.b64 %rng, %rng, %mix;")
+    println("    mul.lo.u64 %rng, %rng, 0xbf58476d1ce4e5b9;")
+    println("    shr.u64 %mix, %rng, 27;")
+    println("    xor.b64 %rng, %rng, %mix;")
+    println("    mul.lo.u64 %rng, %rng, 0x94d049bb133111eb;")
+    println("    shr.u64 %mix, %rng, 31;")
+    println("    xor.b64 %rng, %rng, %mix;")
+    println("    and.b64 %u, %rng, 7;")
+    println("    shl.b64 %u, %u, 1;")
+    println("    sub.s64 %u, %u, 6;")
+    println("    shr.u64 %eta, %rng, 3;")
+    println("    and.b64 %eta, %eta, 15;")
+    println("    shl.b64 %eta, %eta, 1;")
+    println("    sub.s64 %eta, %eta, 14;")
+    println("    shr.u64 %mix, %rng, 7;")
+    println("    and.b64 %mix, %mix, 1;")
+    println("    shl.b64 %mix, %mix, 1;")
+    println("    sub.s64 %eta, %eta, %mix;")
+}
+
+fn gpu_d_guard() with IO {
+    println("    setp.eq.u32 %bad, 0, 1;")
+    println("    add.s64 %sum, %a0, %b0;")
+    println("    sub.s64 %diff, %a0, %b0;")
+    println("    and.b64 %par, %sum, 1;")
+    println("    setp.ne.u64 %p, %par, 0;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %sum;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %diff;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    add.s64 %sum, %a1, -8;")
+    println("    add.s64 %diff, %a1, 8;")
+    println("    and.b64 %par, %sum, 1;")
+    println("    setp.ne.u64 %p, %par, 0;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %sum;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %diff;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    add.s64 %sum, %a2, 2;")
+    println("    add.s64 %diff, %a2, -2;")
+    println("    and.b64 %par, %sum, 1;")
+    println("    setp.ne.u64 %p, %par, 0;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %sum;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %diff;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    add.s64 %sum, %a3, -7;")
+    println("    add.s64 %diff, %a3, 7;")
+    println("    and.b64 %par, %sum, 1;")
+    println("    setp.ne.u64 %p, %par, 0;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %sum;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+    println("    abs.s64 %abs, %diff;")
+    println("    setp.gt.u64 %p, %abs, 72057594037927936;")
+    println("    or.pred %bad, %bad, %p;")
+}
+
+fn gpu_d_entry(inverse: bool, guarded: bool, stress: bool) with IO, Mut, Panic, Div, Alloc {
+    if inverse { println(".visible .entry lift_rev(") }
+    else { println(".visible .entry lift_fwd(") }
+    println("    .param .u64 out_ptr, .param .u64 in_ptr, .param .u64 trace_ptr,")
+    println("    .param .u32 nsteps, .param .u32 nchains")
+    println(")")
+    println("{")
+    println("    .reg .pred %p, %odd, %neg, %bad, %trace, %different;")
+    println("    .reg .b32 %block, %size, %lane, %idx, %t, %n, %nc, %u32, %e32, %status;")
+    println("    .reg .b64 %out, %in, %tracep, %trace_at, %row, %addr, %got;")
+    println("    .reg .b64 %a0, %a1, %a2, %a3, %b0, %u, %eta;")
+    println("    .reg .b64 %mag, %whole, %rem, %q, %qn, %delta, %sum, %diff, %abs, %par;")
+    println("    .reg .b64 %h0, %h1, %h2, %h3, %h4, %h5, %h6, %h7;")
+    println("    ld.param.u64 %out, [out_ptr];")
+    println("    ld.param.u64 %in, [in_ptr];")
+    println("    ld.param.u64 %tracep, [trace_ptr];")
+    println("    ld.param.u32 %n, [nsteps];")
+    println("    ld.param.u32 %nc, [nchains];")
+    println("    mov.u32 %block, %ctaid.x;")
+    println("    mov.u32 %size, %ntid.x;")
+    println("    mov.u32 %lane, %tid.x;")
+    println("    mad.lo.u32 %idx, %block, %size, %lane;")
+    println("    setp.ge.u32 %p, %idx, %nc;")
+    println("    @%p ret;")
+    println("    setp.ne.u64 %trace, %tracep, 0;")
+    println("    mul.wide.u32 %row, %idx, 48;")
+    println("    add.u64 %out, %out, %row;")
+    println("    mov.u32 %status, 0;")
+    println("    .reg .b64 %rng, %mix, %seed64, %factor;")
+    println("    .reg .b32 %seedoff;")
+    println("    and.b32 %seedoff, %idx, 255;")
+    println("    add.u32 %seedoff, %seedoff, 768;")
+    println("    mul.wide.u32 %seed64, %seedoff, 1000000;")
+    if inverse {
+        println("    add.u64 %in, %in, %row;")
+        println("    ld.global.s64 %a0, [%in+0];")
+        println("    ld.global.s64 %a1, [%in+8];")
+        println("    ld.global.s64 %a2, [%in+16];")
+        println("    ld.global.s64 %a3, [%in+24];")
+        println("    ld.global.s64 %b0, [%in+32];")
+        println("    mov.u32 %t, %n;")
+        println("rev_loop:")
+        println("    setp.eq.u32 %p, %t, 0;")
+        println("    @%p bra rev_done;")
+        println("    sub.u32 %t, %t, 1;")
+    } else {
+        if stress { println("    mov.s64 %a0, 262149;") }
+        else { println("    mov.s64 %a0, -9;") }
+        println("    mov.s64 %a1, 2;")
+        println("    mov.s64 %a2, -6;")
+        if stress { println("    mov.s64 %a3, 262147;") }
+        else { println("    mov.s64 %a3, 5;") }
+        println("    mov.s64 %b0, 5;")
+        println("    mov.u32 %t, 0;")
+        println("fwd_loop:")
+        println("    setp.ge.u32 %p, %t, %n;")
+        println("    @%p bra fwd_done;")
+    }
+    gpu_d_drive()
+    if inverse {
+        println("    @!%trace bra rev_map;")
+        println("    mul.wide.u32 %trace_at, %t, 128;")
+        println("    add.u64 %trace_at, %tracep, %trace_at;")
+        println("    setp.eq.u32 %different, 0, 1;")
+        println("    add.s64 %sum, %a0, %b0;")
+        println("    sub.s64 %diff, %a0, %b0;")
+        println("    shr.s64 %h0, %sum, 1;")
+        println("    shr.s64 %h1, %diff, 1;")
+        println("    neg.s64 %h1, %h1;")
+        println("    ld.global.s64 %got, [%trace_at+48];")
+        println("    setp.ne.s64 %p, %h0, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    ld.global.s64 %got, [%trace_at+120];")
+        println("    setp.ne.s64 %p, %h1, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    add.s64 %sum, %a1, -8;")
+        println("    sub.s64 %diff, %a1, -8;")
+        println("    shr.s64 %h2, %sum, 1;")
+        println("    shr.s64 %h3, %diff, 1;")
+        println("    ld.global.s64 %got, [%trace_at+32];")
+        println("    setp.ne.s64 %p, %h2, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    ld.global.s64 %got, [%trace_at+104];")
+        println("    setp.ne.s64 %p, %h3, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    add.s64 %sum, %a2, 2;")
+        println("    sub.s64 %diff, %a2, 2;")
+        println("    shr.s64 %h4, %sum, 1;")
+        println("    shr.s64 %h5, %diff, 1;")
+        println("    neg.s64 %h5, %h5;")
+        println("    ld.global.s64 %got, [%trace_at+40];")
+        println("    setp.ne.s64 %p, %h4, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    ld.global.s64 %got, [%trace_at+96];")
+        println("    setp.ne.s64 %p, %h5, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    add.s64 %sum, %a3, -7;")
+        println("    sub.s64 %diff, %a3, -7;")
+        println("    shr.s64 %h6, %sum, 1;")
+        println("    shr.s64 %h7, %diff, 1;")
+        println("    ld.global.s64 %got, [%trace_at+56];")
+        println("    setp.ne.s64 %p, %h6, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    ld.global.s64 %got, [%trace_at+112];")
+        println("    setp.ne.s64 %p, %h7, %got;")
+        println("    or.pred %different, %different, %p;")
+        println("    @%different bra rev_mismatch;")
+        println("rev_map:")
+        println("    @%odd bra rev_crossed;")
+    } else {
+        println("    add.s64 %a0, %a0, %eta;")
+        println("    add.s64 %b0, %b0, %u;")
+        println("    @%odd bra fwd_crossed;")
+    }
+    gpu_d_phase(false, inverse, guarded)
+    if inverse {
+        println("    bra rev_guard;")
+        println("rev_crossed:")
+    } else {
+        println("    bra fwd_guard;")
+        println("fwd_crossed:")
+    }
+    gpu_d_phase(true, inverse, guarded)
+    if inverse {
+        println("rev_guard:")
+        println("    sub.s64 %a0, %a0, %eta;")
+        println("    sub.s64 %b0, %b0, %u;")
+    } else { println("fwd_guard:") }
+    gpu_d_guard()
+    if inverse {
+        println("    @%bad bra rev_invalid;")
+        println("    bra rev_loop;")
+        println("rev_invalid:")
+        println("    mov.u32 %status, 1;")
+        println("    bra rev_done;")
+        println("rev_mismatch:")
+        println("    mov.u32 %status, 2;")
+        println("rev_done:")
+    } else {
+        println("    @%bad bra fwd_invalid;")
+        println("    @!%trace bra fwd_increment;")
+        println("    mul.wide.u32 %trace_at, %t, 128;")
+        println("    add.u64 %trace_at, %tracep, %trace_at;")
+        println("    add.s64 %sum, %a0, %b0;")
+        println("    sub.s64 %diff, %a0, %b0;")
+        println("    shr.s64 %h0, %sum, 1;")
+        println("    shr.s64 %h1, %diff, 1;")
+        println("    neg.s64 %h1, %h1;")
+        println("    st.global.s64 [%trace_at+48], %h0;")
+        println("    st.global.s64 [%trace_at+120], %h1;")
+        println("    add.s64 %sum, %a1, -8;")
+        println("    sub.s64 %diff, %a1, -8;")
+        println("    shr.s64 %h2, %sum, 1;")
+        println("    shr.s64 %h3, %diff, 1;")
+        println("    st.global.s64 [%trace_at+32], %h2;")
+        println("    st.global.s64 [%trace_at+104], %h3;")
+        println("    add.s64 %sum, %a2, 2;")
+        println("    sub.s64 %diff, %a2, 2;")
+        println("    shr.s64 %h4, %sum, 1;")
+        println("    shr.s64 %h5, %diff, 1;")
+        println("    neg.s64 %h5, %h5;")
+        println("    st.global.s64 [%trace_at+40], %h4;")
+        println("    st.global.s64 [%trace_at+96], %h5;")
+        println("    add.s64 %sum, %a3, -7;")
+        println("    sub.s64 %diff, %a3, -7;")
+        println("    shr.s64 %h6, %sum, 1;")
+        println("    shr.s64 %h7, %diff, 1;")
+        println("    st.global.s64 [%trace_at+56], %h6;")
+        println("    st.global.s64 [%trace_at+112], %h7;")
+        println("    mov.s64 %got, -8;")
+        println("    st.global.s64 [%trace_at+0], %got;")
+        println("    mov.s64 %got, -7;")
+        println("    st.global.s64 [%trace_at+8], %got;")
+        println("    mov.s64 %got, -6;")
+        println("    st.global.s64 [%trace_at+16], %got;")
+        println("    mov.s64 %got, -5;")
+        println("    st.global.s64 [%trace_at+24], %got;")
+        println("    mov.s64 %got, 0;")
+        println("    st.global.s64 [%trace_at+64], %got;")
+        println("    mov.s64 %got, 1;")
+        println("    st.global.s64 [%trace_at+72], %got;")
+        println("    mov.s64 %got, 2;")
+        println("    st.global.s64 [%trace_at+80], %got;")
+        println("    mov.s64 %got, 3;")
+        println("    st.global.s64 [%trace_at+88], %got;")
+        println("fwd_increment:")
+        println("    add.u32 %t, %t, 1;")
+        println("    bra fwd_loop;")
+        println("fwd_invalid:")
+        println("    mov.u32 %status, 1;")
+        println("    bra fwd_done;")
+        println("fwd_done:")
+    }
+    println("    st.global.s64 [%out+0], %a0;")
+    println("    st.global.s64 [%out+8], %a1;")
+    println("    st.global.s64 [%out+16], %a2;")
+    println("    st.global.s64 [%out+24], %a3;")
+    println("    st.global.s64 [%out+32], %b0;")
+    println("    cvt.u64.u32 %got, %status;")
+    println("    st.global.u64 [%out+40], %got;")
+    println("    ret;")
+    println("}")
+}
+
+pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic, Div, Alloc {
+    gpu_d_prove()
+    println(".version 7.8")
+    println(".target sm_89")
+    println(".address_size 64")
+    gpu_d_entry(false, guarded, stress)
+    gpu_d_entry(true, guarded, stress)
 }
