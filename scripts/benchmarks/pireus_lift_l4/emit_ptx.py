@@ -13,7 +13,7 @@ LIMIT_TWICE = 1 << 56
 ABI_WORDS = 6
 
 
-def emit_entry(inverse, cross=False, cross_before=False):
+def emit_entry(inverse, cross=False, cross_before=False, *, schedule=None):
     label = "rev" if inverse else "fwd"
     out = []
     def ins(*lines):
@@ -41,13 +41,15 @@ def emit_entry(inverse, cross=False, cross_before=False):
         "setp.ne.u64 %trace, %tracep, 0;",
         f"mul.wide.u32 %row, %idx, {ABI_WORDS*8};", "add.u64 %out, %out, %row;",
         "mov.u32 %status, 0;")
+    if schedule:
+        schedule.setup(ins)
     if inverse:
         ins("add.u64 %in, %in, %row;")
         for i in range(4):
             ins(f"ld.global.s64 %a{i}, [%in+{8*i}];")
         ins("ld.global.s64 %b0, [%in+32];", "mov.u32 %t, %n;")
     else:
-        for i,v in enumerate(A):
+        for i,v in enumerate(schedule.initial if schedule else A):
             ins(f"mov.s64 %a{i}, {v};")
         ins(f"mov.s64 %b0, {B[0]};","mov.u32 %t, 0;")
     mark("loop")
@@ -55,11 +57,14 @@ def emit_entry(inverse, cross=False, cross_before=False):
         ins("setp.eq.u32 %p, %t, 0;", "@%p bra rev_done;", "sub.u32 %t, %t, 1;")
     else:
         ins("setp.ge.u32 %p, %t, %n;", "@%p bra fwd_done;")
-    ins("and.b32 %u32, %t, 1;", "setp.ne.u32 %odd, %u32, 0;",
-        "mul.lo.u32 %u32, %t, 5;", "and.b32 %u32, %u32, 7;",
-        "cvt.u64.u32 %u, %u32;", "shl.b64 %u, %u, 1;", "sub.s64 %u, %u, 6;",
-        "mul.lo.u32 %e32, %t, 3;", "and.b32 %e32, %e32, 15;",
-        "cvt.u64.u32 %eta, %e32;", "shl.b64 %eta, %eta, 1;", "sub.s64 %eta, %eta, 14;")
+    if schedule:
+        schedule.drive(ins)
+    else:
+        ins("and.b32 %u32, %t, 1;", "setp.ne.u32 %odd, %u32, 0;",
+            "mul.lo.u32 %u32, %t, 5;", "and.b32 %u32, %u32, 7;",
+            "cvt.u64.u32 %u, %u32;", "shl.b64 %u, %u, 1;", "sub.s64 %u, %u, 6;",
+            "mul.lo.u32 %e32, %t, 3;", "and.b32 %e32, %e32, 15;",
+            "cvt.u64.u32 %eta, %e32;", "shl.b64 %eta, %eta, 1;", "sub.s64 %eta, %eta, 14;")
 
     def trace_physical(compare):
         ins("mul.wide.u32 %trace_at, %t, 128;", "add.u64 %trace_at, %tracep, %trace_at;")
@@ -97,6 +102,9 @@ def emit_entry(inverse, cross=False, cross_before=False):
         magnitude = abs(coefficient)
         predicate = "lt" if coefficient > 0 else "ge"
         op = "sub" if inverse else "add"
+        if schedule:
+            schedule.shear(ins, dst, src, coefficient, inverse)
+            return
         ins(f"abs.s64 %mag, {v};", "shr.u64 %whole, %mag, 17;",
             "and.b64 %rem, %mag, 131071;",
             f"mul.lo.u64 %whole, %whole, {magnitude};",
@@ -114,9 +122,12 @@ def emit_entry(inverse, cross=False, cross_before=False):
                 "neg.s64 %qn, %q;", f"setp.lt.s64 %neg, %a{ax}, 0;",
                 f"selp.b64 {lane}, %qn, %q, %neg;")
         op = "sub" if inverse else "add"
-        ins("mul.lo.s64 %rem, %h0, %h1;", "abs.s64 %mag, %rem;",
-            "add.u64 %mag, %mag, 2048;", "shr.u64 %q, %mag, 12;",
-            "shl.b64 %q, %q, 1;", "neg.s64 %qn, %q;",
+        ins("mul.lo.s64 %rem, %h0, %h1;", "abs.s64 %mag, %rem;")
+        if schedule:
+            schedule.cross(ins)
+        else:
+            ins("add.u64 %mag, %mag, 2048;", "shr.u64 %q, %mag, 12;")
+        ins("shl.b64 %q, %q, 1;", "neg.s64 %qn, %q;",
             "setp.lt.s64 %neg, %rem, 0;", "selp.b64 %delta, %qn, %q, %neg;",
             f"{op}.s64 %a{dst}, %a{dst}, %delta;")
 
@@ -124,7 +135,7 @@ def emit_entry(inverse, cross=False, cross_before=False):
     for plan_idx, plan in enumerate(PLANS):
         if plan_idx:
             mark("crossed")
-        pair_specs = tuple(zip(plan, COEFS))
+        pair_specs = tuple(zip(plan, schedule.coefficients(plan_idx) if schedule else COEFS))
         if cross_before and not inverse:
             cross_shear(*plan[0], plan[1][0])
         for order, ((i, j), (alpha, beta)) in enumerate(reversed(pair_specs) if inverse else pair_specs):

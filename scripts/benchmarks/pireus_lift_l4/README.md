@@ -71,3 +71,53 @@ Generate `interleaved_sm89.ptx` with `--cross`, and `before_sm89.ptx` with
 ```bash
 python3 compare_cross_l4.py "$bench_dir" --variants interleaved before
 ```
+
+## Guarded D recurrence against pure Q20
+
+The separate mixed-precision benchmark uses the Q-sweep SplitMix64 streams
+768–1023, live gain 2/32 and symmetric rounding. The fixed D implementation
+in `stdlib/algebra/sedenion_adaptation.sio` accepts two cutoffs after the
+step and inputs. Use `(262148, 262146)` in both directions. E355 checks the
+literal domain for 4/5 and the odd domain for 2/3. The body also narrows the
+latter to 262143 on even inputs. Indirect calls reject invalid cutoffs
+before committing state. The prior Q16 API and its angle schedule are unchanged.
+
+Each of the three nontrivial decisions reads the source at the instant of
+the shear. It selects Q18 inside the certified interval and Q20 otherwise.
+The PTX schedule has fixed odd sources for those coefficients, as both
+initial states have odd a0 and a3 and every change is even. The two
+other coefficients agree globally. Scaling the Q18 magnitude by four
+allows both paths to use the same split product with denominator 2^21.
+This changes coefficient selection while keeping 64-bit state arithmetic.
+
+Induction starts with equal states. The drive and cross increment therefore
+agree. E355 or the Q20 fallback gives equal increments for each successive
+shear, preserving state equality even when the next source crosses a cutoff.
+Each inverse shear reads an unchanged source after undoing the later shears.
+It repeats the same choice without a precision log. The inverse recovers
+the cross increment before subtracting the external drive. This argument
+assumes the checked state domain and the same inputs in reverse order.
+
+From the repository root, run the reference on a CPU with GCC, OpenMP
+and NumPy. The last command runs on the L4 with the CUDA driver. For
+separate hosts transfer the Python files and oracle.json to the L4 worker.
+
+```bash
+work=$(mktemp -d)
+cp scripts/benchmarks/pireus_lift_l4/{emit_ptx.py,run_l4.py,mixed_cpu.py,mixed_oracle.c,mixed_l4.py} "$work/"
+cd "$work"
+gcc -O3 -fopenmp -shared -fPIC mixed_oracle.c -o mixed.so
+python3 mixed_cpu.py
+python3 mixed_l4.py
+```
+
+The oracle counts fallback candidates and Q18 disagreements at the 4/5
+site and both 2/3 sites on the Q20 path. It does not count GPU instructions.
+The stress state targets the first odd witnesses at both coefficients on
+stream 768. The unguarded Q18 control must diverge on the first stress
+step. Both checked kernels must match the Q20 oracle after 1, 250, 4000,
+one million and ten million steps, and recover the initial state in reverse.
+RATE rows report millions of updates per second forward and reverse.
+TIMES contains CUDA event milliseconds for 21 measurements per direction
+after two warmups. The two methods alternate order. The 4000-chain batch
+cycles through the 256 streams for throughput.
