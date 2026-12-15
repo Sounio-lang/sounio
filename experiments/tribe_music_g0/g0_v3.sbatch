@@ -4,8 +4,8 @@
 #SBATCH --partition=cpu-hpc
 #SBATCH --qos=normal
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
-#SBATCH --array=0-54%12
-#SBATCH --cpus-per-task=16
+#SBATCH --array=0-274%10
+#SBATCH --cpus-per-task=20
 #SBATCH --mem=8G
 #SBATCH --time=12:00:00
 #SBATCH --chdir=/tmp
@@ -19,19 +19,22 @@ export LC_ALL=C
 HEAD_C=338a0a26cb7bf5ee7ff15ff9333a76bb31eda09a
 SIM_SHA=27d583a5fdefc8cff90760d7f6eb6a3579873938b065584ab321c84bc110ae4c
 BASE=/orangefs/training/claude/tribe-music-g0/v3/sio
-CELL=$SLURM_ARRAY_TASK_ID
+# Five contiguous 40-replicate shards per cell, ordered by (cell, first).
+CELL=$((SLURM_ARRAY_TASK_ID / 5))
+first=$((SLURM_ARRAY_TASK_ID % 5 * 40))
+if [[ ${1:-} == smoke ]]; then CELL=$SLURM_ARRAY_TASK_ID; first=0; fi
 work=$(mktemp -d /tmp/g0-v3-sio-"$SLURM_JOB_ID".XXXXXX)
 trap 'rm -rf "$work"' EXIT
 ulimit -s unlimited || true
 cd "$work"
-echo "simulator=$HEAD_C cell=$CELL"
+echo "simulator=$HEAD_C cell=$CELL first=$first"
 cp "$BASE/g0_sim_sio" sim
 chmod +x sim
 echo "$SIM_SHA  sim" | sha256sum -c -
 
 validate_rows() {
-    awk -F '\t' -v cell="$CELL" -v rows="$2" '
-        NF != 83 || $1 != cell || $2 != NR-1 || $3 != (cell == 54 ? 200 : 100) {exit 1}
+    awk -F '\t' -v cell="$CELL" -v rows="$2" -v first="$first" '
+        NF != 83 || $1 != cell || $2 != first+NR-1 || $3 != (cell == 54 ? 200 : 100) {exit 1}
         {for (i=4; i<=83; ++i)
             if ($i !~ /^-?[0-9][.][0-9]+e[+-][0-9][0-9]$/) exit 1}
         END {if (NR != rows) exit 1}' "$1"
@@ -57,18 +60,18 @@ fi
 workers=$SLURM_CPUS_PER_TASK
 pids=()
 for ((i=0; i<workers; i++)); do
-    ./sim --no-header --v3 --cell "$CELL" --rep-start "$((200*i/workers))" \
-        --rep-end "$((200*(i+1)/workers))" > "part.$i" &
+    ./sim --no-header --v3 --cell "$CELL" --rep-start "$((first+40*i/workers))" \
+        --rep-end "$((first+40*(i+1)/workers))" > "part.$i" &
     pids+=("$!")
 done
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 ((failed == 0))
 for ((i=0; i<workers; i++)); do cat "part.$i"; done > cell.tsv
-validate_rows cell.tsv 200
+validate_rows cell.tsv 40
 out="$BASE/shards/$SLURM_ARRAY_JOB_ID"
 mkdir -p "$out"
-shard="$out/cell_${CELL}_sio.tsv"
+shard="$out/cell_${CELL}_${first}_sio.tsv"
 cp cell.tsv "$shard.tmp"
 mv "$shard.tmp" "$shard"
 sha256sum "$shard"
