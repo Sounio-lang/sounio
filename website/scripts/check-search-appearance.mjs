@@ -9,8 +9,9 @@
  * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
- * /learn/getting-started/. /language/ carries one ComputerLanguage whose
- * alternateName and sameAs reuse the former-name constants. /learn/ and
+ * /learn/getting-started/. /language/ carries one ComputerLanguage. Its
+ * sameAs keeps the former-release URL. alternateName is not the former name.
+ * /learn/ and
  * /learn/getting-started/ show the research-language status line.
  * Every built page, other than a redirect stub, has an <a href> to the
  * indexable install URL outside any <astro-island>, with the locale's
@@ -28,7 +29,7 @@ import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { EFFECT_CHECKER_ALGEBRAIC_FAQ, algebraicFaqFor } from '../src/lib/effect-system-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
-import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, computerLanguage } from '../src/lib/structured-data.mjs';
+import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, COMPUTER_LANGUAGE_URL, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, PERSON_ID, computerLanguage } from '../src/lib/structured-data.mjs';
 import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
 
 // seo-locales resolves content from cwd. Astro and `npm --prefix website`
@@ -432,7 +433,8 @@ function selfTest() {
   assert.equal(languageNode['@type'], 'ComputerLanguage');
   assert.equal(languageNode['@id'], COMPUTER_LANGUAGE_ID);
   assert.equal(languageNode.name, 'Sounio');
-  assert.equal(languageNode.alternateName, FORMER_LANGUAGE_NAME);
+  assert.equal('alternateName' in languageNode, false);
+  assert.equal(languageNode.url, COMPUTER_LANGUAGE_URL);
   assert.deepEqual(languageNode.sameAs, [FORMER_RELEASE_URL]);
   assert.equal('softwareVersion' in languageNode, false);
   assert.equal(COMPILER_VERSION.test(JSON.stringify(languageNode)), false);
@@ -700,8 +702,8 @@ for await (const file of walk(dist)) {
   if (bare === '/' || bare === '/about/' || bare === '/language/') {
     const names = new Set();
     for (const block of blocks) collectAlternateNames(block, names);
-    if (!names.has(FORMER_LANGUAGE_NAME)) {
-      errors.push(`${route}: JSON-LD missing alternateName ${FORMER_LANGUAGE_NAME}`);
+    if (names.has(FORMER_LANGUAGE_NAME)) {
+      errors.push(`${route}: JSON-LD alternateName must not be ${FORMER_LANGUAGE_NAME}`);
     }
     const serialized = JSON.stringify(blocks);
     if (!serialized.includes(FORMER_RELEASE_URL)) {
@@ -727,9 +729,10 @@ for await (const file of walk(dist)) {
     const language = languages[0];
     if (language) {
       if (language.name !== 'Sounio') errors.push(`${route}: ComputerLanguage.name`);
-      if (language.alternateName !== FORMER_LANGUAGE_NAME) {
+      if ('alternateName' in language) {
         errors.push(`${route}: ComputerLanguage.alternateName`);
       }
+      if (language.url !== COMPUTER_LANGUAGE_URL) errors.push(`${route}: ComputerLanguage.url`);
       const sameAs = Array.isArray(language.sameAs) ? language.sameAs : [language.sameAs];
       if (!sameAs.includes(FORMER_RELEASE_URL)) errors.push(`${route}: ComputerLanguage.sameAs`);
       if (language['@id'] !== COMPUTER_LANGUAGE_ID) errors.push(`${route}: ComputerLanguage.@id`);
@@ -749,8 +752,12 @@ for await (const file of walk(dist)) {
     if (nestedSource.length !== 0) {
       errors.push(`${route}: ComputerLanguage must not duplicate SoftwareSourceCode`);
     }
-  } else if (schemaIds.includes(COMPUTER_LANGUAGE_ID)) {
-    errors.push(`${route}: reuses ComputerLanguage @id ${COMPUTER_LANGUAGE_ID}`);
+  } else {
+    const offLanguage = [];
+    collectTyped(blocks, 'ComputerLanguage', offLanguage);
+    if (offLanguage.length !== 0) {
+      errors.push(`${route}: ComputerLanguage node is only defined on /language/`);
+    }
   }
   if (bare === '/about/') {
     const expectedNote = locale === 'pt' ? FORMER_NAME_NOTE_PT : FORMER_NAME_NOTE;
@@ -790,11 +797,22 @@ for await (const file of walk(dist)) {
 
   for (const block of source) {
     if (block.codeRepository !== CODE_REPOSITORY) errors.push(`${route}: SoftwareSourceCode.codeRepository`);
-    if (block.programmingLanguage !== 'Sounio') errors.push(`${route}: SoftwareSourceCode.programmingLanguage`);
+    if (block.programmingLanguage?.['@id'] !== COMPUTER_LANGUAGE_ID) {
+      errors.push(`${route}: SoftwareSourceCode.programmingLanguage`);
+    }
+    if (block.author?.['@id'] !== PERSON_ID || block.creator?.['@id'] !== PERSON_ID) {
+      errors.push(`${route}: SoftwareSourceCode is not linked to the about person`);
+    }
   }
   for (const block of software) {
     if ('softwareVersion' in block) errors.push(`${route}: unverified softwareVersion`);
-    if (block.author?.name !== 'Demetrios Chiuratto Agourakis') errors.push(`${route}: software author`);
+    if ('programmingLanguage' in block || 'codeRepository' in block) {
+      errors.push(`${route}: SoftwareApplication carries source-code properties`);
+    }
+    if (block.author?.['@id'] !== PERSON_ID || block.creator?.['@id'] !== PERSON_ID) {
+      errors.push(`${route}: software author`);
+    }
+    if (block.alternateName === FORMER_LANGUAGE_NAME) errors.push(`${route}: software alternateName`);
   }
 
   if (bare.startsWith('/learn/')) {
