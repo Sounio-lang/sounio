@@ -49,14 +49,18 @@ const OTHER_TITLE =
 const ALLOWED_MEDICA = /forma(?:ç|c)ão médica|formación médica/giu;
 
 function decodeHtml(text) {
-  return text
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16)));
+  return text.replace(
+    /&(?:nbsp|amp|lt|gt|quot|#(\d+)|#x([0-9a-fA-F]+));/g,
+    (entity, decimal, hex) => {
+      if (decimal !== undefined) return String.fromCodePoint(Number(decimal));
+      if (hex !== undefined) return String.fromCodePoint(parseInt(hex, 16));
+      if (entity === '&nbsp;') return ' ';
+      if (entity === '&amp;') return '&';
+      if (entity === '&lt;') return '<';
+      if (entity === '&gt;') return '>';
+      return '"';
+    },
+  );
 }
 
 function jsonLdBlocks(html) {
@@ -251,6 +255,8 @@ function selfTest() {
   }
   const entity = `<div class="author-bio"><p>m&#233;dico</p></div>`;
   assert.ok(pageErrors('/about/', entity).some((error) => error.includes('médico')));
+  assert.equal(decodeHtml('&amp;lt;'), '&lt;');
+  assert.equal(decodeHtml('m&#233;dico'), 'médico');
 }
 
 async function run() {
