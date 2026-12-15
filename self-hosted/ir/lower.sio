@@ -22273,6 +22273,23 @@ impl Lowerer {
         true
     }
 
+    // A named record can outlive its source when stored in a literal or
+    // returned by a callee. The register holds a handle even for a by-value
+    // parameter. Copy at capture so read-only calls need no allocation.
+    fn is_array_record_value(self, name: Name) -> bool with Mut, Panic, Div, Alloc {
+        let st = self.lookup_local_struct_type(name)
+        if !self.struct_local_is_value_copyable(name, st) { return false }
+        if self.lookup_local_struct_type_is_array_elem(name) || self.lookup_local_fixed_array_len(name) >= 0 { return false }
+        self.struct_layout_has_array_field(st)
+    }
+
+    fn capture_array_record(self, e: &Expr, reg: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if e.kind == ExprKind::ExprIdent && self.is_array_record_value(e.name) {
+            return self.emit_place_aggregate_value_copy(e, reg)
+        }
+        (self, reg)
+    }
+
     // SIO-278: value-copy the aggregate a `let` reads through a deref or a
     // field access, as `let copy = t` already does for a plain identifier
     // (emit_ident_aggregate_value_copy). `let saved = *b` and `let s = o.f`
@@ -23958,7 +23975,18 @@ impl Lowerer {
             }
         }
         if (*e).kind == ExprKind::ExprIdent {
-            if depth == 0 { return false }
+            if depth == 0 {
+                // Returning a parameter hands the caller its own handle back.
+                // A fresh local can move into the result without a copy.
+                if !self.current_func_loaded || !self.is_array_record_value(e.name) { return false }
+                let reg = self.lookup_local(e.name)
+                var p: i64 = 0
+                while p < self.current_func.param_count {
+                    if self.current_func.param_regs[p as usize] == reg { return true }
+                    p = p + 1
+                }
+                return false
+            }
             if !self.lookup_local_is_ref((*e).name) { return false }
             return !ir_name_is_box(self.lookup_local_struct_type((*e).name))
         }
@@ -39779,12 +39807,14 @@ impl Lowerer {
                         }
                     }
                 } else if (*rhs_ident).kind == ExprKind::ExprUnary || (*rhs_ident).kind == ExprKind::ExprFieldAccess
-                    || (is_mut && (*rhs_ident).kind == ExprKind::ExprIndex) {
+                    || (*rhs_ident).kind == ExprKind::ExprIndex {
                     // SIO-278: `let saved = *b` / `let s = o.f` bound the
                     // source storage itself, so `(*b).a[0] = 99` showed
                     // through `saved.a[0]` (lean_single prints the copied
                     // value). Apply the same value copy the identifier path
                     // above applies; non-aggregate places keep the handle.
+                    // An immutable element snapshot also needs the array-field
+                    // copy when the owner subsequently writes through the index.
                     // A `var` is written in place later, so its copy is taken whatever the struct (as the assignment does):
                     // `var t = *p` of a scalar-only struct, `var x = w.m` of a struct whose arrays sit one struct down, and
                     // `var e = arr[i]` bound the source object and the first write through the var changed the source.
@@ -43371,7 +43401,9 @@ impl Lowerer {
                         field_pair
                     }
                     lo = pair.0
-                    let vreg = pair.1
+                    let captured = lo.capture_array_record(&(*list).head.value, pair.1)
+                    lo = captured.0
+                    let vreg = captured.1
                     if lo.fo_array_escapes(&(*list).head.value) { lo = lo.fo_container_refuse() }
                     lo = lo.emit(ir_field_set(base_reg, named_field_idx, vreg, (*list).head.name))
                     // #1706: record this field's uncertainty so `variance_of(a.x)` can
@@ -43407,7 +43439,7 @@ impl Lowerer {
                     }
                     // A struct-valued field carries its own field slots; remember the
                     // inner base so a chain (`c.a.x`) can hop through it.
-                    lo = lo.bind_variance_for_field_base(base_reg, named_field_idx, vreg)
+                    lo = lo.bind_variance_for_field_base(base_reg, named_field_idx, pair.1)
                     current = &(*list).tail
                     field_idx = field_idx + 1
                 }
@@ -43421,7 +43453,7 @@ impl Lowerer {
         self.lower_struct_fields_ref(base_reg, ir_empty_name(), &fields, idx)
     }
 
-    fn lower_array_elems_ref(self, base_reg: i64, elems: &Option<Box<ExprList>>, idx: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
+    fn lower_array_elems_ref(self, base_reg: i64, elems: &Option<Box<ExprList>>, idx: i64, is_array: bool) -> Lowerer with Mut, Panic, Div, Alloc, IO {
         var lo = self
         var current = elems
         var elem_idx = idx
@@ -43430,7 +43462,12 @@ impl Lowerer {
                 Some(list) => {
                     let pair_v = lo.lower_expr_ref(&(*list).head)
                     lo = pair_v.0
-                    let vreg = pair_v.1
+                    var vreg = pair_v.1
+                    if is_array {
+                        let captured = lo.capture_array_record(&(*list).head, vreg)
+                        lo = captured.0
+                        vreg = captured.1
+                    }
                     lo = lo.fo_refuse_measured_initializer(&(*list).head)
                     let pair_i = lo.fresh_reg()
                     lo = pair_i.0
@@ -43447,7 +43484,7 @@ impl Lowerer {
     }
 
     fn lower_array_elems(self, base_reg: i64, elems: Option<Box<ExprList>>, idx: i64) -> Lowerer with Mut, Panic, Div, Alloc, IO {
-        self.lower_array_elems_ref(base_reg, &elems, idx)
+        self.lower_array_elems_ref(base_reg, &elems, idx, true)
     }
 
     // #2377: a bare match-arm identifier is a value pattern when it names a
@@ -50864,7 +50901,7 @@ impl Lowerer {
                 let dst = pair_dst.1
                 let arr_lit_count = count_expr_list_ref(&e.args)
                 lo = lo.emit(ir_alloc_array(dst, lo.aggregate_storage_bytes(arr_lit_count), arr_lit_count))
-                lo = lo.lower_array_elems_ref(dst, &e.args, 0)
+                lo = lo.lower_array_elems_ref(dst, &e.args, 0, true)
                 if elem_is_float {
                     lo = lo.emit(ir_mark_float_reg(dst))
                     lo = lo.bind_reg_array_elem_float(dst)
@@ -53834,7 +53871,7 @@ impl Lowerer {
         var lo = pair_dst.0
         let dst = pair_dst.1
         lo = lo.emit(ir_alloc(dst, lo.aggregate_storage_bytes(count_expr_list_ref(&e.args))))
-        lo = lo.lower_array_elems_ref(dst, &e.args, 0)
+        lo = lo.lower_array_elems_ref(dst, &e.args, 0, false)
         (lo, dst)
     }
 
