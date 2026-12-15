@@ -1,4 +1,4 @@
-import { FORMER_LANGUAGE_NAME, SITE_AUTHOR } from './structured-data.mjs';
+import { PERSON_ID, SITE_AUTHOR, SOFTWARE_APPLICATION_ID } from './structured-data.mjs';
 import { UNCERTAINTY_EN } from './uncertainty-page.mjs';
 
 /**
@@ -347,8 +347,10 @@ export const SELF_HOSTED_PAGE = {
   },
   about: {
     '@type': 'SoftwareApplication',
+    '@id': SOFTWARE_APPLICATION_ID,
     name: 'Sounio',
-    alternateName: FORMER_LANGUAGE_NAME,
+    author: { '@id': PERSON_ID },
+    creator: { '@id': PERSON_ID },
   },
 };
 
