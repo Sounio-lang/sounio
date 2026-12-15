@@ -21654,17 +21654,36 @@ impl Lowerer {
         (lo, dst_reg)
     }
 
+    // The native x86-64 Linux runtime already supplies a bounded payload
+    // move. Other targets have stubs. Match the summary's reservation guard.
+    fn record_payload_copy_available(self) -> bool with IO, Mut, Panic, Div {
+        LOWER_LINUX_WORKERS && lower_rgn_enabled() && self.module.fn_count <= IR_MAX_FUNCS - lower_rgn_fn_headroom()
+    }
+
+    // The field's handle has passed the null guard. Allocate with the same
+    // packed/word layout and copy immediately, while dst is the youngest
+    // object. Raw global array addresses never enter this path.
+    fn emit_record_array_field_copy(self, src_reg: i64, elem_count: i64, elem_is_float: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if !self.record_payload_copy_available() {
+            return self.emit_fixed_array_value_copy(src_reg, elem_count, elem_is_float)
+        }
+        if self.fo_array_has_base(src_reg) { return (self.fo_container_refuse(), src_reg) }
+        let fresh = self.emit_array_alloc_like_source(src_reg, elem_count, elem_is_float)
+        let moved = fresh.0.rgn_call("__rgn_copy_payload", fresh.1, src_reg, 0, 2)
+        (moved.0, fresh.1)
+    }
+
     fn emit_fixed_array_value_copy(self, src_reg: i64, elem_count: i64, elem_is_float: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         if self.fo_array_has_base(src_reg) {
             return (self.fo_container_refuse(), src_reg)
         }
         let alloc_pair = self.emit_array_alloc_like_source(src_reg, elem_count, elem_is_float)
-        var lo = alloc_pair.0
-        let dst_reg = alloc_pair.1
-        if elem_count <= 0 {
-            return (lo, dst_reg)
-        }
+        return alloc_pair.0.emit_value_copy_loop(alloc_pair.1, src_reg, elem_count, elem_is_float)
+    }
 
+    fn emit_value_copy_loop(self, dst_reg: i64, src_reg: i64, elem_count: i64, elem_is_float: bool) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        if elem_count <= 0 { return (self, dst_reg) }
+        var lo = self
         let pair_idx = lo.emit_i64_const(0)
         lo = pair_idx.0
         let idx_reg = pair_idx.1
@@ -22157,7 +22176,7 @@ impl Lowerer {
                     // lower_struct_fields_ref field_sets it, which propagates the
                     // float class to the destination field.
                     let elem_is_float = lo.struct_layout_pos_is_float(pos) == 2
-                    let arr_pair = lo.emit_fixed_array_value_copy(slot_reg, arr_len, elem_is_float)
+                    let arr_pair = lo.emit_record_array_field_copy(slot_reg, arr_len, elem_is_float)
                     lo = arr_pair.0
                     lo = lo.emit(ir_field_set(dst_reg, i, arr_pair.1, fname))
                 } else {
@@ -22178,8 +22197,15 @@ impl Lowerer {
     // previous behaviour -- instead of breaking a build the user did not ask us
     // to break.
     fn emit_struct_value_copy_budgeted(self, src_reg: i64, type_name: Name, slot_count: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
-        let deep_cost = self.struct_deep_copy_cost(type_name, slot_count, 0)
         let deep_room = IR_MAX_INSTRS - self.struct_deep_copy_instr_headroom() - self.current_func.instr_count
+        // Avoid expanding wide records into one native load/store per slot.
+        // The same deep walk still replaces every owned array and subrecord.
+        if slot_count > 2 && self.record_payload_copy_available() {
+            if self.place_deep_copy_cost(type_name, slot_count, 0) <= deep_room {
+                return self.emit_struct_value_copy_deep_loop(src_reg, type_name, slot_count, 0)
+            }
+        }
+        let deep_cost = self.struct_deep_copy_cost(type_name, slot_count, 0)
         if deep_cost <= deep_room {
             self.emit_struct_value_copy_deep(src_reg, type_name, slot_count, 0)
         } else {
@@ -22460,39 +22486,13 @@ impl Lowerer {
         if slot_count <= 0 {
             return (lo, dst_reg)
         }
-        let pair_idx = lo.emit_i64_const(0)
-        lo = pair_idx.0
-        let idx_reg = pair_idx.1
-        let pair_limit = lo.emit_i64_const(slot_count)
-        lo = pair_limit.0
-        let limit_reg = pair_limit.1
-        let pair_one = lo.emit_i64_const(1)
-        lo = pair_one.0
-        let one_reg = pair_one.1
-        let pair_top = lo.fresh_label()
-        lo = pair_top.0
-        let top_label = pair_top.1
-        let pair_end = lo.fresh_label()
-        lo = pair_end.0
-        let end_label = pair_end.1
-        lo = lo.emit(ir_label(top_label))
-        let pair_cond = lo.fresh_reg()
-        lo = pair_cond.0
-        let cond_reg = pair_cond.1
-        lo = lo.emit(ir_binop(cond_reg, idx_reg, BinaryOp::OpLt, limit_reg))
-        lo = lo.emit(ir_branch_false(cond_reg, end_label))
-        let pair_elem = lo.fresh_reg()
-        lo = pair_elem.0
-        let elem_reg = pair_elem.1
-        lo = lo.emit(ir_index_get(elem_reg, src_reg, idx_reg))
-        lo = lo.emit(ir_index_set(dst_reg, idx_reg, elem_reg))
-        let pair_next = lo.fresh_reg()
-        lo = pair_next.0
-        let next_reg = pair_next.1
-        lo = lo.emit(ir_binop(next_reg, idx_reg, BinaryOp::OpAdd, one_reg))
-        lo = lo.emit(ir_copy(idx_reg, next_reg))
-        lo = lo.emit(ir_jump(top_label))
-        lo = lo.emit(ir_label(end_label))
+        if lo.record_payload_copy_available() {
+            let moved = lo.rgn_call("__rgn_copy_payload", dst_reg, src_reg, 0, 2)
+            lo = moved.0
+        } else {
+            let copied = lo.emit_value_copy_loop(dst_reg, src_reg, slot_count, false)
+            lo = copied.0
+        }
         var i: i64 = 0
         while i < slot_count && i < 128 {
             let pos = lo.struct_layout_field_pos(type_name, i)
@@ -22546,7 +22546,7 @@ impl Lowerer {
                 lo = lo.emit(ir_branch_false(cond_reg, skip_label))
                 if arr_len > 0 {
                     let elem_is_float = lo.struct_layout_pos_is_float(pos) == 2
-                    let arr_pair = lo.emit_fixed_array_value_copy(slot_reg, arr_len, elem_is_float)
+                    let arr_pair = lo.emit_record_array_field_copy(slot_reg, arr_len, elem_is_float)
                     lo = arr_pair.0
                     lo = lo.emit(ir_field_set(dst_reg, i, arr_pair.1, fname))
                 } else {
