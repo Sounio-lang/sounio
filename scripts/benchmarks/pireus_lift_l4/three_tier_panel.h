@@ -5,6 +5,9 @@ enum { LANES = 256, WINDOWS = 368, WORDS = 19 };
 enum { LANES = 256, WINDOWS = 368, WORDS = 18 };
 #endif
 static I audit[WINDOWS][LANES][WORDS];
+#ifdef TRACE_SCALE
+static I trace[2][LANES][500];
+#endif
 
 static int level(int w) {
     if (w < 32) return 0;
@@ -38,9 +41,13 @@ static void panel(int stress, int steps) {
 #endif
         I session=0, streak=0, pending=0;
 #ifdef GENERALIZE
+#ifdef SIX_PHASE
+        U seed=7405568+stress*512+(steps==250)*256+i;
+#else
         int dwell=(i&4)?32:8, period=(i&8)?32:8;
         int amplitude=(i&2)?128:48, noise=(i&1)?4:1;
         U seed=7340032+stress*512+(steps==250)*256+i;
+#endif
 #ifdef DISPERSION
         I ema=1024;
 #else
@@ -54,8 +61,14 @@ static void panel(int stress, int steps) {
             int reject=0;
 #ifdef GENERALIZE
             I saved=ema;
+#ifdef SIX_PHASE
+            int noise=w>=64 && w<192 ? 8 : 1;
+            int burst=(w>=131 && w<139)||(w>=155 && w<163)||(w>=179 && w<187);
+            I target=5+(w>=128 && w<256 ? -128 : 128);
+#else
             int burst=w%period==3;
             I target=5+((w/dwell)%2 ? -amplitude : amplitude);
+#endif
 #else
             int burst=(w>=96 && w<112) || w==147 || (w>=208 && w<224);
 #endif
@@ -79,11 +92,32 @@ static void panel(int stress, int steps) {
                 I err=y-(a[4]+session+a[5]);
                 a[17]+=err*err;
                 reject |= llabs(err)>1024;
+#ifdef ADAPTIVE
+                I limit=12;
+#ifdef KNOWN_SCALE
+                limit=12*noise;
+#endif
+#ifdef DISPERSION
+                limit=3*ema/256;
+                if (limit<4) limit=4;
+                if (limit>128) limit=128;
+#ifdef TRACE_SCALE
+                for (int edge=0;edge<2;edge++) {
+                    int pos=t-(edge?192:64)*steps;
+                    if (pos>=0 && pos<500) trace[edge][i][pos]=limit;
+                }
+#endif
+                ema=(63*ema+256*llabs(err)+32)/64;
+#endif
+#endif
 #ifdef DIRECT2D
                 I old=a[2], z=4*old+err+4;
                 a[2]=z>=0 ? z/8 : -((7-z)/8);
 #ifdef ADAPTIVE
-                if (llabs(err)<=12) a[2]=(err>=8)-(err < -8);
+                if (llabs(err)<=limit) {
+                    I rounded=err+8;
+                    a[2]=rounded>=0 ? rounded/16 : -((15-rounded)/16);
+                }
 #endif
                 a[3]+=old+a[2];
                 a[5]=a[3];
@@ -91,13 +125,6 @@ static void panel(int stress, int steps) {
                 I z=err-4*a[2]+4;
                 I du=z>=0 ? z/8 : -((7-z)/8);
 #ifdef ADAPTIVE
-                I limit=12;
-#ifdef DISPERSION
-                limit=3*ema/256;
-                if (limit<4) limit=4;
-                if (limit>128) limit=128;
-                ema=(63*ema+256*llabs(err)+32)/64;
-#endif
                 if (llabs(err)<=limit) {
                     I rounded=err+8;
                     du=(rounded>=0 ? rounded/16 : -((15-rounded)/16))-a[2];
@@ -147,8 +174,13 @@ static void panel(int stress, int steps) {
                 }
             }
 #ifdef GENERALIZE
+#ifdef SIX_PHASE
+            assert((session!=prior)==(w==3 || w==139 || w==259));
+            if(w>=131 && w<139) assert(streak==-3 && session>120);
+#else
             int start=w-w%dwell;
             assert((session!=prior)==(w==start+3+(start%period==0)));
+#endif
             a[18]=ema;
 #else
             assert((session!=prior)==(w==35 || w==148));
@@ -178,6 +210,13 @@ static void panel(int stress, int steps) {
         fprintf(stderr,"%d,%d,%d,%ld,%.6f,%.6f,%.6f,%.6f,%.6f\n",steps,w,level(w),
                 audit[w][0][13],(double)session/lanes,(double)weight/lanes,
                 sqrt(core/m),sqrt(slow/m),sqrt(sq/m));
+    }
+#endif
+#ifdef TRACE_SCALE
+    for (int edge=0;edge<2;edge++) for (int pos=0;pos<500;pos++) {
+        I total=0;
+        for (int i=0;i<lanes;i++) total+=trace[edge][i][pos];
+        fprintf(stderr,"%d,%d,%d,%d,%.9f\n",stress,steps,edge?192:64,pos,(double)total/lanes);
     }
 #endif
     if (fwrite(audit,sizeof audit,1,stdout)!=1) exit(1);

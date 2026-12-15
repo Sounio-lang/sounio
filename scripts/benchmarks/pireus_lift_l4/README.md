@@ -425,3 +425,34 @@ Each panel uses 250 unique streams at 4000 steps and 256 at 250 steps.
 Each stream spans at most 1,472,000 draws. The existing mix function reserves
 disjoint million-draw blocks. The second panel also stresses initial hidden
 coordinates. All modes use the same streams, including both launch orders.
+
+### Six phases on continuous streams
+
+Use a rebuilt compiler. Run trace before scores to generate the additional
+CPU comparator. Only run, reverse and controls require an allocated GPU.
+
+```sh
+b=scripts/benchmarks/pireus_lift_l4
+d=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$b/generalize.sh" build "$d" --six-phase
+for task in oracle trace scores run reverse controls; do
+  "$b/generalize.sh" "$task" "$d" --six-phase >"$d/$task.txt" || break
+done
+awk -v phases=1 -f "$b/generalize_timing.awk" "$d/run.txt" "$d/reverse.txt"
+```
+
+The six phases start at windows 0, 64, 128, 131, 192 and 256. Offsets
+are +128, +128, -128, -128, -128 and +128. Multiply noise by eight
+from 64 through 191. Add 4096 to the final sample of each window in
+131–138, 155–162 and 179–186. The first burst blocks the fourth clean
+window of inversion. Session transfers must occur at 3, 139 and 259.
+Use stream IDs starting at 7405568 with the same offsets as the grid.
+
+G applies F's threshold and mean update in direct coordinates. The scores
+command checks the B/D, C/E and F/G pairs after mapping both candidate and
+committed states. The CSV reports the threshold available for the next
+sample. CPU_known uses the noise schedule directly with thresholds 12 and
+96. It is a comparator with advance information, not an optimality bound.
+The trace command records F's mean threshold across unique CPU streams
+after 0–499 updates at each scale change. It compares the complete
+instrumented audit byte for byte with the original F reference.

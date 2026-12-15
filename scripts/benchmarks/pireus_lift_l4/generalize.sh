@@ -8,10 +8,20 @@ dir=$(cd "$dir" && pwd)
 build_model() {
   local model=$1
   shift
-  "$MADAROS" --emit-pireus-d-persistent --generalize "$@" >"$dir/$model-normal.ptx"
-  "$MADAROS" --emit-pireus-d-persistent --generalize --stress "$@" >"$dir/$model-stress.ptx"
+  "$MADAROS" --emit-pireus-d-persistent --generalize "${extra[@]}" "$@" >"$dir/$model-normal.ptx"
+  "$MADAROS" --emit-pireus-d-persistent --generalize "${extra[@]}" --stress "$@" >"$dir/$model-stress.ptx"
 }
 
+extra=()
+defs=()
+host=--generalize
+fault=3
+if [[ ${3:-} == --six-phase ]]; then
+  extra=(--six-phase)
+  defs=(-DSIX_PHASE)
+  host=--six-phase
+  fault=131
+fi
 case $1 in
   build)
     cd "$here/../../.."
@@ -27,18 +37,24 @@ case $1 in
     build_model D --direct2d
     build_model E --direct2d --adaptive
     build_model F --adaptive --dispersion
+    if [[ $host == --six-phase ]]; then build_model G --direct2d --adaptive --dispersion; fi
     ;;
   oracle)
-    for pair in A:SCALAR_ONLY B:BOXKITE C:ADAPTIVE D:DIRECT2D E:DIRECT2D,ADAPTIVE F:ADAPTIVE,DISPERSION; do
+    models=(A:SCALAR_ONLY B:BOXKITE C:ADAPTIVE D:DIRECT2D E:DIRECT2D,ADAPTIVE F:ADAPTIVE,DISPERSION)
+    if [[ $host == --six-phase ]]; then models+=(G:DIRECT2D,ADAPTIVE,DISPERSION); fi
+    for pair in "${models[@]}"; do
       IFS=, read -ra flags <<<"${pair#*:}"
-      gcc -O3 -fopenmp -DTHREE_TIER -DGENERALIZE "${flags[@]/#/-D}" "$here/persistent_oracle.c" -lm -o "$dir/oracle"
+      gcc -O3 -fopenmp -DTHREE_TIER -DGENERALIZE "${defs[@]}" "${flags[@]/#/-D}" "$here/persistent_oracle.c" -lm -o "$dir/oracle"
       "$dir/oracle" >"$dir/${pair%:*}.bin"
     done
     ;;
   run|reverse)
     cd "$dir"
     order=(A B C D E F)
-    if [[ $1 == reverse ]]; then order=(F E D C B A); fi
+    if [[ $host == --six-phase ]]; then order+=(G); fi
+    if [[ $1 == reverse ]]; then
+      if [[ $host == --six-phase ]]; then order=(G F E D C B A); else order=(F E D C B A); fi
+    fi
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     cd "$scratch"
@@ -46,11 +62,19 @@ case $1 in
       echo "MODEL $1 $m"
       cp "$dir/$m-normal.ptx" grid-pure-normal.ptx
       cp "$dir/$m-stress.ptx" grid-pure-stress.ptx
-      "$dir/events" --generalize <"$dir/$m.bin" | tee "$dir/$1-$m.log"
+      "$dir/events" "$host" <"$dir/$m.bin" | tee "$dir/$1-$m.log"
     done
     ;;
+  trace)
+    flags=(-O3 -fopenmp -DTHREE_TIER -DGENERALIZE -DSIX_PHASE -DADAPTIVE)
+    gcc "${flags[@]}" -DDISPERSION -DTRACE_SCALE "$here/persistent_oracle.c" -lm -o "$dir/trace"
+    echo panel,steps,window,updates,mean_threshold >"$dir/trace.csv"
+    "$dir/trace" 2>>"$dir/trace.csv" | cmp - "$dir/F.bin"
+    gcc "${flags[@]}" -DKNOWN_SCALE "$here/persistent_oracle.c" -lm -o "$dir/known"
+    "$dir/known" >"$dir/known.bin"
+    ;;
   scores)
-    gcc -Wall -Wextra -O2 "$here/generalize_scores.c" -lm -o "$dir/scores"
+    gcc "${defs[@]}" -Wall -Wextra -O2 "$here/generalize_scores.c" -lm -o "$dir/scores"
     cd "$dir"
     ./scores >scores.csv
     ;;
@@ -68,9 +92,9 @@ case $1 in
         18) sed -i '/@%reject mov.b64 %ema, %prior_ema;/d' "$p" ;;
       esac
       rc=0
-      "$dir/events" --generalize <"$dir/F.bin" >check.log || rc=$?
+      "$dir/events" "$host" <"$dir/F.bin" >check.log || rc=$?
       test "$rc" = 9
-      grep -Fx "CPU_DIFF window lane word 3 0 $word" check.log
+      grep -Fx "CPU_DIFF window lane word $fault 0 $word" check.log
     done
     echo CONTROLS_PASS
     ;;
