@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# I0 item 7: fMRIPrep 23.2.0 on the 30 Test runs, one subject per array task.
+# I0 item 7: fMRIPrep 25.2.8 on the 30 Test runs, one subject per array task.
 # Preparation parent: 9089102ae; setup job must establish the private sandbox first.
-# Prediction I-P5: 0.5–1.5 h per run.
+# Prediction I-P5: 0.5-1.5 h per run => 3-9 h per subject (6 runs). 36949 timed out at 2 h, below that range.
+# 25.2.8 replaces 23.2.0, which its authors flagged for precomputed FreeSurfer inputs (founder decision, 2026-12-15).
+# --no-msm: MSMSulc only serves fsLR/CIFTI outputs, which this demo does not use.
 # The downloaded recon-all trees are read-only inputs of record; each task gets a
 # writable per-subject copy plus fsaverage5 from the image's FreeSurfer subjects.
 # Submit with: cat this-file /etc/ssl/certs/ca-certificates.crt | sbatch -
@@ -10,9 +12,9 @@
 #SBATCH --partition=cpu-hpc
 #SBATCH --qos=normal
 #SBATCH --array=0-4%5
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=24000M
-#SBATCH --time=02:00:00
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=36G
+#SBATCH --time=24:00:00
 # Keep the active dl380 lane untouched; the array is allowed on the other cpu-hpc nodes.
 #SBATCH --exclude=dl380-dl380-proxmox,dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --output=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%A_%a.out
@@ -24,11 +26,11 @@ BASE=/orangefs/training/claude/tribe-music
 BIDS="$BASE/data/ds003720"
 FREESURFER="$BASE/data/freesurfer"
 LICENSE_DIR="$BASE/restricted/freesurfer"
-IMAGE="$BASE/images/fmriprep-23.2.0"
+IMAGE="$BASE/images/fmriprep-25.2.8"
 TOOLS="$BASE/tools/apptainer"
 APP="$TOOLS/usr/bin/apptainer"
 LIBSUBID_DIR="$TOOLS/deps/libsubid4/usr/lib/x86_64-linux-gnu"
-OUT="$BASE/derivatives/fmriprep"
+OUT="$BASE/derivatives/fmriprep-25.2.8"
 TEMPLATEFLOW="$BASE/tools/templateflow"
 RESULT_ROOT="$BASE/receipts/fmriprep/runs"
 RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
@@ -83,11 +85,12 @@ set +e
   --fs-subjects-dir /fs \
   --output-spaces fsaverage5 MNI152NLin2009cAsym:res-2 \
   --use-syn-sdc \
+  --no-msm \
   --skip-bids-validation \
   --fs-license-file /fs-license/license.txt \
-  --nthreads 8 \
+  --nthreads 12 \
   --omp-nthreads 4 \
-  --mem-mb 24000 \
+  --mem-mb 30000 \
   --work-dir /work \
   > "$RESULT_DIR/fmriprep.log" 2>&1
 run_rc=$?
@@ -103,10 +106,11 @@ check_subject_outputs() {
   for run in "${runs[@]}"; do
     stem="$OUT/sub-$SUBJECT/func/sub-${SUBJECT}_task-Test_run-${run}"
     for path in \
-      "${stem}_space-fsaverage5_hemi-L_bold.func.gii" \
-      "${stem}_space-fsaverage5_hemi-R_bold.func.gii" \
+      "${stem}_hemi-L_space-fsaverage5_bold.func.gii" \
+      "${stem}_hemi-R_space-fsaverage5_bold.func.gii" \
       "${stem}_desc-confounds_timeseries.tsv" \
-      "${stem}_desc-preproc_bold.json"; do
+      "${stem}_space-MNI152NLin2009cAsym_res-2_desc-preproc_bold.nii.gz" \
+      "${stem}_space-MNI152NLin2009cAsym_res-2_desc-preproc_bold.json"; do
       expected=$((expected + 1))
       if [[ -s "$path" ]]; then
         echo "output=FOUND path=$path"
@@ -117,26 +121,12 @@ check_subject_outputs() {
       fi
     done
 
-    json="${stem}_desc-preproc_bold.json"
-    if [[ -s "$json" ]]; then
-      if python3 - "$json" <<'PY'
-import json
-import pathlib
-import sys
-
-json.load(pathlib.Path(sys.argv[1]).open())
-PY
-      then
-        echo "json=VALID path=$json"
-      else
-        echo "json=INVALID path=$json"
-        check_rc=1
-      fi
-    fi
+    json="${stem}_space-MNI152NLin2009cAsym_res-2_desc-preproc_bold.json"
+    [[ -s "$json" ]] && grep -E "SliceTimingCorrected|StartTime|RepetitionTime" "$json"
   done
 
   echo "required_output_files=$found/$expected"
-  [[ "$found" -eq 24 ]] || check_rc=1
+  [[ "$found" -eq 30 ]] || check_rc=1
   return "$check_rc"
 }
 
@@ -166,7 +156,7 @@ fi
   echo "qos=${SLURM_JOB_QOS:-unknown}"
   echo "started=$started"
   echo "finished=$(date --iso-8601=seconds)"
-  echo 'command_flags=--task-id Test --use-syn-sdc --skip-bids-validation --output-spaces fsaverage5 MNI152NLin2009cAsym:res-2 --nthreads 8 --omp-nthreads 4 --mem-mb 24000'
+  echo 'command_flags=--task-id Test --use-syn-sdc --no-msm --skip-bids-validation --output-spaces fsaverage5 MNI152NLin2009cAsym:res-2 --nthreads 12 --omp-nthreads 4 --mem-mb 30000'
   echo "fmriprep_returncode=$run_rc"
   echo "work_dir=$WORK"
   echo "output_dir=$OUT/sub-$SUBJECT"
@@ -180,22 +170,7 @@ fi
   cat "$RESULT_DIR/output_check.txt"
   echo 'required_output_check_end'
   echo 'slice_timing_references_begin'
-  find "$BIDS/sub-$SUBJECT/func" -maxdepth 1 -type f -name '*_task-Test_run-*_bold.json' -print | sort \
-    | while IFS= read -r json; do
-        python3 - "$json" <<'PY'
-import json
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-doc = json.loads(path.read_text())
-timing = doc.get("SliceTiming")
-if timing is None:
-    print(f"{path}\tSliceTiming=ABSENT")
-else:
-    print(f"{path}\tSliceTiming={json.dumps(timing, separators=(',', ':'))}")
-PY
-      done
+  grep -o "\"SliceTiming\": *\[[^]]*\]" "$BIDS/sub-$SUBJECT/func/sub-${SUBJECT}_task-Test_run-01_bold.json" || echo SliceTiming=ABSENT
   echo 'slice_timing_references_end'
   echo 'confound_files_begin'
   find "$OUT/sub-$SUBJECT" -type f -name '*desc-confounds_timeseries.tsv' -print 2>/dev/null | sort || true

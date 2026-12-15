@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # I0 item 7: private, unprivileged Apptainer install and fMRIPrep sandbox.
 # Preparation parent: 9089102ae; no setuid, root, system path, SIF, or FUSE mount.
-# The image source is Docker Hub nipreps/fmriprep:23.2.0; the Docker manifest
+# The image source is Docker Hub nipreps/fmriprep:25.2.8; the Docker manifest
 # digest and build log are recorded by the job before the sandbox is built.
 # Submit with: cat this-file /etc/ssl/certs/ca-certificates.crt | sbatch -
 
@@ -11,8 +11,8 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=04:00:00
-# Keep the active dl380 lane and active 5860 lane untouched; dl380p is idle CPU-only.
-#SBATCH --exclude=dl380-dl380-proxmox,gpuorangefs-5860-proxmox
+# dl380p and 5860 host the CI runners; dl380 is left to the active lane.
+#SBATCH --exclude=dl380-dl380-proxmox,dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --output=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%x-%j.out
 #SBATCH --error=/orangefs/training/claude/tribe-music/receipts/fmriprep/slurm-%x-%j.err
 
@@ -20,7 +20,7 @@ set -euo pipefail
 
 BASE=/orangefs/training/claude/tribe-music
 TOOLS="$BASE/tools/apptainer"
-IMAGE="$BASE/images/fmriprep-23.2.0"
+IMAGE="$BASE/images/fmriprep-25.2.8"
 RESULT_ROOT="$BASE/receipts/fmriprep/setup"
 RESULT_DIR="$RESULT_ROOT/job-${SLURM_JOB_ID}"
 PKG="$TOOLS/cache/apptainer_1.6.0_amd64.deb"
@@ -127,7 +127,7 @@ token_url = "https://auth.docker.io/token?" + urllib.parse.urlencode({
 with urllib.request.urlopen(token_url, timeout=60) as response:
     token = json.load(response)["token"]
 request = urllib.request.Request(
-    "https://registry-1.docker.io/v2/nipreps/fmriprep/manifests/23.2.0",
+    "https://registry-1.docker.io/v2/nipreps/fmriprep/manifests/25.2.8",
     method="HEAD",
     headers={
         "Authorization": f"Bearer {token}",
@@ -149,7 +149,7 @@ case "$DOCKER_DIGEST" in
   sha256:*) : ;;
   *) echo "could not resolve Docker manifest digest" >&2; exit 2 ;;
 esac
-printf 'docker_reference=docker://nipreps/fmriprep:23.2.0\ndocker_manifest_digest=%s\n' \
+printf 'docker_reference=docker://nipreps/fmriprep:25.2.8\ndocker_manifest_digest=%s\n' \
   "$DOCKER_DIGEST" > "$RESULT_DIR/image-digest.txt"
 
 if [[ -e "$IMAGE" ]]; then
@@ -159,7 +159,7 @@ if [[ -e "$IMAGE" ]]; then
   }
 else
   mkdir -p "$(dirname "$IMAGE")"
-  "$APP" build --userns --sandbox "$IMAGE" 'docker://nipreps/fmriprep:23.2.0' \
+  "$APP" build --userns --sandbox "$IMAGE" 'docker://nipreps/fmriprep:25.2.8' \
     > "$RESULT_DIR/apptainer-build.log" 2>&1
 fi
 
@@ -187,7 +187,7 @@ grep -Eo 'Digest: sha256:[0-9a-f]+' "$RESULT_DIR/apptainer-build.log" \
   echo 'smoke_version_end'
   echo 'smoke_help_syn_sdc_begin'
   "$APP" exec --userns \
-    "$IMAGE" fmriprep --help | grep -i syn-sdc
+    "$IMAGE" fmriprep --help | grep -iE 'syn-sdc|no-msm|--force|fs-subjects-dir|mem-mb'
   echo 'smoke_help_syn_sdc_end'
   echo "finished=$(date --iso-8601=seconds)"
 } | tee "$RESULT_DIR/receipt.txt"
