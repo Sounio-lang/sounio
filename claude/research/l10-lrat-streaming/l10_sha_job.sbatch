@@ -16,8 +16,16 @@
 # L10: both checkers agree on every proof and at least 500 seeded mutations.
 # C++23 miters compare round states before common fixed-IV feed-forward.
 # No extraction from Sounio. A timeout is censored. Preserve every disagreement.
+# L9b: the Antigravity pair (as, at) has log-log slope 1.0 +/- 0.2 of internal
+# check time versus H; the Codex Sounio checker (cs) exceeds 1.2, because job
+# 39491 measured it superlinear from w=24.
+# L10b: all four checkers give the same accept/refuse verdict on every completed
+# proof and on at least 500 seeded mutations.
+# Model: verdicts depend only on the CNF and proof bytes; as, at and ct cost is
+# linear in hints H.
 set -Eeuo pipefail
 pin=5667f17d3f477db816dfd4b2739b5c7411dc4e06
+agy=c45ea5b225edb181ea3ad97a5f6b3ffa94fd508e
 root=/orangefs/training/claude/l10-lrat-closing
 export work=/tmp/l10-sha-$SLURM_JOB_ID out=$root/sha-$SLURM_JOB_ID
 mkdir "$work" "$out"
@@ -41,38 +49,71 @@ sha256sum -c binaries.sha256
 awk 'f{print} /^__CA_BUNDLE__$/{f=1}' "$0" > ca.crt
 grep -q 'BEGIN CERTIFICATE' ca.crt
 git init -q src
-git -C src -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
-git -C src checkout -q --detach FETCH_HEAD
-test "$(git -C src rev-parse HEAD)" = "$pin"
+git -C src -c http.sslCAInfo="$work/ca.crt" fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin" "$agy"
+checkout() {
+    local dir=$1 rev=$2
+    if [[ $dir != src ]]; then
+        git init -q "$dir"
+        echo "$work/src/.git/objects" > "$dir/.git/objects/info/alternates"
+        cp src/.git/shallow "$dir/.git/shallow"
+    fi
+    git -C "$dir" checkout -q --detach "$rev"
+    test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+    echo "$dir $rev" | tee -a "$out/heads"
+}
+checkout src "$pin"
+checkout agy "$agy"
 echo "$pin" > "$out/head"
 D=claude/research/l10-lrat-streaming
-export compare=$work/src/$D/compare.sh checkers='cs ct' limit=2h
-(
-    cd src
-    export SOUNIO_STDLIB_PATH=$PWD/stdlib
-    bash scripts/lib/materialize_madaros_prebuilt.sh
-    export MADAROS_RAW_BIN=$PWD/bin/madaros-linux-x86_64
+export compare=$work/src/$D/compare.sh checkers='cs ct as at' limit=2h
+for arm in src agy; do
+    (cd "$arm"; bash scripts/lib/materialize_madaros_prebuilt.sh
+     echo 'b1f4d8f038624c5276eedc249297c316533fe535950ef488df60a1fecbfda870  bin/madaros-linux-x86_64' | sha256sum -c -)
+done
+compile() (
+    cd "$work/$1"
+    export MADAROS_RAW_BIN=$2 SOUNIO_STDLIB_PATH=$PWD/stdlib
     ./bin/souc info
-    sha256sum "$MADAROS_RAW_BIN" claude/research/2026-12-07-lrat-streaming-prediction-codex.md
-    ./bin/souc compile "$D/lrat_streaming_cli.sio" -o "$work/bin/cs" --science-boundary off
-) > "$out/compile.log" 2>&1
+    ./bin/souc check "$3" --science-boundary off
+    ./bin/souc compile "$3" -o "$work/bin/$4" --science-boundary off
+    test -x "$work/bin/$4"
+)
+compiler=$work/src/bin/madaros-linux-x86_64
+sha256sum "$compiler" src/claude/research/2026-12-07-lrat-streaming-prediction-codex.md > "$out/compilers.sha256"
+compile src "$compiler" "$D/lrat_streaming_cli.sio" cs > "$out/compile-cs.log" 2>&1
+compile agy "$compiler" tools/lrat/lrat_stream_check.sio as > "$out/compile-as.log" 2>&1
+cat "$out/compilers.sha256" "$out/compile-cs.log" "$out/compile-as.log" > "$out/compile.log"
 sha256sum bin/* > "$out/tools.sha256"
 rec pinned
 solve() {
-    local label=r$1-$2 rc=0 status
+    local label=r$1-$2 rc=0 status size=0
     local cnf=data/$label.cnf proof=data/$label.lrat
     bin/generator sha "$1" "$2" "$cnf"
     cp "$cnf" "$out/"
     sha256sum "$cnf" > "$out/$label.sha256"
-    bin/usage "$label" "$out/$label.usage" --stdout "$out/$label.solver" --stderr "$out/$label.err" -- \
-        timeout -k 15s 2h bin/cadical --lrat=true --binary=false "$cnf" "$proof" || rc=$?
+    (
+        ulimit -f 12582912
+        exec bin/usage "$label" "$out/$label.usage" --stdout "$out/$label.solver" --stderr "$out/$label.err" -- \
+            timeout -k 15s 2h bin/cadical --lrat=true --binary=false "$cnf" "$proof"
+    ) || rc=$?
+    if [[ -f $proof ]]; then size=$(stat -c '%s' "$proof"); fi
     case $rc in
-        20) test -s "$proof"; grep -q '^s UNSATISFIABLE' "$out/$label.solver"; status=UNSAT;;
-        10) status=SAT;;
-        124|137) status=CENSORED;;
-        *) status=ERROR;;
+        20)
+            if ((size >= 12884901888)); then
+                rm -f "$proof"
+                status=CENSORED-DISK
+            else
+                test -s "$proof"
+                grep -q '^s UNSATISFIABLE' "$out/$label.solver"
+                status=UNSAT
+            fi
+            ;;
+        10) rm -f "$proof"; status=SAT;;
+        124|137) rm -f "$proof"; status=CENSORED;;
+        153) rm -f "$proof"; status=CENSORED-DISK;;
+        *) rm -f "$proof"; status=ERROR;;
     esac
-    echo "$label $status $rc" | tee "$out/$label.status"
+    echo "$label $status $rc $size" | tee "$out/$label.status"
     if [[ $status == UNSAT ]]; then
         sha256sum "$proof" >> "$out/$label.sha256"
         gzip -1c "$proof" > "$out/$label.lrat.gz"
@@ -102,7 +143,7 @@ if ((${#proofs[@]})); then
     cat "$out"/r*-*.tsv > "$out/rows.tsv"
     awk '$2!="valid"{n++;s[$5]++} END{print n,s["AGREE"]+0,s["ANOMALY"]+0,s["CENSORED"]+0,s["ERROR"]+0}' "$out/rows.tsv" | tee "$out/mutations"
     rec "mutations-$(tr ' ' '-' < "$out/mutations")"
-    for f in "$out"/r*-valid-6/{cs,ct}.out; do echo "$f"; cat "$f"; done > "$out/times"
+    for f in "$out"/r*-valid-6/{cs,ct,as,at}.out; do echo "$f"; cat "$f"; done > "$out/times"
 else
     rec no-completed-proofs
 fi
