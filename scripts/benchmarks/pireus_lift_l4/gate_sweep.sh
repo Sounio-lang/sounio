@@ -4,7 +4,34 @@ here=$(cd "$(dirname "$0")" && pwd)
 dir=${2:?supply a fresh directory}
 mkdir -p "$dir"
 dir=$(cd "$dir" && pwd)
+gates=(current robust)
+extra=()
+if [[ ${3:-} == --provisional ]]; then
+  gates=(robust provisional)
+  extra=(--provisional)
+fi
 case $1 in
+  canary)
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    gcc -O3 -fopenmp -DSESSION_PRIOR=37 "$here/gate_oracle.c" -lm -o "$scratch/oracle"
+    cd "$scratch"
+    ./oracle --provisional
+    mv provisional-plateau.bin "$dir/canary.bin"
+    ;;
+  check-prior)
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    cd "$scratch"
+    # Translate the initial session and every target by 37 on scratch PTX.
+    for panel in normal stress; do
+      sed 's/mov.s64 %a0, 0;/mov.s64 %a0, 37;\n    st.global.s64 [%out+56], %a0;/;s/add.s64 %err, %err, 5;/add.s64 %err, %err, 42;/' \
+        "$dir/provisional-plateau-$panel.ptx" >"grid-pure-$panel.ptx"
+    done
+    echo "MODEL canary provisional-plateau"
+    "$dir/events" --provisional-gate <"$dir/canary.bin"
+    echo PRIOR_PASS
+    ;;
   build)
     cd "$here/../../.."
     export SOUNIO_STDLIB_PATH=$PWD/stdlib
@@ -13,10 +40,11 @@ case $1 in
     "${MADAROS:?set to rebuilt Madaros}" --check "$src"
     "$MADAROS" --native-v2-compile "$src" "$dir/events"
     chmod +x "$dir/events"
-    for gate in current robust; do
+    for gate in "${gates[@]}"; do
       for scene in clean spike step plateau; do
         opts=(--emit-pireus-d-persistent --generalize --direct2d --adaptive --dispersion "--gate-$scene")
-        if [[ $gate == robust ]]; then opts+=(--robust-gate); fi
+        if [[ $gate != current ]]; then opts+=(--robust-gate); fi
+        if [[ $gate == provisional ]]; then opts+=(--provisional); fi
         "$MADAROS" "${opts[@]}" >"$dir/$gate-$scene-normal.ptx"
         "$MADAROS" "${opts[@]}" --stress >"$dir/$gate-$scene-stress.ptx"
       done
@@ -25,7 +53,7 @@ case $1 in
   oracle|scores)
     gcc -O3 -fopenmp "$here/gate_$1.c" -lm -o "$dir/$1"
     cd "$dir"
-    "./$1"
+    "./$1" "${extra[@]}"
     ;;
   run|reverse|controls)
     scratch=$(mktemp -d)
@@ -34,7 +62,7 @@ case $1 in
     if [[ $1 == controls ]]; then
       for word in 6 8 10 18; do
         p=grid-pure-normal.ptx
-        cp "$dir/robust-spike-normal.ptx" "$p"
+        cp "$dir/${gates[1]}-spike-normal.ptx" "$p"
         case $word in
           6) sed -i '/st.global.s64 \[%in+48\]/i\    @%reject add.s64 %a0, %a0, 1;' "$p" ;;
           8) sed -i '/@%reject mov.b64 %a2, %saved2;/d' "$p" ;;
@@ -42,23 +70,38 @@ case $1 in
           18) sed -i '/@%reject mov.b64 %ema, %prior_ema;/d' "$p" ;;
         esac
         rc=0
-        "$dir/events" --gate-sweep <"$dir/robust-spike.bin" >check.log || rc=$?
+        "$dir/events" --gate-sweep <"$dir/${gates[1]}-spike.bin" >check.log || rc=$?
         test "$rc" = 9
         grep -Fx "CPU_DIFF window lane word 64 0 $word" check.log
       done
+      if [[ ${3:-} == --provisional ]]; then
+        # Corrupt either side of the first provisional transfer.
+        for word in 6 7; do
+          cp "$dir/provisional-step-normal.ptx" "$p"
+          sed -i "/write_overlay:/a\\    add.s64 %a0, %a0, 1;" "$p"
+          if [[ $word == 7 ]]; then
+            sed -i '/add.s64 %a0, %a0, 1;/d; /sub.s64 %a1, %session, %a0;/a\    add.s64 %a1, %a1, 1;' "$p"
+          fi
+          rc=0
+          "$dir/events" --provisional-gate <"$dir/provisional-step.bin" >check.log || rc=$?
+          test "$rc" = 9
+          grep -Fx "CPU_DIFF window lane word 68 0 $word" check.log
+        done
+      fi
       echo CONTROLS_PASS
       exit 0
     fi
-    gates=(current robust)
     scenes=(clean spike step plateau)
-    if [[ $1 == reverse ]]; then gates=(robust current); scenes=(plateau step spike clean); fi
+    if [[ $1 == reverse ]]; then gates=("${gates[1]}" "${gates[0]}"); scenes=(plateau step spike clean); fi
     for scene in "${scenes[@]}"; do
       for gate in "${gates[@]}"; do
         m=$gate-$scene
         echo "MODEL $1 $m"
         cp "$dir/$m-normal.ptx" grid-pure-normal.ptx
         cp "$dir/$m-stress.ptx" grid-pure-stress.ptx
-        "$dir/events" --gate-sweep <"$dir/$m.bin"
+        host=--gate-sweep
+        if [[ $gate == provisional ]]; then host=--provisional-gate; fi
+        "$dir/events" "$host" <"$dir/$m.bin"
       done
     done
     ;;

@@ -8,16 +8,20 @@ typedef I Row[19];
 static Row audit[368][256];
 static I latent[368][256];
 static FILE *metrics;
+#ifndef SESSION_PRIOR
+#define SESSION_PRIOR 0
+#endif
 static I floor_div(I x,I d) { return x/d-(x%d<0); }
 static I max_i(I x,I y) { return x>y?x:y; }
 static I min_i(I x,I y) { return x<y?x:y; }
 
-static void panel(int stress,int steps,int scenario,int robust) {
+static void panel(int stress,int steps,int scenario,int mode) {
+    int robust=mode!=0, provisional=mode==2;
     memset(audit,0,sizeof audit);
     int lanes=steps==4000?250:256;
     #pragma omp parallel for num_threads(12)
     for(int i=0;i<lanes;i++) {
-        I state[6]={0,0,0,0,5,0}, ema=1024, streak=0, evidence=0;
+        I state[6]={SESSION_PRIOR,0,0,0,5,0}, ema=1024, streak=0, evidence=0;
         I amp=64LL<<(i%5), length=1LL<<(2*((i/5)%4));
         U seed=7471104+stress*512+(steps==250)*256+i;
         for(int w=0;w<368;w++) {
@@ -35,13 +39,13 @@ static void panel(int stress,int steps,int scenario,int robust) {
                 int active=age>=0 && (scenario==STEP ||
                     (age<length*steps && (scenario==PLATEAU ||
                     (scenario==SPIKE && j==steps-1))));
-                I y=5+noise+(active?amp:0);
-                I err=y-a[4]-a[0]-a[3];
+                I y=5+SESSION_PRIOR+noise+(active?amp:0);
+                I err=y-a[4]-a[0]-a[1]-a[3];
                 I truth=err-((scenario!=STEP && active)?amp:0);
                 clean_sse+=truth*truth;
                 a[17]+=err*err;
                 sum+=y-a[4];
-                I anchor=y-state[4]-state[0]-state[3];
+                I anchor=y-state[4]-state[0]-state[1]-state[3];
                 up+=anchor>gate/2;
                 down+=anchor<-(gate/2);
                 trip|=llabs(err)>gate;
@@ -58,28 +62,36 @@ static void panel(int stress,int steps,int scenario,int robust) {
                 ema=prior;
             } else {
                 memcpy(state,a,sizeof state);
-                I shift=sum-state[0]*steps;
+                I shift=sum-(state[0]+state[1])*steps;
+                if(provisional && state[1] && llabs(sum-state[0]*steps)<=16*steps) {
+                    state[1]=state[2]=state[3]=state[5]=0;
+                    shift=0;
+                }
                 if(llabs(shift)<32*steps || shift*streak<0) evidence=streak=0;
                 if(llabs(shift)>=32*steps) {
                     streak+=shift>0?1:-1;
                     evidence+=sum;
                     if(llabs(streak)==4) {
-                        state[0]=(evidence+(evidence<0?-2:2)*steps)/(4*steps);
+                        I level=(evidence+(evidence<0?-2:2)*steps)/(4*steps);
+                        if(provisional) state[1]=level-state[0];
+                        else state[0]=level;
                         evidence=streak=state[2]=state[3]=state[5]=0;
                     }
                 }
             }
             memcpy(a+6,state,sizeof state);
-            a[12]=w+1; a[13]=reject; a[14]=state[0]; a[15]=streak;
+            a[12]=w+1; a[13]=reject; a[14]=state[0]+state[1]; a[15]=streak;
             a[16]=evidence; a[18]=ema;
             latent[w][i]=clean_sse;
         }
     }
 }
-int main(void) {
-    for(int r=0;r<2;r++) for(int z=0;z<4;z++) {
+int main(int argc,char **argv) {
+    int compare=argc==2 && strcmp(argv[1],"--provisional")==0;
+    for(int r=compare;r<2+compare;r++) for(int z=0;z<4;z++) {
+        if(SESSION_PRIOR && (r!=2 || z!=PLATEAU)) continue;
         char path[64];
-        snprintf(path,sizeof path,"%s-%s.bin",r?"robust":"current",names[z]);
+        snprintf(path,sizeof path,"%s-%s.bin",r==2?"provisional":r?"robust":"current",names[z]);
         char side[80]; snprintf(side,sizeof side,"%s.latent",path);
         metrics=fopen(side,"wb"); assert(metrics);
         FILE *out=fopen(path,"wb");

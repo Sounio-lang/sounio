@@ -1,4 +1,5 @@
 # Consume stdout of run followed by reverse. Host ns include completion.
+/^MODEL canary / { exit }
 $1=="MODEL" { order=$2; model=$3 }
 /^CASE / { panel=$2; lanes=$3 }
 /^RESIDENT_PASS$/ { passes++ }

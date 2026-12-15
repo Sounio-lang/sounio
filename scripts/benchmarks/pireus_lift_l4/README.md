@@ -507,3 +507,48 @@ using pre-update predictions. GPU audit verifies observed SSE and boundary
 states, not latent SSE. Following RMSE covers 65 through 64+L. Step RMSE
 uses 65–68. Reports retain rejected windows. A transfer count includes
 the return from a plateau. The first transfer is -1 if none occurred.
+
+### Reversible provisional memory
+
+The same direct-form G robust gate supports a fourth layer with
+`--provisional`. Run from the repository root with a rebuilt compiler
+and an allocated GPU for run, reverse, controls and check-prior.
+
+```sh
+set -e
+b=scripts/benchmarks/pireus_lift_l4
+d=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$b/gate_sweep.sh" build "$d" --provisional
+"$b/gate_sweep.sh" oracle "$d" --provisional
+"$b/gate_sweep.sh" canary "$d"
+"$b/gate_sweep.sh" scores "$d" --provisional >"$d/recovery.csv"
+awk -f "$b/provisional_summary.awk" "$d/recovery.csv"
+for task in run reverse controls check-prior; do
+  "$b/gate_sweep.sh" "$task" "$d" --provisional >"$d/$task.log"
+done
+awk -v gates=1 -f "$b/generalize_timing.awk" "$d/run.log" "$d/reverse.log"
+```
+
+The permanent session stays in a0. The previously unused a1 stores one
+provisional displacement. Predictions use core + a0 + a1 + fast. Four
+accepted same-direction windows transfer the rounded level minus a0 to
+a1, replacing any previous displacement. A rejected window preserves both
+coordinates. An accepted mean offset from the core within 16 units of a0
+retires the displacement and clears fast correction and pending evidence.
+The mean absolute error keeps adapting on accepted windows. No hypothesis
+is promoted to permanent storage in this experiment.
+
+The live ABI remains 88 bytes per lane. Audit word 6 is the permanent
+session, 7 the displacement and 14 their sum. COMMITS counts changes in
+that sum, including retirement. The host also checks the initial session
+against every candidate and committed session. The additional canary
+translates the initial session and all targets by 37 in scratch PTX and
+uses a separately generated CPU reference. It is excluded from timing.
+
+For plateaus, recovery window 1 starts immediately after the last-sample
+return in window 64+L. The near and exact columns measure the first complete
+window ending with effective level within 16 units of the initial session
+and exactly equal to it, respectively. Output includes the fast correction.
+Missing crossings use -1. RMSE intervals are the first complete window,
+windows 1–4 and windows 5–16. The raw SSE columns use the same scoring
+intervals for other scenarios, but only plateaus have a return event.

@@ -52,7 +52,7 @@ fn submit_windows(t: &CudaTimedLaunch, q: &CudaQueue, kernel: i64, grid: i64,
 }
 
 fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n: i64,
-    stress: bool, phases: bool, gates: bool) -> bool with IO, Mut, Panic, Div {
+    stress: bool, phases: bool, gates: bool, overlay: bool) -> bool with IO, Mut, Panic, Div {
     var origin: [i64; 6] = [0; 6]
     origin[0] = if stress { 262149 } else { 0 - 9 }
     origin[1] = 2
@@ -83,6 +83,13 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
                 if read_i64(host, row + 4) != 5 || read_i64(host, row + 10) != 5 { return false }
                 let prev = offset - 256 * s.words
                 var prior_session: i64 = 0
+                if overlay {
+                    // Row 14 is the effective level. The original session never moves.
+                    let initial = read_i64(refbuf, (i % 256) * s.words)
+                    if read_i64(host,row) != initial || read_i64(host,row+6) != initial { return false }
+                    if read_i64(host,row+14) != initial + read_i64(host,row+7) { return false }
+                    prior_session = initial
+                }
                 if w > 0 { prior_session = read_i64(refbuf, prev + 14) }
                 if read_i64(host, row + 14) != prior_session {
                     if status != 0 || (!sweep && w != 35 && w != 148) || read_i64(host,row+11) != 0 { return false }
@@ -193,7 +200,8 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     let adaptive = arg_count() > 0 && get_arg(0) == "--adaptive"
     let direct = arg_count() > 0 && get_arg(0) == "--direct2d"
     let phases = arg_count() > 0 && get_arg(0) == "--six-phase"
-    let gates = arg_count() > 0 && get_arg(0) == "--gate-sweep"
+    let overlay = arg_count() > 0 && get_arg(0) == "--provisional-gate"
+    let gates = overlay || arg_count() > 0 && get_arg(0) == "--gate-sweep"
     let sweep = gates || phases || arg_count() > 0 && get_arg(0) == "--generalize"
     let single = sweep || planes || bare || adaptive || direct
     let tiers = single || arg_count() > 0 && get_arg(0) == "--three-tier"
@@ -241,8 +249,8 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
                 if !resident_init(&!plain,&q,steps,n) || !resident_init(&!replay,&q,steps,n) { return 7 }
                 let kernel = if mode == 0 { f0 } else { f1 }
                 if !resident_case(&t,&q,&api,&plain,&replay,kernel,n,ts) { return 8 }
-                if !verify_resident(&plain,&t,host,refbuf,n,stress,phases,gates) { return 9 }
-                if !verify_resident(&replay,&t,host,refbuf,n,stress,phases,gates) { return 10 }
+                if !verify_resident(&plain,&t,host,refbuf,n,stress,phases,gates,overlay) { return 9 }
+                if !verify_resident(&replay,&t,host,refbuf,n,stress,phases,gates,overlay) { return 10 }
                 mode = mode + 1
             }
             shape = shape + 1
