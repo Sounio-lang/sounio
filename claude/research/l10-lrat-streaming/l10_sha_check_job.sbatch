@@ -18,7 +18,7 @@
 # give the same accept/refuse verdict on 504 seeded mutations of r4-I1; as and
 # at have log-log slope 1.0 +/- 0.2 of internal check time versus H.
 set -Eeuo pipefail
-labels='r4-I1 r4-I2 r8-I1 r8-I2 r16-I1'
+labels='r16-I2 r32-I1 r64-I1'
 pin=5667f17d3f477db816dfd4b2739b5c7411dc4e06
 agy=c45ea5b225edb181ea3ad97a5f6b3ffa94fd508e
 root=/orangefs/training/claude/l10-lrat-closing
