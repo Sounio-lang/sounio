@@ -1,0 +1,1 @@
+Adds `experiments/tribe_music_g0/`, a synthetic gate that checks the bias of the estimators used for residual fingerprinting before they are applied to real fMRI data. The simulator and analyzers are written in Sounio with C++23 twins. No compiler, runtime or stdlib file changes.

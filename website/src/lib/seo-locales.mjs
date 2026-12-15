@@ -319,6 +319,20 @@ export function isIndexableUrl(pathname) {
 }
 
 /**
+ * Href for a shell page from a given locale. Use the locale URL only when
+ * that URL is indexable. Otherwise use the English URL. A built stub that
+ * is noindex (for example `/pt/install/`) is not a crawl target.
+ *
+ * @param {string} bare trailing-slash path without a locale prefix
+ * @param {string} locale
+ */
+export function indexableLocalePath(bare, locale) {
+  const candidate = localizedPath(bare, locale);
+  if (isIndexableUrl(candidate)) return candidate;
+  return localizedPath(bare, 'en');
+}
+
+/**
  * @param {string} pathname
  * @returns {{ hreflang: string, href: string }[]}
  */

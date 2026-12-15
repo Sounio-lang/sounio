@@ -9,9 +9,14 @@
  * Every built page must have one H1. Learn pages must carry TechArticle
  * and a BreadcrumbList taken from the visible breadcrumb. SoftwareApplication
  * stays on the home page. SoftwareSourceCode is on the home page and
- * /learn/getting-started/. /language/ carries one ComputerLanguage whose
- * alternateName and sameAs reuse the former-name constants. /learn/ and
+ * /learn/getting-started/. /language/ carries one ComputerLanguage. Its
+ * sameAs keeps the former-release URL. alternateName is not the former name.
+ * /learn/ and
  * /learn/getting-started/ show the research-language status line.
+ * Every built page, other than a redirect stub, has an <a href> to the
+ * indexable install URL outside any <astro-island>, with the locale's
+ * nav_install label. Every /learn page also has the install CTA
+ * (data-learn-install) linking to that URL and to getting-started.
  */
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -24,14 +29,14 @@ import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
 import { EFFECT_CHECKER_ALGEBRAIC_FAQ, algebraicFaqFor } from '../src/lib/effect-system-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
-import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, computerLanguage } from '../src/lib/structured-data.mjs';
+import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, COMPUTER_LANGUAGE_URL, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, PERSON_ID, computerLanguage } from '../src/lib/structured-data.mjs';
 import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
 
 // seo-locales resolves content from cwd. Astro and `npm --prefix website`
 // already start there. This command is also run from the repo root.
 const website = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 chdir(website);
-const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname, isIndexableUrl } = await import('../src/lib/seo-locales.mjs');
+const { barePath, localeFromPath, isRedirectPath, absoluteUrl, htmlLang, canonicalPathname, isIndexableUrl, indexableLocalePath } = await import('../src/lib/seo-locales.mjs');
 
 const dist = path.join(website, 'dist');
 const TITLE_MIN = 30;
@@ -214,6 +219,52 @@ function elementText(node) {
   return parts.join('').replace(/\s+/g, ' ').trim();
 }
 
+function gettingStartedHref(locale) {
+  return locale === 'en' ? '/learn/getting-started/' : `/${locale}/learn/getting-started/`;
+}
+
+// Anchors and the learn CTA that are in the server HTML, not inside an island.
+function staticLinkFacts(html) {
+  const anchors = [];
+  let cta = null;
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.nodeName === 'astro-island') return;
+    if (!cta && (node.attrs || []).some((item) => item.name === 'data-learn-install')) cta = node;
+    if (node.nodeName === 'a') {
+      const href = (node.attrs || []).find((item) => item.name === 'href')?.value ?? '';
+      anchors.push({ href, text: elementText(node) });
+      return;
+    }
+    for (const child of node.childNodes || []) walk(child);
+    if (node.content) walk(node.content);
+  }
+  walk(parse(html));
+  return { anchors, cta };
+}
+
+function installLinkErrors(route, html, label, expectedInstall) {
+  const found = [];
+  const { anchors, cta } = staticLinkFacts(html);
+  if (!anchors.some((anchor) => anchor.href === expectedInstall && anchor.text === label)) {
+    found.push(`${route}: missing server-rendered <a href="${expectedInstall}">${label}</a> outside astro-island`);
+  }
+  if (!barePath(route).startsWith('/learn/')) return found;
+  if (!cta) {
+    found.push(`${route}: learn page is missing the install CTA`);
+    return found;
+  }
+  const links = anchorsIn(cta);
+  if (!links.some((anchor) => anchor.href === expectedInstall)) {
+    found.push(`${route}: learn install CTA does not link to ${expectedInstall}`);
+  }
+  const started = gettingStartedHref(localeFromPath(route));
+  if (!links.some((anchor) => anchor.href === started)) {
+    found.push(`${route}: learn install CTA is missing ${started}`);
+  }
+  return found;
+}
+
 function anchorsIn(node) {
   const found = [];
   function walk(current) {
@@ -382,11 +433,33 @@ function selfTest() {
   assert.equal(languageNode['@type'], 'ComputerLanguage');
   assert.equal(languageNode['@id'], COMPUTER_LANGUAGE_ID);
   assert.equal(languageNode.name, 'Sounio');
-  assert.equal(languageNode.alternateName, FORMER_LANGUAGE_NAME);
+  assert.equal('alternateName' in languageNode, false);
+  assert.equal(languageNode.url, COMPUTER_LANGUAGE_URL);
   assert.deepEqual(languageNode.sameAs, [FORMER_RELEASE_URL]);
   assert.equal('softwareVersion' in languageNode, false);
   assert.equal(COMPILER_VERSION.test(JSON.stringify(languageNode)), false);
   assert.equal(COMPILER_VERSION.test(RESEARCH_STATUS), false);
+  assert.equal(indexableLocalePath('/install/', 'en'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'pt'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'el'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'zh'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'ja'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'es'), '/install/');
+  assert.equal(indexableLocalePath('/install/', 'zh-hk'), '/install/');
+  assert.equal(isIndexableUrl('/install/'), true);
+  assert.equal(isIndexableUrl('/pt/install/'), false);
+  const islandOnly = '<main><astro-island><a href="/install/">Install</a></astro-island></main>';
+  assert.equal(installLinkErrors('/', islandOnly, 'Install', '/install/').some((error) => error.includes('astro-island')), true);
+  const header = '<header><a href="/install/">Install</a></header><astro-island><a href="/other/">Install</a></astro-island>';
+  assert.deepEqual(installLinkErrors('/language/', header, 'Install', '/install/'), []);
+  const learn = `${header}<nav data-learn-install><a href="/install/">Install Sounio</a><a href="/learn/getting-started/">Getting Started</a></nav>`;
+  assert.deepEqual(installLinkErrors('/learn/effects/', learn, 'Install', '/install/'), []);
+  const learnIsland = '<header><a href="/install/">Install</a></header><astro-island><nav data-learn-install><a href="/install/">Install Sounio</a><a href="/learn/getting-started/">Getting Started</a></nav></astro-island>';
+  assert.equal(installLinkErrors('/learn/', learnIsland, 'Install', '/install/').some((error) => error.includes('CTA')), true);
+  const ptLearn = '<a href="/install/" hreflang="en">Instalar</a><nav data-learn-install><a href="/install/">Instalar Sounio</a><a href="/pt/learn/getting-started/">Primeiros passos</a></nav>';
+  assert.deepEqual(installLinkErrors('/pt/learn/', ptLearn, 'Instalar', '/install/'), []);
+  const ptWrong = '<a href="/pt/install/">Instalar</a><nav data-learn-install><a href="/pt/install/">Instalar Sounio</a><a href="/pt/learn/getting-started/">Primeiros passos</a></nav>';
+  assert.equal(installLinkErrors('/pt/learn/', ptWrong, 'Instalar', '/install/').some((error) => error.includes('/install/')), true);
   assert.equal(descriptionOf('<meta name="description" content="Knowledge&lt;T&gt; stays quoted.">'), 'Knowledge<T> stays quoted.');
   assert.equal(descriptionOf('<meta name="description" content="Knowledge<T> stays quoted.">'), 'Knowledge<T> stays quoted.');
   assert.equal(RESERVED_SCHEMA_IDS.has(COMPUTER_LANGUAGE_ID), false);
@@ -583,9 +656,16 @@ errors.push(...await effectSystemLocaleSourceErrors());
 
 const i18nDir = path.join(website, 'src/i18n');
 const i18nFiles = (await readdir(i18nDir)).filter((name) => name.endsWith('.json'));
+const navInstallLabel = new Map();
 if (i18nFiles.length === 0) errors.push('i18n: no locale files');
 for (const file of i18nFiles) {
   const data = JSON.parse(await readFile(path.join(i18nDir, file), 'utf8'));
+  const localeName = file.replace(/\.json$/, '');
+  if (typeof data.nav_install !== 'string' || data.nav_install.trim() === '') {
+    errors.push(`src/i18n/${file}: nav_install is empty`);
+  } else {
+    navInstallLabel.set(localeName, data.nav_install);
+  }
   if (data.maturity_description !== RESEARCH_STATUS) {
     errors.push(`src/i18n/${file}: maturity_description drifted from the shared status line`);
   }
@@ -602,6 +682,11 @@ for await (const file of walk(dist)) {
   const locale = localeFromPath(route);
   pages += 1;
 
+  const expectedInstall = indexableLocalePath('/install/', locale);
+  const installLabel = navInstallLabel.get(locale);
+  if (!installLabel) errors.push(`${route}: no nav_install string for ${locale}`);
+  else errors.push(...installLinkErrors(route, html, installLabel, expectedInstall));
+
   const headings = h1Texts(html);
   if (headings.length !== 1) errors.push(`${route}: expected 1 H1, found ${headings.length}`);
 
@@ -617,8 +702,8 @@ for await (const file of walk(dist)) {
   if (bare === '/' || bare === '/about/' || bare === '/language/') {
     const names = new Set();
     for (const block of blocks) collectAlternateNames(block, names);
-    if (!names.has(FORMER_LANGUAGE_NAME)) {
-      errors.push(`${route}: JSON-LD missing alternateName ${FORMER_LANGUAGE_NAME}`);
+    if (names.has(FORMER_LANGUAGE_NAME)) {
+      errors.push(`${route}: JSON-LD alternateName must not be ${FORMER_LANGUAGE_NAME}`);
     }
     const serialized = JSON.stringify(blocks);
     if (!serialized.includes(FORMER_RELEASE_URL)) {
@@ -644,9 +729,10 @@ for await (const file of walk(dist)) {
     const language = languages[0];
     if (language) {
       if (language.name !== 'Sounio') errors.push(`${route}: ComputerLanguage.name`);
-      if (language.alternateName !== FORMER_LANGUAGE_NAME) {
+      if ('alternateName' in language) {
         errors.push(`${route}: ComputerLanguage.alternateName`);
       }
+      if (language.url !== COMPUTER_LANGUAGE_URL) errors.push(`${route}: ComputerLanguage.url`);
       const sameAs = Array.isArray(language.sameAs) ? language.sameAs : [language.sameAs];
       if (!sameAs.includes(FORMER_RELEASE_URL)) errors.push(`${route}: ComputerLanguage.sameAs`);
       if (language['@id'] !== COMPUTER_LANGUAGE_ID) errors.push(`${route}: ComputerLanguage.@id`);
@@ -666,8 +752,12 @@ for await (const file of walk(dist)) {
     if (nestedSource.length !== 0) {
       errors.push(`${route}: ComputerLanguage must not duplicate SoftwareSourceCode`);
     }
-  } else if (schemaIds.includes(COMPUTER_LANGUAGE_ID)) {
-    errors.push(`${route}: reuses ComputerLanguage @id ${COMPUTER_LANGUAGE_ID}`);
+  } else {
+    const offLanguage = [];
+    collectTyped(blocks, 'ComputerLanguage', offLanguage);
+    if (offLanguage.length !== 0) {
+      errors.push(`${route}: ComputerLanguage node is only defined on /language/`);
+    }
   }
   if (bare === '/about/') {
     const expectedNote = locale === 'pt' ? FORMER_NAME_NOTE_PT : FORMER_NAME_NOTE;
@@ -707,11 +797,22 @@ for await (const file of walk(dist)) {
 
   for (const block of source) {
     if (block.codeRepository !== CODE_REPOSITORY) errors.push(`${route}: SoftwareSourceCode.codeRepository`);
-    if (block.programmingLanguage !== 'Sounio') errors.push(`${route}: SoftwareSourceCode.programmingLanguage`);
+    if (block.programmingLanguage?.['@id'] !== COMPUTER_LANGUAGE_ID) {
+      errors.push(`${route}: SoftwareSourceCode.programmingLanguage`);
+    }
+    if (block.author?.['@id'] !== PERSON_ID || block.creator?.['@id'] !== PERSON_ID) {
+      errors.push(`${route}: SoftwareSourceCode is not linked to the about person`);
+    }
   }
   for (const block of software) {
     if ('softwareVersion' in block) errors.push(`${route}: unverified softwareVersion`);
-    if (block.author?.name !== 'Demetrios Chiuratto Agourakis') errors.push(`${route}: software author`);
+    if ('programmingLanguage' in block || 'codeRepository' in block) {
+      errors.push(`${route}: SoftwareApplication carries source-code properties`);
+    }
+    if (block.author?.['@id'] !== PERSON_ID || block.creator?.['@id'] !== PERSON_ID) {
+      errors.push(`${route}: software author`);
+    }
+    if (block.alternateName === FORMER_LANGUAGE_NAME) errors.push(`${route}: software alternateName`);
   }
 
   if (bare.startsWith('/learn/')) {
@@ -1028,6 +1129,15 @@ for await (const file of walk(dist)) {
   if (bare === '/') {
     const app = software[0];
     if (app && app.description !== expected.description) errors.push(`${route}: SoftwareApplication description drifted from the meta description`);
+    // Acceptance: the built English home title carries the query phrase and
+    // stays inside the snippet width. og:title and twitter:title follow it.
+    if (!title.includes('Sounio') || !title.includes('programming language') || title.length > 60) {
+      errors.push(`${route}: home <title> must contain "Sounio" and "programming language" and be 60 characters or fewer (${title.length}): ${JSON.stringify(title)}`);
+    }
+    const ogTitle = decode(attr(html.match(/<meta\b[^>]*property="og:title"[^>]*>/i)?.[0] ?? '', 'content'));
+    const twitterTitle = decode(attr(html.match(/<meta\b[^>]*name="twitter:title"[^>]*>/i)?.[0] ?? '', 'content'));
+    if (ogTitle !== title) errors.push(`${route}: og:title is not the home title`);
+    if (twitterTitle !== title) errors.push(`${route}: twitter:title is not the home title`);
   }
 }
 
