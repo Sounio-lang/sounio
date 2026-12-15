@@ -329,3 +329,34 @@ checks 18 audit words per lane per window after the run, including candidate,
 committed state and squared prediction error. Audit storage is separate
 from persistent state. The controls inject faults in scratch PTX copies.
 Omit --three-tier from both build and run for the original benchmark.
+
+### Predictive Box-Kite planes versus scalar only
+
+```sh
+bench=scripts/benchmarks/pireus_lift_l4
+live=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$bench/boxkite.sh" build "$live"
+"$bench/boxkite.sh" run "$live"
+"$bench/boxkite.sh" controls "$live"
+```
+
+Both modes use the same inputs, gating, consolidation schedule and audit ABI.
+The scalar-only control skips D. The Box-Kite mode stores integer dark
+coordinates directly. E354 checks disjointness and ellipticity of the literal
+schedule in the companion Sounio test. The emitter checks the same schedule
+with sedenion_boxkite_cms_status. The specialized PTX uses independent clocks
+and no associator coupling. This is a predictive use of the partition, not
+the library's simultaneous two-plane update.
+
+For each active plane apply u' = u + eta + k v, v' = v - u'.
+Read each plane as r = -u - 2v. Predict 5 + r_session + r_fast before
+learning. The two scalar audit slots are recomputed from the planes on entry.
+For the fast plane (2,3), k=1 and eta=floor((error - 4u + 4)/8) - v.
+For the session plane (0,1), k=2 and eta=target - u at consolidation only.
+Then r' = u' - 2v = target exactly. Clear both fast coordinates on transfer.
+A rejected window restores both fast coordinates and leaves session untouched.
+The stress case starts session at (262144,-131072), also reading zero.
+
+The CSV columns are steps, window, level, rejection, session and fast readouts
+after the window, then core, session and online RMSE over unique streams.
+Use persistent.sh with --three-tier to run the historical scalar plus D panel.

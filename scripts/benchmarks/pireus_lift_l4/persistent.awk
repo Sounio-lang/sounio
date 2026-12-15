@@ -14,7 +14,7 @@ BEGIN {
     if (($2!=0 && $2!=1) || ($3!=250 && $3!=4000) || ($4!=0 && $4!=1)) bad=1
     panel=$2?"stress":"normal"
     n=$3
-    mode=$4?"Q18":"Q20"
+    mode=single?single:$4?"Q18":"Q20"
     k=panel " " n " " mode
     if (cases[k]++) bad=1
 }
@@ -33,7 +33,7 @@ BEGIN {
 }
 /^RESIDENT_PASS$/ {ok=1}
 END {
-    if (!ok || bad || length(cases)!=8 || length(seen)!=368) exit 1
+    if (!ok || bad || length(cases)!=(single?4:8) || length(seen)!=(single?184:368)) exit 1
     print "panel chains precision async_M/s graph_M/s gain_pct async_submit_us graph_submit_us graph_setup_us async_gpu_us graph_gpu_us"
     for (k in cases) {
         if (verified[k]!=2 || (tiers && commits[k]!=2)) exit 1

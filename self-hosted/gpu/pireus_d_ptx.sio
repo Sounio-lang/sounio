@@ -1,7 +1,7 @@
 // Inline PTX blocks for the symmetric D lift. Input and output are signed
 // doubled coordinates (%d_src and %delta). The caller combines the increment with add/sub so
 // that forward and inverse use exactly the same rounding and guards.
-use algebra::sedenion_adaptation::{sedenion_q18_q20_witness}
+use algebra::sedenion_adaptation::{sedenion_q18_q20_witness, sedenion_boxkite_cms_status}
 
 fn gpu_d_increment(name: string, src: string, guarded: bool, k18: i64, k20: i64, cap: i64, odd_cap: i64) with IO, Mut, Panic, Div, Alloc {
     if src == "%d_src" {
@@ -444,8 +444,13 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, tiers: bool) with IO, Mut, Panic, Div, Alloc {
-    gpu_d_prove()
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, planes: bool, bare: bool) with IO, Mut, Panic, Div, Alloc {
+    let tiers = scalar || planes || bare
+    if planes || bare {
+        assert(!(planes && bare))
+        assert(!guarded)
+        assert(sedenion_boxkite_cms_status(0, 1, 2, 1, 2, 3, 1, 1) == 0 - 1)
+    } else { gpu_d_prove() }
     println(".version 7.8")
     println(".target sm_89")
     println(".address_size 64")
@@ -498,15 +503,27 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, tiers: bool) wi
     println("    @%p ret;")
     println("    setp.ne.u32 %p, %window, 0;")
     println("    @%p bra resume_d;")
-    if stress {
-        println("    mov.s64 %a0, 262149;")
-        println("    mov.s64 %a3, 262147;")
+    if planes {
+        if stress {
+            println("    mov.s64 %a0, 262144;")
+            println("    mov.s64 %a1, -131072;")
+        } else {
+            println("    mov.s64 %a0, 0;")
+            println("    mov.s64 %a1, 0;")
+        }
+        println("    mov.s64 %a2, 0;")
+        println("    mov.s64 %a3, 0;")
     } else {
-        println("    mov.s64 %a0, -9;")
-        println("    mov.s64 %a3, 5;")
+        if stress {
+            println("    mov.s64 %a0, 262149;")
+            println("    mov.s64 %a3, 262147;")
+        } else {
+            println("    mov.s64 %a0, -9;")
+            println("    mov.s64 %a3, 5;")
+        }
+        println("    mov.s64 %a1, 2;")
+        println("    mov.s64 %a2, -6;")
     }
-    println("    mov.s64 %a1, 2;")
-    println("    mov.s64 %a2, -6;")
     println("    mov.s64 %b0, 5;")
     if tiers { println("    st.global.s64 [%out+32], %b0;") }
     println("    mov.s64 %weight, 0;")
@@ -519,6 +536,13 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, tiers: bool) wi
     println("    ld.global.s64 %b0, [%out+32];")
     println("    ld.global.s64 %weight, [%out+40];")
     println("    ready_d:")
+    // Cached audit readouts never drive the next window.
+    if planes {
+        println("    add.s64 %session, %a1, %a1;")
+        println("    sub.s64 %session, 0, %session;")
+        println("    sub.s64 %session, %session, %a0;")
+        gpu_boxkite_fast_read()
+    }
     println("    mov.b64 %saved0, %a0;")
     println("    mov.b64 %saved1, %a1;")
     println("    mov.b64 %saved2, %a2;")
@@ -563,50 +587,69 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, tiers: bool) wi
     println("    abs.s64 %abs, %err;")
     println("    setp.gt.u64 %p, %abs, 1024;")
     println("    or.pred %reject, %reject, %p;")
-    println("    add.s64 %mix, %err, 4;")
-    println("    shr.s64 %mix, %mix, 3;")
-    println("    add.s64 %weight, %weight, %mix;")
-    println("    shl.b64 %eta, %err, 1;")
-    println("    add.s64 %a0, %a0, %eta;")
-    if !tiers { println("    add.s64 %b0, %b0, %u;") }
-    println("    @%odd bra odd_d;")
-    gpu_d_phase(false, false, guarded)
-    println("    bra guard_d;")
-    println("odd_d:")
-    gpu_d_phase(true, false, guarded)
-    println("guard_d:")
-    gpu_d_guard()
-    println("    @%bad mov.u32 %status, 2;")
-    println("    @%bad bra finish_d;")
+    if planes {
+        // Fast (2,3), k=m=1. Damped innovation followed by two lifts.
+        println("    shl.b64 %mix, %a2, 2;")
+        println("    sub.s64 %eta, %err, %mix;")
+        println("    add.s64 %eta, %eta, 4;")
+        println("    shr.s64 %eta, %eta, 3;")
+        println("    sub.s64 %eta, %eta, %a3;")
+        println("    add.s64 %a2, %a2, %eta;")
+        println("    add.s64 %a2, %a2, %a3;")
+        println("    sub.s64 %a3, %a3, %a2;")
+        gpu_boxkite_fast_read()
+    } else {
+        println("    add.s64 %mix, %err, 4;")
+        println("    shr.s64 %mix, %mix, 3;")
+        println("    add.s64 %weight, %weight, %mix;")
+        if !bare {
+            println("    shl.b64 %eta, %err, 1;")
+            println("    add.s64 %a0, %a0, %eta;")
+            if !tiers { println("    add.s64 %b0, %b0, %u;") }
+            println("    @%odd bra odd_d;")
+            gpu_d_phase(false, false, guarded)
+            println("    bra guard_d;")
+            println("odd_d:")
+            gpu_d_phase(true, false, guarded)
+            println("guard_d:")
+            gpu_d_guard()
+            println("    @%bad mov.u32 %status, 2;")
+            println("    @%bad bra finish_d;")
+        }
+    }
     println("    add.u32 %t, %t, 1;")
     println("    @!%end bra loop_d;")
     println("    selp.u32 %status, 1, 0, %reject;")
     println("    finish_d:")
     println("    setp.ne.u32 %reject, %status, 0;")
-    println("    st.global.s64 [%in+0], %a0;")
-    println("    @%reject mov.b64 %a0, %saved0;")
-    println("    st.global.s64 [%out+0], %a0;")
-    println("    st.global.s64 [%in+48], %a0;")
-    println("    st.global.s64 [%in+8], %a1;")
-    println("    @%reject mov.b64 %a1, %saved1;")
-    println("    st.global.s64 [%out+8], %a1;")
-    println("    st.global.s64 [%in+56], %a1;")
-    println("    st.global.s64 [%in+16], %a2;")
-    println("    @%reject mov.b64 %a2, %saved2;")
-    println("    st.global.s64 [%out+16], %a2;")
-    println("    st.global.s64 [%in+64], %a2;")
-    println("    st.global.s64 [%in+24], %a3;")
-    println("    @%reject mov.b64 %a3, %saved3;")
-    println("    st.global.s64 [%out+24], %a3;")
-    println("    st.global.s64 [%in+72], %a3;")
-    println("    st.global.s64 [%in+32], %b0;")
-    if !tiers {
-        println("    @%reject mov.b64 %b0, %saved4;")
-        println("    st.global.s64 [%out+32], %b0;")
+    if planes {
+        gpu_boxkite_finish()
+    } else {
+        println("    st.global.s64 [%in+0], %a0;")
+        println("    @%reject mov.b64 %a0, %saved0;")
+        println("    st.global.s64 [%out+0], %a0;")
+        println("    st.global.s64 [%in+48], %a0;")
+        println("    st.global.s64 [%in+8], %a1;")
+        println("    @%reject mov.b64 %a1, %saved1;")
+        println("    st.global.s64 [%out+8], %a1;")
+        println("    st.global.s64 [%in+56], %a1;")
+        println("    st.global.s64 [%in+16], %a2;")
+        println("    @%reject mov.b64 %a2, %saved2;")
+        println("    st.global.s64 [%out+16], %a2;")
+        println("    st.global.s64 [%in+64], %a2;")
+        println("    st.global.s64 [%in+24], %a3;")
+        println("    @%reject mov.b64 %a3, %saved3;")
+        println("    st.global.s64 [%out+24], %a3;")
+        println("    st.global.s64 [%in+72], %a3;")
+        println("    st.global.s64 [%in+32], %b0;")
+        if !tiers {
+            println("    @%reject mov.b64 %b0, %saved4;")
+            println("    st.global.s64 [%out+32], %b0;")
+        }
+        println("    st.global.s64 [%in+80], %b0;")
+        println("    st.global.s64 [%in+40], %weight;")
+        if tiers { gpu_d_consolidate(false) }
     }
-    println("    st.global.s64 [%in+80], %b0;")
-    println("    st.global.s64 [%in+40], %weight;")
-    if tiers { gpu_d_consolidate() }
     println("    @%reject mov.b64 %weight, %saved5;")
     println("    st.global.s64 [%out+40], %weight;")
     println("    st.global.s64 [%in+88], %weight;")
@@ -648,7 +691,7 @@ fn gpu_d_regimes() with IO {
 // Accumulate four accepted window sums with same-sign mean shift >=32.
 // Rejections bypass every session and pending-evidence store. At commit,
 // transfer the rounded mean to the session and clear the fast correction.
-fn gpu_d_consolidate() with IO {
+fn gpu_d_consolidate(planes: bool) with IO {
     println("    @%reject bra audit_tiers;")
     println("    mul.lo.s64 %change, %len, %session;")
     println("    sub.s64 %change, %observed, %change;")
@@ -674,6 +717,18 @@ fn gpu_d_consolidate() with IO {
     println("    div.u64 %session, %abs, %mix;")
     println("    setp.lt.s64 %p, %evidence, 0;")
     println("    @%p neg.s64 %session, %session;")
+    if planes {
+        // Slow (0,1), k=2, m=1. Inject target minus old u only at commit.
+        println("    sub.s64 %eta, %session, %a0;")
+        println("    add.s64 %a0, %a0, %eta;")
+        println("    add.s64 %a0, %a0, %a1;")
+        println("    add.s64 %a0, %a0, %a1;")
+        println("    sub.s64 %a1, %a1, %a0;")
+        println("    mov.s64 %a2, 0;")
+        println("    mov.s64 %a3, 0;")
+        println("    st.global.s64 [%out+0], %a0;")
+        println("    st.global.s64 [%out+8], %a1;")
+    }
     println("    st.global.s64 [%out+56], %session;")
     println("    mov.s64 %weight, 0;")
     println("    reset_streak:")
@@ -687,4 +742,32 @@ fn gpu_d_consolidate() with IO {
     println("    st.global.s64 [%in+120], %count;")
     println("    st.global.s64 [%in+128], %evidence;")
     println("    st.global.s64 [%in+136], %sse;")
+}
+
+fn gpu_boxkite_fast_read() with IO {
+    println("    add.s64 %weight, %a3, %a3;")
+    println("    neg.s64 %weight, %weight;")
+    println("    sub.s64 %weight, %weight, %a2;")
+}
+
+fn gpu_boxkite_finish() with IO {
+    println("    st.global.s64 [%in+0], %a0;")
+    println("    st.global.s64 [%in+8], %a1;")
+    println("    st.global.s64 [%in+16], %a2;")
+    println("    st.global.s64 [%in+24], %a3;")
+    println("    st.global.s64 [%in+32], %b0;")
+    println("    st.global.s64 [%in+40], %weight;")
+    println("    @%reject mov.b64 %a2, %saved2;")
+    println("    @%reject mov.b64 %a3, %saved3;")
+    println("    setp.eq.u32 %p, %window, 0;")
+    println("    @%p st.global.s64 [%out+0], %a0;")
+    println("    @%p st.global.s64 [%out+8], %a1;")
+    gpu_d_consolidate(true)
+    println("    st.global.s64 [%out+16], %a2;")
+    println("    st.global.s64 [%out+24], %a3;")
+    println("    st.global.s64 [%in+48], %a0;")
+    println("    st.global.s64 [%in+56], %a1;")
+    println("    st.global.s64 [%in+64], %a2;")
+    println("    st.global.s64 [%in+72], %a3;")
+    println("    st.global.s64 [%in+80], %b0;")
 }
