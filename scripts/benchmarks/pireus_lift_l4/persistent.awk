@@ -26,8 +26,9 @@ BEGIN {
     for (c=3;c<=5;c++) ns[key,c,$2]=$c+0
     if (csv) printf "%s,%d,%s,%s,%d,%d,%d,%d,%s\n",panel,n,mode,$1,$2,$3,$4,$5,($1=="REPLAY"?prep[k]:"") > csv
 }
+/^COMMITS / { if (!tiers || $2!=n*2) bad=1; commits[k]++ }
 /^VERIFIED / {
-    if ($2!=n*368 || $3!=n*46) bad=1
+    if ($2!=n*368 || $3!=n*(tiers?33:46)) bad=1
     verified[k]++
 }
 /^RESIDENT_PASS$/ {ok=1}
@@ -35,7 +36,7 @@ END {
     if (!ok || bad || length(cases)!=8 || length(seen)!=368) exit 1
     print "panel chains precision async_M/s graph_M/s gain_pct async_submit_us graph_submit_us graph_setup_us async_gpu_us graph_gpu_us"
     for (k in cases) {
-        if (verified[k]!=2) exit 1
+        if (verified[k]!=2 || (tiers && commits[k]!=2)) exit 1
         a=k " ASYNC"; b=k " REPLAY"
         printf "%s %.3f %.3f %.4f %.3f %.3f %.3f %.3f %.3f\n", k, 16e9/med(a,4),16e9/med(b,4),100*(med(a,4)/med(b,4)-1),med(a,5)/1000,med(b,5)/1000,prep[k]/1000,med(a,3)/1000,med(b,3)/1000
     }

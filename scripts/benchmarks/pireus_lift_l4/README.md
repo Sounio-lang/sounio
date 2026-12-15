@@ -295,3 +295,37 @@ rejections and audit writes. It excludes preparation and final readback.
 The 4000-chain shape repeats 256 streams. The 250-chain shape uses 250.
 Timing rows 0 and 1 are warmups. Group time includes CUDA events and
 completion. Submission time measures 16 enqueue calls or one graph launch.
+
+### Three-tier persistent D
+
+Run from the repository root with a rebuilt Madaros and an allocated CUDA GPU.
+
+```sh
+bench=scripts/benchmarks/pireus_lift_l4
+live=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$bench/persistent.sh" build "$live" --three-tier
+"$bench/persistent.sh" run "$live" --three-tier
+"$bench/three_tier_controls.sh" "$live"
+```
+
+The optional mode keeps 80 bytes per lane resident across 368 windows.
+It predicts a synthetic scalar with frozen core 5 plus session plus fast
+correction. Each pre-update residual drives D and updates the fast correction
+by floor((error + 4)/8). The four D coordinates evolve alongside the scalar.
+The readout does not use them. This tests state isolation and adaptation,
+without attributing predictive gains to D.
+
+At each accepted window, a mean offset from core plus session of at least
+32 in magnitude contributes to a same-sign streak. Four such windows
+replace the session with their rounded mean target minus core, reset the
+fast scalar and clear pending evidence. Smaller offsets clear the streak.
+An absolute error above 1024 rejects the entire window. The kernel restores
+the four D coordinates and scalar from registers, leaves core, session and
+pending evidence intact, and advances the input cursor. A spike at the
+last sample of window 147 tests rejection just before consolidation.
+
+The C oracle produces reference.bin and adaptation.csv. The native host
+checks 18 audit words per lane per window after the run, including candidate,
+committed state and squared prediction error. Audit storage is separate
+from persistent state. The controls inject faults in scratch PTX copies.
+Omit --three-tier from both build and run for the original benchmark.

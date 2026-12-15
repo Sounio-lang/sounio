@@ -444,7 +444,7 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, tiers: bool) with IO, Mut, Panic, Div, Alloc {
     gpu_d_prove()
     println(".version 7.8")
     println(".target sm_89")
@@ -472,7 +472,8 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    setp.ge.u32 %p, %idx, %nc;")
     println("    @%p ret;")
     println("    setp.ne.u64 %trace, %tracep, 0;")
-    println("    mul.wide.u32 %row, %idx, 56;")
+    if tiers { println("    mul.wide.u32 %row, %idx, 80;") }
+    else { println("    mul.wide.u32 %row, %idx, 56;") }
     println("    add.u64 %out, %out, %row;")
     println("    mov.u32 %status, 0;")
     println("    .reg .b64 %rng, %mix, %seed64, %factor;")
@@ -483,6 +484,15 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    .reg .b64 %saved<6>, %weight, %bias, %err, %shock;")
     println("    .reg .b32 %window, %last;")
     println("    .reg .pred %reject, %end, %burst;")
+    if tiers {
+        println("    .reg .b64 %session, %count, %evidence, %observed, %sse, %len, %change;")
+        println("    cvt.u64.u32 %len, %n;")
+        println("    ld.global.s64 %session, [%out+56];")
+        println("    ld.global.s64 %count, [%out+64];")
+        println("    ld.global.s64 %evidence, [%out+72];")
+        println("    mov.s64 %observed, 0;")
+        println("    mov.s64 %sse, 0;")
+    }
     println("    ld.global.u32 %window, [%out+48];")
     println("    setp.ge.u32 %p, %window, 368;")
     println("    @%p ret;")
@@ -498,6 +508,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    mov.s64 %a1, 2;")
     println("    mov.s64 %a2, -6;")
     println("    mov.s64 %b0, 5;")
+    if tiers { println("    st.global.s64 [%out+32], %b0;") }
     println("    mov.s64 %weight, 0;")
     println("    bra ready_d;")
     println("    resume_d:")
@@ -515,17 +526,20 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    mov.b64 %saved4, %b0;")
     println("    mov.b64 %saved5, %weight;")
     println("    mad.lo.u32 %block, %window, %nc, %idx;")
-    println("    mul.wide.u32 %row, %block, 112;")
+    if tiers { println("    mul.wide.u32 %row, %block, 144;") }
+    else { println("    mul.wide.u32 %row, %block, 112;") }
     println("    add.u64 %in, %in, %row;")
     println("    mul.lo.u32 %t, %window, %n;")
     println("    add.u32 %n, %n, %t;")
     println("    sub.u32 %last, %n, 1;")
-    println("    and.b32 %block, %window, 8;")
-    println("    setp.eq.u32 %p, %block, 0;")
-    println("    selp.s64 %bias, 64, -64, %p;")
-    println("    add.u32 %block, %seedoff, %window;")
-    println("    and.b32 %block, %block, 7;")
-    println("    setp.eq.u32 %burst, %block, 0;")
+    if tiers { gpu_d_regimes() } else {
+        println("    and.b32 %block, %window, 8;")
+        println("    setp.eq.u32 %p, %block, 0;")
+        println("    selp.s64 %bias, 64, -64, %p;")
+        println("    add.u32 %block, %seedoff, %window;")
+        println("    and.b32 %block, %block, 7;")
+        println("    setp.eq.u32 %burst, %block, 0;")
+    }
     println("    setp.ne.u32 %reject, 0, 0;")
     println("    loop_d:")
     gpu_d_drive()
@@ -537,7 +551,15 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    shr.s64 %err, %eta, 1;")
     println("    add.s64 %err, %err, %bias;")
     println("    add.s64 %err, %err, %shock;")
+    if tiers {
+        // The target includes the fixed core level. Only residuals enter learning.
+        println("    add.s64 %err, %err, 5;")
+        println("    sub.s64 %err, %err, %b0;")
+        println("    add.s64 %observed, %observed, %err;")
+        println("    sub.s64 %err, %err, %session;")
+    }
     println("    sub.s64 %err, %err, %weight;")
+    if tiers { println("    mad.lo.s64 %sse, %err, %err, %sse;") }
     println("    abs.s64 %abs, %err;")
     println("    setp.gt.u64 %p, %abs, 1024;")
     println("    or.pred %reject, %reject, %p;")
@@ -546,7 +568,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    add.s64 %weight, %weight, %mix;")
     println("    shl.b64 %eta, %err, 1;")
     println("    add.s64 %a0, %a0, %eta;")
-    println("    add.s64 %b0, %b0, %u;")
+    if !tiers { println("    add.s64 %b0, %b0, %u;") }
     println("    @%odd bra odd_d;")
     gpu_d_phase(false, false, guarded)
     println("    bra guard_d;")
@@ -578,10 +600,13 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    st.global.s64 [%out+24], %a3;")
     println("    st.global.s64 [%in+72], %a3;")
     println("    st.global.s64 [%in+32], %b0;")
-    println("    @%reject mov.b64 %b0, %saved4;")
-    println("    st.global.s64 [%out+32], %b0;")
+    if !tiers {
+        println("    @%reject mov.b64 %b0, %saved4;")
+        println("    st.global.s64 [%out+32], %b0;")
+    }
     println("    st.global.s64 [%in+80], %b0;")
     println("    st.global.s64 [%in+40], %weight;")
+    if tiers { gpu_d_consolidate() }
     println("    @%reject mov.b64 %weight, %saved5;")
     println("    st.global.s64 [%out+40], %weight;")
     println("    st.global.s64 [%in+88], %weight;")
@@ -593,4 +618,73 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool) with IO, Mut, P
     println("    st.global.u64 [%in+104], %got;")
     println("    ret;")
     println("    }")
+}
+
+// Synthetic offsets relative to the core. The anomaly gate only sees
+// the prediction error. Window 147 interrupts an otherwise eligible commit.
+fn gpu_d_regimes() with IO {
+    println("    mov.s64 %bias, 0;")
+    println("    setp.ge.u32 %p, %window, 32;")
+    println("    @%p mov.s64 %bias, 64;")
+    println("    setp.ge.u32 %p, %window, 80;")
+    println("    @%p mov.s64 %bias, 80;")
+    println("    setp.ge.u32 %p, %window, 128;")
+    println("    @%p mov.s64 %bias, 64;")
+    println("    setp.ge.u32 %p, %window, 144;")
+    println("    @%p mov.s64 %bias, -64;")
+    println("    setp.ge.u32 %p, %window, 192;")
+    println("    @%p mov.s64 %bias, -80;")
+    println("    setp.ge.u32 %p, %window, 240;")
+    println("    @%p mov.s64 %bias, -64;")
+    println("    sub.u32 %block, %window, 96;")
+    println("    setp.lt.u32 %burst, %block, 16;")
+    println("    sub.u32 %block, %window, 208;")
+    println("    setp.lt.u32 %p, %block, 16;")
+    println("    or.pred %burst, %burst, %p;")
+    println("    setp.eq.u32 %p, %window, 147;")
+    println("    or.pred %burst, %burst, %p;")
+}
+
+// Accumulate four accepted window sums with same-sign mean shift >=32.
+// Rejections bypass every session and pending-evidence store. At commit,
+// transfer the rounded mean to the session and clear the fast correction.
+fn gpu_d_consolidate() with IO {
+    println("    @%reject bra audit_tiers;")
+    println("    mul.lo.s64 %change, %len, %session;")
+    println("    sub.s64 %change, %observed, %change;")
+    println("    abs.s64 %abs, %change;")
+    println("    shl.b64 %mix, %len, 5;")
+    println("    setp.lt.u64 %p, %abs, %mix;")
+    println("    @%p bra reset_streak;")
+    println("    xor.b64 %mix, %change, %count;")
+    println("    setp.lt.s64 %p, %mix, 0;")
+    println("    @%p mov.s64 %count, 0;")
+    println("    @%p mov.s64 %evidence, 0;")
+    println("    setp.lt.s64 %p, %change, 0;")
+    println("    selp.s64 %mix, -1, 1, %p;")
+    println("    add.s64 %count, %count, %mix;")
+    println("    add.s64 %evidence, %evidence, %observed;")
+    println("    abs.s64 %abs, %count;")
+    println("    setp.lt.u64 %p, %abs, 4;")
+    println("    @%p bra store_streak;")
+    println("    abs.s64 %abs, %evidence;")
+    println("    shl.b64 %mix, %len, 1;")
+    println("    add.s64 %abs, %abs, %mix;")
+    println("    shl.b64 %mix, %len, 2;")
+    println("    div.u64 %session, %abs, %mix;")
+    println("    setp.lt.s64 %p, %evidence, 0;")
+    println("    @%p neg.s64 %session, %session;")
+    println("    st.global.s64 [%out+56], %session;")
+    println("    mov.s64 %weight, 0;")
+    println("    reset_streak:")
+    println("    mov.s64 %count, 0;")
+    println("    mov.s64 %evidence, 0;")
+    println("    store_streak:")
+    println("    st.global.s64 [%out+64], %count;")
+    println("    st.global.s64 [%out+72], %evidence;")
+    println("    audit_tiers:")
+    println("    st.global.s64 [%in+112], %session;")
+    println("    st.global.s64 [%in+120], %count;")
+    println("    st.global.s64 [%in+128], %evidence;")
+    println("    st.global.s64 [%in+136], %sse;")
 }

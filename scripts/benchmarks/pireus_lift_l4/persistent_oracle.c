@@ -4,6 +4,19 @@
 #include <string.h>
 #include <math.h>
 
+static void dark_step(I *a, int t, I err) {
+    int j=1+(t&1), k=3-j, s=(t&1)?-1:1;
+    a[0] += 2*err;
+    a[k] += delta((a[0]%256)*(a[j]%256),2,16);
+    a[0] -= delta(a[j],524288,20);
+    a[j] += delta(a[0],838861,20);
+    a[0] -= delta(a[j],524288,20);
+    a[k] += s*delta(a[3],699051,20);
+    a[3] -= s*delta(a[k],967916,20);
+    a[k] += s*delta(a[3],699051,20);
+}
+
+#ifndef THREE_TIER
 enum { LANES = 256, WINDOWS = 368, WORDS = 14 };
 static I audit[WINDOWS][LANES][WORDS];
 
@@ -33,15 +46,7 @@ static void panel(int stress, int steps) {
                 // Mathematical floor((err+4)/8), including negative errors.
                 a[5] += err+4 >= 0 ? (err+4)/8 : -((3-err)/8);
                 a[4] += 2*(I)(rv&7)-6;
-                int j=1+(t&1), k=3-j, s=(t&1)?-1:1;
-                a[0] += 2*err;
-                a[k] += delta((a[0]%256)*(a[j]%256),2,16);
-                a[0] -= delta(a[j],524288,20);
-                a[j] += delta(a[0],838861,20);
-                a[0] -= delta(a[j],524288,20);
-                a[k] += s*delta(a[3],699051,20);
-                a[3] -= s*delta(a[k],967916,20);
-                a[k] += s*delta(a[3],699051,20);
+                dark_step(a,t,err);
             }
             assert(reject == burst);
             if (reject) {
@@ -60,6 +65,10 @@ static void panel(int stress, int steps) {
             stress,steps,lanes,accepted,rejected,clean,sqrt((double)frozen/clean),sqrt((double)sq/clean));
     if (fwrite(audit,sizeof audit,1,stdout)!=1) exit(1);
 }
+
+#else
+#include "three_tier_panel.h"
+#endif
 
 int main(void) {
     for (int stress=0; stress<2; stress++) {

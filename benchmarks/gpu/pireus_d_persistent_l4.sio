@@ -25,18 +25,19 @@ fn d_clock(ts: i64) -> i64 with IO, Mut {
 // Each method owns its model and audit trail until both runs finish.
 // No state copies, resets or host decisions occur between submissions.
 struct DResident {
-    state: i64, audit: i64, params: *mut u8,
+    state: i64, audit: i64, words: i64, live: i64, params: *mut u8,
 }
 
-fn resident_new(g: &CudaExec) -> DResident with Alloc, Mut, Panic {
-    DResident { state: ce_alloc(g, 4000 * 56), audit: ce_alloc(g, 368 * 4000 * 112), params: 0 as *mut u8 }
+fn resident_new(g: &CudaExec, words: i64, live: i64) -> DResident with Alloc, Mut, Panic {
+    DResident { state: ce_alloc(g, 4000 * live * 8), audit: ce_alloc(g, 368 * 4000 * words * 8),
+        words: words, live: live, params: 0 as *mut u8 }
 }
 
 fn resident_init(s: &!DResident, q: &CudaQueue, steps: i64, n: i64) -> bool with Alloc, Mut, Panic {
     if s.state == 0 || s.audit == 0 { return false }
     s.params = d_params(s.state, s.audit, steps, n)
-    if !ce_queue_fill(q, s.state, 0, n * 56) { return false }
-    if !ce_queue_fill(q, s.audit, 165, 368 * n * 112) { return false }
+    if !ce_queue_fill(q, s.state, 0, n * s.live * 8) { return false }
+    if !ce_queue_fill(q, s.audit, 165, 368 * n * s.words * 8) { return false }
     ce_queue_wait(q)
 }
 
@@ -58,45 +59,67 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
     origin[2] = 0 - 6
     origin[3] = if stress { 262147 } else { 5 }
     origin[4] = 5
+    let tiers = s.words == 18
+    var commits: i64 = 0
     var rolls: i64 = 0
     var w: i64 = 0
     while w < 368 {
-        if ce_timed_d2h(t, host as *mut u8, s.audit + w * n * 112, n * 112) != 0 { return false }
+        if ce_timed_d2h(t, host as *mut u8, s.audit + w * n * s.words * 8, n * s.words * 8) != 0 { return false }
         var i: i64 = 0
         while i < n {
-            let offset = (w * 256 + (i % 256)) * 14
+            let offset = (w * 256 + (i % 256)) * s.words
             var j: i64 = 0
-            while j < 14 {
-                if read_i64(host, i * 14 + j) != read_i64(refbuf, offset + j) {
+            while j < s.words {
+                if read_i64(host, i * s.words + j) != read_i64(refbuf, offset + j) {
                     print("CPU_DIFF window lane word "); print_int(w); print(" "); print_int(i); print(" "); print_int(j); println("")
                     return false
                 }
                 j = j + 1
             }
-            let status = read_i64(host, i * 14 + 13)
+            let status = read_i64(host, i * s.words + 13)
+            if tiers {
+                let row = i * s.words
+                if read_i64(host, row + 4) != 5 || read_i64(host, row + 10) != 5 { return false }
+                let prev = offset - 256 * s.words
+                var prior_session: i64 = 0
+                if w > 0 { prior_session = read_i64(refbuf, prev + 14) }
+                if read_i64(host, row + 14) != prior_session {
+                    if status != 0 || (w != 35 && w != 148) || read_i64(host,row+11) != 0 { return false }
+                    commits = commits + 1
+                }
+                if status == 1 {
+                    if w == 0 || read_i64(host, row + 15) != read_i64(refbuf, prev + 15)
+                        || read_i64(host, row + 16) != read_i64(refbuf, prev + 16) { return false }
+                }
+            }
             if status == 1 {
                 rolls = rolls + 1
                 j = 0
                 while j < 6 {
                     var prior = origin[j as usize]
-                    if w > 0 { prior = read_i64(refbuf, offset - 3584 + 6 + j) }
-                    if read_i64(host, i * 14 + 6 + j) != prior { return false }
+                    if w > 0 { prior = read_i64(refbuf, offset - 256 * s.words + 6 + j) }
+                    if read_i64(host, i * s.words + 6 + j) != prior { return false }
                     j = j + 1
                 }
-                if read_i64(host, i * 14 + 5) == read_i64(host, i * 14 + 11) { return false }
+                if read_i64(host, i * s.words + 5) == read_i64(host, i * s.words + 11) { return false }
             } else if status != 0 { return false }
             i = i + 1
         }
         w = w + 1
     }
-    if rolls != n * 46 { return false }
+    if tiers {
+        if commits != n * 2 || rolls != n * 33 { return false }
+        print("COMMITS "); print_int(commits); println("")
+    } else if rolls != n * 46 { return false }
     // Verify the actual live buffer independently of the audit writes.
-    if ce_timed_d2h(t, host as *mut u8, s.state, n * 56) != 0 { return false }
+    if ce_timed_d2h(t, host as *mut u8, s.state, n * s.live * 8) != 0 { return false }
     var i: i64 = 0
     while i < n {
         var j: i64 = 0
-        while j < 7 {
-            if read_i64(host, i * 7 + j) != read_i64(refbuf, (367 * 256 + i % 256) * 14 + 6 + j) { return false }
+        while j < s.live {
+            // The audit has a status word between cursor and session.
+            let word = if j < 7 { 6 + j } else { 7 + j }
+            if read_i64(host, i * s.live + j) != read_i64(refbuf, (367 * 256 + i % 256) * s.words + word) { return false }
             j = j + 1
         }
         i = i + 1
@@ -151,8 +174,12 @@ fn resident_case(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi,
 }
 
 fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
-    let refbuf = heap_alloc(10551296) as i64
-    let host = heap_alloc(4000 * 112) as i64
+    let tiers = arg_count() > 0 && get_arg(0) == "--three-tier"
+    let words = if tiers { 18 } else { 14 }
+    let live = if tiers { 10 } else { 7 }
+    let length = 368 * 256 * words * 8
+    let refbuf = heap_alloc(length) as i64
+    let host = heap_alloc(4000 * words * 8) as i64
     let ts = heap_alloc(16) as i64
     if refbuf == 0 || host == 0 || ts == 0 { return 1 }
     let g = ce_open()
@@ -161,13 +188,14 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     var q = ce_queue(&g)
     let api = ce_graph_api(&g)
     if !t.ok || !q.ok || !api.ok { return 3 }
-    var plain = resident_new(&g)
-    var replay = resident_new(&g)
+    var plain = resident_new(&g, words, live)
+    var replay = resident_new(&g, words, live)
     var panel: i64 = 0
     while panel < 2 {
         let stress = panel == 1
-        let fixed = read_file(if stress { "pure-stress.ptx" } else { "pure-normal.ptx" })
-        let mixed = read_file(if stress { "native-stress.ptx" } else { "native-normal.ptx" })
+        let prefix = if tiers { "tiers-" } else { "" }
+        let fixed = read_file(str_concat(prefix, if stress { "pure-stress.ptx" } else { "pure-normal.ptx" }))
+        let mixed = read_file(str_concat(prefix, if stress { "native-stress.ptx" } else { "native-normal.ptx" }))
         let m0 = ce_module(&g, pb_cstr(fixed))
         let m1 = ce_module(&g, pb_cstr(mixed))
         if m0 == 0 || m1 == 0 { println("MODULE_FAIL"); return 4 }
@@ -177,8 +205,8 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
         var shape: i64 = 0
         while shape < 2 {
             var done: i64 = 0
-            while done < 10551296 {
-                let got = syscall6(0, 0, refbuf + done, 10551296 - done, 0, 0, 0)
+            while done < length {
+                let got = syscall6(0, 0, refbuf + done, length - done, 0, 0, 0)
                 if got <= 0 { println("ORACLE_SHORT"); return 6 }
                 done = done + got
             }
