@@ -1,0 +1,139 @@
+//! tools/lrat/lrat_stream_check.sio
+//!
+//! Streaming LRAT checker CLI compiled by Madaros.
+//! Usage: lrat_stream_check <cnf_path> <lrat_path>
+
+use theorem::lrat_streaming::*
+
+let SYS_READ: i64 = 0
+let SYS_OPEN: i64 = 2
+let SYS_CLOSE: i64 = 3
+let SYS_CLOCK_GETTIME: i64 = 228
+let CLOCK_MONOTONIC: i64 = 1
+
+var IO_BUF: [u8; 65536] = [0; 65536]
+var TS_BYTES: [u8; 16] = [0; 16]
+var BASE_SEC: i64 = 0 - 1
+
+fn read_le64_ts(off: i64) -> i64 with Panic {
+    var v: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        let b = (TS_BYTES[(off + i) as usize] as i64) & 255
+        v = v | (b << (i * 8))
+        i = i + 1
+    }
+    return v
+}
+
+fn mono_ns() -> i64 with IO, Mut, Panic {
+    let rc = syscall6(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, &!TS_BYTES, 0, 0, 0, 0)
+    if rc != 0 { return 0 }
+    let sec = read_le64_ts(0)
+    let nsec = read_le64_ts(8)
+    if BASE_SEC < 0 {
+        BASE_SEC = sec
+    }
+    return (sec - BASE_SEC) * 1000000000 + nsec
+}
+
+fn print_reason(code: i64) with IO {
+    if code == LRAT_REASON_BAD_CLAUSE_ID { print("BAD_CLAUSE_ID"); return }
+    if code == LRAT_REASON_MISSING_HINT { print("MISSING_HINT"); return }
+    if code == LRAT_REASON_NON_UNIT_HINT { print("NON_UNIT_HINT"); return }
+    if code == LRAT_REASON_DUPLICATE_RAT_HINT { print("DUPLICATE_RAT_HINT"); return }
+    if code == LRAT_REASON_RAT_HINT_FAIL { print("RAT_HINT_FAIL"); return }
+    if code == LRAT_REASON_NO_CONFLICT { print("NO_CONFLICT"); return }
+    if code == LRAT_REASON_NO_EMPTY_CLAUSE { print("NO_EMPTY_CLAUSE"); return }
+    print("UNKNOWN")
+}
+
+fn stream_cnf_file(path: *u8) -> i64 with IO, Alloc, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return 0 }
+    var ok: i64 = 1
+    while true {
+        let n = syscall6(SYS_READ, fd, &!IO_BUF, 65536, 0, 0, 0)
+        if n < 0 { ok = 0; break }
+        if n == 0 { break }
+        lrat_stream_feed_cnf(&IO_BUF, n)
+        if lrat_stream_verdict() != 0 { break }
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if ok == 0 { return 0 }
+    lrat_stream_end_cnf()
+    if lrat_stream_verdict() != 0 { return 0 }
+    return 1
+}
+
+fn stream_lrat_file(path: *u8) -> i64 with IO, Alloc, Mut, Panic {
+    let fd = syscall6(SYS_OPEN, path, 0, 0, 0, 0, 0)
+    if fd < 0 { return 0 }
+    var ok: i64 = 1
+    while true {
+        let n = syscall6(SYS_READ, fd, &!IO_BUF, 65536, 0, 0, 0)
+        if n < 0 { ok = 0; break }
+        if n == 0 { break }
+        lrat_stream_feed_lrat(&IO_BUF, n)
+        if lrat_stream_verdict() != 0 { break }
+    }
+    syscall6(SYS_CLOSE, fd, 0, 0, 0, 0, 0)
+    if ok == 0 { return 0 }
+    lrat_stream_end_lrat()
+    return 1
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Panic {
+    if arg_count() != 2 {
+        print("usage: lrat_stream_check <cnf> <lrat>\n")
+        return 2
+    }
+    let cnf_path = get_arg(0)
+    let lrat_path = get_arg(1)
+
+    let t0 = mono_ns()
+    lrat_stream_init()
+
+    var open_ok = stream_cnf_file(cnf_path)
+    var verdict = lrat_stream_verdict()
+    if open_ok == 0 {
+        if verdict == 0 { verdict = LRAT_VERDICT_MALFORMED }
+    }
+
+    if verdict == 0 {
+        let lrat_ok = stream_lrat_file(lrat_path)
+        verdict = lrat_stream_verdict()
+        if lrat_ok == 0 {
+            if verdict == 0 { verdict = LRAT_VERDICT_MALFORMED }
+        }
+    }
+
+    let dt = mono_ns() - t0
+
+    if verdict == LRAT_VERDICT_VERIFIED {
+        print("VERIFIED\n")
+    } else {
+        if verdict == LRAT_VERDICT_REFUTED {
+            print("REFUTED(")
+            print_int(lrat_stream_refuted_step())
+            print(", ")
+            print_reason(lrat_stream_refuted_reason())
+            print(")\n")
+        } else {
+            print("MALFORMED\n")
+        }
+    }
+
+    print("STATS\thints="); print_int(lrat_stream_total_hints())
+    print("\tcnf_clauses="); print_int(lrat_stream_cnf_clauses())
+    print("\tadded="); print_int(lrat_stream_added_clauses())
+    print("\tdeleted="); print_int(lrat_stream_deleted_clauses())
+    print("\tpeak_live_clauses="); print_int(lrat_stream_peak_live_clauses())
+    print("\tpeak_live_lits="); print_int(lrat_stream_peak_live_lits())
+    print("\tcheck_ns="); print_int(dt)
+    print("\tpeak_heap_bytes="); print_int(lrat_stream_peak_heap_bytes())
+    print("\n")
+
+    lrat_stream_free_all()
+    return verdict
+}
