@@ -245,3 +245,53 @@ context and device allocation, shared timer, stream, graph symbols, both
 modules per panel, argument storage per shape, then capture through
 synchronized upload per graph. The first graph is a two-node validation
 graph and may incur one-time initialization. Setup is outside the medians.
+
+### Persistent D with conditional rollback
+
+From the repository root, with an x86-64 Linux Madaros rebuilt from this
+tree, use a separate directory for the persistent modules.
+
+```bash
+bench=scripts/benchmarks/pireus_lift_l4
+live=$(mktemp -d)
+MADAROS=/absolute/path/to/madaros "$bench/persistent.sh" build "$live"
+"$bench/persistent.sh" run "$live"
+```
+
+The build generates a Sounio host ELF, four sm_89 modules and an independent
+Q20 oracle with GCC/OpenMP. Transfer the directory to an L4 worker for
+the second command if needed. The run checks the manifest, then writes
+run.log and timings.csv. The compiler flag is `--emit-pireus-d-persistent`,
+optionally with `--guarded-q18` and/or `--stress`. Keep the separate
+directory because the earlier kernels use the same filenames.
+
+Each lane owns a 56-byte VRAM record. Six signed words hold the four
+doubled dark coordinates, b0 and a learned scalar. A seventh word counts
+consumed windows. The fixed initial coordinates and remaining b values
+match the earlier D schedule. Each invocation of d_window runs one
+consecutive window. The two methods use disjoint buffers initialized
+once per configuration. The host alternates submission order, waits once
+per group of 16 windows and never restores or reads the model between
+groups. Two warmups and 21 measured groups advance the same trajectory.
+
+The synthetic signal is the previous centered eta divided by two, plus
+a level alternating between +64 and -64 every eight windows. The final
+sample gets +4096 when (lane + window) mod 8 is zero. The prediction is
+the current scalar, initially zero. For residual e, update the scalar by
+floor((e + 4)/8) and inject 2e into a0 before D's cross shear. Any
+abs(e) > 1024 rejects the entire window after computing the candidate.
+The gate sees the residual only. Restore the six starting words from
+registers and advance the cursor even on rejection. A physical guard
+failure produces status 2 and fails validation. The oracle reports
+pre-update prediction RMSE on clean windows versus a frozen zero
+predictor, counting each distinct input stream once.
+
+The benchmark keeps all 368 candidate and committed records per lane
+for validation. This audit buffer costs 112 bytes per lane per window.
+It is separate from the fixed-size model and is never read by a kernel.
+After both trajectories complete, the host checks every audit word and
+the final live buffers. Throughput counts attempted steps, including
+rejections and audit writes. It excludes preparation and final readback.
+The 4000-chain shape repeats 256 streams. The 250-chain shape uses 250.
+Timing rows 0 and 1 are warmups. Group time includes CUDA events and
+completion. Submission time measures 16 enqueue calls or one graph launch.

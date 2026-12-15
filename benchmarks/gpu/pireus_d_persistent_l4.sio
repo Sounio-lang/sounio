@@ -1,0 +1,204 @@
+// Linux x86-64. Read the independent Q20 oracle from stdin.
+// CUDA event timing, with a synchronized host clock as a second measurement.
+use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_timed_d2h,
+    ce_arg, CudaTimedLaunch, ce_prepare_timed,
+    CudaQueue, CudaGraphApi, ce_queue, ce_queue_fill, ce_queue_wait, ce_queue_close,
+    ce_enqueue, ce_queue_start, ce_queue_stop_ms, ce_graph_api, ce_graph_begin,
+    ce_graph_finish, ce_graph_launch, ce_graph_release}
+use hetero::probe_cuda::{pb_cstr}
+
+fn d_params(dst: i64, src: i64, steps: i64, n: i64) -> *mut u8 with Alloc, Mut {
+    let p = heap_alloc(40)
+    write_i64(p as *mut i64, 0, ce_arg(dst) as i64)
+    write_i64(p as *mut i64, 1, ce_arg(src) as i64)
+    write_i64(p as *mut i64, 2, ce_arg(0) as i64)
+    write_i64(p as *mut i64, 3, ce_arg(steps) as i64)
+    write_i64(p as *mut i64, 4, ce_arg(n) as i64)
+    p
+}
+
+fn d_clock(ts: i64) -> i64 with IO, Mut {
+    if syscall6(228, 1, ts, 0, 0, 0, 0) != 0 { return 0 - 1 }
+    read_i64(ts, 0) * 1000000000 + read_i64(ts, 1)
+}
+
+// Each method owns its model and audit trail until both runs finish.
+// No state copies, resets or host decisions occur between submissions.
+struct DResident {
+    state: i64, audit: i64, params: *mut u8,
+}
+
+fn resident_new(g: &CudaExec) -> DResident with Alloc, Mut, Panic {
+    DResident { state: ce_alloc(g, 4000 * 56), audit: ce_alloc(g, 368 * 4000 * 112), params: 0 as *mut u8 }
+}
+
+fn resident_init(s: &!DResident, q: &CudaQueue, steps: i64, n: i64) -> bool with Alloc, Mut, Panic {
+    if s.state == 0 || s.audit == 0 { return false }
+    s.params = d_params(s.state, s.audit, steps, n)
+    if !ce_queue_fill(q, s.state, 0, n * 56) { return false }
+    if !ce_queue_fill(q, s.audit, 165, 368 * n * 112) { return false }
+    ce_queue_wait(q)
+}
+
+fn submit_windows(t: &CudaTimedLaunch, q: &CudaQueue, kernel: i64, grid: i64,
+    params: *mut u8) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < 16 {
+        if !ce_enqueue(t, q, kernel, grid, 32, params) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n: i64,
+    stress: bool) -> bool with IO, Mut, Panic, Div {
+    var origin: [i64; 6] = [0; 6]
+    origin[0] = if stress { 262149 } else { 0 - 9 }
+    origin[1] = 2
+    origin[2] = 0 - 6
+    origin[3] = if stress { 262147 } else { 5 }
+    origin[4] = 5
+    var rolls: i64 = 0
+    var w: i64 = 0
+    while w < 368 {
+        if ce_timed_d2h(t, host as *mut u8, s.audit + w * n * 112, n * 112) != 0 { return false }
+        var i: i64 = 0
+        while i < n {
+            let offset = (w * 256 + (i % 256)) * 14
+            var j: i64 = 0
+            while j < 14 {
+                if read_i64(host, i * 14 + j) != read_i64(refbuf, offset + j) {
+                    print("CPU_DIFF window lane word "); print_int(w); print(" "); print_int(i); print(" "); print_int(j); println("")
+                    return false
+                }
+                j = j + 1
+            }
+            let status = read_i64(host, i * 14 + 13)
+            if status == 1 {
+                rolls = rolls + 1
+                j = 0
+                while j < 6 {
+                    var prior = origin[j as usize]
+                    if w > 0 { prior = read_i64(refbuf, offset - 3584 + 6 + j) }
+                    if read_i64(host, i * 14 + 6 + j) != prior { return false }
+                    j = j + 1
+                }
+                if read_i64(host, i * 14 + 5) == read_i64(host, i * 14 + 11) { return false }
+            } else if status != 0 { return false }
+            i = i + 1
+        }
+        w = w + 1
+    }
+    if rolls != n * 46 { return false }
+    // Verify the actual live buffer independently of the audit writes.
+    if ce_timed_d2h(t, host as *mut u8, s.state, n * 56) != 0 { return false }
+    var i: i64 = 0
+    while i < n {
+        var j: i64 = 0
+        while j < 7 {
+            if read_i64(host, i * 7 + j) != read_i64(refbuf, (367 * 256 + i % 256) * 14 + 6 + j) { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    print("VERIFIED "); print_int(n * 368); print(" "); print_int(rolls); println("")
+    true
+}
+
+fn resident_trial(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi,
+    kernel: i64, grid: i64, params: *mut u8, graph: i64, ts: i64, rep: i64) -> bool with IO, Mut, Panic, Div {
+    let start = d_clock(ts)
+    if !ce_queue_start(t, q) { return false }
+    let before = d_clock(ts)
+    if graph == 0 {
+        if !submit_windows(t, q, kernel, grid, params) { return false }
+    } else {
+        if !ce_graph_launch(api, q, graph) { return false }
+    }
+    let submitted = d_clock(ts) - before
+    let device = (ce_queue_stop_ms(t, q) * 1000000.0) as i64
+    let wall = d_clock(ts) - start
+    if start < 0 || device <= 0 || wall <= 0 || submitted <= 0 { return false }
+    if graph == 0 { print("ASYNC ") } else { print("REPLAY ") }
+    print_int(rep); print(" "); print_int(device); print(" "); print_int(wall); print(" "); print_int(submitted); println("")
+    true
+}
+
+fn resident_case(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi,
+    plain: &DResident, replay: &DResident, kernel: i64, n: i64, ts: i64) -> bool with IO, Mut, Panic, Div {
+    let grid = (n + 31) / 32
+    let start = d_clock(ts)
+    if !ce_graph_begin(api, q) { return false }
+    let submitted = submit_windows(t, q, kernel, grid, replay.params)
+    let graph = ce_graph_finish(api, q, submitted)
+    let cost = d_clock(ts) - start
+    if graph == 0 { println("GRAPH_FAIL"); return false }
+    print("GRAPH_NS "); print_int(cost); println("")
+    var rep: i64 = 0
+    while rep < 23 {
+        var i: i64 = 0
+        while i < 2 {
+            let handle = if ((rep+i)&1) == 0 { 0 } else { graph }
+            if !resident_trial(t,q,api,kernel,grid,plain.params,handle,ts,rep) {
+                ce_graph_release(api,graph)
+                return false
+            }
+            i = i + 1
+        }
+        rep = rep + 1
+    }
+    ce_graph_release(api,graph)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let refbuf = heap_alloc(10551296) as i64
+    let host = heap_alloc(4000 * 112) as i64
+    let ts = heap_alloc(16) as i64
+    if refbuf == 0 || host == 0 || ts == 0 { return 1 }
+    let g = ce_open()
+    if !g.ok { println("NO_GPU"); return 2 }
+    let t = ce_prepare_timed(&g)
+    var q = ce_queue(&g)
+    let api = ce_graph_api(&g)
+    if !t.ok || !q.ok || !api.ok { return 3 }
+    var plain = resident_new(&g)
+    var replay = resident_new(&g)
+    var panel: i64 = 0
+    while panel < 2 {
+        let stress = panel == 1
+        let fixed = read_file(if stress { "pure-stress.ptx" } else { "pure-normal.ptx" })
+        let mixed = read_file(if stress { "native-stress.ptx" } else { "native-normal.ptx" })
+        let m0 = ce_module(&g, pb_cstr(fixed))
+        let m1 = ce_module(&g, pb_cstr(mixed))
+        if m0 == 0 || m1 == 0 { println("MODULE_FAIL"); return 4 }
+        let f0 = ce_function(&g,m0,"d_window")
+        let f1 = ce_function(&g,m1,"d_window")
+        if f0 == 0 || f1 == 0 { return 5 }
+        var shape: i64 = 0
+        while shape < 2 {
+            var done: i64 = 0
+            while done < 10551296 {
+                let got = syscall6(0, 0, refbuf + done, 10551296 - done, 0, 0, 0)
+                if got <= 0 { println("ORACLE_SHORT"); return 6 }
+                done = done + got
+            }
+            let n = if shape == 0 { 250 } else { 4000 }
+            let steps = 1000000 / n
+            var mode: i64 = 0
+            while mode < 2 {
+                print("CASE "); print_int(panel); print(" "); print_int(n); print(" "); print_int(mode); println("")
+                if !resident_init(&!plain,&q,steps,n) || !resident_init(&!replay,&q,steps,n) { return 7 }
+                let kernel = if mode == 0 { f0 } else { f1 }
+                if !resident_case(&t,&q,&api,&plain,&replay,kernel,n,ts) { return 8 }
+                if !verify_resident(&plain,&t,host,refbuf,n,stress) { return 9 }
+                if !verify_resident(&replay,&t,host,refbuf,n,stress) { return 10 }
+                mode = mode + 1
+            }
+            shape = shape + 1
+        }
+        panel = panel + 1
+    }
+    if !ce_queue_close(&!q) { return 11 }
+    println("RESIDENT_PASS")
+    0
+}
