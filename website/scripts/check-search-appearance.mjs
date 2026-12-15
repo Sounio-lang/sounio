@@ -22,7 +22,7 @@ import { parse } from 'parse5';
 import { CHINESE_SEARCH, EFFECT_CHECKER_PAGE, EFFECTS_PAGE, ENGLISH_SEARCH, SELF_HOSTED_PAGE, SPANISH_SEARCH, UNITS_PAGE } from '../src/lib/search-appearance.mjs';
 import { EFFECTS_FAQ } from '../src/lib/effect-system-page.mjs';
 import { UNCERTAINTY_EN, UNCERTAINTY_PT } from '../src/lib/uncertainty-page.mjs';
-import { EFFECT_CHECKER_ALGEBRAIC_FAQ } from '../src/lib/effect-system-page.mjs';
+import { EFFECT_CHECKER_ALGEBRAIC_FAQ, algebraicFaqFor } from '../src/lib/effect-system-page.mjs';
 import { rehypeDemoteH1 } from '../src/lib/rehype-demote-h1.mjs';
 import { isoDateOrNothing, CODE_REPOSITORY, COMPUTER_LANGUAGE_ID, FORMER_LANGUAGE_NAME, FORMER_RELEASE_URL, computerLanguage } from '../src/lib/structured-data.mjs';
 import { lastmodForPathname } from '../src/lib/sitemap-lastmod.mjs';
@@ -499,10 +499,87 @@ if (!distStat?.isDirectory()) {
   process.exit(1);
 }
 
+const EFFECT_SYSTEM_LOCALES = ['pt', 'el', 'zh', 'ja', 'es', 'zh-hk'];
+
+// The sentence each locale used when handlers were still described as absent.
+const STALE_EFFECT_SYSTEM_CLAIMS = {
+  el: ['η υποστήριξη εκτέλεσης παραμένει άνιση'],
+  es: ['el soporte de ejecución sigue siendo desigual'],
+  pt: ['o suporte de execução ainda é irregular'],
+  ja: ['実行サポートはまだ一様ではありません'],
+  zh: ['目前没有 handler 后端', '视为不受支持的控制流'],
+  'zh-hk': ['不是每条路径都应该在已检查的公共产物中呈现为同样验证过的'],
+};
+
+async function effectSystemLocaleSourceErrors() {
+  const found = [];
+  for (const locale of EFFECT_SYSTEM_LOCALES) {
+    const rel = `src/content/docs/${locale}/compiler/effect-system.mdx`;
+    let text;
+    try {
+      text = await readFile(path.join(website, rel), 'utf8');
+    } catch {
+      found.push(`${rel}: missing locale effect-system page`);
+      continue;
+    }
+    const faq = algebraicFaqFor(locale);
+    if (!text.includes(`\n## ${faq.question}\n`)) {
+      found.push(`${rel}: H2 is not the algebraic-effects question`);
+    }
+    if (!text.includes('EffectCheckerAlgebraicAnswer')) {
+      found.push(`${rel}: algebraic-effects answer component is missing`);
+    }
+    if (text.includes('no handler backend')) {
+      found.push(`${rel}: stale "no handler backend" sentence is back`);
+    }
+    for (const stale of STALE_EFFECT_SYSTEM_CLAIMS[locale] ?? []) {
+      if (text.includes(stale)) found.push(`${rel}: stale handler claim is back`);
+    }
+    if (/\b(only|first|unique)\b/i.test(text)) {
+      found.push(`${rel}: uses only/first/unique`);
+    }
+  }
+  return found;
+}
+
+function localizedEffectCheckerErrors(route, html, blocks, locale) {
+  const found = [];
+  const faq = algebraicFaqFor(locale);
+  if (!h2Texts(html).includes(faq.question)) {
+    found.push(`${route}: H2 ${JSON.stringify(faq.question)} is missing`);
+  }
+  const visible = visibleProse(html);
+  if (!visible.includes(faq.answer)) {
+    found.push(`${route}: algebraic-effects answer is not visible`);
+  }
+  if (visible.includes('no handler backend')) {
+    found.push(`${route}: stale "no handler backend" sentence is back`);
+  }
+  for (const stale of STALE_EFFECT_SYSTEM_CLAIMS[locale] ?? []) {
+    if (visible.includes(stale)) found.push(`${route}: stale handler claim is back`);
+  }
+  const checkerFaqBlocks = blocks.filter((block) => block['@type'] === 'FAQPage');
+  if (checkerFaqBlocks.length !== 1) {
+    found.push(`${route}: expected one FAQPage, found ${checkerFaqBlocks.length}`);
+  } else {
+    const entities = checkerFaqBlocks[0].mainEntity ?? [];
+    const entity = entities[0];
+    if (
+      entities.length !== 1
+      || entity?.name !== faq.question
+      || entity?.acceptedAnswer?.text !== faq.answer
+    ) {
+      found.push(`${route}: FAQPage does not match the visible algebraic-effects text`);
+    }
+  }
+  return found;
+}
+
 const warnings = [];
 const errors = [];
 let pages = 0;
 let englishPages = 0;
+errors.push(...await effectSystemLocaleSourceErrors());
 
 const i18nDir = path.join(website, 'src/i18n');
 const i18nFiles = (await readdir(i18nDir)).filter((name) => name.endsWith('.json'));
@@ -677,6 +754,9 @@ for await (const file of walk(dist)) {
   if (locale !== 'en') {
     if (bare === '/learn/epistemic/uncertainty/' && locale === 'pt') {
       for (const error of uncertaintyAppearanceErrors(route, html, blocks, UNCERTAINTY_PT)) errors.push(error);
+    }
+    if (bare === '/learn/compiler/effect-system/') {
+      for (const error of localizedEffectCheckerErrors(route, html, blocks, locale)) errors.push(error);
     }
     continue;
   }
