@@ -1,5 +1,9 @@
 // Alternate panel for persistent_oracle.c. All predictions precede learning.
+#ifdef GENERALIZE
+enum { LANES = 256, WINDOWS = 368, WORDS = 19 };
+#else
 enum { LANES = 256, WINDOWS = 368, WORDS = 18 };
+#endif
 static I audit[WINDOWS][LANES][WORDS];
 
 static int level(int w) {
@@ -8,7 +12,7 @@ static int level(int w) {
     return (w >= 192 && w < 240) ? -80 : -64;
 }
 
-#ifdef ADAPTIVE
+#if defined(ADAPTIVE) && !defined(DIRECT2D)
 #define BOXKITE
 #endif
 #ifdef BOXKITE
@@ -33,15 +37,36 @@ static void panel(int stress, int steps) {
         state[2]=state[3]=0;
 #endif
         I session=0, streak=0, pending=0;
+#ifdef GENERALIZE
+        int dwell=(i&4)?32:8, period=(i&8)?32:8;
+        int amplitude=(i&2)?128:48, noise=(i&1)?4:1;
+        U seed=7340032+stress*512+(steps==250)*256+i;
+#ifdef DISPERSION
+        I ema=1024;
+#else
+        I ema=0;
+#endif
+#endif
         for (int w=0;w<WINDOWS;w++) {
             I *a=audit[w][i];
             memcpy(a,state,sizeof state);
             I prior=session, sum=0;
             int reject=0;
+#ifdef GENERALIZE
+            I saved=ema;
+            int burst=w%period==3;
+            I target=5+((w/dwell)%2 ? -amplitude : amplitude);
+#else
             int burst=(w>=96 && w<112) || w==147 || (w>=208 && w<224);
+#endif
             for (int t=w*steps;t<(w+1)*steps;t++) {
+#ifdef GENERALIZE
+                U rv=mix(t,seed);
+                I y=target+noise*((I)((rv>>3)&15)-7-(I)((rv>>7)&1));
+#else
                 U rv=mix(t,768+i);
                 I y=5+level(w)+(I)((rv>>3)&15)-7-(I)((rv>>7)&1);
+#endif
                 if (burst && t%steps==steps-1) y+=4096;
                 sum+=y-a[4];
 #ifdef DIRECT2D
@@ -57,13 +82,26 @@ static void panel(int stress, int steps) {
 #ifdef DIRECT2D
                 I old=a[2], z=4*old+err+4;
                 a[2]=z>=0 ? z/8 : -((7-z)/8);
+#ifdef ADAPTIVE
+                if (llabs(err)<=12) a[2]=(err>=8)-(err < -8);
+#endif
                 a[3]+=old+a[2];
                 a[5]=a[3];
 #elif defined(BOXKITE)
                 I z=err-4*a[2]+4;
                 I du=z>=0 ? z/8 : -((7-z)/8);
 #ifdef ADAPTIVE
-                if (llabs(err)<=12) du=(err>=8)-(err < -8)-a[2];
+                I limit=12;
+#ifdef DISPERSION
+                limit=3*ema/256;
+                if (limit<4) limit=4;
+                if (limit>128) limit=128;
+                ema=(63*ema+256*llabs(err)+32)/64;
+#endif
+                if (llabs(err)<=limit) {
+                    I rounded=err+8;
+                    du=(rounded>=0 ? rounded/16 : -((15-rounded)/16))-a[2];
+                }
 #endif
                 lift(a+2,1,du-a[3]);
                 a[5]=read_plane(a+2);
@@ -82,7 +120,11 @@ static void panel(int stress, int steps) {
 #elif !defined(SCALAR_ONLY)
                 assert(memcmp(a,state,4*sizeof(I)));
 #endif
+#ifdef GENERALIZE
+                ema=saved;
+#else
                 if (w==147) assert(streak==-3 && session>=62);
+#endif
             } else {
                 memcpy(state,a,sizeof state);
                 I shift=sum-session*steps;
@@ -104,12 +146,19 @@ static void panel(int stress, int steps) {
                     }
                 }
             }
+#ifdef GENERALIZE
+            int start=w-w%dwell;
+            assert((session!=prior)==(w==start+3+(start%period==0)));
+            a[18]=ema;
+#else
             assert((session!=prior)==(w==35 || w==148));
             if (w>=35) assert(llabs(session-(w<148 ? 64 : -64))<=2);
+#endif
             memcpy(a+6,state,sizeof state);
             a[12]=w+1; a[13]=reject; a[14]=session; a[15]=streak; a[16]=pending;
         }
     }
+#ifndef GENERALIZE
     // Compare with core-only and session-only readouts at the start of
     // each window. The fast predictor uses all pre-update residuals.
     if (!stress) for (int w=0;w<WINDOWS;w++) {
@@ -130,5 +179,6 @@ static void panel(int stress, int steps) {
                 audit[w][0][13],(double)session/lanes,(double)weight/lanes,
                 sqrt(core/m),sqrt(slow/m),sqrt(sq/m));
     }
+#endif
     if (fwrite(audit,sizeof audit,1,stdout)!=1) exit(1);
 }

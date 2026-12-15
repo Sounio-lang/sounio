@@ -384,3 +384,44 @@ binary records that the native GPU host checks on every run. For each lot
 the categories partition the 368 windows into 6 level changes, 329 other
 clean windows and 33 rejections. Each row covers one million samples.
 For a category take sqrt(sum(sse)/(1000000 * count)), including repeated lanes.
+
+### Six-model generalization grid
+
+From the repository root with a rebuilt Madaros and an L4 allocation for
+the GPU phases, use a fresh directory and preserve both run orders.
+
+```sh
+b=scripts/benchmarks/pireus_lift_l4
+d=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$b/generalize.sh" build "$d"
+"$b/generalize.sh" oracle "$d"
+"$b/generalize.sh" scores "$d"
+"$b/generalize.sh" run "$d" >"$d/forward.txt"
+"$b/generalize.sh" reverse "$d" >"$d/reverse.txt"
+"$b/generalize.sh" controls "$d"
+awk -f "$b/generalize_timing.awk" "$d/forward.txt" "$d/reverse.txt"
+```
+
+A through D retain the previous update rules. E applies C's threshold of
+12 in D's direct coordinates. F replaces C's threshold with the floor of
+three times the previous mean absolute prediction error, clamped to [4,128].
+Initialize the Q8 mean at 4. Update it after prediction with weight 1/64
+and nearest rounding (ties up). Keep it across consolidation and restore its
+window-start value on rejection. All modes reserve the same extra i64 in
+the live state and audit row. The controls corrupt F's session, fast pair,
+core and mean separately on scratch copies.
+
+The four low lane bits select noise multiplier 1 or 4, alternating level
+magnitude 48 or 128, dwell 8 or 32 windows, and shock period 8 or 32 windows.
+The level starts positive at window zero and alternates sign thereafter.
+A +4096 shock hits the last sample when window modulo period equals 3.
+The gate still uses absolute residual above 1024. Each batch contains the
+whole grid, so rates measure mixed workloads. Group scores by summing SSE
+and dividing by summed samples before taking the square root. Jump includes
+window zero. Steady includes all accepted non-jump windows.
+
+SplitMix64 stream ID is 7340032 + 512*panel + 256*(steps==250) + lane%256.
+Each panel uses 250 unique streams at 4000 steps and 256 at 250 steps.
+Each stream spans at most 1,472,000 draws. The existing mix function reserves
+disjoint million-draw blocks. The second panel also stresses initial hidden
+coordinates. All modes use the same streams, including both launch orders.

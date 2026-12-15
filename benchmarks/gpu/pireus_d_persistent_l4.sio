@@ -59,7 +59,8 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
     origin[2] = 0 - 6
     origin[3] = if stress { 262147 } else { 5 }
     origin[4] = 5
-    let tiers = s.words == 18
+    let sweep = s.words == 19
+    let tiers = s.words >= 18
     var commits: i64 = 0
     var rolls: i64 = 0
     var w: i64 = 0
@@ -84,10 +85,11 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
                 var prior_session: i64 = 0
                 if w > 0 { prior_session = read_i64(refbuf, prev + 14) }
                 if read_i64(host, row + 14) != prior_session {
-                    if status != 0 || (w != 35 && w != 148) || read_i64(host,row+11) != 0 { return false }
+                    if status != 0 || (!sweep && w != 35 && w != 148) || read_i64(host,row+11) != 0 { return false }
                     commits = commits + 1
                 }
                 if status == 1 {
+                    if sweep && w > 0 && read_i64(host,row+18) != read_i64(refbuf,prev+18) { return false }
                     if w == 0 || read_i64(host, row + 15) != read_i64(refbuf, prev + 15)
                         || read_i64(host, row + 16) != read_i64(refbuf, prev + 16) { return false }
                 }
@@ -108,7 +110,17 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
         w = w + 1
     }
     if tiers {
-        if commits != n * 2 || rolls != n * 33 { return false }
+        if sweep {
+            var expected_commits: i64 = 0
+            var expected_rolls: i64 = 0
+            var lane: i64 = 0
+            while lane < n {
+                expected_commits = expected_commits + (if (lane & 4) == 0 { 46 } else { 12 })
+                expected_rolls = expected_rolls + (if (lane & 8) == 0 { 46 } else { 12 })
+                lane = lane + 1
+            }
+            if commits != expected_commits || rolls != expected_rolls { return false }
+        } else if commits != n * 2 || rolls != n * 33 { return false }
         print("COMMITS "); print_int(commits); println("")
     } else if rolls != n * 46 { return false }
     // Verify the actual live buffer independently of the audit writes.
@@ -118,7 +130,7 @@ fn verify_resident(s: &DResident, t: &CudaTimedLaunch, host: i64, refbuf: i64, n
         var j: i64 = 0
         while j < s.live {
             // The audit has a status word between cursor and session.
-            let word = if j < 7 { 6 + j } else { 7 + j }
+            let word = if j == 10 { 18 } else if j < 7 { 6 + j } else { 7 + j }
             if read_i64(host, i * s.live + j) != read_i64(refbuf, (367 * 256 + i % 256) * s.words + word) { return false }
             j = j + 1
         }
@@ -178,10 +190,11 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     let bare = arg_count() > 0 && get_arg(0) == "--scalar-only"
     let adaptive = arg_count() > 0 && get_arg(0) == "--adaptive"
     let direct = arg_count() > 0 && get_arg(0) == "--direct2d"
-    let single = planes || bare || adaptive || direct
+    let sweep = arg_count() > 0 && get_arg(0) == "--generalize"
+    let single = sweep || planes || bare || adaptive || direct
     let tiers = single || arg_count() > 0 && get_arg(0) == "--three-tier"
-    let words = if tiers { 18 } else { 14 }
-    let live = if tiers { 10 } else { 7 }
+    let words = if sweep { 19 } else if tiers { 18 } else { 14 }
+    let live = if sweep { 11 } else if tiers { 10 } else { 7 }
     let length = 368 * 256 * words * 8
     let refbuf = heap_alloc(length) as i64
     let host = heap_alloc(4000 * words * 8) as i64
@@ -198,7 +211,7 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     var panel: i64 = 0
     while panel < 2 {
         let stress = panel == 1
-        let prefix = if adaptive { "adaptive-" } else if direct { "direct2d-" } else if planes { "boxkite-" } else if bare { "scalar-" } else if tiers { "tiers-" } else { "" }
+        let prefix = if sweep { "grid-" } else if adaptive { "adaptive-" } else if direct { "direct2d-" } else if planes { "boxkite-" } else if bare { "scalar-" } else if tiers { "tiers-" } else { "" }
         let fixed = read_file(str_concat(prefix, if stress { "pure-stress.ptx" } else { "pure-normal.ptx" }))
         let mixed = if single { fixed } else { read_file(str_concat(prefix, if stress { "native-stress.ptx" } else { "native-normal.ptx" })) }
         let m0 = ce_module(&g, pb_cstr(fixed))

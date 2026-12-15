@@ -444,10 +444,11 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool) with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool, sweep: bool, dispersion: bool) with IO, Mut, Panic, Div, Alloc {
     let planes = fixed || adaptive || direct
     let tiers = scalar || planes || bare
-    assert(!(adaptive && direct))
+    assert(!dispersion || (sweep && adaptive && !direct))
+    assert(!sweep || planes || bare)
     if planes || bare {
         assert(!(planes && bare))
         assert(!guarded)
@@ -479,14 +480,20 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    setp.ge.u32 %p, %idx, %nc;")
     println("    @%p ret;")
     println("    setp.ne.u64 %trace, %tracep, 0;")
-    if tiers { println("    mul.wide.u32 %row, %idx, 80;") }
+    if sweep { println("    mul.wide.u32 %row, %idx, 88;") }
+    else if tiers { println("    mul.wide.u32 %row, %idx, 80;") }
     else { println("    mul.wide.u32 %row, %idx, 56;") }
     println("    add.u64 %out, %out, %row;")
     println("    mov.u32 %status, 0;")
     println("    .reg .b64 %rng, %mix, %seed64, %factor;")
     println("    .reg .b32 %seedoff;")
     println("    and.b32 %seedoff, %idx, 255;")
-    println("    add.u32 %seedoff, %seedoff, 768;")
+    if sweep {
+        println("    setp.eq.u32 %p, %nc, 250;")
+        if stress { println("    selp.u32 %block, 7340544, 7340800, %p;") }
+        else { println("    selp.u32 %block, 7340032, 7340288, %p;") }
+        println("    add.u32 %seedoff, %seedoff, %block;")
+    } else { println("    add.u32 %seedoff, %seedoff, 768;") }
     println("    mul.wide.u32 %seed64, %seedoff, 1000000;")
     println("    .reg .b64 %saved<6>, %weight, %bias, %err, %shock;")
     println("    .reg .b32 %window, %last;")
@@ -560,13 +567,15 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    mov.b64 %saved4, %b0;")
     println("    mov.b64 %saved5, %weight;")
     println("    mad.lo.u32 %block, %window, %nc, %idx;")
-    if tiers { println("    mul.wide.u32 %row, %block, 144;") }
+    if sweep { println("    mul.wide.u32 %row, %block, 152;") }
+    else if tiers { println("    mul.wide.u32 %row, %block, 144;") }
     else { println("    mul.wide.u32 %row, %block, 112;") }
     println("    add.u64 %in, %in, %row;")
     println("    mul.lo.u32 %t, %window, %n;")
     println("    add.u32 %n, %n, %t;")
     println("    sub.u32 %last, %n, 1;")
-    if tiers { gpu_d_regimes() } else {
+    if sweep { gpu_boxkite_grid(dispersion) }
+    else if tiers { gpu_d_regimes() } else {
         println("    and.b32 %block, %window, 8;")
         println("    setp.eq.u32 %p, %block, 0;")
         println("    selp.s64 %bias, 64, -64, %p;")
@@ -583,6 +592,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    and.pred %p, %end, %burst;")
     println("    selp.s64 %shock, 4096, 0, %p;")
     println("    shr.s64 %err, %eta, 1;")
+    if sweep { println("    shl.b64 %err, %err, %noise_shift;") }
     println("    add.s64 %err, %err, %bias;")
     println("    add.s64 %err, %err, %shock;")
     if tiers {
@@ -604,6 +614,12 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
         println("    add.s64 %mix, %mix, 4;")
         println("    add.s64 %a3, %a3, %a2;")
         println("    shr.s64 %a2, %mix, 3;")
+        if adaptive {
+            println("    setp.le.u64 %p, %abs, 12;")
+            println("    add.s64 %mix, %err, 8;")
+            println("    shr.s64 %mix, %mix, 4;")
+            println("    selp.s64 %a2, %mix, %a2, %p;")
+        }
         println("    add.s64 %a3, %a3, %a2;")
         println("    mov.s64 %weight, %a3;")
     } else if planes {
@@ -614,7 +630,8 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
         println("    shr.s64 %eta, %eta, 3;")
         if adaptive {
             // Small residuals drop momentum and halve innovation gain.
-            println("    setp.le.u64 %p, %abs, 12;")
+            if dispersion { gpu_boxkite_gate() }
+            else { println("    setp.le.u64 %p, %abs, 12;") }
             println("    add.s64 %mix, %err, 8;")
             println("    shr.s64 %mix, %mix, 4;")
             println("    sub.s64 %mix, %mix, %a2;")
@@ -686,6 +703,11 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    st.global.u64 [%in+96], %got;")
     println("    cvt.u64.u32 %got, %status;")
     println("    st.global.u64 [%in+104], %got;")
+    if sweep {
+        println("    @%reject mov.b64 %ema, %prior_ema;")
+        println("    st.global.s64 [%out+80], %ema;")
+        println("    st.global.s64 [%in+144], %ema;")
+    }
     println("    ret;")
     println("    }")
 }
@@ -802,4 +824,46 @@ fn gpu_boxkite_finish(direct: bool) with IO {
     println("    st.global.s64 [%in+64], %a2;")
     println("    st.global.s64 [%in+72], %a3;")
     println("    st.global.s64 [%in+80], %b0;")
+}
+
+// Four lane bits select noise, amplitude, dwell and shock period.
+fn gpu_boxkite_grid(dispersion: bool) with IO {
+    println("    .reg .b32 %noise_shift, %dwell, %mask;")
+    println("    .reg .b64 %ema, %prior_ema;")
+    println("    and.b32 %noise_shift, %idx, 1;")
+    println("    shl.b32 %noise_shift, %noise_shift, 1;")
+    println("    and.b32 %block, %idx, 2;")
+    println("    setp.eq.u32 %p, %block, 0;")
+    println("    selp.s64 %bias, 48, 128, %p;")
+    println("    and.b32 %block, %idx, 4;")
+    println("    setp.eq.u32 %p, %block, 0;")
+    println("    selp.u32 %dwell, 8, 32, %p;")
+    println("    and.b32 %block, %window, %dwell;")
+    println("    setp.ne.u32 %p, %block, 0;")
+    println("    @%p neg.s64 %bias, %bias;")
+    println("    and.b32 %block, %idx, 8;")
+    println("    setp.eq.u32 %p, %block, 0;")
+    println("    selp.u32 %mask, 7, 31, %p;")
+    println("    and.b32 %block, %window, %mask;")
+    println("    setp.eq.u32 %burst, %block, 3;")
+    println("    ld.global.s64 %ema, [%out+80];")
+    if dispersion {
+        println("    setp.eq.u32 %p, %window, 0;")
+        println("    @%p mov.s64 %ema, 1024;")
+    }
+    println("    mov.b64 %prior_ema, %ema;")
+}
+
+// Threshold uses the previous Q8 mean absolute residual, before this update.
+fn gpu_boxkite_gate() with IO {
+    println("    mul.lo.s64 %mix, %ema, 3;")
+    println("    shr.s64 %mix, %mix, 8;")
+    println("    max.s64 %mix, %mix, 4;")
+    println("    min.s64 %mix, %mix, 128;")
+    println("    setp.le.u64 %p, %abs, %mix;")
+    println("    shl.b64 %mix, %abs, 8;")
+    println("    sub.s64 %mix, %mix, %ema;")
+    println("    add.s64 %mix, %mix, 32;")
+    println("    shr.s64 %mix, %mix, 6;")
+    println("    add.s64 %ema, %ema, %mix;")
 }
