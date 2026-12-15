@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Same resident ABI and stimulus for both predictive readouts.
+# Same resident ABI and stimulus for four predictive readouts.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dir=${2:?supply a dedicated directory}
@@ -19,10 +19,10 @@ case $1 in
     "$MADAROS" --check "$src"
     "$MADAROS" --native-v2-compile "$src" "$dir/events"
     chmod +x "$dir/events"
-    for mode in scalar boxkite; do
-      flag=--scalar-only
-      def=SCALAR_ONLY
-      if [[ $mode == boxkite ]]; then flag=--boxkite; def=BOXKITE; fi
+    for mode in scalar boxkite adaptive direct2d; do
+      flag=--$mode
+      def=${mode^^}
+      if [[ $mode == scalar ]]; then flag=--scalar-only; def=SCALAR_ONLY; fi
       "$MADAROS" --emit-pireus-d-persistent "$flag" >"$dir/$mode-pure-normal.ptx"
       "$MADAROS" --emit-pireus-d-persistent "$flag" --stress >"$dir/$mode-pure-stress.ptx"
       gcc -O3 -fopenmp -DTHREE_TIER -D"$def" "$here/persistent_oracle.c" -lm -o "$dir/oracle"
@@ -31,13 +31,20 @@ case $1 in
     cd "$dir"
     sha256sum -c "$here/boxkite.sha256"
     ;;
-  run)
+  scores)
+    cd "$dir"
+    gcc -Wall -Wextra -O2 "$here/boxkite_scores.c" -lm -o scores
+    ./scores >scores.csv
+    ;;
+  run|reverse)
     cd "$dir"
     sha256sum -c "$here/boxkite.sha256"
-    for mode in boxkite scalar; do
-      flag=--scalar-only
-      def=SCALAR_ONLY
-      if [[ $mode == boxkite ]]; then flag=--boxkite; def=BOXKITE; fi
+    order=(scalar boxkite adaptive direct2d)
+    if [[ $1 == reverse ]]; then order=(direct2d adaptive boxkite scalar); fi
+    for mode in "${order[@]}"; do
+      flag=--$mode
+      def=${mode^^}
+      if [[ $mode == scalar ]]; then flag=--scalar-only; def=SCALAR_ONLY; fi
       ./events "$flag" <"$def.bin" | tee "$mode.log"
       awk -v tiers=1 -v single="$mode" -v csv="$mode.times" -f "$here/persistent.awk" "$mode.log"
     done
@@ -61,5 +68,5 @@ case $1 in
     done
     echo CONTROLS_PASS
     ;;
-  *) echo "usage: $0 build|run|controls DIR" >&2; exit 2 ;;
+  *) echo "usage: $0 build|run|reverse|scores|controls DIR" >&2; exit 2 ;;
 esac

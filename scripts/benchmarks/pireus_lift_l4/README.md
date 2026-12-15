@@ -360,3 +360,27 @@ The stress case starts session at (262144,-131072), also reading zero.
 The CSV columns are steps, window, level, rejection, session and fast readouts
 after the window, then core, session and online RMSE over unique streams.
 Use persistent.sh with --three-tier to run the historical scalar plus D panel.
+
+### Four-way damping comparison
+
+The Box-Kite build above now emits four modes. Run `boxkite.sh reverse DIR`
+for the opposite launch order and `boxkite.sh scores DIR` to check mapped
+states and pool the reference SSE over physical lanes. Keep the stdout of
+each GPU run separately, as the per-mode scratch logs are overwritten.
+
+A is scalar only. B is the fixed pair above. C uses the same session and
+fast pair as B but, for |error| <= 12, chooses the innovation so that the
+new fast velocity is floor((error + 8)/16), independent of old velocity.
+Above 12 it uses B. The decision uses the current residual after prediction.
+D is the quantized direct form of B with scalar session and fast state (u,r).
+Set u' = floor((4u + error + 4)/8) and r' = r + u + u'. This follows by
+substituting r = -u - 2v and v' = v - u' into B. The direct control starts
+at zero even on stress, where the large initial session pair reads zero.
+Its stress run tests readout equivalence, not a second large-coordinate lift.
+
+The scores command checks B against D after mapping the candidate and
+committed states, including all session and audit fields. It uses the same
+binary records that the native GPU host checks on every run. For each lot
+the categories partition the 368 windows into 6 level changes, 329 other
+clean windows and 33 rejections. Each row covers one million samples.
+For a category take sqrt(sum(sse)/(1000000 * count)), including repeated lanes.

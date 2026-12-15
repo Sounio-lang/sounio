@@ -8,6 +8,9 @@ static int level(int w) {
     return (w >= 192 && w < 240) ? -80 : -64;
 }
 
+#ifdef ADAPTIVE
+#define BOXKITE
+#endif
 #ifdef BOXKITE
 static I read_plane(const I *x) { return -x[0]-2*x[1]; }
 static void lift(I *x, I k, I eta) {
@@ -22,7 +25,9 @@ static void panel(int stress, int steps) {
     #pragma omp parallel for num_threads(12) schedule(dynamic)
     for (int i=0;i<lanes;i++) {
         I state[6] = {stress ? 262149 : -9, 2, -6, stress ? 262147 : 5, 5, 0};
-#ifdef BOXKITE
+#ifdef DIRECT2D
+        memset(state,0,4*sizeof(I));
+#elif defined(BOXKITE)
         state[0]=stress ? 262144 : 0;
         state[1]=-state[0]/2;
         state[2]=state[3]=0;
@@ -39,16 +44,28 @@ static void panel(int stress, int steps) {
                 I y=5+level(w)+(I)((rv>>3)&15)-7-(I)((rv>>7)&1);
                 if (burst && t%steps==steps-1) y+=4096;
                 sum+=y-a[4];
-#ifdef BOXKITE
+#ifdef DIRECT2D
+                session=a[0];
+                a[5]=a[3];
+#elif defined(BOXKITE)
                 session=read_plane(a);
                 a[5]=read_plane(a+2);
 #endif
                 I err=y-(a[4]+session+a[5]);
                 a[17]+=err*err;
                 reject |= llabs(err)>1024;
-#ifdef BOXKITE
+#ifdef DIRECT2D
+                I old=a[2], z=4*old+err+4;
+                a[2]=z>=0 ? z/8 : -((7-z)/8);
+                a[3]+=old+a[2];
+                a[5]=a[3];
+#elif defined(BOXKITE)
                 I z=err-4*a[2]+4;
-                lift(a+2,1,(z>=0 ? z/8 : -((7-z)/8))-a[3]);
+                I du=z>=0 ? z/8 : -((7-z)/8);
+#ifdef ADAPTIVE
+                if (llabs(err)<=12) du=(err>=8)-(err < -8)-a[2];
+#endif
+                lift(a+2,1,du-a[3]);
                 a[5]=read_plane(a+2);
 #else
                 a[5]+=err+4>=0 ? (err+4)/8 : -((3-err)/8);
@@ -60,7 +77,7 @@ static void panel(int stress, int steps) {
             assert(reject==burst);
             if (reject) {
                 assert(a[5]!=state[5]);
-#ifdef BOXKITE
+#if defined(BOXKITE) || defined(DIRECT2D)
                 assert(!memcmp(a,state,2*sizeof(I)) && memcmp(a+2,state+2,2*sizeof(I)));
 #elif !defined(SCALAR_ONLY)
                 assert(memcmp(a,state,4*sizeof(I)));
@@ -75,7 +92,10 @@ static void panel(int stress, int steps) {
                     pending+=sum;
                     if (llabs(streak)==4) {
                         session=(pending+(pending<0 ? -2 : 2)*steps)/(4*steps);
-#ifdef BOXKITE
+#ifdef DIRECT2D
+                        state[0]=session;
+                        state[2]=state[3]=0;
+#elif defined(BOXKITE)
                         lift(state,2,session-state[0]);
                         assert(read_plane(state)==session);
                         state[2]=state[3]=0;

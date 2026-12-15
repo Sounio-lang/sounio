@@ -444,8 +444,10 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, planes: bool, bare: bool) with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool) with IO, Mut, Panic, Div, Alloc {
+    let planes = fixed || adaptive || direct
     let tiers = scalar || planes || bare
+    assert(!(adaptive && direct))
     if planes || bare {
         assert(!(planes && bare))
         assert(!guarded)
@@ -503,7 +505,12 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, p
     println("    @%p ret;")
     println("    setp.ne.u32 %p, %window, 0;")
     println("    @%p bra resume_d;")
-    if planes {
+    if direct {
+        println("    mov.s64 %a0, 0;")
+        println("    mov.s64 %a1, 0;")
+        println("    mov.s64 %a2, 0;")
+        println("    mov.s64 %a3, 0;")
+    } else if planes {
         if stress {
             println("    mov.s64 %a0, 262144;")
             println("    mov.s64 %a1, -131072;")
@@ -537,7 +544,10 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, p
     println("    ld.global.s64 %weight, [%out+40];")
     println("    ready_d:")
     // Cached audit readouts never drive the next window.
-    if planes {
+    if direct {
+        println("    mov.s64 %session, %a0;")
+        println("    mov.s64 %weight, %a3;")
+    } else if planes {
         println("    add.s64 %session, %a1, %a1;")
         println("    sub.s64 %session, 0, %session;")
         println("    sub.s64 %session, %session, %a0;")
@@ -587,12 +597,29 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, p
     println("    abs.s64 %abs, %err;")
     println("    setp.gt.u64 %p, %abs, 1024;")
     println("    or.pred %reject, %reject, %p;")
-    if planes {
+    if direct {
+        // Direct form in (velocity, prediction), with scalar session.
+        println("    shl.b64 %mix, %a2, 2;")
+        println("    add.s64 %mix, %mix, %err;")
+        println("    add.s64 %mix, %mix, 4;")
+        println("    add.s64 %a3, %a3, %a2;")
+        println("    shr.s64 %a2, %mix, 3;")
+        println("    add.s64 %a3, %a3, %a2;")
+        println("    mov.s64 %weight, %a3;")
+    } else if planes {
         // Fast (2,3), k=m=1. Damped innovation followed by two lifts.
         println("    shl.b64 %mix, %a2, 2;")
         println("    sub.s64 %eta, %err, %mix;")
         println("    add.s64 %eta, %eta, 4;")
         println("    shr.s64 %eta, %eta, 3;")
+        if adaptive {
+            // Small residuals drop momentum and halve innovation gain.
+            println("    setp.le.u64 %p, %abs, 12;")
+            println("    add.s64 %mix, %err, 8;")
+            println("    shr.s64 %mix, %mix, 4;")
+            println("    sub.s64 %mix, %mix, %a2;")
+            println("    selp.s64 %eta, %mix, %eta, %p;")
+        }
         println("    sub.s64 %eta, %eta, %a3;")
         println("    add.s64 %a2, %a2, %eta;")
         println("    add.s64 %a2, %a2, %a3;")
@@ -623,7 +650,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, p
     println("    finish_d:")
     println("    setp.ne.u32 %reject, %status, 0;")
     if planes {
-        gpu_boxkite_finish()
+        gpu_boxkite_finish(direct)
     } else {
         println("    st.global.s64 [%in+0], %a0;")
         println("    @%reject mov.b64 %a0, %saved0;")
@@ -648,7 +675,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, p
         }
         println("    st.global.s64 [%in+80], %b0;")
         println("    st.global.s64 [%in+40], %weight;")
-        if tiers { gpu_d_consolidate(false) }
+        if tiers { gpu_d_consolidate(false, false) }
     }
     println("    @%reject mov.b64 %weight, %saved5;")
     println("    st.global.s64 [%out+40], %weight;")
@@ -691,7 +718,7 @@ fn gpu_d_regimes() with IO {
 // Accumulate four accepted window sums with same-sign mean shift >=32.
 // Rejections bypass every session and pending-evidence store. At commit,
 // transfer the rounded mean to the session and clear the fast correction.
-fn gpu_d_consolidate(planes: bool) with IO {
+fn gpu_d_consolidate(planes: bool, direct: bool) with IO {
     println("    @%reject bra audit_tiers;")
     println("    mul.lo.s64 %change, %len, %session;")
     println("    sub.s64 %change, %observed, %change;")
@@ -717,7 +744,12 @@ fn gpu_d_consolidate(planes: bool) with IO {
     println("    div.u64 %session, %abs, %mix;")
     println("    setp.lt.s64 %p, %evidence, 0;")
     println("    @%p neg.s64 %session, %session;")
-    if planes {
+    if direct {
+        println("    mov.s64 %a0, %session;")
+        println("    st.global.s64 [%out+0], %a0;")
+        println("    mov.s64 %a2, 0;")
+        println("    mov.s64 %a3, 0;")
+    } else if planes {
         // Slow (0,1), k=2, m=1. Inject target minus old u only at commit.
         println("    sub.s64 %eta, %session, %a0;")
         println("    add.s64 %a0, %a0, %eta;")
@@ -750,7 +782,7 @@ fn gpu_boxkite_fast_read() with IO {
     println("    sub.s64 %weight, %weight, %a2;")
 }
 
-fn gpu_boxkite_finish() with IO {
+fn gpu_boxkite_finish(direct: bool) with IO {
     println("    st.global.s64 [%in+0], %a0;")
     println("    st.global.s64 [%in+8], %a1;")
     println("    st.global.s64 [%in+16], %a2;")
@@ -762,7 +794,7 @@ fn gpu_boxkite_finish() with IO {
     println("    setp.eq.u32 %p, %window, 0;")
     println("    @%p st.global.s64 [%out+0], %a0;")
     println("    @%p st.global.s64 [%out+8], %a1;")
-    gpu_d_consolidate(true)
+    gpu_d_consolidate(true, direct)
     println("    st.global.s64 [%out+16], %a2;")
     println("    st.global.s64 [%out+24], %a3;")
     println("    st.global.s64 [%in+48], %a0;")
