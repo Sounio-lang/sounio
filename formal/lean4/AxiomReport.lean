@@ -28,6 +28,11 @@ import SounioModuleWTReview
 import CpuBufRegions
 import RegionCertificates
 import SounioImpossibilityChain
+import SounioErdos90UnitSpectrum
+import SounioIEEE754Spec
+import SounioFloatInstance
+import SounioPBoxSemantics
+import SounioTacrolimusDDI
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -448,3 +453,22 @@ import SounioImpossibilityChain
 
 -- ADR-047: Hurwitz-Degen constructive equivalence (0 custom axioms).
 #print axioms hurwitz_nda_iff_lt4
+
+-- ADR-048: Zero-axiom IEEE-754 BFloat64, BoundedOrderedCarrier, PBox, DDI, and Erdős unit-distance proofs.
+#print axioms Sounio.Erdos90.PlanarGeo.two_unit_circles_at_most_two_intersections
+#print axioms Sounio.Erdos90.planar_udg_K23_free
+#print axioms Sounio.Erdos90.witness_not_planar_unit_distance
+#print axioms Sounio.IEEE754.ofBits64_toBits64
+#print axioms Sounio.IEEE754.BFloat64.toRat_le_iff_finite
+#print axioms Sounio.IEEE754.BFloat64.mul_rne_bound
+#print axioms Sounio.IEEE754.BFloat64.add_rne_bound
+#print axioms Sounio.IEEE754.BFloat64.div_rne_bound
+#print axioms Sounio.IEEE754.unsound_inf_mul_zero_counterexample
+#print axioms Sounio.IEEE754.unsound_inf_add_neginf_counterexample
+#print axioms Sounio.FloatInstance.BFloat64.le_trans_from_spec
+#print axioms Sounio.FloatInstance.BFloat64.mul_le_mul_of_nonneg_right_bounded_from_spec
+#print axioms Sounio.FloatInstance.BFloat64.add_le_add_right_bounded_from_spec
+#print axioms Sounio.FloatInstance.vancomycin_cmin_frechet_enclosure_rat
+#print axioms Sounio.FloatInstance.vancomycin_cmin_frechet_enclosure_bfloat64
+#print axioms Sounio.PBoxSemantics.add_dominance_monotone_rat
+#print axioms Sounio.TacrolimusDDI.fBoost_final_div_rel_bound

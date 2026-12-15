@@ -62,8 +62,8 @@ matching:
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 11, in 3 files |
-| `native_decide` uses | 759, in 114 files |
+| `axiom` declarations | 0, in 0 files |
+| `native_decide` uses | see `AXIOM_INVENTORY.md` |
 
 On 2026-12-04 the tree briefly held 2 `sorry` (open goals for binary32 `div` / `sqrt` in
 `lean4/det/Det/Binary32DivSqrtOpen.lean`); the same day they were proved in
@@ -74,10 +74,12 @@ In ADR-047 (`2026-12-15`), all 33 unguarded `Float` axioms in `Epistemic.lean` (
 `HessianAD.lean` (6), `SecondOrderGUM.lean` (4), and `TypeCheckerSoundness.lean` (3)
 and all 14 Cayley–Dickson/octonion axioms in `OctonionAlgebra.lean` (13) and
 `lean4/SounioImpossibilityChain.lean` (1) were replaced by constructive proofs without
-custom axioms. The remaining 11 axioms are in `lean4/SounioIEEE754Spec.lean` (6),
-`lean4/SounioFloatInstance.lean` (4), and
-`lean4/SounioErdos90UnitSpectrum.lean` (1). A theorem that depends on one of
-them is proved relative to that axiom; `#print axioms <name>` shows which.
+custom axioms. In ADR-048 (`2026-12-15`), all remaining 11 axioms in
+`lean4/SounioIEEE754Spec.lean` (6), `lean4/SounioFloatInstance.lean` (4), and
+`lean4/SounioErdos90UnitSpectrum.lean` (1) were eliminated via bit-level `BFloat64`
+models and 2D unit-circle intersection geometry, bringing custom `axiom` declarations
+and `sorry` count across both `formal/` and `formal/lean4/` to `0`. `#print axioms <name>`
+verifies every headline theorem depends solely on standard Lean 4 core propositions.
 `native_decide` trusts the compiled evaluator (it adds `Lean.ofReduceBool` to
 the trusted base) rather than the kernel alone.
 

@@ -92,6 +92,7 @@ Grounded in: commit, artifact, or empirical result
 | 045 | Certified algebraic laws from structure constants, constructive Fano decidability, and IEEE-754 zero-divisor safety (`E395..E398`, hardened `E252`) | accepted | 2026-12-15 |
 | 046 | Continuation multiplicity intervals `[lo..hi]` and substructural linear/affine resource conservation (`E399..E402`) | accepted | 2026-12-15 |
 | 047 | Multi-silicon integrity triad: finite-guarded epistemics & `KulischF64Acc`, Hurwitz–Degen–Moufang boundary, and anti-collapse datapath TMR (`E403..E408`, 47 Lean axioms eliminated) | accepted | 2026-12-15 |
+| 048 | Zero-axiom Lean verification, 144-limb `KulischF64DotAcc` (`@exact_dot`), and audited-syndrome datapath TMR (`E409..E414`, `0` custom Lean axioms remaining) | accepted | 2026-12-15 |
 
 Reserved by open pull requests (not yet on `main`):
 

@@ -11,7 +11,7 @@ files say in comments that they use no `sorry` or no axioms).
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 11, in 3 files |
+| `axiom` declarations | 0, in 0 files |
 | `native_decide` uses | 759, in 114 files |
 
 A theorem that depends on one of these axioms is proved *relative to* it.
@@ -19,32 +19,6 @@ A theorem that depends on one of these axioms is proved *relative to* it.
 compiled evaluator, not the kernel alone.
 
 ## `axiom` declarations, by file
-
-### `formal/lean4/SounioIEEE754Spec.lean` (6)
-
-| Line | Axiom |
-|---:|---|
-| 105 | `Float.toRat` |
-| 122 | `Float.IsFiniteNormal` |
-| 137 | `Float.toRat_le_iff_finite` |
-| 183 | `Float.mul_rne_bound` |
-| 209 | `Float.add_rne_bound` |
-| 242 | `Float.div_rne_bound` |
-
-### `formal/lean4/SounioFloatInstance.lean` (4)
-
-| Line | Axiom |
-|---:|---|
-| 209 | `Float.le_trans` |
-| 216 | `Float.zero_le_zero` |
-| 230 | `Float.mul_le_mul_of_nonneg_right_bounded` |
-| 241 | `Float.add_le_add_right_bounded` |
-
-### `formal/lean4/SounioErdos90UnitSpectrum.lean` (1)
-
-| Line | Axiom |
-|---:|---|
-| 278 | `planar_udg_K23_free` |
 
 ## `native_decide` uses, by file
 

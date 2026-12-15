@@ -34,6 +34,7 @@ lean_lib Sounio where
              `SCStructureConstantCert,
              `SCLinearEffectMultiplicity,
              `SCTriadIntegrity,
+             `SCZeroAxiomDotSyndrome,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

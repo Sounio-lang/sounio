@@ -26,6 +26,7 @@ import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
 import SCTriadIntegrity
+import SCZeroAxiomDotSyndrome
 import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
@@ -350,3 +351,19 @@ run_cmd do
 #print axioms Sounio.SCTriadIntegrity.tmr_bitvote_strictly_stronger_than_wordvote
 #print axioms Sounio.SCTriadIntegrity.cse_collapse_causes_100pct_single_upset_sdc
 #print axioms Sounio.SCTriadIntegrity.unmasked_post_voter_upset_corrupts
+
+-- ADR-048: 144-limb Kulisch dot-product superaccumulator & Audited Syndrome TMR (0 custom axioms).
+#print axioms Sounio.SCZeroAxiomDotSyndrome.mant53_four_chunk15_split_exact
+#print axioms Sounio.SCZeroAxiomDotSyndrome.prod106_four_limb30_exact
+#print axioms Sounio.SCZeroAxiomDotSyndrome.dot_five_limb_shift_exact
+#print axioms Sounio.SCZeroAxiomDotSyndrome.dot_limb_index_in_bounds
+#print axioms Sounio.SCZeroAxiomDotSyndrome.f64_dot_five_limb_split_exact
+#print axioms Sounio.SCZeroAxiomDotSyndrome.kulisch144_no_i64_overflow_2p32
+#print axioms Sounio.SCZeroAxiomDotSyndrome.kulisch144_merge_comm
+#print axioms Sounio.SCZeroAxiomDotSyndrome.kulisch144_merge_assoc
+#print axioms Sounio.SCZeroAxiomDotSyndrome.kulisch144_merge_val_hom
+#print axioms Sounio.SCZeroAxiomDotSyndrome.kulisch144_dot_tree_invariance
+#print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_clean_status_zero
+#print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_single_fault_masked_and_flagged
+#print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_double_distinct_fault_detected_status_two
+#print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_double_colliding_fault_impossibility
