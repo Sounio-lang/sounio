@@ -23737,6 +23737,13 @@ impl Lowerer {
                 if (*first).kind == ExprKind::ExprStructLit {
                     return ir_path_first_name((*first).path)
                 }
+                // For [s, s], keep the record layout just as [mk(), mk()]
+                // does. Otherwise a[i].field loses the array's float marker.
+                if call_expr.kind == ExprKind::ExprArrayLit && first.kind == ExprKind::ExprIdent {
+                    if self.is_array_record_value(first.name) {
+                        return self.lookup_local_struct_type(first.name)
+                    }
+                }
                 ir_empty_name()
             }
             None => ir_empty_name(),
@@ -43401,11 +43408,12 @@ impl Lowerer {
                         field_pair
                     }
                     lo = pair.0
-                    let captured = lo.capture_array_record(&(*list).head.value, pair.1)
+                    // Keep the initializer register for the variance metadata below.
+                    let vreg = pair.1
+                    let captured = lo.capture_array_record(&(*list).head.value, vreg)
                     lo = captured.0
-                    let vreg = captured.1
                     if lo.fo_array_escapes(&(*list).head.value) { lo = lo.fo_container_refuse() }
-                    lo = lo.emit(ir_field_set(base_reg, named_field_idx, vreg, (*list).head.name))
+                    lo = lo.emit(ir_field_set(base_reg, named_field_idx, captured.1, (*list).head.name))
                     // #1706: record this field's uncertainty so `variance_of(a.x)` can
                     // find it later. The initialiser expression is the only place the
                     // provenance is still visible -- after the field_set the value is
@@ -43439,7 +43447,7 @@ impl Lowerer {
                     }
                     // A struct-valued field carries its own field slots; remember the
                     // inner base so a chain (`c.a.x`) can hop through it.
-                    lo = lo.bind_variance_for_field_base(base_reg, named_field_idx, pair.1)
+                    lo = lo.bind_variance_for_field_base(base_reg, named_field_idx, vreg)
                     current = &(*list).tail
                     field_idx = field_idx + 1
                 }
