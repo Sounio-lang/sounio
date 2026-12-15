@@ -72,8 +72,9 @@ fn splitmix64_mix(x_in: i64) -> i64 {
     z2 ^ lshr64(z2, 31)
 }
 
-fn seed_hash(cell_id: i64, rep_id: i64) -> i64 {
-    let h0 = splitmix64_mix(c_domain_sep() ^ wrapping_mul(cell_id, c_sm64_gamma()))
+fn seed_hash(cell_id: i64, rep_id: i64, mode: i64) -> i64 {
+    let domain = if mode == 3 { 5129692687968126259 } else { c_domain_sep() } // 0x4730545249424533
+    let h0 = splitmix64_mix(domain ^ wrapping_mul(cell_id, c_sm64_gamma()))
     splitmix64_mix(h0 ^ rep_id)
 }
 
@@ -431,15 +432,15 @@ fn gen_evoked_series(
 // =============================================================================
 
 // Compute upper-triangle Fisher-z FC vector from parcel-major time series
-// `ts` of shape (n_parcels x 1800). Writes `work_z` (normalized copy) and
+// `ts` of shape (n_parcels x t_len). Writes `work_z` (normalized copy) and
 // `fc_out` of length M = n_parcels * (n_parcels - 1) / 2.
-fn compute_fc_half(
+fn compute_fc_samples(
     ts: *mut f64,
     work_z: *mut f64,
     fc_out: *mut f64,
     n_parcels: i64,
+    t_len: i64,
 ) with Mut, Div, Panic {
-    let t_len: i64 = 1800
     var p: i64 = 0
     while p < n_parcels {
         let base = p * t_len
@@ -490,6 +491,10 @@ fn compute_fc_half(
         }
         p = p + 1
     }
+}
+
+fn compute_fc_half(ts: *mut f64, work_z: *mut f64, fc_out: *mut f64, n_parcels: i64) with Mut, Div, Panic {
+    compute_fc_samples(ts, work_z, fc_out, n_parcels, 1800)
 }
 
 struct IdiffRes {
@@ -778,14 +783,65 @@ fn crossfit_residualize_target(
     }
 }
 
+// Pack one half parcel-major. Columns 74 and 75 use the unattenuated
+// signals. For ED, attenuate all four observations before taking any
+// leave-one-out mean. No fitted slope or pre-FC standardization.
+fn v3_half(
+    cp: CellParams, subject: i64, half: i64, col: i64,
+    ys: *mut f64, evoked: *mut f64, individual: *mut f64, dst: *mut f64,
+) with Mut, Div, Panic {
+    let width = if col == 74 { 450 } else { 600 }
+    let h = if col == 77 || col == 80 { 0.1 }
+        else if col == 78 || col == 81 { 0.3 }
+        else if col == 79 || col == 82 { 0.5 }
+        else { 0.0 }
+    var p: i64 = 0
+    while p < cp.p_parcels {
+        let sp = subject * cp.p_parcels + p
+        var j: i64 = 0
+        while j < 3 {
+            let run = half * 3 + j
+            var tau: i64 = 0
+            while tau < 150 {
+                let src = sp * 3600 + run * 600 + tau
+                let phase = run * 150 + tau
+                let e = read_f64(evoked, p * 900 + phase)
+                let ai = cp.a_i * read_f64(individual, sp * 900 + phase)
+                let base = (p * 3 + j) * width + tau
+                if col <= 75 {
+                    var k: i64 = 0
+                    while k < width {
+                        let xe = read_f64(ys, src + k) - e - ai
+                        write_f64(dst, base + k, if col == 74 { xe } else { xe + ai })
+                        k = k + 150
+                    }
+                } else {
+                    let signal = if col >= 80 { ai } else { e }
+                    let y0 = read_f64(ys, src)
+                    let y1 = read_f64(ys, src + 150) - h * (1.0 / 3.0) * signal
+                    let y2 = read_f64(ys, src + 300) - h * (2.0 / 3.0) * signal
+                    let y3 = read_f64(ys, src + 450) - h * signal
+                    write_f64(dst, base, y0 - (y1 + y2 + y3) / 3.0)
+                    write_f64(dst, base + 150, y1 - (y0 + y2 + y3) / 3.0)
+                    write_f64(dst, base + 300, y2 - (y0 + y1 + y3) / 3.0)
+                    write_f64(dst, base + 450, y3 - (y0 + y1 + y2) / 3.0)
+                }
+                tau = tau + 1
+            }
+            j = j + 1
+        }
+        p = p + 1
+    }
+}
+
 // =============================================================================
 // Run One Replicate
 // =============================================================================
 
-fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div, Panic, IO {
+fn run_replicate(cp: CellParams, rep_id: i64, mode: i64) with Alloc, Mut, Div, Panic, IO {
     let p_n = cp.p_parcels
     let m_edges = p_n * (p_n - 1) / 2
-    let seed = seed_hash(cp.cell_id, rep_id)
+    let seed = seed_hash(cp.cell_id, rep_id, mode)
     var rng = rng_init(seed)
 
     // Allocate workspace buffers
@@ -1681,7 +1737,7 @@ fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div
     let v2_xeps_sum = v2_xeps_sum_raw as *mut f64
     let v2_target_raw = heap_alloc(p_n * 3600 * 8)
     let v2_target = v2_target_raw as *mut f64
-    if v2_mode != 0 {
+    if mode == 2 {
         var v2s: i64 = 0
         while v2s < 5 {
             let v2_s_off = v2s * p_n * 3600
@@ -1839,7 +1895,7 @@ fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div
     }
 
     // =========================================================================
-    // Emit TSV Row (74 v1 columns; v2 appends T_A and T_B)
+    // Emit TSV Row (74 v1 columns; v2 appends T_A and T_B, v3 appends 74..82)
     // =========================================================================
     print(cp.cell_id)
     print("\t")
@@ -1935,11 +1991,35 @@ fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div
         print_f64_sci(read_f64(r_null, k), 15)
         k = k + 1
     }
-    if v2_mode != 0 {
+    if mode == 2 {
         print("\t")
         print_f64_sci(read_f64(r_ta, 0), 15)
         print("\t")
         print_f64_sci(read_f64(r_tb, 0), 15)
+    }
+    if mode == 3 {
+        var col: i64 = 74
+        while col <= 82 {
+            let samples = if col == 74 { 1350 } else { 1800 }
+            s = 0
+            while s < 5 {
+                v3_half(cp, s, 0, col, ys_buf, e_buf, is_buf, res_a)
+                v3_half(cp, s, 1, col, ys_buf, e_buf, is_buf, res_b)
+                compute_fc_samples(res_a, work_z, za_buf, p_n, samples)
+                compute_fc_samples(res_b, work_z, zb_buf, p_n, samples)
+                var edge: i64 = 0
+                while edge < m_edges {
+                    write_f64(fc_a, s * m_edges + edge, read_f64(za_buf, edge))
+                    write_f64(fc_b, s * m_edges + edge, read_f64(zb_buf, edge))
+                    edge = edge + 1
+                }
+                s = s + 1
+            }
+            let wb = compute_idiff_subset(fc_a, fc_b, m_edges, net_edges, m_edges, 1, za_buf, zb_buf)
+            print("\t")
+            print_f64_sci(wb.idiff, 15)
+            col = col + 1
+        }
     }
     println("")
 
@@ -1978,7 +2058,7 @@ fn run_replicate(cp: CellParams, rep_id: i64, v2_mode: i64) with Alloc, Mut, Div
     heap_free(v2_target_raw)
 }
 
-fn print_header(v2_mode: i64) with IO, Mut, Div {
+fn print_header(mode: i64) with IO, Mut, Div {
     print("cell_id\trep_id\tP\tr\ta_i\tR\trho\t")
     print("I_truth_intr\tI_truth_idio\tI_E0\tI_ET\tI_EL\tI_EO\tI_N\t")
     print("D_EL\tO_EL\tv_tot\tv_e\tv_rep\tv_i\tv_w\teta_w\teta_i\tq_leak\trho_1")
@@ -1998,8 +2078,11 @@ fn print_header(v2_mode: i64) with IO, Mut, Div {
         }
         m = m + 1
     }
-    if v2_mode != 0 {
+    if mode == 2 {
         print("\tI_truth_EO_x\tI_truth_EO_xeps")
+    }
+    if mode == 3 {
+        print("\tT3\tTL\tED\tEDs10\tEDs30\tEDs50\tEDi10\tEDi30\tEDi50")
     }
     println("")
 }
@@ -2010,7 +2093,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
     var rep_start: i64 = 0
     var rep_end: i64 = 200
     var no_header: i64 = 0
-    var v2_mode: i64 = 0
+    var mode: i64 = 1
 
     let argc = arg_count()
     var ai: i64 = 0
@@ -2020,7 +2103,12 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
             no_header = 1
             ai = ai + 1
         } else if arg_eq(key, "--v2") {
-            v2_mode = 1
+            if mode == 3 { return 1 }
+            mode = 2
+            ai = ai + 1
+        } else if arg_eq(key, "--v3") {
+            if mode == 2 { return 1 }
+            mode = 3
             ai = ai + 1
         } else if ai + 1 < argc {
             let val = get_arg(ai + 1)
@@ -2060,7 +2148,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
     }
 
     if no_header == 0 {
-        print_header(v2_mode)
+        print_header(mode)
     }
 
     var cid = cell_start
@@ -2068,7 +2156,7 @@ fn main() -> i64 with Alloc, Mut, Div, Panic, IO {
         let cp = get_cell_params(cid)
         var rid = rep_start
         while rid < rep_end {
-            run_replicate(cp, rid, v2_mode)
+            run_replicate(cp, rid, mode)
             rid = rid + 1
         }
         cid = cid + 1
