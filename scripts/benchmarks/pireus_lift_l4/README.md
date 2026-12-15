@@ -121,3 +121,35 @@ RATE rows report millions of updates per second forward and reverse.
 TIMES contains CUDA event milliseconds for 21 measurements per direction
 after two warmups. The two methods alternate order. The 4000-chain batch
 cycles through the 256 streams for throughput.
+
+### Native D arithmetic
+
+With a Madaros rebuilt from this tree, run in the same working directory
+as above, using the same oracle.json.
+
+```bash
+"$MADAROS" --emit-pireus-d-ptx > d.ptx
+python3 mixed_l4.py --native d.ptx
+```
+
+The flag emits scoped inline PTX blocks for the four symmetric increments.
+Each block reads a signed doubled coordinate in `%d_src` and writes
+`%delta`. The harness binds the operand register and supplies the loop,
+schedule, add/sub direction, physical state checks and CUDA launch. This
+is an explicit lowering for D arithmetic. General Sounio calls still use
+their existing lowering.
+
+The original split-product Q20 kernel (`q20`) runs alongside guarded Q18
+(`native`) and a control using the same new arithmetic with fixed Q20
+coefficients (`pure`). Launch order rotates over 21 measured repetitions.
+The two new paths use shifts for 1/2. For the other magnitudes write
+`abs(x) = hi * 2^32 + lo` and select the aligned factor k per shear.
+The rounded quotient is exactly
+
+    ((lo * k + 2^20) >> 21) + ((hi * k20) << 11)
+
+because a nonzero high word always implies Q20 or an exactly rescaled
+factor. Both products have 32-bit operands and 64-bit results. The probe
+compares 392 mixed increments with arbitrary-precision integer Q20 before
+testing trajectories. It includes both parities and both signs near the
+cutoffs, the high-word transition and the state bounds.

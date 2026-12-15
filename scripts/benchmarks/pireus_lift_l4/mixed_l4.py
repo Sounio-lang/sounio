@@ -1,4 +1,5 @@
 """D with a live 2/32 cross-shear. Use mixed_cpu.py to make oracle.json."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -8,8 +9,23 @@ from emit_ptx import A, B, emit_entry
 from run_l4 import Cuda, OUT_ROW, U64
 
 
+COEFFICIENTS = {524288: "half", 838861: "four_fifths",
+                699051: "two_thirds", 967916: "twelve_thirteenths"}
+
+
+def read_blocks(path):
+    blocks = {}
+    for block in path.read_text().split("// D_LIFT ")[1:]:
+        name, body = block.split("\n", 1)
+        assert name not in blocks and body.strip().endswith("}")
+        blocks[name] = body.strip()
+    assert set(blocks) == {m + "_" + c for m in ("pure", "mixed") for c in COEFFICIENTS.values()}
+    return blocks
+
+
 class Schedule:
-    def __init__(self, initial, mode):
+    def __init__(self, initial, mode, device_ptx=None):
+        self.device_ptx = device_ptx
         self.initial = initial
         self.mode = mode
         assert initial[0] & 1 and initial[3] & 1  # even increments preserve both
@@ -49,6 +65,12 @@ class Schedule:
 
     def shear(self, ins, dst, src, coefficient, inverse):
         k = abs(coefficient)
+        if self.mode in ("native", "pure"):
+            key = ("mixed_" if self.mode == "native" else "pure_") + COEFFICIENTS[k]
+            op = "sub" if (coefficient < 0) != inverse else "add"
+            ins(self.device_ptx[key].replace("%d_src", f"%a{src}"),
+                f"{op}.s64 %a{dst}, %a{dst}, %delta;")
+            return
         ins(f"abs.s64 %mag, %a{src};")
         # Align Q18 to denominator 2^21 before multiplication. The other two
         # magnitudes are exactly representable with either precision.
@@ -78,7 +100,33 @@ class Schedule:
                                   for inv in (False, True)) + "\n").encode()
 
 
-def run(g, panel, initial, expected):
+def check_increments(g, device_ptx):
+    # Include the even 2/3 witness and high words absent from both panels.
+    values = [sign * (base + offset) for sign in (-1, 1)
+              for base in (0, 262144, 262147, 262149, 1 << 32, 1 << 55, 1 << 56)
+              for offset in range(-3, 4)]
+    lines = [".version 7.8", ".target sm_89", ".address_size 64",
+             ".visible .entry lift_rev() { ret; }",
+             ".visible .entry lift_fwd(.param .u64 out_ptr) {",
+             ".reg .b64 ptr, %d_src, %delta;", ".reg .pred skip;", ".reg .b32 lane;",
+             "mov.u32 lane, %tid.x;", "setp.ne.u32 skip, lane, 0;", "@skip ret;", "ld.param.u64 ptr, [out_ptr];"]
+    expected = []
+    for x in values:
+        lines.append(f"mov.s64 %d_src, {x};")
+        for k, name in COEFFICIENTS.items():
+            lines.extend([device_ptx["mixed_" + name],
+                          f"st.global.s64 [ptr+{8*len(expected)}], %delta;"])
+            expected.append((-2 if x < 0 else 2) * ((abs(x)*k + (1 << 20)) >> 21))
+    lines.append("ret; }")
+    g.load("\n".join(lines).encode(), "probe")
+    out = g.alloc(8*len(expected))
+    g.timed("probelift_fwd", out, U64(0), U64(0), 1, 1)
+    assert g.read(out, 0, 8*len(expected)) == b"".join(
+        x.to_bytes(8, "little", signed=True) for x in expected)
+    print("INCREMENTS_PASS", len(expected), flush=True)
+
+
+def run(g, panel, initial, expected, device_ptx):
     fwd, rev = [g.alloc(4000 * OUT_ROW.size) for _ in range(2)]
     origin = OUT_ROW.pack(*initial, B[0], 0)
     def pair(mode, n, steps):
@@ -88,9 +136,9 @@ def run(g, panel, initial, expected):
         assert g.read(rev, 0, n*48) == origin*n
         return (f, r), g.read(fwd, 0, n*48)
 
-    modes = ["q20", "mixed"]
+    modes = ["q20", "native", "pure"] if device_ptx else ["q20", "mixed"]
     for mode in modes + ["unguarded"]:
-        code = Schedule(initial, mode).emit()
+        code = Schedule(initial, mode, device_ptx).emit()
         g.load(code, panel+mode)
         print(panel, mode, hashlib.sha256(code).hexdigest(), flush=True)
     for j, steps in enumerate([1, 250, 4000, 1000000, 10000000]):
@@ -108,7 +156,8 @@ def run(g, panel, initial, expected):
         want = b"".join(OUT_ROW.pack(*expected[i%256][j]) for i in range(n))
         samples = {m: [] for m in modes}
         for rep in range(23):
-            for m in modes[::1 if rep%2==0 else -1]:
+            start = rep % len(modes)
+            for m in modes[start:] + modes[:start]:
                 times, raw = pair(m,n,steps)
                 assert raw == want
                 if rep>=2:
@@ -119,9 +168,15 @@ def run(g, panel, initial, expected):
 
 
 if __name__=="__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--native", type=Path, help="Madaros --emit-pireus-d-ptx output")
+    args = parser.parse_args()
+    device_ptx = read_blocks(args.native) if args.native else None
     ref=json.loads(Path("oracle.json").read_text())
     with Cuda() as gpu:
         print(gpu.device,flush=True)
+        if device_ptx:
+            check_increments(gpu, device_ptx)
         for label,initial,expected in zip(["normal","stress"],[A,ref["stress"]],ref["out"]):
-            run(gpu,label,initial,expected)
+            run(gpu,label,initial,expected,device_ptx)
     print("MIXED_PASS")

@@ -1,0 +1,81 @@
+// Inline PTX blocks for the symmetric D lift. Input and output are signed
+// doubled coordinates (%d_src and %delta). The caller combines the increment with add/sub so
+// that forward and inverse use exactly the same rounding and guards.
+use algebra::sedenion_adaptation::{sedenion_q18_q20_witness}
+
+fn gpu_d_increment(name: string, guarded: bool, k18: i64, k20: i64, cap: i64, odd_cap: i64) with IO, Mut, Panic, Div, Alloc {
+    print("// D_LIFT ")
+    if guarded { print("mixed_") } else { print("pure_") }
+    print(name)
+    println("")
+    println("{")
+    println("    .reg .pred neg, small;")
+    println("    .reg .b64 mag, q, tmp;")
+    println("    .reg .b32 lo, hi, k, limit;")
+    println("    abs.s64 mag, %d_src;")
+    if k20 == 524288 {
+        println("    add.u64 q, mag, 2;")
+        println("    shr.u64 q, q, 2;")
+    } else {
+        println("    mov.b64 {lo, hi}, mag;")
+        if !guarded || 4 * k18 == k20 {
+            print("    mov.u32 k, ")
+            print_int(k20)
+            println(";")
+        } else {
+            if cap != odd_cap {
+                println("    and.b32 limit, lo, 1;")
+                println("    setp.ne.u32 small, limit, 0;")
+                print("    selp.u64 tmp, ")
+                print_int(odd_cap)
+                print(", ")
+                print_int(cap)
+                println(", small;")
+                println("    setp.le.u64 small, mag, tmp;")
+            } else {
+                print("    setp.le.u64 small, mag, ")
+                print_int(cap)
+                println(";")
+            }
+            // Align Q18 to the Q20 denominator, keeping both factors u32.
+            print("    selp.b32 k, ")
+            print_int(4 * k18)
+            print(", ")
+            print_int(k20)
+            println(", small;")
+        }
+        // lo*k + bias < 2^53. The high term is an exact integer
+        // after division by 2^21, even outside the fast u32 domain.
+        println("    mad.wide.u32 q, lo, k, 1048576;")
+        println("    shr.u64 q, q, 21;")
+        // A nonzero high word implies Q20. Break the dependency on selp.
+        print("    mul.wide.u32 tmp, hi, ")
+        print_int(k20)
+        println(";")
+        println("    shl.b64 tmp, tmp, 11;")
+        println("    add.u64 q, q, tmp;")
+    }
+    println("    shl.b64 q, q, 1;")
+    println("    neg.s64 tmp, q;")
+    println("    setp.lt.s64 neg, %d_src, 0;")
+    println("    selp.b64 %delta, tmp, q, neg;")
+    println("}")
+}
+
+fn gpu_d_blocks(guarded: bool) with IO, Mut, Panic, Div, Alloc {
+    gpu_d_increment("half", guarded, 131072, 524288, 0, 0)
+    gpu_d_increment("four_fifths", guarded, 209715, 838861, 262148, 262148)
+    gpu_d_increment("two_thirds", guarded, 174763, 699051, 262143, 262146)
+    gpu_d_increment("twelve_thirteenths", guarded, 241979, 967916, 0, 0)
+}
+
+pub fn gpu_emit_pireus_d_ptx() with IO, Mut, Panic, Div, Alloc {
+    // Use the same integer proof as E355 before emitting any device code.
+    if sedenion_q18_q20_witness(209715, 838861, 2, 262148) != 0
+        || sedenion_q18_q20_witness(174763, 699051, 0, 262143) != 0
+        || sedenion_q18_q20_witness(174763, 699051, 1, 262146) != 0 {
+        panic("E355: invalid D lift bounds")
+    }
+    gpu_d_blocks(true)
+    gpu_d_blocks(false)
+}
