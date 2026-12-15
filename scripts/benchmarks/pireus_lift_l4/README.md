@@ -456,3 +456,54 @@ sample. CPU_known uses the noise schedule directly with thresholds 12 and
 The trace command records F's mean threshold across unique CPU streams
 after 0–499 updates at each scale change. It compares the complete
 instrumented audit byte for byte with the original F reference.
+
+### Matched burst and shift sweep
+
+Use rebuilt Madaros. Only run, reverse and controls need a GPU allocation.
+Use a fresh directory for each build.
+
+```sh
+set -e
+b=scripts/benchmarks/pireus_lift_l4
+d=$(mktemp -d)
+MADAROS=/absolute/path/to/rebuilt/madaros "$b/gate_sweep.sh" build "$d"
+"$b/gate_sweep.sh" oracle "$d"
+"$b/gate_sweep.sh" scores "$d" >"$d/scores.csv"
+for task in run reverse controls; do
+  "$b/gate_sweep.sh" "$task" "$d" >"$d/$task.txt"
+done
+awk -v gates=1 -f "$b/generalize_timing.awk" "$d/run.txt" "$d/reverse.txt"
+awk -v split_by=noise_amp -f "$b/gate_summary.awk" "$d/scores.csv"
+```
+
+Both gates run the direct G recurrence. The current gate rejects a window
+on any absolute pre-update error above 1024. The robust gate fixes its
+threshold at max(32,floor(6 M)) for the whole window, where M is the prior
+Q8 mean absolute error. It rejects a crossing unless a strict majority
+of observations exceed half this threshold on the same side of the
+window-entry prediction. It caps contributions to M at max(16,floor(4 M)).
+In window zero both limits are 1024 to initialize the scale. The prediction
+rule uses the original error. A rejection restores the entire pre-window
+state except the input cursor.
+
+Each paired stream has a clean control, a spike train, a permanent step and
+a temporary plateau. The first affected sample is the last one in window 64.
+The spike train adds the offset to that sample in L consecutive windows.
+The step continues indefinitely. The plateau lasts exactly L times the
+window size in samples. Thus its first L audited windows match the step.
+L is 1, 4, 16 or 64. Positive offsets are 64, 128, 256, 512 and 1024.
+Use lane modulo 5 for amplitude index and floor(lane/5) modulo 4 for length
+index. Stream ID is 7471104 + 512*panel + 256*(steps==250) + lane%256.
+Panel 0 uses baseline noise and panel 1 uses eight times that noise.
+
+Score each unique stream once per scenario. The summary supports split_by
+values noise, amp, noise_amp, steps or len. The exposed interval is windows
+64 through 63+L. EMA contamination is mean absolute deviation of committed
+M from the paired clean run over this interval, including ordinary drift
+when a rollback freezes M. Observed and latent RMSE pool samples from 64
+through 64+L inclusive. Latent scoring removes injected spike and plateau
+offsets but retains actual steps and noise. The CPU computes latent SSE
+using pre-update predictions. GPU audit verifies observed SSE and boundary
+states, not latent SSE. Following RMSE covers 65 through 64+L. Step RMSE
+uses 65–68. Reports retain rejected windows. A transfer count includes
+the return from a plateau. The first transfer is -1 if none occurred.

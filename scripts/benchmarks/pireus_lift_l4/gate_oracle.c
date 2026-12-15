@@ -1,0 +1,95 @@
+// Independent direct-form G oracle. Only the simulator sees the scenario.
+#include "mixed_oracle.c"
+#include <stdio.h>
+#include <string.h>
+enum { CLEAN, SPIKE, STEP, PLATEAU };
+static const char *names[]={"clean","spike","step","plateau"};
+typedef I Row[19];
+static Row audit[368][256];
+static I latent[368][256];
+static FILE *metrics;
+static I floor_div(I x,I d) { return x/d-(x%d<0); }
+static I max_i(I x,I y) { return x>y?x:y; }
+static I min_i(I x,I y) { return x<y?x:y; }
+
+static void panel(int stress,int steps,int scenario,int robust) {
+    memset(audit,0,sizeof audit);
+    int lanes=steps==4000?250:256;
+    #pragma omp parallel for num_threads(12)
+    for(int i=0;i<lanes;i++) {
+        I state[6]={0,0,0,0,5,0}, ema=1024, streak=0, evidence=0;
+        I amp=64LL<<(i%5), length=1LL<<(2*((i/5)%4));
+        U seed=7471104+stress*512+(steps==250)*256+i;
+        for(int w=0;w<368;w++) {
+            I *a=audit[w][i], prior=ema, sum=0, up=0, down=0;
+            memcpy(a,state,sizeof state);
+            I gate=robust && w>0 ? max_i(32,6*prior/256) : 1024;
+            I cap=w==0?1024:max_i(16,prior/64);
+            int trip=0;
+            I clean_sse=0;
+            for(int j=0;j<steps;j++) {
+                int t=w*steps+j;
+                U rv=mix(t,seed);
+                I noise=((I)((rv>>3)&15)-7-(I)((rv>>7)&1))*(stress?8:1);
+                I age=t-(65*steps-1);
+                int active=age>=0 && (scenario==STEP ||
+                    (age<length*steps && (scenario==PLATEAU ||
+                    (scenario==SPIKE && j==steps-1))));
+                I y=5+noise+(active?amp:0);
+                I err=y-a[4]-a[0]-a[3];
+                I truth=err-((scenario!=STEP && active)?amp:0);
+                clean_sse+=truth*truth;
+                a[17]+=err*err;
+                sum+=y-a[4];
+                I anchor=y-state[4]-state[0]-state[3];
+                up+=anchor>gate/2;
+                down+=anchor<-(gate/2);
+                trip|=llabs(err)>gate;
+                I limit=min_i(128,max_i(4,3*ema/256));
+                I obs=robust?min_i(cap,llabs(err)):llabs(err);
+                ema=(63*ema+256*obs+32)/64;
+                I old=a[2];
+                a[2]=llabs(err)<=limit?floor_div(err+8,16):floor_div(err+4*old+4,8);
+                a[3]+=old+a[2];
+                a[5]=a[3];
+            }
+            int reject=trip && (!robust || 2*max_i(up,down)<=steps);
+            if(reject) {
+                ema=prior;
+            } else {
+                memcpy(state,a,sizeof state);
+                I shift=sum-state[0]*steps;
+                if(llabs(shift)<32*steps || shift*streak<0) evidence=streak=0;
+                if(llabs(shift)>=32*steps) {
+                    streak+=shift>0?1:-1;
+                    evidence+=sum;
+                    if(llabs(streak)==4) {
+                        state[0]=(evidence+(evidence<0?-2:2)*steps)/(4*steps);
+                        evidence=streak=state[2]=state[3]=state[5]=0;
+                    }
+                }
+            }
+            memcpy(a+6,state,sizeof state);
+            a[12]=w+1; a[13]=reject; a[14]=state[0]; a[15]=streak;
+            a[16]=evidence; a[18]=ema;
+            latent[w][i]=clean_sse;
+        }
+    }
+}
+int main(void) {
+    for(int r=0;r<2;r++) for(int z=0;z<4;z++) {
+        char path[64];
+        snprintf(path,sizeof path,"%s-%s.bin",r?"robust":"current",names[z]);
+        char side[80]; snprintf(side,sizeof side,"%s.latent",path);
+        metrics=fopen(side,"wb"); assert(metrics);
+        FILE *out=fopen(path,"wb");
+        assert(out);
+        for(int p=0;p<2;p++) for(int s=0;s<2;s++) {
+            panel(p,s?250:4000,z,r);
+            assert(fwrite(audit,sizeof audit,1,out)==1);
+            assert(fwrite(latent,sizeof latent,1,metrics)==1);
+        }
+        assert(fclose(out)==0);
+        assert(fclose(metrics)==0);
+    }
+}

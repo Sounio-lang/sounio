@@ -444,11 +444,13 @@ pub fn gpu_emit_pireus_d_kernel(guarded: bool, stress: bool) with IO, Mut, Panic
 // One window per invocation. Each lane owns six model words and a window
 // index. Only the index advances on rejection. Audit storage is separate
 // from the recurrent state and is never read by a replay.
-pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool, sweep: bool, dispersion: bool, phases: bool) with IO, Mut, Panic, Div, Alloc {
+pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, fixed: bool, bare: bool, adaptive: bool, direct: bool, sweep: bool, dispersion: bool, phases: bool, scenario: i64, robust: bool) with IO, Mut, Panic, Div, Alloc {
     let planes = fixed || adaptive || direct
     let tiers = scalar || planes || bare
     assert(!dispersion || (sweep && adaptive))
     assert(!phases || sweep)
+    assert(scenario == 0 || (direct && dispersion && !phases))
+    assert(!robust || scenario > 0)
     assert(!sweep || planes || bare)
     if planes || bare {
         assert(!(planes && bare))
@@ -491,7 +493,10 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    and.b32 %seedoff, %idx, 255;")
     if sweep {
         println("    setp.eq.u32 %p, %nc, 250;")
-        if phases {
+        if scenario > 0 {
+            if stress { println("    selp.u32 %block, 7471616, 7471872, %p;") }
+            else { println("    selp.u32 %block, 7471104, 7471360, %p;") }
+        } else if phases {
             if stress { println("    selp.u32 %block, 7406080, 7406336, %p;") }
             else { println("    selp.u32 %block, 7405568, 7405824, %p;") }
         } else if stress { println("    selp.u32 %block, 7340544, 7340800, %p;") }
@@ -578,7 +583,8 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    mul.lo.u32 %t, %window, %n;")
     println("    add.u32 %n, %n, %t;")
     println("    sub.u32 %last, %n, 1;")
-    if sweep { gpu_boxkite_grid(dispersion, phases) }
+    if scenario > 0 { gpu_gate_stimulus(scenario, stress, robust) }
+    else if sweep { gpu_boxkite_grid(dispersion, phases) }
     else if tiers { gpu_d_regimes() } else {
         println("    and.b32 %block, %window, 8;")
         println("    setp.eq.u32 %p, %block, 0;")
@@ -594,7 +600,8 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     // only the residual, with no access to the injected anomaly flag.
     println("    setp.eq.u32 %end, %t, %last;")
     println("    and.pred %p, %end, %burst;")
-    println("    selp.s64 %shock, 4096, 0, %p;")
+    if scenario > 0 { println("    selp.s64 %shock, %pulse, 0, %p;") }
+    else { println("    selp.s64 %shock, 4096, 0, %p;") }
     println("    shr.s64 %err, %eta, 1;")
     if sweep { println("    shl.b64 %err, %err, %noise_shift;") }
     println("    add.s64 %err, %err, %bias;")
@@ -609,7 +616,18 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     println("    sub.s64 %err, %err, %weight;")
     if tiers { println("    mad.lo.s64 %sse, %err, %err, %sse;") }
     println("    abs.s64 %abs, %err;")
-    println("    setp.gt.u64 %p, %abs, 1024;")
+    if robust {
+        // Count directional support relative to the pre-window prediction.
+        println("    add.s64 %anchor, %err, %weight;")
+        println("    sub.s64 %anchor, %anchor, %saved5;")
+        println("    setp.gt.s64 %p, %anchor, %half_gate;")
+        println("    @%p add.s64 %up, %up, 1;")
+        println("    neg.s64 %anchor, %anchor;")
+        println("    setp.gt.s64 %p, %anchor, %half_gate;")
+        println("    @%p add.s64 %down, %down, 1;")
+        println("    setp.gt.u64 %p, %abs, %gate;")
+
+    } else { println("    setp.gt.u64 %p, %abs, 1024;") }
     println("    or.pred %reject, %reject, %p;")
     if direct {
         // Direct form in (velocity, prediction), with scalar session.
@@ -619,7 +637,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
         println("    add.s64 %a3, %a3, %a2;")
         println("    shr.s64 %a2, %mix, 3;")
         if adaptive {
-            if dispersion { gpu_boxkite_gate() }
+            if dispersion { gpu_boxkite_gate(robust) }
             else { println("    setp.le.u64 %p, %abs, 12;") }
             println("    add.s64 %mix, %err, 8;")
             println("    shr.s64 %mix, %mix, 4;")
@@ -635,7 +653,7 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
         println("    shr.s64 %eta, %eta, 3;")
         if adaptive {
             // Small residuals drop momentum and halve innovation gain.
-            if dispersion { gpu_boxkite_gate() }
+            if dispersion { gpu_boxkite_gate(robust) }
             else { println("    setp.le.u64 %p, %abs, 12;") }
             println("    add.s64 %mix, %err, 8;")
             println("    shr.s64 %mix, %mix, 4;")
@@ -668,6 +686,12 @@ pub fn gpu_emit_pireus_d_persistent(guarded: bool, stress: bool, scalar: bool, f
     }
     println("    add.u32 %t, %t, 1;")
     println("    @!%end bra loop_d;")
+    if robust {
+        println("    max.s64 %up, %up, %down;")
+        println("    add.s64 %up, %up, %up;")
+        println("    setp.le.s64 %p, %up, %len;")
+        println("    and.pred %reject, %reject, %p;")
+    }
     println("    selp.u32 %status, 1, 0, %reject;")
     println("    finish_d:")
     println("    setp.ne.u32 %reject, %status, 0;")
@@ -876,15 +900,64 @@ fn gpu_boxkite_grid(dispersion: bool, phases: bool) with IO {
 }
 
 // Threshold uses the previous Q8 mean absolute residual, before this update.
-fn gpu_boxkite_gate() with IO {
+fn gpu_boxkite_gate(robust: bool) with IO {
     println("    mul.lo.s64 %mix, %ema, 3;")
     println("    shr.s64 %mix, %mix, 8;")
     println("    max.s64 %mix, %mix, 4;")
     println("    min.s64 %mix, %mix, 128;")
     println("    setp.le.u64 %p, %abs, %mix;")
+    if robust { println("    min.u64 %abs, %abs, %cap;") }
     println("    shl.b64 %mix, %abs, 8;")
     println("    sub.s64 %mix, %mix, %ema;")
     println("    add.s64 %mix, %mix, 32;")
     println("    shr.s64 %mix, %mix, 6;")
     println("    add.s64 %ema, %ema, %mix;")
+}
+
+// All panels share the same noise and onset. Only the stimulus sees scenario.
+fn gpu_gate_stimulus(scenario: i64, stress: bool, robust: bool) with IO {
+    println("    .reg .b32 %noise_shift, %age, %span;")
+    println("    .reg .b64 %pulse, %ema, %prior_ema;")
+    println("    and.b32 %block, %idx, 255;")
+    println("    rem.u32 %age, %block, 5;")
+    println("    shl.b64 %pulse, 64, %age;")
+    println("    div.u32 %span, %block, 5;")
+    println("    and.b32 %span, %span, 3;")
+    println("    shl.b32 %span, %span, 1;")
+    println("    shl.b32 %span, 1, %span;")
+    println("    sub.u32 %age, %window, 64;")
+    println("    mov.s64 %bias, 0;")
+    println("    setp.eq.u32 %burst, %age, 0;")
+    if scenario == 1 { println("    mov.s64 %pulse, 0;") }
+    if scenario == 2 { println("    setp.lt.u32 %burst, %age, %span;") }
+    if scenario >= 3 {
+        println("    setp.gt.u32 %p, %window, 64;")
+        if scenario == 4 { println("    setp.le.and.u32 %p, %age, %span, %p;") }
+        println("    @%p mov.s64 %bias, %pulse;")
+        if scenario == 4 {
+            println("    setp.eq.u32 %p, %age, %span;")
+            println("    @%p neg.s64 %pulse, %pulse;")
+            println("    or.pred %burst, %burst, %p;")
+        }
+    }
+    if stress { println("    mov.u32 %noise_shift, 3;") }
+    else { println("    mov.u32 %noise_shift, 0;") }
+    println("    ld.global.s64 %ema, [%out+80];")
+    println("    setp.eq.u32 %p, %window, 0;")
+    println("    @%p mov.s64 %ema, 1024;")
+    println("    mov.b64 %prior_ema, %ema;")
+    if robust {
+        println("    .reg .b64 %gate, %half_gate, %cap, %anchor, %up, %down;")
+        println("    mov.s64 %up, 0;")
+        println("    mov.s64 %down, 0;")
+        println("    mul.lo.s64 %gate, %ema, 6;")
+        println("    shr.s64 %gate, %gate, 8;")
+        println("    max.s64 %gate, %gate, 32;")
+        println("    @%p mov.s64 %gate, 1024;")
+        println("    shr.s64 %half_gate, %gate, 1;")
+        println("    shr.s64 %cap, %ema, 6;")
+        println("    max.s64 %cap, %cap, 16;")
+        // The prior is uncalibrated until the first window is accepted.
+        println("    @%p mov.s64 %cap, 1024;")
+    }
 }
