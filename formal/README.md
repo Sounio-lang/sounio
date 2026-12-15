@@ -55,25 +55,25 @@ lake build
 
 ### What "proved" means here
 
-Measured 2026-10-05 over the 308 tracked `.lean` files under `formal/` (excluding
+Measured over the 499 tracked `.lean` files under `formal/` (excluding
 `formal/lake/packages/`), with comments and string literals stripped before
 matching:
 
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 61, in 10 files |
-| `native_decide` uses | 741, in 110 files |
+| `axiom` declarations | 58, in 9 files |
+| `native_decide` uses | 749, in 111 files |
 
 On 2026-12-04 the tree briefly held 2 `sorry` (open goals for binary32 `div` / `sqrt` in
 `lean4/det/Det/Binary32DivSqrtOpen.lean`); the same day they were proved in
 `lean4/det/Det/Binary32DivSqrtNearest.lean` and the open file was removed, so the count is
 back to 0 (`scripts/dev/gen_axiom_inventory.sh` reports the live numbers).
 
-The 61 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (15),
+The 58 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (13),
 `HessianAD.lean` (6), `lean4/SounioIEEE754Spec.lean` (6),
 `SecondOrderGUM.lean` (4), `lean4/SounioFloatInstance.lean` (4),
-`TypeCheckerSoundness.lean` (3), `NonAssocHessian.lean` (1),
+`TypeCheckerSoundness.lean` (3),
 `lean4/SounioErdos90UnitSpectrum.lean` (1) and
 `lean4/SounioImpossibilityChain.lean` (1). A theorem that depends on one of
 them is proved relative to that axiom; `#print axioms <name>` shows which.

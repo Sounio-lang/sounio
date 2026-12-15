@@ -6007,6 +6007,25 @@ fn parse_study_hypothesis(p: Parser) -> (Parser, StudyHypothesis) with Mut, IO, 
     })
 }
 
+var PARSER_LAST_ALG_OP_FLEX: i64 = 0 - 1
+
+fn parse_alg_sc_int(p: Parser) -> (Parser, i64) with Mut, Panic, Div {
+    var pa = p
+    var sign: i64 = 1
+    if parser_peek(pa) == TokenKind::Minus {
+        sign = 0 - 1
+        pa = pa.advance()
+    }
+    var val: i64 = 0
+    if parser_peek(pa) == TokenKind::IntLit {
+        val = pt_read_int_value(pa.pos)
+        pa = pa.advance()
+    } else if !pa.at_eof() {
+        pa = pa.advance()
+    }
+    (pa, sign * val)
+}
+
 fn parse_algebra_op_decl(p: Parser) -> (Parser, AlgebraOpDecl) with Mut, IO, Panic, Div, Alloc {
     let op_name = p.current_name()
     var pa = p.advance()  // consume op name (e.g. "add", "mul")
@@ -6015,6 +6034,7 @@ fn parse_algebra_op_decl(p: Parser) -> (Parser, AlgebraOpDecl) with Mut, IO, Pan
     var is_comm = false
     var is_assoc = false
     var is_alt = false
+    PARSER_LAST_ALG_OP_FLEX = 0 - 1
     let span_start = pa.current_span()
 
     // Parse comma-separated properties
@@ -6026,6 +6046,7 @@ fn parse_algebra_op_decl(p: Parser) -> (Parser, AlgebraOpDecl) with Mut, IO, Pan
         // "commutative" = 11 chars, starts with 'c' (99)
         // "associative" = 11 chars, starts with 'a' (97)
         // "alternative" = 11 chars, starts with 'a' (97), text[1]='l' (108)
+        // "flexible" = 8 chars; "non_flexible" = 12 chars
         // "non_commutative" = 15, starts with 'n' (110)
         // "non_associative" = 15, starts with 'n' (110)
         if prop_name.len == 11 && prop_name.buf[0] == 99 as i8 {
@@ -6034,6 +6055,10 @@ fn parse_algebra_op_decl(p: Parser) -> (Parser, AlgebraOpDecl) with Mut, IO, Pan
             is_assoc = true  // associative
         } else if prop_name.len == 11 && prop_name.buf[0] == 97 as i8 && prop_name.buf[1] == 108 as i8 {
             is_alt = true  // alternative
+        } else if name_eq_lit(prop_name, "flexible") {
+            PARSER_LAST_ALG_OP_FLEX = 1
+        } else if name_eq_lit(prop_name, "non_flexible") {
+            PARSER_LAST_ALG_OP_FLEX = 0
         } else if prop_name.len == 15 && prop_name.buf[0] == 110 as i8 && prop_name.buf[4] == 99 as i8 {
             is_comm = false  // non_commutative (n=110, o, n, _, c=99)
         } else if prop_name.len == 15 && prop_name.buf[0] == 110 as i8 && prop_name.buf[4] == 97 as i8 {
@@ -6079,13 +6104,19 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
 
     pa = pa.expect(TokenKind::LBrace)
 
-    // Parse body: op declarations and reassociate strategy
+    // Parse body: op declarations, structure-constant rules, and reassociate strategy
     var basis_fields: Option<Box<FieldDefList>> = None
     var rev_ops: Option<Box<AlgebraOpDeclList>> = None
     // -1 = `reassociate:` OMITTED. The checker derives a fail-closed strategy from the
     // declared multiplication laws (collect_algebra_def); an omitted clause is NOT a claim of
     // free reassociation. Explicit `free` is 0, `blocked` 1, `fano_selective` 2.
     var reassoc: i64 = 0 - 1
+    let sc_slot = ast_alg_sc_begin()
+    var cd_level: i64 = 0 - 1
+    var basis_dim: i64 = 0
+    var flex_flag: i64 = 0 - 1
+    var reassoc_ext: i64 = 0 - 1
+    var zd_collapse: i64 = 0
 
     while pa.peek() != TokenKind::RBrace && pa.peek() != TokenKind::Eof {
         // Skip whitespace/newlines/semicolons
@@ -6103,15 +6134,52 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
             pa = pa.advance()  // consume "reassociate"
             pa = pa.expect(TokenKind::Colon)
             let strat_name = pa.current_name()
-            // "free" = 4, "blocked" = 7, "fano_selective" = 14
-            if strat_name.len == 7 {
-                reassoc = 1  // blocked
-            } else if strat_name.len == 14 {
-                reassoc = 2  // fano_selective
+            if name_eq_lit(strat_name, "blocked") {
+                reassoc = 1
+                reassoc_ext = 1
+            } else if name_eq_lit(strat_name, "fano_selective") {
+                reassoc = 2
+                reassoc_ext = 2
+            } else if name_eq_lit(strat_name, "certified_selective") {
+                reassoc = 1
+                reassoc_ext = 3
             } else {
-                reassoc = 0  // free -- an EXPLICIT claim, distinct from the omitted -1
+                reassoc = 0  // free / full -- EXPLICIT claim
+                reassoc_ext = 0
             }
             pa = pa.advance()  // consume strategy name
+        } else if name_eq_lit(entry_name, "cayley_dickson") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            let cd_pair = parse_alg_sc_int(pa)
+            pa = cd_pair.0
+            cd_level = cd_pair.1
+        } else if name_eq_lit(entry_name, "zd_collapse") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            let zn = pa.current_name()
+            if name_eq_lit(zn, "finite_guarded") {
+                zd_collapse = 1
+            } else if name_eq_lit(zn, "float_zero") {
+                zd_collapse = 2
+            }
+            pa = pa.advance()
+        } else if name_eq_lit(entry_name, "rule") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::LParen)
+            let p_i = parse_alg_sc_int(pa)
+            pa = p_i.0
+            if parser_peek(pa) == TokenKind::Comma { pa = pa.advance() }
+            let p_j = parse_alg_sc_int(pa)
+            pa = p_j.0
+            if parser_peek(pa) == TokenKind::Comma { pa = pa.advance() }
+            let p_c = parse_alg_sc_int(pa)
+            pa = p_c.0
+            if parser_peek(pa) == TokenKind::Comma { pa = pa.advance() }
+            let p_k = parse_alg_sc_int(pa)
+            pa = p_k.0
+            pa = pa.expect(TokenKind::RParen)
+            ast_alg_sc_add_rule(sc_slot, p_i.1, p_j.1, p_c.1, p_k.1)
         } else if name_eq_lit(entry_name, "basis") {
             pa = pa.advance()
             pa = pa.expect(TokenKind::Colon)
@@ -6129,6 +6197,7 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
                 let field = FieldDef { name: pa.current_name(), ty: scalar, is_pub: true, span: pa.current_span() }
                 pa = pa.expect_ident()
                 basis_fields = Some(Box::new(FieldDefList { head: field, tail: basis_fields }))
+                basis_dim = basis_dim + 1
                 more = parser_peek(pa) == TokenKind::Comma
                 if more { pa = pa.advance() }
             }
@@ -6136,6 +6205,9 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
             // Parse op declaration (add: ..., mul: ...)
             let op_pair = parse_algebra_op_decl(pa)
             pa = op_pair.0
+            if name_eq_lit(op_pair.1.op_name, "mul") && PARSER_LAST_ALG_OP_FLEX >= 0 {
+                flex_flag = PARSER_LAST_ALG_OP_FLEX
+            }
             rev_ops = Some(Box::new(AlgebraOpDeclList {
                 head: op_pair.1,
                 tail: rev_ops,
@@ -6145,6 +6217,7 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
 
     pa = pa.expect(TokenKind::RBrace)
     let span = pa.span_from(start)
+    ast_alg_sc_commit(sc_slot, name, span, cd_level, basis_dim, flex_flag, reassoc_ext, zd_collapse)
 
     let adef = AlgebraDef {
         name: name,

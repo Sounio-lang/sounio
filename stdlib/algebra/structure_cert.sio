@@ -1,0 +1,249 @@
+// stdlib/algebra/structure_cert.sio
+//
+// ADR-045: Certified Algebraic Laws from Structure Constants, Constructive Fano
+// Decidability, Polarized Alternativity/Flexibility, and IEEE-754 ZD Safety.
+//
+// Pure Sounio structure-constant algebra kernel (up to dim 16 = Sedenions S16)
+// using compact stack-safe [i64; 16] / [i64; 256] integer tensors.
+
+pub struct SCTable16 {
+    pub dim: i64,
+    pub coeff: [i64; 256],
+    pub target: [i64; 256],
+}
+
+pub struct SCVec16 {
+    pub v: [i64; 16],
+}
+
+pub struct SCTrapCounts {
+    pub non_assoc: i64,
+    pub diag_alt_fail: i64,
+    pub pol_alt_fail: i64,
+    pub pol_flex_fail: i64,
+}
+
+pub fn sc_cd_sigma(dim: i64, i: i64, j: i64) -> i64 with Mut, Div {
+    var sign: i64 = 1
+    var half: i64 = dim / 2
+    var ii: i64 = i
+    var jj: i64 = j
+    while half >= 1 {
+        if ii < half && jj < half {
+            // lower quadrant
+        } else if ii < half && jj >= half {
+            let ni = jj - half
+            let nj = ii
+            ii = ni
+            jj = nj
+        } else if ii >= half && jj < half {
+            if jj != 0 { sign = 0 - sign }
+            ii = ii - half
+        } else {
+            let d = jj - half
+            let b = ii - half
+            if d == 0 { sign = 0 - sign }
+            ii = d
+            jj = b
+        }
+        half = half / 2
+    }
+    sign
+}
+
+pub fn sc_table_cayley_dickson(cd_level: i64) -> SCTable16 with Mut, Panic, Div {
+    var dim: i64 = 1 << cd_level
+    if dim <= 0 { dim = 1 }
+    if dim > 16 { dim = 16 }
+    var tbl = SCTable16 {
+        dim: dim,
+        coeff: [0; 256],
+        target: [0; 256],
+    }
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let idx = i * 16 + j
+            tbl.coeff[idx as usize] = sc_cd_sigma(dim, i, j)
+            tbl.target[idx as usize] = i ^ j
+            j = j + 1
+        }
+        i = i + 1
+    }
+    tbl
+}
+
+pub fn sc_vec_zero() -> SCVec16 {
+    SCVec16 { v: [0; 16] }
+}
+
+pub fn sc_vec_mul(tbl: &SCTable16, x: &SCVec16, y: &SCVec16) -> SCVec16 with Mut, Panic {
+    var out = sc_vec_zero()
+    let dim = (*tbl).dim
+    var i: i64 = 0
+    while i < dim {
+        let xi = (*x).v[i as usize]
+        if xi != 0 {
+            var j: i64 = 0
+            while j < dim {
+                let yj = (*y).v[j as usize]
+                if yj != 0 {
+                    let cell = i * 16 + j
+                    let c = (*tbl).coeff[cell as usize]
+                    let k = (*tbl).target[cell as usize]
+                    if c != 0 && k >= 0 && k < 16 {
+                        out.v[k as usize] = out.v[k as usize] + xi * yj * c
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn sc_vec_eq(a: &SCVec16, b: &SCVec16, dim: i64) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < dim && i < 16 {
+        if (*a).v[i as usize] != (*b).v[i as usize] { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn sc_vec_is_zero(a: &SCVec16, dim: i64) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < dim && i < 16 {
+        if (*a).v[i as usize] != 0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn sc_sum2_eq(c1: i64, t1: i64, c2: i64, t2: i64, c3: i64, t3: i64, c4: i64, t4: i64) -> bool {
+    var k: i64 = 0
+    while k < 4 {
+        let t = if k == 0 { t1 } else if k == 1 { t2 } else if k == 2 { t3 } else { t4 }
+        let lhs = (if c1 != 0 && t1 == t { c1 } else { 0 }) + (if c2 != 0 && t2 == t { c2 } else { 0 })
+        let rhs = (if c3 != 0 && t3 == t { c3 } else { 0 }) + (if c4 != 0 && t4 == t { c4 } else { 0 })
+        if lhs != rhs { return false }
+        k = k + 1
+    }
+    true
+}
+
+pub fn sc_audit_trap_counts(tbl: &SCTable16) -> SCTrapCounts with Mut, Panic {
+    let dim = (*tbl).dim
+    var non_assoc: i64 = 0
+    var diag_alt_fail: i64 = 0
+    var pol_alt_fail: i64 = 0
+    var pol_flex_fail: i64 = 0
+
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let cij = (*tbl).coeff[(i * 16 + j) as usize]
+            let tij = (*tbl).target[(i * 16 + j) as usize]
+            let cji = (*tbl).coeff[(j * 16 + i) as usize]
+            let tji = (*tbl).target[(j * 16 + i) as usize]
+            var k: i64 = 0
+            while k < dim {
+                let cjk = (*tbl).coeff[(j * 16 + k) as usize]
+                let tjk = (*tbl).target[(j * 16 + k) as usize]
+                let cik = (*tbl).coeff[(i * 16 + k) as usize]
+                let tik = (*tbl).target[(i * 16 + k) as usize]
+                let ckj = (*tbl).coeff[(k * 16 + j) as usize]
+                let tkj = (*tbl).target[(k * 16 + j) as usize]
+
+                let l_ijk_c = if cij == 0 { 0 } else { cij * (*tbl).coeff[(tij * 16 + k) as usize] }
+                let l_ijk_t = if cij == 0 { 0 } else { (*tbl).target[(tij * 16 + k) as usize] }
+                let r_ijk_c = if cjk == 0 { 0 } else { cjk * (*tbl).coeff[(i * 16 + tjk) as usize] }
+                let r_ijk_t = if cjk == 0 { 0 } else { (*tbl).target[(i * 16 + tjk) as usize] }
+
+                if !sc_sum2_eq(l_ijk_c, l_ijk_t, 0, 0, r_ijk_c, r_ijk_t, 0, 0) {
+                    non_assoc = non_assoc + 1
+                    if i == j { diag_alt_fail = diag_alt_fail + 1 }
+                }
+
+                let l_jik_c = if cji == 0 { 0 } else { cji * (*tbl).coeff[(tji * 16 + k) as usize] }
+                let l_jik_t = if cji == 0 { 0 } else { (*tbl).target[(tji * 16 + k) as usize] }
+                let r_jik_c = if cik == 0 { 0 } else { cik * (*tbl).coeff[(j * 16 + tik) as usize] }
+                let r_jik_t = if cik == 0 { 0 } else { (*tbl).target[(j * 16 + tik) as usize] }
+                if !sc_sum2_eq(l_ijk_c, l_ijk_t, l_jik_c, l_jik_t, r_ijk_c, r_ijk_t, r_jik_c, r_jik_t) {
+                    pol_alt_fail = pol_alt_fail + 1
+                }
+
+                let l_kji_c = if ckj == 0 { 0 } else { ckj * (*tbl).coeff[(tkj * 16 + i) as usize] }
+                let l_kji_t = if ckj == 0 { 0 } else { (*tbl).target[(tkj * 16 + i) as usize] }
+                let r_kji_c = if cji == 0 { 0 } else { cji * (*tbl).coeff[(k * 16 + tji) as usize] }
+                let r_kji_t = if cji == 0 { 0 } else { (*tbl).target[(k * 16 + tji) as usize] }
+                if !sc_sum2_eq(l_ijk_c, l_ijk_t, l_kji_c, l_kji_t, r_ijk_c, r_ijk_t, r_kji_c, r_kji_t) {
+                    pol_flex_fail = pol_flex_fail + 1
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    SCTrapCounts {
+        non_assoc: non_assoc,
+        diag_alt_fail: diag_alt_fail,
+        pol_alt_fail: pol_alt_fail,
+        pol_flex_fail: pol_flex_fail,
+    }
+}
+
+pub fn sc_sedenion_zd_ordered_pair_count() -> i64 with Mut, Panic, Div {
+    let s16 = sc_table_cayley_dickson(4)
+    var pairs: i64 = 0
+    var i1: i64 = 1
+    while i1 <= 7 {
+        var j1: i64 = 9
+        while j1 <= 15 {
+            if (i1 ^ j1) != 8 {
+                var s1_idx: i64 = 0
+                while s1_idx < 2 {
+                    var u = sc_vec_zero()
+                    u.v[i1 as usize] = 1
+                    u.v[j1 as usize] = if s1_idx == 0 { 1 } else { 0 - 1 }
+                    var i2: i64 = 1
+                    while i2 <= 7 {
+                        var j2: i64 = 9
+                        while j2 <= 15 {
+                            if (i2 ^ j2) != 8 {
+                                var s2_idx: i64 = 0
+                                while s2_idx < 2 {
+                                    var w = sc_vec_zero()
+                                    w.v[i2 as usize] = 1
+                                    w.v[j2 as usize] = if s2_idx == 0 { 1 } else { 0 - 1 }
+                                    let prod = sc_vec_mul(&s16, &u, &w)
+                                    if sc_vec_is_zero(&prod, 16) {
+                                        pairs = pairs + 1
+                                    }
+                                    s2_idx = s2_idx + 1
+                                }
+                            }
+                            j2 = j2 + 1
+                        }
+                        i2 = i2 + 1
+                    }
+                    s1_idx = s1_idx + 1
+                }
+            }
+            j1 = j1 + 1
+        }
+        i1 = i1 + 1
+    }
+    pairs
+}
+
+// Constructive Fano decidability predicate (ADR-045 replacement for `(i+j+k)%2 == 1`).
+pub fn is_fano_collinear(i: i64, j: i64, k: i64) -> bool {
+    i >= 1 && i <= 7 && j >= 1 && j <= 7 && k >= 1 && k <= 7 &&
+    i != j && i != k && j != k && (i ^ j ^ k) == 0
+}

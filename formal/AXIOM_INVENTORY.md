@@ -11,8 +11,8 @@ files say in comments that they use no `sorry` or no axioms).
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 59, in 10 files |
-| `native_decide` uses | 741, in 110 files |
+| `axiom` declarations | 58, in 9 files |
+| `native_decide` uses | 749, in 111 files |
 
 A theorem that depends on one of these axioms is proved *relative to* it.
 `native_decide` adds `Lean.ofReduceBool` to the trusted base: it trusts the
@@ -111,12 +111,6 @@ compiled evaluator, not the kernel alone.
 | 50 | `float_le_trans` |
 | 53 | `float_add_le_add` |
 
-### `formal/NonAssocHessian.lean` (1)
-
-| Line | Axiom |
-|---:|---|
-| 259 | `decidable_fano` |
-
 ### `formal/lean4/SounioErdos90UnitSpectrum.lean` (1)
 
 | Line | Axiom |
@@ -154,6 +148,7 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioHydrogenReceipt.lean` | 9 |
 | `formal/lean4/SounioHydrogenVanthoff.lean` | 9 |
 | `formal/OntologyELPlus.lean` | 8 |
+| `formal/SCStructureConstantCert.lean` | 8 |
 | `formal/lean4/SounioCDConverse.lean` | 8 |
 | `formal/lean4/SounioHydrogenValleyPbox.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks0.lean` | 8 |

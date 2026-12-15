@@ -8074,6 +8074,306 @@ fn checker_algebra_def_law_mask(ops: Option<Box<AlgebraOpDeclList> >) -> i64 wit
     }
 }
 
+// Module-level scratch structure-constant tensor (stride 64, never stack-allocated)
+// used by ADR-045 compile-time algebraic law certification.
+var CHECK_ALG_SC_C: [i64; 4096] = [0; 4096]
+var CHECK_ALG_SC_T: [i64; 4096] = [0; 4096]
+
+fn alg_sc_is_float_over(over_ty: Option<Box<TypeExpr> >) -> bool with Mut, Panic, Div {
+    match over_ty {
+        None => false
+        Some(te) => {
+            if (*te).kind != TypeExprKind::TypeNamed { return false }
+            let seg = (*te).path.segments
+            if seg.head_len != 3 { return false }
+            if seg.head_buf[0] != 102 as i8 { return false }
+            let is_f32 = seg.head_buf[1] == 51 as i8 && seg.head_buf[2] == 50 as i8
+            let is_f64 = seg.head_buf[1] == 54 as i8 && seg.head_buf[2] == 52 as i8
+            is_f32 || is_f64
+        }
+    }
+}
+
+fn alg_sc_cd_sigma(dim: i64, i: i64, j: i64) -> i64 with Mut, Div {
+    var sign: i64 = 1
+    var half: i64 = dim / 2
+    var ii: i64 = i
+    var jj: i64 = j
+    while half >= 1 {
+        if ii < half && jj < half {
+            // both in lower half
+        } else if ii < half && jj >= half {
+            let ni = jj - half
+            let nj = ii
+            ii = ni
+            jj = nj
+        } else if ii >= half && jj < half {
+            if jj != 0 { sign = 0 - sign }
+            ii = ii - half
+        } else {
+            let d = jj - half
+            let b = ii - half
+            if d == 0 { sign = 0 - sign }
+            ii = d
+            jj = b
+        }
+        half = half / 2
+    }
+    sign
+}
+
+fn alg_sc_load_table(slot: i64) -> i64 with Mut, Panic, Div {
+    let cd_level = ast_alg_sc_cd_level(slot)
+    let bdim = ast_alg_sc_basis_dim(slot)
+    let off = ast_alg_sc_rule_off(slot)
+    let cnt = ast_alg_sc_rule_cnt(slot)
+    if cd_level < 0 && cnt <= 0 { return 0 }
+
+    var dim: i64 = bdim
+    if cd_level >= 0 && cd_level <= 6 {
+        let cd_dim = 1 << cd_level
+        if cd_dim > dim { dim = cd_dim }
+    }
+    var r_idx: i64 = 0
+    while r_idx < cnt {
+        let g = off + r_idx
+        let ri = ast_alg_sc_rule_i(g)
+        let rj = ast_alg_sc_rule_j(g)
+        let rk = ast_alg_sc_rule_k(g)
+        if ri + 1 > dim { dim = ri + 1 }
+        if rj + 1 > dim { dim = rj + 1 }
+        if rk + 1 > dim { dim = rk + 1 }
+        r_idx = r_idx + 1
+    }
+    if dim <= 0 { dim = 1 }
+    if dim > 64 { dim = 64 }
+
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let cell = i * 64 + j
+            if cd_level >= 0 {
+                CHECK_ALG_SC_T[cell as usize] = i ^ j
+                CHECK_ALG_SC_C[cell as usize] = alg_sc_cd_sigma(dim, i, j)
+            } else {
+                CHECK_ALG_SC_T[cell as usize] = 0
+                CHECK_ALG_SC_C[cell as usize] = 0
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    r_idx = 0
+    while r_idx < cnt {
+        let g = off + r_idx
+        let ri = ast_alg_sc_rule_i(g)
+        let rj = ast_alg_sc_rule_j(g)
+        let rk = ast_alg_sc_rule_k(g)
+        let rc = ast_alg_sc_rule_c(g)
+        if ri >= 0 && ri < dim && rj >= 0 && rj < dim && rk >= 0 && rk < dim {
+            let cell = ri * 64 + rj
+            CHECK_ALG_SC_T[cell as usize] = rk
+            CHECK_ALG_SC_C[cell as usize] = rc
+        }
+        r_idx = r_idx + 1
+    }
+    dim
+}
+
+fn alg_sc_coeff_at(t: i64, c1: i64, t1: i64, c2: i64, t2: i64) -> i64 {
+    var acc: i64 = 0
+    if c1 != 0 && t1 == t { acc = acc + c1 }
+    if c2 != 0 && t2 == t { acc = acc + c2 }
+    acc
+}
+
+fn alg_sc_sum2_eq(c1: i64, t1: i64, c2: i64, t2: i64, c3: i64, t3: i64, c4: i64, t4: i64) -> bool {
+    if alg_sc_coeff_at(t1, c1, t1, c2, t2) != alg_sc_coeff_at(t1, c3, t3, c4, t4) { return false }
+    if alg_sc_coeff_at(t2, c1, t1, c2, t2) != alg_sc_coeff_at(t2, c3, t3, c4, t4) { return false }
+    if alg_sc_coeff_at(t3, c1, t1, c2, t2) != alg_sc_coeff_at(t3, c3, t3, c4, t4) { return false }
+    if alg_sc_coeff_at(t4, c1, t1, c2, t2) != alg_sc_coeff_at(t4, c3, t3, c4, t4) { return false }
+    true
+}
+
+fn alg_sc_table_laws(dim: i64, cd_level: i64) -> i64 with Mut, Panic {
+    var is_comm: bool = true
+    var is_assoc: bool = true
+    var is_alt: bool = true
+    var is_flex: bool = true
+    var has_zd: bool = cd_level >= 4
+
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let cij = CHECK_ALG_SC_C[(i * 64 + j) as usize]
+            let tij = CHECK_ALG_SC_T[(i * 64 + j) as usize]
+            let cji = CHECK_ALG_SC_C[(j * 64 + i) as usize]
+            let tji = CHECK_ALG_SC_T[(j * 64 + i) as usize]
+            if cij != 0 || cji != 0 {
+                if cij != cji || tij != tji { is_comm = false }
+            }
+            if dim <= 16 && cij == 0 {
+                has_zd = true
+            }
+            var k: i64 = 0
+            while k < dim {
+                let cjk = CHECK_ALG_SC_C[(j * 64 + k) as usize]
+                let tjk = CHECK_ALG_SC_T[(j * 64 + k) as usize]
+                let cik = CHECK_ALG_SC_C[(i * 64 + k) as usize]
+                let tik = CHECK_ALG_SC_T[(i * 64 + k) as usize]
+                let ckj = CHECK_ALG_SC_C[(k * 64 + j) as usize]
+                let tkj = CHECK_ALG_SC_T[(k * 64 + j) as usize]
+                let cki = CHECK_ALG_SC_C[(k * 64 + i) as usize]
+                let tki = CHECK_ALG_SC_T[(k * 64 + i) as usize]
+
+                // (i*j)*k vs i*(j*k)
+                let l_ijk_c = if cij == 0 { 0 } else { cij * CHECK_ALG_SC_C[(tij * 64 + k) as usize] }
+                let l_ijk_t = if cij == 0 { 0 } else { CHECK_ALG_SC_T[(tij * 64 + k) as usize] }
+                let r_ijk_c = if cjk == 0 { 0 } else { cjk * CHECK_ALG_SC_C[(i * 64 + tjk) as usize] }
+                let r_ijk_t = if cjk == 0 { 0 } else { CHECK_ALG_SC_T[(i * 64 + tjk) as usize] }
+                if !alg_sc_sum2_eq(l_ijk_c, l_ijk_t, 0, 0, r_ijk_c, r_ijk_t, 0, 0) {
+                    is_assoc = false
+                }
+
+                // Polarized left alternativity: (i*j)*k + (j*i)*k == i*(j*k) + j*(i*k)
+                let l_jik_c = if cji == 0 { 0 } else { cji * CHECK_ALG_SC_C[(tji * 64 + k) as usize] }
+                let l_jik_t = if cji == 0 { 0 } else { CHECK_ALG_SC_T[(tji * 64 + k) as usize] }
+                let r_jik_c = if cik == 0 { 0 } else { cik * CHECK_ALG_SC_C[(j * 64 + tik) as usize] }
+                let r_jik_t = if cik == 0 { 0 } else { CHECK_ALG_SC_T[(j * 64 + tik) as usize] }
+                if !alg_sc_sum2_eq(l_ijk_c, l_ijk_t, l_jik_c, l_jik_t, r_ijk_c, r_ijk_t, r_jik_c, r_jik_t) {
+                    is_alt = false
+                }
+
+                // Polarized right alternativity: (k*i)*j + (k*j)*i == k*(i*j) + k*(j*i)
+                let l_kij_c = if cki == 0 { 0 } else { cki * CHECK_ALG_SC_C[(tki * 64 + j) as usize] }
+                let l_kij_t = if cki == 0 { 0 } else { CHECK_ALG_SC_T[(tki * 64 + j) as usize] }
+                let l_kji_c = if ckj == 0 { 0 } else { ckj * CHECK_ALG_SC_C[(tkj * 64 + i) as usize] }
+                let l_kji_t = if ckj == 0 { 0 } else { CHECK_ALG_SC_T[(tkj * 64 + i) as usize] }
+                let r_kij_c = if cij == 0 { 0 } else { cij * CHECK_ALG_SC_C[(k * 64 + tij) as usize] }
+                let r_kij_t = if cij == 0 { 0 } else { CHECK_ALG_SC_T[(k * 64 + tij) as usize] }
+                let r_kji_c = if cji == 0 { 0 } else { cji * CHECK_ALG_SC_C[(k * 64 + tji) as usize] }
+                let r_kji_t = if cji == 0 { 0 } else { CHECK_ALG_SC_T[(k * 64 + tji) as usize] }
+                if !alg_sc_sum2_eq(l_kij_c, l_kij_t, l_kji_c, l_kji_t, r_kij_c, r_kij_t, r_kji_c, r_kji_t) {
+                    is_alt = false
+                }
+
+                // Polarized flexibility: (i*j)*k + (k*j)*i == i*(j*k) + k*(j*i)
+                let r_kji_f_c = if cji == 0 { 0 } else { cji * CHECK_ALG_SC_C[(k * 64 + tji) as usize] }
+                let r_kji_f_t = if cji == 0 { 0 } else { CHECK_ALG_SC_T[(k * 64 + tji) as usize] }
+                if !alg_sc_sum2_eq(l_ijk_c, l_ijk_t, l_kji_c, l_kji_t, r_ijk_c, r_ijk_t, r_kji_f_c, r_kji_f_t) {
+                    is_flex = false
+                }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    if !has_zd && dim >= 2 && dim <= 16 {
+        var i1: i64 = 0
+        while i1 < dim && !has_zd {
+            var j1: i64 = i1 + 1
+            while j1 < dim && !has_zd {
+                var k1: i64 = 0
+                while k1 < dim && !has_zd {
+                    var l1: i64 = k1 + 1
+                    while l1 < dim && !has_zd {
+                        let c13 = CHECK_ALG_SC_C[(i1 * 64 + k1) as usize]
+                        let t13 = CHECK_ALG_SC_T[(i1 * 64 + k1) as usize]
+                        let c14 = CHECK_ALG_SC_C[(i1 * 64 + l1) as usize]
+                        let t14 = CHECK_ALG_SC_T[(i1 * 64 + l1) as usize]
+                        let c23 = CHECK_ALG_SC_C[(j1 * 64 + k1) as usize]
+                        let t23 = CHECK_ALG_SC_T[(j1 * 64 + k1) as usize]
+                        let c24 = CHECK_ALG_SC_C[(j1 * 64 + l1) as usize]
+                        let t24 = CHECK_ALG_SC_T[(j1 * 64 + l1) as usize]
+                        // Check (e_i1 + s1*e_j1) * (e_k1 + s2*e_l1) == 0 for s1,s2 in {1,-1}
+                        var s_idx: i64 = 0
+                        while s_idx < 4 && !has_zd {
+                            let s1 = if (s_idx & 1) == 0 { 1 } else { 0 - 1 }
+                            let s2 = if (s_idx & 2) == 0 { 1 } else { 0 - 1 }
+                            if alg_sc_sum2_eq(c13, t13, s2 * c14, t14, (0 - s1) * c23, t23, (0 - s1 * s2) * c24, t24) {
+                                has_zd = true
+                            }
+                            s_idx = s_idx + 1
+                        }
+                        l1 = l1 + 1
+                    }
+                    k1 = k1 + 1
+                }
+                j1 = j1 + 1
+            }
+            i1 = i1 + 1
+        }
+    }
+
+    var laws: i64 = 0
+    if is_comm { laws = laws | 1 }
+    if is_assoc { laws = laws | 2 }
+    if is_alt { laws = laws | 4 }
+    if is_flex { laws = laws | 8 }
+    if has_zd { laws = laws | 16 }
+    laws
+}
+
+fn alg_sc_audit_errors(
+    name: Name,
+    span: Span,
+    over_ty: Option<Box<TypeExpr> >,
+    mul_comm: bool,
+    mul_assoc: bool,
+    mul_alt: bool,
+    declared_reassoc: i64,
+    algebra_tag: i64
+) -> i64 with Mut, Panic, Div {
+    let slot = ast_alg_sc_find_at(name, span)
+    var cd_level: i64 = 0 - 1
+    var bdim: i64 = 0
+    var flex_flag: i64 = 0 - 1
+    var reassoc_ext: i64 = 0 - 1
+    var zd_collapse: i64 = 0
+    var sc_dim: i64 = 0
+    var laws: i64 = 0
+
+    if slot >= 0 {
+        cd_level = ast_alg_sc_cd_level(slot)
+        bdim = ast_alg_sc_basis_dim(slot)
+        flex_flag = ast_alg_sc_flex_flag(slot)
+        reassoc_ext = ast_alg_sc_reassoc_ext(slot)
+        zd_collapse = ast_alg_sc_zd_collapse(slot)
+        sc_dim = alg_sc_load_table(slot)
+        if sc_dim > 0 {
+            laws = alg_sc_table_laws(sc_dim, cd_level)
+        }
+    }
+    let has_sc = sc_dim > 0
+    var errs: i64 = 0
+
+    if declared_reassoc == 0 && !mul_assoc {
+        errs = errs | 1
+    } else if declared_reassoc == 2 {
+        if (!mul_alt && !mul_assoc) || algebra_tag >= 4 || bdim > 8 || cd_level >= 4 || (has_sc && (laws & 4) == 0) {
+            errs = errs | 1
+        }
+    }
+    if has_sc && ((mul_comm && (laws & 1) == 0) || (mul_assoc && (laws & 2) == 0)) {
+        errs = errs | 2
+    }
+    if has_sc && mul_alt && (laws & 4) == 0 {
+        errs = errs | 4
+    }
+    if (has_sc && flex_flag == 1 && (laws & 8) == 0) || (reassoc_ext == 3 && (!has_sc || (laws & 8) == 0)) {
+        errs = errs | 8
+    }
+    if zd_collapse == 2 && alg_sc_is_float_over(over_ty) && (cd_level >= 4 || algebra_tag >= 4 || (has_sc && (laws & 16) != 0)) {
+        errs = errs | 16
+    }
+    errs
+}
+
 // *mut collector for `algebra Name over T { add: ...; mul: ...; reassociate: ... }`.
 // Registers the algebra (name-derived Cayley-Dickson tag, declared laws) and checks the
 // Axis-1 order certificate at the declaration -- mirrors formal/lean4/EpistemicEffectsNSA.lean
@@ -8101,6 +8401,7 @@ fn checker_collect_algebra_def_inplace(c: *mut Checker, opt: Option<Box<AlgebraD
             info.mul_commutative = (mask & 4) != 0
             info.mul_associative = (mask & 8) != 0
             info.mul_alternative = (mask & 16) != 0
+            let mul_comm = info.mul_commutative
             let mul_assoc = info.mul_associative
             let mul_alt = info.mul_alternative
             let declared = (*adef).reassoc_strategy
@@ -8110,16 +8411,25 @@ fn checker_collect_algebra_def_inplace(c: *mut Checker, opt: Option<Box<AlgebraD
                 print(" mask=") print_int(mask)
                 print("\n")
             }
+            let err_mask = alg_sc_audit_errors(
+                (*adef).name, (*adef).span, (*adef).over_type,
+                mul_comm, mul_assoc, mul_alt, declared, info.algebra_tag
+            )
+            if (err_mask & 1) != 0 { checker_report_error_at_inplace(c, (*adef).span, 252, 0, 0, 0) }
+            if (err_mask & 2) != 0 { checker_report_error_at_inplace(c, (*adef).span, 395, 0, 0, 0) }
+            if (err_mask & 4) != 0 { checker_report_error_at_inplace(c, (*adef).span, 396, 0, 0, 0) }
+            if (err_mask & 8) != 0 { checker_report_error_at_inplace(c, (*adef).span, 397, 0, 0, 0) }
+            if (err_mask & 16) != 0 { checker_report_error_at_inplace(c, (*adef).span, 398, 0, 0, 0) }
+            let sc_slot = ast_alg_sc_find_at((*adef).name, (*adef).span)
+            let sc_ext = if sc_slot >= 0 { ast_alg_sc_reassoc_ext(sc_slot) } else { 0 - 1 }
             var strategy = declared
             if declared < 0 {
                 if mul_assoc { strategy = 0 }
                 else if mul_alt && info.algebra_tag == 3 { strategy = 2 }
                 else { strategy = 1 }
-            } else if declared == 0 && !mul_assoc {
-                checker_report_error_at_inplace(c, (*adef).span, 252, 0, 0, 0)
-                strategy = 1
-            } else if declared == 2 && info.algebra_tag >= 4 {
-                checker_report_error_at_inplace(c, (*adef).span, 252, 0, 0, 0)
+            } else if sc_ext == 3 {
+                if (err_mask & 8) == 0 { strategy = 3 } else { strategy = 1 }
+            } else if (err_mask & 1) != 0 {
                 strategy = 1
             }
             info.reassoc_strategy = strategy
@@ -31878,6 +32188,10 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 392 { print("requested initiation interval is infeasible due to memory bank port contention") }
     else if code == 393 { print("@reproducible reduction contains tree-dependent or cyclic-interleaved floating-point accumulation") }
     else if code == 394 { print("@exact_rounded reduction performs mid-loop double rounding or lossy compensated arithmetic") }
+    else if code == 395 { print("declared commutativity or associativity law is refuted by the algebra structure-constant table") }
+    else if code == 396 { print("declared alternativity law is refuted by polarized trilinear associators on the structure-constant table") }
+    else if code == 397 { print("declared flexibility or certified_selective reassociation lacks certified flexible structure constants") }
+    else if code == 398 { print("unconditional floating-point zero-divisor collapse to 0.0 is unsound under IEEE-754 NaN and Inf propagation") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -31961,6 +32275,18 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 394 {
         print("   |\n   = help: hoist `kulisch_f32_to_bits_rn` out of loops so exact superaccumulation runs to a single epilogue rounding\n")
+    }
+    else if code == 395 {
+        print("   |\n   = help: remove the false `commutative`/`associative` claim or repair the conflicting structure-constant `rule(i, j, coeff, k)` / `cayley_dickson` level\n")
+    }
+    else if code == 396 {
+        print("   |\n   = help: verify polarized trilinear alternativity `[e_i,e_j,e_k]+[e_j,e_i,e_k]=0` (diagonal squares `[e_i,e_i,e_k]=0` miss 672 sedenion failures) or remove `alternative`\n")
+    }
+    else if code == 397 {
+        print("   |\n   = help: supply a certified `cayley_dickson` level or structure-constant `rule(...)` table satisfying polarized flexibility `[e_i,e_j,e_k]+[e_k,e_j,e_i]=0`\n")
+    }
+    else if code == 398 {
+        print("   |\n   = help: replace `zd_collapse: float_zero` over `f32`/`f64` with `zd_collapse: finite_guarded` (or an exact integer carrier)\n")
     }
 }
 
@@ -32046,11 +32372,23 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 394 {
         print("   = note: double rounding mid-loop collapses `1.0 + 2^-24 + 2^-24` to `1.0`, whereas single post-loop RNE produces exact `1.0 + 2^-23`\n")
     }
+    else if code == 395 {
+        print("   = note: commutative multiplication requires `C[i,j] == C[j,i]` and `T[i,j] == T[j,i]` for all basis pairs; associativity requires `[e_i,e_j,e_k] == 0` for all triples\n")
+    }
+    else if code == 396 {
+        print("   = note: in Sedenions S16, all 256 basis squares satisfy `[e_i,e_i,e_k]=0` while 672 triples violate polarized alternativity, e.g. `(x*x)*y != x*(x*y)` for `x = e_1 + e_10, y = e_4`\n")
+    }
+    else if code == 397 {
+        print("   = note: polarized flexibility `[e_i,e_j,e_k]+[e_k,e_j,e_i]=0` holds universally for R..S16 and gates safe sub-support reassociation\n")
+    }
+    else if code == 398 {
+        print("   = note: collapsing zero-divisor pairs `u*v` to `0.0` unconditionally erases `NaN` and `Inf - Inf` hazards (`+inf * 1 - inf = NaN`, `NaN * 1 = NaN`) when scalars overflow or are non-finite\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -32333,7 +32671,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -32740,7 +33078,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 394) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
@@ -39543,19 +39881,30 @@ impl Checker {
                 // strategy the laws certify (associative -> free; alternative at the octonion
                 // level -> fano_selective; otherwise blocked). Before this, an omitted clause
                 // silently meant `free` -- an alternative algebra got free reassociation.
+                let law_mask = checker_algebra_def_law_mask((*adef).ops)
+                let mul_comm = (law_mask & 4) != 0
                 let mul_assoc = checker_algebra_def_mul_assoc((*adef).ops)
                 let mul_alt = checker_algebra_def_mul_alt((*adef).ops)
                 let declared = (*adef).reassoc_strategy
+                let err_mask = alg_sc_audit_errors(
+                    (*adef).name, (*adef).span, (*adef).over_type,
+                    mul_comm, mul_assoc, mul_alt, declared, info.algebra_tag
+                )
+                if (err_mask & 1) != 0 { c = c.report_error_at((*adef).span, 252, 0, 0, 0) }
+                if (err_mask & 2) != 0 { c = c.report_error_at((*adef).span, 395, 0, 0, 0) }
+                if (err_mask & 4) != 0 { c = c.report_error_at((*adef).span, 396, 0, 0, 0) }
+                if (err_mask & 8) != 0 { c = c.report_error_at((*adef).span, 397, 0, 0, 0) }
+                if (err_mask & 16) != 0 { c = c.report_error_at((*adef).span, 398, 0, 0, 0) }
+                let sc_slot = ast_alg_sc_find_at((*adef).name, (*adef).span)
+                let sc_ext = if sc_slot >= 0 { ast_alg_sc_reassoc_ext(sc_slot) } else { 0 - 1 }
                 var strategy = declared
                 if declared < 0 {
                     if mul_assoc { strategy = 0 }
                     else if mul_alt && info.algebra_tag == 3 { strategy = 2 }
                     else { strategy = 1 }
-                } else if declared == 0 && !mul_assoc {
-                    c = c.report_error_at((*adef).span, 252, 0, 0, 0)
-                    strategy = 1
-                } else if declared == 2 && info.algebra_tag >= 4 {
-                    c = c.report_error_at((*adef).span, 252, 0, 0, 0)
+                } else if sc_ext == 3 {
+                    if (err_mask & 8) == 0 { strategy = 3 } else { strategy = 1 }
+                } else if (err_mask & 1) != 0 {
                     strategy = 1
                 }
                 info.reassoc_strategy = strategy

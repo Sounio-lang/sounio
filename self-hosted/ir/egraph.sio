@@ -1867,6 +1867,149 @@ fn ir_can_reassociate_triple(bits: i64, i: i64, j: i64, k: i64) -> bool with Mut
 }
 
 // ---------------------------------------------------------------------------
+// Structure-constant-table certified selective reassociation (ADR-045, strategy 3)
+// ---------------------------------------------------------------------------
+var EG_SC_DIM: i64 = 0
+var EG_SC_COEFF: [i64; 256] = [0; 256]
+var EG_SC_TARGET: [i64; 256] = [0; 256]
+
+fn eg_sc_cd_sigma(dim: i64, i: i64, j: i64) -> i64 with Mut, Div {
+    var sign: i64 = 1
+    var half: i64 = dim / 2
+    var ii: i64 = i
+    var jj: i64 = j
+    while half >= 1 {
+        if ii < half && jj < half {
+            // stays in lower half
+        } else if ii < half && jj >= half {
+            let ni = jj - half
+            let nj = ii
+            ii = ni
+            jj = nj
+        } else if ii >= half && jj < half {
+            if jj != 0 { sign = 0 - sign }
+            ii = ii - half
+        } else {
+            let d = jj - half
+            let b = ii - half
+            if d == 0 { sign = 0 - sign }
+            ii = d
+            jj = b
+        }
+        half = half / 2
+    }
+    sign
+}
+
+pub fn eg_sc_reset(dim: i64) with Mut, Panic {
+    var d = dim
+    if d < 0 { d = 0 }
+    if d > 16 { d = 16 }
+    EG_SC_DIM = d
+    var idx: i64 = 0
+    while idx < 256 {
+        EG_SC_COEFF[idx as usize] = 0
+        EG_SC_TARGET[idx as usize] = 0
+        idx = idx + 1
+    }
+}
+
+pub fn eg_sc_set_rule(i: i64, j: i64, coeff: i64, target: i64) with Mut, Panic {
+    if i >= 0 && i < 16 && j >= 0 && j < 16 && target >= 0 && target < 16 {
+        let idx = i * 16 + j
+        EG_SC_COEFF[idx as usize] = coeff
+        EG_SC_TARGET[idx as usize] = target
+    }
+}
+
+pub fn eg_sc_load_cayley_dickson(bits: i64) with Mut, Panic, Div {
+    if bits < 0 || bits > 4 {
+        eg_sc_reset(0)
+        return
+    }
+    let dim = 1 << bits
+    eg_sc_reset(dim)
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let idx = i * 16 + j
+            EG_SC_COEFF[idx as usize] = eg_sc_cd_sigma(dim, i, j)
+            EG_SC_TARGET[idx as usize] = i ^ j
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn eg_sc_q_prod(qa: i64, qb: i64) -> i64 with Mut, Panic {
+    if qa < 0 || qb < 0 || EG_SC_DIM <= 0 { return 0 - 1 }
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        if ((qa >> i) & 1) == 1 {
+            var j: i64 = 0
+            while j < EG_SC_DIM {
+                if ((qb >> j) & 1) == 1 {
+                    let idx = i * 16 + j
+                    if EG_SC_COEFF[idx as usize] != 0 {
+                        let tk = EG_SC_TARGET[idx as usize]
+                        if tk >= 0 && tk < 16 {
+                            out = out | (1 << tk)
+                        }
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn eg_sc_triple_associative(i: i64, j: i64, k: i64) -> bool with Mut, Panic {
+    if EG_SC_DIM <= 0 || i < 0 || i >= EG_SC_DIM || j < 0 || j >= EG_SC_DIM || k < 0 || k >= EG_SC_DIM {
+        return false
+    }
+    let cij = EG_SC_COEFF[(i * 16 + j) as usize]
+    let tij = EG_SC_TARGET[(i * 16 + j) as usize]
+    let lc = if cij == 0 { 0 } else { cij * EG_SC_COEFF[(tij * 16 + k) as usize] }
+    let lt = if cij == 0 { 0 } else { EG_SC_TARGET[(tij * 16 + k) as usize] }
+
+    let cjk = EG_SC_COEFF[(j * 16 + k) as usize]
+    let tjk = EG_SC_TARGET[(j * 16 + k) as usize]
+    let rc = if cjk == 0 { 0 } else { cjk * EG_SC_COEFF[(i * 16 + tjk) as usize] }
+    let rt = if cjk == 0 { 0 } else { EG_SC_TARGET[(i * 16 + tjk) as usize] }
+
+    if lc == 0 && rc == 0 { return true }
+    lc == rc && lt == rt
+}
+
+pub fn eg_sc_q_triple_associative(qa: i64, qb: i64, qc: i64) -> bool with Mut, Panic {
+    if qa < 0 || qb < 0 || qc < 0 || EG_SC_DIM <= 0 { return false }
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        if ((qa >> i) & 1) == 1 {
+            var j: i64 = 0
+            while j < EG_SC_DIM {
+                if ((qb >> j) & 1) == 1 {
+                    var k: i64 = 0
+                    while k < EG_SC_DIM {
+                        if ((qc >> k) & 1) == 1 {
+                            if !eg_sc_triple_associative(i, j, k) { return false }
+                        }
+                        k = k + 1
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Q certificate (basis support) — the second anti-garbling certificate, as e-graph
 // engineering. Masks are over at most 16 lanes (sedenions); -1 means "no certificate".
 // Lean: EpistemicEffectsNSA.lean — qCovers_vadd (union), qCovers_cdMul (product),
@@ -1925,7 +2068,7 @@ pub fn eg_small_q_of_class(ctx: &! EgSmallContext, eclass: i64, depth: i64) -> i
             } else if node.op == EG_OP_FMUL && node.child_count >= 2 {
                 let ql = eg_small_q_of_class(ctx, node.children[0], depth - 1)
                 let qr = eg_small_q_of_class(ctx, node.children[1], depth - 1)
-                let q = eg_q_prod(ql, qr)
+                let q = if ctx.reassoc_strategy == 3 { eg_sc_q_prod(ql, qr) } else { eg_q_prod(ql, qr) }
                 if q >= 0 { return q }
             }
         }
@@ -2062,6 +2205,11 @@ pub fn eg_small_saturate_float(ctx: &! EgSmallContext) -> i64 with Mut, Div, Pan
                                     let qb = eg_small_q_of_class(ctx, inner.children[1], 8)
                                     let qc = eg_small_q_of_class(ctx, mul_rhs, 8)
                                     allow = eg_q_triple_associative(ctx.cd_bits, qa, qb, qc)
+                                } else if ctx.reassoc_strategy == 3 {
+                                    let qa = eg_small_q_of_class(ctx, inner.children[0], 8)
+                                    let qb = eg_small_q_of_class(ctx, inner.children[1], 8)
+                                    let qc = eg_small_q_of_class(ctx, mul_rhs, 8)
+                                    allow = eg_sc_q_triple_associative(qa, qb, qc)
                                 }
                                 if allow {
                                     let bc = eg_small_add_binop(ctx, EG_OP_FMUL, inner.children[1], mul_rhs)
@@ -3717,6 +3865,58 @@ fn test_eg_q_mask_algebra() -> bool with Mut, Div, Panic {
     p12 && p124 && unit && uni && topl && topr && real3 && fano && nfano && unk
 }
 
+// T91 — ADR-045 certified_selective on Sedenions S16 allows reassociating an
+// associative sub-support (quaternion subalgebra {e_0, e_3, e_9, e_10}: (e3*e9)*e10).
+fn test_eg_sc_sedenion_subsupport_allows_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(4)
+    let e3    = eg_small_add_basis_var(ctx, 1, 3)
+    let e9    = eg_small_add_basis_var(ctx, 2, 9)
+    let e10   = eg_small_add_basis_var(ctx, 3, 10)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e3, e9)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e10)
+    let merges = eg_small_saturate_float(ctx)
+    merges > 0
+}
+fn test_eg_sc_sedenion_subsupport_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 4)
+    return test_eg_sc_sedenion_subsupport_allows_inner(&! ctx)
+}
+
+// T92 — ADR-045 certified_selective on Sedenions S16 blocks non-associative
+// triples such as (e1 * e10) * e4 (where [e1, e10, e4] != 0).
+fn test_eg_sc_sedenion_nonassoc_blocks_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(4)
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e10   = eg_small_add_basis_var(ctx, 2, 10)
+    let e4    = eg_small_add_basis_var(ctx, 3, 4)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e10)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e4)
+    let merges = eg_small_saturate_float(ctx)
+    merges == 0
+}
+fn test_eg_sc_sedenion_nonassoc_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 4)
+    return test_eg_sc_sedenion_nonassoc_blocks_inner(&! ctx)
+}
+
+// T93 — ADR-045 certified_selective detects a single sign flip in an 8D structure-constant
+// table (corrupting e1*e2 = +e3 to -e3 breaks associativity of Fano line (e1*e2)*e3).
+fn test_eg_sc_corrupted_table_blocks_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(3)
+    eg_sc_set_rule(1, 2, 0 - 1, 3)  // sign flip at (1, 2) -> -e3
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e2    = eg_small_add_basis_var(ctx, 2, 2)
+    let e3    = eg_small_add_basis_var(ctx, 3, 3)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e3)
+    let merges = eg_small_saturate_float(ctx)
+    merges == 0
+}
+fn test_eg_sc_corrupted_table_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 3)
+    return test_eg_sc_corrupted_table_blocks_inner(&! ctx)
+}
+
 // ============================================================================
 // Section 29a: Epistemic reassociation gate — value-algebra x exactness x chaos
 //
@@ -3778,7 +3978,7 @@ fn test_eg_small_satf_chaotic_blocks() -> bool with Mut, Div, Panic {
 
 fn test_eg_main() -> i32 with IO, Mut, Panic, Div {
     var passed: i64 = 0
-    let total: i64 = 90
+    let total: i64 = 93
 
     print("=== E-Graph Equality Saturation Tests ===\n")
 
@@ -3872,6 +4072,9 @@ fn test_eg_main() -> i32 with IO, Mut, Panic, Div {
     if test_eg_q_union_support_blocks() { passed = passed + 1; print("  T88 OK q_union_support_blocks\n") } else { print("  FAIL: T88 q_union_support_blocks\n") }
     if test_eg_q_scalar_sum_keeps_certificate() { passed = passed + 1; print("  T89 OK q_scalar_sum_keeps_certificate\n") } else { print("  FAIL: T89 q_scalar_sum_keeps_certificate\n") }
     if test_eg_q_mask_algebra() { passed = passed + 1; print("  T90 OK q_mask_algebra\n") } else { print("  FAIL: T90 q_mask_algebra\n") }
+    if test_eg_sc_sedenion_subsupport_allows() { passed = passed + 1; print("  T91 OK sc_sedenion_subsupport_allows\n") } else { print("  FAIL: T91 sc_sedenion_subsupport_allows\n") }
+    if test_eg_sc_sedenion_nonassoc_blocks() { passed = passed + 1; print("  T92 OK sc_sedenion_nonassoc_blocks\n") } else { print("  FAIL: T92 sc_sedenion_nonassoc_blocks\n") }
+    if test_eg_sc_corrupted_table_blocks() { passed = passed + 1; print("  T93 OK sc_corrupted_table_blocks\n") } else { print("  FAIL: T93 sc_corrupted_table_blocks\n") }
 
     print("\nE-Graph: ")
     print_int(passed)

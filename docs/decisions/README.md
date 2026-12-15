@@ -88,6 +88,8 @@ Grounded in: commit, artifact, or empirical result
 | 041 | Non-commutative epistemic calculus over reversible dynamics (`η × θ × ι`: moral clique induction, hierarchical heterogeneity/Cantelli safety, and `FixedQ × Transcript64` forensic uniqueness, `E375..E379`) | accepted | 2026-12-13 |
 | 042 | Closed-loop cybernetic epistemics over reversible fixed-point dynamics (`κ × λ × μ`: `O(1)` 2-moment forensic decoding, tape-free Clarke quantization tubes, and pre-seal constructive prescriptions, `E381..E385`) | accepted | 2026-12-13 |
 | 043 | Reversible affine contractors, endogenous clock filtration with Doob discharge, and autocatalytic lower-seal envelopes (`ξ × ν × ο`: `E386..E389`) | accepted | 2026-12-14 |
+| 044 | Verified spatial compilation of reproducible floating-point reductions (`@pipeline`, `@clock`, `@memory_ports`, `@reproducible`, `@exact_rounded`, `E391..E394`) | accepted | 2026-12-14 |
+| 045 | Certified algebraic laws from structure constants, constructive Fano decidability, and IEEE-754 zero-divisor safety (`E395..E398`, hardened `E252`) | accepted | 2026-12-15 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -95,7 +97,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **044** (035 is held by an unpublished draft).
+The next free number is **046** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -141,6 +143,7 @@ The next free number is **044** (035 is held by an unpublished draft).
 - [ADR-042](./adr-042-closed-loop-cybernetic-epistemics.md)
 - [ADR-043](./adr-043-reversible-affine-contractors-and-endogenous-clocks.md)
 - [ADR-044](./adr-044-verified-spatial-reproducible-fpga-reductions.md)
+- [ADR-045](./adr-045-certified-structure-constant-algebras-and-fano-decidability.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

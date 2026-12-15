@@ -22,6 +22,8 @@ import SCNonCommutativeTriad
 import SCCyberneticLoop
 import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
+import NonAssocHessian
+import SCStructureConstantCert
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -266,3 +268,22 @@ run_cmd do
 #print axioms Sounio.SCSpatialReproducibleFpga.interleaved_float_breaks_reproducibility
 #print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
 #print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp
+
+-- ADR-045: Certified Algebraic Laws from Structure Constants & Constructive Fano Decidability.
+#print axioms Sounio.NonAssocHessian.sum_parity_misclassifies_fano_123_and_nonfano_124
+#print axioms Sounio.NonAssocHessian.door_beta_fano_naive_eq_corrected
+#print axioms Sounio.SCStructureConstantCert.certComm_sound
+#print axioms Sounio.SCStructureConstantCert.certAssoc_sound
+#print axioms Sounio.SCStructureConstantCert.polarized_left_alt_sound
+#print axioms Sounio.SCStructureConstantCert.polarized_flex_sound
+#print axioms Sounio.SCStructureConstantCert.support_mask_reassoc_sound
+#print axioms Sounio.SCStructureConstantCert.quat_cd2_laws_certified
+#print axioms Sounio.SCStructureConstantCert.oct_cd3_laws_certified_168
+#print axioms Sounio.SCStructureConstantCert.sed_cd4_laws_certified_1848_flex
+#print axioms Sounio.SCStructureConstantCert.sedenion_basis_square_trap
+#print axioms Sounio.SCStructureConstantCert.corrupted_octonion_sign_flip_breaks_polarized_alt
+#print axioms Sounio.SCStructureConstantCert.sed_primitive_zd_vertices_84_assessors_42_boxkites_7
+#print axioms Sounio.SCStructureConstantCert.sed_annihilating_pairs_336_projective_168
+#print axioms Sounio.SCStructureConstantCert.sedenion_subsupport_cert_discriminates
+#print axioms Sounio.SCStructureConstantCert.exact_int_zd_pair_annihilates
+#print axioms Sounio.SCStructureConstantCert.ieee754_zd_collapse_sound_iff_finite_product
