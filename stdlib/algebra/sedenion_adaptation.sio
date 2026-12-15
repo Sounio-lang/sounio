@@ -698,3 +698,60 @@ pub fn sedenion_boxkite_cms_step_tier2_only_i64(
     sedenion_boxkite_set_u(h, b2, v2)
     true
 }
+
+// Sum floor((a*i+b)/m), 0 <= i < n, by Euclidean reduction.
+// Inputs below have n <= 2^21+2, a,m <= 2^21; all products fit i64.
+fn sedenion_floor_sum(count: i64, slope: i64, offset: i64) -> i64 with Mut, Div, Panic {
+    var n = count
+    var a = slope
+    var b = offset
+    var m: i64 = 2097152
+    var total: i64 = 0
+    while n > 0 {
+        total = total + (n * (n - 1) / 2) * (a / m) + n * (b / m)
+        a = a % m
+        b = b % m
+        let y = a * n + b
+        if y < m { return total }
+        n = y / m
+        b = y % m
+        let old = m
+        m = a
+        a = old
+    }
+    total
+}
+
+// Same-sign coefficient magnitudes in [0,1]. Parity 0 = even, 1 = odd,
+// 2 = unrestricted. The result is -1 for invalid inputs, 0 for equivalence,
+// or the first positive input where symmetric even increments differ.
+// The caller must establish the bound at EACH shear, including intermediates.
+pub fn sedenion_q18_q20_witness(k18: i64, k20: i64, parity: i64, bound: i64) -> i64 with Mut, Div, Panic {
+    if k18 < 0 || k18 > 262144 || k20 < 0 || k20 > 1048576
+        || parity < 0 || parity > 2 || bound < 0 { return 0 - 1 }
+    let a = 4 * k18
+    if a == k20 { return 0 }
+    let start: i64 = if parity == 1 { 1 } else { 0 }
+    let stride: i64 = if parity == 2 { 1 } else { 2 }
+    if bound < start { return 0 }
+    // At x >= 2^21 distinct slopes differ by at least one full quotient.
+    let stop: i64 = if bound > 2097153 { 2097153 } else { bound }
+    let count = (stop - start) / stride + 1
+    var lo: i64 = 0
+    var hi = count
+    // One rounded magnitude dominates pointwise. Equal prefix sums prove
+    // equal increments throughout the prefix, even if later values agree again.
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let left = sedenion_floor_sum(mid + 1, a * stride, 1048576 + a * start)
+        let right = sedenion_floor_sum(mid + 1, k20 * stride, 1048576 + k20 * start)
+        if left == right { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == count { return 0 }
+    start + stride * lo
+}
+
+// Direct calls require a proof at compile time. Indirect calls check at runtime.
+pub fn sedenion_certify_q18_q20(k18: i64, k20: i64, parity: i64, bound: i64) -> bool with Mut, Div, Panic {
+    sedenion_q18_q20_witness(k18, k20, parity, bound) == 0
+}
