@@ -31,16 +31,21 @@ feature-scoped implementation status, not a W3C conformance claim.
 
 | Feature | Current status |
 |---|---|
-| `1.1`, `1.2`, and `1.2-basic` version labels | Implemented by `rdf12.sio`; unknown labels are rejected |
-| Directional language-tagged strings | `DirectionalLiteral`, `DIRECTION_LTR`, and `DIRECTION_RTL`; literal-term identity includes lexical value, datatype, language tag, and direction |
-| `LANGDIR`, `hasLANGDIR`, `hasLANG`, `LANG`, `DATATYPE`, `STR`, and `STRLANGDIR` | `langdir`, `haslangdir`, `haslang`, `lang`, `datatype`, `lexical_value`, and `strlangdir` |
-| Triple terms in object position | `TripleTerm` supports IRI, blank-node, and literal objects; nested triple-term objects are outside the current subset |
+| `1.1`, `1.2`, and `1.2-basic` version labels | Implemented by `rdf12.sio`; unknown labels are rejected. `1.2-basic` supports directional literals and the version directive; only triple terms are excluded at that level |
+| Directional language-tagged strings | `DirectionalLiteral`, `DIRECTION_LTR`, and `DIRECTION_RTL`; per RDF 1.2 the datatype is fixed to `rdf:dirLangString` (`RDF_DIRLANGSTRING_DATATYPE_ID`) and a nonempty language tag is required. Literal-term identity includes lexical value, datatype, language tag, and direction |
+| `LANGDIR`, `hasLANGDIR`, `hasLANG`, `LANG`, `DATATYPE`, `STR`, and `STRLANGDIR` | `langdir`, `haslangdir`, `haslang`, `lang`, `datatype`, `lexical_value`, and `strlangdir` (which assigns the `rdf:dirLangString` datatype) |
+| Triple terms in object position | `TripleTerm` supports IRI, blank-node, and directional-literal objects; ordinary non-directional literals and nested triple-term objects are outside the current subset |
 | `rdf:reifies` | `Reification` and `rdf_reifies` keep reifier and statement identities separate |
 | `TRIPLE` / `isTRIPLE` | `is_triple` recognizes `TERM_TRIPLE` |
 | N-Triples/N-Quads parsing and serialization | Not implemented |
 | SPARQL Protocol and Graph Store Protocol | Not implemented |
 | Full SPARQL 1.2 query grammar/evaluation | Not implemented; `query.sio` remains a smaller custom subset |
 | Official W3C RDF/SPARQL test-suite result | Not run; the module-level run-proof is `tests/stdlib/ontology/test_rdf12_model.sio` (`RDF12_MODEL_OK`) |
+
+Datatype representations: `rdf12.sio` datatype fields are string-table
+datatype-IRI identifiers (with the canonical `RDF_DIRLANGSTRING_DATATYPE_ID`
+for `rdf:dirLangString`), not the `DT_*` codes used by `model.sio`'s
+`Literal`. Mapping between the two representations is outside this slice.
 
 The next implementation steps are concrete-syntax parsing/serialization and the
 remaining SPARQL grammar and protocol work. Do not describe the current module
