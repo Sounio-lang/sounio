@@ -5550,6 +5550,21 @@ fn checker_is_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with M
     false
 }
 
+// Strict linear ONLY (excludes `affine struct`): requires exact-once [1..1]
+// continuation multiplicity across suspension (`perform` or effectful call).
+fn checker_is_strict_linear_type_inplace(c: *mut Checker, ty: TypeEntry) -> bool with Mut, Panic, Div {
+    if ty.kind == TypeKind::TyNamed {
+        let idx = struct_table_find((*c).structs, ty.name)
+        if idx >= 0 {
+            return (*(*c).structs).entries[idx].is_linear
+        }
+    }
+    if ty.kind == TypeKind::TyFn && ty.fn_sig_id >= 0 {
+        return fn_sig_table_get((*c).fn_sigs, ty.fn_sig_id).is_linear_closure
+    }
+    false
+}
+
 // ---- collect phase, true *mut (the crash is HERE, in collect, not check) ----
 
 fn checker_lookup_user_effect_id_mut(c: *mut Checker, name_buf: [i8; 64], name_len: i64) -> i64 with Mut, Panic, Div {
@@ -8033,6 +8048,7 @@ fn checker_collect_effect_def_inplace(c: *mut Checker, opt: Option<Box<EffectDef
                                 effect_id: eid,
                                 param_count: pcount,
                                 ret_ty: ret_ty,
+                                resumes_mode: ast_fx_op_mult_lookup((*edef).name, head.name),
                             }
                             (*c).effect_ops.count = op_idx + 1
                         }
@@ -10554,8 +10570,10 @@ fn fx_find_op(c: *mut Checker, op_name: Name, eff_id: i64) -> i64 with Mut, Pani
     0 - 1
 }
 
-// FX-5 (conservative): a perform point with live linear bindings is refused,
-// because a non-resuming clause would drop the suspended computation.
+// FX-5 (ADR-046): separate strict `linear` resources from `affine` resources.
+// Live `affine` bindings are sound across any single-shot handler (`hi <= 1`),
+// while unconsumed strict `linear` bindings require guaranteed `[1..1]` resumption
+// (`@resumes(once)` or an enclosing handler whose clause infers `[1..1]`).
 fn fx_has_live_linear(c: *mut Checker) -> bool with Mut, Panic, Div {
     var i: i64 = 0
     while i < (*c).env.count {
@@ -10576,6 +10594,62 @@ fn fx_has_live_linear(c: *mut Checker) -> bool with Mut, Panic, Div {
     false
 }
 
+fn fx_has_live_strict_linear(c: *mut Checker) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < (*c).env.count {
+        let env_b = type_env_get_binding(&(*c).env, i)
+        if checker_is_strict_linear_type_inplace(c, env_b.ty) {
+            var consumed = false
+            var j: i64 = 0
+            while j < (*c).borrows.count {
+                let be = (*c).borrows.entries[j as usize]
+                if be.is_linear && be.consumed && name_eq(be.name, env_b.name) { consumed = true }
+                j = j + 1
+            }
+            if !consumed { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn fx_frame_has_exact_once(fx: *mut FxFrameTable, depth_slot: i64, op_idx: i64) -> bool with Mut, Panic, Div {
+    if depth_slot < 0 || depth_slot >= 8 || op_idx < 0 || op_idx >= 128 {
+        return false
+    }
+    let word = depth_slot * 4 + (op_idx / 32)
+    let mask = 1 << (op_idx % 32)
+    ((*fx).frame_exact_once_bits[word as usize] & mask) != 0
+}
+
+fn fx_op_is_guaranteed_once(c: *mut Checker, eff_id: i64, op_idx: i64) -> bool with Mut, Panic, Div {
+    if op_idx < 0 || op_idx >= (*c).effect_ops.count { return false }
+    let mode = (*c).effect_ops.entries[op_idx as usize].resumes_mode
+    if mode == 1 { return true }
+    if mode == 3 { return false }
+    var d = (*(*c).fx).depth - 1
+    while d >= 0 {
+        if (*(*c).fx).frame_eff[d as usize] == eff_id {
+            return fx_frame_has_exact_once((*c).fx, d, op_idx)
+        }
+        d = d - 1
+    }
+    false
+}
+
+fn fx_effect_is_guaranteed_once(c: *mut Checker, eff_id: i64) -> bool with Mut, Panic, Div {
+    var oi: i64 = 0
+    while oi < (*c).effect_ops.count {
+        if (*c).effect_ops.entries[oi as usize].effect_id == eff_id {
+            if !fx_op_is_guaranteed_once(c, eff_id, oi) {
+                return false
+            }
+        }
+        oi = oi + 1
+    }
+    true
+}
+
 fn checker_check_perform_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let eff_id = fx_resolve_effect(c, e.name)
     if eff_id < 0 {
@@ -10591,10 +10665,8 @@ fn checker_check_perform_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
         checker_report_error_at_inplace(c, e.span, 292, 0, 0, 0)
         return ty_error()
     }
-    if fx_has_live_linear(c) {
-        checker_report_error_at_inplace(c, e.span, 298, 0, 0, 0)
-        return ty_error()
-    }
+    // Evaluate arguments first so explicit `consume(tok)` inside args marks the
+    // linear binding consumed before checking suspension obligations.
     let want = (*(*c).fx_op_params).counts[op_idx as usize]
     var got: i64 = 0
     var args = e.args
@@ -10616,6 +10688,15 @@ fn checker_check_perform_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry wit
     }
     if got != want {
         checker_report_error_at_inplace(c, e.span, 297, 0, 0, 0)
+    }
+    if fx_has_live_strict_linear(c) && !fx_op_is_guaranteed_once(c, eff_id, op_idx) {
+        let mode = (*c).effect_ops.entries[op_idx as usize].resumes_mode
+        if mode == 2 || mode == 3 {
+            checker_report_error_at_inplace(c, e.span, 401, 0, 0, 0)
+        } else {
+            checker_report_error_at_inplace(c, e.span, 298, 0, 0, 0)
+        }
+        return ty_error()
     }
     // FX-8 bookkeeping: record for the nearest enclosing frame of this effect.
     var d = (*(*c).fx).depth - 1
@@ -10665,152 +10746,225 @@ fn checker_check_resume_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     (*(*c).fx).answer_ty
 }
 
-// ---- FX-7 linearity: max resume uses on any single path (saturates at 2).
+// ---- FX-7 / ADR-046 continuation multiplicity intervals [lo..hi] ----------
+// Two-channel abstract domain (N = normal path, X = early-return path):
+//   iv = lo + hi*4, with lo,hi in {0,1,2} or bot = 3 (unreachable).
+//   summary = n_iv + x_iv*16.
 fn fx_sat2(n: i64) -> i64 with Mut, Panic, Div {
     if n > 2 { 2 } else { n }
 }
 
-fn fx_uses_opt(o: &Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_iv_pack(lo: i64, hi: i64) -> i64 { lo + hi * 4 }
+fn fx_iv_bot() -> i64 { 3 }
+fn fx_iv_is_bot(iv: i64) -> bool with Div { (iv % 4) == 3 }
+fn fx_iv_lo(iv: i64) -> i64 with Div { iv % 4 }
+fn fx_iv_hi(iv: i64) -> i64 with Div { (iv / 4) % 4 }
+
+fn fx_iv_seq(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    if fx_iv_is_bot(a) || fx_iv_is_bot(b) { return 3 }
+    fx_iv_pack(fx_sat2(fx_iv_lo(a) + fx_iv_lo(b)), fx_sat2(fx_iv_hi(a) + fx_iv_hi(b)))
+}
+
+fn fx_iv_join(a: i64, b: i64) -> i64 with Div {
+    if fx_iv_is_bot(a) { return b }
+    if fx_iv_is_bot(b) { return a }
+    let alo = fx_iv_lo(a)
+    let blo = fx_iv_lo(b)
+    let ahi = fx_iv_hi(a)
+    let bhi = fx_iv_hi(b)
+    let lo = if alo < blo { alo } else { blo }
+    let hi = if ahi > bhi { ahi } else { bhi }
+    fx_iv_pack(lo, hi)
+}
+
+fn fx_sum_pack(n: i64, x: i64) -> i64 { n + x * 16 }
+fn fx_sum_n(s: i64) -> i64 with Div { s % 16 }
+fn fx_sum_x(s: i64) -> i64 with Div { (s / 16) % 16 }
+fn fx_sum_pure() -> i64 { fx_sum_pack(0, 3) }
+
+fn fx_sum_seq(s1: i64, s2: i64) -> i64 with Mut, Panic, Div {
+    let n1 = fx_sum_n(s1)
+    let x1 = fx_sum_x(s1)
+    let n2 = fx_sum_n(s2)
+    let x2 = fx_sum_x(s2)
+    fx_sum_pack(fx_iv_seq(n1, n2), fx_iv_join(x1, fx_iv_seq(n1, x2)))
+}
+
+fn fx_sum_join(s1: i64, s2: i64) -> i64 with Div {
+    fx_sum_pack(fx_iv_join(fx_sum_n(s1), fx_sum_n(s2)), fx_iv_join(fx_sum_x(s1), fx_sum_x(s2)))
+}
+
+fn fx_sum_opt(o: &Option<Box<Expr> >) -> i64 with Mut, Panic, Div, Alloc {
     match *o {
-        Some(x) => fx_uses_expr(&(*x))
-        None => 0
+        Some(x) => fx_sum_expr(&(*x))
+        None => fx_sum_pure()
     }
 }
 
-fn fx_uses_list(l: &Option<Box<ExprList> >) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_sum_list(l: &Option<Box<ExprList> >) -> i64 with Mut, Panic, Div, Alloc {
     match *l {
-        Some(node) => fx_sat2(fx_uses_expr(&(*node).head) + fx_uses_list(&(*node).tail))
-        None => 0
+        Some(node) => fx_sum_seq(fx_sum_expr(&(*node).head), fx_sum_list(&(*node).tail))
+        None => fx_sum_pure()
     }
 }
 
-fn fx_uses_block(b: &Block) -> i64 with Mut, Panic, Div, Alloc {
-    fx_uses_stmts(&(*b).stmts)
+fn fx_sum_block(b: &Block) -> i64 with Mut, Panic, Div, Alloc {
+    fx_sum_stmts(&(*b).stmts)
 }
 
-fn fx_uses_stmts(l: &Option<Box<StmtList> >) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_sum_stmts(l: &Option<Box<StmtList> >) -> i64 with Mut, Panic, Div, Alloc {
     match *l {
         Some(node) => {
-            var n = fx_uses_opt(&(*node).head.expr)
-            n = n + fx_uses_opt(&(*node).head.target)
-            fx_sat2(n + fx_uses_stmts(&(*node).tail))
+            let st = fx_sum_seq(fx_sum_opt(&(*node).head.target), fx_sum_opt(&(*node).head.expr))
+            fx_sum_seq(st, fx_sum_stmts(&(*node).tail))
         }
-        None => 0
+        None => fx_sum_pure()
     }
 }
 
-fn fx_uses_fields(l: &Option<Box<StructFieldList> >) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_sum_fields(l: &Option<Box<StructFieldList> >) -> i64 with Mut, Panic, Div, Alloc {
     match *l {
-        Some(node) => fx_sat2(fx_uses_expr(&(*node).head.value) + fx_uses_fields(&(*node).tail))
-        None => 0
+        Some(node) => fx_sum_seq(fx_sum_expr(&(*node).head.value), fx_sum_fields(&(*node).tail))
+        None => fx_sum_pure()
     }
 }
 
-fn fx_uses_clause_list(l: &Option<Box<HandlerClauseList> >) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_sum_clause_list(l: &Option<Box<HandlerClauseList> >) -> i64 with Mut, Panic, Div, Alloc {
     match *l {
         Some(node) => {
-            var n = 0
+            var cur = fx_sum_pure()
             match (*node).head.body_block {
-                Some(b) => { n = fx_uses_block(&(*b)) }
+                Some(b) => { cur = fx_sum_seq(cur, fx_sum_block(&(*b))) }
                 None => {}
             }
             match (*node).head.body_expr {
-                Some(x) => { n = n + fx_uses_expr(&(*x)) }
+                Some(x) => { cur = fx_sum_seq(cur, fx_sum_expr(&(*x))) }
                 None => {}
             }
-            fx_sat2(n + fx_uses_clause_list(&(*node).tail))
+            fx_sum_seq(cur, fx_sum_clause_list(&(*node).tail))
         }
-        None => 0
+        None => fx_sum_pure()
     }
 }
 
-fn fx_uses_children(e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
-    var n: i64 = 0
-    n = n + fx_uses_opt(&(*e).left)
-    n = n + fx_uses_opt(&(*e).right)
-    n = n + fx_uses_opt(&(*e).else_expr)
+fn fx_sum_children(e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+    var s = fx_sum_pure()
+    s = fx_sum_seq(s, fx_sum_opt(&(*e).left))
+    s = fx_sum_seq(s, fx_sum_opt(&(*e).right))
+    s = fx_sum_seq(s, fx_sum_opt(&(*e).else_expr))
     match (*e).block {
-        Some(b) => { n = n + fx_uses_block(&(*b)) }
+        Some(b) => { s = fx_sum_seq(s, fx_sum_block(&(*b))) }
         None => {}
     }
     match (*e).handler_block {
-        Some(b) => { n = n + fx_uses_block(&(*b)) }
+        Some(b) => { s = fx_sum_seq(s, fx_sum_block(&(*b))) }
         None => {}
     }
-    n = n + fx_uses_list(&(*e).args)
-    n = n + fx_uses_fields(&(*e).fields)
+    s = fx_sum_seq(s, fx_sum_list(&(*e).args))
+    s = fx_sum_seq(s, fx_sum_fields(&(*e).fields))
     let hcl_all = &(*e).handler_clauses
     match *hcl_all {
-        Some(_) => { n = n + fx_uses_clause_list(hcl_all) }
+        Some(_) => { s = fx_sum_seq(s, fx_sum_clause_list(hcl_all)) }
         None => {}
     }
     match (*e).closure_body {
-        Some(x) => { n = n + fx_uses_expr(&(*x)) }
+        Some(x) => { s = fx_sum_seq(s, fx_sum_expr(&(*x))) }
         None => {}
     }
-    fx_sat2(n)
+    s
 }
 
-fn fx_uses_expr(e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
+fn fx_sum_expr(e: &Expr) -> i64 with Mut, Panic, Div, Alloc {
     let k = (*e).kind
     if k == ExprKind::ExprWhile || k == ExprKind::ExprLoop || k == ExprKind::ExprForIn || k == ExprKind::ExprClosure || k == ExprKind::ExprHandle {
-        // A resume inside a loop, closure or nested handle is misuse.
-        if fx_uses_children(e) > 0 { return 2 }
-        return 0
+        let sc = fx_sum_children(e)
+        let nc = fx_sum_n(sc)
+        let xc = fx_sum_x(sc)
+        let has_res = (!fx_iv_is_bot(nc) && fx_iv_hi(nc) > 0) || (!fx_iv_is_bot(xc) && fx_iv_hi(xc) > 0)
+        if has_res {
+            return fx_sum_pack(fx_iv_pack(0, 2), fx_iv_bot())
+        }
+        if !fx_iv_is_bot(xc) {
+            return fx_sum_pack(fx_iv_pack(0, 0), fx_iv_pack(0, 0))
+        }
+        return fx_sum_pure()
     }
-    var n: i64 = 0
-    if k == ExprKind::ExprResume { n = 1 }
+    if k == ExprKind::ExprResume {
+        let sv = fx_sum_opt(&(*e).left)
+        return fx_sum_pack(fx_iv_seq(fx_sum_n(sv), fx_iv_pack(1, 1)), fx_sum_x(sv))
+    }
+    if k == ExprKind::ExprReturn {
+        let sv = fx_sum_opt(&(*e).left)
+        return fx_sum_pack(fx_iv_bot(), fx_iv_join(fx_sum_x(sv), fx_sum_n(sv)))
+    }
     if k == ExprKind::ExprIf {
-        var m = fx_uses_opt(&(*e).left)
-        var t: i64 = 0
+        let sc = fx_sum_opt(&(*e).left)
+        var st = fx_sum_pure()
         match (*e).block {
-            Some(b) => { t = fx_uses_block(&(*b)) }
+            Some(b) => { st = fx_sum_block(&(*b)) }
             None => {}
         }
-        var el: i64 = 0
+        var se = fx_sum_pure()
         match (*e).else_expr {
-            Some(x) => { el = fx_uses_expr(&(*x)) }
+            Some(x) => { se = fx_sum_expr(&(*x)) }
             None => {}
         }
-        if t > el { m = m + t } else { m = m + el }
-        return fx_sat2(n + m)
+        return fx_sum_seq(sc, fx_sum_join(st, se))
     }
     if k == ExprKind::ExprMatch {
-        var m = fx_uses_opt(&(*e).left)
-        var best: i64 = 0
-        var gsum: i64 = 0
+        let sm = fx_sum_opt(&(*e).left)
+        var acc_n = fx_iv_bot()
+        var acc_x = fx_iv_bot()
+        var guard_n = fx_iv_pack(0, 0)
+        var guard_x = fx_iv_bot()
+        var any_arm = false
         var arms = (*e).arms
         while true {
             match arms {
                 Some(an) => {
-                    // Guards run sequentially until one matches, so guard
-                    // uses accumulate across arms; only one body runs.
+                    any_arm = true
                     match (*an).head.guard {
-                        Some(g) => { gsum = fx_sat2(gsum + fx_uses_expr(&(*g))) }
+                        Some(g) => {
+                            let sg = fx_sum_expr(&(*g))
+                            guard_x = fx_iv_join(guard_x, fx_iv_seq(guard_n, fx_sum_x(sg)))
+                            guard_n = fx_iv_seq(guard_n, fx_sum_n(sg))
+                        }
                         None => {}
                     }
-                    let u = fx_uses_expr(&(*an).head.body)
-                    if u > best { best = u }
+                    let sb = fx_sum_expr(&(*an).head.body)
+                    let arm_n = fx_iv_seq(guard_n, fx_sum_n(sb))
+                    let arm_x = fx_iv_join(guard_x, fx_iv_seq(guard_n, fx_sum_x(sb)))
+                    acc_n = fx_iv_join(acc_n, arm_n)
+                    acc_x = fx_iv_join(acc_x, arm_x)
                     arms = (*an).tail
                 }
                 None => { break }
             }
         }
-        return fx_sat2(n + m + gsum + best)
+        if !any_arm { return sm }
+        return fx_sum_seq(sm, fx_sum_pack(acc_n, acc_x))
     }
-    fx_sat2(n + fx_uses_children(e))
+    fx_sum_children(e)
+}
+
+fn fx_clause_interval(cl: HandlerClause) -> i64 with Mut, Panic, Div, Alloc {
+    var sum = fx_sum_pure()
+    match cl.body_block {
+        Some(b) => { sum = fx_sum_block(&(*b)) }
+        None => {
+            match cl.body_expr {
+                Some(x) => { sum = fx_sum_expr(&(*x)) }
+                None => {}
+            }
+        }
+    }
+    let iv = fx_iv_join(fx_sum_n(sum), fx_sum_x(sum))
+    if fx_iv_is_bot(iv) { return 0 }
+    iv
 }
 
 fn fx_clause_uses(cl: HandlerClause) -> i64 with Mut, Panic, Div, Alloc {
-    match cl.body_block {
-        Some(b) => { return fx_uses_block(&(*b)) }
-        None => {}
-    }
-    match cl.body_expr {
-        Some(x) => { return fx_uses_expr(&(*x)) }
-        None => {}
-    }
-    0
+    fx_iv_hi(fx_clause_interval(cl))
 }
 
 fn fx_check_clause_body_inplace(c: *mut Checker, cl: HandlerClause) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -10826,8 +10980,19 @@ fn fx_check_clause_body_inplace(c: *mut Checker, cl: HandlerClause) -> TypeEntry
 }
 
 fn fx_check_one_clause_inplace(c: *mut Checker, cl: HandlerClause, answer_ty: TypeEntry, op_idx: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
-    if fx_clause_uses(cl) > 1 {
+    let iv = fx_clause_interval(cl)
+    let lo = fx_iv_lo(iv)
+    let hi = fx_iv_hi(iv)
+    if hi > 1 {
         checker_report_error_at_inplace(c, cl.span, 294, 0, 0, 0)
+    }
+    if op_idx >= 0 {
+        let mode = (*c).effect_ops.entries[op_idx as usize].resumes_mode
+        if mode == 1 && lo == 0 {
+            checker_report_error_at_inplace(c, cl.span, 399, 0, 0, 0)
+        } else if mode == 3 && hi > 0 {
+            checker_report_error_at_inplace(c, cl.span, 400, 0, 0, 0)
+        }
     }
     let saved_in_clause = (*(*c).fx).in_clause
     let saved_op_ret = (*(*c).fx).clause_op_ret
@@ -10909,6 +11074,7 @@ fn fx_check_clauses_inplace(c: *mut Checker, e: Expr, eff_id: i64, slot: i64, bo
     var seen: [i64; 32] = [0; 32]
     var seen_count: i64 = 0
     var has_catchall = false
+    var catchall_span = e.span
     cl = e.handler_clauses
     while true {
         match cl {
@@ -10917,6 +11083,7 @@ fn fx_check_clauses_inplace(c: *mut Checker, e: Expr, eff_id: i64, slot: i64, bo
                 if !h.is_return {
                     if h.is_catchall {
                         has_catchall = true
+                        catchall_span = h.span
                         fx_check_one_clause_inplace(c, h, answer_ty, 0 - 1)
                     } else {
                         let op_idx = fx_find_op(c, h.op_name, eff_id)
@@ -10967,6 +11134,24 @@ fn fx_check_clauses_inplace(c: *mut Checker, e: Expr, eff_id: i64, slot: i64, bo
             i = i + 1
         }
     }
+    if has_catchall {
+        var oi: i64 = 0
+        while oi < (*c).effect_ops.count {
+            let entry = (*c).effect_ops.entries[oi as usize]
+            if entry.effect_id == eff_id && entry.resumes_mode == 1 {
+                var covered = false
+                var si3: i64 = 0
+                while si3 < seen_count {
+                    if seen[si3 as usize] == oi { covered = true }
+                    si3 = si3 + 1
+                }
+                if !covered {
+                    checker_report_error_at_inplace(c, catchall_span, 399, 0, 0, 0)
+                }
+            }
+            oi = oi + 1
+        }
+    }
     answer_ty
 }
 
@@ -10990,6 +11175,33 @@ fn checker_check_handle_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
         if (*(*c).fx).depth < 8 {
             slot = (*(*c).fx).depth
             (*(*c).fx).frame_eff[slot as usize] = eff_id
+            var wi: i64 = 0
+            while wi < 4 {
+                (*(*c).fx).frame_exact_once_bits[(slot * 4 + wi) as usize] = 0
+                wi = wi + 1
+            }
+            // Pre-populate exact [1..1] clause bits for intra-procedural perform relaxation.
+            var pcl = e.handler_clauses
+            while true {
+                match pcl {
+                    Some(pnode) => {
+                        let ph = (*pnode).head
+                        if !ph.is_return && !ph.is_catchall {
+                            let pop_idx = fx_find_op(c, ph.op_name, eff_id)
+                            if pop_idx >= 0 && pop_idx < 128 {
+                                let piv = fx_clause_interval(ph)
+                                if fx_iv_lo(piv) == 1 && fx_iv_hi(piv) == 1 {
+                                    let wslot = slot * 4 + (pop_idx / 32)
+                                    let mask = 1 << (pop_idx % 32)
+                                    (*(*c).fx).frame_exact_once_bits[wslot as usize] = (*(*c).fx).frame_exact_once_bits[wslot as usize] | mask
+                                }
+                            }
+                        }
+                        pcl = (*pnode).tail
+                    }
+                    None => { break }
+                }
+            }
             (*(*c).fx).depth = (*(*c).fx).depth + 1
         } else {
             checker_report_error_at_inplace(c, e.span, 299, 0, 0, 0)
@@ -25423,6 +25635,18 @@ fn checker_check_callee_effects_named_inplace(c: *mut Checker, span: Span, calle
         checker_report_error_at_inplace(c, span, 67, 1, 0, 0)
         return
     }
+    if fx_has_live_strict_linear(c) {
+        var ei: i64 = 0
+        while ei < callee_effect_count && ei < 8 {
+            let ceff = callee_effects[ei as usize]
+            if ceff >= 100 && !fx_effect_is_guaranteed_once(c, ceff) {
+                checker_report_error_at_inplace(c, span, 402, 0, 0, 0)
+                ei = callee_effect_count
+            } else {
+                ei = ei + 1
+            }
+        }
+    }
     if effects_subset(callee_effects, callee_effect_count, (*c).current_effects, (*c).current_effect_count) {
         return
     }
@@ -32192,6 +32416,10 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 396 { print("declared alternativity law is refuted by polarized trilinear associators on the structure-constant table") }
     else if code == 397 { print("declared flexibility or certified_selective reassociation lacks certified flexible structure constants") }
     else if code == 398 { print("unconditional floating-point zero-divisor collapse to 0.0 is unsound under IEEE-754 NaN and Inf propagation") }
+    else if code == 399 { print("handler clause for '@resumes(once)' operation may abandon continuation without resuming") }
+    else if code == 400 { print("handler clause for '@resumes(never)' operation cannot invoke 'resume'") }
+    else if code == 401 { print("cannot suspend live linear resource across non-once effect operation") }
+    else if code == 402 { print("cannot call function with non-once algebraic effect while holding a live linear resource") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -32287,6 +32515,18 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 398 {
         print("   |\n   = help: replace `zd_collapse: float_zero` over `f32`/`f64` with `zd_collapse: finite_guarded` (or an exact integer carrier)\n")
+    }
+    else if code == 399 {
+        print("   |\n   = help: ensure every reachable path (including `if`/`match`/early `return` arms) invokes `resume(...)` exactly once, or mark the op `@resumes(at_most_once)`\n")
+    }
+    else if code == 400 {
+        print("   |\n   = help: remove `resume(...)` from `@resumes(never)` handler clauses or change the declaration to `@resumes(at_most_once)` / `@resumes(once)`\n")
+    }
+    else if code == 401 {
+        print("   |\n   = help: consume the linear binding before `perform` (including in op arguments), switch to `affine struct`, or require `@resumes(once)` on the operation\n")
+    }
+    else if code == 402 {
+        print("   |\n   = help: consume the linear binding before calling this effectful function, use `affine struct`, or mark every op of the effect `@resumes(once)`\n")
     }
 }
 
@@ -32384,11 +32624,23 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 398 {
         print("   = note: collapsing zero-divisor pairs `u*v` to `0.0` unconditionally erases `NaN` and `Inf - Inf` hazards (`+inf * 1 - inf = NaN`, `NaN * 1 = NaN`) when scalars overflow or are non-finite\n")
     }
+    else if code == 399 {
+        print("   = note: two-channel `(norm, exit)` multiplicity inference found lower bound `lo = 0` on at least one branch or early `return` path, risking linear resource leak on abandon\n")
+    }
+    else if code == 400 {
+        print("   = note: `@resumes(never)` guarantees `[0..0]` abort-only handling so live `linear` callers never rely on resumption\n")
+    }
+    else if code == 401 {
+        print("   = note: suspended frames hold unconsumed `linear` bindings across `perform`; only guaranteed `[1..1]` (`@resumes(once)`) operations conserve exact-once consumption\n")
+    }
+    else if code == 402 {
+        print("   = note: calling a helper with user effect `Eff` may suspend on an operation of `Eff`; every op of `Eff` must be guaranteed `[1..1]` while strict `linear` resources remain live in the caller\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -32671,7 +32923,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -33078,7 +33330,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 398) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")
@@ -34111,6 +34363,7 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "__sounio_fx_perform") { return true }  // id 77 (SIO-417)
     if name_eq_lit(n, "__sounio_fx_resume") { return true }   // id 78 (SIO-417)
     if name_eq_lit(n, "__sounio_fx_body_done") { return true } // id 79 (SIO-417)
+    if name_eq_lit(n, "__sounio_fx_top_frame") { return true } // id 86 (ADR-046)
     if name_eq_lit(n, "wrapping_add") { return true }      // id 80 (SIO-207)
     if name_eq_lit(n, "wrapping_sub") { return true }      // id 81 (SIO-207)
     if name_eq_lit(n, "wrapping_mul") { return true }      // id 82 (SIO-207)
@@ -38228,6 +38481,7 @@ impl Checker {
                     effect_id: effect_id,
                     param_count: 0,
                     ret_ty: ret_ty,
+                    resumes_mode: 0,
                 }
                 let add_result = c.effect_ops.add(op_info)
                 c.effect_ops = add_result.0

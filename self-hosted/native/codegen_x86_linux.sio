@@ -1198,6 +1198,10 @@ fn name_is___sounio_fx_body_done(n: Name) -> bool with Mut, Panic, Div {
     name_eq(n, make_name("__sounio_fx_body_done"))
 }
 
+fn name_is___sounio_fx_top_frame(n: Name) -> bool with Mut, Panic, Div {
+    name_eq(n, make_name("__sounio_fx_top_frame"))
+}
+
 fn name_is___sounio_seq_set(n: Name) -> bool with Mut, Panic, Div {
     if n.len != 16 { return false }
     name_eq_lit(n, "__sounio_seq_set")
@@ -1641,6 +1645,7 @@ fn native_v2_builtin_id_for_name_ref(name: &Name) -> i64 with Mut, Panic, Div {
     if name_is_panic(*name) { return 58 }
     if name_is_wrapping_add(*name) { return 80 }
     if name_is_int_overflow(*name) { return 85 }
+    if name_is___sounio_fx_top_frame(*name) { return 86 }
     if name_is_wrapping_sub(*name) { return 81 }
     if name_is_wrapping_mul(*name) { return 82 }
     // 83 is print_u64 (SIO-399); keep builtin ids unique -- a duplicate id
@@ -1849,6 +1854,7 @@ fn native_v2_builtin_id_for_func_ref(func: &IrFunction) -> i64 with Mut, Panic, 
     if name_is___sounio_fx_perform((*func).name) { return 77 }
     if name_is___sounio_fx_resume((*func).name) { return 78 }
     if name_is___sounio_fx_body_done((*func).name) { return 79 }
+    if name_is___sounio_fx_top_frame((*func).name) { return 86 }
     if name_is_wrapping_add((*func).name) { return 80 }
     if name_is_int_overflow((*func).name) { return 85 }
     if name_is_wrapping_sub((*func).name) { return 81 }
@@ -5210,6 +5216,11 @@ fn emit_fx_switch_inline(nc: &! NativeCompiler, rdi_off: i64, rsi_off: i64) with
 // regs saved at fx_install entry, rax=1, jump to the host continuation.
 // rbx = frame on entry; clobbers rax/rcx/rdi/rsi.
 fn emit_fx_return_to_host(nc: &! NativeCompiler) with Mut, Panic, Div {
+    // Restore active fx frame to [frame+96] (prev) before unmapping.
+    nc_emit_load_rax_mem_rbx_disp32(nc, 96)
+    nc_emit_byte(nc, 0x53)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x7b); nc_emit_byte(nc, 0x00)  // mov rdi, [rbx+0]
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x73); nc_emit_byte(nc, 0x08)  // mov rsi, [rbx+8]
     nc_emit_mov_rax_imm(nc, 11)
@@ -5314,6 +5325,16 @@ fn emit_builtin_fx_install_into(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x56)                            // push r14
     nc_emit_byte(nc, 0x41); nc_emit_byte(nc, 0x57)                            // push r15
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xfb)    // mov rbx, rdi
+    // Push frame onto runtime_context.fx_top_frame chain ([frame+96] = old_top, [frame+488] = frame).
+    nc_emit_byte(nc, 0x53)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
+    nc_emit_store_rax_mem_rbx_disp32(nc, 96)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xd8)    // mov rax, rbx
+    nc_emit_store_rax_mem_rbx_disp32(nc, 488)
+    nc_emit_byte(nc, 0x53)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x8b); nc_emit_byte(nc, 0x43); nc_emit_byte(nc, 0x30)  // mov rax, [rbx+48] (install_ip slot doubles as save)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0x83)
     nc_emit_byte(nc, 0xd8); nc_emit_byte(nc, 0x01); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00)  // mov [rbx+472], rax (scratch, word 59)
@@ -5451,6 +5472,15 @@ fn emit_builtin_fx_perform_into(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_byte(nc, 0x01); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00)  // state = parked
     nc_emit_byte(nc, 0x53)                                                    // push rbx
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xfb)    // mov rbx, rdi
+    // Save active sub-top in [target+488] and temporarily expose [target+96] (prev) while clause runs.
+    nc_emit_byte(nc, 0x53)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
+    nc_emit_store_rax_mem_rbx_disp32(nc, 488)
+    nc_emit_load_rax_mem_rbx_disp32(nc, 96)
+    nc_emit_byte(nc, 0x53)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
     nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xd2)                            // xor edx, edx
     emit_fx_switch_inline(nc, 16, 24)
     nc_emit_load_rax_mem_rbx_disp32(nc, 72)                                   // rax = resume_val
@@ -5468,6 +5498,11 @@ fn emit_builtin_fx_resume_into(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00)  // state = running
     nc_emit_byte(nc, 0x53)                                                    // push rbx
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xfb)    // mov rbx, rdi
+    // Restore active body sub-top [target+488] into runtime_context.fx_top_frame before resuming.
+    nc_emit_load_rax_mem_rbx_disp32(nc, 488)
+    nc_emit_byte(nc, 0x53)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
     nc_emit_load_rax_mem_rbx_disp32(nc, 72)
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xc2)    // mov rdx, rax
     emit_fx_switch_inline(nc, 24, 16)
@@ -5512,9 +5547,24 @@ fn emit_builtin_fx_body_done_into(nc: &! NativeCompiler) with Mut, Panic, Div {
     nc_emit_byte(nc, 0x02); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00); nc_emit_byte(nc, 0x00)  // state = done
     nc_emit_byte(nc, 0x53)                                                    // push rbx
     nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x89); nc_emit_byte(nc, 0xfb)    // mov rbx, rdi
+    // Restore active fx frame to [frame+96] (prev) on body completion.
+    nc_emit_load_rax_mem_rbx_disp32(nc, 96)
+    nc_emit_byte(nc, 0x53)
+    emit_store_rax_runtime_context_field_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
     nc_emit_byte(nc, 0x31); nc_emit_byte(nc, 0xd2)                            // xor edx, edx
     emit_fx_switch_inline(nc, 16, 24)
     nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x0b)                            // ud2 (unreachable)
+}
+
+fn emit_builtin_fx_top_frame_into(nc: &! NativeCompiler) with Mut, Panic, Div {
+    nc_emit_byte(nc, 0x53)
+    emit_load_runtime_context_field_rax_into(nc, runtime_context_field_fx_top_frame())
+    nc_emit_byte(nc, 0x5b)
+    nc_emit_byte(nc, 0x48); nc_emit_byte(nc, 0x85); nc_emit_byte(nc, 0xc0)    // test rax, rax
+    nc_emit_byte(nc, 0x75); nc_emit_byte(nc, 2)                               // jnz +2
+    nc_emit_byte(nc, 0x0f); nc_emit_byte(nc, 0x0b)                            // ud2
+    nc_emit_ret(nc)
 }
 
 fn emit_builtin_heap_alloc_into(nc: &! NativeCompiler) with Mut, Panic, Div {
@@ -11912,6 +11962,7 @@ pub fn native_v2_builtin_id_for_name(name: Name) -> i64 with Mut, Panic, Div {
         if name_is___sounio_fx_perform(name) { return 77 }
         if name_is___sounio_fx_resume(name) { return 78 }
         if name_is___sounio_fx_body_done(name) { return 79 }
+        if name_is___sounio_fx_top_frame(name) { return 86 }
         if name_is_ffi_free(name) { return 44 }
         if name_is_ffi_system(name) { return 45 }
         if name_is_ffi_sqrt(name) { return 46 }
@@ -11970,6 +12021,7 @@ fn native_v2_emit_builtin_by_id_into(nc: &! NativeCompiler, builtin_id: i64) wit
     if builtin_id == 77 { emit_builtin_fx_perform_into(nc); return }
     if builtin_id == 78 { emit_builtin_fx_resume_into(nc); return }
     if builtin_id == 79 { emit_builtin_fx_body_done_into(nc); return }
+    if builtin_id == 86 { emit_builtin_fx_top_frame_into(nc); return }
     if builtin_id == 44 { emit_builtin_heap_free_into(nc); return }
     if builtin_id == 45 { emit_builtin_ffi_system_into(nc); return }
     if builtin_id == 46 { native_v2_persist_builtin_emit_into(nc, emit_builtin_ffi_sqrt((*nc))); return }

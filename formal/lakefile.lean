@@ -32,6 +32,7 @@ lean_lib Sounio where
              `SCReversibleAffineDoob,
              `SCSpatialReproducibleFpga,
              `SCStructureConstantCert,
+             `SCLinearEffectMultiplicity,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

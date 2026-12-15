@@ -144,6 +144,7 @@ The next free number is **046** (035 is held by an unpublished draft).
 - [ADR-043](./adr-043-reversible-affine-contractors-and-endogenous-clocks.md)
 - [ADR-044](./adr-044-verified-spatial-reproducible-fpga-reductions.md)
 - [ADR-045](./adr-045-certified-structure-constant-algebras-and-fano-decidability.md)
+- [ADR-046](./adr-046-linear-resources-and-continuation-multiplicity.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

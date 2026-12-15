@@ -24,6 +24,7 @@ import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
 import NonAssocHessian
 import SCStructureConstantCert
+import SCLinearEffectMultiplicity
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -287,3 +288,24 @@ run_cmd do
 #print axioms Sounio.SCStructureConstantCert.sedenion_subsupport_cert_discriminates
 #print axioms Sounio.SCStructureConstantCert.exact_int_zd_pair_annihilates
 #print axioms Sounio.SCStructureConstantCert.ieee754_zd_collapse_sound_iff_finite_product
+
+-- ADR-046: Continuation Multiplicity Intervals x Substructural Linear/Affine Resources.
+#print axioms Sounio.SCLinearEffectMultiplicity.never_contains_iff
+#print axioms Sounio.SCLinearEffectMultiplicity.once_contains_iff
+#print axioms Sounio.SCLinearEffectMultiplicity.atMostOnce_contains_iff
+#print axioms Sounio.SCLinearEffectMultiplicity.iseq_sound
+#print axioms Sounio.SCLinearEffectMultiplicity.ijoin_sound_left
+#print axioms Sounio.SCLinearEffectMultiplicity.ijoin_sound_right
+#print axioms Sounio.SCLinearEffectMultiplicity.oiseq_sound
+#print axioms Sounio.SCLinearEffectMultiplicity.oijoin_sound_left
+#print axioms Sounio.SCLinearEffectMultiplicity.oijoin_sound_right
+#print axioms Sounio.SCLinearEffectMultiplicity.analyzeClause_sound
+#print axioms Sounio.SCLinearEffectMultiplicity.clauseInterval_sound
+#print axioms Sounio.SCLinearEffectMultiplicity.early_return_abandon_witness
+#print axioms Sounio.SCLinearEffectMultiplicity.early_return_balanced_resume_witness
+#print axioms Sounio.SCLinearEffectMultiplicity.linear_conservation_exact_once
+#print axioms Sounio.SCLinearEffectMultiplicity.affine_conservation_single_shot
+#print axioms Sounio.SCLinearEffectMultiplicity.ctx_affine_conservation_single_shot
+#print axioms Sounio.SCLinearEffectMultiplicity.compensated_abort_linear_conservation
+#print axioms Sounio.SCLinearEffectMultiplicity.linear_leak_and_duplication_refutations
+#print axioms Sounio.SCLinearEffectMultiplicity.n_step_interprocedural_once_conservation

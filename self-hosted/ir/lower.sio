@@ -18996,7 +18996,7 @@ fn fx_hash_name(n: Name) -> i64 with Mut, Panic, Div {
 }
 
 fn fx_op_key(eff: Name, op: Name) -> i64 with Mut, Panic, Div {
-    fx_hash_name(eff) * 1000003 + fx_hash_name(op)
+    wrapping_add(wrapping_mul(fx_hash_name(eff), 1000003), fx_hash_name(op))
 }
 
 // #3547: a literal initializer's zero variance is not an independent source.
@@ -54869,6 +54869,16 @@ impl Lowerer {
         lo.emit_unit()
     }
 
+    fn fx_call0(self, nm: Name) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
+        var lo = self
+        let fid = lowerer_find_or_add_fn_id_mut(&! lo, nm)
+        let dp = lo.fresh_reg()
+        lo = dp.0
+        let dst = dp.1
+        lo = lo.emit(ir_call(dst, fid, nm, None, 0))
+        (lo, dst)
+    }
+
     fn fx_call2(self, nm: Name, a1: i64, a2: i64) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
         let fid = lowerer_find_or_add_fn_id_mut(&! lo, nm)
@@ -55152,16 +55162,6 @@ impl Lowerer {
 
     fn lower_perform_expr_ref(self, e: &Expr) -> (Lowerer, i64) with Mut, Panic, Div, Alloc, IO {
         var lo = self
-        var frame_reg: i64 = -1
-        var skip_imm: i64 = 0
-        if lo.fx_clause_frame_reg >= 0 {
-            frame_reg = lo.fx_clause_frame_reg
-            skip_imm = 1
-        } else if lo.fx_frame_reg >= 0 && lo.fx_frame_fn == lo.current_fn {
-            frame_reg = lo.fx_frame_reg
-        } else {
-            return lo.fx_refuse(4)
-        }
         var argc: i64 = 0
         var arg_regs: [i64; 5] = [0; 5]
         var args = &e.args
@@ -55179,6 +55179,19 @@ impl Lowerer {
                 }
                 None => { break }
             }
+        }
+        var frame_reg: i64 = -1
+        var skip_imm: i64 = 0
+        if lo.fx_clause_frame_reg >= 0 {
+            frame_reg = lo.fx_clause_frame_reg
+            skip_imm = 1
+        } else if lo.fx_frame_reg >= 0 && lo.fx_frame_fn == lo.current_fn {
+            frame_reg = lo.fx_frame_reg
+        } else {
+            // Interprocedural perform (ADR-046): query runtime_context.fx_top_frame.
+            let tfp = lo.fx_call0(make_name("__sounio_fx_top_frame"))
+            lo = tfp.0
+            frame_reg = tfp.1
         }
         // Store only after every argument is evaluated: a nested perform
         // in a later argument would otherwise overwrite earlier slots.
