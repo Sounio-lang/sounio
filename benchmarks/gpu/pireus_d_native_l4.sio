@@ -1,7 +1,7 @@
 // Linux x86-64. Read the independent Q20 oracle from stdin.
 // CUDA event timing, with a synchronized host clock as a second measurement.
-use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_d2h,
-    ce_arg, ce_launch_raw, ce_event_create, ce_event_record, ce_event_elapsed_ms}
+use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_timed_d2h,
+    ce_arg, CudaTimedLaunch, ce_prepare_timed, ce_timed_launch_ms}
 use hetero::probe_cuda::{pb_cstr}
 
 fn d_params(dst: i64, src: i64, steps: i64, n: i64) -> *mut u8 with Alloc, Mut {
@@ -14,19 +14,13 @@ fn d_params(dst: i64, src: i64, steps: i64, n: i64) -> *mut u8 with Alloc, Mut {
     p
 }
 
-fn d_time(g: &CudaExec, kernel: i64, grid: i64, params: *mut u8, a: i64, b: i64) -> i64 with Mut, Alloc, Panic, Div {
-    if ce_event_record(g, a) != 0 { return 0 }
-    if ce_launch_raw(g, kernel, grid, 32, params) != 0 { return 0 }
-    if ce_event_record(g, b) != 0 { return 0 }
-    (ce_event_elapsed_ms(g, a, b) * 1000000.0) as i64
-}
 fn d_clock(ts: i64) -> i64 with IO, Mut {
     if syscall6(228, 1, ts, 0, 0, 0, 0) != 0 { return 0 - 1 }
     read_i64(ts, 0) * 1000000000 + read_i64(ts, 1)
 }
 
-fn d_compare(g: &CudaExec, dev: i64, host: i64, expected: i64, n: i64, checkpoint: i64, stress: bool) -> bool with Alloc, Mut, Panic, Div {
-    if ce_d2h(g, host as *mut u8, dev, n * 48) != 0 { return false }
+fn d_compare(t: &CudaTimedLaunch, dev: i64, host: i64, expected: i64, n: i64, checkpoint: i64, stress: bool) -> bool with Alloc, Mut, Panic, Div {
+    if ce_timed_d2h(t, host as *mut u8, dev, n * 48) != 0 { return false }
     var origin: [i64; 6] = [0; 6]
     origin[0] = if stress { 262149 } else { 0 - 9 }
     origin[1] = 2
@@ -49,7 +43,7 @@ fn d_compare(g: &CudaExec, dev: i64, host: i64, expected: i64, n: i64, checkpoin
     true
 }
 
-fn d_panel(g: &CudaExec, stress: bool, expected: i64, fwd: i64, rev: i64, host: i64, ts: i64) -> bool with IO, Mut, Div, Panic, Alloc {
+fn d_panel(g: &CudaExec, t: &CudaTimedLaunch, stress: bool, expected: i64, fwd: i64, rev: i64, host: i64, ts: i64) -> bool with IO, Mut, Div, Panic, Alloc {
     let fixed = read_file(if stress { "pure-stress.ptx" } else { "pure-normal.ptx" })
     let mixed = read_file(if stress { "native-stress.ptx" } else { "native-normal.ptx" })
     if str_len(fixed) < 1000 || str_len(mixed) < 1000 { return false }
@@ -60,9 +54,7 @@ fn d_panel(g: &CudaExec, stress: bool, expected: i64, fwd: i64, rev: i64, host: 
     let f1 = ce_function(g, m1, "lift_fwd")
     let r0 = ce_function(g, m0, "lift_rev")
     let r1 = ce_function(g, m1, "lift_rev")
-    let a = ce_event_create(g)
-    let b = ce_event_create(g)
-    if a == 0 || b == 0 || f0 == 0 || f1 == 0 || r0 == 0 || r1 == 0 { return false }
+    if f0 == 0 || f1 == 0 || r0 == 0 || r1 == 0 { return false }
     var horizons: [i64; 7] = [1, 250, 4000, 1000000, 10000000, 4000, 250]
     var h: i64 = 0
     while h < 7 {
@@ -81,15 +73,15 @@ fn d_panel(g: &CudaExec, stress: bool, expected: i64, fwd: i64, rev: i64, host: 
                 let ff = if mode == 0 { f0 } else { f1 }
                 let rr_fn = if mode == 0 { r0 } else { r1 }
                 let start = d_clock(ts)
-                let rf = d_time(g, ff, grid, pf, a, b)
+                let rf = (ce_timed_launch_ms(t, ff, grid, 32, pf) * 1000000.0) as i64
                 let middle = d_clock(ts)
                 if rf <= 0 { println("FWD_FAIL"); return false }
                 let back = d_clock(ts)
-                let rr = d_time(g, rr_fn, grid, pr, a, b)
+                let rr = (ce_timed_launch_ms(t, rr_fn, grid, 32, pr) * 1000000.0) as i64
                 let stop = d_clock(ts)
                 if rr <= 0 || start < 0 || middle <= start || back < 0 || stop <= back { return false }
-                if !d_compare(g, fwd, host, expected, n, idx, stress) { println("CPU_DIFF"); return false }
-                if !d_compare(g, rev, host, expected, n, 0 - 1, stress) { println("REV_DIFF"); return false }
+                if !d_compare(t, fwd, host, expected, n, idx, stress) { println("CPU_DIFF"); return false }
+                if !d_compare(t, rev, host, expected, n, 0 - 1, stress) { println("REV_DIFF"); return false }
                 if rep >= 2 {
                     print("NS "); print_int(n); print(" "); print_int(mode)
                     print(" "); print_int(rf); print(" "); print_int(rr)
@@ -121,10 +113,12 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     let fwd = ce_alloc(&gpu, 192000)
     let rev = ce_alloc(&gpu, 192000)
     if fwd == 0 || rev == 0 { return 4 }
+    let timer = ce_prepare_timed(&gpu)
+    if !timer.ok { println("TIMER_FAIL"); return 7 }
     println("NORMAL")
-    if !d_panel(&gpu, false, expected, fwd, rev, host, ts) { return 5 }
+    if !d_panel(&gpu, &timer, false, expected, fwd, rev, host, ts) { return 5 }
     println("STRESS")
-    if !d_panel(&gpu, true, expected + 61440, fwd, rev, host, ts) { return 6 }
+    if !d_panel(&gpu, &timer, true, expected + 61440, fwd, rev, host, ts) { return 6 }
     println("NATIVE_D_PASS")
     0
 }

@@ -192,3 +192,19 @@ order. Host intervals include event instrumentation. Both exclude output
 download and validation. The summary uses 21 measurements per method
 after two warmups, alternating the launch order. Round-trip throughput
 uses two million updates divided by the median of paired durations.
+
+The host prepares one `CudaTimedLaunch` after opening the context and
+uses it for both panels. It resolves the launch, event record, synchronize,
+elapsed-time and download functions once. It reuses two events and a
+single elapsed-time buffer, with no Sounio allocations in the prepared
+launch or download operations. Argument cells are prepared once per
+horizon outside the repetition loop. Keep the context current and use
+one timer per submitting thread. The benchmark owns these resources
+for its process lifetime.
+
+For an A/B comparison, build the prior host from `307f5d4a2` with its
+matching stdlib and the same Madaros. Use the same four PTX files and
+oracle for both hosts. Run the two executables in ABBA order under one
+GPU allocation. The event interval includes any idle time between the
+first event and kernel submission. A change in this interval alone
+does not establish a change in kernel execution speed.

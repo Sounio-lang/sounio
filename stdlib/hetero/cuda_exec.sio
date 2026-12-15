@@ -354,3 +354,63 @@ pub fn ce_event_elapsed_ms(exec: &CudaExec, start: i64, stop: i64) -> f64 with A
     // Elapsed is an f32 in the low 4 bytes; decode via tensor2 conversion.
     f32_bits_to_f64(read_i64(buf as *mut i64, 0) & 4294967295)
 }
+
+// Prepared synchronous 1D launches on the default stream. One instance
+// per submitting thread and current context. The driver must stay open.
+// Events and the elapsed-time cell are reused after stop synchronizes.
+pub struct CudaTimedLaunch {
+    launch: *mut u8,
+    record: *mut u8,
+    sync_stop: *mut u8,
+    elapsed: *mut u8,
+    download: *mut u8,
+    cell: *mut u8,
+    start: i64,
+    stop: i64,
+    pub ok: bool,
+}
+
+pub fn ce_prepare_timed(exec: &CudaExec) -> CudaTimedLaunch with Alloc, Mut, Panic {
+    let nil = 0 as *mut u8
+    var t = CudaTimedLaunch {
+        launch: nil, record: nil, sync_stop: nil, elapsed: nil, download: nil,
+        cell: nil, start: 0, stop: 0, ok: false,
+    }
+    if !exec.ok { return t }
+    t.launch = ce_sym(exec, "cuLaunchKernel")
+    t.record = ce_sym(exec, "cuEventRecord")
+    t.sync_stop = ce_sym(exec, "cuEventSynchronize")
+    t.elapsed = ce_sym(exec, "cuEventElapsedTime")
+    t.download = ce_sym(exec, "cuMemcpyDtoH_v2")
+    if (t.launch as i64) == 0 || (t.record as i64) == 0 || (t.sync_stop as i64) == 0
+        || (t.elapsed as i64) == 0 || (t.download as i64) == 0 { return t }
+    t.cell = heap_alloc(8)
+    if (t.cell as i64) == 0 { return t }
+    write_i64(t.cell as *mut i64, 0, 0)
+    t.start = ce_event_create(exec)
+    t.stop = ce_event_create(exec)
+    t.ok = t.start != 0 && t.stop != 0
+    t
+}
+
+// Zero signals failure or an interval below timer resolution.
+pub fn ce_timed_launch_ms(t: &CudaTimedLaunch, kernel: i64, grid: i64, block: i64,
+    params: *mut u8) -> f64 with Mut, Panic {
+    if !t.ok { return 0.0 }
+    let record = t.record as fn(i64, i64) -> i32
+    let launch = t.launch as fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+    let sync_stop = t.sync_stop as fn(i64) -> i32
+    let elapsed = t.elapsed as fn(*mut u8, i64, i64) -> i32
+    if record(t.start, 0) != 0 { return 0.0 }
+    if launch(kernel, grid, 1, 1, block, 1, 1, 0, 0, params as i64, 0) != 0 { return 0.0 }
+    if record(t.stop, 0) != 0 { return 0.0 }
+    if sync_stop(t.stop) != 0 { return 0.0 }
+    if elapsed(t.cell, t.start, t.stop) != 0 { return 0.0 }
+    f32_bits_to_f64(read_i64(t.cell as *mut i64, 0) & 4294967295)
+}
+
+pub fn ce_timed_d2h(t: &CudaTimedLaunch, dst: *mut u8, src: i64, bytes: i64) -> i32 with Mut, Panic {
+    if !t.ok { return -1 }
+    let copy = t.download as fn(i64, i64, i64) -> i32
+    copy(dst as i64, src, bytes)
+}
