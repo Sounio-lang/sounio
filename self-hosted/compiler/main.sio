@@ -9548,6 +9548,63 @@ fn compiler_main_test_eg_sc_corrupted_table_blocks() -> bool with Mut, Div, Pani
     return compiler_eg_sc_corrupted_table_inner(&! ctx) == 0
 }
 
+// T143l: ADR-047 moufang_certified on Octonions O8: blocks general associativity on non-Fano
+// (e1, e2, e4), permits Moufang middle (e1*e2)*(e4*e1) -> e1*((e2*e4)*e1), and permits
+// Degen norm factoring norm_sq(e1*e2) -> norm_sq(e1)*norm_sq(e2).
+fn compiler_eg_sc_moufang_ctx(ctx: &! EgSmallContext, bits: i64) with Mut, Div, Panic {
+    ctx.algebra_kind = 3
+    ctx.reassoc_strategy = 4
+    ctx.cd_bits = bits
+    ctx.allow_inexact_reassoc = true
+    eg_sc_load_cayley_dickson(bits)
+}
+
+fn compiler_eg_sc_octonion_moufang_and_norm_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    compiler_eg_sc_moufang_ctx(ctx, 3)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e4 = eg_small_add_basis_var(ctx, 3, 4)
+    let e1_e2 = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let lhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1_e2, e4)
+    let e2_e4 = eg_small_add_binop(ctx, EG_OP_FMUL, e2, e4)
+    let rhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2_e4)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e4, e1)
+    let mf_root = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let mf_inner = eg_small_add_binop(ctx, EG_OP_FMUL, e2_e4, e1)
+    let mf_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, e1, mf_inner)
+    let norm_lhs = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    let n_e1 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e1)
+    let n_e2 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e2)
+    let norm_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, n_e1, n_e2)
+    let merges = eg_small_saturate_float(ctx)
+    merges > 0
+        && eg_small_find(ctx, lhs_gen) != eg_small_find(ctx, rhs_gen)
+        && eg_small_find(ctx, mf_root) == eg_small_find(ctx, mf_rhs)
+        && eg_small_find(ctx, norm_lhs) == eg_small_find(ctx, norm_rhs)
+}
+fn compiler_main_test_eg_sc_octonion_moufang_and_norm_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_octonion_moufang_and_norm_inner(&! ctx)
+}
+
+// T143m: ADR-047 moufang_certified on Sedenions S16 blocks Moufang middle & Degen norm factoring.
+fn compiler_eg_sc_sedenion_moufang_and_norm_inner(ctx: &! EgSmallContext) -> i64 with Mut, Div, Panic {
+    compiler_eg_sc_moufang_ctx(ctx, 4)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e10 = eg_small_add_basis_var(ctx, 3, 10)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e10, e1)
+    let _mf = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let _nm = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    eg_small_saturate_float(ctx)
+}
+fn compiler_main_test_eg_sc_sedenion_moufang_and_norm_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_sedenion_moufang_and_norm_inner(&! ctx) == 0
+}
+
 fn compiler_main_test_eg_small_satf_chaotic_blocks() -> bool with Mut, Div, Panic {
     var ctx = eg_small_init()
     ctx.allow_inexact_reassoc = true
@@ -9580,6 +9637,26 @@ fn compiler_main_test_ocp_cse_and_dce() -> bool with Mut, Div, Panic {
     let result = ocp_cse(func)
     // After CSE: instrs[1] is IrCopy(3, 2); r2 is now used by copy
     (IR_A_OP[(ir_region_slot_r(result.region, (1))) as usize] as IrOpcode) == IrOpcode::IrCopy
+}
+
+// T145b: ADR-047 anti-collapse TMR barrier preserves duplicate datapath replicas in ocp_cse and ocp_gvn.
+fn compiler_main_test_ocp_cse_tmr_barrier_preserves_replicas() -> bool with Mut, Div, Panic {
+    var instrs = cp_empty_instrs()
+    instrs[0] = ir_binop(2, 0, BinaryOp::OpAdd, 1)
+    instrs[1] = ir_binop(3, 0, BinaryOp::OpAdd, 1)
+    instrs[2] = ir_binop(4, 2, BinaryOp::OpBitAnd, 3)
+    instrs[3] = ir_return(4)
+    var func = cp_make_test_func(instrs, 4)
+    func.name = make_name("adr047_tmr_barrier_fn")
+    let collapsed = ocp_cse(func)
+    let pre_cse_collapsed = (IR_A_OP[(ir_region_slot_r(collapsed.region, (1))) as usize] as IrOpcode) == IrOpcode::IrCopy
+    ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 1)
+    let kept_cse = ocp_cse(func)
+    let kept_gvn = ocp_gvn(func)
+    let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    let gvn_preserved = (IR_A_OP[(ir_region_slot_r(kept_gvn.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    ast_rev_reset()
+    pre_cse_collapsed && cse_preserved && gvn_preserved
 }
 
 // ============================================================================
@@ -24050,6 +24127,20 @@ fn compiler_main_self_tests_part_01(passed_in: i64) -> i64 with IO, Mut, Panic, 
         compiler_main_selftest_fail("  FAIL: T143k certified_selective corrupted table blocks")
     }
 
+    if compiler_main_test_eg_sc_octonion_moufang_and_norm_allows() {
+        println("  T143l OK: moufang_certified O8 allows Moufang middle & Degen norm, blocks non-Fano")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143l moufang_certified O8 allows Moufang middle & Degen norm")
+    }
+
+    if compiler_main_test_eg_sc_sedenion_moufang_and_norm_blocks() {
+        println("  T143m OK: moufang_certified S16 blocks Moufang middle & Degen norm factoring")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143m moufang_certified S16 blocks Moufang middle & Degen norm")
+    }
+
     if compiler_main_test_char_from_i64_valid() {
         println("  T01 OK: char_from_i64 valid digits")
         passed = passed + 1
@@ -25087,6 +25178,13 @@ fn compiler_main_self_tests_part_02(passed_in: i64) -> i64 with IO, Mut, Panic, 
         passed = passed + 1
     } else {
         compiler_main_selftest_fail("  FAIL: T145 ocp_cse_and_dce")
+    }
+
+    if compiler_main_test_ocp_cse_tmr_barrier_preserves_replicas() {
+        println("  T145b OK: ocp_cse + ocp_gvn TMR barrier preserves replica IrBinOps")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T145b ocp_cse_tmr_barrier_preserves_replicas")
     }
 
     if compiler_main_test_cmp_eq_const_true() {

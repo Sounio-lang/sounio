@@ -55,27 +55,28 @@ lake build
 
 ### What "proved" means here
 
-Measured over the 499 tracked `.lean` files under `formal/` (excluding
+Measured over the tracked `.lean` files under `formal/` (excluding
 `formal/lake/packages/`), with comments and string literals stripped before
 matching:
 
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 58, in 9 files |
-| `native_decide` uses | 749, in 111 files |
+| `axiom` declarations | 11, in 3 files |
+| `native_decide` uses | 759, in 114 files |
 
 On 2026-12-04 the tree briefly held 2 `sorry` (open goals for binary32 `div` / `sqrt` in
 `lean4/det/Det/Binary32DivSqrtOpen.lean`); the same day they were proved in
 `lean4/det/Det/Binary32DivSqrtNearest.lean` and the open file was removed, so the count is
 back to 0 (`scripts/dev/gen_axiom_inventory.sh` reports the live numbers).
 
-The 58 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (13),
-`HessianAD.lean` (6), `lean4/SounioIEEE754Spec.lean` (6),
-`SecondOrderGUM.lean` (4), `lean4/SounioFloatInstance.lean` (4),
-`TypeCheckerSoundness.lean` (3),
-`lean4/SounioErdos90UnitSpectrum.lean` (1) and
-`lean4/SounioImpossibilityChain.lean` (1). A theorem that depends on one of
+In ADR-047 (`2026-12-15`), all 33 unguarded `Float` axioms in `Epistemic.lean` (20),
+`HessianAD.lean` (6), `SecondOrderGUM.lean` (4), and `TypeCheckerSoundness.lean` (3)
+and all 14 Cayley–Dickson/octonion axioms in `OctonionAlgebra.lean` (13) and
+`lean4/SounioImpossibilityChain.lean` (1) were replaced by constructive proofs without
+custom axioms. The remaining 11 axioms are in `lean4/SounioIEEE754Spec.lean` (6),
+`lean4/SounioFloatInstance.lean` (4), and
+`lean4/SounioErdos90UnitSpectrum.lean` (1). A theorem that depends on one of
 them is proved relative to that axiom; `#print axioms <name>` shows which.
 `native_decide` trusts the compiled evaluator (it adds `Lean.ofReduceBool` to
 the trusted base) rather than the kernel alone.

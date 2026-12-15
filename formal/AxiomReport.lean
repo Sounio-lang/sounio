@@ -25,6 +25,13 @@ import SCSpatialReproducibleFpga
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
+import SCTriadIntegrity
+import Epistemic
+import SecondOrderGUM
+import TypeCheckerSoundness
+import OctonionAlgebra
+import FreeConvolveRTransform
+import GradientTopologyBridge
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -309,3 +316,37 @@ run_cmd do
 #print axioms Sounio.SCLinearEffectMultiplicity.compensated_abort_linear_conservation
 #print axioms Sounio.SCLinearEffectMultiplicity.linear_leak_and_duplication_refutations
 #print axioms Sounio.SCLinearEffectMultiplicity.n_step_interprocedural_once_conservation
+
+-- ADR-047: Axiom-demolition verification (Epistemic, HessianAD, SecondOrderGUM, TypeCheckerSoundness, OctonionAlgebra) + SCTriadIntegrity.
+#print axioms Sounio.Epistemic.bold_eps_nonneg
+#print axioms Sounio.Epistemic.bold_resting_state_zero
+#print axioms Sounio.Epistemic.gemm_row_eps_nonneg
+#print axioms Sounio.SecondOrderGUM.second_order_dominates_first_order_rat
+#print axioms Sounio.TypeCheckerSoundness.check_ep_implies_eval_bounded
+#print axioms Sounio.FreeConvolveRTransform.free_convolve_comm
+#print axioms Sounio.GradientTopologyBridge.canary_gtt_corresponds_rat
+#print axioms Sounio.OctonionAlgebra.oct_left_alternative
+#print axioms Sounio.OctonionAlgebra.oct_moufang_middle
+#print axioms Sounio.OctonionAlgebra.oct_norm_multiplicative
+#print axioms Sounio.SCTriadIntegrity.f64_shift_no_i64_overflow
+#print axioms Sounio.SCTriadIntegrity.f64_three_limb_split_exact
+#print axioms Sounio.SCTriadIntegrity.kulisch72_no_i64_overflow_2p32
+#print axioms Sounio.SCTriadIntegrity.kulisch72_merge_comm
+#print axioms Sounio.SCTriadIntegrity.kulisch72_merge_assoc
+#print axioms Sounio.SCTriadIntegrity.kulisch72_merge_val_hom
+#print axioms Sounio.SCTriadIntegrity.kulisch72_tree_partition_invariance
+#print axioms Sounio.SCTriadIntegrity.epistemic_fail_closed_gate_rejects_nonfinite
+#print axioms Sounio.SCTriadIntegrity.cd_norm_mult_0
+#print axioms Sounio.SCTriadIntegrity.cd_norm_mult_1
+#print axioms Sounio.SCTriadIntegrity.cd_norm_mult_2
+#print axioms Sounio.SCTriadIntegrity.cd_norm_mult_3
+#print axioms Sounio.SCTriadIntegrity.cdEmbedAdd_mul
+#print axioms Sounio.SCTriadIntegrity.cdEmbedAdd_normSq
+#print axioms Sounio.SCTriadIntegrity.sedenion_zd_u4_v4_annihilates
+#print axioms Sounio.SCTriadIntegrity.hurwitz_degen_cd_norm_mult_iff
+#print axioms Sounio.SCTriadIntegrity.sedenion_moufang_middle_counterexample
+#print axioms Sounio.SCTriadIntegrity.tmr_bitvote_masks_single_replica_burst
+#print axioms Sounio.SCTriadIntegrity.tmr_bitvote_masks_disjoint_three_replica_upsets
+#print axioms Sounio.SCTriadIntegrity.tmr_bitvote_strictly_stronger_than_wordvote
+#print axioms Sounio.SCTriadIntegrity.cse_collapse_causes_100pct_single_upset_sdc
+#print axioms Sounio.SCTriadIntegrity.unmasked_post_voter_upset_corrupts

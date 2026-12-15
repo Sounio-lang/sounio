@@ -1,0 +1,160 @@
+// tests/run-pass/adr047_triad_integrity.sio
+//
+// ADR-047 End-to-End Integrity Triad Positive Witness:
+//   Pillar 1: @finite_epistemic finite-guarded checks + 72-limb radix-2^30
+//             KulischF64Acc permutation invariance & zero double-rounding.
+//   Pillar 2: Hurwitz-Degen-Moufang boundary (Octonions O8 Moufang middle + Degen
+//             8-square zero residual vs Sedenions S16 Moreno zero-divisor violation).
+//   Pillar 3: @fault_tolerant(tmr, domain = datapath) with explicit 3-lane barriers
+//             and bitwise majority voter masking single-lane bursts and disjoint
+//             multi-bit flips with zero silent data corruption.
+
+use hardware::kulisch_f64::{
+    kulisch_f64_zero, kulisch_f64_add_bits, kulisch_f64_merge,
+    kulisch_f64_to_bits_rn, kulisch_f64_reduce_seq, kulisch_f64_reduce_lanes4
+}
+use algebra::moufang_norm_cert::{
+    verify_oct_moufang_and_degen, verify_sed_hurwitz_boundary
+}
+use hardware::fault_tolerant_tmr::{
+    tmr_lane_barrier_i64, tmr_vote_i64
+}
+
+algebra OctMoufang over f64 {
+    add: commutative, associative
+    mul: non_associative, non_commutative
+    cayley_dickson: 3
+    reassociate: moufang_certified
+    norm: multiplicative
+}
+
+@finite_epistemic
+fn epistemic_is_finite_nonneg_f64_bits(bits64: i64) -> bool {
+    let mag = bits64 & 9223372036854775807
+    let exp = (mag >> 52) & 2047
+    exp != 2047 && bits64 >= 0
+}
+
+@finite_epistemic
+fn epistemic_accept_within_f64_bits(unc_bits64: i64, bound_bits64: i64) -> bool {
+    epistemic_is_finite_nonneg_f64_bits(unc_bits64)
+        && epistemic_is_finite_nonneg_f64_bits(bound_bits64)
+        && unc_bits64 <= bound_bits64
+}
+
+@fault_tolerant(tmr, domain = datapath)
+fn verified_tmr_datapath_eval(v: i64, fa: i64, fb: i64) -> i64 {
+    let v0 = tmr_lane_barrier_i64(0, v)
+    let v1 = tmr_lane_barrier_i64(1, v)
+    let v2 = tmr_lane_barrier_i64(2, v)
+    let l0 = ((v0 * 7) + 19) ^ fa
+    let l1 = ((v1 * 7) + 19) ^ fb
+    let l2 = (v2 * 7) + 19
+    tmr_vote_i64(l0, l1, l2)
+}
+
+fn check_f64_case(xs: &[i64; 4096], n: i64, expected: i64, tag: i64) -> i64 with IO, Mut, Panic, Div {
+    let r_seq = kulisch_f64_reduce_seq(xs, n)
+    let r_lanes = kulisch_f64_reduce_lanes4(xs, n)
+    if r_seq != expected || r_lanes != expected {
+        print("ADR047_FAIL f64_case=")
+        print_int(tag)
+        print(" seq=")
+        print_int(r_seq)
+        print(" lanes=")
+        print_int(r_lanes)
+        print(" exp=")
+        print_int(expected)
+        print("\n")
+        return 1
+    }
+    0
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var fail: i64 = 0
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
+
+    // Pillar 1a: @finite_epistemic must reject qNaN / +Inf / negative and accept bounded finite values.
+    let qnan_bits: i64 = 9221120237041090560   // 0x7FF8000000000000
+    let neg_one: i64 = min_i64 | 4607182418800017408
+    let bound_one: i64 = 4607182418800017408   // 1.0
+    let half_val: i64 = 4602678819172646912    // 0.5
+    if epistemic_accept_within_f64_bits(qnan_bits, bound_one) { fail = fail + 1 }
+    if epistemic_accept_within_f64_bits(neg_one, bound_one) { fail = fail + 1 }
+    if !epistemic_accept_within_f64_bits(half_val, bound_one) { fail = fail + 1 }
+
+    // Pillar 1b: 72-limb Kulisch Binary64 across 6 adversarial numerical suites
+    var xs: [i64; 4096] = [0; 4096]
+    let p_big: i64 = 9092767799640129536       // +2^1000
+    let m_big: i64 = min_i64 | p_big           // -2^1000
+    let one_pos: i64 = 4607182418800017408     // +1.0
+    let one_lsb: i64 = 4607182418800017409     // +1.0 + 2^-52
+    let half_ulp: i64 = 4368491638549381120    // +2^-53
+    let one_two_lsb: i64 = 4607182418800017410 // +1.0 + 2*2^-52
+
+    // Suite 1: Catastrophic cancellation + escaped double rounding (+2^1000 + 1.0 + 2^-53 + 2^-53 - 2^1000)
+    xs[0] = p_big; xs[1] = one_pos; xs[2] = half_ulp; xs[3] = half_ulp; xs[4] = m_big
+    fail = fail + check_f64_case(&xs, 5, one_lsb, 1)
+
+    // Suite 2: Arbitrary permutation yields identical Binary64 bits
+    xs[0] = half_ulp; xs[1] = m_big; xs[2] = one_pos; xs[3] = p_big; xs[4] = half_ulp
+    fail = fail + check_f64_case(&xs, 5, one_lsb, 2)
+
+    // Suite 3: RNE ties-to-even (even lsb keeps 1.0, odd lsb rounds up to 1.0 + 2*2^-52)
+    xs[0] = one_pos; xs[1] = half_ulp
+    fail = fail + check_f64_case(&xs, 2, one_pos, 3)
+    xs[0] = one_lsb; xs[1] = half_ulp
+    fail = fail + check_f64_case(&xs, 2, one_two_lsb, 4)
+
+    // Suite 4: Full-dynamic-range cancellation to Binary64 subnormal 2^-1074
+    let p_max: i64 = 9214364837600034816       // +2^1023
+    let m_max: i64 = min_i64 | p_max           // -2^1023
+    xs[0] = p_max; xs[1] = 1; xs[2] = m_max
+    fail = fail + check_f64_case(&xs, 3, 1, 5)
+
+    // Suite 5: Signed-zero identity (-0.0 + -0.0 == -0.0; +0.0 dominates -0.0)
+    xs[0] = min_i64; xs[1] = min_i64
+    fail = fail + check_f64_case(&xs, 2, min_i64, 6)
+    xs[0] = min_i64; xs[1] = 0
+    fail = fail + check_f64_case(&xs, 2, 0, 7)
+
+    // Suite 6: +Inf + (-Inf) == qNaN
+    let inf_pos: i64 = 9218868437227405312
+    let inf_neg: i64 = min_i64 | inf_pos
+    xs[0] = inf_pos; xs[1] = inf_neg; xs[2] = one_pos
+    fail = fail + check_f64_case(&xs, 3, qnan_bits, 8)
+
+    // Pillar 2: Hurwitz-Degen-Moufang boundary (O8 holds, S16 fails constructively)
+    if !verify_oct_moufang_and_degen() {
+        print("ADR047_FAIL oct_moufang_degen\n")
+        fail = fail + 1
+    }
+    if !verify_sed_hurwitz_boundary() {
+        print("ADR047_FAIL sed_hurwitz_boundary\n")
+        fail = fail + 1
+    }
+
+    // Pillar 3: @fault_tolerant(tmr, domain = datapath) fault injection across 64 cases
+    var k: i64 = 0
+    while k < 64 {
+        let v = k * 5 - 31
+        let gold = (v * 7) + 19
+        let fa: i64 = if (k % 2) == 0 { 65535 } else { 1099511627775 }
+        let fb: i64 = if (k % 2) == 0 { 281470681743360 } else { 0 }
+        let voted = verified_tmr_datapath_eval(v, fa, fb)
+        if voted != gold {
+            print("ADR047_FAIL tmr k=")
+            print_int(k)
+            print("\n")
+            fail = fail + 1
+        }
+        k = k + 1
+    }
+
+    if fail != 0 {
+        return 1
+    }
+    print("ADR047_TRIAD_INTEGRITY_PASS kulisch_f64=exact moufang_degen=O8_vs_S16 tmr_sdc=0\n")
+    0
+}

@@ -8351,6 +8351,7 @@ fn alg_sc_audit_errors(
     var flex_flag: i64 = 0 - 1
     var reassoc_ext: i64 = 0 - 1
     var zd_collapse: i64 = 0
+    var norm_mult: i64 = 0
     var sc_dim: i64 = 0
     var laws: i64 = 0
 
@@ -8360,6 +8361,7 @@ fn alg_sc_audit_errors(
         flex_flag = ast_alg_sc_flex_flag(slot)
         reassoc_ext = ast_alg_sc_reassoc_ext(slot)
         zd_collapse = ast_alg_sc_zd_collapse(slot)
+        norm_mult = ast_alg_sc_norm_mult(slot)
         sc_dim = alg_sc_load_table(slot)
         if sc_dim > 0 {
             laws = alg_sc_table_laws(sc_dim, cd_level)
@@ -8386,6 +8388,12 @@ fn alg_sc_audit_errors(
     }
     if zd_collapse == 2 && alg_sc_is_float_over(over_ty) && (cd_level >= 4 || algebra_tag >= 4 || (has_sc && (laws & 16) != 0)) {
         errs = errs | 16
+    }
+    if norm_mult == 1 && (!has_sc || cd_level >= 4 || algebra_tag >= 4 || (laws & 16) != 0 || (laws & 4) == 0) {
+        errs = errs | 32
+    }
+    if reassoc_ext == 4 && (!has_sc || cd_level >= 4 || algebra_tag >= 4 || (laws & 4) == 0) {
+        errs = errs | 64
     }
     errs
 }
@@ -8436,6 +8444,8 @@ fn checker_collect_algebra_def_inplace(c: *mut Checker, opt: Option<Box<AlgebraD
             if (err_mask & 4) != 0 { checker_report_error_at_inplace(c, (*adef).span, 396, 0, 0, 0) }
             if (err_mask & 8) != 0 { checker_report_error_at_inplace(c, (*adef).span, 397, 0, 0, 0) }
             if (err_mask & 16) != 0 { checker_report_error_at_inplace(c, (*adef).span, 398, 0, 0, 0) }
+            if (err_mask & 32) != 0 { checker_report_error_at_inplace(c, (*adef).span, 405, 0, 0, 0) }
+            if (err_mask & 64) != 0 { checker_report_error_at_inplace(c, (*adef).span, 406, 0, 0, 0) }
             let sc_slot = ast_alg_sc_find_at((*adef).name, (*adef).span)
             let sc_ext = if sc_slot >= 0 { ast_alg_sc_reassoc_ext(sc_slot) } else { 0 - 1 }
             var strategy = declared
@@ -8443,6 +8453,8 @@ fn checker_collect_algebra_def_inplace(c: *mut Checker, opt: Option<Box<AlgebraD
                 if mul_assoc { strategy = 0 }
                 else if mul_alt && info.algebra_tag == 3 { strategy = 2 }
                 else { strategy = 1 }
+            } else if sc_ext == 4 {
+                if (err_mask & 64) == 0 { strategy = 4 } else { strategy = 1 }
             } else if sc_ext == 3 {
                 if (err_mask & 8) == 0 { strategy = 3 } else { strategy = 1 }
             } else if (err_mask & 1) != 0 {
@@ -8944,6 +8956,8 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
             epi42_check_unconsumed_refused_inplace(c)
             spatial_chk_fn_inplace(c, &(*fd))
+            finite_epi_chk_fn_inplace(c, &(*fd))
+            tmr_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -9578,6 +9592,8 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             epi40_finish_fn_summary(c, (*fd).name, (*fd).body)
             epi42_check_unconsumed_refused_inplace(c)
             spatial_chk_fn_inplace(c, &(*fd))
+            finite_epi_chk_fn_inplace(c, &(*fd))
+            tmr_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -20749,7 +20765,7 @@ fn spatial_scalar_kind(c: *mut Checker, ty: TypeEntry) -> i64 with Mut, Panic, D
     if t.kind == TypeKind::TyF32 { return 2 }
     if t.kind == TypeKind::TyF64 { return 3 }
     if t.kind == TypeKind::TyI64 || t.kind == TypeKind::TyI32 || t.kind == TypeKind::TyU64 || t.kind == TypeKind::TyU32 { return 1 }
-    if t.kind == TypeKind::TyNamed && name_eq_lit(t.name, "KulischF32Acc") { return 7 }
+    if t.kind == TypeKind::TyNamed && (name_eq_lit(t.name, "KulischF32Acc") || name_eq_lit(t.name, "KulischF64Acc")) { return 7 }
     if t.kind == TypeKind::TyArray {
         match t.inner {
             Some(el) => {
@@ -21095,11 +21111,11 @@ fn spatial_chk_expr_inplace(c: *mut Checker, e: &Expr, loop_depth: i64, tier: i6
         match (*e).left {
             Some(ce) => {
                 let cname = rev_callee_leaf_name(&(*ce))
-                if name_eq_lit(cname, "kulisch_f32_add_bits") || name_eq_lit(cname, "kulisch_f32_merge") {
+                if name_eq_lit(cname, "kulisch_f32_add_bits") || name_eq_lit(cname, "kulisch_f32_merge") || name_eq_lit(cname, "kulisch_f64_add_bits") || name_eq_lit(cname, "kulisch_f64_merge") {
                     if loop_depth > 0 {
                         spatial_record_rec_bound(spatial_lat_for_kind(7, false, mhz), 1)
                     }
-                } else if name_eq_lit(cname, "kulisch_f32_to_bits_rn") {
+                } else if name_eq_lit(cname, "kulisch_f32_to_bits_rn") || name_eq_lit(cname, "kulisch_f64_to_bits_rn") {
                     if loop_depth > 0 {
                         if tier == 3 && !SPATIAL_CUR_E394_REPORTED {
                             checker_report_error_at_inplace(c, (*e).span, 394, 0, 0, 0)
@@ -21108,7 +21124,7 @@ fn spatial_chk_expr_inplace(c: *mut Checker, e: &Expr, loop_depth: i64, tier: i6
                     } else {
                         SPATIAL_CUR_ROUND_OUTSIDE_LOOP = SPATIAL_CUR_ROUND_OUTSIDE_LOOP + 1
                     }
-                } else if name_eq_lit(cname, "kahan_f32_add") || name_eq_lit(cname, "twosum_f32") {
+                } else if name_eq_lit(cname, "kahan_f32_add") || name_eq_lit(cname, "twosum_f32") || name_eq_lit(cname, "kahan_f64_add") || name_eq_lit(cname, "twosum_f64") {
                     if tier == 3 && !SPATIAL_CUR_E394_REPORTED {
                         checker_report_error_at_inplace(c, (*e).span, 394, 0, 0, 0)
                         SPATIAL_CUR_E394_REPORTED = true
@@ -21162,7 +21178,8 @@ fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier
                                     else if (*init).kind == ExprKind::ExprCall {
                                         match (*init).left {
                                             Some(ce) => {
-                                                if name_eq_lit(rev_callee_leaf_name(&(*ce)), "kulisch_f32_zero") {
+                                                let init_cname = rev_callee_leaf_name(&(*ce))
+                                                if name_eq_lit(init_cname, "kulisch_f32_zero") || name_eq_lit(init_cname, "kulisch_f64_zero") {
                                                     vk = 7
                                                 }
                                             }
@@ -21332,6 +21349,444 @@ fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, All
         print(")\n   minimum feasible II  >= ")
         print_int(min_ii)
         print("\n")
+    }
+}
+
+// ============================================================
+// ADR-047: Finite-Guarded Epistemics (E403, E404) & Datapath TMR (E407, E408)
+// ============================================================
+
+fn fepi_name_is_unc(n: Name) -> bool with Mut, Panic, Div {
+    if name_eq_lit(n, "unc") || name_eq_lit(n, "uncertainty") || name_eq_lit(n, "variance")
+        || name_eq_lit(n, "var_bound") || name_eq_lit(n, "eps") || name_eq_lit(n, "sigma")
+        || name_eq_lit(n, "sigma_sq") || name_eq_lit(n, "bad_unc") || name_eq_lit(n, "u") {
+        return true
+    }
+    if n.len >= 3 && n.buf[0] == 117 as i8 && n.buf[1] == 110 as i8 && n.buf[2] == 99 as i8 {
+        return true
+    }
+    if n.len >= 3 && n.buf[0] == 101 as i8 && n.buf[1] == 112 as i8 && n.buf[2] == 115 as i8 {
+        return true
+    }
+    false
+}
+
+fn fepi_expr_is_zero_lit(e: &Expr) -> bool {
+    if (*e).kind == ExprKind::ExprIntLit && (*e).int_val == 0 { return true }
+    if (*e).kind == ExprKind::ExprFloatLit && (*e).float_val == 0.0 { return true }
+    false
+}
+
+fn fepi_expr_is_neg_or_nonfinite_lit(e: &Expr) -> bool {
+    let k = (*e).kind
+    if k == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+        match (*e).left {
+            Some(inner) => {
+                if (*inner).kind == ExprKind::ExprIntLit || (*inner).kind == ExprKind::ExprFloatLit {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    if k == ExprKind::ExprFloatLit && (*e).float_val < 0.0 { return true }
+    if k == ExprKind::ExprIntLit && (*e).int_val < 0 { return true }
+    if k == ExprKind::ExprBinary && (*e).bin_op == BinaryOp::OpDiv {
+        match (*e).right {
+            Some(r) => { if fepi_expr_is_zero_lit(&(*r)) { return true } }
+            None => {}
+        }
+    }
+    false
+}
+
+fn fepi_expr_mentions_unc(e: &Expr) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprIdent && fepi_name_is_unc((*e).name) { return true }
+    if k == ExprKind::ExprFieldAccess && fepi_name_is_unc((*e).name) { return true }
+    match (*e).left {
+        Some(l) => { if fepi_expr_mentions_unc(&(*l)) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if fepi_expr_mentions_unc(&(*r)) { return true } }
+        None => {}
+    }
+    false
+}
+
+fn fepi_expr_mentions_finite_guard(e: &Expr) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "epistemic_is_finite_nonneg_f64_bits")
+                    || name_eq_lit(cn, "epistemic_accept_within_f64_bits")
+                    || name_eq_lit(cn, "is_finite") {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => { if fepi_expr_mentions_finite_guard(&(*l)) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if fepi_expr_mentions_finite_guard(&(*r)) { return true } }
+        None => {}
+    }
+    false
+}
+
+fn fepi_expr_is_fail_open_gt(e: &Expr) -> bool with Mut, Panic, Div {
+    if fepi_expr_mentions_finite_guard(e) { return false }
+    if (*e).kind == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpGt || (*e).bin_op == BinaryOp::OpGe {
+            match (*e).left {
+                Some(l) => { if fepi_expr_mentions_unc(&(*l)) { return true } }
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+fn fepi_block_is_early_reject(blk: &Block) -> bool with Mut, Panic, Div {
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                if st.kind == StmtKind::StmtExpr {
+                    match st.expr {
+                        Some(ee) => {
+                            if (*ee).kind == ExprKind::ExprReturn || (*ee).kind == ExprKind::ExprBoolFalse {
+                                return true
+                            }
+                            if (*ee).kind == ExprKind::ExprCall {
+                                match (*ee).left {
+                                    Some(ce) => {
+                                        let cn = rev_callee_leaf_name(&(*ce))
+                                        if name_eq_lit(cn, "panic") { return true }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    false
+}
+
+fn finite_epi_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
+    let k = (*e).kind
+    if k == ExprKind::ExprIf {
+        var fail_open = false
+        match (*e).left {
+            Some(cond) => {
+                if fepi_expr_is_fail_open_gt(&(*cond)) { fail_open = true }
+                finite_epi_chk_expr_inplace(c, &(*cond))
+            }
+            None => {}
+        }
+        match (*e).block {
+            Some(tb) => {
+                if fail_open && fepi_block_is_early_reject(&(*tb)) {
+                    checker_report_error_at_inplace(c, (*e).span, 403, 0, 0, 0)
+                }
+                finite_epi_chk_block_inplace(c, &(*tb))
+            }
+            None => {}
+        }
+        match (*e).else_expr {
+            Some(ee) => finite_epi_chk_expr_inplace(c, &(*ee)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprBlock {
+        match (*e).block {
+            Some(bb) => finite_epi_chk_block_inplace(c, &(*bb)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprForIn || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop {
+        match (*e).left {
+            Some(l) => finite_epi_chk_expr_inplace(c, &(*l)),
+            None => {}
+        }
+        match (*e).block {
+            Some(bb) => finite_epi_chk_block_inplace(c, &(*bb)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprBinary && (*e).bin_op == BinaryOp::OpDiv {
+        match (*e).right {
+            Some(r) => {
+                if fepi_expr_is_zero_lit(&(*r)) {
+                    checker_report_error_at_inplace(c, (*e).span, 404, 0, 0, 0)
+                }
+            }
+            None => {}
+        }
+    }
+    if k == ExprKind::ExprStructLit {
+        var fcur = (*e).fields
+        while true {
+            match fcur {
+                None => break,
+                Some(fl) => {
+                    if fepi_name_is_unc((*fl).head.name) && fepi_expr_is_neg_or_nonfinite_lit(&(*fl).head.value) {
+                        checker_report_error_at_inplace(c, (*fl).head.value.span, 404, 0, 0, 0)
+                    }
+                    finite_epi_chk_expr_inplace(c, &(*fl).head.value)
+                    fcur = (*fl).tail
+                }
+            }
+        }
+        return
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "measure") || name_eq_lit(cn, "knowledge_with_unc") {
+                    var idx: i64 = 0
+                    var ac = (*e).args
+                    while true {
+                        match ac {
+                            None => break,
+                            Some(an) => {
+                                if idx == 1 && fepi_expr_is_neg_or_nonfinite_lit(&(*an).head) {
+                                    checker_report_error_at_inplace(c, (*an).head.span, 404, 0, 0, 0)
+                                }
+                                ac = (*an).tail
+                                idx = idx + 1
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => finite_epi_chk_expr_inplace(c, &(*l)),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => finite_epi_chk_expr_inplace(c, &(*r)),
+        None => {}
+    }
+    var cur = (*e).args
+    while true {
+        match cur {
+            None => break,
+            Some(an) => {
+                finite_epi_chk_expr_inplace(c, &(*an).head)
+                cur = (*an).tail
+            }
+        }
+    }
+}
+
+fn finite_epi_chk_block_inplace(c: *mut Checker, blk: &Block) with Mut, Panic, Div, Alloc, IO {
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    match st.expr {
+                        Some(ie) => {
+                            if fepi_name_is_unc(st.name) && fepi_expr_is_neg_or_nonfinite_lit(&(*ie)) {
+                                checker_report_error_at_inplace(c, st.span, 404, 0, 0, 0)
+                            }
+                            finite_epi_chk_expr_inplace(c, &(*ie))
+                        }
+                        None => {}
+                    }
+                } else if st.kind == StmtKind::StmtAssign {
+                    match st.expr {
+                        Some(ee) => {
+                            match st.target {
+                                Some(tg) => {
+                                    if fepi_expr_mentions_unc(&(*tg)) && fepi_expr_is_neg_or_nonfinite_lit(&(*ee)) {
+                                        checker_report_error_at_inplace(c, st.span, 404, 0, 0, 0)
+                                    }
+                                }
+                                None => {}
+                            }
+                            finite_epi_chk_expr_inplace(c, &(*ee))
+                        }
+                        None => {}
+                    }
+                } else if st.kind == StmtKind::StmtExpr {
+                    match st.expr {
+                        Some(ee) => finite_epi_chk_expr_inplace(c, &(*ee)),
+                        None => {}
+                    }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+}
+
+fn finite_epi_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    if !ast_finite_epi_find_at((*fd).name, (*fd).span) { return }
+    finite_epi_chk_block_inplace(c, &(*fd).body)
+}
+
+var TMR_CHK_LANE_MASK: i64 = 0
+var TMR_CHK_VALID_VOTE: bool = false
+
+fn tmr_expr_same(a: &Expr, b: &Expr) -> bool with Mut, Panic, Div {
+    if (*a).kind != (*b).kind { return false }
+    let k = (*a).kind
+    if k == ExprKind::ExprIdent { return name_eq((*a).name, (*b).name) }
+    if k == ExprKind::ExprIntLit { return (*a).int_val == (*b).int_val }
+    false
+}
+
+fn tmr_scan_expr(e: &Expr) with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "tmr_lane_barrier_i64") || name_eq_lit(cn, "tmr_lane_barrier_u64") {
+                    match (*e).args {
+                        Some(a0) => {
+                            if (*a0).head.kind == ExprKind::ExprIntLit {
+                                let lv = (*a0).head.int_val
+                                if lv >= 0 && lv <= 2 {
+                                    TMR_CHK_LANE_MASK = TMR_CHK_LANE_MASK | (1 << lv)
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                } else if name_eq_lit(cn, "tmr_vote_i64") || name_eq_lit(cn, "tmr_vote_u64") || name_eq_lit(cn, "tmr_word_vote_checked_i64") {
+                    match (*e).args {
+                        Some(n0) => {
+                            match (*n0).tail {
+                                Some(n1) => {
+                                    match (*n1).tail {
+                                        Some(n2) => {
+                                            if !tmr_expr_same(&(*n0).head, &(*n1).head)
+                                                && !tmr_expr_same(&(*n0).head, &(*n2).head)
+                                                && !tmr_expr_same(&(*n1).head, &(*n2).head) {
+                                                TMR_CHK_VALID_VOTE = true
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if k == ExprKind::ExprBlock {
+        match (*e).block {
+            Some(bb) => tmr_scan_block(&(*bb)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprIf {
+        match (*e).left {
+            Some(l) => tmr_scan_expr(&(*l)),
+            None => {}
+        }
+        match (*e).block {
+            Some(tb) => tmr_scan_block(&(*tb)),
+            None => {}
+        }
+        match (*e).else_expr {
+            Some(ee) => tmr_scan_expr(&(*ee)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprForIn || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop {
+        match (*e).left {
+            Some(l) => tmr_scan_expr(&(*l)),
+            None => {}
+        }
+        match (*e).block {
+            Some(bb) => tmr_scan_block(&(*bb)),
+            None => {}
+        }
+        return
+    }
+    match (*e).left {
+        Some(l) => tmr_scan_expr(&(*l)),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => tmr_scan_expr(&(*r)),
+        None => {}
+    }
+    var cur = (*e).args
+    while true {
+        match cur {
+            None => break,
+            Some(an) => {
+                tmr_scan_expr(&(*an).head)
+                cur = (*an).tail
+            }
+        }
+    }
+}
+
+fn tmr_scan_block(blk: &Block) with Mut, Panic, Div {
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                match st.expr {
+                    Some(ee) => tmr_scan_expr(&(*ee)),
+                    None => {}
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+}
+
+fn tmr_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    let dom = ast_tmr_find_at((*fd).name, (*fd).span)
+    if dom == 0 { return }
+    if dom == 2 {
+        checker_report_error_at_inplace(c, (*fd).span, 407, 0, 0, 0)
+        return
+    }
+    TMR_CHK_LANE_MASK = 0
+    TMR_CHK_VALID_VOTE = false
+    tmr_scan_block(&(*fd).body)
+    if TMR_CHK_LANE_MASK != 7 || !TMR_CHK_VALID_VOTE {
+        checker_report_error_at_inplace(c, (*fd).span, 408, 0, 0, 0)
     }
 }
 
@@ -32420,6 +32875,12 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 400 { print("handler clause for '@resumes(never)' operation cannot invoke 'resume'") }
     else if code == 401 { print("cannot suspend live linear resource across non-once effect operation") }
     else if code == 402 { print("cannot call function with non-once algebraic effect while holding a live linear resource") }
+    else if code == 403 { print("@finite_epistemic threshold guard uses fail-open floating-point comparison that accepts NaN") }
+    else if code == 404 { print("@finite_epistemic uncertainty or variance is negative or statically non-finite") }
+    else if code == 405 { print("declared norm: multiplicative law is refuted by zero-divisor or non-alternative structure constants") }
+    else if code == 406 { print("declared reassociate: moufang_certified lacks certified polarized-alternative structure constants") }
+    else if code == 407 { print("@fault_tolerant(tmr) claims immunity outside datapath domain (full or voter unmasked envelope)") }
+    else if code == 408 { print("@fault_tolerant(tmr, domain = datapath) lacks three independent barriered lanes or distinct voter inputs") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -32527,6 +32988,24 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 402 {
         print("   |\n   = help: consume the linear binding before calling this effectful function, use `affine struct`, or mark every op of the effect `@resumes(once)`\n")
+    }
+    else if code == 403 {
+        print("   |\n   = help: replace fail-open `if unc > bound` with positive finite-guarded acceptance `epistemic_accept_within_f64_bits(unc_bits, bound_bits)`\n")
+    }
+    else if code == 404 {
+        print("   |\n   = help: ensure uncertainty/variance expressions are non-negative and provably finite without division by zero\n")
+    }
+    else if code == 405 {
+        print("   |\n   = help: restrict `norm: multiplicative` to certified Cayley-Dickson levels `0..3` (`R, C, H, O`) with zero two-sparse zero divisors\n")
+    }
+    else if code == 406 {
+        print("   |\n   = help: restrict `reassociate: moufang_certified` to algebras whose structure-constant table satisfies polarized alternativity\n")
+    }
+    else if code == 407 {
+        print("   |\n   = help: narrow the fault-tolerance contract to `@fault_tolerant(tmr, domain = datapath)` since post-voter errors remain unmasked\n")
+    }
+    else if code == 408 {
+        print("   |\n   = help: route all three lanes through `tmr_lane_barrier_i64(0/1/2, expr)` and pass distinct lane bindings into `tmr_vote_i64`\n")
     }
 }
 
@@ -32636,11 +33115,29 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 402 {
         print("   = note: calling a helper with user effect `Eff` may suspend on an operation of `Eff`; every op of `Eff` must be guaranteed `[1..1]` while strict `linear` resources remain live in the caller\n")
     }
+    else if code == 403 {
+        print("   = note: under IEEE-754 total-order rules, unordered `NaN > bound` is `false`, letting `NaN` slip past negative rejection branches\n")
+    }
+    else if code == 404 {
+        print("   = note: signed negative or statically non-finite uncertainties (`0.0/0.0`, `1.0/0.0`, `< 0`) invalidate certified epistemic variance bounds\n")
+    }
+    else if code == 405 {
+        print("   = note: by Hurwitz-Degen-Moreno theorem (`NormMultCD n <-> n < 4`), Sedenions `S16` admit `(e1 + e10)*(e4 - e15) = 0` with `|u|^2*|v|^2 = 4`\n")
+    }
+    else if code == 406 {
+        print("   = note: octonions (`O8`) satisfy polarized alternativity and Moufang middle `(x*y)*(z*x) = x*((y*z)*x)`, whereas sedenions (`S16`) violate both\n")
+    }
+    else if code == 407 {
+        print("   = note: `bitVote64` masks single-replica and disjoint multi-bit datapath upsets identically, while single-point upsets after voting propagate unmasked\n")
+    }
+    else if code == 408 {
+        print("   = note: CSE/GVN replica collapse reduces three hardware lanes to a single shared node (`100%` silent data corruption under datapath faults)\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 408) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -32923,7 +33420,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 408) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -33330,7 +33827,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 402) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 408) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

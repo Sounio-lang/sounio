@@ -27,6 +27,7 @@ import SounioHeapWT
 import SounioModuleWTReview
 import CpuBufRegions
 import RegionCertificates
+import SounioImpossibilityChain
 
 -- Hydrogen p-box: monotone event equivalence (no independence assumption).
 #print axioms Sounio.HydrogenPbox.monotone_event_equiv
@@ -444,3 +445,6 @@ import RegionCertificates
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.image
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.closed_program
 #print axioms Sounio.ModulePrivacy.Regions.CpuBuf.closed_unchecked
+
+-- ADR-047: Hurwitz-Degen constructive equivalence (0 custom axioms).
+#print axioms hurwitz_nda_iff_lt4

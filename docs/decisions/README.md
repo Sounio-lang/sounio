@@ -90,6 +90,8 @@ Grounded in: commit, artifact, or empirical result
 | 043 | Reversible affine contractors, endogenous clock filtration with Doob discharge, and autocatalytic lower-seal envelopes (`ξ × ν × ο`: `E386..E389`) | accepted | 2026-12-14 |
 | 044 | Verified spatial compilation of reproducible floating-point reductions (`@pipeline`, `@clock`, `@memory_ports`, `@reproducible`, `@exact_rounded`, `E391..E394`) | accepted | 2026-12-14 |
 | 045 | Certified algebraic laws from structure constants, constructive Fano decidability, and IEEE-754 zero-divisor safety (`E395..E398`, hardened `E252`) | accepted | 2026-12-15 |
+| 046 | Continuation multiplicity intervals `[lo..hi]` and substructural linear/affine resource conservation (`E399..E402`) | accepted | 2026-12-15 |
+| 047 | Multi-silicon integrity triad: finite-guarded epistemics & `KulischF64Acc`, Hurwitz–Degen–Moufang boundary, and anti-collapse datapath TMR (`E403..E408`, 47 Lean axioms eliminated) | accepted | 2026-12-15 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -97,7 +99,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **046** (035 is held by an unpublished draft).
+The next free number is **048** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -145,6 +147,7 @@ The next free number is **046** (035 is held by an unpublished draft).
 - [ADR-044](./adr-044-verified-spatial-reproducible-fpga-reductions.md)
 - [ADR-045](./adr-045-certified-structure-constant-algebras-and-fano-decidability.md)
 - [ADR-046](./adr-046-linear-resources-and-continuation-multiplicity.md)
+- [ADR-047](./adr-047-multi-silicon-integrity-triad-kulisch-f64-hurwitz-tmr.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

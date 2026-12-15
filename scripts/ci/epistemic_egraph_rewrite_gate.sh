@@ -93,7 +93,9 @@ cg "egraph:T90"                   "fn test_eg_q_mask_algebra" "$E"
 cg "egraph:T91"                   "fn test_eg_sc_sedenion_subsupport_allows" "$E"
 cg "egraph:T92"                   "fn test_eg_sc_sedenion_nonassoc_blocks" "$E"
 cg "egraph:T93"                   "fn test_eg_sc_corrupted_table_blocks" "$E"
-cg "egraph:total_93"              "let total: i64 = 93" "$E"
+cg "egraph:T94"                   "fn test_eg_sc_octonion_moufang_and_norm_allows" "$E"
+cg "egraph:T95"                   "fn test_eg_sc_sedenion_moufang_and_norm_blocks" "$E"
+cg "egraph:total_95"              "let total: i64 = 95" "$E"
 cg "main:T143b_fn"                "fn compiler_main_test_eg_small_satf_blocks_inexact_default" "$M"
 cg "main:T143c_fn"                "fn compiler_main_test_eg_small_satf_allows_optin" "$M"
 cg "main:T143d_fn"                "fn compiler_main_test_eg_small_satf_chaotic_blocks" "$M"
@@ -104,12 +106,14 @@ cg "main:T143h_fn"                "fn compiler_main_test_eg_q_mask_algebra" "$M"
 cg "main:T143i_fn"                "fn compiler_main_test_eg_sc_sedenion_subsupport_allows" "$M"
 cg "main:T143j_fn"                "fn compiler_main_test_eg_sc_sedenion_nonassoc_blocks" "$M"
 cg "main:T143k_fn"                "fn compiler_main_test_eg_sc_corrupted_table_blocks" "$M"
+cg "main:T143l_fn"                "fn compiler_main_test_eg_sc_octonion_moufang_and_norm_allows" "$M"
+cg "main:T143m_fn"                "fn compiler_main_test_eg_sc_sedenion_moufang_and_norm_blocks" "$M"
 cg "main:total_counted"            "let total = passed \+ COMPILER_MAIN_SELFTEST_FAILS" "$M"
 
 echo ""
-echo "--- Live check: main.sio self-tests, T143b/c/d (three axes) + T143e-k (Q + SC cert) (requires a Madaros built from current source) ---"
+echo "--- Live check: main.sio self-tests, T143b/c/d (three axes) + T143e-m (Q + SC cert + Moufang/Degen) (requires a Madaros built from current source) ---"
 if [ -z "$MADAROS" ] || [ ! -x "$MADAROS" ]; then
-  for t in T143b T143c T143d T143e T143f T143g T143h T143i T143j T143k; do
+  for t in T143b T143c T143d T143e T143f T143g T143h T143i T143j T143k T143l T143m; do
     TOTAL=$((TOTAL + 1))
     echo "NOT_RUN  live:$t (set SOUNIO_EPISTEMIC_EGRAPH_MADAROS to a Madaros built via scripts/ci/build_modular_madaros.sh)"
     NOT_RUN=$((NOT_RUN + 1))
@@ -125,7 +129,7 @@ else
   madaros_rc=0
   timeout 60 "$MADAROS" --self-test > "$L" 2>&1 || madaros_rc=$?
   live_log_bytes="$(wc -c <"$L" 2>/dev/null || echo 0)"
-  for t in T143b T143c T143d T143e T143f T143g T143h T143i T143j T143k; do
+  for t in T143b T143c T143d T143e T143f T143g T143h T143i T143j T143k T143l T143m; do
     TOTAL=$((TOTAL + 1))
     if [ "$live_log_bytes" -eq 0 ]; then
       echo "FAIL  live:$t (self-test log is empty: the instrument produced no evidence, rc=$madaros_rc)"

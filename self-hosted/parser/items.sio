@@ -1698,15 +1698,23 @@ impl Parser {
             let is_det = name_eq_lit(attr_name, "deterministic")
             let is_repro = name_eq_lit(attr_name, "reproducible")
             let is_exact = name_eq_lit(attr_name, "exact_rounded")
-            if !is_pipe && !is_clk && !is_ports && !is_unroll && !is_det && !is_repro && !is_exact {
+            let is_fepi = name_eq_lit(attr_name, "finite_epistemic")
+            let is_ftol = name_eq_lit(attr_name, "fault_tolerant")
+            if !is_pipe && !is_clk && !is_ports && !is_unroll && !is_det && !is_repro && !is_exact && !is_fepi && !is_ftol {
                 break
             }
             p = p.advance()
             p = p.advance()
-            PARSER_NEXT_SPATIAL_ACTIVE = true
-            if is_det && PARSER_NEXT_SPATIAL_TIER < 1 { PARSER_NEXT_SPATIAL_TIER = 1 }
-            if is_repro && PARSER_NEXT_SPATIAL_TIER < 2 { PARSER_NEXT_SPATIAL_TIER = 2 }
-            if is_exact { PARSER_NEXT_SPATIAL_TIER = 3 }
+            if is_fepi {
+                PARSER_NEXT_FINITE_EPI_ACTIVE = true
+            } else if is_ftol {
+                if PARSER_NEXT_TMR_DOMAIN == 0 { PARSER_NEXT_TMR_DOMAIN = 1 }
+            } else {
+                PARSER_NEXT_SPATIAL_ACTIVE = true
+                if is_det && PARSER_NEXT_SPATIAL_TIER < 1 { PARSER_NEXT_SPATIAL_TIER = 1 }
+                if is_repro && PARSER_NEXT_SPATIAL_TIER < 2 { PARSER_NEXT_SPATIAL_TIER = 2 }
+                if is_exact { PARSER_NEXT_SPATIAL_TIER = 3 }
+            }
             if parser_peek(p) == TokenKind::LParen {
                 p = p.advance()
                 var depth: i64 = 1
@@ -1723,6 +1731,13 @@ impl Parser {
                         }
                     } else if tk == TokenKind::IntLit {
                         last_val = pt_read_int_value(p.pos)
+                    } else if is_ftol && tk == TokenKind::Ident {
+                        let arg_id = p.current_name()
+                        if name_eq_lit(arg_id, "full") || name_eq_lit(arg_id, "voter") || name_eq_lit(arg_id, "control") || name_eq_lit(arg_id, "all") || name_eq_lit(arg_id, "dmr") {
+                            PARSER_NEXT_TMR_DOMAIN = 2
+                        } else if name_eq_lit(arg_id, "datapath") && PARSER_NEXT_TMR_DOMAIN == 0 {
+                            PARSER_NEXT_TMR_DOMAIN = 1
+                        }
                     }
                     p = p.advance()
                 }
@@ -1876,6 +1891,8 @@ impl Parser {
 
         if item_kind != TokenKind::Fn {
             ast_spatial_clear_pending()
+            ast_finite_epi_clear_pending()
+            ast_tmr_clear_pending()
         }
         if is_module_decl {
             p.parse_module_item(visibility)
@@ -2269,7 +2286,11 @@ impl Parser {
         let sp_ports = PARSER_NEXT_SPATIAL_PORTS
         let sp_unroll = PARSER_NEXT_SPATIAL_UNROLL
         let sp_tier = PARSER_NEXT_SPATIAL_TIER
+        let fe_active = PARSER_NEXT_FINITE_EPI_ACTIVE
+        let tmr_dom = PARSER_NEXT_TMR_DOMAIN
         ast_spatial_clear_pending()
+        ast_finite_epi_clear_pending()
+        ast_tmr_clear_pending()
         let pfi_k = self.peek()
         if pfi_k != TokenKind::Fn {
             // Recovery: consume one token so callers never stall.
@@ -2365,6 +2386,12 @@ impl Parser {
         }
         if sp_active {
             ast_spatial_record_fn(name, span, sp_ii, sp_mhz, sp_ports, sp_unroll, sp_tier)
+        }
+        if fe_active {
+            ast_finite_epi_record_fn(name, span)
+        }
+        if tmr_dom != 0 {
+            ast_tmr_record_fn(name, span, tmr_dom)
         }
         // Wave10: register pure zero-arg const bodies for global element-list calls.
         // The record carries whether another module may call this fn by its bare
@@ -6158,6 +6185,7 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
     var flex_flag: i64 = 0 - 1
     var reassoc_ext: i64 = 0 - 1
     var zd_collapse: i64 = 0
+    var norm_mult: i64 = 0
 
     while pa.peek() != TokenKind::RBrace && pa.peek() != TokenKind::Eof {
         // Skip whitespace/newlines/semicolons
@@ -6184,11 +6212,29 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
             } else if name_eq_lit(strat_name, "certified_selective") {
                 reassoc = 1
                 reassoc_ext = 3
+            } else if name_eq_lit(strat_name, "moufang_certified") {
+                reassoc = 1
+                reassoc_ext = 4
             } else {
                 reassoc = 0  // free / full -- EXPLICIT claim
                 reassoc_ext = 0
             }
             pa = pa.advance()  // consume strategy name
+        } else if name_eq_lit(entry_name, "norm") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            let nn = pa.current_name()
+            if name_eq_lit(nn, "multiplicative") {
+                norm_mult = 1
+            }
+            pa = pa.advance()
+        } else if name_eq_lit(entry_name, "division_algebra") {
+            pa = pa.advance()
+            pa = pa.expect(TokenKind::Colon)
+            if parser_peek(pa) == TokenKind::True {
+                norm_mult = 1
+            }
+            pa = pa.advance()
         } else if name_eq_lit(entry_name, "cayley_dickson") {
             pa = pa.advance()
             pa = pa.expect(TokenKind::Colon)
@@ -6259,6 +6305,9 @@ fn parse_algebra_item(p: Parser, visibility: Visibility) -> (Parser, Item) with 
     pa = pa.expect(TokenKind::RBrace)
     let span = pa.span_from(start)
     ast_alg_sc_commit(sc_slot, name, span, cd_level, basis_dim, flex_flag, reassoc_ext, zd_collapse)
+    if norm_mult != 0 {
+        ast_alg_sc_set_norm_mult(sc_slot, norm_mult)
+    }
 
     let adef = AlgebraDef {
         name: name,

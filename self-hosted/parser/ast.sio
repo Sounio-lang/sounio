@@ -3904,6 +3904,7 @@ pub var ALG_SC_REASSOC_EXT: [i64; 64] = [0; 64]
 pub var ALG_SC_ZD_COLLAPSE: [i64; 64] = [0; 64]
 pub var ALG_SC_RULE_OFF: [i64; 64] = [0; 64]
 pub var ALG_SC_RULE_CNT: [i64; 64] = [0; 64]
+pub var ALG_SC_NORM_MULT: [i64; 64] = [0; 64]
 
 pub var ALG_SC_R_I: [i64; 2048] = [0; 2048]
 pub var ALG_SC_R_J: [i64; 2048] = [0; 2048]
@@ -3923,6 +3924,7 @@ pub fn ast_alg_sc_begin() -> i64 with Mut, Panic {
     ALG_SC_ZD_COLLAPSE[s as usize] = 0
     ALG_SC_RULE_OFF[s as usize] = ALG_SC_RULE_COUNT
     ALG_SC_RULE_CNT[s as usize] = 0
+    ALG_SC_NORM_MULT[s as usize] = 0
     ALG_SC_COUNT = s + 1
     s
 }
@@ -3974,6 +3976,12 @@ pub fn ast_alg_sc_rule_i(idx: i64) -> i64 with Panic { ALG_SC_R_I[idx as usize] 
 pub fn ast_alg_sc_rule_j(idx: i64) -> i64 with Panic { ALG_SC_R_J[idx as usize] }
 pub fn ast_alg_sc_rule_k(idx: i64) -> i64 with Panic { ALG_SC_R_K[idx as usize] }
 pub fn ast_alg_sc_rule_c(idx: i64) -> i64 with Panic { ALG_SC_R_C[idx as usize] }
+pub fn ast_alg_sc_set_norm_mult(slot: i64, v: i64) with Mut, Panic {
+    if slot >= 0 && slot < 64 { ALG_SC_NORM_MULT[slot as usize] = v }
+}
+pub fn ast_alg_sc_norm_mult(slot: i64) -> i64 with Panic {
+    if slot >= 0 && slot < 64 { ALG_SC_NORM_MULT[slot as usize] } else { 0 }
+}
 
 // ---- ADR-046 Effect operation continuation multiplicity side-table ----
 // Mode codes: 0 = unannotated [0..1], 1 = @resumes(once) [1..1],
@@ -4049,6 +4057,119 @@ pub fn ast_fx_op_mult_lookup(eff_name: Name, op_name: Name) -> i64 with Panic, D
     0
 }
 
+// ---- ADR-047 Triad Integrity side-tables (@finite_epistemic & @fault_tolerant) ----
+pub var PARSER_NEXT_FINITE_EPI_ACTIVE: bool = false
+pub var PARSER_NEXT_TMR_DOMAIN: i64 = 0  // 0 = none, 1 = datapath, 2 = overbroad (full/voter/control)
+
+pub var FINITE_EPI_FN_COUNT: i64 = 0
+pub var FINITE_EPI_FN_HASHES: [i64; 512] = [0; 512]
+pub var FINITE_EPI_FN_H2: [i64; 512] = [0; 512]
+pub var FINITE_EPI_FN_START: [i64; 512] = [0; 512]
+pub var FINITE_EPI_FN_END: [i64; 512] = [0; 512]
+
+pub var TMR_FN_COUNT: i64 = 0
+pub var TMR_FN_HASHES: [i64; 512] = [0; 512]
+pub var TMR_FN_H2: [i64; 512] = [0; 512]
+pub var TMR_FN_LEN: [i64; 512] = [0; 512]
+pub var TMR_FN_START: [i64; 512] = [0; 512]
+pub var TMR_FN_END: [i64; 512] = [0; 512]
+pub var TMR_FN_DOMAIN: [i64; 512] = [0; 512]
+
+pub fn ast_finite_epi_clear_pending() with Mut {
+    PARSER_NEXT_FINITE_EPI_ACTIVE = false
+}
+
+pub fn ast_tmr_clear_pending() with Mut {
+    PARSER_NEXT_TMR_DOMAIN = 0
+}
+
+pub fn ast_finite_epi_record_fn(name: Name, span: Span) with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    let h2 = ast_fx_name_hash2(name)
+    var i: i64 = 0
+    while i < FINITE_EPI_FN_COUNT {
+        if FINITE_EPI_FN_HASHES[i as usize] == h && FINITE_EPI_FN_H2[i as usize] == h2
+            && FINITE_EPI_FN_START[i as usize] == span.start && FINITE_EPI_FN_END[i as usize] == span.end {
+            return
+        }
+        i = i + 1
+    }
+    if FINITE_EPI_FN_COUNT < 512 {
+        let k = FINITE_EPI_FN_COUNT
+        FINITE_EPI_FN_HASHES[k as usize] = h
+        FINITE_EPI_FN_H2[k as usize] = h2
+        FINITE_EPI_FN_START[k as usize] = span.start
+        FINITE_EPI_FN_END[k as usize] = span.end
+        FINITE_EPI_FN_COUNT = k + 1
+    }
+}
+
+pub fn ast_finite_epi_find_at(name: Name, span: Span) -> bool with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    let h2 = ast_fx_name_hash2(name)
+    var i: i64 = 0
+    while i < FINITE_EPI_FN_COUNT {
+        if FINITE_EPI_FN_HASHES[i as usize] == h && FINITE_EPI_FN_H2[i as usize] == h2
+            && FINITE_EPI_FN_START[i as usize] == span.start && FINITE_EPI_FN_END[i as usize] == span.end {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn ast_tmr_record_fn(name: Name, span: Span, domain: i64) with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    let h2 = ast_fx_name_hash2(name)
+    var i: i64 = 0
+    while i < TMR_FN_COUNT {
+        if TMR_FN_HASHES[i as usize] == h && TMR_FN_H2[i as usize] == h2
+            && TMR_FN_START[i as usize] == span.start && TMR_FN_END[i as usize] == span.end {
+            TMR_FN_DOMAIN[i as usize] = domain
+            return
+        }
+        i = i + 1
+    }
+    if TMR_FN_COUNT < 512 {
+        let k = TMR_FN_COUNT
+        TMR_FN_HASHES[k as usize] = h
+        TMR_FN_H2[k as usize] = h2
+        TMR_FN_LEN[k as usize] = name.len
+        TMR_FN_START[k as usize] = span.start
+        TMR_FN_END[k as usize] = span.end
+        TMR_FN_DOMAIN[k as usize] = domain
+        TMR_FN_COUNT = k + 1
+    }
+}
+
+pub fn ast_tmr_find_at(name: Name, span: Span) -> i64 with Mut, Panic, Div {
+    let h = ast_name_hash(name)
+    let h2 = ast_fx_name_hash2(name)
+    var i: i64 = 0
+    while i < TMR_FN_COUNT {
+        if TMR_FN_HASHES[i as usize] == h && TMR_FN_H2[i as usize] == h2
+            && TMR_FN_START[i as usize] == span.start && TMR_FN_END[i as usize] == span.end {
+            return TMR_FN_DOMAIN[i as usize]
+        }
+        i = i + 1
+    }
+    0
+}
+
+pub fn ast_tmr_has_fn_name(name: Name) -> bool with Mut, Panic, Div {
+    if TMR_FN_COUNT == 0 { return false }
+    let h = ast_name_hash(name)
+    let h2 = ast_fx_name_hash2(name)
+    var i: i64 = 0
+    while i < TMR_FN_COUNT {
+        if TMR_FN_HASHES[i as usize] == h && TMR_FN_H2[i as usize] == h2 && TMR_FN_LEN[i as usize] == name.len {
+            if TMR_FN_DOMAIN[i as usize] == 1 { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
 pub fn ast_rev_reset() with Mut {
     REV_FN_COUNT = 0
     REV_FN_SYNTH_COUNT = 0
@@ -4056,7 +4177,11 @@ pub fn ast_rev_reset() with Mut {
     ALG_SC_COUNT = 0
     ALG_SC_RULE_COUNT = 0
     FX_OP_MULT_COUNT = 0
+    FINITE_EPI_FN_COUNT = 0
+    TMR_FN_COUNT = 0
     ast_spatial_clear_pending()
+    ast_finite_epi_clear_pending()
+    ast_tmr_clear_pending()
 }
 
 pub fn ast_rev_mark_fn(name: Name, span: Span) with Mut, Panic, Div {
