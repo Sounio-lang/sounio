@@ -166,14 +166,14 @@ def prod106Limbs (ma mb : Nat) : Nat × Nat × Nat × Nat :=
   (p0, p1, p2, p3)
 
 private theorem hmul_lt_nat {x y bx by_ : Nat} (hx : x < bx) (hy : y < by_) : x * y < bx * by_ := by
-  have h1 : x * y < bx * y := Nat.mul_lt_mul_of_pos_right hx (Nat.zero_lt_of_lt hy)
-  have h2 : bx * y ≤ bx * (by_ - 1) := Nat.mul_le_mul_left bx (Nat.le_pred_of_lt hy)
-  have h3 : bx * (by_ - 1) < bx * by_ := by
-    have hp : 0 < by_ := Nat.zero_lt_of_lt hy
-    have hbpos : 0 < bx := Nat.zero_lt_of_lt hx
-    rw [← Nat.sub_add_cancel hp, Nat.mul_add, Nat.mul_one]
-    omega
-  exact Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le h1 h2) (Nat.le_of_lt h3)
+  have hbx : 0 < bx := by omega
+  have hby : 0 < by_ := by omega
+  by_cases hy0 : y = 0
+  · subst hy0
+    rw [Nat.mul_zero]
+    exact Nat.mul_pos hbx hby
+  · have hypos : 0 < y := by omega
+    exact Nat.lt_trans (Nat.mul_lt_mul_of_pos_right hx hypos) (Nat.mul_lt_mul_of_pos_left hy hbx)
 
 theorem prod106_four_limb30_exact (ma mb : Nat) (ha : ma < 2 ^ 53) (hb : mb < 2 ^ 53) :
     let (p0, p1, p2, p3) := prod106Limbs ma mb
@@ -181,14 +181,14 @@ theorem prod106_four_limb30_exact (ma mb : Nat) (ha : ma < 2 ^ 53) (hb : mb < 2 
     p0 + p1 * 2 ^ 30 + p2 * 2 ^ 60 + p3 * 2 ^ 90 = ma * mb := by
   unfold prod106Limbs
   dsimp only
-  set a0 := ma % 2 ^ 15
-  set a1 := (ma / 2 ^ 15) % 2 ^ 15
-  set a2 := (ma / 2 ^ 15 / 2 ^ 15) % 2 ^ 15
-  set a3 := ma / 2 ^ 15 / 2 ^ 15 / 2 ^ 15
-  set b0 := mb % 2 ^ 15
-  set b1 := (mb / 2 ^ 15) % 2 ^ 15
-  set b2 := (mb / 2 ^ 15 / 2 ^ 15) % 2 ^ 15
-  set b3 := mb / 2 ^ 15 / 2 ^ 15 / 2 ^ 15
+  let a0 := ma % 2 ^ 15
+  let a1 := (ma / 2 ^ 15) % 2 ^ 15
+  let a2 := (ma / 2 ^ 15 / 2 ^ 15) % 2 ^ 15
+  let a3 := ma / 2 ^ 15 / 2 ^ 15 / 2 ^ 15
+  let b0 := mb % 2 ^ 15
+  let b1 := (mb / 2 ^ 15) % 2 ^ 15
+  let b2 := (mb / 2 ^ 15 / 2 ^ 15) % 2 ^ 15
+  let b3 := mb / 2 ^ 15 / 2 ^ 15 / 2 ^ 15
   have hma_eq : ma = a0 + a1 * 2 ^ 15 + a2 * 2 ^ 30 + a3 * 2 ^ 45 := by omega
   have hmb_eq : mb = b0 + b1 * 2 ^ 15 + b2 * 2 ^ 30 + b3 * 2 ^ 45 := by omega
   have hexpand : ma * mb =
@@ -199,9 +199,14 @@ theorem prod106_four_limb30_exact (ma mb : Nat) (ha : ma < 2 ^ 53) (hb : mb < 2 
       (a1 * b3 + a2 * b2 + a3 * b1) * 2 ^ 60 +
       (a2 * b3 + a3 * b2) * 2 ^ 75 +
       (a3 * b3) * 2 ^ 90 := by
-    conv_lhs => rw [hma_eq, hmb_eq]
-    simp only [Nat.add_mul, Nat.mul_add, mul_pow_pair, mul_pow_right, mul_pow_left]
-    rw [Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.add_mul]
+    rw [show ma * mb = (a0 + a1 * 2 ^ 15 + a2 * 2 ^ 30 + a3 * 2 ^ 45) *
+        (b0 + b1 * 2 ^ 15 + b2 * 2 ^ 30 + b3 * 2 ^ 45) by rw [hma_eq, hmb_eq]]
+    simp only [Nat.add_mul, Nat.mul_add]
+    rw [mul_pow_pair a1 _ b1, mul_pow_pair a1 _ b2, mul_pow_pair a1 _ b3,
+        mul_pow_pair a2 _ b1, mul_pow_pair a2 _ b2, mul_pow_pair a2 _ b3,
+        mul_pow_pair a3 _ b1, mul_pow_pair a3 _ b2, mul_pow_pair a3 _ b3,
+        mul_pow_right a0 b1, mul_pow_right a0 b2, mul_pow_right a0 b3,
+        mul_pow_left a1 _ b0, mul_pow_left a2 _ b0, mul_pow_left a3 _ b0]
     omega
   have hrecon :
       ((a0 * b0 + (a0 * b1 + a1 * b0) % 2 ^ 15 * 2 ^ 15) % 2 ^ 30) +
@@ -227,6 +232,7 @@ theorem prod106_four_limb30_exact (ma mb : Nat) (ha : ma < 2 ^ 53) (hb : mb < 2 
     have h1 := hmul_lt_nat ha hb
     have h106 : 2 ^ 53 * 2 ^ 53 = 2 ^ 106 := by decide
     omega
+  dsimp only [a0, a1, a2, a3, b0, b1, b2, b3] at hrecon
   refine ⟨Nat.mod_lt _ (by decide), Nat.mod_lt _ (by decide), Nat.mod_lt _ (by decide), ?_, hrecon⟩
   omega
 
@@ -318,26 +324,38 @@ theorem f64_dot_five_limb_split_exact (a b : FiniteF64) :
   have hsha := f64Shift_le_2045 a
   have hshb := f64Shift_le_2045 b
   have hbd := dot_limb_index_in_bounds (f64Shift a) (f64Shift b) hsha hshb
-  set sh := f64Shift a + f64Shift b
-  set c0 := sh / 30
-  set rem := sh % 30
+  let sh := f64Shift a + f64Shift b
+  let c0 := sh / 30
+  let rem := sh % 30
   have hc0 : c0 < LIMB_COUNT_DOT := by omega
   have hc1 : c0 + 1 < LIMB_COUNT_DOT := by omega
   have hc2 : c0 + 2 < LIMB_COUNT_DOT := by omega
   have hc3 : c0 + 3 < LIMB_COUNT_DOT := by omega
   have hc4 : c0 + 4 < LIMB_COUNT_DOT := by omega
-  have hp := prod106_four_limb30_exact (f64Mant a) (f64Mant b) (f64Mant_lt a) (f64Mant_lt b)
+  let pl := prod106Limbs (f64Mant a) (f64Mant b)
+  have hp : pl.1 < 2 ^ 30 ∧ pl.2.1 < 2 ^ 30 ∧ pl.2.2.1 < 2 ^ 30 ∧ pl.2.2.2 < 2 ^ 16 ∧
+      pl.1 + pl.2.1 * 2 ^ 30 + pl.2.2.1 * 2 ^ 60 + pl.2.2.2 * 2 ^ 90 = f64Mant a * f64Mant b :=
+    prod106_four_limb30_exact (f64Mant a) (f64Mant b) (f64Mant_lt a) (f64Mant_lt b)
   rcases hp with ⟨hp0, hp1, hp2, hp3, hprod_eq⟩
-  set pl := prod106Limbs (f64Mant a) (f64Mant b)
   have hrem_lt : rem < 30 := Nat.mod_lt _ (by decide)
-  have hdl := dot_five_limb_shift_exact pl.1 pl.2.1 pl.2.2.1 pl.2.2.2 rem hp0 hp1 hp2 hp3 hrem_lt
+  let dl := dotFiveLimbs pl.1 pl.2.1 pl.2.2.1 pl.2.2.2 rem
+  have hdl : dl.1 < 2 ^ 30 ∧ dl.2.1 < 2 ^ 30 ∧ dl.2.2.1 < 2 ^ 30 ∧ dl.2.2.2.1 < 2 ^ 30 ∧ dl.2.2.2.2 < 2 ^ 16 ∧
+      pl.1 * 2 ^ rem < 2 ^ 59 ∧ pl.2.1 * 2 ^ rem < 2 ^ 59 ∧ pl.2.2.1 * 2 ^ rem < 2 ^ 59 ∧ pl.2.2.2 * 2 ^ rem < 2 ^ 45 ∧
+      dl.1 + dl.2.1 * 2 ^ 30 + dl.2.2.1 * 2 ^ 60 + dl.2.2.2.1 * 2 ^ 90 + dl.2.2.2.2 * 2 ^ 120 =
+        (pl.1 + pl.2.1 * 2 ^ 30 + pl.2.2.1 * 2 ^ 60 + pl.2.2.2 * 2 ^ 90) * 2 ^ rem :=
+    dot_five_limb_shift_exact pl.1 pl.2.1 pl.2.2.1 pl.2.2.2 rem hp0 hp1 hp2 hp3 hrem_lt
   rcases hdl with ⟨_, _, _, _, _, _, _, _, _, hshift_eq⟩
-  dsimp only
+  let s := f64SignMul (xor a.sign b.sign)
+  change val144
+    (merge144 (unitLimb144 c0 (s * Int.ofNat dl.1))
+      (merge144 (unitLimb144 (c0 + 1) (s * Int.ofNat dl.2.1))
+        (merge144 (unitLimb144 (c0 + 2) (s * Int.ofNat dl.2.2.1))
+          (merge144 (unitLimb144 (c0 + 3) (s * Int.ofNat dl.2.2.2.1))
+                    (unitLimb144 (c0 + 4) (s * Int.ofNat dl.2.2.2.2)))))) =
+    s * Int.ofNat (f64Mant a * f64Mant b * 2 ^ sh)
   rw [kulisch144_merge_val_hom, kulisch144_merge_val_hom, kulisch144_merge_val_hom,
       kulisch144_merge_val_hom, val144_unitLimb hc0, val144_unitLimb hc1,
       val144_unitLimb hc2, val144_unitLimb hc3, val144_unitLimb hc4]
-  set dl := dotFiveLimbs pl.1 pl.2.1 pl.2.2.1 pl.2.2.2 rem
-  set s := f64SignMul (xor a.sign b.sign)
   have hsh_decomp : sh = c0 * 30 + rem := (Nat.div_add_mod sh 30).symm.trans (by rw [Nat.mul_comm])
   have hpow_sh : 2 ^ sh = LIMB_BASE64 ^ c0 * 2 ^ rem := by
     have hmul30 : LIMB_BASE64 ^ c0 = 2 ^ (c0 * 30) := by
@@ -367,15 +385,22 @@ theorem f64_dot_five_limb_split_exact (a b : FiniteF64) :
         = (dl.1 + dl.2.1 * 2 ^ 30 + dl.2.2.1 * 2 ^ 60 + dl.2.2.2.1 * 2 ^ 90 + dl.2.2.2.2 * 2 ^ 120) *
             LIMB_BASE64 ^ c0 := by
           simp only [Nat.add_mul, mul_pow_right, mul_pow_left]
-          rw [Nat.mul_comm dl.1 (LIMB_BASE64 ^ c0)]
-          simp only [Nat.mul_comm (LIMB_BASE64 ^ c0)]
-          omega
       _ = ((pl.1 + pl.2.1 * 2 ^ 30 + pl.2.2.1 * 2 ^ 60 + pl.2.2.2 * 2 ^ 90) * 2 ^ rem) *
             LIMB_BASE64 ^ c0 := by rw [hshift_eq]
       _ = (f64Mant a * f64Mant b * 2 ^ rem) * LIMB_BASE64 ^ c0 := by rw [hprod_eq]
       _ = f64Mant a * f64Mant b * (LIMB_BASE64 ^ c0 * 2 ^ rem) := by
           rw [Nat.mul_assoc, Nat.mul_comm (2 ^ rem) (LIMB_BASE64 ^ c0)]
       _ = f64Mant a * f64Mant b * 2 ^ sh := by rw [hpow_sh]
+  have hm0 : Int.ofNat dl.1 * Int.ofNat (LIMB_BASE64 ^ c0) = Int.ofNat (dl.1 * LIMB_BASE64 ^ c0) :=
+    (Int.natCast_mul dl.1 (LIMB_BASE64 ^ c0)).symm
+  have hm1 : Int.ofNat dl.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 1)) = Int.ofNat (dl.2.1 * LIMB_BASE64 ^ (c0 + 1)) :=
+    (Int.natCast_mul dl.2.1 (LIMB_BASE64 ^ (c0 + 1))).symm
+  have hm2 : Int.ofNat dl.2.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 2)) = Int.ofNat (dl.2.2.1 * LIMB_BASE64 ^ (c0 + 2)) :=
+    (Int.natCast_mul dl.2.2.1 (LIMB_BASE64 ^ (c0 + 2))).symm
+  have hm3 : Int.ofNat dl.2.2.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 3)) = Int.ofNat (dl.2.2.2.1 * LIMB_BASE64 ^ (c0 + 3)) :=
+    (Int.natCast_mul dl.2.2.2.1 (LIMB_BASE64 ^ (c0 + 3))).symm
+  have hm4 : Int.ofNat dl.2.2.2.2 * Int.ofNat (LIMB_BASE64 ^ (c0 + 4)) = Int.ofNat (dl.2.2.2.2 * LIMB_BASE64 ^ (c0 + 4)) :=
+    (Int.natCast_mul dl.2.2.2.2 (LIMB_BASE64 ^ (c0 + 4))).symm
   have hint_eq :
       Int.ofNat dl.1 * Int.ofNat (LIMB_BASE64 ^ c0) +
       Int.ofNat dl.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 1)) +
@@ -383,7 +408,7 @@ theorem f64_dot_five_limb_split_exact (a b : FiniteF64) :
       Int.ofNat dl.2.2.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 3)) +
       Int.ofNat dl.2.2.2.2 * Int.ofNat (LIMB_BASE64 ^ (c0 + 4)) =
       Int.ofNat (f64Mant a * f64Mant b * 2 ^ sh) := by
-    simp only [← Int.natCast_mul, ← Int.natCast_add]
+    rw [hm0, hm1, hm2, hm3, hm4]
     exact congrArg Int.ofNat hnat_eq
   calc s * Int.ofNat dl.1 * Int.ofNat (LIMB_BASE64 ^ c0) +
        (s * Int.ofNat dl.2.1 * Int.ofNat (LIMB_BASE64 ^ (c0 + 1)) +
@@ -557,12 +582,12 @@ theorem tmr_single_fault_masked_and_flagged (v e : BitVec 64) (he : e ≠ 0#64) 
     rw [xor_cancel_left64 v e]
     exact or_xor_right_ne_zero he
   · unfold tmrStatus64
-    simp [hne, heq]
+    simp [hne]
   · unfold tmrSyndrome64
     rw [xor_cancel_right64 v e]
     exact or_xor_right_ne_zero he
   · unfold tmrStatus64
-    simp [hne, hne2, heq]
+    simp [hne2]
   · unfold tmrSyndrome64
     rw [xor_zero_self64 v, xor_cancel_right64 v e]
     intro heqz
@@ -573,7 +598,7 @@ theorem tmr_single_fault_masked_and_flagged (v e : BitVec 64) (he : e ≠ 0#64) 
     simp only [BitVec.getElem_or, BitVec.getElem_zero] at hbit ⊢
     cases he_i : e[i] <;> simp_all
   · unfold tmrStatus64
-    simp [hne, hne2, heq]
+    simp [hne2]
 
 theorem tmr_double_distinct_fault_detected_status_two
     (v e1 e2 : BitVec 64) (h1 : e1 ≠ 0#64) (h2 : e2 ≠ 0#64) (h12 : e1 ≠ e2) :
