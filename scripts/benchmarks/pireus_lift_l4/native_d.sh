@@ -28,11 +28,17 @@ case ${1:-} in
     cd "$dir"
     sha256sum -c "$here/native_d.sha256"
     ;;
+  compare)
+    cd "$dir"
+    sha256sum -c "$here/native_d.sha256"
+    ./events --compare-launch < oracle.bin | tee launch.log
+    awk -v csv=launch.csv -f "$here/native_d_launch.awk" launch.log
+    ;;
   run)
     cd "$dir"
     sha256sum -c "$here/native_d.sha256"
     ./events < oracle.bin | tee events.log
     awk -f "$here/native_d.awk" events.log
     ;;
-  *) echo "usage: $0 build|run DIR" >&2; exit 2 ;;
+  *) echo "usage: $0 build|run|compare DIR" >&2; exit 2 ;;
 esac

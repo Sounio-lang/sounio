@@ -1,19 +1,26 @@
 //@ run-pass
 //@ requires: madaros
 //@ expect-stdout: TIMED_LAUNCH_REFUSED
-use hetero::cuda_exec::{CudaExec, CudaTimedLaunch, ce_prepare_timed, ce_timed_launch_ms, ce_timed_d2h}
+use hetero::cuda_exec::{CudaExec, CudaTimedLaunch, ce_prepare_timed, ce_timed_launch_ms, ce_timed_d2h,
+    CudaQueue, CudaGraphApi, ce_queue, ce_graph_api, ce_enqueue, ce_graph_launch,
+    ce_graph_begin, ce_graph_finish, ce_queue_start, ce_queue_stop_ms}
 
-// The two hot calls must typecheck without Alloc. No driver required.
-fn check_refusal(t: &CudaTimedLaunch) -> bool with Mut, Panic {
+// The hot calls must typecheck without Alloc. No driver required.
+fn check_refusal(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi) -> bool with Mut, Panic {
     let nil = 0 as *mut u8
     if ce_timed_launch_ms(t, 0, 1, 32, nil) != 0.0 { return false }
+    if ce_enqueue(t, q, 1, 1, 32, nil) || ce_queue_start(t, q) { return false }
+    if ce_queue_stop_ms(t, q) != 0.0 || ce_graph_begin(api, q) { return false }
+    if ce_graph_finish(api, q, false) != 0 || ce_graph_launch(api, q, 1) { return false }
     ce_timed_d2h(t, nil, 0, 8) != 0
 }
 
 fn main() -> i32 with IO, Mut, Panic, Alloc, Div {
     let g = CudaExec { cuda: 0 as *mut u8, ok: false }
     let t = ce_prepare_timed(&g)
-    if t.ok || !check_refusal(&t) { return 1 }
+    let q = ce_queue(&g)
+    let api = ce_graph_api(&g)
+    if t.ok || q.ok || api.ok || !check_refusal(&t, &q, &api) { return 1 }
     println("TIMED_LAUNCH_REFUSED")
     0
 }

@@ -414,3 +414,148 @@ pub fn ce_timed_d2h(t: &CudaTimedLaunch, dst: *mut u8, src: i64, bytes: i64) -> 
     let copy = t.download as fn(i64, i64, i64) -> i32
     copy(dst as i64, src, bytes)
 }
+
+// Single-stream queue. Bind graph symbols separately so synchronous and
+// queued launches do not depend on graph support. One context per queue.
+pub struct CudaQueue {
+    stream: i64,
+    clear: *mut u8,
+    synchronize: *mut u8,
+    destroy: *mut u8,
+    pub ok: bool,
+}
+
+pub fn ce_queue(exec: &CudaExec) -> CudaQueue with Alloc, Mut, Panic {
+    let nil = 0 as *mut u8
+    var q = CudaQueue { stream: 0, clear: nil, synchronize: nil, destroy: nil, ok: false }
+    if !exec.ok { return q }
+    let raw = ce_sym(exec, "cuStreamCreate")
+    q.clear = ce_sym(exec, "cuMemsetD8Async")
+    q.synchronize = ce_sym(exec, "cuStreamSynchronize")
+    q.destroy = ce_sym(exec, "cuStreamDestroy_v2")
+    if (raw as i64) == 0 || (q.clear as i64) == 0 || (q.synchronize as i64) == 0
+        || (q.destroy as i64) == 0 { return q }
+    let create = raw as fn(*mut u8, i32) -> i32
+    let cell = heap_alloc(8)
+    if create(cell, 1) != 0 { return q }
+    q.stream = read_i64(cell as *mut i64, 0)
+    q.ok = q.stream != 0
+    q
+}
+
+pub fn ce_queue_wait(q: &CudaQueue) -> bool with Mut, Panic {
+    if !q.ok { return false }
+    let wait = q.synchronize as fn(i64) -> i32
+    wait(q.stream) == 0
+}
+
+pub fn ce_queue_fill(q: &CudaQueue, dst: i64, value: i32, bytes: i64) -> bool with Mut, Panic {
+    if !q.ok || bytes < 0 { return false }
+    let fill = q.clear as fn(i64, i32, i64, i64) -> i32
+    fill(dst, value, bytes, q.stream) == 0
+}
+
+pub fn ce_queue_close(q: &!CudaQueue) -> bool with Mut, Panic {
+    if !q.ok { return false }
+    let destroy = q.destroy as fn(i64) -> i32
+    if destroy(q.stream) != 0 { return false }
+    q.ok = false
+    true
+}
+
+pub fn ce_enqueue(t: &CudaTimedLaunch, q: &CudaQueue, kernel: i64, grid: i64,
+    block: i64, params: *mut u8) -> bool with Mut, Panic {
+    if !t.ok || !q.ok { return false }
+    let launch = t.launch as fn(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i32
+    launch(kernel, grid, 1, 1, block, 1, 1, 0, q.stream, params as i64, 0) == 0
+}
+
+pub fn ce_queue_start(t: &CudaTimedLaunch, q: &CudaQueue) -> bool with Mut, Panic {
+    if !t.ok || !q.ok { return false }
+    let record = t.record as fn(i64, i64) -> i32
+    record(t.start, q.stream) == 0
+}
+
+pub fn ce_queue_stop_ms(t: &CudaTimedLaunch, q: &CudaQueue) -> f64 with Mut, Panic {
+    if !t.ok || !q.ok { return 0.0 }
+    let record = t.record as fn(i64, i64) -> i32
+    let sync_stop = t.sync_stop as fn(i64) -> i32
+    let elapsed = t.elapsed as fn(*mut u8, i64, i64) -> i32
+    if record(t.stop, q.stream) != 0 { return 0.0 }
+    if sync_stop(t.stop) != 0 { return 0.0 }
+    if elapsed(t.cell, t.start, t.stop) != 0 { return 0.0 }
+    f32_bits_to_f64(read_i64(t.cell as *mut i64, 0) & 4294967295)
+}
+
+pub struct CudaGraphApi {
+    begin_capture: *mut u8,
+    end_capture: *mut u8,
+    instantiate: *mut u8,
+    upload: *mut u8,
+    replay: *mut u8,
+    destroy: *mut u8,
+    release: *mut u8,
+    cell: *mut u8,
+    pub ok: bool,
+}
+
+pub fn ce_graph_api(exec: &CudaExec) -> CudaGraphApi with Alloc, Mut, Panic {
+    let nil = 0 as *mut u8
+    var api = CudaGraphApi { begin_capture: nil, end_capture: nil, instantiate: nil,
+        upload: nil, replay: nil, destroy: nil, release: nil, cell: nil, ok: false }
+    if !exec.ok { return api }
+    api.begin_capture = ce_sym(exec, "cuStreamBeginCapture_v2")
+    api.end_capture = ce_sym(exec, "cuStreamEndCapture")
+    api.instantiate = ce_sym(exec, "cuGraphInstantiateWithFlags")
+    api.upload = ce_sym(exec, "cuGraphUpload")
+    api.replay = ce_sym(exec, "cuGraphLaunch")
+    api.destroy = ce_sym(exec, "cuGraphDestroy")
+    api.release = ce_sym(exec, "cuGraphExecDestroy")
+    api.cell = heap_alloc(8)
+    api.ok = (api.begin_capture as i64) != 0 && (api.end_capture as i64) != 0
+        && (api.instantiate as i64) != 0 && (api.upload as i64) != 0
+        && (api.replay as i64) != 0 && (api.destroy as i64) != 0
+        && (api.release as i64) != 0 && (api.cell as i64) != 0
+    api
+}
+
+pub fn ce_graph_begin(api: &CudaGraphApi, q: &CudaQueue) -> bool with Mut, Panic {
+    if !api.ok || !q.ok { return false }
+    let begin = api.begin_capture as fn(i64, i32) -> i32
+    begin(q.stream, 1) == 0
+}
+
+pub fn ce_graph_release(api: &CudaGraphApi, executable: i64) -> bool with Mut, Panic {
+    if !api.ok || executable == 0 { return false }
+    let release = api.release as fn(i64) -> i32
+    release(executable) == 0
+}
+
+// Always end a started capture, including on submission failure. Own the
+// graph only until instantiation. Charge upload and its fence to setup.
+pub fn ce_graph_finish(api: &CudaGraphApi, q: &CudaQueue, submitted: bool) -> i64 with Mut, Panic {
+    if !api.ok || !q.ok { return 0 }
+    let finish = api.end_capture as fn(i64, *mut u8) -> i32
+    let instantiate = api.instantiate as fn(*mut u8, i64, i64) -> i32
+    let destroy = api.destroy as fn(i64) -> i32
+    let upload = api.upload as fn(i64, i64) -> i32
+    if finish(q.stream, api.cell) != 0 { return 0 }
+    let graph = read_i64(api.cell as *mut i64, 0)
+    if graph == 0 { return 0 }
+    if !submitted { destroy(graph); return 0 }
+    let rc = instantiate(api.cell, graph, 0)
+    let freed = destroy(graph)
+    if rc != 0 { return 0 }
+    let executable = read_i64(api.cell as *mut i64, 0)
+    if freed != 0 || upload(executable, q.stream) != 0 || !ce_queue_wait(q) {
+        ce_graph_release(api, executable)
+        return 0
+    }
+    executable
+}
+
+pub fn ce_graph_launch(api: &CudaGraphApi, q: &CudaQueue, executable: i64) -> bool with Mut, Panic {
+    if !api.ok || !q.ok || executable == 0 { return false }
+    let replay = api.replay as fn(i64, i64) -> i32
+    replay(executable, q.stream) == 0
+}

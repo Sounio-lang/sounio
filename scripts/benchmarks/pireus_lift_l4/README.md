@@ -208,3 +208,40 @@ oracle for both hosts. Run the two executables in ABBA order under one
 GPU allocation. The event interval includes any idle time between the
 first event and kernel submission. A change in this interval alone
 does not establish a change in kernel execution speed.
+
+### Comparing native launch strategies
+
+After the native build, use `"$bench/native_d.sh" compare "$work"` on
+the L4. This runs the same executable with `--compare-launch`. The
+original `run` command remains available. The comparison requires CUDA
+stream capture, graph instantiation with flags, upload and replay.
+
+Each timed group runs eight independent forward/inverse pairs in order.
+Each kernel still processes either 250 × 4000 or 4000 × 250 updates.
+Each inverse consumes its own forward result, with distinct output
+slices for all 16 launches. Before each group the driver fills the outputs
+with 0xa5 and fences the fill. After each group the host compares every
+forward result and every inverse, including status. Both operations are
+outside the timed interval. The five long-horizon checks use one pair
+per method, precision and panel.
+
+The synchronous host waits after each kernel on the default stream.
+The asynchronous host enqueues 16 kernels on one nonblocking stream
+and waits once. Replay uses the same stream and one preuploaded graph
+for those 16 kernels, also with one wait. Order rotates over 21 groups
+after two warmups per method. The graph is released after each shape.
+The capture API and queue must stay on the same thread and context.
+End every successful begin with ce_graph_finish, including failed
+submissions. Keep the captured buffers and modules alive through replay.
+
+The comparison writes launch.log and launch.csv. Repetitions 0 and 1
+are warmups. Host wall time includes event instrumentation and completion.
+Synchronous event time sums individual intervals. Other event times
+cover the entire group. The separate submission interval excludes the
+event calls and completion wait, and is unavailable for synchronous calls.
+Rates use the median host interval over 16 million updates. Per-kernel
+times divide the median group interval by 16. Setup lines measure one
+context and device allocation, shared timer, stream, graph symbols, both
+modules per panel, argument storage per shape, then capture through
+synchronized upload per graph. The first graph is a two-node validation
+graph and may incur one-time initialization. Setup is outside the medians.

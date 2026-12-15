@@ -1,7 +1,10 @@
 // Linux x86-64. Read the independent Q20 oracle from stdin.
 // CUDA event timing, with a synchronized host clock as a second measurement.
 use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_timed_d2h,
-    ce_arg, CudaTimedLaunch, ce_prepare_timed, ce_timed_launch_ms}
+    ce_arg, CudaTimedLaunch, ce_prepare_timed, ce_timed_launch_ms,
+    CudaQueue, CudaGraphApi, ce_queue, ce_queue_fill, ce_queue_wait, ce_queue_close,
+    ce_enqueue, ce_queue_start, ce_queue_stop_ms, ce_graph_api, ce_graph_begin,
+    ce_graph_finish, ce_graph_launch, ce_graph_release}
 use hetero::probe_cuda::{pb_cstr}
 
 fn d_params(dst: i64, src: i64, steps: i64, n: i64) -> *mut u8 with Alloc, Mut {
@@ -97,6 +100,179 @@ fn d_panel(g: &CudaExec, t: &CudaTimedLaunch, stress: bool, expected: i64, fwd: 
     true
 }
 
+// Eight distinct forward/inverse pairs per timed group. Each inverse
+// consumes its own forward result. Long-horizon checks use a single pair.
+struct DGroup {
+    args: i64, count: i64, grid: i64, ff: i64, rr: i64,
+    fwd: i64, rev: i64, n: i64, idx: i64,
+}
+
+fn d_submit(t: &CudaTimedLaunch, q: &CudaQueue, batch: &DGroup) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < batch.count {
+        let pf = read_i64(batch.args, i * 2) as *mut u8
+        let pr = read_i64(batch.args, i * 2 + 1) as *mut u8
+        if !ce_enqueue(t, q, batch.ff, batch.grid, 32, pf) { return false }
+        if !ce_enqueue(t, q, batch.rr, batch.grid, 32, pr) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn d_sync_group(t: &CudaTimedLaunch, batch: &DGroup) -> i64 with Mut, Panic, Div {
+    var i: i64 = 0
+    var total: i64 = 0
+    while i < batch.count {
+        let pf = read_i64(batch.args, i * 2) as *mut u8
+        let pr = read_i64(batch.args, i * 2 + 1) as *mut u8
+        let f = ce_timed_launch_ms(t, batch.ff, batch.grid, 32, pf)
+        let r = ce_timed_launch_ms(t, batch.rr, batch.grid, 32, pr)
+        if f <= 0.0 || r <= 0.0 { return 0 }
+        total = total + ((f + r) * 1000000.0) as i64
+        i = i + 1
+    }
+    total
+}
+
+fn d_trial(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi, batch: &DGroup,
+    graph: i64, method: i64, ts: i64, host: i64, expected: i64, stress: bool,
+    mode: i64, rep: i64) -> bool with IO, Mut, Alloc, Panic, Div {
+    let size = batch.n * 48
+    if !ce_queue_fill(q, batch.fwd, 165, batch.count * size) { return false }
+    if !ce_queue_fill(q, batch.rev, 165, batch.count * size) { return false }
+    if !ce_queue_wait(q) { return false }
+    var device: i64 = 0
+    var submit: i64 = 0
+    let start = d_clock(ts)
+    if method == 0 {
+        device = d_sync_group(t, batch)
+    } else {
+        if !ce_queue_start(t, q) { return false }
+        let before = d_clock(ts)
+        if method == 1 {
+            if !d_submit(t, q, batch) { return false }
+        } else {
+            if !ce_graph_launch(api, q, graph) { return false }
+        }
+        submit = d_clock(ts) - before
+        device = (ce_queue_stop_ms(t, q) * 1000000.0) as i64
+    }
+    let wall = d_clock(ts) - start
+    if start < 0 || wall <= 0 || device <= 0 { return false }
+    var i: i64 = 0
+    while i < batch.count {
+        if !d_compare(t, batch.fwd + i * size, host, expected, batch.n, batch.idx, stress) {
+            println("CPU_DIFF"); return false
+        }
+        if !d_compare(t, batch.rev + i * size, host, expected, batch.n, 0 - 1, stress) {
+            println("REV_DIFF"); return false
+        }
+        i = i + 1
+    }
+    if batch.count > 1 {
+        print("GROUP "); print_int(batch.n); print(" "); print_int(mode)
+        print(" "); print_int(method); print(" "); print_int(rep)
+        print(" "); print_int(device); print(" "); print_int(wall)
+        print(" "); print_int(submit); println("")
+    }
+    true
+}
+
+fn d_methods(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi, batch: &DGroup,
+    ts: i64, host: i64, expected: i64, stress: bool, mode: i64) -> bool with IO, Mut, Alloc, Panic, Div {
+    let start = d_clock(ts)
+    if !ce_graph_begin(api, q) { println("CAPTURE_FAIL"); return false }
+    let submitted = d_submit(t, q, batch)
+    let graph = ce_graph_finish(api, q, submitted)
+    let elapsed = d_clock(ts) - start
+    if graph == 0 { println("INSTANTIATE_FAIL"); return false }
+    print("GRAPH_NS "); print_int(batch.n); print(" "); print_int(batch.idx)
+    print(" "); print_int(mode); print(" "); print_int(elapsed); println("")
+    let reps = if batch.count == 1 { 1 } else { 23 }
+    var rep: i64 = 0
+    while rep < reps {
+        var order: i64 = 0
+        while order < 3 {
+            let method = (rep + order + mode) % 3
+            if !d_trial(t, q, api, batch, graph, method, ts, host, expected, stress, mode, rep) {
+                ce_graph_release(api, graph)
+                return false
+            }
+            order = order + 1
+        }
+        rep = rep + 1
+    }
+    ce_graph_release(api, graph)
+}
+
+fn d_group_panel(g: &CudaExec, t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi,
+    stress: bool, expected: i64, fwd: i64, rev: i64, host: i64, ts: i64) -> bool with IO, Mut, Div, Panic, Alloc {
+    let load_start = d_clock(ts)
+    let fixed = read_file(if stress { "pure-stress.ptx" } else { "pure-normal.ptx" })
+    let mixed = read_file(if stress { "native-stress.ptx" } else { "native-normal.ptx" })
+    if str_len(fixed) < 1000 || str_len(mixed) < 1000 { return false }
+    let m0 = ce_module(g, pb_cstr(fixed))
+    let m1 = ce_module(g, pb_cstr(mixed))
+    if m0 == 0 || m1 == 0 { return false }
+    let f0 = ce_function(g, m0, "lift_fwd")
+    let f1 = ce_function(g, m1, "lift_fwd")
+    let r0 = ce_function(g, m0, "lift_rev")
+    let r1 = ce_function(g, m1, "lift_rev")
+    if f0 == 0 || f1 == 0 || r0 == 0 || r1 == 0 { return false }
+    let loaded = d_clock(ts) - load_start
+    print("MODULES_NS "); print_int(loaded); println("")
+    var horizons: [i64; 7] = [1, 250, 4000, 1000000, 10000000, 4000, 250]
+    var h: i64 = 0
+    while h < 7 {
+        let n = if h == 5 { 250 } else if h == 6 { 4000 } else { 256 }
+        let steps = horizons[h as usize]
+        let idx = if h == 5 { 2 } else if h == 6 { 1 } else { h }
+        let count = if h < 5 { 1 } else { 8 }
+        let start = d_clock(ts)
+        let args = heap_alloc(count * 16) as i64
+        var i: i64 = 0
+        while i < count {
+            let dst = fwd + i * n * 48
+            write_i64(args, i * 2, d_params(dst, 0, steps, n) as i64)
+            write_i64(args, i * 2 + 1, d_params(rev + i * n * 48, dst, steps, n) as i64)
+            i = i + 1
+        }
+        let prepared = d_clock(ts) - start
+        print("ARGS_NS "); print_int(n); print(" "); print_int(prepared); println("")
+        var mode: i64 = 0
+        while mode < 2 {
+            let ff = if mode == 0 { f0 } else { f1 }
+            let rr = if mode == 0 { r0 } else { r1 }
+            let batch = DGroup { args: args, count: count, grid: (n + 31) / 32,
+                ff: ff, rr: rr, fwd: fwd, rev: rev, n: n, idx: idx }
+            if !d_methods(t, q, api, &batch, ts, host, expected, stress, mode) { return false }
+            mode = mode + 1
+        }
+        print("PASS "); print_int(n); print(" "); print_int(steps); println("")
+        h = h + 1
+    }
+    true
+}
+
+fn d_groups(g: &CudaExec, t: &CudaTimedLaunch, expected: i64, fwd: i64, rev: i64, host: i64,
+    ts: i64) -> i32 with IO, Mut, Div, Panic, Alloc {
+    let start = d_clock(ts)
+    var q = ce_queue(g)
+    let ready = d_clock(ts)
+    let api = ce_graph_api(g)
+    let end = d_clock(ts)
+    if !q.ok || !api.ok { println("QUEUE_API_FAIL"); return 8 }
+    print("QUEUE_NS "); print_int(ready - start); println("")
+    print("GRAPH_API_NS "); print_int(end - ready); println("")
+    println("NORMAL")
+    if !d_group_panel(g, t, &q, &api, false, expected, fwd, rev, host, ts) { return 9 }
+    println("STRESS")
+    if !d_group_panel(g, t, &q, &api, true, expected + 61440, fwd, rev, host, ts) { return 10 }
+    if !ce_queue_close(&!q) { return 11 }
+    println("GROUPS_PASS")
+    0
+}
+
 fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
     let expected = heap_alloc(122880) as i64
     let host = heap_alloc(192000) as i64
@@ -108,13 +284,23 @@ fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
         if got <= 0 { println("ORACLE_SHORT"); return 2 }
         done = done + got
     }
+    let groups = arg_count() > 0 && get_arg(0) == "--compare-launch"
+    let init = d_clock(ts)
     let gpu = ce_open()
     if !gpu.ok { println("NO_GPU"); return 3 }
-    let fwd = ce_alloc(&gpu, 192000)
-    let rev = ce_alloc(&gpu, 192000)
+    let bytes = if groups { 1536000 } else { 192000 }
+    let fwd = ce_alloc(&gpu, bytes)
+    let rev = ce_alloc(&gpu, bytes)
     if fwd == 0 || rev == 0 { return 4 }
+    let before = d_clock(ts)
     let timer = ce_prepare_timed(&gpu)
     if !timer.ok { println("TIMER_FAIL"); return 7 }
+    if groups {
+        let ready = d_clock(ts)
+        print("CONTEXT_BUFFERS_NS "); print_int(before - init); println("")
+        print("TIMER_NS "); print_int(ready - before); println("")
+        return d_groups(&gpu, &timer, expected, fwd, rev, host, ts)
+    }
     println("NORMAL")
     if !d_panel(&gpu, &timer, false, expected, fwd, rev, host, ts) { return 5 }
     println("STRESS")
