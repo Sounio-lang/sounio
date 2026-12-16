@@ -18,3 +18,4 @@ import Det.Binary32Correct
 import Det.Gfx1201
 import Det.Binary32DivSqrt
 import Det.Binary32DivSqrtNearest
+import Det.Binary32TwoRules

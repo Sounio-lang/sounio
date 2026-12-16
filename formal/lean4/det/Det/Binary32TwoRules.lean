@@ -100,6 +100,24 @@ theorem twoRules_iff (s : Bool) (M : Nat) (E : Int) (hm : 0 < M) :
   · simpa [hw] using (show ¬ (roundFin A s M E ≠ roundFin B s M E) from
       fun ne => ne (by simpa [hw] using h))
 
+/-- DAZ and exact arithmetic precede this single final rounding in add, sub,
+mul and fma. The zero, infinity and NaN branches are common to both rules. -/
+def exactWindow : V → Prop
+  | .fin _ m e => 0 < m ∧ window m e
+  | _ => False
+
+theorem roundV_separates (v : V) : roundV A v ≠ roundV B v ↔ exactWindow v := by
+  cases v with
+  | fin s m e =>
+    cases m with
+    | zero => simp [roundV, exactWindow]
+    | succ n => simpa [roundV, exactWindow] using twoRules_iff s (n+1) e (by omega)
+  | _ => simp [roundV, exactWindow]
+
+theorem boundary_words (s : Bool) :
+    minBits s = (if s then 0x80800000 else 0x00800000) ∧
+    mkZero s = (if s then 0x80000000 else 0x00000000) := by cases s <;> decide
+
 private theorem finSafe (s : Bool) (M : Nat) (E : Int)
     (safe : ∀ p, roundFin A s M E ≠ minBits p) :
     roundFin A s M E = roundFin B s M E := by
@@ -372,6 +390,16 @@ theorem calculus_certificate (rest : RefSem) (vendor : Nat → List Bits → Bit
   have agree := fun c hc => clear_call rest c (h c hc)
   exact ⟨(termTrace _ vendor env e).replay _ agree, agree⟩
 
+#print axioms carry_iff
+#print axioms nonTiny
+#print axioms roundV_separates
+#print axioms boundary_words
+#print axioms finSafe
+#print axioms decodedGrid
+#print axioms roundSafe
+#print axioms special_right
+#print axioms special_of
+#print axioms add_all
 #print axioms twoRules
 #print axioms twoRules_iff
 #print axioms sumGrid
