@@ -121,9 +121,8 @@ private theorem decodedGrid (a : Bits) (ha : IsFin a) : V.Above (-149) (decode a
     · exact (hi ((unpack a).s == 1) (by simp [decode, he, hm])).elim
     · exact (hn (by simp [decode, he, hm])).elim
   · by_cases hz : (unpack a).e = 0
-    · simp [decode, he, hz, V.Above]
+    · simp [decode, hz, V.Above]
     · simp [decode, he, hz, V.Above]; omega
-      simp [V.Above]; simp at h; omega
 
 theorem sumGrid (a b : Bits) (ha : IsFin a) (hb : IsFin b) :
     V.Above (-149) (sumV (decode a) (decode b)) :=
@@ -201,21 +200,25 @@ abbrev Call := Prim × List Bits
 def Clear (r : RefSem) (c : Call) : Prop :=
   c.1 = .mul ∨ c.1 = .fma ∨ c.1 = .div → ∀ s, r c.1 c.2 ≠ minBits s
 
+private theorem special_right (t : Tininess) (v w : V)
+    (h : w = .nan ∨ ∃ s, w = .inf s) :
+    roundV t (sumV v w) = roundV A (sumV v w) := by
+  rcases h with h | ⟨s,h⟩ <;> subst w <;> cases v with
+  | fin _ m _ => cases m <;> rfl
+  | inf q => cases q <;> first | rfl | cases s <;> rfl
+  | _ => rfl
+
+private theorem special_of (a : Bits) (h : ¬ IsFin a) :
+    decode a = .nan ∨ ∃ s, decode a = .inf s := by
+  cases hd : decode a <;> simp_all [IsFin]
+
 private theorem add_all (a b : Bits) : add A a b = add B a b := by
-  by_cases ha : IsFin a
-  · by_cases hb : IsFin b
-    · exact add_rules _ _ ha hb
-    · unfold add sumV
-      cases h : decode b <;> cases g : decode a <;>
-        simp [IsFin, h] at hb <;>
-        simp [V.norm, sumV0, roundV] <;>
-        (repeat' split) <;> rfl
-  · rw [add_comm A, add_comm B]
-    unfold add sumV
-    cases h : decode a <;> cases g : decode b <;>
-      simp [IsFin, h] at ha <;>
-      simp [V.norm, sumV0, roundV] <;>
-      (repeat' split) <;> rfl
+  by_cases hb : IsFin b
+  · by_cases ha : IsFin a
+    · exact add_rules a b ha hb
+    · rw [add_comm A, add_comm B]
+      exact (special_right B _ _ (special_of _ ha)).symm
+  · exact (special_right B _ _ (special_of _ hb)).symm
 
 theorem clear_call (rest : RefSem) (c : Call) (h : Clear (rules A rest) c) :
     rules A rest c.1 c.2 = rules B rest c.1 c.2 := by
