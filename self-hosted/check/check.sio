@@ -2192,6 +2192,7 @@ fn ns_summary_has_def(sig_id: i64) -> bool with Mut, Panic, Div {
 
 fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     var fd = FnDef {
+        is_persistent: false,
         name: empty_name(),
         params: None,
         return_type: None,
@@ -2359,6 +2360,7 @@ pub fn checker_new() -> Checker with Mut, Panic, Div, Alloc {
 var CHECK_EXPECTED_MONO_ENUM_IDX: i64 = -1
 
 pub fn checker_init_in_place(raw: *mut Checker) with Mut, Panic, Div, Alloc {
+    PERSIST_TOP_COUNT = 0
     // Fresh per Checker instance -- every entry point that allocates one
     // (check_modules_verdict_boot4_with_visibility et al.) calls this once
     // before its own collect-items pass, so this is the correct, single
@@ -21339,7 +21341,253 @@ fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier
     }
 }
 
+// HR10.2. Only indexed access to state/output is legal. The v1 body is
+// closed: no calls, references, globals, captures or indirect stores.
+// Local names are scoped to blocks, and cannot shadow either array.
+var PERSIST_UNSUPPORTED: bool = false
+
+pub fn checker_persistent_target(unsupported: bool) with Mut {
+    PERSIST_UNSUPPORTED = unsupported
+}
+
+var PERSIST_TOP_COUNT: i64 = 0
+var PERSIST_LOCAL_COUNT: i64 = 0
+var PERSIST_LOCALS: [Name; 128]
+// Positive bounds denote vector lengths, negative bounds denote the
+// exclusive limit of a zero-based loop variable. Zero denotes a scalar.
+var PERSIST_BOUNDS: [i64; 128] = [0; 128]
+
+fn persist_slot(n: Name) -> i64 with Mut, Panic, Div {
+    var i = PERSIST_LOCAL_COUNT
+    while i > 0 {
+        i = i - 1
+        if name_eq(PERSIST_LOCALS[i as usize], n) { return i }
+    }
+    0 - 1
+}
+
+fn persist_bind(n: Name, bound: i64) -> bool with Mut, Panic, Div {
+    if PERSIST_LOCAL_COUNT >= 128 || persist_slot(n) >= 0 { return false }
+    PERSIST_LOCALS[PERSIST_LOCAL_COUNT as usize] = n
+    PERSIST_BOUNDS[PERSIST_LOCAL_COUNT as usize] = bound
+    PERSIST_LOCAL_COUNT = PERSIST_LOCAL_COUNT + 1
+    true
+}
+
+fn persist_i64(t: &TypeExpr) -> bool with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return false }
+    match (*t).type_args { Some(_) => return false, None => {} }
+    name_eq_lit(checker_copy_string_list_to_name((*t).path.segments), "i64")
+}
+
+fn persist_vector(t: &TypeExpr) -> i64 with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeRefMut { return 0 }
+    match (*t).inner {
+        None => return 0,
+        Some(a) => {
+            if (*a).kind != TypeExprKind::TypeArray { return 0 }
+            match (*a).inner {
+                None => return 0,
+                Some(elem) => { if !persist_i64(&(*elem)) { return 0 } }
+            }
+            match (*a).array_size {
+                None => return 0,
+                Some(sz) => {
+                    if (*sz).kind == ExprKind::ExprIntLit && (*sz).int_val >= 1 && (*sz).int_val <= 16 { return (*sz).int_val }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn persist_signature(fd: &FnDef) -> i64 with Mut, Panic, Div {
+    var params = (*fd).params
+    var count: i64 = 0
+    while true {
+        match params {
+            None => break,
+            Some(p) => {
+                let arr = persist_vector(&(*p).head.ty)
+                if count == 0 && arr == 0 { return 422 }
+                if count > 2 || (count == 1 && !persist_i64(&(*p).head.ty)) || (count == 2 && arr == 0) { return 423 }
+                if !persist_bind((*p).head.name, arr) { return 423 }
+                count = count + 1
+                params = (*p).tail
+            }
+        }
+    }
+    if count == 0 { return 422 }
+    match (*fd).return_type { Some(_) => return 423, None => {} }
+    var effects = (*fd).effects
+    var has_mut = false
+    while true {
+        match effects {
+            None => break,
+            Some(e) => {
+                let id = effect_name_to_id((*e).head.name_buf, (*e).head.name_len)
+                if id == 1 { has_mut = true }
+                else if id != 3 && id != 4 { return 424 }
+                effects = (*e).tail
+            }
+        }
+    }
+    if !has_mut { return 424 }
+    0
+}
+
+fn persist_loop_bound(e: &Expr) -> i64 with Mut, Panic, Div {
+    if (*e).kind != ExprKind::ExprRange || (*e).bin_op != BinaryOp::OpRange { return 0 }
+    match (*e).left {
+        None => return 0,
+        Some(lo) => { if (*lo).kind != ExprKind::ExprIntLit || (*lo).int_val != 0 { return 0 } }
+    }
+    match (*e).right {
+        None => return 0,
+        Some(hi) => {
+            if (*hi).kind == ExprKind::ExprIntLit && (*hi).int_val > 0 && (*hi).int_val <= 4096 { return (*hi).int_val }
+        }
+    }
+    0
+}
+
+fn persist_index(e: &Expr, width: i64) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprIntLit { return (*e).int_val >= 0 && (*e).int_val < width }
+    if (*e).kind == ExprKind::ExprIdent {
+        let slot = persist_slot((*e).name)
+        if slot < 0 { return false }
+        let limit = 0 - PERSIST_BOUNDS[slot as usize]
+        return limit > 0 && limit <= width
+    }
+    if (*e).kind == ExprKind::ExprCast {
+        match (*e).cast_type {
+            None => return false,
+            Some(t) => {
+                if (*t).kind != TypeExprKind::TypeNamed || !name_eq_lit(checker_copy_string_list_to_name((*t).path.segments), "usize") { return false }
+            }
+        }
+        match (*e).left {
+            Some(v) => return persist_index(&(*v), width),
+            None => {}
+        }
+    }
+    false
+}
+
+fn persist_expr(e: &Expr) -> i64 with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprIntLit || k == ExprKind::ExprBoolTrue || k == ExprKind::ExprBoolFalse { return 0 }
+    if k == ExprKind::ExprIdent {
+        let slot = persist_slot((*e).name)
+        if slot < 0 { return 423 }
+        if PERSIST_BOUNDS[slot as usize] > 0 { return 423 }
+        return 0
+    }
+    if k == ExprKind::ExprIndex {
+        match (*e).left {
+            None => return 423,
+            Some(base) => {
+                if (*base).kind != ExprKind::ExprIdent { return 423 }
+                let slot = persist_slot((*base).name)
+                if slot < 0 { return 423 }
+                let width = PERSIST_BOUNDS[slot as usize]
+                if width <= 0 { return 423 }
+                match (*e).right {
+                    None => return 423,
+                    Some(idx) => { if !persist_index(&(*idx), width) { return 423 } }
+                }
+                return 0
+            }
+        }
+    } else {
+        if k == ExprKind::ExprBlock && (*e).name.len != 0 { return 424 }
+        if k == ExprKind::ExprUnary {
+            if (*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut || (*e).un_op == UnaryOp::OpDeref { return 423 }
+        } else if k != ExprKind::ExprBinary && k != ExprKind::ExprIf && k != ExprKind::ExprBlock && k != ExprKind::ExprForIn && k != ExprKind::ExprRange {
+            return 424
+        }
+        match (*e).left {
+            Some(l) => { let r = persist_expr(&(*l)); if r != 0 { return r } }
+            None => {}
+        }
+    }
+    match (*e).right {
+        Some(v) => { let r = persist_expr(&(*v)); if r != 0 { return r } }
+        None => {}
+    }
+    let saved = PERSIST_LOCAL_COUNT
+    if k == ExprKind::ExprForIn {
+        match (*e).left {
+            None => return 423,
+            Some(iter) => {
+                let bound = persist_loop_bound(&(*iter))
+                if bound == 0 || !persist_bind((*e).name, 0 - bound) { return 423 }
+            }
+        }
+    }
+    match (*e).block {
+        Some(b) => { let r = persist_block(&(*b)); if r != 0 { return r } }
+        None => {}
+    }
+    PERSIST_LOCAL_COUNT = saved
+    match (*e).else_expr {
+        Some(alt) => return persist_expr(&(*alt)),
+        None => {}
+    }
+    0
+}
+
+fn persist_block(b: &Block) -> i64 with Mut, Panic, Div {
+    let saved = PERSIST_LOCAL_COUNT
+    var cur = (*b).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                match st.target {
+                    Some(dst) => {
+                        if (*dst).kind != ExprKind::ExprIdent && (*dst).kind != ExprKind::ExprIndex { return 423 }
+                        if (*dst).kind == ExprKind::ExprIdent {
+                            let slot = persist_slot((*dst).name)
+                            if slot < 0 { return 423 }
+                            if PERSIST_BOUNDS[slot as usize] != 0 { return 423 }
+                        }
+                        let r = persist_expr(&(*dst))
+                        if r != 0 { return r }
+                    }
+                    None => {}
+                }
+                match st.expr {
+                    Some(value) => {
+                        let r = persist_expr(&(*value))
+                        if r != 0 { return r }
+                    }
+                    None => return 423,
+                }
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    if !persist_bind(st.name, 0) { return 423 }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    PERSIST_LOCAL_COUNT = saved
+    0
+}
+
+fn persist_check(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    PERSIST_TOP_COUNT = PERSIST_TOP_COUNT + 1
+    PERSIST_LOCAL_COUNT = 0
+    var code = persist_signature(fd)
+    if code == 0 { code = persist_block(&(*fd).body) }
+    if code == 0 && PERSIST_TOP_COUNT > 1 { code = 425 }
+    if code == 0 && PERSIST_UNSUPPORTED { code = 426 }
+    if code != 0 { checker_report_error_at_inplace(c, (*fd).span, code, 0, 0, 0) }
+}
+
 fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    if (*fd).is_persistent { persist_check(c, fd) }
     let sp_idx = ast_spatial_find_at((*fd).name, (*fd).span)
     if sp_idx < 0 { return }
     let req_ii = ast_spatial_ii(sp_idx)
@@ -33941,6 +34189,11 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
+    if code == 422 { print("@persistent requires &![i64; N] with literal N in 1..16"); return }
+    if code == 423 { print("@persistent requires disjoint indexed storage and unit return"); return }
+    if code == 424 { print("@persistent requires Mut and a closed body without calls or capture"); return }
+    if code == 425 { print("@persistent allows only one service per compilation"); return }
+    if code == 426 { print("@persistent target or certificate unavailable, use native explicit state"); return }
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
     if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) { print_error_message_epi40(code); return }
     // Basic types (1-10)

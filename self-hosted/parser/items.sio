@@ -1629,7 +1629,7 @@ fn extern_name_has_ffi_intrinsic(n: Name) -> bool with Mut, Panic, Div {
 // The bodyless FnDef an `extern "C"` declaration has always produced on main.
 // Kept for every name the forwarding rewrite cannot serve.
 fn extern_decl_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
-    FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+    FnDef { is_persistent: false, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
 }
 
 fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
@@ -1647,7 +1647,7 @@ fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty:
         }
     }
     let stmt = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(call)), target: None, assign_op: AssignOp::AssignEq }
-    FnDef { name: name, params: params_kept, return_type: ret_ty, effects: None, body: Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: span }, span: span, is_kernel: false,
+    FnDef { is_persistent: false, name: name, params: params_kept, return_type: ret_ty, effects: None, body: Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: span }, span: span, is_kernel: false,
         // is_extern is FALSE deliberately: main added this field via #1547 after
         // the branch forked, and the wrapper is an ordinary Sounio fn forwarding
         // to ffi_<name>, not a bodyless extern declaration. Marking it true would
@@ -1674,6 +1674,8 @@ fn extern_wrapper_item(visibility: Visibility, name: Name, params_opt: Option<Bo
 // Called at the top of each item-collection loop in parser::mod so an
 // unterminated extern block in one file can never leak into the next parse.
 pub fn parser_reset_extern_block_state() with Mut {
+    ast_spatial_clear_pending()
+    PARSER_STORAGE_ENTRIES = 0
     EXTERN_BLOCK_ACTIVE = 0
     EXTERN_BLOCK_VIS_KIND = 0
 }
@@ -1684,6 +1686,18 @@ impl Parser {
     // Parse a single item
     // ============================================================
 
+    fn storage_error(self, message: string) -> Parser with Mut, IO, Panic, Div, Alloc {
+        var p = self
+        p.had_error = true
+        p.error_count = p.error_count + 1
+        let sp = p.current_span()
+        print(message)
+        print(" at byte ")
+        print_int(sp.start)
+        print("\n")
+        p
+    }
+
     fn parse_leading_spatial_attrs(self) -> Parser with Mut, IO, Panic, Div, Alloc {
         var p = self
         while parser_peek(p) == TokenKind::At {
@@ -1691,6 +1705,20 @@ impl Parser {
                 break
             }
             let attr_name = parser_name_at(p, p.pos + 1)
+            if name_eq_lit(attr_name, "persistent") {
+                if PARSER_NEXT_PERSISTENT {
+                    p = p.storage_error("error[E421]: duplicate @persistent")
+                }
+                PARSER_NEXT_PERSISTENT = true
+                p = p.advance()
+                p = p.advance()
+                if parser_peek(p) == TokenKind::LParen {
+                    p = p.storage_error("error[E421]: @persistent takes no arguments")
+                    ast_spatial_clear_pending()
+                    break
+                }
+                continue
+            }
             let is_pipe = name_eq_lit(attr_name, "pipeline")
             let is_clk = name_eq_lit(attr_name, "clock")
             let is_ports = name_eq_lit(attr_name, "memory_ports")
@@ -1702,11 +1730,27 @@ impl Parser {
             let is_esilic = name_eq_lit(attr_name, "epistemic_silicon")
             let is_fepi = name_eq_lit(attr_name, "finite_epistemic")
             let is_ftol = name_eq_lit(attr_name, "fault_tolerant")
+            if is_pipe || is_ports || is_unroll || is_ftol || is_esilic || is_fepi || is_edot {
+                PARSER_NEXT_SCHEDULE = true
+            }
             if !is_pipe && !is_clk && !is_ports && !is_unroll && !is_det && !is_repro && !is_exact && !is_edot && !is_esilic && !is_fepi && !is_ftol {
                 break
             }
             p = p.advance()
             p = p.advance()
+            // The legacy reader tolerates arbitrary attribute arguments. A
+            // persistent service needs an unambiguous, positive clock value.
+            if is_clk {
+                if PARSER_NEXT_CLOCK || parser_peek(p) != TokenKind::LParen ||
+                   parser_peek_ahead(p, 1) != TokenKind::Ident ||
+                   !name_eq_lit(parser_name_at(p, p.pos + 1), "mhz") ||
+                   parser_peek_ahead(p, 2) != TokenKind::Eq ||
+                   parser_peek_ahead(p, 3) != TokenKind::IntLit ||
+                   parser_peek_ahead(p, 4) != TokenKind::RParen {
+                    PARSER_NEXT_SCHEDULE = true
+                }
+                PARSER_NEXT_CLOCK = true
+            }
             if is_fepi {
                 PARSER_NEXT_FINITE_EPI_ACTIVE = true
             } else if is_ftol {
@@ -1787,6 +1831,15 @@ impl Parser {
             visibility = vis_pair.1
         }
         p = p.parse_leading_spatial_attrs()
+        if PARSER_NEXT_PERSISTENT && parser_peek(p) != TokenKind::Fn {
+            p = p.storage_error("error[E421]: @persistent requires a plain function")
+            ast_spatial_clear_pending()
+            ast_finite_epi_clear_pending()
+            ast_tmr_clear_pending()
+        }
+        if PARSER_NEXT_PERSISTENT && (PARSER_NEXT_SCHEDULE || PARSER_NEXT_SPATIAL_MHZ <= 0) {
+            p = p.storage_error("error[E425]: unsupported persistent schedule or replication")
+        }
 
         // `causal graph <name> { ... }` -- contextual, so it is matched by
         // bytes rather than by keyword, and only when BOTH words are present.
@@ -2299,6 +2352,7 @@ impl Parser {
     fn parse_fn_item(self, visibility: Visibility, is_kernel: bool, is_async: bool) -> (Parser, Item) with Mut, IO, Panic, Div, Alloc {
         let is_reversible = PARSER_NEXT_FN_REVERSIBLE
         PARSER_NEXT_FN_REVERSIBLE = false
+        let persistent = PARSER_NEXT_PERSISTENT
         let sp_active = PARSER_NEXT_SPATIAL_ACTIVE
         let sp_ii = PARSER_NEXT_SPATIAL_II
         let sp_mhz = PARSER_NEXT_SPATIAL_MHZ
@@ -2403,6 +2457,18 @@ impl Parser {
         if is_reversible {
             ast_rev_mark_fn(name, span)
         }
+        if persistent || sp_active {
+            PARSER_STORAGE_ENTRIES = PARSER_STORAGE_ENTRIES + 1
+            if PARSER_STORAGE_ENTRIES > 1024 {
+                p = p.storage_error("error[E427]: spatial declaration limit is 1024 per module")
+            }
+        }
+        if persistent {
+            match type_params_opt {
+                Some(_) => { p = p.storage_error("error[E421]: @persistent requires a concrete function") }
+                None => {}
+            }
+        }
         if sp_active {
             ast_spatial_record_fn(name, span, sp_ii, sp_mhz, sp_ports, sp_unroll, sp_tier)
         }
@@ -2440,6 +2506,7 @@ impl Parser {
         items_maybe_record_pure_fn_const(name, &params_opt, &effects_opt, &body)
         GLOBAL_VAR_INIT_CUR_PUB = 1
         let fn_def = FnDef {
+            is_persistent: persistent,
             name: name,
             params: params_opt,
             return_type: ret_ty,
@@ -3087,6 +3154,7 @@ impl Parser {
         }
         let span = p.span_from(start)
         let fn_def = FnDef {
+            is_persistent: false,
             name: name,
             params: params_opt,
             return_type: ret_ty,
@@ -5381,7 +5449,7 @@ impl Parser {
             p = p.advance()
         }
         let span = p.span_from(start)
-        let fn_def = FnDef { name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+        let fn_def = FnDef { is_persistent: false, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
         (p, Item { kind: ItemKind::ItemFn, span: span, visibility: visibility, name: name, fn_def: Some(Box::new(fn_def)), struct_def: None, enum_def: None, impl_def: None, type_alias_ty: None, policy_def: None, acquisition_policy_def: None, recourse_policy_def: None, decision_policy_def: None, deferral_policy_def: None, transition_policy_def: None, transition_protocol_def: None, monitoring_policy_def: None, alternative_policy_def: None, alternative_frontier_def: None, models_def: None, validation_def: None, audit_def: None, use_path: empty_path(), use_glob: false, use_items: None, effect_def: None, session_decl: None, trait_def: None, algebra_def: None, study_def: None, ontology_def: None })
     }
 

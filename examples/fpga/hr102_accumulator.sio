@@ -1,0 +1,89 @@
+// Independent closed-body implementation of the HR9 protocol. As in HR10.1,
+// the caller owns membership and the limit of 4096 live observations.
+@persistent
+@clock(mhz = 250)
+@reproducible
+@exact_rounded
+pub fn hr9(s: &![i64; 15], event: i64, out: &![i64; 16]) with Mut, Panic, Div {
+    if event == 12884901888 {
+        for i in 0..15 { s[i as usize] = 0 }
+    } else if event == 8589934592 {
+        for i in 0..15 { out[i as usize] = s[i as usize] }
+        if s[10] > 0 || (s[11] > 0 && s[12] > 0) {
+            out[15] = 2143289344
+        } else if s[11] > 0 {
+            out[15] = 2139095040
+        } else if s[12] > 0 {
+            out[15] = 4286578688
+        } else {
+            // Find the sign without normalizing the stored limbs.
+            var carry: i64 = 0
+            for i in 0..10 {
+                let v = s[i as usize] + carry
+                carry = (v - (v & 4294967295)) / 4294967296
+            }
+            let sign: i64 = if carry < 0 { 2147483648 } else { 0 }
+            let factor: i64 = if carry < 0 { 0 - 1 } else { 1 }
+            carry = 0
+            // Scan magnitude low to high. At each set bit retain the leading
+            // 24 bits, guard bit and sticky bit for that candidate exponent.
+            var window: i64 = 0
+            var sticky: i64 = 0
+            var rounded: i64 = 0
+            if s[13] > 0 && s[14] == 0 { rounded = 2147483648 }
+            for i in 0..10 {
+                let v = factor * s[i as usize] + carry
+                let word = v & 4294967295
+                carry = (v - word) / 4294967296
+                for j in 0..32 {
+                    let bit = (word >> j) & 1
+                    let pos = i * 32 + j
+                    sticky = sticky | (window & 1)
+                    window = (window >> 1) | (bit << 24)
+                    if bit != 0 {
+                        if pos <= 23 {
+                            rounded = sign | (window >> (24 - pos))
+                        } else if pos >= 277 {
+                            rounded = sign | 2139095040
+                        } else {
+                            let odd = (window >> 1) & 1
+                            let inc = (window & 1) & (sticky | odd)
+                            rounded = sign | (((pos - 23) << 23) + (window >> 1) + inc)
+                        }
+                    }
+                }
+            }
+            out[15] = rounded
+        }
+    } else if event >= 0 && event < 8589934592 {
+        let op: i64 = if event >= 4294967296 { 0 - 1 } else { 1 }
+        let bits = event & 4294967295
+        let exp = (bits >> 23) & 255
+        let frac = bits & 8388607
+        if exp == 255 {
+            if frac != 0 {
+                s[10] = s[10] + op
+            } else if bits < 2147483648 {
+                s[11] = s[11] + op
+            } else {
+                s[12] = s[12] + op
+            }
+        } else if bits == 2147483648 {
+            s[13] = s[13] + op
+        } else {
+            s[14] = s[14] + op
+            let delta = if bits < 2147483648 { op } else { 0 - op }
+            let shift = if exp == 0 { 0 } else { exp - 1 }
+            let mant = if exp == 0 { frac } else { frac | 8388608 }
+            let k = shift / 32
+            let w = mant << (shift % 32)
+            for lane in 0..9 {
+                if lane == k {
+                    s[lane as usize] = s[lane as usize] + delta * (w & 4294967295)
+                } else if lane == k + 1 {
+                    s[lane as usize] = s[lane as usize] + delta * (w >> 32)
+                }
+            }
+        }
+    }
+}
