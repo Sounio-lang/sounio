@@ -45,7 +45,11 @@ feature-scoped implementation status, not a W3C conformance claim.
 Datatype representations: `rdf12.sio` datatype fields are string-table
 datatype-IRI identifiers (with the canonical `RDF_DIRLANGSTRING_DATATYPE_ID`
 for `rdf:dirLangString`), not the `DT_*` codes used by `model.sio`'s
-`Literal`. Mapping between the two representations is outside this slice.
+`Literal`. `RDF_DIRLANGSTRING_DATATYPE_ID` is allocated in the RDF slot range
+of `namespaces.sio` (1005, after the 1001-1004 RDF property block) and is
+disjoint from every RDFS/OWL/SKOS identifier block there, so no other
+namespace IRI identifier can pass directional-literal datatype validation.
+Mapping between the two representations is outside this slice.
 
 The next implementation steps are concrete-syntax parsing/serialization and the
 remaining SPARQL grammar and protocol work. Do not describe the current module
