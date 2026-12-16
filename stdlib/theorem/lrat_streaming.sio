@@ -4,6 +4,17 @@
 //! O(1) open-addressing hash index by LRAT clause ID, explicit deletion
 //! reclamation via size-classed free lists (and munmap for huge clauses),
 //! undo-trail unit propagation, and full RAT support.
+//!
+//! Calling order, for one proof at a time:
+//!   lrat_stream_init
+//!   lrat_stream_feed_cnf   (any number of times)
+//!   lrat_stream_end_cnf
+//!   lrat_stream_feed_lrat  (any number of times)
+//!   lrat_stream_end_lrat
+//! lrat_stream_verdict answers LRAT_VERDICT_PENDING until the proof is refused or
+//! lrat_stream_end_lrat accepts it. A proof is checked only when the verdict is
+//! LRAT_VERDICT_VERIFIED. A call out of this order, or a feed length outside
+//! 0..65536, makes the verdict LRAT_VERDICT_MALFORMED.
 
 let LRAT_INT64_MAX: i64 = 9223372036854775807
 let LRAT_INT32_MAX: i64 = 2147483647
@@ -23,6 +34,16 @@ pub let LRAT_REASON_NO_EMPTY_CLAUSE: i64 = 7
 pub let LRAT_VERDICT_VERIFIED: i64 = 0
 pub let LRAT_VERDICT_REFUTED: i64 = 1
 pub let LRAT_VERDICT_MALFORMED: i64 = 2
+// No verdict yet. Never an exit code of the command-line checker.
+pub let LRAT_VERDICT_PENDING: i64 = 3
+
+// Lifecycle phases
+let PHASE_NONE: i64 = 0
+let PHASE_CNF: i64 = 1
+let PHASE_LRAT: i64 = 2
+let PHASE_DONE: i64 = 3
+
+let LRAT_FEED_MAX: i64 = 65536
 
 // CNF FSM states
 let CNF_ST_SKIP_PRE_HEADER: i64 = 0
@@ -53,7 +74,8 @@ let LRAT_ST_ADD_HINT_WS: i64 = 9
 let LRAT_ST_ADD_HINT: i64 = 10
 
 // Verdict & telemetry globals
-var ST_VERDICT: i64 = 0
+var ST_VERDICT: i64 = 3 // LRAT_VERDICT_PENDING
+var ST_PHASE: i64 = 0 // PHASE_NONE
 var ST_REFUTED_STEP: i64 = 0
 var ST_REFUTED_REASON: i64 = 0
 var ST_TOTAL_HINTS: i64 = 0
@@ -899,7 +921,7 @@ fn cnf_finalize_tok() -> i64 with Alloc, Mut, Panic {
 }
 
 fn cnf_feed_byte(b: i64) with Alloc, Mut, Panic {
-    if ST_VERDICT != 0 { return }
+    if ST_VERDICT != LRAT_VERDICT_PENDING { return }
 
     if CNF_STATE == CNF_ST_COMMENT {
         if b == 10 {
@@ -1113,7 +1135,7 @@ fn lrat_execute_deletions() with Alloc, Mut, Panic {
 }
 
 fn lrat_feed_byte(b: i64) with Alloc, Mut, Panic {
-    if ST_VERDICT != 0 { return }
+    if ST_VERDICT != LRAT_VERDICT_PENDING { return }
 
     if LRAT_STATE == LRAT_ST_COMMENT {
         if b == 10 {
@@ -1363,6 +1385,7 @@ fn lrat_feed_byte(b: i64) with Alloc, Mut, Panic {
 }
 
 pub fn lrat_stream_free_all() with Alloc, Mut, Panic {
+    ST_PHASE = PHASE_NONE
     if HT_CAP > 0 {
         let kp = HT_KEYS_ADDR as *mut i64
         let op = HT_OFF_ADDR as *mut i64
@@ -1431,7 +1454,8 @@ pub fn lrat_stream_free_all() with Alloc, Mut, Panic {
 
 pub fn lrat_stream_init() with Alloc, Mut, Panic {
     lrat_stream_free_all()
-    ST_VERDICT = 0
+    ST_VERDICT = LRAT_VERDICT_PENDING
+    ST_PHASE = PHASE_CNF
     ST_REFUTED_STEP = 0
     ST_REFUTED_REASON = 0
     ST_TOTAL_HINTS = 0
@@ -1474,10 +1498,21 @@ pub fn lrat_stream_init() with Alloc, Mut, Panic {
     }
 }
 
+// 1 = proceed. A refusal already made is kept; anything out of order is refused.
+fn enter_phase(phase: i64, n: i64) -> i64 with Mut {
+    if ST_VERDICT == LRAT_VERDICT_REFUTED { return 0 }
+    if ST_VERDICT == LRAT_VERDICT_MALFORMED { return 0 }
+    if ST_PHASE != phase { set_malformed(); return 0 }
+    if n < 0 { set_malformed(); return 0 }
+    if n > LRAT_FEED_MAX { set_malformed(); return 0 }
+    return 1
+}
+
 pub fn lrat_stream_feed_cnf(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
+    if enter_phase(PHASE_CNF, n) == 0 { return }
     var i: i64 = 0
     while i < n {
-        if ST_VERDICT != 0 { return }
+        if ST_VERDICT != LRAT_VERDICT_PENDING { return }
         let b = ((*buf)[i as usize] as i64) & 255
         cnf_feed_byte(b)
         i = i + 1
@@ -1485,7 +1520,7 @@ pub fn lrat_stream_feed_cnf(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
 }
 
 pub fn lrat_stream_end_cnf() with Alloc, Mut, Panic {
-    if ST_VERDICT != 0 { return }
+    if enter_phase(PHASE_CNF, 0) == 0 { return }
     if CNF_STATE == CNF_ST_HDR_CVAL {
         CNF_HDR_SEEN = 1
         if ensure_var_cap(CNF_HDR_V) == 0 { set_malformed(); return }
@@ -1511,12 +1546,14 @@ pub fn lrat_stream_end_cnf() with Alloc, Mut, Panic {
     if CNF_STATE != CNF_ST_BODY_WS { set_malformed(); return }
     if CUR_LITS_LEN != 0 { set_malformed(); return }
     if ST_CNF_CLAUSES != CNF_HDR_C { set_malformed(); return }
+    ST_PHASE = PHASE_LRAT
 }
 
 pub fn lrat_stream_feed_lrat(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
+    if enter_phase(PHASE_LRAT, n) == 0 { return }
     var i: i64 = 0
     while i < n {
-        if ST_VERDICT != 0 { return }
+        if ST_VERDICT != LRAT_VERDICT_PENDING { return }
         let b = ((*buf)[i as usize] as i64) & 255
         lrat_feed_byte(b)
         i = i + 1
@@ -1524,7 +1561,8 @@ pub fn lrat_stream_feed_lrat(buf: &[u8; 65536], n: i64) with Alloc, Mut, Panic {
 }
 
 pub fn lrat_stream_end_lrat() with Alloc, Mut, Panic {
-    if ST_VERDICT != 0 { return }
+    if ST_VERDICT == LRAT_VERDICT_VERIFIED { return }
+    if enter_phase(PHASE_LRAT, 0) == 0 { return }
     if LRAT_STATE == LRAT_ST_DEL_ID {
         if LRAT_TOK_MAG == 0 {
             lrat_execute_deletions()
@@ -1554,6 +1592,7 @@ pub fn lrat_stream_end_lrat() with Alloc, Mut, Panic {
         set_refuted(ST_MAX_CLAUSE_ID, LRAT_REASON_NO_EMPTY_CLAUSE)
         return
     }
+    ST_PHASE = PHASE_DONE
     ST_VERDICT = LRAT_VERDICT_VERIFIED
 }
 

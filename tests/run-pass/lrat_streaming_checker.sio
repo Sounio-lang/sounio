@@ -23,7 +23,7 @@ fn feed_bytes_str(cnf: string, lrat: string) -> i64 with Alloc, Mut, Panic {
     lrat_stream_init()
     lrat_stream_feed_cnf(&cbuf, clen)
     lrat_stream_end_cnf()
-    if lrat_stream_verdict() == 0 {
+    if lrat_stream_verdict() == LRAT_VERDICT_PENDING {
         lrat_stream_feed_lrat(&lbuf, llen)
         lrat_stream_end_lrat()
     }
@@ -48,7 +48,7 @@ fn feed_chunked(cnf: string, lrat: string, chunk_sz: i64) -> i64 with Alloc, Mut
         pos = pos + take
     }
     lrat_stream_end_cnf()
-    if lrat_stream_verdict() == 0 {
+    if lrat_stream_verdict() == LRAT_VERDICT_PENDING {
         let llen = str_len(lrat)
         pos = 0
         while pos < llen {
@@ -67,10 +67,98 @@ fn feed_chunked(cnf: string, lrat: string, chunk_sz: i64) -> i64 with Alloc, Mut
     return lrat_stream_verdict()
 }
 
+// 0 = every misuse is refused and no incomplete proof reads as verified.
+fn check_lifecycle(cnf: string, lrat: string) -> i64 with Alloc, Mut, Panic {
+    // Newlines after the text are padding in both formats.
+    var cbuf: [u8; 65536] = [10; 65536]
+    var lbuf: [u8; 65536] = [10; 65536]
+    let clen = str_len(cnf)
+    let llen = str_len(lrat)
+    var i: i64 = 0
+    while i < clen { cbuf[i as usize] = str_char_at(cnf, i) as u8; i = i + 1 }
+    i = 0
+    while i < llen { lbuf[i as usize] = str_char_at(lrat, i) as u8; i = i + 1 }
+
+    // Before init: pending, and feeding is refused.
+    if lrat_stream_verdict() != LRAT_VERDICT_PENDING { return 20 }
+    lrat_stream_feed_cnf(&cbuf, clen)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 21 }
+
+    // Pending at every point before the proof is finalised, even after the empty clause.
+    lrat_stream_init()
+    if lrat_stream_verdict() != LRAT_VERDICT_PENDING { return 22 }
+    lrat_stream_feed_cnf(&cbuf, 0)
+    lrat_stream_feed_cnf(&cbuf, 65536)
+    if lrat_stream_verdict() != LRAT_VERDICT_PENDING { return 23 }
+    lrat_stream_end_cnf()
+    if lrat_stream_verdict() != LRAT_VERDICT_PENDING { return 24 }
+    lrat_stream_feed_lrat(&lbuf, llen)
+    if lrat_stream_verdict() != LRAT_VERDICT_PENDING { return 25 }
+    lrat_stream_end_lrat()
+    if lrat_stream_verdict() != LRAT_VERDICT_VERIFIED { return 26 }
+    lrat_stream_end_lrat()
+    if lrat_stream_verdict() != LRAT_VERDICT_VERIFIED { return 27 }
+    // More proof after the verdict withdraws it.
+    lrat_stream_feed_lrat(&lbuf, llen)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 28 }
+
+    // No proof bytes at all.
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_end_cnf()
+    lrat_stream_end_lrat()
+    if lrat_stream_verdict() != LRAT_VERDICT_REFUTED { return 29 }
+    if lrat_stream_refuted_reason() != LRAT_REASON_NO_EMPTY_CLAUSE { return 30 }
+
+    // Out of order: proof finalised, or fed, before the CNF is finalised.
+    lrat_stream_init()
+    lrat_stream_end_lrat()
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 31 }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_feed_lrat(&lbuf, llen)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 32 }
+    lrat_stream_end_cnf()
+    lrat_stream_end_lrat()
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 33 }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_end_cnf()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 34 }
+
+    // Lengths outside the buffer.
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, 0 - 1)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 35 }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, 65537)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 36 }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_end_cnf()
+    lrat_stream_feed_lrat(&lbuf, 65537)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 37 }
+    lrat_stream_init()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    lrat_stream_end_cnf()
+    lrat_stream_feed_lrat(&lbuf, 0 - 1)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 38 }
+
+    // After the storage is released the stream is closed.
+    lrat_stream_init()
+    lrat_stream_free_all()
+    lrat_stream_feed_cnf(&cbuf, clen)
+    if lrat_stream_verdict() != LRAT_VERDICT_MALFORMED { return 39 }
+    return 0
+}
+
 fn main() -> i64 with IO, Alloc, Mut, Panic {
     // 1. Basic RUP + deletion + empty clause
     let cnf1 = "c demo\np cnf 2 3\n1 2 0\n-1 0\n-2 0\n"
     let lrat1 = "4 2 0 1 2 0\n4 d 1 2 0\n5 0 4 3 0\n"
+    let life = check_lifecycle(cnf1, lrat1)
+    if life != 0 { lrat_stream_free_all(); return life }
     if feed_bytes_str(cnf1, lrat1) != LRAT_VERDICT_VERIFIED { lrat_stream_free_all(); return 1 }
     if lrat_stream_total_hints() != 4 { lrat_stream_free_all(); return 2 }
     if lrat_stream_deleted_clauses() != 2 { lrat_stream_free_all(); return 3 }
