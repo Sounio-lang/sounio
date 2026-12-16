@@ -267,12 +267,9 @@ fn correlation_coefficient(a: CorrelatedValue, b: CorrelatedValue) -> f64 with M
 // refuses: an anonymous residual would preserve variance but destroy downstream
 // covariance identity.
 //
-// Execution-verified (self-contained build, 26 checks): right-operand sources
-// survive (cov(a+b, b)-through-b restored from 0 to its true value); shared-
-// source add gives cov(a+b, a)=2u² (was u², inconsistent with Eq14); x−x keeps
-// ZERO sources (downstream cov 0, was wrongly u²); 5-source overflow keeps
-// total √5 exact; mul shared/distinct cases match Eq14 (25, √200).
-fn combine_correlated_op(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64, operation: i64) -> CorrelatedValue with Mut, Div, Panic {
+// A checked result lets fusion report its R5 capacity status. The arithmetic
+// entry points below retain their operation-specific overflow diagnostics.
+pub fn try_combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64, out: &!CorrelatedValue) -> bool with Mut, Div, Panic {
     // Step 1: gather a's sources (scaled by ca), then merge b's (scaled by cb)
     var ids: [i64; 8] = [0; 8]
     var sens: [f64; 8] = [0.0; 8]
@@ -339,15 +336,8 @@ fn combine_correlated_op(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f6
     }
     n = wp
 
-    // Step 3: a fifth surviving source is a refusal, never an anonymous
-    // residual. The operation code gives callers a diagnostic naming the
-    // public operation that caused the loss of source identity.
-    if n > 4 {
-        if operation == 1 { panic("add_correlated: refused 5 surviving sources") }
-        if operation == 2 { panic("sub_correlated: refused 5 surviving sources") }
-        if operation == 3 { panic("mul_correlated: refused 5 surviving sources") }
-        panic("combine_correlated: refused 5 surviving sources")
-    }
+    // Apply the capacity limit after cancellation.
+    if n > 4 { return false }
     let n_tracked: i64 = n
 
     // Step 4: residuals are only explicit fresh-draw uncertainty.
@@ -390,6 +380,18 @@ fn combine_correlated_op(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f6
         result.s4_u = us[3]
     }
 
+    *out = result
+    return true
+}
+
+fn combine_correlated_op(a: CorrelatedValue, b: CorrelatedValue, ca: f64, cb: f64, new_value: f64, operation: i64) -> CorrelatedValue with Mut, Div, Panic {
+    var result = correlated_empty()
+    if !try_combine_correlated(a, b, ca, cb, new_value, &!result) {
+        if operation == 1 { panic("add_correlated: refused 5 surviving sources") }
+        if operation == 2 { panic("sub_correlated: refused 5 surviving sources") }
+        if operation == 3 { panic("mul_correlated: refused 5 surviving sources") }
+        panic("combine_correlated: refused 5 surviving sources")
+    }
     return result
 }
 
