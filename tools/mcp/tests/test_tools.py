@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+import sounio_mcp.check as check_module
 import sounio_mcp.compile as compile_module
-from sounio_mcp.check import has_error_diagnostics, sounio_check
 from sounio_mcp.errors_catalog import ERROR_CATALOG, get_error_doc
 from sounio_mcp.run import sounio_run
 from sounio_mcp.stdlib_docs import get_stdlib_doc
@@ -16,7 +16,7 @@ from sounio_mcp.test import sounio_test
 
 @pytest.mark.asyncio
 async def test_sounio_check_reports_broken_fixture() -> None:
-    result = await sounio_check("tests/fixtures/broken_dose.sio")
+    result = await check_module.sounio_check("tests/fixtures/broken_dose.sio")
     assert result["valid"] is False
     assert result["diagnostics"]
     assert result["diagnostic_schema"] == "sounio.diagnostic.v1"
@@ -26,7 +26,7 @@ async def test_sounio_check_reports_broken_fixture() -> None:
 async def test_sounio_check_shared_schema_envelope_validates() -> None:
     from sounio_mcp.common import REPO_ROOT
 
-    result = await sounio_check("tests/fixtures/broken_dose.sio")
+    result = await check_module.sounio_check("tests/fixtures/broken_dose.sio")
     schema_path = REPO_ROOT / "tools" / "shared" / "diagnostic_schema.json"
     with open(schema_path, encoding="utf-8") as handle:
         schema = json.load(handle)
@@ -34,10 +34,12 @@ async def test_sounio_check_shared_schema_envelope_validates() -> None:
 
 
 def test_check_validity_treats_warnings_as_non_fatal() -> None:
-    assert has_error_diagnostics([]) is False
-    assert has_error_diagnostics([{"severity": "warning", "lsp_severity": 2}]) is False
-    assert has_error_diagnostics([{"severity": "info"}, {"severity": "hint"}]) is False
-    assert has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
+    assert check_module.has_error_diagnostics([]) is False
+    assert check_module.has_error_diagnostics([{"severity": "warning", "lsp_severity": 2}]) is False
+    assert check_module.has_error_diagnostics([{"severity": "info"}, {"severity": "hint"}]) is False
+    assert (
+        check_module.has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
+    )
 
 
 @pytest.mark.asyncio
@@ -61,8 +63,6 @@ async def test_sounio_check_validity_uses_diagnostic_severity(
     from pathlib import Path
     from types import SimpleNamespace
 
-    import sounio_mcp.check as check_module
-
     monkeypatch.setattr(check_module, "sio_source_path", lambda _value: Path("/tmp/fake.sio"))
     monkeypatch.setattr(check_module, "resolve_souc", lambda: Path("/bin/souc"))
 
@@ -84,7 +84,7 @@ async def test_sounio_check_validity_uses_diagnostic_severity(
 
 @pytest.mark.asyncio
 async def test_sounio_check_hello_is_valid_despite_advisory_warnings() -> None:
-    result = await sounio_check("tools/mcp/tests/fixtures/mcp_hello.sio")
+    result = await check_module.sounio_check("tools/mcp/tests/fixtures/mcp_hello.sio")
     assert result["valid"] is True
 
 
