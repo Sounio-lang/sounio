@@ -95,7 +95,7 @@ use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
 use gpu::ptx::*
 use gpu::kaxi_to_ptx::*
-use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract}
+use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract, fpga_emit_lean_cert}
 use gpu::metal::*
 use gpu::cuda_tile::*
 use gpu::kaxi_backend::{kaxi_asm_to_string}
@@ -1276,6 +1276,8 @@ struct CompilerOptions {
     use_profile_path: string,
     // Self-falsifying compiler rung: execute claim gates before codegen
     verify_claims: bool,
+    // ADR-049 Pillar III: optional standalone Lean 4 translation certificate path
+    emit_lean_cert: string,
 }
 
 pub struct CompileResult {
@@ -1368,7 +1370,7 @@ fn compiler_mode_source_arg(args: ArgList, flag_index: i64, mode_name: string) -
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" {
+        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             return arg
@@ -1396,7 +1398,7 @@ fn compiler_mode_positional_scan(args: ArgList, flag_index: i64, which: i64) -> 
     var seen: i64 = 0
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "--to" {
+        if arg == "-o" || arg == "--output" || arg == "--to" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             if seen == which {
@@ -3150,14 +3152,20 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     // Visibility preflight also typechecks. Give it the same scoped target
     // capability as the actual compile, without relaxing Linux/check defaults.
     let requested_target = compiler_mode_option_string(args, "-t", "--target", "native")
+    let lean_cert_path = compiler_mode_option_string(args, "--emit-lean-cert", "--emit-lean-cert", "")
     if str_eq(requested_target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044):
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
         // Spatial-contract kernels run full typecheck + RecMII/ResMII/reproducibility
-        // verification before emitting Vitis HLS C++.
-        if fpga_file_has_spatial_contract(source_path) {
+        // verification before emitting Vitis HLS C++ and optional Lean 4 certificates.
+        if fpga_file_has_spatial_contract(source_path) || str_len(lean_cert_path) > 0 {
             if !compiler_visibility_preflight_with_handoff(source_path) {
                 println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
                 panic("fpga-u250 spatial contract check failed")
+            }
+        }
+        if str_len(lean_cert_path) > 0 {
+            if fpga_emit_lean_cert(source_path, lean_cert_path) != 0 {
+                panic("fpga-u250 lean cert emission failed (E420)")
             }
         }
         fpga_emit_file(source_path, out_path)
@@ -3165,6 +3173,15 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
         print(out_path)
         print("\n")
         return
+    }
+    if str_len(lean_cert_path) > 0 {
+        if !compiler_visibility_preflight_with_handoff(source_path) {
+            println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+            panic("lean cert spatial contract check failed")
+        }
+        if fpga_emit_lean_cert(source_path, lean_cert_path) != 0 {
+            panic("lean cert emission failed (E420)")
+        }
     }
     let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
     // Device-launch eligibility and PTX preparation: one parameter plan per
@@ -3195,7 +3212,7 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
     if opts.emit_manifest || opts.emit_ast || opts.emit_tokens {
         return false
     }
-    if str_len(opts.gpu_target) > 0 {
+    if str_len(opts.gpu_target) > 0 || str_len(opts.emit_lean_cert) > 0 {
         return false
     }
     if str_eq(opts.target, "llvm") || str_eq(opts.target, "wasm") || str_eq(opts.target, "fpga-u250") {
@@ -3733,6 +3750,7 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
     var use_profile = false
     var use_profile_path = ""
     var verify_claims = false
+    var emit_lean_cert = ""
 
     var i: i64 = 0
     while i < args.len {
@@ -3817,6 +3835,12 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
         else if arg == "--verify-claims" {
             verify_claims = true
         }
+        else if arg == "--emit-lean-cert" {
+            i = i + 1
+            if i < args.len {
+                emit_lean_cert = arg_list_get(args, i)
+            }
+        }
         else if arg == "-h" || arg == "--help" {
             print_help()
             exit_process(0)
@@ -3853,6 +3877,7 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
         use_profile: use_profile,
         use_profile_path: use_profile_path,
         verify_claims: verify_claims,
+        emit_lean_cert: emit_lean_cert,
     }
 }
 
@@ -5217,9 +5242,31 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
+    if str_len(opts.emit_lean_cert) > 0 {
+        if !compiler_visibility_preflight_with_handoff(opts.input_file) {
+            println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+            var cert_preflight_errors = compile_errors_new()
+            cert_preflight_errors = compile_errors_push(cert_preflight_errors, "error: preflight failed before Lean 4 certificate emission")
+            return CompileResult {
+                success: false,
+                errors: cert_preflight_errors,
+                output: "",
+            }
+        }
+        if fpga_emit_lean_cert(opts.input_file, opts.emit_lean_cert) != 0 {
+            var cert_errors = compile_errors_new()
+            cert_errors = compile_errors_push(cert_errors, "error[E420]: Lean 4 certificate emission failed")
+            return CompileResult {
+                success: false,
+                errors: cert_errors,
+                output: "",
+            }
+        }
+    }
+
     if str_eq(opts.target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044):
-        if fpga_file_has_spatial_contract(opts.input_file) {
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
+        if fpga_file_has_spatial_contract(opts.input_file) && str_len(opts.emit_lean_cert) == 0 {
             if !compiler_visibility_preflight_with_handoff(opts.input_file) {
                 println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
                 var fpga_errors = compile_errors_new()
@@ -9669,6 +9716,24 @@ fn compiler_main_test_ocp_cse_audited_tmr_barrier_preserves_replicas() -> bool w
     var func = cp_make_test_func(instrs, 4)
     func.name = make_name("adr048_audited_tmr_barrier_fn")
     ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 3)
+    let kept_cse = ocp_cse(func)
+    let kept_gvn = ocp_gvn(func)
+    let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    let gvn_preserved = (IR_A_OP[(ir_region_slot_r(kept_gvn.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    ast_rev_reset()
+    cse_preserved && gvn_preserved
+}
+
+// T145d: ADR-049 epistemic silicon TMR barrier (domain code 5) preserves duplicate datapath replicas in ocp_cse and ocp_gvn.
+fn compiler_main_test_ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas() -> bool with Mut, Div, Panic {
+    var instrs = cp_empty_instrs()
+    instrs[0] = ir_binop(2, 0, BinaryOp::OpAdd, 1)
+    instrs[1] = ir_binop(3, 0, BinaryOp::OpAdd, 1)
+    instrs[2] = ir_binop(4, 2, BinaryOp::OpBitXor, 3)
+    instrs[3] = ir_return(4)
+    var func = cp_make_test_func(instrs, 4)
+    func.name = make_name("adr049_epistemic_tmr_barrier_fn")
+    ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 5)
     let kept_cse = ocp_cse(func)
     let kept_gvn = ocp_gvn(func)
     let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
@@ -25210,6 +25275,13 @@ fn compiler_main_self_tests_part_02(passed_in: i64) -> i64 with IO, Mut, Panic, 
         passed = passed + 1
     } else {
         compiler_main_selftest_fail("  FAIL: T145c ocp_cse_audited_tmr_barrier_preserves_replicas")
+    }
+
+    if compiler_main_test_ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas() {
+        println("  T145d OK: ocp_cse + ocp_gvn epistemic silicon TMR barrier preserves replica IrBinOps")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T145d ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas")
     }
 
     if compiler_main_test_cmp_eq_const_true() {

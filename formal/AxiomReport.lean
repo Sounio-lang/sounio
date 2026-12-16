@@ -27,6 +27,7 @@ import SCStructureConstantCert
 import SCLinearEffectMultiplicity
 import SCTriadIntegrity
 import SCZeroAxiomDotSyndrome
+import SCEpistemicSiliconTriad
 import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
@@ -367,3 +368,21 @@ run_cmd do
 #print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_single_fault_masked_and_flagged
 #print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_double_distinct_fault_detected_status_two
 #print axioms Sounio.SCZeroAxiomDotSyndrome.tmr_double_colliding_fault_impossibility
+
+-- ADR-049: Epistemic Silicon Triad (Radix-2^32 Kulisch136 + Unified 3-Lane TMR -> Knowledge<f64> + O(1) Counterfactual + Translation Certs, 0 axioms, 0 native_decide).
+#print axioms Sounio.SCEpistemicSiliconTriad.twos_comp_floor_div_pow32
+#print axioms Sounio.SCEpistemicSiliconTriad.twos_comp_mod_pow32_bounds
+#print axioms Sounio.SCEpistemicSiliconTriad.mantissa53_mul_split32_exact
+#print axioms Sounio.SCEpistemicSiliconTriad.shifted_prod_fits_5_limbs_and_136_span
+#print axioms Sounio.SCEpistemicSiliconTriad.five_consecutive_mod8_pairwise_distinct
+#print axioms Sounio.SCEpistemicSiliconTriad.quad_phase_fold_eq_total
+#print axioms Sounio.SCEpistemicSiliconTriad.quad_phase_rec_mii_one
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_clean_iff_status_zero
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_single_lane_burst_recovers_exact
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_same_limb_double_fault_refused
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_cross_limb_two_lane_fault_refused
+#print axioms Sounio.SCEpistemicSiliconTriad.epistemic_knowledge_lift_sound
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_unadd_left_inv
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_add_right_inv
+#print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_600_orders_subnormal_counterfactual
+#print axioms Sounio.SCEpistemicSiliconTriad.translation_cert_obligations_sound

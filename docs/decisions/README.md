@@ -93,6 +93,7 @@ Grounded in: commit, artifact, or empirical result
 | 046 | Continuation multiplicity intervals `[lo..hi]` and substructural linear/affine resource conservation (`E399..E402`) | accepted | 2026-12-15 |
 | 047 | Multi-silicon integrity triad: finite-guarded epistemics & `KulischF64Acc`, Hurwitz–Degen–Moufang boundary, and anti-collapse datapath TMR (`E403..E408`, 47 Lean axioms eliminated) | accepted | 2026-12-15 |
 | 048 | Zero-axiom Lean verification, 144-limb `KulischF64DotAcc` (`@exact_dot`), and audited-syndrome datapath TMR (`E409..E414`, `0` custom Lean axioms remaining) | accepted | 2026-12-15 |
+| 049 | Epistemic silicon triad: unified 136-limb radix-`2^32` 4-phase LUTRAM `Kulisch136Acc` + bitwise TMR -> `Knowledge<f64>`, $O(1)$ reversible counterfactual unadd, and `--emit-lean-cert` (`E415..E420`, zero custom axioms / `native_decide`) | accepted | 2026-12-16 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -100,7 +101,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **048** (035 is held by an unpublished draft).
+The next free number is **050** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -149,6 +150,8 @@ The next free number is **048** (035 is held by an unpublished draft).
 - [ADR-045](./adr-045-certified-structure-constant-algebras-and-fano-decidability.md)
 - [ADR-046](./adr-046-linear-resources-and-continuation-multiplicity.md)
 - [ADR-047](./adr-047-multi-silicon-integrity-triad-kulisch-f64-hurwitz-tmr.md)
+- [ADR-048](./adr-048-zero-axiom-ieee754-kulisch-dot-and-audited-tmr.md)
+- [ADR-049](./adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs
