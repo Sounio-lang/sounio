@@ -91,3 +91,65 @@ Run `bash scripts/ci/hr103_persistent_hls_gate.sh` with `MADAROS_RAW_BIN` set.
 The gate compiles the emitted units as C++14 and runs them on the host. It
 supports the same optional `--corpus` as HR10.1. No Vitis installation,
 bitstream or historical generated source is required.
+
+## HR10.4 checked sessions
+
+Use `hardware::f32_session` for synchronous native calls. Open an independent
+session with `f32_session_open()`, pass it by `&!` to `f32_session_send` and
+`f32_session_close`, and inspect the status before consuming a QUERY. Only
+QUERY writes the 16 output words. A closed session rejects commands. The
+inventory stores up to 4096 exact bit patterns, including NaN payloads and
+signed zeros. INSERT costs O(1), REMOVE uses O(n) lookup and swap deletion.
+The Sounio array occupies 32 KiB. The raw HR10.1 interface remains available.
+
+For an external queue use the C++17 adapter in `tools/fpga/f32_xrt.hpp`.
+The caller supplies a stable existing lease file shared by all clients of
+the CU, the device BDF and the expected UUID of an already loaded image.
+
+```cpp
+using namespace sounio::f32;
+XrtSession s(lease_path, Inventory::checked, Millis(5000), bdf, uuid);
+s.send(0x3f800000);
+auto snapshot = s.send(query).value();
+s.send(remove_bit + 0x3f800000);
+s.close();
+```
+
+The adapter takes a nonblocking file lock, opens an exclusive XRT context
+and binds to `hr9:{hr9_1}`. Never replace the lease inode or share a session
+across fork. Opening always runs RESET and checks an empty QUERY. A mutex
+serializes dispatch and acknowledgement. Each transfer seeds the buffer
+with sentinels. QUERY checks all 15 raw coordinates against a host shadow
+and checks that the high half of word 16 is zero. The low 32 bits are
+compared with independent rounding oracles in tests only. A matching sum
+cannot establish membership. For example, {1,3} and {2,2} in subnormal
+units have identical raw snapshots.
+
+* `Inventory::checked` reserves 16 KiB for live words. It validates membership
+  before dispatch and commits the inventory only after success.
+* `Inventory::caller_owned` uses constant host storage. It checks capacity and
+  empty removals. The caller must establish exact membership on every REMOVE.
+  Reserved commands are rejected in both modes.
+
+A transport error, missed deadline or bad snapshot leaves the session
+uncertain. All sends, including RESET, are blocked. Never blindly retry.
+For a checked session on the same intact device, `recover()` fences any
+outstanding run, verifies RESET, replays the last confirmed multiset in
+O(n) transfers and checks a final QUERY. Failure leaves the session
+uncertain. Otherwise close and reopen empty. Close also applies to external
+inventory after uncertainty, power loss, reload (including the same UUID)
+or CU replacement. Report such events to the owner even when the UUID
+appears unchanged. No state is durable. The timeout covers one exchange.
+Polling bounds the wait for run completion assuming responsive driver calls.
+Buffer sync, driver calls and teardown can block.
+
+Run `bash scripts/ci/hr104_session_gate.sh` with current `MADAROS_RAW_BIN`
+and optionally `--corpus PATH` and `XRT_INCLUDE=/opt/xilinx/xrt/include`.
+It runs native Sounio, injects host queue faults over fresh HR10.3 C++
+and replays two independent tops under UBSan. XRT validation is compile-only.
+Run `bash scripts/ci/hr104_lean_gate.sh` for the isolated proof audit.
+`formal/SCPersistentF32.lean` proves the trace laws over exact integers
+with valid membership and capacity, plus fragment, counter and carry bounds.
+Recovery assumes a successful fence. Finite rounding is a parameter.
+Compiler refinement, device execution and the XRT runtime remain outside
+these proofs.

@@ -22,6 +22,7 @@ import SCNonCommutativeTriad
 import SCCyberneticLoop
 import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
+import SCPersistentF32
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
@@ -278,6 +279,31 @@ run_cmd do
 #print axioms Sounio.SCSpatialReproducibleFpga.interleaved_float_breaks_reproducibility
 #print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
 #print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp
+
+-- HR10.4 persistent session specification
+#print axioms Sounio.SCPersistentF32.finite_decode_exact
+#print axioms Sounio.SCPersistentF32.rebuild_exact
+#print axioms Sounio.SCPersistentF32.add_sub
+#print axioms Sounio.SCPersistentF32.sub_add
+#print axioms Sounio.SCPersistentF32.rebuild_perm
+#print axioms Sounio.SCPersistentF32.remove_one
+#print axioms Sounio.SCPersistentF32.trace_refines_rebuild
+#print axioms Sounio.SCPersistentF32.capacity_preserved
+#print axioms Sounio.SCPersistentF32.query_neutral
+#print axioms Sounio.SCPersistentF32.reset_erases
+#print axioms Sounio.SCPersistentF32.repeated_query_remove
+#print axioms Sounio.SCPersistentF32.reset_idempotent
+#print axioms Sounio.SCPersistentF32.reset_replay
+#print axioms Sounio.SCPersistentF32.lost_ack_blocks_retry
+#print axioms Sounio.SCPersistentF32.fenced_recovery
+#print axioms Sounio.SCPersistentF32.shifted_bound
+#print axioms Sounio.SCPersistentF32.limb_bound
+#print axioms Sounio.SCPersistentF32.delta_bound
+#print axioms Sounio.SCPersistentF32.rebuilt_bound
+#print axioms Sounio.SCPersistentF32.raw_limb_fits
+#print axioms Sounio.SCPersistentF32.counter_bound
+#print axioms Sounio.SCPersistentF32.exact_carry
+#print axioms Sounio.SCPersistentF32.carry_fits
 
 -- ADR-045: Certified Algebraic Laws from Structure Constants & Constructive Fano Decidability.
 #print axioms Sounio.NonAssocHessian.sum_parity_misclassifies_fano_123_and_nonfano_124
