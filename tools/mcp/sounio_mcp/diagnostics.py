@@ -27,6 +27,7 @@ VALID_SHARED_SOURCES = {
     "sounio:lint",
 }
 CODE_RE = re.compile(r"(?:error|warning|info|note)?\[?([EWIH][0-9]{3,5})\]?")
+DIAGNOSTIC_PREFIX_RE = re.compile(r"^\s*(error|warning)\b", re.IGNORECASE)
 LINE_RE = re.compile(r"\bat line ([0-9]+)\b")
 
 
@@ -247,7 +248,13 @@ def diagnostics_from_text(text: str) -> list[dict[str, Any]]:
         line_match = LINE_RE.search(line)
         source_line = int(line_match.group(1)) if line_match else 1
         code = code_match.group(1) if code_match else "E001"
-        severity = "warning" if "warning" in line.lower() else "error"
+        prefix_match = DIAGNOSTIC_PREFIX_RE.match(line)
+        if prefix_match is not None:
+            severity = prefix_match.group(1).lower()
+        else:
+            # Legacy compiler text sometimes loses the structured prefix; retain
+            # the historical substring fallback only when no prefix is present.
+            severity = "warning" if "warning" in line.lower() else "error"
         diagnostics.append(
             {
                 "severity": severity,

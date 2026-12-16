@@ -7,7 +7,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 import sounio_mcp.compile as compile_module
-from sounio_mcp.check import sounio_check
+from sounio_mcp.check import has_error_diagnostics, sounio_check
 from sounio_mcp.errors_catalog import ERROR_CATALOG, get_error_doc
 from sounio_mcp.run import sounio_run
 from sounio_mcp.stdlib_docs import get_stdlib_doc
@@ -31,6 +31,61 @@ async def test_sounio_check_shared_schema_envelope_validates() -> None:
     with open(schema_path, encoding="utf-8") as handle:
         schema = json.load(handle)
     Draft202012Validator(schema).validate(result["diagnostic_envelope"])
+
+
+def test_check_validity_treats_warnings_as_non_fatal() -> None:
+    assert has_error_diagnostics([]) is False
+    assert has_error_diagnostics([{"severity": "warning", "lsp_severity": 2}]) is False
+    assert has_error_diagnostics([{"severity": "info"}, {"severity": "hint"}]) is False
+    assert has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stderr", "returncode", "timed_out", "expected_valid", "expected_severity"),
+    [
+        ("warning[E-SRB-000]: advisory", 0, False, True, "warning"),
+        ("error[E001]: invalid warning_count", 0, False, False, "error"),
+        ("warning[E-SRB-000]: advisory", 1, False, False, "warning"),
+        ("warning[E-SRB-000]: advisory", 0, True, False, "warning"),
+    ],
+)
+async def test_sounio_check_validity_uses_diagnostic_severity(
+    monkeypatch: pytest.MonkeyPatch,
+    stderr: str,
+    returncode: int,
+    timed_out: bool,
+    expected_valid: bool,
+    expected_severity: str,
+) -> None:
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import sounio_mcp.check as check_module
+
+    monkeypatch.setattr(check_module, "sio_source_path", lambda _value: Path("/tmp/fake.sio"))
+    monkeypatch.setattr(check_module, "resolve_souc", lambda: Path("/bin/souc"))
+
+    async def fake_run_command(*args: object, **kwargs: object) -> object:
+        return SimpleNamespace(
+            args=(),
+            returncode=returncode,
+            stdout="",
+            stderr=stderr,
+            duration_ms=1,
+            timed_out=timed_out,
+        )
+
+    monkeypatch.setattr(check_module, "run_command", fake_run_command)
+    result = await check_module.sounio_check("fake.sio")
+    assert result["valid"] is expected_valid
+    assert result["diagnostics"][0]["severity"] == expected_severity
+
+
+@pytest.mark.asyncio
+async def test_sounio_check_hello_is_valid_despite_advisory_warnings() -> None:
+    result = await sounio_check("tools/mcp/tests/fixtures/mcp_hello.sio")
+    assert result["valid"] is True
 
 
 @pytest.mark.asyncio
