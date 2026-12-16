@@ -27,7 +27,8 @@ private theorem carry_iff (M k : Nat) (h : M < 16777216 * 2^k) :
   · have hsum := Nat.div_add_mod M P
     rw [top, Nat.mul_comm P] at hsum
     simp only [rne, ← show P = 2^k from rfl, top]
-    split <;> (try split) <;> simp_all (config := { decide := true }) only [Nat.reduceMod, Nat.reduceBEq, Bool.false_eq_true, if_false] <;> omega
+    change (if 2*(M%P) > P then 16777216 else if 2*(M%P) < P then 16777215 else 16777216) = 16777216 ↔ 33554431*P ≤ 2*M
+    split <;> (try split) <;> omega
   · have hlow : M < 16777215 * P := (Nat.div_lt_iff_lt_mul hp).1 (by omega)
     have hu := rne_le M k
     change rne M k ≤ M / P + 1 at hu
@@ -117,7 +118,7 @@ private theorem decodedGrid (a : Bits) (ha : IsFin a) : V.Above (-149) (decode a
   obtain ⟨hn, hi⟩ := ha
   by_cases he : (unpack a).e = 255
   · by_cases hm : (unpack a).m = 0
-    · exact (hi _ (by simp [decode, he, hm])).elim
+    · exact (hi ((unpack a).s == 1) (by simp [decode, he, hm])).elim
     · exact (hn (by simp [decode, he, hm])).elim
   · by_cases hz : (unpack a).e = 0
     · simp [decode, he, hz, V.Above]
@@ -187,4 +188,201 @@ theorem converse_counterexample :
     mul A 0x00800000 0x3f800000 = minBits false ∧
     mul B 0x00800000 0x3f800000 = minBits false := by decide
 
+
+/-- The four arithmetic cases of refSemWith, extended with the integer
+division and square-root implementations. All other behavior is shared. -/
+def rules (t : Tininess) (rest : RefSem) : RefSem :=
+  refSemWith t (fun p xs => match p, xs with
+    | .div, [a,b] => div t a b
+    | .sqrt, [a] => sqrt t a
+    | _, _ => rest p xs)
+
+abbrev Call := Prim × List Bits
+def Clear (r : RefSem) (c : Call) : Prop :=
+  c.1 = .mul ∨ c.1 = .fma ∨ c.1 = .div → ∀ s, r c.1 c.2 ≠ minBits s
+
+private theorem add_all (a b : Bits) : add A a b = add B a b := by
+  by_cases ha : IsFin a
+  · by_cases hb : IsFin b
+    · exact add_rules _ _ ha hb
+    · unfold add sumV
+      cases h : decode b <;> cases g : decode a <;>
+        simp [IsFin, h] at hb <;>
+        simp [V.norm, sumV0, roundV] <;>
+        (repeat' split) <;> rfl
+  · rw [add_comm A, add_comm B]
+    unfold add sumV
+    cases h : decode a <;> cases g : decode b <;>
+      simp [IsFin, h] at ha <;>
+      simp [V.norm, sumV0, roundV] <;>
+      (repeat' split) <;> rfl
+
+theorem clear_call (rest : RefSem) (c : Call) (h : Clear (rules A rest) c) :
+    rules A rest c.1 c.2 = rules B rest c.1 c.2 := by
+  obtain ⟨p, xs⟩ := c
+  cases p <;> cases xs with
+  | nil => rfl
+  | cons a ys =>
+    cases ys with
+    | nil => first | rfl | exact sqrt_rules _
+    | cons b zs =>
+      cases zs with
+      | nil => first | rfl | exact add_all _ _ | exact div_rules _ _ (h (by simp)) |
+                         exact roundSafe _ (h (by simp))
+      | cons d ds =>
+        cases ds <;> first | rfl | exact roundSafe _ (h (by simp))
+
+/-- Arbitrary data dependencies and scheduling. The operand selector sees
+all earlier results (newest first), as well as any captured constants. -/
+abbrev Step := List Bits → Call
+
+def history (r : RefSem) : List Step → List Bits → List Bits
+  | [], acc => acc
+  | f :: fs, acc =>
+    let c := f acc
+    history r fs (r c.1 c.2 :: acc)
+
+def clearSteps (r : RefSem) : List Step → List Bits → Prop
+  | [], _ => True
+  | f :: fs, acc =>
+    let c := f acc
+    Clear r c ∧ clearSteps r fs (r c.1 c.2 :: acc)
+
+theorem list_certificate (rest : RefSem) (fs : List Step) (acc : List Bits)
+    (h : clearSteps (rules A rest) fs acc) :
+    history (rules A rest) fs acc = history (rules B rest) fs acc := by
+  induction fs generalizing acc with
+  | nil => rfl
+  | cons f fs ih =>
+    simp only [history]
+    rw [← clear_call rest (f acc) h.1]
+    exact ih _ h.2
+
+/-- A trace built from the A execution together with its locality proof.
+The bind operation needs the continuation only at the actual A value. -/
+structure Trace (r : RefSem) (f : RefSem → α) where
+  calls : List Call
+  replay : ∀ g, (∀ c ∈ calls, r c.1 c.2 = g c.1 c.2) → f r = f g
+
+private def fixed (r : RefSem) (a : α) : Trace r (fun _ => a) :=
+  ⟨[], fun _ _ => rfl⟩
+
+private def query (r : RefSem) (p : Prim) (xs : List Bits) :
+    Trace r (fun g => g p xs) :=
+  ⟨[(p,xs)], fun _ h => h (p,xs) (by simp)⟩
+
+private def chain {r : RefSem} {f : RefSem → α} (x : Trace r f)
+    (k : α → RefSem → β) (y : Trace r (k (f r))) :
+    Trace r (fun g => k (f g) g) :=
+  ⟨x.calls ++ y.calls, by
+    intro g h
+    have hx := x.replay g (fun c hc => h c (List.mem_append_left _ hc))
+    exact (y.replay g (fun c hc => h c (List.mem_append_right _ hc))).trans (by rw [hx])⟩
+
+private abbrev binary (g : RefSem) (p : Prim) := fun a b => g p [a,b]
+
+private def foldTrace (r : RefSem) (p : Prim) (v : Bits) (xs : List Bits) :
+    Trace r (fun g => xs.foldl (binary g p) v) :=
+  match xs with
+  | [] => fixed r v
+  | a::as => chain (query r p [v,a]) (fun b g => as.foldl (binary g p) b)
+      (foldTrace r p (r p [v,a]) as)
+
+private def passTrace (r : RefSem) (p : Prim) (xs : List Bits) :
+    Trace r (fun g => pairPass (binary g p) xs) :=
+  match xs with
+  | [] => fixed r []
+  | [a] => fixed r [a]
+  | a::b::bs => chain (query r p [a,b]) (fun v g => v :: pairPass (binary g p) bs)
+      (chain (passTrace r p bs) (fun vs _ => r p [a,b] :: vs) (fixed r _))
+
+private def treeTrace (r : RefSem) (p : Prim) (init : Bits) (xs : List Bits) :
+    Trace r (fun g => reduceTree (binary g p) init xs) := by
+  match xs with
+  | [] => simpa only [reduceTree] using fixed r init
+  | [a] => simpa only [reduceTree] using fixed r a
+  | a::b::bs =>
+    simp only [reduceTree.eq_3]
+    exact chain (passTrace r p (a::b::bs)) (fun ys g => reduceTree (binary g p) init ys)
+      (treeTrace r p init (pairPass (binary r p) (a::b::bs)))
+termination_by xs.length
+decreasing_by
+  simp only [pairPass, List.length]
+  have := pairPass_length_le (binary r p) bs
+  omega
+
+private def reduceTrace (r : RefSem) (o : Order) (p : Prim) (i : Bits) (xs : List Bits) :
+    Trace r (fun g => reduceWithOrder o (binary g p) i xs) :=
+  match o with
+  | .seq => foldTrace r p i xs
+  | .balancedTree => treeTrace r p i (i::xs)
+
+mutual
+  def termTrace (r : RefSem) (v : Nat → List Bits → Bits) (env : Env) (e : Term) :
+      Trace r (fun g => eval ⟨g,v⟩ env e) := by
+    cases e with
+    | f32Lit b => exact fixed r (.f32 b)
+    | boolLit b => exact fixed r (.bool b)
+    | var x => exact fixed r (env x)
+    | letIn x e body =>
+      exact chain (termTrace r v env e) (fun a g => eval ⟨g,v⟩ (env.extend x a) body)
+        (termTrace r v _ body)
+    | ite cond yes no =>
+      simp only [eval]
+      apply chain (termTrace r v env cond)
+      cases eval ⟨r,v⟩ env cond with
+      | bool b => cases b <;> exact termTrace r v env _
+      | _ => exact fixed r .err
+    | prim p es =>
+      simp only [eval]
+      apply chain (termsTrace r v env es)
+      cases extractF32s (evalList ⟨r,v⟩ env es) with
+      | none => exact fixed r .err
+      | some bs =>
+        cases p.retBase with
+        | f32 => exact chain (query r p bs) (fun a _ => Val.f32 a) (fixed r _)
+        | bool => exact chain (query r p bs) (fun a _ => Val.bool (bitsToBool a)) (fixed r _)
+    | vendor tag es =>
+      simp only [eval]
+      apply chain (termsTrace r v env es)
+      exact fixed r _
+    | detReduce o p init xs =>
+      simp only [eval]
+      apply chain (termTrace r v env init)
+      apply chain (termsTrace r v env xs)
+      cases eval ⟨r,v⟩ env init <;> cases extractF32s (evalList ⟨r,v⟩ env xs) <;>
+        first | exact fixed r .err | exact chain (reduceTrace r o p _ _) (fun a _ => Val.f32 a) (fixed r _)
+  def termsTrace (r : RefSem) (v : Nat → List Bits → Bits) (env : Env) (es : List Term) :
+      Trace r (fun g => evalList ⟨g,v⟩ env es) := by
+    cases es with
+    | nil => exact fixed r []
+    | cons e es =>
+      exact chain (termTrace r v env e) (fun a g => a :: evalList ⟨g,v⟩ env es)
+        (chain (termsTrace r v env es) (fun as _ => eval ⟨r,v⟩ env e :: as) (fixed r _))
+end
+
+theorem calculus_certificate (rest : RefSem) (vendor : Nat → List Bits → Bits) (env : Env) (e : Term)
+    (h : ∀ c ∈ (termTrace (rules A rest) vendor env e).calls, Clear (rules A rest) c) :
+    eval ⟨rules A rest,vendor⟩ env e = eval ⟨rules B rest,vendor⟩ env e ∧
+    ∀ c ∈ (termTrace (rules A rest) vendor env e).calls,
+      rules A rest c.1 c.2 = rules B rest c.1 c.2 := by
+  have agree := fun c hc => clear_call rest c (h c hc)
+  exact ⟨(termTrace _ vendor env e).replay _ agree, agree⟩
+
+#print axioms twoRules
+#print axioms twoRules_iff
+#print axioms sumGrid
+#print axioms add_rules
+#print axioms sub_rules
+#print axioms div_rules
+#print axioms sqrt_rules
+#print axioms converse_counterexample
+#print axioms clear_call
+#print axioms list_certificate
+#print axioms calculus_certificate
+#print axioms Det.det_agree
+#print axioms Det.no_forge
+#print axioms Det.implicit_flow_needed
+#print axioms Det.implicit_flow_needed_for_ref
+#print axioms Det.implicit_flow_witness_rejected
 end Det.Binary32
