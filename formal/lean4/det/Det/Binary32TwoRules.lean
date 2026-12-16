@@ -239,8 +239,10 @@ private theorem divSig_outside (ma mb : Nat) (e : Int)
     change 268435448 ≤ 2 * divSig ma mb at mid
     omega
   · have gap : 16777216 * ma ≤ 16777215 * (mb * 2) := by
-      apply quotient_gap ma mb (-1) ha ha' hb hb'
-      change ma * 1 < mb * 2; omega
+      have h := quotient_gap ma mb (-1) ha ha' hb hb' (by
+        change ma * 1 < mb * 2; omega)
+      change 16777216 * (ma * 1) ≤ 16777215 * (mb * 2) at h
+      simpa only [Nat.mul_one] using h
     have hq : q < 134217721 := (Nat.div_lt_iff_lt_mul pos).2 (by omega)
     have base : 67108864 ≤ q := (Nat.le_div_iff_mul_le pos).2 (by omega)
     have hl : Nat.log2 (divSig ma mb) = 27 :=
@@ -265,6 +267,8 @@ theorem div_rules (a b : Bits) (h : ∀ s, div A a b ≠ minBits s) : div A a b 
   unfold div at *
   cases ha : decode a <;> cases hb : decode b <;> rw [ha, hb] at h <;> first | rfl | exact finSafe _ _ _ h
 
+/-- T5. DAZ bounds the exponent before the root. Both sticky-root branches
+are non-tiny, and negative or exceptional inputs follow the same cases. -/
 theorem sqrt_rules (a : Bits) : sqrt A a = sqrt B a := by
   unfold sqrt
   cases hd : decode a with
