@@ -213,13 +213,19 @@ theorem converse_counterexample :
     mul B 0x00800000 0x3f800000 = minBits false := by decide
 
 
-/-- The four arithmetic cases of refSemWith, extended with the integer
-division and square-root implementations. All other behavior is shared. -/
-def rules (t : Tininess) (rest : RefSem) : RefSem :=
-  refSemWith t (fun p xs => match p, xs with
-    | .div, [a,b] => div t a b
-    | .sqrt, [a] => sqrt t a
-    | _, _ => rest p xs)
+/-- Malformed calls and remaining operations use the same reference on both
+sides. Match before applying the tininess argument so that a call admits one
+case analysis for both executions. -/
+def method (rest : RefSem) : Prim → List Bits → Tininess → Bits
+  | .add, [a,b] => fun t => add t a b
+  | .sub, [a,b] => fun t => sub t a b
+  | .mul, [a,b] => fun t => mul t a b
+  | .fma, [a,b,c] => fun t => fma t a b c
+  | .div, [a,b] => fun t => div t a b
+  | .sqrt, [a] => fun t => sqrt t a
+  | p, xs => fun _ => rest p xs
+
+def rules (t : Tininess) (rest : RefSem) : RefSem := fun p xs => method rest p xs t
 
 abbrev Call := Prim × List Bits
 def Clear (r : RefSem) (c : Call) : Prop :=
@@ -247,18 +253,17 @@ private theorem add_all (a b : Bits) : add A a b = add B a b := by
 
 theorem clear_call (rest : RefSem) (c : Call) (h : Clear (rules A rest) c) :
     rules A rest c.1 c.2 = rules B rest c.1 c.2 := by
-  obtain ⟨p, xs⟩ := c
-  cases p <;> cases xs with
-  | nil => rfl
-  | cons a ys =>
-    cases ys with
-    | nil => first | rfl | exact sqrt_rules _
-    | cons b zs =>
-      cases zs with
-      | nil => first | rfl | exact add_all _ _ | exact div_rules _ _ (h (by simp)) |
-                         exact roundSafe _ (h (by simp))
-      | cons d ds =>
-        cases ds <;> first | rfl | exact roundSafe _ (h (by simp))
+  obtain ⟨p,xs⟩ := c
+  change method rest p xs A = method rest p xs B
+  unfold method
+  split
+  · exact add_all _ _
+  · exact add_all _ _
+  · exact roundSafe _ (h (Or.inl rfl))
+  · exact roundSafe _ (h (Or.inr (Or.inl rfl)))
+  · exact div_rules _ _ (h (Or.inr (Or.inr rfl)))
+  · exact sqrt_rules _
+  · rfl
 
 /-- Arbitrary data dependencies and scheduling. The operand selector sees
 all earlier results (newest first), as well as any captured constants. -/
