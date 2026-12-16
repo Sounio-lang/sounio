@@ -146,6 +146,13 @@ theorem sumGrid (a b : Bits) (ha : IsFin a) (hb : IsFin b) :
     V.Above (-149) (sumV (decode a) (decode b)) :=
   (sumV_exact _ _ _ (decodedGrid a ha) (decodedGrid b hb)).2
 
+/-- At any common scale below the normalized exponent, the unbounded-exponent
+rounded magnitude of a tiny grid point equals its exact magnitude. -/
+theorem tiny_grid_exact (M : Nat) (E S : Int) (grid : -149 ≤ E)
+    (tiny : (Nat.log2 M : Int) + E < -126) (scale : S ≤ rexp M E) :
+    rsig M * 2^(rexp M E - S).toNat = M * 2^(E-S).toNat :=
+  rval_small M E S (by omega) scale
+
 theorem add_rules (a b : Bits) (ha : IsFin a) (hb : IsFin b) :
     add A a b = add B a b := by
   have h := sumGrid a b ha hb
@@ -349,14 +356,19 @@ mutual
       exact chain (termTrace r v env e) (fun a g => eval ⟨g,v⟩ (env.extend x a) body)
         (termTrace r v _ body)
     | ite cond yes no =>
-      simp only [eval]
-      apply chain (termTrace r v env cond)
+      refine chain (termTrace r v env cond) (fun c g => match c with
+        | .bool true => eval ⟨g,v⟩ env yes
+        | .bool false => eval ⟨g,v⟩ env no
+        | _ => .err) ?_
       cases eval ⟨r,v⟩ env cond with
       | bool b => cases b <;> exact termTrace r v env _
       | _ => exact fixed r .err
     | prim p es =>
-      simp only [eval]
-      apply chain (termsTrace r v env es)
+      refine chain (termsTrace r v env es) (fun vs g => match extractF32s vs with
+        | some bs => match p.retBase with
+          | .f32 => Val.f32 (g p bs)
+          | .bool => Val.bool (bitsToBool (g p bs))
+        | none => .err) ?_
       cases extractF32s (evalList ⟨r,v⟩ env es) with
       | none => exact fixed r .err
       | some bs =>
@@ -364,13 +376,18 @@ mutual
         | f32 => exact chain (query r p bs) (fun a _ => Val.f32 a) (fixed r _)
         | bool => exact chain (query r p bs) (fun a _ => Val.bool (bitsToBool a)) (fixed r _)
     | vendor tag es =>
-      simp only [eval]
-      apply chain (termsTrace r v env es)
-      exact fixed r _
+      exact chain (termsTrace r v env es) (fun vs _ => match extractF32s vs with
+        | some bs => Val.f32 (v tag bs)
+        | none => .err) (fixed r _)
     | detReduce o p init xs =>
-      simp only [eval]
-      apply chain (termTrace r v env init)
-      apply chain (termsTrace r v env xs)
+      let finishReduction := fun (i : Val) (vs : List Val) (g : RefSem) =>
+        match i, extractF32s vs with
+        | .f32 b, some bs => Val.f32 (reduceWithOrder o (binary g p) b bs)
+        | _, _ => .err
+      refine chain (termTrace r v env init)
+        (fun i g => finishReduction i (evalList ⟨g,v⟩ env xs) g) ?_
+      refine chain (termsTrace r v env xs) (finishReduction (eval ⟨r,v⟩ env init)) ?_
+      dsimp only [finishReduction]
       cases eval ⟨r,v⟩ env init <;> cases extractF32s (evalList ⟨r,v⟩ env xs) <;>
         first | exact fixed r .err | exact chain (reduceTrace r o p _ _) (fun a _ => Val.f32 a) (fixed r _)
   def termsTrace (r : RefSem) (v : Nat → List Bits → Bits) (env : Env) (es : List Term) :
@@ -403,6 +420,7 @@ theorem calculus_certificate (rest : RefSem) (vendor : Nat → List Bits → Bit
 #print axioms twoRules
 #print axioms twoRules_iff
 #print axioms sumGrid
+#print axioms tiny_grid_exact
 #print axioms add_rules
 #print axioms sub_rules
 #print axioms div_rules
