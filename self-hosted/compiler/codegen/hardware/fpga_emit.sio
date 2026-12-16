@@ -1468,6 +1468,12 @@ pub fn fpga_line_starts_cont_op(nxt: string) -> bool with Mut, Panic, Div, Alloc
 }
 
 pub fn fpga_emit_hls_reversible(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
+    fpga_emit_rev_functions(src, false)
+}
+
+// A reversible helper of a spatial kernel operates on local arrays.
+// Only the outer kernel owns AXI ports and the pipeline directive.
+fn fpga_emit_rev_functions(src: string, local_helpers: bool) -> FpgaBuf with Mut, Panic, Div, Alloc {
     let nlines = fs_line_count(src)
     var fn_sig: [string; 64] = [""; 64]
     var fn_start: [i64; 64] = [0; 64]
@@ -1740,22 +1746,26 @@ pub fn fpga_emit_hls_reversible(src: string) -> FpgaBuf with Mut, Panic, Div, Al
                 fpga_buf_push_str(&!out, "(")
                 fpga_buf_push_str(&!out, joined)
                 fpga_buf_push_line(&!out, ") {")
-                let pc = fs_pack_count(sig.pnames)
-                var j: i64 = 0
-                while j < pc {
-                    let pname = fs_pack_get(sig.pnames, j)
-                    if fs_pack_get(sig.parrays, j) == "1" {
-                        fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS INTERFACE m_axi port=", pname), " offset=slave bundle=gmem"))
-                        fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS ARRAY_PARTITION variable=", pname), " complete dim=1"))
-                    } else {
-                        fpga_buf_push_line(&!out, str_concat("    #pragma HLS INTERFACE s_axilite port=", pname))
+                if local_helpers {
+                    fpga_buf_push_line(&!out, "    #pragma HLS INLINE")
+                } else {
+                    let pc = fs_pack_count(sig.pnames)
+                    var j: i64 = 0
+                    while j < pc {
+                        let pname = fs_pack_get(sig.pnames, j)
+                        if fs_pack_get(sig.parrays, j) == "1" {
+                            fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS INTERFACE m_axi port=", pname), " offset=slave bundle=gmem"))
+                            fpga_buf_push_line(&!out, str_concat(str_concat("    #pragma HLS ARRAY_PARTITION variable=", pname), " complete dim=1"))
+                        } else {
+                            fpga_buf_push_line(&!out, str_concat("    #pragma HLS INTERFACE s_axilite port=", pname))
+                        }
+                        j = j + 1
                     }
-                    j = j + 1
+                    if sig.cret != "void" {
+                        fpga_buf_push_line(&!out, "    #pragma HLS INTERFACE s_axilite port=return")
+                    }
+                    fpga_buf_push_line(&!out, "    #pragma HLS PIPELINE II=1")
                 }
-                if sig.cret != "void" {
-                    fpga_buf_push_line(&!out, "    #pragma HLS INTERFACE s_axilite port=return")
-                }
-                fpga_buf_push_line(&!out, "    #pragma HLS PIPELINE II=1")
                 if pass == 0 {
                     fpga_emit_rev_fwd(&!out, &body)
                 } else {
@@ -1994,20 +2004,58 @@ pub fn fpga_emit_hls_subset_v0(src: string) -> FpgaBuf with Mut, Panic, Div, All
     out
 }
 
+fn fpga_is_spatial_attr(t: string) -> bool with Mut, Panic, Div {
+    fs_starts(t, "@pipeline")
+        || fs_starts(t, "@clock")
+        || fs_starts(t, "@memory_ports")
+        || fs_starts(t, "@unroll")
+        || fs_starts(t, "@reproducible")
+        || fs_starts(t, "@exact_rounded")
+        || fs_starts(t, "@exact_dot")
+        || fs_starts(t, "@epistemic_silicon")
+        || fs_starts(t, "@fault_tolerant")
+}
+
+// The dual emitter pipelines both entrypoints at II=1. Choose it only
+// for a spatial contract attached to a reversible declaration. The driver
+// still preflights the original source, including all spatial attributes.
+fn fpga_spatial_uses_dual(src: string) -> bool with Mut, Panic, Div, Alloc {
+    let nlines = fs_line_count(src)
+    var pending = false
+    var dual = false
+    var ordinary = false
+    var unsupported = false
+    var li: i64 = 0
+    while li < nlines {
+        let t = fs_strip_comment(fs_line_at(src, li))
+        if fpga_is_spatial_attr(t) {
+            pending = true
+            if fs_starts(t, "@pipeline") && fpga_extract_attr_int(t, 0) != 1 {
+                unsupported = true
+            }
+            if fs_starts(t, "@unroll") || fs_starts(t, "@memory_ports")
+                || fs_starts(t, "@exact_dot") || fs_starts(t, "@epistemic_silicon")
+                || fs_starts(t, "@fault_tolerant") {
+                unsupported = true
+            }
+        } else if pending && fpga_line_is_any_fn(t) {
+            if fpga_line_is_rev_fn(t) { dual = true } else { ordinary = true }
+            pending = false
+        }
+        li = li + 1
+    }
+    if dual && (ordinary || unsupported || pending) {
+        panic("SIO_FPGA_EMIT_FAIL: mixed or unsupported reversible spatial contracts")
+    }
+    dual
+}
+
 pub fn fpga_src_has_spatial_contract(src: string) -> bool with Mut, Panic, Div, Alloc {
     let nlines = fs_line_count(src)
     var li: i64 = 0
     while li < nlines {
         let t = fs_strip_comment(fs_line_at(src, li))
-        if fs_starts(t, "@pipeline")
-            || fs_starts(t, "@clock")
-            || fs_starts(t, "@memory_ports")
-            || fs_starts(t, "@unroll")
-            || fs_starts(t, "@reproducible")
-            || fs_starts(t, "@exact_rounded")
-            || fs_starts(t, "@exact_dot")
-            || fs_starts(t, "@epistemic_silicon")
-            || fs_starts(t, "@fault_tolerant") {
+        if fpga_is_spatial_attr(t) {
             return true
         }
         li = li + 1
@@ -2945,6 +2993,24 @@ fn fpga_emit_tmr_hls_preamble(out: &!FpgaBuf) with Mut, Panic, Div, Alloc {
     fpga_buf_push_line(out, "")
 }
 
+fn fs_replace_args_borrow(t: string) -> string with Mut, Panic, Div, Alloc {
+    var out = ""
+    var start: i64 = 0
+    var i: i64 = 0
+    while i < str_len(t) {
+        if str_char_at(t, i) == 38 {
+            var j = i - 1
+            while j >= 0 && str_char_at(t, j) == 32 { j = j - 1 }
+            if j >= 0 && (str_char_at(t, j) == 40 || str_char_at(t, j) == 44) {
+                out = str_concat(out, fs_sub(t, start, i))
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    str_concat(out, fs_sub(t, start, str_len(t)))
+}
+
 pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
     let nlines = fs_line_count(src)
     var found = false
@@ -3047,6 +3113,10 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
     }
 
     var out = fpga_buf_new()
+    let has_helpers = fpga_src_has_reversible_fn(src)
+    if has_helpers {
+        out = fpga_emit_rev_functions(src, true)
+    }
     fpga_buf_push_line(&!out, "// Generated by souc --target fpga-u250 (ADR-044 verified spatial Kulisch HLS).")
     fpga_buf_push_str(&!out, "// Kernel: ")
     fpga_buf_push_str(&!out, kernel)
@@ -3125,7 +3195,19 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
         if str_len(t) > 0 {
             t = fs_remove_all(t, " as usize")
             t = fs_remove_all(t, "&!")
-            t = fs_remove_all(t, "&")
+            // Strip borrows only at argument boundaries. Keep bitwise masks intact.
+            if fs_contains(t, "&") {
+                t = fs_replace_args_borrow(t)
+            }
+            if fs_starts(t, "invert ") {
+                let call = fs_trim(fs_sub(t, 7, str_len(t)))
+                let open_pos = fs_index_of(call, "(", 0)
+                if !has_helpers || open_pos <= 0 || !fs_ends(call, ")") {
+                    panic("SIO_FPGA_EMIT_FAIL: expected reversible helper call")
+                }
+                let callee = fs_trim(fs_sub(call, 0, open_pos))
+                t = str_concat(str_concat(callee, "__rev_inv"), fs_sub(call, open_pos, str_len(call)))
+            }
             if t == "}" {
                 bdepth = bdepth - 1
                 fpga_buf_push_line(&!out, str_concat(fpga_indent(bdepth), "}"))
@@ -3165,6 +3247,8 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
                         ki = ki + 1
                     }
                     first_for = false
+                } else if has_helpers && bdepth > 1 {
+                    fpga_buf_push_line(&!out, str_concat(fpga_indent(bdepth + 1), "#pragma HLS UNROLL"))
                 }
                 bdepth = bdepth + 1
             } else if fs_starts(t, "if ") && fs_ends(t, "{") {
@@ -3233,6 +3317,20 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
                     fpga_buf_push_line(&!out, ");")
                     if str_len(k136_acc_names) > 0 { k136_acc_names = str_concat(k136_acc_names, "|") }
                     k136_acc_names = str_concat(k136_acc_names, nm)
+                } else if fpga_decl_is_array(decl) {
+                    fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                    fpga_buf_push_str(&!out, decl)
+                    fpga_buf_push_str(&!out, " = ")
+                    let size_pos = fs_index_of(decl, "[", 0)
+                    let size = fs_sub(decl, size_pos + 1, str_len(decl) - 1)
+                    let init = fs_remove_all(rhs, " ")
+                    if init != str_concat(str_concat("[0;", size), "]") {
+                        panic("SIO_FPGA_EMIT_FAIL: expected a zero-filled fixed local array")
+                    }
+                    fpga_buf_push_line(&!out, "{};")
+                    fpga_buf_push_str(&!out, fpga_indent(bdepth))
+                    fpga_buf_push_str(&!out, "#pragma HLS ARRAY_PARTITION variable=")
+                    fpga_buf_push_line(&!out, str_concat(nm, " complete dim=1"))
                 } else {
                     fpga_buf_push_str(&!out, fpga_indent(bdepth))
                     fpga_buf_push_str(&!out, decl)
@@ -3292,6 +3390,7 @@ pub fn fpga_emit_hls_spatial(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc
 
 pub fn fpga_emit_hls_buf(src: string) -> FpgaBuf with Mut, Panic, Div, Alloc {
     if fpga_src_has_spatial_contract(src) {
+        if fpga_spatial_uses_dual(src) { return fpga_emit_hls_reversible(src) }
         return fpga_emit_hls_spatial(src)
     }
     if fpga_src_has_reversible_fn(src) {

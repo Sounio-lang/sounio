@@ -171,5 +171,39 @@ EOF
 grep -q "ADR044_HLS_SIM_PASS" "${TMP}/tb_run.log" \
   || { cat "${TMP}/tb_run.log" >&2; gate_fail "missing ADR044_HLS_SIM_PASS"; }
 
+# ADR-037 x ADR-044: spatial preflight must preserve dual emission.
+cat >"${TMP}/dual.sio" <<'SIO'
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@reproducible
+@exact_rounded
+reversible fn translate(s: &![i64; 2], delta: &[i64; 2]) with Mut {
+    s[0] += delta[0]
+    s[1] += delta[1]
+}
+fn main() -> i64 {
+    0
+}
+SIO
+./bin/souc compile "${TMP}/dual.sio" -t fpga-u250 -o "${TMP}/dual.cpp" >"${TMP}/dual.log" 2>&1 \
+  || { cat "${TMP}/dual.log" >&2; gate_fail "dual spatial emission failed"; }
+cat >"${TMP}/dual_tb.cpp" <<'CPP'
+#include "dual.cpp"
+int main() {
+    int64_t s[2] = {9, -12}, delta[2] = {-5, 4};
+    translate__rev_inv(s, delta);
+    if (s[0] != 14 || s[1] != -16) return 1;
+    translate(s, delta);
+    return s[0] != 9 || s[1] != -12 || delta[0] != -5 || delta[1] != 4;
+}
+CPP
+"${CXX_BIN}" -std=c++17 "${TMP}/dual_tb.cpp" -o "${TMP}/dual_tb" || gate_fail "missing dual entrypoints"
+"${TMP}/dual_tb" || gate_fail "incorrect spatial inversion"
+sed 's/ii = 1/ii = 2/' "${TMP}/dual.sio" >"${TMP}/dual_ii2.sio"
+sounio_capture_rc RC_DUAL "${TMP}/dual_ii2.log" -- ./bin/souc compile "${TMP}/dual_ii2.sio" -t fpga-u250 -o "${TMP}/dual_ii2.cpp"
+sounio_expect_failed_exit "${RC_DUAL}" "${TMP}/dual_ii2.log" || gate_fail "dual II=2 silently lowered as II=1"
+[[ ! -e "${TMP}/dual_ii2.cpp" ]] || gate_fail "unexpected HLS after refusal"
+echo "ADR044_DUAL_SPATIAL_PASS"
+
 echo "ADR044_SPATIAL_REPRODUCIBLE_FPGA_GATE_PASS neg=${neg_count} pos=2 hls_sim=1"
 gate_pass
