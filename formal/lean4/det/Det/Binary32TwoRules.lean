@@ -354,8 +354,8 @@ mutual
   def termTrace (r : RefSem) (v : Nat → List Bits → Bits) (env : Env) (e : Term) :
       Trace r (fun g => eval ⟨g,v⟩ env e) := by
     cases e with
-    | f32Lit b => exact fixed r (.f32 b)
-    | boolLit b => exact fixed r (.bool b)
+    | f32Lit b => exact fixed r (Val.f32 b)
+    | boolLit b => exact fixed r (Val.bool b)
     | var x => exact fixed r (env x)
     | letIn x e body =>
       exact chain (termTrace r v env e) (fun a g => eval ⟨g,v⟩ (env.extend x a) body)
@@ -367,7 +367,7 @@ mutual
         | _ => .err) ?_
       cases eval ⟨r,v⟩ env cond with
       | bool b => cases b <;> exact termTrace r v env _
-      | _ => exact fixed r .err
+      | _ => exact fixed r Val.err
     | prim p es =>
       refine chain (termsTrace r v env es) (fun vs g => match extractF32s vs with
         | some bs => match p.retBase with
@@ -375,7 +375,7 @@ mutual
           | .bool => Val.bool (bitsToBool (g p bs))
         | none => .err) ?_
       cases extractF32s (evalList ⟨r,v⟩ env es) with
-      | none => exact fixed r .err
+      | none => exact fixed r Val.err
       | some bs =>
         cases p.retBase with
         | f32 => exact chain (query r p bs) (fun a _ => Val.f32 a) (fixed r _)
@@ -394,7 +394,7 @@ mutual
       refine chain (termsTrace r v env xs) (finishReduction (eval ⟨r,v⟩ env init)) ?_
       dsimp only [finishReduction]
       cases eval ⟨r,v⟩ env init <;> cases extractF32s (evalList ⟨r,v⟩ env xs) <;>
-        first | exact fixed r .err | exact chain (reduceTrace r o p _ _) (fun a _ => Val.f32 a) (fixed r _)
+        first | exact fixed r Val.err | exact chain (reduceTrace r o p _ _) (fun a _ => Val.f32 a) (fixed r _)
   def termsTrace (r : RefSem) (v : Nat → List Bits → Bits) (env : Env) (es : List Term) :
       Trace r (fun g => evalList ⟨g,v⟩ env es) := by
     cases es with
