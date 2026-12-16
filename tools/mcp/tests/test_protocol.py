@@ -392,6 +392,11 @@ def test_unknown_method_is_method_not_found() -> None:
         {"source_path": "examples/hello.sio", "args": ["ok", 7]},
         {"source_path": "examples/hello.sio", "timeout_sec": "bad"},
         {"source_path": "examples/hello.sio", "timeout_sec": True},
+        {"source_path": None},
+        {"source_path": "examples/hello.sio", "args": None},
+        {"source_path": "examples/hello.sio", "timeout_sec": None},
+        {"source_path": "examples/hello.sio", "timeout_sec": 45.5},
+        {"source_path": "examples/hello.sio", "env": None},
         {"source_path": "examples/hello.sio", "env": "bad"},
         {"source_path": "examples/hello.sio", "env": {"KEY": 1}},
     ],
@@ -503,3 +508,150 @@ def test_check_resolution_error_matches_output_schema() -> None:
     assert result["structuredContent"]["valid"] is False
     assert result["structuredContent"]["returncode"] is None
     Draft202012Validator(schemas["sounio_check"]).validate(result["structuredContent"])
+
+
+def test_modern_client_info_null_is_rejected() -> None:
+    meta = _modern_meta_without_client_info()
+    meta["io.modelcontextprotocol/clientInfo"] = None
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 28,
+                "method": "server/discover",
+                "params": {"_meta": meta},
+            }
+        )
+    )
+    assert response is not None
+    assert response["error"]["code"] == -32602
+
+
+def test_modern_list_results_include_cache_metadata() -> None:
+    for request_id, method in [
+        (29, "tools/list"),
+        (30, "resources/list"),
+        (31, "resources/templates/list"),
+    ]:
+        response = server_module._dispatch_jsonrpc_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": method,
+                    "params": {"_meta": _modern_meta()},
+                }
+            )
+        )
+        assert response is not None
+        result = response["result"]
+        assert result["resultType"] == "complete"
+        assert result["ttlMs"] == 0
+        assert result["cacheScope"] == "public"
+
+
+def test_modern_resource_read_cache_metadata_is_private() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "resources/read",
+                "params": {"_meta": _modern_meta(), "uri": "sounio://errors/E070"},
+            }
+        )
+    )
+    assert response is not None
+    result = response["result"]
+    assert result["resultType"] == "complete"
+    assert result["ttlMs"] == 0
+    assert result["cacheScope"] == "private"
+
+
+def test_legacy_list_results_have_no_cache_metadata() -> None:
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps({"jsonrpc": "2.0", "id": 33, "method": "tools/list"})
+    )
+    assert response is not None
+    result = response["result"]
+    assert "resultType" not in result
+    assert "ttlMs" not in result
+    assert "cacheScope" not in result
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("sounio_check", {"source_path": None}),
+        ("sounio_compile", {"source_path": None}),
+        ("sounio_compile", {"source_path": "examples/hello.sio", "target": None}),
+        ("sounio_run", {"source_path": "examples/hello.sio", "args": None}),
+        ("sounio_run", {"source_path": "examples/hello.sio", "timeout_sec": None}),
+        ("sounio_run", {"source_path": "examples/hello.sio", "env": None}),
+        ("sounio_test", {"test_pattern": None}),
+        ("sounio_test", {"test_filter": None}),
+    ],
+)
+def test_present_null_arguments_rejected_for_every_tool(
+    tool_name: str, arguments: dict[str, object]
+) -> None:
+    with pytest.raises(server_module.InvalidParamsError):
+        server_module._validate_tool_arguments(tool_name, arguments)
+
+
+def test_integral_float_timeout_is_accepted_and_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    invoked: list[object] = []
+
+    async def fake_run(*args: object) -> dict[str, object]:
+        invoked.append(args)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server_module, "run_tool", fake_run)
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": {
+                    "_meta": _modern_meta(),
+                    "name": "sounio_run",
+                    "arguments": {"source_path": "examples/hello.sio", "timeout_sec": 45.0},
+                },
+            }
+        )
+    )
+    assert response is not None
+    assert response["result"]["isError"] is False
+    assert invoked == [("examples/hello.sio", None, 45, None)]
+
+
+def test_check_resolution_error_envelope_matches_shared_schema() -> None:
+    from sounio_mcp.common import REPO_ROOT
+
+    schema_path = REPO_ROOT / "tools" / "shared" / "diagnostic_schema.json"
+    with open(schema_path, encoding="utf-8") as handle:
+        schema = json.load(handle)
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": {
+                    "_meta": _modern_meta(),
+                    "name": "sounio_check",
+                    "arguments": {"source_path": "does/not/exist.sio"},
+                },
+            }
+        )
+    )
+    assert response is not None
+    envelope = response["result"]["structuredContent"]["diagnostic_envelope"]
+    assert isinstance(envelope["uri"], str)
+    assert envelope["uri"].startswith("file://")
+    assert envelope["uri"].endswith("/does/not/exist.sio")
+    assert envelope["diagnostics"][0]["severity"] == 1
+    Draft202012Validator(schema).validate(envelope)
