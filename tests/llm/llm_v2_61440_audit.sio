@@ -566,6 +566,19 @@ fn run_61440_metal(
     ok
 }
 
+// Borrow the linear runner for each transfer. The two u64s are ordered as
+// all minimum-normal products, then the exact-tiny subset.
+fn transfer_mul_counts(rt: &Qwen3CudaRunner, host: i64, reset: bool) -> bool with Alloc, Mut {
+    let device = cuda_module_get_global(&rt.sess, rt.hmod, "g_mul_hits_v2")
+    if device == 0 { return false }
+    if reset {
+        let _z0 = ptr_write_i64_le(host, 0, 0)
+        let _z1 = ptr_write_i64_le(host, 8, 0)
+        return cuda_memcpy_h2d(&rt.sess, device, host, 16) == 0
+    }
+    cuda_memcpy_d2h(&rt.sess, host, device, 16) == 0
+}
+
 fn run_61440_cuda(
     m: &Qwen3Model,
     tok: &Qwen3Tokenizer,
@@ -586,8 +599,6 @@ fn run_61440_cuda(
     var ok = qwen3_cuda_runner_is_ok(&rt) && page_arena_is_ok(&work_arena)
     var done_prompts: i64 = 0
     var total_fma_hits: i64 = 0
-    let mul_global = cuda_module_get_global(&rt.sess, rt.hmod, "g_mul_hits_v2")
-    if mul_global == 0 { ok = false }
 
     if ok {
         println("[audit61440] backend=cuda_audit prefill=simt float_model=\"binary32, round-to-nearest-even, FTZ+DAZ, fixed op order\"")
@@ -620,9 +631,7 @@ fn run_61440_cuda(
             if n_prompt <= 0 || n_prompt + max_tokens > max_seq { ok = false; break }
 
             let mul_counts = pos_ptr + 8
-            let _z0 = ptr_write_i64_le(mul_counts, 0, 0)
-            let _z1 = ptr_write_i64_le(mul_counts, 8, 0)
-            if cuda_memcpy_h2d(&rt.sess, mul_global, mul_counts, 16) != 0 { ok = false; break }
+            if !transfer_mul_counts(&rt, mul_counts, true) { ok = false; break }
             if !qwen3_cuda_audit_reset_fma_hits(&rt) { ok = false; break }
             if !qwen3_forward_batch_bf16_cuda_mode(m, &rt, tok_ptr, 0, n_prompt, false, true, 0, false) {
                 ok = false
@@ -646,7 +655,7 @@ fn run_61440_cuda(
             let fma_delta = qwen3_cuda_audit_read_fma_hits(&rt)
             if fma_delta < 0 { ok = false; break }
             total_fma_hits = total_fma_hits + fma_delta
-            if cuda_memcpy_d2h(&rt.sess, mul_counts, mul_global, 16) != 0 { ok = false; break }
+            if !transfer_mul_counts(&rt, mul_counts, false) { ok = false; break }
             let mul_hits = ptr_read_i64_le(mul_counts, 0)
             let separating = ptr_read_i64_le(mul_counts, 8)
             if separating < 0 || mul_hits < separating { ok = false; break }
