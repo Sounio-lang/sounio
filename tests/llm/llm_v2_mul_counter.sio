@@ -1,0 +1,69 @@
+// Check the actually emitted cuda_vec_add_f32. Its predicated mul overwrites
+// its left input register; reconstructing the product from the result fails.
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u32_le, ptr_write_i64_le, ptr_write_u32_le, ptr_read_u8}
+use llm::hal::{CudaDriverSession, cuda_session_open, cuda_session_close, cuda_session_is_ok,
+    cuda_session_sm_version, cuda_session_driver_version, cuda_module_load_ptx_ptr_ex,
+    cuda_module_get_fn, cuda_module_get_global, cuda_module_unload, cuda_mem_alloc,
+    cuda_mem_free, cuda_memcpy_h2d, cuda_memcpy_d2h, cuda_launch_6param_1d}
+use llm::ptx_kernels_sm80::{emit_qwen3_cuda_audit_ptx_for_sm}
+
+fn check_product(s: &CudaDriverSession, kernel: i64, counters: i64, dst: i64, src: i64,
+    host: i64, left: i64, right: i64, result: i64, hits: i64, separating: i64) -> bool with IO, Alloc, Mut {
+    let _zero0 = ptr_write_i64_le(host, 0, 0)
+    let _zero1 = ptr_write_i64_le(host, 8, 0)
+    if cuda_memcpy_h2d(s, counters, host, 16) != 0 || cuda_memcpy_h2d(s, dst, host, 4) != 0 { return false }
+    let _left = ptr_write_u32_le(host, 0, left)
+    if cuda_memcpy_h2d(s, src, host, 4) != 0
+        || cuda_launch_6param_1d(s, kernel, 1, 1, dst, src, 1, right, 0, 0) != 0
+        || cuda_memcpy_d2h(s, host, counters, 16) != 0
+        || cuda_memcpy_d2h(s, host + 16, dst, 4) != 0 { return false }
+    let a = ptr_read_i64_le(host, 0)
+    let b = ptr_read_i64_le(host, 8)
+    let bits = ptr_read_u32_le(host, 16)
+    print("MUL_FIXTURE left="); print_int(left); print(" right="); print_int(right)
+    print(" result="); print_int(bits); print(" hits="); print_int(a); print(" separating="); print_int(b); println("")
+    bits == result && a == hits && b == separating
+}
+
+fn suite(s: &CudaDriverSession) -> bool with IO, Alloc, Mut, Div {
+    let ptx = emit_qwen3_cuda_audit_ptx_for_sm(cuda_session_sm_version(s), cuda_session_driver_version(s))
+    let host = heap_alloc(4096) as i64
+    if ptx == 0 || host == 0 { return false }
+    let mod_handle = cuda_module_load_ptx_ptr_ex(s, ptx, host, 4096)
+    heap_free(ptx as *mut u8)
+    if mod_handle == 0 {
+        var i: i64 = 0
+        while i < 4096 && ptr_read_u8(host, i) != 0 { print_char(ptr_read_u8(host, i) as i32); i = i + 1 }
+        heap_free(host as *mut u8)
+        return false
+    }
+    let kernel = cuda_module_get_fn(s, mod_handle, "cuda_vec_add_f32")
+    let counters = cuda_module_get_global(s, mod_handle, "g_mul_hits_v2")
+    let dst = cuda_mem_alloc(s, 4)
+    let src = cuda_mem_alloc(s, 4)
+    var ok = counters != 0 && kernel != 0 && src != 0 && dst != 0
+    if ok {
+        ok = check_product(s,kernel,counters,dst,src,host,0x00800000,0x3f800000,0x00800000,1,0) && ok
+        ok = check_product(s,kernel,counters,dst,src,host,0x80800000,0x3f800000,0x80800000,1,0) && ok
+        // (1+2^-23)(1-2^-23) = 1-2^-46, strictly inside the separating window.
+        ok = check_product(s,kernel,counters,dst,src,host,0x00800001,0x3f7ffffe,0x00800000,1,1) && ok
+        ok = check_product(s,kernel,counters,dst,src,host,0x80800001,0x3f7ffffe,0x80800000,1,1) && ok
+        ok = check_product(s,kernel,counters,dst,src,host,0x00800001,0x3f800000,0x00800001,0,0) && ok
+        ok = check_product(s,kernel,counters,dst,src,host,0,0x3f800000,0,0,0) && ok
+        // Zero scale disables mul. Its destination already contains minimum normal.
+        ok = check_product(s,kernel,counters,dst,src,host,0x00800000,0,0x00800000,0,0) && ok
+    }
+    let _dst = cuda_mem_free(s, dst)
+    let _src = cuda_mem_free(s, src)
+    let _mod = cuda_module_unload(s, mod_handle)
+    heap_free(host as *mut u8)
+    ok
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
+    let s = cuda_session_open("", -1)
+    let ok = cuda_session_is_ok(&s) && suite(&s)
+    let _close = cuda_session_close(s)
+    println(if ok { "MUL_FIXTURE_PASS" } else { "MUL_FIXTURE_FAIL" })
+    if ok { 0 } else { 1 }
+}

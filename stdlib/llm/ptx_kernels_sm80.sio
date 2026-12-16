@@ -1724,8 +1724,8 @@ fn ptx_aud_match_at(src: i64, pos: i64, pat: string) -> bool with Mut {
     true
 }
 
-// Audit-only PTX: instruments every `fma.rn.ftz.f32` instruction to count
-// exact-min-normal outputs (`|r| == 2^-126`, bits `0x00800000`) into `g_fma_min_norm_hits`.
+// Audit-only PTX counts signed minimum-normal FMA and mul outputs independently.
+// On mul hits, the exact f64 product separates round-up from exact normal results.
 // Production `emit_qwen3_cuda_runner_ptx_for_sm` contains ZERO audit instrumentation.
 pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 with Alloc, Mut, Div {
     let prod = emit_qwen3_cuda_runner_ptx_for_sm(sm_ver, driver_ver)
@@ -1742,14 +1742,15 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
 
     while true {
         let b = ptr_read_u8(prod, i)
+        let is_mul = ptx_aud_match_at(prod, i, "mul.rn.ftz.f32 ")
         if b == 0 { break }
 
         if !injected_global && ptx_aud_match_at(prod, i, ".address_size 64\n\n") {
-            op = bf16_cstr_append(out, op, ".address_size 64\n\n.visible .global .align 8 .u64 g_fma_min_norm_hits = 0;\n\n")
+            op = bf16_cstr_append(out, op, ".address_size 64\n\n.visible .global .align 8 .u64 g_fma_min_norm_hits = 0;\n.visible .global .align 8 .u64 g_mul_hits_v2[2];\n\n")
             i = i + 18
             injected_global = true
         } else if ptx_aud_match_at(prod, i, ") {\n") {
-            op = bf16_cstr_append(out, op, ") {\n    .reg .pred %p_aud<2>; .reg .b32 %r_aud<2>; .reg .u64 %rdu_aud<2>;\n")
+            op = bf16_cstr_append(out, op, ") {\n    .reg .pred %p_aud<2>; .reg .b32 %r_aud<2>; .reg .u64 %rdu_aud<2>; .reg .f32 %mul_arg<2>; .reg .f64 %mul_wide<2>;\n")
             i = i + 4
         } else if b == 47 && ptr_read_u8(prod, i + 1) == 47 {
             let c_start = i
@@ -1758,7 +1759,7 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
             }
             if ptr_read_u8(prod, i) == 10 { i = i + 1 }
             op = ptx_aud_append_slice(out, op, prod, c_start, i)
-        } else if ptx_aud_match_at(prod, i, "fma.rn.ftz.f32 ") {
+        } else if is_mul || ptx_aud_match_at(prod, i, "fma.rn.ftz.f32 ") {
             // Find statement start back to previous ';', '\n', ':', '{', or '}'
             var stmt_s = i
             while stmt_s > 0 {
@@ -1799,6 +1800,21 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
                 semi = semi + 1
             }
             if ptr_read_u8(prod, semi) == 59 { semi = semi + 1 }
+            // The destination can alias a source. Save both words before
+            // issuing the original instruction, repeating its optional guard.
+            if is_mul {
+                var comma = dend
+                while ptr_read_u8(prod, comma) != 44 { comma = comma + 1 }
+                var split_at = comma + 1
+                while ptr_read_u8(prod, split_at) != 44 { split_at = split_at + 1 }
+                op = bf16_cstr_append(out, op, "mov.f32 %mul_arg0,")
+                op = ptx_aud_append_slice(out, op, prod, comma + 1, split_at)
+                op = bf16_cstr_append(out, op, "; ")
+                op = ptx_aud_append_slice(out, op, prod, stmt_s, i)
+                op = bf16_cstr_append(out, op, "mov.f32 %mul_arg1,")
+                op = ptx_aud_append_slice(out, op, prod, split_at + 1, semi)
+                op = ptx_aud_append_slice(out, op, prod, stmt_s, i)
+            }
             op = ptx_aud_append_slice(out, op, prod, i, semi)
             op = bf16_cstr_append(out, op, " ")
             if pstart >= 0 && pend > pstart {
@@ -1814,8 +1830,17 @@ pub fn emit_qwen3_cuda_audit_ptx_for_sm(sm_ver: i64, driver_ver: i64) -> i64 wit
             }
             op = bf16_cstr_append(out, op, "mov.b32 %r_aud0, ")
             op = ptx_aud_append_slice(out, op, prod, dstart, dend)
-            op = bf16_cstr_append(out, op, "; and.b32 %r_aud0, %r_aud0, 0x7fffffff; setp.eq.u32 %p_aud0, %r_aud0, 0x00800000; @%p_aud0 atom.global.add.u64 %rdu_aud0, [g_fma_min_norm_hits], 1;")
-            if pstart >= 0 && pend > pstart {
+            op = bf16_cstr_append(out, op, "; and.b32 %r_aud0, %r_aud0, 0x7fffffff; setp.eq.u32 %p_aud0, %r_aud0, 0x00800000; ")
+            if is_mul {
+                op = bf16_cstr_append(out, op, "@!%p_aud0 bra L_AUD_SKIP_")
+                op = ptx_aud_append_u64(out, op, aud_id)
+                op = bf16_cstr_append(out, op, "; atom.global.add.u64 %rdu_aud0, [g_mul_hits_v2], 1; ")
+                op = bf16_cstr_append(out, op, "cvt.f64.f32 %mul_wide0, %mul_arg0; cvt.f64.f32 %mul_wide1, %mul_arg1; mul.rn.f64 %mul_wide0, %mul_wide0, %mul_wide1; abs.f64 %mul_wide0, %mul_wide0; ")
+                op = bf16_cstr_append(out, op, "setp.lt.f64 %p_aud0, %mul_wide0, 0d3810000000000000; @%p_aud0 atom.global.add.u64 %rdu_aud0, [g_mul_hits_v2+8], 1;")
+            } else {
+                op = bf16_cstr_append(out, op, "@%p_aud0 atom.global.add.u64 %rdu_aud0, [g_fma_min_norm_hits], 1;")
+            }
+            if is_mul || (pstart >= 0 && pend > pstart) {
                 op = bf16_cstr_append(out, op, " L_AUD_SKIP_")
                 op = ptx_aud_append_u64(out, op, aud_id)
                 op = bf16_cstr_append(out, op, ":")
