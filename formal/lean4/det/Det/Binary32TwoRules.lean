@@ -1,5 +1,5 @@
 import Det.Binary32Correct
-import Det.Binary32DivSqrt
+import Det.Binary32DivSqrtNearest
 import Det.Counterexample
 
 namespace Det.Binary32
@@ -188,6 +188,79 @@ private theorem roundSafe (v : V) (h : ∀ s, roundV A v ≠ minBits s) :
     · simp only [roundV, if_neg hm] at *; exact finSafe _ _ _ h
   | _ => rfl
 
+/-- Exact rational gap below minimum normal, with denominators cleared.
+For decoded operands use d = ea - eb + 126. Then n / b is the exact
+quotient magnitude divided by 2^-126. If n < b, its relative distance
+from 1 is at least 2^-24. -/
+theorem quotient_gap (ma mb : Nat) (d : Int)
+    (ha : 8388608 ≤ ma) (ha' : ma < 16777216)
+    (hb : 8388608 ≤ mb) (hb' : mb < 16777216) :
+    let n := ma * 2 ^ d.toNat
+    let b := mb * 2 ^ (-d).toNat
+    n < b → 16777216 * n ≤ 16777215 * b := by
+  dsimp only
+  by_cases hd : 0 < d
+  · have hz : (-d).toNat = 0 := by omega
+    have hp : 2 ≤ (2:Nat)^d.toNat :=
+      Nat.pow_le_pow_right (n := 2) (i := 1) (by decide) (by omega)
+    have h := Nat.mul_le_mul_left ma hp
+    simp only [hz, Nat.pow_zero, Nat.mul_one]; omega
+  · have hz : d.toNat = 0 := by omega
+    simp only [hz, Nat.pow_zero, Nat.mul_one]
+    by_cases he : d = 0
+    · subst d; simp; omega
+    · have hp : 2 ≤ (2:Nat)^(-d).toNat :=
+        Nat.pow_le_pow_right (n := 2) (i := 1) (by decide) (by omega)
+      have h := Nat.mul_le_mul_left mb hp
+      omega
+
+/-- Round-to-odd encodes 2 floor(ma 2^26 / mb) plus at most one.
+Even the upper endpoint of this enclosure misses the separating interval
+in either possible binade. -/
+private theorem divSig_outside (ma mb : Nat) (e : Int)
+    (ha : 8388608 ≤ ma) (ha' : ma < 16777216)
+    (hb : 8388608 ≤ mb) (hb' : mb < 16777216) : ¬ window (divSig ma mb) e := by
+  have pos : 0 < mb := by omega
+  obtain ⟨lo, hi⟩ := divSig_window ma mb ha ha' hb hb'
+  let q := ma * 67108864 / mb
+  have enc : 2*q ≤ divSig ma mb ∧ divSig ma mb ≤ 2*q+1 := by
+    unfold divSig
+    change _ ≤ 2*q + _ ∧ 2*q + _ ≤ _
+    split <;> omega
+  intro hw
+  have mid := hw.2
+  by_cases less : ma < mb
+  · have gap : 16777216 * ma ≤ 16777215 * mb := by
+      simpa using quotient_gap ma mb 0 ha ha' hb hb' (by simpa using less)
+    have hq : q < 67108861 := (Nat.div_lt_iff_lt_mul pos).2 (by omega)
+    have hl : Nat.log2 (divSig ma mb) = 26 :=
+      (Nat.log2_eq_iff (by omega)).2 ⟨lo, by change divSig ma mb < 134217728; omega⟩
+    rw [hl] at mid
+    change 268435448 ≤ 2 * divSig ma mb at mid
+    omega
+  · have gap : 16777216 * ma ≤ 16777215 * (mb * 2) := by
+      apply quotient_gap ma mb (-1) ha ha' hb hb'
+      change ma * 1 < mb * 2; omega
+    have hq : q < 134217721 := (Nat.div_lt_iff_lt_mul pos).2 (by omega)
+    have base : 67108864 ≤ q := (Nat.le_div_iff_mul_le pos).2 (by omega)
+    have hl : Nat.log2 (divSig ma mb) = 27 :=
+      (Nat.log2_eq_iff (by omega)).2 ⟨by change 134217728 ≤ divSig ma mb; omega, hi⟩
+    rw [hl] at mid
+    change 536870896 ≤ 2 * divSig ma mb at mid
+    omega
+
+/-- T4. DAZ and exceptional cases are included in this all-words statement. -/
+theorem div_agree (a b : Bits) : div A a b = div B a b := by
+  unfold div
+  cases ha : decode a <;> cases hb : decode b <;> try rfl
+  rename_i sa ma ea sb mb eb
+  obtain ⟨la,ua⟩ := decode_fin_bounds _ _ _ _ ha
+  obtain ⟨lb,ub⟩ := decode_fin_bounds _ _ _ _ hb
+  have lo := (divSig_window ma mb la ua lb ub).1
+  apply Classical.byContradiction
+  intro ne
+  exact divSig_outside ma mb _ la ua lb ub ((twoRules_iff _ _ _ (by omega)).1 ne)
+
 theorem div_rules (a b : Bits) (h : ∀ s, div A a b ≠ minBits s) : div A a b = div B a b := by
   unfold div at *
   cases ha : decode a <;> cases hb : decode b <;> rw [ha, hb] at h <;> first | rfl | exact finSafe _ _ _ h
@@ -229,7 +302,7 @@ def rules (t : Tininess) (rest : RefSem) : RefSem := fun p xs => method rest p x
 
 abbrev Call := Prim × List Bits
 def Clear (r : RefSem) (c : Call) : Prop :=
-  c.1 = .mul ∨ c.1 = .fma ∨ c.1 = .div → ∀ s, r c.1 c.2 ≠ minBits s
+  c.1 = .mul ∨ c.1 = .fma → ∀ s, r c.1 c.2 ≠ minBits s
 
 private theorem special_right (t : Tininess) (v w : V)
     (h : w = .nan ∨ ∃ s, w = .inf s) :
@@ -260,8 +333,8 @@ theorem clear_call (rest : RefSem) (c : Call) (h : Clear (rules A rest) c) :
   · exact add_all _ _
   · exact add_all _ _
   · exact roundSafe _ (h (Or.inl rfl))
-  · exact roundSafe _ (h (Or.inr (Or.inl rfl)))
-  · exact div_rules _ _ (h (Or.inr (Or.inr rfl)))
+  · exact roundSafe _ (h (Or.inr rfl))
+  · exact div_agree _ _
   · exact sqrt_rules _
   · rfl
 
@@ -428,6 +501,9 @@ theorem calculus_certificate (rest : RefSem) (vendor : Nat → List Bits → Bit
 #print axioms tiny_grid_exact
 #print axioms add_rules
 #print axioms sub_rules
+#print axioms quotient_gap
+#print axioms divSig_outside
+#print axioms div_agree
 #print axioms div_rules
 #print axioms sqrt_rules
 #print axioms converse_counterexample
