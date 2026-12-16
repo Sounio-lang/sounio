@@ -27,7 +27,7 @@ private theorem carry_iff (M k : Nat) (h : M < 16777216 * 2^k) :
   · have hsum := Nat.div_add_mod M P
     rw [top, Nat.mul_comm P] at hsum
     simp only [rne, ← show P = 2^k from rfl, top]
-    split <;> (try split) <;> omega
+    split <;> (try split) <;> simp_all (config := { decide := true }) only [Nat.reduceMod, Nat.reduceBEq, Bool.false_eq_true, if_false] <;> omega
   · have hlow : M < 16777215 * P := (Nat.div_lt_iff_lt_mul hp).1 (by omega)
     have hu := rne_le M k
     change rne M k ≤ M / P + 1 at hu
@@ -58,7 +58,7 @@ theorem twoRules (s : Bool) (M : Nat) (E : Int) (hm : 0 < M) :
       exact roundFin_after_ftz s M E S hm hs' ht ((below_min_normal_iff _ _ _ lo hi hs' ht).2 h)
     obtain ⟨_, hi⟩ := log2_bounds M hm
     by_cases small : Nat.log2 M + 1 ≤ 24
-    · have hu := Nat.pow_le_pow_right (a := 2) (by decide) small
+    · have hu := Nat.pow_le_pow_right (n := 2) (by decide) small
       have hmax : M < 16777216 := Nat.lt_of_lt_of_le hi hu
       have hw : ¬ window M E := by
         simp only [window, Nat.sub_eq_zero_of_le small, Nat.pow_zero, Nat.mul_one]; omega
@@ -71,7 +71,7 @@ theorem twoRules (s : Bool) (M : Nat) (E : Int) (hm : 0 < M) :
         rw [show (16777216 : Nat) = 2^24 by decide, ← Nat.pow_add, Nat.add_comm, hk]; exact hi
       have hc := carry_iff M k hu
       by_cases hw : window M E
-      · obtain ⟨he, hmid⟩ := hw
+      · have ⟨he, hmid⟩ := hw
         have carry := hc.2 hmid
         have he' : E + (k : Int) + 1 + 150 = 1 := by omega
         rw [if_pos hw]
@@ -104,8 +104,9 @@ private theorem finSafe (s : Bool) (M : Nat) (E : Int)
     roundFin A s M E = roundFin B s M E := by
   cases M with
   | zero =>
-    simp [roundFin, finish, A, B, flushOf, mkZero, minBits] at *
-    split <;> split <;> simp_all <;> omega
+    by_cases he : E < -126
+    · simp [roundFin, A, B, finish, he, show ¬ (255 ≤ E - 23 + 150) by omega, show E - 23 + 150 ≤ 0 by omega]
+    · apply nonTiny; simpa using he
   | succ m =>
     have h := twoRules s (m+1) E (by omega)
     split at h
@@ -114,14 +115,13 @@ private theorem finSafe (s : Bool) (M : Nat) (E : Int)
 
 private theorem decodedGrid (a : Bits) (ha : IsFin a) : V.Above (-149) (decode a) := by
   obtain ⟨hn, hi⟩ := ha
-  unfold decode at *
-  split at *
-  · split at *
-    · exact (hi _ rfl).elim
-    · exact (hn rfl).elim
-  · split
-    · trivial
-    · rename_i h
+  by_cases he : (unpack a).e = 255
+  · by_cases hm : (unpack a).m = 0
+    · exact (hi _ (by simp [decode, he, hm])).elim
+    · exact (hn (by simp [decode, he, hm])).elim
+  · by_cases hz : (unpack a).e = 0
+    · simp [decode, he, hz, V.Above]
+    · simp [decode, he, hz, V.Above]; omega
       simp [V.Above]; simp at h; omega
 
 theorem sumGrid (a b : Bits) (ha : IsFin a) (hb : IsFin b) :
@@ -145,7 +145,7 @@ theorem add_rules (a b : Bits) (ha : IsFin a) (hb : IsFin b) :
       obtain ⟨he, hl⟩ := (twoRules_iff s m e (by omega)).1 ne
       have hlog : Nat.log2 m + 1 ≤ 23 := by omega
       have hh := (log2_bounds m (by omega)).2
-      have hp := Nat.pow_le_pow_right (a := 2) (by decide) hlog
+      have hp := Nat.pow_le_pow_right (n := 2) (by decide) hlog
       have : m < 8388608 := Nat.lt_of_lt_of_le hh hp
       rw [Nat.sub_eq_zero_of_le (by omega : Nat.log2 m + 1 ≤ 24)] at hl
       simp at hl; omega
@@ -158,22 +158,23 @@ private theorem roundSafe (v : V) (h : ∀ s, roundV A v ≠ minBits s) :
     roundV A v = roundV B v := by
   cases v with
   | fin s m e =>
-    simp only [roundV] at *
-    split at * <;> first | rfl | exact finSafe _ _ _ h
+    by_cases hm : m = 0
+    · simp [roundV, hm]
+    · simp only [roundV, if_neg hm] at *; exact finSafe _ _ _ h
   | _ => rfl
 
 theorem div_rules (a b : Bits) (h : ∀ s, div A a b ≠ minBits s) : div A a b = div B a b := by
   unfold div at *
-  cases decode a <;> cases decode b <;> first | rfl | exact finSafe _ _ _ h
+  cases ha : decode a <;> cases hb : decode b <;> rw [ha, hb] at h <;> first | rfl | exact finSafe _ _ _ h
 
 theorem sqrt_rules (a : Bits) : sqrt A a = sqrt B a := by
   unfold sqrt
   cases hd : decode a with
   | fin s m e =>
     have he : -150 ≤ e := by
-      unfold decode at hd
-      split at hd <;> split at hd <;> cases hd
-      omega
+      have hf : IsFin a := ⟨by simp [hd], by simp [hd]⟩
+      have hh := decodedGrid a hf
+      rw [hd] at hh; change -149 ≤ e at hh; omega
     cases s
     · simp only
       split <;> apply nonTiny <;> omega
