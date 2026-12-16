@@ -12,7 +12,7 @@ files say in comments that they use no `sorry` or no axioms).
 |---|---:|
 | `sorry` in code | 0 |
 | `axiom` declarations | 0, in 0 files |
-| `native_decide` uses | 759, in 114 files |
+| `native_decide` uses | 463, in 78 files |
 
 A theorem that depends on one of these axioms is proved *relative to* it.
 `native_decide` adds `Lean.ofReduceBool` to the trusted base: it trusts the
@@ -24,30 +24,18 @@ compiled evaluator, not the kernel alone.
 
 | File | Count |
 |---|---:|
-| `formal/lean4/SounioMultiquadIndep.lean` | 44 |
-| `formal/lean4/SounioNewtonSqrtImpl.lean` | 34 |
-| `formal/lean4/SounioErdos90UnitSpectrum.lean` | 27 |
-| `formal/lean4/SounioMultiquadRing.lean` | 24 |
 | `formal/lean4/SounioZeroDivisorBridge.lean` | 24 |
+| `formal/lean4/SounioErdos90UnitSpectrum.lean` | 21 |
 | `formal/lean4/SounioFoCssSurfaceParity.lean` | 19 |
 | `formal/lean4/SounioSurgicalCalculus.lean` | 18 |
 | `formal/lean4/SounioNaturalityG2.lean` | 17 |
-| `formal/lean4/SounioSkewCategory.lean` | 16 |
 | `formal/lean4/SounioErdosUnitDistance.lean` | 15 |
 | `formal/lean4/SounioSevenFibers.lean` | 15 |
 | `formal/lean4/SounioBidirectionalBridge.lean` | 14 |
-| `formal/lean4/SounioCayleyDickson.lean` | 13 |
 | `formal/lean4/SounioFanoArcsBlocking.lean` | 13 |
 | `formal/lean4/SounioSunflower.lean` | 11 |
-| `formal/OntologyMinimalRepair.lean` | 10 |
-| `formal/OntologyELReasoner.lean` | 9 |
 | `formal/lean4/SounioG2Derivations.lean` | 9 |
-| `formal/lean4/SounioHydrogenReceipt.lean` | 9 |
-| `formal/lean4/SounioHydrogenVanthoff.lean` | 9 |
-| `formal/OntologyELPlus.lean` | 8 |
-| `formal/SCStructureConstantCert.lean` | 8 |
 | `formal/lean4/SounioCDConverse.lean` | 8 |
-| `formal/lean4/SounioHydrogenValleyPbox.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks0.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks1.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks2.lean` | 8 |
@@ -57,11 +45,6 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks6.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks7.lean` | 8 |
 | `formal/lean4/SounioSedenionAssociator1848.lean` | 8 |
-| `formal/lean4/SounioSurgicalInterventions.lean` | 8 |
-| `formal/ClaimStatusInterval.lean` | 7 |
-| `formal/OntologyELClosureVerified.lean` | 7 |
-| `formal/OntologyEvolutionRepair.lean` | 7 |
-| `formal/lean4/SounioCompositionAlgebra.lean` | 7 |
 | `formal/lean4/SounioFoEmitPure.lean` | 7 |
 | `formal/lean4/SounioFoEngineInstallFragment.lean` | 7 |
 | `formal/lean4/SounioFoMultimodFragment.lean` | 7 |
@@ -72,14 +55,10 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioFoSurfaceTransfer.lean` | 6 |
 | `formal/lean4/SounioGresnigtFamilyS3.lean` | 6 |
 | `formal/lean4/SounioInterpBasis.lean` | 6 |
-| `formal/lean4/SounioMultiquadParam.lean` | 6 |
 | `formal/lean4/SounioNaturalityG2Decomp.lean` | 6 |
 | `formal/lean4/SounioSedenionDynamics.lean` | 6 |
 | `formal/lean4/SounioSedenionE8Fibers.lean` | 6 |
 | `formal/lean4/SounioSedenionSpectra.lean` | 6 |
-| `formal/lean4/SounioSqrtFieldReal.lean` | 6 |
-| `formal/Epistemic.lean` | 5 |
-| `formal/OntologyRepairEquivalence.lean` | 5 |
 | `formal/lean4/SounioCDCoreLaw.lean` | 5 |
 | `formal/lean4/SounioCDTowerSeam.lean` | 5 |
 | `formal/lean4/SounioErdos90PathionGrowth.lean` | 5 |
@@ -88,19 +67,10 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioSatG529.lean` | 5 |
 | `formal/lean4/SounioSedenionGresnigtOctonions.lean` | 5 |
 | `formal/lean4/SounioSedenionOctonionCensus.lean` | 5 |
-| `formal/FanoLabellingOrbits.lean` | 4 |
-| `formal/OctonionAlgebra.lean` | 4 |
-| `formal/OntologyELPlusClosureVerified.lean` | 4 |
 | `formal/lean4/SounioFoMethodXferFragment.lean` | 4 |
 | `formal/lean4/SounioPireusExecutedStreamingProbe.lean` | 4 |
-| `formal/lean4/SounioRootedFieldReal.lean` | 4 |
 | `formal/lean4/SounioSedenionClifford8.lean` | 4 |
 | `formal/lean4/SounioSedenionIncidence.lean` | 4 |
-| `formal/FreeConvolveRTransform.lean` | 3 |
-| `formal/OntologyAlignmentRepair.lean` | 3 |
-| `formal/OntologyELPlusClosureComplete.lean` | 3 |
-| `formal/OntologyEvolution.lean` | 3 |
-| `formal/OntologyRepairTies.lean` | 3 |
 | `formal/lean4/SounioCDCocycle.lean` | 3 |
 | `formal/lean4/SounioCDRecursiveSeam.lean` | 3 |
 | `formal/lean4/SounioCayleyDicksonErasure.lean` | 3 |
@@ -113,18 +83,12 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioSedenionFano.lean` | 3 |
 | `formal/lean4/SounioSedenionLadderExtension.lean` | 3 |
 | `formal/lean4/SounioSedenionQuartets.lean` | 3 |
-| `formal/OntologyClaimStatus.lean` | 2 |
 | `formal/lean4/SounioCDqbig.lean` | 2 |
 | `formal/lean4/SounioDeGreyChi5TransferWf.lean` | 2 |
 | `formal/lean4/SounioMoserSpindleQ311Real.lean` | 2 |
 | `formal/lean4/SounioPireusOperatorOrbitArchiveReconstruction.lean` | 2 |
-| `formal/lean4/SounioRealOrderAxiomsImpl.lean` | 2 |
-| `formal/lean4/SounioSatCheckSpike.lean` | 2 |
 | `formal/lean4/SounioSeamBridge.lean` | 2 |
 | `formal/lean4/SounioSedenionMeasurement.lean` | 2 |
-| `formal/OntologyELPlusNormalization.lean` | 1 |
-| `formal/SecondOrderGUM.lean` | 1 |
-| `formal/TypeCheckerSoundness.lean` | 1 |
 | `formal/lean4/SounioDeGreyChi5Closed.lean` | 1 |
 | `formal/lean4/SounioDeGreyChi5Concrete.lean` | 1 |
 | `formal/lean4/SounioFureyOctonion.lean` | 1 |

@@ -308,34 +308,34 @@ theorem check_disj_mem :
     Axiom.disj (1 : Fin 8) 3 ∈ biomedTBox := by decide
 
 /-- Boolean closure: Lymphokine ⊑* Molecule is computed. -/
-theorem check_subB_0_2 : subB biomedTBox 0 2 = true := by native_decide
+theorem check_subB_0_2 : subB biomedTBox 0 2 = true := by decide
 
 /-- Boolean closure: TherapeuticFusionProtein ⊑* Molecule (two hops). -/
-theorem check_subB_7_2 : subB biomedTBox 7 2 = true := by native_decide
+theorem check_subB_7_2 : subB biomedTBox 7 2 = true := by decide
 
 /-- Boolean closure: Heart ⊑* Organ. -/
-theorem check_subB_4_5 : subB biomedTBox 4 5 = true := by native_decide
+theorem check_subB_4_5 : subB biomedTBox 4 5 = true := by decide
 
 /-- Boolean closure: reflexive pair present. -/
-theorem check_subB_5_5 : subB biomedTBox 5 5 = true := by native_decide
+theorem check_subB_5_5 : subB biomedTBox 5 5 = true := by decide
 
 /-- Boolean closure: Organ is NOT subsumed by SkeletalMuscleOnly
     (disjointness is not subsumption). -/
-theorem check_subB_5_6 : subB biomedTBox 5 6 = false := by native_decide
+theorem check_subB_5_6 : subB biomedTBox 5 6 = false := by decide
 
 /-- Boolean oracle: the incoherent fusion protein self-conflicts. -/
-theorem check_conflictB_7_7 : conflictB biomedTBox 7 7 = true := by native_decide
+theorem check_conflictB_7_7 : conflictB biomedTBox 7 7 = true := by decide
 
 /-- Boolean oracle: fusion protein vs lymphokine conflict is computed. -/
-theorem check_conflictB_7_0 : conflictB biomedTBox 7 0 = true := by native_decide
+theorem check_conflictB_7_0 : conflictB biomedTBox 7 0 = true := by decide
 
 /-- Boolean oracle: symmetry spot-check. -/
-theorem check_conflictB_0_7 : conflictB biomedTBox 0 7 = true := by native_decide
+theorem check_conflictB_0_7 : conflictB biomedTBox 0 7 = true := by decide
 
 /-- Boolean oracle: Lymphokine and Heart do not conflict — both can
     consistently be asserted of the same entity (nothing forbids a molecule
     that is also an organ part in this toy TBox). -/
-theorem check_conflictB_0_4 : conflictB biomedTBox 0 4 = false := by native_decide
+theorem check_conflictB_0_4 : conflictB biomedTBox 0 4 = false := by decide
 
 end BiomedInstance
 

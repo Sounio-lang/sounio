@@ -36,6 +36,7 @@ lean_lib Sounio where
              `SCTriadIntegrity,
              `SCZeroAxiomDotSyndrome,
              `SCEpistemicSiliconTriad,
+             `SCPureKernelTCB,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

@@ -254,19 +254,7 @@ theorem mem_closeIter_succ_snd {t : List (AxiomP (Fin n) (Fin m))} {k : Nat} {e}
       e ∈ (crStep t (closeIter t k).1 (closeIter t k).2).2 := by
   rw [closeIter_succ]
 
--- §3.1 Monotonicity
-
-/-- `crStep` keeps every old subsumption pair. -/
-theorem mem_crStep_fst {t : List (AxiomP (Fin n) (Fin m))} {S : SRel n m}
-    {R : RRel n m} {x} (hx : x ∈ S) : x ∈ (crStep t S R).1 := by
-  rw [crStep_fst, mem_dedupN]
-  exact List.mem_append_left _ hx
-
-/-- `crStep` keeps every old role edge. -/
-theorem mem_crStep_snd {t : List (AxiomP (Fin n) (Fin m))} {S : SRel n m}
-    {R : RRel n m} {e} (he : e ∈ R) : e ∈ (crStep t S R).2 := by
-  rw [crStep_snd, mem_dedupN]
-  exact List.mem_append_left _ he
+-- §3.1 Monotonicity (`mem_crStep_fst` and `mem_crStep_snd` imported from `OntologyELPlusClosureVerified`)
 
 /-- Pair membership grows with the round count. -/
 theorem mem_closeIter_mono_fst {t : List (AxiomP (Fin n) (Fin m))} {j k : Nat}
@@ -1254,12 +1242,27 @@ def microTBox : List (AxiomP (Fin 2) (Fin 1)) :=
   [ .sub (.atom 0) (.atom 1) ]
 
 /-- The complete engine computes the stated inclusion. -/
-theorem check_micro_sub_0_1 : subBPlusC microTBox (.atom 0) (.atom 1) = true := by
-  native_decide
+theorem check_micro_sub_0_1 : subBPlusC microTBox (.atom 0) (.atom 1) = true :=
+  subBPlusC_complete (Der.ofAxiom (by decide)) (by decide) (by decide)
 
 /-- The complete engine does not invent the reverse inclusion. -/
 theorem check_micro_sub_1_0 : subBPlusC microTBox (.atom 1) (.atom 0) = false := by
-  native_decide
+  cases h : subBPlusC microTBox (.atom 1) (.atom 0) with
+  | false => rfl
+  | true =>
+    exfalso
+    have hd : Der microTBox (.atom 1) (.atom 0) := subBPlusC_sound h
+    let I : Fin 2 → Unit → Prop := fun a _ => a = 1
+    let IR : Fin 1 → Unit → Unit → Prop := fun _ _ _ => False
+    have hsat : SatisfiesP I IR microTBox := by
+      intro ax hax
+      simp only [microTBox, List.mem_singleton] at hax
+      subst hax
+      intro u hu
+      nomatch hu
+    have h0 := der_sound hd hsat () rfl
+    simp only [meaning, I] at h0
+    exact absurd h0 (by decide)
 
 /-- **The SNOMED flagship fact, through completeness** (not computation):
     `Pneumonia ⊑* ∃RoleGroup.Organ` is computed by the complete engine —
@@ -1286,7 +1289,7 @@ theorem check_conflictBPlusC_did :
 
 /-- A round-7 computed answer embeds into the complete engine. -/
 theorem check_subBPlus_le_snomed : subBPlusC snomedTBox (.atom 4) (.atom 1) = true :=
-  subBPlus_le_subBPlusC (by native_decide)
+  subBPlus_le_subBPlusC check_subBPlus_4_1
 
 end InstanceChecks
 

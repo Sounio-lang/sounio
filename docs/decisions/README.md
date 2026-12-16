@@ -101,7 +101,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **050** (035 is held by an unpublished draft).
+The next free number is **051** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -152,6 +152,7 @@ The next free number is **050** (035 is held by an unpublished draft).
 - [ADR-047](./adr-047-multi-silicon-integrity-triad-kulisch-f64-hurwitz-tmr.md)
 - [ADR-048](./adr-048-zero-axiom-ieee754-kulisch-dot-and-audited-tmr.md)
 - [ADR-049](./adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert.md)
+- [ADR-050](./adr-050-pure-kernel-tcb-zero-trustcompiler-lean4.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

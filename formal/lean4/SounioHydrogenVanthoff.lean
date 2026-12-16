@@ -86,7 +86,7 @@ theorem pk60_bracket :
     ∧ pkConst (0-7000) (33315/100) ≤ (8609/1000 : Rat)
     ∧ (8700/1000 : Rat) ≤ pkConst (0-12000) (33315/100)
     ∧ pkConst (0-12000) (33315/100) ≤ (8701/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 /-- pK corners at 90 °C (363.15 K). -/
 theorem pk90_bracket :
@@ -94,7 +94,7 @@ theorem pk90_bracket :
     ∧ pkConst (0-7000) (36315/100) ≤ (8700/1000 : Rat)
     ∧ (8856/1000 : Rat) ≤ pkConst (0-12000) (36315/100)
     ∧ pkConst (0-12000) (36315/100) ≤ (8857/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 /-- pK corners at 150 °C (423.15 K). -/
 theorem pk150_bracket :
@@ -102,7 +102,7 @@ theorem pk150_bracket :
     ∧ pkConst (0-7000) (42315/100) ≤ (8843/1000 : Rat)
     ∧ (9100/1000 : Rat) ≤ pkConst (0-12000) (42315/100)
     ∧ pkConst (0-12000) (42315/100) ≤ (9101/1000 : Rat) := by
-  refine ⟨?_, ?_, ?_, ?_⟩ <;> native_decide
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 /-- The ΔH-driven pK width grows with extrapolation distance:
     width(60 °C) < width(90 °C) < width(150 °C) — the distance prices
@@ -112,7 +112,7 @@ theorem width_ordering :
       < pkConst (0-12000) (36315/100) - pkConst (0-7000) (36315/100)
     ∧ pkConst (0-12000) (36315/100) - pkConst (0-7000) (36315/100)
       < pkConst (0-12000) (42315/100) - pkConst (0-7000) (42315/100) := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 /-- The 90 °C straddle: with the marginal brine `log10 IAP = −8.78`,
     the saturation-index interval contains zero — the UNDETERMINED
@@ -120,7 +120,7 @@ theorem width_ordering :
 theorem si_straddle_90 :
     (0-878)/100 + pkConst (0-7000) (36315/100) < 0
     ∧ 0 < (0-878)/100 + pkConst (0-12000) (36315/100) := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 /-- The point estimate's fragility: at ΔH = −9.61 kJ/mol, SI at 90 °C
     is positive but smaller than 0.005 — the "SCALE" answer of a point
@@ -128,7 +128,7 @@ theorem si_straddle_90 :
 theorem point_fragile_90 :
     0 < (0-878)/100 + pkConst (0-9610) (36315/100)
     ∧ (0-878)/100 + pkConst (0-9610) (36315/100) < 5/1000 := by
-  constructor <;> native_decide
+  constructor <;> (dsimp [pkConst, PK0, RLN10, T0]; grind)
 
 -- ================================================================
 -- S4. The gate (scaled SI ×10⁴)
@@ -141,12 +141,12 @@ def gate (siLo siHi : Int) : Int :=
 
 /-- 60 °C: confidently no scale (SI corners ×10⁴: [−1711.8, −791.6]
     sandwiched by [−1712, −791]). -/
-theorem gate_60 : gate (0-1712) (0-791) = 0 := by native_decide
+theorem gate_60 : gate (0-1712) (0-791) = 0 := by decide
 
 /-- 90 °C: undetermined — measure ΔH or the brine. -/
-theorem gate_90 : gate (0-806) 763 = 2 := by native_decide
+theorem gate_90 : gate (0-806) 763 = 2 := by decide
 
 /-- 150 °C: confidently scaling. -/
-theorem gate_150 : gate 622 3210 = 1 := by native_decide
+theorem gate_150 : gate 622 3210 = 1 := by decide
 
 end Sounio.HydrogenVanthoff

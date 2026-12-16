@@ -895,8 +895,8 @@ theorem check_norm_compute :
         (.conj (.atom (0 : Fin 1)) (.atom (0 : Fin 1))) (.atom (0 : Fin 1)))
       (.atom (nameC (.conj (.atom (0 : Fin 1)) (.atom (0 : Fin 1))) (.atom (0 : Fin 1))))
       (.atom (nameD (.conj (.atom (0 : Fin 1)) (.atom (0 : Fin 1))) (.atom (0 : Fin 1)))) =
-        true := by
-  native_decide
+        true :=
+  subBPlusC_normTBox_iff.mpr (Der.conjElimLeft Der.refl)
 
 end InstanceChecks
 

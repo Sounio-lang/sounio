@@ -160,10 +160,10 @@ theorem dsNum_ge_max {a b : Nat} (ha : a ≤ 1000) (hb : b ≤ 1000) :
 theorem ex_weakest : weakestLink 950 900 = 900 := rfl
 
 /-- Chain {0.95, 0.90, 0.88} bottoms out at 0.88. -/
-theorem ex_chain : chainConf 950 [900, 880] = 880 := by native_decide
+theorem ex_chain : chainConf 950 [900, 880] = 880 := by decide
 
 /-- DS(0.60, 0.55) = 0.82 exactly (scaled). -/
-theorem ex_ds : dsNum 600 550 = 820000 := by native_decide
+theorem ex_ds : dsNum 600 550 = 820000 := by decide
 
 /-- The fused claim clears the 0.80 high-status threshold even though each
     single source is below it. -/

@@ -439,7 +439,7 @@ def octCorruptAltFails : Bool :=
 /-- **Theorem 6:** Quaternions `ℍ₄` have `0 / 64` non-associative triples. -/
 theorem quat_cd2_laws_certified :
     countNonAssocCD 2 = 0 ∧ cdSigma 1 2 2 ≠ cdSigma 2 1 2 := by
-  native_decide
+  decide
 
 /-- **Theorem 7:** Octonions `𝕆₈` have `168 / 512` non-associative triples, `0` polarized
     alternativity failures, and `0` polarized flexibility failures. -/
@@ -447,7 +447,7 @@ theorem oct_cd3_laws_certified_168 :
     countNonAssocCD 3 = 168 ∧
     countPolLeftAltFailuresCD 3 = 0 ∧
     countPolFlexFailuresCD 3 = 0 := by
-  native_decide
+  decide
 
 /-- **Theorem 8:** Sedenions `𝕊₁₆` have `1848 / 4096` non-associative triples, `672`
     polarized alternativity failures, and `0` polarized flexibility failures. -/
@@ -455,7 +455,7 @@ theorem sed_cd4_laws_certified_1848_flex :
     countNonAssocCD 4 = 1848 ∧
     countPolLeftAltFailuresCD 4 = 672 ∧
     countPolFlexFailuresCD 4 = 0 := by
-  native_decide
+  decide
 
 /-- Concrete vector counterexample witnessing the Sedenion basis-square trap:
     `x = e₁ + e₁₀`, `y = e₄`. `(x · x) · y` and `x · (x · y)` differ at basis component `e₁₅`. -/
@@ -470,13 +470,13 @@ theorem sedenion_basis_square_trap :
     countPolLeftAltFailuresCD 4 = 672 ∧
     algMul 16 (cdTable 4) (algMul 16 (cdTable 4) sedTrapX sedTrapX) sedTrapY ⟨15, by decide⟩ ≠
     algMul 16 (cdTable 4) sedTrapX (algMul 16 (cdTable 4) sedTrapX sedTrapY) ⟨15, by decide⟩ := by
-  native_decide
+  decide
 
 /-- **Theorem 10:** Corrupting one octonion product sign `(1, 2) ↦ -e₃` breaks `[e₁,e₂,e₄]+[e₂,e₁,e₄]=0`. -/
 theorem corrupted_octonion_sign_flip_breaks_polarized_alt :
     assocTensor 8 cdCorruptOctTable ⟨1, by decide⟩ ⟨2, by decide⟩ ⟨4, by decide⟩ ⟨7, by decide⟩ +
     assocTensor 8 cdCorruptOctTable ⟨2, by decide⟩ ⟨1, by decide⟩ ⟨4, by decide⟩ ⟨7, by decide⟩ ≠ 0 := by
-  native_decide
+  decide
 
 -- ===========================================================================
 -- §4. Sedenion Zero-Divisor Census (84 Vertices / 42 Assessors / 7 Box-Kites)
@@ -526,13 +526,15 @@ theorem sed_primitive_zd_vertices_84_assessors_42_boxkites_7 :
     sedAllPrimElements.length = 84 ∧
     sedAssessorPlanes.length = 42 ∧
     sedBoxKiteSizes = [12, 12, 12, 12, 12, 12, 12] := by
-  native_decide
+  decide
 
+set_option maxRecDepth 40000 in
+set_option maxHeartbeats 4000000 in
 /-- **Theorem 12:** Exact annihilating pair census in `𝕊₁₆`: `336` ordered (`168` projective)
     zero-divisor pairs among the `84` primitive 2-blade elements. -/
 theorem sed_annihilating_pairs_336_projective_168 :
     countSedPrimAnnihilatingPairs = 336 := by
-  native_decide
+  decide
 
 -- ===========================================================================
 -- §5. Sedenion Sub-Support Certification & IEEE-754 ZD Collapse Safety
@@ -559,7 +561,7 @@ def sedBadMaskC (r : Fin 16) : Bool := r.val == 4
 theorem sedenion_subsupport_cert_discriminates :
     sedMaskCheck sedGoodMask sedGoodMask sedGoodMask = true ∧
     sedMaskCheck sedBadMaskA sedBadMaskB sedBadMaskC = false := by
-  native_decide
+  decide
 
 /-- Canonical de Marrais zero-divisor pair `u(α) = α(e₃ + e₁₀)`, `v(β) = β(e₆ - e₁₅)` over `ℤ`. -/
 def zdU (α : Int) (r : Fin 16) : Int :=

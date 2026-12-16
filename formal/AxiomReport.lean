@@ -28,6 +28,7 @@ import SCLinearEffectMultiplicity
 import SCTriadIntegrity
 import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
+import SCPureKernelTCB
 import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
@@ -386,3 +387,18 @@ run_cmd do
 #print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_add_right_inv
 #print axioms Sounio.SCEpistemicSiliconTriad.kulisch136_600_orders_subnormal_counterfactual
 #print axioms Sounio.SCEpistemicSiliconTriad.translation_cert_obligations_sound
+
+-- ADR-050: Pure-Kernel Lean 4 TCB (`0` custom axioms, `0` sorry, `0` native_decide).
+#print axioms Sounio.SCPureKernelTCB.ofRank_tcbRank
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_comm
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_assoc
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_idem
+#print axioms Sounio.SCPureKernelTCB.tcbJoin_pureKernel_left
+#print axioms Sounio.SCPureKernelTCB.tcb_transitive_taint
+#print axioms Sounio.SCPureKernelTCB.pureKernelFootprintGate_sound_complete
+#print axioms Sounio.SCPureKernelTCB.pureKernelFootprintGate_rejects_nonstandard
+#print axioms Sounio.SCPureKernelTCB.monomial_double_sum_collapse
+#print axioms Sounio.SCPureKernelTCB.monomial_associator_closed_form
+#print axioms Sounio.SCPureKernelTCB.ieee64_qnan_bypasses_negated_gt
+#print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_rejects_nonfinite
+#print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_iff
