@@ -1,0 +1,658 @@
+// fmri::surface_io — native surface time-series ingestion (line 11, station A1)
+//
+// - GIfTI functional files (`*_bold.func.gii`, one float32 array per volume,
+//   GZipBase64Binary) decoded in pure Sounio: XML walk, RFC 4648 base64,
+//   RFC 1950/1951 inflate (compress::inflate, Adler-32 checked).
+// - FreeSurfer `.annot` version 2 parcellations (big-endian).
+// - Acquisition timing from the BIDS sidecar, typed in seconds.
+// - Per-vertex linear detrend, z-score (ddof = 1), resampling to a uniform grid
+//   and haemodynamic offset.
+//
+// Timing is NEVER taken from the GIfTI file: fMRIPrep writes TimeStep = 0.000000
+// in every array. The value is reported (`timestep_raw`) and not used.
+//
+// Buffers are vertex-major: value(vertex v, sample t) = data[v * n_samples + t].
+// Every reader returns a status; on a non-zero status the buffer content is undefined.
+
+use math::pure::{sqrt, abs}
+use collections::numeric_buffer::{
+    NumericBuffer, numeric_buffer_resize, numeric_buffer_len, numeric_buffer_status,
+    numeric_buffer_at, numeric_buffer_set
+}
+use collections::integer_buffer::{
+    IntegerBuffer, integer_buffer_resize, integer_buffer_status, integer_buffer_set, integer_buffer_at
+}
+use compress::inflate::{
+    SounioInflateInput, SounioInflateResult, sounio_inflate_zlib_limit
+}
+use fmri::tabular_ingest::{parse_f64_exact}
+
+unit s;
+unit Hz = 1 / s;
+
+pub const SURFACE_OK: i64 = 0
+pub const SURFACE_ERR_BUFFER: i64 = 1        // caller buffer budget or allocation
+pub const SURFACE_ERR_XML: i64 = 2           // malformed or truncated XML
+pub const SURFACE_ERR_COUNT: i64 = 3         // NumberOfDataArrays disagrees with the file
+pub const SURFACE_ERR_UNSUPPORTED: i64 = 4   // intent, type, encoding, endianness or shape
+pub const SURFACE_ERR_BASE64: i64 = 5
+pub const SURFACE_ERR_INFLATE: i64 = 6       // includes a failed Adler-32
+pub const SURFACE_ERR_LENGTH: i64 = 7        // decoded bytes != 4 * Dim0
+pub const SURFACE_ERR_CAPACITY: i64 = 8      // array larger than compress::inflate bounds
+pub const SURFACE_ERR_NONFINITE: i64 = 9
+pub const SURFACE_ERR_TIMING: i64 = 10       // missing, non-positive or implausible TR / start
+pub const SURFACE_ERR_SHAPE: i64 = 11
+pub const SURFACE_ERR_GRID: i64 = 12         // requested grid starts before the first sample
+pub const SURFACE_ERR_ANNOT: i64 = 13
+
+const INFLATE_IN_CAP: i64 = 65536
+const INFLATE_OUT_CAP: i64 = 262144
+
+pub struct GiftiFuncInfo {
+    pub status: i64,
+    pub n_vertices: i64,
+    pub n_samples: i64,
+    pub timestep_raw: f64,
+    pub timestep_count: i64,
+    pub failed_array: i64,
+}
+
+pub struct SurfaceTiming {
+    pub status: i64,
+    pub tr_seconds: f64,
+    pub start_seconds: f64,
+}
+
+pub struct SurfaceCleanInfo {
+    pub status: i64,
+    pub n_constant: i64,
+}
+
+pub struct SurfaceGridInfo {
+    pub status: i64,
+    pub n_out: i64,
+}
+
+pub struct AnnotInfo {
+    pub status: i64,
+    pub n_vertices: i64,
+    pub n_entries: i64,
+    pub n_unassigned: i64,
+    pub n_ambiguous: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers (str_char_at only: indexing a read_file result is not supported)
+// ---------------------------------------------------------------------------
+
+fn byte_at(text: string, i: i64) -> i64 { (str_char_at(text, i) as i64) & 255 }
+
+fn lit_at(text: string, n: i64, i: i64, lit: string) -> bool with Mut {
+    let m = str_len(lit)
+    if i < 0 || i + m > n { return false }
+    var k: i64 = 0
+    while k < m {
+        if byte_at(text, i + k) != byte_at(lit, k) { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn find_lit(text: string, n: i64, from: i64, lit: string) -> i64 with Mut {
+    let first = byte_at(lit, 0)
+    var i = from
+    while i < n {
+        if byte_at(text, i) == first { if lit_at(text, n, i, lit) { return i } }
+        i = i + 1
+    }
+    0 - 1
+}
+
+fn is_space(c: i64) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+// `<name` followed by a delimiter, so `<Data>` does not match `<DataArray`.
+fn tag_is(text: string, n: i64, i: i64, open: string) -> bool with Mut {
+    if !lit_at(text, n, i, open) { return false }
+    let j = i + str_len(open)
+    if j >= n { return false }
+    let c = byte_at(text, j)
+    is_space(c) || c == 47 || c == 62
+}
+
+// End of a tag: the first '>' outside quotes, or -1.
+fn tag_end(text: string, n: i64, from: i64) -> i64 with Mut {
+    var i = from
+    var quote: i64 = 0
+    while i < n {
+        let c = byte_at(text, i)
+        if quote != 0 { if c == quote { quote = 0 } }
+        else if c == 34 || c == 39 { quote = c }
+        else if c == 62 { return i }
+        i = i + 1
+    }
+    0 - 1
+}
+
+struct Span { a: i64, b: i64 }
+
+// Value span of attribute `name` in the tag [from, to); a = -1 when absent.
+fn attr_span(text: string, from: i64, to: i64, name: string) -> Span with Mut {
+    var i = from
+    let m = str_len(name)
+    while i < to {
+        // skip quoted values so that a name inside a value never matches
+        let c = byte_at(text, i)
+        if c == 34 || c == 39 {
+            i = i + 1
+            while i < to && byte_at(text, i) != c { i = i + 1 }
+        } else if is_space(c) && lit_at(text, to, i + 1, name) {
+            var j = i + 1 + m
+            while j < to && is_space(byte_at(text, j)) { j = j + 1 }
+            if j < to && byte_at(text, j) == 61 {
+                j = j + 1
+                while j < to && is_space(byte_at(text, j)) { j = j + 1 }
+                if j < to {
+                    let q = byte_at(text, j)
+                    if q == 34 || q == 39 {
+                        let a = j + 1
+                        var b = a
+                        while b < to && byte_at(text, b) != q { b = b + 1 }
+                        if b < to { return Span { a: a, b: b } }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    Span { a: 0 - 1, b: 0 - 1 }
+}
+
+fn span_eq(text: string, sp: Span, want: string) -> bool with Mut {
+    if sp.a < 0 { return false }
+    sp.b - sp.a == str_len(want) && lit_at(text, sp.b, sp.a, want)
+}
+
+// Non-negative decimal integer, or -1.
+fn span_int(text: string, sp: Span) -> i64 with Mut {
+    if sp.a < 0 || sp.b <= sp.a || sp.b - sp.a > 12 { return 0 - 1 }
+    var v: i64 = 0
+    var i = sp.a
+    while i < sp.b {
+        let d = byte_at(text, i) - 48
+        if d < 0 || d > 9 { return 0 - 1 }
+        v = v * 10 + d
+        i = i + 1
+    }
+    v
+}
+
+fn b64_value(c: i64) -> i64 {
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 71 }
+    if c >= 48 && c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    0 - 1
+}
+
+// Decodes from `from` up to the next '<'. Returns the byte count, -1 on a malformed
+// payload, -2 when the payload exceeds the inflater's input bound.
+fn base64_into(text: string, n: i64, from: i64, input: &!SounioInflateInput) -> i64 with Mut, Panic {
+    var i = from
+    var acc: i64 = 0
+    var nchar: i64 = 0
+    var pad: i64 = 0
+    var out: i64 = 0
+    while i < n {
+        let c = byte_at(text, i)
+        if c == 60 { 
+            if nchar != 0 { return 0 - 1 }
+            return out
+        }
+        if !is_space(c) {
+            if c == 61 {
+                if nchar < 2 { return 0 - 1 }
+                pad = pad + 1
+                acc = acc << 6
+            } else {
+                let v = b64_value(c)
+                if v < 0 || pad > 0 { return 0 - 1 }
+                acc = (acc << 6) | v
+            }
+            nchar = nchar + 1
+            if nchar == 4 {
+                if pad > 2 { return 0 - 1 }
+                let take = 3 - pad
+                if out + take > INFLATE_IN_CAP { return 0 - 2 }
+                input.bytes[out as usize] = (acc >> 16) & 255
+                if take > 1 { input.bytes[(out + 1) as usize] = (acc >> 8) & 255 }
+                if take > 2 { input.bytes[(out + 2) as usize] = acc & 255 }
+                out = out + take
+                acc = 0
+                nchar = 0
+            }
+        }
+        i = i + 1
+    }
+    0 - 1
+}
+
+// IEEE-754 binary32 -> binary64, exact for every finite value.
+pub fn f32_bits_to_f64(b: i64) -> f64 with Mut {
+    let sign = (b >> 31) & 1
+    let e = (b >> 23) & 255
+    let m = b & 8388607
+    let top = sign << 63
+    if e == 255 { return bits_to_f64(top | (2047 << 52) | (m << 29)) }
+    if e == 0 {
+        if m == 0 { return bits_to_f64(top) }
+        // subnormal: m * 2^-149, representable exactly in binary64
+        let tiny = bits_to_f64((1023 - 149) << 52)
+        let v = (m as f64) * tiny
+        if sign == 1 { return 0.0 - v }
+        return v
+    }
+    bits_to_f64(top | ((e - 127 + 1023) << 52) | (m << 29))
+}
+
+fn gifti_fail(code: i64, arr: i64) -> GiftiFuncInfo {
+    GiftiFuncInfo { status: code, n_vertices: 0, n_samples: 0, timestep_raw: 0.0,
+        timestep_count: 0, failed_array: arr }
+}
+
+// Only the layout that fMRIPrep writes is accepted; anything else is refused.
+fn data_array_vertices(text: string, a: i64, b: i64) -> i64 with Mut {
+    if !span_eq(text, attr_span(text, a, b, "Intent"), "NIFTI_INTENT_TIME_SERIES") { return 0 - 1 }
+    if !span_eq(text, attr_span(text, a, b, "DataType"), "NIFTI_TYPE_FLOAT32") { return 0 - 1 }
+    if !span_eq(text, attr_span(text, a, b, "Encoding"), "GZipBase64Binary") { return 0 - 1 }
+    if !span_eq(text, attr_span(text, a, b, "Endian"), "LittleEndian") { return 0 - 1 }
+    if !span_eq(text, attr_span(text, a, b, "Dimensionality"), "1") { return 0 - 1 }
+    span_int(text, attr_span(text, a, b, "Dim0"))
+}
+
+// Content of <Name>/<Value>, with or without a CDATA wrapper.
+fn text_content(text: string, n: i64, from: i64) -> Span with Mut {
+    if lit_at(text, n, from, "<![CDATA[") {
+        let e = find_lit(text, n, from + 9, "]]>")
+        return Span { a: from + 9, b: e }
+    }
+    Span { a: from, b: find_lit(text, n, from, "<") }
+}
+
+pub fn gifti_parse_func(text: string, out: &!NumericBuffer) -> GiftiFuncInfo with Alloc, Mut, Panic, Div {
+    let n = str_len(text)
+    var input = SounioInflateInput { bytes: [0; 65536] }
+    var res = SounioInflateResult {
+        bytes: [0; 262144], error: 0, input_bytes: 0, output_bytes: 0, blocks: 0,
+        stored_blocks: 0, fixed_blocks: 0, dynamic_blocks: 0, literals: 0, copies: 0,
+        max_distance: 0, checksum_match: false
+    }
+    var declared: i64 = 0 - 1
+    var nv: i64 = 0 - 1
+    var arr: i64 = 0
+    var in_array = false
+    var have_data = false
+    var name_is_timestep = false
+    var ts: f64 = 0.0
+    var ts_count: i64 = 0
+    var closed = false
+    var i: i64 = 0
+    while i < n && !closed {
+        if byte_at(text, i) != 60 { i = i + 1 }
+        else if lit_at(text, n, i, "<!--") {
+            let e = find_lit(text, n, i + 4, "-->")
+            if e < 0 { return gifti_fail(SURFACE_ERR_XML, arr) }
+            i = e + 3
+        } else if lit_at(text, n, i, "<![CDATA[") {
+            let e = find_lit(text, n, i + 9, "]]>")
+            if e < 0 { return gifti_fail(SURFACE_ERR_XML, arr) }
+            i = e + 3
+        } else {
+            let e = tag_end(text, n, i)
+            if e < 0 { return gifti_fail(SURFACE_ERR_XML, arr) }
+            if tag_is(text, n, i, "<GIFTI") {
+                if declared >= 0 { return gifti_fail(SURFACE_ERR_XML, arr) }
+                declared = span_int(text, attr_span(text, i, e, "NumberOfDataArrays"))
+                if declared <= 0 { return gifti_fail(SURFACE_ERR_COUNT, arr) }
+            } else if tag_is(text, n, i, "<DataArray") {
+                if declared < 0 || in_array { return gifti_fail(SURFACE_ERR_XML, arr) }
+                if arr >= declared { return gifti_fail(SURFACE_ERR_COUNT, arr) }
+                let v = data_array_vertices(text, i, e)
+                if v <= 0 { return gifti_fail(SURFACE_ERR_UNSUPPORTED, arr) }
+                if v * 4 > INFLATE_OUT_CAP { return gifti_fail(SURFACE_ERR_CAPACITY, arr) }
+                if nv < 0 {
+                    nv = v
+                    if numeric_buffer_resize(out, nv * declared) != 0 { return gifti_fail(SURFACE_ERR_BUFFER, arr) }
+                } else if v != nv { return gifti_fail(SURFACE_ERR_SHAPE, arr) }
+                in_array = true
+                have_data = false
+            } else if tag_is(text, n, i, "<Name") {
+                name_is_timestep = span_eq(text, text_content(text, n, e + 1), "TimeStep")
+            } else if tag_is(text, n, i, "<Value") {
+                if in_array && name_is_timestep {
+                    let sp = text_content(text, n, e + 1)
+                    if sp.b > sp.a { ts = parse_f64_exact(text, sp.a, sp.b); ts_count = ts_count + 1 }
+                }
+                name_is_timestep = false
+            } else if tag_is(text, n, i, "<Data") {
+                if !in_array || have_data { return gifti_fail(SURFACE_ERR_XML, arr) }
+                let nb = base64_into(text, n, e + 1, &!input)
+                if nb == 0 - 2 { return gifti_fail(SURFACE_ERR_CAPACITY, arr) }
+                if nb < 0 { return gifti_fail(SURFACE_ERR_BASE64, arr) }
+                sounio_inflate_zlib_limit(&input, nb, INFLATE_OUT_CAP, &!res)
+                if res.error != 0 || !res.checksum_match { return gifti_fail(SURFACE_ERR_INFLATE, arr) }
+                if res.output_bytes != nv * 4 { return gifti_fail(SURFACE_ERR_LENGTH, arr) }
+                var v: i64 = 0
+                while v < nv {
+                    let p = v * 4
+                    let bits = res.bytes[p as usize] | (res.bytes[(p + 1) as usize] << 8) |
+                        (res.bytes[(p + 2) as usize] << 16) | (res.bytes[(p + 3) as usize] << 24)
+                    if ((bits >> 23) & 255) == 255 { return gifti_fail(SURFACE_ERR_NONFINITE, arr) }
+                    let _w = numeric_buffer_set(out, v * declared + arr, f32_bits_to_f64(bits))
+                    v = v + 1
+                }
+                have_data = true
+            } else if tag_is(text, n, i, "</DataArray") {
+                if !in_array || !have_data { return gifti_fail(SURFACE_ERR_XML, arr) }
+                in_array = false
+                arr = arr + 1
+            } else if tag_is(text, n, i, "</GIFTI") {
+                closed = true
+            }
+            i = e + 1
+        }
+    }
+    if !closed || in_array { return gifti_fail(SURFACE_ERR_XML, arr) }
+    if arr != declared { return gifti_fail(SURFACE_ERR_COUNT, arr) }
+    GiftiFuncInfo { status: SURFACE_OK, n_vertices: nv, n_samples: declared, timestep_raw: ts,
+        timestep_count: ts_count, failed_array: 0 - 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Timing
+// ---------------------------------------------------------------------------
+
+// Number stored under a top-level key of a JSON object. Nested keys never match.
+fn json_top_number(text: string, key: string) -> Span with Mut {
+    let n = str_len(text)
+    let m = str_len(key)
+    var i: i64 = 0
+    var depth: i64 = 0
+    var found = Span { a: 0 - 1, b: 0 - 1 }
+    while i < n {
+        let c = byte_at(text, i)
+        if c == 34 {
+            let a = i + 1
+            var b = a
+            while b < n && byte_at(text, b) != 34 {
+                if byte_at(text, b) == 92 { b = b + 1 }
+                b = b + 1
+            }
+            i = b + 1
+            if depth == 1 && b - a == m && lit_at(text, n, a, key) {
+                var j = i
+                while j < n && is_space(byte_at(text, j)) { j = j + 1 }
+                if j < n && byte_at(text, j) == 58 {
+                    j = j + 1
+                    while j < n && is_space(byte_at(text, j)) { j = j + 1 }
+                    var k = j
+                    while k < n && byte_at(text, k) != 44 && byte_at(text, k) != 125 && !is_space(byte_at(text, k)) { k = k + 1 }
+                    if found.a >= 0 { return Span { a: 0 - 1, b: 0 - 1 } }   // duplicate key
+                    found = Span { a: j, b: k }
+                    i = k
+                }
+            }
+        } else {
+            if c == 123 || c == 91 { depth = depth + 1 }
+            if c == 125 || c == 93 { depth = depth - 1 }
+            i = i + 1
+        }
+    }
+    found
+}
+
+fn looks_numeric(text: string, sp: Span) -> bool with Mut {
+    if sp.a < 0 || sp.b <= sp.a { return false }
+    var i = sp.a
+    var digits: i64 = 0
+    while i < sp.b {
+        let c = byte_at(text, i)
+        if c >= 48 && c <= 57 { digits = digits + 1 }
+        else if c != 43 && c != 45 && c != 46 && c != 69 && c != 101 { return false }
+        i = i + 1
+    }
+    digits > 0
+}
+
+// RepetitionTime and StartTime (seconds, BIDS). A TR of 100 s or more is a TR written
+// in milliseconds and is refused, as is a missing StartTime.
+pub fn surface_timing_from_sidecar(json: string) -> SurfaceTiming with Mut, Div, Panic {
+    let bad = SurfaceTiming { status: SURFACE_ERR_TIMING, tr_seconds: 0.0, start_seconds: 0.0 }
+    let rt = json_top_number(json, "RepetitionTime")
+    let st = json_top_number(json, "StartTime")
+    if !looks_numeric(json, rt) || !looks_numeric(json, st) { return bad }
+    let tr = parse_f64_exact(json, rt.a, rt.b)
+    let t0 = parse_f64_exact(json, st.a, st.b)
+    if !(tr > 0.0) || !(tr < 100.0) || !(t0 >= 0.0) || !(t0 < tr) { return bad }
+    SurfaceTiming { status: SURFACE_OK, tr_seconds: tr, start_seconds: t0 }
+}
+
+pub fn surface_timing_tr(t: &SurfaceTiming) -> s { let v: s = t.tr_seconds
+    v }
+pub fn surface_timing_start(t: &SurfaceTiming) -> s { let v: s = t.start_seconds
+    v }
+
+// Highest frequency the acquisition resolves.
+pub fn surface_nyquist(tr: s) -> Hz with Div { let f: Hz = 0.5 / (tr as f64)
+    f }
+
+// True when [lo, hi] lies inside (0, Nyquist). Bands are in Hz: a band in
+// cycles per TR is dimensionless and does not type-check here.
+pub fn surface_band_resolved(lo: Hz, hi: Hz, tr: s) -> bool with Div {
+    let a = lo as f64
+    let b = hi as f64
+    a > 0.0 && a < b && b <= 0.5 / (tr as f64)
+}
+
+// ---------------------------------------------------------------------------
+// Cleaning: linear detrend, then z-score with ddof = 1, per vertex, in place
+// ---------------------------------------------------------------------------
+
+// A vertex with no variance left after the detrend (sd <= 1e-12 * max|y|) has no
+// z-score: it is set to zero and counted, never divided by rounding noise.
+pub fn surface_detrend_zscore(data: &!NumericBuffer, n_vertices: i64, n_samples: i64) -> SurfaceCleanInfo with Mut, Panic, Div {
+    if n_vertices <= 0 || n_samples < 3 || numeric_buffer_len(data) != n_vertices * n_samples {
+        return SurfaceCleanInfo { status: SURFACE_ERR_SHAPE, n_constant: 0 }
+    }
+    let nt = n_samples as f64
+    let mid = (nt - 1.0) / 2.0
+    var skk: f64 = 0.0
+    var t: i64 = 0
+    while t < n_samples {
+        let k = (t as f64) - mid
+        skk = skk + k * k
+        t = t + 1
+    }
+    var n_const: i64 = 0
+    var v: i64 = 0
+    while v < n_vertices {
+        let base = v * n_samples
+        var sum: f64 = 0.0
+        var peak: f64 = 0.0
+        t = 0
+        while t < n_samples {
+            let y = numeric_buffer_at(data, base + t)
+            sum = sum + y
+            let m = abs(y)
+            if m > peak { peak = m }
+            t = t + 1
+        }
+        let mean = sum / nt
+        var sky: f64 = 0.0
+        t = 0
+        while t < n_samples {
+            sky = sky + ((t as f64) - mid) * (numeric_buffer_at(data, base + t) - mean)
+            t = t + 1
+        }
+        let slope = sky / skk
+        var rsum: f64 = 0.0
+        t = 0
+        while t < n_samples {
+            let r = (numeric_buffer_at(data, base + t) - mean) - slope * ((t as f64) - mid)
+            let _w = numeric_buffer_set(data, base + t, r)
+            rsum = rsum + r
+            t = t + 1
+        }
+        let rmean = rsum / nt
+        var ss: f64 = 0.0
+        t = 0
+        while t < n_samples {
+            let d = numeric_buffer_at(data, base + t) - rmean
+            ss = ss + d * d
+            t = t + 1
+        }
+        let sd = sqrt(ss / (nt - 1.0))
+        let dead = !(sd > 1.0e-12 * peak)
+        if dead { n_const = n_const + 1 }
+        t = 0
+        while t < n_samples {
+            let z = if dead { 0.0 } else { (numeric_buffer_at(data, base + t) - rmean) / sd }
+            let _w = numeric_buffer_set(data, base + t, z)
+            t = t + 1
+        }
+        v = v + 1
+    }
+    SurfaceCleanInfo { status: SURFACE_OK, n_constant: n_const }
+}
+
+// ---------------------------------------------------------------------------
+// Uniform stimulus grid with haemodynamic offset
+// ---------------------------------------------------------------------------
+
+// Sample k was acquired at start + k * tr. Output j holds the response to the
+// stimulus at u_j = first + j / rate, read at u_j + offset by linear interpolation.
+// The grid stops at the last acquired sample: nothing is extrapolated, so a positive
+// offset shortens the run and the caller must handle the missing tail.
+pub fn surface_align(
+    data: &NumericBuffer, n_vertices: i64, n_samples: i64, out: &!NumericBuffer,
+    tr: s, start: s, rate: Hz, offset: s, first: s,
+) -> SurfaceGridInfo with Alloc, Mut, Panic, Div {
+    if n_vertices <= 0 || n_samples < 2 || numeric_buffer_len(data) != n_vertices * n_samples {
+        return SurfaceGridInfo { status: SURFACE_ERR_SHAPE, n_out: 0 }
+    }
+    let dt = tr as f64
+    let f = rate as f64
+    if !(dt > 0.0) || !(f > 0.0) { return SurfaceGridInfo { status: SURFACE_ERR_TIMING, n_out: 0 } }
+    let lag = (first as f64) + (offset as f64) - (start as f64)
+    if !(lag >= 0.0) { return SurfaceGridInfo { status: SURFACE_ERR_GRID, n_out: 0 } }
+    let last = (n_samples - 1) as f64
+    var n_out: i64 = 0
+    while ((n_out as f64) / f + lag) / dt <= last { n_out = n_out + 1 }
+    if n_out == 0 { return SurfaceGridInfo { status: SURFACE_ERR_GRID, n_out: 0 } }
+    if numeric_buffer_resize(out, n_vertices * n_out) != 0 {
+        return SurfaceGridInfo { status: SURFACE_ERR_BUFFER, n_out: 0 }
+    }
+    var j: i64 = 0
+    while j < n_out {
+        let x = ((j as f64) / f + lag) / dt
+        var k = x as i64
+        if k > n_samples - 2 { k = n_samples - 2 }
+        let w = x - (k as f64)
+        var v: i64 = 0
+        while v < n_vertices {
+            let a = numeric_buffer_at(data, v * n_samples + k)
+            let b = numeric_buffer_at(data, v * n_samples + k + 1)
+            let _w = numeric_buffer_set(out, v * n_out + j, (1.0 - w) * a + w * b)
+            v = v + 1
+        }
+        j = j + 1
+    }
+    SurfaceGridInfo { status: SURFACE_OK, n_out: n_out }
+}
+
+// ---------------------------------------------------------------------------
+// FreeSurfer .annot (colour table version 2)
+// ---------------------------------------------------------------------------
+
+fn be32(raw: string, p: i64) -> i64 {
+    let u = (byte_at(raw, p) << 24) | (byte_at(raw, p + 1) << 16) | (byte_at(raw, p + 2) << 8) | byte_at(raw, p + 3)
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+fn annot_fail() -> AnnotInfo {
+    AnnotInfo { status: SURFACE_ERR_ANNOT, n_vertices: 0, n_entries: 0, n_unassigned: 0, n_ambiguous: 0 }
+}
+
+// labels[v] = structure index of vertex v, or -1 when its colour is not in the table.
+// Two structures sharing one colour cannot be told apart: a vertex of that colour is
+// counted in n_ambiguous and labelled -1.
+pub fn annot_parse(raw: string, labels: &!IntegerBuffer) -> AnnotInfo with Alloc, Mut, Panic, Div {
+    let n = str_len(raw)
+    if n < 4 { return annot_fail() }
+    let nv = be32(raw, 0)
+    if nv <= 0 || nv > 1000000 { return annot_fail() }
+    let tab = 4 + nv * 8
+    if tab + 16 > n { return annot_fail() }
+    if be32(raw, tab) != 1 || be32(raw, tab + 4) != 0 - 2 { return annot_fail() }
+    let max_struct = be32(raw, tab + 8)
+    let flen = be32(raw, tab + 12)
+    if max_struct <= 0 || max_struct > 4096 || flen < 0 || tab + 16 + flen + 4 > n { return annot_fail() }
+    var p = tab + 16 + flen
+    let n_entries = be32(raw, p)
+    p = p + 4
+    if n_entries <= 0 || n_entries > 1024 { return annot_fail() }
+    var colour: [i64; 1024] = [0; 1024]
+    var index: [i64; 1024] = [0; 1024]
+    var e: i64 = 0
+    while e < n_entries {
+        if p + 8 > n { return annot_fail() }
+        let id = be32(raw, p)
+        let nlen = be32(raw, p + 4)
+        if id < 0 || id >= max_struct || nlen < 0 || p + 8 + nlen + 16 > n { return annot_fail() }
+        p = p + 8 + nlen
+        let r = be32(raw, p)
+        let g = be32(raw, p + 4)
+        let b = be32(raw, p + 8)
+        if r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255 { return annot_fail() }
+        colour[e as usize] = r | (g << 8) | (b << 16)
+        index[e as usize] = id
+        p = p + 16
+        e = e + 1
+    }
+    if p != n { return annot_fail() }
+    if integer_buffer_resize(labels, nv) != 0 {
+        return AnnotInfo { status: SURFACE_ERR_BUFFER, n_vertices: 0, n_entries: 0, n_unassigned: 0, n_ambiguous: 0 }
+    }
+    var v: i64 = 0
+    while v < nv {
+        let _w = integer_buffer_set(labels, v, 0 - 2)
+        v = v + 1
+    }
+    var unassigned: i64 = 0
+    var ambiguous: i64 = 0
+    v = 0
+    while v < nv {
+        let vno = be32(raw, 4 + v * 8)
+        let code = be32(raw, 8 + v * 8)
+        if vno < 0 || vno >= nv { return annot_fail() }
+        if integer_buffer_at(labels, vno) != 0 - 2 { return annot_fail() }   // vertex listed twice
+        var hit: i64 = 0 - 1
+        var hits: i64 = 0
+        e = 0
+        while e < n_entries {
+            if colour[e as usize] == code { hit = index[e as usize]; hits = hits + 1 }
+            e = e + 1
+        }
+        if hits == 0 { unassigned = unassigned + 1 }
+        if hits > 1 { ambiguous = ambiguous + 1; hit = 0 - 1 }
+        let _w = integer_buffer_set(labels, vno, hit)
+        v = v + 1
+    }
+    AnnotInfo { status: SURFACE_OK, n_vertices: nv, n_entries: n_entries, n_unassigned: unassigned, n_ambiguous: ambiguous }
+}
+
+// A parcellation applies to a surface only when both have the same vertex count:
+// a native-space .annot is refused on an fsaverage5 series.
+pub fn annot_matches_surface(a: &AnnotInfo, g: &GiftiFuncInfo) -> bool {
+    a.status == 0 && g.status == 0 && a.n_vertices == g.n_vertices
+}
