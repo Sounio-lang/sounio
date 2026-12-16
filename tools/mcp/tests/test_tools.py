@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 
+import sounio_mcp.compile as compile_module
 from sounio_mcp.check import sounio_check
-from sounio_mcp.compile import sounio_compile
 from sounio_mcp.errors_catalog import ERROR_CATALOG, get_error_doc
 from sounio_mcp.run import sounio_run
 from sounio_mcp.stdlib_docs import get_stdlib_doc
@@ -49,7 +49,7 @@ async def test_sounio_run_rejects_secret_env() -> None:
 
 @pytest.mark.asyncio
 async def test_sounio_compile_rejects_unknown_target() -> None:
-    result = await sounio_compile("examples/hello.sio", target="amiga")
+    result = await compile_module.sounio_compile("examples/hello.sio", target="amiga")
     assert result["status"] == "error"
     assert "unsupported target" in result["stderr"]
 
@@ -58,7 +58,6 @@ async def test_sounio_compile_rejects_unknown_target() -> None:
 async def test_sounio_compile_nonzero_exit_with_artifact_is_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sounio_mcp.compile as compile_module
     from sounio_mcp.common import CommandResult
 
     async def fake_check(source_path: str) -> dict[str, object]:
@@ -86,7 +85,7 @@ async def test_sounio_compile_nonzero_exit_with_artifact_is_error(
 
     monkeypatch.setattr(compile_module, "sounio_check", fake_check)
     monkeypatch.setattr(compile_module, "run_command", fake_run_command)
-    result = await sounio_compile("examples/hello.sio")
+    result = await compile_module.sounio_compile("examples/hello.sio")
     assert result["status"] == "error"
     assert result["output_path"] is None
     assert result["returncode"] == 1

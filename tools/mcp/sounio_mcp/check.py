@@ -5,8 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .common import SounioToolError, resolve_souc, run_command, sio_source_path
-from .diagnostics import diagnostics_from_payload, shared_diagnostic_envelope
+from .common import REPO_ROOT, SounioToolError, resolve_souc, run_command, sio_source_path
+from .diagnostics import (
+    diagnostics_from_payload,
+    shared_diagnostic_envelope,
+    unresolved_diagnostic_envelope,
+)
 
 
 async def sounio_check(source_path: str) -> dict[str, Any]:
@@ -42,13 +46,7 @@ async def sounio_check(source_path: str) -> dict[str, Any]:
             "diagnostic_envelope": (
                 shared_diagnostic_envelope("", source, diagnostics)
                 if source is not None
-                else {
-                    "schema": "sounio.diagnostic.v1",
-                    "uri": None,
-                    "version": None,
-                    "diagnostics": diagnostics,
-                    "epistemic": None,
-                }
+                else unresolved_diagnostic_envelope(source_path, REPO_ROOT, diagnostics)
             ),
             "duration_ms": 0,
             "stdout": "",

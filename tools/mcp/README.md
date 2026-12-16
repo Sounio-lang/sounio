@@ -49,6 +49,18 @@ decision. Malformed arguments receive `-32602` without invoking the tool,
 unknown methods receive `-32601`, and tool execution failures use
 `isError: true`. Modern `ping` returns `resultType: complete`.
 
+Modern list/read results carry the 2026-07-28 cache contract: `ttlMs: 0` (no
+freshness promise) with `cacheScope: public` for the static listings
+(`tools/list`, `resources/list`, `resources/templates/list`) and
+`cacheScope: private` for `resources/read`. Legacy results are unchanged.
+Omitted optional tool arguments keep their defaults, but an explicit JSON
+`null` is not an omission: it is rejected with `-32602` for every non-nullable
+typed argument. Integral floats such as `timeout_sec: 45.0` satisfy integer
+fields and are normalized, preserving the requested value. When `sounio_check`
+cannot resolve its source path, the error result still carries the full output
+shape and a shared-schema-valid `diagnostic_envelope` (a best-effort `file://`
+URI of the requested path and normalized diagnostic records).
+
 ## Tools
 
 ### `sounio_check`

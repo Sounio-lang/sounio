@@ -13,3 +13,15 @@ receive `-32602` without invoking the tool and unknown methods receive
 `-32601`. `sounio_run` / `sounio_compile` execution failures return
 `isError: true`, and a nonzero compile exit is always an error even when a
 partial artefact exists.
+
+Review follow-up hardened the dual-era contract: `clientInfo: null` is
+distinguished from an omitted key and rejected; modern `tools/list`,
+`resources/list`, `resources/templates/list`, and `resources/read` results now
+carry `ttlMs: 0` and `cacheScope` (public listings, private reads); explicit
+JSON nulls are rejected for all non-nullable typed tool arguments while
+omitted keys keep their defaults; integral floats such as `timeout_sec: 45.0`
+are accepted and normalized to the requested integer; and the `sounio_check`
+source-resolution error path now emits a shared-schema-valid
+`diagnostic_envelope` (best-effort `file://` URI of the requested path,
+normalized diagnostic records), validated against
+`tools/shared/diagnostic_schema.json`.

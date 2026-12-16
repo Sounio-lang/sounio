@@ -227,8 +227,7 @@ def _modern_protocol_version(params: object) -> str | None:
     version = meta.get(META_PROTOCOL_VERSION)
     if not isinstance(version, str):
         raise InvalidParamsError(f"_meta.{META_PROTOCOL_VERSION} must be a string")
-    client_info = meta.get(META_CLIENT_INFO)
-    if client_info is not None and not isinstance(client_info, dict):
+    if META_CLIENT_INFO in meta and not isinstance(meta[META_CLIENT_INFO], dict):
         raise InvalidParamsError(f"_meta.{META_CLIENT_INFO} must be an object when supplied")
     if not isinstance(meta.get(META_CLIENT_CAPABILITIES), dict):
         raise InvalidParamsError(f"_meta.{META_CLIENT_CAPABILITIES} must be an object")
@@ -254,6 +253,20 @@ def _discover_result() -> dict[str, Any]:
     }
 
 
+def _complete_modern_result(result: dict[str, Any], *, cache_scope: str) -> dict[str, Any]:
+    """Mark a modern result complete and attach the 2026-07-28 cache contract.
+
+    ``ttlMs=0`` makes no freshness promise. Static listings are public;
+    resource contents read on a client's behalf stay private. Legacy results
+    are returned unchanged by the callers.
+    """
+
+    result["resultType"] = "complete"
+    result["ttlMs"] = 0
+    result["cacheScope"] = cache_scope
+    return result
+
+
 def _handle_method(method: str, params: object) -> dict[str, Any]:
     if method == "initialize":
         return {
@@ -275,14 +288,14 @@ def _handle_method(method: str, params: object) -> dict[str, Any]:
     if method == "tools/list":
         result: dict[str, Any] = {"tools": _tool_descriptors()}
         if modern is not None:
-            result["resultType"] = "complete"
+            return _complete_modern_result(result, cache_scope="public")
         return result
     if method == "tools/call":
         return _call_tool(params, modern is not None)
     if method == "resources/list":
         result = {"resources": []}
         if modern is not None:
-            result["resultType"] = "complete"
+            return _complete_modern_result(result, cache_scope="public")
         return result
     if method in {"resources/templates/list", "resources/list_templates"}:
         result = {
@@ -302,7 +315,7 @@ def _handle_method(method: str, params: object) -> dict[str, Any]:
             ]
         }
         if modern is not None:
-            result["resultType"] = "complete"
+            return _complete_modern_result(result, cache_scope="public")
         return result
     if method == "resources/read":
         return _read_resource(params, modern is not None)
@@ -542,7 +555,9 @@ def _validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
 
     Applies to both protocol eras: the advertised schemas are era-independent,
     so a schema-validating client and a direct wire client must observe the
-    same acceptance decision for the same invocation.
+    same acceptance decision for the same invocation. Omitted optional keys
+    keep their defaults; an explicit JSON null is not an omission and is
+    rejected for every non-nullable typed argument.
     """
 
     spec = _TOOL_ARGUMENT_SPEC[name]
@@ -550,25 +565,32 @@ def _validate_tool_arguments(name: str, arguments: dict[str, Any]) -> None:
         if key not in arguments:
             raise InvalidParamsError(f"tools/call arguments.{key} is required for {name}")
     for key in sorted(spec["strings"]):
-        value = arguments.get(key)
-        if value is not None and not isinstance(value, str):
+        if key in arguments and not isinstance(arguments[key], str):
             raise InvalidParamsError(f"tools/call arguments.{key} must be a string")
     for key in sorted(spec["string_lists"]):
-        value = arguments.get(key)
-        if value is None:
+        if key not in arguments:
             continue
+        value = arguments[key]
         if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise InvalidParamsError(f"tools/call arguments.{key} must be an array of strings")
     for key in sorted(spec["integers"]):
-        value = arguments.get(key)
-        if value is None:
+        if key not in arguments:
             continue
-        if isinstance(value, bool) or not isinstance(value, int):
+        value = arguments[key]
+        if isinstance(value, bool):
+            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+        if isinstance(value, float):
+            # JSON Schema 2020-12 considers numbers without a fractional part
+            # integers, so 45.0 is accepted; the caller normalizes it to int.
+            if value.is_integer():
+                continue
+            raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
+        if not isinstance(value, int):
             raise InvalidParamsError(f"tools/call arguments.{key} must be an integer")
     for key in sorted(spec["string_maps"]):
-        value = arguments.get(key)
-        if value is None:
+        if key not in arguments:
             continue
+        value = arguments[key]
         if not isinstance(value, dict) or not all(
             isinstance(map_key, str) and isinstance(map_value, str)
             for map_key, map_value in value.items()
@@ -613,7 +635,7 @@ def _call_tool(params: object, modern: bool) -> dict[str, Any]:
             run_tool(
                 str(arguments.get("source_path", "")),
                 run_args,
-                int(timeout) if isinstance(timeout, int) else 30,
+                int(timeout) if isinstance(timeout, (int, float)) else 30,
                 run_env,
             )
         )
@@ -654,7 +676,7 @@ def _read_resource(params: object, modern: bool) -> dict[str, Any]:
         raise InvalidParamsError(f"unknown resource URI: {uri}")
     result: dict[str, Any] = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
     if modern:
-        result["resultType"] = "complete"
+        return _complete_modern_result(result, cache_scope="private")
     return result
 
 
