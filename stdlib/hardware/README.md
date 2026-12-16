@@ -37,8 +37,8 @@ outside its scope.
 The current-source Madaros accepts `@persistent` on a concrete function.
 The annotation is stored on that declaration, separately from numerical
 attributes. Native calls still pass caller-owned, zero-initialized state.
-Two state arrays represent two sessions. The compiler rejects FPGA output
-and Lean certificates for a persistent service until typed emission exists.
+Two state arrays represent two sessions. The FPGA adapter described below owns one zero-initialized state per compute
+unit. Lean certificates for persistent services remain unavailable.
 
 The first parameter is `&![i64; N]` with a literal length from 1 through 16.
 An optional `i64` event may be followed by one disjoint mutable output vector
@@ -60,3 +60,34 @@ checks equivalence to HR10.1 without relying on a privileged helper name.
 With `MADAROS_RAW_BIN` set to the rebuilt compiler, run
 `bash scripts/ci/hr102_persistent_gate.sh`. Add `--corpus /path/to/cases.jsonl.gz`
 for the archived corpus. The gate exercises both raw compiler entry points.
+
+## HR10.3 persistent HLS emission
+
+With the current-source Madaros selected, compile the standalone accumulator
+from the repository root.
+
+```sh
+./bin/souc compile examples/fpga/hr102_accumulator.sio -t fpga-u250 -o hr9.cpp
+```
+
+The compiler consumes the checked function before releasing the module
+closure. It emits a private explicit-state core and one public C linkage
+adapter. Only the annotated function in the input module can be the top.
+The original first parameter becomes a partitioned static array initialized
+to zero. The next parameter, if present, is the AXI-Lite scalar `event`.
+The optional last parameter becomes the AXI master `out`, with its declared
+depth. The HR9 interface is `void hr9(int64_t event, int64_t *out)`.
+
+Use one exclusive compute unit for a session. Reset and query it at session
+start. Do not assume re-opening a host handle clears the device state.
+For HR9, only QUERY writes the output. The caller remains responsible for
+valid removals and capacity. The HLS profile assumes defined signed 64-bit
+arithmetic, in-range shifts, and nonzero divisors. Explicit local types must be `i64` or `bool`.
+Value-producing branches must each contain one expression. Unsupported forms are rejected before
+publication. The clock in the header records the requested frequency. Set
+the synthesis constraint separately and check timing in the tool reports.
+
+Run `bash scripts/ci/hr103_persistent_hls_gate.sh` with `MADAROS_RAW_BIN` set.
+The gate compiles the emitted units as C++14 and runs them on the host. It
+supports the same optional `--corpus` as HR10.1. No Vitis installation,
+bitstream or historical generated source is required.

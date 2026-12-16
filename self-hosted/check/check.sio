@@ -2192,7 +2192,7 @@ fn ns_summary_has_def(sig_id: i64) -> bool with Mut, Panic, Div {
 
 fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     var fd = FnDef {
-        is_persistent: false,
+        persistent_mhz: 0,
         name: empty_name(),
         params: None,
         return_type: None,
@@ -21345,8 +21345,23 @@ fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier
 // closed: no calls, references, globals, captures or indirect stores.
 // Local names are scoped to blocks, and cannot shadow either array.
 var PERSIST_UNSUPPORTED: bool = false
+var PERSIST_FPGA: bool = false
+var PERSIST_PLAN: Option<Box<PersistentPlan> > = None
+
+pub fn checker_persistent_fpga() with Mut {
+    checker_persistent_target(false)
+    PERSIST_FPGA = true
+}
+
+pub fn checker_take_persistent() -> Option<Box<PersistentPlan> > with Mut {
+    let plan = PERSIST_PLAN
+    PERSIST_PLAN = None
+    plan
+}
 
 pub fn checker_persistent_target(unsupported: bool) with Mut {
+    PERSIST_PLAN = None
+    PERSIST_FPGA = false
     PERSIST_UNSUPPORTED = unsupported
 }
 
@@ -21580,14 +21595,27 @@ fn persist_check(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
     PERSIST_TOP_COUNT = PERSIST_TOP_COUNT + 1
     PERSIST_LOCAL_COUNT = 0
     var code = persist_signature(fd)
+    let arity = PERSIST_LOCAL_COUNT
     if code == 0 { code = persist_block(&(*fd).body) }
     if code == 0 && PERSIST_TOP_COUNT > 1 { code = 425 }
     if code == 0 && PERSIST_UNSUPPORTED { code = 426 }
+    if code == 0 && PERSIST_FPGA {
+        // Module zero is the input. Never expose a dependency as a top.
+        if (*c).current_module_id != 0 {
+            code = 426
+        } else {
+            PERSIST_PLAN = Some(Box::new(PersistentPlan {
+                decl: *fd, owner: (*c).current_module_id, arity: arity,
+                state_len: PERSIST_BOUNDS[0],
+                output_len: if arity == 3 { PERSIST_BOUNDS[2] } else { 0 },
+            }))
+        }
+    }
     if code != 0 { checker_report_error_at_inplace(c, (*fd).span, code, 0, 0, 0) }
 }
 
 fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
-    if (*fd).is_persistent { persist_check(c, fd) }
+    if (*fd).persistent_mhz > 0 { persist_check(c, fd) }
     let sp_idx = ast_spatial_find_at((*fd).name, (*fd).span)
     if sp_idx < 0 { return }
     let req_ii = ast_spatial_ii(sp_idx)

@@ -94,7 +94,7 @@ bad = [
 for text, code in bad:
     reject(text, code)
 targets = [
-    ("-t", "fpga-u250"), ("-t", "wasm"), ("-t", "llvm"), ("--gpu-target", "cuda"),
+    ("--gpu-target", "dgx-sm121"), ("-t", "wasm"), ("-t", "llvm"), ("--gpu-target", "cuda"),
     ("--emit-lean-cert", cert), ("-t", "fpga-u250", "--emit-lean-cert", cert),
 ]
 for flags in targets:
@@ -110,7 +110,7 @@ source.write_text(standard)
 # No stale output can turn failure into success, or be overwritten by a fallback.
 out.write_bytes(b"sentinel")
 for route in routes:
-    invoke(route, source, "-t", "fpga-u250", "-o", out, code=426)
+    invoke(route, source, "-t", "fpga-u250", "--emit-lean-cert", cert, "-o", out, code=426)
     if out.read_bytes() != b"sentinel":
         raise RuntimeError("legacy emitter ran after refusal")
 
