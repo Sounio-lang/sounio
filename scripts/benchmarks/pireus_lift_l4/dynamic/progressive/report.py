@@ -204,3 +204,11 @@ for p in policies:
             impact.append([event,name(p),n,noise,amp,sum(z<0),sum(z==0),sum(z>0),
                            sum(z),sum(excess),100*sum(z)/sum(excess) if sum(excess) else ''])
 save('impact','event policy steps noise amplitude wins ties losses excess_sse total_excess_sse net_share_pct',impact)
+
+# Descriptive only, grouped by the stopping time observed in C.
+fixed, progressive = obs[67,4],obs[68,4]
+for t in (10,12,16):
+    selected = progressive[:,50]==t
+    diff = progressive[selected,33]-fixed[selected,33]
+    print('C',t,'wins ties losses',sum(diff<0),sum(diff==0),sum(diff>0),
+          'SSE difference',int(diff.sum()))
