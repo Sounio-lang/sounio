@@ -7,7 +7,7 @@ import tempfile
 import numpy as np
 
 parser=argparse.ArgumentParser()
-parser.add_argument('--panel',type=int,default=1,choices=list(range(1,16)))
+parser.add_argument('--panel',type=int,default=1,choices=list(range(1,24)))
 panel_id=parser.parse_args().panel
 blocks = set()
 for panel in range(panel_id+1):

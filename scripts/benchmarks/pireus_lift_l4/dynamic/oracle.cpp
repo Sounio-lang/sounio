@@ -39,6 +39,14 @@ struct Stat {
         return trace>=32*variance && trace<=(1LL<<30)
                && 8*(xx*zz-xz*xz)>=trace*trace;
     }
+    // Q8 prediction of clipped RMSE(t) - RMSE(t+1), from wait/model.json.
+    I wait_value(int age,I variance) const {
+        if(age<11)return 1064;
+        I tr=xx+zz;
+        if(tr<=0 || tr>(1LL<<30) || 16*(xx*zz-xz*xz)<tr*tr)
+            return variance>=512?554:253;
+        return age<15?95:-119;
+    }
     I loss(Model m) const {
         return 256*yy+sq(m.k)*xx+sq(m.j)*zz+2*m.k*m.j*xz-32*(m.k*xy+m.j*zy);
     }
@@ -78,6 +86,11 @@ static void tests() {
     assert(gram.identifiable(1));
     gram.xx++;
     assert(!gram.identifiable(1));
+    Stat wait{16,0,16};
+    assert(wait.wait_value(10,1)==1064 && wait.wait_value(14,1)==95);
+    assert(wait.wait_value(15,1)==-119);
+    wait.xz=16;
+    assert(wait.wait_value(15,511)==253 && wait.wait_value(15,512)==554);
     assert(rnd(-8,16)==-1 && rnd(8,16)==1);
     fprintf(stderr,"BANK_PASS 15625 x 98\n");
 }
@@ -137,7 +150,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
             fast=vel=0;
             if(t==11)pred=stat.fit();
         }
-        bool review=(forcedAge && t+1==probe-63) || ((probe==71 || probe==72) && t>=9 && t<=15)
+        bool review=(forcedAge && t+1==probe-63) || ((probe==71 || probe==72 || probe==80) && t>=9 && t<=15)
                     || (probe==67 && t==15) || (probe==69 && (t==11 || t==15))
                     || ((probe==68 || probe==70) && (t==9 || t==11 || t==15));
         if(review && audit.recalls && !vetoed){
@@ -148,6 +161,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
                     trace=stat.xx+stat.zz;
                     det=stat.xx*stat.zz-sq(stat.xz);
                 }
+                if(probe==80 && t<15 && stat.wait_value(t+1,choice?s1:s0)>0)continue;
                 bool forced=probe==71 && !stat.identifiable(choice?s1:s0);
                 if(forced && t<15)continue;
                 stopAge=forced?116:t+1;
@@ -353,7 +367,7 @@ int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"probe-tests")){
         // Perturb the entire suffix after the stopping time, including t+1.
         vector<Y> y(252*256);
-        for(int policy:{1,2,4,8,16,32,63,64,65,66,67,68,69,70,71,72})for(int v:{3,4})for(int id=0;id<100;id++){
+        for(int policy:{1,2,4,8,16,32,63,64,65,66,67,68,69,70,71,72,80})for(int v:{3,4})for(int id=0;id<100;id++){
             S init={32,-16,1,1,14,-16,1,1,0,0,10,15,0,0,1024,1,0};
             if(id==0)init[6]=0;
             if(id==1)init[4]=32;
@@ -400,7 +414,7 @@ int main(int argc,char **argv){
             auto r=run(init,y.data(),250,64*policy+v,nullptr,a);
             assert(a.recalls && r[25]==(policy==72?10:pulse?11:116));
         }
-        fprintf(stderr,"PREFIX_PASS 3200\n");return 0;
+        fprintf(stderr,"PREFIX_PASS 3400\n");return 0;
     }
     int n=atoi(argv[1]),cfg=atoi(argv[5]),timed=atoi(argv[6]),rev=atoi(argv[7]);
     Panel p{atoi(argv[2]),n,atoi(argv[3]),atoi(argv[4]),n==250?256:250};
@@ -411,8 +425,9 @@ int main(int argc,char **argv){
     if(p.length())assert(fread(latent.data(),2,size,stdin)==size);
     I header[]={cfg,n,timed,rev};
     send(header,sizeof header);
-    bool cf=rev==2 && cfg==4292;
-    vector<array<Row,256>> clones(cf?12:0);
+    bool cf=(rev==2 || rev==3) && cfg==4292;
+    int lastArm=rev==3?80:79;
+    vector<array<Row,256>> clones(cf?lastArm-67:0);
     I variance[256]{};
     FILE *events=cf?fopen("events","w"):nullptr;
     assert(!cf || events);
@@ -445,13 +460,13 @@ int main(int argc,char **argv){
                 }
                 if(cf && (w==224 || w==288)){
                     variance[i]=copy[4*(1-copy[8])+3];
-                    for(int arm=68;arm<=79;arm++){
+                    for(int arm=68;arm<=lastArm;arm++){
                         S base=copy;
                         Audit extra;
                         auto &q=clones[arm-68][i];
                         q=run(base,tab,n,arm*64+4,nullptr,extra);
                         assert(q[17]==row[17] && a.recalls==extra.recalls);
-                        if(arm>=73 && a.recalls)assert(q[25]==arm-63);
+                        if(arm>=73 && arm<=79 && a.recalls)assert(q[25]==arm-63);
                     }
                 }
                 if(branch && !u){
@@ -507,10 +522,10 @@ int main(int argc,char **argv){
                 auto &base=rows[0][i];
                 // One row per stream, including those without a switch.
                 fprintf(events,"%d,%d,%d,%d,%d,%d,%lld",p.panel,p.seed(i),n,p.stress,64<<(i%5),16*g,variance[i]);
-                for(int arm=67;arm<=79;arm++){
+                for(int arm=67;arm<=lastArm;arm++){
                     const auto &q=arm==67?base:clones[arm-68][i];
                     fprintf(events,",%lld,%lld",q[25],q[19]);
-                    if(arm>=73)for(int j=21;j<=24;j++)fprintf(events,",%lld",q[j]);
+                    if(arm>=73 && arm<=79)for(int j=21;j<=24;j++)fprintf(events,",%lld",q[j]);
                 }
                 fprintf(events,",%lld,%lld\n",base[23],base[24]);
             }

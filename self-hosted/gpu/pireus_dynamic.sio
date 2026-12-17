@@ -41,6 +41,12 @@ pub fn gpu_emit_counterfactual() with IO {
     gpu_emit_dynamic_impl(true, true, true, 73)
 }
 
+// Frozen clipping and tree weights in dynamic/wait/model.json.
+// For a sign-only decision all positive leaves share the wait branch.
+pub fn gpu_emit_wait() with IO {
+    gpu_emit_dynamic_impl(true, true, true, 80)
+}
+
 fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool, policy: i64) with IO {
     let progressive = policy >= 68
     println("    .version 7.8")
@@ -159,7 +165,10 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool, policy: i64) 
         if veto {
             if progressive {
                 // Same cumulative budget at every look. Never restart the SSE.
-                if policy == 73 {
+                if policy == 80 {
+                    println("    setp.ge.u32 %review,%t,15; setp.le.and.u32 %review,%t,16,%review;")
+                    println("    setp.eq.and.u32 %review,%probe,80,%review;")
+                } else if policy == 73 {
                     println("    setp.eq.u32 %review,%t,16; @%review mov.s64 %at16,%sse;")
                     println("    setp.eq.u32 %review,%t,%age;")
                 } else if policy >= 71 {
@@ -236,6 +245,14 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool, policy: i64) 
                 if policy == 73 {
                     println("    mov.pred %vetoed,%review; mov.s64 %preSSE,%sse; add.s64 %tr,%xx,%zz;")
                     println("    mul.lo.s64 %det,%xx,%zz; mul.lo.s64 %r,%xz,%xz; sub.s64 %det,%det,%r; bra refitPrefix;")
+                } else if policy == 80 {
+                    // At 15 the only negative leaf has rho >= 1/4.
+                    // At 16 always fall back to the original budget.
+                    println("    @!%vetoed bra next; setp.eq.u32 %p,%t,16; @%p bra refitPrefix;")
+                    println("    add.s64 %u,%xx,%zz; setp.gt.s64 %p,%u,1073741824; setp.eq.or.s64 %p,%u,0,%p; @%p bra deferFit;")
+                    println("    mul.lo.s64 %r,%xx,%zz; mul.lo.s64 %v,%xz,%xz; sub.s64 %r,%r,%v;")
+                    println("    shl.b64 %r,%r,4; mul.lo.s64 %u,%u,%u; setp.ge.s64 %vetoed,%r,%u; @%vetoed bra refitPrefix;")
+                    println("    deferFit: setp.ne.u32 %vetoed,%t,%t; bra next;")
                 } else if policy == 71 {
                     // Test 8 det(G) >= tr(G)^2 and tr(G) >= 32 variance.
                     // The trace cap keeps all products in signed i64.
