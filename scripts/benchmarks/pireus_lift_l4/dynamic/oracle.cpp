@@ -34,6 +34,11 @@ struct Stat {
     void add(I x,I z,I y) {
         xx+=x*x; xz+=x*z; zz+=z*z; xy+=x*y; zy+=z*y; yy+=y*y;
     }
+    bool identifiable(I variance) const {
+        I trace=xx+zz;
+        return trace>=32*variance && trace<=(1LL<<30)
+               && 8*(xx*zz-xz*xz)>=trace*trace;
+    }
     I loss(Model m) const {
         return 256*yy+sq(m.k)*xx+sq(m.j)*zz+2*m.k*m.j*xz-32*(m.k*xy+m.j*zy);
     }
@@ -65,6 +70,14 @@ static void tests() {
         }
         assert(b.k==s.fit().k && b.j==s.fit().j);
     }
+    Stat gram{16,0,16};
+    assert(gram.identifiable(1) && !gram.identifiable(2));
+    gram.xz=16;
+    assert(!gram.identifiable(1));
+    gram={1LL<<29,0,1LL<<29};
+    assert(gram.identifiable(1));
+    gram.xx++;
+    assert(!gram.identifiable(1));
     assert(rnd(-8,16)==-1 && rnd(8,16)==1);
     fprintf(stderr,"BANK_PASS 15625 x 98\n");
 }
@@ -121,12 +134,15 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
             fast=vel=0;
             if(t==11)pred=stat.fit();
         }
-        bool review=(probe==67 && t==15) || (probe==69 && (t==11 || t==15))
+        bool review=((probe==71 || probe==72) && t>=9 && t<=15)
+                    || (probe==67 && t==15) || (probe==69 && (t==11 || t==15))
                     || ((probe==68 || probe==70) && (t==9 || t==11 || t==15));
         if(review && audit.recalls && !vetoed){
             I held=stat.loss(m[choice])-(choice?p1:p0);
             if(held>8*1024*(choice?s1:s0)){
-                stopAge=t+1;
+                bool forced=probe==71 && !stat.identifiable(choice?s1:s0);
+                if(forced && t<15)continue;
+                stopAge=forced?116:t+1;
                 vetoed=fresh=true;
                 choice=1;
                 pred=(probe==70 && stopAge==10)?Model{16,0}:stat.fit();
@@ -326,7 +342,7 @@ int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"probe-tests")){
         // Perturb the entire suffix after the stopping time, including t+1.
         vector<Y> y(252*256);
-        for(int policy:{1,2,4,8,16,32,63,64,65,66,67,68,69,70})for(int v:{3,4})for(int id=0;id<100;id++){
+        for(int policy:{1,2,4,8,16,32,63,64,65,66,67,68,69,70,71,72})for(int v:{3,4})for(int id=0;id<100;id++){
             S init={32,-16,1,1,14,-16,1,1,0,0,10,15,0,0,1024,1,0};
             if(id==0)init[6]=0;
             if(id==1)init[4]=32;
@@ -366,7 +382,14 @@ int main(int argc,char **argv){
             auto q=run(copy,y.data(),250,64*policy+v,nullptr,a);
             for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
         }
-        fprintf(stderr,"PREFIX_PASS 2800\n");return 0;
+        for(int v:{3,4})for(int policy:{71,72})for(bool pulse:{false,true}){
+            S init={-16,0,1,1,16,0,1,1,0,0,0,0,0,0,1024,1,0};
+            for(int t=0;t<250;t++)y[(t+2)*256]=pulse && t==8?1000:100+clamp(t-7,0,8)*5;
+            Audit a;
+            auto r=run(init,y.data(),250,64*policy+v,nullptr,a);
+            assert(a.recalls && r[25]==(policy==72?10:pulse?11:116));
+        }
+        fprintf(stderr,"PREFIX_PASS 3200\n");return 0;
     }
     int n=atoi(argv[1]),cfg=atoi(argv[5]),timed=atoi(argv[6]),rev=atoi(argv[7]);
     Panel p{atoi(argv[2]),n,atoi(argv[3]),atoi(argv[4]),n==250?256:250};
@@ -399,8 +422,8 @@ int main(int argc,char **argv){
                     Audit audit;
                     auto fixed=run(base,tab,n,67*64+(cfg&63),nullptr,audit);
                     assert((fixed[25]==3)==(row[25]>=10));
-                    if(row[25]!=10 && row[25]!=12){
-                        if(row[25]==16)fixed[25]=16;
+                    if(row[25]<10 || row[25]>=16){
+                        if(row[25]>=16)fixed[25]=row[25];
                         assert(row==fixed);
                     }
                 }
