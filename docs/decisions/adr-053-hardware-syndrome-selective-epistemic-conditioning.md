@@ -64,5 +64,33 @@ equality to the reference using `conditional_vote_correct`.
 `correlated_majority_counterexample` and `conditioned_43_43_42` show why the
 existing policy alone is insufficient. The model uses ADR-049's 136-limb vote.
 It does not verify an RTL implementation, establish physical independence, or
-certify statistical calibration. E421–E424 enforce the existing policy only.
-Checking the additional evidence in the compiler remains open.
+certify statistical calibration. E421–E424 enforce the existing policy. E425 adds a separate check for exactness.
+
+### Native enforcement (E425)
+
+A direct `require_exact` on a value carrying hardware provenance is refused.
+To test the stronger claim for a corrected packet, supply a fresh independent
+reference and handle a false result explicitly.
+
+```sounio
+let exact = silicon_claim_exact(vote, &a, &b, &c, &expected,
+    condition_on_hardware_syndrome(obs, vote, prior, bound))
+if !exact { return 1 }
+```
+
+The native checker requires four distinct named immutable borrows, and an
+inline conditioning call using the same vote binding. A previously conditioned
+value alone cannot establish that binding. E422 still applies to censoring.
+The library checks that conditioning succeeded, requires status 1 and a nonzero
+syndrome, and replays the vote against all five observed packet fields.
+At least two full accumulators must each equal the supplied reference across
+all 136 limbs and the four special-value flags. The Boolean result concerns
+this packet and reference only. The packet exposes rounded bits, so replay
+cannot attest an unobserved internal hardware accumulator.
+
+The caller must justify the origin of the reference and the correspondence
+between the inputs, observation and invocation. Distinct identifiers cannot
+establish physical independence or exclude copied data. The static check is
+scoped to direct calls and tracked provenance. It does not provide general
+alias analysis or certify the statistical model. The existing extraction,
+fusion and clinical APIs retain their prior semantics.
