@@ -80,6 +80,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
     int probe=cfg>>6;
     bool guarded=probe>=64, absolute=probe>=65;
     bool decided=false, vetoed=false;
+    int stopAge=0;
     bool dyn=mode>=2, locked=cfg&16, fresh=false;
     I gate=w?max(32LL,6*ema/256):1024,cap=w?max(16LL,ema/64):1024;
     I sum=0,up=0,down=0,initial=fast;
@@ -116,9 +117,11 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
         if(t==249)a[19]=e;
         // Challenge a retrieved slot on samples 9..16 only. Use the
         // frozen slot even for the paired V3 refit, independent of fast.
-        if(probe==67 && t==15 && audit.recalls){
+        bool review=(probe==67 && t==15) || (probe==68 && (t==9 || t==11 || t==15));
+        if(review && audit.recalls && !vetoed){
             I held=stat.loss(m[choice])-(choice?p1:p0);
             if(held>8*1024*(choice?s1:s0)){
+                stopAge=t+1;
                 vetoed=fresh=true;
                 choice=1;
                 pred=stat.fit();
@@ -210,7 +213,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
             active^=1;count=0;a[26]=1;
         }
     }
-    if(probe>=63 && fresh)choice=vetoed?3:2; // Audit only, after state update.
+    if(probe>=63 && fresh)choice=vetoed?(probe==68?stopAge:3):2; // Audit only, after state update.
     if(reject)assert(prev==s);
     w++;
     copy(s.begin(),s.end(),a.begin());
@@ -318,7 +321,7 @@ int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"probe-tests")){
         // Perturb the entire suffix after the stopping time, including t+1.
         vector<Y> y(252*256);
-        for(int policy:{1,2,4,8,16,32,63,64,65,66,67})for(int v:{3,4})for(int id=0;id<100;id++){
+        for(int policy:{1,2,4,8,16,32,63,64,65,66,67,68})for(int v:{3,4})for(int id=0;id<100;id++){
             S init={32,-16,1,1,14,-16,1,1,0,0,10,15,0,0,1024,1,0};
             if(id==0)init[6]=0;
             if(id==1)init[4]=32;
@@ -326,7 +329,7 @@ int main(int argc,char **argv){
             Audit a; S s=init;
             auto r=run(s,y.data(),250,64*policy+v,nullptr,a);
             if(id<2 && policy==1)assert(r[18]==32);
-            for(int t=policy==67?16:r[18];t<250;t++)y[(t+2)*256]=1500;
+            for(int t=policy>=67?16:r[18];t<250;t++)y[(t+2)*256]=1500;
             auto q=run(init,y.data(),250,64*policy+v,nullptr,a);
             for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
         }
@@ -344,7 +347,21 @@ int main(int argc,char **argv){
             auto q=run(copy,y.data(),250,64*67+v,nullptr,a);
             for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
         }
-        fprintf(stderr,"PREFIX_PASS 2200\n");return 0;
+        // One budget of 32 squared units. A constant increment of 4
+        // ties at 10 and crosses at 12. An increment of 5 crosses at 10.
+        for(int v:{3,4})for(int value:{2,3,4,5}){
+            S init={-16,0,1,1,16,0,1,1,0,0,0,0,0,0,1024,1,0};
+            S copy=init;
+            for(int t=0;t<250;t++)y[(t+2)*256]=100+clamp(t-7,0,8)*value;
+            Audit a;
+            auto r=run(init,y.data(),250,64*68+v,nullptr,a);
+            int stop=value==2?1:value==5?10:12;
+            assert(a.recalls && r[25]==stop);
+            for(int t=stop==1?16:stop;t<250;t++)y[(t+2)*256]=-1000;
+            auto q=run(copy,y.data(),250,64*68+v,nullptr,a);
+            for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
+        }
+        fprintf(stderr,"PREFIX_PASS 2400\n");return 0;
     }
     int n=atoi(argv[1]),cfg=atoi(argv[5]),timed=atoi(argv[6]),rev=atoi(argv[7]);
     Panel p{atoi(argv[2]),n,atoi(argv[3]),atoi(argv[4]),n==250?256:250};
@@ -372,6 +389,16 @@ int main(int argc,char **argv){
                 Audit a;
                 Row &row=rows[u][i];
                 row=run(states[i],tab,n,cfg,p.fake(w)?latent.data()+w*n*256+i:nullptr,a);
+                if((cfg>>6)==68 && (w==224 || w==288)){
+                    S base=copy;
+                    Audit audit;
+                    auto fixed=run(base,tab,n,cfg-64,nullptr,audit);
+                    assert((fixed[25]==3)==(row[25]>=10));
+                    if(row[25]!=10 && row[25]!=12){
+                        if(row[25]==16)fixed[25]=16;
+                        assert(row==fixed);
+                    }
+                }
                 if(branch && !u){
                     Audit extra;
                     fork[i]=run(copy,tab,n,cfg-1,nullptr,extra);

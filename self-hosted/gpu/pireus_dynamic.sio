@@ -1,22 +1,26 @@
 // Resident AR benchmark. Coefficients in exact units of 1/16.
 // State and audit layout are versioned independently of d_window.
 pub fn gpu_emit_dynamic() with IO {
-    gpu_emit_dynamic_impl(false, false, false)
+    gpu_emit_dynamic_impl(false, false, false, false)
 }
 
 pub fn gpu_emit_probes() with IO {
-    gpu_emit_dynamic_impl(true, false, false)
+    gpu_emit_dynamic_impl(true, false, false, false)
 }
 
 pub fn gpu_emit_rejector() with IO {
-    gpu_emit_dynamic_impl(true, true, false)
+    gpu_emit_dynamic_impl(true, true, false, false)
 }
 
 pub fn gpu_emit_veto() with IO {
-    gpu_emit_dynamic_impl(true, true, true)
+    gpu_emit_dynamic_impl(true, true, true, false)
 }
 
-fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool) with IO {
+pub fn gpu_emit_progressive() with IO {
+    gpu_emit_dynamic_impl(true, true, true, true)
+}
+
+fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool, progressive: bool) with IO {
     println("    .version 7.8")
     println("    .target sm_89")
     println("    .address_size 64")
@@ -92,6 +96,9 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool) with IO {
         }
         if veto {
             println("    .reg .pred %review,%vetoed; .reg .b64 %pre0,%pre1;")
+            if progressive {
+                println("    .reg .b64 %stopAge; mov.s64 %stopAge,0;")
+            }
             println("    setp.ne.u32 %vetoed,%probe,%probe;")
         }
         println("    mov.s64 %tau,0;")
@@ -124,7 +131,13 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool) with IO {
     if probes {
         // Re-score only recognized switches on eight new observations.
         if veto {
-            println("    setp.eq.u32 %review,%t,16; setp.eq.and.u32 %review,%probe,67,%review;")
+            if progressive {
+                // Same cumulative budget at every look. Never restart the SSE.
+                println("    setp.eq.u32 %review,%t,10; setp.eq.or.u32 %review,%t,12,%review;")
+                println("    setp.eq.or.u32 %review,%t,16,%review; setp.eq.and.u32 %review,%probe,68,%review;")
+            } else {
+                println("    setp.eq.u32 %review,%t,16; setp.eq.and.u32 %review,%probe,67,%review;")
+            }
             println("    setp.ne.and.s64 %review,%active,%choice,%review; setp.eq.and.s64 %review,%fresh,0,%review;")
             println("    @%review mov.s64 %pre0,%p0; @%review mov.s64 %pre1,%p1; @%review bra scoreSlots;")
         }
@@ -208,6 +221,9 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool) with IO {
     println("    setp.eq.s64 %p, %j, -16; mov.s64 %j, 0; mov.s64 %k, -16; @%p bra fitProbe;")
     if veto {
         println("    @!%vetoed bra selectSlots;")
+        if progressive {
+            println("    cvt.u64.u32 %stopAge,%t;")
+        }
         println("    mov.s64 %fresh,1; mov.s64 %choice,1; mov.s64 %pk,%bk; mov.s64 %pj,%bj;")
         println("    mov.s64 %fast,0; mov.s64 %vel,0; bra next;")
         println("    selectSlots:")
@@ -384,7 +400,11 @@ fn gpu_emit_dynamic_impl(probes: bool, rejector: bool, veto: bool) with IO {
         println("    setp.ne.s64 %p,%fresh,0; @%p mov.s64 %choice,2;")
     }
     if veto {
-        println("    @%vetoed mov.s64 %choice,3;")
+        if progressive {
+            println("    @%vetoed mov.s64 %choice,%stopAge;")
+        } else {
+            println("    @%vetoed mov.s64 %choice,3;")
+        }
     }
     println("    st.global.s64 [%out+200], %choice;")
     println("    st.global.s64 [%out+208], %promote;")
