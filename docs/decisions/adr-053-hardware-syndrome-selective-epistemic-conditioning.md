@@ -8,12 +8,24 @@
 
 ADR-049 unified 136-limb radix-`2^32` exact arithmetic with 3-lane bitwise TMR voting (`EpistemicSiliconVote`) and lifted hardware outcomes into `SiliconKnowledgeF64`, distinguishing `status = 0` (clean unanimous vote), `status = 1` (`CorrectedSEU` with nonzero fault syndrome), and `status = 2` (`SplitBrain` fail-closed disagreement).
 
-However, when hardware-voted measurements enter downstream selective epistemic fusion (`fuse_joint*`, `fuse_seq`) or PBPK clinical safety gates (`circ28` / Cypher DES), three coupling hazards arise across selective inference (`α`), spatial shard reduction (`γ`), and silicon fault provenance (`Silício`):
+However, when hardware-voted measurements enter downstream selective epistemic fusion (`fuse_joint*`, `fuse_seq`) or PBPK clinical safety gates (`circ28` / Cypher DES), four coupling hazards arise across selective inference (`α`), spatial shard reduction (`γ`), and silicon fault provenance (`Silício`):
 
-1. **Unconditioned CorrectedSEU provenance (`E421`):** Physical single-event upsets can correlate with operating regime (thermal/voltage stress, workload spikes). Treating a `CorrectedSEU` reading as unconditioned data in GLS fusion or clinical verdict gates understates conditional variance and miscalibrates safety margins.
-2. **Selective hardware censoring bias (`E422`):** Filtering a cohort by `vote.status == 0` (discarding `CorrectedSEU` runs) induces post-selection bias. On a 4-state regime-coupled SEU distribution with unconditional error mean `0`, dropping `status == 1` shifts the surviving error mean to `-1/3 ≠ 0`.
+1. **Unconditioned CorrectedSEU provenance (`E421`):** Replica disagreements can correlate with operating regime (thermal/voltage stress, workload spikes). Treating a `CorrectedSEU` reading as unconditioned data in GLS fusion or clinical verdict gates can understate conditional variance and miscalibrate safety margins.
+2. **Selective hardware censoring bias (`E422`):** Filtering a cohort by `vote.status == 0` (discarding `CorrectedSEU` runs) can induce post-selection bias. On a 4-state regime-coupled SEU distribution with unconditional error mean `0`, dropping `status == 1` shifts the surviving error mean to `-1/3 ≠ 0`.
 3. **Fail-open `SplitBrain` extraction (`E423`):** Reading `.value` or `.raw_bits` on `SiliconKnowledgeF64` (or `.voted_bits` on a `status == 2` path) without `unwrap_silicon_safe` or an explicit fail-closed `RefusedHardwareSplitBrain` guard leaks untrusted bits.
 4. **Unsynced spatial shard reduction (`E424`):** Merging parallel SLR/GPU `Kulisch136Acc` accumulators (`kulisch136_merge_*`) without homomorphic lattice join (`syndrome_join` / `syndrome_join_votes` / `kulisch136_merge_with_syndrome`) drops fault provenance across spatial tiles.
+
+### What a majority establishes
+
+The legacy name `CorrectedSEU` denotes an observed majority with a dissenting
+lane. The lane mask identifies disagreement. It establishes neither a physical
+cause nor which value implements the fault-free specification.
+
+Consider three accumulators with low words (43, 43, 42) and all other limbs zero.
+The vote returns 43 with status 1 and a nonzero syndrome. With reference 43 the
+third lane is wrong. With reference 42 the first two lanes share an error.
+The voter, observed inputs, syndrome and conditioning decision are identical.
+Even a faithful voter accepts the wrong value in the second case.
 
 ## Decision
 
@@ -25,3 +37,32 @@ However, when hardware-voted measurements enter downstream selective epistemic f
 3. **Pure-Kernel Lean 4 Formalization (`formal/SCSyndromeSelectiveEpistemic.lean`):**
    - Zero `axiom`, zero `sorry`, zero `native_decide`.
    - Mechanizes `syndrome_join_assoc_comm_idem`, `merge_syndrome_homomorphism`, `seu_selection_shifts_zero_mean_error`, `syndrome_conditioning_enclosure_sound`, and `e421_e424_type_soundness`.
+
+### Obligation for claims of exactness
+
+For a status-1 result, preserve the observed vote and its syndrome. A consumer
+claiming that the voted accumulator equals the fault-free result MUST carry
+the following evidence for the same invocation and reference specification.
+
+1. Track vote provenance and satisfy the existing conditioning and censoring
+   policy for fusion or verdict use.
+2. Establish `TrustedVoter` by justifying that the observed data path implements
+   the modeled vote for those inputs, including delivery of its result.
+3. Establish `AtMostOneFault` under an explicit fault model. At least two entire
+   replicas must match the reference. Agreement between replicas alone cannot
+   discharge this obligation. Account for shared inputs and common-mode faults.
+
+If either hardware premise is unavailable, retain the observation and withhold
+the exactness claim. If a consumer requires exactness, refuse that use. Record
+any assumed premises with the claim. Conditioning and shard joins cannot
+supply missing hardware evidence. Status 2 remains fail-closed. Unanimity alone
+also cannot rule out a shared error.
+
+In `formal/SCSyndromeSelectiveEpistemic.lean`, `CorrectedVoteEvidence` specifies
+this stronger contract. `corrected_vote_evidence_sound` proves conditioning and
+equality to the reference using `conditional_vote_correct`.
+`correlated_majority_counterexample` and `conditioned_43_43_42` show why the
+existing policy alone is insufficient. The model uses ADR-049's 136-limb vote.
+It does not verify an RTL implementation, establish physical independence, or
+certify statistical calibration. E421–E424 enforce the existing policy only.
+Checking the additional evidence in the compiler remains open.

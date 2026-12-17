@@ -331,4 +331,87 @@ theorem e421_e424_type_soundness (st : SiliconTermState) (act : SiliconAction)
     cases h1 : st.spatialMerged <;> cases h2 : st.syndromeJoined <;>
     cases h3 : st.status <;> simp_all
 
+/-! ## Majority observation and conditional correctness
+
+The reference is the fault-free specification for this invocation. It is external
+to the voter. A single dissenting lane need not be the faulty one. -/
+
+/-- Two replicas implement the reference on the entire accumulator. -/
+def AtMostOneFault (ref a b c : Kulisch136) : Prop :=
+  (a = ref ∧ b = ref) ∨ (a = ref ∧ c = ref) ∨ (b = ref ∧ c = ref)
+
+/-- The observed data path implements the model on this particular vote. -/
+def TrustedVoter (a b c observed : Kulisch136) : Prop :=
+  observed = tmrVote136 a b c
+
+theorem conditional_vote_correct {ref a b c observed : Kulisch136}
+    (hv : TrustedVoter a b c observed) (hf : AtMostOneFault ref a b c) :
+    observed = ref := by
+  unfold TrustedVoter at hv
+  rw [hv]
+  funext i
+  rcases hf with ⟨ha, hb⟩ | ⟨ha, hc⟩ | ⟨hb, hc⟩
+  · simp [tmrVote136, tmrVoteLimb, ha, hb]
+  · simp [tmrVote136, tmrVoteLimb, ha, hc]
+  · by_cases h : a i = ref i <;> simp [tmrVote136, tmrVoteLimb, hb, hc, h]
+
+/-- A strengthened obligation for promoting a conditioned status-1 observation
+to a claim of exactness. The last two fields require independent evidence. -/
+structure CorrectedVoteEvidence (st : SiliconTermState)
+    (ref a b c observed : Kulisch136) : Prop where
+  statusOne : tmrStatus136 a b c = 1
+  statusBound : st.status = .correctedSEU
+  tracked : st.hasVoteProvenance = true
+  accepted : evalSiliconAction st .fuseJointOrClinicalVerdict = .acceptedClinical
+  voter : TrustedVoter a b c observed
+  replicas : AtMostOneFault ref a b c
+
+theorem corrected_vote_evidence_sound {st : SiliconTermState} {ref a b c observed : Kulisch136}
+    (e : CorrectedVoteEvidence st ref a b c observed) :
+    st.syndromeConditioned = true ∧ observed = ref := by
+  have h := e421_e424_type_soundness st .fuseJointOrClinicalVerdict e.accepted
+  exact ⟨(h.2.1 rfl).2 e.tracked, conditional_vote_correct e.voter e.replicas⟩
+
+/-- Reuse the single-lane theorem with the roles of reference and corruption
+exchanged. The identical input triple supports opposite conclusions. -/
+theorem correlated_majority_counterexample (ref bad : Kulisch136)
+    (i : Fin LIMB_COUNT_R32) (hne : bad i ≠ ref i) :
+    tmrStatus136 bad bad ref = 1 ∧ tmrSyndrome136 bad bad ref ≠ 0 ∧
+    (siliconLiftKnowledge bad bad ref).accepted = true ∧
+    (siliconLiftKnowledge bad bad ref).value = bad ∧
+    bad ≠ ref ∧ AtMostOneFault bad bad bad ref ∧ ¬ AtMostOneFault ref bad bad ref := by
+  obtain ⟨vote, status, syn⟩ :=
+    (kulisch136_single_lane_burst_recovers_exact bad ref i (Ne.symm hne)).2.2
+  have diff : bad ≠ ref := fun h => hne (congrFun h i)
+  refine ⟨status, syn, ?_, ?_, diff, Or.inl ⟨rfl, rfl⟩, ?_⟩
+  · simp [siliconLiftKnowledge, status]
+  · simp [siliconLiftKnowledge, status, funext vote]
+  · simp [AtMostOneFault, diff]
+
+def lowWord (n : Int) : Kulisch136 := fun i => if i.val = 0 then n else 0
+
+def conditionedVote : SiliconTermState :=
+  { hasVoteProvenance := true, syndromeConditioned := true, filteredStatus0 := false
+    splitBrainGuarded := true, status := .correctedSEU
+    spatialMerged := false, syndromeJoined := false }
+
+/-- The policy accepts the conditioned observation, yet no evidence for
+reference 42 exists even when the voter implements the specification. -/
+theorem conditioned_43_43_42 :
+    evalSiliconAction conditionedVote .fuseJointOrClinicalVerdict = .acceptedClinical ∧
+    tmrStatus136 (lowWord 43) (lowWord 43) (lowWord 42) = 1 ∧
+    TrustedVoter (lowWord 43) (lowWord 43) (lowWord 42) (lowWord 43) ∧
+    CorrectedVoteEvidence conditionedVote (lowWord 43)
+        (lowWord 43) (lowWord 43) (lowWord 42) (lowWord 43) ∧
+    ¬ CorrectedVoteEvidence conditionedVote (lowWord 42)
+        (lowWord 43) (lowWord 43) (lowWord 42) (lowWord 43) := by
+  obtain ⟨status, _, _, _, _, majority, excluded⟩ :=
+    correlated_majority_counterexample (lowWord 42) (lowWord 43) ⟨0, by decide⟩
+      (by simp [lowWord])
+  have hv : TrustedVoter (lowWord 43) (lowWord 43) (lowWord 42) (lowWord 43) := by
+    unfold TrustedVoter
+    funext i
+    simp [tmrVote136, tmrVoteLimb]
+  exact ⟨rfl, status, hv, ⟨status, rfl, rfl, rfl, hv, majority⟩, fun e => excluded e.replicas⟩
+
 end Sounio.SCSyndromeSelectiveEpistemic

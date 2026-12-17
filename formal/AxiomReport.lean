@@ -417,3 +417,7 @@ run_cmd do
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.e424_rejects_unsynced_merge
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.split_brain_fail_closed_preserved
 #print axioms Sounio.SCSyndromeSelectiveEpistemic.e421_e424_type_soundness
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.conditional_vote_correct
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.corrected_vote_evidence_sound
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.correlated_majority_counterexample
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.conditioned_43_43_42
