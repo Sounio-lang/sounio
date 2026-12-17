@@ -24,6 +24,7 @@ import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
 import SCPersistentF32
 import SCServiceInformation
+import SCWordInformation
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
@@ -280,6 +281,14 @@ run_cmd do
 #print axioms Sounio.SCSpatialReproducibleFpga.interleaved_float_breaks_reproducibility
 #print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
 #print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp
+
+-- HR11.1 normalized word observations
+#print axioms Sounio.SCWordInformation.affine_keep
+#print axioms Sounio.SCWordInformation.affine_loss
+#print axioms Sounio.SCWordInformation.affine_side
+#print axioms Sounio.SCWordInformation.xor_keep
+#print axioms Sounio.SCWordInformation.xor_loss
+#print axioms Sounio.SCWordInformation.xor_side
 
 -- HR11.0 information preserved by service observations
 #print axioms Sounio.SCServiceInformation.same_equivalence

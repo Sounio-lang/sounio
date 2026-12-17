@@ -25,6 +25,7 @@ For a first program, start with [`guide/getting-started.md`](guide/getting-start
 | Install and write a first program | [Getting started](guide/getting-started.md) |
 | Learn the small-program syntax | [Tutorial: basic syntax](guide/tutorial.md#2-basic-syntax) |
 | Remove an observation from an exact sum | [Persistent services and binary32 leave-one-out](guide/persistent-services.md) |
+| Inspect information loss in an IR slice | [Word-level information analysis](guide/ir-information.md) |
 | Look up a feature and its status | [Programming guide](guide/programming.md) — follow its status table and cited evidence |
 | Study precise language rules | [Language specification](spec/LANGUAGE_SPECIFICATION.md) — chapters, grammar, and rule-level source/witness catalogs |
 | Generate Sounio with a language model | [LLM guide](llm-guide/README.md) — English/Portuguese manuals, complete examples, library discovery, and diagnostic repair |
