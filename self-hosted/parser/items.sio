@@ -1681,6 +1681,122 @@ pub fn parser_reset_extern_block_state() with Mut {
 }
 
 
+// HR11.2. These operators never mix lanes. Evaluate the one-bit truth
+// table at all 64 positions at once, keeping literal masks intact.
+fn info_word(e: &Expr, state: Name, side: Name, a: i64, b: i64, depth: i64) -> (bool, i64) with Mut, Panic, Div {
+    if depth > 32 { return (false, 0) }
+    if (*e).kind == ExprKind::ExprIntLit { return (true, (*e).int_val) }
+    if (*e).kind == ExprKind::ExprIdent {
+        if name_eq((*e).name, state) { return (true, a) }
+        if name_eq((*e).name, side) { return (true, b) }
+    }
+    if (*e).kind != ExprKind::ExprBinary { return (false, 0) }
+    match (*e).left {
+        Some(lhs) => {
+            let l = info_word(&(*lhs), state, side, a, b, depth + 1)
+            if !l.0 { return (false, 0) }
+            match (*e).right {
+                Some(rhs) => {
+                    let r = info_word(&(*rhs), state, side, a, b, depth + 1)
+                    if !r.0 { return (false, 0) }
+                    if (*e).bin_op == BinaryOp::OpBitXor { return (true, l.1 ^ r.1) }
+                    if (*e).bin_op == BinaryOp::OpBitAnd { return (true, l.1 & r.1) }
+                    if (*e).bin_op == BinaryOp::OpBitOr { return (true, l.1 | r.1) }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    (false, 0)
+}
+
+fn info_i64(t: &TypeExpr) -> bool with Mut, Panic, Div {
+    if (*t).kind != TypeExprKind::TypeNamed || (*t).path.seg_count != 1 { return false }
+    match (*t).type_args { Some(_) => { return false } None => {} }
+    name_eq_lit(ast_path_prefix_name((*t).path, 0), "i64")
+}
+
+fn info_collision(a: i64, b: i64, c: i64, result_word: i64) with IO, Mut, Panic, Div {
+    print("collision (state,side)=(0,")
+    print_int(a)
+    print(") and (")
+    print_int(b)
+    print(",")
+    print_int(c)
+    print(") -> ")
+    print_int(result_word)
+    print("\n")
+}
+
+// 1 = recover from output, 2 = recover given the second word,
+// 3 = some state distinction is lost even with the side word.
+fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic, Div {
+    match (*f).type_params { Some(_) => { return 429 } None => {} }
+    match (*f).effects { Some(_) => { return 429 } None => {} }
+    match (*f).return_type {
+        Some(t) => { if !info_i64(&(*t)) { return 429 } }
+        None => { return 429 }
+    }
+    var state = empty_name()
+    var side = empty_name()
+    match (*f).params {
+        Some(ps) => {
+            if !info_i64(&(*ps).head.ty) { return 429 }
+            state = (*ps).head.name
+            match (*ps).tail {
+                Some(xs) => {
+                    if !info_i64(&(*xs).head.ty) { return 429 }
+                    side = (*xs).head.name
+                    if name_eq(state, side) { return 429 }
+                    match (*xs).tail { Some(_) => { return 429 } None => {} }
+                }
+                None => { if mode == 2 { return 429 } }
+            }
+        }
+        None => { return 429 }
+    }
+    if mode == 2 && !name_eq(side, given_name) { return 429 }
+    match (*f).body.stmts {
+        Some(ss) => {
+            if (*ss).head.kind != StmtKind::StmtExpr { return 430 }
+            match (*ss).tail { Some(_) => { return 430 } None => {} }
+            match (*ss).head.expr {
+                Some(e) => {
+                    let ones = 0 - 1
+                    let v00 = info_word(&(*e), state, side, 0, 0, 0)
+                    if !v00.0 { return 430 }
+                    let v10 = info_word(&(*e), state, side, ones, 0, 0)
+                    let v01 = info_word(&(*e), state, side, 0, ones, 0)
+                    let v11 = info_word(&(*e), state, side, ones, ones, 0)
+                    // Flip precisely the lanes that ignore the state.
+                    let lost0 = (v00.1 ^ v10.1) ^ ones
+                    let lost1 = (v01.1 ^ v11.1) ^ ones
+                    if lost0 != 0 || lost1 != 0 {
+                        if mode == 3 { return 0 }
+                        if lost0 != 0 {
+                            info_collision(0, lost0, 0, v00.1)
+                        } else {
+                            info_collision(ones, lost1, ones, v01.1)
+                        }
+                        return 431
+                    }
+                    if mode == 3 { return 432 }
+                    // Each fixed-side map is now XOR with its zero image.
+                    if mode == 1 && v00.1 != v01.1 {
+                        info_collision(0, v00.1 ^ v01.1, ones, v00.1)
+                        return 433
+                    }
+                    return 0
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    430
+}
+
 impl Parser {
     // ============================================================
     // Parse a single item
@@ -1831,6 +1947,51 @@ impl Parser {
             visibility = vis_pair.1
         }
         p = p.parse_leading_spatial_attrs()
+        // Keep the obligation local to this item, including unused functions.
+        if parser_peek(p) == TokenKind::At && parser_peek_ahead(p, 1) == TokenKind::Ident {
+            let attr = parser_name_at(p, p.pos + 1)
+            var mode: i64 = 0
+            if name_eq_lit(attr, "information_preserving") { mode = 1 }
+            if name_eq_lit(attr, "information_erasing") { mode = 3 }
+            if mode != 0 {
+                p = p.advance()
+                p = p.advance()
+                var given_name = empty_name()
+                if mode == 1 && parser_peek(p) == TokenKind::LParen &&
+                    parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                    name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
+                    parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                    parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                    parser_peek_ahead(p, 4) == TokenKind::RParen {
+                    mode = 2
+                    given_name = parser_name_at(p, p.pos + 3)
+                    var skip: i64 = 0
+                    while skip < 5 { p = p.advance()  skip = skip + 1 }
+                }
+                if parser_peek(p) == TokenKind::Pub && !visibility_to_bool(visibility) {
+                    let vis = p.parse_pub_visibility()
+                    p = vis.0
+                    visibility = vis.1
+                }
+                if parser_peek(p) == TokenKind::Fn && !PARSER_NEXT_PERSISTENT {
+                    let parsed = p.parse_fn_item(visibility, false, false)
+                    p = parsed.0
+                    let decl = parsed.1
+                    var code: i64 = 429
+                    match decl.fn_def {
+                        Some(f) => { code = info_check(&(*f), mode, given_name) }
+                        None => {}
+                    }
+                    if code == 429 { p = p.storage_error("error[E429]: expected pure i64 function with one state and optional second word named by given") }
+                    if code == 430 { p = p.storage_error("error[E430]: expected one bitwise i64 expression using parameters, literals, ^, & or | (depth <= 32)") }
+                    if code == 431 { p = p.storage_error("error[E431]: state lost even with fixed side input") }
+                    if code == 432 { p = p.storage_error("error[E432]: state is recoverable for every fixed side input") }
+                    if code == 433 { p = p.storage_error("error[E433]: recovery requires the second input, specify given") }
+                    return (p, decl)
+                }
+                p = p.storage_error("error[E429]: malformed information contract or expected plain function")
+            }
+        }
         if PARSER_NEXT_PERSISTENT && parser_peek(p) != TokenKind::Fn {
             p = p.storage_error("error[E421]: @persistent requires a plain function")
             ast_spatial_clear_pending()
