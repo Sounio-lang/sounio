@@ -198,7 +198,7 @@ def _dispatch_jsonrpc_line(line: str) -> dict[str, Any] | None:
     except UnsupportedProtocolVersionError as exc:
         return exc.response(request_id)
     except Exception as exc:  # pragma: no cover - adversarial path.
-        return _error_response(request_id, -32603, str(exc))
+        return _error_response(None, -32603, str(exc))
     if request_id is None:
         return None
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
@@ -214,7 +214,8 @@ def _modern_protocol_version(params: object) -> str | None:
     legacy metadata such as a bare ``progressToken`` stays on the legacy path.
     The protocol version and client capabilities are required for modern
     requests; client identity is optional per the 2026-07-28 schema but must be
-    an object when supplied.
+    an object with string ``name`` and ``version`` when supplied (the upstream
+    ``Implementation`` schema requires both fields).
     """
 
     if not isinstance(params, dict) or "_meta" not in params:
@@ -227,8 +228,13 @@ def _modern_protocol_version(params: object) -> str | None:
     version = meta.get(META_PROTOCOL_VERSION)
     if not isinstance(version, str):
         raise InvalidParamsError(f"_meta.{META_PROTOCOL_VERSION} must be a string")
-    if META_CLIENT_INFO in meta and not isinstance(meta[META_CLIENT_INFO], dict):
-        raise InvalidParamsError(f"_meta.{META_CLIENT_INFO} must be an object when supplied")
+    if META_CLIENT_INFO in meta:
+        client_info = meta[META_CLIENT_INFO]
+        if not isinstance(client_info, dict):
+            raise InvalidParamsError(f"_meta.{META_CLIENT_INFO} must be an object when supplied")
+        for field in ("name", "version"):
+            if not isinstance(client_info.get(field), str):
+                raise InvalidParamsError(f"_meta.{META_CLIENT_INFO}.{field} must be a string")
     if not isinstance(meta.get(META_CLIENT_CAPABILITIES), dict):
         raise InvalidParamsError(f"_meta.{META_CLIENT_CAPABILITIES} must be an object")
     if version != MODERN_PROTOCOL_VERSION:
