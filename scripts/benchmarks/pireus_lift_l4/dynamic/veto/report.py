@@ -204,3 +204,9 @@ for p in policies:
             impact.append([event,name(p),n,noise,amp,sum(z<0),sum(z==0),sum(z>0),
                            sum(z),sum(excess),100*sum(z)/sum(excess) if sum(excess) else ''])
 save('impact','event policy steps noise amplitude wins ties losses excess_sse total_excess_sse net_share_pct',impact)
+
+# Exploratory, conditional on a veto in the new policy's trajectory.
+for event,outcome,choice in [('B',27,49),('C',33,50)]:
+    late = obs[67,4][:,choice]==3
+    delta = obs[67,4][late,outcome]-obs[65,4][late,outcome]
+    print('Late veto vs N8',event,'wins ties losses',sum(delta<0),sum(delta==0),sum(delta>0))

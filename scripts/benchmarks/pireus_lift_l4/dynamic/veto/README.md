@@ -22,3 +22,33 @@ V4 at −1%. For C distinguish zero observed harm, inconclusive sign and
 noninferiority at −1% vs the matched refit. No tuning on this panel.
 Three timing allocations with alternating order, identical seeds across
 arms, asynchronous and graph replay, 42 timed groups per job and shape.
+
+## Reproduction
+
+Use Madaros rebuilt from this tree per ../README.md on CPU Slurm. From
+the repository root with MADAROS set to the absolute executable path:
+
+```bash
+set -eu
+export SOUNIO_STDLIB_PATH=$PWD/stdlib
+ulimit -s unlimited
+d=$(mktemp -d)
+b=scripts/benchmarks/pireus_lift_l4/dynamic
+"$MADAROS" --emit-pireus-rejector >"$d/n8.ptx"
+"$MADAROS" --emit-pireus-veto >"$d/veto.ptx"
+cp "$d/veto.ptx" "$d/dyn.ptx"
+"$MADAROS" --native-v2-compile benchmarks/gpu/pireus_d_dynamic_l4.sio "$d/host"
+chmod +x "$d/host"
+g++ -std=c++17 -O3 -fopenmp -static "$b/oracle.cpp" -o "$d/oracle"
+cp "$b"/fixtures.py "$b"/veto/{submit.sh,controls.sh,run.sh,manifest.txt,report.py} "$d"
+cd "$d"
+./oracle probe-tests
+OMP_NUM_THREADS=12 python3 fixtures.py --panel 4 >fixtures.txt
+for job in controls 1 2 3; do bash submit.sh "$job"; done
+python3 report.py
+```
+
+Keep the recorded manifest unchanged. If the local toolchain changes
+binary hashes, document those separately in the scratch copy. The
+report checks each kernel hash against its policy and all score hashes
+against the first set of scores. Timings exclude transfers and audits.
