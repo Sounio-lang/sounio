@@ -94,6 +94,8 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
     bool guarded=probe>=64, absolute=probe>=65;
     bool decided=false, vetoed=false;
     int stopAge=0;
+    bool forcedAge=probe>=73 && probe<=79;
+    I preSSE=0,at16=0,trace=0,det=0;
     bool dyn=mode>=2, locked=cfg&16, fresh=false;
     I gate=w?max(32LL,6*ema/256):1024,cap=w?max(16LL,ema/64):1024;
     I sum=0,up=0,down=0,initial=fast;
@@ -128,18 +130,24 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
         }
         if(!probe && t==63)a[18]=e;
         if(t==249)a[19]=e;
+        if(t==15)at16=e;
         // Challenge a retrieved slot on samples 9..16 only. Use the
         // frozen slot even for the paired V3 refit, independent of fast.
         if(probe==70 && stopAge==10 && (t==10 || t==11)){
             fast=vel=0;
             if(t==11)pred=stat.fit();
         }
-        bool review=((probe==71 || probe==72) && t>=9 && t<=15)
+        bool review=(forcedAge && t+1==probe-63) || ((probe==71 || probe==72) && t>=9 && t<=15)
                     || (probe==67 && t==15) || (probe==69 && (t==11 || t==15))
                     || ((probe==68 || probe==70) && (t==9 || t==11 || t==15));
         if(review && audit.recalls && !vetoed){
             I held=stat.loss(m[choice])-(choice?p1:p0);
-            if(held>8*1024*(choice?s1:s0)){
+            if(forcedAge || held>8*1024*(choice?s1:s0)){
+                if(forcedAge){
+                    preSSE=e;
+                    trace=stat.xx+stat.zz;
+                    det=stat.xx*stat.zz-sq(stat.xz);
+                }
                 bool forced=probe==71 && !stat.identifiable(choice?s1:s0);
                 if(forced && t<15)continue;
                 stopAge=forced?116:t+1;
@@ -235,6 +243,9 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
         }
     }
     if(probe>=63 && fresh)choice=vetoed?(probe>=68?stopAge:3):2; // Audit only, after state update.
+    if(forcedAge){
+        a[21]=preSSE;a[22]=at16;a[23]=trace;a[24]=det;
+    }
     if(reject)assert(prev==s);
     w++;
     copy(s.begin(),s.end(),a.begin());
@@ -400,6 +411,11 @@ int main(int argc,char **argv){
     if(p.length())assert(fread(latent.data(),2,size,stdin)==size);
     I header[]={cfg,n,timed,rev};
     send(header,sizeof header);
+    bool cf=rev==2 && cfg==4292;
+    vector<array<Row,256>> clones(cf?12:0);
+    I variance[256]{};
+    FILE *events=cf?fopen("events","w"):nullptr;
+    assert(!cf || events);
     Result result[256];
     S states[256]{};
     Row rows[16][256]{},fork[256]{};
@@ -425,6 +441,17 @@ int main(int argc,char **argv){
                     if(row[25]<10 || row[25]>=16){
                         if(row[25]>=16)fixed[25]=row[25];
                         assert(row==fixed);
+                    }
+                }
+                if(cf && (w==224 || w==288)){
+                    variance[i]=copy[4*(1-copy[8])+3];
+                    for(int arm=68;arm<=79;arm++){
+                        S base=copy;
+                        Audit extra;
+                        auto &q=clones[arm-68][i];
+                        q=run(base,tab,n,arm*64+4,nullptr,extra);
+                        assert(q[17]==row[17] && a.recalls==extra.recalls);
+                        if(arm>=73 && a.recalls)assert(q[25]==arm-63);
                     }
                 }
                 if(branch && !u){
@@ -474,9 +501,24 @@ int main(int argc,char **argv){
                 }
             }
         }
+        if(cf && (g==14 || g==18)){
+            for(auto &batch:clones)send(batch.data(),sizeof batch);
+            for(int i=0;i<p.lanes;i++){
+                auto &base=rows[0][i];
+                // One row per stream, including those without a switch.
+                fprintf(events,"%d,%d,%d,%d,%d,%d,%lld",p.panel,p.seed(i),n,p.stress,64<<(i%5),16*g,variance[i]);
+                for(int arm=67;arm<=79;arm++){
+                    const auto &q=arm==67?base:clones[arm-68][i];
+                    fprintf(events,",%lld,%lld",q[25],q[19]);
+                    if(arm>=73)for(int j=21;j<=24;j++)fprintf(events,",%lld",q[j]);
+                }
+                fprintf(events,",%lld,%lld\n",base[23],base[24]);
+            }
+        }
         if(branch)send(fork,sizeof fork);
         send(rows,sizeof rows);
     }
+    if(events)assert(!fclose(events));
     FILE *out=fopen("score","w");
     assert(out);
     for(int i=0;i<p.lanes;i++){
