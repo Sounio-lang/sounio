@@ -31,7 +31,7 @@ lean_lib Sounio where
              `SCCyberneticLoop,
              `SCReversibleAffineDoob,
              `SCSpatialReproducibleFpga,
-             `SCPersistentF32,
+             `SCPersistentF32, `SCServiceInformation,
              `SCStructureConstantCert,
              `SCLinearEffectMultiplicity,
              `SCTriadIntegrity,

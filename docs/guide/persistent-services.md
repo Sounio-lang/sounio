@@ -123,6 +123,9 @@ invalidate the session. Driver calls can block. State is volatile.
 
 ## What Landauer would require
 
+See the [HR11.0 Lean results](../evidence/hr110.md) for exact equivalence
+classes of command traces, retained snapshots and the subnormal example.
+
 For a retained word x on valid states, addition by its exact delta is
 injective and removal undoes it. This is a partial bijection between valid
 domains. Forgetting x, discarding the inventory, overwriting an output

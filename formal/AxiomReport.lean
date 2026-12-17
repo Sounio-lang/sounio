@@ -23,6 +23,7 @@ import SCCyberneticLoop
 import SCReversibleAffineDoob
 import SCSpatialReproducibleFpga
 import SCPersistentF32
+import SCServiceInformation
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
@@ -279,6 +280,45 @@ run_cmd do
 #print axioms Sounio.SCSpatialReproducibleFpga.interleaved_float_breaks_reproducibility
 #print axioms Sounio.SCSpatialReproducibleFpga.double_rounding_loop_diverges
 #print axioms Sounio.SCSpatialReproducibleFpga.subnormal_sum_zero_ulp
+
+-- HR11.0 information preserved by service observations
+#print axioms Sounio.SCServiceInformation.same_equivalence
+#print axioms Sounio.SCServiceInformation.singleton_classes
+#print axioms Sounio.SCServiceInformation.insert_class
+#print axioms Sounio.SCServiceInformation.remove_class
+#print axioms Sounio.SCServiceInformation.query_class
+#print axioms Sounio.SCServiceInformation.step_class
+#print axioms Sounio.SCServiceInformation.final_class
+#print axioms Sounio.SCServiceInformation.history_class
+#print axioms Sounio.SCServiceInformation.valid_history_class
+#print axioms Sounio.SCServiceInformation.forgotten_input
+#print axioms Sounio.SCServiceInformation.tiny_value
+#print axioms Sounio.SCServiceInformation.one_value
+#print axioms Sounio.SCServiceInformation.initial_value
+#print axioms Sounio.SCServiceInformation.translated_value
+#print axioms Sounio.SCServiceInformation.tiny_rne
+#print axioms Sounio.SCServiceInformation.translated_rne
+#print axioms Sounio.SCServiceInformation.tiny_category
+#print axioms Sounio.SCServiceInformation.finite_observation
+#print axioms Sounio.SCServiceInformation.initial_bits
+#print axioms Sounio.SCServiceInformation.translated_bits
+#print axioms Sounio.SCServiceInformation.initial_injective
+#print axioms Sounio.SCServiceInformation.translated_injective
+#print axioms Sounio.SCServiceInformation.restored
+#print axioms Sounio.SCServiceInformation.rounded_not_injective
+#print axioms Sounio.SCServiceInformation.reset_not_injective
+#print axioms Sounio.SCServiceInformation.final_injective_iff
+#print axioms Sounio.SCServiceInformation.history_injective_iff
+#print axioms Sounio.SCServiceInformation.ensemble_classes
+#print axioms Sounio.SCServiceInformation.ensemble_valid
+#print axioms Sounio.SCServiceInformation.recovery_class
+#print axioms Sounio.SCServiceInformation.inventory_collision
+#print axioms Sounio.SCServiceInformation.no_membership_decoder
+#print axioms Sounio.SCServiceInformation.saved_reset
+#print axioms Sounio.SCServiceInformation.overwrite_class
+#print axioms Sounio.SCServiceInformation.tagged_injective
+#print axioms Sounio.SCServiceInformation.swap_reset
+#print axioms Sounio.SCServiceInformation.discard_saved_not_injective
 
 -- HR10.4 persistent session specification
 #print axioms Sounio.SCPersistentF32.finite_decode_exact
