@@ -1,0 +1,1 @@
+A record passed by value and stored in another record could change when the caller later wrote to its fixed array. Madaros now copies named records with a direct fixed array of scalars at struct and array literal stores and when returning a parameter. Immutable snapshots of these records read from array elements also keep their original values.
