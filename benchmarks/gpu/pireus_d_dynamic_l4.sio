@@ -1,0 +1,180 @@
+// CUDA event timing, with a synchronized host clock as a second measurement.
+use hetero::cuda_exec::{CudaExec, ce_open, ce_module, ce_function, ce_alloc, ce_h2d, ce_timed_d2h,
+    ce_arg, CudaTimedLaunch, ce_prepare_timed,
+    CudaQueue, CudaGraphApi, ce_queue, ce_queue_fill, ce_queue_wait, ce_queue_close,
+    ce_enqueue, ce_queue_start, ce_queue_stop_ms, ce_graph_api, ce_graph_begin,
+    ce_graph_finish, ce_graph_launch, ce_graph_release}
+use hetero::probe_cuda::{pb_cstr}
+
+
+fn d_clock(ts: i64) -> i64 with IO, Mut {
+    if syscall6(228, 1, ts, 0, 0, 0, 0) != 0 { return 0 - 1 }
+    read_i64(ts, 0) * 1000000000 + read_i64(ts, 1)
+}
+fn submit_windows(t: &CudaTimedLaunch, q: &CudaQueue, kernel: i64, grid: i64,
+    params: *mut u8) -> bool with Mut, Panic {
+    var i: i64 = 0
+    while i < 16 {
+        if !ce_enqueue(t, q, kernel, grid, 32, params) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn resident_trial(t: &CudaTimedLaunch, q: &CudaQueue, api: &CudaGraphApi,
+    kernel: i64, grid: i64, params: *mut u8, graph: i64, ts: i64, rep: i64) -> bool with IO, Mut, Panic, Div {
+    let start = d_clock(ts)
+    if !ce_queue_start(t, q) { return false }
+    let before = d_clock(ts)
+    if graph == 0 {
+        if !submit_windows(t, q, kernel, grid, params) { return false }
+    } else {
+        if !ce_graph_launch(api, q, graph) { return false }
+    }
+    let submitted = d_clock(ts) - before
+    let device = (ce_queue_stop_ms(t, q) * 1000000.0) as i64
+    let wall = d_clock(ts) - start
+    if start < 0 || device <= 0 || wall <= 0 || submitted <= 0 { return false }
+    if graph == 0 { print("ASYNC ") } else { print("REPLAY ") }
+    print_int(rep); print(" "); print_int(device); print(" "); print_int(wall); print(" "); print_int(submitted); println("")
+    true
+}
+
+extern "C" {
+    fn dlsym(handle: *mut u8, symbol: *mut u8) -> *mut u8
+}
+
+fn args_dyn(s: i64, a: i64, x: i64, n: i64, lanes: i64, cfg: i64) -> *mut u8 with Alloc, Mut {
+    let p = heap_alloc(48)
+    write_i64(p as *mut i64,0,ce_arg(s) as i64)
+    write_i64(p as *mut i64,1,ce_arg(a) as i64)
+    write_i64(p as *mut i64,2,ce_arg(x) as i64)
+    write_i64(p as *mut i64,3,ce_arg(n) as i64)
+    write_i64(p as *mut i64,4,ce_arg(lanes) as i64)
+    write_i64(p as *mut i64,5,ce_arg(cfg) as i64)
+    p
+}
+
+fn receive_dyn(ptr: i64, size: i64) -> bool with IO, Mut {
+    var done: i64 = 0
+    while done < size {
+        let bytes = syscall6(0,0,ptr + done,size - done,0,0,0)
+        if bytes <= 0 { return false }
+        done = done + bytes
+    }
+    true
+}
+
+// The last row is also the live state oracle. Check every repeated lane.
+fn compare_dyn(host: i64, oracle: i64, lanes: i64, windows: i64, live: bool) -> bool with IO, Mut, Div {
+    var i: i64 = 0
+    let width = if live { 17 } else { 32 }
+    while i < lanes * windows {
+        let w = if live { 15 } else { i / lanes }
+        let lane = i % lanes
+        let off = (w * 256 + lane % 256) * 32
+        var j: i64 = 0
+        while j < width {
+            if read_i64(host,i * width + j) != read_i64(oracle,off+j) {
+                print("DIFF "); print_int(w); print(" "); print_int(lane); print(" "); print_int(j)
+                print(" "); print_int(read_i64(host,i * width+j)); print(" "); print_int(read_i64(oracle,off+j)); println("")
+                return false
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let h = heap_alloc(32) as i64
+    if !receive_dyn(h,32) { return 1 }
+    let cfg = read_i64(h,0)
+    let n = read_i64(h,1)
+    let timing = read_i64(h,2) != 0
+    let rev = read_i64(h,3)
+    let lanes = if n == 4000 { 250 } else if timing { 4000 } else { 256 }
+    let grid = (lanes + 31) / 32
+    let size = 16 * (n + 2) * 512
+    let sb = lanes * 136
+    let ab = lanes * 16 * 256
+    let ts = heap_alloc(16) as i64
+    let begin = d_clock(ts)
+    let g = ce_open()
+    if !g.ok { return 2 }
+    let t = ce_prepare_timed(&g)
+    var q = ce_queue(&g)
+    let api = ce_graph_api(&g)
+    if !t.ok || !q.ok || !api.ok { return 3 }
+    let m = ce_module(&g,pb_cstr(read_file("dyn.ptx")))
+    if m == 0 { println("MODULE_FAIL"); return 4 }
+    let kernel = ce_function(&g,m,"dyn")
+    if kernel == 0 { return 5 }
+    let raw = dlsym(g.cuda,pb_cstr("cuFuncGetAttribute"))
+    if raw as i64 == 0 { return 6 }
+    let query = raw as fn(i64,i32,i64) -> i32
+    write_i64(h as *mut i64,0,0)
+    write_i64(h as *mut i64,1,0)
+    if query(h,4,kernel) != 0 || query(h+8,3,kernel) != 0 { return 6 }
+    print("REG_LOCAL "); print_int(read_i64(h,0)); print(" "); print_int(read_i64(h,1)); println("")
+    let x = ce_alloc(&g,size)
+    let a = ce_alloc(&g,ab)
+    let s = ce_alloc(&g,sb)
+    let r = ce_alloc(&g,sb)
+    let copy = ce_alloc(&g,sb)
+    let input = heap_alloc(size) as i64
+    let host = heap_alloc(ab) as i64
+    let oracle = heap_alloc(1048576) as i64
+    if x == 0 || a == 0 || s == 0 || r == 0 || copy == 0 { return 7 }
+    let plain = args_dyn(s,a,x,n,lanes,cfg)
+    let replay = args_dyn(r,a,x,n,lanes,cfg)
+    let fork = args_dyn(copy,a,x,n,lanes,cfg-1)
+    if !ce_queue_fill(&q,s,0,sb) || !ce_queue_fill(&q,r,0,sb) || !ce_queue_wait(&q) { return 7 }
+    print("SETUP_NS "); print_int(d_clock(ts)-begin); println("")
+    let start = d_clock(ts)
+    if !ce_graph_begin(&api,&q) { return 8 }
+    let ok = submit_windows(&t,&q,kernel,grid,replay)
+    let graph = ce_graph_finish(&api,&q,ok)
+    if graph == 0 { return 8 }
+    print("GRAPH_NS "); print_int(d_clock(ts)-start); println("")
+    var rep: i64 = 0
+    var upload: i64 = 0
+    var download: i64 = 0
+    while rep < 23 {
+        if !receive_dyn(input,size) { return 9 }
+        let before = d_clock(ts)
+        if ce_h2d(&g,x,input as *mut u8,size) != 0 { return 10 }
+        upload = upload + d_clock(ts)-before
+        if (cfg & 7) == 4 && (rep == 9 || rep == 14) {
+            if !receive_dyn(oracle,65536) { return 11 }
+            if ce_timed_d2h(&t,host as *mut u8,s,sb) != 0 || ce_h2d(&g,copy,host as *mut u8,sb) != 0 { return 12 }
+            if !ce_enqueue(&t,&q,kernel,grid,32,fork) || !ce_queue_wait(&q) { return 13 }
+            if ce_timed_d2h(&t,host as *mut u8,a,lanes*256) != 0 || !compare_dyn(host,oracle,lanes,1,false) { return 14 }
+            print("FORK_PASS "); print_int(rep); println("")
+        }
+        if !receive_dyn(oracle,1048576) { return 15 }
+        var i: i64 = 0
+        let runs = if timing { 2 } else { 1 }
+        while i < runs {
+            let usegraph = timing && ((rep+i+rev)&1) == 1
+            let handle = if usegraph { graph } else { 0 }
+            if !resident_trial(&t,&q,&api,kernel,grid,plain,handle,ts,rep) { return 16 }
+            let stamp = d_clock(ts)
+            if ce_timed_d2h(&t,host as *mut u8,a,ab) != 0 { return 17 }
+            download = download + d_clock(ts)-stamp
+            if !compare_dyn(host,oracle,lanes,16,false) { print("GROUP "); print_int(rep); println(""); return 18 }
+            i = i + 1
+        }
+        rep = rep + 1
+    }
+    if ce_timed_d2h(&t,host as *mut u8,s,sb) != 0 || !compare_dyn(host,oracle,lanes,1,true) { return 19 }
+    if timing {
+        if ce_timed_d2h(&t,host as *mut u8,r,sb) != 0 || !compare_dyn(host,oracle,lanes,1,true) { return 20 }
+    }
+    print("H2D_D2H_NS "); print_int(upload); print(" "); print_int(download); println("")
+    ce_graph_release(&api,graph)
+    if !ce_queue_close(&!q) { return 21 }
+    println("DYNAMIC_PASS")
+    0
+}
