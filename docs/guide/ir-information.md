@@ -91,3 +91,5 @@ expressions. The gate evaluates 238 generated proof obligations and rejects
 an intentionally false doubling witness. The trace parser and backward
 normalization remain tested software outside the proof boundary.
 No energy estimate, physical erasure or thermodynamic bound follows.
+
+See [HR11.2](information-contracts.md) for compiler-checked bitwise function contracts.
