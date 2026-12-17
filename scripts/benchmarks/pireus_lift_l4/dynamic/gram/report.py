@@ -215,3 +215,18 @@ for ref,candidate in [(67,68),(67,71),(67,72),(68,71),(68,72),(71,72)]:
     gains = 100*(1-np.sqrt((v.sum()-v)/(u.sum()-u)))
     sensitivity.append([name(ref),name(candidate),sum(u!=v),min(gains),max(gains)])
 save('influence','ref candidate changed min_leave_one_out_pct max_leave_one_out_pct',sensitivity)
+
+# Optional secondary CPU replay recomputes individual residuals and Gram
+# matrices. Match its tags and errors with the GPU-verified rows.
+if Path('crossings.csv').exists():
+    seen = set()
+    with open('crossings.csv') as f:
+        for r in csv.DictReader(f):
+            w,i = int(r['window']),int(r['seed'])
+            assert (w,i) not in seen and w in (224,288)
+            seen.add((w,i))
+            row = by_seed[71,4][i]
+            outcome,choice = (27,49) if w==224 else (33,50)
+            assert row[outcome]==int(r['sse250']) and row[choice]==int(r['tag'])
+    assert len(seen)==2024
+    print('CROSSINGS_PASS',len(seen))

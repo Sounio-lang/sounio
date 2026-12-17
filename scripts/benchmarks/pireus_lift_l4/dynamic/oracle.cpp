@@ -492,4 +492,5 @@ int main(int argc,char **argv){
         fputc(10,out);
     }
     assert(!fclose(out));
+    return 0;
 }
