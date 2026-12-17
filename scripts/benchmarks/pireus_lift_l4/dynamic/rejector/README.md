@@ -37,3 +37,38 @@ with this directory's run.sh, controls.sh and ../submit.sh. Run bash
 submit.sh controls then bash submit.sh for each of 1, 2 and 3. Audit word
 25 codes proposed H0, H1, H-empty as 0, 1, 2. The score suffix adds C fork
 SSE and B/C choices. Run python3 report.py from the results directory.
+## Commands
+
+From the repository root with a Madaros binary rebuilt from this revision
+using the Linux seed on CPU Slurm (same procedure as the [prior run](../README.md)).
+
+```bash
+set -euo pipefail
+export SOUNIO_STDLIB_PATH=$PWD/stdlib
+ulimit -s unlimited
+d=$(mktemp -d)
+b=scripts/benchmarks/pireus_lift_l4/dynamic
+"$MADAROS" --emit-pireus-rejector >"$d/dyn.ptx"
+"$MADAROS" --native-v2-compile benchmarks/gpu/pireus_d_dynamic_l4.sio "$d/host"
+chmod +x "$d/host"
+g++ -std=c++17 -O3 -fopenmp -static "$b/oracle.cpp" -o "$d/oracle"
+cp "$b"/{submit.sh,fixtures.py} "$b"/rejector/{controls.sh,run.sh,manifest.txt,report.py} "$d"
+cd "$d"
+./oracle probe-tests
+OMP_NUM_THREADS=16 python3 fixtures.py --panel 3 >fixtures.txt
+for job in controls 1 2 3; do ./submit.sh "$job"; done
+python3 report.py
+```
+
+The frozen manifest contains the hashes actually measured. If rebuilding
+with a different compiler changes binary hashes, retain the original
+manifest and log the new executable hashes separately in the scratch
+manifest. Do not replace unexpected input or score hashes. The report
+accepts the archived first CSV plus all three logs, verifying later score
+hashes in their respective run orders. During the live run all three
+CSVs are also compared directly by seed group. To check F8 separately,
+run the original oracle from d24505ca6 on panel 3 for all four tables
+with configs 515 and 516, concatenate the eight score files into
+baseline.csv and run check_fixed.py alongside 1.csv. This checks the
+matching numerical outcomes, excluding hashes and action logs affected
+by the changed fresh decision tag.
