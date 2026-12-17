@@ -79,7 +79,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
     int mode=cfg&7;
     int probe=cfg>>6;
     bool guarded=probe>=64, absolute=probe>=65;
-    bool decided=false;
+    bool decided=false, vetoed=false;
     bool dyn=mode>=2, locked=cfg&16, fresh=false;
     I gate=w?max(32LL,6*ema/256):1024,cap=w?max(16LL,ema/64):1024;
     I sum=0,up=0,down=0,initial=fast;
@@ -114,6 +114,17 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
         }
         if(!probe && t==63)a[18]=e;
         if(t==249)a[19]=e;
+        // Challenge a retrieved slot on samples 9..16 only. Use the
+        // frozen slot even for the paired V3 refit, independent of fast.
+        if(probe==67 && t==15 && audit.recalls){
+            I held=stat.loss(m[choice])-(choice?p1:p0);
+            if(held>8*1024*(choice?s1:s0)){
+                vetoed=fresh=true;
+                choice=1;
+                pred=stat.fit();
+                fast=vel=0;
+            }
+        }
         if(decided)continue;
         int age=t+1;
         int used=age-2*guarded;
@@ -199,7 +210,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
             active^=1;count=0;a[26]=1;
         }
     }
-    if(probe>=63 && fresh)choice=2; // Audit only, after state update.
+    if(probe>=63 && fresh)choice=vetoed?3:2; // Audit only, after state update.
     if(reject)assert(prev==s);
     w++;
     copy(s.begin(),s.end(),a.begin());
@@ -307,7 +318,7 @@ int main(int argc,char **argv){
     if(argc==2 && !strcmp(argv[1],"probe-tests")){
         // Perturb the entire suffix after the stopping time, including t+1.
         vector<Y> y(252*256);
-        for(int policy:{1,2,4,8,16,32,63,64,65,66})for(int v:{3,4})for(int id=0;id<100;id++){
+        for(int policy:{1,2,4,8,16,32,63,64,65,66,67})for(int v:{3,4})for(int id=0;id<100;id++){
             S init={32,-16,1,1,14,-16,1,1,0,0,10,15,0,0,1024,1,0};
             if(id==0)init[6]=0;
             if(id==1)init[4]=32;
@@ -315,11 +326,25 @@ int main(int argc,char **argv){
             Audit a; S s=init;
             auto r=run(s,y.data(),250,64*policy+v,nullptr,a);
             if(id<2 && policy==1)assert(r[18]==32);
-            for(int t=r[18];t<250;t++)y[(t+2)*256]=1500;
+            for(int t=policy==67?16:r[18];t<250;t++)y[(t+2)*256]=1500;
             auto q=run(init,y.data(),250,64*policy+v,nullptr,a);
             for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
         }
-        fprintf(stderr,"PREFIX_PASS 2000\n");return 0;
+        // Constant prefix selects slot 1. With variance 1, a constant
+        // increment of 2 is exactly on the MSE boundary, 3 contradicts it.
+        for(int v:{3,4})for(int value:{2,3}){
+            S init={-16,0,1,1,16,0,1,1,0,0,0,0,0,0,1024,1,0};
+            for(int t=0;t<250;t++)y[(t+2)*256]=t<8?100:value;
+            S copy=init;
+            for(int t=8;t<250;t++)y[(t+2)*256]=100+(t<16?t-7:8)*value;
+            Audit a;
+            auto r=run(init,y.data(),250,64*67+v,nullptr,a);
+            assert(a.recalls && r[25]==(value==2?1:3));
+            for(int t=16;t<250;t++)y[(t+2)*256]=-1000;
+            auto q=run(copy,y.data(),250,64*67+v,nullptr,a);
+            for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
+        }
+        fprintf(stderr,"PREFIX_PASS 2200\n");return 0;
     }
     int n=atoi(argv[1]),cfg=atoi(argv[5]),timed=atoi(argv[6]),rev=atoi(argv[7]);
     Panel p{atoi(argv[2]),n,atoi(argv[3]),atoi(argv[4]),n==250?256:250};
