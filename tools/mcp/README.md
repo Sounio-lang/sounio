@@ -33,7 +33,8 @@ The stdio server is dual-era:
   self-contained requests carrying the required
   `_meta["io.modelcontextprotocol/protocolVersion"]` and
   `_meta["io.modelcontextprotocol/clientCapabilities"]` fields
-  (`clientInfo` is optional but must be an object when supplied). There is no
+  (`clientInfo` is optional but must be an object with string `name` and
+  `version` when supplied). There is no
   initialization handshake.
 - **Legacy MCP (`2025-11-25`)**: clients may continue to call `initialize` and
   use the handshake-based flow. `_meta` without modern protocol keys — for
