@@ -28,12 +28,38 @@ for noise in 0 1; do
             timed=1
             if ((rev)); then list="5 4 3 2 1 0"; fi
         elif ((rev)); then break; fi
-        for mode in $list; do
-            echo CASE "$panel $scene $n $noise $mode $timed $rev"
-            ./oracle "$n" "$scene" "$noise" "$panel" "$mode" "$timed" "$rev" <table | ./host
-            sha256sum score
-            if ((rev==0)); then gzip -c score >>traces.gz; fi
-        done
+        # Diagnostics only. Two untimed arms may share the uploaded fixture
+        # file, but never a host process, VRAM state or score file.
+        if [[ $1 == stress || $1 == twins || $1 == checks || $1 == extra ]]; then
+            pids=()
+            for mode in $list; do
+                mkdir -p "validate-$mode"
+                (
+                    cd "validate-$mode"
+                    ln -sf ../dyn.ptx dyn.ptx
+                    echo CASE "$panel $scene $n $noise $mode $timed $rev"
+                    OMP_NUM_THREADS=10 ../oracle "$n" "$scene" "$noise" "$panel" "$mode" 0 0 <../table | ../host
+                    sha256sum score
+                ) >"validate-$mode/log" &
+                pids+=("$!")
+                if (( ${#pids[@]} == 2 )); then
+                    for pid in "${pids[@]}"; do wait "$pid"; done
+                    pids=()
+                fi
+            done
+            for pid in "${pids[@]}"; do wait "$pid"; done
+            for mode in $list; do
+                cat "validate-$mode/log"
+                gzip -c "validate-$mode/score" >>traces.gz
+            done
+        else
+            for mode in $list; do
+                echo CASE "$panel $scene $n $noise $mode $timed $rev"
+                ./oracle "$n" "$scene" "$noise" "$panel" "$mode" "$timed" "$rev" <table | ./host
+                sha256sum score
+                if ((rev==0)); then gzip -c score >>traces.gz; fi
+            done
+        fi
     done
 done
 done
