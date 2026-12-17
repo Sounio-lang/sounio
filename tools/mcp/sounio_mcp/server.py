@@ -198,7 +198,7 @@ def _dispatch_jsonrpc_line(line: str) -> dict[str, Any] | None:
     except UnsupportedProtocolVersionError as exc:
         return exc.response(request_id)
     except Exception as exc:  # pragma: no cover - adversarial path.
-        return _error_response(None, -32603, str(exc))
+        return _error_response(request_id, -32603, str(exc))
     if request_id is None:
         return None
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
