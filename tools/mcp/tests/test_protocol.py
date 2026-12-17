@@ -527,6 +527,56 @@ def test_modern_client_info_null_is_rejected() -> None:
     assert response["error"]["code"] == -32602
 
 
+def test_modern_client_info_requires_string_name_and_version() -> None:
+    # The 2026-07-28 Implementation schema requires string name and version
+    # whenever clientInfo is supplied; omission of the whole object stays
+    # optional (covered by test_modern_request_without_client_info_is_accepted).
+    invalid_identities: list[object] = [
+        {},  # both fields missing
+        {"name": "protocol-test"},  # version missing
+        {"version": "1.0"},  # name missing
+        {"name": 42, "version": "1.0"},  # wrong type
+        {"name": "protocol-test", "version": None},  # null is not omitted
+    ]
+    for index, identity in enumerate(invalid_identities):
+        meta = _modern_meta_without_client_info()
+        meta["io.modelcontextprotocol/clientInfo"] = identity
+        response = server_module._dispatch_jsonrpc_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 100 + index,
+                    "method": "server/discover",
+                    "params": {"_meta": meta},
+                }
+            )
+        )
+        assert response is not None
+        assert response["error"]["code"] == -32602
+
+
+def test_modern_client_info_valid_object_is_accepted() -> None:
+    meta = _modern_meta_without_client_info()
+    # Optional Implementation fields (title, description, ...) stay allowed.
+    meta["io.modelcontextprotocol/clientInfo"] = {
+        "name": "protocol-test",
+        "version": "1.0",
+        "title": "Protocol Test Client",
+    }
+    response = server_module._dispatch_jsonrpc_line(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 110,
+                "method": "server/discover",
+                "params": {"_meta": meta},
+            }
+        )
+    )
+    assert response is not None
+    assert response["result"]["resultType"] == "complete"
+
+
 def test_modern_list_results_include_cache_metadata() -> None:
     for request_id, method in [
         (29, "tools/list"),
