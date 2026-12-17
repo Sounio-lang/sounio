@@ -37,3 +37,49 @@ the error budget was crossed. Both minima use hindsight. D can beat
 a forced-only comparator because it uses a different predictor.
 Threshold sweeps always require the original crossing and energy floor
 and retain the age-16 fallback. Report pooled RMSE separately.
+
+## Commands
+
+Use Madaros rebuilt from the same revision on CPU Slurm as in
+../gram/README.md. From the repository root:
+
+```bash
+set -eu
+ulimit -s unlimited
+export SOUNIO_STDLIB_PATH=$PWD/stdlib
+d=$(mktemp -d)
+b=scripts/benchmarks/pireus_lift_l4/dynamic
+for k in progressive late bridge gram dense counterfactual; do
+    "$MADAROS" "--emit-pireus-$k" >"$d/$k.ptx"
+done
+"$MADAROS" --emit-pireus-veto >"$d/dyn.ptx"
+"$MADAROS" --native-v2-compile benchmarks/gpu/pireus_d_dynamic_l4.sio "$d/host"
+chmod +x "$d/host"
+g++ -std=c++17 -O3 -fopenmp -static "$b/oracle.cpp" -o "$d/oracle"
+cp "$b"/counterfactual/{run.sh,submit.sh,manifest.txt,report.py} "$d"
+cd "$d"
+bash submit.sh smoke 0
+bash submit.sh dev 8 9 10 11
+OPENBLAS_NUM_THREADS=1 python3 report.py --dev
+bash submit.sh test 12 13 14 15
+OPENBLAS_NUM_THREADS=1 python3 report.py
+```
+
+The archived binary hashes live in manifest.txt. Document different
+local toolchain hashes separately before a new run. Python with NumPy
+and SciPy performs offline analysis. Native Sounio executes the PTX.
+The file protocol reserves order flag 2 with configuration 4292 for
+the extra 12 forks per event. Diagnostic configurations 73 through
+79 are never used to continue live state.
+
+Raw CSV layout in order (all integers, no header):
+
+* panel, seed, window length, noise level, amplitude, window index,
+  alternate variance.
+* Six (decision, SSE250) pairs in policy order A, B, C, D, Gram, Dense.
+* Seven (decision, SSE250, SSE through t, SSE through 16, trace,
+  determinant) tuples in increasing refit age. Only retrieved switches
+  have all seven forced tags 10 through 16.
+* A's two prefix slot losses. Tag 3 for A indicates a late rejection.
+  Gram uses 116 for a forced age-16 fallback. All other tags below 3
+  are initial slot choices or immediate abstention.
