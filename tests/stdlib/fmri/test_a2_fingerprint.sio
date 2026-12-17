@@ -1,0 +1,308 @@
+//@ run-pass
+//@ requires: madaros
+// L11/A2: fingerprinting kernels on a synthetic experiment with the ds003720 design:
+// 5 subjects, 2 halves of 3 runs, 4 repetitions of 150 s, 595 s recorded.
+// Prints every kernel output as raw binary64 bits ("V <name> <index> <bits>") for
+// tests/stdlib/fmri/twins/a2_fingerprint_twin.cpp, and checks invariants and refusals.
+
+use math::pure::{abs, sqrt}
+use collections::numeric_buffer::{NumericBuffer, numeric_buffer_new, numeric_buffer_len, numeric_buffer_at, numeric_buffer_set, numeric_buffer_close}
+use collections::integer_buffer::{IntegerBuffer, integer_buffer_new, integer_buffer_set, integer_buffer_close}
+use fmri::fingerprint::{
+    FcInfo, IdiffResult, PermResult, CeilingInfo, BootResult, fp_draw, fc_edge_count, usable_phases,
+    repetition_residual, repetition_mean, stack_put, fc_stack_row, fc_standard_error, network_edges,
+    similarity_matrix, identifiability, identifiability_permutation, crossfit_residual,
+    encoding_r, noise_ceiling, encoding_clip_permutation, idiff_clip_bootstrap
+}
+
+fn n_subj() -> i64 { 5 }
+fn n_units() -> i64 { 10 }
+fn n_in() -> i64 { 595 }
+
+fn uniform(seed: i64, k: i64) -> f64 with Div {
+    (((fp_draw(seed, k) >> 11) & 9007199254740991) as f64) / 9007199254740992.0
+}
+
+// Sum of twelve uniforms minus six: mean 0, variance 1, identical in both lanes.
+fn noise(seed: i64, k: i64) -> f64 with Mut, Div {
+    var s: f64 = 0.0 - 6.0
+    var i: i64 = 0
+    while i < 12 {
+        s = s + uniform(seed, k * 12 + i)
+        i = i + 1
+    }
+    s
+}
+
+// One run: shared evoked + subject evoked + subject-specific network noise, AR(1) 0.5.
+fn make_run(subj: i64, run: i64, out: &!NumericBuffer) with Mut, Panic, Div {
+    var latent: [f64; 8] = [0.0; 8]
+    var own: [f64; 16] = [0.0; 16]
+    var t: i64 = 0
+    while t < n_in() {
+        var f: i64 = 0
+        while f < 3 {
+            latent[f as usize] = 0.5 * latent[f as usize] + noise(1000 + subj * 10 + run, t * 13 + f)
+            f = f + 1
+        }
+        var u: i64 = 0
+        while u < n_units() {
+            own[u as usize] = 0.5 * own[u as usize] + noise(1000 + subj * 10 + run, t * 13 + 3 + u)
+            let phase = t % 150
+            var y = noise(7 + run, phase * 10 + u) + 0.5 * noise(500 + subj * 10 + run, phase * 10 + u) + 0.8 * own[u as usize]
+            f = 0
+            while f < 3 {
+                y = y + noise(90 + subj, u * 3 + f) * latent[f as usize]
+                f = f + 1
+            }
+            let _w = numeric_buffer_set(out, u * n_in() + t, y)
+            u = u + 1
+        }
+        t = t + 1
+    }
+}
+
+fn show(name: string, i: i64, v: f64) with IO {
+    let bits: i64 = f64_to_bits(v)
+    print("V "); print(name); print(" "); print(i); print(" "); println(bits)
+}
+
+fn show_all(name: string, b: &NumericBuffer) with IO, Mut, Panic {
+    var i: i64 = 0
+    while i < numeric_buffer_len(b) {
+        show(name, i, numeric_buffer_at(b, i))
+        i = i + 1
+    }
+}
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("A2_FAIL check="); println(id)
+    1
+}
+
+fn zeros(n: i64) -> NumericBuffer with Alloc, Mut, Panic, Div {
+    var b = numeric_buffer_new(n, n * 8)
+    var i: i64 = 0
+    while i < n {
+        let _w = numeric_buffer_set(&!b, i, 0.0)
+        i = i + 1
+    }
+    b
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+    let S = n_subj()
+    let P = n_units()
+    let m: i64 = 145
+    let nh = 3 * 4 * m
+    let ne = fc_edge_count(P)
+    let big: i64 = 67108864
+    bad = bad + expect(usable_phases(595, 4, 150) == m && usable_phases(600, 4, 150) == 150, 1)
+    bad = bad + expect(usable_phases(450, 4, 150) == 0 && usable_phases(601, 4, 150) == 0, 2)
+
+    var run = zeros(P * n_in())
+    var res = numeric_buffer_new(0, big)
+    var avg = numeric_buffer_new(0, big)
+    var half_a = zeros(S * P * nh)
+    var half_b = zeros(S * P * nh)
+    var mean_a = zeros(2 * P * 3 * m)
+    var mean_b = zeros(2 * P * 3 * m)
+    var clips_a = zeros(2 * P * 405)
+    var ceil = numeric_buffer_new(0, big)
+    var s: i64 = 0
+    while s < S {
+        var r: i64 = 0
+        while r < 6 {
+            make_run(s, r, &!run)
+            bad = bad + expect(repetition_residual(&run, P, n_in(), 4, 150, &!res) == m, 10)
+            if s == 0 && r == 0 {
+                // the residuals of one phase sum to zero over repetitions
+                var worst: f64 = 0.0
+                var t: i64 = 0
+                while t < m {
+                    let z = numeric_buffer_at(&res, t) + numeric_buffer_at(&res, m + t) + numeric_buffer_at(&res, 2 * m + t) + numeric_buffer_at(&res, 3 * m + t)
+                    if abs(z) > worst { worst = abs(z) }
+                    t = t + 1
+                }
+                bad = bad + expect(worst < 1.0e-13, 11)
+                let ci = noise_ceiling(&run, P, n_in(), 4, 150, &!ceil)
+                bad = bad + expect(ci.status == 0, 12)
+                show("ceiling_refused", 0, ci.n_refused as f64)
+                show_all("ceiling", &ceil)
+            }
+            if r < 3 { bad = bad + expect(stack_put(&!half_a, s, P, nh, r * 4 * m, &res, 4 * m) == 0, 13) }
+            else { bad = bad + expect(stack_put(&!half_b, s, P, nh, (r - 3) * 4 * m, &res, 4 * m) == 0, 14) }
+            if s < 2 {
+                bad = bad + expect(repetition_mean(&run, P, n_in(), 4, 150, &!avg) == m, 15)
+                if r < 3 {
+                    bad = bad + expect(stack_put(&!mean_a, s, P, 3 * m, r * m, &avg, m) == 0, 16)
+                    // nine complete clips per run for the permutation
+                    var u: i64 = 0
+                    while u < P {
+                        var t: i64 = 0
+                        while t < 135 {
+                            let _w = numeric_buffer_set(&!clips_a, (s * P + u) * 405 + r * 135 + t, numeric_buffer_at(&avg, u * m + t))
+                            t = t + 1
+                        }
+                        u = u + 1
+                    }
+                } else { bad = bad + expect(stack_put(&!mean_b, s, P, 3 * m, (r - 3) * m, &avg, m) == 0, 17) }
+            }
+            r = r + 1
+        }
+        s = s + 1
+    }
+
+    // connectivity and its standard error
+    var fa = zeros(S * ne)
+    var fb = zeros(S * ne)
+    s = 0
+    while s < S {
+        let ia = fc_stack_row(&half_a, s, P, nh, &!fa)
+        let ib = fc_stack_row(&half_b, s, P, nh, &!fb)
+        bad = bad + expect(ia.status == 0 && ib.status == 0 && ia.n_clipped == 0, 20)
+        s = s + 1
+    }
+    show_all("fc_a", &fa)
+    show_all("fc_b", &fb)
+    var one = zeros(P * nh)
+    var k: i64 = 0
+    while k < P * nh {
+        let _w = numeric_buffer_set(&!one, k, numeric_buffer_at(&half_a, k))
+        k = k + 1
+    }
+    var se = numeric_buffer_new(0, big)
+    bad = bad + expect(fc_standard_error(&one, P, nh, m, 30, 4, &!se) == 0, 21)
+    show_all("fc_se", &se)
+    // too few samples for a Fisher-z error, and a lag that would leave the segment
+    bad = bad + expect(fc_standard_error(&one, P, nh, m, m, 4, &!se) == 1, 22)
+
+    // identifiability
+    var sim = numeric_buffer_new(0, big)
+    bad = bad + expect(similarity_matrix(&fa, &fb, S, ne, &!sim) == 0, 30)
+    let id = identifiability(&sim, S)
+    show_all("sim", &sim)
+    show("idiff", 0, id.i_diff)
+    show("idiff", 1, id.i_self)
+    show("idiff", 2, id.i_others)
+    let pr = identifiability_permutation(&sim, S)
+    bad = bad + expect(pr.status == 0 && pr.n_perm == 120 && pr.n_ge == 1, 31)   // the floor of the design
+    show("perm", 0, pr.n_ge as f64)
+    show("perm", 1, pr.p)
+    var labels = integer_buffer_new(P, 1024)
+    k = 0
+    while k < P {
+        let _w = integer_buffer_set(&!labels, k, k / 5)
+        k = k + 1
+    }
+    var na = numeric_buffer_new(0, big)
+    var nb = numeric_buffer_new(0, big)
+    bad = bad + expect(network_edges(&fa, S, &labels, 1, &!na) == 10 && network_edges(&fb, S, &labels, 1, &!nb) == 10, 32)
+    bad = bad + expect(network_edges(&fa, S, &labels, 5, &!na) == 0 - 1, 33)   // no such network
+    bad = bad + expect(network_edges(&fa, S, &labels, 1, &!na) == 10, 34)
+    var nsim = numeric_buffer_new(0, big)
+    bad = bad + expect(similarity_matrix(&na, &nb, S, 10, &!nsim) == 0, 35)
+    let nid = identifiability(&nsim, S)
+    show("net_idiff", 0, nid.i_diff)
+
+    // cross-fitted residual: subject 0 on subject 1
+    var ya = zeros(P * 3 * m)
+    var xa = zeros(P * 3 * m)
+    var yb = zeros(P * 3 * m)
+    var xb = zeros(P * 3 * m)
+    k = 0
+    while k < P * 3 * m {
+        let _a = numeric_buffer_set(&!ya, k, numeric_buffer_at(&mean_a, k))
+        let _b = numeric_buffer_set(&!xa, k, numeric_buffer_at(&mean_a, P * 3 * m + k))
+        let _c = numeric_buffer_set(&!yb, k, numeric_buffer_at(&mean_b, k))
+        let _d = numeric_buffer_set(&!xb, k, numeric_buffer_at(&mean_b, P * 3 * m + k))
+        k = k + 1
+    }
+    var ra = numeric_buffer_new(0, big)
+    var rb = numeric_buffer_new(0, big)
+    var ba = numeric_buffer_new(0, big)
+    var bb = numeric_buffer_new(0, big)
+    bad = bad + expect(crossfit_residual(&ya, &xa, 3 * m, &yb, &xb, 3 * m, P, &!ra, &!rb, &!ba, &!bb) == 0, 40)
+    show_all("beta_a", &ba)
+    show_all("beta_b", &bb)
+    show_all("resid_a", &ra)
+
+    // encoding
+    var er = numeric_buffer_new(0, big)
+    bad = bad + expect(encoding_r(&xa, &ya, P, 3 * m, &!er) == 0, 50)
+    show_all("enc_r", &er)
+    var cp = zeros(P * 405)
+    var cy = zeros(P * 405)
+    k = 0
+    while k < P * 405 {
+        let _a = numeric_buffer_set(&!cy, k, numeric_buffer_at(&clips_a, k))
+        let _b = numeric_buffer_set(&!cp, k, numeric_buffer_at(&clips_a, P * 405 + k))
+        k = k + 1
+    }
+    let ep = encoding_clip_permutation(&cp, &cy, P, 27, 15, 999, 42)
+    bad = bad + expect(ep.status == 0 && ep.n_perm == 1000, 51)
+    show("enc_perm", 0, ep.observed)
+    show("enc_perm", 1, ep.n_ge as f64)
+    // the response is a perfect match of itself: no shuffle reaches it
+    let self_p = encoding_clip_permutation(&cy, &cy, P, 27, 15, 99, 7)
+    bad = bad + expect(abs(self_p.observed - 1.0) < 1.0e-12 && self_p.n_ge == 1, 52)
+
+    // clip bootstrap: sample -> clip, 10 clips per run, the last one cut at 10 s
+    var clip = integer_buffer_new(nh, big)
+    k = 0
+    while k < nh {
+        let within = k % m
+        let _w = integer_buffer_set(&!clip, k, (k / (4 * m)) * 10 + within / 15)
+        k = k + 1
+    }
+    let bt = idiff_clip_bootstrap(&half_a, &clip, &half_b, &clip, S, P, 30, 200, 99)
+    bad = bad + expect(bt.status == 0 && abs(bt.estimate - id.i_diff) < 1.0e-12, 60)   // weights 1 reproduce the estimate
+    show("boot", 0, bt.estimate)
+    show("boot", 1, bt.mean)
+    show("boot", 2, bt.se)
+
+    // a unit without variance has no correlation
+    k = 0
+    while k < nh {
+        let _w = numeric_buffer_set(&!half_a, 3 * nh + k, 2.5)
+        k = k + 1
+    }
+    let dead = fc_stack_row(&half_a, 0, P, nh, &!fa)
+    bad = bad + expect(dead.status == 3, 70)
+
+    numeric_buffer_close(run)
+    numeric_buffer_close(res)
+    numeric_buffer_close(avg)
+    numeric_buffer_close(half_a)
+    numeric_buffer_close(half_b)
+    numeric_buffer_close(mean_a)
+    numeric_buffer_close(mean_b)
+    numeric_buffer_close(clips_a)
+    numeric_buffer_close(ceil)
+    numeric_buffer_close(fa)
+    numeric_buffer_close(fb)
+    numeric_buffer_close(one)
+    numeric_buffer_close(se)
+    numeric_buffer_close(sim)
+    integer_buffer_close(labels)
+    numeric_buffer_close(na)
+    numeric_buffer_close(nb)
+    numeric_buffer_close(nsim)
+    numeric_buffer_close(ya)
+    numeric_buffer_close(xa)
+    numeric_buffer_close(yb)
+    numeric_buffer_close(xb)
+    numeric_buffer_close(ra)
+    numeric_buffer_close(rb)
+    numeric_buffer_close(ba)
+    numeric_buffer_close(bb)
+    numeric_buffer_close(er)
+    numeric_buffer_close(cp)
+    numeric_buffer_close(cy)
+    integer_buffer_close(clip)
+    if bad != 0 { return 1 }
+    println("A2_FINGERPRINT_OK")
+    0
+}

@@ -1,0 +1,133 @@
+//@ run-pass
+//@ requires: madaros
+// L11/A1: surface readers on synthetic fixtures (tests/fixtures/fmri/surface, written by
+// `a1_surface_io_twin fixtures`). Values are known in closed form; every malformed
+// input must be refused with its own status.
+
+use math::pure::{abs}
+use collections::numeric_buffer::{NumericBuffer, numeric_buffer_new, numeric_buffer_at, numeric_buffer_len, numeric_buffer_close}
+use collections::integer_buffer::{IntegerBuffer, integer_buffer_new, integer_buffer_at, integer_buffer_close}
+use fmri::surface_io::{
+    GiftiFuncInfo, AnnotInfo, gifti_parse_func, f32_bits_to_f64,
+    surface_timing_from_sidecar, surface_timing_tr, surface_timing_start, surface_band_resolved, surface_nyquist,
+    surface_detrend_zscore, surface_align, annot_parse, annot_matches_surface
+}
+
+unit s;
+unit Hz = 1 / s;
+
+fn expect(ok: bool, id: i64) -> i64 with IO {
+    if ok { return 0 }
+    print("A1_FAIL check="); println(id)
+    1
+}
+
+fn gii_status(path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    var b = numeric_buffer_new(0, 1048576)
+    let g = gifti_parse_func(read_file(path), &!b)
+    numeric_buffer_close(b)
+    g.status
+}
+
+fn timing_status(path: string) -> i64 with IO, Mut, Panic, Div {
+    let t = surface_timing_from_sidecar(read_file(path))
+    t.status
+}
+
+fn annot_status(path: string) -> i64 with IO, Alloc, Mut, Panic, Div {
+    var l = integer_buffer_new(0, 1048576)
+    let size: i64 = file_size(path)
+    let a = annot_parse(read_file(path), size, &!l)
+    integer_buffer_close(l)
+    a.status
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Panic, Div {
+    var bad: i64 = 0
+
+    // binary32 widening, including a subnormal and a negative
+    bad = bad + expect(f32_bits_to_f64(1069547520) == 1.5, 1)
+    bad = bad + expect(f32_bits_to_f64(3221225472) == 0.0 - 2.0, 2)
+    bad = bad + expect(f32_bits_to_f64(1) > 1.4012984e-45 && f32_bits_to_f64(1) < 1.4012985e-45, 3)
+
+    var d = numeric_buffer_new(0, 1048576)
+    let g = gifti_parse_func(read_file("tests/fixtures/fmri/surface/ok.func.gii"), &!d)
+    bad = bad + expect(g.status == 0 && g.n_vertices == 6 && g.n_samples == 20, 10)
+    bad = bad + expect(g.timestep_count == 20 && g.timestep_raw == 0.0, 11)
+    bad = bad + expect(numeric_buffer_len(&d) == 120, 12)
+    bad = bad + expect(numeric_buffer_at(&d, 0) == 512.0 && numeric_buffer_at(&d, 20 + 7) == 121.0, 13)
+
+    let tm = surface_timing_from_sidecar(read_file("tests/fixtures/fmri/surface/ok.json"))
+    bad = bad + expect(tm.status == 0 && tm.tr_seconds == 1.5 && tm.start_seconds == 0.709, 20)   // not the nested 9.0
+    let tr = surface_timing_tr(&tm)
+    let lo: Hz = 0.01
+    let hi: Hz = 0.1
+    let high: Hz = 0.4
+    bad = bad + expect(surface_band_resolved(lo, hi, tr) && !surface_band_resolved(lo, high, tr), 21)
+    bad = bad + expect(abs((surface_nyquist(tr) as f64) - 1.0 / 3.0) < 1.0e-15, 22)
+
+    // vertex 0 is constant, vertex 1 is a pure ramp: no variance after the detrend
+    let c = surface_detrend_zscore(&!d, g.n_vertices, g.n_samples)
+    bad = bad + expect(c.status == 0 && c.n_constant == 2, 30)
+    var v: i64 = 2
+    while v < 6 {
+        var m: f64 = 0.0
+        var q: f64 = 0.0
+        var k: f64 = 0.0
+        var t: i64 = 0
+        while t < 20 {
+            let z = numeric_buffer_at(&d, v * 20 + t)
+            m = m + z
+            q = q + z * z
+            k = k + z * (t as f64)
+            t = t + 1
+        }
+        bad = bad + expect(abs(m) < 1.0e-11 && abs(q - 19.0) < 1.0e-10 && abs(k) < 1.0e-10, 31 + v)
+        v = v + 1
+    }
+
+    // last sample at 0.709 + 19 * 1.5 = 29.209 s, so u + 5 <= 29.209 gives u = 0..24
+    var o = numeric_buffer_new(0, 1048576)
+    let rate: Hz = 1.0
+    let offset: s = 5.0
+    let first: s = 0.0
+    let r = surface_align(&d, 6, 20, &!o, tr, surface_timing_start(&tm), rate, offset, first)
+    bad = bad + expect(r.status == 0 && r.n_out == 25, 40)
+    // u = 0 is read at 5 s, sample position (5 - 0.709) / 1.5 = 2.8606...
+    let w = (5.0 - 0.709) / 1.5 - 2.0
+    let want = (1.0 - w) * numeric_buffer_at(&d, 4 * 20 + 2) + w * numeric_buffer_at(&d, 4 * 20 + 3)
+    bad = bad + expect(abs(numeric_buffer_at(&o, 4 * 25) - want) < 1.0e-14, 41)
+    // a grid that would start before the first sample is refused
+    let zero: s = 0.0
+    let early = surface_align(&d, 6, 20, &!o, tr, surface_timing_start(&tm), rate, zero, first)
+    bad = bad + expect(early.status == 12, 42)
+    numeric_buffer_close(o)
+    numeric_buffer_close(d)
+
+    var l = integer_buffer_new(0, 1048576)
+    let size: i64 = file_size("tests/fixtures/fmri/surface/ok.annot")
+    let a = annot_parse(read_file("tests/fixtures/fmri/surface/ok.annot"), size, &!l)
+    bad = bad + expect(a.status == 0 && a.n_vertices == 6 && a.n_entries == 2 && a.n_unassigned == 1 && a.n_ambiguous == 0, 50)
+    bad = bad + expect(integer_buffer_at(&l, 0) == 2 && integer_buffer_at(&l, 1) == 7 && integer_buffer_at(&l, 4) == 0 - 1, 51)
+    bad = bad + expect(annot_matches_surface(&a, &g), 52)
+    let native = AnnotInfo { status: 0, n_vertices: 135713, n_entries: 36, n_unassigned: 0, n_ambiguous: 0 }
+    bad = bad + expect(!annot_matches_surface(&native, &g), 54)
+    let dsize: i64 = file_size("tests/fixtures/fmri/surface/dup_colour.annot")
+    let du = annot_parse(read_file("tests/fixtures/fmri/surface/dup_colour.annot"), dsize, &!l)
+    bad = bad + expect(du.status == 0 && du.n_ambiguous == 3 && integer_buffer_at(&l, 1) == 0 - 1, 53)
+    integer_buffer_close(l)
+
+    // refusals
+    bad = bad + expect(gii_status("tests/fixtures/fmri/surface/bad_count.func.gii") == 3, 60)
+    bad = bad + expect(gii_status("tests/fixtures/fmri/surface/bad_adler.func.gii") == 6, 61)
+    bad = bad + expect(gii_status("tests/fixtures/fmri/surface/bad_type.func.gii") == 4, 62)
+    bad = bad + expect(gii_status("tests/fixtures/fmri/surface/bad_nan.func.gii") == 9, 63)
+    bad = bad + expect(gii_status("tests/fixtures/fmri/surface/bad_truncated.func.gii") == 2, 64)
+    bad = bad + expect(timing_status("tests/fixtures/fmri/surface/bad_ms.json") == 10, 65)
+    bad = bad + expect(timing_status("tests/fixtures/fmri/surface/bad_nostart.json") == 10, 66)
+    bad = bad + expect(annot_status("tests/fixtures/fmri/surface/bad_dup_vertex.annot") == 13, 67)
+
+    if bad != 0 { return 1 }
+    println("A1_SURFACE_IO_OK")
+    0
+}
