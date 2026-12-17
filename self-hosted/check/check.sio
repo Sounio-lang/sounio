@@ -11829,6 +11829,13 @@ fn d22_check_builtin_call(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mu
     }
     let first_arg = expr_list_head(e.args)
     let t0 = checker_check_opt_expr_inplace(c, first_arg)
+    if kind == 4 {
+        let hw = epi40_eval_opt(c, first_arg, 0)
+        if (hw.flags & 8388608) != 0 {
+            checker_report_error_at_inplace(c, e.span, 425, 0, 0, 0)
+            return (true, ty_error())
+        }
+    }
     var bits: i64 = 0
     match first_arg {
         Some(fx) => {
@@ -22514,7 +22521,7 @@ fn adr049_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
 }
 
 // ============================================================
-// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`E421..E424`)
+// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`E421..E425`)
 // ============================================================
 
 var ADR053_SK_NAMES: [Name; 64]
@@ -25713,6 +25720,53 @@ fn epi41_check_sealed_arg_inplace(c: *mut Checker, span: Span, ai: Epi40Info) ->
     false
 }
 
+// E425 checks the shape and binding of the evidence. Only the runtime
+// verifier can compare the lane contents and the observed packet.
+fn adr053_borrowed_acc_name(arg: Option<Box<Expr> >) -> Name with Mut, Panic, Div {
+    match arg {
+        Some(x) => {
+            if (*x).kind == ExprKind::ExprUnary && (*x).un_op == UnaryOp::OpRef {
+                match (*x).left {
+                    Some(id) => {
+                        if (*id).kind == ExprKind::ExprIdent { return (*id).name }
+                    }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    empty_name()
+}
+
+fn adr053_condition_matches(vote: Option<Box<Expr> >, conditioned: Option<Box<Expr> >) -> bool with Mut, Panic, Div, Alloc {
+    match conditioned {
+        Some(call) => {
+            if (*call).kind != ExprKind::ExprCall { return false }
+            match (*call).left {
+                Some(fn_expr) => {
+                    if !name_eq_lit(rev_callee_leaf_name(&(*fn_expr)), "condition_on_hardware_syndrome") { return false }
+                }
+                None => { return false }
+            }
+            match expr_list_head(expr_list_tail((*call).args)) {
+                Some(bound_vote) => {
+                    match vote {
+                        Some(v) => {
+                            return (*v).kind == ExprKind::ExprIdent && (*bound_vote).kind == ExprKind::ExprIdent
+                                && name_eq((*v).name, (*bound_vote).name)
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    false
+}
+
 fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic, Div, Alloc, IO {
     if adr053_in_exempt_stdlib(c) { return }
     var cname = empty_name()
@@ -25738,6 +25792,26 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     let a4 = expr_list_head(r4)
     let r5 = expr_list_tail(r4)
     let a5 = expr_list_head(r5)
+
+    if name_eq_lit(cname, "silicon_claim_exact") {
+        let vi = epi40_eval_opt(c, a0, 0)
+        let ci = epi40_eval_opt(c, a5, 0)
+        if ((vi.flags | ci.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
+            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            return
+        }
+        let l0 = adr053_borrowed_acc_name(a1)
+        let l1 = adr053_borrowed_acc_name(a2)
+        let l2 = adr053_borrowed_acc_name(a3)
+        let spec = adr053_borrowed_acc_name(a4)
+        if l0.len == 0 || l1.len == 0 || l2.len == 0 || spec.len == 0
+            || name_eq(l0, l1) || name_eq(l0, l2) || name_eq(l1, l2)
+            || name_eq(spec, l0) || name_eq(spec, l1) || name_eq(spec, l2)
+            || !adr053_condition_matches(a0, a5) {
+            checker_report_error_at_inplace(c, e.span, 425, 0, 0, 0)
+        }
+        return
+    }
 
     // E378: sealed N-26 group-level sources cannot be re-referenced after seal_fold_group
     if name_eq_lit(cname, "seal_fold_group") {
@@ -34543,6 +34617,7 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 421 { print("unconditioned hardware-syndrome vote or SiliconKnowledgeF64 passed into fusion or clinical verdict") }
     else if code == 422 { print("selective hardware censoring filters CorrectedSEU runs by status == 0 before fusion without conditioning selection") }
     else if code == 423 { print("SplitBrain (status == 2) value or raw_bits extracted without fail-closed RefusedHardwareSplitBrain guard") }
+    else if code == 425 { print("hardware exactness requires a verified voter and two replicas matching an independent reference") }
     else if code == 424 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
 }
 
@@ -34715,6 +34790,7 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 423 {
         print("   |\n   = help: extract via `unwrap_silicon_safe` or guard `.value`/`.raw_bits` with an explicit fail-closed `status == 2` -> `RefusedHardwareSplitBrain` refusal\n")
     }
+    else if code == 425 { print("   |\n   = help: use silicon_claim_exact(vote, &a, &b, &c, &reference, condition_on_hardware_syndrome(obs, vote, prior, bound)) with distinct bindings\n") }
     else if code == 424 {
         print("   |\n   = help: pair parallel SLR/GPU shard merges with homomorphic `syndrome_join` / `syndrome_join_votes` or call `kulisch136_merge_with_syndrome`\n")
     }
@@ -34889,6 +34965,7 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 423 {
         print("   = note: `status = 2` SplitBrain means three-lane TMR lost majority agreement; reading `.value` or `.raw_bits` without `RefusedHardwareSplitBrain` leaks uncertified garbage\n")
     }
+    else if code == 425 { print("   = note: two replicas can agree on the same error even when status is 1 and the syndrome is conditioned\n") }
     else if code == 424 {
         print("   = note: parallel SLR/GPU Kulisch136 reduction must satisfy the homomorphism `merge(a, b)` <-> `syndrome_join(syn_a, syn_b)` to conserve fault provenance across tiles\n")
     }
@@ -34896,7 +34973,7 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -35179,7 +35256,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -35586,7 +35663,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 425) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

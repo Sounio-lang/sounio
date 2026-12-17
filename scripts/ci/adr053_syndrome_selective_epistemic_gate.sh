@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ADR-053 Gate: Hardware-Syndrome Selective Epistemic Conditioning (alpha + gamma + Silicon, E421..E424)
+# ADR-053 Gate: Hardware-Syndrome Selective Epistemic Conditioning (alpha + gamma + Silicon, E421..E425)
 
 set -euo pipefail
 
@@ -44,6 +44,11 @@ NEG_CASES=(
   "tests/compile-fail/adr053_e422_hardware_censoring_bias.sio|E422"
   "tests/compile-fail/adr053_e423_split_brain_extraction.sio|E423"
   "tests/compile-fail/adr053_e424_unsynced_spatial_merge.sio|E424"
+  "tests/compile-fail/adr053_e425_reference_is_lane.sio|E425"
+  "tests/compile-fail/adr053_e425_repeated_lane.sio|E425"
+  "tests/compile-fail/adr053_e425_unconditioned.sio|E425"
+  "tests/compile-fail/adr053_e425_wrong_vote.sio|E425"
+  "tests/compile-fail/adr053_e425_bare_exact.sio|E425"
 )
 
 neg_count=0
@@ -80,5 +85,12 @@ chmod +x "${pos_elf}"
 grep -q "ADR053_SYNDROME_SELECTIVE_EPISTEMIC_PASS" "${TMP}/pos_run.log" \
   || { cat "${TMP}/pos_run.log" >&2; gate_fail "missing ADR053_SYNDROME_SELECTIVE_EPISTEMIC_PASS"; }
 
+exact_src="tests/run-pass/adr053_exact_evidence.sio"
+./bin/souc compile "$exact_src" -o "$TMP/exact" > "$TMP/exact_compile.log" 2>&1 \
+  || { cat "$TMP/exact_compile.log" >&2; gate_fail "failed to compile $exact_src"; }
+chmod +x "$TMP/exact"
+"$TMP/exact" > "$TMP/exact_run.log" 2>&1 \
+  || { rc=$?; cat "$TMP/exact_run.log" >&2; gate_fail "exactness witness failed (rc=$rc)"; }
+grep -q ADR053_EXACT_EVIDENCE_PASS "$TMP/exact_run.log" || gate_fail "missing exactness witness"
 echo "ADR053_POS_PASS"
 gate_pass "adr053_syndrome_selective_epistemic_gate"
