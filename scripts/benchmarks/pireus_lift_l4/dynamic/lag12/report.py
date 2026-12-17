@@ -216,3 +216,11 @@ for event,outcome,choice in [('B',27,49),('C',33,50)]:
             d = obs[q,4][mask,outcome]-obs[p,4][mask,outcome]
             rows.append([event,t,name(p),name(q),len(d),sum(d<0),sum(d==0),sum(d>0),int(d.sum())])
 save('early','event stop_B ref candidate seeds wins ties losses delta_sse',rows)
+
+# Exploratory influence of one stream on the pooled C contrast.
+sensitivity = []
+for ref,candidate in [(67,68),(67,69),(67,70),(68,69),(68,70),(69,70)]:
+    u,v = (obs[p,4][:,33] for p in (ref,candidate))
+    gains = 100*(1-np.sqrt((v.sum()-v)/(u.sum()-u)))
+    sensitivity.append([name(ref),name(candidate),sum(u!=v),min(gains),max(gains)])
+save('influence','ref candidate changed min_leave_one_out_pct max_leave_one_out_pct',sensitivity)
