@@ -22,10 +22,20 @@ class XrtQueue {
             throw std::runtime_error("image changed: close session");
     }
 
+    xrt::hw_context open_exclusive() const {
+        check_image();
+        return xrt::hw_context(device, image, xrt::hw_context::access_mode::exclusive);
+    }
+
 public:
     XrtQueue(const std::string &bdf, const xrt::uuid &expected)
-        : device(bdf), image(expected),
-          context(device, image, xrt::hw_context::access_mode::exclusive),
+        : XrtQueue(xrt::device(bdf), expected) {}
+
+    // XRT 2.23 looks up registered image metadata on the specific open
+    // device. Reuse that handle when the caller registered a preloaded CU.
+    XrtQueue(const xrt::device &registered_device, const xrt::uuid &expected)
+        : device(registered_device), image(expected),
+          context(open_exclusive()),
           kernel(context, "hr9:{hr9_1}"),
           output(device, sizeof(Snapshot), kernel.group_id(1)) {
         check_image();
