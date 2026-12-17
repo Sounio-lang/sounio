@@ -31,3 +31,42 @@ The timing protocol uses three Slurm allocations with one pass per
 shape and noise panel per allocation. Alternate order across panels,
 reverse the second allocation and permute the third. Each arm has 42
 post-warmup groups per launch method and shape per allocation.
+
+## Commands
+
+From the repository root with a Madaros binary rebuilt from this revision
+using the Linux seed on CPU Slurm (same procedure as the [prior run](../README.md)).
+
+```bash
+set -euo pipefail
+export SOUNIO_STDLIB_PATH=$PWD/stdlib
+ulimit -s unlimited
+d=$(mktemp -d)
+b=scripts/benchmarks/pireus_lift_l4/dynamic
+"$MADAROS" --emit-pireus-probes >"$d/dyn.ptx"
+"$MADAROS" --native-v2-compile benchmarks/gpu/pireus_d_dynamic_l4.sio "$d/host"
+chmod +x "$d/host"
+g++ -std=c++17 -O3 -fopenmp -static "$b/oracle.cpp" -o "$d/oracle"
+cp "$b"/{submit.sh,fixtures.py} "$b"/probes/{controls.sh,run.sh,manifest.txt,report.py} "$d"
+cd "$d"
+./oracle probe-tests
+OMP_NUM_THREADS=16 python3 fixtures.py --panel 2 >fixtures.txt
+for job in controls 1 2 3; do ./submit.sh "$job"; done
+python3 report.py
+```
+
+The frozen manifest contains the hashes actually measured. If rebuilding
+with a different compiler changes binary hashes, retain the original
+manifest and log the new executable hashes separately in the scratch
+manifest. Do not replace unexpected input or score hashes. The report
+accepts the archived first CSV plus all three logs, verifying later score
+hashes in their respective run orders. During the live run all three
+CSVs were also compared directly by seed group. CSV B contains per-stream
+SSE for the first 250 samples. The numeric 1 in the configuration high
+bits means sequential, labelled seq in the output tables.
+
+Sequential versus fixed comparisons use continuous trajectories. Only
+the V3 versus V4 fork at a given probe holds the pre-return state fixed.
+Subgroups selected by stop age, amplitude and comparisons against the
+observed best policy are exploratory. The selection rule is benchmark
+specific. It makes no decision about how long a regime will last.
