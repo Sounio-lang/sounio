@@ -153,6 +153,7 @@ The next free number is **051** (035 is held by an unpublished draft).
 - [ADR-048](./adr-048-zero-axiom-ieee754-kulisch-dot-and-audited-tmr.md)
 - [ADR-049](./adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert.md)
 - [ADR-050](./adr-050-pure-kernel-tcb-zero-trustcompiler-lean4.md)
+- [ADR-053](./adr-053-hardware-syndrome-selective-epistemic-conditioning.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

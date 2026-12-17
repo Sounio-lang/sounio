@@ -8959,6 +8959,7 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             finite_epi_chk_fn_inplace(c, &(*fd))
             tmr_chk_fn_inplace(c, &(*fd))
             adr049_chk_fn_inplace(c, &(*fd))
+            adr053_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -9596,6 +9597,7 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             finite_epi_chk_fn_inplace(c, &(*fd))
             tmr_chk_fn_inplace(c, &(*fd))
             adr049_chk_fn_inplace(c, &(*fd))
+            adr053_chk_fn_inplace(c, &(*fd))
             checker_ns_body_end()
             (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
@@ -22511,6 +22513,733 @@ fn adr049_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Allo
     ADR049_FLOAT_COUNT = saved_fc
 }
 
+// ============================================================
+// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`E421..E424`)
+// ============================================================
+
+var ADR053_SK_NAMES: [Name; 64]
+var ADR053_SK_COUNT: i64 = 0
+var ADR053_VOTE_NAMES: [Name; 64]
+var ADR053_VOTE_COUNT: i64 = 0
+var ADR053_LANE_ACC_NAMES: [Name; 64]
+var ADR053_LANE_ACC_COUNT: i64 = 0
+var ADR053_SPLIT_BRAIN_GUARD_DEPTH: i64 = 0
+var ADR053_IN_SPLIT_BRAIN_BRANCH: i64 = 0
+var ADR053_HAS_SYNDROME_JOIN: bool = false
+var ADR053_HAS_UNSYNCED_MERGE: bool = false
+var ADR053_FORCE_E424: bool = false
+var ADR053_UNSYNCED_MERGE_SPAN: Span
+
+var ADR053_CENSOR_STACK: [bool; 32] = [false; 32]
+var ADR053_CENSOR_DEPTH: i64 = 0
+var ADR053_FUNC_CENSOR_GUARD: bool = false
+
+fn adr053_in_exempt_stdlib(c: *mut Checker) -> bool with Mut, Panic, Div {
+    if epi40_in_epistemic_stdlib(c) { return true }
+    let mp = (*c).current_module
+    if mp.seg_count >= 1 {
+        let seg0 = ast_path_range_name(mp, 0, 0)
+        if name_eq_lit(seg0, "hardware/epistemic_kulisch_tmr")
+            || adr053_name_starts_with(seg0, "epistemic/")
+            || name_eq_lit(seg0, "epistemic") {
+            return true
+        }
+        if mp.seg_count >= 2 {
+            let seg1 = ast_path_range_name(mp, 1, 1)
+            if name_eq_lit(seg0, "hardware") && name_eq_lit(seg1, "epistemic_kulisch_tmr") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn adr053_name_starts_with(a: Name, s: string) -> bool with Mut, Panic, Div {
+    let n = str_len(s)
+    if a.len < n { return false }
+    var i: i64 = 0
+    while i < n {
+        if a.buf[i as usize] != (str_char_at(s, i) as i8) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn adr053_is_silicon_type(ty: TypeEntry) -> bool with Mut, Panic, Div {
+    ty.kind == TypeKind::TyNamed
+        && (name_eq_lit(ty.name, "EpistemicSiliconVote") || name_eq_lit(ty.name, "SiliconKnowledgeF64"))
+}
+
+fn adr053_record_sk(n: Name) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_SK_COUNT {
+        if name_eq(ADR053_SK_NAMES[i as usize], n) { return }
+        i = i + 1
+    }
+    if ADR053_SK_COUNT < 64 {
+        ADR053_SK_NAMES[ADR053_SK_COUNT as usize] = n
+        ADR053_SK_COUNT = ADR053_SK_COUNT + 1
+    }
+}
+
+fn adr053_has_sk(n: Name) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_SK_COUNT {
+        if name_eq(ADR053_SK_NAMES[i as usize], n) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn adr053_record_vote(n: Name) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_VOTE_COUNT {
+        if name_eq(ADR053_VOTE_NAMES[i as usize], n) { return }
+        i = i + 1
+    }
+    if ADR053_VOTE_COUNT < 64 {
+        ADR053_VOTE_NAMES[ADR053_VOTE_COUNT as usize] = n
+        ADR053_VOTE_COUNT = ADR053_VOTE_COUNT + 1
+    }
+}
+
+fn adr053_has_vote(n: Name) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_VOTE_COUNT {
+        if name_eq(ADR053_VOTE_NAMES[i as usize], n) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn adr053_record_lane_acc(n: Name) with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_LANE_ACC_COUNT {
+        if name_eq(ADR053_LANE_ACC_NAMES[i as usize], n) { return }
+        i = i + 1
+    }
+    if ADR053_LANE_ACC_COUNT < 64 {
+        ADR053_LANE_ACC_NAMES[ADR053_LANE_ACC_COUNT as usize] = n
+        ADR053_LANE_ACC_COUNT = ADR053_LANE_ACC_COUNT + 1
+    }
+}
+
+fn adr053_has_lane_acc(n: Name) -> bool with Mut, Panic, Div {
+    var i: i64 = 0
+    while i < ADR053_LANE_ACC_COUNT {
+        if name_eq(ADR053_LANE_ACC_NAMES[i as usize], n) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn adr053_expr_is_sk_ref(e: &Expr) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => { return adr053_expr_is_sk_ref(&(*inner)) }
+            None => { return false }
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return adr053_has_sk((*e).name)
+    }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                if name_eq_lit(rev_callee_leaf_name(&(*ce)), "silicon_lift_knowledge_f64") {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+fn adr053_expr_is_vote_ref(e: &Expr) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => { return adr053_expr_is_vote_ref(&(*inner)) }
+            None => { return false }
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return adr053_has_vote((*e).name)
+    }
+    if (*e).kind == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "kulisch136_tmr_vote_syndrome")
+                    || name_eq_lit(cn, "syndrome_join")
+                    || name_eq_lit(cn, "syndrome_join_votes")
+                    || name_eq_lit(cn, "kulisch136_merge_with_syndrome") {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+fn adr053_record_lane_acc_expr(e: &Expr) with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => { adr053_record_lane_acc_expr(&(*inner)) }
+            None => {}
+        }
+        return
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        adr053_record_lane_acc((*e).name)
+    }
+}
+
+fn adr053_expr_has_lane_acc(e: &Expr) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut) {
+        match (*e).left {
+            Some(inner) => { return adr053_expr_has_lane_acc(&(*inner)) }
+            None => { return false }
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        return adr053_has_lane_acc((*e).name)
+    }
+    false
+}
+
+fn adr053_expr_is_status_or_accepted_field(e: &Expr, want_field: string) -> bool with Mut, Panic, Div {
+    if (*e).kind == ExprKind::ExprFieldAccess && name_eq_lit((*e).name, want_field) {
+        match (*e).left {
+            Some(base) => {
+                return adr053_expr_is_sk_ref(&(*base)) || adr053_expr_is_vote_ref(&(*base))
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+fn adr053_expr_is_split_brain_reject(e: &Expr) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if k == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNot {
+        match (*e).left {
+            Some(inner) => {
+                if adr053_expr_is_status_or_accepted_field(&(*inner), "accepted") {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    if k == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpEq {
+            match (*e).left {
+                Some(l) => {
+                    match (*e).right {
+                        Some(r) => {
+                            if (adr053_expr_is_status_or_accepted_field(&(*l), "status") && (*r).kind == ExprKind::ExprIntLit && (*r).int_val == 2)
+                                || (adr053_expr_is_status_or_accepted_field(&(*r), "status") && (*l).kind == ExprKind::ExprIntLit && (*l).int_val == 2) {
+                                return true
+                            }
+                            if (adr053_expr_is_status_or_accepted_field(&(*l), "accepted") && (*r).kind == ExprKind::ExprBoolFalse)
+                                || (adr053_expr_is_status_or_accepted_field(&(*r), "accepted") && (*l).kind == ExprKind::ExprBoolFalse) {
+                                return true
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if (*e).bin_op == BinaryOp::OpOr {
+            match (*e).left {
+                Some(l) => { if adr053_expr_is_split_brain_reject(&(*l)) { return true } }
+                None => {}
+            }
+            match (*e).right {
+                Some(r) => { if adr053_expr_is_split_brain_reject(&(*r)) { return true } }
+                None => {}
+            }
+        }
+        if (*e).bin_op == BinaryOp::OpAnd {
+            var lb = false
+            var rb = false
+            match (*e).left { Some(l) => { lb = adr053_expr_is_split_brain_reject(&(*l)) } None => {} }
+            match (*e).right { Some(r) => { rb = adr053_expr_is_split_brain_reject(&(*r)) } None => {} }
+            return lb && rb
+        }
+    }
+    false
+}
+
+fn adr053_expr_is_split_brain_accept(e: &Expr) -> bool with Mut, Panic, Div {
+    let k = (*e).kind
+    if adr053_expr_is_status_or_accepted_field(e, "accepted") {
+        return true
+    }
+    if k == ExprKind::ExprBinary {
+        if (*e).bin_op == BinaryOp::OpNe || (*e).bin_op == BinaryOp::OpEq || (*e).bin_op == BinaryOp::OpLt {
+            match (*e).left {
+                Some(l) => {
+                    match (*e).right {
+                        Some(r) => {
+                            if (*e).bin_op == BinaryOp::OpNe {
+                                if (adr053_expr_is_status_or_accepted_field(&(*l), "status") && (*r).kind == ExprKind::ExprIntLit && (*r).int_val == 2)
+                                    || (adr053_expr_is_status_or_accepted_field(&(*r), "status") && (*l).kind == ExprKind::ExprIntLit && (*l).int_val == 2) {
+                                    return true
+                                }
+                            }
+                            if (*e).bin_op == BinaryOp::OpLt {
+                                if adr053_expr_is_status_or_accepted_field(&(*l), "status") && (*r).kind == ExprKind::ExprIntLit && (*r).int_val == 2 {
+                                    return true
+                                }
+                            }
+                            if (*e).bin_op == BinaryOp::OpEq {
+                                if (adr053_expr_is_status_or_accepted_field(&(*l), "status") && (*r).kind == ExprKind::ExprIntLit && ((*r).int_val == 0 || (*r).int_val == 1))
+                                    || (adr053_expr_is_status_or_accepted_field(&(*r), "status") && (*l).kind == ExprKind::ExprIntLit && ((*l).int_val == 0 || (*l).int_val == 1)) {
+                                    return true
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if (*e).bin_op == BinaryOp::OpAnd {
+            match (*e).left {
+                Some(l) => { if adr053_expr_is_split_brain_accept(&(*l)) { return true } }
+                None => {}
+            }
+            match (*e).right {
+                Some(r) => { if adr053_expr_is_split_brain_accept(&(*r)) { return true } }
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+fn adr053_expr_has_split_brain_refusal(e: &Expr, depth: i64) -> bool with Mut, Panic, Div {
+    if depth > 12 { return false }
+    let k = (*e).kind
+    if k == ExprKind::ExprIdent || k == ExprKind::ExprPath {
+        if name_eq_lit(rev_callee_leaf_name(e), "RefusedHardwareSplitBrain") {
+            return true
+        }
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "unwrap_silicon_safe") || name_eq_lit(cn, "silicon_split_brain_refusal") {
+                    return true
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => { if adr053_expr_has_split_brain_refusal(&(*l), depth + 1) { return true } }
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => { if adr053_expr_has_split_brain_refusal(&(*r), depth + 1) { return true } }
+        None => {}
+    }
+    var cur = (*e).fields
+    while true {
+        match cur {
+            None => break,
+            Some(fn_node) => {
+                if adr053_expr_has_split_brain_refusal(&(*fn_node).head.value, depth + 1) {
+                    return true
+                }
+                cur = (*fn_node).tail
+            }
+        }
+    }
+    var acur = (*e).args
+    while true {
+        match acur {
+            None => break,
+            Some(an_node) => {
+                if adr053_expr_has_split_brain_refusal(&(*an_node).head, depth + 1) {
+                    return true
+                }
+                acur = (*an_node).tail
+            }
+        }
+    }
+    false
+}
+
+fn adr053_block_has_split_brain_refusal(blk: &Block) -> bool with Mut, Panic, Div {
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                match (*sn).head.expr {
+                    Some(ee) => {
+                        if adr053_expr_has_split_brain_refusal(&(*ee), 0) {
+                            return true
+                        }
+                    }
+                    None => {}
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    false
+}
+
+fn adr053_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
+    let k = (*e).kind
+    if k == ExprKind::ExprIf {
+        var is_rej = false
+        var is_acc = false
+        match (*e).left {
+            Some(cond) => {
+                is_rej = adr053_expr_is_split_brain_reject(&(*cond))
+                is_acc = adr053_expr_is_split_brain_accept(&(*cond))
+                adr053_chk_expr_inplace(c, &(*cond))
+            }
+            None => {}
+        }
+        var tb_refuses = false
+        match (*e).block {
+            Some(tb) => {
+                tb_refuses = adr053_block_has_split_brain_refusal(&(*tb))
+                if is_rej {
+                    ADR053_IN_SPLIT_BRAIN_BRANCH = ADR053_IN_SPLIT_BRAIN_BRANCH + 1
+                } else if is_acc {
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH + 1
+                }
+                adr053_chk_block_inplace(c, &(*tb))
+                if is_rej {
+                    ADR053_IN_SPLIT_BRAIN_BRANCH = ADR053_IN_SPLIT_BRAIN_BRANCH - 1
+                } else if is_acc {
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH - 1
+                }
+            }
+            None => {}
+        }
+        match (*e).else_expr {
+            Some(ee) => {
+                if is_rej && tb_refuses {
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH + 1
+                    adr053_chk_expr_inplace(c, &(*ee))
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH - 1
+                } else if is_acc {
+                    ADR053_IN_SPLIT_BRAIN_BRANCH = ADR053_IN_SPLIT_BRAIN_BRANCH + 1
+                    adr053_chk_expr_inplace(c, &(*ee))
+                    ADR053_IN_SPLIT_BRAIN_BRANCH = ADR053_IN_SPLIT_BRAIN_BRANCH - 1
+                } else {
+                    adr053_chk_expr_inplace(c, &(*ee))
+                }
+            }
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprBlock {
+        match (*e).block {
+            Some(bb) => adr053_chk_block_inplace(c, &(*bb)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprForIn || k == ExprKind::ExprWhile || k == ExprKind::ExprLoop {
+        match (*e).left {
+            Some(l) => adr053_chk_expr_inplace(c, &(*l)),
+            None => {}
+        }
+        match (*e).block {
+            Some(bb) => adr053_chk_block_inplace(c, &(*bb)),
+            None => {}
+        }
+        return
+    }
+    if k == ExprKind::ExprBinary && ((*e).bin_op == BinaryOp::OpOr || (*e).bin_op == BinaryOp::OpAnd) {
+        var added_g = false
+        match (*e).left {
+            Some(l) => {
+                adr053_chk_expr_inplace(c, &(*l))
+                if (*e).bin_op == BinaryOp::OpOr && adr053_expr_is_split_brain_reject(&(*l)) {
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH + 1
+                    added_g = true
+                } else if (*e).bin_op == BinaryOp::OpAnd && adr053_expr_is_split_brain_accept(&(*l)) {
+                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH + 1
+                    added_g = true
+                }
+            }
+            None => {}
+        }
+        match (*e).right {
+            Some(r) => adr053_chk_expr_inplace(c, &(*r)),
+            None => {}
+        }
+        if added_g {
+            ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH - 1
+        }
+        return
+    }
+    if k == ExprKind::ExprFieldAccess {
+        if name_eq_lit((*e).name, "value") || name_eq_lit((*e).name, "raw_bits") {
+            match (*e).left {
+                Some(base) => {
+                    if adr053_expr_is_sk_ref(&(*base)) {
+                        if ADR053_IN_SPLIT_BRAIN_BRANCH > 0 || ADR053_SPLIT_BRAIN_GUARD_DEPTH == 0 {
+                            checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                        }
+                    }
+                }
+                None => {}
+            }
+        } else if name_eq_lit((*e).name, "voted_bits") && ADR053_IN_SPLIT_BRAIN_BRANCH > 0 {
+            match (*e).left {
+                Some(base) => {
+                    if adr053_expr_is_vote_ref(&(*base)) {
+                        checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if k == ExprKind::ExprCall {
+        match (*e).left {
+            Some(ce) => {
+                let cn = rev_callee_leaf_name(&(*ce))
+                if name_eq_lit(cn, "unwrap_silicon_unchecked") {
+                    checker_report_error_at_inplace(c, (*e).span, 423, 0, 0, 0)
+                } else if name_eq_lit(cn, "kulisch136_lane_step") {
+                    match (*e).args {
+                        Some(a0) => {
+                            match (*a0).tail {
+                                Some(a1) => {
+                                    adr053_record_lane_acc_expr(&(*a1).head)
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                } else if name_eq_lit(cn, "syndrome_join")
+                    || name_eq_lit(cn, "syndrome_join_votes")
+                    || name_eq_lit(cn, "kulisch136_merge_with_syndrome") {
+                    ADR053_HAS_SYNDROME_JOIN = true
+                } else if name_eq_lit(cn, "kulisch136_merge_unchecked")
+                    || name_eq_lit(cn, "kulisch136_merge_shards_unchecked") {
+                    ADR053_FORCE_E424 = true
+                    ADR053_UNSYNCED_MERGE_SPAN = (*e).span
+                } else if adr053_name_starts_with(cn, "kulisch136_merge_")
+                    && !name_eq_lit(cn, "kulisch136_merge_with_syndrome") {
+                    ADR053_HAS_UNSYNCED_MERGE = true
+                    ADR053_UNSYNCED_MERGE_SPAN = (*e).span
+                } else if name_eq_lit(cn, "kulisch136_merge") {
+                    var uses_lane_acc = false
+                    match (*e).args {
+                        Some(a0) => {
+                            if adr053_expr_has_lane_acc(&(*a0).head) {
+                                uses_lane_acc = true
+                            }
+                            match (*a0).tail {
+                                Some(a1) => {
+                                    if adr053_expr_has_lane_acc(&(*a1).head) {
+                                        uses_lane_acc = true
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                    if uses_lane_acc {
+                        ADR053_HAS_UNSYNCED_MERGE = true
+                        ADR053_UNSYNCED_MERGE_SPAN = (*e).span
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    match (*e).left {
+        Some(l) => adr053_chk_expr_inplace(c, &(*l)),
+        None => {}
+    }
+    match (*e).right {
+        Some(r) => adr053_chk_expr_inplace(c, &(*r)),
+        None => {}
+    }
+    var cur = (*e).args
+    while true {
+        match cur {
+            None => break,
+            Some(an) => {
+                adr053_chk_expr_inplace(c, &(*an).head)
+                cur = (*an).tail
+            }
+        }
+    }
+}
+
+fn adr053_chk_block_inplace(c: *mut Checker, blk: &Block) with Mut, Panic, Div, Alloc, IO {
+    var added_early_sb: i64 = 0
+    var cur = (*blk).stmts
+    while true {
+        match cur {
+            None => break,
+            Some(sn) => {
+                let st = (*sn).head
+                if st.kind == StmtKind::StmtLet || st.kind == StmtKind::StmtVar {
+                    var is_sk = false
+                    var is_vote = false
+                    match st.ty {
+                        Some(te) => {
+                            let ty_e = checker_lower_type_expr_mut(c, *te)
+                            if ty_e.kind == TypeKind::TyNamed && name_eq_lit(ty_e.name, "SiliconKnowledgeF64") {
+                                is_sk = true
+                            } else if ty_e.kind == TypeKind::TyNamed && name_eq_lit(ty_e.name, "EpistemicSiliconVote") {
+                                is_vote = true
+                            }
+                        }
+                        None => {}
+                    }
+                    match st.expr {
+                        Some(ie) => {
+                            if (*ie).kind == ExprKind::ExprStructLit && (*ie).path.seg_count > 0 {
+                                let snm = ast_path_range_name((*ie).path, (*ie).path.seg_count - 1, (*ie).path.seg_count - 1)
+                                if name_eq_lit(snm, "SiliconKnowledgeF64") { is_sk = true }
+                                else if name_eq_lit(snm, "EpistemicSiliconVote") { is_vote = true }
+                            } else if (*ie).kind == ExprKind::ExprCall {
+                                match (*ie).left {
+                                    Some(ce) => {
+                                        let cn = rev_callee_leaf_name(&(*ce))
+                                        if name_eq_lit(cn, "silicon_lift_knowledge_f64") { is_sk = true }
+                                        else if name_eq_lit(cn, "kulisch136_tmr_vote_syndrome")
+                                            || name_eq_lit(cn, "syndrome_join")
+                                            || name_eq_lit(cn, "syndrome_join_votes")
+                                            || name_eq_lit(cn, "kulisch136_merge_with_syndrome") {
+                                            is_vote = true
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            adr053_chk_expr_inplace(c, &(*ie))
+                        }
+                        None => {}
+                    }
+                    if is_sk { adr053_record_sk(st.name) }
+                    if is_vote { adr053_record_vote(st.name) }
+                } else if st.kind == StmtKind::StmtAssign {
+                    match st.target {
+                        Some(tg) => adr053_chk_expr_inplace(c, &(*tg)),
+                        None => {}
+                    }
+                    match st.expr {
+                        Some(ee) => adr053_chk_expr_inplace(c, &(*ee)),
+                        None => {}
+                    }
+                } else if st.kind == StmtKind::StmtExpr {
+                    match st.expr {
+                        Some(ee) => {
+                            if (*ee).kind == ExprKind::ExprIf {
+                                var is_rej = false
+                                match (*ee).left {
+                                    Some(cnd) => { is_rej = adr053_expr_is_split_brain_reject(&(*cnd)) }
+                                    None => {}
+                                }
+                                var early_refuse = false
+                                match (*ee).block {
+                                    Some(tb) => {
+                                        early_refuse = fepi_block_is_early_reject(&(*tb))
+                                            && adr053_block_has_split_brain_refusal(&(*tb))
+                                    }
+                                    None => {}
+                                }
+                                adr053_chk_expr_inplace(c, &(*ee))
+                                if is_rej && early_refuse {
+                                    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH + 1
+                                    added_early_sb = added_early_sb + 1
+                                }
+                            } else {
+                                adr053_chk_expr_inplace(c, &(*ee))
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                cur = (*sn).tail
+            }
+        }
+    }
+    ADR053_SPLIT_BRAIN_GUARD_DEPTH = ADR053_SPLIT_BRAIN_GUARD_DEPTH - added_early_sb
+}
+
+fn adr053_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    if adr053_in_exempt_stdlib(c) { return }
+    if name_eq_lit((*fd).name, "kulisch136_unadd_bits")
+        || name_eq_lit((*fd).name, "kulisch136_step_bits")
+        || name_eq_lit((*fd).name, "kulisch136_lane_step")
+        || name_eq_lit((*fd).name, "kulisch136_zero") {
+        return
+    }
+    let saved_sk = ADR053_SK_COUNT
+    let saved_vt = ADR053_VOTE_COUNT
+    let saved_la = ADR053_LANE_ACC_COUNT
+    let saved_gd = ADR053_SPLIT_BRAIN_GUARD_DEPTH
+    let saved_br = ADR053_IN_SPLIT_BRAIN_BRANCH
+    let saved_sj = ADR053_HAS_SYNDROME_JOIN
+    let saved_um = ADR053_HAS_UNSYNCED_MERGE
+    let saved_f4 = ADR053_FORCE_E424
+    let saved_sp = ADR053_UNSYNCED_MERGE_SPAN
+    ADR053_SK_COUNT = 0
+    ADR053_VOTE_COUNT = 0
+    ADR053_LANE_ACC_COUNT = 0
+    ADR053_SPLIT_BRAIN_GUARD_DEPTH = 0
+    ADR053_IN_SPLIT_BRAIN_BRANCH = 0
+    ADR053_HAS_SYNDROME_JOIN = false
+    ADR053_HAS_UNSYNCED_MERGE = false
+    ADR053_FORCE_E424 = false
+    ADR053_UNSYNCED_MERGE_SPAN = (*fd).span
+    var pcur = (*fd).params
+    while true {
+        match pcur {
+            None => break,
+            Some(pn) => {
+                let pty = checker_lower_type_expr_mut(c, (*pn).head.ty)
+                if pty.kind == TypeKind::TyNamed && name_eq_lit(pty.name, "SiliconKnowledgeF64") {
+                    adr053_record_sk((*pn).head.name)
+                } else if pty.kind == TypeKind::TyNamed && name_eq_lit(pty.name, "EpistemicSiliconVote") {
+                    adr053_record_vote((*pn).head.name)
+                }
+                pcur = (*pn).tail
+            }
+        }
+    }
+    adr053_chk_block_inplace(c, &(*fd).body)
+    if ADR053_FORCE_E424 || (ADR053_HAS_UNSYNCED_MERGE && !ADR053_HAS_SYNDROME_JOIN) {
+        checker_report_error_at_inplace(c, ADR053_UNSYNCED_MERGE_SPAN, 424, 0, 0, 0)
+    }
+    ADR053_SK_COUNT = saved_sk
+    ADR053_VOTE_COUNT = saved_vt
+    ADR053_LANE_ACC_COUNT = saved_la
+    ADR053_SPLIT_BRAIN_GUARD_DEPTH = saved_gd
+    ADR053_IN_SPLIT_BRAIN_BRANCH = saved_br
+    ADR053_HAS_SYNDROME_JOIN = saved_sj
+    ADR053_HAS_UNSYNCED_MERGE = saved_um
+    ADR053_FORCE_E424 = saved_f4
+    ADR053_UNSYNCED_MERGE_SPAN = saved_sp
+}
+
 fn checker_check_if_ensure_inplace(c: *mut Checker, span: Span) with Mut, Panic, Div, Alloc, IO {
     let ens = ast_if_ensure_find(span)
     if ens.found {
@@ -22829,6 +23558,8 @@ fn epi40_loc_reset() with Mut {
     EPI40_CUR_FN_RET_SEL_CLASS = 0
     EPI40_CUR_FN_REQ_MEAN_MASK = 0
     EPI40_CUR_FN_REQ_COV_MASK = 0
+    ADR053_CENSOR_DEPTH = 0
+    ADR053_FUNC_CENSOR_GUARD = false
 }
 
 fn epi40_in_epistemic_stdlib(c: *mut Checker) -> bool with Mut, Panic, Div {
@@ -22931,6 +23662,18 @@ fn epi40_is_intrinsic_boundary_fn(n: Name) -> bool with Mut, Panic, Div {
         || name_eq_lit(n, "autocatalytic_seal_horizon")
         || name_eq_lit(n, "seal_envelope_literal")
         || name_eq_lit(n, "prescribe_before_endogenous_seal")
+        || name_eq_lit(n, "condition_on_hardware_syndrome")
+        || name_eq_lit(n, "fuse_syndrome_conditioned")
+        || name_eq_lit(n, "silicon_observation_to_fused")
+        || name_eq_lit(n, "pbpk_clinical_verdict")
+        || name_eq_lit(n, "syndrome_join")
+        || name_eq_lit(n, "syndrome_join_votes")
+        || name_eq_lit(n, "kulisch136_merge_with_syndrome")
+        || name_eq_lit(n, "kulisch136_merge_slr")
+        || name_eq_lit(n, "kulisch136_merge_gpu")
+        || name_eq_lit(n, "kulisch136_merge_shards")
+        || name_eq_lit(n, "unwrap_silicon_safe")
+        || name_eq_lit(n, "hardware_verdict_code")
 }
 
 fn epi41_intern_clique(ns: i64) -> i64 with Mut, Panic, Div {
@@ -23462,8 +24205,8 @@ fn epi40_ns_join(c: *mut Checker, a: i64, b: i64) -> i64 with Mut, Panic, Div {
 fn epi40_join(c: *mut Checker, a: Epi40Info, b: Epi40Info) -> Epi40Info with Mut, Panic, Div {
     let a_empty = a.ns == 0 && a.sel_ns == 0 && a.stop_ns == 0 && a.flags == 0 && a.moral_mask == 0 && a.group_id < 0 && a.q_frac < 0 && a.refused_kind == 0 && a.syndrome_order == 0 && a.filt_ns == 0 && a.persist_ns == 0 && a.seal_lo < 0
     let b_empty = b.ns == 0 && b.sel_ns == 0 && b.stop_ns == 0 && b.flags == 0 && b.moral_mask == 0 && b.group_id < 0 && b.q_frac < 0 && b.refused_kind == 0 && b.syndrome_order == 0 && b.filt_ns == 0 && b.persist_ns == 0 && b.seal_lo < 0
-    let taint = (a.flags | b.flags) & 3891111
-    let clear = if a_empty { b.flags & 4497496 } else if b_empty { a.flags & 4497496 } else { (a.flags & b.flags) & 4497496 }
+    let taint = (a.flags | b.flags) & 45834151
+    let clear = if a_empty { b.flags & 21274712 } else if b_empty { a.flags & 21274712 } else { (a.flags & b.flags) & 21274712 }
     Epi40Info {
         ns: epi40_ns_join(c, a.ns, b.ns),
         sel_ns: epi40_ns_join(c, a.sel_ns, b.sel_ns),
@@ -23735,6 +24478,9 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
             }
             info.ns = nsid
         }
+        if adr053_is_silicon_type(ty) {
+            info.flags = info.flags | 8388608
+        }
         let li = epi40_loc_find(e.name)
         if li >= 0 {
             info.ns = epi40_ns_join(c, info.ns, EPI40_LOC_NS[li as usize])
@@ -23846,6 +24592,9 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
         if cond_i.ns != 0 {
             out_i.filt_ns = epi40_ns_join(c, out_i.filt_ns, cond_i.ns)
             out_i.flags = out_i.flags | 1048576
+        }
+        if adr053_cond_filters_silicon_status0_opt(c, e.left, 0) && ((out_i.flags & 8388608) != 0 || out_i.ns != 0) {
+            out_i.flags = out_i.flags | 33554432
         }
         return out_i
     }
@@ -24226,6 +24975,51 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 if lp.0 { si.seal_lo = lp.1 }
                 return si
             }
+            if name_eq_lit(cname, "kulisch136_tmr_vote_syndrome")
+                || name_eq_lit(cname, "silicon_lift_knowledge_f64")
+                || name_eq_lit(cname, "syndrome_join")
+                || name_eq_lit(cname, "syndrome_join_votes")
+                || name_eq_lit(cname, "kulisch136_merge_with_syndrome")
+                || name_eq_lit(cname, "silicon_observation_to_fused") {
+                var acc_si = epi40_zero()
+                var al_si = e.args
+                while true {
+                    match al_si {
+                        None => break,
+                        Some(node) => {
+                            acc_si = epi40_join(c, acc_si, epi40_eval(c, (*node).head, depth + 1))
+                            al_si = (*node).tail
+                        }
+                    }
+                }
+                acc_si.flags = acc_si.flags | 8388608
+                return acc_si
+            }
+            if name_eq_lit(cname, "condition_on_hardware_syndrome") {
+                var joined = epi40_join(c, epi40_eval_opt(c, a0_opt, depth + 1), epi40_eval_opt(c, a1_opt, depth + 1))
+                joined.flags = joined.flags | 8388608 | 16777216
+                return joined
+            }
+            if name_eq_lit(cname, "fuse_syndrome_conditioned") {
+                var acc_f = epi40_zero()
+                var al_f = e.args
+                while true {
+                    match al_f {
+                        None => break,
+                        Some(node) => {
+                            acc_f = epi40_join(c, acc_f, epi40_eval(c, (*node).head, depth + 1))
+                            al_f = (*node).tail
+                        }
+                    }
+                }
+                acc_f.flags = (acc_f.flags & (0 - 1 - 36)) | 8388608 | 16777216
+                return acc_f
+            }
+            if name_eq_lit(cname, "discard_seu_runs") || name_eq_lit(cname, "filter_clean_silicon_runs") {
+                var i0 = epi40_eval_opt(c, a0_opt, depth + 1)
+                i0.flags = i0.flags | 8388608 | 33554432
+                return i0
+            }
         }
         var acc = epi40_zero()
         var arg_ns: [i64; 16] = [0; 16]
@@ -24356,9 +25150,92 @@ fn epi40_opt_block_has_return(opt_blk: Option<Box<Block> >, depth: i64) -> bool 
     false
 }
 
+fn adr053_cur_censor() -> bool with Mut, Panic, Div {
+    if ADR053_CENSOR_DEPTH <= 0 { return false }
+    ADR053_CENSOR_STACK[(ADR053_CENSOR_DEPTH - 1) as usize]
+}
+
+fn adr053_expr_is_silicon_audit_field(c: *mut Checker, e: Expr, depth: i64) -> (bool, bool) with Mut, Panic, Div, Alloc {
+    if depth > 6 { return (false, false) }
+    if e.kind == ExprKind::ExprFieldAccess {
+        let is_st = name_eq_lit(e.name, "status")
+        let is_syn = name_eq_lit(e.name, "syndrome") || name_eq_lit(e.name, "disagree_limbs")
+        if is_st || is_syn {
+            let bi = epi40_eval_opt(c, e.left, 0)
+            if (bi.flags & 8388608) != 0 {
+                return (true, is_st)
+            }
+        }
+    }
+    (false, false)
+}
+
+fn adr053_cond_filters_silicon_status0(c: *mut Checker, e: Expr, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    if depth > 16 { return false }
+    if e.kind == ExprKind::ExprBinary {
+        if e.bin_op == BinaryOp::OpEq || e.bin_op == BinaryOp::OpNe {
+            match e.left {
+                Some(lx) => {
+                    match e.right {
+                        Some(rx) => {
+                            let lf = adr053_expr_is_silicon_audit_field(c, *lx, depth + 1)
+                            if lf.0 && (*rx).kind == ExprKind::ExprIntLit {
+                                if (*rx).int_val == 0 || (lf.1 && (*rx).int_val == 1) {
+                                    return true
+                                }
+                            }
+                            let rf = adr053_expr_is_silicon_audit_field(c, *rx, depth + 1)
+                            if rf.0 && (*lx).kind == ExprKind::ExprIntLit {
+                                if (*lx).int_val == 0 || (rf.1 && (*lx).int_val == 1) {
+                                    return true
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        if e.bin_op == BinaryOp::OpAnd || e.bin_op == BinaryOp::OpOr {
+            match e.left {
+                Some(lx) => { if adr053_cond_filters_silicon_status0(c, *lx, depth + 1) { return true } }
+                None => {}
+            }
+            match e.right {
+                Some(rx) => { if adr053_cond_filters_silicon_status0(c, *rx, depth + 1) { return true } }
+                None => {}
+            }
+        }
+    }
+    if e.kind == ExprKind::ExprUnary && e.un_op == UnaryOp::OpNot {
+        match e.left {
+            Some(lx) => { return adr053_cond_filters_silicon_status0(c, *lx, depth + 1) }
+            None => {}
+        }
+    }
+    false
+}
+
+fn adr053_cond_filters_silicon_status0_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> bool with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => adr053_cond_filters_silicon_status0(c, *x, depth),
+        None => false,
+    }
+}
+
 fn epi40_sel_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >, then_blk: Option<Box<Block> >, else_opt: Option<Box<Expr> >) with Mut, Panic, Div, Alloc {
     let ci = epi40_eval_opt(c, cond_opt, 0)
     let ccl = epi40_classify_cond_opt(c, cond_opt)
+    let is_censor = adr053_cond_filters_silicon_status0_opt(c, cond_opt, 0)
+    let prev_censor = adr053_cur_censor()
+    if ADR053_CENSOR_DEPTH < 32 {
+        ADR053_CENSOR_STACK[ADR053_CENSOR_DEPTH as usize] = prev_censor || is_censor
+        ADR053_CENSOR_DEPTH = ADR053_CENSOR_DEPTH + 1
+    }
+    if is_censor && (epi40_opt_block_has_return(then_blk, 0) || ((*c).loop_depth > 0 && epi40_opt_block_has_break(then_blk, 0))) {
+        ADR053_FUNC_CENSOR_GUARD = true
+    }
     let prev_ns = epi40_cur_sel_ns()
     let prev_cl = epi40_cur_sel_class()
     let prev_cm = if EPI40_SEL_DEPTH > 0 { EPI41_ACTIVE_CLIQUE_STACK[(EPI40_SEL_DEPTH - 1) as usize] } else { 0 }
@@ -24391,6 +25268,9 @@ fn epi40_sel_enter(c: *mut Checker, cond_opt: Option<Box<Expr> >, then_blk: Opti
 fn epi40_sel_leave() with Mut {
     if EPI40_SEL_DEPTH > 0 {
         EPI40_SEL_DEPTH = EPI40_SEL_DEPTH - 1
+    }
+    if ADR053_CENSOR_DEPTH > 0 {
+        ADR053_CENSOR_DEPTH = ADR053_CENSOR_DEPTH - 1
     }
 }
 
@@ -24639,6 +25519,9 @@ fn epi40_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc, IO {
         info.filt_ns = epi40_ns_join(c, info.filt_ns, act_sel)
         info.flags = info.flags | 1048576
     }
+    if (adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD) && ((info.flags & 8388608) != 0 || info.ns != 0) {
+        info.flags = info.flags | 33554432
+    }
     let act_cm = epi41_cur_clique_mask()
     if info.ns != 0 && (info.flags & 8) == 0 {
         let active_sel = epi40_ns_join(c, epi40_cur_sel_ns(), EPI40_FUNC_GUARD_SEL_NS)
@@ -24786,6 +25669,16 @@ fn epi40_record_consumer_param_masks(c: *mut Checker, ai: Epi40Info, need_mean: 
 
 fn epi40_check_fusion_operand_inplace(c: *mut Checker, span: Span, ai: Epi40Info, check_mean: bool, check_cov: bool) -> bool with Mut, Panic, Div, Alloc, IO {
     epi40_record_consumer_param_masks(c, ai, check_mean, check_cov)
+    if !adr053_in_exempt_stdlib(c) {
+        if (ai.flags & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
+            checker_report_error_at_inplace(c, span, 422, 0, 0, 0)
+            return true
+        }
+        if (ai.flags & 8388608) != 0 && (ai.flags & 16777216) == 0 {
+            checker_report_error_at_inplace(c, span, 421, 0, 0, 0)
+            return true
+        }
+    }
     if (ai.flags & 2097152) != 0 && (ai.flags & 8) == 0 {
         checker_report_error_at_inplace(c, span, 388, 0, 0, 0)
         return true
@@ -24821,7 +25714,7 @@ fn epi41_check_sealed_arg_inplace(c: *mut Checker, span: Span, ai: Epi40Info) ->
 }
 
 fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic, Div, Alloc, IO {
-    if epi40_in_epistemic_stdlib(c) { return }
+    if adr053_in_exempt_stdlib(c) { return }
     var cname = empty_name()
     var named = false
     match e.left {
@@ -24912,8 +25805,41 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     if name_eq_lit(cname, "selective_fuse_polyhedral") {
         let xi = epi40_eval_opt(c, a0, 0)
         let yi = epi40_eval_opt(c, a1, 0)
+        if ((xi.flags | yi.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
+            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            return
+        }
+        if ((xi.flags & 8388608) != 0 && (xi.flags & 16777216) == 0)
+            || ((yi.flags & 8388608) != 0 && (yi.flags & 16777216) == 0) {
+            checker_report_error_at_inplace(c, e.span, 421, 0, 0, 0)
+            return
+        }
         if epi40_cur_sel_class() == 3 || xi.sel_class == 3 || yi.sel_class == 3 {
             checker_report_error_at_inplace(c, e.span, 363, 0, 0, 0)
+        }
+        return
+    }
+
+    // ADR-053 E421 / E422: hardware-syndrome conditioning & censoring gates
+    if name_eq_lit(cname, "fuse_syndrome_conditioned") {
+        let ai = epi40_eval_opt(c, a0, 0)
+        let bi = epi40_eval_opt(c, a1, 0)
+        let vai = epi40_eval_opt(c, a2, 0)
+        let vbi = epi40_eval_opt(c, a3, 0)
+        if ((ai.flags | bi.flags | vai.flags | vbi.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
+            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+        }
+        return
+    }
+    if name_eq_lit(cname, "pbpk_clinical_verdict") {
+        let fi = epi40_eval_opt(c, a0, 0)
+        let si = epi40_eval_opt(c, a1, 0)
+        if ((fi.flags | si.flags) & 33554432) != 0 || adr053_cur_censor() || ADR053_FUNC_CENSOR_GUARD {
+            checker_report_error_at_inplace(c, e.span, 422, 0, 0, 0)
+            return
+        }
+        if (fi.flags & 16777216) == 0 && ((fi.flags | si.flags) & 8388608) != 0 {
+            checker_report_error_at_inplace(c, e.span, 421, 0, 0, 0)
         }
         return
     }
@@ -33614,6 +34540,10 @@ fn print_error_message_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 418 { print("kulisch136_unadd_bits called on lossy floating-point carrier or after terminal RNE seal") }
     else if code == 419 { print("kulisch136_unadd_bits called without kulisch136_operands_finite_bits guard or clears non-finite taint") }
     else if code == 420 { print("--emit-lean-cert requested for kernel lacking verified spatial, epistemic, or fault-tolerant contract") }
+    else if code == 421 { print("unconditioned hardware-syndrome vote or SiliconKnowledgeF64 passed into fusion or clinical verdict") }
+    else if code == 422 { print("selective hardware censoring filters CorrectedSEU runs by status == 0 before fusion without conditioning selection") }
+    else if code == 423 { print("SplitBrain (status == 2) value or raw_bits extracted without fail-closed RefusedHardwareSplitBrain guard") }
+    else if code == 424 { print("parallel Kulisch136Acc shard merge (kulisch136_merge_*) omits homomorphic syndrome_join lattice reduction") }
 }
 
 fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
@@ -33775,6 +34705,18 @@ fn print_error_help_epi40(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 420 {
         print("   |\n   = help: annotate the target kernel with `@epistemic_silicon`, `@exact_dot`, or `@fault_tolerant` before passing `--emit-lean-cert`\n")
+    }
+    else if code == 421 {
+        print("   |\n   = help: condition the hardware-syndrome provenance via `condition_on_hardware_syndrome` or `fuse_syndrome_conditioned` before `fuse_joint*` / `pbpk_clinical_verdict`\n")
+    }
+    else if code == 422 {
+        print("   |\n   = help: keep both `status == 0` and `CorrectedSEU` (`status == 1`) strata and condition the physical selection event via `condition_on_hardware_syndrome` / `fuse_syndrome_conditioned`\n")
+    }
+    else if code == 423 {
+        print("   |\n   = help: extract via `unwrap_silicon_safe` or guard `.value`/`.raw_bits` with an explicit fail-closed `status == 2` -> `RefusedHardwareSplitBrain` refusal\n")
+    }
+    else if code == 424 {
+        print("   |\n   = help: pair parallel SLR/GPU shard merges with homomorphic `syndrome_join` / `syndrome_join_votes` or call `kulisch136_merge_with_syndrome`\n")
     }
 }
 
@@ -33938,11 +34880,23 @@ fn print_error_note_epi40(code: i64) with IO, Mut, Panic, Div {
     else if code == 420 {
         print("   = note: zero-axiom Lean 4 translation certificates verify scheduling, banking, and TMR obligations specific to a contracted hardware kernel\n")
     }
+    else if code == 421 {
+        print("   = note: a corrected hardware SEU (`status = 1`) couples physical regime to observation error; unconditioned GLS/clinical fusion understates variance and miscalibrates safety margins\n")
+    }
+    else if code == 422 {
+        print("   = note: under regime-coupled SEUs, dropping `status = 1` runs (`status == 0` post-selection) shifts a centered error mean `0` to nonzero (`-1/3` / `+1/3`), inducing silent clinical bias\n")
+    }
+    else if code == 423 {
+        print("   = note: `status = 2` SplitBrain means three-lane TMR lost majority agreement; reading `.value` or `.raw_bits` without `RefusedHardwareSplitBrain` leaks uncertified garbage\n")
+    }
+    else if code == 424 {
+        print("   = note: parallel SLR/GPU Kulisch136 reduction must satisfy the homomorphism `merge(a, b)` <-> `syndrome_join(syn_a, syn_b)` to conserve fault provenance across tiles\n")
+    }
 }
 
 fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_message_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) { print_error_message_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_message_epi40(code); return }
     // Basic types (1-10)
     if code == 1 { print("this binding expects a different type") }
     else if code == 2 { print("cannot assign this value to the target") }
@@ -34225,7 +35179,7 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
 // Print help text for error codes (actionable fix suggestions)
 fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_help_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) { print_error_help_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_help_epi40(code); return }
     // Basic types (1-10) - top 10 most common errors
     if code == 1 {
         print("   |\n   = help: the variable declaration and assigned value have incompatible types\n")
@@ -34632,7 +35586,7 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
 // Print note text for error codes (additional context)
 fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     if code >= 355 && code <= 359 { print_error_note_rev(code); return }
-    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 420) { print_error_note_epi40(code); return }
+    if (code >= 361 && code <= 365) || (code >= 371 && code <= 379) || (code >= 381 && code <= 389) || (code >= 391 && code <= 424) { print_error_note_epi40(code); return }
     // Basic types (1-10)
     if code == 1 {
         print("   = note: Sounio requires explicit type conversions—use `as` to convert between compatible types\n")

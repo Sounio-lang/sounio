@@ -4,8 +4,22 @@
 // (`Kulisch136Acc`) with reversible O(1) counterfactual unaccumulation (`kulisch136_unadd_bits`),
 // triplicated anti-collapse bitwise TMR (`kulisch136_lane_step`, `kulisch136_tmr_vote_syndrome`),
 // and epistemic provenance lifting to `Knowledge<f64>` (`silicon_lift_knowledge_f64`).
+//
+// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`alpha + gamma + Silicio`, E421..E424):
+//   - Homomorphic syndrome lattice join (`syndrome_join`, `syndrome_join_votes`, `kulisch136_merge_with_syndrome`)
+//   - Fail-closed SplitBrain extraction (`unwrap_silicon_safe`, `RefusedHardwareSplitBrain`)
+//   - Selective conditioning on hardware syndrome (`condition_on_hardware_syndrome`, `fuse_syndrome_conditioned`,
+//     `silicon_observation_to_fused`, `pbpk_clinical_verdict`).
 
 module hardware::epistemic_kulisch_tmr
+
+use epistemic::correlation::{
+    CorrelatedValue, correlated_from_source, correlated_variance,
+    correlated_residual_variance, correlated_set_residual
+}
+use epistemic::fusion_identity::{
+    Fused, fusion_observation, fuse_seq, fuse_joint2
+}
 
 pub struct Kulisch136Acc {
     pub limbs: [i64; 136],
@@ -515,4 +529,215 @@ pub fn kulisch136_seq(xs: &[i64; 4096], ys: &[i64; 4096], n: i64) -> i64 with Mu
         i = i + 1
     }
     kulisch136_to_bits_rn(&acc)
+}
+
+// ============================================================================
+// ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (alpha+gamma+Silicon)
+// ============================================================================
+
+pub enum HardwareClinicalVerdict {
+    AcceptedClinicalSafe,
+    RefusedClinicalToxicity,
+    RefusedHardwareSplitBrain,
+}
+
+pub fn hardware_verdict_code(v: HardwareClinicalVerdict) -> i64 {
+    if v == HardwareClinicalVerdict::AcceptedClinicalSafe { return 0 }
+    if v == HardwareClinicalVerdict::RefusedClinicalToxicity { return 1 }
+    2
+}
+
+pub struct HardwareClinicalReport {
+    pub verdict: HardwareClinicalVerdict,
+    pub verdict_code: i64,
+    pub estimate_value: f64,
+    pub total_variance: f64,
+    pub syndrome: i64,
+    pub hardware_status: i64,
+    pub seu_conditioned: bool,
+}
+
+pub struct SiliconExtractResult {
+    pub accepted: bool,
+    pub refused_split_brain: bool,
+    pub verdict: HardwareClinicalVerdict,
+    pub value_bits: i64,
+    pub value_f64: f64,
+    pub syndrome: i64,
+    pub status: i64,
+}
+
+pub fn unwrap_silicon_safe(sk: SiliconKnowledgeF64, val_f64: f64) -> SiliconExtractResult {
+    if !sk.accepted || sk.status == 2 {
+        return SiliconExtractResult {
+            accepted: false,
+            refused_split_brain: true,
+            verdict: HardwareClinicalVerdict::RefusedHardwareSplitBrain,
+            value_bits: 0,
+            value_f64: 0.0,
+            syndrome: sk.syndrome,
+            status: sk.status,
+        }
+    }
+    SiliconExtractResult {
+        accepted: true,
+        refused_split_brain: false,
+        verdict: HardwareClinicalVerdict::AcceptedClinicalSafe,
+        value_bits: sk.raw_bits,
+        value_f64: val_f64,
+        syndrome: sk.syndrome,
+        status: sk.status,
+    }
+}
+
+pub fn syndrome_join(a: EpistemicSiliconVote, b: EpistemicSiliconVote) -> EpistemicSiliconVote {
+    let st = if a.status > b.status { a.status } else { b.status }
+    let dl = if a.disagree_limbs > b.disagree_limbs { a.disagree_limbs } else { b.disagree_limbs }
+    let lm = a.lane_mask | b.lane_mask
+    let syn = a.syndrome | b.syndrome
+    let bits = if st == 2 { 0 } else { a.voted_bits | b.voted_bits }
+    EpistemicSiliconVote {
+        voted_bits: bits,
+        syndrome: syn,
+        status: st,
+        disagree_limbs: dl,
+        lane_mask: lm,
+    }
+}
+
+pub fn syndrome_join_votes(a: EpistemicSiliconVote, b: EpistemicSiliconVote) -> EpistemicSiliconVote {
+    syndrome_join(a, b)
+}
+
+pub fn kulisch136_merge_with_syndrome(
+    dst_acc: &!Kulisch136Acc,
+    src_acc: &Kulisch136Acc,
+    dst_vote: EpistemicSiliconVote,
+    src_vote: EpistemicSiliconVote
+) -> EpistemicSiliconVote with Mut, Panic {
+    kulisch136_merge(dst_acc, src_acc)
+    let joined = syndrome_join(dst_vote, src_vote)
+    let merged_bits = if joined.status == 2 { 0 } else { kulisch136_to_bits_rn(dst_acc) }
+    EpistemicSiliconVote {
+        voted_bits: merged_bits,
+        syndrome: joined.syndrome,
+        status: joined.status,
+        disagree_limbs: joined.disagree_limbs,
+        lane_mask: joined.lane_mask,
+    }
+}
+
+pub fn kulisch136_merge_slr(dst: &!Kulisch136Acc, src: &Kulisch136Acc) with Mut, Panic {
+    kulisch136_merge(dst, src)
+}
+
+pub fn kulisch136_merge_gpu(dst: &!Kulisch136Acc, src: &Kulisch136Acc) with Mut, Panic {
+    kulisch136_merge(dst, src)
+}
+
+pub fn kulisch136_merge_shards(dst: &!Kulisch136Acc, src: &Kulisch136Acc) with Mut, Panic {
+    kulisch136_merge(dst, src)
+}
+
+pub fn silicon_observation_to_fused(
+    obs_id: i64,
+    val_f64: f64,
+    sk: SiliconKnowledgeF64,
+    source_id: i64,
+    base_u: f64
+) -> Fused {
+    let u = if !sk.accepted || sk.status == 2 {
+        1.0e150
+    } else if sk.status == 1 {
+        base_u + 1.0e-12
+    } else {
+        base_u
+    }
+    fusion_observation(obs_id, correlated_from_source(val_f64, source_id, 1.0, u))
+}
+
+pub fn condition_on_hardware_syndrome(
+    obs: Fused,
+    vote: EpistemicSiliconVote,
+    seu_prior_rate: f64,
+    regime_shift_bound: f64
+) -> Fused with Mut, Div, Panic {
+    if vote.status == 2 {
+        var bad = obs
+        bad.status = 4
+        return bad
+    }
+    var out = obs
+    let extra_var = if vote.status == 1 {
+        regime_shift_bound * regime_shift_bound + seu_prior_rate * 1.0e-6
+    } else {
+        seu_prior_rate * regime_shift_bound * regime_shift_bound
+    }
+    out.cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + extra_var)
+    out
+}
+
+pub fn fuse_syndrome_conditioned(
+    a: Fused,
+    b: Fused,
+    vote_a: EpistemicSiliconVote,
+    vote_b: EpistemicSiliconVote,
+    seu_prior_rate: f64,
+    regime_shift_bound: f64
+) -> Fused with Mut, Div, Panic {
+    let ca = condition_on_hardware_syndrome(a, vote_a, seu_prior_rate, regime_shift_bound)
+    if ca.status != 0 { return ca }
+    let cb = condition_on_hardware_syndrome(b, vote_b, seu_prior_rate, regime_shift_bound)
+    if cb.status != 0 { return cb }
+    fuse_joint2(ca, cb)
+}
+
+pub fn pbpk_clinical_verdict(
+    fused: Fused,
+    sk: SiliconKnowledgeF64,
+    mtc_threshold: f64
+) -> HardwareClinicalReport with Mut, Div, Panic {
+    if !sk.accepted || sk.status == 2 || fused.status != 0 {
+        return HardwareClinicalReport {
+            verdict: HardwareClinicalVerdict::RefusedHardwareSplitBrain,
+            verdict_code: 2,
+            estimate_value: 0.0,
+            total_variance: 1.0e300,
+            syndrome: sk.syndrome,
+            hardware_status: sk.status,
+            seu_conditioned: false,
+        }
+    }
+    let v = correlated_variance(fused.cv)
+    let est = fused.cv.value
+    var hi = est
+    if v > 0.0 {
+        var s = v
+        var it: i64 = 0
+        while it < 16 {
+            if s > 0.0 { s = 0.5 * (s + v / s) }
+            it = it + 1
+        }
+        hi = est + 2.0 * s
+    }
+    if hi > mtc_threshold {
+        return HardwareClinicalReport {
+            verdict: HardwareClinicalVerdict::RefusedClinicalToxicity,
+            verdict_code: 1,
+            estimate_value: est,
+            total_variance: v,
+            syndrome: sk.syndrome,
+            hardware_status: sk.status,
+            seu_conditioned: true,
+        }
+    }
+    HardwareClinicalReport {
+        verdict: HardwareClinicalVerdict::AcceptedClinicalSafe,
+        verdict_code: 0,
+        estimate_value: est,
+        total_variance: v,
+        syndrome: sk.syndrome,
+        hardware_status: sk.status,
+        seu_conditioned: true,
+    }
 }

@@ -29,6 +29,7 @@ import SCTriadIntegrity
 import SCZeroAxiomDotSyndrome
 import SCEpistemicSiliconTriad
 import SCPureKernelTCB
+import SCSyndromeSelectiveEpistemic
 import Epistemic
 import SecondOrderGUM
 import TypeCheckerSoundness
@@ -402,3 +403,17 @@ run_cmd do
 #print axioms Sounio.SCPureKernelTCB.ieee64_qnan_bypasses_negated_gt
 #print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_rejects_nonfinite
 #print axioms Sounio.SCPureKernelTCB.ieee64_fail_closed_gate_iff
+
+-- ADR-053: Hardware-Syndrome Selective Epistemic Conditioning (`α + γ + Silício`, `0` custom axioms, `0` sorry, `0` native_decide).
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_assoc_comm_idem
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_clean_iff
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_join_split_brain_monotone
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.merge_syndrome_homomorphism
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.seu_selection_shifts_zero_mean_error
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.syndrome_conditioning_enclosure_sound
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e421_rejects_unconditioned_seu
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e422_rejects_status0_censoring
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e423_rejects_split_brain_extraction
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e424_rejects_unsynced_merge
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.split_brain_fail_closed_preserved
+#print axioms Sounio.SCSyndromeSelectiveEpistemic.e421_e424_type_soundness
