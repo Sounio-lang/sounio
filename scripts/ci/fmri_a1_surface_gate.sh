@@ -43,10 +43,10 @@ done
 
 # 5. sabotage: flip one mid-mantissa byte of one aligned value (relative change ~ 1e-7)
 cp "$TMP_DIR/o.f64" "$TMP_DIR/s.f64"
-python3 - "$TMP_DIR/s.f64" <<'PY'
-import sys
-p = sys.argv[1]; b = bytearray(open(p, "rb").read()); b[8 * (4 * 25 + 3) + 3] ^= 0x40; open(p, "wb").write(b)
-PY
+# Bash pending port: invert bit six at the witnessed mantissa offset.
+offset=$((8 * (4 * 25 + 3) + 3))
+byte=$(od -An -tu1 -j "$offset" -N1 "$TMP_DIR/s.f64")
+printf "%b" "$(printf '\\%03o' "$((byte ^ 64))")" | dd of="$TMP_DIR/s.f64" bs=1 seek="$offset" conv=notrunc status=none
 if "$TMP_DIR/twin" func "$FX/ok.func.gii" "$FX/ok.json" 0 "$TMP_DIR/s.f64" "$TMP_DIR/o.log" >"$TMP_DIR/sab.log" 2>&1; then fail "sabotaged values accepted"; fi
 grep -q "MISMATCH aligned values" "$TMP_DIR/sab.log" || { cat "$TMP_DIR/sab.log" >&2; fail "sabotage refused for another reason"; }
 echo "[a1-gate] sabotage refused PASS"
