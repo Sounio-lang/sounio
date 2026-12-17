@@ -22063,27 +22063,33 @@ var TMR_K136_HAS_LIFT: bool = false
 var TMR_K136_EXTRACTS_VALUE: bool = false
 var TMR_K136_IN_STATUS0_GUARD: bool = false
 
-fn tmr_expr_unwrap_ref(e: &Expr) -> &Expr with Mut, Panic, Div {
-    var cur = e
-    var steps: i64 = 0
-    while steps < 4 && (*cur).kind == ExprKind::ExprUnary && ((*cur).un_op == UnaryOp::OpRef || (*cur).un_op == UnaryOp::OpRefMut) {
-        match (*cur).left {
-            Some(inner) => { cur = &(*inner) }
-            None => { break }
+// Inspect each typed Expr while its match binding is live. In a self-hosted
+// compiler returning &(*inner) from the walk can expose a dead stack slot.
+fn tmr_operand_ref(e: &Expr) -> bool with Mut, Panic, Div {
+    (*e).kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRef || (*e).un_op == UnaryOp::OpRefMut)
+}
+
+fn tmr_expr_same_at(a: &Expr, b: &Expr, da: i64, db: i64) -> bool with Mut, Panic, Div {
+    if da < 4 && tmr_operand_ref(a) {
+        match (*a).left {
+            Some(inner) => return tmr_expr_same_at(&(*inner), b, da + 1, db),
+            None => {}
         }
-        steps = steps + 1
     }
-    cur
+    if db < 4 && tmr_operand_ref(b) {
+        match (*b).left {
+            Some(inner) => return tmr_expr_same_at(a, &(*inner), da, db + 1),
+            None => {}
+        }
+    }
+    if (*a).kind != (*b).kind { return false }
+    if (*a).kind == ExprKind::ExprIdent { return name_eq((*a).name, (*b).name) }
+    if (*a).kind == ExprKind::ExprIntLit { return (*a).int_val == (*b).int_val }
+    false
 }
 
 fn tmr_expr_same(a: &Expr, b: &Expr) -> bool with Mut, Panic, Div {
-    let ua = tmr_expr_unwrap_ref(a)
-    let ub = tmr_expr_unwrap_ref(b)
-    if (*ua).kind != (*ub).kind { return false }
-    let k = (*ua).kind
-    if k == ExprKind::ExprIdent { return name_eq((*ua).name, (*ub).name) }
-    if k == ExprKind::ExprIntLit { return (*ua).int_val == (*ub).int_val }
-    false
+    tmr_expr_same_at(a, b, 0, 0)
 }
 
 fn tmr_expr_is_syndrome_or_status_call(e: &Expr) -> bool with Mut, Panic, Div {
@@ -22544,6 +22550,24 @@ fn adr049_expr_mentions_finite_guard(e: &Expr) -> bool with Mut, Panic, Div {
     false
 }
 
+// Rounding records a seal. Unaddition only reads the seal and float tables.
+fn adr049_bad_carrier(e: &Expr, rounding: bool, depth: i64) -> bool with Mut, Panic, Div {
+    if depth < 4 && tmr_operand_ref(e) {
+        match (*e).left {
+            Some(inner) => return adr049_bad_carrier(&(*inner), rounding, depth + 1),
+            None => {}
+        }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        if rounding {
+            adr049_seal_name((*e).name)
+            return false
+        }
+        return adr049_is_float_local((*e).name) || adr049_is_sealed_name((*e).name)
+    }
+    !rounding && (*e).kind == ExprKind::ExprFloatLit
+}
+
 fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Alloc, IO {
     let k = (*e).kind
     if k == ExprKind::ExprIf {
@@ -22602,10 +22626,7 @@ fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                 } else if name_eq_lit(cn, "kulisch136_to_bits_rn") {
                     match (*e).args {
                         Some(a0) => {
-                            let u = tmr_expr_unwrap_ref(&(*a0).head)
-                            if (*u).kind == ExprKind::ExprIdent {
-                                adr049_seal_name((*u).name)
-                            }
+                            adr049_bad_carrier(&(*a0).head, true, 0)
                         }
                         None => {}
                     }
@@ -22613,14 +22634,7 @@ fn adr049_chk_expr_inplace(c: *mut Checker, e: &Expr) with Mut, Panic, Div, Allo
                     var bad_carrier = false
                     match (*e).args {
                         Some(a0) => {
-                            let u = tmr_expr_unwrap_ref(&(*a0).head)
-                            if (*u).kind == ExprKind::ExprFloatLit {
-                                bad_carrier = true
-                            } else if (*u).kind == ExprKind::ExprIdent {
-                                if adr049_is_float_local((*u).name) || adr049_is_sealed_name((*u).name) {
-                                    bad_carrier = true
-                                }
-                            }
+                            bad_carrier = adr049_bad_carrier(&(*a0).head, false, 0)
                         }
                         None => {}
                     }
