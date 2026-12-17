@@ -1,6 +1,14 @@
 // Resident AR benchmark. Coefficients in exact units of 1/16.
 // State and audit layout are versioned independently of d_window.
 pub fn gpu_emit_dynamic() with IO {
+    gpu_emit_dynamic_impl(false)
+}
+
+pub fn gpu_emit_probes() with IO {
+    gpu_emit_dynamic_impl(true)
+}
+
+fn gpu_emit_dynamic_impl(probes: bool) with IO {
     println("    .version 7.8")
     println("    .target sm_89")
     println("    .address_size 64")
@@ -66,6 +74,12 @@ pub fn gpu_emit_dynamic() with IO {
     println("    mov.s64 %p1,0;")
     println("    mov.s64 %promote,0;")
     println("    mov.s64 %reject,0;")
+    if probes {
+        // Config high bits carry a fixed horizon or 1 for sequential selection.
+        println("    .reg .b32 %probe; .reg .b64 %tau; .reg .pred %seq;")
+        println("    shr.u32 %probe,%cfg,6; setp.eq.u32 %seq,%probe,1;")
+        println("    mov.s64 %tau,0;")
+    }
     println("    sample:")
     println("    ld.global.s16 %y,[%src]; add.u64 %src,%src,512;")
     println("    abs.s64 %r,%y; setp.gt.s64 %p,%r,2048; @%p mov.s64 %reject,1;")
@@ -91,7 +105,13 @@ pub fn gpu_emit_dynamic() with IO {
     println("    add.s64 %fast,%fast,%vel; @%off mov.s64 %fast,0; @%off mov.s64 %vel,0;")
     println("    add.u32 %t,%t,1; setp.eq.u32 %p,%t,64; @%p mov.s64 %e64,%sse;")
     println("    setp.eq.u32 %p,%t,250; @%p mov.s64 %e250,%sse;")
-    println("    setp.eq.u32 %p,%t,32; @!%p bra next; mov.s64 %e32,%sse; @%scalar bra next;")
+    if probes {
+        println("    setp.ne.s64 %p,%tau,0; @%p bra next;")
+        println("    setp.lt.u32 %p,%t,2; @%p bra next;")
+        println("    setp.eq.or.u32 %p,%t,%probe,%seq; @!%p bra next;")
+    } else {
+        println("    setp.eq.u32 %p,%t,32; @!%p bra next; mov.s64 %e32,%sse; @%scalar bra next;")
+    }
     println("    mul.lo.s64 %m, %k0, %xx; mad.lo.s64 %m, %j0, %xz, %m;")
     println("    shl.b64 %r, %xy, 4; sub.s64 %m, %m, %r;")
     println("    mul.lo.s64 %u, %j0, %zz; mad.lo.s64 %u, %k0, %xz, %u;")
@@ -106,7 +126,18 @@ pub fn gpu_emit_dynamic() with IO {
     println("    mul.lo.s64 %v, %k1, %xy; mad.lo.s64 %v, %j1, %zy, %v;")
     println("    shl.b64 %r, %yy, 4; sub.s64 %r, %r, %v; shl.b64 %r, %r, 4;")
     println("    mad.lo.s64 %r, %m, %k1, %r; mad.lo.s64 %p1, %u, %j1, %r;")
-    println("    @%truth bra next;")
+    if probes {
+        // Compare unrounded SSE in units of 1/256. Do not peek at t+1.
+        println("    @!%seq bra decide; setp.eq.u32 %p,%t,32; @%p bra decide;")
+        println("    setp.eq.s64 %p,%n1,0; @%p bra next;")
+        println("    min.s64 %m,%p0,%p1; max.s64 %r,%p0,%p1; sub.s64 %r,%r,%m;")
+        println("    setp.lt.s64 %p,%r,%m; @%p bra next;")
+        println("    setp.ne.s64 %q,%active,0; selp.s64 %u,%s1,%s0,%q; shl.b64 %u,%u,11;")
+        println("    setp.le.s64 %p,%r,%u; @%p bra next;")
+        println("    decide: cvt.u64.u32 %tau,%t; mov.s64 %e32,%sse;")
+    } else {
+        println("    @%truth bra next;")
+    }
     println("    mov.s64 %best, 9223372036854775807; mov.s64 %k, -32; mov.s64 %j, -16;")
     println("    fitProbe:")
     println("    mul.lo.s64 %m, %k, %xx; mad.lo.s64 %m, %j, %xz, %m;")
@@ -123,7 +154,11 @@ pub fn gpu_emit_dynamic() with IO {
     println("    setp.lt.s64 %p,%p1,%p0; setp.ne.and.s64 %p,%n1,0,%p; selp.s64 %choice,1,0,%p;")
     println("    selp.s64 %loss,%p1,%p0,%p; selp.s64 %pk,%k1,%k0,%p; selp.s64 %pj,%j1,%j0,%p;")
     println("    setp.ne.s64 %q,%active,0; selp.s64 %sigma,%s1,%s0,%q;")
-    println("    shl.b64 %r,%sigma,13; mad.lo.s64 %r,%best,2,%r; setp.gt.s64 %b,%loss,%r;")
+    if probes {
+        println("    mul.lo.s64 %r,%sigma,%tau; shl.b64 %r,%r,8; mad.lo.s64 %r,%best,2,%r; setp.gt.s64 %b,%loss,%r;")
+    } else {
+        println("    shl.b64 %r,%sigma,13; mad.lo.s64 %r,%best,2,%r; setp.gt.s64 %b,%loss,%r;")
+    }
     println("    setp.eq.or.s64 %b,%n0,0,%b; @%b mov.s64 %fresh,1;")
     println("    setp.ne.s64 %p,%n0,0; setp.ne.and.u32 %p,%mode,2,%p; @%b selp.s64 %choice,1,0,%p;")
     println("    setp.ne.or.s64 %q,%active,%choice,%b; @%q mov.s64 %fast,0; @%q mov.s64 %vel,0;")
@@ -264,7 +299,8 @@ pub fn gpu_emit_dynamic() with IO {
     println("    st.global.s64 [%out+120], %w;")
     println("    st.global.s64 [%out+128], %ev;")
     println("    st.global.s64 [%out+136], %e32;")
-    println("    st.global.s64 [%out+144], %e64;")
+    if probes { println("    st.global.s64 [%out+144], %tau;") }
+    else { println("    st.global.s64 [%out+144], %e64;") }
     println("    st.global.s64 [%out+152], %e250;")
     println("    st.global.s64 [%out+160], %sse;")
     println("    st.global.s64 [%out+168], %l0;")

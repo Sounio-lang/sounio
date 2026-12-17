@@ -77,6 +77,8 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
     auto &[k0,j0,n0,s0,k1,j1,n1,s1,active,count,x,z,vel,fast,ema,w,ev]=s;
     if(!w)ema=1024;
     int mode=cfg&7;
+    int probe=cfg>>6;
+    bool decided=false;
     bool dyn=mode>=2, locked=cfg&16, fresh=false;
     I gate=w?max(32LL,6*ema/256):1024,cap=w?max(16LL,ema/64):1024;
     I sum=0,up=0,down=0,initial=fast;
@@ -109,16 +111,27 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
             I v=abs(err)<=lim?(err+8)>>4:(err+4*vel+4)>>3;
             fast+=vel+v;vel=v;
         }
-        if(t==63)a[18]=e;
+        if(!probe && t==63)a[18]=e;
         if(t==249)a[19]=e;
-        if(t!=31)continue;
+        if(decided)continue;
+        int age=t+1;
+        if(probe==1) {
+            if(age<2)continue;
+            if(age<32){
+                if(!n1)continue;
+                I u=stat.loss(m[0]),v=stat.loss(m[1]);
+                if(max(u,v)<2*min(u,v) || abs(u-v)<=8*256*(active?s1:s0))continue;
+            }
+        } else if(age!=(probe?probe:32))continue;
+        decided=true;
+        if(probe)a[18]=age;
         a[17]=e;
         if(!dyn)continue;
         p0=stat.loss(m[0]); p1=stat.loss(m[1]);
         if(mode==5)continue;
         Model refit=stat.fit();
         choice=n1 && p1<p0;
-        I threshold=2*stat.loss(refit)+32*256*(active?s1:s0);
+        I threshold=2*stat.loss(refit)+age*256*(active?s1:s0);
         fresh=!n0 || stat.loss(m[choice])>threshold;
         if(fresh)choice=n0 && mode!=2;
         bool change=fresh || choice!=active;
@@ -126,6 +139,7 @@ static Row run(S &s,const Y *table,int n,int cfg,const Y *latent,Audit &audit) {
         pred=(fresh || (change && mode==3))?refit:m[choice];
         if(change)fast=vel=0;
     }
+    assert(decided);
     a[28]=pred.k;a[29]=pred.j;a[30]=x;a[31]=fast;
     if(cfg&32)reject=trip && 2*max(up,down)<=n;
     if(dyn){l0=stat.loss(m[0]);l1=stat.loss(m[1]);}
@@ -275,6 +289,23 @@ struct Result {
 };
 int main(int argc,char **argv){
     if(argc==1){tests();return 0;}
+    if(argc==2 && !strcmp(argv[1],"probe-tests")){
+        // Perturb the entire suffix after the stopping time, including t+1.
+        vector<Y> y(252*256);
+        for(int policy:{1,2,4,8,16,32})for(int v:{3,4})for(int id=0;id<100;id++){
+            S init={32,-16,1,1,14,-16,1,1,0,0,10,15,0,0,1024,1,0};
+            if(id==0)init[6]=0;
+            if(id==1)init[4]=32;
+            for(int t=0;t<250;t++)y[(t+2)*256]=int(mix(id*1000+t)%2001)-1000;
+            Audit a; S s=init;
+            auto r=run(s,y.data(),250,64*policy+v,nullptr,a);
+            if(id<2 && policy==1)assert(r[18]==32);
+            for(int t=r[18];t<250;t++)y[(t+2)*256]=1500;
+            auto q=run(init,y.data(),250,64*policy+v,nullptr,a);
+            for(int j:{17,18,23,24,25,28,29})assert(r[j]==q[j]);
+        }
+        fprintf(stderr,"PREFIX_PASS 1200\n");return 0;
+    }
     int n=atoi(argv[1]),cfg=atoi(argv[5]),timed=atoi(argv[6]),rev=atoi(argv[7]);
     Panel p{atoi(argv[2]),n,atoi(argv[3]),atoi(argv[4]),n==250?256:250};
     if(cfg<0){generate(p);return 0;}
@@ -304,7 +335,7 @@ int main(int argc,char **argv){
                 if(branch && !u){
                     Audit extra;
                     fork[i]=run(copy,tab,n,cfg-1,nullptr,extra);
-                    assert(fork[i][17]==row[17] && fork[i][25]==row[25]);
+                    assert(fork[i][17]==row[17] && fork[i][25]==row[25] && (!(cfg>>6) || fork[i][18]==row[18]));
                 }
                 if((cfg&7)==4 && !t && (r==2||r==3)){
                     Audit extra;
