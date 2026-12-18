@@ -27,8 +27,8 @@ The tree notation below is the textual form of this graph, and it is the form th
 ## 2. Grammar
 
 ```
-e ::= n                          integer / f64 literal
-    | knight(s, lo, hi)          named Knightian source s with declared bounds
+e ::= n                          integer literal (Lean coefficient domain)
+    | knight(s, lo, hi, id)          named Knightian source s with declared bounds
     | gauss(s, sd)               named aleatory source s (GUM standard uncertainty)
     | x                          variable
     | let x = e in e             sharing (one node, many uses)
@@ -37,7 +37,7 @@ e ::= n                          integer / f64 literal
     | e *ₙ e                     bilinear at node n (may create a residue)
     | f@ₛ(e)                     call of an analysed function at call site s
     | opaque f(e)                call summarised as Unknown (recursion, extern)
-    | require(e)                 precise requirement: no Knightian source (E230/E313/E314)
+    | require(e)                 precise requirement: no live Knightian term (E230/E313/E314)
     | requireExact(e)            exact requirement: no source at all
     | (e, e)                     aggregate (pairs in the Lean fragment)
     | e.fᵢ                       field projection (e.0, e.1 in the Lean fragment)
@@ -48,48 +48,55 @@ Function bodies are SC expressions whose parameters are variables. Every functio
 ## 3. Sources and canonical identity
 
 ```
-src ::= named(s)                     declared in source text; identified by name s
-      | fresh(n, π)                  residue of bilinear node n under call path π
-π   ::= [] | s :: π                  call path, innermost call site first
+src ::= quantity(n) | occurrence(n,key) | fresh(n,π)
+id  ::= quantity | occurrence(key)
+key ::= io(digest,row) | author(label)
+π   ::= [] | site :: π
 ```
 
-- `named(s)` is the same source wherever it appears: in any module, and in either import order. Its bounds are part of its declaration. Two declarations of `s` with different bounds, or with `lo > hi`, are refused (E314).
-- `fresh(n, π)` is new **per instance**. The residue that node `n` creates in the body of `f` differs between call sites `s₁` and `s₂`, because `π` differs. This is what makes "two calls that create fresh residues do not cancel" hold.
+Names, keys, nodes and sites use natural numbers. Knight chooses the source by applying its identity to its name. Gauss uses quantity(n). The whole-program Knight declaration table checks bounds by name across identities and keys, independently of import order (E314). Knight also checks lo ≤ hi locally. Only quantities and io occurrences can cancel by identity. A fresh residue is identified by its node and the entire path, innermost site first.
 - Canonical ids (ADR-032 decision 3) are what step 2 must produce: the node id `n` from the parser and the call site `s`. They must not depend on module load order.
 
 ## 4. Types and typing rules
 
 ```
 S ::= Known(S)   (S a finite set of sources)   |   Unknown
-τ ::= num | Knowledge[A; K] | (τ, τ)
+τ ::= num | Knowledge[A;K;f] | (τ,τ)
+f ::= none | some [(src,integer), ...]
 ```
 
-A Knowledge type carries two sets of the lattice ordered `Known(S) ⊑ Known(S ∪ T) ⊑ Unknown`:
-- **A**, the aleatory sources, which GUM propagates;
-- **K**, the Knightian sources, which are unknown but bounded.
+Write ∅ for Known(empty), U for Unknown and T(A,K,f) for Knowledge. Join is extensional union (Lean concatenates representation lists), with U absorbing. Forms are ordered raw lists. Concatenation and coefficient scaling lift strictly over none. To test liveness, sum coefficients by source for releasing identities, retaining each non-releasing coefficient separately. Any nonzero result is live. Normalization for this test never edits the type.
 
-The join `⊔` is set union on `Known`, and `Unknown` absorbs. `Known(∅)` means no source of that kind.
-
-The judgement is `Γ; π ⊢ e : τ`. The call path `π` enters the judgement because fresh sources are instantiated per call path. Below, `K[a;k]` abbreviates `Knowledge[a; k]`.
+In the judgement Γ;π ⊢ e : τ the following rows give operand premises and the resulting type. Unlisted operand shapes fail.
 
 | Rule | Premises | Conclusion |
 |---|---|---|
-| Lit | | `Γ; π ⊢ n : num` |
-| Knight | `lo ≤ hi` | `Γ; π ⊢ knight(s,lo,hi) : K[∅; {named s}]` |
-| Gauss | | `Γ; π ⊢ gauss(s,sd) : K[{named s}; ∅]` |
-| Var | `Γ(x) = τ` | `Γ; π ⊢ x : τ` |
-| Let | `Γ; π ⊢ e₁ : τ₁`, `Γ,x:τ₁; π ⊢ e₂ : τ` | `Γ; π ⊢ let x = e₁ in e₂ : τ` |
-| Add/Sub | `τ₁, τ₂` | `num ⊕ num = num`; `num ⊕ K[a;k] = K[a;k]`; `K[a;k] ⊕ K[a';k'] = K[a ⊔ a'; k ⊔ k']` |
-| Scale | `Γ; π ⊢ e : τ`, `τ` not a pair | `Γ; π ⊢ c * e : τ` |
-| Mul | `τ₁, τ₂` | as Add, except `K[a;k] ⊗ₙ K[a';k'] = K[a ⊔ a' ⊔ r; k ⊔ k' ⊔ r]` with `r = {fresh(n,π)}`. The `⊔ r` on A is dropped when all four sets are `Known(∅)`: no source reaches the product, so no residue is created and the product is exact. The `⊔ r` on K is dropped when `k = k' = Known(∅)`, because then no Knightian term reaches the product. Both conditions depend only on which sources reach the operands, never on the shape of the type (source-driven residue, 2026-12-04). |
-| Pair | `Γ; π ⊢ e₁ : τ₁`, `Γ; π ⊢ e₂ : τ₂` | `Γ; π ⊢ (e₁, e₂) : (τ₁, τ₂)` |
-| Proj | `Γ; π ⊢ e : (τ₁, τ₂)` | `Γ; π ⊢ e.0 : τ₁`, `Γ; π ⊢ e.1 : τ₂` |
-| Call | `Γ; π ⊢ e : τₐ`, `x:τₐ; s::π ⊢ body_f : τ` | `Γ; π ⊢ f@ₛ(e) : τ` |
-| Opaque | `Γ; π ⊢ e : τₐ` | `Γ; π ⊢ opaque f(e) : K[Unknown; Unknown]` |
-| Require | `Γ; π ⊢ e : num` or `K[a; ∅]` | `Γ; π ⊢ require(e) : num` |
-| RequireExact | `Γ; π ⊢ e : num` or `K[∅; ∅]` | `Γ; π ⊢ requireExact(e) : num` |
+| Lit | integer | num |
+| Knight | consistent declarations, lo ≤ hi, source h selected by id | T(∅,{h},some [(h,1)]) |
+| Gauss | source h = quantity(s) | T({h},∅,some []) |
+| Var | x bound | Γ(x) |
+| Let | type initializer, then body under Γ extended with its type | body type |
+| Add/Sub | for subtraction first scale the right type by −1 | two nums give num, one num forwards the other scalar, two tracked operands join each set and concatenate forms left to right |
+| Scale | literal integer and scalar | num stays num, tracked retains sets and scales its form |
+| Mul | node n, scalar operands | two nums give num. One num forwards tracked sets and retains only some [] (all other forms become none). Two tracked operands with all sets empty give T(∅,∅,some []). Otherwise join each set with its counterpart, add fresh(n,π) to A and also to K unless both K inputs are empty. Result form is some [] iff both raw forms are some [], otherwise none. |
+| Pair | both operands typed | pair of their types |
+| Proj | pair | selected component type |
+| Call | argument typed, body typed with only its parameter bound to the argument type under site::π | body type |
+| Opaque | argument typed | T(U,U,none) |
+| Require | num or tracked with K empty or a known non-live form | num |
+| RequireExact | num or tracked with A and K both empty | num |
 
-`require` has no rule for a non-empty or `Unknown` K set. `requireExact` has none for a non-empty or `Unknown` A or K set. The checker refuses those, with E230, E313 or E314 depending on the surface construct.
+**Scalar boundary (#3944).** These are separate checks over ScalarTy in Lean, outside Expr and the sc_sound induction. num embeds as exact, Knowledge as tracked. A discarded scalar carries the nonempty reason and center, with empty source sets and no terms. Pairs do not embed.
+
+| Boundary | Premises | Result |
+|---|---|---|
+| Drop | checked scalar, supplied nonempty reason | discarded(reason), otherwise E351 |
+| Precise / exact | discarded(reason) | precise admits it, exact refuses E352 |
+| Truncate | scalar, declared method | accept |
+| Truncate | unresolved method name | E353 |
+| Truncate | omitted method | E350 if either set is known nonempty, including zero-coefficient terms. Otherwise if either set is Unknown, check actual terms at runtime (E350 on any term). Otherwise accept. |
+
+A variance shadow is selected iff some operand has a known nonempty set. D25 measure(center,name,sd) rejects literal sd=0 before constructing Lit + Gauss (diagnostic unnumbered in Lean). The core Gauss constructor itself has no such guard.
 
 **Summaries.** The Call rule types the callee's body under the extended path `s::π`. A summary is a memoised form of that rule: the parameter sets it forwards, the named sources it declares, and the fresh nodes that the call site instantiates with `s`. The Lean fragment uses the rule itself. Proving the summary-as-data form equal to it is NOT ESTABLISHED (§5).
 
@@ -105,9 +112,9 @@ The judgement is `Γ; π ⊢ e : τ`. The call path `π` enters the judgement be
 - Calls to earlier-defined functions, instantiated per call path, and `opaque` calls.
 - `require` (no Knightian term that is not provably zero, §5.1) and `requireExact` (no source at all).
 
-Runtime values are affine forms: a centre plus terms `(src, lo, hi, coefficient, kind)`, where kind is aleatory or Knightian, plus pairs of values. The types carry two sets per Knowledge value, A and K. A runtime term must lie in the static set of its own kind.
+Runtime values are affine forms: a centre plus terms `(src, lo, hi, coefficient, kind)`, where kind is aleatory or Knightian, plus pairs of values. The types carry A, K and the optional raw Knightian form. A runtime term must lie in the static set of its own kind.
 
-The residue of a bilinear node is **source-driven** (2026-12-04). At run time it is created only when at least one operand carries a term; a product of two term-free values is exact. Statically it enters A unless all four input sets are `Known(∅)`, and it enters K as well unless both operands' K sets are `Known(∅)`, in which case no Knightian term can reach the product. Until 2026-12-04 the rule was shape-driven: any product of two Knowledge values created a zero-width residue and typed it in A. The change makes one source summary serve every instantiation of a generic, whether a type parameter becomes `num` or `Knowledge` (ADR-033, decision 10). In closed programs of this fragment it is invisible, because no expression produces a `K[∅; ∅]` value; it shows on open terms, which the examples at the end of `SCCore.lean` exercise. Evaluation is big-step with fuel. A runtime `conflict` check refuses a term list that holds two Knightian terms of one named source with different bounds.
+The residue of a bilinear node is **source-driven** (2026-12-04). At run time it is created only when at least one operand carries a term; a product of two term-free values is exact. Statically it enters A unless all four input sets are `Known(∅)`, and it enters K as well unless both operands' K sets are `Known(∅)`, in which case no Knightian term can reach the product. Until 2026-12-04 the rule was shape-driven: any product of two Knowledge values created a zero-width residue and typed it in A. The change makes one source summary serve every instantiation of a generic, whether a type parameter becomes `num` or `Knowledge` (ADR-033, decision 10). In closed programs of this fragment it is invisible, because no closed Expr produces tracked empty sets; it shows on open terms, which the examples at the end of `SCCore.lean` exercise. Evaluation is big-step with fuel. A runtime `conflict` check refuses a term list that holds two Knightian terms of one named source with different bounds.
 
 **Not covered** (each stated, none hidden):
 - **Summaries as data.** The fragment types a call by instantiating the callee's body under the call path. A summary is a memoised form of that rule, but the bilinear rule branches on whether the argument's K set is empty. A summary therefore has to carry that condition symbolically. Proving it equal to body instantiation is open: NOT ESTABLISHED.
@@ -119,7 +126,7 @@ The residue of a bilinear node is **source-driven** (2026-12-04). At run time it
 
 | Theorem | Statement | `#print axioms` |
 |---|---|---|
-| `sc_sound` — (a) | If `typeOf … e = some τ` and the environment's values have their types, then `eval` either runs out of fuel or returns `v` with `HasTy v τ`: every runtime term lies in the static set of its kind. So evaluation is never `stuck`, never `imprecise` and never `conflict`. | propext, Quot.sound |
+| `sc_sound` — (a) | If `typeOf … e = some τ` and the environment's values have their types, then `eval` either runs out of fuel or returns `v` with `HasTy v τ`: every runtime term lies in the static set of its kind. So evaluation is never `stuck`, never `imprecise` and never `conflict` under consistent declarations and an admissible oracle. | propext, Quot.sound |
 | `require_never_imprecise` — (b, E230) | A `require` the checker types never fails at run time as imprecise. | propext, Quot.sound |
 | `requireExact_never_imprecise` — (b) | Neither does a typed `requireExact`. | propext, Quot.sound |
 | `consistent_never_conflict` — (b, E314) | If the program's named-bound table is consistent, no runtime term list holds two Knightian terms of one named source with different bounds. | propext, Quot.sound |
@@ -180,13 +187,83 @@ Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or t
 
 | Obligation | Status |
 |---|---|
-| Repeated identity calls preserve one shared source | ESTABLISHED in the fragment: a kernel-checked `example` (`id(k) - id(k)` carries two terms of `named 3`, coefficients `+1` and `−1`). In the compiler: #3748's `ident_repeated_id_e230` and #3741's `epi006_knight_same`. |
+| Repeated identity calls preserve one shared source | ESTABLISHED in the fragment: a kernel-checked `example` (`id(k) - id(k)` carries two terms of `quantity 3`, coefficients `+1` and `−1`). In the compiler: #3748's `ident_repeated_id_e230` and #3741's `epi006_knight_same`. |
 | Two calls that create fresh residues do not cancel | ESTABLISHED in the fragment (`fresh 7 [1] ≠ fresh 7 [2]`; residues are instantiated per call path). In the compiler: OBSERVED on #3748, `ident_fresh_per_call_no_cancel`. |
 | Imported named source: same bounds agree, conflicting bounds refuse (E314) | ESTABLISHED: the `consistentB` examples plus `consistent_never_conflict`. Surface witness: `epi006_knight_import_conflict` (#3741). |
 | `Unknown` (recursion) does not satisfy a precise requirement | ESTABLISHED: `opaque_refused_at_require`. |
-| Reordering imports leaves identities and results unchanged | ESTABLISHED for E314 (`consistent_perm`), and by construction for `named(s)`. For `fresh(n,π)` it depends on canonical node ids that do not depend on load order (step 2). In the compiler: OBSERVED on #3748, `ident_import_order_ab/ba`. |
+| Reordering imports leaves identities and results unchanged | ESTABLISHED for E314 (`consistent_perm`), and by construction for declared identities. For `fresh(n,π)` it depends on canonical node ids that do not depend on load order (step 2). In the compiler: OBSERVED on #3748, `ident_import_order_ab/ba`. |
 | A field projection carries the field's set | ESTABLISHED in the fragment: `proj_carries_field_set`, plus the witness `require (snd ⟨knight 3, 7⟩)` accepted while `require (fst …)` is refused. In the compiler: OBSERVED on #3748, `ident_struct_field_projection_precise`. |
 | A and K are kept apart; an aleatory value meets `require` but not `requireExact` | ESTABLISHED in the fragment: the `typeOf` examples for `k3 + g5`, `require g5`, `requireExact g5`, and the square of an aleatory value (whose residue stays in A). |
 | A type-correct, value-changing rewrite passes Core Lint and fails semantic refinement | Needs Core Lint and theorem (d). NOT ESTABLISHED; depends on step 2. |
+| Generic type application, repeated evidence checks and path substitution agree across three implementations | NOT ESTABLISHED |
+| Contract checking, hole refusals and instance preservation (e) | NOT ESTABLISHED |
 
 Decision 3 of ADR-032 asks for (a) and (b) to be closed before step 3. Both are closed **for this fragment**, including fields, which step 3 lowers first. Summaries as data are the remaining extension before step 3's call construct.
+
+## 7. Generic extension
+
+P1 specifies elaborated SC. Decision 3 solves metavariables upstream. Decision 4 checks every item, including unused templates, before specialization. A template parameter is a rigid type, never inferred from a use. An impl supplies code for a summary hole. Its body cannot strengthen the summary visible to callers.
+
+| Rule | Premises | Conclusion |
+|---|---|---|
+| Bound | fresh bound name, distinct methods, well-scoped signatures | register a nominal bound and one hole per qualified method per constrained parameter |
+| Impl | closed receiver type, unique (bound,type), exactly the declared methods, each body checks with only x bound to its declared input after Self substitution | register dictionary after all result shapes and contracts pass, otherwise refuse here (E315) |
+| Evidence | for a rigid argument its binder lists B, for a closed argument the earlier impl table contains (B,t) | t satisfies B. No structural or blanket instances |
+| Abstract | distinct fresh type parameters, bounds in scope, body checks with these rigid types and its single annotated parameter | bind function to the inferred result type expression with its path parameter and method holes |
+| Apply | equal arity, Evidence for **every** listed bound of **every** explicit argument on each application, operand type equals substituted parameter type | instantiate the checked result by simultaneous capture-free substitution and path replacement πbody := site::π. Failed evidence is E315 |
+| Method | Evidence for dispatch type and qualified bound, operand type equals substituted method input | use the contract transfer below at every use of this hole, including closed dispatch |
+
+Only item binders introduce type variables. A bare variable admits Var, Let, forwarding, method dispatch and pairing. Proj requires a visible pair. Scalar operations require visible scalar types. Check without enumerating future impls. Substitution replaces leaves in types (recursively in pairs) and replaces the abstract path tail in fresh identities. A type argument pushes no site. Only the ordinary value call pushes one. A hole owns no fresh identity visible to its caller. Forwarding a type variable therefore preserves its entire substituted type including a discard trace. Checking an instance never reruns a refused template with extra information.
+
+**Contracts.** Method inputs are ordinary types with optional Self leaves. Results are either ordinary types (structural equality after substitution, including all epistemic fields), or the existential result signature `tracked` for any Knowledge result. Contracts are allowed only on `tracked`; decision 10's source-summary holes apply to that result. An ordinary result constrains the implementation shape and type, but the caller sees seal(result): replace every Knowledge leaf by (U,U,none), preserve num and D, and recurse over pairs. On a rigid variable keep seal(a) symbolic and opaque to scalar and pair rules. Substitution commutes with seal, and seal(seal(t)) = seal(t). A signature alone therefore cannot transmit a tracked form or support cancellation. Impl checks ordinary result equality before sealing. At an existential result the impl check is shape plus the contract table below.
+
+| tracked result contract | caller sees (A,K,f) | impl must prove from its inferred tracked result |
+|---|---|---|
+| omitted | (U,U,none) | any tracked result |
+| NoK | (U,∅,none) | K = ∅ |
+| Exact | (∅,∅,some []) | A = K = ∅ (empty K excludes all runtime Knightian terms) |
+| PreservesNoK | NoK when the input is num, discarded or tracked with empty K, otherwise omitted | same conditional obligation using the declared instantiated input |
+
+The conditional is evaluated during template checking and its branch is frozen. A rigid input gives no empty-K evidence. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
+
+**Obligation (e).** Never export a more precise instance than the substituted template. In particular the cancellation witness would pass if specialized by inlining its identity implementation. Its template refusal survives. Type substitution can reveal the type of a forwarded parameter, exactly as specified by the template. It cannot recover information hidden by a hole.
+
+### Wire grammar for the witness corpus
+
+UTF-8 restricted to ASCII, LF line endings. Skip space, tab, CR and LF between tokens. No comments except the mandatory first line, exactly `# G0` or `# G1`. G0 tests type abstraction/application/evidence, G1 method summaries. Maximal tokens: identifiers match `[A-Za-z_][A-Za-z_0-9]*`, naturals N match `0|[1-9][0-9]*`, I is an optional minus then N. Strings Q are double-quoted printable ASCII excluding quote and backslash, without escapes. Lowercase and uppercase word terminals in quotes are reserved wherever the grammar expects an identifier, except declared in a truncation method slot. The contextual source prefixes q,i,a,r are ordinary names outside source syntax. A name cannot be a whole reserved word. Punctuation is literal, including the two-character arrow. In this EBNF quotes denote tokens, braces repetition, brackets optionality, slash alternatives. Lists separated by commas are nonempty unless explicitly optional.
+
+```
+file = {item} "run" e EOF
+item = "fn" name "<" param {"," param} ">" "(" name ":" t ")" "=" e
+     / "bound" name "{" method {";" method} "}"
+     / "impl" name "for" t "{" name "=" e {";" name "=" e} "}"
+param = name [":" name {"+" name}]
+method = name ":" t "->" (t / "tracked") [";" "contract" C]
+C = "NoK" / "Exact" / "PreservesNoK"
+t = "num" / name / "Self" / "(" t "," t ")" / "D" "(" Q ")"
+  / "K" "[" set ";" set ";" form "]"
+set = "?" / "{" [src {"," src}] "}"
+form = "?" / "[" [src ":" I {"," src ":" I}] "]"
+src = "q" N / "i" N "." N "." N / "a" N "." N / "r" N "[" [N {"," N}] "]"
+e = I / name / "knight" "(" N "," I "," I "," id ")" / "gauss" "(" N "," I ")"
+  / "let" name "=" e "in" e / "(" e ("+" / "-" / ",") e ")"
+  / "scale" "(" I "," e ")" / "mul" "(" N "," e "," e ")"
+  / ("fst" / "snd" / "require" / "requireExact" / "opaque") "(" e ")"
+  / name "@" N "[" t {"," t} "]" "(" e ")"
+  / name "." name "[" t "]" "(" e ")"
+  / "drop" "(" e ["," Q] ")" / "trunc" "(" e ["," name] ")"
+  / "independentAdd" "(" e "," e ")" / "runtimeMix" "(" e "," e ")"
+id = "quantity" / "io" "(" N "," N ")" / "author" "(" N ")"
+```
+
+In src position the tag and first number are one compact token (q2, i3, a0, r7); subsequent fields denote digest and row, author label, or path respectively. Names are case-sensitive. Self is local to method signatures. Bodies see earlier items only. One namespace per kind of item, no duplicates. Sites and product nodes are explicit, unique per syntactic occurrence within their respective namespaces. Impl method x is implicit. For multiple methods the semicolon followed by contract belongs to the preceding signature. Use one dictionary key per structurally equal closed type, with extensional set equality but ordered raw form equality. Use no implicit coercions.
+
+Drop returns D(reason). Precise admission of D yields num at the core requirement boundary; the original operand retains D. Trunc denotes the #3944 **check** and returns its operand type on static admission (including a residual runtime check). Only method name declared resolves (the name slot here admits that spelling). Opaque denotes the anonymous unknown oracle. Two explicit surface-boundary checks exercise diagnostic provenance without changing core Add: independentAdd requires tracked operands with known disjoint A sets, otherwise E230; on success apply Add. runtimeMix marks a runtime num operand mixed with tracked data, refused E313 (tracked first, num second). Ordinary Add remains the Lean operation.
+
+Check global Knight consistency first, then items in file order, then run under the empty path. Within each rule check children left to right; at Apply check evidence before the value operand. If an obligation has no evidence, including for an open composite dispatch type, it fails. Check impl methods and bounds in written order. The same x may shadow an outer value binding; bound names, functions and type parameters are resolved lexically in their respective namespaces. RequireExact on a rigid input fails E230. Failed Require on tracked yields E314; failed RequireExact on tracked yields E230 (source erasure). Use E314 for a precision requirement on a rigid type lacking a guarantee, E315 for other type, signature, arity, declaration or scope failures. A malformed token stream, duplicate site/node, or ill-formed type annotation is outside the conformance corpus. Annotation sources in a known raw form must belong to K. D reasons must be nonempty. All tests are static.
+
+The sibling .expect contains exactly one ASCII LF-terminated line, either `refused CODE` or `typed TYPE`. Print types with the grammar tokens above, no whitespace, minimal decimal integers (zero prints 0). Sort sets by constructor q,i,a,r then by numeric fields left to right, paths lexicographically with shorter prefixes first. Deduplicate sets. Preserve raw form order, multiplicity, signs and zeros; never print the normalized release test. The reason string is printed verbatim.
+
+For opaque rigid seal results, equality is syntactic after applying the stated seal equations. No subtyping or implicit widening is available. Fresh path tails scope over results constructed by the body, never over types imported with its argument.
+
+The arithmetic rows operate on num and Knowledge only. D may be passed, paired, projected, checked or discarded again. No arithmetic coercion from D exists. Check each function body once under a fresh symbolic path tail. An impl ordinary result comparison or contract check must hold for every path (a symbolic fresh(n,π) cannot equal a closed path constant). Shape errors in Require/RequireExact on pairs are E315. Parentheses in expression syntax delimit a binary operation or pair only. A file has no imports or implicit final expression.
