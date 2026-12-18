@@ -33,9 +33,9 @@ The modular directory layout most readers expect —
 — is now the source for the checked x86-64 Madaros prebuilt (`bin/madaros-linux-x86_64`). The 2-stage bootstrap recipe below remains the legacy seed/escape-hatch path and uses `lean_single.sio` exclusively:
 
 ```bash
-./bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio /tmp/souc-stage1
+./bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio /tmp/souc-stage1
 /tmp/souc-stage1 self-hosted/compiler/lean_single.sio /tmp/souc-stage2
-cp /tmp/souc-stage2 bin/souc-linux-x86_64
+cp /tmp/souc-stage2 bin/souc-lean-single-x86_64
 ```
 
 ### Implication for contributors

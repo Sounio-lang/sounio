@@ -25,7 +25,7 @@ grep -q "PASS kaxi_self_check" "$SELF_CHECK_LOG"
 echo "kretikos_kaxi_gate: end-to-end-sim"
 E2E_LOG="$OUT_DIR/kaxi_end_to_end.out"
 E2E_ELF="$OUT_DIR/kaxi_end_to_end.elf"
-"$ROOT_DIR/bin/souc-linux-x86_64" "$ROOT_DIR/self-hosted/gpu/test_kaxi_driver.sio" "$E2E_ELF" >"$E2E_LOG" 2>&1 || {
+"$ROOT_DIR/bin/souc-lean-single-x86_64" "$ROOT_DIR/self-hosted/gpu/test_kaxi_driver.sio" "$E2E_ELF" >"$E2E_LOG" 2>&1 || {
   cat "$E2E_LOG"
   echo "kretikos_kaxi_gate: end-to-end-sim compile FAILED"
   exit 1

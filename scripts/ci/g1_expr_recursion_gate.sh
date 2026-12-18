@@ -19,7 +19,7 @@
 #
 # USAGE:  scripts/ci/g1_expr_recursion_gate.sh [path-to-mc.elf]
 #   mc.elf defaults to .dbg/mc.elf; build it with:
-#     bin/souc self-hosted/compiler/main.sio .dbg/mc.elf
+#     SOUNIO_SOUC_ENGINE=lean_single bin/souc self-hosted/compiler/main.sio .dbg/mc.elf
 #
 # EXIT: 0 = PASS (bounded), 1 = FAIL (runaway recursion still present), 2 = setup error.
 
@@ -29,7 +29,7 @@ MC="${1:-$ROOT/.dbg/mc.elf}"
 
 if [ ! -x "$MC" ]; then
     echo "SETUP ERROR: mc.elf not found/executable at: $MC" >&2
-    echo "  build it: bin/souc self-hosted/compiler/main.sio .dbg/mc.elf && chmod +x .dbg/mc.elf" >&2
+    echo "  build it: SOUNIO_SOUC_ENGINE=lean_single bin/souc self-hosted/compiler/main.sio .dbg/mc.elf && chmod +x .dbg/mc.elf" >&2
     exit 2
 fi
 

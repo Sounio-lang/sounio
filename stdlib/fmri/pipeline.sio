@@ -8,37 +8,20 @@
 //
 // Based on fMRIPrep best practices.
 
-// Math helpers inlined
+use math::pure::{abs, cos, pi, sqrt}
 
 fn abs_f64(x: f64) -> f64 {
-    if x < 0.0 { 0.0 - x } else { x }
+    abs(x)
 }
 
-fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
-    var r = x
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r
+fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+    sqrt(x)
 }
 
-fn PI() -> f64 { 3.14159265358979323846 }
+fn PI() -> f64 { pi() }
 
-fn cos_f64(x: f64) -> f64 {
-    // Taylor series: 1 - x^2/2! + x^4/4! - x^6/6! + x^8/8!
-    let x2 = x * x
-    let x4 = x2 * x2
-    let x6 = x4 * x2
-    let x8 = x6 * x2
-    1.0 - x2 / 2.0 + x4 / 24.0 - x6 / 720.0 + x8 / 40320.0
+fn cos_f64(x: f64) -> f64 with Mut, Div, Panic {
+    cos(x)
 }
 
 // ============================================================================
@@ -134,69 +117,55 @@ fn calculate_fd_timeseries(
 // HIGH-PASS FILTERING
 // ============================================================================
 
-// Apply DCT-based high-pass filter to timeseries
-fn highpass_dct(ts: [f64; 500], n: i64, cutoff_hz: f64, tr: f64) -> [f64; 500] {
+// Apply SPM12 DCT-II high-pass filter to timeseries (ADR-036 S1)
+fn highpass_dct(ts: [f64; 500], n: i64, cutoff_hz: f64, tr: f64) -> [f64; 500] with Mut, Div, Panic {
+    if n <= 0 || n > 500 || cutoff_hz <= 0.0 || tr <= 0.0 {
+        return ts
+    }
     var result = ts
 
-    // Number of DCT components to remove
-    let n_basis = (1.0 / (2.0 * cutoff_hz * tr)) as i64 + 1
+    // K = floor(2 * N * TR * cutoff_hz) + 1 (including DC k = 0)
+    var k_max = (2.0 * (n as f64) * tr * cutoff_hz) as i64 + 1
+    if k_max > n { k_max = n }
 
-    // Compute mean
-    var mean: f64 = 0.0
+    let nf = n as f64
+    let pi_val = PI()
+    let c0_scale = sqrt_f64(1.0 / nf)
+    let ck_scale = sqrt_f64(2.0 / nf)
+
+    // Remove k = 0 (DC)
+    var dot0: f64 = 0.0
     var t: i64 = 0
     while t < n {
-        mean = mean + ts[t as usize]
+        dot0 = dot0 + result[t as usize] * c0_scale
         t = t + 1
     }
-    mean = mean / n as f64
-
-    // Demean
     t = 0
     while t < n {
-        result[t as usize] = result[t as usize] - mean
+        result[t as usize] = result[t as usize] - dot0 * c0_scale
         t = t + 1
     }
 
-    // Project onto DCT basis and remove low-frequency components
-    var k: i64 = 1  // Skip DC (k=0)
-    while k < n_basis && k < 50 {
-        // Generate DCT basis k
-        var basis = [0.0; 500]
-        var norm: f64 = 0.0
-        t = 0
-        while t < n {
-            let arg = PI() * k as f64 * (2.0 * t as f64 + 1.0) / (2.0 * n as f64)
-            basis[t as usize] = cos_f64(arg)
-            norm = norm + basis[t as usize] * basis[t as usize]
-            t = t + 1
-        }
-
-        // Compute coefficient
+    // Project onto orthonormal DCT-II basis k = 1..K-1 and remove
+    var k: i64 = 1
+    while k < k_max {
+        let kf = k as f64
         var coef: f64 = 0.0
         t = 0
         while t < n {
-            coef = coef + result[t as usize] * basis[t as usize]
+            let arg = pi_val * kf * (2.0 * (t as f64) + 1.0) / (2.0 * nf)
+            let bk = ck_scale * cos_f64(arg)
+            coef = coef + result[t as usize] * bk
             t = t + 1
         }
-        if norm > 1e-10 {
-            coef = coef / norm
-        }
-
-        // Remove component
         t = 0
         while t < n {
-            result[t as usize] = result[t as usize] - coef * basis[t as usize]
+            let arg = pi_val * kf * (2.0 * (t as f64) + 1.0) / (2.0 * nf)
+            let bk = ck_scale * cos_f64(arg)
+            result[t as usize] = result[t as usize] - coef * bk
             t = t + 1
         }
-
         k = k + 1
-    }
-
-    // Add mean back
-    t = 0
-    while t < n {
-        result[t as usize] = result[t as usize] + mean
-        t = t + 1
     }
 
     result
@@ -222,7 +191,7 @@ fn voxel_quality_new() -> VoxelQuality {
 }
 
 // Calculate tSNR for a timeseries
-fn calculate_tsnr(ts: [f64; 500], n: i64) -> VoxelQuality {
+fn calculate_tsnr(ts: [f64; 500], n: i64) -> VoxelQuality with Mut, Div, Panic {
     var result = voxel_quality_new()
 
     // Mean
@@ -253,7 +222,7 @@ fn calculate_tsnr(ts: [f64; 500], n: i64) -> VoxelQuality {
 }
 
 // DVARS: temporal derivative of RMS variance
-fn calculate_dvars(ts1: [f64; 500], ts2: [f64; 500], n_voxels: i64) -> f64 {
+fn calculate_dvars(ts1: [f64; 500], ts2: [f64; 500], n_voxels: i64) -> f64 with Mut, Div, Panic {
     // DVARS = sqrt_f64(mean((ts2 - ts1)^2))
     var sum_sq: f64 = 0.0
     var v: i64 = 0

@@ -8,7 +8,7 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() { if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-  "$SOUC" "$1" "$WORK/i.elf" >/dev/null 2>&1; chmod +x "$WORK/i.elf"; "$WORK/i.elf" 2>/dev/null; fi }
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/i.elf" >/dev/null 2>&1; chmod +x "$WORK/i.elf"; "$WORK/i.elf" 2>/dev/null; fi }
 echo "[quartet-fiber-incidence] running souc + oracle ..."
 run_souc tests/run-pass/sedenion_quartet_fiber_incidence.sio > "$WORK/souc.txt"
 python3 scripts/research/sedenion_quartet_fiber_incidence_oracle.py > "$WORK/py.txt"

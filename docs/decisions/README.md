@@ -77,6 +77,10 @@ Grounded in: commit, artifact, or empirical result
 | 029 | The committed seed is the provenance root of the bootstrap (D-10) | accepted | 2026-11-04 |
 | 030 | The Madaros generation chain (gen2 to gen7) and what each layer shows | proposed | 2026-11-10 |
 | 031 | Integer overflow and division by zero fail; one text form for `f64`; the seed changes only in its own PR | accepted (implementation pending) | 2026-11-13 |
+| 032 | Sounio Core: an explicitly typed, epistemic core between the checker and the lowerer | proposed | 2026-11-25 |
+| 033 | One elaborator infers implicit arguments; specialization is a pass over Sounio Core | proposed | 2026-12-03 |
+| 034 | Fusion of Knowledge with identity: `fuse_seq`, `fuse_joint`, corrected partial overlap | proposed | 2026-12-05 |
+| 036 | Phase 0 of the Smyrnis fMRI analysis: measurement layer, stations, oracles (Stan admitted under ADR-009), data custody | proposed | 2026-12-08 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -84,7 +88,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **032**.
+The next free number is **037** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -118,6 +122,10 @@ The next free number is **032**.
 - [ADR-029](./adr-029-bootstrap-provenance-root.md)
 - [ADR-030](./adr-030-madaros-generation-chain.md)
 - [ADR-031](./adr-031-integer-overflow-division-and-f64-text.md)
+- [ADR-032](./adr-032-epistemic-typed-core.md)
+- [ADR-033](./adr-033-sc-elaboration-and-specialization.md)
+- [ADR-034](./adr-034-knowledge-fusion-with-identity.md)
+- [ADR-036](./adr-036-fmri-smyrnis-phase0.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

@@ -8,7 +8,7 @@
 # LEGACY ENGINE: lean_single — the single-file bootstrap codegen that bin/souc
 # USED to be, preserved as bin/souc-lean-single-x86_64. It remains the bootstrap
 # SEED (make build, build-madaros) and the canonical fixed-point ELF, but is no
-# longer the default user-facing compiler.
+# longer selected implicitly by the user-facing compiler.
 #
 # This is a thin CLI shim: it keeps the historical `souc check|compile|run|
 # --version|info` surface (657+ call sites) working while routing to Madaros via
@@ -170,8 +170,9 @@ EOF
 # `run <file.sio>` to decide between the verb CLI and the raw `SRC OUT` form). We
 # only print this when the Madaros engine is actually resolved — Madaros supports
 # the verbs, so the probe correctly selects the verb form. In the lean_single
-# fallback we delegate --help to the raw ELF (no verb tokens), so probes correctly
-# select the raw `SRC OUT` form that lean_single understands.
+# explicit lean_single selection we delegate --help to the raw ELF (no verb
+# tokens), so bootstrap-only probes can select the raw `SRC OUT` form
+# intentionally.
 _print_souc_help() {
   cat <<'USAGE'
 souc — the Sounio compiler (default engine: Madaros)
@@ -254,11 +255,6 @@ if _is_elf "${SOUNIO_SOUC_BIN:-}"; then
   exec "$SOUNIO_SOUC_BIN" "$@"
 fi
 
-# Historical raw positional compile form: `souc <src.sio> <out> [flags]`.
-# Keep routing this through the lean_single bootstrap ELF even though Madaros is
-# the default verb-oriented engine; the modular launcher does not implement the
-# raw `SRC OUT` ABI.
-#
 # Fail-closed: a flag-looking second argument is not an output path.
 # `souc file.sio -o dest.elf` used to exec lean_single with OUT=`-o`, write a
 # file literally named `-o`, and exit 0. That is the silent-success class.
@@ -269,14 +265,6 @@ if [[ $# -ge 2 && "${1:-}" == *.sio ]]; then
     echo "souc: use: souc compile $1 -o <out>" >&2
     exit 2
   fi
-  if _science_boundary_requested "$@"; then
-    _reject_science_without_madaros
-  fi
-  if [[ -x "$LEAN_SINGLE" ]]; then
-    exec "$LEAN_SINGLE" "$@"
-  fi
-  echo "souc: raw positional form '<src.sio> <out>' requires a lean_single ELF at $LEAN_SINGLE" >&2
-  exit 127
 fi
 
 # lean_single uses raw `SRC OUT` CLI, not the verb-based `run|check|compile`
@@ -325,7 +313,7 @@ case "${1:-}" in
     # `souc --help` contract advertises `souc build <file.sio> --backend gpu -o
     # OUT` as a GPU (PTX) artifact — a Madaros capability. This branch used to
     # parse only -o and silently drop every other option, so both lean
-    # configurations (forced legacy and the no-Madaros fallback) exited 0 with
+    # configurations (forced legacy) exited 0 with
     # a native ELF written where the caller asked for PTX — the wrong artifact
     # type reporting success (PR #3400 review, 2026-11-01). Refuse any backend
     # lean_single cannot honestly emit, before anything is written; accept
@@ -453,6 +441,15 @@ case "${SOUNIO_SOUC_ENGINE:-madaros}" in
     _lean_single_verb_dispatch "$@"
     ;;
 esac
+
+# Historical raw positional compile form: `souc <src.sio> <out> [flags]`.
+# It is deliberately refused here, after the explicit lean_single dispatch,
+# so the bootstrap ABI remains available only when the caller selected it.
+if [[ $# -ge 2 && "${1:-}" == *.sio ]]; then
+  echo "souc: refused: raw form 'souc <src.sio> <out>' no longer runs lean_single implicitly; use: souc compile <src.sio> -o <out>" >&2
+  echo "souc: for bootstrap, set SOUNIO_SOUC_ENGINE=lean_single or call bin/souc-lean-single-x86_64 directly" >&2
+  exit 2
+fi
 
 # The committed Madaros prebuilt is stored compressed. Generate
 # bin/madaros-linux-x86_64 from it (verified against the tracked sha256, exit 78

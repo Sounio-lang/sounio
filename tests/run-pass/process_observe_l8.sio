@@ -1,0 +1,99 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: PROCESS_OBSERVE_L8_OK
+
+use os::process_observe::{
+    SignalSender, ProcessOutcome, process_spec_new, decode_wait_observation, observe_process,
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    // 1. NotStarted(ENOENT=2) on missing binary
+    var sp = process_spec_new("/nonexistent/sounio_l8_missing_binary", 500, 128, 128)
+    sp.args[0] = sp.path
+    sp.argc = 1
+    let obs_missing = observe_process(&sp)
+    var ok_missing = false
+    match obs_missing.outcome {
+        ProcessOutcome::NotStarted(e) => {
+            if e == 2 && obs_missing.max_rss_kb == 0 && obs_missing.user_time_us == 0 && obs_missing.sys_time_us == 0 {
+                ok_missing = true
+            }
+        }
+        _ => {}
+    }
+    if !ok_missing {
+        print("FAIL missing\n")
+        return 1
+    }
+
+    // 2. InstrumentFault(EINVAL=22) on invalid cap
+    let bad_cap = process_spec_new("/bin/true", 500, 9999, 128)
+    let obs_bad = observe_process(&bad_cap)
+    var ok_bad = false
+    match obs_bad.outcome {
+        ProcessOutcome::InstrumentFault(e) => {
+            if e == 22 { ok_bad = true }
+        }
+        _ => {}
+    }
+    if !ok_bad {
+        print("FAIL bad_cap\n")
+        return 2
+    }
+
+    // 3. Race rule: exited before kill took effect => Exited, never Signaled(..., Us)
+    var ru: [u8; 144] = [0; 144]
+    let obs_race_exit = decode_wait_observation(3 << 8, true, true, 9, 100, &ru)
+    var ok_race_exit = false
+    match obs_race_exit.outcome {
+        ProcessOutcome::Exited(c) => {
+            if c == 3 { ok_race_exit = true }
+        }
+        _ => {}
+    }
+    if !ok_race_exit {
+        print("FAIL race_exit\n")
+        return 3
+    }
+
+    // 4. Race rule: died by SIGSEGV even after we sent SIGKILL => Signaled(11, true, NotUs)
+    let obs_race_sig = decode_wait_observation(128 + 11, true, true, 9, 100, &ru)
+    var ok_race_sig = false
+    match obs_race_sig.outcome {
+        ProcessOutcome::Signaled(sig, core, sender) => {
+            match sender {
+                SignalSender::NotUs => {
+                    if sig == 11 && core { ok_race_sig = true }
+                }
+                SignalSender::Us(_) => {}
+            }
+        }
+        _ => {}
+    }
+    if !ok_race_sig {
+        print("FAIL race_sig\n")
+        return 4
+    }
+
+    // 5. Timeout rule: limit_elapsed && sent_kill && termsig == kill_sig => Us(limit)
+    let obs_us = decode_wait_observation(9, true, true, 9, 250, &ru)
+    var ok_us = false
+    match obs_us.outcome {
+        ProcessOutcome::Signaled(sig, core, sender) => {
+            match sender {
+                SignalSender::Us(lim) => {
+                    if sig == 9 && !core && lim == 250 { ok_us = true }
+                }
+                SignalSender::NotUs => {}
+            }
+        }
+        _ => {}
+    }
+    if !ok_us {
+        print("FAIL us\n")
+        return 5
+    }
+
+    print("PROCESS_OBSERVE_L8_OK\n")
+    0
+}

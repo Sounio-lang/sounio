@@ -3992,24 +3992,24 @@ organized by module. Generated from source on the date shown below.
 - `pub fn sub_correlated(a: CorrelatedValue, b: CorrelatedValue) -> CorrelatedValue with Mut, Div, Panic {` — *epistemic/correlation.sio*
 - `pub fn scale_correlated(a: CorrelatedValue, k: f64) -> CorrelatedValue with Mut, Div, Panic {` — *epistemic/correlation.sio*
 - `pub fn eq_prob_correlated(a: CorrelatedValue, b: CorrelatedValue, eps: f64) -> f64 with Mut, Div, Panic {` — *epistemic/correlation.sio*
-- `pub fn cov_new(n: i32) -> CovarianceMatrix {` — *epistemic/covariance.sio*
-- `pub fn cov_diagonal(n: i32, variances: [f64; 24]) -> CovarianceMatrix {` — *epistemic/covariance.sio*
-- `pub fn cov_from_correlation(n: i32, std_devs: [f64; 24], corr_matrix: [f64; 300]) -> CovarianceMatrix {` — *epistemic/covariance.sio*
-- `pub fn cov_set(cov: &!CovarianceMatrix, i: i32, j: i32, val: f64) {` — *epistemic/covariance.sio*
+- `pub fn cov_new(n: i32) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
+- `pub fn cov_diagonal(n: i32, variances: [f64; 24]) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
+- `pub fn cov_from_correlation(n: i32, std_devs: [f64; 24], corr_matrix: [f64; 300]) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
+- `pub fn cov_set(cov: &!CovarianceMatrix, i: i32, j: i32, val: f64) with Mut {` — *epistemic/covariance.sio*
 - `pub fn cov_get(cov: &CovarianceMatrix, i: i32, j: i32) -> f64 {` — *epistemic/covariance.sio*
-- `pub fn cov_set_variance(cov: &!CovarianceMatrix, i: i32, variance: f64) {` — *epistemic/covariance.sio*
+- `pub fn cov_set_variance(cov: &!CovarianceMatrix, i: i32, variance: f64) with Mut {` — *epistemic/covariance.sio*
 - `pub fn cov_get_variance(cov: &CovarianceMatrix, i: i32) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn cov_get_std(cov: &CovarianceMatrix, i: i32) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn correlation_coefficient(cov: &CovarianceMatrix, i: i32, j: i32) -> f64 {` — *epistemic/covariance.sio*
-- `pub fn cov_set_correlation(cov: &!CovarianceMatrix, i: i32, j: i32, rho: f64) {` — *epistemic/covariance.sio*
+- `pub fn cov_set_correlation(cov: &!CovarianceMatrix, i: i32, j: i32, rho: f64) with Mut {` — *epistemic/covariance.sio*
 - `pub fn cov_is_positive_definite(cov: &CovarianceMatrix) -> bool {` — *epistemic/covariance.sio*
-- `pub fn cov_cholesky(cov: &CovarianceMatrix) -> CovarianceMatrix {` — *epistemic/covariance.sio*
-- `pub fn cov_add(a: &CovarianceMatrix, b: &CovarianceMatrix) -> CovarianceMatrix {` — *epistemic/covariance.sio*
-- `pub fn cov_scale(cov: &CovarianceMatrix, alpha: f64) -> CovarianceMatrix {` — *epistemic/covariance.sio*
+- `pub fn cov_cholesky(cov: &CovarianceMatrix) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
+- `pub fn cov_add(a: &CovarianceMatrix, b: &CovarianceMatrix) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
+- `pub fn cov_scale(cov: &CovarianceMatrix, alpha: f64) -> CovarianceMatrix with Panic {` — *epistemic/covariance.sio*
 - `pub fn cov_propagate_1x2(jacobian: [f64; 2], cov_x: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn cov_propagate_1x3(jacobian: [f64; 3], cov_x: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn cov_propagate_general(n: i32, jacobian: [f64; 24], cov_x: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
-- `pub fn cov_propagate_full(n_in: i32, n_out: i32, jacobian: [f64; 576], cov_x: &CovarianceMatrix) -> CovarianceMatrix {` — *epistemic/covariance.sio*
+- `pub fn cov_propagate_full(n_in: i32, n_out: i32, jacobian: [f64; 576], cov_x: &CovarianceMatrix) -> CovarianceMatrix with Mut, Panic {` — *epistemic/covariance.sio*
 - `pub fn cov_trace(cov: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn cov_det_2x2(cov: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
 - `pub fn cov_det_3x3(cov: &CovarianceMatrix) -> f64 {` — *epistemic/covariance.sio*
@@ -4102,7 +4102,7 @@ organized by module. Generated from source on the date shown below.
 - `pub fn gum_s1_sub_correlated(x1: GUMResult, x2: GUMResult, correlation: f64) -> GUMResult {` — *epistemic/gum_supplement1.sio*
 - `pub fn gum_s1_product_correlated(x1: GUMResult, x2: GUMResult, correlation: f64) -> GUMResult {` — *epistemic/gum_supplement1.sio*
 - `pub fn gum_s1_div_correlated(x1: GUMResult, x2: GUMResult, correlation: f64) -> GUMResult {` — *epistemic/gum_supplement1.sio*
-- `pub fn cov_from_gum_results_2(r1: GUMResult, r2: GUMResult, correlation: f64) -> CovarianceMatrix {` — *epistemic/gum_supplement1.sio*
+- `pub fn cov_from_gum_results_2(r1: GUMResult, r2: GUMResult, correlation: f64) -> CovarianceMatrix with Mut, Panic {` — *epistemic/gum_supplement1.sio*
 - `pub fn cov_from_gum_results_3(` — *epistemic/gum_supplement1.sio*
 - `pub fn validate_s1_vs_gum(s1_uncertainty: f64, gum_uncertainty: f64) -> f64 {` — *epistemic/gum_supplement1.sio*
 - `pub fn welch_satterthwaite_correlated_2(` — *epistemic/gum_supplement1.sio*
@@ -4938,7 +4938,7 @@ organized by module. Generated from source on the date shown below.
 
 ## Brain Imaging (fMRI) (`stdlib/fmri/`)
 
-**13 public functions** across 9 files
+**18 public functions** across 9 files
 
 - `pub fn pearson_corr(x: [f64; 100], y: [f64; 100], n: i64) -> f64 {` — *fmri/connectivity.sio*
 - `pub fn compute_fc(x: [f64; 100], y: [f64; 100], n: i64) -> FCResult {` — *fmri/connectivity.sio*
@@ -4947,7 +4947,12 @@ organized by module. Generated from source on the date shown below.
 - `pub fn nifti_header_new() -> NiftiHeader {` — *fmri/nifti.sio*
 - `pub fn nifti_file_buffer_new() -> NiftiFileBuffer {` — *fmri/nifti.sio*
 - `pub fn nifti_parse_header_buffer_into(buf: &NiftiFileBuffer, out: &!NiftiHeader) -> i64 {` — *fmri/nifti.sio*
-- `pub fn run_fmri_pipeline_gate(path_nifti1: string, path_nifti2: string, path_motion: string) -> i32 with IO, Mut, Div, Panic {` — *fmri/pipeline_real.sio*
+- `pub fn pr_abs(x: f64) -> f64 {` — *fmri/pipeline_real.sio*
+- `pub fn pr_sqrt(x: f64) -> f64 with Div, Mut {` — *fmri/pipeline_real.sio*
+- `pub fn motion_params6_new_pr() -> MotionParams6PR {` — *fmri/pipeline_real.sio*
+- `pub fn framewise_displacement(prev: MotionParams6PR, curr: MotionParams6PR, head_radius: f64) -> f64 {` — *fmri/pipeline_real.sio*
+- `pub fn calculate_fd_timeseries(motion: &[MotionParams6PR; 500], n: i64, head_radius: f64, fd_out: &![f64; 500]) -> f64 with Mut, Div, Panic {` — *fmri/pipeline_real.sio*
+- `pub fn pr_pearson(x: &[f64; 100], y: &[f64; 100], n: i64) -> f64 with Div, Panic, Mut {` — *fmri/pipeline_real.sio*
 - `pub fn motion_params_new() -> MotionParams {` — *fmri/preprocess.sio*
 - `pub fn framewise_displacement(prev: MotionParams, curr: MotionParams) -> f64 {` — *fmri/preprocess.sio*
 - `pub fn gaussian_kern_new(fwhm_mm: f64, voxel_size: f64) -> SmoothKernel {` — *fmri/preprocess.sio*

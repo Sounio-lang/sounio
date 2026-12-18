@@ -10,7 +10,7 @@ export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
 
 TMP_HOME="$(mktemp -d /tmp/sounio-real-runner-home-XXXXXX)"
 TMP_ELF="$(mktemp /tmp/sounio-real-runner-XXXXXX.elf)"
-TMP_RAW="$(mktemp /tmp/sounio-real-runner-raw-XXXXXX.elf)"
+TMP_RAW="$(mktemp /tmp/sounio-real-runner-compile-XXXXXX.elf)"
 TMP_MADAROS_SRC="$(mktemp /tmp/sounio-madaros-XXXXXX.sio)"
 TMP_MADAROS_ELF="$(mktemp /tmp/sounio-madaros-XXXXXX.elf)"
 trap 'rm -rf "$TMP_HOME" "$TMP_ELF" "$TMP_RAW" "$TMP_MADAROS_SRC" "$TMP_MADAROS_ELF"' EXIT
@@ -68,12 +68,12 @@ echo "[real-runner] 5/7 souc compile + execute ELF"
 ELF_OUT="$("$TMP_ELF" 2>&1)"
 assert_contains "$ELF_OUT" "42" "compiled ELF"
 
-echo "[real-runner] 6/7 raw positional passthrough"
-./bin/souc examples/hello.sio "$TMP_RAW" >/tmp/sounio-real-runner-raw.log 2>&1 || {
-  cat /tmp/sounio-real-runner-raw.log >&2
-  fail "souc raw positional passthrough"
+echo "[real-runner] 6/7 verb compile passthrough"
+./bin/souc compile examples/hello.sio -o "$TMP_RAW" >/tmp/sounio-real-runner-compile-hello.log 2>&1 || {
+  cat /tmp/sounio-real-runner-compile-hello.log >&2
+  fail "souc compile examples/hello.sio -o <out>"
 }
-[[ -s "$TMP_RAW" ]] || fail "raw passthrough produced no ELF"
+[[ -x "$TMP_RAW" ]] || fail "verb compile produced no executable"
 
 echo "[real-runner] 7/7 REPL declaration + expression"
 REPL_OUT="$(printf '%s\n' \

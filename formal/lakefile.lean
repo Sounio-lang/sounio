@@ -24,6 +24,7 @@ lean_lib Sounio where
              `OntologyEvolutionRepair,
              `ClaimStatusInterval,
              `SCCore,
+             `SCRev,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,
@@ -35,7 +36,8 @@ lean_lib Sounio where
              `TrustSemiring,
              `EpistemicSafety,
              `EpistemicStat,
-             `EpistemicJoint, `EpistemicCorr]
+             `EpistemicJoint, `EpistemicCorr, `N26FactorModel,
+             `N26Certificate, `N26GroupModel]
 
 -- Minimal x86-64 model of the bootstrap seed loaders (bootstrap/roots).
 -- Not a default target: CI builds it by name.
@@ -164,6 +166,9 @@ lean_exe «sporos-examples» where
 
 lean_exe «sporos-asm» where
   root := `Sporos.AsmMain
+
+lean_exe «sporos-asm1» where
+  root := `Sporos.Asm1Main
 
 lean_exe x86run where
   root := `Bootstrap.RunHex

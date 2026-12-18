@@ -1,0 +1,200 @@
+// stdlib/biomaterials/scaffold_mechanics.sio — Percolation Modulus Decay & Neotissue Ingrowth Handoff
+//
+// Combines Gibson-Ashby cellular density scaling (1 - p(t))^2 and chain-entanglement
+// percolation decay E_scaffold(t) with Avrami/Weibull vascularized neotissue ingrowth
+// E_tissue(t) = E_tissue_max * (1 - exp(-(t / tau_regen)^2)) to compute the critical
+// minimum composite modulus E_min = min_{t in [0, T]} (E_scaffold(t) + E_tissue(t))
+// and load-bearing safety margin.
+
+use math::pure::{abs, exp, is_finite, max, min, sqrt}
+use biomaterials::hydrolytic_degradation::{
+    ScaffoldSpec, HydrolysisState, scaffold_spec_is_valid,
+    safe_pos_pow, solve_intraporous_ph, step_hydrolysis_rk4, molecular_weight_mn_mw
+}
+
+pub fn percolation_scaffold_modulus(
+    ep0_mpa: f64,
+    porosity: f64,
+    mn_kg_mol: f64,
+    mn0_kg_mol: f64,
+    mn_crit_kg_mol: f64
+) -> f64 with Mut, Div, Panic {
+    if ep0_mpa <= 0.0 || mn0_kg_mol <= 0.0 || porosity >= 1.0 {
+        return 0.0
+    }
+    let solid_frac = if porosity > 0.0 { 1.0 - porosity } else { 1.0 }
+    var fc = mn_crit_kg_mol / mn0_kg_mol
+    if fc < 0.05 { fc = 0.05 }
+    if fc > 0.45 { fc = 0.45 }
+    let mr = mn_kg_mol / mn0_kg_mol
+    let u = mr - fc
+    let eps = 1.0e-3
+    let phi = (0.5 * (u + sqrt(u * u + eps * eps))) / (1.0 - fc)
+    ep0_mpa * (solid_frac * solid_frac) * safe_pos_pow(phi, 1.6)
+}
+
+pub fn neotissue_modulus(
+    t_days: f64,
+    tau_regen_days: f64,
+    e_tissue_max_mpa: f64
+) -> f64 {
+    if t_days <= 0.0 || tau_regen_days <= 0.0 || e_tissue_max_mpa <= 0.0 {
+        return 0.0
+    }
+    let r = t_days / tau_regen_days
+    e_tissue_max_mpa * (1.0 - exp(0.0 - r * r))
+}
+
+pub struct CoupledScaffoldSummary {
+    pub valid: bool,
+    pub t_end_days: f64,
+    pub n_steps: i64,
+    pub mn_end_kg_mol: f64,
+    pub mw_end_kg_mol: f64,
+    pub dispersity_end: f64,
+    pub porosity_end: f64,
+    pub max_mass_rel_err: f64,
+    pub ph_end: f64,
+    pub ph_min: f64,
+    pub t_at_ph_min_days: f64,
+    pub e_scaffold_0_mpa: f64,
+    pub e_scaffold_end_mpa: f64,
+    pub e_tissue_end_mpa: f64,
+    pub e_composite_end_mpa: f64,
+    pub e_min_mpa: f64,
+    pub t_at_e_min_days: f64,
+    pub e_load_min_mpa: f64,
+    pub safety_margin_mpa: f64,
+}
+
+fn empty_coupled_summary() -> CoupledScaffoldSummary {
+    CoupledScaffoldSummary {
+        valid: false,
+        t_end_days: 0.0,
+        n_steps: 0,
+        mn_end_kg_mol: 0.0,
+        mw_end_kg_mol: 0.0,
+        dispersity_end: 0.0,
+        porosity_end: 0.0,
+        max_mass_rel_err: 1.0,
+        ph_end: 0.0,
+        ph_min: 0.0,
+        t_at_ph_min_days: 0.0,
+        e_scaffold_0_mpa: 0.0,
+        e_scaffold_end_mpa: 0.0,
+        e_tissue_end_mpa: 0.0,
+        e_composite_end_mpa: 0.0,
+        e_min_mpa: 0.0,
+        t_at_e_min_days: 0.0,
+        e_load_min_mpa: 0.0,
+        safety_margin_mpa: 0.0,
+    }
+}
+
+pub fn simulate_coupled_scaffold_system(
+    spec: &ScaffoldSpec,
+    t_end_days: f64,
+    n_steps: i64
+) -> CoupledScaffoldSummary with Mut, Div, Panic {
+    if !scaffold_spec_is_valid(spec) || !is_finite(t_end_days) || t_end_days <= 0.0 || n_steps < 1 {
+        return empty_coupled_summary()
+    }
+    let m_unit = (*spec).polymer.unit_mass_g_mol
+    let m0 = (1.0 - (*spec).p0) * (*spec).polymer.density_g_l
+    let ctot0 = m0 / m_unit
+    let dp0 = ((*spec).mn0_kg_mol * 1000.0) / m_unit
+    let ce0 = ctot0 * (1.0 - 1.0 / dp0)
+    let dt = t_end_days / (n_steps as f64)
+
+    var st = HydrolysisState { ce: ce0, cs: ctot0, cm: 0.0, ccl: 0.0 }
+    var ph_min = 7.4
+    var t_at_ph_min = 0.0
+    var max_mass_err = 0.0
+    var e_min = 1.0e18
+    var t_at_e_min = 0.0
+    var e_scaf_0 = 0.0
+    var e_scaf_end = 0.0
+    var e_tis_end = 0.0
+    var mn_end = (*spec).mn0_kg_mol
+    var mw_end = (*spec).mw0_kg_mol
+    var disp_end = (*spec).mw0_kg_mol / (*spec).mn0_kg_mol
+    var p_end = (*spec).p0
+    var ph_end = 7.4
+
+    var step: i64 = 0
+    while step <= n_steps {
+        let t = (step as f64) * dt
+        let cs_frac = st.cs / ctot0
+        let p = 1.0 - (1.0 - (*spec).p0) * cs_frac
+        let s = max(0.0, 1.0 - st.ce / ce0)
+        var mn_t = (*spec).mn0_kg_mol
+        var mw_t = (*spec).mw0_kg_mol
+        var disp_t = (*spec).mw0_kg_mol / (*spec).mn0_kg_mol
+        if step > 0 {
+            let (m1, m2, d1) = molecular_weight_mn_mw((*spec).mn0_kg_mol, (*spec).mw0_kg_mol, dp0, cs_frac, s)
+            mn_t = m1
+            mw_t = m2
+            disp_t = d1
+        }
+        mn_end = mn_t
+        mw_end = mw_t
+        disp_end = disp_t
+        p_end = p
+
+        let e_scaf = percolation_scaffold_modulus(
+            (*spec).polymer.bulk_modulus_mpa,
+            p,
+            mn_t,
+            (*spec).mn0_kg_mol,
+            (*spec).polymer.mn_crit_kg_mol
+        )
+        let e_tis = neotissue_modulus(t, (*spec).tau_regen_days, (*spec).e_tissue_max_mpa)
+        let e_comp = e_scaf + e_tis
+        if step == 0 { e_scaf_0 = e_scaf }
+        e_scaf_end = e_scaf
+        e_tis_end = e_tis
+        if e_comp < e_min {
+            e_min = e_comp
+            t_at_e_min = t
+        }
+
+        let pore_denom = if p > 1.0e-4 { p } else { 1.0e-4 }
+        let ca = st.cm / pore_denom
+        let ph = solve_intraporous_ph(ca, (*spec).polymer.pka_oligomer)
+        ph_end = ph
+        if ph < ph_min {
+            ph_min = ph
+            t_at_ph_min = t
+        }
+
+        let m_tot = m_unit * (st.cs + st.cm + st.ccl)
+        let m_err = abs(m_tot - m0) / m0
+        if m_err > max_mass_err { max_mass_err = m_err }
+
+        if step == n_steps { break }
+        st = step_hydrolysis_rk4(spec, &st, dt, ctot0, ce0)
+        step = step + 1
+    }
+
+    CoupledScaffoldSummary {
+        valid: true,
+        t_end_days: t_end_days,
+        n_steps: n_steps,
+        mn_end_kg_mol: mn_end,
+        mw_end_kg_mol: mw_end,
+        dispersity_end: disp_end,
+        porosity_end: p_end,
+        max_mass_rel_err: max_mass_err,
+        ph_end: ph_end,
+        ph_min: ph_min,
+        t_at_ph_min_days: t_at_ph_min,
+        e_scaffold_0_mpa: e_scaf_0,
+        e_scaffold_end_mpa: e_scaf_end,
+        e_tissue_end_mpa: e_tis_end,
+        e_composite_end_mpa: e_scaf_end + e_tis_end,
+        e_min_mpa: e_min,
+        t_at_e_min_days: t_at_e_min,
+        e_load_min_mpa: (*spec).e_load_min_mpa,
+        safety_margin_mpa: e_min - (*spec).e_load_min_mpa,
+    }
+}

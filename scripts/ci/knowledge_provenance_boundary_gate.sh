@@ -75,7 +75,7 @@ classify_silence() {
 
 run_slurm() {
   tar -czf - -C "$ROOT" \
-      self-hosted stdlib bin/souc bin/souc-linux-x86_64 bin/madaros scripts \
+      self-hosted stdlib bin/souc bin/souc-lean-single-x86_64 bin/madaros scripts \
       "$SILENCE" "$CONTROL" "$SILENCE_LEAN" "$CONTROL_LEAN" "$LITERATURE" "$E241FIX" \
     | srun -p "${KNOWLEDGE_PROV_PARTITION:-cpu-ops}" -N1 -n1 -c8 \
         --mem=16G --time=00:20:00 --chdir=/tmp \
@@ -107,7 +107,7 @@ run_slurm() {
                 echo "$?" > "$W/out/$b.compile.rc"
               fi
             else
-              ./bin/souc-linux-x86_64 "$src" "$W/out/$b.elf" > "$W/out/$b.raw.log" 2>&1
+              ./bin/souc-lean-single-x86_64 "$src" "$W/out/$b.elf" > "$W/out/$b.raw.log" 2>&1
               echo "$?" > "$W/out/$b.raw.rc"
             fi
           }
@@ -139,8 +139,8 @@ run_local() {
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" check "$ROOT/$CONTROL"  > "$OUT_DIR/control.check.log" 2>&1; echo "$?" > "$OUT_DIR/control.check.rc"
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" compile "$ROOT/$CONTROL" -o "$OUT_DIR/control.elf" > "$OUT_DIR/control.compile.log" 2>&1; echo "$?" > "$OUT_DIR/control.compile.rc"
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" check "$ROOT/$SILENCE_LEAN" > "$OUT_DIR/silence_lean.check.log" 2>&1; echo "$?" > "$OUT_DIR/silence_lean.check.rc"
-  "$ROOT/bin/souc-linux-x86_64" "$ROOT/$SILENCE_LEAN" "$OUT_DIR/silence_lean.elf" > "$OUT_DIR/silence_lean.raw.log" 2>&1; echo "$?" > "$OUT_DIR/silence_lean.raw.rc"
-  "$ROOT/bin/souc-linux-x86_64" "$ROOT/$CONTROL_LEAN" "$OUT_DIR/control_lean.elf" > "$OUT_DIR/control_lean.raw.log" 2>&1; echo "$?" > "$OUT_DIR/control_lean.raw.rc"
+  "$ROOT/bin/souc-lean-single-x86_64" "$ROOT/$SILENCE_LEAN" "$OUT_DIR/silence_lean.elf" > "$OUT_DIR/silence_lean.raw.log" 2>&1; echo "$?" > "$OUT_DIR/silence_lean.raw.rc"
+  "$ROOT/bin/souc-lean-single-x86_64" "$ROOT/$CONTROL_LEAN" "$OUT_DIR/control_lean.elf" > "$OUT_DIR/control_lean.raw.log" 2>&1; echo "$?" > "$OUT_DIR/control_lean.raw.rc"
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" check "$ROOT/$LITERATURE" > "$OUT_DIR/literature.check.log" 2>&1; echo "$?" > "$OUT_DIR/literature.check.rc"
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" compile "$ROOT/$LITERATURE" -o "$OUT_DIR/literature.elf" > "$OUT_DIR/literature.compile.log" 2>&1; echo "$?" > "$OUT_DIR/literature.compile.rc"
   env -u SOUC_BIN -u SOUNIO_SOUC_BIN "$SOUC_BIN" check "$ROOT/$E241FIX"   > "$OUT_DIR/e241fix.check.log" 2>&1; echo "$?" > "$OUT_DIR/e241fix.check.rc"

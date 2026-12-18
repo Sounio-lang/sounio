@@ -9,8 +9,8 @@
 #
 # Fails when: a module does not build, a report does not run, a theorem named in
 # a report produces no `#print axioms` line, or any footprint contains `sorryAx`.
-# It does NOT fail on a non-standard axiom: the point is to show the footprint,
-# and formal/ declares 61 axioms on purpose (see AXIOM_INVENTORY.md).
+# The N-26 report also enforces the standard axiom allowlist on every theorem.
+# Other reports inventory the footprint, including intentional domain axioms.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -29,8 +29,13 @@ run_report() {
   (cd "$dir" && lake build "$@") >"$log" 2>&1 || { cat "$log" >&2; rm -f "$log"; fail "lake build $* in $dir"; }
   (cd "$dir" && lake env lean "$report") >"$log" 2>&1 || { cat "$log" >&2; rm -f "$log"; fail "lake env lean $report in $dir"; }
   cat "$log" | tee -a "$REPORT"
-  local want got
+  local want got n26
   want="$(grep -c '^#print axioms ' "$dir/$report")"
+  if [[ "$dir/$report" == "$REPO_ROOT/formal/AxiomReport.lean" ]]; then
+    n26="$(sed -nE 's/^(.*info: )?N-26 theorem count: ([0-9]+)$/\2/p' "$log")"
+    [[ "$n26" =~ ^[1-9][0-9]*$ ]] || fail "$dir/$report: missing or invalid N-26 theorem count"
+    want=$((want + n26))
+  fi
   got="$(grep -cE "depends on axioms|does not depend on any axioms" "$log" || true)"
   rm -f "$log"
   [[ "$want" == "$got" ]] || fail "$dir/$report: $want #print axioms commands, $got results"
@@ -41,7 +46,7 @@ case "${1:-}" in
     run_report "$REPO_ROOT/formal" Bootstrap/AxiomReport.lean Bootstrap.SporosX1Comp Sporos.LabelsSound Sporos.ShadowSub
     ;;
   "")
-    run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore
+    run_report "$REPO_ROOT/formal" AxiomReport.lean OntologyELPlusClosureComplete ElfLinker TypeChecker TrustSemiring EpistemicSafety EpistemicStat EpistemicJoint SCCore SCRev N26FactorModel N26Certificate N26GroupModel
     run_report "$REPO_ROOT/formal/lean4" AxiomReport.lean SounioHydrogenPbox SounioGradedModal Det SounioForceFieldComplex SounioModulePrivacy SounioPrivateOperands SounioPrivateExecution SounioRawCallStack SounioExportPermissions SounioHeapWT SounioModuleWTReview
     ;;
   *) fail "usage: $0 [--bootstrap]" ;;

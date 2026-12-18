@@ -1,0 +1,126 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: SEDENION_ADAPTATION_ONLINE_PASS
+// A learns a time-varying scalar from labeled observations. B keeps running
+// its driven base recurrence. Both write the same physical coefficients e6/e15.
+use algebra::sedenion_adaptation::{SedenionAdaptationState, sedenion_adapt_step_i64}
+use algebra::cayley_dickson::{cd_sigma}
+
+fn base_tick(h: &!SedenionAdaptationState, drive: i64) with Mut {
+    h.coefficients[6] = h.coefficients[6] + drive
+    h.coefficients[15] = h.coefficients[15] + drive
+}
+
+fn learned_weight(h: &SedenionAdaptationState) -> i64 with Div, Panic {
+    (h.coefficients[6] - h.coefficients[15]) / 2
+}
+
+fn base_component(h: &SedenionAdaptationState, k: i64) -> i64 with Mut, Panic, Div {
+    let j = 3 ^ k
+    let l = 10 ^ k
+    (cd_sigma(3, j as i32, 4) as i64) * h.coefficients[j as usize]
+        + (cd_sigma(10, l as i32, 4) as i64) * h.coefficients[l as usize]
+}
+
+fn differing_readout_words(a: &SedenionAdaptationState, b: &SedenionAdaptationState) -> i64 with Mut, Panic, Div {
+    var differences: i64 = 0
+    var k: i64 = 0
+    while k < 16 {
+        if base_component(a, k) != base_component(b, k) { differences = differences + 1 }
+        k = k + 1
+    }
+    differences
+}
+
+fn same_state(a: &SedenionAdaptationState, b: &SedenionAdaptationState) -> bool with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 16 {
+        if a.coefficients[k as usize] != b.coefficients[k as usize] { return false }
+        k = k + 1
+    }
+    true
+}
+
+fn online_step(error: i64, x: i64) -> i64 with Div, Panic {
+    // Normalized LMS with gain 1/4 and integer rounding away from zero.
+    let gradient = error * x
+    let denominator = 4 * x * x
+    if gradient < 0 { return 0 - ((0 - gradient + denominator - 1) / denominator) }
+    (gradient + denominator - 1) / denominator
+}
+
+fn project_sparse(h: &!SedenionAdaptationState, g6: i64, g15: i64) with Mut, Div, Panic {
+    // The proposed update has support {6,15}, and this block of P_+ is
+    // (1/2)*[[1,-1],[-1,1]]. The other three projection blocks receive zero.
+    let a = (g6 - g15) / 2
+    h.coefficients[6] = h.coefficients[6] + a
+    h.coefficients[15] = h.coefficients[15] - a
+}
+
+fn csv_field(x: i64) with IO {
+    print(",")
+    print_int(x)
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div {
+    var frozen = SedenionAdaptationState { coefficients: [0; 16] }
+    var pireus = SedenionAdaptationState { coefficients: [0; 16] }
+    var projected = SedenionAdaptationState { coefficients: [0; 16] }
+    var raw = SedenionAdaptationState { coefficients: [0; 16] }
+    var raw_leak_steps: i64 = 0
+    var frozen_sse: i64 = 0
+    var adaptive_sse: i64 = 0
+    var t: i64 = 0
+    println("step,x,target_slope,target,frozen_prediction,pireus_prediction,projected_prediction,raw_prediction,pireus_eta,projection_eta,frozen_base_e5,pireus_base_e5,projected_base_e5,raw_base_e5,raw_differing_words")
+    while t < 768 {
+        let goal = if t < 256 { 48 } else if t < 512 { 0 - 32 } else { 16 }
+        let lane = t & 3
+        let x = if lane == 0 { 0 - 2 } else if lane == 1 { 0 - 1 } else { lane - 1 }
+        let drive = (t * 17 + 3) % 13 - 6
+        base_tick(&!frozen, drive)
+        base_tick(&!pireus, drive)
+        base_tick(&!projected, drive)
+        base_tick(&!raw, drive)
+        if differing_readout_words(&pireus, &frozen) != 0 || differing_readout_words(&projected, &frozen) != 0 { return 1 }
+
+        // Prequential scoring: all predictions come from the pre-update state.
+        let pred_f = learned_weight(&frozen) * x
+        let pred_a = learned_weight(&pireus) * x
+        let pred_p = learned_weight(&projected) * x
+        let pred_r = learned_weight(&raw) * x
+        let target = goal * x
+        let eta_a = online_step(target - pred_a, x)
+        let eta_p = online_step(target - pred_p, x)
+        let eta_r = online_step(target - pred_r, x)
+        if !sedenion_adapt_step_i64(&!pireus, eta_a, 1032, 0, 64, 32768) { return 2 }
+        project_sparse(&!projected, 2 * eta_p, 0)
+        raw.coefficients[6] = raw.coefficients[6] + 2 * eta_r
+        if !same_state(&pireus, &projected) { return 3 }
+        if differing_readout_words(&pireus, &frozen) != 0 || differing_readout_words(&projected, &frozen) != 0 { return 4 }
+        let leaks = differing_readout_words(&raw, &frozen)
+        if leaks > 0 { raw_leak_steps = raw_leak_steps + 1 }
+        frozen_sse = frozen_sse + (target - pred_f) * (target - pred_f)
+        adaptive_sse = adaptive_sse + (target - pred_a) * (target - pred_a)
+
+        print_int(t)
+        csv_field(x)
+        csv_field(goal)
+        csv_field(target)
+        csv_field(pred_f)
+        csv_field(pred_a)
+        csv_field(pred_p)
+        csv_field(pred_r)
+        csv_field(eta_a)
+        csv_field(eta_p)
+        csv_field(base_component(&frozen, 5))
+        csv_field(base_component(&pireus, 5))
+        csv_field(base_component(&projected, 5))
+        csv_field(base_component(&raw, 5))
+        csv_field(leaks)
+        println("")
+        t = t + 1
+    }
+    if adaptive_sse >= frozen_sse || raw_leak_steps <= 0 { return 5 }
+    println("SEDENION_ADAPTATION_ONLINE_PASS")
+    0
+}

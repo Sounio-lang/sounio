@@ -2,11 +2,26 @@ import { lastmodForPathname } from './sitemap-lastmod.mjs';
 
 export const CODE_REPOSITORY = 'https://github.com/Sounio-lang/sounio';
 
-/** Former public name of the language. Not a second language. */
+/** Former public name of the language. Visible prose and sameAs only, never alternateName. */
 export const FORMER_LANGUAGE_NAME = 'Demetrios';
 
 /** Record URL for sameAs. This repository does not otherwise mention 18040325. */
 export const FORMER_RELEASE_URL = 'https://zenodo.org/records/18040325';
+
+/** Person defined on /about/. Software nodes cite this id; they do not repeat the person. */
+export const PERSON_ID = 'https://www.souniolang.org/about/#demetrios';
+
+/** Compiler and toolchain. programmingLanguage and codeRepository do not belong here. */
+export const SOFTWARE_APPLICATION_ID = 'https://www.souniolang.org/#software';
+
+/** Repository entity. programmingLanguage points at the ComputerLanguage id. */
+export const SOFTWARE_SOURCE_CODE_ID = 'https://www.souniolang.org/#source';
+
+/** Canonical URL of the Sounio language entity. */
+export const COMPUTER_LANGUAGE_URL = 'https://www.souniolang.org/';
+
+/** Stable id for the language page. Not the About person ids, and not a software node. */
+export const COMPUTER_LANGUAGE_ID = 'https://www.souniolang.org/language/#computer-language';
 
 export function isoDateOrNothing(value) {
   if (typeof value !== 'string') return undefined;
@@ -19,25 +34,24 @@ export function isoDateOrNothing(value) {
   return date;
 }
 
+function personRef() {
+  return { '@id': PERSON_ID };
+}
+
 export function softwareApplication({ description, siteOrigin }) {
   const origin = String(siteOrigin || 'https://www.souniolang.org').replace(/\/$/, '');
   return {
     '@context': 'https://schema.org',
     '@type': 'SoftwareApplication',
+    '@id': SOFTWARE_APPLICATION_ID,
     name: 'Sounio',
-    alternateName: FORMER_LANGUAGE_NAME,
     sameAs: [FORMER_RELEASE_URL],
     applicationCategory: 'DeveloperApplication',
     operatingSystem: 'Linux x86_64 (committed prebuilt); macOS arm64 (source-built)',
-    programmingLanguage: 'Sounio',
     license: 'https://opensource.org/licenses/Apache-2.0',
     downloadUrl: CODE_REPOSITORY,
-    codeRepository: CODE_REPOSITORY,
-    author: {
-      '@type': 'Person',
-      name: 'Demetrios Chiuratto Agourakis',
-      url: origin,
-    },
+    author: personRef(),
+    creator: personRef(),
     description,
     url: origin,
     offers: {
@@ -52,18 +66,17 @@ export function softwareSourceCode() {
   return {
     '@context': 'https://schema.org',
     '@type': 'SoftwareSourceCode',
+    '@id': SOFTWARE_SOURCE_CODE_ID,
     name: 'Sounio',
-    alternateName: FORMER_LANGUAGE_NAME,
     sameAs: [FORMER_RELEASE_URL],
     codeRepository: CODE_REPOSITORY,
-    programmingLanguage: 'Sounio',
+    programmingLanguage: { '@id': COMPUTER_LANGUAGE_ID },
     license: 'https://opensource.org/licenses/Apache-2.0',
     url: CODE_REPOSITORY,
+    author: personRef(),
+    creator: personRef(),
   };
 }
-
-/** Stable id for the language page. Not the About person ids, and not a software node. */
-export const COMPUTER_LANGUAGE_ID = 'https://www.souniolang.org/language/#computer-language';
 
 export function computerLanguage({ description } = {}) {
   const node = {
@@ -71,9 +84,8 @@ export function computerLanguage({ description } = {}) {
     '@type': 'ComputerLanguage',
     '@id': COMPUTER_LANGUAGE_ID,
     name: 'Sounio',
-    alternateName: FORMER_LANGUAGE_NAME,
     sameAs: [FORMER_RELEASE_URL],
-    url: 'https://www.souniolang.org/language/',
+    url: COMPUTER_LANGUAGE_URL,
   };
   if (typeof description === 'string' && description.length > 0) node.description = description;
   return node;

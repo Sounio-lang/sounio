@@ -1,0 +1,238 @@
+//! stdlib/ssm/chiral_pireus_ttt.sio — Chiral-PIREUS Test-Time Training SSM
+//!
+//! Certified 16D sedenion Test-Time Training (TTT) state machine built on
+//! Variant D (`sedenion_so4_ergodic_cross_before_{step,inverse}_i64` with chiral
+//! macro-schedule even=(1, 26, 7), odd=(2, 11, 7)), statically verified by
+//! Madaros diagnostics `E344` + `E348` + `E349`.
+//!
+//! Architecture:
+//!   - Protected Base Channel (`e_3 + e_10`): exact zero-divisor annihilation
+//!     guarantees 0-bit forgetting from dark-fiber plasticity updates `eta_t`.
+//!   - 4-Mode Ergodic T^2 Dark Fiber: `D^2 * det(I - P) = 38,937,600 > 0`
+//!     eliminates stationary drift subspaces while preserving full 4-mode capacity.
+//!   - Checkpoint-Free Algebraic OOD Rollback: stores ONLY a `W = 256` scalar
+//!     circular ring buffer of `(drive_t, eta_t)` inputs (4 KiB total, zero
+//!     `16 x i64` state checkpoints) and runs `cross_before_inverse` over any
+//!     variance-flagged OOD burst to recover the pre-burst 16D state bit-for-bit.
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+
+pub struct ChiralPireusTttState {
+    pub h: SedenionAdaptationState,
+    pub step: i64,
+    pub sum_drive: i64,
+    pub ring_drive: [i64; 256],
+    pub ring_eta: [i64; 256],
+    pub ring_count: i64,
+    pub ewma_var: f64,
+    pub tau_ood: f64,
+    pub in_ood_burst: bool,
+    pub ood_burst_len: i64,
+    pub ood_rollbacks: i64,
+    pub total_steps_rolled_back: i64,
+}
+
+fn ttt_seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn ttt_abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn ttt_first_slot(ax: i64) -> i64 {
+    if ax == 0 { 6 } else if ax == 1 { 4 } else if ax == 2 { 5 } else { 7 }
+}
+
+fn ttt_axis_sign(ax: i64) -> i64 {
+    if (ax & 1) == 0 { 0 - 1 } else { 1 }
+}
+
+/// Reset a `ChiralPireusTttState` in place to the canonical certified seed.
+pub fn chiral_pireus_ttt_reset(s: &!ChiralPireusTttState, tau_ood: f64) with Mut {
+    var k: i64 = 0
+    while k < 16 {
+        (*s).h.coefficients[k as usize] = ttt_seed_coeff(k)
+        k = k + 1
+    }
+    var i: i64 = 0
+    while i < 256 {
+        (*s).ring_drive[i as usize] = 0
+        (*s).ring_eta[i as usize] = 0
+        i = i + 1
+    }
+    (*s).step = 0
+    (*s).sum_drive = 0
+    (*s).ring_count = 0
+    (*s).ewma_var = 0.0
+    (*s).tau_ood = tau_ood
+    (*s).in_ood_burst = false
+    (*s).ood_burst_len = 0
+    (*s).ood_rollbacks = 0
+    (*s).total_steps_rolled_back = 0
+}
+
+/// Initialize and return a fresh certified `ChiralPireusTttState`.
+pub fn chiral_pireus_ttt_init(tau_ood: f64) -> ChiralPireusTttState with Mut {
+    var s = ChiralPireusTttState {
+        h: SedenionAdaptationState { coefficients: [0; 16] },
+        step: 0,
+        sum_drive: 0,
+        ring_drive: [0; 256],
+        ring_eta: [0; 256],
+        ring_count: 0,
+        ewma_var: 0.0,
+        tau_ood: tau_ood,
+        in_ood_burst: false,
+        ood_burst_len: 0,
+        ood_rollbacks: 0,
+        total_steps_rolled_back: 0,
+    }
+    chiral_pireus_ttt_reset(&!s, tau_ood)
+    s
+}
+
+/// Read the protected primary-channel scalar `b_0 = h[6] + h[15]` inside `(e_3 + e_10) * h`.
+pub fn chiral_pireus_ttt_base_b0(s: &ChiralPireusTttState) -> i64 {
+    (*s).h.coefficients[6] + (*s).h.coefficients[15]
+}
+
+/// Read doubled 4D dark-fiber coordinate `ax in {0, 1, 2, 3}` inside `ker((e_3 + e_10) * -)`.
+pub fn chiral_pireus_ttt_dark_coord(s: &ChiralPireusTttState, ax: i64) -> i64 {
+    let i = ttt_first_slot(ax)
+    let j = i ^ 9
+    (*s).h.coefficients[i as usize] + ttt_axis_sign(ax) * (*s).h.coefficients[j as usize]
+}
+
+/// Compute maximum interference across all 16 coordinates of `(e_3 + e_10) * h`
+/// relative to the analytical zero-leakage trajectory driven solely by `sum_drive`.
+pub fn chiral_pireus_ttt_protected_max_leak(s: &ChiralPireusTttState) -> i64 with Mut, Div, Panic {
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = ttt_seed_coeff(k)
+        k = k + 1
+    }
+    var max_leak: i64 = 0
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        let expected0 = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        let extra = if k == 5 || k == 12 { 2 * (*s).sum_drive } else { 0 }
+        let got = si * (*s).h.coefficients[ii as usize] + sj * (*s).h.coefficients[jj as usize]
+        let leak = ttt_abs_i64(got - (expected0 + extra))
+        if leak > max_leak { max_leak = leak }
+        k = k + 1
+    }
+    max_leak
+}
+
+/// Quantize a floating-point prediction residual into a bounded integer TTT update `eta_t`.
+pub fn chiral_pireus_ttt_quantize_residual(residual: f64, scale: f64, clip_abs: i64) -> i64 {
+    let scaled = residual * scale
+    var q = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        0 - ((0.0 - scaled + 0.5) as i64)
+    }
+    if q > clip_abs { q = clip_abs }
+    if q < (0 - clip_abs) { q = 0 - clip_abs }
+    q
+}
+
+/// Advance one certified Variant D TTT step, update the `W=256` scalar circular ring buffer,
+/// and track online innovation variance against `tau_ood`.
+///
+/// Returns:
+///   - `0`: nominal clean regime step
+///   - `1`: OOD variance excursion active (`in_ood_burst == true`)
+///   - `-1`: algebraic execution failure
+pub fn chiral_pireus_ttt_step(s: &!ChiralPireusTttState, drive: i64, eta: i64) -> i64 with Mut, Div, Panic {
+    let ok = sedenion_so4_ergodic_cross_before_step_i64(
+        &!(*s).h,
+        (*s).step,
+        drive,
+        eta,
+        1, 26, 7, 2, 11, 7
+    )
+    if !ok { return 0 - 1 }
+
+    let slot = (*s).step & 255
+    (*s).ring_drive[slot as usize] = drive
+    (*s).ring_eta[slot as usize] = eta
+    (*s).step = (*s).step + 1
+    (*s).sum_drive = (*s).sum_drive + drive
+    if (*s).ring_count < 256 {
+        (*s).ring_count = (*s).ring_count + 1
+    }
+
+    let inst_sq = (eta as f64) * (eta as f64)
+    (*s).ewma_var = 0.90 * (*s).ewma_var + 0.10 * inst_sq
+    if (*s).in_ood_burst || (*s).ewma_var > (*s).tau_ood || inst_sq > (*s).tau_ood {
+        (*s).in_ood_burst = true
+        (*s).ood_burst_len = (*s).ood_burst_len + 1
+        return 1
+    }
+    0
+}
+
+/// Checkpoint-free algebraic OOD rollback using ONLY the `W=256` scalar `(drive, eta)`
+/// circular ring buffer (zero `16 x i64` state checkpoints stored).
+pub fn chiral_pireus_ttt_rollback(s: &!ChiralPireusTttState, rollback_steps: i64) -> bool with Mut, Div, Panic {
+    if rollback_steps < 0 || rollback_steps > 256 || rollback_steps > (*s).ring_count {
+        return false
+    }
+    var rem: i64 = rollback_steps
+    while rem > 0 {
+        let rev_step = (*s).step - 1
+        let slot = rev_step & 255
+        let d_k = (*s).ring_drive[slot as usize]
+        let e_k = (*s).ring_eta[slot as usize]
+        let ok = sedenion_so4_ergodic_cross_before_inverse_i64(
+            &!(*s).h,
+            rev_step,
+            d_k,
+            e_k,
+            1, 26, 7, 2, 11, 7
+        )
+        if !ok { return false }
+        (*s).step = rev_step
+        (*s).sum_drive = (*s).sum_drive - d_k
+        (*s).ring_count = (*s).ring_count - 1
+        rem = rem - 1
+    }
+    if rollback_steps > 0 {
+        (*s).ood_rollbacks = (*s).ood_rollbacks + 1
+        (*s).total_steps_rolled_back = (*s).total_steps_rolled_back + rollback_steps
+    }
+    (*s).in_ood_burst = false
+    (*s).ood_burst_len = 0
+    (*s).ewma_var = 0.0
+    true
+}
+
+/// Variance-gated autonomous rollback: when an active OOD burst reaches `burst_trigger_len`
+/// steps (<= 256), algebraically roll back all `ood_burst_len` buffered steps.
+pub fn chiral_pireus_ttt_step_gated(
+    s: &!ChiralPireusTttState,
+    drive: i64,
+    eta: i64,
+    burst_trigger_len: i64,
+) -> i64 with Mut, Div, Panic {
+    let status = chiral_pireus_ttt_step(s, drive, eta)
+    if status < 0 { return status }
+    if (*s).in_ood_burst && (*s).ood_burst_len >= burst_trigger_len {
+        let ok = chiral_pireus_ttt_rollback(s, (*s).ood_burst_len)
+        if !ok { return 0 - 1 }
+        return 2
+    }
+    status
+}

@@ -1,0 +1,119 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: S8_DCM_PEB_IMPORT_OK
+// ADR-036 Station S8 verification:
+// - Generates deterministic DCM B-parameter subset CSV (n = 16 <= 24) and full PEB CSV (n = 30 > 24)
+// - Verifies n = 16 round-trips into epistemic::covariance::CovarianceMatrix with SHA-256 provenance
+// - Verifies n = 30 succeeds via DynamicCovarianceMatrix (NumericBuffer-backed) and passes Cholesky PD check
+//   (Negative witness test_s8_peb_sl1_refusal.sio verifies cov_new(30) loud refusal via exit != 0)
+
+use math::pure::{abs}
+use epistemic::covariance::{cov_get, cov_is_positive_definite}
+use fmri::tabular_ingest::{format_f64_17g_into, sha256_file_hex}
+use fmri::dcm_peb_import::{
+    dcm_peb_import_fixed, dcm_peb_import_dynamic,
+    dcm_peb_dynamic_status, dcm_peb_dynamic_n, dcm_peb_dynamic_free_energy, dcm_peb_dynamic_sha256,
+    dcm_peb_dynamic_ep_at, dcm_peb_dynamic_cp_at, dcm_peb_dynamic_is_pd, dcm_peb_dynamic_close
+}
+
+fn push_byte(buf: &![i8; 65536], len: &!i64, b: i64) with Mut, Panic {
+    if *len < 65536 {
+        buf[*len as usize] = b as i8
+        *len = *len + 1
+    }
+}
+
+fn push_str(buf: &![i8; 65536], len: &!i64, s: string) with Mut, Div, Panic {
+    let n = str_len(s)
+    var i: i64 = 0
+    while i < n {
+        push_byte(buf, len, str_char_at(s, i) as i64)
+        i = i + 1
+    }
+}
+
+fn push_int(buf: &![i8; 65536], len: &!i64, v0: i64) with Mut, Div, Panic {
+    if v0 == 0 { push_byte(buf, len, 48); return }
+    var d: [i64; 16] = [0; 16]
+    var nd: i64 = 0
+    var v = v0
+    while v > 0 { d[nd as usize] = v % 10; v = v / 10; nd = nd + 1 }
+    var k = nd - 1
+    while k >= 0 { push_byte(buf, len, 48 + d[k as usize]); k = k - 1 }
+}
+
+fn push_f64(buf: &![i8; 65536], len: &!i64, x: f64) with Mut, Div, Panic {
+    var tmp: [i8; 64] = [0; 64]
+    let m = format_f64_17g_into(x, &!tmp)
+    var i: i64 = 0
+    while i < m { push_byte(buf, len, tmp[i as usize] as i64); i = i + 1 }
+}
+
+fn write_synthetic_dcm_csv(path: string, n: i64, f_val: f64) -> bool with IO, Mut, Div, Panic {
+    var buf: [i8; 65536] = [0; 65536]
+    var len: i64 = 0
+    push_str(&!buf, &!len, "Pname,Ep,F")
+    var c: i64 = 0
+    while c < n {
+        push_str(&!buf, &!len, ",Cp_")
+        push_int(&!buf, &!len, c)
+        c = c + 1
+    }
+    push_byte(&!buf, &!len, 10)
+
+    var r: i64 = 0
+    while r < n {
+        push_str(&!buf, &!len, "P_")
+        push_int(&!buf, &!len, r)
+        push_byte(&!buf, &!len, 44)
+        let ep_v = 0.25 + 0.05 * ((r % 5) as f64) - 0.02 * (r as f64)
+        push_f64(&!buf, &!len, ep_v)
+        push_byte(&!buf, &!len, 44)
+        push_f64(&!buf, &!len, f_val)
+        c = 0
+        while c < n {
+            push_byte(&!buf, &!len, 44)
+            let v = if r == c { 0.04 + 0.002 * (r as f64) } else if abs((r - c) as f64) <= 1.5 { 0.005 } else { 0.0 }
+            push_f64(&!buf, &!len, v)
+            c = c + 1
+        }
+        push_byte(&!buf, &!len, 10)
+        r = r + 1
+    }
+    write_file(path, buf, len) >= 0
+}
+
+fn main() -> i32 with IO, Alloc, Mut, Div, Panic {
+    let path16 = "/tmp/s8_dcm_b16.csv"
+    let path30 = "/tmp/s8_peb_30.csv"
+    if !write_synthetic_dcm_csv(path16, 16, -412.75) { return 1 }
+    if !write_synthetic_dcm_csv(path30, 30, -1289.125) { return 2 }
+
+    // 1. n = 16 <= 24 round-trips into CovarianceMatrix
+    let f16 = dcm_peb_import_fixed(path16, "spm12-dcm", "r7771")
+    if f16.status != 0 || f16.n != 16 { return 3 }
+    if !cov_is_positive_definite(&f16.cp) { return 4 }
+    if abs(f16.free_energy - (-412.75)) > 1.0e-12 { return 5 }
+    if abs(f16.ep[3] - (0.25 + 0.15 - 0.06)) > 1.0e-12 { return 6 }
+    if abs(cov_get(&f16.cp, 4, 4) - 0.048) > 1.0e-12 { return 7 }
+    if abs(cov_get(&f16.cp, 4, 5) - 0.005) > 1.0e-12 { return 8 }
+    if !str_eq(f16.provenance.sha256_hex, sha256_file_hex(path16)) { return 9 }
+
+    // 2. n = 30 > 24 succeeds via DynamicCovarianceMatrix
+    let d30 = dcm_peb_import_dynamic(path30, "spm12-peb", "r7771")
+    var d30_rc: i32 = 0
+    if dcm_peb_dynamic_status(&d30) != 0 || dcm_peb_dynamic_n(&d30) != 30 { d30_rc = 10 }
+    else if !dcm_peb_dynamic_is_pd(&d30) { d30_rc = 11 }
+    else if abs(dcm_peb_dynamic_free_energy(&d30) - (-1289.125)) > 1.0e-12 { d30_rc = 12 }
+    else if abs(dcm_peb_dynamic_cp_at(&d30, 29, 29) - (0.04 + 0.002 * 29.0)) > 1.0e-12 { d30_rc = 13 }
+    else if abs(dcm_peb_dynamic_ep_at(&d30, 29) - (0.25 + 0.20 - 0.58)) > 1.0e-12 { d30_rc = 14 }
+    else if !str_eq(dcm_peb_dynamic_sha256(&d30), sha256_file_hex(path30)) { d30_rc = 15 }
+
+    print("S8_N16_SHA256="); print(f16.provenance.sha256_hex); print("\n")
+    print("S8_N30_SHA256="); print(dcm_peb_dynamic_sha256(&d30)); print("\n")
+    dcm_peb_dynamic_close(d30)
+    if d30_rc != 0 { return d30_rc }
+
+    print("S8_DCM_PEB_IMPORT_OK\n")
+    0
+}

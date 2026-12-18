@@ -1,0 +1,1 @@
+Added regression test `tests/run-pass/unused_struct_f64_gum_parity_3495.sio` verifying that unused structs carrying `[f64; 8]` fields (`BBBPriorsProbe7`, `BBBPriors`, `UnusedFieldShadowProbe`) and canonical `darwin_pbpk::drugs::haloperidol` / `darwin_pbpk::pd::d2_occupancy` imports preserve bitwise `f64` GUM parity (#3495, resolved on `main` by `ac4695c95` / PR #3555).

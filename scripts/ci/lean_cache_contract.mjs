@@ -12,10 +12,10 @@ const w=fs.readFileSync(path.join(root,'.github/workflows/ci.yml'),'utf8');
 const JOBS=[
  {id:'lean-proofs',next:'\n  bootstrap-proofs:',prefix:'lean-build-v1-',trees:'            formal/.lake\n            formal/lean4/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','scripts/ci/*lean*.sh','scripts/ci/epistemic_measure_correspondence_gate.sh','.github/workflows/ci.yml'],
-  hash:'8a2065b2be7d47ca6de969348b394349b8ff6a42ce5aeb22c5c619ffe9398fa7'},
+  hash:'e2994d631376a6d4e29884ca609d000034c12cfec02a797dc78d1d21f436e7c5'},
  {id:'bootstrap-proofs',next:'\n  website:',prefix:'bootstrap-build-v1-',trees:'            formal/.lake\n',
   inputs:['formal/**','!formal/**/.lake/**','bootstrap/**','scripts/ci/*lean*.sh','.github/workflows/ci.yml'],
-  hash:'1a66fd921802e9f5ece755160676010cc204f4b08828e01fc8e68b56fca8f860'},
+  hash:'cc91e3a18bd4474b541cfc998ee9dd44fdf44d81dd58888fcc58e2020c2fd1ed'},
 ];
 function checkJob(w,j) {
  const start=w.indexOf('  '+j.id+':\n'),end=w.indexOf(j.next,start);
@@ -72,6 +72,9 @@ if(process.argv.includes('--selftest')) {
   s=>s.replace('run: bash bootstrap/model/x86uni_diff_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/x86vm_diff_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/aarch64_phys_gate.sh --selftest','run: echo skipped'),
+  s=>s.replace('          python3 -u bootstrap/model/l1_diff.py\n','          true\n'),
+  s=>s.replace('          bash bootstrap/model/l2_diff.sh --no-lean-single\n','          bash bootstrap/model/l2_diff.sh\n'),
+  s=>s.replace('bash bootstrap/model/l2_ddc.sh verify','true # omit DDC'),
   s=>s.replace('run: bash bootstrap/model/root_c_seed_gate.sh','run: echo skipped'),
   s=>s.replace('run: bash bootstrap/model/tmr_burst_straddle_gate.sh 3400 20000 1','run: echo skipped'),
  ];

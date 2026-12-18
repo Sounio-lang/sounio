@@ -36,9 +36,6 @@ run_compiled_fixture() {
 
   local lean_souc="$ROOT_DIR/bin/souc-lean-single-x86_64"
   if [[ ! -x "$lean_souc" ]]; then
-    lean_souc="$ROOT_DIR/bin/souc-linux-x86_64"
-  fi
-  if [[ ! -x "$lean_souc" ]]; then
     echo "lean_single compiler ELF not found" >&2
     return 1
   fi

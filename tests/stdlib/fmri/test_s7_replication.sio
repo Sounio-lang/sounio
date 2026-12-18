@@ -1,0 +1,86 @@
+//@ run-pass
+//@ expect-stdout: S7_REPLICATION_OK
+// ADR-036 Station S7 verification:
+// - Standardized difference, Cochran's Q, Higgins' I^2, DerSimonian-Laird tau^2
+// - Verhagen & Wagenmakers (2014) replication Bayes factor BF_r0
+// - TOST equivalence testing
+// - Emits twin-comparable sentinels for C++23 parity (|delta| < 1e-12).
+
+use math::pure::{abs}
+use fmri::replication::{
+    standardized_diff, cochran_q_i2, replication_bf_r0_normal, replication_bf_r0_corr, tost_equivalence
+}
+
+fn print_digits_15(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 15 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn main() -> i32 with Mut, Div, Panic, IO {
+    // 1. Consistent replication pair (y1=0.45, se1=0.10, y2=0.42, se2=0.11)
+    let sd_ok = standardized_diff(0.45, 0.10, 0.42, 0.11)
+    if !sd_ok.valid || sd_ok.p_diff < 0.5 { return 1 }
+
+    var eff1: [f64; 64] = [0.0; 64]
+    var se1: [f64; 64] = [0.0; 64]
+    eff1[0] = 0.45; se1[0] = 0.10
+    eff1[1] = 0.42; se1[1] = 0.11
+    let het_ok = cochran_q_i2(&eff1, &se1, 2)
+    if !het_ok.valid || het_ok.i2 > 0.001 { return 2 }
+
+    let bf_ok = replication_bf_r0_normal(0.45, 0.10, 0.42, 0.11)
+    if bf_ok <= 10.0 { return 3 }
+
+    let tost_ok = tost_equivalence(sd_ok.diff, sd_ok.se_diff, 0.30)
+    if !tost_ok.valid || !tost_ok.equivalent_05 { return 4 }
+
+    // 2. Contradictory / heterogeneous 3-study set
+    eff1[0] = 0.60; se1[0] = 0.10
+    eff1[1] = -0.15; se1[1] = 0.12
+    eff1[2] = 0.25; se1[2] = 0.15
+    let het_bad = cochran_q_i2(&eff1, &se1, 3)
+    if !het_bad.valid || het_bad.i2 < 0.80 || het_bad.p_q > 0.001 { return 5 }
+
+    let bf_fail = replication_bf_r0_normal(0.60, 0.10, -0.15, 0.12)
+    if bf_fail >= 0.1 { return 6 }
+
+    // 3. Fisher-z correlation replication BF
+    let bf_corr = replication_bf_r0_corr(0.55, 60.0, 0.50, 80.0)
+    if bf_corr <= 100.0 { return 7 }
+
+    print("S7_SD_ZDIFF="); print_digits_15(sd_ok.z_diff); print("\n")
+    print("S7_SD_PDIFF="); print_digits_15(sd_ok.p_diff); print("\n")
+    print("S7_HET1_Q="); print_digits_15(het_ok.q); print("\n")
+    print("S7_HET1_PQ="); print_digits_15(het_ok.p_q); print("\n")
+    print("S7_HET1_I2="); print_digits_15(het_ok.i2); print("\n")
+    print("S7_HET1_POOLED="); print_digits_15(het_ok.pooled_fe); print("\n")
+    print("S7_HET2_Q="); print_digits_15(het_bad.q); print("\n")
+    print("S7_HET2_PQ="); print_digits_15(het_bad.p_q); print("\n")
+    print("S7_HET2_I2="); print_digits_15(het_bad.i2); print("\n")
+    print("S7_HET2_TAU2="); print_digits_15(het_bad.tau2_dl); print("\n")
+    print("S7_BF_OK="); print_digits_15(bf_ok); print("\n")
+    print("S7_BF_FAIL="); print_digits_15(bf_fail); print("\n")
+    print("S7_BF_CORR="); print_digits_15(bf_corr); print("\n")
+    print("S7_TOST_P="); print_digits_15(tost_ok.p_tost); print("\n")
+
+    print("S7_REPLICATION_OK\n")
+    0
+}

@@ -1,0 +1,1 @@
+Added content-addressed per-module lowered IR caching (`SOUNIO_MODULE_IR_CACHE_DIR`, BSS-backed `"SMDC"` v1 delta codec in `self-hosted/ir/module_cache.sio`), parallel shard pre-warming (`SOUNIO_LOWER_SHARD_MOD` / `SOUNIO_LOWER_SHARD_REM` / `SOUNIO_LOWER_PREWARM_ONLY` and `scripts/dev/madaros_turbo_build.sh`), and CI gate `scripts/ci/madaros_module_ir_cache_gate.sh`.

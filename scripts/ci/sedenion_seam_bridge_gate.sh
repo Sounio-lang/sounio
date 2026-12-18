@@ -6,7 +6,7 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() { if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-  "$SOUC" "$1" "$WORK/c.elf" >/dev/null 2>&1; chmod +x "$WORK/c.elf"; "$WORK/c.elf" 2>/dev/null; fi }
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/c.elf" >/dev/null 2>&1; chmod +x "$WORK/c.elf"; "$WORK/c.elf" 2>/dev/null; fi }
 run_souc tests/run-pass/sedenion_seam_bridge.sio | grep -E '^(EQUIV_OK|N_|BRIDGE)' | sort > "$WORK/souc.txt"
 python3 scripts/research/sedenion_seam_bridge_oracle.py > "$WORK/py_all.txt"
 grep -E '^(EQUIV_OK|N_|BRIDGE)' "$WORK/py_all.txt" | sort > "$WORK/py.txt"

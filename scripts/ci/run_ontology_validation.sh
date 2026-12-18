@@ -109,7 +109,7 @@ EOF
     if "$SOUC_BIN" --help 2>/dev/null | grep -q "compile <file.sio>"; then
         seq_probe_cmd=( "$SOUC_BIN" compile "$seq_probe_src" -o "$seq_probe_out" )
     else
-        seq_probe_cmd=( "$SOUC_BIN" "$seq_probe_src" "$seq_probe_out" )
+        seq_probe_cmd=( env SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$seq_probe_src" "$seq_probe_out" )
     fi
     if ! "${seq_probe_cmd[@]}" >"$seq_probe_log" 2>&1; then
         echo "[ontology-validation] skipping compile gate bundle: selected compiler surface lacks Seq runtime compile support"

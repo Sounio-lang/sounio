@@ -1,0 +1,177 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: PASS kretikos_epistemic_2jet_pbpk_d0
+//
+// Horizon-4 Phase-0 D0 Witness:
+// 2nd-Order Epistemic GPU PBPK Witness (CPU 2-jet Knowledge AD oracle vs PTX kernel GUM parity).
+// Nonlinear rapamycin PK exposure response: R(C, k) = C^2 * k.
+// Computes 1st-order Jacobian (J_C = 2Ck, J_k = C^2) and 2nd-order Hessian
+// (H_CC = 2k, H_Ck = 2C, H_kk = 0) via Sounio `Knowledge<f64>` (`sensitivity_of` /
+// `hessian_of`), evaluates CPU 2nd-order GUM variance
+//   sigma^2_2nd = J * Sigma * J^T + 0.5 * tr(H * Sigma * H * Sigma)
+// and verifies parity against `kernel fn pbpk_2jet_gum_kernel` (both launched
+// on the GPU-launch path and compiled to real f64 PTX via `--backend gpu`).
+
+fn abs_f64_d0(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+// Public GPU kernel lowering to PTX (`ld.global.f64`, `mul.rn.f64`, `add.f64`, `st.global.f64`).
+// Uses <= 8 parameters so every parameter lowers to a `.param .u64` kernel argument.
+kernel fn pbpk_2jet_gum_kernel(
+    n: i64,
+    jc: &[f64],
+    jk: &[f64],
+    hcc: &[f64],
+    hck: &[f64],
+    hkk: &[f64],
+    vars: &[f64],
+    out_v2: &![f64]
+) with GPU {
+    let tid = gpu_thread_id_x()
+    if tid < n {
+        let var_c = vars[0]
+        let var_k = vars[1]
+        let g_c = jc[tid as usize]
+        let g_k = jk[tid as usize]
+        let d_cc = hcc[tid as usize]
+        let d_ck = hck[tid as usize]
+        let d_kk = hkk[tid as usize]
+        let v1 = g_c * g_c * var_c + g_k * g_k * var_k
+        let tr_hshs = d_cc * d_cc * var_c * var_c + 2.0 * d_ck * d_ck * var_c * var_k + d_kk * d_kk * var_k * var_k
+        out_v2[tid as usize] = v1 + 0.5 * tr_hshs
+    }
+}
+
+fn ad_2jet_jc(c_val: f64, k_val: f64) -> f64 with Epistemic {
+    let cm: Knowledge<f64> = measure(c_val, uncertainty: 0.0)
+    let km: Knowledge<f64> = measure(k_val, uncertainty: 0.0)
+    let c = cm.value
+    let k = km.value
+    let r = c * c * k
+    sensitivity_of(r, 0)
+}
+
+fn ad_2jet_jk(c_val: f64, k_val: f64) -> f64 with Epistemic {
+    let cm: Knowledge<f64> = measure(c_val, uncertainty: 0.0)
+    let km: Knowledge<f64> = measure(k_val, uncertainty: 0.0)
+    let c = cm.value
+    let k = km.value
+    let r = c * c * k
+    sensitivity_of(r, 1)
+}
+
+fn ad_2jet_hcc(c_val: f64, k_val: f64) -> f64 with Epistemic {
+    let cm: Knowledge<f64> = measure(c_val, uncertainty: 0.0)
+    let km: Knowledge<f64> = measure(k_val, uncertainty: 0.0)
+    let c = cm.value
+    let k = km.value
+    let r = c * c * k
+    hessian_of(r, 0, 0)
+}
+
+fn ad_2jet_hck(c_val: f64, k_val: f64) -> f64 with Epistemic {
+    let cm: Knowledge<f64> = measure(c_val, uncertainty: 0.0)
+    let km: Knowledge<f64> = measure(k_val, uncertainty: 0.0)
+    let c = cm.value
+    let k = km.value
+    let r = c * c * k
+    hessian_of(r, 0, 1)
+}
+
+fn ad_2jet_hkk(c_val: f64, k_val: f64) -> f64 with Epistemic {
+    let cm: Knowledge<f64> = measure(c_val, uncertainty: 0.0)
+    let km: Knowledge<f64> = measure(k_val, uncertainty: 0.0)
+    let c = cm.value
+    let k = km.value
+    let r = c * c * k
+    hessian_of(r, 1, 1)
+}
+
+fn cpu_gum_first_order(g_c: f64, g_k: f64, var_c: f64, var_k: f64) -> f64 {
+    g_c * g_c * var_c + g_k * g_k * var_k
+}
+
+fn cpu_gum_second_order(
+    g_c: f64,
+    g_k: f64,
+    d_cc: f64,
+    d_ck: f64,
+    d_kk: f64,
+    var_c: f64,
+    var_k: f64,
+) -> f64 {
+    let v1 = cpu_gum_first_order(g_c, g_k, var_c, var_k)
+    let tr_hshs = d_cc * d_cc * var_c * var_c
+        + 2.0 * d_ck * d_ck * var_c * var_k
+        + d_kk * d_kk * var_k * var_k
+    v1 + 0.5 * tr_hshs
+}
+
+fn main() -> i32 with IO, Mut, Panic, GPU, Div, Epistemic {
+    let n: i64 = 4
+    let var_c: f64 = 0.2
+    let var_k: f64 = 0.2
+
+    // 4 rapamycin-regime PK states (C, k); cohort 0 is canonical (1.0, 1.0) => v1=1.00, v2=1.24.
+    let cs: [f64; 4] = [1.0, 1.2, 0.8, 1.5]
+    let ks: [f64; 4] = [1.0, 0.9, 1.1, 0.7]
+
+    var jc: [f64; 4] = [0.0; 4]
+    var jk: [f64; 4] = [0.0; 4]
+    var hcc: [f64; 4] = [0.0; 4]
+    var hck: [f64; 4] = [0.0; 4]
+    var hkk: [f64; 4] = [0.0; 4]
+    var cpu_v1: [f64; 4] = [0.0; 4]
+    var cpu_v2: [f64; 4] = [0.0; 4]
+    var vars: [f64; 4] = [var_c, var_k, 0.0, 0.0]
+    var gpu_v2: [f64; 4] = [0.0; 4]
+
+    var ci: i64 = 0
+    while ci < n {
+        let cv = cs[ci as usize]
+        let kv = ks[ci as usize]
+        let g_c = ad_2jet_jc(cv, kv)
+        let g_k = ad_2jet_jk(cv, kv)
+        let d_cc = ad_2jet_hcc(cv, kv)
+        let d_ck = ad_2jet_hck(cv, kv)
+        let d_kk = ad_2jet_hkk(cv, kv)
+        jc[ci as usize] = g_c
+        jk[ci as usize] = g_k
+        hcc[ci as usize] = d_cc
+        hck[ci as usize] = d_ck
+        hkk[ci as usize] = d_kk
+        cpu_v1[ci as usize] = cpu_gum_first_order(g_c, g_k, var_c, var_k)
+        cpu_v2[ci as usize] = cpu_gum_second_order(g_c, g_k, d_cc, d_ck, d_kk, var_c, var_k)
+        ci = ci + 1
+    }
+
+    // Verify canonical cohort exact math: v1 = 1.00, v2 = 1.24 (24% curvature correction).
+    if abs_f64_d0(cpu_v1[0] - 1.0) > 1e-12 || abs_f64_d0(cpu_v2[0] - 1.24) > 1e-12 {
+        println("FAIL canonical rapamycin 2-jet mismatch")
+        return 1
+    }
+
+    let grid = (1, 1, 1)
+    let block = (4, 1, 1)
+    perform GPU.launch(pbpk_2jet_gum_kernel, grid, block)(n, &jc, &jk, &hcc, &hck, &hkk, &vars, &!gpu_v2)
+
+    var fails: i64 = 0
+    var j: i64 = 0
+    while j < n {
+        if abs_f64_d0(cpu_v2[j as usize] - gpu_v2[j as usize]) > 1e-12 {
+            fails = fails + 1
+        }
+        if cpu_v2[j as usize] <= cpu_v1[j as usize] {
+            fails = fails + 1
+        }
+        j = j + 1
+    }
+
+    if fails != 0 {
+        println("FAIL kretikos_epistemic_2jet_pbpk_d0")
+        return 1
+    }
+    println("PASS kretikos_epistemic_2jet_pbpk_d0")
+    0
+}

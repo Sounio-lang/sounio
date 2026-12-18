@@ -1,0 +1,1 @@
+Bootstrap contributors can now assemble typed L1 source on Sporos. The L1 assembler checks units and provenance labels before emitting SPR1, and its bootstrap gate verifies that it can rebuild itself byte for byte.

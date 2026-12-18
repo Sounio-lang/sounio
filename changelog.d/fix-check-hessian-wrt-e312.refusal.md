@@ -1,0 +1,1 @@
+`hessian_wrt(z, x, y)` calls whose differentiated expression `z` is non-numeric and non-`Knowledge`, or whose expression is provably independent of a queried measured source (`x` or `y`), are now refused during `check` with diagnostic `E312`, closing the check-vs-lower phase split where `madaros check` previously accepted invalid queries that lowering later rejected.

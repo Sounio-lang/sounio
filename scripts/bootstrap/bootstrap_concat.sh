@@ -15,16 +15,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-PINNED_BIN="${PINNED_BIN:-bin/souc-linux-x86_64}"
+PINNED_BIN="${PINNED_BIN:-bin/souc-lean-single-x86_64}"
 if [ ! -x "$PINNED_BIN" ]; then
-  JIT_FALLBACK="bin/souc"
-  if [ -x "$JIT_FALLBACK" ]; then
-    echo "bootstrap_concat: pinned binary not found at $PINNED_BIN, falling back to $JIT_FALLBACK"
-    PINNED_BIN="$JIT_FALLBACK"
-  else
-    echo "bootstrap_concat: no usable souc binary found (checked $PINNED_BIN and $JIT_FALLBACK)" >&2
-    exit 1
-  fi
+  echo "bootstrap_concat: explicit lean_single seed not found at $PINNED_BIN" >&2
+  exit 1
 fi
 OUTPUT_DIR="build"
 OUTPUT_FILE="$OUTPUT_DIR/bootstrap_stage1.sio"

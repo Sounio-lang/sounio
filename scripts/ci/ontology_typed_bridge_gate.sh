@@ -23,7 +23,7 @@ compile_to() {
   if "$SOUC_BIN" --help 2>/dev/null | grep -q "compile <file.sio>"; then
     "$SOUC_BIN" compile "$src" -o "$out"
   else
-    "$SOUC_BIN" "$src" "$out"
+    SOUNIO_SOUC_ENGINE=lean_single "$SOUC_BIN" "$src" "$out"
   fi
 }
 

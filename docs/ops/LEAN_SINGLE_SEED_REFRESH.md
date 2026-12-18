@@ -81,7 +81,7 @@ that wrote this page.
 Exact command recorded in `a30726e1c9`:
 
 ```bash
-./bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio /tmp/gen1.elf
+./bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio /tmp/gen1.elf
 chmod +x /tmp/gen1.elf
 /tmp/gen1.elf self-hosted/compiler/lean_single.sio /tmp/gen2.elf
 sha256sum /tmp/gen2.elf   # must equal the committed artifact

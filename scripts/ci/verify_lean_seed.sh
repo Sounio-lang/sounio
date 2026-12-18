@@ -26,7 +26,7 @@
 #   SOUNIO_SEED_DDC=1 scripts/ci/verify_lean_seed.sh   # + diverse double-compilation
 #
 # Environment:
-#   SOUNIO_SEED_BOOTSTRAP  ELF used to derive generation 1 (default bin/souc-linux-x86_64)
+#   SOUNIO_SEED_BOOTSTRAP  ELF used to derive generation 1 (default bin/souc-lean-single-x86_64)
 #   SOUNIO_SEED_DDC        set to 1 to also run the DDC leg (slower: 3 more compiles)
 #   SOUNIO_SEED_DDC_FROM   ELF to start the DDC leg from (default: the committed
 #                          seed at HEAD~ if it differs, else skipped with a notice)
@@ -38,7 +38,7 @@ cd "$ROOT_DIR" || exit 1
 
 SRC="self-hosted/compiler/lean_single.sio"
 SEED="bin/souc-lean-single-x86_64"
-BOOTSTRAP="${SOUNIO_SEED_BOOTSTRAP:-bin/souc-linux-x86_64}"
+BOOTSTRAP="${SOUNIO_SEED_BOOTSTRAP:-bin/souc-lean-single-x86_64}"
 
 fail() { echo "[seed-verify] FAIL: $*" >&2; exit 1; }
 note() { echo "[seed-verify] $*"; }

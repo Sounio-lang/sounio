@@ -55,7 +55,7 @@ SRC="self-hosted/compiler/lean_single.sio"
 SEED="bin/souc-lean-single-x86_64"
 # Alternate bootstrap used by Makefile / verify_lean_seed derive recipe.
 # Generation 1 from THIS binary is NOT the fixed point — ship gen2+ only.
-BOOTSTRAP_LINUX="bin/souc-linux-x86_64"
+BOOTSTRAP_LINUX="bin/souc-lean-single-x86_64"
 GATE="scripts/ci/canonical_compiler_gate.sh"
 VERIFY="scripts/ci/verify_lean_seed.sh"
 SRUN="scripts/dev/slurm_srun_minimal.sh"

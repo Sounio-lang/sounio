@@ -4,7 +4,7 @@ The committed Madaros prebuilt behind `bin/souc` is a static Linux x86-64 ELF; i
 
 The prebuilt binary and native source-built route are distinct. See the root [README.md](README.md) for the current repository map and status.
 
-On Linux x86-64 the commands below are the whole first-contact path. The website guide [Getting Started](website/src/content/docs/en/getting-started.mdx) repeats them.
+On Linux x86-64 the commands below are the whole first-contact path, including the checksum. The website guide [Getting started](website/src/content/docs/en/getting-started.mdx) is the short clone, check, and run path. It leaves the checksum and the macOS ARM64 build to this file and to the website Install page.
 
 ## Prerequisites
 

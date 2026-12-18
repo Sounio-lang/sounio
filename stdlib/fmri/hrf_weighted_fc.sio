@@ -1,0 +1,560 @@
+// fmri::hrf_weighted_fc — SPM12 Canonical HRF, CONN Task-Weighted FC, & Effective DoF (ADR-036 S4)
+//
+// Implements:
+// - spm_hrf from SPM12 parameters [6, 16, 1, 1, 6, 0, 32] (microtime = 16)
+//   Exact Gamma PDF difference normalized to sum to 1.0
+// - compute_boxcar_hrf_weights_into: high-res microtime dt = TR / microtime,
+//   causal boxcar convolution with spm_hrf, sampled at t * microtime, rectified max(0.0, w)
+// - conn_weighted_fc: CONN task-weighted bivariate Pearson r_w, regression slope beta_w,
+//   two-pass centered weighted variance/covariance, Fisher-z
+// - Effective degrees of freedom:
+//   * Bartlett (1935) / Pyper & Peterman (1998) n_eff
+//   * xDF (Afyouni, Smith & Nichols 2019, NeuroImage 199:609-625) variance & n_eff
+//     accounting for cross-autocorrelation and Tukey-Hanning tapering (M = floor(n / 4))
+//
+// References:
+// - Friston et al. (1998), NeuroImage (spm_hrf)
+// - Whitfield-Gabrieli & Nieto-Castanon (2012), Brain Connectivity (CONN weighted GLM)
+// - Afyouni, Smith & Nichols (2019), NeuroImage 199:609-625 (xDF)
+
+use math::pure::{abs, cos, exp, is_finite, ln, pi, sin, sqrt}
+
+// ============================================================================
+// SPM12 CANONICAL HRF PARAMETERS & GAMMA PDF
+// ============================================================================
+
+pub struct SpmHrfParams {
+    pub p1: f64, // delay of response relative to onset (6.0 s)
+    pub p2: f64, // delay of undershoot relative to onset (16.0 s)
+    pub p3: f64, // dispersion of response (1.0 s)
+    pub p4: f64, // dispersion of undershoot (1.0 s)
+    pub p5: f64, // ratio of response to undershoot (6.0)
+    pub p6: f64, // onset (0.0 s)
+    pub p7: f64, // length of kernel (32.0 s)
+}
+
+pub fn spm_hrf_canonical_params() -> SpmHrfParams {
+    SpmHrfParams {
+        p1: 6.0,
+        p2: 16.0,
+        p3: 1.0,
+        p4: 1.0,
+        p5: 6.0,
+        p6: 0.0,
+        p7: 32.0,
+    }
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn max2(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+// Lanczos approximation for ln(Gamma(z)) for z > 0 (g = 7, n = 9 terms, < 1e-15 accuracy).
+pub fn ln_gamma_f64(z: f64) -> f64 with Mut, Div, Panic {
+    if z <= 0.0 {
+        panic("ln_gamma_f64: z must be > 0")
+    }
+    let c0 = 0.99999999999980993
+    let c1 = 676.5203681218851
+    let c2 = 0.0 - 1259.1392167224028
+    let c3 = 771.32342877765313
+    let c4 = 0.0 - 176.61502916214059
+    let c5 = 12.507343278686905
+    let c6 = 0.0 - 0.13857109526572012
+    let c7 = 9.9843695780195716e-6
+    let c8 = 1.5056327351493116e-7
+
+    if z < 0.5 {
+        let pi_v = pi()
+        let s = sin(pi_v * z)
+        return ln(pi_v / abs(s)) - ln_gamma_f64(1.0 - z)
+    }
+
+    let zm1 = z - 1.0
+    var x = c0
+    x = x + c1 / (zm1 + 1.0)
+    x = x + c2 / (zm1 + 2.0)
+    x = x + c3 / (zm1 + 3.0)
+    x = x + c4 / (zm1 + 4.0)
+    x = x + c5 / (zm1 + 5.0)
+    x = x + c6 / (zm1 + 6.0)
+    x = x + c7 / (zm1 + 7.0)
+    x = x + c8 / (zm1 + 8.0)
+
+    let t = zm1 + 7.5
+    let half_ln_2pi = 0.91893853320467274178
+    half_ln_2pi + (zm1 + 0.5) * ln(t) - t + ln(x)
+}
+
+// Gamma probability density function with shape alpha > 0 and scale theta > 0:
+//   f(t; alpha, theta) = t^(alpha - 1) * exp(-t / theta) / (Gamma(alpha) * theta^alpha)
+pub fn gamma_pdf_f64(t: f64, shape: f64, scale: f64) -> f64 with Mut, Div, Panic {
+    if shape <= 0.0 || scale <= 0.0 {
+        panic("gamma_pdf_f64: shape and scale must be > 0")
+    }
+    if t <= 0.0 {
+        return 0.0
+    }
+    let log_pdf = (shape - 1.0) * ln(t) - t / scale - ln_gamma_f64(shape) - shape * ln(scale)
+    if log_pdf < 0.0 - 745.0 {
+        return 0.0
+    }
+    exp(log_pdf)
+}
+
+// Compute SPM12 canonical HRF vector sampled at step `dt` (in seconds),
+// normalized to sum to 1.0, written into `out[0..n_hrf)`. Returns `n_hrf`.
+pub fn spm_hrf_into(dt: f64, params: SpmHrfParams, out: &![f64; 512]) -> i64 with Mut, Div, Panic {
+    if dt <= 0.0 || params.p3 <= 0.0 || params.p4 <= 0.0 || params.p5 <= 0.0 || params.p7 <= 0.0 {
+        panic("spm_hrf_into: invalid HRF parameters or dt <= 0")
+    }
+    var n_hrf = ((params.p7 / dt) as i64) + 1
+    if n_hrf < 1 { n_hrf = 1 }
+    if n_hrf > 512 {
+        panic("spm_hrf_into: kernel length exceeds 512 samples")
+    }
+
+    let shape1 = params.p1 / params.p3
+    let scale1 = params.p3
+    let shape2 = params.p2 / params.p4
+    let scale2 = params.p4
+
+    var sum_h = 0.0
+    var k: i64 = 0
+    while k < n_hrf {
+        let t = (k as f64) * dt - params.p6
+        var val = 0.0
+        if t > 0.0 {
+            val = gamma_pdf_f64(t, shape1, scale1) - gamma_pdf_f64(t, shape2, scale2) / params.p5
+        }
+        out[k as usize] = val
+        sum_h = sum_h + val
+        k = k + 1
+    }
+
+    if abs(sum_h) <= 1.0e-30 {
+        panic("spm_hrf_into: degenerate zero-sum HRF")
+    }
+    k = 0
+    while k < n_hrf {
+        out[k as usize] = out[k as usize] / sum_h
+        k = k + 1
+    }
+    n_hrf
+}
+
+// Return peak time in seconds of the normalized HRF at resolution `dt`.
+pub fn spm_hrf_peak_time_sec(dt: f64, params: SpmHrfParams) -> f64 with Mut, Div, Panic {
+    var hrf: [f64; 512] = [0.0; 512]
+    let n_hrf = spm_hrf_into(dt, params, &!hrf)
+    var best_k: i64 = 0
+    var best_v = hrf[0]
+    var k: i64 = 1
+    while k < n_hrf {
+        if hrf[k as usize] > best_v {
+            best_v = hrf[k as usize]
+            best_k = k
+        }
+        k = k + 1
+    }
+    (best_k as f64) * dt
+}
+
+// ============================================================================
+// BOXCAR CONVOLUTION & RECTIFIED TASK WEIGHTS (MICROTIME = 16)
+// ============================================================================
+
+// Scratch buffers on module globals to keep call-stack frame compact on Madaros.
+var HRF_MICRO_BOXCAR: [f64; 8192] = [0.0; 8192]
+var HRF_MICRO_CONV:   [f64; 8192] = [0.0; 8192]
+
+// Build high-resolution microtime boxcar (dt = tr / microtime), causally convolve with
+// spm_hrf(dt, params), sample at each TR start (t * microtime), and rectify max(0.0, w).
+pub fn compute_boxcar_hrf_weights_into(
+    n_tr: i64,
+    tr: f64,
+    microtime: i64,
+    onsets_sec: &[f64; 128],
+    durations_sec: &[f64; 128],
+    n_events: i64,
+    params: SpmHrfParams,
+    out: &![f64; 512]
+) -> i64 with Mut, Div, Panic {
+    if n_tr < 1 || n_tr > 512 {
+        panic("compute_boxcar_hrf_weights_into: n_tr must be in [1, 512]")
+    }
+    if tr <= 0.0 || microtime < 1 {
+        panic("compute_boxcar_hrf_weights_into: tr > 0 and microtime >= 1 required")
+    }
+    let n_micro = n_tr * microtime
+    if n_micro > 8192 {
+        panic("compute_boxcar_hrf_weights_into: n_tr * microtime exceeds 8192")
+    }
+    if n_events < 0 || n_events > 128 {
+        panic("compute_boxcar_hrf_weights_into: n_events must be in [0, 128]")
+    }
+
+    let dt = tr / (microtime as f64)
+    var hrf: [f64; 512] = [0.0; 512]
+    let n_hrf = spm_hrf_into(dt, params, &!hrf)
+
+    var m: i64 = 0
+    while m < n_micro {
+        HRF_MICRO_BOXCAR[m as usize] = 0.0
+        HRF_MICRO_CONV[m as usize] = 0.0
+        m = m + 1
+    }
+
+    var ev: i64 = 0
+    while ev < n_events {
+        let ons = onsets_sec[ev as usize]
+        var dur = durations_sec[ev as usize]
+        if dur < dt { dur = dt }
+        let end_sec = ons + dur
+        m = 0
+        while m < n_micro {
+            let tm = (m as f64) * dt
+            if tm >= ons && tm < end_sec {
+                HRF_MICRO_BOXCAR[m as usize] = 1.0
+            }
+            m = m + 1
+        }
+        ev = ev + 1
+    }
+
+    // Causal discrete convolution: conv[m] = sum_{j=0}^{min(m, n_hrf-1)} boxcar[m-j] * hrf[j]
+    m = 0
+    while m < n_micro {
+        var acc = 0.0
+        var j_max = n_hrf - 1
+        if m < j_max { j_max = m }
+        var j: i64 = 0
+        while j <= j_max {
+            acc = acc + HRF_MICRO_BOXCAR[(m - j) as usize] * hrf[j as usize]
+            j = j + 1
+        }
+        HRF_MICRO_CONV[m as usize] = acc
+        m = m + 1
+    }
+
+    // Sample at TR starts (t * microtime) and rectify max(0.0, w)
+    var t: i64 = 0
+    while t < n_tr {
+        var w = HRF_MICRO_CONV[(t * microtime) as usize]
+        if w < 0.0 { w = 0.0 }
+        out[t as usize] = w
+        t = t + 1
+    }
+    n_tr
+}
+
+// ============================================================================
+// EFFECTIVE DEGREES OF FREEDOM: BARTLETT & AFYOUNI ET AL. (2019) xDF
+// ============================================================================
+
+var XDF_XC: [f64; 512] = [0.0; 512]
+var XDF_YC: [f64; 512] = [0.0; 512]
+
+pub fn s4_fisher_z(r: f64) -> f64 with Mut, Div, Panic {
+    let rc = clamp_f64(r, 0.0 - 0.999999, 0.999999)
+    0.5 * ln((1.0 + rc) / (1.0 - rc))
+}
+
+pub fn s4_fisher_z_inv(z: f64) -> f64 {
+    let e2z = exp(2.0 * z)
+    (e2z - 1.0) / (e2z + 1.0)
+}
+
+fn default_xdf_max_lag(n: i64, max_lag: i64) -> i64 {
+    var m = max_lag
+    if m <= 0 {
+        m = n / 4
+    }
+    if m < 1 { m = 1 }
+    if m > n - 2 { m = n - 2 }
+    m
+}
+
+// Compute Bartlett (1935) effective degrees of freedom using unbiased ACF estimators
+// tapered with the Tukey-Hanning window up to M = floor(n / 4) (or caller max_lag).
+pub fn bartlett_neff(x: &[f64; 512], y: &[f64; 512], n: i64, max_lag: i64) -> f64 with Mut, Div, Panic {
+    if n < 6 || n > 512 {
+        panic("bartlett_neff: n must be in [6, 512]")
+    }
+    var sx = 0.0
+    var sy = 0.0
+    var i: i64 = 0
+    while i < n {
+        sx = sx + x[i as usize]
+        sy = sy + y[i as usize]
+        i = i + 1
+    }
+    let nf = n as f64
+    let mx = sx / nf
+    let my = sy / nf
+
+    var vx = 0.0
+    var vy = 0.0
+    i = 0
+    while i < n {
+        let dx = x[i as usize] - mx
+        let dy = y[i as usize] - my
+        XDF_XC[i as usize] = dx
+        XDF_YC[i as usize] = dy
+        vx = vx + dx * dx
+        vy = vy + dy * dy
+        i = i + 1
+    }
+    vx = vx / nf
+    vy = vy / nf
+    if vx <= 1.0e-30 || vy <= 1.0e-30 {
+        return nf
+    }
+
+    let m = default_xdf_max_lag(n, max_lag)
+    let mf = m as f64
+    let pi_v = pi()
+
+    var sum_acf = 0.0
+    var k: i64 = 1
+    while k <= m {
+        let wk = 0.5 * (1.0 + cos(pi_v * (k as f64) / mf))
+        var cxx = 0.0
+        var cyy = 0.0
+        var t: i64 = 0
+        let limit = n - k
+        while t < limit {
+            cxx = cxx + XDF_XC[t as usize] * XDF_XC[(t + k) as usize]
+            cyy = cyy + XDF_YC[t as usize] * XDF_YC[(t + k) as usize]
+            t = t + 1
+        }
+        let denom_k = limit as f64
+        let rx = cxx / (denom_k * vx)
+        let ry = cyy / (denom_k * vy)
+        sum_acf = sum_acf + 2.0 * wk * rx * ry
+        k = k + 1
+    }
+
+    var denom = 1.0 + sum_acf
+    if denom < 0.25 { denom = 0.25 }
+    clamp_f64(nf / denom, 4.0, nf)
+}
+
+// Compute Afyouni, Smith & Nichols (2019) xDF effective degrees of freedom accounting
+// for autocorrelation AND cross-autocorrelation terms across lags k = 1..M.
+pub fn xdf_neff(x: &[f64; 512], y: &[f64; 512], n: i64, max_lag: i64) -> f64 with Mut, Div, Panic {
+    if n < 6 || n > 512 {
+        panic("xdf_neff: n must be in [6, 512]")
+    }
+    var sx = 0.0
+    var sy = 0.0
+    var i: i64 = 0
+    while i < n {
+        sx = sx + x[i as usize]
+        sy = sy + y[i as usize]
+        i = i + 1
+    }
+    let nf = n as f64
+    let mx = sx / nf
+    let my = sy / nf
+
+    var vx = 0.0
+    var vy = 0.0
+    var cxy = 0.0
+    i = 0
+    while i < n {
+        let dx = x[i as usize] - mx
+        let dy = y[i as usize] - my
+        XDF_XC[i as usize] = dx
+        XDF_YC[i as usize] = dy
+        vx = vx + dx * dx
+        vy = vy + dy * dy
+        cxy = cxy + dx * dy
+        i = i + 1
+    }
+    vx = vx / nf
+    vy = vy / nf
+    cxy = cxy / nf
+    if vx <= 1.0e-30 || vy <= 1.0e-30 {
+        return nf
+    }
+
+    let sxy = sqrt(vx * vy)
+    let r = clamp_f64(cxy / sxy, 0.0 - 1.0, 1.0)
+    let one_m_r2_sq = (1.0 - r * r) * (1.0 - r * r)
+    if one_m_r2_sq <= 1.0e-12 {
+        return bartlett_neff(x, y, n, max_lag)
+    }
+
+    let m = default_xdf_max_lag(n, max_lag)
+    let mf = m as f64
+    let pi_v = pi()
+
+    var s_xdf = one_m_r2_sq
+    var k: i64 = 1
+    while k <= m {
+        let wk = 0.5 * (1.0 + cos(pi_v * (k as f64) / mf))
+        var cxx = 0.0
+        var cyy = 0.0
+        var cxy_p = 0.0
+        var cxy_m = 0.0
+        var t: i64 = 0
+        let limit = n - k
+        while t < limit {
+            let xt = XDF_XC[t as usize]
+            let yt = XDF_YC[t as usize]
+            let xtk = XDF_XC[(t + k) as usize]
+            let ytk = XDF_YC[(t + k) as usize]
+            cxx = cxx + xt * xtk
+            cyy = cyy + yt * ytk
+            cxy_p = cxy_p + xt * ytk
+            cxy_m = cxy_m + yt * xtk
+            t = t + 1
+        }
+        let dk = limit as f64
+        let rx = cxx / (dk * vx)
+        let ry = cyy / (dk * vy)
+        let rxyp = cxy_p / (dk * sxy)
+        let rxym = cxy_m / (dk * sxy)
+
+        let r2 = r * r
+        let term_p = rx * ry + rxyp * rxym - 2.0 * r * (rx * rxyp + ry * rxym) + r2 * (0.5 * rx * rx + 0.5 * ry * ry + rxyp * rxyp)
+        let term_m = rx * ry + rxym * rxyp - 2.0 * r * (rx * rxym + ry * rxyp) + r2 * (0.5 * rx * rx + 0.5 * ry * ry + rxym * rxym)
+        s_xdf = s_xdf + wk * (term_p + term_m)
+        k = k + 1
+    }
+
+    var var_r = s_xdf / nf
+    if var_r < 1.0e-12 { var_r = 1.0e-12 }
+    clamp_f64(one_m_r2_sq / var_r, 4.0, nf)
+}
+
+// ============================================================================
+// CONN TASK-WEIGHTED BIVARIATE r_w, beta_w, & UNCERTAINTY
+// ============================================================================
+
+pub struct ConnWeightedFCResult {
+    pub r_w: f64,
+    pub beta_w: f64,
+    pub z_w: f64,
+    pub sum_w: f64,
+    pub var_x_w: f64,
+    pub var_y_w: f64,
+    pub cov_xy_w: f64,
+    pub n_eff_bartlett: f64,
+    pub n_eff_xdf: f64,
+    pub se_bartlett: f64,
+    pub se_xdf: f64,
+    pub se_naive: f64,
+    pub ci_lower_xdf: f64,
+    pub ci_upper_xdf: f64,
+    pub valid: bool,
+}
+
+var CONN_WX: [f64; 512] = [0.0; 512]
+var CONN_WY: [f64; 512] = [0.0; 512]
+
+pub fn conn_weighted_fc(
+    x: &[f64; 512],
+    y: &[f64; 512],
+    w: &[f64; 512],
+    n: i64
+) -> ConnWeightedFCResult with Mut, Div, Panic {
+    if n < 6 || n > 512 {
+        panic("conn_weighted_fc: n must be in [6, 512]")
+    }
+
+    var sum_w = 0.0
+    var sum_wx = 0.0
+    var sum_wy = 0.0
+    var t: i64 = 0
+    while t < n {
+        var wt = w[t as usize]
+        if wt < 0.0 { wt = 0.0 }
+        sum_w = sum_w + wt
+        sum_wx = sum_wx + wt * x[t as usize]
+        sum_wy = sum_wy + wt * y[t as usize]
+        t = t + 1
+    }
+
+    if sum_w <= 1.0e-30 {
+        return ConnWeightedFCResult {
+            r_w: 0.0, beta_w: 0.0, z_w: 0.0, sum_w: 0.0,
+            var_x_w: 0.0, var_y_w: 0.0, cov_xy_w: 0.0,
+            n_eff_bartlett: 4.0, n_eff_xdf: 4.0,
+            se_bartlett: 1.0, se_xdf: 1.0, se_naive: 1.0,
+            ci_lower_xdf: 0.0, ci_upper_xdf: 0.0, valid: false,
+        }
+    }
+
+    let mean_x_w = sum_wx / sum_w
+    let mean_y_w = sum_wy / sum_w
+
+    var sxx = 0.0
+    var syy = 0.0
+    var sxy = 0.0
+    t = 0
+    while t < n {
+        var wt = w[t as usize]
+        if wt < 0.0 { wt = 0.0 }
+        let dx = x[t as usize] - mean_x_w
+        let dy = y[t as usize] - mean_y_w
+        sxx = sxx + wt * dx * dx
+        syy = syy + wt * dy * dy
+        sxy = sxy + wt * dx * dy
+        let sw = sqrt(wt)
+        CONN_WX[t as usize] = sw * dx
+        CONN_WY[t as usize] = sw * dy
+        t = t + 1
+    }
+
+    let var_x_w = sxx / sum_w
+    let var_y_w = syy / sum_w
+    let cov_xy_w = sxy / sum_w
+
+    if sxx <= 1.0e-30 || syy <= 1.0e-30 {
+        return ConnWeightedFCResult {
+            r_w: 0.0, beta_w: 0.0, z_w: 0.0, sum_w: sum_w,
+            var_x_w: var_x_w, var_y_w: var_y_w, cov_xy_w: cov_xy_w,
+            n_eff_bartlett: 4.0, n_eff_xdf: 4.0,
+            se_bartlett: 1.0, se_xdf: 1.0, se_naive: 1.0,
+            ci_lower_xdf: 0.0, ci_upper_xdf: 0.0, valid: false,
+        }
+    }
+
+    let r_w = clamp_f64(sxy / (sqrt(sxx) * sqrt(syy)), 0.0 - 1.0, 1.0)
+    let beta_w = sxy / sxx
+    let z_w = s4_fisher_z(r_w)
+
+    let neff_b = bartlett_neff(&CONN_WX, &CONN_WY, n, 0)
+    let neff_x = xdf_neff(&CONN_WX, &CONN_WY, n, 0)
+    let se_b = 1.0 / sqrt(max2(1.0, neff_b - 3.0))
+    let se_x = 1.0 / sqrt(max2(1.0, neff_x - 3.0))
+    let se_n = 1.0 / sqrt(max2(1.0, (n - 3) as f64))
+
+    let z_crit = 1.96
+    let ci_lo = s4_fisher_z_inv(z_w - z_crit * se_x)
+    let ci_hi = s4_fisher_z_inv(z_w + z_crit * se_x)
+
+    ConnWeightedFCResult {
+        r_w: r_w,
+        beta_w: beta_w,
+        z_w: z_w,
+        sum_w: sum_w,
+        var_x_w: var_x_w,
+        var_y_w: var_y_w,
+        cov_xy_w: cov_xy_w,
+        n_eff_bartlett: neff_b,
+        n_eff_xdf: neff_x,
+        se_bartlett: se_b,
+        se_xdf: se_x,
+        se_naive: se_n,
+        ci_lower_xdf: ci_lo,
+        ci_upper_xdf: ci_hi,
+        valid: is_finite(r_w) && is_finite(beta_w),
+    }
+}

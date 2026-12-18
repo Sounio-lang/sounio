@@ -1,0 +1,190 @@
+// stdlib/gpu/blackwell_uma.sio — Grace Blackwell (GB10 / sm_121 & sm_100) Coherent UMA Contract
+//
+// Models hardware cache-coherent Unified Memory Architecture (UMA) between
+// NVIDIA Grace ARM64 CPU and Blackwell GPU (e.g. DGX Spark GB10, 124 GiB UMA,
+// 4 KiB pages), enabling zero-copy device pointer elision without H2D/D2H staging.
+
+pub struct BlackwellUmaProfile {
+    pub sm_arch: i64,
+    pub page_size_bytes: i64,
+    pub coherent_uma_bytes: i64,
+    pub cache_coherent_host_gpu: bool,
+    pub hardware_page_table_mirror: bool,
+    pub shared_mem_per_sm_bytes: i64,
+    pub nvlink_c2c_gbps: i64,
+}
+
+pub struct BlackwellLaunchDesc {
+    pub sm_arch: i64,
+    pub ptr_addr: i64,
+    pub byte_len: i64,
+    pub align_bytes: i64,
+    pub zero_copy_elided: bool,
+    pub h2d_bytes: i64,
+    pub d2h_bytes: i64,
+}
+
+pub fn blackwell_uma_coherent_capacity_bytes() -> i64 {
+    // 124 GiB = 124 * 1024 * 1024 * 1024
+    133143986176
+}
+
+pub fn blackwell_uma_profile_gb10() -> BlackwellUmaProfile {
+    BlackwellUmaProfile {
+        sm_arch: 121,
+        page_size_bytes: 4096,
+        coherent_uma_bytes: blackwell_uma_coherent_capacity_bytes(),
+        cache_coherent_host_gpu: true,
+        hardware_page_table_mirror: true,
+        shared_mem_per_sm_bytes: 233472,
+        nvlink_c2c_gbps: 273,
+    }
+}
+
+pub fn blackwell_uma_profile_sm100() -> BlackwellUmaProfile {
+    BlackwellUmaProfile {
+        sm_arch: 100,
+        page_size_bytes: 4096,
+        coherent_uma_bytes: blackwell_uma_coherent_capacity_bytes(),
+        cache_coherent_host_gpu: true,
+        hardware_page_table_mirror: true,
+        shared_mem_per_sm_bytes: 233472,
+        nvlink_c2c_gbps: 900,
+    }
+}
+
+pub fn blackwell_uma_is_supported_sm(sm_arch: i64) -> bool {
+    sm_arch == 100 || sm_arch == 121
+}
+
+pub fn uma_zero_copy_eligible(
+    profile: BlackwellUmaProfile,
+    ptr_addr: i64,
+    byte_len: i64,
+    align_bytes: i64,
+) -> bool {
+    if !profile.cache_coherent_host_gpu || !profile.hardware_page_table_mirror {
+        return false
+    }
+    if !blackwell_uma_is_supported_sm(profile.sm_arch) {
+        return false
+    }
+    if ptr_addr <= 0 || byte_len <= 0 {
+        return false
+    }
+    if byte_len > profile.coherent_uma_bytes {
+        return false
+    }
+    if align_bytes <= 0 {
+        return false
+    }
+    if (ptr_addr % align_bytes) != 0 {
+        return false
+    }
+    true
+}
+
+pub fn blackwell_uma_plan_launch(
+    profile: BlackwellUmaProfile,
+    ptr_addr: i64,
+    byte_len: i64,
+    align_bytes: i64,
+) -> BlackwellLaunchDesc {
+    let eligible = uma_zero_copy_eligible(profile, ptr_addr, byte_len, align_bytes)
+    if eligible {
+        return BlackwellLaunchDesc {
+            sm_arch: profile.sm_arch,
+            ptr_addr: ptr_addr,
+            byte_len: byte_len,
+            align_bytes: align_bytes,
+            zero_copy_elided: true,
+            h2d_bytes: 0,
+            d2h_bytes: 0,
+        }
+    }
+    BlackwellLaunchDesc {
+        sm_arch: profile.sm_arch,
+        ptr_addr: ptr_addr,
+        byte_len: byte_len,
+        align_bytes: align_bytes,
+        zero_copy_elided: false,
+        h2d_bytes: byte_len,
+        d2h_bytes: byte_len,
+    }
+}
+
+pub fn blackwell_uma_pointer_for_device(
+    profile: BlackwellUmaProfile,
+    host_ptr: i64,
+    byte_len: i64,
+    align_bytes: i64,
+    staged_device_ptr: i64,
+) -> i64 {
+    if uma_zero_copy_eligible(profile, host_ptr, byte_len, align_bytes) {
+        return host_ptr
+    }
+    staged_device_ptr
+}
+
+pub fn test_gb10_profile_defaults() -> i32 {
+    let p = blackwell_uma_profile_gb10()
+    if p.sm_arch != 121 { return 1 }
+    if p.page_size_bytes != 4096 { return 2 }
+    if p.coherent_uma_bytes != 133143986176 { return 3 }
+    if !p.cache_coherent_host_gpu || !p.hardware_page_table_mirror { return 4 }
+    if p.shared_mem_per_sm_bytes != 233472 { return 5 }
+    0
+}
+
+pub fn test_uma_zero_copy_eligible_valid() -> i32 {
+    let gb10 = blackwell_uma_profile_gb10()
+    let b200 = blackwell_uma_profile_sm100()
+    if !uma_zero_copy_eligible(gb10, 4194304, 16384, 64) { return 1 }
+    if !uma_zero_copy_eligible(b200, 8388608, 1048576, 4096) { return 2 }
+    0
+}
+
+pub fn test_uma_zero_copy_rejects_unaligned_and_oversize() -> i32 {
+    let gb10 = blackwell_uma_profile_gb10()
+    if uma_zero_copy_eligible(gb10, 0, 4096, 64) { return 1 }
+    if uma_zero_copy_eligible(gb10, 4194308, 4096, 64) { return 2 }
+    if uma_zero_copy_eligible(gb10, 4194304, 0, 64) { return 3 }
+    if uma_zero_copy_eligible(gb10, 4194304, 133143986177, 64) { return 4 }
+    let discrete = BlackwellUmaProfile {
+        sm_arch: 80,
+        page_size_bytes: 4096,
+        coherent_uma_bytes: 85899345920,
+        cache_coherent_host_gpu: false,
+        hardware_page_table_mirror: false,
+        shared_mem_per_sm_bytes: 167936,
+        nvlink_c2c_gbps: 0,
+    }
+    if uma_zero_copy_eligible(discrete, 4194304, 4096, 64) { return 5 }
+    0
+}
+
+pub fn test_uma_launch_elision_sm100_and_sm121() -> i32 {
+    let gb10 = blackwell_uma_profile_gb10()
+    let desc_ok = blackwell_uma_plan_launch(gb10, 16777216, 65536, 128)
+    if !desc_ok.zero_copy_elided || desc_ok.h2d_bytes != 0 || desc_ok.d2h_bytes != 0 { return 1 }
+    let ptr_ok = blackwell_uma_pointer_for_device(gb10, 16777216, 65536, 128, 9999)
+    if ptr_ok != 16777216 { return 2 }
+
+    let desc_bad = blackwell_uma_plan_launch(gb10, 16777220, 65536, 128)
+    if desc_bad.zero_copy_elided || desc_bad.h2d_bytes != 65536 || desc_bad.d2h_bytes != 65536 { return 3 }
+    let ptr_bad = blackwell_uma_pointer_for_device(gb10, 16777220, 65536, 128, 9999)
+    if ptr_bad != 9999 { return 4 }
+    0
+}
+
+pub fn blackwell_uma_run_all_tests() -> i32 {
+    let r1 = test_gb10_profile_defaults()
+    if r1 != 0 { return 10 + r1 }
+    let r2 = test_uma_zero_copy_eligible_valid()
+    if r2 != 0 { return 20 + r2 }
+    let r3 = test_uma_zero_copy_rejects_unaligned_and_oversize()
+    if r3 != 0 { return 30 + r3 }
+    let r4 = test_uma_launch_elision_sm100_and_sm121()
+    if r4 != 0 { return 40 + r4 }
+    0
+}

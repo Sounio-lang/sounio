@@ -1,0 +1,1014 @@
+//! stdlib/ssm/natr_sedenion.sio — Non-Associative Time-Reversible Sedenion SSM (NATR-SSM)
+//!
+//! Combines two structural capabilities unique to 16D sedenions:
+//!   - Psi-1 (Non-Associative Tree Hierarchy): certified nonzero associator
+//!     [e_a, e_b, e_c] = amp * e_{a^b^c} (amp in {-2, +2}) drives reversible
+//!     disjoint-half Feistel lifting (P, Q) so parenthesization cannot commute away.
+//!   - Psi-2 (O(1)-Memory Reversible Dark-Forgetting): det=+1 integer quarter-turn
+//!     rotates visible mode v in V_z into certified dark annihilator d in ker(L_z)
+//!     so L_z(d) = 0 identically while preserving 100% of bits for exact reversal.
+
+use algebra::cayley_dickson::{cd_sigma}
+
+pub struct NatrStateI64 {
+    pub c: [i64; 16],
+}
+
+pub struct NatrStateF64 {
+    pub c: [f64; 16],
+}
+
+pub struct NatrTrainResult {
+    pub loss_init: f64,
+    pub loss_final: f64,
+    pub max_grad_diff: f64,
+    pub max_state_rec_err: f64,
+    pub tape_states_stored: i64,
+    pub monotonic_drops: i64,
+}
+
+struct NatrPlane {
+    idx_a: i64,
+    idx_b: i64,
+    v_sa: i64,
+    v_sb: i64,
+    sigma: i64,
+}
+
+// ============================================================================
+// ALGEBRAIC PRIMITIVES: ASSOCIATOR, ANNIHILATION & ORTHOGONAL MASKS
+// ============================================================================
+
+/// Computes [e_a, e_b, e_c] = (e_a * e_b) * e_c - e_a * (e_b * e_c)
+/// in 16D sedenions, returning (a ^ b ^ c, amp) where amp in {-2, 0, +2}.
+pub fn sedenion_basis_associator(a: i64, b: i64, c: i64) -> (i64, i64) with Mut, Panic, Div {
+    if a < 0 || a >= 16 || b < 0 || b >= 16 || c < 0 || c >= 16 {
+        return (0, 0)
+    }
+    let ab = a ^ b
+    let bc = b ^ c
+    let s_ab = cd_sigma(a as i32, b as i32, 4) as i64
+    let s_ab_c = cd_sigma(ab as i32, c as i32, 4) as i64
+    let s_bc = cd_sigma(b as i32, c as i32, 4) as i64
+    let s_a_bc = cd_sigma(a as i32, bc as i32, 4) as i64
+    let amp = s_ab * s_ab_c - s_bc * s_a_bc
+    (a ^ b ^ c, amp)
+}
+
+pub fn natr_signed_masks_valid(positive: i64, negative: i64) -> bool {
+    positive >= 0 && positive <= 65535 && negative >= 0 && negative <= 65535
+        && (positive & negative) == 0
+}
+
+pub fn natr_popcount16(mask: i64) -> i64 with Mut {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < 16 {
+        if ((mask >> i) & 1) != 0 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+fn natr_mask_coeff(positive: i64, negative: i64, i: i64) -> i64 {
+    ((positive >> i) & 1) - ((negative >> i) & 1)
+}
+
+/// Validates that (vp, vn) and (dp, dn) form an orthogonal pair in the same
+/// 2D coordinate plane (popcount == 2, identical support, v . d == 0) so the
+/// quarter-turn (v, d) -> (-d, v) is strictly orthogonal (det = +1) and bijective.
+pub fn natr_orthogonal_masks_valid(vp: i64, vn: i64, dp: i64, dn: i64) -> bool with Mut {
+    if !natr_signed_masks_valid(vp, vn) || !natr_signed_masks_valid(dp, dn) {
+        return false
+    }
+    let vsupp = vp | vn
+    let dsupp = dp | dn
+    if vsupp != dsupp { return false }
+    if natr_popcount16(vsupp) != 2 { return false }
+    var dot: i64 = 0
+    var i: i64 = 0
+    while i < 16 {
+        dot = dot + natr_mask_coeff(vp, vn, i) * natr_mask_coeff(dp, dn, i)
+        i = i + 1
+    }
+    dot == 0
+}
+
+/// Computes lowest-index nonzero basis component (k, val) of z * d in 16D sedenions.
+/// Returns (0, 0) iff d is in ker(L_z).
+pub fn sedenion_probe_leakage_residual(zp: i64, zn: i64, dp: i64, dn: i64) -> (i64, i64) with Mut, Panic, Div {
+    var k: i64 = 0
+    while k < 16 {
+        var residual: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            let j = i ^ k
+            let z = natr_mask_coeff(zp, zn, i)
+            let d = natr_mask_coeff(dp, dn, j)
+            if z != 0 && d != 0 {
+                residual = residual + z * d * (cd_sigma(i as i32, j as i32, 4) as i64)
+            }
+            i = i + 1
+        }
+        if residual != 0 { return (k, residual) }
+        k = k + 1
+    }
+    (0, 0)
+}
+
+/// Exact squared L2 norm of L_z(h) = z * h over all 16 sedenion components.
+pub fn natr_readout_z_norm_sq_i64(h: &NatrStateI64, zp: i64, zn: i64) -> i64 with Mut, Panic, Div {
+    var norm_sq: i64 = 0
+    var k: i64 = 0
+    while k < 16 {
+        var comp: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            let j = i ^ k
+            let z = natr_mask_coeff(zp, zn, i)
+            let hj = h.c[j as usize]
+            if z != 0 && hj != 0 {
+                comp = comp + z * hj * (cd_sigma(i as i32, j as i32, 4) as i64)
+            }
+            i = i + 1
+        }
+        norm_sq = norm_sq + comp * comp
+        k = k + 1
+    }
+    norm_sq
+}
+
+/// Squared L2 norm of L_z(h_plane) restricted to the certified (v, d) plane.
+pub fn natr_readout_z_plane_norm_sq_i64(h: &NatrStateI64, zp: i64, zn: i64, vp: i64, vn: i64) -> i64 with Mut, Panic, Div {
+    let supp = vp | vn
+    var norm_sq: i64 = 0
+    var k: i64 = 0
+    while k < 16 {
+        var comp: i64 = 0
+        var i: i64 = 0
+        while i < 16 {
+            let j = i ^ k
+            if ((supp >> j) & 1) != 0 {
+                let z = natr_mask_coeff(zp, zn, i)
+                let hj = h.c[j as usize]
+                if z != 0 && hj != 0 {
+                    comp = comp + z * hj * (cd_sigma(i as i32, j as i32, 4) as i64)
+                }
+            }
+            i = i + 1
+        }
+        norm_sq = norm_sq + comp * comp
+        k = k + 1
+    }
+    norm_sq
+}
+
+// ============================================================================
+// EXACT TIME-REVERSIBLE INTEGER STEP (O(1) MEMORY = 128 BYTES)
+// ============================================================================
+
+fn natr_decode_plane(packed_vp: i64, packed_vn: i64, packed_dp: i64) -> NatrPlane with Mut {
+    if ((packed_vp >> 24) & 1) != 0 {
+        let idx_a = (packed_vp >> 16) & 15
+        let idx_b = (packed_vp >> 20) & 15
+        let v_sa = if ((packed_vn >> 16) & 1) != 0 { 0 - 1 } else { 1 }
+        let v_sb = if ((packed_vn >> 17) & 1) != 0 { 0 - 1 } else { 1 }
+        let sigma = if ((packed_dp >> 16) & 1) != 0 { 0 - 1 } else { 1 }
+        return NatrPlane { idx_a: idx_a, idx_b: idx_b, v_sa: v_sa, v_sb: v_sb, sigma: sigma }
+    }
+    let vp = packed_vp & 65535
+    let vn = packed_vn & 65535
+    let dp = packed_dp & 65535
+    let supp = vp | vn
+    var idx_a: i64 = 0 - 1
+    var idx_b: i64 = 0 - 1
+    var i: i64 = 0
+    while i < 16 {
+        if ((supp >> i) & 1) != 0 {
+            if idx_a < 0 { idx_a = i }
+            else { idx_b = i }
+        }
+        i = i + 1
+    }
+    let v_sa = if ((vn >> idx_a) & 1) != 0 { 0 - 1 } else { 1 }
+    let v_sb = if ((vn >> idx_b) & 1) != 0 { 0 - 1 } else { 1 }
+    let d_ta = if ((dp >> idx_a) & 1) != 0 { 1 } else { 0 - 1 }
+    let sigma = d_ta * v_sb
+    NatrPlane { idx_a: idx_a, idx_b: idx_b, v_sa: v_sa, v_sb: v_sb, sigma: sigma }
+}
+
+fn natr_clamp_i64(x: i64, bound: i64) -> i64 {
+    if x > bound { bound }
+    else if x < 0 - bound { 0 - bound }
+    else { x }
+}
+
+fn natr_build_pq_indices(idx_a: i64, idx_b: i64, p_idx: &![i64; 8], q_idx: &![i64; 8]) -> (i64, i64) with Mut {
+    var p_len: i64 = 0
+    var q_len: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        if i != idx_a && i != idx_b {
+            (*p_idx)[p_len as usize] = i
+            p_len = p_len + 1
+        }
+        i = i + 1
+    }
+    var j: i64 = 8
+    while j < 16 {
+        if j != idx_a && j != idx_b {
+            (*q_idx)[q_len as usize] = j
+            q_len = q_len + 1
+        }
+        j = j + 1
+    }
+    (p_len, q_len)
+}
+
+fn natr_feistel_f_step_i64(
+    h: &!NatrStateI64,
+    p_idx: &[i64; 8],
+    p_len: i64,
+    q_idx: &[i64; 8],
+    q_len: i64,
+    u_val: i64,
+    v_val: i64,
+    assoc_idx: i64,
+    assoc_amp: i64,
+    sign: i64
+) with Mut, Div {
+    var q_acc: i64 = 0
+    var k: i64 = 0
+    while k < q_len {
+        let qc = natr_clamp_i64(h.c[(*q_idx)[k as usize] as usize], 32768)
+        let sgn = if ((k ^ assoc_idx) & 1) == 0 { 1 } else { 0 - 1 }
+        q_acc = q_acc + sgn * qc
+        k = k + 1
+    }
+    let half_amp = assoc_amp / 2
+    let p_slot0 = assoc_idx % p_len
+    let p_slot1 = (assoc_idx + 1) % p_len
+    k = 0
+    while k < p_len {
+        let q_slot = (k + (assoc_idx & 3)) % q_len
+        let qv = natr_clamp_i64(h.c[(*q_idx)[q_slot as usize] as usize], 32768)
+        var drive: i64 = 0
+        if k == p_slot0 { drive = u_val + assoc_amp * v_val }
+        else if k == p_slot1 { drive = assoc_amp * u_val - v_val }
+        let twist = if qv != 0 { ((qv >> 1) ^ (k * 7 + assoc_idx)) & 255 } else { 0 }
+        let f_k = natr_clamp_i64(drive + half_amp * (qv + (q_acc >> 2)) + twist, 131072)
+        let pi = (*p_idx)[k as usize] as usize
+        h.c[pi] = h.c[pi] + sign * f_k
+        k = k + 1
+    }
+}
+
+fn natr_feistel_g_step_i64(
+    h: &!NatrStateI64,
+    p_idx: &[i64; 8],
+    p_len: i64,
+    q_idx: &[i64; 8],
+    q_len: i64,
+    u_val: i64,
+    v_val: i64,
+    assoc_idx: i64,
+    assoc_amp: i64,
+    sign: i64
+) with Mut, Div {
+    var p_acc: i64 = 0
+    var k: i64 = 0
+    while k < p_len {
+        let pc = natr_clamp_i64(h.c[(*p_idx)[k as usize] as usize], 32768)
+        let sgn = if ((k ^ (assoc_idx >> 1)) & 1) == 0 { 1 } else { 0 - 1 }
+        p_acc = p_acc + sgn * pc
+        k = k + 1
+    }
+    let half_amp = assoc_amp / 2
+    let q_slot0 = assoc_idx % q_len
+    k = 0
+    while k < q_len {
+        let p_slot = (k + ((assoc_idx >> 2) & 3)) % p_len
+        let pv = natr_clamp_i64(h.c[(*p_idx)[p_slot as usize] as usize], 32768)
+        let drive = if k == q_slot0 { v_val - assoc_amp * u_val } else { 0 }
+        let twist = if pv != 0 { ((pv >> 1) ^ (k * 11 + assoc_idx)) & 255 } else { 0 }
+        let g_k = natr_clamp_i64(drive + half_amp * (pv - (p_acc >> 2)) + twist, 131072)
+        let qi = (*q_idx)[k as usize] as usize
+        h.c[qi] = h.c[qi] + sign * g_k
+        k = k + 1
+    }
+}
+
+fn natr_validate_i64_bounds(h: &NatrStateI64, u_val: i64, v_val: i64) -> bool with Mut {
+    let limit: i64 = 1 << 52
+    let in_limit: i64 = 1 << 40
+    if u_val < 0 - in_limit || u_val > in_limit { return false }
+    if v_val < 0 - in_limit || v_val > in_limit { return false }
+    var i: i64 = 0
+    while i < 16 {
+        let x = h.c[i as usize]
+        if x < 0 - limit || x > limit { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Internal certified NATR-SSM entry point reserved to ssm/natr_sedenion (E347).
+/// Direct certified calls to `natr_step_forward_i64` lower directly here with
+/// compile-time packed associator & orthogonal plane descriptors.
+fn __sounio_natr_step_certified_i64(
+    h: &!NatrStateI64,
+    u_val: i64,
+    v_val: i64,
+    forget_gate: i64,
+    assoc_idx: i64,
+    assoc_amp: i64,
+    packed_vp: i64,
+    packed_vn: i64,
+    packed_dp: i64,
+    packed_dn: i64
+) -> bool with Mut, Panic, Div {
+    let _dn = packed_dn
+    if assoc_amp != 2 && assoc_amp != 0 - 2 { return false }
+    if !natr_validate_i64_bounds(h, u_val, v_val) { return false }
+    let plane = natr_decode_plane(packed_vp, packed_vn, packed_dp)
+    if plane.idx_a < 0 || plane.idx_b < 0 { return false }
+
+    // Psi-2 Stage A: inject visible mode v_val along v, then det=+1 quarter-turn if forget != 0
+    let ia = plane.idx_a as usize
+    let ib = plane.idx_b as usize
+    h.c[ia] = h.c[ia] + plane.v_sa * v_val
+    h.c[ib] = h.c[ib] + plane.v_sb * v_val
+    if forget_gate != 0 {
+        let ha = h.c[ia]
+        let hb = h.c[ib]
+        h.c[ia] = (0 - plane.sigma) * hb
+        h.c[ib] = plane.sigma * ha
+    }
+
+    // Psi-1 Stage B: reversible non-associative Feistel lifting on disjoint (P, Q)
+    var p_idx: [i64; 8] = [0; 8]
+    var q_idx: [i64; 8] = [0; 8]
+    let lens = natr_build_pq_indices(plane.idx_a, plane.idx_b, &!p_idx, &!q_idx)
+    natr_feistel_f_step_i64(h, &p_idx, lens.0, &q_idx, lens.1, u_val, v_val, assoc_idx, assoc_amp, 1)
+    natr_feistel_g_step_i64(h, &p_idx, lens.0, &q_idx, lens.1, u_val, v_val, assoc_idx, assoc_amp, 1)
+    true
+}
+
+/// Forward bijective NATR-SSM step. Direct calls with literal certified masks and
+/// non-associative triad are proved at compile time (E345/E346) and lowered directly
+/// to `__sounio_natr_step_certified_i64`; indirect calls execute full runtime checks.
+pub fn natr_step_forward_i64(
+    h: &!NatrStateI64,
+    u_val: i64,
+    v_val: i64,
+    forget_gate: i64,
+    zp: i64,
+    zn: i64,
+    vp: i64,
+    vn: i64,
+    dp: i64,
+    dn: i64,
+    ta: i64,
+    tb: i64,
+    tc: i64
+) -> bool with Mut, Panic, Div {
+    let assoc = sedenion_basis_associator(ta, tb, tc)
+    if assoc.1 == 0 { return false }
+    if !natr_signed_masks_valid(zp, zn) || !natr_orthogonal_masks_valid(vp, vn, dp, dn) {
+        return false
+    }
+    let residual = sedenion_probe_leakage_residual(zp, zn, dp, dn)
+    if residual.1 != 0 { return false }
+    __sounio_natr_step_certified_i64(h, u_val, v_val, forget_gate, assoc.0, assoc.1, vp, vn, dp, dn)
+}
+
+/// Exact bit-for-bit inverse of `natr_step_forward_i64` using O(1) memory (zero tape).
+/// Reverses Feistel G first, Feistel F second, det=+1 dark rotation third, and
+/// visible injection last using only (H_{t+1}, u_t, v_t, forget_t).
+pub fn natr_step_inverse_i64(
+    h: &!NatrStateI64,
+    u_val: i64,
+    v_val: i64,
+    forget_gate: i64,
+    zp: i64,
+    zn: i64,
+    vp: i64,
+    vn: i64,
+    dp: i64,
+    dn: i64,
+    ta: i64,
+    tb: i64,
+    tc: i64
+) -> bool with Mut, Panic, Div {
+    let assoc = sedenion_basis_associator(ta, tb, tc)
+    if assoc.1 == 0 { return false }
+    if !natr_signed_masks_valid(zp, zn) || !natr_orthogonal_masks_valid(vp, vn, dp, dn) {
+        return false
+    }
+    let residual = sedenion_probe_leakage_residual(zp, zn, dp, dn)
+    if residual.1 != 0 { return false }
+    let in_limit: i64 = 1 << 40
+    if u_val < 0 - in_limit || u_val > in_limit { return false }
+    if v_val < 0 - in_limit || v_val > in_limit { return false }
+
+    let plane = natr_decode_plane(vp, vn, dp)
+    if plane.idx_a < 0 || plane.idx_b < 0 { return false }
+
+    var p_idx: [i64; 8] = [0; 8]
+    var q_idx: [i64; 8] = [0; 8]
+    let lens = natr_build_pq_indices(plane.idx_a, plane.idx_b, &!p_idx, &!q_idx)
+    natr_feistel_g_step_i64(h, &p_idx, lens.0, &q_idx, lens.1, u_val, v_val, assoc.0, assoc.1, 0 - 1)
+    natr_feistel_f_step_i64(h, &p_idx, lens.0, &q_idx, lens.1, u_val, v_val, assoc.0, assoc.1, 0 - 1)
+
+    let ia = plane.idx_a as usize
+    let ib = plane.idx_b as usize
+    if forget_gate != 0 {
+        let ha = h.c[ia]
+        let hb = h.c[ib]
+        h.c[ia] = plane.sigma * hb
+        h.c[ib] = (0 - plane.sigma) * ha
+    }
+    h.c[ia] = h.c[ia] - plane.v_sa * v_val
+    h.c[ib] = h.c[ib] - plane.v_sb * v_val
+    true
+}
+
+// ============================================================================
+// NON-ASSOCIATIVE TREE MERGE (PSI-1 PARENTHESIS DISAMBIGUATION)
+// ============================================================================
+
+fn natr_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn natr_sqrt_f64(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 45 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+/// Normalized 16D Cayley-Dickson sedenion product for binary tree merges.
+/// Because S is non-associative, ((A * B) * C) != (A * (B * C)).
+pub fn natr_sed_mul_norm_f64(a: &NatrStateF64, b: &NatrStateF64) -> NatrStateF64 with Mut, Panic, Div {
+    var out = NatrStateF64 { c: [0.0; 16] }
+    var i: i64 = 0
+    while i < 16 {
+        let ai = a.c[i as usize]
+        if ai != 0.0 {
+            var j: i64 = 0
+            while j < 16 {
+                let bj = b.c[j as usize]
+                if bj != 0.0 {
+                    let idx = (i ^ j) as usize
+                    let sgn = cd_sigma(i as i32, j as i32, 4) as f64
+                    out.c[idx] = out.c[idx] + sgn * ai * bj
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var nsq: f64 = 0.0
+    i = 0
+    while i < 16 {
+        nsq = nsq + out.c[i as usize] * out.c[i as usize]
+        i = i + 1
+    }
+    if nsq > 1e-24 {
+        let inv = 1.0 / natr_sqrt_f64(nsq)
+        i = 0
+        while i < 16 {
+            out.c[i as usize] = out.c[i as usize] * inv
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Certified non-associative binary tree merge driven by triad (ta, tb, tc).
+pub fn natr_tree_merge_f64(left: &NatrStateF64, right: &NatrStateF64, ta: i64, tb: i64, tc: i64) -> NatrStateF64 with Mut, Panic, Div {
+    let assoc = sedenion_basis_associator(ta, tb, tc)
+    var out = natr_sed_mul_norm_f64(left, right)
+    if assoc.1 == 0 { return out }
+    let aidx = assoc.0 as usize
+    let scale = (assoc.1 as f64) * 0.0625
+    let cross = left.c[ta as usize] * right.c[tb as usize] - left.c[tb as usize] * right.c[tc as usize]
+    out.c[aidx] = out.c[aidx] + scale * cross
+    var nsq: f64 = 0.0
+    var i: i64 = 0
+    while i < 16 {
+        nsq = nsq + out.c[i as usize] * out.c[i as usize]
+        i = i + 1
+    }
+    if nsq > 1e-24 {
+        let inv = 1.0 / natr_sqrt_f64(nsq)
+        i = 0
+        while i < 16 {
+            out.c[i as usize] = out.c[i as usize] * inv
+            i = i + 1
+        }
+    }
+    out
+}
+
+// ============================================================================
+// DIFFERENTIABLE SYMPLECTIC F64 FORWARD + ZERO-TAPE O(1)-MEMORY BACKWARD
+// ============================================================================
+
+fn natr_phi_f64(x: f64) -> f64 {
+    x / (1.0 + 0.25 * x * x)
+}
+
+fn natr_dphi_f64(x: f64) -> f64 {
+    let d = 1.0 + 0.25 * x * x
+    (1.0 - 0.25 * x * x) / (d * d)
+}
+
+/// Differentiable symplectic (det J == 1) f64 forward step on NatrStateF64.
+pub fn natr_step_forward_f64(
+    h: &!NatrStateF64,
+    u_val: f64,
+    v_val: f64,
+    forget_gate: i64,
+    wp: f64,
+    wq: f64,
+    wu: f64,
+    wv: f64,
+    vp: i64,
+    vn: i64,
+    dp: i64,
+    dn: i64,
+    assoc_idx: i64,
+    assoc_amp: i64
+) -> bool with Mut, Panic, Div {
+    let _dn = dn
+    let _aidx = assoc_idx
+    if assoc_amp != 2 && assoc_amp != 0 - 2 { return false }
+    let plane = natr_decode_plane(vp, vn, dp)
+    if plane.idx_a < 0 || plane.idx_b < 0 { return false }
+
+    if forget_gate != 0 {
+        let ia = plane.idx_a as usize
+        let ib = plane.idx_b as usize
+        let ha = h.c[ia]
+        let hb = h.c[ib]
+        let s = plane.sigma as f64
+        h.c[ia] = (0.0 - s) * hb
+        h.c[ib] = s * ha
+    }
+
+    var p_idx: [i64; 8] = [0; 8]
+    var q_idx: [i64; 8] = [0; 8]
+    let lens = natr_build_pq_indices(plane.idx_a, plane.idx_b, &!p_idx, &!q_idx)
+    let p_len = lens.0
+    let q_len = lens.1
+    let amp_f = assoc_amp as f64
+
+    var q_sum: f64 = 0.0
+    var k: i64 = 0
+    while k < q_len {
+        q_sum = q_sum + h.c[q_idx[k as usize] as usize]
+        k = k + 1
+    }
+    let q_mean = q_sum / (q_len as f64)
+    k = 0
+    while k < p_len {
+        let pi = p_idx[k as usize] as usize
+        let qi = q_idx[(k % q_len) as usize] as usize
+        let arg = 0.5 * h.c[qi] + 0.25 * q_mean + 0.1 * amp_f * u_val
+        let uw = if k == 0 { 0.2 } else { 0.05 }
+        h.c[pi] = h.c[pi] + wp * natr_phi_f64(arg) + wu * u_val * uw + wv * v_val * 0.05
+        k = k + 1
+    }
+
+    var p_sum: f64 = 0.0
+    k = 0
+    while k < p_len {
+        p_sum = p_sum + h.c[p_idx[k as usize] as usize]
+        k = k + 1
+    }
+    let p_mean = p_sum / (p_len as f64)
+    k = 0
+    while k < q_len {
+        let qi = q_idx[k as usize] as usize
+        let pi = p_idx[(k % p_len) as usize] as usize
+        let arg = 0.5 * h.c[pi] + 0.25 * p_mean - 0.1 * amp_f * v_val
+        let vw = if k == 0 { 0.2 } else { 0.05 }
+        h.c[qi] = h.c[qi] + wq * natr_phi_f64(arg) + wv * v_val * vw - wu * u_val * 0.05
+        k = k + 1
+    }
+    true
+}
+
+/// Evaluates zero-tape O(1)-memory reversible backward vs full-tape BPTT over a
+/// length-L sequence (L <= 64), verifies exact gradient parity, and runs `epochs`
+/// SGD optimization steps under zero-tape O(1) memory.
+pub fn natr_train_zero_tape_vs_full_f64(
+    h0: &NatrStateF64,
+    us: &[f64; 64],
+    vs: &[f64; 64],
+    fgs: &[i64; 64],
+    seq_len: i64,
+    target: &NatrStateF64,
+    wp0: f64,
+    wq0: f64,
+    wu0: f64,
+    wv0: f64,
+    vp: i64,
+    vn: i64,
+    dp: i64,
+    dn: i64,
+    assoc_idx: i64,
+    assoc_amp: i64,
+    lr: f64,
+    epochs: i64
+) -> NatrTrainResult with Mut, Panic, Div {
+    let plane = natr_decode_plane(vp, vn, dp)
+    var p_idx: [i64; 8] = [0; 8]
+    var q_idx: [i64; 8] = [0; 8]
+    let lens = natr_build_pq_indices(plane.idx_a, plane.idx_b, &!p_idx, &!q_idx)
+    let p_len = lens.0
+    let q_len = lens.1
+    let amp_f = assoc_amp as f64
+    let sig_f = plane.sigma as f64
+    let ia = plane.idx_a as usize
+    let ib = plane.idx_b as usize
+
+    // 1. Full-tape BPTT reference at initial parameters
+    var tape: [f64; 1040] = [0.0; 1040] // (64 + 1) * 16 = 1040
+    var h_full = NatrStateF64 { c: [0.0; 16] }
+    var i: i64 = 0
+    while i < 16 {
+        h_full.c[i as usize] = h0.c[i as usize]
+        tape[i as usize] = h0.c[i as usize]
+        i = i + 1
+    }
+    var t: i64 = 0
+    while t < seq_len {
+        let _ok = natr_step_forward_f64(&!h_full, (*us)[t as usize], (*vs)[t as usize], (*fgs)[t as usize], wp0, wq0, wu0, wv0, vp, vn, dp, dn, assoc_idx, assoc_amp)
+        let base = (t + 1) * 16
+        i = 0
+        while i < 16 {
+            tape[(base + i) as usize] = h_full.c[i as usize]
+            i = i + 1
+        }
+        t = t + 1
+    }
+    var dh_full: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 {
+        dh_full[i as usize] = h_full.c[i as usize] - target.c[i as usize]
+        i = i + 1
+    }
+    var fg_wp: f64 = 0.0
+    var fg_wq: f64 = 0.0
+    var fg_wu: f64 = 0.0
+    var fg_wv: f64 = 0.0
+    t = seq_len - 1
+    while t >= 0 {
+        let u = (*us)[t as usize]
+        let v = (*vs)[t as usize]
+        let fg = (*fgs)[t as usize]
+        let b_in = t * 16
+        let b_nx = (t + 1) * 16
+
+        var p_sum: f64 = 0.0
+        var k: i64 = 0
+        while k < p_len {
+            p_sum = p_sum + tape[(b_nx + p_idx[k as usize]) as usize]
+            k = k + 1
+        }
+        let p_mean = p_sum / (p_len as f64)
+        var dp_from_g: [f64; 8] = [0.0; 8]
+        var dp_mean: f64 = 0.0
+        k = 0
+        while k < q_len {
+            let qi = q_idx[k as usize] as usize
+            let pi_loc = (k % p_len) as usize
+            let pi = p_idx[pi_loc] as usize
+            let arg = 0.5 * tape[(b_nx + (pi as i64)) as usize] + 0.25 * p_mean - 0.1 * amp_f * v
+            let dq = dh_full[qi]
+            let vw = if k == 0 { 0.2 } else { 0.05 }
+            fg_wq = fg_wq + dq * natr_phi_f64(arg)
+            fg_wv = fg_wv + dq * v * vw
+            fg_wu = fg_wu - dq * u * 0.05
+            let darg = dq * wq0 * natr_dphi_f64(arg)
+            dp_from_g[pi_loc] = dp_from_g[pi_loc] + 0.5 * darg
+            dp_mean = dp_mean + 0.25 * darg / (p_len as f64)
+            k = k + 1
+        }
+        k = 0
+        while k < p_len {
+            let pi = p_idx[k as usize] as usize
+            dh_full[pi] = dh_full[pi] + dp_from_g[k as usize] + dp_mean
+            k = k + 1
+        }
+
+        var q_sum: f64 = 0.0
+        k = 0
+        while k < q_len {
+            q_sum = q_sum + tape[(b_in + q_idx[k as usize]) as usize]
+            k = k + 1
+        }
+        let q_mean = q_sum / (q_len as f64)
+        var dq_from_f: [f64; 8] = [0.0; 8]
+        var dq_mean: f64 = 0.0
+        k = 0
+        while k < p_len {
+            let pi = p_idx[k as usize] as usize
+            let qi_loc = (k % q_len) as usize
+            let qi = q_idx[qi_loc] as usize
+            let arg = 0.5 * tape[(b_in + (qi as i64)) as usize] + 0.25 * q_mean + 0.1 * amp_f * u
+            let dp_v = dh_full[pi]
+            let uw = if k == 0 { 0.2 } else { 0.05 }
+            fg_wp = fg_wp + dp_v * natr_phi_f64(arg)
+            fg_wu = fg_wu + dp_v * u * uw
+            fg_wv = fg_wv + dp_v * v * 0.05
+            let darg = dp_v * wp0 * natr_dphi_f64(arg)
+            dq_from_f[qi_loc] = dq_from_f[qi_loc] + 0.5 * darg
+            dq_mean = dq_mean + 0.25 * darg / (q_len as f64)
+            k = k + 1
+        }
+        k = 0
+        while k < q_len {
+            let qi = q_idx[k as usize] as usize
+            dh_full[qi] = dh_full[qi] + dq_from_f[k as usize] + dq_mean
+            k = k + 1
+        }
+        if fg != 0 {
+            let da = dh_full[ia]
+            let db = dh_full[ib]
+            dh_full[ia] = sig_f * db
+            dh_full[ib] = (0.0 - sig_f) * da
+        }
+        t = t - 1
+    }
+
+    // 2. Zero-tape O(1)-memory reversible backward & SGD training loop
+    var wp = wp0
+    var wq = wq0
+    var wu = wu0
+    var wv = wv0
+    var loss_init: f64 = 0.0
+    var loss_final: f64 = 0.0
+    var prev_loss: f64 = 0.0
+    var max_grad_diff: f64 = 0.0
+    var max_state_rec_err: f64 = 0.0
+    var monotonic_drops: i64 = 0
+
+    var ep: i64 = 0
+    while ep < epochs {
+        var h = NatrStateF64 { c: [0.0; 16] }
+        i = 0
+        while i < 16 {
+            h.c[i as usize] = h0.c[i as usize]
+            i = i + 1
+        }
+        t = 0
+        while t < seq_len {
+            let _ok = natr_step_forward_f64(&!h, (*us)[t as usize], (*vs)[t as usize], (*fgs)[t as usize], wp, wq, wu, wv, vp, vn, dp, dn, assoc_idx, assoc_amp)
+            t = t + 1
+        }
+        var loss: f64 = 0.0
+        var dh: [f64; 16] = [0.0; 16]
+        i = 0
+        while i < 16 {
+            let diff = h.c[i as usize] - target.c[i as usize]
+            dh[i as usize] = diff
+            loss = loss + 0.5 * diff * diff
+            i = i + 1
+        }
+        if ep == 0 {
+            loss_init = loss
+        } else if loss < prev_loss {
+            monotonic_drops = monotonic_drops + 1
+        }
+        prev_loss = loss
+        loss_final = loss
+
+        var g_wp: f64 = 0.0
+        var g_wq: f64 = 0.0
+        var g_wu: f64 = 0.0
+        var g_wv: f64 = 0.0
+        t = seq_len - 1
+        while t >= 0 {
+            let u = (*us)[t as usize]
+            let v = (*vs)[t as usize]
+            let fg = (*fgs)[t as usize]
+
+            // Reverse G and accumulate gradients using only current h.P
+            var p_sum: f64 = 0.0
+            var k: i64 = 0
+            while k < p_len {
+                p_sum = p_sum + h.c[p_idx[k as usize] as usize]
+                k = k + 1
+            }
+            let p_mean = p_sum / (p_len as f64)
+            var dp_from_g: [f64; 8] = [0.0; 8]
+            var dp_mean: f64 = 0.0
+            k = 0
+            while k < q_len {
+                let qi = q_idx[k as usize] as usize
+                let pi_loc = (k % p_len) as usize
+                let pi = p_idx[pi_loc] as usize
+                let arg = 0.5 * h.c[pi] + 0.25 * p_mean - 0.1 * amp_f * v
+                let vw = if k == 0 { 0.2 } else { 0.05 }
+                let g_val = wq * natr_phi_f64(arg) + wv * v * vw - wu * u * 0.05
+                h.c[qi] = h.c[qi] - g_val
+
+                let dq = dh[qi]
+                g_wq = g_wq + dq * natr_phi_f64(arg)
+                g_wv = g_wv + dq * v * vw
+                g_wu = g_wu - dq * u * 0.05
+                let darg = dq * wq * natr_dphi_f64(arg)
+                dp_from_g[pi_loc] = dp_from_g[pi_loc] + 0.5 * darg
+                dp_mean = dp_mean + 0.25 * darg / (p_len as f64)
+                k = k + 1
+            }
+            k = 0
+            while k < p_len {
+                let pi = p_idx[k as usize] as usize
+                dh[pi] = dh[pi] + dp_from_g[k as usize] + dp_mean
+                k = k + 1
+            }
+
+            // Reverse F using recovered h.Q and accumulate gradients
+            var q_sum: f64 = 0.0
+            k = 0
+            while k < q_len {
+                q_sum = q_sum + h.c[q_idx[k as usize] as usize]
+                k = k + 1
+            }
+            let q_mean = q_sum / (q_len as f64)
+            var dq_from_f: [f64; 8] = [0.0; 8]
+            var dq_mean: f64 = 0.0
+            k = 0
+            while k < p_len {
+                let pi = p_idx[k as usize] as usize
+                let qi_loc = (k % q_len) as usize
+                let qi = q_idx[qi_loc] as usize
+                let arg = 0.5 * h.c[qi] + 0.25 * q_mean + 0.1 * amp_f * u
+                let uw = if k == 0 { 0.2 } else { 0.05 }
+                let f_val = wp * natr_phi_f64(arg) + wu * u * uw + wv * v * 0.05
+                h.c[pi] = h.c[pi] - f_val
+
+                let dp_v = dh[pi]
+                g_wp = g_wp + dp_v * natr_phi_f64(arg)
+                g_wu = g_wu + dp_v * u * uw
+                g_wv = g_wv + dp_v * v * 0.05
+                let darg = dp_v * wp * natr_dphi_f64(arg)
+                dq_from_f[qi_loc] = dq_from_f[qi_loc] + 0.5 * darg
+                dq_mean = dq_mean + 0.25 * darg / (q_len as f64)
+                k = k + 1
+            }
+            k = 0
+            while k < q_len {
+                let qi = q_idx[k as usize] as usize
+                dh[qi] = dh[qi] + dq_from_f[k as usize] + dq_mean
+                k = k + 1
+            }
+
+            if fg != 0 {
+                let ha = h.c[ia]
+                let hb = h.c[ib]
+                h.c[ia] = sig_f * hb
+                h.c[ib] = (0.0 - sig_f) * ha
+                let da = dh[ia]
+                let db = dh[ib]
+                dh[ia] = sig_f * db
+                dh[ib] = (0.0 - sig_f) * da
+            }
+            t = t - 1
+        }
+
+        if ep == 0 {
+            let d0 = natr_abs_f64(g_wp - fg_wp)
+            let d1 = natr_abs_f64(g_wq - fg_wq)
+            let d2 = natr_abs_f64(g_wu - fg_wu)
+            let d3 = natr_abs_f64(g_wv - fg_wv)
+            max_grad_diff = d0
+            if d1 > max_grad_diff { max_grad_diff = d1 }
+            if d2 > max_grad_diff { max_grad_diff = d2 }
+            if d3 > max_grad_diff { max_grad_diff = d3 }
+
+            i = 0
+            while i < 16 {
+                let rec_err = natr_abs_f64(h.c[i as usize] - h0.c[i as usize])
+                if rec_err > max_state_rec_err { max_state_rec_err = rec_err }
+                i = i + 1
+            }
+        }
+
+        wp = wp - lr * g_wp
+        wq = wq - lr * g_wq
+        wu = wu - lr * g_wu
+        wv = wv - lr * g_wv
+        ep = ep + 1
+    }
+
+    NatrTrainResult {
+        loss_init: loss_init,
+        loss_final: loss_final,
+        max_grad_diff: max_grad_diff,
+        max_state_rec_err: max_state_rec_err,
+        tape_states_stored: 0,
+        monotonic_drops: monotonic_drops,
+    }
+}
+
+// ============================================================================
+// EMBEDDED PTX 7.5 GPU KERNEL (BATCHED REVERSIBLE FEISTEL + DARK STEP)
+// ============================================================================
+
+fn natr_cat4(a: string, b: string, c: string, d: string) -> string {
+    str_concat(str_concat(a, b), str_concat(c, d))
+}
+
+fn natr_cat5(s: string, a: string, b: string, c: string, d: string) -> string {
+    str_concat(s, natr_cat4(a, b, c, d))
+}
+
+/// Embedded PTX 7.5 GPU kernel implementing the batched 16D reversible
+/// Feistel + certified dark-annihilator quarter-turn step (`sm_75`+ / `sm_80` / `sm_89`).
+pub fn natr_reversible_associator_ptx() -> string {
+    var s = natr_cat4(
+        ".version 7.5\n.target sm_75\n.address_size 64\n\n",
+        ".visible .entry natr_reversible_associator_step(\n",
+        "    .param .u64 p_states,\n    .param .u64 p_uv,\n    .param .u64 p_forget,\n",
+        "    .param .u64 p_plane_packed,\n    .param .s64 p_assoc_amp,\n    .param .u64 p_batch\n) {\n"
+    )
+    s = natr_cat5(s,
+        "    .reg .pred %p<10>;\n    .reg .b32 %r<8>;\n    .reg .b64 %rd<32>;\n    .reg .s64 %sd<24>;\n",
+        "    ld.param.u64 %rd1, [p_states];\n    ld.param.u64 %rd2, [p_uv];\n    ld.param.u64 %rd3, [p_forget];\n",
+        "    ld.param.u64 %rd4, [p_plane_packed];\n    ld.param.s64 %sd1, [p_assoc_amp];\n    ld.param.u64 %rd5, [p_batch];\n",
+        "    mov.u32 %r1, %ctaid.x;\n    mov.u32 %r2, %ntid.x;\n    mov.u32 %r3, %tid.x;\n"
+    )
+    s = natr_cat5(s,
+        "    mad.lo.u32 %r1, %r1, %r2, %r3;\n    cvt.u64.u32 %rd6, %r1;\n",
+        "    setp.ge.u64 %p1, %rd6, %rd5;\n    @%p1 bra L_done;\n",
+        "    shl.b64 %rd7, %rd6, 7;\n    add.u64 %rd8, %rd1, %rd7;\n",
+        "    shl.b64 %rd9, %rd6, 4;\n    add.u64 %rd10, %rd2, %rd9;\n"
+    )
+    s = natr_cat5(s,
+        "    ld.global.s64 %sd2, [%rd10+0];\n    ld.global.s64 %sd3, [%rd10+8];\n",
+        "    shl.b64 %rd11, %rd6, 3;\n    add.u64 %rd12, %rd3, %rd11;\n    ld.global.s64 %sd4, [%rd12];\n",
+        "    and.b64 %rd13, %rd4, 15;\n    shr.b64 %rd14, %rd4, 4;\n    and.b64 %rd14, %rd14, 15;\n",
+        "    shl.b64 %rd15, %rd13, 3;\n    add.u64 %rd16, %rd8, %rd15;\n"
+    )
+    s = natr_cat5(s,
+        "    shl.b64 %rd17, %rd14, 3;\n    add.u64 %rd18, %rd8, %rd17;\n",
+        "    ld.global.s64 %sd5, [%rd16];\n    ld.global.s64 %sd6, [%rd18];\n",
+        "    add.s64 %sd5, %sd5, %sd3;\n    add.s64 %sd6, %sd6, %sd3;\n",
+        "    setp.eq.s64 %p2, %sd4, 0;\n    @%p2 bra L_store_vd;\n"
+    )
+    s = natr_cat5(s,
+        "    mov.s64 %sd7, %sd5;\n    neg.s64 %sd5, %sd6;\n    mov.s64 %sd6, %sd7;\n",
+        "L_store_vd:\n    st.global.s64 [%rd16], %sd5;\n    st.global.s64 [%rd18], %sd6;\n",
+        "    mov.u64 %rd19, 0;\n    mov.s64 %sd8, 0;\n",
+        "L_qsum:\n    setp.ge.u64 %p3, %rd19, 8;\n    @%p3 bra L_floop_init;\n"
+    )
+    s = natr_cat5(s,
+        "    add.u64 %rd20, %rd19, 8;\n    setp.eq.u64 %p4, %rd20, %rd13;\n    setp.eq.u64 %p5, %rd20, %rd14;\n",
+        "    or.pred %p4, %p4, %p5;\n    @%p4 bra L_qsum_next;\n",
+        "    shl.b64 %rd21, %rd20, 3;\n    add.u64 %rd22, %rd8, %rd21;\n    ld.global.s64 %sd9, [%rd22];\n",
+        "    add.s64 %sd8, %sd8, %sd9;\nL_qsum_next:\n    add.u64 %rd19, %rd19, 1;\n    bra L_qsum;\n"
+    )
+    s = natr_cat5(s,
+        "L_floop_init:\n    mov.u64 %rd19, 0;\n    shr.s64 %sd10, %sd1, 1;\n    mul.lo.s64 %sd11, %sd10, %sd8;\n",
+        "    add.s64 %sd11, %sd11, %sd2;\n    and.b64 %sd12, %sd11, 131071;\n",
+        "L_floop:\n    setp.ge.u64 %p3, %rd19, 8;\n    @%p3 bra L_psum_init;\n",
+        "    setp.eq.u64 %p4, %rd19, %rd13;\n    setp.eq.u64 %p5, %rd19, %rd14;\n    or.pred %p4, %p4, %p5;\n    @%p4 bra L_floop_next;\n"
+    )
+    s = natr_cat5(s,
+        "    shl.b64 %rd21, %rd19, 3;\n    add.u64 %rd22, %rd8, %rd21;\n    ld.global.s64 %sd13, [%rd22];\n",
+        "    add.s64 %sd13, %sd13, %sd12;\n    st.global.s64 [%rd22], %sd13;\n",
+        "L_floop_next:\n    add.u64 %rd19, %rd19, 1;\n    bra L_floop;\n",
+        "L_psum_init:\n    mov.u64 %rd19, 0;\n    mov.s64 %sd14, 0;\n"
+    )
+    s = natr_cat5(s,
+        "L_psum:\n    setp.ge.u64 %p3, %rd19, 8;\n    @%p3 bra L_gloop_init;\n",
+        "    setp.eq.u64 %p4, %rd19, %rd13;\n    setp.eq.u64 %p5, %rd19, %rd14;\n    or.pred %p4, %p4, %p5;\n    @%p4 bra L_psum_next;\n",
+        "    shl.b64 %rd21, %rd19, 3;\n    add.u64 %rd22, %rd8, %rd21;\n    ld.global.s64 %sd15, [%rd22];\n",
+        "    add.s64 %sd14, %sd14, %sd15;\nL_psum_next:\n    add.u64 %rd19, %rd19, 1;\n    bra L_psum;\n"
+    )
+    s = natr_cat5(s,
+        "L_gloop_init:\n    mov.u64 %rd19, 0;\n    mul.lo.s64 %sd16, %sd10, %sd14;\n",
+        "    sub.s64 %sd16, %sd16, %sd3;\n    and.b64 %sd17, %sd16, 131071;\n",
+        "L_gloop:\n    setp.ge.u64 %p3, %rd19, 8;\n    @%p3 bra L_done;\n",
+        "    add.u64 %rd20, %rd19, 8;\n    setp.eq.u64 %p4, %rd20, %rd13;\n    setp.eq.u64 %p5, %rd20, %rd14;\n"
+    )
+    s = natr_cat5(s,
+        "    or.pred %p4, %p4, %p5;\n    @%p4 bra L_gloop_next;\n",
+        "    shl.b64 %rd21, %rd20, 3;\n    add.u64 %rd22, %rd8, %rd21;\n    ld.global.s64 %sd18, [%rd22];\n",
+        "    add.s64 %sd18, %sd18, %sd17;\n    st.global.s64 [%rd22], %sd18;\n",
+        "L_gloop_next:\n    add.u64 %rd19, %rd19, 1;\n    bra L_gloop;\nL_done:\n    ret;\n}\n"
+    )
+    s
+}

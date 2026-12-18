@@ -18,8 +18,8 @@ Scope of this reactivation:
 - The four LSP patches modified `self-hosted/lsp/server.sio` only.
   No other files in `self-hosted/` were touched.
 - The binary `bin/sounio-lsp` was rebuilt via
-  `./bin/souc self-hosted/lsp/server.sio bin/sounio-lsp` (the raw
-  pass-through; `souc compile -o` remains broken in 1.0.0-beta.5 — see
-  `coordination/HANDOFFS.md`).
+  `SOUNIO_SOUC_ENGINE=lean_single ./bin/souc self-hosted/lsp/server.sio bin/sounio-lsp`
+  (the explicit bootstrap pass-through; `souc compile -o` remains broken in
+  1.0.0-beta.5 — see `coordination/HANDOFFS.md`).
 
 The v0.3.0 parity patches (2026-05-17) are on `main`.

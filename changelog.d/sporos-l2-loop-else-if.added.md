@@ -1,0 +1,1 @@
+Bootstrap contributors can now chain else if clauses in an L2 while body. L2 tests conditions in order and executes the first matching arm or the final else, when present. Later conditions are skipped after a match.

@@ -27,7 +27,7 @@ trap 'rm -rf "$tmp"' EXIT
 export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$PWD/stdlib}"
 
 fail=0
-for name in col_view_oob scratch_freed; do
+for name in col_view_oob scratch_freed col_set_oob; do
   src="tests/bigframe-view/$name.sio"
   [[ -f "$src" ]] || { echo "BIGFRAME_VIEW_REFUSAL_FAIL: $src not found"; fail=1; continue; }
   ( ulimit -s 524288 2>/dev/null || true; "$BIN" compile "$src" -o "$tmp/$name" ) >"$tmp/$name.cout" 2>&1
@@ -48,4 +48,4 @@ for name in col_view_oob scratch_freed; do
   fi
 done
 if [[ $fail -ne 0 ]]; then exit 1; fi
-echo "BIGFRAME_VIEW_REFUSAL_OK: 2 fixtures refused their out-of-range access"
+echo "BIGFRAME_VIEW_REFUSAL_OK: 3 fixtures refused their out-of-range access"

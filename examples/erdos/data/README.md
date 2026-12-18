@@ -39,7 +39,7 @@ Upstream uses Singular/Groebner (`check/*.singular`); the Sounio version is next
 ## Reproduce Part A
 
     export SOUNIO_SOUC_BIN="$PWD/artifacts/self-hosted/souc-self-hosted-x86_64"
-    $SOUNIO_SOUC_BIN examples/erdos/souc_sat.sio /tmp/souc_sat.elf
+    $SOUNIO_SOUC_BIN compile examples/erdos/souc_sat.sio -o /tmp/souc_sat.elf
     cd /tmp && /tmp/souc_sat.elf 0 4 1 1 "$OLDPWD/examples/erdos/data/degrey_529.edge"
     drat-trim souc_sat_worker.cnf souc_sat_worker.drat   # => s VERIFIED
 

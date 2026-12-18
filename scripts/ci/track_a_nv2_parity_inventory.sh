@@ -115,7 +115,7 @@ for src in "${INPUTS[@]}"; do
 
   # ── Compile with Track A (raw form, no chmod). ──────────────────────────────
   set +e
-  timeout 30 "$SOUC_BIN" "$src" "$a_elf" >"$a_log" 2>&1
+  SOUNIO_SOUC_ENGINE=lean_single timeout 30 "$SOUC_BIN" "$src" "$a_elf" >"$a_log" 2>&1
   a_compile=$?
   set -e
   if [[ $a_compile -eq 0 && -f "$a_elf" ]]; then chmod +x "$a_elf"; fi

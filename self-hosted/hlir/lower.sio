@@ -431,6 +431,8 @@ pub fn hlir_lower_refusal_what() -> string {
     if HLIR_LOWER_REFUSE_WHAT == 1 { return "`match` in a kernel body (pattern dispatch is not lowered)" }
     if HLIR_LOWER_REFUSE_WHAT == 2 { return "a range value in a kernel body" }
     if HLIR_LOWER_REFUSE_WHAT == 3 { return "mixed f32/f64 operands (no implicit conversion is emitted)" }
+    if HLIR_LOWER_REFUSE_WHAT == 4 { return "compound assignment (+=, -=, *=, /=, %=) in a kernel body is not lowered" }
+    if HLIR_LOWER_REFUSE_WHAT == 5 { return "unhandled statement form in a kernel body" }
     ""
 }
 
@@ -2186,7 +2188,7 @@ pub fn hlir_type_from_ast(ty: TypeExpr) -> HlirType with Mut, Panic, Div, Alloc 
             None => return hlir_type_array(-1, 0),
         }
     }
-    if ty.kind == TypeExprKind::TypeReference || ty.kind == TypeExprKind::TypeRefMut {
+    if ty.kind == TypeExprKind::TypeReference || ty.kind == TypeExprKind::TypeRefMut || ty.kind == TypeExprKind::TypeRawPtr {
         match ty.inner {
             Some(inner) => {
                 let inner_ty = *inner
@@ -2509,7 +2511,10 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
         return hlir_lower_var(s, name, ty, init_pair.1)
     }
     if stmt.kind == StmtKind::StmtAssign {
-        match stmt.target {
+        if stmt.assign_op != AssignOp::AssignEq && s.builder.func.is_kernel {
+            return hlir_lower_refuse_named(s, 4)
+        }
+        return match stmt.target {
             Some(t) => {
                 let target_expr = *t
                 if target_expr.kind == ExprKind::ExprFieldAccess {
@@ -2559,6 +2564,9 @@ pub fn hlir_lower_stmt(state: HlirLowerState, stmt: Stmt) -> HlirLowerState with
     if stmt.kind == StmtKind::StmtExpr {
         let expr_pair = hlir_lower_expr_opt(s, stmt.expr)
         return expr_pair.0
+    }
+    if s.builder.func.is_kernel {
+        return hlir_lower_refuse_named(s, 5)
     }
     s
 }
@@ -3005,15 +3013,22 @@ pub fn hlir_lower_function(state: HlirLowerState, ast_func: FnDef, is_kernel: bo
     if is_kernel {
         s = hlir_lower_set_kernel(s)
     }
+    let has_stmts = match ast_func.body.stmts {
+        Some(_) => true,
+        None => false,
+    }
+    s.builder.func.ast_has_stmts = has_stmts
     // Transfer effects from AST to HLIR function
     s = hlir_lower_effects_from_ast(s, ast_func.effects)
     // Compute compile strategy from effects + return type
     let strategy = hlir_compute_strategy(s.builder.func)
     s = hlir_lower_set_strategy(s, strategy)
+    let err_before = s.error_count
     s = hlir_scope_push(s)
     s = hlir_lower_params(s, ast_func.params)
     s = hlir_lower_block_from_ast(s, ast_func.body)
     s = hlir_scope_pop(s)
+    s.builder.func.ast_stmt_error_count = s.error_count - err_before
 
     // Ensure a terminating return in shim mode.
     if ret_ty.kind == HlirTypeKind::HlirTypeVoid {
@@ -3029,6 +3044,10 @@ pub fn hlir_lower_function(state: HlirLowerState, ast_func: FnDef, is_kernel: bo
 }
 
 pub fn hlir_lower_items(state: HlirLowerState, items: Option<Box<ItemList>>) -> HlirLowerState with Mut, Panic, Div, Alloc {
+    hlir_lower_items_filtered(state, items, false)
+}
+
+pub fn hlir_lower_items_filtered(state: HlirLowerState, items: Option<Box<ItemList>>, only_kernels: bool) -> HlirLowerState with Mut, Panic, Div, Alloc {
     match items {
         Some(list) => {
             var s = state
@@ -3037,12 +3056,14 @@ pub fn hlir_lower_items(state: HlirLowerState, items: Option<Box<ItemList>>) -> 
                 match item.fn_def {
                     Some(fn_def) => {
                         let is_kernel = (*fn_def).is_kernel
-                        s = hlir_lower_function(s, *fn_def, is_kernel)
+                        if !only_kernels || is_kernel {
+                            s = hlir_lower_function(s, *fn_def, is_kernel)
+                        }
                     }
                     None => { s = hlir_lower_report_error(s) }
                 }
             }
-            hlir_lower_items(s, (*list).tail)
+            hlir_lower_items_filtered(s, (*list).tail, only_kernels)
         }
         None => state,
     }
@@ -3069,6 +3090,21 @@ pub fn hlir_lower_module_with_epistemic(ast_module: Program, epistemic: &IrEpist
         s = hlir_lower_set_module_name(s, "module")
     }
     s = hlir_lower_items(s, ast_module.items)
+    hlir_lower_finish_module(s)
+}
+
+// GPU compilation path lowers only `kernel fn` items so host-only `main()`
+// constructs (tuples, GPU.launch effect handlers, large host arrays) do not
+// contaminate GPU kernel lowering.
+pub fn hlir_lower_gpu_kernels_module_with_epistemic(ast_module: Program, epistemic: &IrEpistemicSection) -> HlirModule with Mut, Panic, Div, Alloc {
+    var s = hlir_install_hyper_metadata(hlir_lower_state_new(), epistemic)
+    let mod_name = hlir_ast_path_head_to_string(ast_module.module_path)
+    if str_len(mod_name) > 0 {
+        s = hlir_lower_set_module_name(s, mod_name)
+    } else {
+        s = hlir_lower_set_module_name(s, "module")
+    }
+    s = hlir_lower_items_filtered(s, ast_module.items, true)
     hlir_lower_finish_module(s)
 }
 

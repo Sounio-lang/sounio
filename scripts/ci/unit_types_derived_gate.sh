@@ -39,7 +39,7 @@ else
   exit 1
 fi
 
-if bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio "$CURRENT_SOUC" >"$BUILD_LOG" 2>&1; then
+if bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio "$CURRENT_SOUC" >"$BUILD_LOG" 2>&1; then
   chmod +x "$CURRENT_SOUC"
   printf 'PASS  built current-source lean_single compiler for derived unit gate\n'
 else

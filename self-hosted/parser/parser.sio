@@ -439,6 +439,46 @@ pub fn parser_span_int_literal_overflow(start: i64, end: i64) -> bool with Mut, 
     false
 }
 
+// ADR-032 Amendment A1.3: the EXACT decimal value of a plain decimal float
+// literal, read from its source bytes and never from the binary64 value
+// (0.1 and 0.10000000000000000555 are one double and two rationals). Packed
+// into Expr.int_val of an ExprFloatLit, a field a float literal does not use:
+//   packed = N * 128 + (k + 1),  value = N / 10^k,  0 <= k <= 18,  N < 2^55.
+// 0 means "not exactly known" (an exponent, a suffix, a separator, an
+// out-of-range magnitude or scale): the proof of a zero coefficient then fails
+// closed and today's E314 stands. Trailing fractional zeros are stripped so
+// `1.0` and `1.00` pack alike.
+pub fn float_decimal_pack_from_source(start: i64, end: i64) -> i64 with Mut, Panic, Div {
+    if end <= start { return 0 }
+    var n: i64 = 0
+    var k: i64 = 0
+    var seen_dot = false
+    var digits: i64 = 0
+    var i: i64 = start
+    while i < end {
+        let b = cursor_source_byte(i) as i64
+        if b >= 48 && b <= 57 {
+            if n > 3602879701896395 { return 0 }
+            n = n * 10 + (b - 48)
+            digits = digits + 1
+            if seen_dot { k = k + 1 }
+        } else if b == 46 {
+            if seen_dot { return 0 }
+            seen_dot = true
+        } else {
+            return 0
+        }
+        i = i + 1
+    }
+    if digits == 0 { return 0 }
+    while k > 0 && n % 10 == 0 {
+        n = n / 10
+        k = k - 1
+    }
+    if k > 18 { return 0 }
+    n * 128 + (k + 1)
+}
+
 // ADR-015 row 6: extracts numeric type suffix (e.g. "u8", "i32", "f64") from the token's span.
 // Returns an empty Name if the literal has no suffix.
 pub fn parse_suffix_name_from_source(start: i64, end: i64) -> Name with Mut, Panic {

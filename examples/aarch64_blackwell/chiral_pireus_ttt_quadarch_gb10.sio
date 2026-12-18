@@ -1,0 +1,664 @@
+//! Pure-Sounio Quad-Architecture Native Binary (`x86-64` <-> `ARM64 Grace CPU` <-> `NVIDIA Ada L4` <-> `NVIDIA Blackwell GB10 sm_121`)
+//!
+//! Compiles unmodified to BOTH `aarch64-unknown-linux-gnu` (`EM_AARCH64` + dynamic `libcuda.so.1` launch)
+//! and `x86_64-unknown-linux-gnu`. Zero C/Python host driver wrapper!
+//!
+//! Exercises:
+//!   1. Workload A: 1,000,000 Variant D fwd + 1,000,000 rev steps (digest 373ef72f38d2463f, max_leak=0, seed_diff=0)
+//!      + Live GPU `lift_fwd` / `lift_rev` 1,000,000-step bit-exact parity (`trace_ptr = 0`, 48B VRAM)!
+//!   2. Workload B: 250 chains x 250-step 50x OOD burst + 4 KiB ring-buffer rollback (digest 3a2aba8094f876f5)
+//!      + Live GPU `lift_fwd` / `lift_rev` bit-exact parity against CPU!
+//!   3. Throughput Benchmark: 250 chains x 250 and 250 chains x 4,000 = 1,000,000 steps on GPU (median of 7 runs).
+//!   Total GPU device allocation: ~40 KiB (< 1 MiB, strictly within Spark < 16 MiB budget).
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_macro_ergodic_det_i64,
+    sedenion_so4_ergodic_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_before_inverse_i64,
+}
+use ssm::chiral_pireus_ttt::{
+    ChiralPireusTttState,
+    chiral_pireus_ttt_init,
+    chiral_pireus_ttt_step,
+    chiral_pireus_ttt_step_gated,
+    chiral_pireus_ttt_dark_coord,
+    chiral_pireus_ttt_base_b0,
+    chiral_pireus_ttt_protected_max_leak,
+}
+
+fn seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn lcg_next(state: &!i64) -> i64 with Mut, Div {
+    let m: i64 = 2147483647
+    var z = ((*state) * 48271 + 12345) % m
+    if z < 0 { z = z + m }
+    *state = z
+    z
+}
+
+fn trace_hash_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = ((lo ^ w0) * 16777619) & 2147483647
+    hi = ((hi ^ w1) * 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn print_fixed2_msteps(steps: i64, ns: i64) with IO, Div {
+    if ns <= 0 {
+        print("0.00")
+        return
+    }
+    let msteps_x100 = (steps * 100000) / ns
+    let whole = msteps_x100 / 100
+    let frac = msteps_x100 % 100
+    print_int(whole)
+    print(".")
+    if frac < 10 { print("0") }
+    print_int(frac)
+}
+
+fn clock_gettime_nr() -> i64 {
+    let hdr_w = read_i64(4194320, 0)
+    let em = (hdr_w >> 16) & 65535
+    if em == 183 { 113 } else { 228 }
+}
+
+fn monotonic_ns(ts_ptr: i64, nr_clk: i64) -> i64 with IO {
+    let _ = syscall6(nr_clk, 1, ts_ptr, 0, 0, 0, 0)
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn sort_i64_7(arr: &![i64; 7]) with Mut {
+    var i: i64 = 0
+    while i < 7 {
+        var j: i64 = i + 1
+        while j < 7 {
+            if (*arr)[j as usize] < (*arr)[i as usize] {
+                let tmp = (*arr)[i as usize]
+                (*arr)[i as usize] = (*arr)[j as usize]
+                (*arr)[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn lift_even(v: i64, k: i64) -> i64 with Div {
+    let unit: i64 = 131072
+    let av = if v < 0 { 0 - v } else { v }
+    let ak = if k < 0 { 0 - k } else { k }
+    let whole = (av / unit) * ak
+    let rest = (av % unit) * ak
+    let rounded = 2 * (whole + (rest + unit / 2) / unit)
+    if (v < 0) != (k < 0) { 0 - rounded } else { rounded }
+}
+
+fn shear_idx(a: &![i64; 4], dst: i64, src: i64, coef: i64, sign_inv: i64) with Mut, Div {
+    let v = (*a)[src as usize]
+    let d = lift_even(v, coef)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+fn cross_idx(a: &![i64; 4], i: i64, j: i64, dst: i64, sign_inv: i64) with Mut, Div {
+    let r0 = (*a)[i as usize] % 256
+    let r1 = (*a)[j as usize] % 256
+    let d = lift_even(r0 * r1, 32)
+    (*a)[dst as usize] = (*a)[dst as usize] + sign_inv * d
+}
+
+fn fast_variant_d_step(
+    h: &!SedenionAdaptationState,
+    a: &![i64; 4],
+    b: &![i64; 4],
+    step: i64,
+    drive: i64,
+    eta: i64,
+    inverse: bool,
+) -> bool with Mut, Div {
+    let limit: i64 = 1 << 55
+    if drive < 0 - limit || drive > limit || eta < 0 - limit || eta > limit { return false }
+
+    if inverse {
+        if (step & 1) == 0 {
+            shear_idx(a, 3, 2, 0 - 43691, 0 - 1); shear_idx(a, 2, 3, 60495, 0 - 1); shear_idx(a, 3, 2, 0 - 43691, 0 - 1)
+            shear_idx(a, 0, 1, 0 - 32768, 0 - 1); shear_idx(a, 1, 0, 52429, 0 - 1); shear_idx(a, 0, 1, 0 - 32768, 0 - 1)
+            cross_idx(a, 0, 1, 3, 0 - 1)
+        } else {
+            shear_idx(a, 1, 3, 0 - 43691, 0 - 1); shear_idx(a, 3, 1, 60495, 0 - 1); shear_idx(a, 1, 3, 0 - 43691, 0 - 1)
+            shear_idx(a, 0, 2, 0 - 32768, 0 - 1); shear_idx(a, 2, 0, 52429, 0 - 1); shear_idx(a, 0, 2, 0 - 32768, 0 - 1)
+            cross_idx(a, 0, 2, 1, 0 - 1)
+        }
+        (*a)[0] = (*a)[0] - 2 * eta
+        (*b)[0] = (*b)[0] - 2 * drive
+    } else {
+        (*a)[0] = (*a)[0] + 2 * eta
+        (*b)[0] = (*b)[0] + 2 * drive
+        if (step & 1) == 0 {
+            cross_idx(a, 0, 1, 3, 1)
+            shear_idx(a, 0, 1, 0 - 32768, 1); shear_idx(a, 1, 0, 52429, 1); shear_idx(a, 0, 1, 0 - 32768, 1)
+            shear_idx(a, 3, 2, 0 - 43691, 1); shear_idx(a, 2, 3, 60495, 1); shear_idx(a, 3, 2, 0 - 43691, 1)
+        } else {
+            cross_idx(a, 0, 2, 1, 1)
+            shear_idx(a, 0, 2, 0 - 32768, 1); shear_idx(a, 2, 0, 52429, 1); shear_idx(a, 0, 2, 0 - 32768, 1)
+            shear_idx(a, 1, 3, 0 - 43691, 1); shear_idx(a, 3, 1, 60495, 1); shear_idx(a, 1, 3, 0 - 43691, 1)
+        }
+    }
+
+    let a0 = (*a)[0]; let b0 = (*b)[0]
+    let a1 = (*a)[1]; let b1 = (*b)[1]
+    let a2 = (*a)[2]; let b2 = (*b)[2]
+    let a3 = (*a)[3]; let b3 = (*b)[3]
+    (*h).coefficients[6] = (a0 + b0) / 2
+    (*h).coefficients[15] = (b0 - a0) / 2
+    (*h).coefficients[4] = (a1 + b1) / 2
+    (*h).coefficients[13] = (a1 - b1) / 2
+    (*h).coefficients[5] = (a2 + b2) / 2
+    (*h).coefficients[12] = (b2 - a2) / 2
+    (*h).coefficients[7] = (a3 + b3) / 2
+    (*h).coefficients[14] = (a3 - b3) / 2
+    true
+}
+
+fn load_ab(h: &SedenionAdaptationState, a: &![i64; 4], b: &![i64; 4]) with Mut {
+    (*a)[0] = (*h).coefficients[6] - (*h).coefficients[15]
+    (*b)[0] = (*h).coefficients[6] + (*h).coefficients[15]
+    (*a)[1] = (*h).coefficients[4] + (*h).coefficients[13]
+    (*b)[1] = (*h).coefficients[4] - (*h).coefficients[13]
+    (*a)[2] = (*h).coefficients[5] - (*h).coefficients[12]
+    (*b)[2] = (*h).coefficients[5] + (*h).coefficients[12]
+    (*a)[3] = (*h).coefficients[7] + (*h).coefficients[14]
+    (*b)[3] = (*h).coefficients[7] - (*h).coefficients[14]
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let argc = arg_count()
+    let ptx_path = if argc >= 1 { get_arg(0) } else { "chiral_pireus_ttt_d_sm89.ptx" }
+    let allow_cpu = argc >= 2 && str_eq(get_arg(1), "--allow-cpu")
+
+    if sedenion_so4_macro_ergodic_det_i64(1, 26, 7, 2, 11, 7) != 38937600 {
+        println("FAIL: E349 determinant mismatch")
+        return 1
+    }
+
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+
+    // ── Workload A: Variant D 1,000,000 fwd + 1,000,000 rev ────────────────────────
+    var ro_i: [i64; 16] = [0; 16]
+    var ro_j: [i64; 16] = [0; 16]
+    var ro_li: [i64; 16] = [0; 16]
+    var ro_rj: [i64; 16] = [0; 16]
+    var seed_ro: [i64; 16] = [0; 16]
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        ro_i[k as usize] = ii
+        ro_j[k as usize] = jj
+        ro_li[k as usize] = si
+        ro_rj[k as usize] = sj
+        seed_ro[k as usize] = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        k = k + 1
+    }
+
+    let steps_a: i64 = 1000000
+    var h = seed_h
+    var fa: [i64; 4] = [0; 4]
+    var fb: [i64; 4] = [0; 4]
+    load_ab(&h, &!fa, &!fb)
+    var fwd_1m_ab: [i64; 5] = [0; 5]
+    var seed_1m_ab: [i64; 5] = [fa[0], fa[1], fa[2], fa[3], fb[0]]
+    var sum_drive: i64 = 0
+    var max_leak_a: i64 = 0
+    var hash_a: i64 = 2166136261
+    var t: i64 = 0
+    while t < steps_a {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        sum_drive = sum_drive + drv
+        if !fast_variant_d_step(&!h, &!fa, &!fb, t, drv, eta, false) { return 3 }
+        k = 0
+        while k < 16 {
+            let w = h.coefficients[k as usize]
+            hash_a = trace_hash_step(hash_a, w)
+            let ii = ro_i[k as usize]
+            let jj = ro_j[k as usize]
+            let got_ro = ro_li[k as usize] * h.coefficients[ii as usize] + ro_rj[k as usize] * h.coefficients[jj as usize]
+            let extra = if k == 5 || k == 12 { 2 * sum_drive } else { 0 }
+            let leak = abs_i64(got_ro - (seed_ro[k as usize] + extra))
+            if leak > max_leak_a { max_leak_a = leak }
+            k = k + 1
+        }
+        t = t + 1
+    }
+    fwd_1m_ab[0] = fa[0]
+    fwd_1m_ab[1] = fa[1]
+    fwd_1m_ab[2] = fa[2]
+    fwd_1m_ab[3] = fa[3]
+    fwd_1m_ab[4] = fb[0]
+
+    t = steps_a - 1
+    while t >= 0 {
+        let drv = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        if !fast_variant_d_step(&!h, &!fa, &!fb, t, drv, eta, true) { return 4 }
+        t = t - 1
+    }
+
+    var seed_diff_a: i64 = 0
+    k = 0
+    while k < 16 {
+        if h.coefficients[k as usize] != seed_h.coefficients[k as usize] {
+            seed_diff_a = seed_diff_a + 1
+        }
+        k = k + 1
+    }
+
+    print("QUADARCH_WORKLOAD_A steps=1000000 fwd_words=16000000 fwd_hash=")
+    print_hex64(hash_a)
+    print(" max_leak="); print_int(max_leak_a)
+    print(" seed_diff="); print_int(seed_diff_a)
+    println("")
+    if max_leak_a != 0 || seed_diff_a != 0 { return 5 }
+
+    // ── Workload B: 250-chain Chiral-PIREUS-TTT-D OOD burst + W=256 scalar rollback ──
+    var rng: i64 = 20261210
+    var ep_skip: i64 = 0
+    while ep_skip < 160 {
+        let _ = lcg_next(&!rng)
+        ep_skip = ep_skip + 1
+    }
+    var ood_drive: [i64; 250] = [0; 250]
+    var ood_eta: [i64; 250] = [0; 250]
+    t = 0
+    while t < 250 {
+        ood_drive[t as usize] = ((t * 5) & 7) - 3
+        let rv = lcg_next(&!rng)
+        let mag = 2500 + (rv % 2501)
+        ood_eta[t as usize] = if (t & 1) == 0 { mag } else { 0 - mag }
+        t = t + 1
+    }
+
+    var s_base = chiral_pireus_ttt_init(100000.0)
+    var s_fast_h = seed_h
+    load_ab(&s_fast_h, &!fa, &!fb)
+    t = 0
+    while t < 1000 {
+        let drv = ((t * 5) & 7) - 3
+        let probe = ((t * 3) & 3) - 1
+        if !fast_variant_d_step(&!s_fast_h, &!fa, &!fb, t, drv, probe, false) { return 6 }
+        t = t + 1
+    }
+    var sum_d_p1: i64 = 0
+    t = 0
+    while t < 1000 { sum_d_p1 = sum_d_p1 + (((t * 5) & 7) - 3); t = t + 1 }
+    var sum_d_p2: i64 = 0
+    t = 1000
+    while t < 2000 { sum_d_p2 = sum_d_p2 + (((t * 5) & 7) - 3); t = t + 1 }
+    s_fast_h.coefficients[6] = s_fast_h.coefficients[6] + sum_d_p2
+    s_fast_h.coefficients[15] = s_fast_h.coefficients[15] + sum_d_p2
+    s_base.h = s_fast_h
+    s_base.sum_drive = sum_d_p1 + sum_d_p2
+    s_base.step = 2000
+    let expected_b0 = chiral_pireus_ttt_base_b0(&s_base)
+
+    var sc0 = s_base
+    var triggered: i64 = 0
+    t = 0
+    while t < 250 {
+        let st = chiral_pireus_ttt_step_gated(&!sc0, ood_drive[t as usize], ood_eta[t as usize], 250)
+        if st < 0 { return 7 }
+        if st == 2 { triggered = triggered + 1 }
+        t = t + 1
+    }
+    if triggered != 1 || chiral_pireus_ttt_protected_max_leak(&sc0) != 0 { return 8 }
+
+    var b2000_ab: [i64; 6] = [0; 6]
+    var ax: i64 = 0
+    while ax < 4 { b2000_ab[ax as usize] = chiral_pireus_ttt_dark_coord(&s_base, ax); ax = ax + 1 }
+    b2000_ab[4] = expected_b0
+    b2000_ab[5] = 0
+
+    var s_peak = s_base
+    t = 0
+    while t < 250 {
+        let _ = chiral_pireus_ttt_step(&!s_peak, ood_drive[t as usize], ood_eta[t as usize])
+        t = t + 1
+    }
+    var b2250_ab: [i64; 6] = [0; 6]
+    ax = 0
+    while ax < 4 { b2250_ab[ax as usize] = chiral_pireus_ttt_dark_coord(&s_peak, ax); ax = ax + 1 }
+    b2250_ab[4] = chiral_pireus_ttt_base_b0(&s_peak)
+    b2250_ab[5] = 0
+
+    var ring_d: [i64; 256] = [0; 256]
+    var ring_e: [i64; 256] = [0; 256]
+    var rb_diff_b: i64 = 0
+    var base_forget_b: i64 = 0
+    var hash_b: i64 = 2166136261
+    var c: i64 = 0
+    while c < 250 {
+        var hc = s_base.h
+        var ca: [i64; 4] = [0; 4]
+        var cb: [i64; 4] = [0; 4]
+        load_ab(&hc, &!ca, &!cb)
+        var step_c: i64 = 2000
+        var ewma_v: f64 = 0.0
+        var in_ood = false
+        var ood_len: i64 = 0
+
+        t = 0
+        while t < 250 {
+            let d_k = ood_drive[t as usize]
+            let e_k = ood_eta[t as usize]
+            if !fast_variant_d_step(&!hc, &!ca, &!cb, step_c, d_k, e_k, false) { return 9 }
+            let slot = step_c & 255
+            ring_d[slot as usize] = d_k
+            ring_e[slot as usize] = e_k
+            step_c = step_c + 1
+            let inst_sq = (e_k as f64) * (e_k as f64)
+            ewma_v = 0.90 * ewma_v + 0.10 * inst_sq
+            if in_ood || ewma_v > 100000.0 || inst_sq > 100000.0 {
+                in_ood = true
+                ood_len = ood_len + 1
+            }
+            t = t + 1
+        }
+        if !in_ood || ood_len != 250 { return 10 }
+
+        var rem: i64 = ood_len
+        while rem > 0 {
+            step_c = step_c - 1
+            let slot = step_c & 255
+            if !fast_variant_d_step(&!hc, &!ca, &!cb, step_c, ring_d[slot as usize], ring_e[slot as usize], true) { return 11 }
+            rem = rem - 1
+        }
+
+        if (hc.coefficients[6] + hc.coefficients[15]) != expected_b0 {
+            base_forget_b = base_forget_b + 1
+        }
+        k = 0
+        while k < 16 {
+            let w = hc.coefficients[k as usize]
+            if w != s_base.h.coefficients[k as usize] {
+                rb_diff_b = rb_diff_b + 1
+            }
+            if c == 0 && w != sc0.h.coefficients[k as usize] {
+                rb_diff_b = rb_diff_b + 1
+            }
+            hash_b = trace_hash_step(hash_b, w)
+            k = k + 1
+        }
+        c = c + 1
+    }
+
+    print("QUADARCH_WORKLOAD_B_CPU chains=250 ood_steps=250 post_words=4000 post_hash=")
+    print_hex64(hash_b)
+    print(" base_forget="); print_int(base_forget_b)
+    print(" rollback_diff="); print_int(rb_diff_b)
+    println("")
+    if base_forget_b != 0 || rb_diff_b != 0 { return 12 }
+
+    // ── Live GPU CUDA Driver Execution (EM_AARCH64 -> libcuda.so.1 -> Blackwell GB10 sm_121) ──
+    let ptx_d = read_file(ptx_path)
+    if str_len(ptx_d) < 128 {
+        println("FAIL: failed to load PTX file")
+        return 13
+    }
+    if __sounio_gpu_init() != 1 {
+        if allow_cpu {
+            println("QUADARCH_GPU_FALLBACK_CPU=1")
+            println("CHIRAL_PIREUS_TTT_QUADARCH_CPU_FALLBACK_PASS")
+            return 0
+        }
+        println("FAIL: __sounio_gpu_init != 1 (GPU driver required)")
+        return 14
+    }
+
+    let chains: i64 = 250
+    let burst_steps: i64 = 250
+    let grid_x: i64 = (chains + 31) / 32
+
+    let host_in = heap_alloc(chains * 6 * 8)
+    let host_out = heap_alloc(chains * 6 * 8)
+    let host_ring = heap_alloc(256 * 2 * 8)
+    let ts_ptr = heap_alloc(16)
+    if host_in == 0 || host_out == 0 || host_ring == 0 || ts_ptr == 0 { return 15 }
+
+    let d_in = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_poison = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_rec = __sounio_gpu_alloc(chains * 6 * 8)
+    let d_ring = __sounio_gpu_alloc(256 * 2 * 8)
+    if d_in == 0 || d_poison == 0 || d_rec == 0 || d_ring == 0 { return 16 }
+
+    // GPU Workload A: 1,000,000 Variant D fwd + 1,000,000 rev bit-exact parity (`trace_ptr = 0`)
+    var j: i64 = 0
+    while j < 5 {
+        write_i64(host_in, j, seed_1m_ab[j as usize])
+        j = j + 1
+    }
+    write_i64(host_in, 5, 0)
+    if __sounio_gpu_htod_f64(d_in, host_in, 6) != 0 { return 17 }
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", 1, 32, d_poison, d_in, 0, steps_a, 1) != 1 { return 18 }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, 6) != 0 { return 19 }
+    var gpu_1m_fwd_diff: i64 = 0
+    j = 0
+    while j < 5 {
+        if read_i64(host_out, j) != fwd_1m_ab[j as usize] {
+            gpu_1m_fwd_diff = gpu_1m_fwd_diff + 1
+        }
+        j = j + 1
+    }
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", 1, 32, d_rec, d_poison, 0, steps_a, 1) != 1 { return 20 }
+    if __sounio_gpu_dtoh_f64(d_rec, host_out, 6) != 0 { return 21 }
+    var gpu_1m_rev_diff: i64 = 0
+    j = 0
+    while j < 5 {
+        if read_i64(host_out, j) != seed_1m_ab[j as usize] {
+            gpu_1m_rev_diff = gpu_1m_rev_diff + 1
+        }
+        j = j + 1
+    }
+    print("QUADARCH_GPU_WORKLOAD_A steps=1000000 fwd_diff=")
+    print_int(gpu_1m_fwd_diff)
+    print(" rev_seed_diff=")
+    print_int(gpu_1m_rev_diff)
+    println("")
+    if gpu_1m_fwd_diff != 0 || gpu_1m_rev_diff != 0 { return 22 }
+
+    // GPU Workload B: 250 chains x 250-step OOD burst + 4 KiB ring-buffer rollback
+    c = 0
+    while c < chains {
+        j = 0
+        while j < 6 {
+            write_i64(host_in, c * 6 + j, b2000_ab[j as usize])
+            j = j + 1
+        }
+        c = c + 1
+    }
+    t = 0
+    while t < 256 {
+        if t < 250 {
+            write_i64(host_ring, t * 2 + 0, ood_drive[t as usize])
+            write_i64(host_ring, t * 2 + 1, ood_eta[t as usize])
+        } else {
+            write_i64(host_ring, t * 2 + 0, 0)
+            write_i64(host_ring, t * 2 + 1, 0)
+        }
+        t = t + 1
+    }
+    if __sounio_gpu_htod_f64(d_in, host_in, chains * 6) != 0 || __sounio_gpu_htod_f64(d_ring, host_ring, 256 * 2) != 0 {
+        return 23
+    }
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", grid_x, 32, d_poison, d_in, d_ring, burst_steps, chains) != 1 { return 24 }
+    if __sounio_gpu_dtoh_f64(d_poison, host_out, chains * 6) != 0 { return 25 }
+    var gpu_fwd_diff: i64 = 0
+    c = 0
+    while c < chains {
+        j = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != b2250_ab[j as usize] {
+                gpu_fwd_diff = gpu_fwd_diff + 1
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+
+    if __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", grid_x, 32, d_rec, d_poison, d_ring, burst_steps, chains) != 1 { return 26 }
+    if __sounio_gpu_dtoh_f64(d_rec, host_out, chains * 6) != 0 { return 27 }
+    var gpu_rev_diff: i64 = 0
+    var gpu_post_hash: i64 = 2166136261
+    c = 0
+    while c < chains {
+        j = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != b2000_ab[j as usize] {
+                gpu_rev_diff = gpu_rev_diff + 1
+            }
+            j = j + 1
+        }
+        let a0 = read_i64(host_out, c * 6 + 0)
+        let a1 = read_i64(host_out, c * 6 + 1)
+        let a2 = read_i64(host_out, c * 6 + 2)
+        let a3 = read_i64(host_out, c * 6 + 3)
+        let b0 = read_i64(host_out, c * 6 + 4)
+        var h16: [i64; 16] = [0; 16]
+        k = 0
+        while k < 16 {
+            h16[k as usize] = s_base.h.coefficients[k as usize]
+            k = k + 1
+        }
+        h16[6] = (a0 + b0) / 2
+        h16[15] = (b0 - a0) / 2
+        h16[4] = (a1 + b0) / 2
+        h16[13] = (a1 - b0) / 2
+        // Recover unchanged b1, b2, b3 from s_base.h exactly as roundtrip reconstructs 16D state
+        let orig_b1 = s_base.h.coefficients[4] - s_base.h.coefficients[13]
+        let orig_b2 = s_base.h.coefficients[5] + s_base.h.coefficients[12]
+        let orig_b3 = s_base.h.coefficients[7] - s_base.h.coefficients[14]
+        h16[4] = (a1 + orig_b1) / 2
+        h16[13] = (a1 - orig_b1) / 2
+        h16[5] = (a2 + orig_b2) / 2
+        h16[12] = (orig_b2 - a2) / 2
+        h16[7] = (a3 + orig_b3) / 2
+        h16[14] = (a3 - orig_b3) / 2
+        k = 0
+        while k < 16 {
+            gpu_post_hash = trace_hash_step(gpu_post_hash, h16[k as usize])
+            k = k + 1
+        }
+        c = c + 1
+    }
+
+    print("QUADARCH_GPU_WORKLOAD_B chains=250 ood_steps=250 post_words=4000 post_hash=")
+    print_hex64(gpu_post_hash)
+    print(" gpu_fwd_diff="); print_int(gpu_fwd_diff)
+    print(" gpu_rev_diff="); print_int(gpu_rev_diff)
+    println("")
+    if gpu_fwd_diff != 0 || gpu_rev_diff != 0 || gpu_post_hash != hash_b { return 28 }
+
+    // ── Throughput Benchmark: 250x250 and 250x4000 (1,000,000 steps), median of 7 runs ──
+    let nr_clk = clock_gettime_nr()
+    var mode: i64 = 0
+    while mode < 2 {
+        let nsteps: i64 = if mode == 0 { 250 } else { 4000 }
+        var fwd_ns: [i64; 7] = [0; 7]
+        var rev_ns: [i64; 7] = [0; 7]
+        var rep: i64 = 0 - 1
+        while rep < 7 {
+            let t0 = monotonic_ns(ts_ptr, nr_clk)
+            let rcf = __sounio_gpu_launch_ptx_1d(ptx_d, "lift_fwd", grid_x, 32, d_poison, d_in, d_ring, nsteps, chains)
+            let t1 = monotonic_ns(ts_ptr, nr_clk)
+            if rcf != 1 { return 29 }
+
+            let t2 = monotonic_ns(ts_ptr, nr_clk)
+            let rcr = __sounio_gpu_launch_ptx_1d(ptx_d, "lift_rev", grid_x, 32, d_rec, d_poison, d_ring, nsteps, chains)
+            let t3 = monotonic_ns(ts_ptr, nr_clk)
+            if rcr != 1 { return 30 }
+
+            if rep == 0 - 1 && mode == 1 {
+                if __sounio_gpu_dtoh_f64(d_rec, host_out, chains * 6) != 0 { return 31 }
+                var rt_diff: i64 = 0
+                c = 0
+                while c < chains {
+                    j = 0
+                    while j < 6 {
+                        if read_i64(host_out, c * 6 + j) != b2000_ab[j as usize] {
+                            rt_diff = rt_diff + 1
+                        }
+                        j = j + 1
+                    }
+                    c = c + 1
+                }
+                print("QUADARCH_GPU_4000_ROUNDTRIP_DIFF=")
+                print_int(rt_diff)
+                println("")
+                if rt_diff != 0 { return 32 }
+            }
+            if rep >= 0 {
+                fwd_ns[rep as usize] = t1 - t0
+                rev_ns[rep as usize] = t3 - t2
+            }
+            rep = rep + 1
+        }
+        sort_i64_7(&!fwd_ns)
+        sort_i64_7(&!rev_ns)
+        let f_med = fwd_ns[3]
+        let r_med = rev_ns[3]
+        let total_steps = chains * nsteps
+        print("QUADARCH_GPU_BENCH chains=250 steps="); print_int(nsteps)
+        print(" total_steps="); print_int(total_steps)
+        print(" fwd_med_ns="); print_int(f_med)
+        print(" fwd_msteps_s="); print_fixed2_msteps(total_steps, f_med)
+        print(" rev_med_ns="); print_int(r_med)
+        print(" rev_msteps_s="); print_fixed2_msteps(total_steps, r_med)
+        println("")
+        mode = mode + 1
+    }
+
+    let _ = __sounio_gpu_free(d_in)
+    let _ = __sounio_gpu_free(d_poison)
+    let _ = __sounio_gpu_free(d_rec)
+    let _ = __sounio_gpu_free(d_ring)
+    let _ = heap_free(host_in)
+    let _ = heap_free(host_out)
+    let _ = heap_free(host_ring)
+    let _ = heap_free(ts_ptr)
+
+    println("CHIRAL_PIREUS_TTT_QUADARCH_PASS")
+    0
+}

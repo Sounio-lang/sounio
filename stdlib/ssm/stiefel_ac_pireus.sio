@@ -1,0 +1,768 @@
+//@ run-pass
+//@ expect-stdout: ALL PASS
+
+//! stdlib/ssm/stiefel_ac_pireus.sio — Stiefel-ZD, PIREUS N2, AC-SSM, and Kretikos-SSM operators
+//!
+//! Native Sounio implementation of the Paper C algebra-level SSM operators:
+//!   - Moreno-Stiefel V_2(R^7) Gram-Schmidt ZD projection and 4D orthogonal kernel probe
+//!   - GF(2) bilinear phase-twisted 16D Cayley-Dickson multiplication (0x0000 + 13 PIREUS N2 orbits)
+//!   - Differentiable Parenthesization Associator-Curvature merge:
+//!       Merge_alpha(u, m, v) = u * (m * v) + alpha * [u, m, v]_phi
+//!   - Cohomological TTL-1 tokenless auto-erasure: (L_a)^2 = 0 (e.g. 0x2b75 e1+e4, 0x6a60 e1+e2)
+//!   - Kretikos-SSM 16x16 covariance congruence L * Sigma * L^T + Q + ZD subspace variance collapse
+//!
+//! Self-contained module usable both standalone (`madaros run`) and via
+//! `use ssm::stiefel_ac_pireus::*`.
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SCALAR & VECTOR HELPERS
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub fn ssm_stiefel_abs(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+pub fn ssm_stiefel_sqrt(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 45 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+pub fn ssm_v7_dot(a: &[f64; 7], b: &[f64; 7]) -> f64 {
+    (*a)[0]*(*b)[0] + (*a)[1]*(*b)[1] + (*a)[2]*(*b)[2] + (*a)[3]*(*b)[3] +
+    (*a)[4]*(*b)[4] + (*a)[5]*(*b)[5] + (*a)[6]*(*b)[6]
+}
+
+pub fn ssm_sed_dot(a: &[f64; 16], b: &[f64; 16]) -> f64 with Mut {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < 16 {
+        acc = acc + (*a)[i] * (*b)[i]
+        i = i + 1
+    }
+    acc
+}
+
+pub fn ssm_sed_norm_sq(a: &[f64; 16]) -> f64 with Mut {
+    ssm_sed_dot(a, a)
+}
+
+fn ssm_sed_zero(out: &![f64; 16]) with Mut {
+    var i: i64 = 0
+    while i < 16 {
+        (*out)[i] = 0.0
+        i = i + 1
+    }
+}
+
+fn ssm_sed_set_basis(idx: i64, val: f64, out: &![f64; 16]) with Mut {
+    ssm_sed_zero(out)
+    if idx >= 0 && idx < 16 {
+        (*out)[idx] = val
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// GF(2) BILINEAR PHASE-TWISTED 16D CAYLEY-DICKSON MULTIPLICATION
+// ═══════════════════════════════════════════════════════════════════════════
+
+fn ssm_xor4(a: i64, b: i64) -> i64 with Div {
+    let b0 = ((a % 2) + (b % 2)) % 2
+    let b1 = (((a / 2) % 2) + ((b / 2) % 2)) % 2
+    let b2 = (((a / 4) % 2) + ((b / 4) % 2)) % 2
+    let b3 = (((a / 8) % 2) + ((b / 8) % 2)) % 2
+    b0 + 2 * b1 + 4 * b2 + 8 * b3
+}
+
+fn ssm_cd_sigma4(a: i64, b: i64, bits: i64) -> i64 with Div {
+    if a == 0 || b == 0 { return 1 }
+    if bits <= 1 { return -1 }
+    var half: i64 = 1
+    if bits == 4 { half = 8 }
+    else if bits == 3 { half = 4 }
+    else if bits == 2 { half = 2 }
+    let a_hi = a >= half
+    let b_hi = b >= half
+    let a_lo = a % half
+    let b_lo = b % half
+    if !a_hi && !b_hi { return ssm_cd_sigma4(a_lo, b_lo, bits - 1) }
+    if !a_hi && b_hi { return ssm_cd_sigma4(b_lo, a_lo, bits - 1) }
+    if a_hi && !b_hi {
+        if b_lo == 0 { return ssm_cd_sigma4(a_lo, 0, bits - 1) }
+        else { return 0 - ssm_cd_sigma4(a_lo, b_lo, bits - 1) }
+    }
+    if b_lo == 0 { return 0 - ssm_cd_sigma4(0, a_lo, bits - 1) }
+    ssm_cd_sigma4(b_lo, a_lo, bits - 1)
+}
+
+fn ssm_bit_at(val: i64, idx: i64) -> i64 with Mut, Div {
+    var v = val
+    var i: i64 = 0
+    while i < idx {
+        v = v / 2
+        i = i + 1
+    }
+    v % 2
+}
+
+fn ssm_bilinear_twist(phase: i64, x: i64, y: i64) -> i64 with Mut, Div {
+    var s: i64 = 0
+    var i: i64 = 0
+    while i < 4 {
+        if ssm_bit_at(x, i) == 1 {
+            var j: i64 = 0
+            while j < 4 {
+                if ssm_bit_at(y, j) == 1 {
+                    s = (s + ssm_bit_at(phase, i * 4 + j)) % 2
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    s
+}
+
+/// Canonical 14-algebra phase table:
+///   idx = 0      -> 0x0000 (standard sedenions std_s16)
+///   idx = 1..13  -> the 13 PIREUS N2 orbits (g1_c00 .. g4_c02)
+pub fn ssm_pireus_orbit_phase(idx: i64) -> i64 {
+    if idx == 0 { 0x0000 }
+    else if idx == 1 { 0x2b75 }
+    else if idx == 2 { 0xe4b3 }
+    else if idx == 3 { 0x5a59 }
+    else if idx == 4 { 0x5c9b }
+    else if idx == 5 { 0xf1e5 }
+    else if idx == 6 { 0xb902 }
+    else if idx == 7 { 0xc2a7 }
+    else if idx == 8 { 0xa3a5 }
+    else if idx == 9 { 0x1d8e }
+    else if idx == 10 { 0x1ae4 }
+    else if idx == 11 { 0x6a60 }
+    else if idx == 12 { 0x847d }
+    else if idx == 13 { 0xc01f }
+    else { 0x0000 }
+}
+
+/// Sign function sigma_phase(a, b) in {+1.0, -1.0} for standard (phase=0)
+/// and GF(2) bilinear phase-twisted 16D Cayley-Dickson algebras.
+pub fn ssm_pireus_sigma(phase: i64, a: i64, b: i64) -> f64 with Mut, Div {
+    let base = ssm_cd_sigma4(a, b, 4)
+    if phase == 0 {
+        return if base < 0 { -1.0 } else { 1.0 }
+    }
+    let tw = ssm_bilinear_twist(phase, a, b)
+    if tw == 1 {
+        if base < 0 { 1.0 } else { -1.0 }
+    } else {
+        if base < 0 { -1.0 } else { 1.0 }
+    }
+}
+
+/// 16D phase-twisted Cayley-Dickson multiplication: out = a *_phase b.
+/// Safe when `out` aliases `a` or `b`.
+pub fn ssm_pireus_mul(phase: i64, a: &[f64; 16], b: &[f64; 16], out: &![f64; 16]) with Mut, Div {
+    var tmp: [f64; 16] = [0.0; 16]
+    var k: i64 = 0
+    while k < 16 {
+        var acc: f64 = 0.0
+        var j: i64 = 0
+        while j < 16 {
+            let a_idx = ssm_xor4(k, j)
+            let sg = ssm_pireus_sigma(phase, a_idx, j)
+            acc = acc + (*a)[a_idx] * (*b)[j] * sg
+            j = j + 1
+        }
+        tmp[k] = acc
+        k = k + 1
+    }
+    k = 0
+    while k < 16 {
+        (*out)[k] = tmp[k]
+        k = k + 1
+    }
+}
+
+/// Exact adjoint of c = a *_phase b w.r.t. left operand `a`: da_out = R_b^T * dc.
+pub fn ssm_pireus_mul_adj_a(phase: i64, dc: &[f64; 16], b: &[f64; 16], da_out: &![f64; 16]) with Mut, Div {
+    var tmp: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 {
+        var acc: f64 = 0.0
+        var j: i64 = 0
+        while j < 16 {
+            let k = ssm_xor4(i, j)
+            acc = acc + (*dc)[k] * (*b)[j] * ssm_pireus_sigma(phase, i, j)
+            j = j + 1
+        }
+        tmp[i] = acc
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        (*da_out)[i] = tmp[i]
+        i = i + 1
+    }
+}
+
+/// Exact adjoint of c = a *_phase b w.r.t. right operand `b`: db_out = L_a^T * dc.
+pub fn ssm_pireus_mul_adj_b(phase: i64, a: &[f64; 16], dc: &[f64; 16], db_out: &![f64; 16]) with Mut, Div {
+    var tmp: [f64; 16] = [0.0; 16]
+    var j: i64 = 0
+    while j < 16 {
+        var acc: f64 = 0.0
+        var i: i64 = 0
+        while i < 16 {
+            let k = ssm_xor4(i, j)
+            acc = acc + (*dc)[k] * (*a)[i] * ssm_pireus_sigma(phase, i, j)
+            i = i + 1
+        }
+        tmp[j] = acc
+        j = j + 1
+    }
+    j = 0
+    while j < 16 {
+        (*db_out)[j] = tmp[j]
+        j = j + 1
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MORENO-STIEFEL V_2(R^7) GRAM-SCHMIDT ZD PROJECTION & 4D KERNEL PROBE
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Project (xa, xb) in R^7 x R^7 onto the Stiefel manifold V_2(R^7) via
+/// Gram-Schmidt orthonormalization (u_out, v_out), and construct the canonical
+/// Moreno-Stiefel zero-divisor element A_ZD = (u + e_8 * v) / sqrt(2) = (0, u, 0, -v) / sqrt(2).
+pub fn ssm_stiefel_project_zd(
+    xa: &[f64; 7],
+    xb: &[f64; 7],
+    u_out: &![f64; 7],
+    v_out: &![f64; 7],
+    a_zd_out: &![f64; 16]
+) with Mut, Div {
+    let nu = ssm_stiefel_sqrt(ssm_v7_dot(xa, xa))
+    let inv_nu = if nu > 0.0 { 1.0 / nu } else { 0.0 }
+    var i: i64 = 0
+    while i < 7 {
+        (*u_out)[i] = (*xa)[i] * inv_nu
+        i = i + 1
+    }
+    var u_local: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        u_local[i] = (*u_out)[i]
+        i = i + 1
+    }
+    let proj = ssm_v7_dot(&u_local, xb)
+    var v_raw: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        v_raw[i] = (*xb)[i] - proj * u_local[i]
+        i = i + 1
+    }
+    let nv = ssm_stiefel_sqrt(ssm_v7_dot(&v_raw, &v_raw))
+    let inv_nv = if nv > 0.0 { 1.0 / nv } else { 0.0 }
+    var v_local: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        v_local[i] = v_raw[i] * inv_nv
+        (*v_out)[i] = v_local[i]
+        i = i + 1
+    }
+    let inv_s2 = 1.0 / ssm_stiefel_sqrt(2.0)
+    ssm_sed_zero(a_zd_out)
+    i = 0
+    while i < 7 {
+        (*a_zd_out)[1 + i] = u_local[i] * inv_s2
+        (*a_zd_out)[9 + i] = (0.0 - v_local[i]) * inv_s2
+        i = i + 1
+    }
+}
+
+/// Probe the 4D orthogonal kernel of A_ZD(u, v) in Im(O) perp {u, v, u*v}:
+/// projects `w_raw` orthogonal to {u, v, u*v}, constructs the closed-form
+/// kernel vector h_ker(w) = (w, -(u*w)*v), and returns ||A_ZD(u,v) * h_ker(w)||^2.
+pub fn ssm_stiefel_kernel_probe(
+    u: &[f64; 7],
+    v: &[f64; 7],
+    w_raw: &[f64; 7],
+    h_ker_out: &![f64; 16]
+) -> f64 with Mut, Div {
+    var u16: [f64; 16] = [0.0; 16]
+    var v16: [f64; 16] = [0.0; 16]
+    var uv16: [f64; 16] = [0.0; 16]
+    var a_zd: [f64; 16] = [0.0; 16]
+    let inv_s2 = 1.0 / ssm_stiefel_sqrt(2.0)
+    var i: i64 = 0
+    while i < 7 {
+        u16[1 + i] = (*u)[i]
+        v16[1 + i] = (*v)[i]
+        a_zd[1 + i] = (*u)[i] * inv_s2
+        a_zd[9 + i] = (0.0 - (*v)[i]) * inv_s2
+        i = i + 1
+    }
+    ssm_pireus_mul(0, &u16, &v16, &!uv16)
+    var uv7: [f64; 7] = [0.0; 7]
+    i = 0
+    while i < 7 {
+        uv7[i] = uv16[1 + i]
+        i = i + 1
+    }
+
+    var w: [f64; 7] = [0.0; 7]
+    let du = ssm_v7_dot(u, w_raw)
+    i = 0
+    while i < 7 {
+        w[i] = (*w_raw)[i] - du * (*u)[i]
+        i = i + 1
+    }
+    let dv = ssm_v7_dot(v, &w)
+    i = 0
+    while i < 7 {
+        w[i] = w[i] - dv * (*v)[i]
+        i = i + 1
+    }
+    let uv_n2 = ssm_v7_dot(&uv7, &uv7)
+    let duv = if uv_n2 > 0.0 { ssm_v7_dot(&uv7, &w) / uv_n2 } else { 0.0 }
+    i = 0
+    while i < 7 {
+        w[i] = w[i] - duv * uv7[i]
+        i = i + 1
+    }
+    let nw = ssm_stiefel_sqrt(ssm_v7_dot(&w, &w))
+    let inv_nw = if nw > 0.0 { 1.0 / nw } else { 0.0 }
+    var w16: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 7 {
+        w[i] = w[i] * inv_nw
+        w16[1 + i] = w[i]
+        i = i + 1
+    }
+
+    var uw: [f64; 16] = [0.0; 16]
+    var uw_v: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul(0, &u16, &w16, &!uw)
+    ssm_pireus_mul(0, &uw, &v16, &!uw_v)
+
+    ssm_sed_zero(h_ker_out)
+    i = 0
+    while i < 7 {
+        (*h_ker_out)[1 + i] = w[i]
+        (*h_ker_out)[9 + i] = 0.0 - uw_v[1 + i]
+        i = i + 1
+    }
+
+    var hk_copy: [f64; 16] = [0.0; 16]
+    var prod: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 {
+        hk_copy[i] = (*h_ker_out)[i]
+        i = i + 1
+    }
+    ssm_pireus_mul(0, &a_zd, &hk_copy, &!prod)
+    ssm_sed_norm_sq(&prod)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ASSOCIATOR-CURVATURE MERGE (AC-SSM) & COHOMOLOGICAL TTL-1 AUTO-ERASURE
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Associator in phase-twisted 16D algebra:
+///   out = [u, m, v]_phi = (u *_phi m) *_phi v - u *_phi (m *_phi v)
+pub fn ssm_pireus_associator(
+    phase: i64,
+    u: &[f64; 16],
+    m: &[f64; 16],
+    v: &[f64; 16],
+    out: &![f64; 16]
+) with Mut, Div {
+    var um: [f64; 16] = [0.0; 16]
+    var mv: [f64; 16] = [0.0; 16]
+    var left_a: [f64; 16] = [0.0; 16]
+    var right_a: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul(phase, u, m, &!um)
+    ssm_pireus_mul(phase, m, v, &!mv)
+    ssm_pireus_mul(phase, &um, v, &!left_a)
+    ssm_pireus_mul(phase, u, &mv, &!right_a)
+    var i: i64 = 0
+    while i < 16 {
+        (*out)[i] = left_a[i] - right_a[i]
+        i = i + 1
+    }
+}
+
+/// Differentiable Parenthesization merge:
+///   Merge_alpha(u, m, v) = u *_phi (m *_phi v) + alpha * [u, m, v]_phi
+pub fn ssm_ac_merge(
+    phase: i64,
+    u: &[f64; 16],
+    m: &[f64; 16],
+    v: &[f64; 16],
+    alpha: f64,
+    out: &![f64; 16]
+) with Mut, Div {
+    var mv: [f64; 16] = [0.0; 16]
+    var right_a: [f64; 16] = [0.0; 16]
+    var assoc: [f64; 16] = [0.0; 16]
+    ssm_pireus_mul(phase, m, v, &!mv)
+    ssm_pireus_mul(phase, u, &mv, &!right_a)
+    ssm_pireus_associator(phase, u, m, v, &!assoc)
+    var i: i64 = 0
+    while i < 16 {
+        (*out)[i] = right_a[i] + alpha * assoc[i]
+        i = i + 1
+    }
+}
+
+/// One cohomological TTL-1 step in-place: h <- a *_phase h, returning ||h||^2.
+/// For any cohomological nilpotent `a` satisfying (L_a)^2 = 0 (e.g. e1+e4 in
+/// 0x2b75 or e1+e2 in 0x6a60), calling this twice yields ||h_2||^2 = 0 exactly
+/// without an explicit erase token.
+pub fn ssm_cohomological_ttl1_step(
+    phase: i64,
+    a: &[f64; 16],
+    h: &![f64; 16]
+) -> f64 with Mut, Div {
+    var h_in: [f64; 16] = [0.0; 16]
+    var h_next: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 {
+        h_in[i] = (*h)[i]
+        i = i + 1
+    }
+    ssm_pireus_mul(phase, a, &h_in, &!h_next)
+    i = 0
+    while i < 16 {
+        (*h)[i] = h_next[i]
+        i = i + 1
+    }
+    ssm_sed_norm_sq(&h_next)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// KRETIKOS-SSM 16x16 COVARIANCE CONGRUENCE & CORRELATED GAP
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Build the 16x16 row-major left-multiplication matrix L_a for a *_phase (.).
+pub fn ssm_left_mul_matrix(phase: i64, a: &[f64; 16], l_out: &![f64; 256]) with Mut, Div {
+    var col: i64 = 0
+    var eb: [f64; 16] = [0.0; 16]
+    var out_col: [f64; 16] = [0.0; 16]
+    while col < 16 {
+        ssm_sed_set_basis(col, 1.0, &!eb)
+        ssm_pireus_mul(phase, a, &eb, &!out_col)
+        var row: i64 = 0
+        while row < 16 {
+            (*l_out)[row * 16 + col] = out_col[row]
+            row = row + 1
+        }
+        col = col + 1
+    }
+}
+
+/// Kretikos-SSM 16x16 covariance congruence:
+///   sigma_next = L * sigma * L^T + Q
+pub fn ssm_kretikos_cov16_congruence(
+    l_mat: &[f64; 256],
+    sigma: &[f64; 256],
+    q: &[f64; 256],
+    sigma_next: &![f64; 256]
+) with Mut {
+    var tmp: [f64; 256] = [0.0; 256]
+    var i: i64 = 0
+    while i < 16 {
+        var j: i64 = 0
+        while j < 16 {
+            var acc: f64 = 0.0
+            var k: i64 = 0
+            while k < 16 {
+                acc = acc + (*l_mat)[i * 16 + k] * (*sigma)[k * 16 + j]
+                k = k + 1
+            }
+            tmp[i * 16 + j] = acc
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 16 {
+        var j: i64 = 0
+        while j < 16 {
+            var acc: f64 = 0.0
+            var k: i64 = 0
+            while k < 16 {
+                acc = acc + tmp[i * 16 + k] * (*l_mat)[j * 16 + k]
+                k = k + 1
+            }
+            (*sigma_next)[i * 16 + j] = acc + (*q)[i * 16 + j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+/// Quadratic form w^T * Sigma * w for 16D covariance readout / ZD collapse check.
+pub fn ssm_kretikos_quad16(w: &[f64; 16], sigma: &[f64; 256]) -> f64 with Mut {
+    var acc: f64 = 0.0
+    var i: i64 = 0
+    while i < 16 {
+        var j: i64 = 0
+        while j < 16 {
+            acc = acc + (*w)[i] * (*sigma)[i * 16 + j] * (*w)[j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    acc
+}
+
+/// Pairwise correlated variance cross-term 2 * rho * sigma_a * sigma_b,
+/// statically gated by Sounio's `with Correlated` effect.
+pub fn ssm_kretikos_correlated_gap(sigma_a: f64, sigma_b: f64, rho: f64) -> f64 with Correlated {
+    2.0 * rho * sigma_a * sigma_b
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DETERMINISTIC SELF-TESTS (//@ run-pass, //@ expect-stdout: ALL PASS)
+// ═══════════════════════════════════════════════════════════════════════════
+
+var ST_CNT: [i64; 2] = [0; 2]
+
+fn st_check(label: i64, cond: i64) with IO, Mut {
+    if cond == 1 {
+        print("  PASS ["); print(label); print("]\n")
+        ST_CNT[0] = ST_CNT[0] + 1
+    } else {
+        print("  FAIL ["); print(label); print("]\n")
+        ST_CNT[1] = ST_CNT[1] + 1
+    }
+}
+
+fn st_cos(x: f64) -> f64 with Mut, Div {
+    let pi2: f64 = 6.283185307179586
+    var xr: f64 = x
+    while xr > 3.141592653589793 { xr = xr - pi2 }
+    while xr < 0.0 - 3.141592653589793 { xr = xr + pi2 }
+    var sum: f64 = 1.0
+    var term: f64 = 1.0
+    var k: i64 = 1
+    while k <= 14 {
+        let d1 = (2 * k - 1) as f64
+        let d2 = (2 * k) as f64
+        term = (0.0 - term) * xr * xr / (d1 * d2)
+        sum = sum + term
+        k = k + 1
+    }
+    sum
+}
+
+fn st_sin(x: f64) -> f64 with Mut, Div {
+    let pi2: f64 = 6.283185307179586
+    var xr: f64 = x
+    while xr > 3.141592653589793 { xr = xr - pi2 }
+    while xr < 0.0 - 3.141592653589793 { xr = xr + pi2 }
+    var sum: f64 = xr
+    var term: f64 = xr
+    var k: i64 = 1
+    while k <= 14 {
+        let d1 = (2 * k) as f64
+        let d2 = (2 * k + 1) as f64
+        term = (0.0 - term) * xr * xr / (d1 * d2)
+        sum = sum + term
+        k = k + 1
+    }
+    sum
+}
+
+fn orbit_cohom_pair(idx: i64, a_out: &![f64; 16]) with Mut {
+    ssm_sed_zero(a_out)
+    if idx == 1 || idx == 3 || idx == 9 { (*a_out)[1] = 1.0; (*a_out)[4] = 1.0 }
+    else if idx == 2 || idx == 5 || idx == 8 { (*a_out)[1] = 1.0; (*a_out)[3] = 1.0 }
+    else if idx == 4 || idx == 10 || idx == 11 || idx == 13 { (*a_out)[1] = 1.0; (*a_out)[2] = 1.0 }
+    else if idx == 6 { (*a_out)[3] = 1.0; (*a_out)[6] = 1.0 }
+    else if idx == 7 { (*a_out)[1] = 1.0; (*a_out)[6] = 1.0 }
+    else if idx == 12 { (*a_out)[1] = 1.0; (*a_out)[7] = 1.0 }
+}
+
+fn test_stiefel_zd_4d_kernel() with IO, Mut, Div {
+    var rot: i64 = 0
+    var max_ortho_err: f64 = 0.0
+    var max_ker_res: f64 = 0.0
+    var u: [f64; 7] = [0.0; 7]
+    var v: [f64; 7] = [0.0; 7]
+    var a_zd: [f64; 16] = [0.0; 16]
+    var h_ker: [f64; 16] = [0.0; 16]
+    while rot < 4 {
+        let ang = 0.35 + (rot as f64) * 0.71
+        let xa: [f64; 7] = [st_cos(ang), st_sin(ang), 0.3 * st_cos(2.0 * ang), -0.4 * st_sin(ang), 0.25, -0.15, 0.5]
+        let xb: [f64; 7] = [-0.2, 0.7 * st_cos(ang), st_sin(1.5 * ang), 0.4, -0.6 * st_cos(ang), 0.3, -0.1]
+        ssm_stiefel_project_zd(&xa, &xb, &!u, &!v, &!a_zd)
+        let ortho_err = ssm_stiefel_abs(ssm_v7_dot(&u, &v)) + ssm_stiefel_abs(ssm_v7_dot(&u, &u) - 1.0) + ssm_stiefel_abs(ssm_v7_dot(&v, &v) - 1.0)
+        if ortho_err > max_ortho_err { max_ortho_err = ortho_err }
+
+        // Probe 4 independent directions spanning the 4D orthogonal kernel
+        var probe: i64 = 0
+        while probe < 4 {
+            var w_raw: [f64; 7] = [0.1, -0.4, 0.7, 0.3, -0.8, 0.5, 0.2]
+            w_raw[probe] = w_raw[probe] + 1.7
+            w_raw[(probe + 3) % 7] = w_raw[(probe + 3) % 7] - 0.9
+            let res = ssm_stiefel_kernel_probe(&u, &v, &w_raw, &!h_ker)
+            if res > max_ker_res { max_ker_res = res }
+            if ssm_sed_norm_sq(&h_ker) < 0.5 { max_ker_res = 1.0 }
+            probe = probe + 1
+        }
+        rot = rot + 1
+    }
+    st_check(1, if max_ortho_err < 1e-12 && max_ker_res < 1e-24 { 1 } else { 0 })
+}
+
+fn test_pireus_all14_orbits() with IO, Mut, Div {
+    let h_init: [f64; 16] = [0.3, -0.5, 0.7, 0.2, -0.4, 0.6, -0.1, 0.8, 0.25, -0.35, 0.45, -0.15, 0.55, -0.25, 0.15, -0.65]
+    // idx=0 (0x0000): e1+e4 is NOT nilpotent (L^2 != 0)
+    var a0: [f64; 16] = [0.0; 16]
+    a0[1] = 1.0; a0[4] = 1.0
+    var h0: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 { h0[i] = h_init[i]; i = i + 1 }
+    let n1_std = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(0), &a0, &!h0)
+    let n2_std = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(0), &a0, &!h0)
+    var ok: i64 = if n1_std > 0.0 && n2_std > 0.0 { 1 } else { 0 }
+
+    // idx=1..13 (all 13 PIREUS N2 orbits): canonical cohomological witness has L_a(h)!=0, (L_a)^2(h)==0
+    var idx: i64 = 1
+    var a_w: [f64; 16] = [0.0; 16]
+    var h_w: [f64; 16] = [0.0; 16]
+    while idx <= 13 {
+        let ph = ssm_pireus_orbit_phase(idx)
+        orbit_cohom_pair(idx, &!a_w)
+        i = 0
+        while i < 16 { h_w[i] = h_init[i]; i = i + 1 }
+        let n1 = ssm_cohomological_ttl1_step(ph, &a_w, &!h_w)
+        let n2 = ssm_cohomological_ttl1_step(ph, &a_w, &!h_w)
+        if n1 <= 0.0 || ssm_stiefel_abs(n2) > 1e-24 {
+            ok = 0
+        }
+        idx = idx + 1
+    }
+    st_check(2, ok)
+}
+
+fn test_pireus_ttl1_0x2b75_and_0x6a60() with IO, Mut, Div {
+    let h_init: [f64; 16] = [0.3, -0.5, 0.7, 0.2, -0.4, 0.6, -0.1, 0.8, 0.25, -0.35, 0.45, -0.15, 0.55, -0.25, 0.15, -0.65]
+    var a1: [f64; 16] = [0.0; 16]; a1[1] = 1.0; a1[4] = 1.0
+    var h1: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 { h1[i] = h_init[i]; i = i + 1 }
+    let s1 = ssm_cohomological_ttl1_step(0x2b75, &a1, &!h1)
+    let s2 = ssm_cohomological_ttl1_step(0x2b75, &a1, &!h1)
+
+    var a2: [f64; 16] = [0.0; 16]; a2[1] = 1.0; a2[2] = 1.0
+    var h2: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 { h2[i] = h_init[i]; i = i + 1 }
+    let p1 = ssm_cohomological_ttl1_step(0x6a60, &a2, &!h2)
+    let p2 = ssm_cohomological_ttl1_step(0x6a60, &a2, &!h2)
+
+    st_check(3, if s1 > 0.0 && s2 == 0.0 && p1 > 0.0 && p2 == 0.0 { 1 } else { 0 })
+}
+
+fn test_ac_merge_switch() with IO, Mut, Div {
+    var u: [f64; 16] = [0.0; 16]; u[1] = 1.0; u[13] = 1.0
+    var e1: [f64; 16] = [0.0; 16]; e1[1] = 1.0
+    var e2: [f64; 16] = [0.0; 16]; e2[2] = 1.0
+    var out0: [f64; 16] = [0.0; 16]
+    var out1: [f64; 16] = [0.0; 16]
+    var assoc: [f64; 16] = [0.0; 16]
+
+    ssm_ac_merge(0x2b75, &u, &u, &e1, 0.0, &!out0)
+    ssm_ac_merge(0x2b75, &u, &u, &e1, 1.0, &!out1)
+    let e1_ok = ssm_sed_norm_sq(&out0) == 0.0 && ssm_sed_norm_sq(&out1) == 0.0
+
+    ssm_ac_merge(0x2b75, &u, &u, &e2, 0.0, &!out0)
+    ssm_ac_merge(0x2b75, &u, &u, &e2, 1.0, &!out1)
+    ssm_pireus_associator(0x2b75, &u, &u, &e2, &!assoc)
+    let n0 = ssm_sed_norm_sq(&out0)
+    let n1 = ssm_sed_norm_sq(&out1)
+    let na = ssm_sed_norm_sq(&assoc)
+    st_check(4, if e1_ok && n0 > 3.9 && n1 == 0.0 && na > 3.9 { 1 } else { 0 })
+}
+
+fn test_kretikos_cov16_collapse() with IO, Correlated, Mut, Div {
+    var azd: [f64; 16] = [0.0; 16]; azd[3] = 1.0; azd[10] = 1.0
+    let inv_s2 = 1.0 / ssm_stiefel_sqrt(2.0)
+    azd[3] = inv_s2; azd[10] = inv_s2
+    var l_mat: [f64; 256] = [0.0; 256]
+    ssm_left_mul_matrix(0, &azd, &!l_mat)
+
+    let rho: f64 = 0.85
+    var s0_corr: [f64; 256] = [0.0; 256]
+    var s0_diag: [f64; 256] = [0.0; 256]
+    var q_zero: [f64; 256] = [0.0; 256]
+    var i: i64 = 0
+    while i < 16 {
+        var j: i64 = 0
+        while j < 16 {
+            let idx = i * 16 + j
+            if i == j {
+                s0_corr[idx] = 1.0
+                s0_diag[idx] = 1.0
+            } else {
+                s0_corr[idx] = rho
+                s0_diag[idx] = 0.0
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    var s1_corr: [f64; 256] = [0.0; 256]
+    var s1_diag: [f64; 256] = [0.0; 256]
+    ssm_kretikos_cov16_congruence(&l_mat, &s0_corr, &q_zero, &!s1_corr)
+    ssm_kretikos_cov16_congruence(&l_mat, &s0_diag, &q_zero, &!s1_diag)
+
+    var w_ro: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 {
+        var acc: f64 = 0.0
+        var j: i64 = 0
+        while j < 16 {
+            acc = acc + l_mat[i * 16 + j]
+            j = j + 1
+        }
+        w_ro[i] = acc
+        i = i + 1
+    }
+    let var_corr = ssm_kretikos_quad16(&w_ro, &s1_corr)
+    let var_diag = ssm_kretikos_quad16(&w_ro, &s1_diag)
+    let pair_gap = ssm_kretikos_correlated_gap(0.40, 0.60, rho)
+
+    var k_vec: [f64; 16] = [0.0; 16]
+    k_vec[6] = inv_s2; k_vec[15] = 0.0 - inv_s2
+    let erased_var = ssm_kretikos_quad16(&k_vec, &s1_corr)
+
+    st_check(5, if (var_corr - var_diag) > 100.0 && pair_gap > 0.40 && ssm_stiefel_abs(erased_var) < 1e-24 { 1 } else { 0 })
+}
+
+fn main() -> i32 with IO, Correlated, Mut, Div {
+    ST_CNT[0] = 0
+    ST_CNT[1] = 0
+    print("─── stdlib/ssm/stiefel_ac_pireus tests ───\n")
+    test_stiefel_zd_4d_kernel()
+    test_pireus_all14_orbits()
+    test_pireus_ttl1_0x2b75_and_0x6a60()
+    test_ac_merge_switch()
+    test_kretikos_cov16_collapse()
+    print("─── "); print(ST_CNT[0]); print("/"); print(ST_CNT[0] + ST_CNT[1]); print(" PASS ───\n")
+    if ST_CNT[1] == 0 {
+        print("ALL PASS\n")
+        0
+    } else {
+        1
+    }
+}

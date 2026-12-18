@@ -6,6 +6,7 @@ Not a library root: it is run by `scripts/ci/lean_axiom_report.sh` in the CI
 so the job log carries the real `#print axioms` output. formal/AXIOM_INVENTORY.md
 points here instead of restating a result it cannot regenerate.
 -/
+import Lean.Elab.Print
 import OntologyELPlusClosureComplete
 import ElfLinker
 import TypeChecker
@@ -14,6 +15,10 @@ import EpistemicSafety
 import EpistemicStat
 import EpistemicJoint
 import SCCore
+import SCRev
+import N26FactorModel
+import N26Certificate
+import N26GroupModel
 
 -- EL+ saturation: complete and sound w.r.t. the derivation calculus `Der`.
 #print axioms Sounio.OntologyELPlus.subBPlusC_iff
@@ -53,6 +58,39 @@ import SCCore
 #print axioms Epi.resolve_identifiable
 #print axioms Epi.resolve_refuses_both
 
+-- Enumerate compiled declarations so helper, private, and witness theorems
+-- are all covered automatically. Other models retain their headline reports.
+open Lean Elab Command in
+run_cmd do
+  let env ← getEnv
+  let allowed := [`propext, `Classical.choice, `Quot.sound]
+  let modules := [`N26FactorModel, `N26Certificate, `N26GroupModel]
+  let root : System.FilePath := "."
+  let listed := modules.map fun name =>
+    (root / (name.toString.replace "." "/" ++ ".lean")).normalize
+  let paths ← root.walkDir (fun dir => pure (dir.fileName != some ".lake"))
+  for path in paths do
+    if path.extension == some "lean" && path.components.any (·.startsWith "N26") then
+      unless listed.contains path.normalize do
+        throwError "Unlisted N-26 audit module {path}"
+  let mut count : Nat := 0
+  for mod in modules do
+    let some idx := env.getModuleIdx? mod | throwError "Missing N-26 module {mod}"
+    let names := (env.constants.toList.filterMap fun (name, info) =>
+      if env.getModuleIdxFor? name == some idx && (info.isTheorem || info.isAxiom) then
+        some name
+      else none).mergeSort Name.lt
+    if names.isEmpty then
+      throwError "Missing N-26 theorems in {mod}"
+    for name in names do
+      elabCommand (← `(#print axioms $(mkIdent name)))
+      let axioms ← Lean.collectAxioms name
+      for ax in axioms do
+        unless allowed.contains ax do
+          logError m!"N-26 theorem {name} depends on unexpected axiom {ax}"
+      count := count + 1
+  logInfo m!"N-26 theorem count: {count}"
+
 -- Statistical layer: E_n policy, exact on squares (ADR-016 decision 3).
 #print axioms Epi.Stat.meet_sound
 #print axioms Epi.Stat.meet_refuses
@@ -76,3 +114,37 @@ import SCCore
 #print axioms SCCore.proj_carries_field_set
 #print axioms SCCore.consistentB_sound
 #print axioms SCCore.consistent_perm
+
+-- ADR-032 Amendment A1: declared Knightian identity, release of E230 by proved cancellation.
+#print axioms SCCore.normF_releasing_coeff
+#print axioms SCCore.normF_nonreleasing
+#print axioms SCCore.require_refused_iff
+#print axioms SCCore.author_never_releases
+#print axioms SCCore.no_invented_cancellation
+#print axioms SCCore.author_knight_refused
+#print axioms SCCore.author_sub_self_refused
+#print axioms SCCore.w1_quantity_self
+#print axioms SCCore.w2_quantity_shared
+#print axioms SCCore.w2_io_distinct
+#print axioms SCCore.w2_io_same
+#print axioms SCCore.w2_author_same
+#print axioms SCCore.w3_distinct_names
+#print axioms SCCore.zd_scale_zero
+
+-- ADR-037 Station R4: SC_rev reversible & counterfactual calculus.
+#print axioms Sounio.SCRev.affine_disjoint_sound
+#print axioms Sounio.SCRev.affineDisjoint_bool_sound
+#print axioms Sounio.SCRev.place_disjoint_sound
+#print axioms Sounio.SCRev.sc_rev_involution
+#print axioms Sounio.SCRev.sc_rev_bijection
+#print axioms Sounio.SCRev.sc_rev_bijection_rev
+#print axioms Sounio.SCRev.evalRev_preserves_disjoint_cond
+#print axioms Sounio.SCRev.qlift_rn_determinism
+#print axioms Sounio.SCRev.temporal_seal_monotone
+#print axioms Sounio.SCRev.rollback_refused_when_sealed
+#print axioms Sounio.SCRev.counterfactual_store_preservation
+#print axioms Sounio.SCRev.zd_clinical_noninterference
+#print axioms Sounio.SCRev.zd_sedenion_noninterference
+#print axioms Sounio.SCRev.obskey_forward_invert_releases
+#print axioms Sounio.SCRev.author_forward_invert_never_releases
+#print axioms Sounio.SCRev.lint_vs_refinement_discriminant

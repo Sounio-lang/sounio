@@ -60,7 +60,6 @@ fi
 
 SRC="${SOUNIO_SEED_SOURCE:-self-hosted/compiler/lean_single.sio}"
 SEED_DEFAULT="$ROOT_DIR/bin/souc-lean-single-x86_64"
-[[ -x "$SEED_DEFAULT" ]] || SEED_DEFAULT="$ROOT_DIR/bin/souc-linux-x86_64"
 SEED="${SOUNIO_SEED_ELF:-${SOUNIO_CANONICAL_SOUC:-$SEED_DEFAULT}}"
 RECEIPT_DEFAULT="$ROOT_DIR/bin/souc-lean-single-x86_64.SeedReceipt.json"
 RECEIPT="${SOUNIO_SEED_RECEIPT_PATH:-$RECEIPT_DEFAULT}"

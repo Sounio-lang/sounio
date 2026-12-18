@@ -9,26 +9,14 @@
 
 // Math helpers inlined
 
-use math::pure::{exp}
+use math::pure::{abs, cos, exp, ln, pi, sqrt}
 
 fn abs_f64(x: f64) -> f64 {
-    if x < 0.0 { 0.0 - x } else { x }
+    abs(x)
 }
 
-fn sqrt_f64(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
-    var r = x
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r = 0.5 * (r + x / r)
-    r
+fn sqrt_f64(x: f64) -> f64 with Mut, Div, Panic {
+    sqrt(x)
 }
 
 fn fmri_exp_inner(x: f64) -> f64 {
@@ -36,71 +24,171 @@ fn fmri_exp_inner(x: f64) -> f64 {
     exp(x)
 }
 
-fn fmri_log_inner(x: f64) -> f64 {
+fn fmri_log_inner(x: f64) -> f64 with Mut, Div, Panic {
     if x <= 0.0 { return 0.0 }
-    var v = x
-    var scale = 0.0
-    while v > 2.0 { v = v / 2.718281828; scale = scale + 1.0 }
-    while v < 0.5 { v = v * 2.718281828; scale = scale - 1.0 }
-    let y = (v - 1.0) / (v + 1.0)
-    let y2 = y * y
-    let result = 2.0 * y * (1.0 + y2 / 3.0 + y2 * y2 / 5.0 + y2 * y2 * y2 / 7.0 + y2 * y2 * y2 * y2 / 9.0)
-    result + scale
+    ln(x)
 }
 
-fn fisher_z(r: f64) -> f64 {
+pub fn fisher_z(r: f64) -> f64 with Mut, Div, Panic {
     var rc = r
     if rc > 0.999 { rc = 0.999 }
     if rc < 0.0 - 0.999 { rc = 0.0 - 0.999 }
     0.5 * fmri_log_inner((1.0 + rc) / (1.0 - rc))
 }
 
-fn fisher_z_inv(z: f64) -> f64 {
+pub fn fisher_z_inv(z: f64) -> f64 {
     let e2z = fmri_exp_inner(2.0 * z)
     (e2z - 1.0) / (e2z + 1.0)
 }
 
-fn fisher_z_se(n: i64) -> f64 {
+pub fn fisher_z_se(n: i64) -> f64 with Mut, Div, Panic {
     if n < 4 { return 1.0 }
     1.0 / sqrt_f64((n - 3) as f64)
 }
 
 // ============================================================================
-// CORRELATION
+// CORRELATION (Two-Pass Centered Sums — ADR-036 S1)
 // ============================================================================
 
-// Compute Pearson correlation between two vectors
-pub fn pearson_corr(x: [f64; 100], y: [f64; 100], n: i64) -> f64 {
+// Compute Pearson correlation between two vectors using two-pass centered sums
+// to avoid catastrophic cancellation when E[x] >> std(x).
+pub fn pearson_corr(x: [f64; 100], y: [f64; 100], n: i64) -> f64 with Mut, Div, Panic {
+    if n <= 1 || n > 100 {
+        return 0.0
+    }
+
     var sum_x = 0.0
     var sum_y = 0.0
-    var sum_xx = 0.0
-    var sum_yy = 0.0
-    var sum_xy = 0.0
-
     var i: i64 = 0
     while i < n {
         sum_x = sum_x + x[i as usize]
         sum_y = sum_y + y[i as usize]
-        sum_xx = sum_xx + x[i as usize] * x[i as usize]
-        sum_yy = sum_yy + y[i as usize] * y[i as usize]
-        sum_xy = sum_xy + x[i as usize] * y[i as usize]
         i = i + 1
     }
 
     let nf = n as f64
-    let cov_xy = sum_xy - sum_x * sum_y / nf
-    let var_x = sum_xx - sum_x * sum_x / nf
-    let var_y = sum_yy - sum_y * sum_y / nf
+    let mean_x = sum_x / nf
+    let mean_y = sum_y / nf
 
-    let denom = sqrt_f64(var_x * var_y)
-    if denom > 1e-10 {
-        return cov_xy / denom
-    } else {
+    var cov_xy = 0.0
+    var var_x = 0.0
+    var var_y = 0.0
+    i = 0
+    while i < n {
+        let dx = x[i as usize] - mean_x
+        let dy = y[i as usize] - mean_y
+        cov_xy = cov_xy + dx * dy
+        var_x = var_x + dx * dx
+        var_y = var_y + dy * dy
+        i = i + 1
+    }
+
+    if var_x <= 0.0 || var_y <= 0.0 {
         return 0.0
+    }
+    let denom = sqrt_f64(var_x) * sqrt_f64(var_y)
+    if denom <= 1.0e-30 {
+        return 0.0
+    }
+    var r = cov_xy / denom
+    if r > 1.0 { r = 1.0 }
+    if r < 0.0 - 1.0 { r = 0.0 - 1.0 }
+    r
+}
+
+// ============================================================================
+// SPM12 DCT-II HIGH-PASS FILTER (ADR-036 S1)
+// ============================================================================
+
+// Number of low-frequency DCT-II basis vectors removed by SPM12 high-pass filter:
+// K = floor(2 * N * TR / T_0) + 1 (including DC k = 0).
+pub fn dct_highpass_k(n: i64, tr: f64, cutoff_sec: f64) -> i64 {
+    if n <= 0 || tr <= 0.0 || cutoff_sec <= 0.0 {
+        return 0
+    }
+    let ratio = (2.0 * (n as f64) * tr) / cutoff_sec
+    var k = (ratio as i64) + 1
+    if k > n { k = n }
+    k
+}
+
+// Subtract orthonormal DCT-II low-frequency subspace k = 0..K-1 from signal[0..n).
+// Matches SPM12 spm_dctmtx(N, K) / spm_filter projection:
+//   c_0(t) = sqrt(1 / N)
+//   c_k(t) = sqrt(2 / N) * cos(pi * k * (2*t + 1) / (2*N)), k = 1..K-1
+//   y_hp   = y - sum_{k=0}^{K-1} <y, c_k> c_k
+pub fn dct_highpass_filter_into(
+    ts: &[f64; 500],
+    n: i64,
+    tr: f64,
+    cutoff_sec: f64,
+    out: &![f64; 500]
+) with Mut, Div, Panic {
+    if n < 1 || n > 500 {
+        panic("dct_highpass_filter_into: n must be in [1, 500]")
+    }
+    var t: i64 = 0
+    while t < n {
+        out[t as usize] = ts[t as usize]
+        t = t + 1
+    }
+
+    let k_max = dct_highpass_k(n, tr, cutoff_sec)
+    if k_max <= 0 {
+        return
+    }
+
+    let nf = n as f64
+    let pi_val = pi()
+    let c0_scale = sqrt_f64(1.0 / nf)
+    let ck_scale = sqrt_f64(2.0 / nf)
+
+    // k = 0 (DC orthonormal component)
+    var dot0 = 0.0
+    t = 0
+    while t < n {
+        dot0 = dot0 + out[t as usize] * c0_scale
+        t = t + 1
+    }
+    t = 0
+    while t < n {
+        out[t as usize] = out[t as usize] - dot0 * c0_scale
+        t = t + 1
+    }
+
+    // k = 1 .. K-1
+    var k: i64 = 1
+    while k < k_max {
+        let kf = k as f64
+        var dot = 0.0
+        t = 0
+        while t < n {
+            let arg = pi_val * kf * (2.0 * (t as f64) + 1.0) / (2.0 * nf)
+            let bk = ck_scale * cos(arg)
+            dot = dot + out[t as usize] * bk
+            t = t + 1
+        }
+        t = 0
+        while t < n {
+            let arg = pi_val * kf * (2.0 * (t as f64) + 1.0) / (2.0 * nf)
+            let bk = ck_scale * cos(arg)
+            out[t as usize] = out[t as usize] - dot * bk
+            t = t + 1
+        }
+        k = k + 1
     }
 }
 
-// fisher_z, fisher_z_inv, fisher_z_se defined in preprocess.sio
+pub fn dct_highpass_filter(
+    ts: [f64; 500],
+    n: i64,
+    tr: f64,
+    cutoff_sec: f64
+) -> [f64; 500] with Mut, Div, Panic {
+    var out: [f64; 500] = [0.0; 500]
+    dct_highpass_filter_into(&ts, n, tr, cutoff_sec, &!out)
+    out
+}
 
 // ============================================================================
 // CONNECTIVITY RESULT
@@ -108,9 +196,9 @@ pub fn pearson_corr(x: [f64; 100], y: [f64; 100], n: i64) -> f64 {
 
 // Connectivity with uncertainty
 pub struct FCResult {
-    r: f64,             // Pearson correlation
-    z: f64,             // Fisher-z
-    se: f64,            // Standard error of z
+    pub r: f64,             // Pearson correlation
+    pub z: f64,             // Fisher-z
+    pub se: f64,            // Standard error of z
     pub ci_lower: f64,      // 95% CI lower (r)
     pub ci_upper: f64,      // 95% CI upper (r)
 }
@@ -126,7 +214,7 @@ fn fc_result_new() -> FCResult {
 }
 
 // Compute FC with confidence interval
-pub fn compute_fc(x: [f64; 100], y: [f64; 100], n: i64) -> FCResult {
+pub fn compute_fc(x: [f64; 100], y: [f64; 100], n: i64) -> FCResult with Mut, Div, Panic {
     var result = fc_result_new()
 
     result.r = pearson_corr(x, y, n)

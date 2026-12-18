@@ -1,0 +1,1 @@
+`perform GPU.launch` on the default Linux x86-64 native path now embeds compiled PTX and CUDA Driver API (`libcuda.so.1`) host launch glue (`dlopen`/`dlsym`, device allocation, HtoD/DtoH slice transfers, and `cuLaunchKernel`) for every `device`-eligible kernel classified by `gpu_param_plan`, with safe cleanup and CPU fallback when `SOUNIO_GPU_FORCE_CPU=1` or CUDA is unavailable.

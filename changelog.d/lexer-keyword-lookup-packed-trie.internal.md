@@ -1,0 +1,1 @@
+Replace the linear byte-by-byte cascade in `self-hosted/lexer/tables.sio` `keyword_lookup` with an early length/ASCII guard, packed 2/3/4-byte integer comparisons (`k2`, `k3`, `k4`), and first-two-byte (`c0`/`c1`) prefix dispatch for lengths 7–13, preserving identical token classification.

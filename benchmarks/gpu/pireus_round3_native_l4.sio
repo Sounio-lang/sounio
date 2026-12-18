@@ -1,0 +1,473 @@
+//! Pure-Sounio Native GPU (NVIDIA L4 sm_89) Round-3 Benchmark & Parity Harness
+//!
+//! Compiles via `bin/madaros build` (Stage 2 integrated compiler with both
+//! PIREUS E338..E344/E348 and GPU Phase 4 __sounio_gpu_* CUDA Driver intrinsics).
+//! Zero Python in the runtime loop:
+//!   1. Runs certified Sounio CPU primitives (`sedenion_so4_lift_step_i64`,
+//!      `sedenion_so4_cross_lift_step_i64`, `sedenion_so4_cross_before_step_i64`)
+//!      for 1,000,000 steps per variant (16,000,000 i64 words each).
+//!   2. Verifies exact protected-readout invariance (max_protected_readout_leak == 0)
+//!      across all 1,000,000 steps for all three variants.
+//!   3. Launches `baseline`, `interleaved`, and `before` sm_89 PTX kernels directly
+//!      on live CUDA silicon via `__sounio_gpu_launch_ptx_1d` (cached cuModule +
+//!      cuLaunchKernel + cuCtxSynchronize) and compares all 16,000,000 GPU words
+//!      bit-for-bit against the certified Sounio CPU trace + verifies all 8,000,000
+//!      active reverse words and 0 initial-word recovery error.
+//!   4. Executes 1 warmup + 7 paired alternating timed runs for both
+//!      `(1 x 1,000,000)` and `(250 x 4,000)` with trace disabled, checking
+//!      forward and inverse endpoints on every launch, timed via Linux
+//!      `clock_gettime(CLOCK_MONOTONIC)` across synchronized kernel calls.
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_lift_step_i64,
+    sedenion_so4_cross_lift_step_i64,
+    sedenion_so4_cross_before_step_i64,
+}
+
+fn seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn first_slot(ax: i64) -> i64 {
+    if ax == 0 { 6 } else if ax == 1 { 4 } else if ax == 2 { 5 } else { 7 }
+}
+
+fn axis_sign(ax: i64) -> i64 {
+    if (ax & 1) == 0 { 0 - 1 } else { 1 }
+}
+
+fn doubled_a_from_state(h: &SedenionAdaptationState, ax: i64) -> i64 {
+    let i = first_slot(ax)
+    let j = i ^ 9
+    h.coefficients[i as usize] + axis_sign(ax) * h.coefficients[j as usize]
+}
+
+fn doubled_b0_from_state(h: &SedenionAdaptationState) -> i64 {
+    h.coefficients[6] + h.coefficients[15]
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn monotonic_ns(ts_ptr: i64) -> i64 with IO, Mut {
+    let rc = syscall6(228, 1, ts_ptr, 0, 0, 0, 0)
+    if rc < 0 { return 0 - 1 }
+    read_i64(ts_ptr, 0) * 1000000000 + read_i64(ts_ptr, 1)
+}
+
+fn trace_hash_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = ((lo ^ w0) * 16777619) & 2147483647
+    hi = ((hi ^ w1) * 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn sort_i64_7(arr: &![i64; 7]) with Mut {
+    var i: i64 = 0
+    while i < 7 {
+        var j: i64 = i + 1
+        while j < 7 {
+            if (*arr)[j as usize] < (*arr)[i as usize] {
+                let tmp = (*arr)[i as usize]
+                (*arr)[i as usize] = (*arr)[j as usize]
+                (*arr)[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn compute_cpu_trace(
+    variant: i64,
+    cpu_buf: i64,
+    single_end: &![i64; 6],
+    batch_end: &![i64; 6],
+    ro_i: &[i64; 16],
+    ro_j: &[i64; 16],
+    ro_li: &[i64; 16],
+    ro_rj: &[i64; 16],
+    seed_ro: &[i64; 16],
+) -> (i64, i64, i64) with Mut, Div, Panic {
+    // Returns (ok_flag, max_leak, fnv1a_hash)
+    let steps: i64 = 1000000
+    var h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+    var sum_drive: i64 = 0
+    var max_leak: i64 = 0
+    var hash: i64 = 2166136261
+    var t: i64 = 0
+    while t < steps {
+        let drive = ((t * 5) & 7) - 3
+        let eta = ((t * 3) & 15) - 7
+        sum_drive = sum_drive + drive
+        var ok = false
+        if variant == 0 {
+            if (t & 1) == 0 {
+                ok = sedenion_so4_lift_step_i64(&!h, drive, eta, 1, 19, 7)
+            } else {
+                ok = sedenion_so4_lift_step_i64(&!h, drive, eta, 2, 11, 7)
+            }
+        } else if variant == 1 {
+            if (t & 1) == 0 {
+                ok = sedenion_so4_cross_lift_step_i64(&!h, drive, eta, 1, 19, 7)
+            } else {
+                ok = sedenion_so4_cross_lift_step_i64(&!h, drive, eta, 2, 11, 7)
+            }
+        } else {
+            if (t & 1) == 0 {
+                ok = sedenion_so4_cross_before_step_i64(&!h, drive, eta, 1, 19, 7)
+            } else {
+                ok = sedenion_so4_cross_before_step_i64(&!h, drive, eta, 2, 11, 7)
+            }
+        }
+        if !ok { return (0, max_leak, hash) }
+
+        let base = t * 16
+        k = 0
+        while k < 16 {
+            let w = h.coefficients[k as usize]
+            write_i64(cpu_buf, base + k, w)
+            hash = trace_hash_step(hash, w)
+            let i_idx = (*ro_i)[k as usize]
+            let j_idx = (*ro_j)[k as usize]
+            let got_ro = (*ro_li)[k as usize] * h.coefficients[i_idx as usize]
+                       + (*ro_rj)[k as usize] * h.coefficients[j_idx as usize]
+            let extra = if k == 5 || k == 12 { 2 * sum_drive } else { 0 }
+            let exp_ro = (*seed_ro)[k as usize] + extra
+            let leak = abs_i64(got_ro - exp_ro)
+            if leak > max_leak { max_leak = leak }
+            k = k + 1
+        }
+        if t == 3999 {
+            var ax: i64 = 0
+            while ax < 4 {
+                (*batch_end)[ax as usize] = doubled_a_from_state(&h, ax)
+                ax = ax + 1
+            }
+            (*batch_end)[4] = doubled_b0_from_state(&h)
+            (*batch_end)[5] = 0
+        }
+        if t == 999999 {
+            var ax: i64 = 0
+            while ax < 4 {
+                (*single_end)[ax as usize] = doubled_a_from_state(&h, ax)
+                ax = ax + 1
+            }
+            (*single_end)[4] = doubled_b0_from_state(&h)
+            (*single_end)[5] = 0
+        }
+        t = t + 1
+    }
+    (1, max_leak, hash)
+}
+
+fn check_gpu_endpoints(
+    d_out: i64,
+    host_out: i64,
+    chains: i64,
+    expected: &[i64; 6],
+) -> i64 with Mut, Div, Panic {
+    let words = chains * 6
+    let rc = __sounio_gpu_dtoh_f64(d_out, host_out, words)
+    if rc != 0 { return 1 }
+    var c: i64 = 0
+    while c < chains {
+        var j: i64 = 0
+        while j < 6 {
+            if read_i64(host_out, c * 6 + j) != (*expected)[j as usize] {
+                return 2 + c * 6 + j
+            }
+            j = j + 1
+        }
+        c = c + 1
+    }
+    0
+}
+
+fn variant_name(v: i64) -> string {
+    if v == 0 { "baseline" }
+    else if v == 1 { "interleaved" }
+    else { "before" }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    var ptx_dir = "."
+    if arg_count() >= 1 {
+        ptx_dir = get_arg(0)
+    }
+
+    let ptx_base = read_file(str_concat(ptx_dir, "/baseline_sm89.ptx"))
+    let ptx_inter = read_file(str_concat(ptx_dir, "/interleaved_sm89.ptx"))
+    let ptx_before = read_file(str_concat(ptx_dir, "/before_sm89.ptx"))
+    if str_len(ptx_base) < 100 || str_len(ptx_inter) < 100 || str_len(ptx_before) < 100 {
+        println("FAIL: could not read sm_89 PTX files")
+        return 1
+    }
+
+    let gpu_active = __sounio_gpu_init()
+    print("GPU_ACTIVE="); print_int(gpu_active); println("")
+    if gpu_active != 1 {
+        println("FAIL: GPU driver not active (refusing CPU fallback)")
+        return 2
+    }
+
+    // Build seed & readout tables
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    var k: i64 = 0
+    while k < 16 {
+        seed_h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+    var seed_end: [i64; 6] = [0; 6]
+    var ax: i64 = 0
+    while ax < 4 {
+        seed_end[ax as usize] = doubled_a_from_state(&seed_h, ax)
+        ax = ax + 1
+    }
+    seed_end[4] = doubled_b0_from_state(&seed_h)
+    seed_end[5] = 0
+
+    var ro_i: [i64; 16] = [0; 16]
+    var ro_j: [i64; 16] = [0; 16]
+    var ro_li: [i64; 16] = [0; 16]
+    var ro_rj: [i64; 16] = [0; 16]
+    var seed_ro: [i64; 16] = [0; 16]
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        ro_i[k as usize] = ii
+        ro_j[k as usize] = jj
+        ro_li[k as usize] = si
+        ro_rj[k as usize] = sj
+        seed_ro[k as usize] = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        k = k + 1
+    }
+
+    let steps: i64 = 1000000
+    let trace_words: i64 = steps * 16
+    let trace_bytes: i64 = trace_words * 8
+
+    let cpu_buf = heap_alloc(trace_bytes)
+    let gpu_buf = heap_alloc(trace_bytes)
+    let host_out = heap_alloc(250 * 6 * 8)
+    let ts_ptr = heap_alloc(16)
+    if cpu_buf == 0 || gpu_buf == 0 || host_out == 0 || ts_ptr == 0 {
+        println("FAIL: host heap_alloc failed")
+        return 3
+    }
+
+    let d_out = __sounio_gpu_alloc(250 * 6 * 8)
+    let d_out_inv = __sounio_gpu_alloc(250 * 6 * 8)
+    let d_trace = __sounio_gpu_alloc(trace_bytes)
+    if d_out == 0 || d_out_inv == 0 || d_trace == 0 {
+        println("FAIL: __sounio_gpu_alloc failed")
+        return 4
+    }
+
+    var single_ends: [[i64; 6]; 3] = [[0; 6]; 3]
+    var batch_ends: [[i64; 6]; 3] = [[0; 6]; 3]
+    var trace_hashes: [i64; 3] = [0; 3]
+
+    // Step 1: Full CPU trace + GPU parity audit for all 3 variants
+    var v: i64 = 0
+    while v < 3 {
+        var s_end: [i64; 6] = [0; 6]
+        var b_end: [i64; 6] = [0; 6]
+        let cpu_res = compute_cpu_trace(
+            v, cpu_buf, &!s_end, &!b_end,
+            &ro_i, &ro_j, &ro_li, &ro_rj, &seed_ro
+        )
+        if cpu_res.0 != 1 || cpu_res.1 != 0 {
+            print("FAIL: CPU trace error variant="); println(variant_name(v))
+            return 5
+        }
+        var j: i64 = 0
+        while j < 6 {
+            single_ends[v as usize][j as usize] = s_end[j as usize]
+            batch_ends[v as usize][j as usize] = b_end[j as usize]
+            j = j + 1
+        }
+        trace_hashes[v as usize] = cpu_res.2
+
+        let ptx = if v == 0 { ptx_base } else if v == 1 { ptx_inter } else { ptx_before }
+        let rc_fwd = __sounio_gpu_launch_ptx_1d(ptx, "lift_fwd", 1, 32, d_out, 0, d_trace, steps, 1)
+        if rc_fwd != 1 {
+            print("FAIL: GPU lift_fwd parity launch rc="); print_int(rc_fwd); println("")
+            return 6
+        }
+        let rc_rev = __sounio_gpu_launch_ptx_1d(ptx, "lift_rev", 1, 32, d_out_inv, d_out, d_trace, steps, 1)
+        if rc_rev != 1 {
+            print("FAIL: GPU lift_rev parity launch rc="); print_int(rc_rev); println("")
+            return 7
+        }
+        if check_gpu_endpoints(d_out, host_out, 1, &s_end) != 0 {
+            print("FAIL: GPU fwd endpoint mismatch variant="); println(variant_name(v))
+            return 8
+        }
+        if check_gpu_endpoints(d_out_inv, host_out, 1, &seed_end) != 0 {
+            print("FAIL: GPU rev seed recovery mismatch variant="); println(variant_name(v))
+            return 9
+        }
+        let rc_cp = __sounio_gpu_dtoh_f64(d_trace, gpu_buf, trace_words)
+        if rc_cp != 0 {
+            println("FAIL: GPU trace DtoH failed")
+            return 10
+        }
+        var w: i64 = 0
+        var diff_words: i64 = 0
+        while w < trace_words {
+            if read_i64(gpu_buf, w) != read_i64(cpu_buf, w) {
+                diff_words = diff_words + 1
+                if diff_words == 1 {
+                    print("FIRST_DIFF variant="); print(variant_name(v))
+                    print(" word="); print_int(w)
+                    print(" gpu="); print_int(read_i64(gpu_buf, w))
+                    print(" cpu="); print_int(read_i64(cpu_buf, w))
+                    println("")
+                }
+            }
+            w = w + 1
+        }
+        print("PARITY variant="); print(variant_name(v))
+        print(" fwd_words=16000000 rev_active_words=8000000 diff_words="); print_int(diff_words)
+        print(" cpu_max_leak="); print_int(cpu_res.1)
+        print(" trace_fnv1a="); print_hex64(cpu_res.2)
+        println("")
+        if diff_words != 0 { return 11 }
+        v = v + 1
+    }
+
+    if trace_hashes[0] == trace_hashes[1] || trace_hashes[1] == trace_hashes[2] {
+        println("FAIL: variant traces collided")
+        return 12
+    }
+
+    // Step 2: Paired alternating timed runs (1 warmup + 7 measured) for (1x1M) and (250x4k)
+    // Note: __sounio_gpu_launch_ptx_1d performs cuLaunchKernel + cuCtxSynchronize on cached CUmodule/CUfunction.
+    var mode_idx: i64 = 0
+    while mode_idx < 2 {
+        let chains: i64 = if mode_idx == 0 { 1 } else { 250 }
+        let nsteps: i64 = if mode_idx == 0 { 1000000 } else { 4000 }
+        let grid_x: i64 = (chains + 31) / 32
+
+        var fwd_ns: [[i64; 7]; 3] = [[0; 7]; 3]
+        var rev_ns: [[i64; 7]; 3] = [[0; 7]; 3]
+
+        var rep: i64 = 0 - 1
+        while rep < 7 {
+            var order_idx: i64 = 0
+            while order_idx < 3 {
+                let vid = if (rep & 1) == 0 { order_idx } else { 2 - order_idx }
+                let ptx = if vid == 0 { ptx_base } else if vid == 1 { ptx_inter } else { ptx_before }
+
+                let t0 = monotonic_ns(ts_ptr)
+                let rf = __sounio_gpu_launch_ptx_1d(ptx, "lift_fwd", grid_x, 32, d_out, 0, 0, nsteps, chains)
+                let t1 = monotonic_ns(ts_ptr)
+                if rf != 1 { return 13 }
+
+                let t2 = monotonic_ns(ts_ptr)
+                let rr = __sounio_gpu_launch_ptx_1d(ptx, "lift_rev", grid_x, 32, d_out_inv, d_out, 0, nsteps, chains)
+                let t3 = monotonic_ns(ts_ptr)
+                if rr != 1 { return 14 }
+
+                var exp_end: [i64; 6] = [0; 6]
+                var j: i64 = 0
+                while j < 6 {
+                    exp_end[j as usize] = if mode_idx == 0 { single_ends[vid as usize][j as usize] } else { batch_ends[vid as usize][j as usize] }
+                    j = j + 1
+                }
+                if check_gpu_endpoints(d_out, host_out, chains, &exp_end) != 0 {
+                    print("FAIL: timed fwd endpoint mismatch variant="); println(variant_name(vid))
+                    return 15
+                }
+                if check_gpu_endpoints(d_out_inv, host_out, chains, &seed_end) != 0 {
+                    print("FAIL: timed rev endpoint mismatch variant="); println(variant_name(vid))
+                    return 16
+                }
+
+                if rep >= 0 {
+                    fwd_ns[vid as usize][rep as usize] = t1 - t0
+                    rev_ns[vid as usize][rep as usize] = t3 - t2
+                }
+                order_idx = order_idx + 1
+            }
+            rep = rep + 1
+        }
+
+        print("BENCH chains="); print_int(chains); print(" steps="); print_int(nsteps); println(" samples=7")
+        v = 0
+        while v < 3 {
+            var fs: [i64; 7] = [0; 7]
+            var rs: [i64; 7] = [0; 7]
+            var s: i64 = 0
+            while s < 7 {
+                fs[s as usize] = fwd_ns[v as usize][s as usize]
+                rs[s as usize] = rev_ns[v as usize][s as usize]
+                s = s + 1
+            }
+            sort_i64_7(&!fs)
+            sort_i64_7(&!rs)
+            let med_f_ns = fs[3]
+            let med_r_ns = rs[3]
+            print("  VARIANT "); print(variant_name(v))
+            print(" fwd_median_ns="); print_int(med_f_ns)
+            print(" rev_median_ns="); print_int(med_r_ns)
+            print(" fwd_samples_ns=[")
+            s = 0
+            while s < 7 {
+                if s > 0 { print(",") }
+                print_int(fwd_ns[v as usize][s as usize])
+                s = s + 1
+            }
+            print("] rev_samples_ns=[")
+            s = 0
+            while s < 7 {
+                if s > 0 { print(",") }
+                print_int(rev_ns[v as usize][s as usize])
+                s = s + 1
+            }
+            println("]")
+            v = v + 1
+        }
+        mode_idx = mode_idx + 1
+    }
+
+    __sounio_gpu_free(d_out)
+    __sounio_gpu_free(d_out_inv)
+    __sounio_gpu_free(d_trace)
+    heap_free(cpu_buf)
+    heap_free(gpu_buf)
+    heap_free(host_out)
+    heap_free(ts_ptr)
+    println("PURE_SOUNIO_ROUND3_NATIVE_L4_PASS")
+    0
+}

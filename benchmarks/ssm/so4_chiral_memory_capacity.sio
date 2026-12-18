@@ -1,0 +1,385 @@
+//! Pure-Sounio 4-Lag Multi-Frequency SSM Memory Benchmark across 2x2 Factorial (A, B, C, D)
+//!
+//! Evaluates 4D dark-fiber memory capacity across N_EP = 160 episodes of L = 25 steps
+//! (4,000 total steps, chronological 80/20 split: 128 train = 3,200 steps, 32 test = 800 steps)
+//! while an independent base-channel signal runs concurrently with 0 readout interference.
+//! Target: y = 3*u[lag 3] - 2*u[lag 7] + 5*u[lag 13] - 4*u[lag 21].
+
+use algebra::cayley_dickson::{cd_sigma}
+use algebra::sedenion_adaptation::{
+    SedenionAdaptationState,
+    sedenion_so4_cross_lift_step_i64,
+    sedenion_so4_cross_before_step_i64,
+    sedenion_so4_ergodic_cross_lift_step_i64,
+    sedenion_so4_ergodic_cross_before_step_i64,
+}
+
+fn seed_coeff(i: i64) -> i64 {
+    if i == 4 || i == 5 { i - 7 } else { i - 8 }
+}
+
+fn first_slot(ax: i64) -> i64 {
+    if ax == 0 { 6 } else if ax == 1 { 4 } else if ax == 2 { 5 } else { 7 }
+}
+
+fn axis_sign(ax: i64) -> i64 {
+    if (ax & 1) == 0 { 0 - 1 } else { 1 }
+}
+
+fn doubled_a(h: &SedenionAdaptationState, ax: i64) -> i64 {
+    let i = first_slot(ax)
+    let j = i ^ 9
+    h.coefficients[i as usize] + axis_sign(ax) * h.coefficients[j as usize]
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn splitmix_next(state: &!i64) -> i64 with Mut {
+    // Use 62-bit linear congruential / Weyl step in safe positive range (no signed i64 overflow)
+    let m: i64 = 2147483647
+    var z = ((*state) * 48271 + 12345) % m
+    if z < 0 { z = z + m }
+    *state = z
+    z
+}
+
+fn solve_linear_5(a_in: &![f64; 25], b_in: &![f64; 5], w_out: &![f64; 5]) -> bool with Mut, Div, Panic {
+    var a: [f64; 25] = [0.0; 25]
+    var b: [f64; 5] = [0.0; 5]
+    var i: i64 = 0
+    while i < 25 { a[i as usize] = (*a_in)[i as usize]; i = i + 1 }
+    i = 0
+    while i < 5 { b[i as usize] = (*b_in)[i as usize]; i = i + 1 }
+
+    var col: i64 = 0
+    while col < 5 {
+        var piv = col
+        var best = abs_f64(a[(col * 5 + col) as usize])
+        var r = col + 1
+        while r < 5 {
+            let cand = abs_f64(a[(r * 5 + col) as usize])
+            if cand > best { best = cand; piv = r }
+            r = r + 1
+        }
+        if best < 1.0e-18 { return false }
+        if piv != col {
+            var c2: i64 = col
+            while c2 < 5 {
+                let tmp = a[(col * 5 + c2) as usize]
+                a[(col * 5 + c2) as usize] = a[(piv * 5 + c2) as usize]
+                a[(piv * 5 + c2) as usize] = tmp
+                c2 = c2 + 1
+            }
+            let bt = b[col as usize]
+            b[col as usize] = b[piv as usize]
+            b[piv as usize] = bt
+        }
+        let diag = a[(col * 5 + col) as usize]
+        r = col + 1
+        while r < 5 {
+            let factor = a[(r * 5 + col) as usize] / diag
+            var c2 = col
+            while c2 < 5 {
+                a[(r * 5 + c2) as usize] = a[(r * 5 + c2) as usize] - factor * a[(col * 5 + c2) as usize]
+                c2 = c2 + 1
+            }
+            b[r as usize] = b[r as usize] - factor * b[col as usize]
+            r = r + 1
+        }
+        col = col + 1
+    }
+
+    var row: i64 = 4
+    while row >= 0 {
+        var sum = b[row as usize]
+        var c2 = row + 1
+        while c2 < 5 {
+            sum = sum - a[(row * 5 + c2) as usize] * (*w_out)[c2 as usize]
+            c2 = c2 + 1
+        }
+        (*w_out)[row as usize] = sum / a[(row * 5 + row) as usize]
+        row = row - 1
+    }
+    true
+}
+
+fn jacobi_svals_4(cov_in: &![f64; 16], svals_out: &![f64; 4]) with Mut, Div, Panic {
+    var m: [f64; 16] = [0.0; 16]
+    var i: i64 = 0
+    while i < 16 { m[i as usize] = (*cov_in)[i as usize]; i = i + 1 }
+
+    var sweep: i64 = 0
+    while sweep < 40 {
+        var p: i64 = 0
+        while p < 4 {
+            var q = p + 1
+            while q < 4 {
+                let mpq = m[(p * 4 + q) as usize]
+                if abs_f64(mpq) > 1.0e-12 {
+                    let mpp = m[(p * 4 + p) as usize]
+                    let mqq = m[(q * 4 + q) as usize]
+                    let tau = (mqq - mpp) / (2.0 * mpq)
+                    let t_abs = if tau >= 0.0 {
+                        1.0 / (tau + sqrt(1.0 + tau * tau))
+                    } else {
+                        (0.0 - 1.0) / ((0.0 - tau) + sqrt(1.0 + tau * tau))
+                    }
+                    let c = 1.0 / sqrt(1.0 + t_abs * t_abs)
+                    let s = t_abs * c
+                    m[(p * 4 + p) as usize] = mpp - t_abs * mpq
+                    m[(q * 4 + q) as usize] = mqq + t_abs * mpq
+                    m[(p * 4 + q) as usize] = 0.0
+                    m[(q * 4 + p) as usize] = 0.0
+                    var k: i64 = 0
+                    while k < 4 {
+                        if k != p && k != q {
+                            let mkp = m[(k * 4 + p) as usize]
+                            let mkq = m[(k * 4 + q) as usize]
+                            let nkp = c * mkp - s * mkq
+                            let nkq = s * mkp + c * mkq
+                            m[(k * 4 + p) as usize] = nkp
+                            m[(p * 4 + k) as usize] = nkp
+                            m[(k * 4 + q) as usize] = nkq
+                            m[(q * 4 + k) as usize] = nkq
+                        }
+                        k = k + 1
+                    }
+                }
+                q = q + 1
+            }
+            p = p + 1
+        }
+        sweep = sweep + 1
+    }
+
+    var eig: [f64; 4] = [m[0], m[5], m[10], m[15]]
+    i = 0
+    while i < 4 {
+        var j = i + 1
+        while j < 4 {
+            if eig[j as usize] > eig[i as usize] {
+                let tmp = eig[i as usize]
+                eig[i as usize] = eig[j as usize]
+                eig[j as usize] = tmp
+            }
+            j = j + 1
+        }
+        (*svals_out)[i as usize] = if eig[i as usize] > 0.0 { sqrt(eig[i as usize]) } else { 0.0 }
+        i = i + 1
+    }
+}
+
+fn variant_name(v: i64) -> string {
+    if v == 0 { "A_interleaved_achiral_19" }
+    else if v == 1 { "B_before_achiral_19" }
+    else if v == 2 { "C_interleaved_chiral_26" }
+    else { "D_before_chiral_26" }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let n_ep: i64 = 160
+    let n_train: i64 = 128
+    let ep_len: i64 = 25
+
+    var u_ep: [i64; 640] = [0; 640] // 160 * 4 lag inputs (lags 3, 7, 13, 21)
+    var y_ep: [f64; 160] = [0.0; 160]
+    var rng: i64 = 987654321
+    var ep: i64 = 0
+    while ep < n_ep {
+        var li: i64 = 0
+        while li < 4 {
+            let rv = splitmix_next(&!rng)
+            u_ep[(ep * 4 + li) as usize] = (rv % 1001) - 500
+            li = li + 1
+        }
+        let u3 = u_ep[(ep * 4 + 0) as usize] as f64
+        let u7 = u_ep[(ep * 4 + 1) as usize] as f64
+        let u13 = u_ep[(ep * 4 + 2) as usize] as f64
+        let u21 = u_ep[(ep * 4 + 3) as usize] as f64
+        y_ep[ep as usize] = 3.0 * u3 - 2.0 * u7 + 5.0 * u13 - 4.0 * u21
+        ep = ep + 1
+    }
+
+    var ro_i: [i64; 16] = [0; 16]
+    var ro_j: [i64; 16] = [0; 16]
+    var ro_li: [i64; 16] = [0; 16]
+    var ro_rj: [i64; 16] = [0; 16]
+    var seed_ro: [i64; 16] = [0; 16]
+    var k: i64 = 0
+    var seed_h = SedenionAdaptationState { coefficients: [0; 16] }
+    while k < 16 {
+        seed_h.coefficients[k as usize] = seed_coeff(k)
+        k = k + 1
+    }
+    k = 0
+    while k < 16 {
+        let ii = 3 ^ k
+        let jj = 10 ^ k
+        let si = cd_sigma(3, ii as i32, 4) as i64
+        let sj = cd_sigma(10, jj as i32, 4) as i64
+        ro_i[k as usize] = ii
+        ro_j[k as usize] = jj
+        ro_li[k as usize] = si
+        ro_rj[k as usize] = sj
+        seed_ro[k as usize] = si * seed_h.coefficients[ii as usize] + sj * seed_h.coefficients[jj as usize]
+        k = k + 1
+    }
+
+    var v: i64 = 0
+    while v < 4 {
+        var states: [f64; 640] = [0.0; 640] // 160 * 4
+        var max_leak: i64 = 0
+        ep = 0
+        while ep < n_ep {
+            var h = SedenionAdaptationState { coefficients: [0; 16] }
+            k = 0
+            while k < 16 { h.coefficients[k as usize] = seed_coeff(k); k = k + 1 }
+            var sum_drive: i64 = 0
+            var t: i64 = 0
+            while t < ep_len {
+                let drive = ((t * 5) & 7) - 3
+                var eta: i64 = 0
+                if t == ep_len - 1 - 3 { eta = u_ep[(ep * 4 + 0) as usize] }
+                else if t == ep_len - 1 - 7 { eta = u_ep[(ep * 4 + 1) as usize] }
+                else if t == ep_len - 1 - 13 { eta = u_ep[(ep * 4 + 2) as usize] }
+                else if t == ep_len - 1 - 21 { eta = u_ep[(ep * 4 + 3) as usize] }
+                sum_drive = sum_drive + drive
+
+                var ok = false
+                if v == 0 {
+                    ok = if (t & 1) == 0 { sedenion_so4_cross_lift_step_i64(&!h, drive, eta, 1, 19, 7) }
+                         else { sedenion_so4_cross_lift_step_i64(&!h, drive, eta, 2, 11, 7) }
+                } else if v == 1 {
+                    ok = if (t & 1) == 0 { sedenion_so4_cross_before_step_i64(&!h, drive, eta, 1, 19, 7) }
+                         else { sedenion_so4_cross_before_step_i64(&!h, drive, eta, 2, 11, 7) }
+                } else if v == 2 {
+                    ok = sedenion_so4_ergodic_cross_lift_step_i64(&!h, t, drive, eta, 1, 26, 7, 2, 11, 7)
+                } else {
+                    ok = sedenion_so4_ergodic_cross_before_step_i64(&!h, t, drive, eta, 1, 26, 7, 2, 11, 7)
+                }
+                if !ok { return 1 }
+
+                k = 0
+                while k < 16 {
+                    let ii = ro_i[k as usize]
+                    let jj = ro_j[k as usize]
+                    let got = ro_li[k as usize] * h.coefficients[ii as usize] + ro_rj[k as usize] * h.coefficients[jj as usize]
+                    let extra = if k == 5 || k == 12 { 2 * sum_drive } else { 0 }
+                    let leak = abs_i64(got - (seed_ro[k as usize] + extra))
+                    if leak > max_leak { max_leak = leak }
+                    k = k + 1
+                }
+                t = t + 1
+            }
+            var ax: i64 = 0
+            while ax < 4 {
+                states[(ep * 4 + ax) as usize] = doubled_a(&h, ax) as f64
+                ax = ax + 1
+            }
+            ep = ep + 1
+        }
+
+        // Train normal equations (5x5 with bias)
+        var xtx: [f64; 25] = [0.0; 25]
+        var xty: [f64; 5] = [0.0; 5]
+        var mean_tr: [f64; 4] = [0.0; 4]
+        ep = 0
+        while ep < n_train {
+            var feat: [f64; 5] = [
+                states[(ep * 4 + 0) as usize],
+                states[(ep * 4 + 1) as usize],
+                states[(ep * 4 + 2) as usize],
+                states[(ep * 4 + 3) as usize],
+                1.0,
+            ]
+            var ax: i64 = 0
+            while ax < 4 { mean_tr[ax as usize] = mean_tr[ax as usize] + feat[ax as usize]; ax = ax + 1 }
+            let yt = y_ep[ep as usize]
+            var r: i64 = 0
+            while r < 5 {
+                xty[r as usize] = xty[r as usize] + feat[r as usize] * yt
+                var c2: i64 = 0
+                while c2 < 5 {
+                    xtx[(r * 5 + c2) as usize] = xtx[(r * 5 + c2) as usize] + feat[r as usize] * feat[c2 as usize]
+                    c2 = c2 + 1
+                }
+                r = r + 1
+            }
+            ep = ep + 1
+        }
+        var ax: i64 = 0
+        while ax < 4 {
+            mean_tr[ax as usize] = mean_tr[ax as usize] / (n_train as f64)
+            xtx[(ax * 5 + ax) as usize] = xtx[(ax * 5 + ax) as usize] + 1.0e-6
+            ax = ax + 1
+        }
+
+        var w: [f64; 5] = [0.0; 5]
+        if !solve_linear_5(&!xtx, &!xty, &!w) { return 2 }
+
+        // Test MSE and R^2 on chronological holdout [128..159]
+        let n_test = n_ep - n_train
+        var y_mean_te: f64 = 0.0
+        ep = n_train
+        while ep < n_ep { y_mean_te = y_mean_te + y_ep[ep as usize]; ep = ep + 1 }
+        y_mean_te = y_mean_te / (n_test as f64)
+        var sse: f64 = 0.0
+        var sst: f64 = 0.0
+        ep = n_train
+        while ep < n_ep {
+            let pred = w[0] * states[(ep * 4 + 0) as usize]
+                     + w[1] * states[(ep * 4 + 1) as usize]
+                     + w[2] * states[(ep * 4 + 2) as usize]
+                     + w[3] * states[(ep * 4 + 3) as usize]
+                     + w[4]
+            let err = y_ep[ep as usize] - pred
+            let diff = y_ep[ep as usize] - y_mean_te
+            sse = sse + err * err
+            sst = sst + diff * diff
+            ep = ep + 1
+        }
+        let mse = sse / (n_test as f64)
+        let r2 = 1.0 - sse / sst
+
+        // 4D centered covariance singular values
+        var cov: [f64; 16] = [0.0; 16]
+        ep = 0
+        while ep < n_train {
+            var r: i64 = 0
+            while r < 4 {
+                let dr = states[(ep * 4 + r) as usize] - mean_tr[r as usize]
+                var c2: i64 = 0
+                while c2 < 4 {
+                    let dc = states[(ep * 4 + c2) as usize] - mean_tr[c2 as usize]
+                    cov[(r * 4 + c2) as usize] = cov[(r * 4 + c2) as usize] + dr * dc
+                    c2 = c2 + 1
+                }
+                r = r + 1
+            }
+            ep = ep + 1
+        }
+        var idx16: i64 = 0
+        while idx16 < 16 { cov[idx16 as usize] = cov[idx16 as usize] / (n_train as f64); idx16 = idx16 + 1 }
+        var svals: [f64; 4] = [0.0; 4]
+        jacobi_svals_4(&!cov, &!svals)
+
+        print("SSM_4LAG variant="); print(variant_name(v))
+        print(" test_r2="); print_f64(r2)
+        print(" test_mse="); print_f64(mse)
+        print(" svals=["); print_f64(svals[0]); print(",")
+        print_f64(svals[1]); print(","); print_f64(svals[2]); print(","); print_f64(svals[3]); print("]")
+        print(" base_leak="); print_int(max_leak)
+        println("")
+        if max_leak != 0 { return 3 }
+        v = v + 1
+    }
+
+    println("SO4_CHIRAL_MEMORY_CAPACITY_PASS")
+    0
+}

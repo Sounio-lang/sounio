@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$ROOT_DIR"
 
-SOUC_BIN="${SOUC_BIN:-$ROOT_DIR/bin/souc-linux-x86_64}"
+SOUC_BIN="${SOUC_BIN:-$ROOT_DIR/bin/souc-lean-single-x86_64}"
 TMPDIR="${TMPDIR:-/tmp}"
 BUNDLE="${BUNDLE:-$TMPDIR/sounio_parse_runpass_current_bundle.sio}"
 ELF="${ELF:-$TMPDIR/sounio_parse_runpass_current_bundle.elf}"

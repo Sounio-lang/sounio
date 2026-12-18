@@ -80,17 +80,17 @@ jobs:
         run: bash scripts/ci/impact_ci_selftest.sh
       # ADR-018 §4: a PR that changes the compiler, runtime or stdlib adds a
       # changelog.d/<slug>.<kind>.md fragment (kind=internal when nothing is
-      # user-visible). Pull requests only: a merge group carries diffs that
-      # were already checked here, and push/schedule have no PR to attribute.
+      # user-visible). Runs on pull_request and merge_group against BASE..HEAD;
+      # push/schedule have no PR diff to attribute.
       - name: Changelog fragment gate and assembler self-tests
         run: |
           bash scripts/ci/changelog_fragment_gate.sh --selftest
           bash scripts/release/changelog_assemble.sh --selftest
       - name: Changelog fragment gate
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
           # Policy gate: the full BASE..HEAD classification (policy_*), never the
           # reduced one a reused verdict schedules jobs by.
@@ -109,6 +109,32 @@ jobs:
       # registry — a matrix step here would fail the merge-group contract.
       - name: lean_single fallback dispatches verbs honestly
         run: python3 scripts/ci/souc_lean_fallback_dispatch_gate.py
+
+  # The gen2 merge lane is a PR-only policy: main pushes and merge groups use
+  # the train integration path and must not run this branch-ref check.
+  gen2-merge-lane-gate:
+    name: Gen2 Merge Lane Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+      - name: Fetch pull request base (shallow)
+        env:
+          GEN2_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --filter=blob:none --depth=1 origin "$GEN2_BASE_SHA"
+      - name: Gen2 merge lane self-test
+        run: bash scripts/ci/gen2_merge_lane_gate.sh --self-test
+      - name: Gen2 merge lane check
+        env:
+          GEN2_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GEN2_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GEN2_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: bash scripts/ci/gen2_merge_lane_gate.sh "$GEN2_BASE_SHA" "$GEN2_HEAD_SHA" "$GEN2_HEAD_REF"
 
   # ADR-027 §1: the cheap gates run first, in one job, with no dependency on
   # Impact, so a PR that breaks one of them is red in minutes rather than
@@ -167,6 +193,8 @@ jobs:
         run: bash scripts/ci/gen2_receipt_gate.sh --strict-if-key-differs "$GEN2_BASE_REV"
       - name: Workflow gate reference ratchet before expensive jobs
         run: bash scripts/ci/gate_workflow_reference_ratchet.sh
+      - name: ADR-037 C++23 reference oracle twin
+        run: bash scripts/ci/adr037_formal_and_twin_gate.sh --twin-only
       - name: E041 meaning agrees across registry, diagnostics and docs
         run: bash scripts/ci/diagnostic_e041_meaning_gate.sh
       - name: Materialize the committed Madaros prebuilt
@@ -244,6 +272,8 @@ jobs:
         env:
           KNOWLEDGE_SILENT_DROP_SLURM: "0"
         run: bash scripts/ci/knowledge_annotation_silent_drop_gate.sh
+      - name: N-26 factored stdlib reference twin
+        run: bash scripts/ci/factor_reference_gate.sh
       - name: Upload accusation receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -873,6 +903,9 @@ jobs:
       # on disk, cited a commit 1515 behind HEAD, and was read by zero lines of
       # code — while ~82 scripts resolved that binary as an oracle and
       # scripts/install.sh preferred it over the committed one.
+      - name: souc raw positional form is explicit-only
+        if: matrix.shard == 'core-c'
+        run: bash scripts/ci/souc_raw_form_refusal_gate.sh
       - name: Madaros prebuilt receipt matches its binary
         if: matrix.shard == 'core-c'
         run: bash scripts/ci/madaros_receipt_gate.sh
@@ -1733,17 +1766,18 @@ jobs:
         run: |
           mkdir /tmp/sounio-madaros-f64-shared
           cp "$RUNNER_TEMP/stdlib-deep-compiler/madaros.elf" /tmp/sounio-madaros-f64-shared/madaros
-      - name: Type-check the knowledge-runtime driver before merge
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        env:
-          MADAROS_RAW_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
-        run: ./bin/souc check self-hosted/compiler/native_compile_driver.sio
       - name: Run current-source f64 lowering gates with the verified compiler
         env:
           SOUNIO_MADAROS_F64_LOWERING_GATE_BIN: /tmp/sounio-madaros-f64-shared/madaros
         run: |
           bash scripts/ci/madaros_current_source_f64_lowering_gate.sh
           cp /tmp/sounio-madaros-f64-shared/madaros /tmp/sounio-madaros-current-source-f64-lowering/madaros
+      - name: Build the knowledge-runtime driver before merge
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        timeout-minutes: 16
+        env:
+          MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_current_source_f64_lowering_gate.sh --build-knowledge-driver
       - name: Start self-hosted knowledge runtime thresholds asynchronously
         if: runner.environment == 'self-hosted'
         env:
@@ -1804,6 +1838,38 @@ jobs:
         env:
           SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/madaros_aarch64_linux_elf_gate.sh
+      - name: aarch64-unknown-linux-gnu native ELF64 + Blackwell UMA verification
+        env:
+          SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/native_aarch64_linux_elf_gate.sh
+      - name: aarch64-unknown-linux-gnu dynamic libcuda.so.1 launch + GB10 quad-arch codegen verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash tests/gpu/gate_aarch64_cuda_launch_codegen.sh
+      - name: Content-addressed per-module lowered IR cache (SMDC v1) verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_module_ir_cache_gate.sh
+      - name: Shared preflight -> native-front-half handoff verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/share_preflight_frontend_gate.sh
+      - name: SMDC v2 incremental compiler turbo verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_sub60s_turbo_v2_gate.sh
+      - name: Horizon17 Madaros sub-35s .smnc relocatable native code cache verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_sub35s_smnc_gate.sh
+      - name: NATR-SSM reversible non-associative sedenion SSM verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_natr_sedenion_ssm_gate.sh
+      - name: 32D Pathion zero-divisor annihilator census & dark-fiber SSM verification
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/pathion_32d_annihilator_gate.sh
       # SIO-207: signed integer overflow fails closed (trap, not silent wrap);
       # wrapping_* keep the explicit wrap; out-of-range narrow constants are
       # refused (E300). Reuses the ELF built above.
@@ -1927,6 +1993,12 @@ jobs:
         env:
           MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
         run: bash scripts/ci/madaros_loop_region_gate.sh
+      # Positive scalar globals must not be classified from their magnitude;
+      # real global handles retain the barrier and remain readable.
+      - name: Global store barriers are type-directed
+        env:
+          MADAROS_RAW_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
+        run: bash scripts/ci/madaros_global_store_barrier_gate.sh
       - name: KL-3 specializer caps and method turbofish fail closed
         env:
           SOUNIO_MADAROS_BIN: /tmp/sounio-madaros-current-source-f64-lowering/madaros
@@ -2072,7 +2144,7 @@ jobs:
       - name: BSS zero pages preserve initializer order and denied-syscall fallback
         run: |
           bss_seed="$RUNNER_TEMP/bss-source-seed"
-          bin/souc-linux-x86_64 self-hosted/compiler/lean_single.sio "$bss_seed" >"$RUNNER_TEMP/bss-seed-build.log" 2>&1
+          bin/souc-lean-single-x86_64 self-hosted/compiler/lean_single.sio "$bss_seed" >"$RUNNER_TEMP/bss-seed-build.log" 2>&1
           test -s "$bss_seed"
           if grep -Eq 'error\[E200\]|error: undeclared local' "$RUNNER_TEMP/bss-seed-build.log"; then cat "$RUNNER_TEMP/bss-seed-build.log"; exit 1; fi
           chmod +x "$bss_seed"
@@ -2682,7 +2754,7 @@ jobs:
   # job reports (#3681: 2704 programs, 123 listed failures, none new), so the job
   # is in the CI Decision list: a program that passes under Madaros on main and
   # fails under this pull request's Madaros turns the pull request red.
-  # Refresh the baseline with SOUNIO_MADAROS_CORPUS_REFRESH=1.
+  # The main nightly runs one complete corpus and uploads its measured baseline.
   madaros-corpus-regression:
     name: Madaros Corpus Regression (${{ matrix.shard }})
     needs: [impact, fast-checks, current-source-madaros]
@@ -2692,7 +2764,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON((github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true')))) && '[0]' || '[0,1,2,3,4,5,6,7]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/current-source-madaros
@@ -2713,6 +2785,7 @@ jobs:
           SOUNIO_TEST_JOBS: 2
           SOUNIO_MADAROS_CORPUS_SHARD: ${{ strategy.job-index }}
           SOUNIO_MADAROS_CORPUS_SHARDS: ${{ strategy.job-total }}
+          SOUNIO_MADAROS_CORPUS_REFRESH: ${{ (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true')))) && '1' || '0' }}
           # Every compile also runs the merge lookups linearly and refuses on any
           # disagreement with the per-name index (module_frontend.sio). A
           # divergence shows up here as a new compile failure with its message.
@@ -2720,6 +2793,14 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/ci/madaros_corpus_regression_gate.sh 2>&1 | tee "$RUNNER_TEMP/madaros-corpus.log"
+      - name: Upload measured main baseline candidate
+        if: success() && (github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.nightly == true || inputs.nightly == 'true'))))
+        uses: actions/upload-artifact@v4
+        with:
+          name: madaros-corpus-baseline-${{ github.sha }}
+          path: tests/madaros_corpus_baseline.txt
+          if-no-files-found: error
+          retention-days: 30
       - name: Summarise
         if: always()
         run: grep -a '^\[madaros-corpus\]' "$RUNNER_TEMP/madaros-corpus.log" | tail -60 >> "$GITHUB_STEP_SUMMARY" || true
@@ -2763,6 +2844,10 @@ jobs:
           bash scripts/ci/region_provenance_gate.sh
           bash scripts/ci/pkg_dispatch_usage_gate.sh
           bash scripts/ci/w047_once_gate.sh
+      - name: Linux x86-64 Madaros async runtime contract
+        env:
+          MADAROS_RAW_BIN: /tmp/madaros-ci.elf
+        run: bash scripts/ci/madaros_linux_async_gate.sh
       - name: Linux x86-64 main return terminates blocked pthread
         env:
           MADAROS_RAW_BIN: /tmp/madaros-ci.elf
@@ -3164,6 +3249,25 @@ jobs:
           SOUNIO_MADAROS_CACHE: ${{ runner.temp }}/stdlib-deep-cache
           SOUNIO_BUILD_LOCK: ${{ runner.temp }}/stdlib-deep-build.lock
         run: bash scripts/ci/demo_aris_bdq_gate.sh
+      - name: Smyrnis ADR-036 fMRI Phase 0 gates (S0+SL1, S1+S3, S4, S2/S5/S6/S7/S8)
+        if: matrix.group == 'integration'
+        env:
+          SOUC_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          TMPDIR: ${{ runner.temp }}/stdlib-deep-tmp
+          SMYRNIS_RUN_S2_1M: '0'
+        run: |
+          bash scripts/ci/fmri_smyrnis_s0_sl1_gate.sh
+          bash scripts/ci/fmri_smyrnis_s1_s3_gate.sh
+          bash scripts/ci/fmri_smyrnis_s4_gate.sh
+          bash scripts/ci/fmri_smyrnis_phase0_gate.sh
+          bash scripts/ci/fmri_a1_surface_gate.sh
+          bash scripts/ci/fmri_a2_fingerprint_gate.sh
+      - name: Bioresorbable scaffold hydrolysis, percolation mechanics & drug-release PBPK gate
+        if: matrix.group == 'integration'
+        env:
+          SOUC_BIN: ${{ runner.temp }}/stdlib-deep-compiler/madaros.elf
+          TMPDIR: ${{ runner.temp }}/stdlib-deep-tmp
+        run: bash scripts/ci/biomaterials_scaffold_gate.sh
       - name: Upload compact replay receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -3319,6 +3423,10 @@ jobs:
         run: |
           cd formal
           lake build OctonionAlgebra
+      - name: Build N-26 exact correlation factor model
+        run: |
+          cd formal
+          lake build N26FactorModel
       - name: Build all default-target proof modules
         run: |
           cd formal/lean4
@@ -3509,6 +3617,16 @@ jobs:
           (cd formal && lake build sporos-asm)
           sh bootstrap/model/l1_0_diff.sh --selftest
           sh bootstrap/model/l1_0_diff.sh 1 400 1500
+      # L1 is checked against Lean and must reproduce its SPR1 image.
+      # L2 runs the native acceptance and refusal corpus with pinned ELF bytes.
+      - name: Bootstrap L1 and L2 compiler gates
+        env:
+          MSIZE: '268435456'
+        run: |
+          python3 -u bootstrap/model/l1_diff.py
+          bash bootstrap/model/l2_diff.sh --no-lean-single
+          bash bootstrap/model/l2_ddc.sh prepare "$RUNNER_TEMP/l2-packet"
+          bash bootstrap/model/l2_ddc.sh verify "$RUNNER_TEMP/l2-packet" "$RUNNER_TEMP/l2-ddc"
       # X86Uni (X86Int plus the seeds' narrow forms) against the CPU, 60,000 cases
       # over every form; the narrow forms at least 1,200 cases each.
       - name: Bootstrap X86Uni CPU differential
@@ -3614,6 +3732,7 @@ jobs:
     if: always()
     needs:
       - impact
+      - gen2-merge-lane-gate
       - fast-checks
       - contracts
       - native-selfhost-linux-x86_64

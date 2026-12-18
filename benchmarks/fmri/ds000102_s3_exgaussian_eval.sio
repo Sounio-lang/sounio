@@ -1,0 +1,313 @@
+// ADR-036 Station S3 & N-29 Empirical Evaluation on OpenNeuro ds000102 (26 subjects x 2 runs)
+//
+// Reads public CC0 ds000102 events.tsv files from:
+//   /orangefs/training/datasets-public/ds000102/ (or /var/lib/cephfs-slurm/... fallback)
+// Fits S3 ex-Gaussian MLE + bootstrap + AIC comparison on Run 1, Run 2, and Pooled trials
+// for sub-01..sub-26, verifies H1 (26/26 trigger n < 100 bootstrap & lowered confidence),
+// and computes H2 empirical cross-run ICC(2,1), Pearson r(Run 1, Run 2), and split-half
+// Spearman-Brown reliability across mu, sigma, tau, RTSD, and Flanker effect.
+
+use math::pure::{abs, sqrt}
+use fmri::connectivity::{pearson_corr}
+use fmri::rt_exgaussian::{
+    rt_sec_to_ms, clean_rt_trials, fit_rt_exgaussian_full,
+    fit_split_half_odd_even, spearman_brown, icc_2_1
+}
+
+fn print_f64_6(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    let fp = scaled % 1000000
+    print(ip)
+    print(".")
+    var div: i64 = 100000
+    while div >= 1 {
+        let d = (fp / div) % 10
+        print(d)
+        div = div / 10
+    }
+}
+
+fn span_eq(s: string, start: i64, stop: i64, target: string) -> bool with Mut, Div {
+    let tlen = str_len(target) as i64
+    if stop - start != tlen { return false }
+    var i: i64 = 0
+    while i < tlen {
+        if (str_char_at(s, start + i) as i64) != (str_char_at(target, i) as i64) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_f64_span(s: string, start: i64, stop: i64) -> f64 with Mut, Div {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 { neg = true; i = i + 1 }
+        else if c0 == 43 { i = i + 1 }
+    }
+    var ip = 0.0
+    var fp = 0.0
+    var div = 1.0
+    var dot = false
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 {
+            dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if dot {
+                div = div * 10.0
+                fp = fp + d / div
+            } else {
+                ip = ip * 10.0 + d
+            }
+        }
+        i = i + 1
+    }
+    let val = ip + fp
+    if neg { 0.0 - val } else { val }
+}
+
+fn load_events_tsv(
+    path: string,
+    rt_ms_out: &![f64; 512],
+    corr_out: &![i64; 512],
+    incong_out: &![i64; 512]
+) -> i64 with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 {
+        panic("load_events_tsv: empty or unreadable events.tsv")
+    }
+    var n_trials: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 {
+            clean_end = clean_end - 1
+        }
+        if clean_end > pos {
+            if line_idx > 0 && n_trials < 512 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                var rt_sec = 0.0
+                var is_corr: i64 = 0
+                var is_incong: i64 = 0
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    var is_tab = false
+                    if !at_end {
+                        if (str_char_at(txt, i) as i64) == 9 { is_tab = true }
+                    }
+                    if at_end || is_tab {
+                        if col_idx == 3 {
+                            rt_sec = parse_f64_span(txt, f_start, i)
+                        } else if col_idx == 4 {
+                            if span_eq(txt, f_start, i, "correct") { is_corr = 1 }
+                        } else if col_idx == 7 {
+                            if span_eq(txt, f_start, i, "incongruent") { is_incong = 1 }
+                        }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                rt_ms_out[n_trials as usize] = rt_sec_to_ms(rt_sec)
+                corr_out[n_trials as usize] = is_corr
+                incong_out[n_trials as usize] = is_incong
+                n_trials = n_trials + 1
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    n_trials
+}
+
+fn compute_flanker_effect_ms(rt_ms: &[f64; 512], corr: &[i64; 512], incong: &[i64; 512], n: i64) -> f64 with Mut, Div {
+    var sc = 0.0; var nc: i64 = 0
+    var si = 0.0; var ni: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        if corr[i as usize] == 1 && rt_ms[i as usize] >= 120.0 {
+            if incong[i as usize] == 1 {
+                si = si + rt_ms[i as usize]
+                ni = ni + 1
+            } else {
+                sc = sc + rt_ms[i as usize]
+                nc = nc + 1
+            }
+        }
+        i = i + 1
+    }
+    if ni <= 0 || nc <= 0 { return 0.0 }
+    (si / (ni as f64)) - (sc / (nc as f64))
+}
+
+fn sub_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let digits = "0123456789"
+    let t = sub_num / 10
+    let o = sub_num % 10
+    let num_s = str_concat(str_slice(digits, t, t + 1), str_slice(digits, o, o + 1))
+    let sub_s = str_concat("sub-", num_s)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_events.tsv")))
+    str_concat(root, str_concat("/", str_concat(sub_s, str_concat("/func/", fname))))
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var root = "/orangefs/training/datasets-public/ds000102"
+    if file_size("/orangefs/training/datasets-public/ds000102/participants.tsv") <= 0 {
+        root = "/var/lib/cephfs-slurm/training/datasets-public/ds000102"
+    }
+
+    var r1_mu: [f64; 100] = [0.0; 100]
+    var r2_mu: [f64; 100] = [0.0; 100]
+    var r1_sig: [f64; 100] = [0.0; 100]
+    var r2_sig: [f64; 100] = [0.0; 100]
+    var r1_tau: [f64; 100] = [0.0; 100]
+    var r2_tau: [f64; 100] = [0.0; 100]
+    var r1_rtsd: [f64; 100] = [0.0; 100]
+    var r2_rtsd: [f64; 100] = [0.0; 100]
+    var r1_flank: [f64; 100] = [0.0; 100]
+    var r2_flank: [f64; 100] = [0.0; 100]
+
+    var ev_mu: [f64; 100] = [0.0; 100]
+    var od_mu: [f64; 100] = [0.0; 100]
+    var ev_sig: [f64; 100] = [0.0; 100]
+    var od_sig: [f64; 100] = [0.0; 100]
+    var ev_tau: [f64; 100] = [0.0; 100]
+    var od_tau: [f64; 100] = [0.0; 100]
+    var ev_rtsd: [f64; 100] = [0.0; 100]
+    var od_rtsd: [f64; 100] = [0.0; 100]
+
+    var h1_boot_r1: i64 = 0
+    var h1_boot_r2: i64 = 0
+    var h1_boot_pool: i64 = 0
+    var exg_best_aic_pool: i64 = 0
+    var total_raw: i64 = 0
+    var total_valid: i64 = 0
+
+    print("SUB\tR1_N\tR1_MU\tR1_SIG\tR1_TAU\tR1_RTSD\tR1_W_EXG\tR1_CONF\tR2_N\tR2_MU\tR2_SIG\tR2_TAU\tR2_RTSD\tR2_W_EXG\tR2_CONF\tPOOL_N\tPOOL_MU\tPOOL_SIG\tPOOL_TAU\tPOOL_BOOT_SE_TAU\tPOOL_CONF\tFLANK_R1\tFLANK_R2\n")
+
+    var s: i64 = 1
+    while s <= 26 {
+        let idx = (s - 1) as usize
+        var rt1: [f64; 512] = [0.0; 512]
+        var c1: [i64; 512] = [0; 512]
+        var inc1: [i64; 512] = [0; 512]
+        let n1 = load_events_tsv(sub_path(root, s, 1), &!rt1, &!c1, &!inc1)
+
+        var rt2: [f64; 512] = [0.0; 512]
+        var c2: [i64; 512] = [0; 512]
+        var inc2: [i64; 512] = [0; 512]
+        let n2 = load_events_tsv(sub_path(root, s, 2), &!rt2, &!c2, &!inc2)
+
+        var rt_pool: [f64; 512] = [0.0; 512]
+        var c_pool: [i64; 512] = [0; 512]
+        var i: i64 = 0
+        while i < n1 {
+            rt_pool[i as usize] = rt1[i as usize]
+            c_pool[i as usize] = c1[i as usize]
+            i = i + 1
+        }
+        i = 0
+        while i < n2 {
+            rt_pool[(n1 + i) as usize] = rt2[i as usize]
+            c_pool[(n1 + i) as usize] = c2[i as usize]
+            i = i + 1
+        }
+        let npool_raw = n1 + n2
+        total_raw = total_raw + npool_raw
+
+        let fit1 = fit_rt_exgaussian_full(&rt1, &c1, n1, (1000 + s * 17) as u64)
+        let fit2 = fit_rt_exgaussian_full(&rt2, &c2, n2, (2000 + s * 17) as u64)
+        let fitp = fit_rt_exgaussian_full(&rt_pool, &c_pool, npool_raw, (3000 + s * 17) as u64)
+
+        total_valid = total_valid + fitp.cleaning.n_valid
+        if fit1.bootstrap_triggered && fit1.low_confidence_n_lt_100 && fit1.confidence < 1000 { h1_boot_r1 = h1_boot_r1 + 1 }
+        if fit2.bootstrap_triggered && fit2.low_confidence_n_lt_100 && fit2.confidence < 1000 { h1_boot_r2 = h1_boot_r2 + 1 }
+        if fitp.bootstrap_triggered && fitp.low_confidence_n_lt_100 && fitp.confidence < 1000 { h1_boot_pool = h1_boot_pool + 1 }
+        if fitp.aic_exgauss <= fitp.aic_lognormal && fitp.aic_exgauss <= fitp.aic_invgauss {
+            exg_best_aic_pool = exg_best_aic_pool + 1
+        }
+
+        let fl1 = compute_flanker_effect_ms(&rt1, &c1, &inc1, n1)
+        let fl2 = compute_flanker_effect_ms(&rt2, &c2, &inc2, n2)
+
+        r1_mu[idx] = fit1.mu_ms; r2_mu[idx] = fit2.mu_ms
+        r1_sig[idx] = fit1.sigma_ms; r2_sig[idx] = fit2.sigma_ms
+        r1_tau[idx] = fit1.tau_ms; r2_tau[idx] = fit2.tau_ms
+        r1_rtsd[idx] = fit1.cleaning.rtsd_ms; r2_rtsd[idx] = fit2.cleaning.rtsd_ms
+        r1_flank[idx] = fl1; r2_flank[idx] = fl2
+
+        var cleaned_pool: [f64; 512] = [0.0; 512]
+        let psum = clean_rt_trials(&rt_pool, &c_pool, npool_raw, &!cleaned_pool)
+        let sh = fit_split_half_odd_even(&cleaned_pool, psum.n_valid)
+        ev_mu[idx] = sh.even_mu_ms; od_mu[idx] = sh.odd_mu_ms
+        ev_sig[idx] = sh.even_sigma_ms; od_sig[idx] = sh.odd_sigma_ms
+        ev_tau[idx] = sh.even_tau_ms; od_tau[idx] = sh.odd_tau_ms
+        ev_rtsd[idx] = sh.even_rtsd_ms; od_rtsd[idx] = sh.odd_rtsd_ms
+
+        print("sub-"); if s < 10 { print("0") }; print(s); print("\t")
+        print(fit1.cleaning.n_valid); print("\t")
+        print_f64_6(fit1.mu_ms); print("\t"); print_f64_6(fit1.sigma_ms); print("\t"); print_f64_6(fit1.tau_ms); print("\t")
+        print_f64_6(fit1.cleaning.rtsd_ms); print("\t"); print_f64_6(fit1.weight_exgauss); print("\t"); print(fit1.confidence); print("\t")
+        print(fit2.cleaning.n_valid); print("\t")
+        print_f64_6(fit2.mu_ms); print("\t"); print_f64_6(fit2.sigma_ms); print("\t"); print_f64_6(fit2.tau_ms); print("\t")
+        print_f64_6(fit2.cleaning.rtsd_ms); print("\t"); print_f64_6(fit2.weight_exgauss); print("\t"); print(fit2.confidence); print("\t")
+        print(fitp.cleaning.n_valid); print("\t")
+        print_f64_6(fitp.mu_ms); print("\t"); print_f64_6(fitp.sigma_ms); print("\t"); print_f64_6(fitp.tau_ms); print("\t")
+        print_f64_6(fitp.boot_se_tau_ms); print("\t"); print(fitp.confidence); print("\t")
+        print_f64_6(fl1); print("\t"); print_f64_6(fl2); print("\n")
+
+        s = s + 1
+    }
+
+    print("DS000102_TOTAL_RAW="); println(total_raw)
+    print("DS000102_TOTAL_VALID="); println(total_valid)
+    print("DS000102_H1_BOOT_R1="); print(h1_boot_r1); print("/26\n")
+    print("DS000102_H1_BOOT_R2="); print(h1_boot_r2); print("/26\n")
+    print("DS000102_H1_BOOT_POOL="); print(h1_boot_pool); print("/26\n")
+    print("DS000102_POOL_EXG_AIC_BEST="); print(exg_best_aic_pool); print("/26\n")
+
+    print("DS000102_H2_ICC_MU="); print_f64_6(icc_2_1(&r1_mu, &r2_mu, 26)); print("\tR_MU="); print_f64_6(pearson_corr(r1_mu, r2_mu, 26)); print("\n")
+    print("DS000102_H2_ICC_SIG="); print_f64_6(icc_2_1(&r1_sig, &r2_sig, 26)); print("\tR_SIG="); print_f64_6(pearson_corr(r1_sig, r2_sig, 26)); print("\n")
+    print("DS000102_H2_ICC_TAU="); print_f64_6(icc_2_1(&r1_tau, &r2_tau, 26)); print("\tR_TAU="); print_f64_6(pearson_corr(r1_tau, r2_tau, 26)); print("\n")
+    print("DS000102_H2_ICC_RTSD="); print_f64_6(icc_2_1(&r1_rtsd, &r2_rtsd, 26)); print("\tR_RTSD="); print_f64_6(pearson_corr(r1_rtsd, r2_rtsd, 26)); print("\n")
+    print("DS000102_H2_ICC_FLANKER="); print_f64_6(icc_2_1(&r1_flank, &r2_flank, 26)); print("\tR_FLANKER="); print_f64_6(pearson_corr(r1_flank, r2_flank, 26)); print("\n")
+
+    let r_sh_mu = pearson_corr(ev_mu, od_mu, 26)
+    let r_sh_sig = pearson_corr(ev_sig, od_sig, 26)
+    let r_sh_tau = pearson_corr(ev_tau, od_tau, 26)
+    let r_sh_rtsd = pearson_corr(ev_rtsd, od_rtsd, 26)
+    print("DS000102_SB_MU="); print_f64_6(spearman_brown(r_sh_mu)); print("\tR_HALF="); print_f64_6(r_sh_mu); print("\n")
+    print("DS000102_SB_SIG="); print_f64_6(spearman_brown(r_sh_sig)); print("\tR_HALF="); print_f64_6(r_sh_sig); print("\n")
+    print("DS000102_SB_TAU="); print_f64_6(spearman_brown(r_sh_tau)); print("\tR_HALF="); print_f64_6(r_sh_tau); print("\n")
+    print("DS000102_SB_RTSD="); print_f64_6(spearman_brown(r_sh_rtsd)); print("\tR_HALF="); print_f64_6(r_sh_rtsd); print("\n")
+
+    if h1_boot_r1 != 26 || h1_boot_r2 != 26 || h1_boot_pool != 26 {
+        return 1
+    }
+    print("DS000102_S3_EVAL_OK\n")
+    0
+}

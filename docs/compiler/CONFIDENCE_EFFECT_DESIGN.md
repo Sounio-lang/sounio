@@ -144,7 +144,7 @@ point (md5=7b91e249). Safe patterns:
 
 Verify with the bootstrap chain after each phase:
 ```bash
-./bin/souc self-hosted/compiler/lean_single.sio gen2.out
+SOUNIO_SOUC_ENGINE=lean_single ./bin/souc self-hosted/compiler/lean_single.sio gen2.out
 ./gen2.out self-hosted/compiler/lean_single.sio gen3.out
 md5sum gen2.out gen3.out  # must match
 ```

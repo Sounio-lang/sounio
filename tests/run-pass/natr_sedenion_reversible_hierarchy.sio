@@ -1,0 +1,411 @@
+//@ run-pass
+//@ expect-stdout: NATR_SEDENION_REVERSIBLE_HIERARCHY_PASS
+//@ requires: madaros
+use ssm::natr_sedenion::{
+    NatrStateI64, NatrStateF64, NatrTrainResult,
+    sedenion_basis_associator, sedenion_probe_leakage_residual,
+    natr_orthogonal_masks_valid, natr_readout_z_norm_sq_i64,
+    natr_readout_z_plane_norm_sq_i64,
+    natr_step_forward_i64, natr_step_inverse_i64,
+    natr_tree_merge_f64, natr_train_zero_tape_vs_full_f64,
+    natr_reversible_associator_ptx
+}
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn sqrt_f64(x: f64) -> f64 with Mut, Div {
+    if x <= 0.0 { return 0.0 }
+    var y: f64 = if x > 1.0 { x } else { 1.0 }
+    var i: i64 = 0
+    while i < 45 {
+        y = 0.5 * (y + x / y)
+        i = i + 1
+    }
+    y
+}
+
+fn normalize16(s: &!NatrStateF64) with Mut, Div {
+    var nsq: f64 = 0.0
+    var i: i64 = 0
+    while i < 16 {
+        nsq = nsq + s.c[i as usize] * s.c[i as usize]
+        i = i + 1
+    }
+    if nsq > 1e-24 {
+        let inv = 1.0 / sqrt_f64(nsq)
+        i = 0
+        while i < 16 {
+            s.c[i as usize] = s.c[i as usize] * inv
+            i = i + 1
+        }
+    }
+}
+
+// Baseline 1: 16D Diagonal Associative SSM merge (strictly associative).
+fn diag_merge_f64(a: &NatrStateF64, b: &NatrStateF64) -> NatrStateF64 with Mut, Div {
+    var out = NatrStateF64 { c: [0.0; 16] }
+    var i: i64 = 0
+    while i < 16 {
+        out.c[i as usize] = a.c[i as usize] * b.c[i as usize]
+        i = i + 1
+    }
+    normalize16(&!out)
+    out
+}
+
+// Baseline 2: 16D Quaternion Associative Unitary SSM merge (4x H blocks: non-commutative, associative).
+fn quat_merge_f64(a: &NatrStateF64, b: &NatrStateF64) -> NatrStateF64 with Mut, Div {
+    var out = NatrStateF64 { c: [0.0; 16] }
+    var blk: i64 = 0
+    while blk < 4 {
+        let base = blk * 4
+        let a0 = a.c[(base + 0) as usize]
+        let a1 = a.c[(base + 1) as usize]
+        let a2 = a.c[(base + 2) as usize]
+        let a3 = a.c[(base + 3) as usize]
+        let b0 = b.c[(base + 0) as usize]
+        let b1 = b.c[(base + 1) as usize]
+        let b2 = b.c[(base + 2) as usize]
+        let b3 = b.c[(base + 3) as usize]
+        let c0 = a0*b0 - a1*b1 - a2*b2 - a3*b3
+        let c1 = a0*b1 + a1*b0 + a2*b3 - a3*b2
+        let c2 = a0*b2 - a1*b3 + a2*b0 + a3*b1
+        let c3 = a0*b3 + a1*b2 - a2*b1 + a3*b0
+        let nsq = c0*c0 + c1*c1 + c2*c2 + c3*c3
+        let inv = if nsq > 1e-24 { 1.0 / sqrt_f64(nsq) } else { 1.0 }
+        out.c[(base + 0) as usize] = c0 * inv
+        out.c[(base + 1) as usize] = c1 * inv
+        out.c[(base + 2) as usize] = c2 * inv
+        out.c[(base + 3) as usize] = c3 * inv
+        blk = blk + 1
+    }
+    out
+}
+
+fn make_tree_leaf(trial: i64, k: i64, mode: i64) -> NatrStateF64 with Mut, Div {
+    var v = NatrStateF64 { c: [0.0; 16] }
+    if mode == 0 {
+        // 16D Diagonal non-zero entries
+        var i: i64 = 0
+        while i < 16 {
+            let phase = ((trial * 7 + k * 13 + i * 5) % 9) - 4
+            v.c[i as usize] = 0.7 + 0.05 * (phase as f64)
+            i = i + 1
+        }
+        normalize16(&!v)
+        return v
+    }
+    if mode == 1 {
+        // 4 unit quaternion blocks
+        var blk: i64 = 0
+        while blk < 4 {
+            let base = blk * 4
+            let s0 = 0.6
+            let s1 = if ((k + blk) % 2) == 0 { 0.5 } else { 0.0 - 0.5 }
+            let s2 = 0.3 * ((((trial + k + blk) % 3) - 1) as f64)
+            let s3 = 0.4
+            let n = sqrt_f64(s0*s0 + s1*s1 + s2*s2 + s3*s3)
+            v.c[(base + 0) as usize] = s0 / n
+            v.c[(base + 1) as usize] = s1 / n
+            v.c[(base + 2) as usize] = s2 / n
+            v.c[(base + 3) as usize] = s3 / n
+            blk = blk + 1
+        }
+        return v
+    }
+    // NATR-SSM 16D non-associative sedenion leaf
+    v.c[0] = 0.6
+    let idx1 = (1 + (k % 7)) as usize
+    let idx2 = (8 + ((k + trial) % 7)) as usize
+    let sgn = if ((k + trial) % 2) == 0 { 1.0 } else { 0.0 - 1.0 }
+    v.c[idx1] = v.c[idx1] + 0.5 * sgn
+    v.c[idx2] = v.c[idx2] + 0.4
+    normalize16(&!v)
+    v
+}
+
+fn max_diff_16(a: &NatrStateF64, b: &NatrStateF64) -> f64 with Mut {
+    var md: f64 = 0.0
+    var i: i64 = 0
+    while i < 16 {
+        let d = abs_f64(a.c[i as usize] - b.c[i as usize])
+        if d > md { md = d }
+        i = i + 1
+    }
+    md
+}
+
+fn via_indirect_natr_step(
+    f: fn(&!NatrStateI64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> bool with Mut, Panic, Div,
+    h: &!NatrStateI64,
+    u_val: i64,
+    v_val: i64,
+    forget_gate: i64,
+    zp: i64, zn: i64, vp: i64, vn: i64, dp: i64, dn: i64, ta: i64, tb: i64, tc: i64
+) -> bool with Mut, Panic, Div {
+    f(h, u_val, v_val, forget_gate, zp, zn, vp, vn, dp, dn, ta, tb, tc)
+}
+
+fn monotonic_clock_ns(ts_ptr: i64) -> i64 with IO, Mut {
+    let rc = syscall6(228, 1, ts_ptr, 0, 0, 0, 0)
+    if rc != 0 { return 0 }
+    let sec = *(ts_ptr as *mut i64)
+    let nsec = *((ts_ptr + 8) as *mut i64)
+    sec * 1000000000 + nsec
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div, Alloc {
+    // ------------------------------------------------------------------------
+    // 0. Sanity: associator, annihilator, orthogonality, PTX kernel embedding
+    // ------------------------------------------------------------------------
+    let a_q = sedenion_basis_associator(1, 2, 3)
+    if a_q.1 != 0 { return 1 }
+    let a_na = sedenion_basis_associator(1, 2, 4)
+    if a_na.0 != 7 || (a_na.1 != 2 && a_na.1 != 0 - 2) { return 2 }
+
+    // z = e3 + e10 (1032, 0), v = e6 + e15 (32832, 0), d = e6 - e15 (64, 32768)
+    if !natr_orthogonal_masks_valid(32832, 0, 64, 32768) { return 3 }
+    let res_ok = sedenion_probe_leakage_residual(1032, 0, 64, 32768)
+    if res_ok.1 != 0 { return 4 }
+    let res_leak = sedenion_probe_leakage_residual(1032, 0, 32832, 0)
+    if res_leak.0 != 5 || res_leak.1 != 2 { return 5 }
+
+    let ptx = natr_reversible_associator_ptx()
+    if str_len(ptx) < 200 { return 6 }
+
+    // ------------------------------------------------------------------------
+    // 1. Psi-1: Parenthesis Tree Disambiguation (Depth 4..64, 128 paired trees)
+    // ------------------------------------------------------------------------
+    var diag_sep: i64 = 0
+    var quat_sep: i64 = 0
+    var natr_sep: i64 = 0
+    var natr_min_sep: f64 = 1e9
+
+    var trial: i64 = 0
+    while trial < 128 {
+        let depth = 4 + (trial * 60) / 127
+
+        // Left-parenthesized vs Right-parenthesized on IDENTICAL leaf sequence
+        var dl = make_tree_leaf(trial, 0, 0)
+        var ql = make_tree_leaf(trial, 0, 1)
+        var nl = make_tree_leaf(trial, 0, 2)
+        var k: i64 = 1
+        while k <= depth {
+            let ld = make_tree_leaf(trial, k, 0)
+            let lq = make_tree_leaf(trial, k, 1)
+            let ln = make_tree_leaf(trial, k, 2)
+            dl = diag_merge_f64(&dl, &ld)
+            ql = quat_merge_f64(&ql, &lq)
+            nl = natr_tree_merge_f64(&nl, &ln, 1, 2, 4)
+            k = k + 1
+        }
+
+        var dr = make_tree_leaf(trial, depth, 0)
+        var qr = make_tree_leaf(trial, depth, 1)
+        var nr = make_tree_leaf(trial, depth, 2)
+        k = depth - 1
+        while k >= 0 {
+            let ld = make_tree_leaf(trial, k, 0)
+            let lq = make_tree_leaf(trial, k, 1)
+            let ln = make_tree_leaf(trial, k, 2)
+            dr = diag_merge_f64(&ld, &dr)
+            qr = quat_merge_f64(&lq, &qr)
+            nr = natr_tree_merge_f64(&ln, &nr, 1, 2, 4)
+            k = k - 1
+        }
+
+        if max_diff_16(&dl, &dr) > 1e-6 { diag_sep = diag_sep + 1 }
+        if max_diff_16(&ql, &qr) > 1e-6 { quat_sep = quat_sep + 1 }
+        let nd = max_diff_16(&nl, &nr)
+        if nd > 1e-3 { natr_sep = natr_sep + 1 }
+        if nd < natr_min_sep { natr_min_sep = nd }
+
+        trial = trial + 1
+    }
+    if diag_sep != 0 || quat_sep != 0 || natr_sep != 128 { return 7 }
+    let diag_acc = 50.0 + (diag_sep as f64) * 50.0 / 128.0
+    let quat_acc = 50.0 + (quat_sep as f64) * 50.0 / 128.0
+    let natr_acc = 50.0 + (natr_sep as f64) * 50.0 / 128.0
+
+    // ------------------------------------------------------------------------
+    // 2. Psi-2: Exact Dark-Forgetting Readout Erasure + L=16,384 O(1) Reversal
+    // ------------------------------------------------------------------------
+    // 2a. Pure visible mode v = e6 + e15 -> 100% readout erasure under z = e3 + e10
+    var h_vis = NatrStateI64 { c: [0; 16] }
+    h_vis.c[6] = 42
+    h_vis.c[15] = 42
+    if natr_readout_z_norm_sq_i64(&h_vis, 1032, 0) == 0 { return 8 }
+    if !natr_step_forward_i64(&!h_vis, 0, 0, 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) { return 9 }
+    let dark_readout = natr_readout_z_norm_sq_i64(&h_vis, 1032, 0)
+    if dark_readout != 0 { return 10 }
+    if h_vis.c[6] != 0 - 42 || h_vis.c[15] != 42 { return 11 }
+    if !natr_step_inverse_i64(&!h_vis, 0, 0, 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) { return 12 }
+    if h_vis.c[6] != 42 || h_vis.c[15] != 42 { return 13 }
+
+    // 2b. L = 16,384 reversible trajectory with periodic forget pulses (zero tape)
+    let L: i64 = 16384
+    var h0 = NatrStateI64 { c: [3, 0 - 5, 7, 11, 0 - 2, 4, 19, 0 - 8, 6, 0 - 9, 13, 1, 0 - 4, 15, 2, 19] }
+    var h = h0
+    var chk_pre_forget = NatrStateI64 { c: [0; 16] }
+    var forget_pulses: i64 = 0
+    var erase_ok: i64 = 0
+
+    var t: i64 = 0
+    while t < L {
+        let u_t = ((t * 17 + 3) % 97) - 48
+        let v_t = ((t * 31 + 5) % 89) - 44
+        let fg = if t == 8191 { 1 } else { 0 }
+        if t == 8191 {
+            if natr_readout_z_plane_norm_sq_i64(&h, 1032, 0, 32832, 0) == 0 { return 14 }
+            chk_pre_forget = h
+        }
+        if !natr_step_forward_i64(&!h, u_t, v_t, fg, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) {
+            return 14
+        }
+        if fg == 1 {
+            forget_pulses = forget_pulses + 1
+            if natr_readout_z_plane_norm_sq_i64(&h, 1032, 0, 32832, 0) == 0 {
+                erase_ok = erase_ok + 1
+            }
+        }
+        t = t + 1
+    }
+    if forget_pulses != 1 || erase_ok != 1 { return 15 }
+
+    var chk_err: i64 = 0
+    t = L - 1
+    while t >= 0 {
+        let u_t = ((t * 17 + 3) % 97) - 48
+        let v_t = ((t * 31 + 5) % 89) - 44
+        let fg = if t == 8191 { 1 } else { 0 }
+        if !natr_step_inverse_i64(&!h, u_t, v_t, fg, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) {
+            return 16
+        }
+        if t == 8191 {
+            var j: i64 = 0
+            while j < 16 {
+                let d = h.c[j as usize] - chk_pre_forget.c[j as usize]
+                let ad = if d < 0 { 0 - d } else { d }
+                if ad > chk_err { chk_err = ad }
+                j = j + 1
+            }
+        }
+        t = t - 1
+    }
+    if chk_err != 0 { return 17 }
+
+    var max_bit_err: i64 = 0
+    var i: i64 = 0
+    while i < 16 {
+        let d = h.c[i as usize] - h0.c[i as usize]
+        let ad = if d < 0 { 0 - d } else { d }
+        if ad > max_bit_err { max_bit_err = ad }
+        i = i + 1
+    }
+    if max_bit_err != 0 { return 18 }
+
+    // ------------------------------------------------------------------------
+    // 3. Zero-Tape Differentiable f64 Training vs Full-Tape BPTT
+    // ------------------------------------------------------------------------
+    var h0_f = NatrStateF64 { c: [0.0; 16] }
+    var tgt_f = NatrStateF64 { c: [0.0; 16] }
+    i = 0
+    while i < 16 {
+        h0_f.c[i as usize] = 0.1 * (((i % 5) - 2) as f64)
+        tgt_f.c[i as usize] = if (i % 2) == 0 { 0.35 } else { 0.0 - 0.25 }
+        i = i + 1
+    }
+    var us: [f64; 64] = [0.0; 64]
+    var vs: [f64; 64] = [0.0; 64]
+    var fgs: [i64; 64] = [0; 64]
+    t = 0
+    while t < 32 {
+        us[t as usize] = 0.1 * ((((t * 7) % 11) - 5) as f64)
+        vs[t as usize] = 0.08 * ((((t * 5) % 9) - 4) as f64)
+        fgs[t as usize] = if (t % 8) == 7 { 1 } else { 0 }
+        t = t + 1
+    }
+    let tr = natr_train_zero_tape_vs_full_f64(
+        &h0_f, &us, &vs, &fgs, 32, &tgt_f,
+        0.35, 0.0 - 0.25, 0.55, 0.40,
+        32832, 0, 64, 32768, 7, 0 - 2,
+        0.04, 12
+    )
+    if tr.tape_states_stored != 0 { return 19 }
+    if tr.max_grad_diff >= 1e-11 { return 20 }
+    if tr.max_state_rec_err >= 1e-11 { return 21 }
+    if tr.monotonic_drops != 11 { return 22 }
+    if tr.loss_final >= tr.loss_init { return 23 }
+
+    // ------------------------------------------------------------------------
+    // 4. Indirect refusal check + Certified vs Indirect Benchmark
+    // ------------------------------------------------------------------------
+    var h_ind = NatrStateI64 { c: [0; 16] }
+    // Indirect call with associative triad (1, 2, 3) MUST fail closed at runtime
+    if via_indirect_natr_step(natr_step_forward_i64, &!h_ind, 1, 2, 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 3) {
+        return 24
+    }
+    // Indirect call with leaky dark target (32832, 0) MUST fail closed at runtime
+    if via_indirect_natr_step(natr_step_forward_i64, &!h_ind, 1, 2, 1, 1032, 0, 64, 32768, 32832, 0, 1, 2, 4) {
+        return 25
+    }
+    // Indirect call with valid inputs MUST succeed
+    if !via_indirect_natr_step(natr_step_forward_i64, &!h_ind, 1, 2, 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) {
+        return 26
+    }
+
+    let ts_ptr = heap_alloc(16) as i64
+    let bench_n: i64 = 20000
+    var h_cert = NatrStateI64 { c: [0; 16] }
+    let t0 = monotonic_clock_ns(ts_ptr)
+    var b: i64 = 0
+    while b < bench_n {
+        if !natr_step_forward_i64(&!h_cert, 3, 5, b & 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) {
+            return 27
+        }
+        b = b + 1
+    }
+    let t1 = monotonic_clock_ns(ts_ptr)
+
+    var h_un = NatrStateI64 { c: [0; 16] }
+    let t2 = monotonic_clock_ns(ts_ptr)
+    b = 0
+    while b < bench_n {
+        if !via_indirect_natr_step(natr_step_forward_i64, &!h_un, 3, 5, b & 1, 1032, 0, 32832, 0, 64, 32768, 1, 2, 4) {
+            return 28
+        }
+        b = b + 1
+    }
+    let t3 = monotonic_clock_ns(ts_ptr)
+
+    // Certified direct and indirect runtime paths MUST produce identical 16D state!
+    i = 0
+    while i < 16 {
+        if h_cert.c[i as usize] != h_un.c[i as usize] { return 29 }
+        i = i + 1
+    }
+
+    let cert_ns = t1 - t0
+    let ind_ns = t3 - t2
+    let speedup = if cert_ns > 0 { (ind_ns as f64) / (cert_ns as f64) } else { 0.0 }
+
+    print("DIAG_ACC="); print_f64(diag_acc); print("%\n")
+    print("QUAT_ACC="); print_f64(quat_acc); print("%\n")
+    print("NATR_ACC="); print_f64(natr_acc); print("%\n")
+    print("NATR_MIN_SEP="); print_f64(natr_min_sep); print("\n")
+    print("PURE_DARK_READOUT="); print_int(dark_readout); print("\n")
+    print("FORGET_PULSES_ERASED="); print_int(erase_ok); print("/"); print_int(forget_pulses); print("\n")
+    print("REVERSAL_STEPS="); print_int(L); print("\n")
+    print("MAX_BIT_ERROR="); print_int(max_bit_err); print("\n")
+    print("PRE_FORGET_REC_ERR="); print_int(chk_err); print("\n")
+    print("STATE_BYTES=128 TAPE_BYTES=2097152 MEM_REDUCTION=16384x\n")
+    print("ZERO_TAPE_STATES="); print_int(tr.tape_states_stored); print("\n")
+    print("LOSS_INIT="); print_f64(tr.loss_init); print(" LOSS_FINAL="); print_f64(tr.loss_final); print("\n")
+    print("MAX_GRAD_DIFF="); print_f64(tr.max_grad_diff); print("\n")
+    print("MAX_REC_ERR_F64="); print_f64(tr.max_state_rec_err); print("\n")
+    print("CERTIFIED_NS="); print_int(cert_ns); print(" INDIRECT_NS="); print_int(ind_ns); print(" SPEEDUP="); print_f64(speedup); print("x\n")
+    println("NATR_SEDENION_REVERSIBLE_HIERARCHY_PASS")
+    0
+}

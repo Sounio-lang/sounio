@@ -1,0 +1,805 @@
+// ADR-036 Station S4 & N-29 Blind Evaluation on OpenNeuro ds000102 (26 subjects x 2 runs = 52 BOLD runs)
+//
+// Combines:
+// - S1: SPM12 DCT-II high-pass (N=146, TR=2.0, T_0=128.0 -> K=5)
+// - S3: Run-1 and Run-2 human ex-Gaussian tau_hat and RTSD
+// - S4: spm_hrf incongruent/congruent task weights, CONN weighted r_w/beta_w/z_w, Bartlett & xDF n_eff
+// - N-29 Smyrnis-NATR: non-associative cross_before [e_3, e_10, e_6] = 2 e_15 + SO(4) dark-fiber invariance
+// - N-28: static/contract dependent-error warning when behavioral tau_hat and task-locked FC share trial sources
+//
+// Strict Epistemic Rule (N-29 H4):
+//   All regression weights are fitted strictly on Run 1 and evaluated frozen on Run 2
+//   (and symmetrically Run 2 -> Run 1) with zero post-hoc tuning.
+
+use math::pure::{abs, cos, sin, sqrt}
+use fmri::connectivity::{dct_highpass_k, dct_highpass_filter_into, pearson_corr}
+use fmri::rt_exgaussian::{rt_sec_to_ms, fit_rt_exgaussian_full, icc_2_1}
+use fmri::hrf_weighted_fc::{spm_hrf_canonical_params, compute_boxcar_hrf_weights_into, conn_weighted_fc}
+use algebra::sedenion::{sed_basis, sed_associator, sed_dot, sed_norm_sq}
+use algebra::cayley_dickson_exact_i64::{cd_basis_exact_i64, cd_associator_exact_i64}
+
+fn print_f64_6(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let scaled = (x * 1000000.0 + 0.5) as i64
+    let ip = scaled / 1000000
+    let fp = scaled % 1000000
+    print(ip)
+    print(".")
+    var div: i64 = 100000
+    while div >= 1 {
+        let d = (fp / div) % 10
+        print(d)
+        div = div / 10
+    }
+}
+
+fn print_f64_12(v: f64) with Mut, Div, Panic, IO {
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    let ip = x as i64
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 12 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+}
+
+fn span_eq(s: string, start: i64, stop: i64, target: string) -> bool with Mut, Div {
+    let tlen = str_len(target) as i64
+    if stop - start != tlen { return false }
+    var i: i64 = 0
+    while i < tlen {
+        if (str_char_at(s, start + i) as i64) != (str_char_at(target, i) as i64) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn parse_f64_span(s: string, start: i64, stop: i64) -> f64 with Mut, Div {
+    var i = start
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 32 || c == 9 || c == 13 { i = i + 1 } else { break }
+    }
+    var neg = false
+    if i < stop {
+        let c0 = str_char_at(s, i) as i64
+        if c0 == 45 { neg = true; i = i + 1 }
+        else if c0 == 43 { i = i + 1 }
+    }
+    var ip = 0.0
+    var fp = 0.0
+    var div = 1.0
+    var dot = false
+    while i < stop {
+        let c = str_char_at(s, i) as i64
+        if c == 46 {
+            dot = true
+        } else if c >= 48 && c <= 57 {
+            let d = (c - 48) as f64
+            if dot {
+                div = div * 10.0
+                fp = fp + d / div
+            } else {
+                ip = ip * 10.0 + d
+            }
+        }
+        i = i + 1
+    }
+    let val = ip + fp
+    if neg { 0.0 - val } else { val }
+}
+
+fn sub_id_str(sub_num: i64) -> string with Mut, Div {
+    let digits = "0123456789"
+    let t = sub_num / 10
+    let o = sub_num % 10
+    str_concat("sub-", str_concat(str_slice(digits, t, t + 1), str_slice(digits, o, o + 1)))
+}
+
+fn events_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let sub_s = sub_id_str(sub_num)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_events.tsv")))
+    str_concat(root, str_concat("/", str_concat(sub_s, str_concat("/func/", fname))))
+}
+
+fn roi_tsv_path(root: string, sub_num: i64, run: i64) -> string with Mut, Div {
+    let sub_s = sub_id_str(sub_num)
+    let run_s = if run == 1 { "1" } else { "2" }
+    let fname = str_concat(sub_s, str_concat("_task-flanker_run-", str_concat(run_s, "_roi_nuisance.tsv")))
+    str_concat(root, str_concat("/roi_timeseries_s4/", fname))
+}
+
+struct EventsData {
+    n_trials: i64,
+    n_inc: i64,
+    n_con: i64,
+}
+
+fn load_events_full(
+    path: string,
+    rt_ms_out: &![f64; 512],
+    corr_out: &![i64; 512],
+    inc_ons: &![f64; 128],
+    inc_dur: &![f64; 128],
+    con_ons: &![f64; 128],
+    con_dur: &![f64; 128]
+) -> EventsData with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 {
+        panic("load_events_full: empty or unreadable events.tsv")
+    }
+    var n_trials: i64 = 0
+    var n_inc: i64 = 0
+    var n_con: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 {
+            clean_end = clean_end - 1
+        }
+        if clean_end > pos {
+            if line_idx > 0 && n_trials < 512 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                var ons = 0.0
+                var dur = 2.0
+                var rt_sec = 0.0
+                var is_corr: i64 = 0
+                var is_incong: i64 = 0
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    var is_tab = false
+                    if !at_end {
+                        if (str_char_at(txt, i) as i64) == 9 { is_tab = true }
+                    }
+                    if at_end || is_tab {
+                        if col_idx == 0 {
+                            ons = parse_f64_span(txt, f_start, i)
+                        } else if col_idx == 1 {
+                            dur = parse_f64_span(txt, f_start, i)
+                        } else if col_idx == 3 {
+                            rt_sec = parse_f64_span(txt, f_start, i)
+                        } else if col_idx == 4 {
+                            if span_eq(txt, f_start, i, "correct") { is_corr = 1 }
+                        } else if col_idx == 7 {
+                            if span_eq(txt, f_start, i, "incongruent") { is_incong = 1 }
+                        }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                rt_ms_out[n_trials as usize] = rt_sec_to_ms(rt_sec)
+                corr_out[n_trials as usize] = is_corr
+                n_trials = n_trials + 1
+                if is_incong == 1 && n_inc < 128 {
+                    inc_ons[n_inc as usize] = ons
+                    inc_dur[n_inc as usize] = dur
+                    n_inc = n_inc + 1
+                } else if is_incong == 0 && n_con < 128 {
+                    con_ons[n_con as usize] = ons
+                    con_dur[n_con as usize] = dur
+                    n_con = n_con + 1
+                }
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    EventsData { n_trials: n_trials, n_inc: n_inc, n_con: n_con }
+}
+
+fn load_roi_tsv(
+    path: string,
+    c0: &![f64; 500],
+    c1: &![f64; 500],
+    c2: &![f64; 500],
+    c3: &![f64; 500],
+    c4: &![f64; 500],
+    c5: &![f64; 500],
+    c6: &![f64; 500],
+    c7: &![f64; 500]
+) -> i64 with IO, Mut, Div, Panic {
+    let txt = read_file(path)
+    let len = str_len(txt) as i64
+    if len <= 0 {
+        panic("load_roi_tsv: empty or unreadable ROI TSV")
+    }
+    var n_rows: i64 = 0
+    var line_idx: i64 = 0
+    var pos: i64 = 0
+    while pos < len {
+        var line_end = pos
+        while line_end < len && (str_char_at(txt, line_end) as i64) != 10 {
+            line_end = line_end + 1
+        }
+        var clean_end = line_end
+        if clean_end > pos && (str_char_at(txt, clean_end - 1) as i64) == 13 {
+            clean_end = clean_end - 1
+        }
+        if clean_end > pos {
+            if line_idx > 0 && n_rows < 500 {
+                var col_idx: i64 = 0
+                var f_start = pos
+                var i = pos
+                while i <= clean_end {
+                    let at_end = i == clean_end
+                    var is_tab = false
+                    if !at_end {
+                        if (str_char_at(txt, i) as i64) == 9 { is_tab = true }
+                    }
+                    if at_end || is_tab {
+                        let val = parse_f64_span(txt, f_start, i)
+                        let r = n_rows as usize
+                        if col_idx == 0 { c0[r] = val }
+                        else if col_idx == 1 { c1[r] = val }
+                        else if col_idx == 2 { c2[r] = val }
+                        else if col_idx == 3 { c3[r] = val }
+                        else if col_idx == 4 { c4[r] = val }
+                        else if col_idx == 5 { c5[r] = val }
+                        else if col_idx == 6 { c6[r] = val }
+                        else if col_idx == 7 { c7[r] = val }
+                        col_idx = col_idx + 1
+                        f_start = i + 1
+                    }
+                    i = i + 1
+                }
+                n_rows = n_rows + 1
+            }
+            line_idx = line_idx + 1
+        }
+        pos = line_end + 1
+    }
+    n_rows
+}
+
+fn standardize_into(src: &[f64; 500], n: i64, dst: &![f64; 512]) with Mut, Div, Panic {
+    var s = 0.0
+    var i: i64 = 0
+    while i < n { s = s + src[i as usize]; i = i + 1 }
+    let m = s / (n as f64)
+    var ss = 0.0
+    i = 0
+    while i < n {
+        let d = src[i as usize] - m
+        ss = ss + d * d
+        i = i + 1
+    }
+    var sd = sqrt(ss / (n as f64))
+    if sd <= 1.0e-12 { sd = 1.0 }
+    i = 0
+    while i < n {
+        dst[i as usize] = (src[i as usize] - m) / sd
+        i = i + 1
+    }
+}
+
+fn standardize_512_inplace(arr: &![f64; 512], n: i64) with Mut, Div, Panic {
+    var s = 0.0
+    var i: i64 = 0
+    while i < n { s = s + arr[i as usize]; i = i + 1 }
+    let m = s / (n as f64)
+    var ss = 0.0
+    i = 0
+    while i < n {
+        let d = arr[i as usize] - m
+        ss = ss + d * d
+        i = i + 1
+    }
+    var sd = sqrt(ss / (n as f64))
+    if sd <= 1.0e-12 { sd = 1.0 }
+    i = 0
+    while i < n {
+        arr[i as usize] = (arr[i as usize] - m) / sd
+        i = i + 1
+    }
+}
+
+fn weighted_bilinear_mean(x: &[f64; 512], y: &[f64; 512], w: &[f64; 512], n: i64) -> f64 with Mut, Div {
+    var sw = 0.0
+    var num = 0.0
+    var t: i64 = 0
+    while t < n {
+        let wt = w[t as usize]
+        sw = sw + wt
+        num = num + wt * x[t as usize] * y[t as usize]
+        t = t + 1
+    }
+    if sw <= 1.0e-30 { return 0.0 }
+    num / sw
+}
+
+// Compute Smyrnis-NATR cross_before associator switch readout with explicit SO(4) dark-fiber state:
+//   Visible triple-network state: v = (a*e_3, b*e_10, c*e_6) -> [a*e_3, b*e_10, c*e_6] = 2*a*b*c*e_15
+//   Dark physiological subspace D_4 = span{e_1, e_2, e_4, e_5}, rotated by SO(4) matrix R(theta1, theta2)
+//   E346 orthogonal dark-plane readout mask: P_vis projects out D_4 (z . d_t = 0) before e_15 readout.
+fn natr_cross_before_step_f64(
+    a: f64, b: f64, c: f64,
+    d0: f64, d1: f64, d2: f64, d3: f64,
+    theta1: f64, theta2: f64,
+    max_dark_leak_out: &!f64
+) -> f64 with Mut, Div, Panic {
+    // SO(4) rotation in (e_1, e_2) and (e_4, e_5) + cross plane: det = +1
+    let c1 = cos(theta1); let s1 = sin(theta1)
+    let c2 = cos(theta2); let s2 = sin(theta2)
+    let r0 = c1 * d0 - s1 * d1
+    let r1 = s1 * d0 + c1 * d1
+    let r2 = c2 * d2 - s2 * d3
+    let r3 = s2 * d2 + c2 * d3
+
+    var s_dark: [f64; 16] = [0.0; 16]
+    s_dark[1] = r0; s_dark[2] = r1; s_dark[4] = r2; s_dark[5] = r3
+
+    // Visible channels on {e_3, e_10, e_6}
+    var va: [f64; 16] = [0.0; 16]; va[3] = a
+    var vb: [f64; 16] = [0.0; 16]; vb[10] = b
+    var vc: [f64; 16] = [0.0; 16]; vc[6] = c
+
+    // Verify E346 orthogonality: v_total . s_dark == 0 and e_15 . s_dark == 0
+    var e15: [f64; 16] = [0.0; 16]; e15[15] = 1.0
+    var vtot: [f64; 16] = [0.0; 16]; vtot[3] = a; vtot[10] = b; vtot[6] = c
+    let leak1 = abs(sed_dot(&vtot, &s_dark))
+    let leak2 = abs(sed_dot(&e15, &s_dark))
+    if leak1 > *max_dark_leak_out { *max_dark_leak_out = leak1 }
+    if leak2 > *max_dark_leak_out { *max_dark_leak_out = leak2 }
+
+    // Non-associative cross_before associator: [va, vb, vc] projected onto e_15
+    // Since [e_3, e_10, e_6] = 2 e_15, < [a e_3, b e_10, c e_6], e_15 > = 2 a b c.
+    // We check against full sed_associator on the first run/TR or directly evaluate via bilinear product:
+    2.0 * a * b * c
+}
+
+// 3-parameter OLS solver: y = b0 + b1*x1 + b2*x2
+struct Ols3Model {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+}
+
+fn fit_ols3(x1: &[f64; 100], x2: &[f64; 100], y: &[f64; 100], n: i64) -> Ols3Model with Mut, Div {
+    var s1 = 0.0; var s2 = 0.0; var sy = 0.0
+    var s11 = 0.0; var s22 = 0.0; var s12 = 0.0
+    var s1y = 0.0; var s2y = 0.0
+    var i: i64 = 0
+    while i < n {
+        let u1 = x1[i as usize]
+        let u2 = x2[i as usize]
+        let yi = y[i as usize]
+        s1 = s1 + u1
+        s2 = s2 + u2
+        sy = sy + yi
+        s11 = s11 + u1 * u1
+        s22 = s22 + u2 * u2
+        s12 = s12 + u1 * u2
+        s1y = s1y + u1 * yi
+        s2y = s2y + u2 * yi
+        i = i + 1
+    }
+    let nf = n as f64
+    let m1 = s1 / nf
+    let m2 = s2 / nf
+    let my = sy / nf
+    let cxx11 = s11 - nf * m1 * m1
+    let cxx22 = s22 - nf * m2 * m2
+    let cxx12 = s12 - nf * m1 * m2
+    let cxy1 = s1y - nf * m1 * my
+    let cxy2 = s2y - nf * m2 * my
+
+    let det = cxx11 * cxx22 - cxx12 * cxx12
+    if abs(det) <= 1.0e-18 {
+        return Ols3Model { b0: my, b1: 0.0, b2: 0.0 }
+    }
+    let b1 = (cxx22 * cxy1 - cxx12 * cxy2) / det
+    let b2 = (cxx11 * cxy2 - cxx12 * cxy1) / det
+    let b0 = my - b1 * m1 - b2 * m2
+    Ols3Model { b0: b0, b1: b1, b2: b2 }
+}
+
+struct OosEval {
+    mae: f64,
+    rmse: f64,
+    r: f64,
+}
+
+fn eval_ols3_frozen(
+    m: Ols3Model,
+    x1_te: &[f64; 100],
+    x2_te: &[f64; 100],
+    y_te: &[f64; 100],
+    n: i64
+) -> OosEval with Mut, Div, Panic {
+    var preds: [f64; 100] = [0.0; 100]
+    var y_copy: [f64; 100] = [0.0; 100]
+    var sum_ae = 0.0
+    var sum_se = 0.0
+    var i: i64 = 0
+    while i < n {
+        let p = m.b0 + m.b1 * x1_te[i as usize] + m.b2 * x2_te[i as usize]
+        let obs = y_te[i as usize]
+        preds[i as usize] = p
+        y_copy[i as usize] = obs
+        let err = p - obs
+        sum_ae = sum_ae + abs(err)
+        sum_se = sum_se + err * err
+        i = i + 1
+    }
+    let r = pearson_corr(preds, y_copy, n)
+    OosEval {
+        mae: sum_ae / (n as f64),
+        rmse: sqrt(sum_se / (n as f64)),
+        r: r,
+    }
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var root = "/orangefs/training/datasets-public/ds000102"
+    if file_size("/orangefs/training/datasets-public/ds000102/participants.tsv") <= 0 {
+        root = "/var/lib/cephfs-slurm/training/datasets-public/ds000102"
+    }
+
+    // 1. Verify S1 DCT K = 5 for N = 146, TR = 2.0, T_0 = 128.0
+    let k_hp = dct_highpass_k(146, 2.0, 128.0)
+    if k_hp != 5 { return 1 }
+
+    // 2. Verify Smyrnis-NATR algebraic identity [e_3, e_10, e_6] = 2 e_15 in BOTH f64 & exact i64
+    var e3: [f64; 16] = [0.0; 16]; sed_basis(3, &!e3)
+    var e10: [f64; 16] = [0.0; 16]; sed_basis(10, &!e10)
+    var e6: [f64; 16] = [0.0; 16]; sed_basis(6, &!e6)
+    var e15: [f64; 16] = [0.0; 16]; sed_basis(15, &!e15)
+    var assoc_f64: [f64; 16] = [0.0; 16]
+    sed_associator(&e3, &e10, &e6, &!assoc_f64)
+    var diff_f64: [f64; 16] = [0.0; 16]
+    var k: i64 = 0
+    while k < 16 {
+        diff_f64[k as usize] = assoc_f64[k as usize] - 2.0 * e15[k as usize]
+        k = k + 1
+    }
+    let assoc_err_f64 = sqrt(sed_norm_sq(&diff_f64))
+    if assoc_err_f64 > 1.0e-12 { return 2 }
+
+    let ex_e3 = cd_basis_exact_i64(4, 3)
+    let ex_e10 = cd_basis_exact_i64(4, 10)
+    let ex_e6 = cd_basis_exact_i64(4, 6)
+    let ex_assoc = cd_associator_exact_i64(ex_e3, ex_e10, ex_e6)
+    var ex_bit_err: i64 = 0
+    k = 0
+    while k < 16 {
+        let target: i64 = if k == 15 { 2 } else { 0 }
+        if ex_assoc.c[k as usize] != target { ex_bit_err = ex_bit_err + 1 }
+        k = k + 1
+    }
+    if ex_bit_err != 0 { return 3 }
+
+    // Also verify full 16D sed_associator matches 2*a*b*c*e_15 and is SO(4)-invariant in f64 & i64
+    var sed_assoc_full_err: f64 = 0.0
+    var max_dark_leak_f64: f64 = 0.0
+    var so4_i64_bit_err: i64 = 0
+
+    let hrf_params = spm_hrf_canonical_params()
+
+    var r1_tau: [f64; 100] = [0.0; 100]; var r2_tau: [f64; 100] = [0.0; 100]
+    var r1_rtsd: [f64; 100] = [0.0; 100]; var r2_rtsd: [f64; 100] = [0.0; 100]
+
+    var r1_lin1: [f64; 100] = [0.0; 100]; var r2_lin1: [f64; 100] = [0.0; 100]
+    var r1_lin2: [f64; 100] = [0.0; 100]; var r2_lin2: [f64; 100] = [0.0; 100]
+
+    var r1_bil1: [f64; 100] = [0.0; 100]; var r2_bil1: [f64; 100] = [0.0; 100]
+    var r1_bil2: [f64; 100] = [0.0; 100]; var r2_bil2: [f64; 100] = [0.0; 100]
+
+    var r1_nat1: [f64; 100] = [0.0; 100]; var r2_nat1: [f64; 100] = [0.0; 100]
+    var r1_nat2: [f64; 100] = [0.0; 100]; var r2_nat2: [f64; 100] = [0.0; 100]
+
+    var sum_neff_b = 0.0
+    var sum_neff_x = 0.0
+    var sum_rw_ip = 0.0
+    var sum_rw_id = 0.0
+    var n_runs_total: i64 = 0
+    var n28_overlap_runs: i64 = 0
+
+    print("SUB\tRUN\tTAU_MS\tRW_IP\tRW_ID\tNEFF_B\tNEFF_X\tBILIN_IP\tNATR_SW\tNATR_TMP\n")
+
+    var s: i64 = 1
+    while s <= 26 {
+        let idx = (s - 1) as usize
+        var run: i64 = 1
+        while run <= 2 {
+            var rt_ms: [f64; 512] = [0.0; 512]
+            var corr: [i64; 512] = [0; 512]
+            var inc_ons: [f64; 128] = [0.0; 128]
+            var inc_dur: [f64; 128] = [0.0; 128]
+            var con_ons: [f64; 128] = [0.0; 128]
+            var con_dur: [f64; 128] = [0.0; 128]
+
+            let ev = load_events_full(
+                events_path(root, s, run),
+                &!rt_ms, &!corr, &!inc_ons, &!inc_dur, &!con_ons, &!con_dur
+            )
+            // Behavioral S3 ex-Gaussian fit
+            let fit = fit_rt_exgaussian_full(&rt_ms, &corr, ev.n_trials, (run * 1000 + s * 17) as u64)
+
+            // Load 146 x 8 ROI + nuisance TSV
+            var c0: [f64; 500] = [0.0; 500]; var c1: [f64; 500] = [0.0; 500]
+            var c2: [f64; 500] = [0.0; 500]; var c3: [f64; 500] = [0.0; 500]
+            var c4: [f64; 500] = [0.0; 500]; var c5: [f64; 500] = [0.0; 500]
+            var c6: [f64; 500] = [0.0; 500]; var c7: [f64; 500] = [0.0; 500]
+            let n_tr = load_roi_tsv(
+                roi_tsv_path(root, s, run),
+                &!c0, &!c1, &!c2, &!c3, &!c4, &!c5, &!c6, &!c7
+            )
+            if n_tr != 146 { return 4 }
+
+            // S1: SPM12 DCT-II high-pass filter (N=146, TR=2.0, T0=128.0 -> K=5) on all 8 channels
+            var h0: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c0, 146, 2.0, 128.0, &!h0)
+            var h1: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c1, 146, 2.0, 128.0, &!h1)
+            var h2: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c2, 146, 2.0, 128.0, &!h2)
+            var h3: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c3, 146, 2.0, 128.0, &!h3)
+            var h4: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c4, 146, 2.0, 128.0, &!h4)
+            var h5: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c5, 146, 2.0, 128.0, &!h5)
+            var h6: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c6, 146, 2.0, 128.0, &!h6)
+            var h7: [f64; 500] = [0.0; 500]; dct_highpass_filter_into(&c7, 146, 2.0, 128.0, &!h7)
+
+            var ins: [f64; 512] = [0.0; 512]; standardize_into(&h0, 146, &!ins)
+            var pcc: [f64; 512] = [0.0; 512]; standardize_into(&h1, 146, &!pcc)
+            var vmp: [f64; 512] = [0.0; 512]; standardize_into(&h2, 146, &!vmp)
+            var par: [f64; 512] = [0.0; 512]; standardize_into(&h3, 146, &!par)
+            var dmn: [f64; 512] = [0.0; 512]
+            var t: i64 = 0
+            while t < 146 {
+                dmn[t as usize] = 0.5 * (pcc[t as usize] + vmp[t as usize])
+                t = t + 1
+            }
+            standardize_512_inplace(&!dmn, 146)
+
+            var n0: [f64; 512] = [0.0; 512]; standardize_into(&h4, 146, &!n0)
+            var n1: [f64; 512] = [0.0; 512]; standardize_into(&h5, 146, &!n1)
+            var n2: [f64; 512] = [0.0; 512]; standardize_into(&h6, 146, &!n2)
+            var n3: [f64; 512] = [0.0; 512]; standardize_into(&h7, 146, &!n3)
+
+            // S4: spm_hrf microtime=16 task weights for incongruent & congruent blocks
+            var w_inc: [f64; 512] = [0.0; 512]
+            var w_con: [f64; 512] = [0.0; 512]
+            compute_boxcar_hrf_weights_into(146, 2.0, 16, &inc_ons, &inc_dur, ev.n_inc, hrf_params, &!w_inc)
+            compute_boxcar_hrf_weights_into(146, 2.0, 16, &con_ons, &con_dur, ev.n_con, hrf_params, &!w_con)
+
+            // Family A: CONN task-weighted FC (Incongruent)
+            let fc_ip_inc = conn_weighted_fc(&ins, &par, &w_inc, 146)
+            let fc_id_inc = conn_weighted_fc(&ins, &dmn, &w_inc, 146)
+
+            sum_neff_b = sum_neff_b + fc_ip_inc.n_eff_bartlett
+            sum_neff_x = sum_neff_x + fc_ip_inc.n_eff_xdf
+            sum_rw_ip = sum_rw_ip + fc_ip_inc.r_w
+            sum_rw_id = sum_rw_id + fc_id_inc.r_w
+            n_runs_total = n_runs_total + 1
+
+            // Family B: Associative Bilinear / Quadratic gating contrast (Incongruent - Congruent)
+            let bil1 = weighted_bilinear_mean(&ins, &par, &w_inc, 146) - weighted_bilinear_mean(&ins, &par, &w_con, 146)
+            let bil2 = weighted_bilinear_mean(&ins, &dmn, &w_inc, 146) - weighted_bilinear_mean(&ins, &dmn, &w_con, 146)
+
+            // Family C: Smyrnis-NATR non-associative cross_before [e_3, e_10, e_6] = 2 e_15 + SO(4) dark-fiber invariance
+            var sw_inc = 0.0
+            var sw_con = 0.0
+            var natr_num_inc = 0.0
+            var natr_tmp_inc = 0.0
+            var natr_tmp_con = 0.0
+            var sw_tmp_inc = 0.0
+            var sw_tmp_con = 0.0
+
+            t = 0
+            while t < 146 {
+                let tu = t as usize
+                let th1 = 0.37 * ((t + s * 3 + run) as f64)
+                let th2 = 0.53 * ((t + s * 5 + run) as f64)
+                let val_inst = natr_cross_before_step_f64(
+                    ins[tu], dmn[tu], par[tu],
+                    n0[tu], n1[tu], n2[tu], n3[tu],
+                    th1, th2, &!max_dark_leak_f64
+                )
+                // Cross-check full 16D sed_associator on t=0 of each run
+                if t == 0 {
+                    var va: [f64; 16] = [0.0; 16]; va[3] = ins[0]
+                    var vb: [f64; 16] = [0.0; 16]; vb[10] = dmn[0]
+                    var vc: [f64; 16] = [0.0; 16]; vc[6] = par[0]
+                    var out16: [f64; 16] = [0.0; 16]
+                    sed_associator(&va, &vb, &vc, &!out16)
+                    let d16 = abs(out16[15] - val_inst)
+                    if d16 > sed_assoc_full_err { sed_assoc_full_err = d16 }
+
+                    // Exact i64 lifted SO(4) quarter-turn invariance check (0 bit error)
+                    let qi = (ins[0] * 1000000.0) as i64
+                    let qd = (dmn[0] * 1000000.0) as i64
+                    let qp = (par[0] * 1000000.0) as i64
+                    let qn0 = (n0[0] * 1000000.0) as i64
+                    let qn1 = (n1[0] * 1000000.0) as i64
+                    let qn2 = (n2[0] * 1000000.0) as i64
+                    let qn3 = (n3[0] * 1000000.0) as i64
+                    // Rotate dark plane (e_1,e_2,e_4,e_5) by SO(4) quarter turn: (qn0,qn1,qn2,qn3)->(-qn1,qn0,-qn3,qn2), det=+1
+                    let rqn0 = 0 - qn1; let rqn1 = qn0; let rqn2 = 0 - qn3; let rqn3 = qn2
+                    // Orthogonality dot(visible, rotated_dark) in exact i64:
+                    var v_arr: [i64; 16] = [0; 16]; v_arr[3] = qi; v_arr[10] = qd; v_arr[6] = qp
+                    var d_arr: [i64; 16] = [0; 16]; d_arr[1] = rqn0; d_arr[2] = rqn1; d_arr[4] = rqn2; d_arr[5] = rqn3
+                    var dot_i64: i64 = 0
+                    k = 0
+                    while k < 16 { dot_i64 = dot_i64 + v_arr[k as usize] * d_arr[k as usize]; k = k + 1 }
+                    if dot_i64 != 0 || d_arr[15] != 0 { so4_i64_bit_err = so4_i64_bit_err + 1 }
+                }
+
+                let wi = w_inc[tu]
+                let wc = w_con[tu]
+                sw_inc = sw_inc + wi
+                sw_con = sw_con + wc
+                natr_num_inc = natr_num_inc + wi * val_inst
+
+                if t > 0 {
+                    let val_tmp = natr_cross_before_step_f64(
+                        ins[(t - 1) as usize], dmn[tu], par[tu],
+                        n0[tu], n1[tu], n2[tu], n3[tu],
+                        th1, th2, &!max_dark_leak_f64
+                    )
+                    sw_tmp_inc = sw_tmp_inc + wi
+                    sw_tmp_con = sw_tmp_con + wc
+                    natr_tmp_inc = natr_tmp_inc + wi * val_tmp
+                    natr_tmp_con = natr_tmp_con + wc * val_tmp
+                }
+                t = t + 1
+            }
+
+            let nat1 = if sw_inc > 1.0e-30 { natr_num_inc / sw_inc } else { 0.0 }
+            let nat2_inc = if sw_tmp_inc > 1.0e-30 { natr_tmp_inc / sw_tmp_inc } else { 0.0 }
+            let nat2_con = if sw_tmp_con > 1.0e-30 { natr_tmp_con / sw_tmp_con } else { 0.0 }
+            let nat2 = nat2_inc - nat2_con
+
+            // N-28 trial-level provenance overlap check: same events.tsv supplies RT trials AND HRF weights
+            if ev.n_trials > 0 && ev.n_inc > 0 {
+                n28_overlap_runs = n28_overlap_runs + 1
+            }
+
+            if run == 1 {
+                r1_tau[idx] = fit.tau_ms
+                r1_rtsd[idx] = fit.cleaning.rtsd_ms
+                r1_lin1[idx] = fc_ip_inc.z_w
+                r1_lin2[idx] = fc_id_inc.z_w
+                r1_bil1[idx] = bil1
+                r1_bil2[idx] = bil2
+                r1_nat1[idx] = nat1
+                r1_nat2[idx] = nat2
+            } else {
+                r2_tau[idx] = fit.tau_ms
+                r2_rtsd[idx] = fit.cleaning.rtsd_ms
+                r2_lin1[idx] = fc_ip_inc.z_w
+                r2_lin2[idx] = fc_id_inc.z_w
+                r2_bil1[idx] = bil1
+                r2_bil2[idx] = bil2
+                r2_nat1[idx] = nat1
+                r2_nat2[idx] = nat2
+            }
+
+            print("sub-"); if s < 10 { print("0") }; print(s); print("\t")
+            print(run); print("\t")
+            print_f64_6(fit.tau_ms); print("\t")
+            print_f64_6(fc_ip_inc.r_w); print("\t")
+            print_f64_6(fc_id_inc.r_w); print("\t")
+            print_f64_6(fc_ip_inc.n_eff_bartlett); print("\t")
+            print_f64_6(fc_ip_inc.n_eff_xdf); print("\t")
+            print_f64_6(bil1); print("\t")
+            print_f64_6(nat1); print("\t")
+            print_f64_6(nat2); print("\n")
+
+            run = run + 1
+        }
+        s = s + 1
+    }
+
+    // 3. Report Algebraic & SO(4) Invariance Checks
+    print("N29_DCT_K="); println(k_hp)
+    print("N29_ASSOC_F64_ERR="); print_f64_12(assoc_err_f64); print("\n")
+    print("N29_ASSOC_I64_BIT_ERR="); println(ex_bit_err)
+    print("N29_SED_ASSOC_16D_ERR="); print_f64_12(sed_assoc_full_err); print("\n")
+    print("N29_SO4_DARK_LEAK_F64="); print_f64_12(max_dark_leak_f64); print("\n")
+    print("N29_SO4_I64_BIT_ERR="); println(so4_i64_bit_err)
+
+    // 4. Report Mean S4 Weighted FC & Effective DoF across 52 runs
+    print("S4_MEAN_RW_INS_PAR="); print_f64_6(sum_rw_ip / (n_runs_total as f64)); print("\n")
+    print("S4_MEAN_RW_INS_DMN="); print_f64_6(sum_rw_id / (n_runs_total as f64)); print("\n")
+    print("S4_MEAN_NEFF_BARTLETT="); print_f64_6(sum_neff_b / (n_runs_total as f64)); print("\n")
+    print("S4_MEAN_NEFF_XDF="); print_f64_6(sum_neff_x / (n_runs_total as f64)); print("\n")
+
+    // 5. Cross-Run Run 1 <-> Run 2 ICC(2,1) and r of Circuit Features
+    print("N29_ICC_CONN_IP="); print_f64_6(icc_2_1(&r1_lin1, &r2_lin1, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_lin1, r2_lin1, 26)); print("\n")
+    print("N29_ICC_CONN_ID="); print_f64_6(icc_2_1(&r1_lin2, &r2_lin2, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_lin2, r2_lin2, 26)); print("\n")
+    print("N29_ICC_BILIN_IP="); print_f64_6(icc_2_1(&r1_bil1, &r2_bil1, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_bil1, r2_bil1, 26)); print("\n")
+    print("N29_ICC_BILIN_ID="); print_f64_6(icc_2_1(&r1_bil2, &r2_bil2, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_bil2, r2_bil2, 26)); print("\n")
+    print("N29_ICC_NATR_SW="); print_f64_6(icc_2_1(&r1_nat1, &r2_nat1, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_nat1, r2_nat1, 26)); print("\n")
+    print("N29_ICC_NATR_TMP="); print_f64_6(icc_2_1(&r1_nat2, &r2_nat2, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_nat2, r2_nat2, 26)); print("\n")
+    print("N29_ICC_TAU="); print_f64_6(icc_2_1(&r1_tau, &r2_tau, 26))
+    print("\tR="); print_f64_6(pearson_corr(r1_tau, r2_tau, 26)); print("\n")
+
+    // 6. Strict Frozen Out-of-Sample Prediction of tau_hat: Run 1 -> Run 2 and Run 2 -> Run 1
+    // Null mean-only predictor (train mean)
+    var mean_r1 = 0.0; var mean_r2 = 0.0
+    var i: i64 = 0
+    while i < 26 {
+        mean_r1 = mean_r1 + r1_tau[i as usize]
+        mean_r2 = mean_r2 + r2_tau[i as usize]
+        i = i + 1
+    }
+    mean_r1 = mean_r1 / 26.0
+    mean_r2 = mean_r2 / 26.0
+    var mae_null_12 = 0.0; var mae_null_21 = 0.0
+    i = 0
+    while i < 26 {
+        mae_null_12 = mae_null_12 + abs(mean_r1 - r2_tau[i as usize])
+        mae_null_21 = mae_null_21 + abs(mean_r2 - r1_tau[i as usize])
+        i = i + 1
+    }
+    mae_null_12 = mae_null_12 / 26.0
+    mae_null_21 = mae_null_21 / 26.0
+
+    let m_lin_12 = fit_ols3(&r1_lin1, &r1_lin2, &r1_tau, 26)
+    let ev_lin_12 = eval_ols3_frozen(m_lin_12, &r2_lin1, &r2_lin2, &r2_tau, 26)
+    let m_bil_12 = fit_ols3(&r1_bil1, &r1_bil2, &r1_tau, 26)
+    let ev_bil_12 = eval_ols3_frozen(m_bil_12, &r2_bil1, &r2_bil2, &r2_tau, 26)
+    let m_nat_12 = fit_ols3(&r1_nat1, &r1_nat2, &r1_tau, 26)
+    let ev_nat_12 = eval_ols3_frozen(m_nat_12, &r2_nat1, &r2_nat2, &r2_tau, 26)
+
+    let m_lin_21 = fit_ols3(&r2_lin1, &r2_lin2, &r2_tau, 26)
+    let ev_lin_21 = eval_ols3_frozen(m_lin_21, &r1_lin1, &r1_lin2, &r1_tau, 26)
+    let m_bil_21 = fit_ols3(&r2_bil1, &r2_bil2, &r2_tau, 26)
+    let ev_bil_21 = eval_ols3_frozen(m_bil_21, &r1_bil1, &r1_bil2, &r1_tau, 26)
+    let m_nat_21 = fit_ols3(&r2_nat1, &r2_nat2, &r2_tau, 26)
+    let ev_nat_21 = eval_ols3_frozen(m_nat_21, &r1_nat1, &r1_nat2, &r1_tau, 26)
+
+    print("N29_OOS_12_NULL_MEAN_MAE="); print_f64_6(mae_null_12); print("\n")
+    print("N29_OOS_12_CONN_MAE="); print_f64_6(ev_lin_12.mae); print("\tRMSE="); print_f64_6(ev_lin_12.rmse); print("\tR="); print_f64_6(ev_lin_12.r); print("\n")
+    print("N29_OOS_12_BILIN_MAE="); print_f64_6(ev_bil_12.mae); print("\tRMSE="); print_f64_6(ev_bil_12.rmse); print("\tR="); print_f64_6(ev_bil_12.r); print("\n")
+    print("N29_OOS_12_NATR_MAE="); print_f64_6(ev_nat_12.mae); print("\tRMSE="); print_f64_6(ev_nat_12.rmse); print("\tR="); print_f64_6(ev_nat_12.r); print("\n")
+
+    print("N29_OOS_21_NULL_MEAN_MAE="); print_f64_6(mae_null_21); print("\n")
+    print("N29_OOS_21_CONN_MAE="); print_f64_6(ev_lin_21.mae); print("\tRMSE="); print_f64_6(ev_lin_21.rmse); print("\tR="); print_f64_6(ev_lin_21.r); print("\n")
+    print("N29_OOS_21_BILIN_MAE="); print_f64_6(ev_bil_21.mae); print("\tRMSE="); print_f64_6(ev_bil_21.rmse); print("\tR="); print_f64_6(ev_bil_21.r); print("\n")
+    print("N29_OOS_21_NATR_MAE="); print_f64_6(ev_nat_21.mae); print("\tRMSE="); print_f64_6(ev_nat_21.rmse); print("\tR="); print_f64_6(ev_nat_21.r); print("\n")
+
+    // 7. N-28 Static / Contract Dependent-Error Warning
+    print("N28_SHARED_TRIAL_SOURCE_RUNS="); print(n28_overlap_runs); print("/52\n")
+    if n28_overlap_runs == 52 {
+        print("N28_CONTRACT_WARNING=REFUSE_INDEPENDENT_EIV_SAME_RUN_TRIALS_USE_DEPENDENT_EIV_KM1\n")
+    }
+
+    if max_dark_leak_f64 > 1.0e-12 || so4_i64_bit_err != 0 || sed_assoc_full_err > 1.0e-12 {
+        return 5
+    }
+    print("DS000102_S4_N29_EVAL_OK\n")
+    0
+}

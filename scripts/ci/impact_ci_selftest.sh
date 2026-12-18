@@ -176,6 +176,44 @@ live="$(cd "$ROOT_DIR" && CI_EVENT_NAME=pull_request \
       CI_BASE_SHA="$root_commit" CI_HEAD_SHA=HEAD "$CLASSIFIER")"
 expect "$live" full true
 
+# Out-of-date PR (with strict branch-up-to-date off) and its merge_group entry:
+# main advancing with a compiler change must not leak into a docs-only PR's
+# diff classification, and merge_group classifies merge(main_now, pr_head).
+mq_diff_dir="$(mktemp -d)"
+(
+  set -e
+  cd "$mq_diff_dir"
+  G=(-c user.name=t -c user.email=t@t)
+  git init -q -b main .
+  mkdir -p self-hosted docs
+  echo 'fn main() {}' >self-hosted/c.sio
+  echo 'doc v1' >docs/d.md
+  git add -A; git "${G[@]}" commit -q -m base
+  base=$(git rev-parse HEAD)
+  git checkout -q -b pr "$base"
+  echo 'doc v2' >docs/d.md
+  git add -A; git "${G[@]}" commit -q -m pr-docs
+  pr_head=$(git rev-parse HEAD)
+  git checkout -q main
+  echo 'fn main() { 1 }' >self-hosted/c.sio
+  git add -A; git "${G[@]}" commit -q -m main-compiler
+  main_now=$(git rev-parse HEAD)
+  pr_out="$(CI_EVENT_NAME=pull_request CI_BASE_SHA="$main_now" CI_HEAD_SHA="$pr_head" CI_REUSE_DISABLE=1 "$CLASSIFIER")"
+  expect "$pr_out" docs true
+  expect "$pr_out" compiler false
+  expect "$pr_out" policy_compiler false
+  expect "$pr_out" full false
+  git checkout -q --detach "$main_now"
+  git "${G[@]}" merge -q --no-ff -m "Merge queue" "$pr_head"
+  mq_head=$(git rev-parse HEAD)
+  mq_out="$(CI_EVENT_NAME=merge_group CI_BASE_SHA="$main_now" CI_HEAD_SHA="$mq_head" "$CLASSIFIER")"
+  expect "$mq_out" docs true
+  expect "$mq_out" compiler false
+  expect "$mq_out" policy_compiler false
+  expect "$mq_out" full false
+)
+rm -rf "$mq_diff_dir"
+
 # Optional shell-only boundary leaves the default evaluator tests intact.
 if [[ "${1:-}" == "--classifier-only" ]]; then
   echo "impact-ci-selftest: classifier controls PASS"
@@ -210,7 +248,7 @@ json_sub() {
   printf '%s' "$out"
 }
 
-good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"madaros-corpus-regression":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+good_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"false","tests":"false","sio":"false","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"skipped"},"madaros-corpus-regression":{"result":"skipped"},"gate-wave-0":{"result":"skipped"},"sounio-lint":{"result":"skipped"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 # Both nightly signals pinned, like every other check below: a skipped
 # r6-corpus-sweep is only correct off the nightly cadence, and
 # is_nightly() (evaluate_ci_decision.py) treats GITHUB_EVENT_NAME=schedule and
@@ -245,7 +283,7 @@ if NEEDS_JSON="$boot_sel" GITHUB_EVENT_NAME=push NIGHTLY_INPUT=false python3 "$D
   exit 1
 fi
 
-compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"native-linux-regressions":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-regressions":{"result":"success"},"scientific-reference-controls":{"result":"success"},"current-source-madaros":{"result":"success"},"sco-current-source":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+compiler_needs='{"impact":{"outputs":{"compiler":"true","runtime":"false","stdlib":"false","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"success"},"native-linux-regressions":{"result":"success"},"source-bootstrap-selfhost-linux-x86_64":{"result":"success"},"source-bootstrap-regressions":{"result":"success"},"scientific-reference-controls":{"result":"success"},"current-source-madaros":{"result":"success"},"sco-current-source":{"result":"success"},"madaros-current-source-deref-f64":{"result":"failure"},"native-selfhost-macos-arm64":{"result":"success"},"full-test-suite":{"result":"success"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"gate-wave-0":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$compiler_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted failed current-source Madaros gate" >&2
   exit 1
@@ -359,7 +397,7 @@ NEEDS_JSON="$slow_skipped" GITHUB_EVENT_NAME=workflow_dispatch NIGHTLY_INPUT=fal
 
 node "$ROOT_DIR/scripts/ci/ci_decision_contract.mjs" "$ROOT_DIR" --selftest
 
-stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
+stdlib_needs='{"impact":{"outputs":{"compiler":"false","runtime":"false","stdlib":"true","tests":"false","sio":"true","lean":"false","website":"false","full":"false"}},"contracts":{"result":"success"},"fast-checks":{"result":"success"},"gen2-merge-lane-gate":{"result":"success"},"native-selfhost-linux-x86_64":{"result":"skipped"},"native-linux-regressions":{"result":"skipped"},"source-bootstrap-selfhost-linux-x86_64":{"result":"skipped"},"source-bootstrap-regressions":{"result":"skipped"},"scientific-reference-controls":{"result":"skipped"},"current-source-madaros":{"result":"skipped"},"sco-current-source":{"result":"skipped"},"madaros-current-source-deref-f64":{"result":"skipped"},"native-selfhost-macos-arm64":{"result":"skipped"},"full-test-suite":{"result":"skipped"},"madaros-witness-gate":{"result":"success"},"madaros-corpus-regression":{"result":"success"},"sounio-lint":{"result":"success"},"lean-proofs":{"result":"skipped"},"bootstrap-proofs":{"result":"skipped"},"website":{"result":"skipped"},"r6-corpus-sweep":{"result":"skipped"},"slow-lane":{"result":"skipped"}}'
 if NEEDS_JSON="$stdlib_needs" python3 "$DECISION" >/dev/null 2>&1; then
   echo "impact-ci-selftest: decision accepted stdlib suite without native compiler/full suite" >&2
   exit 1

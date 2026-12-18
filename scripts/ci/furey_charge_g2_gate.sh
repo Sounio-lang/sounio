@@ -6,7 +6,7 @@ export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 SOUC="${SOUNIO_TEST_SOUC_BIN:-./bin/souc}"
 run_souc() { if [ "$SOUC" = "./bin/souc" ]; then ./bin/souc run "$1" 2>/dev/null; else
-  "$SOUC" "$1" "$WORK/c.elf" >/dev/null 2>&1; chmod +x "$WORK/c.elf"; "$WORK/c.elf" 2>/dev/null; fi }
+  SOUNIO_SOUC_ENGINE=lean_single "$SOUC" "$1" "$WORK/c.elf" >/dev/null 2>&1; chmod +x "$WORK/c.elf"; "$WORK/c.elf" 2>/dev/null; fi }
 run_souc tests/run-pass/furey_charge_g2.sio | grep -E '^(WITT_OK|COMM_NONZERO|CHARGE_OK|FUREYCHARGE)' | sort > "$WORK/souc.txt"
 python3 scripts/research/furey_charge_g2_oracle.py | grep -E '^(WITT_OK|COMM_NONZERO|CHARGE_OK|FUREYCHARGE)' | sort > "$WORK/py.txt"
 diff -q "$WORK/souc.txt" "$WORK/py.txt" >/dev/null || { echo "MISMATCH:"; diff "$WORK/souc.txt" "$WORK/py.txt"; echo "furey charge gate: FAIL"; exit 1; }

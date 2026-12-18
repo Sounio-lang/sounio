@@ -1,0 +1,109 @@
+//@ run-pass
+//@ expect-stdout: ALL PASS
+
+//! Integration test importing stdlib/ssm/stiefel_ac_pireus and stdlib/snn/stiefel_zd_gate.
+
+use ssm::stiefel_ac_pireus::{
+    ssm_stiefel_abs, ssm_sed_norm_sq, ssm_pireus_orbit_phase,
+    ssm_stiefel_project_zd, ssm_stiefel_kernel_probe,
+    ssm_ac_merge, ssm_cohomological_ttl1_step,
+    ssm_left_mul_matrix, ssm_kretikos_cov16_congruence,
+    ssm_kretikos_quad16, ssm_kretikos_correlated_gap
+}
+use snn::stiefel_zd_gate::{
+    snn_stiefel_zd_forward, snn_stiefel_zd_bptt_theta,
+    snn_ac_merge_forward, snn_ac_merge_bptt_alpha
+}
+
+fn main() -> i32 with IO, Correlated, Mut, Div {
+    // 1. Moreno-Stiefel V_2(R^7) ZD projection + 4D orthogonal kernel probe
+    let xa: [f64; 7] = [1.0, 0.5, -0.25, 0.3, 0.1, -0.4, 0.2]
+    let xb: [f64; 7] = [-0.3, 0.8, 0.4, -0.2, 0.5, 0.1, -0.6]
+    var u: [f64; 7] = [0.0; 7]
+    var v: [f64; 7] = [0.0; 7]
+    var azd: [f64; 16] = [0.0; 16]
+    var h_ker: [f64; 16] = [0.0; 16]
+    ssm_stiefel_project_zd(&xa, &xb, &!u, &!v, &!azd)
+    let w_raw: [f64; 7] = [0.2, -0.7, 0.3, 0.9, -0.1, 0.4, 0.6]
+    let ker_res = ssm_stiefel_kernel_probe(&u, &v, &w_raw, &!h_ker)
+    if ker_res >= 1e-24 { return 1 }
+
+    // 2. PIREUS N2 TTL-1 on 0x2b75 (e1+e4) and 0x6a60 (e1+e2)
+    var a_2b75: [f64; 16] = [0.0; 16]; a_2b75[1] = 1.0; a_2b75[4] = 1.0
+    var h_ttl: [f64; 16] = [0.2, -0.3, 0.4, -0.5, 0.6, -0.1, 0.2, -0.3, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let n1 = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(1), &a_2b75, &!h_ttl)
+    let n2 = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(1), &a_2b75, &!h_ttl)
+    if n1 <= 0.0 || n2 != 0.0 { return 2 }
+
+    var a_6a60: [f64; 16] = [0.0; 16]; a_6a60[1] = 1.0; a_6a60[2] = 1.0
+    var h_6a60: [f64; 16] = [0.2, -0.3, 0.4, -0.5, 0.6, -0.1, 0.2, -0.3, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8]
+    let p1 = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(11), &a_6a60, &!h_6a60)
+    let p2 = ssm_cohomological_ttl1_step(ssm_pireus_orbit_phase(11), &a_6a60, &!h_6a60)
+    if p1 <= 0.0 || p2 != 0.0 { return 3 }
+
+    // 3. AC-SSM differentiable parenthesization merge + BPTT alpha FD check
+    var u16: [f64; 16] = [0.0; 16]; u16[1] = 1.0; u16[13] = 0.8
+    var m16: [f64; 16] = [0.0; 16]; m16[1] = 0.9; m16[13] = 1.1
+    var v16: [f64; 16] = [0.0; 16]; v16[2] = 1.0; v16[5] = 0.4
+    var tgt: [f64; 16] = [0.0; 16]; tgt[3] = 0.5; tgt[10] = -0.4
+    let alpha0: f64 = 0.35
+    let eps: f64 = 1e-6
+    var out_a: [f64; 16] = [0.0; 16]
+    var out_ap: [f64; 16] = [0.0; 16]
+    var out_am: [f64; 16] = [0.0; 16]
+    var dout: [f64; 16] = [0.0; 16]
+    snn_ac_merge_forward(0x2b75, &u16, &m16, &v16, alpha0, &!out_a)
+    var i: i64 = 0
+    while i < 16 { dout[i] = out_a[i] - tgt[i]; i = i + 1 }
+    let ga = snn_ac_merge_bptt_alpha(0x2b75, &u16, &m16, &v16, &dout)
+    ssm_ac_merge(0x2b75, &u16, &m16, &v16, alpha0 + eps, &!out_ap)
+    ssm_ac_merge(0x2b75, &u16, &m16, &v16, alpha0 - eps, &!out_am)
+    var dp: [f64; 16] = [0.0; 16]
+    var dm: [f64; 16] = [0.0; 16]
+    i = 0
+    while i < 16 { dp[i] = out_ap[i] - tgt[i]; dm[i] = out_am[i] - tgt[i]; i = i + 1 }
+    let gfd = (0.5 * ssm_sed_norm_sq(&dp) - 0.5 * ssm_sed_norm_sq(&dm)) / (2.0 * eps)
+    if ssm_stiefel_abs(ga - gfd) >= 1e-5 { return 4 }
+
+    // 4. Stiefel-ZD BPTT theta check
+    let h0: [f64; 16] = [0.2, -0.4, 0.5, -0.1, 0.3, -0.6, 0.25, 0.15, -0.35, 0.45, -0.2, 0.3, -0.5, 0.1, 0.4, -0.25]
+    var x1: [f64; 16] = [0.0; 16]; x1[1] = 0.3; x1[9] = -0.2
+    var x2: [f64; 16] = [0.0; 16]; x2[4] = -0.25; x2[12] = 0.35
+    var h1: [f64; 16] = [0.0; 16]
+    var h2: [f64; 16] = [0.0; 16]
+    snn_stiefel_zd_forward(0.75, &h0, &x1, &x2, &!h1, &!h2)
+    let g_theta = snn_stiefel_zd_bptt_theta(0.75, &h0, &x1, &h2)
+    if ssm_stiefel_abs(g_theta) < 1e-6 { return 5 }
+
+    // 5. Kretikos-SSM 16x16 covariance congruence + ZD subspace variance collapse + correlated gap
+    var l_mat: [f64; 256] = [0.0; 256]
+    var s0_zd: [f64; 256] = [0.0; 256]
+    var s0_eye: [f64; 256] = [0.0; 256]
+    var q0: [f64; 256] = [0.0; 256]
+    var s1_zd: [f64; 256] = [0.0; 256]
+    var s1_eye: [f64; 256] = [0.0; 256]
+    ssm_left_mul_matrix(0, &azd, &!l_mat)
+    i = 0
+    while i < 16 {
+        s0_eye[i * 16 + i] = 1.0
+        var j: i64 = 0
+        while j < 16 {
+            s0_zd[i * 16 + j] = h_ker[i] * h_ker[j]
+            j = j + 1
+        }
+        i = i + 1
+    }
+    ssm_kretikos_cov16_congruence(&l_mat, &s0_zd, &q0, &!s1_zd)
+    ssm_kretikos_cov16_congruence(&l_mat, &s0_eye, &q0, &!s1_eye)
+    var w_probe: [f64; 16] = [0.0; 16]
+    w_probe[0] = 1.0; w_probe[3] = 0.5; w_probe[11] = -0.4
+    let q_erased = ssm_kretikos_quad16(&w_probe, &s1_zd)
+    let q_surv = ssm_kretikos_quad16(&w_probe, &s1_eye)
+    let gap = ssm_kretikos_correlated_gap(0.4, 0.6, 0.85)
+    if gap <= 0.4 { return 6 }
+    if ssm_stiefel_abs(q_erased) > 1e-14 { return 7 }
+    if q_surv <= 0.1 { return 8 }
+
+    println("ALL PASS")
+    0
+}

@@ -322,7 +322,7 @@ dps_compile_diagnostics() {
   elif [[ "$engine" == "madaros" ]]; then drv="$MADAROS_BIN"
   else drv="$LEAN_SINGLE_BIN"; fi
   if [[ "$drv" == "$SHIM" ]]; then
-    "${SOUNIO_SEQ_LEANSINGLE_ELF:-$ROOT_DIR/bin/souc-linux-x86_64}" "$src" "$tmp" 2>&1 || true
+    "${SOUNIO_SEQ_LEANSINGLE_ELF:-$ROOT_DIR/bin/souc-lean-single-x86_64}" "$src" "$tmp" 2>&1 || true
   else
     "$drv" compile "$src" -o "$tmp" 2>&1 || true
   fi

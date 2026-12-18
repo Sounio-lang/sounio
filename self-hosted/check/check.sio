@@ -6,6 +6,11 @@
 // Methods return (Checker, ...) to thread state through value semantics.
 
 use io::env::{read_env}
+use ssm::natr_sedenion::{sedenion_basis_associator, sedenion_probe_leakage_residual, natr_signed_masks_valid, natr_orthogonal_masks_valid}
+use algebra::sedenion_adaptation::{
+    sedenion_annihilation_residual, sedenion_signed_masks_valid, sedenion_recurrence_bad_output,
+    sedenion_so4_plan_status, sedenion_so4_macro_ergodic_det_i64, sedenion_boxkite_cms_status,
+}
 use check::refinement::*
 use check::gradient_topology::{GTT_QUERY_SEEN}
 use check::types::*
@@ -1754,6 +1759,22 @@ struct NsFnDefNode {
     next: Option<Box<NsFnDefNode> >,
 }
 
+// A call-site E230 obligation. The two signed masks name the callee's
+// Knowledge-parameter symbols appearing in each operand. The body summary
+// records the requirement even when those symbols are distinct in the callee;
+// a caller may pass the same source for both positions.
+struct NsObligationNode {
+    sig_id: i64,
+    op: BinaryOp,
+    left_pos: i64,
+    left_neg: i64,
+    right_pos: i64,
+    right_neg: i64,
+    span_start: i64,
+    span_end: i64,
+    next: Option<Box<NsObligationNode> >,
+}
+
 struct NsSumVal {
     ns_valid: i64,
     ns_pos: i64,
@@ -1780,6 +1801,26 @@ var NS_SUM_KS_VALID: [i64; 65536] = [0; 65536]
 var NS_SUM_KS_MASK: [i64; 65536] = [0; 65536]
 var NS_SUM_KS_OWN: [i64; 65536] = [0; 65536]
 var NS_FN_DEF_HEAD: Option<Box<NsFnDefNode> > = None
+let NS_SUM_OBL_CAP: i64 = 64
+var NS_SUM_OBL_COUNT: [i64; 65536] = [0; 65536]
+var NS_SUM_OBL_OVERFLOW: [i64; 65536] = [0; 65536]
+var NS_SUM_OBL_HEAD: Option<Box<NsObligationNode> > = None
+
+// During ordinary function-body checking, parameters use real singleton
+// handles in the same NS domain, but their handles are marked here so the
+// body gate can defer parameter-only reuse to the summary/call boundary.
+var NS_BODY_PARAM_ACTIVE: bool = false
+var NS_BODY_PARAM_SET: i64 = 0
+// The by-value compatibility spine has no safe call-site obligation discharge.
+// Keep its pre-E230 body refusal active while the in-place spine defers
+// parameter-only operands to the canonical call-site checker.
+var NS_VALUE_SPINE_BODY_ACTIVE: bool = false
+
+// The summary evaluator is recursive. This small depth-indexed owner lets
+// binary/call expression helpers publish obligations to the summary currently
+// being evaluated without threading a large signature identifier through the
+// expression spine.
+var NS_SUM_ACTIVE_SIG: [i64; 32] = [-1; 32]
 
 // Summary evaluator flat stacks (keeps ns_sum_eval_* frames tiny).
 let NS_SUM_ENV_CAP: i64 = 512
@@ -1847,8 +1888,79 @@ var NS_FBR_KS: [i64; 64] = [0; 64]
 fn ns_summary_reset() with Mut {
     NS_SUMMARY_GEN = NS_SUMMARY_GEN + 1
     NS_FN_DEF_HEAD = None
+    NS_SUM_OBL_HEAD = None
     NS_SUM_ENV_TOP = 0
     NS_SUM_FLD_TOP = 0
+}
+
+fn ns_summary_obligation_clear(sig_id: i64) with Mut, Panic, Div {
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    NS_SUM_OBL_COUNT[sig_id as usize] = 0
+    NS_SUM_OBL_OVERFLOW[sig_id as usize] = 0
+}
+
+// Publish a parameter-only requirement to the currently evaluated summary.
+// The summary evaluator has already widened any local/fresh/unsupported source
+// away from this path; keeping that distinction here is what preserves the
+// existing fail-closed body behaviour.
+fn ns_summary_record_obligation(sig_id: i64, op: BinaryOp, left: NsSumVal, right: NsSumVal, span: Span) with Mut, Panic, Div, Alloc {
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    if left.is_k == 0 || right.is_k == 0 { return }
+    if left.ns_valid == 0 || right.ns_valid == 0 { return }
+    if left.ns_fresh != 0 || right.ns_fresh != 0 { return }
+    if left.ns_pos == 0 && left.ns_neg == 0 { return }
+    if right.ns_pos == 0 && right.ns_neg == 0 { return }
+    if op != BinaryOp::OpAdd && op != BinaryOp::OpSub
+        && op != BinaryOp::OpMul && op != BinaryOp::OpDiv { return }
+    let u = sig_id as usize
+    if NS_SUM_OBL_COUNT[u] >= NS_SUM_OBL_CAP {
+        NS_SUM_OBL_OVERFLOW[u] = 1
+        return
+    }
+    let node = NsObligationNode {
+        sig_id: sig_id,
+        op: op,
+        left_pos: left.ns_pos,
+        left_neg: left.ns_neg,
+        right_pos: right.ns_pos,
+        right_neg: right.ns_neg,
+        span_start: span.start,
+        span_end: span.end,
+        next: NS_SUM_OBL_HEAD,
+    }
+    NS_SUM_OBL_HEAD = Some(Box::new(node))
+    NS_SUM_OBL_COUNT[u] = NS_SUM_OBL_COUNT[u] + 1
+}
+
+fn ns_sum_substitute_obligation_operand(pos: i64, neg: i64, arg_nsv: [i64; 16], arg_nsp: [i64; 16], arg_nsn: [i64; 16], arg_nsf: [i64; 16], param_count: i64) -> NsSumVal {
+    var out = ns_sum_val_empty(1)
+    if param_count > 16 { return ns_sum_val_top(1) }
+    var i: i64 = 0
+    while i < param_count {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        let pp = (pos & bit) != 0
+        let pn = (neg & bit) != 0
+        if pp || pn {
+            if arg_nsv[i as usize] == 0 {
+                out.ns_valid = 0
+            } else if pp && pn {
+                let m = arg_nsp[i as usize] | arg_nsn[i as usize]
+                out.ns_pos = out.ns_pos | m
+                out.ns_neg = out.ns_neg | m
+                if arg_nsf[i as usize] != 0 { out.ns_fresh = out.ns_fresh | 4 }
+            } else if pp {
+                out.ns_pos = out.ns_pos | arg_nsp[i as usize]
+                out.ns_neg = out.ns_neg | arg_nsn[i as usize]
+                out.ns_fresh = out.ns_fresh | arg_nsf[i as usize]
+            } else {
+                out.ns_pos = out.ns_pos | arg_nsn[i as usize]
+                out.ns_neg = out.ns_neg | arg_nsp[i as usize]
+                out.ns_fresh = out.ns_fresh | ns_sum_fresh_negate(arg_nsf[i as usize])
+            }
+        }
+        i = i + 1
+    }
+    out
 }
 
 fn ns_call_args_reset() with Mut {
@@ -2041,6 +2153,7 @@ fn ns_summary_register_fn(sig_id: i64, mod_id: i64, param_count: i64, ret_precis
     NS_SUM_KS_VALID[sig_id as usize] = 0
     NS_SUM_KS_MASK[sig_id as usize] = 0
     NS_SUM_KS_OWN[sig_id as usize] = 0
+    ns_summary_obligation_clear(sig_id)
     NS_FN_DEF_HEAD = Some(Box::new(NsFnDefNode { sig_id: sig_id, def: fd, next: NS_FN_DEF_HEAD }))
 }
 
@@ -5095,6 +5208,43 @@ fn checker_print_site_error(code: i64, detail: i64, limit: i64) with IO, Mut, Pa
         print(")\n")
         return
     }
+    if code == 345 && limit == 1 {
+        let ta = detail & 15
+        let tb = (detail >> 4) & 15
+        let tc = (detail >> 8) & 15
+        print("sedenion associator vanished: [e")
+        print_int(ta)
+        print(", e")
+        print_int(tb)
+        print(", e")
+        print_int(tc)
+        print("] = 0 (associative triad cannot encode parenthesis hierarchy)\n")
+        return
+    }
+    if code == 341 || code == 344 {
+        if code == 341 { print("sedenion recurrence transition mixes base readout at e") }
+        else { print("sedenion SO(4) rotation mixes channels at base readout e") }
+        print_int(detail)
+        print("\n")
+        return
+    }
+    if code == 346 && limit != 0 {
+        print("reversible dark-forgetting leak: e")
+        print_int(detail)
+        print(" = ")
+        print_int(limit)
+        print("\n")
+        return
+    }
+    if code == 348 || code == 342 {
+        if code == 348 { print("sedenion annihilation failed: e") }
+        else { print("sedenion recurrence adaptation leaks: e") }
+        print_int(detail)
+        print(" = ")
+        print_int(limit)
+        print("\n")
+        return
+    }
     print_error_message(code)
     e035_print_depth_suffix(code, detail, limit)
     print("\n")
@@ -5210,9 +5360,9 @@ fn checker_type_requires_precise(ty: TypeEntry) -> bool {
             || ty.knowledge_epsilon >= 0.0)
 }
 
-fn checker_is_knightian_into_precise(provided: TypeEntry, required: TypeEntry) -> bool {
+fn checker_is_knightian_into_precise(provided: TypeEntry, required: TypeEntry) -> bool with Mut, Panic, Div {
     is_epistemic_type(provided)
-        && provided.knight_set_id != 0
+        && knight_ks_effective(provided.knight_set_id, provided.knight_form_id) != 0
         && checker_type_requires_precise(required)
 }
 
@@ -5679,6 +5829,12 @@ fn checker_collect_fn_def_inplace(c: *mut Checker, opt: Option<Box<FnDef> >, vis
             // a user `__sounio_decide` would answer the `decide` blocks in scope.
             if name_eq_lit(name, "__sounio_decide") && !checker_in_judgement_kernel_module(c) {
                 checker_report_error_at_inplace(c, (*fd).span, 323, 0, 0, 0)
+            }
+            if checker_is_internal_natr_entry(name) && !checker_is_natr_sedenion_module(defining_module) {
+                checker_report_error_at_inplace(c, (*fd).span, 347, 0, 0, 0)
+            }
+            if checker_is_internal_sedenion_entry(name) && !checker_is_sedenion_adaptation_module(defining_module) {
+                checker_report_error_at_inplace(c, (*fd).span, 339, 0, 0, 0)
             }
             let saved_sig_fndef = S3B_SIG_FNDEF
             S3B_SIG_FNDEF = (fd as *mut FnDef) as i64
@@ -6724,6 +6880,13 @@ fn checker_collect_runtime_builtins_inplace(c: *mut Checker) with Mut, Panic, Di
     // source-level definition; without this prelude binding `join(h1, h2)`
     // reaches the identifier checker as an undeclared callee (E137).
     checker_bind_import_unknown_inplace(c, make_name("join"))
+    // Persistent VRAM GPU runtime intrinsics (Phase 4).
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_init"))
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_alloc"))
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_free"))
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_htod_f64"))
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_dtoh_f64"))
+    checker_bind_import_unknown_inplace(c, make_name("__sounio_gpu_launch_ptx_1d"))
 }
 
 // *mut declaration collectors — port of the by-value collect_struct_def /
@@ -8425,10 +8588,14 @@ fn checker_check_impl_method_inplace(c: *mut Checker, item: Item) with Mut, Pani
             checker_push_const_scope_inplace(c)
             let prior_return_start = (*c).borrows.return_start
             (*c).borrows.return_start = (*c).borrows.count
+            let saved_ns_source_issued = (*c).ns_source_issued
+            checker_ns_body_begin()
             checker_bind_fn_params_inplace(c, (*fd).params)
             let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            checker_ns_body_end()
+            (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             (*c).borrows.return_start = prior_return_start
             if sig_id >= 0 {
@@ -8919,9 +9086,21 @@ fn checker_track_binding_inplace(c: *mut Checker, name: Name, is_linear: bool, s
     tracked_code
 }
 
-fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div, Alloc, IO {
+fn checker_ns_body_begin() with Mut {
+    d22_loc_reset()
+    NS_BODY_PARAM_ACTIVE = true
+    NS_BODY_PARAM_SET = ns_empty()
+}
+
+fn checker_ns_body_end() with Mut {
+    NS_BODY_PARAM_ACTIVE = false
+    NS_BODY_PARAM_SET = ns_empty()
+}
+
+fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param, param_index: i64) with Mut, Panic, Div, Alloc, IO {
     if p.is_self {
-        type_env_bind_mut(&!(*c).env, p.name, (*c).current_impl_type, p.is_self_mut)
+        let self_mut = p.is_self_mut || p.ty.kind == TypeExprKind::TypeRefMut
+        type_env_bind_mut(&!(*c).env, p.name, (*c).current_impl_type, self_mut)
         checker_const_int_bind_unknown_inplace(c, p.name)
         let self_linear = checker_is_linear_type_inplace(c, (*c).current_impl_type)
         let track_code = checker_track_binding_inplace(c, p.name, self_linear, p.span)
@@ -8930,11 +9109,24 @@ fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div
         }
     } else {
         let param_ty = checker_lower_type_expr_mut(c, p.ty)
-        type_env_bind_mut(&!(*c).env, p.name, param_ty, false)
+        var bound_ty = param_ty
+        if param_ty.kind == TypeKind::TyKnowledge && param_index < 16 {
+            // Parameter symbols use the same singleton NoiseSetTable encoding
+            // as measure() sources, but consume the body's temporary source
+            // window. The enclosing function restores ns_source_issued after
+            // body checking, so parameters never spend the user's 256-source
+            // measurement budget.
+            let param_src = (*c).ns_source_issued
+            (*c).ns_source_issued = param_src + 1
+            bound_ty.noise_set_id = ns_singleton((*c).ns_table, param_src)
+            NS_BODY_PARAM_SET = ns_union((*c).ns_table, NS_BODY_PARAM_SET, bound_ty.noise_set_id)
+        }
+        type_env_bind_mut(&!(*c).env, p.name, bound_ty, false)
+        type_env_set_last_is_param(&(*c).env, true)
         checker_const_int_bind_unknown_inplace(c, p.name)
-        let lin = checker_is_linear_type_inplace(c, param_ty)
+        let lin = checker_is_linear_type_inplace(c, bound_ty)
         let track_code = checker_track_binding_inplace(c, p.name, lin, p.span)
-        if track_code == 0 && lin && checker_is_affine_type_inplace(c, param_ty) {
+        if track_code == 0 && lin && checker_is_affine_type_inplace(c, bound_ty) {
             borrow_mark_affine_mut(&!(*c).borrows, p.name)
         }
     }
@@ -8942,10 +9134,12 @@ fn checker_bind_fn_param_inplace(c: *mut Checker, p: Param) with Mut, Panic, Div
 
 fn checker_bind_fn_params_inplace(c: *mut Checker, opt: Option<Box<ParamList> >) with Mut, Panic, Div, Alloc, IO {
     var cursor = opt
+    var param_index: i64 = 0
     while true {
         match cursor {
             Some(pl) => {
-                checker_bind_fn_param_inplace(c, (*pl).head)
+                checker_bind_fn_param_inplace(c, (*pl).head, param_index)
+                param_index = param_index + 1
                 cursor = (*pl).tail
             }
             None => break
@@ -9020,11 +9214,15 @@ fn checker_check_fn_item_inplace(c: *mut Checker, opt: Option<Box<FnDef> >) with
             checker_push_const_scope_inplace(c)
             let prior_return_start = (*c).borrows.return_start
             (*c).borrows.return_start = (*c).borrows.count
+            let saved_ns_source_issued = (*c).ns_source_issued
+            checker_ns_body_begin()
             checker_bind_fn_params_inplace(c, (*fd).params)
             (*c).escape_provenance = 0
             let saved_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
             CHECK_EXPECTED_MONO_ENUM_IDX = checker_expected_mono_enum_idx_for_type(c, (*c).current_return_type)
             let body_ty = checker_check_block_inplace(c, (*fd).body)
+            checker_ns_body_end()
+            (*c).ns_source_issued = saved_ns_source_issued
             CHECK_EXPECTED_MONO_ENUM_IDX = saved_enum_ctx
             (*c).borrows.return_start = prior_return_start
             if sig_id >= 0 {
@@ -9353,13 +9551,19 @@ fn checker_check_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mut, P
     // ExprKind in checker_check_expr_inplace, where ExprIntLit fell to `_` →
     // by-value check_expr → runaway recursion). StmtKind has the same exposure.
     if s.kind == StmtKind::StmtLet {
-        checker_check_let_stmt_inplace(c, s)
+        let d22_t = checker_check_let_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else if s.kind == StmtKind::StmtVar {
-        checker_check_var_stmt_inplace(c, s)
+        let d22_t = checker_check_var_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else if s.kind == StmtKind::StmtExpr {
         checker_check_expr_stmt_inplace(c, s)
     } else if s.kind == StmtKind::StmtAssign {
-        checker_check_assign_stmt_inplace(c, s)
+        let d22_t = checker_check_assign_stmt_inplace(c, s)
+        d22_note_stmt(c, s)
+        d22_t
     } else {
         checker_check_stmt_bridge(c, s)
     }
@@ -10653,6 +10857,12 @@ fn checker_binding_is_local_function(c:*mut Checker,name:Name)->bool with Mut,Di
 }
 
 fn checker_check_path_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if checker_refuse_internal_natr_entry(c, e.span, checker_copy_string_list_tail_to_name(e.path.segments)) {
+        return ty_error()
+    }
+    if checker_refuse_internal_sedenion_entry(c, e.span, checker_copy_string_list_tail_to_name(e.path.segments)) {
+        return ty_error()
+    }
     let ctx_mono_idx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     let first_name = checker_copy_string_list_to_name(e.path.segments)
@@ -10760,6 +10970,387 @@ fn checker_narrow_float_literal_operand_ty(operand_ty: TypeEntry, operand_was_fl
 // dodges the by-value check_path_expr SRET crash — then bridge to the by-value op-typing
 // tail (check_binary_with_operand_types), which is driven by the already-computed operand
 // types and never re-checks operands, so it never recurses into check_path_expr.
+// ─── ADR-032 decision 22: an integer inherits uncertainty; truncation needs a method ───
+//
+// Provenance bits of an expression (d22_bits):
+//   1  an aleatory source (A) is known to reach it        2  a Knightian source (K)
+//   4  its sources are Unknown (opaque call, parameter, overflow)
+//   8  a drop_uncertainty discarded sources on the way (a typed trace, never a source)
+//   16 every sourced part sits under with_method(..., method: m)
+// An integer derived from an uncertain quantity carries that quantity's bits; a
+// literal, a count, any Zd carries none. Truncation (integer `/` and `%`, a cast
+// of a float to an integer, floor/ceil/trunc/round) of a value with a known source
+// and no declared method is refused (E350): first-order propagation would report
+// variance 0, a false zero. Unknown sources compile to a run-time check (lower.sio,
+// d22_emit_guard). drop_uncertainty(x, reason: "...") needs its reason (E351) and
+// leaves bit 8; with_method needs interval or monte_carlo (E353); require_exact
+// refuses any bit but 16 (E352).
+// The bits of a plain local are kept in a flow-insensitive per-function table.
+var D22_LOC_NAME: [Name; 128]
+var D22_LOC_BITS: [i64; 128]
+var D22_LOC_N: i64 = 0
+var D22_LOC_OVF: i64 = 0
+var D22_REC_NAME: [Name; 8]
+var D22_REC_N: i64 = 0
+var D22_REC_ON: i64 = 0
+
+fn d22_loc_reset() with Mut {
+    D22_LOC_N = 0
+    D22_LOC_OVF = 0
+}
+
+fn d22_loc_get(n: Name) -> i64 with Mut, Panic, Div {
+    var i: i64 = D22_LOC_N - 1
+    while i >= 0 {
+        if name_eq(D22_LOC_NAME[i as usize], n) { return D22_LOC_BITS[i as usize] }
+        i = i - 1
+    }
+    0 - 1
+}
+
+fn d22_loc_or(n: Name, bits: i64) with Mut, Panic, Div {
+    var i: i64 = D22_LOC_N - 1
+    while i >= 0 {
+        if name_eq(D22_LOC_NAME[i as usize], n) {
+            D22_LOC_BITS[i as usize] = D22_LOC_BITS[i as usize] | bits
+            return
+        }
+        i = i - 1
+    }
+    if D22_LOC_N >= 128 {
+        D22_LOC_OVF = 1
+        return
+    }
+    D22_LOC_NAME[D22_LOC_N as usize] = n
+    D22_LOC_BITS[D22_LOC_N as usize] = bits
+    D22_LOC_N = D22_LOC_N + 1
+}
+
+fn d22_type_bits(ty: TypeEntry) -> i64 with Mut, Panic, Div {
+    var b: i64 = 0
+    if !is_epistemic_type(ty) { return 0 }
+    if ty.noise_set_id > 0 { b = b | 1 }
+    if ty.noise_set_id < 0 { b = b | 4 }
+    if ty.knight_set_id > 0 { b = b | 2 }
+    if ty.knight_set_id < 0 { b = b | 4 }
+    b
+}
+
+fn d22_join(a: i64, b: i64) -> i64 with Mut, Panic, Div {
+    let src = (a | b) & 7
+    let disc = (a | b) & 8
+    var m: i64 = 0
+    if src != 0 {
+        let aok = (a & 16) != 0 || (a & 7) == 0
+        let bok = (b & 16) != 0 || (b & 7) == 0
+        if aok && bok { m = 16 }
+    }
+    src | disc | m
+}
+
+fn d22_rec(n: Name) with Mut, Panic, Div {
+    if D22_REC_ON == 0 { return }
+    var i: i64 = 0
+    while i < D22_REC_N {
+        if name_eq(D22_REC_NAME[i as usize], n) { return }
+        i = i + 1
+    }
+    if D22_REC_N < 8 {
+        D22_REC_NAME[D22_REC_N as usize] = n
+        D22_REC_N = D22_REC_N + 1
+    }
+}
+
+// 1 drop_uncertainty, 2 with_method, 3 require, 4 require_exact, 0 not one of them
+// (a function of that name the program defines is the program's own).
+fn d22_builtin_kind(c: *mut Checker, n: Name) -> i64 with Mut, Panic, Div {
+    var k: i64 = 0
+    if name_eq_lit(n, "drop_uncertainty") { k = 1 }
+    if name_eq_lit(n, "with_method") { k = 2 }
+    if name_eq_lit(n, "require") { k = 3 }
+    if name_eq_lit(n, "require_exact") { k = 4 }
+    if k == 0 { return 0 }
+    if fn_sig_table_find((*c).fn_sigs, n) >= 0 { return 0 }
+    k
+}
+
+fn d22_name_is_trunc_fn(n: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(n, "floor") || name_eq_lit(n, "ceil") || name_eq_lit(n, "trunc") || name_eq_lit(n, "round")
+}
+
+fn d22_bits_opt(c: *mut Checker, opt: Option<Box<Expr> >, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    match opt {
+        Some(x) => d22_bits(c, *x, depth),
+        None => 0,
+    }
+}
+
+fn d22_bits(c: *mut Checker, e: Expr, depth: i64) -> i64 with Mut, Panic, Div, Alloc {
+    if depth > 24 { return 4 }
+    let k = e.kind
+    if k == ExprKind::ExprIdent {
+        let ty = type_env_lookup(&(*c).env, e.name)
+        var b: i64 = 0
+        if is_epistemic_type(ty) {
+            b = d22_type_bits(ty)
+            // A Knowledge parameter's singleton set stands for whatever the caller
+            // passes: its sources are Unknown here, not a known source (spec 6).
+            if (b & 1) != 0 && NS_BODY_PARAM_ACTIVE && ns_is_known_singleton_in((*c).ns_table, ty.noise_set_id, NS_BODY_PARAM_SET) {
+                b = (b & 14) | 4
+            }
+        } else {
+            let l = d22_loc_get(e.name)
+            if l >= 0 {
+                b = l
+            } else if D22_LOC_OVF != 0 && !is_error_or_unknown(ty) && is_numeric_type(ty) {
+                b = 4
+            }
+        }
+        if (b & 7) != 0 { d22_rec(e.name) }
+        return b
+    }
+    if k == ExprKind::ExprFieldAccess {
+        if name_eq_lit(e.name, "value") { return d22_bits_opt(c, e.left, depth + 1) & 31 }
+        return 0
+    }
+    if k == ExprKind::ExprBinary {
+        return d22_join(d22_bits_opt(c, e.left, depth + 1), d22_bits_opt(c, e.right, depth + 1))
+    }
+    if k == ExprKind::ExprUnary || k == ExprKind::ExprCast {
+        return d22_bits_opt(c, e.left, depth + 1)
+    }
+    if k == ExprKind::ExprCall {
+        var cname = empty_name()
+        var named = false
+        match e.left {
+            Some(callee) => {
+                if (*callee).kind == ExprKind::ExprIdent {
+                    cname = (*callee).name
+                    named = true
+                }
+            }
+            None => {}
+        }
+        var a0: i64 = 0
+        match e.args {
+            Some(al0) => { a0 = d22_bits(c, (*al0).head, depth + 1) }
+            None => {}
+        }
+        if named {
+            let bk = d22_builtin_kind(c, cname)
+            if bk == 1 {
+                if (a0 & 15) != 0 { return 8 }
+                return 0
+            }
+            if bk == 2 {
+                if (a0 & 7) != 0 { return a0 | 16 }
+                return a0
+            }
+            if bk == 3 || bk == 4 { return a0 }
+            if d22_name_is_trunc_fn(cname) { return a0 & 15 }
+            if name_eq_lit(cname, "measure") || name_eq_lit(cname, "observe") || name_eq_lit(cname, "Knowledge") { return 1 }
+            if name_eq_lit(cname, "knight") { return 2 }
+            // Introspection of a quantity's own uncertainty returns an exact descriptor, not a quantity.
+            if name_eq_lit(cname, "variance_of") || name_eq_lit(cname, "covariance_of") || name_eq_lit(cname, "sensitivity_of") || name_eq_lit(cname, "uncertainty_of") || name_eq_lit(cname, "hessian_of") || name_eq_lit(cname, "hessian_wrt") || name_eq_lit(cname, "en_of") || name_eq_lit(cname, "birge_of") || name_eq_lit(cname, "neff_of") { return 0 }
+            if name_eq_lit(cname, "print") || name_eq_lit(cname, "println") || name_eq_lit(cname, "print_int") { return 0 }
+        }
+        var acc: i64 = a0
+        var al = e.args
+        var first_seen = false
+        while true {
+            match al {
+                Some(node) => {
+                    if first_seen { acc = d22_join(acc, d22_bits(c, (*node).head, depth + 1)) }
+                    first_seen = true
+                    al = (*node).tail
+                }
+                None => break
+            }
+        }
+        // An opaque call over an uncertain argument has Unknown sources.
+        if (acc & 7) != 0 { return acc | 4 }
+        return acc & 8
+    }
+    if k == ExprKind::ExprIf || k == ExprKind::ExprMatch || k == ExprKind::ExprBlock {
+        return d22_join(d22_join(d22_bits_opt(c, e.left, depth + 1), d22_bits_opt(c, e.right, depth + 1)), d22_bits_opt(c, e.else_expr, depth + 1))
+    }
+    0
+}
+
+// Truncation site: refuse (E350) a value with a known source and no declared method.
+fn d22_check_truncation(c: *mut Checker, span: Span, bits: i64) -> bool with Mut, IO, Panic, Div, Alloc {
+    if (bits & 3) != 0 && (bits & 16) == 0 {
+        checker_report_error_at_inplace(c, span, 350, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+// Note the bits a binding or assignment gives its name. The method bit is spent.
+fn d22_note_stmt(c: *mut Checker, s: Stmt) with Mut, Panic, Div, Alloc {
+    if s.kind == StmtKind::StmtLet || s.kind == StmtKind::StmtVar {
+        match s.expr {
+            Some(x) => {
+                let b = d22_bits(c, *x, 0) & 15
+                if b != 0 { d22_loc_or(s.name, b) }
+            }
+            None => {}
+        }
+    } else if s.kind == StmtKind::StmtAssign {
+        match s.target {
+            Some(t) => {
+                if (*t).kind == ExprKind::ExprIdent {
+                    match s.expr {
+                        Some(x) => {
+                            let b = d22_bits(c, *x, 0) & 15
+                            if b != 0 { d22_loc_or((*t).name, b) }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn d22_print_sources(bits: i64) with IO, Mut, Panic, Div {
+    if (bits & 1) != 0 { print(" aleatory") }
+    if (bits & 2) != 0 { print(" knightian") }
+    if (bits & 4) != 0 { print(" unknown") }
+    if (bits & 8) != 0 { print(" already-discarded") }
+    if (bits & 15) == 0 { print(" none") }
+}
+
+// The four D22 builtins. Returns (handled, type).
+fn d22_check_builtin_call(c: *mut Checker, e: Expr) -> (bool, TypeEntry) with Mut, Panic, Div, Alloc, IO {
+    var kind: i64 = 0
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind == ExprKind::ExprIdent { kind = d22_builtin_kind(c, (*callee).name) }
+        }
+        None => {}
+    }
+    if kind == 0 { return (false, ty_error()) }
+    // The lowerer reads this mark: the call is the D22 builtin, not a user function.
+    match e.left {
+        Some(mark_callee) => {
+            let mark_ptr = mark_callee as *mut Expr
+            if kind == 1 { (*mark_ptr).op_name = make_name("__d22_drop") }
+            if kind == 2 { (*mark_ptr).op_name = make_name("__d22_method") }
+            if kind == 3 { (*mark_ptr).op_name = make_name("__d22_require") }
+            if kind == 4 { (*mark_ptr).op_name = make_name("__d22_require_exact") }
+        }
+        None => {}
+    }
+    let first_arg = expr_list_head(e.args)
+    let t0 = checker_check_opt_expr_inplace(c, first_arg)
+    var bits: i64 = 0
+    match first_arg {
+        Some(fx) => {
+            D22_REC_ON = 1
+            D22_REC_N = 0
+            bits = d22_bits(c, *fx, 0)
+            D22_REC_ON = 0
+        }
+        None => {
+            checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
+            return (true, ty_error())
+        }
+    }
+    var sec_label = empty_name()
+    var sec_head = e
+    var has_sec = false
+    match e.args {
+        Some(al) => {
+            match (*al).tail {
+                Some(r) => {
+                    sec_label = (*r).label
+                    sec_head = (*r).head
+                    has_sec = true
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    var res_ty = t0
+    if t0.kind == TypeKind::TyKnowledge { res_ty = knowledge_inner(t0) }
+    if kind == 1 {
+        let reason_ok = has_sec && name_eq_lit(sec_label, "reason") && sec_head.kind == ExprKind::ExprStringLit && sec_head.name.len > 2
+        if !reason_ok {
+            checker_report_error_at_inplace(c, e.span, 351, 0, 0, 0)
+            return (true, ty_error())
+        }
+        // The certificate line: site, sources discarded, reason.
+        print("certificate: discard at ")
+        e035_print_noted_module()
+        print("::")
+        e035_print_noted_fn()
+        print(" span ")
+        print_int(e.span.start)
+        print("..")
+        print_int(e.span.end)
+        print(" sources:")
+        d22_print_sources(bits)
+        if D22_REC_N > 0 {
+            print(" via")
+            var ri: i64 = 0
+            while ri < D22_REC_N {
+                print(" ")
+                e035_print_ident(D22_REC_NAME[ri as usize])
+                ri = ri + 1
+            }
+        }
+        print(" reason: ")
+        e035_print_ident(sec_head.name)
+        print("\n")
+        return (true, res_ty)
+    }
+    if kind == 2 {
+        var m_ok = false
+        if has_sec && name_eq_lit(sec_label, "method") && sec_head.kind == ExprKind::ExprIdent {
+            if name_eq_lit(sec_head.name, "interval") || name_eq_lit(sec_head.name, "monte_carlo") { m_ok = true }
+        }
+        if !m_ok {
+            checker_report_error_at_inplace(c, e.span, 353, 0, 0, 0)
+            return (true, ty_error())
+        }
+        return (true, t0)
+    }
+    if kind == 3 {
+        if (bits & 2) != 0 {
+            checker_report_error_at_inplace(c, e.span, 314, 0, 0, 0)
+            return (true, ty_error())
+        }
+        return (true, t0)
+    }
+    // require_exact: no source at all, discarded or not.
+    if (bits & 15) != 0 {
+        checker_report_error_at_inplace(c, e.span, 352, 0, 0, 0)
+        return (true, ty_error())
+    }
+    (true, t0)
+}
+
+fn d22_check_trunc_call(c: *mut Checker, e: Expr) -> bool with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(callee) => {
+            if (*callee).kind != ExprKind::ExprIdent { return false }
+            if !d22_name_is_trunc_fn((*callee).name) { return false }
+        }
+        None => { return false }
+    }
+    match e.args {
+        Some(al) => {
+            let b = d22_bits(c, (*al).head, 0)
+            return d22_check_truncation(c, e.span, b)
+        }
+        None => { return false }
+    }
+    false
+}
+
 fn checker_check_binary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     let left_ty = checker_check_opt_expr_inplace(c, e.left)
     let left_was_int_lit = (*c).last_literal_kind == 1
@@ -10776,7 +11367,12 @@ fn checker_check_binary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     // Call the *mut tail (returns only TypeEntry) — NOT the by-value bridge, whose
     // (Checker, TypeEntry) return became a 12MB local held across this fn's recursion
     // → N-deep stack overflow on deeply-nested exprs. The tail is non-recursive.
-    checker_check_binary_with_operand_types_inplace(c, e, narrowed_left_f, narrowed_right_f)
+    let d22_rty = checker_check_binary_with_operand_types_inplace(c, e, narrowed_left_f, narrowed_right_f)
+    if (e.bin_op == BinaryOp::OpDiv || e.bin_op == BinaryOp::OpRem) && is_integer_type(d22_rty) {
+        let d22_b = d22_join(d22_bits_opt(c, e.left, 0), d22_bits_opt(c, e.right, 0))
+        if d22_check_truncation(c, e.span, d22_b) { return ty_error() }
+    }
+    d22_rty
 }
 
 
@@ -11773,7 +12369,9 @@ fn checker_check_binary_with_operand_types_inplace(c: *mut Checker, e: Expr, lef
             kk_admit = false
         }
         checker_check_binary_knowledge_refusals_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add, knowledge_ident_add || kk_admit)
-        return checker_finish_binary_knowledge_result_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add)
+        let kres = checker_finish_binary_knowledge_result_inplace(c, e.span, e.bin_op, left_ty, right_ty, correlated_same_slot_add)
+        // ADR-032 A1.3: static Knightian form of the result; may release.
+        return checker_knight_attach_form_inplace(c, e, left_ty, right_ty, kres)
     }
     if left_ty.kind == TypeKind::TyHyper && right_ty.kind == TypeKind::TyHyper {
         return checker_check_binary_hyper_path_inplace(c, e.span, e.bin_op, left_ty, right_ty)
@@ -11965,6 +12563,7 @@ fn checker_merge_ns_reassigned_inplace(c: *mut Checker) with Mut, Panic, Div, IO
         if cur_ty.kind == TypeKind::TyKnowledge {
             var forced = cur_ty
             forced.noise_set_id = 0 - 1
+            forced.knight_form_id = 0
             type_env_bind_mut(&!(*c).env, nm, forced, true)
             checker_ns_trace_emit("env_join", forced.noise_set_id)
         }
@@ -12001,8 +12600,9 @@ fn checker_merge_ns_reassigned_inplace(c: *mut Checker) with Mut, Panic, Div, IO
             var j: i64 = 0
             while j < (*c).env.count {
                 var b = type_env_get_binding(&(*c).env, j)
-                if b.ty.kind == TypeKind::TyKnowledge && b.ty.noise_set_id != (0 - 1) {
+                if b.ty.kind == TypeKind::TyKnowledge && (b.ty.noise_set_id != (0 - 1) || b.ty.knight_form_id != 0) {
                     b.ty.noise_set_id = 0 - 1
+                    b.ty.knight_form_id = 0
                     type_env_set_binding_mut(&!(*c).env, j, b)
                     checker_ns_trace_emit("env_join_overflow", 0 - 1)
                 }
@@ -12112,6 +12712,7 @@ fn checker_check_if_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut
                 if !checker_ns_sabotage_join() {
                     joined.noise_set_id = ns_union((*c).ns_table, then_ty.noise_set_id, else_ty.noise_set_id)
                 }
+                joined.knight_form_id = 0
                 joined.knight_set_id = ns_union((*c).knight_ns_table, then_ty.knight_set_id, else_ty.knight_set_id)
                 if joined.knight_set_id != ns_empty() {
                     joined.knowledge_epsilon = 0.0 - 1.0
@@ -12628,8 +13229,7 @@ fn checker_borrow_place_name(c: *mut Checker, opt: Option<Box<Expr> >) -> Name w
     if cur.kind != ExprKind::ExprIdent { return empty_type_name() }
     if !type_env_has_binding(&(*c).env, cur.name) { return empty_type_name() }
     let root_ty = type_env_lookup(&(*c).env, cur.name)
-    if root_ty.kind == TypeKind::TyRef || root_ty.kind == TypeKind::TyRefMut
-        || root_ty.kind == TypeKind::TyRawPtr {
+    if root_ty.kind == TypeKind::TyRef || root_ty.kind == TypeKind::TyRawPtr {
         return empty_type_name()
     }
     // Emit "root.f1.f2": for hop k (outermost = depth-1) descend k levels.
@@ -12692,7 +13292,7 @@ fn checker_check_unary_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1 }
     let operand_ty = checker_check_opt_expr_inplace(c, e.left)
     if named_borrow { (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1 }
-    if named_borrow && e.un_op == UnaryOp::OpRefMut {
+    if e.un_op == UnaryOp::OpRefMut {
         checker_check_assign_mutability_inplace(c, e.left, e.span)
     }
     // Op-typing (pure helper).
@@ -13262,6 +13862,7 @@ fn checker_check_match_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with 
                         if !checker_ns_sabotage_join() {
                             result_ty.noise_set_id = ns_union((*c).ns_table, result_ty.noise_set_id, arm_ty.noise_set_id)
                         }
+                        result_ty.knight_form_id = 0
                         result_ty.knight_set_id = ns_union((*c).knight_ns_table, result_ty.knight_set_id, arm_ty.knight_set_id)
                         if result_ty.knight_set_id != ns_empty() {
                             result_ty.knowledge_epsilon = 0.0 - 1.0
@@ -15239,6 +15840,87 @@ fn checker_knight_const_f64(opt: Option<Box<Expr> >) -> (bool, f64) with Mut, Pa
     }
 }
 
+// ADR-032 Amendment A1.4: every Knightian source declares its identity.
+// Classifies the labelled fourth argument of `knight(name, lo, hi, identity: ..)`.
+//   kind 0: no usable `identity:` argument            -> E335
+//   kind 1: `identity: quantity`                      -> one source shared by name
+//   kind 2: `identity: occurrence(author("label"))`   -> one distinct source per occurrence
+//   kind 3: `occurrence(<anything else>)`             -> E337 (no ObsKey exists yet)
+fn checker_knight_arg4_label(args: Option<Box<ExprList> >) -> Name with Mut, Panic, Div, Alloc {
+    let t1 = expr_list_tail(args)
+    let t2 = expr_list_tail(t1)
+    let t3 = expr_list_tail(t2)
+    match t3 {
+        Some(n) => (*n).label
+        None => empty_name()
+    }
+}
+
+fn checker_knight_identity(args: Option<Box<ExprList> >) -> (i64, Name) with Mut, Panic, Div, Alloc {
+    let t1 = expr_list_tail(args)
+    let t2 = expr_list_tail(t1)
+    let t3 = expr_list_tail(t2)
+    let arg4 = expr_list_head(t3)
+    match arg4 {
+        None => (0, empty_name())
+        Some(x) => {
+            if !name_eq_lit(checker_knight_arg4_label(args), "identity") {
+                return (0, empty_name())
+            }
+            if (*x).kind == ExprKind::ExprIdent {
+                if name_eq_lit((*x).name, "quantity") { return (1, empty_name()) }
+                if name_eq_lit((*x).name, "occurrence") { return (3, empty_name()) }
+                return (0, empty_name())
+            }
+            if (*x).kind == ExprKind::ExprCall {
+                match (*x).left {
+                    Some(callee) => {
+                        if (*callee).kind == ExprKind::ExprIdent && name_eq_lit((*callee).name, "occurrence") {
+                            if expr_list_handle_count(expr_list_handle((*x).args)) != 1 {
+                                return (3, empty_name())
+                            }
+                            let inner = expr_list_head((*x).args)
+                            match inner {
+                                Some(k) => {
+                                    if (*k).kind == ExprKind::ExprCall {
+                                        match (*k).left {
+                                            Some(kc) => {
+                                                if (*kc).kind == ExprKind::ExprIdent && name_eq_lit((*kc).name, "author")
+                                                    && expr_list_handle_count(expr_list_handle((*k).args)) == 1 {
+                                                    let lit = expr_list_head((*k).args)
+                                                    match lit {
+                                                        Some(sl) => {
+                                                            if (*sl).kind == ExprKind::ExprStringLit {
+                                                                let lbl = ast_string_lit_payload((*sl).name)
+                                                                if lbl.len > 0 { return (2, lbl) }
+                                                            }
+                                                        }
+                                                        None => {}
+                                                    }
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                            return (3, empty_name())
+                        }
+                    }
+                    None => {}
+                }
+            }
+            (0, empty_name())
+        }
+    }
+}
+
+// Call-site key of an occurrence source. Never 0 (0 is the quantity slot).
+fn checker_knight_site_key(sp: Span) -> i64 {
+    ((sp.file_id as i64) + 1) * 1099511627776 + sp.start + 1
+}
+
 fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     // knight("name", lo, hi) -> Knowledge<f64> carrying a named Knightian source.
     let argc = expr_list_handle_count(expr_list_handle(e.args))
@@ -15248,9 +15930,23 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     let _name_ty = checker_check_opt_expr_inplace(c, first_arg)
     let lo_ty = checker_check_opt_expr_inplace(c, second_arg)
     let hi_ty = checker_check_opt_expr_inplace(c, third_arg)
-    if argc != 3 {
+    if argc != 3 && argc != 4 {
         checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         return ty_error()
+    }
+    // ADR-032 A1.4: identity is mandatory. Report and keep checking, so a program
+    // that is also wrong in another way (E314) is told both.
+    let k_ident = checker_knight_identity(e.args)
+    var k_site: i64 = 0
+    if k_ident.0 == 0 {
+        checker_report_error_at_inplace(c, e.span, 335, 0, 0, 0)
+        print("   = note: knight() requires `identity: quantity` or `identity: occurrence(author(\"label\"))`\n")
+    } else if k_ident.0 == 3 {
+        checker_report_error_at_inplace(c, e.span, 337, 0, 0, 0)
+        print("   = note: occurrence() takes author(\"label\"); an ObsKey from a dataset row.key does not exist yet (ADR-036 S2)\n")
+    }
+    if k_ident.0 == 2 || k_ident.0 == 3 {
+        k_site = checker_knight_site_key(e.span)
     }
     if !is_error_or_unknown(lo_ty) && !is_numeric_type(lo_ty) {
         checker_report_mismatch_inplace(c, e.span, 9, ty_f64(), lo_ty)
@@ -15298,7 +15994,7 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
         result.knight_set_id = ns_unknown()
         return result
     }
-    let reg = knight_source_register((*c).knight_sources, src_name, lo_c.1, hi_c.1, true)
+    let reg = knight_source_register_site((*c).knight_sources, src_name, lo_c.1, hi_c.1, true, k_site)
     let src_id = reg.0
     let status = reg.1
     if status == 1 {
@@ -15311,7 +16007,202 @@ fn checker_check_knight_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with
     if ns_table_overflow_take((*c).knight_ns_table) {
         checker_report_error_at_inplace(c, e.span, 179, 0, 0, 0)
     }
+    // ADR-032 A1.3: the static linear form of a fresh source is (slot, +1).
+    // Only a `quantity` source (site 0, shared by name) releases; an
+    // occurrence(author(..)) source never does.
+    if src_id >= 0 && result.knight_set_id > 0 && k_ident.0 != 0 && k_ident.0 != 3 {
+        result.knight_form_id = kf_source_form((*c).knight_ns_table, result.knight_set_id, src_id, k_site == 0)
+        checker_knight_form_trace(c, "knight_source", result.knight_form_id)
+    }
     result
+}
+
+// ADR-032 Amendment A1.3 -- proved zero coefficients.
+//
+// Exact rational value (p, q) of a literal-only constant expression: plain
+// decimal and integer literals (decimals read as rationals from their source
+// text, see float_decimal_pack_from_source), negation, and + - * of such
+// constants. Anything else (a variable, a call, a module constant, a division,
+// a literal with a suffix or a unit) is not known: (false, 0, 1).
+var KC_N: i64 = 0
+var KC_D: i64 = 1
+
+// Exact rational value of a literal-constant expression. Returns false when
+// not a proven constant; on true the value is KC_N / KC_D. (Globals, not a
+// tuple: the recursive tuple return does not resolve in the seed checker.)
+fn checker_knight_const_rat(opt: Option<Box<Expr> >) -> bool with Mut, Panic, Div {
+    KC_N = 0
+    KC_D = 1
+    match opt {
+        None => false
+        Some(e) => {
+            if (*e).kind == ExprKind::ExprFloatLit {
+                if (*e).name.len != 0 || (*e).path.seg_count != 0 { return false }
+                let packed = (*e).int_val
+                if packed <= 0 { return false }
+                let kk = (packed % 128) - 1
+                let nn = packed / 128
+                if kk < 0 || kk > 18 { return false }
+                var d: i64 = 1
+                var j: i64 = 0
+                while j < kk {
+                    d = d * 10
+                    j = j + 1
+                }
+                if !kf_rat_add_pub(nn, d, 0, 1) { return false }
+                KC_N = kf_rat_n()
+                KC_D = kf_rat_d()
+                return true
+            }
+            if (*e).kind == ExprKind::ExprIntLit {
+                if (*e).name.len != 0 { return false }
+                if !kf_rat_add_pub((*e).int_val, 1, 0, 1) { return false }
+                KC_N = kf_rat_n()
+                KC_D = kf_rat_d()
+                return true
+            }
+            if (*e).kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpNeg {
+                if !checker_knight_const_rat((*e).left) { return false }
+                KC_N = 0 - KC_N
+                return true
+            }
+            if (*e).kind == ExprKind::ExprBinary {
+                if !checker_knight_const_rat((*e).left) { return false }
+                let ln = KC_N
+                let ld = KC_D
+                if !checker_knight_const_rat((*e).right) { return false }
+                let rn = KC_N
+                let rd = KC_D
+                KC_N = 0
+                KC_D = 1
+                if (*e).bin_op == BinaryOp::OpAdd {
+                    if !kf_rat_add_pub(ln, ld, rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpSub {
+                    if !kf_rat_add_pub(ln, ld, 0 - rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+                if (*e).bin_op == BinaryOp::OpMul {
+                    if !kf_rat_mul(ln, ld, rn, rd) { return false }
+                    KC_N = kf_rat_n()
+                    KC_D = kf_rat_d()
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+// SOUNIO_NS_TRACE=1: list the sources of a Knightian form with their exact
+// coefficient and state. A released source stays listed: `Zd` (scaled by a
+// zero literal), `Zc` (cancelled on the same-identity normal form), `live`.
+fn checker_knight_form_trace(c: *mut Checker, ctx: string, f: i64) with Mut, Panic, Div, IO {
+    if !checker_ns_trace_enabled() { return }
+    print("NS_TRACE ")
+    print(ctx)
+    print(" form=")
+    print_int(f)
+    if f <= 0 {
+        print(" unknown\n")
+        return
+    }
+    var j: i64 = 0
+    let n = kf_n(f)
+    var all_zero = true
+    while j < n {
+        let slot = kf_entry_src(f, j)
+        print(" src=")
+        e035_print_ident(knight_source_name((*c).knight_sources, slot))
+        if kf_entry_rel(f, j) != 0 { print("(quantity)") } else { print("(occurrence)") }
+        print(":")
+        print_int(kf_entry_num(f, j))
+        print("/")
+        print_int(kf_entry_den(f, j))
+        let num = kf_entry_num(f, j)
+        let zk = kf_entry_zk(f, j)
+        if num != 0 {
+            print(":live")
+            all_zero = false
+        } else if zk == 1 {
+            print(":Zd")
+        } else {
+            print(":Zc")
+        }
+        j = j + 1
+    }
+    if all_zero { print(" released=1\n") } else { print(" released=0\n") }
+}
+
+// An operand that contributes no aleatory part: a constant, or a Knowledge
+// value whose only uncertainty is Knightian (its epsilon is unknown, or 0 once
+// released). Used to decide whether a released result is exactly known.
+fn checker_knight_pure_operand(ty: TypeEntry, is_k: bool) -> bool {
+    if !is_k { return true }
+    ty.knight_set_id > 0 && ty.noise_set_id == ns_empty() && ty.knowledge_epsilon <= 0.0
+}
+
+// Attach the static Knightian form to the result of a Knowledge binary
+// operation, and decide release. The form is exact over rationals:
+//   K +/- K         merge by source (quantity) or append (author occurrence)
+//   K +/- constant  unchanged (a constant shifts the centre only)
+//   constant - K    negated
+//   K * constant, constant * K   scaled by the exact rational
+// everything else (K * K, a non-literal factor, division, remainder) is
+// unknown and gets form 0, so today's refusal stands. A form whose every
+// coefficient is a proved zero is released: the result is exact (epsilon 0)
+// when nothing aleatory is mixed in, and the lowerer drops its affine terms.
+fn checker_knight_attach_form_inplace(c: *mut Checker, e: Expr, left_ty: TypeEntry, right_ty: TypeEntry, res: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    var out = res
+    out.knight_form_id = 0
+    if res.kind != TypeKind::TyKnowledge { return out }
+    if res.knight_set_id <= 0 { return out }
+    let lk = is_knowledge_type(left_ty)
+    let rk = is_knowledge_type(right_ty)
+    var lf: i64 = 0
+    var rf: i64 = 0
+    if lk { lf = kf_form_for_set(left_ty.knight_form_id, left_ty.knight_set_id) }
+    if rk { rf = kf_form_for_set(right_ty.knight_form_id, right_ty.knight_set_id) }
+    let tbl = (*c).knight_ns_table
+    let sid = res.knight_set_id
+    var f: i64 = 0
+    if e.bin_op == BinaryOp::OpAdd || e.bin_op == BinaryOp::OpSub {
+        let sgn: i64 = if e.bin_op == BinaryOp::OpSub { 0 - 1 } else { 1 }
+        if lk && rk {
+            f = kf_form_add(tbl, sgn, lf, rf, sid)
+        } else if lk {
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_for_set(lf, sid) }
+        } else if rk {
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, sgn, 1, sid) }
+        }
+    } else if e.bin_op == BinaryOp::OpMul {
+        if lk && !rk {
+            if checker_knight_const_rat(e.right) && lf > 0 { f = kf_form_scale(tbl, lf, KC_N, KC_D, sid) }
+        } else if rk && !lk {
+            if checker_knight_const_rat(e.left) && rf > 0 { f = kf_form_scale(tbl, rf, KC_N, KC_D, sid) }
+        }
+    }
+    if f <= 0 { return out }
+    out.knight_form_id = f
+    checker_knight_form_trace(c, "knight_form", f)
+    if kf_released(f, sid) {
+        // The shape key lets the lowerer find exactly this expression.
+        let shape = ast_binary_shape_hash(e.bin_op, e.left, e.right)
+        if !knight_release_mark(e.span.file_id as i64, e.span.start, e.span.end, shape) {
+            out.knight_form_id = 0
+            return out
+        }
+        if checker_knight_pure_operand(left_ty, lk) && checker_knight_pure_operand(right_ty, rk) && out.noise_set_id == ns_empty() {
+            out.knowledge_epsilon = 0.0
+            out.knowledge_epsilon_mode = 0
+        }
+    }
+    out
 }
 
 // ============================================================
@@ -15587,6 +16478,9 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
     if e.kind == ExprKind::ExprBinary {
         let lv = ns_sum_eval_opt_expr(c, e.left, ebase, fbase, mod_id, in_branch, depth)
         let rv = ns_sum_eval_opt_expr(c, e.right, ebase, fbase, mod_id, in_branch, depth)
+        if depth >= 0 && depth < 32 {
+            ns_summary_record_obligation(NS_SUM_ACTIVE_SIG[depth as usize], e.bin_op, lv, rv, e.span)
+        }
         if lv.is_k == 0 && rv.is_k == 0 {
             return ns_sum_val_empty(0)
         }
@@ -15731,7 +16625,11 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
             }
             let lo_c = checker_knight_const_f64(a1)
             let hi_c = checker_knight_const_f64(a2)
-            if has_nm && lo_c.0 && hi_c.0 && ((lo_c.1 - lo_c.1) == 0.0) && ((hi_c.1 - hi_c.1) == 0.0) && lo_c.1 <= hi_c.1 {
+            // Only a declared `quantity` is a named global source (A1.4). An occurrence
+            // is a fresh unknown per evaluation: the summary fails closed (unknown set)
+            // and an undeclared identity is refused by the main check.
+            let s_ident = checker_knight_identity(e.args)
+            if s_ident.0 == 1 && has_nm && lo_c.0 && hi_c.0 && ((lo_c.1 - lo_c.1) == 0.0) && ((hi_c.1 - hi_c.1) == 0.0) && lo_c.1 <= hi_c.1 {
                 let reg = knight_source_register((*c).knight_sources, snm, lo_c.1, hi_c.1, true)
                 if reg.1 == 0 && reg.0 >= 0 {
                     let kh = ns_singleton((*c).knight_ns_table, reg.0)
@@ -15808,6 +16706,32 @@ fn ns_sum_eval_expr(c: *mut Checker, e: Expr, ebase: i64, fbase: i64, mod_id: i6
             }
         }
         let cpc = NS_SUM_PARAM_COUNT[csid as usize]
+        // A callee's parameter obligation must survive a wrapper call when the
+        // wrapper passes its own symbolic parameters through. Substitute the
+        // symbolic argument summaries, then publish the resulting obligation
+        // against the summary currently being evaluated.
+        if NS_SUM_OBL_OVERFLOW[csid as usize] != 0 {
+            if depth >= 0 && depth < 32 && NS_SUM_ACTIVE_SIG[depth as usize] >= 0 {
+                NS_SUM_OBL_OVERFLOW[NS_SUM_ACTIVE_SIG[depth as usize] as usize] = 1
+            }
+        } else {
+            var ob_cur = NS_SUM_OBL_HEAD
+            while true {
+                match ob_cur {
+                    Some(ob) => {
+                        if (*ob).sig_id == csid {
+                            let ol = ns_sum_substitute_obligation_operand((*ob).left_pos, (*ob).left_neg, arg_nsv, arg_nsp, arg_nsn, arg_nsf, cpc)
+                            let or = ns_sum_substitute_obligation_operand((*ob).right_pos, (*ob).right_neg, arg_nsv, arg_nsp, arg_nsn, arg_nsf, cpc)
+                            if depth >= 0 && depth < 32 {
+                                ns_summary_record_obligation(NS_SUM_ACTIVE_SIG[depth as usize], (*ob).op, ol, or, Span { file_id: 0, start: (*ob).span_start, end: (*ob).span_end })
+                            }
+                        }
+                        ob_cur = (*ob).next
+                    }
+                    None => break
+                }
+            }
+        }
         var r_nsv = NS_SUM_NS_VALID[csid as usize]
         var r_nsp: i64 = 0
         var r_nsn: i64 = 0
@@ -16067,7 +16991,9 @@ fn checker_ensure_fn_summary_inplace(c: *mut Checker, sig_id: i64, depth: i64) w
             None => break
         }
     }
+    if depth >= 0 && depth < 32 { NS_SUM_ACTIVE_SIG[depth as usize] = sig_id }
     let tail_v = ns_sum_eval_block(c, fd.body, ebase, fbase, NS_SUM_MOD[sig_id as usize], false, depth)
+    if depth >= 0 && depth < 32 { NS_SUM_ACTIVE_SIG[depth as usize] = 0 - 1 }
     var final_v = tail_v
     if NS_SUM_RET_HAS[depth as usize] != 0 {
         let acc_v = NsSumVal {
@@ -16338,6 +17264,20 @@ fn checker_check_covariance_metric_expr_inplace(c: *mut Checker, e: Expr) -> Typ
 // only ExprFloatLit, so a negative rho -- the one case in GUM where
 // correlation is interesting -- folded to 0.0 in silence, which is the exact
 // assumption `correlate` exists to deny.
+fn correlate_literal_zero(ex: *mut Expr) -> bool with Mut, Panic, Div {
+    if ex == 0 as *mut Expr { return false }
+    if (*ex).kind == ExprKind::ExprFloatLit { return (*ex).float_val == 0.0 }
+    if (*ex).kind == ExprKind::ExprIntLit { return (*ex).int_val == 0 }
+    false
+}
+
+fn correlate_literal_number(ex: *mut Expr) -> (bool, f64) with Mut, Panic, Div {
+    if ex == 0 as *mut Expr { return (false, 0.0) }
+    if (*ex).kind == ExprKind::ExprFloatLit { return (true, (*ex).float_val) }
+    if (*ex).kind == ExprKind::ExprIntLit { return (true, (*ex).int_val as f64) }
+    (false, 0.0)
+}
+
 fn correlate_rho_literal(opt: Option<Box<Expr> >) -> (bool, f64) with Mut, Panic, Div, Alloc, IO {
     match opt {
         None => (false, 0.0)
@@ -16345,18 +17285,51 @@ fn correlate_rho_literal(opt: Option<Box<Expr> >) -> (bool, f64) with Mut, Panic
             if (*ex).kind == ExprKind::ExprFloatLit {
                 return (true, (*ex).float_val)
             }
+            if (*ex).kind == ExprKind::ExprIntLit {
+                return (true, (*ex).int_val as f64)
+            }
+            if (*ex).kind == ExprKind::ExprUnary && (*ex).un_op == UnaryOp::OpNeg {
+                let inner = expr_opt_get((*ex).left)
+                let num = correlate_literal_number(inner)
+                if num.0 {
+                    return (true, 0.0 - num.1)
+                }
+            }
             if (*ex).kind == ExprKind::ExprBinary && (*ex).bin_op == BinaryOp::OpSub {
                 let l = expr_opt_get((*ex).left)
                 let r = expr_opt_get((*ex).right)
-                if (*l).kind == ExprKind::ExprFloatLit && (*r).kind == ExprKind::ExprFloatLit {
-                    if (*l).float_val == 0.0 {
-                        return (true, 0.0 - (*r).float_val)
+                if correlate_literal_zero(l) {
+                    let num = correlate_literal_number(r)
+                    if num.0 {
+                        return (true, 0.0 - num.1)
                     }
                 }
             }
             (false, 0.0)
         }
     }
+}
+
+fn correlate_same_binding_place(a_opt: Option<Box<Expr> >, b_opt: Option<Box<Expr> >) -> bool with Mut, Panic, Div, Alloc {
+    var ap = expr_opt_get(a_opt)
+    var bp = expr_opt_get(b_opt)
+    var guard: i64 = 0
+    while guard < 16 {
+        if ap == 0 as *mut Expr || bp == 0 as *mut Expr { return false }
+        if (*ap).kind != (*bp).kind { return false }
+        if (*ap).kind == ExprKind::ExprIdent {
+            return name_eq((*ap).name, (*bp).name)
+        }
+        if (*ap).kind == ExprKind::ExprFieldAccess {
+            if !name_eq((*ap).name, (*bp).name) { return false }
+            ap = expr_opt_get((*ap).left)
+            bp = expr_opt_get((*bp).left)
+            guard = guard + 1
+        } else {
+            return false
+        }
+    }
+    false
 }
 
 fn checker_check_correlate_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
@@ -16374,10 +17347,18 @@ fn checker_check_correlate_metric_expr_inplace(c: *mut Checker, e: Expr) -> Type
     match third_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         Some(_) => {
-            // A literal is folded. Any other f64 is a register in the lowerer.
-            // Refusing a computed rho was the honest answer only while the
-            // lowerer had nowhere to put it.
+            // A literal is folded. Any other f64 is a register in the lowerer
+            // with a runtime [-1.0, 1.0] domain guard.
+            let lit_rho = correlate_rho_literal(third_arg)
+            if lit_rho.0 {
+                if !(lit_rho.1 >= 0.0 - 1.0 && lit_rho.1 <= 1.0) {
+                    checker_report_error_at_inplace(c, e.span, 332, 0, 0, 0)
+                }
+            }
         }
+    }
+    if correlate_same_binding_place(first_arg, second_arg) {
+        checker_report_error_at_inplace(c, e.span, 333, 0, 0, 0)
     }
     checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
     ty_f64()
@@ -16416,10 +17397,17 @@ fn epistemic_index_literal(opt: Option<Box<Expr> >) -> (bool, i64) with Mut, Pan
             if (*ex).kind == ExprKind::ExprIntLit {
                 return (true, (*ex).int_val)
             }
+            if (*ex).kind == ExprKind::ExprUnary && (*ex).un_op == UnaryOp::OpNeg {
+                let inner = expr_opt_get((*ex).left)
+                if inner != 0 as *mut Expr && (*inner).kind == ExprKind::ExprIntLit {
+                    return (true, 0 - (*inner).int_val)
+                }
+            }
             if (*ex).kind == ExprKind::ExprBinary && (*ex).bin_op == BinaryOp::OpSub {
                 let l = expr_opt_get((*ex).left)
                 let r = expr_opt_get((*ex).right)
-                if (*l).kind == ExprKind::ExprIntLit && (*r).kind == ExprKind::ExprIntLit {
+                if l != 0 as *mut Expr && r != 0 as *mut Expr
+                    && (*l).kind == ExprKind::ExprIntLit && (*r).kind == ExprKind::ExprIntLit {
                     if (*l).int_val == 0 {
                         return (true, 0 - (*r).int_val)
                     }
@@ -16453,10 +17441,8 @@ fn checker_check_hessian_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEn
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         Some(idx) => {
             let lit_idx_7927 = epistemic_index_literal(Some(idx))
-            if lit_idx_7927.0 {
-                if lit_idx_7927.1 < 0 || lit_idx_7927.1 >= 64 {
-                    checker_report_error_at_inplace(c, e.span, 242, lit_idx_7927.1, 64, 0)
-                }
+            if !lit_idx_7927.0 || lit_idx_7927.1 < 0 || lit_idx_7927.1 >= 64 {
+                checker_report_error_at_inplace(c, e.span, 242, lit_idx_7927.1, 64, 0)
             }
         }
     }
@@ -16464,10 +17450,8 @@ fn checker_check_hessian_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEn
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         Some(idx2) => {
             let lit_idx2_7937 = epistemic_index_literal(Some(idx2))
-            if lit_idx2_7937.0 {
-                if lit_idx2_7937.1 < 0 || lit_idx2_7937.1 >= 64 {
-                    checker_report_error_at_inplace(c, e.span, 242, lit_idx2_7937.1, 64, 0)
-                }
+            if !lit_idx2_7937.0 || lit_idx2_7937.1 < 0 || lit_idx2_7937.1 >= 64 {
+                checker_report_error_at_inplace(c, e.span, 242, lit_idx2_7937.1, 64, 0)
             }
         }
     }
@@ -16475,19 +17459,25 @@ fn checker_check_hessian_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEn
     ty_f64()
 }
 
-// hessian_wrt(z, x, y) -> f64. THREE arguments. x and y are the measured
-// sources themselves (Knowledge bindings), resolved by the lowerer to their
-// channels by source identity. A non-Knowledge source argument is refused
-// here with E312; a Knowledge source that z does not depend on (or that
-// carries no single channel) is refused by the lowerer with the same code,
-// where the channels actually live.
+// hessian_wrt(z, x, y) -> f64. THREE arguments. z is the differentiated
+// scalar/Knowledge expression; x and y are the measured sources themselves
+// (Knowledge bindings), resolved to their channels by source identity.
+// Non-numeric/non-Knowledge z, non-Knowledge source arguments, and statically
+// independent sources (checked via GTT) are refused at check time with E312.
 fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    GTT_QUERY_SEEN = 1
     let first_arg = expr_list_head(e.args)
     let second_arg = expr_list_second(e.args)
     let third_arg = expr_list_third(e.args)
+    (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth + 1
     match first_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
-        Some(_) => {}
+        Some(zarg) => {
+            let zty = checker_check_opt_expr_inplace(c, Some(zarg))
+            if !is_error_or_unknown(zty) && !is_numeric_type(zty) && !is_knowledge_type(zty) {
+                checker_report_error_at_inplace(c, e.span, 312, 0, 0, 0)
+            }
+        }
     }
     match second_arg {
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
@@ -16507,7 +17497,25 @@ fn checker_check_hessian_wrt_metric_expr_inplace(c: *mut Checker, e: Expr) -> Ty
             }
         }
     }
-    checker_check_expr_list_no_type_no_linear_consume_inplace(c, e.args)
+    match e.args {
+        Some(l1) => {
+            match (*l1).tail {
+                Some(l2) => {
+                    match (*l2).tail {
+                        Some(l3) => {
+                            checker_check_expr_list_no_type_inplace(c, (*l3).tail)
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    if (*c).suppress_linear_consume_depth > 0 {
+        (*c).suppress_linear_consume_depth = (*c).suppress_linear_consume_depth - 1
+    }
     ty_f64()
 }
 
@@ -16530,10 +17538,8 @@ fn checker_check_sensitivity_metric_expr_inplace(c: *mut Checker, e: Expr) -> Ty
         None => checker_report_error_at_inplace(c, e.span, 10, 0, 0, 0)
         Some(idx) => {
             let lit_idx_7966 = epistemic_index_literal(Some(idx))
-            if lit_idx_7966.0 {
-                if lit_idx_7966.1 < 0 || lit_idx_7966.1 >= 64 {
-                    checker_report_error_at_inplace(c, e.span, 242, lit_idx_7966.1, 64, 0)
-                }
+            if !lit_idx_7966.0 || lit_idx_7966.1 < 0 || lit_idx_7966.1 >= 64 {
+                checker_report_error_at_inplace(c, e.span, 242, lit_idx_7966.1, 64, 0)
             }
         }
     }
@@ -17212,6 +18218,322 @@ fn checker_check_confidence_gate_inplace(c: *mut Checker, e: Expr, minimum: i64)
     }
 }
 
+fn checker_is_natr_sedenion_module(path: AstPath) -> bool with Mut, Panic, Div {
+    name_eq_lit(checker_unit_path_first_name(path), "ssm/natr_sedenion")
+}
+
+fn checker_is_internal_natr_entry(name: Name) -> bool with Mut, Panic, Div {
+    let base = "__sounio_natr_step_certified_i64"
+    let blen = str_len(base)
+    if name.len < blen { return false }
+    var i: i64 = 0
+    while i < blen {
+        if name.buf[i as usize] != (str_char_at(base, i) as i8) { return false }
+        i = i + 1
+    }
+    if name.len == blen { return true }
+    name.len > blen + 3
+        && name.buf[blen as usize] == 95 as i8
+        && name.buf[(blen + 1) as usize] == 95 as i8
+        && name.buf[(blen + 2) as usize] == 109 as i8
+}
+
+fn checker_refuse_internal_natr_entry(c: *mut Checker, span: Span, name: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if checker_is_internal_natr_entry(name) && !checker_is_natr_sedenion_module((*c).current_module) {
+        checker_report_error_at_inplace(c, span, 347, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+fn checker_is_sedenion_adaptation_module(path: AstPath) -> bool with Mut, Panic, Div {
+    name_eq_lit(checker_unit_path_first_name(path), "algebra/sedenion_adaptation")
+}
+
+fn checker_is_internal_sedenion_entry(name: Name) -> bool with Mut, Panic, Div {
+    name_eq_lit(name, "__sounio_sedenion_apply_certified_i64")
+}
+
+fn checker_refuse_internal_sedenion_entry(c: *mut Checker, span: Span, name: Name) -> bool with Mut, Panic, Div, Alloc, IO {
+    if checker_is_internal_sedenion_entry(name) && !checker_is_sedenion_adaptation_module((*c).current_module) {
+        checker_report_error_at_inplace(c, span, 339, 0, 0, 0)
+        return true
+    }
+    false
+}
+
+// Compile-time certification for direct calls to `natr_step_forward_i64`:
+//   - E345: associator triad (ta, tb, tc) must be literals in 0..15 with nonzero [e_ta, e_tb, e_tc]
+//   - E346: six masks (zp, zn, vp, vn, dp, dn) must be valid literals with orthogonal (v, d) and z * d == 0
+fn checker_check_natr_sedenion_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    if !name_eq_lit(sig.name, "natr_step_forward_i64") { return }
+    if !checker_is_natr_sedenion_module(sig.defining_module) { return }
+
+    // Skip (h, u_val, v_val, forget_gate) -> 4 dynamic args
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    var vals: [i64; 9] = [0; 9]
+    var i: i64 = 0
+    while i < 9 {
+        match cursor {
+            None => { return } // Ordinary argument checker reports arity.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    let code: i64 = if i < 6 { 346 } else { 345 }
+                    checker_report_error_at_inplace(c, e.span, code, 0, 0, 0)
+                    return
+                }
+                vals[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let zp = vals[0]
+    let zn = vals[1]
+    let vp = vals[2]
+    let vn = vals[3]
+    let dp = vals[4]
+    let dn = vals[5]
+    let ta = vals[6]
+    let tb = vals[7]
+    let tc = vals[8]
+
+    if ta < 0 || ta >= 16 || tb < 0 || tb >= 16 || tc < 0 || tc >= 16 {
+        checker_report_error_at_inplace(c, e.span, 345, 0, 0, 0)
+        return
+    }
+    let assoc = sedenion_basis_associator(ta, tb, tc)
+    if assoc.1 == 0 {
+        let packed_triad = ta + (tb << 4) + (tc << 8)
+        checker_report_error_at_inplace(c, e.span, 345, packed_triad, 1, 0)
+        return
+    }
+
+    if !natr_signed_masks_valid(zp, zn) || !natr_orthogonal_masks_valid(vp, vn, dp, dn) {
+        checker_report_error_at_inplace(c, e.span, 346, 0, 0, 0)
+        return
+    }
+    let residual = sedenion_probe_leakage_residual(zp, zn, dp, dn)
+    if residual.1 != 0 {
+        checker_report_error_at_inplace(c, e.span, 346, residual.0, residual.1, 0)
+        return
+    }
+
+    match e.left {
+        Some(callee) => { (*callee).int_val = natr_sedenion_certified_mark() }
+        None => {}
+    }
+}
+
+// Discharge the contract of the signed 16D adaptation entry point. The
+// mutable state and step are runtime values; only the four masks are static.
+fn checker_check_sedenion_adaptation_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    if !name_eq_lit(sig.name, "sedenion_adapt_step_i64") { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    var masks: [i64; 4] = [0; 4]
+    var cursor = expr_list_tail(expr_list_tail(e.args))
+    var i: i64 = 0
+    while i < 4 {
+        match cursor {
+            None => { return } // The ordinary argument checker reports arity.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, 338, 0, 0, 0)
+                    return
+                }
+                masks[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+    if !sedenion_signed_masks_valid(masks[0], masks[1]) || !sedenion_signed_masks_valid(masks[2], masks[3]) {
+        checker_report_error_at_inplace(c, e.span, 338, 0, 0, 0)
+        return
+    }
+    let residual = sedenion_annihilation_residual(masks[0], masks[1], masks[2], masks[3])
+    if residual.1 != 0 {
+        checker_report_error_at_inplace(c, e.span, 348, residual.0, residual.1, 0)
+        return
+    }
+    match e.left {
+        Some(callee) => { (*callee).int_val = sedenion_annihilation_mark() }
+        None => {}
+    }
+}
+
+// Verify whole recurrence plans for the fixed z=e3+e10 readout. State
+// and the scalar inputs are dynamic; the three plan literals carry evidence.
+fn checker_check_sedenion_recurrence_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    let so4 = name_eq_lit(sig.name, "sedenion_so4_recurrence_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_cross_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_cross_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_cross_before_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_cross_before_inverse_i64")
+    if !so4 && !name_eq_lit(sig.name, "sedenion_recurrence_step_i64") { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    var masks: [i64; 3] = [0; 3]
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(e.args)))
+    var i: i64 = 0
+    while i < 3 {
+        match cursor {
+            None => { return } // Ordinary checking owns missing arguments.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, if so4 { 343 } else { 340 }, 0, 0, 0)
+                    return
+                }
+                masks[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+    if so4 {
+        // Each admitted angle is orientation-preserving. The two disjoint
+        // planes cover exactly the four kernel axes and fix the complement.
+        let status = sedenion_so4_plan_status(masks[0], masks[1], masks[2])
+        if status >= 0 {
+            checker_report_error_at_inplace(c, e.span, 344, status, 0, 0)
+        } else if status != 0 - 1 {
+            checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        }
+        return
+    }
+    if masks[0] < 0 || masks[0] > 65535 || !sedenion_signed_masks_valid(masks[1], masks[2]) {
+        checker_report_error_at_inplace(c, e.span, 340, 0, 0, 0)
+        return
+    }
+
+    // L*D = D_readout*L: every row must reflect both or neither contributors.
+    let bad_output = sedenion_recurrence_bad_output(masks[0])
+    if bad_output >= 0 {
+        checker_report_error_at_inplace(c, e.span, 341, bad_output, 0, 0)
+        return
+    }
+    // L(w)=0: the equality is independent of the adaptive scalar eta.
+    let residual = sedenion_annihilation_residual(1032, 0, masks[1], masks[2])
+    if residual.1 != 0 {
+        checker_report_error_at_inplace(c, e.span, 342, residual.0, residual.1, 0)
+    }
+}
+
+// Verify 2-phase ergodic SO(4) macro-schedules:
+//   - E343: literal valid kernel-plane & angle triple encoding
+//   - E344: channel mix into base readout if any axis is outside ker((e3+e10) * -)
+//   - E349: non-ergodic macro-operator (det_scaled <= 0 => +1 stationary drift mode)
+fn checker_check_sedenion_ergodic_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    let is_ergodic = name_eq_lit(sig.name, "sedenion_so4_ergodic_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_lift_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_lift_inverse_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_before_step_i64")
+        || name_eq_lit(sig.name, "sedenion_so4_ergodic_cross_before_inverse_i64")
+    if !is_ergodic { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    // Skip (h, step, drive, eta) -> 4 dynamic args
+    var masks: [i64; 6] = [0; 6]
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    var i: i64 = 0
+    while i < 6 {
+        match cursor {
+            None => { return } // Ordinary argument checker reports arity.
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+                    return
+                }
+                masks[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let even_status = sedenion_so4_plan_status(masks[0], masks[1], masks[2])
+    if even_status >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, even_status, 0, 0)
+        return
+    }
+    if even_status != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+
+    let odd_status = sedenion_so4_plan_status(masks[3], masks[4], masks[5])
+    if odd_status >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, odd_status, 0, 0)
+        return
+    }
+    if odd_status != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+
+    let erg_det = sedenion_so4_macro_ergodic_det_i64(
+        masks[0], masks[1], masks[2],
+        masks[3], masks[4], masks[5],
+    )
+    if erg_det <= 0 {
+        checker_report_error_at_inplace(c, e.span, 349, 0, 0, 0)
+    }
+}
+
+// Verify 3-Timescale Box-Kite Continuum Memory SSM schedule:
+//   - E343: literal axis & SL(2,Z) parameter encodings
+//   - E344: channel mix into base readout if any axis falls outside ker((e3+e10) * -)
+//   - E354: overlapping tier axes or non-elliptic SL(2,Z) parameters (k*m not in 1..3)
+fn checker_check_sedenion_boxkite_cms_inplace(c: *mut Checker, e: Expr, sig: FnSig) with Mut, Panic, Div, Alloc, IO {
+    let is_step = name_eq_lit(sig.name, "sedenion_boxkite_cms_step_i64")
+    let is_t2 = name_eq_lit(sig.name, "sedenion_boxkite_cms_inverse_tier2_i64")
+        || name_eq_lit(sig.name, "sedenion_boxkite_cms_step_tier2_only_i64")
+    if !is_step && !is_t2 { return }
+    if !checker_is_sedenion_adaptation_module(sig.defining_module) { return }
+
+    // Skip dynamic args: 4 for step (h, drive, eta1, eta2), 5 for tier2 ops (h, b0, u1, v1, eta2)
+    var cursor = expr_list_tail(expr_list_tail(expr_list_tail(expr_list_tail(e.args))))
+    if is_t2 {
+        cursor = expr_list_tail(cursor)
+    }
+    var params: [i64; 8] = [0; 8]
+    var i: i64 = 0
+    while i < 8 {
+        match cursor {
+            None => { return }
+            Some(arg) => {
+                if (*arg).head.kind != ExprKind::ExprIntLit {
+                    checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+                    return
+                }
+                params[i as usize] = (*arg).head.int_val
+                cursor = (*arg).tail
+            }
+        }
+        i = i + 1
+    }
+
+    let st = sedenion_boxkite_cms_status(
+        params[0], params[1], params[2], params[3],
+        params[4], params[5], params[6], params[7],
+    )
+    if st >= 0 {
+        checker_report_error_at_inplace(c, e.span, 344, st, 0, 0)
+        return
+    }
+    if st == 0 - 2 {
+        checker_report_error_at_inplace(c, e.span, 343, 0, 0, 0)
+        return
+    }
+    if st != 0 - 1 {
+        checker_report_error_at_inplace(c, e.span, 354, 0, 0, 0)
+    }
+}
 fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id: i64) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
     if (*c).enforce_visibility && !checker_fn_sig_visible_inplace(c, direct_sig_id) {
         checker_report_private_fn_inplace(c, e.span, direct_sig_id)
@@ -17251,6 +18573,12 @@ fn checker_check_call_direct_sig_inplace(c: *mut Checker, e: Expr, direct_sig_id
     )
     checker_check_callee_effects_named_inplace(c, e.span, direct_sig.effects, direct_sig.effect_count, direct_sig.name)
     checker_check_confidence_gate_inplace(c, e, direct_sig.epistemic_min_confidence)
+    checker_discharge_e230_call_obligations_inplace(c, e.span, direct_sig.name, direct_sig_id)
+    checker_check_natr_sedenion_inplace(c, e, direct_sig)
+    checker_check_sedenion_adaptation_inplace(c, e, direct_sig)
+    checker_check_sedenion_recurrence_inplace(c, e, direct_sig)
+    checker_check_sedenion_ergodic_inplace(c, e, direct_sig)
+    checker_check_sedenion_boxkite_cms_inplace(c, e, direct_sig)
     checker_release_call_arg_borrows_inplace(c, e.args, effective_params)
     if refused_unimplemented {
         ns_call_args_pop()
@@ -17466,6 +18794,16 @@ fn checker_check_call_indirect_with_ctx_inplace(c: *mut Checker, e: Expr, callee
         // `read_file` has a signature and never reaches this arm.
         if callee_ty.kind == TypeKind::TyUnknown && checker_callee_is_bare_ident(e.left, make_name("read_file")) {
             return ty_string()
+        }
+        if callee_ty.kind == TypeKind::TyUnknown && (
+            checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_init"))
+            || checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_alloc"))
+            || checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_free"))
+            || checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_htod_f64"))
+            || checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_dtoh_f64"))
+            || checker_callee_is_bare_ident(e.left, make_name("__sounio_gpu_launch_ptx_1d"))
+        ) {
+            return ty_i64()
         }
         callee_ty
     } else {
@@ -18699,6 +20037,20 @@ fn checker_check_decide_call_inplace(c: *mut Checker, e: Expr) -> bool with Mut,
 }
 
 fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    match e.left {
+        Some(callee) => {
+            let k = (*callee).kind
+            if k == ExprKind::ExprIdent {
+                if checker_refuse_internal_natr_entry(c, e.span, (*callee).name) { return ty_error() }
+                if checker_refuse_internal_sedenion_entry(c, e.span, (*callee).name) { return ty_error() }
+            } else if k == ExprKind::ExprPath {
+                let name = checker_copy_string_list_tail_to_name((*callee).path.segments)
+                if checker_refuse_internal_natr_entry(c, e.span, name) { return ty_error() }
+                if checker_refuse_internal_sedenion_entry(c, e.span, name) { return ty_error() }
+            }
+        }
+        None => {}
+    }
     let saved_call_enum_ctx = CHECK_EXPECTED_MONO_ENUM_IDX
     CHECK_EXPECTED_MONO_ENUM_IDX = 0 - 1
     if raw_report_enabled() {
@@ -18711,6 +20063,9 @@ fn checker_check_call_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
     if !checker_check_decide_call_inplace(c, e) {
         return ty_error()
     }
+    let d22_bi = d22_check_builtin_call(c, e)
+    if d22_bi.0 { return d22_bi.1 }
+    if d22_check_trunc_call(c, e) { return ty_error() }
     if checker_reject_invalid_implicit_native_builtin_arity_inplace(c, e) {
         return ty_error()
     }
@@ -18911,6 +20266,107 @@ pub fn checker_ns_sabotage_join() -> bool with IO, Mut, Panic, Div {
         }
     }
     CHECKER_NS_SABOTAGE_JOIN_ON == 1
+}
+
+fn checker_ns_obligation_operand_inplace(c: *mut Checker, pos: i64, neg: i64, depth: i64, param_count: i64) -> i64 with Mut, Panic, Div {
+    if depth < 0 || depth >= NS_CALL_DEPTH_CAP || param_count > NS_CALL_MAX_ARGS {
+        return ns_unknown()
+    }
+    if NS_CALL_ARG_OVERFLOW[depth as usize] != 0 { return ns_unknown() }
+    var acc = ns_empty()
+    var i: i64 = 0
+    while i < param_count {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        let pp = (pos & bit) != 0
+        let pn = (neg & bit) != 0
+        if pp || pn {
+            let slot = (depth * NS_CALL_MAX_ARGS + i) as usize
+            if NS_CALL_ARG_ISK[slot] == 0 { return ns_unknown() }
+            let arg_ns = NS_CALL_ARG_NS[slot]
+            if pp && pn {
+                let opaque = ns_union_opaque((*c).ns_table, arg_ns, ns_empty())
+                acc = ns_union((*c).ns_table, acc, opaque)
+            } else if pp {
+                acc = ns_union((*c).ns_table, acc, arg_ns)
+            } else {
+                acc = ns_union_sub((*c).ns_table, acc, arg_ns)
+            }
+        }
+        i = i + 1
+    }
+    acc
+}
+
+fn checker_ns_obligation_refuses(table: *mut NoiseSetTable, op: BinaryOp, left_ns: i64, right_ns: i64) -> bool with Mut, Panic, Div, IO {
+    if checker_ns_disable() { return false }
+    if left_ns == ns_empty() || right_ns == ns_empty() { return false }
+    if ns_disjoint(table, left_ns, right_ns) { return false }
+    if op == BinaryOp::OpSub { return !ns_cov_nonneg(table, left_ns, right_ns) }
+    op == BinaryOp::OpAdd || op == BinaryOp::OpMul || op == BinaryOp::OpDiv
+}
+
+fn checker_print_e230_obligation_positions(left_pos: i64, left_neg: i64, right_pos: i64, right_neg: i64) with IO, Mut, Panic, Div {
+    print("arguments ")
+    var first = true
+    var i: i64 = 0
+    while i < 16 {
+        let bit: i64 = ((1 as i64) << (i as u8)) as i64
+        if ((left_pos | left_neg | right_pos | right_neg) & bit) != 0 {
+            if !first { print(",") }
+            print_int(i + 1)
+            first = false
+        }
+        i = i + 1
+    }
+}
+
+fn checker_report_e230_call_obligation_inplace(c: *mut Checker, call_span: Span, callee_name: Name, ob: NsObligationNode) with Mut, Panic, Div, IO, Alloc {
+    checker_report_error_at_inplace(c, call_span, 230, 0, 0, 0)
+    print("   = call-site obligation: callee ")
+    e035_print_ident(callee_name)
+    print(" requires disjoint sources; shared source may flow through ")
+    checker_print_e230_obligation_positions(ob.left_pos, ob.left_neg, ob.right_pos, ob.right_neg)
+    print("; callee ")
+    if ob.op == BinaryOp::OpAdd { print("+") }
+    else if ob.op == BinaryOp::OpSub { print("-") }
+    else if ob.op == BinaryOp::OpMul { print("*") }
+    else if ob.op == BinaryOp::OpDiv { print("/") }
+    else { print("?") }
+    print(" span ")
+    print_int(ob.span_start)
+    print("..")
+    print_int(ob.span_end)
+    print("\n")
+}
+
+fn checker_discharge_e230_call_obligations_inplace(c: *mut Checker, call_span: Span, callee_name: Name, sig_id: i64) with Mut, Panic, Div, Alloc, IO {
+    if checker_ns_disable() { return }
+    if sig_id < 0 || sig_id >= NS_SUMMARY_CAP { return }
+    checker_ensure_fn_summary_inplace(c, sig_id, 0)
+    if NS_SUM_STATE[sig_id as usize] != 3 { return }
+    let depth = NS_CALL_DEPTH - 1
+    let param_count = NS_SUM_PARAM_COUNT[sig_id as usize]
+    if NS_SUM_OBL_OVERFLOW[sig_id as usize] != 0 {
+        checker_report_error_at_inplace(c, call_span, 230, 0, 0, 0)
+        print("   = call-site obligation: callee summary overflow; argument positions unknown\n")
+        return
+    }
+    var ob_cur = NS_SUM_OBL_HEAD
+    while true {
+        match ob_cur {
+            Some(ob) => {
+                if (*ob).sig_id == sig_id {
+                    let left_ns = checker_ns_obligation_operand_inplace(c, (*ob).left_pos, (*ob).left_neg, depth, param_count)
+                    let right_ns = checker_ns_obligation_operand_inplace(c, (*ob).right_pos, (*ob).right_neg, depth, param_count)
+                    if checker_ns_obligation_refuses((*c).ns_table, (*ob).op, left_ns, right_ns) {
+                        checker_report_e230_call_obligation_inplace(c, call_span, callee_name, *ob)
+                    }
+                }
+                ob_cur = (*ob).next
+            }
+            None => break
+        }
+    }
 }
 
 // (N2 note: a SOUNIO_NS_SABOTAGE_LOOP_WIDEN knob was defined and removed as
@@ -19162,6 +20618,25 @@ fn checker_ns_should_refuse(table: *mut NoiseSetTable, bin_op: BinaryOp, left_ty
     // `deterministic + anything` (e.g. the N2 `x + w` witnesses where x is top).
     if a == ns_empty() { return false }
     if b == ns_empty() { return false }
+    // A function body is checked once with distinct singleton symbols for its
+    // parameters. Defer only a pair made entirely of those symbols to the
+    // call-site summary: a caller may pass the same source for two different
+    // formal parameters. A formal parameter combined with a fresh/local
+    // Knowledge source in the additive/multiplicative lanes must remain
+    // fail-closed; otherwise assigning singleton identities to parameters
+    // turns the old unknown-vs-source refusal into a falsely disjoint pair and
+    // lets an E008 mask the required E230. Division keeps its historical
+    // disjoint-source behavior so the clinical GUM path remains unchanged.
+    if NS_BODY_PARAM_ACTIVE {
+        let a_is_param = ns_is_known_singleton_in(table, a, NS_BODY_PARAM_SET)
+        let b_is_param = ns_is_known_singleton_in(table, b, NS_BODY_PARAM_SET)
+        if a_is_param && b_is_param && !NS_VALUE_SPINE_BODY_ACTIVE {
+            return false
+        }
+        if a_is_param != b_is_param && is_add_lane {
+            return true
+        }
+    }
     if ns_disjoint(table, a, b) { return false }
     // Not provably disjoint. Only the subtractive lane has an escape hatch.
     if is_sub_lane { return !ns_cov_nonneg(table, a, b) }
@@ -19364,12 +20839,12 @@ fn checker_check_call_arg_borrow_boundary_inplace(c: *mut Checker, arg_expr: Exp
         return
     }
     if param_ty.kind == TypeKind::TyRef {
-        let borrow_code = borrow_try_shared_borrow_mut(&!(*c).borrows, arg_expr.name)
+        let borrow_code = checker_take_borrow_inplace(c, arg_expr.name, false)
         if borrow_code != 0 {
             checker_report_borrow_error(c, call_span, borrow_code, arg_expr.name)
         }
     } else if param_ty.kind == TypeKind::TyRefMut {
-        let borrow_code = borrow_try_exclusive_borrow_mut(&!(*c).borrows, arg_expr.name)
+        let borrow_code = checker_take_borrow_inplace(c, arg_expr.name, true)
         if borrow_code != 0 {
             checker_report_borrow_error(c, call_span, borrow_code, arg_expr.name)
         }
@@ -19805,6 +21280,8 @@ fn checker_name_is_destructure_temp(n: Name) -> bool {
 // linear-consume in place; returns only the TypeEntry (no 164KB self SRET — the by-value
 // arm's `(c2, ident_ty)` return was the last bridge before crash in 165 deeply-nested cases).
 fn checker_check_ident_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with Mut, Panic, Div, Alloc, IO {
+    if checker_refuse_internal_natr_entry(c, e.span, e.name) { return ty_error() }
+    if checker_refuse_internal_sedenion_entry(c, e.span, e.name) { return ty_error() }
     if !type_env_has_binding(&(*c).env, e.name) {
         // Functions are not bound in env (collect keeps them in fn_sigs only) — resolve a bare
         // function reference via the chunked fn_sigs before reporting E137.
@@ -20019,6 +21496,9 @@ fn checker_check_cast_expr_inplace(c: *mut Checker, e: Expr) -> TypeEntry with M
                 // a target the source value actually subsumes.
                 checker_check_call_arg_knowledge_boundary_inplace(c, src_ty, target_ty, e.span)
                 checker_ontology_boundary_check_call_arg_contract_inplace(c, src_ty, target_ty, e.span)
+            }
+            if is_integer_type(target_ty) && is_float_type(src_ty) {
+                if d22_check_truncation(c, e.span, d22_bits_opt(c, e.left, 0)) { return ty_error() }
             }
             if src_ty.unit_id >= 0 && target_ty.unit_id >= 0 {
                 let src_dim = (*c).units.get_dim(src_ty.unit_id)
@@ -20277,7 +21757,9 @@ fn checker_bind_user_variant_struct_pattern_inplace(c: *mut Checker, pat: Patter
 
 fn checker_bind_pattern_inplace(c: *mut Checker, pat: Pattern, scrut_ty: TypeEntry) with Mut, Panic, Div, Alloc, IO {
     if pat.kind == PatternKind::PatBinding {
-        type_env_bind_mut(&!(*c).env, pat.name, scrut_ty, pat.is_mut)
+        var scrut_bound = scrut_ty
+        if pat.is_mut { scrut_bound.knight_form_id = 0 }
+        type_env_bind_mut(&!(*c).env, pat.name, scrut_bound, pat.is_mut)
         checker_const_int_bind_unknown_inplace(c, pat.name)
         let lin = checker_is_linear_type_inplace(c, scrut_ty)
         let track_code = checker_track_binding_inplace(c, pat.name, lin, pat.span)
@@ -21026,6 +22508,9 @@ fn checker_check_var_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with Mu
     if const_pair.0 != 0 {
         checker_check_const_int_range_inplace(c, s.span, const_pair.1, bind_ty)
     }
+    // ADR-032 A1.3: a `var` can be reassigned through a reference the checker
+    // does not follow, so it never carries a proved-zero form.
+    bind_ty.knight_form_id = 0
     type_env_bind_mut(&!(*c).env, s.name, bind_ty, true)
     ns_field_clear_var_at_scope(s.name, (*c).env.scope_depth)
     if bind_ty.kind == TypeKind::TyNamed {
@@ -21097,12 +22582,19 @@ fn checker_place_static_type(c: *mut Checker, place: Expr, depth: i64) -> TypeEn
     ty_unknown()
 }
 
-// One auto-deref step: `&T` / `&!T` -> T, anything else unchanged.
+// One auto-deref step: `&T` / `&!T` / `*mut T` / `Box<T>` -> T, anything else unchanged.
 fn checker_place_deref_type(ty: TypeEntry) -> TypeEntry with Mut, Panic, Div, Alloc {
-    if ty.kind == TypeKind::TyRef || ty.kind == TypeKind::TyRefMut {
+    if ty.kind == TypeKind::TyRef || ty.kind == TypeKind::TyRefMut
+        || ty.kind == TypeKind::TyRawPtr
+        || (ty.kind == TypeKind::TyNamed && name_eq_lit(ty.name, "Box")) {
         match ty.inner {
             Some(inner) => { return *inner }
-            None => { return ty_unknown() }
+            None => {
+                match ty.type_args {
+                    Some(args) => { return (*args).head }
+                    None => { return ty_unknown() }
+                }
+            }
         }
     }
     ty
@@ -21129,13 +22621,57 @@ fn checker_place_writes_through_shared_ref(c: *mut Checker, place: Expr, depth: 
     false
 }
 
+fn checker_place_is_immutable_by_value_root(c: *mut Checker, place: Expr, depth: i64) -> bool with Mut, Panic, Div, Alloc, IO {
+    if depth > 16 { return false }
+    if place.kind == ExprKind::ExprIdent {
+        if !type_env_has_binding(&(*c).env, place.name) { return false }
+        let root_ty = type_env_lookup(&(*c).env, place.name)
+        if root_ty.kind == TypeKind::TyRef || root_ty.kind == TypeKind::TyRefMut
+            || root_ty.kind == TypeKind::TyRawPtr || root_ty.kind == TypeKind::TySlice
+            || root_ty.kind == TypeKind::TySliceMut {
+            return false
+        }
+        // Spec §7.2.1 (#2834): a non-reference by-value parameter is a frame-local copy
+        // whose fields/elements may be mutated in place without affecting the caller.
+        if type_env_lookup_is_param(&(*c).env, place.name) {
+            return false
+        }
+        return !type_env_lookup_is_mutable(&(*c).env, place.name)
+    }
+    if place.kind == ExprKind::ExprUnary && place.un_op == UnaryOp::OpDeref {
+        let base_ptr = expr_opt_get(place.left)
+        if base_ptr == 0 as *mut Expr { return false }
+        let base_ty = checker_place_static_type(c, *base_ptr, 0)
+        if base_ty.kind == TypeKind::TyRefMut || base_ty.kind == TypeKind::TyRawPtr
+            || base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TySlice
+            || base_ty.kind == TypeKind::TySliceMut || base_ty.kind == TypeKind::TyUnknown
+            || base_ty.kind == TypeKind::TyError
+            || (base_ty.kind == TypeKind::TyNamed && name_eq_lit(base_ty.name, "Box")) {
+            return false
+        }
+        return checker_place_is_immutable_by_value_root(c, *base_ptr, depth + 1)
+    }
+    if place.kind == ExprKind::ExprFieldAccess || place.kind == ExprKind::ExprIndex {
+        let base_ptr = expr_opt_get(place.left)
+        if base_ptr == 0 as *mut Expr { return false }
+        let base_ty = checker_place_static_type(c, *base_ptr, 0)
+        if base_ty.kind == TypeKind::TyRefMut || base_ty.kind == TypeKind::TyRawPtr
+            || base_ty.kind == TypeKind::TyRef || base_ty.kind == TypeKind::TySlice
+            || base_ty.kind == TypeKind::TySliceMut || base_ty.kind == TypeKind::TyUnknown
+            || base_ty.kind == TypeKind::TyError {
+            return false
+        }
+        return checker_place_is_immutable_by_value_root(c, *base_ptr, depth + 1)
+    }
+    false
+}
+
 fn checker_check_assign_mutability_inplace(c: *mut Checker, opt: Option<Box<Expr> >, span: Span) with Mut, Panic, Div, Alloc, IO {
     match opt {
         Some(e) => {
             if (*e).kind != ExprKind::ExprIdent && checker_place_writes_through_shared_ref(c, *e, 0) {
                 checker_report_error_at_inplace(c, span, 267, 0, 0, 0)
-            }
-            if (*e).kind == ExprKind::ExprIdent {
+            } else if (*e).kind == ExprKind::ExprIdent {
                 // E003 only for a name that IS bound (a local) and is immutable (a `let`).
                 // Module-level globals are not bound into env, so an unbound name is NOT a
                 // local `let` — it's a global (mutable, per the oracle) or genuinely
@@ -21144,6 +22680,8 @@ fn checker_check_assign_mutability_inplace(c: *mut Checker, opt: Option<Box<Expr
                 if type_env_has_binding(&(*c).env, (*e).name) && !type_env_lookup_is_mutable(&(*c).env, (*e).name) {
                     checker_report_error_at_inplace(c, span, 3, 0, 0, 0)
                 }
+            } else if checker_place_is_immutable_by_value_root(c, *e, 0) {
+                checker_report_error_at_inplace(c, span, 3, 0, 0, 0)
             }
         }
         None => {}
@@ -21374,6 +22912,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     if (*c).ns_branch_depth > 0 {
                         var forced = target_ty
                         forced.noise_set_id = 0 - 1
+                        forced.knight_form_id = 0
                         forced.knight_set_id = ns_union((*c).knight_ns_table, target_ty.knight_set_id, val_ty.knight_set_id)
                         type_env_bind_mut(&!(*c).env, (*target).name, forced, true)
                         if (*c).ns_reassigned_count < 64 {
@@ -21390,6 +22929,7 @@ fn checker_check_assign_stmt_inplace(c: *mut Checker, s: Stmt) -> TypeEntry with
                     } else {
                         var rebound = target_ty
                         rebound.noise_set_id = ns_union((*c).ns_table, target_ty.noise_set_id, val_ty.noise_set_id)
+                        rebound.knight_form_id = 0
                         rebound.knight_set_id = ns_union((*c).knight_ns_table, target_ty.knight_set_id, val_ty.knight_set_id)
                         type_env_bind_mut(&!(*c).env, (*target).name, rebound, true)
                         checker_ns_trace_emit("reassign_join", rebound.noise_set_id)
@@ -22720,6 +24260,11 @@ fn print_type_name(ty: TypeEntry) with IO, Mut, Panic, Div, Alloc {
                 print_milli_ratio(ty.knowledge_epsilon)
             } else if ty.knight_set_id != 0 {
                 print(", ε=⊥")
+            }
+            // ADR-032 A1.3: every Knightian term has a proved-zero coefficient;
+            // the sources stay in the type as a trace.
+            if ty.knight_set_id != 0 && kf_released(ty.knight_form_id, ty.knight_set_id) {
+                print(" [released]")
             }
             print(">")
         }
@@ -26051,8 +27596,27 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 323 { print("the decision kernel is reachable only through a decide block: __sounio_decide is reserved to metrology::judgement") }
     else if code == 324 { print("admissibility cannot be certified for this ontology: the item class is unsatisfiable, the ontology is inconsistent, or the classifier cannot answer for it") }
     else if code == 330 { print("a generic instance has no injective name: the name would pass 380 bytes, or a type argument has a form with no instance spelling; a truncated or shared name would let two instances share one type") }
+    else if code == 345 { print("NATR-SSM requires literal sedenion basis triad (ta, tb, tc) in 0..15 with nonzero associator") }
+    else if code == 346 { print("NATR-SSM requires six literal 16-bit masks (zp, zn, vp, vn, dp, dn) with disjoint +/- bits and orthogonal popcount-2 (v, d) plane") }
+    else if code == 347 { print("internal certified NATR entry point is reserved to ssm/natr_sedenion") }
+    else if code == 348 { print("sedenion annihilation failed") }
+    else if code == 338 { print("sedenion adaptation requires four literal 16-bit masks with disjoint positive and negative bits for each operand") }
+    else if code == 339 { print("internal certified sedenion entry point is reserved to algebra/sedenion_adaptation") }
+    else if code == 340 { print("sedenion recurrence requires literal 16-bit reflection and disjoint signed update masks") }
+    else if code == 341 { print("sedenion recurrence transition mixes base readout") }
+    else if code == 342 { print("sedenion recurrence adaptation leaks into base readout") }
+    else if code == 343 { print("sedenion SO(4) recurrence requires two disjoint literal kernel planes and supported literal angles") }
+    else if code == 344 { print("sedenion SO(4) rotation mixes channels in the base readout") }
+    else if code == 349 { print("non-ergodic SO(4) macro-schedule leaves stationary drift subspace") }
+    else if code == 350 { print("truncating a value that carries a source is refused without a declared method: integer division, a cast to an integer and floor/ceil/trunc/round of an uncertain value would report variance 0, a false zero; wrap the operand in with_method(x, method: interval) or discard with drop_uncertainty(x, reason: \"...\")") }
+    else if code == 351 { print("drop_uncertainty needs a reason: write drop_uncertainty(x, reason: \"why the sources may be discarded\"), a non-empty string literal") }
+    else if code == 352 { print("require_exact refuses a value with a source, Unknown sources, or a discard: the discard leaves a typed trace, not an exact value") }
+    else if code == 353 { print("with_method needs a declared method: with_method(x, method: interval) or with_method(x, method: monte_carlo)") }
+    else if code == 354 { print("Box-Kite CMS tiers require disjoint kernel axes and elliptic SL(2,Z) parameters") }
     else if code == 331 { print("a type name beginning with `_M` is reserved for generic instance names") }
     else if code == 319 { print("two impls of the same method on different instances of one generic struct would share one symbol, so one body would silently answer for both") }
+    else if code == 335 { print("a Knightian source declares no identity: knight() needs `identity: quantity` (one unknown shared by name) or `identity: occurrence(author(\"label\"))` (one unknown per observation)") }
+    else if code == 337 { print("occurrence() takes an author(\"label\") key: a literal, a variable or any other expression is not an observation key (the reader's ObsKey from row.key does not exist yet)") }
     else if code == 314 { print("Knightian uncertainty (ε=⊥) cannot satisfy required confidence or error bound, or a named Knightian source has conflicting bounds") }
     else if code == 325 { print("unknown unit in f64<UnitExpr> annotation or numeric literal suffix: the name is not a builtin or declared unit") }
     else if code == 326 { print("duplicate parameter name") }
@@ -26062,6 +27626,8 @@ fn print_error_message(code: i64) with IO, Mut, Panic, Div {
     else if code == 270 { print("`as string` does not convert a number, bool or char to text: no engine formats the value, so the cast is refused") }
     else if code == 263 { print("qualified call is ambiguous: this qualifier names a module you `use`d, but also collides with an unrelated struct/enum method of the same name, and the compiler cannot yet guarantee which one runs") }
     else if code == 327 { print("decimal integer literal does not fit a signed 64-bit type: its true value is a u64 bit pattern and would silently wrap negative as i64") }
+    else if code == 332 { print("correlation coefficient rho must be in [-1.0, 1.0]") }
+    else if code == 333 { print("correlate(a, b, rho) requires two distinct bindings; self-correlation is identically 1.0") }
     else { print("unknown error") }
 }
 
@@ -26459,6 +28025,12 @@ fn print_error_help(code: i64) with IO, Mut, Panic, Div {
     else if code == 327 {
         print("   |\n   = help: spell the bit pattern in hex (0x8000000000000001), give the binding or parameter a u64 type, or use a value that fits i64\n")
     }
+    else if code == 332 {
+        print("   |\n   = help: supply a correlation coefficient rho satisfying -1.0 <= rho && rho <= 1.0\n")
+    }
+    else if code == 333 {
+        print("   |\n   = help: pass two distinct measured variables to correlate(a, b, rho)\n")
+    }
     else {
         // No help available for unknown errors
     }
@@ -26803,6 +28375,12 @@ fn print_error_note(code: i64) with IO, Mut, Panic, Div {
     }
     else if code == 327 {
         print("   = note: ADR-015 row 1 leaves the (i64 MAX, u64 MAX] band to the checker; read as i64 the literal would silently wrap negative (SIO-428). Decimal 2^63 itself keeps its documented wrapped value; -9223372036854775808 stays the i64 MIN idiom; a u64 annotation keeps adopting the bit pattern\n")
+    }
+    else if code == 332 {
+        print("   = note: correlation coefficients outside [-1.0, 1.0] or NaN violate positive-semidefiniteness of covariance\n")
+    }
+    else if code == 333 {
+        print("   = note: a variable always has correlation 1.0 with itself; overriding self-correlation corrupts variance\n")
     }
     else {
         // No note available for unknown errors
@@ -27541,6 +29119,12 @@ fn name_is_native_backend_builtin(n: Name) -> bool with Mut, Panic, Div, Alloc, 
     if name_eq_lit(n, "__sounio_seq_set") { return true }  // id 53
     if name_eq_lit(n, "__sounio_seq_push_scalar") { return true } // id 70
     if name_eq_lit(n, "array_concat") { return true }      // id 72 (SIO-389: working emitter emit_builtin_array_concat + dispatch/persist arms)
+    if name_eq_lit(n, "__sounio_gpu_init") { return true } // id 110 (GPU Phase 4)
+    if name_eq_lit(n, "__sounio_gpu_alloc") { return true } // id 111 (GPU Phase 4)
+    if name_eq_lit(n, "__sounio_gpu_free") { return true } // id 112 (GPU Phase 4)
+    if name_eq_lit(n, "__sounio_gpu_htod_f64") { return true } // id 113 (GPU Phase 4)
+    if name_eq_lit(n, "__sounio_gpu_dtoh_f64") { return true } // id 114 (GPU Phase 4)
+    if name_eq_lit(n, "__sounio_gpu_launch_ptx_1d") { return true } // id 115 (GPU Phase 4)
     // read_byte/arena_mark/arena_reset/panic/untracked_counter (ids 55-59) are
     // NOT mirrored here on purpose. Each is already bound
     // checker_bind_import_unknown_inplace, arity-unchecked; adding it here too
@@ -27566,6 +29150,7 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "getpid")
             || name_eq_lit(n, "getppid")
             || name_eq_lit(n, "abort")
+            || name_eq_lit(n, "__sounio_gpu_init")
     }
     if argc == 1 {
         return name_eq_lit(n, "print_int")
@@ -27594,6 +29179,8 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "floor")
             || name_eq_lit(n, "ceil")
             || name_eq_lit(n, "tgamma")
+            || name_eq_lit(n, "__sounio_gpu_alloc")
+            || name_eq_lit(n, "__sounio_gpu_free")
     }
     if argc == 2 {
         return name_eq_lit(n, "str_eq")
@@ -27620,9 +29207,14 @@ fn native_backend_builtin_arity_is_valid(n: Name, argc: i64) -> bool with Mut, P
             || name_eq_lit(n, "write_i64")
             || name_eq_lit(n, "write_f64")
             || name_eq_lit(n, "__sounio_seq_set")
+            || name_eq_lit(n, "__sounio_gpu_htod_f64")
+            || name_eq_lit(n, "__sounio_gpu_dtoh_f64")
     }
     if argc == 7 {
         return name_eq_lit(n, "syscall6")
+    }
+    if argc == 9 {
+        return name_eq_lit(n, "__sounio_gpu_launch_ptx_1d")
     }
     false
 }
@@ -28312,7 +29904,7 @@ fn check_return_expr_knowledge_subsumes(ontology_items: Option<Box<ItemList> >, 
     let eps_ok = epsilon_subsumes_call_boundary(
         epsilon_provided_view(provided, knowledge_meta_epsilon(pmeta), required.knowledge_epsilon_mode),
         provided.knowledge_epsilon_mode,
-        provided.knight_set_id,
+        knight_ks_effective(provided.knight_set_id, provided.knight_form_id),
         knowledge_meta_epsilon(rmeta),
         required.knowledge_epsilon_mode,
         required.knight_set_id
@@ -28368,7 +29960,7 @@ fn checker_knowledge_subsumes(c: *mut Checker, provided: TypeEntry, required: Ty
     let eps_ok = epsilon_subsumes_call_boundary(
         epsilon_provided_view(provided, knowledge_meta_epsilon(pmeta), required.knowledge_epsilon_mode),
         provided.knowledge_epsilon_mode,
-        provided.knight_set_id,
+        knight_ks_effective(provided.knight_set_id, provided.knight_form_id),
         knowledge_meta_epsilon(rmeta),
         required.knowledge_epsilon_mode,
         required.knight_set_id
@@ -28407,6 +29999,7 @@ fn checker_knowledge_epsilon_join(c: *mut Checker, a: TypeEntry, b: TypeEntry) -
         return (false, a)
     }
     var joined = a
+    joined.knight_form_id = 0
     joined.knight_set_id = ns_union((*c).knight_ns_table, a.knight_set_id, b.knight_set_id)
     if joined.knight_set_id != ns_empty() {
         joined.knowledge_epsilon = 0.0 - 1.0
@@ -34187,10 +35780,17 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                let saved_ns_value_spine_body = NS_VALUE_SPINE_BODY_ACTIVE
+                NS_VALUE_SPINE_BODY_ACTIVE = true
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
+                NS_VALUE_SPINE_BODY_ACTIVE = saved_ns_value_spine_body
                 // Check return type compatibility (allow integer-literal narrowing and
                 // fieldless-enum↔int coercion, matching let/var assignment).
                 if sig_id >= 0 {
@@ -34234,20 +35834,21 @@ impl Checker {
         }
     }
 
-    fn bind_fn_params(self, opt: Option<Box<ParamList> >) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_params(self, opt: Option<Box<ParamList> >, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         match opt {
             Some(pl) => {
-                var c = self.bind_fn_param((*pl).head)
-                c.bind_fn_params((*pl).tail)
+                var c = self.bind_fn_param((*pl).head, param_index)
+                c.bind_fn_params((*pl).tail, param_index + 1)
             }
             None => self
         }
     }
 
-    fn bind_fn_param(self, p: Param) -> Checker with Mut, Panic, Div, Alloc, IO {
+    fn bind_fn_param(self, p: Param, param_index: i64) -> Checker with Mut, Panic, Div, Alloc, IO {
         var c = self
         if p.is_self {
-            type_env_bind_mut(&!c.env, p.name, c.current_impl_type, p.is_self_mut)
+            let self_mut = p.is_self_mut || p.ty.kind == TypeExprKind::TypeRefMut
+            type_env_bind_mut(&!c.env, p.name, c.current_impl_type, self_mut)
             c = c.const_int_bind_unknown(p.name)
             // Track self parameter for borrow checking
             let self_linear = c.is_linear_type(c.current_impl_type)
@@ -34259,10 +35860,18 @@ impl Checker {
             let pair = c.lower_type_expr(p.ty)
             c = pair.0
             let param_ty = pair.1
-            type_env_bind_mut(&!c.env, p.name, param_ty, false)
+            var bound_ty = param_ty
+            if param_ty.kind == TypeKind::TyKnowledge && param_index < 16 {
+                let param_src = c.ns_source_issued
+                c.ns_source_issued = param_src + 1
+                bound_ty.noise_set_id = ns_singleton(c.ns_table, param_src)
+                NS_BODY_PARAM_SET = ns_union(c.ns_table, NS_BODY_PARAM_SET, bound_ty.noise_set_id)
+            }
+            type_env_bind_mut(&!c.env, p.name, bound_ty, false)
+            type_env_set_last_is_param(&c.env, true)
             c = c.const_int_bind_unknown(p.name)
             // Track parameter for borrow checking (linear if struct is declared linear)
-            let lin = c.is_linear_type(param_ty)
+            let lin = c.is_linear_type(bound_ty)
             let tracked_param = c.borrows.track(p.name, lin)
             c.borrows = tracked_param.0
             if tracked_param.1 != 0 { c = c.report_error_at(p.span, tracked_param.1, 0, 0, 0) }
@@ -34323,10 +35932,17 @@ impl Checker {
                 type_env_push_scope_mut(&!c.env)
                 c.borrows = c.borrows.push_scope()
                 c = c.push_const_scope()
-                c = c.bind_fn_params((*fd).params)
+                let saved_ns_source_issued = c.ns_source_issued
+                let saved_ns_value_spine_body = NS_VALUE_SPINE_BODY_ACTIVE
+                NS_VALUE_SPINE_BODY_ACTIVE = true
+                checker_ns_body_begin()
+                c = c.bind_fn_params((*fd).params, 0)
                 let pair = c.check_block((*fd).body)
                 c = pair.0
                 let body_ty = pair.1
+                checker_ns_body_end()
+                c.ns_source_issued = saved_ns_source_issued
+                NS_VALUE_SPINE_BODY_ACTIVE = saved_ns_value_spine_body
                 if sig_id >= 0 {
                     let sig2 = fn_sig_table_get(c.fn_sigs, sig_id)
                     // Implicit-tail return: four-axis epistemic subsumption is
@@ -36417,7 +38033,14 @@ impl Checker {
                 }
                 None => {}
             }
+            ns_call_args_push()
             c = c.check_call_args(e.args, effective_params, sig.param_count, e.span)
+            // E230 call-site obligations are discharged by the canonical
+            // in-place checker above. The compatibility by-value spine must
+            // not cast its managed Checker value to *mut Checker: that raw
+            // pointer addresses the handle, not the object layout, and the
+            // native backend correctly refuses the lowering.
+            ns_call_args_pop()
             // Verify callee's effects are subset of caller's effects
             c = c.check_callee_effects(e.span, sig.effects, sig.effect_count)
             // Release borrows taken for call arguments — the call has returned,
@@ -38363,9 +39986,20 @@ impl Checker {
         c = p1.0
         let p2 = c.check_opt_expr(third_arg)
         c = p2.0
-        if argc != 3 {
+        if argc != 3 && argc != 4 {
             c = c.report_error_at(e.span, 10, 0, 0, 0)
             return (c, ty_error())
+        }
+        // ADR-032 A1.4: identity is mandatory (see the *mut twin).
+        let k_ident = checker_knight_identity(e.args)
+        var k_site: i64 = 0
+        if k_ident.0 == 0 {
+            c = c.report_error_at(e.span, 335, 0, 0, 0)
+        } else if k_ident.0 == 3 {
+            c = c.report_error_at(e.span, 337, 0, 0, 0)
+        }
+        if k_ident.0 == 2 || k_ident.0 == 3 {
+            k_site = checker_knight_site_key(e.span)
         }
         var has_name = false
         var src_name = empty_name()
@@ -38398,7 +40032,7 @@ impl Checker {
             result.knight_set_id = ns_unknown()
             return (c, result)
         }
-        let reg = knight_source_register(c.knight_sources, src_name, lo_c.1, hi_c.1, true)
+        let reg = knight_source_register_site(c.knight_sources, src_name, lo_c.1, hi_c.1, true, k_site)
         if reg.1 == 1 {
             c = c.report_error_at(e.span, 314, 0, 0, 0)
         } else if reg.1 == 2 {
@@ -38770,7 +40404,7 @@ impl Checker {
         let eps_ok = epsilon_subsumes_call_boundary(
             epsilon_provided_view(provided_ty, knowledge_meta_epsilon(pm), expected_ty.knowledge_epsilon_mode),
             provided_ty.knowledge_epsilon_mode,
-            provided_ty.knight_set_id,
+            knight_ks_effective(provided_ty.knight_set_id, provided_ty.knight_form_id),
             knowledge_meta_epsilon(rm),
             expected_ty.knowledge_epsilon_mode,
             expected_ty.knight_set_id
@@ -38886,7 +40520,7 @@ impl Checker {
                 return epsilon_subsumes_call_boundary(
                     epsilon_provided_view(got_ty, knowledge_meta_epsilon(pm), exp_ty.knowledge_epsilon_mode),
                     got_ty.knowledge_epsilon_mode,
-                    got_ty.knight_set_id,
+                    knight_ks_effective(got_ty.knight_set_id, got_ty.knight_form_id),
                     knowledge_meta_epsilon(rm),
                     exp_ty.knowledge_epsilon_mode,
                     exp_ty.knight_set_id
@@ -38917,6 +40551,7 @@ impl Checker {
                     c.suppress_linear_consume_depth = c.suppress_linear_consume_depth - 1
                 }
                 let arg_ty = pair.1
+                ns_call_args_record(idx, arg_ty.kind == TypeKind::TyKnowledge, arg_ty.noise_set_id, arg_ty.knight_set_id)
 
                 // Check against parameter type and boundary contracts
                 let has_param_info = !name_is_empty(param_info.name) || param_info.ty.kind != TypeKind::TyError

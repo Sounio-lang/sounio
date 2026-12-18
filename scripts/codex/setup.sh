@@ -10,8 +10,8 @@ export SOUNIO_STDLIB_PATH="${SOUNIO_STDLIB_PATH:-$ROOT_DIR/stdlib}"
 echo "SOUNIO_REPO_HARD_NO_RUST=$SOUNIO_REPO_HARD_NO_RUST"
 echo "SOUNIO_STDLIB_PATH=$SOUNIO_STDLIB_PATH"
 
-source "$ROOT_DIR/scripts/lib/resolve_souc.sh"
-sounio_require_souc
+SOUC_BIN="$ROOT_DIR/bin/souc-lean-single-x86_64"
+[[ -x "$SOUC_BIN" ]] || { echo "missing explicit lean_single seed: $SOUC_BIN" >&2; exit 127; }
 
 TMP_DIR="$(mktemp -d)"
 OUT_BIN="$TMP_DIR/bootstrap-smoke.out"

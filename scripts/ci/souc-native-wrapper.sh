@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # scripts/ci/souc-native-wrapper.sh
 #
-# Subcommand wrapper around the raw Sounio compiler ELF.
+# Subcommand wrapper around an explicitly selected raw Sounio compiler ELF.
 #
-# The raw `bin/souc` ELF only accepts the positional interface
+# The raw lean_single ELF only accepts the positional interface
 # `<source.sio> <output>` (plus a few flags: --show-ast, --show-types,
 # --r15-monitor, --target). The test harness at
 # `scripts/dev/run_sio_test_suite.sh` and the workflow gates at
@@ -13,7 +13,7 @@
 #   <souc> run   <file> [--] [args...]   typecheck + compile + execute
 #   <souc> compile <file> -o <out>  typecheck + compile to <out>
 #   <souc> info                     print this wrapper's resolution path
-#   <souc> <file> <out>             raw positional passthrough
+#   <souc> <file> <out>             explicit raw positional passthrough
 #
 # This wrapper translates those subcommands to the raw ELF interface and
 # patches two harness-visible behaviors that the raw ELF does not perform
@@ -33,7 +33,7 @@
 # Environment:
 #   SOUNIO_STDLIB_PATH  — stdlib path forwarded to the raw ELF unchanged
 #   SOUC_NATIVE_BIN     — override the underlying raw ELF (defaults to
-#                         ROOT_DIR/bin/souc)
+#                         ROOT_DIR/bin/souc-lean-single-x86_64)
 #   SOUNIO_SOUC_BIN     — same as SOUC_NATIVE_BIN; honored for symmetry
 #                         with the ontology-validation wrapper protocol
 #                         documented in scripts/dev/run_sio_test_suite.sh
@@ -57,7 +57,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 #      us, it sets SOUNIO_SOUC_BIN to this wrapper's own path, which we
 #      must skip to avoid infinite recursion.
 #   2. SOUC_NATIVE_BIN — older alias, same shebang-skip rule.
-#   3. ROOT_DIR/bin/souc — the checked-in raw ELF (default).
+#   3. ROOT_DIR/bin/souc-lean-single-x86_64 — the explicit bootstrap seed.
 #
 # The shebang-skip rule is what makes the wrapper composable: callers
 # can pass us through `SOUNIO_SOUC_BIN` and we'll still find the raw
@@ -71,8 +71,8 @@ _resolve_raw_elf() {
       return 0
     fi
   done
-  if [[ -x "$ROOT_DIR/bin/souc" ]]; then
-    echo "$ROOT_DIR/bin/souc"
+  if [[ -x "$ROOT_DIR/bin/souc-lean-single-x86_64" ]]; then
+    echo "$ROOT_DIR/bin/souc-lean-single-x86_64"
     return 0
   fi
   return 1
@@ -80,7 +80,7 @@ _resolve_raw_elf() {
 
 if ! RAW_SOUC="$(_resolve_raw_elf)"; then
   echo "error: souc-native-wrapper: no raw ELF found" >&2
-  echo "  tried: SOUNIO_SOUC_BIN (skipped if wrapper), SOUC_NATIVE_BIN (skipped if wrapper), $ROOT_DIR/bin/souc" >&2
+  echo "  tried: SOUNIO_SOUC_BIN (skipped if wrapper), SOUC_NATIVE_BIN (skipped if wrapper), $ROOT_DIR/bin/souc-lean-single-x86_64" >&2
   exit 127
 fi
 

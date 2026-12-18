@@ -67,6 +67,37 @@ fn gtt_opt(opt: Option<Box<Expr>>) -> i64 with Mut, Panic, Div, Alloc, IO {
     }
 }
 
+fn gtt_is_pure_math_builtin(name: Name) -> bool with Mut, Panic, Div {
+    ir_name_eq_lit(name, "exp") || ir_name_eq_lit(name, "log")
+        || ir_name_eq_lit(name, "sin") || ir_name_eq_lit(name, "cos")
+        || ir_name_eq_lit(name, "tan") || ir_name_eq_lit(name, "atan")
+        || ir_name_eq_lit(name, "atan2") || ir_name_eq_lit(name, "tanh")
+        || ir_name_eq_lit(name, "asin") || ir_name_eq_lit(name, "acos")
+        || ir_name_eq_lit(name, "sqrt") || ir_name_eq_lit(name, "pow")
+        || ir_name_eq_lit(name, "abs") || ir_name_eq_lit(name, "floor")
+        || ir_name_eq_lit(name, "ceil") || ir_name_eq_lit(name, "fmin")
+        || ir_name_eq_lit(name, "fmax")
+}
+
+fn gtt_is_pure_io_or_assert_builtin(name: Name) -> bool with Mut, Panic, Div {
+    ir_name_eq_lit(name, "print") || ir_name_eq_lit(name, "println")
+        || ir_name_eq_lit(name, "print_int") || ir_name_eq_lit(name, "print_f64")
+        || ir_name_eq_lit(name, "print_u64") || ir_name_eq_lit(name, "print_char")
+        || ir_name_eq_lit(name, "assert")
+}
+
+fn gtt_wrt_source_bad(first: i64, src_mask: i64) -> bool {
+    if src_mask < 0 { return false }
+    if src_mask == 0 { return true }
+    if src_mask < 256 && (src_mask & (src_mask - 1)) == 0 {
+        return (first & src_mask) == 0
+    }
+    if src_mask == 256 && (first & 256) == 0 {
+        return true
+    }
+    false
+}
+
 fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
     var name = empty_name()
     match (*e).left {
@@ -84,6 +115,8 @@ fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
     }
     var result: i64 = 0
     var first: i64 = 0
+    var x_mask: i64 = 0 - 1
+    var y_mask: i64 = 0 - 1
     var j: i64 = 0 - 1
     var k: i64 = 0 - 1
     var pos: i64 = 0
@@ -93,6 +126,8 @@ fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
             Some(arg) => {
                 let mask = gtt_expr(&(*arg).head)
                 if pos == 0 { first = mask }
+                if pos == 1 { x_mask = mask }
+                if pos == 2 { y_mask = mask }
                 if (*arg).head.kind == ExprKind::ExprIntLit {
                     if pos == 1 { j = (*arg).head.int_val }
                     if pos == 2 { k = (*arg).head.int_val }
@@ -112,6 +147,9 @@ fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
         if ch >= 8 { return 256 }
         return 1 << ch
     }
+    if ir_name_eq_lit(name, "Knowledge") && local < 0 && used < 0 {
+        return first
+    }
     if ir_name_eq_lit(name, "hessian_of") && local < 0 {
         // Unknown parameter channels and opaque values cannot prove absence.
         if GTT_PROVISIONAL == 0 && GTT_EXHAUSTED == 0 && first > 0 && first < 512 && j >= 0 && j < 8 && k >= 0 && k < 8 {
@@ -124,7 +162,24 @@ fn gtt_call(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
         }
         return 0
     }
+    if ir_name_eq_lit(name, "hessian_wrt") && local < 0 {
+        // Unknown parameter channels and opaque values cannot prove absence.
+        if GTT_PROVISIONAL == 0 && GTT_EXHAUSTED == 0 && first >= 0 {
+            if gtt_wrt_source_bad(first, x_mask) || gtt_wrt_source_bad(first, y_mask) {
+                print("error[E312]: hessian_wrt source is not a measured source that the value depends on\n")
+                print("   = note: hessian_wrt(z, x, y) indexes by the measured sources themselves; a source with no channel, several channels, or no dependence from z is refused at check time\n")
+                GTT_BAD = 1
+            }
+        }
+        return 0
+    }
     if used < 0 {
+        if local < 0 && gtt_is_pure_math_builtin(name) {
+            return result
+        }
+        if local < 0 && gtt_is_pure_io_or_assert_builtin(name) {
+            return 0
+        }
         // An opaque call may introduce callee-internal measurement channels.
         // Later positional indices then have no proven correspondence.
         GTT_CHANNEL = 0 - 1
@@ -294,9 +349,12 @@ fn gtt_expr(e: &Expr) -> i64 with Mut, Panic, Div, Alloc, IO {
         return 0 - 1
     }
     if kind == ExprKind::ExprCall { return gtt_call(e) }
+    if kind == ExprKind::ExprPath || kind == ExprKind::ExprError {
+        return 0 - 1
+    }
     if kind == ExprKind::ExprClosure || kind == ExprKind::ExprHandle || kind == ExprKind::ExprPerform ||
        kind == ExprKind::ExprResume || kind == ExprKind::ExprMethodCall ||
-       (kind == ExprKind::ExprUnary && (*e).un_op == UnaryOp::OpRefMut) {
+       (kind == ExprKind::ExprUnary && ((*e).un_op == UnaryOp::OpRefMut || (*e).un_op == UnaryOp::OpDeref)) {
         // Captures, effect handlers and aliases require tracking hidden inputs
         // and writes. Avoid using stale local footprints beyond this boundary.
         GTT_EXHAUSTED = 1

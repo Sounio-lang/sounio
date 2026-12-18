@@ -128,7 +128,7 @@ cd ../../formal/lean4 && lake env lean SounioSatG529.lean   # ~11 s, prints axio
 
 ```bash
 cd examples/erdos
-SOUNIO_STDLIB_PATH=$PWD/../../stdlib ../../bin/souc souc_sat.sio /tmp/souc_sat.elf
+SOUNIO_STDLIB_PATH=$PWD/../../stdlib ../../bin/souc compile souc_sat.sio -o /tmp/souc_sat.elf
 /tmp/souc_sat.elf                                   # writes souc_sat_k76.cnf/.drat
 /tmp/dtrim souc_sat_k76.cnf souc_sat_k76.drat -L /tmp/k76.lrat
 ./gen_lean_sat.sh souc_sat_k76.cnf /tmp/k76.lrat \
