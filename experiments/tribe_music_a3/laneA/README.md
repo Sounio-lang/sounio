@@ -12,4 +12,5 @@ Code and self-contained Slurm batch definitions for Lane A of Station `[Sato] A3
 
 - `jobs/a3_q1_laneA_synthetic.sbatch` — `cpu-hpc` (`normal`, `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`).
 - `jobs/a3_q1_laneA_stimuli.sbatch` — `cpu-hpc` (`normal`, `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`).
+- `jobs/a3_q1_laneA_infer_cpu.sbatch` — `cpu-hpc` (`normal`, `32` CPUs, `64G`, `08:00:00`, `--exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox`, no GRES): CPU-only TRIBE v2 inference (`torch==2.6.0+cpu`, `--device cpu`, explicit threads), supporting `pilot` (`30 s` Slurm `36736` smoke WAV + `true-run-01`, no writes to `preds/`) and `full` (`18` runs + empty-cache repeat, writing `preds/`).
 - `jobs/a3_q1_laneA_infer.sbatch` — `gpu-orangefs` (`gpuorangefs`, `--gres=gpu:l4:1` or `--gres=gpu:a5000:1` once `GPU_LEASES.json` / `gpu-lease status` shows the target GPU in idle batch mode).

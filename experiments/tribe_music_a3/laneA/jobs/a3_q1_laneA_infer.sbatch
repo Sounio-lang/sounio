@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # [Sato] A3 Q1 — Lane A, Item 3: TRIBE v2 audio-only GPU inference (18 runs + empty-cache repeat).
 # Source branch: research/sato-a3-q1
-# Pinned Sounio commit: f990f6bf056820619c8bdeed0ddc60eaa18e097c
+# Pinned Sounio commit: fb6fc61b0095f94cdceffb0cf8f380db3c154f49
 # Pinned tribev2 commit: af58661791a351a448a489042a28f6c37e1c14b7 (from Slurm 36736 smoke)
 # Pinned weights: facebook/tribev2@f894e783020944dcd96e5568550afe2aa9743f9f,
 #                 facebook/w2v-bert-2.0@da985ba0987f70aaeb84a80f2851cfac8c697a7b
@@ -46,7 +46,7 @@ VENV="$SCRATCH/venv"
 HF_HOME="$SCRATCH/hf-home"
 PIP_CACHE_DIR="$SCRATCH/pip-cache"
 
-SOUNIO_EXPECTED_COMMIT=f990f6bf056820619c8bdeed0ddc60eaa18e097c
+SOUNIO_EXPECTED_COMMIT=fb6fc61b0095f94cdceffb0cf8f380db3c154f49
 TRIBE_EXPECTED_COMMIT=af58661791a351a448a489042a28f6c37e1c14b7
 WEIGHTS_COMMIT=f894e783020944dcd96e5568550afe2aa9743f9f
 EXPECTED_W2V_COMMIT=da985ba0987f70aaeb84a80f2851cfac8c697a7b
