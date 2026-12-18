@@ -50,7 +50,8 @@ SOUNIO_EXPECTED_COMMIT=fb6fc61b0095f94cdceffb0cf8f380db3c154f49
 TRIBE_EXPECTED_COMMIT=af58661791a351a448a489042a28f6c37e1c14b7
 WEIGHTS_COMMIT=f894e783020944dcd96e5568550afe2aa9743f9f
 EXPECTED_W2V_COMMIT=da985ba0987f70aaeb84a80f2851cfac8c697a7b
-GET_PIP_SHA='356e0d0de21cdc348c3394084d90939b85e4246c4d14c76aee6ca4f46646ea98'
+GET_PIP_URL='https://raw.githubusercontent.com/pypa/get-pip/3897b07008457fda1295d51757966f9190d612b1/public/get-pip.py'
+GET_PIP_SHA='5e94c07a6edd97b0253953e677990add4f01a9ae5a56ee3ff00fbfa17156985f'
 
 cleanup() {
   rm -rf "$SCRATCH"
@@ -82,13 +83,13 @@ test "$(git -C "$SRC" rev-parse HEAD)" = "$TRIBE_EXPECTED_COMMIT"
 # 3. Bootstrap isolated virtualenv with exact package pins from Slurm 36736
 python3 -m venv --without-pip "$VENV"
 GET_PIP="$SCRATCH/get-pip.py"
-python3 - "$GET_PIP" <<'PY'
+python3 - "$GET_PIP" "$GET_PIP_URL" <<'PY'
 import pathlib
 import sys
 import urllib.request
 
 target = pathlib.Path(sys.argv[1])
-urllib.request.urlretrieve("https://bootstrap.pypa.io/get-pip.py", target)
+urllib.request.urlretrieve(sys.argv[2], target)
 PY
 printf '%s  %s\n' "$GET_PIP_SHA" "$GET_PIP" | sha256sum -c
 "$VENV/bin/python" "$GET_PIP" --no-cache-dir \
