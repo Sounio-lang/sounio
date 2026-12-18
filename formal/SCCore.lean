@@ -1708,4 +1708,250 @@ theorem zd_scale_zero :
     eval oracle wFns 10 [] [] (.require (.scale 0 wq)) = .ok (.num 0) := by
   constructor <;> rfl
 
+/-! ## 12. ADR-032 decisions 22 and 25: scalar checking and lowering
+
+These rules classify checked scalar operands of the core above. The lowering
+result distinguishes a compiler refusal from a guard to run at runtime.
+The numeric implementation of a declared truncation method is abstracted.
+-/
+
+/-- Madaros diagnostics for D22, and the D25 refusal whose code is TBD. -/
+inductive EpistemicDiagnostic where
+  | truncation          -- E350
+  | missingReason       -- E351
+  | exactAfterDiscard   -- E352
+  | unknownMethod       -- E353
+  | declaredZero        -- D25, code TBD
+  | exactWithSources    -- existing unqualified requireExact refusal
+  deriving DecidableEq, Repr
+
+/-- D22 typed DISCARD TRACE. A reason is mandatory (Madaros E351), and the
+    trace is retained so that `requireExact` can refuse it (Madaros E352). -/
+structure DiscardTrace where
+  reason : String
+  nonempty : reason ≠ ""
+
+/-- D22 provenance for scalar operands. The discard case carries the E352
+    evidence separately from the source sets used by E350. -/
+inductive ScalarTy where
+  | exact
+  | tracked (a k : SSet) (f : Option LinF)
+  | discarded (trace : DiscardTrace)
+
+/-- D22 scalar view of an A1 checker result, used for Madaros E350 checks. -/
+def ScalarTy.ofCore : Ty → Option ScalarTy
+  | .num => some .exact
+  | .kn a k f => some (.tracked a k f)
+  | .pair _ _ => none
+
+/-- D22/D25 source sets for shadow lowering and Madaros E350/E352.
+    Exact and discarded operands both have empty A and K sets. -/
+def ScalarTy.sourceSets : ScalarTy → SSet × SSet
+  | .tracked a k _ => (a, k)
+  | .exact | .discarded _ => (.known [], .known [])
+
+/-- D22 static source form for shadow lowering and Madaros E350.
+    `none` denotes Unknown. Aleatory support comes from A because the
+    core's `LinF` records only Knightian coefficients. -/
+def SSet.sourceForm : SSet → Option (List Src)
+  | .known ss => some ss
+  | .unknown => none
+
+/-- D22 evidence of a statically present source for Madaros E350. -/
+def SSet.hasSource : SSet → Bool
+  | .known (_ :: _) => true
+  | _ => false
+
+/-- D22 checks both A and K for Madaros E350 and variance-shadow lowering.
+    A source with coefficient zero still counts. -/
+def ScalarTy.hasSource (t : ScalarTy) : Bool :=
+  t.sourceSets.1.hasSource || t.sourceSets.2.hasSource
+
+/-- D22 statically selects a variance shadow if any operand carries a known
+    A or K source. Unknown alone does not certify a shadow (Madaros E350
+    separately guards truncation of Unknown operands). -/
+def emitShadow (operands : List ScalarTy) : Bool :=
+  operands.any ScalarTy.hasSource
+
+/-- D22 shadow emission requires an operand with a source. Its Aleatory form
+    differs from `some []` or its Knightian set differs from the empty set.
+    Madaros E350 uses the same static test for source presence. -/
+theorem shadow_only_if_sourced (operands : List ScalarTy)
+    (h : emitShadow operands = true) :
+    ∃ t ∈ operands, t.hasSource = true ∧
+      (t.sourceSets.1.sourceForm ≠ some [] ∨ t.sourceSets.2 ≠ .known []) := by
+  obtain ⟨t, ht, hs⟩ := List.any_eq_true.mp h
+  refine ⟨t, ht, hs, ?_⟩
+  cases hA : t.sourceSets.1 with
+  | unknown => simp [SSet.sourceForm]
+  | known a =>
+    cases a with
+    | cons _ _ => simp [SSet.sourceForm]
+    | nil =>
+      right
+      intro hK
+      simp [ScalarTy.hasSource, hA, hK, SSet.hasSource] at hs
+
+/-- Madaros E350/E353 distinguish an omitted method from a name resolved to a
+    declared method and a name that failed resolution. -/
+inductive TruncationMethod where
+  | omitted
+  | declared
+  | unknown (name : String)
+  deriving DecidableEq, Repr
+
+/-- Madaros E350 is either discharged statically or checked on runtime terms. -/
+inductive TruncationPlan where
+  | accept
+  | checkTerms
+  deriving DecidableEq, Repr
+
+/-- D22 admission rule for each operand of integer division, floor, trunc,
+    round, and integer casts. Madaros E350 refuses a statically sourced
+    operand with no method. E353 refuses an unresolved method name. -/
+def checkTruncation (t : ScalarTy) (method : TruncationMethod) :
+    Except EpistemicDiagnostic TruncationPlan :=
+  match method with
+  | .declared => .ok .accept
+  | .unknown _ => .error .unknownMethod
+  | .omitted =>
+      if t.hasSource then .error .truncation
+      else if t.sourceSets.1 = .unknown ∨ t.sourceSets.2 = .unknown then .ok .checkTerms
+      else .ok .accept
+
+/-- Madaros E350 checks actual term presence for an Unknown source set,
+    including terms with a zero coefficient. -/
+def TruncationPlan.run (p : TruncationPlan) (ts : List Term) :
+    Except EpistemicDiagnostic Unit :=
+  match p, ts with
+  | .checkTerms, _ :: _ => .error .truncation
+  | _, _ => .ok ()
+
+/-- Madaros E350 is the static refusal precisely for a known source and
+    an omitted method. An unresolved method has the distinct E353 diagnostic. -/
+theorem truncation_refused_iff (t : ScalarTy) (method : TruncationMethod) :
+    checkTruncation t method = .error .truncation ↔
+      t.hasSource = true ∧ method = .omitted := by
+  cases method with
+  | declared => simp [checkTruncation]
+  | unknown _ => simp [checkTruncation]
+  | omitted =>
+    by_cases h : t.hasSource = true
+    · simp [checkTruncation, h]
+    · by_cases hu : t.sourceSets.1 = .unknown ∨ t.sourceSets.2 = .unknown <;>
+        simp [checkTruncation, h, hu]
+
+/-- Madaros E350 compiles Unknown without a known source or method to a guard.
+    The guard accepts exactly the empty runtime term list. -/
+theorem unknown_truncation_checks_terms (t : ScalarTy) (h : t.hasSource = false)
+    (hu : t.sourceSets.1 = .unknown ∨ t.sourceSets.2 = .unknown) (ts : List Term) :
+    checkTruncation t .omitted = .ok .checkTerms ∧
+      (TruncationPlan.checkTerms.run ts = .error .truncation ↔ ts ≠ []) := by
+  constructor
+  · simp [checkTruncation, h, hu]
+  · cases ts <;> simp [TruncationPlan.run]
+
+/-- D22 scalar value at the lowering boundary. A discard carries a typed
+    trace (Madaros E351/E352) and has no term payload. -/
+inductive ScalarValue where
+  | core (v : Val)
+  | discarded (center : Int) (trace : DiscardTrace)
+
+/-- D22 term projection for the Madaros E350 runtime guard. -/
+def ScalarValue.terms : ScalarValue → List Term
+  | .core v => SCCore.terms v
+  | .discarded _ _ => []
+
+/-- D22 elaboration of `drop_uncertainty` on a checked scalar's center.
+    Madaros E351 refuses a missing or empty reason. -/
+def dropUncertainty (center : Int) (reason : String) :
+    Except EpistemicDiagnostic (ScalarTy × ScalarValue) :=
+  if h : reason = "" then .error .missingReason
+  else
+    let trace : DiscardTrace := ⟨reason, h⟩
+    .ok (.discarded trace, .discarded center trace)
+
+/-- D22 precise admission at the scalar boundary. A discard is accepted
+    here and remains available for the Madaros E352 exact check. -/
+def ScalarTy.requireOK : ScalarTy → Bool
+  | .tracked _ k f => reqOK k f
+  | .exact | .discarded _ => true
+
+/-- D22 exact admission at the scalar boundary (Madaros E352 after discard). -/
+def ScalarTy.checkExact : ScalarTy → Except EpistemicDiagnostic Unit
+  | .exact => .ok ()
+  | .tracked (.known []) (.known []) _ => .ok ()
+  | .tracked _ _ _ => .error .exactWithSources
+  | .discarded _ => .error .exactAfterDiscard
+
+/-- D22's Madaros E351/E352 trace contributes no static source or runtime term. -/
+theorem discard_trace_not_source (center : Int) (trace : DiscardTrace) :
+    (ScalarTy.discarded trace).sourceSets = (.known [], .known []) ∧
+      (ScalarValue.discarded center trace).terms = [] := by
+  exact ⟨rfl, rfl⟩
+
+/-- D22's Madaros E352 discard trace is distinct from the core's definitional
+    zero (Zd), even when the discarded center is zero. -/
+theorem discard_not_zd (center : Int) (trace : DiscardTrace) :
+    ScalarValue.discarded center trace ≠ .core (.num 0) := by
+  intro h
+  cases h
+
+/-- D22 `require` admits the discard trace distinguished by Madaros E352. -/
+theorem require_accepts_discard (trace : DiscardTrace) :
+    (ScalarTy.discarded trace).requireOK = true := rfl
+
+/-- Madaros E352 refuses exact admission of a D22 discard trace. -/
+theorem requireExact_refuses_discard (trace : DiscardTrace) :
+    (ScalarTy.discarded trace).checkExact = .error .exactAfterDiscard := rfl
+
+/-- D22 truncation after discard needs neither a method nor a Madaros E350 guard. -/
+theorem truncation_accepts_discard (trace : DiscardTrace) :
+    checkTruncation (.discarded trace) .omitted = .ok .accept := rfl
+
+/-- Madaros E351 refuses `drop_uncertainty` without a reason. -/
+theorem discard_missing_reason_refused (center : Int) :
+    dropUncertainty center "" = .error .missingReason := rfl
+
+/-- D22 retains the reason accepted by Madaros E351 in both the type and
+    value for the Madaros E352 check. -/
+theorem discard_preserves_reason (center : Int) (reason : String) (h : reason ≠ "") :
+    dropUncertainty center reason =
+      .ok (.discarded ⟨reason, h⟩, .discarded center ⟨reason, h⟩) := by
+  simp [dropUncertainty, h]
+
+/-- Madaros E353 refuses an unresolved method irrespective of source sets. -/
+theorem unknown_method_refused (t : ScalarTy) (name : String) :
+    checkTruncation t (.unknown name) = .error .unknownMethod := rfl
+
+/-- D25 elaboration of a declared measurement. Literal standard uncertainty
+    zero is refused before emitting the core constructor `Expr.gauss`
+    (Madaros code TBD).
+    The integer 0 represents the literal 0.0 in this integer fragment. -/
+def measure (center : Int) (name : Nat) (sd : Int) : Except EpistemicDiagnostic Expr :=
+  if sd = 0 then .error .declaredZero else .ok (.add (.lit center) (.gauss name sd))
+
+/-- D25 an exact literal has empty source sets (Madaros D25 diagnostic TBD). -/
+theorem exact_empty_sources (center : Int) :
+    ((typeOf [] 1 [] [] (.lit center)).bind ScalarTy.ofCore).map ScalarTy.sourceSets =
+      some (.known [], .known []) := rfl
+
+/-- D25 a successfully elaborated measurement has a nonempty static source set
+    (Madaros declared-zero diagnostic TBD). -/
+theorem measure_nonempty_sources (center : Int) (name : Nat) (sd : Int) (e : Expr)
+    (h : measure center name sd = .ok e) :
+    ((typeOf [] 2 [] [] e).bind ScalarTy.ofCore).map ScalarTy.sourceSets =
+      some (.known [.quantity name], .known []) ∧
+    eval oracle [] 2 [] [] e =
+      .ok (.kn center [{ src := .quantity name, lo := -sd, hi := sd, c := 1, kn := false }]) := by
+  by_cases hz : sd = 0
+  · simp [measure, hz] at h
+  · simp [measure, hz] at h
+    subst e
+    exact ⟨rfl, by simp [eval, addV]⟩
+
+/-- D25 a literal zero declared uncertainty is refused (Madaros code TBD). -/
+theorem declared_zero_uncertainty_refused (center : Int) (name : Nat) :
+    measure center name 0 = .error .declaredZero := rfl
+
 end SCCore

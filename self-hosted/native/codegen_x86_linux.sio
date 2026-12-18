@@ -8,7 +8,7 @@ module native::codegen_x86_linux
 
 use parser::ast::{Name}
 use lexer::span::{srcmap_line, srcmap_col, srcmap_embed_len, srcmap_embed_byte}
-use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_FLOAT_REG_MARKER_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
+use ir::ir::{IrModule, IrFunction, IrInstr, IrOpcode, IR_A_SRC_SITE, IR_MAX_FUNCS, IR_MAX_STRINGS, IR_MAX_VREGS, IR_FLOAT_REG_MARKER_FLAG, IR_GLOBAL_NONREF_STORE_FLAG, IR_BOX_ALLOC_FLAG, IR_ALLOC_SLICE_VIEW, IR_SLICE_VIEW_LENGTH, IR_SLICE_BACKING_BASE, IR_ALLOC_PACKED_I8, IR_ALLOC_PACKED_U8, IR_ALLOC_LIKE_SOURCE, IR_XOR_TWIST_CAYLEY_DICKSON_SIGN, IR_XOR_CANDIDATE_AUTO, ir_reg_count_is_valid, ir_function_regs_are_valid, ir_xor_convolution_s, ir_name_eq, BSS_BASE_LINUX, IR_STRATEGY_BSS_GLOBAL, BSS_INIT_STRING_MAGIC, ir_bss_packed_header_needed, IR_VALIDATE_FAIL_DST, IR_VALIDATE_FAIL_INSTR, IR_VALIDATE_FAIL_OP, IR_VALIDATE_FAIL_SRC1, IR_VALIDATE_FAIL_SRC2}
 use native::encode::*
 use native::elf::*
 use native::aarch64::*
@@ -14755,10 +14755,17 @@ pub fn compile_ir_function_v2_core_ir_into(nc: &! NativeCompiler, func: &IrFunct
             nc_core_store_rax_to_temp(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
             nc_core_mark_int_reg(nc, IR_A_DST[(ir_region_slot_r((*func).region, (i))) as usize])
         } else if instr_op == IrOpcode::IrStoreGlobal {
-            if NC_RGN_SABOTAGE != 4 { nc_rgn_emit_store_barrier(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize], 0 - 1) }
-            let bss_off = IR_A_IMM_I64[(ir_region_slot_r((*func).region, (i))) as usize]
+            // The lowerer marks a declared non-reference scalar global in
+            // imm_flags. The decision is compile-time, so scalar stores pay
+            // no generated compare; reference/unknown globals retain the
+            // existing value barrier and its handle tracking.
+            let store_slot = ir_region_slot_r((*func).region, (i))
+            if NC_RGN_SABOTAGE != 4 && IR_A_IMM_FLAGS[store_slot as usize] != IR_GLOBAL_NONREF_STORE_FLAG {
+                nc_rgn_emit_store_barrier(nc, IR_A_SRC1[store_slot as usize], 0 - 1)
+            }
+            let bss_off = IR_A_IMM_I64[store_slot as usize]
             let abs_addr = BSS_BASE_LINUX + bss_off
-            nc_core_load_temp_to_rax(nc, IR_A_SRC1[(ir_region_slot_r((*func).region, (i))) as usize])
+            nc_core_load_temp_to_rax(nc, IR_A_SRC1[store_slot as usize])
             nc_emit_mov_reg_imm(nc, 3, abs_addr)
             nc_emit_store_rax_mem_rbx_disp32(nc, 0)
         } else {

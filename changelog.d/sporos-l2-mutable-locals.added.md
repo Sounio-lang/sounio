@@ -1,0 +1,1 @@
+Bootstrap contributors can now declare mutable i64 locals with var and update them in L2 function bodies. Local declarations accept an optional i64 annotation, and assigning to an immutable local, a parameter, or a missing name is refused before any ELF bytes are written.

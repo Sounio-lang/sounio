@@ -1,25 +1,59 @@
 ---
-title: "Effect System"
-description: "How the Sounio compiler checks effects: source map of self-hosted/check/effects.sio and the effects subsystem, and what handlers do today."
+title: "效果检查器内部实现"
+description: "效果系统（effect system）：把副作用写进类型。Sounio 在编译期检查已声明的 with 子句（E035）。附检查器源码地图；入门请先读效果系统指南。"
 weight: 63
 category: "compiler"
 topic_id: "website.docs.compiler.effect-system"
 authority: "dual"
 audience: "contributors"
-last_validated: "unvalidated"
-validated_by: "none"
+last_validated: "2026-12-15"
+validated_by: "compiler-sources"
 source_of_truth: "docs/governance/topic-registry.v1.json#website.docs.compiler.effect-system"
 ---
 
-# Effect System
+import EffectCheckerAlgebraicAnswer from '../../../../components/docs/EffectCheckerAlgebraicAnswer.astro';
 
-effect system 仍然是设计核心，但公开文档现在把已强制执行的签名合同与仍在积极演进的更完整 handler 模型区分开来。[effect system overview](/zh/learn/effects/)
+[效果系统概览](/zh/learn/effects/)是面向使用者的约定：具名函数用 `with` 声明效果，调用方如果漏掉被调用函数的效果，就会被拒绝。本页是执行这一约定的检查器的贡献者地图，同时说明 handler 目前做什么。
 
-## 今日已验证
-- 显式 `with ...` effect 仍然是语言真实合同的一部分。
-- 把 `with IO` 放在外层边界，其余流水线尽量保持纯净。
-- 自定义 effect 属于语言设计的一部分，但更深层的 handler 体验仍在演进。
+## Sounio 有代数效果吗？
 
-## 当前限制
-- 更完整的 handler 模型已经存在于设计中，但执行支持仍然不均衡。
-- LLVM、GPU 和 LSP 等后端能力必须按构件确认，不能只看源码目录。
+<EffectCheckerAlgebraicAnswer />
+
+已声明的效果是受检查的部分：签名里的 `with`，以及调用方漏掉被调用函数的效果时的 E035。handler 部分是下面这些研究语言所提供能力中、有意收小的一个子集。表中列出每个项目自己的文档怎么说；Sounio 这一行引用仓库里的文件。
+
+| 语言 | 类型中的效果 | Handler | 恢复 | 来源 |
+| --- | --- | --- | --- | --- |
+| Koka | 是。"Koka infers and tracks the effect of every function in its type"，带有 row-polymorphic 的效果类型。 | 是："effect types and handlers"。 | handler 可以恢复不止一次（书中有一节 "Resuming more than once"）。 | [readme](https://github.com/koka-lang/koka/blob/master/readme.md), [book](https://koka-lang.github.io/koka/doc/book.html) |
+| OCaml 5 | 没有静态跟踪。手册说 "effect handlers in OCaml do not provide effect safety"：编译器不检查已执行的效果是否被处理。 | 是，深层 handler。 | One-shot：延续 "must be resumed ... exactly once"。"OCaml does not support multi-shot continuations." | [manual, effects chapter](https://ocaml.org/manual/5.3/effects.html) |
+| Effekt | 是。被处理的函数体类型为 `Unit / {}`，意思是没有剩余效果。 | 是，`try { ... } with ...` handler。 | `resume` 可以被调用不止一次；穷举搜索的例子调用 `resume(true)` 和 `resume(false)`。 | [effect handlers](https://effekt-lang.org/docs/concepts/effect-handlers) |
+| Unison | 是。ability 出现在函数类型里，例如 `{Store a}`。 | 是，ability handler 按 ability 构造器匹配。 | "A handler can choose to call the continuation or not, or to call it multiple times." | [abilities and ability handlers](https://www.unison-lang.org/docs/language-reference/abilities-and-ability-handlers/) |
+| Eff | 所引页面没有陈述。 | 是："a functional programming language based on algebraic effect handlers"。 | 所引页面没有陈述。 | [eff-lang.org](https://www.eff-lang.org/) |
+| Sounio | 是，两个引擎都是：`with` 写出效果的名字，缺一个就是 E035。Madaros 上一个签名至多保存 8 个不同的效果；第 9 个是 E246。用户效果用 `effect` 声明。 | 是，在 Madaros 上：`handle<E> { body } with { on op() -> ... return(x) -> x }`，深层 handler，`perform E.op(args)` 位于被处理的函数体之内。回退引擎 lean_single 对 `handle` 报告 E200。 | Linear one-shot：`resume` 在穿过一条子句的每条路径上至多一次。零次使用是允许的，并会拆掉函数体。第二次使用是 E294；`on` 子句之外的 `resume` 是 E293。没有 multi-shot。 | [S07 effect handlers](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md), [S06 effect rows](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S06_EFFECTS_ROWS.md), tests below |
+
+Sounio 没有的：multi-shot 延续、shallow handler，以及 row-polymorphic 效果（`TyEffectVar` 和 `TyEffectRow` 存在，但没有代码调用它们的构造器，见下文）。handler 子集在编译期失败关闭。被处理的值和操作结果是标量整数；`f64` 和 `string` 函数体是 E299。`perform` 必须位于同一函数被处理的函数体之内，被调用函数内部的 `perform` 会在编译器做 lowering 时被拒绝。子句不捕获局部变量。一个 handle 至多接受 5 个 perform 参数和 12 条子句，嵌套至多 8 层（E299）。已执行操作缺少子句是 E295，未知的效果名是 E290。[S07](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md) 里的状态说明列出了同样的限制。
+
+Sounio 这一行背后的编译器测试，都在仓库的 `tests/` 下：
+
+- Run-pass：[fx1_install](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx1_install.sio)、[fx4_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx4_resume.sio)（resume 一次；打印 11）、[fx5_zero_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx5_zero_resume.sio)、[fx9_nesting](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx9_nesting.sio)、[handler_discharge](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/handler_discharge.sio)。
+- 编译期拒绝：[fx7_double_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx7_double_resume.sio)（E294）、[fx8_missing_clause](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_missing_clause.sio)（E295）、[fx8_unknown_effect](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_unknown_effect.sio)（E290）、[fx14_float_body](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx14_float_body.sio) 和 [fx17_depth9](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx17_depth9.sio)（E299）。
+- 已声明效果：[io_effect_not_declared](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/io_effect_not_declared.sio) 和 [user_effect_missing_in_caller_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/user_effect_missing_in_caller_madaros.sio)（E035）、[user_effect_declared_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/user_effect_declared_madaros.sio)（能运行）。
+
+## 检查器运行的内容
+
+`self-hosted/check/effects.sio` 是效果集合。它命名了 30 个内置效果，编号 0 到 29（`effect_named_id_max` 返回 29）；`effects_subset` 是调用检查：每个所需的 id 都必须出现在声明的数组中。`self-hosted/check/check.sio` 调用这一检查。同一文件用八个槽位保存 `current_effects`。第九个不同的效果是 E246（`checker_emit_e246`），不会被静默丢弃。不在保留名单里的未知名称同样是 E246。保留的名称列在 `effect_name_is_held` 中，仍然会被丢弃。
+
+具名函数默认不做推断。缺少 `with` 即为 E035。闭包体的效果会在 `checker_check_closure_expr_inplace` 中推断到闭包签名上，之后恢复外层函数的效果集合。具名函数的跨函数推断是 `SOUNIO_EFFECT_INFER=1`，默认关闭（`checker_effect_inference_enabled`）。
+
+lean_single 是另一个引擎。它把位掩码存放在 `FN_EFFECTS`（`self-hosted/compiler/lean_single.sio`）中，并用 `bitset_is_subset` 检查调用。八个槽位的上限属于 Madaros。lean_single 接受九个。当被调用函数的效果不在调用方中时，两个引擎都会发出 E035。
+
+## 检查器里的已声明效果和 handler
+
+`effect` 项在 `self-hosted/parser/items.sio` 中解析。操作之后的分号是可选的：项解析器会在下一个操作之前跳过分号或换行。Madaros 运行的收集器 `checker_collect_item_inplace` 有处理 effect 项的分支，它调用 `checker_collect_effect_def_inplace`，因此已声明的效果会被登记。成对的 `tests/run-pass/user_effect_declared_madaros.sio` 和 `tests/compile-fail/user_effect_missing_in_caller_madaros.sio` 是见证。`docs/spec/2026-10/03-evidence.tsv` 中的 EFF-021 记录的是该分支出现之前的状态。
+
+`handle`、`perform` 和 `resume` 在 `self-hosted/parser/exprs.sio` 中解析（`parse_handle_expr`、`parse_perform_expr`、`parse_resume_expr`）。Madaros 在 `self-hosted/check/check.sio` 的 `check_handle_expr` 中检查它们，并报告穷尽性和 one-shot 线性（E290 到 E299）。`self-hosted/ir/lower.sio` 中的 `lower_handle_expr_ref` 把 handler 降低为 `__sounio_fx_*` 内建函数的调用，由 `self-hosted/native/codegen_x86_linux.sio` 实现。裁定在 `docs/spec/S07_EFFECT_HANDLERS.md` 第 7.4 节：深层 handler，线性 one-shot 延续。该文件第 7.1 到 7.3 节早于这一实现。lean_single 不实现 `handle`；它报告 E200。
+
+`TyEffectVar` 和 `TyEffectRow` 存在于 `self-hosted/check/types.sio`。没有任何代码调用 `ty_effect_var` 或 `ty_effect_row`。正在运行的检查器不导入 `self-hosted/check/effects_row.sio`。在 `self-hosted/` 之下，没有文件通过 `use effects::` 导入 `self-hosted/effects/`，因此它不是正在运行的编译器的一部分。
+
+## 接下来读什么
+
+如果你想了解程序必须遵守的规则，请从[效果系统概览](/zh/learn/effects/)开始。如果你要把某条诊断追溯到某个函数，请留在本页。纯函数调用 IO 函数的 compile-fail 见证是 `tests/compile-fail/effect_io_in_pure.sio`。

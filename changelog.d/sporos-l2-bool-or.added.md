@@ -1,0 +1,1 @@
+Bootstrap contributors can now use short-circuit || and bool-returning helpers in L2. Conditions accept comparisons, true and false, and boolean helper calls. Boolean results are normalized to zero or one.

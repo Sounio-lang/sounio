@@ -1,0 +1,1 @@
+Bootstrap contributors can now declare zero-initialized global i8 and i64 arrays and read their elements in L2. The ELF maps their storage without adding zero bytes to the file. Out-of-bounds reads exit with status 1.
