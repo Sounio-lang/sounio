@@ -49,7 +49,7 @@ constexpr int kRepPeriod = 150;
 constexpr int kUsablePhases = 135;
 constexpr int kClipLen = 15;
 constexpr int kClipsPerRunUsed = 9;
-constexpr int kTotalClipsUsed = 54;
+constexpr int kTotalClipsUsed = kNRuns * kClipsPerRunUsed;
 constexpr int kConcatLen = 810;
 
 constexpr double kTR = 1.5;
