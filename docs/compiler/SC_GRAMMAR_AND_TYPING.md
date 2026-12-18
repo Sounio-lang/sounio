@@ -227,3 +227,43 @@ Only item binders introduce type variables. A bare variable admits Var, Let, for
 The conditional is evaluated during template checking and its branch is frozen. A rigid input gives no empty-K evidence. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
 
 **Obligation (e).** Never export a more precise instance than the substituted template. In particular the cancellation witness would pass if specialized by inlining its identity implementation. Its template refusal survives. Type substitution can reveal the type of a forwarded parameter, exactly as specified by the template. It cannot recover information hidden by a hole.
+
+### Wire grammar for the witness corpus
+
+UTF-8 restricted to ASCII, LF line endings. Skip space, tab, CR and LF between tokens. No comments except the mandatory first line, exactly `# G0` or `# G1`. G0 tests type abstraction/application/evidence, G1 method summaries. Maximal tokens: identifiers match `[A-Za-z_][A-Za-z_0-9]*`, naturals N match `0|[1-9][0-9]*`, I is an optional minus then N. Strings Q are double-quoted printable ASCII excluding quote and backslash, without escapes. Lowercase and uppercase word terminals in quotes are reserved wherever the grammar expects an identifier, except declared in a truncation method slot. The contextual source prefixes q,i,a,r are ordinary names outside source syntax. A name cannot be a whole reserved word. Punctuation is literal, including the two-character arrow. In this EBNF quotes denote tokens, braces repetition, brackets optionality, slash alternatives. Lists separated by commas are nonempty unless explicitly optional.
+
+```
+file = {item} "run" e EOF
+item = "fn" name "<" param {"," param} ">" "(" name ":" t ")" "=" e
+     / "bound" name "{" method {";" method} "}"
+     / "impl" name "for" t "{" name "=" e {";" name "=" e} "}"
+param = name [":" name {"+" name}]
+method = name ":" t "->" (t / "tracked") [";" "contract" C]
+C = "NoK" / "Exact" / "PreservesNoK"
+t = "num" / name / "Self" / "(" t "," t ")" / "D" "(" Q ")"
+  / "K" "[" set ";" set ";" form "]"
+set = "?" / "{" [src {"," src}] "}"
+form = "?" / "[" [src ":" I {"," src ":" I}] "]"
+src = "q" N / "i" N "." N "." N / "a" N "." N / "r" N "[" [N {"," N}] "]"
+e = I / name / "knight" "(" N "," I "," I "," id ")" / "gauss" "(" N "," I ")"
+  / "let" name "=" e "in" e / "(" e ("+" / "-" / ",") e ")"
+  / "scale" "(" I "," e ")" / "mul" "(" N "," e "," e ")"
+  / ("fst" / "snd" / "require" / "requireExact" / "opaque") "(" e ")"
+  / name "@" N "[" t {"," t} "]" "(" e ")"
+  / name "." name "[" t "]" "(" e ")"
+  / "drop" "(" e ["," Q] ")" / "trunc" "(" e ["," name] ")"
+  / "independentAdd" "(" e "," e ")" / "runtimeMix" "(" e "," e ")"
+id = "quantity" / "io" "(" N "," N ")" / "author" "(" N ")"
+```
+
+In src position the tag and first number are one compact token (q2, i3, a0, r7); subsequent fields denote digest and row, author label, or path respectively. Names are case-sensitive. Self is local to method signatures. Bodies see earlier items only. One namespace per kind of item, no duplicates. Sites and product nodes are explicit, unique per syntactic occurrence within their respective namespaces. Impl method x is implicit. For multiple methods the semicolon followed by contract belongs to the preceding signature. Use one dictionary key per structurally equal closed type, with extensional set equality but ordered raw form equality. Use no implicit coercions.
+
+Drop returns D(reason). Precise admission of D yields num at the core requirement boundary; the original operand retains D. Trunc denotes the #3944 **check** and returns its operand type on static admission (including a residual runtime check). Only method name declared resolves (the name slot here admits that spelling). Opaque denotes the anonymous unknown oracle. Two explicit surface-boundary checks exercise diagnostic provenance without changing core Add: independentAdd requires tracked operands with known disjoint A sets, otherwise E230; on success apply Add. runtimeMix marks a runtime num operand mixed with tracked data, refused E313 (tracked first, num second). Ordinary Add remains the Lean operation.
+
+Check global Knight consistency first, then items in file order, then run under the empty path. Within each rule check children left to right; at Apply check evidence before the value operand. If an obligation has no evidence, including for an open composite dispatch type, it fails. Check impl methods and bounds in written order. The same x may shadow an outer value binding; bound names, functions and type parameters are resolved lexically in their respective namespaces. RequireExact on a rigid input fails E230. Failed Require on tracked yields E314; failed RequireExact on tracked yields E230 (source erasure). Use E314 for a precision requirement on a rigid type lacking a guarantee, E315 for other type, signature, arity, declaration or scope failures. A malformed token stream, duplicate site/node, or ill-formed type annotation is outside the conformance corpus. Annotation sources in a known raw form must belong to K. D reasons must be nonempty. All tests are static.
+
+The sibling .expect contains exactly one ASCII LF-terminated line, either `refused CODE` or `typed TYPE`. Print types with the grammar tokens above, no whitespace, minimal decimal integers (zero prints 0). Sort sets by constructor q,i,a,r then by numeric fields left to right, paths lexicographically with shorter prefixes first. Deduplicate sets. Preserve raw form order, multiplicity, signs and zeros; never print the normalized release test. The reason string is printed verbatim.
+
+For opaque rigid seal results, equality is syntactic after applying the stated seal equations. No subtyping or implicit widening is available. Fresh path tails scope over results constructed by the body, never over types imported with its argument.
+
+The arithmetic rows operate on num and Knowledge only. D may be passed, paired, projected, checked or discarded again. No arithmetic coercion from D exists. Check each function body once under a fresh symbolic path tail. An impl ordinary result comparison or contract check must hold for every path (a symbolic fresh(n,π) cannot equal a closed path constant). Shape errors in Require/RequireExact on pairs are E315. Parentheses in expression syntax delimit a binary operation or pair only. A file has no imports or implicit final expression.
