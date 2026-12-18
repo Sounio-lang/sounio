@@ -49,7 +49,7 @@ def main():
     with open('paired.csv','w',newline='') as file:
         out = csv.writer(file,lineterminator='\n')
         out.writerow('arm reference metric delta lo95 hi95'.split())
-        for i,j in [(i,j) for i in range(2,len(ARMS)) for j in [0,1]]:
+        for i,j in [(i,j) for i in range(2,len(ARMS)) for j in [0,1]]+[(7,10)]:
             for k,name in enumerate(['mean_regret','ES99_regret','ES99_harm']):
                 delta = draws[:,k,i]-draws[:,k,j]
                 out.writerow([ARMS[i],ARMS[j],name,base[k,i]-base[k,j],
