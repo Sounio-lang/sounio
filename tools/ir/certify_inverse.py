@@ -19,36 +19,82 @@ def term(tokens, depth=0):
         return f"(.{OPS[token]} {term(tokens, depth+1)} {term(tokens, depth+1)})"
     if token in ("s", "x"):
         return ".state" if token == "s" else ".side"
+    return f"(.lit {word(token)})"
+
+
+def affine_term(tokens, depth=0):
+    """Return a Lean term and its literal value, if syntactically a literal."""
+    if not tokens or depth > 32:
+        raise ValueError("incomplete or too deep affine expression")
+    token = tokens.pop()
+    if token in ("+", "-", "*"):
+        l, a = affine_term(tokens, depth + 1)
+        r, b = affine_term(tokens, depth + 1)
+        if token == "*":
+            if a is not None:
+                return f"(.left {a} {r})", None
+            if b is not None:
+                return f"(.right {l} {b})", None
+            raise ValueError("nonliteral affine factor")
+        op = "add" if token == "+" else "sub"
+        return f"(.{op} {l} {r})", None
+    if token in ("s", "x"):
+        return (".state" if token == "s" else ".side"), None
+    value = word(token)
+    return f"(.lit {value})", value
+
+
+def word(token):
     if re.fullmatch(r"-?[0-9]{1,19}", token) and -(1 << 63) <= int(token) < 1 << 63:
-        return f"(.lit {int(token) % (1 << 64)})"
-    raise ValueError(f"invalid tree token {token!r}")
+        return int(token) % (1 << 64)
+    raise ValueError(f"invalid word {token!r}")
 
 
 def render(log, digest):
-    lines = ["import SCInformationInverse", "open Sounio.SCInformationContract",
-             f"-- root source SHA-256 {digest}"]
-    records = [line for line in log.splitlines() if line.startswith("SIO_INFO_V1 ")]
+    records = [line for line in log.splitlines() if line.startswith(("SIO_INFO_V1 ", "SIO_AFFINE_V1 "))]
     if not records:
         raise ValueError("no inverse certificates in successful check")
+    has_affine = any(r.startswith("SIO_AFFINE_V1 ") for r in records)
+    lines = ["import SCInformationInverse"]
+    if has_affine:
+        lines.append("import SCInformationAffine")
+    else:
+        lines.append("open Sounio.SCInformationContract")
+    lines.append(f"-- root source SHA-256 {digest}")
     for i, record in enumerate(records):
-        _, source, target, mode, *tokens = record.split()
+        kind, source, target, mode, *tokens = record.split()
         if not all(name.isidentifier() for name in (source, target)) or mode not in ("1", "2"):
             raise ValueError("invalid certificate header")
         tokens.reverse()
-        forward = term(tokens)
+        affine = kind == "SIO_AFFINE_V1"
+        if has_affine:
+            ns = "SCInformationAffine" if affine else "SCInformationContract"
+            lines.extend(["", "section", f"open Sounio.{ns}"])
+        forward = affine_term(tokens)[0] if affine else term(tokens)
         if not tokens or tokens.pop() != "=":
             raise ValueError("missing inverse")
-        backward = term(tokens)
+        if affine:
+            if len(tokens) < 2 or tokens[-1] != "*":
+                raise ValueError("expected inverse multiplier")
+            multiplier = word(tokens[-2])
+            backward = affine_term(tokens)[0]
+        else:
+            backward = term(tokens)
         if tokens:
             raise ValueError("trailing tokens")
         flag, proof = ("true", "certified_given") if mode == "2" else ("false", "certified_alone")
         args = "rfl rfl rfl" if mode == "2" else "rfl rfl rfl rfl"
+        if affine:
+            side = "Or.inl rfl" if mode == "2" else "Or.inr rfl"
+            proof, args = "certified", f"{flag} {multiplier} rfl ({side}) rfl"
         lines.extend(["", f"-- {source} -> {target}",
                       f"def input{i} : Term := {forward}",
                       f"def output{i} : Term := {backward}",
                       f"theorem roundtrip{i} : Inverse input{i} output{i} {flag} :=",
                       f"  {proof} input{i} output{i} {args}",
                       f"#print axioms roundtrip{i}"])
+        if has_affine:
+            lines.append("end")
     return "\n".join(lines) + "\n", len(records)
 
 
@@ -64,7 +110,10 @@ def certify(compiler, source, output):
     proof, n = render(run.stdout, digest)
     with TemporaryDirectory() as tmp:
         env = dict(os.environ, LEAN_PATH=tmp)
-        for module in ("SCInformationContract", "SCInformationInverse"):
+        modules = ["SCInformationContract", "SCInformationInverse"]
+        if "import SCInformationAffine" in proof:
+            modules.append("SCInformationAffine")
+        for module in modules:
             subprocess.run(["lean", "-o", f"{tmp}/{module}.olean", f"{module}.lean"],
                            cwd=ROOT / "formal", env=env, check=True)
         candidate = Path(tmp, "Certificate.lean")
@@ -77,7 +126,8 @@ def certify(compiler, source, output):
             raise ValueError("untrusted proof dependency")
     with output.open("x") as f:
         f.write(proof)
-    print(f"HR113_CERTIFIED inverses={n} source_sha256={digest}")
+    station = "HR114" if "import SCInformationAffine" in proof else "HR113"
+    print(f"{station}_CERTIFIED inverses={n} source_sha256={digest}")
 
 
 if __name__ == "__main__":

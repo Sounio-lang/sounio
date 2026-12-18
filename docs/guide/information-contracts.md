@@ -49,7 +49,7 @@ For example, removing `(given = pad)` from `mask` yields E433. The compiler
 prints `collision (state,side)=(0,0) and (-1,-1) -> 0`. For unary functions
 the displayed side is a dummy zero. Diagnostics use signed decimal words.
 
-## Why four evaluations suffice
+## Why four evaluations suffice for the bitwise fragment
 
 Each output bit depends only on the corresponding input bits and the bit
 of each literal at that position. The checker applies the expression at
@@ -67,7 +67,7 @@ binding and machine-code generation remain outside that proof. The
 Its modular arithmetic assumption does not justify accepting checked
 signed arithmetic in a declaration.
 
-## Reproduce
+## Reproduce the bitwise checks
 
 Use a rebuilt Madaros ELF and the repository Lean toolchain.
 
@@ -108,7 +108,7 @@ and conflicts with another local declaration or generated inverse.
 Ordinary import and shadowing rules apply. Erasing contracts cannot
 request inverses.
 
-Let a = f(0, 0) and b = f(0, −1). With a side word the generated body is
+For bitwise expressions let a = f(0, 0) and b = f(0, −1). With a side word the generated body is
 `y ^ (a ^ (x & (a ^ b)))`. Without one it is `y ^ a`. The two masks
 are constants computed by the parser. Synthesis needs neither a runtime
 history nor an external prover. It leaves the separate ADR-037 reversible
@@ -145,3 +145,77 @@ serialized expression pair. It assumes faithful parsing, serialization
 and binding. It does not verify imported file hashes, the generated
 machine code or physical reversibility. The [native tests](../../scripts/ci/hr113_inverse.py)
 exercise code generation and imports separately.
+
+## HR11.4 · Explicit wrapping affine functions
+
+```sio
+@information_preserving(given = x, inverse = decode)
+pub fn encode(s: i64, x: i64) -> i64 {
+    wrapping_add(wrapping_mul(3, s), wrapping_add(wrapping_mul(x, 5), 7))
+}
+
+fn main() -> i32 {
+    if encode(11, 13) != 105 { return 1 }
+    if decode(105, 13) != 11 { return 2 }
+    0
+}
+```
+
+The wrapping builtins operate on 64-bit words modulo 2⁶⁴. For example,
+`wrapping_add(9223372036854775807, 1)` returns the bit pattern for the
+minimum signed integer. The same annotations work with one state, an
+optional side word and an optional inverse name. Without `given`, the
+generated inverse takes one parameter even when the source has two.
+
+Use a tree of two-argument `wrapping_add`, `wrapping_sub` and
+`wrapping_mul` calls with positional arguments. At least one operand of
+each multiplication must be an integer literal. The other leaves are
+integer literals and parameters. Ordinary arithmetic, shifts, other calls,
+products of variables, and mixing bitwise and affine operators in a single
+tree give E430. Separate functions in one program may use either fragment.
+The depth limit remains 32. E435 guards against shadowing. The compiler
+conservatively rejects a top-level declaration named after any of the
+three wrapping builtins in the parsed module closure when an affine
+contract is present. It also rejects those names as parameters of that
+contract. This matters because a user function can override a builtin.
+
+### Decision and reconstruction
+
+The compiler reduces the tree to `a*s + b*x + c` using wrapping arithmetic.
+
+| Condition | Outcome |
+| --- | --- |
+| a is even | States 0 and 2⁶³ collide at x = 0. Erasure holds. Preservation gives E431. |
+| a is odd | Every fixed-side function is bijective. Erasure gives E432. |
+| a is odd and b is nonzero | Without the side word, (0, 0) and (b, −a) collide at c. Unconditional preservation gives E433. |
+| a is odd and b is zero | The output alone determines the state. |
+
+The inverse coefficient starts at k = 1. Six iterations of
+`k ← k * (2 − a*k)` square the residual `1 − k*a` six times. For odd a,
+it starts divisible by two and ends divisible by 2⁶⁴. The generated
+function computes `k * (y − (b*x + c))` or `k * (y − c)` using wrapping
+calls. Only the compiler performs the iterations.
+
+### Check the certificate
+
+With the environment from HR11.3, run the following from the repository root.
+
+```bash
+python3 -B tools/ir/certify_inverse.py tests/fixtures/hr114/affine.sio /tmp/Affine.lean
+bash scripts/ci/hr114_affine_gate.sh
+```
+
+The [Lean development](../../formal/SCInformationAffine.lean) proves
+normalization, the six-step identity for odd multipliers, collision laws
+and both round trips. For each `SIO_AFFINE_V1` record, Lean computes the
+coefficients from the forward tree, checks the generated multiplier
+directly against a, checks side independence for unary recovery and
+compares the generated tree with the canonical formula. Prefix tokens
+`+`, `-` and `*` in this record stand for the three wrapping builtins.
+Negative decimal words are encoded by their unsigned residues.
+
+The [example certificate](../../tests/fixtures/hr114/Certificate.lean)
+contains three inverse pairs. The native gate compares machine results
+with independent integer arithmetic on x86-64 Linux. The HR11.3 trust
+boundary still applies. The proof assumes the serialized calls denote
+the wrapping builtins. No hardware or floating-point claim follows.
