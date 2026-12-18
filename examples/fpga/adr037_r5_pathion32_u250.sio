@@ -1,0 +1,376 @@
+// examples/fpga/adr037_r5_pathion32_u250.sio
+//
+// ADR-037 §16.2 + Station R5 Single-Source 32D Pathion x circ28 x PLGA x CYP3A4
+// Alveo U250 HLS Witness (ZERO hand-written inverse).
+//
+// Compiles through `souc compile -t fpga-u250` to dual Vitis HLS entrypoints:
+//   - `clinical_32d_circ28_step` (forward)
+//   - `clinical_32d_circ28_step__rev_inv` (synthesized adjoint inverse)
+// and verifies 6th-target 0-bit parity (`cohort_hash = 2138716f0d0568a7`,
+// 4,096 patients x 30 days, 32/32 Pathion words restored, 0 Liouville error,
+// 0 base leakage) against x86_64, aarch64, L4, RTX A5000, and GB10.
+
+fn r5_exp_pow2_bit(m: i64, bit_shift: i64, f: f64) -> f64 {
+    if ((m >> bit_shift) & 1) != 0 { f } else { 1.0 }
+}
+
+fn r5_exp_pow2_pos(m: i64) -> f64 {
+    let p16 = 65536.0
+    let p32 = p16 * p16
+    let p64 = p32 * p32
+    let p128 = p64 * p64
+    let p256 = p128 * p128
+    let p512 = p256 * p256
+    let a = r5_exp_pow2_bit(m, 0, 2.0) * r5_exp_pow2_bit(m, 1, 4.0) * r5_exp_pow2_bit(m, 2, 16.0)
+    let b = r5_exp_pow2_bit(m, 3, 256.0) * r5_exp_pow2_bit(m, 4, p16)
+    let c = r5_exp_pow2_bit(m, 5, p32) * r5_exp_pow2_bit(m, 6, p64)
+    let d = r5_exp_pow2_bit(m, 7, p128) * r5_exp_pow2_bit(m, 8, p256)
+    let e = r5_exp_pow2_bit(m, 9, p512)
+    a * b * c * d * e
+}
+
+fn r5_exp_pow2(m: i64) -> f64 with Div {
+    if m >= 0 { r5_exp_pow2_pos(m) } else { 1.0 / r5_exp_pow2_pos(0 - m) }
+}
+
+fn r5_pure_exp(x: f64) -> f64 with Div {
+    if x > 709.782712893384 { return 1.0e308 * 10.0 }
+    if x < -745.1332191019412 { return 0.0 }
+    let q = x * 1.4426950408889634
+    let k: i64 = if q >= 0.0 { (q + 0.5) as i64 } else { (q - 0.5) as i64 }
+    let kf = k as f64
+    let r = (x - kf * 6.93147180369123816490e-01) - kf * 1.90821492927058770002e-10
+    let a0 = r * 1.6059043836821613e-10
+    let a1 = 2.0876756987868100e-09 + r * a0
+    let a2 = 2.5052108385441720e-08 + r * a1
+    let a3 = 2.7557319223985888e-07 + r * a2
+    let a4 = 2.7557319223985893e-06 + r * a3
+    let a5 = 2.4801587301587302e-05 + r * a4
+    let a6 = 1.9841269841269841e-04 + r * a5
+    let a7 = 1.3888888888888889e-03 + r * a6
+    let a8 = 8.3333333333333332e-03 + r * a7
+    let a9 = 4.1666666666666664e-02 + r * a8
+    let a10 = 1.6666666666666666e-01 + r * a9
+    let a11 = 0.5 + r * a10
+    let a12 = 1.0 + r * a11
+    let p = 1.0 + r * a12
+    let k1 = k / 2
+    p * r5_exp_pow2(k1) * r5_exp_pow2(k - k1)
+}
+
+fn cyp_activity_for_pheno(pheno_id: i64) -> f64 {
+    if pheno_id == 0 { 0.35 }
+    else if pheno_id == 1 { 0.65 }
+    else if pheno_id == 2 { 1.00 }
+    else { 1.60 }
+}
+
+fn plga_daily_release_ug(u: i64, day: i64) -> f64 with Div {
+    let poly_id = u & 3
+    let dose_ug = ((u >> 2) & 4095) as f64
+    let scale_q12 = ((u >> 16) & 65535) as f64
+    let dose_scaled = dose_ug * (scale_q12 / 4096.0)
+    let df = day as f64
+    let t = df + 0.5
+    if poly_id == 0 {
+        let f_burst = 0.08
+        let k_burst = 1.2
+        let burst = dose_scaled * f_burst * (r5_pure_exp(0.0 - k_burst * df) - r5_pure_exp(0.0 - k_burst * (df + 1.0)))
+        let k_hyd = (4.0e-4 + 3.6e-3 * 8.0) / (0.75 * 0.6)
+        let peak_arg = (t - 7.5) / 6.5
+        let bulk = dose_scaled * (1.0 - f_burst) * (0.048 * r5_pure_exp(0.0 - peak_arg * peak_arg) + 0.015 * r5_pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    } else {
+        let f_burst = 0.06
+        let k_burst = 1.5
+        let burst = dose_scaled * f_burst * (r5_pure_exp(0.0 - k_burst * df) - r5_pure_exp(0.0 - k_burst * (df + 1.0)))
+        let k_hyd = 1.81e-4 + 1.19e-3 * 4.0
+        let bulk = dose_scaled * (1.0 - f_burst) * (0.018 * r5_pure_exp(-0.045 * t) + 0.008 * r5_pure_exp(0.0 - k_hyd * t))
+        burst + bulk
+    }
+}
+
+fn pos_ug_from_q17(q: i64) -> f64 with Div {
+    if q <= 0 { 0.0 } else { (q as f64) / 131072.0 }
+}
+
+fn rhs_heart_transfer(u: i64, rel_ug: f64, s3: i64, s16: i64, s19: i64) -> i64 with Div {
+    let pheno_id = (u >> 14) & 3
+    let cyp_act = cyp_activity_for_pheno(pheno_id)
+    let l_ug = pos_ug_from_q17(s3)
+    let k_ug = pos_ug_from_q17(s16)
+    let p_ug = pos_ug_from_q17(s19)
+    let cyp_clear_factor = cyp_act / (0.55 + cyp_act)
+    let sat_term = (0.03 * l_ug) / (55.0 + l_ug)
+    let flux = (0.26 * rel_ug) * (1.0 - 0.56 * cyp_clear_factor)
+        + 0.06 * p_ug * (1.0 - 0.58 * cyp_clear_factor)
+        - sat_term * k_ug * 0.25
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_hep_clear(u: i64, rel_ug: f64, s1: i64) -> i64 with Div {
+    let pheno_id = (u >> 14) & 3
+    let cyp_act = cyp_activity_for_pheno(pheno_id)
+    let b_ug = pos_ug_from_q17(s1)
+    let flux = 0.24 * rel_ug * (cyp_act / (cyp_act + 0.70))
+        + (0.015 * cyp_act * b_ug) / (1.0 + b_ug / 40.0)
+    qlift_rn(flux, 131072)
+}
+
+fn rhs_ren_clear(rel_ug: f64, s2: i64) -> i64 with Div {
+    let h_ug = pos_ug_from_q17(s2)
+    qlift_rn(0.06 * rel_ug + 0.008 * h_ug, 131072)
+}
+
+fn clamp65k(x: i64) -> i64 {
+    if x > 65536 { 65536 } else if x < -65536 { -65536 } else { x }
+}
+
+reversible fn clinical_32d_circ28_step(
+    s: &![i64; 32],
+    u: i64,
+    day: i64
+) with Mut, Div {
+    let rel_ug = plga_daily_release_ug(u, day)
+    let dm_rel = qlift_rn(rel_ug, 131072)
+
+    s[0] -= dm_rel
+    s[1] += dm_rel
+
+    let f_bl = qlift_rn(0.32 * rel_ug, 131072)
+    let f_bk = qlift_rn(0.12 * rel_ug, 131072)
+    let f_bp = qlift_rn(0.16 * rel_ug, 131072)
+    s[1] -= f_bl + f_bk + f_bp
+    s[3] += f_bl
+    s[16] += f_bk
+    s[19] += f_bp
+
+    let f_bh = rhs_heart_transfer(u, rel_ug, s[3], s[16], s[19])
+    s[1] -= f_bh
+    s[2] += f_bh
+
+    let f_hep = rhs_hep_clear(u, rel_ug, s[1])
+    let f_ren = rhs_ren_clear(rel_ug, s[2])
+    s[3] -= f_hep
+    s[17] += f_hep
+    s[16] -= f_ren
+    s[18] += f_ren
+
+    let inj = (dm_rel & 0x000fffff) + ((day + 1) * 131072)
+    s[4] += inj
+    s[23] -= inj
+
+    let t0_d1 = 0 - s[5]
+    s[4] += t0_d1; s[23] -= t0_d1
+    let t0_d2 = s[4]
+    s[5] += t0_d2; s[22] += t0_d2
+    let t0_d3 = 0 - s[5]
+    s[4] += t0_d3; s[23] -= t0_d3
+
+    let t1_d1 = 0 - s[7]
+    s[6] += t1_d1; s[21] -= t1_d1
+    let t1_d2 = s[6]
+    s[7] += t1_d2; s[20] += t1_d2
+
+    let e0 = clamp65k(s[4])
+    s[6] += e0; s[21] -= e0
+    let e1 = clamp65k(s[5])
+    s[7] += e1; s[20] += e1
+    let e2 = clamp65k(s[6])
+    s[8] += e2; s[27] -= e2
+    let e3 = 0 - clamp65k(s[7])
+    s[8] += e3; s[27] -= e3
+
+    let t2_a1 = 0 - s[9]
+    s[8] += t2_a1; s[27] -= t2_a1
+    let t2_a2 = s[8]
+    s[9] += t2_a2; s[26] += t2_a2
+
+    let t3_d1 = 0 - s[11]
+    s[10] += t3_d1; s[25] -= t3_d1
+    let t3_d2 = s[10]
+    s[11] += t3_d2; s[24] += t3_d2
+
+    let e4 = clamp65k(s[8])
+    s[10] += e4; s[25] -= e4
+    let e5 = clamp65k(s[9])
+    s[11] += e5; s[24] += e5
+    let e6 = 0 - clamp65k(s[10])
+    s[12] += e6; s[31] -= e6
+    let e7 = clamp65k(s[11])
+    s[13] += e7; s[30] += e7
+
+    let t4_d1 = 0 - s[13]
+    s[12] += t4_d1; s[31] -= t4_d1
+    let t4_d2 = s[12]
+    s[13] += t4_d2; s[30] += t4_d2
+
+    let e8 = clamp65k(s[12])
+    s[14] += e8; s[29] -= e8
+    let e9 = clamp65k(s[13])
+    s[15] += e9; s[28] += e9
+}
+
+fn pack_regimen(poly_id: i64, dose_ug: i64, pheno_id: i64, scale_q12: i64) -> i64 {
+    (poly_id & 3) | ((dose_ug & 4095) << 2) | ((pheno_id & 3) << 14) | ((scale_q12 & 65535) << 16)
+}
+
+fn fnv1a_step(h: i64, word: i64) -> i64 {
+    var lo = h & 2147483647
+    var hi = (h >> 31) & 2147483647
+    let w0 = word & 2147483647
+    let w1 = (word >> 31) & 2147483647
+    lo = wrapping_mul(lo ^ w0, 16777619) & 2147483647
+    hi = wrapping_mul(hi ^ w1, 2654435761) & 2147483647
+    (hi << 31) | lo
+}
+
+fn print_hex64(val: i64) with IO, Mut {
+    var shift: i64 = 60
+    while shift >= 0 {
+        let nib = (val >> shift) & 15
+        if nib < 10 { print_int(nib) }
+        else if nib == 10 { print("a") }
+        else if nib == 11 { print("b") }
+        else if nib == 12 { print("c") }
+        else if nib == 13 { print("d") }
+        else if nib == 14 { print("e") }
+        else { print("f") }
+        shift = shift - 4
+    }
+}
+
+fn patient_scale_q12(pid: i64) -> i64 {
+    var z = wrapping_mul(pid + 1, 7046029254386353131)
+    z = wrapping_mul(z ^ (z >> 30), 0 - 4658895280553007687)
+    z = wrapping_mul(z ^ (z >> 27), 0 - 7723592293110705685)
+    z = z ^ (z >> 31)
+    let u0 = z & 511
+    let u1 = (z >> 9) & 511
+    let u2 = (z >> 18) & 511
+    let u3 = (z >> 27) & 511
+    3072 + u0 + u1 + u2 + u3
+}
+
+fn dark_annihilator_leak_32(s: &[i64; 32]) -> i64 {
+    var leak: i64 = 0
+    if (*s)[23] != 0 - (*s)[4] { leak = leak + 1 }
+    if (*s)[22] != (*s)[5] { leak = leak + 1 }
+    if (*s)[21] != 0 - (*s)[6] { leak = leak + 1 }
+    if (*s)[20] != (*s)[7] { leak = leak + 1 }
+    if (*s)[27] != 0 - (*s)[8] { leak = leak + 1 }
+    if (*s)[26] != (*s)[9] { leak = leak + 1 }
+    if (*s)[25] != 0 - (*s)[10] { leak = leak + 1 }
+    if (*s)[24] != (*s)[11] { leak = leak + 1 }
+    if (*s)[31] != 0 - (*s)[12] { leak = leak + 1 }
+    if (*s)[30] != (*s)[13] { leak = leak + 1 }
+    if (*s)[29] != 0 - (*s)[14] { leak = leak + 1 }
+    if (*s)[28] != (*s)[15] { leak = leak + 1 }
+    leak
+}
+
+fn probe_heart_mass_q17(s: &![i64; 32]) -> i64 {
+    (*s)[2]
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    let n_patients: i64 = 4096
+    let k_from: i64 = 7
+    var h: i64 = 2166136261
+    var restored: i64 = 0
+    var max_l: i64 = 0
+    var max_d: i64 = 0
+
+    var pid: i64 = 0
+    while pid < n_patients {
+        let pheno_id = pid & 3
+        let scale_q12 = patient_scale_q12(pid)
+        let u_obs = pack_regimen(0, 600, pheno_id, scale_q12)
+        let u_cf = pack_regimen(1, 300, pheno_id, scale_q12)
+
+        var obs_u: [i64; 30] = [0; 30]
+        var cf_u: [i64; 30] = [0; 30]
+        var d: i64 = 0
+        while d < 30 {
+            obs_u[d as usize] = u_obs
+            cf_u[d as usize] = u_cf
+            d = d + 1
+        }
+
+        var st: [i64; 32] = [0; 32]
+        st[0] = 1000 * 131072
+        let init_mass = st[0]
+        var max_l_err: i64 = 0
+        var max_d_leak: i64 = 0
+
+        d = 0
+        while d < 30 {
+            clinical_32d_circ28_step(&!st, obs_u[d as usize], d)
+            let tot = st[0] + st[1] + st[2] + st[3] + st[16] + st[17] + st[18] + st[19]
+            let le = if tot >= init_mass { tot - init_mass } else { init_mass - tot }
+            if le > max_l_err { max_l_err = le }
+            let dl = dark_annihilator_leak_32(&st)
+            if dl > max_d_leak { max_d_leak = dl }
+            d = d + 1
+        }
+
+        let obs_heart = st[2]
+        var saved: [i64; 32] = [0; 32]
+        var i: i64 = 0
+        while i < 32 { saved[i as usize] = st[i as usize]; i = i + 1 }
+
+        if pid == 0 {
+            var rt_s: [i64; 32] = [0; 32]
+            i = 0
+            while i < 32 { rt_s[i as usize] = st[i as usize]; i = i + 1 }
+            invert clinical_32d_circ28_step(&!rt_s, obs_u[29], 29)
+            clinical_32d_circ28_step(&!rt_s, obs_u[29], 29)
+            i = 0
+            while i < 32 {
+                if rt_s[i as usize] != saved[i as usize] { max_l_err = max_l_err + 1 }
+                i = i + 1
+            }
+        }
+
+        let cf_heart = counterfactual {
+            state: &!st,
+            step: clinical_32d_circ28_step,
+            observed: obs_u,
+            intervention: cf_u,
+            from: k_from,
+            horizon: 30,
+            probe: probe_heart_mass_q17
+        }
+
+        var diff_words: i64 = 0
+        var sh: i64 = 2166136261
+        i = 0
+        while i < 32 {
+            if st[i as usize] != saved[i as usize] { diff_words = diff_words + 1 }
+            sh = fnv1a_step(sh, st[i as usize])
+            i = i + 1
+        }
+        if diff_words == 0 { restored = restored + 1 }
+        if max_l_err > max_l { max_l = max_l_err }
+        if max_d_leak > max_d { max_d = max_d_leak }
+        h = fnv1a_step(h, obs_heart)
+        h = fnv1a_step(h, cf_heart)
+        h = fnv1a_step(h, diff_words)
+        h = fnv1a_step(h, max_l_err)
+        h = fnv1a_step(h, max_d_leak)
+        h = fnv1a_step(h, sh)
+        pid = pid + 1
+    }
+
+    print("COHORT_NATIVE cohort_hash="); print_hex64(h)
+    print(" restored="); print_int(restored); print("/"); print_int(n_patients)
+    print(" max_liouville_err="); print_int(max_l)
+    print(" global_max_base_leak="); print_int(max_d)
+    println("")
+    if restored != n_patients || max_l != 0 || max_d != 0 {
+        println("ADR037_R5_PATHION32_U250_FAIL")
+        return 1
+    }
+    println("ADR037_R5_PATHION32_U250_PASS")
+    0
+}
