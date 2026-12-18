@@ -46,7 +46,7 @@ def kernel(name, speculative):
     mov.s64 %action,-1;
     mov.s64 %base,%slowBase; mov.s64 %fast,%slowFast; mov.s64 %vel,%slowVel;
 ''' if speculative else ''
-    s = edit(s, '    predict:', '''    predict:
+    s = edit(s, '    afterTrace:', '''    afterTrace:
     setp.ne.u32 %p,%t,15; @%p bra observe;
     mov.s64 %prefix,%sse;
     sub.s64 %r,%y,%base; sub.s64 %r,%r,%fast;
