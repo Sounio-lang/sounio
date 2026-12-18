@@ -27,7 +27,8 @@ def save(file, header, rows):
         writer.writerows(rows)
 
 
-def read(prefix):
+def read(prefix, manifest=manifest):
+    hashes = {k: h for h, k in map(str.split, manifest)}
     log = Path(prefix + '.log').read_text().splitlines()
     assert 'NVIDIA L4' in log[2]
     assert not any('DIFF' in line or 'FAIL' in line for line in log)
@@ -41,9 +42,9 @@ def seeds(panel, n, noise):
     return 7471104 + panel*1048576 + noise*512 + 256*(n == 250) + np.arange(256 if n == 250 else 250)
 
 
-def check_blocks():
+def check_blocks(stop=124):
     blocks = set()
-    for panel in range(124):
+    for panel in range(stop):
         for n in (250, 4000):
             for noise in range(2):
                 for seed in seeds(panel, n, noise):
@@ -51,14 +52,15 @@ def check_blocks():
                         block = seed % 32 + 320*(seed//32) + 32*j
                         assert block not in blocks
                         blocks.add(block)
-    assert len(blocks) == 124*1512
+    assert len(blocks) == stop*1512
 
 
-def held():
-    log, raw = read('held')
+def held(start=60, names=NAMES, manifest=manifest):
+    hashes = {k: h for h, k in map(str.split, manifest)}
+    log, raw = read('held', manifest)
     pos = 0
     records, events, panels = [], [], []
-    for first in range(60, 124, 8):
+    for first in range(start, start+64, 8):
         assert next(log) == f'BATCH {first}'
         assert next(log).endswith(f'  states{first}')
         event_hash = next(log).split()[0]
@@ -74,9 +76,9 @@ def held():
         assert len(expected) == 16192
         panels.extend(np.repeat(np.arange(first, first+8), 2024))
         batch = []
-        for name in NAMES + list(map(str, AGES)):
+        for name in names + list(map(str, AGES)):
             assert next(log) == 'CASE ' + name
-            kernel = name if name in NAMES else 'counterfactual'
+            kernel = name if name in names else 'counterfactual'
             assert next(log) == hashes[kernel + '.ptx'] + '  dyn.ptx'
             assert next(log) == 'MATCH_PASS'
             chunk = raw[pos:pos+len(expected)]
@@ -202,18 +204,19 @@ def estimate(data, x, panels):
     save('stops', 'event arm t10 t11 t12 t13 t14 t15 t16', ages)
 
 
-def speed():
-    log, raw = read('speed')
+def speed(panels=(60, 92, 123), names=NAMES, manifest=manifest):
+    hashes = {k: h for h, k in map(str.split, manifest)}
+    log, raw = read('speed', manifest)
     pos = 0
     rates = defaultdict(list)
     rows = []
-    for r, panel in enumerate([60, 92, 123]):
+    for r, panel in enumerate(panels):
         for n in [250, 4000]:
             for noise in (0, 1):
                 assert next(log) == f'TABLE {panel} {n} {noise}'
                 assert next(log).endswith('  table')
-                for j in range(3):
-                    name = NAMES[(r+j+noise) % 3]
+                for j in range(len(names)):
+                    name = names[(r+j+noise) % len(names)]
                     assert next(log) == 'CASE ' + name
                     assert next(log) == hashes[name + '.ptx'] + '  dyn.ptx'
                     launches, forks = set(), []
@@ -236,18 +239,18 @@ def speed():
                     pos += len(chunk)
                     assert next(log) == digest(b''.join(chunk)) + '  score'
                     for seed, row in zip(expected, csv.reader(b''.join(chunk).decode().splitlines())):
-                        cfg = {'fixed': 67, 'gram': 71, '8RB': 80}[name]*64+4
+                        cfg = {'fixed': 67, 'gram': 71}.get(name, 80)*64+4
                         assert list(map(int, row[:6])) == [panel, 0, cfg, seed, n, noise]
                         assert row[41:43] == ['2', '0']
                         assert [s for s in row[49].split(';') if s.endswith('r')] == ['95r', '245r']
     assert pos == len(raw) and next(log, None) is None
-    assert len(rates) == 36 and all(len(v) == 42 for v in rates.values())
+    assert len(rates) == 4*len(names)*len(panels) and all(len(v) == 42 for v in rates.values())
     for n in (250, 4000):
         for method in ('ASYNC', 'REPLAY'):
-            for name in NAMES:
-                v = [16e6 / np.median(rates[name, n, method, p]) for p in (60, 92, 123)]
+            for name in names:
+                v = [16e6 / np.median(rates[name, n, method, p]) for p in panels]
                 rows.append([n, method, name, np.median(v), *v])
-    save('throughput', 'steps launch arm median_Gsamples_s p60 p92 p123', rows)
+    save('throughput', 'steps launch arm median_Gsamples_s ' + ' '.join(f'p{p}' for p in panels), rows)
 
 
 if __name__ == '__main__':
