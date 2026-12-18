@@ -29,6 +29,7 @@ g++ -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror tests/stdlib/fmri/twi
 # Cell 2, replicate 0 of the archived G0 v3 table: E_D (column 76) and T3 (column 74).
 build experiments/tribe_music_g0/g0_sim.sio "$TMP_DIR/g0"
 "$TMP_DIR/g0" --a2 --cell 2 --rep-start 0 --rep-end 1 >"$TMP_DIR/g0.out"
+[[ -s "$TMP_DIR/g0.out" ]] || fail "G0 simulator produced no row"
 [[ "$(cut -f1-4 "$TMP_DIR/g0.out")" == $'2\t0\t1.57083588810439e-01\t1.56043975096480e-01' ]] || { cat "$TMP_DIR/g0.out" >&2; fail "G0 v3 values not reproduced"; }
 echo "[a2-gate] G0 v3 values reproduced PASS"
 
