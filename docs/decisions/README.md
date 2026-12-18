@@ -81,6 +81,11 @@ Grounded in: commit, artifact, or empirical result
 | 033 | One elaborator infers implicit arguments; specialization is a pass over Sounio Core | proposed | 2026-12-03 |
 | 034 | Fusion of Knowledge with identity: `fuse_seq`, `fuse_joint`, corrected partial overlap | proposed | 2026-12-05 |
 | 036 | Phase 0 of the Smyrnis fMRI analysis: measurement layer, stations, oracles (Stan admitted under ADR-009), data custody | proposed | 2026-12-08 |
+| 037 | `SC_rev` — first-class reversible computations, zero-divisor algebraic non-interference, and `O(1)` counterfactual calculus | accepted (Founder Rulings 1–3 ratified) | 2026-12-11 |
+| 038 | Selective epistemic inference, post-selection column-space sufficiency (`α × γ`), and reversible affine reachability tubes (`β`) | accepted | 2026-12-12 |
+| 039 | Anytime Ville supermartingale loops (`δ`), Pearl Rung-3 reversible abduction (`ε`), and numerical epistemic sources (`ζ`) | accepted | 2026-12-12 |
+| 040 | Native compiler enforcement (`EPI40`) for selective inference, anytime stopping times, Rung-3 abduction, and numerical sources (`E361..E364`, `E371..E374`) | accepted | 2026-12-12 |
+| 041 | Non-commutative epistemic calculus over reversible dynamics (`η × θ × ι`: moral clique induction, hierarchical heterogeneity/Cantelli safety, and `FixedQ × Transcript64` forensic uniqueness, `E375..E379`) | accepted | 2026-12-13 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -88,7 +93,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **037** (035 is held by an unpublished draft).
+The next free number is **042** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -126,6 +131,11 @@ The next free number is **037** (035 is held by an unpublished draft).
 - [ADR-033](./adr-033-sc-elaboration-and-specialization.md)
 - [ADR-034](./adr-034-knowledge-fusion-with-identity.md)
 - [ADR-036](./adr-036-fmri-smyrnis-phase0.md)
+- [ADR-037](./adr-037-reversible-counterfactual-calculus.md)
+- [ADR-038](./adr-038-selective-epistemic-inference.md)
+- [ADR-039](./adr-039-anytime-rung3-numerical-epistemics.md)
+- [ADR-040](./adr-040-native-selective-anytime-rung3-typechecker.md)
+- [ADR-041](./adr-041-noncommutative-epistemic-triad.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

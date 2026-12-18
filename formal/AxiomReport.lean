@@ -16,6 +16,9 @@ import EpistemicStat
 import EpistemicJoint
 import SCCore
 import SCRev
+import SCSelective
+import SCAnytimeRung3Num
+import SCNonCommutativeTriad
 import N26FactorModel
 import N26Certificate
 import N26GroupModel
@@ -148,3 +151,62 @@ run_cmd do
 #print axioms Sounio.SCRev.obskey_forward_invert_releases
 #print axioms Sounio.SCRev.author_forward_invert_never_releases
 #print axioms Sounio.SCRev.lint_vs_refinement_discriminant
+
+-- ADR-038: Selective Epistemic Inference, Column-Space Sufficiency, and Reachability Tubes.
+#print axioms Sounio.SCSelective.fuse_unselected_sound
+#print axioms Sounio.SCSelective.filter_discard_shared_calibrator_refused
+#print axioms Sounio.SCSelective.two_stage_individual_accepted
+#print axioms Sounio.SCSelective.two_stage_cohort_refused
+#print axioms Sounio.SCSelective.adr038_qc_contrast_zero_on_joint
+#print axioms Sounio.SCSelective.adr038_qc_contrast_nonzero_on_seq
+#print axioms Sounio.SCSelective.adr038_rank2_summary_hits_blue
+#print axioms Sounio.SCSelective.iterN_inv_cancel
+#print axioms Sounio.SCSelective.tube_disjoint_falsifies_trajectory
+#print axioms Sounio.SCSelective.affine_backward_exact
+#print axioms Sounio.SCSelective.moore_width_doubles
+#print axioms Sounio.SCSelective.sol_corrupt_affine_disjoint_moore_overlaps
+
+-- ADR-039: Anytime Ville Supermartingales, Rung-3 Abduction, and Numerical Epistemic Sources.
+#print axioms Sounio.SCAnytimeRung3Num.fixed_horizon_optional_stopping_refused
+#print axioms Sounio.SCAnytimeRung3Num.anytime_ville_optional_stopping_accepted
+#print axioms Sounio.SCAnytimeRung3Num.optional_stopping_inflates_fixed_alpha
+#print axioms Sounio.SCAnytimeRung3Num.two_step_supermartingale_optional_stopping
+#print axioms Sounio.SCAnytimeRung3Num.ville_two_step_maximal_bound
+#print axioms Sounio.SCAnytimeRung3Num.evalue_convex_fusion_valid
+#print axioms Sounio.SCAnytimeRung3Num.product_dependent_evalue_invalid
+#print axioms Sounio.SCAnytimeRung3Num.confounded_observe_refused
+#print axioms Sounio.SCAnytimeRung3Num.unabducted_nonmodular_refused
+#print axioms Sounio.SCAnytimeRung3Num.rung3_modular_abducted_accepted
+#print axioms Sounio.SCAnytimeRung3Num.indication_confounding_paradox
+#print axioms Sounio.SCAnytimeRung3Num.rung3_abduct_intervene_exact
+#print axioms Sounio.SCAnytimeRung3Num.stripped_numerical_source_refused
+#print axioms Sounio.SCAnytimeRung3Num.tracked_numerical_source_accepted
+#print axioms Sounio.SCAnytimeRung3Num.allocator_regime_witness
+#print axioms Sounio.SCAnytimeRung3Num.compute_dominates_no_wetlab_flip
+#print axioms Sounio.SCAnytimeRung3Num.richardson_p2_cancels_leading_order
+#print axioms Sounio.SCAnytimeRung3Num.naive_discretization_mse_floor
+
+-- ADR-040 Pillar 4: Event-Preserving vs Source-Only Selective Typing & 4-Outcome Rademacher Pair.
+#print axioms Sounio.SCSelective.rademacher_prior_centered_and_uncorrelated
+#print axioms Sounio.SCSelective.rademacher_or_gt15_breaks_mean_and_cov
+#print axioms Sounio.SCSelective.rademacher_eq_preserves_mean_shifts_cov_plus1
+#print axioms Sounio.SCSelective.symmetric_event_pair_sum_zero
+#print axioms Sounio.SCSelective.no_source_only_classifier_separates_rademacher_pair
+
+-- ADR-041: Non-Commutative Epistemic Triad (η × θ × ι).
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_prior_uncorrelated
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_chained_colliders_marginals_intact
+#print axioms Sounio.SCNonCommutativeTriad.rademacher3_chained_colliders_cov13_plus1
+#print axioms Sounio.SCNonCommutativeTriad.disconnected_symmetric_filters_preserve_cov0
+#print axioms Sounio.SCNonCommutativeTriad.moralReach_cut_by_mediator
+#print axioms Sounio.SCNonCommutativeTriad.no_flat_mask_separates_chain_from_disconnected
+#print axioms Sounio.SCNonCommutativeTriad.stratify_mediator_restores_cov0
+#print axioms Sounio.SCNonCommutativeTriad.jensen_reciprocal_bias_exceeds_se
+#print axioms Sounio.SCNonCommutativeTriad.mendelian_mixture_saturates_cantelli_exact
+#print axioms Sounio.SCNonCommutativeTriad.rare_mendelian_gaussian_fails_cantelli_catches
+#print axioms Sounio.SCNonCommutativeTriad.pireus_ptx_day4_day5_deadzone_coalescence
+#print axioms Sounio.SCNonCommutativeTriad.pireus_q17_scale_eliminates_deadzone
+#print axioms Sounio.SCNonCommutativeTriad.reversible_transcript_bijection
+#print axioms Sounio.SCNonCommutativeTriad.reversible_transcript_unique_single_fault
+#print axioms Sounio.SCNonCommutativeTriad.sumWeightedErr_le_sumL1Eps
+#print axioms Sounio.SCNonCommutativeTriad.backward_quant_tube_decision_invariance
