@@ -36,10 +36,14 @@ else
     test -d "$input_root"
     dest="$out/results.tsv"
 fi
-if ! "$work/q1" "$input_root" > "$work/results.tsv"; then
+touch "$work/counts.log"
+if ! "$work/q1" "$input_root" "$work/counts.log" > "$work/results.tsv"; then
+    cat "$work/counts.log"
     tail -20 "$work/results.tsv"
     exit 1
 fi
+cat "$work/counts.log"
+test "$(wc -l < "$work/counts.log")" -eq 60
 test "$(head -1 "$work/results.tsv")" = $'subject\tregion\tquantity\tvalue'
 cp "$work/results.tsv" "$dest.$SLURM_JOB_ID.tmp"
 mv "$dest.$SLURM_JOB_ID.tmp" "$dest"
