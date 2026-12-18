@@ -45,6 +45,7 @@ cp "$work/results.tsv" "$dest.$SLURM_JOB_ID.tmp"
 mv "$dest.$SLURM_JOB_ID.tmp" "$dest"
 sha256sum "$dest"
 if [[ -n "${last:-}" ]]; then
+    python3 "$src/check_fixture.py" "$dest"
     cp tests/fixtures/fmri/surface/bad_nan.func.gii "$last"
     if "$work/q1" "$input_root" > refusal.log; then exit 1; fi
     cat refusal.log
