@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # [Sato] A3 Q1 — Lane A, Item 4: C++23 deterministic synthetic verification case.
 # Source branch: research/sato-a3-q1
-# Pinned source commit: fc3c6fb5417a22c0b1f50c0f99062f8869af9b53
+# Pinned source commit: c234292a9d30fb50cd55ba7e2b917d1c11ff244b
 #
 # Pre-stated predictions:
 #   A4-P1: 5 subjects x 6 runs x 2 hemispheres = 60 .func.gii (410 float32 GZipBase64Binary arrays,
@@ -28,14 +28,16 @@ OUT_SYNTH="$BASE/a3-q1/synthetic"
 RECEIPT_DIR="$BASE/a3-q1/receipts/laneA"
 SCRATCH="/tmp/a3-q1-laneA-synth-${SLURM_JOB_ID}"
 REPO="$SCRATCH/repo"
-EXPECTED_COMMIT=fc3c6fb5417a22c0b1f50c0f99062f8869af9b53
+EXPECTED_COMMIT=c234292a9d30fb50cd55ba7e2b917d1c11ff244b
 
 cleanup() {
   rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
 
-mkdir -p "$RECEIPT_DIR" "$SCRATCH" "$OUT_SYNTH"
+mkdir -p "$RECEIPT_DIR" "$SCRATCH/home" "$SCRATCH/xdg-cache" "$OUT_SYNTH"
+export HOME="$SCRATCH/home"
+export XDG_CACHE_HOME="$SCRATCH/xdg-cache"
 
 STARTED_ISO="$(date --iso-8601=seconds)"
 SECONDS=0
@@ -46,7 +48,21 @@ git -C "$REPO" fetch --depth=1 origin "$EXPECTED_COMMIT"
 git -C "$REPO" checkout -q --detach FETCH_HEAD
 test "$(git -C "$REPO" rev-parse HEAD)" = "$EXPECTED_COMMIT"
 
-g++ -std=c++23 -O3 -Wall -Wextra -Werror -pthread \
+if command -v g++ >/dev/null 2>&1; then
+  CXX_CMD=(g++)
+elif command -v clang++ >/dev/null 2>&1; then
+  CXX_CMD=(clang++)
+elif [[ -x /orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig ]]; then
+  export ZIG_GLOBAL_CACHE_DIR="$SCRATCH/zig-cache"
+  export ZIG_LOCAL_CACHE_DIR="$SCRATCH/zig-local-cache"
+  CXX_CMD=(/orangefs/training/llm-granite-n10/tooling/zig-x86_64-linux-0.15.2/zig c++)
+else
+  echo "ERROR: no C++23 compiler found on worker" >&2
+  exit 2
+fi
+
+CXX_VER="$("${CXX_CMD[@]}" --version | head -n1)"
+"${CXX_CMD[@]}" -std=c++23 -O2 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror -pthread \
   "$REPO/experiments/tribe_music_a3/laneA/synth_gen.cpp" \
   -o "$SCRATCH/synth_gen"
 
@@ -88,7 +104,7 @@ SUMS_SHA="$(sha256sum "$OUT_SYNTH/SHA256SUMS" | cut -d' ' -f1)"
   echo "partition=${SLURM_JOB_PARTITION:-unknown}"
   echo "qos=${SLURM_JOB_QOS:-unknown}"
   echo "source_commit=${EXPECTED_COMMIT}"
-  echo "gxx_version=$(g++ --version | head -n1)"
+  echo "cxx_version=${CXX_VER}"
   echo "started=${STARTED_ISO}"
   echo "finished=${FINISHED_ISO}"
   echo "elapsed_seconds=${ELAPSED_SEC}"
