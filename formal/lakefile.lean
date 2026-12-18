@@ -25,6 +25,8 @@ lean_lib Sounio where
              `ClaimStatusInterval,
              `SCCore,
              `SCRev,
+             `SCSelective,
+             `SCAnytimeRung3Num,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

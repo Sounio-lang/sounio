@@ -1,0 +1,448 @@
+// stdlib/epistemic/selective_fusion.sio
+//
+// ADR-038: Selective Epistemic Inference, Two-Layer Selection Provenance,
+// Post-Selection Column-Space Sufficiency (alpha x gamma), and
+// Lee-Taylor Exact Polyhedral GLS Conditioning.
+//
+// Builds on ADR-032 (source bitmasks), ADR-034 (global GLS weights w = Sigma^-1 1 / 1^T Sigma^-1 1),
+// and Lee, Sun, Sun & Taylor (2016) (arXiv:1311.6238).
+
+use math::pure::{abs, exp, max, min, pi, sqrt}
+
+pub fn SEL_NONE() -> i64 { 0 }
+pub fn SEL_POLYHEDRAL() -> i64 { 1 }
+pub fn SEL_INCOMPLETE() -> i64 { 2 }
+pub fn SEL_OPAQUE() -> i64 { 3 }
+
+pub fn REFUSE_OK() -> i64 { 0 }
+pub fn REFUSE_SHARED_SELECTED_SOURCE() -> i64 { 361 }
+pub fn REFUSE_INCOMPLETE_FILTER() -> i64 { 362 }
+pub fn REFUSE_OPAQUE_SELECTION() -> i64 { 363 }
+pub fn REFUSE_COLSPACE_INSUFFICIENT() -> i64 { 364 }
+pub fn REFUSE_INVALID_MATRIX() -> i64 { 365 }
+
+pub struct Mat3 {
+    pub m00: f64, pub m01: f64, pub m02: f64,
+    pub m10: f64, pub m11: f64, pub m12: f64,
+    pub m20: f64, pub m21: f64, pub m22: f64,
+}
+
+pub struct Vec3 {
+    pub x0: f64,
+    pub x1: f64,
+    pub x2: f64,
+}
+
+pub struct SelectiveEligibilityResult {
+    pub verdict_code: i64,
+    pub shared_mask: i64,
+}
+
+pub struct SelectiveGls3Result {
+    pub verdict_code: i64,
+    pub theta_gls: f64,
+    pub sigma_gls: f64,
+    pub var_gls: f64,
+    pub lee_c0: f64,
+    pub lee_c1: f64,
+    pub lee_c2: f64,
+    pub v_lo: f64,
+    pub v_hi: f64,
+    pub theta_selective_mle: f64,
+    pub theta_median_unbiased: f64,
+}
+
+pub struct ColSpaceCheckResult {
+    pub verdict_code: i64,
+    pub weights_resid2: f64,
+    pub cut_resid2: f64,
+    pub var_reduced: f64,
+    pub var_global: f64,
+    pub qc_cov: f64,
+}
+
+pub fn dot3(a: Vec3, b: Vec3) -> f64 {
+    a.x0 * b.x0 + a.x1 * b.x1 + a.x2 * b.x2
+}
+
+pub fn mat3_mulvec(m: Mat3, v: Vec3) -> Vec3 {
+    Vec3 {
+        x0: m.m00 * v.x0 + m.m01 * v.x1 + m.m02 * v.x2,
+        x1: m.m10 * v.x0 + m.m11 * v.x1 + m.m12 * v.x2,
+        x2: m.m20 * v.x0 + m.m21 * v.x1 + m.m22 * v.x2,
+    }
+}
+
+pub fn mat3_inv(m: Mat3) -> (bool, Mat3) {
+    let c00 = m.m11 * m.m22 - m.m12 * m.m21
+    let c01 = -(m.m10 * m.m22 - m.m12 * m.m20)
+    let c02 = m.m10 * m.m21 - m.m11 * m.m20
+    let det = m.m00 * c00 + m.m01 * c01 + m.m02 * c02
+    if abs(det) < 1.0e-15 {
+        return (false, Mat3 { m00: 0.0, m01: 0.0, m02: 0.0, m10: 0.0, m11: 0.0, m12: 0.0, m20: 0.0, m21: 0.0, m22: 0.0 })
+    }
+    let inv_det = 1.0 / det
+    let c10 = -(m.m01 * m.m22 - m.m02 * m.m21)
+    let c11 = m.m00 * m.m22 - m.m02 * m.m20
+    let c12 = -(m.m00 * m.m21 - m.m01 * m.m20)
+    let c20 = m.m01 * m.m12 - m.m02 * m.m11
+    let c21 = -(m.m00 * m.m12 - m.m02 * m.m10)
+    let c22 = m.m00 * m.m11 - m.m01 * m.m10
+    (true, Mat3 {
+        m00: c00 * inv_det, m01: c10 * inv_det, m02: c20 * inv_det,
+        m10: c01 * inv_det, m11: c11 * inv_det, m12: c21 * inv_det,
+        m20: c02 * inv_det, m21: c12 * inv_det, m22: c22 * inv_det,
+    })
+}
+
+/// Computes exact global BLUE weights `w = S^-1 1 / (1^T S^-1 1)` and variance `1 / info(S)`.
+pub fn gls_weights_3(s: Mat3) -> (bool, Vec3, f64) {
+    let inv_pair = mat3_inv(s)
+    if !inv_pair.0 {
+        return (false, Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }, 0.0)
+    }
+    let ones = Vec3 { x0: 1.0, x1: 1.0, x2: 1.0 }
+    let s_inv_1 = mat3_mulvec(inv_pair.1, ones)
+    let info = dot3(ones, s_inv_1)
+    if info <= 1.0e-15 {
+        return (false, Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }, 0.0)
+    }
+    let var_g = 1.0 / info
+    let w = Vec3 {
+        x0: s_inv_1.x0 * var_g,
+        x1: s_inv_1.x1 * var_g,
+        x2: s_inv_1.x2 * var_g,
+    }
+    (true, w, var_g)
+}
+
+/// Two-layer selective epistemic gate:
+/// Rejects unconditioned fusion when any aleatory source in `data_mask` was consulted
+/// by selection (`sel_mask`), unless proven contrast-orthogonal on the global BLUE.
+pub fn check_unconditioned_fuse_eligibility(
+    data_mask: i64,
+    sel_mask: i64,
+    sel_kind: i64,
+    is_shift_contrast: bool,
+    is_global_blue: bool,
+) -> SelectiveEligibilityResult {
+    let shared = data_mask & sel_mask
+    if sel_kind == 3 {
+        return SelectiveEligibilityResult { verdict_code: 363, shared_mask: shared }
+    }
+    if sel_kind == 2 {
+        if shared != 0 {
+            return SelectiveEligibilityResult { verdict_code: 362, shared_mask: shared }
+        }
+        return SelectiveEligibilityResult { verdict_code: 361, shared_mask: shared }
+    }
+    if shared == 0 {
+        return SelectiveEligibilityResult { verdict_code: 0, shared_mask: 0 }
+    }
+    if sel_kind == 1 && is_shift_contrast && is_global_blue {
+        return SelectiveEligibilityResult { verdict_code: 0, shared_mask: shared }
+    }
+    SelectiveEligibilityResult { verdict_code: 361, shared_mask: shared }
+}
+
+/// Discarding rejected units via plain `filter` degrades selection to SEL_INCOMPLETE (2)
+/// whenever survivors and rejected units share an error source (e.g. common batch/calibrator).
+pub fn filter_discard_sel_kind(surv_mask: i64, rej_mask: i64) -> i64 {
+    if (surv_mask & rej_mask) != 0 { 2 } else { 1 }
+}
+
+/// Retaining rejected summary boundaries via `partition_screened` preserves SEL_POLYHEDRAL (1).
+pub fn partition_screened_sel_kind() -> i64 { 1 }
+
+pub fn norm_pdf(z: f64) -> f64 with Mut, Div, Panic {
+    let inv_sqrt_2pi = 1.0 / sqrt(2.0 * pi())
+    inv_sqrt_2pi * exp(-0.5 * z * z)
+}
+
+/// Abramowitz & Stegun 7.1.26 standard normal CDF approximation (|err| < 1.5e-7).
+pub fn norm_cdf(x: f64) -> f64 with Mut, Div, Panic {
+    if x < -10.0 { return 0.0 }
+    if x > 10.0 { return 1.0 }
+    let z = abs(x) / sqrt(2.0)
+    let t = 1.0 / (1.0 + 0.3275911 * z)
+    let p = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
+    let erfc_z = p * exp(-z * z)
+    let phi_pos = 1.0 - 0.5 * erfc_z
+    if x >= 0.0 { phi_pos } else { 1.0 - phi_pos }
+}
+
+/// Expected value of N(theta, sigma^2) truncated to [v_lo, v_hi].
+pub fn truncated_normal_mean(theta: f64, sigma: f64, v_lo: f64, v_hi: f64) -> f64 with Mut, Div, Panic {
+    let a = (v_lo - theta) / sigma
+    let b = (v_hi - theta) / sigma
+    let phi_a = if v_lo <= -1.0e8 { 0.0 } else { norm_pdf(a) }
+    let phi_b = if v_hi >= 1.0e8 { 0.0 } else { norm_pdf(b) }
+    let cdf_a = if v_lo <= -1.0e8 { 0.0 } else { norm_cdf(a) }
+    let cdf_b = if v_hi >= 1.0e8 { 1.0 } else { norm_cdf(b) }
+    let mass = cdf_b - cdf_a
+    if mass > 1.0e-12 {
+        return theta + sigma * ((phi_a - phi_b) / mass)
+    }
+    // Deep tail Mills-ratio asymptote when conditioning mass is exponentially small.
+    if v_lo > theta && v_hi >= 1.0e8 {
+        let inv_a = 1.0 / max(a, 1.0)
+        return v_lo + (sigma * inv_a) * (1.0 - inv_a * inv_a)
+    }
+    if v_hi < theta && v_lo <= -1.0e8 {
+        let inv_b = 1.0 / max(-b, 1.0)
+        return v_hi - (sigma * inv_b) * (1.0 - inv_b * inv_b)
+    }
+    0.5 * (v_lo + v_hi)
+}
+
+/// Exact Lee-Taylor (2016) truncated-normal survival pivot P_theta(T >= t_obs | v_lo <= T <= v_hi).
+/// Uniform(0,1) under the true parameter theta; strictly increasing in theta.
+pub fn tn_survival_pivot(theta: f64, sigma: f64, t_obs: f64, v_lo: f64, v_hi: f64) -> f64 with Mut, Div, Panic {
+    if t_obs <= v_lo { return 1.0 }
+    if t_obs >= v_hi { return 0.0 }
+    let a = (v_lo - theta) / sigma
+    let b = (v_hi - theta) / sigma
+    let x = (t_obs - theta) / sigma
+    let ca = if v_lo <= -1.0e8 { 0.0 } else { norm_cdf(a) }
+    let cb = if v_hi >= 1.0e8 { 1.0 } else { norm_cdf(b) }
+    let cx = norm_cdf(x)
+    let denom = cb - ca
+    if denom > 1.0e-12 {
+        let p = (cb - cx) / denom
+        return min(1.0, max(0.0, p))
+    }
+    if theta < v_lo {
+        let num = max(a, 1.0)
+        let den = max(x, 1.0)
+        return exp(-0.5 * (x * x - a * a)) * (num / den)
+    }
+    if cx <= 0.5 { 1.0 } else { 0.0 }
+}
+
+/// Solves `tn_survival_pivot(theta, sigma, t_obs, v_lo, v_hi) = target_q` via 80-step bisection.
+/// `target_q = 0.5` yields the median-unbiased Lee-Taylor estimator; `(0.05, 0.95)` yields 90% CI.
+pub fn solve_lee_taylor_quantile(t_obs: f64, sigma: f64, v_lo: f64, v_hi: f64, target_q: f64) -> f64 with Mut, Div, Panic {
+    var lo = t_obs - 25.0 * sigma
+    var hi = t_obs + 25.0 * sigma
+    var it: i64 = 0
+    while it < 80 {
+        let mid = 0.5 * (lo + hi)
+        if tn_survival_pivot(mid, sigma, t_obs, v_lo, v_hi) < target_q {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        it = it + 1
+    }
+    0.5 * (lo + hi)
+}
+
+/// Solves E[T | v_lo <= T <= v_hi] = t_obs for the selective MLE theta via 80-step bisection.
+pub fn solve_selective_mle_1d(t_obs: f64, sigma: f64, v_lo: f64, v_hi: f64) -> f64 with Mut, Div, Panic {
+    var lo = t_obs - 25.0 * sigma
+    var hi = t_obs + 25.0 * sigma
+    var it: i64 = 0
+    while it < 80 {
+        let mid = 0.5 * (lo + hi)
+        let m_val = truncated_normal_mean(mid, sigma, v_lo, v_hi)
+        if m_val < t_obs {
+            lo = mid
+        } else {
+            hi = mid
+        }
+        it = it + 1
+    }
+    0.5 * (lo + hi)
+}
+
+/// Lee-Taylor polyhedral selective GLS on 3 correlated observations `y ~ N(theta*1, S)`
+/// subject to single affine screening inequality `f^T y <= g` (e.g. `y0 > tau` as `-y0 <= -tau`).
+pub fn lee_taylor_polyhedral_gls_3(
+    y: Vec3,
+    s: Mat3,
+    f: Vec3,
+    g_rhs: f64,
+    data_mask: i64,
+    sel_mask: i64,
+    sel_kind: i64,
+) -> SelectiveGls3Result with Mut, Div, Panic {
+    if sel_kind == 3 {
+        return SelectiveGls3Result {
+            verdict_code: 363, theta_gls: 0.0, sigma_gls: 0.0, var_gls: 0.0,
+            lee_c0: 0.0, lee_c1: 0.0, lee_c2: 0.0, v_lo: 0.0, v_hi: 0.0,
+            theta_selective_mle: 0.0, theta_median_unbiased: 0.0,
+        }
+    }
+    if sel_kind == 2 {
+        return SelectiveGls3Result {
+            verdict_code: 362, theta_gls: 0.0, sigma_gls: 0.0, var_gls: 0.0,
+            lee_c0: 0.0, lee_c1: 0.0, lee_c2: 0.0, v_lo: 0.0, v_hi: 0.0,
+            theta_selective_mle: 0.0, theta_median_unbiased: 0.0,
+        }
+    }
+    let gw = gls_weights_3(s)
+    if !gw.0 {
+        return SelectiveGls3Result {
+            verdict_code: 365, theta_gls: 0.0, sigma_gls: 0.0, var_gls: 0.0,
+            lee_c0: 0.0, lee_c1: 0.0, lee_c2: 0.0, v_lo: 0.0, v_hi: 0.0,
+            theta_selective_mle: 0.0, theta_median_unbiased: 0.0,
+        }
+    }
+    let w = gw.1
+    let var_g = gw.2
+    let sigma_g = sqrt(var_g)
+    let t_gls = dot3(w, y)
+
+    // Lee-Taylor c = S w / (w^T S w). Exact algebra gives [1, 1, 1].
+    let sw = mat3_mulvec(s, w)
+    let c = Vec3 { x0: sw.x0 / var_g, x1: sw.x1 / var_g, x2: sw.x2 / var_g }
+
+    // Ancillary vector z = y - c * T_gls.
+    let z = Vec3 { x0: y.x0 - c.x0 * t_gls, x1: y.x1 - c.x1 * t_gls, x2: y.x2 - c.x2 * t_gls }
+    let fc = dot3(f, c)
+    let fz = dot3(f, z)
+
+    var v_lo: f64 = -1.0e9
+    var v_hi: f64 = 1.0e9
+    if fc > 1.0e-12 {
+        v_hi = (g_rhs - fz) / fc
+    } else if fc < -1.0e-12 {
+        v_lo = (g_rhs - fz) / fc
+    }
+
+    let _shared = data_mask & sel_mask
+    let theta_mle = if sel_kind == 0 || (abs(fc) <= 1.0e-12) {
+        t_gls
+    } else {
+        solve_selective_mle_1d(t_gls, sigma_g, v_lo, v_hi)
+    }
+    let theta_med = if sel_kind == 0 || (abs(fc) <= 1.0e-12) {
+        t_gls
+    } else {
+        solve_lee_taylor_quantile(t_gls, sigma_g, v_lo, v_hi, 0.5)
+    }
+
+    SelectiveGls3Result {
+        verdict_code: 0,
+        theta_gls: t_gls,
+        sigma_gls: sigma_g,
+        var_gls: var_g,
+        lee_c0: c.x0,
+        lee_c1: c.x1,
+        lee_c2: c.x2,
+        v_lo: v_lo,
+        v_hi: v_hi,
+        theta_selective_mle: theta_mle,
+        theta_median_unbiased: theta_med,
+    }
+}
+
+/// Verifies `selective_regroup_iff` for a 1-column (scalar) or 2-column summary matrix `B`.
+/// Also evaluates the reduced estimator's variance and its covariance with contrast `f_cut`.
+pub fn check_colspace_regroup_3(
+    s: Mat3,
+    b0: Vec3,
+    b1: Vec3,
+    rank: i64,
+    f_cut: Vec3,
+) -> ColSpaceCheckResult {
+    let gw = gls_weights_3(s)
+    if !gw.0 {
+        return ColSpaceCheckResult {
+            verdict_code: 365, weights_resid2: 1.0, cut_resid2: 1.0,
+            var_reduced: 0.0, var_global: 0.0, qc_cov: 0.0,
+        }
+    }
+    let w = gw.1
+    let var_g = gw.2
+
+    if rank == 1 {
+        let bb00 = dot3(b0, b0)
+        if bb00 <= 1.0e-15 {
+            return ColSpaceCheckResult {
+                verdict_code: 365, weights_resid2: 1.0, cut_resid2: 1.0,
+                var_reduced: 0.0, var_global: var_g, qc_cov: 0.0,
+            }
+        }
+        let aw = dot3(b0, w) / bb00
+        let rw = Vec3 { x0: w.x0 - aw * b0.x0, x1: w.x1 - aw * b0.x1, x2: w.x2 - aw * b0.x2 }
+        let rw2 = dot3(rw, rw)
+
+        let af = dot3(b0, f_cut) / bb00
+        let rf = Vec3 { x0: f_cut.x0 - af * b0.x0, x1: f_cut.x1 - af * b0.x1, x2: f_cut.x2 - af * b0.x2 }
+        let rf2 = dot3(rf, rf)
+
+        // Reduced estimator along normalized b0 (`1^T x = 1`).
+        let sum_b0 = b0.x0 + b0.x1 + b0.x2
+        let x_red = Vec3 { x0: b0.x0 / sum_b0, x1: b0.x1 / sum_b0, x2: b0.x2 / sum_b0 }
+        let sx = mat3_mulvec(s, x_red)
+        let var_red = dot3(x_red, sx)
+        let qc_cov = dot3(f_cut, sx)
+        let verdict = if rw2 <= 1.0e-12 && rf2 <= 1.0e-12 { 0 } else { 364 }
+        return ColSpaceCheckResult {
+            verdict_code: verdict, weights_resid2: rw2, cut_resid2: rf2,
+            var_reduced: var_red, var_global: var_g, qc_cov: qc_cov,
+        }
+    }
+
+    // Rank-2 projection via normal equations on 2x2 Gram matrix G = B^T B.
+    let g00 = dot3(b0, b0)
+    let g01 = dot3(b0, b1)
+    let g11 = dot3(b1, b1)
+    let det_g = g00 * g11 - g01 * g01
+    if abs(det_g) <= 1.0e-15 {
+        return ColSpaceCheckResult {
+            verdict_code: 365, weights_resid2: 1.0, cut_resid2: 1.0,
+            var_reduced: 0.0, var_global: var_g, qc_cov: 0.0,
+        }
+    }
+    let bw0 = dot3(b0, w)
+    let bw1 = dot3(b1, w)
+    let zw0 = (g11 * bw0 - g01 * bw1) / det_g
+    let zw1 = (g00 * bw1 - g01 * bw0) / det_g
+    let pw = Vec3 {
+        x0: zw0 * b0.x0 + zw1 * b1.x0,
+        x1: zw0 * b0.x1 + zw1 * b1.x1,
+        x2: zw0 * b0.x2 + zw1 * b1.x2,
+    }
+    let rw = Vec3 { x0: w.x0 - pw.x0, x1: w.x1 - pw.x1, x2: w.x2 - pw.x2 }
+    let rw2 = dot3(rw, rw)
+
+    let bf0 = dot3(b0, f_cut)
+    let bf1 = dot3(b1, f_cut)
+    let zf0 = (g11 * bf0 - g01 * bf1) / det_g
+    let zf1 = (g00 * bf1 - g01 * bf0) / det_g
+    let pf = Vec3 {
+        x0: zf0 * b0.x0 + zf1 * b1.x0,
+        x1: zf0 * b0.x1 + zf1 * b1.x1,
+        x2: zf0 * b0.x2 + zf1 * b1.x2,
+    }
+    let rf = Vec3 { x0: f_cut.x0 - pf.x0, x1: f_cut.x1 - pf.x1, x2: f_cut.x2 - pf.x2 }
+    let rf2 = dot3(rf, rf)
+
+    // Solve 2-column GLS `(B^T S B)^-1 (B^T 1)`:
+    let sb0 = mat3_mulvec(s, b0)
+    let sb1 = mat3_mulvec(s, b1)
+    let c00 = dot3(b0, sb0)
+    let c01 = dot3(b0, sb1)
+    let c11 = dot3(b1, sb1)
+    let det_c = c00 * c11 - c01 * c01
+    let o0 = b0.x0 + b0.x1 + b0.x2
+    let o1 = b1.x0 + b1.x1 + b1.x2
+    let u0 = (c11 * o0 - c01 * o1) / det_c
+    let u1 = (c00 * o1 - c01 * o0) / det_c
+    let denom = o0 * u0 + o1 * u1
+    let x_red = Vec3 {
+        x0: (u0 * b0.x0 + u1 * b1.x0) / denom,
+        x1: (u0 * b0.x1 + u1 * b1.x1) / denom,
+        x2: (u0 * b0.x2 + u1 * b1.x2) / denom,
+    }
+    let sx = mat3_mulvec(s, x_red)
+    let var_red = dot3(x_red, sx)
+    let qc_cov = dot3(f_cut, sx)
+    let verdict = if rw2 <= 1.0e-12 && rf2 <= 1.0e-12 { 0 } else { 364 }
+    ColSpaceCheckResult {
+        verdict_code: verdict, weights_resid2: rw2, cut_resid2: rf2,
+        var_reduced: var_red, var_global: var_g, qc_cov: qc_cov,
+    }
+}
