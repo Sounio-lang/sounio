@@ -53,7 +53,7 @@ for run in range(1, 7):
     preds = root / 'a3-q1/preds'
     preds.mkdir(parents=True, exist_ok=True)
     for kind, shift in [('true', 0), ('wrongtrack', 19), ('indexplus1', 37)]:
-        values = [sign*sig(t+shift,run) for sign in ([(-1)**v for v in range(nv-1)]+[0])*2 for t in range(615)]
+        values = [sign*sig(t+shift+(13 if sign<0 and not complete else 0),run) for sign in ([(-1)**v for v in range(nv-1)]+[0])*2 for t in range(615)]
         (preds / ('%s-run-%02d.f32' % (kind,run))).write_bytes(struct.pack('<%df' % len(values), *values))
     loud = root / 'a3-q1/loud'
     loud.mkdir(exist_ok=True)

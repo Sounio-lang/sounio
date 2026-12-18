@@ -101,6 +101,7 @@ def intervals(x,y,specific):
     obs = corr(x,y)
     samples = []
     hits = 1
+    null = []
     for b in range(5000):
         draw = [below(20261218,b*54+c,54) for c in range(54)]
         ax,ay,xx,yy,xy = map(sum,zip(*(moments[i] for i in draw)))
@@ -109,20 +110,46 @@ def intervals(x,y,specific):
         for c in range(53,0,-1):
             j = below(20261219,b*54+c,c+1)
             order[c],order[j] = order[j],order[c]
-        hits += sum(cross[j][c] for c,j in enumerate(order)) >= obs-1e-12
+        shuffled = sum(cross[j][c] for c,j in enumerate(order))
+        null.append(shuffled)
+        hits += shuffled >= obs-1e-12
     samples.sort()
     for p,key in [(0.025,'ci_lo'),(0.975,'ci_hi')]:
         k = p*4999
         check('AUD',prefix+key,samples[int(k)]*(1-k%1)+samples[int(k)+1]*(k%1))
     check('AUD','p'+suff,hits/5001)
-    if not specific:
-        parcels = [f'P{p:03d}' for p in range(1,201)] if complete else ['P001','P002','P101','P102']
-        for parcel in parcels:
-            check(parcel,'p_max',hits/5001)
-            check(parcel,'q_bh',min(1,hits/5001*(1 if complete else 50)))
+    return null
 
-intervals(x,y,False)
+null = intervals(x,y,False)
 intervals(profile(x),profile(y),True)
+if complete:
+    corrected = sum(v>=corr(x,y)-1e-12 for v in null)
+    for p in range(1,201):
+        check(f'P{p:03d}','p_max',(corrected+1)/5001)
+        check(f'P{p:03d}','q_bh',(corrected+1)/5001)
+else:
+    alternate = sum((predict(run,13) for run in range(1,7)),[])
+    target = corr(alternate,y)
+    a, b = center(alternate), center(y)
+    norm = math.sqrt(sum(v*v for v in a)*sum(v*v for v in b))
+    cross = [[sum(a[15*c+t]*b[15*d+t] for t in range(15))/norm for d in range(54)] for c in range(54)]
+    null_alt = []
+    for i in range(5000):
+        order = list(range(54))
+        for c in range(53,0,-1):
+            j = below(20261219,i*54+c,c+1)
+            order[c],order[j] = order[j],order[c]
+        null_alt.append(sum(cross[j][c] for c,j in enumerate(order)))
+    maximum = list(map(max,null,null_alt))
+    p1 = (1+sum(v>=corr(x,y)-1e-12 for v in null))/5001
+    p2 = (1+sum(v>=target-1e-12 for v in null_alt))/5001
+    assert p1 < p2
+    for parcel,r,pr,q in [('P001',corr(x,y),p1,min(p1*100,p2*50)),('P002',target,p2,p2*50),
+                          ('P101',corr(x,y),p1,min(p1*100,p2*50)),('P102',target,p2,p2*50)]:
+        check(parcel,'r',r)
+        check(parcel,'p',pr)
+        check(parcel,'q_bh',min(1,q))
+        check(parcel,'p_max',(1+sum(v>=r-1e-12 for v in maximum))/5001)
 if complete:
     for net in ['Vis','SomMot','DorsAttn','SalVentAttn','Limbic','Cont','Default']:
         check(net,'r',corr(x,y))
