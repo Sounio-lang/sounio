@@ -1731,6 +1731,119 @@ fn info_collision(a: i64, b: i64, c: i64, result_word: i64) with IO, Mut, Panic,
     print("\n")
 }
 
+// HR11.4. Only explicit wrapping calls enter this ring. A valid subtree
+// denotes a*state + b*side + c modulo 2^64.
+struct InfoAffine {
+    ok: bool,
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+pub fn info_wrap_op(n: Name) -> i64 with Mut, Panic, Div {
+    if name_eq_lit(n, "wrapping_add") { return 1 }
+    if name_eq_lit(n, "wrapping_sub") { return 2 }
+    if name_eq_lit(n, "wrapping_mul") { return 3 }
+    0
+}
+
+fn info_call_op(e: &Expr) -> i64 with Mut, Panic, Div {
+    if (*e).kind != ExprKind::ExprCall { return 0 }
+    match (*e).left {
+        Some(fn_expr) => {
+            if (*fn_expr).kind == ExprKind::ExprIdent { return info_wrap_op((*fn_expr).name) }
+        }
+        None => {}
+    }
+    0
+}
+
+fn info_affine(e: &Expr, state: Name, side: Name, depth: i64) -> InfoAffine with Mut, Panic, Div {
+    let bad = InfoAffine { ok: false, a: 0, b: 0, c: 0 }
+    if depth > 32 { return bad }
+    if (*e).kind == ExprKind::ExprIntLit {
+        return InfoAffine { ok: true, a: 0, b: 0, c: (*e).int_val }
+    }
+    if (*e).kind == ExprKind::ExprIdent {
+        if name_eq((*e).name, state) { return InfoAffine { ok: true, a: 1, b: 0, c: 0 } }
+        if name_eq((*e).name, side) { return InfoAffine { ok: true, a: 0, b: 1, c: 0 } }
+    }
+    let op = info_call_op(e)
+    if op == 0 { return bad }
+    match (*e).args {
+        Some(l) => {
+            match (*l).tail {
+                Some(r) => {
+                    if (*l).label.len != 0 || (*r).label.len != 0 { return bad }
+                    match (*r).tail { Some(_) => { return bad } None => {} }
+                    if op == 3 && (*l).head.kind != ExprKind::ExprIntLit && (*r).head.kind != ExprKind::ExprIntLit { return bad }
+                    let u = info_affine(&(*l).head, state, side, depth + 1)
+                    let v = info_affine(&(*r).head, state, side, depth + 1)
+                    if !u.ok || !v.ok { return bad }
+                    if op == 1 {
+                        return InfoAffine { ok: true, a: wrapping_add(u.a, v.a), b: wrapping_add(u.b, v.b), c: wrapping_add(u.c, v.c) }
+                    }
+                    if op == 2 {
+                        return InfoAffine { ok: true, a: wrapping_sub(u.a, v.a), b: wrapping_sub(u.b, v.b), c: wrapping_sub(u.c, v.c) }
+                    }
+                    // At least one literal, so all quadratic terms vanish.
+                    return InfoAffine { ok: true,
+                        a: wrapping_add(wrapping_mul(u.a, v.c), wrapping_mul(v.a, u.c)),
+                        b: wrapping_add(wrapping_mul(u.b, v.c), wrapping_mul(v.b, u.c)),
+                        c: wrapping_mul(u.c, v.c) }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    bad
+}
+
+fn info_affine_check(e: &Expr, state: Name, side: Name, mode: i64) -> i64 with Mut, IO, Panic, Div {
+    let form = info_affine(e, state, side, 0)
+    if !form.ok { return 430 }
+    if info_wrap_op(state) != 0 || info_wrap_op(side) != 0 { return 435 }
+    INFO_AFFINE_USED = true
+    if (form.a & 1) == 0 {
+        if mode == 3 { return 0 }
+        // Every even multiplier annihilates the nonzero high bit.
+        info_collision(0, 0x8000000000000000, 0, form.c)
+        return 431
+    }
+    if mode == 3 { return 432 }
+    if mode == 1 && form.b != 0 {
+        info_collision(0, form.b, wrapping_sub(0, form.a), form.c)
+        return 433
+    }
+    0
+}
+
+fn info_wrap_call(op: Name, lhs: Box<Expr>, rhs: Box<Expr>, sp: Span) -> Box<Expr> with Mut, Alloc {
+    var call = mk_expr(ExprKind::ExprCall, sp)
+    call.left = Some(items_ginit_ident(op, sp))
+    let last = ExprList { label: empty_name(), head: *rhs, tail: None }
+    call.args = Some(Box::new(ExprList { label: empty_name(), head: *lhs, tail: Some(Box::new(last)) }))
+    Box::new(call)
+}
+
+fn info_affine_inverse(form: InfoAffine, state: Name, side: Name, mode: i64, sp: Span) -> Box<Expr> with Mut, Panic, Div, Alloc {
+    // Starting with one correct bit, each iteration squares the residual.
+    var inv: i64 = 1
+    var i: i64 = 0
+    while i < 6 {
+        inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(form.a, inv)))
+        i = i + 1
+    }
+    var offset = items_ginit_int(form.c, sp)
+    if mode == 2 {
+        let bx = info_wrap_call(make_name("wrapping_mul"), items_ginit_int(form.b, sp), items_ginit_ident(side, sp), sp)
+        offset = info_wrap_call(make_name("wrapping_add"), bx, offset, sp)
+    }
+    let delta = info_wrap_call(make_name("wrapping_sub"), items_ginit_ident(state, sp), offset, sp)
+    info_wrap_call(make_name("wrapping_mul"), items_ginit_int(inv, sp), delta, sp)
+}
+
 // 1 = recover from output, 2 = recover given the second word,
 // 3 = some state distinction is lost even with the side word.
 fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic, Div {
@@ -1765,6 +1878,7 @@ fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic
             match (*ss).tail { Some(_) => { return 430 } None => {} }
             match (*ss).head.expr {
                 Some(e) => {
+                    if (*e).kind == ExprKind::ExprCall { return info_affine_check(&(*e), state, side, mode) }
                     let ones = 0 - 1
                     let v00 = info_word(&(*e), state, side, 0, 0, 0)
                     if !v00.0 { return 430 }
@@ -1813,7 +1927,22 @@ fn info_binary(op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, sp: Span) -> Box<Ex
 
 // Prefix encoding of the actual two trees. Identifiers are positional.
 fn info_encode(e: &Expr, state: Name) with Mut, IO, Panic, Div {
-    if (*e).kind == ExprKind::ExprIntLit {
+    if (*e).kind == ExprKind::ExprCall {
+        let op = info_call_op(e)
+        if op == 1 { print(" +") }
+        if op == 2 { print(" -") }
+        if op == 3 { print(" *") }
+        var args = (*e).args
+        while true {
+            match args {
+                None => break,
+                Some(arg) => {
+                    info_encode(&(*arg).head, state)
+                    args = (*arg).tail
+                }
+            }
+        }
+    } else if (*e).kind == ExprKind::ExprIntLit {
         print(" ")
         print_int((*e).int_val)
     } else if (*e).kind == ExprKind::ExprIdent {
@@ -1848,19 +1977,27 @@ fn info_derive(decl: Item, original: &FnDef, mode: i64, target_name: Name) -> bo
         Some(ss) => {
             match (*ss).head.expr {
                 Some(src) => {
-                    let a = info_word(&(*src), state, side, 0, 0, 0)
-                    let b = info_word(&(*src), state, side, 0, 0 - 1, 0)
-                    // An unconditional source may still mention its second
-                    // parameter. Use its real name for both evaluations.
-                    if !a.0 || !b.0 { return false }
-                    var mask = items_ginit_int(a.1, sp)
-                    if mode == 2 {
-                        let varying = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(side, sp), items_ginit_int(a.1 ^ b.1, sp), sp)
-                        mask = info_binary(BinaryOp::OpBitXor, mask, varying, sp)
+                    var rhs = items_ginit_int(0, sp)
+                    let modular = (*src).kind == ExprKind::ExprCall
+                    if modular {
+                        let form = info_affine(&(*src), state, side, 0)
+                        if !form.ok || (form.a & 1) == 0 { return false }
+                        rhs = info_affine_inverse(form, state, side, mode, sp)
+                    } else {
+                        let a = info_word(&(*src), state, side, 0, 0, 0)
+                        let b = info_word(&(*src), state, side, 0, 0 - 1, 0)
+                        // An unconditional source may still mention its second
+                        // parameter. Use its real name for both evaluations.
+                        if !a.0 || !b.0 { return false }
+                        var mask = items_ginit_int(a.1, sp)
+                        if mode == 2 {
+                            let varying = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(side, sp), items_ginit_int(a.1 ^ b.1, sp), sp)
+                            mask = info_binary(BinaryOp::OpBitXor, mask, varying, sp)
+                        }
+                        rhs = info_binary(BinaryOp::OpBitXor, items_ginit_ident(state, sp), mask, sp)
                     }
-                    let rhs = info_binary(BinaryOp::OpBitXor, items_ginit_ident(state, sp), mask, sp)
                     if str_eq(read_env("SOUNIO_INFO_CERT"), "1") {
-                        print("SIO_INFO_V1 ")
+                        if modular { print("SIO_AFFINE_V1 ") } else { print("SIO_INFO_V1 ") }
                         items_print_name(fd.name)
                         print(" ")
                         items_print_name(target_name)
@@ -2094,9 +2231,10 @@ impl Parser {
                         None => {}
                     }
                     if code == 429 { p = p.storage_error("error[E429]: expected pure i64 function with one state and optional second word named by given") }
-                    if code == 430 { p = p.storage_error("error[E430]: expected one bitwise i64 expression using parameters, literals, ^, & or | (depth <= 32)") }
+                    if code == 430 { p = p.storage_error("error[E430]: expected one bitwise or affine wrapping i64 expression (depth <= 32)") }
                     if code == 431 { p = p.storage_error("error[E431]: state lost even with fixed side input") }
                     if code == 432 { p = p.storage_error("error[E432]: state is recoverable for every fixed side input") }
+                    if code == 435 { p = p.storage_error("error[E435]: wrapping builtin shadowed by parameter") }
                     if code == 433 { p = p.storage_error("error[E433]: recovery requires the second input, specify given") }
                     return (p, decl)
                 }
