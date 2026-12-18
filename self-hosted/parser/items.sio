@@ -1805,6 +1805,11 @@ fn info_affine_check(e: &Expr, state: Name, side: Name, mode: i64) -> i64 with M
     if !form.ok { return 430 }
     if info_wrap_op(state) != 0 || info_wrap_op(side) != 0 { return 435 }
     INFO_AFFINE_USED = true
+    if mode >= 4 {
+        if mode == 4 && form.b != 0 { return 436 }
+        if name_eq_lit(state, "__sio_saved") || name_eq_lit(side, "__sio_saved") { return 429 }
+        return 0
+    }
     if (form.a & 1) == 0 {
         if mode == 3 { return 0 }
         // Every even multiplier annihilates the nonzero high bit.
@@ -1845,7 +1850,8 @@ fn info_affine_inverse(form: InfoAffine, state: Name, side: Name, mode: i64, sp:
 }
 
 // 1 = recover from output, 2 = recover given the second word,
-// 3 = some state distinction is lost even with the side word.
+// 3 = loss even with the side word, 4/5 = recover with a minimal
+// record, respectively without/with the second word.
 fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic, Div {
     match (*f).type_params { Some(_) => { return 429 } None => {} }
     match (*f).effects { Some(_) => { return 429 } None => {} }
@@ -1866,19 +1872,19 @@ fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic
                     if name_eq(state, side) { return 429 }
                     match (*xs).tail { Some(_) => { return 429 } None => {} }
                 }
-                None => { if mode == 2 { return 429 } }
+                None => { if mode == 2 || mode == 5 { return 429 } }
             }
         }
         None => { return 429 }
     }
-    if mode == 2 && !name_eq(side, given_name) { return 429 }
+    if (mode == 2 || mode == 5) && !name_eq(side, given_name) { return 429 }
     match (*f).body.stmts {
         Some(ss) => {
             if (*ss).head.kind != StmtKind::StmtExpr { return 430 }
             match (*ss).tail { Some(_) => { return 430 } None => {} }
             match (*ss).head.expr {
                 Some(e) => {
-                    if (*e).kind == ExprKind::ExprCall { return info_affine_check(&(*e), state, side, mode) }
+                    if mode >= 4 || (*e).kind == ExprKind::ExprCall { return info_affine_check(&(*e), state, side, mode) }
                     let ones = 0 - 1
                     let v00 = info_word(&(*e), state, side, 0, 0, 0)
                     if !v00.0 { return 430 }
@@ -1926,7 +1932,7 @@ fn info_binary(op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, sp: Span) -> Box<Ex
 }
 
 // Prefix encoding of the actual two trees. Identifiers are positional.
-fn info_encode(e: &Expr, state: Name) with Mut, IO, Panic, Div {
+fn info_encode(e: &Expr, state: Name, recovery: bool) with Mut, IO, Panic, Div {
     if (*e).kind == ExprKind::ExprCall {
         let op = info_call_op(e)
         if op == 1 { print(" +") }
@@ -1937,7 +1943,7 @@ fn info_encode(e: &Expr, state: Name) with Mut, IO, Panic, Div {
             match args {
                 None => break,
                 Some(arg) => {
-                    info_encode(&(*arg).head, state)
+                    info_encode(&(*arg).head, state, recovery)
                     args = (*arg).tail
                 }
             }
@@ -1946,19 +1952,85 @@ fn info_encode(e: &Expr, state: Name) with Mut, IO, Panic, Div {
         print(" ")
         print_int((*e).int_val)
     } else if (*e).kind == ExprKind::ExprIdent {
-        if name_eq((*e).name, state) { print(" s") } else { print(" x") }
+        if recovery && name_eq_lit((*e).name, "__sio_saved") { print(" t") }
+        else if name_eq((*e).name, state) { print(" s") } else { print(" x") }
     } else {
+        if (*e).bin_op == BinaryOp::OpUShr { print(" >") }
         if (*e).bin_op == BinaryOp::OpBitXor { print(" ^") }
         if (*e).bin_op == BinaryOp::OpBitAnd { print(" &") }
         if (*e).bin_op == BinaryOp::OpBitOr { print(" |") }
-        match (*e).left { Some(l) => { info_encode(&(*l), state) } None => {} }
-        match (*e).right { Some(r) => { info_encode(&(*r), state) } None => {} }
+        match (*e).left { Some(l) => { info_encode(&(*l), state, recovery) } None => {} }
+        match (*e).right { Some(r) => { info_encode(&(*r), state, recovery) } None => {} }
     }
 }
 
-// Called only after info_check proves every fixed-side map is XOR by
-// its zero image. For arbitrary x that image is a ^ (x & (a ^ b)).
-fn info_derive(decl: Item, original: &FnDef, mode: i64, target_name: Name) -> bool with Mut, IO, Div, Panic, Alloc {
+// HR11.5. The high d state bits distinguish the 2^d preimages of
+// every reachable output for a fixed side. Never emit a shift by 64.
+fn info_loss_bits(a: i64) -> i64 with Mut, Panic, Div {
+    if a == 0 { return 64 }
+    var q = a
+    var d: i64 = 0
+    while (q & 1) == 0 {
+        q = q >> 1
+        d = d + 1
+    }
+    d
+}
+
+fn info_record_expr(state: Name, loss: i64, sp: Span) -> Box<Expr> with Mut, Alloc, Div, Panic {
+    if loss == 0 { return items_ginit_int(0, sp) }
+    let s = items_ginit_ident(state, sp)
+    if loss == 64 { return s }
+    info_binary(BinaryOp::OpUShr, s, items_ginit_int(64 - loss, sp), sp)
+}
+
+fn info_recovery_expr(form: InfoAffine, state: Name, side: Name, mode: i64, loss: i64, sp: Span) -> Box<Expr> with Mut, Alloc, Div, Panic {
+    let tag = items_ginit_ident(make_name("__sio_saved"), sp)
+    if loss == 64 { return tag }
+    // Only the bottom 64-d bits of the odd quotient matter. Multiplying
+    // its inverse by the original coefficient gives exactly 2^d.
+    let odd = InfoAffine { ok: true, a: form.a >> loss, b: form.b, c: form.c }
+    let product = info_affine_inverse(odd, state, side, mode, sp)
+    if loss == 0 { return product }
+    let lo = info_binary(BinaryOp::OpUShr, product, items_ginit_int(loss, sp), sp)
+    let hi = info_wrap_call(make_name("wrapping_mul"), tag, items_ginit_int(1 << (64 - loss), sp), sp)
+    info_wrap_call(make_name("wrapping_add"), lo, hi, sp)
+}
+
+fn info_queue_record(decl: Item, original: &FnDef, name: Name, expr: Box<Expr>) -> bool with Mut, Alloc, Panic, Div {
+    var fd = *original
+    match fd.params {
+        Some(ps) => { fd.params = Some(Box::new(ParamList { head: (*ps).head, tail: None })) }
+        None => { return false }
+    }
+    let stmt = Stmt { kind: StmtKind::StmtExpr, span: fd.span, name: empty_name(), ty: None,
+        expr: Some(expr), target: None, assign_op: AssignOp::AssignEq }
+    fd.body = Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: fd.span }
+    fd.name = name
+    var generated = decl
+    generated.name = name
+    generated.fn_def = Some(Box::new(fd))
+    INFO_INVERSES = Some(Box::new(ItemList { head: generated, tail: INFO_INVERSES }))
+    true
+}
+
+fn info_recovery_params(ps: &ParamList, mode: i64) -> Box<ParamList> with Mut, Alloc, Panic, Div {
+    var tag = (*ps).head
+    tag.name = make_name("__sio_saved")
+    var rest = Some(Box::new(ParamList { head: tag, tail: None }))
+    if mode == 2 {
+        match (*ps).tail {
+            Some(xs) => { rest = Some(Box::new(ParamList { head: (*xs).head, tail: rest })) }
+            None => {}
+        }
+    }
+    Box::new(ParamList { head: (*ps).head, tail: rest })
+}
+
+// Only called after info_check has established the requested contract.
+fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, record_name: Name) -> bool with Mut, IO, Div, Panic, Alloc {
+    let recovery = request >= 4
+    let mode = if recovery { request - 3 } else { request }
     var fd = *original
     let sp = fd.span
     var state = empty_name()
@@ -1979,7 +2051,19 @@ fn info_derive(decl: Item, original: &FnDef, mode: i64, target_name: Name) -> bo
                 Some(src) => {
                     var rhs = items_ginit_int(0, sp)
                     let modular = (*src).kind == ExprKind::ExprCall
-                    if modular {
+                    var loss: i64 = 0
+                    if recovery {
+                        let form = info_affine(&(*src), state, side, 0)
+                        if !form.ok { return false }
+                        loss = info_loss_bits(form.a)
+                        rhs = info_recovery_expr(form, state, side, mode, loss, sp)
+                        if loss > 0 {
+                            match fd.params {
+                                Some(ps) => { fd.params = Some(info_recovery_params(&(*ps), mode)) }
+                                None => { return false }
+                            }
+                        }
+                    } else if modular {
                         let form = info_affine(&(*src), state, side, 0)
                         if !form.ok || (form.a & 1) == 0 { return false }
                         rhs = info_affine_inverse(form, state, side, mode, sp)
@@ -1996,18 +2080,24 @@ fn info_derive(decl: Item, original: &FnDef, mode: i64, target_name: Name) -> bo
                         }
                         rhs = info_binary(BinaryOp::OpBitXor, items_ginit_ident(state, sp), mask, sp)
                     }
+                    var saved = items_ginit_int(0, sp)
+                    if recovery { saved = info_record_expr(state, loss, sp) }
                     if str_eq(read_env("SOUNIO_INFO_CERT"), "1") {
-                        if modular { print("SIO_AFFINE_V1 ") } else { print("SIO_INFO_V1 ") }
+                        if recovery { print("SIO_RECOVERY_V1 ") } else if modular { print("SIO_AFFINE_V1 ") } else { print("SIO_INFO_V1 ") }
                         items_print_name(fd.name)
                         print(" ")
+                        if recovery { items_print_name(record_name)  print(" ") }
                         items_print_name(target_name)
                         print(" ")
                         print_int(mode)
-                        info_encode(&(*src), state)
+                        if recovery { print(" ")  print_int(loss) }
+                        info_encode(&(*src), state, recovery)
+                        if recovery { print(" =")  info_encode(&(*saved), state, recovery) }
                         print(" =")
-                        info_encode(&(*rhs), state)
+                        info_encode(&(*rhs), state, recovery)
                         print("\n")
                     }
+                    if recovery && !info_queue_record(decl, original, record_name, saved) { return false }
                     var stmt = (*ss).head
                     stmt.expr = Some(rhs)
                     fd.body = Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: sp }
@@ -2181,21 +2271,33 @@ impl Parser {
             var mode: i64 = 0
             if name_eq_lit(attr, "information_preserving") { mode = 1 }
             if name_eq_lit(attr, "information_erasing") { mode = 3 }
+            if name_eq_lit(attr, "information_recoverable") { mode = 4 }
             if mode != 0 {
                 p = p.advance()
                 p = p.advance()
                 var given_name = empty_name()
                 var target_name = empty_name()
-                if mode == 1 && parser_peek(p) == TokenKind::LParen {
+                var record_name = empty_name()
+                if (mode == 1 || mode == 4) && parser_peek(p) == TokenKind::LParen {
                     if parser_peek_ahead(p, 1) == TokenKind::Ident &&
                        name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
                        parser_peek_ahead(p, 2) == TokenKind::Eq &&
                        parser_peek_ahead(p, 3) == TokenKind::Ident &&
                        (parser_peek_ahead(p, 4) == TokenKind::RParen || parser_peek_ahead(p, 4) == TokenKind::Comma) {
-                        mode = 2
+                        mode = mode + 1
                         given_name = parser_name_at(p, p.pos + 3)
                         var skip: i64 = 0
                         while skip < 4 { p = p.advance()  skip = skip + 1 }
+                    }
+                    if mode >= 4 && (parser_peek(p) == TokenKind::LParen || parser_peek(p) == TokenKind::Comma) &&
+                       parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                       name_eq_lit(parser_name_at(p, p.pos + 1), "record") &&
+                       parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                       parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                       parser_peek_ahead(p, 4) == TokenKind::Comma {
+                        record_name = parser_name_at(p, p.pos + 3)
+                        var steps: i64 = 0
+                        while steps < 4 { p = p.advance()  steps = steps + 1 }
                     }
                     if mode == 2 && parser_peek(p) == TokenKind::RParen {
                         p = p.advance()
@@ -2208,6 +2310,9 @@ impl Parser {
                         var count: i64 = 0
                         while count < 5 { p = p.advance()  count = count + 1 }
                     }
+                }
+                if mode >= 4 && (record_name.len == 0 || target_name.len == 0 || items_type_name_is_reserved(record_name)) {
+                    p = p.storage_error("error[E436]: recovery requires record and inverse names")
                 }
                 if parser_peek(p) == TokenKind::Pub && !visibility_to_bool(visibility) {
                     let vis = p.parse_pub_visibility()
@@ -2222,8 +2327,8 @@ impl Parser {
                     match decl.fn_def {
                         Some(f) => {
                             code = info_check(&(*f), mode, given_name)
-                            if code == 0 && target_name.len > 0 {
-                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name) {
+                            if code == 0 && target_name.len > 0 && (mode < 4 || record_name.len > 0) {
+                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name, record_name) {
                                     p = p.storage_error("error[E434]: invalid inverse declaration")
                                 }
                             }
@@ -2234,6 +2339,7 @@ impl Parser {
                     if code == 430 { p = p.storage_error("error[E430]: expected one bitwise or affine wrapping i64 expression (depth <= 32)") }
                     if code == 431 { p = p.storage_error("error[E431]: state lost even with fixed side input") }
                     if code == 432 { p = p.storage_error("error[E432]: state is recoverable for every fixed side input") }
+                    if code == 436 { p = p.storage_error("error[E436]: affine offset depends on the second word, specify given") }
                     if code == 435 { p = p.storage_error("error[E435]: wrapping builtin shadowed by parameter") }
                     if code == 433 { p = p.storage_error("error[E433]: recovery requires the second input, specify given") }
                     return (p, decl)
