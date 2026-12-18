@@ -34,8 +34,8 @@ The body must be one expression of depth at most 32 (root at zero)
 built from those parameters, integer literals, parentheses, `^`, `&`
 and `|`. A generic declaration or an explicit effect list is unsupported.
 The parser checks the declaration before dead-code elimination, including
-in imported modules. It consumes the annotation without changing the
-function ABI or emitting an inverse. Normal type checking still applies.
+in imported modules. The original function retains its ABI.
+An inverse is generated only on explicit request (HR11.3 below). Normal type checking still applies.
 
 | Diagnostic | Meaning |
 | --- | --- |
@@ -80,3 +80,68 @@ through the resolver and exercises check, compile, --native-v2-compile and
 build directly. It executes positive binaries, checks that failed compiles
 produce no binary, replays collision witnesses, compares 16 expression
 families with exhaustive three-bit enumeration and audits six Lean theorems.
+
+## HR11.3 · Request a callable inverse
+
+Add `inverse = name` as the last argument. The compiler creates an ordinary
+function in the same module, with the visibility of the original.
+
+```sio
+@information_preserving(inverse = recover)
+fn cancel(s: i64, x: i64) -> i64 { (s ^ x) ^ x }
+
+@information_preserving(given = x, inverse = undo_mix)
+fn mix(state: i64, x: i64) -> i64 { (state ^ (x & 85)) ^ 42 }
+
+fn main() -> i32 {
+    if recover(cancel(33, 57)) != 33 { return 1 }
+    if undo_mix(mix(99, 55), 55) != 99 { return 2 }
+    0
+}
+```
+
+The first inverse takes only the output, even though `cancel` takes two
+arguments. The second requires the same side word used in the forward
+call. The compiler checks arity (E010). The caller must retain the correct
+value. Use a fresh module-local name. E434 rejects reserved mangling names
+and conflicts with another local declaration or generated inverse.
+Ordinary import and shadowing rules apply. Erasing contracts cannot
+request inverses.
+
+Let a = f(0, 0) and b = f(0, −1). With a side word the generated body is
+`y ^ (a ^ (x & (a ^ b)))`. Without one it is `y ^ a`. The two masks
+are constants computed by the parser. Synthesis needs neither a runtime
+history nor an external prover. It leaves the separate ADR-037 reversible
+function path intact.
+
+### Produce a checked certificate
+
+From the repository root, set `MADAROS_RAW_BIN` to an absolute rebuilt ELF.
+Use a new output path. Run the following commands with the pinned Lean
+toolchain and Python 3.10 or newer.
+
+```bash
+ulimit -Ss 1048576
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+python3 -B tools/ir/certify_inverse.py tests/fixtures/hr113/inverse.sio /tmp/Example.lean
+bash scripts/ci/hr113_inverse_gate.sh
+```
+
+The [adapter](../../tools/ir/certify_inverse.py) asks Madaros to check
+the source with `SOUNIO_INFO_CERT=1`. Only a successful check can publish
+a certificate. Each `SIO_INFO_V1` record contains the two names, inverse
+arity, original prefix tree, an equals sign and generated prefix tree.
+Here `s` and `x` mean first and second argument. Signed decimal constants
+are converted to 64-bit words. The adapter renders closed terms, checks
+the generated Lean file and prints its theorem dependencies.
+
+The [proof](../../formal/SCInformationInverse.lean) requires both zero
+loss masks, side independence when requested, and definitional equality
+of the inverse tree to the specified synthesis. For every 64-bit state
+and side word it proves both compositions give the identity. For unary
+recovery the theorem even allows an arbitrary unused side argument.
+The root source hash is provenance metadata. The theorem covers the
+serialized expression pair. It assumes faithful parsing, serialization
+and binding. It does not verify imported file hashes, the generated
+machine code or physical reversibility. The [native tests](../../scripts/ci/hr113_inverse.py)
+exercise code generation and imports separately.

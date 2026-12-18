@@ -1,0 +1,91 @@
+"""Render checked Madaros trees as closed Lean obligations. No source parsing."""
+import argparse
+import hashlib
+import os
+import re
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[2]
+OPS = {"^": "xor", "&": "band", "|": "bor"}
+
+
+def term(tokens, depth=0):
+    if not tokens or depth > 32:
+        raise ValueError("incomplete or too deep expression")
+    token = tokens.pop()
+    if token in OPS:
+        return f"(.{OPS[token]} {term(tokens, depth+1)} {term(tokens, depth+1)})"
+    if token in ("s", "x"):
+        return ".state" if token == "s" else ".side"
+    if re.fullmatch(r"-?[0-9]{1,19}", token) and -(1 << 63) <= int(token) < 1 << 63:
+        return f"(.lit {int(token) % (1 << 64)})"
+    raise ValueError(f"invalid tree token {token!r}")
+
+
+def render(log, digest):
+    lines = ["import SCInformationInverse", "open Sounio.SCInformationContract",
+             f"-- root source SHA-256 {digest}"]
+    records = [line for line in log.splitlines() if line.startswith("SIO_INFO_V1 ")]
+    if not records:
+        raise ValueError("no inverse certificates in successful check")
+    for i, record in enumerate(records):
+        _, source, target, mode, *tokens = record.split()
+        if not all(name.isidentifier() for name in (source, target)) or mode not in ("1", "2"):
+            raise ValueError("invalid certificate header")
+        tokens.reverse()
+        forward = term(tokens)
+        if not tokens or tokens.pop() != "=":
+            raise ValueError("missing inverse")
+        backward = term(tokens)
+        if tokens:
+            raise ValueError("trailing tokens")
+        flag, proof = ("true", "certified_given") if mode == "2" else ("false", "certified_alone")
+        args = "rfl rfl rfl" if mode == "2" else "rfl rfl rfl rfl"
+        lines.extend(["", f"-- {source} -> {target}",
+                      f"def input{i} : Term := {forward}",
+                      f"def output{i} : Term := {backward}",
+                      f"theorem roundtrip{i} : Inverse input{i} output{i} {flag} :=",
+                      f"  {proof} input{i} output{i} {args}",
+                      f"#print axioms roundtrip{i}"])
+    return "\n".join(lines) + "\n", len(records)
+
+
+def certify(compiler, source, output):
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    env = dict(os.environ, SOUNIO_INFO_CERT="1")
+    run = subprocess.run([compiler, "check", source], env=env, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    if run.returncode or "check: OK" not in run.stdout:
+        raise ValueError(run.stdout)
+    if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+        raise ValueError("source changed during check")
+    proof, n = render(run.stdout, digest)
+    with TemporaryDirectory() as tmp:
+        env = dict(os.environ, LEAN_PATH=tmp)
+        for module in ("SCInformationContract", "SCInformationInverse"):
+            subprocess.run(["lean", "-o", f"{tmp}/{module}.olean", f"{module}.lean"],
+                           cwd=ROOT / "formal", env=env, check=True)
+        candidate = Path(tmp, "Certificate.lean")
+        candidate.write_text(proof)
+        audit = subprocess.run(["lean", candidate], cwd=ROOT / "formal", env=env,
+                               text=True, stdout=subprocess.PIPE)
+        print(audit.stdout, end="")
+        audit.check_returncode()
+        if re.search("sorryAx|_native|Lean.ofReduceBool", audit.stdout):
+            raise ValueError("untrusted proof dependency")
+    with output.open("x") as f:
+        f.write(proof)
+    print(f"HR113_CERTIFIED inverses={n} source_sha256={digest}")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("source", type=Path)
+    cli.add_argument("output", type=Path, help="fresh Lean file")
+    cli.add_argument("--compiler", default=os.environ.get("MADAROS_RAW_BIN"))
+    args = cli.parse_args()
+    if not args.compiler:
+        cli.error("provide --compiler or MADAROS_RAW_BIN")
+    certify(args.compiler, args.source, args.output)
