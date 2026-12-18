@@ -35,7 +35,7 @@ def xml(samples):
     arrays = []
     for values in samples:
         payload = base64.b64encode(zlib.compress(struct.pack('<%df' % nv, *values))).decode()
-        arrays.append('<DataArray Intent="NIFTI_INTENT_TIME_SERIES" DataType="NIFTI_TYPE_FLOAT32" Encoding="GZipBase64Binary" Endian="LittleEndian" Dimensionality="1" Dim0="3"><Data>'+payload+'</Data></DataArray>')
+        arrays.append('<DataArray Intent="NIFTI_INTENT_TIME_SERIES" DataType="NIFTI_TYPE_FLOAT32" Encoding="GZipBase64Binary" Endian="LittleEndian" Dimensionality="1" Dim0="'+str(nv)+'"><Data>'+payload+'</Data></DataArray>')
     return '<GIFTI NumberOfDataArrays="%d">%s</GIFTI>' % (len(arrays), ''.join(arrays))
 
 for run in range(1, 7):
