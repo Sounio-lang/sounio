@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.agent-re
 
 # Agent reference details
 
-Snapshot of the detailed agent guide before context trimming (2026-10-30). Historical measurements retain their original dates; repository files and current compiler evidence take precedence. Daily instructions: [CLAUDE.md](../../CLAUDE.md). Links below were originally relative to the repository root.
+Historical snapshot of the detailed agent guide (2026-10-30). Daily instructions live in [`CLAUDE.md`](../../CLAUDE.md) and [`AGENTS.md`](../../AGENTS.md); current language and epistemic rules at commit `faa353fb53626fba3c6ee585a7a82ea5dd52f205` live in [`tutorial.md`](tutorial.md) and [`../reference/diagnostics.md`](../reference/diagnostics.md). Note that `./bin/souc --version` now reports the `CHANGELOG.md` toolchain version (`3.0.0 (madaros <md5>)`) rather than `Madaros v0.80.0` (`bin/souc:546-550`).
 
 # CLAUDE.md
 
@@ -51,7 +51,7 @@ Two things are simultaneously true about this repository:
 
 The compiler is self-hosted (written in Sounio, not Rust). **`bin/souc` is the default compiler entrypoint and now routes to Madaros** — the self-hosted *modular* compiler (`artifacts/self-hosted/madaros`, built via `make build-madaros`). The legacy single-file `lean_single` engine that `bin/souc` used to be is preserved as `bin/souc-lean-single-x86_64`; force it with `SOUNIO_SOUC_ENGINE=lean_single`. lean_single remains the **bootstrap seed** (`make build`, `make build-madaros`) and the canonical fixed-point ELF — it is no longer the default *user-facing* compiler. If Madaros has not been built yet, `bin/souc` falls back to lean_single with a notice on stderr.
 
-> **Naming (canonical): the compiler is spelled `Madaros`** — matching `make build-madaros`, `bin/madaros`, and `docs/MADAROS_STATUS.md`. The source string was fixed on 2026-07-11 (`self-hosted/compiler/main.sio`) **and the shipped ELF `bin/madaros-linux-x86_64` was rebuilt to match**, so `./bin/souc --version` now prints `Madaros v0.80.0`. (A freshly-cloned checkout that has *not* re-run `make build-madaros` locally will still show whatever the committed binary carries; on `main` that is now `Madaros`.) Current version: **v0.80.0**.
+> **Naming (canonical): the compiler is spelled `Madaros`** — matching `make build-madaros`, `bin/madaros`, and `docs/MADAROS_STATUS.md`. `./bin/souc --version` currently reports the `CHANGELOG.md` toolchain version (`3.0.0 (madaros <md5>)`, `bin/souc:546-550`); `Madaros v0.80.0` was the earlier 2026-07-11 string.
 
 ```bash
 SOUC=./bin/souc
@@ -126,7 +126,7 @@ var buf: [i64; 8] = [0; 8]             // fixed-size array
 &T / &!T                               // shared / exclusive ref
 fn f(x: i32) -> i32 with IO { }        // effects declaration
 linear struct Handle { fd: i32 }       // linear types
-let dose: mg = 500.0                   // NOT on default Madaros: `let d: m = 100.0` is E001 (#2752). lean_single demo only.
+let dose: mg = 500.0                   // base & derived unit `let` annotations compile on Madaros (`#2752` fixed in `4f2a392cad`)
 let arr2 = a ++ b                      // array concatenation
 type Pos = { x: i32 | x > 0 }          // refinement type
 let m: Knowledge<f64> = measure(10.0, uncertainty: 0.1)  // demo_incerteza.sio; not Knowledge<mg>
@@ -177,7 +177,7 @@ Headline limitations (full list in [`docs/compiler/KNOWN_LIMITATIONS.md`](../../
 - `&![T; N]` bare array mutation broken in JIT — use struct wrapper or `(*arr)[i]`
 - GPU: two records, not re-run on 2026-10-15. `TOUR.md` §6 (2026-10-04) measured `souc build --backend gpu` as PTX for empty kernel bodies only. An older note in this section said `examples/kernel_vec_add.sio` emitted valid PTX under Madaros, and that `lean_single` has no GPU CLI (verified 2026-08-17). The root README (2026-10-11) records scoped Spark evidence for GPU/Pireus and says the generic GPU CLI needs its own status. Do not teach a general kernel launch from this bullet.
 - **Dual-engine divergence (`f128`/`f256`).** `f128` is a working binary128 type on both engines but they cover different surfaces and refuse different constructs (casts, globals, literals; E248, E004). `Knowledge<f128>`/GUM over `f128` is not implemented (KL-15); `f256` has no executable lowering on Madaros and is refused by lean_single. Full per-engine table: [`docs/compiler/F128_ENGINE_DIVERGENCE.md`](../../docs/compiler/F128_ENGINE_DIVERGENCE.md).
-- **Cross-call first-order variance (KL-11) is narrowed, not closed.** Pure helpers carry first-order channels (ledger, 2026-10-13). A general user call still does not: `tests/run-pass/gum_fo_across_call.sio` and `tests/run-pass/fo_call_boundary_arity3.sio` keep `//@ known-failure`. Do not treat every call as variance-preserving.
+- **Cross-call first-order variance (KL-11) — CLOSED (2026-11-15).** Madaros propagates first-order Jacobians and 32-channel second-order Hessians across helper calls, struct returns, and static higher-order calls via tangent and hyper-dual clones (`docs/compiler/KNOWN_LIMITATIONS.md:39,74-238`, `tests/run-pass/gum_fo_tangent_clone_calls.sio`, `tests/run-pass/gum_so_hyperdual_clones.sio`).
 
 ---
 
