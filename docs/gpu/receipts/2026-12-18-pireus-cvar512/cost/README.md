@@ -35,7 +35,7 @@ scores and independent replay also agree.
 Slurm COMPLETED, exit 0. All GPU comparisons passed. Unique rollbacks
 were 181, 357 and 277 respectively. Setup took 95.265 ms. The mixed
 grid upload including host packing of policy fields took 16.393 ms.
-The median resident reset for the 16-sample large grid took 40.96 us.
+The median resident reset for the 16-sample large grid took 41.024 us.
 
 | Cohort, 65536 lanes | Arm | M decisions/s at 16 | ns amortized | M windows/s at 250 | Estimated warp occupancy at 16 |
 |---|---|---:|---:|---:|---:|
