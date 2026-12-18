@@ -26,8 +26,28 @@ gate_check() {
   done <<<"$input_list"
   ((${#inputs[@]} > 0)) || gate_fail "$INPUTS_REL at $head contains no path inputs"
 
+  # The triple-dot diff needs a merge base. CI fetches the base with
+  # --depth=1, which marks it as a shallow boundary; on git versions that
+  # record the boundary even when the object is already present, any PR whose
+  # head does not contain the current base (main advanced past the branch
+  # point, or a force-push rebase) fails here with "no merge base"
+  # (2026-12-18: #3934, #3957, #3958, #3963). Deepen both refs in bounded
+  # steps until the diff computes; fail closed when the repository is no
+  # longer shallow and the histories are still unrelated. Runner git
+  # semantics vary, so the gate checks the outcome instead of assuming a
+  # fetch recipe.
+  if ! changed="$(git -C "$repo" diff --name-only "$base...$head" 2>/dev/null)"; then
+    local deepen=64 iter=0
+    while ((iter < 10)); do
+      [[ "$(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]] || break
+      git -C "$repo" fetch --no-tags --filter=blob:none "--deepen=$deepen" origin "$base" "+$head" || break
+      changed="$(git -C "$repo" diff --name-only "$base...$head" 2>/dev/null)" && break
+      deepen=$((deepen * 4))
+      iter=$((iter + 1))
+    done
+  fi
   changed="$(git -C "$repo" diff --name-only "$base...$head")" \
-    || gate_fail "cannot compute git diff --name-only $base...$head"
+    || gate_fail "cannot compute git diff --name-only $base...$head (no merge base after bounded deepening; histories may be unrelated)"
   while IFS= read -r path; do
     [[ -n "$path" ]] && changed_paths+=("$path")
   done <<<"$changed"
@@ -118,8 +138,40 @@ scripts/ci/gen2_receipt_inputs.txt
 param expect=changed'
   run_case prefix-feature 1 feature/prefix self-hosted/foo/bar.sio changed
 
-  [[ "$passed" -eq 6 ]] || gate_fail "selftest counted $passed cases, expected 6"
-  printf 'GEN2_MERGE_LANE_SELFTEST_PASS cases=%d/6\n' "$passed"
+  # Shallow admission recovery: a depth-1 clone marks the branch tip as a
+  # shallow boundary and lacks the base object, so the triple-dot diff cannot
+  # compute until the gate deepens the fetch from origin.
+  git -C "$t" config uploadpack.allowAnySHA1InWant true
+  git -C "$t" checkout -q -B case-shallow "$base"
+  printf '%s\n' changed >"$t/docs/a.md"
+  git -C "$t" add -A
+  git -C "$t" commit -q -m shallow-case
+  head="$(git -C "$t" rev-parse HEAD)"
+  git clone -q --depth=1 --no-tags --branch case-shallow "file://$t" "$t-clone" 2>/dev/null
+  out="$(gate_check "$t-clone" "$base" "$head" feature/shallow)"
+  rc=$?
+  rm -rf "$t-clone"
+  [[ "$rc" -eq 0 ]] || gate_fail "selftest case shallow-recovery: expected rc=0, got rc=$rc, output=$out"
+  grep -q '^GEN2_MERGE_LANE_OK:' <<<"$out" \
+    || gate_fail "selftest case shallow-recovery: expected OK line, output=$out"
+  passed=$((passed + 1))
+
+  # Unrelated histories fail closed even after the recovery attempt.
+  git -C "$t" checkout -q --orphan case-orphan
+  git -C "$t" rm -q -rf --ignore-unmatch docs self-hosted stdlib
+  printf '%s\n' orphan >"$t/orphan.md"
+  git -C "$t" add -A
+  git -C "$t" commit -q -m orphan
+  orphan_head="$(git -C "$t" rev-parse HEAD)"
+  out="$(gate_check "$t" "$base" "$orphan_head" feature/orphan 2>&1)"
+  rc=$?
+  [[ "$rc" -ne 0 ]] || gate_fail "selftest case orphan-fail-closed: expected nonzero rc, output=$out"
+  grep -q 'no merge base after bounded deepening' <<<"$out" \
+    || gate_fail "selftest case orphan-fail-closed: expected fail-closed diagnostic, output=$out"
+  passed=$((passed + 1))
+
+  [[ "$passed" -eq 8 ]] || gate_fail "selftest counted $passed cases, expected 8"
+  printf 'GEN2_MERGE_LANE_SELFTEST_PASS cases=%d/8\n' "$passed"
 }
 
 if [[ "${1:-}" == "--self-test" ]]; then
