@@ -242,6 +242,43 @@ fn parse_reaction_declaration(p: Parser) -> Parser with Mut, IO, Panic, Div {
 
 // Nested study functions use ordinary module checking and lowering. Their AST
 // signatures already carry the implicit Hypothesis effect.
+fn info_finish(parser_state: Parser, items: Option<Box<ItemList>>) -> (Parser, Option<Box<ItemList>>) with Mut, Panic, IO, Alloc, Div {
+    var p = parser_state
+    var rev_items_opt = items
+    // Only requests for named inverses pay for the duplicate scan.
+    var pending = INFO_INVERSES
+    INFO_INVERSES = None
+    while true {
+        match pending {
+            None => break,
+            Some(node) => {
+                let inv = (*node).head
+                if info_name_taken(rev_items_opt, inv.name) {
+                    p = p.storage_error("error[E434]: inverse name already declared")
+                } else {
+                    rev_items_opt = parser_add_top_level_item(rev_items_opt, inv)
+                }
+                pending = (*node).tail
+            }
+        }
+    }
+    (p, rev_items_opt)
+}
+
+fn info_name_taken(items: Option<Box<ItemList>>, name: Name) -> bool with Mut, Panic, Div {
+    var cur = items
+    while true {
+        match cur {
+            None => break,
+            Some(node) => {
+                if name_eq((*node).head.name, name) { return true }
+                cur = (*node).tail
+            }
+        }
+    }
+    false
+}
+
 fn parser_add_top_level_item(rev: Option<Box<ItemList>>, item: Item) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
     var items = Some(Box::new(ItemList { head: item, tail: rev }))
     if item.kind == ItemKind::ItemStudy {
@@ -909,6 +946,9 @@ fn parse_program_loop(mut_p: Parser) -> Program with Mut, IO, Panic, Div, Alloc 
             rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
+    let finished = info_finish(p, rev_items_opt)
+    p = finished.0
+    rev_items_opt = finished.1
 
     if parser_truncated_literal_count() > 0 {
         p.had_error = true
@@ -983,6 +1023,9 @@ fn parse_items_loop(mut_p: Parser) -> Option<Box<ItemList>> with Mut, IO, Panic,
             rev_items_opt = parser_add_top_level_item(rev_items_opt, item)
         }
     }
+    let finished = info_finish(p, rev_items_opt)
+    p = finished.0
+    rev_items_opt = finished.1
     // Refuse, do not truncate. A shortened string that still compiles is a lie
     // (measured 2026-08-17: 128-char println printed 127 and exited 0). Raising
     // Name to 384 covers self-host (max ~335); anything still past the cap is

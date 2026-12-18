@@ -3,6 +3,7 @@
 // Handles: fn, struct, enum, impl, type alias, use declarations.
 
 use parser::ast::*
+use io::env::{read_env}
 use lexer::token::*
 use parser::parser::{parser_report_expected_item, parser_report_owl, parser_at_kw, parser_peek, parser_at_eof, pt_read_kind, pt_read_kind_code, pt_read_start, pt_read_end, pt_read_int_value, parser_peek_ahead, parser_advance, mk_expr, error_expr, dummy_type_expr, parser_take_expr_box, parser_name_at}
 use parser::types::*
@@ -1675,6 +1676,7 @@ fn extern_wrapper_item(visibility: Visibility, name: Name, params_opt: Option<Bo
 // unterminated extern block in one file can never leak into the next parse.
 pub fn parser_reset_extern_block_state() with Mut {
     ast_spatial_clear_pending()
+    INFO_INVERSES = None
     PARSER_STORAGE_ENTRIES = 0
     EXTERN_BLOCK_ACTIVE = 0
     EXTERN_BLOCK_VIS_KIND = 0
@@ -1795,6 +1797,95 @@ fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic
         None => {}
     }
     430
+}
+
+// HR11.3. Drain after all source declarations so both orders of a name
+// conflict fail. The generated declarations then follow ordinary checking.
+pub var INFO_INVERSES: Option<Box<ItemList>> = None
+
+fn info_binary(op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, sp: Span) -> Box<Expr> with Mut, Alloc {
+    var e = mk_expr(ExprKind::ExprBinary, sp)
+    e.bin_op = op
+    e.left = Some(lhs)
+    e.right = Some(rhs)
+    Box::new(e)
+}
+
+// Prefix encoding of the actual two trees. Identifiers are positional.
+fn info_encode(e: &Expr, state: Name) with Mut, IO, Panic, Div {
+    if (*e).kind == ExprKind::ExprIntLit {
+        print(" ")
+        print_int((*e).int_val)
+    } else if (*e).kind == ExprKind::ExprIdent {
+        if name_eq((*e).name, state) { print(" s") } else { print(" x") }
+    } else {
+        if (*e).bin_op == BinaryOp::OpBitXor { print(" ^") }
+        if (*e).bin_op == BinaryOp::OpBitAnd { print(" &") }
+        if (*e).bin_op == BinaryOp::OpBitOr { print(" |") }
+        match (*e).left { Some(l) => { info_encode(&(*l), state) } None => {} }
+        match (*e).right { Some(r) => { info_encode(&(*r), state) } None => {} }
+    }
+}
+
+// Called only after info_check proves every fixed-side map is XOR by
+// its zero image. For arbitrary x that image is a ^ (x & (a ^ b)).
+fn info_derive(decl: Item, original: &FnDef, mode: i64, target_name: Name) -> bool with Mut, IO, Div, Panic, Alloc {
+    var fd = *original
+    let sp = fd.span
+    var state = empty_name()
+    var side = empty_name()
+    match fd.params {
+        Some(ps) => {
+            state = (*ps).head.name
+            match (*ps).tail { Some(xs) => { side = (*xs).head.name } None => {} }
+            if mode == 1 {
+                fd.params = Some(Box::new(ParamList { head: (*ps).head, tail: None }))
+            }
+        }
+        None => { return false }
+    }
+    match fd.body.stmts {
+        Some(ss) => {
+            match (*ss).head.expr {
+                Some(src) => {
+                    let a = info_word(&(*src), state, side, 0, 0, 0)
+                    let b = info_word(&(*src), state, side, 0, 0 - 1, 0)
+                    // An unconditional source may still mention its second
+                    // parameter. Use its real name for both evaluations.
+                    if !a.0 || !b.0 { return false }
+                    var mask = items_ginit_int(a.1, sp)
+                    if mode == 2 {
+                        let varying = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(side, sp), items_ginit_int(a.1 ^ b.1, sp), sp)
+                        mask = info_binary(BinaryOp::OpBitXor, mask, varying, sp)
+                    }
+                    let rhs = info_binary(BinaryOp::OpBitXor, items_ginit_ident(state, sp), mask, sp)
+                    if str_eq(read_env("SOUNIO_INFO_CERT"), "1") {
+                        print("SIO_INFO_V1 ")
+                        items_print_name(fd.name)
+                        print(" ")
+                        items_print_name(target_name)
+                        print(" ")
+                        print_int(mode)
+                        info_encode(&(*src), state)
+                        print(" =")
+                        info_encode(&(*rhs), state)
+                        print("\n")
+                    }
+                    var stmt = (*ss).head
+                    stmt.expr = Some(rhs)
+                    fd.body = Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: sp }
+                }
+                None => { return false }
+            }
+        }
+        None => { return false }
+    }
+    fd.name = target_name
+    var generated = decl
+    generated.name = target_name
+    generated.fn_def = Some(Box::new(fd))
+    INFO_INVERSES = Some(Box::new(ItemList { head: generated, tail: INFO_INVERSES }))
+    true
 }
 
 impl Parser {
@@ -1957,16 +2048,29 @@ impl Parser {
                 p = p.advance()
                 p = p.advance()
                 var given_name = empty_name()
-                if mode == 1 && parser_peek(p) == TokenKind::LParen &&
-                    parser_peek_ahead(p, 1) == TokenKind::Ident &&
-                    name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
-                    parser_peek_ahead(p, 2) == TokenKind::Eq &&
-                    parser_peek_ahead(p, 3) == TokenKind::Ident &&
-                    parser_peek_ahead(p, 4) == TokenKind::RParen {
-                    mode = 2
-                    given_name = parser_name_at(p, p.pos + 3)
-                    var skip: i64 = 0
-                    while skip < 5 { p = p.advance()  skip = skip + 1 }
+                var target_name = empty_name()
+                if mode == 1 && parser_peek(p) == TokenKind::LParen {
+                    if parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                       name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
+                       parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                       parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                       (parser_peek_ahead(p, 4) == TokenKind::RParen || parser_peek_ahead(p, 4) == TokenKind::Comma) {
+                        mode = 2
+                        given_name = parser_name_at(p, p.pos + 3)
+                        var skip: i64 = 0
+                        while skip < 4 { p = p.advance()  skip = skip + 1 }
+                    }
+                    if mode == 2 && parser_peek(p) == TokenKind::RParen {
+                        p = p.advance()
+                    } else if parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 1), "inverse") &&
+                        parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                        parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                        parser_peek_ahead(p, 4) == TokenKind::RParen {
+                        target_name = parser_name_at(p, p.pos + 3)
+                        var count: i64 = 0
+                        while count < 5 { p = p.advance()  count = count + 1 }
+                    }
                 }
                 if parser_peek(p) == TokenKind::Pub && !visibility_to_bool(visibility) {
                     let vis = p.parse_pub_visibility()
@@ -1979,7 +2083,14 @@ impl Parser {
                     let decl = parsed.1
                     var code: i64 = 429
                     match decl.fn_def {
-                        Some(f) => { code = info_check(&(*f), mode, given_name) }
+                        Some(f) => {
+                            code = info_check(&(*f), mode, given_name)
+                            if code == 0 && target_name.len > 0 {
+                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name) {
+                                    p = p.storage_error("error[E434]: invalid inverse declaration")
+                                }
+                            }
+                        }
                         None => {}
                     }
                     if code == 429 { p = p.storage_error("error[E429]: expected pure i64 function with one state and optional second word named by given") }
