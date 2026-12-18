@@ -110,7 +110,7 @@ Rejected alternatives:
 - refusing every hole-dependent `require` in the template (fail closed, no mechanism);
 - deferring the check to instantiation (C++-template style). Deferring would empty decision 4 at exactly the epistemic point, and its errors would point inside the library.
 
-**Not novelty (K-16, KILLED).** The mechanism is typeclass refinements (Liu, Parker, Redmond, Kuper, Hicks, Vazou, OOPSLA 2020) combined with associated effects (Lutze & Madsen, PLDI 2024), over sets-in-types with polymorphism as in polymorphic reachability types (Wei, Bračevac, Jia et al., POPL 2024). Classified as engineering. Record: `claude/novelty/2026-12-04-K-16-epistemic-bound-contracts.md` (project).
+**Not novelty (K-20, KILLED).** The mechanism is typeclass refinements (Liu, Parker, Redmond, Kuper, Hicks, Vazou, OOPSLA 2020) combined with associated effects (Lutze & Madsen, PLDI 2024), over sets-in-types with polymorphism as in polymorphic reachability types (Wei, Bračevac, Jia et al., POPL 2024). Classified as engineering. Record: `claude/novelty/2026-12-04-K-20-epistemic-bound-contracts.md` (project).
 
 **Proposed with it, not yet decided:**
 - **Summary representation.** Represent source summaries as relations, in IFDS form (Reps, Horwitz, Sagiv 1995). The SC residue rule is distributive, so this needs no conditional set types.
