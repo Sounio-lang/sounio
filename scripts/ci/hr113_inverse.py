@@ -91,6 +91,10 @@ with TemporaryDirectory() as tmp:
     source = Path(tmp, "stress.sio")
     source.write_text(stress)
     output = Path(tmp, "Proof.lean")
+    example = Path(tmp, "Example.lean")
+    certify(compiler, fixture, example)
+    if example.read_bytes() != fixture.with_name("Certificate.lean").read_bytes():
+        raise RuntimeError("example certificate drift")
     certify(compiler, source, output)
     proof = output.read_text()
     if proof.count("theorem roundtrip") != 5:
