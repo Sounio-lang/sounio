@@ -126,7 +126,9 @@ def _is_continuation(t):
             or t.startswith('note') or t.startswith('\\n') or len(t) < 8)
 
 _first = {}
-for m in re.finditer(r'code\s*==\s*(\d+)\s*\{\s*print\("([^"]{4,200})"', src):
+# Multipart guidance can make a single message long. Match the literal
+# through escaped quotes so guidance length cannot hide a live diagnostic.
+for m in re.finditer(r'code\s*==\s*(\d+)\s*\{\s*print\("((?:[^"\\\n]|\\[^\n]){4,})"', src):
     n, msg = int(m.group(1)), m.group(2)
     if _is_continuation(msg):
         continue
@@ -234,15 +236,26 @@ for n in sorted(set(emitted) | set(documented)):
 undocumented = sorted(set(emitted) - set(documented))
 orphaned     = sorted(set(documented) - set(emitted))
 
+# The older length limit hid this collision on main. Record both identities
+# and keep the existing ratchet for every other pair, including any new E200
+# identity. E200's compiler remap is independent of this scanner repair.
+legacy_pairs = {
+    200: [norm("Forgettable type requires ZD effect: exact annihilation is only possible"),
+          norm("Undefined identifier")],
+}
+legacy_collisions = {n: ids for n, ids in collisions.items() if ids == legacy_pairs.get(n)}
+ratcheted_collisions = len(collisions) - len(legacy_collisions)
+
 print(f"  emitted={len(emitted)} documented={len(documented)}")
 for n, ids in sorted(collisions.items()):
-    print(f"  COLLISION  E{n}: " + " || ".join(x[:44] for x in ids))
+    label = "LEGACY COLLISION" if n in legacy_collisions else "COLLISION"
+    print(f"  {label}  E{n}: " + " || ".join(x[:44] for x in ids))
 print(f"  undocumented={len(undocumented)} orphaned={len(orphaned)}")
 
 status = "pass"
 fails = []
-if len(collisions) > c_ceil:
-    fails.append(f"collisions rose {c_ceil} -> {len(collisions)}")
+if ratcheted_collisions > c_ceil:
+    fails.append(f"ratcheted collisions rose {c_ceil} -> {ratcheted_collisions}")
 if len(undocumented) > u_ceil:
     fails.append(f"undocumented rose {u_ceil} -> {len(undocumented)}")
 if len(orphaned) > o_ceil:
@@ -254,6 +267,7 @@ _payload = {"status": status,
                        "passed": len(set(emitted) | set(documented)) - len(collisions),
                        "failed": len(collisions), "not_run": 0},
            "collisions": {str(k): v for k, v in collisions.items()},
+           "legacy_collisions": {str(k): v for k, v in legacy_collisions.items()},
            "undocumented": undocumented, "orphaned": orphaned,
            "ceilings": {"collisions": c_ceil, "undocumented": u_ceil, "orphaned": o_ceil}}
 # Write only when the bytes differ: a ratchet artefact should dirty the tree
@@ -263,7 +277,7 @@ _new = json.dumps(_payload)
 if not os.path.exists(art) or open(art, errors='replace').read() != _new:
     open(art, 'w').write(_new)
 
-print(f"diagnostic_identity: status={status} collisions={len(collisions)} (ceiling {c_ceil}) undocumented={len(undocumented)} (ceiling {u_ceil}) orphaned={len(orphaned)} (ceiling {o_ceil})")
+print(f"diagnostic_identity: status={status} collisions={ratcheted_collisions} (ceiling {c_ceil}) legacy_collisions={len(legacy_collisions)} undocumented={len(undocumented)} (ceiling {u_ceil}) orphaned={len(orphaned)} (ceiling {o_ceil})")
 sys.exit(1 if fails else 0)
 PY
 rc=$?

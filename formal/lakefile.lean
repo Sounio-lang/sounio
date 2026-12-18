@@ -24,6 +24,7 @@ lean_lib Sounio where
              `OntologyEvolutionRepair,
              `ClaimStatusInterval,
              `SCCore,
+             `SCRev,
              `OntologyMinimalRepair,
              `OntologyELReasoner,
              `OntologyELClosureVerified,

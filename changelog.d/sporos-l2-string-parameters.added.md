@@ -1,0 +1,1 @@
+The Sporos L2 bootstrap compiler accepts string literals and forwarded string parameters. It supports byte counts with `str_len`, checked signed-byte loads with `str_char_at`, and byte narrowing with `as i8`.

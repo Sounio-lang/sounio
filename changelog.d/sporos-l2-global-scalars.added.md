@@ -1,0 +1,1 @@
+Bootstrap contributors can now read and assign global i64 scalars and initialize global arrays with repeated nonzero values. L2 checks signed constant addition and subtraction in global initializers and maps the storage separately from the ELF code.

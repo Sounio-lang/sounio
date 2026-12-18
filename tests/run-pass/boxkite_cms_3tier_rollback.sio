@@ -1,0 +1,68 @@
+//@ run-pass
+//@ requires: madaros
+use ssm::boxkite_cms_ssm::{
+    boxkite_cms_init,
+    boxkite_cms_step,
+    boxkite_cms_step_gated,
+    boxkite_cms_protected_max_leak,
+    boxkite_cms_dark_coord,
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var clean = boxkite_cms_init(1000000.0)
+    var gated = boxkite_cms_init(1000000.0)
+    var expected_b0 = clean.h.coefficients[6] + clean.h.coefficients[15]
+
+    // Phase I (1,000 steps): shared nominal clean stream across all 3 tiers
+    var t: i64 = 0
+    while t < 1000 {
+        let drv = ((t * 5) & 7) - 3
+        let e1 = ((t * 3) & 7) - 3
+        let e2 = ((t * 7) & 15) - 7
+        expected_b0 = expected_b0 + 2 * drv
+        if boxkite_cms_step(&!clean, drv, e1, e2) < 0 { return 1 }
+        if boxkite_cms_step_gated(&!gated, drv, e1, e2, 250) < 0 { return 2 }
+        t = t + 1
+    }
+
+    // Phase II (250 steps): Tier-0 drive AND Tier-1 legitimate session drift continue,
+    // while Tier-2 receives massive 50x OOD corruption in `gated` vs `eta2 = 0` in `clean`.
+    while t < 1250 {
+        let drv = ((t * 5) & 7) - 3
+        let e1 = ((t * 3) & 7) - 3
+        let e2_ood: i64 = 50000 * (if (t % 5) == 2 { 1 } else { (t % 5) - 2 })
+        expected_b0 = expected_b0 + 2 * drv
+        if boxkite_cms_step(&!clean, drv, e1, 0) < 0 { return 3 }
+        let st = boxkite_cms_step_gated(&!gated, drv, e1, e2_ood, 250)
+        if st < 0 { return 4 }
+        t = t + 1
+    }
+
+    if gated.ood_rollbacks != 1 || gated.total_steps_rolled_back != 250 {
+        println("FAIL: expected 1 rollback of 250 steps")
+        return 5
+    }
+    if boxkite_cms_protected_max_leak(&gated) != 0 {
+        println("FAIL: non-zero Tier-0 protected readout leak")
+        return 6
+    }
+    if (gated.h.coefficients[6] + gated.h.coefficients[15]) != expected_b0 {
+        println("FAIL: Tier-0 base b0 mismatch")
+        return 7
+    }
+    // Verify all 16 words of `gated.h` equal `clean.h` bit-for-bit (100% Tier-1 retention + exact Tier-2 recovery)
+    var k: i64 = 0
+    while k < 16 {
+        if gated.h.coefficients[k as usize] != clean.h.coefficients[k as usize] {
+            println("FAIL: surgical Tier-2 rollback mismatch vs clean Tier-1 oracle")
+            return 8
+        }
+        k = k + 1
+    }
+    // Verify Tier 1 actually evolved non-trivially during the 250-step OOD window
+    if boxkite_cms_dark_coord(&gated, 1) == 0 && boxkite_cms_dark_coord(&gated, 3) == 0 {
+        return 9
+    }
+    println("PASS: BoxKite 3-Tier CMS surgical Tier-2 rollback 0-bit diff + 100% Tier-1 retention")
+    0
+}

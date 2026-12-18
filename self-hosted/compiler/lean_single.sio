@@ -155,29 +155,31 @@ var PATCH_KIND: [i64; 131072] = [0; 131072]
 var PATCH_COUNT: i64 = 0
 
 // Canonical function-signature registry for fn-typed values and indirect calls.
-// Signatures are stored as arity + param types/hashes + return type/hash.
+// Each signature stores up to 32 parameter types and hashes plus its arity,
+// return type/hash and effects. Keep the registry, scan scratch and closure
+// rows at the same width.
 var FNSIG_ARITY: [i64; 256] = [0; 256]
 var FNSIG_RET_TY: [i64; 256] = [0; 256]
 var FNSIG_RET_HASH: [i64; 256] = [0; 256]
-var FNSIG_PARAM_TY: [i64; 4096] = [0; 4096]
-var FNSIG_PARAM_HASH: [i64; 4096] = [0; 4096]
+var FNSIG_PARAM_TY: [i64; 8192] = [0; 8192]
+var FNSIG_PARAM_HASH: [i64; 8192] = [0; 8192]
 var FNSIG_EFF: [i64; 256] = [0; 256]
 var FNSIG_COUNT: i64 = 1
 var FNSIG_SCRATCH_ARITY: i64 = 0
 var FNSIG_SCRATCH_RET_TY: i64 = 0
 var FNSIG_SCRATCH_RET_HASH: i64 = 0
 var FNSIG_SCRATCH_EFF: i64 = 0
-var FNSIG_SCRATCH_PARAM_TY: [i64; 16] = [0; 16]
-var FNSIG_SCRATCH_PARAM_HASH: [i64; 16] = [0; 16]
+var FNSIG_SCRATCH_PARAM_TY: [i64; 32] = [0; 32]
+var FNSIG_SCRATCH_PARAM_HASH: [i64; 32] = [0; 32]
 var FNSIG_SCAN_DEPTH: i64 = 0
-var FNSIG_TMP_PARAM_TY: [i64; 256] = [0; 256]
-var FNSIG_TMP_PARAM_HASH: [i64; 256] = [0; 256]
+var FNSIG_TMP_PARAM_TY: [i64; 512] = [0; 512]
+var FNSIG_TMP_PARAM_HASH: [i64; 512] = [0; 512]
 
 // Closure FNSIG inference: depth-indexed stacks (max 8 nesting levels)
 var CL_DEPTH: i64 = 0
 var CL_FNSIG_NPARAMS: [i64; 8] = [0; 8]
-var CL_FNSIG_PARAM_TY: [i64; 128] = [0; 128]
-var CL_FNSIG_PARAM_TH: [i64; 128] = [0; 128]
+var CL_FNSIG_PARAM_TY: [i64; 256] = [0; 256]
+var CL_FNSIG_PARAM_TH: [i64; 256] = [0; 256]
 var CL_FNSIG_RET_TY: [i64; 8] = [0; 8]
 var CL_FNSIG_RET_HASH: [i64; 8] = [0; 8]
 var CL_FNSIG_EFF: [i64; 8] = [0; 8]
@@ -6583,7 +6585,7 @@ fn scan_fnsig_param_type(sig: i64, arg_idx: i64) with Mut, Panic {
     SCAN_TY_NEXT = 0
     if sig <= 0 || sig >= FNSIG_COUNT { return }
     if arg_idx < 0 || arg_idx >= FNSIG_ARITY[sig as usize] { return }
-    let base = sig * 16 + arg_idx
+    let base = sig * 32 + arg_idx
     SCAN_TY = FNSIG_PARAM_TY[base as usize]
     SCAN_TY_HASH = FNSIG_PARAM_HASH[base as usize]
 }
@@ -7738,6 +7740,8 @@ fn precheck_temporal_window_conflict() -> i64 with IO, Mut, Panic {
 }
 
 fn fnsig_intern_scratch() -> i64 with Mut, Panic {
+    // Zero already denotes a declaration without a registered fn type.
+    if FNSIG_SCRATCH_ARITY < 0 || FNSIG_SCRATCH_ARITY > 32 { return 0 }
     var sig: i64 = 1
     while sig < FNSIG_COUNT {
         if FNSIG_ARITY[sig as usize] == FNSIG_SCRATCH_ARITY
@@ -7747,7 +7751,7 @@ fn fnsig_intern_scratch() -> i64 with Mut, Panic {
             var same: i64 = 1
             var pi: i64 = 0
             while pi < FNSIG_SCRATCH_ARITY {
-                let base = sig * 16 + pi
+                let base = sig * 32 + pi
                 if FNSIG_PARAM_TY[base as usize] != FNSIG_SCRATCH_PARAM_TY[pi as usize]
                     || FNSIG_PARAM_HASH[base as usize] != FNSIG_SCRATCH_PARAM_HASH[pi as usize] {
                     same = 0
@@ -7767,8 +7771,8 @@ fn fnsig_intern_scratch() -> i64 with Mut, Panic {
     FNSIG_RET_HASH[sig as usize] = FNSIG_SCRATCH_RET_HASH
     FNSIG_EFF[sig as usize] = FNSIG_SCRATCH_EFF
     var pi: i64 = 0
-    while pi < 16 {
-        let base = sig * 16 + pi
+    while pi < 32 {
+        let base = sig * 32 + pi
         if pi < FNSIG_SCRATCH_ARITY {
             FNSIG_PARAM_TY[base as usize] = FNSIG_SCRATCH_PARAM_TY[pi as usize]
             FNSIG_PARAM_HASH[base as usize] = FNSIG_SCRATCH_PARAM_HASH[pi as usize]
@@ -7785,11 +7789,11 @@ fn fnsig_intern_scratch() -> i64 with Mut, Panic {
 fn scan_fn_type_signature(p0: i64) with IO, Mut, Panic, Div {
     var p = p0 + 1
     let depth = FNSIG_SCAN_DEPTH
-    let tmp_base = depth * 16
+    let tmp_base = depth * 32
     if depth < 15 { FNSIG_SCAN_DEPTH = depth + 1 }
     var arity: i64 = 0
     var i: i64 = 0
-    while i < 16 {
+    while i < 32 {
         FNSIG_TMP_PARAM_TY[(tmp_base + i) as usize] = 0
         FNSIG_TMP_PARAM_HASH[(tmp_base + i) as usize] = 0
         i = i + 1
@@ -7798,7 +7802,7 @@ fn scan_fn_type_signature(p0: i64) with IO, Mut, Panic, Div {
         p = p + 1
         while TK[p as usize] != 7 && TK[p as usize] != 0 {
             scan_type(p)
-            if arity < 16 {
+            if arity < 32 {
                 FNSIG_TMP_PARAM_TY[(tmp_base + arity) as usize] = SCAN_TY
                 FNSIG_TMP_PARAM_HASH[(tmp_base + arity) as usize] = SCAN_TY_HASH
             }
@@ -7840,7 +7844,7 @@ fn scan_fn_type_signature(p0: i64) with IO, Mut, Panic, Div {
     FNSIG_SCRATCH_RET_TY = ret_ty
     FNSIG_SCRATCH_RET_HASH = ret_hash
     i = 0
-    while i < 16 {
+    while i < 32 {
         if i < arity {
             FNSIG_SCRATCH_PARAM_TY[i as usize] = FNSIG_TMP_PARAM_TY[(tmp_base + i) as usize]
             FNSIG_SCRATCH_PARAM_HASH[i as usize] = FNSIG_TMP_PARAM_HASH[(tmp_base + i) as usize]
@@ -7851,6 +7855,7 @@ fn scan_fn_type_signature(p0: i64) with IO, Mut, Panic, Div {
         i = i + 1
     }
     FNSIG_SCAN_DEPTH = depth
+    if arity > 32 { tc_error_hard(p0, "function types accept at most 32 parameters") }
     SCAN_TY = 9
     SCAN_TY_HASH = fnsig_intern_scratch()
     SCAN_TY_NEXT = p
@@ -7859,11 +7864,11 @@ fn scan_fn_type_signature(p0: i64) with IO, Mut, Panic, Div {
 fn fnsig_from_decl_name_tok(name_tok: i64) -> i64 with IO, Mut, Panic, Div {
     var p = name_tok + 1
     let depth = FNSIG_SCAN_DEPTH
-    let tmp_base = depth * 16
+    let tmp_base = depth * 32
     if depth < 15 { FNSIG_SCAN_DEPTH = depth + 1 }
     var arity: i64 = 0
     var i: i64 = 0
-    while i < 16 {
+    while i < 32 {
         FNSIG_TMP_PARAM_TY[(tmp_base + i) as usize] = 0
         FNSIG_TMP_PARAM_HASH[(tmp_base + i) as usize] = 0
         i = i + 1
@@ -7876,7 +7881,7 @@ fn fnsig_from_decl_name_tok(name_tok: i64) -> i64 with IO, Mut, Panic, Div {
                 if TK[p as usize] == 43 {
                     p = p + 1
                     scan_type(p)
-                    if arity < 16 {
+                    if arity < 32 {
                         FNSIG_TMP_PARAM_TY[(tmp_base + arity) as usize] = SCAN_TY
                         FNSIG_TMP_PARAM_HASH[(tmp_base + arity) as usize] = SCAN_TY_HASH
                     }
@@ -7913,7 +7918,7 @@ fn fnsig_from_decl_name_tok(name_tok: i64) -> i64 with IO, Mut, Panic, Div {
     FNSIG_SCRATCH_RET_HASH = ret_hash
     FNSIG_SCRATCH_EFF = 0
     i = 0
-    while i < 16 {
+    while i < 32 {
         if i < arity {
             FNSIG_SCRATCH_PARAM_TY[i as usize] = FNSIG_TMP_PARAM_TY[(tmp_base + i) as usize]
             FNSIG_SCRATCH_PARAM_HASH[i as usize] = FNSIG_TMP_PARAM_HASH[(tmp_base + i) as usize]
@@ -18639,11 +18644,12 @@ fn compile_primary() with IO, Mut, Panic, Div {
         }
         let nparams = VAR_COUNT  // user params only
         // Save closure's param types + ret type for FNSIG construction
+        if nparams > 32 { tc_error_hard(EP, "closure signatures accept at most 32 parameters") }
         CL_FNSIG_NPARAMS[(CL_DEPTH - 1) as usize] = nparams
         var cl_pi: i64 = 0
-        while cl_pi < nparams {
-            CL_FNSIG_PARAM_TY[((CL_DEPTH - 1) * 16 + cl_pi) as usize] = VAR_TY[cl_pi as usize]
-            CL_FNSIG_PARAM_TH[((CL_DEPTH - 1) * 16 + cl_pi) as usize] = VAR_TY_HASH[cl_pi as usize]
+        while cl_pi < nparams && cl_pi < 32 {
+            CL_FNSIG_PARAM_TY[((CL_DEPTH - 1) * 32 + cl_pi) as usize] = VAR_TY[cl_pi as usize]
+            CL_FNSIG_PARAM_TH[((CL_DEPTH - 1) * 32 + cl_pi) as usize] = VAR_TY_HASH[cl_pi as usize]
             cl_pi = cl_pi + 1
         }
         CL_FNSIG_RET_TY[(CL_DEPTH - 1) as usize] = CURRENT_RET_TY
@@ -18828,10 +18834,10 @@ fn compile_primary() with IO, Mut, Panic, Div {
         FNSIG_SCRATCH_RET_HASH = CL_FNSIG_RET_HASH[CL_DEPTH as usize]
         FNSIG_SCRATCH_EFF = CL_FNSIG_EFF[CL_DEPTH as usize]
         svi = 0
-        while svi < 16 {
+        while svi < 32 {
             if svi < FNSIG_SCRATCH_ARITY {
-                FNSIG_SCRATCH_PARAM_TY[svi as usize] = CL_FNSIG_PARAM_TY[(CL_DEPTH * 16 + svi) as usize]
-                FNSIG_SCRATCH_PARAM_HASH[svi as usize] = CL_FNSIG_PARAM_TH[(CL_DEPTH * 16 + svi) as usize]
+                FNSIG_SCRATCH_PARAM_TY[svi as usize] = CL_FNSIG_PARAM_TY[(CL_DEPTH * 32 + svi) as usize]
+                FNSIG_SCRATCH_PARAM_HASH[svi as usize] = CL_FNSIG_PARAM_TH[(CL_DEPTH * 32 + svi) as usize]
             } else {
                 FNSIG_SCRATCH_PARAM_TY[svi as usize] = 0
                 FNSIG_SCRATCH_PARAM_HASH[svi as usize] = 0
@@ -43337,11 +43343,12 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
             }
         }
         let nparams_a = VAR_COUNT
+        if nparams_a > 32 { tc_error_hard(EP, "closure signatures accept at most 32 parameters") }
         CL_FNSIG_NPARAMS[(CL_DEPTH - 1) as usize] = nparams_a
         var cl_pi_a: i64 = 0
-        while cl_pi_a < nparams_a {
-            CL_FNSIG_PARAM_TY[((CL_DEPTH - 1) * 16 + cl_pi_a) as usize] = VAR_TY[cl_pi_a as usize]
-            CL_FNSIG_PARAM_TH[((CL_DEPTH - 1) * 16 + cl_pi_a) as usize] = VAR_TY_HASH[cl_pi_a as usize]
+        while cl_pi_a < nparams_a && cl_pi_a < 32 {
+            CL_FNSIG_PARAM_TY[((CL_DEPTH - 1) * 32 + cl_pi_a) as usize] = VAR_TY[cl_pi_a as usize]
+            CL_FNSIG_PARAM_TH[((CL_DEPTH - 1) * 32 + cl_pi_a) as usize] = VAR_TY_HASH[cl_pi_a as usize]
             cl_pi_a = cl_pi_a + 1
         }
         CL_FNSIG_RET_TY[(CL_DEPTH - 1) as usize] = CURRENT_RET_TY
@@ -43483,10 +43490,10 @@ fn compile_primary_a64() with IO, Mut, Panic, Div {
         FNSIG_SCRATCH_RET_HASH = CL_FNSIG_RET_HASH[CL_DEPTH as usize]
         FNSIG_SCRATCH_EFF = CL_FNSIG_EFF[CL_DEPTH as usize]
         svi_a = 0
-        while svi_a < 16 {
+        while svi_a < 32 {
             if svi_a < FNSIG_SCRATCH_ARITY {
-                FNSIG_SCRATCH_PARAM_TY[svi_a as usize] = CL_FNSIG_PARAM_TY[(CL_DEPTH * 16 + svi_a) as usize]
-                FNSIG_SCRATCH_PARAM_HASH[svi_a as usize] = CL_FNSIG_PARAM_TH[(CL_DEPTH * 16 + svi_a) as usize]
+                FNSIG_SCRATCH_PARAM_TY[svi_a as usize] = CL_FNSIG_PARAM_TY[(CL_DEPTH * 32 + svi_a) as usize]
+                FNSIG_SCRATCH_PARAM_HASH[svi_a as usize] = CL_FNSIG_PARAM_TH[(CL_DEPTH * 32 + svi_a) as usize]
             } else {
                 FNSIG_SCRATCH_PARAM_TY[svi_a as usize] = 0
                 FNSIG_SCRATCH_PARAM_HASH[svi_a as usize] = 0

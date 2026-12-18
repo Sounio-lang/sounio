@@ -1,0 +1,1 @@
+Bootstrap contributors can now write binary and octal i64 literals in L2 using 0b or 0B and 0o or 0O. Underscores are accepted between valid digits, and out-of-range signed magnitudes are rejected before emission.

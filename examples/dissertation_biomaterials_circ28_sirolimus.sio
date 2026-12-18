@@ -1,0 +1,152 @@
+// examples/dissertation_biomaterials_circ28_sirolimus.sio
+//
+// Crown-Jewel Dissertation Showcase:
+//   Bioresorbable Scaffold Hydrolysis + Percolation Mechanics (stdlib/biomaterials)
+//   × 28-Organ Closed-Circulation Human Sirolimus PBPK (stdlib/darwin_pbpk/circ28)
+//
+// Compares PLLA, PLGA 75:25, and PLGA 50:50 coronary bioresorbable scaffolds
+// loaded with D_0 = 0.392 mg (392 ug) Sirolimus over a 90-day (2160 h) horizon:
+//   1. End-to-end 3-pool mass balance (Polymer + 28-Organ Circ + Eliminated = D_0)
+//   2. Organ-level PK (arterial, coronary/heart, brain, liver, kidney, adipose)
+//   3. Cross-domain GUM 1st-order variance attribution (polymer vs CYP3A4 CL)
+//   4. Joint Mechanical + Acidosis + 28-Organ Systemic Toxicity Safety Gate
+
+use math::pure::{abs, is_finite}
+use darwin_pbpk::circ28::{Circ28Params, Circ28Sys, circ28_sys_zero}
+use darwin_pbpk::circ28_nl::{nl28_sys_zero}
+use biomaterials::hydrolytic_degradation::{PolymerKind}
+use biomaterials::circ28_sirolimus_coupling::{
+    SirolimusCirc28Spec, JointScaffoldCirc28Report,
+    calibrated_sirolimus_scaffold_dose_mg, calibrated_polymer_k_hyd,
+    sir_circ28_init_base_pbpk, sir_circ28_coronary_preset,
+    sir_circ28_coronary_cov_default, evaluate_sir_circ28_joint_safety,
+    sir_circ28_organ_name, joint_verdict_name
+}
+
+fn print_sci_16(v: f64) with Mut, Div, Panic, IO {
+    if !is_finite(v) { print("nan"); return () }
+    if v == 0.0 { print("0.0000000000000000e+0"); return () }
+    var x = v
+    if x < 0.0 {
+        print("-")
+        x = 0.0 - x
+    }
+    var exp10: i64 = 0
+    while x >= 10.0 {
+        x = x / 10.0
+        exp10 = exp10 + 1
+    }
+    while x < 1.0 {
+        x = x * 10.0
+        exp10 = exp10 - 1
+    }
+    var ip = x as i64
+    if ip >= 10 { ip = 9 }
+    print(ip)
+    print(".")
+    var frac = x - (ip as f64)
+    if frac < 0.0 { frac = 0.0 }
+    var k: i64 = 0
+    while k < 16 {
+        frac = frac * 10.0
+        var d = frac as i64
+        if d < 0 { d = 0 }
+        if d > 9 { d = 9 }
+        print(d)
+        frac = frac - (d as f64)
+        k = k + 1
+    }
+    if exp10 >= 0 {
+        print("e+")
+        print(exp10)
+    } else {
+        print("e")
+        print(exp10)
+    }
+}
+
+fn emit_polymer_showcase(
+    label: string,
+    sp: &SirolimusCirc28Spec,
+    base_pbpk: Circ28Params,
+    sysc: &!Circ28Sys,
+    t_end_days: f64
+) -> JointScaffoldCirc28Report with Mut, Div, Panic, IO {
+    let cov = sir_circ28_coronary_cov_default(sp, base_pbpk.clint)
+    let rep = evaluate_sir_circ28_joint_safety(sp, base_pbpk, &cov, sysc, t_end_days)
+
+    println("----------------------------------------------------------------------")
+    print("POLYMER: "); println(label)
+    print("  verdict          = "); print(joint_verdict_name(rep.verdict)); print(" (code="); print(rep.verdict_code); print(", mask="); print(rep.failure_mask); println(")")
+    print("  accepted         = "); println(rep.accepted)
+    print("  fail_flags       = acid:"); print(rep.fail_acidosis); print(" mech:"); print(rep.fail_mechanics); print(" tox:"); println(rep.fail_toxicity)
+    print("  pH_min           = "); print(rep.ph_min_nom); print("  (L95="); print(rep.ph_min_lower95); println(")")
+    print("  E_min (MPa)      = "); print(rep.e_min_nom_mpa); print("  (L95="); print(rep.e_min_lower95_mpa); print(", E_crit="); print(rep.e_load_min_mpa); println(")")
+    print("  M_polymer_end_mg = "); print(rep.m_polymer_end_mg); print("  M_circ28_end_mg="); print(rep.m_circ28_end_mg); print("  M_elim_end_mg="); println(rep.m_eliminated_end_mg)
+    print("  released_frac    = "); println(rep.fraction_released_end)
+    print("  3pool_mass_rel   = "); print_sci_16(rep.max_3pool_mass_rel_err); print("\n")
+    print("  poly_mass_rel    = "); print_sci_16(rep.max_poly_mass_rel_err); print("\n")
+    print("  brain/art Cmax   = "); print(rep.brain_blood_cmax_ratio); print("  brain/art AUC="); println(rep.brain_blood_auc_ratio)
+    println("  Organs (Cmax ng/mL, U95, Tmax h, AUC ng*h/mL +- SD | GUM AUC% [Poly vs CL] | GUM Cmax% [k_hyd, f_burst, l_char, dose, CL_hep]):")
+
+    var k: i32 = 0
+    while k < 6 {
+        let off = (k * 5) as usize
+        print("    "); print(sir_circ28_organ_name(k))
+        print(": Cmax="); print(rep.cmax_nom_ng_ml[k])
+        print(" U95="); print(rep.cmax_u95_ng_ml[k])
+        print(" Tmax_h="); print(rep.tmax_nom_hours[k])
+        print(" AUC="); print(rep.auc_nom_ng_h_ml[k])
+        print(" +- "); print(rep.auc_sd_ng_h_ml[k])
+        print(" | AUC%[Poly="); print(rep.auc_polymer_share_pct[k])
+        print(", CL="); print(rep.auc_cl_hep_share_pct[k])
+        print("] | Cmax%[k="); print(rep.cmax_var_share_pct[off])
+        print(", fb="); print(rep.cmax_var_share_pct[off + 1])
+        print(", L="); print(rep.cmax_var_share_pct[off + 2])
+        print(", D="); print(rep.cmax_var_share_pct[off + 3])
+        print(", CL="); print(rep.cmax_var_share_pct[off + 4])
+        println("]")
+        k = k + 1
+    }
+    rep
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic, Epistemic {
+    println("======================================================================")
+    println("  DISSERTATION SHOWCASE: Biomaterials x 28-Organ circ28 Sirolimus PBPK")
+    println("  Cypher-class scaffold load D_0 = 0.392 mg (392 ug), Horizon = 90 d")
+    println("======================================================================")
+
+    let cal_dose: Knowledge[f64, ε=0.92] = Knowledge(0.392, ε=0.92)
+    let cal_k_plla: Knowledge[f64, ε=0.90] = Knowledge(2.2e-4, ε=0.90)
+    let d0_checked = calibrated_sirolimus_scaffold_dose_mg(cal_dose)
+    let _k_checked = calibrated_polymer_k_hyd(cal_k_plla)
+
+    var sysn = nl28_sys_zero()
+    var sysc = circ28_sys_zero()
+    let base_pbpk = sir_circ28_init_base_pbpk(&!sysn)
+
+    var sp_plla = sir_circ28_coronary_preset(PolymerKind::PLLA, 120.0, 210.0)
+    sp_plla.dose_mg = d0_checked
+    let r_plla = emit_polymer_showcase("PLLA", &sp_plla, base_pbpk, &!sysc, 90.0)
+
+    var sp_plga75 = sir_circ28_coronary_preset(PolymerKind::PLGA_75_25, 90.0, 155.0)
+    sp_plga75.dose_mg = d0_checked
+    let r_plga75 = emit_polymer_showcase("PLGA_75_25", &sp_plga75, base_pbpk, &!sysc, 90.0)
+
+    var sp_plga50 = sir_circ28_coronary_preset(PolymerKind::PLGA_50_50, 50.0, 88.0)
+    sp_plga50.dose_mg = d0_checked
+    let r_plga50 = emit_polymer_showcase("PLGA_50_50", &sp_plga50, base_pbpk, &!sysc, 90.0)
+
+    if !r_plla.accepted || r_plla.verdict_code != 0 { return 1 }
+    if !r_plga75.accepted || r_plga75.verdict_code != 0 { return 2 }
+    if r_plga50.accepted || r_plga50.failure_mask != 7 { return 3 }
+    if r_plga50.ph_min_nom >= 4.0 { return 4 }
+    if r_plla.max_3pool_mass_rel_err >= 1.0e-11 { return 5 }
+    if r_plga75.max_3pool_mass_rel_err >= 1.0e-11 { return 6 }
+    if r_plga50.max_3pool_mass_rel_err >= 1.0e-11 { return 7 }
+
+    println("----------------------------------------------------------------------")
+    println("DISSERTATION_BIOMATERIALS_CIRC28_SIROLIMUS_PASS")
+    0
+}

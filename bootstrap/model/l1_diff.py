@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,7 +29,7 @@ def run(program, data, *args):
 
 def require(condition, message):
     if not condition:
-        raise SystemExit(f"l1_diff: FAIL: {message}")
+        raise SystemExit(f"{Path(sys.argv[0]).stem}: FAIL: {message}")
 
 
 def witnesses():
@@ -102,6 +103,24 @@ def check_vm_fault(vm, l10_image, image_path):
     print("L1_VM_FAULT_CONTROL_PASS bounds diagnostic rejected")
 
 
+def build_l1(work, source):
+    vm = MODEL / "sporos_vm"
+    checker = MODEL / "spr1_check"
+    seed = work / "seed-a"
+    seed.write_bytes((ROOT / "bootstrap/roots/a/seed-a").read_bytes())
+    seed.chmod(0o700)
+    rc, l10 = run(seed, (SPOROS / "l1-0.hex").read_bytes())
+    require(rc == 0 and l10.startswith(b"SPR1"), "seed-a did not build L1₀")
+    l10_image = work / "l1-0.spb"
+    l10_image.write_bytes(l10)
+    rc, l1 = run(vm, source, l10_image, MEMORY)
+    require(rc == 0 and l1.startswith(b"SPR1"), "L1₀ refused L1 source")
+    require(run(checker, l1)[0] == 0, "spr1_check refused the L1 image")
+    l1_image = work / "l1.spb"
+    l1_image.write_bytes(l1)
+    return l10_image, l1_image
+
+
 def main():
     source_path = SPOROS / "l1.sexp"
     require(source_path.is_file(), "missing L1 source")
@@ -112,22 +131,11 @@ def main():
     )
     oracle = FORMAL / ".lake/build/bin/sporos-asm1"
     vm = MODEL / "sporos_vm"
-    checker = MODEL / "spr1_check"
     with tempfile.TemporaryDirectory(prefix="sporos-l1-") as directory:
         work = Path(directory)
-        seed = work / "seed-a"
-        seed.write_bytes((ROOT / "bootstrap/roots/a/seed-a").read_bytes())
-        seed.chmod(0o700)
-        rc, l10 = run(seed, (SPOROS / "l1-0.hex").read_bytes())
-        require(rc == 0 and l10.startswith(b"SPR1"), "seed-a did not build L1₀")
-        l10_image = work / "l1-0.spb"
-        l10_image.write_bytes(l10)
-        rc, l1 = run(vm, source, l10_image, MEMORY)
-        require(rc == 0 and l1.startswith(b"SPR1"), "L1₀ refused L1 source")
-        require(run(checker, l1)[0] == 0, "spr1_check refused the L1 image")
+        l10_image, l1_image = build_l1(work, source)
+        l1 = l1_image.read_bytes()
         require(run(oracle, source) == (0, l1), "Lean disagrees on the L1 image")
-        l1_image = work / "l1.spb"
-        l1_image.write_bytes(l1)
         check_vm_fault(vm, l10_image, work / "vm-fault.spb")
         accepted = refused = 0
         tests = chain(((name, None, text) for name, text in witnesses()), regressions())

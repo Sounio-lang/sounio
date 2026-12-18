@@ -1,0 +1,559 @@
+// stdlib/biomaterials/drug_release_pbpk.sio — Triphasic Drug-Eluting Scaffold × Local/Systemic PBPK
+//
+// Couples hydrolytic_degradation.sio (Ce, Cs, Cm, Mn(t), p(t)) to a triphasic
+// drug release + 2-compartment local-interstitial (V_local) & systemic-plasma
+// (V_plasma) PBPK RK4 solver:
+//   - Phase I:   rapid surface desorption burst (k_burst * M_surf)
+//   - Phase II:  pore-percolation Fickian diffusion (D_drug0 * (p/p0)^1.5 / L_char^2 * M_matrix)
+//   - Phase III: autocatalytic late bulk-erosion dump triggered as M_n(t) -> M_n,crit
+//
+// Enforces exact drug mass conservation |M_surf + M_matrix + V_local*C_local +
+// V_plasma*C_plasma + M_cleared_sys - D_0| / D_0 <= 1e-12, propagates 4x4
+// covariance (sigma_dose, sigma_k_autocat, sigma_L_char, sigma_CL_sys) via
+// epistemic::covariance::cov_propagate_general, and enforces fail-closed
+// DrugReleaseSafetyVerdict + strict assert_drug_release_safe refusal.
+
+use math::pure::{abs, exp, is_finite, max, min, sqrt}
+use epistemic::covariance::{
+    CovarianceMatrix, cov_new, cov_set, cov_get, cov_propagate_general, cov_is_valid
+}
+use biomaterials::hydrolytic_degradation::{
+    PolymerProperties, ScaffoldSpec, HydrolysisRhs,
+    scaffold_spec_is_valid, hydrolysis_rhs, molecular_weight_mn_mw
+}
+
+pub fn drug_z95_one_sided() -> f64 { 1.6448536269514722 }
+pub fn drug_mass_balance_tol() -> f64 { 1.0e-12 }
+
+pub enum DrugReleaseSafetyVerdict {
+    AcceptedTherapeuticWindow,
+    RefusedInitialBurstToxicity,
+    RefusedLateErosionToxicDump,
+    RefusedSubtherapeuticWindow,
+    RefusedInvalidDrugState,
+    RefusedDrugMassBalanceDrift,
+}
+
+pub fn drug_verdict_code(v: DrugReleaseSafetyVerdict) -> i64 {
+    if v == DrugReleaseSafetyVerdict::AcceptedTherapeuticWindow { return 0 }
+    if v == DrugReleaseSafetyVerdict::RefusedInitialBurstToxicity { return 1 }
+    if v == DrugReleaseSafetyVerdict::RefusedLateErosionToxicDump { return 2 }
+    if v == DrugReleaseSafetyVerdict::RefusedSubtherapeuticWindow { return 3 }
+    if v == DrugReleaseSafetyVerdict::RefusedInvalidDrugState { return 4 }
+    5
+}
+
+pub struct DrugElutingScaffoldSpec {
+    pub scaffold: ScaffoldSpec,
+    pub dose_mg: f64,
+    pub f_burst: f64,
+    pub k_burst_per_day: f64,
+    pub d_drug0_mm2_day: f64,
+    pub k_erode_max_per_day: f64,
+    pub v_local_l: f64,
+    pub v_plasma_l: f64,
+    pub k_abs_per_day: f64,
+    pub cl_sys_l_day: f64,
+    pub mec_local_mg_l: f64,
+    pub mtc_local_mg_l: f64,
+    pub mtc_plasma_mg_l: f64,
+    pub t_early_cutoff_days: f64,
+    pub t_eff_start_days: f64,
+    pub t_eff_end_days: f64,
+}
+
+pub fn drug_spec_new(
+    scaffold: ScaffoldSpec,
+    dose_mg: f64,
+    f_burst: f64,
+    k_burst_per_day: f64,
+    d_drug0_mm2_day: f64,
+    k_erode_max_per_day: f64,
+    v_local_l: f64,
+    v_plasma_l: f64,
+    k_abs_per_day: f64,
+    cl_sys_l_day: f64,
+    mec_local_mg_l: f64,
+    mtc_local_mg_l: f64,
+    mtc_plasma_mg_l: f64,
+    t_early_cutoff_days: f64,
+    t_eff_start_days: f64,
+    t_eff_end_days: f64
+) -> DrugElutingScaffoldSpec {
+    DrugElutingScaffoldSpec {
+        scaffold: scaffold,
+        dose_mg: dose_mg,
+        f_burst: f_burst,
+        k_burst_per_day: k_burst_per_day,
+        d_drug0_mm2_day: d_drug0_mm2_day,
+        k_erode_max_per_day: k_erode_max_per_day,
+        v_local_l: v_local_l,
+        v_plasma_l: v_plasma_l,
+        k_abs_per_day: k_abs_per_day,
+        cl_sys_l_day: cl_sys_l_day,
+        mec_local_mg_l: mec_local_mg_l,
+        mtc_local_mg_l: mtc_local_mg_l,
+        mtc_plasma_mg_l: mtc_plasma_mg_l,
+        t_early_cutoff_days: t_early_cutoff_days,
+        t_eff_start_days: t_eff_start_days,
+        t_eff_end_days: t_eff_end_days,
+    }
+}
+
+pub fn drug_spec_is_valid(sp: &DrugElutingScaffoldSpec) -> bool {
+    if !scaffold_spec_is_valid(&(*sp).scaffold) { return false }
+    if !is_finite((*sp).dose_mg) || !is_finite((*sp).f_burst) || !is_finite((*sp).k_burst_per_day) { return false }
+    if !is_finite((*sp).d_drug0_mm2_day) || !is_finite((*sp).k_erode_max_per_day) { return false }
+    if !is_finite((*sp).v_local_l) || !is_finite((*sp).v_plasma_l) { return false }
+    if !is_finite((*sp).k_abs_per_day) || !is_finite((*sp).cl_sys_l_day) { return false }
+    if !is_finite((*sp).mec_local_mg_l) || !is_finite((*sp).mtc_local_mg_l) || !is_finite((*sp).mtc_plasma_mg_l) { return false }
+    if !is_finite((*sp).t_early_cutoff_days) || !is_finite((*sp).t_eff_start_days) || !is_finite((*sp).t_eff_end_days) { return false }
+    if (*sp).dose_mg <= 0.0 || (*sp).f_burst < 0.0 || (*sp).f_burst > 1.0 { return false }
+    if (*sp).k_burst_per_day < 0.0 || (*sp).d_drug0_mm2_day < 0.0 || (*sp).k_erode_max_per_day < 0.0 { return false }
+    if (*sp).v_local_l <= 0.0 || (*sp).v_plasma_l <= 0.0 || (*sp).k_abs_per_day < 0.0 || (*sp).cl_sys_l_day < 0.0 { return false }
+    if (*sp).mec_local_mg_l < 0.0 || (*sp).mtc_local_mg_l <= (*sp).mec_local_mg_l || (*sp).mtc_plasma_mg_l <= 0.0 { return false }
+    if (*sp).t_early_cutoff_days <= 0.0 || (*sp).t_eff_start_days < 0.0 || (*sp).t_eff_end_days <= (*sp).t_eff_start_days { return false }
+    true
+}
+
+struct DrugPbpkState {
+    ce: f64,
+    cs: f64,
+    cm: f64,
+    ccl: f64,
+    m_surf: f64,
+    m_matrix: f64,
+    m_local: f64,
+    m_plasma: f64,
+    m_cleared_sys: f64,
+}
+
+fn drug_pbpk_rhs(
+    sp: &DrugElutingScaffoldSpec,
+    st: &DrugPbpkState,
+    ctot0: f64,
+    ce0: f64,
+    dp0: f64
+) -> DrugPbpkState with Mut, Div, Panic {
+    let pr = hydrolysis_rhs(&(*sp).scaffold, (*st).ce, (*st).cs, (*st).cm, ctot0, ce0)
+    let r_oligo = 0.0 - pr.d_cs
+
+    let ce_c = min(max(0.0, (*st).ce), ce0)
+    let cs_c = max(0.0, (*st).cs)
+    let p0 = (*sp).scaffold.p0
+    var p = 1.0 - (1.0 - p0) * (cs_c / ctot0)
+    if p < p0 { p = p0 }
+    if p > 0.9999 { p = 0.9999 }
+
+    let s = max(0.0, 1.0 - ce_c / ce0)
+    let mn_t = ((*sp).scaffold.mn0_kg_mol * (cs_c / ctot0)) / (1.0 + dp0 * s)
+    let mn_crit = (*sp).scaffold.polymer.mn_crit_kg_mol
+    var arg = (mn_t - 1.35 * mn_crit) / (0.20 * mn_crit)
+    if arg < -60.0 { arg = -60.0 }
+    if arg > 60.0 { arg = 60.0 }
+    let s_erode = 1.0 / (1.0 + exp(arg))
+
+    let ms_c = max(0.0, (*st).m_surf)
+    let mm_c = max(0.0, (*st).m_matrix)
+    let ml_c = max(0.0, (*st).m_local)
+    let mp_c = max(0.0, (*st).m_plasma)
+
+    let r_burst = (*sp).k_burst_per_day * ms_c
+    let rp = p / p0
+    let l_c = (*sp).scaffold.l_char_mm
+    let k_diff_drug = ((*sp).d_drug0_mm2_day * (rp * sqrt(rp))) / (l_c * l_c)
+    let r_diff = k_diff_drug * mm_c
+    let k_erode = (*sp).k_erode_max_per_day * s_erode + 2.0 * (r_oligo / ctot0)
+    let r_erode = k_erode * mm_c
+
+    let r_abs = (*sp).k_abs_per_day * ml_c
+    let r_sys_cl = ((*sp).cl_sys_l_day / (*sp).v_plasma_l) * mp_c
+
+    DrugPbpkState {
+        ce: pr.d_ce,
+        cs: pr.d_cs,
+        cm: pr.d_cm,
+        ccl: pr.d_ccl,
+        m_surf: 0.0 - r_burst,
+        m_matrix: 0.0 - (r_diff + r_erode),
+        m_local: (r_burst + r_diff + r_erode) - r_abs,
+        m_plasma: r_abs - r_sys_cl,
+        m_cleared_sys: r_sys_cl,
+    }
+}
+
+fn add_scaled_state(a: &DrugPbpkState, b: &DrugPbpkState, h: f64) -> DrugPbpkState {
+    DrugPbpkState {
+        ce: (*a).ce + h * (*b).ce,
+        cs: (*a).cs + h * (*b).cs,
+        cm: (*a).cm + h * (*b).cm,
+        ccl: (*a).ccl + h * (*b).ccl,
+        m_surf: (*a).m_surf + h * (*b).m_surf,
+        m_matrix: (*a).m_matrix + h * (*b).m_matrix,
+        m_local: (*a).m_local + h * (*b).m_local,
+        m_plasma: (*a).m_plasma + h * (*b).m_plasma,
+        m_cleared_sys: (*a).m_cleared_sys + h * (*b).m_cleared_sys,
+    }
+}
+
+pub struct DrugPbpkSummary {
+    pub valid: bool,
+    pub c_local_early_max: f64,
+    pub c_local_late_max: f64,
+    pub t_at_late_max_days: f64,
+    pub c_local_window_min: f64,
+    pub c_plasma_early_max: f64,
+    pub c_plasma_max: f64,
+    pub delta_drug_mass_rel: f64,
+    pub delta_poly_mass_rel: f64,
+    pub mn_end_kg_mol: f64,
+    pub fraction_released_end: f64,
+}
+
+fn empty_drug_summary() -> DrugPbpkSummary {
+    DrugPbpkSummary {
+        valid: false,
+        c_local_early_max: 0.0,
+        c_local_late_max: 0.0,
+        t_at_late_max_days: 0.0,
+        c_local_window_min: 0.0,
+        c_plasma_early_max: 0.0,
+        c_plasma_max: 0.0,
+        delta_drug_mass_rel: 1.0,
+        delta_poly_mass_rel: 1.0,
+        mn_end_kg_mol: 0.0,
+        fraction_released_end: 0.0,
+    }
+}
+
+pub fn simulate_drug_release_pbpk(
+    sp: &DrugElutingScaffoldSpec,
+    t_end_days: f64,
+    n_steps: i64
+) -> DrugPbpkSummary with Mut, Div, Panic {
+    if !drug_spec_is_valid(sp) || !is_finite(t_end_days) || t_end_days <= 0.0 || n_steps < 1 {
+        return empty_drug_summary()
+    }
+    let m_unit = (*sp).scaffold.polymer.unit_mass_g_mol
+    let m0 = (1.0 - (*sp).scaffold.p0) * (*sp).scaffold.polymer.density_g_l
+    let ctot0 = m0 / m_unit
+    let dp0 = ((*sp).scaffold.mn0_kg_mol * 1000.0) / m_unit
+    let ce0 = ctot0 * (1.0 - 1.0 / dp0)
+    let dt = t_end_days / (n_steps as f64)
+
+    var st = DrugPbpkState {
+        ce: ce0,
+        cs: ctot0,
+        cm: 0.0,
+        ccl: 0.0,
+        m_surf: (*sp).f_burst * (*sp).dose_mg,
+        m_matrix: (1.0 - (*sp).f_burst) * (*sp).dose_mg,
+        m_local: 0.0,
+        m_plasma: 0.0,
+        m_cleared_sys: 0.0,
+    }
+
+    var c_loc_early = 0.0
+    var c_loc_late = 0.0
+    var t_late_max = 0.0
+    var c_loc_win_min = 1.0e18
+    var win_seen = false
+    var c_pla_early = 0.0
+    var c_pla_max = 0.0
+    var max_drug_err = 0.0
+    var max_poly_err = 0.0
+    var mn_end = (*sp).scaffold.mn0_kg_mol
+
+    var step: i64 = 0
+    while step <= n_steps {
+        let t = (step as f64) * dt
+        let cl = st.m_local / (*sp).v_local_l
+        let cp = st.m_plasma / (*sp).v_plasma_l
+
+        if t <= (*sp).t_early_cutoff_days + 1.0e-12 {
+            if cl > c_loc_early { c_loc_early = cl }
+            if cp > c_pla_early { c_pla_early = cp }
+        } else {
+            if cl > c_loc_late {
+                c_loc_late = cl
+                t_late_max = t
+            }
+        }
+        if cp > c_pla_max { c_pla_max = cp }
+
+        if t >= (*sp).t_eff_start_days - 1.0e-12 && t <= (*sp).t_eff_end_days + 1.0e-12 {
+            if !win_seen || cl < c_loc_win_min {
+                c_loc_win_min = cl
+                win_seen = true
+            }
+        }
+
+        let d_tot = st.m_surf + st.m_matrix + st.m_local + st.m_plasma + st.m_cleared_sys
+        let d_err = abs(d_tot - (*sp).dose_mg) / (*sp).dose_mg
+        if d_err > max_drug_err { max_drug_err = d_err }
+
+        let p_tot = m_unit * (st.cs + st.cm + st.ccl)
+        let p_err = abs(p_tot - m0) / m0
+        if p_err > max_poly_err { max_poly_err = p_err }
+
+        let s = max(0.0, 1.0 - st.ce / ce0)
+        if step > 0 {
+            let (m1, _m2, _d1) = molecular_weight_mn_mw((*sp).scaffold.mn0_kg_mol, (*sp).scaffold.mw0_kg_mol, dp0, st.cs / ctot0, s)
+            mn_end = m1
+        }
+
+        if step == n_steps { break }
+        let k1 = drug_pbpk_rhs(sp, &st, ctot0, ce0, dp0)
+        let s2 = add_scaled_state(&st, &k1, 0.5 * dt)
+        let k2 = drug_pbpk_rhs(sp, &s2, ctot0, ce0, dp0)
+        let s3 = add_scaled_state(&st, &k2, 0.5 * dt)
+        let k3 = drug_pbpk_rhs(sp, &s3, ctot0, ce0, dp0)
+        let s4 = add_scaled_state(&st, &k3, dt)
+        let k4 = drug_pbpk_rhs(sp, &s4, ctot0, ce0, dp0)
+        let w = dt / 6.0
+        st = DrugPbpkState {
+            ce: st.ce + w * (k1.ce + 2.0 * k2.ce + 2.0 * k3.ce + k4.ce),
+            cs: st.cs + w * (k1.cs + 2.0 * k2.cs + 2.0 * k3.cs + k4.cs),
+            cm: st.cm + w * (k1.cm + 2.0 * k2.cm + 2.0 * k3.cm + k4.cm),
+            ccl: st.ccl + w * (k1.ccl + 2.0 * k2.ccl + 2.0 * k3.ccl + k4.ccl),
+            m_surf: st.m_surf + w * (k1.m_surf + 2.0 * k2.m_surf + 2.0 * k3.m_surf + k4.m_surf),
+            m_matrix: st.m_matrix + w * (k1.m_matrix + 2.0 * k2.m_matrix + 2.0 * k3.m_matrix + k4.m_matrix),
+            m_local: st.m_local + w * (k1.m_local + 2.0 * k2.m_local + 2.0 * k3.m_local + k4.m_local),
+            m_plasma: st.m_plasma + w * (k1.m_plasma + 2.0 * k2.m_plasma + 2.0 * k3.m_plasma + k4.m_plasma),
+            m_cleared_sys: st.m_cleared_sys + w * (k1.m_cleared_sys + 2.0 * k2.m_cleared_sys + 2.0 * k3.m_cleared_sys + k4.m_cleared_sys),
+        }
+        step = step + 1
+    }
+
+    if !win_seen { c_loc_win_min = 0.0 }
+    let frac_rel = 1.0 - (st.m_surf + st.m_matrix) / (*sp).dose_mg
+
+    DrugPbpkSummary {
+        valid: true,
+        c_local_early_max: c_loc_early,
+        c_local_late_max: c_loc_late,
+        t_at_late_max_days: t_late_max,
+        c_local_window_min: c_loc_win_min,
+        c_plasma_early_max: c_pla_early,
+        c_plasma_max: c_pla_max,
+        delta_drug_mass_rel: max_drug_err,
+        delta_poly_mass_rel: max_poly_err,
+        mn_end_kg_mol: mn_end,
+        fraction_released_end: frac_rel,
+    }
+}
+
+pub fn drug_param_cov(
+    sigma_dose: f64,
+    sigma_k_autocat: f64,
+    sigma_l_char: f64,
+    sigma_cl_sys: f64
+) -> CovarianceMatrix with Mut, Panic {
+    var cov = cov_new(4)
+    cov_set(&!cov, 0, 0, sigma_dose * sigma_dose)
+    cov_set(&!cov, 1, 1, sigma_k_autocat * sigma_k_autocat)
+    cov_set(&!cov, 2, 2, sigma_l_char * sigma_l_char)
+    cov_set(&!cov, 3, 3, sigma_cl_sys * sigma_cl_sys)
+    cov
+}
+
+fn perturb_drug_spec(sp: &DrugElutingScaffoldSpec, idx: i64, delta: f64) -> DrugElutingScaffoldSpec {
+    var poly = PolymerProperties {
+        kind: (*sp).scaffold.polymer.kind,
+        unit_mass_g_mol: (*sp).scaffold.polymer.unit_mass_g_mol,
+        density_g_l: (*sp).scaffold.polymer.density_g_l,
+        k1_per_day: (*sp).scaffold.polymer.k1_per_day,
+        k2_autocat: (*sp).scaffold.polymer.k2_autocat,
+        d_eff0_mm2_day: (*sp).scaffold.polymer.d_eff0_mm2_day,
+        crystallinity0: (*sp).scaffold.polymer.crystallinity0,
+        bulk_modulus_mpa: (*sp).scaffold.polymer.bulk_modulus_mpa,
+        mn_crit_kg_mol: (*sp).scaffold.polymer.mn_crit_kg_mol,
+        pka_oligomer: (*sp).scaffold.polymer.pka_oligomer,
+    }
+    var dose = (*sp).dose_mg
+    var l_c = (*sp).scaffold.l_char_mm
+    var cl = (*sp).cl_sys_l_day
+    if idx == 0 { dose = dose + delta }
+    else if idx == 1 { poly.k2_autocat = poly.k2_autocat + delta }
+    else if idx == 2 { l_c = l_c + delta }
+    else { cl = cl + delta }
+
+    let sc = ScaffoldSpec {
+        polymer: poly,
+        mn0_kg_mol: (*sp).scaffold.mn0_kg_mol,
+        mw0_kg_mol: (*sp).scaffold.mw0_kg_mol,
+        p0: (*sp).scaffold.p0,
+        l_char_mm: l_c,
+        tau_regen_days: (*sp).scaffold.tau_regen_days,
+        e_tissue_max_mpa: (*sp).scaffold.e_tissue_max_mpa,
+        e_load_min_mpa: (*sp).scaffold.e_load_min_mpa,
+    }
+    drug_spec_new(
+        sc, dose, (*sp).f_burst, (*sp).k_burst_per_day,
+        (*sp).d_drug0_mm2_day, (*sp).k_erode_max_per_day,
+        (*sp).v_local_l, (*sp).v_plasma_l, (*sp).k_abs_per_day, cl,
+        (*sp).mec_local_mg_l, (*sp).mtc_local_mg_l, (*sp).mtc_plasma_mg_l,
+        (*sp).t_early_cutoff_days, (*sp).t_eff_start_days, (*sp).t_eff_end_days
+    )
+}
+
+fn drug_param_val(sp: &DrugElutingScaffoldSpec, idx: i64) -> f64 {
+    if idx == 0 { return (*sp).dose_mg }
+    if idx == 1 { return (*sp).scaffold.polymer.k2_autocat }
+    if idx == 2 { return (*sp).scaffold.l_char_mm }
+    (*sp).cl_sys_l_day
+}
+
+pub struct DrugReleaseSafetyReport {
+    pub verdict: DrugReleaseSafetyVerdict,
+    pub verdict_code: i64,
+    pub accepted: bool,
+    pub c_local_early_nom: f64,
+    pub c_local_early_upper95: f64,
+    pub c_local_late_nom: f64,
+    pub c_local_late_upper95: f64,
+    pub t_at_late_max_days: f64,
+    pub c_plasma_max_nom: f64,
+    pub c_plasma_max_upper95: f64,
+    pub c_local_window_min_nom: f64,
+    pub c_local_window_min_lower95: f64,
+    pub delta_drug_mass_rel: f64,
+    pub delta_poly_mass_rel: f64,
+    pub fraction_released_end: f64,
+}
+
+fn refused_drug_report(v: DrugReleaseSafetyVerdict) -> DrugReleaseSafetyReport {
+    DrugReleaseSafetyReport {
+        verdict: v,
+        verdict_code: drug_verdict_code(v),
+        accepted: false,
+        c_local_early_nom: 0.0,
+        c_local_early_upper95: 0.0,
+        c_local_late_nom: 0.0,
+        c_local_late_upper95: 0.0,
+        t_at_late_max_days: 0.0,
+        c_plasma_max_nom: 0.0,
+        c_plasma_max_upper95: 0.0,
+        c_local_window_min_nom: 0.0,
+        c_local_window_min_lower95: 0.0,
+        delta_drug_mass_rel: 1.0,
+        delta_poly_mass_rel: 1.0,
+        fraction_released_end: 0.0,
+    }
+}
+
+fn drug_cov_4x4_valid(cov: &CovarianceMatrix) -> bool {
+    if !cov_is_valid(cov) { return false }
+    var i: i32 = 0
+    while i < 4 {
+        let v = cov_get(cov, i, i)
+        if !is_finite(v) || v < 0.0 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn evaluate_drug_release_safety(
+    sp: &DrugElutingScaffoldSpec,
+    cov_params: &CovarianceMatrix,
+    t_end_days: f64,
+    n_steps: i64
+) -> DrugReleaseSafetyReport with Mut, Div, Panic {
+    if !drug_spec_is_valid(sp) || !drug_cov_4x4_valid(cov_params) || !is_finite(t_end_days) || t_end_days <= 0.0 || n_steps < 1 {
+        return refused_drug_report(DrugReleaseSafetyVerdict::RefusedInvalidDrugState)
+    }
+
+    let nom = simulate_drug_release_pbpk(sp, t_end_days, n_steps)
+    if !nom.valid {
+        return refused_drug_report(DrugReleaseSafetyVerdict::RefusedInvalidDrugState)
+    }
+
+    var j_early: [f64; 24] = [0.0; 24]
+    var j_late: [f64; 24] = [0.0; 24]
+    var j_plasma: [f64; 24] = [0.0; 24]
+    var j_win: [f64; 24] = [0.0; 24]
+
+    var idx: i64 = 0
+    while idx < 4 {
+        let th = drug_param_val(sp, idx)
+        var h = 1.0e-4 * abs(th)
+        if h < 1.0e-7 { h = 1.0e-7 }
+        if idx != 1 && th - h <= 0.0 { h = 0.25 * th }
+        if idx == 1 && th - h < 0.0 { h = 0.5 * th }
+
+        if h > 0.0 {
+            let sp_p = perturb_drug_spec(sp, idx, h)
+            let sp_m = perturb_drug_spec(sp, idx, 0.0 - h)
+            let rp = simulate_drug_release_pbpk(&sp_p, t_end_days, n_steps)
+            let rm = simulate_drug_release_pbpk(&sp_m, t_end_days, n_steps)
+            if rp.valid && rm.valid {
+                j_early[idx as usize] = (rp.c_local_early_max - rm.c_local_early_max) / (2.0 * h)
+                j_late[idx as usize] = (rp.c_local_late_max - rm.c_local_late_max) / (2.0 * h)
+                j_plasma[idx as usize] = (rp.c_plasma_max - rm.c_plasma_max) / (2.0 * h)
+                j_win[idx as usize] = (rp.c_local_window_min - rm.c_local_window_min) / (2.0 * h)
+            }
+        }
+        idx = idx + 1
+    }
+
+    let z95 = drug_z95_one_sided()
+    let c_early_u95 = nom.c_local_early_max + z95 * sqrt(max(0.0, cov_propagate_general(4, j_early, cov_params)))
+    let c_late_u95 = nom.c_local_late_max + z95 * sqrt(max(0.0, cov_propagate_general(4, j_late, cov_params)))
+    let c_pla_u95 = nom.c_plasma_max + z95 * sqrt(max(0.0, cov_propagate_general(4, j_plasma, cov_params)))
+    let c_win_l95 = nom.c_local_window_min - z95 * sqrt(max(0.0, cov_propagate_general(4, j_win, cov_params)))
+
+    var verdict = DrugReleaseSafetyVerdict::AcceptedTherapeuticWindow
+    if nom.delta_drug_mass_rel > drug_mass_balance_tol() || nom.delta_poly_mass_rel > drug_mass_balance_tol() {
+        verdict = DrugReleaseSafetyVerdict::RefusedDrugMassBalanceDrift
+    } else if c_early_u95 > (*sp).mtc_local_mg_l {
+        verdict = DrugReleaseSafetyVerdict::RefusedInitialBurstToxicity
+    } else if c_late_u95 > (*sp).mtc_local_mg_l || c_pla_u95 > (*sp).mtc_plasma_mg_l {
+        verdict = DrugReleaseSafetyVerdict::RefusedLateErosionToxicDump
+    } else if c_win_l95 < (*sp).mec_local_mg_l {
+        verdict = DrugReleaseSafetyVerdict::RefusedSubtherapeuticWindow
+    }
+
+    let vcode = drug_verdict_code(verdict)
+    DrugReleaseSafetyReport {
+        verdict: verdict,
+        verdict_code: vcode,
+        accepted: vcode == 0,
+        c_local_early_nom: nom.c_local_early_max,
+        c_local_early_upper95: c_early_u95,
+        c_local_late_nom: nom.c_local_late_max,
+        c_local_late_upper95: c_late_u95,
+        t_at_late_max_days: nom.t_at_late_max_days,
+        c_plasma_max_nom: nom.c_plasma_max,
+        c_plasma_max_upper95: c_pla_u95,
+        c_local_window_min_nom: nom.c_local_window_min,
+        c_local_window_min_lower95: c_win_l95,
+        delta_drug_mass_rel: nom.delta_drug_mass_rel,
+        delta_poly_mass_rel: nom.delta_poly_mass_rel,
+        fraction_released_end: nom.fraction_released_end,
+    }
+}
+
+pub fn assert_drug_release_safe(
+    sp: &DrugElutingScaffoldSpec,
+    cov_params: &CovarianceMatrix,
+    t_end_days: f64,
+    n_steps: i64
+) -> DrugReleaseSafetyReport with Mut, Div, Panic {
+    let rep = evaluate_drug_release_safety(sp, cov_params, t_end_days, n_steps)
+    if !rep.accepted {
+        if rep.verdict == DrugReleaseSafetyVerdict::RefusedInitialBurstToxicity {
+            panic("BIOMATERIAL_DRUG_REFUSAL_INITIAL_BURST_TOXICITY: early 95% upper local concentration exceeds MTC")
+        }
+        if rep.verdict == DrugReleaseSafetyVerdict::RefusedLateErosionToxicDump {
+            panic("BIOMATERIAL_DRUG_REFUSAL_LATE_EROSION_TOXIC_DUMP: autocatalytic erosion dump 95% upper concentration exceeds MTC")
+        }
+        if rep.verdict == DrugReleaseSafetyVerdict::RefusedSubtherapeuticWindow {
+            panic("BIOMATERIAL_DRUG_REFUSAL_SUBTHERAPEUTIC_WINDOW: therapeutic window 95% lower trough below MEC")
+        }
+        if rep.verdict == DrugReleaseSafetyVerdict::RefusedDrugMassBalanceDrift {
+            panic("BIOMATERIAL_DRUG_REFUSAL_MASS_BALANCE_DRIFT: drug/polymer mass balance drift exceeded 1e-12")
+        }
+        panic("BIOMATERIAL_DRUG_REFUSAL_INVALID_DRUG_STATE: invalid drug-eluting scaffold or PBPK specification")
+    }
+    rep
+}
