@@ -1,15 +1,697 @@
-// Minimal Q1 ingestion witness. Print all public diagnostics from the frozen reader.
-use collections::numeric_buffer::{numeric_buffer_new, numeric_buffer_at, numeric_buffer_close}
-use fmri::surface_io::{gifti_parse_func}
+use collections::numeric_buffer::{NumericBuffer,numeric_buffer_new,numeric_buffer_at,numeric_buffer_set,numeric_buffer_close}
+use fmri::surface_io::{gifti_parse_func,f32_bits_to_f64,surface_detrend_zscore,surface_align,surface_timing_from_sidecar,surface_timing_tr,surface_timing_start}
+use fmri::fingerprint::{fp_draw,noise_ceiling,encoding_r}
+use math::pure::{sqrt,exp,is_finite}
+use collections::integer_buffer::{IntegerBuffer,integer_buffer_new,integer_buffer_at,integer_buffer_close}
+use fmri::surface_io::{annot_parse}
+use fmri::tabular_ingest::{parse_f64_exact,format_f64_17g_into}
+use stats::dynamic_order::{numeric_heapsort}
 
-fn main() -> i32 with IO, Mut, Alloc, Panic, Div {
-    if arg_count() != 1 { return 2 }
-    var data = numeric_buffer_new(0, 16)
-    let result = gifti_parse_func(read_file(get_arg(0)), &!data)
-    print(result.status); print(" "); print(result.n_vertices); print(" "); print(result.n_samples)
-    print(" "); print(result.timestep_raw); print(" "); print(result.timestep_count)
-    print(" "); print(result.failed_array); print(" "); print(numeric_buffer_at(&data, 0))
-    print(" "); println(numeric_buffer_at(&data, 1))
+unit s;
+unit Hz = 1 / s;
+
+fn buf(n:i64) -> NumericBuffer with Mut,Alloc,Div { numeric_buffer_new(n,n*8) }
+
+fn little_f32(raw:string,i:i64) -> f64 with Mut {
+    let p=i*4
+    let a=(str_char_at(raw,p) as i64)&255
+    let b=(str_char_at(raw,p+1) as i64)&255
+    let c=(str_char_at(raw,p+2) as i64)&255
+    let d=(str_char_at(raw,p+3) as i64)&255
+    f32_bits_to_f64(a | (b<<8) | (c<<16) | (d<<24))
+}
+
+fn number(n:i64,width:i64) -> string with Mut,Div,Alloc {
+    var v=n
+    var out=""
+    var digits:i64=0
+    while digits<width || v>0 {
+        let k=v%10
+        let digit=str_slice("0123456789",k,k+1)
+        out=str_concat(digit,out)
+        v=v/10
+        digits=digits+1
+    }
+    out
+}
+
+fn surface_stem(root:string,subject:i64,run:i64,right:bool) -> string with Mut,Div,Alloc {
+    let id=str_concat("sub-",number(subject,3))
+    var p=str_concat(root,"/derivatives/fmriprep-25.2.8/")
+    p=str_concat(p,id)
+    p=str_concat(p,"/func/")
+    p=str_concat(p,id)
+    p=str_concat(p,"_task-Test_run-")
+    p=str_concat(p,number(run,2))
+    if right { p=str_concat(p,"_hemi-R") } else { p=str_concat(p,"_hemi-L") }
+    str_concat(p,"_space-fsaverage5_bold")
+}
+
+// The caller stages all results until every subject has passed ingestion.
+fn read_surface(path:string,out:&!NumericBuffer) -> i64 with Alloc,Mut,Div,IO,Panic {
+    if file_size(path)<=0 { print("missing "); println(path); return 0 - 1 }
+    let info=gifti_parse_func(read_file(path),out)
+    if info.status!=0 { print("refused "); print(path); print(" status="); println(info.status); return 0 - info.status }
+    if info.n_samples!=410 { print("unexpected volume count "); println(path); return 0 - 1 }
+    info.n_vertices
+}
+
+fn get(a:&NumericBuffer,i:i64)->f64 with Panic { numeric_buffer_at(a,i) }
+fn put(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { assert(numeric_buffer_set(a,i,x)==0) }
+fn add(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { let v=get(a,i)+x; put(a,i,v) }
+fn zeroes(n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(n)
+    var i:i64=0
+    while i<n { put(&!a,i,0.0); i=i+1 }
+    a
+}
+fn net_name(k:i64)->string {
+    if k==1 { return "Vis" } if k==2 { return "SomMot" }
+    if k==3 { return "DorsAttn" } if k==4 { return "SalVentAttn" }
+    if k==5 { return "Limbic" } if k==6 { return "Cont" }
+    "Default"
+}
+fn matches(raw:string,p:i64,n:i64,word:string)->bool with Mut {
+    let m=str_len(word)
+    if m>n { return false }
+    var i:i64=0
+    while i<m {
+        if str_char_at(raw,p+i)!=str_char_at(word,i) { return false }
+        i=i+1
+    }
+    true
+}
+fn be(raw:string,p:i64)->i64 with Mut {
+    var v:i64=0
+    var i:i64=0
+    while i<4 { v=v*256+((str_char_at(raw,p+i) as i64)&255); i=i+1 }
+    v
+}
+// annot_parse validates the table and returns structure ids. Walk the validated
+// table once to map those ids to AUD membership or the parcel's network.
+fn atlas(path:string,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let size=file_size(path)
+    if size<4 { print("missing "); println(path); return 0 }
+    let raw=read_file(path)
+    var ids=integer_buffer_new(0,10242*8)
+    let nv=atlas_table(path,raw,size,hemi,aud,labels,nets,&!ids)
+    integer_buffer_close(ids)
+    nv
+}
+fn atlas_table(path:string,raw:string,size:i64,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer,ids:&!IntegerBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let info=annot_parse(raw,size,ids)
+    if info.status!=0 { print("refused annotation "); println(path); return 0 }
+    let nv=info.n_vertices
+    let tab=4+nv*8
+    var p=tab+16+be(raw,tab+12)+4
+    var meta:[i64;4096]=[0;4096]
+    var e:i64=0
+    var count:i64=0
+    while e<info.n_entries {
+        let id=be(raw,p)
+        let n=be(raw,p+4)
+        p=p+8
+        if aud {
+            if matches(raw,p,n,"G_temp_sup-G_T_transv") && (n==20 || n==21 || n==22) {
+                meta[id as usize]=1
+                count=count+1
+            }
+        } else if id>0 {
+            count=count+1
+            if count>100 { return 0 }
+            let region=hemi*100+count
+            meta[id as usize]=region
+            var j:i64=0
+            while j<n {
+                if str_char_at(raw,p+j)==95 {
+                    var k:i64=1
+                    while k<=7 {
+                        let name=net_name(k)
+                        let end=j+1+str_len(name)
+                        if end<n && matches(raw,p+j+1,n-j-1,name) && str_char_at(raw,p+end)==95 {
+                            put(nets,region,k as f64)
+                        }
+                        k=k+1
+                    }
+                }
+                j=j+1
+            }
+        }
+        p=p+n+16
+        e=e+1
+    }
+    var v:i64=0
+    while v<nv {
+        let id=integer_buffer_at(ids,v)
+        var label:i64=0
+        if id>=0 { label=meta[id as usize] }
+        put(labels,hemi*10242+v,label as f64)
+        v=v+1
+    }
+    if aud && count!=1 { return 0 }
+    if !aud && count!=100 { return 0 }
+    nv
+}
+
+fn file_run(root:string,dir:string,tag:string,run:i64,suffix:string)->string with Alloc,Mut,Div {
+    var p=str_concat(root,dir)
+    p=str_concat(p,tag)
+    p=str_concat(p,"run-")
+    p=str_concat(p,number(run,2))
+    str_concat(p,suffix)
+}
+
+// Include the same surviving vertices in the two regional means. dead counts
+// are recorded before pooling over hemispheres or dividing by the live count.
+fn pool_hemi(root:string,sub:i64,run:i64,h:i64,nv:i64,parcel:&NumericBuffer,aud:&NumericBuffer,
+    truefile:string,wrong:string,indexfile:string,mean:&!NumericBuffer,pred:&!NumericBuffer,
+    controls:&!NumericBuffer,live:&!NumericBuffer,dead:&!NumericBuffer,timing:&!NumericBuffer)->bool with IO,Alloc,Mut,Panic,Div {
+    var data=numeric_buffer_new(0,nv*410*8)
+    let ok=pool_data(root,sub,run,h,nv,parcel,aud,truefile,wrong,indexfile,mean,pred,controls,live,dead,timing,&!data)
     numeric_buffer_close(data)
-    0
+    ok
+}
+fn pool_data(root:string,sub:i64,run:i64,h:i64,nv:i64,parcel:&NumericBuffer,aud:&NumericBuffer,
+    truefile:string,wrong:string,indexfile:string,mean:&!NumericBuffer,pred:&!NumericBuffer,
+    controls:&!NumericBuffer,live:&!NumericBuffer,dead:&!NumericBuffer,timing:&!NumericBuffer,data:&!NumericBuffer)->bool with IO,Alloc,Mut,Panic,Div {
+    let stem=surface_stem(root,sub,run,h==1)
+    let path=str_concat(stem,".func.gii")
+    if read_surface(path,data)!=nv { return false }
+    let json=str_concat(stem,".json")
+    let tm=surface_timing_from_sidecar(read_file(json))
+    if tm.status!=0 { print("bad timing "); println(json); return false }
+    if h==0 { put(timing,0,tm.tr_seconds); put(timing,1,tm.start_seconds) }
+    if get(timing,0)!=tm.tr_seconds || get(timing,1)!=tm.start_seconds { println("hemisphere timing mismatch"); return false }
+    let clean=surface_detrend_zscore(data,nv,410)
+    if clean.status!=0 { return false }
+    var v:i64=0
+    while v<nv {
+        let key=h*10242+v
+        let parcel_id=get(parcel,key) as i64
+        let auditory=get(aud,key)>0.0
+        var t:i64=0
+        while t<410 && get(data,v*410+t)==0.0 { t=t+1 }
+        if t==410 {
+            if auditory { add(dead,0,1.0) }
+            if parcel_id>0 { add(dead,parcel_id,1.0) }
+        } else if auditory || parcel_id>0 {
+            if auditory { add(live,0,1.0) }
+            if parcel_id>0 { add(live,parcel_id,1.0) }
+            t=0
+            while t<410 {
+                let x=get(data,v*410+t)
+                if auditory { add(mean,t,x) }
+                if parcel_id>0 { add(mean,parcel_id*410+t,x) }
+                t=t+1
+            }
+            t=0
+            while t<615 {
+                let pos=(h*nv+v)*615+t
+                let x=little_f32(truefile,pos)
+                if auditory {
+                    add(pred,t,x)
+                    add(controls,t,little_f32(wrong,pos))
+                    add(controls,615+t,little_f32(indexfile,pos))
+                }
+                if parcel_id>0 { add(pred,parcel_id*615+t,x) }
+                t=t+1
+            }
+        }
+        v=v+1
+    }
+    true
+}
+
+fn fold(x:&NumericBuffer,base:i64,step:i64,scale:f64,out:&!NumericBuffer,dest:i64,reps:bool) with Mut,Panic,Div {
+    var r:i64=0
+    while r<4 {
+        let b=base+r*step
+        var avg:f64=0.0
+        var t:i64=0
+        while t<135 { avg=avg+get(x,b+t)/scale; t=t+1 }
+        avg=avg/135.0
+        t=0
+        while t<135 {
+            let value=get(x,b+t)/scale-avg
+            if reps { put(out,dest+r*810+t,value) } else { add(out,dest+t,value*0.25) }
+            t=t+1
+        }
+        r=r+1
+    }
+}
+
+fn loudness(path:string,out:&!NumericBuffer)->bool with IO,Alloc,Mut,Div,Panic {
+    if file_size(path)<=0 { print("missing "); println(path); return false }
+    let raw=read_file(path)
+    let n=str_len(raw)
+    var samples:[f64;615]=[0.0;615]
+    var i:i64=0
+    var k:i64=0
+    while i<n {
+        while i<n && (str_char_at(raw,i) as i64)<=32 { i=i+1 }
+        if i<n {
+            let start=i
+            while i<n && (str_char_at(raw,i) as i64)>32 { i=i+1 }
+            if k==615 { return false }
+            samples[k as usize]=parse_f64_exact(raw,start,i)
+            k=k+1
+        }
+    }
+    if k!=615 { return false }
+    var h:[f64;33]=[0.0;33]
+    i=0
+    while i<=32 {
+        let t=i as f64
+        let t2=t*t
+        let t5=t2*t2*t
+        h[i as usize]=exp(0.0-t)*(t5/120.0-t5*t5*t5/7846046208000.0)
+        i=i+1
+    }
+    i=0
+    while i<615 {
+        var sum:f64=0.0
+        k=0
+        while k<=32 && k<=i { sum=sum+h[k as usize]*samples[(i-k) as usize]; k=k+1 }
+        put(out,i,sum)
+        i=i+1
+    }
+    true
+}
+
+fn draws(boot:&!NumericBuffer,perm:&!NumericBuffer) with Mut,Div,Panic {
+    var b:i64=0
+    var order:[i64;54]=[0;54]
+    while b<5000 {
+        var c:i64=0
+        while c<54 {
+            let draw=(fp_draw(20261218,b*54+c)>>33)&2147483647
+            put(boot,b*54+c,(draw%54) as f64)
+            order[c as usize]=c
+            c=c+1
+        }
+        c=53
+        while c>0 {
+            let draw=(fp_draw(20261219,b*54+c)>>33)&2147483647
+            let j=draw%(c+1)
+            let hold=order[c as usize]
+            order[c as usize]=order[j as usize]
+            order[j as usize]=hold
+            c=c-1
+        }
+        c=0
+        while c<54 { put(perm,b*54+c,order[c as usize] as f64); c=c+1 }
+        b=b+1
+    }
+}
+fn na()->f64 { bits_to_f64(9221120237041090560) }
+
+fn corr(a:&NumericBuffer,at:i64,b:&NumericBuffer,bt:i64)->f64 with Mut,Panic,Div {
+    var x:f64=0.0
+    var y:f64=0.0
+    var t:i64=0
+    while t<810 { x=x+get(a,at+t); y=y+get(b,bt+t); t=t+1 }
+    x=x/810.0
+    y=y/810.0
+    var xx:f64=0.0
+    var yy:f64=0.0
+    var xy:f64=0.0
+    t=0
+    while t<810 {
+        let dx=get(a,at+t)-x
+        let dy=get(b,bt+t)-y
+        xx=xx+dx*dx; yy=yy+dy*dy; xy=xy+dx*dy
+        t=t+1
+    }
+    if xx<=0.0 || yy<=0.0 { return na() }
+    xy/(sqrt(xx)*sqrt(yy))
+}
+fn profile(x:&NumericBuffer,base:i64,out:&!NumericBuffer) with Mut,Div,Panic {
+    var t:i64=0
+    while t<15 {
+        var c:i64=0
+        var avg:f64=0.0
+        while c<54 { avg=avg+get(x,base+c*15+t); c=c+1 }
+        avg=avg/54.0
+        c=0
+        while c<54 { let i=c*15+t; put(out,i,get(x,base+i)-avg); c=c+1 }
+        t=t+1
+    }
+}
+
+// Use five within-clip sums for a bootstrap draw, including both means.
+// Reordering whole clips leaves the permutation marginal means and norms fixed.
+fn inference(x:&NumericBuffer,xb:i64,y:&NumericBuffer,yb:i64,boot:&NumericBuffer,perm:&NumericBuffer,
+    maximum:&!NumericBuffer,update:bool,res:&!NumericBuffer,base:i64,spec:bool) with Alloc,Mut,Div,Panic {
+    let r=corr(x,xb,y,yb)
+    let shift=if spec {1} else {0}
+    put(res,base+shift,r)
+    if !is_finite(r) { return }
+    var sx:[f64;54]=[0.0;54]
+    var sy:[f64;54]=[0.0;54]
+    var xx:[f64;54]=[0.0;54]
+    var yy:[f64;54]=[0.0;54]
+    var xy:[f64;54]=[0.0;54]
+    var mx:f64=0.0
+    var my:f64=0.0
+    var i:i64=0
+    while i<810 { mx=mx+get(x,xb+i); my=my+get(y,yb+i); i=i+1 }
+    mx=mx/810.0; my=my/810.0
+    var vx:f64=0.0
+    var vy:f64=0.0
+    i=0
+    while i<810 {
+        let c=(i/15) as usize
+        let a=get(x,xb+i)-mx
+        let b=get(y,yb+i)-my
+        sx[c]=sx[c]+a; sy[c]=sy[c]+b
+        xx[c]=xx[c]+a*a; yy[c]=yy[c]+b*b; xy[c]=xy[c]+a*b
+        vx=vx+a*a; vy=vy+b*b
+        i=i+1
+    }
+    var cross:[f64;2916]=[0.0;2916]
+    let normx=sqrt(vx)
+    let normy=sqrt(vy)
+    var c:i64=0
+    while c<54 {
+        var d:i64=0
+        while d<54 {
+            var dot:f64=0.0
+            var t:i64=0
+            while t<15 {
+                let a=(get(x,xb+15*c+t)-mx)/normx
+                let b=(get(y,yb+15*d+t)-my)/normy
+                dot=dot+a*b
+                t=t+1
+            }
+            cross[(c*54+d) as usize]=dot
+            d=d+1
+        }
+        c=c+1
+    }
+    var samples=buf(5000)
+    var ge:i64=1
+    var valid=true
+    var b:i64=0
+    while b<5000 {
+        var ax:f64=0.0
+        var ay:f64=0.0
+        var axx:f64=0.0
+        var ayy:f64=0.0
+        var axy:f64=0.0
+        var shuffled:f64=0.0
+        c=0
+        while c<54 {
+            let k=get(boot,b*54+c) as usize
+            ax=ax+sx[k]; ay=ay+sy[k]
+            axx=axx+xx[k]; ayy=ayy+yy[k]; axy=axy+xy[k]
+            let j=get(perm,b*54+c) as i64
+            shuffled=shuffled+cross[(j*54+c) as usize]
+            c=c+1
+        }
+        let dx=axx-ax*ax/810.0
+        let dy=ayy-ay*ay/810.0
+        if dx<=0.0 || dy<=0.0 { valid=false } else {
+            put(&!samples,b,(axy-ax*ay/810.0)/(sqrt(dx)*sqrt(dy)))
+        }
+        if shuffled>=r-1.0e-12 { ge=ge+1 }
+        if update && shuffled>get(maximum,b) { put(maximum,b,shuffled) }
+        b=b+1
+    }
+    put(res,base+8+shift,(ge as f64)/5001.0)
+    if valid {
+        let status=numeric_heapsort(&!samples,5000)
+        assert(status==0)
+        let lo=get(&samples,124)*0.025+get(&samples,125)*0.975
+        let hi=get(&samples,4874)*0.975+get(&samples,4875)*0.025
+        put(res,base+4+2*shift,lo)
+        put(res,base+5+2*shift,hi)
+    }
+    numeric_buffer_close(samples)
+}
+
+fn run_fold(run:i64,mean:&NumericBuffer,pred:&NumericBuffer,live:&NumericBuffer,controls:&NumericBuffer,
+    timing:&NumericBuffer,loud:&NumericBuffer,x:&!NumericBuffer,reps:&!NumericBuffer,lags:&!NumericBuffer,
+    ctrl:&!NumericBuffer)->bool with Mut,Alloc,Div,Panic {
+    var grid=numeric_buffer_new(0,201*620*8)
+    let tr:s=get(timing,0)
+    let start:s=get(timing,1)
+    let rate:Hz=1.0
+    let first:s=15.0
+    let day=(run-1)*135
+    var ok=true
+    var l:i64=0
+    while l<21 && ok {
+        let offset:s=(l-5) as f64
+        let g=surface_align(mean,201,410,&!grid,tr,start,rate,offset,first)
+        ok=g.status==0 && g.n_out>=585
+        if ok {
+            var p:i64=0
+            while p<201 {
+                let scale=get(live,p)
+                if scale>0.0 {
+                    fold(&grid,p*g.n_out,150,scale,lags,(p*21+l)*810+day,false)
+                    if l==10 {
+                        fold(&grid,p*g.n_out,150,scale,reps,p*3240+day,true)
+                        fold(pred,p*615+15,150,scale,x,p*810+day,false)
+                    }
+                } else {
+                    var t:i64=0
+                    while t<135 {
+                        put(lags,(p*21+l)*810+day+t,na())
+                        if l==10 { put(x,p*810+day+t,na()) }
+                        t=t+1
+                    }
+                }
+                p=p+1
+            }
+        }
+        l=l+1
+    }
+    if ok && get(live,0)>0.0 {
+        fold(controls,15,150,get(live,0),ctrl,810+day,false)
+        fold(controls,630,150,get(live,0),ctrl,1620+day,false)
+        fold(loud,15,150,1.0,ctrl,2430+day,false)
+    }
+    numeric_buffer_close(grid)
+    ok
+}
+
+fn process_run(root:string,subject:i64,run:i64,nv:i64,parcel:&NumericBuffer,aud:&NumericBuffer,
+    x:&!NumericBuffer,reps:&!NumericBuffer,lags:&!NumericBuffer,ctrl:&!NumericBuffer,res:&!NumericBuffer)->bool with IO,Alloc,Mut,Panic,Div {
+    let tp=file_run(root,"/a3-q1/preds/","true-",run,".f32")
+    let wp=file_run(root,"/a3-q1/preds/","wrongtrack-",run,".f32")
+    let ip=file_run(root,"/a3-q1/preds/","indexplus1-",run,".f32")
+    let size=nv*2*615*4
+    if file_size(tp)!=size || file_size(wp)!=size || file_size(ip)!=size { print("prediction size mismatch for run "); println(run); return false }
+    let tf=read_file(tp)
+    let wf=read_file(wp)
+    let ix=read_file(ip)
+    var mean=zeroes(201*410)
+    var pred=zeroes(201*615)
+    var controls=zeroes(1230)
+    var live=zeroes(201)
+    var dead=zeroes(201)
+    var timing=buf(2)
+    var loud=buf(615)
+    var ok=true
+    var h:i64=0
+    while h<2 && ok {
+        ok=pool_hemi(root,subject,run,h,nv,parcel,aud,tf,wf,ix,&!mean,&!pred,&!controls,&!live,&!dead,&!timing)
+        h=h+1
+    }
+    if ok {
+        let lp=file_run(root,"/a3-q1/loud/","",run,".txt")
+        ok=loudness(lp,&!loud)
+    }
+    if ok {
+        ok=run_fold(run,&mean,&pred,&live,&controls,&timing,&loud,x,reps,lags,ctrl)
+        var p:i64=0
+        while p<=200 { put(res,((subject-1)*201+p)*47+32+run,get(&dead,p)); p=p+1 }
+    }
+    numeric_buffer_close(mean); numeric_buffer_close(pred); numeric_buffer_close(controls)
+    numeric_buffer_close(live); numeric_buffer_close(dead); numeric_buffer_close(timing); numeric_buffer_close(loud)
+    ok
+}
+fn adjust(res:&!NumericBuffer,base:i64,maximum:&NumericBuffer) with Mut,Panic,Div {
+    var order:[i64;200]=[0;200]
+    var n:i64=0
+    var p:i64=1
+    while p<=200 {
+        let b=base+p*47
+        let value=get(res,b+8)
+        if is_finite(value) {
+            var j=n
+            while j>0 && get(res,base+order[(j-1) as usize]*47+8)>value {
+                order[j as usize]=order[(j-1) as usize]; j=j-1
+            }
+            order[j as usize]=p
+            n=n+1
+            var ge:i64=1
+            var i:i64=0
+            while i<5000 { if get(maximum,i)>=get(res,b)-1.0e-12 { ge=ge+1 }; i=i+1 }
+            put(res,b+11,(ge as f64)/5001.0)
+        }
+        p=p+1
+    }
+    var q:f64=1.0
+    while n>0 {
+        let b=base+order[(n-1) as usize]*47
+        let candidate=get(res,b+8)*200.0/(n as f64)
+        if candidate<q { q=candidate }
+        put(res,b+10,q)
+        n=n-1
+    }
+}
+
+fn analyze(subject:i64,x:&NumericBuffer,reps:&NumericBuffer,lags:&NumericBuffer,ctrl:&!NumericBuffer,
+    boot:&NumericBuffer,perm:&NumericBuffer,res:&!NumericBuffer) with Mut,Alloc,Div,Panic {
+    let base=(subject-1)*201*47
+    var ceiling=buf(201)
+    let info=noise_ceiling(reps,201,3240,4,810,&!ceiling)
+    assert(info.status==0)
+    var xs=buf(810)
+    var ys=buf(810)
+    var maximum=buf(5000)
+    var t:i64=0
+    while t<5000 { put(&!maximum,t,0.0-2.0); t=t+1 }
+    var p:i64=0
+    while p<=200 {
+        let b=base+p*47
+        let xb=p*810
+        let yb=(p*21+10)*810
+        inference(x,xb,lags,yb,boot,perm,&!maximum,p>0,res,b,false)
+        profile(x,xb,&!xs); profile(lags,yb,&!ys)
+        inference(&xs,0,&ys,0,boot,perm,&!maximum,false,res,b,true)
+        let nc=get(&ceiling,p)
+        put(res,b+2,nc)
+        if nc>=0.2 { let ratio=get(res,b)/nc; put(res,b+3,ratio) }
+        var l:i64=0
+        while l<=20 { put(res,b+12+l,corr(x,xb,lags,(p*21+l)*810)); l=l+1 }
+        p=p+1
+    }
+    adjust(res,base,&maximum)
+    t=0
+    while t<810 { put(ctrl,t,get(x,(t+135)%810)); t=t+1 }
+    var c:i64=0
+    while c<4 {
+        let yb=if c==3 {5*810} else {10*810}
+        put(res,base+39+c*2,corr(ctrl,c*810,lags,yb))
+        profile(ctrl,c*810,&!xs); profile(lags,yb,&!ys)
+        put(res,base+40+c*2,corr(&xs,0,&ys,0))
+        c=c+1
+    }
+    numeric_buffer_close(maximum); numeric_buffer_close(xs); numeric_buffer_close(ys); numeric_buffer_close(ceiling)
+}
+fn subject_run(root:string,subject:i64,nv:i64,parcel:&NumericBuffer,aud:&NumericBuffer,
+    boot:&NumericBuffer,perm:&NumericBuffer,res:&!NumericBuffer)->bool with IO,Alloc,Mut,Div,Panic {
+    var x=zeroes(201*810)
+    var reps=zeroes(201*3240)
+    var lags=zeroes(201*21*810)
+    var ctrl=zeroes(4*810)
+    var ok=true
+    var run:i64=1
+    while run<=6 && ok {
+        ok=process_run(root,subject,run,nv,parcel,aud,&!x,&!reps,&!lags,&!ctrl,res)
+        run=run+1
+    }
+    if ok { analyze(subject,&x,&reps,&lags,&!ctrl,boot,perm,res) }
+    numeric_buffer_close(x); numeric_buffer_close(reps); numeric_buffer_close(lags); numeric_buffer_close(ctrl)
+    ok
+}
+
+fn quantity(k:i64)->string with Mut,Alloc,Div {
+    if k==0 { return "r" } if k==1 { return "r_spec" } if k==2 { return "nc" } if k==3 { return "ratio" }
+    if k==4 { return "ci_lo" } if k==5 { return "ci_hi" } if k==6 { return "spec_ci_lo" } if k==7 { return "spec_ci_hi" }
+    if k==8 { return "p" } if k==9 { return "p_spec" } if k==10 { return "q_bh" } if k==11 { return "p_max" }
+    if k<22 { return str_concat("lag.-",number(22-k,1)) }
+    if k<=32 { return str_concat("lag.",number(k-22,1)) }
+    if k<=38 { return str_concat("n_constant.",number(k-32,1)) }
+    let prefix=str_concat("C",number(1+(k-39)/2,1))
+    if (k-39)%2==0 { return str_concat(prefix,".r") }
+    str_concat(prefix,".r_spec")
+}
+fn row(subject:i64,region:string,key:string,value:f64) with IO,Mut,Div,Panic {
+    print(subject); print_char(9); print(region); print_char(9); print(key); print_char(9)
+    if !is_finite(value) { println("NA"); return }
+    var bytes:[i8;64]=[0;64]
+    let n=format_f64_17g_into(value,&!bytes)
+    var j:i64=0
+    while j<n { print_char(bytes[j as usize] as i64); j=j+1 }
+    print_char(10)
+}
+fn report(res:&NumericBuffer,nets:&NumericBuffer) with Alloc,IO,Mut,Div,Panic {
+    println("subject\tregion\tquantity\tvalue")
+    var s:i64=1
+    while s<=5 {
+        var p:i64=0
+        while p<=200 {
+            var region="AUD"
+            if p>0 { region=str_concat("P",number(p,3)) }
+            var k:i64=0
+            while k<47 {
+                if (p>0 && k<39) || (p==0 && k!=10 && k!=11) {
+                    row(s,region,quantity(k),get(res,((s-1)*201+p)*47+k))
+                }
+                k=k+1
+            }
+            p=p+1
+        }
+        var net:i64=1
+        while net<=7 {
+            var sum:f64=0.0
+            var count:i64=0
+            p=1
+            while p<=200 {
+                if get(nets,p)==(net as f64) {
+                    sum=sum+get(res,((s-1)*201+p)*47)
+                    count=count+1
+                }
+                p=p+1
+            }
+            if count>0 { row(s,net_name(net),"r",sum/(count as f64)) }
+            net=net+1
+        }
+        s=s+1
+    }
+}
+fn main()->i32 with Mut,Alloc,IO,Div,Panic {
+    if arg_count()!=1 { println("usage: q1 INPUT_ROOT"); return 2 }
+    let root=get_arg(0)
+    var parcel=zeroes(20484)
+    var aud=zeroes(20484)
+    var nets=zeroes(201)
+    var boot=buf(270000)
+    var perm=buf(270000)
+    var res=buf(5*201*47)
+    var i:i64=0
+    while i<5*201*47 { put(&!res,i,na()); i=i+1 }
+    var nv:i64=0
+    var h:i64=0
+    var ok=true
+    while h<2 && ok {
+        let side=if h==0 {"lh."} else {"rh."}
+        let label=str_concat(root,"/images/fmriprep-25.2.8/opt/freesurfer/subjects/fsaverage5/label/")
+        let audname=str_concat(side,"aparc.a2009s.annot")
+        let an=atlas(str_concat(label,audname),h,true,&!aud,&!nets)
+        let dir=str_concat(root,"/data/schaefer2018-200-fsaverage5/")
+        let pn=str_concat(side,"Schaefer2018_200Parcels_7Networks_order.annot")
+        let n=atlas(str_concat(dir,pn),h,false,&!parcel,&!nets)
+        ok=n>0 && n<=10242 && n==an && (h==0 || n==nv)
+        nv=n
+        h=h+1
+    }
+    i=1
+    while i<=200 && ok { ok=get(&nets,i)>=1.0 && get(&nets,i)<=7.0; i=i+1 }
+    if !ok { println("inconsistent atlas dimensions or region names") }
+    if ok { draws(&!boot,&!perm) }
+    var s:i64=1
+    while s<=5 && ok {
+        ok=subject_run(root,s,nv,&parcel,&aud,&boot,&perm,&!res)
+        s=s+1
+    }
+    if ok { report(&res,&nets) }
+    numeric_buffer_close(res); numeric_buffer_close(perm); numeric_buffer_close(boot)
+    numeric_buffer_close(nets); numeric_buffer_close(aud); numeric_buffer_close(parcel)
+    if ok { return 0 }
+    1
 }

@@ -3,13 +3,14 @@
 #SBATCH --partition=cpu-hpc
 #SBATCH --qos=normal
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
-#SBATCH --mem=8G
-#SBATCH --time=00:10:00
+#SBATCH --mem=64G
+#SBATCH --time=1-00:00:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/claude/tribe-music/a3-q1/sio/job-%j.log
-# Witness prediction: less than 5 minutes, peak RSS below 4 GiB.
-# Full synthetic AUD prediction: positive r and positive r_spec for a planted
-# clip-specific response. The ingestion witness does not estimate either.
+# Prediction before submission: small finite fixture <15 min and <6 GiB;
+# coordinator synthetic tree, if full size, <12 hours and <40 GiB.
+# A planted clip-specific AUD signal will yield positive r and r_spec and
+# true r above the run-shift control. Fixture targets r and r_spec >0.98.
 set -euo pipefail
 commit=${1:?supply exact lane commit}
 input_root=${2:?supply synthetic root}
@@ -20,19 +21,33 @@ git init -q
 git fetch -q --depth=1 https://github.com/Sounio-lang/sounio.git "$commit"
 git checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$commit"
-test -d "$input_root"
 export SOUNIO_SOUC_ENGINE=madaros
 ulimit -s unlimited
 ./bin/souc --version
-./bin/souc build experiments/tribe_music_a3/q1.sio -o "$work/witness"
-python3 - <<'PY'
-import base64, struct, zlib
-from pathlib import Path
-for i, samples in enumerate([(3., 1.), (float('nan'), 1.), (float('nan'), float('inf'))]):
-    payload = base64.b64encode(zlib.compress(struct.pack('<ff', *samples))).decode()
-    Path(f'case{i}.gii').write_text('<GIFTI NumberOfDataArrays="1"><DataArray Intent="NIFTI_INTENT_TIME_SERIES" DataType="NIFTI_TYPE_FLOAT32" Encoding="GZipBase64Binary" Endian="LittleEndian" Dimensionality="1" Dim0="2"><Data>'+payload+'</Data></DataArray></GIFTI>')
-PY
-for i in 0 1 2; do
-    echo "known_nonfinite=$i"
-    "$work/witness" "case$i.gii"
-done
+src=experiments/tribe_music_a3
+./bin/souc build "$src/q1.sio" -o "$work/q1"
+out=/orangefs/training/claude/tribe-music/a3-q1/sio
+if [[ "$input_root" == fixture ]]; then
+    input_root="$work/fixture"
+    python3 "$src/test_fixture.py" "$input_root"
+    last="$input_root/derivatives/fmriprep-25.2.8/sub-005/func/sub-005_task-Test_run-06_hemi-R_space-fsaverage5_bold.func.gii"
+    dest="$out/fixture-$SLURM_JOB_ID.tsv"
+else
+    test -d "$input_root"
+    dest="$out/results.tsv"
+fi
+if ! "$work/q1" "$input_root" > "$work/results.tsv"; then
+    tail -20 "$work/results.tsv"
+    exit 1
+fi
+test "$(head -1 "$work/results.tsv")" = $'subject\tregion\tquantity\tvalue'
+cp "$work/results.tsv" "$dest.$SLURM_JOB_ID.tmp"
+mv "$dest.$SLURM_JOB_ID.tmp" "$dest"
+sha256sum "$dest"
+if [[ -n "${last:-}" ]]; then
+    cp tests/fixtures/fmri/surface/bad_nan.func.gii "$last"
+    if "$work/q1" "$input_root" > refusal.log; then exit 1; fi
+    cat refusal.log
+    grep -F "$last status=9" refusal.log
+    ! grep -q $'\t' refusal.log
+fi
