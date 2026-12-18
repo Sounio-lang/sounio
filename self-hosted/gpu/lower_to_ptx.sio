@@ -178,7 +178,7 @@ fn gpu_emit_kernel_signature(buf: PtxBuf, kernel: GpuKernelIr) -> PtxBuf with Mu
 
     // .visible .entry kernel_name(
     out = ptx_push_str(out, ".visible .entry ")
-    out = gpu_push_name(out, kernel.kernel_name)
+    out = gpu_push_sanitized_entry_name(out, kernel.kernel_name)
     out = ptx_push_str(out, "(\n")
 
     let plan_pair = gpu_param_plan_build(&kernel)
@@ -1748,12 +1748,21 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         }
 
         GpuOpcode::GpuCvt => {
-            // cvt.dst_ty.src_ty %rdN, %rM — built dynamically from op.dst_ty / op.src_ty
-            // NOTE: str_concat(str_concat(A,B), str_concat(C,D)) clobbers BUILTIN_SLOT_A/B in
-            // lean_single; break nested calls into sequential variable assignments.
+            // cvt[.rnd].dst_ty.src_ty %dst, %src
             let dst_ty_str = gpu_type_to_string(op.dst_ty)
             let src_ty_str = gpu_type_to_string(op.src_ty)
-            let cvt_dst = str_concat("cvt.", dst_ty_str)
+            let dst_is_f = op.dst_ty == GpuType::GpuF32 || op.dst_ty == GpuType::GpuF64
+            let src_is_f = op.src_ty == GpuType::GpuF32 || op.src_ty == GpuType::GpuF64
+            var rnd = ""
+            if dst_is_f && !src_is_f {
+                rnd = "rn."
+            } else if !dst_is_f && src_is_f {
+                rnd = if op.rhs_imm == 1 { "rni." } else { "rzi." }
+            } else if dst_is_f && src_is_f && op.dst_ty == GpuType::GpuF32 && op.src_ty == GpuType::GpuF64 {
+                rnd = "rn."
+            }
+            let cvt_prefix = str_concat("cvt.", rnd)
+            let cvt_dst = str_concat(cvt_prefix, dst_ty_str)
             let dot_src = str_concat(".", src_ty_str)
             let opcode = str_concat(cvt_dst, dot_src)
             let dst_str = match op.dst_ty {
@@ -3003,14 +3012,116 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         GpuOpcode::GpuMma => gpu_refuse_unlowered(buf, "GpuMma"),
         GpuOpcode::GpuMmaF16 => gpu_refuse_unlowered(buf, "GpuMmaF16"),
         GpuOpcode::GpuMmaTf32 => gpu_refuse_unlowered(buf, "GpuMmaTf32"),
-        GpuOpcode::GpuNot => gpu_refuse_unlowered(buf, "GpuNot"),
-        GpuOpcode::GpuOr => gpu_refuse_unlowered(buf, "GpuOr"),
+        GpuOpcode::GpuNot => {
+            var out = buf
+            if op.ty == GpuType::GpuBool {
+                out = ptx_push_str(out, "    not.pred ")
+                out = ptx_push_str(out, gpu_pred_reg(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_pred_reg(op.src_reg))
+            } else if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
+                out = ptx_push_str(out, "    not.b64 ")
+                out = ptx_push_str(out, gpu_reg_u64(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.src_reg))
+            } else {
+                out = ptx_push_str(out, "    not.b32 ")
+                out = ptx_push_str(out, gpu_reg_u32(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.src_reg))
+            }
+            ptx_push_str(out, ";\n")
+        }
+        GpuOpcode::GpuOr => {
+            var out = buf
+            if op.ty == GpuType::GpuBool {
+                out = ptx_push_str(out, "    or.pred ")
+                out = ptx_push_str(out, gpu_pred_reg(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_pred_reg(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_pred_reg(op.rhs_reg))
+            } else if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
+                out = ptx_push_str(out, "    or.b64 ")
+                out = ptx_push_str(out, gpu_reg_u64(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.rhs_reg))
+            } else {
+                out = ptx_push_str(out, "    or.b32 ")
+                out = ptx_push_str(out, gpu_reg_u32(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            }
+            ptx_push_str(out, ";\n")
+        }
         GpuOpcode::GpuPopc => gpu_refuse_unlowered(buf, "GpuPopc"),
         GpuOpcode::GpuPrefetch => gpu_refuse_unlowered(buf, "GpuPrefetch"),
         GpuOpcode::GpuRcp => gpu_refuse_unlowered(buf, "GpuRcp"),
         GpuOpcode::GpuRsqrt => gpu_refuse_unlowered(buf, "GpuRsqrt"),
-        GpuOpcode::GpuSetpGt => gpu_refuse_unlowered(buf, "GpuSetpGt"),
-        GpuOpcode::GpuSetpNe => gpu_refuse_unlowered(buf, "GpuSetpNe"),
+        GpuOpcode::GpuSetpGt => {
+            let opcode = match op.ty {
+                GpuType::GpuU32 => ptx_opcode_setp_gt_u32(),
+                GpuType::GpuU64 => ptx_opcode_setp_gt_u64(),
+                GpuType::GpuF32 => ptx_opcode_setp_gt_f32(),
+                GpuType::GpuF64 => ptx_opcode_setp_gt_f64(),
+                GpuType::GpuI32 => ptx_opcode_setp_gt_s32(),
+                GpuType::GpuI64 => ptx_opcode_setp_gt_s64(),
+                _ => ptx_opcode_setp_gt_u32(),
+            }
+            let lhs_str = match op.ty {
+                GpuType::GpuU32 => gpu_reg_u32(op.lhs_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.lhs_reg),
+                GpuType::GpuF32 => gpu_reg_f32(op.lhs_reg),
+                GpuType::GpuF64 => gpu_reg_f64(op.lhs_reg),
+                GpuType::GpuI32 => gpu_reg_i32(op.lhs_reg),
+                GpuType::GpuI64 => gpu_reg_i64(op.lhs_reg),
+                _ => gpu_reg_u32(op.lhs_reg),
+            }
+            let rhs_str = match op.ty {
+                GpuType::GpuU32 => gpu_reg_u32(op.rhs_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.rhs_reg),
+                GpuType::GpuF32 => gpu_reg_f32(op.rhs_reg),
+                GpuType::GpuF64 => gpu_reg_f64(op.rhs_reg),
+                GpuType::GpuI32 => gpu_reg_i32(op.rhs_reg),
+                GpuType::GpuI64 => gpu_reg_i64(op.rhs_reg),
+                _ => gpu_reg_u32(op.rhs_reg),
+            }
+            ptx_push_setp2(buf, opcode, gpu_pred_reg(op.dst_reg), lhs_str, rhs_str)
+        }
+        GpuOpcode::GpuSetpNe => {
+            let opcode = match op.ty {
+                GpuType::GpuU32 => ptx_opcode_setp_ne_u32(),
+                GpuType::GpuU64 => ptx_opcode_setp_ne_u64(),
+                GpuType::GpuF32 => ptx_opcode_setp_ne_f32(),
+                GpuType::GpuF64 => ptx_opcode_setp_ne_f64(),
+                GpuType::GpuI32 => ptx_opcode_setp_ne_s32(),
+                GpuType::GpuI64 => ptx_opcode_setp_ne_s64(),
+                _ => ptx_opcode_setp_ne_u32(),
+            }
+            let lhs_str = match op.ty {
+                GpuType::GpuU32 => gpu_reg_u32(op.lhs_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.lhs_reg),
+                GpuType::GpuF32 => gpu_reg_f32(op.lhs_reg),
+                GpuType::GpuF64 => gpu_reg_f64(op.lhs_reg),
+                GpuType::GpuI32 => gpu_reg_i32(op.lhs_reg),
+                GpuType::GpuI64 => gpu_reg_i64(op.lhs_reg),
+                _ => gpu_reg_u32(op.lhs_reg),
+            }
+            let rhs_str = match op.ty {
+                GpuType::GpuU32 => gpu_reg_u32(op.rhs_reg),
+                GpuType::GpuU64 => gpu_reg_u64(op.rhs_reg),
+                GpuType::GpuF32 => gpu_reg_f32(op.rhs_reg),
+                GpuType::GpuF64 => gpu_reg_f64(op.rhs_reg),
+                GpuType::GpuI32 => gpu_reg_i32(op.rhs_reg),
+                GpuType::GpuI64 => gpu_reg_i64(op.rhs_reg),
+                _ => gpu_reg_u32(op.rhs_reg),
+            }
+            ptx_push_setp2(buf, opcode, gpu_pred_reg(op.dst_reg), lhs_str, rhs_str)
+        }
         GpuOpcode::GpuShflBfly => {
             var out = buf
             out = ptx_push_str(out, "    shfl.sync.bfly.b32 ")
@@ -3030,9 +3141,63 @@ fn gpu_lower_op(buf: PtxBuf, op: GpuOp, kernel: GpuKernelIr) -> PtxBuf with IO, 
         },
         GpuOpcode::GpuShflIdx => gpu_refuse_unlowered(buf, "GpuShflIdx"),
         GpuOpcode::GpuShflUp => gpu_refuse_unlowered(buf, "GpuShflUp"),
-        GpuOpcode::GpuShl => gpu_refuse_unlowered(buf, "GpuShl"),
-        GpuOpcode::GpuShr => gpu_refuse_unlowered(buf, "GpuShr"),
-        GpuOpcode::GpuShra => gpu_refuse_unlowered(buf, "GpuShra"),
+        GpuOpcode::GpuShl => {
+            var out = buf
+            if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
+                out = ptx_push_str(out, "    shl.b64 ")
+                out = ptx_push_str(out, gpu_reg_u64(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            } else {
+                out = ptx_push_str(out, "    shl.b32 ")
+                out = ptx_push_str(out, gpu_reg_u32(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            }
+            ptx_push_str(out, ";\n")
+        }
+        GpuOpcode::GpuShr => {
+            var out = buf
+            if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
+                out = ptx_push_str(out, "    shr.u64 ")
+                out = ptx_push_str(out, gpu_reg_u64(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            } else {
+                out = ptx_push_str(out, "    shr.u32 ")
+                out = ptx_push_str(out, gpu_reg_u32(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            }
+            ptx_push_str(out, ";\n")
+        }
+        GpuOpcode::GpuShra => {
+            var out = buf
+            if op.ty == GpuType::GpuU64 || op.ty == GpuType::GpuB64 || op.ty == GpuType::GpuI64 {
+                out = ptx_push_str(out, "    shr.s64 ")
+                out = ptx_push_str(out, gpu_reg_u64(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u64(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            } else {
+                out = ptx_push_str(out, "    shr.s32 ")
+                out = ptx_push_str(out, gpu_reg_u32(op.dst_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.lhs_reg))
+                out = ptx_push_str(out, ", ")
+                out = ptx_push_str(out, gpu_reg_u32(op.rhs_reg))
+            }
+            ptx_push_str(out, ";\n")
+        }
         GpuOpcode::GpuSin => gpu_refuse_unlowered(buf, "GpuSin"),
         GpuOpcode::GpuStGlobalWriteback => gpu_refuse_unlowered(buf, "GpuStGlobalWriteback"),
         GpuOpcode::GpuTmaLoad => gpu_refuse_unlowered(buf, "GpuTmaLoad"),
@@ -3099,6 +3264,18 @@ fn gpu_push_name(buf: PtxBuf, name: Name) -> PtxBuf with Mut, Panic, Div {
     var i: i64 = 0
     while i < name.len {
         out = ptx_push_byte(out, name.buf[i as usize])
+        i = i + 1
+    }
+    out
+}
+
+fn gpu_push_sanitized_entry_name(buf: PtxBuf, name: Name) -> PtxBuf with Mut, Panic, Div {
+    var out = buf
+    var i: i64 = 0
+    while i < name.len {
+        var b = name.buf[i as usize]
+        if b == 36 as i8 { b = 95 as i8 }
+        out = ptx_push_byte(out, b)
         i = i + 1
     }
     out
