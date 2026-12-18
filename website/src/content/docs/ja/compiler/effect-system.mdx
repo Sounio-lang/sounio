@@ -1,25 +1,59 @@
 ---
-title: "Effect System"
-description: "How the Sounio compiler checks effects: source map of self-hosted/check/effects.sio and the effects subsystem, and what handlers do today."
+title: "エフェクトシステム"
+description: "エフェクトシステム：副作用は型に入る。Sounio は宣言された with 節をコンパイル時に検査する（E035）。ソース地図。エフェクトシステムのガイドから読み始めてください。"
 weight: 63
 category: "compiler"
 topic_id: "website.docs.compiler.effect-system"
 authority: "dual"
 audience: "contributors"
-last_validated: "unvalidated"
-validated_by: "none"
+last_validated: "2026-12-15"
+validated_by: "compiler-sources"
 source_of_truth: "docs/governance/topic-registry.v1.json#website.docs.compiler.effect-system"
 ---
 
-# Effect System
+import EffectCheckerAlgebraicAnswer from '../../../../components/docs/EffectCheckerAlgebraicAnswer.astro';
 
-effect system は今も設計の中心ですが、公開 docs では、強制されている signature 契約と、進化中の豊かな handler model を分けて説明するようになりました。
+[エフェクトシステムの概要](/ja/learn/effects/)は、言語を使う人向けの契約です。名前付き関数は `with` を宣言し、呼び出し先のエフェクトを省いた呼び出し元は拒否されます。このページは、その契約を強制するチェッカーの、貢献者向けの地図であり、ハンドラが今日何をするかの地図です。
 
-## 本日時点で確認済み
-- 明示的な `with ...` effect は現在も言語契約の実体です。
-- `with IO` は外側の境界に置き、残りの pipeline はできるだけ pure に保ってください。
-- カスタム effect は言語設計の一部ですが、深い handler 体験はまだ進化中です。
+## Sounio に代数的エフェクトはありますか？
 
-## 現在の注意点
-- より豊かな handler モデルは設計上存在しますが、実行サポートはまだ一様ではありません。
-- LLVM、GPU、LSP などの backend は、ソース配置ではなく artifact ごとに確認する必要があります。
+<EffectCheckerAlgebraicAnswer />
+
+宣言されたエフェクトが検査される部分です。シグネチャの `with` と、呼び出し元が呼び出し先のエフェクトを省いたときの E035 です。ハンドラの部分は、下に挙げる研究言語が提供するもののうち、意図して小さい部分集合です。表は各プロジェクト自身の文書が述べていることを列挙します。Sounio の行はリポジトリ内のファイルを引きます。
+
+| 言語 | 型の中のエフェクト | ハンドラ | 再開 | 出典 |
+| --- | --- | --- | --- | --- |
+| Koka | はい。"Koka infers and tracks the effect of every function in its type"。row-polymorphic なエフェクト型です。 | はい。"effect types and handlers"。 | ハンドラは複数回再開できます（本に "Resuming more than once" という節があります）。 | [readme](https://github.com/koka-lang/koka/blob/master/readme.md), [book](https://koka-lang.github.io/koka/doc/book.html) |
+| OCaml 5 | 静的な追跡はありません。マニュアルは "effect handlers in OCaml do not provide effect safety" と述べます。コンパイラは、実行されたエフェクトが処理されているかを検査しません。 | はい。深いハンドラです。 | One-shot。continuation は "must be resumed ... exactly once"。"OCaml does not support multi-shot continuations." | [manual, effects chapter](https://ocaml.org/manual/5.3/effects.html) |
+| Effekt | はい。処理された本体の型は `Unit / {}` で、残るエフェクトがないことを意味します。 | はい。`try { ... } with ...` ハンドラです。 | `resume` は複数回呼べます。網羅探索の例は `resume(true)` と `resume(false)` を呼びます。 | [effect handlers](https://effekt-lang.org/docs/concepts/effect-handlers) |
+| Unison | はい。ability は関数型に現れます。例は `{Store a}` です。 | はい。ability handler は ability のコンストラクタにマッチします。 | "A handler can choose to call the continuation or not, or to call it multiple times." | [abilities and ability handlers](https://www.unison-lang.org/docs/language-reference/abilities-and-ability-handlers/) |
+| Eff | 引用したページには書かれていません。 | はい。"a functional programming language based on algebraic effect handlers"。 | 引用したページには書かれていません。 | [eff-lang.org](https://www.eff-lang.org/) |
+| Sounio | はい。両方のエンジンです。`with` がエフェクトを名付け、欠けているものは E035 です。シグネチャは Madaros で相異なるエフェクトを最大 8 個持ち、9 個目は E246 です。ユーザーエフェクトは `effect` で宣言します。 | はい。Madaros です。`handle<E> { body } with { on op() -> ... return(x) -> x }`、深いハンドラで、処理される本体内に `perform E.op(args)` があります。フォールバックエンジン lean_single は `handle` で E200 を報告します。 | Linear one-shot。`resume` は節を通る各経路でたかだか一度です。ゼロ回は許され、本体は破棄されます。二度目は E294 です。`on` 節の外の `resume` は E293 です。multi-shot はありません。 | [S07 effect handlers](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md), [S06 effect rows](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S06_EFFECTS_ROWS.md), tests below |
+
+Sounio にないもの：multi-shot の継続、shallow ハンドラ、row-polymorphic なエフェクト（`TyEffectVar` と `TyEffectRow` は存在し、そのコンストラクタを呼ぶものはありません。下記を参照）。ハンドラの部分集合はコンパイル時に閉じて失敗します。処理される値と操作の結果はスカラー整数です。`f64` と `string` の本体は E299 です。`perform` は同じ関数の処理される本体の中になければならず、呼ばれる関数の中の `perform` は、コンパイラがそれを lowering するときに拒否されます。節はローカルをキャプチャしません。handle は perform の引数を最大 5 個、節を 12 個まで取り、入れ子は最大 8 段です（E299）。実行された操作に対する節の欠落は E295、未知のエフェクト名は E290 です。[S07](https://github.com/Sounio-lang/sounio/blob/main/docs/spec/S07_EFFECT_HANDLERS.md) の状態注記は同じ制限を列挙します。
+
+Sounio の行の背後にあるコンパイラテストは、すべてリポジトリの `tests/` の下にあります。
+
+- Run-pass: [fx1_install](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx1_install.sio), [fx4_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx4_resume.sio)（resume は一度。11 を印字）, [fx5_zero_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx5_zero_resume.sio), [fx9_nesting](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/fx9_nesting.sio), [handler_discharge](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/handler_discharge.sio)。
+- コンパイル時に拒否: [fx7_double_resume](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx7_double_resume.sio)（E294）, [fx8_missing_clause](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_missing_clause.sio)（E295）, [fx8_unknown_effect](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx8_unknown_effect.sio)（E290）, [fx14_float_body](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx14_float_body.sio) と [fx17_depth9](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/fx17_depth9.sio)（E299）。
+- 宣言されたエフェクト: [io_effect_not_declared](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/io_effect_not_declared.sio) と [user_effect_missing_in_caller_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/user_effect_missing_in_caller_madaros.sio)（E035）, [user_effect_declared_madaros](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/user_effect_declared_madaros.sio)（実行される）。
+
+## チェッカーが実行するもの
+
+`self-hosted/check/effects.sio` が集合です。組み込みエフェクトを 30 個、id 0 から 29 まで名付けます（`effect_named_id_max` は 29 を返します）。`effects_subset` が呼び出し検査です。必要な id はすべて、宣言された配列に現れなければなりません。`self-hosted/check/check.sio` がその検査を呼びます。同じファイルは `current_effects` を 8 スロットで保持します。9 個目の相異なるエフェクトは E246（`checker_emit_e246`）であり、静かな破棄ではありません。保持されていない未知の名前も E246 です。保持される名前は `effect_name_is_held` に列挙され、今も破棄されます。
+
+名前付き関数は既定では推論されません。欠けた `with` は E035 です。クロージャ本体は `checker_check_closure_expr_inplace` でクロージャのシグネチャへ推論され、その後、囲む関数のエフェクト集合が復元されます。名前付き関数の関数間推論は `SOUNIO_EFFECT_INFER=1` で、既定ではオフです（`checker_effect_inference_enabled`）。
+
+lean_single がもう一つのエンジンです。`FN_EFFECTS`（`self-hosted/compiler/lean_single.sio`）にビットマスクを格納し、`bitset_is_subset` で呼び出しを検査します。8 スロットの上限は Madaros のものです。lean_single は 9 個を受け付けます。呼び出し先のエフェクトが呼び出し元にないとき、両方のエンジンが E035 を出します。
+
+## チェッカーの中の宣言されたエフェクトとハンドラ
+
+`effect` 項目は `self-hosted/parser/items.sio` でパースされます。操作の後のセミコロンは任意です。項目パーサは、次の操作の前にセミコロンか改行を読み飛ばします。Madaros が走らせるコレクタ `checker_collect_item_inplace` には effect 項目の腕があり、`checker_collect_effect_def_inplace` を呼ぶので、宣言されたエフェクトは登録されます。対になる `tests/run-pass/user_effect_declared_madaros.sio` と `tests/compile-fail/user_effect_missing_in_caller_madaros.sio` が証人です。`docs/spec/2026-10/03-evidence.tsv` の EFF-021 は、その腕が存在する前の状態を記録します。
+
+`handle`、`perform`、`resume` は `self-hosted/parser/exprs.sio`（`parse_handle_expr`、`parse_perform_expr`、`parse_resume_expr`）でパースされます。Madaros は `self-hosted/check/check.sio` の `check_handle_expr` でそれらを検査し、網羅性と one-shot の線形性を報告します（E290 から E299）。`self-hosted/ir/lower.sio` の `lower_handle_expr_ref` はハンドラを `__sounio_fx_*` ビルトインの呼び出しへ lowering し、`self-hosted/native/codegen_x86_linux.sio` がそれを実装します。裁定は `docs/spec/S07_EFFECT_HANDLERS.md` の 7.4 節です。深いハンドラと、線形な one-shot 継続です。そのファイルの 7.1 から 7.3 節は実装より前のものです。lean_single は `handle` を実装せず、E200 を報告します。
+
+`TyEffectVar` と `TyEffectRow` は `self-hosted/check/types.sio` にあります。`ty_effect_var` も `ty_effect_row` も呼ぶものはありません。走っているチェッカーは `self-hosted/check/effects_row.sio` をインポートしません。`self-hosted/effects/` には `self-hosted/` の下で `use effects::` するインポート元がないので、走っているコンパイラの一部ではありません。
+
+## 次に読む場所
+
+プログラムが従う規則が欲しいときは、[エフェクトシステムの概要](/ja/learn/effects/)から始めてください。診断を関数までたどるときは、このページに留まってください。IO 関数の純粋な呼び出し元に対する compile-fail の証人は `tests/compile-fail/effect_io_in_pure.sio` です。

@@ -1,4 +1,4 @@
-import { FORMER_LANGUAGE_NAME, SITE_AUTHOR } from './structured-data.mjs';
+import { PERSON_ID, SITE_AUTHOR, SOFTWARE_APPLICATION_ID } from './structured-data.mjs';
 import { UNCERTAINTY_EN } from './uncertainty-page.mjs';
 
 /**
@@ -13,9 +13,12 @@ import { UNCERTAINTY_EN } from './uncertainty-page.mjs';
  */
 export const ENGLISH_SEARCH = {
   '/': {
-    title: 'Sounio, a programming language: units, uncertainty',
+    // Query phrase first, with nothing between the two words. "Epistemic
+    // state" is the type-system distinction; uncertainty is named in the
+    // description, where units of measure fit as well.
+    title: 'Sounio programming language: units and epistemic state',
     description:
-      'Metres added to seconds is refused before the program runs, and a Knowledge value carries a standard uncertainty. Sounio 3.0 (pre-release).',
+      'The Sounio programming language checks units of measure, uncertainty and epistemic state in the type system. Sounio 3.0 (pre-release).',
   },
   '/learn/': {
     title: 'Sounio guides: effect system, units, and uncertainty',
@@ -344,8 +347,10 @@ export const SELF_HOSTED_PAGE = {
   },
   about: {
     '@type': 'SoftwareApplication',
+    '@id': SOFTWARE_APPLICATION_ID,
     name: 'Sounio',
-    alternateName: FORMER_LANGUAGE_NAME,
+    author: { '@id': PERSON_ID },
+    creator: { '@id': PERSON_ID },
   },
 };
 
@@ -423,6 +428,29 @@ export const SPANISH_SEARCH = {
     description:
       'Guías del lenguaje Sounio: unidades de medida, el sistema de efectos, tipos de refinamiento, propagación de incertidumbre y el compilador autoalojado.',
   },
+  // The Spanish body is a translation of the English page, but its title and
+  // description were the English frontmatter ("Pattern Matching" and the
+  // English sentence). Mirrors ENGLISH_SEARCH for the same path.
+  '/learn/language/pattern-matching/': {
+    title: 'Pattern matching en Sounio: guards y patrones anidados',
+    description:
+      'Pattern matching exhaustivo con match, guards y patrones anidados. El compilador verifica todos los casos y avisa de los brazos inalcanzables.',
+  },
+};
+
+/**
+ * Simplified Chinese copy for pages whose /zh/ file is a current translation
+ * of the English page (an indexable member of the hreflang cluster). English
+ * queries such as "effect system" reached the old /zh/ stub because its title
+ * and description were English. Mirrors ENGLISH_SEARCH for the same path; the
+ * visible H1 stays the document title.
+ */
+export const CHINESE_SEARCH = {
+  '/learn/compiler/effect-system/': {
+    title: 'Sounio 效果系统（Effect system）：已声明效果详解',
+    description:
+      '效果系统（effect system）：把副作用写进类型。Sounio 在编译期检查已声明的 with 子句（E035）。附检查器源码地图；入门请先读效果系统指南。',
+  },
 };
 
 export function englishSearchFor(barePath, locale) {
@@ -433,6 +461,7 @@ export function englishSearchFor(barePath, locale) {
 export function searchCopyFor(barePath, locale) {
   if (locale === 'en') return ENGLISH_SEARCH[barePath];
   if (locale === 'es') return SPANISH_SEARCH[barePath];
+  if (locale === 'zh') return CHINESE_SEARCH[barePath];
   return undefined;
 }
 
@@ -441,6 +470,7 @@ const COMPILER_VERSION = /v0\.80|v0\.99|v0\.100|v1\.0/;
 const SEARCH_COPY = [
   ...Object.entries(ENGLISH_SEARCH),
   ...Object.entries(SPANISH_SEARCH).map(([pathName, copy]) => [`es:${pathName}`, copy]),
+  ...Object.entries(CHINESE_SEARCH).map(([pathName, copy]) => ['zh:' + pathName, copy]),
 ];
 
 const PRIORITY_ENGLISH = new Set([
@@ -462,6 +492,20 @@ for (const [page, copy] of SEARCH_COPY) {
   // and still name uncertainty and Knowledge. The version phrase is
   // in the meta description. Priority pages, including Spanish, stay in
   // 50–60 and 120–155. Snippet pages use the indexable English range.
+  if (page.startsWith('zh:')) {
+    // CJK counts one code unit per character. 12–40 units with the Latin
+    // keyword fits the pixel width of 50–60 Latin characters.
+    if (copy.title.length < 12 || copy.title.length > 40) {
+      throw new Error(page + ' title length ' + copy.title.length + ' is outside 12–40');
+    }
+    if (copy.description.length < 50 || copy.description.length > 110) {
+      throw new Error(page + ' description length ' + copy.description.length + ' is outside 50–110');
+    }
+    if (COMPILER_VERSION.test(copy.title) || COMPILER_VERSION.test(copy.description)) {
+      throw new Error(page + ' title or description names a compiler version');
+    }
+    continue;
+  }
   const priority = page.startsWith('es:') || PRIORITY_ENGLISH.has(page);
   const titleMin = !priority ? 30 : page === '/learn/examples/' ? 48 : 50;
   const descMin = priority ? 120 : 70;

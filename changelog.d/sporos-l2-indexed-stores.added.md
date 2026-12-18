@@ -1,0 +1,1 @@
+Bootstrap contributors can now assign to indexed global i8 and i64 arrays and use as usize in indices. L2 checks index bounds before evaluating a store value and rejects values outside the signed i8 range when storing to an i8 array.
