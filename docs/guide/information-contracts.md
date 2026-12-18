@@ -219,3 +219,94 @@ contains three inverse pairs. The native gate compares machine results
 with independent integer arithmetic on x86-64 Linux. The HR11.3 trust
 boundary still applies. The proof assumes the serialized calls denote
 the wrapping builtins. No hardware or floating-point claim follows.
+
+## HR11.5 · Recover an affine state with a minimal record
+
+Doubling loses the high bit. In the following example, 5 and 2⁶³ + 5
+both give 10. The compiler generates `save` and `restore` so the caller can
+distinguish the two original states.
+
+```sio
+@information_recoverable(record = save, inverse = restore)
+fn double(s: i64) -> i64 { wrapping_add(s, s) }
+
+fn main() -> i32 {
+    let s = 0x8000000000000005
+    let t = save(s)
+    let y = double(s)
+    if t != 1 || y != 10 { return 1 }
+    if restore(y, t) != s { return 2 }
+    0
+}
+```
+
+Use the same explicit wrapping grammar as HR11.4. Both generated names
+are required, must be fresh and inherit the source visibility. The
+parameter name `__sio_saved` is reserved in these contracts. For a nonzero
+side coefficient, put `given = x` before `record` and retain that same
+second word. E436 reports missing record or inverse names, or a missing
+side declaration. A cancelled side coefficient permits unary recovery
+without the side. Ordinary preserving and erasing contracts keep their
+existing meaning.
+
+```sio
+@information_recoverable(given = x, record = save_mix, inverse = undo_mix)
+fn mix(s: i64, x: i64) -> i64 {
+    wrapping_add(wrapping_mul(12, s), wrapping_sub(x, 7))
+}
+```
+
+Here `save_mix(s)` returns the top two bits as a number from 0 through 3.
+Call `undo_mix(mix(s, x), x, save_mix(s))` with the matching values.
+The compiler checks argument count. The caller is responsible for keeping
+the record paired with the observation and retaining it before discarding s.
+
+| Multiplier a modulo 2⁶⁴ | Loss d | Record | Recovery arguments without given |
+| --- | ---: | --- | --- |
+| Odd | 0 | Constant zero, no storage needed | y |
+| 2 | 1 | High bit | y, record |
+| 12 | 2 | High two bits | y, record |
+| 256 | 8 | High byte | y, record |
+| 0 | 64 | Original word | y, record |
+
+With `given`, insert x immediately after y. All generated parameters and
+results are `i64`. Width measures the minimum number of **information bits**
+in a fixed-size auxiliary channel. The native ABI still passes a full word
+when d is positive. Physical packing, storage and a history buffer are
+outside this contract.
+
+### Why the width is exact
+
+For a nonzero coefficient a, d counts its trailing zero bits. For a = 0
+take d = 64. Let L = 2^(64−d). Save the unsigned quotient floor(s/L).
+For intermediate widths the compiler multiplies the offset-corrected
+observation by k satisfying k·a = 2^d modulo 2⁶⁴. A logical right shift
+by d then yields the low 64−d bits. Adding L times the record restores s.
+The endpoint cases avoid shifting by 64.
+
+For any fixed side x, all states j·L for 0 ≤ j < 2^d have the same output
+because a·L = 0 modulo 2⁶⁴. A correct auxiliary encoder must distinguish
+all of them. The [Lean proof](../../formal/SCInformationRecovery.lean)
+counts this injection into an arbitrary finite alphabet, proves the tag
+range and verifies reconstruction for every 64-bit state. It assumes
+the full input domain and a known side when requested. The bound concerns
+worst-case fixed width, independent of the distribution of inputs.
+
+### Reproduce the width and recovery checks
+
+Use the HR11.3 environment and a fresh certificate path.
+
+```bash
+python3 -B tools/ir/certify_inverse.py tests/fixtures/hr115/recovery.sio /tmp/Recovery.lean
+bash scripts/ci/hr115_recovery_gate.sh
+```
+
+The compiler emits a `SIO_RECOVERY_V1` record under `SOUNIO_INFO_CERT=1`.
+It names the original, recorder and decoder, then gives the base arity
+(1 or 2 before appending the record), d and three prefix expression trees
+separated by equals signs. The generated trees use `t` for the saved word
+and `>` for logical shift. The adapter reports the widths after Lean
+checks the file. Each [certificate](../../tests/fixtures/hr115/Certificate.lean)
+binds both generated trees to the proof and checks both arithmetic
+identities for the actual normalized source. The HR11.3 trust boundary
+applies. Native behavior is tested separately on x86-64 Linux.
