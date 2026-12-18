@@ -8,6 +8,7 @@
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/claude/tribe-music/a3-q1/sio/job-%j.log
 # Prediction before submission: small finite fixture <15 min and <6 GiB;
+# all-parcel 101-vertex fixture <30 minutes and <6 GiB;
 # coordinator synthetic tree, if full size, <12 hours and <40 GiB.
 # A planted clip-specific AUD signal will yield positive r and r_spec and
 # true r above the run-shift control. Fixture targets r and r_spec >0.98.
@@ -27,9 +28,10 @@ ulimit -s unlimited
 src=experiments/tribe_music_a3
 ./bin/souc build "$src/q1.sio" -o "$work/q1"
 out=/orangefs/training/claude/tribe-music/a3-q1/sio
-if [[ "$input_root" == fixture ]]; then
+if [[ "$input_root" == fixture || "$input_root" == complete ]]; then
+    fixture_mode="$input_root"
     input_root="$work/fixture"
-    python3 "$src/test_fixture.py" "$input_root"
+    python3 "$src/test_fixture.py" "$input_root" "$fixture_mode"
     last="$input_root/derivatives/fmriprep-25.2.8/sub-005/func/sub-005_task-Test_run-06_hemi-R_space-fsaverage5_bold.func.gii"
     dest="$out/fixture-$SLURM_JOB_ID.tsv"
 else
@@ -49,7 +51,8 @@ cp "$work/results.tsv" "$dest.$SLURM_JOB_ID.tmp"
 mv "$dest.$SLURM_JOB_ID.tmp" "$dest"
 sha256sum "$dest"
 if [[ -n "${last:-}" ]]; then
-    python3 "$src/check_fixture.py" "$dest"
+    python3 "$src/check_fixture.py" "$dest" "$fixture_mode"
+    if [[ "$fixture_mode" == complete ]]; then exit 0; fi
     cp tests/fixtures/fmri/surface/bad_nan.func.gii "$last"
     if "$work/q1" "$input_root" > refusal.log; then exit 1; fi
     cat refusal.log

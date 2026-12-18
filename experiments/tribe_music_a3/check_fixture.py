@@ -9,6 +9,7 @@ from pathlib import Path
 with Path(sys.argv[1]).open() as f:
     rows = {(int(row['subject']), row['region'], row['quantity']): row['value']
             for row in csv.DictReader(f, delimiter='\t')}
+complete = len(sys.argv) > 2 and sys.argv[2] == 'complete'
 assert len(rows) == 5*(200*39+45+7)
 
 def check(region, key, expected):
@@ -115,10 +116,16 @@ def intervals(x,y,specific):
         check('AUD',prefix+key,samples[int(k)]*(1-k%1)+samples[int(k)+1]*(k%1))
     check('AUD','p'+suff,hits/5001)
     if not specific:
-        for parcel in ['P001','P002','P101','P102']:
+        parcels = [f'P{p:03d}' for p in range(1,201)] if complete else ['P001','P002','P101','P102']
+        for parcel in parcels:
             check(parcel,'p_max',hits/5001)
-            check(parcel,'q_bh',min(1,hits/5001*200/4))
+            check(parcel,'q_bh',min(1,hits/5001*(1 if complete else 50)))
 
 intervals(x,y,False)
 intervals(profile(x),profile(y),True)
+if complete:
+    for net in ['Vis','SomMot','DorsAttn','SalVentAttn','Limbic','Cont','Default']:
+        check(net,'r',corr(x,y))
+    for p in range(1,201):
+        check(f'P{p:03d}','r',corr(x,y))
 print('fixture oracle passed')
