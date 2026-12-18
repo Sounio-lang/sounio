@@ -1,0 +1,59 @@
+// Append to the native dynamic host helpers in place of its main.
+fn main() -> i32 with IO, Mut, Div, Panic, Alloc {
+    let h = heap_alloc(8) as i64
+    if !receive_dyn(h,8) { return 1 }
+    let cfg = read_i64(h,0)
+    let g = ce_open()
+    if !g.ok { return 2 }
+    let t = ce_prepare_timed(&g)
+    var q = ce_queue(&g)
+    if !t.ok || !q.ok { return 3 }
+    let m = ce_module(&g,pb_cstr(read_file("dyn.ptx")))
+    if m == 0 { return 4 }
+    let kernel = ce_function(&g,m,"dyn")
+    if kernel == 0 { return 5 }
+    let s = ce_alloc(&g,34816)
+    let x = ce_alloc(&g,2049024)
+    let a = ce_alloc(&g,638976)
+    let input = heap_alloc(2049024) as i64
+    let host = heap_alloc(573440) as i64
+    let oracle = heap_alloc(573440) as i64
+    var rep: i64 = 0
+    while rep < 64 {
+        if !receive_dyn(h,8) { return 6 }
+        let n = read_i64(h,0)
+        let lanes = if n == 250 { 256 } else { 250 }
+        let size = 512*(n+2)
+        if !receive_dyn(input,34816) || ce_h2d(&g,s,input as *mut u8,34816) != 0 { return 7 }
+        if !receive_dyn(input,size) || ce_h2d(&g,x,input as *mut u8,size) != 0 || ce_sync(&g) != 0 { return 8 }
+        let params = args_dyn(s,a,x,n,lanes,cfg)
+        if !ce_enqueue(&t,&q,kernel,8,32,params) || !ce_queue_wait(&q) { return 9 }
+        if !receive_dyn(oracle,65536) { return 10 }
+        if ce_timed_d2h(&t,host as *mut u8,a,lanes*256) != 0 || !compare_dyn(host,oracle,lanes,1,false) { return 11 }
+        if ce_timed_d2h(&t,host as *mut u8,s,lanes*136) != 0 { return 12 }
+        var lane: i64 = 0
+        while lane < lanes {
+            var j: i64 = 0
+            while j < 17 {
+                if read_i64(host,lane*17+j) != read_i64(oracle,lane*32+j) { return 13 }
+                j = j + 1
+            }
+            lane = lane + 1
+        }
+        if !receive_dyn(oracle,573440) { return 15 }
+        if ce_timed_d2h(&t,host as *mut u8,a+65536,lanes*2240) != 0 { return 16 }
+        var word: i64 = 0
+        while word < lanes*280 {
+            if (word % 280) < 274 && read_i64(host,word) != read_i64(oracle,word) {
+                print("TRACE_DIFF "); print_int(rep); print(" "); print_int(word)
+                print(" "); print_int(read_i64(host,word)); print(" "); print_int(read_i64(oracle,word)); println("")
+                return 17
+            }
+            word = word+1
+        }
+        rep = rep + 1
+    }
+    if !ce_queue_close(&!q) { return 14 }
+    println("MATCH_PASS")
+    0
+}
