@@ -195,5 +195,35 @@ Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or t
 | A field projection carries the field's set | ESTABLISHED in the fragment: `proj_carries_field_set`, plus the witness `require (snd ⟨knight 3, 7⟩)` accepted while `require (fst …)` is refused. In the compiler: OBSERVED on #3748, `ident_struct_field_projection_precise`. |
 | A and K are kept apart; an aleatory value meets `require` but not `requireExact` | ESTABLISHED in the fragment: the `typeOf` examples for `k3 + g5`, `require g5`, `requireExact g5`, and the square of an aleatory value (whose residue stays in A). |
 | A type-correct, value-changing rewrite passes Core Lint and fails semantic refinement | Needs Core Lint and theorem (d). NOT ESTABLISHED; depends on step 2. |
+| Generic type application, repeated evidence checks and path substitution agree across three implementations | NOT ESTABLISHED |
+| Contract checking, hole refusals and instance preservation (e) | NOT ESTABLISHED |
 
 Decision 3 of ADR-032 asks for (a) and (b) to be closed before step 3. Both are closed **for this fragment**, including fields, which step 3 lowers first. Summaries as data are the remaining extension before step 3's call construct.
+
+## 7. Generic extension
+
+P1 specifies elaborated SC. Decision 3 solves metavariables upstream. Decision 4 checks every item, including unused templates, before specialization. A template parameter is a rigid type, never inferred from a use. An impl supplies code for a summary hole. Its body cannot strengthen the summary visible to callers.
+
+| Rule | Premises | Conclusion |
+|---|---|---|
+| Bound | fresh bound name, distinct methods, well-scoped signatures | register a nominal bound and one hole per qualified method per constrained parameter |
+| Impl | closed receiver type, unique (bound,type), exactly the declared methods, each body checks with only x bound to its declared input after Self substitution | register dictionary after all result shapes and contracts pass, otherwise refuse here (E315) |
+| Evidence | for a rigid argument its binder lists B, for a closed argument the earlier impl table contains (B,t) | t satisfies B. No structural or blanket instances |
+| Abstract | distinct fresh type parameters, bounds in scope, body checks with these rigid types and its single annotated parameter | bind function to the inferred result type expression with its path parameter and method holes |
+| Apply | equal arity, Evidence for **every** listed bound of **every** explicit argument on each application, operand type equals substituted parameter type | instantiate the checked result by simultaneous capture-free substitution and path replacement πbody := site::π. Failed evidence is E315 |
+| Method | Evidence for dispatch type and qualified bound, operand type equals substituted method input | use the contract transfer below at every use of this hole, including closed dispatch |
+
+Only item binders introduce type variables. A bare variable admits Var, Let, forwarding, method dispatch and pairing. Proj requires a visible pair. Scalar operations require visible scalar types. Check without enumerating future impls. Substitution replaces leaves in types (recursively in pairs) and replaces the abstract path tail in fresh identities. A type argument pushes no site. Only the ordinary value call pushes one. A hole owns no fresh identity visible to its caller. Forwarding a type variable therefore preserves its entire substituted type including a discard trace. Checking an instance never reruns a refused template with extra information.
+
+**Contracts.** Method inputs are ordinary types with optional Self leaves. Results are either ordinary types (structural equality after substitution, including all epistemic fields), or the existential result signature `tracked` for any Knowledge result. Contracts are allowed only on `tracked`; decision 10's source-summary holes apply to that result. An ordinary result constrains the implementation shape and type, but the caller sees seal(result): replace every Knowledge leaf by (U,U,none), preserve num and D, and recurse over pairs. On a rigid variable keep seal(a) symbolic and opaque to scalar and pair rules. Substitution commutes with seal, and seal(seal(t)) = seal(t). A signature alone therefore cannot transmit a tracked form or support cancellation. Impl checks ordinary result equality before sealing. At an existential result the impl check is shape plus the contract table below.
+
+| tracked result contract | caller sees (A,K,f) | impl must prove from its inferred tracked result |
+|---|---|---|
+| omitted | (U,U,none) | any tracked result |
+| NoK | (U,∅,none) | K = ∅ |
+| Exact | (∅,∅,some []) | A = K = ∅ (empty K excludes all runtime Knightian terms) |
+| PreservesNoK | NoK when the input is num, discarded or tracked with empty K, otherwise omitted | same conditional obligation using the declared instantiated input |
+
+The conditional is evaluated during template checking and its branch is frozen. A rigid input gives no empty-K evidence. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
+
+**Obligation (e).** Never export a more precise instance than the substituted template. In particular the cancellation witness would pass if specialized by inlining its identity implementation. Its template refusal survives. Type substitution can reveal the type of a forwarded parameter, exactly as specified by the template. It cannot recover information hidden by a hole.
