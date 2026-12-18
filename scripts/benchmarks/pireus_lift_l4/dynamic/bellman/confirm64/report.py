@@ -134,6 +134,7 @@ def decisions(data, x, panels):
 def estimate(data, x, panels):
     hit, eligible = decisions(data, x, panels)
     metrics, contrasts, by_panel, ages = [], [], [], []
+    diagnostic = []
     rng = np.random.default_rng(41810)
     for w, label in [(288, 'C'), (224, 'B')]:
         all_event = data[:, 0, 1] == w
@@ -149,6 +150,16 @@ def estimate(data, x, panels):
         allowed = eligible[x[:, 5] == w]
         feasible = rm - np.where(allowed, forced, np.inf).min(axis=1, keepdims=True)
         assert np.all(feasible >= 0)
+        # Post hoc accounting only. Differences sum to the primary contrast
+        # times the crossing count. Pooled RMSE instead follows total SSE.
+        change = rm[:, 2] - rm[:, 0]
+        for age in [0, *AGES]:
+            keep = (sub[:, 2, 2] == age) if age else np.ones(m, dtype=bool)
+            if keep.any():
+                v = change[keep]
+                diagnostic.append([label, age or 'all', len(v), (v < 0).sum(), (v == 0).sum(),
+                                   (v > 0).sum(), -v[v < 0].sum(), v[v > 0].sum(), v.sum(),
+                                   (sse[keep, 2] - sse[keep, 0]).sum()])
         summary = np.column_stack([feasible, reg, sse/250, np.ones(m)])
         totals = np.zeros((64, summary.shape[1]))
         np.add.at(totals, group, summary)
@@ -187,6 +198,7 @@ def estimate(data, x, panels):
     save('metrics', 'event arm n feasible unrestricted mean_rmse pooled_rmse all_pooled', metrics)
     save('contrasts', 'event unit reference metric estimate lo hi usable wins ties losses', contrasts)
     save('panels', 'event panel n fixed gram learned d_fixed d_gram', by_panel)
+    save('diagnostic', 'event age n wins ties losses saved_rmse lost_rmse net_rmse net_sse', diagnostic)
     save('stops', 'event arm t10 t11 t12 t13 t14 t15 t16', ages)
 
 
