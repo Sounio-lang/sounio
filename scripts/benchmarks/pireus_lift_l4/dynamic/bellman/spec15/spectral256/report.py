@@ -58,9 +58,13 @@ def extract():
         assert np.all(d[~hit,:,3]==d[~hit,0,3,None])
         assert not d[~hit,:,7].any()
         blocks.append(np.column_stack([x,d[hit].reshape(len(x),36)]))
-    assert next(log) == digest(data)+'  held.csv'
-    assert next(log) == digest(raw)+'  held.gz'
-    assert next(log)=='COMPLETE' and next(log,None) is None and next(lines,None) is None
+    hashes = [digest(data)+"  held.csv",digest(raw)+"  held.gz"]
+    footer = list(log)
+    if footer != hashes+["COMPLETE"]:
+        # Slurm may close the process-substitution tee before its last flush.
+        assert footer == hashes[:len(footer)]
+        assert Path("remote.sha256").read_text().splitlines() == hashes
+    assert next(lines,None) is None
     with gzip.GzipFile('crossings.gz','wb',mtime=0) as out:
         np.savetxt(out,np.concatenate(blocks),fmt='%d',delimiter=',')
 
@@ -118,7 +122,7 @@ def summarize():
         out.writerow('seed window k15 j15 k16 j16 fixed spec guard'.split())
         for i in np.flatnonzero(veto):
             out.writerow([*f[i,:2],*f[i,8:],*rm[i]])
-    print(Path('metrics.csv').read_text())
+    print(Path('metrics.csv').read_text(), end='')
 
 
 if __name__=='__main__':

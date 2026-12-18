@@ -4,7 +4,6 @@ export OMP_NUM_THREADS=16 OMP_WAIT_POLICY=passive
 cache=$1
 out=$cache/run-$SLURM_JOB_ID
 mkdir "$out"
-exec > >(tee "$out/held.log") 2>&1
 echo JOB="$SLURM_JOB_ID"
 nvidia-smi --query-gpu=name,driver_version,memory.free --format=csv
 sha256sum -c manifest
