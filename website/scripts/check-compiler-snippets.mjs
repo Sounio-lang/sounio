@@ -24,6 +24,7 @@ const GATED = [
   'src/content/docs/en/language/units-and-uncertainty.mdx',
   'src/content/docs/en/language.mdx',
   'src/content/docs/en/epistemic/uncertainty.mdx',
+  'src/content/docs/en/epistemic.mdx',
   'src/content/docs/en/compiler/lexer-parser.mdx',
 ];
 

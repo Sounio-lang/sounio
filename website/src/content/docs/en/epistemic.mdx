@@ -11,33 +11,78 @@ validated_by: "none"
 source_of_truth: "docs/governance/topic-registry.v1.json#website.docs.epistemic"
 ---
 
-Epistemic computing is still the part of Sounio that most clearly sets it apart. The public contract is narrower than the full research vision, but it is real: the checked artifact, current fixtures, and refusal tests all give you concrete ground to stand on.
-
-## What is currently demonstrated
-
-- The language still models `Knowledge`-style values as a first-class idea.
-- The current checked path proves explicit unwrap boundaries and confidence-based refusal behavior.
-- The vancomycin and COVID fixtures remain the best compact demonstrations of why epistemic typing matters in this repo.
-
-Sounio, mp-units and physure are compared, with the outputs that were run, on [Sounio vs mp-units vs physure](/learn/epistemic/sounio-vs-mp-units-vs-physure/). Measurements.jl, Python’s uncertainties library, and Sounio are compared on [uncertainty tools compared](/learn/epistemic/uncertainty-tools-compared/). For scientific computing, the library-versus-language answer is [uncertainty propagation](/learn/epistemic/uncertainty/).
-
-## Where to read and where to verify
-
-- [Expanded uncertainty and the coverage factor k](/learn/epistemic/expanded-uncertainty/) — U = k·u_c, the laboratory shorthand k = 2, and k95 from Welch–Satterthwaite.
-- `docs/reference/KNOWLEDGE_REFERENCE.md` describes the larger epistemic API model.
-- `docs/research/vancomycin-uncertainty.md` explains the strongest public case study in detail.
-- `self-hosted/check/epistemic.sio` is the implementation-facing directory to inspect for current checker work.
-- `tests/run-pass/vancomycin_propagation.sio`, `tests/run-pass/covid_2020_kernel.sio`, and the related compile-fail fixtures are the current proof points.
-
-## Minimal epistemic pattern
+A `Knowledge` value holds a nominal result, a variance, and a confidence. The program below stores all three, prints them, and calls `unwrap` with one string literal. That call returns the nominal result as an `f64`. `./bin/souc run` on the committed prebuilt printed the two lines under the program on 18 December 2026.
 
 ```sio
-let dose = Knowledge { value: 42.0 }
-let accepted: f64 = dose.unwrap("demo boundary")
+// souc:run
+// expect: value=42.000000 variance=0.250000 confidence=0.900000
+// expect: accepted=42.000000
+fn main() -> i32 with IO, Epistemic {
+    let dose = Knowledge { value: 42.0, variance: 0.25, confidence: 0.9 }
+    print("value=")
+    print_f64(dose.value)
+    print(" variance=")
+    print_f64(dose.variance)
+    print(" confidence=")
+    print_f64(dose.confidence)
+    print("\n")
+    let accepted: f64 = dose.unwrap("demo boundary")
+    print("accepted=")
+    print_f64(accepted)
+    print("\n")
+    return 0
+}
 ```
 
-## How to document this area responsibly
+```text
+value=42.000000 variance=0.250000 confidence=0.900000
+accepted=42.000000
+```
 
-- Separate the checked contract from the broader research model.
-- Use fixtures and refusal tests for claims about compile-time behavior.
-- Treat provenance, confidence, and uncertainty as part of the language story even when a particular artifact exposes only part of the full model.
+## What a Knowledge value holds
+
+[`ir_register_knowledge_layout`](https://github.com/Sounio-lang/sounio/blob/main/self-hosted/ir/lower.sio) in [`self-hosted/ir/lower.sio`](https://github.com/Sounio-lang/sounio/blob/main/self-hosted/ir/lower.sio) registers three float slots, named `value`, `variance`, and `confidence`. The same function registers `epsilon` as another name for the confidence slot.
+
+The checker types `.value`, `.variance`, `.confidence`, and `.epsilon` in [`self-hosted/check/check.sio`](https://github.com/Sounio-lang/sounio/blob/main/self-hosted/check/check.sio). Reading `.value` requires `with Epistemic`. The witness is [`tests/compile-fail/knowledge_value_requires_epistemic.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/knowledge_value_requires_epistemic.sio). On 18 December 2026 the committed compiler printed `error[E170]` for a `main` declared `with IO` that read `.value`.
+
+A literal that spells the same number `epsilon` prints it under both names. `./bin/souc run` on the committed prebuilt printed `epsilon=0.900000 confidence=0.900000` on 18 December 2026.
+
+```sio
+// souc:run
+// expect: epsilon=0.900000 confidence=0.900000
+fn main() -> i32 with IO, Epistemic {
+    let dose = Knowledge { value: 42.0, variance: 0.25, epsilon: 0.9 }
+    print("epsilon=")
+    print_f64(dose.epsilon)
+    print(" confidence=")
+    print_f64(dose.confidence)
+    print("\n")
+    return 0
+}
+```
+
+In that checker file, `knowledge_struct_lit_apply_fields` stores a literal `confidence` or `epsilon` from 0 to 1 as the stated confidence. The opening program sets `confidence: 0.9` and printed `0.900000`. The program just above sets `epsilon: 0.9` and printed both names as `0.900000`.
+
+[`docs/reference/KNOWLEDGE_REFERENCE.md`](https://github.com/Sounio-lang/sounio/blob/main/docs/reference/KNOWLEDGE_REFERENCE.md) describes a second value, `Epistemic`, with fields `val`, `variance`, and `confidence`, and the constructors `ep_measured`, `ep_certain`, and `ep_new`. That note treats `Knowledge<T>` as a separate compiler surface.
+
+[`tests/run-pass/covid_2020_kernel.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/covid_2020_kernel.sio) writes `provenance: "eu_cdc_march_2020"` and `provenance: "lombardy_march_2020"` on its literals. `./bin/souc check` and `./bin/souc run` on that file both exited 0 on 18 December 2026, and the run printed `0.003780`, the product the file's comment records for `0.18 * 0.021`. A read of `.provenance` on a `Knowledge` value is `error[E012]` on that same compiler: `no field provenance on type Knowledge<f64>`. The layout in [`self-hosted/ir/lower.sio`](https://github.com/Sounio-lang/sounio/blob/main/self-hosted/ir/lower.sio) gives `provenance` its own slot, index 3, beside the three floats.
+
+## The unwrap boundary
+
+`dose.unwrap("demo boundary")` is the call in the opening program. That run printed `accepted=42.000000`.
+
+`dose.unwrap()` is `error[E172]`. [`tests/compile-fail/knowledge_unwrap_requires_reason.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/knowledge_unwrap_requires_reason.sio) expects `Knowledge.unwrap requires exactly one argument`. On 18 December 2026 the committed compiler printed that sentence.
+
+`unwrap(123)` is `error[E173]`. [`tests/compile-fail/knowledge_unwrap_reason_must_be_string.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/compile-fail/knowledge_unwrap_reason_must_be_string.sio) is that program. On the same day the committed compiler printed `reason must be a string literal`.
+
+## Repository programs
+
+[`tests/run-pass/vancomycin_propagation.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/vancomycin_propagation.sio) declares `struct KnowledgeF64` with fields `value`, `uncertainty`, and `confidence`. `gum_mul` and `gum_div` in that file combine those fields. `./bin/souc check` on the file exited 0 on 18 December 2026.
+
+[`tests/run-pass/covid_2020_kernel.sio`](https://github.com/Sounio-lang/sounio/blob/main/tests/run-pass/covid_2020_kernel.sio) returns `Knowledge[f64, ValidUntil("2020-03-31"), Derived]`. `covid_kernel_march_2020` builds two `Knowledge` literals and multiplies them. `main` is declared `with IO, Epistemic` and prints `kernel.value`. The run quoted above printed `0.003780`.
+
+## Read next
+
+The propagation law for `Knowledge<T>`, and the variances the repository tests print, are on [uncertainty propagation](/learn/epistemic/uncertainty/). Units checked at compile time, beside that propagation, are on [units and uncertainty](/learn/language/units-and-uncertainty/). Expanded uncertainty U = k·u_c and the coverage factor are on [expanded uncertainty and the coverage factor k](/learn/epistemic/expanded-uncertainty/).
+
+Sounio, mp-units, and physure, with the outputs that were run, are on [Sounio vs mp-units vs physure](/learn/epistemic/sounio-vs-mp-units-vs-physure/). Measurements.jl, Python's uncertainties library, and Sounio are on [uncertainty tools compared](/learn/epistemic/uncertainty-tools-compared/).
