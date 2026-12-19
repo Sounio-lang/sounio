@@ -123,8 +123,60 @@ def recovery_proof(i, record):
             f"#print axioms optimal{i}", "end"]
 
 
+def pack_term(tokens, depth=0):
+    if not tokens or depth > 16:
+        raise ValueError("incomplete or too deep packing expression")
+    t = tokens.pop()
+    ops = {"&": "&&&", "|": "|||", "^": "^^^", "<": "<<<", ">": ">>>"}
+    if t in ops:
+        x = pack_term(tokens, depth + 1)
+        y = pack_term(tokens, depth + 1)
+        if t in ("<", ">"):
+            y += ".toNat"
+        return f"({x} {ops[t]} {y})"
+    if t in ("__lo", "__hi", "__off", "__tag"):
+        return t[2:]
+    return f"({word(t)} : W)"
+
+
+def pack_proof(i, record, prev):
+    kind, source, writer, reader, width, *tokens = record.split()
+    header = prev.split()
+    if (header[0] not in ("SIO_RECOVERY_V1", "SIO_PIPELINE_V1") or
+            header[1] != source or header[5] != width or writer == reader or
+            not writer.isidentifier() or not reader.isidentifier()):
+        raise ValueError("packing without matching recovery")
+    d = word(width)
+    tokens.reverse()
+    lo = pack_term(tokens)
+    if not tokens or tokens.pop() != "=":
+        raise ValueError("missing high lane")
+    hi = pack_term(tokens)
+    if not tokens or tokens.pop() != "=":
+        raise ValueError("missing reader")
+    result = pack_term(tokens)
+    if tokens or "tag" in result:
+        raise ValueError("invalid reader")
+    forward = (f"SCInformationPipeline.execute input{i} s x" if header[0] == "SIO_PIPELINE_V1"
+               else f"SCInformationAffine.eval s x input{i}")
+    side = "x" if header[4] == "2" else "z"
+    return ["", "section", "open Sounio Sounio.SCInformationPacked",
+            f"-- {source} -> {writer}, {reader}",
+            f"def store{i} (lo hi off tag : W) : W × W := ({lo}, {hi})",
+            f"def load{i} (lo hi off : W) : W := {result}",
+            f"theorem writer{i} : store{i} = put {d} := rfl",
+            f"theorem reader{i} : load{i} = SCInformationPacked.read {d} := rfl",
+            f"theorem packed{i} (lo hi off s x z : W) :",
+            f"    let p := store{i} lo hi off (SCInformationRecovery.run s 0 0 saved{i})",
+            f"    SCInformationRecovery.run ({forward}) {side} (load{i} p.1 p.2 off) output{i} = s := by",
+            f"  obtain ⟨fit, undo⟩ := optimal{i}.1 s x z",
+            f"  dsimp only",
+            f"  rw [writer{i}, reader{i}, recovery {d} (by decide) _ _ _ _ fit]",
+            f"  exact undo", f"#print axioms packed{i}", "end"]
+
+
 def render(log, digest):
-    prefixes = ("SIO_INFO_V1 ", "SIO_AFFINE_V1 ", "SIO_RECOVERY_V1 ", "SIO_PIPELINE_V1 ")
+    prefixes = ("SIO_INFO_V1 ", "SIO_AFFINE_V1 ", "SIO_RECOVERY_V1 ", "SIO_PIPELINE_V1 ", "SIO_PACK_V1 ")
     records = [line for line in log.splitlines() if line.startswith(prefixes)]
     if not records:
         raise ValueError("no inverse certificates in successful check")
@@ -132,6 +184,8 @@ def render(log, digest):
     recovery = pipeline or any(r.startswith("SIO_RECOVERY_V1 ") for r in records)
     has_affine = recovery or any(r.startswith("SIO_AFFINE_V1 ") for r in records)
     lines = ["import SCInformationInverse"]
+    if any(r.startswith("SIO_PACK_V1 ") for r in records):
+        lines.append("import SCInformationPacked")
     if has_affine:
         lines.append("import SCInformationAffine")
         if recovery:
@@ -142,7 +196,14 @@ def render(log, digest):
     else:
         lines.append("open Sounio.SCInformationContract")
     lines.append(f"-- root source SHA-256 {digest}")
-    for i, record in enumerate(records):
+    i = -1
+    for j, record in enumerate(records):
+        if record.startswith("SIO_PACK_V1 "):
+            if not j:
+                raise ValueError("orphan packing certificate")
+            lines.extend(pack_proof(i, record, records[j-1]))
+            continue
+        i += 1
         if record.startswith(("SIO_RECOVERY_V1 ", "SIO_PIPELINE_V1 ")):
             lines.extend(recovery_proof(i, record))
             continue
@@ -179,7 +240,7 @@ def render(log, digest):
                       f"#print axioms roundtrip{i}"])
         if has_affine:
             lines.append("end")
-    return "\n".join(lines) + "\n", len(records)
+    return "\n".join(lines) + "\n", i + 1
 
 
 def certify(compiler, source, output):
@@ -201,6 +262,8 @@ def certify(compiler, source, output):
             modules.append("SCInformationRecovery")
         if "import SCInformationPipeline" in proof:
             modules.append("SCInformationPipeline")
+        if "import SCInformationPacked" in proof:
+            modules.append("SCInformationPacked")
         for module in modules:
             subprocess.run(["lean", "-o", f"{tmp}/{module}.olean", f"{module}.lean"],
                            cwd=ROOT / "formal", env=env, check=True)
@@ -220,6 +283,8 @@ def certify(compiler, source, output):
         for line in proof.splitlines():
             if line.startswith("-- ") and line.endswith((" bit)", " bits)")):
                 print(line[3:])
+    if "import SCInformationPacked" in proof:
+        station = "HR117"
     print(f"{station}_CERTIFIED inverses={n} source_sha256={digest}")
 
 
