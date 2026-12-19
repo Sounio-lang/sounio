@@ -399,3 +399,68 @@ Use the HR11.3 environment and a fresh output path.
 python3 -B tools/ir/certify_inverse.py tests/fixtures/hr116/pipeline.sio /tmp/Pipeline.lean
 bash scripts/ci/hr116_pipeline_gate.sh
 ```
+
+## HR11.7 · Storing minimal recovery records
+
+Add both names after the inverse to request pure accessors. The same
+syntax works with `given = x` and on an HR11.6 pipeline.
+
+```sio
+@information_recoverable(record = save, inverse = undo, pack = put, unpack = get)
+fn scale(s: i64) -> i64 { wrapping_mul(s, 32) }
+
+fn main() -> i32 {
+    let s = 0xf800000000000005
+    let pair = put(0, 0, 60, save(s))
+    let tag = get(pair.0, pair.1, 60)
+    if undo(scale(s), tag) != s { return 1 }
+    0
+}
+```
+
+Here `put(lo, hi, offset, tag)` returns two i64 words and
+`get(lo, hi, offset)` returns an i64. Only the low six offset bits
+and the low d tag bits participate. In the example, 4 bits land in
+the top of the first word and 1 in the bottom of the next. At d = 0,
+put preserves both words, get returns zero and the inverse omits the
+tag parameter. At d = 64, all tag bits survive even at nonzero offsets.
+Older declarations generate no packing helpers. E438 reports an
+incomplete pair of names and E434 reports collisions.
+
+The caller owns memory. For zero-based index i below N, compute
+`j = (i*d) >> 6` and `o = (i*d) & 63`. Allocate ceil(N*d/64)
+words and initialize them to zero. Skip memory at d = 0. Otherwise
+read word j, using word j+1 only if o+d > 64 and zero for the
+unused high input. Commit the returned low word and only a crossing
+high word. Concurrent writers to overlapping words require coordination.
+
+The [layout tool](../../tools/ir/packed_layout.py) emits depths or a
+sequential Sounio reference for even and odd word banks. A crossing
+access uses distinct banks with row index j >> 1 per word. Before a
+BRAM or URAM pipeline can accept successive writes to the same word,
+forward pending updates or stall until visible. The model assumes
+in-range indices and i64-safe positions. It establishes no initiation
+interval, physical memory usage or timing.
+
+`SIO_PACK_V1` carries two write expressions and a read expression.
+The [certificate](../../tests/fixtures/hr117/Certificate.lean) checks
+those terms against the [Lean definitions](../../formal/SCInformationPacked.lean)
+by definitional equality and composes recovery with the preceding
+optimality theorem. The frame theorem preserves every bit outside
+the field. This covers word operations. Source binding, extraction,
+memory scheduling and executable correctness remain outside the proof.
+
+Use the HR11.3 environment and a fresh output path. For native builds
+on Linux x86-64, the benchmark compares serialized bytes to an independent
+integer stream and checks recovery for every state. Timings exclude
+serialization and validation. They include state generation and save
+on write, and a checksum on read. Each sample starts a fresh process,
+so initial page faults can affect writes.
+
+```bash
+python3 -B tools/ir/certify_inverse.py tests/fixtures/hr117/packed.sio /tmp/Packed.lean
+bash scripts/ci/hr117_packed_gate.sh
+python3 -B tools/ir/packed_layout.py 5 1048576
+python3 -B tools/ir/packed_layout.py 5 131 --sounio
+python3 -B tools/ir/bench_packed.py
+```
