@@ -199,7 +199,7 @@ fn basis(q:&!NumericBuffer,n:i64,cols:i64) with Mut,Div,Panic {
         while t<n { let x=get(q,c*n+t)-mu; put(q,c*n+t,x); ss=ss+x*x; t=t+1 }
         let norm=if ss>0.0 {sqrt(ss)} else {1.0}
         t=0
-        while t<n {put(q,c*n+t,get(q,c*n+t)/norm); t=t+1}
+        while t<n {let z=get(q,c*n+t)/norm; put(q,c*n+t,z); t=t+1}
         var pass:i64=0
         while pass<2 {
             var j:i64=0
@@ -208,7 +208,7 @@ fn basis(q:&!NumericBuffer,n:i64,cols:i64) with Mut,Div,Panic {
                 t=0
                 while t<n { dot=dot+get(q,j*n+t)*get(q,c*n+t); t=t+1 }
                 t=0
-                while t<n { add(q,c*n+t,0.0-dot*get(q,j*n+t)); t=t+1 }
+                while t<n { let z=0.0-dot*get(q,j*n+t); add(q,c*n+t,z); t=t+1 }
                 j=j+1
             }
             pass=pass+1
@@ -218,7 +218,7 @@ fn basis(q:&!NumericBuffer,n:i64,cols:i64) with Mut,Div,Panic {
         while t<n { let v=get(q,c*n+t); ss=ss+v*v; t=t+1 }
         let inv=if ss>1.0e-24 {1.0/sqrt(ss)} else {0.0}
         t=0
-        while t<n {put(q,c*n+t,get(q,c*n+t)*inv); t=t+1}
+        while t<n {let z=get(q,c*n+t)*inv; put(q,c*n+t,z); t=t+1}
         c=c+1
     }
 }
@@ -246,7 +246,7 @@ fn ed(y:f64,total:f64)->f64 { y-(total-y)/3.0 }
 fn source_run(r:i64,k:i64)->i64 with Div {(r+k)%6}
 fn hab(a0:f64,a1:f64,a2:f64,a3:f64)->f64 with Div {
     let b=(-1.5*a0-0.5*a1+0.5*a2+1.5*a3)/5.0
-    -3.0*b/((a0+a1+a2+a3)/4.0-1.5*b)
+    return -3.0*b/((a0+a1+a2+a3)/4.0-1.5*b)
 }
 fn unit_checks() with Mut,Alloc,Div,Panic,IO {
     var q=buf(8)
@@ -269,4 +269,177 @@ fn unit_checks() with Mut,Alloc,Div,Panic,IO {
     println("unit checks passed")
 }
 
+fn design(path:string,q:&!NumericBuffer)->bool with IO,Mut,Div,Alloc,Panic {
+    let raw=read_file(path)
+    let size=str_len(raw)
+    var map:[i64;16]=[-1;16]
+    var pos:i64=0
+    var row:i64= -1
+    while pos<size {
+        if row>=410 {return false}
+        var col:i64=0
+        var line=true
+        while line {
+            let start=pos
+            while pos<size && str_char_at(raw,pos)!=9 && str_char_at(raw,pos)!=10 && str_char_at(raw,pos)!=13 {pos=pos+1}
+            var c:i64=2
+            while c<16 {
+                if row<0 {
+                    let name=nuisance_name(c)
+                    if pos-start==str_len(name) && matches(raw,start,pos-start,name) {map[c as usize]=col}
+                } else if map[c as usize]==col {
+                    let x=if pos-start==3 && matches(raw,start,3,"n/a") {0.0} else {parse_f64_exact(raw,start,pos)}
+                    if !is_finite(x) {return false}
+                    put(q,c*410+row,x)
+                }
+                c=c+1
+            }
+            line=pos<size && str_char_at(raw,pos)==9
+            if pos<size && str_char_at(raw,pos)==13 {pos=pos+1}
+            if pos<size {pos=pos+1}
+            col=col+1
+        }
+        if row>=0 {put(q,row,1.0); put(q,410+row,row as f64)}
+        row=row+1
+    }
+    var c:i64=2
+    while c<16 {if map[c as usize]<0 {return false}; c=c+1}
+    if row!=410 {return false}
+    basis(q,410,16)
+    true
+}
+fn predictions(root:string,nv:i64,x:&!NumericBuffer)->bool with Mut,IO,Alloc,Div,Panic {
+    var r:i64=0
+    while r<6 {
+        let path=file_run(root,"/a3-q1/preds/","true-",r+1,".f32")
+        if file_size(path)!=2*nv*615*4 {println(path); return false}
+        let raw=read_file(path)
+        var v:i64=0
+        while v<2*nv {
+            var t:i64=0
+            while t<615 {
+                let val=little_f32(raw,v*615+t)
+                if !is_finite(val) {println(path); return false}
+                if t>=15 && t<600 && (t-15)%150<135 {
+                    add(x,((r*2*nv+v)*135)+(t-15)%150,val*0.25)
+                }
+                t=t+1
+            }
+            v=v+1
+        }
+        r=r+1
+    }
+    true
+}
+fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
+    pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
+    let stem=surface_stem(root,sid+1,r+1,h==1)
+    let path=str_concat(stem,".func.gii")
+    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+    if tm.status!=0 || abs(tm.tr_seconds-1.5)>1.0e-9 || abs(tm.start_seconds-0.709)>1.0e-9 {println(stem); return false}
+    var data=numeric_buffer_new(0,nv*410*8)
+    if read_surface(path,&!data)!=nv {return false}
+    var row=buf(410)
+    var v:i64=0
+    var dead:i64=0
+    while v<nv {
+        let p=(get(labels,h*10242+v) as i64)-1
+        var t:i64=0
+        var live=false
+        var peak=0.0
+        while t<410 {
+            let z=get(&data,v*410+t)
+            if z!=get(&data,v*410) {live=true}
+            if abs(z)>peak {peak=abs(z)}
+            put(&!row,t,z)
+            t=t+1
+        }
+        if live {
+            let sd=residual(q,&!row,0,410,16)
+            if !(sd>1.0e-12*peak) {println(path); return false}
+            if p>=0 {
+                add(count,p,1.0)
+                t=0
+                while t<410 {add(pool,(200+p)*410+t,get(&row,t)/sd); t=t+1}
+                var k:i64=0
+                while k<6 {
+                    let src=(source_run(r,k)*2*nv+h*nv+v)*135
+                    t=0
+                    while t<135 {add(px,(k*200+p)*135+t,get(vertices,src+t)); t=t+1}
+                    k=k+1
+                }
+            }
+        } else {dead=dead+1}
+        v=v+1
+    }
+    if !log_constants(path,dead) {return false}
+    let clean=surface_detrend_zscore(&!data,nv,410)
+    if clean.status!=0 {return false}
+    v=0
+    while v<nv {
+        let p=(get(labels,h*10242+v) as i64)-1
+        if p>=0 {
+            var t:i64=0
+            while t<410 {add(pool,p*410+t,get(&data,v*410+t)); t=t+1}
+        }
+        v=v+1
+    }
+    numeric_buffer_close(row); numeric_buffer_close(data)
+    true
+}
+fn ingest(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,vertices:&NumericBuffer,y:&!NumericBuffer,x:&!NumericBuffer)->bool with IO,Mut,Div,Alloc,Panic {
+    let stem=surface_stem(root,sid+1,r+1,false)
+    let suffix="_hemi-L_space-fsaverage5_bold"
+    let path=str_concat(str_slice(stem,0,str_len(stem)-str_len(suffix)),"_desc-confounds_timeseries.tsv")
+    var q=buf(16*410)
+    if !design(path,&!q) {println(path); return false}
+    var pool=zeroes(400*410)
+    var px=zeroes(6*200*135)
+    var count=zeroes(200)
+    var h:i64=0
+    while h<2 {
+        if !hemi(root,sid,r,h,nv,labels,&q,vertices,&!pool,&!px,&!count) {return false}
+        h=h+1
+    }
+    var grid=numeric_buffer_new(0,400*620*8)
+    let tr:s=1.5
+    let start:s=0.709
+    let rate:Hz=1.0
+    let offset:s=5.0
+    let first:s=15.0
+    let g=surface_align(&pool,400,410,&!grid,tr,start,rate,offset,first)
+    if g.status!=0 || g.n_out<585 {return false}
+    var p:i64=0
+    while p<200 {
+        let n=get(&count,p)
+        if n==0.0 {println(str_concat("empty parcel P",number(p+1,3))); return false}
+        var k:i64=0
+        while k<6 {
+            var t:i64=0
+            var mu=0.0
+            while t<135 {mu=mu+get(&px,(k*200+p)*135+t)/n; t=t+1}
+            t=0
+            while t<135 {put(x,((((sid*6+k)*200+p)*6+r)*135)+t,get(&px,(k*200+p)*135+t)/n-mu/135.0); t=t+1}
+            k=k+1
+        }
+        var mode:i64=0
+        while mode<2 {
+            var rep:i64=0
+            while rep<4 {
+                let src=(mode*200+p)*g.n_out+rep*150
+                let dst=((((mode*5+sid)*200+p)*6+r)*4+rep)*135
+                var mu=0.0
+                var t:i64=0
+                while t<135 {mu=mu+get(&grid,src+t)/n; t=t+1}
+                t=0
+                while t<135 {put(y,dst+t,get(&grid,src+t)/n-mu/135.0); t=t+1}
+                rep=rep+1
+            }
+            mode=mode+1
+        }
+        p=p+1
+    }
+    numeric_buffer_close(grid); numeric_buffer_close(px); numeric_buffer_close(q); numeric_buffer_close(count); numeric_buffer_close(pool)
+    true
+}
 fn main()->i32 with Mut,Alloc,IO,Div,Panic {unit_checks(); 0}
