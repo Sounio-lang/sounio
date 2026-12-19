@@ -72,7 +72,8 @@ theorem history_exact (rest : RefSem) (fs : List Step) (xs : List Bits) :
       rwa [← he] at eq
     · rintro ⟨h, tail⟩
       have he : answer (rules A rest) c = answer (rules B rest) c := by
-        by_contra ne
+        apply Classical.byContradiction
+        intro ne
         have := hx.mpr ne
         simp_all
       rw [← he]
@@ -154,8 +155,8 @@ private theorem guard_exact (v : V) :
       · rw [if_neg hw] at rules'
         by_cases ht : (Nat.log2 (n+1) : Int) + e < -126
         · let k := min e (-126)
-          have hk : k ≤ e := min_le_left .. 
-          have hk' : k ≤ -126 := min_le_right ..
+          have hk : k ≤ e := by dsimp [k]; omega 
+          have hk' : k ≤ -126 := by dsimp [k]; omega
           have hz := roundFin_before_ftz s _ _ k hm hk hk'
             ((exact_tiny_iff _ _ k hm hk hk').2 ht)
           simp [roundV, tinyMagnitude, inWindow, hw, rules'.trans hz, zero_guard]
@@ -177,7 +178,7 @@ private theorem zero_product_guard (s : Bool) (v : V) :
     minGuard (roundV A (prodV v (.zero s))) = false := by
   cases v with
   | fin q m e => cases m <;> simp [prodV, V.norm, prodV0, roundV, zero_guard]
-  | nan | inf => constructor <;> decide
+  | nan | inf => constructor <;> rfl
   | zero => simp [prodV, V.norm, prodV0, roundV, zero_guard]
 
 theorem ptxMulHit_exact (a b : UInt32) : ptxMulHit a b = separates .mul [a,b] := by
@@ -207,7 +208,7 @@ theorem wide_product_fits (a b : UInt32) (sa sb : Bool) (ma mb : Nat) (ea eb : I
     ma * mb < 2^48 ∧ -298 ≤ ea + eb ∧ ea + eb ≤ 208 := by
   obtain ⟨la, ea₁, ea₂⟩ := widened_bounds _ _ _ _ ha
   obtain ⟨lb, eb₁, eb₂⟩ := widened_bounds _ _ _ _ hb
-  exact ⟨Nat.mul_lt_mul_of_lt_of_lt la lb, by omega, by omega⟩
+  exact ⟨(show ma * mb < 16777216 * 16777216 from Nat.mul_lt_mul_of_lt_of_lt la lb), by omega, by omega⟩
 
 theorem first_hit_exists (rest : RefSem) (fs : List Step) (xs : List Bits)
     (hit : ¬ noHits (rules A rest) fs xs) :
@@ -227,4 +228,14 @@ theorem first_hit_exists (rest : RefSem) (fs : List Step) (xs : List Bits)
 theorem minimum_times_one : separates .mul [0x00800000,0x3f800000] = false := by decide
 
 #print axioms minimum_times_one
+
+/-- A candidate for instrumentation. Check the observed destination first.
+    On a hit, align the exact integer product and addend and test the magnitude. -/
+def fmaHit (a b c dst : UInt32) : Bool :=
+  minGuard dst && tinyMagnitude (sumV (prodV (decode a) (decode b)) (decode c))
+
+theorem fmaHit_exact (a b c : UInt32) :
+    fmaHit a b c (fma A a b c) = separates .fma [a,b,c] := guard_exact _
+
+#print axioms fmaHit_exact
 end Det.Binary32
