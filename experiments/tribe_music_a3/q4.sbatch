@@ -26,6 +26,21 @@ src=experiments/tribe_music_a3/q4.sio
 ./bin/souc check "$src"
 ./bin/souc build "$src" -o "$work/q4"
 ./q4 --unit
+for mode in empty nr nonfinite; do
+    perl experiments/tribe_music_a3/q4_refusals.pl "$work/refusal" "$mode"
+    touch refusal-counts.log
+    if ./q4 "$work/refusal" "$work/refusal-counts.log" > refusal.tsv 2> refusal.err; then
+        echo "expected refusal for $mode"
+        exit 1
+    fi
+    cat refusal.err
+    test ! -s refusal.tsv
+    case "$mode" in
+        empty) grep -Fxq 'empty parcel P001' refusal.err ;;
+        nr) grep -Eq 'zero NR residual variance .*hemi-L.*func.gii' refusal.err ;;
+        nonfinite) grep -Eq 'refused .*hemi-L.*func.gii status=9' refusal.err ;;
+    esac
+done
 if [[ ${2:-unit} == full ]]; then
  root=/orangefs/training/claude/tribe-music/a3-q4/synthetic
  test -f "$root/READY"
