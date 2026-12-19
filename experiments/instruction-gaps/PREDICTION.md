@@ -7,3 +7,5 @@ For the Linux rotary run I predict that the two source paths share one table bui
 Before the CPU checker and pinned rotary-reference job I predict that the Lean checker accepts the GB10 column under A and counts only the 904 boundary differences under B. I predict the unmodified table builder emits 262144 bytes for the configured capacity.
 
 The dedicated native dump job repeats the 262144-byte prediction. The first batch script contained a shell quoting error after its independent Lean comparison.
+
+Before the native retry (the compiler emitted a file without execute permission) and the portable C++ run, I predict equality across all 65536 words. The consumed prefix ends at position 156 inclusive.
