@@ -336,7 +336,8 @@ fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i6
     var row=buf(410)
     var v:i64=0
     var dead:i64=0
-    while v<nv {
+    var ok=true
+    while v<nv && ok {
         let p=(get(labels,h*10242+v) as i64)-1
         var t:i64=0
         var live=false
@@ -350,7 +351,7 @@ fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i6
         }
         if live {
             let sd=residual(q,&!row,0,410,16)
-            if !(sd>1.0e-12*peak) {println(path); numeric_buffer_close(row); return false}
+            if !(sd>1.0e-12*peak) {println(path); ok=false; break}
             if p>=0 {
                 add(count,p,1.0)
                 t=0
@@ -366,9 +367,9 @@ fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i6
         } else {dead=dead+1}
         v=v+1
     }
-    if logging && !log_constants(path,dead) {numeric_buffer_close(row); return false}
+    if ok && logging {ok=log_constants(path,dead)}
     let clean=surface_detrend_zscore(data,nv,410)
-    if clean.status!=0 {numeric_buffer_close(row); return false}
+    ok=ok && clean.status==0
     v=0
     while v<nv {
         let p=(get(labels,h*10242+v) as i64)-1
@@ -379,7 +380,7 @@ fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i6
         v=v+1
     }
     numeric_buffer_close(row)
-    true
+    ok
 }
 fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
     pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
@@ -388,8 +389,8 @@ fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericB
     let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
     if tm.status!=0 || abs(tm.tr_seconds-1.5)>1.0e-9 || abs(tm.start_seconds-0.709)>1.0e-9 {println(stem); return false}
     var data=numeric_buffer_new(0,nv*410*8)
-    if read_surface(path,&!data)!=nv {numeric_buffer_close(data); return false}
-    let ok=pool_vertices(path,true,&!data,r,h,nv,labels,q,vertices,pool,px,count)
+    var ok=read_surface(path,&!data)==nv
+    if ok {ok=pool_vertices(path,true,&!data,r,h,nv,labels,q,vertices,pool,px,count)}
     numeric_buffer_close(data)
     ok
 }
@@ -399,27 +400,29 @@ fn ingest(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,vertices:&Numer
     let suffix="_hemi-L_space-fsaverage5_bold"
     let path=str_concat(str_slice(stem,0,str_len(stem)-str_len(suffix)),"_desc-confounds_timeseries.tsv")
     var q=buf(16*410)
-    if !design(path,&!q) {println(path); numeric_buffer_close(q); return false}
+    var ok=design(path,&!q)
+    if !ok {println(path)}
     var pool=zeroes(400*410)
     var px=zeroes(6*200*135)
     var count=zeroes(200)
     var h:i64=0
-    while h<2 {
-        if !hemi(root,sid,r,h,nv,labels,&q,vertices,&!pool,&!px,&!count) {numeric_buffer_close(q); numeric_buffer_close(pool); numeric_buffer_close(px); numeric_buffer_close(count); return false}
+    while h<2 && ok {
+        ok=hemi(root,sid,r,h,nv,labels,&q,vertices,&!pool,&!px,&!count)
         h=h+1
     }
     var grid=numeric_buffer_new(0,400*620*8)
-    let tr:s=1.5
-    let start:s=0.709
+    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+    let tr:s=tm.tr_seconds
+    let start:s=tm.start_seconds
     let rate:Hz=1.0
     let offset:s=5.0
     let first:s=15.0
     let g=surface_align(&pool,400,410,&!grid,tr,start,rate,offset,first)
-    if g.status!=0 || g.n_out<585 {numeric_buffer_close(q); numeric_buffer_close(pool); numeric_buffer_close(px); numeric_buffer_close(count); numeric_buffer_close(grid); return false}
+    ok=ok && g.status==0 && g.n_out>=585
     var p:i64=0
-    while p<200 {
+    while p<200 && ok {
         let n=get(&count,p)
-        if n==0.0 {println(str_concat("empty parcel P",number(p+1,3))); numeric_buffer_close(q); numeric_buffer_close(pool); numeric_buffer_close(px); numeric_buffer_close(count); numeric_buffer_close(grid); return false}
+        if n==0.0 {println(str_concat("empty parcel P",number(p+1,3))); ok=false; break}
         var k:i64=0
         while k<6 {
             var t:i64=0
@@ -447,7 +450,7 @@ fn ingest(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,vertices:&Numer
         p=p+1
     }
     numeric_buffer_close(grid); numeric_buffer_close(px); numeric_buffer_close(q); numeric_buffer_close(count); numeric_buffer_close(pool)
-    true
+    ok
 }
 fn aud(p:i64)->bool {p==14 || p==15 || p==43 || p==115 || p==116}
 fn variant(v:i64)->string {if v==0 {return "P5"} if v==1 {return "P4"} "NR5"}
@@ -761,13 +764,15 @@ fn bootstrap_fc(m:&NumericBuffer,n:i64,b:i64,h:i64,fc:&!NumericBuffer) with Mut,
             c=c+1
         }
         var e:i64=0; var i:i64=0
+        var scale:[f64;200]=[0.0;200]
+        while i<200 {let total=sums[i as usize]; scale[i as usize]=sqrt(sums[(200+i) as usize]-total*total/1620.0); i=i+1}
+        i=0
         while i<200 {
             let si=sums[i as usize]
-            let vi=sums[(200+i) as usize]-si*si/1620.0
             var j=i+1
             while j<200 {
-                let sj=sums[j as usize]; let vj=sums[(200+j) as usize]-sj*sj/1620.0
-                var r=(sums[(400+e) as usize]-si*sj/1620.0)/sqrt(vi*vj)
+                let sj=sums[j as usize]
+                var r=(sums[(400+e) as usize]-si*sj/1620.0)/(scale[i as usize]*scale[j as usize])
                 if r>0.999999999999 {r=0.999999999999} if r< -0.999999999999 {r= -0.999999999999}
                 put(fc,s*19900+e,0.5*ln((1.0+r)/(1.0-r)))
                 j=j+1; e=e+1
