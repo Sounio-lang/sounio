@@ -6,7 +6,11 @@ if command -v g++ >/dev/null; then
     cxx=(g++)
 else
     archive=zig-x86_64-linux-0.14.1.tar.xz
-    curl --retry 3 -fsSLo "$archive" "https://ziglang.org/download/0.14.1/$archive"
+    if [[ -f ${G0S_CXX_ARCHIVE:-/nonexistent} ]]; then
+        cp "$G0S_CXX_ARCHIVE" "$archive"
+    else
+        curl --retry 3 -fsSLo "$archive" "https://ziglang.org/download/0.14.1/$archive"
+    fi
     echo "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c  $archive" | sha256sum -c -
     tar -xJf "$archive"
     export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache"

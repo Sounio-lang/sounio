@@ -30,6 +30,7 @@ src=experiments/tribe_music_a3/g0low.sio
 if [[ $2 == pilot ]]; then
     ./bin/souc check experiments/tribe_music_a3/q4.sio
     ./bin/souc build experiments/tribe_music_a3/q4.sio -o "$work/q4"
+    export G0S_CXX_ARCHIVE="$out/zig-x86_64-linux-0.14.1.tar.xz"
     bash experiments/tribe_music_a3/q4_refusals.sh
     ./g0low vc /orangefs/training/claude/tribe-music/a3-q4/synthetic "$work/vc.tsv"
     test "$(wc -l < vc.tsv)" -eq 21
