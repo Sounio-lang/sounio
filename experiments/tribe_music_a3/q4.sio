@@ -1,0 +1,272 @@
+use collections::numeric_buffer::{NumericBuffer,numeric_buffer_new,numeric_buffer_at,numeric_buffer_set,numeric_buffer_close}
+use fmri::surface_io::{gifti_parse_func,f32_bits_to_f64,surface_detrend_zscore,surface_align,surface_timing_from_sidecar}
+use fmri::fingerprint::{fp_draw,fc_stack_row,crossfit_residual,identifiability,identifiability_permutation,similarity_matrix}
+use math::pure::{sqrt,ln,abs,is_finite}
+use collections::integer_buffer::{IntegerBuffer,integer_buffer_new,integer_buffer_at,integer_buffer_close}
+use fmri::surface_io::{annot_parse}
+use fmri::tabular_ingest::{parse_f64_exact,format_f64_17g_into}
+
+unit s;
+unit Hz = 1 / s;
+
+fn buf(n:i64) -> NumericBuffer with Mut,Alloc,Div { numeric_buffer_new(n,n*8) }
+
+fn little_f32(raw:string,i:i64) -> f64 with Mut {
+    let p=i*4
+    let a=(str_char_at(raw,p) as i64)&255
+    let b=(str_char_at(raw,p+1) as i64)&255
+    let c=(str_char_at(raw,p+2) as i64)&255
+    let d=(str_char_at(raw,p+3) as i64)&255
+    f32_bits_to_f64(a | (b<<8) | (c<<16) | (d<<24))
+}
+
+fn number(n:i64,width:i64) -> string with Mut,Div,Alloc {
+    var v=n
+    var out=""
+    var digits:i64=0
+    while digits<width || v>0 {
+        let k=v%10
+        let digit=str_slice("0123456789",k,k+1)
+        out=str_concat(digit,out)
+        v=v/10
+        digits=digits+1
+    }
+    out
+}
+
+fn surface_stem(root:string,subject:i64,run:i64,right:bool) -> string with Mut,Div,Alloc {
+    let id=str_concat("sub-",number(subject,3))
+    var p=str_concat(root,"/derivatives/fmriprep-25.2.8/")
+    p=str_concat(p,id)
+    p=str_concat(p,"/func/")
+    p=str_concat(p,id)
+    p=str_concat(p,"_task-Test_run-")
+    p=str_concat(p,number(run,2))
+    if right { p=str_concat(p,"_hemi-R") } else { p=str_concat(p,"_hemi-L") }
+    str_concat(p,"_space-fsaverage5_bold")
+}
+
+// The caller stages all results until every subject has passed ingestion.
+fn read_surface(path:string,out:&!NumericBuffer) -> i64 with Alloc,Mut,Div,IO,Panic {
+    if file_size(path)<=0 { print("missing "); println(path); return 0 - 1 }
+    let info=gifti_parse_func(read_file(path),out)
+    if info.status!=0 { print("refused "); print(path); print(" status="); println(info.status); return 0 - info.status }
+    if info.n_samples!=410 { print("unexpected volume count "); println(path); return 0 - 1 }
+    info.n_vertices
+}
+
+fn get(a:&NumericBuffer,i:i64)->f64 with Panic { numeric_buffer_at(a,i) }
+fn put(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { assert(numeric_buffer_set(a,i,x)==0) }
+fn add(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { let v=get(a,i)+x; put(a,i,v) }
+fn zeroes(n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(n)
+    var i:i64=0
+    while i<n { put(&!a,i,0.0); i=i+1 }
+    a
+}
+fn net_name(k:i64)->string {
+    if k==1 { return "Vis" } if k==2 { return "SomMot" }
+    if k==3 { return "DorsAttn" } if k==4 { return "SalVentAttn" }
+    if k==5 { return "Limbic" } if k==6 { return "Cont" }
+    "Default"
+}
+fn matches(raw:string,p:i64,n:i64,word:string)->bool with Mut {
+    let m=str_len(word)
+    if m>n { return false }
+    var i:i64=0
+    while i<m {
+        if str_char_at(raw,p+i)!=str_char_at(word,i) { return false }
+        i=i+1
+    }
+    true
+}
+fn be(raw:string,p:i64)->i64 with Mut {
+    var v:i64=0
+    var i:i64=0
+    while i<4 { v=v*256+((str_char_at(raw,p+i) as i64)&255); i=i+1 }
+    v
+}
+// annot_parse validates the table and returns structure ids. Walk the validated
+// table once to map those ids to AUD membership or the parcel's network.
+fn atlas(path:string,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let size=file_size(path)
+    if size<4 { print("missing "); println(path); return 0 }
+    let raw=read_file(path)
+    var ids=integer_buffer_new(0,10242*8)
+    let nv=atlas_table(path,raw,size,hemi,aud,labels,nets,&!ids)
+    integer_buffer_close(ids)
+    nv
+}
+fn atlas_table(path:string,raw:string,size:i64,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer,ids:&!IntegerBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let info=annot_parse(raw,size,ids)
+    if info.status!=0 { print("refused annotation "); println(path); return 0 }
+    let nv=info.n_vertices
+    let tab=4+nv*8
+    var p=tab+16+be(raw,tab+12)+4
+    var meta:[i64;4096]=[0;4096]
+    var e:i64=0
+    var count:i64=0
+    while e<info.n_entries {
+        let id=be(raw,p)
+        let n=be(raw,p+4)
+        p=p+8
+        if aud {
+            if matches(raw,p,n,"G_temp_sup-G_T_transv") && (n==21 || (n==22 && str_char_at(raw,p+21)==0)) {
+                meta[id as usize]=1
+                count=count+1
+            }
+        } else if id>0 {
+            count=count+1
+            if count>100 { return 0 }
+            let region=hemi*100+count
+            meta[id as usize]=region
+            var j:i64=0
+            while j<n {
+                if str_char_at(raw,p+j)==95 {
+                    var k:i64=1
+                    while k<=7 {
+                        let name=net_name(k)
+                        let end=j+1+str_len(name)
+                        if end<n && matches(raw,p+j+1,n-j-1,name) && str_char_at(raw,p+end)==95 {
+                            put(nets,region,k as f64)
+                        }
+                        k=k+1
+                    }
+                }
+                j=j+1
+            }
+        }
+        p=p+n+16
+        e=e+1
+    }
+    var v:i64=0
+    while v<nv {
+        let id=integer_buffer_at(ids,v)
+        var label:i64=0
+        if id>=0 { label=meta[id as usize] }
+        put(labels,hemi*10242+v,label as f64)
+        v=v+1
+    }
+    if aud && count!=1 { return 0 }
+    if !aud && count!=100 { return 0 }
+    nv
+}
+
+fn file_run(root:string,dir:string,tag:string,run:i64,suffix:string)->string with Alloc,Mut,Div {
+    var p=str_concat(root,dir)
+    p=str_concat(p,tag)
+    p=str_concat(p,"run-")
+    p=str_concat(p,number(run,2))
+    str_concat(p,suffix)
+}
+
+// Optional per-file audit stream. The batch launcher uses a job-local file
+// and copies its records to the Slurm log.
+fn log_constants(path:string,n:i64)->bool with IO,Mut,Alloc,Div,Panic {
+    if arg_count()<2 { return true }
+    let prefix=str_concat("surface ",path)
+    let counts=str_concat(prefix," n_constant=")
+    let value=str_concat(counts,number(n,1))
+    let line=str_concat(value,"\n")
+    let size=str_len(line)
+    if size>4200 { return false }
+    var bytes:[i8;4200]=[0;4200]
+    var i:i64=0
+    while i<size { bytes[i as usize]=str_char_at(line,i) as i8; i=i+1 }
+    append_file(get_arg(1),bytes,size)==size
+}
+
+
+fn nuisance_name(c:i64)->string with Alloc,Div {
+    if c==14 { return "csf" } if c==15 { return "white_matter" }
+    let k=(c-2)%6
+    let base=if k==0 {"trans_x"} else if k==1 {"trans_y"} else if k==2 {"trans_z"} else if k==3 {"rot_x"} else if k==4 {"rot_y"} else {"rot_z"}
+    if c>=8 { return str_concat(base,"_derivative1") }
+    base
+}
+
+// Column-major, two-pass modified Gram-Schmidt. Rank-deficient nuisance
+// columns have zero basis vector and do not change the fitted subspace.
+fn basis(q:&!NumericBuffer,n:i64,cols:i64) with Mut,Div,Panic {
+    var c:i64=0
+    while c<cols {
+        var t:i64=0
+        var mu=0.0
+        while t<n { mu=mu+get(q,c*n+t); t=t+1 }
+        mu=if c==0 {0.0} else {mu/(n as f64)}
+        var ss=0.0
+        t=0
+        while t<n { let x=get(q,c*n+t)-mu; put(q,c*n+t,x); ss=ss+x*x; t=t+1 }
+        let norm=if ss>0.0 {sqrt(ss)} else {1.0}
+        t=0
+        while t<n {put(q,c*n+t,get(q,c*n+t)/norm); t=t+1}
+        var pass:i64=0
+        while pass<2 {
+            var j:i64=0
+            while j<c {
+                var dot=0.0
+                t=0
+                while t<n { dot=dot+get(q,j*n+t)*get(q,c*n+t); t=t+1 }
+                t=0
+                while t<n { add(q,c*n+t,0.0-dot*get(q,j*n+t)); t=t+1 }
+                j=j+1
+            }
+            pass=pass+1
+        }
+        ss=0.0
+        t=0
+        while t<n { let v=get(q,c*n+t); ss=ss+v*v; t=t+1 }
+        let inv=if ss>1.0e-24 {1.0/sqrt(ss)} else {0.0}
+        t=0
+        while t<n {put(q,c*n+t,get(q,c*n+t)*inv); t=t+1}
+        c=c+1
+    }
+}
+
+fn residual(q:&NumericBuffer,y:&!NumericBuffer,off:i64,n:i64,cols:i64)->f64 with Mut,Panic,Div {
+    var c:i64=0
+    while c<cols {
+        var dot=0.0
+        var t:i64=0
+        while t<n {dot=dot+get(q,c*n+t)*get(y,off+t); t=t+1}
+        t=0
+        while t<n {add(y,off+t,0.0-dot*get(q,c*n+t)); t=t+1}
+        c=c+1
+    }
+    var mu=0.0
+    var t:i64=0
+    while t<n {mu=mu+get(y,off+t); t=t+1}
+    mu=mu/(n as f64)
+    var ss=0.0
+    t=0
+    while t<n {let x=get(y,off+t)-mu; put(y,off+t,x); ss=ss+x*x; t=t+1}
+    sqrt(ss/((n-1) as f64))
+}
+fn ed(y:f64,total:f64)->f64 { y-(total-y)/3.0 }
+fn source_run(r:i64,k:i64)->i64 with Div {(r+k)%6}
+fn hab(a0:f64,a1:f64,a2:f64,a3:f64)->f64 with Div {
+    let b=(-1.5*a0-0.5*a1+0.5*a2+1.5*a3)/5.0
+    -3.0*b/((a0+a1+a2+a3)/4.0-1.5*b)
+}
+fn unit_checks() with Mut,Alloc,Div,Panic,IO {
+    var q=buf(8)
+    var y=buf(4)
+    var i:i64=0
+    while i<4 {
+        put(&!q,i,1.0); put(&!q,4+i,i as f64)
+        let r=if i==0 || i==3 {1.0} else {-1.0}
+        put(&!y,i,7.0+2.0*(i as f64)+r); i=i+1
+    }
+    basis(&!q,4,2)
+    let sd=residual(&q,&!y,0,4,2)
+    assert(abs(sd-sqrt(4.0/3.0))<1.0e-12)
+    i=0
+    while i<4 {let r=if i==0 || i==3 {1.0} else {-1.0}; assert(abs(get(&y,i)-r)<1.0e-12); i=i+1}
+    assert(ed(1.0,10.0)== -2.0)
+    assert(source_run(5,1)==0 && source_run(2,5)==1)
+    assert(hab(6.0,5.0,4.0,3.0)==0.5)
+    numeric_buffer_close(q); numeric_buffer_close(y)
+    println("unit checks passed")
+}
+
+fn main()->i32 with Mut,Alloc,IO,Div,Panic {unit_checks(); 0}
