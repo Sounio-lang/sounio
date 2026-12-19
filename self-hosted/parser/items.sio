@@ -1677,6 +1677,7 @@ fn extern_wrapper_item(visibility: Visibility, name: Name, params_opt: Option<Bo
 pub fn parser_reset_extern_block_state() with Mut {
     ast_spatial_clear_pending()
     INFO_INVERSES = None
+    INFO_PIPELINES = None
     PARSER_STORAGE_ENTRIES = 0
     EXTERN_BLOCK_ACTIVE = 0
     EXTERN_BLOCK_VIS_KIND = 0
@@ -1878,12 +1879,15 @@ fn info_check(f: &FnDef, mode: i64, given_name: Name) -> i64 with IO, Mut, Panic
         None => { return 429 }
     }
     if (mode == 2 || mode == 5) && !name_eq(side, given_name) { return 429 }
+    if mode == 6 { return 0 } // Stage signature only. The caller validates its tree.
     match (*f).body.stmts {
         Some(ss) => {
+            if (mode == 4 || mode == 5) && (*ss).head.kind == StmtKind::StmtLet { return 116 }
             if (*ss).head.kind != StmtKind::StmtExpr { return 430 }
             match (*ss).tail { Some(_) => { return 430 } None => {} }
             match (*ss).head.expr {
                 Some(e) => {
+                    if mode >= 4 && (*e).kind == ExprKind::ExprCall && info_call_op(&(*e)) == 0 { return 116 }
                     if mode >= 4 || (*e).kind == ExprKind::ExprCall { return info_affine_check(&(*e), state, side, mode) }
                     let ones = 0 - 1
                     let v00 = info_word(&(*e), state, side, 0, 0, 0)
@@ -2027,8 +2031,226 @@ fn info_recovery_params(ps: &ParamList, mode: i64) -> Box<ParamList> with Mut, A
     Box::new(ParamList { head: (*ps).head, tail: rest })
 }
 
+// HR11.6. Retain requests only until the end of this module. A stage
+// is resolved against the complete source list, before generated items.
+struct InfoPipeline {
+    decl: Item,
+    mode: i64,
+    target: Name,
+    record_name: Name,
+    tail: Option<Box<InfoPipeline>>,
+}
+var INFO_PIPELINES: Option<Box<InfoPipeline>> = None
+
+struct InfoStage {
+    name: Name,
+    state: Name,
+    tree: Box<Expr>,
+    total: InfoAffine,
+    count: i64,
+    prev: Option<Box<InfoStage>>,
+}
+
+fn info_compose(inner: InfoAffine, outer: InfoAffine) -> InfoAffine with Mut, Panic, Div {
+    InfoAffine { ok: true,
+        a: wrapping_mul(outer.a, inner.a),
+        b: wrapping_add(wrapping_mul(outer.a, inner.b), outer.b),
+        c: wrapping_add(wrapping_mul(outer.a, inner.c), outer.c) }
+}
+
+fn info_append_stage(fd: &FnDef, binary: bool, prev: Option<Box<InfoStage>>) -> Option<Box<InfoStage>> with Mut, Panic, IO, Div, Alloc {
+    if (*fd).is_kernel || (*fd).is_extern || (*fd).persistent_mhz != 0 { return None }
+    if info_check(fd, 6, empty_name()) != 0 { return None }
+    var state = empty_name()
+    var side = empty_name()
+    match (*fd).params {
+        Some(ps) => {
+            state = (*ps).head.name
+            match (*ps).tail { Some(xs) => { side = (*xs).head.name } None => {} }
+        }
+        None => { return None }
+    }
+    if binary != (side.len > 0) || info_wrap_op(state) != 0 || info_wrap_op(side) != 0 { return None }
+    var acc = InfoAffine { ok: true, a: 1, b: 0, c: 0 }
+    var count: i64 = 1
+    match prev {
+        Some(node) => {
+            acc = (*node).total
+            count = (*node).count + 1
+            if count > 64 { return None }
+        }
+        None => {}
+    }
+    match (*fd).body.stmts {
+        Some(ss) => {
+            if (*ss).head.kind != StmtKind::StmtExpr { return None }
+            match (*ss).tail { Some(_) => { return None } None => {} }
+            match (*ss).head.expr {
+                Some(e) => {
+                    let next = info_affine(&(*e), state, side, 0)
+                    if !next.ok { return None }
+                    return Some(Box::new(InfoStage { name: (*fd).name, state: state, tree: e,
+                        total: info_compose(acc, next), count: count, prev: prev }))
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    None
+}
+
+// The first argument consumes the previous result. A second argument
+// must be the unchanged pipeline side word, never an intermediate.
+fn info_chain(e: &Expr, input_name: Name, side: Name, items: Option<Box<ItemList>>, prev: Option<Box<InfoStage>>, depth: i64) -> Option<Box<InfoStage>> with Mut, IO, Panic, Div, Alloc {
+    if depth >= 64 || (*e).kind != ExprKind::ExprCall { return None }
+    var name = empty_name()
+    match (*e).left {
+        Some(fn_expr) => {
+            if (*fn_expr).kind != ExprKind::ExprIdent { return None }
+            name = (*fn_expr).name
+        }
+        None => { return None }
+    }
+    if info_wrap_op(name) != 0 || name_eq(name, input_name) || name_eq(name, side) { return None }
+    var binary = false
+    var chain = prev
+    match (*e).args {
+        Some(args) => {
+            if (*args).label.len != 0 { return None }
+            match (*args).tail {
+                Some(xs) => {
+                    if side.len == 0 || (*xs).label.len != 0 || (*xs).head.kind != ExprKind::ExprIdent || !name_eq((*xs).head.name, side) { return None }
+                    match (*xs).tail { Some(_) => { return None } None => {} }
+                    binary = true
+                }
+                None => {}
+            }
+            if (*args).head.kind == ExprKind::ExprIdent {
+                if !name_eq((*args).head.name, input_name) { return None }
+            } else {
+                chain = info_chain(&(*args).head, input_name, side, items, prev, depth + 1)
+                match chain { None => { return None } Some(_) => {} }
+            }
+        }
+        None => { return None }
+    }
+    var cur = items
+    var found = false
+    var result: Option<Box<InfoStage>> = None
+    while true {
+        match cur {
+            None => break,
+            Some(it) => {
+                if name_eq((*it).head.name, name) {
+                    if found || (*it).head.kind != ItemKind::ItemFn { return None }
+                    found = true
+                    match (*it).head.fn_def {
+                        Some(fd) => { result = info_append_stage(&(*fd), binary, chain) }
+                        None => { return None }
+                    }
+                }
+                cur = (*it).tail
+            }
+        }
+    }
+    result
+}
+
+fn info_pipeline(req: &InfoPipeline, fd: &FnDef, items: Option<Box<ItemList>>) -> i64 with Mut, IO, Panic, Div, Alloc {
+    var input_name = empty_name()
+    var side = empty_name()
+    match (*fd).params {
+        Some(ps) => {
+            input_name = (*ps).head.name
+            match (*ps).tail { Some(xs) => { side = (*xs).head.name } None => {} }
+        }
+        None => { return 429 }
+    }
+    if info_wrap_op(input_name) != 0 || info_wrap_op(side) != 0 { return 435 }
+    if name_eq_lit(input_name, "__sio_saved") || name_eq_lit(side, "__sio_saved") { return 429 }
+    var chain: Option<Box<InfoStage>> = None
+    var cur = (*fd).body.stmts
+    while true {
+        match cur {
+            None => { return 437 }
+            Some(ss) => {
+                let stmt = (*ss).head
+                let last = stmt.kind == StmtKind::StmtExpr
+                if last {
+                    match (*ss).tail { Some(_) => { return 437 } None => {} }
+                } else {
+                    if stmt.kind != StmtKind::StmtLet || name_eq(stmt.name, side) { return 437 }
+                    match stmt.target { Some(_) => { return 437 } None => {} }
+                    match stmt.ty { Some(t) => { if !info_i64(&(*t)) { return 437 } } None => {} }
+                }
+                match stmt.expr {
+                    Some(e) => {
+                        if last && (*e).kind == ExprKind::ExprIdent {
+                            if !name_eq((*e).name, input_name) { return 437 }
+                        } else {
+                            chain = info_chain(&(*e), input_name, side, items, chain, 0)
+                        }
+                    }
+                    None => { return 437 }
+                }
+                match chain { None => { return 437 } Some(_) => {} }
+                if last { break }
+                input_name = stmt.name
+                cur = (*ss).tail
+            }
+        }
+    }
+    match chain {
+        Some(node) => {
+            if (*req).mode == 4 && (*node).total.b != 0 { return 436 }
+            INFO_AFFINE_USED = true
+            if !info_derive((*req).decl, fd, (*req).mode, (*req).target, (*req).record_name, chain) { return 434 }
+        }
+        None => { return 437 }
+    }
+    0
+}
+
+pub fn info_resolve_pipelines(parser_state: Parser, items: Option<Box<ItemList>>) -> Parser with Mut, IO, Panic, Div, Alloc {
+    var p = parser_state
+    var pending = INFO_PIPELINES
+    INFO_PIPELINES = None
+    while true {
+        match pending {
+            None => break,
+            Some(req) => {
+                var code: i64 = 437
+                match (*req).decl.fn_def {
+                    Some(fd) => { code = info_pipeline(&(*req), &(*fd), items) }
+                    None => {}
+                }
+                if code == 436 {
+                    p = p.storage_error("error[E436]: composed offset requires given")
+                } else if code == 435 {
+                    p = p.storage_error("error[E435]: wrapping builtin shadowed by parameter")
+                } else if code != 0 {
+                    p = p.storage_error("error[E437]: expected a linear chain of up to 64 unambiguous local affine stages")
+                }
+                pending = (*req).tail
+            }
+        }
+    }
+    p
+}
+
+fn info_encode_stages(stage: &InfoStage) with Mut, IO, Panic, Div {
+    match (*stage).prev {
+        Some(prev) => { info_encode_stages(&(*prev)) }
+        None => {}
+    }
+    print(" ")
+    items_print_name((*stage).name)
+    info_encode(&(*(*stage).tree), (*stage).state, false)
+}
+
 // Only called after info_check has established the requested contract.
-fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, record_name: Name) -> bool with Mut, IO, Div, Panic, Alloc {
+fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, record_name: Name, stages: Option<Box<InfoStage>>) -> bool with Mut, IO, Div, Panic, Alloc {
     let recovery = request >= 4
     let mode = if recovery { request - 3 } else { request }
     var fd = *original
@@ -2053,7 +2275,11 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                     let modular = (*src).kind == ExprKind::ExprCall
                     var loss: i64 = 0
                     if recovery {
-                        let form = info_affine(&(*src), state, side, 0)
+                        var form = InfoAffine { ok: false, a: 0, b: 0, c: 0 }
+                        match stages {
+                            Some(node) => { form = (*node).total }
+                            None => { form = info_affine(&(*src), state, side, 0) }
+                        }
                         if !form.ok { return false }
                         loss = info_loss_bits(form.a)
                         rhs = info_recovery_expr(form, state, side, mode, loss, sp)
@@ -2083,7 +2309,10 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                     var saved = items_ginit_int(0, sp)
                     if recovery { saved = info_record_expr(state, loss, sp) }
                     if str_eq(read_env("SOUNIO_INFO_CERT"), "1") {
-                        if recovery { print("SIO_RECOVERY_V1 ") } else if modular { print("SIO_AFFINE_V1 ") } else { print("SIO_INFO_V1 ") }
+                        var pipeline_trace = false
+                        match stages { Some(_) => { pipeline_trace = true } None => {} }
+                        if pipeline_trace { print("SIO_PIPELINE_V1 ") }
+                        else if recovery { print("SIO_RECOVERY_V1 ") } else if modular { print("SIO_AFFINE_V1 ") } else { print("SIO_INFO_V1 ") }
                         items_print_name(fd.name)
                         print(" ")
                         if recovery { items_print_name(record_name)  print(" ") }
@@ -2091,15 +2320,22 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                         print(" ")
                         print_int(mode)
                         if recovery { print(" ")  print_int(loss) }
-                        info_encode(&(*src), state, recovery)
+                        match stages {
+                            Some(stage) => {
+                                print(" ")
+                                print_int((*stage).count)
+                                info_encode_stages(&(*stage))
+                            }
+                            None => { info_encode(&(*src), state, recovery) }
+                        }
                         if recovery { print(" =")  info_encode(&(*saved), state, recovery) }
                         print(" =")
                         info_encode(&(*rhs), state, recovery)
                         print("\n")
                     }
                     if recovery && !info_queue_record(decl, original, record_name, saved) { return false }
-                    var stmt = (*ss).head
-                    stmt.expr = Some(rhs)
+                    let stmt = Stmt { kind: StmtKind::StmtExpr, span: sp, name: empty_name(), ty: None,
+                        expr: Some(rhs), target: None, assign_op: AssignOp::AssignEq }
                     fd.body = Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: sp }
                 }
                 None => { return false }
@@ -2327,8 +2563,15 @@ impl Parser {
                     match decl.fn_def {
                         Some(f) => {
                             code = info_check(&(*f), mode, given_name)
-                            if code == 0 && target_name.len > 0 && (mode < 4 || record_name.len > 0) {
-                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name, record_name) {
+                            if code == 116 && target_name.len > 0 && record_name.len > 0 {
+                                if items_type_name_is_reserved(target_name) {
+                                    p = p.storage_error("error[E434]: invalid inverse declaration")
+                                } else {
+                                    INFO_PIPELINES = Some(Box::new(InfoPipeline { decl: decl, mode: mode,
+                                        target: target_name, record_name: record_name, tail: INFO_PIPELINES }))
+                                }
+                            } else if code == 0 && target_name.len > 0 && (mode < 4 || record_name.len > 0) {
+                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name, record_name, None) {
                                     p = p.storage_error("error[E434]: invalid inverse declaration")
                                 }
                             }
