@@ -9,3 +9,5 @@ Before the CPU checker and pinned rotary-reference job I predict that the Lean c
 The dedicated native dump job repeats the 262144-byte prediction. The first batch script contained a shell quoting error after its independent Lean comparison.
 
 Before the native retry (the compiler emitted a file without execute permission) and the portable C++ run, I predict equality across all 65536 words. The consumed prefix ends at position 156 inclusive.
+
+For the direct keyed x86/GB10 comparison I predict zero value mismatches with NaNs compared by class. Both run logs should give 480 prompts, a longest prompt of 30 tokens and a final consumed position of 156.
