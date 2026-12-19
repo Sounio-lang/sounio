@@ -1,0 +1,618 @@
+use collections::numeric_buffer::{NumericBuffer,numeric_buffer_new,numeric_buffer_at,numeric_buffer_set,numeric_buffer_close}
+use fmri::surface_io::{gifti_parse_func,f32_bits_to_f64,surface_detrend_zscore,surface_align,surface_timing_from_sidecar}
+use fmri::fingerprint::{fp_draw,fc_stack_row,crossfit_residual,identifiability,identifiability_permutation,similarity_matrix}
+use math::pure::{sqrt,ln,cos,abs,is_finite}
+use collections::integer_buffer::{IntegerBuffer,integer_buffer_new,integer_buffer_at,integer_buffer_close}
+use fmri::surface_io::{annot_parse}
+use fmri::tabular_ingest::{parse_f64_exact,format_f64_17g_into}
+
+unit s;
+unit Hz = 1 / s;
+var WAIT_STATUS: [i64; 1] = [0; 1]
+
+fn diagnostic(msg:string) with IO {
+    syscall6(1,2,msg,str_len(msg),0,0,0)
+    syscall6(1,2,"\n",1,0,0,0)
+}
+
+fn buf(n:i64) -> NumericBuffer with Mut,Alloc,Div { numeric_buffer_new(n,n*8) }
+
+fn number(n:i64,width:i64) -> string with Mut,Div,Alloc {
+    var v=n
+    var out=""
+    var digits:i64=0
+    while digits<width || v>0 {
+        let k=v%10
+        let digit=str_slice("0123456789",k,k+1)
+        out=str_concat(digit,out)
+        v=v/10
+        digits=digits+1
+    }
+    out
+}
+
+fn surface_stem(root:string,subject:i64,run:i64,right:bool) -> string with Mut,Div,Alloc {
+    let id=str_concat("sub-",number(subject,3))
+    var p=str_concat(root,"/derivatives/fmriprep-25.2.8/")
+    p=str_concat(p,id)
+    p=str_concat(p,"/func/")
+    p=str_concat(p,id)
+    p=str_concat(p,"_task-Test_run-")
+    p=str_concat(p,number(run,2))
+    if right { p=str_concat(p,"_hemi-R") } else { p=str_concat(p,"_hemi-L") }
+    str_concat(p,"_space-fsaverage5_bold")
+}
+
+// The caller stages all results until every subject has passed ingestion.
+fn read_surface(path:string,out:&!NumericBuffer) -> i64 with Alloc,Mut,Div,IO,Panic {
+    if file_size(path)<=0 { diagnostic(str_concat("missing ",path)); return 0 - 1 }
+    let info=gifti_parse_func(read_file(path),out)
+    if info.status!=0 { diagnostic(str_concat(str_concat("refused ",path),str_concat(" status=",number(info.status,1)))); return 0 - info.status }
+    if info.n_samples!=410 { diagnostic(str_concat("unexpected volume count ",path)); return 0 - 1 }
+    info.n_vertices
+}
+
+fn get(a:&NumericBuffer,i:i64)->f64 with Panic { numeric_buffer_at(a,i) }
+fn put(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { assert(numeric_buffer_set(a,i,x)==0) }
+fn add(a:&!NumericBuffer,i:i64,x:f64) with Mut,Panic { let v=get(a,i)+x; put(a,i,v) }
+fn zeroes(n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(n)
+    var i:i64=0
+    while i<n { put(&!a,i,0.0); i=i+1 }
+    a
+}
+fn net_name(k:i64)->string {
+    if k==1 { return "Vis" } if k==2 { return "SomMot" }
+    if k==3 { return "DorsAttn" } if k==4 { return "SalVentAttn" }
+    if k==5 { return "Limbic" } if k==6 { return "Cont" }
+    "Default"
+}
+fn matches(raw:string,p:i64,n:i64,word:string)->bool with Mut {
+    let m=str_len(word)
+    if m>n { return false }
+    var i:i64=0
+    while i<m {
+        if str_char_at(raw,p+i)!=str_char_at(word,i) { return false }
+        i=i+1
+    }
+    true
+}
+fn be(raw:string,p:i64)->i64 with Mut {
+    var v:i64=0
+    var i:i64=0
+    while i<4 { v=v*256+((str_char_at(raw,p+i) as i64)&255); i=i+1 }
+    v
+}
+// annot_parse validates the table and returns structure ids. Walk the validated
+// table once to map those ids to AUD membership or the parcel's network.
+fn atlas(path:string,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let size=file_size(path)
+    if size<4 { diagnostic(str_concat("missing ",path)); return 0 }
+    let raw=read_file(path)
+    var ids=integer_buffer_new(0,10242*8)
+    let nv=atlas_table(path,raw,size,hemi,aud,labels,nets,&!ids)
+    integer_buffer_close(ids)
+    nv
+}
+fn atlas_table(path:string,raw:string,size:i64,hemi:i64,aud:bool,labels:&!NumericBuffer,nets:&!NumericBuffer,ids:&!IntegerBuffer)->i64 with IO,Alloc,Mut,Panic,Div {
+    let info=annot_parse(raw,size,ids)
+    if info.status!=0 { diagnostic(str_concat("refused annotation ",path)); return 0 }
+    let nv=info.n_vertices
+    let tab=4+nv*8
+    var p=tab+16+be(raw,tab+12)+4
+    var meta:[i64;4096]=[0;4096]
+    var e:i64=0
+    var count:i64=0
+    while e<info.n_entries {
+        let id=be(raw,p)
+        let n=be(raw,p+4)
+        p=p+8
+        if aud {
+            if matches(raw,p,n,"G_temp_sup-G_T_transv") && (n==21 || (n==22 && str_char_at(raw,p+21)==0)) {
+                meta[id as usize]=1
+                count=count+1
+            }
+        } else if id>0 {
+            count=count+1
+            if count>100 { return 0 }
+            let region=hemi*100+count
+            meta[id as usize]=region
+            var j:i64=0
+            while j<n {
+                if str_char_at(raw,p+j)==95 {
+                    var k:i64=1
+                    while k<=7 {
+                        let name=net_name(k)
+                        let end=j+1+str_len(name)
+                        if end<n && matches(raw,p+j+1,n-j-1,name) && str_char_at(raw,p+end)==95 {
+                            put(nets,region,k as f64)
+                        }
+                        k=k+1
+                    }
+                }
+                j=j+1
+            }
+        }
+        p=p+n+16
+        e=e+1
+    }
+    var v:i64=0
+    while v<nv {
+        let id=integer_buffer_at(ids,v)
+        var label:i64=0
+        if id>=0 { label=meta[id as usize] }
+        put(labels,hemi*10242+v,label as f64)
+        v=v+1
+    }
+    if aud && count!=1 { return 0 }
+    if !aud && count!=100 { return 0 }
+    nv
+}
+
+fn ed(y:f64,total:f64)->f64 { y-(total-y)/3.0 }
+fn source_run(r:i64,k:i64)->i64 with Div {(r+k)%6}
+fn aud(p:i64)->bool {p==14 || p==15 || p==43 || p==115 || p==116}
+fn estimator(k:i64)->string with Mut,Alloc,Div {
+    if k==0 {return "E0"} if k==1 {return "ET"} if k==2 {return "EL"} if k==3 {return "ED"}
+    if k<9 {return str_concat("N",number(k-3,1))}
+    str_concat("G",number(k-8,1))
+}
+fn regressors(y:&NumericBuffer,mode:i64,n:i64,el:&!NumericBuffer) with Mut,Panic,Div {
+    var p:i64=0
+    while p<200 {
+        var r:i64=0
+        while r<6 {
+            var t:i64=0
+            while t<135 {
+                var sums:[f64;5]=[0.0;5]
+                var total=0.0
+                var s:i64=0
+                while s<n {
+                    var q:i64=0
+                    while q<4 {sums[s as usize]=sums[s as usize]+get(y,((((mode*5+s)*200+p)*6+r)*4+q)*135+t); q=q+1}
+                    total=total+sums[s as usize]; s=s+1
+                }
+                s=0
+                while s<n {put(el,((s*200+p)*6+r)*135+t,(total-sums[s as usize])/(4.0*((n-1) as f64))); s=s+1}
+                t=t+1
+            }
+            r=r+1
+        }
+        p=p+1
+    }
+}
+fn fill_half(y:&NumericBuffer,x:&NumericBuffer,el:&NumericBuffer,mode:i64,s:i64,e:i64,h:i64,yy:&!NumericBuffer,xx:&!NumericBuffer) with Mut,Panic,Div {
+    var p:i64=0
+    while p<200 {
+        var t:i64=0
+        while t<1620 {
+            let r=h*3+t/540
+            let phase=t%135
+            let base=(((mode*5+s)*200+p)*6+r)*540+phase
+            var val=get(y,base+((t/135)%4)*135)
+            if e==3 {val=ed(val,get(y,base)+get(y,base+135)+get(y,base+270)+get(y,base+405))}
+            put(yy,p*1620+t,val)
+            if e==2 {put(xx,p*1620+t,get(el,((s*200+p)*6+r)*135+phase))}
+            else if e!=0 && e!=3 {
+                let k=if e==1 {0} else {e-3}
+                put(xx,p*1620+t,get(x,(((s*6+k)*200+p)*6+r)*135+phase))
+            }
+            t=t+1
+        }
+        p=p+1
+    }
+}
+fn stacked(y:&NumericBuffer,x:&NumericBuffer,el:&NumericBuffer,v:i64,n:i64,e:i64,a:&!NumericBuffer,b:&!NumericBuffer) with Alloc,Mut,Div,Panic {
+    let mode=if v==2 {1} else {0}
+    let m=200*1620
+    var ya=buf(m); var yb=buf(m); var xa=buf(m); var xb=buf(m)
+    var ra=buf(m); var rb=buf(m); var ba=buf(200); var bb=buf(200)
+    var s:i64=0
+    while s<n {
+        fill_half(y,x,el,mode,s,e,0,&!ya,&!xa)
+        fill_half(y,x,el,mode,s,e,1,&!yb,&!xb)
+        let fit=e!=0 && e!=3
+        if fit {assert(crossfit_residual(&ya,&xa,1620,&yb,&xb,1620,200,&!ra,&!rb,&!ba,&!bb)==0)}
+        var t:i64=0
+        while t<m {
+            if fit {put(a,s*m+t,get(&ra,t)); put(b,s*m+t,get(&rb,t))}
+            else {put(a,s*m+t,get(&ya,t)); put(b,s*m+t,get(&yb,t))}
+            t=t+1
+        }
+        s=s+1
+    }
+    numeric_buffer_close(ya); numeric_buffer_close(yb); numeric_buffer_close(xa); numeric_buffer_close(xb)
+    numeric_buffer_close(ra); numeric_buffer_close(rb); numeric_buffer_close(ba); numeric_buffer_close(bb)
+}
+fn region_edges(nets:&NumericBuffer,indices:&!NumericBuffer,counts:&!NumericBuffer) with Mut,Panic {
+    var i:i64=0; var e:i64=0
+    while i<200 {
+        var j=i+1
+        while j<200 {
+            var k:i64=0
+            while k<9 {
+                let included=k==0 || (k==1 && (aud(i)||aud(j))) || (k>=2 && get(nets,i+1)==((k-1) as f64) && get(nets,j+1)==((k-1) as f64))
+                if included {let c=get(counts,k) as i64; put(indices,k*19900+c,e as f64); put(counts,k,(c+1) as f64)}
+                k=k+1
+            }
+            j=j+1; e=e+1
+        }
+        i=i+1
+    }
+    assert(get(counts,1)==985.0)
+}
+
+// Counter coordinates refer to the entire array, including unused phases.
+fn uniform(seed:i64,k:i64)->f64 {
+    ((((fp_draw(seed,k)>>11)&9007199254740991) as f64)+0.5)*1.1102230246251565e-16
+}
+fn normal(seed:i64,k:i64)->f64 with Mut,Div,Panic {
+    sqrt(-2.0*ln(uniform(seed,2*k)))*cos(6.283185307179586*uniform(seed,2*k+1))
+}
+fn ar(seed:i64,offset:i64,rows:i64,n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(rows*n)
+    let innovation=sqrt(1.0-0.92*0.92)
+    var i:i64=0
+    while i<rows {
+        var state=normal(seed,offset+i*n)
+        put(&!a,i*n,state)
+        var t:i64=1
+        while t<n {
+            state=0.92*state+innovation*normal(seed,offset+i*n+t)
+            put(&!a,i*n+t,state)
+            t=t+1
+        }
+        i=i+1
+    }
+    a
+}
+fn loading(seed:i64,offset:i64,rows:i64,n:i64)->NumericBuffer with Mut,Alloc,Div,Panic {
+    var a=buf(rows*n)
+    var i:i64=0
+    while i<rows {
+        var norm=0.0
+        var k:i64=0
+        while k<n {
+            let z=normal(seed,offset+i*n+k)
+            norm=norm+z*z
+            put(&!a,i*n+k,z); k=k+1
+        }
+        k=0
+        let scale=sqrt(norm)
+        while k<n {let z=get(&a,i*n+k)/scale; put(&!a,i*n+k,z); k=k+1}
+        i=i+1
+    }
+    a
+}
+fn mix(weights:&NumericBuffer,row:i64,kmax:i64,signal:&NumericBuffer,base:i64,stride:i64)->f64 with Mut,Panic {
+    var k:i64=0
+    var z=0.0
+    while k<kmax {z=z+get(weights,row*kmax+k)*get(signal,base+k*stride); k=k+1}
+    z
+}
+fn center(a:&!NumericBuffer,base:i64) with Mut,Div,Panic {
+    var total=0.0
+    var t:i64=0
+    while t<135 {total=total+get(a,base+t); t=t+1}
+    t=0
+    while t<135 {let z=get(a,base+t)-total/135.0; put(a,base+t,z); t=t+1}
+}
+fn generate(cell:i64,rep:i64,y:&!NumericBuffer,tx:&!NumericBuffer,txi:&!NumericBuffer,pred:&!NumericBuffer) with Alloc,Mut,Div,Panic {
+    let scenario=cell/6
+    let w=if cell%6<3 {0.3} else {1.0}
+    let rho=if cell%3==0 {0.0} else if cell%3==1 {0.5} else {0.75}
+    let seed=fp_draw(20261221,cell*100000+rep)
+    var wg=loading(fp_draw(seed,1),0,200,10)
+    var ve=loading(fp_draw(seed,6),0,5,3)
+    var h=ar(fp_draw(seed,7),0,18,135)
+    var vm=loading(fp_draw(seed,12),0,200,3)
+    var m=ar(fp_draw(seed,13),0,18,135)
+    var s:i64=0
+    while s<5 {
+        var ws=loading(fp_draw(seed,2),s*2000,200,10)
+        let rows=if scenario==2 {200} else {5}
+        var vi=loading(fp_draw(seed,if scenario==2 {10} else {8}),s*rows*3,rows,3)
+        var r:i64=0
+        while r<6 {
+            let sr=s*6+r
+            var a=ar(fp_draw(seed,3),sr*6000,10,600)
+            var b=ar(fp_draw(seed,4),sr*6000,10,600)
+            var u=ar(fp_draw(seed,5),sr*120000,200,600)
+            var j=ar(fp_draw(seed,9),sr*405,3,135)
+            var l=ar(fp_draw(seed,11),sr*27000,if scenario==3 {200} else {0},135)
+            var ap:i64=0
+            var p:i64=0
+            while p<200 {
+                let inside=aud(p)
+                let g=if !inside {0.0} else if s==4 {0.06} else {0.20}
+                let share=if scenario==0 {0.0} else if inside {if s==4 {0.02} else {0.11}} else if scenario>=2 {0.036} else {0.0}
+                let noise=sqrt(1.0-g-share)/sqrt(1.3+w)
+                let base=((s*200+p)*6+r)*540
+                let sw=sqrt(w); let su=sqrt(0.3); let sg=sqrt(g); let si=sqrt(share)
+                var t:i64=0
+                while t<135 {
+                    let e=if inside {mix(&ve,ap,3,&h,r*405+t,135)} else {0.0}
+                    let idio=if scenario==3 {get(&l,p*135+t)} else if scenario==2 {mix(&vi,p,3,&j,t,135)} else if scenario==1 && inside {mix(&vi,ap,3,&j,t,135)} else {0.0}
+                    let model=mix(&vm,p,3,&m,r*405+t,135)
+                    let tribal=if inside {rho*e+sqrt(1.0-rho*rho)*model} else {model}
+                    var k:i64=0
+                    while k<6 {
+                        let target=(r+6-k)%6
+                        put(pred,(((s*6+k)*200+p)*6+target)*135+t,tribal)
+                        k=k+1
+                    }
+                    var q:i64=0
+                    while q<4 {
+                        let sample=q*150+t
+                        let raw=noise*(mix(&wg,p,10,&a,sample,600)+sw*mix(&ws,p,10,&b,sample,600)+su*get(&u,p*600+sample))
+                        let ix=base+q*135+t
+                        put(tx,ix,raw); put(txi,ix,raw+si*idio); put(y,ix,sg*e+si*idio+raw)
+                        q=q+1
+                    }
+                    t=t+1
+                }
+                var q:i64=0
+                while q<4 {center(y,base+q*135); center(tx,base+q*135); center(txi,base+q*135); q=q+1}
+                var k:i64=0
+                while k<6 {center(pred,(((s*6+k)*200+p)*6+(r+6-k)%6)*135); k=k+1}
+                if inside {ap=ap+1}
+                p=p+1
+            }
+            numeric_buffer_close(a); numeric_buffer_close(b); numeric_buffer_close(u)
+            numeric_buffer_close(j); numeric_buffer_close(l)
+            r=r+1
+        }
+        numeric_buffer_close(ws); numeric_buffer_close(vi)
+        s=s+1
+    }
+    numeric_buffer_close(wg); numeric_buffer_close(ve); numeric_buffer_close(h)
+    numeric_buffer_close(vm); numeric_buffer_close(m)
+}
+
+// Output layout R[5], K[10] in lexicographic pair order, J[5].
+fn variance(y:&NumericBuffer,out:&!NumericBuffer) with Mut,Panic,Div {
+    var p:i64=0
+    while p<200 {
+        if aud(p) {
+            var r:i64=0
+            while r<6 {
+                var t:i64=0
+                while t<135 {
+                    var means:[f64;5]=[0.0;5]
+                    var s:i64=0
+                    while s<5 {
+                        let base=((s*200+p)*6+r)*540+t
+                        var q:i64=0
+                        var cross=0.0
+                        var sum=0.0
+                        while q<4 {let z=get(y,base+q*135); cross=cross+z*sum; sum=sum+z; q=q+1}
+                        means[s as usize]=sum*0.25
+                        add(out,s,cross/6.0)
+                        s=s+1
+                    }
+                    var pair:i64=5
+                    s=0
+                    while s<5 {
+                        var u=s+1
+                        while u<5 {add(out,pair,means[s as usize]*means[u as usize]); pair=pair+1; u=u+1}
+                        s=s+1
+                    }
+                    t=t+1
+                }
+                r=r+1
+            }
+        }
+        p=p+1
+    }
+    var i:i64=0
+    while i<15 {let z=get(out,i)/4050.0; put(out,i,z); i=i+1}
+    var pair:i64=5
+    var s:i64=0
+    while s<5 {
+        var u=s+1
+        while u<5 {
+            let rs=get(out,s); let ru=get(out,u)
+            let v=if rs>0.0 && ru>0.0 {get(out,pair)/sqrt(rs*ru)/4.0} else {0.0/(rs-rs)}
+            add(out,15+s,v); add(out,15+u,v)
+            pair=pair+1; u=u+1
+        }
+        s=s+1
+    }
+}
+fn scalar(z:f64) with Mut,IO,Div,Panic {
+    if !is_finite(z) {print("NA"); return}
+    var bytes:[i8;64]=[0;64]
+    let n=format_f64_17g_into(z,&!bytes)
+    var i:i64=0
+    while i<n {print_char(bytes[i as usize] as i64); i=i+1}
+}
+fn sim(cell:i64,rep:i64) with Mut,IO,Alloc,Div,Panic {
+    var y=buf(3240000); var tx=buf(3240000); var txi=buf(3240000); var x=buf(30*200*810)
+    generate(cell,rep,&!y,&!tx,&!txi,&!x)
+    var vc=zeroes(20); variance(&y,&!vc)
+    var el=buf(5*200*810); regressors(&y,0,5,&!el)
+    var nets=zeroes(201); var indices=buf(9*19900); var counts=zeroes(9)
+    region_edges(&nets,&!indices,&!counts)
+    var a=buf(1620000); var b=buf(1620000); var fa=buf(99500); var fb=buf(99500)
+    var simmat=buf(25); var result=buf(26)
+    var e:i64=0
+    while e<11 {
+        if e==9 {stacked(&tx,&x,&el,0,5,0,&!a,&!b)}
+        else if e==10 {stacked(&txi,&x,&el,0,5,0,&!a,&!b)}
+        else {stacked(&y,&x,&el,0,5,e,&!a,&!b)}
+        var s:i64=0
+        while s<5 {assert(fc_stack_row(&a,s,200,1620,&!fa).status==0); assert(fc_stack_row(&b,s,200,1620,&!fb).status==0); s=s+1}
+        var k:i64=0
+        while k<2 {
+            let n=get(&counts,k) as i64
+            var ca=buf(5*n); var cb=buf(5*n)
+            var i:i64=0
+            while i<5*n {
+                let ix=(i/n)*19900+(get(&indices,k*19900+i%n) as i64)
+                put(&!ca,i,get(&fa,ix)); put(&!cb,i,get(&fb,ix)); i=i+1
+            }
+            assert(similarity_matrix(&ca,&cb,5,n,&!simmat)==0)
+            let obs=identifiability(&simmat,5)
+            put(&!result,k*11+e,obs.i_diff)
+            if e==0 {put(&!result,22+k*2,obs.i_self); put(&!result,23+k*2,obs.i_others)}
+            numeric_buffer_close(ca); numeric_buffer_close(cb); k=k+1
+        }
+        e=e+1
+    }
+    print(number(cell,1)); print_char(9); print(number(rep,1))
+    var i:i64=0
+    while i<26 {print_char(9); scalar(get(&result,i)); i=i+1}
+    i=15
+    while i<20 {print_char(9); scalar(get(&vc,i)); i=i+1}
+    print_char(10)
+    numeric_buffer_close(result); numeric_buffer_close(simmat); numeric_buffer_close(vc)
+    numeric_buffer_close(a); numeric_buffer_close(b); numeric_buffer_close(fa); numeric_buffer_close(fb)
+    numeric_buffer_close(el); numeric_buffer_close(nets); numeric_buffer_close(indices); numeric_buffer_close(counts)
+    numeric_buffer_close(y); numeric_buffer_close(tx); numeric_buffer_close(txi); numeric_buffer_close(x)
+}
+
+fn dt_run(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,y:&!NumericBuffer)->bool with Mut,IO,Alloc,Div,Panic {
+    var pool=zeroes(200*410); var counts=zeroes(200)
+    var h:i64=0
+    var ok=true
+    while h<2 && ok {
+        let stem=surface_stem(root,sid+1,r+1,h==1)
+        let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+        ok=tm.status==0 && abs(tm.tr_seconds-1.5)<1.0e-9 && abs(tm.start_seconds-0.709)<1.0e-9
+        var data=numeric_buffer_new(0,nv*410*8)
+        ok=ok && read_surface(str_concat(stem,".func.gii"),&!data)==nv
+        if ok {
+            var v:i64=0
+            while v<nv {
+                let p=(get(labels,h*10242+v) as i64)-1
+                var t:i64=1
+                while t<410 && get(&data,v*410+t)==get(&data,v*410) {t=t+1}
+                if p>=0 && t<410 {add(&!counts,p,1.0)}
+                v=v+1
+            }
+            ok=surface_detrend_zscore(&!data,nv,410).status==0
+            v=0
+            while v<nv {
+                let p=(get(labels,h*10242+v) as i64)-1
+                if p>=0 {
+                    var t:i64=0
+                    while t<410 {add(&!pool,p*410+t,get(&data,v*410+t)); t=t+1}
+                }
+                v=v+1
+            }
+        }
+        numeric_buffer_close(data); h=h+1
+    }
+    var grid=numeric_buffer_new(0,200*620*8)
+    let tm=surface_timing_from_sidecar(read_file(str_concat(surface_stem(root,sid+1,r+1,false),".json")))
+    let tr:s=tm.tr_seconds
+    let start:s=tm.start_seconds
+    let rate:Hz=1.0
+    let offset:s=5.0
+    let first:s=15.0
+    if ok {
+        let g=surface_align(&pool,200,410,&!grid,tr,start,rate,offset,first)
+        ok=g.status==0 && g.n_out>=585
+        var p:i64=0
+        while p<200 && ok {
+            let n=get(&counts,p)
+            if n==0.0 {diagnostic(str_concat("empty parcel P",number(p+1,3))); ok=false; break}
+            if aud(p) {
+                var q:i64=0
+                while q<4 {
+                    let base=(((sid*200+p)*6+r)*4+q)*135
+                    var t:i64=0
+                    while t<135 {put(y,base+t,get(&grid,p*g.n_out+q*150+t)/n); t=t+1}
+                    center(y,base); q=q+1
+                }
+            }
+            p=p+1
+        }
+    }
+    numeric_buffer_close(grid); numeric_buffer_close(pool); numeric_buffer_close(counts)
+    ok
+}
+fn vc_mode(root:string,path:string)->i32 with Mut,IO,Alloc,Div,Panic {
+    var labels=zeroes(20484); var nets=zeroes(201)
+    var ok=true; var nv:i64=0; var h:i64=0
+    while h<2 && ok {
+        let side=if h==0 {"lh."} else {"rh."}
+        let name=str_concat(side,"Schaefer2018_200Parcels_7Networks_order.annot")
+        let n=atlas(str_concat(str_concat(root,"/data/schaefer2018-200-fsaverage5/"),name),h,false,&!labels,&!nets)
+        ok=n>0 && n<=10242 && (h==0 || n==nv); nv=n; h=h+1
+    }
+    var y=buf(3240000); var out=zeroes(20)
+    var s:i64=0
+    while s<5 && ok {
+        var r:i64=0
+        while r<6 && ok {ok=dt_run(root,s,r,nv,&labels,&!y); r=r+1}
+        s=s+1
+    }
+    if ok {
+        variance(&y,&!out)
+        let fd=syscall6(2,path,577,420,0,0,0)
+        ok=fd>=0 && syscall6(33,fd,1,0,0,0,0)==1
+        if ok {
+            println("quantity\tvalue")
+            var pair:i64=5
+            s=0
+            while s<5 {print("R."); print(number(s+1,1)); print_char(9); scalar(get(&out,s)); print_char(10); s=s+1}
+            s=0
+            while s<5 {
+                var u=s+1
+                while u<5 {
+                    print("K."); print(number(s+1,1)); print("."); print(number(u+1,1)); print_char(9)
+                    scalar(get(&out,pair)); print_char(10); pair=pair+1; u=u+1
+                }
+                s=s+1
+            }
+            s=0
+            while s<5 {print("J."); print(number(s+1,1)); print_char(9); scalar(get(&out,15+s)); print_char(10); s=s+1}
+        }
+    }
+    numeric_buffer_close(y); numeric_buffer_close(out); numeric_buffer_close(labels); numeric_buffer_close(nets)
+    if ok {return 0}
+    1
+}
+fn units() with Alloc,Mut,Div,Panic,IO {
+    let seed=fp_draw(fp_draw(20261221,0),1)
+    assert(abs(normal(seed,0)-2.0950642007064584)<1.0e-13)
+    assert(abs(normal(seed,1)-0.1372730162035083)<1.0e-13)
+    assert(abs(normal(seed,2)-1.2238048648807127)<1.0e-13)
+    var a=ar(seed,0,1,3)
+    assert(get(&a,0)==normal(seed,0))
+    assert(abs(get(&a,1)-(0.92*2.0950642007064584+sqrt(0.1536)*0.1372730162035083))<1.0e-13)
+    numeric_buffer_close(a)
+    var y=zeroes(3240000); var out=zeroes(20)
+    var s:i64=0
+    while s<5 {
+        var t:i64=0
+        while t<540 {put(&!y,((s*200+14)*6)*540+t,(s+1) as f64); t=t+1}
+        s=s+1
+    }
+    variance(&y,&!out)
+    s=0
+    while s<5 {assert(abs(get(&out,15+s)-1.0)<1.0e-13); s=s+1}
+    numeric_buffer_close(y); numeric_buffer_close(out)
+    println("normal, AR start, gain-invariant J passed")
+}
+fn argnum(raw:string)->i64 with Mut {
+    var i:i64=0; var n:i64=0
+    if str_len(raw)==0 {return -1}
+    while i<str_len(raw) {
+        let d=(str_char_at(raw,i) as i64)-48
+        if d<0 || d>9 || n>199 {return -1}
+        n=n*10+d; i=i+1
+    }
+    n
+}
+fn main()->i32 with Mut,Alloc,Div,IO,Panic {
+    if arg_count()==1 && get_arg(0)=="--unit" {units(); return 0}
+    if arg_count()==3 && get_arg(0)=="vc" {return vc_mode(get_arg(1),get_arg(2))}
+    if arg_count()==3 && get_arg(0)=="sim" {
+        let c=argnum(get_arg(1)); let r=argnum(get_arg(2))
+        if c>=0 && c<24 && r>=0 && r<200 {sim(c,r); return 0}
+    }
+    diagnostic("usage: g0low sim CELL REP | vc BASE OUT | --unit")
+    2
+}
