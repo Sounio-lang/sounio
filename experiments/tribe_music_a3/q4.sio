@@ -331,14 +331,8 @@ fn predictions(root:string,nv:i64,x:&!NumericBuffer)->bool with Mut,IO,Alloc,Div
     }
     true
 }
-fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
+fn pool_vertices(path:string,logging:bool,data:&!NumericBuffer,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
     pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
-    let stem=surface_stem(root,sid+1,r+1,h==1)
-    let path=str_concat(stem,".func.gii")
-    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
-    if tm.status!=0 || abs(tm.tr_seconds-1.5)>1.0e-9 || abs(tm.start_seconds-0.709)>1.0e-9 {println(stem); return false}
-    var data=numeric_buffer_new(0,nv*410*8)
-    if read_surface(path,&!data)!=nv {numeric_buffer_close(data); return false}
     var row=buf(410)
     var v:i64=0
     var dead:i64=0
@@ -348,15 +342,15 @@ fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericB
         var live=false
         var peak=0.0
         while t<410 {
-            let z=get(&data,v*410+t)
-            if z!=get(&data,v*410) {live=true}
+            let z=get(data,v*410+t)
+            if z!=get(data,v*410) {live=true}
             if abs(z)>peak {peak=abs(z)}
             put(&!row,t,z)
             t=t+1
         }
         if live {
             let sd=residual(q,&!row,0,410,16)
-            if !(sd>1.0e-12*peak) {println(path); numeric_buffer_close(row); numeric_buffer_close(data); return false}
+            if !(sd>1.0e-12*peak) {println(path); numeric_buffer_close(row); return false}
             if p>=0 {
                 add(count,p,1.0)
                 t=0
@@ -372,21 +366,34 @@ fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericB
         } else {dead=dead+1}
         v=v+1
     }
-    if !log_constants(path,dead) {numeric_buffer_close(row); numeric_buffer_close(data); return false}
-    let clean=surface_detrend_zscore(&!data,nv,410)
-    if clean.status!=0 {numeric_buffer_close(row); numeric_buffer_close(data); return false}
+    if logging && !log_constants(path,dead) {numeric_buffer_close(row); return false}
+    let clean=surface_detrend_zscore(data,nv,410)
+    if clean.status!=0 {numeric_buffer_close(row); return false}
     v=0
     while v<nv {
         let p=(get(labels,h*10242+v) as i64)-1
         if p>=0 {
             var t:i64=0
-            while t<410 {add(pool,p*410+t,get(&data,v*410+t)); t=t+1}
+            while t<410 {add(pool,p*410+t,get(data,v*410+t)); t=t+1}
         }
         v=v+1
     }
-    numeric_buffer_close(row); numeric_buffer_close(data)
+    numeric_buffer_close(row)
     true
 }
+fn hemi(root:string,sid:i64,r:i64,h:i64,nv:i64,labels:&NumericBuffer,q:&NumericBuffer,vertices:&NumericBuffer,
+    pool:&!NumericBuffer,px:&!NumericBuffer,count:&!NumericBuffer)->bool with Mut,IO,Div,Alloc,Panic {
+    let stem=surface_stem(root,sid+1,r+1,h==1)
+    let path=str_concat(stem,".func.gii")
+    let tm=surface_timing_from_sidecar(read_file(str_concat(stem,".json")))
+    if tm.status!=0 || abs(tm.tr_seconds-1.5)>1.0e-9 || abs(tm.start_seconds-0.709)>1.0e-9 {println(stem); return false}
+    var data=numeric_buffer_new(0,nv*410*8)
+    if read_surface(path,&!data)!=nv {numeric_buffer_close(data); return false}
+    let ok=pool_vertices(path,true,&!data,r,h,nv,labels,q,vertices,pool,px,count)
+    numeric_buffer_close(data)
+    ok
+}
+
 fn ingest(root:string,sid:i64,r:i64,nv:i64,labels:&NumericBuffer,vertices:&NumericBuffer,y:&!NumericBuffer,x:&!NumericBuffer)->bool with IO,Mut,Div,Alloc,Panic {
     let stem=surface_stem(root,sid+1,r+1,false)
     let suffix="_hemi-L_space-fsaverage5_bold"
@@ -832,8 +839,44 @@ fn analyze(y:&NumericBuffer,x:&NumericBuffer,nets:&NumericBuffer,v:i64) with All
     numeric_buffer_close(fa); numeric_buffer_close(fb); numeric_buffer_close(indices); numeric_buffer_close(counts)
     numeric_buffer_close(res); numeric_buffer_close(el)
 }
+fn mask_checks() with Alloc,Mut,Div,IO,Panic {
+    var q=zeroes(16*410)
+    var row=buf(820)
+    var labels=buf(2)
+    put(&!labels,0,1.0); put(&!labels,1,1.0)
+    var vertices=zeroes(6*4*135)
+    var r:i64=0
+    while r<6 {
+        put(&!vertices,(r*4)*135,100.0+(r as f64))
+        put(&!vertices,(r*4+1)*135,10.0+(r as f64))
+        r=r+1
+    }
+    var t:i64=0
+    while t<410 {put(&!q,t,1.0); put(&!q,410+t,t as f64); t=t+1}
+    basis(&!q,410,16)
+    var trial:i64=0
+    while trial<3 {
+        t=0
+        while t<410 {
+            let a=if trial==0 {4.0} else if trial==1 {(t%2) as f64} else {t as f64}
+            put(&!row,t,a); put(&!row,410+t,(t%3) as f64); t=t+1
+        }
+        var count=zeroes(200); var pool=zeroes(400*410); var px=zeroes(6*200*135)
+        let ok=pool_vertices("unit NR refusal witness",false,&!row,5,0,2,&labels,&q,&vertices,&!pool,&!px,&!count)
+        if trial==2 {assert(!ok)} else {
+            assert(ok)
+            assert(get(&count,0)==((trial+1) as f64))
+            assert(get(&px,0)==(if trial==0 {15.0} else {120.0}))
+            assert(get(&px,200*135)==(if trial==0 {10.0} else {110.0}))
+        }
+        numeric_buffer_close(pool); numeric_buffer_close(px); numeric_buffer_close(count); trial=trial+1
+    }
+    numeric_buffer_close(q); numeric_buffer_close(row); numeric_buffer_close(labels); numeric_buffer_close(vertices)
+    println("target mask and NR refusal checks passed")
+}
+
 fn main()->i32 with Mut,Alloc,Div,IO,Panic {
-    if arg_count()==1 && get_arg(0)=="--unit" {unit_checks(); return 0}
+    if arg_count()==1 && get_arg(0)=="--unit" {unit_checks(); mask_checks(); return 0}
     if arg_count()!=2 {println("usage: q4 BASE LOG"); return 2}
     let root=get_arg(0)
     var labels=zeroes(20484); var nets=zeroes(201)
