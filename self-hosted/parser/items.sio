@@ -2031,6 +2031,119 @@ fn info_recovery_params(ps: &ParamList, mode: i64) -> Box<ParamList> with Mut, A
     Box::new(ParamList { head: (*ps).head, tail: rest })
 }
 
+// HR11.7. A field of at most 64 bits touches at most two adjacent words.
+// Keep addresses and memory effects outside the pure generated functions.
+struct InfoPack {
+    writer: Name,
+    reader: Name,
+}
+
+fn info_pack_param(template: Param, name: Name, tail: Option<Box<ParamList>>) -> Box<ParamList> with Mut, Alloc {
+    var arg = template
+    arg.name = name
+    Box::new(ParamList { head: arg, tail: tail })
+}
+
+fn info_pack_shift(value: Box<Expr>, high: bool, read: bool, sp: Span) -> Box<Expr> with Mut, Alloc, Panic, Div {
+    let off = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(make_name("__off"), sp), items_ginit_int(63, sp), sp)
+    var op = BinaryOp::OpShl
+    if read != high { op = BinaryOp::OpUShr }
+    if !high { return info_binary(op, value, off, sp) }
+    // 64-off as two legal shifts, even for the aligned case.
+    let first = info_binary(op, value, items_ginit_int(1, sp), sp)
+    let rest = info_binary(BinaryOp::OpBitXor, off, items_ginit_int(63, sp), sp)
+    info_binary(op, first, rest, sp)
+}
+
+fn info_pack_lane(high: bool, mask: i64, sp: Span) -> Box<Expr> with Mut, Alloc, Panic, Div {
+    var lane = make_name("__lo")
+    if high { lane = make_name("__hi") }
+    let field = info_pack_shift(items_ginit_int(mask, sp), high, false, sp)
+    let clear = info_binary(BinaryOp::OpBitXor, field, items_ginit_int(0 - 1, sp), sp)
+    let keep = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(lane, sp), clear, sp)
+    let bits = info_binary(BinaryOp::OpBitAnd, items_ginit_ident(make_name("__tag"), sp), items_ginit_int(mask, sp), sp)
+    info_binary(BinaryOp::OpBitOr, keep, info_pack_shift(bits, high, false, sp), sp)
+}
+
+fn info_pack_encode(e: &Expr) with Mut, IO, Panic, Div {
+    print(" ")
+    if (*e).kind == ExprKind::ExprIntLit { print_int((*e).int_val)  return }
+    if (*e).kind == ExprKind::ExprIdent { items_print_name((*e).name)  return }
+    if (*e).bin_op == BinaryOp::OpBitAnd { print("&") }
+    if (*e).bin_op == BinaryOp::OpBitOr { print("|") }
+    if (*e).bin_op == BinaryOp::OpBitXor { print("^") }
+    if (*e).bin_op == BinaryOp::OpUShr { print(">") }
+    if (*e).bin_op == BinaryOp::OpShl { print("<") }
+    match (*e).left { Some(l) => { info_pack_encode(&(*l)) } None => {} }
+    match (*e).right { Some(r) => { info_pack_encode(&(*r)) } None => {} }
+}
+
+fn info_pack_queue(decl: Item, original: &FnDef, name: Name, writer: bool, expr: Box<Expr>) -> bool with Mut, Alloc, Panic, Div {
+    var fd = *original
+    let sp = fd.span
+    match fd.params {
+        Some(ps) => {
+            let arg = (*ps).head
+            var tail: Option<Box<ParamList>> = None
+            if writer {
+                tail = Some(info_pack_param(arg, make_name("__tag"), None))
+                let last = TypeExprList { head: arg.ty, tail: None }
+                var ty = dummy_type_expr()
+                ty.kind = TypeExprKind::TypeTuple
+                ty.span = sp
+                ty.type_args = Some(Box::new(TypeExprList { head: arg.ty, tail: Some(Box::new(last)) }))
+                fd.return_type = Some(Box::new(ty))
+            }
+            let offsets = info_pack_param(arg, make_name("__off"), tail)
+            let high = info_pack_param(arg, make_name("__hi"), Some(offsets))
+            fd.params = Some(info_pack_param(arg, make_name("__lo"), Some(high)))
+        }
+        None => { return false }
+    }
+    let stmt = Stmt { kind: StmtKind::StmtExpr, span: sp, name: empty_name(), ty: None,
+        expr: Some(expr), target: None, assign_op: AssignOp::AssignEq }
+    fd.body = Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: sp }
+    fd.name = name
+    var generated = decl
+    generated.name = name
+    generated.fn_def = Some(Box::new(fd))
+    INFO_INVERSES = Some(Box::new(ItemList { head: generated, tail: INFO_INVERSES }))
+    true
+}
+
+fn info_pack_derive(decl: Item, original: &FnDef, names: InfoPack, loss: i64) -> bool with Mut, IO, Panic, Div, Alloc {
+    let sp = (*original).span
+    var mask: i64 = 0 - 1
+    if loss < 64 { mask = wrapping_sub(1 << loss, 1) }
+    let lo = info_pack_lane(false, mask, sp)
+    let hi = info_pack_lane(true, mask, sp)
+    let left = info_pack_shift(items_ginit_ident(make_name("__lo"), sp), false, true, sp)
+    let right = info_pack_shift(items_ginit_ident(make_name("__hi"), sp), true, true, sp)
+    let combined = info_binary(BinaryOp::OpBitOr, left, right, sp)
+    let decoded = info_binary(BinaryOp::OpBitAnd, combined, items_ginit_int(mask, sp), sp)
+    if str_eq(read_env("SOUNIO_INFO_CERT"), "1") {
+        print("SIO_PACK_V1 ")
+        items_print_name((*original).name)
+        print(" ")
+        items_print_name(names.writer)
+        print(" ")
+        items_print_name(names.reader)
+        print(" ")
+        print_int(loss)
+        info_pack_encode(&(*lo))
+        print(" =")
+        info_pack_encode(&(*hi))
+        print(" =")
+        info_pack_encode(&(*decoded))
+        print("\n")
+    }
+    let last = ExprList { label: empty_name(), head: *hi, tail: None }
+    var pair = mk_expr(ExprKind::ExprTupleLit, sp)
+    pair.args = Some(Box::new(ExprList { label: empty_name(), head: *lo, tail: Some(Box::new(last)) }))
+    if !info_pack_queue(decl, original, names.writer, true, Box::new(pair)) { return false }
+    info_pack_queue(decl, original, names.reader, false, decoded)
+}
+
 // HR11.6. Retain requests only until the end of this module. A stage
 // is resolved against the complete source list, before generated items.
 struct InfoPipeline {
@@ -2038,6 +2151,7 @@ struct InfoPipeline {
     mode: i64,
     target: Name,
     record_name: Name,
+    packing: InfoPack,
     tail: Option<Box<InfoPipeline>>,
 }
 var INFO_PIPELINES: Option<Box<InfoPipeline>> = None
@@ -2205,7 +2319,7 @@ fn info_pipeline(req: &InfoPipeline, fd: &FnDef, items: Option<Box<ItemList>>) -
         Some(node) => {
             if (*req).mode == 4 && (*node).total.b != 0 { return 436 }
             INFO_AFFINE_USED = true
-            if !info_derive((*req).decl, fd, (*req).mode, (*req).target, (*req).record_name, chain) { return 434 }
+            if !info_derive((*req).decl, fd, (*req).mode, (*req).target, (*req).record_name, (*req).packing, chain) { return 434 }
         }
         None => { return 437 }
     }
@@ -2250,7 +2364,7 @@ fn info_encode_stages(stage: &InfoStage) with Mut, IO, Panic, Div {
 }
 
 // Only called after info_check has established the requested contract.
-fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, record_name: Name, stages: Option<Box<InfoStage>>) -> bool with Mut, IO, Div, Panic, Alloc {
+fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, record_name: Name, packing: InfoPack, stages: Option<Box<InfoStage>>) -> bool with Mut, IO, Div, Panic, Alloc {
     let recovery = request >= 4
     let mode = if recovery { request - 3 } else { request }
     var fd = *original
@@ -2333,6 +2447,7 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                         info_encode(&(*rhs), state, recovery)
                         print("\n")
                     }
+                    if packing.writer.len > 0 && !info_pack_derive(decl, original, packing, loss) { return false }
                     if recovery && !info_queue_record(decl, original, record_name, saved) { return false }
                     let stmt = Stmt { kind: StmtKind::StmtExpr, span: sp, name: empty_name(), ty: None,
                         expr: Some(rhs), target: None, assign_op: AssignOp::AssignEq }
@@ -2514,6 +2629,7 @@ impl Parser {
                 var given_name = empty_name()
                 var target_name = empty_name()
                 var record_name = empty_name()
+                var packing = InfoPack { writer: empty_name(), reader: empty_name() }
                 if (mode == 1 || mode == 4) && parser_peek(p) == TokenKind::LParen {
                     if parser_peek_ahead(p, 1) == TokenKind::Ident &&
                        name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
@@ -2541,10 +2657,33 @@ impl Parser {
                         name_eq_lit(parser_name_at(p, p.pos + 1), "inverse") &&
                         parser_peek_ahead(p, 2) == TokenKind::Eq &&
                         parser_peek_ahead(p, 3) == TokenKind::Ident &&
-                        parser_peek_ahead(p, 4) == TokenKind::RParen {
+                        (parser_peek_ahead(p, 4) == TokenKind::RParen ||
+                         (mode >= 4 && parser_peek_ahead(p, 4) == TokenKind::Comma)) {
                         target_name = parser_name_at(p, p.pos + 3)
                         var count: i64 = 0
-                        while count < 5 { p = p.advance()  count = count + 1 }
+                        while count < 4 { p = p.advance()  count = count + 1 }
+                        if parser_peek(p) == TokenKind::RParen {
+                            p = p.advance()
+                        } else if parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                            name_eq_lit(parser_name_at(p, p.pos + 1), "pack") &&
+                            parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                            parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                            parser_peek_ahead(p, 4) == TokenKind::Comma &&
+                            parser_peek_ahead(p, 5) == TokenKind::Ident &&
+                            name_eq_lit(parser_name_at(p, p.pos + 5), "unpack") &&
+                            parser_peek_ahead(p, 6) == TokenKind::Eq &&
+                            parser_peek_ahead(p, 7) == TokenKind::Ident &&
+                            parser_peek_ahead(p, 8) == TokenKind::RParen {
+                            packing.writer = parser_name_at(p, p.pos + 3)
+                            packing.reader = parser_name_at(p, p.pos + 7)
+                            if items_type_name_is_reserved(packing.writer) || items_type_name_is_reserved(packing.reader) {
+                                p = p.storage_error("error[E434]: invalid packing name")
+                            }
+                            var consumed: i64 = 0
+                            while consumed < 9 { p = p.advance()  consumed = consumed + 1 }
+                        } else {
+                            p = p.storage_error("error[E438]: expected pack and unpack names")
+                        }
                     }
                 }
                 if mode >= 4 && (record_name.len == 0 || target_name.len == 0 || items_type_name_is_reserved(record_name)) {
@@ -2568,10 +2707,10 @@ impl Parser {
                                     p = p.storage_error("error[E434]: invalid inverse declaration")
                                 } else {
                                     INFO_PIPELINES = Some(Box::new(InfoPipeline { decl: decl, mode: mode,
-                                        target: target_name, record_name: record_name, tail: INFO_PIPELINES }))
+                                        target: target_name, record_name: record_name, packing: packing, tail: INFO_PIPELINES }))
                                 }
                             } else if code == 0 && target_name.len > 0 && (mode < 4 || record_name.len > 0) {
-                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name, record_name, None) {
+                                if items_type_name_is_reserved(target_name) || !info_derive(decl, &(*f), mode, target_name, record_name, packing, None) {
                                     p = p.storage_error("error[E434]: invalid inverse declaration")
                                 }
                             }
