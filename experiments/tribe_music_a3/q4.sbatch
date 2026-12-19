@@ -4,6 +4,7 @@
 #SBATCH --qos=normal
 #SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
 #SBATCH --mem=64G
+#SBATCH --cpus-per-task=16
 #SBATCH --time=1-00:00:00
 #SBATCH --chdir=/tmp
 #SBATCH --output=/orangefs/training/claude/tribe-music/a3-q4/sio/job-%j.log
