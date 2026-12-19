@@ -69,14 +69,27 @@ def recovery_tree(tokens, depth=0):
 
 
 def recovery_proof(i, record):
-    _, source, save, target, mode, width, *tokens = record.split()
+    kind, source, save, target, mode, width, *tokens = record.split()
     if not all(name.isidentifier() for name in (source, save, target)) or mode not in ("1", "2"):
         raise ValueError("invalid recovery header")
     d = word(width)
     if d > 64:
         raise ValueError("invalid loss width")
     tokens.reverse()
-    forward = affine_term(tokens)[0]
+    pipeline = kind == "SIO_PIPELINE_V1"
+    names = []
+    if pipeline:
+        if not tokens or not 1 <= word(tokens[-1]) <= 64:
+            raise ValueError("invalid stage count")
+        stages = []
+        for _ in range(word(tokens.pop())):
+            if not tokens or not tokens[-1].isidentifier():
+                raise ValueError("missing stage name")
+            names.append(tokens.pop())
+            stages.append(affine_term(tokens)[0])
+        forward = "[" + ", ".join(stages) + "]"
+    else:
+        forward = affine_term(tokens)[0]
     if not tokens or tokens.pop() != "=":
         raise ValueError("missing record")
     saved = recovery_tree(tokens)
@@ -95,32 +108,42 @@ def recovery_proof(i, record):
     if tokens:
         raise ValueError("trailing recovery tokens")
     flag, side = ("true", "Or.inl rfl") if mode == "2" else ("false", "Or.inr rfl")
-    return ["", "section", "open Sounio.SCInformationRecovery",
+    header = ["", "section", "open Sounio.SCInformationRecovery"]
+    ty, prop, proof = "Sounio.SCInformationAffine.Term", "Optimal", "certified"
+    if pipeline:
+        header.extend(["open Sounio.SCInformationPipeline", "-- stages " + " -> ".join(names)])
+        ty, prop, proof = "List " + ty, "GlobalOptimal", "certified_pipeline"
+    return header + [
             f"-- {source} -> {save}, {target} ({d} {'bit' if d == 1 else 'bits'})",
-            f"def input{i} : Sounio.SCInformationAffine.Term := {forward}",
+            f"def input{i} : {ty} := {forward}",
             f"def saved{i} : Tree := {saved}",
             f"def output{i} : Tree := {decoded}",
-            f"theorem optimal{i} : Optimal input{i} saved{i} output{i} {d} {flag} :=",
-            f"  certified input{i} saved{i} output{i} {d} {flag} {k} (by decide) rfl rfl ({side}) rfl rfl",
+            f"theorem optimal{i} : {prop} input{i} saved{i} output{i} {d} {flag} :=",
+            f"  {proof} input{i} saved{i} output{i} {d} {flag} {k} (by decide) rfl rfl ({side}) rfl rfl",
             f"#print axioms optimal{i}", "end"]
 
 
 def render(log, digest):
-    records = [line for line in log.splitlines() if line.startswith(("SIO_INFO_V1 ", "SIO_AFFINE_V1 ", "SIO_RECOVERY_V1 "))]
+    prefixes = ("SIO_INFO_V1 ", "SIO_AFFINE_V1 ", "SIO_RECOVERY_V1 ", "SIO_PIPELINE_V1 ")
+    records = [line for line in log.splitlines() if line.startswith(prefixes)]
     if not records:
         raise ValueError("no inverse certificates in successful check")
-    recovery = any(r.startswith("SIO_RECOVERY_V1 ") for r in records)
+    pipeline = any(r.startswith("SIO_PIPELINE_V1 ") for r in records)
+    recovery = pipeline or any(r.startswith("SIO_RECOVERY_V1 ") for r in records)
     has_affine = recovery or any(r.startswith("SIO_AFFINE_V1 ") for r in records)
     lines = ["import SCInformationInverse"]
     if has_affine:
         lines.append("import SCInformationAffine")
         if recovery:
             lines.append("import SCInformationRecovery")
+            if pipeline:
+                lines.append("import SCInformationPipeline")
+                lines.append("set_option maxRecDepth 8192")
     else:
         lines.append("open Sounio.SCInformationContract")
     lines.append(f"-- root source SHA-256 {digest}")
     for i, record in enumerate(records):
-        if record.startswith("SIO_RECOVERY_V1 "):
+        if record.startswith(("SIO_RECOVERY_V1 ", "SIO_PIPELINE_V1 ")):
             lines.extend(recovery_proof(i, record))
             continue
         kind, source, target, mode, *tokens = record.split()
@@ -176,6 +199,8 @@ def certify(compiler, source, output):
             modules.append("SCInformationAffine")
         if "import SCInformationRecovery" in proof:
             modules.append("SCInformationRecovery")
+        if "import SCInformationPipeline" in proof:
+            modules.append("SCInformationPipeline")
         for module in modules:
             subprocess.run(["lean", "-o", f"{tmp}/{module}.olean", f"{module}.lean"],
                            cwd=ROOT / "formal", env=env, check=True)
@@ -191,7 +216,7 @@ def certify(compiler, source, output):
         f.write(proof)
     station = "HR114" if "import SCInformationAffine" in proof else "HR113"
     if "import SCInformationRecovery" in proof:
-        station = "HR115"
+        station = "HR116" if "import SCInformationPipeline" in proof else "HR115"
         for line in proof.splitlines():
             if line.startswith("-- ") and line.endswith((" bit)", " bits)")):
                 print(line[3:])

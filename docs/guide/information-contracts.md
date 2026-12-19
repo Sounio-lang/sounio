@@ -310,3 +310,92 @@ checks the file. Each [certificate](../../tests/fixtures/hr115/Certificate.lean)
 binds both generated trees to the proof and checks both arithmetic
 identities for the actual normalized source. The HR11.3 trust boundary
 applies. Native behavior is tested separately on x86-64 Linux.
+
+## HR11.6 · One record for a pipeline
+
+Use `@information_recoverable` on the whole pipeline. The named stages
+are ordinary functions. The compiler generates one recorder and one
+decoder for the annotated function.
+
+```sio
+@information_recoverable(record = checkpoint, inverse = restore)
+pub fn pipeline(s: i64) -> i64 {
+    let a = stage_one(s)
+    let b = stage_two(a)
+    stage_three(b)
+}
+
+fn stage_one(s: i64) -> i64 { wrapping_mul(4, s) }
+fn stage_two(s: i64) -> i64 { wrapping_mul(s, 8) }
+fn stage_three(s: i64) -> i64 { wrapping_mul(3, s) }
+
+fn main() -> i32 {
+    let s = 0xf800000000000005
+    let t = checkpoint(s)
+    let y = pipeline(s)
+    if t != 31 || y != 480 { return 1 }
+    if restore(y, t) != s { return 2 }
+    0
+}
+```
+
+All 32 possible high-bit patterns on this low word give 480. The five
+bits returned by `checkpoint` distinguish them. The forward function still
+executes its ordinary calls. The synthesized decoder uses the composite
+coefficients directly and requires no intermediate results.
+
+### Accepted pipelines
+
+* Call between one and 64 named affine stages from the same source
+  module. Later declarations work. Public pipelines and their generated
+  functions can be imported by other modules.
+* A stage is a unique, nongeneric, effect-free `i64` function with one
+  HR11.4 affine expression. Use wrapping arithmetic. A stage may take
+  the pipeline side word as its second argument.
+* Pass the previous result as the first argument. Use nested calls or
+  immutable `let` bindings, optionally annotated `i64`. Return the final
+  call or the last bound result. Each chain begins at the state parameter.
+* E437 rejects unresolved or duplicate stages, non-affine
+  stage bodies and breaks in the chain. Branches are unsupported.
+  A stage cannot itself call a
+  user function. These restrictions keep the proof within a sequence of
+  known expressions. E436 requires `given` when a side coefficient
+  survives composition.
+
+As in HR11.5, retain the original side value when using `given`. For
+example, `start(s,x) = 3s+x` followed by `finish(v,x) = v−x` has composite
+coefficient zero on x. Its unary inverse needs neither x nor a record.
+Following start by multiplication by four instead gives `12s+4x`.
+That pipeline needs x and a two-bit record. Both cases are in the
+[runnable fixture](../../tests/fixtures/hr116/pipeline.sio).
+
+### Global width
+
+Appending a stage with coefficients (p, q, r) to a prefix (a, b, c)
+gives (p·a, p·b + q, p·c + r) modulo 2⁶⁴. For a fixed side, if the
+individual loss widths are d₁, …, dₙ, the composed width is
+min(64, d₁ + … + dₙ). Below saturation, storing separate minimal records
+would cost the same number of information bits. At saturation, two
+multiplications by 2⁴⁰ give zero for every input. A separate full-domain
+budget assigns 40 bits to each stage. The global budget needs only the
+64-bit original state. This comparison concerns information capacity.
+It does not measure allocated memory or hardware traffic.
+
+The [Lean development](../../formal/SCInformationPipeline.lean) proves
+ordered composition, saturation of the width sum, reconstruction and
+the lower bound against arbitrary fixed-width auxiliary encoders. For
+each pipeline, the compiler emits `SIO_PIPELINE_V1` with the ordered
+stage names and prefix trees, followed by the global record and decoder
+trees. Lean recomputes the composite from those stage trees and checks
+the width and both generated trees. The [example certificate](../../tests/fixtures/hr116/Certificate.lean)
+covers the four cases above. Names and the root digest are provenance.
+Correct source binding, extraction and native lowering remain outside
+the proof. The native regression compares against independent sequential
+integer evaluation.
+
+Use the HR11.3 environment and a fresh output path.
+
+```bash
+python3 -B tools/ir/certify_inverse.py tests/fixtures/hr116/pipeline.sio /tmp/Pipeline.lean
+bash scripts/ci/hr116_pipeline_gate.sh
+```
