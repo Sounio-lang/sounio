@@ -838,8 +838,8 @@ fn bootstrap_batch(ma:&NumericBuffer,mb:&NumericBuffer,n:i64,v:i64,e:i64,indices
     }
     assert(syscall6(11,addr,bytes,0,0,0,0)==0)
 }
-fn contrasts(res:&!NumericBuffer,v:i64) with Mut,Alloc,IO,Panic,Div {
-    let end=if v==2 {1} else {1001}
+fn contrasts(res:&!NumericBuffer,v:i64,reps:i64) with Mut,Alloc,IO,Panic,Div {
+    let end=if v==2 {1} else {reps+1}
     var k:i64=0
     while k<9 {
         let active=k==0 || k==1 || k==3 || k==7 || k==8
@@ -860,21 +860,21 @@ fn contrasts(res:&!NumericBuffer,v:i64) with Mut,Alloc,IO,Panic,Div {
                 var avg=0.0; var ss=0.0
                 b=1
                 while b<end {let val=get(res,(b*9+k)*14+j); let diff=val-avg; avg=avg+diff/(b as f64); ss=ss+diff*(val-avg); b=b+1}
-                emit(v,k,str_concat(estimator(j),".se"),sqrt(ss/999.0))
+                emit(v,k,str_concat(estimator(j),".se"),sqrt(ss/((reps-1) as f64)))
             }
             j=j+1
         }
         k=k+1
     }
 }
-fn analyze(y:&NumericBuffer,x:&NumericBuffer,nets:&NumericBuffer,v:i64) with Alloc,Mut,Div,Panic,IO {
+fn analyze(y:&NumericBuffer,x:&NumericBuffer,nets:&NumericBuffer,v:i64,reps:i64,workers:i64) with Alloc,Mut,Div,Panic,IO {
     let n=if v==1 {4} else {5}
     var el=buf(n*200*810)
     regressors(y,if v==2 {1} else {0},n,&!el)
     if v==0 {habituation(y,&el)}
     var indices=buf(9*19900); var counts=zeroes(9)
     region_edges(nets,&!indices,&!counts)
-    var res=buf(1001*9*14)
+    var res=buf((reps+1)*9*14)
     var a=buf(n*200*1620); var b=buf(n*200*1620); var fa=buf(n*19900); var fb=buf(n*19900)
     var ma=buf(n*27*20300); var mb=buf(n*27*20300)
     var e:i64=0
@@ -886,12 +886,11 @@ fn analyze(y:&NumericBuffer,x:&NumericBuffer,nets:&NumericBuffer,v:i64) with All
         if v==0 && e==2 {features(y,&a,&b,get(&res,e),others)}
         if v<2 {
             moments(&a,n,&!ma); moments(&b,n,&!mb)
-            let workers=if arg_count()==3 {16} else {1}
-            bootstrap_batch(&ma,&mb,n,v,e,&indices,&counts,&!fa,&!fb,&!res,1000,workers)
+            bootstrap_batch(&ma,&mb,n,v,e,&indices,&counts,&!fa,&!fb,&!res,reps,workers)
         }
         e=e+1
     }
-    contrasts(&!res,v)
+    contrasts(&!res,v,reps)
     numeric_buffer_close(ma); numeric_buffer_close(mb); numeric_buffer_close(a); numeric_buffer_close(b)
     numeric_buffer_close(fa); numeric_buffer_close(fb); numeric_buffer_close(indices); numeric_buffer_close(counts)
     numeric_buffer_close(res); numeric_buffer_close(el)
@@ -986,7 +985,8 @@ fn parallel_check() with Alloc,Mut,Div,Panic,IO {
 }
 fn main()->i32 with Mut,Alloc,Div,IO,Panic {
     if arg_count()==1 && get_arg(0)=="--unit" {unit_checks(); mask_checks(); moment_check(); parallel_check(); return 0}
-    if arg_count()!=2 && !(arg_count()==3 && get_arg(2)=="--workers16") {println("usage: q4 BASE LOG"); return 2}
+    let fixture=arg_count()==3 && get_arg(2)=="--fixture-three-draws"
+    if arg_count()!=2 && !fixture && !(arg_count()==3 && get_arg(2)=="--workers16") {println("usage: q4 BASE LOG"); return 2}
     let root=get_arg(0)
     var labels=zeroes(20484); var nets=zeroes(201)
     var nv:i64=0; var h:i64=0; var ok=true
@@ -1008,7 +1008,7 @@ fn main()->i32 with Mut,Alloc,Div,IO,Panic {
     if ok {
         println("variant\tregion\tquantity\tvalue")
         var v:i64=0
-        while v<3 {analyze(&y,&x,&nets,v); v=v+1}
+        while v<3 {analyze(&y,&x,&nets,v,if fixture {3} else {1000},if fixture {2} else if arg_count()==3 {16} else {1}); v=v+1}
     }
     numeric_buffer_close(y); numeric_buffer_close(x); numeric_buffer_close(vertices)
     numeric_buffer_close(labels); numeric_buffer_close(nets)

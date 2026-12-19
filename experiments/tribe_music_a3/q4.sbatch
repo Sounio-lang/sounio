@@ -55,3 +55,13 @@ if [[ ${2:-unit} == full ]]; then
  mv "$out/results.$SLURM_JOB_ID.tmp" "$out/results.tsv"
  sha256sum "$out/results.tsv"
 fi
+if [[ ${2:-unit} == fixture ]]; then
+ # Prediction: 3-draw, 200-parcel independent fixture under 20 minutes and 8 GiB.
+ perl experiments/tribe_music_a3/q4_refusals.pl "$work/finite" finite
+ touch finite.log
+ ./q4 "$work/finite" "$work/finite.log" --fixture-three-draws > finite.tsv
+ awk -f experiments/tribe_music_a3/q4_schema.awk finite.tsv
+ test "$(wc -l < finite.log)" -eq 60
+ wc -l finite.tsv
+ sha256sum finite.tsv
+fi
