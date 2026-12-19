@@ -1,0 +1,5 @@
+# Predictions committed before measurement
+
+For the GB10 standalone PTX run I predict zero value or NaN-class differences from rule A and x86, and 904 differences from rule B (446 mul, 458 fma). I predict zero differences for add and sub under both rules. On any available L4 or A5000 I predict the same counts and 508 signed zeros on the division separators with FTZ, 508 signed smallest normals without FTZ. The L4 and A5000 are serving and the Quadro is reserved for another lane.
+
+For the Linux rotary run I predict that the two source paths share one table builder, that all 512 initialized rows have 128 words, and that a strict binary64 C++ transcription agrees word for word with a pinned native Linux reference. For Mac comparison my prediction is identical binary32 table bytes on the consumed prefix, despite possible binary64 differences. No Apple execution is part of this run.
