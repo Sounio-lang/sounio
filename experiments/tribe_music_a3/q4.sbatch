@@ -31,6 +31,9 @@ if [[ ${2:-unit} == full ]]; then
  touch counts.log
  ./q4 "$root" "$work/counts.log" > results.tsv
  test "$(head -1 results.tsv)" = $'variant\tregion\tquantity\tvalue'
+ awk -f experiments/tribe_music_a3/q4_schema.awk results.tsv
+ cat counts.log
+ test "$(wc -l < counts.log)" -eq 60
  cp results.tsv "$out/results.$SLURM_JOB_ID.tmp"
  mv "$out/results.$SLURM_JOB_ID.tmp" "$out/results.tsv"
  sha256sum "$out/results.tsv"
