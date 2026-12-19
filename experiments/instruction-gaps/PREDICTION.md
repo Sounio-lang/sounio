@@ -11,3 +11,5 @@ The dedicated native dump job repeats the 262144-byte prediction. The first batc
 Before the native retry (the compiler emitted a file without execute permission) and the portable C++ run, I predict equality across all 65536 words. The consumed prefix ends at position 156 inclusive.
 
 For the direct keyed x86/GB10 comparison I predict zero value mismatches with NaNs compared by class. Both run logs should give 480 prompts, a longest prompt of 30 tokens and a final consumed position of 156.
+
+Final replay with the original Sounio function embedded verbatim in the C++ source for inspection: I predict the source extraction check, both Lean gates and the full binary comparison pass again. Expected full-table SHA-256 from the first run is 6a0046489aa3bc54880f988cb9752a450e729fcd36f6738e26c2c8b305c29a61.
