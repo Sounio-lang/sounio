@@ -27,3 +27,47 @@ the best paired B/D median per batch. Separate the penalty for choosing
 a slower path from the total including controller costs. Reuse the
 held-out fixtures for timing. Full 250-sample checks exercise both
 incoming routes on both cohorts. The scientific population is unchanged.
+
+## Replay
+
+From the [lagged build](../README.md) retain Probe16.ptx, the parent
+cubins, CPU headers, inputs, expected, fresh and policy. Set NVIDIA
+to the directory with bin/ptxas and include/cuda.h and y to the absolute
+directory of this file.
+
+```bash
+set -eo pipefail
+bash "$y/run.sh"
+python3 "$y/report.py"
+python3 "$y/plot.py"
+```
+
+The script derives a variable-width probe from the frozen PTX, preserving
+its per-stratum index calculation. Each width partitions the batch into
+equal strata, with one warp per stratum. The 128-warp reference retains
+its original binary. The lagged and hybrid arms read back eight bytes
+of eligibility counts after each execution. The sentinel adds its own
+synchronous readback of 4 bytes per sampled warp. Selection uses nearest
+Euclidean distance in the two fractions. No policy training occurs here.
+
+A raw batch line contains the gradual flag, dwell, phase, age, four
+times density percent, four times aligned fraction, eligible lanes and
+active warps. Then come nine binary paths in B, D, current, lag,
+S1, S2, S4, S8, S16 order. Each of the five sentinels logs its eligible
+lanes, active warps and escalation bit. The remaining fields are nine
+event times per arm in the same order (microseconds). Negative ages
+are intermediate ramp steps. Verification is separate from timing.
+
+For each cell summary.csv reports the sum of decisions divided by
+summed per-batch median times, mean and median of those batch times,
+and total excess time relative to the sum of the fastest paired fixed
+medians. The selection term uses the median for the chosen fixed arm
+minus the fastest fixed median. Residual overhead includes timing noise.
+Dwell zero pools all lengths, weighting every batch equally. The initial
+batch is included only in full-sequence totals. report.py and plot.py can
+also be run in the receipt directory using its frozen ancestor policy.
+
+conditional.csv groups controller residual times by escalation status.
+These are observed differences against the selected fixed path, including
+timing variation. Escalation is endogenous to the workload, so subtracting
+group averages would not isolate the causal cost of the second probe.
