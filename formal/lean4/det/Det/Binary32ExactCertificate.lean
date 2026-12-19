@@ -66,10 +66,10 @@ theorem history_exact (rest : RefSem) (fs : List Step) (xs : List Bits) :
       have hh := congrArg (List.drop fs.length) eq
       rw [recover, recover] at hh
       have he := (List.cons.inj hh).1
-      refine ⟨by simpa [he, answer] using (show separates c.1 c.2 = false by
-        cases h : separates c.1 c.2 <;> simp_all [answer]), ?_⟩
-      apply (ih _).1
-      rwa [← he] at eq
+      refine ⟨?_, ?_⟩
+      · cases h : separates c.1 c.2 <;> simp_all [answer]
+      · apply (ih _).1
+        rwa [← he] at eq
     · rintro ⟨h, tail⟩
       have he : answer (rules A rest) c = answer (rules B rest) c := by
         apply Classical.byContradiction
@@ -104,6 +104,24 @@ theorem term_exact (rest : RefSem) (vendor : Nat → List Bits → Bits) (env : 
   · intro h
     have agree := fun c hc => (localEq c).2 (h c hc)
     exact ⟨(termTrace _ vendor env e).replay _ agree, agree⟩
+
+/-- Replay the recorded calls and compare the ordered response words. -/
+theorem term_responses_exact (rest : RefSem) (vendor : Nat → List Bits → Bits)
+    (env : Env) (e : Term) :
+    let calls := (termTrace (rules A rest) vendor env e).calls
+    calls.map (answer (rules A rest)) = calls.map (answer (rules B rest)) ↔
+      ∀ c ∈ calls, separates c.1 c.2 = false := by
+  dsimp only
+  rw [List.map_inj_left]
+  constructor
+  · intro h c hc
+    have he := h c hc
+    have hx := separates_iff rest c.1 c.2
+    cases hs : separates c.1 c.2 <;> simp_all [answer]
+  · intro h
+    exact ((term_exact rest vendor env e).2 h).2
+
+#print axioms term_responses_exact
 
 def discarded : Term := .letIn 0 (.prim .mul [.f32Lit 0x00800001,.f32Lit 0x3f7ffffe]) (.f32Lit 0)
 
@@ -155,7 +173,7 @@ private theorem guard_exact (v : V) :
       · rw [if_neg hw] at rules'
         by_cases ht : (Nat.log2 (n+1) : Int) + e < -126
         · let k := min e (-126)
-          have hk : k ≤ e := by dsimp [k]; omega 
+          have hk : k ≤ e := by dsimp [k]; omega
           have hk' : k ≤ -126 := by dsimp [k]; omega
           have hz := roundFin_before_ftz s _ _ k hm hk hk'
             ((exact_tiny_iff _ _ k hm hk hk').2 ht)
@@ -178,7 +196,8 @@ private theorem zero_product_guard (s : Bool) (v : V) :
     minGuard (roundV A (prodV v (.zero s))) = false := by
   cases v with
   | fin q m e => cases m <;> simp [prodV, V.norm, prodV0, roundV, zero_guard]
-  | nan | inf => constructor <;> rfl
+  | nan => cases s <;> decide
+  | inf q => cases s <;> cases q <;> decide
   | zero => simp [prodV, V.norm, prodV0, roundV, zero_guard]
 
 theorem ptxMulHit_exact (a b : UInt32) : ptxMulHit a b = separates .mul [a,b] := by
