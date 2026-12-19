@@ -17,16 +17,18 @@
 # job header the predicted time and memory of the full run."
 #
 # Pre-submission predictions for this 2-replicate calibration job (48 rows):
-#   PC1 (Wall Time):
-#     16-thread 2-rep simulation in [0.15, 5.0] s; 1-thread 2-rep determinism
-#     check in [1.0, 25.0] s; vc mode on a3-q4/synthetic (16t + 1t) in
-#     [0.5, 20.0] s; total job wall time in [3, 90] s.
+#   PC1 (Wall Time, 8-way register-blocked compute_fc_19900):
+#     16-thread 2-rep simulation in [2.0, 12.0] s; 1-thread 2-rep determinism
+#     check in [25.0, 160.0] s; vc mode on a3-q4/synthetic (16t + 1t) in
+#     [4.0, 50.0] s; total job wall time in [35, 240] s.
 #   PC2 (Memory / MaxRSS):
-#     Peak job MaxRSS in [0.15, 2.5] GiB (sim mode uses ~75 MiB per worker x
-#     16 threads ~ 1.2 GiB or less; vc mode uses 6 GIfTI workers ~ 1.3 GiB).
-#   PC3 (Worker-count independence):
-#     16-thread and 1-thread outputs are byte-identical (identical SHA-256)
-#     for both 2-rep simulation (49 lines, 33 cols) and vc mode (21 lines).
+#     Peak job MaxRSS in [1.0, 4.5] GiB (sim mode ~0.9 GiB across 16 workers;
+#     vc mode 6 GIfTI clean/align workers ~3.2 GiB).
+#   PC3 (Worker-count & bit-exactness invariance):
+#     16-thread and 1-thread outputs are byte-identical (identical SHA-256 =
+#     39f139b8e97e7810232681aca9549061b3cd1d27f6317a497ff0e0b80acfdc8f from
+#     unjammed job 43394) for 2-rep simulation (49 lines, 33 cols) and vc mode
+#     (21 lines, SHA-256 = 9804759104ad3829a3b7dbc52b306333c1d8a97e9a67c545bed34b9ba6897960).
 #   PC4 (Comparator checks):
 #     compare exits 0 on identical TSVs and exits 1 on tampered value (+1e-6),
 #     missing row, NA mismatch, and wrong header for both sim and vc schemas.

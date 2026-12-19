@@ -244,7 +244,39 @@ bool compute_fc_19900(const double* series_200_1620, double* fc_out, std::vector
     int64_t e = 0;
     for (int64_t i = 0; i < kNumParcels; ++i) {
         const double* wi = w.data() + i * kHalfSamples;
-        for (int64_t j = i + 1; j < kNumParcels; ++j) {
+        int64_t j = i + 1;
+        for (; j + 7 < kNumParcels; j += 8) {
+            const double* wj0 = w.data() + (j + 0) * kHalfSamples;
+            const double* wj1 = w.data() + (j + 1) * kHalfSamples;
+            const double* wj2 = w.data() + (j + 2) * kHalfSamples;
+            const double* wj3 = w.data() + (j + 3) * kHalfSamples;
+            const double* wj4 = w.data() + (j + 4) * kHalfSamples;
+            const double* wj5 = w.data() + (j + 5) * kHalfSamples;
+            const double* wj6 = w.data() + (j + 6) * kHalfSamples;
+            const double* wj7 = w.data() + (j + 7) * kHalfSamples;
+            double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            double d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
+            for (int64_t t = 0; t < kHalfSamples; ++t) {
+                const double x = wi[t];
+                d0 += x * wj0[t];
+                d1 += x * wj1[t];
+                d2 += x * wj2[t];
+                d3 += x * wj3[t];
+                d4 += x * wj4[t];
+                d5 += x * wj5[t];
+                d6 += x * wj6[t];
+                d7 += x * wj7[t];
+            }
+            fc_out[e++] = fisher_z(d0);
+            fc_out[e++] = fisher_z(d1);
+            fc_out[e++] = fisher_z(d2);
+            fc_out[e++] = fisher_z(d3);
+            fc_out[e++] = fisher_z(d4);
+            fc_out[e++] = fisher_z(d5);
+            fc_out[e++] = fisher_z(d6);
+            fc_out[e++] = fisher_z(d7);
+        }
+        for (; j < kNumParcels; ++j) {
             const double* wj = w.data() + j * kHalfSamples;
             double dot = 0.0;
             for (int64_t t = 0; t < kHalfSamples; ++t) {
