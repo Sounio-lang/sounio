@@ -28,8 +28,9 @@ src=experiments/tribe_music_a3/g0low.sio
 ./g0low --unit
 [[ ${2:-unit} == unit ]] && exit 0
 if [[ $2 == pilot ]]; then
-    sed -n "/^src=/,/^done$/p" experiments/tribe_music_a3/q4.sbatch > q4-refusal-check.sh
-    bash -eu q4-refusal-check.sh
+    ./bin/souc check experiments/tribe_music_a3/q4.sio
+    ./bin/souc build experiments/tribe_music_a3/q4.sio -o "$work/q4"
+    bash experiments/tribe_music_a3/q4_refusals.sh
     ./g0low vc /orangefs/training/claude/tribe-music/a3-q4/synthetic "$work/vc.tsv"
     test "$(wc -l < vc.tsv)" -eq 21
     cp vc.tsv "$out/vc-synthetic.tmp"
@@ -50,6 +51,10 @@ for ((c=0;c<24;++c)); do for ((r=0;r<reps;++r)); do echo "$c $r"; done; done |
  cat rows/*
 } > merged
 awk -F '\t' -v n="$reps" 'NF!=33 {exit 1} NR>1 && ($1!=int((NR-2)/n) || $2!=(NR-2)%n) {exit 1} NR>1 {for(i=3;i<=NF;i++) if($i!~/^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && !(i>=29 && $i=="NA")) exit 1} END {if(NR!=24*n+1)exit 1}' merged
+if [[ $2 == full ]]; then
+    awk -F "\t" 'NR==1 || $2<2' merged > repeated.tsv
+    cmp "$out/pilot.tsv" repeated.tsv
+fi
 name=results
 [[ $2 == pilot ]] && name=pilot
 cp merged "$out/$name.tmp"
