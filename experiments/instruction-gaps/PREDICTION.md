@@ -5,3 +5,5 @@ For the GB10 standalone PTX run I predict zero value or NaN-class differences fr
 For the Linux rotary run I predict that the two source paths share one table builder, that all 512 initialized rows have 128 words, and that a strict binary64 C++ transcription agrees word for word with a pinned native Linux reference. For Mac comparison my prediction is identical binary32 table bytes on the consumed prefix, despite possible binary64 differences. No Apple execution is part of this run.
 
 Before the CPU checker and pinned rotary-reference job I predict that the Lean checker accepts the GB10 column under A and counts only the 904 boundary differences under B. I predict the unmodified table builder emits 262144 bytes for the configured capacity.
+
+The dedicated native dump job repeats the 262144-byte prediction. The first batch script contained a shell quoting error after its independent Lean comparison.
