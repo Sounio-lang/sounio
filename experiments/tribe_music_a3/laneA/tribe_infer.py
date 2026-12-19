@@ -52,6 +52,7 @@ def read_cpu_model_name() -> str:
             if line.lower().startswith("model name"):
                 return line.split(":", 1)[1].strip()
     except OSError:
+        # /proc/cpuinfo may be missing; the platform fallback below is used.
         pass
     return platform.processor() or "unknown"
 
@@ -69,6 +70,7 @@ def read_peak_rss_kib() -> dict[str, int]:
                     vm_hwm_kib = int(parts[1])
                 break
     except OSError:
+        # /proc/self/status may be missing; the getrusage value is used.
         pass
     return {
         "ru_maxrss_self_kib": ru_self,
@@ -98,6 +100,7 @@ def read_wheel_record(dist_name: str) -> dict[str, Any]:
         try:
             info["direct_url"] = json.loads(direct_txt)
         except json.JSONDecodeError:
+            # A malformed direct_url.json only leaves this provenance field out.
             pass
     return info
 
