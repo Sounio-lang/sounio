@@ -24,7 +24,16 @@ theorem separates_iff (rest : RefSem) (p : Prim) (xs : List Bits) :
   · exact inWindow_iff _
   · rename_i h₁ h₂
     by_cases hp : p = .mul ∨ p = .fma
-    · rcases hp with rfl | rfl <;> unfold rules method <;> split <;> simp_all
+    · rcases hp with rfl | rfl <;>
+        cases xs with
+        | nil => simp [rules, method]
+        | cons a xs =>
+          cases xs with
+          | nil => simp [rules, method]
+          | cons b xs =>
+            cases xs with
+            | nil => simp_all [rules, method]
+            | cons c xs => cases xs <;> simp_all [rules, method]
     · have h := clear_call rest (p,xs) (fun hh => (hp hh).elim)
       simp_all
 
@@ -40,7 +49,7 @@ private theorem recover (r : RefSem) (fs : List Step) (xs : List Bits) :
   induction fs generalizing xs with
   | nil => rfl
   | cons f fs ih =>
-    simp only [history, List.length_cons, List.drop_succ, ih, List.tail_cons]
+    simp only [history, List.length_cons, List.drop_add_one_eq_tail_drop, ih, List.tail_cons]
 
 theorem history_exact (rest : RefSem) (fs : List Step) (xs : List Bits) :
     history (rules A rest) fs xs = history (rules B rest) fs xs ↔
@@ -63,7 +72,9 @@ theorem history_exact (rest : RefSem) (fs : List Step) (xs : List Bits) :
       rwa [← he] at eq
     · rintro ⟨h, tail⟩
       have he : answer (rules A rest) c = answer (rules B rest) c := by
-        simpa [h, answer] using hx.symm.not
+        by_contra ne
+        have := hx.mpr ne
+        simp_all
       rw [← he]
       exact (ih _).2 tail
 
@@ -177,4 +188,43 @@ theorem ptxMulHit_exact (a b : UInt32) : ptxMulHit a b = separates .mul [a,b] :=
     first | rfl | rw [(zero_product_guard _ _).1]; rfl | rw [(zero_product_guard _ _).2]; rfl
 
 #print axioms ptxMulHit_exact
+
+/-- Finite widened operands have at most 24 significant bits. Even the raw
+    subnormal fraction is measured in units of 2^-149. -/
+private theorem widened_bounds (x : UInt32) (s : Bool) (m : Nat) (e : Int)
+    (h : widen x = .fin s m e) : m < 16777216 ∧ -149 ≤ e ∧ e ≤ 104 := by
+  have he : (unpack x).e < 256 := Nat.mod_lt _ (by decide)
+  have hm : (unpack x).m < 8388608 := Nat.mod_lt _ (by decide)
+  unfold widen decode at h
+  by_cases top : (unpack x).e = 255
+  · by_cases z : (unpack x).m = 0 <;> simp [top,z] at h
+  · by_cases z : (unpack x).e = 0 <;> simp [top,z] at h <;> omega
+
+/-- For nonzero finite factors these bounds put the leading bit between
+    -298 and 255. Binary64 admits -1022 through 1023 and 53 significant bits. -/
+theorem wide_product_fits (a b : UInt32) (sa sb : Bool) (ma mb : Nat) (ea eb : Int)
+    (ha : widen a = .fin sa ma ea) (hb : widen b = .fin sb mb eb) :
+    ma * mb < 2^48 ∧ -298 ≤ ea + eb ∧ ea + eb ≤ 208 := by
+  obtain ⟨la, ea₁, ea₂⟩ := widened_bounds _ _ _ _ ha
+  obtain ⟨lb, eb₁, eb₂⟩ := widened_bounds _ _ _ _ hb
+  exact ⟨Nat.mul_lt_mul_of_lt_of_lt la lb, by omega, by omega⟩
+
+theorem first_hit_exists (rest : RefSem) (fs : List Step) (xs : List Bits)
+    (hit : ¬ noHits (rules A rest) fs xs) :
+    ∃ pre f post, fs = pre ++ f :: post ∧ noHits (rules A rest) pre xs ∧
+      let c := f (history (rules A rest) pre xs); separates c.1 c.2 = true := by
+  induction fs generalizing xs with
+  | nil => exact (hit trivial).elim
+  | cons g gs ih =>
+    cases h : separates (g xs).1 (g xs).2 with
+    | true => exact ⟨[],g,gs,rfl,trivial,h⟩
+    | false =>
+      obtain ⟨pre,f,post,eq,clean,sep⟩ := ih _ (fun tail => hit ⟨h,tail⟩)
+      exact ⟨g::pre,f,post,congrArg (g :: ·) eq,⟨h,clean⟩,sep⟩
+
+#print axioms wide_product_fits
+#print axioms first_hit_exists
+theorem minimum_times_one : separates .mul [0x00800000,0x3f800000] = false := by decide
+
+#print axioms minimum_times_one
 end Det.Binary32
