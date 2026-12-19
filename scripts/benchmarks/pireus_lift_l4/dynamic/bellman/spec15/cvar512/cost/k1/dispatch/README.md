@@ -27,3 +27,26 @@ The parent PTX is unchanged for 250 steps. For 16 steps reduce trace
 stride to 48 words, retaining the 16 forecasts and both diagnostic
 words. Host feature preparation and device snapshot restore are outside
 timing for all arms. State and samples remain resident during repeats.
+
+## Replay
+
+Start in the [parent build](../README.md) after its build.sh step with
+NVIDIA set as there. Set z to the absolute directory of this file.
+
+```bash
+set -eo pipefail
+bash "$z/build.sh"
+bash "$z/run.sh" dev
+python3 "$z/fit.py"
+bash "$z/fresh.sh"
+bash "$z/run.sh" test
+python3 "$z/report.py"
+```
+
+To replay the archived policy instead, use the published policy file
+instead of fitting from a new development run. The analysis also runs
+in a copy of the receipt with both logs and manifests. The synthetic
+inputs are regenerated from panel numbers. The 16-step signature from
+the parent is preserved, with diagnostic words 274 and 275 stored in
+positions 40 and 41. The probe reads full warps and exits by sample 16,
+before state commit. Its trace is overwritten by the selected arm.

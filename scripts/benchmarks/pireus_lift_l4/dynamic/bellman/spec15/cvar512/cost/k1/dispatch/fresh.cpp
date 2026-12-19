@@ -19,11 +19,11 @@ int main(int argc,char**argv){
         assert(s[15]==288);
         S copy=s;
         Audit audit;
-        if(run(copy,buf.data(),n,4292,nullptr,audit)[25]!=3)continue;
+        if(run(copy,buf.data()+i,n,4292,nullptr,audit)[25]!=3)continue;
         auto &event=events[r];
         event.seed=p.seed(i);
         event.state=s;
-        for(int j=0;j<252;j++)event.samples[j]=buf[j*256];
+        for(int j=0;j<252;j++)event.samples[j]=buf[j*256+i];
     }
     for(auto &e:events)if(e.seed)send(&e,sizeof e);
 }
