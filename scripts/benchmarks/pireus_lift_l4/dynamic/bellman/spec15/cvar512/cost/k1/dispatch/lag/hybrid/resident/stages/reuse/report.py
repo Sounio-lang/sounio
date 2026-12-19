@@ -36,7 +36,7 @@ def save(name, rows):
         out = csv.DictWriter(f, fieldnames=rows[0], lineterminator='\n')
         out.writeheader()
         for row in rows:
-            out.writerow({k: round(v, 6) for k, v in row.items()})
+            out.writerow({k: round(v, 6) if isinstance(v, float) else v for k, v in row.items()})
 
 
 def read_batches():
