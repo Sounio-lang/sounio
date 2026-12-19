@@ -782,6 +782,57 @@ fn bootstrap_fc(m:&NumericBuffer,n:i64,b:i64,h:i64,fc:&!NumericBuffer) with Mut,
         s=s+1
     }
 }
+// Fork only after residuals and both moment tables are complete. Linux
+// copy-on-write shares the inputs. Each child owns distinct replicate rows.
+fn bootstrap_batch(ma:&NumericBuffer,mb:&NumericBuffer,n:i64,v:i64,e:i64,indices:&NumericBuffer,counts:&NumericBuffer,
+    fa:&!NumericBuffer,fb:&!NumericBuffer,res:&!NumericBuffer,reps:i64,workers:i64) with Alloc,Mut,Div,Panic,IO {
+    let bytes=reps*9*8
+    let addr=syscall6(9,0,bytes,3,33,-1,0)
+    assert(addr>0)
+    var ids:[i64;16]=[0;16]
+    var lane:i64=0
+    while lane<workers {
+        let pid=if workers>1 {syscall6(57,0,0,0,0,0,0)} else {0}
+        assert(pid>=0)
+        if pid==0 {
+            var j=lane
+            while j<reps {
+                bootstrap_fc(ma,n,j,0,fa); bootstrap_fc(mb,n,j,1,fb)
+                let ignored=evaluate(fa,fb,indices,counts,v,e,n,j+1,res)
+                var k:i64=0
+                while k<9 {
+                    if k==0 || k==1 || k==3 || k==7 || k==8 {
+                        write_f64(addr as *mut f64,j*9+k,get(res,((j+1)*9+k)*14+e))
+                    }
+                    k=k+1
+                }
+                j=j+workers
+            }
+            if workers>1 {syscall6(60,0,0,0,0,0,0)}
+        }
+        ids[lane as usize]=pid; lane=lane+1
+    }
+    if workers>1 {
+        lane=0
+        while lane<workers {
+            var status:[i64;1]=[0;1]
+            let pid=ids[lane as usize]
+            assert(syscall6(61,pid,&!status,0,0,0,0)==pid)
+            assert(status[0]==0)
+            lane=lane+1
+        }
+    }
+    var j:i64=0
+    while j<reps {
+        var k:i64=0
+        while k<9 {
+            if k==0 || k==1 || k==3 || k==7 || k==8 {put(res,((j+1)*9+k)*14+e,read_f64(addr as *mut f64,j*9+k))}
+            k=k+1
+        }
+        j=j+1
+    }
+    assert(syscall6(11,addr,bytes,0,0,0,0)==0)
+}
 fn contrasts(res:&!NumericBuffer,v:i64) with Mut,Alloc,IO,Panic,Div {
     let end=if v==2 {1} else {1001}
     var k:i64=0
@@ -830,12 +881,8 @@ fn analyze(y:&NumericBuffer,x:&NumericBuffer,nets:&NumericBuffer,v:i64) with All
         if v==0 && e==2 {features(y,&a,&b,get(&res,e),others)}
         if v<2 {
             moments(&a,n,&!ma); moments(&b,n,&!mb)
-            var j:i64=0
-            while j<1000 {
-                bootstrap_fc(&ma,n,j,0,&!fa); bootstrap_fc(&mb,n,j,1,&!fb)
-                let ignored=evaluate(&fa,&fb,&indices,&counts,v,e,n,j+1,&!res)
-                j=j+1
-            }
+            let workers=if arg_count()==3 {16} else {1}
+            bootstrap_batch(&ma,&mb,n,v,e,&indices,&counts,&!fa,&!fb,&!res,1000,workers)
         }
         e=e+1
     }
@@ -908,7 +955,7 @@ fn moment_check() with Alloc,Mut,IO,Panic,Div {
 }
 fn main()->i32 with Mut,Alloc,Div,IO,Panic {
     if arg_count()==1 && get_arg(0)=="--unit" {unit_checks(); mask_checks(); moment_check(); return 0}
-    if arg_count()!=2 {println("usage: q4 BASE LOG"); return 2}
+    if arg_count()!=2 && !(arg_count()==3 && get_arg(2)=="--workers16") {println("usage: q4 BASE LOG"); return 2}
     let root=get_arg(0)
     var labels=zeroes(20484); var nets=zeroes(201)
     var nv:i64=0; var h:i64=0; var ok=true

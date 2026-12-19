@@ -28,8 +28,9 @@ src=experiments/tribe_music_a3/q4.sio
 if [[ ${2:-unit} == full ]]; then
  root=/orangefs/training/claude/tribe-music/a3-q4/synthetic
  test -f "$root/READY"
+ test "${SLURM_CPUS_PER_TASK:-1}" -ge 16
  touch counts.log
- ./q4 "$root" "$work/counts.log" > results.tsv
+ ./q4 "$root" "$work/counts.log" --workers16 > results.tsv
  test "$(head -1 results.tsv)" = $'variant\tregion\tquantity\tvalue'
  awk -f experiments/tribe_music_a3/q4_schema.awk results.tsv
  cat counts.log
