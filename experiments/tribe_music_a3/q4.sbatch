@@ -26,8 +26,9 @@ src=experiments/tribe_music_a3/q4.sio
 ./bin/souc check "$src"
 ./bin/souc build "$src" -o "$work/q4"
 ./q4 --unit
+g++ -std=c++23 -O2 experiments/tribe_music_a3/q4_refusals.cpp -o q4_refusals
 for mode in empty nr nonfinite; do
-    perl experiments/tribe_music_a3/q4_refusals.pl "$work/refusal" "$mode"
+    ./q4_refusals "$work/refusal" "$mode"
     touch refusal-counts.log
     if ./q4 "$work/refusal" "$work/refusal-counts.log" > refusal.tsv 2> refusal.err; then
         echo "expected refusal for $mode"
@@ -57,7 +58,7 @@ if [[ ${2:-unit} == full ]]; then
 fi
 if [[ ${2:-unit} == fixture ]]; then
  # Prediction: 3-draw, 200-parcel independent fixture under 20 minutes and 8 GiB.
- perl experiments/tribe_music_a3/q4_refusals.pl "$work/finite" finite
+ ./q4_refusals "$work/finite" finite
  touch finite.log
  ./q4 "$work/finite" "$work/finite.log" --fixture-three-draws > finite.tsv
  awk -f experiments/tribe_music_a3/q4_schema.awk finite.tsv

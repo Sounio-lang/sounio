@@ -13,6 +13,7 @@ set -euo pipefail
 work=/tmp/g0low-sio-$SLURM_JOB_ID
 out=/orangefs/training/claude/tribe-music/a3-g0low/sio
 mkdir "$work"
+export work
 cd "$work"
 git init -q
 git fetch -q --depth=1 https://github.com/Sounio-lang/sounio.git "$1"
@@ -27,6 +28,8 @@ src=experiments/tribe_music_a3/g0low.sio
 ./g0low --unit
 [[ ${2:-unit} == unit ]] && exit 0
 if [[ $2 == pilot ]]; then
+    sed -n "/^src=/,/^done$/p" experiments/tribe_music_a3/q4.sbatch > q4-refusal-check.sh
+    bash -eu q4-refusal-check.sh
     ./g0low vc /orangefs/training/claude/tribe-music/a3-q4/synthetic "$work/vc.tsv"
     test "$(wc -l < vc.tsv)" -eq 21
     cp vc.tsv "$out/vc-synthetic.tmp"
