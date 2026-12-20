@@ -4,13 +4,17 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export SOUC_BIN="${SOUC_BIN:-$PWD/bin/souc-lean-single-x86_64}"
 source scripts/lib/resolve_souc.sh
+ulimit -s 524288
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 fixture=tests/run-pass/struct_receiver_mutation.sio
 for n in 1023 1024; do
     awk -v n="$n" '/var counter =/ {
+        matches++
         for (i=0; i<n; i++) print "    let padding" i " = " i
-    } 1' "$fixture" > "$tmp/local$n.sio"
+    }
+    { print }
+    END { if (matches != 1) exit 1 }' "$fixture" > "$tmp/local$n.sio"
     "$SOUC_BIN" "$tmp/local$n.sio" "$tmp/local$n.elf" --target aarch64-linux
     test -s "$tmp/local$n.elf"
 done
