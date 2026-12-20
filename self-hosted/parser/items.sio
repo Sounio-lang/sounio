@@ -1630,7 +1630,7 @@ fn extern_name_has_ffi_intrinsic(n: Name) -> bool with Mut, Panic, Div {
 // The bodyless FnDef an `extern "C"` declaration has always produced on main.
 // Kept for every name the forwarding rewrite cannot serve.
 fn extern_decl_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
-    FnDef { persistent_mhz: 0, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+    FnDef { record_storage: None, persistent_mhz: 0, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
 }
 
 fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty: Option<Box<TypeExpr>>, span: Span) -> FnDef with Mut, Panic, Alloc {
@@ -1648,7 +1648,7 @@ fn extern_wrapper_fn_def(name: Name, params_opt: Option<Box<ParamList>>, ret_ty:
         }
     }
     let stmt = Stmt { kind: StmtKind::StmtExpr, span: span, name: empty_name(), ty: None, expr: Some(Box::new(call)), target: None, assign_op: AssignOp::AssignEq }
-    FnDef { persistent_mhz: 0, name: name, params: params_kept, return_type: ret_ty, effects: None, body: Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: span }, span: span, is_kernel: false,
+    FnDef { record_storage: None, persistent_mhz: 0, name: name, params: params_kept, return_type: ret_ty, effects: None, body: Block { stmts: Some(Box::new(StmtList { head: stmt, tail: None })), span: span }, span: span, is_kernel: false,
         // is_extern is FALSE deliberately: main added this field via #1547 after
         // the branch forked, and the wrapper is an ordinary Sounio fn forwarding
         // to ffi_<name>, not a bodyless extern declaration. Marking it true would
@@ -2034,6 +2034,8 @@ fn info_recovery_params(ps: &ParamList, mode: i64) -> Box<ParamList> with Mut, A
 // HR11.7. A field of at most 64 bits touches at most two adjacent words.
 // Keep addresses and memory effects outside the pure generated functions.
 struct InfoPack {
+    count: i64,
+    family: i64,
     writer: Name,
     reader: Name,
 }
@@ -2140,7 +2142,12 @@ fn info_pack_derive(decl: Item, original: &FnDef, names: InfoPack, loss: i64) ->
     let last = ExprList { label: empty_name(), head: *hi, tail: None }
     var pair = mk_expr(ExprKind::ExprTupleLit, sp)
     pair.args = Some(Box::new(ExprList { label: empty_name(), head: *lo, tail: Some(Box::new(last)) }))
-    if !info_pack_queue(decl, original, names.writer, true, Box::new(pair)) { return false }
+    var writer_decl = *original
+    if names.count > 0 {
+        writer_decl.record_storage = Some(Box::new(RecordStorage {
+            width: loss, count: names.count, family: names.family }))
+    }
+    if !info_pack_queue(decl, &writer_decl, names.writer, true, Box::new(pair)) { return false }
     info_pack_queue(decl, original, names.reader, false, decoded)
 }
 
@@ -2490,6 +2497,10 @@ impl Parser {
                 break
             }
             let attr_name = parser_name_at(p, p.pos + 1)
+            if name_eq_lit(attr_name, "storage") {
+                p = p.storage_error("error[E439]: @storage follows @information_recoverable with pack/unpack")
+                break
+            }
             if name_eq_lit(attr_name, "persistent") {
                 if PARSER_NEXT_PERSISTENT {
                     p = p.storage_error("error[E421]: duplicate @persistent")
@@ -2629,7 +2640,7 @@ impl Parser {
                 var given_name = empty_name()
                 var target_name = empty_name()
                 var record_name = empty_name()
-                var packing = InfoPack { writer: empty_name(), reader: empty_name() }
+                var packing = InfoPack { count: 0, family: 0, writer: empty_name(), reader: empty_name() }
                 if (mode == 1 || mode == 4) && parser_peek(p) == TokenKind::LParen {
                     if parser_peek_ahead(p, 1) == TokenKind::Ident &&
                        name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
@@ -2688,6 +2699,61 @@ impl Parser {
                 }
                 if mode >= 4 && (record_name.len == 0 || target_name.len == 0 || items_type_name_is_reserved(record_name)) {
                     p = p.storage_error("error[E436]: recovery requires record and inverse names")
+                }
+                // HR11.9 attaches only to a generated writer, never to a
+                // source name discovered by the text-based HLS fallback.
+                if parser_peek(p) == TokenKind::At && parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                    name_eq_lit(parser_name_at(p, p.pos + 1), "storage") {
+                    if packing.writer.len == 0 || PARSER_NEXT_SCHEDULE ||
+                        parser_peek_ahead(p, 2) != TokenKind::LParen ||
+                        parser_peek_ahead(p, 3) != TokenKind::Ident ||
+                        !name_eq_lit(parser_name_at(p, p.pos + 3), "auto") {
+                        p = p.storage_error("error[E439]: expected @storage(auto) on a recovery pack/unpack pair")
+                    }
+                    var consumed_storage: i64 = 0
+                    while consumed_storage < 4 && parser_peek(p) != TokenKind::Eof {
+                        p = p.advance()
+                        consumed_storage = consumed_storage + 1
+                    }
+                    packing.count = 16387
+                    if parser_peek(p) == TokenKind::Comma &&
+                        parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 1), "records") &&
+                        parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                        parser_peek_ahead(p, 3) == TokenKind::IntLit {
+                        packing.count = pt_read_int_value(p.pos + 3)
+                        if packing.count < 1 || packing.count > 16777216 {
+                            p = p.storage_error("error[E439]: storage records must be in 1..16777216")
+                        }
+                        p = p.advance().advance().advance().advance()
+                    }
+                    if parser_peek(p) == TokenKind::Comma &&
+                        parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 1), "memory") &&
+                        parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                        parser_peek_ahead(p, 3) == TokenKind::Ident {
+                        let mem = parser_name_at(p, p.pos + 3)
+                        if name_eq_lit(mem, "bram") { packing.family = 1 }
+                        else if name_eq_lit(mem, "uram") { packing.family = 2 }
+                        else { p = p.storage_error("error[E439]: expected bram or uram") }
+                        p = p.advance().advance().advance().advance()
+                    }
+                    if parser_peek(p) == TokenKind::RParen &&
+                        parser_peek_ahead(p, 1) == TokenKind::At &&
+                        parser_peek_ahead(p, 2) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 2), "pipeline") &&
+                        parser_peek_ahead(p, 3) == TokenKind::LParen &&
+                        parser_peek_ahead(p, 4) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 4), "ii") &&
+                        parser_peek_ahead(p, 5) == TokenKind::Eq &&
+                        parser_peek_ahead(p, 6) == TokenKind::IntLit &&
+                        pt_read_int_value(p.pos + 6) == 1 &&
+                        parser_peek_ahead(p, 7) == TokenKind::RParen {
+                        var skip_storage: i64 = 0
+                        while skip_storage < 8 { p = p.advance()  skip_storage = skip_storage + 1 }
+                    } else {
+                        p = p.storage_error("error[E439]: storage requires @pipeline(ii = 1)")
+                    }
                 }
                 if parser_peek(p) == TokenKind::Pub && !visibility_to_bool(visibility) {
                     let vis = p.parse_pub_visibility()
@@ -3404,7 +3470,7 @@ impl Parser {
         items_maybe_record_pure_fn_const(name, &params_opt, &effects_opt, &body)
         GLOBAL_VAR_INIT_CUR_PUB = 1
         let fn_def = FnDef {
-            persistent_mhz: if persistent { sp_mhz } else { 0 },
+            record_storage: None, persistent_mhz: if persistent { sp_mhz } else { 0 },
             name: name,
             params: params_opt,
             return_type: ret_ty,
@@ -4052,7 +4118,7 @@ impl Parser {
         }
         let span = p.span_from(start)
         let fn_def = FnDef {
-            persistent_mhz: 0,
+            record_storage: None, persistent_mhz: 0,
             name: name,
             params: params_opt,
             return_type: ret_ty,
@@ -6347,7 +6413,7 @@ impl Parser {
             p = p.advance()
         }
         let span = p.span_from(start)
-        let fn_def = FnDef { persistent_mhz: 0, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
+        let fn_def = FnDef { record_storage: None, persistent_mhz: 0, name: name, params: params_opt, return_type: ret_ty, effects: None, body: Block { stmts: None, span: span }, span: span, is_kernel: false, is_extern: true, type_params: None }
         (p, Item { kind: ItemKind::ItemFn, span: span, visibility: visibility, name: name, fn_def: Some(Box::new(fn_def)), struct_def: None, enum_def: None, impl_def: None, type_alias_ty: None, policy_def: None, acquisition_policy_def: None, recourse_policy_def: None, decision_policy_def: None, deferral_policy_def: None, transition_policy_def: None, transition_protocol_def: None, monitoring_policy_def: None, alternative_policy_def: None, alternative_frontier_def: None, models_def: None, validation_def: None, audit_def: None, use_path: empty_path(), use_glob: false, use_items: None, effect_def: None, session_decl: None, trait_def: None, algebra_def: None, study_def: None, ontology_def: None })
     }
 

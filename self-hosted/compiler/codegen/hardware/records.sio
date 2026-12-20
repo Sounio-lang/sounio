@@ -1,0 +1,211 @@
+// HR11.9. Sequential record store, specialized from the checked writer.
+// Resource counts exclude the common AXI block. U250 synthesis calibration
+// is restricted to the exact dimensions in docs/evidence/hr118.json.
+use parser::ast::RecordStorage
+use compiler::codegen::hardware::fpga_emit::{FpgaBuf, fpga_buf_new, fpga_buf_push_str, fpga_buf_push_line, fpga_int_to_str}
+
+fn rec_tiles(n: i64, d: i64, uram: bool) -> i64 with Div, Mut {
+    if n == 0 || d == 0 { return 0 }
+    if uram { return (n + 4095) / 4096 }
+    // Minimum over uniform RAMB36 modes. Each bank has one access
+    // per cycle. The 72-bit mode uses the simple dual-port geometry.
+    var width: i64 = 72
+    var depth: i64 = 512
+    var best: i64 = 100000000
+    while width > 0 {
+        let blocks = ((n + depth - 1) / depth) * ((d + width - 1) / width)
+        if blocks < best { best = blocks }
+        depth = depth * 2
+        width = width / 2
+    }
+    best
+}
+
+struct RecChoice {
+    packed: bool,
+    uram: bool,
+    blocks: i64,
+    pressure: i64,
+    logic: i64,
+}
+
+fn rec_choice(n: i64, d: i64, packed: bool, uram: bool) -> RecChoice with Div, Mut {
+    let words = (n * d + 63) / 64
+    var blocks = rec_tiles(n, d, uram)
+    var logic: i64 = 0
+    if packed {
+        blocks = rec_tiles((words + 1) / 2, 64, uram) + rec_tiles(words / 2, 64, uram)
+        logic = 1
+    }
+    // Measured OOC counts. Vivado can mix modes unlike the estimate.
+    if d == 5 && n == 16387 {
+        if uram {
+            blocks = if packed { 2 } else { 5 }
+            logic = if packed { 2303 } else { 2047 }
+        } else {
+            blocks = 4
+            logic = if packed { 2305 } else { 2036 }
+        }
+    }
+    // Compare fractions of available blocks without floating point.
+    var pressure = blocks * 1280
+    if uram { pressure = blocks * 2687 }
+    RecChoice { packed: packed, uram: uram, blocks: blocks, pressure: pressure, logic: logic }
+}
+
+fn rec_select(n: i64, d: i64, family: i64) -> RecChoice with Mut, Div {
+    var best = RecChoice { packed: false, uram: false, blocks: 0, pressure: 0, logic: 0 }
+    var i: i64 = 0
+    while i < 4 {
+        let u = i >= 2
+        let candidate = rec_choice(n, d, i % 2 == 1, u)
+        if d > 0 && (family == 0 || (family == 1 && !u) || (family == 2 && u)) {
+            if candidate.blocks <= (if u { 1280 } else { 2687 }) &&
+                (best.pressure == 0 || candidate.pressure < best.pressure ||
+                 (candidate.pressure == best.pressure && candidate.logic < best.logic)) {
+                best = candidate
+            }
+        }
+        i = i + 1
+    }
+    best
+}
+
+fn rec_mask(d: i64) -> string with Mut, Panic, Div, Alloc {
+    var s = "0x"
+    if d == 0 { return "0x0" }
+    let rem = d % 4
+    if rem > 0 { s = str_concat(s, fpga_int_to_str((1 << rem) - 1)) }
+    var digits = d / 4
+    while digits > 0 {
+        s = str_concat(s, "f")
+        digits = digits - 1
+    }
+    s
+}
+
+fn rec_bank(b: &!FpgaBuf, name: string, depth: i64, ram: string) with Mut, Panic, Div, Alloc {
+    fpga_buf_push_str(b, "    unsigned long long ")
+    fpga_buf_push_str(b, name)
+    fpga_buf_push_str(b, "[")
+    fpga_buf_push_str(b, fpga_int_to_str(depth))
+    fpga_buf_push_line(b, "];")
+    fpga_buf_push_str(b, "#pragma HLS bind_storage variable=")
+    fpga_buf_push_str(b, name)
+    fpga_buf_push_str(b, " type=ram_1p impl=")
+    fpga_buf_push_str(b, ram)
+    fpga_buf_push_line(b, " latency=2")
+}
+
+fn rec_loop(b: &!FpgaBuf, n: string, d: string, packed: bool, writing: bool) with Mut, Panic, Div, Alloc {
+    if writing { fpga_buf_push_line(b, "WRITE_RECORDS:") }
+    else { fpga_buf_push_line(b, "READ_RECORDS:") }
+    fpga_buf_push_str(b, "    for (unsigned i = 0; i < ")
+    fpga_buf_push_str(b, n)
+    fpga_buf_push_line(b, "; ++i) {")
+    fpga_buf_push_line(b, "#pragma HLS pipeline II=1")
+    if writing { fpga_buf_push_line(b, "        const unsigned long long tag = in[i] & mask;") }
+    if packed {
+        fpga_buf_push_str(b, "        unsigned bit = i * ")
+        fpga_buf_push_str(b, d)
+        fpga_buf_push_line(b, "u;")
+        fpga_buf_push_line(b, "        unsigned j = bit >> 6;")
+        fpga_buf_push_line(b, "        unsigned row = j >> 1;")
+        fpga_buf_push_line(b, "        unsigned off = bit & 63;")
+    }
+}
+
+pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, Panic, Div, Alloc {
+    let count = (*storage).count
+    let width = (*storage).width
+    let choice = rec_select(count, width, (*storage).family)
+    if width > 0 && choice.blocks == 0 { panic("error[E440]: recovery frame exceeds U250 memory budget") }
+    let ram = if choice.uram { "uram" } else { "bram" }
+    let packed = choice.packed
+    let words = (count * width + 63) / 64
+    let n = fpga_int_to_str(count)
+    let d = fpga_int_to_str(width)
+    var b = fpga_buf_new()
+    fpga_buf_push_str(&!b, "// Generated from a certified ")
+    fpga_buf_push_str(&!b, d)
+    fpga_buf_push_line(&!b, "-bit record. One complete frame per call.")
+    fpga_buf_push_line(&!b, "extern \"C\" void records(const unsigned long long *in, unsigned long long *out) {")
+    fpga_buf_push_str(&!b, "#pragma HLS interface m_axi port=in bundle=gmem0 depth=")
+    fpga_buf_push_str(&!b, n)
+    fpga_buf_push_line(&!b, " offset=slave")
+    fpga_buf_push_str(&!b, "#pragma HLS interface m_axi port=out bundle=gmem1 depth=")
+    fpga_buf_push_str(&!b, n)
+    fpga_buf_push_line(&!b, " offset=slave")
+    fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=in bundle=control")
+    fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=out bundle=control")
+    fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=return bundle=control")
+    fpga_buf_push_str(&!b, "    const unsigned long long mask = ")
+    fpga_buf_push_str(&!b, rec_mask(width))
+    fpga_buf_push_line(&!b, "ULL;")
+    if width == 0 {
+        fpga_buf_push_line(&!b, "")
+    } else if packed {
+        rec_bank(&!b, "even", (words + 1) / 2, ram)
+        if words > 1 { rec_bank(&!b, "odd", words / 2, ram) }
+    } else {
+        rec_bank(&!b, "words", count, ram)
+    }
+    if packed { fpga_buf_push_line(&!b, "    unsigned long long pending = 0;") }
+    else { fpga_buf_push_line(&!b, "    ") }
+    rec_loop(&!b, n, d, packed, true)
+    if packed {
+        fpga_buf_push_line(&!b, "        unsigned long long low = pending | (tag << off);")
+        fpga_buf_push_str(&!b, "        if (off + ")
+        fpga_buf_push_str(&!b, d)
+        fpga_buf_push_line(&!b, " >= 64) {")
+        if words > 1 { fpga_buf_push_line(&!b, "            if (j & 1) odd[row] = low; else even[row] = low;") }
+        else { fpga_buf_push_line(&!b, "            even[row] = low;") }
+        fpga_buf_push_line(&!b, "            pending = (tag >> 1) >> (63 - off);")
+        fpga_buf_push_line(&!b, "        } else {")
+        fpga_buf_push_line(&!b, "            pending = low;")
+        fpga_buf_push_line(&!b, "        }")
+    } else if width > 0 { fpga_buf_push_line(&!b, "        words[i] = tag;") }
+    else { fpga_buf_push_line(&!b, "        ") }
+    fpga_buf_push_line(&!b, "    }")
+    if packed && (count * width) % 64 != 0 {
+        if words % 2 == 0 { fpga_buf_push_str(&!b, "    odd[") }
+        else { fpga_buf_push_str(&!b, "    even[") }
+        fpga_buf_push_str(&!b, fpga_int_to_str((words - 1) / 2))
+        fpga_buf_push_line(&!b, "] = pending;")
+    } else { fpga_buf_push_line(&!b, "    ") }
+    rec_loop(&!b, n, d, packed, false)
+    if packed {
+        if words > 1 {
+            fpga_buf_push_line(&!b, "        unsigned erow = (j + 1) >> 1;")
+            fpga_buf_push_str(&!b, "        unsigned long long e = erow < ")
+            fpga_buf_push_str(&!b, fpga_int_to_str((words + 1) / 2))
+            fpga_buf_push_line(&!b, " ? even[erow] : 0;")
+            fpga_buf_push_str(&!b, "        unsigned long long o = row < ")
+            fpga_buf_push_str(&!b, fpga_int_to_str(words / 2))
+            fpga_buf_push_line(&!b, " ? odd[row] : 0;")
+            fpga_buf_push_line(&!b, "        unsigned long long low = (j & 1) ? o : e;")
+            fpga_buf_push_line(&!b, "        unsigned long long high = (j & 1) ? e : o;")
+        } else { fpga_buf_push_line(&!b, "        unsigned long long low = even[row], high = 0;") }
+        fpga_buf_push_line(&!b, "        out[i] = ((low >> off) | ((high << 1) << (63 - off))) & mask;")
+    } else if width > 0 { fpga_buf_push_line(&!b, "        out[i] = words[i];") }
+    else { fpga_buf_push_line(&!b, "        out[i] = 0;") }
+    fpga_buf_push_line(&!b, "    }")
+    fpga_buf_push_line(&!b, "}")
+    let written = write_file(output, b.data, b.len)
+    if written < 0 || file_size(output) != b.len { panic("error[E440]: failed writing record kernel") }
+    print("SIO_FPGA_STORAGE_V1 records=")
+    print(n)
+    print(" width=")
+    print(d)
+    print(" ii=1 layout=")
+    if width == 0 { print("empty memory=none") }
+    else {
+        if packed { print("packed") } else { print("dense") }
+        print(" memory=")
+        print(ram)
+    }
+    print(" blocks=")
+    print_int(choice.blocks)
+    if width == 5 && count == 16387 { println(" model=hr118") }
+    else { println(" model=geometry") }
+}

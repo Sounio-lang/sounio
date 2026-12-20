@@ -2192,7 +2192,7 @@ fn ns_summary_has_def(sig_id: i64) -> bool with Mut, Panic, Div {
 
 fn ns_summary_find_def(sig_id: i64) -> FnDef with Mut, Panic, Div {
     var fd = FnDef {
-        persistent_mhz: 0,
+        record_storage: None, persistent_mhz: 0,
         name: empty_name(),
         params: None,
         return_type: None,
@@ -21344,6 +21344,14 @@ fn spatial_chk_block_inplace(c: *mut Checker, blk: &Block, loop_depth: i64, tier
 // HR10.2. Only indexed access to state/output is legal. The v1 body is
 // closed: no calls, references, globals, captures or indirect stores.
 // Local names are scoped to blocks, and cannot shadow either array.
+var RECORD_PLAN: Option<Box<RecordStorage> > = None
+
+pub fn checker_take_records() -> Option<Box<RecordStorage> > with Mut {
+    let result = RECORD_PLAN
+    RECORD_PLAN = None
+    result
+}
+
 var PERSIST_UNSUPPORTED: bool = false
 var PERSIST_FPGA: bool = false
 var PERSIST_PLAN: Option<Box<PersistentPlan> > = None
@@ -21361,6 +21369,7 @@ pub fn checker_take_persistent() -> Option<Box<PersistentPlan> > with Mut {
 
 pub fn checker_persistent_target(unsupported: bool) with Mut {
     PERSIST_PLAN = None
+    RECORD_PLAN = None
     PERSIST_FPGA = false
     PERSIST_UNSUPPORTED = unsupported
 }
@@ -21615,6 +21624,19 @@ fn persist_check(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
 }
 
 fn spatial_chk_fn_inplace(c: *mut Checker, fd: &FnDef) with Mut, Panic, Div, Alloc, IO {
+    match (*fd).record_storage {
+        Some(storage) => {
+            PERSIST_TOP_COUNT = PERSIST_TOP_COUNT + 1
+            if PERSIST_TOP_COUNT > 1 {
+                checker_report_error_at_inplace(c, (*fd).span, 425, 0, 0, 0)
+            } else if PERSIST_UNSUPPORTED || (PERSIST_FPGA && (*c).current_module_id != 0) {
+                checker_report_error_at_inplace(c, (*fd).span, 426, 0, 0, 0)
+            } else if PERSIST_FPGA {
+                RECORD_PLAN = Some(storage)
+            }
+        }
+        None => {}
+    }
     if (*fd).persistent_mhz > 0 { persist_check(c, fd) }
     let sp_idx = ast_spatial_find_at((*fd).name, (*fd).span)
     if sp_idx < 0 { return }
