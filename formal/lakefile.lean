@@ -202,3 +202,6 @@ lean_exe «aarch64-phys-check» where
 
 lean_exe «tmr-burst-check» where
   root := `Bootstrap.TMRBurstCheck
+
+lean_exe «sc-core-check» where
+  root := `SCCoreCheck

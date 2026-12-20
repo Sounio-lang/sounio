@@ -2081,13 +2081,51 @@ structure Template where
   result : GTy
   deriving Inhabited
 
+def bindArgs (Δ : Params) (ds : Dicts) : Params → List GTy → Except String (String → GTy)
+  | [], [] => .ok GTy.rigid
+  | (name,bounds)::ps, t::ts => do
+    unless bounds.all (evidence Δ ds t) do throw "E315"
+    let σ ← bindArgs Δ ds ps ts
+    return fun n => if n == name then t else σ n
+  | _, _ => .error "E315"
+
 def templateArgs (Δ : Params) (ds : Dicts) (fn : Template) (args : List GTy) :
     Except String (String → GTy) := do
   unless fn.params.length == args.length do throw "E315"
-  let bindings := fn.params.zip args
-  unless bindings.all (fun ((_,bs),t) => bs.all (evidence Δ ds t)) do throw "E315"
-  let env := bindings.map fun ((n,_),t) => (n,t)
-  return fun n => (env.lookup n).getD (.rigid n)
+  bindArgs Δ ds fn.params args
+
+theorem bindArgs_closing {ds ps args σ} (h : bindArgs [] ds ps args = .ok σ) : Closing ps σ := by
+  induction ps generalizing args σ with
+  | nil => intro n hn; simp [precise] at hn
+  | cons param ps ih =>
+    obtain ⟨name,bs⟩ := param
+    cases args with
+    | nil => contradiction
+    | cons t ts =>
+      cases hb : bs.all (evidence [] ds t) with
+      | false => simp [bindArgs,hb,bind,Except.bind] at h
+      | true =>
+        cases he : bindArgs [] ds ps ts with
+        | error err => simp [bindArgs,hb,he,bind,Except.bind,Pure.pure,Except.pure] at h
+        | ok rest =>
+          simp [bindArgs,hb,he,bind,Except.bind,Pure.pure,Except.pure] at h
+          subst σ
+          intro n hn
+          by_cases hn' : n = name
+          · subst n
+            simp [precise] at hn
+            simpa [evidence] using List.all_eq_true.mp hb "Precise" hn
+          · have hne : (n == name) = false := beq_eq_false_iff_ne.mpr hn'
+            simp [hn']
+            apply ih he n
+            simpa [precise,List.lookup_cons,hne] using hn
+
+theorem application_closing {ds fn args σ}
+    (h : templateArgs [] ds fn args = .ok σ) : Closing fn.params σ := by
+  by_cases he : fn.params.length = args.length
+  · apply bindArgs_closing
+    simpa [templateArgs,he,bind,Except.bind,Pure.pure,Except.pure] using h
+  · simp [templateArgs,he,bind,Except.bind] at h
 
 def applyTemplate (fn : Template) (σ : String → GTy) (site : Nat) (p : List Nat)
     (arg : GTy) : Except String GTy := do
@@ -2113,6 +2151,7 @@ inductive TermExpr where
   | unary (op : Unary) (a : TermExpr)
   | binary (op : Binary) (a b : TermExpr)
   | app (fn : String) (site : Nat) (args : List GTy) (a : TermExpr)
+  | method (bound name : String) (dispatch : Option GTy) (arg : TermExpr)
   deriving Repr, Inhabited
 
 abbrev Check := Except String
@@ -2185,10 +2224,216 @@ def binaryType (p : List Nat) (op : Binary) (a b : GTy) : Check GTy := do
       | .sub => (tyScale (-1) y).bind (tyAdd x)
       | _ => tyAdd x y))
 
+inductive Contract where
+  | omitted | noK | exact | preservesNoK
+  deriving DecidableEq, Repr, Inhabited
+
+inductive ResultSig where
+  | ordinary (type : GTy)
+  | tracked (contract : Contract)
+  deriving Repr, Inhabited
+
+structure MethodSig where
+  input : GTy
+  result : ResultSig
+  deriving Repr, Inhabited
+
+abbrev Bound := List (String × MethodSig)
+
+def top : GTy := .kn .unknown .unknown none
+
+def representative (emptyK : Bool) : Head → GTy
+  | .knowledge => .kn .unknown (if emptyK then .known [] else .unknown) none
+  | .num => .num
+  | .discarded s => .discarded s
+  | .pair a b => .pair (representative emptyK a) (representative emptyK b)
+
+def hasKnowledge : Head → Bool
+  | .knowledge => true
+  | .pair a b => hasKnowledge a || hasKnowledge b
+  | _ => false
+
+def selfType (t : GTy) : GTy → GTy
+  | .rigid "Self" => t
+  | .pair a b => .pair (selfType t a) (selfType t b)
+  | u => u
+
+def setBelow : SSet → SSet → Bool
+  | _, .unknown => true
+  | .known a, .known b => a.all b.contains
+  | .unknown, .known _ => false
+
+def below : GTy → GTy → Bool
+  | .kn a k f, .kn b j g => setBelow a b && setBelow k j && (g.isNone || f == g)
+  | .pair a b, .pair c d => below a c && below b d
+  | .num, .num => true
+  | .discarded a, .discarded b => a == b
+  | _, _ => false
+
+inductive Value where
+  | num (c : Int)
+  | discarded (c : Int) (reason : String)
+  | kn (c : Int) (ts : List Term)
+  | pair (v w : Value)
+
+def HasTy : Value → GTy → Prop
+  | .num _, .num => True
+  | .discarded _ s, .discarded r => s = r
+  | .kn c ts, .kn a k f => SCCore.HasTy (.kn c ts) (.kn a k f)
+  | .pair v w, .pair t u => HasTy v t ∧ HasTy w u
+  | _, _ => False
+
+theorem setBelow_mem {a b} (h : setBelow a b = true) (s) (hs : inSet a s) : inSet b s := by
+  cases b with
+  | unknown => trivial
+  | known ys =>
+    cases a with
+    | unknown => contradiction
+    | known xs =>
+      simp [setBelow] at h
+      exact h s hs
+
+theorem widen_preserves {v : Value} {t r} (hv : HasTy v t) (hr : below t r = true) :
+    HasTy v r := by
+  induction v generalizing t r with
+  | num c => cases t <;> cases r <;> first | trivial | contradiction
+  | discarded c s =>
+    cases t <;> cases r <;> try contradiction
+    simp_all [HasTy, below]
+  | pair v w ih jh =>
+    cases t <;> cases r <;> try contradiction
+    simp only [below, Bool.and_eq_true] at hr
+    exact ⟨ih hv.1 hr.1, jh hv.2 hr.2⟩
+  | kn c ts =>
+    cases t <;> cases r <;> try contradiction
+    rename_i a k f b j g
+    simp only [below, Bool.and_eq_true] at hr
+    obtain ⟨mem, form⟩ := hasTy_kn_iff.mp hv
+    refine hasTy_kn_iff.mpr ⟨fun z hz => inset_mono (setBelow_mem hr.1.1)
+      (setBelow_mem hr.1.2) (mem z hz), ?_⟩
+    intro l hl
+    subst g
+    exact form l (by simpa using hr.2)
+
+/-- The actual expression is evaluated before this identity node at dictionary entry. -/
+structure Widen where
+  actual : GTy
+  binder : GTy
+  allowed : below actual binder = true
+
+def Widen.eval (_ : Widen) (v : Value) := v
+
+def view (condition : Bool) : Contract → GTy
+  | .omitted => top
+  | .noK => .kn .unknown (.known []) (some [])
+  | .exact => .kn (.known []) (.known []) (some [])
+  | .preservesNoK => if condition then .kn .unknown (.known []) (some []) else top
+
+def checkContract (condition : Bool) (c : Contract) : GTy → Bool
+  | .kn a k _ =>
+    match c with
+    | .omitted => true
+    | .noK => k == .known []
+    | .exact => a == .known [] && k == .known []
+    | .preservesNoK => !condition || k == .known []
+  | _ => false
+
+theorem contract_view_sound {v t c cond} (hv : HasTy v t)
+    (hc : checkContract cond c t = true) : HasTy v (view cond c) := by
+  cases t <;> try contradiction
+  rename_i a k f
+  cases v <;> try contradiction
+  rename_i center ts
+  have htop : HasTy (.kn center ts) top := widen_preserves hv (by rfl)
+  have noK (hk : k = .known []) :
+      HasTy (.kn center ts) (.kn .unknown (.known []) (some [])) := by
+    subst k
+    apply hasTy_kn_iff.mpr
+    refine ⟨fun t ht => ?_, ?_⟩
+    · exact inset_mono (fun _ _ => trivial) (fun _ h => h) ((hasTy_kn_iff.mp hv).1 t ht)
+    · intro l hl
+      cases hl
+      exact knForm_nil_of_any ts (no_kn_of_empty hv)
+  cases c with
+  | omitted => exact htop
+  | noK => exact noK (by simpa [checkContract] using hc)
+  | preservesNoK =>
+    cases cond
+    · exact htop
+    · exact noK (by simpa [checkContract] using hc)
+  | exact =>
+    simp [checkContract] at hc
+    obtain ⟨rfl,rfl⟩ := hc
+    have hn := nil_of_hasTy_empty hv
+    subst ts
+    exact hasTy_kn_iff.mpr ⟨by simp, by simp [knForm]⟩
+
+theorem injected_K_refused (a : SSet) (s : Src) (ss : List Src) (f : Option LinF) :
+    checkContract b .noK (.kn a (.known (s::ss)) f) = false ∧
+    checkContract true .preservesNoK (.kn a (.known (s::ss)) f) = false := by
+  simp [checkContract]
+
+/-- Self positions admit refinements of the head representative. The other
+    leaves retain exact equality, including their ordered form. -/
+def resultMatches (h : Head) : GTy → GTy → Bool
+  | .rigid "Self", t => below t (representative false h)
+  | .pair a b, .pair c d => resultMatches h a c && resultMatches h b d
+  | t,u => typeEq t u
+
+def wildcardMatches : GTy → GTy → Bool
+  | .rigid "Self", .kn .. => true
+  | .pair a b, .pair c d => wildcardMatches a c && wildcardMatches b d
+  | t,u => typeEq t u
+
+/-- A checked template retains the frozen truncation plan and the open operand
+    type at each dispatch. No use site re-runs the template checker. -/
+inductive Plan where
+  | core (e : Expr) (a b : Plan)
+  | unitArg
+  | var (x : String)
+  | bind (x : String) (a b : Plan)
+  | pair (a b : Plan)
+  | proj (first : Bool) (a : Plan)
+  | drop (reason : String) (a : Plan)
+  | trunc (check : TruncationPlan) (a : Plan)
+  | app (fn : String) (site : Nat) (args : List GTy) (a : Plan)
+  | method (bn mn : String) (receiver actual result : GTy) (a : Plan)
+  deriving Inhabited
+
+structure ImplPlan where
+  input : GTy
+  body : Plan
+  alternate : Option (GTy × Plan)
+  deriving Inhabited
+
+def unaryPlan (op : Unary) (t : GTy) (a : Plan) : Plan :=
+  match op with
+  | .fst => .proj true a
+  | .snd => .proj false a
+  | .drop r => .drop (r.getD "") a
+  | .trunc method =>
+    let residual := match t with
+      | .kn x k _ => x == .unknown || k == .unknown
+      | _ => false
+    .trunc (if method.isNone && residual then .checkTerms else .accept) a
+  | .opaque => .core (.opq 0 (.var 0)) a .unitArg
+  | .require => .core (.require (.var 0)) a .unitArg
+  | .exact => .core (.requireExact (.var 0)) a .unitArg
+  | .scale c => .core (.scale c (.var 0)) a .unitArg
+
+def binaryPlan (op : Binary) (a b : Plan) : Plan :=
+  match op with
+  | .pair => .pair a b
+  | .sub => .core (.sub (.var 0) (.var 1)) a b
+  | .mul n => .core (.mulk n (.var 0) (.var 1)) a b
+  | _ => .core (.add (.var 0) (.var 1)) a b
+
 structure ModuleEnv where
   funcs : List (String × Template) := []
   dicts : Dicts := []
-  bounds : List String := []
+  bounds : List (String × Bound) := []
+  templates : List (String × (String × Plan)) := []
+  methods : List ((String × Head × String) × ImplPlan) := []
 
 def wellScoped (Δ : Params) : GTy → Bool
   | .rigid n => (Δ.lookup n).isSome
@@ -2197,31 +2442,546 @@ def wellScoped (Δ : Params) : GTy → Bool
   | .discarded s => !s.isEmpty
   | _ => true
 
-def infer (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : List Nat) :
-    TermExpr → Check GTy
-  | .lit _ => .ok .num
-  | .gauss n _ => .ok (.kn (.known [.quantity n]) (.known []) (some []))
+def elaborate (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : List Nat) :
+    TermExpr → Check (GTy × Plan)
+  | .lit n => .ok (.num,.core (.lit n) .unitArg .unitArg)
+  | .gauss n sd => .ok (.kn (.known [.quantity n]) (.known []) (some []),
+      .core (.gauss n sd) .unitArg .unitArg)
   | .knight n lo hi id =>
-    if lo ≤ hi then .ok (.kn (.known []) (.known [id.src n]) (some [(id.src n,1)]))
+    if lo ≤ hi then .ok (.kn (.known []) (.known [id.src n]) (some [(id.src n,1)]),
+      .core (.knight n lo hi id) .unitArg .unitArg)
     else .error "E314"
-  | .var n => orTypeError (Γ.lookup n)
-  | .letE n a b => do infer m Δ ((n,← infer m Δ Γ p a)::Γ) p b
-  | .unary op a => do unaryType Δ op (← infer m Δ Γ p a)
-  | .binary op a b => do binaryType p op (← infer m Δ Γ p a) (← infer m Δ Γ p b)
+  | .var n => do return (← orTypeError (Γ.lookup n),.var n)
+  | .letE n a b => do
+    let (t,x) ← elaborate m Δ Γ p a
+    let (u,y) ← elaborate m Δ ((n,t)::Γ) p b
+    return (u,.bind n x y)
+  | .unary op a => do
+    let (t,x) ← elaborate m Δ Γ p a
+    return (← unaryType Δ op t, unaryPlan op t x)
+  | .binary op a b => do
+    let (t,x) ← elaborate m Δ Γ p a
+    let (u,y) ← elaborate m Δ Γ p b
+    return (← binaryType p op t u, binaryPlan op x y)
   | .app n site args a => do
     let fn ← orTypeError (m.funcs.lookup n)
     unless args.all (wellScoped Δ) do throw "E315"
     let σ ← templateArgs Δ m.dicts fn args
-    applyTemplate fn σ site p (← infer m Δ Γ p a)
+    let (t,x) ← elaborate m Δ Γ p a
+    return (← applyTemplate fn σ site p t,.app n site args x)
+
+  | .method bn mn dispatch a => do
+    let methods ← orTypeError (m.bounds.lookup bn)
+    let sig ← orTypeError (methods.lookup mn)
+    let (arg,x) ← elaborate m Δ Γ p a
+    let receiver := dispatch.getD top
+    match dispatch with
+    | some t =>
+      unless wellScoped Δ t && evidence Δ m.dicts t bn &&
+          typeEq (selfType t sig.input) arg do throw "E315"
+    | none =>
+      unless m.dicts.contains (bn,.knowledge) && wildcardMatches sig.input arg do throw "E315"
+    let result := match sig.result with
+      | .ordinary t => sealType (selfType receiver t)
+      | .tracked c => view (allPrecise Δ arg) c
+    return (result,.method bn mn receiver arg result x)
+
+
+def infer (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : List Nat)
+    (e : TermExpr) : Check GTy := Prod.fst <$> elaborate m Δ Γ p e
 
 def abstractItem (m : ModuleEnv) (name : String) (Δ : Params) (x : String)
     (input : GTy) (body : TermExpr) : Check ModuleEnv := do
   if (m.funcs.lookup name).isSome then throw "E315"
   unless (Δ.map Prod.fst).Nodup && wellScoped Δ input do throw "E315"
-  unless Δ.all (fun (_, bs) => bs.all fun b => b == "Precise" || m.bounds.contains b)
+  unless Δ.all (fun (_, bs) => bs.all fun b => b == "Precise" || (m.bounds.lookup b).isSome)
     do throw "E315"
-  let result ← infer m Δ [(x,input)] [0] body
-  return {m with funcs := (name,⟨Δ,input,result⟩)::m.funcs}
+  let (result,plan) ← elaborate m Δ [(x,input)] [0] body
+  return {m with funcs := (name,⟨Δ,input,result⟩)::m.funcs,
+                 templates := (name,x,plan)::m.templates}
+
+def registerBound (m : ModuleEnv) (name : String) (methods : Bound) : Check ModuleEnv := do
+  let scope : Params := [("Self",[])]
+  if name == "Precise" || (m.bounds.lookup name).isSome then throw "E315"
+  unless !methods.isEmpty && (methods.map Prod.fst).Nodup do throw "E315"
+  for (_,sig) in methods do
+    unless wellScoped scope sig.input do throw "E315"
+    if let .ordinary t := sig.result then
+      unless wellScoped scope t do throw "E315"
+  return {m with bounds := (name,methods)::m.bounds}
+
+def checkImplMethod (m : ModuleEnv) (h : Head) (sig : MethodSig) (body : TermExpr) :
+    Check ImplPlan := do
+  let input := selfType (representative false h) sig.input
+  let (result,plan) ← elaborate m [] [("x",input)] [0] body
+  match sig.result with
+  | .ordinary t => unless resultMatches h t result do throw "E315"
+  | .tracked c =>
+    unless checkContract (allPrecise [] input) c result do throw "E315"
+    if c == .preservesNoK && hasKnowledge h then
+      let input' := selfType (representative true h) sig.input
+      let .ok (result',alt) := elaborate m [] [("x",input')] [0] body | throw "E315"
+      unless checkContract (allPrecise [] input') c result' do throw "E315"
+      return ⟨input,plan,some (input',alt)⟩
+  return ⟨input,plan,none⟩
+
+def registerImpl (m : ModuleEnv) (bn : String) (h : Head) (bodies : List (String × TermExpr)) :
+    Check ModuleEnv := do
+  let sigs ← orTypeError (m.bounds.lookup bn)
+  if m.dicts.contains (bn,h) then throw "E315"
+  unless bodies.length == sigs.length && (bodies.map Prod.fst).Nodup do throw "E315"
+  unless bodies.all (fun (name,_) => (sigs.lookup name).isSome) do throw "E315"
+  let mut plans := m.methods
+  for (mn,body) in bodies do
+    let plan ← checkImplMethod m h (← orTypeError (sigs.lookup mn)) body
+    plans := ((bn,h,mn),plan)::plans
+  return {m with dicts := (bn,h)::m.dicts, methods := plans}
+
+/-- Closed code. A method entry is the only translation that emits widen.
+    The separate export annotation records the caller's frozen contract. -/
+inductive Instance where
+  | zero
+  | var (n : String)
+  | bind (n : String) (a b : Instance)
+  | core (p : List Nat) (op : Expr) (a b : Instance)
+  | pair (a b : Instance)
+  | proj (first : Bool) (a : Instance)
+  | drop (reason : String) (a : Instance)
+  | trunc (plan : TruncationPlan) (a : Instance)
+  | widen (entry : Widen) (a : Instance)
+  | expose (result : GTy) (a : Instance)
+
+def instantiate (m : ModuleEnv) : Nat → (String → GTy) → List Nat → Plan → Check Instance
+  | 0, _, _, _ => .error "fuel"
+  | fuel+1, σ, p, plan => do
+    let inst := instantiate m fuel σ p
+    match plan with
+    | .unitArg => return .zero
+    | .var n => return .var n
+    | .core e a b => return .core p e (← inst a) (← inst b)
+    | .bind n a b => return .bind n (← inst a) (← inst b)
+    | .pair a b => return .pair (← inst a) (← inst b)
+    | .proj first a => return .proj first (← inst a)
+    | .drop reason a => return .drop reason (← inst a)
+    | .trunc check a => return .trunc check (← inst a)
+    | .app fn site args a =>
+      let t ← orTypeError (m.funcs.lookup fn)
+      let (x,b) ← orTypeError (m.templates.lookup fn)
+      let actuals := args.map (subst σ p)
+      let env := (t.params.map Prod.fst).zip actuals
+      let σ' := fun n => (env.lookup n).getD (.rigid n)
+      let path := (site+1)::p
+      return .expose (subst σ' path t.result)
+        (.bind x (← inst a) (← instantiate m fuel σ' path b))
+    | .method bn mn receiver actual result a =>
+      let h ← orTypeError (head? (subst σ p receiver))
+      let impl ← orTypeError (m.methods.lookup (bn,h,mn))
+      let t := subst σ p actual
+      let (r,b) := if allPrecise [] t then impl.alternate.getD (impl.input,impl.body)
+        else (impl.input,impl.body)
+      let arg ← inst a
+      let arg ← if hasKnowledge h then do
+        if he : below t r = true then pure (.widen ⟨t,r,he⟩ arg) else throw "E315"
+        else pure arg
+      return .expose (subst σ p result)
+        (.bind "x" arg (← instantiate m fuel GTy.rigid p b))
+
+def eraseVal : Value → Val
+  | .num c | .discarded c _ => .num c
+  | .kn c ts => .kn c ts
+  | .pair a b => .pair (eraseVal a) (eraseVal b)
+
+def eraseTy : GTy → Ty
+  | .kn a k f => .kn a k f
+  | .pair a b => .pair (eraseTy a) (eraseTy b)
+  | _ => .num
+
+def liftVal : Val → Value
+  | .num c => .num c
+  | .kn c ts => .kn c ts
+  | .pair a b => .pair (liftVal a) (liftVal b)
+
+theorem erase_hasTy {v t} (hv : HasTy v t) : SCCore.HasTy (eraseVal v) (eraseTy t) := by
+  induction v generalizing t with
+  | pair _ _ ia ib =>
+    cases t <;> try contradiction
+    exact ⟨ia hv.1,ib hv.2⟩
+  | _ => cases t <;> first | contradiction | trivial | exact hv
+
+theorem lift_hasTy {v t} (hv : SCCore.HasTy v t) : HasTy (liftVal v) (ofCore t) := by
+  induction v generalizing t with
+  | pair _ _ ia ib =>
+    cases t <;> try contradiction
+    exact ⟨ia hv.1,ib hv.2⟩
+  | _ => cases t <;> first | contradiction | trivial | exact hv
+
+theorem erase_lift (v : Val) : eraseVal (liftVal v) = v := by
+  induction v <;> simp_all [eraseVal,liftVal]
+
+inductive RunError where
+  | core (err : Err)
+  | truncation
+  deriving DecidableEq, Repr
+
+abbrev Run := Except RunError
+abbrev Oracle := Nat → Val → Val
+
+def runPrim (o : Oracle) (p : List Nat) (e : Expr) (a b : Value) : Run Value :=
+  match SCCore.eval o [] 4 [(0,eraseVal a),(1,eraseVal b)] p e with
+  | .error er => .error (.core er)
+  | .ok v => .ok (liftVal v)
+
+def eval (o : Oracle) (ρ : List (String × Value)) : Instance → Run Value
+  | .zero => return .num 0
+  | .var n => match ρ.lookup n with | some v => .ok v | _ => .error (.core .stuck)
+  | .core p op a b => do runPrim o p op (← eval o ρ a) (← eval o ρ b)
+  | .bind n a b => do eval o ((n,← eval o ρ a)::ρ) b
+  | .pair a b => do return .pair (← eval o ρ a) (← eval o ρ b)
+  | .proj first a => do
+    let .pair x y ← eval o ρ a | throw (.core .stuck)
+    return if first then x else y
+  | .drop reason a => do
+    match ← eval o ρ a with
+    | .num c | .discarded c _ | .kn c _ => return .discarded c reason
+    | .pair .. => throw (.core .stuck)
+  | .trunc plan a => do
+    let v ← eval o ρ a
+    match plan.run (terms (eraseVal v)) with
+    | .ok _ => return v
+    | .error _ => throw .truncation
+  | .widen w a => do return w.eval (← eval o ρ a)
+  | .expose _ a => eval o ρ a
+
+/-- Closed typing at an export. Empty K can establish an empty form even when
+    the inferred raw form was unknown. The entry order itself is unchanged. -/
+inductive Export : GTy → GTy → Prop where
+  | widen {t u} : below t u = true → Export t u
+  | contract {t c b} : checkContract b c t = true → Export t (view b c)
+  | pair {a b c d} : Export a c → Export b d → Export (.pair a b) (.pair c d)
+
+theorem export_preserves {v t u} (h : Export t u) (hv : HasTy v t) : HasTy v u := by
+  induction h generalizing v with
+  | widen h => exact widen_preserves hv h
+  | contract h => exact contract_view_sound hv h
+  | pair _ _ ih jh =>
+    cases v <;> try contradiction
+    exact ⟨ih hv.1,jh hv.2⟩
+
+abbrev Decls := List (Nat × Int × Int)
+abbrev Ctx := List (String × GTy)
+
+/-- Typing derivations for instantiated SC. The primitive premise is the
+    original executable SC judgement at the two child types. Instantiation
+    preserving this judgement for every accepted module is ADR-033(e). -/
+inductive Typed (occ : Decls) : Ctx → Instance → GTy → Prop where
+  | zero : Typed occ Γ .zero .num
+  | var : Γ.lookup n = some t → Typed occ Γ (.var n) t
+  | core : Typed occ Γ a t → Typed occ Γ b u →
+      SCCore.typeOf [] 4 [(0,eraseTy t),(1,eraseTy u)] p e = some r →
+      (∀ k ∈ knights e, k ∈ occ) → Typed occ Γ (.core p e a b) (ofCore r)
+  | bind : Typed occ Γ a t → Typed occ ((n,t)::Γ) b u → Typed occ Γ (.bind n a b) u
+  | pair : Typed occ Γ a t → Typed occ Γ b u → Typed occ Γ (.pair a b) (.pair t u)
+  | proj : Typed occ Γ a (.pair t u) → Typed occ Γ (.proj f a) (if f then t else u)
+  | drop : Typed occ Γ a t → (boundaryScalar t).isOk → s ≠ "" →
+      Typed occ Γ (.drop s a) (.discarded s)
+  | trunc : Typed occ Γ a t → Typed occ Γ (.trunc plan a) t
+  | widen : Typed occ Γ a t → below t w.actual = true → Typed occ Γ (.widen w a) w.binder
+  | expose : Typed occ Γ a t → Export t u → Typed occ Γ (.expose u a) u
+
+def Good (occ : Decls) (t : GTy) (v : Value) := HasTy v t ∧ NamedOK occ (eraseVal v)
+
+def GoodEnv (occ : Decls) (Γ : Ctx) (ρ : List (String × Value)) :=
+  ∀ n t, Γ.lookup n = some t → ∃ v, ρ.lookup n = some v ∧ Good occ t v
+
+def Safe (P : α → Prop) : Run α → Prop
+  | .ok x => P x
+  | .error (.core .fuel) | .error .truncation => True
+  | .error _ => False
+
+theorem safe_bind {r : Run α} {k : α → Run β} {P : α → Prop} {Q : β → Prop}
+    (h : Safe P r) (hk : ∀ v, P v → Safe Q (k v)) : Safe Q (r >>= k) := by
+  cases r with
+  | ok v => exact hk v h
+  | error e => cases e with
+    | truncation => trivial
+    | core e => cases e <;> first | trivial | contradiction
+
+theorem goodEnv_cons {occ Γ ρ n t v} (he : GoodEnv occ Γ ρ) (hv : Good occ t v) :
+    GoodEnv occ ((n,t)::Γ) ((n,v)::ρ) := by
+  intro x u hx
+  by_cases h : x = n
+  · subst x
+    simp at hx
+    subst u
+    exact ⟨v,by simp,hv⟩
+  · have hn : (x == n) = false := beq_eq_false_iff_ne.mpr h
+    simpa [List.lookup_cons,hn] using he x u (by simpa [List.lookup_cons,hn] using hx)
+
+theorem instance_sound {occ Γ code t} (ht : Typed occ Γ code t) (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) {ρ} (henv : GoodEnv occ Γ ρ) :
+    Safe (Good occ t) (eval o ρ code) := by
+  induction ht generalizing ρ with
+  | zero => exact ⟨trivial,by intro z hz; contradiction⟩
+  | var hx =>
+    obtain ⟨v,hρ,hv⟩ := henv _ _ hx
+    simpa [eval,hρ,Safe] using hv
+  | core _ _ hprim hocc ia ib =>
+    apply safe_bind (ia henv)
+    intro a ha
+    apply safe_bind (ib henv)
+    intro b hb
+    have he := SCCore.EnvRel.cons (x := 0) (erase_hasTy ha.1) ha.2
+      (.cons (x := 1) (erase_hasTy hb.1) hb.2 .nil)
+    rcases SCCore.sc_sound o ho [] occ hc (by simp) 4 _ _ _ _ _ he hocc hprim with h | ⟨v,h,hv,hn⟩
+    · simp [runPrim,h,Safe]
+    · exact (by simpa [runPrim,h,Safe,Good,erase_lift] using And.intro (lift_hasTy hv) hn)
+  | bind _ _ ia ib => exact safe_bind (ia henv) fun _ hv => ib (goodEnv_cons henv hv)
+  | pair _ _ ia ib =>
+    apply safe_bind (ia henv)
+    intro a ha
+    apply safe_bind (ib henv)
+    intro b hb
+    refine ⟨⟨ha.1,hb.1⟩,?_⟩
+    intro z hz
+    rcases List.mem_append.mp hz with h | h
+    · exact ha.2 z h
+    · exact hb.2 z h
+  | @proj _ _ _ _ flag _ ih =>
+    apply safe_bind (ih henv)
+    intro v hv
+    cases v <;> try exact False.elim hv.1
+    rename_i a b
+    cases flag <;> refine ⟨?_,?_⟩
+    · exact hv.1.2
+    · intro z hz; exact hv.2 z (List.mem_append_right _ hz)
+    · exact hv.1.1
+    · intro z hz; exact hv.2 z (List.mem_append_left _ hz)
+  | @drop _ _ t _ _ hs _ ih =>
+    apply safe_bind (ih henv)
+    intro v hv
+    cases v <;> try exact ⟨rfl,by intro z hz; contradiction⟩
+    rename_i a b
+    have hval := hv.1
+    cases t <;> contradiction
+  | trunc _ ih =>
+    apply safe_bind (ih henv)
+    intro v hv
+    split <;> first | exact hv | trivial
+  | widen _ hactual ih =>
+    apply safe_bind (ih henv)
+    intro v hv
+    exact ⟨widen_preserves (widen_preserves hv.1 hactual) (Widen.allowed _),hv.2⟩
+  | @expose _ a _ _ _ h ih =>
+    have aux := ih henv
+    unfold eval
+    cases he : eval o ρ a with
+    | ok v => rw [he] at aux; exact ⟨export_preserves h aux.1,aux.2⟩
+    | error e => rw [he] at aux; cases e with
+      | truncation => trivial
+      | core e => cases e <;> first | trivial | contradiction
+
+
+theorem frozen_contract_sound {Δ σ} (closing : Closing Δ σ) {p input c v t}
+    (hv : HasTy v t)
+    (hi : checkContract (allPrecise [] (subst σ p input)) c t = true) :
+    HasTy v (view (allPrecise Δ input) c) := by
+  cases c with
+  | omitted | exact | noK =>
+    cases t <;> try contradiction
+    exact contract_view_sound hv hi
+  | preservesNoK =>
+    cases hb : allPrecise Δ input with
+    | true =>
+      rw [allPrecise_subst closing p input hb] at hi
+      exact contract_view_sound hv hi
+    | false =>
+      cases t <;> try contradiction
+      exact widen_preserves hv (by rfl)
+
+theorem impl_noK_refused {m h sigInput body a s ss f plan}
+    (ht : elaborate m [] [("x",selfType (representative false h) sigInput)] [0] body =
+      .ok (.kn a (.known (s::ss)) f,plan)) :
+    checkImplMethod m h ⟨sigInput,.tracked .noK⟩ body = .error "E315" := by
+  simp [checkImplMethod,ht,Except.bind,bind,checkContract] <;> rfl
+
+theorem impl_conditional_top_refused {m h sigInput body a s ss f plan}
+    (premise : allPrecise [] (selfType (representative false h) sigInput) = true)
+    (ht : elaborate m [] [("x",selfType (representative false h) sigInput)] [0] body =
+      .ok (.kn a (.known (s::ss)) f,plan)) :
+    checkImplMethod m h ⟨sigInput,.tracked .preservesNoK⟩ body = .error "E315" := by
+  simp [checkImplMethod,ht,premise,Except.bind,bind,checkContract] <;> rfl
+
+theorem impl_preservesNoK_refused {m h sigInput body a s ss f plan result topPlan}
+    (hk : hasKnowledge h = true)
+    (ht : elaborate m [] [("x",selfType (representative false h) sigInput)] [0] body =
+      .ok (result,topPlan))
+    (premise : allPrecise [] (selfType (representative true h) sigInput) = true)
+    (hi : elaborate m [] [("x",selfType (representative true h) sigInput)] [0] body =
+      .ok (.kn a (.known (s::ss)) f,plan)) :
+    checkImplMethod m h ⟨sigInput,.tracked .preservesNoK⟩ body = .error "E315" := by
+  simp [checkImplMethod,ht,Except.bind,bind,hk,hi,premise,checkContract]
+  repeat' split <;> try rfl
+
+theorem opaque_refused_at_require (m Δ Γ p a t) :
+    infer m Δ Γ p (.unary .require (.unary .opaque a)) ≠ .ok t := by
+  simp only [infer,elaborate]
+  cases elaborate m Δ Γ p a with
+  | error e => simp [Functor.map,Except.map,bind,Except.bind]
+  | ok v => cases v; simp [Functor.map,Except.map,bind,Except.bind,unaryType,requireType,reqOK,
+      Pure.pure,Except.pure]
+
+theorem safe_never_core_error {P : α → Prop} {r : Run α} (h : Safe P r)
+    {e : Err} (he : e ≠ .fuel) : r ≠ .error (.core e) := by
+  intro hr
+  subst r
+  cases e <;> contradiction
+
+/-- Executable validation of a closed derivation. Its proof component is erased
+    by Lean. It checks a previously selected body at the dictionary binder,
+    including the frozen export node and residual plan. -/
+def exportProof (t u : GTy) : Option (PLift (Export t u)) :=
+  if h : below t u = true then some ⟨.widen h⟩ else
+  match t,u with
+  | .pair a b, .pair c d => do
+    let x ← exportProof a c
+    let y ← exportProof b d
+    return ⟨.pair x.down y.down⟩
+  | t,u => do
+    let tryContract (c : Contract) := do
+      if hc : checkContract true c t = true then
+        if hu : view true c = u then some ⟨hu ▸ Export.contract hc⟩ else none
+      else none
+    tryContract .noK <|> tryContract .exact
+
+def verifyInstance (occ : Decls) (Γ : Ctx) :
+    (e : Instance) → Option { t // Typed occ Γ e t }
+  | .zero => return ⟨.num,.zero⟩
+  | .var n => do
+    match h : Γ.lookup n with
+    | some t => return ⟨t,.var h⟩
+    | none => none
+  | .bind n a b => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    let ⟨u,hu⟩ ← verifyInstance occ ((n,t)::Γ) b
+    return ⟨u,.bind ht hu⟩
+  | .core p op a b => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    let ⟨u,hu⟩ ← verifyInstance occ Γ b
+    match h : SCCore.typeOf [] 4 [(0,eraseTy t),(1,eraseTy u)] p op with
+    | none => none
+    | some r =>
+      if hk : ∀ k ∈ knights op, k ∈ occ then return ⟨ofCore r,.core ht hu h hk⟩
+      else none
+  | .pair a b => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    let ⟨u,hu⟩ ← verifyInstance occ Γ b
+    return ⟨.pair t u,.pair ht hu⟩
+  | .proj _first a => do
+    let ⟨.pair _ _,ht⟩ ← verifyInstance occ Γ a | none
+    return ⟨_,.proj ht⟩
+  | .drop s a => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    if hs : (boundaryScalar t).isOk ∧ s ≠ "" then return ⟨_,.drop ht hs.1 hs.2⟩
+    else none
+  | .trunc _ a => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    return ⟨t,.trunc ht⟩
+  | .widen w a => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    if he : below t w.actual = true then return ⟨_,.widen ht he⟩ else none
+  | .expose u a => do
+    let ⟨t,ht⟩ ← verifyInstance occ Γ a
+    let proof ← exportProof t u
+    return ⟨u,.expose ht proof.down⟩
+
+structure CheckedRun (occ : Decls) (t : GTy) where
+  code : Instance
+  typed : Typed occ [] code t
+
+def instanceOf (m : ModuleEnv) (fuel : Nat) (e : TermExpr) : Check (GTy × Instance) := do
+  let (t,plan) ← elaborate m [] [] [] e
+  return (t,.expose t (← instantiate m fuel GTy.rigid [] plan))
+
+def certify (occ : Decls) (t : GTy) (code : Instance) : Check (CheckedRun occ t) := do
+  let some ⟨u,hu⟩ := verifyInstance occ [] code | throw "E315"
+  if he : u = t then return ⟨code,he ▸ hu⟩ else throw "E315"
+
+def prepareRun (m : ModuleEnv) (occ : Decls) (fuel : Nat) (e : TermExpr) :
+    Check ((t : GTy) × CheckedRun occ t) := do
+  let (t,code) ← instanceOf m fuel e
+  return ⟨t,← certify occ t code⟩
+
+/-- Executable judgement for a closed, instantiated derivation. The wire
+    judgement checks all open templates even if the entry never calls them. -/
+def typeOf (m : ModuleEnv) (occ : Decls) (fuel : Nat) (e : TermExpr) : Check GTy :=
+  Sigma.fst <$> prepareRun m occ fuel e
+
+def run (o : Oracle) (m : ModuleEnv) (fuel : Nat) (e : TermExpr) : Run Value :=
+  match instanceOf m fuel e with
+  | .ok (_,code) => eval o [] code
+  | .error "fuel" => .error (.core .fuel)
+  | .error _ => .error (.core .stuck)
+
+theorem certify_code {occ t code r} (h : certify occ t code = .ok r) : r.code = code := by
+  unfold certify at h
+  split at h <;> try contradiction
+  split at h <;> try contradiction
+  cases h
+  rfl
+
+theorem sc_sound {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t) (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) : Safe (Good occ t) (run o m fuel e) := by
+  cases hi : instanceOf m fuel e with
+  | error err => simp [typeOf,prepareRun,hi,bind,Except.bind,Functor.map,Except.map] at ht
+  | ok pair =>
+    obtain ⟨u,code⟩ := pair
+    cases hr : certify occ u code with
+    | error err => simp [typeOf,prepareRun,hi,hr,bind,Except.bind,Functor.map,Except.map] at ht
+    | ok cert =>
+      simp [typeOf,prepareRun,hi,hr,bind,Except.bind,Functor.map,Except.map,Pure.pure,Except.pure] at ht
+      subst t
+      simp only [run,hi]
+      rw [← certify_code hr]
+      exact instance_sound cert.typed hc o ho (by intro n t h; simp at h)
+
+theorem require_never_imprecise {m occ fuel a t} (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel (.unary .require a) = .ok t) :
+    run o m fuel (.unary .require a) ≠ .error (.core .imprecise) :=
+  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+
+theorem requireExact_never_imprecise {m occ fuel a t} (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel (.unary .exact a) = .ok t) :
+    run o m fuel (.unary .exact a) ≠ .error (.core .imprecise) :=
+  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+
+theorem consistent_never_conflict {m occ fuel e t} (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel e = .ok t) :
+    run o m fuel e ≠ .error (.core .conflict) :=
+  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+
+theorem sc_sound_of_guard_success {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t)
+    (hc : Consistent occ) (o : Oracle) (ho : OrcOK o) (hg : run o m fuel e ≠ .error .truncation) :
+    run o m fuel e = .error (.core .fuel) ∨ ∃ v, run o m fuel e = .ok v ∧ Good occ t v := by
+  have h := sc_sound ht hc o ho
+  cases he : run o m fuel e with
+  | ok v => rw [he] at h; exact Or.inr ⟨v,rfl,h⟩
+  | error er =>
+    rw [he] at h hg
+    cases er with
+    | truncation => contradiction
+    | core er => cases er <;> first | exact Or.inl rfl | contradiction
+
+/-- The accepted residual-truncation witness reaches E350. Both the judgement
+    and the execution reduce in the kernel. -/
+def residualWitness : Check (GTy × Run Value) := do
+  let m ← registerBound {} "Cut" [("m",⟨.rigid "Self",.tracked .omitted⟩)]
+  let m ← registerImpl m "Cut" .knowledge [("m",.unary (.trunc none) (.var "x"))]
+  let e := TermExpr.method "Cut" "m" none (.unary (.scale 0) (.knight 2 0 1 .quantity))
+  let ⟨t,r⟩ ← prepareRun m [(2,0,1)] 12 e
+  return (t,eval oracle [] r.code)
+
+theorem residual_trunc_counterexample :
+    residualWitness = .ok (top,.error .truncation) := by rfl
 
 end Generic
 end SCCore
