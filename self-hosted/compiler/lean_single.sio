@@ -3825,7 +3825,8 @@ fn emit_store_to_pointer_offset_a64(lslot: i64, byte_off: i64, target_ty: i64, t
 fn fill_repeat_struct_array_slots_a64(dst_start: i64, field_hash: i64) with Mut, Panic, Div {
     let nslots = arr_storage_slots(field_hash)
     let elem_hash = arr_hash_elem_hash(field_hash)
-    if elem_hash != 0 {
+    // A raw pointer carries a type hash but repeats the address itself.
+    if elem_hash != 0 && arr_hash_elem_ty(field_hash) != 11 {
         let elem_nslots = struct_like_nslots(elem_hash)
         if elem_nslots > 0 {
             let src_slot = NEXT_SLOT
@@ -8172,8 +8173,9 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
     }
     if TK[p as usize] == 41 {
         p = p + 1
-        // Nested array type: [[T; N]; M] — recurse for inner element type
-        if TK[p as usize] == 41 {
+        // Scan the entire element type for nested arrays and raw pointers.
+        // Otherwise the struct parser treats mut and the pointee as fields.
+        if TK[p as usize] == 41 || TK[p as usize] == 19 {
             scan_type(p)
             let inner_ty = SCAN_TY
             let inner_hash = SCAN_TY_HASH
@@ -13219,7 +13221,8 @@ fn emit_store_to_pointer_offset_x86(lslot: i64, byte_off: i64, target_ty: i64, t
 fn fill_repeat_struct_array_slots_x86(dst_start: i64, field_hash: i64) with Mut, Panic, Div {
     let nslots = arr_storage_slots(field_hash)
     let elem_hash = arr_hash_elem_hash(field_hash)
-    if elem_hash != 0 {
+    // A raw pointer carries a type hash but repeats the address itself.
+    if elem_hash != 0 && arr_hash_elem_ty(field_hash) != 11 {
         let elem_nslots = struct_like_nslots(elem_hash)
         if elem_nslots > 0 {
             let src_slot = NEXT_SLOT
@@ -15148,15 +15151,28 @@ fn emit_get_arg() with Mut {
 }
 
 fn emit_str_len() with Mut {
-    // rax = string ptr; count until null byte
-    em(0x48); em(0x89); em(0xc1)  // mov rcx, rax (ptr)
-    em(0x48); em(0x31); em(0xc0)  // xor rax, rax (count=0)
-    let top = CL
-    em(0x80); em(0x3c); em(0x01); em(0x00)  // cmp byte [rcx+rax], 0
-    em(0x74); em(0x04)  // je done (+4)
-    em(0x48); em(0xff); em(0xc0)  // inc rax
-    em(0xeb); em(0xf5 as i64 & 0xFF)  // jmp top (relative back)
-    // done: rax = length
+    // Align forward byte by byte. An aligned SSE2 load never straddles a
+    // page, even when the terminator is the last byte of a readable page.
+    // Preserve rdx and leave the input pointer in rcx as before.
+    em(0x48); em(0x89); em(0xc1)  // mov rcx, rax
+    em(0x52)                       // push rdx
+    em(0xa8); em(0x0f)             // align: test al, 15
+    em(0x74); em(0x0a)             // jz scan
+    em(0x80); em(0x38); em(0x00)   // cmp byte [rax], 0
+    em(0x74); em(0x21)             // je done
+    em(0x48); em(0xff); em(0xc0)   // inc rax
+    em(0xeb); em(0xf2)             // jmp align
+    em(0x66); em(0x0f); em(0xef); em(0xed)  // scan: pxor xmm5, xmm5
+    em(0x66); em(0x0f); em(0x74); em(0x28)  // pcmpeqb xmm5, [rax]
+    em(0x66); em(0x0f); em(0xd7); em(0xd5)  // pmovmskb edx, xmm5
+    em(0x85); em(0xd2)             // test edx, edx
+    em(0x75); em(0x06)             // jnz found
+    em(0x48); em(0x83); em(0xc0); em(0x10)  // add rax, 16
+    em(0xeb); em(0xea)             // jmp scan
+    em(0x0f); em(0xbc); em(0xd2)   // found: bsf edx, edx
+    em(0x48); em(0x01); em(0xd0)   // add rax, rdx
+    em(0x48); em(0x29); em(0xc8)   // done: sub rax, rcx
+    em(0x5a)                       // pop rdx
 }
 
 fn emit_print_char_x86() with Mut {
