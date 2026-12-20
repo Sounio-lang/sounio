@@ -27,6 +27,7 @@ VALID_SHARED_SOURCES = {
     "sounio:lint",
 }
 CODE_RE = re.compile(r"(?:error|warning|info|note)?\[?([EWIH][0-9]{3,5})\]?")
+DIAGNOSTIC_PREFIX_RE = re.compile(r"^\s*(error|warning)\b", re.IGNORECASE)
 LINE_RE = re.compile(r"\bat line ([0-9]+)\b")
 
 
@@ -135,6 +136,34 @@ def shared_diagnostic_envelope(
     }
 
 
+def unresolved_diagnostic_envelope(
+    requested_path: str,
+    base: Path,
+    diagnostics: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Shared-schema envelope for a source that could not be resolved.
+
+    The shared schema requires ``uri`` to be a string, so an unresolvable
+    request keeps a best-effort ``file://`` URI of the *requested* path (the
+    file need not exist) rather than ``null``. Records are normalized through
+    the same shared-diagnostic helper as the resolved path.
+    """
+
+    raw = Path(requested_path) if requested_path else Path("unresolved.sio")
+    candidate = raw if raw.is_absolute() else base / raw
+    try:
+        uri = candidate.resolve(strict=False).as_uri()
+    except (OSError, ValueError):
+        uri = (base / "unresolved.sio").as_uri()
+    return {
+        "schema": SHARED_DIAGNOSTIC_SCHEMA,
+        "uri": uri,
+        "version": None,
+        "diagnostics": [_to_shared_diagnostic(item) for item in diagnostics],
+        "epistemic": None,
+    }
+
+
 def _to_shared_diagnostic(raw: dict[str, Any]) -> dict[str, Any]:
     severity = raw.get("severity")
     if isinstance(severity, str):
@@ -219,7 +248,13 @@ def diagnostics_from_text(text: str) -> list[dict[str, Any]]:
         line_match = LINE_RE.search(line)
         source_line = int(line_match.group(1)) if line_match else 1
         code = code_match.group(1) if code_match else "E001"
-        severity = "warning" if "warning" in line.lower() else "error"
+        prefix_match = DIAGNOSTIC_PREFIX_RE.match(line)
+        if prefix_match is not None:
+            severity = prefix_match.group(1).lower()
+        else:
+            # Legacy compiler text sometimes loses the structured prefix; retain
+            # the historical substring fallback only when no prefix is present.
+            severity = "warning" if "warning" in line.lower() else "error"
         diagnostics.append(
             {
                 "severity": severity,
