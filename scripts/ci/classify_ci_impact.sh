@@ -136,6 +136,8 @@ else
       formal/lean4/*|formal/*.lean) mark lean; recognized=true ;;
       # The Det.Binary32 silicon witness: its driver and gate belong to the Lean Proofs job.
       tests/oracles/binary32_det/*|scripts/ci/binary32_det_silicon_gate.sh) mark lean; recognized=true ;;
+      # L2/E13 three-way agreement (Sounio lint, OCaml twin, Lean typeOf) runs in Lean Proofs.
+      tools/sc_core_lint_ocaml/*|tests/sc_twin_e13/*|tests/sc_core_lint/*|tests/sc_generic_p1/*|self-hosted/check/sc_core_lint.sio) mark lean; mark tests; recognized=true ;;
       # The gfx1201 and SASS encoder oracles and the kir 0-draft lowering gates run in Native Linux Regressions.
       tests/oracles/gfx1201/*|scripts/ci/gfx1201_encoder_gate.sh|tests/oracles/sass/*|scripts/ci/sass_encoder_gate.sh|tests/oracles/kir0/*|scripts/ci/kir0_gfx1201_gate.sh|scripts/ci/kir0_ptx_gate.sh|scripts/ci/kir0_sass_gate.sh) mark compiler; mark tests; recognized=true ;;
     esac
