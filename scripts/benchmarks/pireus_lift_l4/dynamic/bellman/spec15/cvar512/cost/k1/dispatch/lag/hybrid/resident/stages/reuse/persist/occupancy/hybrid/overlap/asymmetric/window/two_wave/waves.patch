@@ -1,0 +1,96 @@
+--- window.cpp
++++ waves.cpp
+@@ -67,9 +67,8 @@
+         gated[k]=load(name);
+         inspect(gated[k++],name,32);
+     }
+-    // W32, B, Serial, Limited, D, W58, Lagged, W116, W232.
+-    constexpr int widths[num]={32,0,0,0,0,58,0,116,232};
+-    CUfunction window[num][2]{},rescue[2];
++    // W32, B, Serial, W464, D, W58, Lagged, W116, W232.
++    constexpr int widths[num]={32,0,0,464,0,58,0,116,232};
+     int grid[2][2]{};
+     CUfunction directD[2][2];
+     for(int ctrl:{0,1}){
+@@ -94,19 +93,12 @@
+         }
+     }
+     CUfunction wave[2],resume[2];
+-    assert(sms==58);
++    assert(sms==58 && grid[1][0]==464 && grid[1][1]==464);
+     for(int c:{0,1}){
+         string suffix=to_string(c?250:16);
+-        rescue[c]=load("Rescue"+suffix);
+-        assert(inspect(rescue[c],"Rescue"+suffix,64)==grid[1][c]);
+-        for(int u:{0,5,7,8}){
+-            auto name="W"+to_string(widths[u])+"_"+suffix;
+-            window[u][c]=load(name);
+-            assert(inspect(window[u][c],name,64)==grid[1][c]);
+-        }
+         wave[c]=load("Wave"+suffix);
+         resume[c]=load("Resume"+suffix);
+-        assert(inspect(wave[c],"Wave"+suffix,64)>=sms);
++        assert(inspect(wave[c],"Wave"+suffix,64)>=464);
+         assert(inspect(resume[c],"Resume"+suffix,64)==grid[1][c]);
+     }
+     LOAD(cuStreamCreate);LOAD(cuStreamWaitEvent);
+@@ -139,7 +131,7 @@
+     vector<I> result(limit*80);
+     vector<unsigned> slots(limit+1);
+     vector<int> cold;
+-    mt19937 rng(20601943);
++    mt19937 rng(20602397);
+     auto batch=[&](int n,int dwell,int phase,int age,bool gradual,int steps){
+         bool control=steps==250;
+         int cfg=5124,stride=control?280:48,offset=control?275:41;
+@@ -245,11 +237,15 @@
+                 CHECK(cuMemsetD32Async(bqueue,0,1,stream));
+                 CHECK(cuMemsetD32Async(queue,0,1,stream));
+                 auto op=spec[control];
+-                if(u==3)kernel(wave[control],sms,64,bArgs);
+-                else kernel(widths[u]?window[u][control]:op[0],grid[1][control],64,bArgs);
++                if(widths[u]){
++                    // Each block takes one tile. Snapshot the cursor only in untimed audits.
++                    kernel(wave[control],widths[u],64,bArgs);
++                    if(verify)CHECK(cuMemcpyDtoDAsync(record+40,bqueue,4,stream));
++                }
++                else kernel(op[0],grid[1][control],64,bArgs);
+                 kernel(op[1],n/32,32,dArgs);
+                 CHECK(cuStreamWaitEvent(stream,published,0));
+-                kernel(u==3?resume[control]:widths[u]?rescue[control]:op[2],grid[1][control],64,bArgs);
++                kernel(widths[u]?resume[control]:op[2],grid[1][control],64,bArgs);
+                 kernel(op[3],n/32,32,dArgs);
+                 kernel(op[4],n/32,32,dArgs);
+                 CHECK(cuMemcpyDtoDAsync(next[u],record,4,stream));
+@@ -276,7 +272,7 @@
+             if(!verify)continue;
+             if(reg){
+                 CHECK(cuMemcpyDtoH(slots.data(),concurrent?bqueue:queue,(tiles+1)*4));
+-                if(!widths[u])assert(slots[0]==tiles+grid[hybrid][control]);
++                assert(slots[0]==tiles+grid[hybrid][control]);
+ 
+                 compact[u]=0;
+                 for(int k=0;k<tiles;k++){
+@@ -296,19 +292,11 @@
+                     if(widths[u]){
+                         unsigned issued;
+                         CHECK(cuMemcpyDtoH(&issued,bqueue,4));
+-                        unsigned blocks=grid[1][control], retired=rec[10];
+-                        assert(retired<=blocks);
+-                        if(packed)assert(issued==min(rec[11],unsigned(widths[u])));
+-                        else assert(issued==tiles+blocks+(retired?blocks-retired:0));
+-                        if(guess)assert(!retired && !rec[11]);
+-                        printf("claims %d %u %u %u %u %u %u\n",widths[u],guess,rec[0],issued,retired,rec[11],control);
++                        assert(rec[10]==(guess?0u:unsigned(widths[u])));
++                        assert(issued==(packed?rec[10]:unsigned(tiles+grid[1][control])));
++                        printf("waves %d %u %u %u %u %u\n",widths[u],guess,rec[0],rec[10],issued,control);
+                     }
+                     if(!control)swap(history[u],next[u]);
+-                    if(u==3 && packed){
+-                        unsigned counter;
+-                        CHECK(cuMemcpyDtoH(&counter,bqueue,4));
+-                        assert(counter==(guess==0?unsigned(sms):0u));
+-                    }
+                 }
+                 for(int k:{5,6,7})assert(rec[k]==fields[k]);
+                 for(int k=0;k<4;k++)assert(actual[k]==expected[k]);
