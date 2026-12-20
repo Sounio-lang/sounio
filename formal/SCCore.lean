@@ -1954,4 +1954,274 @@ theorem measure_nonempty_sources (center : Int) (name : Nat) (sd : Int) (e : Exp
 theorem declared_zero_uncertainty_refused (center : Int) (name : Nat) :
     measure center name 0 = .error .declaredZero := rfl
 
+/-! ## Generic items (ADR-033)
+
+Evaluation is by instantiation. An application substitutes its type arguments
+simultaneously and replaces the callee's path tail by the extended caller path.
+Internally site n is encoded as n+1, leaving 0 for the symbolic path tail.
+An argument substituted for a rigid leaf is returned verbatim. -/
+namespace Generic
+
+inductive GTy where
+  | num
+  | discarded (reason : String)
+  | kn (a k : SSet) (f : Option LinF)
+  | pair (a b : GTy)
+  | rigid (name : String)
+  | sealed (name : String)
+  deriving DecidableEq, Repr, Inhabited
+
+def sealType : GTy → GTy
+  | .kn .. => .kn .unknown .unknown none
+  | .pair a b => .pair (sealType a) (sealType b)
+  | .rigid n => .sealed n
+  | t => t
+
+def replaceTail (path : List Nat) : List Nat → List Nat
+  | [] => []
+  | 0 :: _ => path
+  | s :: ss => s :: replaceTail path ss
+
+def mapPath (p : List Nat) : Src → Src
+  | .fresh n ss => .fresh n (replaceTail p ss)
+  | s => s
+
+def mapSet (p : List Nat) : SSet → SSet
+  | .known xs => .known (xs.map (mapPath p))
+  | .unknown => .unknown
+
+def subst (σ : String → GTy) (p : List Nat) : GTy → GTy
+  | .rigid n => σ n
+  | .sealed n => sealType (σ n)
+  | .pair a b => .pair (subst σ p a) (subst σ p b)
+  | .kn a k f => .kn (mapSet p a) (mapSet p k) (f.map (·.map fun (s,c) => (mapPath p s,c)))
+  | t => t
+
+inductive Head where
+  | num | discarded (reason : String) | knowledge | pair (a b : Head)
+  deriving DecidableEq, Repr, Inhabited
+
+def head? : GTy → Option Head
+  | .num => some .num
+  | .discarded s => some (.discarded s)
+  | .kn .. => some .knowledge
+  | .pair a b => return .pair (← head? a) (← head? b)
+  | _ => none
+
+abbrev Params := List (String × List String)
+abbrev Dicts := List (String × Head)
+
+def precise (Δ : Params) : GTy → Bool
+  | .num | .discarded _ | .kn _ (.known []) _ => true
+  | .rigid n => ((Δ.lookup n).getD []).contains "Precise"
+  | _ => false
+
+def evidence (Δ : Params) (ds : Dicts) (t : GTy) (b : String) : Bool :=
+  if b == "Precise" then precise Δ t else
+  match t with
+  | .rigid n => ((Δ.lookup n).getD []).contains b
+  | _ => (head? t).any fun h => ds.contains (b,h)
+
+def setEq : SSet → SSet → Bool
+  | .known xs, .known ys => xs.all ys.contains && ys.all xs.contains
+  | .unknown, .unknown => true
+  | _, _ => false
+
+def typeEq : GTy → GTy → Bool
+  | .kn a k f, .kn b j g => setEq a b && setEq k j && f == g
+  | .pair a b, .pair c d => typeEq a c && typeEq b d
+  | a,b => a == b
+
+def requireType (Δ : Params) : GTy → Except String GTy
+  | .num | .discarded _ => .ok .num
+  | .kn _ k f => if reqOK k f then .ok .num else .error "E314"
+  | .rigid n => if precise Δ (.rigid n) then .ok .num else .error "E314"
+  | .sealed _ => .error "E314"
+  | .pair .. => .error "E315"
+
+theorem precise_require {t : GTy} (h : precise [] t = true) :
+    requireType [] t = .ok .num := by
+  cases t <;> simp_all [precise, requireType]
+  case kn a k f =>
+    cases k <;> try contradiction
+    case known xs => cases xs <;> simp_all [precise, reqOK]
+
+def allPrecise (Δ : Params) : GTy → Bool
+  | .pair a b => allPrecise Δ a && allPrecise Δ b
+  | t => precise Δ t
+
+def Closing (Δ : Params) (σ : String → GTy) : Prop :=
+  ∀ n, precise Δ (.rigid n) = true → precise [] (σ n) = true
+
+theorem precise_subst_require {Δ σ} (h : Closing Δ σ) {n}
+    (hn : precise Δ (.rigid n) = true) (p) :
+    requireType [] (subst σ p (.rigid n)) = .ok .num :=
+  precise_require (h n hn)
+
+theorem allPrecise_subst {Δ σ} (h : Closing Δ σ) (p) (t : GTy)
+    (ht : allPrecise Δ t = true) : allPrecise [] (subst σ p t) = true := by
+  induction t with
+  | pair a b ia ib =>
+    simp only [allPrecise, Bool.and_eq_true] at ht
+    exact Bool.and_eq_true_iff.mpr ⟨ia ht.1, ib ht.2⟩
+  | rigid n =>
+    have hh := h n ht
+    change allPrecise [] (σ n) = true
+    cases he : σ n <;> rw [he] at hh <;> first | exact hh | contradiction
+  | kn a k f =>
+    cases k with
+    | unknown => contradiction
+    | known xs => cases xs <;> first | rfl | contradiction
+  | sealed n => contradiction
+  | _ => rfl
+
+structure Template where
+  params : Params
+  input : GTy
+  result : GTy
+  deriving Inhabited
+
+def templateArgs (Δ : Params) (ds : Dicts) (fn : Template) (args : List GTy) :
+    Except String (String → GTy) := do
+  unless fn.params.length == args.length do throw "E315"
+  let bindings := fn.params.zip args
+  unless bindings.all (fun ((_,bs),t) => bs.all (evidence Δ ds t)) do throw "E315"
+  let env := bindings.map fun ((n,_),t) => (n,t)
+  return fun n => (env.lookup n).getD (.rigid n)
+
+def applyTemplate (fn : Template) (σ : String → GTy) (site : Nat) (p : List Nat)
+    (arg : GTy) : Except String GTy := do
+  let path := (site+1)::p
+  unless typeEq (subst σ path fn.input) arg do throw "E315"
+  return subst σ path fn.result
+
+inductive Unary where
+  | fst | snd | require | exact | opaque | scale (c : Int)
+  | drop (reason : Option String) | trunc (method : Option String)
+  deriving Repr, Inhabited
+
+inductive Binary where
+  | pair | add | sub | mul (node : Nat) | independentAdd | runtimeMix
+  deriving Repr, Inhabited
+
+inductive TermExpr where
+  | lit (n : Int)
+  | knight (n : Nat) (lo hi : Int) (id : Ident)
+  | gauss (n : Nat) (sd : Int)
+  | var (x : String)
+  | letE (x : String) (a b : TermExpr)
+  | unary (op : Unary) (a : TermExpr)
+  | binary (op : Binary) (a b : TermExpr)
+  | app (fn : String) (site : Nat) (args : List GTy) (a : TermExpr)
+  deriving Repr, Inhabited
+
+abbrev Check := Except String
+
+def orTypeError (o : Option α) : Check α := match o with | some x => .ok x | none => .error "E315"
+
+def ofCore : Ty → GTy
+  | .num => .num
+  | .kn a k f => .kn a k f
+  | .pair a b => .pair (ofCore a) (ofCore b)
+
+def coreScalar : GTy → Check Ty
+  | .num => .ok .num
+  | .kn a k f => .ok (.kn a k f)
+  | _ => .error "E315"
+
+def boundaryScalar : GTy → Check ScalarTy
+  | .num => .ok .exact
+  | .kn a k f => .ok (.tracked a k f)
+  | .discarded s => if h : s ≠ "" then .ok (.discarded ⟨s,h⟩) else .error "E351"
+  | _ => .error "E315"
+
+def unaryType (Δ : Params) (op : Unary) (a : GTy) : Check GTy := do
+  match op with
+  | .fst | .snd =>
+    let .pair x y := a | throw "E315"
+    return match op with | .fst => x | _ => y
+  | .opaque => return .kn .unknown .unknown none
+  | .require => requireType Δ a
+  | .exact =>
+    match a with
+    | .num | .kn (.known []) (.known []) _ => return .num
+    | .pair .. => throw "E315"
+    | .discarded _ => throw "E352"
+    | _ => throw "E230"
+  | .scale c => return ofCore (← orTypeError (tyScale c (← coreScalar a)))
+  | .drop reason =>
+    let _ ← boundaryScalar a
+    let some s := reason | throw "E351"
+    if s.isEmpty then throw "E351"
+    return .discarded s
+  | .trunc method =>
+    let scalar ← boundaryScalar a
+    let m := match method with
+      | none => TruncationMethod.omitted
+      | some "declared" => .declared
+      | some n => .unknown n
+    match checkTruncation scalar m with
+    | .ok _ => return a
+    | .error .unknownMethod => throw "E353"
+    | .error _ => throw "E350"
+
+def binaryType (p : List Nat) (op : Binary) (a b : GTy) : Check GTy := do
+  match op with
+  | .pair => return .pair a b
+  | .runtimeMix =>
+    let .kn .. := a | throw "E315"
+    unless b == .num do throw "E315"
+    throw "E313"
+  | .independentAdd =>
+    let .kn (.known xs) _ _ := a | throw "E230"
+    let .kn (.known ys) _ _ := b | throw "E230"
+    if xs.any ys.contains then throw "E230"
+    return ofCore (← orTypeError (tyAdd (← coreScalar a) (← coreScalar b)))
+  | .add | .sub | .mul _ =>
+    let x ← coreScalar a
+    let y ← coreScalar b
+    return ofCore (← orTypeError (match op with
+      | .mul n => tyMul n p x y
+      | .sub => (tyScale (-1) y).bind (tyAdd x)
+      | _ => tyAdd x y))
+
+structure ModuleEnv where
+  funcs : List (String × Template) := []
+  dicts : Dicts := []
+  bounds : List String := []
+
+def wellScoped (Δ : Params) : GTy → Bool
+  | .rigid n => (Δ.lookup n).isSome
+  | .sealed _ => false
+  | .pair a b => wellScoped Δ a && wellScoped Δ b
+  | .discarded s => !s.isEmpty
+  | _ => true
+
+def infer (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : List Nat) :
+    TermExpr → Check GTy
+  | .lit _ => .ok .num
+  | .gauss n _ => .ok (.kn (.known [.quantity n]) (.known []) (some []))
+  | .knight n lo hi id =>
+    if lo ≤ hi then .ok (.kn (.known []) (.known [id.src n]) (some [(id.src n,1)]))
+    else .error "E314"
+  | .var n => orTypeError (Γ.lookup n)
+  | .letE n a b => do infer m Δ ((n,← infer m Δ Γ p a)::Γ) p b
+  | .unary op a => do unaryType Δ op (← infer m Δ Γ p a)
+  | .binary op a b => do binaryType p op (← infer m Δ Γ p a) (← infer m Δ Γ p b)
+  | .app n site args a => do
+    let fn ← orTypeError (m.funcs.lookup n)
+    unless args.all (wellScoped Δ) do throw "E315"
+    let σ ← templateArgs Δ m.dicts fn args
+    applyTemplate fn σ site p (← infer m Δ Γ p a)
+
+def abstractItem (m : ModuleEnv) (name : String) (Δ : Params) (x : String)
+    (input : GTy) (body : TermExpr) : Check ModuleEnv := do
+  if (m.funcs.lookup name).isSome then throw "E315"
+  unless (Δ.map Prod.fst).Nodup && wellScoped Δ input do throw "E315"
+  unless Δ.all (fun (_, bs) => bs.all fun b => b == "Precise" || m.bounds.contains b)
+    do throw "E315"
+  let result ← infer m Δ [(x,input)] [0] body
+  return {m with funcs := (name,⟨Δ,input,result⟩)::m.funcs}
+
+end Generic
 end SCCore

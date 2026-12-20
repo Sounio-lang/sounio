@@ -197,7 +197,7 @@ Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or t
 | A type-correct, value-changing rewrite passes Core Lint and fails semantic refinement | Needs Core Lint and theorem (d). NOT ESTABLISHED; depends on step 2. |
 | Generic type application, repeated evidence checks and path substitution agree across three implementations | NOT ESTABLISHED |
 | Contract checking, hole refusals and instance preservation (e) | NOT ESTABLISHED |
-| Scalar Precise evidence survives substitution: for every closing substitution satisfying the binder bounds, a rigid Precise leaf becomes a scalar admitted by Require with result num. Every PreservesNoK input condition proved using these leaves still holds after substitution. | NOT ESTABLISHED. P2 owes this part of ADR-033 (e), including the discard boundary. |
+| Scalar Precise evidence survives substitution: for every closing substitution satisfying the binder bounds, a rigid Precise leaf becomes a scalar admitted by Require with result num. Every PreservesNoK input condition proved using these leaves still holds after substitution. | ESTABLISHED by `Generic.precise_subst_require` and `Generic.allPrecise_subst`, including discard. |
 | Widen preserves value typing: for every closed SCG value v and closed types t,r, HasTy v t and t ⊑ r imply HasTy v r (§7). | NOT ESTABLISHED. P2 owes the proof for the extended value/type relation. |
 | Variance shadows across dictionary entry: instance lowering must use the actual argument's source sets for shadow selection, or treat Unknown as selecting a shadow. | NOT ESTABLISHED. Owed by the specialization slices. The choice is open. Lean’s `emitShadow` selects iff some operand has a known nonempty A or K. Entry can hide that fact. |
 

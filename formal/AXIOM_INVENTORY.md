@@ -257,6 +257,9 @@ result in the job log. Headline theorems covered:
 |---|---|---|
 | `Sounio.OntologyELPlus.subBPlusC_iff` | `OntologyELPlusClosureComplete` | `formal/` |
 | `Sounio.OntologyELPlus.conflictBPlusC_iff` | `OntologyELPlusClosureComplete` | `formal/` |
+| `SCCore.Generic.precise_require` | `SCCore` | `formal/` |
+| `SCCore.Generic.precise_subst_require` | `SCCore` | `formal/` |
+| `SCCore.Generic.allPrecise_subst` | `SCCore` | `formal/` |
 | ELF linker table of `formal/README.md` (8 theorems) | `ElfLinker` | `formal/` |
 | Type checker table of `formal/README.md` (8 theorems) | `TypeChecker` | `formal/` |
 | `Sounio.HydrogenPbox.monotone_event_equiv` | `SounioHydrogenPbox` | `formal/lean4/` |

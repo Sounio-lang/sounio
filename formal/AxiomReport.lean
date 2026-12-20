@@ -148,3 +148,6 @@ run_cmd do
 #print axioms Sounio.SCRev.obskey_forward_invert_releases
 #print axioms Sounio.SCRev.author_forward_invert_never_releases
 #print axioms Sounio.SCRev.lint_vs_refinement_discriminant
+#print axioms SCCore.Generic.precise_require
+#print axioms SCCore.Generic.precise_subst_require
+#print axioms SCCore.Generic.allPrecise_subst
