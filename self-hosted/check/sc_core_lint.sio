@@ -139,13 +139,89 @@ fn sc_need(s: string) -> i64 with Mut, Panic, Div, IO, Alloc {
     if sc_eat(s) { return 1 }
     sc_fail(315)
 }
+// Signed handles to canonical decimal magnitudes. The least significant
+// digit is first. Handle zero is the unique representation of zero.
+const SC_DIGIT: i64 = 27
+fn sc_digit(d: i64, more: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if d == 0 && more == 0 { return 0 }
+    sc_node(SC_DIGIT,d,more,SC_C[more]+1)
+}
+fn sc_abs(v: i64) -> i64 { if v < 0 { return 0-v }
+    v }
+fn sc_mag_cmp(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if x == y { return 0 }
+    if SC_C[x] != SC_C[y] { return SC_C[x]-SC_C[y] }
+    let high = sc_mag_cmp(SC_B[x],SC_B[y])
+    if high != 0 { return high }
+    SC_A[x]-SC_A[y]
+}
+fn sc_integer_less(x: i64, y: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+    if x < 0 && y >= 0 { return true }
+    if y < 0 && x >= 0 { return false }
+    let order = sc_mag_cmp(sc_abs(x),sc_abs(y))
+    if x < 0 { return order > 0 }
+    order < 0
+}
+fn sc_mag_add(x: i64, y: i64, carry: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if x == 0 && y == 0 { return sc_digit(carry,0) }
+    let d = SC_A[x]+SC_A[y]+carry
+    sc_digit(d%10,sc_mag_add(SC_B[x],SC_B[y],d/10))
+}
+// Requires x >= y + borrow.
+fn sc_mag_sub(x: i64, y: i64, borrow: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if x == 0 { return 0 }
+    let d = SC_A[x]-SC_A[y]-borrow
+    if d < 0 { return sc_digit(d+10,sc_mag_sub(SC_B[x],SC_B[y],1)) }
+    sc_digit(d,sc_mag_sub(SC_B[x],SC_B[y],0))
+}
+fn sc_integer_add(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let a = sc_abs(x)
+    let b = sc_abs(y)
+    if (x < 0) == (y < 0) {
+        let mag = sc_mag_add(a,b,0)
+        if x < 0 { return 0-mag }
+        return mag
+    }
+    if sc_mag_cmp(a,b) < 0 {
+        let mag = sc_mag_sub(b,a,0)
+        if y < 0 { return 0-mag }
+        return mag
+    }
+    let mag = sc_mag_sub(a,b,0)
+    if x < 0 { return 0-mag }
+    mag
+}
+fn sc_digit_mul(x: i64, d: i64, carry: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if x == 0 { return sc_digit(carry,0) }
+    let v = SC_A[x]*d+carry
+    sc_digit(v%10,sc_digit_mul(SC_B[x],d,v/10))
+}
+fn sc_mag_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if x == 0 || y == 0 { return 0 }
+    let part = sc_digit_mul(x,SC_A[y],0)
+    let high = sc_digit(0,sc_mag_mul(x,SC_B[y]))
+    sc_mag_add(part,high,0)
+}
+fn sc_integer_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let mag = sc_mag_mul(sc_abs(x),sc_abs(y))
+    if (x < 0) != (y < 0) { return 0-mag }
+    mag
+}
+fn sc_print_digits(mag: i64) with Mut, Panic, Div, IO, Alloc {
+    if SC_B[mag] != 0 { sc_print_digits(SC_B[mag]) }
+    print_char(48+SC_A[mag])
+}
+fn sc_print_integer(x: i64) with Mut, Panic, Div, IO, Alloc {
+    if x < 0 { print("-") }
+    sc_print_digits(sc_abs(x))
+}
 fn sc_digits(t: i64, offset: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     var j = offset
     var n: i64 = 0
     while j < SC_LENGTH[t] {
         let d = SC_BYTES[SC_START[t]+j] as i64 - 48
         if d < 0 || d > 9 { return sc_fail(315) }
-        n = n * 10 + d
+        n = sc_digit(d,n)
         j = j + 1
     }
     n
@@ -161,19 +237,19 @@ fn sc_field() -> i64 with Mut, Panic, Div, IO, Alloc { sc_need(",")
 
 fn sc_source_less(x: i64, y: i64) -> bool with Mut, Panic, Div, IO, Alloc {
     if SC_TAG[x] != SC_TAG[y] { return SC_TAG[x] < SC_TAG[y] }
-    if SC_A[x] != SC_A[y] { return SC_A[x] < SC_A[y] }
+    if SC_A[x] != SC_A[y] { return sc_integer_less(SC_A[x],SC_A[y]) }
     if SC_TAG[x] == SC_FRESH {
         var l = SC_B[x]
         var r = SC_B[y]
         while l > 0 && r > 0 {
-            if SC_A[l] != SC_A[r] { return SC_A[l] < SC_A[r] }
+            if SC_A[l] != SC_A[r] { return sc_integer_less(SC_A[l],SC_A[r]) }
             l = SC_B[l]
             r = SC_B[r]
         }
         return l < r
     }
-    if SC_B[x] != SC_B[y] { return SC_B[x] < SC_B[y] }
-    SC_C[x] < SC_C[y]
+    if SC_B[x] != SC_B[y] { return sc_integer_less(SC_B[x],SC_B[y]) }
+    sc_integer_less(SC_C[x],SC_C[y])
 }
 fn sc_insert(x: i64, set: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     if set < 0 { return set }
@@ -371,7 +447,7 @@ fn sc_inst(t: i64, sub: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
 fn sc_scale_form(f: i64, factor: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     if f <= 0 { return f }
     let term = SC_A[f]
-    sc_cons(sc_node(SC_TERM,SC_A[term],SC_B[term]*factor,0),sc_scale_form(SC_B[f],factor))
+    sc_cons(sc_node(SC_TERM,SC_A[term],sc_integer_mul(SC_B[term],factor),0),sc_scale_form(SC_B[f],factor))
 }
 fn sc_scale(t: i64, factor: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     if t == SC_NUM { return t }
@@ -390,7 +466,7 @@ fn sc_live(f: i64) -> bool with Mut, Panic, Div, IO, Alloc {
             var q = f
             while q > 0 {
                 let other = SC_A[q]
-                if SC_A[other] == src { total = total + SC_B[other] }
+                if SC_A[other] == src { total = sc_integer_add(total,SC_B[other]) }
                 q = SC_B[q]
             }
         }
@@ -472,7 +548,7 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
         var right = sc_expr(vars,env,path)
         sc_need(")")
         if sc_is(op,",") { return sc_node(SC_PAIR,left,right,0) }
-        if sc_is(op,"-") { right = sc_scale(right,-1) }
+        if sc_is(op,"-") { right = sc_scale(right,0-sc_digit(1,0)) }
         return sc_arithmetic(left,right,false,0)
     }
     let name = sc_take()
@@ -558,7 +634,7 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
             src = sc_node(SC_AUTHOR,n,label,0)
         } else { let quantity_token = sc_need("quantity") }
         sc_need(")")
-        return sc_node(SC_K,0,sc_cons(src,0),sc_cons(sc_node(SC_TERM,src,1,0),0))
+        return sc_node(SC_K,0,sc_cons(src,0),sc_cons(sc_node(SC_TERM,src,sc_digit(1,0),0),0))
     }
     if sc_is(name,"scale") || sc_is(name,"mul") {
         let n = sc_int()
@@ -742,7 +818,7 @@ fn sc_global_knights() -> i64 with Mut, Panic, Div, IO, Alloc {
             let hi = sc_field()
             let interval = sc_node(SC_PAIR,lo,hi,0)
             let old = sc_lookup(table,n)
-            if lo > hi || (old != 0 && old != interval) { return sc_fail(314) }
+            if sc_integer_less(hi,lo) || (old != 0 && old != interval) { return sc_fail(314) }
             table = sc_bind(table,n,interval)
         }
     }
@@ -764,21 +840,21 @@ fn sc_print_source(s: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     if kind == SC_I { print("i") }
     if kind == SC_AUTHOR { print("a") }
     if kind == SC_FRESH { print("r") }
-    print_int(SC_A[s])
+    sc_print_integer(SC_A[s])
     if kind == SC_FRESH {
         print("[")
         var p = SC_B[s]
         while p > 0 {
-            print_int(SC_A[p])
+            sc_print_integer(SC_A[p])
             p = SC_B[p]
             if p != 0 { print(",") }
         }
         print("]")
     }
     if kind == SC_I || kind == SC_AUTHOR { print(".")
-        print_int(SC_B[s]) }
+        sc_print_integer(SC_B[s]) }
     if kind == SC_I { print(".")
-        print_int(SC_C[s]) }
+        sc_print_integer(SC_C[s]) }
     0
 }
 fn sc_print_list(list: i64, form: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
@@ -791,7 +867,7 @@ fn sc_print_list(list: i64, form: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
         if form {
             sc_print_source(SC_A[item])
             print(":")
-            print_int(SC_B[item])
+            sc_print_integer(SC_B[item])
         } else { let printed = sc_print_source(item) }
         p = SC_B[p]
         if p != 0 { print(",") }
