@@ -26,11 +26,19 @@ done
 printf 'agreement %d/%d\n' "$agree" "$total"
 [[ $agree -eq $total && $total -gt 0 ]]
 
-# Integer coefficients use the mathematical integer domain. A nonzero
-# coefficient congruent to zero modulo 2^64 must keep its Knightian term.
-printf 'refused E314\n' > "$work/expected"
-"$driver" tests/compiler/sc_core_lint/integer_release.scg > "$work/actual"
-diff -u "$work/expected" "$work/actual"
+# The shared large-coefficient witnesses cover exact arithmetic. Exercise the
+# resource boundary separately so exit 2 cannot be mistaken for a verdict.
+{
+    printf '# G0\nrun scale(1'
+    head -c 1048576 /dev/zero | tr '\000' '0'
+    printf ',knight(2,0,1,quantity))\n'
+} > "$work/over-capacity.scg"
+status=0
+"$driver" "$work/over-capacity.scg" > "$work/actual" || status=$?
+if [[ $status -ne 2 || -s $work/actual ]]; then
+    echo "resource refusal expected exit 2 and empty stdout, got exit $status and $(wc -c < "$work/actual") bytes" >&2
+    exit 1
+fi
 
 # An inverted interval is local to its expression. Conflicting declarations
 # of one name precede every item, including when their identities differ.
