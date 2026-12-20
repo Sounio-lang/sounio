@@ -15,6 +15,18 @@ from sounio_mcp.test import sounio_test
 
 
 @pytest.mark.asyncio
+async def test_sounio_check_resolution_failure_matches_output_schema() -> None:
+    from sounio_mcp.server import _tool_descriptors
+
+    result = await check_module.sounio_check("not-a-source.txt")
+    schemas = {tool["name"]: tool["outputSchema"] for tool in _tool_descriptors()}
+    Draft202012Validator(schemas["sounio_check"]).validate(result)
+    assert result["valid"] is False
+    assert result["returncode"] is None
+    assert result["diagnostics"][0]["severity"] == "error"
+
+
+@pytest.mark.asyncio
 async def test_sounio_check_reports_broken_fixture() -> None:
     result = await check_module.sounio_check("tests/fixtures/broken_dose.sio")
     assert result["valid"] is False
