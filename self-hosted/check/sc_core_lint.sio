@@ -316,6 +316,20 @@ fn sc_head(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR,sc_head(SC_A[t]),sc_head(SC_B[t]),0) }
     t
 }
+fn sc_subset(actual: i64, upper: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+    if upper < 0 { return true }
+    if actual < 0 { return false }
+    sc_union(actual,upper) == upper
+}
+fn sc_below(actual: i64, upper: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+    if actual == upper { return true }
+    if SC_TAG[actual] != SC_TAG[upper] { return false }
+    if SC_TAG[actual] == SC_PAIR {
+        return sc_below(SC_A[actual],SC_A[upper]) && sc_below(SC_B[actual],SC_B[upper])
+    }
+    if SC_TAG[actual] != SC_K { return false }
+    sc_subset(SC_A[actual],SC_A[upper]) && sc_subset(SC_B[actual],SC_B[upper]) && (SC_C[upper] < 0 || SC_C[actual] == SC_C[upper])
+}
 fn sc_evidence(t: i64, bound: i64) -> bool with Mut, Panic, Div, IO, Alloc {
     if sc_is(bound,"Precise") { return sc_precise(t) }
     if SC_TAG[t] == SC_RIGID {
@@ -495,7 +509,8 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
         return sc_inst(SC_C[fun],sub,sc_cons(site,path))
     }
     if sc_eat(".") {
-        let sig = sc_lookup(sc_lookup(SC_BOUNDS,name),sc_take())
+        let method = sc_take()
+        let sig = sc_lookup(sc_lookup(SC_BOUNDS,name),method)
         sc_need("[")
         let dispatch = sc_type(vars,3)
         sc_need("]")
@@ -505,6 +520,15 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
         if sig == 0 || !sc_evidence(dispatch,name) { return sc_fail(315) }
         let input = sc_replace(SC_A[sig],SC_SELF,dispatch)
         if !sc_matches(input,actual) { return sc_fail(315) }
+        // Rigid evidence defers selection. A concrete dictionary admits the
+        // operand at its checked binder; evaluation never specializes its body.
+        if SC_TAG[dispatch] != SC_RIGID {
+            let dict = sc_lookup(sc_lookup(SC_IMPLS,name),sc_head(dispatch))
+            let entry = sc_lookup(dict,method)
+            var binder = SC_A[entry]
+            if sc_condition(actual) { binder = SC_B[entry] }
+            if !sc_below(actual,binder) { return sc_fail(315) }
+        }
         if SC_B[sig] == SC_TRACKED { return sc_contract_view(SC_C[sig],actual) }
         return sc_sealed(sc_replace(SC_B[sig],SC_SELF,dispatch))
     }
@@ -529,8 +553,9 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
             src = sc_node(SC_I,n,digest,row)
         } else if sc_eat("author") {
             sc_need("(")
-            src = sc_node(SC_AUTHOR,n,sc_int(),0)
+            let label = sc_int()
             sc_need(")")
+            src = sc_node(SC_AUTHOR,n,label,0)
         } else { let quantity_token = sc_need("quantity") }
         sc_need(")")
         return sc_node(SC_K,0,sc_cons(src,0),sc_cons(sc_node(SC_TERM,src,1,0),0))
