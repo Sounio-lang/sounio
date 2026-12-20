@@ -25,3 +25,9 @@ for file in tests/sc_generic/*.scg; do
 done
 printf 'agreement %d/%d\n' "$agree" "$total"
 [[ $agree -eq $total && $total -gt 0 ]]
+
+# Integer coefficients use the mathematical integer domain. A nonzero
+# coefficient congruent to zero modulo 2^64 must keep its Knightian term.
+printf 'refused E314\n' > "$work/expected"
+"$driver" tests/compiler/sc_core_lint/integer_release.scg > "$work/actual"
+diff -u "$work/expected" "$work/actual"
