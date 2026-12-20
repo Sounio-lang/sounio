@@ -31,3 +31,11 @@ printf 'agreement %d/%d\n' "$agree" "$total"
 printf 'refused E314\n' > "$work/expected"
 "$driver" tests/compiler/sc_core_lint/integer_release.scg > "$work/actual"
 diff -u "$work/expected" "$work/actual"
+
+# An inverted interval is local to its expression. Conflicting declarations
+# of one name precede every item, including when their identities differ.
+for case in global_bounds_order:E314 local_bounds_order:E315; do
+    printf 'refused %s\n' "${case#*:}" > "$work/expected"
+    "$driver" "tests/compiler/sc_core_lint/${case%:*}.scg" > "$work/actual"
+    diff -u "$work/expected" "$work/actual"
+done
