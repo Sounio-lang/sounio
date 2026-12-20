@@ -2,7 +2,7 @@
 // Resource counts exclude the common AXI block. U250 synthesis calibration
 // is restricted to the exact dimensions in docs/evidence/hr118.json.
 use parser::ast::RecordStorage
-use compiler::codegen::hardware::fpga_emit::{FpgaBuf, fpga_buf_new, fpga_buf_push_str, fpga_buf_push_line, fpga_int_to_str}
+use compiler::codegen::hardware::fpga_emit::{FpgaBuf, fpga_buf_new, fpga_buf_push_str, fpga_buf_push_line, fpga_int_to_str, fpga_char_to_str}
 
 fn rec_tiles(n: i64, d: i64, uram: bool) -> i64 with Div, Mut {
     if n == 0 || d == 0 { return 0 }
@@ -84,8 +84,40 @@ fn rec_mask(d: i64) -> string with Mut, Panic, Div, Alloc {
     s
 }
 
-fn rec_bank(b: &!FpgaBuf, name: string, depth: i64, ram: string) with Mut, Panic, Div, Alloc {
-    fpga_buf_push_str(b, "    unsigned long long ")
+// Emit unsigned words nibble by nibble, including i64::MIN.
+fn rec_constant(b: &!FpgaBuf, name: string, value: i64) with Mut, Panic, Div, Alloc {
+    fpga_buf_push_str(b, "    const unsigned long long ")
+    fpga_buf_push_str(b, name)
+    fpga_buf_push_str(b, " = 0x")
+    var shift: i64 = 64
+    while shift > 0 {
+        shift = shift - 4
+        let digit = (value >> shift) & 15
+        fpga_buf_push_str(b, fpga_char_to_str(if digit < 10 { 48 + digit } else { 87 + digit }))
+    }
+    fpga_buf_push_line(b, "ULL;")
+}
+
+fn rec_protocol(b: &!FpgaBuf, storage: &RecordStorage, n: string) with Mut, Panic, Div, Alloc {
+    rec_constant(b, "a", (*storage).scale)
+    rec_constant(b, "b", (*storage).side)
+    rec_constant(b, "c", (*storage).bias)
+    rec_constant(b, "k", (*storage).multiplier)
+    fpga_buf_push_line(b, "    static bool live = false;")
+    fpga_buf_push_line(b, "#pragma HLS reset variable=live")
+    fpga_buf_push_str(b, "    const unsigned N = ")
+    fpga_buf_push_str(b, n)
+    fpga_buf_push_line(b, ";")
+    fpga_buf_push_line(b, "    if (op > 1 || (op == 1) != live) {")
+    fpga_buf_push_line(b, "        out[N] = 1; return;")
+    fpga_buf_push_line(b, "    }")
+    fpga_buf_push_line(b, "    const unsigned long long offset = b * side + c;")
+    fpga_buf_push_line(b, "    if (op == 0) {")
+}
+
+fn rec_bank(b: &!FpgaBuf, name: string, depth: i64, ram: string, retain: bool) with Mut, Panic, Div, Alloc {
+    if retain { fpga_buf_push_str(b, "    static unsigned long long ") }
+    else { fpga_buf_push_str(b, "    unsigned long long ") }
     fpga_buf_push_str(b, name)
     fpga_buf_push_str(b, "[")
     fpga_buf_push_str(b, fpga_int_to_str(depth))
@@ -97,14 +129,22 @@ fn rec_bank(b: &!FpgaBuf, name: string, depth: i64, ram: string) with Mut, Panic
     fpga_buf_push_line(b, " latency=2")
 }
 
-fn rec_loop(b: &!FpgaBuf, n: string, d: string, packed: bool, writing: bool) with Mut, Panic, Div, Alloc {
+fn rec_loop(b: &!FpgaBuf, n: string, d: string, packed: bool, writing: bool, transform: bool, width: i64) with Mut, Panic, Div, Alloc {
     if writing { fpga_buf_push_line(b, "WRITE_RECORDS:") }
     else { fpga_buf_push_line(b, "READ_RECORDS:") }
     fpga_buf_push_str(b, "    for (unsigned i = 0; i < ")
     fpga_buf_push_str(b, n)
     fpga_buf_push_line(b, "; ++i) {")
     fpga_buf_push_line(b, "#pragma HLS pipeline II=1")
-    if writing { fpga_buf_push_line(b, "        const unsigned long long tag = in[i] & mask;") }
+    if writing && transform {
+        fpga_buf_push_line(b, "        const unsigned long long s = in[i];")
+        fpga_buf_push_line(b, "        out[i] = a * s + offset;")
+        if width > 0 {
+            fpga_buf_push_str(b, "        const unsigned long long tag = s >> ")
+            fpga_buf_push_str(b, fpga_int_to_str(64 - width))
+            fpga_buf_push_line(b, ";")
+        }
+    } else if writing { fpga_buf_push_line(b, "        const unsigned long long tag = in[i] & mask;") }
     if packed {
         fpga_buf_push_str(b, "        unsigned bit = i * ")
         fpga_buf_push_str(b, d)
@@ -116,6 +156,7 @@ fn rec_loop(b: &!FpgaBuf, n: string, d: string, packed: bool, writing: bool) wit
 }
 
 pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, Panic, Div, Alloc {
+    let transform = (*storage).transform
     let count = (*storage).count
     let width = (*storage).width
     let choice = rec_select(count, width, (*storage).family)
@@ -129,16 +170,28 @@ pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, 
     let n = fpga_int_to_str(count)
     let d = fpga_int_to_str(width)
     var b = fpga_buf_new()
-    fpga_buf_push_str(&!b, "// Generated from a certified ")
-    fpga_buf_push_str(&!b, d)
-    fpga_buf_push_line(&!b, "-bit record. One complete frame per call.")
-    fpga_buf_push_line(&!b, "extern \"C\" void records(const unsigned long long *in, unsigned long long *out) {")
+    if transform {
+        fpga_buf_push_line(&!b, "// HR12.0: one live frame per CU. Status in out[N].")
+        fpga_buf_push_line(&!b, "extern \"C\" void recover_frame(const unsigned long long *in, unsigned long long *out, unsigned op, unsigned long long side) {")
+    } else {
+        fpga_buf_push_str(&!b, "// Generated from a certified ")
+        fpga_buf_push_str(&!b, d)
+        fpga_buf_push_line(&!b, "-bit record. One complete frame per call.")
+        fpga_buf_push_line(&!b, "extern \"C\" void records(const unsigned long long *in, unsigned long long *out) {")
+    }
     fpga_buf_push_str(&!b, "#pragma HLS interface m_axi port=in bundle=gmem0 depth=")
     fpga_buf_push_str(&!b, n)
     fpga_buf_push_line(&!b, " offset=slave")
     fpga_buf_push_str(&!b, "#pragma HLS interface m_axi port=out bundle=gmem1 depth=")
-    fpga_buf_push_str(&!b, n)
-    fpga_buf_push_line(&!b, " offset=slave")
+    if transform {
+        fpga_buf_push_str(&!b, fpga_int_to_str(count + 1))
+        fpga_buf_push_line(&!b, " offset=slave")
+        fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=op bundle=control")
+        fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=side bundle=control")
+    } else {
+        fpga_buf_push_str(&!b, n)
+        fpga_buf_push_line(&!b, " offset=slave")
+    }
     fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=in bundle=control")
     fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=out bundle=control")
     fpga_buf_push_line(&!b, "#pragma HLS interface s_axilite port=return bundle=control")
@@ -148,14 +201,15 @@ pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, 
     if width == 0 {
         fpga_buf_push_line(&!b, "")
     } else if packed {
-        rec_bank(&!b, "even", (words + 1) / 2, ram)
-        if words > 1 { rec_bank(&!b, "odd", words / 2, ram) }
+        rec_bank(&!b, "even", (words + 1) / 2, ram, transform)
+        if words > 1 { rec_bank(&!b, "odd", words / 2, ram, transform) }
     } else {
-        rec_bank(&!b, "words", count, ram)
+        rec_bank(&!b, "words", count, ram, transform)
     }
+    if transform { rec_protocol(&!b, storage, n) }
     if packed { fpga_buf_push_line(&!b, "    unsigned long long pending = 0;") }
     else { fpga_buf_push_line(&!b, "    ") }
-    rec_loop(&!b, n, d, packed, true)
+    rec_loop(&!b, n, d, packed, true, transform, width)
     if packed {
         fpga_buf_push_line(&!b, "        unsigned long long low = pending | (tag << off);")
         fpga_buf_push_str(&!b, "        if (off + ")
@@ -176,7 +230,8 @@ pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, 
         fpga_buf_push_str(&!b, fpga_int_to_str((words - 1) / 2))
         fpga_buf_push_line(&!b, "] = pending;")
     } else { fpga_buf_push_line(&!b, "    ") }
-    rec_loop(&!b, n, d, packed, false)
+    if transform { fpga_buf_push_line(&!b, "    } else {") }
+    rec_loop(&!b, n, d, packed, false, transform, width)
     if packed {
         if words > 1 {
             fpga_buf_push_line(&!b, "        unsigned erow = (j + 1) >> 1;")
@@ -189,16 +244,37 @@ pub fn fpga_emit_records(storage: &RecordStorage, output: string) with IO, Mut, 
             fpga_buf_push_line(&!b, "        unsigned long long low = (j & 1) ? o : e;")
             fpga_buf_push_line(&!b, "        unsigned long long high = (j & 1) ? e : o;")
         } else { fpga_buf_push_line(&!b, "        unsigned long long low = even[row], high = 0;") }
-        fpga_buf_push_line(&!b, "        out[i] = ((low >> off) | ((high << 1) << (63 - off))) & mask;")
-    } else if width > 0 { fpga_buf_push_line(&!b, "        out[i] = words[i];") }
-    else { fpga_buf_push_line(&!b, "        out[i] = 0;") }
+    }
+    if transform { fpga_buf_push_str(&!b, "        const unsigned long long saved = ") }
+    else { fpga_buf_push_str(&!b, "        out[i] = ") }
+    if packed {
+        fpga_buf_push_line(&!b, "((low >> off) | ((high << 1) << (63 - off))) & mask;")
+    } else if width > 0 { fpga_buf_push_line(&!b, "words[i];") }
+    else { fpga_buf_push_line(&!b, "0;") }
+    if transform {
+        if width == 64 { fpga_buf_push_line(&!b, "        out[i] = saved;") }
+        else if width == 0 { fpga_buf_push_line(&!b, "        out[i] = k * (in[i] - offset);") }
+        else {
+            fpga_buf_push_str(&!b, "        out[i] = ((k * (in[i] - offset)) >> ")
+            fpga_buf_push_str(&!b, d)
+            fpga_buf_push_str(&!b, ") | (saved << ")
+            fpga_buf_push_str(&!b, fpga_int_to_str(64 - width))
+            fpga_buf_push_line(&!b, ");")
+        }
+    }
     fpga_buf_push_line(&!b, "    }")
+    if transform {
+        fpga_buf_push_line(&!b, "    }")
+        fpga_buf_push_line(&!b, "    live = (op == 0);")
+        fpga_buf_push_line(&!b, "    out[N] = 0;")
+    }
     fpga_buf_push_line(&!b, "}")
     let written = write_file(output, b.data, b.len)
     if written < 0 || file_size(output) != b.len {
         println("error[E440]: failed writing record kernel")
         panic("record HLS write failed")
     }
+    if transform { println("SIO_FPGA_RECOVER_V1 top=recover_frame status=out[N]") }
     print("SIO_FPGA_STORAGE_V1 records=")
     print(n)
     print(" width=")

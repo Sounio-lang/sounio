@@ -1833,14 +1833,19 @@ fn info_wrap_call(op: Name, lhs: Box<Expr>, rhs: Box<Expr>, sp: Span) -> Box<Exp
     Box::new(call)
 }
 
-fn info_affine_inverse(form: InfoAffine, state: Name, side: Name, mode: i64, sp: Span) -> Box<Expr> with Mut, Panic, Div, Alloc {
+fn info_odd_multiplier(a: i64) -> i64 with Mut {
     // Starting with one correct bit, each iteration squares the residual.
     var inv: i64 = 1
     var i: i64 = 0
     while i < 6 {
-        inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(form.a, inv)))
+        inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(a, inv)))
         i = i + 1
     }
+    inv
+}
+
+fn info_affine_inverse(form: InfoAffine, state: Name, side: Name, mode: i64, sp: Span) -> Box<Expr> with Mut, Panic, Div, Alloc {
+    let inv = info_odd_multiplier(form.a)
     var offset = items_ginit_int(form.c, sp)
     if mode == 2 {
         let bx = info_wrap_call(make_name("wrapping_mul"), items_ginit_int(form.b, sp), items_ginit_ident(side, sp), sp)
@@ -2034,6 +2039,7 @@ fn info_recovery_params(ps: &ParamList, mode: i64) -> Box<ParamList> with Mut, A
 // HR11.7. A field of at most 64 bits touches at most two adjacent words.
 // Keep addresses and memory effects outside the pure generated functions.
 struct InfoPack {
+    transform: bool,
     count: i64,
     family: i64,
     writer: Name,
@@ -2113,7 +2119,7 @@ fn info_pack_queue(decl: Item, original: &FnDef, name: Name, writer: bool, expr:
     true
 }
 
-fn info_pack_derive(decl: Item, original: &FnDef, names: InfoPack, loss: i64) -> bool with Mut, IO, Panic, Div, Alloc {
+fn info_pack_derive(decl: Item, original: &FnDef, names: InfoPack, loss: i64, form: InfoAffine) -> bool with Mut, IO, Panic, Div, Alloc {
     let sp = (*original).span
     var mask: i64 = 0 - 1
     if loss < 64 { mask = wrapping_sub(1 << loss, 1) }
@@ -2144,7 +2150,10 @@ fn info_pack_derive(decl: Item, original: &FnDef, names: InfoPack, loss: i64) ->
     pair.args = Some(Box::new(ExprList { label: empty_name(), head: *lo, tail: Some(Box::new(last)) }))
     var writer_decl = *original
     if names.count > 0 {
+        var multiplier: i64 = 0
+        if loss < 64 { multiplier = info_odd_multiplier(form.a >> loss) }
         writer_decl.record_storage = Some(Box::new(RecordStorage {
+            transform: names.transform, scale: form.a, side: form.b, bias: form.c, multiplier: multiplier,
             width: loss, count: names.count, family: names.family }))
     }
     if !info_pack_queue(decl, &writer_decl, names.writer, true, Box::new(pair)) { return false }
@@ -2395,8 +2404,8 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                     var rhs = items_ginit_int(0, sp)
                     let modular = (*src).kind == ExprKind::ExprCall
                     var loss: i64 = 0
+                    var form = InfoAffine { ok: false, a: 0, b: 0, c: 0 }
                     if recovery {
-                        var form = InfoAffine { ok: false, a: 0, b: 0, c: 0 }
                         match stages {
                             Some(node) => { form = (*node).total }
                             None => { form = info_affine(&(*src), state, side, 0) }
@@ -2411,7 +2420,7 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                             }
                         }
                     } else if modular {
-                        let form = info_affine(&(*src), state, side, 0)
+                        form = info_affine(&(*src), state, side, 0)
                         if !form.ok || (form.a & 1) == 0 { return false }
                         rhs = info_affine_inverse(form, state, side, mode, sp)
                     } else {
@@ -2454,7 +2463,7 @@ fn info_derive(decl: Item, original: &FnDef, request: i64, target_name: Name, re
                         info_encode(&(*rhs), state, recovery)
                         print("\n")
                     }
-                    if packing.writer.len > 0 && !info_pack_derive(decl, original, packing, loss) { return false }
+                    if packing.writer.len > 0 && !info_pack_derive(decl, original, packing, loss, form) { return false }
                     if recovery && !info_queue_record(decl, original, record_name, saved) { return false }
                     let stmt = Stmt { kind: StmtKind::StmtExpr, span: sp, name: empty_name(), ty: None,
                         expr: Some(rhs), target: None, assign_op: AssignOp::AssignEq }
@@ -2640,7 +2649,7 @@ impl Parser {
                 var given_name = empty_name()
                 var target_name = empty_name()
                 var record_name = empty_name()
-                var packing = InfoPack { count: 0, family: 0, writer: empty_name(), reader: empty_name() }
+                var packing = InfoPack { transform: false, count: 0, family: 0, writer: empty_name(), reader: empty_name() }
                 if (mode == 1 || mode == 4) && parser_peek(p) == TokenKind::LParen {
                     if parser_peek_ahead(p, 1) == TokenKind::Ident &&
                        name_eq_lit(parser_name_at(p, p.pos + 1), "given") &&
@@ -2736,6 +2745,15 @@ impl Parser {
                         if name_eq_lit(mem, "bram") { packing.family = 1 }
                         else if name_eq_lit(mem, "uram") { packing.family = 2 }
                         else { p = p.storage_error("error[E439]: expected bram or uram") }
+                        p = p.advance().advance().advance().advance()
+                    }
+                    if parser_peek(p) == TokenKind::Comma &&
+                        parser_peek_ahead(p, 1) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 1), "operation") &&
+                        parser_peek_ahead(p, 2) == TokenKind::Eq &&
+                        parser_peek_ahead(p, 3) == TokenKind::Ident &&
+                        name_eq_lit(parser_name_at(p, p.pos + 3), "recover") {
+                        packing.transform = true
                         p = p.advance().advance().advance().advance()
                     }
                     if parser_peek(p) == TokenKind::RParen &&
