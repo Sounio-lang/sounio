@@ -38,6 +38,7 @@ private def natural (s : String) : P Nat := do
   unless toString n == s do throw "E315"
   return n
 private def natP : P Nat := do natural (← pop)
+/-- Parse the full decimal magnitude as Nat before applying the sign in Int. -/
 private def intP : P Int := do
   let neg ← takeIf "-"
   let n ← natP
@@ -89,6 +90,8 @@ private def trackedP : P GTy := do
     let entry := do let s ← srcP; eat ":"; return (s, ← intP)
     pure (some (← listP entry "]"))
   eat "]"
+  if let .known ks := k then
+    unless (f.getD []).all (fun (s,_) => ks.contains s) do throw "E315"
   return .kn a k f
 
 private partial def tyP : P GTy := do
@@ -279,9 +282,14 @@ end SCCore.Wire
 
 def main : List String → IO UInt32
   | [path] => do
-    let result := SCCore.Wire.checkFile (← IO.FS.readFile path)
-    IO.println (match result with
-      | .ok t => "typed " ++ SCCore.Wire.typeText t
-      | .error code => "refused " ++ code)
-    return 0
+    try
+      let result := SCCore.Wire.checkFile (← IO.FS.readFile path)
+      IO.println (match result with
+        | .ok t => "typed " ++ SCCore.Wire.typeText t
+        | .error code => "refused " ++ code)
+      return 0
+    catch err =>
+      match err with
+      | .resourceExhausted .. => IO.eprintln (toString err); return 2
+      | _ => throw err
   | _ => do IO.eprintln "usage: sc-core-check FILE.scg"; return 2

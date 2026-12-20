@@ -177,3 +177,6 @@ run_cmd do
 #print axioms SCCore.Generic.sc_sound_of_guard_success
 #print axioms SCCore.Generic.residual_trunc_counterexample
 #print axioms SCCore.Generic.impl_conditional_top_refused
+#print axioms SCCore.Generic.certified_run_safe
+#print axioms SCCore.Generic.bind_truncation_iff
+#print axioms SCCore.Generic.eval_truncation_iff

@@ -286,6 +286,9 @@ result in the job log. Headline theorems covered:
 | `SCCore.Generic.sc_sound_of_guard_success` | `SCCore` | `formal/` |
 | `SCCore.Generic.residual_trunc_counterexample` | `SCCore` | `formal/` |
 | `SCCore.Generic.impl_conditional_top_refused` | `SCCore` | `formal/` |
+| `SCCore.Generic.certified_run_safe` | `SCCore` | `formal/` |
+| `SCCore.Generic.bind_truncation_iff` | `SCCore` | `formal/` |
+| `SCCore.Generic.eval_truncation_iff` | `SCCore` | `formal/` |
 | ELF linker table of `formal/README.md` (8 theorems) | `ElfLinker` | `formal/` |
 | Type checker table of `formal/README.md` (8 theorems) | `TypeChecker` | `formal/` |
 | `Sounio.HydrogenPbox.monotone_event_equiv` | `SounioHydrogenPbox` | `formal/lean4/` |

@@ -2421,12 +2421,13 @@ def unaryPlan (op : Unary) (t : GTy) (a : Plan) : Plan :=
   | .exact => .core (.requireExact (.var 0)) a .unitArg
   | .scale c => .core (.scale c (.var 0)) a .unitArg
 
-def binaryPlan (op : Binary) (a b : Plan) : Plan :=
+def binaryPlan (op : Binary) (a b : Plan) : Option Plan :=
   match op with
-  | .pair => .pair a b
-  | .sub => .core (.sub (.var 0) (.var 1)) a b
-  | .mul n => .core (.mulk n (.var 0) (.var 1)) a b
-  | _ => .core (.add (.var 0) (.var 1)) a b
+  | .pair => some (.pair a b)
+  | .sub => some (.core (.sub (.var 0) (.var 1)) a b)
+  | .mul n => some (.core (.mulk n (.var 0) (.var 1)) a b)
+  | .add | .independentAdd => some (.core (.add (.var 0) (.var 1)) a b)
+  | .runtimeMix => none
 
 structure ModuleEnv where
   funcs : List (String × Template) := []
@@ -2462,7 +2463,7 @@ def elaborate (m : ModuleEnv) (Δ : Params) (Γ : List (String × GTy)) (p : Lis
   | .binary op a b => do
     let (t,x) ← elaborate m Δ Γ p a
     let (u,y) ← elaborate m Δ Γ p b
-    return (← binaryType p op t u, binaryPlan op x y)
+    return (← binaryType p op t u, ← orTypeError (binaryPlan op x y))
   | .app n site args a => do
     let fn ← orTypeError (m.funcs.lookup n)
     unless args.all (wellScoped Δ) do throw "E315"
@@ -2651,6 +2652,56 @@ def eval (o : Oracle) (ρ : List (String × Value)) : Instance → Run Value
     | .error _ => throw .truncation
   | .widen w a => do return w.eval (← eval o ρ a)
   | .expose _ a => eval o ρ a
+
+/-- The executed path to a residual guard. A right operand or let body is
+    reachable only after its predecessor returns a value. -/
+def GuardReached (o : Oracle) (ρ : List (String × Value)) : Instance → Prop
+  | .zero | .var _ => False
+  | .core _ _ a b | .pair a b =>
+    GuardReached o ρ a ∨ (∃ v, eval o ρ a = .ok v) ∧ GuardReached o ρ b
+  | .bind n a b =>
+    GuardReached o ρ a ∨ ∃ v, eval o ρ a = .ok v ∧ GuardReached o ((n,v)::ρ) b
+  | .proj _ a | .drop _ a | .widen _ a | .expose _ a => GuardReached o ρ a
+  | .trunc p a => GuardReached o ρ a ∨
+    ∃ v, eval o ρ a = .ok v ∧ p = .checkTerms ∧ terms (eraseVal v) ≠ []
+
+theorem bind_truncation_iff (r : Run α) (k : α → Run β) :
+    (r >>= k) = .error .truncation ↔
+      r = .error .truncation ∨ ∃ v, r = .ok v ∧ k v = .error .truncation := by
+  cases r <;> simp [bind, Except.bind]
+
+theorem eval_truncation_iff (o : Oracle) (ρ : List (String × Value)) (c : Instance) :
+    eval o ρ c = .error .truncation ↔ GuardReached o ρ c := by
+  induction c generalizing ρ with
+  | zero => simp [eval,GuardReached,Pure.pure,Except.pure]
+  | var n => simp only [eval,GuardReached]; split <;> simp
+  | bind n a b ia ib => simp only [eval,GuardReached,bind_truncation_iff,ia,ib]
+  | core p op a b ia ib =>
+    have hp (v w : Value) : runPrim o p op v w ≠ .error .truncation := by
+      unfold runPrim
+      split <;> simp
+    simp [eval,GuardReached,bind_truncation_iff,hp,ia,ib,exists_and_right]
+  | pair a b ia ib =>
+    simp [eval,GuardReached,bind_truncation_iff,ia,ib,Pure.pure,Except.pure,exists_and_right]
+  | proj first a ih =>
+    simp only [eval,GuardReached,bind_truncation_iff,ih]
+    apply or_iff_left_of_imp
+    rintro ⟨v,_,h⟩
+    cases v <;> cases h
+  | drop reason a ih =>
+    simp only [eval,GuardReached,bind_truncation_iff,ih]
+    apply or_iff_left_of_imp
+    rintro ⟨v,_,h⟩
+    cases v <;> cases h
+  | trunc plan a ih =>
+    simp only [eval,GuardReached,bind_truncation_iff,ih]
+    apply or_congr_right
+    apply exists_congr
+    intro v
+    apply and_congr_right'
+    cases plan <;> cases terms (eraseVal v) <;> simp [TruncationPlan.run,Pure.pure,Except.pure] <;> rfl
+  | widen w a ih => simp [eval,GuardReached,bind_truncation_iff,ih,Pure.pure,Except.pure]
+  | expose _ a ih => exact ih ρ
 
 /-- Closed typing at an export. Empty K can establish an empty form even when
     the inferred raw form was unknown. The entry order itself is unchanged. -/
@@ -2929,7 +2980,7 @@ theorem certify_code {occ t code r} (h : certify occ t code = .ok r) : r.code = 
   cases h
   rfl
 
-theorem sc_sound {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t) (hc : Consistent occ)
+theorem certified_run_safe {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t) (hc : Consistent occ)
     (o : Oracle) (ho : OrcOK o) : Safe (Good occ t) (run o m fuel e) := by
   cases hi : instanceOf m fuel e with
   | error err => simp [typeOf,prepareRun,hi,bind,Except.bind,Functor.map,Except.map] at ht
@@ -2944,25 +2995,52 @@ theorem sc_sound {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t) (hc : Consi
       rw [← certify_code hr]
       exact instance_sound cert.typed hc o ho (by intro n t h; simp at h)
 
+/-- R7. The third outcome carries the instantiated code and evidence that
+    evaluation reached a checkTerms guard with a nonempty runtime term list. -/
+theorem sc_sound {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t) (hc : Consistent occ)
+    (o : Oracle) (ho : OrcOK o) :
+    run o m fuel e = .error (.core .fuel) ∨
+    (∃ v, run o m fuel e = .ok v ∧ Good occ t v) ∨
+    (run o m fuel e = .error .truncation ∧
+      ∃ code, instanceOf m fuel e = .ok (t,code) ∧ GuardReached o [] code) := by
+  have hs := certified_run_safe ht hc o ho
+  cases hr : run o m fuel e with
+  | ok v => rw [hr] at hs; exact Or.inr (Or.inl ⟨v,rfl,hs⟩)
+  | error er =>
+    rw [hr] at hs
+    cases er with
+    | core er => cases er <;> first | exact Or.inl rfl | contradiction
+    | truncation =>
+      refine Or.inr (Or.inr ⟨rfl,?_⟩)
+      cases hi : instanceOf m fuel e with
+      | error err => simp [typeOf,prepareRun,hi,bind,Except.bind,Functor.map,Except.map] at ht
+      | ok pair =>
+        obtain ⟨u,code⟩ := pair
+        cases hv : certify occ u code <;>
+          simp [typeOf,prepareRun,hi,hv,bind,Except.bind,Functor.map,Except.map,
+            Pure.pure,Except.pure] at ht
+        subst t
+        exact ⟨code,rfl,(eval_truncation_iff _ _ _).mp (by simpa [run,hi] using hr)⟩
+
 theorem require_never_imprecise {m occ fuel a t} (hc : Consistent occ)
     (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel (.unary .require a) = .ok t) :
     run o m fuel (.unary .require a) ≠ .error (.core .imprecise) :=
-  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+  safe_never_core_error (certified_run_safe ht hc o ho) (by decide)
 
 theorem requireExact_never_imprecise {m occ fuel a t} (hc : Consistent occ)
     (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel (.unary .exact a) = .ok t) :
     run o m fuel (.unary .exact a) ≠ .error (.core .imprecise) :=
-  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+  safe_never_core_error (certified_run_safe ht hc o ho) (by decide)
 
 theorem consistent_never_conflict {m occ fuel e t} (hc : Consistent occ)
     (o : Oracle) (ho : OrcOK o) (ht : typeOf m occ fuel e = .ok t) :
     run o m fuel e ≠ .error (.core .conflict) :=
-  safe_never_core_error (sc_sound ht hc o ho) (by decide)
+  safe_never_core_error (certified_run_safe ht hc o ho) (by decide)
 
 theorem sc_sound_of_guard_success {m occ fuel e t} (ht : typeOf m occ fuel e = .ok t)
     (hc : Consistent occ) (o : Oracle) (ho : OrcOK o) (hg : run o m fuel e ≠ .error .truncation) :
     run o m fuel e = .error (.core .fuel) ∨ ∃ v, run o m fuel e = .ok v ∧ Good occ t v := by
-  have h := sc_sound ht hc o ho
+  have h := certified_run_safe ht hc o ho
   cases he : run o m fuel e with
   | ok v => rw [he] at h; exact Or.inr ⟨v,rfl,h⟩
   | error er =>
