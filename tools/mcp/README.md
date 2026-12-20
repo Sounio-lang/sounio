@@ -25,6 +25,43 @@ Tool calls return both MCP text content and `structuredContent`. The text conten
 keeps the prompt's shell examples simple; `structuredContent` lets typed MCP
 clients consume the result without reparsing JSON text.
 
+## Protocol compatibility
+
+The stdio server is dual-era:
+
+- **Modern MCP (`2026-07-28`)**: clients may probe `server/discover`, then send
+  self-contained requests carrying the required
+  `_meta["io.modelcontextprotocol/protocolVersion"]` and
+  `_meta["io.modelcontextprotocol/clientCapabilities"]` fields
+  (`clientInfo` is optional but must be an object with string `name` and
+  `version` when supplied). There is no
+  initialization handshake.
+- **Legacy MCP (`2025-11-25`)**: clients may continue to call `initialize` and
+  use the handshake-based flow. `_meta` without modern protocol keys — for
+  example a bare `progressToken` — stays on the legacy path.
+
+`server/discover` reports both supported revisions. Unsupported modern versions
+receive `UnsupportedProtocolVersionError` (`-32022`) with the supported list.
+Every tool descriptor includes JSON Schema 2020-12 `inputSchema` and
+`outputSchema`; `tools/call` arguments are validated against the advertised
+`inputSchema` for both eras — the schemas are era-independent, so a
+schema-validating client and a direct wire client observe the same acceptance
+decision. Malformed arguments receive `-32602` without invoking the tool,
+unknown methods receive `-32601`, and tool execution failures use
+`isError: true`. Modern `ping` returns `resultType: complete`.
+
+Modern list/read results carry the 2026-07-28 cache contract: `ttlMs: 0` (no
+freshness promise) with `cacheScope: public` for the static listings
+(`tools/list`, `resources/list`, `resources/templates/list`) and
+`cacheScope: private` for `resources/read`. Legacy results are unchanged.
+Omitted optional tool arguments keep their defaults, but an explicit JSON
+`null` is not an omission: it is rejected with `-32602` for every non-nullable
+typed argument. Integral floats such as `timeout_sec: 45.0` satisfy integer
+fields and are normalized, preserving the requested value. When `sounio_check`
+cannot resolve its source path, the error result still carries the full output
+shape and a shared-schema-valid `diagnostic_envelope` (a best-effort `file://`
+URI of the requested path and normalized diagnostic records).
+
 ## Tools
 
 ### `sounio_check`
