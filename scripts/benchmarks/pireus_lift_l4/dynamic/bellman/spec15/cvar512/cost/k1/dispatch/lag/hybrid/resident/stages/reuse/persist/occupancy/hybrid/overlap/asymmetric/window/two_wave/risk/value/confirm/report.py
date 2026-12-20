@@ -1,0 +1,180 @@
+"""Reconstruct causal actions, verify disjointness, bootstrap matched whole sequences."""
+import csv
+import json
+from hashlib import sha256
+from pathlib import Path
+from statistics import median
+import numpy as np
+
+arms=['Masked','B','Serial','Lagged','D','Risk232','Value10','Value20','Value30','ValueW232']
+online=['Lagged','Masked']+arms[5:]
+modes=['Masked']+arms[5:]
+model=json.loads(Path('model.json').read_text())
+risk=json.loads(Path('prior.json').read_text())
+assert model['lut']==risk['lut']
+
+def save(name,rows):
+    with open(name+'.csv','w') as f:
+        out=csv.DictWriter(f,fieldnames=rows[0],lineterminator='\n')
+        out.writeheader()
+        for r in rows:
+            out.writerow({k:round(float(v),6) if isinstance(v,(float,np.floating)) else v for k,v in r.items()})
+
+def predict(x,b):
+    if b:
+        return [(0,0)]*6
+    t=model['tree']
+    while 'j' in t:
+        t=t['left' if x[t['j']]<=t['x'] else 'right']
+    gains=[min(t['mean_us'][i],t['mean_us'][i+5]) for i in range(5)]
+    gain=max(gains)
+    w=model['widths'][gains.index(gain)]
+    s=round(max(0,gain-10)*1000)
+    a=[w if gain>threshold else 0 for threshold in (10,20,30)]
+    a.append(232 if t['action']==232 else 0)
+    assert a[1]==a[2]==a[3] and a[0]==t['action']
+    t=risk['tree']
+    while 'j' in t:
+        t=t['left' if x[t['j']]<=t['x'] else 'right']
+    return [(s,0),(t['score'],t['widths'][1])]+[(s,v) for v in a]
+
+def audit():
+    p=Path(__file__).resolve().parent
+    for line in Path('protocol.sha').read_text().splitlines():
+        digest,name=line.split()
+        assert sha256((p/name).read_bytes()).hexdigest()==digest
+    for line in Path('frozen.sha').read_text().splitlines():
+        digest,name=line.split()
+        if name!='generateNew':
+            assert sha256(Path(name).read_bytes()).hexdigest()==digest
+    log=Path('confirm.log').read_text().splitlines()
+    manifest=Path('tested.sha').read_text()
+    assert manifest.startswith(Path('confirm.sha').read_text()) and log[-1]=='PASS'
+    assert all(line.split()[1]+': OK' in log for line in manifest.splitlines())
+    new,=[s.split() for s in log if s.startswith('fresh ')]
+    n=int(new[1])
+    seeds=[int(r['seed']) for r in csv.DictReader(open('confirmpanel.csv'))]
+    assert seeds==sorted(set(seeds)) and len(seeds)==n
+    assert set((s-7471104)//1048576 for s in seeds)==set(range(1664,1728))
+    controls={21835:357,n:int(new[3].split('=')[1])}
+    expected=[]
+    for count in controls:
+        for u in range(len(arms)):
+            expected.append((count,u,0,-1))
+            guesses=([0,1]+[0]*5 if u==0 or u>=5 else [0,1] if u==3 else [0] if u==2 else [])
+            expected.extend((count,u,g,b) for g in guesses for b in (0,1))
+    schedule=[]
+    checks,rows,claims=[],[],{}
+    full=0
+    used=set()
+    members=[]
+    seqs=set()
+    for line in log:
+        f=line.split()
+        if f[0]=='sequence':
+            assert len(rows)==len(schedule) and not claims
+            seq,hot,cold,*ids=map(int,f[1:])
+            assert seq not in seqs and 0<=seq<48 and min(hot,cold)>0
+            assert hot+cold==len(ids)==len(set(ids)) and not used.intersection(ids)
+            seqs.add(seq)
+            used.update(ids)
+            members.extend(dict(sequence=seq,seed=seeds[k],eligible=int(i<hot)) for i,k in enumerate(ids))
+            g=seq%2
+            d=2**(1+(seq%12)//2)
+            schedule.extend((g,d,phase,i) for phase in range(7)
+                            for i in range(-3 if g and phase else 0,d))
+        if f[0]=='rollback':
+            guess,force,count,u,steps,route,k=map(int,f[1:])
+            assert steps==250 and k==controls[count] and k>0
+            checks.append((count,u,guess,force))
+        if f[0]=='risk':
+            m,h,b,score,w,first,final,ns,nw,ctrl=map(int,f[1:])
+            assert w in (0,32,58,116,232,464) and h in (0,1) and b in (0,1)
+            if h or w or not b:
+                assert first==(0 if h else w or 1488)
+            assert final==(first if b else 1488)
+            if ctrl:
+                full+=1
+            else:
+                assert m not in claims
+                claims[m]=(h,b,score,w,ns,nw)
+        if f[0]!='batch':
+            continue
+        g,d,phase,i,pct,align,e,active,path,votes,hits,compact,prev=map(int,f[1:14])
+        assert (g,d,phase,i)==schedule[len(rows)]
+        if phase==i==0:
+            last=run=0
+            prior=[(0,0)]*6
+        assert last==prev and path in (0,1)
+        raw=list(map(float,f[14:]))
+        assert len(raw)==100 and min(raw)>0
+        t=[median(raw[j:j+10]) for j in range(0,100,10)]
+        kind='steady' if i>0 else 'initial' if not phase else 'ramp' if g else 'abrupt'
+        row=dict(sequence=seq,gradual=g,dwell=d,phase=phase,age=i,kind=kind,
+                 votes=votes,hits=hits,transition='BD'[prev]+'BD'[path],
+                 oracle=min(t[4],t[1]),chosen=t[4] if path else t[1],**dict(zip(arms,t)))
+        dv=votes-old_e if run else 0
+        dh=hits-old_h if run else 0
+        run=run+1 if path==prev else 1
+        old_e,old_h,last=votes,hits,path
+        after=predict([votes,hits,dv,run,model['lut'][hits*129+votes],dh],path)
+        for m,name in enumerate(modes):
+            assert claims.pop(m)==(prev,path,*prior[m],*after[m])
+            row[name+'_width']=prior[m][1]
+        prior=after
+        rows.append(row)
+    assert sorted(expected)==sorted(checks) and not claims and full==180
+    assert len(rows)==len(schedule)==7488 and len(seqs)==48 and used==set(range(n))
+    assert sum(x['eligible'] for x in members)==int(new[2].split('=')[1])
+    assert sum(r['kind']=='ramp' for r in rows)==576
+    print('PASS',len(checks),'rollback controls',controls,len(rows),'paired batches')
+    save('members',members)
+    return rows
+
+rows=audit()
+save('batches',rows)
+# Draw whole sequences with replacement inside dwell x transition shape.
+rng=np.random.default_rng(43649)
+weights=np.empty((20000,48),dtype=float)
+for i in range(12):
+    weights[:,i::12]=rng.multinomial(4,[.25]*4,size=len(weights))
+weights=np.vstack((np.ones(48),weights))
+assert np.all(weights.reshape(-1,4,12).sum(axis=1)==4)
+def ci(a):
+    lo,hi=np.quantile(a[1:],[.025,.975])
+    return dict(estimate=a[0],lower=lo,upper=hi)
+
+summary,contrasts,groups,actions=[],[],[],[]
+for group in ['all','ramp']:
+    data=[r for r in rows if group=='all' or r['kind']=='ramp']
+    counts=np.bincount([r['sequence'] for r in data],minlength=48)
+    def means(k):
+        sums=np.bincount([r['sequence'] for r in data],weights=[r[k] for r in data],minlength=48)
+        return (weights@sums)/(weights@counts)
+    oracle=means('oracle')
+    ts={name:means(name) for name in online}
+    for name,t in ts.items():
+        for metric,arr in [('us',t),('Mps',65536/t),('regret_us',t-oracle)]:
+            summary.append(dict(group=group,arm=name,metric=metric,**ci(arr)))
+        for ref in ['Lagged','Masked','Risk232','Value10']:
+            if name==ref: continue
+            for metric,arr in [('saved_us',ts[ref]-t),('gain_Mps',65536/t-65536/ts[ref])]:
+                contrasts.append(dict(group=group,arm=name,ref=ref,metric=metric,**ci(arr)))
+        if name not in modes[1:]: continue
+        for w in [None,232,464]:
+            chosen=[r for r in data if r[name+'_width'] and (w is None or r[name+'_width']==w)]
+            if not chosen: continue
+            actions.append(dict(group=group,arm=name,width=w or 'any',n=len(chosen),
+                sequences=len(set(r['sequence'] for r in chosen)),
+                BD=sum(r['transition']=='BD' for r in chosen),
+                BB=sum(r['transition']=='BB' for r in chosen),
+                saved_masked_ms=sum(r['Masked']-r[name] for r in chosen)/1000,
+                saved_lagged_ms=sum(r['Lagged']-r[name] for r in chosen)/1000))
+    for i in range(48):
+        rs=[r for r in data if r['sequence']==i]
+        if not rs: continue
+        groups.append(dict(group=group,sequence=i,n=len(rs),**{k:sum(r[k] for r in rs) for k in online+['oracle','chosen']}))
+save('summary',summary)
+save('paired',contrasts)
+save('sequences',groups)
+save('actions',actions)
