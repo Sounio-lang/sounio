@@ -531,7 +531,7 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
             sc_need("(")
             src = sc_node(SC_AUTHOR,n,sc_int(),0)
             sc_need(")")
-        } else { sc_need("quantity") }
+        } else { let quantity_token = sc_need("quantity") }
         sc_need(")")
         return sc_node(SC_K,0,sc_cons(src,0),sc_cons(sc_node(SC_TERM,src,1,0),0))
     }
@@ -580,4 +580,251 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
     if sc_is(name,"fst") { return SC_A[arg] }
     if sc_is(name,"snd") { return SC_B[arg] }
     sc_fail(315)
+}
+
+fn sc_function() -> i64 with Mut, Panic, Div, IO, Alloc {
+    let name = sc_take()
+    if sc_lookup(SC_FUNCTIONS,name) != 0 { return sc_fail(315) }
+    sc_need("<")
+    var params: i64 = 0
+    var vars: i64 = 0
+    while SC_ERROR == 0 {
+        let uid = SC_CURSOR
+        let formal = sc_take()
+        if sc_lookup(vars,formal) != 0 { return sc_fail(315) }
+        var bounds: i64 = 0
+        if sc_eat(":") {
+            while SC_ERROR == 0 {
+                let bound = sc_take()
+                if !sc_is(bound,"Precise") && sc_lookup(SC_BOUNDS,bound) == 0 { return sc_fail(315) }
+                bounds = sc_join_list(bounds,sc_cons(bound,0))
+                if !sc_eat("+") { break }
+            }
+        }
+        let rigid = sc_node(SC_RIGID,uid,bounds,0)
+        vars = sc_bind(vars,formal,rigid)
+        params = sc_join_list(params,sc_cons(rigid,0))
+        if !sc_eat(",") { break }
+    }
+    sc_need(">")
+    sc_need("(")
+    let x = sc_take()
+    sc_need(":")
+    let input = sc_type(vars,0)
+    sc_need(")")
+    sc_need("=")
+    let output = sc_expr(vars,sc_bind(0,x,input),-2)
+    SC_FUNCTIONS = sc_bind(SC_FUNCTIONS,name,sc_node(SC_FUNCTION,params,input,output))
+    1
+}
+
+fn sc_bound() -> i64 with Mut, Panic, Div, IO, Alloc {
+    let name = sc_take()
+    if sc_is(name,"Precise") || sc_lookup(SC_BOUNDS,name) != 0 { return sc_fail(315) }
+    sc_need("{")
+    var methods: i64 = 0
+    while SC_ERROR == 0 {
+        let method = sc_take()
+        if sc_lookup(methods,method) != 0 { return sc_fail(315) }
+        sc_need(":")
+        let input = sc_type(0,1)
+        sc_need("-")
+        sc_need(">")
+        var output = SC_TRACKED
+        if !sc_eat("tracked") { output = sc_type(0,1) }
+        var contract: i64 = 0
+        if sc_at(";") && sc_is(SC_TOKEN[SC_CURSOR+1],"contract") {
+            SC_CURSOR = SC_CURSOR + 2
+            contract = sc_take()
+            if output != SC_TRACKED { return sc_fail(315) }
+        }
+        let sig = sc_node(SC_SIGNATURE,input,output,contract)
+        methods = sc_bind(methods,method,sig)
+        if !sc_eat(";") { break }
+    }
+    sc_need("}")
+    SC_BOUNDS = sc_bind(SC_BOUNDS,name,methods)
+    1
+}
+
+fn sc_body(sig: i64, head: i64, input: i64, x: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let result = sc_expr(0,sc_bind(0,x,input),-2)
+    if SC_ERROR != 0 { return 0 }
+    if SC_B[sig] != SC_TRACKED {
+        let expected = sc_replace(SC_B[sig],SC_SELF,head)
+        if !sc_matches(expected,result) { return sc_fail(315) }
+    } else {
+        if SC_TAG[result] != SC_K { return sc_fail(315) }
+        let view = sc_contract_view(SC_C[sig],input)
+        if SC_A[view] == 0 && SC_A[result] != 0 { return sc_fail(315) }
+        if SC_B[view] == 0 && SC_B[result] != 0 { return sc_fail(315) }
+    }
+    result
+}
+
+fn sc_impl(x: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let bound = sc_take()
+    let methods = sc_lookup(SC_BOUNDS,bound)
+    if methods == 0 { return sc_fail(315) }
+    sc_need("for")
+    let head = sc_type(0,2)
+    let dicts = sc_lookup(SC_IMPLS,bound)
+    if sc_lookup(dicts,head) != 0 { return sc_fail(315) }
+    sc_need("{")
+    var entries: i64 = 0
+    while SC_ERROR == 0 {
+        let method = sc_take()
+        let sig = sc_lookup(methods,method)
+        if sig == 0 || sc_lookup(entries,method) != 0 { return sc_fail(315) }
+        sc_need("=")
+        let start = SC_CURSOR
+        let tophead = sc_replace(head,SC_HEAD,sc_top())
+        let input = sc_replace(SC_A[sig],SC_SELF,tophead)
+        sc_body(sig,head,input,x)
+        if SC_ERROR != 0 { return 0 }
+        var reduced = input
+        if head != tophead && sc_is(SC_C[sig],"PreservesNoK") {
+            let lowhead = sc_replace(head,SC_HEAD,sc_node(SC_K,-1,0,-1))
+            reduced = sc_replace(SC_A[sig],SC_SELF,lowhead)
+            SC_CURSOR = start
+            sc_body(sig,head,reduced,x)
+            if SC_ERROR != 0 { SC_ERROR = 315
+                return 0 }
+        }
+        entries = sc_bind(entries,method,sc_node(SC_SIGNATURE,input,reduced,start))
+        if !sc_eat(";") { break }
+    }
+    sc_need("}")
+    var p = methods
+    while p != 0 {
+        if sc_lookup(entries,SC_A[p]) == 0 { return sc_fail(315) }
+        p = SC_C[p]
+    }
+    SC_IMPLS = sc_bind(SC_IMPLS,bound,sc_bind(dicts,head,entries))
+    1
+}
+
+fn sc_global_knights() -> i64 with Mut, Panic, Div, IO, Alloc {
+    var table: i64 = 0
+    var x: i64 = 0
+    while SC_CURSOR <= SC_COUNT && SC_ERROR == 0 {
+        let tok = sc_take()
+        if sc_is(tok,"x") { x = tok }
+        if sc_is(tok,"knight") {
+            sc_need("(")
+            let n = sc_int()
+            let lo = sc_field()
+            let hi = sc_field()
+            let interval = sc_node(SC_PAIR,lo,hi,0)
+            let old = sc_lookup(table,n)
+            if lo > hi || (old != 0 && old != interval) { return sc_fail(314) }
+            table = sc_bind(table,n,interval)
+        }
+    }
+    SC_CURSOR = 1
+    x
+}
+
+fn sc_print_token(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    var j: i64 = 0
+    while j < SC_LENGTH[t] {
+        print_char(SC_BYTES[SC_START[t]+j] as i64)
+        j = j + 1
+    }
+    0
+}
+fn sc_print_source(s: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    let kind = SC_TAG[s]
+    if kind == SC_Q { print("q") }
+    if kind == SC_I { print("i") }
+    if kind == SC_AUTHOR { print("a") }
+    if kind == SC_FRESH { print("r") }
+    print_int(SC_A[s])
+    if kind == SC_FRESH {
+        print("[")
+        var p = SC_B[s]
+        while p > 0 {
+            print_int(SC_A[p])
+            p = SC_B[p]
+            if p != 0 { print(",") }
+        }
+        print("]")
+    }
+    if kind == SC_I || kind == SC_AUTHOR { print(".")
+        print_int(SC_B[s]) }
+    if kind == SC_I { print(".")
+        print_int(SC_C[s]) }
+    0
+}
+fn sc_print_list(list: i64, form: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if list < 0 { print("?")
+        return 0 }
+    if form { print("[") } else { print("{") }
+    var p = list
+    while p > 0 {
+        let item = SC_A[p]
+        if form {
+            sc_print_source(SC_A[item])
+            print(":")
+            print_int(SC_B[item])
+        } else { let printed = sc_print_source(item) }
+        p = SC_B[p]
+        if p != 0 { print(",") }
+    }
+    if form { print("]") } else { print("}") }
+    0
+}
+fn sc_print_type(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+    if t == SC_NUM { print("num") }
+    if SC_TAG[t] == SC_PAIR {
+        print("(")
+        sc_print_type(SC_A[t])
+        print(",")
+        sc_print_type(SC_B[t])
+        print(")")
+    }
+    if SC_TAG[t] == SC_DISCARD {
+        print("D(")
+        sc_print_token(SC_A[t])
+        print(")")
+    }
+    if SC_TAG[t] == SC_K {
+        print("K[")
+        sc_print_list(SC_A[t],false)
+        print(";")
+        sc_print_list(SC_B[t],false)
+        print(";")
+        sc_print_list(SC_C[t],true)
+        print("]")
+    }
+    0
+}
+
+// The standalone entry point emits a single wire verdict, including its LF.
+pub fn sc_lint_file(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
+    SC_COUNT = 0
+    SC_CURSOR = 1
+    SC_USED = 10
+    SC_ERROR = 0
+    SC_BOUNDS = 0
+    SC_IMPLS = 0
+    SC_FUNCTIONS = 0
+    sc_lex(path)
+    let x = sc_global_knights()
+    while !sc_at("run") && SC_ERROR == 0 {
+        if sc_eat("fn") { sc_function() }
+        else if sc_eat("bound") { sc_bound() }
+        else if sc_eat("impl") { sc_impl(x) }
+        else { sc_fail(315) }
+    }
+    sc_need("run")
+    let result = sc_expr(0,0,0)
+    if SC_CURSOR <= SC_COUNT { sc_fail(315) }
+    if SC_ERROR != 0 {
+        print("refused E")
+        print_int(SC_ERROR)
+    } else { print("typed ")
+        let printed = sc_print_type(result) }
+    print("\n")
+    0
 }
