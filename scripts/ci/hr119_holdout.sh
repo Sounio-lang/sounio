@@ -18,12 +18,21 @@ cp "$1.native.cpp" "$1/packed_uram.cpp"
 if (( $# == 2 )); then
     PYTHONPATH=scripts/ci python3 -B - "$1" "$2" <<'PY'
 import json
+from fractions import Fraction
 from pathlib import Path
 import sys
 from hr118_audit import audit
 
 report = audit(Path(sys.argv[1]), Path(sys.argv[2]), 16385, 9)
+def rank(name):
+    cells = report["variants"][name]["vivado_ooc"]
+    pressure = Fraction(cells["RAMB36E2"] - 1, 2687) + Fraction(cells["URAM288"], 1280)
+    return pressure, cells["LUT"]
+
 report["selection"] = "packed_uram"
+report["mapped_order"] = sorted(report["variants"], key=rank)
+if report["mapped_order"][0] != report["selection"]:
+    raise ValueError("prediction disagrees with mapped ranking")
 report["layout"] = json.loads(Path(sys.argv[1], "layout.json").read_text())
 print(json.dumps(report, indent=2))
 PY
