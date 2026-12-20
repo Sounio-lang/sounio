@@ -1,0 +1,170 @@
+--- waves.cpp
++++ risk.cpp
+@@ -1,3 +1,4 @@
++#include "score.hpp"
+ #include "sweep_reference.hpp"
+ 
+ // The parent table stores B time minus D time in microseconds.
+@@ -20,7 +21,7 @@
+                           {90,false},{5,false}};
+ 
+ int main(){
+-    constexpr int num=9,reps=9,passes=warm+reps+1;
++    constexpr int num=7,reps=9,passes=warm+reps+1;
+     setbuf(stdout,nullptr);
+     ifstream in("policy");
+     Point point;
+@@ -67,8 +68,10 @@
+         gated[k]=load(name);
+         inspect(gated[k++],name,32);
+     }
+-    // W32, B, Serial, W464, D, W58, Lagged, W116, W232.
+-    constexpr int widths[num]={32,0,0,464,0,58,0,116,232};
++    // Risk32, B, Serial, Risk232, D, Adaptive, Lagged
++    constexpr int mode[num]={0,-1,-1,1,-1,2,-1};
++    unsigned h[3][6]{};
++    CUfunction predict=load("Predict");
+     int grid[2][2]{};
+     CUfunction directD[2][2];
+     for(int ctrl:{0,1}){
+@@ -96,10 +99,10 @@
+     assert(sms==58 && grid[1][0]==464 && grid[1][1]==464);
+     for(int c:{0,1}){
+         string suffix=to_string(c?250:16);
+-        wave[c]=load("Wave"+suffix);
+-        resume[c]=load("Resume"+suffix);
+-        assert(inspect(wave[c],"Wave"+suffix,64)>=464);
+-        assert(inspect(resume[c],"Resume"+suffix,64)==grid[1][c]);
++        wave[c]=load("RiskB"+suffix);
++        resume[c]=load("ContinueB"+suffix);
++        assert(inspect(wave[c],"RiskB"+suffix,64)>=464);
++        assert(inspect(resume[c],"ContinueB"+suffix,64)==grid[1][c]);
+     }
+     LOAD(cuStreamCreate);LOAD(cuStreamWaitEvent);
+     CUstream probe;
+@@ -110,8 +113,8 @@
+     CUdeviceptr scratch,bqueue,history[num]{},next[num]{};
+     CHECK(cuMemAlloc(&scratch,65536*80*8));
+     CHECK(cuMemAlloc(&bqueue,1025*4));
+-    for(int u:{0,3,5,6,7,8}){
+-        CHECK(cuMemAlloc(&history[u],4));CHECK(cuMemAlloc(&next[u],4));
++    for(int u:{0,3,5,6}){
++        CHECK(cuMemAlloc(&history[u],24));CHECK(cuMemAlloc(&next[u],24));
+     }
+     unsigned last=0;
+ 
+@@ -131,7 +134,7 @@
+     vector<I> result(limit*80);
+     vector<unsigned> slots(limit+1);
+     vector<int> cold;
+-    mt19937 rng(20602397);
++    mt19937 rng(20603483);
+     auto batch=[&](int n,int dwell,int phase,int age,bool gradual,int steps){
+         bool control=steps==250;
+         int cfg=5124,stride=control?280:48,offset=control?275:41;
+@@ -192,17 +195,20 @@
+         // Replay all arms from the same previous-batch decision. Only the
+         // final audit advances GPU history. No readback selects a live arm.
+         if(control || (phase==0 && age==0)){
+-            for(int u:{0,3,5,6,7,8})CHECK(cuMemsetD32Async(history[u],0,1,stream));
++            for(int u:{0,3,5,6})CHECK(cuMemsetD32Async(history[u],0,6,stream));
+             last=0;
++            for(auto &row:h)for(auto &v:row)v=0;
+         }
+         unsigned prediction=last;
+-        for(int it=control?passes-1:0;it<passes+4*int(control);it++)for(int j=0;j<num;j++){
++        for(int it=control?passes-1:0;it<passes+8*int(control);it++)for(int j=0;j<num;j++){
+             int u=(it+j+phase+age+4)%num;
+             int trial=it-passes;
+             int force=trial<0?-1:trial%2;
++            int m=mode[u];
++            bool risk=m>=0;
+             bool concurrent=u==0 || u==3 || u>=5;
+-            if(force>=0 && trial>=(concurrent?4:u==2?2:0))continue;
+-            unsigned guess=!concurrent?0u:trial>=0?unsigned(trial/2):prediction;
++            if(force>=0 && trial>=(risk?8:concurrent?4:u==2?2:0))continue;
++            unsigned guess=!concurrent?0u:trial>=0?unsigned(trial/2==1):prediction;
+             bool verify=it>=passes-1,live=u==2 || concurrent,hybrid=live;
+             // Host predictions are used for verification and the diagnostic arm only.
+             bool packed=u==4 || (u!=1 && (force>=0?force:fields[0]));
+@@ -227,8 +233,11 @@
+                 CHECK(cuMemsetD32Async(record,0,12,stream));
+                 CHECK(cuMemsetD32Async(smallCounts,0,4,stream));
+                 {
+-                    if(control && trial>=0)CHECK(cuMemsetD32Async(record+8,guess,1,stream));
+-                    else CHECK(cuMemcpyDtoDAsync(record+8,history[u],4,stream));
++                    if(control && trial>=0){
++                        CHECK(cuMemsetD32Async(record+8,guess,1,stream));
++                        if(trial>=4)CHECK(cuMemsetD32Async(record+12,trial<6?32:232,1,stream));
++                    }
++                    else CHECK(cuMemcpyDtoDAsync(record+8,history[u],risk?12:4,stream));
+                 }
+                 CHECK(cuEventRecord(forked,stream));
+                 CHECK(cuStreamWaitEvent(probe,forked,0));
+@@ -237,18 +246,21 @@
+                 CHECK(cuMemsetD32Async(bqueue,0,1,stream));
+                 CHECK(cuMemsetD32Async(queue,0,1,stream));
+                 auto op=spec[control];
+-                if(widths[u]){
+-                    // Each block takes one tile. Snapshot the cursor only in untimed audits.
+-                    kernel(wave[control],widths[u],64,bArgs);
++                if(risk){
++                    kernel(wave[control],464,64,bArgs);
+                     if(verify)CHECK(cuMemcpyDtoDAsync(record+40,bqueue,4,stream));
+                 }
+                 else kernel(op[0],grid[1][control],64,bArgs);
+                 kernel(op[1],n/32,32,dArgs);
+                 CHECK(cuStreamWaitEvent(stream,published,0));
+-                kernel(widths[u]?resume[control]:op[2],grid[1][control],64,bArgs);
++                kernel(risk?resume[control]:op[2],grid[1][control],64,bArgs);
+                 kernel(op[3],n/32,32,dArgs);
+                 kernel(op[4],n/32,32,dArgs);
+-                CHECK(cuMemcpyDtoDAsync(next[u],record,4,stream));
++                if(risk){
++                    // Predict t+1 from completed t. Charge this launch even on the last replay.
++                    void *inputs[]={&record,&history[u],&next[u],&m};
++                    kernel(predict,1,1,inputs);
++                }else CHECK(cuMemcpyDtoDAsync(next[u],record,4,stream));
+             }else{
+                 if(live){
+                     CHECK(cuMemsetD32Async(record,0,8,stream));
+@@ -289,12 +301,24 @@
+                 if(concurrent){
+                     assert(rec[2]==guess && rec[8]==1+rec[0]);
+                     assert(rec[9]==(guess==rec[0]?2:rec[0]));
+-                    if(widths[u]){
+-                        unsigned issued;
+-                        CHECK(cuMemcpyDtoH(&issued,bqueue,4));
+-                        assert(rec[10]==(guess?0u:unsigned(widths[u])));
+-                        assert(issued==(packed?rec[10]:unsigned(tiles+grid[1][control])));
+-                        printf("waves %d %u %u %u %u %u\n",widths[u],guess,rec[0],rec[10],issued,control);
++                    if(risk){
++                        unsigned cursor,actualNext[6],want[6]={rec[0],0,0,rec[5],rec[6],1};
++                        CHECK(cuMemcpyDtoH(&cursor,bqueue,4));
++                        CHECK(cuMemcpyDtoH(actualNext,next[u],24));
++                        auto prev=h[m];
++                        unsigned width=trial>=4?(trial<6?32:232):prev[1];
++                        assert(rec[3]==width && rec[4]==prev[2]);
++                        if(rec[0]==prev[0])want[5]+=prev[5];
++                        if(!rec[0])want[2]=score(rec[5],rec[6],prev[5]?int(rec[5])-int(prev[3]):0,
++                            want[5],prev[5]?int(rec[6])-int(prev[4]):0,m,want[1]);
++                        for(int j=0;j<6;j++){
++                            assert(actualNext[j]==want[j]);
++                            if(!control)prev[j]=want[j];
++                        }
++                        if(width || guess)assert(rec[10]==(guess?0:width));
++                        if(packed)assert(cursor==rec[10]);
++                        else assert(cursor==1488 && rec[10]==(guess?0:width?width:1488));
++                        printf("risk %d %u %u %u %u %u %u %u %u %d\n",m,guess,rec[0],rec[4],width,rec[10],cursor,want[2],want[1],control);
+                     }
+                     if(!control)swap(history[u],next[u]);
+                 }
+@@ -337,7 +361,7 @@
+         last=fields[0];
+ 
+         if(!fields[0])assert(compact[0]==compact[1] && compact[1]==compact[2] && compact[2]==compact[3]);
+-        if(!fields[0])assert(compact[1]==compact[5] && compact[1]==compact[6] && compact[1]==compact[7] && compact[1]==compact[8]);
++        if(!fields[0])assert(compact[1]==compact[5] && compact[1]==compact[6]);
+         printf(" %d %u",compact[1],prediction);
+         for(auto &arm:times){
+             assert(arm.size()==reps);
