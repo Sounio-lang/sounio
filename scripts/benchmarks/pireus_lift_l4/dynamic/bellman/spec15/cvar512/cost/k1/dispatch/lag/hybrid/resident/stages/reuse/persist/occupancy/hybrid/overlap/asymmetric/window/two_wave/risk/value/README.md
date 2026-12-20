@@ -72,3 +72,25 @@ D, then five widths (development) or Value (validation). Frozen model
 SHA-256 binds the development CSV. Full 250-step controls override each
 width and path for coverage. The 16-step workload uses separate
 poisoned-buffer replays to audit state, traces and predictor history.
+
+## Exploratory fixed-slack run
+
+In another clean build directory, copy the primary validation valuepanel
+to firstpanel. Run the following after the primary model is frozen.
+Use a new set of panels. The source tree, leaf estimates and the
+10 µs margin are unchanged. Only the empirical error discount is removed.
+
+```bash
+bash "$v/slack.sh"
+bash protocol/build.sh ../batches.csv
+bash protocol/panels.sh 2>&1 | tee panels.log
+bash protocol/run.sh
+python3 protocol/report.py
+```
+
+Run the primary and development reports from their respective receipt
+directories. For the secondary receipt, generate the protocol with
+slack.sh in a temporary directory, then run that protocol's report.py
+from the slack receipt directory. From the primary receipt, run
+`python3 "$v/compare.py"` to check tree identity, development provenance,
+seed disjointness and paired savings (positive favors Value).

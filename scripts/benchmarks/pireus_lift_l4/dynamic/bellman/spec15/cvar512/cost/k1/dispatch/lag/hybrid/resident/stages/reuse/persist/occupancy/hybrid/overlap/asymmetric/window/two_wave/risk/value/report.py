@@ -122,6 +122,6 @@ for k in ['all','ramp','BD','BB','DB','DD','BD_real','BB_real','flagged','unflag
         summary.append(dict(group=k,arm=name,n=len(group),mean_us=t,Mps=65536/t,
             vs_lagged_us=t-avg('Lagged'),vs_masked_us=t-avg('Masked'),
             selection_us=avg('selection'),total_us=t-avg('oracle'),
-            true_flags=sum(bool(r['width']) and r['transition']=='BD' for r in group),
-            false_flags=sum(bool(r['width']) and r['transition']=='BB' for r in group)))
+            true_flags=sum(name=='Value' and bool(r['width']) and r['transition']=='BD' for r in group),
+            false_flags=sum(name=='Value' and bool(r['width']) and r['transition']=='BB' for r in group)))
 save('summary',summary)
