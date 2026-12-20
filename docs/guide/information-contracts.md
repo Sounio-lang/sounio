@@ -464,3 +464,51 @@ python3 -B tools/ir/packed_layout.py 5 1048576
 python3 -B tools/ir/packed_layout.py 5 131 --sounio
 python3 -B tools/ir/bench_packed.py
 ```
+
+## HR11.8 · Sequential recovery storage on the U250
+
+The [HLS lowering](../../tools/ir/packed_hls.py) consumes one named
+`SIO_PACK_V1` channel from a successful Madaros check and Lean audit.
+It derives d from the checked header. The user supplies only the function
+name and frame length (1 through 2^24). This is an external consumer of
+Madaros certificates. The existing `souc compile -t fpga-u250` path is
+unchanged.
+
+The top `records(in, out)` accepts one 64-bit carrier per record and
+returns each low d-bit field in a 64-bit carrier. Supply saved tags,
+not original states. It implements storage between save and undo.
+It writes one complete frame in increasing order, then reads that
+frame in increasing order. Separate input and output buffers must
+each hold N words. The AXI traffic stays at one input and one output
+word per record. Only the internal organization changes.
+
+* The conventional control uses one element per tag. HLS may infer a
+  narrower memory because it can see the mask.
+* The packed variant forwards an unfinished word in a register. Bits
+  above the cursor are zero, so OR inserts the next masked tag. A full
+  word commits once. Any spill becomes the next prefix. The last partial
+  word commits after the loop. The reader fetches adjacent words from
+  opposite banks and substitutes zero beyond the final word.
+* The [Lean proof](../../formal/SCInformationForward.lean) shows the
+  empty prefix, inductive prefix invariant, local equivalence to the
+  certified writer, immediate decoding and separation of adjacent banks.
+  The proof assumes sequential writes to fresh storage. It does not cover
+  arbitrary updates, the full array schedule, C++ emission or RTL.
+
+Use the HR11.3 environment with a rebuilt HR11.7-capable Madaros.
+The first command runs the local checks. For the reference experiment,
+choose a fresh destination and run the generated scripts on a Vitis
+2025.1 host. Mapping performs out-of-context synthesis only.
+
+```bash
+bash scripts/ci/hr118_gate.sh
+python3 -B tools/ir/packed_hls.py tests/fixtures/hr117/packed.sio pipeline 16387 /tmp/hr118
+(cd /tmp/hr118 && bash run.sh && bash map.sh)
+bash scripts/ci/hr118_gate.sh /tmp/hr118
+```
+
+The last command compares regenerated inputs with the experiment,
+checks II for both loops and compares every serialized RTL output
+against an independent oracle. Each iteration operates on one tag.
+The two phases are sequential, so one tag per cycle in each loop
+corresponds to at most half that rate for a complete write/read pair.
