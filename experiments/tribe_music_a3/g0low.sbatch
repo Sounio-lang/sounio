@@ -6,10 +6,11 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --chdir=/tmp
-#SBATCH --time=83:00:00
+#SBATCH --time=12:00:00
 #SBATCH --output=/orangefs/training/claude/tribe-music/a3-g0low/sio/job-%j.log
-# Initial predictions: pilot < 90 min, 16 GiB. Full < 5 days, 16 GiB.
-# Pilot-based full prediction: 3218 minutes, under 4827 minutes and 16 GiB RSS on 16 CPUs.
+# Amendment 1: 480 replicates at 5 CPU minutes each = 40 CPU hours, ideal 2.5 h.
+# Based on measured 16-worker pilot and the first-replicate barrier, predict
+# 5.5 h simulation plus 30 min VC and setup; under 8 h and 16 GiB batch RSS.
 set -euo pipefail
 work=/tmp/g0low-sio-$SLURM_JOB_ID
 out=/orangefs/training/claude/tribe-music/a3-g0low/sio
@@ -28,37 +29,46 @@ src=experiments/tribe_music_a3/g0low.sio
 ./bin/souc build "$src" -o "$work/g0low"
 ./g0low --unit
 [[ ${2:-unit} == unit ]] && exit 0
-if [[ $2 == pilot ]]; then
-    ./bin/souc check experiments/tribe_music_a3/q4.sio
-    ./bin/souc build experiments/tribe_music_a3/q4.sio -o "$work/q4"
-    export G0S_CXX_TAR="$out/fixture-compiler.tar"
-    bash experiments/tribe_music_a3/q4_refusals.sh
-    ./g0low vc /orangefs/training/claude/tribe-music/a3-q4/synthetic "$work/vc.tsv"
-    test "$(wc -l < vc.tsv)" -eq 21
-    cp vc.tsv "$out/vc-synthetic.tmp"
-    mv "$out/vc-synthetic.tmp" "$out/vc-synthetic.tsv"
-    reps=2
-elif [[ $2 == full ]]; then
-    reps=200
-else exit 2
-fi
+[[ $2 == full ]]
 mkdir rows
-export work
-for ((c=0;c<24;++c)); do for ((r=0;r<reps;++r)); do echo "$c $r"; done; done |
- xargs -n2 -P "$SLURM_CPUS_PER_TASK" bash -ec './g0low sim "$1" "$2" > "$(printf "rows/%02d-%03d" "$1" "$2")"' _
-{
- printf 'cell\trep'
- for region in ALL AUD; do for e in E0 ET EL ED N1 N2 N3 N4 N5 TX TXI; do printf '\t%s.%s' "$region" "$e"; done; done
- printf '\tALL.iself\tALL.iothers\tAUD.iself\tAUD.iothers\tJ1\tJ2\tJ3\tJ4\tJ5\n'
- cat rows/*
-} > merged
-awk -F '\t' -v n="$reps" 'NF!=33 {exit 1} NR>1 && ($1!=int((NR-2)/n) || $2!=(NR-2)%n) {exit 1} NR>1 {for(i=3;i<=NF;i++) if($i!~/^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && !(i>=29 && $i=="NA")) exit 1} END {if(NR!=24*n+1)exit 1}' merged
-if [[ $2 == full ]]; then
-    awk -F "\t" 'NR==1 || $2<2' merged > repeated.tsv
-    cmp "$out/pilot.tsv" repeated.tsv
-fi
-name=results
-[[ $2 == pilot ]] && name=pilot
-cp merged "$out/$name.tmp"
-mv "$out/$name.tmp" "$out/$name.tsv"
-sha256sum "$out/$name.tsv"
+run_rows() {
+    xargs -n2 -P "$SLURM_CPUS_PER_TASK" bash -ec '
+        file=$(printf "rows/%02d-%03d" "$1" "$2")
+        ./g0low sim "$1" "$2" > "$file" || exit 255
+    ' _
+}
+publish_rows() {
+    local n=$1 name=$2
+    {
+        printf 'cell\trep'
+        for region in ALL AUD; do
+            for e in E0 ET EL ED N1 N2 N3 N4 N5 TX TXI; do printf '\t%s.%s' "$region" "$e"; done
+        done
+        printf '\tALL.iself\tALL.iothers\tAUD.iself\tAUD.iothers\tJ1\tJ2\tJ3\tJ4\tJ5\tK1\tK2\tK3\tK4\n'
+        cat rows/*
+    } > merged
+    awk -F '\t' -v n="$n" 'NF!=37 {exit 1} NR>1 && ($1!=int((NR-2)/n) || $2!=(NR-2)%n) {exit 1} NR>1 {for(i=3;i<=NF;i++) if($i!~/^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ && !(i>=29 && $i=="NA")) exit 1} END {if(NR!=24*n+1)exit 1}' merged
+    if [[ $n == 2 ]]; then
+        cut -f1-33 merged > old-columns
+        cmp old-columns "$out/pilot-43373.tsv"
+    fi
+    cp merged "$out/$name.$SLURM_JOB_ID.tmp"
+    mv "$out/$name.$SLURM_JOB_ID.tmp" "$out/$name.tsv"
+    sha256sum "$out/$name.tsv"
+}
+# Hard barrier: all 24 replicate-zero rows finish before any replicate-one task.
+for r in 0 1; do
+    for ((c=0;c<24;++c)); do echo "$c $r"; done | run_rows
+    if [[ $r == 0 ]]; then publish_rows 1 rep0; else publish_rows 2 pilot; fi
+done
+./bin/souc check experiments/tribe_music_a3/q4.sio
+./bin/souc build experiments/tribe_music_a3/q4.sio -o "$work/q4"
+export G0S_CXX_TAR="$out/fixture-compiler.tar"
+bash experiments/tribe_music_a3/q4_refusals.sh
+./g0low vc /orangefs/training/claude/tribe-music/a3-q4/synthetic "$work/vc.tsv"
+test "$(wc -l < vc.tsv)" -eq 25
+head -21 vc.tsv | cmp - "$out/vc-synthetic-43373.tsv"
+cp vc.tsv "$out/vc-synthetic.$SLURM_JOB_ID.tmp"
+mv "$out/vc-synthetic.$SLURM_JOB_ID.tmp" "$out/vc-synthetic.tsv"
+for ((r=2;r<20;++r)); do for ((c=0;c<24;++c)); do echo "$c $r"; done; done | run_rows
+publish_rows 20 results

@@ -26,14 +26,14 @@ NR > 1 {
         insert(reg*5+5,$(base+1)-$base)
     }
     for (j=1; j<=5; j++) insert(10+j,$(28+j))
-    if ($2==199) {
+    if ($2==19) {
         printf "| %d |",$1
         for (k=1; k<=15; k++) {
             n=count[k]
-            if (!n) printf " NA (0/200) |"
+            if (!n) printf " NA (0/20) |"
             else {
                 printf " %.17g",(ordered[k,int((n+1)/2)]+ordered[k,int((n+2)/2)])/2
-                if (n<200) printf " (%d/200)",n
+                if (n<20) printf " (%d/20)",n
                 printf " |"
             }
         }
