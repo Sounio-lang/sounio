@@ -35,7 +35,7 @@ Each row checks one complete module, including its unused items.
 | G0_reused_noise | Var and Apply preserve the operand. Independent addition sees q1 in both A sets. |
 | G0_runtime_mix | Var and Apply preserve the operand. Runtime scalar mixing fails at the explicit surface boundary. |
 | G1_view_omitted | Impl checks the result. Abstract and Method export the declared approximation; Apply retains it. |
-| G1_view_NoK | Impl checks the result. Abstract and Method export the declared approximation; Apply retains it. |
+| G1_view_NoK | Gauss has empty K. NoK hides A and exports empty K with the known empty raw form, which Apply preserves. |
 | G1_view_Exact | Impl checks the result. Opaque has unknown sets, violating Exact before Abstract. |
 | G1_omitted_require | Method hides A and hides K. require tests K or a released form. |
 | G1_omitted_requireExact | Method hides A and hides K. requireExact tests both sets for emptiness. |
@@ -51,4 +51,5 @@ Each row checks one complete module, including its unused items.
 | G1_conditional_bad | Impl sees num as input so empty K is mandatory. Knight violates it. |
 | G1_sealed_concrete | Var meets the ordinary signature exactly. Method seals the tracked result, forgetting both sets and the form. |
 | G0_form_order | Apply forwards q2. Sub appends its negation; set union deduplicates q2, while the raw form retains both entries. |
-| G1_two_methods | Impl proves NoK for one. Method selects distinct holes and Pair preserves the two approximations through Apply. |
+| G1_two_methods | Gauss proves NoK for one, giving unknown A, empty K and the empty list. The omitted contract on two hides both sets and its form. Pair and Apply preserve the views in order. |
+| G1_NoK_release | NoK contributes [] to Add. Sub leaves K={q2} with raw list [q2:1,q2:-1]. Quantity release sums to zero, so Require gives num. The former unknown form would propagate through Add and Sub and refuse E314. |

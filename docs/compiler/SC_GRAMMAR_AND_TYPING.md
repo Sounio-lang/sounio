@@ -220,9 +220,11 @@ Only item binders introduce type variables. A bare variable admits Var, Let, for
 | tracked result contract | caller sees (A,K,f) | impl must prove from its inferred tracked result |
 |---|---|---|
 | omitted | (U,U,none) | any tracked result |
-| NoK | (U,∅,none) | K = ∅ |
+| NoK | (U,∅,some []) | K = ∅ |
 | Exact | (∅,∅,some []) | A = K = ∅ (empty K excludes all runtime Knightian terms) |
 | PreservesNoK | NoK when the input is num, discarded or tracked with empty K, otherwise omitted | same conditional obligation using the declared instantiated input |
+
+Empty K excludes every runtime Knightian term, including a term with coefficient zero. The raw Knightian list is therefore exactly empty for NoK and for the successful PreservesNoK branch.
 
 The conditional is evaluated during template checking and its branch is frozen. A rigid input gives no empty-K evidence. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
 
