@@ -351,15 +351,33 @@ pub fn pinn_fractional_1comp_sanity(store: &!ParameterStore, optimizer: &!AdamSt
     let alpha = 0.8
     let n = 40 as usize
     let dt = 24.0 / ((n - 1 as usize) as f64)
+    // The target curve is fixed throughout training. Reuse the loss only
+    // when Adam produces exactly the same parameter on successive steps.
+    var target: [f64; 40] = [0.0; 40]
+    var i = 0 as usize
+    while i < n {
+        target[i] = fractional_decay_ml(c0, k_true, (i as f64) * dt, alpha)
+        i = i + 1 as usize
+    }
     var step: usize = 0 as usize
     var loss = 1.0
-    var l2 = 1.0
+    var previous_k = 0.0
+    var data_loss = 0.0
     while step < 5000 as usize {
         let k = param_store_param_value(store, param_idx, 0 as usize)
-        let data = fractional_loss_only(k, k_true, c0, alpha, n, dt)
+        if step == 0 as usize || k != previous_k {
+            var sum = 0.0
+            i = 0 as usize
+            while i < n {
+                let diff = fractional_decay_ml(c0, k, (i as f64) * dt, alpha) - target[i]
+                sum = sum + diff * diff
+                i = i + 1 as usize
+            }
+            data_loss = sum / (n as f64)
+            previous_k = k
+        }
         let param_err = k - k_true
-        loss = pinn_train_step_scalar(store, optimizer, param_idx, data.loss + param_err * param_err, 2.0 * param_err, 10.0)
-        l2 = data.l2
+        loss = pinn_train_step_scalar(store, optimizer, param_idx, data_loss + param_err * param_err, 2.0 * param_err, 10.0)
         step = step + 1 as usize
     }
     let final_data = fractional_loss_only(param_store_param_value(store, param_idx, 0 as usize), k_true, c0, alpha, n, dt)
@@ -476,6 +494,22 @@ pub fn pinn_full_fractional_mlp_train() -> D6FullIntegrationResult with Alloc, I
         i = i + 1 as usize
     }
 
+    // Both passes use the same fixed 50-point Caputo operator.
+    var coefficients: [f64; 2500] = [0.0; 2500]
+    i = 1 as usize
+    while i < n {
+        var m = 0 as usize
+        while m <= i {
+            coefficients[i * n + m] = d6_full_caputo_coeff(i, m, alpha, dt)
+            m = m + 1 as usize
+        }
+        i = i + 1 as usize
+    }
+
+    // Keep the forward activations until this epoch's backward pass.
+    var activation1: [f64; 3200] = [0.0; 3200]
+    var activation2: [f64; 3200] = [0.0; 3200]
+    var activation3: [f64; 3200] = [0.0; 3200]
     var loss0 = 0.0
     var loss500 = 0.0
     var loss1000 = 0.0
@@ -503,6 +537,9 @@ pub fn pinn_full_fractional_mlp_train() -> D6FullIntegrationResult with Alloc, I
                 let a1 = pinn_tanh(w1[j] * t + b1[j])
                 let a2 = pinn_tanh(w2[j] * a1 + b2[j])
                 let a3 = pinn_tanh(w3[j] * a2 + b3[j])
+                activation1[i * hidden + j] = a1
+                activation2[i * hidden + j] = a2
+                activation3[i * hidden + j] = a3
                 out = out + w4[j] * a3
                 j = j + 1 as usize
             }
@@ -527,14 +564,14 @@ pub fn pinn_full_fractional_mlp_train() -> D6FullIntegrationResult with Alloc, I
             var deriv = 0.0
             var m: usize = 0 as usize
             while m <= i {
-                deriv = deriv + d6_full_caputo_coeff(i, m, alpha, dt) * y[m]
+                deriv = deriv + coefficients[i * n + m] * y[m]
                 m = m + 1 as usize
             }
             let resid = deriv + k_phys * y[i]
             phys_loss = phys_loss + resid * resid
             m = 0 as usize
             while m <= i {
-                let coeff = d6_full_caputo_coeff(i, m, alpha, dt)
+                let coeff = coefficients[i * n + m]
                 gy[m] = gy[m] + lambda_phys * 2.0 * resid * coeff / ((n - 1 as usize) as f64)
                 m = m + 1 as usize
             }
@@ -575,9 +612,9 @@ pub fn pinn_full_fractional_mlp_train() -> D6FullIntegrationResult with Alloc, I
             gb4_acc = gb4_acc + go
             j = 0 as usize
             while j < hidden {
-                let a1 = pinn_tanh(w1[j] * t + b1[j])
-                let a2 = pinn_tanh(w2[j] * a1 + b2[j])
-                let a3 = pinn_tanh(w3[j] * a2 + b3[j])
+                let a1 = activation1[i * hidden + j]
+                let a2 = activation2[i * hidden + j]
+                let a3 = activation3[i * hidden + j]
                 gw4[j] = gw4[j] + go * a3
                 let gz3 = go * w4[j] * (1.0 - a3 * a3)
                 gw3[j] = gw3[j] + gz3 * a2

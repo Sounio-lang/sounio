@@ -1,0 +1,1 @@
+The AArch64 lean_single backend now uses the supplied heap pointer for indexed write_i64 and write_f64 stores. Struct methods that borrow their receiver now operate on the original value, so mutations such as HeapI64Vec.push persist after the call. Rebuild affected AArch64 programs with the corrected compiler.

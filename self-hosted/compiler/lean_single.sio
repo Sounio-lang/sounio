@@ -3894,7 +3894,8 @@ fn emit_store_to_pointer_offset_a64(lslot: i64, byte_off: i64, target_ty: i64, t
 fn fill_repeat_struct_array_slots_a64(dst_start: i64, field_hash: i64) with Mut, Panic, Div {
     let nslots = arr_storage_slots(field_hash)
     let elem_hash = arr_hash_elem_hash(field_hash)
-    if elem_hash != 0 {
+    // A raw pointer carries a type hash but repeats the address itself.
+    if elem_hash != 0 && arr_hash_elem_ty(field_hash) != 11 {
         let elem_nslots = struct_like_nslots(elem_hash)
         if elem_nslots > 0 {
             let src_slot = NEXT_SLOT
@@ -8241,8 +8242,9 @@ fn scan_type(p0: i64) with IO, Mut, Panic, Div {
     }
     if TK[p as usize] == 41 {
         p = p + 1
-        // Nested array type: [[T; N]; M] — recurse for inner element type
-        if TK[p as usize] == 41 {
+        // Scan the entire element type for nested arrays and raw pointers.
+        // Otherwise the struct parser treats mut and the pointee as fields.
+        if TK[p as usize] == 41 || TK[p as usize] == 19 {
             scan_type(p)
             let inner_ty = SCAN_TY
             let inner_hash = SCAN_TY_HASH
@@ -11044,7 +11046,7 @@ fn release_call_arg_borrows(from_n: i64) with Mut {
     var ri: i64 = from_n
     while ri < CALL_ARG_BORROW_N {
         let rvi = CALL_ARG_BORROW_VI[ri as usize]
-        if rvi >= 0 && rvi < 1024 {
+        if rvi >= 0 && rvi < local_cap() {
             if CALL_ARG_BORROW_EXCL[ri as usize] != 0 {
                 if VAR_BORROW_EXCL[rvi as usize] > 0 {
                     VAR_BORROW_EXCL[rvi as usize] = VAR_BORROW_EXCL[rvi as usize] - 1
@@ -13354,7 +13356,8 @@ fn emit_store_to_pointer_offset_x86(lslot: i64, byte_off: i64, target_ty: i64, t
 fn fill_repeat_struct_array_slots_x86(dst_start: i64, field_hash: i64) with Mut, Panic, Div {
     let nslots = arr_storage_slots(field_hash)
     let elem_hash = arr_hash_elem_hash(field_hash)
-    if elem_hash != 0 {
+    // A raw pointer carries a type hash but repeats the address itself.
+    if elem_hash != 0 && arr_hash_elem_ty(field_hash) != 11 {
         let elem_nslots = struct_like_nslots(elem_hash)
         if elem_nslots > 0 {
             let src_slot = NEXT_SLOT
@@ -15251,7 +15254,7 @@ fn emit_write_i64_a64() with Mut {
     em32(0xAA0003EA)   // mov x10, x0 (value)
     emit_pop_x1_a64()  // x1 = index
     emit_pop_x0_a64()  // x0 = ptr
-    em32(0xF82178AA)   // str x10, [x0, x1, lsl #3]
+    em32(0xF821780A)   // str x10, [x0, x1, lsl #3]
 }
 
 fn emit_write_f64_a64() with Mut {
@@ -15259,7 +15262,7 @@ fn emit_write_f64_a64() with Mut {
     em32(0xAA0003EA)   // mov x10, x0 (f64 bits)
     emit_pop_x1_a64()  // x1 = index
     emit_pop_x0_a64()  // x0 = ptr
-    em32(0xF82178AA)   // str x10, [x0, x1, lsl #3]
+    em32(0xF821780A)   // str x10, [x0, x1, lsl #3]
 }
 
 // arg_count: load argc from the saved stack pointer
@@ -15283,15 +15286,28 @@ fn emit_get_arg() with Mut {
 }
 
 fn emit_str_len() with Mut {
-    // rax = string ptr; count until null byte
-    em(0x48); em(0x89); em(0xc1)  // mov rcx, rax (ptr)
-    em(0x48); em(0x31); em(0xc0)  // xor rax, rax (count=0)
-    let top = CL
-    em(0x80); em(0x3c); em(0x01); em(0x00)  // cmp byte [rcx+rax], 0
-    em(0x74); em(0x04)  // je done (+4)
-    em(0x48); em(0xff); em(0xc0)  // inc rax
-    em(0xeb); em(0xf5 as i64 & 0xFF)  // jmp top (relative back)
-    // done: rax = length
+    // Align forward byte by byte. An aligned SSE2 load never straddles a
+    // page, even when the terminator is the last byte of a readable page.
+    // Preserve rdx and leave the input pointer in rcx as before.
+    em(0x48); em(0x89); em(0xc1)  // mov rcx, rax
+    em(0x52)                       // push rdx
+    em(0xa8); em(0x0f)             // align: test al, 15
+    em(0x74); em(0x0a)             // jz scan
+    em(0x80); em(0x38); em(0x00)   // cmp byte [rax], 0
+    em(0x74); em(0x21)             // je done
+    em(0x48); em(0xff); em(0xc0)   // inc rax
+    em(0xeb); em(0xf2)             // jmp align
+    em(0x66); em(0x0f); em(0xef); em(0xed)  // scan: pxor xmm5, xmm5
+    em(0x66); em(0x0f); em(0x74); em(0x28)  // pcmpeqb xmm5, [rax]
+    em(0x66); em(0x0f); em(0xd7); em(0xd5)  // pmovmskb edx, xmm5
+    em(0x85); em(0xd2)             // test edx, edx
+    em(0x75); em(0x06)             // jnz found
+    em(0x48); em(0x83); em(0xc0); em(0x10)  // add rax, 16
+    em(0xeb); em(0xea)             // jmp scan
+    em(0x0f); em(0xbc); em(0xd2)   // found: bsf edx, edx
+    em(0x48); em(0x01); em(0xd0)   // add rax, rdx
+    em(0x48); em(0x29); em(0xc8)   // done: sub rax, rcx
+    em(0x5a)                       // pop rdx
 }
 
 fn emit_print_char_x86() with Mut {
@@ -47349,8 +47365,33 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                 let mfi = fn_find_method(fns, fne, recv_h)
                 if mfi >= 0 {
                     EP = EP + 1; EP = EP + 1
-                    // TODO: Add auto-borrow for ARM64 (see x86_64 version)
-                    materialize_aggregate_expr_a64()
+                    // A struct value already leaves its address in x0. Copying it
+                    // here would send mutations through &!self to a temporary.
+                    scan_fnsig_param_type(FN_SIG[mfi as usize], 0)
+                    var receiver_loan: i64 = -1
+                    if EXPR_TY == 6 && SCAN_TY == 10 {
+                        if ref_hash_mut(SCAN_TY_HASH) != 0 && LAST_EXPR_VAR_IDX >= 0 {
+                            let vi = LAST_EXPR_VAR_IDX
+                            if VAR_TY[vi as usize] != 10 {
+                                if VAR_BORROW_COUNT[vi as usize] > 0 {
+                                    tc_linear_violation(method_tok, "cannot call &!self method: receiver is already borrowed as shared")
+                                }
+                                if VAR_BORROW_EXCL[vi as usize] > 0 {
+                                    tc_linear_violation(method_tok, "cannot call &!self method: exclusive borrow already active on receiver")
+                                }
+                                VAR_BORROW_EXCL[vi as usize] = VAR_BORROW_EXCL[vi as usize] + 1
+                                if IN_CALL_ARGS != 0 && CALL_ARG_BORROW_N < 32 {
+                                    CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
+                                    CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 1
+                                    CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
+                                } else {
+                                    receiver_loan = vi
+                                }
+                            }
+                        }
+                    } else {
+                        materialize_aggregate_expr_a64()
+                    }
                     emit_push_a64()
                     var margc: i64 = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
@@ -47369,6 +47410,9 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                     PATCH_COUNT = PATCH_COUNT + 1
                     em32(0x94000000)
                     emit_add_sp_bytes_a64(a64_margs_drop)
+                    if receiver_loan >= 0 {
+                        VAR_BORROW_EXCL[receiver_loan as usize] = VAR_BORROW_EXCL[receiver_loan as usize] - 1
+                    }
                     EXPR_TY = FN_RET_TY[mfi as usize]
                     EXPR_TY_HASH = FN_RET_HASH[mfi as usize]
                     // The result of a method call carries the unit of its RETURN
