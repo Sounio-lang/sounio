@@ -1,5 +1,8 @@
 (* sc_lint_ml FILE.scg: print `typed <TYPE>` or `refused <CODE>`.
-   Exit 0 on either verdict; 2 on a malformed file or bad usage. *)
+   Exit 0 on either verdict; 2 on a malformed file or bad usage.
+   With SC_LINT_TRACE=1, a refusal also prints to stderr
+   the line of lint.ml whose rule raised it, to audit that a code was reached for the
+   intended reason (E315 in particular is shared by many rules). *)
 
 let read_file path =
   let ic = open_in_bin path in
@@ -9,6 +12,7 @@ let read_file path =
   s
 
 let () =
+  let trace = Sys.getenv_opt "SC_LINT_TRACE" = Some "1" in
   match Sys.argv with
   | [| _; path |] ->
     (match Reader.parse (read_file path) with
@@ -21,7 +25,9 @@ let () =
      | file ->
        (match Lint.check_file file with
         | t -> print_string ("typed " ^ Lint.pr_ty t ^ "\n")
-        | exception Lint.Refused code -> print_string ("refused " ^ code ^ "\n")))
+        | exception Lint.Refused code ->
+          if trace then Printf.eprintf "refused at lint.ml:%d\n" !Lint.refused_at;
+          print_string ("refused " ^ code ^ "\n")))
   | _ ->
     prerr_endline "usage: sc_lint_ml FILE.scg";
     exit 2

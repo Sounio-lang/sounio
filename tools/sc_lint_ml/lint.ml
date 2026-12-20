@@ -5,8 +5,11 @@ open Ast
 
 exception Refused of string
 
-let refuse c = raise (Refused c)
-let e315 () = refuse "E315"
+(* Line of lint.ml whose rule refused, for SC_LINT_TRACE audits only. *)
+let refused_at = ref 0
+
+let refuse line c = refused_at := line; raise (Refused c)
+let e315 line = refuse line "E315"
 
 (* ---------- sets, forms, liveness (section 4) ---------- *)
 
@@ -142,7 +145,7 @@ let rec rep h k =
   | HD r -> D r
   | HKnow -> k
   | HPair (a, b) -> Pair (rep a k, rep b k)
-  | HClosedK -> e315 ()
+  | HClosedK -> e315 __LINE__
 
 (* ---------- environment ---------- *)
 
@@ -158,21 +161,21 @@ type ctx = {
   path : int list * bool;             (* current call path, innermost first; symbolic tail flag *)
 }
 
-let binders ctx a = try List.assoc a ctx.tps with Not_found -> e315 ()
+let binders ctx a = try List.assoc a ctx.tps with Not_found -> e315 __LINE__
 let has_precise ctx a = List.mem "Precise" (binders ctx a)
 
 let rec check_ty ctx ~self_ok t =
   match t with
   | Num -> ()
   | TV a -> ignore (binders ctx a)
-  | Seal _ -> e315 ()
-  | Self -> if not self_ok then e315 ()
+  | Seal _ -> e315 __LINE__
+  | Self -> if not self_ok then e315 __LINE__
   | Pair (a, b) -> check_ty ctx ~self_ok a; check_ty ctx ~self_ok b
-  | D r -> if r = "" then e315 ()
+  | D r -> if r = "" then e315 __LINE__
   | K (_, k, f) ->
     (* annotation sources in a known raw form must belong to K *)
     (match k, f with
-     | Known ks, FSome l -> if not (List.for_all (fun (s, _) -> List.mem s ks) l) then e315 ()
+     | Known ks, FSome l -> if not (List.for_all (fun (s, _) -> List.mem s ks) l) then e315 __LINE__
      | _ -> ())
 
 (* Precise at a closed explicit type argument. *)
@@ -229,24 +232,24 @@ let src_of s = function
 let neg = function
   | Num -> Num
   | K (a, k, f) -> K (a, k, fscale (-1) f)
-  | _ -> e315 ()
+  | _ -> e315 __LINE__
 
 let add ta tb =
   match ta, tb with
   | Num, Num -> Num
   | Num, (K _ as t) | (K _ as t), Num -> t
   | K (a1, k1, f1), K (a2, k2, f2) -> K (join a1 a2, join k1 k2, fconcat f1 f2)
-  | _ -> e315 ()
+  | _ -> e315 __LINE__
 
 let rec typeof ctx e =
   match e with
   | Lit _ -> Num
   | Knight (s, lo, hi, id) ->
-    if lo > hi then e315 ();
+    if lo > hi then e315 __LINE__;
     let h = src_of s id in
     K (empty, Known [h], FSome [(h, 1)])
   | Gauss (s, _) -> K (Known [Q s], empty, FSome [])
-  | Var x -> (try List.assoc x ctx.gam with Not_found -> e315 ())
+  | Var x -> (try List.assoc x ctx.gam with Not_found -> e315 __LINE__)
   | Let (x, e1, e2) ->
     let t1 = typeof ctx e1 in
     typeof { ctx with gam = (x, t1) :: ctx.gam } e2
@@ -257,13 +260,13 @@ let rec typeof ctx e =
   | Sub (a, b) ->
     let ta = typeof ctx a in
     let tb = typeof ctx b in
-    (match ta with Num | K _ -> () | _ -> e315 ());
+    (match ta with Num | K _ -> () | _ -> e315 __LINE__);
     add ta (neg tb)
   | Scale (c, a) ->
     (match typeof ctx a with
      | Num -> Num
      | K (s1, s2, f) -> K (s1, s2, fscale c f)
-     | _ -> e315 ())
+     | _ -> e315 __LINE__)
   | Mul (n, a, b) ->
     let ta = typeof ctx a in
     let tb = typeof ctx b in
@@ -279,78 +282,78 @@ let rec typeof ctx e =
          let k = if k1 = empty && k2 = empty then empty else join (join k1 k2) fr in
          K (a, k, if f1 = FSome [] && f2 = FSome [] then FSome [] else FNone)
        end
-     | _ -> e315 ())
+     | _ -> e315 __LINE__)
   | PairE (a, b) ->
     let ta = typeof ctx a in
     let tb = typeof ctx b in
     Pair (ta, tb)
-  | Fst a -> (match typeof ctx a with Pair (x, _) -> x | _ -> e315 ())
-  | Snd a -> (match typeof ctx a with Pair (_, y) -> y | _ -> e315 ())
+  | Fst a -> (match typeof ctx a with Pair (x, _) -> x | _ -> e315 __LINE__)
+  | Snd a -> (match typeof ctx a with Pair (_, y) -> y | _ -> e315 __LINE__)
   | Opaque a -> ignore (typeof ctx a); ktop
   | Require a ->
     (match typeof ctx a with
      | Num | D _ -> Num
      | K (_, k, f) ->
        let ok = k = empty || (match f with FSome l -> not (live l) | FNone -> false) in
-       if ok then Num else refuse "E314"
-     | TV x -> if has_precise ctx x then Num else refuse "E314"
-     | Seal _ -> refuse "E314"
-     | Pair _ | Self -> e315 ())
+       if ok then Num else refuse __LINE__ "E314"
+     | TV x -> if has_precise ctx x then Num else refuse __LINE__ "E314"
+     | Seal _ -> refuse __LINE__ "E314"
+     | Pair _ | Self -> e315 __LINE__)
   | RequireExact a ->
     (match typeof ctx a with
      | Num -> Num
-     | D _ -> refuse "E352"
-     | K (s1, s2, _) -> if s1 = empty && s2 = empty then Num else refuse "E230"
-     | TV _ | Seal _ -> refuse "E230"
-     | Pair _ | Self -> e315 ())
+     | D _ -> refuse __LINE__ "E352"
+     | K (s1, s2, _) -> if s1 = empty && s2 = empty then Num else refuse __LINE__ "E230"
+     | TV _ | Seal _ -> refuse __LINE__ "E230"
+     | Pair _ | Self -> e315 __LINE__)
   | Call (f, site, targs, arg) ->
-    let fi = try List.assoc f !fns with Not_found -> e315 () in
-    if List.length targs <> List.length fi.tparams then e315 ();
+    let fi = try List.assoc f !fns with Not_found -> e315 __LINE__ in
+    if List.length targs <> List.length fi.tparams then e315 __LINE__;
     List.iter (check_ty ctx ~self_ok:false) targs;
     List.iter2
-      (fun (_, bs) t -> List.iter (fun b -> if not (evidence ctx b t) then e315 ()) bs)
+      (fun (_, bs) t -> List.iter (fun b -> if not (evidence ctx b t) then e315 __LINE__) bs)
       fi.tparams targs;
     let ta = typeof ctx arg in
     let m = List.map2 (fun (pn, _) t -> (pn, t)) fi.tparams targs in
-    if ta <> subst m fi.pty then e315 ();
+    if ta <> subst m fi.pty then e315 __LINE__;
     (* path replacement first, then type substitution: fresh tails scope
        over results built by the body, never over imported argument types *)
     subst m (rp_ty (site :: fst ctx.path, snd ctx.path) fi.rty)
   | Meth (b, mn, disp, arg) ->
-    let ms = try List.assoc b !bounds with Not_found -> e315 () in
-    let md = try List.find (fun md -> md.mname = mn) ms with Not_found -> e315 () in
+    let ms = try List.assoc b !bounds with Not_found -> e315 __LINE__ in
+    let md = try List.find (fun md -> md.mname = mn) ms with Not_found -> e315 __LINE__ in
     let result self_ty op =
       match md.res with
       | Some rt -> seal (subst_self rt self_ty)
       | None -> view ctx md.contract op in
     (match disp with
      | DKnow ->
-       if not (List.mem (b, HKnow) !impls) then e315 ();
+       if not (List.mem (b, HKnow) !impls) then e315 __LINE__;
        let ta = typeof ctx arg in
-       if not (match_know_input md.inp ta) then e315 ();
+       if not (match_know_input md.inp ta) then e315 __LINE__;
        result ktop ta
      | DTy t ->
        check_ty ctx ~self_ok:false t;
        (match t with
-        | TV a -> if not (List.mem b (binders ctx a)) then e315 ()
+        | TV a -> if not (List.mem b (binders ctx a)) then e315 __LINE__
         | _ when closed t ->
-          if not (List.exists (fun (b', h) -> b' = b && match_head h t) !impls) then e315 ()
-        | _ -> e315 ());
+          if not (List.exists (fun (b', h) -> b' = b && match_head h t) !impls) then e315 __LINE__
+        | _ -> e315 __LINE__);
        let ta = typeof ctx arg in
-       if ta <> subst_self md.inp t then e315 ();
+       if ta <> subst_self md.inp t then e315 __LINE__;
        result t ta)
   | Drop (a, r) ->
-    (match typeof ctx a with Num | K _ | D _ -> () | _ -> e315 ());
-    (match r with Some s when s <> "" -> D s | _ -> refuse "E351")
+    (match typeof ctx a with Num | K _ | D _ -> () | _ -> e315 __LINE__);
+    (match r with Some s when s <> "" -> D s | _ -> refuse __LINE__ "E351")
   | Trunc (a, m) ->
     let t = typeof ctx a in
-    (match t with Num | K _ | D _ -> () | _ -> e315 ());
+    (match t with Num | K _ | D _ -> () | _ -> e315 __LINE__);
     (match m with
      | Some "declared" -> t
-     | Some _ -> refuse "E353"
+     | Some _ -> refuse __LINE__ "E353"
      | None ->
        (match t with
-        | K (s1, s2, _) when nonempty s1 || nonempty s2 -> refuse "E350"
+        | K (s1, s2, _) when nonempty s1 || nonempty s2 -> refuse __LINE__ "E350"
         | _ -> t))
   | IndAdd (a, b) ->
     let ta = typeof ctx a in
@@ -358,13 +361,13 @@ let rec typeof ctx e =
     (match ta, tb with
      | K (Known x, _, _), K (Known y, _, _) when not (List.exists (fun s -> List.mem s y) x) ->
        add ta tb
-     | _ -> refuse "E230")
+     | _ -> refuse __LINE__ "E230")
   | RtMix (a, b) ->
     let ta = typeof ctx a in
     let tb = typeof ctx b in
     (match ta, tb with
-     | K _, Num -> refuse "E313"
-     | _ -> e315 ())
+     | K _, Num -> refuse __LINE__ "E313"
+     | _ -> e315 __LINE__)
 
 (* ---------- global Knight consistency (checked first) ---------- *)
 
@@ -388,7 +391,7 @@ let check_knights (f : file) =
   let all = knights all f.run in
   List.iter
     (fun (s, lo, hi) ->
-       List.iter (fun (s', lo', hi') -> if s = s' && (lo, hi) <> (lo', hi') then refuse "E314") all)
+       List.iter (fun (s', lo', hi') -> if s = s' && (lo, hi) <> (lo', hi') then refuse __LINE__ "E314") all)
     all
 
 (* ---------- items ---------- *)
@@ -396,11 +399,11 @@ let check_knights (f : file) =
 let distinct l = List.length (List.sort_uniq compare l) = List.length l
 
 let check_fn name tps x pty body =
-  if List.mem_assoc name !fns then e315 ();
-  if not (distinct (List.map fst tps)) then e315 ();
+  if List.mem_assoc name !fns then e315 __LINE__;
+  if not (distinct (List.map fst tps)) then e315 __LINE__;
   List.iter
     (fun (_, bs) ->
-       List.iter (fun b -> if b <> "Precise" && not (List.mem_assoc b !bounds) then e315 ()) bs)
+       List.iter (fun b -> if b <> "Precise" && not (List.mem_assoc b !bounds) then e315 __LINE__) bs)
     tps;
   let ctx = { tps; gam = [(x, pty)]; path = ([], true) } in
   check_ty ctx ~self_ok:false pty;
@@ -408,8 +411,8 @@ let check_fn name tps x pty body =
   fns := !fns @ [(name, { tparams = tps; pty; rty })]
 
 let check_bound name ms =
-  if name = "Precise" || List.mem_assoc name !bounds then e315 ();
-  if not (distinct (List.map (fun m -> m.mname) ms)) then e315 ();
+  if name = "Precise" || List.mem_assoc name !bounds then e315 __LINE__;
+  if not (distinct (List.map (fun m -> m.mname) ms)) then e315 __LINE__;
   let ctx0 = { tps = []; gam = []; path = ([], true) } in
   List.iter
     (fun md ->
@@ -417,7 +420,7 @@ let check_bound name ms =
        (match md.res with
         | Some t -> check_ty ctx0 ~self_ok:true t;
           (* contracts are allowed only on `tracked` *)
-          if md.contract <> None then e315 ()
+          if md.contract <> None then e315 __LINE__
         | None -> ()))
     ms;
   bounds := !bounds @ [(name, ms)]
@@ -457,38 +460,38 @@ let check_method h md body =
     let r = subst_self md.inp (rep h ktop) in
     let t1 = typeof (ctx_x r) body in
     match md.res with
-    | Some rt -> if not (ord_ok h rt t1) then e315 ()
+    | Some rt -> if not (ord_ok h rt t1) then e315 __LINE__
     | None ->
-      if not (contract_holds md.contract t1) then e315 ();
+      if not (contract_holds md.contract t1) then e315 __LINE__;
       if md.contract = Some PreservesNoK then begin
         let r' = subst_self md.inp (rep h (K (Unknown, empty, FNone))) in
-        let t2 = try typeof (ctx_x r') body with Refused _ -> e315 () in
+        let t2 = try typeof (ctx_x r') body with Refused _ -> e315 __LINE__ in
         match t2 with
-        | K (_, k, _) -> if cond (ctx_x r') r' && k <> empty then e315 ()
-        | _ -> e315 ()
+        | K (_, k, _) -> if cond (ctx_x r') r' && k <> empty then e315 __LINE__
+        | _ -> e315 __LINE__
       end
   end else begin
     let ht = rep h Num (* no Knowledge leaf: the head read as a type *) in
     let xin = subst_self md.inp ht in
     let t1 = typeof (ctx_x xin) body in
     match md.res with
-    | Some rt -> if t1 <> subst_self rt ht then e315 ()
+    | Some rt -> if t1 <> subst_self rt ht then e315 __LINE__
     | None ->
-      if not (contract_holds md.contract t1) then e315 ();
+      if not (contract_holds md.contract t1) then e315 __LINE__;
       if md.contract = Some PreservesNoK then
         match t1 with
-        | K (_, k, _) -> if cond (ctx_x xin) xin && k <> empty then e315 ()
-        | _ -> e315 ()
+        | K (_, k, _) -> if cond (ctx_x xin) xin && k <> empty then e315 __LINE__
+        | _ -> e315 __LINE__
   end
 
 let check_impl b h defs =
-  if b = "Precise" then e315 ();
-  let ms = try List.assoc b !bounds with Not_found -> e315 () in
-  if not (head_valid h) then e315 ();
-  if List.mem (b, h) !impls then e315 ();
+  if b = "Precise" then e315 __LINE__;
+  let ms = try List.assoc b !bounds with Not_found -> e315 __LINE__ in
+  if not (head_valid h) then e315 __LINE__;
+  if List.mem (b, h) !impls then e315 __LINE__;
   let names = List.map fst defs in
   if not (distinct names)
-  || List.sort compare names <> List.sort compare (List.map (fun m -> m.mname) ms) then e315 ();
+  || List.sort compare names <> List.sort compare (List.map (fun m -> m.mname) ms) then e315 __LINE__;
   List.iter
     (fun (mn, body) -> check_method h (List.find (fun m -> m.mname = mn) ms) body)
     defs;
