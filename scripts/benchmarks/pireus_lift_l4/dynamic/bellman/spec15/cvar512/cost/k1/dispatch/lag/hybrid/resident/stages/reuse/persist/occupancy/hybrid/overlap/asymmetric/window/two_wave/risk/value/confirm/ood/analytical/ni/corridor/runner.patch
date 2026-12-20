@@ -1,0 +1,120 @@
+--- ni.cpp
++++ corridor.cpp
+@@ -25 +25 @@
+-    constexpr int num=4,reps=8,passes=warm+reps+1;
++    constexpr int num=10,reps=10,passes=warm+reps+1;
+@@ -73,3 +73,10 @@
+-    // Value, B, Distance, D.
+-    constexpr int mode[]={5,-1,2,-1};
+-    unsigned h[7][6]{};
++    // Value, B, Distance, D, Corridor, Union, then four prerecorded controls.
++    constexpr int mode[]={5,-1,2,-1,3,4,5,2,3,4};
++    unsigned h[6][6]{};
++    CUfunction corridor=load("Corridor");
++    bool recording=false;
++    using Frame=array<array<unsigned,6>,6>;
++    vector<Frame> tape;
++    CUdeviceptr actions;
++    CHECK(cuMemAlloc(&actions,1024*sizeof(Frame)));
++    int tick=0;
+@@ -171,0 +179,27 @@
++        unsigned fields[8]{},expected[4]{};
++        for(unsigned b=0;b<4;b++){
++            unsigned span=n/128,ix=b*span+((b*2654435761u)>>16)%span;
++            for(int k=0;k<32;k++)expected[b]+=arms[0].gold[ids[32*ix+k]].row[31]==1;
++            fields[5]+=expected[b];fields[6]+=expected[b]>0;
++        }
++        fields[0]=fields[7]=next_path(n,fields+5,false,0,128);
++
++        if(recording){
++            Frame nextFrame{};
++            for(int m:{5,2,3,4}){
++                auto &prev=tape.back()[m], &next=nextFrame[m];
++                unsigned route=fields[0],votes=fields[5],hits=fields[6];
++                next={route,0,0,votes,hits,route==prev[0]?prev[5]+1:1};
++                if(route)continue;
++                if(m==5){
++                    next[2]=score(votes,hits,prev[5]?int(votes)-int(prev[3]):0,
++                                  next[5],prev[5]?int(hits)-int(prev[4]):0,m,next[1]);
++                }else{
++                    bool band=hits==4 && votes>=91 && votes<=97;
++                    next[2]=m==3?0:distanceQ16[129*hits+votes];
++                    if((m!=3 && next[2]<=2048) || (m!=2 && band))next[1]=232;
++                }
++            }
++            tape.push_back(nextFrame);
++            return;
++        }
+@@ -185,8 +218,0 @@
+-        unsigned fields[8]{},expected[4]{};
+-        for(unsigned b=0;b<4;b++){
+-            unsigned span=n/128,ix=b*span+((b*2654435761u)>>16)%span;
+-            for(int k=0;k<32;k++)expected[b]+=arms[0].gold[ids[32*ix+k]].row[31]==1;
+-            fields[5]+=expected[b];fields[6]+=expected[b]>0;
+-        }
+-        fields[0]=fields[7]=next_path(n,fields+5,false,0,128);
+-
+@@ -219,0 +246 @@
++            bool replay=u>=6;
+@@ -252 +279,3 @@
+-                    else CHECK(cuMemcpyDtoDAsync(record+8,history[u],risk?12:4,stream));
++                    else if(replay && !control)
++                        CHECK(cuMemcpyDtoDAsync(record+8,actions+tick*sizeof(Frame)+m*24,12,stream));
++                    else CHECK(cuMemcpyDtoDAsync(record+8,history[u],12,stream));
+@@ -271 +300 @@
+-                if(risk){
++                if(!replay){
+@@ -274,2 +303,2 @@
+-                    kernel(analytic?geo:predict,1,1,inputs);
+-                }else CHECK(cuMemcpyDtoDAsync(next[u],record,4,stream));
++                    kernel(m==2?geo:analytic?corridor:predict,1,1,inputs);
++                }
+@@ -318,0 +348,8 @@
++                        if(replay){
++                            auto &prior=tape[tick][m];
++                            assert(rec[3]==(trial>=4?widths[trial/2-1]:prior[1]) && rec[4]==prior[2]);
++                            if(!control)assert(rec[2]==prior[0] && rec[0]==tape[tick+1][m][0]);
++                            assert(rec[10]==(guess?0:rec[3]?rec[3]:1488) || (packed && !guess && !rec[3]));
++                            assert(cursor==(packed?rec[10]:1488));
++                            printf("replay %d %u %u %u %u %d\n",m,guess,rec[0],rec[4],rec[3],control);
++                        }else{
+@@ -326,3 +363,2 @@
+-                            int velocity=int(prev[2])-int(d);
+-                            bool trigger=m==2 ? d<=2048 : m==3 ? velocity>=2048 :
+-                                         velocity>0 && velocity>=int(d);
++                            bool band=rec[6]==4 && rec[5]>=91 && rec[5]<=97;
++                            bool trigger=m==2 ? d<=2048 : m==3 ? band : band || d<=2048;
+@@ -330 +366 @@
+-                            want[2]=d;
++                            want[2]=m==3?0:d;
+@@ -335 +371 @@
+-                            if(!control)prev[j]=want[j];
++                            if(!control){assert(actualNext[j]==tape[tick+1][m][j]);prev[j]=want[j];}
+@@ -340,0 +377 @@
++                        }
+@@ -342 +379 @@
+-                    if(!control)swap(history[u],next[u]);
++                    if(!control && !replay)swap(history[u],next[u]);
+@@ -388 +425,2 @@
+-        for(int j:{0,3,4,5})assert(h[2][j]==h[5][j]);
++        for(int m:{2,3,4})for(int j:{0,3,4,5})assert(h[m][j]==h[5][j]);
++        tick++;
+@@ -396,0 +435 @@
++    tape.emplace_back(Frame{});
+@@ -406 +445 @@
+-    mt19937 partitionSeed(1129387);
++    mt19937 partitionSeed(1247651);
+@@ -417 +456 @@
+-        rng.seed(31265102+seq);orderSeed.seed(4129912+seq);
++        rng.seed(33245100+seq);orderSeed.seed(4431920+seq);
+@@ -421,0 +461,10 @@
++        recording=true;
++        tape.assign(1,Frame{});
++        auto saved=rng;
++        for(auto t:plans[seq])
++            batch(65536,t.dwell,t.phase,t.age,t.span,16,t.density,t.aligned);
++        recording=false;
++        rng=saved;
++        tick=0;
++        assert(tape.size()<=1024);
++        CHECK(cuMemcpyHtoD(actions,tape.data(),sizeof(Frame)*tape.size()));
