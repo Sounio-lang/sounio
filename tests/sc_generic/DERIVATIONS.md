@@ -45,11 +45,29 @@ Each row checks one complete module, including its unused items.
 | G1_exact_requireExact | Impl forwards empty sets by Var. Method at abstract t exports two empty sets and []. requireExact succeeds in the unused template. Lit types the entry. |
 | G1_dishonest | Knight introduces q2 in K. Impl fails NoK even though no user calls it. |
 | G1_released_dishonest | Sub cancels coefficients for Require but retains q2 in K. Impl fails NoK. |
-| G1_cancel_instance | Impl forwards q2 at this receiver. Method twice exposes two unknown forms, Sub retains none and Require refuses in Abstract. Inlining x twice would release q2. |
+| G1_cancel_instance | Var at top is tracked. Two omitted holes in Abstract hide both forms. Sub retains unknown K and form, so Require fails E314 even though the concrete quantity would cancel if inlined. |
 | G1_conditional_known | Impl on num proves K empty via Gauss. Method has visible num input, chooses NoK, and Require passes. |
 | G1_conditional_rigid | Impl on num satisfies the conditional. Method sees rigid Self in Abstract, freezes omitted; Require lacks a guarantee. |
 | G1_conditional_bad | Impl sees num as input so empty K is mandatory. Knight violates it. |
-| G1_sealed_concrete | Var meets the ordinary signature exactly. Method seals the tracked result, forgetting both sets and the form. |
+| G1_sealed_concrete | Knight exactly meets the fixed ordinary signature at the representative. Closed Method seals its known K and singleton form to top. The former Self-returning signature is separately refused in G1_refuse_self_result. |
 | G0_form_order | Apply forwards q2. Sub appends its negation; set union deduplicates q2, while the raw form retains both entries. |
 | G1_two_methods | Gauss proves NoK for one, giving unknown A, empty K and the empty list. The omitted contract on two hides both sets and its form. Pair and Apply preserve the views in order. |
 | G1_NoK_release | NoK contributes [] to Add. Sub leaves K={q2} with raw list [q2:1,q2:-1]. Quantity release sums to zero, so Require gives num. The former unknown form would propagate through Add and Sub and refuse E314. |
+| G1_one_dictionary | Each Apply obtains Read evidence from the same Knowledge head for a different closed type. Both dispatches widen to top and Lit gives num at each. |
+| G1_product_empty | Independently match q1 and q2. At the top pair Add is tracked. At the conditional pair Add joins two empty K sets. Both actual K sets are empty, so enter at the second representative and export NoK, including []. |
+| G1_product_live | The same dictionary passes both declaration checks. The Knight leaf has nonempty K, selecting top entry and the omitted view for the whole pair. |
+| G1_product_require | Both leaves provide empty-K evidence. Add proves empty result K at the conditional representative. Require admits the exported NoK. |
+| G1_closed_binary_mismatch | Closed dispatch requires both Self occurrences to equal the q1 annotation. The q2 operand fails equality before entry. |
+| G1_refuse_top_NoK | Var at the top representative has unknown K. It meets tracked shape but fails unconditional NoK during declaration. |
+| G1_refuse_top_require | At declaration x is tracked with unknown K and no form. Require lacks both admission premises and reports E314 before run. |
+| G1_refuse_self_result | The ordinary result mentions Self. Although Add at top would infer top, the signature promises the caller’s own type. Impl refuses it before registration. |
+| G1_refuse_closed_head | A closed tracked annotation in a head is E315 at declaration even when no earlier impl exists. |
+| G1_duplicate_head | The pair heads and reason strings are identical. The second (Read,head) registration is refused. |
+| G1_residual_trunc | Truncate on top retains x’s type and its runtime guard. The omitted view is top. Static entry succeeds; the preserved zero-coefficient term would trip E350 at runtime. |
+| G1_widen_apply | The q1 operand widens to top before binding x. The explicit Apply operand equals the top parameter in the checked body; Lit and the ordinary signature give num. |
+| G1_widen_fixed_result | Binding x at top makes Var exactly equal the fixed ordinary result. Sealing that annotation again yields top. |
+| G1_second_check_fails | At top Apply matches exactly and returns Gauss. At the second representative x has empty K rather than unknown K. Apply fails operand equality inside the required second check, so Impl refuses here. |
+| G1_pair_head | The closed pair matches the head leaf by leaf, including the reason. Only its tracked leaf widens. Both projections select it, proving empty K at the second representative. All three actual leaves qualify, so Method exports NoK. |
+| G1_conditional_mixed_rigid | The second Self operand is rigid. Independent matching at Knowledge requires a visibly tracked operand there, so Method has no derivation in Abstract. |
+| G1_product_rigid_condition | Dispatch has binder evidence and matches the pair exactly. Its rigid second leaf gives no empty-K evidence. The frozen omitted result fails Require. |
+| G1_fixed_input_leaf | At both representatives snd selects the fixed Knight type. The second check types, and the fixed nonempty K makes the conditional obligation vacuous. The actual input has the same fixed leaf, so Method exports the omitted view. |

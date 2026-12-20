@@ -197,6 +197,8 @@ Run it: `cd formal && lake build SCCore && lake env lean AxiomReport.lean`, or t
 | A type-correct, value-changing rewrite passes Core Lint and fails semantic refinement | Needs Core Lint and theorem (d). NOT ESTABLISHED; depends on step 2. |
 | Generic type application, repeated evidence checks and path substitution agree across three implementations | NOT ESTABLISHED |
 | Contract checking, hole refusals and instance preservation (e) | NOT ESTABLISHED |
+| Widen preserves value typing: for every closed SCG value v and closed types t,r, HasTy v t and t ⊑ r imply HasTy v r (§7). | NOT ESTABLISHED. P2 owes the proof for the extended value/type relation. |
+| Variance shadows across dictionary entry: instance lowering must use the actual argument's source sets for shadow selection, or treat Unknown as selecting a shadow. | NOT ESTABLISHED. Owed by the specialization slices. The choice is open. Lean’s `emitShadow` selects iff some operand has a known nonempty A or K. Entry can hide that fact. |
 
 Decision 3 of ADR-032 asks for (a) and (b) to be closed before step 3. Both are closed **for this fragment**, including fields, which step 3 lowers first. Summaries as data are the remaining extension before step 3's call construct.
 
@@ -207,13 +209,28 @@ P1 specifies elaborated SC. Decision 3 solves metavariables upstream. Decision 4
 | Rule | Premises | Conclusion |
 |---|---|---|
 | Bound | fresh bound name, distinct methods, well-scoped signatures | register a nominal bound and one hole per qualified method per constrained parameter |
-| Impl | closed receiver type, unique (bound,type), exactly the declared methods, each body checks with only x bound to its declared input after Self substitution | register dictionary after all result shapes and contracts pass, otherwise refuse here (E315) |
-| Evidence | for a rigid argument its binder lists B, for a closed argument the earlier impl table contains (B,t) | t satisfies B. No structural or blanket instances |
+| Impl | earlier bound B, unique valid head h for B, exactly its declared methods | check each body and contract at declaration as specified below, then register (B,h). Invalid heads, duplicates, method signature and contract failures give E315 |
+| Evidence | for a rigid argument its binder lists B, for a closed type t an earlier (B,h) matches t leaf by leaf | the corresponding dictionary supplies B |
 | Abstract | distinct fresh type parameters, bounds in scope, body checks with these rigid types and its single annotated parameter | bind function to the inferred result type expression with its path parameter and method holes |
 | Apply | equal arity, Evidence for **every** listed bound of **every** explicit argument on each application, operand type equals substituted parameter type | instantiate the checked result by simultaneous capture-free substitution and path replacement πbody := site::π. Failed evidence is E315 |
-| Method | Evidence for dispatch type and qualified bound, operand type equals substituted method input | use the contract transfer below at every use of this hole, including closed dispatch |
+| Method | qualified method, dictionary evidence and matching operand as below | enter the selected impl at its checked input type. Export only the specified caller view |
+| Widen (elaborated only) | Γ;π ⊢ e : t and t ⊑ r | Γ;π ⊢ widen[r](e) : r. Evaluate e once and return its value unchanged |
 
 Only item binders introduce type variables. A bare variable admits Var, Let, forwarding, method dispatch and pairing. Proj requires a visible pair. Scalar operations require visible scalar types. Check without enumerating future impls. Substitution replaces leaves in types (recursively in pairs) and replaces the abstract path tail in fresh identities. A type argument pushes no site. Only the ordinary value call pushes one. A hole owns no fresh identity visible to its caller. Forwarding a type variable therefore preserves its entire substituted type including a discard trace. Checking an instance never reruns a refused template with extra information.
+
+### Dictionary entry and the two representatives
+
+The founder’s decision of 2026-12-20 replaces impls keyed by exact source sets. It introduces no set variables. A head is `num`, `D(reason)`, `Knowledge` or a pair of heads. The first two match only themselves (including the reason). Knowledge matches every closed tracked type, and pair matching recurses with both components required. An explicit K[A;K;f] anywhere in a head is refused E315, even if both sets and the form are unknown. Thus a closed tracked argument satisfies B exactly when an earlier `impl B for Knowledge` exists. Two heads for B that match the same closed type are identical by induction on its shape. A duplicate is E315. An open composite still supplies no evidence.
+
+At ordinary dispatch substitute the dispatch type for every Self in the signature and require exact operand type equality. In particular, dispatch at a closed K requires that **every** Self occurrence have that very type. At `B.m[Knowledge](e)` select the earlier (B,Knowledge) dictionary and match each Self occurrence in the input independently against any visibly tracked type. Check every fixed input component by equality and descend through pairs. Thus two Self operands may have different sources. This spelling does not expose a hidden rigid type. For a rigid dispatch argument use binder evidence as before and resolve the dictionary at instantiation.
+
+Write t ⊑ r for the following reflexive order. Known(S) ⊑ Known(S′) iff S ⊆ S′, and every set is below Unknown. A known raw form is below itself and none, and none is below only itself. Compare all three tracked fields componentwise. Compare pairs componentwise, num only with num and D(reason) only with the identical discard type. There are no other comparisons. The P2 obligation in §6 follows by hand from the shape of HasTy: enlarging either set retains membership of every runtime term of that kind. If the target form is some l, the source form must already be some l, so the runtime Knightian list equals l. Target none requires no list equality. Pairs use the argument on each field. Numeric values and discard traces keep their type and value.
+
+For an impl head containing Knowledge, form the receiver representative by replacing **only the Knowledge leaves of the head** with T(U,U,none), preserving its pair structure, nums and discard reasons. Substitute that representative for every Self in the declared input to obtain r. In particular, fixed K annotations outside Self keep all their fields. With only x:r in scope, check the body at declaration for result shape, ordinary result equality, and any unconditional contract. An ordinary result containing Self anywhere is E315: the signature would promise the caller's own type while the body proves only the representative. A fixed ordinary tracked annotation remains legal and its equality is checked at r. For a head without Knowledge, bind only x at the exact declared input after Self substitution, then check the body and contract there once.
+
+For PreservesNoK on a head containing Knowledge, also check the body at declaration under x:r′, constructed in the same way with T(U,∅,none). Both checks must yield a tracked result. If the condition in the contract table holds at r′, its result must have empty K. A fixed input leaf can make the condition false even at r′. Failure of this second typing or proof is E315 at the impl, even when the top check succeeded. Body errors at the first check retain their expression diagnostic (for example E314 at require(x)); a typed body failing its contract gives E315. All declaration checks precede registration, including for unused methods.
+
+At instance entry to a dictionary whose head contains Knowledge, let t be the actual operand type. Use `let x = widen[r](e) in body` with the derivation already checked at r. For PreservesNoK use r′ and its checked derivation when the actual input meets the condition, otherwise r. The caller retains its frozen contract view even if a concrete instance selects r′. Matching gives t ⊑ r, or t ⊑ r′ in the conditional case: each varying leaf then has empty K and all fixed components match. Each body therefore receives exactly its checked binder type. Preserve the checks and call paths in the selected derivation; never retype the body on the actual operand. In particular, omitted-method truncation on a widened Knowledge input sees Unknown and retains its runtime terms check in every instance. Widen itself neither changes terms nor creates a site. Only Method entry inserts this node. Apply, nested closed Method operands and ordinary result equality acquire no implicit coercion.
 
 **Contracts.** Method inputs are ordinary types with optional Self leaves. Results are either ordinary types (structural equality after substitution, including all epistemic fields), or the existential result signature `tracked` for any Knowledge result. Contracts are allowed only on `tracked`; decision 10's source-summary holes apply to that result. An ordinary result constrains the implementation shape and type, but the caller sees seal(result): replace every Knowledge leaf by (U,U,none), preserve num and D, and recurse over pairs. On a rigid variable keep seal(a) symbolic and opaque to scalar and pair rules. Substitution commutes with seal, and seal(seal(t)) = seal(t). A signature alone therefore cannot transmit a tracked form or support cancellation. Impl checks ordinary result equality before sealing. At an existential result the impl check is shape plus the contract table below.
 
@@ -222,11 +239,11 @@ Only item binders introduce type variables. A bare variable admits Var, Let, for
 | omitted | (U,U,none) | any tracked result |
 | NoK | (U,∅,some []) | K = ∅ |
 | Exact | (∅,∅,some []) | A = K = ∅ (empty K excludes all runtime Knightian terms) |
-| PreservesNoK | NoK when the input is num, discarded or tracked with empty K, otherwise omitted | same conditional obligation using the declared instantiated input |
+| PreservesNoK | NoK if every input leaf is num, discarded or visibly tracked with empty K, otherwise omitted | require empty result K under this condition on the declared input (at r′ for a head containing Knowledge) |
 
 Empty K excludes every runtime Knightian term, including a term with coefficient zero. The raw Knightian list is therefore exactly empty for NoK and for the successful PreservesNoK branch.
 
-The conditional is evaluated during template checking and its branch is frozen. A rigid input gives no empty-K evidence. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
+The conditional is evaluated during template checking and its branch is frozen. Test the visible operand type recursively through pairs. Any rigid leaf gives no empty-K evidence, even when its binder supplies this method. A precise check through an existential hole passes exactly for a guaranteed NoK or Exact result, and an exact check only for Exact. No contract transfers an operand's source identities into an existential result. Even two uses of the same uncontracted method on the same value cannot cancel. An alternative is a declared affine transfer contract that forwards the operand form. A method implemented by returning a shared quantity could then release its self-difference. Under omitted it fails E314 (G1 cancellation witness). NoK requires an actually empty K even if the implementation can release a nonempty K. This stronger promise supports truncation and downstream set inspection. A weaker promise of a non-live normalized form would support require alone.
 
 **Obligation (e).** Never export a more precise instance than the substituted template. In particular the cancellation witness would pass if specialized by inlining its identity implementation. Its template refusal survives. Type substitution can reveal the type of a forwarded parameter, exactly as specified by the template. It cannot recover information hidden by a hole.
 
@@ -238,12 +255,16 @@ UTF-8 restricted to ASCII, LF line endings. Skip space, tab, CR and LF between t
 file = {item} "run" e EOF
 item = "fn" name "<" param {"," param} ">" "(" name ":" t ")" "=" e
      / "bound" name "{" method {";" method} "}"
-     / "impl" name "for" t "{" name "=" e {";" name "=" e} "}"
+     / "impl" name "for" headSyntax "{" name "=" e {";" name "=" e} "}"
+headSyntax = "num" / "D" "(" Q ")" / "Knowledge" / "(" headSyntax "," headSyntax ")"
+           / trackedType
+dispatch = t / "Knowledge"
 param = name [":" name {"+" name}]
 method = name ":" t "->" (t / "tracked") [";" "contract" C]
 C = "NoK" / "Exact" / "PreservesNoK"
 t = "num" / name / "Self" / "(" t "," t ")" / "D" "(" Q ")"
-  / "K" "[" set ";" set ";" form "]"
+  / trackedType
+trackedType = "K" "[" set ";" set ";" form "]"
 set = "?" / "{" [src {"," src}] "}"
 form = "?" / "[" [src ":" I {"," src ":" I}] "]"
 src = "q" N / "i" N "." N "." N / "a" N "." N / "r" N "[" [N {"," N}] "]"
@@ -252,13 +273,13 @@ e = I / name / "knight" "(" N "," I "," I "," id ")" / "gauss" "(" N "," I ")"
   / "scale" "(" I "," e ")" / "mul" "(" N "," e "," e ")"
   / ("fst" / "snd" / "require" / "requireExact" / "opaque") "(" e ")"
   / name "@" N "[" t {"," t} "]" "(" e ")"
-  / name "." name "[" t "]" "(" e ")"
+  / name "." name "[" dispatch "]" "(" e ")"
   / "drop" "(" e ["," Q] ")" / "trunc" "(" e ["," name] ")"
   / "independentAdd" "(" e "," e ")" / "runtimeMix" "(" e "," e ")"
 id = "quantity" / "io" "(" N "," N ")" / "author" "(" N ")"
 ```
 
-In src position the tag and first number are one compact token (q2, i3, a0, r7); subsequent fields denote digest and row, author label, or path respectively. Names are case-sensitive. Self is local to method signatures. Bodies see earlier items only. One namespace per kind of item, no duplicates. Sites and product nodes are explicit, unique per syntactic occurrence within their respective namespaces. Impl method x is implicit. For multiple methods the semicolon followed by contract belongs to the preceding signature. Use one dictionary key per structurally equal closed type, with extensional set equality but ordered raw form equality. Use no implicit coercions.
+In src position the tag and first number are one compact token (q2, i3, a0, r7); subsequent fields denote digest and row, author label, or path respectively. Names are case-sensitive. Self is local to method signatures. Bodies see earlier items only. One namespace per kind of item, no duplicates. Sites and product nodes are explicit, unique per syntactic occurrence within their respective namespaces. Impl method x is implicit. For multiple methods the semicolon followed by contract belongs to the preceding signature. Use one dictionary key per (bound, head). Recognize a closed K type in a head position, including inside a pair, to report E315 at Impl. Knowledge is reserved for head leaves and the whole Method dispatch argument. It is never a value type, a function type argument, or a method signature annotation. The wire syntax has no widen expression. Closed K types in ordinary type positions still compare sets extensionally and raw forms by ordered list equality.
 
 Drop returns D(reason). Precise admission of D yields num at the core requirement boundary; the original operand retains D. Trunc denotes the #3944 **check** and returns its operand type on static admission (including a residual runtime check). Only method name declared resolves (the name slot here admits that spelling). Opaque denotes the anonymous unknown oracle. Two explicit surface-boundary checks exercise diagnostic provenance without changing core Add: independentAdd requires tracked operands with known disjoint A sets, otherwise E230; on success apply Add. runtimeMix marks a runtime num operand mixed with tracked data, refused E313 (tracked first, num second). Ordinary Add remains the Lean operation.
 
@@ -266,6 +287,6 @@ Check global Knight consistency first, then items in file order, then run under 
 
 The sibling .expect contains exactly one ASCII LF-terminated line, either `refused CODE` or `typed TYPE`. Print types with the grammar tokens above, no whitespace, minimal decimal integers (zero prints 0). Sort sets by constructor q,i,a,r then by numeric fields left to right, paths lexicographically with shorter prefixes first. Deduplicate sets. Preserve raw form order, multiplicity, signs and zeros; never print the normalized release test. The reason string is printed verbatim.
 
-For opaque rigid seal results, equality is syntactic after applying the stated seal equations. No subtyping or implicit widening is available. Fresh path tails scope over results constructed by the body, never over types imported with its argument.
+For opaque rigid seal results, equality is syntactic after applying the stated seal equations. The order licenses only the explicit elaborated Widen node at dictionary entry. Fresh path tails scope over results constructed by the body, never over types imported with its argument.
 
 The arithmetic rows operate on num and Knowledge only. D may be passed, paired, projected, checked or discarded again. No arithmetic coercion from D exists. Check each function body once under a fresh symbolic path tail. An impl ordinary result comparison or contract check must hold for every path (a symbolic fresh(n,π) cannot equal a closed path constant). Shape errors in Require/RequireExact on pairs are E315. Parentheses in expression syntax delimit a binary operation or pair only. A file has no imports or implicit final expression.
