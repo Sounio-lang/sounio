@@ -587,3 +587,48 @@ environment with a rebuilt HR11.9 Madaros. The holdout script verifies
 the native output against the independent emitter before running the
 comparison. On replay it checks all four variants including the C and
 RTL payloads and the mapped primitive counts.
+
+## HR12.0 · Recover a frame on one U250 compute unit
+
+[hr120_recover.sio](../../examples/fpga/hr120_recover.sio) composes two
+wrapping operations into `y = 1536*s + 512*x + 7` modulo 2^64. For fixed
+`x`, each reachable result has 512 possible inputs. The original high
+nine bits select one of them. For 16,385 inputs that means 147,465
+information bits. The selected packed layout uses 2,305 words of 64 bits,
+including 55 padding bits, split between two URAM banks. Physical RAM
+capacity and a separate live flag are outside that information bound.
+
+Add `operation = recover` to the HR11.9 storage annotation to generate
+`recover_frame(in, out, op, side)`. Omitting it retains the storage interface.
+Use separate 64-bit buffers with N input and N+1 output words. Submit
+commands serially on the same exclusive CU.
+
+| op | Required state | Input | Output on success | Next state |
+|---|---|---|---|---|
+| 0 | empty | s | y | live |
+| 1 | live | y | s | empty |
+
+Read status at `out[N]`. Zero means success. A wrong state or unknown
+opcode writes one and preserves both the payload and the pending frame.
+A reset loses that frame. The caller must keep y and supply the same
+side word x again. A changed word can silently produce another state.
+No authenticity check or secure erasure is provided.
+
+For a rebuilt HR12 compiler, use the HR11.3 environment and a fresh
+build directory. The Vitis commands assume the lab's 2025.1 installation.
+
+```bash
+bash scripts/ci/hr120_gate.sh
+build=$(mktemp -d)
+cp scripts/ci/hr120/* "$build/"
+"$SOUC_BIN" compile examples/fpga/hr120_recover.sio -t fpga-u250 -o "$build/recover_frame.cpp"
+(cd "$build" && sha256sum *.cpp *.tcl *.sh >input.sha256 && bash hls.sh)
+python3 -B scripts/ci/hr120_audit.py "$build" "$build/recover_frame.cpp"
+(cd "$build" && bash link.sh >link.log 2>&1)
+python3 -B scripts/ci/hr120_audit.py "$build" "$build/recover_frame.cpp" --route
+```
+
+The Lean gate checks the example's coefficient literals, word identity
+and abstract frame protocol. Code generation, physical bank accesses,
+scheduling and device behavior are tested separately. The II target
+applies to the loops within a command. A frame takes multiple cycles.
