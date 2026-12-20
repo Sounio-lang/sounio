@@ -9,6 +9,7 @@ var SC_LENGTH: [i64; 32768] = [0; 32768]
 var SC_COUNT: i64 = 0
 var SC_CURSOR: i64 = 0
 var SC_ERROR: i64 = 0
+var SC_CAPACITY: bool = false
 var SC_TAG: [i64; 65536] = [0; 65536]
 var SC_A: [i64; 65536] = [0; 65536]
 var SC_B: [i64; 65536] = [0; 65536]
@@ -36,18 +37,21 @@ const SC_TERM: i64 = 24
 const SC_SIGNATURE: i64 = 25
 const SC_FUNCTION: i64 = 26
 
-fn sc_fail(code: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_fail(code: i64) -> i64 with Mut, Panic, Div {
     if SC_ERROR == 0 { SC_ERROR = code }
     0
 }
 
-fn sc_node(tag: i64, a: i64, b: i64, c: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_node(tag: i64, a: i64, b: i64, c: i64) -> i64 with Mut, Panic, Div {
     var i: i64 = 11
     while i <= SC_USED {
         if SC_TAG[i] == tag && SC_A[i] == a && SC_B[i] == b && SC_C[i] == c { return i }
         i = i + 1
     }
-    if i >= 65536 { return sc_fail(315) }
+    if i >= 65536 {
+        SC_CAPACITY = true
+        return sc_fail(315)
+    }
     SC_USED = i
     SC_TAG[i] = tag
     SC_A[i] = a
@@ -55,9 +59,10 @@ fn sc_node(tag: i64, a: i64, b: i64, c: i64) -> i64 with Mut, Panic, Div, IO, Al
     SC_C[i] = c
     i
 }
-fn sc_cons(a: i64, b: i64) -> i64 with Mut, Panic, Div, IO, Alloc { sc_node(SC_LIST,a,b,0) }
-fn sc_bind(env: i64, key: i64, value: i64) -> i64 with Mut, Panic, Div, IO, Alloc { sc_node(SC_BIND,key,value,env) }
-fn sc_lookup(env: i64, key: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_cons(a: i64, b: i64) -> i64 with Mut, Panic, Div { sc_node(SC_LIST, a, b, 0) }
+fn sc_bind(env: i64, key: i64, value: i64) -> i64 with Mut, Panic, Div { sc_node(SC_BIND, key, value, env) }
+fn sc_lookup(env: i64, key: i64) -> i64 with Mut, Panic, Div {
     var p = env
     while p > 0 {
         if SC_A[p] == key { return SC_B[p] }
@@ -65,16 +70,23 @@ fn sc_lookup(env: i64, key: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     }
     0
 }
-fn sc_join_list(p: i64, tail: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_join_list(p: i64, tail: i64) -> i64 with Mut, Panic, Div {
     if p <= 0 { return tail }
-    sc_cons(SC_A[p],sc_join_list(SC_B[p],tail))
+    sc_cons(SC_A[p], sc_join_list(SC_B[p], tail))
 }
+
 fn sc_word(c: i64) -> bool {
     (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
 }
-fn sc_lex(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_lex(path: string) -> i64 with IO, Mut, Panic, Div {
     let size = file_size(path)
-    if size < 5 || size >= 1048576 { return sc_fail(315) }
+    if size >= 1048576 {
+        SC_CAPACITY = true
+        return sc_fail(315)
+    }
+    if size < 5 { return sc_fail(315) }
     let data = read_file(path)
     var i: i64 = 0
     while i < size { SC_BYTES[i] = data[i as usize]
@@ -104,7 +116,10 @@ fn sc_lex(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
                 id = id + 1
             }
             SC_COUNT = SC_COUNT + 1
-            if SC_COUNT >= 32767 { return sc_fail(315) }
+            if SC_COUNT >= 32767 {
+                SC_CAPACITY = true
+                return sc_fail(315)
+            }
             SC_START[SC_COUNT] = start
             SC_LENGTH[SC_COUNT] = len
             SC_TOKEN[SC_COUNT] = id
@@ -112,224 +127,246 @@ fn sc_lex(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
     }
     1
 }
-fn sc_take() -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_take() -> i64 with Mut, Panic, Div {
     if SC_CURSOR > SC_COUNT { return sc_fail(315) }
     let t = SC_TOKEN[SC_CURSOR]
     SC_CURSOR = SC_CURSOR + 1
     t
 }
-fn sc_is(t: i64, s: string) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_is(t: i64, s: string) -> bool with Mut, Panic, Div {
     if SC_LENGTH[t] != str_len(s) { return false }
     var j: i64 = 0
     while j < SC_LENGTH[t] {
-        if SC_BYTES[SC_START[t]+j] as i64 != str_char_at(s,j) as i64 { return false }
+        if SC_BYTES[SC_START[t]+j] as i64 != str_char_at(s, j) as i64 { return false }
         j = j + 1
     }
     true
 }
-fn sc_at(s: string) -> bool with Mut, Panic, Div, IO, Alloc {
-    SC_CURSOR <= SC_COUNT && sc_is(SC_TOKEN[SC_CURSOR],s)
+
+fn sc_at(s: string) -> bool with Mut, Panic, Div {
+    SC_CURSOR <= SC_COUNT && sc_is(SC_TOKEN[SC_CURSOR], s)
 }
-fn sc_eat(s: string) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_eat(s: string) -> bool with Mut, Panic, Div {
     if sc_at(s) { SC_CURSOR = SC_CURSOR + 1
         return true }
     false
 }
-fn sc_need(s: string) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_need(s: string) -> i64 with Mut, Panic, Div {
     if sc_eat(s) { return 1 }
     sc_fail(315)
 }
 // Signed handles to canonical decimal magnitudes. The least significant
 // digit is first. Handle zero is the unique representation of zero.
 const SC_DIGIT: i64 = 27
-fn sc_digit(d: i64, more: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_digit(d: i64, more: i64) -> i64 with Mut, Panic, Div {
     if d == 0 && more == 0 { return 0 }
-    sc_node(SC_DIGIT,d,more,SC_C[more]+1)
+    sc_node(SC_DIGIT, d, more, SC_C[more]+1)
 }
+
 fn sc_abs(v: i64) -> i64 { if v < 0 { return 0-v }
     v }
-fn sc_mag_cmp(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_mag_cmp(x: i64, y: i64) -> i64 with Mut, Panic, Div {
     if x == y { return 0 }
     if SC_C[x] != SC_C[y] { return SC_C[x]-SC_C[y] }
-    let high = sc_mag_cmp(SC_B[x],SC_B[y])
+    let high = sc_mag_cmp(SC_B[x], SC_B[y])
     if high != 0 { return high }
     SC_A[x]-SC_A[y]
 }
-fn sc_integer_less(x: i64, y: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_integer_less(x: i64, y: i64) -> bool with Mut, Panic, Div {
     if x < 0 && y >= 0 { return true }
     if y < 0 && x >= 0 { return false }
-    let order = sc_mag_cmp(sc_abs(x),sc_abs(y))
+    let order = sc_mag_cmp(sc_abs(x), sc_abs(y))
     if x < 0 { return order > 0 }
     order < 0
 }
-fn sc_mag_add(x: i64, y: i64, carry: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    if x == 0 && y == 0 { return sc_digit(carry,0) }
+
+fn sc_mag_add(x: i64, y: i64, carry: i64) -> i64 with Mut, Panic, Div {
+    if x == 0 && y == 0 { return sc_digit(carry, 0) }
     let d = SC_A[x]+SC_A[y]+carry
-    sc_digit(d%10,sc_mag_add(SC_B[x],SC_B[y],d/10))
+    sc_digit(d%10, sc_mag_add(SC_B[x], SC_B[y], d/10))
 }
 // Requires x >= y + borrow.
-fn sc_mag_sub(x: i64, y: i64, borrow: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_mag_sub(x: i64, y: i64, borrow: i64) -> i64 with Mut, Panic, Div {
     if x == 0 { return 0 }
     let d = SC_A[x]-SC_A[y]-borrow
-    if d < 0 { return sc_digit(d+10,sc_mag_sub(SC_B[x],SC_B[y],1)) }
-    sc_digit(d,sc_mag_sub(SC_B[x],SC_B[y],0))
+    if d < 0 { return sc_digit(d+10, sc_mag_sub(SC_B[x], SC_B[y], 1)) }
+    sc_digit(d, sc_mag_sub(SC_B[x], SC_B[y], 0))
 }
-fn sc_integer_add(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_integer_add(x: i64, y: i64) -> i64 with Mut, Panic, Div {
     let a = sc_abs(x)
     let b = sc_abs(y)
     if (x < 0) == (y < 0) {
-        let mag = sc_mag_add(a,b,0)
+        let mag = sc_mag_add(a, b, 0)
         if x < 0 { return 0-mag }
         return mag
     }
-    if sc_mag_cmp(a,b) < 0 {
-        let mag = sc_mag_sub(b,a,0)
+    if sc_mag_cmp(a, b) < 0 {
+        let mag = sc_mag_sub(b, a, 0)
         if y < 0 { return 0-mag }
         return mag
     }
-    let mag = sc_mag_sub(a,b,0)
+    let mag = sc_mag_sub(a, b, 0)
     if x < 0 { return 0-mag }
     mag
 }
-fn sc_digit_mul(x: i64, d: i64, carry: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    if x == 0 { return sc_digit(carry,0) }
+
+fn sc_digit_mul(x: i64, d: i64, carry: i64) -> i64 with Mut, Panic, Div {
+    if x == 0 { return sc_digit(carry, 0) }
     let v = SC_A[x]*d+carry
-    sc_digit(v%10,sc_digit_mul(SC_B[x],d,v/10))
+    sc_digit(v%10, sc_digit_mul(SC_B[x], d, v/10))
 }
-fn sc_mag_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_mag_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div {
     if x == 0 || y == 0 { return 0 }
-    let part = sc_digit_mul(x,SC_A[y],0)
-    let high = sc_digit(0,sc_mag_mul(x,SC_B[y]))
-    sc_mag_add(part,high,0)
+    let part = sc_digit_mul(x, SC_A[y], 0)
+    let high = sc_digit(0, sc_mag_mul(x, SC_B[y]))
+    sc_mag_add(part, high, 0)
 }
-fn sc_integer_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    let mag = sc_mag_mul(sc_abs(x),sc_abs(y))
+
+fn sc_integer_mul(x: i64, y: i64) -> i64 with Mut, Panic, Div {
+    let mag = sc_mag_mul(sc_abs(x), sc_abs(y))
     if (x < 0) != (y < 0) { return 0-mag }
     mag
 }
-fn sc_print_digits(mag: i64) with Mut, Panic, Div, IO, Alloc {
+
+fn sc_print_digits(mag: i64) with IO, Mut, Panic, Div {
     if SC_B[mag] != 0 { sc_print_digits(SC_B[mag]) }
     print_char(48+SC_A[mag])
 }
-fn sc_print_integer(x: i64) with Mut, Panic, Div, IO, Alloc {
+
+fn sc_print_integer(x: i64) with IO, Mut, Panic, Div {
     if x < 0 { print("-") }
     sc_print_digits(sc_abs(x))
 }
-fn sc_digits(t: i64, offset: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_digits(t: i64, offset: i64) -> i64 with Mut, Panic, Div {
     var j = offset
     var n: i64 = 0
     while j < SC_LENGTH[t] {
         let d = SC_BYTES[SC_START[t]+j] as i64 - 48
         if d < 0 || d > 9 { return sc_fail(315) }
-        n = sc_digit(d,n)
+        n = sc_digit(d, n)
         j = j + 1
     }
     n
 }
-fn sc_int() -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_int() -> i64 with Mut, Panic, Div {
     let neg = sc_eat("-")
-    let v = sc_digits(sc_take(),0)
+    let v = sc_digits(sc_take(), 0)
     if neg { return 0-v }
     v
 }
-fn sc_field() -> i64 with Mut, Panic, Div, IO, Alloc { sc_need(",")
+
+fn sc_field() -> i64 with Mut, Panic, Div { sc_need(",")
     sc_int() }
 
-fn sc_source_less(x: i64, y: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+fn sc_source_less(x: i64, y: i64) -> bool with Mut, Panic, Div {
     if SC_TAG[x] != SC_TAG[y] { return SC_TAG[x] < SC_TAG[y] }
-    if SC_A[x] != SC_A[y] { return sc_integer_less(SC_A[x],SC_A[y]) }
+    if SC_A[x] != SC_A[y] { return sc_integer_less(SC_A[x], SC_A[y]) }
     if SC_TAG[x] == SC_FRESH {
         var l = SC_B[x]
         var r = SC_B[y]
         while l > 0 && r > 0 {
-            if SC_A[l] != SC_A[r] { return sc_integer_less(SC_A[l],SC_A[r]) }
+            if SC_A[l] != SC_A[r] { return sc_integer_less(SC_A[l], SC_A[r]) }
             l = SC_B[l]
             r = SC_B[r]
         }
         return l < r
     }
-    if SC_B[x] != SC_B[y] { return sc_integer_less(SC_B[x],SC_B[y]) }
-    sc_integer_less(SC_C[x],SC_C[y])
+    if SC_B[x] != SC_B[y] { return sc_integer_less(SC_B[x], SC_B[y]) }
+    sc_integer_less(SC_C[x], SC_C[y])
 }
-fn sc_insert(x: i64, set: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_insert(x: i64, set: i64) -> i64 with Mut, Panic, Div {
     if set < 0 { return set }
-    if set == 0 { return sc_cons(x,0) }
+    if set == 0 { return sc_cons(x, 0) }
     if x == SC_A[set] { return set }
-    if sc_source_less(x,SC_A[set]) { return sc_cons(x,set) }
-    sc_cons(SC_A[set],sc_insert(x,SC_B[set]))
+    if sc_source_less(x, SC_A[set]) { return sc_cons(x, set) }
+    sc_cons(SC_A[set], sc_insert(x, SC_B[set]))
 }
-fn sc_union(l: i64, r: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_union(l: i64, r: i64) -> i64 with Mut, Panic, Div {
     if l < 0 || r < 0 { return -1 }
     var p = l
     var out = r
-    while p > 0 { out = sc_insert(SC_A[p],out)
+    while p > 0 { out = sc_insert(SC_A[p], out)
         p = SC_B[p] }
     out
 }
-fn sc_source() -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_source() -> i64 with Mut, Panic, Div {
     let t = sc_take()
     let c = SC_BYTES[SC_START[t]]
-    let n = sc_digits(t,1)
-    if c == 113 { return sc_node(SC_Q,n,0,0) }
+    let n = sc_digits(t, 1)
+    if c == 113 { return sc_node(SC_Q, n, 0, 0) }
     if c == 114 {
         sc_need("[")
         var path: i64 = 0
         while !sc_at("]") && SC_ERROR == 0 {
-            path = sc_join_list(path,sc_cons(sc_int(),0))
+            path = sc_join_list(path, sc_cons(sc_int(), 0))
             if !sc_eat(",") { break }
         }
         sc_need("]")
-        return sc_node(SC_FRESH,n,path,0)
+        return sc_node(SC_FRESH, n, path, 0)
     }
     sc_need(".")
     let d = sc_int()
-    if c == 97 { return sc_node(SC_AUTHOR,n,d,0) }
+    if c == 97 { return sc_node(SC_AUTHOR, n, d, 0) }
     sc_need(".")
-    sc_node(SC_I,n,d,sc_int())
+    sc_node(SC_I, n, d, sc_int())
 }
-fn sc_set() -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_set() -> i64 with Mut, Panic, Div {
     if sc_eat("?") { return -1 }
     sc_need("{")
     var s: i64 = 0
     while !sc_at("}") && SC_ERROR == 0 {
-        s = sc_insert(sc_source(),s)
+        s = sc_insert(sc_source(), s)
         if !sc_eat(",") { break }
     }
     sc_need("}")
     s
 }
-fn sc_form() -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_form() -> i64 with Mut, Panic, Div {
     if sc_eat("?") { return -1 }
     sc_need("[")
     var f: i64 = 0
     while !sc_at("]") && SC_ERROR == 0 {
         let src = sc_source()
         sc_need(":")
-        let term = sc_node(SC_TERM,src,sc_int(),0)
-        f = sc_join_list(f,sc_cons(term,0))
+        let term = sc_node(SC_TERM, src, sc_int(), 0)
+        f = sc_join_list(f, sc_cons(term, 0))
         if !sc_eat(",") { break }
     }
     sc_need("]")
     f
 }
 // mode 0 value, 1 signature, 2 impl head, 3 whole dispatch.
-fn sc_type(vars: i64, mode: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_type(vars: i64, mode: i64) -> i64 with Mut, Panic, Div {
     if sc_eat("num") { return SC_NUM }
     if sc_eat("(") {
         var inner = mode
         if inner == 3 { inner = 0 }
-        let a = sc_type(vars,inner)
+        let a = sc_type(vars, inner)
         sc_need(",")
-        let b = sc_type(vars,inner)
+        let b = sc_type(vars, inner)
         sc_need(")")
-        return sc_node(SC_PAIR,a,b,0)
+        return sc_node(SC_PAIR, a, b, 0)
     }
     if sc_eat("D") {
         sc_need("(")
         let reason = sc_take()
         sc_need(")")
         if SC_LENGTH[reason] <= 2 { return sc_fail(315) }
-        return sc_node(SC_DISCARD,reason,0,0)
+        return sc_node(SC_DISCARD, reason, 0, 0)
     }
     if sc_eat("K") {
         if mode == 2 { return sc_fail(315) }
@@ -340,11 +377,11 @@ fn sc_type(vars: i64, mode: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
         sc_need(";")
         let f = sc_form()
         sc_need("]")
-        return sc_node(SC_K,a,k,f)
+        return sc_node(SC_K, a, k, f)
     }
     if mode == 1 && sc_eat("Self") { return SC_SELF }
     if mode >= 2 && sc_eat("Knowledge") { return SC_HEAD }
-    let v = sc_lookup(vars,sc_take())
+    let v = sc_lookup(vars, sc_take())
     if v == 0 { return sc_fail(315) }
     v
 }
@@ -353,27 +390,29 @@ var SC_BOUNDS: i64 = 0
 var SC_IMPLS: i64 = 0
 var SC_FUNCTIONS: i64 = 0
 
-fn sc_top() -> i64 with Mut, Panic, Div, IO, Alloc { sc_node(SC_K,-1,-1,-1) }
-fn sc_sealed(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_top() -> i64 with Mut, Panic, Div { sc_node(SC_K, -1, -1, -1) }
+fn sc_sealed(t: i64) -> i64 with Mut, Panic, Div {
     if t == SC_HEAD || SC_TAG[t] == SC_K { return sc_top() }
-    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR,sc_sealed(SC_A[t]),sc_sealed(SC_B[t]),0) }
-    if SC_TAG[t] == SC_RIGID { return sc_node(SC_SEAL,t,0,0) }
+    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR, sc_sealed(SC_A[t]), sc_sealed(SC_B[t]), 0) }
+    if SC_TAG[t] == SC_RIGID { return sc_node(SC_SEAL, t, 0, 0) }
     t
 }
-fn sc_replace(t: i64, leaf: i64, value: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_replace(t: i64, leaf: i64, value: i64) -> i64 with Mut, Panic, Div {
     if t == leaf { return value }
-    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR,sc_replace(SC_A[t],leaf,value),sc_replace(SC_B[t],leaf,value),0) }
+    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR, sc_replace(SC_A[t], leaf, value), sc_replace(SC_B[t], leaf, value), 0) }
     t
 }
 // Wildcards arise only from Self substitution. Fixed K annotations are exact.
-fn sc_matches(pattern: i64, actual: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+fn sc_matches(pattern: i64, actual: i64) -> bool with Mut, Panic, Div {
     if pattern == SC_HEAD { return SC_TAG[actual] == SC_K }
     if SC_TAG[pattern] == SC_PAIR {
-        return SC_TAG[actual] == SC_PAIR && sc_matches(SC_A[pattern],SC_A[actual]) && sc_matches(SC_B[pattern],SC_B[actual])
+        return SC_TAG[actual] == SC_PAIR && sc_matches(SC_A[pattern], SC_A[actual]) && sc_matches(SC_B[pattern], SC_B[actual])
     }
     pattern == actual
 }
-fn sc_precise(t: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_precise(t: i64) -> bool with Mut, Panic, Div {
     if SC_TAG[t] == SC_RIGID {
         var p = SC_B[t]
         while p > 0 {
@@ -383,30 +422,35 @@ fn sc_precise(t: i64) -> bool with Mut, Panic, Div, IO, Alloc {
     }
     t == SC_NUM || SC_TAG[t] == SC_DISCARD || (SC_TAG[t] == SC_K && SC_B[t] == 0)
 }
-fn sc_condition(t: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_condition(t: i64) -> bool with Mut, Panic, Div {
     if SC_TAG[t] == SC_PAIR { return sc_condition(SC_A[t]) && sc_condition(SC_B[t]) }
     sc_precise(t)
 }
-fn sc_head(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_head(t: i64) -> i64 with Mut, Panic, Div {
     if SC_TAG[t] == SC_K { return SC_HEAD }
-    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR,sc_head(SC_A[t]),sc_head(SC_B[t]),0) }
+    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR, sc_head(SC_A[t]), sc_head(SC_B[t]), 0) }
     t
 }
-fn sc_subset(actual: i64, upper: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_subset(actual: i64, upper: i64) -> bool with Mut, Panic, Div {
     if upper < 0 { return true }
     if actual < 0 { return false }
-    sc_union(actual,upper) == upper
+    sc_union(actual, upper) == upper
 }
-fn sc_below(actual: i64, upper: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_below(actual: i64, upper: i64) -> bool with Mut, Panic, Div {
     if actual == upper { return true }
     if SC_TAG[actual] != SC_TAG[upper] { return false }
     if SC_TAG[actual] == SC_PAIR {
-        return sc_below(SC_A[actual],SC_A[upper]) && sc_below(SC_B[actual],SC_B[upper])
+        return sc_below(SC_A[actual], SC_A[upper]) && sc_below(SC_B[actual], SC_B[upper])
     }
     if SC_TAG[actual] != SC_K { return false }
-    sc_subset(SC_A[actual],SC_A[upper]) && sc_subset(SC_B[actual],SC_B[upper]) && (SC_C[upper] < 0 || SC_C[actual] == SC_C[upper])
+    sc_subset(SC_A[actual], SC_A[upper]) && sc_subset(SC_B[actual], SC_B[upper]) && (SC_C[upper] < 0 || SC_C[actual] == SC_C[upper])
 }
-fn sc_evidence(t: i64, bound: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_evidence(t: i64, bound: i64) -> bool with Mut, Panic, Div {
     if sc_is(bound,"Precise") { return sc_precise(t) }
     if SC_TAG[t] == SC_RIGID {
         var p = SC_B[t]
@@ -416,45 +460,53 @@ fn sc_evidence(t: i64, bound: i64) -> bool with Mut, Panic, Div, IO, Alloc {
         }
         return false
     }
-    sc_lookup(sc_lookup(SC_IMPLS,bound),sc_head(t)) != 0
+    sc_lookup(sc_lookup(SC_IMPLS, bound), sc_head(t)) != 0
 }
-fn sc_instantiate_path(p: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_instantiate_path(p: i64, path: i64) -> i64 with Mut, Panic, Div {
     if p == -2 { return path }
     if p == 0 { return 0 }
-    sc_cons(SC_A[p],sc_instantiate_path(SC_B[p],path))
+    sc_cons(SC_A[p], sc_instantiate_path(SC_B[p], path))
 }
-fn sc_instantiate_src(s: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_instantiate_src(s: i64, path: i64) -> i64 with Mut, Panic, Div {
     if SC_TAG[s] != SC_FRESH { return s }
-    sc_node(SC_FRESH,SC_A[s],sc_instantiate_path(SC_B[s],path),0)
+    sc_node(SC_FRESH, SC_A[s], sc_instantiate_path(SC_B[s], path), 0)
 }
-fn sc_instantiate_set(s: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_instantiate_set(s: i64, path: i64) -> i64 with Mut, Panic, Div {
     if s <= 0 { return s }
-    sc_insert(sc_instantiate_src(SC_A[s],path),sc_instantiate_set(SC_B[s],path))
+    sc_insert(sc_instantiate_src(SC_A[s], path), sc_instantiate_set(SC_B[s], path))
 }
-fn sc_instantiate_form(f: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_instantiate_form(f: i64, path: i64) -> i64 with Mut, Panic, Div {
     if f <= 0 { return f }
     let term = SC_A[f]
-    let src = sc_instantiate_src(SC_A[term],path)
-    sc_cons(sc_node(SC_TERM,src,SC_B[term],0),sc_instantiate_form(SC_B[f],path))
+    let src = sc_instantiate_src(SC_A[term], path)
+    sc_cons(sc_node(SC_TERM, src, SC_B[term], 0), sc_instantiate_form(SC_B[f], path))
 }
-fn sc_inst(t: i64, sub: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    if SC_TAG[t] == SC_RIGID { return sc_lookup(sub,t) }
-    if SC_TAG[t] == SC_SEAL { return sc_sealed(sc_inst(SC_A[t],sub,path)) }
-    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR,sc_inst(SC_A[t],sub,path),sc_inst(SC_B[t],sub,path),0) }
-    if SC_TAG[t] == SC_K { return sc_node(SC_K,sc_instantiate_set(SC_A[t],path),sc_instantiate_set(SC_B[t],path),sc_instantiate_form(SC_C[t],path)) }
+
+fn sc_inst(t: i64, sub: i64, path: i64) -> i64 with Mut, Panic, Div {
+    if SC_TAG[t] == SC_RIGID { return sc_lookup(sub, t) }
+    if SC_TAG[t] == SC_SEAL { return sc_sealed(sc_inst(SC_A[t], sub, path)) }
+    if SC_TAG[t] == SC_PAIR { return sc_node(SC_PAIR, sc_inst(SC_A[t], sub, path), sc_inst(SC_B[t], sub, path), 0) }
+    if SC_TAG[t] == SC_K { return sc_node(SC_K, sc_instantiate_set(SC_A[t], path), sc_instantiate_set(SC_B[t], path), sc_instantiate_form(SC_C[t], path)) }
     t
 }
-fn sc_scale_form(f: i64, factor: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_scale_form(f: i64, factor: i64) -> i64 with Mut, Panic, Div {
     if f <= 0 { return f }
     let term = SC_A[f]
-    sc_cons(sc_node(SC_TERM,SC_A[term],sc_integer_mul(SC_B[term],factor),0),sc_scale_form(SC_B[f],factor))
+    sc_cons(sc_node(SC_TERM, SC_A[term], sc_integer_mul(SC_B[term], factor), 0), sc_scale_form(SC_B[f], factor))
 }
-fn sc_scale(t: i64, factor: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_scale(t: i64, factor: i64) -> i64 with Mut, Panic, Div {
     if t == SC_NUM { return t }
     if SC_TAG[t] != SC_K { return sc_fail(315) }
-    sc_node(SC_K,SC_A[t],SC_B[t],sc_scale_form(SC_C[t],factor))
+    sc_node(SC_K, SC_A[t], SC_B[t], sc_scale_form(SC_C[t], factor))
 }
-fn sc_live(f: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_live(f: i64) -> bool with Mut, Panic, Div {
     if f < 0 { return true }
     var p = f
     while p > 0 {
@@ -466,7 +518,7 @@ fn sc_live(f: i64) -> bool with Mut, Panic, Div, IO, Alloc {
             var q = f
             while q > 0 {
                 let other = SC_A[q]
-                if SC_A[other] == src { total = sc_integer_add(total,SC_B[other]) }
+                if SC_A[other] == src { total = sc_integer_add(total, SC_B[other]) }
                 q = SC_B[q]
             }
         }
@@ -475,7 +527,8 @@ fn sc_live(f: i64) -> bool with Mut, Panic, Div, IO, Alloc {
     }
     false
 }
-fn sc_disjoint(l: i64, r: i64) -> bool with Mut, Panic, Div, IO, Alloc {
+
+fn sc_disjoint(l: i64, r: i64) -> bool with Mut, Panic, Div {
     if l < 0 || r < 0 { return false }
     var p = l
     while p > 0 {
@@ -488,29 +541,31 @@ fn sc_disjoint(l: i64, r: i64) -> bool with Mut, Panic, Div, IO, Alloc {
     }
     true
 }
-fn sc_arithmetic(l: i64, r: i64, product: bool, residue: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_arithmetic(l: i64, r: i64, product: bool, residue: i64) -> i64 with Mut, Panic, Div {
     if l != SC_NUM && SC_TAG[l] != SC_K { return sc_fail(315) }
     if r != SC_NUM && SC_TAG[r] != SC_K { return sc_fail(315) }
     if l == SC_NUM || r == SC_NUM {
         var tracked = l
         if l == SC_NUM { tracked = r }
-        if product && SC_C[tracked] != 0 { return sc_node(SC_K,SC_A[tracked],SC_B[tracked],-1) }
+        if product && SC_C[tracked] != 0 { return sc_node(SC_K, SC_A[tracked], SC_B[tracked], -1) }
         return tracked
     }
-    var a = sc_union(SC_A[l],SC_A[r])
-    var k = sc_union(SC_B[l],SC_B[r])
+    var a = sc_union(SC_A[l], SC_A[r])
+    var k = sc_union(SC_B[l], SC_B[r])
     var f: i64 = -1
     if product {
-        if a == 0 && k == 0 { return sc_node(SC_K,0,0,0) }
-        a = sc_insert(residue,a)
-        if k != 0 { k = sc_insert(residue,k) }
+        if a == 0 && k == 0 { return sc_node(SC_K, 0, 0, 0) }
+        a = sc_insert(residue, a)
+        if k != 0 { k = sc_insert(residue, k) }
         if SC_C[l] == 0 && SC_C[r] == 0 { f = 0 }
     } else if SC_C[l] >= 0 && SC_C[r] >= 0 {
-        f = sc_join_list(SC_C[l],SC_C[r])
+        f = sc_join_list(SC_C[l], SC_C[r])
     }
-    sc_node(SC_K,a,k,f)
+    sc_node(SC_K, a, k, f)
 }
-fn sc_require(t: i64, exact: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_require(t: i64, exact: bool) -> i64 with Mut, Panic, Div {
     if t == SC_NUM { return t }
     if SC_TAG[t] == SC_PAIR { return sc_fail(315) }
     if SC_TAG[t] == SC_DISCARD {
@@ -525,31 +580,32 @@ fn sc_require(t: i64, exact: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
     if SC_TAG[t] == SC_K && !sc_live(SC_C[t]) { return SC_NUM }
     sc_fail(314)
 }
-fn sc_contract_view(contract: i64, input: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    if sc_is(contract,"Exact") { return sc_node(SC_K,0,0,0) }
+
+fn sc_contract_view(contract: i64, input: i64) -> i64 with Mut, Panic, Div {
+    if sc_is(contract,"Exact") { return sc_node(SC_K, 0, 0, 0) }
     if sc_is(contract,"NoK") || (sc_is(contract,"PreservesNoK") && sc_condition(input)) {
-        return sc_node(SC_K,-1,0,0)
+        return sc_node(SC_K, -1, 0, 0)
     }
     sc_top()
 }
 
-fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div {
     if SC_ERROR != 0 { return 0 }
     if sc_eat("let") {
         let name = sc_take()
         sc_need("=")
-        let init = sc_expr(vars,env,path)
+        let init = sc_expr(vars, env, path)
         sc_need("in")
-        return sc_expr(vars,sc_bind(env,name,init),path)
+        return sc_expr(vars, sc_bind(env, name, init), path)
     }
     if sc_eat("(") {
-        let left = sc_expr(vars,env,path)
+        let left = sc_expr(vars, env, path)
         let op = sc_take()
-        var right = sc_expr(vars,env,path)
+        var right = sc_expr(vars, env, path)
         sc_need(")")
-        if sc_is(op,",") { return sc_node(SC_PAIR,left,right,0) }
-        if sc_is(op,"-") { right = sc_scale(right,0-sc_digit(1,0)) }
-        return sc_arithmetic(left,right,false,0)
+        if sc_is(op,",") { return sc_node(SC_PAIR, left, right, 0) }
+        if sc_is(op,"-") { right = sc_scale(right, 0-sc_digit(1, 0)) }
+        return sc_arithmetic(left, right, false, 0)
     }
     let name = sc_take()
     let first = SC_BYTES[SC_START[name]]
@@ -557,7 +613,7 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
     if sc_is(name,"-") { sc_int()
         return SC_NUM }
     if sc_eat("@") {
-        let fun = sc_lookup(SC_FUNCTIONS,name)
+        let fun = sc_lookup(SC_FUNCTIONS, name)
         if fun == 0 { return sc_fail(315) }
         let site = sc_int()
         sc_need("[")
@@ -566,90 +622,94 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
         while SC_ERROR == 0 {
             if params == 0 { return sc_fail(315) }
             let rigid = SC_A[params]
-            let arg = sc_type(vars,0)
+            let arg = sc_type(vars, 0)
             var bs = SC_B[rigid]
             while bs != 0 {
-                if !sc_evidence(arg,SC_A[bs]) { return sc_fail(315) }
+                if !sc_evidence(arg, SC_A[bs]) { return sc_fail(315) }
                 bs = SC_B[bs]
             }
-            sub = sc_bind(sub,rigid,arg)
+            sub = sc_bind(sub, rigid, arg)
             params = SC_B[params]
             if !sc_eat(",") { break }
         }
         if params != 0 { return sc_fail(315) }
         sc_need("]")
         sc_need("(")
-        let operand = sc_expr(vars,env,path)
+        let operand = sc_expr(vars, env, path)
         sc_need(")")
-        if operand != sc_inst(SC_B[fun],sub,path) { return sc_fail(315) }
-        return sc_inst(SC_C[fun],sub,sc_cons(site,path))
+        if operand != sc_inst(SC_B[fun], sub, path) { return sc_fail(315) }
+        return sc_inst(SC_C[fun], sub, sc_cons(site, path))
     }
     if sc_eat(".") {
         let method = sc_take()
-        let sig = sc_lookup(sc_lookup(SC_BOUNDS,name),method)
+        let sig = sc_lookup(sc_lookup(SC_BOUNDS, name), method)
         sc_need("[")
-        let dispatch = sc_type(vars,3)
+        let dispatch = sc_type(vars, 3)
         sc_need("]")
         sc_need("(")
-        let actual = sc_expr(vars,env,path)
+        let actual = sc_expr(vars, env, path)
         sc_need(")")
-        if sig == 0 || !sc_evidence(dispatch,name) { return sc_fail(315) }
-        let input = sc_replace(SC_A[sig],SC_SELF,dispatch)
-        if !sc_matches(input,actual) { return sc_fail(315) }
+        if sig == 0 || !sc_evidence(dispatch, name) { return sc_fail(315) }
+        let input = sc_replace(SC_A[sig], SC_SELF, dispatch)
+        if !sc_matches(input, actual) { return sc_fail(315) }
         // Rigid evidence defers selection. A concrete dictionary admits the
         // operand at its checked binder; evaluation never specializes its body.
         if SC_TAG[dispatch] != SC_RIGID {
-            let dict = sc_lookup(sc_lookup(SC_IMPLS,name),sc_head(dispatch))
-            let entry = sc_lookup(dict,method)
+            let dict = sc_lookup(sc_lookup(SC_IMPLS, name), sc_head(dispatch))
+            let entry = sc_lookup(dict, method)
             var binder = SC_A[entry]
             if sc_condition(actual) { binder = SC_B[entry] }
-            if !sc_below(actual,binder) { return sc_fail(315) }
+            if !sc_below(actual, binder) { return sc_fail(315) }
         }
-        if SC_B[sig] == SC_TRACKED { return sc_contract_view(SC_C[sig],actual) }
-        return sc_sealed(sc_replace(SC_B[sig],SC_SELF,dispatch))
+        if SC_B[sig] == SC_TRACKED { return sc_contract_view(SC_C[sig], actual) }
+        return sc_sealed(sc_replace(SC_B[sig], SC_SELF, dispatch))
     }
     if !sc_eat("(") {
-        let t = sc_lookup(env,name)
+        let t = sc_lookup(env, name)
         if t == 0 { return sc_fail(315) }
         return t
     }
     if sc_is(name,"knight") || sc_is(name,"gauss") {
         let n = sc_int()
         let lower = sc_field()
-        var src = sc_node(SC_Q,n,0,0)
+        var src = sc_node(SC_Q, n, 0, 0)
         if sc_is(name,"gauss") { sc_need(")")
-            return sc_node(SC_K,sc_cons(src,0),0,0) }
+            return sc_node(SC_K, sc_cons(src, 0), 0, 0) }
         let upper = sc_field()
+        if sc_integer_less(upper, lower) { return sc_fail(314) }
         sc_need(",")
         if sc_eat("io") {
             sc_need("(")
             let digest = sc_int()
             let row = sc_field()
             sc_need(")")
-            src = sc_node(SC_I,n,digest,row)
+            src = sc_node(SC_I, n, digest, row)
         } else if sc_eat("author") {
             sc_need("(")
             let label = sc_int()
             sc_need(")")
-            src = sc_node(SC_AUTHOR,n,label,0)
-        } else { let quantity_token = sc_need("quantity") }
+            src = sc_node(SC_AUTHOR, n, label, 0)
+        } else {
+            sc_need("quantity")
+            src = sc_node(SC_Q, n, 0, 0)
+        }
         sc_need(")")
-        return sc_node(SC_K,0,sc_cons(src,0),sc_cons(sc_node(SC_TERM,src,sc_digit(1,0),0),0))
+        return sc_node(SC_K, 0, sc_cons(src, 0), sc_cons(sc_node(SC_TERM, src, sc_digit(1, 0), 0), 0))
     }
     if sc_is(name,"scale") || sc_is(name,"mul") {
         let n = sc_int()
         sc_need(",")
-        let left = sc_expr(vars,env,path)
+        let left = sc_expr(vars, env, path)
         if sc_is(name,"scale") {
             sc_need(")")
-            return sc_scale(left,n)
+            return sc_scale(left, n)
         }
         sc_need(",")
-        let right = sc_expr(vars,env,path)
+        let right = sc_expr(vars, env, path)
         sc_need(")")
-        return sc_arithmetic(left,right,true,sc_node(SC_FRESH,n,path,0))
+        return sc_arithmetic(left, right, true, sc_node(SC_FRESH, n, path, 0))
     }
-    let arg = sc_expr(vars,env,path)
+    let arg = sc_expr(vars, env, path)
     if sc_is(name,"drop") || sc_is(name,"trunc") {
         var slot: i64 = 0
         if sc_eat(",") { slot = sc_take() }
@@ -657,7 +717,7 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
         if arg != SC_NUM && SC_TAG[arg] != SC_DISCARD && SC_TAG[arg] != SC_K { return sc_fail(315) }
         if sc_is(name,"drop") {
             if SC_LENGTH[slot] <= 2 { return sc_fail(351) }
-            return sc_node(SC_DISCARD,slot,0,0)
+            return sc_node(SC_DISCARD, slot, 0, 0)
         }
         if slot != 0 && !sc_is(slot,"declared") { return sc_fail(353) }
         if slot == 0 && SC_TAG[arg] == SC_K && (SC_A[arg] > 0 || SC_B[arg] > 0) { return sc_fail(350) }
@@ -665,147 +725,147 @@ fn sc_expr(vars: i64, env: i64, path: i64) -> i64 with Mut, Panic, Div, IO, Allo
     }
     if sc_is(name,"runtimeMix") || sc_is(name,"independentAdd") {
         sc_need(",")
-        let other = sc_expr(vars,env,path)
+        let other = sc_expr(vars, env, path)
         sc_need(")")
         if sc_is(name,"runtimeMix") {
             if SC_TAG[arg] == SC_K && other == SC_NUM { return sc_fail(313) }
             return sc_fail(315)
         }
-        if SC_TAG[arg] != SC_K || SC_TAG[other] != SC_K || !sc_disjoint(SC_A[arg],SC_A[other]) { return sc_fail(230) }
-        return sc_arithmetic(arg,other,false,0)
+        if SC_TAG[arg] != SC_K || SC_TAG[other] != SC_K || !sc_disjoint(SC_A[arg], SC_A[other]) { return sc_fail(230) }
+        return sc_arithmetic(arg, other, false, 0)
     }
     sc_need(")")
     if sc_is(name,"opaque") { return sc_top() }
-    if sc_is(name,"require") || sc_is(name,"requireExact") { return sc_require(arg,sc_is(name,"requireExact")) }
+    if sc_is(name,"require") || sc_is(name,"requireExact") { return sc_require(arg, sc_is(name,"requireExact")) }
     if SC_TAG[arg] != SC_PAIR { return sc_fail(315) }
     if sc_is(name,"fst") { return SC_A[arg] }
     if sc_is(name,"snd") { return SC_B[arg] }
     sc_fail(315)
 }
 
-fn sc_function() -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_function() -> i64 with Mut, Panic, Div {
     let name = sc_take()
-    if sc_lookup(SC_FUNCTIONS,name) != 0 { return sc_fail(315) }
+    if sc_lookup(SC_FUNCTIONS, name) != 0 { return sc_fail(315) }
     sc_need("<")
     var params: i64 = 0
     var vars: i64 = 0
     while SC_ERROR == 0 {
         let uid = SC_CURSOR
         let formal = sc_take()
-        if sc_lookup(vars,formal) != 0 { return sc_fail(315) }
+        if sc_lookup(vars, formal) != 0 { return sc_fail(315) }
         var bounds: i64 = 0
         if sc_eat(":") {
             while SC_ERROR == 0 {
                 let bound = sc_take()
-                if !sc_is(bound,"Precise") && sc_lookup(SC_BOUNDS,bound) == 0 { return sc_fail(315) }
-                bounds = sc_join_list(bounds,sc_cons(bound,0))
+                if !sc_is(bound,"Precise") && sc_lookup(SC_BOUNDS, bound) == 0 { return sc_fail(315) }
+                bounds = sc_join_list(bounds, sc_cons(bound, 0))
                 if !sc_eat("+") { break }
             }
         }
-        let rigid = sc_node(SC_RIGID,uid,bounds,0)
-        vars = sc_bind(vars,formal,rigid)
-        params = sc_join_list(params,sc_cons(rigid,0))
+        let rigid = sc_node(SC_RIGID, uid, bounds, 0)
+        vars = sc_bind(vars, formal, rigid)
+        params = sc_join_list(params, sc_cons(rigid, 0))
         if !sc_eat(",") { break }
     }
     sc_need(">")
     sc_need("(")
     let x = sc_take()
     sc_need(":")
-    let input = sc_type(vars,0)
+    let input = sc_type(vars, 0)
     sc_need(")")
     sc_need("=")
-    let output = sc_expr(vars,sc_bind(0,x,input),-2)
-    SC_FUNCTIONS = sc_bind(SC_FUNCTIONS,name,sc_node(SC_FUNCTION,params,input,output))
+    let output = sc_expr(vars, sc_bind(0, x, input), -2)
+    SC_FUNCTIONS = sc_bind(SC_FUNCTIONS, name, sc_node(SC_FUNCTION, params, input, output))
     1
 }
 
-fn sc_bound() -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_bound() -> i64 with Mut, Panic, Div {
     let name = sc_take()
-    if sc_is(name,"Precise") || sc_lookup(SC_BOUNDS,name) != 0 { return sc_fail(315) }
+    if sc_is(name,"Precise") || sc_lookup(SC_BOUNDS, name) != 0 { return sc_fail(315) }
     sc_need("{")
     var methods: i64 = 0
     while SC_ERROR == 0 {
         let method = sc_take()
-        if sc_lookup(methods,method) != 0 { return sc_fail(315) }
+        if sc_lookup(methods, method) != 0 { return sc_fail(315) }
         sc_need(":")
-        let input = sc_type(0,1)
+        let input = sc_type(0, 1)
         sc_need("-")
         sc_need(">")
         var output = SC_TRACKED
-        if !sc_eat("tracked") { output = sc_type(0,1) }
+        if !sc_eat("tracked") { output = sc_type(0, 1) }
         var contract: i64 = 0
         if sc_at(";") && sc_is(SC_TOKEN[SC_CURSOR+1],"contract") {
             SC_CURSOR = SC_CURSOR + 2
             contract = sc_take()
             if output != SC_TRACKED { return sc_fail(315) }
         }
-        let sig = sc_node(SC_SIGNATURE,input,output,contract)
-        methods = sc_bind(methods,method,sig)
+        let sig = sc_node(SC_SIGNATURE, input, output, contract)
+        methods = sc_bind(methods, method, sig)
         if !sc_eat(";") { break }
     }
     sc_need("}")
-    SC_BOUNDS = sc_bind(SC_BOUNDS,name,methods)
+    SC_BOUNDS = sc_bind(SC_BOUNDS, name, methods)
     1
 }
 
-fn sc_body(sig: i64, head: i64, input: i64, x: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
-    let result = sc_expr(0,sc_bind(0,x,input),-2)
+fn sc_body(sig: i64, head: i64, input: i64, x: i64) -> i64 with Mut, Panic, Div {
+    let result = sc_expr(0, sc_bind(0, x, input), -2)
     if SC_ERROR != 0 { return 0 }
     if SC_B[sig] != SC_TRACKED {
-        let expected = sc_replace(SC_B[sig],SC_SELF,head)
-        if !sc_matches(expected,result) { return sc_fail(315) }
+        let expected = sc_replace(SC_B[sig], SC_SELF, head)
+        if !sc_matches(expected, result) { return sc_fail(315) }
     } else {
         if SC_TAG[result] != SC_K { return sc_fail(315) }
-        let view = sc_contract_view(SC_C[sig],input)
+        let view = sc_contract_view(SC_C[sig], input)
         if SC_A[view] == 0 && SC_A[result] != 0 { return sc_fail(315) }
         if SC_B[view] == 0 && SC_B[result] != 0 { return sc_fail(315) }
     }
     result
 }
 
-fn sc_impl(x: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_impl(x: i64) -> i64 with Mut, Panic, Div {
     let bound = sc_take()
-    let methods = sc_lookup(SC_BOUNDS,bound)
+    let methods = sc_lookup(SC_BOUNDS, bound)
     if methods == 0 { return sc_fail(315) }
     sc_need("for")
-    let head = sc_type(0,2)
-    let dicts = sc_lookup(SC_IMPLS,bound)
-    if sc_lookup(dicts,head) != 0 { return sc_fail(315) }
+    let head = sc_type(0, 2)
+    let dicts = sc_lookup(SC_IMPLS, bound)
+    if sc_lookup(dicts, head) != 0 { return sc_fail(315) }
     sc_need("{")
     var entries: i64 = 0
     while SC_ERROR == 0 {
         let method = sc_take()
-        let sig = sc_lookup(methods,method)
-        if sig == 0 || sc_lookup(entries,method) != 0 { return sc_fail(315) }
+        let sig = sc_lookup(methods, method)
+        if sig == 0 || sc_lookup(entries, method) != 0 { return sc_fail(315) }
         sc_need("=")
         let start = SC_CURSOR
-        let tophead = sc_replace(head,SC_HEAD,sc_top())
-        let input = sc_replace(SC_A[sig],SC_SELF,tophead)
-        sc_body(sig,head,input,x)
+        let tophead = sc_replace(head, SC_HEAD, sc_top())
+        let input = sc_replace(SC_A[sig], SC_SELF, tophead)
+        sc_body(sig, head, input, x)
         if SC_ERROR != 0 { return 0 }
         var reduced = input
         if head != tophead && sc_is(SC_C[sig],"PreservesNoK") {
-            let lowhead = sc_replace(head,SC_HEAD,sc_node(SC_K,-1,0,-1))
-            reduced = sc_replace(SC_A[sig],SC_SELF,lowhead)
+            let lowhead = sc_replace(head, SC_HEAD, sc_node(SC_K, -1, 0, -1))
+            reduced = sc_replace(SC_A[sig], SC_SELF, lowhead)
             SC_CURSOR = start
-            sc_body(sig,head,reduced,x)
+            sc_body(sig, head, reduced, x)
             if SC_ERROR != 0 { SC_ERROR = 315
                 return 0 }
         }
-        entries = sc_bind(entries,method,sc_node(SC_SIGNATURE,input,reduced,start))
+        entries = sc_bind(entries, method, sc_node(SC_SIGNATURE, input, reduced, start))
         if !sc_eat(";") { break }
     }
     sc_need("}")
     var p = methods
     while p != 0 {
-        if sc_lookup(entries,SC_A[p]) == 0 { return sc_fail(315) }
+        if sc_lookup(entries, SC_A[p]) == 0 { return sc_fail(315) }
         p = SC_C[p]
     }
-    SC_IMPLS = sc_bind(SC_IMPLS,bound,sc_bind(dicts,head,entries))
+    SC_IMPLS = sc_bind(SC_IMPLS, bound, sc_bind(dicts, head, entries))
     1
 }
 
-fn sc_global_knights() -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_global_knights() -> i64 with Mut, Panic, Div {
     var table: i64 = 0
     var x: i64 = 0
     while SC_CURSOR <= SC_COUNT && SC_ERROR == 0 {
@@ -816,25 +876,25 @@ fn sc_global_knights() -> i64 with Mut, Panic, Div, IO, Alloc {
             let n = sc_int()
             let lo = sc_field()
             let hi = sc_field()
-            let interval = sc_node(SC_PAIR,lo,hi,0)
-            let old = sc_lookup(table,n)
-            if sc_integer_less(hi,lo) || (old != 0 && old != interval) { return sc_fail(314) }
-            table = sc_bind(table,n,interval)
+            let interval = sc_node(SC_PAIR, lo, hi, 0)
+            let old = sc_lookup(table, n)
+            if old != 0 && old != interval { return sc_fail(314) }
+            table = sc_bind(table, n, interval)
         }
     }
     SC_CURSOR = 1
     x
 }
 
-fn sc_print_token(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+fn sc_print_token(t: i64) with IO, Mut, Panic, Div {
     var j: i64 = 0
     while j < SC_LENGTH[t] {
         print_char(SC_BYTES[SC_START[t]+j] as i64)
         j = j + 1
     }
-    0
 }
-fn sc_print_source(s: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_print_source(s: i64) with IO, Mut, Panic, Div {
     let kind = SC_TAG[s]
     if kind == SC_Q { print("q") }
     if kind == SC_I { print("i") }
@@ -855,11 +915,13 @@ fn sc_print_source(s: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
         sc_print_integer(SC_B[s]) }
     if kind == SC_I { print(".")
         sc_print_integer(SC_C[s]) }
-    0
 }
-fn sc_print_list(list: i64, form: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
-    if list < 0 { print("?")
-        return 0 }
+
+fn sc_print_list(list: i64, form: bool) with IO, Mut, Panic, Div {
+    if list < 0 {
+        print("?")
+        return
+    }
     if form { print("[") } else { print("{") }
     var p = list
     while p > 0 {
@@ -868,14 +930,14 @@ fn sc_print_list(list: i64, form: bool) -> i64 with Mut, Panic, Div, IO, Alloc {
             sc_print_source(SC_A[item])
             print(":")
             sc_print_integer(SC_B[item])
-        } else { let printed = sc_print_source(item) }
+        } else { sc_print_source(item) }
         p = SC_B[p]
         if p != 0 { print(",") }
     }
     if form { print("]") } else { print("}") }
-    0
 }
-fn sc_print_type(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
+
+fn sc_print_type(t: i64) with IO, Mut, Panic, Div {
     if t == SC_NUM { print("num") }
     if SC_TAG[t] == SC_PAIR {
         print("(")
@@ -891,18 +953,18 @@ fn sc_print_type(t: i64) -> i64 with Mut, Panic, Div, IO, Alloc {
     }
     if SC_TAG[t] == SC_K {
         print("K[")
-        sc_print_list(SC_A[t],false)
+        sc_print_list(SC_A[t], false)
         print(";")
-        sc_print_list(SC_B[t],false)
+        sc_print_list(SC_B[t], false)
         print(";")
-        sc_print_list(SC_C[t],true)
+        sc_print_list(SC_C[t], true)
         print("]")
     }
-    0
 }
 
 // The standalone entry point emits a single wire verdict, including its LF.
-pub fn sc_lint_file(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
+pub fn sc_lint_file(path: string) -> i64 with IO, Mut, Panic, Div {
+    SC_CAPACITY = false
     SC_COUNT = 0
     SC_CURSOR = 1
     SC_USED = 10
@@ -919,13 +981,16 @@ pub fn sc_lint_file(path: string) -> i64 with Mut, Panic, Div, IO, Alloc {
         else { sc_fail(315) }
     }
     sc_need("run")
-    let result = sc_expr(0,0,0)
+    let result = sc_expr(0, 0, 0)
     if SC_CURSOR <= SC_COUNT { sc_fail(315) }
+    if SC_CAPACITY { return 2 }
     if SC_ERROR != 0 {
         print("refused E")
         print_int(SC_ERROR)
-    } else { print("typed ")
-        let printed = sc_print_type(result) }
+    } else {
+        print("typed ")
+        sc_print_type(result)
+    }
     print("\n")
     0
 }
