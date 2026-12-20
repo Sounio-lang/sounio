@@ -103,6 +103,8 @@ Rejected: starting slice 1 now (risk of fixing an SC shape before the grammar ex
 In a generic SC template, an operation through a bound (`x * y` with `T: Mul`) calls the instance's method, whose source summary is unknown while `T` is abstract. The template's summary therefore has one hole per bound method, filled at instantiation.
 
 **Decided: a bound may carry an epistemic contract on its methods' source summaries** (for example `T: Mul + PreservesNoK`: if no operand carries a Knightian source, neither does the result).
+In [generic SC §7](../compiler/SC_GRAMMAR_AND_TYPING.md#the-scalar-bound-precise), `T: Mul + Precise` supplies the scalar empty-K evidence for each operand of a `PreservesNoK` method.
+
 - The template is typed against the contract. A `require` fed through a hole types if and only if the contract guarantees it.
 - Each `impl` is checked against the contract of every bound it satisfies. An impl that injects a hidden Knightian source is refused at the impl, not at a distant `require`.
 

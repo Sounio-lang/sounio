@@ -76,3 +76,19 @@ Each row checks one complete module, including its unused items.
 | G1_self_result_num_exact | The head num substitutes num for Self. Gauss yields a tracked type, so exact result equality fails at the impl (E315). |
 | G1_self_result_pair_head | Self expands to a pair. Gauss refines tracked top in the first field. Proj in the second field preserves the exact discard reason. Closed dispatch seals the first field and retains D("sample"). |
 | G1_self_result_fixed_leaf | Let binds both fields to the same Gauss type. It is strictly below top in the Self field, but the explicitly written K[?;?;?] requires equality in the other field. Impl fails E315 there. |
+| G1_precise_mul_gauss | Mul is tracked at top. At the conditional representative both K sets are empty, so its residue can enter only A and the result K is empty. Abstract obtains the method from Mul and empty-K evidence for both T leaves from Precise. NoK passes Require. At Apply, the Knowledge head matches and the Gauss type has empty K. |
+| G1_precise_mul_unbound | Removing only Precise leaves the Mul dictionary available. Neither T leaf proves empty K at Abstract, so Method freezes omitted and Require fails E314 before the Gauss application. |
+| G1_precise_mul_live | Abstract checks against both bounds. At Apply the Knight type matches the Mul head, but its K contains q2. Evidence for Precise fails E315 before the operand. |
+| G1_precise_mul_unknown | Mul matches the tracked argument. Unknown K fails the structural Precise check at Apply. |
+| G1_precise_mul_view | Each T leaf supplies Precise evidence, so the conditional hole exports NoK. The Gauss argument satisfies both bounds. The caller prints unknown A, empty K and the known empty form. |
+| G0_precise_pair | Require types under the binder, but (num,num) has no scalar Precise evidence. Apply fails before the pair can reach Require. |
+| G0_precise_num | Binder evidence admits Require. The closed num type satisfies Precise and uses the numeric Require premise. |
+| G0_precise_discard | Drop gives exactly the annotated discard trace. Precise accepts D("sample"); precise admission at the scalar boundary yields the center as num. |
+| G0_precise_gauss | Gauss matches the annotated tracked type. Known empty K suffices for Precise and discharges the tracked Require premise despite nonempty A. |
+| G0_precise_forbid_impl | Precise is already in scope and accepts num structurally. Impl refuses any attempt to register a dictionary for the built-in, even an empty one. |
+| G0_precise_exact | Abstract sees a rigid Precise scalar, which may carry aleatory sources or a discard trace. RequireExact fails E230 before the num call. |
+| G0_precise_parameters | Projection recovers T and U. Each nested Apply obtains Precise from its respective binder and returns num. The outer Apply checks num and D separately. Pair constructs the two results. |
+| G0_precise_released | The two quantity coefficients cancel for Require, but Sub retains q2 in K. Apply therefore refuses the explicit type argument at Precise evidence. |
+| G0_precise_forward_missing | Inner Apply checks the explicit rigid T. Its binder supplies no Precise evidence. Abstract fails before the outer num instance. |
+| G1_precise_seal | The ordinary Self result permits Knight at its Knowledge leaf. Method exports seal(T); the promise about T does not apply to this opaque result. Require has no guarantee and refuses at Abstract. |
+| G1_precise_wildcard | Method with explicit Knowledge dispatch needs two visibly tracked operands. Even with Precise and Mul in the binder each operand is rigid T. Method fails its input match before any Widen. |
