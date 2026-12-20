@@ -1,11 +1,14 @@
-// [Sato] A3: low-signal gate — Result TSV comparator & cell-median reporter (Lane C)
+// [Sato] A3: low-signal gate — Result TSV comparator (Lane C, Amendment 1)
 // Usage:
-//   1) Compare two G0low TSVs (33-column simulation TSV keyed by (cell, rep) OR 2-column vc TSV
-//      keyed by quantity; absolute tolerance <= 1e-9, NA aware; fails on tampered value, missing
-//      row, extra row, duplicate key, unsorted (cell, rep), NA mismatch, or bad header):
-//        g0low_compare <tsv_a> <tsv_b>
-//   2) Compute exact cell medians of G1..G5 (ALL & AUD, Q4 definitions) and J1..J5 for receipt:
-//        g0low_compare --medians <results.tsv>
+//   g0low_compare <tsv_a> <tsv_b>
+// Supports:
+//   - 37-column simulation TSVs keyed by (cell, rep) (CONTRACT.md §5 + AMENDMENT-1.md),
+//     including cross-lane comparison between a 4,800-row table (replicates 0..199) and a
+//     480-row Lane S table (replicates 0..19 of every cell): compares on the 480 shared keys,
+//     fails on any missing or extra key inside each table's expected range, fails on duplicate
+//     keys, bad headers, invalid numbers, NA mismatches (NA equals only NA), or |diff| > 1e-9.
+//   - 2-column vc TSVs (header: quantity\tvalue) with exact key-set match, NA awareness, and
+//     |diff| <= 1e-9.
 // Build: g++ -std=c++23 -O2 -ffp-contract=off -static -Wall -Wextra -Werror g0low_compare.cpp -o compare
 
 #include <algorithm>
@@ -25,8 +28,11 @@
 namespace {
 
 constexpr double kTol = 1.0e-9;
-constexpr size_t kSimCols = 33;
-constexpr size_t kSimValues = 31;
+constexpr int kNumCells = 24;
+constexpr int kShortReps = 20;
+constexpr int kFullReps = 200;
+constexpr size_t kSimCols = 37;
+constexpr size_t kSimValues = 35;
 
 constexpr std::array<std::string_view, kSimCols> kSimHeader = {
     "cell", "rep",
@@ -37,7 +43,8 @@ constexpr std::array<std::string_view, kSimCols> kSimHeader = {
     "AUD.N1", "AUD.N2", "AUD.N3", "AUD.N4", "AUD.N5",
     "AUD.TX", "AUD.TXI",
     "ALL.iself", "ALL.iothers", "AUD.iself", "AUD.iothers",
-    "J1", "J2", "J3", "J4", "J5"
+    "J1", "J2", "J3", "J4", "J5",
+    "K1", "K2", "K3", "K4"
 };
 
 void split_tabs(const std::string& line, std::vector<std::string>& cols) {
@@ -113,8 +120,6 @@ bool load_sim_tsv(const std::string& path, std::map<SimKey, SimRow>& table) {
     std::vector<std::string> cols;
     size_t line_no = 0;
     bool saw_header = false;
-    bool have_prev = false;
-    SimKey prev_key{-1, -1};
 
     while (std::getline(ifs, line)) {
         ++line_no;
@@ -142,8 +147,7 @@ bool load_sim_tsv(const std::string& path, std::map<SimKey, SimRow>& table) {
         }
 
         int cell = -1, rep = -1;
-        if (!parse_int_exact(cols[0], cell) || cell >= 24 ||
-            !parse_int_exact(cols[1], rep)) {
+        if (!parse_int_exact(cols[0], cell) || !parse_int_exact(cols[1], rep)) {
             std::fprintf(stderr, "ERROR: %s:%zu: invalid (cell, rep) = ('%s', '%s')\n",
                          path.c_str(), line_no, cols[0].c_str(), cols[1].c_str());
             return false;
@@ -155,14 +159,6 @@ bool load_sim_tsv(const std::string& path, std::map<SimKey, SimRow>& table) {
                          path.c_str(), line_no, cell, rep);
             return false;
         }
-        if (have_prev && !(prev_key < key)) {
-            std::fprintf(stderr,
-                         "ERROR: %s:%zu: rows not sorted by (cell, rep): (%d,%d) after (%d,%d)\n",
-                         path.c_str(), line_no, cell, rep, prev_key.first, prev_key.second);
-            return false;
-        }
-        have_prev = true;
-        prev_key = key;
 
         SimRow row;
         row.line_no = line_no;
@@ -203,73 +199,103 @@ struct ColStats {
     std::string worst_key = "-";
 };
 
+int expected_reps_for_table(const std::map<SimKey, SimRow>& tab) {
+    return (tab.size() <= 960) ? kShortReps : kFullReps;
+}
+
+void validate_key_range(const char* side,
+                        const std::map<SimKey, SimRow>& tab,
+                        int expected_reps,
+                        size_t& missing_cnt,
+                        size_t& extra_cnt,
+                        bool& failed) {
+    for (int c = 0; c < kNumCells; ++c) {
+        for (int r = 0; r < expected_reps; ++r) {
+            if (tab.find(SimKey{c, r}) == tab.end()) {
+                std::printf("MISSING_KEY\tside=%s\tcell=%d\trep=%d\n", side, c, r);
+                ++missing_cnt;
+                failed = true;
+            }
+        }
+    }
+    for (const auto& [k, row] : tab) {
+        (void)row;
+        if (k.first < 0 || k.first >= kNumCells || k.second < 0 || k.second >= expected_reps) {
+            std::printf("EXTRA_KEY\tside=%s\tcell=%d\trep=%d\n", side, k.first, k.second);
+            ++extra_cnt;
+            failed = true;
+        }
+    }
+}
+
 int compare_sim_tsvs(const std::string& path_a, const std::string& path_b) {
     std::map<SimKey, SimRow> tab_a, tab_b;
     if (!load_sim_tsv(path_a, tab_a) || !load_sim_tsv(path_b, tab_b)) {
         return 1;
     }
 
+    const int reps_a = expected_reps_for_table(tab_a);
+    const int reps_b = expected_reps_for_table(tab_b);
+    const int compare_reps = std::min(reps_a, reps_b);
+
     bool failed = false;
-    size_t missing_in_b = 0;
-    size_t missing_in_a = 0;
+    size_t missing_a = 0, extra_a = 0;
+    size_t missing_b = 0, extra_b = 0;
+    validate_key_range("A", tab_a, reps_a, missing_a, extra_a, failed);
+    validate_key_range("B", tab_b, reps_b, missing_b, extra_b, failed);
+
+    size_t keys_compared = 0;
     size_t total_na_mismatch = 0;
     size_t total_over_tol = 0;
     double global_max_diff = 0.0;
     std::array<ColStats, kSimValues> stats{};
 
-    for (const auto& [k, ra] : tab_a) {
-        auto it = tab_b.find(k);
-        if (it == tab_b.end()) {
-            std::printf("MISSING_IN_B\tcell=%d\trep=%d\n", k.first, k.second);
-            ++missing_in_b;
-            failed = true;
-            continue;
-        }
-        const SimRow& rb = it->second;
-        const std::string key_label =
-            std::to_string(k.first) + ":" + std::to_string(k.second);
+    for (int c = 0; c < kNumCells; ++c) {
+        for (int r = 0; r < compare_reps; ++r) {
+            SimKey k{c, r};
+            auto ita = tab_a.find(k);
+            auto itb = tab_b.find(k);
+            if (ita == tab_a.end() || itb == tab_b.end()) {
+                continue;
+            }
+            ++keys_compared;
+            const SimRow& ra = ita->second;
+            const SimRow& rb = itb->second;
+            const std::string key_label = std::to_string(c) + ":" + std::to_string(r);
 
-        for (size_t j = 0; j < kSimValues; ++j) {
-            const CellVal& ca = ra.vals[j];
-            const CellVal& cb = rb.vals[j];
-            ColStats& cs = stats[j];
-            const std::string col_name(kSimHeader[j + 2]);
+            for (size_t j = 0; j < kSimValues; ++j) {
+                const CellVal& ca = ra.vals[j];
+                const CellVal& cb = rb.vals[j];
+                ColStats& cs = stats[j];
+                const std::string col_name(kSimHeader[j + 2]);
 
-            if (ca.is_na && cb.is_na) {
-                ++cs.n_both_na;
-            } else if (ca.is_na != cb.is_na) {
-                std::printf("NA_MISMATCH\tcell=%d\trep=%d\tcol=%s\tA=%s\tB=%s\n",
-                            k.first, k.second, col_name.c_str(),
-                            ca.raw.c_str(), cb.raw.c_str());
-                ++cs.n_na_mismatch;
-                ++total_na_mismatch;
-                failed = true;
-            } else {
-                const double diff = std::abs(ca.value - cb.value);
-                if (cs.n_numeric == 0 || diff > cs.max_abs_diff) {
-                    cs.max_abs_diff = diff;
-                    cs.worst_key = key_label;
-                }
-                ++cs.n_numeric;
-                if (diff > global_max_diff) global_max_diff = diff;
-                if (!(diff <= kTol)) {
-                    std::printf("EXCEED_TOL\tcell=%d\trep=%d\tcol=%s\tA=%s\tB=%s\tdiff=%.17g\n",
-                                k.first, k.second, col_name.c_str(),
-                                ca.raw.c_str(), cb.raw.c_str(), diff);
-                    ++cs.n_over_tol;
-                    ++total_over_tol;
+                if (ca.is_na && cb.is_na) {
+                    ++cs.n_both_na;
+                } else if (ca.is_na != cb.is_na) {
+                    std::printf("NA_MISMATCH\tcell=%d\trep=%d\tcol=%s\tA=%s\tB=%s\n",
+                                c, r, col_name.c_str(),
+                                ca.raw.c_str(), cb.raw.c_str());
+                    ++cs.n_na_mismatch;
+                    ++total_na_mismatch;
                     failed = true;
+                } else {
+                    const double diff = std::abs(ca.value - cb.value);
+                    if (cs.n_numeric == 0 || diff > cs.max_abs_diff) {
+                        cs.max_abs_diff = diff;
+                        cs.worst_key = key_label;
+                    }
+                    ++cs.n_numeric;
+                    if (diff > global_max_diff) global_max_diff = diff;
+                    if (!(diff <= kTol)) {
+                        std::printf("EXCEED_TOL\tcell=%d\trep=%d\tcol=%s\tA=%s\tB=%s\tdiff=%.17g\n",
+                                    c, r, col_name.c_str(),
+                                    ca.raw.c_str(), cb.raw.c_str(), diff);
+                        ++cs.n_over_tol;
+                        ++total_over_tol;
+                        failed = true;
+                    }
                 }
             }
-        }
-    }
-
-    for (const auto& [k, rb] : tab_b) {
-        (void)rb;
-        if (tab_a.find(k) == tab_a.end()) {
-            std::printf("MISSING_IN_A\tcell=%d\trep=%d\n", k.first, k.second);
-            ++missing_in_a;
-            failed = true;
         }
     }
 
@@ -282,9 +308,11 @@ int compare_sim_tsvs(const std::string& path_a, const std::string& path_b) {
                     cs.n_na_mismatch, cs.n_over_tol, cs.worst_key.c_str());
     }
 
-    std::printf("SUMMARY\tmode=sim\trows_a=%zu\trows_b=%zu\tmissing_in_b=%zu\tmissing_in_a=%zu\t"
+    std::printf("SUMMARY\tmode=sim\trows_a=%zu\trows_b=%zu\texpected_reps_a=%d\texpected_reps_b=%d\t"
+                "compared_keys=%zu\tmissing_a=%zu\textra_a=%zu\tmissing_b=%zu\textra_b=%zu\t"
                 "na_mismatch=%zu\texceed_tol=%zu\tglobal_max_abs_diff=%.17g\tstatus=%s\n",
-                tab_a.size(), tab_b.size(), missing_in_b, missing_in_a,
+                tab_a.size(), tab_b.size(), reps_a, reps_b,
+                keys_compared, missing_a, extra_a, missing_b, extra_b,
                 total_na_mismatch, total_over_tol, global_max_diff,
                 failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
@@ -422,121 +450,12 @@ bool peek_first_line(const std::string& path, std::string& first_line) {
     return false;
 }
 
-double median_of(std::vector<double> v) {
-    std::sort(v.begin(), v.end());
-    const size_t n = v.size();
-    return 0.5 * (v[(n - 1) / 2] + v[n / 2]);
-}
-
-int report_cell_medians(const std::string& path) {
-    std::map<SimKey, SimRow> tab;
-    if (!load_sim_tsv(path, tab)) return 1;
-
-    constexpr std::array<const char*, 4> kScenNames = {"N", "A", "B", "C"};
-    constexpr std::array<const char*, 2> kWNames = {"0.3", "1.0"};
-    constexpr std::array<const char*, 3> kRhoNames = {"0", "0.5", "0.75"};
-
-    // Column offsets in SimRow::vals (which starts at kSimHeader[2] = ALL.E0):
-    // ALL: E0=0, ET=1, EL=2, ED=3, N1..N5=4..8, TX=9, TXI=10
-    // AUD: E0=11, ET=12, EL=13, ED=14, N1..N5=15..19, TX=20, TXI=21
-    // E0 iself/iothers: 22..25
-    // J1..J5: 26..30
-
-    auto print_g_table = [&](const char* region, size_t off) {
-        std::printf("\n### Medians per cell of G1..G5 (%s)\n\n", region);
-        std::printf("| cell | scen | w | rho | n_reps | G1 | G2 | G3 | G4 | G5 |\n");
-        std::printf("|---:|:---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-        for (int c = 0; c < 24; ++c) {
-            std::array<std::vector<double>, 5> g_vals;
-            size_t n_rows_cell = 0;
-            for (const auto& [k, row] : tab) {
-                if (k.first != c) continue;
-                ++n_rows_cell;
-                const auto& v = row.vals;
-                bool ok_base = !v[off + 0].is_na && !v[off + 1].is_na &&
-                               !v[off + 2].is_na && !v[off + 3].is_na;
-                bool ok_n = ok_base && !v[off + 4].is_na && !v[off + 5].is_na &&
-                            !v[off + 6].is_na && !v[off + 7].is_na && !v[off + 8].is_na;
-                if (ok_base) {
-                    const double e0 = v[off + 0].value;
-                    const double et = v[off + 1].value;
-                    const double el = v[off + 2].value;
-                    const double ed = v[off + 3].value;
-                    g_vals[0].push_back(el - e0); // G1 = EL - E0
-                    g_vals[1].push_back(el - et); // G2 = EL - ET
-                    g_vals[3].push_back(el - ed); // G4 = EL - ED
-                    g_vals[4].push_back(et - e0); // G5 = ET - E0
-                }
-                if (ok_n) {
-                    const double et = v[off + 1].value;
-                    const double mn = 0.2 * (v[off + 4].value + v[off + 5].value +
-                                             v[off + 6].value + v[off + 7].value +
-                                             v[off + 8].value);
-                    g_vals[2].push_back(et - mn); // G3 = ET - mean(N1..N5)
-                }
-            }
-            std::printf("| %d | %s | %s | %s | %zu",
-                        c, kScenNames[static_cast<size_t>(c / 6)],
-                        kWNames[static_cast<size_t>((c % 6) / 3)],
-                        kRhoNames[static_cast<size_t>(c % 3)],
-                        n_rows_cell);
-            for (size_t gi = 0; gi < 5; ++gi) {
-                if (g_vals[gi].empty()) std::printf(" | NA");
-                else std::printf(" | %.17g", median_of(g_vals[gi]));
-            }
-            std::printf(" |\n");
-        }
-    };
-
-    print_g_table("ALL", 0);
-    print_g_table("AUD", 11);
-
-    std::printf("\n### Medians per cell of J1..J5 (AUD)\n\n");
-    std::printf("| cell | scen | w | rho | n_reps | n_NA(J1..J5) | J1 | J2 | J3 | J4 | J5 |\n");
-    std::printf("|---:|:---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|\n");
-    for (int c = 0; c < 24; ++c) {
-        std::array<std::vector<double>, 5> j_vals;
-        std::array<size_t, 5> n_na{};
-        size_t n_rows_cell = 0;
-        for (const auto& [k, row] : tab) {
-            if (k.first != c) continue;
-            ++n_rows_cell;
-            for (size_t s = 0; s < 5; ++s) {
-                const CellVal& cv = row.vals[26 + s];
-                if (cv.is_na) ++n_na[s];
-                else j_vals[s].push_back(cv.value);
-            }
-        }
-        std::printf("| %d | %s | %s | %s | %zu | %zu/%zu/%zu/%zu/%zu",
-                    c, kScenNames[static_cast<size_t>(c / 6)],
-                    kWNames[static_cast<size_t>((c % 6) / 3)],
-                    kRhoNames[static_cast<size_t>(c % 3)],
-                    n_rows_cell,
-                    n_na[0], n_na[1], n_na[2], n_na[3], n_na[4]);
-        for (size_t s = 0; s < 5; ++s) {
-            if (j_vals[s].empty()) std::printf(" | NA");
-            else std::printf(" | %.17g", median_of(j_vals[s]));
-        }
-        std::printf(" |\n");
-    }
-
-    return 0;
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc != 3) {
-        std::fprintf(stderr,
-                     "Usage:\n"
-                     "  %s <tsv_a> <tsv_b>\n"
-                     "  %s --medians <results.tsv>\n",
-                     argv[0], argv[0]);
+        std::fprintf(stderr, "Usage: %s <tsv_a> <tsv_b>\n", argv[0]);
         return 1;
-    }
-
-    if (std::string_view(argv[1]) == "--medians") {
-        return report_cell_medians(argv[2]);
     }
 
     std::string hdr_a, hdr_b;

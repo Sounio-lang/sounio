@@ -13,43 +13,45 @@
 #
 # ============================================================================
 # [Sato] A3: low-signal gate — Lane C (C++23) Full 24x200 Simulation & VC Gate
+# Contract: CONTRACT.md (sha256 e9bac3c87d0d6e1bf3ad846e31e6df28f166aeffc9abefc7e85adad50ac472a0)
+# Amendment: AMENDMENT-1.md (sha256 7fd13dcfd54bf100b99782e7d3990bb249d9d8e7cff49937bf88adf4232483ef)
 #
-# Pre-submission predictions for the full run (frozen AFTER 2-replicate per
-# cell calibration jobs 43394 on r740 and 43446 on r770, and BEFORE submitting
-# the full 200-replicate run, per CONTRACT.md §7):
+# Pre-submission predictions (calibrated from jobs 43446 on r770 and 43473 on dl380,
+# frozen BEFORE submitting the post-amendment full run):
 #
-#   Calibration basis (job 43446, 8-way register-blocked g0low, 16 CPUs):
-#     - 2 replicates/cell (48 rows): sim2_16t = 7.962 s, sim2_1t = 59.733 s
-#     - vc mode on a3-q4/synthetic: vc_16t = 6.780 s, vc_1t = 22.711 s
-#     - sacct MaxRSS = 3,373,312 KiB (3.217 GiB; 3.234 GiB on r740 in 43394)
+#   Calibration basis:
+#     - Job 43446 (r770, 2 reps/cell, 16t): sim2_16t = 7.962 s, MaxRSS = 3.217 GiB
+#     - Job 43473 (dl380, 200 reps/cell, 16t): full_sim_16t = 1,007.812 s,
+#       vc_16t = 7.835 s, vc_1t = 30.247 s, Elapsed = 1,114 s, MaxRSS = 3.220 GiB
 #
 #   P1 (Full-Run Wall Time):
-#     - 16-thread full simulation (24 cells x 200 replicates = 4,800 rows):
-#       in [320, 1300] s (~380-650 s on r770 Granite Rapids; ~650-1250 s on
-#       r740 / r740b / dl380 Cascade Lake).
-#     - Total Slurm job wall time (full 4,800-row sim + 1-rep 16t/1t worker
-#       determinism check + vc mode 16t/1t on a3-q4/synthetic + comparator
-#       self/negative tests + median report): in [360, 1500] s (6 to 25 min).
+#     - 16-thread 24x200 (4,800-row, 37-column) simulation in [320, 1300] s.
+#     - Total Slurm job wall time (full sim + 1-rep 1t determinism + vc 16t/1t +
+#       pre-amendment 33-col identity check + comparator test suite) in [360, 1500] s.
 #
 #   P2 (Full-Run Memory / MaxRSS):
-#     - Peak Slurm job MaxRSS in [2.5, 4.5] GiB (point estimate ~3.25 GiB,
-#       governed by the 6 concurrent GIfTI surface workers in vc mode; full
-#       4,800-row simulation uses ~0.9-1.2 GiB across 16 worker threads).
+#     - Peak Slurm job MaxRSS in [2.5, 4.5] GiB (point estimate ~3.22 GiB).
 #
 #   P3 (Output Schema, Sorting & Worker-Count Independence):
-#     - cpp/results.tsv has exactly 4,801 lines (header + 4,800 rows) and
-#       33 tab-separated columns sorted strictly by (cell, rep).
-#     - 16-thread and 1-thread runs on rep=0 (24 rows) are byte-identical, and
-#       every rep=0 row of the 16-thread 200-rep results.tsv matches the
-#       1-thread run identically (0 byte diff).
-#     - cpp/vc-synthetic.tsv has 21 lines (header + 20 rows), with 16-thread
-#       and 1-thread executions producing identical SHA-256
+#     - cpp/results.tsv has 4,801 lines (header + 4,800 rows) and 37 tab-separated
+#       columns strictly sorted by (cell, rep).
+#     - rep=0 slice (24 rows, 37 columns) of 16-thread full run is byte-identical
+#       to 1-thread run.
+#     - cpp/vc-synthetic.tsv has 25 lines (header + 24 rows, adding K.1..K.4) with
+#       16-thread and 1-thread executions producing identical SHA-256, and its
+#       first 21 lines match pre-amendment vc-synthetic.tsv SHA-256
 #       (9804759104ad3829a3b7dbc52b306333c1d8a97e9a67c545bed34b9ba6897960).
 #
-#   P4 (Comparator Contract — BRIEF-C):
-#     - compare exits 0 on identical results.tsv and vc-synthetic.tsv, and
-#       exits 1 on tampered value (+1e-6), missing row, NA mismatch, and
-#       wrong header.
+#   P4 (Pre-Amendment 33-Column Identity):
+#     - cut -f1-33 results.tsv is byte-for-byte identical to results-pre-amendment.tsv
+#       (sha256: 2eccec44d0318c0e4b4817761485157bf2ceaa518ce7407557326815eb0359f3)
+#       across all 4,801 lines.
+#
+#   P5 (Comparator Contract — BRIEF-C + AMENDMENT-1):
+#     - compare exits 0 on 4,800 vs 4,800, 4,800 vs 480 (rep 0..19) in both orders,
+#       and vc 24 vs 24; exits 1 on tampered value (+1e-6), missing row in 0..19,
+#       extra row (0, 20) on a 20-rep slice, missing row in 0..199, NA mismatch,
+#       and wrong header.
 # ============================================================================
 
 set -euo pipefail
@@ -59,6 +61,9 @@ Q4_SYNTH="/orangefs/training/claude/tribe-music/a3-q4/synthetic"
 OUT_DIR="${G0LOW_ROOT}/cpp"
 BIN_STAGE_DIR="${OUT_DIR}/bin"
 MANIFEST_ENV="${BIN_STAGE_DIR}/COMMIT_MANIFEST.env"
+PRE_AMEND_TSV="${OUT_DIR}/results-pre-amendment.tsv"
+PRE_AMEND_SHA="2eccec44d0318c0e4b4817761485157bf2ceaa518ce7407557326815eb0359f3"
+PRE_AMEND_VC_SHA="9804759104ad3829a3b7dbc52b306333c1d8a97e9a67c545bed34b9ba6897960"
 REPO_URL="https://github.com/Sounio-lang/sounio.git"
 
 # Contract §7 & Q4 §9 guard: never touch real data
@@ -70,6 +75,10 @@ if [[ "${VC_INPUT%/}" == "${REAL_ROOT}" && "${SATO_ALLOW_REAL_DATA:-0}" != "1" ]
 fi
 if [[ ! -f "${VC_INPUT}/READY" ]]; then
     echo "ERROR: synthetic Q4 input tree ${VC_INPUT} is missing READY sentinel" >&2
+    exit 1
+fi
+if [[ ! -f "${PRE_AMEND_TSV}" ]]; then
+    echo "ERROR: missing pre-amendment baseline ${PRE_AMEND_TSV}" >&2
     exit 1
 fi
 if [[ ! -f "${MANIFEST_ENV}" ]]; then
@@ -134,7 +143,7 @@ if [[ "${ACTUAL_CMP_BIN_SHA}" != "${COMPARE_BIN_SHA256}" ]]; then
 fi
 chmod +x "${WORKDIR}/bin/g0low" "${WORKDIR}/bin/compare"
 
-# If g++ + zlib.h are also present on the worker node, compile a fresh node binary and verify vc agreement
+# Cross-check vc build if node g++ and zlib.h are present
 if command -v g++ >/dev/null 2>&1 && [[ -f /usr/include/zlib.h ]]; then
     echo "[sato-a3-g0low-cpp] node g++ available ($(g++ --version | head -n1)); compiling cross-check binary"
     g++ -std=c++23 -O2 -ffp-contract=off -pthread -Wall -Wextra -Werror \
@@ -142,7 +151,7 @@ if command -v g++ >/dev/null 2>&1 && [[ -f /usr/include/zlib.h ]]; then
     SATO_G0LOW_THREADS=16 "${WORKDIR}/bin/g0low_node" vc "${VC_INPUT}" "${WORKDIR}/vc_node.tsv" > "${WORKDIR}/vc_node.log"
 fi
 
-# 3. Full 24 x 200 = 4,800 replicate simulation with 16 threads
+# 3. Full 24 x 200 = 4,800 replicate simulation with 16 threads (37 columns)
 T0_NS="$(date +%s%N)"
 SATO_G0LOW_THREADS=16 "${WORKDIR}/bin/g0low" "${WORKDIR}/results.tsv" 200
 T1_NS="$(date +%s%N)"
@@ -150,12 +159,39 @@ FULL_SIM_16T_MS=$(( (T1_NS - T0_NS) / 1000000 ))
 RESULTS_LINES="$(wc -l < "${WORKDIR}/results.tsv")"
 RESULTS_COLS="$(awk -F'\t' 'NR==1{print NF}' "${WORKDIR}/results.tsv")"
 echo "[sato-a3-g0low-cpp] full_sim_16t_ms=${FULL_SIM_16T_MS} lines=${RESULTS_LINES} cols=${RESULTS_COLS}"
-if [[ "${RESULTS_LINES}" -ne 4801 || "${RESULTS_COLS}" -ne 33 ]]; then
+if [[ "${RESULTS_LINES}" -ne 4801 || "${RESULTS_COLS}" -ne 37 ]]; then
     echo "ERROR: unexpected results.tsv dimensions (lines=${RESULTS_LINES}, cols=${RESULTS_COLS})" >&2
     exit 1
 fi
 
-# 4. Worker-count independence check: 1-thread run on rep=0 (24 cells) vs extracted rep=0 rows of 16-thread full run
+# Verify strict (cell, rep) sort order and column count on every line
+awk -F'\t' '
+    NR == 1 { if (NF != 37) { print "BAD_HDR_NF=" NF; exit 1 }; next }
+    {
+        if (NF != 37) { print "BAD_NF line=" NR " nf=" NF; exit 1 }
+        c = $1 + 0; r = $2 + 0
+        if (NR > 2 && !(c > pc || (c == pc && r > pr))) {
+            print "UNSORTED line=" NR " (" pc "," pr ")->(" c "," r ")"
+            exit 1
+        }
+        pc = c; pr = r
+    }
+' "${WORKDIR}/results.tsv"
+echo "[sato-a3-g0low-cpp] sort_and_width_check=PASS"
+
+# 4. Pre-amendment 33-column identity check
+ACTUAL_PRE33_SHA="$(cut -f1-33 "${WORKDIR}/results.tsv" | sha256sum | awk '{print $1}')"
+BASE_PRE33_SHA="$(sha256sum "${PRE_AMEND_TSV}" | awk '{print $1}')"
+echo "[sato-a3-g0low-cpp] pre_amend_33col_sha=${ACTUAL_PRE33_SHA} baseline_sha=${BASE_PRE33_SHA}"
+if [[ "${ACTUAL_PRE33_SHA}" != "${PRE_AMEND_SHA}" || "${BASE_PRE33_SHA}" != "${PRE_AMEND_SHA}" ]]; then
+    echo "ERROR: first 33 columns differ from results-pre-amendment.tsv" >&2
+    exit 1
+fi
+
+# Report NA counts only (no scientific values)
+awk -F'\t' 'NR>1{ for(i=29;i<=33;i++) if($i=="NA") jna++; for(i=34;i<=37;i++) if($i=="NA") kna++ } END{ print "[sato-a3-g0low-cpp] na_cells_J1_J5=" jna+0 " na_cells_K1_K4=" kna+0 }' "${WORKDIR}/results.tsv"
+
+# 5. Worker-count independence check: 1-thread run on rep=0 (24 cells, 37 columns) vs 16-thread slice
 T2_NS="$(date +%s%N)"
 SATO_G0LOW_THREADS=1 "${WORKDIR}/bin/g0low" "${WORKDIR}/sim1_1t.tsv" 1 > "${WORKDIR}/sim1_1t.log"
 T3_NS="$(date +%s%N)"
@@ -169,7 +205,7 @@ if [[ "${SHA_REP0_16T}" != "${SHA_REP0_1T}" ]]; then
     exit 1
 fi
 
-# 5. Variance mode (vc) on ../a3-q4/synthetic/ with 16 threads and 1 thread
+# 6. Variance mode (vc) on ../a3-q4/synthetic/ with 16 threads and 1 thread (25 lines = header + 24 rows)
 T4_NS="$(date +%s%N)"
 SATO_G0LOW_THREADS=16 "${WORKDIR}/bin/g0low" vc "${VC_INPUT}" "${WORKDIR}/vc-synthetic.tsv"
 T5_NS="$(date +%s%N)"
@@ -183,63 +219,84 @@ VC_1T_MS=$(( (T7_NS - T6_NS) / 1000000 ))
 SHA_VC_16T="$(sha256sum "${WORKDIR}/vc-synthetic.tsv" | awk '{print $1}')"
 SHA_VC_1T="$(sha256sum "${WORKDIR}/vc_1t.tsv" | awk '{print $1}')"
 VC_LINES="$(wc -l < "${WORKDIR}/vc-synthetic.tsv")"
-echo "[sato-a3-g0low-cpp] vc_16t_ms=${VC_16T_MS} vc_1t_ms=${VC_1T_MS} lines=${VC_LINES} sha_16t=${SHA_VC_16T} sha_1t=${SHA_VC_1T}"
-if [[ "${SHA_VC_16T}" != "${SHA_VC_1T}" || "${VC_LINES}" -ne 21 ]]; then
-    echo "ERROR: vc mode determinism or line-count check failed" >&2
+VC_FIRST21_SHA="$(head -n 21 "${WORKDIR}/vc-synthetic.tsv" | sha256sum | awk '{print $1}')"
+echo "[sato-a3-g0low-cpp] vc_16t_ms=${VC_16T_MS} vc_1t_ms=${VC_1T_MS} lines=${VC_LINES} sha_16t=${SHA_VC_16T} sha_1t=${SHA_VC_1T} first21_sha=${VC_FIRST21_SHA}"
+if [[ "${SHA_VC_16T}" != "${SHA_VC_1T}" || "${VC_LINES}" -ne 25 || "${VC_FIRST21_SHA}" != "${PRE_AMEND_VC_SHA}" ]]; then
+    echo "ERROR: vc mode determinism, line count (25), or first-21-line identity check failed" >&2
     exit 1
 fi
 if [[ -f "${WORKDIR}/vc_node.tsv" ]]; then
     "${WORKDIR}/bin/compare" "${WORKDIR}/vc-synthetic.tsv" "${WORKDIR}/vc_node.tsv"
 fi
 
-# 6. Comparator verification (self-consistency, tampered value, missing row, NA mismatch, wrong header)
-echo "[sato-a3-g0low-cpp] running compare self-consistency checks..."
-"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/results.tsv"
-"${WORKDIR}/bin/compare" "${WORKDIR}/vc-synthetic.tsv" "${WORKDIR}/vc-synthetic.tsv"
+# 7. Comparator verification (4800 vs 4800, 4800 vs 480 both ways, vc 24 vs 24, and all failure cases)
+echo "[sato-a3-g0low-cpp] running compare positive checks..."
+"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/results.tsv" | tail -n 1
+awk -F'\t' 'NR==1 || ($2 + 0) < 20' "${WORKDIR}/results.tsv" > "${WORKDIR}/short_480.tsv"
+"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/short_480.tsv" | tail -n 1
+"${WORKDIR}/bin/compare" "${WORKDIR}/short_480.tsv" "${WORKDIR}/results.tsv" | tail -n 1
+"${WORKDIR}/bin/compare" "${WORKDIR}/vc-synthetic.tsv" "${WORKDIR}/vc-synthetic.tsv" | tail -n 1
 
-echo "[sato-a3-g0low-cpp] running compare tampered-value failure test (+1e-6 on row 2)..."
-awk -F'\t' 'BEGIN{OFS="\t"} NR==2{$5 = $5 + 0.000001} {print}' \
-    "${WORKDIR}/results.tsv" > "${WORKDIR}/tampered_val.tsv"
+echo "[sato-a3-g0low-cpp] running compare negative checks..."
+awk -F'\t' 'BEGIN{OFS="\t"} NR==2{$37 = $37 + 0.000001} {print}' \
+    "${WORKDIR}/short_480.tsv" > "${WORKDIR}/tampered_val.tsv"
 set +e
 "${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/tampered_val.tsv" > "${WORKDIR}/tampered_val.report" 2>&1
 RC_VAL=$?
 set -e
-tail -n 4 "${WORKDIR}/tampered_val.report"
+tail -n 1 "${WORKDIR}/tampered_val.report"
 if [[ "${RC_VAL}" -ne 1 ]]; then
     echo "ERROR: compare did not exit 1 on tampered value (got ${RC_VAL})" >&2
     exit 1
 fi
 
-echo "[sato-a3-g0low-cpp] running compare missing-row failure test (row 42 removed)..."
-awk 'NR != 42' "${WORKDIR}/results.tsv" > "${WORKDIR}/tampered_missing.tsv"
+awk -F'\t' '!($1 == "3" && $2 == "12")' "${WORKDIR}/short_480.tsv" > "${WORKDIR}/missing_short.tsv"
 set +e
-"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/tampered_missing.tsv" > "${WORKDIR}/tampered_missing.report" 2>&1
-RC_MIS=$?
+"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/missing_short.tsv" > "${WORKDIR}/missing_short.report" 2>&1
+RC_MISS_SHORT=$?
 set -e
-head -n 2 "${WORKDIR}/tampered_missing.report"
-tail -n 2 "${WORKDIR}/tampered_missing.report"
-if [[ "${RC_MIS}" -ne 1 ]]; then
-    echo "ERROR: compare did not exit 1 on missing row (got ${RC_MIS})" >&2
+tail -n 1 "${WORKDIR}/missing_short.report"
+if [[ "${RC_MISS_SHORT}" -ne 1 ]]; then
+    echo "ERROR: compare did not exit 1 on missing row in 0..19 (got ${RC_MISS_SHORT})" >&2
     exit 1
 fi
 
-echo "[sato-a3-g0low-cpp] running compare NA-mismatch failure test..."
+{ cat "${WORKDIR}/short_480.tsv"; awk -F'\t' '$1 == "0" && $2 == "20"' "${WORKDIR}/results.tsv"; } > "${WORKDIR}/extra_short.tsv"
+set +e
+"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/extra_short.tsv" > "${WORKDIR}/extra_short.report" 2>&1
+RC_EXTRA_SHORT=$?
+set -e
+tail -n 1 "${WORKDIR}/extra_short.report"
+if [[ "${RC_EXTRA_SHORT}" -ne 1 ]]; then
+    echo "ERROR: compare did not exit 1 on extra row (0,20) in 20-rep slice (got ${RC_EXTRA_SHORT})" >&2
+    exit 1
+fi
+
+awk 'NR != 42' "${WORKDIR}/results.tsv" > "${WORKDIR}/missing_full.tsv"
+set +e
+"${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/missing_full.tsv" > "${WORKDIR}/missing_full.report" 2>&1
+RC_MISS_FULL=$?
+set -e
+tail -n 1 "${WORKDIR}/missing_full.report"
+if [[ "${RC_MISS_FULL}" -ne 1 ]]; then
+    echo "ERROR: compare did not exit 1 on missing row in 0..199 (got ${RC_MISS_FULL})" >&2
+    exit 1
+fi
+
 awk -F'\t' 'BEGIN{OFS="\t"} NR==2{$29 = ($29 == "NA" ? "1.0" : "NA")} {print}' \
-    "${WORKDIR}/results.tsv" > "${WORKDIR}/tampered_na.tsv"
+    "${WORKDIR}/short_480.tsv" > "${WORKDIR}/tampered_na.tsv"
 set +e
 "${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/tampered_na.tsv" > "${WORKDIR}/tampered_na.report" 2>&1
 RC_NA=$?
 set -e
-head -n 2 "${WORKDIR}/tampered_na.report"
-tail -n 2 "${WORKDIR}/tampered_na.report"
+tail -n 1 "${WORKDIR}/tampered_na.report"
 if [[ "${RC_NA}" -ne 1 ]]; then
     echo "ERROR: compare did not exit 1 on NA mismatch (got ${RC_NA})" >&2
     exit 1
 fi
 
-echo "[sato-a3-g0low-cpp] running compare wrong-header failure test..."
 awk -F'\t' 'BEGIN{OFS="\t"} NR==1{$1="bucket"} {print}' \
-    "${WORKDIR}/results.tsv" > "${WORKDIR}/tampered_hdr.tsv"
+    "${WORKDIR}/short_480.tsv" > "${WORKDIR}/tampered_hdr.tsv"
 set +e
 "${WORKDIR}/bin/compare" "${WORKDIR}/results.tsv" "${WORKDIR}/tampered_hdr.tsv" > "${WORKDIR}/tampered_hdr.report" 2>&1
 RC_HDR=$?
@@ -251,7 +308,7 @@ if [[ "${RC_HDR}" -ne 1 ]]; then
 fi
 echo "[sato-a3-g0low-cpp] all comparator checks verified"
 
-# 7. Atomically publish results.tsv and vc-synthetic.tsv to /orangefs/training/claude/tribe-music/a3-g0low/cpp/
+# 8. Atomically publish results.tsv and vc-synthetic.tsv to /orangefs/training/claude/tribe-music/a3-g0low/cpp/
 cp "${WORKDIR}/results.tsv" "${OUT_DIR}/results.tsv.tmp.${SLURM_JOB_ID}"
 mv "${OUT_DIR}/results.tsv.tmp.${SLURM_JOB_ID}" "${OUT_DIR}/results.tsv"
 
@@ -260,13 +317,6 @@ mv "${OUT_DIR}/vc-synthetic.tsv.tmp.${SLURM_JOB_ID}" "${OUT_DIR}/vc-synthetic.ts
 
 RESULTS_SHA256="$(sha256sum "${OUT_DIR}/results.tsv" | awk '{print $1}')"
 VC_SHA256="$(sha256sum "${OUT_DIR}/vc-synthetic.tsv" | awk '{print $1}')"
-echo "[sato-a3-g0low-cpp] published ${OUT_DIR}/results.tsv lines=${RESULTS_LINES} sha256=${RESULTS_SHA256}"
+echo "[sato-a3-g0low-cpp] published ${OUT_DIR}/results.tsv lines=${RESULTS_LINES} cols=${RESULTS_COLS} sha256=${RESULTS_SHA256}"
 echo "[sato-a3-g0low-cpp] published ${OUT_DIR}/vc-synthetic.tsv lines=${VC_LINES} sha256=${VC_SHA256}"
-
-echo "[sato-a3-g0low-cpp] === vc-synthetic.tsv ==="
-cat "${OUT_DIR}/vc-synthetic.tsv"
-
-echo "[sato-a3-g0low-cpp] === Cell Medians (G1..G5 and J1..J5) ==="
-"${WORKDIR}/bin/compare" --medians "${OUT_DIR}/results.tsv"
-
 echo "[sato-a3-g0low-cpp] DONE"

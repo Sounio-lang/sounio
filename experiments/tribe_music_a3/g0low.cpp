@@ -414,6 +414,8 @@ struct AudVarianceComponents {
     std::array<std::array<double, kNumSubjects>, kNumSubjects> K{};
     std::array<bool, kNumSubjects> J_valid{};
     std::array<double, kNumSubjects> J{};
+    std::array<bool, 4> K4_valid{};
+    std::array<double, 4> K4{};
 };
 
 AudVarianceComponents compute_aud_vc(const double* y_data, double divisor) {
@@ -507,6 +509,26 @@ AudVarianceComponents compute_aud_vc(const double* y_data, double divisor) {
         vc.J[static_cast<size_t>(s)] = ok ? (sum_j / static_cast<double>(kNumSubjects - 1)) : 0.0;
     }
 
+    // Amendment 1: K1..K4 = J_s computed with subjects 1 to 4 only (s, u in 0..3).
+    // NA only if one of R_1..R_4 is <= 0.
+    const bool r14_ok =
+        (vc.R[0] > 0.0) && (vc.R[1] > 0.0) && (vc.R[2] > 0.0) && (vc.R[3] > 0.0);
+    for (int64_t s = 0; s < 4; ++s) {
+        vc.K4_valid[static_cast<size_t>(s)] = r14_ok;
+        if (!r14_ok) {
+            vc.K4[static_cast<size_t>(s)] = 0.0;
+            continue;
+        }
+        const double rs = vc.R[static_cast<size_t>(s)];
+        double sum_k = 0.0;
+        for (int64_t u = 0; u < 4; ++u) {
+            if (u == s) continue;
+            const double ru = vc.R[static_cast<size_t>(u)];
+            sum_k += vc.K[static_cast<size_t>(s)][static_cast<size_t>(u)] / std::sqrt(rs * ru);
+        }
+        vc.K4[static_cast<size_t>(s)] = sum_k / 3.0;
+    }
+
     return vc;
 }
 
@@ -529,6 +551,8 @@ struct ReplicateOutput {
     double aud_iothers = 0.0;
     std::array<bool, kNumSubjects> j_ok{};
     std::array<double, kNumSubjects> j_val{};
+    std::array<bool, 4> k4_ok{};
+    std::array<double, 4> k4_val{};
 };
 
 struct SimWorkerScratch {
@@ -1046,10 +1070,12 @@ ReplicateOutput simulate_replicate(int cell, int rep,
         }
     }
 
-    // J1..J5 on AUD parcels pooled (§4, divisor = 1.0; scale invariant)
+    // J1..J5 and K1..K4 on AUD parcels pooled (§4 + Amendment 1, divisor = 1.0; scale invariant)
     const AudVarianceComponents vc = compute_aud_vc(sc.y_data.data(), 1.0);
     out.j_ok = vc.J_valid;
     out.j_val = vc.J;
+    out.k4_ok = vc.K4_valid;
+    out.k4_val = vc.K4;
 
     return out;
 }
@@ -1097,13 +1123,14 @@ int run_simulation_mode(const fs::path& out_tsv, int64_t n_reps) {
     for (int t = 0; t < nw; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
 
-    // Emit TSV sorted by cell then replicate (§5: 33 columns)
+    // Emit TSV sorted by cell then replicate (§5 + Amendment 1: 37 columns)
     std::ostringstream oss;
     oss << "cell\trep"
         << "\tALL.E0\tALL.ET\tALL.EL\tALL.ED\tALL.N1\tALL.N2\tALL.N3\tALL.N4\tALL.N5\tALL.TX\tALL.TXI"
         << "\tAUD.E0\tAUD.ET\tAUD.EL\tAUD.ED\tAUD.N1\tAUD.N2\tAUD.N3\tAUD.N4\tAUD.N5\tAUD.TX\tAUD.TXI"
         << "\tALL.iself\tALL.iothers\tAUD.iself\tAUD.iothers"
-        << "\tJ1\tJ2\tJ3\tJ4\tJ5\n";
+        << "\tJ1\tJ2\tJ3\tJ4\tJ5"
+        << "\tK1\tK2\tK3\tK4\n";
 
     auto emit_opt = [&](bool ok, double val) {
         oss << '\t' << (ok ? fmt_f64(val) : "NA");
@@ -1124,6 +1151,9 @@ int run_simulation_mode(const fs::path& out_tsv, int64_t n_reps) {
         emit_opt(r.aud_e0_ok, r.aud_iothers);
         for (int s = 0; s < kNumSubjects; ++s) {
             emit_opt(r.j_ok[static_cast<size_t>(s)], r.j_val[static_cast<size_t>(s)]);
+        }
+        for (int s = 0; s < 4; ++s) {
+            emit_opt(r.k4_ok[static_cast<size_t>(s)], r.k4_val[static_cast<size_t>(s)]);
         }
         oss << '\n';
     }
@@ -1948,6 +1978,11 @@ int run_vc_mode(const fs::path& root, const fs::path& out_tsv) {
             << (vc.J_valid[static_cast<size_t>(s)] ? fmt_f64(vc.J[static_cast<size_t>(s)]) : "NA")
             << '\n';
     }
+    for (int s = 0; s < 4; ++s) {
+        oss << "K." << (s + 1) << '\t'
+            << (vc.K4_valid[static_cast<size_t>(s)] ? fmt_f64(vc.K4[static_cast<size_t>(s)]) : "NA")
+            << '\n';
+    }
 
     if (out_tsv.has_parent_path() && !out_tsv.parent_path().empty()) {
         fs::create_directories(out_tsv.parent_path());
@@ -1959,7 +1994,7 @@ int run_vc_mode(const fs::path& root, const fs::path& out_tsv) {
     if (!ofs) die("failed writing vc output TSV: " + out_tsv.string());
     ofs.close();
 
-    std::printf("[g0low_cpp:vc] wrote 20 rows (+ header) to %s\n", out_tsv.string().c_str());
+    std::printf("[g0low_cpp:vc] wrote 24 rows (+ header) to %s\n", out_tsv.string().c_str());
     return 0;
 }
 
