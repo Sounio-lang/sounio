@@ -286,6 +286,7 @@ def certify(compiler, source, output):
     if "import SCInformationPacked" in proof:
         station = "HR117"
     print(f"{station}_CERTIFIED inverses={n} source_sha256={digest}")
+    return [line.split()[1:5] for line in run.stdout.splitlines() if line.startswith("SIO_PACK_V1 ")]
 
 
 if __name__ == "__main__":
