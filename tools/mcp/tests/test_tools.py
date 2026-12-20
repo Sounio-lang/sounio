@@ -49,9 +49,7 @@ def test_check_validity_treats_warnings_as_non_fatal() -> None:
     assert check_module.has_error_diagnostics([]) is False
     assert check_module.has_error_diagnostics([{"severity": "warning", "lsp_severity": 2}]) is False
     assert check_module.has_error_diagnostics([{"severity": "info"}, {"severity": "hint"}]) is False
-    assert (
-        check_module.has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
-    )
+    assert check_module.has_error_diagnostics([{"severity": "warning"}, {"severity": "error"}]) is True
 
 
 @pytest.mark.asyncio

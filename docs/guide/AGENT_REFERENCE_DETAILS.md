@@ -80,7 +80,7 @@ Run the MCP server with Claude Code:
 ```bash
 pip install -e tools/mcp
 python -m sounio_mcp.server --transport stdio
-claude --mcp-server sounio=python:-m:sounio_mcp.server
+claude mcp add sounio -- python -m sounio_mcp.server
 ```
 
 Use `sounio_check` as the first repair-loop step for `.sio` edits. The tool returns the same diagnostic wire family as `souc check --json` and `tools/shared/diagnostic_schema.json`, with MCP-friendly `line`/`column`/`span` fields. For compiler errors, read `sounio://errors/{code}`; for stdlib context, read `sounio://stdlib/{module}`.

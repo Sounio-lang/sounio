@@ -14,7 +14,7 @@ python -m sounio_mcp.server --transport stdio
 Claude Code:
 
 ```bash
-claude --mcp-server sounio=python:-m:sounio_mcp.server
+claude mcp add sounio -- python -m sounio_mcp.server
 ```
 
 The server resolves `souc` through `scripts/lib/resolve_souc.sh`, which in this

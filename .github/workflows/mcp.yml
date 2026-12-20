@@ -1,0 +1,59 @@
+name: MCP server tests
+
+# The MCP stdio server's pytest suite (tools/mcp/tests) had no dedicated CI
+# execution: CI's job list names no MCP/pytest step, so a green CI Decision
+# never demonstrated these tests ran (noted in the #3963/#3958 integration
+# handoffs). This workflow executes the suite on the exact PR head whenever
+# MCP files change. It is intentionally NOT a required check: CI Decision in
+# ci.yml remains the single merge gate. On main the suite today has exactly
+# the three warning-validity failures that #3958 fixes (merge candidate);
+# on heads carrying that fix (e.g. #3963) the full suite passes.
+
+on:
+  pull_request:
+    paths:
+      - 'tools/mcp/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-pytest-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: MCP pytest (exact head)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          filter: blob:none
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/mcp/pyproject.toml
+      - name: Install test dependencies
+        run: python3 -m pip install --disable-pip-version-check 'mcp>=1.12.4,<2.0' 'pytest>=8.2' 'pytest-asyncio>=0.23' 'jsonschema>=4.22'
+      # Several tests drive the real compiler through the MCP tools; the
+      # materializer verifies the committed prebuilt's sha256.
+      - name: Materialize the committed Madaros prebuilt
+        run: bash scripts/lib/materialize_madaros_prebuilt.sh
+      - name: Run the MCP suite
+        working-directory: tools/mcp
+        run: python3 -m pytest tests/ -q --junitxml="$RUNNER_TEMP/mcp-pytest.xml"
+      - name: Receipt (head and compiler identity)
+        run: |
+          echo "MCP_PYTEST_HEAD=${{ github.event.pull_request.head.sha }}"
+          sha256sum bin/madaros-linux-x86_64 | awk '{print "MCP_PYTEST_COMPILER_SHA256=" $1}'
+      - name: Upload pytest receipt on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-pytest-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mcp-pytest.xml
+          if-no-files-found: warn
+          retention-days: 14
