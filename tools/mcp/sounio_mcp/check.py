@@ -24,17 +24,6 @@ def has_error_diagnostics(diagnostics: list[dict[str, Any]]) -> bool:
     return any(d.get("severity") == "error" for d in diagnostics)
 
 
-def has_error_diagnostics(diagnostics: list[dict[str, Any]]) -> bool:
-    """Return True when a diagnostic list contains at least one error.
-
-    Warning-severity diagnostics (for example the science-boundary reporter's
-    advisory ``warning[E-SRB-000]`` lines) do not make a check invalid: the
-    compiler's own verdict is the process exit status.
-    """
-
-    return any(d.get("severity") == "error" for d in diagnostics)
-
-
 async def sounio_check(source_path: str) -> dict[str, Any]:
     """Type-check a Sounio source file and return structured diagnostics."""
 
