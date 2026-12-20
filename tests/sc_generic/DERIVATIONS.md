@@ -92,3 +92,12 @@ Each row checks one complete module, including its unused items.
 | G0_precise_forward_missing | Inner Apply checks the explicit rigid T. Its binder supplies no Precise evidence. Abstract fails before the outer num instance. |
 | G1_precise_seal | The ordinary Self result permits Knight at its Knowledge leaf. Method exports seal(T); the promise about T does not apply to this opaque result. Require has no guarantee and refuses at Abstract. |
 | G1_precise_wildcard | Method with explicit Knowledge dispatch needs two visibly tracked operands. Even with Precise and Mul in the binder each operand is rigid T. Method fails its input match before any Widen. |
+| G0_inverted_knight | The sole declaration is globally consistent, but the local Knight premise fails because 2 > 0, giving E314. |
+| G0_large_coefficient_live | Scaling twice gives q2 coefficient 2^32 × 2^32 = 2^64. Its normalized coefficient is nonzero and K contains q2, so Require refuses E314. |
+| G0_large_coefficient_cancel | Let shares q2. Sub contributes +2^64 and −2^64 for that releasing identity, giving exactly zero after normalization. Require returns num. |
+| G0_runtime_mix_nums | Both Lit operands are num. runtimeMix requires a tracked first operand, so the shape fails E315. |
+| G0_runtime_mix_tracked | Gauss types both operands as tracked. The second operand must be num, so runtimeMix refuses E315. |
+| G1_exact_sealed | Rigid dispatch obtains Read from T and exports seal(T). RequireExact has no exactness evidence for that sealed result and refuses E230 while checking the unused template. |
+| G0_unknown_k_known_form | Unknown K admits q2 in the parameter form. Sub retains Unknown K and concatenates q2:+1 and q2:−1. Their shared quantity releases under Require, so the template checks and Lit gives num at run. |
+| G1_permuted_methods | The impl supplies both names once. By name, Lit meets one and Gauss meets two with empty K. Dispatch at num exports the NoK view with unknown A and empty raw form. |
+| G1_duplicate_method | The impl has the declared number of entries, but repeats one and omits two. Its method set fails at registration with E315. |
