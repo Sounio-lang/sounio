@@ -16,7 +16,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def routing(root):
+def routing(root, top="hr9"):
     summary = (root / "summary.rpt").read_text()
     require("All user specified timing constraints are met." in summary, "global timing")
     lines = [line.split() for line in summary.splitlines() if line.startswith(CLOCK + " ")]
@@ -31,11 +31,11 @@ def routing(root):
         require(CLOCK in detail and match and float(match[1]) == float(domain[i]), report)
     util = (root / "_x/reports/link/imp/impl_1_kernel_util_routed.rpt").read_text()
     require("Design State : Routed" in util, "utilization stage")
-    [row] = [line for line in util.splitlines() if re.match(r"\|\s+hr9_1\s+\|", line)]
+    [row] = [line for line in util.splitlines() if re.match(rf"\|\s+{re.escape(top)}_1\s+\|", line)]
     resources = dict(zip(("LUT", "LUTAsMem", "FF", "BRAM", "URAM", "DSP"),
                          map(int, re.findall(r"(\d+)\s+\[", row)), strict=True))
-    info = (root / "hr9.info").read_text()
-    require(re.findall(r"^Instance:\s+(\S+)", info, re.M) == ["hr9_1"], "CU count")
+    info = (root / f"{top}.info").read_text()
+    require(re.findall(r"^Instance:\s+(\S+)", info, re.M) == [top + "_1"], "CU count")
     require(re.search(r"Name:\s+ss_ucs_aclk_kernel_00\s+Type:\s+SCALABLE\s+"
                       r"Default Freq:\s+\d+ MHz\s+Requested Freq:\s+250 MHz\s+"
                       r"Achieved Freq:\s+250 MHz", info), "image frequency")
