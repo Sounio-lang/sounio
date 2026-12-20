@@ -8,6 +8,17 @@ from .common import SounioToolError, resolve_souc, run_command, sio_source_path
 from .diagnostics import diagnostics_from_payload, shared_diagnostic_envelope
 
 
+def has_error_diagnostics(diagnostics: list[dict[str, Any]]) -> bool:
+    """Return True when a diagnostic list contains at least one error.
+
+    Warning-severity diagnostics (for example the science-boundary reporter's
+    advisory ``warning[E-SRB-000]`` lines) do not make a check invalid: the
+    compiler's own verdict is the process exit status.
+    """
+
+    return any(d.get("severity") == "error" for d in diagnostics)
+
+
 async def sounio_check(source_path: str) -> dict[str, Any]:
     """Type-check a Sounio source file and return structured diagnostics."""
 
@@ -83,7 +94,11 @@ async def sounio_check(source_path: str) -> dict[str, Any]:
                 }
             ]
     return {
-        "valid": not diagnostics and not result.timed_out and result.returncode == 0,
+        "valid": (
+            not has_error_diagnostics(diagnostics)
+            and not result.timed_out
+            and result.returncode == 0
+        ),
         "diagnostics": diagnostics,
         "diagnostic_schema": "sounio.diagnostic.v1",
         "diagnostic_envelope": shared_diagnostic_envelope(result.stdout, source, diagnostics),
