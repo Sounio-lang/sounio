@@ -1240,7 +1240,12 @@ fn tup_first_slots_true(tup_hash: i64) -> i64 with Panic, Div, Mut {
 }
 
 fn st_field_slots_idx(si: i64, fi: i64) -> i64 with Panic, Div, Mut {
-    return ty_slot_count(ST_FTY[(si * 128 + fi) as usize], ST_FHASH[(si * 128 + fi) as usize])
+    let fty = ST_FTY[(si * 128 + fi) as usize]
+    let fhash = ST_FHASH[(si * 128 + fi) as usize]
+    // #2779: an unsized `[T]` field is a one-word view. Counting it as 0 slots
+    // made the literal's pointer overwrite the next field.
+    if fty == 8 && arr_hash_alen(fhash) == 0 { return 1 }
+    return ty_slot_count(fty, fhash)
 }
 
 fn st_field_offset(si: i64, field_hash: i64) -> i64 with Panic, Div, Mut {
@@ -3744,6 +3749,65 @@ fn materialize_aggregate_expr_a64() with Mut, Panic, Div {
     }
 }
 
+fn emit_deref_unsized_array_field_a64(field_hash: i64) with Mut, Panic, Div {
+    if arr_hash_alen(field_hash) != 0 { return }
+    em32(0xF9400000)
+}
+
+fn emit_stabilize_unsized_array_ptr_a64(field_hash: i64) with Mut, Panic, Div {
+    if arr_hash_alen(field_hash) != 0 { return }
+    let n = arr_hash_alen(EXPR_TY_HASH)
+    if n <= 0 { return }
+    let src = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    emit_store_var_a64(src)
+    emit_imm64_a64(n * 8)
+    emit_heap_alloc_a64()
+    let dst = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    emit_store_var_a64(dst)
+    emit_load_var_a64(src)
+    em32(0xAA0003EA)
+    emit_load_var_a64(dst)
+    em32(0xAA0003EB)
+    emit_copy_words_x10_x11_a64(n)
+    let elem_ty = arr_hash_elem_ty(field_hash)
+    let elem_hash = arr_hash_elem_hash(field_hash)
+    if elem_ty == 6 && elem_hash != 0 {
+        let elem_n = struct_like_nslots(elem_hash)
+        if elem_n > 0 {
+            var i: i64 = 0
+            while i < n {
+                emit_load_var_a64(dst)
+                emit_imm64_reg_a64(11, i * 8)
+                em32(0x8B0B0000)
+                em32(0xF9400000)
+                let oldp = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+                emit_store_var_a64(oldp)
+                emit_imm64_a64(elem_n * 8)
+                emit_heap_alloc_a64()
+                let newp = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+                emit_store_var_a64(newp)
+                emit_load_var_a64(oldp)
+                em32(0xAA0003EA)
+                emit_load_var_a64(newp)
+                em32(0xAA0003EB)
+                emit_copy_words_x10_x11_a64(elem_n)
+                emit_load_var_a64(newp)
+                em32(0xAA0003EA)
+                emit_load_var_a64(dst)
+                emit_imm64_reg_a64(11, i * 8)
+                em32(0x8B0B0000)
+                em32(0xF900000A)
+                i = i + 1
+            }
+        }
+    }
+    emit_load_var_a64(dst)
+}
+
 fn copy_agg_into_struct_slots_a64(dst_start: i64, field_ty: i64, field_hash: i64) with Mut, Panic, Div {
     // dst_start is the struct's HIGH slot number for this field (element 0 /
     // lowest address, matching the same "highest slot = lowest address =
@@ -3760,6 +3824,11 @@ fn copy_agg_into_struct_slots_a64(dst_start: i64, field_ty: i64, field_hash: i64
     // whatever unrelated stack data happened to occupy the wrong range and,
     // for large aggregates, segfaulting outright.
     if field_ty == 8 {
+        if arr_hash_alen(field_hash) == 0 {
+            emit_stabilize_unsized_array_ptr_a64(field_hash)
+            emit_store_var_a64(dst_start)
+            return
+        }
         let nslots = arr_storage_slots(field_hash)
         em32(0xAA0003EA)
         emit_lea_var_a64(dst_start)
@@ -13148,6 +13217,66 @@ fn materialize_aggregate_expr_x86() with Mut, Panic, Div {
     }
 }
 
+// rax holds an array pointer. A sized source (`[T; N]`, alen > 0) is stack
+// storage and must be copied to the pool before it is stored in an unsized
+// field, or the view dangles when the creating frame returns. An unsized
+// source is already a view: keep the pointer so later copies share it, which
+// is what Madaros does for `var d = c; d.xs[0] = 9`.
+fn emit_stabilize_unsized_array_ptr_x86(field_hash: i64) with Mut, Panic, Div {
+    if arr_hash_alen(field_hash) != 0 { return }
+    let n = arr_hash_alen(EXPR_TY_HASH)
+    if n <= 0 { return }
+    let src = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    emit_store_var(src)
+    emit_pool_alloc_x86(n * 8)
+    let dst = NEXT_SLOT
+    NEXT_SLOT = NEXT_SLOT + 1
+    emit_store_var(dst)
+    emit_load_var(src)
+    em(0x48); em(0x89); em(0xc6)
+    emit_load_var(dst)
+    em(0x48); em(0x89); em(0xc7)
+    em(0xb9); em32(n)
+    em(0xf3); em(0x48); em(0xa5)
+    let elem_ty = arr_hash_elem_ty(field_hash)
+    let elem_hash = arr_hash_elem_hash(field_hash)
+    if elem_ty == 6 && elem_hash != 0 {
+        let elem_n = struct_like_nslots(elem_hash)
+        if elem_n > 0 {
+            var i: i64 = 0
+            while i < n {
+                emit_load_var(dst)
+                em(0x48); em(0x8b); em(0x80); em32(i * 8)
+                let oldp = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+                emit_store_var(oldp)
+                emit_pool_alloc_x86(elem_n * 8)
+                let newp = NEXT_SLOT
+                NEXT_SLOT = NEXT_SLOT + 1
+                emit_store_var(newp)
+                emit_load_var(oldp)
+                em(0x48); em(0x89); em(0xc6)
+                emit_load_var(newp)
+                em(0x48); em(0x89); em(0xc7)
+                em(0xb9); em32(elem_n)
+                em(0xf3); em(0x48); em(0xa5)
+                emit_load_var(newp)
+                em(0x48); em(0x89); em(0xc2)
+                emit_load_var(dst)
+                em(0x48); em(0x89); em(0x90); em32(i * 8)
+                i = i + 1
+            }
+        }
+    }
+    emit_load_var(dst)
+}
+
+fn emit_deref_unsized_array_field_x86(field_hash: i64) with Mut, Panic, Div {
+    if arr_hash_alen(field_hash) != 0 { return }
+    em(0x48); em(0x8b); em(0x00)
+}
+
 fn copy_agg_into_struct_slots_x86(dst_start: i64, field_ty: i64, field_hash: i64) with Mut, Panic, Div {
     var nslots: i64 = 0
     if field_ty == 8 {
@@ -13157,7 +13286,13 @@ fn copy_agg_into_struct_slots_x86(dst_start: i64, field_ty: i64, field_hash: i64
     } else if type_is_struct_like(field_ty, field_hash) || knowledge_hash_is(field_hash) {
         nslots = struct_like_nslots(field_hash)
     }
-    if nslots <= 0 { emit_store_var(dst_start); return }
+    if nslots <= 0 {
+        if field_ty == 8 && arr_hash_alen(field_hash) == 0 {
+            emit_stabilize_unsized_array_ptr_x86(field_hash)
+        }
+        emit_store_var(dst_start)
+        return
+    }
     if nslots > 32 {
         // rep movsq: rax=source, dst slots are dst_start..dst_start-nslots+1
         em(0x48); em(0x89); em(0xc6)      // mov rsi, rax (source)
@@ -26120,6 +26255,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                                     em(0x48); em(0x8b); em(0x80); em32(off)
                                 }
                             }
+                            if EXPR_TY == 8 { emit_deref_unsized_array_field_x86(EXPR_TY_HASH) }
                             if EXPR_TY == 8 { LAST_ALEN = arr_hash_alen(EXPR_TY_HASH) }
                         } else {
                             tc_error_hard(method_tok, "unknown field access")
@@ -26177,6 +26313,7 @@ fn compile_postfix_tail() with IO, Mut, Panic, Div {
                                 em(0x48); em(0x8b); em(0x80); em32(off)
                             }
                         }
+                        if EXPR_TY == 8 { emit_deref_unsized_array_field_x86(EXPR_TY_HASH) }
                         if EXPR_TY == 8 { LAST_ALEN = arr_hash_alen(EXPR_TY_HASH) }
                     }
                     found = 1
@@ -29940,6 +30077,7 @@ fn compile_field_array_store_x86() with IO, Mut, Panic, Div {
         }
     }
     if foff != 0 { em(0x48); em(0x8d); em(0x80); em32(foff) }
+    emit_deref_unsized_array_field_x86(fhash)
     if arr_hash_esiz(fhash) == 8 {
         em(0x48); em(0x89); em(0x14); em(0xc8)
     } else {
@@ -30018,6 +30156,7 @@ fn compile_deref_field_array_store_x86() with IO, Mut, Panic, Div {
         }
     }
     if foff != 0 { em(0x48); em(0x8d); em(0x80); em32(foff) }
+    emit_deref_unsized_array_field_x86(fhash)
     if arr_hash_esiz(fhash) == 8 {
         em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
     } else {
@@ -30092,6 +30231,7 @@ fn compile_deref_complex_field_array_store_x86() with IO, Mut, Panic, Div {
     em(0x59)  // pop rcx (index)
     em(0x58)  // pop rax (base pointer)
     if foff != 0 { em(0x48); em(0x8d); em(0x80); em32(foff) }  // lea rax, [rax + foff]
+    emit_deref_unsized_array_field_x86(fhash)
     if arr_hash_esiz(fhash) == 8 {
         em(0x48); em(0x89); em(0x14); em(0xc8)  // mov [rax + rcx*8], rdx
     } else {
@@ -30507,6 +30647,7 @@ fn compile_field_array_array_store_x86() with IO, Mut, Panic, Div {
     }
     // rax = base; add field offset: rax = base + foff (pointer to outer array)
     if foff != 0 { em(0x48); em(0x8d); em(0x80); em32(foff) }
+    emit_deref_unsized_array_field_x86(fhash)
     // load inner-array pointer: [outer_base + outer_idx * 8]
     // rax = outer array base, load outer_idx into rcx
     emit_load_var(slot_outer)                           // rax = outer_idx
@@ -30527,6 +30668,7 @@ fn compile_field_array_array_store_x86() with IO, Mut, Panic, Div {
         }
     }
     if foff != 0 { em(0x48); em(0x8d); em(0x80); em32(foff) }
+    emit_deref_unsized_array_field_x86(fhash)
     emit_store_var(slot_outer_base)                     // save outer array base
     // load inner array pointer: [outer_base + outer_idx * 8]
     emit_load_var(slot_outer_base)                      // rax = outer array base
@@ -30611,6 +30753,7 @@ fn compile_deref_complex_field_array_store_a64() with IO, Mut, Panic, Div {
     emit_pop_x1_a64()  // index
     emit_pop_x0_a64()  // base pointer
     if foff != 0 { emit_imm64_reg_a64(11, foff); em32(0x8B0B0000) }
+    emit_deref_unsized_array_field_a64(fhash)
     if arr_hash_esiz(fhash) == 8 {
         em32(0xF821780A)
     } else {
@@ -30673,6 +30816,7 @@ fn compile_field_array_store_a64() with IO, Mut, Panic, Div {
         emit_imm64_reg_a64(11, foff)
         em32(0x8B0B0000)
     }
+    emit_deref_unsized_array_field_a64(fhash)
     if arr_hash_esiz(fhash) == 8 { em32(0xF821780A) }
     else { em32(0x3821680A) }
 }
@@ -30736,6 +30880,7 @@ fn compile_deref_field_array_store_a64() with IO, Mut, Panic, Div {
         emit_imm64_reg_a64(11, foff)
         em32(0x8B0B0000)
     }
+    emit_deref_unsized_array_field_a64(fhash)
     if arr_hash_esiz(fhash) == 8 { em32(0xF821780A) }
     else { em32(0x3821680A) }
 }
@@ -47594,6 +47739,7 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                                     emit_imm64_reg_a64(1, off)
                                     em32(0x8B010000)
                                 }
+                                if EXPR_TY == 8 { emit_deref_unsized_array_field_a64(EXPR_TY_HASH) }
                             } else {
                                 // ldr's unsigned-offset imm is 12-bit scaled (max #32760); a field
                                 // past a large array (e.g. env.count after [TypeBinding; 4096]) has
@@ -47646,6 +47792,7 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                                 emit_imm64_reg_a64(1, off)
                                 em32(0x8B010000)
                             }
+                            if EXPR_TY == 8 { emit_deref_unsized_array_field_a64(EXPR_TY_HASH) }
                         } else {
                             if off == 0 { em32(0xF9400000) }
                             else if off / 8 < 4096 { em32(0xF9400000 | ((off / 8) << 10) | (0 << 5) | 0) }
