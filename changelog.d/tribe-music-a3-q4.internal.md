@@ -1,0 +1,1 @@
+The residual fingerprinting of the fMRI music demo (line 11, station A3, part Q4) and its low-signal simulation are kept in `experiments/tribe_music_a3/`, in Sounio and in C++23. No compiler, runtime or stdlib change.
