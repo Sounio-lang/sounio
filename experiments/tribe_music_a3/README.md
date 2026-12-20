@@ -63,3 +63,11 @@ open. Five of seven predictions held for Q4, three of five for the simulation.
 ## Limits
 Five subjects, no population claim. "Not chance" means not chance in this simulation, which is Gaussian
 and has no common response outside five auditory parcels.
+
+## Reusing these files
+The job files and `g0low_judge.cpp` are kept as they ran. Two checks are not inside them:
+- `q4_compare.cpp` compares two tables with each other, so it does not notice if both lack the same
+  row. Run `q4_schema.awk` on each table first. The two synthetic and the two real tables of Slurm
+  43127 pass it (2,188 rows each); this was checked on 2026-12-20, after the run.
+- `g0low_judge.cpp` does not validate its input. Run `g0low_compare.cpp` first, which checks the
+  columns and the expected cells and replicates. It passed before the judge was used.
