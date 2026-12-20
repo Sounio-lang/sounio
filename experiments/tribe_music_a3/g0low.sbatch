@@ -6,9 +6,10 @@
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
 #SBATCH --chdir=/tmp
-#SBATCH --time=1-00:00
+#SBATCH --time=83:00:00
 #SBATCH --output=/orangefs/training/claude/tribe-music/a3-g0low/sio/job-%j.log
 # Initial predictions: pilot < 90 min, 16 GiB. Full < 5 days, 16 GiB.
+# Pilot-based full prediction: 3218 minutes, under 4827 minutes and 16 GiB RSS on 16 CPUs.
 set -euo pipefail
 work=/tmp/g0low-sio-$SLURM_JOB_ID
 out=/orangefs/training/claude/tribe-music/a3-g0low/sio
