@@ -15116,7 +15116,7 @@ fn emit_write_i64_a64() with Mut {
     em32(0xAA0003EA)   // mov x10, x0 (value)
     emit_pop_x1_a64()  // x1 = index
     emit_pop_x0_a64()  // x0 = ptr
-    em32(0xF82178AA)   // str x10, [x0, x1, lsl #3]
+    em32(0xF821780A)   // str x10, [x0, x1, lsl #3]
 }
 
 fn emit_write_f64_a64() with Mut {
@@ -15124,7 +15124,7 @@ fn emit_write_f64_a64() with Mut {
     em32(0xAA0003EA)   // mov x10, x0 (f64 bits)
     emit_pop_x1_a64()  // x1 = index
     emit_pop_x0_a64()  // x0 = ptr
-    em32(0xF82178AA)   // str x10, [x0, x1, lsl #3]
+    em32(0xF821780A)   // str x10, [x0, x1, lsl #3]
 }
 
 // arg_count: load argc from the saved stack pointer
@@ -47204,8 +47204,33 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                 let mfi = fn_find_method(fns, fne, recv_h)
                 if mfi >= 0 {
                     EP = EP + 1; EP = EP + 1
-                    // TODO: Add auto-borrow for ARM64 (see x86_64 version)
-                    materialize_aggregate_expr_a64()
+                    // A struct value already leaves its address in x0. Copying it
+                    // here would send mutations through &!self to a temporary.
+                    scan_fnsig_param_type(FN_SIG[mfi as usize], 0)
+                    var receiver_loan: i64 = -1
+                    if EXPR_TY == 6 && SCAN_TY == 10 {
+                        if ref_hash_mut(SCAN_TY_HASH) != 0 && LAST_EXPR_VAR_IDX >= 0 {
+                            let vi = LAST_EXPR_VAR_IDX
+                            if VAR_TY[vi as usize] != 10 {
+                                if VAR_BORROW_COUNT[vi as usize] > 0 {
+                                    tc_linear_violation(method_tok, "cannot call &!self method: receiver is already borrowed as shared")
+                                }
+                                if VAR_BORROW_EXCL[vi as usize] > 0 {
+                                    tc_linear_violation(method_tok, "cannot call &!self method: exclusive borrow already active on receiver")
+                                }
+                                VAR_BORROW_EXCL[vi as usize] = VAR_BORROW_EXCL[vi as usize] + 1
+                                if IN_CALL_ARGS != 0 && CALL_ARG_BORROW_N < 32 {
+                                    CALL_ARG_BORROW_VI[CALL_ARG_BORROW_N as usize] = vi
+                                    CALL_ARG_BORROW_EXCL[CALL_ARG_BORROW_N as usize] = 1
+                                    CALL_ARG_BORROW_N = CALL_ARG_BORROW_N + 1
+                                } else {
+                                    receiver_loan = vi
+                                }
+                            }
+                        }
+                    } else {
+                        materialize_aggregate_expr_a64()
+                    }
                     emit_push_a64()
                     var margc: i64 = 1
                     while TK[EP as usize] != 7 && TK[EP as usize] != 0 {
@@ -47224,6 +47249,9 @@ fn compile_postfix_tail_a64() with IO, Mut, Panic, Div {
                     PATCH_COUNT = PATCH_COUNT + 1
                     em32(0x94000000)
                     emit_add_sp_bytes_a64(a64_margs_drop)
+                    if receiver_loan >= 0 {
+                        VAR_BORROW_EXCL[receiver_loan as usize] = VAR_BORROW_EXCL[receiver_loan as usize] - 1
+                    }
                     EXPR_TY = FN_RET_TY[mfi as usize]
                     EXPR_TY_HASH = FN_RET_HASH[mfi as usize]
                     // The result of a method call carries the unit of its RETURN
