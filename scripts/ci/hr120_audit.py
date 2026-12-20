@@ -58,7 +58,7 @@ def scalar(path):
 def hls(root, cpp):
     require((root/"hls.exit").read_text().strip() == "0", "HLS failed")
     scripts = Path(__file__).parent/"hr120"
-    inputs = {p.name: digest(p) for p in scripts.iterdir() if p.suffix in (".cpp", ".sh", ".tcl")}
+    inputs = {p.name: digest(p) for p in sorted(scripts.iterdir()) if p.suffix in (".cpp", ".sh", ".tcl")}
     inputs[TOP+".cpp"] = digest(cpp)
     require(inputs == {l.split()[1]: l.split()[0] for l in (root/"input.sha256").read_text().splitlines()},
             "HLS manifest")
@@ -118,17 +118,31 @@ def route(root, cpp):
     require((root/"link.exit").read_text().strip() == "0", "link failed")
     bit = digest(root/f"{TOP}.hw.xclbin")
     require((root/"bit.sha256").read_text().split() == [bit, TOP+".hw.xclbin"], "image hash")
-    return dict(**routing(root, TOP), xclbin_sha256=bit)
+    bd = root/"_x/link/vivado/vpl/prj/prj.srcs/my_rm/bd/ulp/ulp.bd"
+    nets = json.loads(bd.read_text())["design"]["nets"]
+    clock = "ss_ucs_aclk_kernel_00"
+    require({TOP+"_1/ap_clk", "ss_ucs/aclk_kernel_00"} <= set(nets[clock]["ports"]), "CU clock")
+    return dict(**routing(root, TOP), xclbin_sha256=bit, clock=clock, bd_sha256=digest(bd))
 
 
-def board(path):
+def board(path, log, route_info):
+    lines = log.read_text().splitlines()
+    image = route_info["uuid"]
+    marker = f"HR120_PHYSICAL_PASS frames=3 commands=10 overwrite_readbacks=3 uuid={image}"
+    require(lines.count(marker) == 1 and lines[-1] == "HR120_JOB_PASS", "XRT run")
+    require(lines[-2].split() == [digest(path), "board.bin"], "XRT trace hash")
+    identity, = [line.split() for line in lines if "/dev/dri/renderD" in line]
+    job, node, bdf, _, uuid = identity
+    require(uuid == image and bdf == "0000:d8:00.1", "device identity")
+    require(re.search(r"DATA_CLK \(Data\)\s+: 250 MHz", log.read_text()), "XRT data clock")
     data = path.read_bytes()
     rows = struct.iter_unpack(f"<{N+2}Q", data)
     for i, ((_, _, _, expected), row) in enumerate(zip(commands(), rows, strict=True)):
         require(row[-1] == GUARD and row[N] == int(expected is None), f"guard/status {i}")
         payload = (GUARD,)*N if expected is None else expected
         require(row[:N] == payload, f"board mismatch {i}")
-    return dict(board_sha256=digest(path), commands=10, rejected=4, forward=3*N,
+    return dict(board_sha256=digest(path), log_sha256=digest(log), job=int(job), node=node,
+                bdf=bdf, data_mhz=250, commands=10, rejected=4, forward=3*N,
                 exact_inverse=3*N-1, altered_inverse=1)
 
 
@@ -138,10 +152,13 @@ if __name__ == "__main__":
     cli.add_argument("cpp", type=Path)
     cli.add_argument("--route", action="store_true")
     cli.add_argument("--board", type=Path)
+    cli.add_argument("--log", type=Path)
     args = cli.parse_args()
+    if bool(args.board) != bool(args.log):
+        cli.error("--board and --log must be given together")
     result = dict(hls=hls(args.root, args.cpp))
     if args.route or args.board:
         result["route"] = route(args.root, args.cpp)
     if args.board:
-        result["board"] = board(args.board)
+        result["board"] = board(args.board, args.log, result["route"])
     print(json.dumps(result, indent=2))
