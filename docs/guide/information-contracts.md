@@ -512,3 +512,78 @@ checks II for both loops and compares every serialized RTL output
 against an independent oracle. Each iteration operates on one tag.
 The two phases are sequential, so one tag per cycle in each loop
 corresponds to at most half that rate for a complete write/read pair.
+
+## HR11.9 · Native U250 selection for recovery channels
+
+The U250 backend now emits the HR11.8 sequential storage top directly.
+The HR11.8 external emitter remains an independent comparison path.
+
+```sio
+@information_recoverable(record = save, inverse = undo, pack = put, unpack = get)
+@storage(auto, records = 16385)
+@pipeline(ii = 1)
+pub fn scale(s: i64) -> i64 { wrapping_mul(s, 512) }
+```
+
+Place the attributes in this order. The frame length defaults to 16,387
+for `@storage(auto)`, matching the HR11.8 reference. Specify it explicitly
+when sizing buffers. Use `@storage(auto, records = 16385, memory = uram)`
+or `memory = bram` to restrict the family. The compiler still chooses
+between dense and packed layouts within that family. Frame lengths are
+literal counts from 1 to 16,777,216. Only II=1 is supported. E439
+diagnoses malformed requests. E440 refuses emission when no candidate
+fits the modeled capacity or the output cannot be written.
+
+The parser attaches the derived width, frame length and family to the
+generated writer. The checker passes one root storage service to the
+backend after typechecking. It cannot coexist with another selected
+storage top or a persistent service. Ordinary HR11.7 declarations need
+no changes. On CPU the same source retains its normal pure helpers.
+
+The generated C++ entry is `records(in, out)` with the frame semantics
+above. The caller supplies the output of save in each input carrier.
+The backend does not emit the surrounding affine computation, inverse,
+or a host allocator. The plan printed as `SIO_FPGA_STORAGE_V1` describes
+the requested loop II and record banks only. For a zero-width channel
+there is no internal array and the output is zero.
+
+### Decision rule
+
+For each allowed family, try one d-bit array and two 64-bit banks
+containing the even and odd words of the packed stream. Reject candidates
+above the device budget. Minimize the fraction of that family's blocks
+used by the record store. The U250 profile allows 2,687 RAMB36 and
+1,280 URAM288 after reserving one common RAMB36 for the AXI interfaces.
+These are out-of-context budgets. A particular platform shell may
+leave fewer resources. The compiler compares fractions by integer cross
+multiplication.
+
+* `model=hr118` applies only to 16,387 five-bit tags. The four measured
+  choices all achieved II=1. Use the mapped block counts and break ties
+  by measured LUT count. The automatic choice is dense BRAM. Restricting
+  the family to URAM chooses packed storage.
+* `model=geometry` estimates each bank independently. URAM uses 4096 × 72.
+  BRAM tries uniform modes from 512 × 72 to 32768 × 1 and minimizes the
+  product of rounded depth and width. Prefer dense storage on a tie to
+  avoid packing logic. A remaining tie favors BRAM. The estimate assumes
+  that HLS narrows dense elements to d bits. It does not predict timing,
+  arbitrary mixed primitive modes or shell placement.
+
+The II directive is a target. Validate each new geometry before relying
+on its schedule. Normal compilation runs the Madaros checker. Run the
+separate Lean gate for the certificate. The proof boundary remains the
+HR11.7 accessor and HR11.8 forwarding semantics.
+
+```bash
+souc compile examples/fpga/hr119_records.sio -t fpga-u250 -o /tmp/records.cpp
+bash scripts/ci/hr119_storage_gate.sh
+bash scripts/ci/hr119_holdout.sh /tmp/hr119
+(cd /tmp/hr119 && bash run.sh && bash map.sh)
+bash scripts/ci/hr119_holdout.sh /tmp/hr119-replay /tmp/hr119
+```
+
+Use fresh directories for preparation and replay, and the HR11.3
+environment with a rebuilt HR11.9 Madaros. The holdout script verifies
+the native output against the independent emitter before running the
+comparison. On replay it checks all four variants including the C and
+RTL payloads and the mapped primitive counts.

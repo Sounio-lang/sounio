@@ -15,20 +15,20 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def check_payload(data):
+def check_payload(data, n=N, width=5):
     stream = bytearray()
     for k in range(3):
-        stream.extend(struct.pack(">Q", N))
-        for i in range(N):
-            value = (31, 0, (i * 0x9e3779b97f4a7c15) ^ (i >> 3))[k]
-            stream.extend(struct.pack(">Q", value % 32))
+        stream.extend(struct.pack(">Q", n))
+        for i in range(n):
+            value = (-1, 0, (i * 0x9e3779b97f4a7c15) ^ (i >> 3))[k]
+            stream.extend(struct.pack(">Q", value % (1 << width)))
     stream.extend(bytes.fromhex("5a5aa5a50f0ff0f0"))
     require(stream == data, "unexpected RTL payload or framing")
 
 
-def audit_variant(root, name):
+def audit_variant(root, name, n=N, width=5):
     log = (root/f"{name}.log").read_text()
-    for token in ("HR118_PASS frames=3 records=16387", "CSim done with 0 errors",
+    for token in (f"HR118_PASS frames=3 records={n}", "CSim done with 0 errors",
                   "C/RTL co-simulation finished: PASS"):
         require(token in log, token)
     solution = root/f"prj_{name}/solution1"
@@ -40,7 +40,8 @@ def audit_variant(root, name):
             float(top.findtext(".//TargetClockPeriod")) == 4, "target")
     report = (syn/"records_csynth.rpt").read_text()
     mode, ram = name.split("_")
-    banks = {"even": 641, "odd": 640} if mode == "packed" else {"words": N}
+    words = (n * width + 63) // 64
+    banks = {"even": (words + 1)//2, "odd": words//2} if mode == "packed" else {"words": n}
     memories = {}
     for bank, depth in banks.items():
         row = next(r for r in report.splitlines() if f"|{bank}_U " in r)
@@ -48,12 +49,12 @@ def audit_variant(root, name):
         require(f"RAM_1P_{ram.upper()}" in fields[1] and int(fields[6]) == depth,
                 f"{name} storage binding")
         memories[bank] = dict(depth=depth, width=int(fields[7]))
-        require(int(fields[7]) == (64 if mode == "packed" else 5), "inferred width")
+        require(int(fields[7]) == (64 if mode == "packed" else width), "inferred width")
     loops = {}
     for loop in ("WRITE_RECORDS", "READ_RECORDS"):
         tree = ET.parse(syn/f"records_Pipeline_{loop}_csynth.xml")
         node = tree.find(f".//SummaryOfLoopLatency/{loop}")
-        require(node is not None and int(node.findtext("TripCount")) == N, loop)
+        require(node is not None and int(node.findtext("TripCount")) == n, loop)
         loops[loop] = {k: int(node.findtext(k)) for k in ("PipelineII", "PipelineDepth")}
         require(loops[loop]["PipelineII"] == 1, f"{name} {loop} II")
     rpt = (sim/"report/records_cosim.rpt").read_text()
@@ -73,11 +74,11 @@ def audit_variant(root, name):
             "transaction cycles")
     rtl = (sim/"tv/rtldatafile/rtl.records.autotvout_gmem1.dat").read_bytes()
     require(rtl == (sim/"tv/cdatafile/c.records.autotvout_gmem1.dat").read_bytes(), "C vs RTL")
-    check_payload(rtl)
+    check_payload(rtl, n, width)
     return dict(memories=memories, resources={r.tag: int(r.text) for r in top.find(".//AreaEstimates/Resources")},
                 estimated_ns=float(top.findtext(".//EstimatedClockPeriod")), loops=loops,
                 latency=latencies, intervals=intervals, cycles=cycles,
-                simulated_Mps_at_250MHz=round(3*N*250/cycles, 4),
+                simulated_Mps_at_250MHz=round(3*n*250/cycles, 4),
                 rtl_sha256=hashlib.sha256(rtl).hexdigest())
 
 
@@ -111,7 +112,7 @@ def mapping(raw, runs):
                          for p in paths}, "mapping manifest")
 
 
-def audit(reference, raw):
+def audit(reference, raw, n=N, width=5):
     require((raw/"run.exit").read_text().strip() == "0", "Vitis exit")
     hashes = {}
     for path in sorted(reference.iterdir()):
@@ -121,7 +122,7 @@ def audit(reference, raw):
             hashes[path.name] = hashlib.sha256(data).hexdigest()
     manifest = {line.split()[1]: line.split()[0] for line in (raw/"input.sha256").read_text().splitlines()}
     require(manifest == hashes, "input manifest")
-    runs = {f"{mode}_{ram}": audit_variant(raw, f"{mode}_{ram}")
+    runs = {f"{mode}_{ram}": audit_variant(raw, f"{mode}_{ram}", n, width)
             for mode in ("packed", "dense") for ram in ("bram", "uram")}
     mapping(raw, runs)
     return dict(inputs=hashes, mapping_manifest_sha256=hashlib.sha256(
