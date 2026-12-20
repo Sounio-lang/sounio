@@ -8,11 +8,13 @@ bare `progressToken` stays on the legacy path.
 Unsupported modern revisions receive `UnsupportedProtocolVersionError`
 (`-32022`) with the supported list. Tool descriptors now publish JSON Schema
 2020-12 `inputSchema` and `outputSchema`; `tools/call` arguments are validated
-against the advertised `inputSchema` for both eras, so malformed arguments
-receive `-32602` without invoking the tool and unknown methods receive
-`-32601`. `sounio_run` / `sounio_compile` execution failures return
-`isError: true`, and a nonzero compile exit is always an error even when a
-partial artefact exists.
+against the advertised `inputSchema` for both eras. A well-formed call whose
+arguments fail that schema is a recoverable tool error: it returns
+`isError: true` with the diagnostic and no invocation, while only outer
+protocol problems receive `-32602` (malformed request, unknown tool) and
+`-32601` (unknown method). `sounio_run` / `sounio_compile` execution failures
+return `isError: true`, and a nonzero compile exit is always an error even
+when a partial artefact exists.
 
 Review follow-up hardened the dual-era contract: `clientInfo: null` is
 distinguished from an omitted key and rejected; modern `tools/list`,
