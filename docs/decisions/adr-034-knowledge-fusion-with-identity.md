@@ -119,6 +119,16 @@ Founder decision, 2026-12-21.
 - **The declared assertions of N-26 become typed**, so that different logical kinds are not mixed: at least independence, conditional independence given a common reading (§4 opt-in), and estimator authorisation (A mark). The N-26 Lean model (pairwise over sources today) must be extended per kind, with T4c (removing any used assertion refuses) holding for each.
 - §7 is owed by N-26 and its line; it does not block this ADR. Until it lands, there is no A mark and every block is B.
 
+### 8. Floating-point contract of the weights
+
+Measured on 2026-12-21 with a C++23 model of the stdlib formulas at `ace9aa30` and a `__float128` reference (seed 20261221; the predictions were written before the run; one did not hold and one held in part). A Madaros run of the same cases is owed.
+
+1. Arithmetic is binary64, round-to-nearest-even, no contraction to FMA, correctly rounded `sqrt`. Every branch (guards, small-D switch, Jacobi stop and cap) is then a deterministic function of the inputs on any backend that honours the numeric-contract floor. Cross-backend bit identity of fusion is not yet measured.
+2. The correlation guard `s*s <= u*v*(1 + 4e-15)` (and `|h| <= 1 + 4e-15` after equilibration in `solve_joint`) admits rounding. On exactly proportional amplitudes with up to five terms, 10⁷ pairs gave no refusal and a largest excess of 1.33·10⁻¹⁵. An R4 from the guard therefore means the correlation exceeds 1 by more than rounding of that size explains. (The prediction of rare false refusals, from a worst-case bound of about 6·10⁻¹⁵, did not hold.)
+3. Weight accuracy, relative to max(1, |w|): at most 1·10⁻⁸ for D/scale > 10⁻⁷, where `fuse_seq` uses the direct formula (error about 8·10⁻¹⁶/(D/scale)), and at most 3·10⁻¹¹ for D/scale ≤ 10⁻⁷, where it uses amplitude differences. Using the amplitude-difference formula everywhere would give at most 2·10⁻¹³ above the switch; that is a stdlib change for a train, not decided here.
+4. Rounding is not yet part of the reported uncertainty. The numeric contract makes kernel rounding a GUM Type B component of `Knowledge`; `fuse_seq` does not add one today. Its size is |Δw|·|x − y| ≤ 1·10⁻⁸·|x − y|. Adding it belongs with the compiler station.
+5. Jacobi in `solve_joint` (n ≤ 4): at most 25 rotations in 1.2·10⁶ random equilibrated SPD/PSD matrices with condition numbers up to 10¹⁶, against a cap of 128. R6 at the cap signals genuine non-convergence, not a tight budget.
+
 ## Witnesses
 
 These are the expected outcomes under the decision. Compiler diagnostics and rewrite permissions are prospective.
@@ -156,6 +166,6 @@ Prior art does not block building.
 1. **Lean.**
    - On `main` in lib `Fusion` of `formal/lean4`: binary weights and minimum, the degenerate and repeated-observation tie-break (`Binary.lean`); the reassociation predicate and tree agreement (`Reassociation.lean`).
    - In `formal/lean4/fusion/joint/` (Mathlib, rev `db584cd6`): for positive definite Σ, `fuse_joint` optimality and regrouping with axes retained (`FuseJoint.lean`); laminar trees equal the joint GLS (`laminar_joint`, the "if" direction only, for covariances with a common term k plus strictly positive private variances, k = 0 being the independent case); the Chong–Mori-corrected node equals the joint GLS under the scalar separator or block innovation precision factorisation for Gaussian conditional independence (`chong_mori`, `chong_mori_blocks`). Built from source and axiom-audited at commit `ace9aa3014787f48cf45ad19a06ff613ff3eeaac` (DARWIN Slurm job 47531, Lean v4.33.0, Mathlib `db584cd6`): 39 theorem reports, 38 with exactly `[propext, Classical.choice, Quot.sound]` and `weight_equation` with none. No CI job builds `formal/lean4/fusion/joint`, so this holds for that commit only; a CI gate is a follow-up, not a condition of acceptance.
-2. **Numerics:** the floating-point contract for the weights (the tolerance in the Cauchy–Schwarz check of `fuse_seq`, the D / max(Var x, Var y) ≤ 1e-7 branch, the Jacobi rotation limit of `solve_joint`), checked against the determinism floor.
+2. **Numerics:** written as §8. Still open: a Madaros run of the §8 cases under the diversity rule, cross-backend identity, and the Type B rounding component (§8.4).
 3. **Novelty, which does not block:** Birch and delayed sampling were read on 2026-12-21. They treat the program as a posterior (reading A), mark by type (`Random<Real>`) which variables may be treated analytically, restrict analytic treatment to forests (one parent per node) and fall back silently to sampling otherwise; they do not treat shared evidence or provenance. A five-angle search is still owed before any novelty claim about §4 or §7.
 4. The compile-time half of §4 (must-overlap error) is the compiler station of this line; it is not required for Accepted.
