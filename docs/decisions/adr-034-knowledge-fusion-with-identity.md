@@ -9,7 +9,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 
 # ADR-034: Fusion of Knowledge with identity — `fuse_seq`, `fuse_joint`, and partial overlap
 
-- Status: **Proposed** (2026-12-05; revised 2026-12-21)
+- Status: **Accepted** (2026-12-21; proposed 2026-12-05, revised 2026-12-21)
 - Deciders: Demetrios Chiuratto Agourakis
 - Refines: ADR-032 (epistemic typed core: source sets travel with values); ADR-016 (epistemic merge).
 
@@ -121,13 +121,13 @@ Founder decision, 2026-12-21.
 
 ### 8. Floating-point contract of the weights
 
-Measured on 2026-12-21 with a C++23 model of the stdlib formulas at `ace9aa30` and a `__float128` reference (seed 20261221; the predictions were written before the run; one did not hold and one held in part). A Madaros run of the same cases is owed.
+Measured on 2026-12-21 with a C++23 model of the stdlib formulas at `ace9aa30` and a `__float128` reference (seed 20261221; the predictions were written before the run; one did not hold and one held in part). The numbers below are **observed maxima over the sampled domains**, not proved uniform bounds. A Madaros run of the same cases is owed.
 
 1. Arithmetic is binary64, round-to-nearest-even, no contraction to FMA, correctly rounded `sqrt`. Every branch (guards, small-D switch, Jacobi stop and cap) is then a deterministic function of the inputs on any backend that honours the numeric-contract floor. Cross-backend bit identity of fusion is not yet measured.
-2. The correlation guard `s*s <= u*v*(1 + 4e-15)` (and `|h| <= 1 + 4e-15` after equilibration in `solve_joint`) admits rounding. On exactly proportional amplitudes with up to five terms, 10⁷ pairs gave no refusal and a largest excess of 1.33·10⁻¹⁵. An R4 from the guard therefore means the correlation exceeds 1 by more than rounding of that size explains. (The prediction of rare false refusals, from a worst-case bound of about 6·10⁻¹⁵, did not hold.)
-3. Weight accuracy, relative to max(1, |w|): at most 1·10⁻⁸ for D/scale > 10⁻⁷, where `fuse_seq` uses the direct formula (error about 8·10⁻¹⁶/(D/scale)), and at most 3·10⁻¹¹ for D/scale ≤ 10⁻⁷, where it uses amplitude differences. Using the amplitude-difference formula everywhere would give at most 2·10⁻¹³ above the switch; that is a stdlib change for a train, not decided here.
-4. Rounding is not yet part of the reported uncertainty. The numeric contract makes kernel rounding a GUM Type B component of `Knowledge`; `fuse_seq` does not add one today. Its size is |Δw|·|x − y| ≤ 1·10⁻⁸·max(1, |w|)·|x − y| above the small-D switch (3·10⁻¹¹ in place of 1·10⁻⁸ below it), from the relative bounds of item 3. Adding it belongs with the compiler station.
-5. Jacobi in `solve_joint` (n ≤ 4): at most 25 rotations in 1.2·10⁶ random equilibrated SPD/PSD matrices with condition numbers up to 10¹⁶, against a cap of 128. R6 at the cap signals genuine non-convergence, not a tight budget.
+2. The correlation guard `s*s <= u*v*(1 + 4e-15)` (and `|h| <= 1 + 4e-15` after equilibration in `solve_joint`) admits rounding. Sampled domain: exactly proportional amplitude vectors with one to five terms, amplitudes spanning about e^±3, ratio λ in [0.1, 10]; 10⁷ pairs gave no refusal and a largest observed excess of 1.33·10⁻¹⁵. Within that domain an R4 from the guard means the correlation exceeds 1 by more than the rounding observed there. Outside it (more terms, wider dynamic range) no bound is claimed. (The prediction of rare false refusals, from a worst-case bound of about 6·10⁻¹⁵, did not hold.)
+3. Weight accuracy, relative to max(1, |w|), observed maxima: about 1·10⁻⁸ for D/scale > 10⁻⁷, where `fuse_seq` uses the direct formula (observed error about 8·10⁻¹⁶/(D/scale)), and about 3·10⁻¹¹ for D/scale ≤ 10⁻⁷, where it uses amplitude differences. The amplitude-difference formula used everywhere showed at most 2·10⁻¹³ above the switch; adopting it is a stdlib change for a train, not decided here. Where |w| is large (e.g. a = 1, b = 1 + 3·2⁻⁵² on one shared source gives w ≈ 1.5·10¹⁵), the relative bound still holds but the absolute weight error can be of order 0.1.
+4. Rounding is not yet part of the reported uncertainty. The numeric contract makes kernel rounding a GUM Type B component of `Knowledge`. The weight error alone contributes |Δw|·|x − y|; with item 3 that is about 1·10⁻⁸·max(1, |w|)·|x − y| above the small-D switch (3·10⁻¹¹ below), as an observed deterministic magnitude, not a standard uncertainty. A Type B component must also cover the rounding of the rest of the arithmetic and state its distribution; designing it belongs with the compiler station.
+5. Jacobi in `solve_joint` (n ≤ 4): at most 25 rotations observed in 1.2·10⁶ random equilibrated SPD/PSD matrices with condition numbers up to 10¹⁶, against a cap of 128. R6 at the cap means the stopping criterion (largest off-diagonal ≤ 2.3·10⁻¹⁶) was not met within 128 rotations; it does not by itself establish intrinsic non-convergence.
 
 ## Witnesses
 
@@ -161,11 +161,13 @@ Prior art does not block building.
 - **Automatic exact inference in a language:** Birch and delayed sampling (Murray et al., AISTATS 2018, arXiv:1708.07787; Murray & Schön, Annual Reviews in Control 46, 2018). The program means a posterior (reading A of §7); a type (`Random<Real>`) marks what may be marginalised analytically, which changes variance but not meaning. Their forest restriction is the analogue of laminarity, with the opposite policy: outside a tree they fall back silently, while this ADR refuses a partially overlapping node unless an opt-in is declared.
 - **What Sounio adds** (not yet searched as a novelty claim): under this proposal the common observation set is known from observation identity; the written estimator is the meaning by default, and any move toward the optimum is either the explicit `fuse_joint`, or an explicit opt-in that is itself a declared, certifiable assertion.
 
-## Owed before Accepted
+## Acceptance and open items
+
+Accepted by the founder on 2026-12-21. The items owed before acceptance are met: the Lean results (item 1), the floating-point contract (§8) and the Birch read. What stays open does not block the decision and is tracked on line 5 of the project map.
 
 1. **Lean.**
    - On `main` in lib `Fusion` of `formal/lean4`: binary weights and minimum, the degenerate and repeated-observation tie-break (`Binary.lean`); the reassociation predicate and tree agreement (`Reassociation.lean`).
    - In `formal/lean4/fusion/joint/` (Mathlib, rev `db584cd6`): for positive definite Σ, `fuse_joint` optimality and regrouping with axes retained (`FuseJoint.lean`); laminar trees equal the joint GLS (`laminar_joint`, the "if" direction only, for covariances with a common term k plus strictly positive private variances, k = 0 being the independent case); the Chong–Mori-corrected node equals the joint GLS under the scalar separator or block innovation precision factorisation for Gaussian conditional independence (`chong_mori`, `chong_mori_blocks`). Built from source and axiom-audited at commit `ace9aa3014787f48cf45ad19a06ff613ff3eeaac` (DARWIN Slurm job 47531, Lean v4.33.0, Mathlib `db584cd6`): 39 theorem reports, 38 with exactly `[propext, Classical.choice, Quot.sound]` and `weight_equation` with none. No CI job builds `formal/lean4/fusion/joint`, so this holds for that commit only; a CI gate is a follow-up, not a condition of acceptance.
-2. **Numerics:** written as §8. Still open: a Madaros run of the §8 cases under the diversity rule, cross-backend identity, and the Type B rounding component (§8.4).
+2. **Numerics:** §8. Open: a Madaros run of the §8 cases under the diversity rule, cross-backend identity, and a designed Type B rounding component (§8.4).
 3. **Novelty, which does not block:** Birch and delayed sampling were read on 2026-12-21. They treat the program as a posterior (reading A), mark by type (`Random<Real>`) which variables may be treated analytically, restrict analytic treatment to forests (one parent per node) and fall back silently to sampling otherwise; they do not treat shared evidence or provenance. A five-angle search is still owed before any novelty claim about §4 or §7.
-4. The compile-time half of §4 (must-overlap error) is the compiler station of this line; it is not required for Accepted.
+4. The compile-time half of §4 (must-overlap error) is the compiler station of line 5; open.
