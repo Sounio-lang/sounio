@@ -1,0 +1,1 @@
+unsigned forecast(const int *x){if(x[2]<=18){if(x[2]<=1){if(x[0]<=95){if(x[3]<=19){return 362791;}else{return 468750;}}else{if(x[0]<=97){return 315068;}else{return 238462;}}}else{if(x[0]<=93){if(x[3]<=3){return 265284;}else{return 324232;}}else{if(x[3]<=24){return 211621;}else{return 309524;}}}}else{if(x[0]<=95){return 141176;}else{if(x[3]<=-4){return 9174;}else{return 80460;}}}}
