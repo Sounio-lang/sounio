@@ -14,20 +14,42 @@ use ir::ir::*
 use io::env::{read_env}
 use lexer::span::{SRCMAP_N, SRCMAP_PATH_USED, SRCMAP_LS_USED, SRCMAP_CURRENT, SRCMAP_PENDING, SRCMAP_LEXED, SRCMAP_STDROOT_LEN, srcmap_begin_file, srcmap_add_line_start, srcmap_note_stdlib_root}
 
-pub let SMDC_VERSION: i64 = 2
+pub let SMDC_VERSION: i64 = 3
+// Generated in a private build tree. Unstamped builds fail closed.
+pub let SMDC_PRODUCER: i64 = 0
+pub let SMDC_CHECKER: i64 = 0
+pub let SMDC_LOWER: i64 = 0
+pub let SMDC_TC_DOMAIN: i64 = 0
+pub let SMDC_IR_DOMAIN: i64 = 0
+
+fn smdc_accept_stage(kind: i64, writer: i64, reader: i64) -> bool {
+    if writer == reader { return true }
+    // SMDC_COMPAT_ROWS
+    false
+}
 pub let SMDC_MODE_INTO_ACC: i64 = 1
 pub let SMDC_MODE_DEP_BOX: i64 = 2
 pub let SMDC_MODE_SEED_ACC: i64 = 3
 pub let SMDC_MODE_TYPECHECK_CLEAN: i64 = 4
 pub let SMDC_MODE_CLEAN_FRONTEND: i64 = 5
-pub let SMDC_HEADER_BYTES: i64 = 48
+pub let SMDC_HEADER_BYTES: i64 = 80
+
+fn smdc_admission(mode: i64) -> i64 {
+    if mode == SMDC_MODE_TYPECHECK_CLEAN || mode == SMDC_MODE_CLEAN_FRONTEND { return SMDC_CHECKER }
+    0
+}
+
+fn smdc_content(mode: i64) -> i64 {
+    if mode == SMDC_MODE_TYPECHECK_CLEAN { return 0 }
+    SMDC_LOWER
+}
 pub let SMDC_CHUNK_SIZE: i64 = 262144
 pub let SMDC_MAX_SIZE: i64 = 67108864
 
 // 256 KiB BSS streaming buffer (chunked syscall6 write keeps BSS strictly
 // below 0x80000000 while supporting up to 64 MiB .smdc payloads with zero Box/heap).
 var SMDC_BUF: [i8; 262144] = [0; 262144]
-var SMDC_HDR: [i8; 48] = [0; 48]
+var SMDC_HDR: [i8; 80] = [0; 80]
 var SMDC_POS: i64 = 0
 var SMDC_ERR: i64 = 0
 var SMDC_TMP_SEQ: i64 = 0
@@ -88,6 +110,9 @@ var SMDC_HOST_LINUX_X86: i64 = 0
 
 // Whole-closure clean frontend fast-warm cache state (SMDC_MODE_CLEAN_FRONTEND = 5).
 var SMDC_FE_LOADED: i64 = 0
+var SMDC_TC_LO: [i64; 256] = [0; 256]
+var SMDC_TC_HI: [i64; 256] = [0; 256]
+var SMDC_TC_COUNT: i64 = 0
 var SMDC_FE_SEED_LO: i64 = 0
 var SMDC_FE_SEED_HI: i64 = 0
 var SMDC_FE_HAS_STDLIB: i64 = 0
@@ -863,6 +888,7 @@ pub fn smdc_set_host_linux_x86(v: bool) with Mut {
 pub fn smdc_prepare_signature_begin(loaded: i64, into_acc: bool) with IO, Mut, Panic, Div {
     var all_h = smdc_hash_init()
     smdc_hash_i64(&! all_h, SMDC_VERSION)
+    smdc_hash_i64(&! all_h, SMDC_IR_DOMAIN)
     smdc_hash_i64(&! all_h, SMDC_TARGET_ARCH)
     smdc_hash_i64(&! all_h, SMDC_TARGET_OS)
     smdc_hash_bool(&! all_h, into_acc)
@@ -1487,7 +1513,7 @@ fn smdc_finalize_and_write(
     let payload_len = SMDC_STREAM_TOTAL - SMDC_HEADER_BYTES
     let fnv = SMDC_STREAM_FNV
 
-    // Header (48 bytes):
+    // Header (80 bytes), extension stores producer, admission, content and contract.
     //   [0..4)   magic "SMDC" (83, 77, 68, 67)
     //   [4..8)   version (u32 LE)
     //   [8..12)  mode (u32 LE)
@@ -1507,6 +1533,10 @@ fn smdc_finalize_and_write(
     smdc_w_hdr_i64_at(24, key.hi)
     smdc_w_hdr_i64_at(32, payload_len)
     smdc_w_hdr_i64_at(40, fnv)
+    smdc_w_hdr_i64_at(48, SMDC_PRODUCER)
+    smdc_w_hdr_i64_at(56, smdc_admission(mode))
+    smdc_w_hdr_i64_at(64, smdc_content(mode))
+    smdc_w_hdr_i64_at(72, 100 + mode)
 
     smdc_ensure_dir(cache_dir, linux_x86)
     let final_path = smdc_cache_entry_path(cache_dir, key, mode)
@@ -1584,6 +1614,12 @@ fn smdc_verify_header_and_load(
     let kto_hi = smdc_r_i64(raw, &! pos, sz)
     let plen = smdc_r_i64(raw, &! pos, sz)
     let pfnv = smdc_r_i64(raw, &! pos, sz)
+    let producer = smdc_r_i64(raw, &! pos, sz)
+    let admission = smdc_r_i64(raw, &! pos, sz)
+    let content_id = smdc_r_i64(raw, &! pos, sz)
+    let contract_id = smdc_r_i64(raw, &! pos, sz)
+    if SMDC_PRODUCER == 0 || producer == 0 || contract_id != 100 + want_mode { return (false, "") }
+    if !smdc_accept_stage(4, admission, smdc_admission(want_mode)) || !smdc_accept_stage(1, content_id, smdc_content(want_mode)) { return (false, "") }
     if SMDC_ERR != 0 { return (false, "") }
     if ver != SMDC_VERSION || mode != want_mode || flags != 0 {
         return (false, "")
@@ -2878,6 +2914,8 @@ pub fn smdc_compute_tc_all_sig(
     var h = smdc_hash_init()
     smdc_hash_i64(&! h, SMDC_VERSION)
     smdc_hash_i64(&! h, SMDC_MODE_TYPECHECK_CLEAN)
+    SMDC_TC_COUNT = 0
+    smdc_hash_i64(&! h, SMDC_TC_DOMAIN)
     smdc_hash_i64(&! h, 2026121002)
     smdc_hash_i64(&! h, check_env_flags)
     smdc_hash_i64(&! h, count)
@@ -2925,6 +2963,11 @@ pub fn smdc_compute_tc_module_key(
     smdc_hash_i64(&! h, sh.hi)
     smdc_hash_i64(&! h, bh.lo)
     smdc_hash_i64(&! h, bh.hi)
+    if module_index == SMDC_TC_COUNT && module_index < 256 {
+        SMDC_TC_LO[module_index as usize] = h.lo
+        SMDC_TC_HI[module_index as usize] = h.hi
+        SMDC_TC_COUNT = SMDC_TC_COUNT + 1
+    }
     h
 }
 
@@ -2994,6 +3037,22 @@ pub fn smdc_fe_index_key(
     var h = smdc_hash_init()
     smdc_hash_i64(&! h, SMDC_VERSION)
     smdc_hash_i64(&! h, SMDC_MODE_CLEAN_FRONTEND)
+    smdc_hash_i64(&! h, SMDC_TC_DOMAIN)
+    smdc_hash_i64(&! h, SMDC_IR_DOMAIN)
+    smdc_hash_string(&! h, read_env("SOUNIO_EFFECT_INFER"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NS_SABOTAGE"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NS_SABOTAGE_CALL_PROJ"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NS_SABOTAGE_JOIN"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NS_DISABLE"))
+    smdc_hash_string(&! h, read_env("SOUNIO_FORCE_CORRELATED"))
+    smdc_hash_string(&! h, read_env("SOUNIO_CHECK_GENERIC_BODIES"))
+    smdc_hash_string(&! h, read_env("SOUNIO_DISABLE_MM_DCE"))
+    smdc_hash_string(&! h, read_env("SOUNIO_LOWER_FLOAT_MARKER"))
+    smdc_hash_string(&! h, read_env("SOUNIO_IR_NAME_POOL_LIMIT"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NV2_HANDLE_LOG2"))
+    smdc_hash_string(&! h, read_env("SOUNIO_NATIVE_CLOSURES"))
+    smdc_hash_string(&! h, read_env("SOUNIO_LINUX_WORKERS"))
+    smdc_hash_string(&! h, read_env("SOUNIO_SMDC_TEST_POLICY"))
     smdc_hash_string(&! h, main_path)
     smdc_hash_string(&! h, cache_dir)
     smdc_hash_string(&! h, read_env("SOUNIO_STDLIB_PATH"))
@@ -3035,7 +3094,12 @@ pub fn smdc_record_clean_frontend(
 ) -> bool with IO, Mut, Panic, Div {
     if loaded < 2 || loaded > 256 { return false }
     let fe_key = smdc_fe_index_key(cache_dir, main_path, target_arch, target_os)
+    // The successful whole-program preflight covers closures outside
+    // the per-module checker's supported subset. Its receipt is inline,
+    // bound to the checked source list and admission stage in this envelope.
+    let separate_tc = SMDC_TC_COUNT == loaded
     smdc_w_stream_begin(cache_dir, fe_key, SMDC_MODE_CLEAN_FRONTEND, linux_x86)
+    smdc_w_i64(if separate_tc { 1 } else { 2 })
     smdc_w_i64(loaded)
     smdc_w_i64(if SRCMAP_STDROOT_LEN > 0 { 1 } else { 0 })
     smdc_w_i64(seed_key.lo)
@@ -3053,6 +3117,10 @@ pub fn smdc_record_clean_frontend(
         smdc_w_i64(sh.1.hi)
         smdc_w_i64(SMDC_FE_MOD_LO[i as usize])
         smdc_w_i64(SMDC_FE_MOD_HI[i as usize])
+        if separate_tc {
+            smdc_w_i64(SMDC_TC_LO[i as usize])
+            smdc_w_i64(SMDC_TC_HI[i as usize])
+        }
         i = i + 1
     }
     smdc_finalize_and_write(cache_dir, fe_key, SMDC_MODE_CLEAN_FRONTEND, linux_x86)
@@ -3072,6 +3140,8 @@ pub fn smdc_try_load_clean_frontend(
     let raw = hdr.1
     SMDC_ERR = 0
     var pos: i64 = SMDC_HEADER_BYTES
+    let receipt_kind = smdc_r_i64(raw, &! pos, limit)
+    if receipt_kind != 1 && receipt_kind != 2 { return false }
     let loaded = smdc_r_i64(raw, &! pos, limit)
     let has_stdlib = smdc_r_i64(raw, &! pos, limit)
     let seed_lo = smdc_r_i64(raw, &! pos, limit)
@@ -3093,6 +3163,14 @@ pub fn smdc_try_load_clean_frontend(
         let exp_hi = smdc_r_i64(raw, &! pos, limit)
         let mk_lo = smdc_r_i64(raw, &! pos, limit)
         let mk_hi = smdc_r_i64(raw, &! pos, limit)
+        if receipt_kind == 1 {
+            let tc_lo = smdc_r_i64(raw, &! pos, limit)
+            let tc_hi = smdc_r_i64(raw, &! pos, limit)
+            if SMDC_ERR != 0 || !smdc_try_hit_typecheck_clean(cache_dir, SmdcHash128 { lo: tc_lo, hi: tc_hi }) {
+                smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
+                return false
+            }
+        }
         if SMDC_ERR != 0 || str_len(p) <= 0 {
             smdc_srcmap_rollback(saved_n, saved_pu, saved_lu, saved_stdlen)
             return false
