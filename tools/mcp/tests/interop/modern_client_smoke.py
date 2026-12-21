@@ -14,7 +14,8 @@ Witnesses, on the exact head it is run against:
   supported-version contract and capabilities;
 - ``tools/list`` exposes all four tools with JSON Schema input/output schemas;
 - a valid ``sounio_check`` call returns structuredContent (valid=False on the
-  broken fixture);
+  broken fixture) with a positive integer compiler return code, proving the
+  compiler — not a setup failure — produced the verdict;
 - a well-formed call whose arguments violate the inputSchema returns
   isError=True with a diagnostic (recoverable tool error), not a protocol
   error, in both the modern and legacy eras;
@@ -32,8 +33,9 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.shared.exceptions import MCPError
 
+# This file lives at tools/mcp/tests/interop/, five levels below the repo root.
 REPO_ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 )
 BROKEN_FIXTURE = "tests/fixtures/broken_dose.sio"
 
@@ -80,8 +82,19 @@ async def modern_witnesses() -> None:
         )
         assert check.structured_content is not None
         assert check.structured_content["valid"] is False
+        # A positive integer return code proves the compiler actually ran and
+        # rejected the fixture: a setup failure (unresolvable source path or
+        # missing prebuilt) takes the resolution-error path, which reports the
+        # same valid=False but with returncode=None, and must not pass here.
+        returncode = check.structured_content["returncode"]
+        assert isinstance(returncode, int) and returncode > 0, returncode
         assert check.is_error is False
-        print("modern valid call: structuredContent.valid =", check.structured_content["valid"])
+        print(
+            "modern valid call: structuredContent.valid =",
+            check.structured_content["valid"],
+            "compiler returncode =",
+            returncode,
+        )
 
         # Recoverable tool error (P1): valid outer call, invalid inner arguments.
         for arguments in ({}, {"source_path": 42}):
