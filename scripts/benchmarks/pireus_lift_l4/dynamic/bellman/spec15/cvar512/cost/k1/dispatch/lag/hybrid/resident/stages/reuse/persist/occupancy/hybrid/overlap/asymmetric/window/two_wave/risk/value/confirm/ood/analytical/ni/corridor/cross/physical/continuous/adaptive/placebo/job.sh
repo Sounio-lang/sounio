@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+ulimit -c 0
 export TZ=UTC
 echo JOB=$SLURM_JOB_ID
 nvidia-smi --query-gpu=name,driver_version,memory.free --format=csv

@@ -26,19 +26,24 @@ for name in ('Flow16','RiskB16'):
     s=once(s,'tileLoop:', '''
     .reg .b64 %tc,%ta,%tb;
     .reg .b32 %ci;
+    .reg .pred %writeStamp;
     mov.u32 %ci,%ctaid.x;
     mul.wide.u32 %ta,%ci,8;
     ld.param.u64 %tb,[control];
     add.u64 %ta,%ta,%tb;
     mov.u64 %tc,%globaltimer;
-    @%leader st.global.u64 [%ta+72],%tc;
+    .reg .pred %firstTicket;
+    mov.pred %firstTicket,%leader;
     tileLoop:''')
+    s=once(s,'ld.shared.u32 %tile,[cursor];\nbar.sync 0;', """ld.shared.u32 %tile,[cursor];
+    @%firstTicket st.global.u64 [%ta+72],%tc;
+    mov.pred %firstTicket,0;
+    bar.sync 0;""")
     def cancel(stage):
-        return f'''@!%p bra noCancel{stage};
+        return f'''and.pred %writeStamp,%p,%leader;
     mov.u64 %tc,%globaltimer;
-    @%leader st.global.u64 [%ta+{72+3712*stage}],%tc;
-    ret;
-    noCancel{stage}:'''
+    @%writeStamp st.global.u64 [%ta+{72+3712*stage}],%tc;
+    @%p ret;'''
     if name=='Flow16':
         key='@%p ret;\n    admitted:'
         s=once(s,key,cancel(1)+'\n    admitted:')
