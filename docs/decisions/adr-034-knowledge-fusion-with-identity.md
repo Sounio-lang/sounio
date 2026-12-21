@@ -7,124 +7,150 @@ validated_by: none
 source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-034-knowledge-fusion-with-identity
 -->
 
-# ADR-034: Fusion of Knowledge with identity — `fuse_seq`, `fuse_joint`, and corrected partial overlap
+# ADR-034: Fusion of Knowledge with identity — `fuse_seq`, `fuse_joint`, and partial overlap
 
-- Status: **Proposed** (2026-12-05)
+- Status: **Proposed** (2026-12-05; revised 2026-12-21)
 - Deciders: Demetrios Chiuratto Agourakis
 - Refines: ADR-032 (epistemic typed core: source sets travel with values); ADR-016 (epistemic merge).
 
+## Revision of 2026-12-21
+
+The first text proposed an automatic Chong–Mori rewrite for eligible partially overlapping `fuse_seq` nodes. Witness 3 showed that the literal value is honest: the binary rule, with tracked covariance, reports the true variance of the combination it computes; it is only worse than the joint optimum. The automatic rewrite was then the same kind of act that §5 forbids (replacing an honest written value by a better one). §4, §6 and witness 3 are rewritten; §7 is new. The stdlib already behaved as decided here (`fuse_seq` refuses a partial overlap; `fuse_seq_overlap` is the explicit opt-in).
+
 ## Context
 
-Two estimates of the same quantity often share evidence: a common error source (the same calibration, the same instrument) or the same observation used twice. Fusing them as if they were independent double-counts that evidence and reports an uncertainty that is too small. That is a lie the type system can see, because `Knowledge` already carries source identity.
+Two estimates of the same quantity often share evidence: a common error source (the same calibration, the same instrument) or the same observation used twice. Ignoring positive covariance can understate uncertainty. Today the fusion library tracks shared errors in `CorrelatedValue` and repeated observations in `Fused`.
 
 ### What the code has today
 
-Read on main `ab9d68a`, 2026-12-05.
+Read on main `ace9aa30`, 2026-12-21.
 
-- `stdlib/epistemic/correlation.sio` holds `CorrelatedValue`: a value, up to four error sources (id, sensitivity, u) and `residual_u2`.
-  - `covariance(a, b)` sums the contributions of shared sources.
-  - `combine_correlated` forms ca·a + cb·b and merges sensitivities by source id.
-  - This is the substrate generalised least squares (GLS) fusion needs.
-- Two defects matter for fusion:
-  - No operator fuses two estimates of the same quantity. `fusion.sio` is Dempster–Shafer and `combine.sio` holds Beta / DS / interval rules; none of them tracks identity.
-  - **A fifth error source is silently absorbed into `residual_u2`.** It loses the identity covariance needs, so a correlated pair would be fused as independent.
+- `stdlib/epistemic/fusion_identity.sio` (S4 batch #3842–#3846, train #3853; capacity refusal `877b483f`):
+  - `fuse_seq(x, y)`: binary GLS with tracked observation and source identity. **Refuses with status R2 on a partial overlap of valid operands** (children share some observation without one containing the other).
+  - `fuse_seq_overlap(x, y, common)` / `fuse_seq_overlap_at(node, …)`: on successful partial overlap, the explicit Chong–Mori correction, recorded as a `FusionCorrection` in the result.
+  - `fuse_joint2..4`: the n-ary joint GLS.
+  - Sticky refusal statuses R1–R6 (lost incoming source identity, uncorrected partial overlap or a missing or inconsistent common reading, source dependence at a correction, invalid covariance or domain, unrepresentable identity or capacity, unusable numerical solution). Only status 0 denotes a valid result. Refusal can retain operand fields. R1 is reserved in practice because `correlated_identity_complete` currently returns true.
+- `stdlib/epistemic/correlation.sio`: `CorrelatedValue` with up to four error sources. **A fifth surviving source is refused**, no longer absorbed into `residual_u2`.
+- C++23 twin `tests/oracles/fusion/fuse_identity_twin.cpp` (defaults to correction and models truncated input as R1). The stdlib run-pass tests are `tests/run-pass/fusion_identity_*.sio`.
+- Lean: `formal/lean4/fusion/{Binary,GLS,Reassociation,Witness}.lean` (lib `Fusion` of `formal/lean4`) and `formal/lean4/fusion/joint/` (separate Mathlib project, see "Owed").
+- The stdlib checks overlap at run time. The compiler checks and diagnostics described below are proposed.
 
 ### Measurements
 
-The prediction for each was written before the run.
+The earlier ADR reports experiments with `fz.cpp` through `fz4.cpp`. Those instruments are absent from the reviewed revision. The following results use the indicated witnesses.
 
 | Measurement | Instrument | Result |
 |---|---|---|
-| Pairwise BLUE fusion with tracked sensitivities (F_id) | `fz.cpp` | Non-associative exactly when sources are shared. The associator scales as share². Dropping identity restores associativity. |
-| A lazy n-ary node observed by the joint GLS | `fz2.cpp` | Associative, with gap exactly 0. Never worse in variance than any binary tree over the same operands. |
-| Moufang identities | Madaros-compiled `.sio` plus a C++23 twin, which agree to every printed digit (commit `8316c0991`) | M3 and M4 fail even for independent operands. M1 and M2 fail only with shared sources. |
-| Laminarity | `fz4.cpp` | With independent observations, a binary fusion tree equals the joint GLS of its distinct observations iff every node's children are disjoint or nested (laminar). Every partially overlapping node loses information. |
-| Chong–Mori correction on the failing M3 node, (z·x)·(y·z) | C++23 | Adding the children and subtracting the common observation z recovers the joint optimum exactly: variance 0.2857 against 0.3111 for the binary step. |
+| Pairwise BLUE fusion with tracked sensitivities (F_id) | `fusion_moufang.cpp` at `8316c0991` | Reassociation failed for some shared-source inputs. The median gap scaled approximately as share² over shares 0.001, 0.01 and 0.1. Sharing alone does not imply disagreement (witness 1). |
+| A lazy n-ary node observed by the joint GLS | `fuse_identity_twin.cpp` | Exact agreement under the tested permutations and regroupings. For positive definite covariance, joint GLS minimises variance over linear unbiased combinations of the same operands. |
+| Moufang identities | C++23 at `8316c0991` (the commit reports agreement with Madaros at shares 0 and 0.1) | M3 and M4 fail even for independent operands. In this sweep M1 and M2 failed only at nonzero shares. |
+| Laminarity | `fuse_identity_twin.cpp`, `laminar_joint` | With independent observations of positive variance, a binary fusion tree equals the joint GLS of its distinct observations if every node's children are disjoint or nested (laminar). A partially overlapping node can lose information (next row). |
+| Honesty of the literal value on a partially overlapping node, (z·x)·(y·z), independent x, y, z of variances 1, 2, 0.5 | C++23 `overlap.cpp` (2026-12-21) | Reported variance 0.3111111111 = exact variance of the literal combination 0.3111111111 ≈ Monte Carlo 0.310972 (2·10⁷ draws). Joint optimum 0.2857142857. The literal is honest and suboptimal. |
+| Chong–Mori correction on that node | `fuse_identity_twin.cpp` | Adding the children’s information and subtracting the information of z recovers the joint optimum exactly: variance 0.2857 against 0.3111 for the binary step. |
 
-The law profile of F_id is commutative, idempotent, alternative, non-associative and not Moufang. Flexibility follows from commutativity and adds nothing.
+For literal F_id the sweep was consistent with commutativity and alternativity, and exhibited failures of associativity and the Moufang identities. Fusing an observation with itself preserves it. Flexibility follows from commutativity and adds nothing.
 
 ## Decision
 
 ### 1. Two identity levels
 
 A fused value records:
-- **error sources:** ε_s with sensitivity c_s and u_s, from which covariance derives;
+- **error sources:** ε_s with sensitivity c_s and u_s, plus the residual variance of each distinct reading;
 - **observations:** which readings entered, and with what total weight w_obs.
 
 ### 2. Two operators
 
-The choice between them is a scientific act the program states. Neither is the default.
+The choice between them is a scientific act the program states.
 
 - **`fuse_seq(x, y)` is binary GLS.**
-  - Weight: w = (Var y − Cov) / (Var x + Var y − 2·Cov).
-  - Result: `combine_correlated(x, y, w, 1 − w)`. The weights are committed at each node.
+  - Weight for D = Var x + Var y − 2·Cov > 0: w = (Var y − Cov) / (Var x + Var y − 2·Cov).
+  - Result: w·x + (1 − w)·y. The stdlib uses `try_combine_correlated` and recomputes residual variance from total observation weights. The weights are committed at each node.
 - **`fuse_joint(x1, …, xn)` is an n-ary node observed by the joint GLS.**
-  - Weights: w = Σ⁻¹1 / 1ᵀΣ⁻¹1.
-  - Associative and commutative by construction, and optimal.
+  - Weights for positive definite Σ: w = Σ⁻¹1 / 1ᵀΣ⁻¹1.
+  - With operand axes retained, regrouping and permutation preserve the exact optimum among linear unbiased estimators. It is the direct, unmarked way to ask for the optimum.
 
 ### 3. Tie-break
 
-Among minimum-variance unbiased combinations, `fuse_seq` returns the one that minimises Σ_obs w_obs², where w_obs is the summed weight of each observation. This keeps `fuse_seq` commutative on per-observation state, and keeps (AB)A = AB when Var(B − A) = 0. The prototype rule "D = 0 returns the left operand" is not adopted: it is not commutative.
+Among minimum-variance unbiased linear combinations of the two children, `fuse_seq` returns the one that minimises Σ_obs w_obs², where w_obs is the summed weight of each observation. This keeps `fuse_seq` commutative on per-observation state, and keeps (AB)A = AB when Var(B − A) = 0. The prototype rule "D = 0 returns the left operand" is not adopted: it is not commutative.
 
-### 4. Partial overlap: correct and declare
+### 4. Partial overlap: refuse by default; correct only on request
 
-Founder decision, 2026-12-05.
+Founder decision, 2026-12-21 (replaces the 2026-12-05 "correct and declare").
 
-When a `fuse_seq` tree has a node whose children share some observations without one containing the other:
-- **if** the common observations are available as values and share no error source with the rest, the compiler compiles that node in the Chong–Mori form, I = I_a + I_b − I_c, so that the common information is counted once;
-- it **records the rewrite in the provenance of the resulting `Knowledge`**: the node, the common observations subtracted, and the fact that the value differs from the literal binary evaluation;
-- the correction is never silent.
+A **partially overlapping node** is a `fuse_seq` node whose children share some observation identities without one containing the other.
+
+- **Default: refused.** Today R2 carries offending IDs. The proposed diagnostic names the shared reading(s) and suggests `fuse_joint` or a laminar rewrite of the tree.
+- **Opt-in: the Chong–Mori correction.** The program asks for it explicitly at the node (`fuse_seq_overlap` in the stdlib today; the surface form is fixed when the compiler check lands). The node is then computed as I = I_a + I_b − I_c, so that the common information is counted once, and the rewrite is recorded in the provenance of the resulting `Knowledge`: the node, the common observations subtracted, and the use of a correction in place of literal binary evaluation. Today `Fused` records the node and subtracted IDs, without comparing numerical values.
+- **What the opt-in asserts.** For Gaussian likelihoods, conditional independence of the private parts given the common readings and the unknown mean suffices for exact information subtraction. Today the run time conservatively rejects any shared nonzero source ID between distinct readings in the union (R3). It cannot see undeclared sources. Writing the opt-in is therefore a declared assertion of conditional independence. It is to use the mechanism modelled for declared independence assertions in N-26 (scoped, listed in the `used` set of a `decide` certificate, removal refuses the verdict). Wiring it into that certificate is owed by N-26 (§7) and does not block this ADR.
+- **Where the refusal happens.** Observation identity is a run-time value; the proposed type carries creation-site may-sets and scope.
+  - Certain partial overlap (e.g. witness 3 with z bound once): compile error.
+  - Possible partial overlap (e.g. readings created at one site inside a loop): compiles; the run time refuses (status R2 today) if partial overlap occurs.
+  - Must-disjoint: accepted.
+  - Invariant: no value leaves a partially overlapping node without the opt-in. This ADR does not claim the check is purely static.
 
 ### 5. What the compiler may rewrite
 
-- **`fuse_joint`:** any reassociation or permutation.
-- **`fuse_seq` reassociation (AB)C ↔ A(BC):** only where the reassociation predicate holds (fz3: 0 mismatches over 2·10⁵ exact instances), decided at compile time when Σ is static. There is no run-time-guarded rewrite in v1.
-- **(AB)A → AB:** when both A are the same observation identity, not merely equal values.
+Principle: **the compiler never changes the value of an honest written fusion without an explicit request.**
+
+- **`fuse_joint`:** any reassociation or permutation (the exact GLS value is unchanged when all operand axes are retained).
+- **`fuse_seq` reassociation (AB)C ↔ A(BC):** only where the reassociation predicate holds, decided at compile time when Σ is static (for regular trees with positive definite covariance and nonzero determinant and normaliser, see `tree_agreement`, `left_eq_joint`, `right_eq_joint` in `Reassociation.lean`). There is no run-time-guarded rewrite in v1.
+- **(AB)A → AB:** when both A are the same observation identity, not merely equal values (Lean, for the positive-semidefinite D = 0 tie: `repeated_observation_tie_break`).
 - **Moufang-style rewrites of `fuse_seq`:** forbidden, because they are unsound.
-- **A `fuse_seq` tree → `fuse_joint`:** never an optimisation, because it changes the value. A lint may suggest it when information is lost, since the joint result is never worse.
+- **A `fuse_seq` tree → `fuse_joint`:** never, outside an inference block (§7), because it can change the value. A lint may point to the joint form and state the variance lost.
 
 ### 6. Refusals
 
-The compiler refuses, naming the offending identities:
-- fusion of a value whose identity set was truncated (the fifth-source defect), until that defect is fixed;
-- a partially overlapping node whose common part is not available as a value;
-- a partially overlapping node whose observations share an error source (conditional independence fails, so the Chong–Mori form is not exact);
-- a Σ that is not positive semi-definite, or two zero variances.
+Under this decision the compiler (where it can know) and the run time (otherwise) refuse, naming the offending identities:
+- a partially overlapping node without the opt-in (R2, §4);
+- an opted-in node whose common part is unavailable or inconsistent (R2);
+- an opted-in node whose observations share a nonzero error-source ID across distinct readings, as a conservative guard (R3);
+- lost incoming source identity (R1, reserved today) or an unrepresentable identity or capacity overflow (R5);
+- invalid covariance or domain, including a non-positive-semidefinite Σ, two zero variances, or zero common variance or nonpositive combined information in a correction (R4);
+- a numerical solution that cannot be used (R6).
+
+### 7. Meaning of a fusion program: estimator or inference
+
+Founder decision, 2026-12-21.
+
+- **Estimator (B):** the program is an estimator; its meaning is the written combination with the weights committed at each node. This is the reading of a pre-registered protocol, a fixed-effect meta-analysis or a GUM budget.
+- **Inference (A):** the program declares what is known; its meaning is the optimum, and the compiler may restructure `fuse_seq` code toward the joint GLS.
+- The proposed distinction is by type. **An unmarked block is B.** Reasons: the A→B error can cost variance and is reported honestly, the B→A error silently replaces a declared estimator; `Knowledge` refuses rather than guesses; `fuse_joint` already gives the optimum without a mark.
+- **An A mark is a declared assertion** ("any minimum-variance unbiased estimator is acceptable here"), and the rewrite the compiler performs is its witness. A `decide` that consumes an A-value lists the mark in its certificate.
+- **The declared assertions of N-26 become typed**, so that different logical kinds are not mixed: at least independence, conditional independence given a common reading (§4 opt-in), and estimator authorisation (A mark). The N-26 Lean model (pairwise over sources today) must be extended per kind, with T4c (removing any used assertion refuses) holding for each.
+- §7 is owed by N-26 and its line; it does not block this ADR. Until it lands, there is no A mark and every block is B.
 
 ## Witnesses
 
-Each witness has a prediction stated before running.
+These are the expected outcomes under the decision. Compiler diagnostics and rewrite permissions are prospective.
 
 1. Σ = [[1,1,0],[1,3,1],[0,1,1]]:
    - both binary trees give weights (1/2, 0, 1/2) and variance 1/2;
    - `fuse_joint` gives (2/3, −1/3, 2/3) and variance 1/3;
    - binary reassociation is accepted; replacement by the joint node is rejected as a rewrite.
-2. D = 0 with distinct observations A, B: (AB)A, A(BA) and AB all give (1/2, 1/2) per observation.
+2. D = 0 and positive marginal variances with distinct observations A, B: (AB)A, A(BA) and AB all give (1/2, 1/2) per observation.
 3. (z·x)·(y·z) with independent x, y, z, of variances 1, 2, 0.5 and means 1, 2, 3:
-   - it compiles to mean 2.2857142857 and variance 0.2857142857;
-   - the provenance names z as subtracted.
-4. The same tree with z sharing an error source with x: refused.
-5. The fifth-source value fused: refused until the substrate is fixed.
+   - written with `fuse_seq` and z as one binding: refused at compile time, naming z (run time today: status R2);
+   - with the opt-in: mean 2.2857142857, variance 0.2857142857, and the provenance names z as subtracted.
+4. The same tree with z sharing an error source with x, with the opt-in: refused (R3).
+5. A fusion that would retain a fifth surviving source: refused (R5).
+6. Two readings created at one site in a loop, fused so that a node's children may partially overlap: compiles and is refused at run time (R2) on partial overlap. Disjoint or nested children pass the overlap check.
 
 ## Prior art
 
 Prior art does not block building.
 
-- **The split into a binary and an n-ary operator** because the binary one does not associate: Jøsang, *Subjective Logic*, ch. 12; van der Heijden, Kopp & Kargl, arXiv 1805.01388 (2018).
-- **Subtracting the common information:** Chong & Mori's information graph, p(x|Z1∪Z2) ∝ p(x|Z1)·p(x|Z2)/p(x|Z1∩Z2) (DARPA DSN reports 1983 and 1988; Mori, DTIC ADA399141).
+- **The split into a binary and an n-ary operator** for non-associative binary rules: Jøsang, *Subjective Logic*, ch. 12; van der Heijden, Kopp & Kargl, arXiv 1805.01388 (2018).
+- **Subtracting the common information:** Chong & Mori's information graph, under conditional independence of private data given x and the common data, p(x|Z1∪Z2) ∝ p(x|Z1)·p(x|Z2)/p(x|Z1∩Z2).
 - **Topology-restricted exact decentralised fusion:** the channel filter (Grime & Durrant-Whyte; Ridley et al., FUSION 2002); junction-tree DDF (Makarenko et al., FUSION 2009).
-- **Order dependence of sequential track fusion:** Bar-Shalom; Julier & Uhlmann.
-- **What Sounio adds.** The common part of every fusion node is known statically from observation identity, so exactness does not need a topology restriction or run-time pedigree tracking, and the correction is declared in the value's provenance.
+- **Order dependence of sequential covariance intersection:** [An order insensitive sequential fast covariance intersection fusion algorithm](https://www.sciencedirect.com/science/article/pii/S0020025516303929) (2016).
+- **Automatic analytic inference for tractable subproblems:** Birch and [delayed sampling](https://proceedings.mlr.press/v84/murray18a.html) (Murray et al.). The comparison with reading A of §7 is open.
+- **What Sounio adds** (not yet searched as a novelty claim): under this proposal the common observation set is known from observation identity; the written estimator is the meaning by default, and any move toward the optimum is either the explicit `fuse_joint`, or an explicit opt-in that is itself a declared, certifiable assertion.
 
 ## Owed before Accepted
 
-1. **Lean**, with `#print axioms` for each theorem:
-   - the reassociation predicate;
-   - the tie-break preserving (AB)A → AB;
-   - `fuse_joint` associativity and optimality;
-   - laminar trees equal the joint GLS;
-   - the Chong–Mori-corrected tree equals the joint GLS under conditional independence.
-2. **Substrate:** fix the silent fifth-source absorption in `correlation.sio`, by refusing with a diagnostic or by widening the collection.
-3. **Implementation** in `stdlib/epistemic/` (Sounio), with the C++23 instruments as twins (the diversity rule applies).
-4. **Numerics:** singular Σ beyond D = 0, and the floating-point contract for the weights.
-5. **Novelty, which does not block:** read Birch / delayed sampling (Murray et al.) before any claim that the compile-time correction is new.
+1. **Lean.**
+   - On `main` in lib `Fusion` of `formal/lean4`: binary weights and minimum, the degenerate and repeated-observation tie-break (`Binary.lean`); the reassociation predicate and tree agreement (`Reassociation.lean`).
+   - In `formal/lean4/fusion/joint/` (Mathlib, rev `db584cd6`): for positive definite Σ, `fuse_joint` optimality and regrouping with axes retained (`FuseJoint.lean`); laminar trees equal the joint GLS (`laminar_joint`, the "if" direction only, for covariances with a common term k plus strictly positive private variances, k = 0 being the independent case); the Chong–Mori-corrected node equals the joint GLS under the scalar separator or block innovation precision factorisation for Gaussian conditional independence (`chong_mori`, `chong_mori_blocks`). **No CI job builds this project; a build with `#print axioms` on the cluster is required** before these count.
+2. **Numerics:** the floating-point contract for the weights (the tolerance in the Cauchy–Schwarz check of `fuse_seq`, the D / max(Var x, Var y) ≤ 1e-7 branch, the Jacobi rotation limit of `solve_joint`), checked against the determinism floor.
+3. **Novelty, which does not block:** read Birch / delayed sampling before any claim about §4 or §7.
+4. The compile-time half of §4 (must-overlap error) is the compiler station of this line; it is not required for Accepted.
