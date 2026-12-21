@@ -16,6 +16,12 @@ chmod +x "$tmp/native"
 "$tmp/native"
 g++ -O2 -fsanitize=undefined -fno-sanitize-recover=all "$tmp/top.cpp" scripts/ci/hr120/tb.cpp -o "$tmp/test"
 "$tmp/test"
+# Keep the three-frame Vitis testbench byte-stable. Exercise the valid
+# x=0 witness from HR-C.1 separately, without requiring invalid pairings
+# to remain accepted by future kernels.
+g++ -std=c++17 -O2 -fsanitize=undefined,bounds -fno-sanitize-recover=all \
+    "$tmp/top.cpp" tests/hardware/hr120_frame_witness.cpp -o "$tmp/witness"
+"$tmp/witness"
 python3 -B scripts/ci/hr120_test.py "$tmp"
 python3 -B tools/ir/certify_inverse.py "$src" "$tmp/Certificate.lean"
 cmp "$tmp/Certificate.lean" tests/fixtures/hr120/Certificate.lean
@@ -54,5 +60,15 @@ theorem hr120_words (s x : BitVec 64) :
 LEAN
 } >"$tmp/Audit.lean"
 lean "$tmp/Audit.lean" | tee "$tmp/axioms"
-if grep -Eq 'sorryAx|_native|Lean.ofReduceBool' "$tmp/axioms"; then exit 1; fi
+python3 - "$tmp/axioms" <<'PYEND'
+from pathlib import Path
+import re, sys
+names = ["optimal0", "packed0", "hr120_words", "hr120_frame", "Sounio.SCInformationFrame.reject"]
+for name, line in zip(names, Path(sys.argv[1]).read_text().splitlines(), strict=True):
+    if line == f"'{name}' does not depend on any axioms":
+        continue
+    match = re.fullmatch(re.escape(f"'{name}' depends on axioms: ") + r"\[(.+)\]", line)
+    if not match or set(match[1].split(", ")) - {"propext", "Classical.choice", "Quot.sound"}:
+        raise SystemExit(f"unexpected axiom footprint for {name}: {line}")
+PYEND
 echo HR120_LEAN_PASS

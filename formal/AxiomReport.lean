@@ -25,6 +25,14 @@ import SCSpatialReproducibleFpga
 import SCPersistentF32
 import SCServiceInformation
 import SCWordInformation
+import SCInformationContract
+import SCInformationInverse
+import SCInformationAffine
+import SCInformationRecovery
+import SCInformationPipeline
+import SCInformationPacked
+import SCInformationForward
+import SCInformationFrame
 import NonAssocHessian
 import SCStructureConstantCert
 import SCLinearEffectMultiplicity
@@ -328,6 +336,49 @@ run_cmd do
 #print axioms Sounio.SCServiceInformation.tagged_injective
 #print axioms Sounio.SCServiceInformation.swap_reset
 #print axioms Sounio.SCServiceInformation.discard_saved_not_injective
+
+-- HR11–12: public recovery theorems, including frame rejection and round trip.
+#print axioms Sounio.SCInformationContract.table
+#print axioms Sounio.SCInformationContract.collision
+#print axioms Sounio.SCInformationContract.recovery
+#print axioms Sounio.SCInformationContract.fixed_side
+#print axioms Sounio.SCInformationContract.unconditional
+#print axioms Sounio.SCInformationContract.needs_side
+#print axioms Sounio.SCInformationContract.certified_given
+#print axioms Sounio.SCInformationContract.certified_alone
+#print axioms Sounio.SCInformationAffine.normalized
+#print axioms Sounio.SCInformationAffine.odd_unit
+#print axioms Sounio.SCInformationAffine.certified
+#print axioms Sounio.SCInformationAffine.fixed_collision
+#print axioms Sounio.SCInformationAffine.even_collision
+#print axioms Sounio.SCInformationAffine.side_collision
+#print axioms Sounio.SCInformationRecovery.tag_range
+#print axioms Sounio.SCInformationRecovery.reassemble
+#print axioms Sounio.SCInformationRecovery.lower_bound
+#print axioms Sounio.SCInformationRecovery.record_eq
+#print axioms Sounio.SCInformationRecovery.certified
+#print axioms Sounio.SCInformationRecovery.minimal_bits
+#print axioms Sounio.SCInformationPipeline.append_correct
+#print axioms Sounio.SCInformationPipeline.fold_correct
+#print axioms Sounio.SCInformationPipeline.collapse_correct
+#print axioms Sounio.SCInformationPipeline.certified_pipeline
+#print axioms Sounio.SCInformationPipeline.minimal_bits
+#print axioms Sounio.SCInformationPipeline.compose_width
+#print axioms Sounio.SCInformationPipeline.width_witness
+#print axioms Sounio.SCInformationPipeline.fold_width
+#print axioms Sounio.SCInformationPipeline.global_width
+#print axioms Sounio.SCInformationPacked.counts
+#print axioms Sounio.SCInformationPacked.roundtrip
+#print axioms Sounio.SCInformationPacked.recovery
+#print axioms Sounio.SCInformationPacked.frame
+#print axioms Sounio.SCInformationForward.empty
+#print axioms Sounio.SCInformationForward.specialize
+#print axioms Sounio.SCInformationForward.invariant
+#print axioms Sounio.SCInformationForward.decode
+#print axioms Sounio.SCInformationForward.different_banks
+#print axioms Sounio.SCInformationFrame.reject
+#print axioms Sounio.SCInformationFrame.roundtrip
+#print axioms Sounio.SCInformationFrame.join
 
 -- HR10.4 persistent session specification
 #print axioms Sounio.SCPersistentF32.finite_decode_exact

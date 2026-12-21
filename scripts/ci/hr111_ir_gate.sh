@@ -6,6 +6,8 @@ export SOUNIO_MADAROS_BIN="$MADAROS_RAW_BIN" SOUNIO_STDLIB_PATH="$PWD/stdlib"
 export SOUNIO_MADAROS_NOCACHE=1 MADAROS_VMEM_LIMIT_KB=unlimited
 ulimit -Ss 1048576
 source scripts/lib/resolve_souc.sh
+source scripts/lib/gate_assert.sh
+gate_name hr111_ir
 set -u
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -24,10 +26,14 @@ chmod u+x "$work"/{words.elf,accumulator.elf,info}
 "$work/words.elf"
 python3 -B scripts/ci/hr101_replay.py "$work/accumulator.elf"
 PYTHONPATH="$PWD/tools/ir" python3 -B scripts/ci/hr111_ir_test.py "$work"
+# HR-C.3 measured 238 obligations on this fixed-seed corpus. A truncated
+# certificate file can still elaborate, so check its coverage first.
+obligations=$(count_matches '^example ' "$work/Certificates.lean")
+require_min_count "$obligations" 238 "HR11.1 Lean obligations"
 cd formal
 lean -o "$work/SCWordInformation.olean" SCWordInformation.lean
 LEAN_PATH="$work" lean "$work/Certificates.lean"
-echo "HR111_LEAN_PASS obligations=$(grep -c '^example ' "$work/Certificates.lean")"
+echo "HR111_LEAN_PASS obligations=$obligations"
 # A nonzero difference of 1 does not collide under doubling.
 sed 's/affine_loss 2 9223372036854775808 /affine_loss 2 1 /' "$work/Certificates.lean" > "$work/Invalid.lean"
 if LEAN_PATH="$work" lean "$work/Invalid.lean" > "$work/invalid.log" 2>&1; then

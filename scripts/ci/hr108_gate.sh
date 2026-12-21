@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Local verification. Optional argument is the parent of hr10.6 and hr10.7.
+# Default and archive replay require the historical gen2. CI tests a fresh
+# compiler with --source-only and can never attest an archive in that mode.
 set -eo pipefail
 cd "$(dirname "$0")/../.."
-: "${MADAROS_RAW_BIN:?set MADAROS_RAW_BIN to the absolute HR10.5 gen2 path}"
+: "${MADAROS_RAW_BIN:?set MADAROS_RAW_BIN to the absolute Madaros ELF path}"
 export SOUNIO_MADAROS_BIN="$MADAROS_RAW_BIN" SOUNIO_STDLIB_PATH="$PWD/stdlib"
 export SOUNIO_MADAROS_NOCACHE=1 MADAROS_VMEM_LIMIT_KB=unlimited
 ulimit -Ss 1048576
 source scripts/lib/resolve_souc.sh
 set -u
-bash scripts/ci/gen2_receipt_gate.sh
-receipt=docs/evidence/gen2-fixpoint/9c426c1c12c66b24508ca9a05cf30da1dbcc8a3a53f927db5f301563b41d9aae.receipt
-grep -Fx "gen2_sha256=$(sha256sum "$MADAROS_RAW_BIN" | cut -d' ' -f1)" "$receipt"
+if [[ ${1:-} == --source-only ]]; then
+    [[ $# == 1 ]] || exit 2
+    shift
+    echo "HR108 current-source host checks only"
+else
+    bash scripts/ci/gen2_receipt_gate.sh
+    receipt=docs/evidence/gen2-fixpoint/9c426c1c12c66b24508ca9a05cf30da1dbcc8a3a53f927db5f301563b41d9aae.receipt
+    grep -Fx "gen2_sha256=$(sha256sum "$MADAROS_RAW_BIN" | cut -d' ' -f1)" "$receipt"
+fi
 sha256sum "$SOUC_BIN"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

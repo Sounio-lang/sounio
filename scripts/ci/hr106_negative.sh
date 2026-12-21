@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -eo pipefail
+if (( $# != 1 )) && ! [[ $# == 2 && $2 == --host-only ]]; then
+    echo "usage: $0 PROFILE [--host-only]" >&2
+    exit 2
+fi
 q=$(realpath "${1:?expected audited default profile directory}")
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
@@ -16,6 +20,10 @@ rc=0; "$tmp/test" || rc=$?
 echo "$i rc=$rc"
 [[ "$i:$rc" =~ ^(clean:0|auto:1|query:1|reset:1)$ ]]
 done
+if [[ ${2:-} == --host-only ]]; then
+    echo HR106_HOST_NEGATIVE_PASS
+    exit 0
+fi
 cp "$q"/{hr9.cpp,hr9_tb.cpp,hr106.tcl,run.sh} "$tmp"
 cp -r "$q/rtl" "$tmp/"
 python3 -B scripts/ci/hr106_hls.py "$tmp" >/dev/null
