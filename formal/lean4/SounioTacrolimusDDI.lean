@@ -145,22 +145,30 @@ theorem fBoostR_cross_mul_le
 
     `#print axioms fBoost_final_div_rel_bound` shows exactly
     `[Float.div_rne_bound]` (+ Lean core) — the §6 axiom is genuinely used. -/
+structure DDIParamsB64 where
+  r_max : BFloat64
+  k_i   : BFloat64
+  deriving Repr
+
+def fBoostB64 (p : DDIParamsB64) (c_siro : BFloat64) : BFloat64 :=
+  if c_siro ≤ zero64 false then zero64 false
+  else p.r_max * c_siro / (p.k_i + c_siro)
+
 theorem fBoost_final_div_rel_bound
-    (p : DDIParams) (c : Float)
-    (h_active : ¬ (c ≤ 0))
-    (hn : Float.IsFiniteNormal (p.r_max * c))
-    (hd : Float.IsFiniteNormal (p.k_i + c))
-    (hq : Float.IsFiniteNormal (p.r_max * c / (p.k_i + c))) :
-    Float.toRat (fBoost p c)
-        - Float.toRat (p.r_max * c) / Float.toRat (p.k_i + c)
-      ≤ unit_roundoff * rat_abs (Float.toRat (p.r_max * c) / Float.toRat (p.k_i + c))
+    (p : DDIParamsB64) (c : BFloat64)
+    (h_active : ¬ (c ≤ zero64 false))
+    (hn : BFloat64.IsFiniteNormal (p.r_max * c))
+    (hd : BFloat64.IsFiniteNormal (p.k_i + c))
+    (hq : BFloat64.IsFiniteNormal (p.r_max * c / (p.k_i + c)))
+    (hnu : NormalRange ((p.r_max * c).toRat / (p.k_i + c).toRat)) :
+    (fBoostB64 p c).toRat - (p.r_max * c).toRat / (p.k_i + c).toRat
+      ≤ unit_roundoff * rat_abs ((p.r_max * c).toRat / (p.k_i + c).toRat)
     ∧
-    Float.toRat (p.r_max * c) / Float.toRat (p.k_i + c)
-        - Float.toRat (fBoost p c)
-      ≤ unit_roundoff * rat_abs (Float.toRat (p.r_max * c) / Float.toRat (p.k_i + c)) := by
-  unfold fBoost
+    (p.r_max * c).toRat / (p.k_i + c).toRat - (fBoostB64 p c).toRat
+      ≤ unit_roundoff * rat_abs ((p.r_max * c).toRat / (p.k_i + c).toRat) := by
+  unfold fBoostB64
   rw [if_neg h_active]
-  exact Float.div_rne_bound hn hd hq
+  exact BFloat64.div_rne_bound hn hd hq hnu
 
 /-- **Theorem 2 — combined-F PBox widens under DDI**.
 

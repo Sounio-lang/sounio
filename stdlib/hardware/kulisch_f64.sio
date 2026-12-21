@@ -1,0 +1,278 @@
+// stdlib/hardware/kulisch_f64.sio
+//
+// ADR-047 Pillar 1: Exact 72-limb radix-2^30 Kulisch superaccumulator over IEEE-754
+// Binary64 bit patterns (represented in signed `i64` two's complement).
+//
+// Every finite Binary64 sum maps to a unique scaled integer in units of 2^-1074
+// across 72 limbs of radix 2^30 (2160 bits >= 2098 finite Binary64 significand bits).
+// Each `kulisch_f64_add_bits` decomposes the 53-bit significand into 3 overlap-free
+// 30-bit digits `(d0, d1, d2)` in limbs `(c0, c0+1, c0+2)` (`m_lo << rem < 2^59`),
+// avoiding intra-iteration carry chains (`RecMII = 1` at 250 MHz on Alveo U250) and
+// avoiding signed `i64` shift/overflow traps before single RNE projection.
+
+module hardware::kulisch_f64
+
+pub struct KulischF64Acc {
+    pub limbs: [i64; 72],
+    pub nan_flag: i64,
+    pub pos_inf: i64,
+    pub neg_inf: i64,
+    // 0 = pristine empty, 1 = only -0.0 observed, 2 = +0.0 or nonzero finite observed
+    pub all_neg_zero: i64,
+}
+
+fn kf64_floor_div_pow30(x: i64) -> i64 with Div {
+    let base: i64 = 1073741824
+    let q = x / base
+    let r = x % base
+    if r < 0 { q - 1 } else { q }
+}
+
+fn kf64_pow2_i64(k: i64) -> i64 with Mut {
+    var v: i64 = 1
+    var i: i64 = 0
+    while i < k {
+        v = v * 2
+        i = i + 1
+    }
+    v
+}
+
+pub fn kulisch_f64_zero() -> KulischF64Acc {
+    KulischF64Acc {
+        limbs: [0; 72],
+        nan_flag: 0,
+        pos_inf: 0,
+        neg_inf: 0,
+        all_neg_zero: 0,
+    }
+}
+
+pub fn kulisch_f64_add_bits(acc: &!KulischF64Acc, bits64: i64) with Mut, Panic, Div {
+    let sign: i64 = if bits64 < 0 { 1 } else { 0 }
+    let mag: i64 = bits64 & 9223372036854775807
+    let exp: i64 = (mag >> 52) & 2047
+    let frac: i64 = mag & 4503599627370495
+
+    if exp == 2047 {
+        if frac != 0 {
+            acc.nan_flag = 1
+        } else if sign == 0 {
+            acc.pos_inf = 1
+        } else {
+            acc.neg_inf = 1
+        }
+        return
+    }
+
+    if exp == 0 && frac == 0 {
+        if sign == 1 {
+            if acc.all_neg_zero == 0 {
+                acc.all_neg_zero = 1
+            }
+        } else {
+            acc.all_neg_zero = 2
+        }
+        return
+    }
+
+    acc.all_neg_zero = 2
+    let mant: i64 = if exp == 0 { frac } else { 4503599627370496 | frac }
+    let sh: i64 = if exp == 0 { 0 } else { exp - 1 }
+    let c0: i64 = sh / 30
+    let rem: i64 = sh % 30
+    let m_lo: i64 = mant & 1073741823
+    let m_hi: i64 = mant >> 30
+    let pow_rem: i64 = kf64_pow2_i64(rem)
+    let s_lo: i64 = m_lo * pow_rem
+    let s_hi: i64 = m_hi * pow_rem + (s_lo >> 30)
+    let d0: i64 = s_lo & 1073741823
+    let d1: i64 = s_hi & 1073741823
+    let d2: i64 = s_hi >> 30
+    let s: i64 = if sign == 1 { 0 - 1 } else { 1 }
+    acc.limbs[c0 as usize] = acc.limbs[c0 as usize] + s * d0
+    if d1 != 0 {
+        acc.limbs[(c0 + 1) as usize] = acc.limbs[(c0 + 1) as usize] + s * d1
+    }
+    if d2 != 0 {
+        acc.limbs[(c0 + 2) as usize] = acc.limbs[(c0 + 2) as usize] + s * d2
+    }
+}
+
+pub fn kulisch_f64_merge(dst: &!KulischF64Acc, src: &KulischF64Acc) with Mut, Panic {
+    var i: i64 = 0
+    while i < 72 {
+        dst.limbs[i as usize] = dst.limbs[i as usize] + src.limbs[i as usize]
+        i = i + 1
+    }
+    if src.nan_flag != 0 { dst.nan_flag = 1 }
+    if src.pos_inf != 0 { dst.pos_inf = 1 }
+    if src.neg_inf != 0 { dst.neg_inf = 1 }
+    if dst.all_neg_zero == 2 || src.all_neg_zero == 2 {
+        dst.all_neg_zero = 2
+    } else if src.all_neg_zero == 1 {
+        dst.all_neg_zero = 1
+    }
+}
+
+fn kf64_get_bit(w: &[i64; 72], b: i64) -> i64 with Panic, Div {
+    if b < 0 || b >= 2160 { return 0 }
+    let idx = b / 30
+    let off = b % 30
+    (w[idx as usize] >> off) & 1
+}
+
+fn kf64_any_bit_below(w: &[i64; 72], b_end: i64) -> i64 with Mut, Panic, Div {
+    if b_end <= 0 { return 0 }
+    var lim = b_end
+    if lim > 2160 { lim = 2160 }
+    let full_limbs = lim / 30
+    let rem_bits = lim % 30
+    var i: i64 = 0
+    while i < full_limbs {
+        if w[i as usize] != 0 { return 1 }
+        i = i + 1
+    }
+    if rem_bits > 0 && full_limbs < 72 {
+        let mask = kf64_pow2_i64(rem_bits) - 1
+        if (w[full_limbs as usize] & mask) != 0 { return 1 }
+    }
+    0
+}
+
+fn kf64_pack_bits(sign: i64, pos_payload: i64) -> i64 {
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
+    if sign == 1 { min_i64 | pos_payload } else { pos_payload }
+}
+
+pub fn kulisch_f64_to_bits_rn(acc: &KulischF64Acc) -> i64 with Mut, Panic, Div {
+    let qnan_pos: i64 = 9221120237041090560  // 0x7FF8000000000000
+    let inf_pos: i64 = 9218868437227405312   // 0x7FF0000000000000
+    if acc.nan_flag != 0 || (acc.pos_inf != 0 && acc.neg_inf != 0) {
+        return qnan_pos
+    }
+    if acc.pos_inf != 0 {
+        return inf_pos
+    }
+    if acc.neg_inf != 0 {
+        return kf64_pack_bits(1, inf_pos)
+    }
+
+    let base: i64 = 1073741824
+    var w: [i64; 72] = [0; 72]
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < 72 {
+        let s = acc.limbs[i as usize] + carry
+        let q = kf64_floor_div_pow30(s)
+        w[i as usize] = s - q * base
+        carry = q
+        i = i + 1
+    }
+
+    var sign: i64 = 0
+    if carry < 0 {
+        sign = 1
+        var borrow: i64 = 0
+        i = 0
+        while i < 72 {
+            let t = (0 - w[i as usize]) + borrow
+            let q = kf64_floor_div_pow30(t)
+            w[i as usize] = t - q * base
+            borrow = q
+            i = i + 1
+        }
+        carry = (0 - carry) + borrow
+    }
+
+    if carry > 0 {
+        return kf64_pack_bits(sign, inf_pos)
+    }
+
+    var top: i64 = 71
+    while top >= 0 && w[top as usize] == 0 {
+        top = top - 1
+    }
+    if top < 0 {
+        if acc.all_neg_zero == 1 {
+            return kf64_pack_bits(1, 0)
+        }
+        return 0
+    }
+
+    var bit_hi: i64 = 29
+    let hi_word = w[top as usize]
+    while bit_hi > 0 && ((hi_word >> bit_hi) & 1) == 0 {
+        bit_hi = bit_hi - 1
+    }
+    let msb = top * 30 + bit_hi
+
+    if msb >= 2098 {
+        return kf64_pack_bits(sign, inf_pos)
+    }
+    if msb < 52 {
+        let sub_sig = (w[0] | (w[1] << 30)) & 4503599627370495
+        return kf64_pack_bits(sign, sub_sig)
+    }
+
+    var exp_out = msb - 51
+    let shift = msb - 52
+    var sig53: i64 = 0
+    var b: i64 = 52
+    while b >= 0 {
+        sig53 = (sig53 << 1) | kf64_get_bit(&w, shift + b)
+        b = b - 1
+    }
+
+    if shift > 0 {
+        let round_bit = kf64_get_bit(&w, shift - 1)
+        let sticky = kf64_any_bit_below(&w, shift - 1)
+        let lsb = sig53 & 1
+        if round_bit != 0 && (sticky != 0 || lsb != 0) {
+            sig53 = sig53 + 1
+            if sig53 == 9007199254740992 {
+                sig53 = 4503599627370496
+                exp_out = exp_out + 1
+            }
+        }
+    }
+
+    if exp_out >= 2047 {
+        return kf64_pack_bits(sign, inf_pos)
+    }
+    let frac_out = sig53 & 4503599627370495
+    kf64_pack_bits(sign, (exp_out << 52) | frac_out)
+}
+
+pub fn kulisch_f64_reduce_seq(xs: &[i64; 4096], n: i64) -> i64 with Mut, Panic, Div {
+    var acc = kulisch_f64_zero()
+    var i: i64 = 0
+    while i < n {
+        kulisch_f64_add_bits(&!acc, xs[i as usize])
+        i = i + 1
+    }
+    kulisch_f64_to_bits_rn(&acc)
+}
+
+pub fn kulisch_f64_reduce_lanes4(xs: &[i64; 4096], n: i64) -> i64 with Mut, Panic, Div {
+    var a0 = kulisch_f64_zero()
+    var a1 = kulisch_f64_zero()
+    var a2 = kulisch_f64_zero()
+    var a3 = kulisch_f64_zero()
+    var i: i64 = 0
+    while i + 3 < n {
+        kulisch_f64_add_bits(&!a0, xs[i as usize])
+        kulisch_f64_add_bits(&!a1, xs[(i + 1) as usize])
+        kulisch_f64_add_bits(&!a2, xs[(i + 2) as usize])
+        kulisch_f64_add_bits(&!a3, xs[(i + 3) as usize])
+        i = i + 4
+    }
+    while i < n {
+        kulisch_f64_add_bits(&!a0, xs[i as usize])
+        i = i + 1
+    }
+    kulisch_f64_merge(&!a0, &a1)
+    kulisch_f64_merge(&!a0, &a2)
+    kulisch_f64_merge(&!a0, &a3)
+    kulisch_f64_to_bits_rn(&a0)
+}

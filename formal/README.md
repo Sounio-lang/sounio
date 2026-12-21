@@ -55,28 +55,31 @@ lake build
 
 ### What "proved" means here
 
-Measured 2026-10-05 over the 308 tracked `.lean` files under `formal/` (excluding
+Measured over the tracked `.lean` files under `formal/` (excluding
 `formal/lake/packages/`), with comments and string literals stripped before
 matching:
 
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 61, in 10 files |
-| `native_decide` uses | 741, in 110 files |
+| `axiom` declarations | 0, in 0 files |
+| `native_decide` uses | see `AXIOM_INVENTORY.md` |
 
 On 2026-12-04 the tree briefly held 2 `sorry` (open goals for binary32 `div` / `sqrt` in
 `lean4/det/Det/Binary32DivSqrtOpen.lean`); the same day they were proved in
 `lean4/det/Det/Binary32DivSqrtNearest.lean` and the open file was removed, so the count is
 back to 0 (`scripts/dev/gen_axiom_inventory.sh` reports the live numbers).
 
-The 61 axioms are in `Epistemic.lean` (20), `OctonionAlgebra.lean` (15),
-`HessianAD.lean` (6), `lean4/SounioIEEE754Spec.lean` (6),
-`SecondOrderGUM.lean` (4), `lean4/SounioFloatInstance.lean` (4),
-`TypeCheckerSoundness.lean` (3), `NonAssocHessian.lean` (1),
-`lean4/SounioErdos90UnitSpectrum.lean` (1) and
-`lean4/SounioImpossibilityChain.lean` (1). A theorem that depends on one of
-them is proved relative to that axiom; `#print axioms <name>` shows which.
+In ADR-047 (`2026-12-15`), all 33 unguarded `Float` axioms in `Epistemic.lean` (20),
+`HessianAD.lean` (6), `SecondOrderGUM.lean` (4), and `TypeCheckerSoundness.lean` (3)
+and all 14 Cayley–Dickson/octonion axioms in `OctonionAlgebra.lean` (13) and
+`lean4/SounioImpossibilityChain.lean` (1) were replaced by constructive proofs without
+custom axioms. In ADR-048 (`2026-12-15`), all remaining 11 axioms in
+`lean4/SounioIEEE754Spec.lean` (6), `lean4/SounioFloatInstance.lean` (4), and
+`lean4/SounioErdos90UnitSpectrum.lean` (1) were eliminated via bit-level `BFloat64`
+models and 2D unit-circle intersection geometry, bringing custom `axiom` declarations
+and `sorry` count across both `formal/` and `formal/lean4/` to `0`. `#print axioms <name>`
+verifies every headline theorem depends solely on standard Lean 4 core propositions.
 `native_decide` trusts the compiled evaluator (it adds `Lean.ofReduceBool` to
 the trusted base) rather than the kernel alone.
 

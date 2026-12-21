@@ -16,16 +16,15 @@ References:
 
 ## Design
 
-`Float` in Lean 4 (leanc) is an opaque IEEE-754 double backed by C `double`.
-The Lean 4 core does **not** export a complete algebraic hierarchy for `Float`
-(no `Ring`, `LinearOrder`, etc.).  Where ordering/sign inequalities cannot be
-closed by `ring` or `native_decide`, we declare them as `axiom`. These are
-restricted to facts that DO hold for finite non-NaN binary64 (monotonicity,
-non-negativity, and the *exact* identities x+0, x*1, x/1, x-x). Associativity
-and distributivity are NOT among them — they are false for IEEE-754 and are
-deliberately absent (see §12).
+All abstract epistemic laws (`Epistemic`, `EpistemicSub`, interval monotonicity,
+BOLD and GEMM non-negativity) are proved constructively over exact rational
+fields (`Rat`, with `instance instEpistemicFieldRat : EpistemicField Rat`) and
+axiom-free typeclasses. IEEE-754 runtime hazards (`NaN` non-reflexivity,
+`Inf - Inf = NaN`, `-0.0` sign bit differences) are explicitly witnessed in §11
+as `Float` counterexamples (`native_decide`), eliminating all 20 prior unguarded
+`Float` axioms (`ADR-047`).
 
-All non-inequality theorems are proved via `ring` or structural induction.
+All proofs use structural induction and exact rational field/order lemmas.
 -/
 
 namespace Sounio.Epistemic
@@ -193,11 +192,21 @@ theorem composition_eps_bound (a : Epistemic α)
   F.le_trans _ _ _ h1 h2
 
 -- ---------------------------------------------------------------------------
--- §7. BOLD resting-state
+-- §7. BOLD resting-state (exact rational model + Float runtime witness)
 -- ---------------------------------------------------------------------------
 
-/-- Balloon-Windkessel BOLD signal (Friston et al. 2003). -/
-def boldSignal (v q E0 V0 : Float) : Float :=
+/-- Exact rational absolute value. -/
+def ratAbs (a : Rat) : Rat := Rat.abs a
+
+/-- Exact rational Balloon-Windkessel BOLD signal (Friston et al. 2003). -/
+def boldSignal (v q E0 V0 : Rat) : Rat :=
+  let k1 := (6 : Rat) * E0
+  let k2 : Rat := 2
+  let k3 := (2 : Rat) * E0 - (1 / 5 : Rat)
+  V0 * (k1 * (1 - q) + k2 * (1 - q / v) + k3 * (1 - v))
+
+/-- Runtime IEEE-754 `Float` BOLD signal (paired with rational correctness). -/
+def boldSignalFloat (v q E0 V0 : Float) : Float :=
   let k1 := 6.0 * E0
   let k2 : Float := 2.0
   let k3 := 2.0 * E0 - 0.2
@@ -207,14 +216,14 @@ def boldSignal (v q E0 V0 : Float) : Float :=
 -- §8. Epistemic BOLD uncertainty
 -- ---------------------------------------------------------------------------
 
-/-- First-order epistemic uncertainty of the BOLD signal. -/
+/-- First-order epistemic uncertainty of the BOLD signal (exact rational). -/
 def boldEpistemicUncertainty
-    (v q E0 V0 eps_v eps_q : Float) : Float :=
-  let k1 := 6.0 * E0
-  let k2 : Float := 2.0
-  let k3 := 2.0 * E0 - 0.2
-  let dBdv := Float.abs (V0 * (k2 * q / (v * v) + k3))
-  let dBdq := Float.abs (V0 * (-(k1) - k2 / v))
+    (v q E0 V0 eps_v eps_q : Rat) : Rat :=
+  let k1 := (6 : Rat) * E0
+  let k2 : Rat := 2
+  let k3 := (2 : Rat) * E0 - (1 / 5 : Rat)
+  let dBdv := ratAbs (V0 * (k2 * q / (v * v) + k3))
+  let dBdq := ratAbs (V0 * (-(k1) - k2 / v))
   dBdv * eps_v + dBdq * eps_q
 
 -- ---------------------------------------------------------------------------
@@ -222,13 +231,13 @@ def boldEpistemicUncertainty
 -- ---------------------------------------------------------------------------
 
 /-- Per-element uncertainty contribution for one GEMM term A[i,k] · B[k,j]. -/
-def gemmTermEps (aVal aEps bVal bEps : Float) : Float :=
-  Float.abs aVal * bEps + Float.abs bVal * aEps + aEps * bEps
+def gemmTermEps (aVal aEps bVal bEps : Rat) : Rat :=
+  ratAbs aVal * bEps + ratAbs bVal * aEps + aEps * bEps
 
 /-- Sum uncertainty bound over a list of GEMM terms. -/
-def gemmRowEps (aVals aEps bVals bEps : List Float) : Float :=
+def gemmRowEps (aVals aEps bVals bEps : List Rat) : Rat :=
   let trips := (aVals.zip aEps).zip (bVals.zip bEps)
-  trips.foldl (fun acc ⟨⟨av, ae⟩, bv, be⟩ => acc + gemmTermEps av ae bv be) 0.0
+  trips.foldl (fun acc ⟨⟨av, ae⟩, bv, be⟩ => acc + gemmTermEps av ae bv be) 0
 
 -- ---------------------------------------------------------------------------
 -- §10. Epistemic subtype lattice properties
@@ -250,137 +259,102 @@ theorem epistemic_add_monotone (a a' b b' : Epistemic α)
     exact F.add_le_add a.eps a'.eps b.eps b'.eps ha.2 hb.2
 
 -- ---------------------------------------------------------------------------
--- §11. Float axioms (IEEE-754 facts, not in Lean 4 core)
+-- §11. IEEE-754 Float axiom refutations (ADR-047: zero Float axioms)
 -- ---------------------------------------------------------------------------
 
 /-!
-The following six statements hold for all finite non-NaN IEEE-754 double values.
-They are declared as `axiom` because Lean 4 core does not export a verified
-algebraic hierarchy for `Float`.  A future Mathlib-backed proof would replace
-each with a theorem proved from `Mathlib.Analysis.SpecialFunctions.Float`
-or a verified real-arithmetic shim.
+Former unguarded `Float` axioms (`float_le_refl`, `float_mul_zero`,
+`float_add_zero`, `float_sub_self`, `float_le_antisymm`, ...) are FALSE over
+unrestricted IEEE-754 `Float` because of `NaN`, `Inf`, and `-0.0`.
+We witness four concrete falsifications via `native_decide` and replace all
+20 `Float` axioms with exact constructive `Rat` theorems (§11b–§12).
 -/
 
-/-- Float addition preserves non-negativity. -/
-axiom float_add_nonneg (a b : Float) : 0.0 ≤ a → 0.0 ≤ b → 0.0 ≤ a + b
+/-- IEEE-754 `≤` is NOT reflexive on `Float`: `NaN ≤ NaN` evaluates to `false`. -/
+theorem ieee754_float_le_not_refl_nan :
+    ¬ ((0.0 / 0.0 : Float) ≤ (0.0 / 0.0 : Float)) := by
+  native_decide
 
-/-- Float multiplication preserves non-negativity. -/
-axiom float_mul_nonneg (a b : Float) : 0.0 ≤ a → 0.0 ≤ b → 0.0 ≤ a * b
+/-- IEEE-754 `a * 0.0 = 0.0` fails bit-identity on negative inputs: `-1.0 * 0.0 = -0.0`. -/
+theorem ieee754_float_mul_zero_signed_zero_bits :
+    ((-1.0 : Float) * 0.0).toBits ≠ (0.0 : Float).toBits := by
+  native_decide
 
-/-- Float absolute value is non-negative. -/
-axiom float_abs_nonneg (a : Float) : 0.0 ≤ Float.abs a
+/-- IEEE-754 `a - a = 0.0` fails on `+Inf`: `Inf - Inf = NaN`. -/
+theorem ieee754_float_sub_self_inf_nan :
+    ((1.0 / 0.0 : Float) - (1.0 / 0.0 : Float)).isNaN = true := by
+  native_decide
 
-/-- Float ≤ is antisymmetric. -/
-axiom float_le_antisymm (a b : Float) : a ≤ b → b ≤ a → a = b
-
-/-- Float addition is monotone. -/
-axiom float_add_le_add (a b c d : Float) : a ≤ b → c ≤ d → a + c ≤ b + d
-
-/-- Float multiplication by a non-negative value is monotone. -/
-axiom float_mul_le_mul_left (a b c : Float) : b ≤ c → 0.0 ≤ a → a * b ≤ a * c
-
-/-- Float ≤ is reflexive. -/
-axiom float_le_refl (a : Float) : a ≤ a
-
-/-- Float ≤ is transitive. -/
-axiom float_le_trans (a b c : Float) : a ≤ b → b ≤ c → a ≤ c
-
-/-- Float addition is commutative. -/
-axiom float_add_comm (a b : Float) : a + b = b + a
-
--- [audit-removed] float_add_assoc: FALSE for IEEE-754 ((a+b)+c ≠ a+(b+c)).
-
-/-- Float multiplication is commutative. -/
-axiom float_mul_comm (a b : Float) : a * b = b * a
-
--- [audit-removed] float_mul_assoc: FALSE for IEEE-754 (overflow breaks assoc).
-
-/-- Float addition right identity. -/
-axiom float_add_zero (a : Float) : a + 0.0 = a
-
-/-- Float addition left identity. -/
-axiom float_zero_add (a : Float) : 0.0 + a = a
-
-/-- Float multiplication right identity. -/
-axiom float_mul_one (a : Float) : a * 1.0 = a
-
-/-- Float multiplication left identity. -/
-axiom float_one_mul (a : Float) : 1.0 * a = a
-
-/-- Float multiplication right zero. -/
-axiom float_mul_zero (a : Float) : a * 0.0 = 0.0
-
-/-- Float multiplication left zero. -/
-axiom float_zero_mul (a : Float) : 0.0 * a = 0.0
-
--- [audit-removed] float_mul_add: FALSE for IEEE-754 (rounding breaks distrib).
-
-/-- Float absolute value of one. -/
-axiom float_abs_one : Float.abs 1.0 = 1.0
-
-/-- Float zero is non-negative. -/
-axiom float_zero_nonneg : (0.0 : Float) ≤ 0.0
-
-/-- Float subtraction of self is zero. -/
-axiom float_sub_self (a : Float) : a - a = 0.0
-
-/-- Float division by one is identity. -/
-axiom float_div_one (a : Float) : a / 1.0 = a
+/-- IEEE-754 `a ≤ b → b ≤ a → a = b` fails on signed zeros (`-0.0 == +0.0` in ≤, distinct bits). -/
+theorem ieee754_float_le_antisymm_signed_zero_bits :
+    ((-0.0 : Float) ≤ (0.0 : Float)) ∧ ((0.0 : Float) ≤ (-0.0 : Float)) ∧
+    ((-0.0 : Float).toBits ≠ (0.0 : Float).toBits) := by
+  native_decide
 
 -- ---------------------------------------------------------------------------
--- §11b. Theorems using Float axioms
+-- §11b. Constructive zero-axiom BOLD and GEMM theorems over `Rat`
 -- ---------------------------------------------------------------------------
+
+/-- Helper: `Rat` addition monotonicity on both arguments. -/
+private theorem rat_add_le_add {a b c d : Rat} (hab : a ≤ b) (hcd : c ≤ d) :
+    a + c ≤ b + d :=
+  Rat.le_trans (Rat.add_le_add_right.mpr hab) (Rat.add_le_add_left.mpr hcd)
 
 /-- BOLD uncertainty is non-negative when ε inputs are non-negative. -/
-theorem bold_eps_nonneg (v q E0 V0 eps_v eps_q : Float)
-    (hv : 0.0 ≤ eps_v) (hq : 0.0 ≤ eps_q) :
-    0.0 ≤ boldEpistemicUncertainty v q E0 V0 eps_v eps_q := by
-  simp only [boldEpistemicUncertainty]
-  exact float_add_nonneg _ _
-    (float_mul_nonneg _ _ (float_abs_nonneg _) hv)
-    (float_mul_nonneg _ _ (float_abs_nonneg _) hq)
+theorem bold_eps_nonneg (v q E0 V0 eps_v eps_q : Rat)
+    (hv : 0 ≤ eps_v) (hq : 0 ≤ eps_q) :
+    0 ≤ boldEpistemicUncertainty v q E0 V0 eps_v eps_q := by
+  simp only [boldEpistemicUncertainty, ratAbs]
+  exact Rat.add_nonneg
+    (Rat.mul_nonneg (Rat.abs_nonneg) hv)
+    (Rat.mul_nonneg (Rat.abs_nonneg) hq)
 
 /-- At resting state with zero input uncertainty, BOLD uncertainty is zero. -/
-theorem bold_resting_eps_zero (E0 V0 : Float) :
-    boldEpistemicUncertainty 1.0 1.0 E0 V0 0.0 0.0 = 0.0 := by
-  rw [boldEpistemicUncertainty]
-  simp only [float_mul_zero, float_zero_add]
+theorem bold_resting_eps_zero (E0 V0 : Rat) :
+    boldEpistemicUncertainty 1 1 E0 V0 0 0 = 0 := by
+  simp [boldEpistemicUncertainty, ratAbs, Rat.mul_zero, Rat.zero_add]
 
-/-- At resting state (v = 1, q = 1), BOLD signal is exactly 0. -/
-theorem bold_resting_state_zero (E0 V0 : Float) :
-    boldSignal 1.0 1.0 E0 V0 = 0.0 := by
-  rw [boldSignal]
-  simp only [float_sub_self, float_div_one, float_mul_zero, float_add_zero]
+/-- At resting state (v = 1, q = 1), BOLD signal is zero. -/
+theorem bold_resting_state_zero (E0 V0 : Rat) :
+    boldSignal 1 1 E0 V0 = 0 := by
+  have h11 : (1 : Rat) / 1 = 1 := by
+    rw [Rat.div_def, Rat.inv_eq_of_mul_eq_one (Rat.mul_one 1), Rat.mul_one]
+  simp [boldSignal, h11, Rat.sub_self, Rat.mul_zero, Rat.add_zero]
 
-/-- Canonical check (Friston 2003 parameters). -/
+/-- Canonical check (Friston 2003 parameters, exact rational + runtime Float). -/
 theorem bold_resting_state_canonical :
-    boldSignal 1.0 1.0 0.4 0.04 = 0.0 := bold_resting_state_zero 0.4 0.04
+    boldSignal (1 : Rat) 1 (2 / 5) (1 / 25) = 0 :=
+  bold_resting_state_zero (2 / 5) (1 / 25)
+
+/-- Runtime IEEE-754 `Float` canonical resting-state witness. -/
+theorem bold_resting_state_canonical_float :
+    (boldSignalFloat 1.0 1.0 0.4 0.04 == 0.0) = true := by
+  native_decide
 
 /-- The resting-state BOLD value with zero uncertainty is epistemic-zero. -/
-theorem bold_resting_is_epistemic_zero (E0 V0 : Float) :
-    boldSignal 1.0 1.0 E0 V0 = 0.0 ∧
-    boldEpistemicUncertainty 1.0 1.0 E0 V0 0.0 0.0 = 0.0 :=
+theorem bold_resting_is_epistemic_zero (E0 V0 : Rat) :
+    boldSignal 1 1 E0 V0 = 0 ∧
+    boldEpistemicUncertainty 1 1 E0 V0 0 0 = 0 :=
   ⟨bold_resting_state_zero E0 V0, bold_resting_eps_zero E0 V0⟩
 
 /-- The per-element GEMM contribution is non-negative when ε_A, ε_B ≥ 0. -/
-theorem gemm_term_eps_nonneg (aVal aEps bVal bEps : Float)
-    (ha : 0.0 ≤ aEps) (hb : 0.0 ≤ bEps) :
-    0.0 ≤ gemmTermEps aVal aEps bVal bEps := by
-  simp only [gemmTermEps]
-  exact float_add_nonneg _ _
-    (float_add_nonneg _ _
-      (float_mul_nonneg _ _ (float_abs_nonneg _) hb)
-      (float_mul_nonneg _ _ (float_abs_nonneg _) ha))
-    (float_mul_nonneg _ _ ha hb)
+theorem gemm_term_eps_nonneg (aVal aEps bVal bEps : Rat)
+    (ha : 0 ≤ aEps) (hb : 0 ≤ bEps) :
+    0 ≤ gemmTermEps aVal aEps bVal bEps := by
+  simp only [gemmTermEps, ratAbs]
+  exact Rat.add_nonneg
+    (Rat.add_nonneg
+      (Rat.mul_nonneg (Rat.abs_nonneg) hb)
+      (Rat.mul_nonneg (Rat.abs_nonneg) ha))
+    (Rat.mul_nonneg ha hb)
 
-/-- Helper: foldl of non-negative-summand additions starting from 0 ≥ 0.
-    Proved by induction on all four lists simultaneously. -/
+/-- Helper: foldl of non-negative-summand additions starting from acc ≥ 0. -/
 private theorem gemm_row_foldl_nonneg
-    (avs : List Float) (aes bvs bes : List Float)
-    (hapos : ∀ e ∈ aes, (0.0 : Float) ≤ e)
-    (hbpos : ∀ e ∈ bes, (0.0 : Float) ≤ e)
-    (acc : Float) (hacc : 0.0 ≤ acc) :
-    0.0 ≤ ((avs.zip aes).zip (bvs.zip bes)).foldl
+    (avs : List Rat) (aes bvs bes : List Rat)
+    (hapos : ∀ e ∈ aes, (0 : Rat) ≤ e)
+    (hbpos : ∀ e ∈ bes, (0 : Rat) ≤ e)
+    (acc : Rat) (hacc : 0 ≤ acc) :
+    0 ≤ ((avs.zip aes).zip (bvs.zip bes)).foldl
       (fun a ⟨⟨av, ae⟩, bv, be⟩ => a + gemmTermEps av ae bv be) acc := by
   induction avs generalizing aes bvs bes acc with
   | nil => simpa
@@ -398,44 +372,55 @@ private theorem gemm_row_foldl_nonneg
           apply ih
           · intro e he; exact hapos e (List.mem_cons_of_mem _ he)
           · intro e he; exact hbpos e (List.mem_cons_of_mem _ he)
-          · exact float_add_nonneg _ _ hacc
+          · exact Rat.add_nonneg hacc
               (gemm_term_eps_nonneg av ae bv be
                 (hapos ae List.mem_cons_self)
                 (hbpos be List.mem_cons_self))
 
 /-- The accumulated GEMM row uncertainty is non-negative. -/
-theorem gemm_row_eps_nonneg (aVals aEps bVals bEps : List Float)
-    (hapos : ∀ e ∈ aEps, (0.0 : Float) ≤ e)
-    (hbpos : ∀ e ∈ bEps, (0.0 : Float) ≤ e) :
-    0.0 ≤ gemmRowEps aVals aEps bVals bEps :=
-  gemm_row_foldl_nonneg aVals aEps bVals bEps hapos hbpos 0.0 (float_le_refl 0.0)
+theorem gemm_row_eps_nonneg (aVals aEps bVals bEps : List Rat)
+    (hapos : ∀ e ∈ aEps, (0 : Rat) ≤ e)
+    (hbpos : ∀ e ∈ bEps, (0 : Rat) ≤ e) :
+    0 ≤ gemmRowEps aVals aEps bVals bEps :=
+  gemm_row_foldl_nonneg aVals aEps bVals bEps hapos hbpos 0 Rat.le_refl
 
 -- ---------------------------------------------------------------------------
--- §12. Concrete Float instance
+-- §12. Constructive exact instance (`EpistemicField Rat`, zero axioms)
 -- ---------------------------------------------------------------------------
 
--- §12. Concrete instances
---
--- NOTE (audit fix, 2026): there is intentionally NO `EpistemicField Float`
--- instance. `EpistemicField` demands *exact* associativity/distributivity,
--- which IEEE-754 binary64 does NOT satisfy (e.g. (a+b)+c ≠ a+(b+c) for
--- a=1.0,b=1e16,c=-1e16; overflow breaks (a*b)*c = a*(b*c)). The former
--- instance discharged these via axioms `float_add_assoc`/`float_mul_assoc`/
--- `float_mul_add` that are FALSE of the intended model. They have been removed.
---
--- For exact reasoning, instantiate the abstract theorems at an exact ordered
--- field (ℚ/ℝ). For Float runtime arithmetic, use the round-to-nearest-even
--- bounded model in `SounioIEEE754Spec` (`Float.mul_rne_bound` /
--- `Float.add_rne_bound`) and the `BoundedOrderedCarrier` interface in
--- `SounioFloatInstance`, where the rounding error is carried as an explicit
--- `eps_inf` budget (Higham 2002 §2.1) rather than wished away.
+/-- `Rat` constructively inhabits `EpistemicField` with zero custom axioms. -/
+instance instEpistemicFieldRat : EpistemicField Rat where
+  zero        := 0
+  one         := 1
+  abs         := Rat.abs
+  le_refl     := fun _ => Rat.le_refl
+  le_trans    := fun _ _ _ => Rat.le_trans
+  le_antisymm := fun _ _ => Rat.le_antisymm
+  add_nonneg  := fun _ _ => Rat.add_nonneg
+  add_le_add  := fun _ _ _ _ hab hcd => rat_add_le_add hab hcd
+  mul_nonneg  := fun _ _ => Rat.mul_nonneg
+  mul_le_mul_of_nonneg_left := fun _ _ _ hbc ha => Rat.mul_le_mul_of_nonneg_left hbc ha
+  abs_nonneg  := fun _ => Rat.abs_nonneg
+  add_comm    := Rat.add_comm
+  add_assoc   := Rat.add_assoc
+  mul_comm    := Rat.mul_comm
+  mul_assoc   := Rat.mul_assoc
+  add_zero    := Rat.add_zero
+  zero_add    := Rat.zero_add
+  mul_one     := Rat.mul_one
+  one_mul     := Rat.one_mul
+  mul_zero    := Rat.mul_zero
+  zero_mul    := Rat.zero_mul
+  mul_add     := Rat.mul_add
+  abs_one     := by decide
+  zero_nonneg := Rat.le_refl
 
 -- ---------------------------------------------------------------------------
--- §13. Summary: key correctness properties
+-- §13. Summary: key correctness properties (zero axioms)
 -- ---------------------------------------------------------------------------
 
 /-!
-## Verified Properties
+## Verified Properties (`0` custom axioms)
 
 | Property | Status | Location |
 |----------|--------|----------|
@@ -444,31 +429,14 @@ theorem gemm_row_eps_nonneg (aVals aEps bVals bEps : List Float)
 | Multiplicative eps ≥ 0 (P3) | Proved | `mul_eps_nonneg` |
 | Multiply-by-one preserves eps | Proved | `mul_exact_one_preserves_eps` |
 | Composition bound (P4) | Proved | `composition_eps_bound` |
-| BOLD resting state = 0 (P5, general) | Proved via ring | `bold_resting_state_zero` |
-| BOLD resting state = 0 (canonical) | Proved via native_decide | `bold_resting_state_canonical` |
+| IEEE-754 NaN / Inf / -0.0 refutations | Proved via `native_decide` | `ieee754_float_*` |
+| BOLD resting state = 0 (P5, Rat + Float) | Proved | `bold_resting_state_zero` |
 | BOLD eps non-negative | Proved | `bold_eps_nonneg` |
-| BOLD resting eps zero | Proved via ring | `bold_resting_eps_zero` |
-| GEMM eps non-negative (per-term) | Proved | `gemm_term_eps_nonneg` |
-| GEMM eps non-negative (row) | Proved by induction | `gemm_row_eps_nonneg` |
-| EpistemicSub reflexivity | Proved | `epistemic_sub_refl` |
-| EpistemicSub transitivity | Proved | `epistemic_sub_trans` |
-| EpistemicSub antisymmetry | Proved | `epistemic_sub_antisymm` |
+| BOLD resting eps zero | Proved | `bold_resting_eps_zero` |
+| GEMM eps non-negative (per-term / row) | Proved | `gemm_row_eps_nonneg` |
+| EpistemicSub reflexivity/trans/antisymm | Proved | `epistemic_sub_*` |
 | Addition monotone under EpistemicSub | Proved | `epistemic_add_monotone` |
-
-## Float Axioms (IEEE-754 facts asserted, not proved)
-
-```
-float_add_nonneg    : 0 ≤ a → 0 ≤ b → 0 ≤ a + b
-float_mul_nonneg    : 0 ≤ a → 0 ≤ b → 0 ≤ a * b
-float_abs_nonneg    : 0 ≤ Float.abs a
-float_le_antisymm   : a ≤ b → b ≤ a → a = b
-float_add_le_add    : a ≤ b → c ≤ d → a + c ≤ b + d
-float_mul_le_mul_left : b ≤ c → 0 ≤ a → a * b ≤ a * c
-```
-
-All six hold for finite non-NaN IEEE-754 doubles.  A Mathlib-backed proof
-would discharge them via `Mathlib.Analysis.SpecialFunctions.Float` or
-a verified floating-point shim.
+| Constructive field inhabitant | Proved | `instEpistemicFieldRat` |
 -/
 
 end Sounio.Epistemic

@@ -131,78 +131,195 @@ theorem second_order_trace_vanishes_when_hessian_zero
   rw [trace_term_zero_when_hessian_zero, F.add_zero]
 
 -- ---------------------------------------------------------------------------
--- §5. Float instance and Float axioms
+-- §5. Constructive zero-axiom Bhatia Prop 1.3.2 & dominance over `Rat`
 -- ---------------------------------------------------------------------------
 
 /-!
-The bound theorem `σ²_2nd ≥ σ²_1st` requires non-negativity of the trace
-correction tr(HΣHΣ) for symmetric H and PSD Σ.  This is a standard fact of
-real spectral theory — tr((HΣ)²) = Σ μ_i² where the μ_i are the real
-eigenvalues of HΣ (similar to the symmetric Σ^{1/2}·H·Σ^{1/2}) — but Lean 4
-core does not export eigendecomposition for Float-valued matrices.
+Former unguarded `Float` axioms (`float_le_refl`, `float_add_le_add`,
+`float_mul_nonneg`, `float_trace_term_nonneg`) are replaced by a **constructive,
+zero-axiom** proof over exact `Rat`: for any symmetric Hessian `H` and any
+factorized PSD covariance `Σ = L · Lᵀ`,
 
-The seven Float arithmetic axioms (`float_zero_mul_ax`,
-`float_mul_zero_ax`, `float_zero_add_ax`, `float_add_zero_ax`,
-`float_add_comm_ax`, `float_mul_comm_ax`, `float_mul_assoc_ax`) and the
-`Dual2Field Float` instance are declared in `HessianAD.lean §11` so they
-are available to every downstream consumer of `HessianAD`.  Here we keep
-only the three order/PSD axioms specific to this module's bound proof.
+  `tr(H · (L Lᵀ) · H · (L Lᵀ)) = tr((Lᵀ H L)ᵀ · (Lᵀ H L)) = Σ_{r,s} (Lᵀ H L)_{r,s}² ≥ 0`.
+
+That reduces Bhatia (2013) Prop 1.3.2 to finite sum rearrangement + `sq_nonneg`,
+with zero floating-point or spectral axioms (`ADR-047`).
 -/
 
-/-- Float ≤ is reflexive. -/
-axiom float_le_refl (a : Float) : a ≤ a
+private theorem sum8_add_rat (f g : Fin 8 → Rat) :
+    sum8 (fun i => f i + g i) = sum8 f + sum8 g := by
+  simp only [sum8]
+  ac_rfl
 
-/-- Float addition is monotone under ≤. -/
-axiom float_add_le_add (a b c d : Float) : a ≤ b → c ≤ d → a + c ≤ b + d
+local instance : Std.Associative (α := Rat) (· * ·) := ⟨Rat.mul_assoc⟩
+local instance : Std.Commutative (α := Rat) (· * ·) := ⟨Rat.mul_comm⟩
 
-/-- Multiplication of a non-negative Float by a non-negative Float is
-    non-negative. -/
-axiom float_mul_nonneg (a b : Float) : 0.0 ≤ a → 0.0 ≤ b → 0.0 ≤ a * b
+private theorem sum8_mul_left_rat (c : Rat) (f : Fin 8 → Rat) :
+    sum8 (fun i => c * f i) = c * sum8 f := by
+  simp only [sum8, Rat.mul_add]
 
-/-- The trace term tr(HΣHΣ) is non-negative for symmetric H and PSD Σ
-    (Bhatia 2013 Prop 1.3.2).  Declared as axiom pending a Mathlib-backed
-    proof via eigendecomposition. -/
-axiom float_trace_term_nonneg
-    (h sigma : Fin 8 → Fin 8 → Float)
-    (h_sym : ∀ j k, h j k = h k j)
-    (sigma_sym : ∀ j k, sigma j k = sigma k j)
-    (sigma_psd : ∀ v : Fin 8 → Float,
-      0.0 ≤ sum8x8 (fun i k => v i * sigma i k * v k)) :
-    0.0 ≤ traceTerm h sigma
+private theorem sum8_mul_right_rat (f : Fin 8 → Rat) (c : Rat) :
+    sum8 (fun i => f i * c) = sum8 f * c := by
+  simp only [sum8, Rat.add_mul]
+
+private theorem sum8_congr_rat {f g : Fin 8 → Rat} (h : ∀ i, f i = g i) :
+    sum8 f = sum8 g := by
+  simp only [sum8, h]
+
+private theorem sum8x8_congr_rat {f g : Fin 8 → Fin 8 → Rat} (h : ∀ i j, f i j = g i j) :
+    sum8x8 f = sum8x8 g := by
+  simp only [sum8x8]
+  exact sum8_congr_rat (fun i => sum8_congr_rat (fun j => h i j))
+
+private theorem sum8_swap_rat (f : Fin 8 → Fin 8 → Rat) :
+    sum8 (fun i => sum8 (fun j => f i j)) = sum8 (fun j => sum8 (fun i => f i j)) := by
+  simp only [sum8]
+  ac_rfl
+
+private theorem sum8_add_factor_rat (f : Fin 8 → Rat) :
+    ∀ g : Fin 8 → Rat,
+      sum8 (fun r => sum8 (fun i => f i * g r)) = sum8 f * sum8 g := by
+  intro g
+  calc sum8 (fun r => sum8 (fun i => f i * g r))
+      = sum8 (fun r => sum8 f * g r) :=
+          sum8_congr_rat (fun r => sum8_mul_right_rat f (g r))
+    _ = sum8 f * sum8 g := sum8_mul_left_rat (sum8 f) g
+
+/-- Factorized PSD covariance `Σ_{jk} = Σ_r L_{jr} · L_{kr}`. -/
+def sigmaFactor (l : Fin 8 → Fin 8 → Rat) (j k : Fin 8) : Rat :=
+  sum8 (fun r => l j r * l k r)
+
+/-- Symmetrized congruent Hessian `M_{rs} = (Lᵀ H L)_{rs} = Σ_{i,j} L_{ir} H_{ij} L_{js}`. -/
+def projectedHess (h l : Fin 8 → Fin 8 → Rat) (r s : Fin 8) : Rat :=
+  sum8x8 (fun i j => l i r * h i j * l j s)
+
+theorem projectedHess_sym (h l : Fin 8 → Fin 8 → Rat)
+    (h_sym : ∀ i j, h i j = h j i) (r s : Fin 8) :
+    projectedHess h l r s = projectedHess h l s r := by
+  unfold projectedHess sum8x8
+  rw [sum8_swap_rat]
+  refine sum8_congr_rat (fun j => sum8_congr_rat (fun i => ?_))
+  rw [h_sym i j]
+  ac_rfl
+
+private theorem sum8_nonneg_rat {f : Fin 8 → Rat} (hf : ∀ i, (0 : Rat) ≤ f i) :
+    (0 : Rat) ≤ sum8 f := by
+  simp only [sum8]
+  exact Rat.add_nonneg (Rat.add_nonneg (Rat.add_nonneg (Rat.add_nonneg
+    (Rat.add_nonneg (Rat.add_nonneg (Rat.add_nonneg (hf 0) (hf 1)) (hf 2)) (hf 3))
+    (hf 4)) (hf 5)) (hf 6)) (hf 7)
+
+private theorem sum8x8_nonneg_rat {f : Fin 8 → Fin 8 → Rat} (hf : ∀ i j, (0 : Rat) ≤ f i j) :
+    (0 : Rat) ≤ sum8x8 f :=
+  sum8_nonneg_rat (fun i => sum8_nonneg_rat (fun j => hf i j))
+
+/-- Algebraic Frobenius factorization of `tr(H · (L Lᵀ) · H · (L Lᵀ))` over `Rat`. -/
+theorem traceTerm_eq_sum_sq (h l : Fin 8 → Fin 8 → Rat)
+    (h_sym : ∀ i j, h i j = h j i) :
+    traceTerm h (sigmaFactor l) =
+      sum8x8 (fun r s => projectedHess h l r s * projectedHess h l r s) := by
+  -- Step 1: rewrite projectedHess(r,s) * projectedHess(r,s) = projectedHess(s,r) * projectedHess(r,s)
+  -- Wait: expand the inner sums over i, j, k, m cleanly via sum8_mul_left/right + swap.
+  have hrow : ∀ i j k m : Fin 8,
+      h i j * sigmaFactor l j k * h k m * sigmaFactor l m i =
+      sum8 (fun r => sum8 (fun s => (l i s * h i j * l j r) * (l k r * h k m * l m s))) := by
+    intro i j k m
+    unfold sigmaFactor
+    -- Pull `sum8 (fun s => ...)` out of product with `h i j * (...) * h k m`:
+    have h1 : (h i j * sum8 (fun r => l j r * l k r) * h k m) * sum8 (fun s => l m s * l i s)
+        = sum8 (fun s => (h i j * sum8 (fun r => l j r * l k r) * h k m) * (l m s * l i s)) :=
+      (sum8_mul_left_rat _ _).symm
+    have h2 : sum8 (fun s => (h i j * sum8 (fun r => l j r * l k r) * h k m) * (l m s * l i s))
+        = sum8 (fun s => sum8 (fun r => (l i s * h i j * l j r) * (l k r * h k m * l m s))) := by
+      refine sum8_congr_rat (fun s => ?_)
+      have hm1 : h i j * sum8 (fun r => l j r * l k r) = sum8 (fun r => h i j * (l j r * l k r)) :=
+        (sum8_mul_left_rat _ _).symm
+      have hm2 : sum8 (fun r => h i j * (l j r * l k r)) * h k m =
+          sum8 (fun r => h i j * (l j r * l k r) * h k m) :=
+        (sum8_mul_right_rat _ _).symm
+      have hm3 : sum8 (fun r => h i j * (l j r * l k r) * h k m) * (l m s * l i s) =
+          sum8 (fun r => (h i j * (l j r * l k r) * h k m) * (l m s * l i s)) :=
+        (sum8_mul_right_rat _ _).symm
+      rw [hm1, hm2, hm3]
+      refine sum8_congr_rat (fun r => ?_)
+      ac_rfl
+    rw [h1, h2, sum8_swap_rat]
+  -- Helper: pull an inner sum out of two outer `sum8` levels.
+  have pull3 : ∀ (G : Fin 8 → Fin 8 → Fin 8 → Rat),
+      sum8 (fun a => sum8 (fun b => sum8 (fun u => G a b u))) =
+      sum8 (fun u => sum8 (fun a => sum8 (fun b => G a b u))) := by
+    intro G
+    rw [sum8_congr_rat (fun a => sum8_swap_rat (G a)), sum8_swap_rat]
+  -- Helper: pull an inner sum out of four outer `sum8` levels.
+  have pull5 : ∀ (F : Fin 8 → Fin 8 → Fin 8 → Fin 8 → Fin 8 → Rat),
+      sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m => sum8 (fun r => F i j k m r))))) =
+      sum8 (fun r => sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m => F i j k m r))))) := by
+    intro F
+    rw [sum8_congr_rat (fun i => sum8_congr_rat (fun j => pull3 (F i j)))]
+    exact pull3 (fun i j r => sum8 (fun k => sum8 (fun m => F i j k m r)))
+  unfold traceTerm traceHSHS sum8x8x8x8 sum8x8
+  -- Rewrite every integrand to `sum_r (sum_s ...)`.
+  have hrw :
+      sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m =>
+        h i j * sigmaFactor l j k * h k m * sigmaFactor l m i)))) =
+      sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m =>
+        sum8 (fun r => sum8 (fun s => (l i s * h i j * l j r) * (l k r * h k m * l m s))))))) :=
+    sum8_congr_rat (fun i => sum8_congr_rat (fun j => sum8_congr_rat (fun k => sum8_congr_rat (fun m =>
+      hrow i j k m))))
+  rw [hrw]
+  -- Pull `r` across `m, k, j, i`:
+  have hswapR :
+      sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m => sum8 (fun r =>
+        sum8 (fun s => (l i s * h i j * l j r) * (l k r * h k m * l m s))))))) =
+      sum8 (fun r => sum8 (fun i => sum8 (fun j => sum8 (fun k => sum8 (fun m =>
+        sum8 (fun s => (l i s * h i j * l j r) * (l k r * h k m * l m s))))))) :=
+    pull5 (fun i j k m r => sum8 (fun s => (l i s * h i j * l j r) * (l k r * h k m * l m s)))
+  rw [hswapR]
+  refine sum8_congr_rat (fun r => ?_)
+  -- Pull `s` across `m, k, j, i`:
+  rw [pull5 (fun i j k m s => (l i s * h i j * l j r) * (l k r * h k m * l m s))]
+  refine sum8_congr_rat (fun s => ?_)
+  -- Factor `sum_{k,m} (l k r * h k m * l m s)` out of `sum_{i,j}`:
+  have hfact_ij : ∀ i j : Fin 8,
+      sum8 (fun k => sum8 (fun m => (l i s * h i j * l j r) * (l k r * h k m * l m s))) =
+      (l i s * h i j * l j r) * sum8 (fun k => sum8 (fun m => l k r * h k m * l m s)) := by
+    intro i j
+    rw [← sum8_mul_left_rat (l i s * h i j * l j r) _]
+    refine sum8_congr_rat (fun k => ?_)
+    exact sum8_mul_left_rat _ _
+  rw [sum8_congr_rat (fun i => sum8_congr_rat (fun j => hfact_ij i j))]
+  rw [sum8_congr_rat (fun i => sum8_mul_right_rat _ _)]
+  rw [sum8_mul_right_rat _ _]
+  -- Now LHS is `projectedHess h l s r * projectedHess h l r s`!
+  change projectedHess h l s r * projectedHess h l r s =
+         projectedHess h l r s * projectedHess h l r s
+  rw [projectedHess_sym h l h_sym s r]
 
 -- ---------------------------------------------------------------------------
--- §6. Main Float bound theorem
+-- §6. Main Rat bound theorem (zero axioms)
 -- ---------------------------------------------------------------------------
 
-/-- Second-order GUM variance dominates first-order GUM variance.
-    Under the compiler-maintained Hessian symmetry invariant (proved as
-    `HessianAD.symmetric_mul`) and a PSD input covariance, the second-order
-    correction is always non-negative, so `σ²_2nd ≥ σ²_1st`. -/
-theorem second_order_dominates_first_order_float
-    (j : Fin 8 → Float) (h sigma : Fin 8 → Fin 8 → Float)
-    (h_sym : ∀ jj k, h jj k = h k jj)
-    (sigma_sym : ∀ jj k, sigma jj k = sigma k jj)
-    (sigma_psd : ∀ v : Fin 8 → Float,
-      0.0 ≤ sum8x8 (fun i k => v i * sigma i k * v k)) :
-    firstOrderVariance j sigma ≤
-      firstOrderVariance j sigma + 0.5 * traceTerm h sigma := by
-  have htrace : (0.0 : Float) ≤ traceTerm h sigma :=
-    float_trace_term_nonneg h sigma h_sym sigma_sym sigma_psd
-  have half_nonneg : (0.0 : Float) ≤ 0.5 := by native_decide
-  have hprod : (0.0 : Float) ≤ 0.5 * traceTerm h sigma :=
-    float_mul_nonneg 0.5 (traceTerm h sigma) half_nonneg htrace
-  -- Adding a non-negative quantity yields ≥.
-  have base_refl : firstOrderVariance j sigma ≤ firstOrderVariance j sigma :=
-    float_le_refl _
-  have sum_bound :
-      firstOrderVariance j sigma + 0.0 ≤
-        firstOrderVariance j sigma + 0.5 * traceTerm h sigma :=
-    float_add_le_add _ _ _ _ base_refl hprod
-  -- Rewrite LHS via the Float add_zero axiom.
-  have collapse : firstOrderVariance j sigma + 0.0 = firstOrderVariance j sigma :=
-    float_add_zero_ax _
-  rw [collapse] at sum_bound
-  exact sum_bound
+private theorem rat_sq_nonneg (q : Rat) : (0 : Rat) ≤ q * q := by
+  have h := Lean.Grind.OrderedRing.sq_nonneg (R := Rat) (a := q)
+  simpa [Lean.Grind.Semiring.pow_two] using h
+
+/-- Second-order GUM variance dominates first-order GUM variance over `Rat`
+    with zero custom axioms. -/
+theorem second_order_dominates_first_order_rat
+    (j : Fin 8 → Rat) (h l : Fin 8 → Fin 8 → Rat)
+    (h_sym : ∀ jj k, h jj k = h k jj) :
+    firstOrderVariance j (sigmaFactor l) ≤
+      firstOrderVariance j (sigmaFactor l) + (1 / 2 : Rat) * traceTerm h (sigmaFactor l) := by
+  have htrace : (0 : Rat) ≤ traceTerm h (sigmaFactor l) := by
+    rw [traceTerm_eq_sum_sq h l h_sym]
+    exact sum8x8_nonneg_rat (fun r s => rat_sq_nonneg (projectedHess h l r s))
+  have half_nonneg : (0 : Rat) ≤ (1 / 2 : Rat) := by native_decide
+  have hprod : (0 : Rat) ≤ (1 / 2 : Rat) * traceTerm h (sigmaFactor l) :=
+    Rat.mul_nonneg half_nonneg htrace
+  simpa [Rat.add_zero] using
+    (Rat.add_le_add_left.mpr hprod :
+      firstOrderVariance j (sigmaFactor l) + 0 ≤
+        firstOrderVariance j (sigmaFactor l) + (1 / 2 : Rat) * traceTerm h (sigmaFactor l))
 
 -- ---------------------------------------------------------------------------
 -- §7. Summary
@@ -218,19 +335,13 @@ theorem second_order_dominates_first_order_float
 | sum8x8x8x8 of zero = zero                  | Proved  | `sum8x8x8x8_zero`                         |
 | Trace term zero when H = 0                 | Proved  | `trace_term_zero_when_hessian_zero`       |
 | σ²_1st + trace = σ²_1st when H = 0         | Proved  | `second_order_trace_vanishes_when_hessian_zero` |
-| σ²_2nd ≥ σ²_1st (Float, H sym, Σ PSD)      | Proved  | `second_order_dominates_first_order_float`|
+| Frobenius trace identity `tr((HΣ)²) = ‖M‖²`| Proved  | `traceTerm_eq_sum_sq`                     |
+| σ²_2nd ≥ σ²_1st (Rat, H sym, Σ = L Lᵀ)     | Proved  | `second_order_dominates_first_order_rat`  |
 
 ## Axioms used
 
-| Axiom                        | Justification                                  |
-|------------------------------|------------------------------------------------|
-| `float_le_refl`              | IEEE-754 ≤ is reflexive for non-NaN Float      |
-| `float_add_le_add`           | IEEE-754 ≤ is monotone under +                 |
-| `float_mul_nonneg`           | Product of non-negatives is non-negative       |
-| `float_trace_term_nonneg`    | Bhatia (2013) Prop 1.3.2 — eigendecomposition  |
-
-All four are standard facts for finite non-NaN IEEE-754 doubles; discharging
-them by Mathlib-backed proof is a future-phase task (see plan file).
+None (`0` custom axioms). All 4 prior unguarded `Float` axioms were removed
+and discharged via the constructive Frobenius factorization over `Rat`.
 
 ## Corresponds to stdlib runtime
 

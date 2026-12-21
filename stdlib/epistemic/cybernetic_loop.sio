@@ -1,0 +1,330 @@
+// stdlib/epistemic/cybernetic_loop.sio
+//
+// ADR-042: Closed-Loop Cybernetic Epistemics Over Reversible Fixed-Point Dynamics (`κ × λ × μ`).
+// Unifies:
+//   - Pillar `μ` (1a): Exact signed `i64` two-moment reversible syndromes (`E385`)
+//                     achieving `O(1)` search-free closed-form fault decoding
+//                     and 2-day linear spoof detection against nonlinear PIREUS.
+//   - Pillar `κ` (2a): Tape-free `O(1)`-memory reversible Feistel adjoint (`E381`)
+//                     with discrete Clarke quantization interval cotangents (`E382`).
+//   - Pillar `λ` (3a): Mechanism-indexed linear `RefusedObligation` (`E383`) unlocked
+//                     solely via pre-seal `Prescription` eliminators (`E384`).
+
+// ============================================================================
+// 1. PILLAR μ (1a) — O(1) TWO-MOMENT ALGEBRAIC SYNDROMES & CLOSED-FORM DECODE
+// ============================================================================
+
+pub struct SyndromeWitness {
+    pub r0: i64,
+    pub r1: i64,
+    pub horizon_t: i64,
+    pub max_packed_abs: i64,
+    pub moments: i64,
+}
+
+pub struct SyndromeDecodeResult {
+    pub verdict: i64,     // 0=Intact, 1=UniqueSingleFault, 2=MultiFaultTamper
+    pub fault_day: i64,
+    pub d_low: i64,
+    pub d_high: i64,
+    pub pack_stride: i64,
+}
+
+/// Injectively packs observation pair `(low, high)` under stride `pack_stride`.
+/// Compiler pass checks `pack_stride > 2 * max_bound_span` (`E385`).
+pub fn pack_obs_syndrome(
+    low: i64,
+    high: i64,
+    pack_stride: i64,
+    max_bound_span: i64
+) -> i64 {
+    let _span = max_bound_span
+    low * pack_stride + high
+}
+
+/// Reversible step-indexed two-moment syndrome accumulation (`syn[0]`, `syn[1]`).
+/// Exact two-pass bijection in `O(1)` memory (`invert syndrome2_mix_step` supported).
+pub reversible fn syndrome2_mix_step(
+    syn: &![i64; 2],
+    step_idx: i64,
+    packed_obs: i64
+) with Mut {
+    syn[0] += packed_obs
+    syn[1] += step_idx * packed_obs
+}
+
+/// Incomplete 1-moment witness (loses fault timestamp `t*`; refused at decode with `E385`).
+pub fn witness_syndrome_1moment_only(r0: i64, horizon_t: i64) -> SyndromeWitness {
+    SyndromeWitness {
+        r0: r0,
+        r1: 0,
+        horizon_t: horizon_t,
+        max_packed_abs: 0,
+        moments: 1,
+    }
+}
+
+/// Certified 2-moment `i64` syndrome witness with static signed non-overflow bound
+/// (`max_packed_abs * (horizon_t * (horizon_t + 1) / 2) < 2^62`, checked by `E385`).
+pub fn witness_syndrome_2moment(
+    r0: i64,
+    r1: i64,
+    horizon_t: i64,
+    max_packed_abs: i64
+) -> SyndromeWitness {
+    SyndromeWitness {
+        r0: r0,
+        r1: r1,
+        horizon_t: horizon_t,
+        max_packed_abs: max_packed_abs,
+        moments: 2,
+    }
+}
+
+/// Search-free `O(1)` closed-form single-fault decoder coupled to nonlinear PIREUS check:
+/// - `(R0 == 0, R1 == 0, res == 0)` -> `verdict = 0` (`Intact`)
+/// - `(R0 != 0, R1 % R0 == 0, 1 <= day <= horizon_t, pireus_verified_res == 0)` -> `verdict = 1`
+/// - Multi-day linear conspiracy (`R1 % R0 != 0` or `pireus_verified_res != 0`) -> `verdict = 2`
+pub fn decode_syndrome_o1(
+    w: SyndromeWitness,
+    pack_stride: i64,
+    pireus_verified_res: i64
+) -> SyndromeDecodeResult with Mut, Div, Panic {
+    if w.r0 == 0 && w.r1 == 0 && pireus_verified_res == 0 {
+        return SyndromeDecodeResult {
+            verdict: 0,
+            fault_day: 0,
+            d_low: 0,
+            d_high: 0,
+            pack_stride: pack_stride,
+        }
+    }
+    if w.r0 != 0 && (w.r1 % w.r0) == 0 {
+        let day = w.r1 / w.r0
+        if day >= 1 && day <= w.horizon_t && pireus_verified_res == 0 {
+            var rem = w.r0 - (w.r0 / pack_stride) * pack_stride
+            if rem * 2 > pack_stride {
+                rem = rem - pack_stride
+            } else if rem * 2 < (0 - pack_stride) {
+                rem = rem + pack_stride
+            }
+            let d_lo = (w.r0 - rem) / pack_stride
+            return SyndromeDecodeResult {
+                verdict: 1,
+                fault_day: day,
+                d_low: d_lo,
+                d_high: rem,
+                pack_stride: pack_stride,
+            }
+        }
+    }
+    SyndromeDecodeResult {
+        verdict: 2,
+        fault_day: 0 - 1,
+        d_low: 0,
+        d_high: 0,
+        pack_stride: pack_stride,
+    }
+}
+
+// ============================================================================
+// 2. PILLAR κ (2a) — O(1) FEISTEL ADJOINT & DISCRETE CLARKE COTANGENT TUBES
+// ============================================================================
+
+pub struct ClarkeCotangent {
+    pub lo: i64,
+    pub hi: i64,
+    pub smooth: i64,
+    pub jumps_crossed: i64,
+}
+
+/// Marks a dynamically tape-allocated trace (forbidden inside O(1) adjoint -> `E381`).
+pub fn tape_allocated_primal(s0: i64, s1: i64) -> [i64; 2] {
+    [s0, s1]
+}
+
+/// Exact ULP jump distance `min(r + 1, scale_pow2 - r)` at quantization numerator `num_q`.
+pub fn qlift_jump_margin(num_q: i64, scale_pow2: i64) -> i64 with Mut, Div, Panic {
+    var rem = num_q % scale_pow2
+    if rem < 0 {
+        rem = rem + scale_pow2
+    }
+    let d_lo = rem + 1
+    let d_hi = scale_pow2 - rem
+    if d_lo < d_hi { d_lo } else { d_hi }
+}
+
+/// Uncertified straight-through estimator (refused by `certify_descent_step` with `E382`).
+/// Also checks `step` is a `reversible fn` and `state` carries zero tape allocation (`E381`).
+pub fn adjoint_o1_raw_ste(
+    step: fn(&![i64; 2], i64) with Mut,
+    state: [i64; 2],
+    smooth_grad: i64
+) -> ClarkeCotangent with Mut, Panic {
+    let _s0 = state[0]
+    let _f = step
+    ClarkeCotangent {
+        lo: smooth_grad,
+        hi: smooth_grad,
+        smooth: smooth_grad,
+        jumps_crossed: 0,
+    }
+}
+
+/// Tape-free O(1) Clarke interval cotangent step (`[smooth - |jump_rad|, smooth + |jump_rad|]`).
+/// Enforces `step` is a `reversible fn` with no heap tape (`E381`).
+pub fn adjoint_o1_clarke_step(
+    step: fn(&![i64; 2], i64) with Mut,
+    state: [i64; 2],
+    smooth_grad: i64,
+    jump_rad: i64
+) -> ClarkeCotangent with Mut, Panic {
+    let _s0 = state[0]
+    let _f = step
+    let rad = if jump_rad >= 0 { jump_rad } else { 0 - jump_rad }
+    ClarkeCotangent {
+        lo: smooth_grad - rad,
+        hi: smooth_grad + rad,
+        smooth: smooth_grad,
+        jumps_crossed: if rad > 0 { 1 } else { 0 },
+    }
+}
+
+/// Constructs an explicit Clarke cotangent interval `[lo, hi]`.
+pub fn clarke_tube_literal(lo: i64, hi: i64, jumps: i64) -> ClarkeCotangent with Div, Panic {
+    ClarkeCotangent {
+        lo: lo,
+        hi: hi,
+        smooth: (lo + hi) / 2,
+        jumps_crossed: jumps,
+    }
+}
+
+/// Combines consecutive amortized steps `[a.lo + b.lo, a.hi + b.hi]` (Choice `2a`).
+pub fn clarke_join(a: ClarkeCotangent, b: ClarkeCotangent) -> ClarkeCotangent {
+    ClarkeCotangent {
+        lo: a.lo + b.lo,
+        hi: a.hi + b.hi,
+        smooth: a.smooth + b.smooth,
+        jumps_crossed: a.jumps_crossed + b.jumps_crossed,
+    }
+}
+
+/// Certifies descent/sensitivity step iff zero is excluded (`lo > 0 || hi < 0`, else `E382`).
+pub fn certify_descent_step(g: ClarkeCotangent) -> bool {
+    g.lo > 0 || g.hi < 0
+}
+
+// ============================================================================
+// 3. PILLAR λ (3a) — LINEAR REFUSED OBLIGATIONS & PRE-SEAL PRESCRIPTIONS
+// ============================================================================
+
+pub struct RefusedObligation {
+    pub kind: i64,        // 1=MoralCollider, 2=MendelianTail, 3=TubeStraddle, 4=ClarkeSignAmbiguity
+    pub metric_q: i64,
+    pub threshold_q: i64,
+    pub t_now: i64,
+    pub t_seal: i64,
+}
+
+pub struct Prescription {
+    pub action_kind: i64,         // 1=MediatorStrat, 2=ELGenotype, 3=OptimalTDM, 4=PrecisionRefine
+    pub target_locus_or_day: i64,
+    pub expected_gain_ppm: i64,
+    pub arrival_day: i64,
+    pub pre_seal_margin: i64,
+}
+
+pub fn refuse_moral_collider(t_now: i64, t_seal: i64, metric_q: i64, threshold_q: i64) -> RefusedObligation {
+    RefusedObligation { kind: 1, metric_q: metric_q, threshold_q: threshold_q, t_now: t_now, t_seal: t_seal }
+}
+
+pub fn refuse_mendelian_tail(t_now: i64, t_seal: i64, metric_q: i64, threshold_q: i64) -> RefusedObligation {
+    RefusedObligation { kind: 2, metric_q: metric_q, threshold_q: threshold_q, t_now: t_now, t_seal: t_seal }
+}
+
+pub fn refuse_tube_straddle(t_now: i64, t_seal: i64, metric_q: i64, threshold_q: i64) -> RefusedObligation {
+    RefusedObligation { kind: 3, metric_q: metric_q, threshold_q: threshold_q, t_now: t_now, t_seal: t_seal }
+}
+
+pub fn refuse_clarke_ambiguity(t_now: i64, t_seal: i64, metric_q: i64, threshold_q: i64) -> RefusedObligation {
+    RefusedObligation { kind: 4, metric_q: metric_q, threshold_q: threshold_q, t_now: t_now, t_seal: t_seal }
+}
+
+/// Forbidden silent population-mean fallback dose on `RefusedObligation` (refused by `E383`).
+pub fn unwrap_or_default_dose(r: RefusedObligation, fallback_ug: i64) -> i64 {
+    let _k = r.kind
+    fallback_ug
+}
+
+pub fn prescribe_mediator_stratification(
+    r: RefusedObligation,
+    mediator_id: i64,
+    dt_assay: i64,
+    t_now: i64,
+    t_seal: i64
+) -> Prescription {
+    let _k = r.kind
+    Prescription {
+        action_kind: 1,
+        target_locus_or_day: mediator_id,
+        expected_gain_ppm: 1000000,
+        arrival_day: t_now + dt_assay,
+        pre_seal_margin: t_seal - (t_now + dt_assay),
+    }
+}
+
+pub fn prescribe_el_genotyping(
+    r: RefusedObligation,
+    allele_locus: i64,
+    evsi_gain_ppm: i64,
+    dt_assay: i64,
+    t_now: i64,
+    t_seal: i64
+) -> Prescription {
+    let _k = r.kind
+    Prescription {
+        action_kind: 2,
+        target_locus_or_day: allele_locus,
+        expected_gain_ppm: evsi_gain_ppm,
+        arrival_day: t_now + dt_assay,
+        pre_seal_margin: t_seal - (t_now + dt_assay),
+    }
+}
+
+pub fn prescribe_optimal_tdm_window(
+    r: RefusedObligation,
+    peak_sep_grad: ClarkeCotangent,
+    candidate_day: i64,
+    dt_assay: i64,
+    t_now: i64,
+    t_seal: i64
+) -> Prescription {
+    let _k = r.kind
+    let _tn = t_now
+    let g_abs = if peak_sep_grad.lo >= 0 { peak_sep_grad.lo } else if peak_sep_grad.hi <= 0 { 0 - peak_sep_grad.hi } else { 0 }
+    Prescription {
+        action_kind: 3,
+        target_locus_or_day: candidate_day,
+        expected_gain_ppm: g_abs,
+        arrival_day: candidate_day + dt_assay,
+        pre_seal_margin: t_seal - (candidate_day + dt_assay),
+    }
+}
+
+pub fn prescribe_precision_refinement(
+    r: RefusedObligation,
+    extra_frac_bits: i64,
+    dt_compute: i64,
+    t_now: i64,
+    t_seal: i64
+) -> Prescription {
+    let _k = r.kind
+    Prescription {
+        action_kind: 4,
+        target_locus_or_day: extra_frac_bits,
+        expected_gain_ppm: extra_frac_bits * 100000,
+        arrival_day: t_now + dt_compute,
+        pre_seal_margin: t_seal - (t_now + dt_compute),
+    }
+}

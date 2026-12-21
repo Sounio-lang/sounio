@@ -81,6 +81,19 @@ Grounded in: commit, artifact, or empirical result
 | 033 | One elaborator infers implicit arguments; specialization is a pass over Sounio Core | proposed | 2026-12-03 |
 | 034 | Fusion of Knowledge with identity: `fuse_seq`, `fuse_joint`, corrected partial overlap | proposed | 2026-12-05 |
 | 036 | Phase 0 of the Smyrnis fMRI analysis: measurement layer, stations, oracles (Stan admitted under ADR-009), data custody | proposed | 2026-12-08 |
+| 037 | `SC_rev` — first-class reversible computations, zero-divisor algebraic non-interference, and `O(1)` counterfactual calculus | accepted (Founder Rulings 1–3 ratified) | 2026-12-11 |
+| 038 | Selective epistemic inference, post-selection column-space sufficiency (`α × γ`), and reversible affine reachability tubes (`β`) | accepted | 2026-12-12 |
+| 039 | Anytime Ville supermartingale loops (`δ`), Pearl Rung-3 reversible abduction (`ε`), and numerical epistemic sources (`ζ`) | accepted | 2026-12-12 |
+| 040 | Native compiler enforcement (`EPI40`) for selective inference, anytime stopping times, Rung-3 abduction, and numerical sources (`E361..E364`, `E371..E374`) | accepted | 2026-12-12 |
+| 041 | Non-commutative epistemic calculus over reversible dynamics (`η × θ × ι`: moral clique induction, hierarchical heterogeneity/Cantelli safety, and `FixedQ × Transcript64` forensic uniqueness, `E375..E379`) | accepted | 2026-12-13 |
+| 042 | Closed-loop cybernetic epistemics over reversible fixed-point dynamics (`κ × λ × μ`: `O(1)` 2-moment forensic decoding, tape-free Clarke quantization tubes, and pre-seal constructive prescriptions, `E381..E385`) | accepted | 2026-12-13 |
+| 043 | Reversible affine contractors, endogenous clock filtration with Doob discharge, and autocatalytic lower-seal envelopes (`ξ × ν × ο`: `E386..E389`) | accepted | 2026-12-14 |
+| 044 | Verified spatial compilation of reproducible floating-point reductions (`@pipeline`, `@clock`, `@memory_ports`, `@reproducible`, `@exact_rounded`, `E391..E394`) | accepted | 2026-12-14 |
+| 045 | Certified algebraic laws from structure constants, constructive Fano decidability, and IEEE-754 zero-divisor safety (`E395..E398`, hardened `E252`) | accepted | 2026-12-15 |
+| 046 | Continuation multiplicity intervals `[lo..hi]` and substructural linear/affine resource conservation (`E399..E402`) | accepted | 2026-12-15 |
+| 047 | Multi-silicon integrity triad: finite-guarded epistemics & `KulischF64Acc`, Hurwitz–Degen–Moufang boundary, and anti-collapse datapath TMR (`E403..E408`, 47 Lean axioms eliminated) | accepted | 2026-12-15 |
+| 048 | Zero-axiom Lean verification, 144-limb `KulischF64DotAcc` (`@exact_dot`), and audited-syndrome datapath TMR (`E409..E414`, `0` custom Lean axioms remaining) | accepted | 2026-12-15 |
+| 049 | Epistemic silicon triad: unified 136-limb radix-`2^32` 4-phase LUTRAM `Kulisch136Acc` + bitwise TMR -> `Knowledge<f64>`, $O(1)$ reversible counterfactual unadd, and `--emit-lean-cert` (`E415..E420`, zero custom axioms / `native_decide`) | accepted | 2026-12-16 |
 
 Reserved by open pull requests (not yet on `main`):
 
@@ -88,7 +101,7 @@ Reserved by open pull requests (not yet on `main`):
 |-----|-------|----|
 | 017 | Single authority for IR memory effects (`ir::effects`) | #2686 (renumbered from a colliding 013) |
 
-The next free number is **037** (035 is held by an unpublished draft).
+The next free number is **050** (035 is held by an unpublished draft).
 
 ## Files
 
@@ -126,6 +139,19 @@ The next free number is **037** (035 is held by an unpublished draft).
 - [ADR-033](./adr-033-sc-elaboration-and-specialization.md)
 - [ADR-034](./adr-034-knowledge-fusion-with-identity.md)
 - [ADR-036](./adr-036-fmri-smyrnis-phase0.md)
+- [ADR-037](./adr-037-reversible-counterfactual-calculus.md)
+- [ADR-038](./adr-038-selective-epistemic-inference.md)
+- [ADR-039](./adr-039-anytime-rung3-numerical-epistemics.md)
+- [ADR-040](./adr-040-native-selective-anytime-rung3-typechecker.md)
+- [ADR-041](./adr-041-noncommutative-epistemic-triad.md)
+- [ADR-042](./adr-042-closed-loop-cybernetic-epistemics.md)
+- [ADR-043](./adr-043-reversible-affine-contractors-and-endogenous-clocks.md)
+- [ADR-044](./adr-044-verified-spatial-reproducible-fpga-reductions.md)
+- [ADR-045](./adr-045-certified-structure-constant-algebras-and-fano-decidability.md)
+- [ADR-046](./adr-046-linear-resources-and-continuation-multiplicity.md)
+- [ADR-047](./adr-047-multi-silicon-integrity-triad-kulisch-f64-hurwitz-tmr.md)
+- [ADR-048](./adr-048-zero-axiom-ieee754-kulisch-dot-and-audited-tmr.md)
+- [ADR-049](./adr-049-epistemic-silicon-kulisch136-tmr-reversible-lean-cert.md)
 - [Claim-oracle inventory schema](./claim_oracle_inventory.schema.md)
 
 ## Related Docs

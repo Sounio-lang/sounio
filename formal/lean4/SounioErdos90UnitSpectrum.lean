@@ -263,36 +263,512 @@ theorem assoc_image_is_non_injective :
 def commonNbrs (n : Nat) (e : Nat → Nat → Bool) (x y : Nat) : Nat :=
   ((List.range n).filter (fun z => z ≠ x && z ≠ y && e x z && e y z)).length
 
-/-- Abstract predicate: the graph on `n` vertices with symmetric edge predicate `e` is
-    realizable as a unit-distance graph in the Euclidean plane ℝ² — i.e. there is an
-    INJECTIVE map of the `n` vertices to distinct points of ℝ² with `e i j` iff the two
-    points are at distance exactly 1. (Injectivity is the standard convention.) -/
-opaque IsPlanarUnitDistanceGraph (n : Nat) (e : Nat → Nat → Bool) : Prop
+/-- Abstract Euclidean plane ring-with-formally-real-squares (`x² + y² = 0 → x = 0 ∧ y = 0`). -/
+structure PlanarDomain2D (R : Type) where
+  zero        : R
+  one         : R
+  two         : R
+  add         : R → R → R
+  sub         : R → R → R
+  neg         : R → R
+  mul         : R → R → R
+  two_eq      : two = add one one
+  add_comm    : ∀ a b, add a b = add b a
+  add_assoc   : ∀ a b c, add (add a b) c = add a (add b c)
+  zero_add    : ∀ a, add zero a = a
+  add_neg     : ∀ a, add a (neg a) = zero
+  sub_def     : ∀ a b, sub a b = add a (neg b)
+  mul_comm    : ∀ a b, mul a b = mul b a
+  mul_assoc   : ∀ a b c, mul (mul a b) c = mul a (mul b c)
+  one_mul     : ∀ a, mul one a = a
+  mul_add     : ∀ a b c, mul a (add b c) = add (mul a b) (mul a c)
+  mul_eq_zero : ∀ a b, mul a b = zero → a = zero ∨ b = zero
+  two_ne_zero : two ≠ zero
+  sum_sq_zero : ∀ a b, add (mul a a) (mul b b) = zero → a = zero ∧ b = zero
 
-/-- **Classical elementary fact** (axiom): for two distinct points `a ≠ b` of ℝ², at most
-    two points lie at distance 1 from both (the unit circles about `a` and `b` are
-    distinct circles, meeting in ≤ 2 points). Under the injective realization above this
-    says a planar unit-distance graph has ≤ 2 common neighbours for any vertex pair —
-    i.e. it is `K₂,₃`-free. (Same status as the Hurwitz axiom in
-    `SounioImpossibilityChain`: an external, elementary Euclidean truth.) -/
-axiom planar_udg_K23_free :
+namespace PlanarGeo
+
+section
+
+variable {R : Type} (D : PlanarDomain2D R)
+
+theorem p_add_zero (a : R) : D.add a D.zero = a := by
+  rw [D.add_comm, D.zero_add]
+
+theorem p_mul_one (a : R) : D.mul a D.one = a := by
+  rw [D.mul_comm, D.one_mul]
+
+theorem p_neg_add (a : R) : D.add (D.neg a) a = D.zero := by
+  rw [D.add_comm, D.add_neg]
+
+theorem p_neg_unique {a b : R} (h : D.add a b = D.zero) : b = D.neg a := by
+  have h1 : D.add (D.neg a) (D.add a b) = D.add (D.neg a) D.zero := congrArg (D.add (D.neg a)) h
+  rw [← D.add_assoc, p_neg_add D, D.zero_add, p_add_zero D] at h1
+  exact h1
+
+theorem p_neg_neg (a : R) : D.neg (D.neg a) = a :=
+  (p_neg_unique D (p_neg_add D a)).symm
+
+theorem p_neg_add_eq (a b : R) : D.neg (D.add a b) = D.add (D.neg a) (D.neg b) := by
+  apply (p_neg_unique D _).symm
+  rw [D.add_assoc, D.add_comm b (D.add (D.neg a) (D.neg b)),
+      D.add_assoc (D.neg a) (D.neg b) b, p_neg_add D b, p_add_zero D, D.add_neg]
+
+theorem p_add_left_cancel {a b c : R} (h : D.add a b = D.add a c) : b = c := by
+  have h1 := congrArg (D.add (D.neg a)) h
+  rw [← D.add_assoc, ← D.add_assoc, p_neg_add D, D.zero_add, D.zero_add] at h1
+  exact h1
+
+theorem p_add_mul (a b c : R) : D.mul (D.add a b) c = D.add (D.mul a c) (D.mul b c) := by
+  rw [D.mul_comm, D.mul_add, D.mul_comm c a, D.mul_comm c b]
+
+theorem p_add4_mid (a b c d : R) :
+    D.add (D.add a b) (D.add c d) = D.add (D.add a c) (D.add b d) := by
+  rw [D.add_assoc, D.add_comm b (D.add c d), D.add_assoc c d b,
+      ← D.add_assoc a c (D.add d b), D.add_comm d b]
+
+theorem p_sub_self (a : R) : D.sub a a = D.zero := by
+  rw [D.sub_def, D.add_neg]
+
+theorem p_sub_eq_zero {a b : R} (h : D.sub a b = D.zero) : a = b := by
+  have h1 : b = D.neg (D.neg b) := (p_neg_neg D b).symm
+  have h2 : D.neg (D.neg b) = a := by
+    apply (p_neg_unique D _).symm
+    rw [D.add_comm, ← D.sub_def]; exact h
+  exact (h1.trans h2).symm
+
+theorem p_sub_sub_eq (a b c : R) : D.sub (D.sub a b) c = D.sub a (D.add b c) := by
+  rw [D.sub_def, D.sub_def, D.sub_def, D.add_assoc, ← p_neg_add_eq D]
+
+theorem p_mul_zero (a : R) : D.mul a D.zero = D.zero := by
+  have h1 : D.add (D.mul a D.zero) (D.mul a D.zero) = D.add (D.mul a D.zero) D.zero := by
+    rw [← D.mul_add, D.zero_add, p_add_zero D]
+  exact p_add_left_cancel D h1
+
+theorem p_zero_mul (a : R) : D.mul D.zero a = D.zero := by
+  rw [D.mul_comm, p_mul_zero D]
+
+theorem p_mul_neg (a b : R) : D.mul a (D.neg b) = D.neg (D.mul a b) := by
+  apply p_neg_unique D
+  rw [← D.mul_add, D.add_neg, p_mul_zero D]
+
+theorem p_neg_mul (a b : R) : D.mul (D.neg a) b = D.neg (D.mul a b) := by
+  rw [D.mul_comm, p_mul_neg D, D.mul_comm]
+
+theorem p_mul_sub (a b c : R) : D.mul a (D.sub b c) = D.sub (D.mul a b) (D.mul a c) := by
+  rw [D.sub_def, D.mul_add, p_mul_neg D, ← D.sub_def]
+
+theorem p_sq_sub (a b : R) :
+    D.mul (D.sub a b) (D.sub a b) =
+      D.sub (D.add (D.mul a a) (D.mul b b)) (D.mul D.two (D.mul a b)) := by
+  rw [D.sub_def a b, p_add_mul D, D.mul_add, D.mul_add, p_mul_neg D, p_neg_mul D, p_neg_mul D, p_mul_neg D, p_neg_neg D]
+  rw [D.add_comm (D.neg (D.mul b a)) (D.mul b b), p_add4_mid D]
+  rw [D.mul_comm b a, ← p_neg_add_eq D, ← D.sub_def, D.two_eq, p_add_mul D, D.one_mul]
+
+theorem p_sub_eq_sub_cancel {a b c : R} (h : D.sub b c = a) : D.add a c = b := by
+  rw [← h, D.sub_def, D.add_assoc, p_neg_add D c, p_add_zero D]
+
+theorem p_mul_left_cancel {k a b : R} (hk : k ≠ D.zero) (h : D.mul k a = D.mul k b) : a = b := by
+  have hdiff : D.mul k (D.sub a b) = D.zero := by
+    rw [p_mul_sub D, h, p_sub_self D]
+  rcases D.mul_eq_zero _ _ hdiff with hk0 | hab
+  · exact absurd hk0 hk
+  · exact p_sub_eq_zero D hab
+
+theorem p_sq_eq_sq {a b : R} (h : D.mul a a = D.mul b b) : a = b ∨ a = D.neg b := by
+  have hdiff : D.mul (D.sub a b) (D.add a b) = D.zero := by
+    rw [D.sub_def, p_add_mul D, D.mul_add, D.mul_add, p_neg_mul D, p_neg_mul D, D.mul_comm b a, ← h]
+    rw [D.add_comm (D.neg (D.mul a b)) (D.neg (D.mul a a)), p_add4_mid D, D.add_neg, D.add_neg, p_add_zero D]
+  rcases D.mul_eq_zero _ _ hdiff with h1 | h2
+  · exact Or.inl (p_sub_eq_zero D h1)
+  · exact Or.inr (p_neg_unique D (by rw [D.add_comm]; exact h2))
+
+theorem p_two_dist_ne_zero {a b : R × R} (hab : a ≠ b) :
+    let dx := D.sub b.1 a.1
+    let dy := D.sub b.2 a.2
+    let dist2 := D.add (D.mul dx dx) (D.mul dy dy)
+    dist2 ≠ D.zero ∧ D.mul D.two dist2 ≠ D.zero := by
+  intro dx dy dist2
+  have hdn : dist2 ≠ D.zero := by
+    intro h0
+    rcases D.sum_sq_zero dx dy h0 with ⟨hdx, hdy⟩
+    have hx : b.1 = a.1 := p_sub_eq_zero D hdx
+    have hy : b.2 = a.2 := p_sub_eq_zero D hdy
+    apply hab
+    cases a; cases b; dsimp at hx hy; rw [hx.symm, hy.symm]
+  refine ⟨hdn, fun hm => ?_⟩
+  rcases D.mul_eq_zero _ _ hm with ht | hd
+  · exact D.two_ne_zero ht
+  · exact hdn hd
+
+private theorem p_mul_swap4 (a b c d : R) :
+    D.mul (D.mul a b) (D.mul c d) = D.mul (D.mul a c) (D.mul b d) := by
+  rw [D.mul_assoc, ← D.mul_assoc b c d, D.mul_comm b c, D.mul_assoc c b d, ← D.mul_assoc]
+
+private theorem p_add_sub_cancel (a b x : R) :
+    D.add (D.add a x) (D.sub b x) = D.add a b := by
+  rw [D.sub_def, p_add4_mid D, D.add_neg, p_add_zero D]
+
+private theorem p_add_sub_sub_cancel (a b x : R) :
+    D.sub (D.add a x) (D.sub x b) = D.add a b := by
+  rw [D.sub_def, D.sub_def, p_neg_add_eq D, p_neg_neg D, D.add_comm (D.neg x) b,
+      p_add4_mid D, D.add_neg, p_add_zero D]
+
+private theorem p_sub_add_sub_pair (a b c d x y : R) :
+    D.add (D.sub (D.add a b) x) (D.sub (D.add c d) y) =
+      D.sub (D.add (D.add a c) (D.add b d)) (D.add x y) := by
+  rw [D.sub_def, D.sub_def, D.sub_def, p_add4_mid D, p_add4_mid D a b c d, ← p_neg_add_eq D]
+
+private theorem p_lagrange_2sq (dx dy u v : R) :
+    D.mul (D.add (D.mul dx dx) (D.mul dy dy)) (D.add (D.mul u u) (D.mul v v)) =
+      D.add (D.mul (D.add (D.mul dx u) (D.mul dy v)) (D.add (D.mul dx u) (D.mul dy v)))
+            (D.mul (D.sub (D.mul dx v) (D.mul dy u)) (D.sub (D.mul dx v) (D.mul dy u))) := by
+  have hL :
+      D.mul (D.add (D.mul dx dx) (D.mul dy dy)) (D.add (D.mul u u) (D.mul v v)) =
+        D.add (D.add (D.mul (D.mul dx dx) (D.mul u u)) (D.mul (D.mul dy dy) (D.mul v v)))
+              (D.add (D.mul (D.mul dx dx) (D.mul v v)) (D.mul (D.mul dy dy) (D.mul u u))) := by
+    rw [p_add_mul D, D.mul_add, D.mul_add,
+        D.add_comm (D.mul (D.mul dy dy) (D.mul u u)) (D.mul (D.mul dy dy) (D.mul v v))]
+    exact p_add4_mid D _ _ _ _
+  have h2 : D.mul D.two (D.mul (D.mul dx dy) (D.mul u v)) =
+      D.add (D.mul (D.mul dx dy) (D.mul u v)) (D.mul (D.mul dx dy) (D.mul u v)) := by
+    rw [D.two_eq, p_add_mul D, D.one_mul]
+  have hR1 :
+      D.mul (D.add (D.mul dx u) (D.mul dy v)) (D.add (D.mul dx u) (D.mul dy v)) =
+        D.add (D.add (D.mul (D.mul dx dx) (D.mul u u)) (D.mul (D.mul dy dy) (D.mul v v)))
+              (D.mul D.two (D.mul (D.mul dx dy) (D.mul u v))) := by
+    have c1 : D.mul (D.mul dx u) (D.mul dy v) = D.mul (D.mul dx dy) (D.mul u v) :=
+      p_mul_swap4 D dx u dy v
+    have c2 : D.mul (D.mul dy v) (D.mul dx u) = D.mul (D.mul dx dy) (D.mul u v) := by
+      rw [D.mul_comm (D.mul dy v) (D.mul dx u), c1]
+    rw [p_add_mul D, D.mul_add, D.mul_add,
+        p_mul_swap4 D dx u dx u, p_mul_swap4 D dy v dy v, c1, c2, h2,
+        D.add_comm (D.mul (D.mul dx dy) (D.mul u v)) (D.mul (D.mul dy dy) (D.mul v v))]
+    exact p_add4_mid D _ _ _ _
+  have hR2 :
+      D.mul (D.sub (D.mul dx v) (D.mul dy u)) (D.sub (D.mul dx v) (D.mul dy u)) =
+        D.sub (D.add (D.mul (D.mul dx dx) (D.mul v v)) (D.mul (D.mul dy dy) (D.mul u u)))
+              (D.mul D.two (D.mul (D.mul dx dy) (D.mul u v))) := by
+    rw [p_sq_sub D, p_mul_swap4 D dx v dx v, p_mul_swap4 D dy u dy u, p_mul_swap4 D dx v dy u, D.mul_comm v u]
+  rw [hR1, hR2, p_add_sub_cancel D, hL]
+
+private theorem p_proj_u (dx dy u v : R) :
+    D.mul (D.add (D.mul dx dx) (D.mul dy dy)) u =
+      D.sub (D.mul dx (D.add (D.mul dx u) (D.mul dy v)))
+            (D.mul dy (D.sub (D.mul dx v) (D.mul dy u))) := by
+  have h1 : D.mul dx (D.add (D.mul dx u) (D.mul dy v)) =
+      D.add (D.mul (D.mul dx dx) u) (D.mul (D.mul dx dy) v) := by
+    rw [D.mul_add, ← D.mul_assoc, ← D.mul_assoc]
+  have h2 : D.mul dy (D.sub (D.mul dx v) (D.mul dy u)) =
+      D.sub (D.mul (D.mul dx dy) v) (D.mul (D.mul dy dy) u) := by
+    rw [p_mul_sub D, ← D.mul_assoc, D.mul_comm dy dx, ← D.mul_assoc]
+  rw [h1, h2, p_add_sub_sub_cancel D, p_add_mul D]
+
+private theorem p_proj_v (dx dy u v : R) :
+    D.mul (D.add (D.mul dx dx) (D.mul dy dy)) v =
+      D.add (D.mul dy (D.add (D.mul dx u) (D.mul dy v)))
+            (D.mul dx (D.sub (D.mul dx v) (D.mul dy u))) := by
+  have h1 : D.mul dy (D.add (D.mul dx u) (D.mul dy v)) =
+      D.add (D.mul (D.mul dy dy) v) (D.mul (D.mul dx dy) u) := by
+    rw [D.mul_add, ← D.mul_assoc, D.mul_comm dy dx, ← D.mul_assoc, D.add_comm]
+  have h2 : D.mul dx (D.sub (D.mul dx v) (D.mul dy u)) =
+      D.sub (D.mul (D.mul dx dx) v) (D.mul (D.mul dx dy) u) := by
+    rw [p_mul_sub D, ← D.mul_assoc, ← D.mul_assoc]
+  rw [h1, h2, p_add_sub_cancel D, ← p_add_mul D, D.add_comm (D.mul dy dy) (D.mul dx dx)]
+
+private theorem p_sub_diff (x a b : R) :
+    D.sub x b = D.sub (D.sub x a) (D.sub b a) := by
+  rw [D.sub_def (D.sub x a), D.sub_def x a, D.sub_def b a, p_neg_add_eq D, p_neg_neg D,
+      D.add_comm (D.neg b) a, D.add_assoc x (D.neg a) (D.add a (D.neg b)),
+      ← D.add_assoc (D.neg a) a (D.neg b), p_neg_add D a, D.zero_add, ← D.sub_def]
+
+private theorem p_circle_eqs (a b z : R × R)
+    (ha : D.add (D.mul (D.sub z.1 a.1) (D.sub z.1 a.1))
+                (D.mul (D.sub z.2 a.2) (D.sub z.2 a.2)) = D.one)
+    (hb : D.add (D.mul (D.sub z.1 b.1) (D.sub z.1 b.1))
+                (D.mul (D.sub z.2 b.2) (D.sub z.2 b.2)) = D.one) :
+    let dx := D.sub b.1 a.1
+    let dy := D.sub b.2 a.2
+    let dist2 := D.add (D.mul dx dx) (D.mul dy dy)
+    let u := D.sub z.1 a.1
+    let v := D.sub z.2 a.2
+    let s := D.mul D.two (D.sub (D.mul dx v) (D.mul dy u))
+    D.add (D.mul dist2 dist2) (D.mul s s) = D.mul (D.mul D.two D.two) dist2 ∧
+    D.mul (D.mul D.two dist2) u = D.sub (D.mul dx dist2) (D.mul dy s) ∧
+    D.mul (D.mul D.two dist2) v = D.add (D.mul dy dist2) (D.mul dx s) := by
+  intro dx dy dist2 u v s
+  have hzbx : D.sub z.1 b.1 = D.sub u dx := p_sub_diff D z.1 a.1 b.1
+  have hzby : D.sub z.2 b.2 = D.sub v dy := p_sub_diff D z.2 a.2 b.2
+  have hb' : D.add (D.mul (D.sub u dx) (D.sub u dx)) (D.mul (D.sub v dy) (D.sub v dy)) = D.one := by
+    rw [← hzbx, ← hzby]; exact hb
+  have htwoP : D.mul D.two (D.add (D.mul dx u) (D.mul dy v)) = dist2 := by
+    have hexp :
+        D.add (D.mul (D.sub u dx) (D.sub u dx)) (D.mul (D.sub v dy) (D.sub v dy)) =
+          D.sub (D.add (D.add (D.mul u u) (D.mul v v)) dist2)
+                (D.mul D.two (D.add (D.mul dx u) (D.mul dy v))) := by
+      rw [p_sq_sub D u dx, p_sq_sub D v dy, p_sub_add_sub_pair D, ← D.mul_add,
+          D.mul_comm u dx, D.mul_comm v dy]
+    rw [hb', ha] at hexp
+    have hadd := (p_sub_eq_sub_cancel D hexp.symm).symm
+    exact (p_add_left_cancel D hadd).symm
+  have hlag : D.mul (D.mul D.two D.two) dist2 = D.add (D.mul dist2 dist2) (D.mul s s) := by
+    have h1 := p_lagrange_2sq D dx dy u v
+    rw [ha, p_mul_one D] at h1
+    have h2 : D.mul (D.mul D.two D.two) dist2 =
+        D.mul (D.mul D.two D.two)
+          (D.add (D.mul (D.add (D.mul dx u) (D.mul dy v)) (D.add (D.mul dx u) (D.mul dy v)))
+                 (D.mul (D.sub (D.mul dx v) (D.mul dy u)) (D.sub (D.mul dx v) (D.mul dy u)))) :=
+      congrArg (D.mul (D.mul D.two D.two)) h1
+    rw [h2, D.mul_add,
+        p_mul_swap4 D D.two D.two (D.add (D.mul dx u) (D.mul dy v)) (D.add (D.mul dx u) (D.mul dy v)),
+        p_mul_swap4 D D.two D.two (D.sub (D.mul dx v) (D.mul dy u)) (D.sub (D.mul dx v) (D.mul dy u)),
+        htwoP]
+  have hpu : D.mul (D.mul D.two dist2) u = D.sub (D.mul dx dist2) (D.mul dy s) := by
+    have hp := congrArg (D.mul D.two) (p_proj_u D dx dy u v)
+    rw [← D.mul_assoc] at hp
+    rw [hp, p_mul_sub D, ← D.mul_assoc D.two dx _]
+    have hx1 : D.mul (D.mul D.two dx) (D.add (D.mul dx u) (D.mul dy v)) = D.mul dx dist2 := by
+      rw [D.mul_comm D.two dx, D.mul_assoc, htwoP]
+    have hx2 : D.mul D.two (D.mul dy (D.sub (D.mul dx v) (D.mul dy u))) = D.mul dy s := by
+      rw [← D.mul_assoc, D.mul_comm D.two dy, D.mul_assoc]
+    rw [hx1, hx2]
+  have hpv : D.mul (D.mul D.two dist2) v = D.add (D.mul dy dist2) (D.mul dx s) := by
+    have hp := congrArg (D.mul D.two) (p_proj_v D dx dy u v)
+    rw [← D.mul_assoc] at hp
+    rw [hp, D.mul_add]
+    have hy1 : D.mul D.two (D.mul dy (D.add (D.mul dx u) (D.mul dy v))) = D.mul dy dist2 := by
+      rw [← D.mul_assoc, D.mul_comm D.two dy, D.mul_assoc, htwoP]
+    have hy2 : D.mul D.two (D.mul dx (D.sub (D.mul dx v) (D.mul dy u))) = D.mul dx s := by
+      rw [← D.mul_assoc, D.mul_comm D.two dx, D.mul_assoc]
+    rw [hy1, hy2]
+  exact ⟨hlag.symm, hpu, hpv⟩
+
+theorem two_unit_circles_at_most_two_intersections (a b z1 z2 z3 : R × R)
+    (hab : a ≠ b)
+    (hz12 : z1 ≠ z2) (hz13 : z1 ≠ z3) (hz23 : z2 ≠ z3)
+    (h1a : D.add (D.mul (D.sub z1.1 a.1) (D.sub z1.1 a.1))
+                 (D.mul (D.sub z1.2 a.2) (D.sub z1.2 a.2)) = D.one)
+    (h1b : D.add (D.mul (D.sub z1.1 b.1) (D.sub z1.1 b.1))
+                 (D.mul (D.sub z1.2 b.2) (D.sub z1.2 b.2)) = D.one)
+    (h2a : D.add (D.mul (D.sub z2.1 a.1) (D.sub z2.1 a.1))
+                 (D.mul (D.sub z2.2 a.2) (D.sub z2.2 a.2)) = D.one)
+    (h2b : D.add (D.mul (D.sub z2.1 b.1) (D.sub z2.1 b.1))
+                 (D.mul (D.sub z2.2 b.2) (D.sub z2.2 b.2)) = D.one)
+    (h3a : D.add (D.mul (D.sub z3.1 a.1) (D.sub z3.1 a.1))
+                 (D.mul (D.sub z3.2 a.2) (D.sub z3.2 a.2)) = D.one)
+    (h3b : D.add (D.mul (D.sub z3.1 b.1) (D.sub z3.1 b.1))
+                 (D.mul (D.sub z3.2 b.2) (D.sub z3.2 b.2)) = D.one) :
+    False := by
+  let dx := D.sub b.1 a.1
+  let dy := D.sub b.2 a.2
+  let dist2 := D.add (D.mul dx dx) (D.mul dy dy)
+  have htd : D.mul D.two dist2 ≠ D.zero := (p_two_dist_ne_zero D hab).2
+  have eq1 := p_circle_eqs D a b z1 h1a h1b
+  have eq2 := p_circle_eqs D a b z2 h2a h2b
+  have eq3 := p_circle_eqs D a b z3 h3a h3b
+  dsimp only at eq1 eq2 eq3
+  let s1 := D.mul D.two (D.sub (D.mul dx (D.sub z1.2 a.2)) (D.mul dy (D.sub z1.1 a.1)))
+  let s2 := D.mul D.two (D.sub (D.mul dx (D.sub z2.2 a.2)) (D.mul dy (D.sub z2.1 a.1)))
+  let s3 := D.mul D.two (D.sub (D.mul dx (D.sub z3.2 a.2)) (D.mul dy (D.sub z3.1 a.1)))
+  have hsame : ∀ (zi zj : R × R) (si sj : R),
+      D.mul (D.mul D.two dist2) (D.sub zi.1 a.1) = D.sub (D.mul dx dist2) (D.mul dy si) →
+      D.mul (D.mul D.two dist2) (D.sub zj.1 a.1) = D.sub (D.mul dx dist2) (D.mul dy sj) →
+      D.mul (D.mul D.two dist2) (D.sub zi.2 a.2) = D.add (D.mul dy dist2) (D.mul dx si) →
+      D.mul (D.mul D.two dist2) (D.sub zj.2 a.2) = D.add (D.mul dy dist2) (D.mul dx sj) →
+      si = sj → zi = zj := by
+    intro zi zj si sj hxi hxj hyi hyj hs
+    subst hs
+    have hx : D.sub zi.1 a.1 = D.sub zj.1 a.1 := p_mul_left_cancel D htd (hxi.trans hxj.symm)
+    have hy : D.sub zi.2 a.2 = D.sub zj.2 a.2 := p_mul_left_cancel D htd (hyi.trans hyj.symm)
+    have hzx : zi.1 = zj.1 := by
+      have h1 := p_sub_eq_sub_cancel D (rfl : D.sub zi.1 a.1 = D.sub zi.1 a.1)
+      have h2 := p_sub_eq_sub_cancel D (rfl : D.sub zj.1 a.1 = D.sub zj.1 a.1)
+      rw [← h1, hx, h2]
+    have hzy : zi.2 = zj.2 := by
+      have h1 := p_sub_eq_sub_cancel D (rfl : D.sub zi.2 a.2 = D.sub zi.2 a.2)
+      have h2 := p_sub_eq_sub_cancel D (rfl : D.sub zj.2 a.2 = D.sub zj.2 a.2)
+      rw [← h1, hy, h2]
+    cases zi; cases zj; dsimp at hzx hzy; rw [hzx, hzy]
+  have hs12 : s2 ≠ s1 := fun h => hz12 (hsame z1 z2 s1 s2 eq1.2.1 eq2.2.1 eq1.2.2 eq2.2.2 h.symm)
+  have hs13 : s3 ≠ s1 := fun h => hz13 (hsame z1 z3 s1 s3 eq1.2.1 eq3.2.1 eq1.2.2 eq3.2.2 h.symm)
+  have hs23 : s2 ≠ s3 := fun h => hz23 (hsame z2 z3 s2 s3 eq2.2.1 eq3.2.1 eq2.2.2 eq3.2.2 h)
+  have hsq2 : D.mul s2 s2 = D.mul s1 s1 := p_add_left_cancel D (eq2.1.trans eq1.1.symm)
+  have hsq3 : D.mul s3 s3 = D.mul s1 s1 := p_add_left_cancel D (eq3.1.trans eq1.1.symm)
+  have hneg2 : s2 = D.neg s1 := (p_sq_eq_sq D hsq2).resolve_left hs12
+  have hneg3 : s3 = D.neg s1 := (p_sq_eq_sq D hsq3).resolve_left hs13
+  exact hs23 (hneg2.trans hneg3.symm)
+
+end
+
+end PlanarGeo
+
+/-- Constructive realization of an `n`-vertex graph `e` as an injective unit-distance
+    graph over a formally real Euclidean plane `PlanarDomain2D R` (no axioms). -/
+structure PlanarUnitDistanceWitness (n : Nat) (e : Nat → Nat → Bool) where
+  R          : Type
+  dom        : PlanarDomain2D R
+  pts        : Nat → R × R
+  inj        : ∀ i j, i < n → j < n → i ≠ j → pts i ≠ pts j
+  edge_sound : ∀ i j, i < n → j < n → e i j = true →
+    dom.add (dom.mul (dom.sub (pts i).1 (pts j).1) (dom.sub (pts i).1 (pts j).1))
+            (dom.mul (dom.sub (pts i).2 (pts j).2) (dom.sub (pts i).2 (pts j).2)) = dom.one
+
+def IsPlanarUnitDistanceGraph (n : Nat) (e : Nat → Nat → Bool) : Prop :=
+  Nonempty (PlanarUnitDistanceWitness n e)
+
+private theorem rat_sq_nonneg (a : Rat) : (0 : Rat) ≤ a * a := by
+  by_cases ha : 0 ≤ a
+  · exact Rat.mul_nonneg ha ha
+  · have hlt : a < 0 := Rat.not_le.mp ha
+    have hna : 0 ≤ -a := Rat.le_of_lt (by rw [← Rat.neg_lt_neg_iff, Rat.neg_zero, Rat.neg_neg]; exact hlt)
+    have hm := Rat.mul_nonneg hna hna
+    rw [Rat.neg_mul, Rat.mul_neg, Rat.neg_neg] at hm
+    exact hm
+
+/-- Canonical `ℚ`-plane model satisfying `PlanarDomain2D Rat` (witnessing non-vacuity). -/
+def ratPlanarDomain2D : PlanarDomain2D Rat where
+  zero := 0
+  one := 1
+  two := 2
+  add := (· + ·)
+  sub := (· - ·)
+  neg := (- ·)
+  mul := (· * ·)
+  two_eq := by rw [← Rat.intCast_one, ← Rat.intCast_add]; rfl
+  add_comm := Rat.add_comm
+  add_assoc := Rat.add_assoc
+  zero_add := Rat.zero_add
+  add_neg := Rat.add_neg_cancel
+  sub_def := Rat.sub_eq_add_neg
+  mul_comm := Rat.mul_comm
+  mul_assoc := Rat.mul_assoc
+  one_mul := Rat.one_mul
+  mul_add := Rat.mul_add
+  mul_eq_zero := by
+    intro a b hab
+    by_cases ha : a = 0
+    · exact Or.inl ha
+    · right
+      have h1 : (a⁻¹) * (a * b) = (a⁻¹) * 0 := congrArg (a⁻¹ * ·) hab
+      rw [← Rat.mul_assoc, Rat.inv_mul_cancel a ha, Rat.one_mul, Rat.mul_zero] at h1
+      exact h1
+  two_ne_zero := fun h => absurd (congrArg Rat.num h) (by decide)
+  sum_sq_zero := by
+    intro a b hab
+    have ha2 : 0 ≤ a * a := rat_sq_nonneg a
+    have hb2 : 0 ≤ b * b := rat_sq_nonneg b
+    have ha0 : a * a = 0 := by
+      have hle : a * a ≤ a * a + b * b := by
+        calc a * a = a * a + 0 := (Rat.add_zero (a * a)).symm
+          _ ≤ a * a + b * b := (Rat.add_le_add_left).mpr hb2
+      rw [hab] at hle
+      exact Rat.le_antisymm hle ha2
+    have hb0 : b * b = 0 := by
+      rw [ha0, Rat.zero_add] at hab
+      exact hab
+    have haz : a = 0 ∨ a = 0 := by
+      by_cases ha : a = 0
+      · exact Or.inl ha
+      · exact Or.inr (by
+          have h1 := congrArg (a⁻¹ * ·) ha0
+          rw [← Rat.mul_assoc, Rat.inv_mul_cancel a ha, Rat.one_mul, Rat.mul_zero] at h1
+          exact h1)
+    have hbz : b = 0 ∨ b = 0 := by
+      by_cases hb : b = 0
+      · exact Or.inl hb
+      · exact Or.inr (by
+          have h1 := congrArg (b⁻¹ * ·) hb0
+          rw [← Rat.mul_assoc, Rat.inv_mul_cancel b hb, Rat.one_mul, Rat.mul_zero] at h1
+          exact h1)
+    exact ⟨haz.elim id id, hbz.elim id id⟩
+
+private theorem mem_filter_range_info {n : Nat} {p : Nat → Bool} {z : Nat}
+    (hz : z ∈ (List.range n).filter p) : z < n ∧ p z = true := by
+  rw [List.mem_filter, List.mem_range] at hz
+  exact ⟨hz.1, hz.2⟩
+
+/-- **Proved theorem (0 axioms)**: In any injective planar unit-distance realization,
+    two distinct vertices `x ≠ y` (`x, y < n`) share at most 2 common unit-distance
+    neighbours (`K₂,₃`-free). -/
+theorem planar_udg_K23_free :
     ∀ {n : Nat} {e : Nat → Nat → Bool}, IsPlanarUnitDistanceGraph n e →
-      ∀ x y, x ≠ y → commonNbrs n e x y ≤ 2
+      ∀ x y, x < n → y < n → x ≠ y → commonNbrs n e x y ≤ 2 := by
+  intro n e ⟨w⟩ x y hx hy hxy
+  by_cases hgt : commonNbrs n e x y ≤ 2
+  · exact hgt
+  · exfalso
+    let L := (List.range n).filter (fun z => z ≠ x && z ≠ y && e x z && e y z)
+    have hlen : 3 ≤ L.length := by
+      change ¬ (L.length ≤ 2) at hgt
+      omega
+    have hnd : L.Nodup := (List.nodup_range).filter _
+    match hL : L with
+    | [] => simp only [List.length_nil] at hlen; omega
+    | [_] => simp only [List.length_cons, List.length_nil] at hlen; omega
+    | [_, _] => simp only [List.length_cons, List.length_nil] at hlen; omega
+    | z1 :: z2 :: z3 :: rest =>
+      have hnd1 := hnd
+      rw [List.nodup_cons] at hnd1
+      have hnd2 := hnd1.2
+      rw [List.nodup_cons] at hnd2
+      have h12 : z1 ≠ z2 := fun h => hnd1.1 (by simp [h])
+      have h13 : z1 ≠ z3 := fun h => hnd1.1 (by simp [h])
+      have h23 : z2 ≠ z3 := fun h => hnd2.1 (by simp [h])
+      have hz1m : z1 ∈ L := by rw [hL]; simp
+      have hz2m : z2 ∈ L := by rw [hL]; simp
+      have hz3m : z3 ∈ L := by rw [hL]; simp
+      have hz1i := mem_filter_range_info hz1m
+      have hz2i := mem_filter_range_info hz2m
+      have hz3i := mem_filter_range_info hz3m
+      have parse_pred : ∀ z, (z ≠ x && z ≠ y && e x z && e y z) = true → e x z = true ∧ e y z = true := by
+        intro z hp
+        simp only [Bool.and_eq_true] at hp
+        exact ⟨hp.1.2, hp.2⟩
+      have h1e := parse_pred z1 hz1i.2
+      have h2e := parse_pred z2 hz2i.2
+      have h3e := parse_pred z3 hz3i.2
+      have edge_symm : ∀ a b, a < n → b < n → e a b = true →
+          w.dom.add (w.dom.mul (w.dom.sub (w.pts b).1 (w.pts a).1) (w.dom.sub (w.pts b).1 (w.pts a).1))
+                    (w.dom.mul (w.dom.sub (w.pts b).2 (w.pts a).2) (w.dom.sub (w.pts b).2 (w.pts a).2)) = w.dom.one := by
+        intro a b ha' hb' he
+        have hs := w.edge_sound a b ha' hb' he
+        have hsq : ∀ p q, w.dom.mul (w.dom.sub q p) (w.dom.sub q p) =
+            w.dom.mul (w.dom.sub p q) (w.dom.sub p q) := by
+          intro p q
+          have hneg : w.dom.sub q p = w.dom.neg (w.dom.sub p q) := by
+            apply PlanarGeo.p_neg_unique w.dom
+            rw [w.dom.sub_def p q, w.dom.sub_def q p]
+            rw [w.dom.add_assoc, ← w.dom.add_assoc (w.dom.neg q) q (w.dom.neg p),
+                PlanarGeo.p_neg_add w.dom, w.dom.zero_add, w.dom.add_neg]
+          rw [hneg, PlanarGeo.p_neg_mul w.dom, PlanarGeo.p_mul_neg w.dom, PlanarGeo.p_neg_neg w.dom]
+        rw [hsq (w.pts a).1 (w.pts b).1, hsq (w.pts a).2 (w.pts b).2]
+        exact hs
+      exact PlanarGeo.two_unit_circles_at_most_two_intersections w.dom
+        (w.pts x) (w.pts y) (w.pts z1) (w.pts z2) (w.pts z3)
+        (w.inj x y hx hy hxy)
+        (w.inj z1 z2 hz1i.1 hz2i.1 h12)
+        (w.inj z1 z3 hz1i.1 hz3i.1 h13)
+        (w.inj z2 z3 hz2i.1 hz3i.1 h23)
+        (edge_symm x z1 hx hz1i.1 h1e.1)
+        (edge_symm y z1 hy hz1i.1 h1e.2)
+        (edge_symm x z2 hx hz2i.1 h2e.1)
+        (edge_symm y z2 hy hz2i.1 h2e.2)
+        (edge_symm x z3 hx hz3i.1 h3e.1)
+        (edge_symm y z3 hy hz3i.1 h3e.2)
 
 /-- The witness graph contains `K₂,₃`: vertices 0 and 6 share three common
     unit-distance neighbours (1, 2, 3). In fact the common-neighbour count is ≥ 3. -/
 theorem witness_contains_K23 : commonNbrs 7 (assocEdge wU wV) 0 6 ≥ 3 := by native_decide
 
-/-- **The planar obstruction (the hard direction, settled).** The abstract witness
+/-- **The planar obstruction (0 axioms).** The abstract witness
     twisted graph is **not** realizable as an (injective) unit-distance graph in the
     plane: it contains `K₂,₃` (`witness_contains_K23`), which `planar_udg_K23_free`
-    forbids. This is a statement about the abstract graph and is unaffected by the
-    non-injectivity of the ℝ¹⁶ image map; it is the rigorous reason the associator
-    twisted graphs do not yield a planar `u(n)` bound for [90]. -/
+    forbids (proved constructively from ring/domain axioms over `PlanarDomain2D`). -/
 theorem witness_not_planar_unit_distance :
     ¬ IsPlanarUnitDistanceGraph 7 (assocEdge wU wV) := by
   intro h
-  have hle : commonNbrs 7 (assocEdge wU wV) 0 6 ≤ 2 := planar_udg_K23_free h 0 6 (by decide)
+  have hle : commonNbrs 7 (assocEdge wU wV) 0 6 ≤ 2 :=
+    planar_udg_K23_free h 0 6 (by decide) (by decide) (by decide)
   have hge : commonNbrs 7 (assocEdge wU wV) 0 6 ≥ 3 := witness_contains_K23
   omega
 
