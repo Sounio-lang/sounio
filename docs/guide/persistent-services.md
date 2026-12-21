@@ -5,9 +5,19 @@ rounded to binary32. Can we still recover it by removing 1.0? Run the
 [native example](../../examples/fpga/hr108_leave_one_out.sio). It checks
 256 such cases, including the raw low limb, the rounded result and reset.
 
-From the repository root, set `MADAROS_RAW_BIN` to the absolute path of the
-[HR10.5 gen2 compiler](../evidence/hr108.json). Use a Linux x86-64 checkout
-with Python 3.10+, Bash and a C++17 compiler with UBSan.
+For [current-source checks](../evidence/hr-c4/README.md), use the raw
+Madaros ELF built from your checkout. From the repository root on Linux
+x86-64 with Python 3.10+, Bash and a C++17 compiler with UBSan, run
+
+```bash
+export MADAROS_RAW_BIN=/absolute/path/to/rebuilt/madaros
+bash scripts/ci/hr108_gate.sh --source-only
+```
+
+This runs the host checks against the current compiler. The emitted
+accumulator still has to match the HR10.6 kernel hash. For historical
+verification, select the [HR10.5 gen2 compiler](../evidence/hr108.json)
+in a checkout with a valid fixed-point receipt and omit the option.
 
 ```bash
 export MADAROS_RAW_BIN=/absolute/path/to/gen2/madaros

@@ -1,4 +1,25 @@
-# HR11.2 · Information contracts on i64 functions
+# Information contracts and frame recovery
+
+See [information recovery](information-recovery.md) to choose between
+aggregate removal, IR analysis and a generated inverse.
+
+Start by deciding what the caller will still have when it needs to
+reconstruct the original state. Each example below is a separate program
+or declaration. The HR numbers identify the stages that introduced the
+features.
+
+| What the caller retains | Contract or interface | Example |
+| --- | --- | --- |
+| Output alone | `@information_preserving` | [Bitwise inverse](../../tests/fixtures/hr113/inverse.sio) |
+| Output and a fixed side word | `@information_preserving(given = x)` | [Odd affine multiplier](../../tests/fixtures/hr114/affine.sio) |
+| Output, a record and any required side word | `@information_recoverable` | [Recovery pipeline](../../tests/fixtures/hr116/pipeline.sio) |
+| A frame of outputs in order, its side word and live tags on the same compute unit | `@storage(auto, records = 16385, operation = recover)` on a recoverable function | [U250 frame recovery](../../examples/fpga/hr120_recover.sio) |
+
+These contracts concern exact reconstruction of 64-bit words. For a
+function that loses information, a record can preserve the missing bits.
+An `@information_erasing` annotation alone generates no such record.
+
+## HR11.2 · Information contracts on i64 functions
 
 The first parameter is the state to recover. The sole observable is the
 return value. A second parameter, when present, ranges independently over
@@ -26,13 +47,13 @@ distinction. For example, `s & x` loses all state bits at x = 0 and preserves
 all of them at x = −1. The contract says nothing about secure deletion,
 other copies, energy dissipation or physical reversibility.
 
-## Compiler behavior
+### Compiler behavior for bitwise expressions
 
 Place one contract on an ordinary top-level function. Use one or two
 distinct parameters and an explicit return type, all spelled `i64`.
-The body must be one expression of depth at most 32 (root at zero)
-built from those parameters, integer literals, parentheses, `^`, `&`
-and `|`. A generic declaration or an explicit effect list is unsupported.
+The bitwise fragment accepts one expression of depth at most 32 (root
+at zero) built from those parameters, integer literals, parentheses,
+`^`, `&` and `|`. A generic declaration or an explicit effect list is unsupported.
 The parser checks the declaration before dead-code elimination, including
 in imported modules. The original function retains its ABI.
 An inverse is generated only on explicit request (HR11.3 below). Normal type checking still applies.
@@ -49,7 +70,7 @@ For example, removing `(given = pad)` from `mask` yields E433. The compiler
 prints `collision (state,side)=(0,0) and (-1,-1) -> 0`. For unary functions
 the displayed side is a dummy zero. Diagnostics use signed decimal words.
 
-## Why four evaluations suffice for the bitwise fragment
+### Why four evaluations suffice for the bitwise fragment
 
 Each output bit depends only on the corresponding input bits and the bit
 of each literal at that position. The checker applies the expression at
@@ -67,12 +88,19 @@ binding and machine-code generation remain outside that proof. The
 Its modular arithmetic assumption does not justify accepting checked
 signed arithmetic in a declaration.
 
-## Reproduce the bitwise checks
+### Reproduce the bitwise checks
 
-Use a rebuilt Madaros ELF and the repository Lean toolchain.
+Run from the repository root in Bash. Set `MADAROS_RAW_BIN` to a rebuilt
+Madaros ELF, then resolve the CLI once in the same shell. Later sections
+reuse these settings. Use the repository Lean toolchain.
 
 ```bash
-MADAROS_RAW_BIN=/absolute/path/to/madaros bash scripts/ci/hr112_contracts_gate.sh
+export MADAROS_RAW_BIN=/absolute/path/to/madaros
+export SOUNIO_MADAROS_BIN="$MADAROS_RAW_BIN" SOUNIO_STDLIB_PATH="$PWD/stdlib"
+ulimit -Ss 1048576
+source scripts/lib/resolve_souc.sh
+sounio_require_souc
+bash scripts/ci/hr112_contracts_gate.sh
 ```
 
 The gate checks the [example](../../tests/fixtures/hr112/contracts.sio)
@@ -116,13 +144,10 @@ function path intact.
 
 ### Produce a checked certificate
 
-From the repository root, set `MADAROS_RAW_BIN` to an absolute rebuilt ELF.
-Use a new output path. Run the following commands with the pinned Lean
-toolchain and Python 3.10 or newer.
+Use the HR11.2 shell environment, a fresh output path and Python 3.10
+or newer. The certificate commands launch Lean through the adapter.
 
 ```bash
-ulimit -Ss 1048576
-export SOUNIO_STDLIB_PATH="$PWD/stdlib"
 python3 -B tools/ir/certify_inverse.py tests/fixtures/hr113/inverse.sio /tmp/Example.lean
 bash scripts/ci/hr113_inverse_gate.sh
 ```
@@ -198,7 +223,7 @@ calls. Only the compiler performs the iterations.
 
 ### Check the certificate
 
-With the environment from HR11.3, run the following from the repository root.
+With the environment from HR11.2, run the following from the repository root.
 
 ```bash
 python3 -B tools/ir/certify_inverse.py tests/fixtures/hr114/affine.sio /tmp/Affine.lean
@@ -294,7 +319,7 @@ worst-case fixed width, independent of the distribution of inputs.
 
 ### Reproduce the width and recovery checks
 
-Use the HR11.3 environment and a fresh certificate path.
+Use the HR11.2 environment and a fresh certificate path.
 
 ```bash
 python3 -B tools/ir/certify_inverse.py tests/fixtures/hr115/recovery.sio /tmp/Recovery.lean
@@ -393,7 +418,7 @@ Correct source binding, extraction and native lowering remain outside
 the proof. The native regression compares against independent sequential
 integer evaluation.
 
-Use the HR11.3 environment and a fresh output path.
+Use the HR11.2 environment and a fresh output path.
 
 ```bash
 python3 -B tools/ir/certify_inverse.py tests/fixtures/hr116/pipeline.sio /tmp/Pipeline.lean
@@ -450,7 +475,7 @@ optimality theorem. The frame theorem preserves every bit outside
 the field. This covers word operations. Source binding, extraction,
 memory scheduling and executable correctness remain outside the proof.
 
-Use the HR11.3 environment and a fresh output path. For native builds
+Use the HR11.2 environment and a fresh output path. For native builds
 on Linux x86-64, the benchmark compares serialized bytes to an independent
 integer stream and checks recovery for every state. Timings exclude
 serialization and validation. They include state generation and save
@@ -475,8 +500,8 @@ Madaros certificates. The existing `souc compile -t fpga-u250` path is
 unchanged.
 
 The top `records(in, out)` accepts one 64-bit carrier per record and
-returns each low d-bit field in a 64-bit carrier. Supply saved tags,
-not original states. It implements storage between save and undo.
+returns each low d-bit field in a 64-bit carrier. Feed it the tags
+produced by the recorder. It implements storage between save and undo.
 It writes one complete frame in increasing order, then reads that
 frame in increasing order. Separate input and output buffers must
 each hold N words. The AXI traffic stays at one input and one output
@@ -495,7 +520,7 @@ word per record. Only the internal organization changes.
   The proof assumes sequential writes to fresh storage. It does not cover
   arbitrary updates, the full array schedule, C++ emission or RTL.
 
-Use the HR11.3 environment with a rebuilt HR11.7-capable Madaros.
+Use the HR11.2 environment with a rebuilt HR11.7-capable Madaros.
 The first command runs the local checks. For the reference experiment,
 choose a fresh destination and run the generated scripts on a Vitis
 2025.1 host. Mapping performs out-of-context synthesis only.
@@ -575,14 +600,14 @@ separate Lean gate for the certificate. The proof boundary remains the
 HR11.7 accessor and HR11.8 forwarding semantics.
 
 ```bash
-souc compile examples/fpga/hr119_records.sio -t fpga-u250 -o /tmp/records.cpp
+"$SOUC_BIN" compile examples/fpga/hr119_records.sio -t fpga-u250 -o /tmp/records.cpp
 bash scripts/ci/hr119_storage_gate.sh
 bash scripts/ci/hr119_holdout.sh /tmp/hr119
 (cd /tmp/hr119 && bash run.sh && bash map.sh)
 bash scripts/ci/hr119_holdout.sh /tmp/hr119-replay /tmp/hr119
 ```
 
-Use fresh directories for preparation and replay, and the HR11.3
+Use fresh directories for preparation and replay, and the HR11.2
 environment with a rebuilt HR11.9 Madaros. The holdout script verifies
 the native output against the independent emitter before running the
 comparison. On replay it checks all four variants including the C and
@@ -608,13 +633,22 @@ commands serially on the same exclusive CU.
 | 0 | empty | s | y | live |
 | 1 | live | y | s | empty |
 
-Read status at `out[N]`. Zero means success. A wrong state or unknown
-opcode writes one and preserves both the payload and the pending frame.
-A reset loses that frame. The caller must keep y and supply the same
-side word x again. A changed word can silently produce another state.
-No authenticity check or secure erasure is provided.
+Read status at `out[N]`. A wrong state or unknown opcode writes one,
+leaves `out[0..N)` untouched and preserves any pending frame. A reset
+loses that frame. Status zero acknowledges the command. An accepted
+inverse consumes the pending frame even if its inputs were wrong.
 
-For a rebuilt HR12 compiler, use the HR11.3 environment and a fresh
+Keep the entire output frame in its original order and supply the same
+side word for every element in both commands. Each stored tag belongs to
+one index. Neither the observation nor its association with the tag is
+authenticated. For example, `s = 5` and `x = 17` give `y = 16391`. The
+[frame probe](../evidence/hr-c1/frame.cpp) used that output with
+`x = 20` and recovered 4 with status zero. It also demonstrated that
+the inverse accepts an unreachable output and that reordering outputs
+leaves the tags at their original indices. The host must enforce these
+associations before issuing the inverse. No secure erasure is provided.
+
+For a rebuilt HR12 compiler, use the HR11.2 environment and a fresh
 build directory. The Vitis commands assume the lab's 2025.1 installation.
 
 ```bash
@@ -628,7 +662,28 @@ python3 -B scripts/ci/hr120_audit.py "$build" "$build/recover_frame.cpp"
 python3 -B scripts/ci/hr120_audit.py "$build" "$build/recover_frame.cpp" --route
 ```
 
-The Lean gate checks the example's coefficient literals, word identity
-and abstract frame protocol. Code generation, physical bank accesses,
-scheduling and device behavior are tested separately. The II target
-applies to the loops within a command. A frame takes multiple cycles.
+The [Lean gate](../../scripts/ci/hr120_gate.sh) checks the example's
+coefficient literals, word identity and abstract frame protocol. Code
+generation, physical bank accesses, scheduling and device behavior are
+tested separately. In the [physical HR12 run](../evidence/hr120.md)
+HLS reported II=1 for both loops. The routed compute unit met the
+250 MHz timing constraint. XSIM measured 16,629
+cycles for forward and 16,636 for inverse. These are simulated command
+latencies. Board throughput was not measured.
+
+### Which evidence applies to this example?
+
+* [HR-C.0](../evidence/hr-c0/README.md) identifies the frozen HR12 source
+  and archived hardware measurements.
+* [HR-C.1](../evidence/hr-c1/README.md) records the association tests and
+  a mutation that preserved all coefficient literals but changed the
+  inverse at `x = 0`. The additional frame witness caught that mutation.
+* [HR-C.2](../evidence/hr-c2/README.md) records the integration with the
+  frozen main revision and the correction for declared `swap` functions.
+* [HR-C.3](../evidence/hr-c3/README.md) documents the integrated compiler
+  fixed point. The [gen2 replay](../evidence/hr-c3/replay.txt) exercised
+  65 widths over 260 frames and reproduced the archived HR12 C++ byte
+  for byte. It reused the hardware evidence. The strict science-boundary
+  check on this revision still returned `UNKNOWN` with `E-SRB-000` on
+  `edge_capacity`. Successful compilation and Lean checks provide no
+  scientific clearance.

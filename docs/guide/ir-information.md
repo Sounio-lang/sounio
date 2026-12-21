@@ -1,38 +1,55 @@
 # HR11.1 · Information in a Madaros IR slice
 
+See [information recovery](information-recovery.md) to choose between
+aggregate removal, IR analysis and a generated inverse.
+
 Which slice-entry words must be retained to distinguish values of one
 selected register from the final destination? This opt-in diagnostic
-consumes actual NV2_IR records. It does not change code generation.
+consumes actual `NV2_IR` records. It does not change code generation.
 See [HR11.0](../evidence/hr110.md) for the separate service-level laws.
 
 ## Run one observation
 
 Use the rebuilt Madaros ELF, Python 3.10+, Bash and the pinned Lean toolchain.
 From the repository root, give the source, function, inclusive first and last
-instruction numbers, input register and a fresh output directory.
+instruction indices (zero-based), input register and a fresh output directory.
 
 ```bash
 export MADAROS_RAW_BIN=/absolute/path/to/gen2/madaros
 bash tools/ir/analyze.sh --word64 tests/fixtures/hr111/words.sio translate 1 1 0 /tmp/translate-hr111
 ```
 
-The launcher saves the raw trace, compilation logs, hashes and report.
-The source is compiled without executing the resulting user program.
-Inspect program.tr to choose new indices. Trace numbers can change with
-compiler revisions. For further slices of the same trace, reuse the analyzer.
+The [launcher](../../tools/ir/analyze.sh) compiles the source without
+executing the user program. It saves the filtered trace (`program.tr`),
+logs, input hashes and `report.json`. For a classified slice it also
+generates `Claim.lean` and checks it with Lean. An `Unknown` report
+has no certificate and can still exit successfully. Read `classification`
+before using a result.
+
+In the HR-C.3 gen2 trace, `translate` at instruction 1 computes `s + x`.
+For input r0 the report gives `Conditional` and `"retain": [1]`. The
+pairs (0, 0) and (1, 2⁶⁴ − 1) both give zero. Compare the first XOR
+of `mix` with both XORs using the same trace.
 
 ```bash
 D=/tmp/translate-hr111
+python3 -B tools/ir/hr111.py "$D/info" "$D/program.tr" mix 1 1 0 --word64
 python3 -B tools/ir/hr111.py "$D/info" "$D/program.tr" mix 1 2 0 --word64
 ```
 
-The Python adapter validates framing, selects a contiguous slice and maps
-its registers to dense indices. The [Sounio engine](../../tools/ir/information.sio)
+The first report is `Conditional` with r1 retained. The second is
+`Preserved` with an empty list because the second XOR cancels r1.
+Check `program.tr` when changing compiler revisions. Instruction numbers
+and register IDs can change.
+
+The [Python adapter](../../tools/ir/hr111.py) validates framing, selects
+a contiguous slice and maps its registers to dense indices.
+The [Sounio engine](../../tools/ir/information.sio)
 propagates coefficients backward through definitions. It removes the new
 destination before adding source contributions, including repeated registers
 and in-place assignments. The adapter restores the original register IDs,
-constructs collision witnesses and emits Lean obligations. Only the launcher
-and CI gate also run Lean. Unknown produces no claim.
+constructs collision witnesses and writes Lean obligations on request
+(`--lean NEW_FILE`). The two direct calls above only print JSON.
 
 ## Contract
 
@@ -77,8 +94,10 @@ ambiguous functions and invalid intervals fail the command.
 
 Run `bash scripts/ci/hr111_ir_gate.sh` with MADAROS_RAW_BIN set.
 The gate compiles the [fixture](../../tests/fixtures/hr111/words.sio)
-and the HR10 accumulator with its two-stream driver. On the HR10.5 gen1
-and gen2 ELFs the 14 JSON reports were identical. In hr9, instruction
+and the HR10 accumulator with its two-stream driver. The
+[HR-C.3 gen2 replay](../evidence/hr-c3/replay.txt) passed this gate.
+The [test driver](../../scripts/ci/hr111_ir_test.py) checks 14 reports
+on real traces. In `hr9`, instruction
 28 computes r21 from r9 and r20 and yields Conditional for r9 at that
 boundary. Instruction 147 has flags 6 and instruction 14 writes an array.
 Both yield Unknown. No whole-function inference follows.
@@ -92,4 +111,18 @@ an intentionally false doubling witness. The trace parser and backward
 normalization remain tested software outside the proof boundary.
 No energy estimate, physical erasure or thermodynamic bound follows.
 
-See [HR11.2](information-contracts.md) for compiler-checked bitwise function contracts.
+## From a slice to recovery
+
+Use [information contracts](information-contracts.md) for source-level
+checks and generated inverses. A slice report alone cannot authorize
+an inverse or choose storage. For example, the
+[HR12 frame](../../examples/fpga/hr120_recover.sio) uses explicit
+wrapping operations and a separate recoverability contract.
+At fixed x, its output has 512 possible original words per reachable
+value. A nine-bit tag distinguishes them. Recovery also requires the
+matching side word, output order and live frame on the same compute unit.
+The [HR-C.1 audit](../evidence/hr-c1/README.md) shows how changing x
+can return a different word with status zero. The
+[HR-C.3 bootstrap](../evidence/hr-c3/README.md) checks compiler
+reproducibility. The strict science check on that frame
+remains unresolved (`E-SRB-000`).
