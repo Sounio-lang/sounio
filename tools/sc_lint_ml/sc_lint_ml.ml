@@ -1,5 +1,6 @@
 (* sc_lint_ml FILE.scg: print `typed <TYPE>` or `refused <CODE>`.
-   Exit 0 on either verdict; 2 on a malformed file or bad usage.
+   Exit 0 on either verdict; 2 on a malformed file, a natural that a native
+   int cannot hold (resource refusal, ruling R2), or bad usage.
    With SC_LINT_TRACE=1, a refusal also prints to stderr
    the line of lint.ml whose rule raised it, to audit that a code was reached for the
    intended reason (E315 in particular is shared by many rules). *)
@@ -16,6 +17,10 @@ let () =
   match Sys.argv with
   | [| _; path |] ->
     (match Reader.parse (read_file path) with
+     | exception Reader.Unrepresentable lit ->
+       (* R2: resource refusal, never a verdict *)
+       Printf.eprintf "%s: cannot represent natural %s; no verdict\n" path lit;
+       exit 2
      | exception Reader.Malformed msg ->
        Printf.eprintf "%s: malformed: %s\n" path msg;
        exit 2

@@ -30,7 +30,7 @@ let fconcat f g =
 
 let fscale c = function
   | FNone -> FNone
-  | FSome l -> FSome (List.map (fun (s, k) -> (s, c * k)) l)
+  | FSome l -> FSome (List.map (fun (s, k) -> (s, Zint.mul c k)) l)
 
 let ktop = K (Unknown, Unknown, FNone)
 
@@ -43,8 +43,9 @@ let live l =
   List.exists
     (fun (s, c) ->
        if releasing s then
-         List.fold_left (fun acc (s', c') -> if s' = s then acc + c' else acc) 0 l <> 0
-       else c <> 0)
+         not (Zint.is_zero
+                (List.fold_left (fun acc (s', c') -> if s' = s then Zint.add acc c' else acc) Zint.zero l))
+       else not (Zint.is_zero c))
     l
 
 let nonempty = function Known (_ :: _) -> true | _ -> false
@@ -231,7 +232,7 @@ let src_of s = function
 
 let neg = function
   | Num -> Num
-  | K (a, k, f) -> K (a, k, fscale (-1) f)
+  | K (a, k, f) -> K (a, k, fscale (Zint.of_int (-1)) f)
   | _ -> e315 __LINE__
 
 let add ta tb =
@@ -245,9 +246,10 @@ let rec typeof ctx e =
   match e with
   | Lit _ -> Num
   | Knight (s, lo, hi, id) ->
-    if lo > hi then e315 __LINE__;
+    (* R1 (2026-12-20): inverted bounds are refused with E314 *)
+    if Zint.compare_z lo hi > 0 then refuse __LINE__ "E314";
     let h = src_of s id in
-    K (empty, Known [h], FSome [(h, 1)])
+    K (empty, Known [h], FSome [(h, Zint.of_int 1)])
   | Gauss (s, _) -> K (Known [Q s], empty, FSome [])
   | Var x -> (try List.assoc x ctx.gam with Not_found -> e315 __LINE__)
   | Let (x, e1, e2) ->
@@ -522,7 +524,7 @@ let pr_set = function
 
 let pr_form = function
   | FNone -> "?"
-  | FSome l -> "[" ^ String.concat "," (List.map (fun (s, c) -> pr_src s ^ ":" ^ string_of_int c) l) ^ "]"
+  | FSome l -> "[" ^ String.concat "," (List.map (fun (s, c) -> pr_src s ^ ":" ^ Zint.to_string c) l) ^ "]"
 
 let rec pr_ty = function
   | Num -> "num"

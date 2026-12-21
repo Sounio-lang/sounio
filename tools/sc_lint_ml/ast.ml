@@ -13,7 +13,7 @@ type src =
          path tail (the body's own abstract tail), false for a closed path *)
 
 type set = Unknown | Known of src list   (* Known lists are kept sorted, deduplicated *)
-type form = FNone | FSome of (src * int) list   (* raw ordered list *)
+type form = FNone | FSome of (src * Zint.t) list   (* raw ordered list; exact coefficients (R2) *)
 
 type ty =
   | Num
@@ -36,15 +36,15 @@ type contract = NoK | Exact | PreservesNoK
 type ident = Quantity | Io of int * int | Author of int
 
 type expr =
-  | Lit of int
-  | Knight of int * int * int * ident
-  | Gauss of int * int
+  | Lit of Zint.t
+  | Knight of int * Zint.t * Zint.t * ident
+  | Gauss of int * Zint.t
   | Var of string
   | Let of string * expr * expr
   | Add of expr * expr
   | Sub of expr * expr
   | PairE of expr * expr
-  | Scale of int * expr
+  | Scale of Zint.t * expr
   | Mul of int * expr * expr
   | Fst of expr
   | Snd of expr

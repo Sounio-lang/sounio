@@ -1,18 +1,23 @@
 (* Lexer and recursive-descent parser for the wire grammar of section 7.
    A malformed token stream is outside the conformance corpus: it raises
-   [Malformed] and the driver exits with status 2. *)
+   [Malformed] and the driver exits with status 2.
+
+   Coefficient literals (I) are read as exact integers (ruling R2).  Names,
+   keys, nodes and sites (N) are kept as native ints; one that does not fit
+   raises [Unrepresentable], a resource refusal (exit 2, no verdict). *)
 
 open Ast
 
 exception Malformed of string
+exception Unrepresentable of string
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Malformed s)) fmt
 
-type tok = ID of string | NAT of int | STR of string | P of string | EOF
+type tok = ID of string | NAT of string (* decimal digits *) | STR of string | P of string | EOF
 
 let show = function
   | ID s -> s
-  | NAT n -> string_of_int n
+  | NAT n -> n
   | STR s -> "\"" ^ s ^ "\""
   | P s -> s
   | EOF -> "<eof>"
@@ -43,9 +48,7 @@ let lex (s : string) : tok array * string =
       while !j < n && is_digit s.[!j] do incr j done;
       let lit = String.sub s !i (!j - !i) in
       if String.length lit > 1 && lit.[0] = '0' then fail "natural with leading zero: %s" lit;
-      (match int_of_string_opt lit with
-       | Some v -> push (NAT v)
-       | None -> fail "natural out of range: %s" lit);
+      push (NAT lit);
       i := !j
     end else if c = '"' then begin
       let j = ref (!i + 1) in
@@ -94,15 +97,24 @@ let name st =
   | ID s when not (List.mem s reserved) -> advance st; s
   | t -> fail "expected a name, got %s" (show t)
 
+(* N as a native int; refuse to represent rather than wrap. *)
+let native_of_digits lit =
+  match int_of_string_opt lit with
+  | Some v -> v
+  | None -> raise (Unrepresentable lit)
+
 let nat st =
   match peek st with
-  | NAT v -> advance st; v
+  | NAT v -> advance st; native_of_digits v
   | t -> fail "expected a natural, got %s" (show t)
 
+(* I as an exact integer (R2). *)
 let int_lit st =
+  let negative = (peek st = P "-") in
+  if negative then advance st;
   match peek st with
-  | P "-" -> advance st; - (nat st)
-  | _ -> nat st
+  | NAT v -> advance st; Zint.of_digits ~negative v
+  | t -> fail "expected an integer, got %s" (show t)
 
 let str st =
   match peek st with
@@ -118,7 +130,7 @@ let src st =
     let digits = String.sub s 1 (String.length s - 1) in
     if not (String.for_all is_digit digits)
     || (String.length digits > 1 && digits.[0] = '0') then fail "bad source %s" s;
-    let n = int_of_string digits in
+    let n = native_of_digits digits in
     advance st;
     (match s.[0] with
      | 'q' -> Q n
