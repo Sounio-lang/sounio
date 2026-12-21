@@ -1,0 +1,88 @@
+// Backward dependence of one word on the slice-entry registers.
+// Dense register zero is the selected input. Row format: op dst lhs rhs.
+// 1 add, 2 subtract, 3 XOR, 4 load immediate, 5 identity, 0 opaque.
+// At most 32 binary operations: |coefficient| <= 2^32, safe in i64.
+fn unknown() -> i64 with IO {
+    print("Unknown\n")
+    0
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    if arg_count() != 1 { return 2 }
+    let path = get_arg(0)
+    let size = file_size(path)
+    if size <= 0 || size > 512 { return 2 }
+    let raw = read_file(path)
+    if str_len(raw) != size { return 2 }
+    var code: [i64; 128] = [0; 128]
+    var pos: i64 = 0
+    var n: i64 = 0
+    var mode: i64 = 0
+    while pos < size {
+        if n >= 128 { return 2 }
+        var v: i64 = 0
+        var digits: i64 = 0
+        while pos < size {
+            let c = str_char_at(raw, pos)
+            if c < 48 || c > 57 { break }
+            digits = digits + 1
+            if digits > 2 { return 2 }
+            v = v * 10 + c - 48
+            pos = pos + 1
+        }
+        let sep = if n % 4 == 3 { 10 } else { 32 }
+        if v > 96 || digits == 0 || pos >= size || str_char_at(raw, pos) != sep { return 2 }
+        code[n as usize] = v
+        n = n + 1
+        pos = pos + 1
+    }
+    if n % 4 != 0 { return 2 }
+    var coeff: [i64; 97] = [0; 97]
+    coeff[code[(n - 3) as usize] as usize] = 1
+    while n > 0 {
+        n = n - 4
+        let op = code[n as usize]
+        let dst = code[(n + 1) as usize] as usize
+        let a = code[(n + 2) as usize] as usize
+        let b = code[(n + 3) as usize] as usize
+        if op == 0 || op > 5 { return unknown() }
+        let w = coeff[dst]
+        // Kill the new definition before accumulating uses, including aliases.
+        coeff[dst] = 0
+        if w != 0 && op != 4 {
+            if op == 5 {
+                if mode == 3 { coeff[a] = coeff[a] ^ w }
+                else { coeff[a] = coeff[a] + w }
+            } else if op == 3 {
+                if mode == 1 { return unknown() }
+                mode = 3
+                coeff[a] = coeff[a] ^ w
+                coeff[b] = coeff[b] ^ w
+            } else {
+                if mode == 3 { return unknown() }
+                mode = 1
+                coeff[a] = coeff[a] + w
+                if op == 1 { coeff[b] = coeff[b] + w }
+                else { coeff[b] = coeff[b] - w }
+            }
+        }
+    }
+    var side = false
+    for i in 1..97 {
+        if coeff[i as usize] != 0 { side = true }
+    }
+    if coeff[0] % 2 == 0 { print("Erased") }
+    else if side { print("Conditional") }
+    else { print("Preserved") }
+    if mode == 3 { print(" xor") } else { print(" affine") }
+    for j in 0..97 {
+        if j == 0 || coeff[j as usize] != 0 {
+            print(" ")
+            print_int(j)
+            print("=")
+            print_int(coeff[j as usize])
+        }
+    }
+    print("\n")
+    0
+}

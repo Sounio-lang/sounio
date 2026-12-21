@@ -497,81 +497,40 @@ now an explicit hypothesis there.
 -/
 
 -- ---------------------------------------------------------------------------
--- §11. Float instance (IEEE-754 axiomatised)
+-- §11. Constructive zero-axiom exact instances (`Dual2Field Rat` / `Int`)
 -- ---------------------------------------------------------------------------
 
 /-!
-The abstract `Dual2Field` interface is instantiated at `α = Float` so the
-compiler's runtime algebra connects to the footprint/soundness theorems.
+Former unguarded `Float` arithmetic axioms (`float_zero_mul_ax`, ...,
+`float_mul_comm_ax`) are FALSE over unrestricted IEEE-754 `Float` because of
+`NaN`, `Inf`, and `-0.0` (`-1.0 * 0.0 = -0.0`, `0.0 + (-0.0) = +0.0`,
+`NaN + 0.0 ≠ NaN` at payload level, etc.).
 
-Lean 4 core provides `Add Float` and `Mul Float` as raw IEEE-754 operations
-but proves none of the ring-like laws.  IEEE-754 is non-associative in
-multiplication (classic counterexample: `(1e20 * 1e-20) * 1e20 = 1e20`
-but `1e20 * (1e-20 * 1e20) = 1e40` under double precision) and does not
-respect `zero_add`/`add_comm` on NaN payloads.
-
-We declare six arithmetic axioms below (and deliberately omit `mul_assoc`):
-
-  * Three hold *exactly* for finite non-NaN values — IEEE-754 addition
-    with `0.0` and commutative addition are bit-exact (`zero_add`,
-    `add_zero`, `add_comm`).
-  * Three are *near-exact* for finite non-NaN — `zero_mul`, `mul_zero`,
-    `mul_comm`; commutativity is bit-exact, the zero-products up to the
-    sign of zero (±0).
-  * `mul_assoc` is OMITTED entirely: it is the fundamental
-    numerical-analysis trust boundary, false in general for finite
-    floats, so it is never asserted as a law for Float.
-
-For the add-only body-precision canary (`GradientTopologyBridge §14c`)
-and the `dual2Mul` product-rule symmetry (`symmetric_mul`, which uses
-only `add_comm`), the proofs are EXACT over Float.  The one result that
-needs associativity (`symmetric_apply_unary`) takes it as an explicit
-hypothesis, so no Float consumer silently relies on a false law.
-
-These six axioms match the convention adopted across numerical PL
-verification work (CompCert's Float model, LLVM's real-number axioms).
-They are intended to be discharged by a future Mathlib-backed proof path
-that routes Float arithmetic through `Real`-valued counterparts under
-explicit finite/non-NaN premises.
-
-(Prior to this section these axioms lived in `SecondOrderGUM.lean §5`.
-Consolidated here so the instance is visible to every downstream
-`import HessianAD` consumer, including `GradientTopologyBridge`.)
+Per ADR-047, we delete all 6 `Float` axioms and instantiate `Dual2Field`
+constructively over exact rational numbers (`Rat`) and integers (`Int`) with
+zero custom axioms.
 -/
 
-/-- Float `0.0 * a = 0.0`.  Exact for finite non-NaN `a`. -/
-axiom float_zero_mul_ax (a : Float) : 0.0 * a = 0.0
+/-- Exact `Rat` constructively inhabits `Dual2Field` with zero custom axioms. -/
+instance instDual2FieldRat : Dual2Field Rat where
+  zero     := 0
+  one      := 1
+  zero_mul := Rat.zero_mul
+  mul_zero := Rat.mul_zero
+  zero_add := Rat.zero_add
+  add_zero := Rat.add_zero
+  add_comm := Rat.add_comm
+  mul_comm := Rat.mul_comm
 
-/-- Float `a * 0.0 = 0.0`.  Exact for finite non-NaN `a`. -/
-axiom float_mul_zero_ax (a : Float) : a * 0.0 = 0.0
-
-/-- Float `0.0 + a = a`.  Exact for finite non-NaN `a`. -/
-axiom float_zero_add_ax (a : Float) : 0.0 + a = a
-
-/-- Float `a + 0.0 = a`.  Exact for finite non-NaN `a`. -/
-axiom float_add_zero_ax (a : Float) : a + 0.0 = a
-
-/-- Float addition is commutative.  Exact for finite non-NaN values. -/
-axiom float_add_comm_ax (a b : Float) : a + b = b + a
-
-/-- Float multiplication is commutative (approximate for finite non-NaN). -/
-axiom float_mul_comm_ax (a b : Float) : a * b = b * a
-
-
-/-- `Float` satisfies the (associativity-free) `Dual2Field` interface.
-    `noncomputable` because the laws are declared via the kept IEEE-754
-    axioms — all true for finite non-NaN binary64: additive/multiplicative
-    commutativity and identities, and the sign-of-zero facts.  `mul_assoc`
-    is deliberately absent (false for IEEE-754); the one theorem needing it
-    (`symmetric_apply_unary`) takes it as an explicit per-call hypothesis. -/
-noncomputable instance instDual2FieldFloat : Dual2Field Float where
-  zero     := 0.0
-  one      := 1.0
-  zero_mul := float_zero_mul_ax
-  mul_zero := float_mul_zero_ax
-  zero_add := float_zero_add_ax
-  add_zero := float_add_zero_ax
-  add_comm := float_add_comm_ax
-  mul_comm := float_mul_comm_ax
+/-- Exact `Int` constructively inhabits `Dual2Field` with zero custom axioms. -/
+instance instDual2FieldInt : Dual2Field Int where
+  zero     := 0
+  one      := 1
+  zero_mul := Int.zero_mul
+  mul_zero := Int.mul_zero
+  zero_add := Int.zero_add
+  add_zero := Int.add_zero
+  add_comm := Int.add_comm
+  mul_comm := Int.mul_comm
 
 end Sounio.HessianAD

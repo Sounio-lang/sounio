@@ -37,6 +37,7 @@ pub enum GpuParamRole {
     GpuRoleScalarF64,
     GpuRoleSliceIn,
     GpuRoleSliceOut,
+    GpuRoleScalarI64,
 }
 
 // Why a kernel did not get a plan. `GpuPlanOk` is the only success value.
@@ -115,6 +116,7 @@ pub fn gpu_param_plan_ptx_type(role: GpuParamRole) -> string {
     match role {
         GpuParamRole::GpuRoleScalarF64 => "f64",
         GpuParamRole::GpuRoleExtent => "s64",
+        GpuParamRole::GpuRoleScalarI64 => "s64",
         GpuParamRole::GpuRoleSliceIn => "u64",
         GpuParamRole::GpuRoleSliceOut => "u64",
         GpuParamRole::GpuRoleNone => "u64",
@@ -128,6 +130,7 @@ pub fn gpu_param_plan_abi_type(role: GpuParamRole) -> string {
     match role {
         GpuParamRole::GpuRoleScalarF64 => "f64",
         GpuParamRole::GpuRoleExtent => "u64",
+        GpuParamRole::GpuRoleScalarI64 => "s64",
         GpuParamRole::GpuRoleSliceIn => "u64",
         GpuParamRole::GpuRoleSliceOut => "u64",
         GpuParamRole::GpuRoleNone => "u64",
@@ -178,9 +181,74 @@ fn gpu_param_plan_is_output_slice(kernel: &GpuKernelIr, param_idx: i64) -> bool 
     return gpu_param_plan_reg_reaches_store(kernel, reg, gpu_param_plan_walk_depth())
 }
 
+var GPU_PARAM_REV_NAMES: [i8; 8192] = [0; 8192]
+var GPU_PARAM_REV_LENS: [i64; 64] = [0; 64]
+var GPU_PARAM_REV_COUNT: i64 = 0
+
+pub fn gpu_param_plan_mark_reversible(name: Name) with Mut, Panic {
+    if name.len <= 0 || GPU_PARAM_REV_COUNT >= 64 { return }
+    var i: i64 = 0
+    while i < GPU_PARAM_REV_COUNT {
+        if GPU_PARAM_REV_LENS[i as usize] == name.len {
+            let base = i * 128
+            var eq = true
+            var j: i64 = 0
+            while j < name.len && j < 128 {
+                if GPU_PARAM_REV_NAMES[(base + j) as usize] != name.buf[j as usize] {
+                    eq = false
+                    break
+                }
+                j = j + 1
+            }
+            if eq { return }
+        }
+        i = i + 1
+    }
+    let idx = GPU_PARAM_REV_COUNT
+    let base = idx * 128
+    var k: i64 = 0
+    while k < name.len && k < 128 {
+        GPU_PARAM_REV_NAMES[(base + k) as usize] = name.buf[k as usize]
+        k = k + 1
+    }
+    GPU_PARAM_REV_LENS[idx as usize] = k
+    GPU_PARAM_REV_COUNT = idx + 1
+}
+
+fn gpu_param_plan_name_is_rev_inv_prefix(name: Name) -> bool {
+    // "__rev_inv$" (10 bytes)
+    if name.len < 10 { return false }
+    name.buf[0] == 95 as i8 && name.buf[1] == 95 as i8 && name.buf[2] == 114 as i8 &&
+    name.buf[3] == 101 as i8 && name.buf[4] == 118 as i8 && name.buf[5] == 95 as i8 &&
+    name.buf[6] == 105 as i8 && name.buf[7] == 110 as i8 && name.buf[8] == 118 as i8 &&
+    name.buf[9] == 36 as i8
+}
+
+pub fn gpu_param_plan_is_reversible(name: Name) -> bool with Mut {
+    if gpu_param_plan_name_is_rev_inv_prefix(name) { return true }
+    var i: i64 = 0
+    while i < GPU_PARAM_REV_COUNT {
+        if GPU_PARAM_REV_LENS[i as usize] == name.len {
+            let base = i * 128
+            var eq = true
+            var j: i64 = 0
+            while j < name.len && j < 128 {
+                if GPU_PARAM_REV_NAMES[(base + j) as usize] != name.buf[j as usize] {
+                    eq = false
+                    break
+                }
+                j = j + 1
+            }
+            if eq { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
 // Build the plan. Returns `(plan, refusal)`; the plan is only meaningful when
 // the refusal is `GpuPlanOk`.
-pub fn gpu_param_plan_build(kernel: &GpuKernelIr) -> (GpuParamPlan, GpuParamRefusal) {
+pub fn gpu_param_plan_build(kernel: &GpuKernelIr) -> (GpuParamPlan, GpuParamRefusal) with Mut {
     var plan = gpu_param_plan_new()
     if kernel.param_count <= 0 {
         return (plan, GpuParamRefusal::GpuPlanNoExtent)
@@ -190,18 +258,25 @@ pub fn gpu_param_plan_build(kernel: &GpuKernelIr) -> (GpuParamPlan, GpuParamRefu
     }
 
     plan.count = kernel.param_count
+    let is_rev = gpu_param_plan_is_reversible(kernel.kernel_name)
 
     // Pass 1: classify by type. The extent is the first i64 parameter, wherever
     // it sits: `saxpy(a: f64, n: i64)` is a real kernel in the corpus, so an
     // ordering rule would refuse shapes the emitter already handles.
+    // Reversible kernels (ADR-037) allow additional scalar_i64 parameters after
+    // the leading extent; non-reversible kernels still refuse multiple extents.
     var extents: i64 = 0
     var i: i64 = 0
     while i < kernel.param_count {
         let ty = kernel.params[i as usize].ty
         if ty == GpuType::GpuI64 || ty == GpuType::GpuU64 {
-            extents = extents + 1
-            plan.roles[i as usize] = GpuParamRole::GpuRoleExtent
-            if plan.extent_idx < 0 { plan.extent_idx = i }
+            if is_rev && extents >= 1 {
+                plan.roles[i as usize] = GpuParamRole::GpuRoleScalarI64
+            } else {
+                extents = extents + 1
+                plan.roles[i as usize] = GpuParamRole::GpuRoleExtent
+                if plan.extent_idx < 0 { plan.extent_idx = i }
+            }
         } else if ty == GpuType::GpuF64 {
             plan.roles[i as usize] = GpuParamRole::GpuRoleScalarF64
         } else if ty == GpuType::GpuPtr {
@@ -259,6 +334,7 @@ pub fn gpu_param_plan_describe(plan: GpuParamPlan) -> string {
         match plan.roles[i as usize] {
             GpuParamRole::GpuRoleExtent => out = out ++ "extent",
             GpuParamRole::GpuRoleScalarF64 => out = out ++ "scalar_f64",
+            GpuParamRole::GpuRoleScalarI64 => out = out ++ "scalar_i64",
             GpuParamRole::GpuRoleSliceIn => out = out ++ "slice_in",
             GpuParamRole::GpuRoleSliceOut => out = out ++ "slice_out",
             GpuParamRole::GpuRoleNone => out = out ++ "none",

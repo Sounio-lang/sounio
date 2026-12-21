@@ -52,6 +52,7 @@ let EG_OP_FDIV: i64 = 11
 let EG_OP_FNEG: i64 = 12
 let EG_OP_MEASURE: i64 = 13
 let EG_OP_COMBINE: i64 = 14
+let EG_OP_NORM_SQ: i64 = 15
 
 // Cost model constants
 let EG_COST_CONST: i64 = 1
@@ -1201,6 +1202,7 @@ pub(crate) fn eg_op_name_hash(op: i64) -> i64 {
     if op == EG_OP_FNEG { return 1200 }
     if op == EG_OP_MEASURE { return 1300 }
     if op == EG_OP_COMBINE { return 1400 }
+    if op == EG_OP_NORM_SQ { return 1500 }
     0
 }
 
@@ -1598,6 +1600,17 @@ pub fn eg_small_add_var(ctx: &! EgSmallContext, var_id: i64) -> i64 with Mut, Di
     eg_small_add_node(ctx, node)
 }
 
+pub fn eg_small_add_unop(ctx: &! EgSmallContext, op: i64, child: i64) -> i64 with Mut, Div, Panic {
+    let node = EgNode {
+        op:          op,
+        children:    [child, EG_INVALID, EG_INVALID, EG_INVALID],
+        child_count: 1,
+        value:       0,
+        eclass_id:   EG_INVALID,
+    }
+    eg_small_add_node(ctx, node)
+}
+
 pub fn eg_small_add_binop(ctx: &! EgSmallContext, op: i64, lhs: i64, rhs: i64) -> i64 with Mut, Div, Panic {
     let node = EgNode {
         op:          op,
@@ -1867,6 +1880,285 @@ fn ir_can_reassociate_triple(bits: i64, i: i64, j: i64, k: i64) -> bool with Mut
 }
 
 // ---------------------------------------------------------------------------
+// Structure-constant-table certified selective reassociation (ADR-045, strategy 3)
+// ---------------------------------------------------------------------------
+var EG_SC_DIM: i64 = 0
+var EG_SC_COEFF: [i64; 256] = [0; 256]
+var EG_SC_TARGET: [i64; 256] = [0; 256]
+
+fn eg_sc_cd_sigma(dim: i64, i: i64, j: i64) -> i64 with Mut, Div {
+    var sign: i64 = 1
+    var half: i64 = dim / 2
+    var ii: i64 = i
+    var jj: i64 = j
+    while half >= 1 {
+        if ii < half && jj < half {
+            // stays in lower half
+        } else if ii < half && jj >= half {
+            let ni = jj - half
+            let nj = ii
+            ii = ni
+            jj = nj
+        } else if ii >= half && jj < half {
+            if jj != 0 { sign = 0 - sign }
+            ii = ii - half
+        } else {
+            let d = jj - half
+            let b = ii - half
+            if d == 0 { sign = 0 - sign }
+            ii = d
+            jj = b
+        }
+        half = half / 2
+    }
+    sign
+}
+
+pub fn eg_sc_reset(dim: i64) with Mut, Panic {
+    var d = dim
+    if d < 0 { d = 0 }
+    if d > 16 { d = 16 }
+    EG_SC_DIM = d
+    var idx: i64 = 0
+    while idx < 256 {
+        EG_SC_COEFF[idx as usize] = 0
+        EG_SC_TARGET[idx as usize] = 0
+        idx = idx + 1
+    }
+}
+
+pub fn eg_sc_set_rule(i: i64, j: i64, coeff: i64, target: i64) with Mut, Panic {
+    if i >= 0 && i < 16 && j >= 0 && j < 16 && target >= 0 && target < 16 {
+        let idx = i * 16 + j
+        EG_SC_COEFF[idx as usize] = coeff
+        EG_SC_TARGET[idx as usize] = target
+    }
+}
+
+pub fn eg_sc_load_cayley_dickson(bits: i64) with Mut, Panic, Div {
+    if bits < 0 || bits > 4 {
+        eg_sc_reset(0)
+        return
+    }
+    let dim = 1 << bits
+    eg_sc_reset(dim)
+    var i: i64 = 0
+    while i < dim {
+        var j: i64 = 0
+        while j < dim {
+            let idx = i * 16 + j
+            EG_SC_COEFF[idx as usize] = eg_sc_cd_sigma(dim, i, j)
+            EG_SC_TARGET[idx as usize] = i ^ j
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+pub fn eg_sc_q_prod(qa: i64, qb: i64) -> i64 with Mut, Panic {
+    if qa < 0 || qb < 0 || EG_SC_DIM <= 0 { return 0 - 1 }
+    var out: i64 = 0
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        if ((qa >> i) & 1) == 1 {
+            var j: i64 = 0
+            while j < EG_SC_DIM {
+                if ((qb >> j) & 1) == 1 {
+                    let idx = i * 16 + j
+                    if EG_SC_COEFF[idx as usize] != 0 {
+                        let tk = EG_SC_TARGET[idx as usize]
+                        if tk >= 0 && tk < 16 {
+                            out = out | (1 << tk)
+                        }
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn eg_sc_triple_associative(i: i64, j: i64, k: i64) -> bool with Mut, Panic {
+    if EG_SC_DIM <= 0 || i < 0 || i >= EG_SC_DIM || j < 0 || j >= EG_SC_DIM || k < 0 || k >= EG_SC_DIM {
+        return false
+    }
+    let cij = EG_SC_COEFF[(i * 16 + j) as usize]
+    let tij = EG_SC_TARGET[(i * 16 + j) as usize]
+    let lc = if cij == 0 { 0 } else { cij * EG_SC_COEFF[(tij * 16 + k) as usize] }
+    let lt = if cij == 0 { 0 } else { EG_SC_TARGET[(tij * 16 + k) as usize] }
+
+    let cjk = EG_SC_COEFF[(j * 16 + k) as usize]
+    let tjk = EG_SC_TARGET[(j * 16 + k) as usize]
+    let rc = if cjk == 0 { 0 } else { cjk * EG_SC_COEFF[(i * 16 + tjk) as usize] }
+    let rt = if cjk == 0 { 0 } else { EG_SC_TARGET[(i * 16 + tjk) as usize] }
+
+    if lc == 0 && rc == 0 { return true }
+    lc == rc && lt == rt
+}
+
+pub fn eg_sc_q_triple_associative(qa: i64, qb: i64, qc: i64) -> bool with Mut, Panic {
+    if qa < 0 || qb < 0 || qc < 0 || EG_SC_DIM <= 0 { return false }
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        if ((qa >> i) & 1) == 1 {
+            var j: i64 = 0
+            while j < EG_SC_DIM {
+                if ((qb >> j) & 1) == 1 {
+                    var k: i64 = 0
+                    while k < EG_SC_DIM {
+                        if ((qc >> k) & 1) == 1 {
+                            if !eg_sc_triple_associative(i, j, k) { return false }
+                        }
+                        k = k + 1
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn eg_sc_sum2_at(m: i64, t1: i64, c1: i64, t2: i64, c2: i64) -> i64 {
+    var acc: i64 = 0
+    if c1 != 0 && t1 == m { acc = acc + c1 }
+    if c2 != 0 && t2 == m { acc = acc + c2 }
+    acc
+}
+
+fn eg_sc_sum4_at(m: i64, t1: i64, c1: i64, t2: i64, c2: i64, t3: i64, c3: i64, t4: i64, c4: i64) -> i64 {
+    var acc: i64 = 0
+    if c1 != 0 && t1 == m { acc = acc + c1 }
+    if c2 != 0 && t2 == m { acc = acc + c2 }
+    if c3 != 0 && t3 == m { acc = acc + c3 }
+    if c4 != 0 && t4 == m { acc = acc + c4 }
+    acc
+}
+
+// Constructive ADR-047 structure-constant check for polarized alternativity
+// (Artin/Moufang boundary: satisfied by R, C, H, O; violated by S_16).
+pub fn eg_sc_is_polarized_alternative() -> bool with Mut, Panic {
+    if EG_SC_DIM != 1 && EG_SC_DIM != 2 && EG_SC_DIM != 4 && EG_SC_DIM != 8 {
+        return false
+    }
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        var j: i64 = 0
+        while j < EG_SC_DIM {
+            let cij = EG_SC_COEFF[(i * 16 + j) as usize]
+            let tij = EG_SC_TARGET[(i * 16 + j) as usize]
+            let cji = EG_SC_COEFF[(j * 16 + i) as usize]
+            let tji = EG_SC_TARGET[(j * 16 + i) as usize]
+            var k: i64 = 0
+            while k < EG_SC_DIM {
+                // Polarized left alternativity: (ei*ej)*ek + (ej*ei)*ek == ei*(ej*ek) + ej*(ei*ek)
+                let lc1 = if cij == 0 { 0 } else { cij * EG_SC_COEFF[(tij * 16 + k) as usize] }
+                let lt1 = if cij == 0 { 0 } else { EG_SC_TARGET[(tij * 16 + k) as usize] }
+                let lc2 = if cji == 0 { 0 } else { cji * EG_SC_COEFF[(tji * 16 + k) as usize] }
+                let lt2 = if cji == 0 { 0 } else { EG_SC_TARGET[(tji * 16 + k) as usize] }
+                let cjk = EG_SC_COEFF[(j * 16 + k) as usize]
+                let tjk = EG_SC_TARGET[(j * 16 + k) as usize]
+                let cik = EG_SC_COEFF[(i * 16 + k) as usize]
+                let tik = EG_SC_TARGET[(i * 16 + k) as usize]
+                let rc1 = if cjk == 0 { 0 } else { cjk * EG_SC_COEFF[(i * 16 + tjk) as usize] }
+                let rt1 = if cjk == 0 { 0 } else { EG_SC_TARGET[(i * 16 + tjk) as usize] }
+                let rc2 = if cik == 0 { 0 } else { cik * EG_SC_COEFF[(j * 16 + tik) as usize] }
+                let rt2 = if cik == 0 { 0 } else { EG_SC_TARGET[(j * 16 + tik) as usize] }
+                if eg_sc_sum2_at(lt1, lt1, lc1, lt2, lc2) != eg_sc_sum2_at(lt1, rt1, rc1, rt2, rc2) { return false }
+                if eg_sc_sum2_at(lt2, lt1, lc1, lt2, lc2) != eg_sc_sum2_at(lt2, rt1, rc1, rt2, rc2) { return false }
+                if eg_sc_sum2_at(rt1, lt1, lc1, lt2, lc2) != eg_sc_sum2_at(rt1, rt1, rc1, rt2, rc2) { return false }
+                if eg_sc_sum2_at(rt2, lt1, lc1, lt2, lc2) != eg_sc_sum2_at(rt2, rt1, rc1, rt2, rc2) { return false }
+
+                // Polarized right alternativity: (ek*ei)*ej + (ek*ej)*ei == ek*(ei*ej) + ek*(ej*ei)
+                let cki = EG_SC_COEFF[(k * 16 + i) as usize]
+                let tki = EG_SC_TARGET[(k * 16 + i) as usize]
+                let ckj = EG_SC_COEFF[(k * 16 + j) as usize]
+                let tkj = EG_SC_TARGET[(k * 16 + j) as usize]
+                let rlc1 = if cki == 0 { 0 } else { cki * EG_SC_COEFF[(tki * 16 + j) as usize] }
+                let rlt1 = if cki == 0 { 0 } else { EG_SC_TARGET[(tki * 16 + j) as usize] }
+                let rlc2 = if ckj == 0 { 0 } else { ckj * EG_SC_COEFF[(tkj * 16 + i) as usize] }
+                let rlt2 = if ckj == 0 { 0 } else { EG_SC_TARGET[(tkj * 16 + i) as usize] }
+                let rrc1 = if cij == 0 { 0 } else { cij * EG_SC_COEFF[(k * 16 + tij) as usize] }
+                let rrt1 = if cij == 0 { 0 } else { EG_SC_TARGET[(k * 16 + tij) as usize] }
+                let rrc2 = if cji == 0 { 0 } else { cji * EG_SC_COEFF[(k * 16 + tji) as usize] }
+                let rrt2 = if cji == 0 { 0 } else { EG_SC_TARGET[(k * 16 + tji) as usize] }
+                if eg_sc_sum2_at(rlt1, rlt1, rlc1, rlt2, rlc2) != eg_sc_sum2_at(rlt1, rrt1, rrc1, rrt2, rrc2) { return false }
+                if eg_sc_sum2_at(rlt2, rlt1, rlc1, rlt2, rlc2) != eg_sc_sum2_at(rlt2, rrt1, rrc1, rrt2, rrc2) { return false }
+                if eg_sc_sum2_at(rrt1, rlt1, rlc1, rlt2, rlc2) != eg_sc_sum2_at(rrt1, rrt1, rrc1, rrt2, rrc2) { return false }
+                if eg_sc_sum2_at(rrt2, rlt1, rlc1, rlt2, rlc2) != eg_sc_sum2_at(rrt2, rrt1, rrc1, rrt2, rrc2) { return false }
+                k = k + 1
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Constructive ADR-047 check for Degen/Hurwitz norm multiplicativity:
+// polarized alternative + unitary basis multiplication + zero 2-sparse zero-divisors.
+pub fn eg_sc_is_norm_multiplicative() -> bool with Mut, Panic {
+    if !eg_sc_is_polarized_alternative() { return false }
+    var i: i64 = 0
+    while i < EG_SC_DIM {
+        var j: i64 = 0
+        while j < EG_SC_DIM {
+            let c = EG_SC_COEFF[(i * 16 + j) as usize]
+            let t = EG_SC_TARGET[(i * 16 + j) as usize]
+            if (c != 1 && c != (0 - 1)) || t < 0 || t >= EG_SC_DIM { return false }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    var a: i64 = 1
+    while a < EG_SC_DIM {
+        var b: i64 = a + 1
+        while b < EG_SC_DIM {
+            var c: i64 = 1
+            while c < EG_SC_DIM {
+                var d: i64 = c + 1
+                while d < EG_SC_DIM {
+                    let cac = EG_SC_COEFF[(a * 16 + c) as usize]
+                    let tac = EG_SC_TARGET[(a * 16 + c) as usize]
+                    let cad = EG_SC_COEFF[(a * 16 + d) as usize]
+                    let tad = EG_SC_TARGET[(a * 16 + d) as usize]
+                    let cbc = EG_SC_COEFF[(b * 16 + c) as usize]
+                    let tbc = EG_SC_TARGET[(b * 16 + c) as usize]
+                    let cbd = EG_SC_COEFF[(b * 16 + d) as usize]
+                    let tbd = EG_SC_TARGET[(b * 16 + d) as usize]
+                    var s1: i64 = 0 - 1
+                    while s1 <= 1 {
+                        var s2: i64 = 0 - 1
+                        while s2 <= 1 {
+                            let w1 = cac
+                            let w2 = s2 * cad
+                            let w3 = s1 * cbc
+                            let w4 = s1 * s2 * cbd
+                            if eg_sc_sum4_at(tac, tac, w1, tad, w2, tbc, w3, tbd, w4) == 0
+                                && eg_sc_sum4_at(tad, tac, w1, tad, w2, tbc, w3, tbd, w4) == 0
+                                && eg_sc_sum4_at(tbc, tac, w1, tad, w2, tbc, w3, tbd, w4) == 0
+                                && eg_sc_sum4_at(tbd, tac, w1, tad, w2, tbc, w3, tbd, w4) == 0 {
+                                return false
+                            }
+                            s2 = s2 + 2
+                        }
+                        s1 = s1 + 2
+                    }
+                    d = d + 1
+                }
+                c = c + 1
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Q certificate (basis support) — the second anti-garbling certificate, as e-graph
 // engineering. Masks are over at most 16 lanes (sedenions); -1 means "no certificate".
 // Lean: EpistemicEffectsNSA.lean — qCovers_vadd (union), qCovers_cdMul (product),
@@ -1925,7 +2217,7 @@ pub fn eg_small_q_of_class(ctx: &! EgSmallContext, eclass: i64, depth: i64) -> i
             } else if node.op == EG_OP_FMUL && node.child_count >= 2 {
                 let ql = eg_small_q_of_class(ctx, node.children[0], depth - 1)
                 let qr = eg_small_q_of_class(ctx, node.children[1], depth - 1)
-                let q = eg_q_prod(ql, qr)
+                let q = if ctx.reassoc_strategy == 3 || ctx.reassoc_strategy == 4 { eg_sc_q_prod(ql, qr) } else { eg_q_prod(ql, qr) }
                 if q >= 0 { return q }
             }
         }
@@ -2062,6 +2354,11 @@ pub fn eg_small_saturate_float(ctx: &! EgSmallContext) -> i64 with Mut, Div, Pan
                                     let qb = eg_small_q_of_class(ctx, inner.children[1], 8)
                                     let qc = eg_small_q_of_class(ctx, mul_rhs, 8)
                                     allow = eg_q_triple_associative(ctx.cd_bits, qa, qb, qc)
+                                } else if ctx.reassoc_strategy == 3 || ctx.reassoc_strategy == 4 {
+                                    let qa = eg_small_q_of_class(ctx, inner.children[0], 8)
+                                    let qb = eg_small_q_of_class(ctx, inner.children[1], 8)
+                                    let qc = eg_small_q_of_class(ctx, mul_rhs, 8)
+                                    allow = eg_sc_q_triple_associative(qa, qb, qc)
                                 }
                                 if allow {
                                     let bc = eg_small_add_binop(ctx, EG_OP_FMUL, inner.children[1], mul_rhs)
@@ -2080,6 +2377,72 @@ pub fn eg_small_saturate_float(ctx: &! EgSmallContext) -> i64 with Mut, Div, Pan
                         }
                         j = j + 1
                     }
+                    // ADR-047 Moufang middle identity: (x * y) * (z * x) -> x * ((y * z) * x)
+                    if ctx.reassoc_strategy == 4 && eg_sc_is_polarized_alternative() {
+                        var jl: i64 = 0
+                        while jl < ctx.node_count {
+                            let lnode = ctx.nodes[jl as usize]
+                            if lnode.op == EG_OP_FMUL && lnode.child_count >= 2
+                                && eg_small_find(ctx, lnode.eclass_id) == eg_small_find(ctx, mul_lhs) {
+                                var jr: i64 = 0
+                                while jr < ctx.node_count {
+                                    let rnode = ctx.nodes[jr as usize]
+                                    if rnode.op == EG_OP_FMUL && rnode.child_count >= 2
+                                        && eg_small_find(ctx, rnode.eclass_id) == eg_small_find(ctx, mul_rhs) {
+                                        let x1 = lnode.children[0]
+                                        let y  = lnode.children[1]
+                                        let z  = rnode.children[0]
+                                        let x2 = rnode.children[1]
+                                        if eg_small_find(ctx, x1) == eg_small_find(ctx, x2) {
+                                            let yz = eg_small_add_binop(ctx, EG_OP_FMUL, y, z)
+                                            if yz != EG_INVALID {
+                                                let yz_x = eg_small_add_binop(ctx, EG_OP_FMUL, yz, x1)
+                                                if yz_x != EG_INVALID {
+                                                    let rhs_mf = eg_small_add_binop(ctx, EG_OP_FMUL, x1, yz_x)
+                                                    if rhs_mf != EG_INVALID {
+                                                        let ne = eg_small_find(ctx, node.eclass_id)
+                                                        let re = eg_small_find(ctx, rhs_mf)
+                                                        if eg_small_union(ctx, ne, re) {
+                                                            merges = merges + 1
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    jr = jr + 1
+                                }
+                            }
+                            jl = jl + 1
+                        }
+                    }
+                }
+            }
+
+            // ADR-047 Degen norm factoring: norm_sq(x * y) -> norm_sq(x) * norm_sq(y)
+            if ctx.allow_inexact_reassoc && ctx.reassoc_strategy == 4
+                && node.op == EG_OP_NORM_SQ && node.child_count >= 1
+                && eg_sc_is_norm_multiplicative() {
+                let arg_canon = eg_small_find(ctx, node.children[0])
+                var jm: i64 = 0
+                while jm < ctx.node_count {
+                    let mnode = ctx.nodes[jm as usize]
+                    if mnode.op == EG_OP_FMUL && mnode.child_count >= 2
+                        && eg_small_find(ctx, mnode.eclass_id) == arg_canon {
+                        let nx = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mnode.children[0])
+                        let ny = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mnode.children[1])
+                        if nx != EG_INVALID && ny != EG_INVALID {
+                            let prod = eg_small_add_binop(ctx, EG_OP_FMUL, nx, ny)
+                            if prod != EG_INVALID {
+                                let ne = eg_small_find(ctx, node.eclass_id)
+                                let pe = eg_small_find(ctx, prod)
+                                if eg_small_union(ctx, ne, pe) {
+                                    merges = merges + 1
+                                }
+                            }
+                        }
+                    }
+                    jm = jm + 1
                 }
             }
 
@@ -3717,6 +4080,108 @@ fn test_eg_q_mask_algebra() -> bool with Mut, Div, Panic {
     p12 && p124 && unit && uni && topl && topr && real3 && fano && nfano && unk
 }
 
+// T91 — ADR-045 certified_selective on Sedenions S16 allows reassociating an
+// associative sub-support (quaternion subalgebra {e_0, e_3, e_9, e_10}: (e3*e9)*e10).
+fn test_eg_sc_sedenion_subsupport_allows_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(4)
+    let e3    = eg_small_add_basis_var(ctx, 1, 3)
+    let e9    = eg_small_add_basis_var(ctx, 2, 9)
+    let e10   = eg_small_add_basis_var(ctx, 3, 10)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e3, e9)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e10)
+    let merges = eg_small_saturate_float(ctx)
+    merges > 0
+}
+fn test_eg_sc_sedenion_subsupport_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 4)
+    return test_eg_sc_sedenion_subsupport_allows_inner(&! ctx)
+}
+
+// T92 — ADR-045 certified_selective on Sedenions S16 blocks non-associative
+// triples such as (e1 * e10) * e4 (where [e1, e10, e4] != 0).
+fn test_eg_sc_sedenion_nonassoc_blocks_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(4)
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e10   = eg_small_add_basis_var(ctx, 2, 10)
+    let e4    = eg_small_add_basis_var(ctx, 3, 4)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e10)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e4)
+    let merges = eg_small_saturate_float(ctx)
+    merges == 0
+}
+fn test_eg_sc_sedenion_nonassoc_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 4)
+    return test_eg_sc_sedenion_nonassoc_blocks_inner(&! ctx)
+}
+
+// T93 — ADR-045 certified_selective detects a single sign flip in an 8D structure-constant
+// table (corrupting e1*e2 = +e3 to -e3 breaks associativity of Fano line (e1*e2)*e3).
+fn test_eg_sc_corrupted_table_blocks_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(3)
+    eg_sc_set_rule(1, 2, 0 - 1, 3)  // sign flip at (1, 2) -> -e3
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e2    = eg_small_add_basis_var(ctx, 2, 2)
+    let e3    = eg_small_add_basis_var(ctx, 3, 3)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e3)
+    let merges = eg_small_saturate_float(ctx)
+    merges == 0
+}
+fn test_eg_sc_corrupted_table_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(3, 3)
+    return test_eg_sc_corrupted_table_blocks_inner(&! ctx)
+}
+
+// T94 — ADR-047 moufang_certified on Octonions O8: blocks general associativity on non-Fano
+// (e1, e2, e4), permits Moufang middle (e1*e2)*(e4*e1) -> e1*((e2*e4)*e1), and permits
+// Degen norm factoring norm_sq(e1*e2) -> norm_sq(e1)*norm_sq(e2).
+fn test_eg_sc_octonion_moufang_and_norm_allows_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(3)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e4 = eg_small_add_basis_var(ctx, 3, 4)
+    let e1_e2 = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let lhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1_e2, e4)
+    let e2_e4 = eg_small_add_binop(ctx, EG_OP_FMUL, e2, e4)
+    let rhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2_e4)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e4, e1)
+    let mf_root = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let mf_inner = eg_small_add_binop(ctx, EG_OP_FMUL, e2_e4, e1)
+    let mf_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, e1, mf_inner)
+    let norm_lhs = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    let n_e1 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e1)
+    let n_e2 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e2)
+    let norm_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, n_e1, n_e2)
+    let merges = eg_small_saturate_float(ctx)
+    let gen_blocked = eg_small_find(ctx, lhs_gen) != eg_small_find(ctx, rhs_gen)
+    let mf_merged = eg_small_find(ctx, mf_root) == eg_small_find(ctx, mf_rhs)
+    let norm_merged = eg_small_find(ctx, norm_lhs) == eg_small_find(ctx, norm_rhs)
+    merges > 0 && gen_blocked && mf_merged && norm_merged
+}
+fn test_eg_sc_octonion_moufang_and_norm_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(4, 3)
+    return test_eg_sc_octonion_moufang_and_norm_allows_inner(&! ctx)
+}
+
+// T95 — ADR-047 moufang_certified on Sedenions S16: blocks Moufang middle & Degen norm factoring.
+fn test_eg_sc_sedenion_moufang_and_norm_blocks_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    eg_sc_load_cayley_dickson(4)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e10 = eg_small_add_basis_var(ctx, 3, 10)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e10, e1)
+    let _mf = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let _nm = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    let merges = eg_small_saturate_float(ctx)
+    merges == 0
+}
+fn test_eg_sc_sedenion_moufang_and_norm_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init_algebra(4, 4)
+    return test_eg_sc_sedenion_moufang_and_norm_blocks_inner(&! ctx)
+}
+
 // ============================================================================
 // Section 29a: Epistemic reassociation gate — value-algebra x exactness x chaos
 //
@@ -3778,7 +4243,7 @@ fn test_eg_small_satf_chaotic_blocks() -> bool with Mut, Div, Panic {
 
 fn test_eg_main() -> i32 with IO, Mut, Panic, Div {
     var passed: i64 = 0
-    let total: i64 = 90
+    let total: i64 = 95
 
     print("=== E-Graph Equality Saturation Tests ===\n")
 
@@ -3872,6 +4337,11 @@ fn test_eg_main() -> i32 with IO, Mut, Panic, Div {
     if test_eg_q_union_support_blocks() { passed = passed + 1; print("  T88 OK q_union_support_blocks\n") } else { print("  FAIL: T88 q_union_support_blocks\n") }
     if test_eg_q_scalar_sum_keeps_certificate() { passed = passed + 1; print("  T89 OK q_scalar_sum_keeps_certificate\n") } else { print("  FAIL: T89 q_scalar_sum_keeps_certificate\n") }
     if test_eg_q_mask_algebra() { passed = passed + 1; print("  T90 OK q_mask_algebra\n") } else { print("  FAIL: T90 q_mask_algebra\n") }
+    if test_eg_sc_sedenion_subsupport_allows() { passed = passed + 1; print("  T91 OK sc_sedenion_subsupport_allows\n") } else { print("  FAIL: T91 sc_sedenion_subsupport_allows\n") }
+    if test_eg_sc_sedenion_nonassoc_blocks() { passed = passed + 1; print("  T92 OK sc_sedenion_nonassoc_blocks\n") } else { print("  FAIL: T92 sc_sedenion_nonassoc_blocks\n") }
+    if test_eg_sc_corrupted_table_blocks() { passed = passed + 1; print("  T93 OK sc_corrupted_table_blocks\n") } else { print("  FAIL: T93 sc_corrupted_table_blocks\n") }
+    if test_eg_sc_octonion_moufang_and_norm_allows() { passed = passed + 1; print("  T94 OK sc_octonion_moufang_and_norm_allows\n") } else { print("  FAIL: T94 sc_octonion_moufang_and_norm_allows\n") }
+    if test_eg_sc_sedenion_moufang_and_norm_blocks() { passed = passed + 1; print("  T95 OK sc_sedenion_moufang_and_norm_blocks\n") } else { print("  FAIL: T95 sc_sedenion_moufang_and_norm_blocks\n") }
 
     print("\nE-Graph: ")
     print_int(passed)

@@ -43,14 +43,14 @@ namespace Sounio.FreeConvolveRTransform
     For Wigner semicircle(σ²): R_W(z) = σ²·z, represented by coefficient σ².
     This is exact for the semicircle class (the R-transform is exactly linear). -/
 structure RTransform where
-  coeff : Float  -- coefficient of the linear term R(z) = coeff · z
+  coeff : Rat  -- exact rational coefficient of the linear term R(z) = coeff · z
 
 /-- R-transform of Wigner semicircle with variance σ². -/
-def rTransformSemicircle (sigma_sq : Float) : RTransform :=
+def rTransformSemicircle (sigma_sq : Rat) : RTransform :=
   { coeff := sigma_sq }
 
 /-- R-transform of Gaussian with variance σ² (same linear form at first order). -/
-def rTransformGaussian (sigma_sq : Float) : RTransform :=
+def rTransformGaussian (sigma_sq : Rat) : RTransform :=
   { coeff := sigma_sq }
 
 -- ---------------------------------------------------------------------------
@@ -65,7 +65,7 @@ def freeConvolve (ra rb : RTransform) : RTransform :=
 /-- **R-transform of semicircle is linear in σ².**
     R_{W_{σ²}}(z) = σ²·z, so the coefficient is σ².
     Trivially: rTransformSemicircle σ² has coeff = σ². -/
-theorem r_transform_semicircle (sigma_sq : Float) :
+theorem r_transform_semicircle (sigma_sq : Rat) :
     (rTransformSemicircle sigma_sq).coeff = sigma_sq := by
   unfold rTransformSemicircle
   rfl
@@ -73,7 +73,7 @@ theorem r_transform_semicircle (sigma_sq : Float) :
 /-- **R-transform additivity → variance additivity.**
     Free convolution of W_{σ²_a} ⊞ W_{σ²_b} gives W_{σ²_a + σ²_b}.
     Proof: (freeConvolve R_a R_b).coeff = σ²_a + σ²_b = new variance. -/
-theorem r_transform_additive (sigma_sq_a sigma_sq_b : Float) :
+theorem r_transform_additive (sigma_sq_a sigma_sq_b : Rat) :
     (freeConvolve
       (rTransformSemicircle sigma_sq_a)
       (rTransformSemicircle sigma_sq_b)).coeff =
@@ -85,7 +85,7 @@ theorem r_transform_additive (sigma_sq_a sigma_sq_b : Float) :
     `sigma_sq_out = sigma_sq_a + sigma_sq_b` (2 VADDPD).  This matches
     `r_transform_additive`: the arithmetic is identical, the distinction is the
     `dist_class = Wigner` annotation in imm_flags bit 1. -/
-theorem free_convolve_lowering_correct (σa σb : Float) :
+theorem free_convolve_lowering_correct (σa σb : Rat) :
     (freeConvolve (rTransformSemicircle σa) (rTransformSemicircle σb)).coeff
     = σa + σb :=
   r_transform_additive σa σb
@@ -133,14 +133,11 @@ theorem m4_at_sigma_sq_2 :
 /-- **Free convolution is commutative for the semicircle class.**
     W_{σ²_a} ⊞ W_{σ²_b} = W_{σ²_b} ⊞ W_{σ²_a}  (both give W_{σ²_a + σ²_b}).
     Proof: addition of reals is commutative. -/
-theorem free_convolve_comm (σa σb : Float) :
+theorem free_convolve_comm (σa σb : Rat) :
     (freeConvolve (rTransformSemicircle σa) (rTransformSemicircle σb)).coeff =
     (freeConvolve (rTransformSemicircle σb) (rTransformSemicircle σa)).coeff := by
-  -- Goal reduces to σa + σb = σb + σa; `ring` is a Mathlib tactic and this
-  -- tree is Mathlib-free, so we use the IEEE-754 additive-commutativity axiom
-  -- (bit-exact for finite non-NaN).
   show σa + σb = σb + σa
-  exact Sounio.HessianAD.float_add_comm_ax σa σb
+  exact Rat.add_comm σa σb
 
 -- ---------------------------------------------------------------------------
 -- §5. Summary
