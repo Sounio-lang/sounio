@@ -99,7 +99,9 @@ rm -f "$OUT"
 # compile the CURRENT lean_single.sio with it to obtain a fresh seed that carries the
 # current source's features (arena/vmem #719 etc.), then compile main.sio with that.
 TMP_SEED_DIR=""
+snapshot=""
 cleanup() {
+    if [[ -n "$snapshot" ]]; then rm -rf -- "$snapshot"; fi
     if [[ -n "$TMP_SEED_DIR" && -d "$TMP_SEED_DIR" ]]; then
         rm -rf "$TMP_SEED_DIR"
     fi
@@ -159,10 +161,19 @@ echo "  out:   $OUT"
 # copied out in seconds and the lock is never touched.
 # One tree snapshot for both the key and the store-time check.
 TREE_KEY="$(madaros_tree_key)"
+snapshot=$(mktemp -d)
+cp -R self-hosted stdlib "$snapshot/"
+bash scripts/ci/smdc_v3_build.sh "$SEED" "$OUT" "$snapshot"
+SRC="$snapshot/self-hosted/compiler/main.sio"
 BUILD_KEY="$(madaros_build_key "$SEED" "$TREE_KEY")"
+BUILD_KEY=$(printf '%s\n' "$BUILD_KEY" "$(_mc_sha "$snapshot/self-hosted/ir/module_cache.sio")" | sha256sum | cut -d' ' -f1)
 echo "  key:   $BUILD_KEY"
+build_cmd=("$SEED" "$SRC" "$OUT")
+if [[ ${SEED##*/} == madaros* || ${SOUNIO_SEED_CLI:-} == madaros ]]; then
+    build_cmd=("$SEED" compile "$SRC" -o "$OUT")
+fi
 MADAROS_CACHE_TREE_AT_KEY="$TREE_KEY" \
-    madaros_cache_build_locked madaros "$BUILD_KEY" "$OUT" "$SEED" "$SRC" "$OUT"
+    madaros_cache_build_locked madaros "$BUILD_KEY" "$OUT" "${build_cmd[@]}"
 madaros_cache_prune
 
 if [[ ! -s "$OUT" ]]; then
@@ -171,4 +182,5 @@ if [[ ! -s "$OUT" ]]; then
 fi
 
 chmod +x "$OUT"
+sha256sum "$OUT" >> "$OUT.manifest"
 echo "Madaros ready: $OUT ($(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT") bytes)"
