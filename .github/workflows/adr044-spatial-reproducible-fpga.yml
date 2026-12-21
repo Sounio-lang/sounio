@@ -1,52 +1,119 @@
 name: ADR-044 Spatial Reproducible FPGA
 
 on:
-  pull_request:
-  merge_group:
-    types: [checks_requested]
-  push:
-    branches: [main]
+  workflow_call:
   workflow_dispatch:
-
-concurrency:
-  group: adr044-spatial-reproducible-fpga-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   adr044-spatial-reproducible-fpga:
-    name: ADR-044 Spatial Contracts & Reproducible FPGA (E391..E394)
+    name: Reversible reductions and information recovery (CPU and Lean)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Check syntax of lab entry points (no bootstrap or vendor execution)
+        run: |
+          set -eo pipefail
+          for script in \
+            scripts/ci/hr105_bootstrap_gate.sh \
+            scripts/ci/hr106_hls_gate.sh \
+            scripts/ci/hr106/run.sh \
+            scripts/ci/hr106/unroll/run.sh \
+            scripts/ci/hr106/unroll/replay.sh \
+            scripts/ci/hr107/link.sh \
+            scripts/ci/hr118/map.sh \
+            scripts/ci/hr118/run.sh \
+            scripts/ci/hr120/hls.sh \
+            scripts/ci/hr120/link.sh
+          do
+            bash -n "$script"
+          done
+      - name: Install the toolchain pinned in formal
+        working-directory: formal
+        run: |
+          set -eo pipefail
+          if ! command -v elan >/dev/null; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
+              sh -s -- -y --no-modify-path --default-toolchain none
+            export PATH="$HOME/.elan/bin:$PATH"
+            echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          fi
+          lean --version
       - name: Materialize the committed Madaros prebuilt
         run: bash scripts/lib/materialize_madaros_prebuilt.sh
       - name: Build current-source Madaros
-        run: bash scripts/ci/build_modular_madaros.sh artifacts/self-hosted/madaros
-      - name: ADR-044 Spatial & Reproducible FPGA gate
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/adr044_spatial_reproducible_fpga_gate.sh --require-pass
-      - name: HR6.3 reversible batch parity
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/hr63_reversible_batch_gate.sh
-      - name: HR10.1 native explicit state
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/hr101_explicit_state_gate.sh
-      - name: HR10.2 persistent storage checker
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/hr102_persistent_gate.sh
-      - name: HR10.3 compile and run persistent HLS C++
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/hr103_persistent_hls_gate.sh
-      - name: HR10.4 exclusive session and recovery
-        env:
-          MADAROS_RAW_BIN: ${{ github.workspace }}/artifacts/self-hosted/madaros
-        run: bash scripts/ci/hr104_session_gate.sh
+        run: |
+          bash scripts/ci/build_modular_madaros.sh artifacts/self-hosted/madaros
+          echo "MADAROS_RAW_BIN=$PWD/artifacts/self-hosted/madaros" >> "$GITHUB_ENV"
+      - name: ADR-044 and reversible batch parity
+        run: |
+          set -eo pipefail
+          bash scripts/ci/adr044_spatial_reproducible_fpga_gate.sh --require-pass
+          bash scripts/ci/hr63_reversible_batch_gate.sh
+      - name: Persistent state, session recovery and service proofs
+        run: |
+          set -eo pipefail
+          bash scripts/ci/hr101_explicit_state_gate.sh
+          bash scripts/ci/hr102_persistent_gate.sh
+          bash scripts/ci/hr103_persistent_hls_gate.sh
+          bash scripts/ci/hr104_session_gate.sh
+          bash scripts/ci/hr104_lean_gate.sh
+          bash scripts/ci/hr110_lean_gate.sh
+      - name: Carrier lifetime, host mutation controls and leave-one-out
+        run: |
+          set -eo pipefail
+          ulimit -Ss 1048576
+          export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+          python3 -B scripts/ci/hr105_carriers.py "$MADAROS_RAW_BIN"
+          tmp=$(mktemp -d)
+          trap 'rm -r -- "$tmp"' EXIT
+          "$MADAROS_RAW_BIN" compile examples/fpga/hr102_accumulator.sio -t fpga-u250 -o "$tmp/hr9.cpp"
+          python3 -B scripts/ci/hr106_hls.py "$tmp/profile" --prepare "$tmp/hr9.cpp"
+          bash scripts/ci/hr106_negative.sh "$tmp/profile" --host-only
+          bash scripts/ci/hr108_gate.sh --source-only
+      - name: IR dependencies, contracts and certified recovery
+        run: |
+          set -eo pipefail
+          bash scripts/ci/hr111_ir_gate.sh
+          bash scripts/ci/hr112_contracts_gate.sh
+          bash scripts/ci/hr113_inverse_gate.sh
+          bash scripts/ci/hr114_affine_gate.sh
+          bash scripts/ci/hr115_recovery_gate.sh
+          bash scripts/ci/hr116_pipeline_gate.sh
+      - name: Packed records, storage prediction and holdout preparation
+        run: |
+          set -eo pipefail
+          bash scripts/ci/hr117_packed_gate.sh
+          bash scripts/ci/hr118_gate.sh
+          bash scripts/ci/hr119_storage_gate.sh
+          tmp=$(mktemp -d)
+          trap 'rm -r -- "$tmp"' EXIT
+          bash scripts/ci/hr119_holdout.sh "$tmp/holdout"
+      - name: Native frame recovery, rejection controls and Lean certificate
+        run: bash scripts/ci/hr120_gate.sh
+      - name: Declared, imported and intrinsic swap dispatch
+        run: |
+          set -eo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -r -- "$tmp"' EXIT
+          cat > "$tmp/cases" <<'CASES'
+          tests/run-pass/adr037_declared_swap.sio
+          tests/run-pass/slice_fat_pointers.sio
+          tests/stdlib/quantum/test_linear.sio
+          tests/run-pass/adr037_reversible_counterfactual_clinical.sio
+          CASES
+          SOUNIO_MADAROS_AVAILABLE=1 SOUNIO_TEST_SOUC_BIN="$MADAROS_RAW_BIN" \
+            SOUNIO_TEST_RESULTS_DIR="$tmp/results" bash scripts/run_sio_test_suite.sh \
+            --test-list "$tmp/cases" --jobs 1 --verbose
+          python3 - "$tmp" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          expected = (root / "cases").read_text().splitlines()
+          rows = [json.loads(p.read_text()) for p in (root / "results").glob("result_*.json")]
+          if len(rows) != 4 or {r["relfile"]: r["status"] for r in rows} != dict.fromkeys(expected, "pass"):
+              raise SystemExit("expected four executed swap cases")
+          PY
