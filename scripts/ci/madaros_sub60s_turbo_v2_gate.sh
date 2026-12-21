@@ -25,7 +25,7 @@ FRONTEND="$ROOT_DIR/self-hosted/compiler/module_frontend.sio"
 MAIN="$ROOT_DIR/self-hosted/compiler/main.sio"
 CHECK_MOD="$ROOT_DIR/self-hosted/check/mod.sio"
 
-grep -Fq 'pub let SMDC_VERSION: i64 = 2' "$CACHE_FILE" || fail "SMDC_VERSION != 2"
+grep -Eq '^pub let SMDC_VERSION: i64 = (2|3)$' "$CACHE_FILE" || fail "unsupported SMDC version"
 grep -Fq 'pub let SMDC_MODE_SEED_ACC: i64 = 3' "$CACHE_FILE" || fail "missing SMDC_MODE_SEED_ACC = 3"
 grep -Fq 'pub let SMDC_MODE_TYPECHECK_CLEAN: i64 = 4' "$CACHE_FILE" || fail "missing SMDC_MODE_TYPECHECK_CLEAN = 4"
 grep -Fq 'MANGLED_METHOD_IDX_' "$FRONTEND" || fail "missing MANGLED_METHOD_IDX hash table"
