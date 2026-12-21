@@ -92,7 +92,7 @@ A **partially overlapping node** is a `fuse_seq` node whose children share some 
 
 Principle: **the compiler never changes the value of an honest written fusion without an explicit request.**
 
-- **`fuse_joint`:** any reassociation or permutation (the exact GLS value is unchanged when all operand axes are retained).
+- **`fuse_joint`:** a reassociation or permutation is allowed only when it preserves every observable of the result: the value and variance, the status (including intermediate refusals), representability within capacity, and the provenance. Invariance of the exact GLS value is not sufficient: the current stdlib `fuse_joint` is eager and bounded, so regrouping can remove an intermediate R5 refusal (witness 7). A lazy n-ary joint node, whose regrouping preserves every observable by construction, is future work.
 - **`fuse_seq` reassociation (AB)C ↔ A(BC):** only where the reassociation predicate holds, decided at compile time when Σ is static (for regular trees with positive definite covariance and nonzero determinant and normaliser, see `tree_agreement`, `left_eq_joint`, `right_eq_joint` in `Reassociation.lean`). There is no run-time-guarded rewrite in v1.
 - **(AB)A → AB:** when both A are the same observation identity, not merely equal values (Lean, for the positive-semidefinite D = 0 tie: `repeated_observation_tie_break`).
 - **Moufang-style rewrites of `fuse_seq`:** forbidden, because they are unsound.
@@ -134,6 +134,12 @@ These are the expected outcomes under the decision. Compiler diagnostics and rew
 4. The same tree with z sharing an error source with x, with the opt-in: refused (R3).
 5. A fusion that would retain a fifth surviving source: refused (R5).
 6. Two readings created at one site in a loop, fused so that a node's children may partially overlap: compiles and is refused at run time (R2) on partial overlap. Disjoint or nested children pass the overlap check.
+7. **Regrouping removes an intermediate R5 refusal.** Distinct readings A, B, C (IDs 100, 200, 300) have values 3, 6, 9 and independent residual variances 1, 0, 1 respectively. Their signed amplitudes on independent unit sources s1 through s5 are A = (1,1,0,0,0), B = (0,0,1,1,1), C = (−1,1,0,0,0).
+   - **Prediction.** Covariance 3I gives equal weights of 1/3, mean (3 + 6 + 9)/3 = 6 and variance (3 + 3 + 3)/9 = 1. The direct joint cancels s1 and fits four sources (status 0). The A,B prefix needs five slots and refuses (R5). The outer joint propagates R5 before C can cancel s1.
+   - **Observed.** All three predictions held with `./bin/souc run` on tree `fa3b9217`, with the same stdlib as main `ace9aa30`. Engine banner: `Madaros v0.80.0 -- the Sounio self-hosted compiler`.
+     - `fuse_joint3(A,B,C)` returned status 0, four sources (s2, s3, s4, s5), value 6 and variance 1. Both numeric equality checks passed.
+     - `fuse_joint2(A,B)` returned status 5, zero sources, value 0 and variance 0.
+     - `fuse_joint2(fuse_joint2(A,B),C)` returned status 5, zero sources, value 0 and variance 0. In both refusals the zero fields carry no estimate.
 
 ## Prior art
 
