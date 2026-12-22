@@ -161,3 +161,25 @@ station PRs are superseded from path overlap alone. Avoid independently
 landing overlapping changes without reconciling and retesting them.
 The [promotion criteria](../../guide/information-recovery.md#reviewing-the-integration)
 apply to the combined candidate.
+
+### HR-C.7 focused rerun
+
+The [promotion draft](https://github.com/Sounio-lang/sounio/pull/4014)
+adds test annotations, diagnostic catalog entries and targeted gate fixes
+after the measured comparison. Preserve the original counts above.
+
+* The rebuilt Gen1 ran all 101 entries in [focus.list](focus.list) with
+  `scripts/run_sio_test_suite.sh --test-list docs/evidence/hr-c6/focus.list --jobs 2`
+  and `SOUNIO_MADAROS_AVAILABLE=1`. All passed, including the 23 previously
+  skipped cases. This rerun covers only the focused list. E420 requires the
+  separate Lean certificate gate to exercise its refusal.
+* `scripts/ci/sco_exact_integral_center_gate.sh` passed from a 16 MiB
+  initial stack with the gate raising its soft limit to 512 MiB. The
+  retained fixture previously crashed with 64 and 128 MiB.
+* `tests/gpu/gate_ptx_scalar_literals.sh` passed all 16 structural cases
+  with both rebuilt stages through the repository launcher. Set
+  `MADAROS_RAW_BIN` to the selected executable. Gen2 required
+  `MADAROS_VMEM_LIMIT_KB=67108864` in this run. At the default 32 GiB
+  virtual address limit it exited 184. The PTX records explicit
+  `add.rn.f64` and a register writeback for the integer local.
+  These checks do not run a GPU.
