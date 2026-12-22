@@ -7,7 +7,7 @@
 // R4 = invalid covariance/domain, R5 = unrepresentable identity or capacity,
 // R6 = unusable numerical solution. Only status 0 carries a fusion result.
 // No reassociation of a sequential subtree is performed here.
-use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
+use epistemic::correlation::{CorrelatedValue, correlated_identity_complete, correlated_from_source, correlated_confidence, correlated_independent, correlated_uncertainty, correlated_variance, correlated_residual_variance, correlated_set_residual, get_source_id, get_source_sens, get_source_u, covariance, combine_correlated, try_combine_correlated}
 
 pub struct FusionObservation {
     pub id: i64,
@@ -290,12 +290,27 @@ fn valid_operand(x: Fused) -> Fused with Mut {
         return refusal(x, 5, x.ob0.id, x.ob0.id)
     }
     if !correlated_identity_complete(x.cv) { return refusal(x, 1, x.ob0.id, x.ob0.id) }
+    let uncertainty = correlated_uncertainty(x.cv)
+    let residual = correlated_residual_variance(x.cv)
+    if !(uncertainty - uncertainty == 0.0 && uncertainty >= 0.0 && residual - residual == 0.0 && residual >= 0.0) {
+        return refusal(x, 4, x.ob0.id, x.ob0.id)
+    }
+    var i = 0
+    while i < x.cv.source_count {
+        let unit = get_source_u(x.cv, i)
+        let sens = get_source_sens(x.cv, i)
+        if !(unit - unit == 0.0 && unit >= 0.0 && sens - sens == 0.0) {
+            return refusal(x, 4, x.ob0.id, x.ob0.id)
+        }
+        i = i + 1
+    }
     let v = correlated_variance(x.cv)
     if !(v - v == 0.0 && v >= 0.0 && x.cv.value - x.cv.value == 0.0) { return refusal(x, 4, x.ob0.id, x.ob0.id) }
     x
 }
 
 fn source_amplitude(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
     var i = 0
     while i < cv.source_count {
         if get_source_id(cv, i) == id { return get_source_sens(cv, i) * get_source_u(cv, i) }
@@ -312,22 +327,26 @@ fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut,
     var i = 0
     while i < x.cv.source_count {
         let id = get_source_id(x.cv, i)
-        let a = source_amplitude(x.cv, id)
-        let b = source_amplitude(y.cv, id)
-        let delta = (b - a) / sd
-        d = d + delta * delta
-        numerator = numerator + (b / sd) * delta
+        if id != 0 {
+            let a = source_amplitude(x.cv, id)
+            let b = source_amplitude(y.cv, id)
+            let delta = (b - a) / sd
+            d = d + delta * delta
+            numerator = numerator + (b / sd) * delta
+        }
         i = i + 1
     }
     i = 0
     while i < y.cv.source_count {
         let id = get_source_id(y.cv, i)
-        var j = 0
-        while j < x.cv.source_count && get_source_id(x.cv, j) != id { j = j + 1 }
-        if j == x.cv.source_count {
-            let b = source_amplitude(y.cv, id) / sd
-            d = d + b * b
-            numerator = numerator + b * b
+        if id != 0 {
+            var j = 0
+            while j < x.cv.source_count && get_source_id(x.cv, j) != id { j = j + 1 }
+            if j == x.cv.source_count {
+                let b = source_amplitude(y.cv, id) / sd
+                d = d + b * b
+                numerator = numerator + b * b
+            }
         }
         i = i + 1
     }
@@ -803,16 +822,18 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         var j = 0
         while j < operand.cv.source_count {
             let id = get_source_id(operand.cv, j)
-            var k = 0
-            while k < sources && ids[k] != id { k = k + 1 }
-            if k == sources {
-                if sources == 16 { return refusal(out, 5, id, operand.ob0.id) }
-                ids[k] = id
-                sources = sources + 1
+            if id != 0 {
+                var k = 0
+                while k < sources && ids[k] != id { k = k + 1 }
+                if k == sources {
+                    if sources == 16 { return refusal(out, 5, id, operand.ob0.id) }
+                    ids[k] = id
+                    sources = sources + 1
+                }
+                let u = get_source_u(operand.cv, j)
+                if fusion_abs(u) > units[k] { units[k] = fusion_abs(u) }
+                amplitudes[k] = amplitudes[k] + sol.weights[i] * (get_source_sens(operand.cv, j) * u)
             }
-            let u = get_source_u(operand.cv, j)
-            if fusion_abs(u) > units[k] { units[k] = fusion_abs(u) }
-            amplitudes[k] = amplitudes[k] + sol.weights[i] * (get_source_sens(operand.cv, j) * u)
             j = j + 1
         }
         i = i + 1

@@ -45,8 +45,10 @@ fn max_f64(a: f64, b: f64) -> f64 {
 // VARID: SOURCE IDENTIFIER FOR SHARED INFLUENCES
 // ============================================================================
 
+// Convention: VarID 0 is the reserved independent sentinel. It is never a
+// shared source; every API must normalize or skip it.
 // VarID identifies a source of uncertainty. When two quantities share
-// a VarID, they are correlated through that common source.
+// a nonzero VarID, they are correlated through that common source.
 //
 // Example: If weight_kg and BMI both depend on the same scale measurement,
 // they share a VarID and their uncertainties must include covariance.
@@ -134,23 +136,6 @@ fn correlated_empty() -> CorrelatedValue {
     }
 }
 
-// Create a correlated value from a primary measurement source
-pub fn correlated_from_source(value: f64, var_id: i64, uncertainty: f64, conf: f64) -> CorrelatedValue {
-    return CorrelatedValue {
-        value: value,
-        total_u: uncertainty,
-        conf: conf,
-        source_count: 1,
-        s1_id: var_id,
-        s1_sens: 1.0,  // Sensitivity = 1 for primary source
-        s1_u: uncertainty,
-        s2_id: 0, s2_sens: 0.0, s2_u: 0.0,
-        s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
-        s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
-        residual_u2: 0.0,
-    }
-}
-
 // Create a correlated value with no tracked sources (independent)
 pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> CorrelatedValue {
     return CorrelatedValue {
@@ -163,6 +148,24 @@ pub fn correlated_independent(value: f64, uncertainty: f64, conf: f64) -> Correl
         s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
         s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
         residual_u2: uncertainty * uncertainty,
+    }
+}
+
+// Create a correlated value from a primary measurement source
+pub fn correlated_from_source(value: f64, var_id: i64, uncertainty: f64, conf: f64) -> CorrelatedValue {
+    if var_id == 0 { return correlated_independent(value, uncertainty, conf) }
+    return CorrelatedValue {
+        value: value,
+        total_u: uncertainty,
+        conf: conf,
+        source_count: 1,
+        s1_id: var_id,
+        s1_sens: 1.0,  // Sensitivity = 1 for primary source
+        s1_u: uncertainty,
+        s2_id: 0, s2_sens: 0.0, s2_u: 0.0,
+        s3_id: 0, s3_sens: 0.0, s3_u: 0.0,
+        s4_id: 0, s4_sens: 0.0, s4_u: 0.0,
+        residual_u2: 0.0,
     }
 }
 
@@ -278,10 +281,13 @@ pub fn try_combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, c
 
     var ai: i64 = 0
     while ai < a.source_count {
-        ids[n] = get_source_id(a, ai)
-        sens[n] = ca * get_source_sens(a, ai)
-        us[n] = get_source_u(a, ai)
-        n = n + 1
+        let id_a = get_source_id(a, ai)
+        if id_a != 0 {
+            ids[n] = id_a
+            sens[n] = ca * get_source_sens(a, ai)
+            us[n] = get_source_u(a, ai)
+            n = n + 1
+        }
         ai = ai + 1
     }
 
@@ -291,30 +297,34 @@ pub fn try_combine_correlated(a: CorrelatedValue, b: CorrelatedValue, ca: f64, c
         let s_b = get_source_sens(b, bi)
         let u_b = get_source_u(b, bi)
 
-        var found: i64 = 0 - 1
-        var si: i64 = 0
-        while si < n {
-            if ids[si] == id_b {
-                found = si
+        if id_b != 0 {
+            var found: i64 = 0 - 1
+            var si: i64 = 0
+            while si < n {
+                if ids[si] == id_b {
+                    found = si
+                }
+                si = si + 1
             }
-            si = si + 1
-        }
 
-        if found >= 0 {
-            // shared source: combine sensitivities, preserving the exact
-            // contribution c = ca·sens_a·u_a + cb·sens_b·u_b even if u differs
-            let p = found
-            if us[p] > 0.0 {
-                sens[p] = sens[p] + cb * s_b * (u_b / us[p])
+            if found >= 0 {
+                // shared source: combine sensitivities, preserving the exact
+                // contribution c = ca·sens_a·u_a + cb·sens_b·u_b even if u differs
+                let p = found
+                if us[p] != 0.0 {
+                    sens[p] = sens[p] + cb * s_b * (u_b / us[p])
+                } else if u_b != 0.0 {
+                    sens[p] = cb * s_b
+                    us[p] = u_b
+                } else {
+                    sens[p] = sens[p] + cb * s_b
+                }
             } else {
-                sens[p] = cb * s_b
-                us[p] = u_b
+                ids[n] = id_b
+                sens[n] = cb * s_b
+                us[n] = u_b
+                n = n + 1
             }
-        } else {
-            ids[n] = id_b
-            sens[n] = cb * s_b
-            us[n] = u_b
-            n = n + 1
         }
         bi = bi + 1
     }
@@ -667,6 +677,8 @@ pub fn eq_prob_correlated(a: CorrelatedValue, b: CorrelatedValue, eps: f64) -> f
 // Fusion can identify the residual of a repeated *observation*. At the
 // correlation layer alone each occurrence is a fresh draw.
 pub fn correlated_residual_variance(cv: CorrelatedValue) -> f64 { cv.residual_u2 }
+
+pub fn correlated_uncertainty(cv: CorrelatedValue) -> f64 { cv.total_u }
 
 pub fn correlated_variance(cv: CorrelatedValue) -> f64 { cv.total_u * cv.total_u }
 
