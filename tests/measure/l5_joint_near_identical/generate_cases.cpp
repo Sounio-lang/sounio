@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -249,7 +250,17 @@ int main(int argc, char** argv) {
     audit << "cases=" << cases.size() << " random_e_cells=8 random_problems_per_e_and_n=200 n=2,3,4\n";
     audit << "decimal_tokens_checked=" << tokens << " decimal_tokens_roundtrip=" << roundtrips << '\n';
     audit << "Sounio transfer: generator emits max_digits10 decimal literals in measure.sio; every generated decimal was parsed back and its binary64 bits compared before this audit was written.\n";
-    write_sio(dir + "/measure.sio", cases);
+    std::map<std::pair<int, int>, std::vector<Case>> groups;
+    std::vector<Case> hand_cases;
+    for (const Case& c : cases) {
+        if (c.kind == "random") groups[{c.cell, c.n}].push_back(c);
+        else hand_cases.push_back(c);
+    }
+    for (const auto& [key, group] : groups) {
+        write_sio(dir + "/measure_c" + std::to_string(key.first) + "_n" +
+                  std::to_string(key.second) + ".sio", group);
+    }
+    write_sio(dir + "/measure_hand.sio", hand_cases);
     std::cout << "GENERATED cases=" << cases.size() << " tokens=" << tokens
               << " roundtrips=" << roundtrips << '\n';
 }
