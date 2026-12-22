@@ -15,6 +15,12 @@ separate environments.
 - modern `server/discover` returns both supported revisions and
   `resultType: complete`;
 - `tools/list` exposes all four tools with JSON Schema input/output schemas;
+- a known-good `sounio_check` call (positive control, through the same
+  session) returns `structuredContent` with `valid: true` and `returncode: 0`,
+  proving the compiler actually ran — a wrapper that exits non-zero without a
+  compiler verdict (for example exit 127) reports the same valid=False with a
+  positive return code on the broken fixture, so the negative witness alone
+  cannot exclude that setup failure;
 - a valid `sounio_check` call returns `structuredContent` (valid=False on the
   broken fixture) with a positive integer compiler return code — a setup
   failure (unresolvable source or missing prebuilt) reports the same
@@ -51,5 +57,5 @@ INTEROP_SMOKE_PASS: third-party mcp>=2 client confirms dual-era contract
 subprocess (its own pinned `mcp` < 2 plus `tools/mcp`). The probe itself runs
 under `mcp` >= 2. Any failure raises an assertion with the offending response.
 
-Last validated 2026-12-21 with `mcp` 2.4.0 on the head carrying the dual-era
+Last validated 2026-12-22 with `mcp` 2.4.0 on the head carrying the dual-era
 server and the tool-error mapping fix (#3963 + follow-up #4000).

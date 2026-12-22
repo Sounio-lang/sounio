@@ -13,6 +13,12 @@ Witnesses, on the exact head it is run against:
 - modern ``server/discover`` via the SDK's discovery flow returns the dual-era
   supported-version contract and capabilities;
 - ``tools/list`` exposes all four tools with JSON Schema input/output schemas;
+- a known-good ``sounio_check`` call (positive control) returns
+  structuredContent with valid=True and return code 0, proving the compiler
+  actually ran in this session — a wrapper that exits non-zero without a
+  compiler verdict (for example exit 127) reports the same valid=False with a
+  positive return code on the broken fixture, so the negative witness alone
+  cannot exclude that setup failure;
 - a valid ``sounio_check`` call returns structuredContent (valid=False on the
   broken fixture) with a positive integer compiler return code, proving the
   compiler — not a setup failure — produced the verdict;
@@ -38,6 +44,9 @@ REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 )
 BROKEN_FIXTURE = "tests/fixtures/broken_dose.sio"
+# Known-good fixture pinned by the server's own suite
+# (test_sounio_check_hello_is_valid_despite_advisory_warnings).
+GOOD_FIXTURE = "tools/mcp/tests/fixtures/mcp_hello.sio"
 
 
 def server_params() -> StdioServerParameters:
@@ -74,6 +83,29 @@ async def modern_witnesses() -> None:
         for tool in tools.tools:
             assert tool.input_schema and tool.output_schema, tool.name
         print("modern tools/list: four tools with input/output schemas")
+
+        # Positive control: a known-good source must check clean *through the
+        # same session* before the negative witness is accepted. Without it, a
+        # compiler setup failure that exits non-zero without a verdict (for
+        # example a bin/souc wrapper whose compiler runtime is missing, exit
+        # 127) reports valid=False with a positive return code on the broken
+        # fixture below and the probe would pass without any compiler run.
+        good = await session.call_tool(
+            "sounio_check",
+            {"source_path": GOOD_FIXTURE},
+            read_timeout_seconds=30.0,
+        )
+        assert good.structured_content is not None
+        assert good.structured_content["valid"] is True
+        good_returncode = good.structured_content["returncode"]
+        assert good_returncode == 0, good_returncode
+        assert good.is_error is False
+        print(
+            "modern positive control: structuredContent.valid =",
+            good.structured_content["valid"],
+            "compiler returncode =",
+            good_returncode,
+        )
 
         check = await session.call_tool(
             "sounio_check",
