@@ -38,6 +38,7 @@ touch counts.log
 ./q5 "$root" "$work/counts.log" > results.tsv
 test "$(wc -l < counts.log)" = 60
 if [[ "$root" == "$base/a3-q5/synthetic" ]]; then
+    ./q5 --overlap "$base/a3-q4/sio/results.tsv" results.tsv
     awk -f "$dir/q5_validate.awk" "$base/a3-q4/sio/results.tsv" results.tsv
     target="$out/results.tsv"
 else
