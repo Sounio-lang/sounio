@@ -118,7 +118,7 @@ require_text "#pragma STDC FP_CONTRACT OFF" "${CPP_16D}"
 require_text "#pragma HLS ARRAY_PARTITION variable=s complete dim=1" "${CPP_16D}"
 require_text "#pragma HLS INTERFACE m_axi port=s offset=slave bundle=gmem" "${CPP_16D}"
 require_text "for (int64_t k = (4) - 1; k >= (1); k--)" "${CPP_16D}"
-require_text "(s[14] > 401 || (s[14] <= 399 && s[14] > -999999600))" "${CPP_16D}"
+require_min_count "$(count_matches "s[14] > 400" "${CPP_16D}" --fixed)" 2 "preserved forward and inverse guard"
 require_min_count "$(count_matches "#pragma HLS PIPELINE II=1" "${CPP_16D}" --fixed)" 2 "PIPELINE II=1 in ${CPP_16D}"
 require_min_count "$(count_matches "#pragma HLS ARRAY_PARTITION" "${CPP_16D}" --fixed)" 2 "ARRAY_PARTITION in ${CPP_16D}"
 if [[ "$(count_matches "std::fma" "${CPP_16D}" --fixed)" -ne 0 ]]; then

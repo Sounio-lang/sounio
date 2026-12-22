@@ -20509,7 +20509,7 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
             None => {}
         }
         let w_after = REV_CHK_W_CUR_COUNT
-        // Check Ruling 1: W(S1 U S2) intersect R(cond) == empty unless valid explicit ensure q.
+        // Check Ruling 1: W(S1 U S2) intersect R(cond) == empty even with an explicit ensure.
         REV_CHK_R_CUR_COUNT = 0
         match (*ex).left {
             Some(cond) => rev_chk_collect_expr_reads(c, &(*cond), (*ex).span, true),
@@ -20529,23 +20529,21 @@ fn rev_chk_stmt_expr_reversible(c: *mut Checker, ex: &Expr, in_cf: bool) with Mu
             wi = wi + 1
         }
         let ens = ast_if_ensure_find((*ex).span)
-        if !ens.found {
-            if cond_mutated {
-                checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-            }
-        } else {
-            if ens.ensure_expr.kind == ExprKind::ExprBoolTrue || ens.ensure_expr.kind == ExprKind::ExprBoolFalse {
-                checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-            } else if cond_mutated {
-                match (*ex).left {
-                    Some(cond) => {
-                        if rev_chk_exprs_syntactically_equal(&(*cond), &ens.ensure_expr) {
-                            checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
-                        }
+        // The inverse branches on ensure. Require an unchanged discriminator
+        // until the checker can prove a distinct postcondition for each arm.
+        var valid_join = !cond_mutated
+        if ens.found {
+            match (*ex).left {
+                Some(cond) => {
+                    if !rev_chk_exprs_syntactically_equal(&(*cond), &ens.ensure_expr) {
+                        valid_join = false
                     }
-                    None => {}
                 }
+                None => { valid_join = false }
             }
+        }
+        if !valid_join {
+            checker_report_error_at_inplace(c, (*ex).span, 357, 0, 0, 0)
         }
         return
     }
@@ -24377,6 +24375,10 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                     let rad = if jp.1 >= 0 { jp.1 } else { 0 - jp.1 }
                     let lo = sp.1 - rad
                     let hi = sp.1 + rad
+                    if rad < 0 || lo > sp.1 || hi < sp.1 {
+                        ci.flags = ci.flags | 16384
+                        return ci
+                    }
                     ci.clarke_lo = lo
                     ci.clarke_hi = hi
                     ci.has_clarke_bounds = true
@@ -24386,7 +24388,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                         ci.flags = ci.flags | 32768
                     }
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -24395,7 +24397,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 ci.flags = 8192
                 let lp = epi42_const_int_val(c, a0_opt)
                 let hp = epi42_const_int_val(c, a1_opt)
-                if lp.0 && hp.0 {
+                if lp.0 && hp.0 && lp.1 <= hp.1 {
                     ci.clarke_lo = lp.1
                     ci.clarke_hi = hp.1
                     ci.has_clarke_bounds = true
@@ -24405,7 +24407,7 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                         ci.flags = ci.flags | 32768
                     }
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -24420,6 +24422,11 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                 if ia.has_clarke_bounds && ib.has_clarke_bounds {
                     let lo = ia.clarke_lo + ib.clarke_lo
                     let hi = ia.clarke_hi + ib.clarke_hi
+                    if lo > hi || (ib.clarke_lo > 0 && lo < ia.clarke_lo) || (ib.clarke_lo < 0 && lo > ia.clarke_lo)
+                        || (ib.clarke_hi > 0 && hi < ia.clarke_hi) || (ib.clarke_hi < 0 && hi > ia.clarke_hi) {
+                        ci.flags = ci.flags | 16384
+                        return ci
+                    }
                     ci.clarke_lo = lo
                     ci.clarke_hi = hi
                     ci.has_clarke_bounds = true
@@ -24428,10 +24435,8 @@ fn epi40_eval(c: *mut Checker, e: Expr, depth: i64) -> Epi40Info with Mut, Panic
                     } else {
                         ci.flags = ci.flags | 32768
                     }
-                } else if ((ia.flags | ib.flags) & 16384) != 0 && ((ia.flags & ib.flags) & 32768) == 0 {
-                    ci.flags = ci.flags | 16384
                 } else {
-                    ci.flags = ci.flags | 32768
+                    ci.flags = ci.flags | 16384
                 }
                 return ci
             }
@@ -25350,7 +25355,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     // ADR-042 E382: raw STE or zero-straddling Clarke quantization tube refused at descent certification
     if name_eq_lit(cname, "certify_descent_step") {
         let gi = epi40_eval_opt(c, a0, 0)
-        if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+        if !gi.has_clarke_bounds || gi.clarke_lo > gi.clarke_hi || (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 32768) == 0 {
             checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
         }
         return
@@ -25375,9 +25380,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let tn = epi42_const_int_val(c, a3)
             let ts = epi42_const_int_val(c, a4)
             var bad = ri.refused_kind != 1
-            if dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
@@ -25389,16 +25395,17 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let ts = epi42_const_int_val(c, a5)
             var bad = ri.refused_kind != 2
             if evsi.0 && evsi.1 <= 0 { bad = true }
-            if dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
         }
         if name_eq_lit(cname, "prescribe_optimal_tdm_window") {
             let gi = epi40_eval_opt(c, a1, 0)
-            if (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 40960) == 0 {
+            if !gi.has_clarke_bounds || gi.clarke_lo > gi.clarke_hi || (gi.flags & 4096) != 0 || (gi.flags & 16384) != 0 || (gi.flags & 32768) == 0 {
                 checker_report_error_at_inplace(c, e.span, 382, 0, 0, 0)
                 return
             }
@@ -25407,9 +25414,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
             let tn = epi42_const_int_val(c, a4)
             let ts = epi42_const_int_val(c, a5)
             var bad = ri.refused_kind != 3
-            if cand.0 && dt.0 && tn.0 && ts.0 {
-                if dt.1 < 0 || cand.1 < tn.1 || (cand.1 + dt.1 >= ts.1) { bad = true }
-                if ri.t_seal >= 0 && (cand.1 + dt.1 >= ri.t_seal) { bad = true }
+            if !dt.0 || !tn.0 || !ts.0 || !cand.0 || cand.1 < tn.1 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+                bad = true
+            } else if dt.1 < 0 || cand.1 >= ts.1 || dt.1 >= ts.1 - cand.1 {
+                bad = true
             }
             if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
             return
@@ -25421,9 +25429,10 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
         let ts = epi42_const_int_val(c, a4)
         var bad = ri.refused_kind != 4
         if bits.0 && bits.1 <= 0 { bad = true }
-        if dt.0 && tn.0 && ts.0 {
-            if dt.1 < 0 || (tn.1 + dt.1 >= ts.1) { bad = true }
-            if ri.t_seal >= 0 && (tn.1 + dt.1 >= ri.t_seal) { bad = true }
+        if !dt.0 || !tn.0 || !ts.0 || ri.t_now < 0 || tn.1 < ri.t_now || ts.1 != ri.t_seal {
+            bad = true
+        } else if dt.1 < 0 || tn.1 >= ts.1 || dt.1 >= ts.1 - tn.1 {
+            bad = true
         }
         if bad { checker_report_error_at_inplace(c, e.span, 384, 0, 0, 0) }
         return
@@ -25433,7 +25442,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     if name_eq_lit(cname, "pack_obs_syndrome") {
         let ps = epi42_const_int_val(c, a2)
         let sp = epi42_const_int_val(c, a3)
-        if !ps.0 || !sp.0 || ps.1 <= 0 || sp.1 < 0 || ps.1 <= 2 * sp.1 {
+        if !ps.0 || !sp.0 || ps.1 <= 0 || sp.1 < 0 || sp.1 > (ps.1 - 1) / 2 {
             checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
         }
         return
@@ -25441,7 +25450,7 @@ fn epi40_check_call_post_args_inplace(c: *mut Checker, e: Expr) with Mut, Panic,
     if name_eq_lit(cname, "witness_syndrome_2moment") {
         let ht = epi42_const_int_val(c, a2)
         let ma = epi42_const_int_val(c, a3)
-        if !ht.0 || !ma.0 || ht.1 <= 0 || ma.1 <= 0 {
+        if !ht.0 || !ma.0 || ht.1 <= 0 || ht.1 > 3037000499 || ma.1 <= 0 {
             checker_report_error_at_inplace(c, e.span, 385, 0, 0, 0)
             return
         }
@@ -33846,7 +33855,7 @@ fn print_error_help_rev(code: i64) with IO, Mut, Panic, Div {
         print("   |\n   = help: ensure the mutated target place and all RHS reads/arguments have provably disjoint footprints\n")
     }
     else if code == 357 {
-        print("   |\n   = help: add a distinguishing `ensure <post_cond>` on `if ... else ...`, and avoid mutating `for` bounds\n")
+        print("   |\n   = help: preserve the branch predicate, repeat it verbatim in optional `ensure`, and avoid mutating `for` bounds\n")
     }
     else if code == 358 {
         print("   |\n   = help: use exact integer targets for `+=`/`-=`/`^=`, `swap(&!a, &!b)` for `f64`/`f32`, and declare target functions `reversible fn`\n")
