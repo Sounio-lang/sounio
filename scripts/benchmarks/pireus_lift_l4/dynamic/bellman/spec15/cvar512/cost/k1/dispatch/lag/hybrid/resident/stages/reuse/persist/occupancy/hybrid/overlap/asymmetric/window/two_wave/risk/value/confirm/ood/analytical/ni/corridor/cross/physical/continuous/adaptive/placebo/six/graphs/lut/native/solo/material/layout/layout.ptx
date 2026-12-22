@@ -1,0 +1,125 @@
+.version 7.8
+.target sm_89
+.address_size 64
+// Strip the oracle once. Preserve the 252 adjacent i16 samples per record.
+// Layout 1 is 80 words/record. Layout 2 has 17 columns, then sample rows.
+.visible .entry convert_bank(.param .u64 src, .param .u64 dst, .param .u32 layout) {
+    .reg .b32 i,j,t;
+    .reg .b64 x,y,off,v,at;
+    .reg .pred p,soa;
+    mov.u32 i,%ctaid.x;
+    mov.u32 t,%tid.x;
+    mad.lo.u32 i,i,256,t;
+    setp.ge.u32 p,i,35564;
+    @p ret;
+    ld.param.u64 x,[src];
+    ld.param.u64 y,[dst];
+    ld.param.u32 t,[layout];
+    setp.eq.u32 soa,t,2;
+    mul.wide.u32 off,i,3272;
+    add.u64 x,x,off;
+    selp.u32 t,8,640,soa;
+    mul.wide.u32 off,i,t;
+    add.u64 at,y,off;
+    selp.u32 t,284512,8,soa;
+    cvt.u64.u32 off,t;
+    mov.u32 j,0;
+state_loop:
+    ld.global.u64 v,[x];
+    st.global.u64 [at],v;
+    add.u64 x,x,8;
+    add.u64 at,at,off;
+    add.u32 j,j,1;
+    setp.lt.u32 p,j,17;
+    @p bra state_loop;
+    @soa mul.wide.u32 off,i,504;
+    @soa add.u64 at,y,off;
+    @soa add.u64 at,at,4836704;
+sample_loop:
+    ld.global.u64 v,[x];
+    st.global.u64 [at],v;
+    add.u64 x,x,8;
+    add.u64 at,at,8;
+    add.u32 j,j,1;
+    setp.lt.u32 p,j,80;
+    @p bra sample_loop;
+    ret;
+}
+
+// Stable bitonic sort on the pair (record ID, logical lane). Keep the
+// original map for probing and the queue indexed by logical output lane.
+.visible .entry group_map(.param .u64 src, .param .u64 dst) {
+    .reg .b32 i,lane,id,key,peer,k,j,lo,hi,a,b;
+    .reg .b64 x,y,off,at;
+    .reg .pred p,q;
+    mov.u32 i,%ctaid.x;
+    mov.u32 lane,%tid.x;
+    mad.lo.u32 i,i,256,lane;
+    ld.param.u64 x,[src];
+    ld.param.u64 y,[dst];
+    mul.wide.u32 off,i,2;
+    add.u64 x,x,off;
+    add.u64 at,y,off;
+    ld.global.u16 id,[x];
+    st.global.u16 [at],id;
+    shl.b32 key,id,16;
+    or.b32 key,key,i;
+    and.b32 lane,lane,31;
+    mov.u32 k,2;
+outer:
+    shr.u32 j,k,1;
+inner:
+    shfl.sync.bfly.b32 peer,key,j,31,0xffffffff;
+    min.u32 lo,key,peer;
+    max.u32 hi,key,peer;
+    and.b32 a,lane,k;
+    and.b32 b,lane,j;
+    setp.ne.u32 p,a,0;
+    setp.ne.u32 q,b,0;
+    xor.pred p,p,q;
+    selp.u32 key,hi,lo,p;
+    shr.u32 j,j,1;
+    setp.ne.u32 p,j,0;
+    @p bra inner;
+    shl.b32 k,k,1;
+    setp.le.u32 p,k,32;
+    @p bra outer;
+    mul.wide.u32 off,i,4;
+    add.u64 at,y,off;
+    st.global.u32 [at+131072],key;
+    ret;
+}
+
+// Strict order of 32 distinct valid keys within the original warp proves
+// bijectivity even when multiple lanes use the same record.
+.visible .entry check_map(.param .u64 src, .param .u64 dst, .param .u64 errors) {
+    .reg .b32 i,t,key,prev,idx,id,v,k;
+    .reg .b64 x,y,off,at,err;
+    .reg .pred p,bad;
+    mov.u32 i,%ctaid.x;
+    mov.u32 t,%tid.x;
+    mad.lo.u32 i,i,256,t;
+    ld.param.u64 x,[src];
+    ld.param.u64 y,[dst];
+    mul.wide.u32 off,i,4;
+    add.u64 at,y,off;
+    ld.global.u32 key,[at+131072];
+    shfl.sync.up.b32 prev,key,1,0,0xffffffff;
+    and.b32 t,t,31;
+    setp.ne.u32 p,t,0;
+    setp.le.and.u32 bad,key,prev,p;
+    and.b32 idx,key,65535;
+    xor.b32 v,idx,i;
+    setp.ge.or.u32 bad,v,32,bad;
+    shr.u32 id,key,16;
+    mul.wide.u32 off,idx,2;
+    add.u64 at,x,off;
+    ld.global.u16 k,[at];
+    setp.ne.or.u32 bad,id,k,bad;
+    add.u64 at,y,off;
+    ld.global.u16 k,[at];
+    setp.ne.or.u32 bad,id,k,bad;
+    ld.param.u64 err,[errors];
+    @bad atom.global.add.u32 k,[err],1;
+    ret;
+}
