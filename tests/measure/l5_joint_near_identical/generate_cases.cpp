@@ -159,7 +159,7 @@ static void write_sio(const std::string& path, const std::vector<Case>& cases) {
     out << "}\n\n";
     out << "fn emit(case_id: i64, method: i64, r: Fused) with IO, Mut, Div, Panic {\n";
     out << "    print(\"SIO\\t\"); print_int(case_id); print(\"\\t\"); print_int(method); print(\"\\t\"); print_int(r.status); print(\"\\t\")\n";
-    out << "    if r.status == 0 { print_f64(r.cv.value); print(\"\\t\"); print_f64(sqrt(correlated_variance(r.cv))) } else { print(\"0.0\\t0.0\") }\n";
+    out << "    if r.status == 0 { let mean_bits:i64 = f64_to_bits(r.cv.value); let u_bits:i64 = f64_to_bits(sqrt(correlated_variance(r.cv))); print_int(mean_bits); print(\"\\t\"); print_int(u_bits) } else { print(\"0\\t0\") }\n";
     out << "    print(\"\\n\")\n";
     out << "}\n\nfn main() -> i32 with IO, Mut, Div, Panic {\n";
     out << "    println(\"SIO\\tcase\\tmethod\\tstatus\\tmean\\tu\")\n";
@@ -178,11 +178,10 @@ static void write_sio(const std::string& path, const std::vector<Case>& cases) {
             for (double x : r.unit) out << "," << sio_lit(x);
             out << "))\n";
         }
-        out << "    var seq" << c.id << " = fuse_seq(a" << c.id << ", a" << c.id << "_1)\n";
-        for (int i = 2; i < c.n; ++i) {
-            out << "    seq" << c.id << " = fuse_seq(seq" << c.id << ", a" << c.id << "_" << i << ")\n";
+        if (c.n == 2) {
+            out << "    let seq" << c.id << " = fuse_seq(a" << c.id << ", a" << c.id << "_1)\n";
+            out << "    emit(" << c.id << ", 0, seq" << c.id << ")\n";
         }
-        out << "    emit(" << c.id << ", 0, seq" << c.id << ")\n";
         out << "    emit(" << c.id << ", 1, fuse_joint2(a" << c.id << ", a" << c.id << "_1))\n";
         if (c.n >= 3) {
             out << "    emit(" << c.id << ", 2, fuse_joint3(a" << c.id << ", a" << c.id << "_1, a" << c.id << "_2))\n";
