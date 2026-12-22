@@ -43,6 +43,7 @@ reversibility nor energy savings.
 | [HR-C.3](../evidence/hr-c3/README.md) | Compiler rebuild and differential replay. The [fixed-point receipt](../evidence/gen2-fixpoint/8327ef84506046135b796a189de1480169901c6372851db4d9c5c2ba73e7aa0b.receipt) binds byte-identical gen2 and gen3 to the measured inputs. |
 | [HR-C.4](../evidence/hr-c4/README.md) | Required CPU and Lean checks, including frame recovery and the four swap controls. |
 | [HR-C.5](../evidence/hr-c5/README.md) | Physical U250 replay of five archived images and the HR-C.4 frame witness at 250 MHz. |
+| [HR-C.6](../evidence/hr-c6/README.md) | Integration with SMDC v3, fresh bootstrap and differential test results against upstream. |
 
 The [HR-C.3 report](../evidence/gen2-fixpoint/8327ef84506046135b796a189de1480169901c6372851db4d9c5c2ba73e7aa0b.md)
 records the strict science-boundary refusal `E-SRB-000` on `edge_capacity`.
