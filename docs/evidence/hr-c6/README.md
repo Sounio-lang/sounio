@@ -136,3 +136,28 @@ The [new receipt](../gen2-fixpoint/150adc08e899da0262a351dd391eb11a7f011b79e5ecb
 passed the strict differential gate against upstream. The Lean inventory
 counts explicit source declarations. Individual proofs can depend on
 standard Lean axioms or native evaluation.
+
+## HR-C.7 · Upstream integration scope
+
+The [source draft](https://github.com/Sounio-lang/sounio/pull/4013)
+was refused by the Gen2 merge lane because 47 compiler input paths
+require a train branch. Use the train draft for promotion. Its baseline
+is `07a9bedc48`. Keep the source draft for traceability.
+
+Three open train tips were ancestors of the source draft on 2026-12-22 UTC.
+Review their existing discussions before integrating the combined history.
+
+| Train | Included tip |
+|---|---|
+| [ADR-040](https://github.com/Sounio-lang/sounio/pull/3952) | `f721ca41cf` |
+| [ADR-041](https://github.com/Sounio-lang/sounio/pull/3960) | `cadfe1340a` |
+| [ADR-042](https://github.com/Sounio-lang/sounio/pull/3962) | `b97fb99dec` |
+
+The [ADR-037 train](https://github.com/Sounio-lang/sounio/pull/3950)
+requires a separate comparison. All 73 file paths in its review appeared
+in the measured integration delta and 54 had matching blob IDs in the
+source draft. Do not infer that the remaining changes or the earlier
+station PRs are superseded from path overlap alone. Avoid independently
+landing overlapping changes without reconciling and retesting them.
+The [promotion criteria](../../guide/information-recovery.md#reviewing-the-integration)
+apply to the combined candidate.
