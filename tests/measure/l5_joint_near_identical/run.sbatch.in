@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=l5-joint-near
+#SBATCH --partition=cpu-hpc
+#SBATCH --qos=normal
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=04:30:00
+#SBATCH --exclude=dl380p-dl380p-proxmox,gpuorangefs-5860-proxmox
+#SBATCH --chdir=/tmp
+#SBATCH --gres=none
+#SBATCH --no-requeue
+#SBATCH --output=@OUTPUT_DIR@/slurm-%j.log
+# PREDICTION: see the committed tests/measure/l5_joint_near_identical/output/PREDICTION.md.
+# MODEL: near-common-source GLS is ill-conditioned at small e; sequential uses its difference path, while joint uses Jacobi/eigenvector reconstruction.
+set -euo pipefail
+pin=@COMMIT@
+out=@OUTPUT_DIR@/$SLURM_JOB_ID
+work=/tmp/l5-joint-near-identical-$SLURM_JOB_ID
+mkdir -p "$out" "$work"/{home,tmp,build,data}
+export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
+git init -q "$work/src"
+cd "$work/src"
+git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git "$pin"
+git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+test "$(git rev-parse HEAD)" = "$pin"
+printf '%s\n' "$pin" > "$out/commit"
+export SOUNIO_STDLIB_PATH="$PWD/stdlib"
+
+if test -f /usr/include/gmp.h; then echo "gmp_headers=present" > "$out/arithmetic_environment"; else echo "gmp_headers=absent; using exact cpp_int rationals and cpp_dec_float_200" > "$out/arithmetic_environment"; fi
+g++ --version > "$out/g++-version"
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_near_identical/generate_cases.cpp -o "$work/build/generate_cases"
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_near_identical/reference.cpp -o "$work/build/reference"
+g++ -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_near_identical/analyze.cpp -o "$work/build/analyze"
+"$work/build/generate_cases" "$work/data" > "$out/generator.log"
+"$work/build/reference" "$work/data/inputs.tsv" "$work/data/reference.tsv" > "$out/reference.log"
+
+./bin/souc --version > "$out/compiler-version"
+if test -x ./bin/madaros-linux-x86_64; then sha256sum ./bin/madaros-linux-x86_64 > "$out/compiler-binary.sha256"; else sha256sum ./bin/souc > "$out/compiler-binary.sha256"; fi
+export SOUNIO_MADAROS_NOCACHE=1
+./bin/souc check "$work/data/measure.sio" > "$out/sounio-check.log" 2>&1
+start_ns=$(date +%s%N)
+./bin/souc run "$work/data/measure.sio" > "$work/data/sio-output.tsv"
+end_ns=$(date +%s%N)
+printf '%s\n' "$((end_ns-start_ns))" > "$out/sounio-wall-ns"
+"$work/build/analyze" "$work/data/reference.tsv" "$work/data/reference.tsv.stored_total_u.tsv" "$work/data/sio-output.tsv" "$work/data/inputs_bits.tsv" "$work/data/report.txt"
+
+cp "$work/data"/{inputs.tsv,inputs_bits.tsv,roundtrip.txt,measure.sio,reference.tsv,reference.tsv.stored_total_u.tsv,sio-output.tsv,report.txt} "$out/"
+sha256sum "$work/src/bin/souc" "$work/src/bin/madaros-linux-x86_64" 2>/dev/null > "$out/all-compiler-hashes" || true
+find "$out" -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > "$out/SHA256SUMS"
+sacct -X -j "$SLURM_JOB_ID" --format=JobID,State,Elapsed,MaxRSS,NodeList,AllocTRES -P > "$out/slurm-accounting.txt" || true
+printf '%s\n' "COMPLETED $pin $SLURM_JOB_ID $(hostname)" > "$out/COMPLETED"
