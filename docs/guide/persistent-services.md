@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.guide.persistent-services
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.persistent-services
+-->
+
 # Persistent services and binary32 leave-one-out
 
 A single positive binary32 subnormal disappears when added to 1.0 and

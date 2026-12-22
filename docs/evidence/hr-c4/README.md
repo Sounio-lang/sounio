@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c4.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c4.readme
+-->
+
 # HR-C.4 · Required information recovery checks
 
 Start with the [recovery guide](../../guide/information-recovery.md)

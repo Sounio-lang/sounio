@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c0.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c0.readme
+-->
+
 # HR-C.0 · Information recovery freeze
 
 Frozen on 2026-12-21. This inventory lives on a separate branch from

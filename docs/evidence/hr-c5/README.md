@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c5.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c5.readme
+-->
+
 # HR-C.5 · U250 replay after integration
 
 On 2026-12-21 six Slurm allocations on `dl380-dl380-proxmox` ran five

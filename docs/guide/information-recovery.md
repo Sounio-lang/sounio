@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.guide.information-recovery
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.information-recovery
+-->
+
 # Information recovery in Sounio
 
 What must a caller retain to reconstruct an earlier state? Start by
@@ -49,3 +58,20 @@ The [HR-C.3 report](../evidence/gen2-fixpoint/8327ef84506046135b796a189de1480169
 records the strict science-boundary refusal `E-SRB-000` on `edge_capacity`.
 That run compared generated C++ with the archives. It did not rerun the
 hardware experiments.
+
+## Reviewing the integration
+
+The [integration report](../evidence/hr-c6/README.md) records the
+compiler inputs and test coverage. Use its [path map](../evidence/hr-c6/review.tsv)
+at the measured revision. Review the inherited Train 21 changes together
+with the HR work wherever the map marks a path as shared. The compiler
+depends on changes to the checker, parser and lowering in both ranges.
+
+For this integration, keep the draft open until reviewers have assessed
+the inherited scope, the common suite failures and the hosted CI results.
+Preserve the measured compiler revision when merging. If extracting a
+subset or changing compiler inputs, recompute the input key and obtain
+a matching fixed-point receipt before promotion. Recheck the emitted
+kernels against the archived sources before citing the existing device
+runs for a changed compiler. Changed kernel bytes need fresh hardware
+validation to support a new physical claim.

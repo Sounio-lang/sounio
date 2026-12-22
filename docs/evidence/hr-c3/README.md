@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c3.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c3.readme
+-->
+
 # HR-C.3 · Reproducing the integrated bootstrap
 
 See the [receipt report](../gen2-fixpoint/8327ef84506046135b796a189de1480169901c6372851db4d9c5c2ba73e7aa0b.md).

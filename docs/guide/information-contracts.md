@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.guide.information-contracts
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.information-contracts
+-->
+
 # Information contracts and frame recovery
 
 See [information recovery](information-recovery.md) to choose between

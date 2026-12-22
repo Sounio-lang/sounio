@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c1.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c1.readme
+-->
+
 # HR-C.1 · Scientific and semantic audit
 
 2026-12-21. Proceed to an isolated HR-C.2 integration trial. Keep strict

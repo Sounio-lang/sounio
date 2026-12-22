@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.guide.ir-information
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.guide.ir-information
+-->
+
 # HR11.1 · Information in a Madaros IR slice
 
 See [information recovery](information-recovery.md) to choose between

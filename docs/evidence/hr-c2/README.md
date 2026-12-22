@@ -1,3 +1,12 @@
+<!-- docs:meta
+topic_id: repo.docs.evidence.hr-c2.readme
+authority: repo_only
+audience: users
+last_validated: unvalidated
+validated_by: none
+source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.evidence.hr-c2.readme
+-->
+
 # HR-C.2 · Isolated integration trial
 
 2026-12-21. The local branch `codex/hr-c2` holds the full combination for
