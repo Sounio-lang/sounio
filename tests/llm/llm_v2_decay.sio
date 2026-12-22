@@ -1,0 +1,210 @@
+// Linux x86-64, Quadro RTX 8000. Redirect fd 3 to observed.bin, fd 4 to
+// predicted-before.bin. Lines prefixed "HIT " on stdout are in patient order.
+// DECAY_DISABLE_DETECTOR=1 runs the negative fixture and must exit nonzero.
+use llm::raw_memory::{ptr_read_i64_le, ptr_read_u32_le, ptr_read_u8, ptr_write_i64_le}
+use llm::bf16_kernels::{bf16_cstr_append}
+use llm::hal::{CudaDriverSession, cuda_session_open, cuda_session_close, cuda_session_is_ok,
+    cuda_session_sm_version, cuda_module_load_ptx_ptr_ex, cuda_module_get_fn, cuda_module_unload,
+    cuda_mem_alloc, cuda_mem_free, cuda_memcpy_h2d, cuda_memcpy_d2h, cuda_launch_6param_1d, hal_getenv_ptr}
+
+// Three 1 MiB planes of 65536 uint4 records. A nonzero fx supplies fixture
+// operands. In the workload, c <= 1 - 16777/2^24, so the step following a
+// minimum-normal hit always flushes. Each patient needs at most one hit slot.
+fn decay_ptx(buf: i64) -> i64 with Mut {
+    var n: i64 = 0
+    n = bf16_cstr_append(buf, n, ".version 7.0\n")
+    n = bf16_cstr_append(buf, n, ".target sm_75\n")
+    n = bf16_cstr_append(buf, n, ".address_size 64\n")
+    n = bf16_cstr_append(buf, n, ".visible .entry decay(\n")
+    n = bf16_cstr_append(buf, n, " .param .u64 buf, .param .u32 first, .param .u32 fx,\n")
+    n = bf16_cstr_append(buf, n, " .param .u32 fc, .param .u32 limit_steps, .param .u32 enabled) {\n")
+    n = bf16_cstr_append(buf, n, " .reg .b32 %idx, %i, %a, %b, %tmp, %x, %c, %y, %t, %limit, %on;\n")
+    n = bf16_cstr_append(buf, n, " .reg .b32 %h1, %h2, %step, %operand, %sep, %z1, %z2;\n")
+    n = bf16_cstr_append(buf, n, " .reg .b64 %base, %off;\n")
+    n = bf16_cstr_append(buf, n, " .reg .f32 %xf, %cf, %yf;\n")
+    n = bf16_cstr_append(buf, n, " .reg .f64 %wide, %factor;\n")
+    n = bf16_cstr_append(buf, n, " .reg .pred %p;\n")
+    n = bf16_cstr_append(buf, n, " mov.u32 %idx, %ctaid.x; mov.u32 %tmp, %ntid.x;\n")
+    n = bf16_cstr_append(buf, n, " mad.lo.u32 %idx, %idx, %tmp, %tid.x;\n")
+    n = bf16_cstr_append(buf, n, " ld.param.u64 %base, [buf]; mul.wide.u32 %off, %idx, 16; add.u64 %base, %base, %off;\n")
+    n = bf16_cstr_append(buf, n, " ld.param.u32 %limit, [limit_steps]; ld.param.u32 %on, [enabled];\n")
+    n = bf16_cstr_append(buf, n, " ld.param.u32 %x, [fx]; ld.param.u32 %c, [fc];\n")
+    n = bf16_cstr_append(buf, n, " setp.ne.u32 %p, %x, 0; @%p bra INIT;\n")
+    n = bf16_cstr_append(buf, n, " ld.param.u32 %i, [first]; add.u32 %i, %i, %idx;\n")
+    n = bf16_cstr_append(buf, n, " shl.b32 %a, %i, 1; add.u32 %b, %a, 1;\n")
+    n = bf16_cstr_append(buf, n, " xor.b32 %a, %a, 0x20261222; xor.b32 %b, %b, 0x20261222;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %a, 16; xor.b32 %a, %a, %tmp; mul.lo.u32 %a, %a, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %a, 13; xor.b32 %a, %a, %tmp; mul.lo.u32 %a, %a, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %a, 16; xor.b32 %a, %a, %tmp;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %b, 16; xor.b32 %b, %b, %tmp; mul.lo.u32 %b, %b, 0x85ebca6b;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %b, 13; xor.b32 %b, %b, %tmp; mul.lo.u32 %b, %b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, " shr.u32 %tmp, %b, 16; xor.b32 %b, %b, %tmp;\n")
+    n = bf16_cstr_append(buf, n, " and.b32 %x, %a, 0x7fffff; or.b32 %x, %x, 0x3f800000;\n")
+    n = bf16_cstr_append(buf, n, " rem.u32 %tmp, %b, 150996; add.u32 %tmp, %tmp, 16777; sub.u32 %c, 0x3f800000, %tmp;\n")
+    n = bf16_cstr_append(buf, n, "INIT:\n")
+    n = bf16_cstr_append(buf, n, " mov.b32 %cf, %c; mov.u32 %t, 0; mov.u32 %h1, 0x811c9dc5; mov.u32 %h2, 0x9e3779b9;\n")
+    n = bf16_cstr_append(buf, n, " mov.u32 %step, 0; mov.u32 %operand, 0; mov.u32 %sep, 0;\n")
+    // Keep x and both pre-step hashes intact through the detector.
+    n = bf16_cstr_append(buf, n, "LOOP:\n")
+    n = bf16_cstr_append(buf, n, " mov.b32 %xf, %x; mul.rn.ftz.f32 %yf, %xf, %cf; mov.b32 %y, %yf;\n")
+    n = bf16_cstr_append(buf, n, " add.u32 %t, %t, 1; setp.ne.u32 %p, %y, 0x00800000; @%p bra HASH;\n")
+    n = bf16_cstr_append(buf, n, " setp.eq.u32 %p, %on, 0; @%p bra HASH;\n")
+    n = bf16_cstr_append(buf, n, " mov.u32 %step, %t; mov.b32 %operand, %x;\n")
+    n = bf16_cstr_append(buf, n, " cvt.f64.f32 %wide, %xf; cvt.f64.f32 %factor, %cf; mul.rn.f64 %wide, %wide, %factor;\n")
+    n = bf16_cstr_append(buf, n, " setp.lt.f64 %p, %wide, 0d3810000000000000; @!%p bra HASH;\n")
+    // Both inputs are positive normals. The 48-bit product is exact in f64.
+    // A separating patient hashes zero here, then continues on the observed path.
+    n = bf16_cstr_append(buf, n, " mov.u32 %sep, 1;\n")
+    n = bf16_cstr_append(buf, n, " mul.lo.u32 %z1, %h1, 16777619;\n")
+    n = bf16_cstr_append(buf, n, " shf.l.wrap.b32 %z2, %h2, %h2, 13; mad.lo.u32 %z2, %z2, 0x85ebca6b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, " st.global.v4.u32 [%base+1048576], {%step, %operand, %z1, %z2};\n")
+    n = bf16_cstr_append(buf, n, "HASH:\n")
+    n = bf16_cstr_append(buf, n, " xor.b32 %h1, %h1, %y; mul.lo.u32 %h1, %h1, 16777619;\n")
+    n = bf16_cstr_append(buf, n, " xor.b32 %h2, %h2, %y; shf.l.wrap.b32 %h2, %h2, %h2, 13;\n")
+    n = bf16_cstr_append(buf, n, " mad.lo.u32 %h2, %h2, 0x85ebca6b, 0xc2b2ae35;\n")
+    n = bf16_cstr_append(buf, n, " setp.eq.u32 %p, %y, 0; @%p bra DONE;\n")
+    n = bf16_cstr_append(buf, n, " setp.eq.u32 %p, %t, %limit; @%p bra DONE;\n")
+    n = bf16_cstr_append(buf, n, " mov.b32 %x, %y; bra LOOP;\n")
+    n = bf16_cstr_append(buf, n, "DONE:\n")
+    n = bf16_cstr_append(buf, n, " st.global.v4.u32 [%base], {%t, %x, %h1, %h2};\n")
+    n = bf16_cstr_append(buf, n, " setp.eq.u32 %p, %sep, 0;\n")
+    n = bf16_cstr_append(buf, n, " @%p st.global.v4.u32 [%base+1048576], {%t, %x, %h1, %h2};\n")
+    n = bf16_cstr_append(buf, n, " st.global.v4.u32 [%base+2097152], {%step, %operand, %sep, %y};\n")
+    n = bf16_cstr_append(buf, n, " ret;\n")
+    n = bf16_cstr_append(buf, n, "}\n")
+    n
+}
+
+fn write_plane(fd: i64, addr: i64) -> bool with IO, Mut, Div, Panic {
+    var pos: i64 = 0
+    while pos < 1048576 {
+        let wrote = syscall6(1, fd, addr + pos, 1048576 - pos, 0, 0, 0)
+        if wrote <= 0 { return false }
+        pos = pos + wrote
+    }
+    true
+}
+
+fn report_hit(patient: i64, step: i64, operand: i64, sep: i64) with IO, Mut, Div, Panic {
+    print("HIT "); print_int(patient); print(" "); print_int(step); print(" ")
+    var shift: i64 = 28
+    while shift >= 0 {
+        let digit = (operand >> shift) & 15
+        print_char(str_char_at("0123456789abcdef", digit) as i32)
+        shift = shift - 4
+    }
+    print(" "); print_int(sep); println("")
+}
+
+fn launch(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, first: i64,
+          fx: i64, fc: i64, enabled: i64) -> bool with IO, Alloc, Mut {
+    var off: i64 = 0
+    while off < 3145728 {
+        let _w = ptr_write_i64_le(host, off, -1)
+        off = off + 8
+    }
+    let blocks = if fx == 0 { 256 } else { 1 }
+    let threads = if fx == 0 { 256 } else { 1 }
+    let limit = if fx == 0 { 100000 } else { 1 }
+    if cuda_memcpy_h2d(s, dev, host, 3145728) != 0 { return false }
+    if cuda_launch_6param_1d(s, kernel, blocks, threads, dev, first, fx, fc, limit, enabled) != 0 { return false }
+    cuda_memcpy_d2h(s, host, dev, 3145728) == 0
+}
+
+fn fixture(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64, enabled: i64,
+           x: i64, c: i64, y: i64, hit: i64, sep: i64) -> bool with IO, Alloc, Mut {
+    if !launch(s, kernel, dev, host, 0, x, c, enabled) { return false }
+    let meta = host + 2097152
+    let pred = host + 1048576
+    print("FIXTURE y="); print_int(ptr_read_u32_le(meta, 12))
+    print(" hit="); print_int(ptr_read_u32_le(meta, 0))
+    print(" sep="); print_int(ptr_read_u32_le(meta, 8)); println("")
+    if ptr_read_u32_le(meta, 12) != y || ptr_read_u32_le(meta, 0) != hit
+        || ptr_read_u32_le(meta, 4) != hit * x || ptr_read_u32_le(meta, 8) != sep { return false }
+    if ptr_read_u32_le(host, 0) != 1 || ptr_read_u32_le(host, 4) != x
+        || ptr_read_i64_le(pred, 0) != ptr_read_i64_le(host, 0) { return false }
+    if sep == 1 {
+        return ptr_read_u32_le(host, 8) == 3465305375 && ptr_read_u32_le(host, 12) == 287192231
+            && ptr_read_u32_le(pred, 8) == 84696351 && ptr_read_u32_le(pred, 12) == 2992737783
+    }
+    ptr_read_i64_le(pred, 8) == ptr_read_i64_le(host, 8)
+}
+
+fn workload(s: &CudaDriverSession, kernel: i64, dev: i64, host: i64) -> bool with IO, Alloc, Mut, Div, Panic {
+    let enabled = if hal_getenv_ptr("DECAY_DISABLE_DETECTOR") == 0 { 1 } else { 0 }
+    if !fixture(s, kernel, dev, host, enabled, 0x00800001, 0x3f7ffffe, 0x00800000, 1, 1)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800000, 0x3f800000, 0x00800000, 1, 0)
+        || !fixture(s, kernel, dev, host, enabled, 0x00800001, 0x3f800000, 0x00800001, 0, 0) {
+        println("DECAY_FIXTURE_FAIL")
+        return false
+    }
+    println("DECAY_FIXTURE_PASS")
+    if enabled == 0 { return false }
+
+    var first: i64 = 0
+    var unwritten: i64 = 0
+    var capped: i64 = 0
+    var separating: i64 = 0
+    var boundary: i64 = 0
+    while first < 16777216 {
+        if !launch(s, kernel, dev, host, first, 0, 0, 1) { return false }
+        var j: i64 = 0
+        while j < 65536 {
+            let obs = host + 16 * j
+            let pred = obs + 1048576
+            let meta = obs + 2097152
+            let t = ptr_read_u32_le(obs, 0)
+            let step = ptr_read_u32_le(meta, 0)
+            if t == 0xffffffff || step == 0xffffffff || ptr_read_u32_le(pred, 0) == 0xffffffff {
+                unwritten = unwritten + 1
+            } else {
+                if t == 100000 { capped = capped + 1 }
+                if step != 0 {
+                    let sep = ptr_read_u32_le(meta, 8)
+                    report_hit(first + j, step, ptr_read_u32_le(meta, 4), sep)
+                    if sep == 1 { separating = separating + 1 } else { boundary = boundary + 1 }
+                }
+            }
+            j = j + 1
+        }
+        if !write_plane(3, host) || !write_plane(4, host + 1048576) { return false }
+        first = first + 65536
+    }
+    print("patients="); print_int(first); print(" separating="); print_int(separating)
+    print(" nonseparating="); print_int(boundary); print(" capped="); print_int(capped)
+    print(" unwritten="); print_int(unwritten); println("")
+    unwritten == 0
+}
+
+fn suite(s: &CudaDriverSession) -> bool with IO, Alloc, Mut, Div, Panic {
+    if cuda_session_sm_version(s) != 75 { return false }
+    let host = heap_alloc(3145728) as i64
+    if host == 0 { return false }
+    let _size = decay_ptx(host)
+    let logbuf = host + 16384
+    let mod_handle = cuda_module_load_ptx_ptr_ex(s, host, logbuf, 4096)
+    if mod_handle == 0 {
+        var i: i64 = 0
+        while i < 4096 && ptr_read_u8(logbuf, i) != 0 {
+            print_char(ptr_read_u8(logbuf, i) as i32)
+            i = i + 1
+        }
+        heap_free(host as *mut u8)
+        return false
+    }
+    let kernel = cuda_module_get_fn(s, mod_handle, "decay")
+    let dev = cuda_mem_alloc(s, 3145728)
+    let ok = kernel != 0 && dev != 0 && workload(s, kernel, dev, host)
+    let _free = cuda_mem_free(s, dev)
+    let _unload = cuda_module_unload(s, mod_handle)
+    heap_free(host as *mut u8)
+    ok
+}
+
+fn main() -> i64 with IO, Alloc, Mut, Div, Panic {
+    let s = cuda_session_open("", -1)
+    let ok = cuda_session_is_ok(&s) && suite(&s)
+    let _close = cuda_session_close(s)
+    println(if ok { "DECAY_PASS" } else { "DECAY_FAIL" })
+    if ok { 0 } else { 1 }
+}
