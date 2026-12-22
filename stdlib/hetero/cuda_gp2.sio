@@ -1,0 +1,118 @@
+// GP2, Linux LP64 CUDA Driver API. One cache entry per stable buffer set,
+// kernel tuple and audit/force mode. The owner destroys the graph exec.
+// Packet (i64 words) 0..13 (14 reserved) CUDA functions in declaration order below,
+// 15..20 stream, probe stream, fork/publish events, record, warp counts,
+// 21..24 decisions, B/D queues, lane count, 25..29 five functions,
+// 30..32 probe/B/D argument vectors, 33 audit. 34 cached exec or zero.
+// Setup scratch 35 plan, 36 count, 37 type, 38..69 nodes, 70..85 params,
+// 86..93 priority attribute, 94..101 readback. Zero before preparation.
+fn gp2_enqueue(p: *mut i64) -> i64 with Mut, Panic {
+    let clear = read_i64(p,0) as fn(i64,i64,i64,i64) -> i32
+    let copy = read_i64(p,1) as fn(i64,i64,i64,i64) -> i32
+    let mark = read_i64(p,2) as fn(i64,i64) -> i32
+    let wait_event = read_i64(p,3) as fn(i64,i64,i64) -> i32
+    let launch = read_i64(p,4) as fn(i64,i64,i64,i64,i64,i64,i64,i64,i64,i64,i64) -> i32
+    let work = read_i64(p,15)
+    let probe = read_i64(p,16)
+    let rec = read_i64(p,19)
+    let bq = read_i64(p,22)
+    let grid = read_i64(p,24)/32
+    let dargs = read_i64(p,32)
+    if clear(rec,0,12,work) != 0 { return 101 }
+    if clear(read_i64(p,20),0,4,work) != 0 { return 102 }
+    if mark(read_i64(p,17),work) != 0 { return 103 }
+    if wait_event(probe,read_i64(p,17),0) != 0 { return 104 }
+    if launch(read_i64(p,25),1,1,1,128,1,1,0,probe,read_i64(p,30),0) != 0 { return 105 }
+    if mark(read_i64(p,18),probe) != 0 { return 106 }
+    // Previous path stays B. Only width and score may overlap publication.
+    if copy(rec+12,read_i64(p,21)+16,8,work) != 0 { return 107 }
+    if clear(bq,0,1,work) != 0 { return 108 }
+    if clear(read_i64(p,23),0,1,work) != 0 { return 109 }
+    if launch(read_i64(p,26),464,1,1,64,1,1,0,work,read_i64(p,31),0) != 0 { return 110 }
+    if read_i64(p,33) != 0 {
+        if copy(rec+40,bq,4,work) != 0 { return 111 }
+    }
+    if launch(read_i64(p,27),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 112 }
+    if wait_event(work,read_i64(p,18),0) != 0 { return 113 }
+    if launch(read_i64(p,28),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 114 }
+    if launch(read_i64(p,29),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 115 }
+    0
+}
+
+fn gp2_priorities(p: *mut i64, plan: i64) -> i64 with Mut, Panic {
+    let nodes = read_i64(p,7) as fn(i64,i64,i64) -> i32
+    let kind = read_i64(p,8) as fn(i64,i64) -> i32
+    let params = read_i64(p,9) as fn(i64,i64) -> i32
+    let set_attr = read_i64(p,10) as fn(i64,i64,i64) -> i32
+    let get_attr = read_i64(p,11) as fn(i64,i64,i64) -> i32
+    let base = p as i64
+    if nodes(plan,0,base+288) != 0 { return 201 }
+    if read_i64(p,36) > 32 { return 202 }
+    if nodes(plan,base+304,base+288) != 0 { return 203 }
+    var i: i64 = 0
+    var kernels: i64 = 0
+    var probes: i64 = 0
+    while i < read_i64(p,36) {
+        let node = read_i64(p,38+i)
+        if kind(node,base+296) != 0 { return 204 }
+        if read_i64(p,37) == 0 {
+            if params(node,base+560) != 0 { return 205 }
+            kernels = kernels+1
+            var priority: i64 = 0
+            if read_i64(p,70) == read_i64(p,25) {
+                probes = probes+1
+                priority = 4294967294
+            }
+            write_i64(p,86,priority)
+            if set_attr(node,8,base+688) != 0 { return 206 }
+            if get_attr(node,8,base+752) != 0 { return 207 }
+            if (read_i64(p,94) & 4294967295) != priority { return 208 }
+        }
+        i = i+1
+    }
+    if kernels != 5 || probes != 1 { return 209 }
+    0
+}
+
+// Phases 0 prepare, 1 execute. Slots 102 and 103 hold launch and upload.
+// Missing optional graph APIs select direct issue before any capture.
+// Never retry a failed submission, which could partially execute a batch.
+pub fn gp2_dispatch(p: *mut i64, phase: i64) -> i64 with Mut, Panic {
+    if read_i64(p,24) != 65536 { return 300 }
+    let work = read_i64(p,15)
+    if phase == 1 {
+        let handle = read_i64(p,34)
+        if handle == 0 { return gp2_enqueue(p) }
+        let replay = read_i64(p,102) as fn(i64,i64) -> i32
+        return replay(handle,work) as i64
+    }
+    if phase != 0 || read_i64(p,34) != 0 { return 301 }
+    var i: i64 = 0
+    while i < 14 {
+        if read_i64(p,i) == 0 {
+            if i < 5 { return 302 }
+            return 0
+        }
+        i = i+1
+    }
+    if read_i64(p,102) == 0 || read_i64(p,103) == 0 { return 0 }
+    let begin = read_i64(p,5) as fn(i64,i64) -> i32
+    let finish = read_i64(p,6) as fn(i64,i64) -> i32
+    let instantiate = read_i64(p,12) as fn(i64,i64,i64) -> i32
+    let destroy = read_i64(p,13) as fn(i64) -> i32
+    let upload = read_i64(p,103) as fn(i64,i64) -> i32
+    let base = p as i64
+    if begin(work,1) != 0 { return 303 }
+    let status = gp2_enqueue(p)
+    if finish(work,base+280) != 0 { return 304 }
+    let plan = read_i64(p,35)
+    var result = status
+    if result == 0 { result = gp2_priorities(p,plan) }
+    if result == 0 {
+        if instantiate(base+272,plan,8) != 0 { result = 305 }
+    }
+    if destroy(plan) != 0 { return 306 }
+    if result != 0 { return result }
+    if upload(read_i64(p,34),work) != 0 { return 307 }
+    0
+}
