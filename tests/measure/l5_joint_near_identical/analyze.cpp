@@ -23,7 +23,7 @@ static std::string method(int m){return m==0?"seq":m==1?"joint2":m==2?"joint3":"
 struct Row{Ref r;Sio s;long double ratio{},alt_ratio{};};
 int main(int argc,char**argv){
  if(argc!=6){std::cerr<<"usage: analyze REFERENCE REFERENCE_STORED SIO_OUT INPUT_BITS REPORT\n";return 2;}
- auto ex=read_refs(argv[1]),alt=read_refs(argv[2]),so=read_sio(argv[3]),ib=read_bits(argv[4]);std::ofstream out(argv[5]);if(!out)throw std::runtime_error("cannot write report");
+ auto ex=read_refs(argv[1]); auto alt=read_refs(argv[2]); auto so=read_sio(argv[3]); auto ib=read_bits(argv[4]); std::ofstream out(argv[5]);if(!out)throw std::runtime_error("cannot write report");
  std::vector<Row>rows;using K=std::tuple<int,int,int>;std::map<K,int>total,eligible,above,singular;std::map<K,std::map<int,int>>statuses;std::map<K,long double>worst;
  for(const auto&[key,r]:ex){auto si=so.find(key);if(si==so.end())throw std::runtime_error("missing SIO row");auto ai=alt.find(key);if(ai==alt.end())throw std::runtime_error("missing stored ref");K k={r.cell,r.n,r.method};++total[k];++statuses[k][si->second.status];if(r.singular){++singular[k];continue;}if(si->second.status!=0)continue;++eligible[k];long double ratio=std::fabs(static_cast<long double>(si->second.mean)-r.mean)/r.u;long double ar=std::fabs(static_cast<long double>(si->second.mean)-ai->second.mean)/ai->second.u;if(ratio>0.01L)++above[k];if(!worst.count(k)||ratio>worst[k])worst[k]=ratio;rows.push_back(Row{r,si->second,ratio,ar});}
  out<<"L5-JOINT-NEAR-IDENTICAL REPORT\nclassification=OBSERVED measurements; exact GLS and arithmetic are ESTABLISHED for these inputs; causal attribution is INFERRED\nthreshold=abs(sounio_mean-exact_mean)/exact_u > 0.01\n";
