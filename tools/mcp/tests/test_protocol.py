@@ -401,9 +401,13 @@ def test_unknown_method_is_method_not_found() -> None:
         {"source_path": "examples/hello.sio", "env": {"KEY": 1}},
     ],
 )
-def test_invalid_run_arguments_rejected_without_invocation(
+def test_invalid_run_arguments_return_tool_error_without_invocation(
     monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object]
 ) -> None:
+    # P1: a valid outer tools/call whose arguments violate the advertised
+    # inputSchema is a recoverable tool error (isError=true), not a JSON-RPC
+    # -32602 protocol error. No tool is invoked, and no structuredContent is
+    # emitted on this path (there is no output-schema-shaped result document).
     invoked: list[object] = []
 
     async def fake_run(*args: object) -> dict[str, object]:
@@ -426,13 +430,21 @@ def test_invalid_run_arguments_rejected_without_invocation(
         )
     )
     assert response is not None
-    assert response["error"]["code"] == -32602
+    assert "error" not in response
+    result = response["result"]
+    assert result["isError"] is True
+    assert result["resultType"] == "complete"
+    assert "structuredContent" not in result
+    assert result["content"][0]["type"] == "text"
+    assert "tools/call arguments." in result["content"][0]["text"]
     assert invoked == []
 
 
-def test_invalid_arguments_rejected_on_legacy_path_too(
+def test_invalid_arguments_return_tool_error_on_legacy_path_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Same inner/outer distinction on the legacy path: isError=true with no
+    # resultType and no structuredContent; the tool is never invoked.
     invoked: list[object] = []
 
     async def fake_run(*args: object) -> dict[str, object]:
@@ -454,8 +466,78 @@ def test_invalid_arguments_rejected_on_legacy_path_too(
         )
     )
     assert response is not None
-    assert response["error"]["code"] == -32602
+    assert "error" not in response
+    result = response["result"]
+    assert result["isError"] is True
+    assert "resultType" not in result
+    assert "structuredContent" not in result
+    assert "tools/call arguments." in result["content"][0]["text"]
     assert invoked == []
+
+
+def test_check_input_schema_violations_are_tool_errors_in_both_eras(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # P1 acceptance: known sounio_check with {} or numeric source_path yields
+    # isError=true with the diagnostic and no invocation, modern and legacy.
+    invoked: list[object] = []
+
+    async def fake_check(*args: object) -> dict[str, object]:
+        invoked.append(args)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server_module, "check_tool", fake_check)
+    for request_id, arguments, modern in [
+        (26, {}, True),
+        (27, {"source_path": 42}, True),
+        (28, {}, False),
+        (29, {"source_path": 42}, False),
+    ]:
+        params: dict[str, object] = {"name": "sounio_check", "arguments": arguments}
+        if modern:
+            params["_meta"] = _modern_meta()
+        response = server_module._dispatch_jsonrpc_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": params,
+                }
+            )
+        )
+        assert response is not None
+        assert "error" not in response
+        result = response["result"]
+        assert result["isError"] is True
+        assert "structuredContent" not in result
+        if modern:
+            assert result["resultType"] == "complete"
+        else:
+            assert "resultType" not in result
+        assert "source_path" in result["content"][0]["text"]
+    assert invoked == []
+
+
+def test_outer_tools_call_errors_stay_jsonrpc_protocol_errors() -> None:
+    # Outer request problems keep -32602: a non-object arguments container and
+    # an unknown tool name are protocol errors, not recoverable tool errors.
+    for request_id, params in [
+        (30, {"name": "sounio_check", "arguments": "not-an-object"}),
+        (31, {"name": "sounio_no_such_tool", "arguments": {}}),
+    ]:
+        response = server_module._dispatch_jsonrpc_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": params,
+                }
+            )
+        )
+        assert response is not None
+        assert response["error"]["code"] == -32602
 
 
 def test_omitted_optional_arguments_keep_defaults(
@@ -645,7 +727,7 @@ def test_legacy_list_results_have_no_cache_metadata() -> None:
 def test_present_null_arguments_rejected_for_every_tool(
     tool_name: str, arguments: dict[str, object]
 ) -> None:
-    with pytest.raises(server_module.InvalidParamsError):
+    with pytest.raises(server_module.ToolInputError):
         server_module._validate_tool_arguments(tool_name, arguments)
 
 
