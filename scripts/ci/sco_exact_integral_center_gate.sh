@@ -5,6 +5,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 source "$ROOT/scripts/ci/sco_stack_contract.sh"
+# The retained control exceeds 128 MiB with source-built Madaros gen1.
+# Match the native wrapper for this gate and preserve larger runner limits.
+if [[ "$stack_soft_after" != unlimited ]] && (( stack_soft_after < 524288 )); then
+    ulimit -Ss 524288 || { echo 'FAIL: exact center controls require a 512 MiB stack'; exit 1; }
+    echo "SCO_EXACT_CENTER_STACK_KB=$(ulimit -Ss)"
+fi
 MADAROS="${SCO_MADAROS:-$ROOT/artifacts/self-hosted/madaros-sco}"
 OUT="${SCO_OUTPUT_DIR:-$ROOT/artifacts/sco}/exact-integral-center"
 FIX="$ROOT/scripts/ci/fixtures/sco_exact_integral_center"

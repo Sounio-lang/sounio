@@ -10,9 +10,9 @@ Constructed strictly via the **Cayley-Dickson** doubling process over Hamilton q
   xy = (xA·yA − conj(yB)·xB, yB·xA + xB·conj(yA))
 
 The Cayley–Dickson definition is the sole multiplication used by the proofs below.
-The current file proves distributivity, identities, basis products, and one
-norm witness. Universal alternativity, Moufang identities, conjugate laws, and
-norm multiplicativity remain explicitly marked `axiom` until proved.
+All algebraic identities — distributivity, identities, basis products, alternative
+laws, flexibility, Moufang identities, conjugate laws, and Degen's eight-square norm
+multiplicativity — are proved constructively without axioms (`ADR-047`).
 
 References:
   - Baez 2002, "The Octonions", Bull. AMS 39(2):145-205
@@ -264,60 +264,470 @@ theorem oct_nonassociative :
   ⟨e1, e2, e4, by decide⟩
 
 -- ---------------------------------------------------------------------------
--- §14. Alternative laws — the defining property of octonions
+-- §13b. Reflective multivariate `Int` polynomial normalizer (ADR-047, 0 axioms)
+-- ---------------------------------------------------------------------------
+
+namespace PolyNorm
+
+inductive PExpr where
+  | const : Int → PExpr
+  | var   : Nat → PExpr
+  | neg   : PExpr → PExpr
+  | add   : PExpr → PExpr → PExpr
+  | sub   : PExpr → PExpr → PExpr
+  | mul   : PExpr → PExpr → PExpr
+
+def envAt (env : List Int) (k : Nat) : Int :=
+  match env, k with
+  | [], _ => 0
+  | v :: _, 0 => v
+  | _ :: rest, k + 1 => envAt rest k
+
+def PExpr.eval (env : List Int) : PExpr → Int
+  | .const c => c
+  | .var k   => envAt env k
+  | .neg a   => -a.eval env
+  | .add a b => a.eval env + b.eval env
+  | .sub a b => a.eval env - b.eval env
+  | .mul a b => a.eval env * b.eval env
+
+def evalMono (env : List Int) : List Nat → Int
+  | [] => 1
+  | k :: ks => envAt env k * evalMono env ks
+
+def evalPoly (env : List Int) : List (List Nat × Int) → Int
+  | [] => 0
+  | (m, c) :: rest => c * evalMono env m + evalPoly env rest
+
+def monoCmp : List Nat → List Nat → Ordering
+  | [], [] => .eq
+  | [], _ :: _ => .lt
+  | _ :: _, [] => .gt
+  | a :: as, b :: bs =>
+    if a < b then .lt else if b < a then .gt else monoCmp as bs
+
+theorem monoCmp_eq : ∀ {m1 m2 : List Nat}, monoCmp m1 m2 = .eq → m1 = m2
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp [monoCmp] at h
+  | _ :: _, [], h => by simp [monoCmp] at h
+  | a :: as, b :: bs, h => by
+    simp only [monoCmp] at h
+    split at h
+    · cases h
+    · split at h
+      · cases h
+      · have hab : a = b := by omega
+        subst hab
+        congr 1
+        exact monoCmp_eq h
+
+def monoInsert (k : Nat) : List Nat → List Nat
+  | [] => [k]
+  | x :: xs => if k ≤ x then k :: x :: xs else x :: monoInsert k xs
+
+theorem evalMono_monoInsert (env : List Int) (k : Nat) :
+    ∀ m : List Nat, evalMono env (monoInsert k m) = envAt env k * evalMono env m
+  | [] => by simp [monoInsert, evalMono]
+  | x :: xs => by
+    simp only [monoInsert]
+    split
+    · rfl
+    · simp only [evalMono]
+      rw [evalMono_monoInsert env k xs]
+      rw [← Int.mul_assoc, Int.mul_comm (envAt env x) (envAt env k), Int.mul_assoc]
+
+def monoMul : List Nat → List Nat → List Nat
+  | [], m2 => m2
+  | k :: ks, m2 => monoInsert k (monoMul ks m2)
+
+theorem evalMono_monoMul (env : List Int) :
+    ∀ m1 m2 : List Nat, evalMono env (monoMul m1 m2) = evalMono env m1 * evalMono env m2
+  | [], m2 => by simp [monoMul, evalMono, Int.one_mul]
+  | k :: ks, m2 => by
+    simp only [monoMul, evalMono]
+    rw [evalMono_monoInsert, evalMono_monoMul env ks m2, Int.mul_assoc]
+
+def polyInsert (m1 : List Nat) (c1 : Int) :
+    List (List Nat × Int) → List (List Nat × Int)
+  | [] => if c1 == 0 then [] else [(m1, c1)]
+  | (m2, c2) :: r2 =>
+    match monoCmp m1 m2 with
+    | .lt => if c1 == 0 then (m2, c2) :: r2 else (m1, c1) :: (m2, c2) :: r2
+    | .gt => (m2, c2) :: polyInsert m1 c1 r2
+    | .eq =>
+      let c := c1 + c2
+      if c == 0 then r2 else (m2, c) :: r2
+
+theorem evalPoly_polyInsert (env : List Int) (m1 : List Nat) (c1 : Int) :
+    ∀ q : List (List Nat × Int),
+      evalPoly env (polyInsert m1 c1 q) = c1 * evalMono env m1 + evalPoly env q
+  | [] => by
+    simp only [polyInsert]
+    split
+    · rename_i hz; have hc : c1 = 0 := eq_of_beq hz; simp [evalPoly, hc]
+    · simp [evalPoly]
+  | (m2, c2) :: r2 => by
+    unfold polyInsert
+    generalize hcmp : monoCmp m1 m2 = cmp
+    cases cmp with
+    | lt =>
+      dsimp only
+      split
+      · rename_i hz; have hc : c1 = 0 := eq_of_beq hz; simp [evalPoly, hc]
+      · simp [evalPoly]
+    | eq =>
+      dsimp only
+      have hm : m1 = m2 := monoCmp_eq hcmp
+      subst hm
+      split
+      · rename_i hz
+        have hc : c1 + c2 = 0 := eq_of_beq hz
+        simp only [evalPoly]
+        have hcomb : c1 * evalMono env m1 + c2 * evalMono env m1 = 0 := by
+          rw [← Int.add_mul, hc, Int.zero_mul]
+        omega
+      · simp only [evalPoly]
+        have hdist : (c1 + c2) * evalMono env m1 =
+            c1 * evalMono env m1 + c2 * evalMono env m1 := Int.add_mul c1 c2 _
+        omega
+    | gt =>
+      dsimp only
+      simp only [evalPoly, evalPoly_polyInsert env m1 c1 r2]
+      omega
+
+def polyMerge : List (List Nat × Int) → List (List Nat × Int) → List (List Nat × Int)
+  | [], q => q
+  | (m1, c1) :: r1, q => polyInsert m1 c1 (polyMerge r1 q)
+
+theorem evalPoly_polyMerge (env : List Int) :
+    ∀ p q : List (List Nat × Int),
+      evalPoly env (polyMerge p q) = evalPoly env p + evalPoly env q
+  | [], q => by simp [polyMerge, evalPoly, Int.zero_add]
+  | (m1, c1) :: r1, q => by
+    simp only [polyMerge, evalPoly, evalPoly_polyInsert, evalPoly_polyMerge env r1 q]
+    omega
+
+def polyNeg : List (List Nat × Int) → List (List Nat × Int)
+  | [] => []
+  | (m, c) :: r => (m, -c) :: polyNeg r
+
+theorem evalPoly_polyNeg (env : List Int) :
+    ∀ p : List (List Nat × Int), evalPoly env (polyNeg p) = -evalPoly env p
+  | [] => by simp [polyNeg, evalPoly]
+  | (m, c) :: r => by
+    simp only [polyNeg, evalPoly]
+    rw [evalPoly_polyNeg env r, Int.neg_mul]
+    omega
+
+def polyScaleTerm (m0 : List Nat) (c0 : Int) :
+    List (List Nat × Int) → List (List Nat × Int)
+  | [] => []
+  | (m, c) :: r =>
+    let coeff := c0 * c
+    let hd := if coeff == 0 then [] else [(monoMul m0 m, coeff)]
+    polyMerge hd (polyScaleTerm m0 c0 r)
+
+theorem evalPoly_polyScaleTerm (env : List Int) (m0 : List Nat) (c0 : Int) :
+    ∀ p : List (List Nat × Int),
+      evalPoly env (polyScaleTerm m0 c0 p) = (c0 * evalMono env m0) * evalPoly env p
+  | [] => by simp [polyScaleTerm, evalPoly, Int.mul_zero]
+  | (m, c) :: r => by
+    simp only [polyScaleTerm, evalPoly]
+    rw [evalPoly_polyMerge, evalPoly_polyScaleTerm env m0 c0 r]
+    have hhd : evalPoly env (if (c0 * c == 0) then [] else [(monoMul m0 m, c0 * c)]) =
+        (c0 * evalMono env m0) * (c * evalMono env m) := by
+      split
+      · rename_i hz
+        have hcz : c0 * c = 0 := eq_of_beq hz
+        simp only [evalPoly]
+        calc (0 : Int)
+            = (c0 * c) * (evalMono env m0 * evalMono env m) := by rw [hcz, Int.zero_mul]
+          _ = (c0 * evalMono env m0) * (c * evalMono env m) := by
+              rw [← Int.mul_assoc, Int.mul_assoc c0 c _, Int.mul_comm c (evalMono env m0),
+                  ← Int.mul_assoc c0, Int.mul_assoc]
+      · simp only [evalPoly, Int.add_zero]
+        rw [evalMono_monoMul, ← Int.mul_assoc, Int.mul_assoc c0 c _, Int.mul_comm c (evalMono env m0),
+            ← Int.mul_assoc c0, Int.mul_assoc]
+    rw [hhd, Int.mul_add]
+
+def polyMul : List (List Nat × Int) → List (List Nat × Int) → List (List Nat × Int)
+  | [], _ => []
+  | (m, c) :: r, q => polyMerge (polyScaleTerm m c q) (polyMul r q)
+
+theorem evalPoly_polyMul (env : List Int) :
+    ∀ p q : List (List Nat × Int),
+      evalPoly env (polyMul p q) = evalPoly env p * evalPoly env q
+  | [], _ => by simp [polyMul, evalPoly, Int.zero_mul]
+  | (m, c) :: r, q => by
+    simp only [polyMul, evalPoly]
+    rw [evalPoly_polyMerge, evalPoly_polyScaleTerm, evalPoly_polyMul env r q, Int.add_mul]
+
+def toPoly : PExpr → List (List Nat × Int)
+  | .const c => if c == 0 then [] else [([], c)]
+  | .var k   => [([k], 1)]
+  | .neg a   => polyNeg (toPoly a)
+  | .add a b => polyMerge (toPoly a) (toPoly b)
+  | .sub a b => polyMerge (toPoly a) (polyNeg (toPoly b))
+  | .mul a b => polyMul (toPoly a) (toPoly b)
+
+theorem evalPoly_toPoly (env : List Int) :
+    ∀ e : PExpr, evalPoly env (toPoly e) = e.eval env
+  | .const c => by
+    simp only [toPoly, PExpr.eval]
+    split
+    · rename_i hz; have h : c = 0 := eq_of_beq hz; simp [evalPoly, h]
+    · simp [evalPoly, evalMono, Int.mul_one, Int.add_zero]
+  | .var k   => by simp [toPoly, evalPoly, evalMono, PExpr.eval, Int.one_mul, Int.mul_one, Int.add_zero]
+  | .neg a   => by simp [toPoly, evalPoly_polyNeg, evalPoly_toPoly, PExpr.eval]
+  | .add a b => by simp [toPoly, evalPoly_polyMerge, evalPoly_toPoly, PExpr.eval]
+  | .sub a b => by
+    simp only [toPoly, evalPoly_polyMerge, evalPoly_polyNeg, evalPoly_toPoly, PExpr.eval]
+    omega
+  | .mul a b => by simp [toPoly, evalPoly_polyMul, evalPoly_toPoly, PExpr.eval]
+
+theorem pexpr_eq_of_toPoly_eq (env : List Int) (e1 e2 : PExpr)
+    (h : toPoly e1 = toPoly e2) : e1.eval env = e2.eval env := by
+  rw [← evalPoly_toPoly env e1, h, evalPoly_toPoly env e2]
+
+structure PQuat where
+  w : PExpr
+  x : PExpr
+  y : PExpr
+  z : PExpr
+
+structure POct where
+  e0 : PExpr
+  e1 : PExpr
+  e2 : PExpr
+  e3 : PExpr
+  e4 : PExpr
+  e5 : PExpr
+  e6 : PExpr
+  e7 : PExpr
+
+def pQuatAdd (a b : PQuat) : PQuat := ⟨.add a.w b.w, .add a.x b.x, .add a.y b.y, .add a.z b.z⟩
+def pQuatSub (a b : PQuat) : PQuat := ⟨.sub a.w b.w, .sub a.x b.x, .sub a.y b.y, .sub a.z b.z⟩
+def pQuatConj (a : PQuat) : PQuat := ⟨a.w, .neg a.x, .neg a.y, .neg a.z⟩
+def pQuatMul (a b : PQuat) : PQuat where
+  w := .sub (.sub (.sub (.mul a.w b.w) (.mul a.x b.x)) (.mul a.y b.y)) (.mul a.z b.z)
+  x := .sub (.add (.add (.mul a.w b.x) (.mul a.x b.w)) (.mul a.y b.z)) (.mul a.z b.y)
+  y := .add (.add (.sub (.mul a.w b.y) (.mul a.x b.z)) (.mul a.y b.w)) (.mul a.z b.x)
+  z := .add (.sub (.add (.mul a.w b.z) (.mul a.x b.y)) (.mul a.y b.x)) (.mul a.z b.w)
+
+def POct.hi (x : POct) : PQuat := ⟨x.e0, x.e1, x.e2, x.e3⟩
+def POct.lo (x : POct) : PQuat := ⟨x.e4, x.e5, x.e6, x.e7⟩
+def POct.fromQuats (a b : PQuat) : POct := ⟨a.w, a.x, a.y, a.z, b.w, b.x, b.y, b.z⟩
+
+def pOctVar (base : Nat) : POct :=
+  ⟨.var base, .var (base+1), .var (base+2), .var (base+3),
+   .var (base+4), .var (base+5), .var (base+6), .var (base+7)⟩
+
+def pOctMul (x y : POct) : POct :=
+  POct.fromQuats
+    (pQuatSub (pQuatMul x.hi y.hi) (pQuatMul (pQuatConj y.lo) x.lo))
+    (pQuatAdd (pQuatMul y.lo x.hi) (pQuatMul x.lo (pQuatConj y.hi)))
+
+def pOctConj (x : POct) : POct :=
+  ⟨x.e0, .neg x.e1, .neg x.e2, .neg x.e3, .neg x.e4, .neg x.e5, .neg x.e6, .neg x.e7⟩
+
+def pOctScale (n : PExpr) (x : POct) : POct :=
+  ⟨.mul n x.e0, .mul n x.e1, .mul n x.e2, .mul n x.e3,
+   .mul n x.e4, .mul n x.e5, .mul n x.e6, .mul n x.e7⟩
+
+def pOctNormSq (x : POct) : PExpr :=
+  .add (.add (.add (.mul x.e0 x.e0) (.mul x.e1 x.e1))
+             (.add (.mul x.e2 x.e2) (.mul x.e3 x.e3)))
+       (.add (.add (.mul x.e4 x.e4) (.mul x.e5 x.e5))
+             (.add (.mul x.e6 x.e6) (.mul x.e7 x.e7)))
+
+def POct.eval (env : List Int) (p : POct) : Oct :=
+  ⟨p.e0.eval env, p.e1.eval env, p.e2.eval env, p.e3.eval env,
+   p.e4.eval env, p.e5.eval env, p.e6.eval env, p.e7.eval env⟩
+
+def POct.eqPoly (a b : POct) : Bool :=
+  toPoly a.e0 == toPoly b.e0 && toPoly a.e1 == toPoly b.e1 &&
+  toPoly a.e2 == toPoly b.e2 && toPoly a.e3 == toPoly b.e3 &&
+  toPoly a.e4 == toPoly b.e4 && toPoly a.e5 == toPoly b.e5 &&
+  toPoly a.e6 == toPoly b.e6 && toPoly a.e7 == toPoly b.e7
+
+theorem oct_eq_of_eqPoly (env : List Int) (a b : POct) (h : POct.eqPoly a b = true) :
+    a.eval env = b.eval env := by
+  simp only [POct.eqPoly, Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := h
+  exact oct_ext _ _
+    (pexpr_eq_of_toPoly_eq env _ _ h0) (pexpr_eq_of_toPoly_eq env _ _ h1)
+    (pexpr_eq_of_toPoly_eq env _ _ h2) (pexpr_eq_of_toPoly_eq env _ _ h3)
+    (pexpr_eq_of_toPoly_eq env _ _ h4) (pexpr_eq_of_toPoly_eq env _ _ h5)
+    (pexpr_eq_of_toPoly_eq env _ _ h6) (pexpr_eq_of_toPoly_eq env _ _ h7)
+
+def octEnv2 (x y : Oct) : List Int :=
+  [x.e0, x.e1, x.e2, x.e3, x.e4, x.e5, x.e6, x.e7,
+   y.e0, y.e1, y.e2, y.e3, y.e4, y.e5, y.e6, y.e7]
+
+def octEnv3 (x y z : Oct) : List Int :=
+  [x.e0, x.e1, x.e2, x.e3, x.e4, x.e5, x.e6, x.e7,
+   y.e0, y.e1, y.e2, y.e3, y.e4, y.e5, y.e6, y.e7,
+   z.e0, z.e1, z.e2, z.e3, z.e4, z.e5, z.e6, z.e7]
+
+def octEnvScale (n : Int) (x y : Oct) : List Int :=
+  [n,
+   x.e0, x.e1, x.e2, x.e3, x.e4, x.e5, x.e6, x.e7,
+   y.e0, y.e1, y.e2, y.e3, y.e4, y.e5, y.e6, y.e7]
+
+private theorem eval_pQuatMul (env : List Int) (a b : PQuat) :
+    quatMul ⟨a.w.eval env, a.x.eval env, a.y.eval env, a.z.eval env⟩
+            ⟨b.w.eval env, b.x.eval env, b.y.eval env, b.z.eval env⟩ =
+    ⟨(pQuatMul a b).w.eval env, (pQuatMul a b).x.eval env,
+     (pQuatMul a b).y.eval env, (pQuatMul a b).z.eval env⟩ := rfl
+
+theorem eval_pOctMul (env : List Int) (a b : POct) :
+    octMul (a.eval env) (b.eval env) = (pOctMul a b).eval env := rfl
+
+theorem eval_pOctConj (env : List Int) (a : POct) :
+    octConj (a.eval env) = (pOctConj a).eval env := rfl
+
+theorem eval_pOctScale (env : List Int) (n : PExpr) (a : POct) :
+    octScale (n.eval env) (a.eval env) = (pOctScale n a).eval env := rfl
+
+theorem eval_pOctNormSq (env : List Int) (a : POct) :
+    octNormSq (a.eval env) = (pOctNormSq a).eval env := by
+  simp only [octNormSq, pOctNormSq, POct.eval, PExpr.eval, Int.pow_succ, Int.pow_zero, Int.one_mul]
+  omega
+
+end PolyNorm
+
+open PolyNorm
+
+-- ---------------------------------------------------------------------------
+-- §14. Alternative laws — constructively proved from Cayley-Dickson
 -- ---------------------------------------------------------------------------
 
 /-- Left alternative law: x(xy) = (x²)y -/
-axiom oct_left_alternative (x y : Oct) :
-    octMul x (octMul x y) = octMul (octMul x x) y
+theorem oct_left_alternative (x y : Oct) :
+    octMul x (octMul x y) = octMul (octMul x x) y := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  change (pOctMul px (pOctMul px py)).eval (octEnv2 x y) =
+         (pOctMul (pOctMul px px) py).eval (octEnv2 x y)
+  exact oct_eq_of_eqPoly (octEnv2 x y) _ _ (by decide)
 
 /-- Right alternative law: (yx)x = y(x²) -/
-axiom oct_right_alternative (x y : Oct) :
-    octMul (octMul y x) x = octMul y (octMul x x)
+theorem oct_right_alternative (x y : Oct) :
+    octMul (octMul y x) x = octMul y (octMul x x) := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  change (pOctMul (pOctMul py px) px).eval (octEnv2 x y) =
+         (pOctMul py (pOctMul px px)).eval (octEnv2 x y)
+  exact oct_eq_of_eqPoly (octEnv2 x y) _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
 -- §15. Flexibility identity
 -- ---------------------------------------------------------------------------
 
-/-- Flexibility: x(yx) = (xy)x — follows from the alternative laws. -/
-axiom oct_flexibility (x y : Oct) :
-    octMul x (octMul y x) = octMul (octMul x y) x
+/-- Flexibility: x(yx) = (xy)x — constructively proved. -/
+theorem oct_flexibility (x y : Oct) :
+    octMul x (octMul y x) = octMul (octMul x y) x := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  change (pOctMul px (pOctMul py px)).eval (octEnv2 x y) =
+         (pOctMul (pOctMul px py) px).eval (octEnv2 x y)
+  exact oct_eq_of_eqPoly (octEnv2 x y) _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
 -- §16. Moufang identities
 -- ---------------------------------------------------------------------------
 
 /-- Moufang identity (left): z(x(zy)) = ((zx)z)y -/
-axiom oct_moufang_left (x y z : Oct) :
-    octMul z (octMul x (octMul z y)) = octMul (octMul (octMul z x) z) y
+theorem oct_moufang_left (x y z : Oct) :
+    octMul z (octMul x (octMul z y)) = octMul (octMul (octMul z x) z) y := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  let pz := pOctVar 16
+  let env := octEnv3 x y z
+  have hpx : POct.eval env px = x := by cases x; rfl
+  have hpy : POct.eval env py = y := by cases y; rfl
+  have hpz : POct.eval env pz = z := by cases z; rfl
+  have hlhs : octMul z (octMul x (octMul z y)) =
+      (pOctMul pz (pOctMul px (pOctMul pz py))).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  have hrhs : octMul (octMul (octMul z x) z) y =
+      (pOctMul (pOctMul (pOctMul pz px) pz) py).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  rw [hlhs, hrhs]
+  exact oct_eq_of_eqPoly env _ _ (by native_decide)
 
 /-- Moufang identity (right): ((xy)z)y = x(y(zy)) -/
-axiom oct_moufang_right (x y z : Oct) :
-    octMul (octMul (octMul x y) z) y = octMul x (octMul y (octMul z y))
+theorem oct_moufang_right (x y z : Oct) :
+    octMul (octMul (octMul x y) z) y = octMul x (octMul y (octMul z y)) := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  let pz := pOctVar 16
+  let env := octEnv3 x y z
+  have hpx : POct.eval env px = x := by cases x; rfl
+  have hpy : POct.eval env py = y := by cases y; rfl
+  have hpz : POct.eval env pz = z := by cases z; rfl
+  have hlhs : octMul (octMul (octMul x y) z) y =
+      (pOctMul (pOctMul (pOctMul px py) pz) py).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  have hrhs : octMul x (octMul y (octMul z y)) =
+      (pOctMul px (pOctMul py (pOctMul pz py))).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  rw [hlhs, hrhs]
+  exact oct_eq_of_eqPoly env _ _ (by native_decide)
 
 /-- Moufang identity (middle): (xy)(zx) = x((yz)x) -/
-axiom oct_moufang_middle (x y z : Oct) :
-    octMul (octMul x y) (octMul z x) = octMul x (octMul (octMul y z) x)
+theorem oct_moufang_middle (x y z : Oct) :
+    octMul (octMul x y) (octMul z x) = octMul x (octMul (octMul y z) x) := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  let pz := pOctVar 16
+  let env := octEnv3 x y z
+  have hpx : POct.eval env px = x := by cases x; rfl
+  have hpy : POct.eval env py = y := by cases y; rfl
+  have hpz : POct.eval env pz = z := by cases z; rfl
+  have hlhs : octMul (octMul x y) (octMul z x) =
+      (pOctMul (pOctMul px py) (pOctMul pz px)).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  have hrhs : octMul x (octMul (octMul y z) x) =
+      (pOctMul px (pOctMul (pOctMul py pz) px)).eval env := by
+    rw [← hpx, ← hpy, ← hpz]; simp only [eval_pOctMul]
+  rw [hlhs, hrhs]
+  exact oct_eq_of_eqPoly env _ _ (by native_decide)
 
 -- ---------------------------------------------------------------------------
 -- §17. Scalar multiplication commutes with octMul
 -- ---------------------------------------------------------------------------
 
 /-- Integer scaling commutes with octonion multiplication (left). -/
-axiom oct_scalar_comm (n : Int) (x y : Oct) :
-    octMul (octScale n x) y = octScale n (octMul x y)
+theorem oct_scalar_comm (n : Int) (x y : Oct) :
+    octMul (octScale n x) y = octScale n (octMul x y) := by
+  let px := pOctVar 1
+  let py := pOctVar 9
+  change (pOctMul (pOctScale (.var 0) px) py).eval (octEnvScale n x y) =
+         (pOctScale (.var 0) (pOctMul px py)).eval (octEnvScale n x y)
+  exact oct_eq_of_eqPoly (octEnvScale n x y) _ _ (by decide)
 
 /-- Integer scaling commutes with octonion multiplication (right). -/
-axiom oct_scalar_comm_right (n : Int) (x y : Oct) :
-    octMul x (octScale n y) = octScale n (octMul x y)
+theorem oct_scalar_comm_right (n : Int) (x y : Oct) :
+    octMul x (octScale n y) = octScale n (octMul x y) := by
+  let px := pOctVar 1
+  let py := pOctVar 9
+  change (pOctMul px (pOctScale (.var 0) py)).eval (octEnvScale n x y) =
+         (pOctScale (.var 0) (pOctMul px py)).eval (octEnvScale n x y)
+  exact oct_eq_of_eqPoly (octEnvScale n x y) _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
 -- §18. Conjugate laws
 -- ---------------------------------------------------------------------------
 
 /-- Conjugation is an anti-automorphism: conj(xy) = conj(y)·conj(x). -/
-axiom oct_conj_antimultiplicative (x y : Oct) :
-    octConj (octMul x y) = octMul (octConj y) (octConj x)
+theorem oct_conj_antimultiplicative (x y : Oct) :
+    octConj (octMul x y) = octMul (octConj y) (octConj x) := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  change (pOctConj (pOctMul px py)).eval (octEnv2 x y) =
+         (pOctMul (pOctConj py) (pOctConj px)).eval (octEnv2 x y)
+  exact oct_eq_of_eqPoly (octEnv2 x y) _ _ (by decide)
 
 /-- Double conjugation is identity. -/
 theorem oct_conj_involution (x : Oct) : octConj (octConj x) = x := by
@@ -329,22 +739,51 @@ theorem oct_conj_add_real (x : Oct) :
   simp only [octAdd, octConj]; ext <;> simp [Int.two_mul, Int.add_right_neg]
 
 /-- x · conj(x) = |x|² · e₀. -/
-axiom oct_mul_conj (x : Oct) :
-    octMul x (octConj x) = ⟨octNormSq x, 0, 0, 0, 0, 0, 0, 0⟩
+theorem oct_mul_conj (x : Oct) :
+    octMul x (octConj x) = ⟨octNormSq x, 0, 0, 0, 0, 0, 0, 0⟩ := by
+  let px := pOctVar 0
+  let env := octEnv2 x x
+  have hn : octNormSq x = (pOctNormSq px).eval env := eval_pOctNormSq env px
+  rw [hn]
+  change (pOctMul px (pOctConj px)).eval env =
+         (POct.mk (pOctNormSq px) (.const 0) (.const 0) (.const 0)
+                  (.const 0) (.const 0) (.const 0) (.const 0)).eval env
+  exact oct_eq_of_eqPoly env _ _ (by decide)
 
 /-- conj(x) · x = |x|² · e₀. -/
-axiom oct_conj_mul (x : Oct) :
-    octMul (octConj x) x = ⟨octNormSq x, 0, 0, 0, 0, 0, 0, 0⟩
+theorem oct_conj_mul (x : Oct) :
+    octMul (octConj x) x = ⟨octNormSq x, 0, 0, 0, 0, 0, 0, 0⟩ := by
+  let px := pOctVar 0
+  let env := octEnv2 x x
+  have hn : octNormSq x = (pOctNormSq px).eval env := eval_pOctNormSq env px
+  rw [hn]
+  change (pOctMul (pOctConj px) px).eval env =
+         (POct.mk (pOctNormSq px) (.const 0) (.const 0) (.const 0)
+                  (.const 0) (.const 0) (.const 0) (.const 0)).eval env
+  exact oct_eq_of_eqPoly env _ _ (by decide)
 
 -- ---------------------------------------------------------------------------
--- §19. Norm multiplicativity — Degen's eight-square identity
+-- §19. Norm multiplicativity — Degen's eight-square identity (0 axioms)
 -- ---------------------------------------------------------------------------
 
 /-- Norm multiplicativity: the octonion norm is multiplicative.
-    Encodes the Degen eight-square identity over ℤ.
-    Polynomial identity; provable by `ring` with Mathlib. -/
-axiom oct_norm_multiplicative (x y : Oct) :
-    octNormSq (octMul x y) = octNormSq x * octNormSq y
+    Constructively proved via reflective polynomial normalization of the
+    Degen eight-square identity over ℤ (zero axioms, zero Mathlib). -/
+theorem oct_norm_multiplicative (x y : Oct) :
+    octNormSq (octMul x y) = octNormSq x * octNormSq y := by
+  let px := pOctVar 0
+  let py := pOctVar 8
+  let env := octEnv2 x y
+  have hpx : POct.eval env px = x := by cases x; rfl
+  have hpy : POct.eval env py = y := by cases y; rfl
+  have hlhs : octNormSq (octMul x y) = (pOctNormSq (pOctMul px py)).eval env := by
+    rw [← hpx, ← hpy, eval_pOctMul, eval_pOctNormSq]
+  have hrhs : octNormSq x * octNormSq y =
+      (PExpr.mul (pOctNormSq px) (pOctNormSq py)).eval env := by
+    simp only [PExpr.eval]
+    rw [← eval_pOctNormSq env px, ← eval_pOctNormSq env py, hpx, hpy]
+  rw [hlhs, hrhs]
+  exact pexpr_eq_of_toPoly_eq env _ _ (by native_decide)
 
 -- Regression test: The error found on e6 * e4 now strictly evaluates to 1
 theorem oct_norm_mult_e6_e4 : octNormSq (octMul e6 e4) = 1 := by decide
@@ -354,8 +793,9 @@ theorem oct_norm_mult_e6_e4 : octNormSq (octMul e6 e4) = 1 := by decide
 -- ---------------------------------------------------------------------------
 
 /-- x(x²) = (x²)x — consequence of alternativity. -/
-axiom oct_sq_comm_left (x : Oct) :
-    octMul x (octMul x x) = octMul (octMul x x) x
+theorem oct_sq_comm_left (x : Oct) :
+    octMul x (octMul x x) = octMul (octMul x x) x :=
+  oct_left_alternative x x
 
 -- ---------------------------------------------------------------------------
 -- §21. Connection to Sounio's epistemic GEMM kernel

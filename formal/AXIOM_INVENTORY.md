@@ -11,123 +11,14 @@ files say in comments that they use no `sorry` or no axioms).
 | Count | Value |
 |---|---:|
 | `sorry` in code | 0 |
-| `axiom` declarations | 59, in 10 files |
-| `native_decide` uses | 741, in 110 files |
+| `axiom` declarations | 0, in 0 files |
+| `native_decide` uses | 759, in 114 files |
 
 A theorem that depends on one of these axioms is proved *relative to* it.
 `native_decide` adds `Lean.ofReduceBool` to the trusted base: it trusts the
 compiled evaluator, not the kernel alone.
 
 ## `axiom` declarations, by file
-
-### `formal/Epistemic.lean` (20)
-
-| Line | Axiom |
-|---:|---|
-| 265 | `float_add_nonneg` |
-| 268 | `float_mul_nonneg` |
-| 271 | `float_abs_nonneg` |
-| 274 | `float_le_antisymm` |
-| 277 | `float_add_le_add` |
-| 280 | `float_mul_le_mul_left` |
-| 283 | `float_le_refl` |
-| 286 | `float_le_trans` |
-| 289 | `float_add_comm` |
-| 294 | `float_mul_comm` |
-| 299 | `float_add_zero` |
-| 302 | `float_zero_add` |
-| 305 | `float_mul_one` |
-| 308 | `float_one_mul` |
-| 311 | `float_mul_zero` |
-| 314 | `float_zero_mul` |
-| 319 | `float_abs_one` |
-| 322 | `float_zero_nonneg` |
-| 325 | `float_sub_self` |
-| 328 | `float_div_one` |
-
-### `formal/OctonionAlgebra.lean` (13)
-
-| Line | Axiom |
-|---:|---|
-| 271 | `oct_left_alternative` |
-| 275 | `oct_right_alternative` |
-| 283 | `oct_flexibility` |
-| 291 | `oct_moufang_left` |
-| 295 | `oct_moufang_right` |
-| 299 | `oct_moufang_middle` |
-| 307 | `oct_scalar_comm` |
-| 311 | `oct_scalar_comm_right` |
-| 319 | `oct_conj_antimultiplicative` |
-| 332 | `oct_mul_conj` |
-| 336 | `oct_conj_mul` |
-| 346 | `oct_norm_multiplicative` |
-| 357 | `oct_sq_comm_left` |
-
-### `formal/HessianAD.lean` (6)
-
-| Line | Axiom |
-|---:|---|
-| 543 | `float_zero_mul_ax` |
-| 546 | `float_mul_zero_ax` |
-| 549 | `float_zero_add_ax` |
-| 552 | `float_add_zero_ax` |
-| 555 | `float_add_comm_ax` |
-| 558 | `float_mul_comm_ax` |
-
-### `formal/lean4/SounioIEEE754Spec.lean` (6)
-
-| Line | Axiom |
-|---:|---|
-| 105 | `Float.toRat` |
-| 122 | `Float.IsFiniteNormal` |
-| 137 | `Float.toRat_le_iff_finite` |
-| 183 | `Float.mul_rne_bound` |
-| 209 | `Float.add_rne_bound` |
-| 242 | `Float.div_rne_bound` |
-
-### `formal/SecondOrderGUM.lean` (4)
-
-| Line | Axiom |
-|---:|---|
-| 153 | `float_le_refl` |
-| 156 | `float_add_le_add` |
-| 160 | `float_mul_nonneg` |
-| 165 | `float_trace_term_nonneg` |
-
-### `formal/lean4/SounioFloatInstance.lean` (4)
-
-| Line | Axiom |
-|---:|---|
-| 209 | `Float.le_trans` |
-| 216 | `Float.zero_le_zero` |
-| 230 | `Float.mul_le_mul_of_nonneg_right_bounded` |
-| 241 | `Float.add_le_add_right_bounded` |
-
-### `formal/TypeCheckerSoundness.lean` (3)
-
-| Line | Axiom |
-|---:|---|
-| 47 | `float_le_refl` |
-| 50 | `float_le_trans` |
-| 53 | `float_add_le_add` |
-
-### `formal/NonAssocHessian.lean` (1)
-
-| Line | Axiom |
-|---:|---|
-| 259 | `decidable_fano` |
-
-### `formal/lean4/SounioErdos90UnitSpectrum.lean` (1)
-
-| Line | Axiom |
-|---:|---|
-| 278 | `planar_udg_K23_free` |
-
-### `formal/lean4/SounioImpossibilityChain.lean` (1)
-
-| Line | Axiom |
-|---:|---|
-| 43 | `hurwitz_nda_iff_lt4` |
 
 ## `native_decide` uses, by file
 
@@ -154,6 +45,7 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioHydrogenReceipt.lean` | 9 |
 | `formal/lean4/SounioHydrogenVanthoff.lean` | 9 |
 | `formal/OntologyELPlus.lean` | 8 |
+| `formal/SCStructureConstantCert.lean` | 8 |
 | `formal/lean4/SounioCDConverse.lean` | 8 |
 | `formal/lean4/SounioHydrogenValleyPbox.lean` | 8 |
 | `formal/lean4/SounioPireusExecutedStreamingProbeBlocks0.lean` | 8 |
@@ -186,6 +78,7 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioSedenionE8Fibers.lean` | 6 |
 | `formal/lean4/SounioSedenionSpectra.lean` | 6 |
 | `formal/lean4/SounioSqrtFieldReal.lean` | 6 |
+| `formal/Epistemic.lean` | 5 |
 | `formal/OntologyRepairEquivalence.lean` | 5 |
 | `formal/lean4/SounioCDCoreLaw.lean` | 5 |
 | `formal/lean4/SounioCDTowerSeam.lean` | 5 |
@@ -196,6 +89,7 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioSedenionGresnigtOctonions.lean` | 5 |
 | `formal/lean4/SounioSedenionOctonionCensus.lean` | 5 |
 | `formal/FanoLabellingOrbits.lean` | 4 |
+| `formal/OctonionAlgebra.lean` | 4 |
 | `formal/OntologyELPlusClosureVerified.lean` | 4 |
 | `formal/lean4/SounioFoMethodXferFragment.lean` | 4 |
 | `formal/lean4/SounioPireusExecutedStreamingProbe.lean` | 4 |
@@ -230,6 +124,7 @@ compiled evaluator, not the kernel alone.
 | `formal/lean4/SounioSedenionMeasurement.lean` | 2 |
 | `formal/OntologyELPlusNormalization.lean` | 1 |
 | `formal/SecondOrderGUM.lean` | 1 |
+| `formal/TypeCheckerSoundness.lean` | 1 |
 | `formal/lean4/SounioDeGreyChi5Closed.lean` | 1 |
 | `formal/lean4/SounioDeGreyChi5Concrete.lean` | 1 |
 | `formal/lean4/SounioFureyOctonion.lean` | 1 |

@@ -54,7 +54,7 @@ use module_frontend::{module_frontend_identity_pass}
 use module_frontend::{load_multimodule_ir, load_multimodule_ir_traced, load_multimodule_ir_into, load_multimodule_ir_fn_count_traced, load_multimodule_ir_probe_summary, load_multimodule_ir_probe_summary_traced, empty_load_multimodule_ir_trace, module_frontend_compile_imported_to_file, module_frontend_compile_imported_to_file_for_target, module_frontend_compile_imported_to_file_for_target_with_preflight, module_frontend_try_fast_warm_compile_to_file}
 use module_frontend::{preflight_multimodule_frontend, load_multimodule_epistemic_into, MultiModuleIrResult, MultiModuleFrontendResult, LoadMultimoduleIrTrace, empty_multimodule_ir_result, bridge_lower_single_module_box, ModuleFrontendLowerBoxResult, module_frontend_import_files_from_source, ImportPathList, module_frontend_preflight_shared_active}
 use module_frontend::{ModuleClosure, module_frontend_collect_ast_closure_into, module_frontend_file_maybe_has_use, module_frontend_preflight_check_single_shared, module_frontend_preflight_collect_shared_into, module_frontend_preflight_identity_shared, module_frontend_preflight_prepare_shared, module_frontend_preflight_set_paths, module_frontend_preflight_publish_shared, module_frontend_preflight_session_end}
-use check::check::{checker_swap_native_libm}
+use check::check::{checker_swap_native_libm, checker_persistent_target, checker_persistent_fpga, checker_take_persistent, checker_take_records}
 use module_parse::{ImportList, load_module_file, extract_imports_from_ast, file_exists}
 use frontend_callsite_probe::{run_frontend_callsite_probe}
 use claim_executor::{claim_executor_verify}
@@ -95,7 +95,9 @@ use gpu::hlir_to_gpu::*
 use gpu::epistemic_spirv::*
 use gpu::ptx::*
 use gpu::kaxi_to_ptx::*
-use compiler::codegen::hardware::fpga_emit::{fpga_emit_file}
+use compiler::codegen::hardware::fpga_emit::{fpga_emit_file, fpga_file_has_spatial_contract, fpga_emit_lean_cert}
+use compiler::codegen::hardware::persistent::{fpga_emit_service}
+use compiler::codegen::hardware::records::{fpga_emit_records}
 use gpu::metal::*
 use gpu::cuda_tile::*
 use gpu::kaxi_backend::{kaxi_asm_to_string}
@@ -1276,6 +1278,8 @@ struct CompilerOptions {
     use_profile_path: string,
     // Self-falsifying compiler rung: execute claim gates before codegen
     verify_claims: bool,
+    // ADR-049 Pillar III: optional standalone Lean 4 translation certificate path
+    emit_lean_cert: string,
 }
 
 pub struct CompileResult {
@@ -1368,7 +1372,7 @@ fn compiler_mode_source_arg(args: ArgList, flag_index: i64, mode_name: string) -
     var i: i64 = flag_index + 1
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" {
+        if arg == "-o" || arg == "--output" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             return arg
@@ -1396,7 +1400,7 @@ fn compiler_mode_positional_scan(args: ArgList, flag_index: i64, which: i64) -> 
     var seen: i64 = 0
     while i < args.len {
         let arg = arg_list_get(args, i)
-        if arg == "-o" || arg == "--output" || arg == "--to" {
+        if arg == "-o" || arg == "--output" || arg == "--to" || arg == "-t" || arg == "--target" || arg == "--emit-lean-cert" {
             i = i + 2
         } else if str_len(arg) > 0 && str_char_at(arg, 0) != 45 {
             if seen == which {
@@ -1828,6 +1832,10 @@ fn compiler_visibility_preflight(source_path: string) -> bool with IO, Mut, Pani
 fn compiler_visibility_preflight_with_handoff(
     source_path: string
 ) -> bool with IO, Mut, Panic, Div, Alloc {
+    compiler_checked_handoff(source_path, "")
+}
+
+fn compiler_checked_handoff(source_path: string, fpga_output: string) -> bool with IO, Mut, Panic, Div, Alloc {
     // Copilot review (PR #2515): AST_PATH_RANGE_NAME_OVERFLOWED and
     // AST_NAMED_ITEM_TERMINAL_OVERFLOWED (parser/ast.sio) are durable
     // process-global flags this function's own verdicts below fold in
@@ -1925,6 +1933,7 @@ fn compiler_visibility_preflight_with_handoff(
         print("share-preflight: typecheck_count=1 modules=1 verdict=")
         print_int(single_verdict)
         print("\n")
+        if ok { compiler_capture_service(&closure, source_path, fpga_output) }
         module_frontend_preflight_session_end()
         return ok
     }
@@ -1995,6 +2004,7 @@ fn compiler_visibility_preflight_with_handoff(
         module_frontend_preflight_session_end()
         return false
     }
+    compiler_capture_service(&closure, source_path, fpga_output)
     module_frontend_preflight_publish_shared(closure.paths, closure.node_count, verdict)
     true
 }
@@ -2066,6 +2076,7 @@ fn run_science_boundary_closure_report(
 }
 
 fn run_check_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
+    checker_persistent_target(false)
     let source_path = compiler_mode_source_arg(args, flag_index, "--check")
     if !compiler_preflight_source_input(source_path) {
         panic("check failed")
@@ -3110,7 +3121,7 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     if !compiler_preflight_source_input(source_path) {
         panic("native-v2-compile failed: source not readable")
     }
-    if !verify_claims {
+    if !verify_claims && !compiler_storage_skip_warm(source_path) {
         let fast_rc = module_frontend_try_fast_warm_compile_to_file(source_path, out_path, optimize, requested_target, explicit_target)
         if fast_rc >= 0 {
             let _restored_math_fast = checker_swap_native_libm(previous_math)
@@ -3138,6 +3149,74 @@ fn compiler_build_native_target(source_path: string, out_path: string, optimize:
     rc
 }
 
+// A hint can only request a full parse. Only the FnDef bit selects storage.
+// Skip cached lowering for candidates until its key covers the storage plan.
+fn compiler_storage_hint(path: string) -> bool with IO, Mut, Panic, Div {
+    let src = read_file(path)
+    let n = str_len(src)
+    var i: i64 = 0
+    while i + 7 <= n {
+        if src[i as usize] == (115 as i8) {
+            var k: i64 = 1
+            while k < 7 && src[(i + k) as usize] == (str_char_at("storage", k) as i8) { k = k + 1 }
+            if k == 7 { return true }
+        }
+        if i + 10 <= n && src[i as usize] == (112 as i8) {
+            var j: i64 = 1
+            while j < 10 && src[(i + j) as usize] == (str_char_at("persistent", j) as i8) { j = j + 1 }
+            if j == 10 { return true }
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn compiler_storage_skip_warm(path: string) -> bool with IO, Mut, Panic, Div {
+    if str_len(read_env("SOUNIO_MODULE_IR_CACHE_DIR")) == 0 { return false }
+    compiler_storage_hint(path)
+}
+
+fn compiler_fpga_preflight_needed(path: string) -> bool with IO, Mut, Panic, Div, Alloc {
+    compiler_storage_hint(path) || module_frontend_file_maybe_has_use(path) || fpga_file_has_spatial_contract(path)
+}
+
+// The single-module frontend drops its AST before returning. Consume the
+// checked declaration after the entire verdict, before either teardown.
+fn compiler_capture_service(closure: &ModuleClosure, input: string, output: string) with IO, Mut, Panic, Div, Alloc {
+    if str_len(output) == 0 { return }
+    match checker_take_records() {
+        Some(storage) => {
+            fpga_emit_records(&(*storage), output)
+            return
+        }
+        None => {}
+    }
+    match checker_take_persistent() {
+        None => { fpga_emit_file(input, output) }
+        Some(plan) => fpga_emit_service(&(*plan), &(*closure).paths, (*closure).node_count, output),
+    }
+}
+
+fn compiler_fpga_dispatch(input: string, output: string, certified: bool) -> bool with IO, Mut, Panic, Div, Alloc {
+    if str_len(output) == 0 { return false }
+    // The certificate path has already preflighted and rejected storage.
+    if !certified && compiler_fpga_preflight_needed(input) {
+        let ok = compiler_checked_handoff(input, output)
+        module_frontend_preflight_session_end()
+        return ok
+    }
+    fpga_emit_file(input, output)
+    true
+}
+
+fn compiler_storage_target(target: string, cert: string) with Mut, Panic, Div {
+    if str_eq(target, "fpga-u250") && str_len(cert) == 0 {
+        checker_persistent_fpga()
+    } else {
+        checker_persistent_target(str_len(cert) > 0 || !(str_eq(target, "") || str_eq(target, "native") || str_eq(target, "native-auto")))
+    }
+}
+
 fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Panic, Div, Alloc {
     let execute_after_compile = arg_list_get(args, flag_index) == "run"
     let source_path = compiler_mode_source_arg(args, flag_index, "--native-v2-compile")
@@ -3150,15 +3229,38 @@ fn run_native_v2_compile_mode(args: ArgList, flag_index: i64) with IO, Mut, Pani
     // Visibility preflight also typechecks. Give it the same scoped target
     // capability as the actual compile, without relaxing Linux/check defaults.
     let requested_target = compiler_mode_option_string(args, "-t", "--target", "native")
+    let lean_cert_path = compiler_mode_option_string(args, "--emit-lean-cert", "--emit-lean-cert", "")
+    compiler_storage_target(requested_target, lean_cert_path)
+    if compiler_mode_has_flag(args, "--gpu-target") { checker_persistent_target(true) }
     if str_eq(requested_target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 subset v0): emit Vitis HLS C++
-        // for the first non-main fn; outside-subset input fails loudly with
-        // SIO_FPGA_EMIT_FAIL from the emitter. No native object is produced.
-        fpga_emit_file(source_path, out_path)
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
+        // Spatial-contract kernels run full typecheck + RecMII/ResMII/reproducibility
+        // verification before emitting Vitis HLS C++ and optional Lean 4 certificates.
+        if str_len(lean_cert_path) > 0 {
+            if !compiler_visibility_preflight_with_handoff(source_path) {
+                println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+                panic("fpga-u250 spatial contract check failed")
+            }
+            if fpga_emit_lean_cert(source_path, lean_cert_path) != 0 {
+                panic("fpga-u250 lean cert emission failed (E420)")
+            }
+        }
+        if !compiler_fpga_dispatch(source_path, out_path, str_len(lean_cert_path) > 0) {
+            panic("fpga-u250 spatial contract check failed")
+        }
         print("native_v2_compile: emitted path=")
         print(out_path)
         print("\n")
         return
+    }
+    if str_len(lean_cert_path) > 0 {
+        if !compiler_visibility_preflight_with_handoff(source_path) {
+            println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+            panic("lean cert spatial contract check failed")
+        }
+        if fpga_emit_lean_cert(source_path, lean_cert_path) != 0 {
+            panic("lean cert emission failed (E420)")
+        }
     }
     let explicit_target = (compiler_mode_has_flag(args, "-t") || compiler_mode_has_flag(args, "--target")) && requested_target != "native" && requested_target != "native-auto"
     // Device-launch eligibility and PTX preparation: one parameter plan per
@@ -3189,7 +3291,7 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
     if opts.emit_manifest || opts.emit_ast || opts.emit_tokens {
         return false
     }
-    if str_len(opts.gpu_target) > 0 {
+    if str_len(opts.gpu_target) > 0 || str_len(opts.emit_lean_cert) > 0 {
         return false
     }
     if str_eq(opts.target, "llvm") || str_eq(opts.target, "wasm") || str_eq(opts.target, "fpga-u250") {
@@ -3216,6 +3318,7 @@ fn compiler_try_default_native_v2_single(opts: CompilerOptions) -> bool with IO,
         return false
     }
 
+    let _launch_kernels = gpu_launch_plan_prepare(opts.input_file)
     let output_file: string = opts.output_file
     let bridge_exit = compiler_build_native_target(opts.input_file, output_file, opts.optimize, opts.target, explicit_target, false)
     if bridge_exit != 0 {
@@ -3726,6 +3829,7 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
     var use_profile = false
     var use_profile_path = ""
     var verify_claims = false
+    var emit_lean_cert = ""
 
     var i: i64 = 0
     while i < args.len {
@@ -3810,6 +3914,12 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
         else if arg == "--verify-claims" {
             verify_claims = true
         }
+        else if arg == "--emit-lean-cert" {
+            i = i + 1
+            if i < args.len {
+                emit_lean_cert = arg_list_get(args, i)
+            }
+        }
         else if arg == "-h" || arg == "--help" {
             print_help()
             exit_process(0)
@@ -3846,6 +3956,7 @@ fn parse_options(args: ArgList) -> CompilerOptions with IO, Mut, Panic, Div {
         use_profile: use_profile,
         use_profile_path: use_profile_path,
         verify_claims: verify_claims,
+        emit_lean_cert: emit_lean_cert,
     }
 }
 
@@ -5200,6 +5311,7 @@ fn compile(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, All
 }
 
 fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, Mut, Panic, Div, Alloc {
+    compiler_storage_target(opts.target, opts.emit_lean_cert)
     if !file_exists(opts.input_file) {
         var file_errors = compile_errors_new()
         file_errors = compile_errors_push(file_errors, compile_format_error_at(opts.input_file, 0, 0, "could not read input file"))
@@ -5210,13 +5322,41 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
         }
     }
 
+    if str_len(opts.emit_lean_cert) > 0 {
+        if !compiler_visibility_preflight_with_handoff(opts.input_file) {
+            println("note: preflight covers module-closure parsing AND the full multi-module typecheck; see the diagnostics above for the actual cause")
+            var cert_preflight_errors = compile_errors_new()
+            cert_preflight_errors = compile_errors_push(cert_preflight_errors, "error: preflight failed before Lean 4 certificate emission")
+            return CompileResult {
+                success: false,
+                errors: cert_preflight_errors,
+                output: "",
+            }
+        }
+        if fpga_emit_lean_cert(opts.input_file, opts.emit_lean_cert) != 0 {
+            var cert_errors = compile_errors_new()
+            cert_errors = compile_errors_push(cert_errors, "error[E420]: Lean 4 certificate emission failed")
+            return CompileResult {
+                success: false,
+                errors: cert_errors,
+                output: "",
+            }
+        }
+    }
+
     if str_eq(opts.target, "fpga-u250") {
-        // FPGA U250 target (SIO-307, ADR-022 subset v0): emit Vitis HLS C++
-        // for the first non-main fn; outside-subset input fails loudly with
-        // SIO_FPGA_EMIT_FAIL from the emitter. No native object is produced.
+        // FPGA U250 target (SIO-307, ADR-022 / ADR-037 / ADR-044 / ADR-049):
         var fpga_output = opts.output_file
         if str_len(fpga_output) == 0 { fpga_output = "fpga_kernel.cpp" }
-        fpga_emit_file(opts.input_file, fpga_output)
+        if !compiler_fpga_dispatch(opts.input_file, fpga_output, str_len(opts.emit_lean_cert) > 0) {
+            var fpga_errors = compile_errors_new()
+            fpga_errors = compile_errors_push(fpga_errors, "error: preflight failed (spatial/reproducibility contract check — see run_check_mode output above)")
+            return CompileResult {
+                success: false,
+                errors: fpga_errors,
+                output: "",
+            }
+        }
         return CompileResult {
             success: true,
             errors: compile_errors_new(),
@@ -5241,6 +5381,7 @@ fn compile_with_target_options(opts: CompilerOptions) -> CompileResult with IO, 
     let fast_explicit_target = opts.target != "" && opts.target != "native" && opts.target != "native-auto"
     let fast_target_spec = native_resolve_target(opts.target, "auto", fast_explicit_target)
     if !opts.emit_manifest && !opts.emit_ast && !opts.emit_tokens && !opts.use_profile &&
+       !compiler_storage_skip_warm(opts.input_file) &&
        str_len(opts.gpu_target) == 0 && !str_eq(opts.target, "llvm") && !str_eq(opts.target, "wasm") &&
        !str_eq(opts.target, "fpga-u250") && module_frontend_file_maybe_has_use(opts.input_file) &&
        (fast_target_spec.arch_id == ARCH_X86_64() || fast_target_spec.arch_id == ARCH_AARCH64()) &&
@@ -8367,8 +8508,9 @@ fn compiler_main_test_native_v2_runtime_context_handles() -> bool {
     if runtime_context_field_box_heap_base() != 248 { return false }
     if runtime_context_field_box_heap_cursor() != 256 { return false }
     if runtime_context_field_box_heap_limit() != 264 { return false }
+    if runtime_context_field_fx_top_frame() != 272 { return false }
     // Append-only extension; all prior fields retain their offsets.
-    runtime_context_size() == 272
+    runtime_context_size() == 280
 }
 
 fn compiler_main_test_native_v2_descriptor_table_blob() -> bool with Mut, Panic, Div, Alloc {
@@ -9475,6 +9617,118 @@ fn compiler_main_test_eg_q_mask_algebra() -> bool with Mut, Div, Panic {
     p12 && p124 && topl && real3 && fano && nfano && unk
 }
 
+// T143i: ADR-045 certified_selective on Sedenions S16 allows reassociating an associative
+// quaternionic sub-support {e_0, e_3, e_9, e_10} (e.g. (e3*e9)*e10).
+fn compiler_eg_sc_ctx(ctx: &! EgSmallContext, bits: i64) with Mut, Div, Panic {
+    ctx.algebra_kind = 3
+    ctx.reassoc_strategy = 3
+    ctx.cd_bits = bits
+    ctx.allow_inexact_reassoc = true
+    eg_sc_load_cayley_dickson(bits)
+}
+
+fn compiler_eg_sc_sedenion_subsupport_inner(ctx: &! EgSmallContext) -> i64 with Mut, Div, Panic {
+    compiler_eg_sc_ctx(ctx, 4)
+    let e3    = eg_small_add_basis_var(ctx, 1, 3)
+    let e9    = eg_small_add_basis_var(ctx, 2, 9)
+    let e10   = eg_small_add_basis_var(ctx, 3, 10)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e3, e9)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e10)
+    eg_small_saturate_float(ctx)
+}
+fn compiler_main_test_eg_sc_sedenion_subsupport_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_sedenion_subsupport_inner(&! ctx) > 0
+}
+
+// T143j: ADR-045 certified_selective on Sedenions S16 blocks non-associative triples (e1*e10)*e4.
+fn compiler_eg_sc_sedenion_nonassoc_inner(ctx: &! EgSmallContext) -> i64 with Mut, Div, Panic {
+    compiler_eg_sc_ctx(ctx, 4)
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e10   = eg_small_add_basis_var(ctx, 2, 10)
+    let e4    = eg_small_add_basis_var(ctx, 3, 4)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e10)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e4)
+    eg_small_saturate_float(ctx)
+}
+fn compiler_main_test_eg_sc_sedenion_nonassoc_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_sedenion_nonassoc_inner(&! ctx) == 0
+}
+
+// T143k: ADR-045 certified_selective catches a single sign flip in an 8D structure-constant table.
+fn compiler_eg_sc_corrupted_table_inner(ctx: &! EgSmallContext) -> i64 with Mut, Div, Panic {
+    compiler_eg_sc_ctx(ctx, 3)
+    eg_sc_set_rule(1, 2, 0 - 1, 3)
+    let e1    = eg_small_add_basis_var(ctx, 1, 1)
+    let e2    = eg_small_add_basis_var(ctx, 2, 2)
+    let e3    = eg_small_add_basis_var(ctx, 3, 3)
+    let inner = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let _out  = eg_small_add_binop(ctx, EG_OP_FMUL, inner, e3)
+    eg_small_saturate_float(ctx)
+}
+fn compiler_main_test_eg_sc_corrupted_table_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_corrupted_table_inner(&! ctx) == 0
+}
+
+// T143l: ADR-047 moufang_certified on Octonions O8: blocks general associativity on non-Fano
+// (e1, e2, e4), permits Moufang middle (e1*e2)*(e4*e1) -> e1*((e2*e4)*e1), and permits
+// Degen norm factoring norm_sq(e1*e2) -> norm_sq(e1)*norm_sq(e2).
+fn compiler_eg_sc_moufang_ctx(ctx: &! EgSmallContext, bits: i64) with Mut, Div, Panic {
+    ctx.algebra_kind = 3
+    ctx.reassoc_strategy = 4
+    ctx.cd_bits = bits
+    ctx.allow_inexact_reassoc = true
+    eg_sc_load_cayley_dickson(bits)
+}
+
+fn compiler_eg_sc_octonion_moufang_and_norm_inner(ctx: &! EgSmallContext) -> bool with Mut, Div, Panic {
+    compiler_eg_sc_moufang_ctx(ctx, 3)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e4 = eg_small_add_basis_var(ctx, 3, 4)
+    let e1_e2 = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let lhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1_e2, e4)
+    let e2_e4 = eg_small_add_binop(ctx, EG_OP_FMUL, e2, e4)
+    let rhs_gen = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2_e4)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e4, e1)
+    let mf_root = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let mf_inner = eg_small_add_binop(ctx, EG_OP_FMUL, e2_e4, e1)
+    let mf_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, e1, mf_inner)
+    let norm_lhs = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    let n_e1 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e1)
+    let n_e2 = eg_small_add_unop(ctx, EG_OP_NORM_SQ, e2)
+    let norm_rhs = eg_small_add_binop(ctx, EG_OP_FMUL, n_e1, n_e2)
+    let merges = eg_small_saturate_float(ctx)
+    merges > 0
+        && eg_small_find(ctx, lhs_gen) != eg_small_find(ctx, rhs_gen)
+        && eg_small_find(ctx, mf_root) == eg_small_find(ctx, mf_rhs)
+        && eg_small_find(ctx, norm_lhs) == eg_small_find(ctx, norm_rhs)
+}
+fn compiler_main_test_eg_sc_octonion_moufang_and_norm_allows() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_octonion_moufang_and_norm_inner(&! ctx)
+}
+
+// T143m: ADR-047 moufang_certified on Sedenions S16 blocks Moufang middle & Degen norm factoring.
+fn compiler_eg_sc_sedenion_moufang_and_norm_inner(ctx: &! EgSmallContext) -> i64 with Mut, Div, Panic {
+    compiler_eg_sc_moufang_ctx(ctx, 4)
+    let e1 = eg_small_add_basis_var(ctx, 1, 1)
+    let e2 = eg_small_add_basis_var(ctx, 2, 2)
+    let e10 = eg_small_add_basis_var(ctx, 3, 10)
+    let mf_l = eg_small_add_binop(ctx, EG_OP_FMUL, e1, e2)
+    let mf_r = eg_small_add_binop(ctx, EG_OP_FMUL, e10, e1)
+    let _mf = eg_small_add_binop(ctx, EG_OP_FMUL, mf_l, mf_r)
+    let _nm = eg_small_add_unop(ctx, EG_OP_NORM_SQ, mf_l)
+    eg_small_saturate_float(ctx)
+}
+fn compiler_main_test_eg_sc_sedenion_moufang_and_norm_blocks() -> bool with Mut, Div, Panic {
+    var ctx = eg_small_init()
+    return compiler_eg_sc_sedenion_moufang_and_norm_inner(&! ctx) == 0
+}
+
 fn compiler_main_test_eg_small_satf_chaotic_blocks() -> bool with Mut, Div, Panic {
     var ctx = eg_small_init()
     ctx.allow_inexact_reassoc = true
@@ -9507,6 +9761,62 @@ fn compiler_main_test_ocp_cse_and_dce() -> bool with Mut, Div, Panic {
     let result = ocp_cse(func)
     // After CSE: instrs[1] is IrCopy(3, 2); r2 is now used by copy
     (IR_A_OP[(ir_region_slot_r(result.region, (1))) as usize] as IrOpcode) == IrOpcode::IrCopy
+}
+
+// T145b: ADR-047 anti-collapse TMR barrier preserves duplicate datapath replicas in ocp_cse and ocp_gvn.
+fn compiler_main_test_ocp_cse_tmr_barrier_preserves_replicas() -> bool with Mut, Div, Panic {
+    var instrs = cp_empty_instrs()
+    instrs[0] = ir_binop(2, 0, BinaryOp::OpAdd, 1)
+    instrs[1] = ir_binop(3, 0, BinaryOp::OpAdd, 1)
+    instrs[2] = ir_binop(4, 2, BinaryOp::OpBitAnd, 3)
+    instrs[3] = ir_return(4)
+    var func = cp_make_test_func(instrs, 4)
+    func.name = make_name("adr047_tmr_barrier_fn")
+    let collapsed = ocp_cse(func)
+    let pre_cse_collapsed = (IR_A_OP[(ir_region_slot_r(collapsed.region, (1))) as usize] as IrOpcode) == IrOpcode::IrCopy
+    ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 1)
+    let kept_cse = ocp_cse(func)
+    let kept_gvn = ocp_gvn(func)
+    let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    let gvn_preserved = (IR_A_OP[(ir_region_slot_r(kept_gvn.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    ast_rev_reset()
+    pre_cse_collapsed && cse_preserved && gvn_preserved
+}
+
+// T145c: ADR-048 audited-syndrome TMR barrier (domain code 3) preserves duplicate datapath replicas in ocp_cse and ocp_gvn.
+fn compiler_main_test_ocp_cse_audited_tmr_barrier_preserves_replicas() -> bool with Mut, Div, Panic {
+    var instrs = cp_empty_instrs()
+    instrs[0] = ir_binop(2, 0, BinaryOp::OpAdd, 1)
+    instrs[1] = ir_binop(3, 0, BinaryOp::OpAdd, 1)
+    instrs[2] = ir_binop(4, 2, BinaryOp::OpBitXor, 3)
+    instrs[3] = ir_return(4)
+    var func = cp_make_test_func(instrs, 4)
+    func.name = make_name("adr048_audited_tmr_barrier_fn")
+    ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 3)
+    let kept_cse = ocp_cse(func)
+    let kept_gvn = ocp_gvn(func)
+    let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    let gvn_preserved = (IR_A_OP[(ir_region_slot_r(kept_gvn.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    ast_rev_reset()
+    cse_preserved && gvn_preserved
+}
+
+// T145d: ADR-049 epistemic silicon TMR barrier (domain code 5) preserves duplicate datapath replicas in ocp_cse and ocp_gvn.
+fn compiler_main_test_ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas() -> bool with Mut, Div, Panic {
+    var instrs = cp_empty_instrs()
+    instrs[0] = ir_binop(2, 0, BinaryOp::OpAdd, 1)
+    instrs[1] = ir_binop(3, 0, BinaryOp::OpAdd, 1)
+    instrs[2] = ir_binop(4, 2, BinaryOp::OpBitXor, 3)
+    instrs[3] = ir_return(4)
+    var func = cp_make_test_func(instrs, 4)
+    func.name = make_name("adr049_epistemic_tmr_barrier_fn")
+    ast_tmr_record_fn(func.name, Span { file_id: 0, start: 0, end: 0 }, 5)
+    let kept_cse = ocp_cse(func)
+    let kept_gvn = ocp_gvn(func)
+    let cse_preserved = (IR_A_OP[(ir_region_slot_r(kept_cse.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    let gvn_preserved = (IR_A_OP[(ir_region_slot_r(kept_gvn.region, (1))) as usize] as IrOpcode) == IrOpcode::IrBinOp
+    ast_rev_reset()
+    cse_preserved && gvn_preserved
 }
 
 // ============================================================================
@@ -23956,6 +24266,41 @@ fn compiler_main_self_tests_part_01(passed_in: i64) -> i64 with IO, Mut, Panic, 
         compiler_main_selftest_fail("  FAIL: T143h Q certificate mask algebra")
     }
 
+    if compiler_main_test_eg_sc_sedenion_subsupport_allows() {
+        println("  T143i OK: certified_selective S16 sub-support {3,9,10} reassociates")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143i certified_selective S16 sub-support allows")
+    }
+
+    if compiler_main_test_eg_sc_sedenion_nonassoc_blocks() {
+        println("  T143j OK: certified_selective S16 non-associative (1,10,4) blocked")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143j certified_selective S16 non-associative blocks")
+    }
+
+    if compiler_main_test_eg_sc_corrupted_table_blocks() {
+        println("  T143k OK: certified_selective corrupted rule(1,2,-1,3) blocked")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143k certified_selective corrupted table blocks")
+    }
+
+    if compiler_main_test_eg_sc_octonion_moufang_and_norm_allows() {
+        println("  T143l OK: moufang_certified O8 allows Moufang middle & Degen norm, blocks non-Fano")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143l moufang_certified O8 allows Moufang middle & Degen norm")
+    }
+
+    if compiler_main_test_eg_sc_sedenion_moufang_and_norm_blocks() {
+        println("  T143m OK: moufang_certified S16 blocks Moufang middle & Degen norm factoring")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T143m moufang_certified S16 blocks Moufang middle & Degen norm")
+    }
+
     if compiler_main_test_char_from_i64_valid() {
         println("  T01 OK: char_from_i64 valid digits")
         passed = passed + 1
@@ -24993,6 +25338,27 @@ fn compiler_main_self_tests_part_02(passed_in: i64) -> i64 with IO, Mut, Panic, 
         passed = passed + 1
     } else {
         compiler_main_selftest_fail("  FAIL: T145 ocp_cse_and_dce")
+    }
+
+    if compiler_main_test_ocp_cse_tmr_barrier_preserves_replicas() {
+        println("  T145b OK: ocp_cse + ocp_gvn TMR barrier preserves replica IrBinOps")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T145b ocp_cse_tmr_barrier_preserves_replicas")
+    }
+
+    if compiler_main_test_ocp_cse_audited_tmr_barrier_preserves_replicas() {
+        println("  T145c OK: ocp_cse + ocp_gvn audited syndrome TMR barrier preserves replica IrBinOps")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T145c ocp_cse_audited_tmr_barrier_preserves_replicas")
+    }
+
+    if compiler_main_test_ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas() {
+        println("  T145d OK: ocp_cse + ocp_gvn epistemic silicon TMR barrier preserves replica IrBinOps")
+        passed = passed + 1
+    } else {
+        compiler_main_selftest_fail("  FAIL: T145d ocp_cse_epistemic_kulisch136_tmr_barrier_preserves_replicas")
     }
 
     if compiler_main_test_cmp_eq_const_true() {
@@ -30027,6 +30393,9 @@ fn compiler_mark_hlir_kernels_from_items(module: HlirModule, items: Option<Box<I
                 match item.fn_def {
                     Some(fd) => {
                         if (*fd).is_kernel {
+                            if ast_rev_is_fn((*fd).name) || ast_rev_is_synthesized((*fd).name) {
+                                gpu_param_plan_mark_reversible((*fd).name)
+                            }
                             out = compiler_mark_hlir_kernel_name(out, (*fd).name)
                         }
                     }
@@ -30127,6 +30496,7 @@ fn gpu_launch_role_to_i64(role: GpuParamRole) -> i64 {
     match role {
         GpuParamRole::GpuRoleExtent => gpu_launch_role_extent(),
         GpuParamRole::GpuRoleScalarF64 => gpu_launch_role_scalar_f64(),
+        GpuParamRole::GpuRoleScalarI64 => gpu_launch_role_scalar_i64(),
         GpuParamRole::GpuRoleSliceIn => gpu_launch_role_slice_in(),
         GpuParamRole::GpuRoleSliceOut => gpu_launch_role_slice_out(),
         GpuParamRole::GpuRoleNone => gpu_launch_role_none(),
@@ -30186,7 +30556,7 @@ fn ast_items_has_kernel(items: Option<Box<ItemList>>) -> bool {
 
 // Keep only `kernel fn` items so HLIR lowering for launch planning never
 // traverses host `main()` loops/arrays and avoids deep by-value stack growth.
-fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Alloc {
+fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>> with Mut, Panic, Div, Alloc {
     match items {
         Some(list) => {
             let tail_filtered = ast_filter_kernel_items((*list).tail)
@@ -30195,6 +30565,9 @@ fn ast_filter_kernel_items(items: Option<Box<ItemList>>) -> Option<Box<ItemList>
                 match item.fn_def {
                     Some(fn_def) => {
                         if (*fn_def).is_kernel {
+                            if ast_rev_is_fn((*fn_def).name) || ast_rev_is_synthesized((*fn_def).name) {
+                                gpu_param_plan_mark_reversible((*fn_def).name)
+                            }
                             return Some(Box::new(ItemList { head: item, tail: tail_filtered }))
                         }
                     }
@@ -30353,6 +30726,12 @@ fn run_gpu_compile_pipeline(
     gpu_target: string,
     gpu_binary_format: string
 ) -> i32 with IO, Mut, Div, Panic, Alloc {
+    if compiler_storage_hint(input_path) || module_frontend_file_maybe_has_use(input_path) {
+        checker_persistent_target(true)
+        // exit_process is a stub in the seed. Report a failing command even
+        // when the GPU dispatch caller would otherwise return success.
+        if !compiler_visibility_preflight(input_path) { panic("GPU storage preflight failed") }
+    }
     gpu_param_plan_clear_refusal()
     print("GPU dispatch: input=")
     print(input_path)
@@ -31128,6 +31507,7 @@ fn main() with IO, Mut, Panic, Div, Alloc {
         println("")
     }
 
+    compiler_storage_target(opts.target, opts.emit_lean_cert)
     if compiler_try_default_native_v2_single(opts) {
         return
     }

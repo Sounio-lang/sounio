@@ -1,0 +1,200 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR040_NATIVE_EPISTEMIC_PASS
+//
+// adr040_native_selective_anytime_rung3.sio -- Positive native witness for ADR-040 (EPI40).
+// Verifies that all nine E361..E365 / E371..E374 rules allow sound epistemic programs
+// to compile natively under Madaros and execute bit-exact / quantitatively verified paths,
+// including Sol's interprocedural event-preserving Rademacher contrast (`x1 == x2`).
+
+use epistemic::correlation::{add_correlated, correlated_from_source, correlated_variance}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_joint2, fuse_joint3}
+use epistemic::selective_fusion::{
+    drop_selection, selective_fuse_polyhedral, contrast_orthogonal,
+    justify_conditional_covariance, certify_blue_sufficient, fixed_horizon_ci, anytime_ville_cs,
+    observe_confounded, abduct_intervene,
+    numerical_source, fuse_trajectory_numerical,
+}
+
+struct ParLeituras {
+    pub a: Fused,
+    pub b: Fused,
+}
+
+fn selecionar_iguais(par: ParLeituras) -> ParLeituras {
+    let rejeitado = ParLeituras {
+        a: fusion_observation(91, correlated_from_source(0.0, 41, 0.0, 0.0)),
+        b: fusion_observation(92, correlated_from_source(0.0, 42, 0.0, 0.0)),
+    }
+    if par.a.cv.value == par.b.cv.value {
+        par
+    } else {
+        rejeitado
+    }
+}
+
+fn fundir_candidatas_cov_ajustada(candidatas: ParLeituras) -> Fused with Mut, Div, Panic {
+    fuse_joint2(candidatas.a, candidatas.b)
+}
+
+fn close(a: f64, b: f64) -> bool { a - b < 1.0e-6 && b - a < 1.0e-6 }
+
+reversible fn pk_shear(s: &![i64; 4], dose: i64) with Mut {
+    s[2] += dose * 7 + (s[0] & 255)
+    s[3] += dose
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // 1. E361 positive duals:
+    // (a) Screen on Jaffe (src 1), re-measure independent Enzymatic assay (src 2, src 3) -> OK!
+    let jaffe = fusion_observation(11, correlated_from_source(18.0, 1, 1.0, 1.0))
+    let enz1 = fusion_observation(12, correlated_from_source(14.0, 2, 1.0, 1.0))
+    let enz2 = fusion_observation(13, correlated_from_source(14.4, 3, 1.0, 1.0))
+    var two_stage_mean: f64 = 0.0
+    if jaffe.cv.value > 15.0 {
+        let two_stage = fuse_seq(enz1, enz2)
+        two_stage_mean = two_stage.cv.value
+    }
+    if !close(two_stage_mean, 14.2) { return 1 }
+
+    // (b) Affine threshold -> selective_fuse_polyhedral clears E361 & passes E363:
+    var sel_adj_mean: f64 = 0.0
+    var sel_adj_var: f64 = 0.0
+    if jaffe.cv.value > 15.0 {
+        let jaffe2 = fusion_observation(14, correlated_from_source(17.0, 4, 1.0, 1.0))
+        let sel_f = selective_fuse_polyhedral(jaffe, jaffe2, 15.0)
+        sel_adj_mean = sel_f.cv.value
+        sel_adj_var = correlated_variance(sel_f.cv)
+    }
+    if sel_adj_mean >= 17.5 || sel_adj_var <= 0.5 { return 2 }
+
+    // (c) An independent reading stays independent of the Jaffe screen.
+    let chosen_co = if jaffe.cv.value > 15.0 { contrast_orthogonal(enz1) } else { enz1 }
+    let co_fused = fuse_seq(chosen_co, enz2)
+    if co_fused.status != 0 { return 3 }
+
+    // 2. E362 positive dual: disjoint drop_selection(target, screened) passes!
+    let clean_drop = drop_selection(enz1, jaffe)
+    let after_drop = fuse_seq(clean_drop, enz2)
+    if after_drop.status != 0 { return 4 }
+
+    // 3. E364 positive dual: fuse_joint3 passes certify_blue_sufficient (var=1/3 < 1/2)!
+    let u = correlated_from_source(1.0, 10, 1.0, 1.0)
+    let v = correlated_from_source(3.0, 11, 1.0, 1.0)
+    let t = correlated_from_source(2.0, 12, 1.0, 1.0)
+    let uvt = add_correlated(add_correlated(u, v), t)
+    let joint = certify_blue_sufficient(fuse_joint3(
+        fusion_observation(21, u),
+        fusion_observation(22, uvt),
+        fusion_observation(23, v),
+    ))
+    if !close(correlated_variance(joint.cv), 1.0 / 3.0) { return 5 }
+
+    // 4. E371 positive duals:
+    // (a) Deterministic loop permits fixed_horizon_ci
+    var det_i: i64 = 0
+    while det_i < 5 {
+        det_i = det_i + 1
+    }
+    let det_est = fusion_observation(31, correlated_from_source(12.0, 13, 1.0, 1.0))
+    let det_ci = fixed_horizon_ci(det_est, 1.96)
+    if !close(det_ci.half_width, 1.96) { return 6 }
+
+    // (b) Adaptive stopping boundary lifted cleanly via anytime_ville_cs
+    var stop_cv = correlated_from_source(10.0, 14, 1.0, 1.0)
+    var st_step: i64 = 0
+    while stop_cv.value < 20.0 && st_step < 10 {
+        stop_cv = correlated_from_source(stop_cv.value + 5.0, 14, 1.0, 1.0)
+        st_step = st_step + 1
+    }
+    let stopped_est = anytime_ville_cs(fusion_observation(32, stop_cv), 1.0, 0.05, 20.0)
+    let ville_ci = fixed_horizon_ci(stopped_est, 1.96)
+    if ville_ci.half_width <= det_ci.half_width { return 7 }
+
+    // 5. E372 / E373 positive dual: reversible abduct_intervene with disjoint policy & mech
+    var st: [i64; 4] = [100, 0, 0, 0]
+    let dose: i64 = 42
+    pk_shear(&!st, dose)
+    let after_fwd2 = st[2]
+    invert pk_shear(&!st, dose)
+    if st[2] != 0 || st[3] != 0 || after_fwd2 == 0 { return 8 }
+    let obs_u = observe_confounded(det_est, enz1)
+    let _unused_obs = obs_u.status
+    let pol_clean = fusion_observation(41, correlated_from_source(0.30, 15, 0.05, 1.0))
+    let mech_clean = fusion_observation(42, correlated_from_source(0.65, 16, 0.05, 1.0))
+    let cf_val = abduct_intervene(st[0], pol_clean, mech_clean)
+    if !close(cf_val, 0.95) { return 9 }
+
+    // 6. E374 positive dual: fuse_trajectory_numerical preserves +1-correlated solver error floor
+    let na = numerical_source(fusion_observation(51, correlated_from_source(1.0, 17, 1.0, 1.0)), 0.25)
+    let nb = numerical_source(fusion_observation(52, correlated_from_source(1.2, 18, 1.0, 1.0)), 0.25)
+    let nf = fuse_trajectory_numerical(na, nb, 0.25)
+    if correlated_variance(nf.cv) < 0.56 { return 10 }
+
+    // 7. Sol's interprocedural event-preserving Rademacher contrast (x1 == x2 discharges E365 via
+    //    justify_conditional_covariance with ZERO mean adjustment; exact conditional var = 1.0)
+    let par_rad = ParLeituras {
+        a: fusion_observation(61, correlated_from_source(16.0, 1, 1.0, 1.0)),
+        b: fusion_observation(62, correlated_from_source(16.0, 2, 1.0, 1.0)),
+    }
+    let candidatas_eq = selecionar_iguais(par_rad)
+    let candidatas_cov = ParLeituras {
+        a: justify_conditional_covariance(candidatas_eq.a, 1.0),
+        b: justify_conditional_covariance(candidatas_eq.b, 1.0),
+    }
+    let res_eq = fundir_candidatas_cov_ajustada(candidatas_cov)
+    if res_eq.status != 0 || !close(res_eq.cv.value, 16.0) || !close(correlated_variance(res_eq.cv), 1.0) { return 11 }
+
+    // Verify 4-outcome Rademacher moments numerically (theta = 15.0, eps in {-1, +1}^2)
+    let e1: [f64; 4] = [-1.0, -1.0, 1.0, 1.0]
+    let e2: [f64; 4] = [-1.0, 1.0, -1.0, 1.0]
+    var n_or: f64 = 0.0
+    var sum_or1: f64 = 0.0
+    var sum_or2: f64 = 0.0
+    var cov_or_sum: f64 = 0.0
+    var n_eq: f64 = 0.0
+    var sum_eq1: f64 = 0.0
+    var cov_eq_sum: f64 = 0.0
+    var idx: i64 = 0
+    while idx < 4 {
+        let a = e1[idx as usize]
+        let b = e2[idx as usize]
+        if (15.0 + a > 15.0) || (15.0 + b > 15.0) {
+            n_or = n_or + 1.0
+            sum_or1 = sum_or1 + a
+            sum_or2 = sum_or2 + b
+        }
+        if 15.0 + a == 15.0 + b {
+            n_eq = n_eq + 1.0
+            sum_eq1 = sum_eq1 + a
+        }
+        idx = idx + 1
+    }
+    let mean_or1 = sum_or1 / n_or
+    let mean_or2 = sum_or2 / n_or
+    let mean_eq1 = sum_eq1 / n_eq
+    idx = 0
+    while idx < 4 {
+        let a = e1[idx as usize]
+        let b = e2[idx as usize]
+        if (15.0 + a > 15.0) || (15.0 + b > 15.0) {
+            cov_or_sum = cov_or_sum + (a - mean_or1) * (b - mean_or2)
+        }
+        if 15.0 + a == 15.0 + b {
+            cov_eq_sum = cov_eq_sum + (a - mean_eq1) * (b - mean_eq1)
+        }
+        idx = idx + 1
+    }
+    let cov_or = cov_or_sum / n_or
+    let cov_eq = cov_eq_sum / n_eq
+    if !close(mean_or1, 1.0 / 3.0) || !close(cov_or, 0.0 - 4.0 / 9.0) { return 12 }
+    if !close(mean_eq1, 0.0) || !close(cov_eq, 1.0) { return 13 }
+
+    print("ADR040_NATIVE_EPISTEMIC_PASS sel_mean="); print_f64(sel_adj_mean)
+    print(" eq_cov="); print_f64(cov_eq)
+    print(" eq_var="); print_f64(correlated_variance(res_eq.cv))
+    print(" ville_hw="); print_f64(ville_ci.half_width)
+    print(" num_var="); print_f64(correlated_variance(nf.cv))
+    println("")
+    0
+}

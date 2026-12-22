@@ -120,8 +120,8 @@ refused int_lit_float_ctx 'E004|cannot be combined'
 # Constructs the emitter used to drop without a word (follow-up to P0.8.1).
 # gpu_thread_id_y() was matched by prefix and read %tid.x.
 lowered thread_id_y       'mov\.u32 %r[0-9]+, %tid\.y;' 'tid\.x'
-# `var` locals: the stack slot was never allocated (st/ld through an unwritten %rd).
-refused var_local          'GPU codegen refused: a `var` local'
+# Scalar locals stay in registers. Check the updated accumulator is written back.
+lowered var_local          'add\.u64 %rd4, %rd6, 0;' '(ld|st)\.local'
 # A call to a user fn vanished; the store wrote an unwritten register.
 refused unknown_call       'GPU codegen refused: a call .* \(call `scale`\)'
 # Not an intrinsic axis: refused as an unknown call, never read as %tid.x.

@@ -1,0 +1,75 @@
+// examples/fpga/adr048_audited_syndrome_tmr_u250.sio
+//
+// ADR-048 Pillar 3 FPGA Kernel: Anti-collapse bitwise TMR with live pairwise
+// disagreement syndrome and diagnostic status output (`0 = clean`, `1 = single masked`,
+// `2 = distinct multi-lane detected`) at II=1 @ 250 MHz on Xilinx Alveo U250.
+
+use hardware::fault_tolerant_tmr::tmr_lane_barrier_i64
+use hardware::fault_tolerant_tmr::tmr_vote_i64
+use hardware::fault_tolerant_tmr::tmr_syndrome_i64
+use hardware::fault_tolerant_tmr::tmr_status_i64
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 6)
+@fault_tolerant(tmr, domain = datapath, syndrome = audited)
+pub fn krnl_audited_syndrome_tmr_u250(xs: [i64; 1024], fa: [i64; 1024], fb: [i64; 1024], fc: [i64; 1024], out_val: &![i64; 1024], out_syn: &![i64; 1024], out_sts: &![i64; 3], n: i64) with Mut, Panic {
+    var cnt0: i64 = 0
+    var cnt1: i64 = 0
+    var cnt2: i64 = 0
+    for i in 0..n {
+        let x = xs[i as usize]
+        let v0 = tmr_lane_barrier_i64(0, x)
+        let v1 = tmr_lane_barrier_i64(1, x)
+        let v2 = tmr_lane_barrier_i64(2, x)
+        let l0 = ((v0 * 7) + 19) ^ fa[i as usize]
+        let l1 = ((v1 * 7) + 19) ^ fb[i as usize]
+        let l2 = ((v2 * 7) + 19) ^ fc[i as usize]
+        let voted = tmr_vote_i64(l0, l1, l2)
+        let syn = tmr_syndrome_i64(l0, l1, l2)
+        let sts = tmr_status_i64(l0, l1, l2)
+        out_val[i as usize] = voted
+        out_syn[i as usize] = syn
+        if sts == 0 {
+            cnt0 = cnt0 + 1
+        } else {
+            if sts == 1 {
+                cnt1 = cnt1 + 1
+            } else {
+                cnt2 = cnt2 + 1
+            }
+        }
+    }
+    out_sts[0] = cnt0
+    out_sts[1] = cnt1
+    out_sts[2] = cnt2
+}
+
+pub fn main() -> i64 with IO, Mut, Panic {
+    var xs: [i64; 1024] = [0; 1024]
+    var fa: [i64; 1024] = [0; 1024]
+    var fb: [i64; 1024] = [0; 1024]
+    var fc: [i64; 1024] = [0; 1024]
+    var out_val: [i64; 1024] = [0; 1024]
+    var out_syn: [i64; 1024] = [0; 1024]
+    var out_sts: [i64; 3] = [0; 3]
+
+    xs[0] = 10
+    xs[1] = 20
+    fa[1] = 255
+    xs[2] = 30
+    fa[2] = 1
+    fb[2] = 2
+
+    krnl_audited_syndrome_tmr_u250(xs, fa, fb, fc, &!out_val, &!out_syn, &!out_sts, 3)
+    let ok0 = out_val[0] == 89 && out_syn[0] == 0
+    let ok1 = out_val[1] == 159 && out_syn[1] == 255
+    let ok2 = out_val[2] == 229 && out_syn[2] == 3
+    let oks = out_sts[0] == 1 && out_sts[1] == 1 && out_sts[2] == 1
+    if !ok0 || !ok1 || !ok2 || !oks {
+        println("ADR048_AUDITED_TMR_U250_FAIL")
+        return 1
+    }
+    println("ADR048_AUDITED_TMR_U250_SELFTEST_PASS")
+    0
+}

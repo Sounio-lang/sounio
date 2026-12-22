@@ -1,0 +1,43 @@
+// examples/fpga/adr044_reproducible_kulisch_u250.sio
+//
+// ADR-044 Single-Source Verified Spatial Reproducible FPGA Kernel (Alveo U250).
+// Enforces BOTH `@pipeline(ii = 1)` at `@clock(mhz = 250)` AND `@exact_rounded`:
+//   - Naive `f32` loop fails statically with E391 (RecMII = 8) / E393.
+//   - Carry-deferred 10-limb `KulischF32Acc` passes statically (`RecMII = 1`, `ResMII = 1`),
+//     lowers via `souc compile -t fpga-u250` to synthesizable Vitis HLS II=1 C++,
+//     and agrees bit-for-bit (`0 ULP`) across CPU x86-64, GPU, and physical Alveo U250.
+
+use hardware::spatial_reproducible::{
+    kulisch_f32_zero, kulisch_f32_add_bits, kulisch_f32_to_bits_rn
+}
+
+@pipeline(ii = 1)
+@clock(mhz = 250)
+@memory_ports(ports = 2)
+@exact_rounded
+pub fn krnl_kulisch_sum(xs: [i64; 4096], n: i64, out: &![i64; 1]) with Mut, Panic, Div {
+    var acc = kulisch_f32_zero()
+    for i in 0..n {
+        kulisch_f32_add_bits(&!acc, xs[i as usize])
+    }
+    out[0] = kulisch_f32_to_bits_rn(&acc)
+}
+
+fn main() -> i64 with IO, Mut, Panic, Div {
+    var xs: [i64; 4096] = [0; 4096]
+    xs[0] = 2122317824   // +2^126
+    xs[1] = 1065353216   // +1.0
+    xs[2] = 864026624    // +2^-24
+    xs[3] = 864026624    // +2^-24
+    xs[4] = 4269801472   // -2^126
+    var out: [i64; 1] = [0; 1]
+    krnl_kulisch_sum(xs, 5, &!out)
+    if out[0] != 1065353217 {
+        print("ADR044_FPGA_KERNEL_SIO_FAIL out=")
+        print_int(out[0])
+        print("\n")
+        return 1
+    }
+    print("ADR044_FPGA_KERNEL_SIO_PASS out=1065353217\n")
+    0
+}

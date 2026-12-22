@@ -1,0 +1,518 @@
+// stdlib/hardware/epistemic_kulisch_tmr.sio
+//
+// ADR-049: Unified 136-limb radix-2^32 exact Binary64 dot-product superaccumulator
+// (`Kulisch136Acc`) with reversible O(1) counterfactual unaccumulation (`kulisch136_unadd_bits`),
+// triplicated anti-collapse bitwise TMR (`kulisch136_lane_step`, `kulisch136_tmr_vote_syndrome`),
+// and epistemic provenance lifting to `Knowledge<f64>` (`silicon_lift_knowledge_f64`).
+
+module hardware::epistemic_kulisch_tmr
+
+pub struct Kulisch136Acc {
+    pub limbs: [i64; 136],
+    pub nan_flag: i64,
+    pub pos_inf: i64,
+    pub neg_inf: i64,
+    // 0 = pristine empty, 1 = only -0.0 observed, 2 = +0.0 or nonzero finite observed
+    pub all_neg_zero: i64,
+}
+
+pub struct EpistemicSiliconVote {
+    pub voted_bits: i64,
+    pub syndrome: i64,
+    pub status: i64,
+    pub disagree_limbs: i64,
+    pub lane_mask: i64,
+}
+
+pub struct SiliconKnowledgeF64 {
+    pub accepted: bool,
+    pub value: Knowledge<f64>,
+    pub raw_bits: i64,
+    pub syndrome: i64,
+    pub status: i64,
+}
+
+pub fn kulisch136_floor_div_pow32(x: i64) -> i64 {
+    // Bitwise arithmetic shift matches two's-complement floor division by 2^32.
+    let mask32: i64 = 4294967295
+    let r = x & mask32
+    (x - r) >> 32
+}
+
+fn k136_pow2_i64(k: i64) -> i64 with Mut {
+    var v: i64 = 1
+    var i: i64 = 0
+    while i < k {
+        v = v * 2
+        i = i + 1
+    }
+    v
+}
+
+pub fn kulisch136_zero() -> Kulisch136Acc {
+    Kulisch136Acc {
+        limbs: [0; 136],
+        nan_flag: 0,
+        pos_inf: 0,
+        neg_inf: 0,
+        all_neg_zero: 0,
+    }
+}
+
+pub fn kulisch136_operands_finite_bits(a_bits: i64, b_bits: i64) -> bool {
+    let mag_a: i64 = a_bits & 9223372036854775807
+    let mag_b: i64 = b_bits & 9223372036854775807
+    let exp_a: i64 = (mag_a >> 52) & 2047
+    let exp_b: i64 = (mag_b >> 52) & 2047
+    exp_a != 2047 && exp_b != 2047
+}
+
+pub fn kulisch136_step_bits(
+    acc: &!Kulisch136Acc,
+    a_bits: i64,
+    b_bits: i64,
+    op_sign: i64,
+    fault_limb: i64,
+    fault_xor: i64
+) with Mut, Panic {
+    let sign_a: i64 = if a_bits < 0 { 1 } else { 0 }
+    let mag_a: i64 = a_bits & 9223372036854775807
+    let exp_a: i64 = (mag_a >> 52) & 2047
+    let frac_a: i64 = mag_a & 4503599627370495
+
+    let sign_b: i64 = if b_bits < 0 { 1 } else { 0 }
+    let mag_b: i64 = b_bits & 9223372036854775807
+    let exp_b: i64 = (mag_b >> 52) & 2047
+    let frac_b: i64 = mag_b & 4503599627370495
+
+    let base_sign: i64 = sign_a ^ sign_b
+    let prod_sign: i64 = if op_sign < 0 { base_sign ^ 1 } else { base_sign }
+
+    let a_nan: bool = exp_a == 2047 && frac_a != 0
+    let b_nan: bool = exp_b == 2047 && frac_b != 0
+    let a_inf: bool = exp_a == 2047 && frac_a == 0
+    let b_inf: bool = exp_b == 2047 && frac_b == 0
+    let a_zero: bool = exp_a == 0 && frac_a == 0
+    let b_zero: bool = exp_b == 0 && frac_b == 0
+
+    if a_nan || b_nan || (a_inf && b_zero) || (b_inf && a_zero) {
+        acc.nan_flag = 1
+        return
+    }
+    if a_inf || b_inf {
+        if prod_sign == 0 {
+            acc.pos_inf = 1
+        } else {
+            acc.neg_inf = 1
+        }
+        return
+    }
+    if a_zero || b_zero {
+        if prod_sign == 1 {
+            if acc.all_neg_zero == 0 {
+                acc.all_neg_zero = 1
+            }
+        } else {
+            acc.all_neg_zero = 2
+        }
+        if fault_xor != 0 && fault_limb >= 0 && fault_limb < 136 {
+            acc.limbs[fault_limb as usize] = acc.limbs[fault_limb as usize] ^ fault_xor
+        }
+        return
+    }
+
+    acc.all_neg_zero = 2
+    let ma: i64 = if exp_a == 0 { frac_a } else { 4503599627370496 | frac_a }
+    let mb: i64 = if exp_b == 0 { frac_b } else { 4503599627370496 | frac_b }
+    let sh_a: i64 = if exp_a == 0 { 0 } else { exp_a - 1 }
+    let sh_b: i64 = if exp_b == 0 { 0 } else { exp_b - 1 }
+    let sh: i64 = sh_a + sh_b
+    let c0: i64 = sh >> 5
+    let rem: i64 = sh & 31
+
+    let mask16: i64 = 65535
+    let mask32: i64 = 4294967295
+    let a0: i64 = ma & mask16
+    let a1: i64 = (ma >> 16) & mask16
+    let a2: i64 = (ma >> 32) & mask16
+    let a3: i64 = ma >> 48
+    let b0: i64 = mb & mask16
+    let b1: i64 = (mb >> 16) & mask16
+    let b2: i64 = (mb >> 32) & mask16
+    let b3: i64 = mb >> 48
+
+    let u0: i64 = a0 * b0
+    let u1: i64 = a0 * b1 + a1 * b0
+    let u2: i64 = a0 * b2 + a1 * b1 + a2 * b0
+    let u3: i64 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0
+    let u4: i64 = a1 * b3 + a2 * b2 + a3 * b1
+    let u5: i64 = a2 * b3 + a3 * b2
+    let u6: i64 = a3 * b3
+
+    let t0: i64 = u0 + ((u1 & mask16) << 16)
+    let p0: i64 = t0 & mask32
+    let t1: i64 = (t0 >> 32) + (u1 >> 16) + u2 + ((u3 & mask16) << 16)
+    let p1: i64 = t1 & mask32
+    let t2: i64 = (t1 >> 32) + (u3 >> 16) + u4 + ((u5 & mask16) << 16)
+    let p2: i64 = t2 & mask32
+    let p3: i64 = (t2 >> 32) + (u5 >> 16) + u6
+
+    let pow_rem: i64 = k136_pow2_i64(rem)
+    let s0: i64 = p0 * pow_rem
+    let d0: i64 = s0 & mask32
+    let s1: i64 = (s0 >> 32) + p1 * pow_rem
+    let d1: i64 = s1 & mask32
+    let s2: i64 = (s1 >> 32) + p2 * pow_rem
+    let d2: i64 = s2 & mask32
+    let s3: i64 = (s2 >> 32) + p3 * pow_rem
+    let d3: i64 = s3 & mask32
+    let d4: i64 = s3 >> 32
+
+    let s: i64 = if prod_sign == 1 { 0 - 1 } else { 1 }
+    acc.limbs[c0 as usize] = acc.limbs[c0 as usize] + s * d0
+    if d1 != 0 { acc.limbs[(c0 + 1) as usize] = acc.limbs[(c0 + 1) as usize] + s * d1 }
+    if d2 != 0 { acc.limbs[(c0 + 2) as usize] = acc.limbs[(c0 + 2) as usize] + s * d2 }
+    if d3 != 0 { acc.limbs[(c0 + 3) as usize] = acc.limbs[(c0 + 3) as usize] + s * d3 }
+    if d4 != 0 { acc.limbs[(c0 + 4) as usize] = acc.limbs[(c0 + 4) as usize] + s * d4 }
+
+    if fault_xor != 0 && fault_limb >= 0 && fault_limb < 136 {
+        acc.limbs[fault_limb as usize] = acc.limbs[fault_limb as usize] ^ fault_xor
+    }
+}
+
+pub fn kulisch136_add_bits(acc: &!Kulisch136Acc, a_bits: i64, b_bits: i64) with Mut, Panic {
+    kulisch136_step_bits(acc, a_bits, b_bits, 1, 0 - 1, 0)
+}
+
+pub fn kulisch136_unadd_bits(acc: &!Kulisch136Acc, a_bits: i64, b_bits: i64) with Mut, Panic {
+    kulisch136_step_bits(acc, a_bits, b_bits, 0 - 1, 0 - 1, 0)
+}
+
+pub fn kulisch136_lane_step(
+    lane_id: i64,
+    acc: &!Kulisch136Acc,
+    a_bits: i64,
+    b_bits: i64,
+    op_sign: i64,
+    fault_limb: i64,
+    fault_xor: i64
+) with Mut, Panic {
+    let barrier_zero: i64 = lane_id - lane_id
+    let masked_fault: i64 = fault_xor ^ barrier_zero
+    kulisch136_step_bits(acc, a_bits, b_bits, op_sign, fault_limb, masked_fault)
+}
+
+pub fn kulisch136_merge(dst: &!Kulisch136Acc, src: &Kulisch136Acc) with Mut, Panic {
+    var i: i64 = 0
+    while i < 136 {
+        dst.limbs[i as usize] = dst.limbs[i as usize] + src.limbs[i as usize]
+        i = i + 1
+    }
+    if src.nan_flag != 0 { dst.nan_flag = 1 }
+    if src.pos_inf != 0 { dst.pos_inf = 1 }
+    if src.neg_inf != 0 { dst.neg_inf = 1 }
+    if dst.all_neg_zero == 2 || src.all_neg_zero == 2 {
+        dst.all_neg_zero = 2
+    } else if src.all_neg_zero == 1 {
+        dst.all_neg_zero = 1
+    }
+}
+
+fn k136_get_bit(w: &[i64; 136], b: i64) -> i64 with Panic {
+    if b < 0 || b >= 4352 { return 0 }
+    let idx = b >> 5
+    let off = b & 31
+    (w[idx as usize] >> off) & 1
+}
+
+fn k136_any_bit_below(w: &[i64; 136], b_end: i64) -> i64 with Mut, Panic {
+    if b_end <= 0 { return 0 }
+    var lim = b_end
+    if lim > 4352 { lim = 4352 }
+    let full_limbs = lim >> 5
+    let rem_bits = lim & 31
+    var i: i64 = 0
+    while i < full_limbs {
+        if w[i as usize] != 0 { return 1 }
+        i = i + 1
+    }
+    if rem_bits > 0 && full_limbs < 136 {
+        let mask = k136_pow2_i64(rem_bits) - 1
+        if (w[full_limbs as usize] & mask) != 0 { return 1 }
+    }
+    0
+}
+
+fn k136_pack_bits(sign: i64, pos_payload: i64) -> i64 {
+    let min_i64: i64 = (0 - 9223372036854775807) - 1
+    if sign == 1 { min_i64 | pos_payload } else { pos_payload }
+}
+
+pub fn kulisch136_to_bits_rn(acc: &Kulisch136Acc) -> i64 with Mut, Panic {
+    let qnan_pos: i64 = 9221120237041090560  // 0x7FF8000000000000
+    let inf_pos: i64 = 9218868437227405312   // 0x7FF0000000000000
+    if acc.nan_flag != 0 || (acc.pos_inf != 0 && acc.neg_inf != 0) {
+        return qnan_pos
+    }
+    if acc.pos_inf != 0 { return inf_pos }
+    if acc.neg_inf != 0 { return k136_pack_bits(1, inf_pos) }
+
+    let mask32: i64 = 4294967295
+    var w: [i64; 136] = [0; 136]
+    var carry: i64 = 0
+    var i: i64 = 0
+    while i < 136 {
+        let s = acc.limbs[i as usize] + carry
+        let r = s & mask32
+        w[i as usize] = r
+        carry = (s - r) >> 32
+        i = i + 1
+    }
+
+    var sign: i64 = 0
+    if carry < 0 {
+        sign = 1
+        var borrow: i64 = 0
+        i = 0
+        while i < 136 {
+            let t = (0 - w[i as usize]) + borrow
+            let r = t & mask32
+            w[i as usize] = r
+            borrow = (t - r) >> 32
+            i = i + 1
+        }
+        carry = (0 - carry) + borrow
+    }
+
+    if carry > 0 {
+        return k136_pack_bits(sign, inf_pos)
+    }
+
+    var top: i64 = 135
+    while top >= 0 && w[top as usize] == 0 {
+        top = top - 1
+    }
+    if top < 0 {
+        if acc.all_neg_zero == 1 {
+            return k136_pack_bits(1, 0)
+        }
+        return 0
+    }
+
+    var bit_hi: i64 = 31
+    let hi_word = w[top as usize]
+    while bit_hi > 0 && ((hi_word >> bit_hi) & 1) == 0 {
+        bit_hi = bit_hi - 1
+    }
+    let msb = (top << 5) + bit_hi
+
+    if msb >= 3172 {
+        return k136_pack_bits(sign, inf_pos)
+    }
+    if msb < 1126 {
+        var sub_sig: i64 = 0
+        var sb: i64 = 51
+        while sb >= 0 {
+            sub_sig = (sub_sig << 1) | k136_get_bit(&w, 1074 + sb)
+            sb = sb - 1
+        }
+        let s_round = k136_get_bit(&w, 1073)
+        let s_sticky = k136_any_bit_below(&w, 1073)
+        if s_round != 0 && (s_sticky != 0 || (sub_sig & 1) != 0) {
+            sub_sig = sub_sig + 1
+        }
+        if sub_sig == 0 && acc.all_neg_zero == 1 && sign == 0 {
+            return k136_pack_bits(1, 0)
+        }
+        return k136_pack_bits(sign, sub_sig)
+    }
+
+    var exp_out = msb - 1125
+    let shift = msb - 52
+    var sig53: i64 = 0
+    var b: i64 = 52
+    while b >= 0 {
+        sig53 = (sig53 << 1) | k136_get_bit(&w, shift + b)
+        b = b - 1
+    }
+
+    if shift > 0 {
+        let round_bit = k136_get_bit(&w, shift - 1)
+        let sticky = k136_any_bit_below(&w, shift - 1)
+        let lsb = sig53 & 1
+        if round_bit != 0 && (sticky != 0 || lsb != 0) {
+            sig53 = sig53 + 1
+            if sig53 == 9007199254740992 {
+                sig53 = 4503599627370496
+                exp_out = exp_out + 1
+            }
+        }
+    }
+
+    if exp_out >= 2047 {
+        return k136_pack_bits(sign, inf_pos)
+    }
+    let frac_out = sig53 & 4503599627370495
+    k136_pack_bits(sign, (exp_out << 52) | frac_out)
+}
+
+pub fn kulisch136_tmr_vote_syndrome(
+    l0: &Kulisch136Acc,
+    l1: &Kulisch136Acc,
+    l2: &Kulisch136Acc
+) -> EpistemicSiliconVote with Mut, Panic {
+    var voted = kulisch136_zero()
+    var disagree: i64 = 0
+    var lane_mask: i64 = 0
+    var split_brain: i64 = 0
+    var first_limb: i64 = 0
+    var have_first: bool = false
+    var xor_fold: i64 = 0
+
+    var i: i64 = 0
+    while i < 136 {
+        let a = l0.limbs[i as usize]
+        let b = l1.limbs[i as usize]
+        let c = l2.limbs[i as usize]
+        voted.limbs[i as usize] = (a & b) | (a & c) | (b & c)
+        if !(a == b && b == c) {
+            disagree = disagree + 1
+            if !have_first {
+                first_limb = i + 1
+                have_first = true
+            }
+            xor_fold = xor_fold ^ ((a ^ b) | (a ^ c) | (b ^ c))
+            if b == c {
+                lane_mask = lane_mask | 1
+            } else if a == c {
+                lane_mask = lane_mask | 2
+            } else if a == b {
+                lane_mask = lane_mask | 4
+            } else {
+                lane_mask = lane_mask | 7
+                split_brain = 1
+            }
+        }
+        i = i + 1
+    }
+
+    let nf0 = l0.nan_flag
+    let nf1 = l1.nan_flag
+    let nf2 = l2.nan_flag
+    voted.nan_flag = (nf0 & nf1) | (nf0 & nf2) | (nf1 & nf2)
+    if !(nf0 == nf1 && nf1 == nf2) {
+        disagree = disagree + 1
+        xor_fold = xor_fold ^ ((nf0 ^ nf1) | (nf0 ^ nf2) | (nf1 ^ nf2))
+        if nf1 == nf2 { lane_mask = lane_mask | 1 }
+        else if nf0 == nf2 { lane_mask = lane_mask | 2 }
+        else if nf0 == nf1 { lane_mask = lane_mask | 4 }
+        else { lane_mask = lane_mask | 7; split_brain = 1 }
+    }
+
+    let pf0 = l0.pos_inf
+    let pf1 = l1.pos_inf
+    let pf2 = l2.pos_inf
+    voted.pos_inf = (pf0 & pf1) | (pf0 & pf2) | (pf1 & pf2)
+    if !(pf0 == pf1 && pf1 == pf2) {
+        disagree = disagree + 1
+        xor_fold = xor_fold ^ ((pf0 ^ pf1) | (pf0 ^ pf2) | (pf1 ^ pf2))
+        if pf1 == pf2 { lane_mask = lane_mask | 1 }
+        else if pf0 == pf2 { lane_mask = lane_mask | 2 }
+        else if pf0 == pf1 { lane_mask = lane_mask | 4 }
+        else { lane_mask = lane_mask | 7; split_brain = 1 }
+    }
+
+    let ng0 = l0.neg_inf
+    let ng1 = l1.neg_inf
+    let ng2 = l2.neg_inf
+    voted.neg_inf = (ng0 & ng1) | (ng0 & ng2) | (ng1 & ng2)
+    if !(ng0 == ng1 && ng1 == ng2) {
+        disagree = disagree + 1
+        xor_fold = xor_fold ^ ((ng0 ^ ng1) | (ng0 ^ ng2) | (ng1 ^ ng2))
+        if ng1 == ng2 { lane_mask = lane_mask | 1 }
+        else if ng0 == ng2 { lane_mask = lane_mask | 2 }
+        else if ng0 == ng1 { lane_mask = lane_mask | 4 }
+        else { lane_mask = lane_mask | 7; split_brain = 1 }
+    }
+
+    let nz0 = l0.all_neg_zero
+    let nz1 = l1.all_neg_zero
+    let nz2 = l2.all_neg_zero
+    voted.all_neg_zero = (nz0 & nz1) | (nz0 & nz2) | (nz1 & nz2)
+    if !(nz0 == nz1 && nz1 == nz2) {
+        disagree = disagree + 1
+        xor_fold = xor_fold ^ ((nz0 ^ nz1) | (nz0 ^ nz2) | (nz1 ^ nz2))
+        if nz1 == nz2 { lane_mask = lane_mask | 1 }
+        else if nz0 == nz2 { lane_mask = lane_mask | 2 }
+        else if nz0 == nz1 { lane_mask = lane_mask | 4 }
+        else { lane_mask = lane_mask | 7; split_brain = 1 }
+    }
+
+    var status: i64 = 0
+    if disagree == 0 {
+        status = 0
+    } else if split_brain == 0 && (lane_mask == 1 || lane_mask == 2 || lane_mask == 4) {
+        status = 1
+    } else {
+        status = 2
+    }
+
+    var syndrome: i64 = 0
+    if status != 0 {
+        let low39 = xor_fold & 549755813887
+        syndrome = (status << 58) | ((lane_mask & 7) << 55) | ((disagree & 255) << 47) | ((first_limb & 255) << 39) | low39
+        if syndrome == 0 {
+            syndrome = (status << 58) | 1
+        }
+    }
+
+    let vbits = kulisch136_to_bits_rn(&voted)
+    EpistemicSiliconVote {
+        voted_bits: vbits,
+        syndrome: syndrome,
+        status: status,
+        disagree_limbs: disagree,
+        lane_mask: lane_mask,
+    }
+}
+
+pub fn silicon_lift_knowledge_f64(val_f64: f64, vote: EpistemicSiliconVote) -> SiliconKnowledgeF64 with Epistemic {
+    if vote.status == 0 {
+        let kv: Knowledge<f64> = measure(val_f64, uncertainty: 0.0)
+        return SiliconKnowledgeF64 {
+            accepted: true,
+            value: kv,
+            raw_bits: vote.voted_bits,
+            syndrome: 0,
+            status: 0,
+        }
+    }
+    if vote.status == 1 {
+        let kv: Knowledge<f64> = measure(val_f64, uncertainty: 1.0e-16)
+        return SiliconKnowledgeF64 {
+            accepted: true,
+            value: kv,
+            raw_bits: vote.voted_bits,
+            syndrome: vote.syndrome,
+            status: 1,
+        }
+    }
+    let kv_fail: Knowledge<f64> = measure(0.0, uncertainty: 1.0e300)
+    SiliconKnowledgeF64 {
+        accepted: false,
+        value: kv_fail,
+        raw_bits: 0,
+        syndrome: vote.syndrome,
+        status: vote.status,
+    }
+}
+
+pub fn kulisch136_seq(xs: &[i64; 4096], ys: &[i64; 4096], n: i64) -> i64 with Mut, Panic {
+    var acc = kulisch136_zero()
+    var i: i64 = 0
+    while i < n {
+        kulisch136_add_bits(&!acc, xs[i as usize], ys[i as usize])
+        i = i + 1
+    }
+    kulisch136_to_bits_rn(&acc)
+}

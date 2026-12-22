@@ -1,0 +1,167 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout-contains: ADR039_VILLE_STOPPING_PASS
+
+// adr039_ville_stopping_and_efusion.sio -- ADR-039 Pillar 1 (delta) Witness.
+// Demonstrates:
+//   1. Adaptive stopping-time gate (`E371` refusal when loop exit shares aleatory bits
+//      with FixedHorizon export, vs AnytimeVille E-process admission).
+//   2. 4,000-trial x 14-day ICU monitoring loop:
+//      - Naive optional-stopping peek (`|S_n|/sqrt(n) > 1.96`) inflates Type-I error (>20%)
+//      - Normal-mixture Ville supermartingale stays strictly <= 5% with >= 95% anytime CS coverage
+//   3. Dual arbitrary-correlation E-fusion:
+//      - Under +1 correlation, naive product `E1 * E2` blows up Type-I error & expectation
+//      - Convex arithmetic mean `0.5 * (E1 + E2)` preserves E[E] <= 1 and Type-I <= 5%
+
+use math::pure::{abs, cos, exp, ln, pi, sqrt}
+
+fn admit_loop_export(data_mask: i64, stop_mask: i64, invariant_kind: i64) -> i64 {
+    // invariant_kind: 0 = FIXED_HORIZON, 1 = ANYTIME_VILLE
+    if invariant_kind == 1 {
+        return 0
+    }
+    if (data_mask & stop_mask) != 0 {
+        return 371 // E371: fixed-horizon confidence crosses adaptive stopping boundary
+    }
+    0
+}
+
+fn rng_step(x: i64) -> i64 {
+    var v = x
+    v = v ^ (v << 13)
+    v = v ^ ((v >> 7) & 0x01ffffffffffffff)
+    v = v ^ (v << 17)
+    v
+}
+
+fn rng_u01(x: i64) -> f64 {
+    let low = x & 0x000fffffffffffff
+    (low as f64) / 4503599627370496.0
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // Part A: Static SC_stop loop-exit typing rule (E371 vs AnytimeVille).
+    if admit_loop_export(1, 1, 0) != 371 {
+        println("FAIL e371_refusal")
+        return 1
+    }
+    if admit_loop_export(1, 1, 1) != 0 {
+        println("FAIL ville_admit")
+        return 2
+    }
+    if admit_loop_export(2, 1, 0) != 0 {
+        println("FAIL disjoint_stop_admit")
+        return 3
+    }
+
+    // Part B: 4,000-trial x 14-day adaptive loop matching C++23 oracle bit-for-bit PRNG.
+    let n_trials: i64 = 4000
+    let n_days: i64 = 14
+    let rho: f64 = 4.0
+    let alpha: f64 = 0.05
+    let z975: f64 = 1.959963984540054
+    let thresh_e: f64 = 1.0 / alpha
+
+    var rng: i64 = 0x1239beef56789abc
+    var fixed_hits: i64 = 0
+    var naive_hits: i64 = 0
+    var ville_hits: i64 = 0
+    var ville_cs_miss: i64 = 0
+    var prod_hits: i64 = 0
+    var conv_hits: i64 = 0
+    var prod_sum: f64 = 0.0
+    var conv_sum: f64 = 0.0
+
+    var tr: i64 = 0
+    while tr < n_trials {
+        var sum_y: f64 = 0.0
+        var naive_crossed = false
+        var ville_crossed = false
+        var cs_missed = false
+
+        var day: i64 = 1
+        while day <= n_days {
+            rng = rng_step(rng)
+            let u1_raw = rng_u01(rng)
+            let u1 = if u1_raw < 1.0e-12 { 1.0e-12 } else { u1_raw }
+            rng = rng_step(rng)
+            let u2 = rng_u01(rng)
+            let z = sqrt(-2.0 * ln(u1)) * cos(2.0 * pi() * u2)
+
+            sum_y = sum_y + z
+            let nd = day as f64
+            let z_fixed = abs(sum_y) / sqrt(nd)
+            if z_fixed > z975 {
+                naive_crossed = true
+            }
+            if day == n_days && z_fixed > z975 {
+                fixed_hits = fixed_hits + 1
+            }
+
+            let m_val = sqrt(rho / (rho + nd)) * exp((sum_y * sum_y) / (2.0 * (rho + nd)))
+            if m_val >= thresh_e {
+                ville_crossed = true
+            }
+
+            let rad = sqrt(2.0 * (nd + rho) * ln((1.0 / alpha) * sqrt((nd + rho) / rho))) / nd
+            let mean_y = sum_y / nd
+            if mean_y - rad > 0.0 || mean_y + rad < 0.0 {
+                cs_missed = true
+            }
+            day = day + 1
+        }
+
+        if naive_crossed { naive_hits = naive_hits + 1 }
+        if ville_crossed { ville_hits = ville_hits + 1 }
+        if cs_missed { ville_cs_miss = ville_cs_miss + 1 }
+
+        let z14 = sum_y / sqrt(n_days as f64)
+        let e1 = if abs(z14) > 1.2815515655446004 { 5.0 } else { 0.0 }
+        let e2 = e1
+        let e_prod = e1 * e2
+        let e_conv = 0.5 * (e1 + e2)
+        prod_sum = prod_sum + e_prod
+        conv_sum = conv_sum + e_conv
+        if e_prod >= thresh_e { prod_hits = prod_hits + 1 }
+        if e_conv >= thresh_e { conv_hits = conv_hits + 1 }
+
+        tr = tr + 1
+    }
+
+    let nf = n_trials as f64
+    let fixed_fpr = (fixed_hits as f64) / nf
+    let naive_fpr = (naive_hits as f64) / nf
+    let ville_fpr = (ville_hits as f64) / nf
+    let ville_cov = 1.0 - (ville_cs_miss as f64) / nf
+    let prod_fpr = (prod_hits as f64) / nf
+    let conv_fpr = (conv_hits as f64) / nf
+    let prod_mean = prod_sum / nf
+    let conv_mean = conv_sum / nf
+
+    if fixed_fpr < 0.035 || fixed_fpr > 0.065 ||
+       naive_fpr <= 0.20 ||
+       ville_fpr > 0.05 ||
+       ville_cs_miss != ville_hits ||
+       ville_cov < 0.95 ||
+       prod_mean < 4.0 ||
+       prod_fpr <= 0.15 ||
+       conv_mean > 1.2 ||
+       conv_fpr > 0.05 {
+        println("FAIL ville_stopping_bounds")
+        return 4
+    }
+
+    print("naive_hits=")
+    print_int(naive_hits)
+    print(" ville_hits=")
+    print_int(ville_hits)
+    print(" fixed_hits=")
+    print_int(fixed_hits)
+    print(" prod_hits=")
+    print_int(prod_hits)
+    print(" conv_hits=")
+    print_int(conv_hits)
+    print("\n")
+    println("ADR039_VILLE_STOPPING_PASS")
+    0
+}

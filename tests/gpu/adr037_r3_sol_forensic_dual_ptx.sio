@@ -1,0 +1,360 @@
+//@ run-pass
+//@ requires: madaros
+//@ expect-stdout: ADR037_R3_SILICON_DUAL_PTX PASS
+
+// Single-source ADR-037 Station R3 kernel: Madaros synthesizes BOTH the forward PTX
+// (`sol_forensic_kernel`) AND its reversible inverse (`__rev_inv_sol_forensic_kernel`)
+// from this single declaration — zero hand-written inverse, zero Python scripts.
+kernel reversible fn sol_forensic_kernel(
+    n_chains: i64,
+    states: &![i64],
+    obs_meta: &[i64],
+    n_steps: i64,
+    step_base: i64,
+    q_scale: i64,
+) with GPU, Panic, Div {
+    let tid = gpu.thread_id.x + gpu.block_id.x * gpu.block_dim.x
+    if tid < n_chains {
+        let base = tid * 16
+        let obs_base = tid * 18
+        for s_idx in 0..n_steps {
+            let step = step_base + s_idx
+            let slot_idx = step % 6
+            let m_day = obs_meta[obs_base + slot_idx * 3]
+            let m_low = obs_meta[obs_base + slot_idx * 3 + 1]
+            let m_high = obs_meta[obs_base + slot_idx * 3 + 2]
+
+            // 1. Exact mismatch accumulation into protected e6+e15 channel
+            let pred_slow = 10 + (m_day - 1) * 4
+            let pred_fast = 10 + (m_day - 1) * 7
+            if pred_slow < m_low {
+                states[base + 6] += 1
+                states[base + 15] += 1
+            } else {
+                if pred_slow > m_high {
+                    states[base + 6] += 1
+                    states[base + 15] += 1
+                }
+            }
+            if pred_fast < m_low {
+                states[base + 6] += 8
+                states[base + 15] += 8
+            } else {
+                if pred_fast > m_high {
+                    states[base + 6] += 8
+                    states[base + 15] += 8
+                }
+            }
+
+            // 2. Strict IEEE-754 .rn.f64 non-FMA super-quantum (low, high) injection:
+            //    2^-17 = 0.00000762939453125 -> q_scale=1 suffers sub-quantum deadband (2/24 collision);
+            //    q_scale=131072 recovers 2*m_low + m_high bit-exactly (1/24 unique Day-4 localization).
+            let eta_f64 = ((m_low as f64) * 2.0 + (m_high as f64)) * 0.00000762939453125
+            let q_eta = qlift_rn(eta_f64, q_scale)
+
+            // 3. Reversible Sedenion SO(4) chiral cross-shear (even/odd alternation + non-linear cross-lift)
+            let drive = (states[base + 6] + states[base + 15]) / 2
+            let cross = (states[base + 4] & 4095) * (states[base + 13] & 4095) + q_eta + drive
+            if (step & 1) == 0 {
+                states[base + 0] += cross + m_low + 7
+                states[base + 1] ^= (((states[base + 4] & 65535) + q_eta) * 2654435761) & 2147483647
+                states[base + 2] += (states[base + 6] - states[base + 15]) + step
+                states[base + 3] -= (states[base + 13] & 65535) * 11 + q_eta
+                states[base + 8] += (states[base + 0] ^ states[base + 1]) & 65535
+                states[base + 9] ^= (states[base + 2] + states[base + 3]) & 2147483647
+                states[base + 10] += (states[base + 8] & 65535) * 3 + q_eta
+                states[base + 11] -= ((states[base + 9] >> 3) & 65535) + m_day
+            } else {
+                states[base + 4] += (states[base + 0] ^ states[base + 8]) & 4095
+                states[base + 5] ^= ((states[base + 2] + q_eta + step) * 16777619) & 2147483647
+                states[base + 7] += (states[base + 1] & 65535) - (states[base + 3] & 65535)
+                states[base + 12] -= ((states[base + 5] & 65535) + m_low) * 5
+                states[base + 13] += (states[base + 9] ^ states[base + 10]) & 4095
+                states[base + 14] += (states[base + 11] & 65535) + q_eta + m_high
+            }
+        }
+    }
+}
+
+// Pure CPU scalar mirror of one forward step for explicit CPU == GPU cross-check
+fn cpu_ref_step(st: &![i64], base: i64, m_day: i64, m_low: i64, m_high: i64, step: i64, q_scale: i64) with Mut, Panic, Div {
+    let pred_slow = 10 + (m_day - 1) * 4
+    let pred_fast = 10 + (m_day - 1) * 7
+    if pred_slow < m_low || pred_slow > m_high {
+        st[base + 6] = st[base + 6] + 1
+        st[base + 15] = st[base + 15] + 1
+    }
+    if pred_fast < m_low || pred_fast > m_high {
+        st[base + 6] = st[base + 6] + 8
+        st[base + 15] = st[base + 15] + 8
+    }
+    let eta_f64 = ((m_low as f64) * 2.0 + (m_high as f64)) * 0.00000762939453125
+    let q_eta = qlift_rn(eta_f64, q_scale)
+    let drive = (st[base + 6] + st[base + 15]) / 2
+    let cross = (st[base + 4] & 4095) * (st[base + 13] & 4095) + q_eta + drive
+    if (step & 1) == 0 {
+        st[base + 0] = st[base + 0] + cross + m_low + 7
+        st[base + 1] = st[base + 1] ^ ((((st[base + 4] & 65535) + q_eta) * 2654435761) & 2147483647)
+        st[base + 2] = st[base + 2] + (st[base + 6] - st[base + 15]) + step
+        st[base + 3] = st[base + 3] - ((st[base + 13] & 65535) * 11 + q_eta)
+        st[base + 8] = st[base + 8] + ((st[base + 0] ^ st[base + 1]) & 65535)
+        st[base + 9] = st[base + 9] ^ ((st[base + 2] + st[base + 3]) & 2147483647)
+        st[base + 10] = st[base + 10] + (st[base + 8] & 65535) * 3 + q_eta
+        st[base + 11] = st[base + 11] - (((st[base + 9] >> 3) & 65535) + m_day)
+    } else {
+        st[base + 4] = st[base + 4] + ((st[base + 0] ^ st[base + 8]) & 4095)
+        st[base + 5] = st[base + 5] ^ (((st[base + 2] + q_eta + step) * 16777619) & 2147483647)
+        st[base + 7] = st[base + 7] + (st[base + 1] & 65535) - (st[base + 3] & 65535)
+        st[base + 12] = st[base + 12] - ((st[base + 5] & 65535) + m_low) * 5
+        st[base + 13] = st[base + 13] + ((st[base + 9] ^ st[base + 10]) & 4095)
+        st[base + 14] = st[base + 14] + (st[base + 11] & 65535) + q_eta + m_high
+    }
+}
+
+fn fill_sol_seed(st: &![i64], base: i64) with Mut, Panic {
+    st[base + 0] = 0; st[base + 1] = 0; st[base + 2] = 0; st[base + 3] = 0
+    st[base + 4] = 37; st[base + 5] = 0; st[base + 6] = 96; st[base + 7] = 0
+    st[base + 8] = 0; st[base + 9] = 0; st[base + 10] = 0; st[base + 11] = 0
+    st[base + 12] = 0; st[base + 13] = 37; st[base + 14] = 0; st[base + 15] = -96
+}
+
+fn fill_sol_log(obs: &![i64], obs_base: i64) with Mut, Panic {
+    obs[obs_base + 0] = 2;  obs[obs_base + 1] = 13;  obs[obs_base + 2] = 18
+    obs[obs_base + 3] = 3;  obs[obs_base + 4] = 17;  obs[obs_base + 5] = 19
+    obs[obs_base + 6] = 4;  obs[obs_base + 7] = 21;  obs[obs_base + 8] = 23
+    obs[obs_base + 9] = 5;  obs[obs_base + 10] = 37; obs[obs_base + 11] = 39
+    obs[obs_base + 12] = 6; obs[obs_base + 13] = 29; obs[obs_base + 14] = 31
+    obs[obs_base + 15] = 7; obs[obs_base + 16] = 33; obs[obs_base + 17] = 53
+}
+
+fn eq16(a: &[i64], abase: i64, b: &[i64], bbase: i64) -> bool with Panic {
+    var w: i64 = 0
+    while w < 16 {
+        if a[(abase + w) as usize] != b[(bbase + w) as usize] {
+            return false
+        }
+        w = w + 1
+    }
+    true
+}
+
+fn main() -> i32 with IO, Mut, Panic, Div, GPU {
+    // ── 1. Batched 1,024-chain x 4,000-step (4.096M fwd + 4.096M rev) + CPU == GPU parity ──
+    let n_chains: i64 = 1024
+    let n_steps: i64 = 4000
+    var batch_init: [i64; 16384] = [0; 16384]
+    var batch_st: [i64; 16384] = [0; 16384]
+    var batch_obs: [i64; 18432] = [0; 18432]
+
+    var c: i64 = 0
+    while c < n_chains {
+        let base = c * 16
+        let obs_base = c * 18
+        fill_sol_seed(&!batch_init, base)
+        batch_init[base + 4] = 37 + (c % 17)
+        batch_init[base + 13] = 37 + ((c * 3) % 19)
+        batch_init[base + 5] = (c * 13) & 255
+        var w: i64 = 0
+        while w < 16 {
+            batch_st[base + w] = batch_init[base + w]
+            w = w + 1
+        }
+        fill_sol_log(&!batch_obs, obs_base)
+        batch_obs[obs_base + 7] = 21 + (c % 5)
+        batch_obs[obs_base + 8] = 23 + (c % 7)
+        c = c + 1
+    }
+
+    // Forward 1,024 x 4,000 = 4,096,000 steps on GPU
+    sol_forensic_kernel(n_chains, &!batch_st, &batch_obs, n_steps, 0, 131072)
+
+    // CPU bit-exact parity check on representative chains across the grid (0, 1, 255, 512, 1023)
+    var cpu_chk: [i64; 16] = [0; 16]
+    var probe_ids: [i64; 5] = [0, 1, 255, 512, 1023]
+    var cpu_gpu_diffs: i64 = 0
+    var pi: i64 = 0
+    while pi < 5 {
+        let cid = probe_ids[pi]
+        let cb = cid * 16
+        let ob = cid * 18
+        var w: i64 = 0
+        while w < 16 {
+            cpu_chk[w] = batch_init[cb + w]
+            w = w + 1
+        }
+        var stp: i64 = 0
+        while stp < n_steps {
+            let sl = stp % 6
+            cpu_ref_step(&!cpu_chk, 0, batch_obs[ob + sl * 3], batch_obs[ob + sl * 3 + 1], batch_obs[ob + sl * 3 + 2], stp, 131072)
+            stp = stp + 1
+        }
+        if !eq16(&batch_st, cb, &cpu_chk, 0) {
+            cpu_gpu_diffs = cpu_gpu_diffs + 1
+        }
+        pi = pi + 1
+    }
+
+    // Inverse 1,024 x 4,000 = 4,096,000 steps on GPU via synthesized __rev_inv_sol_forensic_kernel
+    invert sol_forensic_kernel(n_chains, &!batch_st, &batch_obs, n_steps, 0, 131072)
+
+    var batch_roundtrip_diffs: i64 = 0
+    var wi: i64 = 0
+    while wi < 16384 {
+        if batch_st[wi] != batch_init[wi] {
+            batch_roundtrip_diffs = batch_roundtrip_diffs + 1
+        }
+        wi = wi + 1
+    }
+    if cpu_gpu_diffs != 0 || batch_roundtrip_diffs != 0 {
+        print("FAIL batch_parity cpu_gpu_diffs=")
+        print_int(cpu_gpu_diffs)
+        print(" rt_diffs=")
+        print_int(batch_roundtrip_diffs)
+        println("")
+        return 1
+    }
+
+    // ── 2. Sol's 6-Step Clinical Sequence Replay (96/96 words bit-exact) on GPU ──
+    var sol_st: [i64; 16] = [0; 16]
+    var sol_cpu: [i64; 16] = [0; 16]
+    var sol_obs: [i64; 18] = [0; 18]
+    var sol_hist: [i64; 96] = [0; 96]
+    fill_sol_seed(&!sol_st, 0)
+    fill_sol_seed(&!sol_cpu, 0)
+    fill_sol_log(&!sol_obs, 0)
+
+    var d: i64 = 0
+    while d < 6 {
+        var w: i64 = 0
+        while w < 16 {
+            sol_hist[d * 16 + w] = sol_st[w]
+            w = w + 1
+        }
+        sol_forensic_kernel(1, &!sol_st, &sol_obs, 1, d, 131072)
+        cpu_ref_step(&!sol_cpu, 0, sol_obs[d * 3], sol_obs[d * 3 + 1], sol_obs[d * 3 + 2], d, 131072)
+        if !eq16(&sol_st, 0, &sol_cpu, 0) {
+            println("FAIL sol_fwd_parity")
+            return 2
+        }
+        d = d + 1
+    }
+
+    var replay_words: i64 = 0
+    var rd: i64 = 5
+    while rd >= 0 {
+        invert sol_forensic_kernel(1, &!sol_st, &sol_obs, 1, rd, 131072)
+        var w: i64 = 0
+        while w < 16 {
+            if sol_st[w] == sol_hist[rd * 16 + w] {
+                replay_words = replay_words + 1
+            }
+            w = w + 1
+        }
+        rd = rd - 1
+    }
+    if replay_words != 96 {
+        print("FAIL sol_replay_words=")
+        print_int(replay_words)
+        println("/96")
+        return 3
+    }
+
+    // ── 3. 24-Candidate Parallel Tamper Sweep: unscaled 2/24 collision -> 1/24 unique Day-4 [21, 23] ──
+    var seed16: [i64; 16] = [0; 16]
+    var true_obs18: [i64; 18] = [0; 18]
+    fill_sol_seed(&!seed16, 0)
+    fill_sol_log(&!true_obs18, 0)
+
+    var final_unscaled: [i64; 16] = [0; 16]
+    var final_scaled: [i64; 16] = [0; 16]
+    fill_sol_seed(&!final_unscaled, 0)
+    fill_sol_seed(&!final_scaled, 0)
+    sol_forensic_kernel(1, &!final_unscaled, &true_obs18, 6, 0, 1)
+    sol_forensic_kernel(1, &!final_scaled, &true_obs18, 6, 0, 131072)
+
+    // Build 24 single-bound candidate logs (6 days x 4 mutations: exact, high+1, low-1, low+1)
+    // Candidate tid=8 is true Day-4 [21, 23]; tid=9 is Day-4 tampered upper-bound [21, 24]
+    var cand_obs: [i64; 432] = [0; 432]
+    var cand_unscaled: [i64; 384] = [0; 384]
+    var cand_scaled: [i64; 384] = [0; 384]
+    var t: i64 = 0
+    while t < 24 {
+        let tb = t * 16
+        let ob = t * 18
+        var w: i64 = 0
+        while w < 16 {
+            cand_unscaled[tb + w] = final_unscaled[w]
+            cand_scaled[tb + w] = final_scaled[w]
+            w = w + 1
+        }
+        fill_sol_log(&!cand_obs, ob)
+        let target_day_idx = t / 4
+        let variant = t % 4
+        // Tamper baseline has Day-4 at [20, 23]; tid 8 restores [21, 23] (true), tid 9 tries [21, 24],
+        // others try adjacent-day/bound shifts across all 6 days.
+        if target_day_idx == 2 {
+            if variant == 0 {
+                cand_obs[ob + 7] = 21; cand_obs[ob + 8] = 23
+            } else if variant == 1 {
+                cand_obs[ob + 7] = 21; cand_obs[ob + 8] = 24
+            } else if variant == 2 {
+                cand_obs[ob + 7] = 20; cand_obs[ob + 8] = 23
+            } else {
+                cand_obs[ob + 7] = 22; cand_obs[ob + 8] = 23
+            }
+        } else {
+            // Leave Day-4 tampered [20, 23] and perturb another day by +-1
+            cand_obs[ob + 7] = 20
+            let off = ob + target_day_idx * 3
+            if variant == 0 {
+                cand_obs[off + 1] = cand_obs[off + 1] - 1
+            } else if variant == 1 {
+                cand_obs[off + 1] = cand_obs[off + 1] + 1
+            } else if variant == 2 {
+                cand_obs[off + 2] = cand_obs[off + 2] - 1
+            } else {
+                cand_obs[off + 2] = cand_obs[off + 2] + 1
+            }
+        }
+        t = t + 1
+    }
+
+    invert sol_forensic_kernel(24, &!cand_unscaled, &cand_obs, 6, 0, 1)
+    invert sol_forensic_kernel(24, &!cand_scaled, &cand_obs, 6, 0, 131072)
+
+    var hits_unscaled: i64 = 0
+    var hits_scaled: i64 = 0
+    var unique_tid: i64 = -1
+    t = 0
+    while t < 24 {
+        if eq16(&cand_unscaled, t * 16, &seed16, 0) {
+            hits_unscaled = hits_unscaled + 1
+        }
+        if eq16(&cand_scaled, t * 16, &seed16, 0) {
+            hits_scaled = hits_scaled + 1
+            unique_tid = t
+        }
+        t = t + 1
+    }
+
+    print("batch_1024x4000_parity_diffs=")
+    print_int(cpu_gpu_diffs)
+    print(" batch_rt_diffs=")
+    print_int(batch_roundtrip_diffs)
+    print(" sol_replay_words=")
+    print_int(replay_words)
+    print("/96 unscaled_hits=")
+    print_int(hits_unscaled)
+    print("/24 scaled_hits=")
+    print_int(hits_scaled)
+    print("/24 unique_tid=")
+    print_int(unique_tid)
+    println("")
+
+    if hits_unscaled != 2 || hits_scaled != 1 || unique_tid != 8 {
+        println("FAIL forensic_sweep")
+        return 4
+    }
+    println("ADR037_R3_SILICON_DUAL_PTX PASS")
+    0
+}
