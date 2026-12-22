@@ -1,0 +1,362 @@
+//@ run-pass
+//@ expect-stdout-contains: RANDOM_GENERATOR_REFERENCE_PASS
+// Reference vectors for the generators in stdlib/random/rng.sio and the bounded
+// draws in stdlib/random/pcg64_core.sio.
+//
+// Where the expected values come from (none of them from Sounio code):
+//   SplitMix64, xoshiro256++  Vigna's splitmix64.c and xoshiro256plusplus.c,
+//                             compiled with gcc -O2
+//   PCG64                     numpy.random.PCG64 2.5.3 given the same 128-bit
+//                             state and increment
+//   bounded draws, modulo     exact integer arithmetic in Python on that stream
+//   xorshift128+              Vigna's generator with shifts 23, 17, 26, in Python,
+//                             and on it Fisher-Yates and Knuth's Poisson count
+// Each i64 is the u64 output with the same bits.
+
+use random::pcg64_core::{PcgState, pcg_lshr, pcg_umod, pcg_bounded, pcg_step}
+use random::rng::{
+    SplitMix64, splitmix64_new, splitmix64_next,
+    pcg64_new, pcg64_next_i64, pcg64_next_f64, pcg64_next_f64_nonzero,
+    pcg64_next_bool, pcg64_bounded,
+    RngXoshiro256, xoshiro256_new, xoshiro256_next_i64, xoshiro256_next_f64,
+    rng_pcg_new, rng_pcg_next_i64, rng_pcg_next_f64, rng_pcg_next_bool, rng_pcg_bounded,
+    RngState, rng_new, rng_next, rng_uniform, rng_shuffle, rng_poisson,
+}
+
+fn check_i64(tag: i64, got: i64, want: i64) -> i64 with IO {
+    if got == want { return 0 }
+    print("FAIL ")
+    print(tag)
+    print(": got ")
+    print(got)
+    print(" want ")
+    print(want)
+    print("\n")
+    return 1
+}
+
+fn check_true(tag: i64, ok: bool) -> i64 with IO {
+    if ok { return 0 }
+    print("FAIL ")
+    print(tag)
+    print("\n")
+    return 1
+}
+
+fn test_splitmix64() -> i64 with IO, Mut {
+    var fails: i64 = 0
+
+    let zero: [i64; 5] = [
+        -2152535657050944081, 7960286522194355700, 487617019471545679,
+        -537132696929009172, 1961750202426094747,
+    ]
+    var a = splitmix64_new(0)
+    var i: i64 = 0
+    while i < 5 {
+        let r = splitmix64_next(a)
+        a = r.0
+        fails = fails + check_i64(100 + i, r.1, zero[i])
+        i = i + 1
+    }
+
+    // Seed 1234567 is the vector most implementations publish.
+    let known: [i64; 5] = [
+        6457827717110365317, 3203168211198807973, -8629252141511181193,
+        4593380528125082431, -2037821214251327795,
+    ]
+    var b = splitmix64_new(1234567)
+    i = 0
+    while i < 5 {
+        let r = splitmix64_next(b)
+        b = r.0
+        fails = fails + check_i64(110 + i, r.1, known[i])
+        i = i + 1
+    }
+    return fails
+}
+
+fn test_xoshiro256pp() -> i64 with IO, Mut {
+    var fails: i64 = 0
+
+    let want: [i64; 10] = [
+        41943041, 58720359, 3588806011781223, 3591011842654386,
+        -9218127359498767411, -8473074601504656454, -4435742961462588739,
+        -6040557928525160809, -2597705026922659880, -7996720260207963616,
+    ]
+    var a = RngXoshiro256 { s0: 1, s1: 2, s2: 3, s3: 4 }
+    var i: i64 = 0
+    while i < 10 {
+        let r = xoshiro256_next_i64(a)
+        a = r.0
+        fails = fails + check_i64(200 + i, r.1, want[i])
+        i = i + 1
+    }
+
+    // The sums wrap modulo 2^64: a checked `+` stops within a few draws.
+    var b = xoshiro256_new(42)
+    var folded: i64 = 0
+    i = 0
+    while i < 100000 {
+        let r = xoshiro256_next_i64(b)
+        b = r.0
+        folded = folded ^ r.1
+        i = i + 1
+    }
+    fails = fails + check_i64(220, folded, -4999545284411248405)
+
+    // Doubles are the top 53 bits over 2^53, so they are exact.
+    let d1 = xoshiro256_next_f64(xoshiro256_new(42))
+    let d2 = xoshiro256_next_f64(d1.0)
+    let d3 = xoshiro256_next_f64(d2.0)
+    let d4 = xoshiro256_next_f64(d3.0)
+    fails = fails + check_true(230, d1.1 == 0.81430514512290986)
+    fails = fails + check_true(231, d2.1 == 0.31882104006166112)
+    fails = fails + check_true(232, d3.1 == 0.98389416817748876)
+    fails = fails + check_true(233, d4.1 == 0.70113559813475557)
+    return fails
+}
+
+fn test_pcg64() -> i64 with IO, Mut {
+    var fails: i64 = 0
+
+    // State and increment are four SplitMix64 outputs, increment words made odd.
+    let want: [i64; 4] = [
+        -5897809610403642114, -5564111543260518989,
+        -723587132135780051, 3748953038761681486,
+    ]
+    var a = pcg64_new(42)
+    var w = rng_pcg_new(42)
+    var i: i64 = 0
+    while i < 4 {
+        let r = pcg64_next_i64(a)
+        a = r.0
+        fails = fails + check_i64(300 + i, r.1, want[i])
+        let rw = rng_pcg_next_i64(w)
+        w = rw.0
+        fails = fails + check_i64(310 + i, rw.1, want[i])
+        i = i + 1
+    }
+
+    // The first output is 0.68 as a uniform and 502 modulo 1000. Every function takes
+    // one output, and the wrapper draws the same stream as the generator it wraps.
+    let f = pcg64_next_f64(pcg64_new(42))
+    let fw = rng_pcg_next_f64(rng_pcg_new(42))
+    fails = fails + check_true(320, f.1 == 0.6802791003747242 && fw.1 == f.1)
+    fails = fails + check_i64(321, pcg64_next_i64(f.0).1, want[1])
+    fails = fails + check_i64(322, rng_pcg_next_i64(fw.0).1, want[1])
+    let no = pcg64_next_bool(pcg64_new(42), 0.68)
+    let yes = pcg64_next_bool(pcg64_new(42), 0.69)
+    let now = rng_pcg_next_bool(rng_pcg_new(42), 0.68)
+    let yesw = rng_pcg_next_bool(rng_pcg_new(42), 0.69)
+    fails = fails + check_true(323, !no.1 && yes.1 && !now.1 && yesw.1)
+    fails = fails + check_i64(324, pcg64_next_i64(yes.0).1, want[1])
+    fails = fails + check_i64(325, rng_pcg_next_i64(yesw.0).1, want[1])
+    let n = pcg64_bounded(pcg64_new(42), 1000)
+    let nw = rng_pcg_bounded(rng_pcg_new(42), 1000)
+    fails = fails + check_true(326, n.1 == 502 && nw.1 == 502)
+    fails = fails + check_i64(327, pcg64_next_i64(n.0).1, want[1])
+    fails = fails + check_i64(328, rng_pcg_next_i64(nw.0).1, want[1])
+    return fails
+}
+
+fn test_xorshift128p() -> i64 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+
+    let want: [i64; 4] = [
+        -1817460448827383912, -5827843751361064238,
+        -4807189073156350741, -8319518014040974346,
+    ]
+    var a = rng_new(42)
+    var i: i64 = 0
+    while i < 4 {
+        let r = rng_next(a)
+        a = r.1
+        fails = fails + check_i64(340 + i, r.0, want[i])
+        i = i + 1
+    }
+
+    // A shuffle of 1 to 10 takes nine outputs.
+    let order: [i64; 10] = [8, 9, 4, 1, 2, 7, 5, 6, 10, 3]
+    var arr: [f64; 256] = [0.0; 256]
+    i = 0
+    while i < 10 {
+        arr[i] = (i + 1) as f64
+        i = i + 1
+    }
+    let s = rng_shuffle(rng_new(42), arr, 10)
+    i = 0
+    while i < 10 {
+        fails = fails + check_true(360 + i, s.1[i] == (order[i] as f64))
+        i = i + 1
+    }
+    fails = fails + check_i64(370, rng_next(s.0).0, 7403254563366871930)
+
+    // Poisson counts: their sum, the sum of their squares, and the next raw output,
+    // which shows how many uniforms they took.
+    var g = rng_new(42)
+    var sum: i64 = 0
+    var squares: i64 = 0
+    i = 0
+    while i < 5000 {
+        let r = rng_poisson(g, 6.5)
+        g = r.1
+        sum = sum + r.0
+        squares = squares + r.0 * r.0
+        i = i + 1
+    }
+    fails = fails + check_i64(350, sum, 32514)
+    fails = fails + check_i64(351, squares, 244790)
+    fails = fails + check_i64(352, rng_next(g).0, -3566577684760372492)
+
+    // e^-800 is 0 as an f64, so a product of uniforms could not be compared with it.
+    g = rng_new(42)
+    sum = 0
+    i = 0
+    while i < 20 {
+        let r = rng_poisson(g, 800.0)
+        g = r.1
+        sum = sum + r.0
+        i = i + 1
+    }
+    fails = fails + check_i64(353, sum, 16097)
+    return fails
+}
+
+// x mod n for a u64 x, which used to stop with an overflow for n above 2^62.
+fn test_umod() -> i64 with IO, Mut {
+    var fails: i64 = 0
+    let three_2_61: i64 = 6917529027641081856
+    let max: i64 = 9223372036854775807
+    fails = fails + check_i64(400, pcg_umod(-1, three_2_61), 4611686018427387903)
+    fails = fails + check_i64(401, pcg_umod(-1, max), 1)
+    fails = fails + check_i64(402, pcg_umod(-6101065172474983726, three_2_61), 5428149873593486034)
+    fails = fails + check_i64(403, pcg_umod(-6, 4611686018427387905), 4611686018427387895)
+    fails = fails + check_i64(404, pcg_umod(-1, 3), 0)
+    fails = fails + check_i64(405, pcg_umod(17, 5), 2)
+    fails = fails + check_i64(406, pcg_umod(-1, 1), 0)
+    fails = fails + check_i64(407, pcg_umod(-1, 8), 7)
+    fails = fails + check_i64(408, pcg_umod(-9223372036854775807 - 1, max), 1)
+
+    // 6200 pairs of a random x and a random n of 1 to 63 bits.
+    var g = pcg64_new(42)
+    var digest: i64 = 0
+    var i: i64 = 0
+    while i < 6200 {
+        let a = pcg_step(g)
+        let b = pcg_step(a.0)
+        g = b.0
+        let m = pcg_lshr(b.1, 1 + i % 62)
+        let n = if m < 1 { 1 } else { m }
+        digest = wrapping_add(wrapping_mul(digest, 31), pcg_umod(a.1, n))
+        i = i + 1
+    }
+    fails = fails + check_i64(410, digest, 5305785410506934264)
+    return fails
+}
+
+// XOR of `count` bounded draws and how many of them fall below `cut`.
+fn fold_bounded(seed: i64, n: i64, cut: i64, count: i64) -> (i64, i64) with Mut {
+    var g = pcg64_new(seed)
+    var folded: i64 = 0
+    var below: i64 = 0
+    var i: i64 = 0
+    while i < count {
+        let r = pcg_bounded(g, n)
+        g = r.0
+        folded = folded ^ r.1
+        if r.1 < cut { below = below + 1 }
+        i = i + 1
+    }
+    return (folded, below)
+}
+
+fn test_bounded() -> i64 with IO, Mut {
+    var fails: i64 = 0
+
+    // n = 3 * 2^60: 2^64 mod n is 2^60, so one raw output in sixteen has to be
+    // rejected. A plain modulo keeps them and puts 37.5% of the draws in the
+    // lowest third instead of 33.3% (7529 of these 20000).
+    let n: i64 = 3458764513820540928
+    let third: i64 = 1152921504606846976
+    let r = fold_bounded(42, n, third, 20000)
+    fails = fails + check_i64(500, r.0, 208888436662777448)
+    fails = fails + check_i64(501, r.1, 6682)
+
+    // The generator modules share this function.
+    var g = pcg64_new(7)
+    var h = pcg64_new(7)
+    var i: i64 = 0
+    while i < 100 {
+        let a = pcg_bounded(g, 6)
+        let b = pcg64_bounded(h, 6)
+        g = a.0
+        h = b.0
+        fails = fails + check_i64(510, b.1, a.1)
+        fails = fails + check_true(511, a.1 >= 0 && a.1 < 6)
+        i = i + 1
+    }
+
+    // An empty range gives 0 and leaves the generator where it was.
+    let start = pcg64_new(7)
+    let none = pcg_bounded(start, 0)
+    let negative = pcg_bounded(none.0, -5)
+    fails = fails + check_i64(520, none.1, 0)
+    fails = fails + check_i64(521, negative.1, 0)
+    let after = pcg_step(negative.0)
+    let direct = pcg_step(pcg64_new(7))
+    fails = fails + check_i64(522, after.1, direct.1)
+    return fails
+}
+
+// States that reach the ends of the i64 range. A random stream meets them once in
+// 2^54 draws or less often, so they are set by hand.
+fn test_extreme_outputs() -> i64 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+
+    // xorshift128+ returns s0 + s1. The largest output must stay below 1.0.
+    let top = RngState { s0: 9223372036854775807, s1: 0 }
+    let u = rng_uniform(top)
+    fails = fails + check_true(600, u.0 < 1.0)
+    fails = fails + check_true(601, u.0 > 0.9999999999999998)
+
+    // The smallest i64 has no positive counterpart. It counts as 0, so the last
+    // element changes places with the first.
+    let min: i64 = -9223372036854775807 - 1
+    let low = RngState { s0: min, s1: 0 }
+    fails = fails + check_i64(610, rng_next(low).0, min)
+    var arr: [f64; 256] = [0.0; 256]
+    arr[0] = 1.0
+    arr[1] = 2.0
+    let s = rng_shuffle(low, arr, 2)
+    fails = fails + check_true(611, s.1[0] == 2.0 && s.1[1] == 1.0)
+
+    // From this state PCG64 returns 0, which the nonzero draw has to skip.
+    let zero = PcgState {
+        state_hi: -2619088902524473412, state_lo: -987678123603872899,
+        inc_hi: 6364136223846793005, inc_lo: 1442695040888963407,
+    }
+    fails = fails + check_i64(620, pcg64_next_i64(zero).1, 0)
+    let first = pcg64_next_f64(zero)
+    let second = pcg64_next_f64(first.0)
+    fails = fails + check_true(621, first.1 == 0.0 && second.1 > 0.0)
+    let nonzero = pcg64_next_f64_nonzero(zero)
+    fails = fails + check_true(622, nonzero.1 == second.1)
+    fails = fails + check_i64(623, pcg64_next_i64(nonzero.0).1, pcg64_next_i64(second.0).1)
+    return fails
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    var fails: i64 = 0
+    fails = fails + test_splitmix64()
+    fails = fails + test_xoshiro256pp()
+    fails = fails + test_pcg64()
+    fails = fails + test_xorshift128p()
+    fails = fails + test_umod()
+    fails = fails + test_bounded()
+    fails = fails + test_extreme_outputs()
+    if fails == 0 {
+        print("RANDOM_GENERATOR_REFERENCE_PASS\n")
+        return 0
+    }
+    return 1
+}

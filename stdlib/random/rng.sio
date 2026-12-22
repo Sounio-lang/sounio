@@ -1,9 +1,14 @@
 // random::rng — Random Number Generators
 //
 // Fast, high-quality PRNGs for scientific computing.
-// PCG64: Default, excellent statistical quality
-// RngXoshiro256++: Fast for simulations
-// SplitMix64: For seeding other generators
+// PCG64 (PcgState): default, excellent statistical quality
+// xoshiro256++ (RngXoshiro256): fast for simulations
+// SplitMix64: for seeding other generators
+// xorshift128+ (RngState): rng_new, rng_uniform, rng_normal, ...
+//
+// PCG64, xoshiro256++ and SplitMix64 functions return (generator, value). The
+// xorshift128+ ones return (value, generator), except rng_shuffle and rng_fill_*,
+// which return (generator, array).
 //
 // References:
 // - O'Neill (2014): "PCG: A Family of Simple Fast Space-Efficient PRNGs"
@@ -13,8 +18,8 @@
 // SPLITMIX64 — FOR SEEDING
 // ============================================================================
 
-struct SplitMix64 {
-    state: i64,
+pub struct SplitMix64 {
+    pub state: i64,
 }
 
 // Logical right shift on an i64 bit pattern (Sounio '>>' on i64 is arithmetic).
@@ -26,22 +31,15 @@ fn rng_lshr(x: i64, n: i64) -> i64 {
     (x >> n) & wrapping_sub(one << (64 - n), 1)
 }
 
-fn splitmix64_new(seed: i64) -> SplitMix64 {
+pub fn splitmix64_new(seed: i64) -> SplitMix64 {
     SplitMix64 { state: seed }
 }
 
-fn splitmix64_next(rng: SplitMix64) -> (SplitMix64, i64) {
-    // state += 0x9e3779b97f4a7c15
-    let new_state = wrapping_add(rng.state, 0x9e3779b97f4a7c15 as i64)
+pub fn splitmix64_next(rng: SplitMix64) -> (SplitMix64, i64) {
+    let new_state = wrapping_add(rng.state, 0x9e3779b97f4a7c15)
     var z = new_state
-
-    // z = (z ^ rng_lshr(z, 30)) * 0xbf58476d1ce4e5b9
-    z = z ^ rng_lshr(z, 30)
-    // Simplified multiplication for interpreter
-    z = wrapping_mul(z, 0xbf58476d as i64)
-    // z = (z ^ rng_lshr(z, 27)) * 0x94d049bb133111eb
-    z = z ^ rng_lshr(z, 27)
-    z = wrapping_mul(z, 0x94d049bb as i64)
+    z = wrapping_mul(z ^ rng_lshr(z, 30), 0xbf58476d1ce4e5b9)
+    z = wrapping_mul(z ^ rng_lshr(z, 27), 0x94d049bb133111eb)
     z = z ^ rng_lshr(z, 31)
 
     (SplitMix64 { state: new_state }, z)
@@ -51,16 +49,16 @@ fn splitmix64_next(rng: SplitMix64) -> (SplitMix64, i64) {
 // PCG64 — DEFAULT GENERATOR
 // ============================================================================
 
-// R.3.1 Phase D — Pcg64 unified via type alias over canonical PcgState.
-// The R.2.8/R.2.9 deferred wiring lands here: TUP_CACHE_KEY collisions
-// in Pass 1c.5 are now resolved (R.3.1 compiler patch).
 use stdlib::random::pcg64_core::{
-    PcgState, pcg_u_lt, pcg_umod, pcg_step, pcg_next_f64, pcg_next_f64_nonzero,
+    PcgState, pcg_bounded, pcg_step, pcg_next_f64, pcg_next_f64_nonzero,
 }
 
+// Earlier name of PcgState, kept because older probes import it. Write PcgState in
+// signatures: outside this module the checker takes Pcg64 for a different type
+// (E008, E009), and lean_single refuses a function that returns it.
 type Pcg64 = PcgState
 
-fn pcg64_new(seed: i64) -> Pcg64 {
+pub fn pcg64_new(seed: i64) -> PcgState {
     // Preserves the multi-stream design rng.sio was built around: each
     // (seed, state_hi, state_lo, inc_hi, inc_lo) tuple is derived from
     // four splitmix64 outputs, giving independent streams across seeds.
@@ -85,46 +83,32 @@ fn pcg64_new(seed: i64) -> Pcg64 {
     }
 }
 
-fn pcg64_next_i64(rng: Pcg64) -> (Pcg64, i64) { return pcg_step(rng) }
+pub fn pcg64_next_i64(rng: PcgState) -> (PcgState, i64) { return pcg_step(rng) }
 
-fn pcg64_next_f64(rng: Pcg64) -> (Pcg64, f64) { return pcg_next_f64(rng) }
+pub fn pcg64_next_f64(rng: PcgState) -> (PcgState, f64) { return pcg_next_f64(rng) }
 
-fn pcg64_next_f64_nonzero(rng: Pcg64) -> (Pcg64, f64) { return pcg_next_f64_nonzero(rng) }
+pub fn pcg64_next_f64_nonzero(rng: PcgState) -> (PcgState, f64) { return pcg_next_f64_nonzero(rng) }
 
-fn pcg64_next_bool(rng: Pcg64, p: f64) -> (Pcg64, bool) {
+pub fn pcg64_next_bool(rng: PcgState, p: f64) -> (PcgState, bool) {
     let result = pcg_next_f64(rng)
     (result.0, result.1 < p)
 }
 
-fn pcg64_bounded(rng: Pcg64, n: i64) -> (Pcg64, i64) {
-    if n <= 0 { return (rng, 0) }
-    let neg_n = 0 - n
-    let threshold = pcg_umod(neg_n, n)
-    var current = rng
-    var attempts: i64 = 0
-    while attempts < 100 {
-        let r = pcg_step(current)
-        current = r.0
-        if !pcg_u_lt(r.1, threshold) {
-            return (current, pcg_umod(r.1, n))
-        }
-        attempts = attempts + 1
-    }
-    (current, 0)
-}
+// Unbiased integer in [0, n); 0 without drawing when n <= 0.
+pub fn pcg64_bounded(rng: PcgState, n: i64) -> (PcgState, i64) { return pcg_bounded(rng, n) }
 
 // ============================================================================
 // XOSHIRO256++ — FAST SIMULATION RNG
 // ============================================================================
 
-struct RngXoshiro256 {
-    s0: i64,
-    s1: i64,
-    s2: i64,
-    s3: i64,
+pub struct RngXoshiro256 {
+    pub s0: i64,
+    pub s1: i64,
+    pub s2: i64,
+    pub s3: i64,
 }
 
-fn xoshiro256_new(seed: i64) -> RngXoshiro256 {
+pub fn xoshiro256_new(seed: i64) -> RngXoshiro256 {
     var sm = splitmix64_new(seed)
 
     let r1 = splitmix64_next(sm)
@@ -147,9 +131,9 @@ fn rng_rotl(x: i64, k: i64) -> i64 {
     (x << k) | rng_lshr(x, 64 - k)
 }
 
-fn xoshiro256_next_i64(rng: RngXoshiro256) -> (RngXoshiro256, i64) {
-    // result = rng_rotl(s0 + s3, 23) + s0
-    let result = rng_rotl(rng.s0 + rng.s3, 23) + rng.s0
+pub fn xoshiro256_next_i64(rng: RngXoshiro256) -> (RngXoshiro256, i64) {
+    // result = rotl(s0 + s3, 23) + s0, both sums modulo 2^64
+    let result = wrapping_add(rng_rotl(wrapping_add(rng.s0, rng.s3), 23), rng.s0)
 
     let t = rng.s1 << 17
 
@@ -164,15 +148,11 @@ fn xoshiro256_next_i64(rng: RngXoshiro256) -> (RngXoshiro256, i64) {
     (RngXoshiro256 { s0: s0, s1: s1, s2: s2, s3: s3 }, result)
 }
 
-fn xoshiro256_next_f64(rng: RngXoshiro256) -> (RngXoshiro256, f64) {
+// Uniform f64 in [0, 1) — top 53 bits / 2^53, as in pcg_next_f64.
+pub fn xoshiro256_next_f64(rng: RngXoshiro256) -> (RngXoshiro256, f64) {
     let result = xoshiro256_next_i64(rng)
-    let new_rng = result.0
-    let bits = result.1
-
-    let positive = if bits < 0 { 0 - bits } else { bits }
-    let fraction = (positive as f64) / 9223372036854775807.0
-
-    (new_rng, fraction)
+    let mantissa = rng_lshr(result.1, 11)
+    (result.0, (mantissa as f64) / 9007199254740992.0)
 }
 
 // ============================================================================
@@ -183,24 +163,24 @@ fn xoshiro256_next_f64(rng: RngXoshiro256) -> (RngXoshiro256, f64) {
 // where the RNG state is passed through and returned
 
 pub struct RngPcgWrapper {
-    rng: Pcg64,
+    pub rng: PcgState,
 }
 
 pub fn rng_pcg_new(seed: i64) -> RngPcgWrapper {
     RngPcgWrapper { rng: pcg64_new(seed) }
 }
 
-fn rng_pcg_next_f64(state: RngPcgWrapper) -> (RngPcgWrapper, f64) {
+pub fn rng_pcg_next_f64(state: RngPcgWrapper) -> (RngPcgWrapper, f64) {
     let result = pcg64_next_f64(state.rng)
     (RngPcgWrapper { rng: result.0 }, result.1)
 }
 
-fn rng_pcg_next_i64(state: RngPcgWrapper) -> (RngPcgWrapper, i64) {
+pub fn rng_pcg_next_i64(state: RngPcgWrapper) -> (RngPcgWrapper, i64) {
     let result = pcg64_next_i64(state.rng)
     (RngPcgWrapper { rng: result.0 }, result.1)
 }
 
-fn rng_pcg_next_bool(state: RngPcgWrapper, p: f64) -> (RngPcgWrapper, bool) {
+pub fn rng_pcg_next_bool(state: RngPcgWrapper, p: f64) -> (RngPcgWrapper, bool) {
     let result = pcg64_next_bool(state.rng, p)
     (RngPcgWrapper { rng: result.0 }, result.1)
 }
@@ -293,29 +273,16 @@ fn rng_sin(x: f64) -> f64 with Mut, Div, Panic {
 // RngState — xorshift128+ state (two 64-bit words)
 // ----------------------------------------------------------------------------
 
-struct RngState {
-    s0: i64,
-    s1: i64,
-}
-
-// splitmix64 step: expand a single seed word into well-mixed output
-fn rng_splitmix_step(s: i64) -> (i64, i64) with Mut {
-    let next = wrapping_add(s, 0x9e3779b97f4a7c15)
-    var z = next
-    z = wrapping_mul(z ^ rng_lshr(z, 30), 0xbf58476d1ce4e5b9)
-    z = wrapping_mul(z ^ rng_lshr(z, 27), 0x94d049bb133111eb)
-    let out = z ^ rng_lshr(z, 31)
-    (next, out)
+pub struct RngState {
+    pub s0: i64,
+    pub s1: i64,
 }
 
 // Initialize RngState from a seed using splitmix64
 pub fn rng_new(seed: i64) -> RngState with Mut {
-    let step1 = rng_splitmix_step(seed)
-    let s = step1.0
-    let s0 = step1.1
-    let step2 = rng_splitmix_step(s)
-    let s1 = step2.1
-    RngState { s0: s0, s1: s1 }
+    let step1 = splitmix64_next(splitmix64_new(seed))
+    let step2 = splitmix64_next(step1.0)
+    RngState { s0: step1.1, s1: step2.1 }
 }
 
 // xorshift128+: returns (random i64, new state)
@@ -330,17 +297,19 @@ pub fn rng_next(state: RngState) -> (i64, RngState) with Mut {
     (out, RngState { s0: y, s1: x })
 }
 
-// Uniform [0, 1) — clears sign bit via AND, maps to [0, 1) by dividing by 2^63-1
+// Uniform [0, 1) — clears sign bit via AND, maps to [0, 1) by dividing by 2^63
 pub fn rng_uniform(state: RngState) -> (f64, RngState) with Mut, Div, Panic {
     let r = rng_next(state)
     let bits = r.0
     // Clear sign bit: AND with 0x7fffffffffffffff gives value in [0, 2^63-1]
     let pos = bits & 0x7fffffffffffffff
     let f = (pos as f64) / 9223372036854775807.0
-    (f, r.1)
+    // The 512 largest values round up to 2^63 as f64: return 1 - 2^-53 for them.
+    let u = if f < 1.0 { f } else { 1.0 - 1.1102230246251565e-16 }
+    (u, r.1)
 }
 
-// Uniform [lo, hi)
+// Uniform [lo, hi) — lo + u * (hi - lo), which can round up to hi
 pub fn rng_uniform_range(state: RngState, lo: f64, hi: f64) -> (f64, RngState) with Mut, Div, Panic {
     let r = rng_uniform(state)
     (lo + r.0 * (hi - lo), r.1)
@@ -394,13 +363,10 @@ pub fn rng_exponential(state: RngState, lambda: f64) -> (f64, RngState) with Mut
     ((0.0 - rng_ln(u)) / lambda, cur)
 }
 
-// Poisson Pois(lambda) — Knuth's algorithm (good for lambda < 30)
-fn rng_poisson(state: RngState, lambda: f64) -> (i64, RngState) with Mut, Div, Panic {
-    let l = rng_ln(1.0)  // just 0 — used as a warmup call
-    // e^-lambda as a product threshold
-    // We compute exp(-lambda) via repeated multiply on ln comparison
-    // Using Knuth: generate uniform products until < e^-lambda
-    // e^-lambda: approximate via rng_ln(p) < -lambda
+// Poisson Pois(lambda) — Knuth's algorithm: count uniform draws until their
+// product falls below e^-lambda, compared on the log scale so that it does not
+// underflow. Takes lambda + 1 draws on average; lambda must be finite.
+pub fn rng_poisson(state: RngState, lambda: f64) -> (i64, RngState) with Mut, Div, Panic {
     var cur = state
     var k: i64 = 0
     var log_p = 0.0
@@ -469,7 +435,8 @@ pub fn rng_shuffle(state: RngState, arr: [f64; 256], n: i32) -> (RngState, [f64;
         let r = rng_next(cur)
         cur = r.1
         let bits = r.0
-        let positive = if bits < 0 { 0 - bits } else { bits }
+        // |bits|, with 0 for the smallest i64, which has no positive counterpart
+        let positive = if bits < 0 { wrapping_sub(0, bits) & 0x7fffffffffffffff } else { bits }
         let j = (positive % ((i + 1) as i64)) as i32
         let tmp = out[i]
         out[i] = out[j]
@@ -479,7 +446,7 @@ pub fn rng_shuffle(state: RngState, arr: [f64; 256], n: i32) -> (RngState, [f64;
     (cur, out)
 }
 
-// Fill first n elements with uniform [0, 1) samples
+// Fill first n elements with uniform [0, 1) samples (max 256)
 // Returns (new_state, filled_array) — by-value for JIT compatibility
 pub fn rng_fill_uniform(state: RngState, n: i32) -> (RngState, [f64; 256]) with Mut, Div, Panic {
     var cur = state
@@ -494,7 +461,7 @@ pub fn rng_fill_uniform(state: RngState, n: i32) -> (RngState, [f64; 256]) with 
     (cur, arr)
 }
 
-// Fill first n elements with normal samples N(mu, sigma)
+// Fill first n elements with normal samples N(mu, sigma) (max 256)
 // Returns (new_state, filled_array) — by-value for JIT compatibility
 pub fn rng_fill_normal(state: RngState, n: i32, mu: f64, sigma: f64) -> (RngState, [f64; 256]) with Mut, Div, Panic {
     var cur = state
