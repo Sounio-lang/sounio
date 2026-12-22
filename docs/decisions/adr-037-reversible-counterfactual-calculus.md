@@ -112,14 +112,12 @@ kernel reversible fn pathion_clinical_step(
         s[13] += shear
     }
 
-    // 3. Predicate-mutating branch MUST carry explicit postfix `ensure` (Ruling 1 / E357):
+    // 3. Keep the predicate unchanged. Optional ensure repeats it.
     if s[14] > 400 {
         s[15] += 1024
-        s[14] += 1
     } else {
         s[15] -= 512
-        s[14] -= 1
-    } ensure (s[14] > 401 || (s[14] <= 399 && s[14] > -999999600))
+    } ensure (s[14] > 400)
 
     // 4. Affine disjoint loop coupling (`gcd(2, 2) = 2` does not divide `1 - 0`, Ruling 2):
     for k in 1..4 {
@@ -175,7 +173,7 @@ Every statement inside a `reversible fn` is typed under a footprint environment 
 |---|---|---|---|
 | **`E355`** | **Landauer Erasure** | Plain assignment `p = e`, `*=`/`/=`/`%=`, non-reversible mutating call on reversible state, or exiting scope with a live linear `Revivable<T>` handle whose value is not statically `Zd`/`Zc` (`ADR-032 A1.1`) or explicitly `unlet`'d to zero. | Destroying an arbitrary state erases $\ge k_B T \ln 2$ of information and breaks bijectivity. |
 | **`E356`** | **Self-Aliasing Shear** | In `p += g`, `p -= g`, `p ^= g`, `swap(&!a, &!b)`, or multi-ref reversible call: $\mathcal{W}(p) \cap \mathcal{R}(g) \neq \emptyset$ (including conservative alias over struct fields, array indices failing Ruling 2 affine disjointness, or multiple `&!` borrows to aliasing places). | If RHS depends on the mutated location (e.g. `s[4] += f(s[4])`), subtraction on `invert` computes $g(s_4') \neq g(s_4)$. |
-| **`E357`** | **Asymmetric Conditional / Loop Join** | `if c { S1 } else { S2 }` where $\mathcal{W}(S_1 \cup S_2) \cap \mathcal{R}(c) \neq \emptyset$ without explicit `ensure q`, OR explicit `ensure q` is itself invalidated or fails branch separation; `for i in lo..hi` mutating `lo`/`hi` or using `break`/`continue`/`return`. | On backward traversal (`invert`), `q` selects which branch's inverse runs (`c`/`!c` symmetric with Janus). |
+| **`E357`** | **Asymmetric Conditional / Loop Join** | A branch writes a predicate input, an explicit `ensure` differs from the predicate, or a loop changes its bounds or exits early. | The inverse must select the original arm. |
 | **`E358`** | **Lossy Target or Contracted Float RHS / Non-Reversible Adjoint** | (a) Mutating `f64`/`f32` via `+=`/`-=`/`^=` (only `swap(&!a, &!b)` is bit-preserving on floats), OR (b) calling FMA-contracted (`GPU_FMA_UNSAFE`) or impure ops inside pure RHS `g`, OR (c) invoking `invert f` / `counterfactual { step: f, ... }` on a non-`reversible fn`. | Target accumulators must form an exact Abelian group (`i64`, `i128`, `u64`, fixed-point units); RHS `g` must match word-for-word on CPU and GPU. |
 | **`E359`** | **Temporal Irreversibility Seal Violation** | Calling live `rollback_revivable` / `rollback_transition` after `seal_irrevocable` has been triggered along the control-flow path outside a `counterfactual { ... }` block. | Biology cannot un-necrose tissue; computation can only rewind *in silico* to explain or prevent the event. |
 
@@ -267,7 +265,7 @@ Mirroring `ADR-032 §Decision 5`, acceptance requires mechanized Lean 4 theorems
 
 1. **Ruling 1 — Disjoint-Predicate Auto-`ensure` (`E357`):**
    - `if c { S1 } else { S2 }` automatically elaborates to `if c { S1 } else { S2 } ensure c` iff the compiler statically proves $\mathcal{W}(S_1 \cup S_2) \cap \mathcal{R}(c) = \emptyset$.
-   - Whenever either branch mutates any variable/field/slot read by `c` ($\mathcal{W}(S_1 \cup S_2) \cap \mathcal{R}(c) \neq \emptyset$), an explicit `ensure q` join predicate is **mandatory**; omission or self-invalidation refuses with **`error[E357]`**.
+   - HR-C.8 refuses writes to predicate inputs even with an explicit postcondition. The checker accepts only structurally matching guards in its supported expression subset. A different postcondition needs a branch separation proof.
 2. **Ruling 2 — Constant + Symbolic Affine Array Footprint Disjointness (`E356`):**
    - Static footprint verification in `check.sio` decides both constant offsets (`s[4] += f(s[6])`) and closed-form linear affine loop index pairs $a\cdot i + b$ vs $c\cdot i + d$ (`a == c && b != d`, or disjoint congruence classes $\gcd(a, c) \nmid (d - b)$, e.g. `s[2*i] += f(s[2*i + 1])`) in $O(1)$ per pair without external SMT. Any unproven dynamic/aliasing pair fails closed with **`error[E356]`**.
 3. **Ruling 3 — Exact Abelian Mutation Targets + `qlift_rn` (`E358`):**
@@ -318,7 +316,7 @@ Following `ADR-032 Decision 2 & Decision 4` (`SC_GRAMMAR_AND_TYPING.md §6`):
    Both the Sounio `Core Lint` pass and its independent twin (OCaml / C++23 oracle) check **syntactic well-formedness** of `SC_rev` nodes after elaboration and every SC→SC optimization pass:
    - Footprints $\mathcal{W}(p) \cap \mathcal{R}(g) = \emptyset$ and affine congruence disjointness (`E356`);
    - Exact Abelian target types for `+=`/`-=`/`^=` (`E358`);
-   - Explicit `ensure q` whenever a branch mutates `R(c)` (`E357`);
+   - Preserve predicate inputs and repeat the guard if using `ensure` (`E357`).
    - Balanced linear `Revivable<T>` threading (`E355`) and `E359` seal discipline;
    - Symmetric effect-edge chain between `f` and `$rev_inv$f`.
 2. **Mandatory Discriminant Witness (`Core Lint` $\neq$ Semantic Bijection):**

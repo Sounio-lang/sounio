@@ -10,6 +10,7 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 # ADR-042: Closed-Loop Cybernetic Epistemics Over Reversible Fixed-Point Dynamics (`κ × λ × μ`: `E381..E385`)
 
 - **Status:** **Accepted — Mechanized in Lean 4, Enforced in Madaros (`EPI42`), & L4 Verified** (2026-12-13)
+- **HR-C.8 scope** — The original hardware measurements describe the earlier revision. Current `decode_syndrome_o1` reports a candidate (3) for a plausible ratio, zero residual (0) or inconsistent input (2). The caller supplies the residual and packing assumptions. This interface cannot certify a unique history. The interval checks concern supplied bounds and do not derive gradients from model dynamics.
 - **Authors / Deciders:** Demetrios Chiuratto Agourakis
 - **Ratified Design Choices:** **`1a2a3a`** (`i64` two-moment non-overflowing syndromes, zero-excluding Clarke quantization intervals, mechanism-indexed linear `RefusedObligation -> Prescription` pre-seal eliminators)
 - **Builds On / Enforces:**
@@ -41,9 +42,9 @@ source_of_truth: docs/governance/topic-registry.v1.json#repo.docs.decisions.adr-
 ## 2. Compiler Rules Enforced Before Codegen (`self-hosted/check/check.sio`)
 
 - **`E381`** (`non-reversible primal or dynamic activation tape inside O(1) reversible adjoint`): Refuses calling `adjoint_o1_raw_ste` or `adjoint_o1_clarke_step` with a non-`reversible fn` kernel or a `tape_allocated_primal` trace.
-- **`E382`** (`uncertified straight-through gradient or zero-straddling Clarke quantization tube in descent/window certification`): Refuses `certify_descent_step` and `prescribe_optimal_tdm_window` on `RAW_STE` gradients or `CLARKE_STRADDLES_ZERO` tubes ($0 \in [\underline{g}, \overline{g}]$).
+- **`E382`** (`uncertified straight-through gradient or zero-straddling Clarke quantization tube in descent/window certification`): Refuses `certify_descent_step` and `prescribe_optimal_tdm_window` on unknown or inverted bounds, `RAW_STE` gradients or `CLARKE_STRADDLES_ZERO` tubes ($0 \in [\underline{g}, \overline{g}]$).
 - **`E383`** (`linear RefusedObligation dropped silently or bypassed via uncertified fallback dose`): Enforces linear consumption of every `RefusedObligation` before function exit or reassignment (`EPI42_PEND_*`), refuses wildcard drops `let _ = refused`, and refuses fallback helper `unwrap_or_default_dose`.
-- **`E384`** (`prescription mechanism mismatch for RefusedObligation or futile post-seal assay turnaround`): Refuses mechanism-mismatched eliminators (e.g. TDM window for `MendelianTail`), non-positive EVSI/precision gains, or turnaround $t_{\text{now}} + \Delta t_{\text{assay}} \ge t_{\text{seal}}$.
+- **`E384`** (`prescription mechanism mismatch for RefusedObligation or futile post-seal assay turnaround`): Refuses mechanism-mismatched eliminators (e.g. TDM window for `MendelianTail`), unknown clocks, backdating before the recorded refusal, changed seals, negative delays, statically non-positive EVSI/precision gains, or turnaround $t_{\text{now}} + \Delta t_{\text{assay}} \ge t_{\text{seal}}$.
 - **`E385`** (`non-injective syndrome packing, missing second moment, or i64 syndrome overflow risk in O(1) forensic decode`): Refuses `pack_obs_syndrome` when `pack_stride <= 2 * max_bound_span`, refuses `witness_syndrome_2moment` when `max_packed_abs * (T*(T+1)/2)` risks `i64` overflow, and refuses `decode_syndrome_o1` without a certified 2-moment `syndrome2_mix_step` witness.
 
 ---

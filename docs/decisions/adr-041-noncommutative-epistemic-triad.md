@@ -41,7 +41,7 @@ Standard type systems, probabilistic DSLs, and reverse-mode autodiff engines sil
    - Entry Day 4 (`step = 2`, even) has `%sd0 = 56`, `%sd1 = 82`. Injecting `low` at `2^1` (`shl %sd13, %sd10, 1`) instead of `Q47.17` leaves `A: 98` vs `B: 96` in the same bucket `2` on the cubic shear and `56` vs `54` in the same bucket `22` on the `52429` central shear (`2 * 52429 = 104858 < 131072`).
    - Day 4 exits with identical words `1..15` and `%sd0` shifted by `-2` (`-8` vs `-10`), which coalesces bit-for-bit at Day 5 line 69 (`-8 + 2*37 = 66 = -10 + 2*38`).
    - Continuous autodiff (`0.8 * x`) misses the integer plateau `Δ_2 q = 0` (`g'(x) = 0.8 ≠ 0`), whereas `SC_rev` resolves stability vs forensic uniqueness cleanly via two orthogonal rules:
-     * **`E379`:** Enforce dimensional `FixedQ` scale parity (`q_inject_scaled(lane, lane_frac, input, input_frac)` requires `lane_frac == input_frac`), and refuse `certify_forensic_unique` on a single `qlift_damped_lane` state unless an orthogonal reversible `Transcript64` lane (`attach_reversible_transcript`) is witnessed.
+     * **`E379`:** Enforce dimensional `FixedQ` scale parity (`q_inject_scaled(lane, lane_frac, input, input_frac)` requires `lane_frac == input_frac`), and refuse `certify_forensic_unique` on a single `qlift_damped_lane` state even after `attach_reversible_transcript`. A raw integer has no verified state binding.
      * **`O(1)` Backward Quantization Tube (`adjoint_quant_tube_safe`):** Rewinding via `invert` propagates discrete backward sensitivities $a_t$ in `O(1)` memory and certifies $\sum_{t=1}^T |a_t|\,\epsilon_Q < |S - \tau|$ so hardware `qlift_rn` cannot flip any `Decide` verdict.
 
 ---
@@ -52,7 +52,7 @@ Standard type systems, probabilistic DSLs, and reverse-mode autodiff engines sil
 - **`E376`** (`nonlinear operator applied to collapsed group heterogeneity without Jensen curvature transport`): Refuses nonlinear evaluation (e.g. `nonlinear_reciprocal_exposure`) on an operand tagged `HET_COLLAPSED` (`mean_across_groups`); discharged by individual-first `map_groups_nonlinear_inv` or certified curvature bounds `jensen_transport`.
 - **`E377`** (`individual safety decision uses collapsed population-mean estimand or unstratified Gaussian tail`): Refuses `decide_individual_safety` on `POP_MEAN_ESTIMAND` and refuses `decide_gaussian_tail` on `POP_MEAN_ESTIMAND | HET_UNSTRATIFIED`; discharged by `decide_cantelli_safety` (with uncollapsed $\Omega_{\text{het}}$) or `stratify_ontology_evsi`.
 - **`E378`** (`post-fold reference to sealed group-level source loses cross-observation covariance`): Records sealed `group_id` on `seal_fold_group(obs, gid)` and refuses any subsequent read/fusion/combine of an unsealed observation carrying that same `gid`.
-- **`E379`** (`fixed-point scale mismatch or unwitnessed qlift_rn quantization deadzone in reversible forensic lane`): Refuses `q_inject_scaled` when `lane_frac != input_frac`, and refuses `certify_forensic_unique` on a `qlift_damped_lane` without an `attach_reversible_transcript` witness.
+- **`E379`** (`fixed-point scale mismatch or unwitnessed qlift_rn quantization deadzone in reversible forensic lane`): Refuses `q_inject_scaled` when `lane_frac != input_frac`, and refuses `certify_forensic_unique` on a `qlift_damped_lane` even after attaching a raw transcript word.
 
 ---
 
