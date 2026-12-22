@@ -8,7 +8,7 @@ source scripts/lib/resolve_souc.sh
 set -u
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
-SOUNIO_TEST_SOUC_BIN="$raw" SOUNIO_TEST_RESULTS_DIR="$tmp/suite" \
+SOUNIO_MADAROS_AVAILABLE=1 SOUNIO_TEST_SOUC_BIN="$raw" SOUNIO_TEST_RESULTS_DIR="$tmp/suite" \
     bash scripts/run_sio_test_suite.sh --filter-exact hr104_session.sio --jobs 1 --verbose | tee "$tmp/log"
 grep -Eq '^[ ]*PASS +hr104_session\.sio$' "$tmp/log"
 python3 -B scripts/ci/hr103_persistent_hls.py "$raw" "$tmp"
