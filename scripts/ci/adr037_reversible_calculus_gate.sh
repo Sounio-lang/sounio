@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr037_reversible_calculus_gate.sh — ADR-037 (SC_rev) Reversible & Counterfactual Core gate.
 # Verifies:
-#   1. All 5 static refusal witnesses (E355..E359) fail before codegen with exact diagnostics.
+#   1. All 6 static refusal witnesses (E355..E359) fail before codegen with exact diagnostics.
 #   2. Single-source reversible PK + qlift_rn + O(1) counterfactual clinical witness
 #      compiles to a native ELF and runs cleanly to PASS.
 
@@ -49,6 +49,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 NEG_FILES=(
   "tests/compile-fail/adr037_e355_landauer_erasure.sio:error[E355]"
   "tests/compile-fail/adr037_e356_self_aliasing_shear.sio:error[E356]"
+  "tests/compile-fail/hr_c8_e357_wrong_inverse_guard.sio:error[E357]"
   "tests/compile-fail/adr037_e357_unguarded_branch_join.sio:error[E357]"
   "tests/compile-fail/adr037_e358_lossy_f64_target.sio:error[E358]"
   "tests/compile-fail/adr037_e359_irrevocable_seal_rollback.sio:error[E359]"
@@ -80,7 +81,7 @@ for spec in "${NEG_FILES[@]}"; do
   echo "PASS [$tag] refused pre-codegen with $pat (hits=$hits rc=$rc_val)"
   neg_checked=$((neg_checked + 1))
 done
-require_min_count "$neg_checked" 5 "compile-fail witnesses"
+require_min_count "$neg_checked" 6 "compile-fail witnesses"
 
 POS_SRC="tests/run-pass/adr037_reversible_counterfactual_clinical.sio"
 require_file "$POS_SRC" "missing positive witness: $POS_SRC"
@@ -103,4 +104,4 @@ require_text "ADR037_CLINICAL_COUNTERFACTUAL PASS" "$RUN_OUT"
 echo "PASS [adr037_reversible_counterfactual_clinical] verified"
 
 gate_measured_yes
-gate_pass "neg=${neg_checked}/5 pos=1/1"
+gate_pass "neg=${neg_checked}/6 pos=1/1"

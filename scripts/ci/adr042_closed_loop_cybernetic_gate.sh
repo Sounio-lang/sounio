@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # adr042_closed_loop_cybernetic_gate.sh — ADR-042 (`κ × λ × μ`: `1a2a3a`) CI gate.
 # Verifies:
-#   1. All 9 pre-codegen compile-fail witnesses (E381..E385) refuse cleanly via
+#   1. All 12 pre-codegen compile-fail witnesses (E381..E385) refuse cleanly via
 #      `sounio_expect_refusal` with zero artifact emission.
 #   2. Positive native witness (`adr042_closed_loop_cybernetic_triad.sio`) + regression witness
 #      (`adr041_noncommutative_triad.sio`) compile and pass cleanly.
@@ -52,6 +52,9 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adr042-gate.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 NEG_CASES=(
+  "tests/compile-fail/hr_c8_e382_inverted_tube.sio:E382"
+  "tests/compile-fail/hr_c8_e382_unknown_tube.sio:E382"
+  "tests/compile-fail/hr_c8_e384_backdated.sio:E384"
   "tests/compile-fail/adr042_e381_nonreversible_primal_in_o1_adjoint.sio:E381"
   "tests/compile-fail/adr042_e381_tape_allocated_primal_in_o1_adjoint.sio:E381"
   "tests/compile-fail/adr042_e382_raw_ste_uncertified_descent_step.sio:E382"
@@ -80,7 +83,7 @@ for spec in "${NEG_CASES[@]}"; do
   echo "PASS [$tag] refused pre-codegen with error[$code]"
   neg_checked=$((neg_checked + 1))
 done
-require_min_count "$neg_checked" 9 "compile-fail witnesses"
+require_min_count "$neg_checked" 12 "compile-fail witnesses"
 
 for pos_spec in \
   "tests/run-pass/adr042_closed_loop_cybernetic_triad.sio:ADR042_CLOSED_LOOP_CYBERNETIC_PASS:" \
@@ -114,4 +117,4 @@ for pos_spec in \
 done
 
 gate_measured_yes
-gate_pass "neg=${neg_checked}/9 pos=2/2 trial_cpu=1/1"
+gate_pass "neg=${neg_checked}/12 pos=2/2 trial_cpu=1/1"
