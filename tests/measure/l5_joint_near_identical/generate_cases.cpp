@@ -128,10 +128,13 @@ static void add_hard(std::vector<Case>& out, int& next_id, int cell,
     double unit[4];
     for (int k = 0; k < 4; ++k) {
         base_sens[k] = rng.normal();
-        unit[k] = rng.log_uniform(-12.0, 12.0);
+        const double scale = std::pow(10.0, -12.0 + 8.0 * static_cast<double>(k));
+        unit[k] = scale * (0.5 + rng.uniform());
     }
     const double pair0 = std::exp(-18.0 + 36.0 * rng.uniform());
-    const double pair1 = std::exp(-18.0 + 36.0 * rng.uniform());
+    double pair1 = std::exp(-18.0 + 36.0 * rng.uniform());
+    while (pair1 > pair0 / 1.0e6 && pair1 < pair0 * 1.0e6)
+        pair1 = std::exp(-18.0 + 36.0 * rng.uniform());
     const double own[4] = {1.0e-12, 1.0e-7, 1.0e-3, 1.0e-8};
     Case c{next_id++, "hard", cell, problem, 4, 0.0, {}};
     for (int i = 0; i < 4; ++i) {
