@@ -115,3 +115,15 @@ The seven post-build workflow steps ran locally. The [34 focused gates](gates.tx
 used CPU and archived evidence. The HR-C.5 measurements remain the most
 recent physical replay. No GPU, FPGA or hosted GitHub workflow was
 requested for this integration test.
+
+## Final readback
+
+The [selected output](checks.txt) includes the HR10.5 bootstrap replay,
+the reproduced edge_capacity closure mismatch and the independent
+HR-C.5 trace comparison. The 34 gen2 gate statuses matched gen1 byte
+for byte. All three regenerated kernel sources and the archived board
+outputs reproduced the [HR-C.5 record](../hr-c5/results.json).
+The [new receipt](../gen2-fixpoint/150adc08e899da0262a351dd391eb11a7f011b79e5ecb8c222a606e19fbb772f.md)
+passed the strict differential gate against upstream. The Lean inventory
+counts explicit source declarations. Individual proofs can depend on
+standard Lean axioms or native evaluation.
