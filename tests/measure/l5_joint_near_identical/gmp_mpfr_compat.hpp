@@ -38,12 +38,12 @@ struct mpfr_struct { mpfr_prec_t _mpfr_prec; int _mpfr_sign; mpfr_exp_t _mpfr_ex
 using mpfr_t = mpfr_struct[1];
 using mpfr_ptr = mpfr_struct*;
 using mpfr_srcptr = const mpfr_struct*;
-int __gmpfr_init2(mpfr_ptr, mpfr_prec_t);
-void __gmpfr_clear(mpfr_ptr);
-int __gmpfr_set_q(mpfr_ptr, mpq_srcptr, int);
-int __gmpfr_sqrt(mpfr_ptr, mpfr_srcptr, int);
-char* __gmpfr_get_str(char*, mpfr_exp_t*, int, std::size_t, mpfr_srcptr, int);
-void __gmpfr_free_str(char*);
+int mpfr_init2(mpfr_ptr, mpfr_prec_t);
+void mpfr_clear(mpfr_ptr);
+int mpfr_set_q(mpfr_ptr, mpq_srcptr, int);
+int mpfr_sqrt(mpfr_ptr, mpfr_srcptr, int);
+char* mpfr_get_str(char*, mpfr_exp_t*, int, std::size_t, mpfr_srcptr, int);
+void mpfr_free_str(char*);
 }
 
 static constexpr int MPFR_RNDN = 0;
