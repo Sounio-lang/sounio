@@ -353,6 +353,18 @@ fn source_contrast_amplitude(child: CorrelatedValue, parent: CorrelatedValue, id
     else { child_sens * child_u - parent_sens * parent_u }
 }
 
+// A reconstructed amplitude has one initial term and at most four
+// edge-term multiply/add pairs.  The standard forward bound gamma_m uses
+// m*u/(1-m*u), with two rounded operations per edge term.  A residual within
+// that bound is not a representable surviving source component; treating it
+// as zero preserves exact source cancellation without a data-tuned threshold.
+fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
+    let unit_roundoff = 2.220446049250313e-16
+    let operations = 2.0 * (edge_terms as f64)
+    let denominator = 1.0 - operations * unit_roundoff
+    if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
+}
+
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
 // nearly equal variances. The common scale cancels in the quotient.
 fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut, Div, Panic {
@@ -1334,13 +1346,19 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var k = 0
     while k < sources {
         amplitudes[k] = source_amplitude(reference.cv, ids[k])
+        var sum_abs = fusion_abs(amplitudes[k])
+        var edge_terms = 0
         i = 0
         while i < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[i]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-            amplitudes[k] = amplitudes[k] + edge_coeff[i] * source_contrast_amplitude(child.cv, parent.cv, ids[k])
+            let term = edge_coeff[i] * source_contrast_amplitude(child.cv, parent.cv, ids[k])
+            amplitudes[k] = amplitudes[k] + term
+            sum_abs = sum_abs + fusion_abs(term)
+            edge_terms = edge_terms + 1
             i = i + 1
         }
+        if fusion_abs(amplitudes[k]) <= reconstruction_roundoff_bound(sum_abs, edge_terms) { amplitudes[k] = 0.0 }
         k = k + 1
     }
     var cv = correlated_independent(mean, 0.0, confidence)
