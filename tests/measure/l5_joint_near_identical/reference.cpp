@@ -19,10 +19,10 @@ struct Q {
     Q& operator=(const Q& x) { if (this != &x) __gmpq_set(q, x.q); return *this; }
     ~Q() { __gmpq_clear(q); }
 };
-static Q operator+(const Q&a,const Q&b){Q r;__gmpq_add(r.q,a.q,b.q);return r;}
-static Q operator-(const Q&a,const Q&b){Q r;__gmpq_sub(r.q,a.q,b.q);return r;}
-static Q operator*(const Q&a,const Q&b){Q r;__gmpq_mul(r.q,a.q,b.q);return r;}
-static Q operator/(const Q&a,const Q&b){Q r;__gmpq_div(r.q,a.q,b.q);return r;}
+static Q operator+(const Q&a,const Q&b){Q r;__gmpq_add(r.q,a.q,b.q);__gmpq_canonicalize(r.q);return r;}
+static Q operator-(const Q&a,const Q&b){Q r;__gmpq_sub(r.q,a.q,b.q);__gmpq_canonicalize(r.q);return r;}
+static Q operator*(const Q&a,const Q&b){Q r;__gmpq_mul(r.q,a.q,b.q);__gmpq_canonicalize(r.q);return r;}
+static Q operator/(const Q&a,const Q&b){Q r;__gmpq_div(r.q,a.q,b.q);__gmpq_canonicalize(r.q);return r;}
 static bool zero(const Q&x){return __gmpq_cmp_ui(x.q,0,1)==0;}
 static Q exact_double(double x){
     const std::uint64_t b=std::bit_cast<std::uint64_t>(x);const bool neg=(b>>63)!=0;
