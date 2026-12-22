@@ -319,6 +319,40 @@ fn source_amplitude(cv: CorrelatedValue, id: i64) -> f64 with Mut {
     0.0
 }
 
+fn source_sensitivity(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_sens(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+fn source_uncertainty(cv: CorrelatedValue, id: i64) -> f64 with Mut {
+    if id == 0 { return 0.0 }
+    var i = 0
+    while i < cv.source_count {
+        if get_source_id(cv, i) == id { return get_source_u(cv, i) }
+        i = i + 1
+    }
+    0.0
+}
+
+// Preserve a small primary contrast when two readings carry the same source
+// uncertainty.  Forming sens*u in both readings and subtracting loses that
+// contrast when the sensitivities are almost equal.  If the primary u differs,
+// the two products are the available representation and are subtracted
+// directly.
+fn source_contrast_amplitude(child: CorrelatedValue, parent: CorrelatedValue, id: i64) -> f64 with Mut {
+    let child_u = source_uncertainty(child, id)
+    let parent_u = source_uncertainty(parent, id)
+    let child_sens = source_sensitivity(child, id)
+    let parent_sens = source_sensitivity(parent, id)
+    if child_u == parent_u { (child_sens - parent_sens) * child_u }
+    else { child_sens * child_u - parent_sens * parent_u }
+}
+
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
 // nearly equal variances. The common scale cancels in the quotient.
 fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut, Div, Panic {
@@ -328,9 +362,8 @@ fn difference_weight(x: Fused, y: Fused, union: Fused, sd: f64) -> f64 with Mut,
     while i < x.cv.source_count {
         let id = get_source_id(x.cv, i)
         if id != 0 {
-            let a = source_amplitude(x.cv, id)
             let b = source_amplitude(y.cv, id)
-            let delta = (b - a) / sd
+            let delta = source_contrast_amplitude(y.cv, x.cv, id) / sd
             d = d + delta * delta
             numerator = numerator + (b / sd) * delta
         }
@@ -666,7 +699,7 @@ struct DifferenceSolution {
 }
 
 fn difference_amplitude(axis: Fused, reference: Fused, id: i64) -> f64 with Mut {
-    source_amplitude(axis.cv, id) - source_amplitude(reference.cv, id)
+    source_contrast_amplitude(axis.cv, reference.cv, id)
 }
 
 fn add_difference_source(ids: &![i64; 12], count: &!i64, id: i64) with Mut {
@@ -706,8 +739,8 @@ fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, rig
     var out = 0.0
     i = 0
     while i < count {
-        let left = source_amplitude(left_child.cv, ids[i]) - source_amplitude(left_parent.cv, ids[i])
-        let right = source_amplitude(right_child.cv, ids[i]) - source_amplitude(right_parent.cv, ids[i])
+        let left = source_contrast_amplitude(left_child.cv, left_parent.cv, ids[i])
+        let right = source_contrast_amplitude(right_child.cv, right_parent.cv, ids[i])
         out = out + left * right
         i = i + 1
     }
@@ -776,7 +809,7 @@ fn contrast_root_dot(child: Fused, parent: Fused, root: Fused, union: Fused) -> 
     var out = 0.0
     i = 0
     while i < count {
-        let edge = source_amplitude(child.cv, ids[i]) - source_amplitude(parent.cv, ids[i])
+        let edge = source_contrast_amplitude(child.cv, parent.cv, ids[i])
         out = out + edge * source_amplitude(root.cv, ids[i])
         i = i + 1
     }
@@ -1305,7 +1338,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         while i < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[i]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-            amplitudes[k] = amplitudes[k] + edge_coeff[i] * (source_amplitude(child.cv, ids[k]) - source_amplitude(parent.cv, ids[k]))
+            amplitudes[k] = amplitudes[k] + edge_coeff[i] * source_contrast_amplitude(child.cv, parent.cv, ids[k])
             i = i + 1
         }
         k = k + 1
