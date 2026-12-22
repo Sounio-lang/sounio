@@ -9,7 +9,7 @@
 
 use epistemic::correlation::{correlated_residual_variance, correlated_set_residual, correlated_variance}
 use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fuse_seq}
-use math::pure::{abs, exp, ln, max, min, pi, sqrt}
+use math::pure::{abs, exp, is_finite, ln, max, min, pi, sqrt}
 
 pub fn SEL_NONE() -> i64 { 0 }
 pub fn SEL_POLYHEDRAL() -> i64 { 1 }
@@ -97,8 +97,24 @@ pub fn mat3_inv(m: Mat3) -> (bool, Mat3) {
     })
 }
 
+// Sylvester criterion for a real symmetric covariance. Reject non-finite minors.
+fn gls_spd_3(s: Mat3) -> bool {
+    if !is_finite(s.m00) || !is_finite(s.m11) || !is_finite(s.m22)
+        || !is_finite(s.m01) || !is_finite(s.m02) || !is_finite(s.m12)
+        || !is_finite(s.m10) || !is_finite(s.m20) || !is_finite(s.m21)
+        || s.m01 != s.m10 || s.m02 != s.m20 || s.m12 != s.m21 { return false }
+    let minor = s.m00 * s.m11 - s.m01 * s.m10
+    let det = s.m00 * (s.m11 * s.m22 - s.m12 * s.m21)
+        - s.m01 * (s.m10 * s.m22 - s.m12 * s.m20)
+        + s.m02 * (s.m10 * s.m21 - s.m11 * s.m20)
+    s.m00 > 0.0 && is_finite(minor) && minor > 0.0 && is_finite(det) && det > 0.0
+}
+
 /// Computes exact global BLUE weights `w = S^-1 1 / (1^T S^-1 1)` and variance `1 / info(S)`.
 pub fn gls_weights_3(s: Mat3) -> (bool, Vec3, f64) {
+    if !gls_spd_3(s) {
+        return (false, Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }, 0.0)
+    }
     let inv_pair = mat3_inv(s)
     if !inv_pair.0 {
         return (false, Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }, 0.0)
@@ -106,7 +122,7 @@ pub fn gls_weights_3(s: Mat3) -> (bool, Vec3, f64) {
     let ones = Vec3 { x0: 1.0, x1: 1.0, x2: 1.0 }
     let s_inv_1 = mat3_mulvec(inv_pair.1, ones)
     let info = dot3(ones, s_inv_1)
-    if info <= 1.0e-15 {
+    if !is_finite(info) || info <= 1.0e-15 {
         return (false, Vec3 { x0: 0.0, x1: 0.0, x2: 0.0 }, 0.0)
     }
     let var_g = 1.0 / info
@@ -283,7 +299,9 @@ pub fn lee_taylor_polyhedral_gls_3(
         }
     }
     let gw = gls_weights_3(s)
-    if !gw.0 {
+    // Feasibility also applies when the cut depends only on the ancillary.
+    let observed = dot3(f, y)
+    if !gw.0 || !is_finite(observed) || !is_finite(g_rhs) || observed > g_rhs {
         return SelectiveGls3Result {
             verdict_code: 365, theta_gls: 0.0, sigma_gls: 0.0, var_gls: 0.0,
             lee_c0: 0.0, lee_c1: 0.0, lee_c2: 0.0, v_lo: 0.0, v_hi: 0.0,
@@ -459,8 +477,7 @@ pub struct ConfidenceBounds {
     pub half_width: f64,
 }
 
-/// Drops selection provenance only when `target` and `screened_by` are statically
-/// disjoint in `ns_table`; shared batch/calibrator sources are refused by E362.
+/// Preserves prior selection provenance. Shared batch/calibrator sources are refused by E362.
 pub fn drop_selection(target: Fused, screened_by: Fused) -> Fused {
     let _unused = screened_by.status
     target
@@ -482,7 +499,7 @@ pub fn selective_fuse_polyhedral(x: Fused, y: Fused, cut_z: f64) -> Fused with M
     fused
 }
 
-/// Discharges E361 selection provenance when the estimator is contrast-orthogonal to screening.
+/// Identity only. A unary call cannot establish orthogonality or discharge E361.
 pub fn contrast_orthogonal(x: Fused) -> Fused {
     x
 }
