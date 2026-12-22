@@ -138,3 +138,34 @@ b3381f8a5f172ce99844dcd6e58b4dbcbb5bf0c4daaf140d6948e2bb7dd6863b  slurm-48988.ou
 2f11c6eeb38035e5a6860fbb8a4733841687cc845b957ce0d83cd37f1bfd13ec  dev.log
 edbef9efe2f76b4b59aaf22a593c243f43031a243e9b0783bcf2bebe6382ac37  accounting.txt
 ```
+
+## C++23 port verification · 2026-12-21
+
+| Item | Record |
+|---|---|
+| Agent | Codex |
+| Model | gpt-5.6-luna |
+| Slurm job | 49626 |
+| Allocation | `cpu-hpc`, QOS `normal`, node `r740b-r740b-proxmox` |
+| Compile | `g++ -std=c++23 -O2 -ffp-contract=off -fno-fast-math cases.cpp -o cases` with assertions enabled |
+| Lean result | 17 axiom reports verified; `Rounding.lean` unchanged |
+| Fixture result | All fixtures passed; seeded rational loop passed 1000/1000 checks |
+| Table comparison | `TABLE_MATCH bit-for-bit`; zero anomalies; no tuning performed |
+| RNG result | The seeded MT19937/53-bit generator was reproduced; no input dump was required |
+| Removed | `cases.py` |
+
+The pre-run prediction expected every existing table row to match bit for bit.
+The Slurm output matched every row in the table above, including all
+`NOT ESTABLISHED` rows and the nested signed-weights line. The job completed
+with exit code `0:0`, elapsed `00:01:08`, and batch MaxRSS `10539704K`.
+
+SHA-256 of the new or updated branch files (the receipt digest is intentionally
+excluded):
+
+```text
+98954c1c1c74b9e6f4e85422c65f2248f2d598dc94fbb7c88fabfafde85a4ebd  cases.cpp
+a4ed4f10270ad4c63b41bd9ef7ab6730dc2d33960113d816d18a55e5e54ddeb6  PREDICTION.md
+2a90fbd3c0dfb9f6ecf06598d88b6663a5efb907143985cee4152515f1ed8477  README.md
+3ccdf6308c3c90a89dc59d419663324eaa8158258fc23e138597cf03bba57b08  verify.sbatch
+dd91cca59eb1c4c9dc486ff4d893a61f4216dc9a97b4c55f51fc8077ba1fe73f  slurm-49626.out
+```

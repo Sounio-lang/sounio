@@ -298,8 +298,10 @@ Share expressions and matrix states. Eager expansion of the Lean syntax is
 impractical. Exploring ambiguous continuations can be exponential. A fixed
 work cap with explicit failure is safe.
 
-Run `python3 cases.py` with assertions enabled. These are arithmetic fixtures
-and rational oracles, without status or compiler validation. The 2×2 joint
+Compile `cases.cpp` with C++23, `-O2`, `-ffp-contract=off`, and `-fno-fast-math`,
+leaving assertions enabled, then run the resulting executable. These are
+arithmetic fixtures and rational oracles, without status or compiler validation.
+The 2×2 joint
 oracle uses positive spectra and either a diagonal or one exact rotation of
 a unit-diagonal matrix. Only in those fixtures is GLS used as the reference.
 Try the following changes to falsify the implementation.
@@ -317,6 +319,9 @@ Try the following changes to falsify the implementation.
   A thousand seeded rational checks also exercise signed products and division.
 
 For Lean verification use the sibling `joint` Lake environment with its pinned
-manifest on Slurm. Stage `tar cf "$R/project.tar" Rounding.lean cases.py -C ../joint lean-toolchain lakefile.toml lake-manifest.json` from this directory with R
-set to the shared receipt directory. Run `sbatch verify.sbatch` using the
-staged l5-joint dependency archives. See the receipt for measured results.
+manifest on Slurm. Stage `tar cf "$R/project.tar" Rounding.lean cases.cpp
+RECEIPT.md -C ../joint lean-toolchain lakefile.toml lake-manifest.json` from
+this directory with R set to the shared receipt directory. Run
+`sbatch verify.sbatch` using the staged l5-joint dependency archives. The job
+compiles the C++ fixture with assertions enabled and compares its table with
+the table in RECEIPT.md. See the receipt for measured results.
