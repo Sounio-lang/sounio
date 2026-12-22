@@ -1,0 +1,319 @@
+// Linux x86-64 Flow16 factorial on the original D layout. stdin is groups, bank, ids from the
+// external CPU oracle. No oracle or fixture calls occur inside this ELF.
+use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_event_elapsed_ms, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
+use hetero::probe_cuda::{pb_cstr}
+use hetero::cuda_gp2::{gp2_dispatch}
+extern "C" {
+    fn dlsym(handle: *mut u8, symbol: *mut u8) -> *mut u8
+}
+
+fn stamp(ts: i64) -> i64 with IO, Mut {
+    if syscall6(228,1,ts,0,0,0,0) != 0 { return 0 }
+    read_i64(ts,0)*1000000000 + read_i64(ts,1)
+}
+
+fn input_bytes(addr: i64, size: i64) -> bool with IO, Mut {
+    var pos: i64 = 0
+    while pos < size {
+        let got = syscall6(0,0,addr+pos,size-pos,0,0,0)
+        if got <= 0 { return false }
+        pos = pos+got
+    }
+    true
+}
+
+fn driver(g: &CudaExec, name: string) -> i64 with Mut, Alloc {
+    dlsym(g.cuda,pb_cstr(name)) as i64
+}
+
+fn module_fn(g: &CudaExec, path: string, entry: string) -> i64 with Alloc, Mut, Panic {
+    let load = driver(g,"cuModuleLoad") as fn(i64,i64) -> i32
+    let tmp = heap_alloc(8) as i64
+    if load(tmp,pb_cstr(path) as i64) != 0 { return 0 }
+    ce_function(g,read_i64(tmp,0),entry)
+}
+
+fn bind_arg(buf: i64, idx: i64, value: i64) with Mut, Alloc {
+    write_i64(buf,idx,ce_arg(value) as i64)
+}
+
+fn set_arg(buf: i64, idx: i64, value: i64) with Mut {
+    write_i64(read_i64(buf,idx),0,value)
+}
+
+fn bind_api(g: &CudaExec, p: i64) with Alloc, Mut {
+    write_i64(p,0,driver(g,"cuMemsetD32Async"))
+    write_i64(p,1,driver(g,"cuMemcpyDtoDAsync_v2"))
+    write_i64(p,2,driver(g,"cuEventRecord"))
+    write_i64(p,3,driver(g,"cuStreamWaitEvent"))
+    write_i64(p,4,driver(g,"cuLaunchKernel"))
+    write_i64(p,5,driver(g,"cuStreamBeginCapture_v2"))
+    write_i64(p,6,driver(g,"cuStreamEndCapture"))
+    write_i64(p,7,driver(g,"cuGraphGetNodes"))
+    write_i64(p,8,driver(g,"cuGraphNodeGetType"))
+    write_i64(p,9,driver(g,"cuGraphKernelNodeGetParams_v2"))
+    write_i64(p,10,driver(g,"cuGraphKernelNodeSetAttribute"))
+    write_i64(p,11,driver(g,"cuGraphKernelNodeGetAttribute"))
+    write_i64(p,12,driver(g,"cuGraphInstantiateWithFlags"))
+    write_i64(p,13,driver(g,"cuGraphDestroy"))
+    write_i64(p,102,driver(g,"cuGraphLaunch"))
+    write_i64(p,103,driver(g,"cuGraphUpload"))
+}
+
+fn workers(g: &CudaExec, p: i64, steps: i64, flavor: i64) -> bool with Mut, Alloc, Panic {
+    write_i64(p,25,module_fn(g,"IndirectNativePublish.cubin","dyn"))
+    if steps == 16 {
+        if flavor == 0 { write_i64(p,26,module_fn(g,"Flow0.cubin","dyn")) }
+        if flavor == 1 { write_i64(p,26,module_fn(g,"Flow1.cubin","dyn")) }
+        if flavor == 2 { write_i64(p,26,module_fn(g,"Flow2.cubin","dyn")) }
+        if flavor == 3 { write_i64(p,26,module_fn(g,"Flow3.cubin","dyn")) }
+        if flavor == 4 { write_i64(p,26,module_fn(g,"Flow4.cubin","dyn")) }
+        if flavor == 5 { write_i64(p,26,module_fn(g,"Flow5.cubin","dyn")) }
+        if flavor == 6 { write_i64(p,26,module_fn(g,"Flow6.cubin","dyn")) }
+        if flavor == 7 { write_i64(p,26,module_fn(g,"Flow7.cubin","dyn")) }
+        write_i64(p,27,module_fn(g,"IndirectStartD16.cubin","dyn"))
+        write_i64(p,28,module_fn(g,"IndirectRetryD16.cubin","dyn"))
+        write_i64(p,29,module_fn(g,"IndirectFinishD16.cubin","dyn"))
+    } else {
+        write_i64(p,26,module_fn(g,"IndirectFlow250.cubin","dyn"))
+        write_i64(p,27,module_fn(g,"IndirectStartD250.cubin","dyn"))
+        write_i64(p,28,module_fn(g,"IndirectRetryD250.cubin","dyn"))
+        write_i64(p,29,module_fn(g,"IndirectFinishD250.cubin","dyn"))
+    }
+    var i: i64 = 19
+    while i < 30 {
+        if read_i64(p,i) == 0 { return false }
+        i = i+1
+    }
+    true
+}
+
+fn word32(ptr: i64, n: i64) -> i64 with Mut, Div {
+    (read_i64(ptr,n/2) >> (32*(n%2))) & 4294967295
+}
+
+fn main() -> i32 with IO, Mut, Alloc, Panic, Div {
+    let ts = heap_alloc(16) as i64
+    let begin = stamp(ts)
+    let g = ce_open()
+    if !g.ok { return 1 }
+    let q = ce_queue(&g)
+    let t = ce_prepare_timed(&g)
+    if !q.ok || !t.ok { return 2 }
+    let p = heap_alloc(832) as i64
+    var i: i64 = 0
+    while i < 104 { write_i64(p,i,0); i = i+1 }
+    bind_api(&g,p)
+    write_i64(p,15,ce_queue_stream(&q))
+    let create_stream = driver(&g,"cuStreamCreateWithPriority") as fn(i64,i64,i64) -> i32
+    let event = driver(&g,"cuEventCreate") as fn(i64,i64) -> i32
+    if create_stream(p+128,1,0-2) != 0 { return 3 }
+    if event(p+136,2) != 0 || event(p+144,2) != 0 { return 4 }
+    let cpu = syscall6(9,0,253886464,3,34,0-1,0)
+    let groups = heap_alloc(108472) as i64
+    let bank = ce_alloc(&g,116365408)
+    let ids = ce_alloc(&g,253886464)
+    if cpu <= 0 || bank == 0 || ids == 0 { return 5 }
+    if !input_bytes(groups,108472) { return 6 }
+    if !input_bytes(cpu,116365408) { return 7 }
+    if ce_h2d(&g,bank,cpu as *mut u8,116365408) != 0 { return 8 }
+    if !input_bytes(cpu,253886464) { return 9 }
+    if ce_h2d(&g,ids,cpu as *mut u8,253886464) != 0 { return 10 }
+    let n: i64 = 65536
+    let snap = ce_alloc(&g,n*136)
+    let state = ce_alloc(&g,n*136)
+    let data = ce_alloc(&g,n*504)
+    let out = ce_alloc(&g,n*2496)
+    let err = ce_alloc(&g,8)
+    let panel = module_fn(&g,"panel.cubin","panel")
+    if snap == 0 || state == 0 || data == 0 || out == 0 || err == 0 || panel == 0 { return 11 }
+    write_i64(p,19,ce_alloc(&g,16384))
+    write_i64(p,20,ce_alloc(&g,16))
+    write_i64(p,21,ce_alloc(&g,24))
+    write_i64(p,22,ce_alloc(&g,4100))
+    write_i64(p,23,ce_alloc(&g,(n+1)*4))
+    write_i64(p,24,n)
+    write_i64(cpu,0,0); write_i64(cpu,1,0); write_i64(cpu,2,232)
+    if ce_h2d(&g,read_i64(p,21),cpu as *mut u8,24) != 0 { return 12 }
+    let pack = heap_alloc(72) as i64
+    bind_arg(pack,0,bank); bind_arg(pack,1,ids); bind_arg(pack,2,snap)
+    bind_arg(pack,3,state); bind_arg(pack,4,data); bind_arg(pack,5,out)
+    bind_arg(pack,6,err); bind_arg(pack,7,250); bind_arg(pack,8,0)
+    let pubargs = heap_alloc(96) as i64
+    let bargs = heap_alloc(96) as i64
+    let dargs = heap_alloc(88) as i64
+    write_i64(p,30,pubargs); write_i64(p,31,bargs); write_i64(p,32,dargs)
+    i = 30
+    while i <= 32 {
+        let args = read_i64(p,i)
+        bind_arg(args,0,state); bind_arg(args,1,out); bind_arg(args,2,data)
+        bind_arg(args,3,250); bind_arg(args,4,n); bind_arg(args,5,5124)
+        bind_arg(args,6,read_i64(p,23)); bind_arg(args,7,read_i64(p,19))
+        bind_arg(args,8,snap)
+        i = i+1
+    }
+    let scratch = ce_alloc(&g,n*640)
+    if scratch == 0 { return 14 }
+    set_arg(pubargs,1,scratch)
+    set_arg(pubargs,0,snap); set_arg(pubargs,6,read_i64(p,20)); set_arg(pubargs,8,0-1)
+    set_arg(bargs,6,read_i64(p,22)); set_arg(bargs,8,1)
+    bind_arg(bargs,9,1); bind_arg(bargs,10,snap)
+    let release = driver(&g,"cuGraphExecDestroy") as fn(i64) -> i32
+    let work = ce_queue_stream(&q)
+    let mark = read_i64(p,2) as fn(i64,i64) -> i32
+    let copy = read_i64(p,1) as fn(i64,i64,i64,i64) -> i32
+    let mapbuf = ce_alloc(&g,131072)
+    if mapbuf == 0 { return 14 }
+    let occ = driver(&g,"cuOccupancyMaxActiveBlocksPerMultiprocessor") as fn(i64,i64,i64,i64) -> i32
+    let attr = driver(&g,"cuFuncGetAttribute") as fn(i64,i64,i64) -> i32
+    bind_arg(pubargs,9,bank); bind_arg(pubargs,10,mapbuf)
+    set_arg(bargs,10,bank); bind_arg(bargs,11,mapbuf)
+    bind_arg(dargs,9,bank); bind_arg(dargs,10,mapbuf)
+    let handles = heap_alloc(64) as i64
+    let ev = heap_alloc(8*604) as i64
+    i = 0
+    while i < 604 {
+        if event(ev+i*8,0) != 0 { return 15 }
+        i = i+1
+    }
+    if !ce_queue_fill(&q,err,0,8) { return 16 }
+    print("init_ns ");print_int(stamp(ts)-begin);println("")
+    var mode: i64 = 0
+    while mode < 5 {
+        let steps = if mode < 3 { 250 } else { 16 }
+        let audit = if mode < 4 { 1 } else { 0 }
+        set_arg(pack,7,steps)
+        set_arg(pubargs,3,steps);set_arg(bargs,3,steps);set_arg(dargs,3,steps)
+        set_arg(pubargs,8,if mode < 3 { mode-1 } else { 0-1 })
+        set_arg(bargs,9,audit)
+        write_i64(p,33,audit)
+        let arms = if steps == 16 { 8 } else { 1 }
+        var flavor: i64 = 0
+        while flavor < arms {
+            if !workers(&g,p,steps,flavor) { return 17 }
+            if mode == 4 {
+                let func = read_i64(p,26)
+                if occ(cpu,func,64,0) != 0 || attr(cpu+8,4,func) != 0 { return 53 }
+                let blocks = word32(cpu,0)
+                let regs = word32(cpu,2)
+                print("resources ");print_int(flavor);print(" ");print_int(blocks);print(" ");print_int(regs);println("")
+                if blocks < 8 || regs > 128 { return 54 }
+            }
+            i = 34
+            while i < 102 { write_i64(p,i,0); i = i+1 }
+            let rc = gp2_dispatch(p as *mut i64,0)
+            if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
+            write_i64(handles,flavor,read_i64(p,34))
+            flavor = flavor+1
+        }
+        if !ce_queue_wait(&q) { return 19 }
+        var first = if mode < 3 { 0 } else { 2 }
+        let end = if mode < 3 { 2 } else { 1937 }
+        while first < end {
+            let seq = read_i64(groups,first*7)
+            var last = first+1
+            if mode >= 3 {
+                while last < end {
+                    if read_i64(groups,last*7) != seq { break }
+                    last = last+1
+                }
+            }
+            if last-first > 150 { return 20 }
+            // Separate audit, CUDA stage timings and uninstrumented rounds.
+            var rep = if mode < 4 { 0 } else { 0-2 }
+            let rounds = if mode < 4 { 1 } else { 16 }
+            while rep < rounds {
+                var slot: i64 = 0
+                while slot < arms {
+                    // Williams square 0,1,7,2,6,3,5,4 and all cyclic shifts.
+                    let offset = if slot%2 == 1 { (slot+1)/2 } else { 8-slot/2 }
+                    let arm = if mode < 4 { slot } else { (offset+rep+seq+8)%8 }
+                    let profile = rep == 0-1
+                    let wall = stamp(ts)
+                    if !ce_queue_start(&t,&q) { return 21 }
+                    var batch = first
+                    while batch < last {
+                        let index = batch-first
+                        let idptr = ids+batch*131072
+                        let pos = 4+4*index
+                        set_arg(pack,1,idptr)
+                        if profile && mark(read_i64(ev,pos),work) != 0 { return 25 }
+                        if copy(mapbuf,idptr,131072,work) != 0 { return 28 }
+                        if profile && mark(read_i64(ev,pos+1),work) != 0 { return 29 }
+                        if audit == 1 {
+                            if !ce_queue_fill(&q,out,165,n*(if steps == 16 { 640 } else { 2496 })) { return 32 }
+                        }
+                        if profile && mark(read_i64(ev,pos+2),work) != 0 { return 33 }
+                        write_i64(p,34,read_i64(handles,arm))
+                        if gp2_dispatch(p as *mut i64,1) != 0 { return 34 }
+                        if profile && mark(read_i64(ev,pos+3),work) != 0 { return 35 }
+                        if audit == 1 || rep == 0-2 {
+                            set_arg(pack,8,1)
+                            if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 36 }
+                        }
+                        if audit == 1 {
+                            if !ce_queue_wait(&q) { return 38 }
+                            if ce_d2h(&g,cpu as *mut u8,err,8) != 0 { return 39 }
+                            if read_i64(cpu,0) != 0 {
+                                print("diff ");print_int(batch);print(" ");print_int(arm);print(" ");print_int(read_i64(cpu,0));println("")
+                                return 40
+                            }
+                            let header = groups+batch*56
+                            let route = if mode == 1 || mode == 2 { mode-1 } else { read_i64(header,2) }
+                            if ce_d2h(&g,cpu as *mut u8,read_i64(p,19),48) != 0 { return 41 }
+                            if word32(cpu,0) != route || word32(cpu,8) != route+1 { return 42 }
+                            if ce_d2h(&g,cpu as *mut u8,read_i64(p,20),16) != 0 { return 43 }
+                            i = 0
+                            while i < 4 {
+                                if word32(cpu,i) != read_i64(header,3+i) { return 44 }
+                                i = i+1
+                            }
+                        }
+                        batch = batch+1
+                    }
+                    let device = (ce_queue_stop_ms(&t,&q)*1000000.0) as i64
+                    let elapsed = stamp(ts)-wall
+                    if device <= 0 || elapsed <= 0 { return 45 }
+                    if mode == 4 {
+                        set_arg(pack,8,1)
+                        if !ce_enqueue(&t,&q,panel,256,256,pack as *mut u8) { return 46 }
+                        if !ce_queue_wait(&q) { return 47 }
+                        if ce_d2h(&g,cpu as *mut u8,err,8) != 0 || read_i64(cpu,0) != 0 { return 48 }
+                        if rep >= 0 {
+                            print("time ");print_int(seq);print(" ");print_int(last-first)
+                            print(" ");print_int(rep);print(" ");print_int(arm)
+                            print(" ");print_int(device);print(" ");print_int(elapsed);println("")
+                        }
+                        if profile {
+                            i = 0
+                            while i < last-first {
+                                let pos = 4+i*4
+                                print("stage ");print_int(first+i);print(" ");print_int(arm)
+                                var j: i64 = 0
+                                while j < 4 {
+                                    let ns = (ce_event_elapsed_ms(&g,read_i64(ev,4),read_i64(ev,pos+j))*1000000.0) as i64
+                                    print(" ");print_int(ns)
+                                    j = j+1
+                                }
+                                println("")
+                                i = i+1
+                            }
+                        }
+                    }
+                    slot = slot+1
+                }
+                rep = rep+1
+            }
+            first = last
+        }
+        print("verified ");print_int(mode);println("")
+        i = 0
+        while i < arms {
+            if release(read_i64(handles,i)) != 0 { return 49 }
+            i = i+1
+        }
+        mode = mode+1
+    }
+    println("PASS")
+    0
+}
