@@ -195,8 +195,11 @@ reversible fn bad_fma(s: &![i64; 16], x: f64) with Mut {
 fn main() -> i32 { 0 }
 EOF
 
+sed 's/} ensure (s\[14\] > 400)/} ensure (s[2] > 0)/' "$SRC_16D" > "$TMP/neg_guard.sio"
+require_text "} ensure (s[2] > 0)" "$TMP/neg_guard.sio"
+
 neg_ok=0
-for tag in neg_while neg_landauer neg_fma; do
+for tag in neg_while neg_landauer neg_fma neg_guard; do
   sounio_capture_rc NEG_RC "${TMP}/${tag}.log" -- ./bin/souc compile "${TMP}/${tag}.sio" -t fpga-u250 -o "${TMP}/${tag}.cpp"
   sounio_expect_failed_exit "${NEG_RC}" "${TMP}/${tag}.log" \
     || gate_fail "${tag}.sio was unexpectedly accepted by fpga-u250 (rc=${NEG_RC}, $(sounio_refusal_reason))"
@@ -204,7 +207,7 @@ for tag in neg_while neg_landauer neg_fma; do
   echo "PASS [${tag}] refused by fpga-u250 (rc=${NEG_RC}, no artifact)"
   neg_ok=$((neg_ok + 1))
 done
-require_min_count "${neg_ok}" 3 "negative refusal controls"
+require_min_count "${neg_ok}" 4 "negative refusal controls"
 
 # 5. Native Sounio x86_64 execution of 16D and 32D witnesses.
 NAT_16D_BIN="${TMP}/native_16d.elf"
@@ -545,4 +548,4 @@ fi
 echo "PASS [32D-6th-target-parity] HLS == native x86_64 == 2138716f0d0568a7 (4096/4096 restored, 0 diffs)"
 
 gate_measured_yes
-gate_pass "dual_hls=2/2 neg=${neg_ok}/3 parity_16d=${HLS_16D_DIGEST} parity_32d=${HLS_32D_HASH}"
+gate_pass "dual_hls=2/2 neg=${neg_ok}/4 parity_16d=${HLS_16D_DIGEST} parity_32d=${HLS_32D_HASH}"
