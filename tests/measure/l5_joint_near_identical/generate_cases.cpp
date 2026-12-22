@@ -303,7 +303,7 @@ int main(int argc, char** argv) {
     std::map<std::pair<int, int>, std::vector<Case>> groups;
     std::vector<Case> hand_cases;
     for (const Case& c : cases) {
-        if (c.kind == "random") groups[{c.cell, c.n}].push_back(c);
+        if (c.kind == "random" || c.kind == "hard") groups[{c.cell, c.n}].push_back(c);
         else hand_cases.push_back(c);
     }
     for (const auto& [key, group] : groups) {
