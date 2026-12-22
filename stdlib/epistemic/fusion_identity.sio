@@ -680,29 +680,34 @@ fn add_difference_source(ids: &![i64; 12], count: &!i64, id: i64) with Mut {
     *count = *count + 1
 }
 
-fn difference_dot(axis: Fused, reference: Fused, other: Fused, union: Fused) -> f64 with Mut, Div, Panic {
+fn difference_dot(left_child: Fused, left_parent: Fused, right_child: Fused, right_parent: Fused, union: Fused) -> f64 with Mut, Div, Panic {
     var ids: [i64; 12] = [0; 12]
     var count = 0
     var i = 0
-    while i < axis.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(axis.cv, i))
+    while i < left_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_child.cv, i))
         i = i + 1
     }
     i = 0
-    while i < reference.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(reference.cv, i))
+    while i < left_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(left_parent.cv, i))
         i = i + 1
     }
     i = 0
-    while i < other.cv.source_count {
-        add_difference_source(&!ids, &!count, get_source_id(other.cv, i))
+    while i < right_child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < right_parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(right_parent.cv, i))
         i = i + 1
     }
     var out = 0.0
     i = 0
     while i < count {
-        let left = difference_amplitude(axis, reference, ids[i])
-        let right = difference_amplitude(other, reference, ids[i])
+        let left = source_amplitude(left_child.cv, ids[i]) - source_amplitude(left_parent.cv, ids[i])
+        let right = source_amplitude(right_child.cv, ids[i]) - source_amplitude(right_parent.cv, ids[i])
         out = out + left * right
         i = i + 1
     }
@@ -710,8 +715,8 @@ fn difference_dot(axis: Fused, reference: Fused, other: Fused, union: Fused) -> 
     while i < union.count {
         let ob = observation_at(union, i)
         let id = ob.id
-        let left = fusion_weight(axis, id) - fusion_weight(reference, id)
-        let right = fusion_weight(other, id) - fusion_weight(reference, id)
+        let left = fusion_weight(left_child, id) - fusion_weight(left_parent, id)
+        let right = fusion_weight(right_child, id) - fusion_weight(right_parent, id)
         out = out + left * right * correlated_residual_variance(ob.reading)
         i = i + 1
     }
@@ -747,6 +752,44 @@ fn difference_rhs(axis: Fused, reference: Fused, union: Fused) -> f64 with Mut, 
     out
 }
 
+// Dot an edge contrast (child - parent) with the root reading.  Edge
+// contrasts are chosen by the minimum spanning tree below, so a close pair is
+// never forced to subtract its amplitudes from a distant axis.
+fn contrast_root_dot(child: Fused, parent: Fused, root: Fused, union: Fused) -> f64 with Mut, Div, Panic {
+    var ids: [i64; 12] = [0; 12]
+    var count = 0
+    var i = 0
+    while i < child.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(child.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < parent.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(parent.cv, i))
+        i = i + 1
+    }
+    i = 0
+    while i < root.cv.source_count {
+        add_difference_source(&!ids, &!count, get_source_id(root.cv, i))
+        i = i + 1
+    }
+    var out = 0.0
+    i = 0
+    while i < count {
+        let edge = source_amplitude(child.cv, ids[i]) - source_amplitude(parent.cv, ids[i])
+        out = out + edge * source_amplitude(root.cv, ids[i])
+        i = i + 1
+    }
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, i)
+        let edge = fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)
+        out = out + edge * fusion_weight(root, ob.id) * correlated_residual_variance(ob.reading)
+        i = i + 1
+    }
+    out
+}
+
 fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolution with Mut, Div, Panic {
     var out = DifferenceSolution { weights: [0.0; 4], status: 4, offending: 0, other: 1 }
     var scale: [f64; 4] = [1.0; 4]
@@ -775,20 +818,15 @@ fn solve_differences(matrix: [f64; 16], rhs: [f64; 4], n: i64) -> DifferenceSolu
         }
         i = i + 1
     }
-    // All differences are exactly zero: the deterministic tie rule is the
-    // equal split, including the reference axis.
+    // All differences are exactly zero. The caller applies the deterministic
+    // equal split after mapping the contrast coefficients back to axes.
     if smallest == 0.0 {
         i = 0
-        while i <= n {
-            out.weights[i] = 1.0 / (n + 1.0)
+        while i < n {
+            out.weights[i] = 0.0
             i = i + 1
         }
         out.status = 0
-        return out
-    }
-    if zero_count > 1 {
-        out.offending = zero
-        out.other = zero
         return out
     }
     if zero_count == 1 { scale[zero] = smallest }
@@ -1079,27 +1117,128 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         return refusal(union, validation.status, x.ob0.id, y.ob0.id)
     }
 
-    let reference = unpack_axis(union, joint_axis_at(union, 0))
+    // Choose a deterministic root and a minimum-spanning tree in the explicit
+    // difference norm. This is a derived pivot rule: close readings remain a
+    // direct edge even when both are far from the root.
+    var root_index = 0
+    var root_id = (unpack_axis(union, joint_axis_at(union, 0))).ob0.id
+    i = 1
+    while i < union.axes {
+        let candidate_id = (unpack_axis(union, joint_axis_at(union, i))).ob0.id
+        if candidate_id < root_id { root_index = i; root_id = candidate_id }
+        i = i + 1
+    }
+    let reference = unpack_axis(union, joint_axis_at(union, root_index))
     let differences = union.axes - 1
+    var selected: [i64; 4] = [0; 4]
+    selected[root_index] = 1
+    var parents: [i64; 4] = [0; 4]
+    var children: [i64; 4] = [0; 4]
+    var edges = 0
+    while edges < differences {
+        var found = false
+        var best_parent = 0
+        var best_child = 0
+        var best_distance = 0.0
+        var parent_index = 0
+        while parent_index < union.axes {
+            if selected[parent_index] == 1 {
+                var child_index = 0
+                while child_index < union.axes {
+                    if selected[child_index] == 0 {
+                        let parent_axis = unpack_axis(union, joint_axis_at(union, parent_index))
+                        let child_axis = unpack_axis(union, joint_axis_at(union, child_index))
+                        let distance = difference_dot(child_axis, parent_axis, child_axis, parent_axis, union)
+                        let child_id = child_axis.ob0.id
+                        let best_child_id = (unpack_axis(union, joint_axis_at(union, best_child))).ob0.id
+                        if !found || distance < best_distance || (distance == best_distance && child_id < best_child_id) {
+                            found = true
+                            best_parent = parent_index
+                            best_child = child_index
+                            best_distance = distance
+                        }
+                    }
+                    child_index = child_index + 1
+                }
+            }
+            parent_index = parent_index + 1
+        }
+        if !found { return refusal(union, 6, union.ob0.id, union.ob0.id) }
+        parents[edges] = best_parent
+        children[edges] = best_child
+        selected[best_child] = 1
+        edges = edges + 1
+    }
     var matrix: [f64; 16] = [0.0; 16]
     var rhs: [f64; 4] = [0.0; 4]
     i = 0
-    while i < differences {
-        let axis = unpack_axis(union, joint_axis_at(union, i + 1))
-        rhs[i] = difference_rhs(axis, reference, union)
+    while i < edges {
+        let child = unpack_axis(union, joint_axis_at(union, children[i]))
+        let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
+        rhs[i] = 0.0 - contrast_root_dot(child, parent, reference, union)
         var j = 0
-        while j < differences {
-            let other = unpack_axis(union, joint_axis_at(union, j + 1))
-            matrix[4*i+j] = difference_dot(axis, reference, other, union)
+        while j < edges {
+            let other_child = unpack_axis(union, joint_axis_at(union, children[j]))
+            let other_parent = unpack_axis(union, joint_axis_at(union, parents[j]))
+            matrix[4*i+j] = difference_dot(child, parent, other_child, other_parent, union)
             j = j + 1
         }
         i = i + 1
     }
-    let sol = solve_differences(matrix, rhs, differences)
+    let sol = solve_differences(matrix, rhs, edges)
     if sol.status != 0 {
-        let x = unpack_axis(union, joint_axis_at(union, sol.offending + 1))
-        let y = unpack_axis(union, joint_axis_at(union, sol.other + 1))
+        let x = unpack_axis(union, joint_axis_at(union, children[sol.offending]))
+        let y = unpack_axis(union, joint_axis_at(union, children[sol.other]))
         return refusal(union, sol.status, x.ob0.id, y.ob0.id)
+    }
+    var axis_weights: [f64; 4] = [0.0; 4]
+    axis_weights[root_index] = 1.0
+    i = 0
+    while i < edges {
+        let coefficient = sol.weights[i + 1]
+        axis_weights[parents[i]] = axis_weights[parents[i]] - coefficient
+        axis_weights[children[i]] = axis_weights[children[i]] + coefficient
+        i = i + 1
+    }
+    // A zero edge means identical uncertainty vectors. Its coefficient is not
+    // unique, so share the component's total weight equally and recompute the
+    // tree coefficients. This preserves the exact-tie symmetry for any order.
+    var component: [i64; 4] = [0; 4]
+    i = 0
+    while i < union.axes { component[i] = i; i = i + 1 }
+    i = 0
+    while i < edges {
+        if matrix[4*i+i] == 0.0 {
+            let left = component[parents[i]]
+            let right = component[children[i]]
+            var k = 0
+            while k < union.axes {
+                if component[k] == right { component[k] = left }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    var component_sum: [f64; 4] = [0.0; 4]
+    var component_count: [i64; 4] = [0; 4]
+    i = 0
+    while i < union.axes {
+        component_sum[component[i]] = component_sum[component[i]] + axis_weights[i]
+        component_count[component[i]] = component_count[component[i]] + 1
+        i = i + 1
+    }
+    i = 0
+    while i < union.axes {
+        axis_weights[i] = component_sum[component[i]] / component_count[component[i]]
+        i = i + 1
+    }
+    var subtree = axis_weights
+    var edge_coeff: [f64; 4] = [0.0; 4]
+    i = edges - 1
+    while i >= 0 {
+        edge_coeff[i] = subtree[children[i]]
+        subtree[parents[i]] = subtree[parents[i]] + subtree[children[i]]
+        i = i - 1
     }
     var out = union
     // Each axis has at most four source IDs. Accumulate all signed amplitudes
@@ -1108,25 +1247,10 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var amplitudes: [f64; 16] = [0.0; 16]
     var sources = 0
     var mean = reference.cv.value
-    var confidence = correlated_confidence(union.axis0.cv)
-    var reference_source = 0
-    while reference_source < reference.cv.source_count {
-        let id = get_source_id(reference.cv, reference_source)
-        if id != 0 {
-            var k = 0
-            while k < sources && ids[k] != id { k = k + 1 }
-            if k == sources {
-                if sources == 16 { return refusal(out, 5, id, reference.ob0.id) }
-                ids[k] = id
-                sources = sources + 1
-            }
-        }
-        reference_source = reference_source + 1
-    }
-    i = 1
+    var confidence = correlated_confidence(reference.cv)
+    i = 0
     while i < union.axes {
         let operand = unpack_axis(union, joint_axis_at(union, i))
-        mean = mean + sol.weights[i] * (operand.cv.value - reference.cv.value)
         let conf = correlated_confidence(operand.cv)
         if conf < confidence { confidence = conf }
         var j = 0
@@ -1145,6 +1269,13 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         }
         i = i + 1
     }
+    i = 0
+    while i < edges {
+        let child = unpack_axis(union, joint_axis_at(union, children[i]))
+        let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
+        mean = mean + edge_coeff[i] * (child.cv.value - parent.cv.value)
+        i = i + 1
+    }
 
     // Reconstruct observation residual coefficients in difference form too.
     // This prevents a large shared residual coefficient from erasing a small
@@ -1153,11 +1284,12 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     while i < union.count {
         let id = fusion_observation_id(union, i)
         var weight = fusion_weight(reference, id)
-        var axis_index = 1
-        while axis_index < union.axes {
-            let operand = unpack_axis(union, joint_axis_at(union, axis_index))
-            weight = weight + sol.weights[axis_index] * (fusion_weight(operand, id) - fusion_weight(reference, id))
-            axis_index = axis_index + 1
+        var edge_index = 0
+        while edge_index < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[edge_index]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[edge_index]))
+            weight = weight + edge_coeff[edge_index] * (fusion_weight(child, id) - fusion_weight(parent, id))
+            edge_index = edge_index + 1
         }
         out = set_observation_weight(out, id, weight)
         if out.status != 0 { return out }
@@ -1169,10 +1301,11 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var k = 0
     while k < sources {
         amplitudes[k] = source_amplitude(reference.cv, ids[k])
-        i = 1
-        while i < union.axes {
-            let operand = unpack_axis(union, joint_axis_at(union, i))
-            amplitudes[k] = amplitudes[k] + sol.weights[i] * difference_amplitude(operand, reference, ids[k])
+        i = 0
+        while i < edges {
+            let child = unpack_axis(union, joint_axis_at(union, children[i]))
+            let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
+            amplitudes[k] = amplitudes[k] + edge_coeff[i] * (source_amplitude(child.cv, ids[k]) - source_amplitude(parent.cv, ids[k]))
             i = i + 1
         }
         k = k + 1
