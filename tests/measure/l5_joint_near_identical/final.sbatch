@@ -21,7 +21,7 @@ exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
 git init -q "$work/src"
 cd "$work/src"
-git fetch -q --depth 1 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
+git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
 git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "$pin"
 printf '%s\n' "$pin" > "$out/commit"

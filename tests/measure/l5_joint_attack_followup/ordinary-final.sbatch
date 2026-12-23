@@ -19,13 +19,17 @@ work=/tmp/l5-ordinary-final-$SLURM_JOB_ID
 mkdir -p "$out" "$work/home" "$work/tmp" "$work/data" "$work/build"
 exec > "$out/driver.log" 2>&1
 export HOME="$work/home" TMPDIR="$work/tmp" XDG_CACHE_HOME="$work/home/.cache" LC_ALL=C
+git init -q "$work/src"
+cd "$work/src"
+git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
+git -c advice.detachedHead=false checkout -q --detach "$head_commit"
+test "$(git rev-parse HEAD)" = "$head_commit"
 CXX=$(command -v g++ || command -v c++ || command -v clang++)
 depdir=/orangefs/training/claude/l5-joint-near-identical/deps/unpacked/usr
 "$CXX" -std=c++23 -O2 -Wall -Wextra -pedantic tests/measure/l5_joint_attack_followup/ordinary.cpp -I"$depdir/include" -o "$work/build/ordinary" "$depdir/lib/x86_64-linux-gnu/libgmp.a"
 "$work/build/ordinary" generate "$work/data"
 cp "$work/data"/reference.tsv "$out/"
 cp "$work/data"/ordinary_*.sio "$out/"
-git init -q "$work/src"
 cd "$work/src"
 git fetch -q --depth 1000 --no-tags https://github.com/Sounio-lang/sounio.git refs/heads/fix/l5-joint-differences
 for pair in base:$base_commit cleanup:$cleanup_commit head:$head_commit; do
