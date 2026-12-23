@@ -1,0 +1,166 @@
+--- base.sio
++++ gp2_w0_l4.sio
+@@ -1,4 +1,4 @@
+-// Linux x86-64 Value-W232 full schedule on the original D layout. stdin is bank size, groups, bank, ids from the
++// Linux x86-64 W0 full schedule on the original D layout. stdin is bank size, groups, bank, ids from the
+ // external CPU oracle. No oracle or fixture calls occur inside this ELF.
+ use hetero::cuda_exec::{CudaExec, CudaQueue, ce_open, ce_arg, ce_function, ce_alloc, ce_h2d, ce_d2h, ce_event_elapsed_ms, ce_queue, ce_queue_stream, ce_queue_wait, ce_queue_fill, ce_prepare_timed, ce_queue_start, ce_queue_stop_ms, ce_enqueue}
+ use hetero::probe_cuda::{pb_cstr}
+@@ -64,7 +64,7 @@
+ // kernel tuple and audit/force mode. The owner destroys the graph exec.
+ // Packet (i64 words) 0..13 (14 reserved) CUDA functions in declaration order below,
+ // 15..20 stream, probe stream, fork/publish events, record, warp counts,
+-// 21..24 decisions, B/D queues, lane count, 25..29 five functions,
++// 21..24 reserved, B/D queues, lane count, 25..29 five functions,
+ // 30..32 probe/B/D argument vectors, 33 audit. 34 cached exec or zero.
+ // Setup scratch 35 plan, 36 count, 37 type, 38..69 nodes, 70..85 params,
+ // 86..93 priority attribute, 94..101 readback. Zero before preparation.
+@@ -80,10 +80,11 @@
+     let bq = read_i64(p,22)
+     let grid = read_i64(p,24)/32
+     let dargs = read_i64(p,32)
+-    if clear(rec,0,16,work) != 0 { return 101 }
++    // Only the last published route persists. Copy before the next probe.
++    // The probe overwrites bytes 0..7 before any consumer uses them.
++    if copy(rec+8,rec,4,work) != 0 { return 107 }
++    if clear(rec+12,0,13,work) != 0 { return 101 }
+     if clear(read_i64(p,20),0,4,work) != 0 { return 102 }
+-    // Publish prior route, width and score before either stream starts.
+-    if copy(rec+8,read_i64(p,21),12,work) != 0 { return 107 }
+     if mark(read_i64(p,17),work) != 0 { return 103 }
+     if wait_event(probe,read_i64(p,17),0) != 0 { return 104 }
+     if launch(read_i64(p,25),1,1,1,128,1,1,0,probe,read_i64(p,30),0) != 0 { return 105 }
+@@ -101,8 +102,6 @@
+     if launch(read_i64(p,26),464,1,1,64,1,1,0,work,read_i64(p,104),0) != 0 { return 116 }
+     if launch(read_i64(p,28),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 114 }
+     if launch(read_i64(p,29),grid,1,1,32,1,1,0,work,dargs,0) != 0 { return 115 }
+-    // Compute policy state for the next batch, including on the last tick.
+-    if launch(read_i64(p,105),1,1,1,1,1,1,0,work,read_i64(p,106),0) != 0 { return 117 }
+     0
+ }
+
+@@ -137,7 +136,7 @@
+         }
+         i = i+1
+     }
+-    if kernels != 7 || probes != 1 { return 209 }
++    if kernels != 6 || probes != 1 { return 209 }
+     0
+ }
+
+@@ -199,7 +198,7 @@
+     }
+     var i: i64 = 19
+     while i < 30 {
+-        if read_i64(p,i) == 0 { return false }
++        if i != 21 && read_i64(p,i) == 0 { return false }
+         i = i+1
+     }
+     true
+@@ -217,9 +216,9 @@
+     let q = ce_queue(&g)
+     let t = ce_prepare_timed(&g)
+     if !q.ok || !t.ok { return 2 }
+-    let p = heap_alloc(856) as i64
++    let p = heap_alloc(840) as i64
+     var i: i64 = 0
+-    while i < 107 { write_i64(p,i,0); i = i+1 }
++    while i < 105 { write_i64(p,i,0); i = i+1 }
+     bind_api(&g,p)
+     write_i64(p,15,ce_queue_stream(&q))
+     let create_stream = driver(&g,"cuStreamCreateWithPriority") as fn(i64,i64,i64) -> i32
+@@ -227,13 +226,13 @@
+     if create_stream(p+128,1,0-2) != 0 { return 3 }
+     if event(p+136,2) != 0 || event(p+144,2) != 0 { return 4 }
+     let cpu = syscall6(9,0,160000000,3,34,0-1,0)
+-    let groups = heap_alloc(22018*104) as i64
++    let groups = heap_alloc(22018*56) as i64
+     if cpu <= 0 || !input_bytes(cpu,8) { return 5 }
+     let size = read_i64(cpu,0)
+     if size <= 0 || size > 160000000 { return 6 }
+     let bank = ce_alloc(&g,size)
+     let ids = ce_alloc(&g,318*131072)
+-    if bank == 0 || ids == 0 || !input_bytes(groups,22018*104) { return 7 }
++    if bank == 0 || ids == 0 || !input_bytes(groups,22018*56) { return 7 }
+     if !input_bytes(cpu,size) || ce_h2d(&g,bank,cpu as *mut u8,size) != 0 { return 8 }
+     let maps = syscall6(9,0,22018*131072,3,34,0-1,0)
+     if maps <= 0 || !input_bytes(maps,22018*131072) { return 9 }
+@@ -247,7 +246,6 @@
+     if snap == 0 || state == 0 || data == 0 || out == 0 || err == 0 || panel == 0 { return 11 }
+     write_i64(p,19,ce_alloc(&g,16384))
+     write_i64(p,20,ce_alloc(&g,16))
+-    write_i64(p,21,ce_alloc(&g,24))
+     write_i64(p,22,ce_alloc(&g,4100))
+     write_i64(p,23,ce_alloc(&g,(n+1)*4))
+     write_i64(p,24,n)
+@@ -285,9 +283,6 @@
+     bind_arg(pubargs,9,bank); bind_arg(pubargs,10,mapbuf)
+     set_arg(bargs,10,bank); bind_arg(bargs,11,mapbuf)
+     bind_arg(dargs,9,bank); bind_arg(dargs,10,mapbuf)
+-    let advance = heap_alloc(16) as i64
+-    bind_arg(advance,0,read_i64(p,19))
+-    bind_arg(advance,1,read_i64(p,21))
+     let retry_args = heap_alloc(96) as i64
+     i = 0
+     while i < 12 {
+@@ -296,9 +291,6 @@
+     }
+     bind_arg(retry_args,7,read_i64(p,19)+28)
+     write_i64(p,104,retry_args)
+-    write_i64(p,105,module_fn(&g,"policy.cubin","advance"))
+-    write_i64(p,106,advance)
+-    if read_i64(p,105) == 0 { return 55 }
+     let handles = heap_alloc(64) as i64
+     let ev = heap_alloc(8*1276) as i64
+     i = 0
+@@ -340,11 +332,11 @@
+         var first = if mode < 3 { 0 } else { 2 }
+         let end = if mode < 3 { 2 } else { 22018 }
+         while first < end {
+-            let seq = read_i64(groups,first*13)
++            let seq = read_i64(groups,first*7)
+             var last = first+1
+             if mode >= 3 {
+                 while last < end {
+-                    if read_i64(groups,last*13) != seq { break }
++                    if read_i64(groups,last*7) != seq { break }
+                     last = last+1
+                 }
+             }
+@@ -361,7 +353,7 @@
+                     let profile = rep == 0-1
+                     let wall = stamp(ts)
+                     if !ce_queue_start(&t,&q) { return 21 }
+-                    if !ce_queue_fill(&q,read_i64(p,21),0,24) { return 56 }
++                    if !ce_queue_fill(&q,read_i64(p,19),0,4) { return 56 }
+                     var batch = first
+                     while batch < last {
+                         let index = batch-first
+@@ -389,21 +381,15 @@
+                                 print("diff ");print_int(batch);print(" ");print_int(arm);print(" ");print_int(read_i64(cpu,0));println("")
+                                 return 40
+                             }
+-                            let header = groups+batch*104
++                            let header = groups+batch*56
+                             let route = if mode == 1 || mode == 2 { mode-1 } else { read_i64(header,2) }
+                             if ce_d2h(&g,cpu as *mut u8,read_i64(p,19),48) != 0 { return 41 }
+                             if word32(cpu,0) != route || word32(cpu,8) != route+1 { return 42 }
+-                            if mode == 3 {
+-                                if ce_d2h(&g,cpu as *mut u8,read_i64(p,21),24) != 0 { return 57 }
+-                                i = 0
+-                                while i < 6 {
+-                                    if word32(cpu,i) != read_i64(header,7+i) {
+-                                        print("policy mismatch ");print_int(batch);print(" ");print_int(i);println("")
+-                                        return 58
+-                                    }
+-                                    i = i+1
+-                                }
+-                            }
++                            var prior: i64 = 0
++                            if batch > first { prior = read_i64(header-56,2) }
++                            if word32(cpu,2) != prior || word32(cpu,3) != 0 || word32(cpu,4) != 0 { return 57 }
++                            let retry_code = if route == prior { 2 } else { route }
++                            if word32(cpu,9) != retry_code { return 58 }
+                             if ce_d2h(&g,cpu as *mut u8,read_i64(p,20),16) != 0 { return 43 }
+                             i = 0
+                             while i < 4 {
