@@ -156,3 +156,27 @@ All four reports give `PipelineType=no`. The requested II=1 was missed.
 The 16D forward schedule reports carried dependencies on AXI reads
 and requests. The measurements end at RTL. They give no physical U250
 execution or post-route timing result for these four tops.
+
+## Regression comparison
+
+Slurm 51490 passed all 110 focused cases, with zero skips. The full
+5,003-file run returned 1. Its comparison against the same recorded
+control is byte-identical to [HR-C.8](../hr-c8/comparison.json),
+including 16 ordinary failures and 325 skips. Reproduce with the
+export directories as arguments.
+
+```bash
+python3 docs/evidence/hr-c8/compare.py "$control" "$candidate" | cmp - docs/evidence/hr-c8/comparison.json
+```
+
+The additional runs below leave that first result intact.
+
+* The 12 dynamic linking and platform tests passed on the same Gen1
+  with the KL14b/c probes, KL14d a/b/align/dl and stdlib platform shared
+  libraries built from the fixture sources and on `LD_LIBRARY_PATH`.
+* Slurm 51583 ran the two slow binaries separately with a 900-second
+  bound. The steady-state endpoints passed in 112 seconds and S3
+  ex-Gaussian in 151 seconds, including their expected stdout markers.
+* The inherited negative fixtures `ir_max_instrs_wall.sio` and
+  `use_nonexistent.sio` still compiled. Neither test was weakened,
+  excluded from the full run or reclassified.
