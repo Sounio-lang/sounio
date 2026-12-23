@@ -13,7 +13,7 @@
 # PREDICTION: see the committed tests/measure/l5_joint_near_identical/output/PREDICTION.md.
 # MODEL: near-common-source GLS is ill-conditioned at small e; sequential uses its difference path, while joint uses Jacobi/eigenvector reconstruction.
 set -euo pipefail
-pin=daa672c905984b3c40d9bbeceee88b250eeb3212
+pin=21ed041f72b765ca4cc9a799fa947de76234b001
 out=/orangefs/training/claude/l5-joint-differences-fix/near-final-$SLURM_JOB_ID
 work=/tmp/l5-joint-near-identical-$SLURM_JOB_ID
 mkdir -p "$out" "$work"/{home,tmp,build,data}
