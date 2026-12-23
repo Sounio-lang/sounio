@@ -33,7 +33,7 @@ use epistemic::correlation::{
     correlated_from_source, correlated_variance, correlated_confidence,
     correlated_residual_variance
 }
-use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fuse_joint2, fuse_seq}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fusion_weight, fuse_joint2, fuse_seq}
 use darwin_pbpk::circ28::{circ28_sys_zero}
 use darwin_pbpk::circ28_nl::{nl28_sys_zero}
 use biomaterials::hydrolytic_degradation::{PolymerKind}
@@ -82,6 +82,10 @@ fn extract_bits_checked(sk: SiliconKnowledgeF64) -> i64 {
 }
 
 fn close(a: f64, b: f64) -> bool { a - b < 1.0e-12 && b - a < 1.0e-12 }
+
+// The status-1 uncertainty increment is 1e-12, so the variance step from
+// 0.05^2 is about 1e-13. A 1e-12 window accepts the clean variance as well.
+fn close_fine(a: f64, b: f64) -> bool { a - b < 1.0e-14 && b - a < 1.0e-14 }
 
 fn vote_cmax_tmr(cmax_bits: i64) -> EpistemicSiliconVote with Mut, Panic {
     let one_bits: i64 = 4607182418800017408
@@ -250,8 +254,14 @@ pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
 
     let obs_hw = silicon_observation_to_fused(101, cmax_art, sk_seu, 1, 0.05)
     let corr_u = 0.05 + 1.0e-12
-    if !close(correlated_variance(obs_hw.cv), corr_u * corr_u) {
+    let clean_var = correlated_variance(obs_clean.cv)
+    let corr_var = correlated_variance(obs_hw.cv)
+    if !close_fine(corr_var, corr_u * corr_u) {
         println("ADR053_FAIL_CORR_VAR")
+        return 9
+    }
+    if !(corr_var - clean_var > 5.0e-14) {
+        println("ADR053_FAIL_CORR_VAR_INCREMENT")
         return 9
     }
     let hw_conf = correlated_confidence(obs_hw.cv)
@@ -369,14 +379,28 @@ pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
     }
 
     // Overlap control: revisiting cond_a after the independent fusion keeps
-    // one residual for that observation identity.
+    // one residual for that observation identity. Equal-weight GLS of the two
+    // conditioned readings has Cov(fused_ab, cond_a) = Var(fused_ab), so the
+    // revisit must keep count 2, estimate, weights and variance 1.00000005.
     let overlapped = fuse_seq(fused_ab, cond_a)
-    if !fused_status_ok(overlapped) {
+    if !fused_status_ok(overlapped) || overlapped.count != 2 {
         println("ADR053_FAIL_OVERLAP_FUSE")
         return 18
     }
-    if !(correlated_variance(overlapped.cv) > 0.5 && correlated_variance(overlapped.cv) < 2.0000001) {
+    if !close(overlapped.cv.value, fused_ab.cv.value) {
+        println("ADR053_FAIL_OVERLAP_VALUE")
+        return 18
+    }
+    if !close(correlated_variance(overlapped.cv), 1.00000005) {
         println("ADR053_FAIL_OVERLAP_VAR")
+        return 18
+    }
+    if !close(fusion_weight(overlapped, 201), 0.5) || !close(fusion_weight(overlapped, 202), 0.5) {
+        println("ADR053_FAIL_OVERLAP_WEIGHTS")
+        return 18
+    }
+    if close(correlated_variance(overlapped.cv), 0.5) {
+        println("ADR053_FAIL_OVERLAP_RESIDUAL_LOST")
         return 18
     }
 
