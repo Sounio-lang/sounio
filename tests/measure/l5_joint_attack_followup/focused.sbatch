@@ -27,6 +27,12 @@ find tests/run-pass tests/stdlib -type f -name '*.sio' \( \
 \) | sort -u > "$list"
 printf '%s\n' tests/run-pass/fusion_identity_attack_regressions.sio >> "$list"
 sort -u "$list" -o "$list"
+filtered="$work/focused-madaros.list"
+while IFS= read -r test; do
+  if grep -q 'requires: lean_single' "$test"; then continue; fi
+  printf '%s\n' "$test" >> "$filtered"
+done < "$list"
+mv "$filtered" "$list"
 printf 'count='; wc -l < "$list" | tee "$out/count"
 ./bin/souc check stdlib/epistemic/correlation.sio > "$out/check-correlation.log" 2>&1
 ./bin/souc check stdlib/epistemic/fusion_identity.sio > "$out/check-fusion.log" 2>&1
