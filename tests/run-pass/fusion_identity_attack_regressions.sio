@@ -1,0 +1,57 @@
+//@ run-pass
+//@ expect-stdout: L5 JOINT ATTACK REGRESSIONS PASS
+// Regression witnesses for the independent attack of the contrast solver.
+use epistemic::correlation::{correlated_from_source, correlated_independent, combine_correlated, correlated_uncertainty}
+use epistemic::fusion_identity::{Fused, fusion_observation, fuse_seq, fuse_joint2, fuse_joint3}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= tol
+}
+
+fn leaf_independent(id: i64, value: f64, u: f64) -> Fused {
+    fusion_observation(id, correlated_independent(value, u, 1.0))
+}
+
+fn leaf_sources(id: i64, value: f64, s1: f64, s2: f64) -> Fused with Mut, Div, Panic {
+    let a = correlated_from_source(0.0, 1, 1.0, 1.0)
+    let b = correlated_from_source(0.0, 2, 1.0, 1.0)
+    var cv = combine_correlated(a, b, s1, s2, value)
+    cv.value = value
+    fusion_observation(id, cv)
+}
+
+fn main() -> i32 with IO, Mut, Div, Panic {
+    // F1: the precise reading must be the numerical anchor in either order.
+    let coarse = leaf_independent(10, 1.0e10, 1.0e4)
+    let fine = leaf_independent(20, 1.234567890123456, 1.0e-3)
+    let joint_cf = fuse_joint2(coarse, fine)
+    let joint_fc = fuse_joint2(fine, coarse)
+    let seq_cf = fuse_seq(coarse, fine)
+    let seq_fc = fuse_seq(fine, coarse)
+    let expected_f1 = 1.2346678901234437
+    if joint_cf.status != 0 || joint_fc.status != 0 ||
+        !close(joint_cf.cv.value, expected_f1, 1.0e-12) ||
+        !close(joint_fc.cv.value, expected_f1, 1.0e-12) ||
+        !close(seq_cf.cv.value, seq_fc.cv.value, 1.0e-12) { return 1 }
+
+    // F2: a real positive QR tail must survive source reconstruction.
+    let p = leaf_sources(30, 0.0, 1.0, 1.0)
+    let q = leaf_sources(40, 1.0, -1.0 + 8.881784197001252e-16, -1.0)
+    let positive_tail = fuse_joint2(p, q)
+    if positive_tail.status != 0 || !(correlated_uncertainty(positive_tail.cv) > 0.0) { return 2 }
+
+    // F3: a nonzero contrast below the derived QR rank bound is not silently
+    // assigned an order-dependent weight. Existing R6 means no usable
+    // numerical direction was determined.
+    let r0 = leaf_sources(50, 0.0, 1.0, 0.0)
+    let r1 = leaf_sources(60, 1.0, 2.0, 0.0)
+    let r2 = leaf_sources(70, 100.0, 1.5, 1.0e-16)
+    let rank_a = fuse_joint3(r0, r1, r2)
+    let rank_b = fuse_joint3(r1, r0, r2)
+    let rank_c = fuse_joint3(r2, r1, r0)
+    if rank_a.status != 6 || rank_b.status != 6 || rank_c.status != 6 { return 3 }
+
+    println("L5 JOINT ATTACK REGRESSIONS PASS")
+    return 0
+}
