@@ -5,7 +5,15 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { isCalendarDate, lastmodForUrl, repositoryIsShallow, resolveLastmod } from '../src/lib/sitemap-lastmod.mjs';
+import { execFileSync } from 'node:child_process';
+import {
+  isCalendarDate,
+  lastmodForPathname,
+  lastmodForUrl,
+  localContentFiles,
+  repositoryIsShallow,
+  resolveLastmod,
+} from '../src/lib/sitemap-lastmod.mjs';
 
 const websiteRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const distSitemap = path.join(websiteRoot, 'dist/sitemap-0.xml');
@@ -84,6 +92,55 @@ if (/new Date|Date\.now/.test(source)) {
   process.exit(1);
 }
 
+function gitDay(relPath) {
+  return execFileSync('git', ['log', '-1', '--format=%cs', '--', relPath], {
+    cwd: path.resolve(websiteRoot, '..'),
+    encoding: 'utf8',
+  }).trim();
+}
+
+/** File walk only. Does not need git history. */
+function honestyWalkErrors() {
+  const errors = [];
+  const honestyRoute = path.join(websiteRoot, 'src/pages/honesty.astro');
+  const walked = localContentFiles(honestyRoute).map((file) => path.relative(path.join(websiteRoot, 'src'), file).split(path.sep).join('/'));
+  if (!walked.includes('components/honesty/HonestyArgument.astro')) {
+    errors.push('honesty route lastmod walk missed components/honesty/HonestyArgument.astro');
+  }
+  const chrome = walked.filter((file) => file.startsWith('layouts/') || file.startsWith('components/common/') || file.startsWith('i18n/') || file === 'lib/i18n.ts' || file === 'lib/sitemap-lastmod.mjs');
+  if (chrome.length > 0) {
+    errors.push(`honesty route lastmod walk entered site chrome: ${chrome.join(', ')}`);
+  }
+  return errors;
+}
+
+/** Git days. Skip on a shallow checkout: lastmodForPathname is then null by contract. */
+function honestyGitDayErrors() {
+  if (repositoryIsShallow()) return [];
+  const errors = [];
+  const honestyDir = gitDay('website/src/components/honesty');
+  if (!isCalendarDate(honestyDir)) {
+    errors.push('honesty components have no git day');
+    return errors;
+  }
+  for (const pathname of ['/honesty/', '/pt/honesty/']) {
+    const day = lastmodForPathname(pathname);
+    if (!day || day < honestyDir) {
+      errors.push(`${pathname}: lastmod ${day ?? 'missing'} is older than honesty components ${honestyDir}`);
+    }
+  }
+  return errors;
+}
+
+function failHonesty(errors) {
+  if (errors.length === 0) return;
+  console.error('sitemap lastmod honesty import walk failed:');
+  for (const error of errors) console.error(`- ${error}`);
+  process.exit(1);
+}
+
+failHonesty(honestyWalkErrors());
+
 if (process.argv.includes('--self-test')) {
   const fixture = `<?xml version="1.0"?><urlset>
     <url><loc>https://www.souniolang.org/</loc><lastmod>2026-08-01</lastmod></url>
@@ -113,6 +170,8 @@ if (process.argv.includes('--self-test')) {
   process.exit(0);
 }
 
+failHonesty(honestyGitDayErrors());
+
 const xml = await readFile(distSitemap, 'utf8').catch(() => '');
 if (!xml) {
   console.error('dist/sitemap-0.xml is missing; run the website build first');
@@ -127,6 +186,16 @@ if (errors.length > 0) {
   if (errors.length > 30) console.error(`- … ${errors.length - 30} more`);
   process.exit(1);
 }
+
+const honestyXml = [];
+for (const pathname of ['/honesty/', '/pt/honesty/']) {
+  const block = [...xml.matchAll(/<url>([\s\S]*?)<\/url>/g)]
+    .map((match) => match[1])
+    .find((entry) => (entry.match(/<loc>([^<]*)<\/loc>/)?.[1] ?? '').endsWith(pathname));
+  const lastmod = lastmodDay(block?.match(/<lastmod>([^<]*)<\/lastmod>/)?.[1] ?? '');
+  honestyXml.push(`${pathname} ${lastmod ?? 'missing'}`);
+}
+console.log(`sitemap lastmod honesty: ${honestyXml.join(', ')}`);
 
 const concentration = lastmodConcentration(xml);
 console.log(`sitemap lastmod: ${concentration.urls} urls, ${concentration.distinct} distinct values, from content or git dates`);
