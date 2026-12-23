@@ -1,0 +1,134 @@
+--- gp2_counter_l4.sio
++++ slots.sio
+@@ -181,7 +181,7 @@
+     if result == 0 {
+         if instantiate(base+272,plan,8) != 0 { result = 305 }
+     }
+-    if destroy(plan) != 0 { return 306 }
++    // Keep the source graph alive so its width node can be rebound.
+     if result != 0 { return result }
+     if upload(read_i64(p,34),work) != 0 { return 307 }
+     0
+@@ -307,6 +307,21 @@
+     write_i64(p,105,module_fn(&g,"policy.cubin","advance"))
+     write_i64(p,106,advance)
+     if read_i64(p,105) == 0 { return 55 }
++    let get_raw = driver(&g,"cuGraphMemcpyNodeGetParams")
++    let set_raw = driver(&g,"cuGraphExecMemcpyNodeSetParams")
++    let ctx_raw = driver(&g,"cuCtxGetCurrent")
++    if get_raw == 0 || set_raw == 0 || ctx_raw == 0 { return 64 }
++    let get_copy = get_raw as fn(i64,i64) -> i32
++    let set_copy = set_raw as fn(i64,i64,i64,i64) -> i32
++    let get_context = ctx_raw as fn(i64) -> i32
++    if get_context(cpu) != 0 { return 65 }
++    let context = read_i64(cpu,0)
++    let node_kind = read_i64(p,8) as fn(i64,i64) -> i32
++    let remove_plan = read_i64(p,13) as fn(i64) -> i32
++    let upload_graph = read_i64(p,103) as fn(i64,i64) -> i32
++    let plans = heap_alloc(24) as i64
++    let widths = heap_alloc(24) as i64
++    let copies = heap_alloc(3*200) as i64
+     let handles = heap_alloc(64) as i64
+     // The queue stop has already synchronized all events in this chain.
+     let elapsed_raw = driver(&g,"cuEventElapsedTime")
+@@ -353,6 +368,26 @@
+             let rc = gp2_dispatch(p as *mut i64,0)
+             if rc != 0 || read_i64(p,34) == 0 { print("prepare ");print_int(rc);return 18 }
+             write_i64(handles,flavor,read_i64(p,34))
++            write_i64(plans,flavor,read_i64(p,35))
++            // LP64 CUDA_MEMCPY3D. Only change srcDevice of the width copy.
++            let spec = copies+200*flavor
++            var found: i64 = 0
++            i = 0
++            while i < read_i64(p,36) {
++                let node = read_i64(p,38+i)
++                write_i64(cpu,0,0)
++                if node_kind(node,cpu) != 0 { return 66 }
++                if read_i64(cpu,0) == 1 {
++                    if get_copy(node,spec) != 0 { return 67 }
++                    if read_i64(spec,17) == read_i64(p,19)+12 && read_i64(spec,22) == 4 {
++                        if read_i64(spec,6) != width_source { return 68 }
++                        write_i64(widths,flavor,node)
++                        found = found+1
++                    }
++                }
++                i = i+1
++            }
++            if found != 1 || get_copy(read_i64(widths,flavor),spec) != 0 { return 69 }
+             flavor = flavor+1
+         }
+         if !ce_queue_wait(&q) { return 19 }
+@@ -372,16 +407,38 @@
+             if ce_h2d(&g,ids,(maps+first*131072) as *mut u8,(last-first)*131072) != 0 { return 10 }
+             // Separate audit, CUDA stage timings and uninstrumented rounds.
+             var rep = if mode < 4 { 0 } else { 0-1 }
+-            let rounds = if mode < 4 { 1 } else { 12 }
++            let rounds = if mode < 4 { 5 } else { 24 }
+             while rep < rounds {
+                 var slot: i64 = 0
+                 while slot < arms {
+-                    // Rotate all six permutations in both timing passes.
+-                    let order = (seq+rep+6)%6
+-                    let stride = if order < 3 { 1 } else { 2 }
+-                    let arm = (order+stride*slot)%3
+-                    write_i64(p,21,histories+24*arm)
+-                    let profile = mode == 4 && rep >= 6
++                    // Alternate mixed and uniform triples, balancing sequence phase.
++                    let phase = (rep+seq+12)%12
++                    let k = phase/2
++                    let start_slot = k/2
++                    let stride = 1+k%2
++                    let arm = (start_slot+stride*slot)%3
++                    var action: i64 = 0
++                    if phase%2 == 0 {
++                        // Each of the six slot-to-action bijections once.
++                        let offset = if k < 2 { 0 } else if k == 3 || k == 4 { 1 } else { 2 }
++                        action = (offset+slot)%3
++                        if seq%2 == 1 { action = (3-action)%3 }
++                    } else {
++                        action = (k+seq/2)%2
++                    }
++                    if mode < 4 {
++                        action = if rep < 3 { (rep+arm)%3 } else { rep-3 }
++                    }
++                    let history = histories+24*arm
++                    write_i64(p,21,history)
++                    let source = if action == 2 { history+4 } else { histories+72+4*action }
++                    let spec = copies+200*arm
++                    write_i64(spec,6,source)
++                    let handle = read_i64(handles,arm)
++                    let status = set_copy(handle,read_i64(widths,arm),spec,context)
++                    if status != 0 { print("rebind ");print_int(status);println("");return 70 }
++                    if upload_graph(handle,work) != 0 || !ce_queue_wait(&q) { return 71 }
++                    let profile = mode == 4 && rep >= 12
+                     let wall = stamp(ts)
+                     if !ce_queue_start(&t,&q) { return 21 }
+                     if !ce_queue_fill(&q,read_i64(p,21),0,24) { return 56 }
+@@ -422,8 +479,8 @@
+                                 prior = read_i64(header-104,7)
+                                 width = read_i64(header-104,8)
+                             }
+-                            if arm == 0 { width = 0 }
+-                            if arm == 1 { width = 232 }
++                            if action == 0 { width = 0 }
++                            if action == 1 { width = 232 }
+                             if word32(cpu,2) != prior || word32(cpu,3) != width { return 61 }
+                             if mode == 3 {
+                                 if ce_d2h(&g,cpu as *mut u8,read_i64(p,21),24) != 0 { return 57 }
+@@ -456,7 +513,7 @@
+                         if rep >= 0 {
+                             print("time ");print_int(seq);print(" ");print_int(last-first)
+                             print(" ");print_int(rep);print(" ");print_int(arm)
+-                            print(" ");print_int(device);print(" ");print_int(elapsed);println("")
++                            print(" ");print_int(action);print(" ");print_int(device);print(" ");print_int(elapsed);println("")
+                         }
+                         if profile {
+                             i = 0
+@@ -485,6 +542,7 @@
+         i = 0
+         while i < arms {
+             if release(read_i64(handles,i)) != 0 { return 49 }
++            if remove_plan(read_i64(plans,i)) != 0 { return 72 }
+             i = i+1
+         }
+         mode = mode+1
