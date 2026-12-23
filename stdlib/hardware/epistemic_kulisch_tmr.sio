@@ -18,7 +18,7 @@ use epistemic::correlation::{
     correlated_residual_variance, correlated_set_residual
 }
 use epistemic::fusion_identity::{
-    Fused, fusion_observation, fuse_seq, fuse_joint2
+    Fused, fusion_observation, fusion_observation_id, fuse_seq, fuse_joint2
 }
 
 pub struct Kulisch136Acc {
@@ -653,7 +653,10 @@ pub fn silicon_observation_to_fused(
     } else {
         base_u
     }
-    fusion_observation(obs_id, correlated_from_source(val_f64, source_id, 1.0, u))
+    // correlated_from_source(value, source, uncertainty, confidence).
+    // Split-brain stays fail-closed through accepted/status, not through confidence.
+    let confidence = 1.0
+    fusion_observation(obs_id, correlated_from_source(val_f64, source_id, u, confidence))
 }
 
 pub fn condition_on_hardware_syndrome(
@@ -667,14 +670,23 @@ pub fn condition_on_hardware_syndrome(
         bad.status = 4
         return bad
     }
-    var out = obs
+    if obs.status != 0 { return obs }
+    // Fusion reconstructs residual from pedigree readings, not from cv alone.
+    // Conditioning is defined on a single hardware observation so the added
+    // syndrome variance keeps that observation's identity and is not copied
+    // onto every leaf of an already-fused packet.
+    if obs.count != 1 {
+        var refused = obs
+        refused.status = 4
+        return refused
+    }
     let extra_var = if vote.status == 1 {
         regime_shift_bound * regime_shift_bound + seu_prior_rate * 1.0e-6
     } else {
         seu_prior_rate * regime_shift_bound * regime_shift_bound
     }
-    out.cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + extra_var)
-    out
+    let cv = correlated_set_residual(obs.cv, correlated_residual_variance(obs.cv) + extra_var)
+    fusion_observation(fusion_observation_id(obs, 0), cv)
 }
 
 pub fn fuse_syndrome_conditioned(

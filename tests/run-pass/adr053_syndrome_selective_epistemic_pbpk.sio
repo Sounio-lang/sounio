@@ -15,6 +15,9 @@
 //      explicit `RefusedHardwareSplitBrain` guard.
 //   4. Coupled Cypher DES / `circ28` Sirolimus PBPK clinical gating (`PLLA` accepted vs `PLGA 50:50`
 //      refused) + `fuse_syndrome_conditioned` + `pbpk_clinical_verdict`.
+//      The PBPK path votes the arterial Cmax itself (`Cmax * 1.0`) and checks the
+//      voted bits against `f64_to_bits(Cmax)`. The earlier cancellation merge
+//      (`bits == 3`) remains a separate exact-arithmetic witness.
 
 use math::pure::{abs}
 use hardware::epistemic_kulisch_tmr::{
@@ -26,8 +29,11 @@ use hardware::epistemic_kulisch_tmr::{
     silicon_lift_knowledge_f64, silicon_observation_to_fused,
     condition_on_hardware_syndrome, fuse_syndrome_conditioned, pbpk_clinical_verdict
 }
-use epistemic::correlation::{correlated_from_source, correlated_variance}
-use epistemic::fusion_identity::{Fused, fusion_observation}
+use epistemic::correlation::{
+    correlated_from_source, correlated_variance, correlated_confidence,
+    correlated_residual_variance
+}
+use epistemic::fusion_identity::{Fused, fusion_observation, fusion_observation_id, fuse_joint2, fuse_seq}
 use darwin_pbpk::circ28::{circ28_sys_zero}
 use darwin_pbpk::circ28_nl::{nl28_sys_zero}
 use biomaterials::hydrolytic_degradation::{PolymerKind}
@@ -73,6 +79,50 @@ fn extract_bits_checked(sk: SiliconKnowledgeF64) -> i64 {
         return 0
     }
     sk.raw_bits
+}
+
+fn close(a: f64, b: f64) -> bool { a - b < 1.0e-12 && b - a < 1.0e-12 }
+
+fn vote_cmax_tmr(cmax_bits: i64) -> EpistemicSiliconVote with Mut, Panic {
+    let one_bits: i64 = 4607182418800017408
+    var l0 = kulisch136_zero()
+    var l1 = kulisch136_zero()
+    var l2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!l0, cmax_bits, one_bits, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!l1, cmax_bits, one_bits, 1, 40, 12345)
+    kulisch136_lane_step(2, &!l2, cmax_bits, one_bits, 1, 0 - 1, 0)
+    kulisch136_tmr_vote_syndrome(&l0, &l1, &l2)
+}
+
+fn vote_clean_tmr(value_bits: i64) -> EpistemicSiliconVote with Mut, Panic {
+    let one_bits: i64 = 4607182418800017408
+    var l0 = kulisch136_zero()
+    var l1 = kulisch136_zero()
+    var l2 = kulisch136_zero()
+    kulisch136_lane_step(0, &!l0, value_bits, one_bits, 1, 0 - 1, 0)
+    kulisch136_lane_step(1, &!l1, value_bits, one_bits, 1, 0 - 1, 0)
+    kulisch136_lane_step(2, &!l2, value_bits, one_bits, 1, 0 - 1, 0)
+    kulisch136_tmr_vote_syndrome(&l0, &l1, &l2)
+}
+
+fn verify_cmax_seu_vote(v: EpistemicSiliconVote, bits: i64) -> bool {
+    v.status == 1 && v.syndrome != 0 && v.voted_bits == bits
+}
+
+fn verify_cmax_clean_vote(v: EpistemicSiliconVote, bits: i64) -> bool {
+    v.status == 0 && v.voted_bits == bits
+}
+
+fn verify_status1_vote(v: EpistemicSiliconVote) -> bool {
+    v.status == 1
+}
+
+fn fused_status_ok(f: Fused) -> bool {
+    f.status == 0
+}
+
+fn fused_status_refused(f: Fused) -> bool {
+    f.status != 0
 }
 
 pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
@@ -156,24 +206,69 @@ pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
         return 7
     }
 
-    // Lift PLLA arterial peak Cmax (ng/mL) through syndrome-audited silicon TMR
+    // Vote the PLLA arterial peak Cmax itself. The cancellation merge above
+    // still witnesses bits == 3; that packet is not reused as a Cmax vote.
     let cmax_art = r_plla.cmax_nom_ng_ml[0]
-    let sk_seu: SiliconKnowledgeF64 = silicon_lift_knowledge_f64(cmax_art, v_merged)
+    let cmax_bits = f64_to_bits(cmax_art)
+    let v_cmax: EpistemicSiliconVote = vote_cmax_tmr(cmax_bits)
+    let v_cmax_clean: EpistemicSiliconVote = vote_clean_tmr(cmax_bits)
+    if !verify_cmax_seu_vote(v_cmax, cmax_bits) {
+        println("ADR053_FAIL_CMAX_VOTE")
+        return 8
+    }
+    if !verify_cmax_clean_vote(v_cmax_clean, cmax_bits) {
+        println("ADR053_FAIL_CMAX_CLEAN_VOTE")
+        return 8
+    }
+    if v_merged.voted_bits == cmax_bits {
+        println("ADR053_FAIL_CMAX_BITS_COLLIDE")
+        return 8
+    }
+
+    let sk_clean: SiliconKnowledgeF64 = silicon_lift_knowledge_f64(cmax_art, v_cmax_clean)
+    let obs_clean = silicon_observation_to_fused(100, cmax_art, sk_clean, 10, 0.05)
+    if !close(correlated_variance(obs_clean.cv), 0.0025) {
+        println("ADR053_FAIL_CLEAN_VAR")
+        return 8
+    }
+    let clean_conf = correlated_confidence(obs_clean.cv)
+    if !(clean_conf >= 0.0 && clean_conf <= 1.0) {
+        println("ADR053_FAIL_CLEAN_CONF")
+        return 8
+    }
+
+    let sk_seu: SiliconKnowledgeF64 = silicon_lift_knowledge_f64(cmax_art, v_cmax)
     let ext_ok: SiliconExtractResult = unwrap_silicon_safe(sk_seu, cmax_art)
-    if !ext_ok.accepted || ext_ok.refused_split_brain || ext_ok.value_bits != 3 {
+    if !ext_ok.accepted || ext_ok.refused_split_brain || ext_ok.value_bits != cmax_bits {
         println("ADR053_FAIL_UNWRAP_SAFE")
         return 8
     }
-    if extract_bits_checked(sk_seu) != 3 {
+    if extract_bits_checked(sk_seu) != cmax_bits {
         println("ADR053_FAIL_CHECKED_EXTRACT")
         return 9
     }
 
     let obs_hw = silicon_observation_to_fused(101, cmax_art, sk_seu, 1, 0.05)
-    let obs_assay = fusion_observation(102, correlated_from_source(cmax_art + 0.02, 2, 1.0, 0.05))
-    let fused_cond: Fused = fuse_syndrome_conditioned(obs_hw, obs_assay, v_merged, v_slr1, 0.05, 0.25)
-    if correlated_variance(fused_cond.cv) <= 0.0 {
+    let corr_u = 0.05 + 1.0e-12
+    if !close(correlated_variance(obs_hw.cv), corr_u * corr_u) {
+        println("ADR053_FAIL_CORR_VAR")
+        return 9
+    }
+    let hw_conf = correlated_confidence(obs_hw.cv)
+    if !(hw_conf >= 0.0 && hw_conf <= 1.0) {
+        println("ADR053_FAIL_CORR_CONF")
+        return 9
+    }
+
+    let obs_assay = fusion_observation(102, correlated_from_source(cmax_art + 0.02, 2, 0.05, 1.0))
+    let fused_cond: Fused = fuse_syndrome_conditioned(obs_hw, obs_assay, v_cmax, v_cmax_clean, 0.05, 0.25)
+    if !fused_status_ok(fused_cond) || correlated_variance(fused_cond.cv) <= 0.0 {
         println("ADR053_FAIL_COND_VAR")
+        return 10
+    }
+    let fused_conf = correlated_confidence(fused_cond.cv)
+    if !(fused_conf >= 0.0 && fused_conf <= 1.0) {
+        println("ADR053_FAIL_FUSED_CONF")
         return 10
     }
 
@@ -205,14 +300,92 @@ pub fn main() -> i64 with IO, Mut, Div, Panic, Epistemic {
         println("ADR053_FAIL_SPLIT_UNWRAP")
         return 13
     }
-    let obs_sb = condition_on_hardware_syndrome(
-        silicon_observation_to_fused(103, cmax_art, sk_sb, 3, 0.05),
-        v_sb, 0.05, 0.25
-    )
+    let obs_sb_raw = silicon_observation_to_fused(103, cmax_art, sk_sb, 3, 0.05)
+    let sb_conf = correlated_confidence(obs_sb_raw.cv)
+    if !(sb_conf >= 0.0 && sb_conf <= 1.0) {
+        println("ADR053_FAIL_SPLIT_CONF")
+        return 13
+    }
+    let obs_sb = condition_on_hardware_syndrome(obs_sb_raw, v_sb, 0.05, 0.25)
     let rep_sb: HardwareClinicalReport = pbpk_clinical_verdict(obs_sb, sk_sb, 15.0)
     if rep_sb.verdict_code != hardware_verdict_code(HardwareClinicalVerdict::RefusedHardwareSplitBrain) || rep_sb.seu_conditioned {
         println("ADR053_FAIL_SPLIT_VERDICT")
         return 14
+    }
+
+    // Discriminating residual witness: two independent status-1 observations,
+    // u = 1, prior 0.1, bound 1. Conditioned variance is 2.0000001; equal-weight
+    // GLS must keep 1.00000005 rather than the source-only 0.5.
+    let vote_a = vote_cmax_tmr(f64_to_bits(1.0))
+    let vote_b = vote_cmax_tmr(f64_to_bits(2.0))
+    if !verify_status1_vote(vote_a) || !verify_status1_vote(vote_b) {
+        println("ADR053_FAIL_RESIDUAL_VOTES")
+        return 15
+    }
+    let obs_a = fusion_observation(201, correlated_from_source(1.0, 21, 1.0, 1.0))
+    let obs_b = fusion_observation(202, correlated_from_source(2.0, 22, 1.0, 1.0))
+    let cond_a = condition_on_hardware_syndrome(obs_a, vote_a, 0.1, 1.0)
+    let cond_b = condition_on_hardware_syndrome(obs_b, vote_b, 0.1, 1.0)
+    if !fused_status_ok(cond_a) || !fused_status_ok(cond_b) {
+        println("ADR053_FAIL_RESIDUAL_COND")
+        return 15
+    }
+    if !close(correlated_variance(cond_a.cv), 2.0000001) || !close(correlated_variance(cond_b.cv), 2.0000001) {
+        println("ADR053_FAIL_RESIDUAL_COND_VAR")
+        return 15
+    }
+    if !(correlated_residual_variance(cond_a.cv) > 1.0) {
+        println("ADR053_FAIL_RESIDUAL_PEDIGREE")
+        return 15
+    }
+    let fused_ab = fuse_joint2(cond_a, cond_b)
+    if !fused_status_ok(fused_ab) || fused_ab.count != 2 {
+        println("ADR053_FAIL_RESIDUAL_FUSE")
+        return 16
+    }
+    if fusion_observation_id(fused_ab, 0) == fusion_observation_id(fused_ab, 1) {
+        println("ADR053_FAIL_RESIDUAL_IDS")
+        return 16
+    }
+    if !close(correlated_variance(fused_ab.cv), 1.00000005) {
+        println("ADR053_FAIL_RESIDUAL_FUSED_VAR")
+        return 16
+    }
+    if close(correlated_variance(fused_ab.cv), 0.5) {
+        println("ADR053_FAIL_RESIDUAL_LOST")
+        return 16
+    }
+
+    // Identity control: reusing the same conditioned observation must not
+    // double-count its residual.
+    let fused_aa = fuse_joint2(cond_a, cond_a)
+    if !fused_status_ok(fused_aa) || fused_aa.count != 1 {
+        println("ADR053_FAIL_IDENTITY_FUSE")
+        return 17
+    }
+    if !close(correlated_variance(fused_aa.cv), correlated_variance(cond_a.cv)) {
+        println("ADR053_FAIL_IDENTITY_VAR")
+        return 17
+    }
+
+    // Overlap control: revisiting cond_a after the independent fusion keeps
+    // one residual for that observation identity.
+    let overlapped = fuse_seq(fused_ab, cond_a)
+    if !fused_status_ok(overlapped) {
+        println("ADR053_FAIL_OVERLAP_FUSE")
+        return 18
+    }
+    if !(correlated_variance(overlapped.cv) > 0.5 && correlated_variance(overlapped.cv) < 2.0000001) {
+        println("ADR053_FAIL_OVERLAP_VAR")
+        return 18
+    }
+
+    // Already-fused packets are refused rather than inflating a scalar or
+    // copying the vote residual onto every leaf.
+    let refused_fused = condition_on_hardware_syndrome(fused_ab, vote_a, 0.1, 1.0)
+    if !fused_status_refused(refused_fused) {
+        println("ADR053_FAIL_FUSED_COND_REFUSE")
+        return 19
     }
 
     println("ADR053_SYNDROME_SELECTIVE_EPISTEMIC_PASS")
