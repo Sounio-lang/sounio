@@ -117,7 +117,7 @@ pub fn fusion_subtracted(c: FusionCorrection, slot: i64) -> i64 with Panic {
 }
 
 fn same_reading(a: CorrelatedValue, b: CorrelatedValue) -> bool with Mut {
-    if a.value != b.value || correlated_variance(a) != correlated_variance(b) { return false }
+    if a.value != b.value || correlated_uncertainty(a) != correlated_uncertainty(b) { return false }
     if correlated_residual_variance(a) != correlated_residual_variance(b) || a.source_count != b.source_count { return false }
     var i = 0
     while i < a.source_count {
@@ -218,20 +218,14 @@ fn fusion_cov(x: Fused, y: Fused) -> f64 with Mut, Div, Panic {
 
 fn set_fused_value(x: Fused, cv: CorrelatedValue) -> Fused with Mut, Div, Panic {
     if !correlated_identity_complete(cv) { return refusal(x, 5, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
-    var out = x
-    var residual = 0.0
-    var i = 0
-    while i < x.count {
-        let ob = observation_at(x, i)
-        residual = residual + ob.weight * ob.weight * correlated_residual_variance(ob.reading)
-        i = i + 1
-    }
-    if !(residual - residual == 0.0 && cv.value - cv.value == 0.0) {
+    if !(correlated_uncertainty(cv) - correlated_uncertainty(cv) == 0.0 && cv.value - cv.value == 0.0) {
         return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1))
     }
-    out.cv = correlated_set_residual(cv, residual)
-    let v = correlated_variance(out.cv)
-    if !(v - v == 0.0) { return refusal(x, 6, x.ob0.id, fusion_observation_id(x, x.count - 1)) }
+    var out = x
+    // try_combine_correlated already carries the residual identity of the
+    // operands. Recomputing it from stored observation weights loses positive
+    // tails that are below a variance square's normal range.
+    out.cv = cv
     out
 }
 
@@ -270,7 +264,8 @@ fn tie_weight(x: Fused, y: Fused, pedigree: Fused) -> f64 with Mut, Div, Panic {
 }
 
 fn try_linear_cv(x: CorrelatedValue, y: CorrelatedValue, a: f64, b: f64, out: &!CorrelatedValue) -> bool with Mut, Div, Panic {
-    try_combine_correlated(x, y, a, b, a * x.value + b * y.value, out)
+    let value = stable_linear_value(x.value, y.value, a, b, correlated_uncertainty(x), correlated_uncertainty(y))
+    try_combine_correlated(x, y, a, b, value, out)
 }
 
 fn fused_pair(x: Fused, y: Fused, a: f64, b: f64) -> Fused with Mut, Div, Panic {
@@ -292,7 +287,10 @@ fn valid_operand(x: Fused) -> Fused with Mut {
     if !correlated_identity_complete(x.cv) { return refusal(x, 1, x.ob0.id, x.ob0.id) }
     let uncertainty = correlated_uncertainty(x.cv)
     let residual = correlated_residual_variance(x.cv)
-    if !(uncertainty - uncertainty == 0.0 && uncertainty >= 0.0 && residual - residual == 0.0 && residual >= 0.0) {
+    if !(uncertainty - uncertainty == 0.0 && uncertainty >= 0.0) {
+        return refusal(x, 4, x.ob0.id, x.ob0.id)
+    }
+    if x.cv.source_count > 0 && !(residual - residual == 0.0 && residual >= 0.0) {
         return refusal(x, 4, x.ob0.id, x.ob0.id)
     }
     var i = 0
@@ -304,8 +302,7 @@ fn valid_operand(x: Fused) -> Fused with Mut {
         }
         i = i + 1
     }
-    let v = correlated_variance(x.cv)
-    if !(v - v == 0.0 && v >= 0.0 && x.cv.value - x.cv.value == 0.0) { return refusal(x, 4, x.ob0.id, x.ob0.id) }
+    if !(x.cv.value - x.cv.value == 0.0) { return refusal(x, 4, x.ob0.id, x.ob0.id) }
     x
 }
 
@@ -363,19 +360,6 @@ fn reconstruction_roundoff_bound(sum_abs: f64, edge_terms: i64) -> f64 {
     let operations = 2.0 * (edge_terms as f64)
     let denominator = 1.0 - operations * unit_roundoff
     if denominator <= 0.0 { sum_abs } else { operations * unit_roundoff / denominator * sum_abs }
-}
-
-// The QR tail and the tracked-source sum are each forward sums.  Their
-// difference is an independent residual only when it exceeds the combined
-// forward-error bound for those two sums.  This prevents a purely shared
-// source from acquiring a spurious independent component while retaining a
-// real residual above the derived bound.
-fn residual_reconstruction_bound(tail: f64, source_variance: f64, sources: i64, edges: i64) -> f64 {
-    let unit_roundoff = 2.220446049250313e-16
-    let operations = 4.0 * ((sources + edges) as f64) + 8.0
-    let denominator = 1.0 - operations * unit_roundoff
-    let gamma = if denominator <= 0.0 { 1.0 } else { operations * unit_roundoff / denominator }
-    gamma * (fusion_abs(tail) + fusion_abs(source_variance))
 }
 
 // Evaluate D = ||b-a||² and Var(y)-Cov(x,y) = b·(b-a) without subtracting
@@ -582,6 +566,117 @@ fn store_axis(x: Fused, axis: FusionAxis, id: i64) -> Fused with Mut {
 }
 
 fn fusion_abs(x: f64) -> f64 { if x < 0.0 { return 0.0 - x } x }
+
+// Return a power-of-two scale at the binary exponent of x. Dividing by this
+// scale keeps a finite uncertainty norm in a compact range while preserving
+// exact powers of two and avoiding a new decimal rounding constant.
+fn power_two_scale(x: f64) -> f64 {
+    if !(x > 0.0) { return 1.0 }
+    let bits = f64_to_bits(x)
+    let exponent = (bits >> 52) & 2047
+    if exponent == 0 { return bits_to_f64(4503599627370496) }
+    bits_to_f64(exponent << 52)
+}
+
+fn stable_linear_value(x: f64, y: f64, a: f64, b: f64, ux: f64, uy: f64) -> f64 {
+    if a + b == 1.0 {
+        if ux <= uy {
+            let delta = y - x
+            if delta - delta == 0.0 { return x + b * delta }
+        } else {
+            let delta = x - y
+            if delta - delta == 0.0 { return y + a * delta }
+        }
+    } else {
+        let direct = a * x + b * y
+        if direct - direct == 0.0 { return direct }
+    }
+    let magnitude = if fusion_abs(x) > fusion_abs(y) { fusion_abs(x) } else { fusion_abs(y) }
+    if magnitude == 0.0 { return 0.0 }
+    let scale = power_two_scale(magnitude)
+    (a * (x / scale) + b * (y / scale)) * scale
+}
+
+fn scaled_residual_variance(cv: CorrelatedValue, scale: f64) -> f64 with Mut, Div, Panic {
+    if cv.source_count == 0 {
+        let u = correlated_uncertainty(cv) / scale
+        return u * u
+    }
+    let residual = correlated_residual_variance(cv)
+    if !(residual - residual == 0.0) { return 0.0 }
+    (residual / scale) / scale
+}
+
+fn scaled_cv_variance(cv: CorrelatedValue, scale: f64) -> f64 with Mut, Div, Panic {
+    var out = scaled_residual_variance(cv, scale)
+    var i = 0
+    while i < cv.source_count {
+        let amplitude = source_amplitude(cv, get_source_id(cv, i)) / scale
+        out = out + amplitude * amplitude
+        i = i + 1
+    }
+    out
+}
+
+fn scaled_fusion_cov(x: Fused, y: Fused, union: Fused, scale: f64) -> f64 with Mut, Div, Panic {
+    var out = 0.0
+    var i = 0
+    while i < x.cv.source_count {
+        let id = get_source_id(x.cv, i)
+        if id != 0 {
+            let left = source_amplitude(x.cv, id) / scale
+            let right = source_amplitude(y.cv, id) / scale
+            out = out + left * right
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < union.count {
+        let ob = observation_at(union, i)
+        let rv = scaled_residual_variance(ob.reading, scale)
+        out = out + fusion_weight(x, ob.id) * fusion_weight(y, ob.id) * rv
+        i = i + 1
+    }
+    out
+}
+
+fn fusion_uncertainty_scale(x: Fused) -> f64 with Mut, Div, Panic {
+    var scale = correlated_uncertainty(x.cv)
+    var i = 0
+    while i < x.cv.source_count {
+        let amplitude = fusion_abs(source_amplitude(x.cv, get_source_id(x.cv, i)))
+        if amplitude > scale { scale = amplitude }
+        i = i + 1
+    }
+    i = 0
+    while i < x.count {
+        let ob = observation_at(x, i)
+        let u = if ob.reading.source_count == 0 { correlated_uncertainty(ob.reading) } else { sqrt(correlated_residual_variance(ob.reading)) }
+        if u > scale { scale = u }
+        i = i + 1
+    }
+    power_two_scale(scale)
+}
+
+fn stable_weighted_mean(x: Fused, weights: [f64; 4], n: i64) -> f64 with Mut, Div, Panic {
+    var magnitude = 0.0
+    var i = 0
+    while i < n {
+        let value = (unpack_axis(x, joint_axis_at(x, i))).cv.value
+        if fusion_abs(value) > magnitude { magnitude = fusion_abs(value) }
+        i = i + 1
+    }
+    if magnitude == 0.0 { return 0.0 }
+    let scale = power_two_scale(magnitude)
+    var sum = 0.0
+    i = 0
+    while i < n {
+        let value = (unpack_axis(x, joint_axis_at(x, i))).cv.value
+        sum = sum + weights[i] * (value / scale)
+        i = i + 1
+    }
+    sum * scale
+}
 
 struct JointSolution {
     status: i64, offending: i64, other: i64,
@@ -820,7 +915,20 @@ fn solve_differences_qr(rows: [f64; 80], rhs: [f64; 20], row_count: i64, n: i64)
         }
         pivot_norm = sqrt(pivot_norm)
         if !(pivot_norm - pivot_norm == 0.0) { out.offending = rank; out.other = rank; return out }
-        if pivot_norm <= rank_bound { break }
+        if pivot_norm <= rank_bound {
+            var represented_nonzero = false
+            i = rank
+            while i < row_count {
+                if a[4*i+pivot] != 0.0 { represented_nonzero = true }
+                i = i + 1
+            }
+            if represented_nonzero {
+                out.offending = rank
+                out.other = rank
+                return out
+            }
+            break
+        }
         if pivot != rank {
             i = 0
             while i < row_count {
@@ -940,9 +1048,14 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     }
     let checked = independent_pedigree(union)
     if checked.status != 0 { return checked }
-    let vx = correlated_variance(x.cv)
-    let vy = correlated_variance(y.cv)
-    let vc = correlated_variance(common.cv)
+    var scale = fusion_uncertainty_scale(x)
+    let y_scale = fusion_uncertainty_scale(y)
+    let common_scale = fusion_uncertainty_scale(common)
+    if y_scale > scale { scale = y_scale }
+    if common_scale > scale { scale = common_scale }
+    let vx = scaled_cv_variance(x.cv, scale)
+    let vy = scaled_cv_variance(y.cv, scale)
+    let vc = scaled_cv_variance(common.cv, scale)
     // Keep the covariance solve as a validation-only guard.  Its diagonal is
     // intentionally not used for the weights: the numerical solve below uses
     // primary source amplitudes and observation residual identities directly.
@@ -950,11 +1063,11 @@ fn correct_overlap(automatic: bool, node: i64, x: Fused, y: Fused, common: Fused
     sigma[0] = vx
     sigma[5] = vy
     sigma[10] = vc
-    sigma[1] = fusion_cov(x, y)
+    sigma[1] = scaled_fusion_cov(x, y, union, scale)
     sigma[4] = sigma[1]
-    sigma[2] = fusion_cov(x, common)
+    sigma[2] = scaled_fusion_cov(x, common, union, scale)
     sigma[8] = sigma[2]
-    sigma[6] = fusion_cov(y, common)
+    sigma[6] = scaled_fusion_cov(y, common, union, scale)
     sigma[9] = sigma[6]
     let check = solve_joint(sigma, 3)
     if check.status != 0 {
@@ -1032,15 +1145,24 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         if union.status != 0 { return union }
         i = i + 1
     }
+    var sigma_scale = 1.0
+    i = 0
+    while i < union.axes {
+        let axis = unpack_axis(union, joint_axis_at(union, i))
+        let axis_u = correlated_uncertainty(axis.cv)
+        if axis_u > sigma_scale { sigma_scale = axis_u }
+        i = i + 1
+    }
+    sigma_scale = power_two_scale(sigma_scale)
     var sigma: [f64; 16] = [0.0; 16]
     i = 0
     while i < union.axes {
         let x = unpack_axis(union, joint_axis_at(union, i))
-        sigma[i*4+i] = correlated_variance(x.cv)
+        sigma[i*4+i] = scaled_cv_variance(x.cv, sigma_scale)
         var j = 0
         while j < i {
             let y = unpack_axis(union, joint_axis_at(union, j))
-            let cov = fusion_cov(x, y)
+            let cov = scaled_fusion_cov(x, y, union, sigma_scale)
             sigma[4*i+j] = cov
             sigma[4*j+i] = cov
             j = j + 1
@@ -1054,15 +1176,22 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         return refusal(union, validation.status, x.ob0.id, y.ob0.id)
     }
 
-    // Choose a deterministic root and a minimum-spanning tree in the explicit
-    // difference norm. This is a derived pivot rule: close readings remain a
-    // direct edge even when both are far from the root.
+    // Choose the most precise axis as the numerical anchor. With an affine
+    // value reconstruction, this keeps the large coefficient on the smallest
+    // uncertainty reading; observation ID breaks exact variance ties.
     var root_index = 0
     var root_id = (unpack_axis(union, joint_axis_at(union, 0))).ob0.id
+    var root_u = correlated_uncertainty((unpack_axis(union, joint_axis_at(union, 0))).cv)
     i = 1
     while i < union.axes {
-        let candidate_id = (unpack_axis(union, joint_axis_at(union, i))).ob0.id
-        if candidate_id < root_id { root_index = i; root_id = candidate_id }
+        let candidate = unpack_axis(union, joint_axis_at(union, i))
+        let candidate_id = candidate.ob0.id
+        let candidate_u = correlated_uncertainty(candidate.cv)
+        if candidate_u < root_u || (candidate_u == root_u && candidate_id < root_id) {
+            root_index = i
+            root_id = candidate_id
+            root_u = candidate_u
+        }
         i = i + 1
     }
     let reference = unpack_axis(union, joint_axis_at(union, root_index))
@@ -1127,31 +1256,40 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     var rows: [f64; 80] = [0.0; 80]
     var row_rhs: [f64; 20] = [0.0; 20]
     var row_count = 0
+    var row_scale = 1.0
+    i = 0
+    while i < union.axes {
+        let axis = unpack_axis(union, joint_axis_at(union, i))
+        let axis_scale = correlated_uncertainty(axis.cv)
+        if axis_scale > row_scale { row_scale = axis_scale }
+        i = i + 1
+    }
+    row_scale = power_two_scale(row_scale)
     i = 0
     while i < sources {
         var edge = 0
         while edge < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[edge]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
-            rows[4*row_count+edge] = source_contrast_amplitude(child.cv, parent.cv, ids[i])
+            rows[4*row_count+edge] = source_contrast_amplitude(child.cv, parent.cv, ids[i]) / row_scale
             edge = edge + 1
         }
-        row_rhs[row_count] = 0.0 - source_amplitude(reference.cv, ids[i])
+        row_rhs[row_count] = (0.0 - source_amplitude(reference.cv, ids[i])) / row_scale
         row_count = row_count + 1
         i = i + 1
     }
     i = 0
     while i < union.count {
         let ob = observation_at(union, i)
-        let sd = sqrt(correlated_residual_variance(ob.reading))
+        let sd = if ob.reading.source_count == 0 { correlated_uncertainty(ob.reading) } else { sqrt(correlated_residual_variance(ob.reading)) }
         var edge = 0
         while edge < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[edge]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[edge]))
-            rows[4*row_count+edge] = (fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)) * sd
+            rows[4*row_count+edge] = (fusion_weight(child, ob.id) - fusion_weight(parent, ob.id)) * sd / row_scale
             edge = edge + 1
         }
-        row_rhs[row_count] = 0.0 - fusion_weight(reference, ob.id) * sd
+        row_rhs[row_count] = (0.0 - fusion_weight(reference, ob.id) * sd) / row_scale
         row_count = row_count + 1
         i = i + 1
     }
@@ -1219,7 +1357,7 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     i = 0
     while i < union.axes {
         let operand = unpack_axis(union, joint_axis_at(union, i))
-        if correlated_variance(operand.cv) == 0.0 { exact_variance_axis = i }
+        if correlated_uncertainty(operand.cv) == 0.0 { exact_variance_axis = i }
         i = i + 1
     }
     if exact_variance_axis >= 0 {
@@ -1289,13 +1427,16 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
         i = i + 1
     }
     if exact_axis < 0 {
+        var mean_bad = false
         i = 0
         while i < edges {
             let child = unpack_axis(union, joint_axis_at(union, children[i]))
             let parent = unpack_axis(union, joint_axis_at(union, parents[i]))
-            mean = mean + edge_coeff[i] * (child.cv.value - parent.cv.value)
+            let delta = child.cv.value - parent.cv.value
+            if delta - delta != 0.0 { mean_bad = true } else { mean = mean + edge_coeff[i] * delta }
             i = i + 1
         }
+        if mean - mean != 0.0 || mean_bad { mean = stable_weighted_mean(union, axis_weights, union.axes) }
     }
 
     // Reconstruct observation residual coefficients in difference form too.
@@ -1354,15 +1495,26 @@ pub fn fuse_joint(n: i64, a: Fused, b: Fused, c: Fused, d: Fused) -> Fused with 
     // source-plus-observation vector.  Preserve that norm even when a source
     // component was pruned as roundoff; the untracked remainder is an
     // explicit residual, so uncertainty is not silently discarded.
-    var source_variance = 0.0
+    var source_variance_scaled = 0.0
     i = 0
-    while i < sources { source_variance = source_variance + amplitudes[i] * amplitudes[i]; i = i + 1 }
-    var residual_variance = sol.residual_variance - source_variance
-    if residual_variance < 0.0 { residual_variance = 0.0 }
-    if residual_variance <= residual_reconstruction_bound(sol.residual_variance, source_variance, sources, edges) {
-        residual_variance = 0.0
+    while i < sources {
+        let amplitude = amplitudes[i] / row_scale
+        source_variance_scaled = source_variance_scaled + amplitude * amplitude
+        i = i + 1
     }
-    cv = correlated_set_residual(cv, residual_variance)
+    var residual_variance_scaled = sol.residual_variance - source_variance_scaled
+    if residual_variance_scaled < 0.0 { residual_variance_scaled = 0.0 }
+    // A positive QR tail is an independent remainder. It is never rounded to
+    // zero merely because it is near the source reconstruction bound.
+    let residual_std = row_scale * sqrt(residual_variance_scaled)
+    if cv.source_count == 0 {
+        // Keep the standard uncertainty directly when no tracked source
+        // remains. Squaring it here can overflow even though the uncertainty
+        // itself is finite and is the quantity consumed by later scaling.
+        cv = correlated_independent(mean, residual_std, confidence)
+    } else {
+        cv = correlated_set_residual(cv, residual_std * residual_std)
+    }
     set_fused_value(out, cv)
 }
 
